@@ -481,21 +481,142 @@ pub fn (f: &File) readPages(off: int, dst: mut &[][]byte): Result[Unit, lexdb_ba
     }
 }
 
+// Small pool of reusable 4 KiB-aligned C I/O buffers (for O_DIRECT) and reusable
+// []byte slabs (for buffered readPagesFlat) so hot cold scans avoid both glibc
+// mmap()/munmap() TLB shootdowns AND 480 MB of array(n, byte(0)) zero-fills + copyOut!
+type IoBufPool = record { bufs: []ptr; caps: []int; slabs: [][]byte }
+
+var IO_POOL: once task.Shared[IoBufPool]
+
+fn ioPool(): task.Shared[IoBufPool] {
+    if !IO_POOL.isSet() { IO_POOL.set(task.shared(IoBufPool{bufs: [], caps: [], slabs: []})) }
+    return IO_POOL.get().share()
+}
+
+type IoBuf = record { p: ptr; cap: int }
+
+fn acquireIoBuf(n: int): IoBuf {
+    var got = nullPtr()
+    var gotCap = 0
+    ioPool().with(fn(pl: mut &IoBufPool) {
+        var best = -1
+        var bestCap = 0
+        for i in 0..len(pl.bufs) {
+            let cap = pl.caps[i]
+            if cap >= n && (best < 0 || cap < bestCap) {
+                best = i
+                bestCap = cap
+            }
+        }
+        if best >= 0 {
+            let last = len(pl.bufs) - 1
+            got = pl.bufs[best]
+            gotCap = bestCap
+            pl.bufs[best] = pl.bufs[last]
+            pl.caps[best] = pl.caps[last]
+            let d0 = pop(mut &pl.bufs)
+            let d1 = pop(mut &pl.caps)
+        }
+    })
+    if got != nullPtr() { return IoBuf{p: got, cap: gotCap} }
+    var buf = nullPtr()
+    if posix_memalign(mut &buf, PAGE, n) != 0 { panic("lexdb: out of memory (an I/O buffer)") }
+    return IoBuf{p: buf, cap: n}
+}
+
+fn releaseIoBuf(b: IoBuf) {
+    var kept = false
+    if b.cap <= 1048576 {
+        ioPool().with(fn(pl: mut &IoBufPool) {
+            if len(pl.bufs) < 32 {
+                append(mut &pl.bufs, b.p)
+                append(mut &pl.caps, b.cap)
+                kept = true
+            }
+        })
+    }
+    if !kept { freeMem(b.p) }
+}
+
+fn acquireSlab(n: int): []byte {
+    var got: []byte = []
+    var found = false
+    ioPool().with(fn(pl: mut &IoBufPool) {
+        var best = -1
+        var bestCap = 0
+        for i in 0..len(pl.slabs) {
+            let cap = len(pl.slabs[i])
+            if cap >= n && (best < 0 || cap < bestCap) {
+                best = i
+                bestCap = cap
+            }
+        }
+        if best >= 0 {
+            let last = len(pl.slabs) - 1
+            got = replace(mut &pl.slabs[best], [])
+            if best != last { pl.slabs[best] = replace(mut &pl.slabs[last], []) }
+            let d0 = pop(mut &pl.slabs)
+            found = true
+        }
+    })
+    if found { return got }
+    let allocN = if n < 256 * PAGE { 256 * PAGE } else { n }
+    return array(allocN, byte(0))
+}
+
+// Returns a large readPagesFlat slab to the pool for reuse on the next read-ahead batch.
+pub fn recycleFlat(var b: []byte) {
+    let n = len(b)
+    if n < 256 * PAGE || n > 2097152 { return }
+    ioPool().with(fn(pl: mut &IoBufPool) {
+        if len(pl.slabs) < 32 {
+            append(mut &pl.slabs, replace(mut &b, []))
+        }
+    })
+}
+
+// Reads np consecutive pages from off into one contiguous []byte (len >= np * PAGE;
+// callers read [0..np * PAGE]). Large runs (np > 8) reuse >= 1 MiB slabs; small runs
+// allocate exact small buffers so concurrent scattered point reads never allocate 1 MiB!
+pub fn (f: &File) readPagesFlat(off: int, np: int): Result[[]byte, lexdb_base.DbErr] {
+    let n = np * PAGE
+    try alignedCheck(off, n, "read")
+    var out = if np > 8 { acquireSlab(n) } else { array(n, byte(0)) }
+    match f {
+        File.Real(fd, buffered) {
+            let io = acquireIoBuf(n)
+            let got = if buffered { fs.pread(int(fd), io.p, n, off) } else { fs.preadDirect(int(fd), io.p, n, off) }
+            if got < 0 {
+                releaseIoBuf(io)
+                recycleFlat(out)
+                return Err(lexdb_base.ioErr("pread", -got))
+            }
+            if got > 0 { copyOut(mut &out[0..got], io.p, 0, got) }
+            for i in got..n { out[i] = 0 }
+            releaseIoBuf(io)
+            return Ok(out)
+        }
+        File.Sim(_, _) {
+            for j in 0..np { try f.read(off + j * PAGE, mut &out[j * PAGE..(j + 1) * PAGE], PAGE) }
+            return Ok(out)
+        }
+    }
+}
+
 // Reads n bytes at off into dst[0..n). Past the end of the file the bytes
 // are zeros.
 pub fn (f: &File) read(off: int, dst: mut &[byte], n: int): Result[Unit, lexdb_base.DbErr] {
     try alignedCheck(off, n, "read")
     match f {
         File.Real(fd, buffered) {
-            var buf = nullPtr()
-            if posix_memalign(mut &buf, PAGE, n) != 0 { panic("lexdb: out of memory (an I/O buffer)") }
-            let got = if buffered { fs.pread(int(fd), buf, n, off) } else { fs.preadDirect(int(fd), buf, n, off) }
+            let io = acquireIoBuf(n)
+            let got = if buffered { fs.pread(int(fd), io.p, n, off) } else { fs.preadDirect(int(fd), io.p, n, off) }
             if got < 0 {
-                freeMem(buf)
+                releaseIoBuf(io)
                 return Err(lexdb_base.ioErr("pread", -got))
             }
-            copyOut(dst, buf, 0, got)
-            freeMem(buf)
+            if got > 0 { copyOut(dst, io.p, 0, got) }
+            releaseIoBuf(io)
             for i in got..n { dst[i] = 0 }
             return Ok(Unit{})
         }

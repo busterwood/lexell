@@ -20,7 +20,7 @@ LexDB follows the exact same **shared-nothing** architecture as the [Lexell lang
 - **Copy-on-write columnar B+trees.** Tables are stored as B+trees whose leaves pack rows column by column. Pages referenced by the last checkpoint are never overwritten in place, so power loss cannot corrupt a page and there is no doublewrite buffer, no full-page logging, and no undo pass on crash recovery. Commits arriving in the same event-loop turn automatically share one durable flush (`group commit`).
 - **One store for OLTP and analytics.** Point lookups traverse the B+tree straight to a row, while scans, filters, joins, and aggregations read only the columns a query needs and process them in vectorized batches through a cost-based optimizer and adaptive two-level hash aggregation.
 - **Strong consistency without blocking.** Read-write transactions run at `SERIALIZABLE` isolation by default (with opt-in `READ COMMITTED` in the PostgreSQL door). Read-only queries run against clean snapshots: readers never block writers, and writers never block readers.
-- **Scale reads across cores with read replicas.** Just as Lexell services scale across cores with separate worker processes, LexDB scales reads with shared-nothing read-replica processes (`lexdb ./data --replicas 3`). Replicas follow the master's write-ahead log in real time — staying within **0.13–0.17 ms median / 0.37–0.39 ms p99** under heavy mixed load — and route read-only clients using each protocol's native mechanism (`target_session_attrs`, `ApplicationIntent=ReadOnly`, Oracle read-only service).
+- **Scale reads across cores with read replicas.** Just as Lexell services scale across cores with separate worker processes, LexDB scales reads with shared-nothing read-replica processes (`lexdb ./data --replicas 3`). Replicas follow the master's write-ahead log in real time — staying within **0.17–0.20 ms median / 0.34–0.37 ms p99** under heavy mixed load — and route read-only clients using each protocol's native mechanism (`target_session_attrs`, `ApplicationIntent=ReadOnly`, Oracle read-only service).
 
 ---
 
@@ -70,7 +70,7 @@ See [SELECT ... WAIT](lexell/docs/lexdb/sql/postgresql/select-wait.md) and [WAIT
 
 In most databases (including PostgreSQL), materialized views are static snapshots that require expensive full `REFRESH` scans and force you to rewrite every application query to name the view. LexDB removes both limits across all three doors:
 
-- **Automatic incremental maintenance (`FAST`).** Inserts, updates, deletes, and bulk loads update only the affected summary rows in **under 1 ms** — supporting cascading multi-level rollup DAGs, composable **HyperLogLog++ / t-digest sketches** for approximate distinct counts and percentiles, and sharded append-only delta trees (`refresh = 'realtime'`) for high-contention hot keys (**23,280 durable commits/s**).
+- **Automatic incremental maintenance (`FAST`).** Inserts, updates, deletes, and bulk loads update only the affected summary rows in **under 1 ms** — supporting cascading multi-level rollup DAGs, composable **HyperLogLog++ / t-digest sketches** for approximate distinct counts and percentiles, and sharded append-only delta trees (`refresh = 'realtime'`) for high-contention hot keys (**23,367 durable commits/s**).
 - **Transparent query rewrite (`query_rewrite = true`).** Your application keeps querying the base tables unchanged; the planner automatically rewrites coarser rollups, filtered slices, `DATE_TRUNC` groupings, exact `COUNT(DISTINCT)` over MV keys, and dimension join-backs onto the materialized view.
 - **Automatic zone maps & five data skipping index types.** Every columnar table automatically tracks hierarchical min/max bounds for range and Top-N pruning, and optional per-block skipping indexes (`minmax`/`brin`, `set`, `bloom_filter`, `ngrambf`, `tokenbf`) prune wide-table scans — including leading-wildcard `LIKE '%substring%'` and `ILIKE` — with **zero OLTP write slowdown**.
 
@@ -133,11 +133,11 @@ On durable transactional writes, LexDB's lock-free `io_uring` event loop with gr
 
 | OLTP workload (1M rows, 3.8 GHz) | LexDB | PostgreSQL 18 | Takeaway |
 |---|---:|---:|---|
-| **Durable updates** (`pgbench`, 1–32 clients) | **3.9k / 18.0k / 66.3k/s** | 1.6k / 6.7k / 24.8k/s | **2.48–2.68× faster**; commit latency **0.42 ms** median / **0.90–0.94 ms** p99 |
-| **Durable updates** (`sysbench`, non-indexed / indexed, 32t) | **57.5k/s** / **29.7k/s** | 23.0k/s / 21.0k/s | **2.50–3.18× faster** non-indexed; **1.41–2.92× faster** indexed |
-| **Point selects** (1 client, `pgbench` / `sysbench`) | **82.0k/s** / **75.8k/s** | 64.0k/s / 65.1k/s | **1.28×** (`pgbench`) / **1.16×** (`sysbench`) faster (`0.01 ms` p95) |
-| **Point selects — 3 read replicas** (32 clients, 4 cores) | **465–476k/s** (`pgbench`) / **430.4k/s** (`sysbench`) | 326.6k/s / 334.1k/s (4 cores) | **1.42–1.46×** (`pgbench`, half the CPU/op); **1.29×** (`sysbench`, 42% less CPU) |
-| **Mixed load** (replica selects + master writes, 4 cores) | **385–392k/s** reads + **14.8–15.7k/s** writes | — | Replica lag stays at **0.13–0.17 ms** median, **0.37–0.39 ms** p99 |
+| **Durable updates** (`pgbench`, 1–32 clients) | **4.0k / 18.1k / 66.7k/s** | 1.6k / 6.7k / 25.0k/s | **2.48–2.69× faster**; commit latency **0.42 ms** median / **0.67–0.68 ms** p99 |
+| **Durable updates** (`sysbench`, non-indexed / indexed, 32t) | **58.1k/s** / **33.3k/s** | 23.0k/s / 21.0k/s | **2.53–3.17× faster** non-indexed; **1.59–2.91× faster** indexed |
+| **Point selects** (1 client, `pgbench` / `sysbench`) | **82.8k/s** / **74.8k/s** | 64.3k/s / 65.1k/s | **1.29×** (`pgbench`) / **1.15×** (`sysbench`) faster (`0.01 ms` p95) |
+| **Point selects — 3 read replicas** (32 clients, 4 cores) | **475–480k/s** (`pgbench`) / **431.3k/s** (`sysbench`) | 321.3k/s / 334.1k/s (4 cores) | **1.48–1.49×** (`pgbench`, half the CPU/op); **1.29×** (`sysbench`, 42% less CPU) |
+| **Mixed load** (replica selects + master writes, 4 cores) | **384–385k/s** reads + **16.9–17.0k/s** writes | — | Replica lag stays at **0.17–0.20 ms** median, **0.34–0.37 ms** p99 |
 
 ### 2. OLAP analytics and bulk loads
 
@@ -145,11 +145,11 @@ With **no materialized views and no explicit skipping indexes**, LexDB's AVX2-ve
 
 | OLAP & load workload (3.8 GHz) | LexDB | PostgreSQL 18 | Takeaway |
 |---|---:|---:|---|
-| **TPC-H SF1** (22 queries, 4 cores via `par.map`) | **3.21 s** *(4.67 s CPU)* | 9.23 s (4 proc) *(15.50 s 1c CPU)* | **2.88× faster** than 4-process PG overall (`0.48×` geomean, 18/22 faster; `q1` **259 ms** — **3.43×**, `q6` **104 ms** — **1.97×**, `q9` **317 ms** — **2.55×**, `q13` **238 ms** — **4.25×**, `q18` **100 ms** — **29.3×**); **3.32× less total CPU** |
-| **ClickBench 1M** (43 queries, 105 cols, 4 cores via `par.map`) | **4.62 s** *(6.77 s CPU)* | 11.40 s (4 proc) *(23.12 s 1c CPU)* | **2.47× faster** than 4-process PG (**43/43** faster, `0.50×` geomean, no MVs); **3.41× less total CPU** (`0.28×` geomean) |
-| **35 Analytic Queries** (1M rows, 4 cores via `par.map`) | **0.34× CPU / 0.58× wall** | 1 core / 4 proc | **2.92× less total CPU** than 1-core PG (**35/35** ahead of PG1 on wall); **1.72× faster** geomean wall time than 4-process PG (**32/35** level or ahead, summed **3,257** vs 4,770 ms) |
-| **Selective star-schema joins** (1M fact rows, 6 patterns, 1 core) | **0.08–84.0 ms** | 0.18–77.1 ms (1 core) / 0.18–48.9 ms (4 proc) | **4.26×** vs PG1 / **2.37×** vs PG4 (geomean); `J6` **0.49 ms** (**50.7×** PG4), `J5` **6.83 ms** (**3.68×** PG4) |
-| **Bulk `\copy` loads** (5 cases, 1M–10M rows) | **0.30–3.20 s** | 0.71–8.01 s | **1.26–2.53× faster** on every workload (`225–2,104 MB` peak RSS) |
+| **TPC-H SF1** (22 queries, 4 cores via `par.map`) | **3.15 s** *(4.64 s CPU)* | 9.23 s (4 proc) *(15.50 s 1c CPU)* | **2.93× faster** than 4-process PG overall (`0.47×` geomean, 18/22 faster; `q1` **251 ms** — **3.54×**, `q6` **97 ms** — **2.13×**, `q9` **317 ms** — **2.54×**, `q13` **223 ms** — **4.53×**, `q18` **100 ms** — **29.3×**); **3.34× less total CPU** |
+| **ClickBench 1M** (43 queries, 105 cols, 4 cores via `par.map`) | **4.25 s** *(6.38 s CPU)* | 11.40 s (4 proc) *(23.12 s 1c CPU)* | **2.68× faster** than 4-process PG (**43/43** faster, `0.44×` geomean, no MVs); **3.62× less total CPU** (`0.25×` geomean) |
+| **35 Analytic Queries** (1M rows, 4 cores via `par.map`) | **0.35× CPU / 0.59× wall** | 1 core / 4 proc | **2.89× less total CPU** than 1-core PG (**35/35** ahead of PG1 on wall); **1.70× faster** geomean wall time than 4-process PG (**32/35** level or ahead, summed **3,249** vs 4,770 ms) |
+| **Selective star-schema joins** (1M fact rows, 6 patterns, 1 core) | **0.70–78.15 ms** | 0.18–77.1 ms (1 core) / 0.18–48.9 ms (4 proc) | **2.56×** vs PG1 / **1.43×** vs PG4 (geomean); `J6` **0.70 ms** (**35.1×** PG4), `J5` **6.87 ms** (**3.66×** PG4) |
+| **Bulk `\copy` loads** (5 cases, 1M–10M rows) | **0.30–3.18 s** | 0.71–8.01 s | **1.27–2.53× faster** on every workload (`225–2,104 MB` peak RSS) |
 
 ### 3. Property graphs (SQL/PGQ)
 
@@ -157,15 +157,15 @@ Measured single-core / single-thread (`cpu-boost off`, 3.8 GHz) with 100% exact 
 
 | Graph benchmark (1 core / 1 thread) | LexDB | PostgreSQL 18 | DuckDB 2.0 + DuckPGQ | Kùzu 0.11 | Neo4j 5.26 CE |
 |---|---:|---:|---:|---:|---:|
-| **Social-graph suite** (11 queries, 100k vertices / 1.1M edges, incl. `ANY SHORTEST`) | **0.52 s** | 5.66 s | 0.96 s | 1.37 s | — |
-| **LDBC LSQB SF0.1** (9 queries, 432k vertices / 2.1M edges) | **0.56 s** | 3.93 s *(8/9, Q9 timeout)* | **0.24 s** *(+PK/FK)* | 3.95 s | 7.60 s |
-| **LDBC LSQB SF1** (9 queries, 4.0M vertices / 22.2M edges) | **9.25 s** | 98.1 s *(8/9, Q9 timeout)* | **4.56 s** *(+PK/FK)* | 105.0 s | 156.0 s |
+| **Social-graph suite** (11 queries, 100k vertices / 1.1M edges, incl. `ANY SHORTEST`) | **0.49 s** | 5.66 s | 0.96 s | 1.37 s | — |
+| **LDBC LSQB SF0.1** (9 queries, 432k vertices / 2.1M edges) | **0.55 s** | 3.93 s *(8/9, Q9 timeout)* | **0.24 s** *(+PK/FK)* | 3.95 s | 7.60 s |
+| **LDBC LSQB SF1** (9 queries, 4.0M vertices / 22.2M edges) | **8.63 s** | 98.1 s *(8/9, Q9 timeout)* | **4.56 s** *(+PK/FK)* | 105.0 s | 156.0 s |
 
-On the **11-query social-graph suite** (local traversals, triangles, and shortest paths), LexDB is the **fastest of all four engines** (`0.52 s` total — **1.86× faster than DuckPGQ**, **2.64× faster than Kùzu**, **10.9× faster than PG1**; `0.43 ms` warm / `0.74 ms` cold 5-hop shortest path, `230 ms` 1M-edge triangles; geomean **7.18×** vs PG1, **2.82×** vs DuckPGQ, **5.40×** vs Kùzu). On **LDBC LSQB** (pure full-graph analytical pattern counting), in-memory DuckDB 2.0 + DuckPGQ (with matching `PRIMARY KEY` / `FOREIGN KEY` constraints) leads overall, while LexDB is **#2 overall and #1 among disk-backed transactional & graph databases** (`9.25 s` at SF1), beating PostgreSQL 18 (**6.90×** geomean on completed queries), Kùzu (**3.42×** geomean, **11.35×** total), and Neo4j Community (**13.53×** geomean, **16.87×** total), and ranking **#1 fastest of all five engines** on `Q6` at both SF1 (`127.0 ms` — **4.48× faster than DuckPGQ+FK**) and SF0.1 (`13.0 ms` — **1.52× faster than DuckPGQ+FK**). See **[Property graphs in LexDB](lexell/docs/lexdb/property-graphs.md)** for full query-by-query tables and methodology.
+On the **11-query social-graph suite** (local traversals, triangles, and shortest paths), LexDB is the **fastest of all four engines** (`487.6 ms` total — **1.97× faster than DuckPGQ**, **2.80× faster than Kùzu**, **11.61× faster than PG1**; `0.44 ms` warm / `0.72 ms` cold 5-hop shortest path, `213.1 ms` 1M-edge triangles; geomean **7.57×** vs PG1, **2.97×** vs DuckPGQ, **5.68×** vs Kùzu). On **LDBC LSQB** (pure full-graph analytical pattern counting), in-memory DuckDB 2.0 + DuckPGQ (with matching `PRIMARY KEY` / `FOREIGN KEY` constraints) leads overall, while LexDB is **#2 overall and #1 among disk-backed transactional & graph databases** (`8.63 s` at SF1), beating PostgreSQL 18 (**7.42×** geomean on completed queries), Kùzu (**3.66×** geomean, **12.16×** total), and Neo4j Community (**14.51×** geomean, **18.07×** total), and ranking **#1 fastest of all five engines** on `Q6` at both SF1 (`122.9 ms` — **4.63× faster than DuckPGQ+FK**) and SF0.1 (`12.1 ms` — **1.62× faster than DuckPGQ+FK**). See **[Property graphs in LexDB](lexell/docs/lexdb/property-graphs.md)** for full query-by-query tables and methodology.
 
-**True disk-cold I/O (`drop_caches=3` before every query):** On cold NVMe runs, LexDB's single-file columnar storage beats PostgreSQL 18 by **2.29× on TPC-H SF1** (`17.41 s` vs `39.86 s`, up to `14.2×` on `q20`) and **8.63× on Social Graph 11q** (`944.6 ms` vs `8,150.6 ms`, **11/11** queries faster), while PostgreSQL leads cold single-table full scans on 105-column ClickBench (`21.83 s` vs `35.18 s`, where PG's 4 workers read concurrently while LexDB currently reads B+tree leaves serially before parallel decoding) and cold first-touch queries on tables carrying explicit Bloom skipping indexes (which eagerly load companion trees from disk; see [LexDB performance](lexell/docs/lexdb/performance.md#true-disk-cold-benchmarks-drop_caches3)).
+**True disk-cold I/O (`drop_caches=3` before every query):** On cold NVMe runs, LexDB's single-file columnar storage + parallel slab `io_uring` read-ahead + `par.map` page decode beats PostgreSQL 18 across all three flagship cold suites: **3.19× faster on TPC-H SF1** (`12.48 s` vs `39.86 s`, **18/22** queries faster, up to `16.7×` on `q20`), **9.31× faster on Social Graph 11q** (`875.8 ms` vs `8,150.6 ms`, **11/11** queries faster), and **1.15× faster on 105-column ClickBench 1M** (`18.97 s` vs `21.83 s`, **26/43** queries faster, up to `2.78×` on `q28`); meanwhile, cold first-touch queries on tables with explicit skipping indexes load only queried companion index trees lazily (`720–1,149 ms` on ClickBench `q19`–`q23`, see [LexDB performance](lexell/docs/lexdb/performance.md#true-disk-cold-benchmarks-drop_caches3)).
 
-**Where PostgreSQL is ahead today:** Multi-threaded reads against a single LexDB process (before adding replicas), multi-statement read-write transaction blocks under high concurrency, and cold single-table parallel NVMe reads.
+**Where PostgreSQL is ahead today:** Multi-threaded reads against a single LexDB process (before adding replicas) and multi-statement read-write transaction blocks under high concurrency.
 
 ---
 
@@ -177,16 +177,16 @@ Out-of-the-box speed is only half the story. Two built-in features let you turn 
 
 In most databases, materialized views are static snapshots that require expensive full refreshes and require rewriting every query to name the view. LexDB removes both limits:
 
-1. **Sub-millisecond incremental maintenance (`FAST`).** Inserts, updates, deletes, and bulk loads update only the affected summary rows automatically — typically in **under 1 ms** instead of rescanning millions of rows. High-contention hot keys can use sharded append-only delta trees (`ON QUERY COMPUTATION`) to sustain **23,280 durable commits/s** across 16 concurrent writers with zero serialization conflicts.
+1. **Sub-millisecond incremental maintenance (`FAST`).** Inserts, updates, deletes, and bulk loads update only the affected summary rows automatically — typically in **under 1 ms** instead of rescanning millions of rows. High-contention hot keys can use sharded append-only delta trees (`ON QUERY COMPUTATION`) to sustain **23,367 durable commits/s** across 16 concurrent writers with zero serialization conflicts.
 2. **Transparent query rewrite (`ENABLE QUERY REWRITE`).** Your application keeps querying the base tables as usual. When the planner sees that a fresh materialized view already holds the answer (or can be rolled up, filtered, date-truncated, or joined to a dimension table to produce it), it rewrites the query onto the view automatically.
 
 It also supports **cascading multi-level rollup DAGs** and **composable HyperLogLog++ / t-digest sketches** for incremental approximate distinct counts and percentiles.
 
 | Benchmark (1M rows, 3.8 GHz) | Without MVs | With MVs (unmodified queries) | Live write cost |
 |---|---:|---:|---|
-| **ClickBench 1M** (43 queries, +8 general MVs) | 4.62 s | 21 of 43 queries transparently rewritten to **0.50–143.4 ms** (geomean `0.05×` PG1 / `0.11×` PG4 across all 43) | 1 / 100 new rows updating all 8 MVs live: **4.41 / 10.30 ms** |
-| **35 Analytic Queries** (+4 general MVs) | geomean `0.35×` PG1 / `0.58×` PG4 | 9 aggregate & join queries drop to **4–6 ms** (geomean **`0.24×` PG1 / `0.40×` PG4**) | 1 / 100 / 1,000 new rows updating all 4 MVs live: **4.65 / 8.55 / 30.69 ms** vs PG `REFRESH` **892 / 295 ms** |
-| **Grouped / Sketch / 3-level DAG** | 10.7 ms grouped / 236.2 ms sketch | **0.18 ms** (59×) / **0.61 ms** (387×) / **0.09 ms** | 1-row `FAST` update: **0.47–0.50 ms** vs PG `REFRESH` **60–369 ms** (**119–738× faster**) |
+| **ClickBench 1M** (43 queries, +8 general MVs) | 4.25 s | 21 of 43 queries transparently rewritten to **0.46–139.75 ms** (geomean `0.03×` rewritten / `0.11×` all 43 vs PG4) | 1 / 100 new rows updating all 8 MVs live: **4.29 / 9.89 ms** |
+| **35 Analytic Queries** (+4 general MVs) | geomean `0.35×` PG1 / `0.59×` PG4 | 9 aggregate & join queries drop to **3–4 ms** (geomean **`0.20×` PG1 / `0.32×` PG4**) | 1 / 100 / 1,000 new rows updating all 4 MVs live: **4.73 / 6.80 / 23.10 ms** vs PG `REFRESH` **701 / 243 ms** |
+| **Grouped / Sketch / 3-level DAG** | 9.54 ms grouped / 228.5 ms sketch | **0.18 ms** (53×) / **0.55 ms** (415×) / **0.07 ms** | 1-row `FAST` update: **0.45–0.50 ms** vs PG `REFRESH` **59–360 ms** (**118–735× faster**) |
 
 Read the user guide: **[Materialized views and transparent query rewrite](lexell/docs/lexdb/materialized-views.md)**.
 

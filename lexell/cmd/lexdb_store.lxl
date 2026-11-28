@@ -16,6 +16,7 @@
 // next checkpoint writes it to a new page (copy on write): its old page is
 // freed once that checkpoint's meta page is durable.
 import "task"
+import "par"
 import "hash"
 import "binary"
 import "collections"
@@ -434,6 +435,7 @@ pub type Txn = record {
     // growing its runs, not starting again at AHEAD_MIN.
     raTree: int
     ra: int
+    coldLoads: int              // read-ahead loads performed on raTree in this transaction
     fsnap: []RepPin             // on a replica: its follower snapshot, from its first read to its end (or its drop)
     lockId: int                 // its row locks' owner (9.86); 0 none yet
     held: []str                 // the rows it has locked ("tree:key")
@@ -464,7 +466,7 @@ pub type Txn = record {
 
 pub fn begin(): Txn {
     return Txn{reads: [], writes: [], cuts: [], idxTrees: [], idx: [], runs: [], sortedN: [], created: [], snap: -1, snapSeq: 0, snapTrees: newFastMap(), snapLate: 0, track: false, live: false, lazySnap: false, rc: false, sql: lexdb_session.newSqlTxn(), now: time.now().unixMicros(),
-               raTree: -1, ra: AHEAD_MIN, fsnap: [], lockId: 0, held: [], quiet: false, openEnd: false,
+               raTree: -1, ra: AHEAD_MIN, coldLoads: 0, fsnap: [], lockId: 0, held: [], quiet: false, openEnd: false,
                tmp: "", tmpDdl: false, onCommit: [], sortedTrees: [], visCap: -1}
 }
 
@@ -1383,15 +1385,40 @@ fn (db: mut &Db) install(r: LoadReq, b: &[]byte): Result[Unit, lexdb_base.DbErr]
     return Ok(Unit{})
 }
 
-// install, evicting nothing: loadMany evicts once after its pages (each
-// install's sweep would clear the reference bits the ones before it set).
-fn (db: mut &Db) installOnly(r: LoadReq, b: &[]byte): Result[Unit, lexdb_base.DbErr] {
+// install, evicting nothing: loadMany / loadAhead evict once after their pages
+// (each install's sweep would clear the reference bits the ones before it set).
+fn (db: mut &Db) installOnly(r: LoadReq, b: &[byte]): Result[Unit, lexdb_base.DbErr] {
     let s = r.slot
     if !db.meta[s].used || db.meta[s].gen != r.gen || db.meta[s].loaded || db.meta[s].disk != r.page {
         return Ok(Unit{})
     }
-    try lexdb_page.check(b, r.page, lexdb_page.T_ANY)
-    var n = lexdb_page.decodeNode(b)
+    let d = try lexdb_page.checkDecode(b, r.page, lexdb_page.T_ANY)
+    db.installDecoded(r, d)
+    return Ok(Unit{})
+}
+
+// Ensures a loaded column leaf's directory (cdir) is parsed before callers that read leaf.dir.
+fn (db: mut &Db) ensureLeafDir(s: int, v: int) {
+    if v == -1 {
+        let f = db.meta[s].frame
+        if len(db.pool[f].cols) > 0 && len(db.pool[f].cdir) == 0 {
+            db.pool[f].ensureCdir()
+            db.recost(s)
+        }
+        return
+    }
+    if len(db.hist[s][v].node) > 0 && len(db.hist[s][v].node[0].cols) > 0 && len(db.hist[s][v].node[0].cdir) == 0 {
+        db.hist[s][v].node[0].ensureCdir()
+    }
+}
+
+// Installs a node already verified and decoded (outside st.sh.with, e.g. via par.map).
+fn (db: mut &Db) installDecoded(r: LoadReq, dec: lexdb_page.DecodedPage) {
+    let s = r.slot
+    if !db.meta[s].used || db.meta[s].gen != r.gen || db.meta[s].loaded || db.meta[s].disk != r.page {
+        return
+    }
+    var n = lexdb_page.intoNode(dec)
     if !n.leaf {
         for i in 0..len(n.kids) {
             let k = db.allocSlot()
@@ -1406,7 +1433,6 @@ fn (db: mut &Db) installOnly(r: LoadReq, b: &[]byte): Result[Unit, lexdb_base.Db
     db.loadedCount += 1
     db.recost(s)
     db.loads += 1
-    return Ok(Unit{})
 }
 
 // Loads the page of a slot that is not in memory (parks).
@@ -1420,20 +1446,24 @@ fn (st: &Store) load(slot: int): Result[Unit, lexdb_base.DbErr] {
     if r.page < 0 { return Err(lexdb_base.err(lexdb_base.S_INTERNAL, "load: a slot without a page")) }
     var b = array(PAGE, byte(0))
     try f.read(r.page * PAGE, mut &b[0..PAGE], PAGE)
-    var res: Result[Unit, lexdb_base.DbErr] = Ok(Unit{})
-    st.sh.with(fn(db: mut &Db) { res = db.install(r, &b) })
-    return res
+    var dec = try lexdb_page.checkDecode(&b, r.page, lexdb_page.T_ANY)
+    st.sh.with(fn(db: mut &Db) {
+        db.installDecoded(r, replace(mut &dec, lexdb_page.emptyDecoded()))
+        db.maybeEvict()
+    })
+    return Ok(Unit{})
 }
 
 // Read-ahead (9.51): a scan that needs a page loads it with the pages of
-// the leaves after it under the same parent, when those are not in memory
-// and are at the pages after its own, in one read. Checkpoints write a
-// tree's leaves in key order, so a run is most of a parent's children. A
-// scan's first read is AHEAD_MIN pages, each next one twice its last, up to
-// AHEAD_MAX (256 KiB): a short scan reads little ahead, a long one reads
-// at the disk's sequential speed. A lookup reads its one page (load).
+// the leaves after it under the same parent (and contiguous sibling parents),
+// when those are not in memory and are at the pages after its own. Checkpoints
+// write a tree's leaves in key order, so a run is most of a parent's children.
+// A scan's first read is AHEAD_MIN pages, each next one twice its last, up to
+// AHEAD_MAX (2 MiB): a short scan reads little ahead, a long one reads at the
+// NVMe's parallel speed and decodes pages across cores via par.map.
 const AHEAD_MIN = 8
-const AHEAD_MAX = 64
+const AHEAD_MAX = 512
+const AHEAD_CHUNK = 256         // up to 1 MiB per concurrent io_uring pread (covers full ~150-212 page leaf runs in 1 call)
 
 // The slots to read from kids[i] on, when kids[i] is not in memory: those
 // in a row whose pages follow its own, at most max.
@@ -1457,6 +1487,74 @@ fn (db: &Db) runAt(kids: &[]int, i: int, most: int): []LoadReq {
     return out
 }
 
+// Collects a contiguous run of unloaded disk pages starting at the current
+// parent's child pat, seamlessly continuing across already-loaded sibling parents
+// on the ancestor stack up to most pages (at most cacheBytes / (32 * PAGE)).
+fn (db: mut &Db) runAcross(pslot: &[]int, pver: &[]int, pidx: &[]int, snap: bool, snapSeq: int, most: int): []LoadReq {
+    var out: []LoadReq = []
+    let depth = len(pslot)
+    if depth == 0 { return out }
+    let max = min(most, db.opts.cacheBytes / (32 * PAGE))
+    if max <= 0 { return out }
+    var curS = pslot[depth - 1]
+    var curV = pver[depth - 1]
+    var curI = pidx[depth - 1]
+    let kids0 = &(if snap { db.snapNode(curS, curV) } else { &db.pool[db.meta[curS].frame] }).kids
+    if curI < 0 || curI >= len(kids0) { return out }
+    let p0 = db.meta[kids0[curI]].disk
+    if p0 < 0 { return out }
+    var ps: []int = collections.copyOf(pslot)
+    var pv: []int = collections.copyOf(pver)
+    var pi: []int = collections.copyOf(pidx)
+    while len(out) < max {
+        let top = len(ps) - 1
+        let kids = &(if snap { db.snapNode(ps[top], pv[top]) } else { &db.pool[db.meta[ps[top]].frame] }).kids
+        var j = pi[top]
+        while j < len(kids) && len(out) < max {
+            let s = kids[j]
+            if !db.meta[s].used || db.meta[s].loaded || db.meta[s].disk != p0 + len(out) { return out }
+            append(mut &out, db.loadReq(s))
+            j += 1
+        }
+        if len(out) >= max { break }
+        // Advance to next loaded sibling parent at the same level.
+        let _d0 = pop(mut &ps)
+        let _d1 = pop(mut &pv)
+        let _d2 = pop(mut &pi)
+        var advanced = false
+        while len(ps) > 0 {
+            let t = len(ps) - 1
+            let pn = if snap { db.snapNode(ps[t], pv[t]) } else { &db.pool[db.meta[ps[t]].frame] }
+            if pi[t] + 1 < len(pn.kids) {
+                pi[t] += 1
+                var cs = pn.kids[pi[t]]
+                while len(ps) < depth {
+                    var cv = -1
+                    if snap {
+                        cv = db.verOf(cs, snapSeq)
+                        if cv < -1 { return out }
+                    } else {
+                        if !db.meta[cs].loaded { return out }
+                    }
+                    let cn = if snap { db.snapNode(cs, cv) } else { &db.pool[db.meta[cs].frame] }
+                    if cn.leaf { return out }
+                    append(mut &ps, cs)
+                    append(mut &pv, cv)
+                    append(mut &pi, 0)
+                    if len(ps) < depth { cs = cn.kids[0] }
+                }
+                advanced = true
+                break
+            }
+            let _e0 = pop(mut &ps)
+            let _e1 = pop(mut &pv)
+            let _e2 = pop(mut &pi)
+        }
+        if !advanced { break }
+    }
+    return out
+}
+
 // The run of slots to read for slot need, which descend reached under
 // parent par (live tree) by key k: runAt there, if need is its child at k.
 fn (db: &Db) runFor(par: int, k: &str, need: int, max: int): []LoadReq {
@@ -1469,31 +1567,166 @@ fn (db: &Db) runFor(par: int, k: &str, need: int, max: int): []LoadReq {
     return db.runAt(&pn.kids, i, max)
 }
 
+type FlatRead = record { f: lexdb_disk.File; page: int; n: int }
+
+fn readFlatOne(r: FlatRead): Result[[]byte, lexdb_base.DbErr] {
+    return r.f.readPagesFlat(r.page * PAGE, r.n)
+}
+
+type DecodeChunk = record { raw: []byte; page0: int; n: int; pts: []int }
+
+fn checkChunkHeaders(c: mut &DecodeChunk): Result[Unit, lexdb_base.DbErr] {
+    var pts: []int = array(c.n, 0)
+    for j in 0..c.n {
+        let off = j * PAGE
+        pts[j] = try lexdb_page.checkHeader(&c.raw[off..off + PAGE], c.page0 + j, lexdb_page.T_ANY)
+    }
+    c.pts = pts
+    return Ok(Unit{})
+}
+
+type DecodeRes = record { ok: bool; err: lexdb_base.DbErr; pages: []lexdb_page.DecodedPage }
+
+fn emptyDecodeRes(): DecodeRes {
+    return DecodeRes{ok: true, err: lexdb_base.err("", ""), pages: []}
+}
+
+fn decodeChunkRes(c: &DecodeChunk): DecodeRes {
+    var out: []lexdb_page.DecodedPage = withCapacity(c.n)
+    for j in 0..c.n {
+        let off = j * PAGE
+        match lexdb_page.decodeChecked(&c.raw[off..off + PAGE], c.page0 + j, c.pts[j]) {
+            Ok(nd) { append(mut &out, nd) }
+            Err(e) { return DecodeRes{ok: false, err: e, pages: []} }
+        }
+    }
+    return DecodeRes{ok: true, err: lexdb_base.err("", ""), pages: out}
+}
+
+type DecodeSpan = value record { a: int; b: int }
+
+fn decodeSpanRes(c: &DecodeChunk, sp: &DecodeSpan): DecodeRes {
+    var ns: []lexdb_page.DecodedPage = withCapacity(sp.b - sp.a)
+    for j in sp.a..sp.b {
+        let off = j * PAGE
+        match lexdb_page.decodeChecked(&c.raw[off..off + PAGE], c.page0 + j, c.pts[j]) {
+            Ok(nd) { append(mut &ns, nd) }
+            Err(e) { return DecodeRes{ok: false, err: e, pages: []} }
+        }
+    }
+    return DecodeRes{ok: true, err: lexdb_base.err("", ""), pages: ns}
+}
+
+// Checks headers (CRC32C) and decodes chunks of contiguous pages, fanning out
+// across CPU cores via par.map when worthwhile.
+fn decodeChunks(chunks: mut &[]DecodeChunk, totalPages: int): Result[[]lexdb_page.DecodedPage, lexdb_base.DbErr] {
+    for i in 0..len(chunks) { try checkChunkHeaders(mut &chunks[i]) }
+    var all: []lexdb_page.DecodedPage = withCapacity(totalPages)
+    if len(chunks) > 1 && totalPages >= 64 && par.threads() > 1 {
+        let cview: &[]DecodeChunk = chunks
+        var res = par.map(cview, fn(c: &DecodeChunk): DecodeRes {
+            return decodeChunkRes(c)
+        })
+        for i in 0..len(res) {
+            if !res[i].ok { return Err(res[i].err.clone()) }
+            for j in 0..len(res[i].pages) {
+                append(mut &all, replace(mut &res[i].pages[j], lexdb_page.emptyDecoded()))
+            }
+        }
+        return Ok(all)
+    }
+    if len(chunks) == 1 && totalPages >= 16 && par.threads() > 1 {
+        let nth = par.threads()
+        let parts = min(nth * 2, totalPages / 8)
+        if parts > 1 {
+            var spans: []DecodeSpan = withCapacity(parts)
+            let step = (totalPages + parts - 1) / parts
+            var s0 = 0
+            while s0 < totalPages {
+                let s1 = min(s0 + step, totalPages)
+                append(mut &spans, DecodeSpan{a: s0, b: s1})
+                s0 = s1
+            }
+            let c0: &DecodeChunk = &chunks[0]
+            var res = par.map(&spans, fn(sp: &DecodeSpan): DecodeRes {
+                return decodeSpanRes(c0, sp)
+            })
+            for i in 0..len(res) {
+                if !res[i].ok { return Err(res[i].err.clone()) }
+                for j in 0..len(res[i].pages) {
+                    append(mut &all, replace(mut &res[i].pages[j], lexdb_page.emptyDecoded()))
+                }
+            }
+            return Ok(all)
+        }
+    }
+    for i in 0..len(chunks) {
+        var r = decodeChunkRes(&chunks[i])
+        if !r.ok { return Err(r.err.clone()) }
+        for j in 0..len(r.pages) {
+            append(mut &all, replace(mut &r.pages[j], lexdb_page.emptyDecoded()))
+        }
+    }
+    return Ok(all)
+}
+
 // Loads slot need, and the run read ahead with it (runAt) when there is
-// one: the pages in one read, installed together.
+// one: large runs issue concurrent 256 KiB reads, check & decode in parallel
+// via par.map outside st.sh.with, and install together with one eviction check.
 fn (st: &Store) loadAhead(need: int, run: &[]LoadReq): Result[Unit, lexdb_base.DbErr] {
     let n = len(run)
     if n <= 1 || run[0].slot != need { return st.load(need) }
     var f = lexdb_disk.File.Real(-1, false)
     st.sh.with(fn(db: mut &Db) { f = db.data.share() })
-    var bufs: [][]byte = []
-    for j in 0..n { append(mut &bufs, array(PAGE, byte(0))) }
-    try f.readPages(run[0].page * PAGE, mut &bufs)
-    var res: Result[Unit, lexdb_base.DbErr] = Ok(Unit{})
+    var chunks: []DecodeChunk = []
+    if n <= AHEAD_CHUNK {
+        let raw = try f.readPagesFlat(run[0].page * PAGE, n)
+        append(mut &chunks, DecodeChunk{raw: raw, page0: run[0].page, n: n, pts: []})
+    } else {
+        var batch: []FlatRead = []
+        var off = 0
+        while off < n {
+            let cnt = min(AHEAD_CHUNK, n - off)
+            append(mut &batch, FlatRead{f: f.share(), page: run[off].page, n: cnt})
+            off += cnt
+        }
+        let nChunks = len(batch)
+        var metaPage: []int = withCapacity(nChunks)
+        var metaN: []int = withCapacity(nChunks)
+        for i in 0..nChunks {
+            append(mut &metaPage, batch[i].page)
+            append(mut &metaN, batch[i].n)
+        }
+        var got: []Result[[]byte, lexdb_base.DbErr] = []
+        var res: Result[Unit, lexdb_base.DbErr] = Ok(Unit{})
+        task.scope(fn(sc: mut &task.Scope) {
+            var fs: []task.Future[Result[[]byte, lexdb_base.DbErr]] = []
+            while len(batch) > 0 { append(mut &fs, sc.start(readFlatOne, pop(mut &batch))) }
+            match task.all(fs) {
+                Ok(rs) { got = rs }
+                Err(_) { res = Err(lexdb_base.err(lexdb_base.S_INTERNAL, "load: a page read was cancelled")) }
+            }
+        })
+        try res
+        var ci = 0
+        while len(got) > 0 {
+            let g = pop(mut &got)
+            if g.isErr() { return Err(g.unwrapErr()) }
+            append(mut &chunks, DecodeChunk{raw: g.unwrap(), page0: metaPage[ci], n: metaN[ci], pts: []})
+            ci += 1
+        }
+    }
+    var nodes = try decodeChunks(mut &chunks, n)
+    for i in 0..len(chunks) { lexdb_disk.recycleFlat(replace(mut &chunks[i].raw, [])) }
     st.sh.with(fn(db: mut &Db) {
         for j in 0..n {
-            match db.install(run[j], &bufs[j]) {
-                Ok(_) {}
-                Err(x) {
-                    res = Err(x)
-                    return
-                }
-            }
+            db.installDecoded(run[j], replace(mut &nodes[j], lexdb_page.emptyDecoded()))
         }
         db.aheadReads += 1
         db.aheadPages += n
+        db.maybeEvict()
     })
-    return res
+    return Ok(Unit{})
 }
 
 // How many reads loadMany has in flight at a time.
@@ -1510,7 +1743,7 @@ fn readOne(r: PageRead): Result[[][]byte, lexdb_base.DbErr] {
 
 // Loads the slots not in memory among slots, READS_IN_FLIGHT reads at a
 // time. Their pages are read in order, and pages next to each other in
-// one read (at most AHEAD_MAX): a commit's leaves are scattered when its
+// one read (at most AHEAD_CHUNK): a commit's leaves are scattered when its
 // writes are, but a large commit's (its writes in key order: commitOrder)
 // are mostly a tree's leaves in a row, which checkpoints write in key
 // order (9.110). The cache is swept once, after all are in: they are
@@ -1540,7 +1773,7 @@ fn (st: &Store) loadMany(slots: &[]int): Result[Unit, lexdb_base.DbErr] {
     var i = 0
     while i < len(reqs) {
         var j = i + 1
-        while j < len(reqs) && j - i < AHEAD_MAX && reqs[j].page == reqs[j - 1].page + 1 { j += 1 }
+        while j < len(reqs) && j - i < AHEAD_CHUNK && reqs[j].page == reqs[j - 1].page + 1 { j += 1 }
         append(mut &runs, i)
         append(mut &runs, j - i)
         i = j
@@ -1550,17 +1783,23 @@ fn (st: &Store) loadMany(slots: &[]int): Result[Unit, lexdb_base.DbErr] {
         let rend = min(r + 2 * READS_IN_FLIGHT, len(runs))
         let at = runs[r]
         let end = runs[rend - 2] + runs[rend - 1]
-        var batch: []PageRead = []
+        var batch: []FlatRead = []
+        var metaPage: []int = []
+        var metaN: []int = []
         var q = r
         while q < rend {
-            append(mut &batch, PageRead{f: f.share(), page: reqs[runs[q]].page, n: runs[q + 1]})
+            let p0 = reqs[runs[q]].page
+            let cnt = runs[q + 1]
+            append(mut &batch, FlatRead{f: f.share(), page: p0, n: cnt})
+            append(mut &metaPage, p0)
+            append(mut &metaN, cnt)
             q += 2
         }
-        var got: []Result[[][]byte, lexdb_base.DbErr] = []
+        var got: []Result[[]byte, lexdb_base.DbErr] = []
         var res: Result[Unit, lexdb_base.DbErr] = Ok(Unit{})
         task.scope(fn(sc: mut &task.Scope) {
-            var fs: []task.Future[Result[[][]byte, lexdb_base.DbErr]] = []
-            while len(batch) > 0 { append(mut &fs, sc.start(readOne, pop(mut &batch))) }
+            var fs: []task.Future[Result[[]byte, lexdb_base.DbErr]] = []
+            while len(batch) > 0 { append(mut &fs, sc.start(readFlatOne, pop(mut &batch))) }
             match task.all(fs) {
                 Ok(rs) { got = rs }
                 Err(_) { res = Err(lexdb_base.err(lexdb_base.S_INTERNAL, "load: a page read was cancelled")) }
@@ -1568,25 +1807,22 @@ fn (st: &Store) loadMany(slots: &[]int): Result[Unit, lexdb_base.DbErr] {
         })
         try res.clone()
         // (started from the batch's end: got is in reverse order)
-        var pages: [][]byte = []
+        var chunks: []DecodeChunk = withCapacity(len(metaPage))
+        var ci = 0
         while len(got) > 0 {
             let g = pop(mut &got)
             if g.isErr() { return Err(g.unwrapErr()) }
-            var bufs = g.unwrap()
-            for k in 0..len(bufs) { append(mut &pages, replace(mut &bufs[k], [])) }
+            append(mut &chunks, DecodeChunk{raw: g.unwrap(), page0: metaPage[ci], n: metaN[ci], pts: []})
+            ci += 1
         }
+        let total = end - at
+        var nodes = try decodeChunks(mut &chunks, total)
+        for ci2 in 0..len(chunks) { lexdb_disk.recycleFlat(replace(mut &chunks[ci2].raw, [])) }
         st.sh.with(fn(db: mut &Db) {
-            for j in 0..len(pages) {
-                match db.installOnly(reqs[at + j], &pages[j]) {
-                    Ok(_) {}
-                    Err(x) {
-                        res = Err(x)
-                        return
-                    }
-                }
+            for j in 0..total {
+                db.installDecoded(reqs[at + j], replace(mut &nodes[j], lexdb_page.emptyDecoded()))
             }
         })
-        try res
         r = rend
     }
     st.sh.with(fn(db: mut &Db) { db.maybeEvict() })
@@ -3680,6 +3916,7 @@ pub fn (st: &Store) getManyIn(t: mut &Txn, tree: int, keys: &[]&str, part: bool,
                     let li = lf.lowerW(keys[i], w)
                     if li < lf.count() && lf.keyIs(li, keys[i], w) {
                         if (ls != gs || lv != gv) && len(es) > 0 {
+                            db.ensureLeafDir(gs, gv)
                             let gl = lexdb_page.leafView(db.snapNode(gs, gv))
                             if !f(&gl, &es, &xs) {
                                 go = false
@@ -3698,6 +3935,7 @@ pub fn (st: &Store) getManyIn(t: mut &Txn, tree: int, keys: &[]&str, part: bool,
                 i += 1
             }
             if len(es) > 0 {
+                db.ensureLeafDir(gs, gv)
                 let gl = lexdb_page.leafView(db.snapNode(gs, gv))
                 if !f(&gl, &es, &xs) { go = false }
             }
@@ -4301,8 +4539,147 @@ fn (st: &Store) scanLeavesMerged(t: mut &Txn, tree: int, from: &str, to: &str,
 // range is noted as read, even when f stops in it (a wider read is safe).
 const LEAF_BATCH = 256
 
+type CdirJob = record { slot: int; gen: int; cols: str; cnt: int }
+
+type CdirSpan = value record { a: int; b: int }
+
+fn parseCdirSpan(jobs: &[]CdirJob, sp: &CdirSpan): [][]int {
+    var out: [][]int = withCapacity(sp.b - sp.a)
+    for i in sp.a..sp.b {
+        let j = &jobs[i]
+        let d = match lexdb_cols.parse(&j.cols, j.cnt) {
+            Some(x) { x }
+            None { panic("a column leaf's columns") }
+        }
+        append(mut &out, d)
+    }
+    return out
+}
+
+// Collects up to most loaded live T_CLEAF leaves starting at the current parent stack
+// whose cdir has not been parsed yet, for parallel par.map warmup on warm scans.
+fn (db: &Db) collectUnparsedDirs(pslot: &[]int, pidx: &[]int, most: int): []CdirJob {
+    var out: []CdirJob = []
+    let depth = len(pslot)
+    if depth == 0 { return out }
+    var ps: []int = collections.copyOf(pslot)
+    var pi: []int = collections.copyOf(pidx)
+    while len(out) < most {
+        let top = len(ps) - 1
+        let kids = &db.pool[db.meta[ps[top]].frame].kids
+        var j = pi[top]
+        while j < len(kids) && len(out) < most {
+            let s = kids[j]
+            if !db.meta[s].used || !db.meta[s].loaded { return out }
+            let n = &db.pool[db.meta[s].frame]
+            if !n.leaf { return out }
+            if len(n.cols) > 0 && len(n.cdir) == 0 {
+                append(mut &out, CdirJob{slot: s, gen: db.meta[s].gen, cols: n.cols.clone(), cnt: len(n.ents)})
+            }
+            j += 1
+        }
+        if len(out) >= most { break }
+        let d0 = pop(mut &ps)
+        let d1 = pop(mut &pi)
+        var advanced = false
+        while len(ps) > 0 {
+            let t = len(ps) - 1
+            let pn = &db.pool[db.meta[ps[t]].frame]
+            if pi[t] + 1 < len(pn.kids) {
+                pi[t] += 1
+                var cs = pn.kids[pi[t]]
+                while len(ps) < depth {
+                    if !db.meta[cs].loaded { return out }
+                    let cn = &db.pool[db.meta[cs].frame]
+                    if cn.leaf { return out }
+                    append(mut &ps, cs)
+                    append(mut &pi, 0)
+                    if len(ps) < depth { cs = cn.kids[0] }
+                }
+                advanced = true
+                break
+            }
+            let e0 = pop(mut &ps)
+            let e1 = pop(mut &pi)
+        }
+        if !advanced { break }
+    }
+    return out
+}
+
+// Parses a batch of warm T_CLEAF column directories in parallel across cores via par.map
+// and installs them into the live node pool.
+fn (st: &Store) warmDirs(jobs: &[]CdirJob) {
+    let n = len(jobs)
+    if n == 0 { return }
+    var dirs: [][]int = withCapacity(n)
+    if n >= 16 && par.threads() > 1 {
+        let parts = min(par.threads() * 2, n / 8)
+        if parts > 1 {
+            var spans: []CdirSpan = withCapacity(parts)
+            let step = (n + parts - 1) / parts
+            var s0 = 0
+            while s0 < n {
+                let s1 = min(s0 + step, n)
+                append(mut &spans, CdirSpan{a: s0, b: s1})
+                s0 = s1
+            }
+            var res = par.map(&spans, fn(sp: &CdirSpan): [][]int {
+                return parseCdirSpan(jobs, sp)
+            })
+            for i in 0..len(res) {
+                for j in 0..len(res[i]) {
+                    append(mut &dirs, replace(mut &res[i][j], []))
+                }
+            }
+        }
+    }
+    if len(dirs) == 0 {
+        for i in 0..n {
+            let j = &jobs[i]
+            let d = match lexdb_cols.parse(&j.cols, j.cnt) {
+                Some(x) { x }
+                None { panic("a column leaf's columns") }
+            }
+            append(mut &dirs, d)
+        }
+    }
+    st.sh.with(fn(db: mut &Db) {
+        for i in 0..n {
+            let s = jobs[i].slot
+            if db.meta[s].used && db.meta[s].loaded && db.meta[s].gen == jobs[i].gen {
+                let f = db.meta[s].frame
+                if len(db.pool[f].cols) > 0 && len(db.pool[f].cdir) == 0 {
+                    db.pool[f].cdir = replace(mut &dirs[i], [])
+                    db.recost(s)
+                }
+            }
+        }
+    })
+}
+
 pub fn (st: &Store) scanLeaves(t: mut &Txn, tree: int, from: &str, to: str,
                                f: &fn(&lexdb_rows.LeafView, int, int): bool): Result[Unit, lexdb_base.DbErr] {
+    return st.scanLeavesIn(t, tree, from, to, 1, f)
+}
+
+// Like scanLeaves, without ever parsing lazy T_CLEAF column directories (cdir):
+// ideal for countScan (COUNT(*)) which never reads column data.
+pub fn (st: &Store) scanLeavesRaw(t: mut &Txn, tree: int, from: &str, to: str,
+                                  f: &fn(&lexdb_rows.LeafView, int, int): bool): Result[Unit, lexdb_base.DbErr] {
+    return st.scanLeavesIn(t, tree, from, to, 0, f)
+}
+
+// Like scanLeavesRaw during cold disk scans (didLoad == true -> zero cdir parsing on load!),
+// while on warm in-cache scans (!didLoad) it warms missing cdirs in parallel via par.map
+// so subsequent warm queries get full packed-column speed with zero warm regression!
+pub fn (st: &Store) scanLeavesWarmRaw(t: mut &Txn, tree: int, from: &str, to: str,
+                                      f: &fn(&lexdb_rows.LeafView, int, int): bool): Result[Unit, lexdb_base.DbErr] {
+    return st.scanLeavesIn(t, tree, from, to, 2, f)
+}
+
+fn (st: &Store) scanLeavesIn(t: mut &Txn, tree: int, from: &str, to: str, dirMode: int,
+                             f: &fn(&lexdb_rows.LeafView, int, int): bool): Result[Unit, lexdb_base.DbErr] {
     let view = st.viewOf(t)
     if view == View.Repl {
         if len(t.tmp) == 0 {
@@ -4319,6 +4696,7 @@ pub fn (st: &Store) scanLeaves(t: mut &Txn, tree: int, from: &str, to: str,
     let noting = t.noting()
     let hasTo = len(to) > 0
     var ahead = if t.raTree == tree { t.ra } else { AHEAD_MIN }
+    var didLoad = t.raTree == tree && t.coldLoads > 0
     var pslot: []int = withCapacity(8)
     var pver: []int = withCapacity(8)
     var pidx: []int = withCapacity(8)
@@ -4326,6 +4704,7 @@ pub fn (st: &Store) scanLeaves(t: mut &Txn, tree: int, from: &str, to: str,
         var rseq = 0
         var need = -1
         var run: []LoadReq = []
+        var warmJobs: []CdirJob = []
         var bad: []lexdb_base.DbErr = []
         var upper = ""
         var hasUpper = false
@@ -4370,7 +4749,7 @@ pub fn (st: &Store) scanLeaves(t: mut &Txn, tree: int, from: &str, to: str,
                     v = db.verOf(s, t.snapSeq)
                     if v == -2 {
                         need = s
-                        if par >= 0 { run = db.runAt(&db.snapNode(par, pvr).kids, pat, ahead) }
+                        if par >= 0 { run = db.runAcross(&pslot, &pver, &pidx, true, t.snapSeq, ahead) }
                         return
                     }
                     if v == -3 {
@@ -4380,7 +4759,7 @@ pub fn (st: &Store) scanLeaves(t: mut &Txn, tree: int, from: &str, to: str,
                 } else {
                     if !db.meta[s].loaded {
                         need = s
-                        if par >= 0 { run = db.runAt(&db.pool[db.meta[par].frame].kids, pat, ahead) }
+                        if par >= 0 { run = db.runAcross(&pslot, &pver, &pidx, false, 0, ahead) }
                         return
                     }
                 }
@@ -4427,12 +4806,24 @@ pub fn (st: &Store) scanLeaves(t: mut &Txn, tree: int, from: &str, to: str,
                     }
                 }
                 if j > i {
+                    if dirMode == 2 && !didLoad && leafV == -1 && len(n.cols) > 0 && len(n.cdir) == 0 && len(pslot) > 0 {
+                        warmJobs = db.collectUnparsedDirs(&pslot, &pidx, 512)
+                        if len(warmJobs) > 0 {
+                            if visited > 0 {
+                                hasUpper = true
+                                upper = n.key(0)
+                            }
+                            break
+                        }
+                    }
                     if noting {
                         lastSeenS = leafS
                         lastSeenV = leafV
                         lastSeenJ = j
                     }
-                    let lv = lexdb_page.leafView(n)
+                    if dirMode == 1 { db.ensureLeafDir(leafS, leafV) }
+                    let n2 = if snap { db.snapNode(leafS, leafV) } else { &db.pool[db.meta[leafS].frame] }
+                    let lv = lexdb_page.leafView(n2)
                     go = f(&lv, i, j)
                 }
                 visited += 1
@@ -4518,11 +4909,20 @@ pub fn (st: &Store) scanLeaves(t: mut &Txn, tree: int, from: &str, to: str,
             }
         })
         if len(bad) > 0 { return Err(bad[0].clone()) }
+        if len(warmJobs) > 0 {
+            st.warmDirs(&warmJobs)
+            if hasUpper {
+                if noting { t.noteRead(tree, &cursor, &upper, rseq) }
+                cursor = upper
+            }
+            continue
+        }
         if need >= 0 {
+            didLoad = true
             try st.loadAhead(need, &run)
+            if t.raTree != tree { t.raTree = tree; t.coldLoads = 1 } else { t.coldLoads += 1 }
             if len(run) > 1 {
                 ahead = min(ahead * 2, AHEAD_MAX)
-                t.raTree = tree
                 t.ra = ahead
             }
             continue
@@ -4571,14 +4971,39 @@ pub fn (st: &Store) scanLeavesSkip(t: mut &Txn, tree: int, from: &str, to: str,
                                    onLeaf: &fn(int, int, int, int, int, &lexdb_rows.LeafView),
                                    onInner: &fn(int, int, int, int, int, &[]int, &[]int, &[]int),
                                    f: &fn(&lexdb_rows.LeafView, int, int): bool): Result[Unit, lexdb_base.DbErr] {
+    return st.scanLeavesSkipIn(t, tree, from, to, checkLoadedLeaves, skipEpoch, false, sc, checkNode, onLeaf, onInner, f)
+}
+
+// Like scanLeavesSkip, with rawOk controlling whether a large cold table without explicit
+// skipping indexes hands off to scanLeavesRaw after 8 cold read-ahead loads.
+pub fn (st: &Store) scanLeavesSkipMode(t: mut &Txn, tree: int, from: &str, to: str,
+                                       checkLoadedLeaves: bool, skipEpoch: int, rawOk: bool,
+                                       sc: mut &SkipScanScratch,
+                                       checkNode: &fn(int, int, int, int, bool, int, bool): bool,
+                                       onLeaf: &fn(int, int, int, int, int, &lexdb_rows.LeafView),
+                                       onInner: &fn(int, int, int, int, int, &[]int, &[]int, &[]int),
+                                       f: &fn(&lexdb_rows.LeafView, int, int): bool): Result[Unit, lexdb_base.DbErr] {
+    return st.scanLeavesSkipIn(t, tree, from, to, checkLoadedLeaves, skipEpoch, rawOk, sc, checkNode, onLeaf, onInner, f)
+}
+
+fn (st: &Store) scanLeavesSkipIn(t: mut &Txn, tree: int, from: &str, to: str,
+                                 checkLoadedLeaves: bool, skipEpoch: int, rawOk: bool,
+                                 sc: mut &SkipScanScratch,
+                                 checkNode: &fn(int, int, int, int, bool, int, bool): bool,
+                                 onLeaf: &fn(int, int, int, int, int, &lexdb_rows.LeafView),
+                                 onInner: &fn(int, int, int, int, int, &[]int, &[]int, &[]int),
+                                 f: &fn(&lexdb_rows.LeafView, int, int): bool): Result[Unit, lexdb_base.DbErr] {
     let view = st.viewOf(t)
-    if view == View.Repl { return st.scanLeaves(t, tree, from, to, f) }
-    if len(t.ownRange(tree, &from, &to)) > 0 || t.cutsMeet(tree, &from, &to) { return st.scanLeaves(t, tree, from, to, f) }
+    if view == View.Repl { return st.scanLeavesIn(t, tree, from, to, if rawOk { 2 } else { 1 }, f) }
+    if len(t.ownRange(tree, &from, &to)) > 0 || t.cutsMeet(tree, &from, &to) { return st.scanLeavesIn(t, tree, from, to, if rawOk { 2 } else { 1 }, f) }
     let snap = view == View.Snap
     var cursor: str = from.clone()
     var more = true
     let noting = t.noting()
     var ahead = if t.raTree == tree { t.ra } else { AHEAD_MIN }
+    if rawOk && !checkLoadedLeaves && t.raTree == tree && t.coldLoads >= 8 {
+        return st.scanLeavesIn(t, tree, from, to, 0, f)
+    }
     if len(sc.passSlot) == 0 {
         sc.passSlot = array(16, -1)
         sc.passGen = array(16, -1)
@@ -4649,6 +5074,7 @@ pub fn (st: &Store) scanLeavesSkip(t: mut &Txn, tree: int, from: &str, to: str,
                         if v == -1 { db.noteLeaf(tree, s) }
                         let sm = db.meta[s]
                         let needRec = v == -1 && (sm.skipVer != sm.subVer || sm.skipEp != skipEpoch)
+                        db.ensureLeafDir(s, v)
                         let n = db.snapNode(s, v)
                         let lv = lexdb_page.leafView(&n)
                         if needRec {
@@ -4816,6 +5242,7 @@ pub fn (st: &Store) scanLeavesSkip(t: mut &Txn, tree: int, from: &str, to: str,
                     db.noteLeaf(tree, s)
                     let sm = db.meta[s]
                     let needRec = sm.skipVer != sm.subVer || sm.skipEp != skipEpoch
+                    db.ensureLeafDir(s, -1)
                     let n = &db.pool[fidx]
                     let lv = lexdb_page.leafView(n)
                     if needRec {
@@ -4948,10 +5375,13 @@ pub fn (st: &Store) scanLeavesSkip(t: mut &Txn, tree: int, from: &str, to: str,
                 cursor = skipTo
             }
             try st.loadAhead(need, &run)
+            if t.raTree != tree { t.raTree = tree; t.coldLoads = 1 } else { t.coldLoads += 1 }
             if len(run) > 1 {
                 ahead = min(ahead * 2, AHEAD_MAX)
-                t.raTree = tree
                 t.ra = ahead
+            }
+            if rawOk && !checkLoadedLeaves && t.coldLoads >= 8 {
+                return st.scanLeavesIn(t, tree, &cursor, to, 0, f)
             }
             continue
         }
@@ -5042,7 +5472,9 @@ pub fn (st: &Store) scanRanges(t: mut &Txn, tree: int, los: &[]str, his: &[]str,
                 let j = if len(his[x]) == 0 { n.count() } else { n.lowerW(&his[x], wh) }
                 x += 1
                 if j > i {
-                    let lv = lexdb_page.leafView(&n)
+                    db.ensureLeafDir(fg.slots[d], fg.vers[d])
+                    let n2 = db.snapNode(fg.slots[d], fg.vers[d])
+                    let lv = lexdb_page.leafView(&n2)
                     if f(x - 1, &lv, i, j) == 2 {
                         stop = true
                         return
@@ -5164,7 +5596,9 @@ pub fn (st: &Store) scanRangesBatched(t: mut &Txn, tree: int, los: &[]str, his: 
                     x += 1
                 }
                 if len(bxs) > 0 {
-                    let lv = lexdb_page.leafView(&n)
+                    db.ensureLeafDir(fg.slots[d], fg.vers[d])
+                    let n2 = db.snapNode(fg.slots[d], fg.vers[d])
+                    let lv = lexdb_page.leafView(&n2)
                     if fBatch(&lv, &bxs, &bis, &bjs) == 2 {
                         stop = true
                         return
@@ -7497,7 +7931,7 @@ pub fn (st: &Store) leafKinds(tree: int): Result[[]int, lexdb_base.DbErr] {
             if n.count() > 0 {
                 if n.isCols() {
                     out[0] += 1
-                    if lexdb_cols.isAny(&n.cols, &n.cdir) { out[2] += 1 }
+                    if lexdb_cols.isAnyRaw(&n.cols) { out[2] += 1 }
                 } else {
                     out[1] += 1
                 }
@@ -8119,7 +8553,7 @@ fn encodeLeaf(j: &LeafJob, specs: &[]lexdb_rows.Spec, colsOn: bool, check: bool)
     let n = &j.node
     if j.spec >= 0 {
         if colsOn {
-            if n.isCols() { return LeafEnc{body: n.body.clone(), kind: 1, conv: false, packed: None} }
+            if n.isCols() { return LeafEnc{body: n.colBodyBytes(), kind: 1, conv: false, packed: None} }
             var conv = false
             match lexdb_page.colBodyRangeK(n, 0, n.count(), &specs[j.spec], check, mut &conv) {
                 Some(b) {
@@ -10206,6 +10640,7 @@ pub fn (fo: &Follower) scanLeaves(s: &FSnap, tree: int, from: &str, to: &str,
                         need = st.need
                         return
                     }
+                    fl.pool[st.leaf].ensureCdir()
                     let n = &fl.pool[st.leaf]
                     let i = n.lower(&cursor)
                     var j = n.count()

@@ -117,8 +117,25 @@ pub fn noKeys(): rc []rc str {
 
 pub fn newNode(leaf: bool): Node { return Node{leaf: leaf, keys: noKeys(), vals: [], kids: [], size: 0, packed: false, lazy: false, body: "", ents: [], cols: "", cdir: [], pfx: [], kmin: 0, kmax: 0} }
 
-// Whether n is a column leaf (its rows by column: cols, cdir).
-pub fn (n: &Node) isCols(): bool { return len(n.cdir) > 0 }
+// Whether n is a column leaf (its rows by column: cols; cdir may be parsed lazily).
+pub fn (n: &Node) isCols(): bool { return len(n.cols) > 0 }
+
+// Parses n.cdir from n.cols on demand if not yet parsed.
+pub fn (n: mut &Node) ensureCdir() {
+    if len(n.cols) > 0 && len(n.cdir) == 0 {
+        match lexdb_cols.parse(&n.cols, len(n.ents)) {
+            Some(d) { n.cdir = d }
+            None { panic("a column leaf's columns") }
+        }
+    }
+}
+
+// Full colBody bytes (header + keys + cols) for checkpoints/repack even when n.body only holds keys.
+pub fn (n: &Node) colBodyBytes(): str {
+    let kb = binary.readU32LEStr(&n.body, 2)
+    if len(n.body) == CB + kb { return n.body + n.cols }
+    return n.body.clone()
+}
 
 // n's entries as the row codec reads them (lexdb_rows.LeafView): a lazy
 // leaf's body and directory, one in memory's keys and values, a column
@@ -158,7 +175,14 @@ pub fn (n: &Node) keyView(i: int): &str {
 // Value i (a leaf's); a column leaf's row is rebuilt.
 pub fn (n: &Node) val(i: int): str {
     if !n.lazy { return n.vals[i].toStr() }
-    if len(n.cdir) > 0 { return lexdb_cols.rowOf(&n.cols, &n.cdir, i) }
+    if len(n.cols) > 0 {
+        if len(n.cdir) > 0 { return lexdb_cols.rowOf(&n.cols, &n.cdir, i) }
+        let d = match lexdb_cols.parse(&n.cols, len(n.ents)) {
+            Some(x) { x }
+            None { panic("a column leaf's columns") }
+        }
+        return lexdb_cols.rowOf(&n.cols, &d, i)
+    }
     let e = n.ents[i]
     return n.body[lexdb_rows.vStart(e)..lexdb_rows.vEnd(e)].clone()
 }
@@ -168,7 +192,7 @@ pub fn (n: &Node) val(i: int): str {
 // are read by column or rebuilt (val).
 pub fn (n: &Node) valView(i: int): &str {
     if !n.lazy { return &n.vals[i] }
-    if len(n.cdir) > 0 { panic("valView of a column leaf") }
+    if len(n.cols) > 0 { panic("valView of a column leaf") }
     let e = n.ents[i]
     return &n.body[lexdb_rows.vStart(e)..lexdb_rows.vEnd(e)]
 }
@@ -436,8 +460,9 @@ fn (n: &Node) lowerStr(k: &str): int {
 // can be changed.
 pub fn (n: mut &Node) loosen() {
     if !n.lazy { return }
-    if len(n.cdir) > 0 {
+    if len(n.cols) > 0 {
         // a column leaf: its rows rebuilt, as one string
+        n.ensureCdir()
         n.loosenCols()
         return
     }
@@ -744,7 +769,7 @@ fn colNode(body: str, cnt: int): Node {
 // would not hold them; a column leaf's own body.
 pub fn colBody(n: &Node, spec: &lexdb_rows.Spec): Option[str] {
     if !n.leaf { return None }
-    if n.isCols() { return Some(n.body.clone()) }
+    if n.isCols() { return Some(n.colBodyBytes()) }
     return colBodyRange(n, 0, n.count(), spec)
 }
 
@@ -862,6 +887,327 @@ fn colPageOk(b: &[]byte): bool {
     return lexdb_cols.parse(&getStr(b, 22 + kl, cl), n).isSome()
 }
 
+// Pure byte-slice helpers (no extern "c" calls, so par.map kernels can call checkDecode).
+fn rdU16(b: &[byte], o: int): int { return int(b[o]) | (int(b[o + 1]) << 8) }
+
+fn rdU32(b: &[byte], o: int): int {
+    return int(b[o]) | (int(b[o + 1]) << 8) | (int(b[o + 2]) << 16) | (int(b[o + 3]) << 24)
+}
+
+fn rdU64(b: &[byte], o: int): int {
+    return int(b[o]) | (int(b[o + 1]) << 8) | (int(b[o + 2]) << 16) | (int(b[o + 3]) << 24) |
+           (int(b[o + 4]) << 32) | (int(b[o + 5]) << 40) | (int(b[o + 6]) << 48) | (int(b[o + 7]) << 56)
+}
+
+fn readFrontSlice(b: &[byte], at: int): FrontHdr {
+    let h0 = int(b[at])
+    if h0 < 0x80 {
+        var p = at + 1
+        var tail = 0
+        var sh = 0
+        while true {
+            let x = int(b[p])
+            tail = tail | ((x & 0x7f) << sh)
+            p += 1
+            sh += 7
+            if x < 0x80 { break }
+        }
+        var w = 0
+        sh = 0
+        while true {
+            let x = int(b[p])
+            w = w | ((x & 0x7f) << sh)
+            p += 1
+            sh += 7
+            if x < 0x80 { break }
+        }
+        return FrontHdr{shared: h0, tail: tail, vl: w >> 1, suffix: w & 1 != 0, at: p}
+    }
+    let x = rdU32(b, at)
+    return FrontHdr{shared: (x & 0x7f) | (((x >> 8) & 3) << 7), tail: (x >> 10) & 0x3ff, vl: (x >> 21) & 0x7ff,
+                    suffix: (x >> 20) & 1 != 0, at: at + 4}
+}
+
+// Zero-rc decoded page payload: 100% pure so par.map workers can verify CRC32C,
+// unpack keys, parse T_CLEAF column directories, and compute key-word prefixes in parallel.
+pub type DecodedPage = record {
+    pub leaf: bool
+    pub keys: []str
+    pub kids: []int
+    pub size: int
+    pub body: str
+    pub ents: []int
+    pub cols: str
+    pub cdir: []int
+    pub pfx: []u64
+    pub kmin: int
+    pub kmax: int
+}
+
+pub fn emptyDecoded(): DecodedPage {
+    return DecodedPage{leaf: true, keys: [], kids: [], size: 0, body: "", ents: [], cols: "", cdir: [], pfx: [], kmin: 0, kmax: 0}
+}
+
+fn rewordLazy(body: &str, ents: &[]int, pfx: mut &[]u64, kmin: mut &int, kmax: mut &int) {
+    let c = len(ents)
+    var ws: []u64 = array(c, u64(0))
+    var lo = 1 << 30
+    var hi = 0
+    var wide = false
+    var last = -1
+    for i in 0..c {
+        let e = ents[i]
+        let ks = lexdb_rows.kStart(e)
+        let ke = lexdb_rows.kEnd(e)
+        let kl = ke - ks
+        let kv = &body[ks..ke]
+        ws[i] = wordAt(kv, 0, kl)
+        if kl < lo { lo = kl }
+        if kl > hi { hi = kl }
+        if i > 0 && kl > 8 && last > 8 && ws[i] == ws[i - 1] { wide = true }
+        last = kl
+    }
+    kmin = lo
+    kmax = hi
+    if !wide {
+        pfx = ws
+        return
+    }
+    var w2: []u64 = array(2 * c, u64(0))
+    for i in 0..c {
+        let e = ents[i]
+        let ks = lexdb_rows.kStart(e)
+        let ke = lexdb_rows.kEnd(e)
+        let kl = ke - ks
+        w2[2 * i] = ws[i]
+        if kl > 8 { w2[2 * i + 1] = wordAt(&body[ks..ke], 8, if kl < 16 { kl - 8 } else { 8 }) }
+    }
+    pfx = w2
+}
+
+fn rewordKeys(keys: &[]str, pfx: mut &[]u64, kmin: mut &int, kmax: mut &int) {
+    let c = len(keys)
+    var ws: []u64 = array(c, u64(0))
+    var lo = 1 << 30
+    var hi = 0
+    var wide = false
+    var last = -1
+    for i in 0..c {
+        let kv = &keys[i]
+        let kl = len(kv)
+        ws[i] = wordAt(kv, 0, kl)
+        if kl < lo { lo = kl }
+        if kl > hi { hi = kl }
+        if i > 0 && kl > 8 && last > 8 && ws[i] == ws[i - 1] { wide = true }
+        last = kl
+    }
+    kmin = lo
+    kmax = hi
+    if !wide {
+        pfx = ws
+        return
+    }
+    var w2: []u64 = array(2 * c, u64(0))
+    for i in 0..c {
+        let kv = &keys[i]
+        let kl = len(kv)
+        w2[2 * i] = ws[i]
+        if kl > 8 { w2[2 * i + 1] = wordAt(kv, 8, if kl < 16 { kl - 8 } else { 8 }) }
+    }
+    pfx = w2
+}
+
+// Wraps a pure DecodedPage into a store Node (O(1) move for leaves).
+pub fn intoNode(d: DecodedPage): Node {
+    let DecodedPage{leaf: leaf, keys: keys, kids: kids, size: size, body: body, ents: ents, cols: cols, cdir: cdir, pfx: pfx, kmin: kmin, kmax: kmax} = move(d)
+    if leaf {
+        return Node{leaf: true, keys: noKeys(), vals: [], kids: [], size: size, packed: true, lazy: true,
+                    body: body, ents: ents, cols: cols, cdir: cdir, pfx: pfx, kmin: kmin, kmax: kmax}
+    }
+    var ks: []rc str = withCapacity(len(keys))
+    for k in keys { append(mut &ks, rc(k.clone())) }
+    return Node{leaf: false, keys: rc(ks), vals: [], kids: kids, size: size, packed: true, lazy: false,
+                body: "", ents: [], cols: "", cdir: [], pfx: pfx, kmin: kmin, kmax: kmax}
+}
+
+fn frontLeafDecoded(b: &[byte], cnt: int): DecodedPage {
+    var total = 0
+    var at = 18
+    for i in 0..cnt {
+        let h = readFrontSlice(b, at)
+        total += 4 + h.shared + h.tail + (if h.suffix { 0 } else { h.vl })
+        at = h.at + h.tail + (if h.suffix { 0 } else { h.vl })
+    }
+    let size = at - 18
+    var out: []byte = array(total, byte(0))
+    var ents: []int = array(cnt, 0)
+    var o = 0
+    var prev = 0
+    at = 18
+    for i in 0..cnt {
+        let h = readFrontSlice(b, at)
+        let kl = h.shared + h.tail
+        binary.setU16LE(mut &out, o, kl)
+        binary.setU16LE(mut &out, o + 2, h.vl | (if h.suffix { SUFFIX } else { 0 }))
+        let ks = o + 4
+        for j in 0..h.shared { out[ks + j] = out[prev + j] }
+        let n = h.tail + (if h.suffix { 0 } else { h.vl })
+        let dst0 = ks + h.shared
+        let src0 = h.at
+        for j in 0..n { out[dst0 + j] = b[src0 + j] }
+        if h.suffix {
+            ents[i] = ent(ks, kl, ks + kl - h.vl, h.vl)
+            o = ks + kl
+        } else {
+            ents[i] = ent(ks, kl, ks + kl, h.vl)
+            o = ks + kl + h.vl
+        }
+        at = h.at + n
+        prev = ks
+    }
+    let body = strFromBytes(&out)
+    var pfx: []u64 = []
+    var kmin = 0
+    var kmax = 0
+    rewordLazy(&body, &ents, mut &pfx, mut &kmin, mut &kmax)
+    return DecodedPage{leaf: true, keys: [], kids: [], size: size, body: body, ents: ents, cols: "", cdir: [], pfx: pfx, kmin: kmin, kmax: kmax}
+}
+
+fn getVarSlice(b: &[byte], at: mut &int): int {
+    let x0 = int(b[at])
+    if x0 < 0x80 {
+        at += 1
+        return x0
+    }
+    var v = 0
+    var sh = 0
+    while true {
+        let x = int(b[at])
+        at += 1
+        v = v | ((x & 0x7f) << sh)
+        sh += 7
+        if x < 0x80 || sh > 21 { break }
+    }
+    return v
+}
+
+// Fast validation + split keyBody/cols decode of a T_CLEAF page slice.
+// Leaves cdir empty (lazy!) so cold scans skip eager 105-column directory parsing and
+// avoid allocating ~6.7 KB of cdir per 4 KB page; cols is copied once via strFromBytes (C memcpy).
+fn checkDecodeColLeaf(b: &[byte], pageNo: int): Result[DecodedPage, lexdb_base.DbErr] {
+    let cnt = rdU16(b, 16)
+    let kl = rdU16(b, 18)
+    let cl = rdU16(b, 20)
+    if cnt == 0 || 22 + kl + cl > PAGE || cl < 4 {
+        return Err(lexdb_base.corrupt(&("page " + pageNo.toStr() + ": a column leaf's columns")))
+    }
+    let kend = 22 + kl
+    if int(b[kend]) != 1 || cl < 4 + int(b[kend + 3]) {
+        return Err(lexdb_base.corrupt(&("page " + pageNo.toStr() + ": a column leaf's columns")))
+    }
+    var kb = 0
+    var at = 22
+    var prevLen = 0
+    for i in 0..cnt {
+        if at + 2 > kend {
+            return Err(lexdb_base.corrupt(&("page " + pageNo.toStr() + ": a column leaf's columns")))
+        }
+        let c = getVarSlice(b, mut &at)
+        if at >= kend {
+            return Err(lexdb_base.corrupt(&("page " + pageNo.toStr() + ": a column leaf's columns")))
+        }
+        let t = getVarSlice(b, mut &at)
+        if c > prevLen || at + t > kend || c + t > MAX_KEY {
+            return Err(lexdb_base.corrupt(&("page " + pageNo.toStr() + ": a column leaf's columns")))
+        }
+        kb += 4 + c + t
+        at += t
+        prevLen = c + t
+    }
+    if at != kend {
+        return Err(lexdb_base.corrupt(&("page " + pageNo.toStr() + ": a column leaf's columns")))
+    }
+    // Only allocate CB + kb (~108 bytes) for unpacked keys; cols is copied directly via strFromBytes (C memcpy).
+    var out: []byte = array(CB + kb, byte(0))
+    out[0] = byte(0xff)
+    out[1] = byte(0xff)
+    binary.setU32LE(mut &out, 2, kb)
+    var ents: []int = array(cnt, 0)
+    at = 22
+    var o = CB
+    var prev = CB
+    for i in 0..cnt {
+        let c = getVarSlice(b, mut &at)
+        let t = getVarSlice(b, mut &at)
+        let tot = c + t
+        binary.setU16LE(mut &out, o, tot)
+        for j in 0..c { out[o + 4 + j] = out[prev + 4 + j] }
+        for j in 0..t { out[o + 4 + c + j] = b[at + j] }
+        ents[i] = ent(o + 4, tot, 0, 0)
+        at += t
+        prev = o
+        o += 4 + tot
+    }
+    let body = strFromBytes(&out)
+    let cols = strFromBytes(&b[kend..kend + cl])
+    var pfx: []u64 = []
+    var kmin = 0
+    var kmax = 0
+    rewordLazy(&body, &ents, mut &pfx, mut &kmin, mut &kmax)
+    return Ok(DecodedPage{leaf: true, keys: [], kids: [], size: 22 + kl + cl, body: body, ents: ents, cols: cols, cdir: [], pfx: pfx, kmin: kmin, kmax: kmax})
+}
+
+// Checks a 4 KiB page slice's CRC32C, page number, and type; returns the page type.
+pub fn checkHeader(b: &[byte], pageNo: int, typ: int): Result[int, lexdb_base.DbErr] {
+    let c = lexdb_base.crc32c(b, 4, PAGE)
+    if int(c) != rdU32(b, 0) {
+        return Err(lexdb_base.corrupt(&("page " + pageNo.toStr() + ": checksum mismatch")))
+    }
+    let gotNo = rdU64(b, 4)
+    if gotNo != pageNo {
+        return Err(lexdb_base.corrupt(&("page " + pageNo.toStr() + ": holds page " + gotNo.toStr())))
+    }
+    let pt = int(b[12])
+    if pt != typ && !(typ == T_ANY && (pt == T_INTERNAL || isLeafType(pt))) {
+        return Err(lexdb_base.corrupt(&("page " + pageNo.toStr() + ": type " + pt.toStr())))
+    }
+    return Ok(pt)
+}
+
+// Decodes a header-checked 4 KiB page slice (100% pure / zero-rc / zero-C for par.map:
+// parses T_CLEAF column directory once instead of twice).
+pub fn decodeChecked(b: &[byte], pageNo: int, pt: int): Result[DecodedPage, lexdb_base.DbErr] {
+    if pt == T_CLEAF { return checkDecodeColLeaf(b, pageNo) }
+    let n = rdU16(b, 16)
+    if pt == T_FLEAF { return Ok(frontLeafDecoded(b, n)) }
+    var end = 26
+    for i in 0..n {
+        end += 2 + rdU16(b, end) + 8
+    }
+    let s = strFromBytes(&b[18..end])
+    var kids: []int = array(n + 1, 0)
+    var keys: []str = withCapacity(n)
+    kids[0] = int(binary.readU64LEStr(&s, 0))
+    var at = 8
+    for i in 0..n {
+        let kl = binary.readU16LEStr(&s, at)
+        append(mut &keys, s[at + 2..at + 2 + kl].clone())
+        kids[i + 1] = int(binary.readU64LEStr(&s, at + 2 + kl))
+        at += 2 + kl + 8
+    }
+    var pfx: []u64 = []
+    var kmin = 0
+    var kmax = 0
+    rewordKeys(&keys, mut &pfx, mut &kmin, mut &kmax)
+    return Ok(DecodedPage{leaf: false, keys: keys, kids: kids, size: end - 18, body: "", ents: [], cols: "", cdir: [], pfx: pfx, kmin: kmin, kmax: kmax})
+}
+
+// Fused check + decode on a 4 KiB page slice (parses T_CLEAF column directory once).
+pub fn checkDecode(b: &[byte], pageNo: int, typ: int): Result[DecodedPage, lexdb_base.DbErr] {
+    let pt = try checkHeader(b, pageNo, typ)
+    return decodeChecked(b, pageNo, pt)
+}
+
 // The column leaf on T_CLEAF page b (cnt rows; colPageOk checked it).
 fn colLeaf(b: &[]byte, cnt: int): Node {
     let kl = binary.readU16LE(b, 18)
@@ -875,7 +1221,7 @@ fn colLeaf(b: &[]byte, cnt: int): Node {
         kb += 4 + c + t
         at += t
     }
-    var out: []byte = array(CB + kb, byte(0))
+    var out: []byte = array(CB + kb + cl, byte(0))
     out[0] = byte(0xff)
     out[1] = byte(0xff)
     binary.setU32LE(mut &out, 2, kb)
@@ -892,10 +1238,9 @@ fn colLeaf(b: &[]byte, cnt: int): Node {
         prev = o
         o += 4 + c + t
     }
-    var whole: []byte = withCapacity(o + cl)
-    appendStr(mut &whole, strFromBytes(&out[0..o]))
-    appendStr(mut &whole, strFromBytes(&b[22 + kl..22 + kl + cl]))
-    var l = colNode(strFromBytes(&whole), cnt)
+    let kend = 22 + kl
+    for j in 0..cl { out[o + j] = b[kend + j] }
+    var l = colNode(strFromBytes(&out), cnt)
     l.size = 22 + kl + cl
     return l
 }
@@ -985,7 +1330,7 @@ pub fn nodeBody(n: &Node, pages: &[]int): str {
 
 // nodeBody of a leaf (a kernel's: par.map).
 pub fn leafNodeBody(n: &Node): str {
-    if n.lazy { return n.body.clone() }
+    if n.lazy { return if n.isCols() { n.colBodyBytes() } else { n.body.clone() } }
     var total = 0
     for i in 0..len(n.keys) { total += 4 + len(n.keys[i]) + (if isSuffix(&n.keys[i], &n.vals[i]) { 0 } else { len(n.vals[i]) }) }
     var b = array(total, byte(0))
@@ -1022,7 +1367,7 @@ pub fn bodyPage(leaf: bool, n: int, body: &str, pageNo: int): []byte {
 // after this.
 pub fn repack(n: mut &Node, body: &str) {
     if n.leaf {
-        if n.isCols() && isColBody(body) && n.body == body { return }
+        if n.isCols() && isColBody(body) && n.colBodyBytes() == body { return }
         adopt(n, packedLeaf(body, n.count()))
         return
     }
@@ -1122,7 +1467,10 @@ fn unpack(n: mut &Node, body: &str, kids: bool) {
 // keeps for it, loaded or not: its SlotMeta and history list, about 120
 // bytes (measured, 9.17; a slot not in memory holds no node).
 pub fn nodeCost(n: &Node): int {
-    if n.lazy { return 160 + len(n.body) + 8 * len(n.ents) + 8 * len(n.cdir) + 8 * len(n.pfx) }
+    if n.lazy {
+        let cb = if len(n.cols) > 0 && len(n.body) < len(n.cols) { len(n.body) + len(n.cols) } else { len(n.body) }
+        return 160 + cb + 8 * len(n.ents) + 8 * len(n.cdir) + 8 * len(n.pfx)
+    }
     let keys = n.size + (if n.packed { 64 } else { 144 }) * len(n.keys)
     return 160 + keys + 120 * len(n.kids) + 8 * len(n.pfx)
 }
