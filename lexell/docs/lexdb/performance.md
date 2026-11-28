@@ -344,6 +344,18 @@ LexDB (3 read replicas, 4 processes) vs PostgreSQL 18 (4 cores) — read workloa
 | Single-source shortest paths (`G11`, 2k targets) | **6.86 ms** (`24.81 ms` cold) | 1,263.90 ms | 64.31 ms | 48.26 ms |
 | Full-graph 1M-edge triangles (`G9`) | **229.76 ms** | 1,813.83 ms | 518.85 ms | 521.31 ms |
 
+## True disk-cold benchmarks (`drop_caches=3`)
+
+The tables above measure **warm** operation (both buffer pools and Linux OS page cache populated). To isolate **true disk-cold I/O** on NVMe (`btrfs` over LUKS), each server was stopped, `sudo -n /usr/local/sbin/drop-caches` (`sync` + `echo 3 > /proc/sys/vm/drop_caches`) was executed, and a fresh server instance was started before **every** single query trial (median of 3 cold runs per query at fixed 3.8 GHz, `cpu-boost off`, pinned identically to the warm runs):
+
+| Cold suite (OS cache flushed per trial) | LexDB (warm → cold) | PostgreSQL 18 (warm → cold) | Cold ratio (LexDB / PG) | Notes |
+|---|---:|---:|---:|---|
+| **TPC-H SF1** (22 queries, 4c vs 4p) | `3.21 s` → **17.41 s** *(5.42×)* | `9.23 s` → 39.86 s *(4.32×)* | **0.44×** (**2.29× faster**, `0.56×` geomean, **13/22** faster) | Compact single-file `data.lxdb` beats PG multi-file random I/O: `q20` **419 vs 5,944 ms** (**14.2×**), `q17` **184 vs 1,562 ms** (**8.5×**), `q18` **790 vs 3,890 ms** (**4.9×**), `q3` **947 vs 3,571 ms** (**3.8×**), `q7` **1,001 vs 3,587 ms** (**3.6×**), `q9` **1,378 vs 4,731 ms** (**3.4×**) |
+| **Social Graph 11q** (`G1`–`G11`, 1c) | `517.8 ms` → **944.6 ms** *(1.82×)* | `5,661 ms` → 8,151 ms *(1.44×)* | **0.12×** (**8.63× faster**, `0.14×` geomean, **11/11** faster) | LexDB wins every query cold: `G1` **1.60 vs 9.22 ms**, `G10` **20.8 vs 1,404 ms** (**67×**), `G11` **81.6 vs 1,663 ms** (**20×**), `G9` **275 vs 2,279 ms** (**8.3×**) |
+| **ClickBench 1M** (43 queries, 4c vs 4p) | `4.62 s` → 35.18 s *(7.62×)* | `11.40 s` → **21.83 s** *(1.91×)* | **1.61×** *(0.62×; `1.68×` geomean, **2/43** faster)* | Compute-heavy `q28` (**811 vs 1,320 ms**) and `q32` (**832 vs 1,057 ms**) stay faster cold; baseline full-table scans read leaves serially on 1 thread in `collectParLeaves` (`710–1,136 ms`), whereas PG's 4 parallel processes + kernel readahead stream at `307–849 ms` |
+| **ClickBench + 3 skipping indexes** (`q19`–`q23`, 4c) | `773–945 ms` *(base cold)* → `1,623–2,194 ms` | — | 0.36–0.58× *(regression vs no skip index)* | Exposes eager cold load in `ensureTreeLoaded`: opening a table with explicit skipping indexes loads all persisted Bloom summaries before pruning, reading more cold pages on 105-col `hits` than scanning raw columns (`773–945 ms`) |
+| **Star-schema joins** (`J1`–`J6`, 1c) | `0.08–84.0 ms` → `179.2–253.4 ms` | `0.18–48.9 ms` → **5.9–70.0 ms** (PG4) | 2.57–34.1× vs PG4 | Same eager companion-tree load on first touch of `fact_sales`: even `J2_empty_build` (`0.08 ms` warm) pays the **202.5 ms** cold skipping-index load floor vs PG's **5.93 ms** |
+
 ## Not measured in this run
 
 - **SQL Server** against LexDB: its container was not running for this run.

@@ -26,6 +26,8 @@ The plan comparison and the planner gaps it found are in
 | `run.sh` | generate, load, warm, time, compare; one server at a time |
 | `bench.py` | times one server's queries, writes a TSV |
 | `compare.py` | the lexdb/PostgreSQL table and geometric means |
+| `cpu-boost` | root-owned helper for passwordless `cpu-boost on\|off` |
+| `drop-caches` | root-owned helper for passwordless `drop-caches` (`sync` + `drop_caches=3`) |
 
 ## Run it
 
@@ -138,6 +140,16 @@ sudo visudo -cf /tmp/cpu-boost.sudoers && sudo install -o root -g root -m 0440 /
 
 Without it, `run.sh` refuses to run unless `TPCH_BOOST=keep`. Each run's
 `config.txt` records the boost, governor, EPP and maximum clock it had.
+
+**Page-cache flushing (cold benchmarks).** Cold benchmarks use [`drop-caches`](drop-caches)
+to flush Linux page cache, dentries, and inodes (`sync` then `echo 3 > /proc/sys/vm/drop_caches`)
+between stopped server runs. Install it once, root-owned, with a zero-argument sudoers rule:
+
+```sh
+sudo install -o root -g root -m 0755 lexell/bench/tpch/drop-caches /usr/local/sbin/drop-caches
+echo 'chris ALL=(root) NOPASSWD: /usr/local/sbin/drop-caches ""' > /tmp/drop-caches.sudoers
+sudo visudo -cf /tmp/drop-caches.sudoers && sudo install -o root -g root -m 0440 /tmp/drop-caches.sudoers /etc/sudoers.d/drop-caches
+```
 
 Use one `WORKDIR` per scale factor; `run.sh` refuses a workdir that already
 has a different `sf*`. To reload a database, remove its directory and

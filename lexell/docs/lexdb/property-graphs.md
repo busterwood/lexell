@@ -168,7 +168,7 @@ To measure property graph performance apples-to-apples against both a relational
 | **Sum** | All 11 queries | **517.8 ms** | — | 5,660.5 ms | 962.2 ms | 1,367.4 ms | **10.93× faster** | **1.86× faster** | **2.64× faster** |
 | **Geomean** | Geometric mean across all 11 queries | — | — | **0.14× (7.18× faster)** | **0.35× (2.82× faster)** | **0.19× (5.40× faster)** | | | |
 
-*(Note: `LexDB (cold)` is the first-query run before CSR/plan warmup; starting from an empty server process buffer pool before any tables are read, `G10` runs in `13.35 ms` and `G11` in `71.20 ms`.)*
+*(Note: `LexDB (cold)` above is the first-query run before CSR/plan warmup with the OS page cache warm; starting from a fresh server process with zero OS page cache (`sync` + `drop_caches=3` before every trial), LexDB completes all 11 queries in **944.6 ms** total vs PostgreSQL 18's **8,150.6 ms** — **8.63× faster overall**, `0.144×` / **6.95×** geomean, and faster on **11 of 11** queries, including `G1` `1.60` vs `9.22 ms`, `G2` `3.05` vs `12.68 ms`, `G8` `203.32` vs `1,325.97 ms`, `G9` `275.18` vs `2,279.09 ms`, `G10` `20.81` vs `1,404.40 ms` [**67× faster**], and `G11` `81.61` vs `1,662.51 ms` [**20× faster**].)*
 
 ### Key takeaways
 
