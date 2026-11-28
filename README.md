@@ -32,7 +32,7 @@ Measured on an AMD Ryzen 7 8745HS running Linux 7.2 (28 November 2026). Full tab
 | HTTP/1.1, HTTP/2 & HTTP/3 server | Up to 203k req/s HTTP/1.1, 367k req/s (`h2c`), 313k req/s HTTP/2 TLS, and 140k req/s pure-Lexell HTTP/3 (QUIC v1) on 1 core — 1.6–6.7× Go `net/http`, 1.1–3.5× Node.js, and 1.13–1.47× Go `quic-go/http3` at 7–13 MB RSS | [PERFORMANCE.md](PERFORMANCE.md) |
 | CLI tools & parsers | Faster than Go's `regexp`, `jq`, `eza`, GNU `grep` (ahead of `rg` on `grep -c`), multi-threaded GNU `sort`, `cmark` on repo/example Markdown, and Python JSON | [PERFORMANCE.md](PERFORMANCE.md) |
 | 38-digit `Decimal` | Faster than .NET `Decimal` on every operation and Java `BigDecimal` on 9 of 10 | [PERFORMANCE.md](PERFORMANCE.md) |
-| LexDB vs. PostgreSQL 18 | 2.43–2.76× faster than 4-core PostgreSQL on TPC-H and ClickBench analytics (43/43 ClickBench queries faster, 3.21–3.37× less total CPU), 1.4–3.1× durable updates, 1.3–1.47× 4-core OLTP reads via replicas | [LexDB performance](lexell/docs/lexdb/performance.md) |
+| LexDB vs. PostgreSQL 18 | **2.47–2.88× faster** than 4-core PostgreSQL on ClickBench and TPC-H analytics (43/43 ClickBench queries faster, 3.32–3.41× less total CPU), 2.48–2.68× durable updates (`pgbench`), 1.42–1.46× 4-core OLTP reads via replicas | [LexDB performance](lexell/docs/lexdb/performance.md) |
 
 Where others are ahead: Rust leads on floating-point (`nbody`), sorting with closures, the bytecode interpreter, byte tokenizing, scalar `bitpack`, hash aggregation, and `matmul_vec`; Java leads on allocation-heavy microbenchmarks, scalar matrix multiplication, and `dot_vec`; PostgreSQL leads on single-process multi-threaded reads and high-concurrency multi-statement read-write transactions. See the linked reports for the full breakdown.
 

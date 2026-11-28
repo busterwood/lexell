@@ -216,7 +216,7 @@ comments, blank lines or generated Unicode tables:
 
 | implementation | lines of code |
 |---|---:|
-| Lexell (`regex.lxl`, `regex_syntax.lxl`, `regex_dfa.lxl`) | 5,783 |
+| Lexell (`regex.lxl`, `regex_syntax.lxl`, `regex_dfa.lxl`) | 5,809 |
 | Rust `regex` 1.12.3, `regex-syntax` 0.8.10, `regex-automata` 0.4.14 (inline unit tests included) | 50,536 |
 | `aho-corasick` and `memchr`, used by `regex` by default for literal search | 20,770 |
 
