@@ -35,6 +35,8 @@ import "http"
 import "h2"
 import "hpack"
 import "h2server"
+import "h3server"
+import "udp"
 import "net"
 import "task"
 import "io"
@@ -151,10 +153,11 @@ pub type Config = record {
     pub logFd: int               // where accessLog writes (1: stdout; -1: nowhere)
     pub h2: bool                 // allow HTTP/2 over TLS (ALPN "h2"); true by default
     pub h2c: bool                // allow prior-knowledge cleartext HTTP/2 on serve(); false by default
-    pub maxConcurrentStreams: int // HTTP/2 SETTINGS_MAX_CONCURRENT_STREAMS
+    pub h3: bool                 // also serve HTTP/3 over UDP/QUIC on serveTls() (same port) and advertise Alt-Svc
+    pub maxConcurrentStreams: int // HTTP/2 & HTTP/3 max concurrent streams
     pub maxFrameSize: int        // HTTP/2 SETTINGS_MAX_FRAME_SIZE (16384..16777215)
-    pub streamRecvWindow: int    // HTTP/2 SETTINGS_INITIAL_WINDOW_SIZE
-    pub connRecvWindow: int      // HTTP/2 connection receive window
+    pub streamRecvWindow: int    // HTTP/2 & HTTP/3 stream receive window
+    pub connRecvWindow: int      // HTTP/2 & HTTP/3 connection receive window
     pub maxHeaderTableSize: int  // HTTP/2 SETTINGS_HEADER_TABLE_SIZE
 }
 
@@ -170,7 +173,7 @@ pub fn defaults(): Config {
         memBudget: 536870912, fdMargin: 64, acceptBatch: 16,
         deferAccept: true, cancelOnHalfClose: true, signals: true,
         hosts: [], redirectHosts: [], trustedProxies: [], logFd: 1,
-        h2: true, h2c: false, maxConcurrentStreams: 100, maxFrameSize: 16384,
+        h2: true, h2c: false, h3: false, maxConcurrentStreams: 100, maxFrameSize: 16384,
         streamRecvWindow: 262144, connRecvWindow: 1048576, maxHeaderTableSize: 4096}
 }
 
@@ -211,6 +214,8 @@ type Limits = value record {
     cancelOnHalfClose: bool
     h2: bool
     h2c: bool
+    h3: bool
+    h3Port: int
     maxConcurrentStreams: int
     maxFrameSize: int
     streamRecvWindow: int
@@ -225,10 +230,22 @@ fn limitsOf(c: &Config): Limits {
         maxLineBytes: c.maxLineBytes, maxTargetBytes: c.maxTargetBytes, maxBody: c.maxBody, maxDrain: c.maxDrain,
         maxParams: c.maxParams, maxParts: c.maxParts, maxPartHeaders: c.maxPartHeaders,
         maxPartHeadBytes: c.maxPartHeadBytes, maxTrailerBytes: c.maxTrailerBytes, maxTrailers: c.maxTrailers,
-        cancelOnHalfClose: c.cancelOnHalfClose, h2: c.h2, h2c: c.h2c,
+        cancelOnHalfClose: c.cancelOnHalfClose, h2: c.h2, h2c: c.h2c, h3: c.h3, h3Port: 0,
         maxConcurrentStreams: c.maxConcurrentStreams, maxFrameSize: c.maxFrameSize,
         streamRecvWindow: c.streamRecvWindow, connRecvWindow: c.connRecvWindow,
         maxHeaderTableSize: c.maxHeaderTableSize}
+}
+
+fn h3LimitsOf(l: Limits, maxConns: int): h3server.Limits {
+    return h3server.Limits{
+        maxConcurrentStreams: if l.maxConcurrentStreams > 0 { l.maxConcurrentStreams } else { 100 },
+        maxHeadBytes: if l.maxHeadBytes > 0 { l.maxHeadBytes } else { 16384 },
+        maxHeaders: if l.maxHeaders > 0 { l.maxHeaders } else { 100 },
+        streamRecvWindow: if l.streamRecvWindow > 0 { l.streamRecvWindow } else { 262144 },
+        connRecvWindow: if l.connRecvWindow > 0 { l.connRecvWindow } else { 1048576 },
+        idleTimeoutMs: if l.idleTimeoutMs > 0 { l.idleTimeoutMs } else { 30000 },
+        maxConns: maxConns,
+    }
 }
 
 fn h2LimitsOf(l: Limits): h2server.Limits {
@@ -884,10 +901,10 @@ fn connErr(e: &ConnError, what: &str): Error {
 type TlsBox = record { c: Option[tls.Conn] }
 
 // The reading side; a TLS one keeps the socket's descriptor for the hangup
-// watch; an H2 one holds its stream handle.
-type ReadConn = value closed { Plain(net.ReadHalf); Tls(task.Shared[TlsBox], int); H2(h2server.Stream) }
+// watch; an H2 or H3 one holds its stream handle.
+type ReadConn = value closed { Plain(net.ReadHalf); Tls(task.Shared[TlsBox], int); H2(h2server.Stream); H3(h3server.Stream) }
 
-type WriteConn = value closed { Plain(net.WriteHalf); Tls(task.Shared[TlsBox]); H2(h2server.Stream) }
+type WriteConn = value closed { Plain(net.WriteHalf); Tls(task.Shared[TlsBox]); H2(h2server.Stream); H3(h3server.Stream) }
 
 // Runs f on the boxed TLS connection, taking it out for the call (f may
 // park) and putting it back after.
@@ -926,6 +943,7 @@ fn (c: &ReadConn) read(buf: mut &[byte], at: Where): Result[int, ConnError] {
         }
         ReadConn.Tls(b, _) { return withTls(&b, fn(t: mut &tls.Conn): Result[int, tls.Error] { return t.read(buf, at) }) }
         ReadConn.H2(_) { return Err(ConnError{timeout: false, msg: "H2 read called via H1 path"}) }
+        ReadConn.H3(_) { return Err(ConnError{timeout: false, msg: "H3 read called via H1 path"}) }
     }
 }
 
@@ -939,6 +957,12 @@ fn (c: &ReadConn) writeInterim(data: &[byte], stallMs: int, at: Where): Result[U
                 Err(e) { Err(ConnError{timeout: e.timeout, msg: e.msg.clone()}) }
             }
         }
+        ReadConn.H3(st) {
+            return match st.send100() {
+                Ok(_) { Ok(Unit{}) }
+                Err(e) { Err(ConnError{timeout: e.timeout, msg: e.msg.clone()}) }
+            }
+        }
     }
 }
 
@@ -947,6 +971,7 @@ fn (c: &ReadConn) cancelOnHangup(halfClose: bool): Option[net.HangupGuard] {
         ReadConn.Plain(h) { return Some(h.cancelOnHangup(halfClose)) }
         ReadConn.Tls(_, fd) { return Some(net.hangup(fd, halfClose)) }
         ReadConn.H2(_) { return None }
+        ReadConn.H3(_) { return None }
     }
 }
 
@@ -955,6 +980,7 @@ fn (c: &WriteConn) writeStalled(data: &[byte], stallMs: int, at: Where): Result[
         WriteConn.Plain(h) { return ioUnit(h.writeStalled(data, stallMs, at)) }
         WriteConn.Tls(b) { return withTls(&b, fn(t: mut &tls.Conn): Result[Unit, tls.Error] { return t.writeStalled(data, stallMs, at) }) }
         WriteConn.H2(_) { return Err(ConnError{timeout: false, msg: "H2 write called via H1 path"}) }
+        WriteConn.H3(_) { return Err(ConnError{timeout: false, msg: "H3 write called via H1 path"}) }
     }
 }
 
@@ -963,12 +989,14 @@ fn (c: &WriteConn) closeWrite(at: Where): Result[Unit, ConnError] {
         WriteConn.Plain(h) { return ioUnit(h.closeWrite()) }
         WriteConn.Tls(b) { return withTls(&b, fn(t: mut &tls.Conn): Result[Unit, tls.Error] { return t.shutdown(at) }) }
         WriteConn.H2(_) { return Ok(Unit{}) }
+        WriteConn.H3(_) { return Ok(Unit{}) }
     }
 }
 
 fn (c: &ReadConn) isH2(): bool {
     match c {
         ReadConn.H2(_) { return true }
+        ReadConn.H3(_) { return true }
         else { return false }
     }
 }
@@ -976,7 +1004,93 @@ fn (c: &ReadConn) isH2(): bool {
 fn (c: &WriteConn) isH2(): bool {
     match c {
         WriteConn.H2(_) { return true }
+        WriteConn.H3(_) { return true }
         else { return false }
+    }
+}
+
+fn h3ToH2Err(e: h3server.StreamError): h2server.StreamError {
+    return h2server.StreamError{timeout: e.timeout, cancelled: false, reset: false, proto: e.proto, msg: e.msg.clone()}
+}
+
+fn (c: &ReadConn) muxSend100(): Result[Unit, h2server.StreamError] {
+    match c {
+        ReadConn.H2(st) { return st.send100() }
+        ReadConn.H3(st) {
+            return match st.send100() {
+                Ok(_) { Ok(Unit{}) }
+                Err(e) { Err(h3ToH2Err(e)) }
+            }
+        }
+        else { return Ok(Unit{}) }
+    }
+}
+
+fn (c: &ReadConn) muxRead(buf: mut &[byte], at: Where): Result[int, h2server.StreamError] {
+    match c {
+        ReadConn.H2(st) { return st.read(buf, at) }
+        ReadConn.H3(st) {
+            return match st.read(buf, at) {
+                Ok(n) { Ok(n) }
+                Err(e) { Err(h3ToH2Err(e)) }
+            }
+        }
+        else { return Ok(0) }
+    }
+}
+
+fn (c: &ReadConn) muxTrailers(): []hpack.Field {
+    match c {
+        ReadConn.H2(st) { return st.trailers() }
+        ReadConn.H3(st) { return st.trailers() }
+        else { return [] }
+    }
+}
+
+fn (c: &WriteConn) muxSendHeaders(fs: &[]hpack.Field, endStream: bool): Result[Unit, h2server.StreamError] {
+    match c {
+        WriteConn.H2(st) { return st.sendHeaders(fs, endStream) }
+        WriteConn.H3(st) {
+            return match st.sendHeaders(fs, endStream) {
+                Ok(_) { Ok(Unit{}) }
+                Err(e) { Err(h3ToH2Err(e)) }
+            }
+        }
+        else { return Err(h2server.StreamError{timeout: false, cancelled: false, reset: false, proto: false, msg: "not a mux stream"}) }
+    }
+}
+
+fn (c: &WriteConn) muxSendHeadersAndStr(fs: &[]hpack.Field, body: &str, endStream: bool, stallMs: int, at: Where): Result[Unit, h2server.StreamError] {
+    match c {
+        WriteConn.H2(st) { return st.sendHeadersAndStr(fs, body, endStream, stallMs, at) }
+        WriteConn.H3(st) {
+            return match st.sendHeadersAndStr(fs, body, endStream, stallMs, at) {
+                Ok(_) { Ok(Unit{}) }
+                Err(e) { Err(h3ToH2Err(e)) }
+            }
+        }
+        else { return Err(h2server.StreamError{timeout: false, cancelled: false, reset: false, proto: false, msg: "not a mux stream"}) }
+    }
+}
+
+fn (c: &WriteConn) muxWriteData(data: &[byte], endStream: bool, stallMs: int, at: Where): Result[Unit, h2server.StreamError] {
+    match c {
+        WriteConn.H2(st) { return st.writeData(data, endStream, stallMs, at) }
+        WriteConn.H3(st) {
+            return match st.writeData(data, endStream, stallMs, at) {
+                Ok(_) { Ok(Unit{}) }
+                Err(e) { Err(h3ToH2Err(e)) }
+            }
+        }
+        else { return Err(h2server.StreamError{timeout: false, cancelled: false, reset: false, proto: false, msg: "not a mux stream"}) }
+    }
+}
+
+fn (c: &WriteConn) muxReset(code: int) {
+    match c {
+        WriteConn.H2(st) { st.reset(code) }
+        WriteConn.H3(st) { st.reset(code) }
+        else {}
     }
 }
 
@@ -1224,13 +1338,10 @@ pub fn (rq: mut &Request) read(buf: mut &[byte], at: Where): Result[int, Error] 
 }
 
 fn (rq: mut &Request) readH2(buf: mut &[byte], at: Where): Result[int, Error] {
-    let stream = match &rq.conn {
-        ReadConn.H2(st) { st.share() }
-        else { return Ok(0) }
-    }
+    if !rq.conn.isH2() { return Ok(0) }
     if rq.expect {
         rq.expect = false
-        match stream.send100() {
+        match rq.conn.muxSend100() {
             Ok(_) {}
             Err(e) {
                 rq.broken = true
@@ -1255,12 +1366,12 @@ fn (rq: mut &Request) readH2(buf: mut &[byte], at: Where): Result[int, Error] {
         old = rtWithin(ms)
         timed = true
     }
-    let r = stream.read(buf, at)
+    let r = rq.conn.muxRead(buf, at)
     if timed { rtRestore(old) }
     match r {
         Ok(k) {
             if k == 0 {
-                let ts = stream.trailers()
+                let ts = rq.conn.muxTrailers()
                 if len(ts) > 0 {
                     var h = http.newHeaders()
                     for f in ts { h.add(&f.name, &f.value) }
@@ -2329,6 +2440,7 @@ pub type Response = record {
     ctSet: bool
     ccSet: bool
     h2EndSent: bool
+    altSvc: str
     st: task.Shared[State]
 }
 
@@ -2733,6 +2845,9 @@ fn (w: &Response) h2HeadFields(code: int, length: int): []hpack.Field {
     if !w.ctSet && !noBody(code) && length != 0 {
         append(mut &fs, hpack.Field{name: "content-type", value: "application/octet-stream"})
     }
+    if len(w.altSvc) > 0 && w.headers.get("alt-svc").isNone() {
+        append(mut &fs, hpack.Field{name: "alt-svc", value: w.altSvc.clone()})
+    }
     append(mut &fs, hpack.Field{name: "x-content-type-options", value: "nosniff"})
     if code >= 400 && !w.ccSet {
         append(mut &fs, hpack.Field{name: "cache-control", value: "no-store"})
@@ -2775,14 +2890,11 @@ fn h2WriteErr(e: &h2server.StreamError): Error {
 }
 
 fn (w: mut &Response) h2SendHead(length: int, endStream: bool): Result[Unit, Error] {
-    let stream = match &w.conn {
-        WriteConn.H2(st) { st.share() }
-        else { return Err(error(500, "not an H2 stream")) }
-    }
+    if !w.conn.isH2() { return Err(error(500, "not a mux stream")) }
     let code = w.statusCode()
     w.final = code
     let fs = w.h2HeadFields(code, length)
-    match stream.sendHeaders(&fs, endStream) {
+    match w.conn.muxSendHeaders(&fs, endStream) {
         Ok(_) {
             w.headSent = true
             if endStream { w.h2EndSent = true }
@@ -2810,10 +2922,7 @@ fn (w: mut &Response) h2TakeBodyBytes(): []byte {
 }
 
 fn (w: mut &Response) flushH2(at: Where): Result[Unit, Error] {
-    let stream = match &w.conn {
-        WriteConn.H2(st) { st.share() }
-        else { return Err(error(500, "not an H2 stream")) }
-    }
+    if !w.conn.isH2() { return Err(error(500, "not a mux stream")) }
     if !w.headSent {
         if len(w.bad) > 0 { return Err(error(500, &("invalid " + w.bad))) }
         let code = w.statusCode()
@@ -2839,7 +2948,7 @@ fn (w: mut &Response) flushH2(at: Where): Result[Unit, Error] {
     let bytes = w.h2TakeBodyBytes()
     w.sent += k
     if w.mode == M_EMPTY { return Ok(Unit{}) }
-    match stream.writeData(&bytes, false, w.stallMs, at) {
+    match w.conn.muxWriteData(&bytes, false, w.stallMs, at) {
         Ok(_) { return Ok(Unit{}) }
         Err(e) {
             w.failed = true
@@ -2849,10 +2958,7 @@ fn (w: mut &Response) flushH2(at: Where): Result[Unit, Error] {
 }
 
 fn (w: mut &Response) finishH2(at: Where): Result[Unit, Error] {
-    let stream = match &w.conn {
-        WriteConn.H2(st) { st.share() }
-        else { return Err(error(500, "not an H2 stream")) }
-    }
+    if !w.conn.isH2() { return Err(error(500, "not a mux stream")) }
     let tr = w.h2TrailerFields()
     let hasTrailers = len(tr) > 0
     if !w.headSent {
@@ -2886,7 +2992,7 @@ fn (w: mut &Response) finishH2(at: Where): Result[Unit, Error] {
             w.declared = pending
             w.final = code
             let fs = w.h2HeadFields(code, pending)
-            match stream.sendHeadersAndStr(&fs, &w.strBody, true, w.stallMs, at) {
+            match w.conn.muxSendHeadersAndStr(&fs, &w.strBody, true, w.stallMs, at) {
                 Ok(_) {
                     w.headSent = true
                     w.h2EndSent = true
@@ -2914,37 +3020,32 @@ fn (w: mut &Response) finishH2(at: Where): Result[Unit, Error] {
     let bytes = w.h2TakeBodyBytes()
     w.sent += k
     if w.mode == M_LENGTH && w.sent != w.declared {
-        stream.reset(h2.ERR_INTERNAL_ERROR)
+        w.conn.muxReset(h2.ERR_INTERNAL_ERROR)
         w.h2EndSent = true
         return Err(error(500, &("Content-Length " + intToStr(w.declared) + " but " + intToStr(w.sent) + " bytes written")))
     }
     if hasTrailers {
         if len(bytes) > 0 {
-            match stream.writeData(&bytes, false, w.stallMs, at) {
+            match w.conn.muxWriteData(&bytes, false, w.stallMs, at) {
                 Ok(_) {}
                 Err(e) { w.failed = true; return Err(h2WriteErr(&e)) }
             }
         }
-        match stream.sendHeaders(&tr, true) {
+        match w.conn.muxSendHeaders(&tr, true) {
             Ok(_) { w.h2EndSent = true; return Ok(Unit{}) }
             Err(e) { w.failed = true; return Err(h2WriteErr(&e)) }
         }
     }
-    match stream.writeData(&bytes, true, w.stallMs, at) {
+    match w.conn.muxWriteData(&bytes, true, w.stallMs, at) {
         Ok(_) { w.h2EndSent = true; return Ok(Unit{}) }
         Err(e) { w.failed = true; return Err(h2WriteErr(&e)) }
     }
 }
 
 fn (w: mut &Response) h2Reset(code: int) {
-    match &w.conn {
-        WriteConn.H2(st) {
-            if !w.h2EndSent {
-                st.reset(code)
-                w.h2EndSent = true
-            }
-        }
-        else {}
+    if w.conn.isH2() && !w.h2EndSent {
+        w.conn.muxReset(code)
+        w.h2EndSent = true
     }
 }
 
@@ -2983,6 +3084,11 @@ fn (w: mut &Response) putHead(length: int) {
         w.out.n = vAt + vk + 2
     }
     if !w.ctSet && !noBody(code) && length != 0 { w.out.add("Content-Type: application/octet-stream\r\n") }
+    if len(w.altSvc) > 0 && w.headers.get("alt-svc").isNone() {
+        w.out.add("Alt-Svc: ")
+        w.out.add(&w.altSvc)
+        w.out.add("\r\n")
+    }
     if length >= 0 && !noBody(code) && !(code >= 400 && !w.ccSet) {
         w.out.add("X-Content-Type-Options: nosniff\r\nContent-Length: ")
         w.out.addInt(length)
@@ -3298,7 +3404,18 @@ fn serveWith[A](ln: net.Listener, app: A, r: Router[A], cfg: Config, tctx: Optio
         Ok(s) { spare = Some(s) }
         Err(_) {}
     }
-    let lim = limitsOf(&cfg)
+    var lim = limitsOf(&cfg)
+    var h3Sock: Option[udp.Socket] = None
+    if cfg.h3 && tctx.isSome() {
+        let localAddr = ln.localAddr()
+        match udp.bind(&localAddr) {
+            Ok(us) {
+                lim.h3Port = us.localAddr().port()
+                h3Sock = Some(us)
+            }
+            Err(e) { return Err(configErr(&("HTTP/3 UDP bind on " + localAddr + ": " + e.toStr()))) }
+        }
+    }
     let ac = AcceptCfg{maxConns: cfg.maxConns, acceptBatch: if cfg.acceptBatch > 0 { cfg.acceptBatch } else { 16 },
         idlePressureMs: cfg.idlePressureMs, drainMs: cfg.drainMs, signals: cfg.signals}
     let st = task.shared(State{stats: noStats(), open: 0, slots: [], done: [], stopping: false, log: newBuf(0), mem: 0,
@@ -3310,6 +3427,17 @@ fn serveWith[A](ln: net.Listener, app: A, r: Router[A], cfg: Config, tctx: Optio
     let ready = task.workerReady()
     var lst: Option[net.Listener] = Some(ln)
     task.scope(fn(s: mut &task.Scope) {
+        if h3Sock.isSome() {
+            let us = replace(mut &h3Sock, None).unwrap()
+            let tCopy = match &tctx {
+                Some(tc) { tc.share() }
+                None { panic("h3 requires tls") }
+            }
+            s.spawn(h3ServerTask[A], H3ServerJob[A]{
+                sock: us, tlsCtx: tCopy, app: shared.share(), site: sh.share(), st: st.share(),
+                lim: lim, maxConns: ac.maxConns, drainMs: ac.drainMs,
+            })
+        }
         acceptLoop(s, mut &lst, mut &spare, &shared, sh, st.share(), lim, ac, &tctx, at)
     })
     flushLog(st.share())
@@ -3678,10 +3806,11 @@ fn connTask[A](j: ConnJob[A]): int {
                 allow: "", conn: rh, buf: buf, r: 0, n: len(preBytes), framing: F_NONE, left: 0, cstate: C_DONE, got: 0, maxBody: lim.maxBody,
                 extBytes: 0, expect: false, keep: true, broken: false, bodyStarted: false, bodyDeadline: -1, sinceYield: 0, lim: lim, st: st.share(),
                 trusted: trusted, rnd: [], rndAt: 0, started: 0, accountedMem: BUF + OUT}
+            let altSvcStr = if lim.h3Port > 0 { "h3=\":" + intToStr(lim.h3Port) + "\"; ma=86400" } else { "" }
             var w = Response{conn: wh, code: 0, final: 0, headers: http.newHeaders(), trailerNames: [], trailerVals: http.newHeaders(),
                 out: newBuf(OUT), body: newBuf(0), strBody: "", useStr: false, headSent: false, mode: M_NONE, declared: -1, sent: 0,
                 head: false, minor: 1, close: false, bad: "", id: "", stallMs: lim.writeStallMs, failed: false, ctSet: false, ccSet: false,
-                h2EndSent: false, st: st.share()}
+                h2EndSent: false, altSvc: altSvcStr, st: st.share()}
             if refuse {
                 w.close = true
                 w.sendError(503)
@@ -3901,11 +4030,12 @@ fn h2StreamTask[A](j: H2StreamJob[A]): int {
         got: 0, maxBody: lim.maxBody, extBytes: 0, expect: expectCont, keep: true, broken: false,
         bodyStarted: false, bodyDeadline: -1, sinceYield: 0, lim: lim, st: st.share(), trusted: trusted,
         rnd: [], rndAt: 0, started: if len(site.mws) > 0 { time.monotonicNs() } else { 0 }, accountedMem: 0}
+    let altSvcStr = if lim.h3Port > 0 { "h3=\":" + intToStr(lim.h3Port) + "\"; ma=86400" } else { "" }
     var w = Response{conn: WriteConn.H2(stream.share()), code: 0, final: 0, headers: http.newHeaders(),
         trailerNames: [], trailerVals: http.newHeaders(), out: newBuf(0), body: newBuf(0), strBody: "", useStr: false,
         headSent: false, mode: M_NONE, declared: -1, sent: 0, head: rq.method == "HEAD", minor: 0, close: false,
         bad: "", id: "", stallMs: lim.writeStallMs, failed: false, ctSet: false, ccSet: false, h2EndSent: false,
-        st: st.share()}
+        altSvc: altSvcStr, st: st.share()}
 
     let bad = if badExpect { 417 } else { validateH2Request(mut &rq, &auth, &target) }
     var overMem = false
@@ -4012,6 +4142,254 @@ fn h2StreamTask[A](j: H2StreamJob[A]): int {
             fin = w.finish()
         } else if fin.isErr() && w.headSent {
             w.h2Reset(h2.ERR_INTERNAL_ERROR)
+        }
+    }
+    let status = if w.headSent { w.final } else { 0 }
+    st.with(fn(x: mut &State) {
+        if status >= 500 {
+            x.stats.c5xx += 1
+            x.stats.errors += 1
+        } else if status >= 400 {
+            x.stats.c4xx += 1
+        } else if status >= 300 {
+            x.stats.c3xx += 1
+        } else if status >= 200 {
+            x.stats.c2xx += 1
+        }
+        if gone { x.stats.gone += 1 }
+        if kind == "timeout" { x.stats.timeouts += 1 }
+    })
+    stream.handlerFinished()
+    return 0
+}
+
+type H3ServerJob[A] = record {
+    sock: udp.Socket
+    tlsCtx: tls.Context
+    app: rc A
+    site: rc Router[A]
+    st: task.Shared[State]
+    lim: Limits
+    maxConns: int
+    drainMs: int
+}
+
+type ActiveH3Stream = record {
+    connId: int
+    streamId: int
+    fut: task.Future[int]
+}
+
+type H3StreamJob[A] = record {
+    req: h3server.StreamReq
+    stream: h3server.Stream
+    app: rc A
+    site: rc Router[A]
+    st: task.Shared[State]
+    peer: str
+    trusted: bool
+    lim: Limits
+}
+
+fn removeActiveH3(active: mut &[]ActiveH3Stream, cid: int, sid: int) {
+    for i in 0..len(active) {
+        if active[i].connId == cid && active[i].streamId == sid {
+            let last = len(active) - 1
+            if i != last { swap(active, i, last) }
+            let dropped = pop(active)
+            return
+        }
+    }
+}
+
+fn h3ServerTask[A](j: H3ServerJob[A]): int {
+    let H3ServerJob{sock: sock, tlsCtx: tlsCtx, app: app, site: site, st: st, lim: lim, maxConns: maxConns, drainMs: drainMs} = move(j)
+    let ep = h3server.newEndpoint(tlsCtx, &sock, h3LimitsOf(lim, maxConns))
+    var ioJobOpt: Option[h3server.IoJob] = Some(ep.ioJob(sock))
+    task.scope(fn(s: mut &task.Scope) {
+        let ioFut = s.start(h3server.ioTask, replace(mut &ioJobOpt, None).unwrap())
+        var active: []ActiveH3Stream = []
+        var draining = false
+        var drainEnd = -1
+        while true {
+            match ep.nextEvent(TICK) {
+                Some(ev) {
+                    match ev {
+                        h3server.EndpointEvent.NewStream(cid, peer, req) {
+                            let sid = req.id
+                            var trusted = false
+                            let ip = ipOf(&peer)
+                            st.with(fn(x: mut &State) {
+                                if len(x.proxies) > 0 { trusted = contains2(&x.proxies, &ip) }
+                            })
+                            let f = s.start(h3StreamTask[A], H3StreamJob[A]{
+                                req: req, stream: ep.stream(cid, sid), app: app.share(), site: site.share(), st: st.share(),
+                                peer: peer, trusted: trusted, lim: lim,
+                            })
+                            append(mut &active, ActiveH3Stream{connId: cid, streamId: sid, fut: f})
+                        }
+                        h3server.EndpointEvent.CancelStream(cid, sid) {
+                            removeActiveH3(mut &active, cid, sid)
+                        }
+                        h3server.EndpointEvent.StreamDone(cid, sid) {
+                            removeActiveH3(mut &active, cid, sid)
+                        }
+                        h3server.EndpointEvent.Closed {
+                            break
+                        }
+                    }
+                }
+                None {}
+            }
+            if task.cancelled() {
+                ep.stop()
+                break
+            }
+            var stopping = false
+            st.with(fn(x: mut &State) { stopping = x.stopping })
+            if stopping && !draining {
+                draining = true
+                ep.beginDrain()
+                drainEnd = nowMs() + (if drainMs > 0 { drainMs } else { 5000 })
+            }
+            if draining && (len(active) == 0 || nowMs() >= drainEnd) {
+                ep.stop()
+                break
+            }
+        }
+        let _io = ioFut.waitFor(200)
+    })
+    return 0
+}
+
+fn h3StreamTask[A](j: H3StreamJob[A]): int {
+    let H3StreamJob{req: req, stream: stream, app: app, site: site, st: st, peer: peer, trusted: trusted, lim: lim} = move(j)
+    let h3server.StreamReq{id: _, method: method, scheme: _, authority: auth, path: target, headers: rawHdrs,
+                           contentLength: cl, expectContinue: expectCont, badExpect: badExpect, endStream: endStream} = move(req)
+    var headers = http.newHeaders()
+    for f in move(rawHdrs) {
+        let hpack.Field{name: fk, value: fv} = move(f)
+        headers.addOwned(fk, fv)
+    }
+    var rq = Request{method: method, path: "", host: "", proto: "HTTP/3.0", headers: headers, peer: peer, id: "", pattern: "",
+        target: target.clone(), rawPath: "", query: "", hostName: "", minor: 0, params: [], chain: [], notes: [],
+        trailers: http.newHeaders(), allow: "", conn: ReadConn.H3(stream.share()), buf: [], r: 0, n: 0,
+        framing: if endStream { F_NONE } else if cl >= 0 { F_LENGTH } else { F_CHUNKED },
+        left: if cl >= 0 { cl } else { 0 }, cstate: if endStream { C_DONE } else { C_SIZE },
+        got: 0, maxBody: lim.maxBody, extBytes: 0, expect: expectCont, keep: true, broken: false,
+        bodyStarted: false, bodyDeadline: -1, sinceYield: 0, lim: lim, st: st.share(), trusted: trusted,
+        rnd: [], rndAt: 0, started: if len(site.mws) > 0 { time.monotonicNs() } else { 0 }, accountedMem: 0}
+    var w = Response{conn: WriteConn.H3(stream.share()), code: 0, final: 0, headers: http.newHeaders(),
+        trailerNames: [], trailerVals: http.newHeaders(), out: newBuf(0), body: newBuf(0), strBody: "", useStr: false,
+        headSent: false, mode: M_NONE, declared: -1, sent: 0, head: rq.method == "HEAD", minor: 0, close: false,
+        bad: "", id: "", stallMs: lim.writeStallMs, failed: false, ctSet: false, ccSet: false, h2EndSent: false,
+        altSvc: "", st: st.share()}
+
+    let bad = if badExpect { 417 } else { validateH2Request(mut &rq, &auth, &target) }
+    var overMem = false
+    var misdirected = false
+    let hn = &rq.hostName
+    st.with(fn(x: mut &State) {
+        x.stats.requests += 1
+        if bad != 0 {
+            x.stats.rejected += 1
+            if bad >= 500 { x.stats.c5xx += 1 } else { x.stats.c4xx += 1 }
+        } else {
+            overMem = x.mem > x.memBudget
+            if len(x.hosts) > 0 && !contains2(&x.hosts, &hn) { misdirected = true }
+        }
+    })
+    if bad != 0 {
+        w.sendError(bad)
+        let r = w.finish()
+        stream.handlerFinished()
+        return 0
+    }
+
+    var pre = 0
+    if misdirected {
+        pre = 421
+    } else if overMem {
+        pre = 503
+    } else if rq.target == "*" {
+        pre = 200
+    }
+    var h: Option[Handler[A]] = None
+    var routeIdx = -1
+    var opts = routeOpts()
+    if pre == 0 {
+        let s: &Router[A] = &site
+        let i = findRoute(s, &rq.method, &rq.hostName, &rq.path, mut &rq.params)
+        if slashMatch(s, i, &rq.method, &rq.hostName, &rq.path) {
+            truncate(mut &rq.params, 0)
+            h = Some(toSlash[A])
+        } else if i >= 0 {
+            routeIdx = i
+            h = Some(notFound[A])
+            opts = s.routes[i].opts
+            rq.pattern = s.routes[i].pattern.clone()
+        } else {
+            let allow = allowedMethods(s, &rq.hostName, &rq.path)
+            if len(allow) > 0 {
+                rq.allow = allow
+                h = Some(notAllowed[A])
+            } else {
+                h = Some(notFound[A])
+            }
+        }
+        for k in 0..len(s.mws) {
+            let p = &s.mws[k].prefix
+            if len(p) == 0 || strings.startsWith(&rq.path, &p) { append(mut &rq.chain, k) }
+        }
+        if opts.maxBody >= 0 { rq.maxBody = opts.maxBody }
+        if rq.framing == F_LENGTH && rq.left > rq.maxBody {
+            pre = 413
+            rq.broken = true
+        }
+    }
+
+    var res: Result[Unit, Error] = Ok(Unit{})
+    if pre == 200 {
+        w.code = 200
+    } else if pre != 0 {
+        w.sendError(pre)
+    } else {
+        match h {
+            Some(f) {
+                let deadline = if opts.deadlineMs >= 0 { opts.deadlineMs } else { rq.lim.deadlineMs }
+                var old = 0
+                if deadline > 0 { old = rtWithin(deadline) }
+                let n = Next[A]{site: site.share(), routeIdx: routeIdx, fallback: f, pos: 0}
+                res = n.run(&app, mut &rq, mut &w)
+                if deadline > 0 { rtRestore(old) }
+            }
+            None {}
+        }
+    }
+
+    let gone = task.cancelled()
+    var abort = false
+    var kind = ""
+    match &res {
+        Ok(_) {}
+        Err(e) {
+            kind = e.kind.toStr()
+            if !w.headSent && !w.failed && !gone {
+                w.sendError(if e.status >= 400 && e.status <= 599 { e.status } else { 500 })
+            } else {
+                abort = true
+            }
+        }
+    }
+    if abort {
+        w.h2Reset(0x102)
+    } else if !gone && !w.failed {
+        var fin = w.finish()
+        if fin.isErr() && !w.headSent && !w.failed {
+            w.sendError(500)
+            fin = w.finish()
+        } else if fin.isErr() && w.headSent {
+            w.h2Reset(0x102)
         }
     }
     let status = if w.headSent { w.final } else { 0 }

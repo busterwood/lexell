@@ -1,0 +1,755 @@
+// quic_stream: QUIC stream data buffers (RFC 9000 sections 2-4) and a range set,
+// used for STREAM and CRYPTO data and for ACK tracking.
+
+const RECV_MAX_SEG = 65536
+const SEND_BLOCK_SIZE = 4096
+
+// ------------------------------------------------------------ RangeSet
+
+// A half-open integer range [lo, hi).
+pub type Span = value record {
+    pub lo: int
+    pub hi: int
+}
+
+// A set of disjoint integer ranges, half-open [lo, hi), kept sorted;
+// adjacent and overlapping ranges merge.
+pub type RangeSet = record {
+    spans: []Span
+    maxRanges: int
+}
+
+// Creates an empty RangeSet. When maxRanges > 0 and an insert would exceed
+// maxRanges, the lowest range(s) are dropped (for ACK tracking we keep the newest).
+// maxRanges <= 0 means unlimited.
+pub fn newRangeSet(maxRanges: int): RangeSet {
+    return RangeSet{spans: [], maxRanges: maxRanges}
+}
+
+fn (s: &RangeSet) lowerBoundHi(v: int): int {
+    var lo = 0
+    var hi = len(s.spans)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if s.spans[mid].hi < v {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+pub fn (s: mut &RangeSet) insert(lo: int, hi: int) {
+    if lo >= hi { return }
+    let n = len(s.spans)
+    // First span with span.hi >= lo (could overlap or be adjacent).
+    let start = s.lowerBoundHi(lo)
+    var end = start
+    var mergedLo = lo
+    var mergedHi = hi
+    if start < n && s.spans[start].lo <= hi {
+        if s.spans[start].lo < mergedLo { mergedLo = s.spans[start].lo }
+        while end < n && s.spans[end].lo <= hi {
+            if s.spans[end].hi > mergedHi { mergedHi = s.spans[end].hi }
+            end += 1
+        }
+    }
+    let merged = Span{lo: mergedLo, hi: mergedHi}
+    let replaced = end - start
+    if replaced == 0 {
+        // Insert new span at start.
+        append(mut &s.spans, merged)
+        var j = len(s.spans) - 1
+        while j > start {
+            s.spans[j] = s.spans[j - 1]
+            j -= 1
+        }
+        s.spans[start] = merged
+    } else if replaced == 1 {
+        s.spans[start] = merged
+    } else {
+        s.spans[start] = merged
+        let dropCount = replaced - 1
+        var j = end
+        while j < n {
+            s.spans[j - dropCount] = s.spans[j]
+            j += 1
+        }
+        var k = 0
+        while k < dropCount {
+            pop(mut &s.spans)
+            k += 1
+        }
+    }
+    if s.maxRanges > 0 && len(s.spans) > s.maxRanges {
+        let excess = len(s.spans) - s.maxRanges
+        let cur = len(s.spans)
+        var j = excess
+        while j < cur {
+            s.spans[j - excess] = s.spans[j]
+            j += 1
+        }
+        var k = 0
+        while k < excess {
+            pop(mut &s.spans)
+            k += 1
+        }
+    }
+}
+
+// Removes all values < v from the set.
+pub fn (s: mut &RangeSet) removeBelow(v: int) {
+    let n = len(s.spans)
+    var i = 0
+    while i < n && s.spans[i].hi <= v {
+        i += 1
+    }
+    if i < n && s.spans[i].lo < v {
+        s.spans[i] = Span{lo: v, hi: s.spans[i].hi}
+    }
+    if i > 0 {
+        var j = i
+        while j < n {
+            s.spans[j - i] = s.spans[j]
+            j += 1
+        }
+        var k = 0
+        while k < i {
+            pop(mut &s.spans)
+            k += 1
+        }
+    }
+}
+
+// Removes the half-open range [lo, hi) from the set (used internally by SendBuf).
+fn (s: mut &RangeSet) removeRange(lo: int, hi: int) {
+    if lo >= hi { return }
+    let n = len(s.spans)
+    var i = s.lowerBoundHi(lo)
+    while i < n && s.spans[i].hi <= lo {
+        i += 1
+    }
+    if i >= n || s.spans[i].lo >= hi { return }
+
+    // Single span strictly contains [lo, hi): split into two spans.
+    if s.spans[i].lo < lo && s.spans[i].hi > hi {
+        let right = Span{lo: hi, hi: s.spans[i].hi}
+        s.spans[i] = Span{lo: s.spans[i].lo, hi: lo}
+        append(mut &s.spans, right)
+        var j = len(s.spans) - 1
+        while j > i + 1 {
+            s.spans[j] = s.spans[j - 1]
+            j -= 1
+        }
+        s.spans[i + 1] = right
+        return
+    }
+
+    // Trim left partial overlap, if any.
+    if s.spans[i].lo < lo {
+        s.spans[i] = Span{lo: s.spans[i].lo, hi: lo}
+        i += 1
+    }
+
+    // Skip spans completely covered by [lo, hi).
+    var j = i
+    while j < n && s.spans[j].hi <= hi {
+        j += 1
+    }
+
+    // Trim right partial overlap, if any.
+    if j < n && s.spans[j].lo < hi {
+        s.spans[j] = Span{lo: hi, hi: s.spans[j].hi}
+    }
+
+    // Remove [i, j).
+    let dropCount = j - i
+    if dropCount > 0 {
+        var k = j
+        while k < n {
+            s.spans[k - dropCount] = s.spans[k]
+            k += 1
+        }
+        var m = 0
+        while m < dropCount {
+            pop(mut &s.spans)
+            m += 1
+        }
+    }
+}
+
+pub fn (s: &RangeSet) contains(v: int): bool {
+    var lo = 0
+    var hi = len(s.spans)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if s.spans[mid].hi <= v {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo < len(s.spans) && s.spans[lo].lo <= v && v < s.spans[lo].hi
+}
+
+pub fn (s: &RangeSet) count(): int {
+    return len(s.spans)
+}
+
+pub fn (s: &RangeSet) at(i: int): Span {
+    return s.spans[i]
+}
+
+pub fn (s: &RangeSet) isEmpty(): bool {
+    return len(s.spans) == 0
+}
+
+pub fn (s: &RangeSet) max(): int {
+    let n = len(s.spans)
+    if n == 0 { return -1 }
+    return s.spans[n - 1].hi - 1
+}
+
+pub fn (s: &RangeSet) min(): int {
+    if len(s.spans) == 0 { return -1 }
+    return s.spans[0].lo
+}
+
+// ------------------------------------------------------------ byte helpers
+
+fn appendSlice(dst: mut &[]byte, src: &[byte], off: int, n: int) {
+    if n <= 0 { return }
+    let at = bytesGrow(dst, n)
+    var i = 0
+    while i < n {
+        dst[at + i] = src[off + i]
+        i += 1
+    }
+}
+
+fn copySlice(dst: mut &[byte], dstOff: int, src: &[byte], srcOff: int, n: int) {
+    var i = 0
+    while i < n {
+        dst[dstOff + i] = src[srcOff + i]
+        i += 1
+    }
+}
+
+// ------------------------------------------------------------ RecvBuf
+
+// Receive-side stream errors: map to FLOW_CONTROL_ERROR / FINAL_SIZE_ERROR.
+pub type RecvError = value closed {
+    FlowControl
+    FinalSize
+}
+
+type RecvSeg = value record {
+    off: int
+    data: []byte
+}
+
+// Receive side: reassembles out-of-order data, enforces the flow-control limit
+// and the final size.
+pub type RecvBuf = record {
+    segs: []RecvSeg
+    headPos: int
+    readOff: int
+    high: int
+    finSize: int
+    maxWin: int
+    bufBytes: int
+    resetDone: bool
+}
+
+// Creates a new receive buffer with the advertised receive window limit (absolute offset).
+pub fn newRecvBuf(maxData: int): RecvBuf {
+    return RecvBuf{
+        segs: [],
+        headPos: 0,
+        readOff: 0,
+        high: 0,
+        finSize: -1,
+        maxWin: maxData,
+        bufBytes: 0,
+        resetDone: false,
+    }
+}
+
+fn (r: &RecvBuf) segStart(i: int): int {
+    if i == 0 { return r.segs[0].off + r.headPos }
+    return r.segs[i].off
+}
+
+fn (r: &RecvBuf) segEnd(i: int): int {
+    return r.segs[i].off + len(r.segs[i].data)
+}
+
+fn (r: mut &RecvBuf) insertSegAt(idx: int, off: int, src: &[byte], srcOff: int, n: int) {
+    // Coalesce into previous segment when adjacent and within size cap.
+    if idx > 0 && r.segEnd(idx - 1) == off && len(r.segs[idx - 1].data) + n <= RECV_MAX_SEG {
+        appendSlice(mut &r.segs[idx - 1].data, src, srcOff, n)
+        return
+    }
+    var buf: []byte = withCapacity(n)
+    appendSlice(mut &buf, src, srcOff, n)
+    let seg = RecvSeg{off: off, data: buf}
+    append(mut &r.segs, seg)
+    var j = len(r.segs) - 1
+    while j > idx {
+        swap(mut &r.segs, j, j - 1)
+        j -= 1
+    }
+}
+
+// Accepts a STREAM/CRYPTO frame's data; duplicates and overlaps are fine.
+// Returns how much the highest received offset grew.
+pub fn (r: mut &RecvBuf) write(offset: int, data: &[byte], fin: bool): Result[int, RecvError] {
+    if offset < 0 { return Err(RecvError.FlowControl) }
+    let end = match offset.checkedAdd(len(data)) {
+        Some(e) { e }
+        None { return Err(RecvError.FlowControl) }
+    }
+    if r.finSize >= 0 {
+        if fin && end != r.finSize { return Err(RecvError.FinalSize) }
+        if end > r.finSize { return Err(RecvError.FinalSize) }
+    }
+    if fin && end < r.high { return Err(RecvError.FinalSize) }
+    if end > r.maxWin { return Err(RecvError.FlowControl) }
+
+    var growth = 0
+    if end > r.high {
+        growth = end - r.high
+        r.high = end
+    }
+    if fin {
+        r.finSize = end
+    }
+
+    if r.resetDone || end <= r.readOff {
+        return Ok(growth)
+    }
+
+    let startOff = if offset < r.readOff { r.readOff } else { offset }
+    var cur = startOff
+
+    // Binary search for the first segment with segEnd > cur.
+    var lo = 0
+    var hi = len(r.segs)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if r.segEnd(mid) <= cur {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    var idx = lo
+
+    while cur < end {
+        if idx >= len(r.segs) {
+            let gapLen = end - cur
+            let prevLen = len(r.segs)
+            r.insertSegAt(idx, cur, data, cur - offset, gapLen)
+            r.bufBytes += gapLen
+            if len(r.segs) > prevLen { idx += 1 }
+            cur = end
+        } else {
+            let sStart = r.segStart(idx)
+            let sEnd = r.segEnd(idx)
+            if sStart > cur {
+                let gapEnd = if end < sStart { end } else { sStart }
+                let gapLen = gapEnd - cur
+                let prevLen = len(r.segs)
+                r.insertSegAt(idx, cur, data, cur - offset, gapLen)
+                r.bufBytes += gapLen
+                if len(r.segs) > prevLen { idx += 1 }
+                cur = gapEnd
+            } else {
+                // Already buffered in [sStart, sEnd).
+                cur = if end < sEnd { end } else { sEnd }
+                idx += 1
+            }
+        }
+    }
+
+    return Ok(growth)
+}
+
+// Reads contiguous bytes from the read offset, up to len(out); 0 when none available.
+pub fn (r: mut &RecvBuf) read(out: mut &[byte]): int {
+    let cap = len(out)
+    var copied = 0
+    while copied < cap && len(r.segs) > 0 {
+        let segOff = r.segs[0].off + r.headPos
+        if segOff != r.readOff { break }
+        let avail = len(r.segs[0].data) - r.headPos
+        let rem = cap - copied
+        let take = if avail < rem { avail } else { rem }
+        copySlice(out, copied, &r.segs[0].data, r.headPos, take)
+        r.headPos += take
+        r.readOff += take
+        r.bufBytes -= take
+        copied += take
+        if r.headPos == len(r.segs[0].data) {
+            let n = len(r.segs)
+            var j = 0
+            while j + 1 < n {
+                swap(mut &r.segs, j, j + 1)
+                j += 1
+            }
+            pop(mut &r.segs)
+            r.headPos = 0
+        }
+    }
+    return copied
+}
+
+// Contiguous bytes available to read now.
+pub fn (r: &RecvBuf) readable(): int {
+    var cur = r.readOff
+    var i = 0
+    let n = len(r.segs)
+    while i < n {
+        let sStart = r.segStart(i)
+        if sStart != cur { break }
+        cur = r.segEnd(i)
+        i += 1
+    }
+    return cur - r.readOff
+}
+
+// Whether fin is known and everything up to it has been read (or stream was reset).
+pub fn (r: &RecvBuf) isFinished(): bool {
+    if r.resetDone { return true }
+    return r.finSize >= 0 && r.readOff == r.finSize
+}
+
+pub fn (r: &RecvBuf) finKnown(): bool {
+    return r.finSize >= 0
+}
+
+pub fn (r: &RecvBuf) finalSize(): int {
+    return r.finSize
+}
+
+pub fn (r: &RecvBuf) readOffset(): int {
+    return r.readOff
+}
+
+pub fn (r: &RecvBuf) highest(): int {
+    return r.high
+}
+
+// Raises the receive window (MAX_STREAM_DATA sent).
+pub fn (r: mut &RecvBuf) setMaxData(m: int) {
+    if m > r.maxWin {
+        r.maxWin = m
+    }
+}
+
+pub fn (r: &RecvBuf) maxData(): int {
+    return r.maxWin
+}
+
+// Bytes currently held in the receive buffer.
+pub fn (r: &RecvBuf) buffered(): int {
+    return r.bufBytes
+}
+
+// Handles RESET_STREAM: checks final size rules, returns growth of highest offset,
+// drops buffered data, and marks the stream finished.
+pub fn (r: mut &RecvBuf) reset(finalSize: int): Result[int, RecvError] {
+    if finalSize < 0 { return Err(RecvError.FinalSize) }
+    if r.finSize >= 0 && finalSize != r.finSize { return Err(RecvError.FinalSize) }
+    if finalSize < r.high { return Err(RecvError.FinalSize) }
+    if finalSize > r.maxWin { return Err(RecvError.FlowControl) }
+
+    let growth = finalSize - r.high
+    r.high = finalSize
+    r.finSize = finalSize
+    r.segs = []
+    r.headPos = 0
+    r.bufBytes = 0
+    r.resetDone = true
+    return Ok(growth)
+}
+
+// ------------------------------------------------------------ SendBuf
+
+// A byte range (and optional fin) to emit in a STREAM/CRYPTO frame.
+pub type Chunk = value record {
+    pub offset: int
+    pub n: int
+    pub fin: bool
+}
+
+type SendBlock = value record {
+    off: int
+    data: []byte
+}
+
+// Send side: bytes the application wrote, by absolute offset, until acknowledged.
+pub type SendBuf = record {
+    blocks: []SendBlock
+    writeOff: int
+    sendOff: int
+    ackBase: int
+    acked: RangeSet
+    lost: RangeSet
+    finished: bool
+    finSent: bool
+    finLost: bool
+    finAcked: bool
+    wasReset: bool
+}
+
+pub fn newSendBuf(): SendBuf {
+    return SendBuf{
+        blocks: [],
+        writeOff: 0,
+        sendOff: 0,
+        ackBase: 0,
+        acked: newRangeSet(0),
+        lost: newRangeSet(0),
+        finished: false,
+        finSent: false,
+        finLost: false,
+        finAcked: false,
+        wasReset: false,
+    }
+}
+
+// Appends data to the send buffer.
+pub fn (s: mut &SendBuf) write(data: &[byte]) {
+    if s.finished || s.wasReset || len(data) == 0 { return }
+    var pos = 0
+    let total = len(data)
+    while pos < total {
+        let nb = len(s.blocks)
+        if nb > 0 && len(s.blocks[nb - 1].data) < SEND_BLOCK_SIZE {
+            let space = SEND_BLOCK_SIZE - len(s.blocks[nb - 1].data)
+            let rem = total - pos
+            let take = if rem < space { rem } else { space }
+            appendSlice(mut &s.blocks[nb - 1].data, data, pos, take)
+            pos += take
+            s.writeOff += take
+        } else {
+            let rem = total - pos
+            let take = if rem < SEND_BLOCK_SIZE { rem } else { SEND_BLOCK_SIZE }
+            var buf: []byte = withCapacity(take)
+            appendSlice(mut &buf, data, pos, take)
+            append(mut &s.blocks, SendBlock{off: s.writeOff, data: buf})
+            pos += take
+            s.writeOff += take
+        }
+    }
+}
+
+// Marks the stream's end at the current write offset.
+pub fn (s: mut &SendBuf) finish() {
+    if s.wasReset { return }
+    s.finished = true
+}
+
+pub fn (s: &SendBuf) writeOffset(): int {
+    return s.writeOff
+}
+
+// Bytes written but not yet freed by the acknowledged prefix.
+pub fn (s: &SendBuf) buffered(): int {
+    if s.wasReset { return 0 }
+    return s.writeOff - s.ackBase
+}
+
+// Returns the next range to put in a frame: lost ranges first in offset order,
+// then new data from sendOff (bounded by limit), then fin-only when all data
+// is sent and fin is not yet sent (or was lost). Marks the range as in flight.
+pub fn (s: mut &SendBuf) next(maxLen: int, limit: int): Option[Chunk] {
+    if s.wasReset || maxLen < 0 { return None }
+
+    // 1. Retransmit lost ranges in ascending offset order (not bounded by limit).
+    if !s.lost.isEmpty() && maxLen > 0 {
+        let sp = s.lost.at(0)
+        let avail = sp.hi - sp.lo
+        let take = if avail < maxLen { avail } else { maxLen }
+        let end = sp.lo + take
+        s.lost.removeRange(sp.lo, end)
+        var isFin = false
+        if s.finished && end == s.writeOff && (!s.finSent || s.finLost) && !s.finAcked {
+            isFin = true
+            s.finSent = true
+            s.finLost = false
+        }
+        return Some(Chunk{offset: sp.lo, n: take, fin: isFin})
+    }
+
+    // 2. New data from sendOff, bounded by peer's flow-control limit.
+    let maxEnd = if limit < s.writeOff { limit } else { s.writeOff }
+    if s.sendOff < maxEnd && maxLen > 0 {
+        let avail = maxEnd - s.sendOff
+        let take = if avail < maxLen { avail } else { maxLen }
+        let off = s.sendOff
+        s.sendOff += take
+        var isFin = false
+        if s.finished && s.sendOff == s.writeOff && (!s.finSent || s.finLost) && !s.finAcked {
+            isFin = true
+            s.finSent = true
+            s.finLost = false
+        }
+        return Some(Chunk{offset: off, n: take, fin: isFin})
+    }
+
+    // 3. Fin-only chunk when all data is sent and fin is pending.
+    if s.finished && s.sendOff == s.writeOff && (!s.finSent || s.finLost) && !s.finAcked {
+        s.finSent = true
+        s.finLost = false
+        return Some(Chunk{offset: s.writeOff, n: 0, fin: true})
+    }
+
+    return None
+}
+
+// Appends the chunk's bytes to out.
+pub fn (s: &SendBuf) copyOut(c: Chunk, out: mut &[]byte) {
+    if c.n <= 0 { return }
+    // Binary search for the block containing c.offset.
+    var lo = 0
+    var hi = len(s.blocks)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if s.blocks[mid].off + len(s.blocks[mid].data) <= c.offset {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    var bi = lo
+    var cur = c.offset
+    var rem = c.n
+    while rem > 0 && bi < len(s.blocks) {
+        let bOff = s.blocks[bi].off
+        let bLen = len(s.blocks[bi].data)
+        let inOff = cur - bOff
+        let avail = bLen - inOff
+        let take = if rem < avail { rem } else { avail }
+        appendSlice(out, &s.blocks[bi].data, inOff, take)
+        cur += take
+        rem -= take
+        bi += 1
+    }
+}
+
+// Whether next() would return a chunk (with maxLen > 0).
+pub fn (s: &SendBuf) hasPending(limit: int): bool {
+    if s.wasReset { return false }
+    if !s.lost.isEmpty() { return true }
+    if s.sendOff < s.writeOff && s.sendOff < limit { return true }
+    if s.finished && s.sendOff == s.writeOff && (!s.finSent || s.finLost) && !s.finAcked {
+        return true
+    }
+    return false
+}
+
+// Whether new data is waiting only because of limit (for STREAM_DATA_BLOCKED).
+pub fn (s: &SendBuf) blockedAt(limit: int): bool {
+    if s.wasReset { return false }
+    return s.sendOff < s.writeOff && s.sendOff >= limit
+}
+
+fn (s: mut &SendBuf) dropAckedBlocks() {
+    var dropCount = 0
+    let n = len(s.blocks)
+    while dropCount < n && s.blocks[dropCount].off + len(s.blocks[dropCount].data) <= s.ackBase {
+        dropCount += 1
+    }
+    if dropCount > 0 {
+        var j = dropCount
+        while j < n {
+            swap(mut &s.blocks, j - dropCount, j)
+            j += 1
+        }
+        var k = 0
+        while k < dropCount {
+            pop(mut &s.blocks)
+            k += 1
+        }
+    }
+}
+
+// Records acknowledgement of [offset, offset+n) and optional fin.
+pub fn (s: mut &SendBuf) onAck(offset: int, n: int, fin: bool) {
+    if s.wasReset { return }
+    if n > 0 {
+        let lo = if offset < s.ackBase { s.ackBase } else { offset }
+        let rawHi = offset + n
+        let hi = if rawHi > s.writeOff { s.writeOff } else { rawHi }
+        if lo < hi {
+            s.acked.insert(lo, hi)
+            s.lost.removeRange(lo, hi)
+            if !s.acked.isEmpty() && s.acked.at(0).lo == s.ackBase {
+                s.ackBase = s.acked.at(0).hi
+                s.acked.removeBelow(s.ackBase)
+                s.lost.removeBelow(s.ackBase)
+                s.dropAckedBlocks()
+            }
+        }
+    }
+    if fin && s.finished {
+        s.finAcked = true
+        s.finLost = false
+    }
+}
+
+// Schedules [offset, offset+n) (excluding already-acked bytes) and optional fin for retransmission.
+pub fn (s: mut &SendBuf) onLost(offset: int, n: int, fin: bool) {
+    if s.wasReset { return }
+    if n > 0 {
+        let lo = if offset < s.ackBase { s.ackBase } else { offset }
+        let rawHi = offset + n
+        let hi = if rawHi > s.sendOff { s.sendOff } else { rawHi }
+        if lo < hi {
+            var cur = lo
+            let nc = s.acked.count()
+            var i = 0
+            while i < nc && cur < hi {
+                let sp = s.acked.at(i)
+                if sp.hi <= cur {
+                    i += 1
+                    continue
+                }
+                if sp.lo >= hi { break }
+                if sp.lo > cur {
+                    s.lost.insert(cur, sp.lo)
+                }
+                cur = if sp.hi < hi { sp.hi } else { hi }
+                i += 1
+            }
+            if cur < hi {
+                s.lost.insert(cur, hi)
+            }
+        }
+    }
+    if fin && s.finSent && !s.finAcked {
+        s.finLost = true
+    }
+}
+
+// Whether fin has been sent and every byte and the fin have been acknowledged.
+pub fn (s: &SendBuf) isDone(): bool {
+    return s.finished && s.finSent && s.finAcked && s.ackBase == s.writeOff
+}
+
+// RESET_STREAM sent: drop everything, nothing more to send.
+pub fn (s: mut &SendBuf) reset() {
+    s.wasReset = true
+    s.blocks = []
+    s.acked = newRangeSet(0)
+    s.lost = newRangeSet(0)
+    s.finLost = false
+}
+
+// Highest offset ever sent (final size for RESET_STREAM).
+pub fn (s: &SendBuf) sentOffset(): int {
+    return s.sendOff
+}

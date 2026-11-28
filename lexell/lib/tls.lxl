@@ -69,6 +69,7 @@ extern "ssl" fn SSL_CTX_set_alpn_protos(c: ptr, p: &[]byte, n: u32): i32
 extern "ssl" fn SSL_CTX_set_alpn_select_cb(c: ptr, cb: extern fn(ptr, ptr, ptr, ptr, u32, ptr): i32, arg: ptr)
 extern "ssl" fn SSL_select_next_proto(out: ptr, outlen: ptr, srv: ptr, srvlen: u32, cli: ptr, clilen: u32): i32
 extern "ssl" fn SSL_set_ex_data(s: ptr, idx: i32, p: ptr): i32
+extern "ssl" fn SSL_set_alpn_protos(s: ptr, p: &[]byte, n: u32): i32
 extern "ssl" fn SSL_get_ex_data(s: ptr, idx: i32): ptr
 extern "ssl" fn SSL_new(c: ptr): ptr
 extern "ssl" fn SSL_free(s: ptr)
@@ -544,6 +545,86 @@ pub fn (c: &Context) engine(serverName: &str): Result[Engine, Error] {
         }
     }
     return Ok(e)
+}
+
+// An SSL of a server context for a QUIC connection (lib/quic_tls.lxl): no
+// BIOs, since QUIC carries the handshake in its own CRYPTO frames through
+// OpenSSL's QUIC TLS API. alpn replaces the context's protocols for this
+// SSL ("h3"). Freed by its drop; counted by openHandles.
+pub type QuicSsl = record {
+    ssl: ptr
+    alpn: Option[ffi.Mem]    // alpnSelect's list, as long as the SSL
+}
+
+fn (q: mut &QuicSsl) drop() {
+    if !isNull(q.ssl) {
+        SSL_free(q.ssl)
+        q.ssl = nullPtr()
+        OPEN -= 1
+    }
+}
+
+// The OpenSSL SSL pointer, for lib/quic_tls only.
+pub fn (q: &QuicSsl) ptr(): ptr { return q.ssl }
+
+// The ALPN protocol the handshake selected ("" for none).
+pub fn (q: &QuicSsl) selectedAlpn(): str {
+    var d = nullPtr()
+    var n = 0
+    SSL_get0_alpn_selected(q.ssl, mut &d, mut &n)
+    if isNull(d) || n <= 0 { return "" }
+    return ffi.bytes(d, n)
+}
+
+// The negotiated cipher suite's name ("" before the handshake chooses one).
+pub fn (q: &QuicSsl) cipherName(): str {
+    let c = SSL_get_current_cipher(q.ssl)
+    if isNull(c) { return "" }
+    return SSL_CIPHER_get_name(c)
+}
+
+// A new SSL of c for QUIC: in accept state on a server context, offering
+// the protocols in alpn (comma-separated, e.g. "h3") to the ALPN callback;
+// in connect state on a client context, offering them to the server, with
+// serverName as for engine (SNI and the name checked).
+pub fn (c: &Context) quicSsl(alpn: &str, serverName: &str): Result[QuicSsl, Error] {
+    let wire = match alpnWire(alpn) {
+        Ok(b) { b }
+        Err(m) { return Err(fail(Kind.Config, &m, 0, "")) }
+    }
+    if len(wire) == 0 { return Err(fail(Kind.Config, "QUIC needs an ALPN protocol", 0, "")) }
+    var host: str = serverName.clone()
+    if len(host) > 1 && host[0] == '[' && host[len(host) - 1] == ']' { host = host[1..len(host) - 1].clone() }
+    if !c.server && c.verify && c.names && len(host) == 0 {
+        return Err(fail(Kind.Config, "a server name is needed to verify the server's certificate", 0, ""))
+    }
+    ERR_clear_error()
+    let ssl = SSL_new(c.ctx)
+    if isNull(ssl) { return Err(queueFail(Kind.Config, "SSL_new failed", "")) }
+    OPEN += 1
+    var q = QuicSsl{ssl: ssl, alpn: None}
+    if c.server {
+        SSL_set_accept_state(ssl)
+        if len(c.alpn) == 0 { SSL_CTX_set_alpn_select_cb(c.ctx, alpnSelect, nullPtr()) }
+        let m = ffi.copyBytes(&(strFromBytes(&wire) + "\x00"))
+        let r = SSL_set_ex_data(ssl, i32(0), m.ptr())
+        q.alpn = Some(m)
+    } else {
+        SSL_set_connect_state(ssl)
+        if SSL_set_alpn_protos(ssl, &wire, u32(len(wire))) != 0 {
+            return Err(queueFail(Kind.Config, "cannot set the ALPN protocols", &host))
+        }
+        if len(host) > 0 {
+            if c.sni && !isIpLiteral(&host) &&
+               SSL_ctrl(ssl, i32(SSL_CTRL_SET_TLSEXT_HOSTNAME), TLSEXT_NAMETYPE_host_name, host) != 1 {
+                return Err(queueFail(Kind.Config, "cannot set the server name (SNI)", &host))
+            }
+            if c.verify && c.names && SSL_set1_host(ssl, host) != 1 {
+                return Err(queueFail(Kind.Config, "cannot set the name to verify", &host))
+            }
+        }
+    }
+    return Ok(q)
 }
 
 // A client connection over sock: the handshake, the task parked on the

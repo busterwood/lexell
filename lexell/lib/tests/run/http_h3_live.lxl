@@ -1,0 +1,132 @@
+// http_h3_live: end-to-end HTTP/3 + HTTP/2 + HTTP/1.1 test against curl
+// (--http3-only, --http2, --http1.1) on one httpserver.serveTls server with
+// Config.h3 = true: GET, large POST body (150 KB), concurrent requests,
+// Alt-Svc advertisement on h1/h2, and graceful shutdown.
+// Exits 77 if curl lacks HTTP/3 (nghttp3).
+// needs: ssl
+// expect: h3_get: server=HTTP/3.0
+// expect: h3_post: len=150000 ok=true
+// expect: h2_altsvc: server=HTTP/2.0 altsvc=true
+// expect: h1_altsvc: server=HTTP/1.1 altsvc=true
+// expect: h3_stop: bye
+import "task"
+import "net"
+import "tls"
+import "httpserver"
+import "proc"
+import "strings"
+import "io"
+import "../support/tlstest" as tt
+
+fn hasCurlH3(): bool {
+    var c = proc.command("curl", ["--version"])
+    match proc.output(&c) {
+        Ok(r) { return r.exit.ok() && strings.contains(&r.stdoutStr(), "nghttp3") }
+        Err(_) { return false }
+    }
+}
+
+type App = value record { name: str }
+
+fn proto(app: &App, rq: mut &httpserver.Request, w: mut &httpserver.Response): Result[Unit, httpserver.Error] {
+    return w.text(&("server=" + rq.proto))
+}
+
+fn echoBig(app: &App, rq: mut &httpserver.Request, w: mut &httpserver.Response): Result[Unit, httpserver.Error] {
+    let b = try rq.bytes(300000)
+    var ok = true
+    for i in 0..len(b) {
+        if b[i] != byte(int('a') + (i % 26)) { ok = false; break }
+    }
+    return w.text(&("len=" + len(b).toStr() + " ok=" + ok.toStr()))
+}
+
+fn stop(app: &App, rq: mut &httpserver.Request, w: mut &httpserver.Response): Result[Unit, httpserver.Error] {
+    rq.stopServer()
+    return w.text("bye")
+}
+
+type SrvArg = record {
+    ln: net.Listener
+    ctx: tls.Context
+}
+
+fn runServer(arg: SrvArg): int {
+    let SrvArg{ln: ln, ctx: ctx} = move(arg)
+    var r = httpserver.router[App]()
+    r.handle("GET /proto", proto)
+    r.handle("POST /echo", echoBig)
+    r.handle("GET /stop", stop)
+    var cfg = httpserver.defaults()
+    cfg.signals = false
+    cfg.h2 = true
+    cfg.h3 = true
+    cfg.maxConns = 64
+    cfg.drainMs = 2000
+    let _st = httpserver.serveTls(ln, ctx, App{name: "h3test"}, r, cfg).unwrap()
+    return 0
+}
+
+fn main() {
+    if !hasCurlH3() { exit(77) }
+    tt.pki()
+
+    // Prepare 150 KB payload file for POST /echo
+    var big = array(150000, byte(0))
+    for i in 0..len(big) { big[i] = byte(int('a') + (i % 26)) }
+    let payloadPath = tt.path("h3_post_150k.bin")
+    io.write(&payloadPath, &strFromBytes(&big)).unwrap()
+
+    task.scope(fn(sc: mut &task.Scope) {
+        var o = tls.defaults()
+        o.certFile = tt.path("srv.pem")
+        o.keyFile = tt.path("srv.key")
+        o.alpn = "h2,http/1.1"
+        let sctx = tls.server(o).unwrap()
+        let ln = net.listen("127.0.0.1:0").unwrap()
+        let addr = ln.localAddr()
+        let port = addr[10..].clone()
+
+        let srv = sc.start(runServer, SrvArg{ln: ln, ctx: sctx})
+        task.sleep(30).unwrap()
+
+        // 1. HTTP/3 GET /proto
+        let uProto = "https://127.0.0.1:" + port + "/proto"
+        var c1 = proc.command("curl", ["--http3-only", "-k", "-s", "--max-time", "5", uProto.clone()])
+        let r1 = proc.output(&c1).unwrap()
+        if !r1.exit.ok() { panic("h3 get failed: " + r1.stderrStr()) }
+        println("h3_get: " + r1.stdoutStr())
+
+        // 2. HTTP/3 POST /echo (150 KB)
+        let uEcho = "https://127.0.0.1:" + port + "/echo"
+        var c2 = proc.command("curl", ["--http3-only", "-k", "-s", "--max-time", "8", "--data-binary", "@" + payloadPath, uEcho])
+        let r2 = proc.output(&c2).unwrap()
+        if !r2.exit.ok() { panic("h3 post failed: " + r2.stderrStr()) }
+        println("h3_post: " + r2.stdoutStr())
+
+        // 3. HTTP/2 GET /proto + Alt-Svc check
+        var c3 = proc.command("curl", ["--http2", "-k", "-s", "-i", "--max-time", "5", uProto.clone()])
+        let r3 = proc.output(&c3).unwrap()
+        let out3 = r3.stdoutStr()
+        let wantAlt = "h3=\":" + port + "\""
+        let hasAlt3 = strings.contains(&out3, &wantAlt)
+        let hasH2 = strings.contains(&out3, "server=HTTP/2.0")
+        println("h2_altsvc: server=" + (if hasH2 { "HTTP/2.0" } else { "bad" }) + " altsvc=" + hasAlt3.toStr())
+
+        // 4. HTTP/1.1 GET /proto + Alt-Svc check
+        var c4 = proc.command("curl", ["--http1.1", "-k", "-s", "-i", "--max-time", "5", uProto])
+        let r4 = proc.output(&c4).unwrap()
+        let out4 = r4.stdoutStr()
+        let hasAlt4 = strings.contains(&out4, &wantAlt)
+        let hasH1 = strings.contains(&out4, "server=HTTP/1.1")
+        println("h1_altsvc: server=" + (if hasH1 { "HTTP/1.1" } else { "bad" }) + " altsvc=" + hasAlt4.toStr())
+
+        // 5. HTTP/3 GET /stop
+        let uStop = "https://127.0.0.1:" + port + "/stop"
+        var c5 = proc.command("curl", ["--http3-only", "-k", "-s", "--max-time", "5", uStop])
+        let r5 = proc.output(&c5).unwrap()
+        println("h3_stop: " + r5.stdoutStr())
+
+        let _rc = srv.wait().unwrap()
+    })
+}

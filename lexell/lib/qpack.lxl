@@ -1,0 +1,488 @@
+// qpack: RFC 9204 QPACK field compression for HTTP/3, without a dynamic table.
+//
+// We advertise SETTINGS_QPACK_MAX_TABLE_CAPACITY = 0 and QPACK_BLOCKED_STREAMS = 0
+// (design/http3.md 0.5), so a peer may use only the static table (Appendix A) and
+// literals, and no stream is ever blocked. The encoder emits the prefix Required
+// Insert Count 0, Base 0, then indexed static lines, literals with a static name
+// reference and literals with a literal name, Huffman-coded (hpack's code) when
+// shorter. The decoder bounds the section size (name + value + 32 per field, as
+// SETTINGS_MAX_FIELD_SECTION_SIZE) and the field count, rejects any dynamic
+// reference, and never panics on input. The encoder and decoder streams are
+// checked: with no table they may carry only instructions that need none.
+import "hpack"
+
+pub type Field = hpack.Field
+
+// HTTP/3 error codes (RFC 9204 section 6).
+pub const ERR_DECOMPRESSION_FAILED = 0x200
+pub const ERR_ENCODER_STREAM = 0x201
+pub const ERR_DECODER_STREAM = 0x202
+
+// Largest integer accepted by decodeInt: 2^62 - 1, as a QUIC varint.
+pub const MAX_INT = 4611686018427387903
+
+pub type Error = value closed {
+    Truncated       // the input ends inside an integer, string or line
+    BadInt          // an integer above MAX_INT or with too many bytes
+    BadIndex        // a static index outside the table
+    DynamicRef      // a dynamic or post-base reference: we have no dynamic table
+    InsertCount     // Required Insert Count != 0, or a negative Base
+    BadHuffman      // an invalid Huffman string (bad code, EOS, bad padding)
+    TooLarge        // the decoded section exceeds maxSectionBytes
+    TooMany         // more than maxFields field lines
+    EncoderStream   // an encoder-stream instruction that needs a dynamic table
+    DecoderStream   // a decoder-stream instruction that refers to a dynamic table
+}
+
+// The HTTP/3 error code for e. TooLarge and TooMany are QPACK_DECOMPRESSION_FAILED
+// here; h3 may answer them as a message error instead, as h2 does.
+pub fn (e: Error) code(): int {
+    match e {
+        Error.EncoderStream { return ERR_ENCODER_STREAM }
+        Error.DecoderStream { return ERR_DECODER_STREAM }
+        Error.Truncated { return ERR_DECOMPRESSION_FAILED }
+        Error.BadInt { return ERR_DECOMPRESSION_FAILED }
+        Error.BadIndex { return ERR_DECOMPRESSION_FAILED }
+        Error.DynamicRef { return ERR_DECOMPRESSION_FAILED }
+        Error.InsertCount { return ERR_DECOMPRESSION_FAILED }
+        Error.BadHuffman { return ERR_DECOMPRESSION_FAILED }
+        Error.TooLarge { return ERR_DECOMPRESSION_FAILED }
+        Error.TooMany { return ERR_DECOMPRESSION_FAILED }
+    }
+}
+
+pub fn (e: Error) toStr(): str {
+    match e {
+        Error.Truncated { return "truncated QPACK input" }
+        Error.BadInt { return "invalid QPACK integer" }
+        Error.BadIndex { return "invalid QPACK static index" }
+        Error.DynamicRef { return "QPACK dynamic table reference without a dynamic table" }
+        Error.InsertCount { return "invalid QPACK Required Insert Count or Base" }
+        Error.BadHuffman { return "invalid QPACK Huffman string" }
+        Error.TooLarge { return "field section too large" }
+        Error.TooMany { return "too many field lines" }
+        Error.EncoderStream { return "invalid QPACK encoder stream instruction" }
+        Error.DecoderStream { return "invalid QPACK decoder stream instruction" }
+    }
+}
+
+// ---------------------------------------------------------------- static table
+
+pub const STATIC_COUNT = 99
+
+// RFC 9204 Appendix A, index 0 to 98.
+pub const STATIC_NAME: []str = [
+    ":authority", ":path", "age", "content-disposition",
+    "content-length", "cookie", "date", "etag",
+    "if-modified-since", "if-none-match", "last-modified", "link",
+    "location", "referer", "set-cookie", ":method",
+    ":method", ":method", ":method", ":method",
+    ":method", ":method", ":scheme", ":scheme",
+    ":status", ":status", ":status", ":status",
+    ":status", "accept", "accept", "accept-encoding",
+    "accept-ranges", "access-control-allow-headers", "access-control-allow-headers", "access-control-allow-origin",
+    "cache-control", "cache-control", "cache-control", "cache-control",
+    "cache-control", "cache-control", "content-encoding", "content-encoding",
+    "content-type", "content-type", "content-type", "content-type",
+    "content-type", "content-type", "content-type", "content-type",
+    "content-type", "content-type", "content-type", "range",
+    "strict-transport-security", "strict-transport-security", "strict-transport-security", "vary",
+    "vary", "x-content-type-options", "x-xss-protection", ":status",
+    ":status", ":status", ":status", ":status",
+    ":status", ":status", ":status", ":status",
+    "accept-language", "access-control-allow-credentials", "access-control-allow-credentials", "access-control-allow-headers",
+    "access-control-allow-methods", "access-control-allow-methods", "access-control-allow-methods", "access-control-expose-headers",
+    "access-control-request-headers", "access-control-request-method", "access-control-request-method", "alt-svc",
+    "authorization", "content-security-policy", "early-data", "expect-ct",
+    "forwarded", "if-range", "origin", "purpose",
+    "server", "timing-allow-origin", "upgrade-insecure-requests", "user-agent",
+    "x-forwarded-for", "x-frame-options", "x-frame-options",
+]
+
+pub const STATIC_VAL: []str = [
+    "", "/", "0", "",
+    "0", "", "", "",
+    "", "", "", "",
+    "", "", "", "CONNECT",
+    "DELETE", "GET", "HEAD", "OPTIONS",
+    "POST", "PUT", "http", "https",
+    "103", "200", "304", "404",
+    "503", "*/*", "application/dns-message", "gzip, deflate, br",
+    "bytes", "cache-control", "content-type", "*",
+    "max-age=0", "max-age=2592000", "max-age=604800", "no-cache",
+    "no-store", "public, max-age=31536000", "br", "gzip",
+    "application/dns-message", "application/javascript", "application/json", "application/x-www-form-urlencoded",
+    "image/gif", "image/jpeg", "image/png", "text/css",
+    "text/html; charset=utf-8", "text/plain", "text/plain;charset=utf-8", "bytes=0-",
+    "max-age=31536000", "max-age=31536000; includesubdomains", "max-age=31536000; includesubdomains; preload", "accept-encoding",
+    "origin", "nosniff", "1; mode=block", "100",
+    "204", "206", "302", "400",
+    "403", "421", "425", "500",
+    "", "FALSE", "TRUE", "*",
+    "get", "get, post, options", "options", "content-length",
+    "content-type", "get", "post", "clear",
+    "", "script-src 'none'; object-src 'none'; base-uri 'none'", "1", "",
+    "", "", "", "prefetch",
+    "", "*", "1", "",
+    "", "deny", "sameorigin",
+]
+
+// The static entries with one name: indexes lo..hi and lo2..hi2 (an empty second
+// range is 0..-1). lo < 0: the name is not in the table.
+type Group = value record {
+    lo: int
+    hi: int
+    lo2: int
+    hi2: int
+}
+
+fn grp(lo: int, hi: int): Group { return Group{lo: lo, hi: hi, lo2: 0, hi2: -1} }
+
+// O(1) dispatch on the name's length, then at most five comparisons.
+fn findGroup(name: &str): Group {
+    let n = len(name)
+    if n == 3 {
+        if name == "age" { return grp(2, 2) }
+    } else if n == 4 {
+        if name == "date" { return grp(6, 6) }
+        if name == "etag" { return grp(7, 7) }
+        if name == "link" { return grp(11, 11) }
+        if name == "vary" { return grp(59, 60) }
+    } else if n == 5 {
+        if name == ":path" { return grp(1, 1) }
+        if name == "range" { return grp(55, 55) }
+    } else if n == 6 {
+        if name == "cookie" { return grp(5, 5) }
+        if name == "accept" { return grp(29, 30) }
+        if name == "origin" { return grp(90, 90) }
+        if name == "server" { return grp(92, 92) }
+    } else if n == 7 {
+        if name == ":status" { return Group{lo: 24, hi: 28, lo2: 63, hi2: 71} }
+        if name == ":method" { return grp(15, 21) }
+        if name == ":scheme" { return grp(22, 23) }
+        if name == "referer" { return grp(13, 13) }
+        if name == "alt-svc" { return grp(83, 83) }
+        if name == "purpose" { return grp(91, 91) }
+    } else if n == 8 {
+        if name == "location" { return grp(12, 12) }
+        if name == "if-range" { return grp(89, 89) }
+    } else if n == 9 {
+        if name == "expect-ct" { return grp(87, 87) }
+        if name == "forwarded" { return grp(88, 88) }
+    } else if n == 10 {
+        if name == ":authority" { return grp(0, 0) }
+        if name == "user-agent" { return grp(95, 95) }
+        if name == "set-cookie" { return grp(14, 14) }
+        if name == "early-data" { return grp(86, 86) }
+    } else if n == 12 {
+        if name == "content-type" { return grp(44, 54) }
+    } else if n == 13 {
+        if name == "cache-control" { return grp(36, 41) }
+        if name == "authorization" { return grp(84, 84) }
+        if name == "accept-ranges" { return grp(32, 32) }
+        if name == "if-none-match" { return grp(9, 9) }
+        if name == "last-modified" { return grp(10, 10) }
+    } else if n == 14 {
+        if name == "content-length" { return grp(4, 4) }
+    } else if n == 15 {
+        if name == "accept-encoding" { return grp(31, 31) }
+        if name == "accept-language" { return grp(72, 72) }
+        if name == "x-forwarded-for" { return grp(96, 96) }
+        if name == "x-frame-options" { return grp(97, 98) }
+    } else if n == 16 {
+        if name == "content-encoding" { return grp(42, 43) }
+        if name == "x-xss-protection" { return grp(62, 62) }
+    } else if n == 17 {
+        if name == "if-modified-since" { return grp(8, 8) }
+    } else if n == 19 {
+        if name == "content-disposition" { return grp(3, 3) }
+        if name == "timing-allow-origin" { return grp(93, 93) }
+    } else if n == 22 {
+        if name == "x-content-type-options" { return grp(61, 61) }
+    } else if n == 23 {
+        if name == "content-security-policy" { return grp(85, 85) }
+    } else if n == 25 {
+        if name == "strict-transport-security" { return grp(56, 58) }
+        if name == "upgrade-insecure-requests" { return grp(94, 94) }
+    } else if n == 27 {
+        if name == "access-control-allow-origin" { return grp(35, 35) }
+    } else if n == 28 {
+        if name == "access-control-allow-headers" { return Group{lo: 33, hi: 34, lo2: 75, hi2: 75} }
+        if name == "access-control-allow-methods" { return grp(76, 78) }
+    } else if n == 29 {
+        if name == "access-control-request-method" { return grp(81, 82) }
+        if name == "access-control-expose-headers" { return grp(79, 79) }
+    } else if n == 30 {
+        if name == "access-control-request-headers" { return grp(80, 80) }
+    } else if n == 32 {
+        if name == "access-control-allow-credentials" { return grp(73, 74) }
+    }
+    return grp(-1, -2)
+}
+
+// A static table match: index -1 is none; exact means name and value both match,
+// otherwise index is the smallest entry with the name.
+pub type Match = value record {
+    pub index: int
+    pub exact: bool
+}
+
+// Looks a field up in the static table.
+pub fn findStatic(name: &str, value: &str): Match {
+    let g = findGroup(name)
+    if g.lo < 0 { return Match{index: -1, exact: false} }
+    let vl = len(value)
+    var i = g.lo
+    while i <= g.hi {
+        if len(STATIC_VAL[i]) == vl && STATIC_VAL[i] == value { return Match{index: i, exact: true} }
+        i += 1
+    }
+    i = g.lo2
+    while i <= g.hi2 {
+        if len(STATIC_VAL[i]) == vl && STATIC_VAL[i] == value { return Match{index: i, exact: true} }
+        i += 1
+    }
+    return Match{index: g.lo, exact: false}
+}
+
+// ---------------------------------------------------------------- integers and strings
+
+pub type IntRes = value record {
+    pub val: int
+    pub next: int    // index of the byte after the integer
+}
+
+// Decodes an RFC 7541 5.1 integer with a prefixBits-bit prefix (1 to 8) starting
+// at data[pos]. Truncated when the input ends inside it; BadInt above MAX_INT.
+pub fn decodeInt(data: &[byte], pos: int, prefixBits: int): Result[IntRes, Error] {
+    if pos < 0 || pos >= len(data) { return Err(Error.Truncated) }
+    if prefixBits < 1 || prefixBits > 8 { return Err(Error.BadInt) }
+    let mask = (1 << prefixBits) - 1
+    var val = int(data[pos]) & mask
+    var i = pos + 1
+    if val < mask { return Ok(IntRes{val: val, next: i}) }
+    var shift = 0
+    while true {
+        if i >= len(data) { return Err(Error.Truncated) }
+        if shift > 56 { return Err(Error.BadInt) }
+        let b = int(data[i])
+        i += 1
+        let add = (b & 0x7f) << shift
+        if add > MAX_INT - val { return Err(Error.BadInt) }
+        val += add
+        if (b & 0x80) == 0 { return Ok(IntRes{val: val, next: i}) }
+        shift += 7
+    }
+    return Err(Error.BadInt)
+}
+
+// Appends val (0 to MAX_INT) with a prefixBits-bit prefix; first holds the bits
+// above the prefix.
+pub fn encodeInt(out: mut &[]byte, first: int, prefixBits: int, val: int) {
+    let mask = (1 << prefixBits) - 1
+    if val < mask {
+        append(out, byte(first | val))
+        return
+    }
+    append(out, byte(first | mask))
+    var v = val - mask
+    while v >= 128 {
+        append(out, byte((v & 0x7f) | 0x80))
+        v = v >> 7
+    }
+    append(out, byte(v))
+}
+
+fn appendStr(out: mut &[]byte, s: &str) {
+    let n = len(s)
+    if n == 0 { return }
+    let at = bytesGrow(out, n)
+    for i in 0..n { out[at + i] = s[i] }
+}
+
+// A string literal: first holds the bits above the H bit, hbit is the H bit and
+// prefixBits the length prefix below it.
+fn putString(out: mut &[]byte, first: int, hbit: int, prefixBits: int, s: &str, huffman: bool) {
+    if huffman && len(s) > 0 {
+        let hlen = hpack.huffmanLen(s)
+        if hlen < len(s) {
+            encodeInt(out, first | hbit, prefixBits, hlen)
+            hpack.encodeHuffmanLen(out, s, hlen)
+            return
+        }
+    }
+    encodeInt(out, first, prefixBits, len(s))
+    appendStr(out, s)
+}
+
+type StrRes = value record {
+    s: str
+    next: int
+}
+
+// Decodes a string literal at data[pos] whose H bit is hbit and whose length has
+// a prefixBits-bit prefix; the decoded string is at most maxOut bytes.
+fn decodeString(data: &[byte], pos: int, hbit: int, prefixBits: int, maxOut: int): Result[StrRes, Error] {
+    if pos >= len(data) { return Err(Error.Truncated) }
+    let huff = (int(data[pos]) & hbit) != 0
+    let lr = try decodeInt(data, pos, prefixBits)
+    let slen = lr.val
+    let start = lr.next
+    if slen > len(data) - start { return Err(Error.Truncated) }
+    if huff {
+        let hr = hpack.decodeHuffman(&data[start..start + slen], maxOut)
+        match hr {
+            Ok(s) { return Ok(StrRes{s: s, next: start + slen}) }
+            Err(e) {
+                if e == hpack.Error.TooLarge { return Err(Error.TooLarge) }
+                return Err(Error.BadHuffman)
+            }
+        }
+    }
+    if slen > maxOut { return Err(Error.TooLarge) }
+    return Ok(StrRes{s: strFromBytes(&data[start..start + slen]), next: start + slen})
+}
+
+// ---------------------------------------------------------------- encoder
+
+// Fields sent with the N (never index) bit, as hpack sends them never-indexed.
+fn isSensitive(name: &str): bool {
+    let n = len(name)
+    if n == 6 { return name == "cookie" }
+    if n == 10 { return name == "set-cookie" }
+    if n == 13 { return name == "authorization" }
+    if n == 19 { return name == "proxy-authorization" }
+    return false
+}
+
+// Appends the field section for fields to out: the prefix 0x00 0x00 (Required
+// Insert Count 0, Base 0), then one line per field, Huffman-coding a literal
+// when that is shorter.
+pub fn encode(fields: &[]Field, out: mut &[]byte) {
+    encodeWith(fields, out, true)
+}
+
+// As encode; huffman false writes every literal raw.
+pub fn encodeWith(fields: &[]Field, out: mut &[]byte, huffman: bool) {
+    append(out, byte(0))
+    append(out, byte(0))
+    for f in fields {
+        let sens = isSensitive(&f.name)
+        let m = findStatic(&f.name, &f.value)
+        if m.exact && !sens {
+            // 4.5.2 Indexed Field Line, static (1 T=1 index:6)
+            encodeInt(out, 0xc0, 6, m.index)
+        } else if m.index >= 0 {
+            // 4.5.4 Literal Field Line with Name Reference (01 N T=1 index:4)
+            let first = if sens { 0x70 } else { 0x50 }
+            encodeInt(out, first, 4, m.index)
+            putString(out, 0x00, 0x80, 7, &f.value, huffman)
+        } else {
+            // 4.5.6 Literal Field Line with Literal Name (001 N H len:3)
+            let first = if sens { 0x30 } else { 0x20 }
+            putString(out, first, 0x08, 3, &f.name, huffman)
+            putString(out, 0x00, 0x80, 7, &f.value, huffman)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- decoder
+
+// Decodes a complete field section (a HEADERS frame's payload). The section's
+// size, the sum of len(name) + len(value) + 32 per field, is at most
+// maxSectionBytes and it has at most maxFields lines; both are checked before
+// each field is kept. Any dynamic table reference is an error.
+pub fn decode(data: &[byte], maxSectionBytes: int, maxFields: int): Result[[]Field, Error] {
+    // 4.5.1 Encoded Field Section Prefix
+    let ric = try decodeInt(data, 0, 8)
+    if ric.val != 0 { return Err(Error.InsertCount) }
+    var pos = ric.next
+    if pos >= len(data) { return Err(Error.Truncated) }
+    // Sign 1 with Required Insert Count 0 makes the Base negative (4.5.1.2).
+    if (int(data[pos]) & 0x80) != 0 { return Err(Error.InsertCount) }
+    let db = try decodeInt(data, pos, 7)
+    pos = db.next
+    var out: []Field = withCapacity(8)
+    var total = 0
+    while pos < len(data) {
+        let b = int(data[pos])
+        if (b & 0x80) != 0 {
+            // 4.5.2 Indexed Field Line
+            if (b & 0x40) == 0 { return Err(Error.DynamicRef) }
+            let r = try decodeInt(data, pos, 6)
+            pos = r.next
+            if r.val >= STATIC_COUNT { return Err(Error.BadIndex) }
+            if len(out) >= maxFields { return Err(Error.TooMany) }
+            let cost = len(STATIC_NAME[r.val]) + len(STATIC_VAL[r.val]) + 32
+            if cost > maxSectionBytes - total { return Err(Error.TooLarge) }
+            total += cost
+            append(mut &out, Field{name: STATIC_NAME[r.val].clone(), value: STATIC_VAL[r.val].clone()})
+        } else if (b & 0x40) != 0 {
+            // 4.5.4 Literal Field Line with Name Reference
+            if (b & 0x10) == 0 { return Err(Error.DynamicRef) }
+            let r = try decodeInt(data, pos, 4)
+            pos = r.next
+            if r.val >= STATIC_COUNT { return Err(Error.BadIndex) }
+            if len(out) >= maxFields { return Err(Error.TooMany) }
+            let nlen = len(STATIC_NAME[r.val])
+            let rem = maxSectionBytes - total - 32 - nlen
+            if rem < 0 { return Err(Error.TooLarge) }
+            let StrRes{s: vs, next: vnext} = try decodeString(data, pos, 0x80, 7, rem)
+            pos = vnext
+            total += nlen + len(vs) + 32
+            append(mut &out, Field{name: STATIC_NAME[r.val].clone(), value: vs})
+        } else if (b & 0x20) != 0 {
+            // 4.5.6 Literal Field Line with Literal Name
+            if len(out) >= maxFields { return Err(Error.TooMany) }
+            let rem = maxSectionBytes - total - 32
+            if rem < 0 { return Err(Error.TooLarge) }
+            let StrRes{s: ns, next: nnext} = try decodeString(data, pos, 0x08, 3, rem)
+            let StrRes{s: vs, next: vnext} = try decodeString(data, nnext, 0x80, 7, rem - len(ns))
+            pos = vnext
+            total += len(ns) + len(vs) + 32
+            append(mut &out, Field{name: ns, value: vs})
+        } else {
+            // 4.5.3 Indexed Field Line with Post-Base Index (0001) and
+            // 4.5.5 Literal Field Line with Post-Base Name Reference (0000)
+            return Err(Error.DynamicRef)
+        }
+    }
+    return Ok(out)
+}
+
+// ---------------------------------------------------------------- encoder and decoder streams
+
+// Checks bytes received on the peer's QPACK encoder stream and returns how many
+// were consumed (complete instructions); keep the rest and call again with more.
+// With a capacity of 0 the only valid instruction is Set Dynamic Table Capacity
+// 0 (0x20); a larger capacity, an insert or a duplicate is EncoderStream (0x201).
+pub fn checkEncoderStream(data: &[byte]): Result[int, Error] {
+    for i in 0..len(data) {
+        // 0 fits the 5-bit prefix, so the instruction is always the one byte 0x20.
+        if data[i] != byte(0x20) { return Err(Error.EncoderStream) }
+    }
+    return Ok(len(data))
+}
+
+// Checks bytes received on the peer's QPACK decoder stream and returns how many
+// were consumed (complete instructions); a partial instruction at the end is left
+// for the next call. Stream Cancellation is accepted. A Section Acknowledgment or
+// an Insert Count Increment can only refer to a dynamic table: DecoderStream (0x202).
+pub fn checkDecoderStream(data: &[byte]): Result[int, Error] {
+    var pos = 0
+    while pos < len(data) {
+        let b = int(data[pos])
+        // 1xxxxxxx Section Acknowledgment, 00xxxxxx Insert Count Increment
+        if (b & 0xc0) != 0x40 { return Err(Error.DecoderStream) }
+        // 01xxxxxx Stream Cancellation: a 6-bit-prefix stream ID
+        let r = decodeInt(data, pos, 6)
+        match r {
+            Ok(ir) { pos = ir.next }
+            Err(e) {
+                if e == Error.Truncated { return Ok(pos) }
+                return Err(Error.DecoderStream)
+            }
+        }
+    }
+    return Ok(pos)
+}

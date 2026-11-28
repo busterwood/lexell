@@ -1,0 +1,1575 @@
+// quic: sans-IO QUIC v1 (RFC 9000, 9001, 9002) server transport.
+//
+// Shape follows quiche's sans-IO Conn: the caller owns the UDP socket, routes
+// datagrams by Destination Connection ID (parseHeader), feeds them to recv(),
+// pulls outgoing datagrams with send(), and drives timers with timeoutAt() and
+// onTimeout(). Time is monotonic nanoseconds passed in by the caller.
+//
+// Builds on:
+//   quic_wire     varints, packet headers, frames, transport parameters
+//   quic_crypto   Initial secrets, HKDF-Expand-Label, AEAD, header protection
+//   quic_tls      TLS 1.3 handshake via OpenSSL 3.5+ QUIC TLS callbacks
+//   quic_stream   RangeSet, RecvBuf, SendBuf
+//   quic_recovery RFC 9002 loss detection, PTO, NewReno congestion control
+import "tls"
+import "quic_wire"
+import "quic_crypto"
+import "quic_tls"
+import "quic_stream"
+import "quic_recovery"
+
+pub const INITIAL = 0
+pub const HANDSHAKE = 1
+pub const APP = 2
+
+const MAX_DGRAM_HANDSHAKE = 1200
+const MAX_DGRAM_APP = 1350
+const CRYPTO_BUF_LIMIT = 65536
+const MAX_ACK_RANGES = 64
+const STREAM_SEND_BUF_LIMIT = 524288
+const MAX_KEY_PHASE_SKIP = 1
+
+pub type ServerConfig = record {
+    pub tls: tls.Context
+    pub alpn: str
+    pub maxIdleTimeoutMs: int
+    pub initialMaxData: int
+    pub initialMaxStreamDataBidiLocal: int
+    pub initialMaxStreamDataBidiRemote: int
+    pub initialMaxStreamDataUni: int
+    pub initialMaxStreamsBidi: int
+    pub initialMaxStreamsUni: int
+    pub maxUdpPayloadSize: int
+    pub cidLen: int
+}
+
+pub fn serverConfig(tlsCtx: tls.Context): ServerConfig {
+    return ServerConfig{
+        tls: tlsCtx,
+        alpn: "h3",
+        maxIdleTimeoutMs: 30000,
+        initialMaxData: 1048576,
+        initialMaxStreamDataBidiLocal: 262144,
+        initialMaxStreamDataBidiRemote: 262144,
+        initialMaxStreamDataUni: 65536,
+        initialMaxStreamsBidi: 100,
+        initialMaxStreamsUni: 3,
+        maxUdpPayloadSize: 1350,
+        cidLen: 8,
+    }
+}
+
+pub type Error = record {
+    pub code: int
+    pub msg: str
+}
+
+pub fn (e: &Error) toStr(): str {
+    return "quic(" + e.code.toStr() + "): " + e.msg
+}
+
+pub type CloseInfo = record {
+    pub app: bool
+    pub code: int
+    pub reason: str
+}
+
+pub type StreamRead = value record {
+    pub n: int
+    pub fin: bool
+}
+
+pub type StreamError = value closed {
+    Done
+    NotFound
+    Reset(int)
+    Stopped(int)
+    Closed
+    StreamLimit
+    InvalidState
+}
+
+pub fn (e: StreamError) toStr(): str {
+    return match e {
+        StreamError.Done { "stream finished" }
+        StreamError.NotFound { "stream not found" }
+        StreamError.Reset(c) { "stream reset (" + c.toStr() + ")" }
+        StreamError.Stopped(c) { "stream stopped (" + c.toStr() + ")" }
+        StreamError.Closed { "connection closed" }
+        StreamError.StreamLimit { "stream limit reached" }
+        StreamError.InvalidState { "invalid stream state" }
+    }
+}
+
+type SentFrame = value closed {
+    Crypto(int, int)             // offset, len
+    Stream(int, int, int, bool)  // id, offset, len, fin
+    HandshakeDone
+    MaxData
+    MaxStreamData(int)
+    MaxStreams(bool)
+    ResetStream(int)
+    StopSending(int)
+}
+
+type SentPkt = record {
+    frames: []SentFrame
+}
+
+type Space = record {
+    recvKeys: []quic_crypto.Keys
+    sendKeys: []quic_crypto.Keys
+    discarded: bool
+    nextPn: int
+    largestRecvPn: int
+    largestRecvTime: int
+    largestAcked: int
+    recvRanges: quic_stream.RangeSet
+    ackNeeded: bool
+    probes: int
+    cryptoRecv: quic_stream.RecvBuf
+    cryptoSend: quic_stream.SendBuf
+    sent: Map[int, SentPkt]
+}
+
+fn newSpace(): Space {
+    return Space{
+        recvKeys: [],
+        sendKeys: [],
+        discarded: false,
+        nextPn: 0,
+        largestRecvPn: -1,
+        largestRecvTime: 0,
+        largestAcked: -1,
+        recvRanges: quic_stream.newRangeSet(MAX_ACK_RANGES),
+        ackNeeded: false,
+        probes: 0,
+        cryptoRecv: quic_stream.newRecvBuf(CRYPTO_BUF_LIMIT),
+        cryptoSend: quic_stream.newSendBuf(),
+        sent: newMap[int, SentPkt](),
+    }
+}
+
+type StreamState = record {
+    id: int
+    recv: quic_stream.RecvBuf
+    send: quic_stream.SendBuf
+    recvWindow: int
+    peerMaxData: int
+    sendMaxStreamData: bool
+    peerReset: Option[int]
+    peerStopSending: Option[int]
+    localResetCode: int
+    resetToSend: bool
+    resetSent: bool
+    localStopCode: int
+    stopToSend: bool
+    stopSent: bool
+    bidiCountedDone: bool
+}
+
+pub type Conn = record {
+    tls: quic_tls.Session
+    spaces: []Space
+    recovery: quic_recovery.Recovery
+    localTp: quic_wire.TransportParams
+    peerTp: quic_wire.TransportParams
+    gotPeerTp: bool
+    cidLen: int
+    localCid: []byte
+    peerCid: []byte
+    origDcid: []byte
+
+    // State flags
+    gotInitial: bool
+    addrValidated: bool
+    established: bool
+    handshakeConfirmed: bool
+    sendHandshakeDone: bool
+    handshakeDoneAcked: bool
+    closing: bool
+    draining: bool
+    finished: bool
+    closeToSend: bool
+    closeInfo: Option[CloseInfo]
+    peerClose: Option[CloseInfo]
+    drainUntil: int
+    lastActivity: int
+    idleTimeoutNs: int
+
+    // Anti-amplification
+    bytesRecv: int
+    bytesSent: int
+    maxDgramSize: int
+
+    // Connection-level flow control & streams
+    localMaxData: int
+    localMaxDataWindow: int
+    rxData: int
+    rxConsumed: int
+    sendMaxData: bool
+
+    peerMaxData: int
+    txData: int
+
+    localMaxStreamsBidi: int
+    localMaxStreamsUni: int
+    sendMaxStreamsBidi: bool
+    sendMaxStreamsUni: bool
+    nextPeerBidi: int
+    nextPeerUni: int
+    peerMaxStreamsBidi: int
+    peerMaxStreamsUni: int
+    nextLocalUni: int
+
+    streams: []StreamState
+    streamIdx: Map[int, int]
+    streamCursor: int
+
+    // Path responses queued
+    pathResponses: [][]byte
+
+    // 1-RTT key phase
+    keyPhase: bool
+    prevAppRecv: []quic_crypto.Keys
+    prevAppMaxPn: int
+}
+
+// Re-exports for callers so they don't need to import quic_wire just to route.
+pub fn parseHeader(b: &[byte], shortDcidLen: int): Result[quic_wire.Header, quic_wire.WireError] {
+    return quic_wire.parseHeader(b, shortDcidLen)
+}
+
+pub fn versionNegotiation(hdr: &quic_wire.Header): []byte {
+    let vs: []int = [quic_wire.VERSION_1]
+    return quic_wire.versionNegotiation(&hdr.scid, &hdr.dcid, &vs)
+}
+
+pub fn isSupported(version: int): bool {
+    return quic_wire.isSupported(version)
+}
+
+// Creates a new server connection for an incoming Initial packet header.
+pub fn accept(cfg: &ServerConfig, hdr: &quic_wire.Header, localCid: []byte, now: int): Result[Conn, Error] {
+    if !quic_wire.isSupported(hdr.version) {
+        return Err(Error{code: quic_wire.PROTOCOL_VIOLATION, msg: "unsupported QUIC version"})
+    }
+    match hdr.ty {
+        quic_wire.PacketType.Initial {}
+        else { return Err(Error{code: quic_wire.PROTOCOL_VIOLATION, msg: "expected Initial packet"}) }
+    }
+    let ikRes = quic_crypto.initialKeys(&hdr.dcid)
+    if ikRes.isErr() { return Err(Error{code: quic_wire.INTERNAL_ERROR, msg: ikRes.unwrapErr().toStr()}) }
+    let quic_crypto.InitialKeys{client: ikClient, server: ikServer} = ikRes.unwrap()
+
+    var localTp = quic_wire.defaultParams()
+    localTp.originalDcid = Some(hdr.dcid.clone())
+    localTp.initialScid = Some(localCid.clone())
+    localTp.maxIdleTimeout = cfg.maxIdleTimeoutMs
+    localTp.maxUdpPayloadSize = 1472
+    localTp.initialMaxData = cfg.initialMaxData
+    localTp.initialMaxStreamDataBidiLocal = cfg.initialMaxStreamDataBidiLocal
+    localTp.initialMaxStreamDataBidiRemote = cfg.initialMaxStreamDataBidiRemote
+    localTp.initialMaxStreamDataUni = cfg.initialMaxStreamDataUni
+    localTp.initialMaxStreamsBidi = cfg.initialMaxStreamsBidi
+    localTp.initialMaxStreamsUni = cfg.initialMaxStreamsUni
+    localTp.ackDelayExponent = 3
+    localTp.maxAckDelay = 25
+    localTp.disableActiveMigration = true
+    localTp.activeConnectionIdLimit = 2
+
+    let tpBytes = quic_wire.encodeParams(&localTp)
+    let sess = match quic_tls.server(&cfg.tls, &cfg.alpn, &tpBytes) {
+        Ok(s) { s }
+        Err(e) { return Err(Error{code: e.quicCode(), msg: e.toStr()}) }
+    }
+
+    var sp0 = newSpace()
+    append(mut &sp0.recvKeys, ikClient)
+    append(mut &sp0.sendKeys, ikServer)
+    let spaces: []Space = [sp0, newSpace(), newSpace()]
+
+    var maxDgram = cfg.maxUdpPayloadSize
+    if maxDgram < 1200 { maxDgram = 1200 }
+    if maxDgram > MAX_DGRAM_APP { maxDgram = MAX_DGRAM_APP }
+
+    let idleNs = if cfg.maxIdleTimeoutMs > 0 { cfg.maxIdleTimeoutMs * 1000000 } else { 0 }
+
+    return Ok(Conn{
+        tls: sess,
+        spaces: spaces,
+        recovery: quic_recovery.newRecovery(MAX_DGRAM_HANDSHAKE),
+        localTp: localTp,
+        peerTp: quic_wire.defaultParams(),
+        gotPeerTp: false,
+        cidLen: len(localCid),
+        localCid: localCid,
+        peerCid: hdr.scid.clone(),
+        origDcid: hdr.dcid.clone(),
+        gotInitial: false,
+        addrValidated: false,
+        established: false,
+        handshakeConfirmed: false,
+        sendHandshakeDone: false,
+        handshakeDoneAcked: false,
+        closing: false,
+        draining: false,
+        finished: false,
+        closeToSend: false,
+        closeInfo: None,
+        peerClose: None,
+        drainUntil: -1,
+        lastActivity: now,
+        idleTimeoutNs: idleNs,
+        bytesRecv: 0,
+        bytesSent: 0,
+        maxDgramSize: maxDgram,
+        localMaxData: cfg.initialMaxData,
+        localMaxDataWindow: cfg.initialMaxData,
+        rxData: 0,
+        rxConsumed: 0,
+        sendMaxData: false,
+        peerMaxData: 0,
+        txData: 0,
+        localMaxStreamsBidi: cfg.initialMaxStreamsBidi,
+        localMaxStreamsUni: cfg.initialMaxStreamsUni,
+        sendMaxStreamsBidi: false,
+        sendMaxStreamsUni: false,
+        nextPeerBidi: 0,
+        nextPeerUni: 0,
+        peerMaxStreamsBidi: 0,
+        peerMaxStreamsUni: 0,
+        nextLocalUni: 0,
+        streams: [],
+        streamIdx: newMap[int, int](),
+        streamCursor: 0,
+        pathResponses: [],
+        keyPhase: false,
+        prevAppRecv: [],
+        prevAppMaxPn: -1,
+    })
+}
+
+fn sliceCopy(src: &[byte], a: int, b: int): []byte {
+    var out: []byte = withCapacity(b - a)
+    for i in a..b { append(mut &out, src[i]) }
+    return out
+}
+
+fn bytesEq(a: &[byte], b: &[byte]): bool {
+    if len(a) != len(b) { return false }
+    for i in 0..len(a) {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------- closing / draining
+
+pub fn (c: mut &Conn) close(app: bool, code: int, reason: &str, now: int) {
+    if c.closing || c.draining || c.finished { return }
+    c.closing = true
+    c.closeToSend = true
+    c.closeInfo = Some(CloseInfo{app: app, code: code, reason: reason.clone()})
+    let pto = c.recovery.ptoDuration(APP)
+    c.drainUntil = now + 3 * pto
+}
+
+fn (c: mut &Conn) failTransport(code: int, msg: &str, now: int) {
+    c.close(false, code, msg, now)
+}
+
+fn (c: mut &Conn) enterDraining(info: CloseInfo, now: int) {
+    c.peerClose = Some(info)
+    if !c.draining && !c.finished {
+        c.draining = true
+        c.closing = false
+        c.closeToSend = false
+        let pto = c.recovery.ptoDuration(APP)
+        c.drainUntil = now + 3 * pto
+    }
+}
+
+fn (c: mut &Conn) discardSpace(space: int, now: int) {
+    if c.spaces[space].discarded { return }
+    c.spaces[space].discarded = true
+    c.spaces[space].recvKeys = []
+    c.spaces[space].sendKeys = []
+    c.spaces[space].ackNeeded = false
+    c.spaces[space].probes = 0
+    c.spaces[space].sent = newMap[int, SentPkt]()
+    c.recovery.discardSpace(space, now)
+}
+
+// ---------------------------------------------------------------- receive path
+
+// Processes one incoming UDP datagram (which may hold coalesced QUIC packets).
+pub fn (c: mut &Conn) recv(dgram: &[byte], now: int): Result[Unit, Error] {
+    if c.finished || len(dgram) == 0 { return Ok(Unit{}) }
+    c.bytesRecv += len(dgram)
+    if !c.addrValidated && 3 * c.bytesRecv > c.bytesSent {
+        c.recovery.setAmplificationBlocked(false)
+    }
+
+    var off = 0
+    while off < len(dgram) {
+        if c.finished { break }
+        let hdr = match quic_wire.parseHeader(&dgram[off..], c.cidLen) {
+            Ok(h) { h }
+            Err(_) { break }
+        }
+        if hdr.size <= 0 || off + hdr.size > len(dgram) { break }
+
+        let space = match hdr.ty {
+            quic_wire.PacketType.Initial { INITIAL }
+            quic_wire.PacketType.Handshake { HANDSHAKE }
+            quic_wire.PacketType.Short { APP }
+            else { -1 }
+        }
+        if space < 0 {
+            off += hdr.size
+            continue
+        }
+
+        // RFC 9000 section 14.1: client Initial datagram must be at least 1200 bytes.
+        if space == INITIAL && !c.gotInitial && len(dgram) < 1200 {
+            return Ok(Unit{})
+        }
+
+        if c.spaces[space].discarded || len(c.spaces[space].recvKeys) == 0 {
+            off += hdr.size
+            if space == APP { break }
+            continue
+        }
+
+        var pkt = sliceCopy(dgram, off, off + hdr.size)
+        let pnInfoOpt = quic_crypto.unprotectHeader(mut &c.spaces[space].recvKeys[0], mut &pkt, hdr.pnOffset)
+        if pnInfoOpt.isNone() {
+            off += hdr.size
+            if space == APP { break }
+            continue
+        }
+        let pnInfo = pnInfoOpt.unwrap()
+
+        // RFC 9000 17.2 / 17.3.1: reserved bits after removing header protection must be 0.
+        let rsvMask = if space == APP { byte(0x18) } else { byte(0x0c) }
+        if (pkt[0] & rsvMask) != byte(0) {
+            c.failTransport(quic_wire.PROTOCOL_VIOLATION, "non-zero reserved header bits", now)
+            return Ok(Unit{})
+        }
+
+        let pn = quic_wire.decodePacketNumber(c.spaces[space].largestRecvPn, pnInfo.truncated, pnInfo.len)
+        if c.spaces[space].recvRanges.contains(pn) {
+            off += hdr.size
+            if space == APP { break }
+            continue
+        }
+
+        let aadEnd = hdr.pnOffset + pnInfo.len
+        if aadEnd + quic_crypto.TAG_LEN > len(pkt) {
+            off += hdr.size
+            if space == APP { break }
+            continue
+        }
+
+        // Handle 1-RTT key phase bit
+        var plainOpt: Option[[]byte] = None
+        if space == APP {
+            let pktPhase = (pkt[0] & byte(0x04)) != byte(0)
+            if pktPhase == c.keyPhase {
+                plainOpt = quic_crypto.open(mut &c.spaces[APP].recvKeys[0], pn, &pkt[0..aadEnd], &pkt[aadEnd..])
+            } else if len(c.prevAppRecv) > 0 && pn <= c.prevAppMaxPn {
+                plainOpt = quic_crypto.open(mut &c.prevAppRecv[0], pn, &pkt[0..aadEnd], &pkt[aadEnd..])
+            } else if c.established {
+                // Peer initiated a key update: derive next recv keys and test.
+                let nextRecvRes = c.spaces[APP].recvKeys[0].nextKeys()
+                match nextRecvRes {
+                    Ok(nk0) {
+                        var nk = nk0
+                        plainOpt = quic_crypto.open(mut &nk, pn, &pkt[0..aadEnd], &pkt[aadEnd..])
+                        if plainOpt.isSome() {
+                            let newArr: []quic_crypto.Keys = [nk]
+                            c.prevAppRecv = replace(mut &c.spaces[APP].recvKeys, newArr)
+                            c.prevAppMaxPn = c.spaces[APP].largestRecvPn
+                            c.keyPhase = pktPhase
+                            if len(c.spaces[APP].sendKeys) > 0 {
+                                match c.spaces[APP].sendKeys[0].nextKeys() {
+                                    Ok(nsk) { c.spaces[APP].sendKeys = [nsk] }
+                                    Err(_) {}
+                                }
+                            }
+                        }
+                    }
+                    Err(_) {}
+                }
+            }
+        } else {
+            plainOpt = quic_crypto.open(mut &c.spaces[space].recvKeys[0], pn, &pkt[0..aadEnd], &pkt[aadEnd..])
+        }
+
+        if plainOpt.isNone() {
+            off += hdr.size
+            if space == APP { break }
+            continue
+        }
+        let plain = plainOpt.unwrap()
+
+        // Packet authenticated!
+        if c.closing {
+            // Re-send CONNECTION_CLOSE in response to packets while closing.
+            c.closeToSend = true
+            return Ok(Unit{})
+        }
+        if c.draining {
+            return Ok(Unit{})
+        }
+
+        if space == INITIAL { c.gotInitial = true }
+        if space == HANDSHAKE {
+            if !c.addrValidated {
+                c.addrValidated = true
+                c.recovery.setAmplificationBlocked(false)
+            }
+            if !c.spaces[INITIAL].discarded {
+                c.discardSpace(INITIAL, now)
+            }
+        }
+
+        c.lastActivity = now
+        c.spaces[space].recvRanges.insert(pn, pn + 1)
+        if pn > c.spaces[space].largestRecvPn {
+            c.spaces[space].largestRecvPn = pn
+            c.spaces[space].largestRecvTime = now
+        }
+
+        if len(plain) == 0 {
+            c.failTransport(quic_wire.PROTOCOL_VIOLATION, "empty packet payload", now)
+            return Ok(Unit{})
+        }
+
+        var ackEliciting = false
+        var cryptoDirty = false
+        var fat = 0
+        while fat < len(plain) {
+            let fRes = quic_wire.parseFrame(&plain, mut &fat)
+            if fRes.isErr() {
+                let e = fRes.unwrapErr()
+                c.failTransport(e.code, &e.msg, now)
+                return Ok(Unit{})
+            }
+            let f = fRes.unwrap()
+            if !quic_wire.allowedIn(&f, hdr.ty) {
+                c.failTransport(quic_wire.PROTOCOL_VIOLATION, "frame not allowed in packet type", now)
+                return Ok(Unit{})
+            }
+            if quic_wire.isAckEliciting(&f) { ackEliciting = true }
+            if !c.handleFrame(space, f, &plain, now, mut &cryptoDirty) {
+                return Ok(Unit{})
+            }
+        }
+
+        if ackEliciting && !c.spaces[space].discarded {
+            c.spaces[space].ackNeeded = true
+        }
+        if cryptoDirty {
+            c.advanceTls(now)
+        }
+
+        off += hdr.size
+        if space == APP { break }
+    }
+    return Ok(Unit{})
+}
+
+fn (c: mut &Conn) handleFrame(space: int, f: quic_wire.Frame, plain: &[byte], now: int, cryptoDirty: mut &bool): bool {
+    match f {
+        quic_wire.Frame.Padding(_) { return true }
+        quic_wire.Frame.Ping { return true }
+        quic_wire.Frame.Ack(delay, ranges, _, _, _, _) {
+            if len(ranges) == 0 { return true }
+            let largest = ranges[0].hi
+            if largest > c.recovery.largestSent(space) {
+                c.failTransport(quic_wire.PROTOCOL_VIOLATION, "ACK for unsent packet", now)
+                return false
+            }
+            if largest > c.spaces[space].largestAcked {
+                c.spaces[space].largestAcked = largest
+            }
+            var recRanges: []quic_recovery.Range = withCapacity(len(ranges))
+            for r in &ranges {
+                append(mut &recRanges, quic_recovery.Range{lo: r.lo, hi: r.hi})
+            }
+            let ackDelayNs = if space == APP { (delay << c.peerTp.ackDelayExponent) * 1000 } else { 0 }
+            let outcome = c.recovery.onAckReceived(space, &recRanges, ackDelayNs, now)
+            for apn in &outcome.acked {
+                c.onPacketAcked(space, apn)
+            }
+            for lpn in &outcome.lost {
+                c.onPacketLost(space, lpn)
+            }
+            return true
+        }
+        quic_wire.Frame.Crypto(offset, at, n) {
+            let res = c.spaces[space].cryptoRecv.write(offset, &plain[at..at + n], false)
+            match res {
+                Ok(_) {}
+                Err(e) {
+                    let code = match e {
+                        quic_stream.RecvError.FlowControl { quic_wire.CRYPTO_BUFFER_EXCEEDED }
+                        quic_stream.RecvError.FinalSize { quic_wire.PROTOCOL_VIOLATION }
+                    }
+                    c.failTransport(code, "CRYPTO buffer exceeded", now)
+                    return false
+                }
+            }
+            let avail = c.spaces[space].cryptoRecv.readable()
+            if avail > 0 {
+                var buf = array(avail, byte(0))
+                let got = c.spaces[space].cryptoRecv.read(mut &buf)
+                let tlsLevel = if space == INITIAL { quic_tls.LEVEL_INITIAL }
+                               else if space == HANDSHAKE { quic_tls.LEVEL_HANDSHAKE }
+                               else { quic_tls.LEVEL_APP }
+                if !c.tls.provide(tlsLevel, &buf[0..got]) {
+                    c.failTransport(quic_wire.CRYPTO_BUFFER_EXCEEDED, "TLS CRYPTO buffer exceeded", now)
+                    return false
+                }
+                cryptoDirty = true
+            }
+            return true
+        }
+        quic_wire.Frame.Stream(id, offset, at, n, fin) {
+            let idx = match c.getOrCreateRecvStream(id, now) {
+                Some(i) { i }
+                None { return false }
+            }
+            let gRes = c.streams[idx].recv.write(offset, &plain[at..at + n], fin)
+            if gRes.isErr() {
+                let code = match gRes.unwrapErr() {
+                    quic_stream.RecvError.FlowControl { quic_wire.FLOW_CONTROL_ERROR }
+                    quic_stream.RecvError.FinalSize { quic_wire.FINAL_SIZE_ERROR }
+                }
+                c.failTransport(code, "stream receive error", now)
+                return false
+            }
+            let growth = gRes.unwrap()
+            c.rxData += growth
+            if c.rxData > c.localMaxData {
+                c.failTransport(quic_wire.FLOW_CONTROL_ERROR, "connection receive flow control exceeded", now)
+                return false
+            }
+            return true
+        }
+        quic_wire.Frame.ResetStream(id, code, finalSize) {
+            let idx = match c.getOrCreateRecvStream(id, now) {
+                Some(i) { i }
+                None { return false }
+            }
+            let gRes = c.streams[idx].recv.reset(finalSize)
+            if gRes.isErr() {
+                let ec = match gRes.unwrapErr() {
+                    quic_stream.RecvError.FlowControl { quic_wire.FLOW_CONTROL_ERROR }
+                    quic_stream.RecvError.FinalSize { quic_wire.FINAL_SIZE_ERROR }
+                }
+                c.failTransport(ec, "RESET_STREAM error", now)
+                return false
+            }
+            let growth = gRes.unwrap()
+            c.rxData += growth
+            if c.rxData > c.localMaxData {
+                c.failTransport(quic_wire.FLOW_CONTROL_ERROR, "connection flow control exceeded on reset", now)
+                return false
+            }
+            c.streams[idx].peerReset = Some(code)
+            c.maybeGrantStreamCredit(idx)
+            return true
+        }
+        quic_wire.Frame.StopSending(id, code) {
+            let idx = match c.getOrCreateSendStreamForPeerFrame(id, now) {
+                Some(i) { i }
+                None { return false }
+            }
+            c.streams[idx].peerStopSending = Some(code)
+            if !c.streams[idx].resetSent && !c.streams[idx].send.isDone() {
+                c.streams[idx].localResetCode = code
+                c.streams[idx].resetToSend = true
+                c.streams[idx].send.reset()
+            }
+            return true
+        }
+        quic_wire.Frame.MaxData(m) {
+            if m > c.peerMaxData { c.peerMaxData = m }
+            return true
+        }
+        quic_wire.Frame.MaxStreamData(id, max) {
+            // Peer raises our send window on stream id.
+            let ty = id & 3
+            if ty == 2 {
+                // Client-initiated uni stream: server never sends on it.
+                c.failTransport(quic_wire.STREAM_STATE_ERROR, "MAX_STREAM_DATA on peer uni stream", now)
+                return false
+            }
+            let idx = match c.getOrCreateSendStreamForPeerFrame(id, now) {
+                Some(i) { i }
+                None { return false }
+            }
+            if max > c.streams[idx].peerMaxData {
+                c.streams[idx].peerMaxData = max
+            }
+            return true
+        }
+        quic_wire.Frame.MaxStreams(bidi, max) {
+            if bidi {
+                if max > c.peerMaxStreamsBidi { c.peerMaxStreamsBidi = max }
+            } else {
+                if max > c.peerMaxStreamsUni { c.peerMaxStreamsUni = max }
+            }
+            return true
+        }
+        quic_wire.Frame.DataBlocked(_) { return true }
+        quic_wire.Frame.StreamDataBlocked(_, _) { return true }
+        quic_wire.Frame.StreamsBlocked(_, _) { return true }
+        quic_wire.Frame.NewConnectionId(_, _, _, _) { return true }
+        quic_wire.Frame.RetireConnectionId(_) { return true }
+        quic_wire.Frame.NewToken(_) {
+            // RFC 9000 19.7: a server MUST treat receipt of NEW_TOKEN as PROTOCOL_VIOLATION.
+            c.failTransport(quic_wire.PROTOCOL_VIOLATION, "server received NEW_TOKEN", now)
+            return false
+        }
+        quic_wire.Frame.PathChallenge(data) {
+            if len(c.pathResponses) < 4 {
+                append(mut &c.pathResponses, data)
+            }
+            return true
+        }
+        quic_wire.Frame.PathResponse(_) { return true }
+        quic_wire.Frame.ConnectionClose(app, code, _, reason) {
+            c.enterDraining(CloseInfo{app: app, code: code, reason: reason}, now)
+            return false
+        }
+        quic_wire.Frame.HandshakeDone {
+            // RFC 9000 19.20: server receiving HANDSHAKE_DONE is PROTOCOL_VIOLATION.
+            c.failTransport(quic_wire.PROTOCOL_VIOLATION, "server received HANDSHAKE_DONE", now)
+            return false
+        }
+    }
+    return true
+}
+
+fn (c: mut &Conn) onPacketAcked(space: int, pn: int) {
+    let pktOpt = c.spaces[space].sent.get(pn)
+    match pktOpt {
+        None { return }
+        Some(pkt) {
+            for fr in &pkt.frames {
+                match fr {
+                    SentFrame.Crypto(off, n) { c.spaces[space].cryptoSend.onAck(off, n, false) }
+                    SentFrame.Stream(id, off, n, fin) {
+                        match c.streamIdx.get(id) {
+                            Some(idx) {
+                                c.streams[idx].send.onAck(off, n, fin)
+                                c.maybeGrantStreamCredit(idx)
+                            }
+                            None {}
+                        }
+                    }
+                    SentFrame.HandshakeDone { c.handshakeDoneAcked = true }
+                    else {}
+                }
+            }
+            let _rm = c.spaces[space].sent.remove(pn)
+        }
+    }
+}
+
+fn (c: mut &Conn) onPacketLost(space: int, pn: int) {
+    let pktOpt = c.spaces[space].sent.get(pn)
+    match pktOpt {
+        None { return }
+        Some(pkt) {
+            for fr in &pkt.frames {
+                match fr {
+                    SentFrame.Crypto(off, n) { c.spaces[space].cryptoSend.onLost(off, n, false) }
+                    SentFrame.Stream(id, off, n, fin) {
+                        match c.streamIdx.get(id) {
+                            Some(idx) { c.streams[idx].send.onLost(off, n, fin) }
+                            None {}
+                        }
+                    }
+                    SentFrame.HandshakeDone {
+                        if !c.handshakeDoneAcked { c.sendHandshakeDone = true }
+                    }
+                    SentFrame.MaxData { c.sendMaxData = true }
+                    SentFrame.MaxStreamData(id) {
+                        match c.streamIdx.get(id) {
+                            Some(idx) { c.streams[idx].sendMaxStreamData = true }
+                            None {}
+                        }
+                    }
+                    SentFrame.MaxStreams(bidi) {
+                        if bidi { c.sendMaxStreamsBidi = true } else { c.sendMaxStreamsUni = true }
+                    }
+                    SentFrame.ResetStream(id) {
+                        match c.streamIdx.get(id) {
+                            Some(idx) { c.streams[idx].resetToSend = true }
+                            None {}
+                        }
+                    }
+                    SentFrame.StopSending(id) {
+                        match c.streamIdx.get(id) {
+                            Some(idx) { c.streams[idx].stopToSend = true }
+                            None {}
+                        }
+                    }
+                }
+            }
+            let _rm = c.spaces[space].sent.remove(pn)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- TLS bridge
+
+fn (c: mut &Conn) advanceTls(now: int) {
+    let evsRes = c.tls.advance()
+    if evsRes.isErr() {
+        let e = evsRes.unwrapErr()
+        c.failTransport(e.quicCode(), &e.msg, now)
+        return
+    }
+    let evs = evsRes.unwrap()
+    for ev in evs {
+        match ev {
+            quic_tls.Event.PeerParams(raw) {
+                let tpRes = quic_wire.decodeParams(&raw, false)
+                if tpRes.isErr() {
+                    let e = tpRes.unwrapErr()
+                    c.failTransport(e.code, &e.msg, now)
+                    return
+                }
+                let tp = tpRes.unwrap()
+                // RFC 9000 7.3: peer's initial_source_connection_id must match the client's SCID.
+                match &tp.initialScid {
+                    Some(sc) {
+                        if !bytesEq(sc, &c.peerCid) {
+                            c.failTransport(quic_wire.TRANSPORT_PARAMETER_ERROR, "initial_source_connection_id mismatch", now)
+                            return
+                        }
+                    }
+                    None {
+                        c.failTransport(quic_wire.TRANSPORT_PARAMETER_ERROR, "missing initial_source_connection_id", now)
+                        return
+                    }
+                }
+                c.peerTp = tp
+                c.gotPeerTp = true
+                c.peerMaxData = c.peerTp.initialMaxData
+                c.peerMaxStreamsBidi = c.peerTp.initialMaxStreamsBidi
+                c.peerMaxStreamsUni = c.peerTp.initialMaxStreamsUni
+                c.recovery.setMaxAckDelay(c.peerTp.maxAckDelay)
+                if c.peerTp.maxUdpPayloadSize < c.maxDgramSize {
+                    c.maxDgramSize = c.peerTp.maxUdpPayloadSize
+                }
+                if c.peerTp.maxIdleTimeout > 0 {
+                    let peerNs = c.peerTp.maxIdleTimeout * 1000000
+                    if c.idleTimeoutNs == 0 || peerNs < c.idleTimeoutNs {
+                        c.idleTimeoutNs = peerNs
+                    }
+                }
+            }
+            quic_tls.Event.Secret(level, dir, sec) {
+                let suiteOpt = quic_crypto.suiteFromName(&c.tls.cipherName())
+                if suiteOpt.isNone() {
+                    c.failTransport(quic_wire.INTERNAL_ERROR, "unsupported TLS cipher suite", now)
+                    return
+                }
+                let suite = suiteOpt.unwrap()
+                let keysRes = quic_crypto.newKeys(suite, &sec)
+                if keysRes.isErr() {
+                    c.failTransport(quic_wire.INTERNAL_ERROR, &keysRes.unwrapErr().toStr(), now)
+                    return
+                }
+                let keys = keysRes.unwrap()
+                let sp = if level == quic_tls.LEVEL_HANDSHAKE { HANDSHAKE }
+                         else if level == quic_tls.LEVEL_APP { APP }
+                         else { -1 }
+                if sp >= 0 && !c.spaces[sp].discarded {
+                    if dir == 0 {
+                        c.spaces[sp].recvKeys = [keys]
+                    } else {
+                        c.spaces[sp].sendKeys = [keys]
+                    }
+                    if sp == HANDSHAKE {
+                        c.recovery.setHasHandshakeKeys()
+                    }
+                }
+            }
+            quic_tls.Event.Send(level, data) {
+                let sp = if level == quic_tls.LEVEL_INITIAL { INITIAL }
+                         else if level == quic_tls.LEVEL_HANDSHAKE { HANDSHAKE }
+                         else if level == quic_tls.LEVEL_APP { APP }
+                         else { -1 }
+                if sp >= 0 && !c.spaces[sp].discarded {
+                    c.spaces[sp].cryptoSend.write(&data)
+                }
+            }
+        }
+    }
+
+    if c.tls.isDone() && !c.established {
+        if !c.gotPeerTp {
+            c.failTransport(quic_wire.CRYPTO_ERROR + 109, "missing quic_transport_parameters", now)
+            return
+        }
+        if len(c.tls.alpn()) == 0 {
+            c.failTransport(quic_wire.CRYPTO_ERROR + 120, "no application protocol", now)
+            return
+        }
+        c.established = true
+        c.handshakeConfirmed = true
+        c.sendHandshakeDone = true
+        c.recovery.setHandshakeConfirmed()
+        // RFC 9001 4.9.2: server discards Handshake keys once the handshake is confirmed.
+        c.discardSpace(HANDSHAKE, now)
+    }
+}
+
+// ---------------------------------------------------------------- stream management
+
+fn (c: mut &Conn) createStream(id: int): int {
+    let ty = id & 3
+    let recvWin = if ty == 0 { c.localTp.initialMaxStreamDataBidiRemote }
+                  else if ty == 1 { c.localTp.initialMaxStreamDataBidiLocal }
+                  else if ty == 2 { c.localTp.initialMaxStreamDataUni }
+                  else { 0 }
+    // Peer's flow control limit on what WE can send on stream id (RFC 9000 18.2):
+    // Client-initiated bidi (ty == 0): peer's initial_max_stream_data_bidi_local.
+    // Server-initiated bidi (ty == 1): peer's initial_max_stream_data_bidi_remote.
+    // Server-initiated uni (ty == 3): peer's initial_max_stream_data_uni.
+    let sendLim = if ty == 0 { c.peerTp.initialMaxStreamDataBidiLocal }
+                  else if ty == 1 { c.peerTp.initialMaxStreamDataBidiRemote }
+                  else if ty == 3 { c.peerTp.initialMaxStreamDataUni }
+                  else { 0 }
+    let idx = len(c.streams)
+    append(mut &c.streams, StreamState{
+        id: id,
+        recv: quic_stream.newRecvBuf(recvWin),
+        send: quic_stream.newSendBuf(),
+        recvWindow: recvWin,
+        peerMaxData: sendLim,
+        sendMaxStreamData: false,
+        peerReset: None,
+        peerStopSending: None,
+        localResetCode: 0,
+        resetToSend: false,
+        resetSent: false,
+        localStopCode: 0,
+        stopToSend: false,
+        stopSent: false,
+        bidiCountedDone: false,
+    })
+    c.streamIdx.put(id, idx)
+    return idx
+}
+
+fn (c: mut &Conn) getOrCreateRecvStream(id: int, now: int): Option[int] {
+    match c.streamIdx.get(id) {
+        Some(idx) { return Some(idx) }
+        None {}
+    }
+    let ty = id & 3
+    if ty == 3 {
+        // Server-initiated uni stream: peer cannot send on it.
+        c.failTransport(quic_wire.STREAM_STATE_ERROR, "received data on local uni stream", now)
+        return None
+    }
+    if ty == 1 {
+        // Server-initiated bidi stream not opened by server.
+        c.failTransport(quic_wire.STREAM_STATE_ERROR, "received data on unopened local bidi stream", now)
+        return None
+    }
+    let seq = id >> 2
+    if ty == 0 {
+        if seq >= c.localMaxStreamsBidi {
+            c.failTransport(quic_wire.STREAM_LIMIT_ERROR, "peer exceeded max bidi streams", now)
+            return None
+        }
+        while c.nextPeerBidi <= seq {
+            let _i = c.createStream(c.nextPeerBidi * 4)
+            c.nextPeerBidi += 1
+        }
+    } else {
+        // ty == 2: client-initiated uni
+        if seq >= c.localMaxStreamsUni {
+            c.failTransport(quic_wire.STREAM_LIMIT_ERROR, "peer exceeded max uni streams", now)
+            return None
+        }
+        while c.nextPeerUni <= seq {
+            let _i = c.createStream(c.nextPeerUni * 4 + 2)
+            c.nextPeerUni += 1
+        }
+    }
+    return c.streamIdx.get(id)
+}
+
+fn (c: mut &Conn) getOrCreateSendStreamForPeerFrame(id: int, now: int): Option[int] {
+    match c.streamIdx.get(id) {
+        Some(idx) { return Some(idx) }
+        None {}
+    }
+    let ty = id & 3
+    if ty == 0 {
+        return c.getOrCreateRecvStream(id, now)
+    }
+    c.failTransport(quic_wire.STREAM_STATE_ERROR, "control frame for unopened stream", now)
+    return None
+}
+
+fn (c: mut &Conn) maybeGrantStreamCredit(idx: int) {
+    let ty = c.streams[idx].id & 3
+    if ty != 0 || c.streams[idx].bidiCountedDone { return }
+    let recvDone = c.streams[idx].recv.isFinished() || c.streams[idx].peerReset.isSome()
+    let sendDone = c.streams[idx].send.isDone() || c.streams[idx].resetSent
+    if recvDone && sendDone {
+        c.streams[idx].bidiCountedDone = true
+        c.localMaxStreamsBidi += 1
+        c.sendMaxStreamsBidi = true
+    }
+}
+
+// ---------------------------------------------------------------- public stream API
+
+pub fn (c: mut &Conn) openUni(): Result[int, StreamError] {
+    if c.closing || c.draining || c.finished { return Err(StreamError.Closed) }
+    if c.nextLocalUni >= c.peerMaxStreamsUni { return Err(StreamError.StreamLimit) }
+    let id = c.nextLocalUni * 4 + 3
+    c.nextLocalUni += 1
+    let _idx = c.createStream(id)
+    return Ok(id)
+}
+
+pub fn (c: mut &Conn) streamRecv(id: int, buf: mut &[byte]): Result[StreamRead, StreamError] {
+    let idx = match c.streamIdx.get(id) {
+        Some(i) { i }
+        None { return Err(StreamError.NotFound) }
+    }
+    match c.streams[idx].peerReset {
+        Some(code) { return Err(StreamError.Reset(code)) }
+        None {}
+    }
+    let n = c.streams[idx].recv.read(buf)
+    let fin = c.streams[idx].recv.isFinished()
+    if n > 0 {
+        c.rxConsumed += n
+        // Auto-tune stream receive window when half consumed.
+        if !c.streams[idx].recv.finKnown() {
+            let curMax = c.streams[idx].recv.maxData()
+            let readOff = c.streams[idx].recv.readOffset()
+            let win = c.streams[idx].recvWindow
+            if curMax - readOff < win / 2 {
+                c.streams[idx].recv.setMaxData(readOff + win)
+                c.streams[idx].sendMaxStreamData = true
+            }
+        }
+        // Auto-tune connection receive window when half consumed.
+        if c.localMaxData - c.rxConsumed < c.localMaxDataWindow / 2 {
+            c.localMaxData = c.rxConsumed + c.localMaxDataWindow
+            c.sendMaxData = true
+        }
+    }
+    if fin { c.maybeGrantStreamCredit(idx) }
+    if n == 0 && !fin { return Err(StreamError.Done) }
+    return Ok(StreamRead{n: n, fin: fin})
+}
+
+pub fn (c: mut &Conn) streamSend(id: int, data: &[byte], fin: bool): Result[int, StreamError] {
+    if c.closing || c.draining || c.finished { return Err(StreamError.Closed) }
+    let idx = match c.streamIdx.get(id) {
+        Some(i) { i }
+        None { return Err(StreamError.NotFound) }
+    }
+    match c.streams[idx].peerStopSending {
+        Some(code) { return Err(StreamError.Stopped(code)) }
+        None {}
+    }
+    if (id & 3) == 2 { return Err(StreamError.InvalidState) }
+    if c.streams[idx].resetSent || c.streams[idx].resetToSend {
+        return Err(StreamError.InvalidState)
+    }
+    let curBuf = c.streams[idx].send.buffered()
+    var take = len(data)
+    if curBuf + take > STREAM_SEND_BUF_LIMIT {
+        take = STREAM_SEND_BUF_LIMIT - curBuf
+        if take < 0 { take = 0 }
+    }
+    if take > 0 {
+        c.streams[idx].send.write(&data[0..take])
+    }
+    if fin && take == len(data) {
+        c.streams[idx].send.finish()
+    }
+    return Ok(take)
+}
+
+pub fn (c: &Conn) streamSendBuffered(id: int): int {
+    match c.streamIdx.get(id) {
+        Some(idx) { return c.streams[idx].send.buffered() }
+        None { return 0 }
+    }
+}
+
+pub fn (c: mut &Conn) shutdownRead(id: int, code: int) {
+    match c.streamIdx.get(id) {
+        Some(idx) {
+            if !c.streams[idx].stopSent && !c.streams[idx].recv.isFinished() {
+                c.streams[idx].localStopCode = code
+                c.streams[idx].stopToSend = true
+            }
+        }
+        None {}
+    }
+}
+
+pub fn (c: mut &Conn) shutdownWrite(id: int, code: int) {
+    match c.streamIdx.get(id) {
+        Some(idx) {
+            if !c.streams[idx].resetSent && !c.streams[idx].send.isDone() {
+                c.streams[idx].localResetCode = code
+                c.streams[idx].resetToSend = true
+                c.streams[idx].send.reset()
+            }
+        }
+        None {}
+    }
+}
+
+// Stream IDs that currently have readable bytes, FIN, or peer RESET_STREAM.
+pub fn (c: &Conn) readable(): []int {
+    var out: []int = []
+    for st in &c.streams {
+        if st.recv.readable() > 0 || st.peerReset.isSome() {
+            append(mut &out, st.id)
+        } else if st.recv.isFinished() && st.recv.readOffset() == st.recv.finalSize() {
+            // Fin with 0 bytes: caller should still learn about it if not yet notified.
+            // (h3server tracks per-stream finDelivered; returning id when finKnown & !drained is safe.)
+            append(mut &out, st.id)
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------- send path
+
+fn (c: &Conn) spaceHasWork(space: int): bool {
+    if c.spaces[space].discarded || len(c.spaces[space].sendKeys) == 0 { return false }
+    if c.spaces[space].ackNeeded || c.spaces[space].probes > 0 { return true }
+    if c.spaces[space].cryptoSend.hasPending(1 << 60) { return true }
+    if space == APP {
+        if c.sendHandshakeDone || len(c.pathResponses) > 0 || c.sendMaxData || c.sendMaxStreamsBidi || c.sendMaxStreamsUni {
+            return true
+        }
+        let connRemain = c.peerMaxData - c.txData
+        for st in &c.streams {
+            if st.sendMaxStreamData || st.resetToSend || st.stopToSend { return true }
+            let connLim = st.send.sentOffset() + (if connRemain > 0 { connRemain } else { 0 })
+            let effLim = if st.peerMaxData < connLim { st.peerMaxData } else { connLim }
+            if st.send.hasPending(effLim) { return true }
+        }
+    }
+    return false
+}
+
+pub fn (c: &Conn) hasPendingSend(): bool {
+    if c.finished || c.draining { return false }
+    if c.closing { return c.closeToSend }
+    return c.spaceHasWork(INITIAL) || c.spaceHasWork(HANDSHAKE) || c.spaceHasWork(APP)
+}
+
+fn (c: &Conn) buildAckRanges(space: int): []quic_wire.AckRange {
+    let n = c.spaces[space].recvRanges.count()
+    var out: []quic_wire.AckRange = withCapacity(n)
+    var i = n - 1
+    while i >= 0 {
+        let sp = c.spaces[space].recvRanges.at(i)
+        append(mut &out, quic_wire.AckRange{lo: sp.lo, hi: sp.hi - 1})
+        i -= 1
+    }
+    return out
+}
+
+// Writes one outgoing UDP datagram into out (may coalesce Initial + Handshake + 1-RTT).
+// Returns the number of bytes appended to out (0 when nothing should be sent now).
+pub fn (c: mut &Conn) send(out: mut &[]byte, now: int): int {
+    if c.finished || c.draining { return 0 }
+    let startLen = len(out)
+
+    if c.closing {
+        if !c.closeToSend { return 0 }
+        c.closeToSend = false
+        let sp = if len(c.spaces[APP].sendKeys) > 0 && !c.spaces[APP].discarded { APP }
+                 else if len(c.spaces[HANDSHAKE].sendKeys) > 0 && !c.spaces[HANDSHAKE].discarded { HANDSHAKE }
+                 else if len(c.spaces[INITIAL].sendKeys) > 0 && !c.spaces[INITIAL].discarded { INITIAL }
+                 else { -1 }
+        if sp < 0 { return 0 }
+        let ci = match &c.closeInfo {
+            Some(i) { CloseInfo{app: i.app, code: i.code, reason: i.reason.clone()} }
+            None { CloseInfo{app: false, code: 0, reason: ""} }
+        }
+        // RFC 9000 12.5: application CONNECTION_CLOSE (0x1d) is only valid in 1-RTT.
+        let useApp = ci.app && sp == APP
+        let useCode = if ci.app && sp != APP { quic_wire.APPLICATION_ERROR } else { ci.code }
+        let frame = quic_wire.Frame.ConnectionClose{app: useApp, code: useCode, frameType: 0, reason: ci.reason}
+        let pn = c.spaces[sp].nextPn
+        let pnLen = quic_wire.packetNumberLen(pn, c.spaces[sp].largestAcked)
+        var lenOff = -1
+        if sp == APP {
+            quic_wire.putShortHeader(out, &c.peerCid, pnLen, c.keyPhase)
+        } else {
+            let pty = if sp == INITIAL { quic_wire.PacketType.Initial } else { quic_wire.PacketType.Handshake }
+            let emptyTok: []byte = []
+            lenOff = quic_wire.putLongHeader(out, pty, quic_wire.VERSION_1, &c.peerCid, &c.localCid, &emptyTok, pnLen)
+        }
+        let pnOffset = len(out)
+        quic_wire.putPacketNumber(out, pn, pnLen)
+        let payloadStart = len(out)
+        quic_wire.putFrame(out, &frame)
+        while (len(out) - pnOffset) < 4 { append(mut &out, byte(0)) }
+        if lenOff >= 0 {
+            quic_wire.setVarint2(out, lenOff, (len(out) - pnOffset) + quic_crypto.TAG_LEN)
+        }
+        let plain = sliceCopy(out, payloadStart, len(out))
+        let _trim = trimTo(out, payloadStart)
+        var ok = false
+        if len(c.spaces[sp].sendKeys) > 0 {
+            if quic_crypto.sealAppend(mut &c.spaces[sp].sendKeys[0], pn, out, startLen, &plain).isOk() {
+                ok = quic_crypto.protectHeader(mut &c.spaces[sp].sendKeys[0], mut &out[startLen..], pnOffset - startLen)
+            }
+        }
+        if !ok {
+            let _r = trimTo(out, startLen)
+            return 0
+        }
+        c.spaces[sp].nextPn += 1
+        c.bytesSent += len(out) - startLen
+        return len(out) - startLen
+    }
+
+    var maxDgram = if c.established { c.maxDgramSize } else { MAX_DGRAM_HANDSHAKE }
+    if !c.addrValidated {
+        let budget = 3 * c.bytesRecv - c.bytesSent
+        if budget < 64 {
+            c.recovery.setAmplificationBlocked(true)
+            return 0
+        }
+        if budget < maxDgram { maxDgram = budget }
+    }
+
+    for sp in 0..3 {
+        if !c.spaceHasWork(sp) { continue }
+        let remaining = maxDgram - (len(out) - startLen)
+        if remaining < 64 { break }
+
+        let isProbe = c.spaces[sp].probes > 0
+        let sendable = c.recovery.sendable()
+        let onlyAck = !isProbe && !c.spaces[sp].cryptoSend.hasPending(1 << 60) &&
+            (sp != APP || (!c.sendHandshakeDone && len(c.pathResponses) == 0 && !c.sendMaxData &&
+                           !c.sendMaxStreamsBidi && !c.sendMaxStreamsUni && !c.anyStreamPending()))
+        var pktLimit = remaining
+        if !onlyAck && !isProbe {
+            if sendable < 64 { continue }
+            if sendable < pktLimit { pktLimit = sendable }
+        }
+
+        let wrote = c.buildPacket(sp, out, pktLimit, isProbe, now)
+        if wrote > 0 && sp == APP { break }
+    }
+
+    let total = len(out) - startLen
+    c.bytesSent += total
+    return total
+}
+
+fn (c: &Conn) anyStreamPending(): bool {
+    let connRemain = c.peerMaxData - c.txData
+    for st in &c.streams {
+        if st.sendMaxStreamData || st.resetToSend || st.stopToSend { return true }
+        let connLim = st.send.sentOffset() + (if connRemain > 0 { connRemain } else { 0 })
+        let effLim = if st.peerMaxData < connLim { st.peerMaxData } else { connLim }
+        if st.send.hasPending(effLim) { return true }
+    }
+    return false
+}
+
+fn trimTo(b: mut &[]byte, n: int): int {
+    while len(b) > n { let _x = pop(b) }
+    return n
+}
+
+fn (c: mut &Conn) buildPacket(sp: int, out: mut &[]byte, maxBytes: int, isProbe: bool, now: int): int {
+    let pktStart = len(out)
+    let pn = c.spaces[sp].nextPn
+    let pnLen = quic_wire.packetNumberLen(pn, c.spaces[sp].largestAcked)
+    var lenOff = -1
+    if sp == APP {
+        quic_wire.putShortHeader(out, &c.peerCid, pnLen, c.keyPhase)
+    } else {
+        let pty = if sp == INITIAL { quic_wire.PacketType.Initial } else { quic_wire.PacketType.Handshake }
+        let emptyTok: []byte = []
+        lenOff = quic_wire.putLongHeader(out, pty, quic_wire.VERSION_1, &c.peerCid, &c.localCid, &emptyTok, pnLen)
+    }
+    let pnOffset = len(out)
+    quic_wire.putPacketNumber(out, pn, pnLen)
+    let payloadStart = len(out)
+    let maxEnd = pktStart + maxBytes - quic_crypto.TAG_LEN
+    if maxEnd <= payloadStart + 4 {
+        let _r = trimTo(out, pktStart)
+        return 0
+    }
+
+    var frames: []SentFrame = []
+    var ackEliciting = false
+
+    // 1. ACK frame
+    if c.spaces[sp].ackNeeded && !c.spaces[sp].recvRanges.isEmpty() {
+        let ranges = c.buildAckRanges(sp)
+        let dtUs = (now - c.spaces[sp].largestRecvTime) / 1000
+        let delay = if sp == APP && dtUs > 0 { dtUs >> c.localTp.ackDelayExponent } else { 0 }
+        if len(out) + quic_wire.ackLen(&ranges, delay) <= maxEnd {
+            quic_wire.putAck(out, &ranges, delay)
+            c.spaces[sp].ackNeeded = false
+        }
+    }
+
+    // 2. APP control frames
+    if sp == APP {
+        while len(c.pathResponses) > 0 && len(out) + 9 <= maxEnd {
+            let pr = pop(mut &c.pathResponses)
+            let fr = quic_wire.Frame.PathResponse(pr)
+            quic_wire.putFrame(out, &fr)
+            ackEliciting = true
+        }
+        if c.sendHandshakeDone && len(out) + 1 <= maxEnd {
+            let fr = quic_wire.Frame.HandshakeDone
+            quic_wire.putFrame(out, &fr)
+            append(mut &frames, SentFrame.HandshakeDone)
+            c.sendHandshakeDone = false
+            ackEliciting = true
+        }
+        if c.sendMaxData {
+            let fr = quic_wire.Frame.MaxData(c.localMaxData)
+            if len(out) + quic_wire.frameLen(&fr) <= maxEnd {
+                quic_wire.putFrame(out, &fr)
+                append(mut &frames, SentFrame.MaxData)
+                c.sendMaxData = false
+                ackEliciting = true
+            }
+        }
+        if c.sendMaxStreamsBidi {
+            let fr = quic_wire.Frame.MaxStreams{bidi: true, max: c.localMaxStreamsBidi}
+            if len(out) + quic_wire.frameLen(&fr) <= maxEnd {
+                quic_wire.putFrame(out, &fr)
+                append(mut &frames, SentFrame.MaxStreams(true))
+                c.sendMaxStreamsBidi = false
+                ackEliciting = true
+            }
+        }
+        if c.sendMaxStreamsUni {
+            let fr = quic_wire.Frame.MaxStreams{bidi: false, max: c.localMaxStreamsUni}
+            if len(out) + quic_wire.frameLen(&fr) <= maxEnd {
+                quic_wire.putFrame(out, &fr)
+                append(mut &frames, SentFrame.MaxStreams(false))
+                c.sendMaxStreamsUni = false
+                ackEliciting = true
+            }
+        }
+        for i in 0..len(c.streams) {
+            if c.streams[i].sendMaxStreamData {
+                let fr = quic_wire.Frame.MaxStreamData{id: c.streams[i].id, max: c.streams[i].recv.maxData()}
+                if len(out) + quic_wire.frameLen(&fr) <= maxEnd {
+                    quic_wire.putFrame(out, &fr)
+                    append(mut &frames, SentFrame.MaxStreamData(c.streams[i].id))
+                    c.streams[i].sendMaxStreamData = false
+                    ackEliciting = true
+                }
+            }
+            if c.streams[i].resetToSend {
+                let fr = quic_wire.Frame.ResetStream{id: c.streams[i].id, code: c.streams[i].localResetCode,
+                                                     finalSize: c.streams[i].send.sentOffset()}
+                if len(out) + quic_wire.frameLen(&fr) <= maxEnd {
+                    quic_wire.putFrame(out, &fr)
+                    append(mut &frames, SentFrame.ResetStream(c.streams[i].id))
+                    c.streams[i].resetToSend = false
+                    c.streams[i].resetSent = true
+                    ackEliciting = true
+                    c.maybeGrantStreamCredit(i)
+                }
+            }
+            if c.streams[i].stopToSend {
+                let fr = quic_wire.Frame.StopSending{id: c.streams[i].id, code: c.streams[i].localStopCode}
+                if len(out) + quic_wire.frameLen(&fr) <= maxEnd {
+                    quic_wire.putFrame(out, &fr)
+                    append(mut &frames, SentFrame.StopSending(c.streams[i].id))
+                    c.streams[i].stopToSend = false
+                    c.streams[i].stopSent = true
+                    ackEliciting = true
+                }
+            }
+        }
+    }
+
+    // 3. CRYPTO frames
+    while len(out) + 12 < maxEnd && c.spaces[sp].cryptoSend.hasPending(1 << 60) {
+        let avail = maxEnd - len(out)
+        let hdrEst = 1 + 8 + 2
+        if avail <= hdrEst { break }
+        match c.spaces[sp].cryptoSend.next(avail - hdrEst, 1 << 60) {
+            Some(ch) {
+                quic_wire.putCryptoHeader(out, ch.offset, ch.n)
+                c.spaces[sp].cryptoSend.copyOut(ch, out)
+                append(mut &frames, SentFrame.Crypto(ch.offset, ch.n))
+                ackEliciting = true
+            }
+            None { break }
+        }
+    }
+
+    // 4. STREAM frames (APP space only, round-robin)
+    if sp == APP && len(c.streams) > 0 {
+        let nStreams = len(c.streams)
+        var checked = 0
+        while checked < nStreams && len(out) + 16 < maxEnd {
+            let idx = (c.streamCursor + checked) % nStreams
+            checked += 1
+            let connRemain = c.peerMaxData - c.txData
+            let oldSent = c.streams[idx].send.sentOffset()
+            let connLim = oldSent + (if connRemain > 0 { connRemain } else { 0 })
+            let effLim = if c.streams[idx].peerMaxData < connLim { c.streams[idx].peerMaxData } else { connLim }
+            if !c.streams[idx].send.hasPending(effLim) { continue }
+            let avail = maxEnd - len(out)
+            let hdrEst = 1 + quic_wire.varintLen(c.streams[idx].id) + 8 + 2
+            if avail <= hdrEst { break }
+            match c.streams[idx].send.next(avail - hdrEst, effLim) {
+                Some(ch) {
+                    let newSent = c.streams[idx].send.sentOffset()
+                    if newSent > oldSent { c.txData += newSent - oldSent }
+                    quic_wire.putStreamHeader(out, c.streams[idx].id, ch.offset, ch.n, ch.fin, true)
+                    if ch.n > 0 { c.streams[idx].send.copyOut(ch, out) }
+                    append(mut &frames, SentFrame.Stream(c.streams[idx].id, ch.offset, ch.n, ch.fin))
+                    ackEliciting = true
+                    c.streamCursor = (idx + 1) % nStreams
+                }
+                None {}
+            }
+        }
+    }
+
+    // 5. PTO probe: guarantee an ack-eliciting frame
+    if isProbe && !ackEliciting {
+        let fr = quic_wire.Frame.Ping
+        if len(out) + 1 <= maxEnd {
+            quic_wire.putFrame(out, &fr)
+            ackEliciting = true
+        }
+    }
+
+    if len(out) == payloadStart {
+        let _r = trimTo(out, pktStart)
+        return 0
+    }
+
+    // Minimum 4 bytes from pnOffset to ciphertext end before tag so sample is in bounds.
+    while (len(out) - pnOffset) < 4 {
+        append(mut &out, byte(0))
+    }
+
+    if lenOff >= 0 {
+        quic_wire.setVarint2(out, lenOff, (len(out) - pnOffset) + quic_crypto.TAG_LEN)
+    }
+
+    let plain = sliceCopy(out, payloadStart, len(out))
+    let _t = trimTo(out, payloadStart)
+    var ok = false
+    if len(c.spaces[sp].sendKeys) > 0 {
+        if quic_crypto.sealAppend(mut &c.spaces[sp].sendKeys[0], pn, out, pktStart, &plain).isOk() {
+            ok = quic_crypto.protectHeader(mut &c.spaces[sp].sendKeys[0], mut &out[pktStart..], pnOffset - pktStart)
+        }
+    }
+    if !ok {
+        let _r = trimTo(out, pktStart)
+        return 0
+    }
+
+    let pktSize = len(out) - pktStart
+    c.spaces[sp].nextPn += 1
+    if c.spaces[sp].probes > 0 { c.spaces[sp].probes -= 1 }
+    if len(frames) > 0 {
+        c.spaces[sp].sent.put(pn, SentPkt{frames: frames})
+    }
+    c.recovery.onPacketSent(quic_recovery.Sent{
+        pn: pn,
+        space: sp,
+        timeSent: now,
+        size: pktSize,
+        ackEliciting: ackEliciting,
+        inFlight: ackEliciting,
+    }, now)
+    return pktSize
+}
+
+// ---------------------------------------------------------------- timers
+
+pub fn (c: &Conn) timeoutAt(): int {
+    if c.finished { return -1 }
+    if c.closing || c.draining { return c.drainUntil }
+    var t = c.recovery.timerAt()
+    if c.idleTimeoutNs > 0 {
+        let pto3 = 3 * c.recovery.ptoDuration(APP)
+        let dur = if c.idleTimeoutNs > pto3 { c.idleTimeoutNs } else { pto3 }
+        let idleAt = c.lastActivity + dur
+        if t < 0 || idleAt < t { t = idleAt }
+    }
+    return t
+}
+
+pub fn (c: mut &Conn) onTimeout(now: int) {
+    if c.finished { return }
+    if c.closing || c.draining {
+        if c.drainUntil >= 0 && now >= c.drainUntil {
+            c.finished = true
+        }
+        return
+    }
+    if c.idleTimeoutNs > 0 {
+        let pto3 = 3 * c.recovery.ptoDuration(APP)
+        let dur = if c.idleTimeoutNs > pto3 { c.idleTimeoutNs } else { pto3 }
+        if now >= c.lastActivity + dur {
+            c.finished = true
+            return
+        }
+    }
+    let recAt = c.recovery.timerAt()
+    if recAt >= 0 && now >= recAt {
+        let to = c.recovery.onTimeout(now)
+        for l in &to.lost {
+            c.onPacketLost(l.space, l.pn)
+        }
+        if to.probeSpace >= 0 && !c.spaces[to.probeSpace].discarded {
+            c.spaces[to.probeSpace].probes = to.probes
+        }
+    }
+}
+
+// ---------------------------------------------------------------- inspection
+
+pub fn (c: &Conn) isEstablished(): bool { return c.established }
+pub fn (c: &Conn) isClosed(): bool { return c.finished }
+pub fn (c: &Conn) isDraining(): bool { return c.draining }
+pub fn (c: &Conn) isClosing(): bool { return c.closing }
+pub fn (c: &Conn) localCid(): &[]byte { return &c.localCid }
+pub fn (c: &Conn) peerCid(): &[]byte { return &c.peerCid }
+pub fn (c: &Conn) alpn(): str { return c.tls.alpn() }
+pub fn (c: &Conn) peerError(): Option[CloseInfo] {
+    match &c.peerClose {
+        Some(i) { return Some(CloseInfo{app: i.app, code: i.code, reason: i.reason.clone()}) }
+        None { return None }
+    }
+}

@@ -1,0 +1,1201 @@
+// h3server: HTTP/3 (RFC 9114) server endpoint over UDP + QUIC (lib/quic.lxl).
+//
+// One Endpoint owns one UDP socket and multiplexes all QUIC connections on it,
+// routing incoming datagrams by Destination Connection ID. Handlers run in one
+// task per request stream and interact through h3server.Stream, whose methods
+// match h2server.Stream so httpserver.lxl runs handlers unchanged across h1,
+// h2 and h3.
+import "udp"
+import "tls"
+import "quic"
+import "quic_wire"
+import "qpack"
+import "hpack"
+import "h2"
+import "h3"
+import "task"
+import "time"
+import "crypto"
+
+const MAX_DGRAM_BUF = 2048
+const MAX_CONNS_DEFAULT = 10000
+const MAX_SEND_BURST = 32
+const MAX_CTRL_BUF = 16384
+const MAX_HEADER_FRAME = 65536
+
+pub type Limits = value record {
+    pub maxConcurrentStreams: int
+    pub maxHeadBytes: int
+    pub maxHeaders: int
+    pub streamRecvWindow: int
+    pub connRecvWindow: int
+    pub idleTimeoutMs: int
+    pub maxConns: int
+}
+
+pub fn defaultLimits(): Limits {
+    return Limits{
+        maxConcurrentStreams: 100,
+        maxHeadBytes: 16384,
+        maxHeaders: 100,
+        streamRecvWindow: 262144,
+        connRecvWindow: 1048576,
+        idleTimeoutMs: 30000,
+        maxConns: MAX_CONNS_DEFAULT,
+    }
+}
+
+pub type StreamError = value record {
+    pub timeout: bool
+    pub proto: bool
+    pub msg: str
+}
+
+pub type StreamReq = record {
+    pub id: int
+    pub method: str
+    pub scheme: str
+    pub authority: str
+    pub path: str
+    pub headers: []hpack.Field
+    pub contentLength: int
+    pub expectContinue: bool
+    pub badExpect: bool
+    pub endStream: bool
+}
+
+pub type EndpointEvent = closed {
+    NewStream { connId: int; peer: str; req: StreamReq }
+    CancelStream { connId: int; streamId: int }
+    StreamDone { connId: int; streamId: int }
+    Closed
+}
+
+// ---------------------------------------------------------------- per-stream HTTP/3 state
+
+const ST_HEAD = 0
+const ST_BODY = 1
+const ST_DONE = 2
+
+type H3Stream = record {
+    id: int
+    state: int
+    raw: []byte
+    rawOff: int
+    dataLeft: int
+    skipLeft: int
+    body: []byte
+    bodyOff: int
+    bodyReceived: int
+    contentLength: int
+    finRecv: bool
+    dispatched: bool
+    trailers: []hpack.Field
+    readWaiter: Option[task.Promise[int]]
+    writeWaiter: Option[task.Promise[int]]
+    failed: bool
+    errProto: bool
+    errMsg: str
+    handlerDone: bool
+}
+
+fn newH3Stream(id: int): H3Stream {
+    return H3Stream{
+        id: id,
+        state: ST_HEAD,
+        raw: [],
+        rawOff: 0,
+        dataLeft: 0,
+        skipLeft: 0,
+        body: [],
+        bodyOff: 0,
+        bodyReceived: 0,
+        contentLength: -1,
+        finRecv: false,
+        dispatched: false,
+        trailers: [],
+        readWaiter: None,
+        writeWaiter: None,
+        failed: false,
+        errProto: false,
+        errMsg: "",
+        handlerDone: false,
+    }
+}
+
+type UniStream = record {
+    id: int
+    ty: int               // -1 until type varint decoded
+    raw: []byte
+    rawOff: int
+    skipLeft: int
+    gotSettings: bool
+    finRecv: bool
+}
+
+fn newUniStream(id: int): UniStream {
+    return UniStream{id: id, ty: -1, raw: [], rawOff: 0, skipLeft: 0, gotSettings: false, finRecv: false}
+}
+
+type ConnSlot = record {
+    id: int
+    cidKey: str
+    quic: quic.Conn
+    peer: udp.Addr
+    peerStr: str
+    alive: bool
+    controlSent: bool
+    peerControlId: int
+    peerQpackEncId: int
+    peerQpackDecId: int
+    peerSettings: h3.Settings
+    uniStreams: []UniStream
+    uniIdx: Map[int, int]
+    reqStreams: []H3Stream
+    reqIdx: Map[int, int]
+    goawaySent: bool
+    maxPeerBidiSeen: int
+}
+
+type EpState = record {
+    cfg: quic.ServerConfig
+    lim: Limits
+    sender: udp.Sender
+    conns: []ConnSlot
+    byCid: Map[str, int]
+    byId: Map[int, int]
+    nextConnId: int
+    activeConns: int
+    evQ: []EndpointEvent
+    evHead: int
+    evWaiter: Option[task.Promise[int]]
+    stopping: bool
+    stopped: bool
+    outBuf: []byte
+}
+
+pub type Endpoint = value record {
+    sh: task.Shared[EpState]
+}
+
+pub type Stream = value record {
+    sh: task.Shared[EpState]
+    connId: int
+    streamId: int
+}
+
+pub fn (e: &Endpoint) share(): Endpoint { return Endpoint{sh: e.sh.share()} }
+pub fn (e: &Endpoint) stream(connId: int, streamId: int): Stream { return Stream{sh: e.sh.share(), connId: connId, streamId: streamId} }
+pub fn (s: &Stream) share(): Stream { return Stream{sh: s.sh.share(), connId: s.connId, streamId: s.streamId} }
+
+pub fn newEndpoint(tlsCtx: tls.Context, sock: &udp.Socket, lim: Limits): Endpoint {
+    var cfg = quic.serverConfig(tlsCtx)
+    cfg.alpn = "h3"
+    if lim.maxConcurrentStreams > 0 { cfg.initialMaxStreamsBidi = lim.maxConcurrentStreams }
+    if lim.streamRecvWindow > 0 {
+        cfg.initialMaxStreamDataBidiLocal = lim.streamRecvWindow
+        cfg.initialMaxStreamDataBidiRemote = lim.streamRecvWindow
+    }
+    if lim.connRecvWindow > 0 { cfg.initialMaxData = lim.connRecvWindow }
+    if lim.idleTimeoutMs > 0 { cfg.maxIdleTimeoutMs = lim.idleTimeoutMs }
+    let st = EpState{
+        cfg: cfg,
+        lim: lim,
+        sender: sock.sender(),
+        conns: [],
+        byCid: newMap[str, int](),
+        byId: newMap[int, int](),
+        nextConnId: 1,
+        activeConns: 0,
+        evQ: [],
+        evHead: 0,
+        evWaiter: None,
+        stopping: false,
+        stopped: false,
+        outBuf: withCapacity(MAX_DGRAM_BUF),
+    }
+    return Endpoint{sh: task.shared(st)}
+}
+
+fn pushEvent(s: mut &EpState, ev: EndpointEvent) {
+    append(mut &s.evQ, ev)
+    match replace(mut &s.evWaiter, None) {
+        Some(p) { p.complete(1) }
+        None {}
+    }
+}
+
+fn wakeOpt(w: mut &Option[task.Promise[int]]) {
+    match replace(w, None) {
+        Some(p) { p.complete(1) }
+        None {}
+    }
+}
+
+fn trimBuf(b: mut &[]byte, off: mut &int) {
+    if off == 0 { return }
+    if off >= len(b) {
+        b = []
+        off = 0
+        return
+    }
+    if off >= 4096 || off * 2 >= len(b) {
+        let rem = len(b) - off
+        h2.shiftLeftSimd(mut &b, off, rem)
+        while len(b) > rem { let _p = pop(b) }
+        off = 0
+    }
+}
+
+fn flushConnSlot(s: mut &EpState, idx: int, now: int) {
+    if !s.conns[idx].alive { return }
+    var loops = 0
+    while loops < MAX_SEND_BURST {
+        loops += 1
+        while len(s.outBuf) > 0 { let _p = pop(mut &s.outBuf) }
+        let n = s.conns[idx].quic.send(mut &s.outBuf, now)
+        if n <= 0 { break }
+        match s.sender.trySend(&s.outBuf[0..n], &s.conns[idx].peer) {
+            Ok(sent) { if !sent { break } }
+            Err(_) { break }
+        }
+    }
+    // Wake any write waiters on streams whose send buffer now has headroom.
+    for i in 0..len(s.conns[idx].reqStreams) {
+        if s.conns[idx].reqStreams[i].writeWaiter.isSome() {
+            let sid = s.conns[idx].reqStreams[i].id
+            if s.conns[idx].quic.streamSendBuffered(sid) < 262144 || s.conns[idx].quic.isClosed() || s.conns[idx].quic.isDraining() {
+                wakeOpt(mut &s.conns[idx].reqStreams[i].writeWaiter)
+            }
+        }
+    }
+}
+
+fn closeConnSlot(s: mut &EpState, idx: int, app: bool, code: int, msg: &str, now: int) {
+    if !s.conns[idx].alive { return }
+    s.conns[idx].quic.close(app, code, msg, now)
+    for i in 0..len(s.conns[idx].reqStreams) {
+        if !s.conns[idx].reqStreams[i].failed {
+            s.conns[idx].reqStreams[i].failed = true
+            s.conns[idx].reqStreams[i].errMsg = msg.clone()
+        }
+        wakeOpt(mut &s.conns[idx].reqStreams[i].readWaiter)
+        wakeOpt(mut &s.conns[idx].reqStreams[i].writeWaiter)
+        if s.conns[idx].reqStreams[i].dispatched && !s.conns[idx].reqStreams[i].handlerDone {
+            pushEvent(s, EndpointEvent.CancelStream{connId: s.conns[idx].id, streamId: s.conns[idx].reqStreams[i].id})
+        }
+    }
+}
+
+fn retireDeadConn(s: mut &EpState, idx: int) {
+    if !s.conns[idx].alive { return }
+    s.conns[idx].alive = false
+    s.activeConns -= 1
+    let _rm1 = s.byCid.remove(&s.conns[idx].cidKey)
+    let _rm2 = s.byId.remove(s.conns[idx].id)
+    for i in 0..len(s.conns[idx].reqStreams) {
+        s.conns[idx].reqStreams[i].failed = true
+        if len(s.conns[idx].reqStreams[i].errMsg) == 0 {
+            s.conns[idx].reqStreams[i].errMsg = "connection closed"
+        }
+        wakeOpt(mut &s.conns[idx].reqStreams[i].readWaiter)
+        wakeOpt(mut &s.conns[idx].reqStreams[i].writeWaiter)
+        if s.conns[idx].reqStreams[i].dispatched && !s.conns[idx].reqStreams[i].handlerDone {
+            pushEvent(s, EndpointEvent.CancelStream{connId: s.conns[idx].id, streamId: s.conns[idx].reqStreams[i].id})
+        }
+    }
+}
+
+// ---------------------------------------------------------------- HTTP/3 protocol driving
+
+fn driveConn(s: mut &EpState, idx: int, sh: &task.Shared[EpState], now: int) {
+    if !s.conns[idx].alive { return }
+
+    // 1. Send our server control stream + SETTINGS once handshake establishes.
+    if s.conns[idx].quic.isEstablished() && !s.conns[idx].controlSent {
+        match s.conns[idx].quic.openUni() {
+            Ok(ctrlId) {
+                var buf: []byte = withCapacity(32)
+                quic_wire.putVarint(mut &buf, h3.STREAM_CONTROL)
+                let set = h3.Settings{
+                    qpackMaxTableCapacity: 0,
+                    maxFieldSectionSize: s.lim.maxHeadBytes,
+                    qpackBlockedStreams: 0,
+                }
+                h3.putSettings(mut &buf, set)
+                let _sent = s.conns[idx].quic.streamSend(ctrlId, &buf, false)
+                s.conns[idx].controlSent = true
+            }
+            Err(_) {}
+        }
+    }
+
+    // 2. Drain all readable QUIC streams on this connection.
+    let readable = s.conns[idx].quic.readable()
+    var rbuf = array(16384, byte(0))
+    for sid in &readable {
+        if !s.conns[idx].alive || s.conns[idx].quic.isClosing() || s.conns[idx].quic.isDraining() { break }
+        let sty = sid & 3
+        if sty == 2 {
+            driveUniStream(s, idx, sid, mut &rbuf, now)
+        } else if sty == 0 {
+            driveReqStream(s, idx, sid, sh, mut &rbuf, now)
+        }
+    }
+
+    // 3. Flush outgoing datagrams.
+    flushConnSlot(s, idx, now)
+
+    if s.conns[idx].quic.isClosed() {
+        retireDeadConn(s, idx)
+    }
+}
+
+fn driveUniStream(s: mut &EpState, idx: int, sid: int, rbuf: mut &[byte], now: int) {
+    var uidx = -1
+    match s.conns[idx].uniIdx.get(sid) {
+        Some(i) { uidx = i }
+        None {
+            uidx = len(s.conns[idx].uniStreams)
+            append(mut &s.conns[idx].uniStreams, newUniStream(sid))
+            s.conns[idx].uniIdx.put(sid, uidx)
+        }
+    }
+    var gotData = false
+    while true {
+        match s.conns[idx].quic.streamRecv(sid, rbuf) {
+            Ok(sr) {
+                if sr.n > 0 {
+                    if len(s.conns[idx].uniStreams[uidx].raw) - s.conns[idx].uniStreams[uidx].rawOff + sr.n > MAX_CTRL_BUF {
+                        closeConnSlot(s, idx, true, h3.ERR_EXCESSIVE_LOAD, "control stream buffer exceeded", now)
+                        return
+                    }
+                    h2.appendBytesSimd(mut &s.conns[idx].uniStreams[uidx].raw, rbuf, 0, sr.n)
+                    gotData = true
+                }
+                if sr.fin {
+                    s.conns[idx].uniStreams[uidx].finRecv = true
+                    gotData = true
+                    break
+                }
+                if sr.n == 0 { break }
+            }
+            Err(e) {
+                match e {
+                    quic.StreamError.Reset(_) {
+                        s.conns[idx].uniStreams[uidx].finRecv = true
+                        gotData = true
+                    }
+                    else {}
+                }
+                break
+            }
+        }
+    }
+    if !gotData { return }
+
+    // Decode unidirectional stream type varint if unknown.
+    if s.conns[idx].uniStreams[uidx].ty < 0 {
+        var at = s.conns[idx].uniStreams[uidx].rawOff
+        match quic_wire.readVarint(&s.conns[idx].uniStreams[uidx].raw, mut &at) {
+            Some(ty) {
+                s.conns[idx].uniStreams[uidx].rawOff = at
+                s.conns[idx].uniStreams[uidx].ty = ty
+                if ty == h3.STREAM_CONTROL {
+                    if s.conns[idx].peerControlId >= 0 {
+                        closeConnSlot(s, idx, true, h3.ERR_STREAM_CREATION_ERROR, "duplicate control stream", now)
+                        return
+                    }
+                    s.conns[idx].peerControlId = sid
+                } else if ty == h3.STREAM_QPACK_ENCODER {
+                    if s.conns[idx].peerQpackEncId >= 0 {
+                        closeConnSlot(s, idx, true, h3.ERR_STREAM_CREATION_ERROR, "duplicate QPACK encoder stream", now)
+                        return
+                    }
+                    s.conns[idx].peerQpackEncId = sid
+                } else if ty == h3.STREAM_QPACK_DECODER {
+                    if s.conns[idx].peerQpackDecId >= 0 {
+                        closeConnSlot(s, idx, true, h3.ERR_STREAM_CREATION_ERROR, "duplicate QPACK decoder stream", now)
+                        return
+                    }
+                    s.conns[idx].peerQpackDecId = sid
+                } else if ty == h3.STREAM_PUSH {
+                    closeConnSlot(s, idx, true, h3.ERR_STREAM_CREATION_ERROR, "client opened push stream", now)
+                    return
+                } else {
+                    // Unknown / GREASE uni stream: stop reading it.
+                    s.conns[idx].quic.shutdownRead(sid, h3.ERR_STREAM_CREATION_ERROR)
+                    return
+                }
+            }
+            None { return }
+        }
+    }
+
+    let ty = s.conns[idx].uniStreams[uidx].ty
+    if ty == h3.STREAM_CONTROL {
+        if s.conns[idx].uniStreams[uidx].finRecv {
+            closeConnSlot(s, idx, true, h3.ERR_CLOSED_CRITICAL_STREAM, "control stream closed", now)
+            return
+        }
+        while true {
+            let off = s.conns[idx].uniStreams[uidx].rawOff
+            let avail = len(s.conns[idx].uniStreams[uidx].raw) - off
+            if s.conns[idx].uniStreams[uidx].skipLeft > 0 {
+                let take = if avail < s.conns[idx].uniStreams[uidx].skipLeft { avail } else { s.conns[idx].uniStreams[uidx].skipLeft }
+                s.conns[idx].uniStreams[uidx].rawOff += take
+                s.conns[idx].uniStreams[uidx].skipLeft -= take
+                if s.conns[idx].uniStreams[uidx].skipLeft > 0 { break }
+                continue
+            }
+            if avail == 0 { break }
+            let fh = match h3.parseFrameHeader(&s.conns[idx].uniStreams[uidx].raw, off) {
+                Some(h) { h }
+                None { break }
+            }
+            if h3.isReservedFrameType(fh.ty) || fh.ty == h3.FRAME_DATA || fh.ty == h3.FRAME_HEADERS || fh.ty == h3.FRAME_PUSH_PROMISE {
+                closeConnSlot(s, idx, true, h3.ERR_FRAME_UNEXPECTED, "unexpected frame on control stream", now)
+                return
+            }
+            if !s.conns[idx].uniStreams[uidx].gotSettings && fh.ty != h3.FRAME_SETTINGS {
+                closeConnSlot(s, idx, true, h3.ERR_MISSING_SETTINGS, "first control frame must be SETTINGS", now)
+                return
+            }
+            if fh.ty != h3.FRAME_SETTINGS && fh.ty != h3.FRAME_GOAWAY && fh.ty != h3.FRAME_CANCEL_PUSH && fh.ty != h3.FRAME_MAX_PUSH_ID {
+                // Unknown / GREASE frame: skip payload.
+                s.conns[idx].uniStreams[uidx].rawOff = off + fh.hdrLen
+                s.conns[idx].uniStreams[uidx].skipLeft = fh.length
+                continue
+            }
+            if fh.length > MAX_CTRL_BUF {
+                closeConnSlot(s, idx, true, h3.ERR_EXCESSIVE_LOAD, "control frame too large", now)
+                return
+            }
+            if avail < fh.hdrLen + fh.length { break }
+            let pStart = off + fh.hdrLen
+            let pEnd = pStart + fh.length
+            s.conns[idx].uniStreams[uidx].rawOff = pEnd
+            if fh.ty == h3.FRAME_SETTINGS {
+                if s.conns[idx].uniStreams[uidx].gotSettings {
+                    closeConnSlot(s, idx, true, h3.ERR_FRAME_UNEXPECTED, "duplicate SETTINGS frame", now)
+                    return
+                }
+                match h3.parseSettings(&s.conns[idx].uniStreams[uidx].raw[pStart..pEnd], 64) {
+                    Ok(set) {
+                        s.conns[idx].peerSettings = set
+                        s.conns[idx].uniStreams[uidx].gotSettings = true
+                    }
+                    Err(e) {
+                        closeConnSlot(s, idx, true, e.code, &e.msg, now)
+                        return
+                    }
+                }
+            } else if fh.ty == h3.FRAME_GOAWAY {
+                match h3.parseGoaway(&s.conns[idx].uniStreams[uidx].raw[pStart..pEnd]) {
+                    Ok(_) {}
+                    Err(e) {
+                        closeConnSlot(s, idx, true, e.code, &e.msg, now)
+                        return
+                    }
+                }
+            }
+        }
+        trimBuf(mut &s.conns[idx].uniStreams[uidx].raw, mut &s.conns[idx].uniStreams[uidx].rawOff)
+    } else if ty == h3.STREAM_QPACK_ENCODER {
+        if s.conns[idx].uniStreams[uidx].finRecv {
+            closeConnSlot(s, idx, true, h3.ERR_CLOSED_CRITICAL_STREAM, "QPACK encoder stream closed", now)
+            return
+        }
+        let off = s.conns[idx].uniStreams[uidx].rawOff
+        if off < len(s.conns[idx].uniStreams[uidx].raw) {
+            match qpack.checkEncoderStream(&s.conns[idx].uniStreams[uidx].raw[off..]) {
+                Ok(n) {
+                    s.conns[idx].uniStreams[uidx].rawOff += n
+                    trimBuf(mut &s.conns[idx].uniStreams[uidx].raw, mut &s.conns[idx].uniStreams[uidx].rawOff)
+                }
+                Err(e) {
+                    closeConnSlot(s, idx, true, e.code(), &e.toStr(), now)
+                    return
+                }
+            }
+        }
+    } else if ty == h3.STREAM_QPACK_DECODER {
+        if s.conns[idx].uniStreams[uidx].finRecv {
+            closeConnSlot(s, idx, true, h3.ERR_CLOSED_CRITICAL_STREAM, "QPACK decoder stream closed", now)
+            return
+        }
+        let off = s.conns[idx].uniStreams[uidx].rawOff
+        if off < len(s.conns[idx].uniStreams[uidx].raw) {
+            match qpack.checkDecoderStream(&s.conns[idx].uniStreams[uidx].raw[off..]) {
+                Ok(n) {
+                    s.conns[idx].uniStreams[uidx].rawOff += n
+                    trimBuf(mut &s.conns[idx].uniStreams[uidx].raw, mut &s.conns[idx].uniStreams[uidx].rawOff)
+                }
+                Err(e) {
+                    closeConnSlot(s, idx, true, e.code(), &e.toStr(), now)
+                    return
+                }
+            }
+        }
+    }
+}
+
+fn driveReqStream(s: mut &EpState, idx: int, sid: int, sh: &task.Shared[EpState], rbuf: mut &[byte], now: int) {
+    var ridx = -1
+    match s.conns[idx].reqIdx.get(sid) {
+        Some(i) { ridx = i }
+        None {
+            if sid > s.conns[idx].maxPeerBidiSeen { s.conns[idx].maxPeerBidiSeen = sid }
+            ridx = len(s.conns[idx].reqStreams)
+            append(mut &s.conns[idx].reqStreams, newH3Stream(sid))
+            s.conns[idx].reqIdx.put(sid, ridx)
+        }
+    }
+    if s.conns[idx].reqStreams[ridx].failed { return }
+    if s.conns[idx].reqStreams[ridx].finRecv && s.conns[idx].reqStreams[ridx].state == ST_DONE { return }
+
+    var got = false
+    while true {
+        match s.conns[idx].quic.streamRecv(sid, rbuf) {
+            Ok(sr) {
+                if sr.n > 0 {
+                    h2.appendBytesSimd(mut &s.conns[idx].reqStreams[ridx].raw, rbuf, 0, sr.n)
+                    got = true
+                }
+                if sr.fin {
+                    s.conns[idx].reqStreams[ridx].finRecv = true
+                    got = true
+                    break
+                }
+                if sr.n == 0 { break }
+            }
+            Err(e) {
+                match e {
+                    quic.StreamError.Reset(_) {
+                        s.conns[idx].reqStreams[ridx].failed = true
+                        s.conns[idx].reqStreams[ridx].errMsg = "stream reset by peer"
+                        wakeOpt(mut &s.conns[idx].reqStreams[ridx].readWaiter)
+                        wakeOpt(mut &s.conns[idx].reqStreams[ridx].writeWaiter)
+                        if s.conns[idx].reqStreams[ridx].dispatched && !s.conns[idx].reqStreams[ridx].handlerDone {
+                            pushEvent(s, EndpointEvent.CancelStream{connId: s.conns[idx].id, streamId: sid})
+                        }
+                    }
+                    else {}
+                }
+                break
+            }
+        }
+    }
+    if !got { return }
+
+    // Parse HTTP/3 frames on this request stream.
+    while true {
+        let off = s.conns[idx].reqStreams[ridx].rawOff
+        let avail = len(s.conns[idx].reqStreams[ridx].raw) - off
+
+        if s.conns[idx].reqStreams[ridx].skipLeft > 0 {
+            let take = if avail < s.conns[idx].reqStreams[ridx].skipLeft { avail } else { s.conns[idx].reqStreams[ridx].skipLeft }
+            s.conns[idx].reqStreams[ridx].rawOff += take
+            s.conns[idx].reqStreams[ridx].skipLeft -= take
+            if s.conns[idx].reqStreams[ridx].skipLeft > 0 { break }
+            continue
+        }
+
+        if s.conns[idx].reqStreams[ridx].dataLeft > 0 {
+            if avail == 0 { break }
+            let take = if avail < s.conns[idx].reqStreams[ridx].dataLeft { avail } else { s.conns[idx].reqStreams[ridx].dataLeft }
+            h2.appendBytesSimd(mut &s.conns[idx].reqStreams[ridx].body, &s.conns[idx].reqStreams[ridx].raw, off, take)
+            s.conns[idx].reqStreams[ridx].rawOff += take
+            s.conns[idx].reqStreams[ridx].dataLeft -= take
+            s.conns[idx].reqStreams[ridx].bodyReceived += take
+            let cl = s.conns[idx].reqStreams[ridx].contentLength
+            if cl >= 0 && s.conns[idx].reqStreams[ridx].bodyReceived > cl {
+                s.conns[idx].reqStreams[ridx].failed = true
+                s.conns[idx].reqStreams[ridx].errProto = true
+                s.conns[idx].reqStreams[ridx].errMsg = "request body exceeds content-length"
+                s.conns[idx].quic.shutdownRead(sid, h3.ERR_MESSAGE_ERROR)
+                s.conns[idx].quic.shutdownWrite(sid, h3.ERR_MESSAGE_ERROR)
+                wakeOpt(mut &s.conns[idx].reqStreams[ridx].readWaiter)
+                return
+            }
+            wakeOpt(mut &s.conns[idx].reqStreams[ridx].readWaiter)
+            continue
+        }
+
+        if avail == 0 { break }
+        let fh = match h3.parseFrameHeader(&s.conns[idx].reqStreams[ridx].raw, off) {
+            Some(h) { h }
+            None { break }
+        }
+        if h3.isReservedFrameType(fh.ty) || fh.ty == h3.FRAME_SETTINGS || fh.ty == h3.FRAME_GOAWAY || fh.ty == h3.FRAME_CANCEL_PUSH || fh.ty == h3.FRAME_MAX_PUSH_ID || fh.ty == h3.FRAME_PUSH_PROMISE {
+            closeConnSlot(s, idx, true, h3.ERR_FRAME_UNEXPECTED, "unexpected frame on request stream", now)
+            return
+        }
+        if fh.ty == h3.FRAME_DATA {
+            if s.conns[idx].reqStreams[ridx].state != ST_BODY {
+                closeConnSlot(s, idx, true, h3.ERR_FRAME_UNEXPECTED, "DATA frame before HEADERS", now)
+                return
+            }
+            s.conns[idx].reqStreams[ridx].rawOff = off + fh.hdrLen
+            s.conns[idx].reqStreams[ridx].dataLeft = fh.length
+            continue
+        }
+        if fh.ty == h3.FRAME_HEADERS {
+            let maxHdr = if s.lim.maxHeadBytes > 0 { s.lim.maxHeadBytes * 2 } else { MAX_HEADER_FRAME }
+            if fh.length > maxHdr {
+                s.conns[idx].reqStreams[ridx].failed = true
+                s.conns[idx].reqStreams[ridx].errProto = true
+                s.conns[idx].reqStreams[ridx].errMsg = "HEADERS frame exceeds limit"
+                s.conns[idx].quic.shutdownRead(sid, h3.ERR_EXCESSIVE_LOAD)
+                s.conns[idx].quic.shutdownWrite(sid, h3.ERR_EXCESSIVE_LOAD)
+                return
+            }
+            if avail < fh.hdrLen + fh.length { break }
+            let pStart = off + fh.hdrLen
+            let pEnd = pStart + fh.length
+            s.conns[idx].reqStreams[ridx].rawOff = pEnd
+            let fRes = qpack.decode(&s.conns[idx].reqStreams[ridx].raw[pStart..pEnd], s.lim.maxHeadBytes, s.lim.maxHeaders)
+            if fRes.isErr() {
+                let e = fRes.unwrapErr()
+                closeConnSlot(s, idx, true, e.code(), &e.toStr(), now)
+                return
+            }
+            let fields = fRes.unwrap()
+            if s.conns[idx].reqStreams[ridx].state == ST_HEAD {
+                let vrRes = h3.validateRequestHeaders(&fields)
+                if vrRes.isErr() {
+                    let e = vrRes.unwrapErr()
+                    s.conns[idx].reqStreams[ridx].failed = true
+                    s.conns[idx].reqStreams[ridx].errProto = true
+                    s.conns[idx].reqStreams[ridx].errMsg = e.msg.clone()
+                    s.conns[idx].quic.shutdownRead(sid, e.code)
+                    s.conns[idx].quic.shutdownWrite(sid, e.code)
+                    return
+                }
+                let h3.ValidRequest{method: method, scheme: scheme, authority: authority, path: path,
+                                    headers: vrHdrs, contentLength: vrCl} = vrRes.unwrap()
+                var expectCont = false
+                var badExpect = false
+                for f in &vrHdrs {
+                    if f.name == "expect" {
+                        if f.value == "100-continue" { expectCont = true } else { badExpect = true }
+                    }
+                }
+                s.conns[idx].reqStreams[ridx].contentLength = vrCl
+                s.conns[idx].reqStreams[ridx].state = ST_BODY
+                s.conns[idx].reqStreams[ridx].dispatched = true
+                let endStreamNow = s.conns[idx].reqStreams[ridx].finRecv && s.conns[idx].reqStreams[ridx].rawOff == len(s.conns[idx].reqStreams[ridx].raw)
+                let req = StreamReq{
+                    id: sid,
+                    method: method,
+                    scheme: scheme,
+                    authority: authority,
+                    path: path,
+                    headers: vrHdrs,
+                    contentLength: vrCl,
+                    expectContinue: expectCont,
+                    badExpect: badExpect,
+                    endStream: endStreamNow,
+                }
+                pushEvent(s, EndpointEvent.NewStream{
+                    connId: s.conns[idx].id,
+                    peer: s.conns[idx].peerStr.clone(),
+                    req: req,
+                })
+                continue
+            } else if s.conns[idx].reqStreams[ridx].state == ST_BODY {
+                // Trailers
+                if !h2.validateTrailers(&fields) {
+                    s.conns[idx].reqStreams[ridx].failed = true
+                    s.conns[idx].reqStreams[ridx].errProto = true
+                    s.conns[idx].reqStreams[ridx].errMsg = "invalid trailers"
+                    s.conns[idx].quic.shutdownRead(sid, h3.ERR_MESSAGE_ERROR)
+                    s.conns[idx].quic.shutdownWrite(sid, h3.ERR_MESSAGE_ERROR)
+                    wakeOpt(mut &s.conns[idx].reqStreams[ridx].readWaiter)
+                    return
+                }
+                s.conns[idx].reqStreams[ridx].trailers = fields
+                s.conns[idx].reqStreams[ridx].state = ST_DONE
+                continue
+            } else {
+                closeConnSlot(s, idx, true, h3.ERR_FRAME_UNEXPECTED, "unexpected HEADERS after trailers", now)
+                return
+            }
+        }
+        // Unknown / GREASE frame on request stream: skip payload.
+        s.conns[idx].reqStreams[ridx].rawOff = off + fh.hdrLen
+        s.conns[idx].reqStreams[ridx].skipLeft = fh.length
+    }
+
+    trimBuf(mut &s.conns[idx].reqStreams[ridx].raw, mut &s.conns[idx].reqStreams[ridx].rawOff)
+
+    if s.conns[idx].reqStreams[ridx].finRecv {
+        let cl = s.conns[idx].reqStreams[ridx].contentLength
+        if s.conns[idx].reqStreams[ridx].dataLeft > 0 || s.conns[idx].reqStreams[ridx].skipLeft > 0 ||
+           s.conns[idx].reqStreams[ridx].rawOff < len(s.conns[idx].reqStreams[ridx].raw) {
+            closeConnSlot(s, idx, true, h3.ERR_FRAME_ERROR, "truncated frame at stream end", now)
+            return
+        }
+        if cl >= 0 && s.conns[idx].reqStreams[ridx].bodyReceived != cl {
+            s.conns[idx].reqStreams[ridx].failed = true
+            s.conns[idx].reqStreams[ridx].errProto = true
+            s.conns[idx].reqStreams[ridx].errMsg = "request body shorter than content-length"
+        }
+        s.conns[idx].reqStreams[ridx].state = ST_DONE
+        wakeOpt(mut &s.conns[idx].reqStreams[ridx].readWaiter)
+    }
+}
+
+// ---------------------------------------------------------------- Endpoint driver task
+
+pub type IoJob = record {
+    ep: Endpoint
+    sock: udp.Socket
+}
+
+pub fn (e: &Endpoint) ioJob(sock: udp.Socket): IoJob {
+    return IoJob{ep: e.share(), sock: sock}
+}
+
+pub fn ioTask(j: IoJob): int {
+    let IoJob{ep: ep, sock: sock} = move(j)
+    var buf = array(MAX_DGRAM_BUF, byte(0))
+
+    while true {
+        var waitMs = 25
+        var done = false
+        let now0 = time.monotonicNs()
+        ep.sh.with(fn(s: mut &EpState) {
+            if s.stopped { done = true; return }
+            for i in 0..len(s.conns) {
+                if !s.conns[i].alive { continue }
+                let t = s.conns[i].quic.timeoutAt()
+                if t >= 0 {
+                    let rem = (t - now0) / 1000000
+                    if rem <= 0 { waitMs = 1 } else if rem < waitMs { waitMs = rem }
+                }
+            }
+        })
+        if done || task.cancelled() { break }
+
+        match sock.recvFromFor(mut &buf, waitMs) {
+            Ok(d) {
+                if !d.truncated && d.n > 0 {
+                    handleDatagram(&ep, &buf[0..d.n], d.from)
+                }
+                // Drain any additional queued datagrams without blocking.
+                var burst = 0
+                while burst < 64 {
+                    burst += 1
+                    match sock.tryRecv(mut &buf) {
+                        Ok(opt) {
+                            match opt {
+                                Some(d2) {
+                                    if !d2.truncated && d2.n > 0 {
+                                        handleDatagram(&ep, &buf[0..d2.n], d2.from)
+                                    }
+                                }
+                                None { break }
+                            }
+                        }
+                        Err(_) { break }
+                    }
+                }
+            }
+            Err(e) {
+                if e.isCancelled() { break }
+            }
+        }
+
+        // Process connection timers and flush pending sends.
+        let now = time.monotonicNs()
+        ep.sh.with(fn(s: mut &EpState) {
+            for i in 0..len(s.conns) {
+                if !s.conns[i].alive { continue }
+                s.conns[i].quic.onTimeout(now)
+                if s.conns[i].quic.isClosed() {
+                    retireDeadConn(s, i)
+                    continue
+                }
+                if s.conns[i].quic.hasPendingSend() {
+                    flushConnSlot(s, i, now)
+                }
+            }
+        })
+    }
+
+    ep.sh.with(fn(s: mut &EpState) {
+        s.stopped = true
+        for i in 0..len(s.conns) {
+            if s.conns[i].alive { retireDeadConn(s, i) }
+        }
+        pushEvent(s, EndpointEvent.Closed)
+    })
+    return 0
+}
+
+fn handleDatagram(ep: &Endpoint, dgram: &[byte], from: udp.Addr) {
+    let hdr = match quic.parseHeader(dgram, 8) {
+        Ok(h) { h }
+        Err(_) { return }
+    }
+    let now = time.monotonicNs()
+    let cidKey = strFromBytes(&hdr.dcid)
+    let epSh = ep.sh.share()
+
+    ep.sh.with(fn(s: mut &EpState) {
+        match s.byCid.get(&cidKey) {
+            Some(idx) {
+                if s.conns[idx].alive {
+                    let _r = s.conns[idx].quic.recv(dgram, now)
+                    driveConn(s, idx, &epSh, now)
+                }
+                return
+            }
+            None {}
+        }
+
+        // Unknown DCID: must be a supported Initial packet (else Version Negotiation or ignore).
+        if s.stopping || s.stopped { return }
+        if !quic.isSupported(hdr.version) {
+            if len(dgram) >= 1200 {
+                let vn = quic.versionNegotiation(&hdr)
+                let _st = s.sender.trySend(&vn, &from)
+            }
+            return
+        }
+        match hdr.ty {
+            quic_wire.PacketType.Initial {}
+            else { return }
+        }
+        if len(dgram) < 1200 { return }
+        if s.lim.maxConns > 0 && s.activeConns >= s.lim.maxConns { return }
+
+        let randRes = crypto.randomBytes(8)
+        if randRes.isErr() { return }
+        let lcid = strToBytes(&randRes.unwrap())
+        let lcidKey = strFromBytes(&lcid)
+        let connRes = quic.accept(&s.cfg, &hdr, lcid, now)
+        if connRes.isErr() { return }
+        var conn = connRes.unwrap()
+        let _r = conn.recv(dgram, now)
+
+        let cid = s.nextConnId
+        s.nextConnId += 1
+        let idx = len(s.conns)
+        append(mut &s.conns, ConnSlot{
+            id: cid,
+            cidKey: lcidKey.clone(),
+            quic: conn,
+            peer: from,
+            peerStr: from.toStr(),
+            alive: true,
+            controlSent: false,
+            peerControlId: -1,
+            peerQpackEncId: -1,
+            peerQpackDecId: -1,
+            peerSettings: h3.defaultSettings(),
+            uniStreams: [],
+            uniIdx: newMap[int, int](),
+            reqStreams: [],
+            reqIdx: newMap[int, int](),
+            goawaySent: false,
+            maxPeerBidiSeen: -4,
+        })
+        s.byCid.put(lcidKey, idx)
+        s.byId.put(cid, idx)
+        s.activeConns += 1
+        driveConn(s, idx, &epSh, now)
+    })
+}
+
+// ---------------------------------------------------------------- Endpoint control API
+
+pub fn (e: &Endpoint) nextEvent(waitMs: int, at: Where): Option[EndpointEvent] {
+    while true {
+        var got: Option[EndpointEvent] = None
+        var fut: Option[task.Future[int]] = None
+        var stopped = false
+        e.sh.with(fn(s: mut &EpState) {
+            if s.evHead < len(s.evQ) {
+                got = Some(replace(mut &s.evQ[s.evHead], EndpointEvent.Closed))
+                s.evHead += 1
+                if s.evHead >= len(s.evQ) {
+                    s.evQ = []
+                    s.evHead = 0
+                }
+            } else if s.stopped {
+                stopped = true
+            } else {
+                let task.Handoff{promise: p, future: f} = task.promise[int]()
+                s.evWaiter = Some(p)
+                fut = Some(f)
+            }
+        })
+        if got.isSome() { return got }
+        if stopped { return Some(EndpointEvent.Closed) }
+        match fut {
+            Some(f) {
+                let r = if waitMs > 0 { f.waitFor(waitMs, at) } else { f.wait(at) }
+                if r.isErr() { return None }
+            }
+            None { return None }
+        }
+    }
+    return None
+}
+
+pub fn (e: &Endpoint) beginDrain() {
+    let now = time.monotonicNs()
+    e.sh.with(fn(s: mut &EpState) {
+        s.stopping = true
+        for i in 0..len(s.conns) {
+            if !s.conns[i].alive || s.conns[i].goawaySent || !s.conns[i].controlSent { continue }
+            var gbuf: []byte = withCapacity(16)
+            h3.putGoaway(mut &gbuf, s.conns[i].maxPeerBidiSeen + 4)
+            // Control stream is always the first server uni stream (id 3).
+            let _sent = s.conns[i].quic.streamSend(3, &gbuf, false)
+            s.conns[i].goawaySent = true
+            flushConnSlot(s, i, now)
+        }
+    })
+}
+
+pub fn (e: &Endpoint) stop() {
+    let now = time.monotonicNs()
+    e.sh.with(fn(s: mut &EpState) {
+        s.stopping = true
+        s.stopped = true
+        for i in 0..len(s.conns) {
+            if s.conns[i].alive {
+                closeConnSlot(s, i, true, h3.ERR_NO_ERROR, "server shutdown", now)
+                flushConnSlot(s, i, now)
+                retireDeadConn(s, i)
+            }
+        }
+        pushEvent(s, EndpointEvent.Closed)
+    })
+}
+
+// ---------------------------------------------------------------- Stream API (matches h2server.Stream)
+
+pub fn (st: &Stream) handlerFinished() {
+    let cid = st.connId
+    let sid = st.streamId
+    st.sh.with(fn(s: mut &EpState) {
+        match s.byId.get(cid) {
+            Some(idx) {
+                if !s.conns[idx].alive { return }
+                match s.conns[idx].reqIdx.get(sid) {
+                    Some(ridx) {
+                        s.conns[idx].reqStreams[ridx].handlerDone = true
+                        pushEvent(s, EndpointEvent.StreamDone{connId: cid, streamId: sid})
+                    }
+                    None {}
+                }
+            }
+            None {}
+        }
+    })
+}
+
+pub fn (st: &Stream) send100(): Result[Unit, StreamError] {
+    let fs: []hpack.Field = [hpack.Field{name: ":status", value: "100"}]
+    return st.sendHeaders(&fs, false)
+}
+
+pub fn (st: &Stream) read(buf: mut &[byte], at: Where): Result[int, StreamError] {
+    let cid = st.connId
+    let sid = st.streamId
+    while true {
+        var got = -1
+        var errOpt: Option[StreamError] = None
+        var fut: Option[task.Future[int]] = None
+        st.sh.with(fn(s: mut &EpState) {
+            match s.byId.get(cid) {
+                None { errOpt = Some(StreamError{timeout: false, proto: false, msg: "connection closed"}) }
+                Some(idx) {
+                    if !s.conns[idx].alive {
+                        errOpt = Some(StreamError{timeout: false, proto: false, msg: "connection closed"})
+                        return
+                    }
+                    match s.conns[idx].reqIdx.get(sid) {
+                        None { errOpt = Some(StreamError{timeout: false, proto: false, msg: "stream not found"}) }
+                        Some(ridx) {
+                            let avail = len(s.conns[idx].reqStreams[ridx].body) - s.conns[idx].reqStreams[ridx].bodyOff
+                            if avail > 0 {
+                                let take = if avail < len(buf) { avail } else { len(buf) }
+                                h2.copyBytesSimd(buf, 0, &s.conns[idx].reqStreams[ridx].body, s.conns[idx].reqStreams[ridx].bodyOff, take)
+                                s.conns[idx].reqStreams[ridx].bodyOff += take
+                                trimBuf(mut &s.conns[idx].reqStreams[ridx].body, mut &s.conns[idx].reqStreams[ridx].bodyOff)
+                                got = take
+                            } else if s.conns[idx].reqStreams[ridx].failed {
+                                errOpt = Some(StreamError{
+                                    timeout: false,
+                                    proto: s.conns[idx].reqStreams[ridx].errProto,
+                                    msg: s.conns[idx].reqStreams[ridx].errMsg.clone(),
+                                })
+                            } else if s.conns[idx].reqStreams[ridx].finRecv && s.conns[idx].reqStreams[ridx].state == ST_DONE {
+                                got = 0
+                            } else {
+                                let task.Handoff{promise: p, future: f} = task.promise[int]()
+                                s.conns[idx].reqStreams[ridx].readWaiter = Some(p)
+                                fut = Some(f)
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        if got >= 0 { return Ok(got) }
+        match errOpt {
+            Some(e) { return Err(e) }
+            None {}
+        }
+        match fut {
+            Some(f) {
+                match f.wait(at) {
+                    Ok(_) {}
+                    Err(c) {
+                        let isTo = match c { task.Cancelled.Timeout { true } else { false } }
+                        return Err(StreamError{timeout: isTo, proto: false, msg: c.toStr()})
+                    }
+                }
+            }
+            None { return Err(StreamError{timeout: false, proto: false, msg: "stream closed"}) }
+        }
+    }
+    return Ok(0)
+}
+
+pub fn (st: &Stream) trailers(): []hpack.Field {
+    let cid = st.connId
+    let sid = st.streamId
+    var out: []hpack.Field = []
+    st.sh.with(fn(s: mut &EpState) {
+        match s.byId.get(cid) {
+            Some(idx) {
+                if !s.conns[idx].alive { return }
+                match s.conns[idx].reqIdx.get(sid) {
+                    Some(ridx) {
+                        for f in &s.conns[idx].reqStreams[ridx].trailers {
+                            append(mut &out, hpack.Field{name: f.name.clone(), value: f.value.clone()})
+                        }
+                    }
+                    None {}
+                }
+            }
+            None {}
+        }
+    })
+    return out
+}
+
+fn (st: &Stream) writeRaw(bytes: &[byte], endStream: bool, stallMs: int, at: Where): Result[Unit, StreamError] {
+    let cid = st.connId
+    let sid = st.streamId
+    var off = 0
+    while off < len(bytes) || (off == len(bytes) && endStream) {
+        var errOpt: Option[StreamError] = None
+        var fut: Option[task.Future[int]] = None
+        var doneNow = false
+        let now = time.monotonicNs()
+        st.sh.with(fn(s: mut &EpState) {
+            match s.byId.get(cid) {
+                None { errOpt = Some(StreamError{timeout: false, proto: false, msg: "connection closed"}) }
+                Some(idx) {
+                    if !s.conns[idx].alive || s.conns[idx].quic.isClosed() || s.conns[idx].quic.isDraining() {
+                        errOpt = Some(StreamError{timeout: false, proto: false, msg: "connection closed"})
+                        return
+                    }
+                    let fin = endStream
+                    match s.conns[idx].quic.streamSend(sid, &bytes[off..], fin) {
+                        Ok(n) {
+                            off += n
+                            flushConnSlot(s, idx, now)
+                            if off >= len(bytes) {
+                                doneNow = true
+                            } else {
+                                match s.conns[idx].reqIdx.get(sid) {
+                                    Some(ridx) {
+                                        let task.Handoff{promise: p, future: f} = task.promise[int]()
+                                        s.conns[idx].reqStreams[ridx].writeWaiter = Some(p)
+                                        fut = Some(f)
+                                    }
+                                    None {
+                                        errOpt = Some(StreamError{timeout: false, proto: false, msg: "stream gone"})
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) {
+                            errOpt = Some(StreamError{timeout: false, proto: false, msg: e.toStr()})
+                        }
+                    }
+                }
+            }
+        })
+        if doneNow { return Ok(Unit{}) }
+        match errOpt {
+            Some(e) { return Err(e) }
+            None {}
+        }
+        match fut {
+            Some(f) {
+                let r = if stallMs > 0 { f.waitFor(stallMs, at) } else { f.wait(at) }
+                match r {
+                    Ok(_) {}
+                    Err(c) {
+                        let isTo = match c { task.Cancelled.Timeout { true } else { false } }
+                        return Err(StreamError{timeout: isTo, proto: false, msg: c.toStr()})
+                    }
+                }
+            }
+            None { return Ok(Unit{}) }
+        }
+    }
+    return Ok(Unit{})
+}
+
+pub fn (st: &Stream) sendHeaders(fields: &[]hpack.Field, endStream: bool): Result[Unit, StreamError] {
+    var wire: []byte = withCapacity(len(fields) * 24 + 16)
+    h3.putHeaders(mut &wire, fields)
+    return st.writeRaw(&wire, endStream, 0)
+}
+
+pub fn (st: &Stream) sendHeadersAndStr(fields: &[]hpack.Field, body: &str, endStream: bool, stallMs: int, at: Where): Result[Unit, StreamError] {
+    var wire: []byte = withCapacity(len(fields) * 24 + len(body) + 32)
+    h3.putHeaders(mut &wire, fields)
+    if len(body) > 0 {
+        h3.putDataStr(mut &wire, body)
+    }
+    return st.writeRaw(&wire, endStream, stallMs, at)
+}
+
+pub fn (st: &Stream) writeData(data: &[byte], endStream: bool, stallMs: int, at: Where): Result[Unit, StreamError] {
+    if len(data) == 0 {
+        if !endStream { return Ok(Unit{}) }
+        let empty: []byte = []
+        return st.writeRaw(&empty, true, stallMs, at)
+    }
+    var wire: []byte = withCapacity(len(data) + 16)
+    h3.putData(mut &wire, data)
+    return st.writeRaw(&wire, endStream, stallMs, at)
+}
+
+pub fn (st: &Stream) reset(code: int) {
+    let cid = st.connId
+    let sid = st.streamId
+    let now = time.monotonicNs()
+    st.sh.with(fn(s: mut &EpState) {
+        match s.byId.get(cid) {
+            Some(idx) {
+                if !s.conns[idx].alive { return }
+                s.conns[idx].quic.shutdownWrite(sid, code)
+                s.conns[idx].quic.shutdownRead(sid, code)
+                flushConnSlot(s, idx, now)
+            }
+            None {}
+        }
+    })
+}

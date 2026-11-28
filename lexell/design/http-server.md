@@ -53,9 +53,7 @@ other number comes from the source cited next to it.
    trusted proxy in front. The `Upgrade: h2c` path is **not supported**:
    RFC 9113 section 3.1 deprecated it, and it is a known smuggling vector
    (h2csmuggler).
-7. **HTTP/3: not planned.** It needs QUIC (UDP, loss recovery, congestion
-   control, the QUIC TLS API that OpenSSL 3.0 lacks). Terminate it in a
-   proxy (nginx, h2o, Caddy, a CDN) if it is ever needed.
+7. **HTTP/3: see [http3.md](http3.md).** Originally out of scope because OpenSSL 3.0 lacked a QUIC TLS API; OpenSSL 3.5+ added `SSL_set_quic_tls_cbs`, and HTTP/3 + QUIC are now built in Lexell on top of it.
 8. **Phases** (section 7): S1 the HTTP/1.1 server (about 2,600 lines), S2
    TLS and ALPN (about 500), S3 HTTP/2 (about 4,000), S4 extras (SSE helpers,
    static files, compression, WebSockets, cross-worker counters). Each phase
@@ -734,15 +732,8 @@ terminates TLS and HTTP/2 and speaks HTTP/1.1 to Lexell.
   that know in advance. It is meant for a trusted proxy or load balancer in
   front, and for h2spec in tests (S3 can be gated before TLS exists).
 - **`Upgrade: h2c`: not supported** (section 3.5).
-- **HTTP/3 (RFC 9114, QUIC RFC 9000, QPACK RFC 9204): not planned.**
-  - It is a UDP transport with its own loss recovery and congestion
-    control. ngtcp2 and quiche are tens of thousands of lines.
-  - OpenSSL 3.0.13 has no QUIC TLS API (the server side arrived in OpenSSL
-    3.5).
-  - With one thread per worker it would also need UDP load spreading
-    (`SO_REUSEPORT` with connection-id steering).
-
-  Advertise it from a proxy with `Alt-Svc` if ever needed.
+- **HTTP/3 (RFC 9114, QUIC RFC 9000, QPACK RFC 9204): see [http3.md](http3.md).**
+  Originally deferred because OpenSSL 3.0.13 lacked a QUIC TLS API; now implemented in Lexell using OpenSSL 3.5+'s `SSL_set_quic_tls_cbs` for the TLS 1.3 handshake.
 
 ## 5. Conformance and hardening tests
 

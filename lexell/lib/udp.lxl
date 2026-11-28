@@ -1,0 +1,497 @@
+// udp: UDP over IPv4 and IPv6 for tasks (design/http3.md, section 2).
+//
+// Sockets are non-blocking. A call that would block parks the task until
+// the socket is ready, and the other tasks run meanwhile; a plain program is
+// its main task, so the same calls work there. The sockets are made with the
+// C library's calls and waited for with the runtime's descriptor wait
+// (lxllib_fd_wait, as proc waits for a pidfd), so the module needs no
+// compiler or runtime support of its own.
+//
+//     let s = udp.bind("127.0.0.1:0").expect("bind")      // port 0: any free port
+//     println(s.localAddr().toStr())                       // "127.0.0.1:43127"
+//     var buf = array(1500, byte(0))
+//     let d = try s.recvFrom(mut &buf)                     // parks until a datagram arrives
+//     try s.sendTo(buf[0..d.n], &d.from)                   // the reply goes back to the sender
+//
+// Addresses are text as in net: "127.0.0.1:4433", "[::1]:4433", ":4433",
+// "localhost:4433". bind takes one (an empty host is every IPv4 interface);
+// parseAddr turns one into an Addr (an empty host is 127.0.0.1). An Addr
+// holds the socket address itself, so sending to it parses nothing; it is
+// a copy value with ==, a hash (a Map key) and toStr. A socket bound to an
+// IPv6 address is dual-stack: it also takes IPv4 datagrams, whose senders
+// are given as IPv4 Addrs ("127.0.0.1:5000", not "[::ffff:127.0.0.1]:5000"),
+// and it sends to IPv4 Addrs.
+//
+// Errors are io.IoError values: the errno, the operation ("bind", "recv",
+// "send", "setsockopt") and an address (the socket's for bind and recv, the
+// destination's for send). A call that can park takes the caller's location
+// as a last std.Where parameter, which a call leaves out (SPEC 15): when the
+// task is cancelled, or past the deadline of a task.within, it does nothing
+// and returns ECANCELED or ETIMEDOUT (isCancelled(), isTimeout()), and so does
+// a call parked when that happens. tryRecv and trySend never park and skip
+// those checks (they may run inside Shared.with).
+//
+// A Socket is owned, and dropping it closes its descriptor. sender() gives
+// another owned handle that only sends, for a second task; the descriptor is
+// closed when the socket and all its senders are gone.
+//
+// SO_REUSEADDR is not set: on Linux it lets a second UDP socket bind the
+// same address and port and take its datagrams, so a bind to a port in use
+// fails with EADDRINUSE instead.
+
+import "io"
+import "ffi"
+import "net"
+import "task"
+
+extern "c" fn cSocket(domain: i32, ty: i32, proto: i32): i32 as "socket"
+extern "c" fn cBind(fd: i32, sa: ptr, n: i32): i32 as "bind"
+extern "c" fn cSetsockopt(fd: i32, level: i32, name: i32, v: mut &int, n: i32): i32 as "setsockopt"
+extern "c" fn cGetsockopt(fd: i32, level: i32, name: i32, v: mut &int, n: mut &int): i32 as "getsockopt"
+extern "c" fn cGetsockname(fd: i32, sa: ptr, n: mut &int): i32 as "getsockname"
+extern "c" fn cRecvfrom(fd: i32, b: mut &[byte], n: int, flags: i32, sa: ptr, salen: mut &int): int as "recvfrom"
+extern "c" fn cSendto(fd: i32, b: &[byte], n: int, flags: i32, sa: ptr, salen: i32): int as "sendto"
+extern "c" fn rtErrno(): int as "lxl_errno"
+extern "c" fn rtClose(fd: int) as "lxllib_net_close"
+extern "c" fn rtFdWait(fd: int, dir: int, ms: int, cancellable: bool, w: ptr): int as "lxllib_fd_wait"
+extern "c" fn rtCheck(w: ptr): int as "lxllib_task_check"
+extern "c" fn rtSleep(ms: int, w: ptr): int as "lxllib_task_sleep"
+extern "c" fn rtNowNs(which: int): int as "lxl_clock_ns"
+
+const AF_INET = 2
+const AF_INET6 = 10
+const SOCK_DGRAM = 2
+const SOCK_NONBLOCK = 2048
+const SOCK_CLOEXEC = 524288
+const SOL_SOCKET = 1
+const SO_SNDBUF = 7
+const SO_RCVBUF = 8
+const IPPROTO_IPV6 = 41
+const IPV6_V6ONLY = 26
+const MSG_TRUNC = 32
+const MSG_NOSIGNAL = 16384
+const EINTR = 4
+const EAGAIN = 11
+const EINVAL = 22
+const ENOBUFS = 105
+const NO_DEADLINE = 9223372036854775807
+const SA_SIZE = 32          // the scratch for a sockaddr_in6 (28 bytes)
+
+// ---- addresses
+
+// A socket address: IPv4 or IPv6, with its port. It holds the C sockaddr
+// itself (sockaddr_in or sockaddr_in6, as 32-bit words in memory order; the
+// IPv6 flow label is always 0), so a send copies it into place without
+// parsing. A copy value: == compares, hash makes it a Map key.
+pub type Addr = value record {
+    w0: i32       // the family (low 16 bits) and the port (big-endian)
+    w1: i32       // IPv4: the address; IPv6: the flow label (0)
+    w2: i32       // IPv6: the address, in w2 to w5
+    w3: i32
+    w4: i32
+    w5: i32
+    w6: i32       // IPv6: the scope id
+}
+
+// No address (family 0): what localAddr gives when the system cannot tell.
+fn noAddr(): Addr { return Addr{w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0} }
+
+// The 32-bit word at sa[4i..4i+4], little-endian, as an i32 (wrapping).
+fn word(sa: &[]byte, i: int): i32 {
+    var v = int(sa[4 * i]) | (int(sa[4 * i + 1]) << 8) | (int(sa[4 * i + 2]) << 16) | (int(sa[4 * i + 3]) << 24)
+    if v >= 2147483648 { v = v - 4294967296 }
+    return i32(v)
+}
+
+// An IPv4-mapped IPv6 address (::ffff:a.b.c.d) as the IPv4 address.
+fn norm(a: Addr): Addr {
+    if (int(a.w0) & 0xffff) == AF_INET6 && a.w2 == 0 && a.w3 == 0 && a.w4 == -65536 {
+        return Addr{w0: (a.w0 & -65536) | 2, w1: a.w5, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0}
+    }
+    return a
+}
+
+// An Addr from net.packAddr's 19 bytes (family, port, 16 address bytes).
+fn fromPacked(b: &[]byte): Addr {
+    var sa = array(28, byte(0))
+    sa[2] = b[1]
+    sa[3] = b[2]
+    if b[0] == byte(4) {
+        sa[0] = byte(AF_INET)
+        for i in 0..4 { sa[4 + i] = b[3 + i] }
+        return Addr{w0: word(&sa, 0), w1: word(&sa, 1), w2: 0, w3: 0, w4: 0, w5: 0, w6: 0}
+    }
+    sa[0] = byte(AF_INET6)
+    for i in 0..16 { sa[8 + i] = b[3 + i] }
+    return Addr{w0: word(&sa, 0), w1: 0, w2: word(&sa, 2), w3: word(&sa, 3), w4: word(&sa, 4),
+                w5: word(&sa, 5), w6: 0}
+}
+
+// The address in text, as a destination: "127.0.0.1:4433", "[::1]:4433",
+// ":4433" or "localhost:4433" (both 127.0.0.1). An IPv4-mapped IPv6 address
+// ("[::ffff:10.0.0.1]:53") is taken as the IPv4 address. None when the text
+// is not an address net would accept.
+pub fn parseAddr(text: &str): Option[Addr] {
+    match net.packAddr(text, false) {
+        Some(b) { return Some(norm(fromPacked(&b))) }
+        None { return None }
+    }
+}
+
+// The sockaddr C wrote at p (a sockaddr_in or sockaddr_in6), with an
+// IPv4-mapped address as IPv4.
+fn loadAddr(p: ptr): Addr {
+    let w0 = ffi.peekI32(p, 0)
+    let fam = int(w0) & 0xffff
+    if fam == AF_INET {
+        return Addr{w0: w0, w1: ffi.peekI32(p, 1), w2: 0, w3: 0, w4: 0, w5: 0, w6: 0}
+    }
+    if fam != AF_INET6 { return noAddr() }
+    return norm(Addr{w0: w0, w1: 0, w2: ffi.peekI32(p, 2), w3: ffi.peekI32(p, 3), w4: ffi.peekI32(p, 4),
+                     w5: ffi.peekI32(p, 5), w6: ffi.peekI32(p, 6)})
+}
+
+// The family: 4 or 6 (0 for no address).
+pub fn (a: &Addr) family(): int {
+    let f = int(a.w0) & 0xffff
+    return if f == AF_INET { 4 } else if f == AF_INET6 { 6 } else { 0 }
+}
+
+// The port.
+pub fn (a: &Addr) port(): int {
+    let w = int(a.w0)
+    return ((w >> 16) & 0xff) * 256 + ((w >> 24) & 0xff)
+}
+
+fn (a: &Addr) wordAt(i: int): i32 {
+    if i == 0 { return a.w0 }
+    if i == 1 { return a.w1 }
+    if i == 2 { return a.w2 }
+    if i == 3 { return a.w3 }
+    if i == 4 { return a.w4 }
+    if i == 5 { return a.w5 }
+    return a.w6
+}
+
+// Byte i of the sockaddr.
+fn (a: &Addr) byteAt(i: int): byte {
+    return byte((int(a.wordAt(i / 4)) >> (8 * (i % 4))) & 0xff)
+}
+
+// "127.0.0.1:4433", "[::1]:4433" (RFC 5952, as net's localAddr); "" for no
+// address. An IPv6 scope id is not shown.
+pub fn (a: &Addr) toStr(): str {
+    let fam = a.family()
+    if fam == 0 { return "" }
+    var b = array(19, byte(0))
+    b[0] = byte(fam)
+    b[1] = a.byteAt(2)
+    b[2] = a.byteAt(3)
+    if fam == 4 {
+        for i in 0..4 { b[3 + i] = a.byteAt(4 + i) }
+    } else {
+        for i in 0..16 { b[3 + i] = a.byteAt(8 + i) }
+    }
+    return net.packedText(&b)
+}
+
+// The sockaddr's bytes as a str (16 for IPv4, 28 for IPv6; "" for no
+// address): a compact key for a table of peers kept as strings.
+pub fn (a: &Addr) key(): str {
+    let fam = a.family()
+    let n = if fam == 4 { 16 } else if fam == 6 { 28 } else { 0 }
+    var s = ""
+    for i in 0..n { s.addByte(a.byteAt(i)) }
+    return s
+}
+
+// Writes the sockaddr for a socket of family fam (4 or 6) at p and gives
+// its length: an IPv4 address to an IPv6 socket as IPv4-mapped.
+fn (a: &Addr) store(p: ptr, fam: int): int {
+    if a.family() == 4 {
+        if fam == 6 {
+            ffi.pokeI32(p, 0, (a.w0 & -65536) | 10)
+            ffi.pokeI32(p, 1, 0)
+            ffi.pokeI32(p, 2, 0)
+            ffi.pokeI32(p, 3, 0)
+            ffi.pokeI32(p, 4, -65536)
+            ffi.pokeI32(p, 5, a.w1)
+            ffi.pokeI32(p, 6, 0)
+            return 28
+        }
+        ffi.pokeI32(p, 0, a.w0)
+        ffi.pokeI32(p, 1, a.w1)
+        ffi.pokeI32(p, 2, 0)
+        ffi.pokeI32(p, 3, 0)
+        return 16
+    }
+    ffi.pokeI32(p, 0, a.w0)
+    ffi.pokeI32(p, 1, a.w1)
+    ffi.pokeI32(p, 2, a.w2)
+    ffi.pokeI32(p, 3, a.w3)
+    ffi.pokeI32(p, 4, a.w4)
+    ffi.pokeI32(p, 5, a.w5)
+    ffi.pokeI32(p, 6, a.w6)
+    return 28
+}
+
+// ---- sockets
+
+// The descriptor, shared by a socket and its senders: closed when the last
+// handle goes.
+type Fd = record { fd: int }
+
+fn (f: mut &Fd) drop() {
+    if f.fd >= 0 { rtClose(f.fd) }
+}
+
+// A bound UDP socket.
+pub type Socket = record {
+    fd: int
+    fam: int                  // 4 or 6
+    name: str                 // the address given to bind, for errors
+    rsa: ffi.Mem              // the sender's sockaddr, written by recvfrom
+    ssa: ffi.Mem              // the destination's sockaddr, for sendto
+    keep: task.Shared[Fd]
+}
+
+// A handle that sends from a socket's descriptor (Socket.sender).
+pub type Sender = record {
+    fd: int
+    fam: int
+    ssa: ffi.Mem
+    keep: task.Shared[Fd]
+}
+
+// A received datagram: n bytes at the front of the buffer, from an
+// address. size is the datagram's length: when it did not fit in the buffer,
+// truncated is true, size > n, and the rest of it is lost.
+pub type Datagram = value record {
+    pub n: int
+    pub size: int
+    pub from: Addr
+    pub truncated: bool
+}
+
+// The error of a call that stopped before or while parking: 1 cancelled,
+// 3 past the deadline (or the time limit); -errno when the event loop could
+// not wait for the socket.
+fn stopped(r: int, op: &str, addr: &str): io.IoError {
+    if r < 0 { return io.ioError(-r, op, addr) }
+    return io.ioError(if r == 1 { io.ECANCELED } else { io.ETIMEDOUT }, op, addr)
+}
+
+fn limitNs(ms: int): int {
+    if ms < 0 || ms > 4000000000000 { return NO_DEADLINE }
+    return rtNowNs(1) + ms * 1000000
+}
+
+// The milliseconds left until dl, rounded up; 0 when it has passed; -1 for no limit.
+fn leftMs(dl: int): int {
+    if dl == NO_DEADLINE { return -1 }
+    let d = dl - rtNowNs(1)
+    if d <= 0 { return 0 }
+    return (d + 999999) / 1000000
+}
+
+// A UDP socket bound to addr ("127.0.0.1:4433", "[::]:4433", ":0"; port 0
+// picks a free port, which localAddr tells). An IPv6 socket is dual-stack.
+pub fn bind(addr: &str): Result[Socket, io.IoError] {
+    let b = match net.packAddr(addr, true) {
+        Some(x) { x }
+        None { return Err(io.ioError(EINVAL, "bind", addr)) }
+    }
+    let fam = int(b[0])
+    let fd = int(cSocket(i32(if fam == 4 { AF_INET } else { AF_INET6 }), i32(SOCK_DGRAM + SOCK_NONBLOCK + SOCK_CLOEXEC), i32(0)))
+    if fd < 0 { return Err(io.ioError(rtErrno(), "socket", addr)) }
+    let keep = task.shared(Fd{fd: fd})          // closes the descriptor on an error below
+    if fam == 6 {
+        var off = 0
+        if cSetsockopt(i32(fd), i32(IPPROTO_IPV6), i32(IPV6_V6ONLY), mut &off, i32(4)) != i32(0) {
+            return Err(io.ioError(rtErrno(), "setsockopt", addr))
+        }
+    }
+    let ssa = ffi.alloc(SA_SIZE)
+    let a = fromPacked(&b)                      // as given: not normalised
+    let n = a.store(ssa.ptr(), fam)
+    if cBind(i32(fd), ssa.ptr(), i32(n)) != i32(0) { return Err(io.ioError(rtErrno(), "bind", addr)) }
+    return Ok(Socket{fd: fd, fam: fam, name: addr.clone(), rsa: ffi.alloc(SA_SIZE), ssa: ssa, keep: keep})
+}
+
+// The address the socket is bound to, with the port the system picked for
+// port 0 (no address, family 0, if the system cannot tell).
+pub fn (s: &Socket) localAddr(): Addr {
+    let m = ffi.alloc(SA_SIZE)
+    var n = 28
+    if cGetsockname(i32(s.fd), m.ptr(), mut &n) != i32(0) { return noAddr() }
+    return loadAddr(m.ptr())
+}
+
+// The descriptor, to watch the socket from elsewhere.
+pub fn (s: &Socket) fd(): int { return s.fd }
+
+// The socket's family: 4 or 6 (6 also takes IPv4).
+pub fn (s: &Socket) family(): int { return s.fam }
+
+// recvfrom into buf: the datagram's length (MSG_TRUNC: even when longer than
+// buf), or -errno.
+fn recvOnce(fd: int, buf: mut &[byte], sa: &ffi.Mem): int {
+    var alen = 28
+    let n = cRecvfrom(i32(fd), buf, len(buf), i32(MSG_TRUNC), sa.ptr(), mut &alen)
+    if n < 0 { return -rtErrno() }
+    return n
+}
+
+fn datagram(size: int, room: int, sa: &ffi.Mem): Datagram {
+    return Datagram{n: min(size, room), size: size, from: loadAddr(sa.ptr()), truncated: size > room}
+}
+
+// Parks until a datagram arrives, and receives it into the front of buf.
+// A datagram longer than buf is cut to it and marked truncated.
+pub fn (s: &Socket) recvFrom(buf: mut &[byte], w: Where): Result[Datagram, io.IoError] {
+    return s.recvHow(buf, -1, w)
+}
+
+// recvFrom that gives up after ms milliseconds without a datagram, with
+// ETIMEDOUT (isTimeout()). It ends early, as recvFrom does, when the task
+// is cancelled or its deadline passes. ms 0 only looks.
+pub fn (s: &Socket) recvFromFor(buf: mut &[byte], ms: int, w: Where): Result[Datagram, io.IoError] {
+    return s.recvHow(buf, if ms < 0 { 0 } else { ms }, w)
+}
+
+fn (s: &Socket) recvHow(buf: mut &[byte], ms: int, w: Where): Result[Datagram, io.IoError] {
+    let k = rtCheck(w.cstr())
+    if k != 0 { return Err(stopped(k, "recv", &s.name)) }
+    let dl = limitNs(ms)
+    while true {
+        let n = recvOnce(s.fd, buf, &s.rsa)
+        if n >= 0 { return Ok(datagram(n, len(buf), &s.rsa)) }
+        if n == -EAGAIN {
+            let r = rtFdWait(s.fd, 0, leftMs(dl), true, w.cstr())
+            if r != 0 { return Err(stopped(r, "recv", &s.name)) }
+        } else if n != -EINTR {
+            return Err(io.ioError(-n, "recv", &s.name))
+        }
+    }
+    return Err(io.ioError(EINVAL, "recv", &s.name))
+}
+
+// Receives a datagram that has already arrived, without parking: None when
+// there is none.
+pub fn (s: &Socket) tryRecv(buf: mut &[byte]): Result[Option[Datagram], io.IoError] {
+    while true {
+        let n = recvOnce(s.fd, buf, &s.rsa)
+        if n >= 0 { return Ok(Some(datagram(n, len(buf), &s.rsa))) }
+        if n == -EAGAIN { return Ok(None) }
+        if n != -EINTR { return Err(io.ioError(-n, "recv", &s.name)) }
+    }
+    return Err(io.ioError(EINVAL, "recv", &s.name))
+}
+
+// sendto: 1 sent, 0 the socket's buffer is full (EAGAIN or ENOBUFS), or -errno.
+fn sendOnce(fd: int, data: &[byte], sa: &ffi.Mem, salen: int): int {
+    while true {
+        let n = cSendto(i32(fd), data, len(data), i32(MSG_NOSIGNAL), sa.ptr(), i32(salen))
+        if n >= 0 { return 1 }
+        let e = rtErrno()
+        if e == EAGAIN || e == ENOBUFS { return 0 }
+        if e != EINTR { return -e }
+    }
+    return -EINVAL
+}
+
+// Sends data as one datagram to the address. When the socket's buffer is
+// full it parks until the socket can send again.
+pub fn (s: &Socket) sendTo(data: &[byte], to: &Addr, w: Where): Result[Unit, io.IoError] {
+    let k = rtCheck(w.cstr())
+    if k != 0 { return Err(stopped(k, "send", &to.toStr())) }
+    let salen = to.store(s.ssa.ptr(), s.fam)
+    while true {
+        let r = sendOnce(s.fd, data, &s.ssa, salen)
+        if r > 0 { return Ok(Unit{}) }
+        if r < 0 { return Err(io.ioError(-r, "send", &to.toStr())) }
+        let q = rtFdWait(s.fd, 1, -1, true, w.cstr())
+        if q != 0 { return Err(stopped(q, "send", &to.toStr())) }
+    }
+    return Err(io.ioError(EINVAL, "send", &to.toStr()))
+}
+
+// Sends data as one datagram to the address, without parking: false when
+// the socket's buffer is full and nothing was sent.
+pub fn (s: &Socket) trySend(data: &[byte], to: &Addr): Result[bool, io.IoError] {
+    let salen = to.store(s.ssa.ptr(), s.fam)
+    let r = sendOnce(s.fd, data, &s.ssa, salen)
+    if r < 0 { return Err(io.ioError(-r, "send", &to.toStr())) }
+    return Ok(r > 0)
+}
+
+fn setOpt(fd: int, name: int, v: int, addr: &str): Result[Unit, io.IoError] {
+    if v < 0 || v > 2147483647 { return Err(io.ioError(EINVAL, "setsockopt", addr)) }
+    var x = v
+    if cSetsockopt(i32(fd), i32(SOL_SOCKET), i32(name), mut &x, i32(4)) != i32(0) {
+        return Err(io.ioError(rtErrno(), "setsockopt", addr))
+    }
+    return Ok(Unit{})
+}
+
+fn getOpt(fd: int, name: int): int {
+    var x = 0
+    var n = 4
+    if cGetsockopt(i32(fd), i32(SOL_SOCKET), i32(name), mut &x, mut &n) != i32(0) { return -1 }
+    return x & 0xffffffff
+}
+
+// SO_RCVBUF: the kernel's receive buffer, in bytes (Linux doubles the value
+// for its bookkeeping and caps it at net.core.rmem_max).
+pub fn (s: &Socket) setRecvBuffer(bytes: int): Result[Unit, io.IoError] {
+    return setOpt(s.fd, SO_RCVBUF, bytes, &s.name)
+}
+
+// SO_SNDBUF: the kernel's send buffer, in bytes (doubled and capped as
+// setRecvBuffer's).
+pub fn (s: &Socket) setSendBuffer(bytes: int): Result[Unit, io.IoError] {
+    return setOpt(s.fd, SO_SNDBUF, bytes, &s.name)
+}
+
+// The receive buffer's size as the kernel reports it (-1 if it cannot).
+pub fn (s: &Socket) recvBuffer(): int { return getOpt(s.fd, SO_RCVBUF) }
+
+// The send buffer's size as the kernel reports it (-1 if it cannot).
+pub fn (s: &Socket) sendBuffer(): int { return getOpt(s.fd, SO_SNDBUF) }
+
+// A handle that sends from this socket, for another task (a server's
+// reader task keeps the Socket, its writers each a Sender). The descriptor
+// is closed when the socket and every sender have been dropped.
+pub fn (s: &Socket) sender(): Sender {
+    return Sender{fd: s.fd, fam: s.fam, ssa: ffi.alloc(SA_SIZE), keep: s.keep.share()}
+}
+
+// Closes the socket (as dropping it does).
+pub fn (var s: Socket) close() {}
+
+// Socket.sendTo from the sender. The descriptor's one wait belongs to the
+// socket's reader, so when the buffer is full the sender sleeps and tries
+// again (1 ms, doubling to 16 ms) instead of waiting for the socket.
+pub fn (s: &Sender) sendTo(data: &[byte], to: &Addr, w: Where): Result[Unit, io.IoError] {
+    let k = rtCheck(w.cstr())
+    if k != 0 { return Err(stopped(k, "send", &to.toStr())) }
+    let salen = to.store(s.ssa.ptr(), s.fam)
+    var nap = 1
+    while true {
+        let r = sendOnce(s.fd, data, &s.ssa, salen)
+        if r > 0 { return Ok(Unit{}) }
+        if r < 0 { return Err(io.ioError(-r, "send", &to.toStr())) }
+        let q = rtSleep(nap, w.cstr())
+        if q != 0 { return Err(stopped(q, "send", &to.toStr())) }
+        if nap < 16 { nap = nap * 2 }
+    }
+    return Err(io.ioError(EINVAL, "send", &to.toStr()))
+}
+
+// Socket.trySend from the sender.
+pub fn (s: &Sender) trySend(data: &[byte], to: &Addr): Result[bool, io.IoError] {
+    let salen = to.store(s.ssa.ptr(), s.fam)
+    let r = sendOnce(s.fd, data, &s.ssa, salen)
+    if r < 0 { return Err(io.ioError(-r, "send", &to.toStr())) }
+    return Ok(r > 0)
+}
