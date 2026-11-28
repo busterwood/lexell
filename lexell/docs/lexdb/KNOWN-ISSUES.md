@@ -71,7 +71,8 @@ differences of its statement.
   - Under `RECURSIVE` a CTE cannot name a later one (`relation "a2" does not exist`).
 - **UPDATE:** `SET (a, b) = (SELECT ...)` is a syntax error.
 - **SELECT ... WAIT:** the refusals still say `lexdb: WAITFOR ...` (the clause is `WAIT n SECONDS`), and the clause
-  is taken only by a statement that starts with `SELECT`, not after `WITH`.
+  is taken only by a top-level `SELECT` or the first top-level CTE of a `WITH` statement (not on the outer `SELECT`
+  after `WITH`).
 - **TRUNCATE:** the foreign key refusal carries its DETAIL and HINT in the message text, and `TRUNCATE ... CASCADE`
   gives no NOTICE naming the tables it adds.
 - **Tables** (found writing the DDL pages):

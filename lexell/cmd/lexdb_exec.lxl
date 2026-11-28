@@ -14210,6 +14210,7 @@ fn stmtCasts(s: &lexdb_sql.Stmt, out: mut &[]int) {
     for f in s.from { optCasts(&f.on, out) }
     for b in s.subs { stmtCasts(&b, out) }
     for b in s.inner { stmtCasts(&b, out) }
+    for w in s.wctes { stmtCasts(&w.stmt, out) }
 }
 
 fn setParam(x: &Expr, oid: int, out: mut &[]int) {
@@ -14220,6 +14221,7 @@ fn setParam(x: &Expr, oid: int, out: mut &[]int) {
 }
 
 fn guessParams(st: &lexdb_store.Store, s: &lexdb_sql.Stmt, out: mut &[]int, path: &[]str) {
+    for w in s.wctes { guessParams(st, &w.stmt, out, path) }
     match s.waitMs {
         Some(x) { setParam(&x, lexdb_sql.OID_INT8, out) }         // WAIT $n
         None {}
@@ -14398,10 +14400,30 @@ fn describeDmlWith(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_
     return lexdb_bind.itemCols(&s.items, true, &q.cols, mut &sc.names, mut &exprs)
 }
 
+fn describeSelectWith(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, ptypes: &[]int, wworks: &[]Work): Result[[]OutCol, DbErr] {
+    let none: Option[Expr] = None
+    let np: []Val = array(if s.params > len(ptypes) { s.params } else { len(ptypes) }, Val.Null)
+    var sc = newScopeIn(st, txn, &np, ptypes)
+    for w in wworks { append(mut &sc.works, w.clone()) }
+    if s.setop != 0 {
+        let sel = try planSelect(st, txn, s, &np, mut &sc)
+        var outs: []OutCol = []
+        for o in sel.outs { append(mut &outs, o.clone()) }
+        return Ok(outs)
+    }
+    let q = try buildQuery(st, txn, &s.from, &none, &np, &s.subs, &newMap(), true, mut &sc, false)
+    var exprs: []Expr = []
+    return lexdb_bind.selectCols(s, &q.cols, mut &sc.names, mut &exprs)
+}
+
 fn describeWctes(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, ptypes: &[]int): Result[[]Work, DbErr] {
     var works: []Work = []
     for w in s.wctes {
-        let cols = try describeDmlWith(st, txn, &w.stmt, ptypes, &works)
+        let cols = if w.stmt.kind == lexdb_sql.S_SELECT {
+            try describeSelectWith(st, txn, &w.stmt, ptypes, &works)
+        } else {
+            try describeDmlWith(st, txn, &w.stmt, ptypes, &works)
+        }
         let aliased = try lexdb_wcte.applyAliases(&w, &cols)
         append(mut &works, Work{id: lexdb_wcte.workId(w.id), cols: lexdb_wcte.colsToDefs(&aliased)})
     }
@@ -15280,6 +15302,46 @@ fn selectW(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt
     return runSelIn(st, txn, &sel, params, lim, mut &wr[0].sh)
 }
 
+fn execWithWctesPre(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, waitRes: Res, params: &[]Val, ptypes: &[]int,
+                    lim: Limits): Result[Res, DbErr] {
+    var wr: []WcteRun = [WcteRun{baseMark: txn.mark(), works: [], sh: newShare(), fkTabs: [], fkLater: []}]
+    var wres = waitRes
+    let w0 = &s.wctes[0]
+    let aliased0 = try lexdb_wcte.applyAliases(w0, &wres.cols)
+    append(mut &wr[0].works, Work{id: lexdb_wcte.workId(w0.id), cols: lexdb_wcte.colsToDefs(&aliased0)})
+    wr[0].sh.held += lexdb_pipe.rowsBytes(&wres.rows)
+    if lim.mem > 0 && wr[0].sh.held > lim.mem { return Err(lexdb_pipe.memErr(lim.mem)) }
+    cachePut(mut &wr[0].sh.cache, lexdb_wcte.cacheKey(w0.id), replace(mut &wres.rows, []))
+    var mainRes = tagOnly("")
+    try lexdb_wcte.runFrom(txn, s, 1, fn(tx: mut &lexdb_store.Txn, phase: int, mk: int): Result[Unit, DbErr] {
+        wr[0].baseMark = mk
+        if phase == lexdb_wcte.PHASE_FK {
+            if len(wr[0].fkLater) == 0 { return Ok(Unit{}) }
+            return fkFinish(st, tx, &wr[0].fkTabs, mut &wr[0].fkLater)
+        }
+        var pc1 = oneShot()
+        if phase == lexdb_wcte.PHASE_MAIN {
+            if s.kind == lexdb_sql.S_SELECT {
+                mainRes = try selectW(st, tx, s, params, ptypes, lim, mut &wr)
+            } else {
+                mainRes = try execWcteDml(st, tx, s, params, ptypes, lim, mut &pc1, mut &wr)
+            }
+            return Ok(Unit{})
+        }
+        let w = &s.wctes[phase]
+        let r = try execWcteDml(st, tx, &w.stmt, params, ptypes, lim, mut &pc1, mut &wr)
+        let aliased = try lexdb_wcte.applyAliases(w, &r.cols)
+        append(mut &wr[0].works, Work{id: lexdb_wcte.workId(w.id), cols: lexdb_wcte.colsToDefs(&aliased)})
+        if len(w.stmt.items) > 0 {
+            wr[0].sh.held += lexdb_pipe.rowsBytes(&r.rows)
+            if lim.mem > 0 && wr[0].sh.held > lim.mem { return Err(lexdb_pipe.memErr(lim.mem)) }
+            cachePut(mut &wr[0].sh.cache, lexdb_wcte.cacheKey(w.id), r.rows)
+        }
+        return Ok(Unit{})
+    })
+    return Ok(mainRes)
+}
+
 fn execWithWctes(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]int,
                  lim: Limits): Result[Res, DbErr] {
     var wr: []WcteRun = [WcteRun{baseMark: txn.mark(), works: [], sh: newShare(), fkTabs: [], fkLater: []}]
@@ -15337,11 +15399,15 @@ fn explainWctes(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql
                 return Ok(Unit{})
             }
             let w = &s.wctes[phase]
-            let r = try execWcteDml(st, tx, &w.stmt, params, ptypes, lim, mut &pc1, mut &wr)
+            let r = if w.stmt.kind == lexdb_sql.S_SELECT {
+                try selectW(st, tx, &w.stmt, params, ptypes, lim, mut &wr)
+            } else {
+                try execWcteDml(st, tx, &w.stmt, params, ptypes, lim, mut &pc1, mut &wr)
+            }
             let aliased = try lexdb_wcte.applyAliases(w, &r.cols)
             append(mut &lines, lexdb_wcte.explainHeader(w) + " (" + r.tag + ")")
             append(mut &wr[0].works, Work{id: lexdb_wcte.workId(w.id), cols: lexdb_wcte.colsToDefs(&aliased)})
-            if len(w.stmt.items) > 0 {
+            if w.stmt.kind == lexdb_sql.S_SELECT || len(w.stmt.items) > 0 {
                 cachePut(mut &wr[0].sh.cache, lexdb_wcte.cacheKey(w.id), r.rows)
             }
             return Ok(Unit{})
@@ -15357,7 +15423,11 @@ fn explainWctes(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql
     var works: []Work = []
     for w in s.wctes {
         append(mut &lines, lexdb_wcte.explainHeader(&w))
-        let cols = try describeDmlWith(st, txn, &w.stmt, ptypes, &works)
+        let cols = if w.stmt.kind == lexdb_sql.S_SELECT {
+            try describeSelectWith(st, txn, &w.stmt, ptypes, &works)
+        } else {
+            try describeDmlWith(st, txn, &w.stmt, ptypes, &works)
+        }
         let aliased = try lexdb_wcte.applyAliases(&w, &cols)
         append(mut &works, Work{id: lexdb_wcte.workId(w.id), cols: lexdb_wcte.colsToDefs(&aliased)})
     }
@@ -15478,7 +15548,7 @@ fn assertRows(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &lexdb_sql.S
 // ANALYZE of a write. A write the statement gets to anyway (a sequence's
 // nextval) fails at its commit (lexdb_store.readOnly).
 fn writesOn(s: &lexdb_sql.Stmt): Option[str] {
-    if len(s.wctes) > 0 { return Some(stmtName(lexdb_wcte.firstWriteKind(s))) }
+    if lexdb_wcte.hasDmlWctes(s) { return Some(stmtName(lexdb_wcte.firstWriteKind(s))) }
     if s.kind == lexdb_sql.S_SELECT && s.lockMode > 0 { return Some("SELECT " + lexdb_sql.lockName(s.lockMode)) }
     if s.kind == lexdb_sql.S_SELECT { return None }
     if s.kind == lexdb_sql.S_COPY { return if s.copy.from { Some("COPY FROM") } else { None } }
@@ -15637,7 +15707,7 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
     }
     // a block's first statement may be a WAITFOR: any other but a
     // savepoint's (and BEGIN's, which does nothing in a block) ends that
-    if !stmt.waitFor && stmt.kind != lexdb_sql.S_SAVEPOINT && stmt.kind != lexdb_sql.S_RELEASE &&
+    if !lexdb_wcte.isWaitStmt(stmt) && stmt.kind != lexdb_sql.S_SAVEPOINT && stmt.kind != lexdb_sql.S_RELEASE &&
        stmt.kind != lexdb_sql.S_ROLLBACK_TO && stmt.kind != lexdb_sql.S_BEGIN &&
        !(stmt.kind == lexdb_sql.S_SET && stmt.table == "transaction_isolation") { s.fresh = false }
     // PostgreSQL's SQL functions it calls, written as their bodies (package F)
@@ -15992,13 +16062,13 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
         if s.failed {
             return Err(e("25P02", "current transaction is aborted, commands ignored until end of transaction block"))
         }
-        if stmt.waitFor {
+        if lexdb_wcte.isWaitStmt(stmt) {
             let r = s.waitForRun(stmt, params, ptypes, pc)
             s.fresh = false
             if r.isErr() { s.failed = true }
             return r
         }
-        let wcteW = len(stmt.wctes) > 0
+        let wcteW = lexdb_wcte.hasDmlWctes(stmt)
         if s.readOnly && (isWrite(stmt.kind) || wcteW || (stmt.kind == lexdb_sql.S_COPY && stmt.copy.from)) && !s.tempWrite(stmt) {
             s.failed = true
             return Err(e("25006", &("cannot execute " + stmtName(if wcteW { lexdb_wcte.firstWriteKind(stmt) } else { stmt.kind }) + " in a read-only transaction")))
@@ -16056,7 +16126,7 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
         if r.isErr() { s.failed = true }
         return r
     }
-    if stmt.waitFor { return s.waitForRun(stmt, params, ptypes, pc) }
+    if lexdb_wcte.isWaitStmt(stmt) { return s.waitForRun(stmt, params, ptypes, pc) }
     if isDmlTriggerStmt(stmt) && lexdb_trigger.storeHasAny(&s.st) {
         return s.runAutoWithTriggers(stmt, params, ptypes, pc, input, out, pull, sink)
     }
@@ -16074,8 +16144,8 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
         // kind of transaction as the SELECT it shows, so that it shows what
         // the SELECT does (the index-to-scan switch is off where reads are
         // noted); EXPLAIN alone writes nothing
-        let explained = stmt.kind == lexdb_sql.S_EXPLAIN && len(stmt.inner) > 0 && stmt.inner[0].lockMode == 0 && !(stmt.ifFlag && len(stmt.inner[0].wctes) > 0)
-        let snap = (stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode == 0 && len(stmt.wctes) == 0) || explained || (stmt.kind == lexdb_sql.S_COPY && !stmt.copy.from)
+        let explained = stmt.kind == lexdb_sql.S_EXPLAIN && len(stmt.inner) > 0 && stmt.inner[0].lockMode == 0 && !(stmt.ifFlag && lexdb_wcte.hasDmlWctes(&stmt.inner[0]))
+        let snap = (stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode == 0 && !lexdb_wcte.hasDmlWctes(stmt)) || explained || (stmt.kind == lexdb_sql.S_COPY && !stmt.copy.from)
         var t = if snap { try s.st.beginSnapshot() } else { lexdb_store.begin() }
         s.setUp(mut &t)
         lexdb_mview.clearTxn(s.id)
@@ -16292,15 +16362,26 @@ fn waitShape(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, stmt: &lexdb_sql
     return Ok(Unit{})
 }
 
-// Runs a WAITFOR: in the open block (its first statement), or on its own.
+// Runs a WAITFOR (standalone SELECT ... WAIT, or a WITH whose first CTE is SELECT ... WAIT):
+// in the open block (its first statement), or on its own.
 // The block's transaction keeps a snapshot on every way out: it is let go
 // only for the wait itself, and taken again before anything else.
 fn (s: mut &Session) waitForRun(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]int, pc: mut &PlanCache): Result[Res, DbErr] {
     let inBlock = len(s.txn) > 0
+    let hasCte = lexdb_wcte.hasWaitCte(stmt)
+    let waitStmt = if hasCte { &stmt.wctes[0].stmt } else { stmt }
+    let wcteW = lexdb_wcte.hasDmlWctes(stmt)
+    let writes = hasCte && (isWrite(stmt.kind) || wcteW || (stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode > 0))
+    if inBlock && s.readOnly && writes && !s.tempWrite(stmt) {
+        if stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode > 0 && !wcteW {
+            return Err(e("25006", &("cannot execute SELECT " + lexdb_sql.lockName(stmt.lockMode) + " in a read-only transaction")))
+        }
+        return Err(e("25006", &("cannot execute " + stmtName(if wcteW { lexdb_wcte.firstWriteKind(stmt) } else { stmt.kind }) + " in a read-only transaction")))
+    }
     if inBlock && !s.fresh { return Err(waitRefused("must be the first statement of its transaction block")) }
     var nolk: []Look = []
-    var ms = try lexdb_plan.evalInt(&stmt.waitMs, params, "WAIT", mut &nolk)
-    if ms < 0 || ms > WAITFOR_CAP_MS / stmt.waitMul { ms = WAITFOR_CAP_MS } else { ms = ms * stmt.waitMul }
+    var ms = try lexdb_plan.evalInt(&waitStmt.waitMs, params, "WAIT", mut &nolk)
+    if ms < 0 || ms > WAITFOR_CAP_MS / waitStmt.waitMul { ms = WAITFOR_CAP_MS } else { ms = ms * waitStmt.waitMul }
     let lim = s.limits()
     let until = time.monotonicNs() + ms * 1000000
     if inBlock { try s.st.renewSnapshot(mut &s.txn[0]) }      // BEGIN's snapshot: the block begins with the wait's end
@@ -16314,26 +16395,57 @@ fn (s: mut &Session) waitForRun(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &
         var seq = 0
         if inBlock {
             // its shape on the snapshot it runs on (the table may have changed while it waited)
-            try waitShape(&s.st, mut &s.txn[0], stmt)
+            try waitShape(&s.st, mut &s.txn[0], waitStmt)
             seq = s.txn[0].snapshotSeq()
             // its reads noted, but not past the last key each read reached
             // (Txn.openEnd): rows producers add after them do not fail the commit
             s.txn[0].openEnd = true
-            let r = execIn(&s.st, mut &s.txn[0], stmt, params, ptypes, lim, pc, &noInput(), noOut, noPull, noSink)
+            let r = execIn(&s.st, mut &s.txn[0], waitStmt, params, ptypes, lim, pc, &noInput(), noOut, noPull, noSink)
             s.txn[0].openEnd = false
             let res = try r
-            if len(res.rows) > 0 || last { return Ok(res) }
+            if len(res.rows) > 0 || last {
+                if !hasCte { return Ok(res) }
+                let isLive = writes && !s.readOnly
+                s.txn[0].live = isLive
+                let trgOn = isDmlTriggerStmt(stmt) && lexdb_trigger.storeHasAny(&s.st)
+                let trgMark = if trgOn { s.txn[0].mark() } else { 0 }
+                if trgOn { lexdb_trigger.pushScope(s.id, trgMark) }
+                let fr = execWithWctesPre(&s.st, mut &s.txn[0], stmt, res, params, ptypes, lim)
+                if trgOn {
+                    if fr.isOk() {
+                        match s.firePendingTriggers() {
+                            Ok(_) {}
+                            Err(x) {
+                                if len(s.txn) == 0 { return Err(x) }
+                                s.txn[0].undoTo(trgMark)
+                                lexdb_mview.undoTo(s.id, trgMark)
+                                s.txn[0].live = false
+                                return Err(x)
+                            }
+                        }
+                    } else {
+                        let _ = lexdb_trigger.popScope(s.id)
+                    }
+                }
+                if len(s.txn) == 0 { return fr }
+                if len(s.txn[0].onCommit) > 0 || lexdb_mview.hasStmtDeltas(s.id) { return s.blockEnd(stmt, fr) }
+                s.txn[0].live = false
+                return fr
+            }
         } else {
-            var t = try s.st.beginSnapshot()
+            var t = if writes { try s.st.beginBlock() } else { try s.st.beginSnapshot() }
             s.setUp(mut &t)
             seq = t.snapshotSeq()
-            var r = waitShape(&s.st, mut &t, stmt)
+            var r = waitShape(&s.st, mut &t, waitStmt)
+            if r.isOk() && s.st.ro && writes { r = roDefaultRefuses(&s.st, mut &t, stmt) }
             var out = tagOnly("")
             if r.isOk() {
-                match execIn(&s.st, mut &t, stmt, params, ptypes, lim, pc, &noInput(), noOut, noPull, noSink) {
+                if writes { t.openEnd = true }
+                match execIn(&s.st, mut &t, waitStmt, params, ptypes, lim, pc, &noInput(), noOut, noPull, noSink) {
                     Ok(x) { out = x }
                     Err(x) { r = Err(x) }
                 }
+                if writes { t.openEnd = false }
             }
             s.adopt(&t)
             if r.isErr() {
@@ -16345,8 +16457,48 @@ fn (s: mut &Session) waitForRun(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &
                 return Err(x)
             }
             if len(out.rows) > 0 || last {
-                try s.st.commit(t)
-                return Ok(out)
+                if !hasCte {
+                    try s.st.commit(t)
+                    return Ok(out)
+                }
+                if writes { t.live = true }
+                let ran = execWithWctesPre(&s.st, mut &t, stmt, out, params, ptypes, lim)
+                if writes { t.live = false }
+                match move(ran) {
+                    Ok(fr) {
+                        s.adopt(&t)
+                        var kept = collections.copyOf(&s.onCommit)
+                        if (len(s.onCommit) > 0 && t.hasWrites()) || len(t.onCommit) > 0 || lexdb_mview.hasWork(s.id) {
+                            match onCommitDo(&s.st, mut &t, &kept, lim, stmt) {
+                                Ok(k) { kept = k }
+                                Err(x) {
+                                    lexdb_mview.clearTxn(s.id)
+                                    s.tmpUndo(&t)
+                                    s.st.abort(t)
+                                    return Err(x)
+                                }
+                            }
+                        }
+                        let ddl = t.tmpDdl
+                        match s.st.commit(t) {
+                            Ok(_) {
+                                s.onCommit = kept
+                                lexdb_stats.chgEnd(&s.st, s.id, s.auto)
+                                return Ok(fr)
+                            }
+                            Err(x) {
+                                if ddl { tmpChanged(&s.st, s.id) }
+                                return Err(x)
+                            }
+                        }
+                    }
+                    Err(x) {
+                        lexdb_mview.clearTxn(s.id)
+                        s.tmpUndo(&t)
+                        s.st.abort(t)
+                        return Err(x)
+                    }
+                }
             }
             s.st.abort(t)
         }
@@ -25485,7 +25637,7 @@ pub fn execNested(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, stmt: &lexd
 fn isDmlTriggerStmt(s: &lexdb_sql.Stmt): bool {
     return s.kind == lexdb_sql.S_INSERT || s.kind == lexdb_sql.S_UPDATE || s.kind == lexdb_sql.S_DELETE ||
            s.kind == lexdb_sql.S_MERGE || s.kind == lexdb_sql.S_TRUNCATE ||
-           (s.kind == lexdb_sql.S_COPY && s.copy.from) || len(s.wctes) > 0
+           (s.kind == lexdb_sql.S_COPY && s.copy.from) || lexdb_wcte.hasDmlWctes(s)
 }
 
 type BeforeRowOut = record {

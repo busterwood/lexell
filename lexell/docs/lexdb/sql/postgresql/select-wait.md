@@ -50,8 +50,10 @@ WAIT count { SECOND | SECONDS | MILLISECOND | MILLISECONDS | MS }
 - The query must have this shape; anything else is 0A000 with a message beginning `lexdb: WAITFOR`. It reads one
   ordinary table (not a view, a catalog relation or a temporary table), without a column alias list, and has no
   aggregates, `GROUP BY`, `DISTINCT`, window functions, `OFFSET`, `WITH TIES`, locking clause or subqueries.
-- Only a statement that begins with `SELECT` takes the clause: not a subquery, and not a `SELECT` after `WITH`
-  (42601).
+- `WAIT` is taken by a top-level statement that begins with `SELECT`, or by the **first top-level CTE** of a `WITH`
+  statement. A `WAIT` CTE is always materialized once before the rest of the statement runs (so `NOT MATERIALIZED`,
+  views, subqueries, recursive CTEs, and later CTEs are refused with 0A000; `WAIT` on the outer `SELECT` after `WITH`
+  is 42601). On timeout the CTE yields zero rows and the rest of the statement still runs on that snapshot.
 - Outside a transaction block, each run takes a new snapshot.
 - In a transaction block, the waiting `SELECT` must be the block's first statement. The block's snapshot is taken
   when the wait ends, so the rest of the block sees what the `SELECT` saw. Its reads are checked at commit as any
@@ -166,7 +168,41 @@ COMMIT
 (1 row)
 ```
 
-### E. Refused shapes
+### E. As the first CTE
+
+The waiting `SELECT` can be the first top-level CTE in a `WITH` statement, so the outer query can join, transform, or
+advance the consumer's position on the same snapshot in one round-trip.
+
+<!-- example: postgresql -->
+```sql
+WITH batch AS (
+    SELECT seq, topic, body
+    FROM event
+    WHERE seq > 1
+    ORDER BY seq
+    LIMIT 2
+    WAIT 30 SECONDS
+),
+adv AS (
+    UPDATE consumer
+    SET last_seen = (SELECT max(seq) FROM batch)
+    WHERE name = 'mailer' AND last_seen = 1 AND EXISTS (SELECT 1 FROM batch)
+    RETURNING last_seen
+)
+SELECT b.seq, upper(b.topic) AS topic, b.body, a.last_seen
+FROM batch b, adv a
+ORDER BY b.seq;
+```
+
+```text
+ seq | topic | body | last_seen
+-----+-------+------+-----------
+   2 | STOCK | s-1  |         3
+   3 | ORDER | o-2  |         3
+(2 rows)
+```
+
+### F. Refused shapes
 
 <!-- example: postgresql -->
 ```sql
@@ -174,6 +210,7 @@ SELECT count(*) FROM event WHERE seq > 0 ORDER BY seq LIMIT 1 WAIT 1 SECOND;
 SELECT * FROM event WHERE seq > 0 ORDER BY seq WAIT 1 SECOND;
 SELECT * FROM event WHERE body = 'x' AND seq > 0 ORDER BY body LIMIT 1 WAIT 1 SECOND;
 SELECT * FROM event WHERE seq > 0 ORDER BY seq LIMIT 1 WAIT 0.5 SECONDS;
+WITH a AS (SELECT 1), b AS (SELECT * FROM event WHERE seq > 0 ORDER BY seq LIMIT 1 WAIT 1 SECOND) SELECT * FROM b;
 BEGIN;
 SELECT 1;
 SELECT * FROM event WHERE seq > 0 ORDER BY seq LIMIT 1 WAIT 1 SECOND;
@@ -185,6 +222,7 @@ ERROR:  lexdb: WAITFOR cannot have aggregates, GROUP BY, DISTINCT or windows
 ERROR:  lexdb: WAITFOR needs a LIMIT (or TOP)
 ERROR:  lexdb: WAITFOR needs ORDER BY c, WHERE c > v and an index on (k ..., c), its k from WHERE's k = v
 ERROR:  WAIT takes a whole number of seconds or milliseconds
+ERROR:  lexdb: WAITFOR CTE must be the first CTE in WITH
 BEGIN
  ?column?
 ----------
