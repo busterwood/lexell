@@ -168,6 +168,9 @@ type StreamState = record {
     stopSent: bool
     finNotified: bool
     bidiCountedDone: bool
+    inReadable: bool
+    inSendQ: bool
+    inCtrlQ: bool
 }
 
 pub type Conn = record {
@@ -228,6 +231,9 @@ pub type Conn = record {
     streamIdx: Map[int, int]
     liveStreams: []int
     freeStreams: []int
+    readableQ: []int
+    sendQ: []int
+    ctrlQ: []int
     streamCursor: int
 
     // Path responses queued
@@ -348,6 +354,9 @@ pub fn accept(cfg: &ServerConfig, hdr: &quic_wire.Header, localCid: []byte, now:
         streamIdx: newMap[int, int](),
         liveStreams: [],
         freeStreams: [],
+        readableQ: [],
+        sendQ: [],
+        ctrlQ: [],
         streamCursor: 0,
         pathResponses: [],
         keyPhase: false,
@@ -663,6 +672,9 @@ fn (c: mut &Conn) handleFrame(space: int, f: quic_wire.Frame, plain: &[byte], no
                 c.failTransport(quic_wire.FLOW_CONTROL_ERROR, "connection receive flow control exceeded", now)
                 return false
             }
+            if c.streams[idx].recv.readable() > 0 || (c.streams[idx].recv.isFinished() && !c.streams[idx].finNotified) {
+                c.markReadable(idx)
+            }
             return true
         }
         quic_wire.Frame.ResetStream(id, code, finalSize) {
@@ -686,6 +698,7 @@ fn (c: mut &Conn) handleFrame(space: int, f: quic_wire.Frame, plain: &[byte], no
                 return false
             }
             c.streams[idx].peerReset = Some(code)
+            c.markReadable(idx)
             c.maybeGrantStreamCredit(idx)
             return true
         }
@@ -698,12 +711,20 @@ fn (c: mut &Conn) handleFrame(space: int, f: quic_wire.Frame, plain: &[byte], no
             if !c.streams[idx].resetSent && !c.streams[idx].send.isDone() {
                 c.streams[idx].localResetCode = code
                 c.streams[idx].resetToSend = true
+                c.markCtrl(idx)
                 c.streams[idx].send.reset()
             }
             return true
         }
         quic_wire.Frame.MaxData(m) {
-            if m > c.peerMaxData { c.peerMaxData = m }
+            if m > c.peerMaxData {
+                c.peerMaxData = m
+                let n = len(c.liveStreams)
+                for k in 0..n {
+                    let li = c.liveStreams[k]
+                    if c.streams[li].send.buffered() > 0 { c.markSend(li) }
+                }
+            }
             return true
         }
         quic_wire.Frame.MaxStreamData(id, max) {
@@ -720,6 +741,7 @@ fn (c: mut &Conn) handleFrame(space: int, f: quic_wire.Frame, plain: &[byte], no
             }
             if max > c.streams[idx].peerMaxData {
                 c.streams[idx].peerMaxData = max
+                if c.streams[idx].send.buffered() > 0 { c.markSend(idx) }
             }
             return true
         }
@@ -797,7 +819,10 @@ fn (c: mut &Conn) onPacketLost(space: int, pn: int) {
                     SentFrame.Crypto(off, n) { c.spaces[space].cryptoSend.onLost(off, n, false) }
                     SentFrame.Stream(id, off, n, fin) {
                         match c.streamIdx.get(id) {
-                            Some(idx) { c.streams[idx].send.onLost(off, n, fin) }
+                            Some(idx) {
+                                c.streams[idx].send.onLost(off, n, fin)
+                                c.markSend(idx)
+                            }
                             None {}
                         }
                     }
@@ -807,7 +832,10 @@ fn (c: mut &Conn) onPacketLost(space: int, pn: int) {
                     SentFrame.MaxData { c.sendMaxData = true }
                     SentFrame.MaxStreamData(id) {
                         match c.streamIdx.get(id) {
-                            Some(idx) { c.streams[idx].sendMaxStreamData = true }
+                            Some(idx) {
+                                c.streams[idx].sendMaxStreamData = true
+                                c.markCtrl(idx)
+                            }
                             None {}
                         }
                     }
@@ -816,13 +844,19 @@ fn (c: mut &Conn) onPacketLost(space: int, pn: int) {
                     }
                     SentFrame.ResetStream(id) {
                         match c.streamIdx.get(id) {
-                            Some(idx) { c.streams[idx].resetToSend = true }
+                            Some(idx) {
+                                c.streams[idx].resetToSend = true
+                                c.markCtrl(idx)
+                            }
                             None {}
                         }
                     }
                     SentFrame.StopSending(id) {
                         match c.streamIdx.get(id) {
-                            Some(idx) { c.streams[idx].stopToSend = true }
+                            Some(idx) {
+                                c.streams[idx].stopToSend = true
+                                c.markCtrl(idx)
+                            }
                             None {}
                         }
                     }
@@ -973,6 +1007,9 @@ fn (c: mut &Conn) createStream(id: int): int {
         stopSent: false,
         finNotified: false,
         bidiCountedDone: false,
+        inReadable: false,
+        inSendQ: false,
+        inCtrlQ: false,
     }
     var idx = -1
     if len(c.freeStreams) > 0 {
@@ -1040,6 +1077,27 @@ fn (c: mut &Conn) getOrCreateSendStreamForPeerFrame(id: int, now: int): Option[i
     return None
 }
 
+fn (c: mut &Conn) markReadable(idx: int) {
+    if c.streams[idx].alive && !c.streams[idx].inReadable {
+        c.streams[idx].inReadable = true
+        append(mut &c.readableQ, idx)
+    }
+}
+
+fn (c: mut &Conn) markSend(idx: int) {
+    if c.streams[idx].alive && !c.streams[idx].inSendQ {
+        c.streams[idx].inSendQ = true
+        append(mut &c.sendQ, idx)
+    }
+}
+
+fn (c: mut &Conn) markCtrl(idx: int) {
+    if c.streams[idx].alive && !c.streams[idx].inCtrlQ {
+        c.streams[idx].inCtrlQ = true
+        append(mut &c.ctrlQ, idx)
+    }
+}
+
 fn (c: mut &Conn) retireStream(idx: int) {
     if !c.streams[idx].alive { return }
     let sid = c.streams[idx].id
@@ -1105,6 +1163,7 @@ pub fn (c: mut &Conn) streamRecv(id: int, buf: mut &[byte]): Result[StreamRead, 
             if curMax - readOff < win / 2 {
                 c.streams[idx].recv.setMaxData(readOff + win)
                 c.streams[idx].sendMaxStreamData = true
+                c.markCtrl(idx)
             }
         }
         // Auto-tune connection receive window when half consumed.
@@ -1143,9 +1202,11 @@ pub fn (c: mut &Conn) streamSend(id: int, data: &[byte], fin: bool): Result[int,
     }
     if take > 0 {
         c.streams[idx].send.write(&data[0..take])
+        c.markSend(idx)
     }
     if fin && take == len(data) {
         c.streams[idx].send.finish()
+        c.markSend(idx)
     }
     return Ok(take)
 }
@@ -1163,6 +1224,7 @@ pub fn (c: mut &Conn) shutdownRead(id: int, code: int) {
             if !c.streams[idx].stopSent && !c.streams[idx].recv.isFinished() {
                 c.streams[idx].localStopCode = code
                 c.streams[idx].stopToSend = true
+                c.markCtrl(idx)
             }
         }
         None {}
@@ -1175,6 +1237,7 @@ pub fn (c: mut &Conn) shutdownWrite(id: int, code: int) {
             if !c.streams[idx].resetSent && !c.streams[idx].send.isDone() {
                 c.streams[idx].localResetCode = code
                 c.streams[idx].resetToSend = true
+                c.markCtrl(idx)
                 c.streams[idx].send.reset()
             }
         }
@@ -1185,12 +1248,26 @@ pub fn (c: mut &Conn) shutdownWrite(id: int, code: int) {
 // Stream IDs that currently have readable bytes, FIN, or peer RESET_STREAM.
 pub fn (c: &Conn) readable(): []int {
     var out: []int = []
-    for idx in &c.liveStreams {
+    for idx in &c.readableQ {
         let st = &c.streams[idx]
-        if st.recv.readable() > 0 || st.peerReset.isSome() {
+        if !st.alive { continue }
+        if st.recv.readable() > 0 || st.peerReset.isSome() || (st.recv.isFinished() && !st.finNotified) {
             append(mut &out, st.id)
-        } else if st.recv.isFinished() && !st.finNotified {
-            append(mut &out, st.id)
+        }
+    }
+    return out
+}
+
+// Drains the dirty readable stream queue in O(newly readable) instead of scanning all streams.
+pub fn (c: mut &Conn) takeReadable(): []int {
+    let q = replace(mut &c.readableQ, [])
+    var out: []int = withCapacity(len(q))
+    for idx in &q {
+        c.streams[idx].inReadable = false
+        if !c.streams[idx].alive { continue }
+        if c.streams[idx].recv.readable() > 0 || c.streams[idx].peerReset.isSome() ||
+           (c.streams[idx].recv.isFinished() && !c.streams[idx].finNotified) {
+            append(mut &out, c.streams[idx].id)
         }
     }
     return out
@@ -1206,14 +1283,7 @@ fn (c: &Conn) spaceHasWork(space: int): bool {
         if c.sendHandshakeDone || len(c.pathResponses) > 0 || c.sendMaxData || c.sendMaxStreamsBidi || c.sendMaxStreamsUni {
             return true
         }
-        let connRemain = c.peerMaxData - c.txData
-        for idx in &c.liveStreams {
-            let st = &c.streams[idx]
-            if st.sendMaxStreamData || st.resetToSend || st.stopToSend { return true }
-            let connLim = st.send.sentOffset() + (if connRemain > 0 { connRemain } else { 0 })
-            let effLim = if st.peerMaxData < connLim { st.peerMaxData } else { connLim }
-            if st.send.hasPending(effLim) { return true }
-        }
+        if len(c.ctrlQ) > 0 || len(c.sendQ) > 0 { return true }
     }
     return false
 }
@@ -1329,15 +1399,7 @@ pub fn (c: mut &Conn) send(out: mut &[]byte, now: int): int {
 }
 
 fn (c: &Conn) anyStreamPending(): bool {
-    let connRemain = c.peerMaxData - c.txData
-    for idx in &c.liveStreams {
-        let st = &c.streams[idx]
-        if st.sendMaxStreamData || st.resetToSend || st.stopToSend { return true }
-        let connLim = st.send.sentOffset() + (if connRemain > 0 { connRemain } else { 0 })
-        let effLim = if st.peerMaxData < connLim { st.peerMaxData } else { connLim }
-        if st.send.hasPending(effLim) { return true }
-    }
-    return false
+    return len(c.ctrlQ) > 0 || len(c.sendQ) > 0
 }
 
 fn trimTo(b: mut &[]byte, n: int): int {
@@ -1422,39 +1484,44 @@ fn (c: mut &Conn) buildPacket(sp: int, out: mut &[]byte, maxBytes: int, isProbe:
                 ackEliciting = true
             }
         }
-        var li = 0
-        while li < len(c.liveStreams) {
-            let i = c.liveStreams[li]
-            li += 1
-            if c.streams[i].sendMaxStreamData {
-                let fr = quic_wire.Frame.MaxStreamData{id: c.streams[i].id, max: c.streams[i].recv.maxData()}
-                if len(out) + quic_wire.frameLen(&fr) <= maxEnd {
-                    quic_wire.putFrame(out, &fr)
-                    append(mut &frames, SentFrame.MaxStreamData(c.streams[i].id))
-                    c.streams[i].sendMaxStreamData = false
-                    ackEliciting = true
+        if len(c.ctrlQ) > 0 {
+            let cq = replace(mut &c.ctrlQ, [])
+            for i in &cq {
+                c.streams[i].inCtrlQ = false
+                if !c.streams[i].alive { continue }
+                if c.streams[i].sendMaxStreamData {
+                    let fr = quic_wire.Frame.MaxStreamData{id: c.streams[i].id, max: c.streams[i].recv.maxData()}
+                    if len(out) + quic_wire.frameLen(&fr) <= maxEnd {
+                        quic_wire.putFrame(out, &fr)
+                        append(mut &frames, SentFrame.MaxStreamData(c.streams[i].id))
+                        c.streams[i].sendMaxStreamData = false
+                        ackEliciting = true
+                    }
                 }
-            }
-            if c.streams[i].resetToSend {
-                let fr = quic_wire.Frame.ResetStream{id: c.streams[i].id, code: c.streams[i].localResetCode,
-                                                     finalSize: c.streams[i].send.sentOffset()}
-                if len(out) + quic_wire.frameLen(&fr) <= maxEnd {
-                    quic_wire.putFrame(out, &fr)
-                    append(mut &frames, SentFrame.ResetStream(c.streams[i].id))
-                    c.streams[i].resetToSend = false
-                    c.streams[i].resetSent = true
-                    ackEliciting = true
-                    c.maybeGrantStreamCredit(i)
+                if c.streams[i].resetToSend {
+                    let fr = quic_wire.Frame.ResetStream{id: c.streams[i].id, code: c.streams[i].localResetCode,
+                                                         finalSize: c.streams[i].send.sentOffset()}
+                    if len(out) + quic_wire.frameLen(&fr) <= maxEnd {
+                        quic_wire.putFrame(out, &fr)
+                        append(mut &frames, SentFrame.ResetStream(c.streams[i].id))
+                        c.streams[i].resetToSend = false
+                        c.streams[i].resetSent = true
+                        ackEliciting = true
+                        c.maybeGrantStreamCredit(i)
+                    }
                 }
-            }
-            if c.streams[i].alive && c.streams[i].stopToSend {
-                let fr = quic_wire.Frame.StopSending{id: c.streams[i].id, code: c.streams[i].localStopCode}
-                if len(out) + quic_wire.frameLen(&fr) <= maxEnd {
-                    quic_wire.putFrame(out, &fr)
-                    append(mut &frames, SentFrame.StopSending(c.streams[i].id))
-                    c.streams[i].stopToSend = false
-                    c.streams[i].stopSent = true
-                    ackEliciting = true
+                if c.streams[i].alive && c.streams[i].stopToSend {
+                    let fr = quic_wire.Frame.StopSending{id: c.streams[i].id, code: c.streams[i].localStopCode}
+                    if len(out) + quic_wire.frameLen(&fr) <= maxEnd {
+                        quic_wire.putFrame(out, &fr)
+                        append(mut &frames, SentFrame.StopSending(c.streams[i].id))
+                        c.streams[i].stopToSend = false
+                        c.streams[i].stopSent = true
+                        ackEliciting = true
+                    }
+                }
+                if c.streams[i].alive && (c.streams[i].sendMaxStreamData || c.streams[i].resetToSend || c.streams[i].stopToSend) {
+                    c.markCtrl(i)
                 }
             }
         }
@@ -1476,14 +1543,15 @@ fn (c: mut &Conn) buildPacket(sp: int, out: mut &[]byte, maxBytes: int, isProbe:
         }
     }
 
-    // 4. STREAM frames (APP space only, round-robin)
-    if sp == APP && len(c.liveStreams) > 0 {
-        let nStreams = len(c.liveStreams)
-        var checked = 0
-        while checked < nStreams && len(out) + 16 < maxEnd {
-            let slotPos = (c.streamCursor + checked) % nStreams
-            let idx = c.liveStreams[slotPos]
-            checked += 1
+    // 4. STREAM frames (APP space only, O(dirty) via sendQ)
+    if sp == APP && len(c.sendQ) > 0 {
+        let sq = replace(mut &c.sendQ, [])
+        var qi = 0
+        while qi < len(sq) {
+            let idx = sq[qi]
+            qi += 1
+            c.streams[idx].inSendQ = false
+            if !c.streams[idx].alive { continue }
             let connRemain = c.peerMaxData - c.txData
             let oldSent = c.streams[idx].send.sentOffset()
             let connLim = oldSent + (if connRemain > 0 { connRemain } else { 0 })
@@ -1491,7 +1559,17 @@ fn (c: mut &Conn) buildPacket(sp: int, out: mut &[]byte, maxBytes: int, isProbe:
             if !c.streams[idx].send.hasPending(effLim) { continue }
             let avail = maxEnd - len(out)
             let hdrEst = 1 + quic_wire.varintLen(c.streams[idx].id) + 8 + 2
-            if avail <= hdrEst { break }
+            if avail <= hdrEst {
+                // Packet full: re-queue this stream and the rest of sq.
+                c.markSend(idx)
+                while qi < len(sq) {
+                    let remIdx = sq[qi]
+                    qi += 1
+                    c.streams[remIdx].inSendQ = false
+                    if c.streams[remIdx].alive { c.markSend(remIdx) }
+                }
+                break
+            }
             match c.streams[idx].send.next(avail - hdrEst, effLim) {
                 Some(ch) {
                     let newSent = c.streams[idx].send.sentOffset()
@@ -1500,7 +1578,10 @@ fn (c: mut &Conn) buildPacket(sp: int, out: mut &[]byte, maxBytes: int, isProbe:
                     if ch.n > 0 { c.streams[idx].send.copyOut(ch, out) }
                     append(mut &frames, SentFrame.Stream(c.streams[idx].id, ch.offset, ch.n, ch.fin))
                     ackEliciting = true
-                    c.streamCursor = (slotPos + 1) % nStreams
+                    let connRemain2 = c.peerMaxData - c.txData
+                    let connLim2 = newSent + (if connRemain2 > 0 { connRemain2 } else { 0 })
+                    let effLim2 = if c.streams[idx].peerMaxData < connLim2 { c.streams[idx].peerMaxData } else { connLim2 }
+                    if c.streams[idx].send.hasPending(effLim2) { c.markSend(idx) }
                 }
                 None {}
             }

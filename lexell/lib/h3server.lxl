@@ -155,6 +155,7 @@ type ConnSlot = record {
     reqIdx: Map[int, int]
     reqFree: []int
     writeWaiters: int
+    inFlushQ: bool
     goawaySent: bool
     maxPeerBidiSeen: int
 }
@@ -171,6 +172,8 @@ type EpState = record {
     evQ: []EndpointEvent
     evHead: int
     evWaiter: Option[task.Promise[int]]
+    dirtyConns: []int
+    flushWaiter: Option[task.Promise[int]]
     stopping: bool
     stopped: bool
     outBuf: []byte
@@ -213,6 +216,8 @@ pub fn newEndpoint(tlsCtx: tls.Context, sock: &udp.Socket, lim: Limits): Endpoin
         evQ: [],
         evHead: 0,
         evWaiter: None,
+        dirtyConns: [],
+        flushWaiter: None,
         stopping: false,
         stopped: false,
         outBuf: withCapacity(MAX_DGRAM_BUF),
@@ -234,6 +239,15 @@ fn wakeOpt(w: mut &Option[task.Promise[int]]) {
         Some(p) { p.complete(1) }
         None {}
     }
+}
+
+fn scheduleFlush(s: mut &EpState, idx: int) {
+    if !s.conns[idx].alive { return }
+    if !s.conns[idx].inFlushQ {
+        s.conns[idx].inFlushQ = true
+        append(mut &s.dirtyConns, idx)
+    }
+    wakeOpt(mut &s.flushWaiter)
 }
 
 fn trimBuf(b: mut &[]byte, off: mut &int) {
@@ -337,8 +351,8 @@ fn driveConn(s: mut &EpState, idx: int, sh: &task.Shared[EpState], now: int) {
         }
     }
 
-    // 2. Drain all readable QUIC streams on this connection.
-    let readable = s.conns[idx].quic.readable()
+    // 2. Drain all readable QUIC streams on this connection (O(newly readable)).
+    let readable = s.conns[idx].quic.takeReadable()
     if len(readable) > 0 {
         var rbuf = replace(mut &s.readBuf, [])
         for sid in &readable {
@@ -353,8 +367,10 @@ fn driveConn(s: mut &EpState, idx: int, sh: &task.Shared[EpState], now: int) {
         s.readBuf = rbuf
     }
 
-    // 3. Flush outgoing datagrams.
-    flushConnSlot(s, idx, now)
+    // 3. Schedule flush (coalesces bursts of incoming packets and handler responses).
+    if s.conns[idx].quic.hasPendingSend() {
+        scheduleFlush(s, idx)
+    }
 
     if s.conns[idx].quic.isClosed() {
         retireDeadConn(s, idx)
@@ -916,6 +932,7 @@ fn handleDatagram(ep: &Endpoint, dgram: &[byte], from: udp.Addr) {
             reqIdx: newMap[int, int](),
             reqFree: [],
             writeWaiters: 0,
+            inFlushQ: false,
             goawaySent: false,
             maxPeerBidiSeen: -4,
         })
@@ -978,6 +995,40 @@ pub fn (e: &Endpoint) beginDrain() {
     })
 }
 
+pub fn flushTask(ep: Endpoint): int {
+    while true {
+        var fut: Option[task.Future[int]] = None
+        var stopped = false
+        let now = time.monotonicNs()
+        ep.sh.with(fn(s: mut &EpState) {
+            if len(s.dirtyConns) > 0 {
+                let q = replace(mut &s.dirtyConns, [])
+                for idx in &q {
+                    s.conns[idx].inFlushQ = false
+                    if s.conns[idx].alive && s.conns[idx].quic.hasPendingSend() {
+                        flushConnSlot(s, idx, now)
+                    }
+                }
+            }
+            if s.stopped {
+                stopped = true
+            } else if len(s.dirtyConns) == 0 {
+                let task.Handoff{promise: p, future: f} = task.promise[int]()
+                s.flushWaiter = Some(p)
+                fut = Some(f)
+            }
+        })
+        if stopped || task.cancelled() { break }
+        match fut {
+            Some(f) {
+                if f.wait().isErr() { break }
+            }
+            None {}
+        }
+    }
+    return 0
+}
+
 pub fn (e: &Endpoint) stop() {
     let now = time.monotonicNs()
     e.sh.with(fn(s: mut &EpState) {
@@ -990,6 +1041,7 @@ pub fn (e: &Endpoint) stop() {
                 retireDeadConn(s, i)
             }
         }
+        wakeOpt(mut &s.flushWaiter)
         pushEvent(s, EndpointEvent.Closed)
     })
 }
@@ -1134,7 +1186,7 @@ fn (st: &Stream) writeRaw(bytes: &[byte], endStream: bool, stallMs: int, at: Whe
                     match s.conns[idx].quic.streamSend(sid, &bytes[off..], fin) {
                         Ok(n) {
                             off += n
-                            flushConnSlot(s, idx, now)
+                            scheduleFlush(s, idx)
                             if off >= len(bytes) {
                                 doneNow = true
                             } else {
