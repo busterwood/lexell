@@ -29,7 +29,7 @@ Measured on an AMD Ryzen 7 8745HS running Linux 7.2 (28 November 2026). Full tab
 | Generated code (`-O`, scalar) | Ahead of Rust on 11 of 19 shared normal benchmarks (level on 2); ahead of warmed-up Java on 10 of 20 (level on 1) | [PERFORMANCE.md](PERFORMANCE.md) |
 | Explicit SIMD (`vector[T]`) | 1.15–3.45× faster than scalar Lexell; ahead of Rust `unsafe` AVX2 on `sieve_vec`, within 2–5% on `bitpack_vec`, `dot_vec`, & `array_vec`; ahead of or level with Java Vector API on 4 of 5 | [PERFORMANCE.md](PERFORMANCE.md) |
 | Peak memory | 2–31 MB across 19 of 20 benchmarks (vs. 51 MB–2.38 GB on the JVM) | [PERFORMANCE.md](PERFORMANCE.md) |
-| HTTP/1.1 & HTTP/2 server | Up to 203k req/s HTTP/1.1, 367k req/s (`h2c`) and 313k req/s (TLS 1.3) on 1 core — 1.6–6.7× Go and 1.1–3.5× Node.js at 7–13 MB RSS | [PERFORMANCE.md](PERFORMANCE.md) |
+| HTTP/1.1, HTTP/2 & HTTP/3 server | Up to 203k req/s HTTP/1.1, 367k req/s (`h2c`), 313k req/s HTTP/2 TLS, and 140k req/s pure-Lexell HTTP/3 (QUIC v1) on 1 core — 1.6–6.7× Go `net/http`, 1.1–3.5× Node.js, and 1.13–1.47× Go `quic-go/http3` at 7–13 MB RSS | [PERFORMANCE.md](PERFORMANCE.md) |
 | CLI tools & parsers | Faster than Go's `regexp`, `jq`, `eza`, GNU `grep` (ahead of `rg` on `grep -c`), multi-threaded GNU `sort`, `cmark` on repo/example Markdown, and Python JSON | [PERFORMANCE.md](PERFORMANCE.md) |
 | 38-digit `Decimal` | Faster than .NET `Decimal` on every operation and Java `BigDecimal` on 9 of 10 | [PERFORMANCE.md](PERFORMANCE.md) |
 | LexDB vs. PostgreSQL 18 | 2.43–2.76× faster than 4-core PostgreSQL on TPC-H and ClickBench analytics (43/43 ClickBench queries faster, 3.21–3.37× less total CPU), 1.4–3.1× durable updates, 1.3–1.47× 4-core OLTP reads via replicas | [LexDB performance](lexell/docs/lexdb/performance.md) |
@@ -91,7 +91,7 @@ fn main() {
 
 The same design runs through the library and LexDB:
 
-- **HTTP/1.1, HTTP/2 and HTTPS server.** One task per connection (and per HTTP/2 stream), with keep-alive, multiplexing, graceful shutdown, and shared-nothing worker processes on one port. It outperforms Go's `net/http` and Node.js across both HTTP/1.1 and HTTP/2 at a fraction of the memory footprint ([benchmarks](PERFORMANCE.md)).
+- **HTTP/1.1, HTTP/2, HTTP/3 and HTTPS server.** One task per connection (and per HTTP/2 or HTTP/3 stream), with keep-alive, multiplexing, a pure-Lexell QUIC v1 + QPACK + HTTP/3 stack, graceful shutdown, and shared-nothing worker processes on one port. It outperforms Go's `net/http`, Go's `quic-go/http3`, and Node.js across HTTP/1.1, HTTP/2 and HTTP/3 at a fraction of the memory footprint ([benchmarks](PERFORMANCE.md)).
 - **Database clients.** The PostgreSQL, SQL Server, Oracle and Redis clients speak their wire protocols on the event loop, so a query parks only the task that sent it, and their connection pools hand out connections the same way. SQLite has only a blocking C API, so its calls run on a helper thread, which runs only C code, while the task waits.
 - **LexDB.** Every session runs as a task on one thread. Commits never yield partway through, so the engine needs no page latches or thread locks, and commits arriving in the same event-loop turn share a single flush to disk. Large analytical scans parallelise across cores with `par.map`, while OLTP reads scale out via separate read-only replica processes following the master's log. See [LEXDB.md](LEXDB.md) and [LexDB performance](lexell/docs/lexdb/performance.md) for architecture and PostgreSQL 18 benchmarks.
 

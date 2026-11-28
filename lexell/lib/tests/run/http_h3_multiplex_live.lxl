@@ -1,0 +1,137 @@
+// http_h3_multiplex_live: multiplexed concurrent HTTP/3 requests on a single
+// QUIC connection, 200 KB response download over QUIC congestion control and
+// flow control, HEAD request, 404/405 status codes, and graceful stop.
+// Exits 77 if curl lacks HTTP/3 (nghttp3).
+// needs: ssl
+// expect: h3_download: len=200000 ok=true
+// expect: h3_head: 200
+// expect: h3_404: 404
+// expect: h3_405: 405
+// expect: h3_mux: ok=8
+// expect: h3_stop: bye
+import "task"
+import "net"
+import "tls"
+import "httpserver"
+import "proc"
+import "strings"
+import "../support/tlstest" as tt
+
+fn hasCurlH3(): bool {
+    var c = proc.command("curl", ["--version"])
+    match proc.output(&c) {
+        Ok(r) { return r.exit.ok() && strings.contains(&r.stdoutStr(), "nghttp3") }
+        Err(_) { return false }
+    }
+}
+
+type App = value record { name: str }
+
+fn bigDownload(app: &App, rq: mut &httpserver.Request, w: mut &httpserver.Response): Result[Unit, httpserver.Error] {
+    var b = array(200000, byte(0))
+    for i in 0..len(b) { b[i] = byte(int('A') + (i % 26)) }
+    w.header("Content-Type", "application/octet-stream")
+    return w.write(&b)
+}
+
+fn item(app: &App, rq: mut &httpserver.Request, w: mut &httpserver.Response): Result[Unit, httpserver.Error] {
+    let id = rq.param("id")
+    return w.text(&("item=" + id + ":" + rq.proto))
+}
+
+fn stop(app: &App, rq: mut &httpserver.Request, w: mut &httpserver.Response): Result[Unit, httpserver.Error] {
+    rq.stopServer()
+    return w.text("bye")
+}
+
+type SrvArg = record {
+    ln: net.Listener
+    ctx: tls.Context
+}
+
+fn runServer(arg: SrvArg): int {
+    let SrvArg{ln: ln, ctx: ctx} = move(arg)
+    var r = httpserver.router[App]()
+    r.handle("GET /big", bigDownload)
+    r.handle("GET /items/{id}", item)
+    r.handle("GET /stop", stop)
+    var cfg = httpserver.defaults()
+    cfg.signals = false
+    cfg.h2 = true
+    cfg.h3 = true
+    cfg.maxConns = 64
+    cfg.drainMs = 2000
+    let _st = httpserver.serveTls(ln, ctx, App{name: "h3mux"}, r, cfg).unwrap()
+    return 0
+}
+
+fn main() {
+    if !hasCurlH3() { exit(77) }
+    tt.pki()
+
+    task.scope(fn(sc: mut &task.Scope) {
+        var o = tls.defaults()
+        o.certFile = tt.path("srv.pem")
+        o.keyFile = tt.path("srv.key")
+        o.alpn = "h2,http/1.1"
+        let sctx = tls.server(o).unwrap()
+        let ln = net.listen("127.0.0.1:0").unwrap()
+        let addr = ln.localAddr()
+        let port = addr[10..].clone()
+
+        let srv = sc.start(runServer, SrvArg{ln: ln, ctx: sctx})
+        task.sleep(30).unwrap()
+
+        let base = "https://127.0.0.1:" + port
+
+        // 1. 200 KB download over QUIC
+        var c1 = proc.command("curl", ["--http3-only", "-k", "-s", "--max-time", "8", base + "/big"])
+        let r1 = proc.output(&c1).unwrap()
+        if !r1.exit.ok() { panic("download failed: " + r1.stderrStr()) }
+        let body = r1.stdoutStr()
+        var ok = len(body) == 200000
+        if ok {
+            for i in 0..len(body) {
+                if body[i] != byte(int('A') + (i % 26)) { ok = false; break }
+            }
+        }
+        println("h3_download: len=" + len(body).toStr() + " ok=" + ok.toStr())
+
+        // 2. HEAD /big -> 200, empty body
+        var c2 = proc.command("curl", ["--http3-only", "-k", "-s", "-I", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "5", base + "/big"])
+        let r2 = proc.output(&c2).unwrap()
+        println("h3_head: " + r2.stdoutStr())
+
+        // 3. 404
+        var c3 = proc.command("curl", ["--http3-only", "-k", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "5", base + "/missing"])
+        let r3 = proc.output(&c3).unwrap()
+        println("h3_404: " + r3.stdoutStr())
+
+        // 4. 405
+        var c4 = proc.command("curl", ["--http3-only", "-k", "-s", "-X", "DELETE", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "5", base + "/big"])
+        let r4 = proc.output(&c4).unwrap()
+        println("h3_405: " + r4.stdoutStr())
+
+        // 5. 8 concurrent multiplexed requests in one curl --parallel invocation (shares QUIC connection)
+        var args: []str = ["--http3-only", "-k", "-s", "--parallel", "--max-time", "8"]
+        for i in 0..8 {
+            append(mut &args, base + "/items/" + i.toStr())
+        }
+        var c5 = proc.command("curl", args)
+        let r5 = proc.output(&c5).unwrap()
+        if !r5.exit.ok() { panic("mux failed: " + r5.stderrStr()) }
+        let muxOut = r5.stdoutStr()
+        var muxOk = 0
+        for i in 0..8 {
+            if strings.contains(&muxOut, &("item=" + i.toStr() + ":HTTP/3.0")) { muxOk += 1 }
+        }
+        println("h3_mux: ok=" + muxOk.toStr())
+
+        // 6. Stop
+        var c6 = proc.command("curl", ["--http3-only", "-k", "-s", "--max-time", "5", base + "/stop"])
+        let r6 = proc.output(&c6).unwrap()
+        println("h3_stop: " + r6.stdoutStr())
+
+        let _rc = srv.wait().unwrap()
+    })
+}

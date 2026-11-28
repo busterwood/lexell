@@ -1,0 +1,1348 @@
+// quic_wire: QUIC v1 (RFC 9000) wire codec — variable-length integers,
+// packet headers, frames, and transport parameters.
+
+// ---------------------------------------------------------------- errors & constants
+
+// Transport error codes (RFC 9000 section 20.1).
+pub const NO_ERROR = 0
+pub const INTERNAL_ERROR = 1
+pub const CONNECTION_REFUSED = 2
+pub const FLOW_CONTROL_ERROR = 3
+pub const STREAM_LIMIT_ERROR = 4
+pub const STREAM_STATE_ERROR = 5
+pub const FINAL_SIZE_ERROR = 6
+pub const FRAME_ENCODING_ERROR = 7
+pub const TRANSPORT_PARAMETER_ERROR = 8
+pub const CONNECTION_ID_LIMIT_ERROR = 9
+pub const PROTOCOL_VIOLATION = 10
+pub const INVALID_TOKEN = 11
+pub const APPLICATION_ERROR = 12
+pub const CRYPTO_BUFFER_EXCEEDED = 13
+pub const KEY_UPDATE_ERROR = 14
+pub const AEAD_LIMIT_REACHED = 15
+pub const NO_VIABLE_PATH = 16
+pub const CRYPTO_ERROR = 0x100
+
+pub type WireError = value record {
+    pub code: int
+    pub frameType: int
+    pub msg: str
+}
+
+pub const VERSION_1 = 1
+
+const MAX_VARINT = 4611686018427387903        // 2^62 - 1
+const MAX_STREAMS_LIMIT = 1152921504606846976 // 2^60
+const MAX_ACK_RANGES = 256
+
+fn wireErr(code: int, frameType: int, msg: &str): WireError {
+    return WireError{code: code, frameType: frameType, msg: msg.clone()}
+}
+
+fn copyBytes(b: &[byte], off: int, n: int): []byte {
+    if n <= 0 { return [] }
+    var out = array(n, byte(0))
+    for i in 0..n { out[i] = b[off + i] }
+    return out
+}
+
+fn appendSlice(dst: mut &[]byte, src: &[byte]) {
+    let n = len(src)
+    if n <= 0 { return }
+    let at = bytesGrow(dst, n)
+    for i in 0..n { dst[at + i] = src[i] }
+}
+
+fn appendStrBytes(dst: mut &[]byte, s: &str) {
+    let n = len(s)
+    if n <= 0 { return }
+    let at = bytesGrow(dst, n)
+    for i in 0..n { dst[at + i] = s[i] }
+}
+
+fn putU32(out: mut &[]byte, v: int) {
+    let at = bytesGrow(out, 4)
+    out[at] = byte((v >> 24) & 0xff)
+    out[at + 1] = byte((v >> 16) & 0xff)
+    out[at + 2] = byte((v >> 8) & 0xff)
+    out[at + 3] = byte(v & 0xff)
+}
+
+fn readU32(b: &[byte], off: int): int {
+    return (int(b[off]) << 24) | (int(b[off + 1]) << 16) | (int(b[off + 2]) << 8) | int(b[off + 3])
+}
+
+// ---------------------------------------------------------------- varints (RFC 9000 section 16)
+
+pub fn varintLen(v: int): int {
+    if v < 64 { return 1 }
+    if v < 16384 { return 2 }
+    if v < 1073741824 { return 4 }
+    return 8
+}
+
+pub fn putVarint(out: mut &[]byte, v: int) {
+    if v < 64 {
+        append(out, byte(v & 0x3f))
+        return
+    }
+    if v < 16384 {
+        let at = bytesGrow(out, 2)
+        out[at] = byte(0x40 | ((v >> 8) & 0x3f))
+        out[at + 1] = byte(v & 0xff)
+        return
+    }
+    if v < 1073741824 {
+        let at = bytesGrow(out, 4)
+        out[at] = byte(0x80 | ((v >> 24) & 0x3f))
+        out[at + 1] = byte((v >> 16) & 0xff)
+        out[at + 2] = byte((v >> 8) & 0xff)
+        out[at + 3] = byte(v & 0xff)
+        return
+    }
+    let at = bytesGrow(out, 8)
+    out[at] = byte(0xc0 | ((v >> 56) & 0x3f))
+    out[at + 1] = byte((v >> 48) & 0xff)
+    out[at + 2] = byte((v >> 40) & 0xff)
+    out[at + 3] = byte((v >> 32) & 0xff)
+    out[at + 4] = byte((v >> 24) & 0xff)
+    out[at + 5] = byte((v >> 16) & 0xff)
+    out[at + 6] = byte((v >> 8) & 0xff)
+    out[at + 7] = byte(v & 0xff)
+}
+
+// Always encodes in the 2-byte form (v < 16384), for a Length field filled in later.
+pub fn putVarint2(out: mut &[]byte, v: int) {
+    let at = bytesGrow(out, 2)
+    out[at] = byte(0x40 | ((v >> 8) & 0x3f))
+    out[at + 1] = byte(v & 0xff)
+}
+
+// Overwrites a 2-byte varint in place.
+pub fn setVarint2(buf: mut &[]byte, at: int, v: int) {
+    buf[at] = byte(0x40 | ((v >> 8) & 0x3f))
+    buf[at + 1] = byte(v & 0xff)
+}
+
+// Decodes a variable-length integer at b[at..], advancing at. Returns None if truncated.
+pub fn readVarint(b: &[byte], at: mut &int): Option[int] {
+    let pos: int = at
+    if pos < 0 || pos >= len(b) { return None }
+    let first = int(b[pos])
+    let n = 1 << (first >> 6)
+    if len(b) - pos < n { return None }
+    var v = first & 0x3f
+    for i in 1..n {
+        v = (v << 8) | int(b[pos + i])
+    }
+    at = pos + n
+    return Some(v)
+}
+
+// ---------------------------------------------------------------- packet headers (RFC 9000 section 17)
+
+pub type PacketType = value closed {
+    Initial
+    ZeroRtt
+    Handshake
+    Retry
+    VersionNegotiation
+    Short
+}
+
+pub type Header = record {
+    pub ty: PacketType
+    pub version: int
+    pub dcid: []byte
+    pub scid: []byte
+    pub token: []byte
+    pub length: int
+    pub pnOffset: int
+    pub size: int
+}
+
+pub fn isSupported(version: int): bool {
+    return version == VERSION_1
+}
+
+pub fn parseHeader(b: &[byte], shortDcidLen: int): Result[Header, WireError] {
+    if len(b) == 0 {
+        return Err(wireErr(PROTOCOL_VIOLATION, 0, "empty packet"))
+    }
+    let first = int(b[0])
+    if (first & 0x80) == 0 {
+        // Short header (1-RTT)
+        if (first & 0x40) == 0 {
+            return Err(wireErr(PROTOCOL_VIOLATION, 0, "short header missing fixed bit"))
+        }
+        if shortDcidLen < 0 || shortDcidLen > 20 {
+            return Err(wireErr(PROTOCOL_VIOLATION, 0, "invalid short dcid length"))
+        }
+        if len(b) - 1 < shortDcidLen {
+            return Err(wireErr(PROTOCOL_VIOLATION, 0, "truncated short header"))
+        }
+        let dcid = copyBytes(b, 1, shortDcidLen)
+        let pnOff = 1 + shortDcidLen
+        return Ok(Header{
+            ty: PacketType.Short,
+            version: 0,
+            dcid: dcid,
+            scid: [],
+            token: [],
+            length: len(b) - pnOff,
+            pnOffset: pnOff,
+            size: len(b),
+        })
+    }
+
+    // Long header: invariant fields (first byte + 4-byte version + dcid + scid)
+    if len(b) < 6 {
+        return Err(wireErr(PROTOCOL_VIOLATION, 0, "truncated long header"))
+    }
+    let version = readU32(b, 1)
+    let dcidLen = int(b[5])
+    if version == VERSION_1 && dcidLen > 20 {
+        return Err(wireErr(PROTOCOL_VIOLATION, 0, "dcid length exceeds 20"))
+    }
+    if len(b) - 6 < dcidLen + 1 {
+        return Err(wireErr(PROTOCOL_VIOLATION, 0, "truncated long header dcid"))
+    }
+    let dcid = copyBytes(b, 6, dcidLen)
+    let scidLen = int(b[6 + dcidLen])
+    if version == VERSION_1 && scidLen > 20 {
+        return Err(wireErr(PROTOCOL_VIOLATION, 0, "scid length exceeds 20"))
+    }
+    var pos = 7 + dcidLen
+    if len(b) - pos < scidLen {
+        return Err(wireErr(PROTOCOL_VIOLATION, 0, "truncated long header scid"))
+    }
+    let scid = copyBytes(b, pos, scidLen)
+    pos += scidLen
+
+    if version == 0 {
+        // Version Negotiation (fixed bit is not checked)
+        if (len(b) - pos) % 4 != 0 {
+            return Err(wireErr(PROTOCOL_VIOLATION, 0, "malformed version negotiation packet"))
+        }
+        return Ok(Header{
+            ty: PacketType.VersionNegotiation,
+            version: 0,
+            dcid: dcid,
+            scid: scid,
+            token: [],
+            length: len(b) - pos,
+            pnOffset: pos,
+            size: len(b),
+        })
+    }
+
+    if !isSupported(version) {
+        return Ok(Header{
+            ty: PacketType.Initial,
+            version: version,
+            dcid: dcid,
+            scid: scid,
+            token: [],
+            length: 0,
+            pnOffset: 0,
+            size: len(b),
+        })
+    }
+
+    // QUIC v1 long header
+    if (first & 0x40) == 0 {
+        return Err(wireErr(PROTOCOL_VIOLATION, 0, "long header missing fixed bit"))
+    }
+    let typeBits = (first >> 4) & 0x03
+    if typeBits == 3 {
+        // Retry: remaining bytes are Retry Token + 16-byte Retry Integrity Tag
+        if len(b) - pos < 16 {
+            return Err(wireErr(PROTOCOL_VIOLATION, 0, "truncated retry packet"))
+        }
+        let tokLen = len(b) - pos - 16
+        let tok = copyBytes(b, pos, tokLen)
+        return Ok(Header{
+            ty: PacketType.Retry,
+            version: version,
+            dcid: dcid,
+            scid: scid,
+            token: tok,
+            length: 0,
+            pnOffset: 0,
+            size: len(b),
+        })
+    }
+
+    var ty = PacketType.Initial
+    var tok: []byte = []
+    if typeBits == 0 {
+        ty = PacketType.Initial
+        let tokLen = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(PROTOCOL_VIOLATION, 0, "truncated initial token length")) }
+        }
+        if len(b) - pos < tokLen {
+            return Err(wireErr(PROTOCOL_VIOLATION, 0, "truncated initial token"))
+        }
+        tok = copyBytes(b, pos, tokLen)
+        pos += tokLen
+    } else if typeBits == 1 {
+        ty = PacketType.ZeroRtt
+    } else {
+        ty = PacketType.Handshake
+    }
+
+    let pktLen = match readVarint(b, mut &pos) {
+        Some(v) { v }
+        None { return Err(wireErr(PROTOCOL_VIOLATION, 0, "truncated long header length")) }
+    }
+    if len(b) - pos < pktLen {
+        return Err(wireErr(PROTOCOL_VIOLATION, 0, "truncated long header payload"))
+    }
+    return Ok(Header{
+        ty: ty,
+        version: version,
+        dcid: dcid,
+        scid: scid,
+        token: tok,
+        length: pktLen,
+        pnOffset: pos,
+        size: pos + pktLen,
+    })
+}
+
+// RFC 9000 Appendix A.3 packet number decoding. largest = -1 when none received.
+pub fn decodePacketNumber(largest: int, truncated: int, pnLen: int): int {
+    let expected = largest + 1
+    let pnWin = 1 << (pnLen * 8)
+    let pnHwin = pnWin >> 1
+    let pnMask = pnWin - 1
+    let candidate = (expected - (expected & pnMask)) | (truncated & pnMask)
+    if candidate <= expected - pnHwin && candidate < (1 << 62) - pnWin {
+        return candidate + pnWin
+    }
+    if candidate > expected + pnHwin && candidate >= pnWin {
+        return candidate - pnWin
+    }
+    return candidate
+}
+
+// RFC 9000 section 17.1 / Appendix A.2: 1..4 bytes. largestAcked = -1 when none.
+pub fn packetNumberLen(pn: int, largestAcked: int): int {
+    let numUnacked = if largestAcked < 0 { pn + 1 } else { pn - largestAcked }
+    if numUnacked < 128 { return 1 }
+    if numUnacked < 32768 { return 2 }
+    if numUnacked < 8388608 { return 3 }
+    return 4
+}
+
+// Writes a long header with a 2-byte Length placeholder; returns the offset of the Length field.
+pub fn putLongHeader(out: mut &[]byte, ty: PacketType, version: int, dcid: &[byte], scid: &[byte], token: &[byte], pnLen: int): int {
+    let typeBits = match ty {
+        PacketType.Initial { 0 }
+        PacketType.ZeroRtt { 1 }
+        PacketType.Handshake { 2 }
+        PacketType.Retry { 3 }
+        PacketType.VersionNegotiation { 0 }
+        PacketType.Short { 0 }
+    }
+    let first = 0x80 | 0x40 | (typeBits << 4) | ((pnLen - 1) & 0x03)
+    append(out, byte(first))
+    putU32(out, version)
+    append(out, byte(len(dcid) & 0xff))
+    appendSlice(out, dcid)
+    append(out, byte(len(scid) & 0xff))
+    appendSlice(out, scid)
+    match ty {
+        PacketType.Initial {
+            putVarint(out, len(token))
+            appendSlice(out, token)
+        }
+        else {}
+    }
+    let lenOff = len(out)
+    putVarint2(out, 0)
+    return lenOff
+}
+
+pub fn putShortHeader(out: mut &[]byte, dcid: &[byte], pnLen: int, keyPhase: bool) {
+    let kp = if keyPhase { 0x04 } else { 0 }
+    let first = 0x40 | kp | ((pnLen - 1) & 0x03)
+    append(out, byte(first))
+    appendSlice(out, dcid)
+}
+
+// Writes the low pnLen bytes of pn in big-endian order.
+pub fn putPacketNumber(out: mut &[]byte, pn: int, pnLen: int) {
+    let at = bytesGrow(out, pnLen)
+    for i in 0..pnLen {
+        let shift = (pnLen - 1 - i) * 8
+        out[at + i] = byte((pn >> shift) & 0xff)
+    }
+}
+
+// Builds a Version Negotiation packet with the given dcid (= client's scid),
+// scid (= client's dcid), and supported versions.
+pub fn versionNegotiation(dcid: &[byte], scid: &[byte], versions: &[]int): []byte {
+    var out: []byte = withCapacity(7 + len(dcid) + len(scid) + len(versions) * 4)
+    append(mut &out, byte(0xc0))
+    putU32(mut &out, 0)
+    append(mut &out, byte(len(dcid) & 0xff))
+    appendSlice(mut &out, dcid)
+    append(mut &out, byte(len(scid) & 0xff))
+    appendSlice(mut &out, scid)
+    for v in versions {
+        putU32(mut &out, v)
+    }
+    return out
+}
+
+// ---------------------------------------------------------------- frames (RFC 9000 section 19)
+
+pub type AckRange = value record {
+    pub lo: int
+    pub hi: int
+}
+
+pub type Frame = closed {
+    Padding(int)
+    Ping
+    Ack { delay: int; ranges: []AckRange; ecn: bool; ect0: int; ect1: int; ce: int }
+    ResetStream { id: int; code: int; finalSize: int }
+    StopSending { id: int; code: int }
+    Crypto { offset: int; at: int; n: int }
+    NewToken { token: []byte }
+    Stream { id: int; offset: int; at: int; n: int; fin: bool }
+    MaxData(int)
+    MaxStreamData { id: int; max: int }
+    MaxStreams { bidi: bool; max: int }
+    DataBlocked(int)
+    StreamDataBlocked { id: int; limit: int }
+    StreamsBlocked { bidi: bool; limit: int }
+    NewConnectionId { seq: int; retirePriorTo: int; cid: []byte; resetToken: []byte }
+    RetireConnectionId(int)
+    PathChallenge([]byte)
+    PathResponse([]byte)
+    ConnectionClose { app: bool; code: int; frameType: int; reason: str }
+    HandshakeDone
+}
+
+pub fn parseFrame(b: &[byte], at: mut &int): Result[Frame, WireError] {
+    var pos: int = at
+    if pos < 0 || pos >= len(b) {
+        return Err(wireErr(FRAME_ENCODING_ERROR, 0, "empty frame buffer"))
+    }
+    let fty = match readVarint(b, mut &pos) {
+        Some(v) { v }
+        None { return Err(wireErr(FRAME_ENCODING_ERROR, 0, "truncated frame type")) }
+    }
+
+    if fty == 0x00 {
+        var n = 1
+        while pos < len(b) && b[pos] == byte(0) {
+            pos += 1
+            n += 1
+        }
+        at = pos
+        return Ok(Frame.Padding(n))
+    }
+
+    if fty == 0x01 {
+        at = pos
+        return Ok(Frame.Ping)
+    }
+
+    if fty == 0x02 || fty == 0x03 {
+        let largest = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated ack largest")) }
+        }
+        let delay = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated ack delay")) }
+        }
+        let rangeCount = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated ack range count")) }
+        }
+        if rangeCount >= MAX_ACK_RANGES {
+            return Err(wireErr(FRAME_ENCODING_ERROR, fty, "too many ack ranges"))
+        }
+        let firstRange = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated ack first range")) }
+        }
+        if firstRange > largest {
+            return Err(wireErr(FRAME_ENCODING_ERROR, fty, "ack first range underflow"))
+        }
+        var smallest = largest - firstRange
+        var ranges: []AckRange = withCapacity(rangeCount + 1)
+        append(mut &ranges, AckRange{lo: smallest, hi: largest})
+        for _i in 0..rangeCount {
+            let gap = match readVarint(b, mut &pos) {
+                Some(v) { v }
+                None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated ack gap")) }
+            }
+            let ackRange = match readVarint(b, mut &pos) {
+                Some(v) { v }
+                None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated ack range")) }
+            }
+            if smallest < 2 || gap > smallest - 2 {
+                return Err(wireErr(FRAME_ENCODING_ERROR, fty, "ack gap underflow"))
+            }
+            let hi = smallest - gap - 2
+            if ackRange > hi {
+                return Err(wireErr(FRAME_ENCODING_ERROR, fty, "ack range underflow"))
+            }
+            smallest = hi - ackRange
+            append(mut &ranges, AckRange{lo: smallest, hi: hi})
+        }
+        var ecn = false
+        var ect0 = 0
+        var ect1 = 0
+        var ce = 0
+        if fty == 0x03 {
+            ecn = true
+            ect0 = match readVarint(b, mut &pos) {
+                Some(v) { v }
+                None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated ack ect0")) }
+            }
+            ect1 = match readVarint(b, mut &pos) {
+                Some(v) { v }
+                None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated ack ect1")) }
+            }
+            ce = match readVarint(b, mut &pos) {
+                Some(v) { v }
+                None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated ack ce")) }
+            }
+        }
+        at = pos
+        return Ok(Frame.Ack{delay: delay, ranges: ranges, ecn: ecn, ect0: ect0, ect1: ect1, ce: ce})
+    }
+
+    if fty == 0x04 {
+        let id = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated reset_stream id")) }
+        }
+        let code = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated reset_stream code")) }
+        }
+        let finalSize = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated reset_stream final_size")) }
+        }
+        at = pos
+        return Ok(Frame.ResetStream{id: id, code: code, finalSize: finalSize})
+    }
+
+    if fty == 0x05 {
+        let id = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated stop_sending id")) }
+        }
+        let code = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated stop_sending code")) }
+        }
+        at = pos
+        return Ok(Frame.StopSending{id: id, code: code})
+    }
+
+    if fty == 0x06 {
+        let offset = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated crypto offset")) }
+        }
+        let n = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated crypto length")) }
+        }
+        if n > len(b) - pos {
+            return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated crypto data"))
+        }
+        if offset > MAX_VARINT - n {
+            return Err(wireErr(FRAME_ENCODING_ERROR, fty, "crypto offset overflow"))
+        }
+        let dataAt = pos
+        at = pos + n
+        return Ok(Frame.Crypto{offset: offset, at: dataAt, n: n})
+    }
+
+    if fty == 0x07 {
+        let n = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated new_token length")) }
+        }
+        if n == 0 {
+            return Err(wireErr(FRAME_ENCODING_ERROR, fty, "empty new_token"))
+        }
+        if n > len(b) - pos {
+            return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated new_token data"))
+        }
+        let tok = copyBytes(b, pos, n)
+        at = pos + n
+        return Ok(Frame.NewToken{token: tok})
+    }
+
+    if fty >= 0x08 && fty <= 0x0f {
+        let hasOff = (fty & 0x04) != 0
+        let hasLen = (fty & 0x02) != 0
+        let fin = (fty & 0x01) != 0
+        let id = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated stream id")) }
+        }
+        var offset = 0
+        if hasOff {
+            offset = match readVarint(b, mut &pos) {
+                Some(v) { v }
+                None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated stream offset")) }
+            }
+        }
+        var n = len(b) - pos
+        if hasLen {
+            n = match readVarint(b, mut &pos) {
+                Some(v) { v }
+                None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated stream length")) }
+            }
+            if n > len(b) - pos {
+                return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated stream data"))
+            }
+        }
+        if offset > MAX_VARINT - n {
+            return Err(wireErr(FRAME_ENCODING_ERROR, fty, "stream offset overflow"))
+        }
+        let dataAt = pos
+        at = pos + n
+        return Ok(Frame.Stream{id: id, offset: offset, at: dataAt, n: n, fin: fin})
+    }
+
+    if fty == 0x10 {
+        let m = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated max_data")) }
+        }
+        at = pos
+        return Ok(Frame.MaxData(m))
+    }
+
+    if fty == 0x11 {
+        let id = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated max_stream_data id")) }
+        }
+        let m = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated max_stream_data max")) }
+        }
+        at = pos
+        return Ok(Frame.MaxStreamData{id: id, max: m})
+    }
+
+    if fty == 0x12 || fty == 0x13 {
+        let m = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated max_streams")) }
+        }
+        if m > MAX_STREAMS_LIMIT {
+            return Err(wireErr(FRAME_ENCODING_ERROR, fty, "max_streams exceeds 2^60"))
+        }
+        at = pos
+        return Ok(Frame.MaxStreams{bidi: fty == 0x12, max: m})
+    }
+
+    if fty == 0x14 {
+        let lim = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated data_blocked")) }
+        }
+        at = pos
+        return Ok(Frame.DataBlocked(lim))
+    }
+
+    if fty == 0x15 {
+        let id = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated stream_data_blocked id")) }
+        }
+        let lim = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated stream_data_blocked limit")) }
+        }
+        at = pos
+        return Ok(Frame.StreamDataBlocked{id: id, limit: lim})
+    }
+
+    if fty == 0x16 || fty == 0x17 {
+        let lim = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated streams_blocked")) }
+        }
+        if lim > MAX_STREAMS_LIMIT {
+            return Err(wireErr(FRAME_ENCODING_ERROR, fty, "streams_blocked exceeds 2^60"))
+        }
+        at = pos
+        return Ok(Frame.StreamsBlocked{bidi: fty == 0x16, limit: lim})
+    }
+
+    if fty == 0x18 {
+        let seq = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated new_connection_id seq")) }
+        }
+        let retirePriorTo = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated new_connection_id retire")) }
+        }
+        if retirePriorTo > seq {
+            return Err(wireErr(FRAME_ENCODING_ERROR, fty, "retire_prior_to exceeds sequence_number"))
+        }
+        if pos >= len(b) {
+            return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated new_connection_id cid len"))
+        }
+        let cidLen = int(b[pos])
+        pos += 1
+        if cidLen < 1 || cidLen > 20 {
+            return Err(wireErr(FRAME_ENCODING_ERROR, fty, "invalid new_connection_id cid len"))
+        }
+        if len(b) - pos < cidLen + 16 {
+            return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated new_connection_id"))
+        }
+        let cid = copyBytes(b, pos, cidLen)
+        pos += cidLen
+        let resetToken = copyBytes(b, pos, 16)
+        at = pos + 16
+        return Ok(Frame.NewConnectionId{seq: seq, retirePriorTo: retirePriorTo, cid: cid, resetToken: resetToken})
+    }
+
+    if fty == 0x19 {
+        let seq = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated retire_connection_id")) }
+        }
+        at = pos
+        return Ok(Frame.RetireConnectionId(seq))
+    }
+
+    if fty == 0x1a {
+        if len(b) - pos < 8 {
+            return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated path_challenge"))
+        }
+        let data = copyBytes(b, pos, 8)
+        at = pos + 8
+        return Ok(Frame.PathChallenge(data))
+    }
+
+    if fty == 0x1b {
+        if len(b) - pos < 8 {
+            return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated path_response"))
+        }
+        let data = copyBytes(b, pos, 8)
+        at = pos + 8
+        return Ok(Frame.PathResponse(data))
+    }
+
+    if fty == 0x1c || fty == 0x1d {
+        let app = fty == 0x1d
+        let code = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated connection_close code")) }
+        }
+        var errFrame = 0
+        if !app {
+            errFrame = match readVarint(b, mut &pos) {
+                Some(v) { v }
+                None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated connection_close frame_type")) }
+            }
+        }
+        let rlen = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated connection_close reason len")) }
+        }
+        if rlen > len(b) - pos {
+            return Err(wireErr(FRAME_ENCODING_ERROR, fty, "truncated connection_close reason"))
+        }
+        let reason = if rlen > 0 { strFromBytes(&b[pos..pos + rlen]) } else { "" }
+        at = pos + rlen
+        return Ok(Frame.ConnectionClose{app: app, code: code, frameType: errFrame, reason: reason})
+    }
+
+    if fty == 0x1e {
+        at = pos
+        return Ok(Frame.HandshakeDone)
+    }
+
+    return Err(wireErr(FRAME_ENCODING_ERROR, fty, "unknown frame type"))
+}
+
+pub fn frameTypeOf(f: &Frame): int {
+    return match f {
+        Frame.Padding(_) { 0x00 }
+        Frame.Ping { 0x01 }
+        Frame.Ack(_, _, ecn, _, _, _) { if ecn { 0x03 } else { 0x02 } }
+        Frame.ResetStream(_, _, _) { 0x04 }
+        Frame.StopSending(_, _) { 0x05 }
+        Frame.Crypto(_, _, _) { 0x06 }
+        Frame.NewToken(_) { 0x07 }
+        Frame.Stream(_, _, _, _, _) { 0x08 }
+        Frame.MaxData(_) { 0x10 }
+        Frame.MaxStreamData(_, _) { 0x11 }
+        Frame.MaxStreams(bidi, _) { if bidi { 0x12 } else { 0x13 } }
+        Frame.DataBlocked(_) { 0x14 }
+        Frame.StreamDataBlocked(_, _) { 0x15 }
+        Frame.StreamsBlocked(bidi, _) { if bidi { 0x16 } else { 0x17 } }
+        Frame.NewConnectionId(_, _, _, _) { 0x18 }
+        Frame.RetireConnectionId(_) { 0x19 }
+        Frame.PathChallenge(_) { 0x1a }
+        Frame.PathResponse(_) { 0x1b }
+        Frame.ConnectionClose(app, _, _, _) { if app { 0x1d } else { 0x1c } }
+        Frame.HandshakeDone { 0x1e }
+    }
+}
+
+pub fn isAckEliciting(f: &Frame): bool {
+    return match f {
+        Frame.Padding(_) { false }
+        Frame.Ack(_, _, _, _, _, _) { false }
+        Frame.ConnectionClose(_, _, _, _) { false }
+        else { true }
+    }
+}
+
+// RFC 9000 section 12.4 table 3.
+pub fn allowedIn(f: &Frame, ty: PacketType): bool {
+    match ty {
+        PacketType.Short { return true }
+        PacketType.Retry { return false }
+        PacketType.VersionNegotiation { return false }
+        PacketType.Initial {
+            return match f {
+                Frame.Padding(_) { true }
+                Frame.Ping { true }
+                Frame.Ack(_, _, _, _, _, _) { true }
+                Frame.Crypto(_, _, _) { true }
+                Frame.ConnectionClose(app, _, _, _) { !app }
+                else { false }
+            }
+        }
+        PacketType.Handshake {
+            return match f {
+                Frame.Padding(_) { true }
+                Frame.Ping { true }
+                Frame.Ack(_, _, _, _, _, _) { true }
+                Frame.Crypto(_, _, _) { true }
+                Frame.ConnectionClose(app, _, _, _) { !app }
+                else { false }
+            }
+        }
+        PacketType.ZeroRtt {
+            return match f {
+                Frame.Ack(_, _, _, _, _, _) { false }
+                Frame.Crypto(_, _, _) { false }
+                Frame.NewToken(_) { false }
+                Frame.PathResponse(_) { false }
+                Frame.HandshakeDone { false }
+                else { true }
+            }
+        }
+    }
+}
+
+pub fn putAck(out: mut &[]byte, ranges: &[]AckRange, delay: int) {
+    if len(ranges) == 0 { return }
+    append(out, byte(0x02))
+    let r0 = ranges[0]
+    putVarint(out, r0.hi)
+    putVarint(out, delay)
+    putVarint(out, len(ranges) - 1)
+    putVarint(out, r0.hi - r0.lo)
+    var prevLo = r0.lo
+    for i in 1..len(ranges) {
+        let r = ranges[i]
+        let gap = prevLo - r.hi - 2
+        putVarint(out, gap)
+        putVarint(out, r.hi - r.lo)
+        prevLo = r.lo
+    }
+}
+
+pub fn ackLen(ranges: &[]AckRange, delay: int): int {
+    if len(ranges) == 0 { return 0 }
+    let r0 = ranges[0]
+    var total = 1 + varintLen(r0.hi) + varintLen(delay) + varintLen(len(ranges) - 1) + varintLen(r0.hi - r0.lo)
+    var prevLo = r0.lo
+    for i in 1..len(ranges) {
+        let r = ranges[i]
+        let gap = prevLo - r.hi - 2
+        total += varintLen(gap) + varintLen(r.hi - r.lo)
+        prevLo = r.lo
+    }
+    return total
+}
+
+pub fn putCryptoHeader(out: mut &[]byte, offset: int, n: int) {
+    append(out, byte(0x06))
+    putVarint(out, offset)
+    putVarint(out, n)
+}
+
+pub fn cryptoHeaderLen(offset: int, n: int): int {
+    return 1 + varintLen(offset) + varintLen(n)
+}
+
+pub fn putStreamHeader(out: mut &[]byte, id: int, offset: int, n: int, fin: bool, withLen: bool) {
+    var fty = 0x08
+    if offset > 0 { fty = fty | 0x04 }
+    if withLen { fty = fty | 0x02 }
+    if fin { fty = fty | 0x01 }
+    append(out, byte(fty))
+    putVarint(out, id)
+    if offset > 0 { putVarint(out, offset) }
+    if withLen { putVarint(out, n) }
+}
+
+pub fn streamHeaderLen(id: int, offset: int, n: int, withLen: bool): int {
+    var total = 1 + varintLen(id)
+    if offset > 0 { total += varintLen(offset) }
+    if withLen { total += varintLen(n) }
+    return total
+}
+
+pub fn putFrame(out: mut &[]byte, f: &Frame) {
+    match f {
+        Frame.Padding(n) {
+            if n > 0 {
+                let at = bytesGrow(out, n)
+                for i in 0..n { out[at + i] = byte(0) }
+            }
+        }
+        Frame.Ping {
+            append(out, byte(0x01))
+        }
+        Frame.Ack(delay, ranges, ecn, ect0, ect1, ce) {
+            if len(ranges) == 0 { return }
+            if !ecn {
+                putAck(out, ranges, delay)
+                return
+            }
+            append(out, byte(0x03))
+            let r0 = ranges[0]
+            putVarint(out, r0.hi)
+            putVarint(out, delay)
+            putVarint(out, len(ranges) - 1)
+            putVarint(out, r0.hi - r0.lo)
+            var prevLo = r0.lo
+            for i in 1..len(ranges) {
+                let r = ranges[i]
+                let gap = prevLo - r.hi - 2
+                putVarint(out, gap)
+                putVarint(out, r.hi - r.lo)
+                prevLo = r.lo
+            }
+            putVarint(out, ect0)
+            putVarint(out, ect1)
+            putVarint(out, ce)
+        }
+        Frame.ResetStream(id, code, finalSize) {
+            append(out, byte(0x04))
+            putVarint(out, id)
+            putVarint(out, code)
+            putVarint(out, finalSize)
+        }
+        Frame.StopSending(id, code) {
+            append(out, byte(0x05))
+            putVarint(out, id)
+            putVarint(out, code)
+        }
+        Frame.Crypto(offset, _at, n) {
+            putCryptoHeader(out, offset, n)
+        }
+        Frame.NewToken(tok) {
+            append(out, byte(0x07))
+            putVarint(out, len(tok))
+            appendSlice(out, tok)
+        }
+        Frame.Stream(id, offset, _at, n, fin) {
+            putStreamHeader(out, id, offset, n, fin, true)
+        }
+        Frame.MaxData(m) {
+            append(out, byte(0x10))
+            putVarint(out, m)
+        }
+        Frame.MaxStreamData(id, m) {
+            append(out, byte(0x11))
+            putVarint(out, id)
+            putVarint(out, m)
+        }
+        Frame.MaxStreams(bidi, m) {
+            append(out, byte(if bidi { 0x12 } else { 0x13 }))
+            putVarint(out, m)
+        }
+        Frame.DataBlocked(lim) {
+            append(out, byte(0x14))
+            putVarint(out, lim)
+        }
+        Frame.StreamDataBlocked(id, lim) {
+            append(out, byte(0x15))
+            putVarint(out, id)
+            putVarint(out, lim)
+        }
+        Frame.StreamsBlocked(bidi, lim) {
+            append(out, byte(if bidi { 0x16 } else { 0x17 }))
+            putVarint(out, lim)
+        }
+        Frame.NewConnectionId(seq, retirePriorTo, cid, resetToken) {
+            append(out, byte(0x18))
+            putVarint(out, seq)
+            putVarint(out, retirePriorTo)
+            append(out, byte(len(cid) & 0xff))
+            appendSlice(out, cid)
+            appendSlice(out, resetToken)
+        }
+        Frame.RetireConnectionId(seq) {
+            append(out, byte(0x19))
+            putVarint(out, seq)
+        }
+        Frame.PathChallenge(data) {
+            append(out, byte(0x1a))
+            appendSlice(out, data)
+        }
+        Frame.PathResponse(data) {
+            append(out, byte(0x1b))
+            appendSlice(out, data)
+        }
+        Frame.ConnectionClose(app, code, frameType, reason) {
+            if app {
+                append(out, byte(0x1d))
+                putVarint(out, code)
+                putVarint(out, len(reason))
+                appendStrBytes(out, reason)
+            } else {
+                append(out, byte(0x1c))
+                putVarint(out, code)
+                putVarint(out, frameType)
+                putVarint(out, len(reason))
+                appendStrBytes(out, reason)
+            }
+        }
+        Frame.HandshakeDone {
+            append(out, byte(0x1e))
+        }
+    }
+}
+
+pub fn frameLen(f: &Frame): int {
+    return match f {
+        Frame.Padding(n) { if n > 0 { n } else { 0 } }
+        Frame.Ping { 1 }
+        Frame.Ack(delay, ranges, ecn, ect0, ect1, ce) {
+            if len(ranges) == 0 {
+                0
+            } else if ecn {
+                ackLen(ranges, delay) + varintLen(ect0) + varintLen(ect1) + varintLen(ce)
+            } else {
+                ackLen(ranges, delay)
+            }
+        }
+        Frame.ResetStream(id, code, finalSize) { 1 + varintLen(id) + varintLen(code) + varintLen(finalSize) }
+        Frame.StopSending(id, code) { 1 + varintLen(id) + varintLen(code) }
+        Frame.Crypto(offset, _at, n) { cryptoHeaderLen(offset, n) }
+        Frame.NewToken(tok) { 1 + varintLen(len(tok)) + len(tok) }
+        Frame.Stream(id, offset, _at, n, _fin) { streamHeaderLen(id, offset, n, true) }
+        Frame.MaxData(m) { 1 + varintLen(m) }
+        Frame.MaxStreamData(id, m) { 1 + varintLen(id) + varintLen(m) }
+        Frame.MaxStreams(_bidi, m) { 1 + varintLen(m) }
+        Frame.DataBlocked(lim) { 1 + varintLen(lim) }
+        Frame.StreamDataBlocked(id, lim) { 1 + varintLen(id) + varintLen(lim) }
+        Frame.StreamsBlocked(_bidi, lim) { 1 + varintLen(lim) }
+        Frame.NewConnectionId(seq, retirePriorTo, cid, resetToken) { 1 + varintLen(seq) + varintLen(retirePriorTo) + 1 + len(cid) + len(resetToken) }
+        Frame.RetireConnectionId(seq) { 1 + varintLen(seq) }
+        Frame.PathChallenge(data) { 1 + len(data) }
+        Frame.PathResponse(data) { 1 + len(data) }
+        Frame.ConnectionClose(app, code, frameType, reason) {
+            if app {
+                1 + varintLen(code) + varintLen(len(reason)) + len(reason)
+            } else {
+                1 + varintLen(code) + varintLen(frameType) + varintLen(len(reason)) + len(reason)
+            }
+        }
+        Frame.HandshakeDone { 1 }
+    }
+}
+
+// ---------------------------------------------------------------- transport parameters (RFC 9000 section 18)
+
+const TP_ORIGINAL_DCID = 0x00
+const TP_MAX_IDLE_TIMEOUT = 0x01
+const TP_STATELESS_RESET_TOKEN = 0x02
+const TP_MAX_UDP_PAYLOAD_SIZE = 0x03
+const TP_INITIAL_MAX_DATA = 0x04
+const TP_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL = 0x05
+const TP_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE = 0x06
+const TP_INITIAL_MAX_STREAM_DATA_UNI = 0x07
+const TP_INITIAL_MAX_STREAMS_BIDI = 0x08
+const TP_INITIAL_MAX_STREAMS_UNI = 0x09
+const TP_ACK_DELAY_EXPONENT = 0x0a
+const TP_MAX_ACK_DELAY = 0x0b
+const TP_DISABLE_ACTIVE_MIGRATION = 0x0c
+const TP_PREFERRED_ADDRESS = 0x0d
+const TP_ACTIVE_CONNECTION_ID_LIMIT = 0x0e
+const TP_INITIAL_SCID = 0x0f
+const TP_RETRY_SCID = 0x10
+
+pub type TransportParams = record {
+    pub originalDcid: Option[[]byte]
+    pub maxIdleTimeout: int
+    pub statelessResetToken: Option[[]byte]
+    pub maxUdpPayloadSize: int
+    pub initialMaxData: int
+    pub initialMaxStreamDataBidiLocal: int
+    pub initialMaxStreamDataBidiRemote: int
+    pub initialMaxStreamDataUni: int
+    pub initialMaxStreamsBidi: int
+    pub initialMaxStreamsUni: int
+    pub ackDelayExponent: int
+    pub maxAckDelay: int
+    pub disableActiveMigration: bool
+    pub activeConnectionIdLimit: int
+    pub initialScid: Option[[]byte]
+    pub retryScid: Option[[]byte]
+}
+
+pub fn defaultParams(): TransportParams {
+    return TransportParams{
+        originalDcid: None,
+        maxIdleTimeout: 0,
+        statelessResetToken: None,
+        maxUdpPayloadSize: 65527,
+        initialMaxData: 0,
+        initialMaxStreamDataBidiLocal: 0,
+        initialMaxStreamDataBidiRemote: 0,
+        initialMaxStreamDataUni: 0,
+        initialMaxStreamsBidi: 0,
+        initialMaxStreamsUni: 0,
+        ackDelayExponent: 3,
+        maxAckDelay: 25,
+        disableActiveMigration: false,
+        activeConnectionIdLimit: 2,
+        initialScid: None,
+        retryScid: None,
+    }
+}
+
+fn putParamVarint(out: mut &[]byte, id: int, v: int) {
+    putVarint(out, id)
+    putVarint(out, varintLen(v))
+    putVarint(out, v)
+}
+
+fn putParamBytes(out: mut &[]byte, id: int, val: &[byte]) {
+    putVarint(out, id)
+    putVarint(out, len(val))
+    appendSlice(out, val)
+}
+
+pub fn encodeParams(p: &TransportParams): []byte {
+    var out: []byte = withCapacity(96)
+    match &p.originalDcid {
+        Some(b) { putParamBytes(mut &out, TP_ORIGINAL_DCID, b) }
+        None {}
+    }
+    if p.maxIdleTimeout != 0 {
+        putParamVarint(mut &out, TP_MAX_IDLE_TIMEOUT, p.maxIdleTimeout)
+    }
+    match &p.statelessResetToken {
+        Some(b) { putParamBytes(mut &out, TP_STATELESS_RESET_TOKEN, b) }
+        None {}
+    }
+    if p.maxUdpPayloadSize != 65527 {
+        putParamVarint(mut &out, TP_MAX_UDP_PAYLOAD_SIZE, p.maxUdpPayloadSize)
+    }
+    if p.initialMaxData != 0 {
+        putParamVarint(mut &out, TP_INITIAL_MAX_DATA, p.initialMaxData)
+    }
+    if p.initialMaxStreamDataBidiLocal != 0 {
+        putParamVarint(mut &out, TP_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL, p.initialMaxStreamDataBidiLocal)
+    }
+    if p.initialMaxStreamDataBidiRemote != 0 {
+        putParamVarint(mut &out, TP_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE, p.initialMaxStreamDataBidiRemote)
+    }
+    if p.initialMaxStreamDataUni != 0 {
+        putParamVarint(mut &out, TP_INITIAL_MAX_STREAM_DATA_UNI, p.initialMaxStreamDataUni)
+    }
+    if p.initialMaxStreamsBidi != 0 {
+        putParamVarint(mut &out, TP_INITIAL_MAX_STREAMS_BIDI, p.initialMaxStreamsBidi)
+    }
+    if p.initialMaxStreamsUni != 0 {
+        putParamVarint(mut &out, TP_INITIAL_MAX_STREAMS_UNI, p.initialMaxStreamsUni)
+    }
+    if p.ackDelayExponent != 3 {
+        putParamVarint(mut &out, TP_ACK_DELAY_EXPONENT, p.ackDelayExponent)
+    }
+    if p.maxAckDelay != 25 {
+        putParamVarint(mut &out, TP_MAX_ACK_DELAY, p.maxAckDelay)
+    }
+    if p.disableActiveMigration {
+        putVarint(mut &out, TP_DISABLE_ACTIVE_MIGRATION)
+        putVarint(mut &out, 0)
+    }
+    if p.activeConnectionIdLimit != 2 {
+        putParamVarint(mut &out, TP_ACTIVE_CONNECTION_ID_LIMIT, p.activeConnectionIdLimit)
+    }
+    match &p.initialScid {
+        Some(b) { putParamBytes(mut &out, TP_INITIAL_SCID, b) }
+        None {}
+    }
+    match &p.retryScid {
+        Some(b) { putParamBytes(mut &out, TP_RETRY_SCID, b) }
+        None {}
+    }
+    return out
+}
+
+fn readParamVarint(b: &[byte], start: int, end: int): Result[int, WireError] {
+    var pos = start
+    let v = match readVarint(b, mut &pos) {
+        Some(x) { x }
+        None { return Err(wireErr(TRANSPORT_PARAMETER_ERROR, 0, "truncated transport parameter integer")) }
+    }
+    if pos != end {
+        return Err(wireErr(TRANSPORT_PARAMETER_ERROR, 0, "malformed transport parameter integer"))
+    }
+    return Ok(v)
+}
+
+pub fn decodeParams(b: &[byte], fromServer: bool): Result[TransportParams, WireError] {
+    var p = defaultParams()
+    var seenLow = 0
+    var seenHigh: Map[int, bool] = newMap()
+    var pos = 0
+
+    while pos < len(b) {
+        let id = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(TRANSPORT_PARAMETER_ERROR, 0, "truncated transport parameter id")) }
+        }
+        if id < 62 {
+            let bit = 1 << id
+            if (seenLow & bit) != 0 {
+                return Err(wireErr(TRANSPORT_PARAMETER_ERROR, 0, "duplicate transport parameter"))
+            }
+            seenLow = seenLow | bit
+        } else {
+            if seenHigh.has(&id) {
+                return Err(wireErr(TRANSPORT_PARAMETER_ERROR, 0, "duplicate transport parameter"))
+            }
+            seenHigh.put(id, true)
+        }
+
+        let valLen = match readVarint(b, mut &pos) {
+            Some(v) { v }
+            None { return Err(wireErr(TRANSPORT_PARAMETER_ERROR, 0, "truncated transport parameter length")) }
+        }
+        if valLen > len(b) - pos {
+            return Err(wireErr(TRANSPORT_PARAMETER_ERROR, 0, "truncated transport parameter value"))
+        }
+        let valEnd = pos + valLen
+
+        if id == TP_ORIGINAL_DCID {
+            if !fromServer {
+                return Err(wireErr(TRANSPORT_PARAMETER_ERROR, 0, "server-only original_destination_connection_id"))
+            }
+            if valLen > 20 {
+                return Err(wireErr(TRANSPORT_PARAMETER_ERROR, 0, "original_destination_connection_id too long"))
+            }
+            p.originalDcid = Some(copyBytes(b, pos, valLen))
+        } else if id == TP_MAX_IDLE_TIMEOUT {
+            p.maxIdleTimeout = try readParamVarint(b, pos, valEnd)
+        } else if id == TP_STATELESS_RESET_TOKEN {
+            if !fromServer {
+                return Err(wireErr(TRANSPORT_PARAMETER_ERROR, 0, "server-only stateless_reset_token"))
+            }
+            if valLen != 16 {
+                return Err(wireErr(TRANSPORT_PARAMETER_ERROR, 0, "stateless_reset_token must be 16 bytes"))
+            }
+            p.statelessResetToken = Some(copyBytes(b, pos, 16))
+        } else if id == TP_MAX_UDP_PAYLOAD_SIZE {
+            let v = try readParamVarint(b, pos, valEnd)
+            if v < 1200 {
+                return Err(wireErr(TRANSPORT_PARAMETER_ERROR, 0, "max_udp_payload_size < 1200"))
+            }
+            p.maxUdpPayloadSize = v
+        } else if id == TP_INITIAL_MAX_DATA {
+            p.initialMaxData = try readParamVarint(b, pos, valEnd)
+        } else if id == TP_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL {
+            p.initialMaxStreamDataBidiLocal = try readParamVarint(b, pos, valEnd)
+        } else if id == TP_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE {
+            p.initialMaxStreamDataBidiRemote = try readParamVarint(b, pos, valEnd)
+        } else if id == TP_INITIAL_MAX_STREAM_DATA_UNI {
+            p.initialMaxStreamDataUni = try readParamVarint(b, pos, valEnd)
+        } else if id == TP_INITIAL_MAX_STREAMS_BIDI {
+            let v = try readParamVarint(b, pos, valEnd)
+            if v > MAX_STREAMS_LIMIT {
+                return Err(wireErr(TRANSPORT_PARAMETER_ERROR, 0, "initial_max_streams_bidi > 2^60"))
+            }
+            p.initialMaxStreamsBidi = v
+        } else if id == TP_INITIAL_MAX_STREAMS_UNI {
+            let v = try readParamVarint(b, pos, valEnd)
+            if v > MAX_STREAMS_LIMIT {
+                return Err(wireErr(TRANSPORT_PARAMETER_ERROR, 0, "initial_max_streams_uni > 2^60"))
+            }
+            p.initialMaxStreamsUni = v
+        } else if id == TP_ACK_DELAY_EXPONENT {
+            let v = try readParamVarint(b, pos, valEnd)
+            if v > 20 {
+                return Err(wireErr(TRANSPORT_PARAMETER_ERROR, 0, "ack_delay_exponent > 20"))
+            }
+            p.ackDelayExponent = v
+        } else if id == TP_MAX_ACK_DELAY {
+            let v = try readParamVarint(b, pos, valEnd)
+            if v >= 16384 {
+                return Err(wireErr(TRANSPORT_PARAMETER_ERROR, 0, "max_ack_delay >= 2^14"))
+            }
+            p.maxAckDelay = v
+        } else if id == TP_DISABLE_ACTIVE_MIGRATION {
+            if valLen != 0 {
+                return Err(wireErr(TRANSPORT_PARAMETER_ERROR, 0, "disable_active_migration must be empty"))
+            }
+            p.disableActiveMigration = true
+        } else if id == TP_PREFERRED_ADDRESS {
+            if !fromServer {
+                return Err(wireErr(TRANSPORT_PARAMETER_ERROR, 0, "server-only preferred_address"))
+            }
+            if valLen < 41 {
+                return Err(wireErr(TRANSPORT_PARAMETER_ERROR, 0, "truncated preferred_address"))
+            }
+            let cidLen = int(b[pos + 24])
+            if cidLen > 20 || valLen != 41 + cidLen {
+                return Err(wireErr(TRANSPORT_PARAMETER_ERROR, 0, "malformed preferred_address"))
+            }
+        } else if id == TP_ACTIVE_CONNECTION_ID_LIMIT {
+            let v = try readParamVarint(b, pos, valEnd)
+            if v < 2 {
+                return Err(wireErr(TRANSPORT_PARAMETER_ERROR, 0, "active_connection_id_limit < 2"))
+            }
+            p.activeConnectionIdLimit = v
+        } else if id == TP_INITIAL_SCID {
+            if valLen > 20 {
+                return Err(wireErr(TRANSPORT_PARAMETER_ERROR, 0, "initial_source_connection_id too long"))
+            }
+            p.initialScid = Some(copyBytes(b, pos, valLen))
+        } else if id == TP_RETRY_SCID {
+            if !fromServer {
+                return Err(wireErr(TRANSPORT_PARAMETER_ERROR, 0, "server-only retry_source_connection_id"))
+            }
+            if valLen > 20 {
+                return Err(wireErr(TRANSPORT_PARAMETER_ERROR, 0, "retry_source_connection_id too long"))
+            }
+            p.retryScid = Some(copyBytes(b, pos, valLen))
+        }
+        // Unknown/reserved parameter IDs are skipped.
+
+        pos = valEnd
+    }
+
+    return Ok(p)
+}

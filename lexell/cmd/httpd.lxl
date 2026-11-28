@@ -51,6 +51,7 @@ import "strings"
 import "postgres"
 import "sqlserver"
 import "httpserver" as http
+import "tls"
 import "pool"
 
 // What every handler gets: handles only, so a copy type; each connection's
@@ -148,7 +149,7 @@ fn routes(): http.Router[App] {
 // ---- main
 
 // Serves on ln until /shutdown, SIGTERM or SIGINT; then prints its counters.
-fn run(ln: net.Listener, size: int, worker: int) {
+fn run(ln: net.Listener, size: int, worker: int, tlsCert: &str, tlsKey: &str, h3: bool) {
     var pool: Option[postgres.Pool] = None
     var ms: Option[sqlserver.Pool] = None
     let which = os.envOr("LXL_DB", "postgres")
@@ -175,8 +176,26 @@ fn run(ln: net.Listener, size: int, worker: int) {
     }
     var cfg = http.defaults()
     cfg.maxConns = 30000                  // the gates hold 10,000 idle connections and more
+    cfg.h3 = h3
     let who = if worker >= 0 { "worker " + intToStr(worker) + ": " } else { "" }
-    match http.serve(ln, App{db: sharePg(&pool), ms: shareMs(&ms), worker: worker}, routes(), cfg) {
+    let app = App{db: sharePg(&pool), ms: shareMs(&ms), worker: worker}
+    var srvRes: Result[http.Stats, http.Error] = Err(http.error(500, "not started"))
+    if len(tlsCert) > 0 {
+        var o = tls.defaults()
+        o.certFile = tlsCert.clone()
+        o.keyFile = if len(tlsKey) > 0 { tlsKey.clone() } else { tlsCert.clone() }
+        o.alpn = "h2,http/1.1"
+        match tls.server(o) {
+            Ok(ctx) { srvRes = http.serveTls(ln, ctx, app, routes(), cfg) }
+            Err(e) {
+                eprintln("httpd: tls: " + e.toStr())
+                os.quit(1)
+            }
+        }
+    } else {
+        srvRes = http.serve(ln, app, routes(), cfg)
+    }
+    match srvRes {
         Ok(s) {
             var pg = ""
             match &pool {
@@ -215,7 +234,7 @@ fn listenOr(addr: &str, reuseport: bool): net.Listener {
 // WORKERS processes, supervised by this one (task.workersWith and the
 // server's policy: a worker that crashes after it serves is restarted, and
 // such crashes never make the supervisor give up).
-fn runWorkers(addr: &str, size: int, n: int, reuseport: bool) {
+fn runWorkers(addr: &str, size: int, n: int, reuseport: bool, tlsCert: &str, tlsKey: &str, h3: bool) {
     var lst: Option[net.Listener] = None
     var at: str = addr.clone()
     if reuseport {
@@ -236,10 +255,12 @@ fn runWorkers(addr: &str, size: int, n: int, reuseport: bool) {
     println("listening on " + at)
     println(intToStr(n) + " workers, " + (if reuseport { "a listener in each (reuseport)" } else { "one shared listener" }))
     io.flushStdout().unwrap()
+    let certCopy = tlsCert.clone()
+    let keyCopy = tlsKey.clone()
     let r = task.workersWith(n, http.workerPolicy(), fn(i: int) {
         task.watchSignals(&[task.SIGTERM, task.SIGINT])   // before anything: a stop is never lost
         let ln = if reuseport { listenOr(&at, true) } else { replace(mut &lst, None).unwrap() }
-        run(ln, size, i)
+        run(ln, size, i, &certCopy, &keyCopy, h3)
     })
     match r {
         Ok(ends) { for e in ends { println("stopped: " + e.toStr()) } }
@@ -252,22 +273,47 @@ fn runWorkers(addr: &str, size: int, n: int, reuseport: bool) {
 }
 
 fn main() {
-    let args = os.arguments()
-    let addr: &str = if len(args) > 0 { &args[0] } else { "127.0.0.1:8080" }
-    let size = if len(args) > 1 { strings.parseInt(&args[1]).unwrapOr(0) } else { 0 }
-    let n = if len(args) > 2 { strings.parseInt(&args[2]).unwrapOr(0) } else { 0 }
-    let mode: &str = if len(args) > 3 { &args[3] } else { "shared" }
+    let rawArgs = os.arguments()
+    var pos: []str = []
+    var tlsCert = ""
+    var tlsKey = ""
+    var h3 = false
+    var i = 0
+    while i < len(rawArgs) {
+        let a = &rawArgs[i]
+        if a == "--tls-cert" && i + 1 < len(rawArgs) {
+            tlsCert = rawArgs[i + 1].clone()
+            i += 2
+        } else if a == "--tls-key" && i + 1 < len(rawArgs) {
+            tlsKey = rawArgs[i + 1].clone()
+            i += 2
+        } else if a == "--h3" {
+            h3 = true
+            i += 1
+        } else {
+            append(mut &pos, rawArgs[i].clone())
+            i += 1
+        }
+    }
+    if h3 && len(tlsCert) == 0 {
+        eprintln("httpd: --h3 requires --tls-cert")
+        os.quit(2)
+    }
+    let addr: &str = if len(pos) > 0 { &pos[0] } else { "127.0.0.1:8080" }
+    let size = if len(pos) > 1 { strings.parseInt(&pos[1]).unwrapOr(0) } else { 0 }
+    let n = if len(pos) > 2 { strings.parseInt(&pos[2]).unwrapOr(0) } else { 0 }
+    let mode: &str = if len(pos) > 3 { &pos[3] } else { "shared" }
     if mode != "shared" && mode != "reuseport" {
         eprintln("httpd: MODE is shared or reuseport, not " + mode)
         os.quit(2)
     }
     if n > 0 {
-        runWorkers(&addr, size, n, mode == "reuseport")
+        runWorkers(&addr, size, n, mode == "reuseport", &tlsCert, &tlsKey, h3)
         return
     }
     task.watchSignals(&[task.SIGTERM, task.SIGINT])
     let ln = listenOr(&addr, false)
     println("listening on " + ln.localAddr())
     io.flushStdout().unwrap()
-    run(ln, size, -1)
+    run(ln, size, -1, &tlsCert, &tlsKey, h3)
 }

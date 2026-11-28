@@ -65,7 +65,8 @@ for leaks.
 | `task.lxl` | 702 | concurrent tasks on one thread: Scope, Future, Promise, Shared, all/any, yield, cancellation, sleep, deadlines; signals; worker processes |
 | `par.lxl` | 50 | par.map: a map over a slice on a pool of threads, of a closure the compiler proves pure (design/parallel.md) |
 | `net.lxl` | 1,118 | TCP over IPv4 and IPv6 for tasks: listen (also with SO_REUSEPORT), accept, connect, read, write; name lookup and dial |
-| `tls.lxl` | 1,151 | TLS 1.2 and 1.3 through OpenSSL 3: an engine over memory buffers, and connections over net sockets for tasks; client and server contexts, verification, pins, client certificates, ALPN (a client offers, a server selects) |
+| `udp.lxl` | 497 | non-blocking UDP over IPv4 and IPv6 for tasks (`bind`, `recvFrom`/`recvFromFor`, `sendTo`, `tryRecv`/`trySend`, `Sender`, truncation detection) via `lxllib_fd_wait` |
+| `tls.lxl` | 1,215 | TLS 1.2 and 1.3 through OpenSSL 3: an engine over memory buffers, connections over net sockets for tasks, and `QuicSsl` for QUIC; client and server contexts, verification, pins, client certificates, ALPN |
 | `proc.lxl` | 614 | other programs: start with pipes, a Command's environment, directory and streams; wait on a pidfd as a task; output, communicate, run; cancellation sends SIGTERM then SIGKILL; PATH lookup in the child's environment; optional process group |
 | `url.lxl` | 552 | URLs for http and https (RFC 3986): parse, resolve, percent-encoding, queries |
 | `hpack.lxl` | 496 | HPACK (RFC 7541) header compression and bounded decoding for HTTP/2, with static/dynamic tables and canonical Huffman coding |
@@ -73,8 +74,17 @@ for leaks.
 | `h2.lxl` | 412 | HTTP/2 (RFC 9113) shared constants, frame codecs, padding/CONTINUATION framing, header/trailer validation and TLS 1.2 cipher checks |
 | `h2client.lxl` | 1,653 | HTTP/2 multiplexed client connection engine (leader/follower over `net.Halves` + `tls.Engine`), flow control, streaming bodies and trailers |
 | `h2server.lxl` | 2,025 | HTTP/2 multiplexed server connection engine (full-duplex `net.Halves` + `tls.Engine`), flow control, graceful `GOAWAY` drain and DoS budgets |
+| `quic_crypto.lxl` | 587 | QUIC v1 (RFC 9001) Initial secrets, HKDF-Expand-Label, AEAD packet protection (AES-GCM, ChaCha20-Poly1305), header protection and key update |
+| `quic_tls.lxl` | 311 | TLS 1.3 handshake bridge for QUIC via OpenSSL 3.5+'s `SSL_set_quic_tls_cbs` |
+| `quic_wire.lxl` | 1,348 | QUIC v1 (RFC 9000) wire codec: varints, long/short headers, packet numbers, all frame types and transport parameters |
+| `quic_recovery.lxl` | 791 | QUIC (RFC 9002) RTT estimation, packet/time-threshold loss detection, PTO and NewReno congestion control |
+| `quic_stream.lxl` | 755 | QUIC `RangeSet`, out-of-order `RecvBuf` with flow control/final size, and retransmission-aware `SendBuf` |
+| `quic.lxl` | 1,575 | sans-IO QUIC v1 server transport (`accept`, `recv`, `send`, `timeoutAt`/`onTimeout`, streams, flow control, anti-amplification, close/drain) |
+| `qpack.lxl` | 488 | QPACK (RFC 9204) static-table header compression, bounded decoding and encoder/decoder stream validation |
+| `h3.lxl` | 396 | HTTP/3 (RFC 9114) frame codecs, SETTINGS, GOAWAY and request header validation |
+| `h3server.lxl` | 1,201 | HTTP/3 multiplexed server endpoint over UDP + `quic.Conn`, with a `Stream` API matching `h2server.Stream` |
 | `http.lxl` | 2,146 | an HTTP/1.1 and HTTP/2 client for http and https (ALPN `h2` + `h2c`, multiplexed pool, strict framing, redirects, retries, deadlines) and the head parsing the server shares |
-| `httpserver.lxl` | 4,286 | an HTTPS and HTTP/1.1 + HTTP/2 server: TLS ALPN (`h2,http/1.1`) and opt-in `h2c`, Go 1.22 routing, middleware, streaming bodies, forms and multipart, server-sent events, strict parsing, every limit and timeout, cancellation on hangup, request ids, access log, graceful drain |
+| `httpserver.lxl` | 5,012 | an HTTPS and HTTP/1.1 + HTTP/2 + HTTP/3 server: TLS ALPN (`h2,http/1.1`), opt-in `h2c` and `h3` (UDP/QUIC + `Alt-Svc`), Go 1.22 routing, middleware, streaming bodies, forms and multipart, server-sent events, strict parsing, every limit and timeout, cancellation on hangup, request ids, access log, graceful drain |
 | `sse.lxl` | 188 | a broadcast hub for server-sent events: Feed, Event, publish, a Cursor per subscriber, Last-Event-ID resume, wait with a keep-alive timeout |
 | `redis.lxl` | 1,380 | Redis over RESP2 and RESP3 for tasks: Config and redis:// URLs, Conn, Value/Pair, Pool/Lease; strings, hashes, lists, sets, pub/sub, SCAN and transactions; TLS and Unix sockets |
 | `markdown.lxl` | 2,626 | CommonMark 0.31.2: parse to a tree (arena of nodes, walker) and render HTML as cmark does; with `markdown_entities.lxl` (HTML5 entities) and `markdown_unicode.lxl` (punctuation, space, full case folding) |

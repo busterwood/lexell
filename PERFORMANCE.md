@@ -28,6 +28,7 @@ Method: wall times are best of N; instruction counts are user-mode
 | Decimal | Java, .NET | Faster than .NET on every operation (1.3 to 5.9 times); faster than Java on nine of ten (only slower on 19-digit cmp) |
 | HTTP/1.1 server | Go net/http, Node.js | Faster at 1, 10 and 100 clients: 1.6 times Go's requests a second, 1.4 to 1.5 times Node's (up to 203k req/s on one core, 5.3× lower p99 than Go at 100 clients) |
 | HTTP/2 server | Go net/http, Node.js | Faster than both Go and Node.js on every `h2c` and TLS case: 1.6 to 6.7 times Go and 1.1 to 3.5 times Node.js (up to 367k req/s `h2c` and 313k req/s TLS 1.3 on one core at 6.9–12.6 MB RSS) |
+| HTTP/3 server | Go `quic-go/http3` | Pure-Lexell QUIC v1 + QPACK + HTTP/3 on one core: faster than Go `quic-go` on every case (1.13× to 1.47×, up to 140k req/s at 12–13 MB RSS vs Go's 19–22 MB, zero errors) |
 | LexDB | PostgreSQL 18 | Moved to its own pages: see [LEXDB.md](LEXDB.md) for the high-level summary and [lexell/docs/lexdb/performance.md](lexell/docs/lexdb/performance.md) for full TPC-H, ClickBench, analytic, OLTP, materialized view, property graph, and bulk load tables |
 | Command-line tools | GNU grep, sort, tail, rg, eza | 1.9 times faster than GNU grep (and ahead of ripgrep with half the instructions) on `grep -c`, 1.4 times faster on `grep -o -w`, ahead of multi-threaded GNU `sort` (`0.96×` wall, `0.89×` instructions), 1.6–3.5 times faster than `eza`, level on `tail` |
 
@@ -367,6 +368,34 @@ Latency and server RSS at 10 × 10 (100 concurrent streams):
 | `h2c` latency p50 / p99 | 254 µs / 700 µs | 1,818 µs / 2,922 µs | 708 µs / 6,604 µs |
 | `tls` latency p50 / p99 | 307 µs / 690 µs | 1,894 µs / 2,955 µs | 916 µs / 6,213 µs |
 | `h2c` / `tls` server RSS | 6.9 MB / 12.6 MB | 16.5 MB / 17.3 MB | 161 MB / 162 MB |
+
+### HTTP/3 server
+
+Go's `quic-go/http3` (the QUIC + HTTP/3 stack used by Caddy and Traefik) is the reference:
+each server answers `GET /` with `"hello, world\n"` (`text/plain`) over QUIC v1 + TLS 1.3
+on one core (CPU 0; Lexell native `-O`, Go `GOMAXPROCS=1`). A neutral Go `quic-go/http3`
+load client runs on CPUs 4–7 and 12–15 (`GOMAXPROCS=8`) for 5 seconds per case, with `C`
+connections and `S` concurrent multiplexed streams per connection (`CxS`), verifying
+HTTP/3 status 200 and body length 13 on every reply (zero errors across all runs). Run by
+`cmd/http3_bench.py --servers lexell,go --cases 1x1,1x10,1x100,10x10 --seconds 5`.
+
+| conns × streams | Lexell, req/s | Go `quic-go`, req/s | Lexell / Go | Lexell p50 / p99 | Go p50 / p99 | Lexell / Go RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 × 1 | 23,169 | 16,990 | 1.36 | 40 µs / 77 µs | 54 µs / 131 µs | 11.9 MB / 19.4 MB |
+| 1 × 10 | 100,300 | 74,224 | 1.35 | 91 µs / 257 µs | 122 µs / 384 µs | 12.1 MB / 21.4 MB |
+| 1 × 100 | 130,425 | 115,281 | 1.13 | 726 µs / 2,331 µs | 805 µs / 1,575 µs | 12.5 MB / 21.1 MB |
+| 10 × 10 | 139,719 | 94,870 | 1.47 | 694 µs / 1,526 µs | 966 µs / 1,765 µs | 13.0 MB / 21.5 MB |
+
+**Why HTTP/3 throughput differs from HTTP/2 on loopback:** on localhost, HTTP/2 runs over
+kernel TCP (zero-copy loopback, 16 KiB TLS records, kernel ACK/congestion handling),
+whereas HTTP/3 runs the entire QUIC transport in userspace over UDP with per-packet AEAD,
+header protection, loss recovery, and UDP datagram syscalls. That explains why both Lexell
+and Go see lower single-stream `1 × 1` throughput on HTTP/3 than on HTTP/2 TLS (23.2k vs
+42.7k req/s for Lexell; 17.0k vs 26.6k for Go), and why `10 × 10` peaks at 140k req/s
+against HTTP/2 TLS's 317k req/s (though at `1 × 100`, cooperative response coalescing
+actually puts Lexell HTTP/3 slightly ahead of Lexell HTTP/2 TLS: 130.4k vs 128.8k req/s).
+Even without UDP GSO/GRO or `recvmmsg`/`sendmmsg`, Lexell's pure-Lexell QUIC + HTTP/3
+server beats Go's `quic-go/http3` on every case at ~60% of the RSS.
 
 ## Commands
 

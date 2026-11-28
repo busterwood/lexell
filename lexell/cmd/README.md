@@ -471,6 +471,7 @@ dynamically linked (glibc's resolver).
     compiler/out/lxlc cmd/httpd.lxl -o httpd && ./httpd 127.0.0.1:8080
     compiler/out/lxlc cmd/httpload.lxl -o httpload && ./httpload 127.0.0.1:8080 10 5
     ./httpd 127.0.0.1:8080 4 8                    # 8 workers, a pool of 4 each
+    ./httpd --tls-cert cert.pem --tls-key key.pem --h3 127.0.0.1:8443   # HTTPS + HTTP/2 + HTTP/3
     ./httpload -p 8 127.0.0.1:8080 256 5 /db
 
 `http_gate.py` is the gate: for the native and the C build (and Go's

@@ -1,0 +1,396 @@
+// h3: HTTP/3 (RFC 9114) frame codecs, unidirectional stream types, SETTINGS,
+// GOAWAY, and request/trailer validation.
+//
+// Shared by the HTTP/3 server endpoint (lib/h3server.lxl) and future client.
+// Frame headers and payloads use QUIC variable-length integers (quic_wire);
+// field sections use QPACK with static table only (lib/qpack.lxl); header
+// validation reuses lib/h2.lxl's RFC 9110/9113 rules.
+import "quic_wire"
+import "qpack"
+import "hpack"
+import "h2"
+
+// HTTP/3 error codes (RFC 9114 section 8.1).
+pub const ERR_NO_ERROR = 0x100
+pub const ERR_GENERAL_PROTOCOL_ERROR = 0x101
+pub const ERR_INTERNAL_ERROR = 0x102
+pub const ERR_STREAM_CREATION_ERROR = 0x103
+pub const ERR_CLOSED_CRITICAL_STREAM = 0x104
+pub const ERR_FRAME_UNEXPECTED = 0x105
+pub const ERR_FRAME_ERROR = 0x106
+pub const ERR_EXCESSIVE_LOAD = 0x107
+pub const ERR_ID_ERROR = 0x108
+pub const ERR_SETTINGS_ERROR = 0x109
+pub const ERR_MISSING_SETTINGS = 0x10a
+pub const ERR_REQUEST_REJECTED = 0x10b
+pub const ERR_REQUEST_CANCELLED = 0x10c
+pub const ERR_REQUEST_INCOMPLETE = 0x10d
+pub const ERR_MESSAGE_ERROR = 0x10e
+pub const ERR_CONNECT_ERROR = 0x10f
+pub const ERR_VERSION_FALLBACK = 0x110
+
+// Unidirectional stream types (RFC 9114 section 6.2, RFC 9204 section 4.2).
+pub const STREAM_CONTROL = 0x00
+pub const STREAM_PUSH = 0x01
+pub const STREAM_QPACK_ENCODER = 0x02
+pub const STREAM_QPACK_DECODER = 0x03
+
+// Frame types (RFC 9114 section 7.2).
+pub const FRAME_DATA = 0x00
+pub const FRAME_HEADERS = 0x01
+pub const FRAME_CANCEL_PUSH = 0x03
+pub const FRAME_SETTINGS = 0x04
+pub const FRAME_PUSH_PROMISE = 0x05
+pub const FRAME_GOAWAY = 0x07
+pub const FRAME_MAX_PUSH_ID = 0x0d
+
+// Settings identifiers (RFC 9114 section 7.2.4.1, RFC 9204 section 5).
+pub const SET_QPACK_MAX_TABLE_CAPACITY = 0x01
+pub const SET_MAX_FIELD_SECTION_SIZE = 0x06
+pub const SET_QPACK_BLOCKED_STREAMS = 0x07
+
+// HTTP/2 frame types reserved in HTTP/3 (must be rejected with H3_FRAME_UNEXPECTED).
+pub fn isReservedFrameType(ty: int): bool {
+    return ty == 0x02 || ty == 0x06 || ty == 0x08 || ty == 0x09
+}
+
+// HTTP/2 settings identifiers reserved in HTTP/3 (must be rejected with H3_SETTINGS_ERROR).
+pub fn isReservedSetting(id: int): bool {
+    return id == 0x02 || id == 0x03 || id == 0x04 || id == 0x05
+}
+
+// GREASE / reserved grease values of the form 0x1f * N + 0x21 (RFC 9114 section 7.2.8).
+pub fn isGrease(v: int): bool {
+    return v >= 0x21 && (v - 0x21) % 0x1f == 0
+}
+
+pub type Error = record {
+    pub code: int
+    pub msg: str
+}
+
+pub fn (e: &Error) toStr(): str {
+    return "h3(0x" + hexInt(e.code) + "): " + e.msg
+}
+
+fn hexInt(v: int): str {
+    if v == 0 { return "0" }
+    let dig = "0123456789abcdef"
+    var x = v
+    var rev: []byte = []
+    while x > 0 {
+        append(mut &rev, dig[x & 15])
+        x = x >> 4
+    }
+    var out: []byte = withCapacity(len(rev))
+    var i = len(rev) - 1
+    while i >= 0 {
+        append(mut &out, rev[i])
+        i -= 1
+    }
+    return strFromBytes(&out)
+}
+
+pub fn errorName(code: int): str {
+    if code == ERR_NO_ERROR { return "H3_NO_ERROR" }
+    if code == ERR_GENERAL_PROTOCOL_ERROR { return "H3_GENERAL_PROTOCOL_ERROR" }
+    if code == ERR_INTERNAL_ERROR { return "H3_INTERNAL_ERROR" }
+    if code == ERR_STREAM_CREATION_ERROR { return "H3_STREAM_CREATION_ERROR" }
+    if code == ERR_CLOSED_CRITICAL_STREAM { return "H3_CLOSED_CRITICAL_STREAM" }
+    if code == ERR_FRAME_UNEXPECTED { return "H3_FRAME_UNEXPECTED" }
+    if code == ERR_FRAME_ERROR { return "H3_FRAME_ERROR" }
+    if code == ERR_EXCESSIVE_LOAD { return "H3_EXCESSIVE_LOAD" }
+    if code == ERR_ID_ERROR { return "H3_ID_ERROR" }
+    if code == ERR_SETTINGS_ERROR { return "H3_SETTINGS_ERROR" }
+    if code == ERR_MISSING_SETTINGS { return "H3_MISSING_SETTINGS" }
+    if code == ERR_REQUEST_REJECTED { return "H3_REQUEST_REJECTED" }
+    if code == ERR_REQUEST_CANCELLED { return "H3_REQUEST_CANCELLED" }
+    if code == ERR_REQUEST_INCOMPLETE { return "H3_REQUEST_INCOMPLETE" }
+    if code == ERR_MESSAGE_ERROR { return "H3_MESSAGE_ERROR" }
+    if code == ERR_CONNECT_ERROR { return "H3_CONNECT_ERROR" }
+    if code == ERR_VERSION_FALLBACK { return "H3_VERSION_FALLBACK" }
+    return "H3_0x" + hexInt(code)
+}
+
+// ---------------------------------------------------------------- frame headers
+
+// A decoded HTTP/3 frame header: type, payload length, and the number of
+// bytes the header itself consumed from the input buffer.
+pub type FrameHeader = value record {
+    pub ty: int
+    pub length: int
+    pub hdrLen: int
+}
+
+// Reads an HTTP/3 frame header (type varint + length varint) from b[at..].
+// Returns None when b does not yet contain both varints (need more stream
+// data). Never panics.
+pub fn parseFrameHeader(b: &[byte], at: int): Option[FrameHeader] {
+    var p = at
+    let ty = match quic_wire.readVarint(b, mut &p) {
+        Some(v) { v }
+        None { return None }
+    }
+    let length = match quic_wire.readVarint(b, mut &p) {
+        Some(v) { v }
+        None { return None }
+    }
+    return Some(FrameHeader{ty: ty, length: length, hdrLen: p - at})
+}
+
+pub fn putFrameHeader(out: mut &[]byte, ty: int, length: int) {
+    quic_wire.putVarint(out, ty)
+    quic_wire.putVarint(out, length)
+}
+
+// ---------------------------------------------------------------- SETTINGS
+
+pub type Settings = value record {
+    pub qpackMaxTableCapacity: int
+    pub maxFieldSectionSize: int       // -1: unlimited (RFC 9114 default)
+    pub qpackBlockedStreams: int
+}
+
+pub fn defaultSettings(): Settings {
+    return Settings{qpackMaxTableCapacity: 0, maxFieldSectionSize: -1, qpackBlockedStreams: 0}
+}
+
+// Encodes a SETTINGS frame (including its frame header) into out.
+// Emits only non-default values, or an empty SETTINGS frame if all are default.
+pub fn putSettings(out: mut &[]byte, s: Settings) {
+    var body: []byte = withCapacity(24)
+    if s.qpackMaxTableCapacity > 0 {
+        quic_wire.putVarint(mut &body, SET_QPACK_MAX_TABLE_CAPACITY)
+        quic_wire.putVarint(mut &body, s.qpackMaxTableCapacity)
+    }
+    if s.maxFieldSectionSize >= 0 {
+        quic_wire.putVarint(mut &body, SET_MAX_FIELD_SECTION_SIZE)
+        quic_wire.putVarint(mut &body, s.maxFieldSectionSize)
+    }
+    if s.qpackBlockedStreams > 0 {
+        quic_wire.putVarint(mut &body, SET_QPACK_BLOCKED_STREAMS)
+        quic_wire.putVarint(mut &body, s.qpackBlockedStreams)
+    }
+    putFrameHeader(out, FRAME_SETTINGS, len(body))
+    for b in &body { append(mut &out, b) }
+}
+
+// Parses a SETTINGS frame payload (RFC 9114 section 7.2.4).
+// Rejects duplicate identifiers, reserved HTTP/2 identifiers, and truncated
+// pairs with ERR_SETTINGS_ERROR / ERR_FRAME_ERROR. Unknown identifiers are ignored.
+pub fn parseSettings(payload: &[byte], maxEntries: int): Result[Settings, Error] {
+    var out = defaultSettings()
+    var seen: Map[int, bool] = newMap[int, bool]()
+    var at = 0
+    var count = 0
+    while at < len(payload) {
+        count += 1
+        if maxEntries > 0 && count > maxEntries {
+            return Err(Error{code: ERR_EXCESSIVE_LOAD, msg: "too many SETTINGS entries"})
+        }
+        let id = match quic_wire.readVarint(payload, mut &at) {
+            Some(v) { v }
+            None { return Err(Error{code: ERR_FRAME_ERROR, msg: "truncated SETTINGS identifier"}) }
+        }
+        let val = match quic_wire.readVarint(payload, mut &at) {
+            Some(v) { v }
+            None { return Err(Error{code: ERR_FRAME_ERROR, msg: "truncated SETTINGS value"}) }
+        }
+        if isReservedSetting(id) {
+            return Err(Error{code: ERR_SETTINGS_ERROR, msg: "reserved HTTP/2 setting in HTTP/3"})
+        }
+        if seen.has(id) {
+            return Err(Error{code: ERR_SETTINGS_ERROR, msg: "duplicate SETTINGS identifier"})
+        }
+        seen.put(id, true)
+        if id == SET_QPACK_MAX_TABLE_CAPACITY {
+            out.qpackMaxTableCapacity = val
+        } else if id == SET_MAX_FIELD_SECTION_SIZE {
+            out.maxFieldSectionSize = val
+        } else if id == SET_QPACK_BLOCKED_STREAMS {
+            out.qpackBlockedStreams = val
+        }
+    }
+    return Ok(out)
+}
+
+// ---------------------------------------------------------------- GOAWAY
+
+pub fn putGoaway(out: mut &[]byte, streamId: int) {
+    putFrameHeader(out, FRAME_GOAWAY, quic_wire.varintLen(streamId))
+    quic_wire.putVarint(out, streamId)
+}
+
+pub fn parseGoaway(payload: &[byte]): Result[int, Error] {
+    var at = 0
+    let id = match quic_wire.readVarint(payload, mut &at) {
+        Some(v) { v }
+        None { return Err(Error{code: ERR_FRAME_ERROR, msg: "truncated GOAWAY"}) }
+    }
+    if at != len(payload) {
+        return Err(Error{code: ERR_FRAME_ERROR, msg: "trailing bytes in GOAWAY"})
+    }
+    return Ok(id)
+}
+
+// ---------------------------------------------------------------- HEADERS & DATA
+
+// Encodes fields with QPACK (static table) and appends a HEADERS frame to out.
+pub fn putHeaders(out: mut &[]byte, fields: &[]hpack.Field) {
+    var block: []byte = withCapacity(len(fields) * 24 + 8)
+    qpack.encode(fields, mut &block)
+    putFrameHeader(out, FRAME_HEADERS, len(block))
+    for b in &block { append(mut &out, b) }
+}
+
+// Appends a DATA frame (header + payload) to out.
+pub fn putData(out: mut &[]byte, data: &[byte]) {
+    putFrameHeader(out, FRAME_DATA, len(data))
+    h2.appendBytesSimd(out, data, 0, len(data))
+}
+
+// Appends a DATA frame from a string slice without an intermediate byte copy.
+pub fn putDataStr(out: mut &[]byte, s: &str) {
+    putFrameHeader(out, FRAME_DATA, len(s))
+    h2.appendStrSimd(out, s, 0, len(s))
+}
+
+// ---------------------------------------------------------------- request validation (RFC 9114 section 4.3)
+
+pub type ValidRequest = record {
+    pub method: str
+    pub scheme: str
+    pub authority: str
+    pub path: str
+    pub headers: []hpack.Field
+    pub contentLength: int     // -1 if absent
+}
+
+// Validates a decoded HTTP/3 request header list (RFC 9114 section 4.3.1,
+// RFC 9110 section 8): pseudo-headers first, required :method/:scheme/:path,
+// lowercase token header names, valid values, no connection-specific headers,
+// consistent Host / :authority and Content-Length.
+pub fn validateRequestHeaders(fields: &[]hpack.Field): Result[ValidRequest, Error] {
+    var method = ""
+    var scheme = ""
+    var authority = ""
+    var path = ""
+    var seenMethod = false
+    var seenScheme = false
+    var seenAuth = false
+    var seenPath = false
+    var seenRegular = false
+    var hostVal = ""
+    var seenHost = false
+    var cl = -1
+    var hdrs: []hpack.Field = withCapacity(len(fields))
+
+    for f in fields {
+        if len(f.name) == 0 {
+            return Err(Error{code: ERR_MESSAGE_ERROR, msg: "empty header name"})
+        }
+        if f.name[0] == ':' {
+            if seenRegular {
+                return Err(Error{code: ERR_MESSAGE_ERROR, msg: "pseudo-header after regular header"})
+            }
+            if !h2.isValidHeaderValue(&f.value) {
+                return Err(Error{code: ERR_MESSAGE_ERROR, msg: "invalid pseudo-header value"})
+            }
+            if f.name == ":method" {
+                if seenMethod || len(f.value) == 0 {
+                    return Err(Error{code: ERR_MESSAGE_ERROR, msg: "invalid or duplicate :method"})
+                }
+                seenMethod = true
+                method = f.value.clone()
+            } else if f.name == ":scheme" {
+                if seenScheme || !h2.isValidScheme(&f.value) {
+                    return Err(Error{code: ERR_MESSAGE_ERROR, msg: "invalid or duplicate :scheme"})
+                }
+                seenScheme = true
+                scheme = f.value.clone()
+            } else if f.name == ":authority" {
+                if seenAuth {
+                    return Err(Error{code: ERR_MESSAGE_ERROR, msg: "duplicate :authority"})
+                }
+                seenAuth = true
+                authority = f.value.clone()
+            } else if f.name == ":path" {
+                if seenPath || len(f.value) == 0 {
+                    return Err(Error{code: ERR_MESSAGE_ERROR, msg: "invalid or duplicate :path"})
+                }
+                seenPath = true
+                path = f.value.clone()
+            } else {
+                return Err(Error{code: ERR_MESSAGE_ERROR, msg: "unknown pseudo-header " + f.name})
+            }
+        } else {
+            seenRegular = true
+            if !h2.isValidHeaderName(&f.name) {
+                return Err(Error{code: ERR_MESSAGE_ERROR, msg: "invalid header name"})
+            }
+            if !h2.isValidHeaderValue(&f.value) {
+                return Err(Error{code: ERR_MESSAGE_ERROR, msg: "invalid header value"})
+            }
+            if h2.isForbiddenHeader(&f.name) {
+                return Err(Error{code: ERR_MESSAGE_ERROR, msg: "forbidden connection header " + f.name})
+            }
+            if f.name == "te" && f.value != "trailers" {
+                return Err(Error{code: ERR_MESSAGE_ERROR, msg: "invalid te header"})
+            }
+            if f.name == "host" {
+                if seenHost {
+                    return Err(Error{code: ERR_MESSAGE_ERROR, msg: "duplicate host header"})
+                }
+                seenHost = true
+                hostVal = f.value.clone()
+            }
+            if f.name == "content-length" {
+                let parsed = parseNonNegInt(&f.value)
+                if parsed < 0 {
+                    return Err(Error{code: ERR_MESSAGE_ERROR, msg: "invalid content-length"})
+                }
+                if cl >= 0 && cl != parsed {
+                    return Err(Error{code: ERR_MESSAGE_ERROR, msg: "conflicting content-length"})
+                }
+                cl = parsed
+            }
+            append(mut &hdrs, hpack.Field{name: f.name.clone(), value: f.value.clone()})
+        }
+    }
+
+    if !seenMethod { return Err(Error{code: ERR_MESSAGE_ERROR, msg: "missing :method"}) }
+    if method == "CONNECT" {
+        if !seenAuth || seenScheme || seenPath {
+            return Err(Error{code: ERR_MESSAGE_ERROR, msg: "malformed CONNECT pseudo-headers"})
+        }
+    } else {
+        if !seenScheme || !seenPath {
+            return Err(Error{code: ERR_MESSAGE_ERROR, msg: "missing :scheme or :path"})
+        }
+        if path != "*" && path[0] != '/' {
+            return Err(Error{code: ERR_MESSAGE_ERROR, msg: "invalid :path"})
+        }
+        if path == "*" && method != "OPTIONS" {
+            return Err(Error{code: ERR_MESSAGE_ERROR, msg: ":path * only valid for OPTIONS"})
+        }
+    }
+    if seenAuth && seenHost && hostVal != authority {
+        return Err(Error{code: ERR_MESSAGE_ERROR, msg: "host does not match :authority"})
+    }
+    if !seenAuth && seenHost {
+        authority = hostVal
+    }
+    return Ok(ValidRequest{method: method, scheme: scheme, authority: authority, path: path,
+                           headers: hdrs, contentLength: cl})
+}
+
+fn parseNonNegInt(s: &str): int {
+    if len(s) == 0 || len(s) > 18 { return -1 }
+    var v = 0
+    for i in 0..len(s) {
+        let c = s[i]
+        if c < '0' || c > '9' { return -1 }
+        v = v * 10 + int(c - '0')
+    }
+    return v
+}
