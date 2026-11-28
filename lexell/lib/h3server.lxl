@@ -153,6 +153,8 @@ type ConnSlot = record {
     uniIdx: Map[int, int]
     reqStreams: []H3Stream
     reqIdx: Map[int, int]
+    reqFree: []int
+    writeWaiters: int
     goawaySent: bool
     maxPeerBidiSeen: int
 }
@@ -172,6 +174,7 @@ type EpState = record {
     stopping: bool
     stopped: bool
     outBuf: []byte
+    readBuf: []byte
 }
 
 pub type Endpoint = value record {
@@ -213,6 +216,7 @@ pub fn newEndpoint(tlsCtx: tls.Context, sock: &udp.Socket, lim: Limits): Endpoin
         stopping: false,
         stopped: false,
         outBuf: withCapacity(MAX_DGRAM_BUF),
+        readBuf: array(16384, byte(0)),
     }
     return Endpoint{sh: task.shared(st)}
 }
@@ -261,11 +265,14 @@ fn flushConnSlot(s: mut &EpState, idx: int, now: int) {
         }
     }
     // Wake any write waiters on streams whose send buffer now has headroom.
-    for i in 0..len(s.conns[idx].reqStreams) {
-        if s.conns[idx].reqStreams[i].writeWaiter.isSome() {
-            let sid = s.conns[idx].reqStreams[i].id
-            if s.conns[idx].quic.streamSendBuffered(sid) < 262144 || s.conns[idx].quic.isClosed() || s.conns[idx].quic.isDraining() {
-                wakeOpt(mut &s.conns[idx].reqStreams[i].writeWaiter)
+    if s.conns[idx].writeWaiters > 0 {
+        for i in 0..len(s.conns[idx].reqStreams) {
+            if s.conns[idx].reqStreams[i].writeWaiter.isSome() {
+                let sid = s.conns[idx].reqStreams[i].id
+                if s.conns[idx].quic.streamSendBuffered(sid) < 262144 || s.conns[idx].quic.isClosed() || s.conns[idx].quic.isDraining() {
+                    wakeOpt(mut &s.conns[idx].reqStreams[i].writeWaiter)
+                    s.conns[idx].writeWaiters -= 1
+                }
             }
         }
     }
@@ -332,15 +339,18 @@ fn driveConn(s: mut &EpState, idx: int, sh: &task.Shared[EpState], now: int) {
 
     // 2. Drain all readable QUIC streams on this connection.
     let readable = s.conns[idx].quic.readable()
-    var rbuf = array(16384, byte(0))
-    for sid in &readable {
-        if !s.conns[idx].alive || s.conns[idx].quic.isClosing() || s.conns[idx].quic.isDraining() { break }
-        let sty = sid & 3
-        if sty == 2 {
-            driveUniStream(s, idx, sid, mut &rbuf, now)
-        } else if sty == 0 {
-            driveReqStream(s, idx, sid, sh, mut &rbuf, now)
+    if len(readable) > 0 {
+        var rbuf = replace(mut &s.readBuf, [])
+        for sid in &readable {
+            if !s.conns[idx].alive || s.conns[idx].quic.isClosing() || s.conns[idx].quic.isDraining() { break }
+            let sty = sid & 3
+            if sty == 2 {
+                driveUniStream(s, idx, sid, mut &rbuf, now)
+            } else if sty == 0 {
+                driveReqStream(s, idx, sid, sh, mut &rbuf, now)
+            }
         }
+        s.readBuf = rbuf
     }
 
     // 3. Flush outgoing datagrams.
@@ -546,8 +556,13 @@ fn driveReqStream(s: mut &EpState, idx: int, sid: int, sh: &task.Shared[EpState]
         Some(i) { ridx = i }
         None {
             if sid > s.conns[idx].maxPeerBidiSeen { s.conns[idx].maxPeerBidiSeen = sid }
-            ridx = len(s.conns[idx].reqStreams)
-            append(mut &s.conns[idx].reqStreams, newH3Stream(sid))
+            if len(s.conns[idx].reqFree) > 0 {
+                ridx = pop(mut &s.conns[idx].reqFree)
+                s.conns[idx].reqStreams[ridx] = newH3Stream(sid)
+            } else {
+                ridx = len(s.conns[idx].reqStreams)
+                append(mut &s.conns[idx].reqStreams, newH3Stream(sid))
+            }
             s.conns[idx].reqIdx.put(sid, ridx)
         }
     }
@@ -899,6 +914,8 @@ fn handleDatagram(ep: &Endpoint, dgram: &[byte], from: udp.Addr) {
             uniIdx: newMap[int, int](),
             reqStreams: [],
             reqIdx: newMap[int, int](),
+            reqFree: [],
+            writeWaiters: 0,
             goawaySent: false,
             maxPeerBidiSeen: -4,
         })
@@ -990,6 +1007,11 @@ pub fn (st: &Stream) handlerFinished() {
                     Some(ridx) {
                         s.conns[idx].reqStreams[ridx].handlerDone = true
                         pushEvent(s, EndpointEvent.StreamDone{connId: cid, streamId: sid})
+                        if s.conns[idx].reqStreams[ridx].finRecv || s.conns[idx].reqStreams[ridx].failed {
+                            let _rm = s.conns[idx].reqIdx.remove(sid)
+                            s.conns[idx].reqStreams[ridx] = newH3Stream(-1)
+                            append(mut &s.conns[idx].reqFree, ridx)
+                        }
                     }
                     None {}
                 }
@@ -1119,6 +1141,9 @@ fn (st: &Stream) writeRaw(bytes: &[byte], endStream: bool, stallMs: int, at: Whe
                                 match s.conns[idx].reqIdx.get(sid) {
                                     Some(ridx) {
                                         let task.Handoff{promise: p, future: f} = task.promise[int]()
+                                        if s.conns[idx].reqStreams[ridx].writeWaiter.isNone() {
+                                            s.conns[idx].writeWaiters += 1
+                                        }
                                         s.conns[idx].reqStreams[ridx].writeWaiter = Some(p)
                                         fut = Some(f)
                                     }
