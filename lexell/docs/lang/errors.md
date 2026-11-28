@@ -363,7 +363,7 @@ are second class, and only a parameter declared K: borrow takes one`**. `Map`,
 and `Result` take borrows. Store owned values (`w.clone()`) in the container.
 
 ```lxl
-fn f() { var m: Map[&str, int] = newMap() }
+fn f() { var m: FastMap[&str, int] = newFastMap() }
 // error: a borrow type (&str) cannot be a type argument
 ```
 

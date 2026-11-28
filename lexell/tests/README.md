@@ -205,7 +205,7 @@ Library
 16. `print`/`println` accept `int` and `str`; their behaviour with `bool`,
     `float`, `byte`, `Decimal` is not relied on. `println("")` prints a blank line.
 17. **Ord/Eq for `int` and `str`** exist (`cmp`, `eq`), so `maxOf("a","b")` works.
-18. **`Map`** has `newMap()`, `put(k, v)`, `get(&k): Option[V]`, `has(&k)`,
+18. **`FastMap` / `SecureMap`** have `newFastMap()` / `newSecureMap()`, `put(k, v)`, `get(&k): Option[V]`, `has(&k)`,
     `size()`, with `&K` borrowed keys (as in the prototype). `sort(mut &xs)`
     takes a `mut &[]T` (the prototype wrote `sort(&xs)`). The spec gives no
     signatures for either.

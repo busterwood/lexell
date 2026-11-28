@@ -212,7 +212,7 @@ or `pop`. SPEC 8, 9.3.
 import "collections"
 
 fn main() {
-    var counts: Map[str, int] = newMap()           // keys are owned: Map[&str, V] is an error
+    var counts: FastMap[str, int] = newFastMap()   // keys are owned: FastMap[&str, V] is an error (use SecureMap for untrusted keys)
     for w in ["a", "b", "a"] {
         if counts.has(w) {
             let slot = counts.atMut(w)                // a mut & to the value

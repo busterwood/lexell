@@ -68,7 +68,7 @@ PROGRAM = '''
 
 fn main() {
     let text: str = ROWS
-    var zones: Map[str, tz.Zone] = newMap()
+    var zones: FastMap[str, tz.Zone] = newFastMap()
     for row in strings.lines(&text) {
         match strings.cut(row, "\\t") {
             Some(a) {

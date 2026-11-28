@@ -199,19 +199,16 @@ methods of the primitive types there.
   DecError.Precision 7, DecError.Exponent 8, DecError.Display 9.
 - **sort(xs: mut &[]T)** for `T: Ord`: heap sort, in place, not stable. The
   implementation is `collections.sort`; the prelude keeps a wrapper.
-- **Map[K: Eq + Hash, V]** (in `collections`, re-exported by the prelude): insertion-ordered entries plus an open-addressing
-  index. `newMap`, `size`, `has(&k)`, `get(&k): Option[V]` and `getOr(&k, d)`
-  (V: copy), `at(k): &V`, `atMut(k): mut &V`, `atOrPut(k, d): mut &V`,
+- **FastMap[K: Eq + FastHash, V]**, **SecureMap[K: Eq + Hash, V]**, **HashMap[K: Eq, V, H: KeyHash[K]]**, and **Map[K, V]** (in `collections`, re-exported by the prelude): insertion-ordered entries plus an open-addressing
+  index. There is no implicit default map: use `FastMap` (`newFastMap`, FxHash for `str`, multiplicative for ints) for trusted/internal keys, and `SecureMap` (`newSecureMap`, keyed SipHash-1-3) for untrusted or network-controlled keys. Both are monomorphized aliases of `HashMap[K, V, H]` with zero indirect-call overhead; `newHashMap(hasher)` takes any custom `KeyHash[K]`, and `newMapWith(hashFn)` wraps an ad-hoc `fn(&K): u64` in `FnHash[K]`. `Map[K, V]` is the object-safe interface satisfied by `FastMap`, `SecureMap`, and any `HashMap[K, V, H]`, so helpers can accept `&Map[K, V]`, `mut &Map[K, V]`, or `M: Map[K, V]`. Methods: `size`, `has(&k)`, `get(&k): Option[V]` and `getOr(&k, d)`
+  (`V: Clone`), `find(&k): Option[&V]`, `at(&k): &V`, `atMut(&k): mut &V`, `atOrPut(k, d): mut &V`,
   `put(k, v)`, `remove(&k): Option[V]`, `removeStable(&k): Option[V]`,
   `clear`, `keyAt(i)`, `valAt(i)`,
   `valAtMut(i)` for walking, `each(fn(k, v) {...})` and `eachMut(fn(k, v)
-  {...})` (v is `mut &V`) in insertion order, `keys()`/`values()` (copy
-  types). `remove` is O(1) and moves the last entry into the hole, so it
+  {...})` (v is `mut &V`) in insertion order, `keys()`/`values()` (`Clone`). `remove` is O(1) and moves the last entry into the hole, so it
   changes the iteration order; `removeStable` shifts the tail down and keeps
-  it, at O(size). `newMapWith[K, V](hashFn)` takes a supplied `fn(&K): u64`
-  instead of `K.hash()`; `fxHashStr` and `fxHashInt` are the rustc-hash Fx
-  scheme. They are fast but **not** collision-resistant: use them only for
-  trusted input, and keep the default `newMap` for network-controlled keys.
+  it, at O(size). `fxHashStr` and `fxHashInt` (wrapping `hash.fxStr` / `hash.fxInt`)
+  expose the rustc-hash Fx scheme directly.
   Slots come from
   `(hash ^ seed) * GOLDEN` (the seed per process, above); the index is an
   array of u32 slots, each an entry number with some bits of that mixed hash

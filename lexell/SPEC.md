@@ -649,7 +649,9 @@ and do not mention `Self` in their parameter or return types):
   subset of `I`'s (respecting `&Self` vs `mut &Self`), so `box Show` and
   `&Show` can be passed to generic `T: Show` functions and used in `$"..."`.
 
-`std` defines `Eq` (`eq`), `Ord` (`cmp`), `Hash` (`hash`), `Show` (`toStr`),
+`std` defines `Eq` (`eq`), `Ord` (`cmp`), `Hash` (`hash`), `FastHash` (`fastHash`),
+`KeyHash[K]` (`hashKey`), `Map[K, V]` (the common map interface satisfied by
+`FastMap`, `SecureMap`, and `HashMap`), `Show` (`toStr`),
 `Error` (`toStr`), and `WrappedError` (a context message, call-site `Where`,
 and optional `Option[box Error]` cause), and implements the comparison, hashing
 and display interfaces for the primitive types.
@@ -702,7 +704,7 @@ checks the constraints there.
 ### 6.3 Inference
 
 Type arguments of a call are inferred from the argument types, then from the
-expected type (`var m: Map[str, int] = newMap()`). Type arguments that cannot
+expected type (`var m: FastMap[str, int] = newFastMap()`). Type arguments that cannot
 be inferred must be written: `parse[int](s)`. Type arguments of a record or
 variant literal are inferred from the field values and the expected type
 (`None` needs an expected type).
@@ -795,13 +797,13 @@ compares the variants (so `eq` may be written `return a == b` without calling
 itself). Both operands have that type (or are borrows of it).
 
 **Derived methods.** A record or closed type that declares no `eq`, `hash`,
-`toStr`, `toData` or `fromData` method has one derived, as it has `clone`
+`fastHash`, `toStr`, `toData` or `fromData` method has one derived, as it has `clone`
 (section 4.7), when it has no `drop` method, holds no borrows, and each of its
 fields has that method, declared or derived (a type that contains itself has it
 when the rest does; a type parameter has it when its constraints give it;
 arrays `[]T` also derive `toData` and `fromData` when `T` does):
 - `eq` compares the variants, then the fields in declaration order;
-- `hash` combines the variant and the fields' hashes;
+- `hash` and `fastHash` combine the variant and the fields' hashes (`hash` / `fastHash`);
 - `toStr` gives `P{x: 1, name: "a"}` for a record, `E.V` for a variant
   without fields, `E.V(1, 2)` for positional fields and `E.V{w: 2}` for named
   ones; strings are quoted;
