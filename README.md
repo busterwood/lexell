@@ -85,9 +85,9 @@ flowchart TB
         evn --- tn
     end
 
-    w1 --> state["Shared External State<br/>(LexDB / PostgreSQL / Redis)"]
-    w2 --> state
-    wn --> state
+    w1 --> extstate["Shared External State<br/>(LexDB / PostgreSQL / Redis)"]
+    w2 --> extstate
+    wn --> extstate
 ```
 
 Inside each worker process, sequential handlers yield automatically on `io_uring` waits without `async`/`await` or locks:
@@ -95,16 +95,16 @@ Inside each worker process, sequential handlers yield automatically on `io_uring
 ```mermaid
 sequenceDiagram
     participant T1 as Task 1 (GET /orders)
-    participant Loop as Event Loop (1 thread, io_uring)
+    participant EvLoop as Event Loop (1 thread, io_uring)
     participant T2 as Task 2 (GET /orders)
     participant DB as Database Socket
 
-    T1->>Loop: c.conn().query(...) — parks on I/O
-    Loop->>DB: submit async read/write via io_uring
-    Loop->>T2: resume Task 2 on the same thread
-    T2->>Loop: send response / wait for next request
-    DB-->>Loop: io_uring completion ready
-    Loop->>T1: resume Task 1 with rows — zero locks
+    T1->>EvLoop: c.conn().query(...) — parks on I/O
+    EvLoop->>DB: submit async read/write via io_uring
+    EvLoop->>T2: resume Task 2 on the same thread
+    T2->>EvLoop: send response / wait for next request
+    DB-->>EvLoop: io_uring completion ready
+    EvLoop->>T1: resume Task 1 with rows — zero locks
 ```
 
 This web server runs that way on four cores:

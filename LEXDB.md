@@ -31,12 +31,12 @@ flowchart LR
     end
 
     subgraph primary["Primary Process (Core 0 — 1 io_uring thread, zero locks)"]
-        loop["Cooperative Sessions<br/>& Group Commit"]
+        sessions["Cooperative Sessions<br/>& Group Commit"]
         store["Copy-on-Write Columnar<br/>B+trees (data.lxdb + WAL)"]
-        par["par.map Pure Workers<br/>(4-core AVX2 analytics)"]
-        loop --> store
-        loop --> par
-        par --> store
+        parpool["par.map Pure Workers<br/>(4-core AVX2 analytics)"]
+        sessions --> store
+        sessions --> parpool
+        parpool --> store
     end
 
     subgraph replicas["Shared-Nothing Read Replicas (Cores 1..3)"]
@@ -69,7 +69,7 @@ flowchart TB
     core --> olap["Vectorized Analytics<br/>AVX2 columnar scans, zone maps,<br/>skipping indexes & 4-core par.map"]
     core --> mvs["Incremental Materialized Views<br/>FAST updates (under 1 ms), realtime deltas,<br/>HLL++/t-digest & transparent rewrite"]
     core --> wait["Transactional Event Streams<br/>SELECT ... WAIT n SECONDS<br/>& replica WAIT FOR LSN"]
-    core --> graph["SQL:2023 Property Graphs<br/>GRAPH_TABLE, ANY SHORTEST,<br/>bidirectional BFS & cached CSR"]
+    core --> pgq["SQL:2023 Property Graphs<br/>GRAPH_TABLE, ANY SHORTEST,<br/>bidirectional BFS & cached CSR"]
 ```
 
 ### 1. Database-wide `CREATE ASSERTION` across all three doors
