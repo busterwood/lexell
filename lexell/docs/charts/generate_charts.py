@@ -362,7 +362,7 @@ def make_lexdb_summary_chart(theme_name: str) -> str:
     bottom = 324
 
     parts = [
-        text_el(22, 30, "LexDB vs PostgreSQL 18.6 — Performance Overview", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 30, "LexDB Speedup Relative to PostgreSQL 18.6", size=15.5, fill=t["title"], weight="700"),
         text_el(22, 48, "Speedup multiple over 4-core PostgreSQL 18.6 (fixed 3.8 GHz, durable fsync on, no MVs) — higher is better", size=11.5, fill=t["sub"]),
         draw_legend([("LexDB Warm / OLTP / Load", t["lex"]), ("LexDB True Disk-Cold (drop_caches=3)", t["lex_cold"]), ("PostgreSQL 18.6 baseline (1.0×)", t["peer1"])], 22, 70, t),
     ]
