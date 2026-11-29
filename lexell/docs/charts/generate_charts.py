@@ -754,13 +754,13 @@ def make_lexell_regex_chart(theme_name: str) -> str:
     w, h = 840, 344
     # Relative wall time Lexell vs Rust regex + Go speedup callouts (3.2 MB corpus)
     rows = [
-        ("(?m)^ERROR .*timeout$", 0.19, 0.74, 38.6),
-        ("email", 0.12, 0.11, 98.8),
-        ("\\w+", 24.8, 21.0, 160.8),
-        ("(?i)sherlock", 0.68, 0.55, 93.9),
-        ("Sherlock Holmes", 0.12, 0.09, 0.54),
-        ("alternation (4 words)", 0.73, 0.53, 172.0),
-        ("ISO dates (captures)", 2.78, 1.61, 88.7),
+        ("\\w+", 1.89, 20.55, 152.3),
+        ("(?m)^ERROR .*timeout$", 0.20, 0.74, 38.1),
+        ("email", 0.12, 0.11, 94.7),
+        ("(?i)sherlock", 0.69, 0.55, 90.0),
+        ("Sherlock Holmes", 0.12, 0.09, 0.53),
+        ("alternation (4 words)", 0.73, 0.53, 167.5),
+        ("ISO dates (captures)", 2.77, 1.63, 87.8),
     ]
     max_ratio = 1.9
     left = 165
@@ -771,8 +771,8 @@ def make_lexell_regex_chart(theme_name: str) -> str:
 
     parts = [
         text_el(22, 30, "Regex Engine — Lexell vs Rust regex & Go regexp (3.2 MB Corpus)", size=15.5, fill=t["title"], weight="700"),
-        text_el(22, 48, "Ratio = Lexell / Rust regex (fixed 3.8 GHz) — lower is better · Lexell is 4.5×–823× faster than Go regexp on every pattern", size=11.5, fill=t["sub"]),
-        draw_legend([("Lexell faster than Rust", t["lex"]), ("Rust regex faster (50.5k + 20.8k LOC vs Lexell 5.8k LOC)", t["peer1"]), ("Rust baseline (1.0×)", t["peer2"])], 22, 70, t),
+        text_el(22, 48, "Ratio = Lexell / Rust regex (fixed 3.8 GHz) — lower is better · Lexell is 4.4×–789× faster than Go regexp on every pattern", size=11.5, fill=t["sub"]),
+        draw_legend([("Lexell faster than Rust", t["lex"]), ("Rust regex faster (50.5k + 20.8k LOC vs Lexell 6.0k LOC)", t["peer1"]), ("Rust baseline (1.0×)", t["peer2"])], 22, 70, t),
     ]
 
     for tick in [0.0, 0.5, 1.0, 1.5]:
