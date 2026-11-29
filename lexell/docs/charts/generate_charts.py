@@ -578,21 +578,21 @@ def make_lexell_micro_chart(theme_name: str) -> str:
         ("lists", 109, 592),
         ("trees", 76, 420),
         ("strings", 94, 345),
-        ("maps", 314, 734),
-        ("matmul", 100, 179),
+        ("maps", 311, 716),
+        ("matmul", 99, 179),
         ("fib", 701, 1063),
         ("array", 325, 436),
         ("sieve", 381, 507),
         ("enum_eval", 156, 179),
         ("varint_csv", 96, 101),
+        ("hashagg", 157, 162),
         ("loop", 534, 534),
-        ("btree", 131, 131),
+        ("btree", 133, 132),
         ("tokens", 140, 132),
-        ("closures", 85, 78),
-        ("bitpack", 510, 468),
+        ("bitpack", 510, 472),
+        ("closures", 84, 77),
         ("nbody", 234, 208),
-        ("hashagg", 187, 162),
-        ("interp", 237, 190),
+        ("interp", 248, 190),
     ]
     max_ratio = 1.45
     left = 108
@@ -631,7 +631,7 @@ def make_lexell_micro_chart(theme_name: str) -> str:
     by = 516
     parts.append(f'  <rect x="22" y="{by}" width="{w-44}" height="28" rx="6" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
     parts.append(text_el(34, by + 18, "Summary:", size=11, fill=t["badge_fg"], weight="700"))
-    parts.append(text_el(98, by + 18, "11/19 faster than Rust (2 level, max 1.25×) · 12/20 faster than warm Java (1 level) · pingpong 1.83× Go (240 vs 439 ms)", size=10.6, fill=t["label"], weight="500"))
+    parts.append(text_el(98, by + 18, "12/19 faster than Rust (2 level, max 1.30×) · 12/20 faster than warm Java (1 level) · pingpong 1.83× Go (240 vs 439 ms)", size=10.6, fill=t["label"], weight="500"))
     return svg_wrap(w, h, "\n".join(parts), t)
 
 
