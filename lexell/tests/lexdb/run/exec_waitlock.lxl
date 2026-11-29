@@ -1,0 +1,453 @@
+// lexdb_exec: locking SELECT ... FOR UPDATE [SKIP LOCKED | NOWAIT] WAIT n SECONDS | MILLISECONDS
+// (design/lexdb-events.md, lexdb_waitlock.lxl):
+// - FOR UPDATE SKIP LOCKED WAIT: queue claiming without cursor bound (index on (status, id)),
+//   parallel skipping without blocking, rollback/lock-release wakeup (no WAL flush),
+//   timeout when all matching rows are locked, zero 40001 conflicts on skipped rows,
+//   multi-worker CTE claiming (4 parked workers claiming 12 jobs exclusively, zero duplicates),
+//   CTE timeout returning 0 rows, multi-column priority ORDER BY, cursor + SKIP LOCKED,
+//   and incremental locking over a 200-row backlog;
+// - plain FOR UPDATE WAIT (blocking head-of-line exclusive reader):
+//   holder claims row & commits -> waiter moves to next row without leaking stale lock;
+//   holder claims only row & commits -> waiter releases stale lock, parks, wakes on new row;
+//   holder rolls back -> waiter immediately claims row 1;
+//   WAIT timeout while blocked on lock -> returns 0 rows, leaks 0 locks;
+//   autocommit CTE with plain FOR UPDATE WAIT;
+//   statement_timeout while blocked on lock -> 57014;
+// - FOR UPDATE NOWAIT WAIT (parks when empty, 55P03 when locked), FOR NO KEY UPDATE / FOR SHARE,
+//   READ ONLY refusals (25006), shape refusals (0A000), and zero leaked locks/waiters.
+// expect: skip immediate: 1|a
+// expect: skip parallel: BEGIN / 1 / pause / UPDATE 1 / COMMIT || BEGIN / 2 / UPDATE 1 / COMMIT
+// expect: skip rollback wake: 1, soon t
+// expect: skip timeout locked: empty, waited t
+// expect: skip cte empty timeout: 0
+// expect: skip cte claim 4x12: claimed 12, unique 12, failed 0
+// expect: skip priority: 2|hi;3|mid;1|lo
+// expect: skip cursor: 1;2
+// expect: skip backlog: 3
+// expect: block next row: 2, locks 0
+// expect: block empty then wake: 2, soon t
+// expect: block rollback: 1, soon t
+// expect: block timeout: empty, waited t, locks 0
+// expect: block cte: 1|w2
+// expect: block stmt_timeout: 57014
+// expect: nowait empty wake: 1, soon t
+// expect: nowait locked: 55P03
+// expect: other modes: 1 / 1
+// expect: read only: 25006 / 25006
+// expect: refused: 0A000 0A000 0A000 0A000 0A000 0A000 0A000
+// expect: partial limit timeout: empty, locks 0
+// expect: prepared params: 1 / empty
+// expect: of alias: 1 / 42P01
+// expect: explain cte: t
+// expect: locks left: 0
+import "task"
+import "time"
+import "strings"
+import "../../../cmd/lexdb_store"
+import "../../../cmd/lexdb_disk"
+import "../../../cmd/lexdb_exec"
+import "../../../cmd/lexdb_sql"
+import "../../../cmd/lexdb_parse"
+
+type Val = lexdb_sql.Val
+
+fn rowsText(rows: &[][]Val): str {
+    var out: []str = []
+    for row in rows {
+        var cells: []str = []
+        for v in row { append(mut &cells, lexdb_sql.text(&v)) }
+        append(mut &out, strings.join(&cells, "|"))
+    }
+    return strings.join(&out, ";")
+}
+
+fn one(s: mut &lexdb_exec.Session, sql: str): str {
+    match s.exec(&sql) {
+        Ok(rs) {
+            let r = &rs[len(rs) - 1]
+            if r.hasRows { return rowsText(&r.rows) }
+            return r.tag.clone()
+        }
+        Err(e) { return e.state.clone() }
+    }
+}
+
+type Job = record { s: lexdb_exec.Session; sqls: []str }
+type Done = record { s: lexdb_exec.Session; out: str }
+
+fn runJob(j: Job): Done {
+    let Job{s: s0, sqls: sqls} = move(j)
+    var s = s0
+    var outs: []str = []
+    for q in sqls {
+        if q == "pause" {
+            let z = task.sleep(60)
+            append(mut &outs, "pause")
+        } else if q == "pause120" {
+            let z = task.sleep(120)
+            append(mut &outs, "pause120")
+        } else {
+            append(mut &outs, one(mut &s, q.toStr()))
+        }
+    }
+    return Done{s: s, out: strings.join(&outs, " / ")}
+}
+
+fn job(st: lexdb_store.Store, sqls: []str): Job { return Job{s: lexdb_exec.newSession(st), sqls: sqls} }
+
+fn outOf(f: task.Future[Done]): str {
+    var d = f.wait().unwrap()
+    d.s.close()
+    return d.out.clone()
+}
+
+fn pause(ms: int) { let z = task.sleep(ms) }
+
+type WorkerArg = record { st: lexdb_store.Store; name: str }
+type WorkerOut = record { ids: []int; errs: int }
+
+fn cteWorker(a: WorkerArg): WorkerOut {
+    var s = lexdb_exec.newSession(a.st.share())
+    var ids: []int = []
+    var errs = 0
+    let q = "with c as (select id from wq where status = 'queued' order by id limit 1 for update skip locked wait 300 milliseconds) " +
+            "update wq set status = 'claimed', owner = '" + a.name + "' from c where wq.id = c.id returning wq.id"
+    var rounds = 0
+    while rounds < 40 {
+        rounds += 1
+        match s.exec(&q) {
+            Ok(rs) {
+                let r = &rs[len(rs) - 1]
+                if len(r.rows) == 0 { break }
+                for row in r.rows {
+                    match row[0] {
+                        Val.Int(v) { append(mut &ids, v) }
+                        else { errs += 1 }
+                    }
+                }
+            }
+            Err(_) { errs += 1; break }
+        }
+    }
+    s.close()
+    return WorkerOut{ids: ids, errs: errs}
+}
+
+fn main() {
+    lexdb_store.run(lexdb_disk.sim(41), lexdb_store.Options{cacheBytes: 16 * 1024 * 1024, segBytes: 256 * 1024, ckptBytes: 128 * 1024, snapNodes: 50000}, fn(st: lexdb_store.Store): int {
+        lexdb_exec.bootstrap(&st).unwrap()
+        var a = lexdb_exec.newSession(st.share())
+
+        let _1 = one(mut &a, "create table jobs (id bigint primary key, status text not null, payload text, owner text)")
+        let _2 = one(mut &a, "create index jobs_q on jobs (status, id)")
+        let _3 = one(mut &a, "insert into jobs values (1, 'queued', 'a', null), (2, 'queued', 'b', null)")
+
+        // 1. Immediate claim without cursor bound
+        println("skip immediate: " + one(mut &a, "select id, payload from jobs where status = 'queued' order by id limit 1 for update skip locked wait 5 seconds"))
+
+        // 2. Parallel skip + zero 40001 on skipped row in transaction blocks
+        task.scope(fn(sc: mut &task.Scope) {
+            let f1 = sc.start(runJob, job(st.share(), [
+                "begin",
+                "select id from jobs where status = 'queued' order by id limit 1 for update skip locked wait 5 seconds",
+                "pause",
+                "update jobs set status = 'done', owner = 'w1' where id = 1",
+                "commit",
+            ]))
+            pause(20)
+            let f2 = sc.start(runJob, job(st.share(), [
+                "begin",
+                "select id from jobs where status = 'queued' order by id limit 1 for update skip locked wait 5 seconds",
+                "update jobs set status = 'done', owner = 'w2' where id = 2",
+                "commit",
+            ]))
+            let o1 = outOf(f1)
+            let o2 = outOf(f2)
+            println("skip parallel: " + o1 + " || " + o2)
+        })
+
+        // 3. Rollback / lock-release wakeup (no WAL flush!)
+        let _4 = one(mut &a, "create table rbq (id bigint primary key, status text not null)")
+        let _5 = one(mut &a, "create index rbq_ix on rbq (status, id)")
+        let _6 = one(mut &a, "insert into rbq values (1, 'queued')")
+        task.scope(fn(sc: mut &task.Scope) {
+            let _b = one(mut &a, "begin")
+            let _l = one(mut &a, "select id from rbq where status = 'queued' order by id limit 1 for update")
+            let fw = sc.start(runJob, job(st.share(), [
+                "select id from rbq where status = 'queued' order by id limit 1 for update skip locked wait 5 seconds",
+            ]))
+            pause(30)
+            let t0 = time.monotonicNs()
+            let _r = one(mut &a, "rollback")
+            let got = outOf(fw)
+            let soon = (time.monotonicNs() - t0) / 1000000 < 1000
+            println("skip rollback wake: " + got + ", soon " + (if soon { "t" } else { "f" }))
+        })
+
+        // 4. Timeout when all matching rows are locked
+        task.scope(fn(sc: mut &task.Scope) {
+            let _b = one(mut &a, "begin")
+            let _l = one(mut &a, "select id from rbq where status = 'queued' order by id limit 1 for update")
+            let t0 = time.monotonicNs()
+            let fw = sc.start(runJob, job(st.share(), [
+                "select id from rbq where status = 'queued' order by id limit 1 for update skip locked wait 80 milliseconds",
+            ]))
+            let got = outOf(fw)
+            let waited = (time.monotonicNs() - t0) / 1000000
+            let _r = one(mut &a, "rollback")
+            println("skip timeout locked: " + (if len(got) == 0 { "empty" } else { got }) + ", waited " + (if waited >= 80 { "t" } else { "f " + waited.toStr() }))
+        })
+
+        // 5. CTE timeout on empty queue
+        let _7 = one(mut &a, "create table wq (id bigint primary key, status text not null, owner text)")
+        let _8 = one(mut &a, "create index wq_ix on wq (status, id)")
+        let cteEmpty = one(mut &a, "with c as (select id from wq where status = 'queued' order by id limit 1 for update skip locked wait 60 milliseconds) update wq set status = 'claimed', owner = 'x' from c where wq.id = c.id returning wq.id")
+        println("skip cte empty timeout: " + len(cteEmpty).toStr())
+
+        // 6. 4 parked CTE workers claiming 12 jobs inserted in batches -> 12 unique claims, 0 failures
+        task.scope(fn(sc: mut &task.Scope) {
+            var fs: []task.Future[WorkerOut] = []
+            for k in 0..4 {
+                append(mut &fs, sc.start(cteWorker, WorkerArg{st: st.share(), name: "w" + k.toStr()}))
+            }
+            pause(30)
+            let _i1 = one(mut &a, "insert into wq values (1, 'queued', null), (2, 'queued', null), (3, 'queued', null), (4, 'queued', null)")
+            pause(25)
+            let _i2 = one(mut &a, "insert into wq values (5, 'queued', null), (6, 'queued', null), (7, 'queued', null), (8, 'queued', null)")
+            pause(25)
+            let _i3 = one(mut &a, "insert into wq values (9, 'queued', null), (10, 'queued', null), (11, 'queued', null), (12, 'queued', null)")
+            var seen: []bool = []
+            for i in 0..13 { append(mut &seen, false) }
+            var total = 0
+            var uniq = 0
+            var failed = 0
+            while len(fs) > 0 {
+                let w = pop(mut &fs).wait().unwrap()
+                failed += w.errs
+                for id in w.ids {
+                    total += 1
+                    if id >= 1 && id <= 12 && !seen[id] {
+                        seen[id] = true
+                        uniq += 1
+                    }
+                }
+            }
+            println("skip cte claim 4x12: claimed " + total.toStr() + ", unique " + uniq.toStr() + ", failed " + failed.toStr())
+        })
+
+        // 7. Multi-column priority queue ORDER BY (prio, id)
+        let _9 = one(mut &a, "create table pq (id bigint primary key, status text not null, prio int not null, label text)")
+        let _10 = one(mut &a, "create index pq_ix on pq (status, prio, id)")
+        let _11 = one(mut &a, "insert into pq values (1, 'queued', 30, 'lo'), (2, 'queued', 10, 'hi'), (3, 'queued', 20, 'mid')")
+        println("skip priority: " + one(mut &a, "select id, label from pq where status = 'queued' order by prio, id limit 3 for update skip locked wait 1 seconds"))
+
+        // 8. Cursor + FOR UPDATE SKIP LOCKED WAIT
+        println("skip cursor: " + one(mut &a, "select id from wq where id > 0 order by id limit 2 for update skip locked wait 1 seconds"))
+
+        // 9. 200-row backlog: skip first 2 locked rows and claim #3
+        let _12 = one(mut &a, "create table bigq (id bigint primary key, status text not null)")
+        let _13 = one(mut &a, "create index bigq_ix on bigq (status, id)")
+        let _14 = one(mut &a, "insert into bigq select g, 'queued' from generate_series(1, 200) g")
+        task.scope(fn(sc: mut &task.Scope) {
+            let _b = one(mut &a, "begin")
+            let _l = one(mut &a, "select id from bigq where status = 'queued' order by id limit 2 for update")
+            let fw = sc.start(runJob, job(st.share(), [
+                "select id from bigq where status = 'queued' order by id limit 1 for update skip locked wait 1 seconds",
+            ]))
+            let got = outOf(fw)
+            let _r = one(mut &a, "rollback")
+            println("skip backlog: " + got)
+        })
+
+        // 10. Plain FOR UPDATE WAIT: holder claims row 1 & commits -> waiter moves to row 2 with 0 leaked locks
+        let _15 = one(mut &a, "create table bq (id bigint primary key, status text not null, owner text)")
+        let _16 = one(mut &a, "create index bq_ix on bq (status, id)")
+        let _17 = one(mut &a, "insert into bq values (1, 'queued', null), (2, 'queued', null)")
+        task.scope(fn(sc: mut &task.Scope) {
+            let _b = one(mut &a, "begin")
+            let _l = one(mut &a, "select id from bq where status = 'queued' order by id limit 1 for update")
+            let fw = sc.start(runJob, job(st.share(), [
+                "select id from bq where status = 'queued' order by id limit 1 for update wait 5 seconds",
+            ]))
+            pause(30)
+            let _u = one(mut &a, "update bq set status = 'claimed', owner = 'w1' where id = 1")
+            let _c = one(mut &a, "commit")
+            let got = outOf(fw)
+            println("block next row: " + got + ", locks " + st.locks.count().toStr())
+        })
+
+        // 11. Plain FOR UPDATE WAIT: holder claims the ONLY row & commits -> waiter releases stale lock, parks, wakes on new row
+        let _18 = one(mut &a, "create table bq2 (id bigint primary key, status text not null)")
+        let _19 = one(mut &a, "create index bq2_ix on bq2 (status, id)")
+        let _20 = one(mut &a, "insert into bq2 values (1, 'queued')")
+        task.scope(fn(sc: mut &task.Scope) {
+            let _b = one(mut &a, "begin")
+            let _l = one(mut &a, "select id from bq2 where status = 'queued' order by id limit 1 for update")
+            let fw = sc.start(runJob, job(st.share(), [
+                "select id from bq2 where status = 'queued' order by id limit 1 for update wait 5 seconds",
+            ]))
+            pause(30)
+            let _u = one(mut &a, "update bq2 set status = 'claimed' where id = 1")
+            let _c = one(mut &a, "commit")
+            pause(30)
+            let t0 = time.monotonicNs()
+            let _ins = one(mut &a, "insert into bq2 values (2, 'queued')")
+            let got = outOf(fw)
+            let soon = (time.monotonicNs() - t0) / 1000000 < 1000
+            println("block empty then wake: " + got + ", soon " + (if soon { "t" } else { "f" }))
+        })
+
+        // 12. Plain FOR UPDATE WAIT: holder rolls back -> waiter immediately claims row 1
+        task.scope(fn(sc: mut &task.Scope) {
+            let _b = one(mut &a, "begin")
+            let _l = one(mut &a, "select id from rbq where status = 'queued' order by id limit 1 for update")
+            let fw = sc.start(runJob, job(st.share(), [
+                "select id from rbq where status = 'queued' order by id limit 1 for update wait 5 seconds",
+            ]))
+            pause(30)
+            let t0 = time.monotonicNs()
+            let _r = one(mut &a, "rollback")
+            let got = outOf(fw)
+            let soon = (time.monotonicNs() - t0) / 1000000 < 1000
+            println("block rollback: " + got + ", soon " + (if soon { "t" } else { "f" }))
+        })
+
+        // 13. Plain FOR UPDATE WAIT: times out while blocked on lock -> empty result, 0 leaked locks
+        task.scope(fn(sc: mut &task.Scope) {
+            let _b = one(mut &a, "begin")
+            let _l = one(mut &a, "select id from rbq where status = 'queued' order by id limit 1 for update")
+            let t0 = time.monotonicNs()
+            let fw = sc.start(runJob, job(st.share(), [
+                "select id from rbq where status = 'queued' order by id limit 1 for update wait 100 milliseconds",
+            ]))
+            let got = outOf(fw)
+            let waited = (time.monotonicNs() - t0) / 1000000
+            let _r = one(mut &a, "rollback")
+            println("block timeout: " + (if len(got) == 0 { "empty" } else { got }) +
+                    ", waited " + (if waited >= 100 { "t" } else { "f " + waited.toStr() }) +
+                    ", locks " + st.locks.count().toStr())
+        })
+
+        // 14. Plain FOR UPDATE WAIT in autocommit CTE
+        let _21 = one(mut &a, "create table bq3 (id bigint primary key, status text not null, owner text)")
+        let _22 = one(mut &a, "create index bq3_ix on bq3 (status, id)")
+        let _23 = one(mut &a, "insert into bq3 values (1, 'queued', null)")
+        task.scope(fn(sc: mut &task.Scope) {
+            let _b = one(mut &a, "begin")
+            let _l = one(mut &a, "select id from bq3 where status = 'queued' order by id limit 1 for update")
+            let fw = sc.start(runJob, job(st.share(), [
+                "with c as (select id from bq3 where status = 'queued' order by id limit 1 for update wait 5 seconds) update bq3 set status = 'claimed', owner = 'w2' from c where bq3.id = c.id returning bq3.id, bq3.owner",
+            ]))
+            pause(30)
+            let _r = one(mut &a, "rollback")
+            println("block cte: " + outOf(fw))
+        })
+
+        // 15. Plain FOR UPDATE WAIT + statement_timeout -> 57014
+        task.scope(fn(sc: mut &task.Scope) {
+            let _b = one(mut &a, "begin")
+            let _l = one(mut &a, "select id from rbq where status = 'queued' order by id limit 1 for update")
+            let fw = sc.start(runJob, job(st.share(), [
+                "set statement_timeout = 50",
+                "select id from rbq where status = 'queued' order by id limit 1 for update wait 5 seconds",
+            ]))
+            let o = outOf(fw)
+            let _r = one(mut &a, "rollback")
+            let parts = strings.split(&o, " / ")
+            println("block stmt_timeout: " + parts[len(parts) - 1])
+        })
+
+        // 16. FOR UPDATE NOWAIT WAIT: parks when empty and wakes on insert; 55P03 when locked
+        let _24 = one(mut &a, "create table nwq (id bigint primary key, status text not null)")
+        let _25 = one(mut &a, "create index nwq_ix on nwq (status, id)")
+        task.scope(fn(sc: mut &task.Scope) {
+            let fw = sc.start(runJob, job(st.share(), [
+                "select id from nwq where status = 'queued' order by id limit 1 for update nowait wait 5 seconds",
+            ]))
+            pause(30)
+            let t0 = time.monotonicNs()
+            let _ins = one(mut &a, "insert into nwq values (1, 'queued')")
+            let got = outOf(fw)
+            let soon = (time.monotonicNs() - t0) / 1000000 < 1000
+            println("nowait empty wake: " + got + ", soon " + (if soon { "t" } else { "f" }))
+
+            let _b = one(mut &a, "begin")
+            let _l = one(mut &a, "select id from nwq where status = 'queued' order by id limit 1 for update")
+            let fnw = sc.start(runJob, job(st.share(), [
+                "select id from nwq where status = 'queued' order by id limit 1 for update nowait wait 5 seconds",
+            ]))
+            let nwErr = outOf(fnw)
+            let _r = one(mut &a, "rollback")
+            println("nowait locked: " + nwErr)
+        })
+
+        // 17. FOR NO KEY UPDATE / FOR SHARE SKIP LOCKED WAIT
+        let oNK = one(mut &a, "select id from rbq where status = 'queued' order by id limit 1 for no key update skip locked wait 1 seconds")
+        let oSh = one(mut &a, "select id from rbq where status = 'queued' order by id limit 1 for share skip locked wait 1 seconds")
+        println("other modes: " + oNK + " / " + oSh)
+
+        // 18. READ ONLY transaction block refusals (25006)
+        var b = lexdb_exec.newSession(st.share())
+        let _rb1 = one(mut &b, "begin read only")
+        let ro1 = one(mut &b, "select id from rbq where status = 'queued' order by id limit 1 for update skip locked wait 1 seconds")
+        let _rb2 = one(mut &b, "rollback")
+        let _rb3 = one(mut &b, "begin read only")
+        let ro2 = one(mut &b, "with c as (select id from rbq where status = 'queued' order by id limit 1 for update skip locked wait 1 seconds) select id from c")
+        let _rb4 = one(mut &b, "rollback")
+        println("read only: " + ro1 + " / " + ro2)
+
+        // 19. Shape refusals for locking WAIT
+        let _v = one(mut &b, "create view jv as select * from rbq")
+        let _t = one(mut &b, "create temporary table jt (id bigint primary key)")
+        var ref: []str = []
+        for q in [
+            "select id from rbq where status = 'queued' limit 1 for update skip locked wait 1 seconds",
+            "select id from rbq where status = 'queued' order by id desc limit 1 for update skip locked wait 1 seconds",
+            "select id from jobs where status = 'queued' order by payload limit 1 for update skip locked wait 1 seconds",
+            "select id from rbq where status = 'queued' order by id for update skip locked wait 1 seconds",
+            "select id from rbq where status = 'queued' order by id limit 1 offset 1 for update skip locked wait 1 seconds",
+            "select id from jv order by id limit 1 for update skip locked wait 1 seconds",
+            "select id from jt order by id limit 1 for update skip locked wait 1 seconds",
+        ] {
+            append(mut &ref, one(mut &b, q))
+        }
+        println("refused: " + strings.join(&ref, " "))
+
+        // 20. Partial LIMIT 2 timeout: row 1 unlocked, row 2 locked -> must release row 1's lock on timeout!
+        let _26 = one(mut &a, "create table plq (id bigint primary key, status text not null)")
+        let _27 = one(mut &a, "create index plq_ix on plq (status, id)")
+        let _28 = one(mut &a, "insert into plq values (1, 'queued'), (2, 'queued')")
+        task.scope(fn(sc: mut &task.Scope) {
+            let _b = one(mut &a, "begin")
+            let _l = one(mut &a, "select id from plq where id = 2 for update")
+            let fw = sc.start(runJob, job(st.share(), [
+                "select id from plq where status = 'queued' order by id limit 2 for update wait 80 milliseconds",
+            ]))
+            let got = outOf(fw)
+            let _r = one(mut &a, "rollback")
+            println("partial limit timeout: " + (if len(got) == 0 { "empty" } else { got }) + ", locks " + st.locks.count().toStr())
+        })
+
+        // 21. Prepared statement / PlanCache with parameters
+        let ps = lexdb_parse.parse(&"select id from plq where status = $1 order by id limit 1 for update skip locked wait $2 milliseconds").unwrap()
+        var pc = lexdb_exec.newPlanCache()
+        let nt: []int = []
+        let pr1 = b.runCached(&ps[0], &[Val.Text("queued"), Val.Int(500)], &nt, mut &pc).unwrap()
+        let pr2 = b.runCached(&ps[0], &[Val.Text("none"), Val.Int(30)], &nt, mut &pc).unwrap()
+        println("prepared params: " + rowsText(&pr1.rows) + " / " + (if len(pr2.rows) == 0 { "empty" } else { rowsText(&pr2.rows) }))
+
+        // 22. FOR UPDATE OF table alias (valid & invalid)
+        let ofOk = one(mut &b, "select q.id from plq q where q.status = 'queued' order by q.id limit 1 for update of q skip locked wait 1 seconds")
+        let ofBad = one(mut &b, "select q.id from plq q where q.status = 'queued' order by q.id limit 1 for update of nope skip locked wait 1 seconds")
+        println("of alias: " + ofOk + " / " + ofBad)
+
+        // 23. EXPLAIN on locking WAIT CTE
+        let ex = one(mut &b, "explain with c as (select id from plq where status = 'queued' order by id limit 1 for update skip locked wait 1 seconds) update plq set status = 'done' from c where plq.id = c.id returning plq.id")
+        println("explain cte: " + (if strings.contains(&ex, "SELECT ... WAIT") { "t" } else { "f: " + ex }))
+
+        println("locks left: " + st.locks.count().toStr())
+        b.close()
+        a.close()
+        return 0
+    }).unwrap()
+}

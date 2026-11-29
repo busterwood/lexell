@@ -241,9 +241,10 @@ So the first version:
 Real cancellation needs the connection loop to wait on "socket or wake": a separate project, shared with `LISTEN`/`NOTIFY`.
 
 **Refused with 0A000** (besides the shapes of section 2):
-- **A waiting SELECT with a locking clause** (FOR UPDATE and the rest), which reads live data rather than a snapshot. It would break section 5's durability argument.
 - **A waiting SELECT on a replica.** Nothing flushes locally on a replica; the follower advances in its poll, and writes fail at commit. A wake from the follower's poll can come later, for autocommit consumers only.
 - **A waiting SELECT on a temporary table.** It is session-private (`lexdb.md` 9.96), so no other session can ever add to it.
+
+*(Update: locking `SELECT ... FOR UPDATE [SKIP LOCKED | NOWAIT] WAIT n SECONDS|MILLISECONDS` is now supported via `lexdb_waitlock.lxl`. It preserves section 5's durability guarantee by reading at `durableSeq`, acquiring row locks incrementally in `ORDER BY` order up to `LIMIT` with `Store.lockRowUntil`, verifying `Store.keyChangedAfter(tree, key, snapSeq)` so no stale or in-flight-modified row is returned, waking on both WAL flushes and row-lock releases via `Store.waitDurableOrUnlock`, and reconciling `Txn.held` via `keepOnlyLocks`/`releaseLocks`.)*
 
 **The rest:**
 - **Describe** only plans, so it never waits.

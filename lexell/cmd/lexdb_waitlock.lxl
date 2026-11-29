@@ -1,0 +1,186 @@
+// lexdb_waitlock: locking SELECT ... FOR UPDATE [SKIP LOCKED | NOWAIT] WAIT n SECONDS|MILLISECONDS.
+//
+// Keeps locking-WAIT shape checks and incremental row-locking / staleness
+// verification out of lexdb_exec.lxl. A locking WAIT reads a durable snapshot
+// (so unflushed commits are never exposed), locks candidate rows in ORDER BY
+// order up to LIMIT via Store.lockRowUntil, checks Store.keyChangedAfter to
+// ensure each locked row is still current, and reconciles Txn.held so no stale
+// or partial locks survive a retry, empty park, or timeout.
+import "./lexdb_base"
+import "./lexdb_sql"
+import "./lexdb_catalog"
+import "./lexdb_access"
+import "./lexdb_store"
+import "./lexdb_locks"
+import "./lexdb_bind"
+
+type Expr = lexdb_sql.Expr
+type Val = lexdb_sql.Val
+type DbErr = lexdb_base.DbErr
+type Table = lexdb_catalog.Table
+
+// Outcome of one locking-WAIT probe attempt.
+pub const PROBE_DONE: int = 0       // rows locked & verified (or 0 rows: ready to park / timeout)
+pub const PROBE_WAITED: int = 1     // waited on a contended lock (LOCKED_AFTER_WAIT): renew & re-probe immediately
+pub const PROBE_STALE: int = 2      // a locked row had changed after snapSeq: release, wait if unflushed & re-probe
+pub const PROBE_TIMED_OUT: int = 3  // deadlineNs passed while waiting on a contended row lock
+
+// Outcome of locking one candidate row.
+pub const CAND_KEPT: int = 0
+pub const CAND_SKIPPED: int = 1
+pub const CAND_WAITED: int = 2
+pub const CAND_STALE: int = 3
+pub const CAND_TIMED_OUT: int = 4
+
+pub type ProbeOut = record {
+    pub status: int
+    pub rows: [][]Val
+}
+
+fn waitRefused(m: &str): DbErr { return lexdb_base.err("0A000", &("lexdb: WAITFOR " + m)) }
+
+fn inList(xs: &[]int, v: int): bool {
+    for x in xs { if x == v { return true } }
+    return false
+}
+
+// Whether an index (or primary key) starting with zero or more equality columns
+// from eqs covers the ORDER BY columns ords in order (skipping any order column
+// already fixed by an equality in eqs).
+pub fn lockFits(cols: &[]int, eqs: &[]int, ords: &[]int): bool {
+    if len(ords) == 0 { return false }
+    var oi = 0
+    for i in 0..len(cols) {
+        while oi < len(ords) && inList(eqs, ords[oi]) { oi += 1 }
+        if oi >= len(ords) { return true }
+        if cols[i] == ords[oi] {
+            oi += 1
+            while oi < len(ords) && inList(eqs, ords[oi]) { oi += 1 }
+            if oi >= len(ords) { return true }
+            continue
+        }
+        if !inList(eqs, cols[i]) { return false }
+    }
+    while oi < len(ords) && inList(eqs, ords[oi]) { oi += 1 }
+    return oi >= len(ords)
+}
+
+fn conjuncts(x: &Expr, out: mut &[]Expr) {
+    match x {
+        Expr.Bin(op, a, b) {
+            if op == "and" {
+                conjuncts(&a, out)
+                conjuncts(&b, out)
+                return
+            }
+        }
+        else {}
+    }
+    append(out, x.clone())
+}
+
+// Validates ORDER BY, WHERE conjuncts (equality prefix; cursor bound optional),
+// and a matching index for a locking SELECT ... WAIT query.
+pub fn checkLockIndex(stmt: &lexdb_sql.Stmt, t: &Table, tn: &str,
+                      colOf: &fn(&Expr): int, isConst: &fn(&Expr): bool): Result[Unit, DbErr] {
+    let shape = "needs ORDER BY c and an index on (k ..., c), its k from WHERE's k = v"
+    if len(stmt.order) == 0 { return Err(waitRefused(&shape)) }
+    var ords: []int = []
+    for o in stmt.order {
+        if o.desc { return Err(waitRefused(&shape)) }
+        let ci = colOf(&o.expr)
+        if ci < 0 { return Err(waitRefused(&shape)) }
+        append(mut &ords, ci)
+    }
+    var conj: []Expr = []
+    match stmt.where {
+        Some(w) { conjuncts(&w, mut &conj) }
+        None {}
+    }
+    var eqs: []int = []
+    for c in conj {
+        if lexdb_bind.hasAgg(&c) { return Err(waitRefused("cannot have aggregates, GROUP BY, DISTINCT or windows")) }
+        match c {
+            Expr.Bin(op, a, b) {
+                if op == "=" {
+                    let ca = colOf(&a)
+                    let cb = colOf(&b)
+                    var eq = -1
+                    if ca >= 0 && isConst(&b) { eq = ca }
+                    if cb >= 0 && isConst(&a) { eq = cb }
+                    if eq >= 0 && !inList(&eqs, eq) { append(mut &eqs, eq) }
+                }
+            }
+            else {}
+        }
+    }
+    var indexed = lockFits(&t.pk, &eqs, &ords)
+    for ix in t.indexes {
+        if ix.pred.isNone() && lockFits(&ix.cols, &eqs, &ords) { indexed = true }
+    }
+    if !indexed { return Err(waitRefused(&(shape + ": \"" + tn + "\" has no such index"))) }
+    return Ok(Unit{})
+}
+
+// Attempts to lock one candidate row (whose PK columns sit at row[lkAt..lkAt+lkN]),
+// verifies it did not change after snapSeq, and appends its trimmed output row to
+// out (and its "tree:key" lock identifier to keptKeys) on success.
+pub fn lockCandidate(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, lt: &Table, lkAt: int, lkN: int,
+                     mode: int, wait: int, nOut: int, snapSeq: int, deadlineNs: int,
+                     row: &[]Val, out: mut &[][]Val, keptKeys: mut &[]str): Result[int, DbErr] {
+    var pkKey = ""
+    for j in 0..lkN {
+        lexdb_access.encKeyPart(mut &pkKey, &lexdb_access.collKeyVal(&lt.cols[lt.pk[j]], &row[lkAt + j]))
+    }
+    let g = match st.lockRowUntil(txn, lt.tree, &pkKey, mode, wait, true, deadlineNs) {
+        Ok(x) { x }
+        Err(x) {
+            if x.state == "55P03" {
+                return Err(lexdb_base.err("55P03", &("could not obtain lock on row in relation \"" + lexdb_sql.baseName(&lt.name) + "\"")))
+            } else {
+                return Err(x)
+            }
+        }
+    }
+    if g == lexdb_locks.LOCK_SKIPPED { return Ok(CAND_SKIPPED) }
+    if g == lexdb_locks.LOCKED_AFTER_WAIT { return Ok(CAND_WAITED) }
+    if g == lexdb_locks.LOCK_TIMED_OUT { return Ok(CAND_TIMED_OUT) }
+    if st.keyChangedAfter(lt.tree, &pkKey, snapSeq) { return Ok(CAND_STALE) }
+    var trimmed: []Val = []
+    for i in 0..nOut { append(mut &trimmed, row[i].clone()) }
+    append(out, trimmed)
+    append(keptKeys, lt.tree.toStr() + ":" + pkKey)
+    return Ok(CAND_KEPT)
+}
+
+// Reconciles Txn.held at the end of one locking-WAIT probe so no stale or partial
+// locks are left behind when parking, timing out, or returning fewer/different rows.
+pub fn finishLocks(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, status: int, nOutRows: int, keptKeys: &[]str) {
+    if status == PROBE_WAITED { return }
+    if status == PROBE_DONE && nOutRows > 0 {
+        st.keepOnlyLocks(txn, keptKeys)
+        return
+    }
+    st.releaseLocks(txn)
+}
+
+// Materialized fallback (when the planner chose a sort instead of an ordered index
+// scan): locks candidate rows in order up to limit and reconciles locks.
+pub fn lockBatch(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, lt: &Table, lkAt: int, lkN: int,
+                 mode: int, wait: int, limit: int, nOut: int, snapSeq: int, deadlineNs: int,
+                 rows: &[][]Val): Result[ProbeOut, DbErr] {
+    var out: [][]Val = []
+    var keptKeys: []str = []
+    var status = PROBE_DONE
+    for r in rows {
+        if limit >= 0 && len(out) >= limit { break }
+        let c = try lockCandidate(st, txn, lt, lkAt, lkN, mode, wait, nOut, snapSeq, deadlineNs, &r, mut &out, mut &keptKeys)
+        if c == CAND_SKIPPED { continue }
+        if c == CAND_WAITED { status = PROBE_WAITED; break }
+        if c == CAND_STALE { status = PROBE_STALE; break }
+        if c == CAND_TIMED_OUT { status = PROBE_TIMED_OUT; break }
+    }
+    finishLocks(st, txn, status, len(out), &keptKeys)
+    if status != PROBE_DONE { out = [] }
+    return Ok(ProbeOut{status: status, rows: out})
+}

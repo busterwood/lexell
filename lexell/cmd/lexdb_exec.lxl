@@ -56,6 +56,7 @@ import "./lexdb_pipe"
 import "./lexdb_agg"
 import "./lexdb_pct"
 import "./lexdb_wcte"
+import "./lexdb_waitlock"
 import "./lexdb_window"
 import "./lexdb_setop"
 import "./lexdb_sort"
@@ -15119,6 +15120,9 @@ fn (s: mut &Session) tempWrite(stmt: &lexdb_sql.Stmt): bool {
 fn roDefaultRefuses(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt): Result[Unit, DbErr] {
     let what = match writesOn(s) { Some(w) { w } None { return Ok(Unit{}) } }
     if len(s.wctes) > 0 {
+        if lexdb_wcte.hasWaitCte(s) && s.wctes[0].stmt.lockMode > 0 {
+            return Err(e("25006", &("cannot execute " + what + " in a read-only transaction")))
+        }
         let mainW = s.kind == lexdb_sql.S_INSERT || s.kind == lexdb_sql.S_UPDATE || s.kind == lexdb_sql.S_DELETE || s.kind == lexdb_sql.S_MERGE
         if (!isWrite(s.kind) || mainW) && lexdb_wcte.allWriteTargets(s, mainW, fn(tbl: &str): bool {
             match catKey(st, txn, tbl, false) {
@@ -15549,6 +15553,7 @@ fn assertRows(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &lexdb_sql.S
 // nextval) fails at its commit (lexdb_store.readOnly).
 fn writesOn(s: &lexdb_sql.Stmt): Option[str] {
     if lexdb_wcte.hasDmlWctes(s) { return Some(stmtName(lexdb_wcte.firstWriteKind(s))) }
+    if lexdb_wcte.hasWaitCte(s) && s.wctes[0].stmt.lockMode > 0 { return Some("SELECT " + lexdb_sql.lockName(s.wctes[0].stmt.lockMode)) }
     if s.kind == lexdb_sql.S_SELECT && s.lockMode > 0 { return Some("SELECT " + lexdb_sql.lockName(s.lockMode)) }
     if s.kind == lexdb_sql.S_SELECT { return None }
     if s.kind == lexdb_sql.S_COPY { return if s.copy.from { Some("COPY FROM") } else { None } }
@@ -16283,7 +16288,6 @@ fn waitFits(cols: &[]int, eqs: &[]int, cur: int): bool {
 // after the cursor that fail it are read again at every wake.
 fn waitShape(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, stmt: &lexdb_sql.Stmt): Result[Unit, DbErr] {
     if st.follower().isSome() { return Err(waitRefused("is not supported on a replica")) }
-    if stmt.lockMode > 0 { return Err(waitRefused("cannot be used with FOR UPDATE, FOR SHARE and the like")) }
     if stmt.setop != 0 || len(stmt.from) != 1 || stmt.from[0].sub >= 0 {
         return Err(waitRefused("needs a SELECT from one ordinary table"))
     }
@@ -16314,6 +16318,12 @@ fn waitShape(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, stmt: &lexdb_sql
     if len(t.view) > 0 { return Err(waitRefused(&("reads an ordinary table: \"" + tn + "\" is a view"))) }
     if lexdb_catalog.tempRel(&t.name) { return Err(waitRefused("cannot read a temporary table: no other session can add to it")) }
     let alias = if len(f.alias) > 0 { f.alias.toStr() } else { lexdb_sql.baseName(&t.name) }
+    // nextval, setval and set_config change things; current_setting is
+    // marked with them (SET_MARK)
+    if len(stmt.seqNames) > 0 { return Err(waitRefused("cannot call nextval, setval, currval, set_config or current_setting")) }
+    if stmt.lockMode > 0 {
+        return lexdb_waitlock.checkLockIndex(stmt, &t, &tn, fn(x: &Expr): int { return waitCol(x, &t, &alias) }, waitConst)
+    }
     let shape = "needs ORDER BY c, WHERE c > v and an index on (k ..., c), its k from WHERE's k = v"
     // the cursor: ORDER BY's column, ascending
     if len(stmt.order) != 1 || stmt.order[0].desc { return Err(waitRefused(&shape)) }
@@ -16351,15 +16361,125 @@ fn waitShape(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, stmt: &lexdb_sql
         }
     }
     if !bound { return Err(waitRefused(&shape)) }
-    // nextval, setval and set_config change things; current_setting is
-    // marked with them (SET_MARK)
-    if len(stmt.seqNames) > 0 { return Err(waitRefused("cannot call nextval, setval, currval, set_config or current_setting")) }
     var indexed = waitFits(&t.pk, &eqs, cur)
     for ix in t.indexes {
         if ix.pred.isNone() && waitFits(&ix.cols, &eqs, cur) { indexed = true }
     }
     if !indexed { return Err(waitRefused(&(shape + ": \"" + tn + "\" has no such index"))) }
     return Ok(Unit{})
+}
+
+type WaitLockRes = record {
+    status: int
+    res: Res
+}
+
+// Plans waitStmt (reusing pc when pc.keep) and runs one locking-WAIT probe
+// against txn's durable snapshot at snapSeq, locking rows in ORDER BY order up
+// to LIMIT with deadlineNs.
+fn execWaitLock(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]int,
+                lim: Limits, pc: mut &PlanCache, snapSeq: int, deadlineNs: int): Result[WaitLockRes, DbErr] {
+    var selIdx = -1
+    if pc.keep {
+        let ver = try planVersion(st, txn)
+        if pc.ver != ver {
+            pc.sels = []
+            pc.looks = []
+            pc.fastSel = []
+            pc.ver = ver
+        }
+        for i in 0..len(pc.sels) {
+            if lexdb_plan.looksHold(&pc.looks[i], params) { selIdx = i; break }
+        }
+    } else {
+        let noted = try catVersion(st, txn)
+    }
+    if selIdx >= 0 {
+        return runWaitLockSel(st, txn, &pc.sels[selIdx], params, lim, snapSeq, deadlineNs)
+    }
+    var sc = newScopeIn(st, txn, params, ptypes)
+    sc.noLp = true
+    var sel = try planSelect(st, txn, s, params, mut &sc)
+    pruneViews(mut &sel)
+    bindSel(mut &sel)
+    pipeSel(mut &sel)
+    let looks = replace(mut &sc.looks, [])
+    if pc.keep && len(pc.sels) < PLAN_VARIANTS {
+        append(mut &pc.sels, sel)
+        append(mut &pc.looks, looks)
+        pc.plans += 1
+        return runWaitLockSel(st, txn, &pc.sels[len(pc.sels) - 1], params, lim, snapSeq, deadlineNs)
+    }
+    return runWaitLockSel(st, txn, &sel, params, lim, snapSeq, deadlineNs)
+}
+
+fn runWaitLockSel(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, params: &[]Val,
+                  lim: Limits, snapSeq: int, deadlineNs: int): Result[WaitLockRes, DbErr] {
+    var cols: []OutCol = []
+    for oc in sel.outs { append(mut &cols, oc.clone()) }
+    if sel.limit == 0 || len(sel.locks) == 0 {
+        lexdb_waitlock.finishLocks(st, txn, lexdb_waitlock.PROBE_DONE, 0, &[])
+        return Ok(WaitLockRes{status: lexdb_waitlock.PROBE_DONE,
+                              res: Res{cols: cols, rows: [], tag: "SELECT 0", hasRows: true, copy: COPY_NONE}})
+    }
+    let lk = &sel.locks[0]
+    let lt = &sel.q.levels[lk.level].t
+    let quiet = txn.quiet
+    txn.quiet = true
+    if !sel.sort && len(sel.locks) == 1 {
+        var rs = newRun(&sel.q)
+        rs.limit(&lim)
+        let sqe = seqEnv(st, txn)
+        let prep = prepare(st, txn, &sel.q, params, mut &rs)
+        if prep.isErr() {
+            txn.quiet = quiet
+            st.releaseLocks(txn)
+            return Err(prep.unwrapErr())
+        }
+        let m = prep.unwrap()
+        var vals: []Val = []
+        let oc = outC(sel, params, seqEnv(st, txn))
+        var outRows: [][]Val = []
+        var keptKeys: []str = []
+        var status = lexdb_waitlock.PROBE_DONE
+        let ran = runQuery(st, txn, &sel.q, &m, params, fn(tx: mut &lexdb_store.Txn, r: &[]Val): Result[bool, DbErr] {
+            try outRow(sel, &m, params, sqe, &oc, r, mut &vals)
+            let c = try lexdb_waitlock.lockCandidate(st, tx, lt, lk.at, lk.n, lk.mode, lk.wait, sel.nOut, snapSeq, deadlineNs,
+                                                     &vals, mut &outRows, mut &keptKeys)
+            if c == lexdb_waitlock.CAND_SKIPPED { return Ok(true) }
+            if c == lexdb_waitlock.CAND_WAITED { status = lexdb_waitlock.PROBE_WAITED; return Ok(false) }
+            if c == lexdb_waitlock.CAND_STALE { status = lexdb_waitlock.PROBE_STALE; return Ok(false) }
+            if c == lexdb_waitlock.CAND_TIMED_OUT { status = lexdb_waitlock.PROBE_TIMED_OUT; return Ok(false) }
+            return Ok(sel.limit < 0 || len(outRows) < sel.limit)
+        }, mut &rs)
+        txn.quiet = quiet
+        if ran.isErr() {
+            st.releaseLocks(txn)
+            return Err(ran.unwrapErr())
+        }
+        lexdb_waitlock.finishLocks(st, txn, status, len(outRows), &keptKeys)
+        if status != lexdb_waitlock.PROBE_DONE { outRows = [] }
+        let tag = "SELECT " + len(outRows).toStr()
+        return Ok(WaitLockRes{status: status, res: Res{cols: cols, rows: outRows, tag: tag, hasRows: true, copy: COPY_NONE}})
+    }
+    var rs = newRun(&sel.q)
+    rs.limit(&lim)
+    rs.noLimit = true
+    let ran = execSel(st, txn, sel, params, -1, mut &rs)
+    txn.quiet = quiet
+    if ran.isErr() {
+        st.releaseLocks(txn)
+        return Err(ran.unwrapErr())
+    }
+    let mat = ran.unwrap()
+    let got = lexdb_waitlock.lockBatch(st, txn, lt, lk.at, lk.n, lk.mode, lk.wait, sel.limit, sel.nOut, snapSeq, deadlineNs, &mat.rows)
+    if got.isErr() {
+        st.releaseLocks(txn)
+        return Err(got.unwrapErr())
+    }
+    let lexdb_waitlock.ProbeOut{status: pst, rows: prows} = got.unwrap()
+    let tag = "SELECT " + len(prows).toStr()
+    return Ok(WaitLockRes{status: pst, res: Res{cols: cols, rows: prows, tag: tag, hasRows: true, copy: COPY_NONE}})
 }
 
 // Runs a WAITFOR (standalone SELECT ... WAIT, or a WITH whose first CTE is SELECT ... WAIT):
@@ -16370,9 +16490,14 @@ fn (s: mut &Session) waitForRun(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &
     let inBlock = len(s.txn) > 0
     let hasCte = lexdb_wcte.hasWaitCte(stmt)
     let waitStmt = if hasCte { &stmt.wctes[0].stmt } else { stmt }
+    let waitLocks = waitStmt.lockMode > 0
     let wcteW = lexdb_wcte.hasDmlWctes(stmt)
-    let writes = hasCte && (isWrite(stmt.kind) || wcteW || (stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode > 0))
-    if inBlock && s.readOnly && writes && !s.tempWrite(stmt) {
+    let outerWrites = hasCte && (isWrite(stmt.kind) || wcteW || (stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode > 0))
+    let writes = outerWrites || waitLocks
+    if inBlock && s.readOnly && (waitLocks || (outerWrites && !s.tempWrite(stmt))) {
+        if waitLocks && !wcteW && !isWrite(stmt.kind) {
+            return Err(e("25006", &("cannot execute SELECT " + lexdb_sql.lockName(waitStmt.lockMode) + " in a read-only transaction")))
+        }
         if stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode > 0 && !wcteW {
             return Err(e("25006", &("cannot execute SELECT " + lexdb_sql.lockName(stmt.lockMode) + " in a read-only transaction")))
         }
@@ -16390,22 +16515,60 @@ fn (s: mut &Session) waitForRun(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &
     while true {
         let now = time.monotonicNs()
         let ldl = lexdb_pipe.deadlineNs(lim.deadline)
-        if ldl != 0 && now > ldl { return Err(e("57014", "canceling statement due to statement timeout")) }
+        if ldl != 0 && now > ldl {
+            if inBlock && waitLocks { s.st.releaseLocks(mut &s.txn[0]) }
+            return Err(e("57014", "canceling statement due to statement timeout"))
+        }
         if now >= until { last = true }
+        let lockEnd = if ldl != 0 && ldl < until { ldl } else { until }
         var seq = 0
+        var relSeq = if waitLocks { s.st.lockRelSeq() } else { 0 }
+        var waitOnlyDurable = false
         if inBlock {
             // its shape on the snapshot it runs on (the table may have changed while it waited)
             try waitShape(&s.st, mut &s.txn[0], waitStmt)
             seq = s.txn[0].snapshotSeq()
-            // its reads noted, but not past the last key each read reached
-            // (Txn.openEnd): rows producers add after them do not fail the commit
-            s.txn[0].openEnd = true
-            let r = execIn(&s.st, mut &s.txn[0], waitStmt, params, ptypes, lim, pc, &noInput(), noOut, noPull, noSink)
-            s.txn[0].openEnd = false
-            let res = try r
-            if len(res.rows) > 0 || last {
+            var res = tagOnly("")
+            var haveFinal = false
+            if waitLocks {
+                let lr = try execWaitLock(&s.st, mut &s.txn[0], waitStmt, params, ptypes, lim, pc, seq, lockEnd)
+                if lr.status == lexdb_waitlock.PROBE_WAITED {
+                    try s.st.renewSnapshot(mut &s.txn[0])
+                    continue
+                }
+                if lr.status == lexdb_waitlock.PROBE_STALE {
+                    tries += 1
+                    if s.st.durableSeq() > seq && tries < 20 {
+                        try s.st.renewSnapshot(mut &s.txn[0])
+                        continue
+                    }
+                    if last {
+                        res = lr.res
+                        haveFinal = true
+                    } else {
+                        waitOnlyDurable = true
+                    }
+                } else if lr.status == lexdb_waitlock.PROBE_TIMED_OUT {
+                    if ldl != 0 && time.monotonicNs() >= ldl { return Err(e("57014", "canceling statement due to statement timeout")) }
+                    last = true
+                    res = lr.res
+                    haveFinal = true
+                } else {
+                    res = lr.res
+                    haveFinal = len(res.rows) > 0 || last
+                }
+            } else {
+                // its reads noted, but not past the last key each read reached
+                // (Txn.openEnd): rows producers add after them do not fail the commit
+                s.txn[0].openEnd = true
+                let r = execIn(&s.st, mut &s.txn[0], waitStmt, params, ptypes, lim, pc, &noInput(), noOut, noPull, noSink)
+                s.txn[0].openEnd = false
+                res = try r
+                haveFinal = len(res.rows) > 0 || last
+            }
+            if haveFinal {
                 if !hasCte { return Ok(res) }
-                let isLive = writes && !s.readOnly
+                let isLive = outerWrites && !s.readOnly
                 s.txn[0].live = isLive
                 let trgOn = isDmlTriggerStmt(stmt) && lexdb_trigger.storeHasAny(&s.st)
                 let trgMark = if trgOn { s.txn[0].mark() } else { 0 }
@@ -16435,17 +16598,76 @@ fn (s: mut &Session) waitForRun(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &
         } else {
             var t = if writes { try s.st.beginBlock() } else { try s.st.beginSnapshot() }
             s.setUp(mut &t)
-            seq = t.snapshotSeq()
-            var r = waitShape(&s.st, mut &t, waitStmt)
-            if r.isOk() && s.st.ro && writes { r = roDefaultRefuses(&s.st, mut &t, stmt) }
             var out = tagOnly("")
-            if r.isOk() {
-                if writes { t.openEnd = true }
-                match execIn(&s.st, mut &t, waitStmt, params, ptypes, lim, pc, &noInput(), noOut, noPull, noSink) {
-                    Ok(x) { out = x }
-                    Err(x) { r = Err(x) }
+            var r: Result[Unit, DbErr] = Ok(Unit{})
+            var needRetryNow = false
+            var haveFinal = false
+            if waitLocks {
+                var doneLock = false
+                while !doneLock {
+                    seq = t.snapshotSeq()
+                    relSeq = s.st.lockRelSeq()
+                    r = waitShape(&s.st, mut &t, waitStmt)
+                    if r.isOk() && s.st.ro { r = roDefaultRefuses(&s.st, mut &t, stmt) }
+                    if r.isOk() {
+                        match execWaitLock(&s.st, mut &t, waitStmt, params, ptypes, lim, pc, seq, lockEnd) {
+                            Ok(lr) {
+                                if lr.status == lexdb_waitlock.PROBE_WAITED {
+                                    let nowW = time.monotonicNs()
+                                    if ldl != 0 && nowW > ldl {
+                                        r = Err(e("57014", "canceling statement due to statement timeout"))
+                                        doneLock = true
+                                    } else {
+                                        match s.st.renewSnapshot(mut &t) {
+                                            Ok(_) {}
+                                            Err(x) { r = Err(x); doneLock = true }
+                                        }
+                                    }
+                                } else if lr.status == lexdb_waitlock.PROBE_STALE {
+                                    tries += 1
+                                    if s.st.durableSeq() > seq && tries < 20 {
+                                        needRetryNow = true
+                                    } else if last {
+                                        out = lr.res
+                                        haveFinal = true
+                                    } else {
+                                        waitOnlyDurable = true
+                                    }
+                                    doneLock = true
+                                } else if lr.status == lexdb_waitlock.PROBE_TIMED_OUT {
+                                    if ldl != 0 && time.monotonicNs() >= ldl {
+                                        r = Err(e("57014", "canceling statement due to statement timeout"))
+                                    } else {
+                                        last = true
+                                        out = lr.res
+                                        haveFinal = true
+                                    }
+                                    doneLock = true
+                                } else {
+                                    out = lr.res
+                                    haveFinal = len(out.rows) > 0 || last
+                                    doneLock = true
+                                }
+                            }
+                            Err(x) { r = Err(x); doneLock = true }
+                        }
+                    } else {
+                        doneLock = true
+                    }
                 }
-                if writes { t.openEnd = false }
+            } else {
+                seq = t.snapshotSeq()
+                r = waitShape(&s.st, mut &t, waitStmt)
+                if r.isOk() && s.st.ro && writes { r = roDefaultRefuses(&s.st, mut &t, stmt) }
+                if r.isOk() {
+                    if writes { t.openEnd = true }
+                    match execIn(&s.st, mut &t, waitStmt, params, ptypes, lim, pc, &noInput(), noOut, noPull, noSink) {
+                        Ok(x) { out = x }
+                        Err(x) { r = Err(x) }
+                    }
+                    if writes { t.openEnd = false }
+                }
+                haveFinal = len(out.rows) > 0 || last
             }
             s.adopt(&t)
             if r.isErr() {
@@ -16456,12 +16678,16 @@ fn (s: mut &Session) waitForRun(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &
                 if x.state == "72000" && tries < 10 { continue }
                 return Err(x)
             }
-            if len(out.rows) > 0 || last {
+            if needRetryNow {
+                s.st.abort(t)
+                continue
+            }
+            if haveFinal {
                 if !hasCte {
                     try s.st.commit(t)
                     return Ok(out)
                 }
-                let trgOn = writes && isDmlTriggerStmt(stmt) && lexdb_trigger.storeHasAny(&s.st)
+                let trgOn = outerWrites && isDmlTriggerStmt(stmt) && lexdb_trigger.storeHasAny(&s.st)
                 if trgOn {
                     t.live = true
                     append(mut &s.txn, t)
@@ -16530,9 +16756,9 @@ fn (s: mut &Session) waitForRun(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &
                         }
                     }
                 }
-                if writes { t.live = true }
+                if outerWrites { t.live = true }
                 let ran = execWithWctesPre(&s.st, mut &t, stmt, out, params, ptypes, lim)
-                if writes { t.live = false }
+                if outerWrites { t.live = false }
                 match move(ran) {
                     Ok(fr) {
                         s.adopt(&t)
@@ -16571,13 +16797,13 @@ fn (s: mut &Session) waitForRun(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &
             }
             s.st.abort(t)
         }
-        // no rows: wait for a flush past what it read, to its time's end
+        // no rows: wait for a flush (or a lock release for locking WAIT) to its time's end
         let ldl2 = lexdb_pipe.deadlineNs(lim.deadline)
         let end = if ldl2 != 0 && ldl2 < until { ldl2 } else { until }
         let left = (end - time.monotonicNs() + 999999) / 1000000
         if left > 0 {
             if inBlock { s.st.releaseSnapshot(mut &s.txn[0]) }
-            let woken = s.st.waitDurable(seq, left)
+            let woken = if waitLocks && !waitOnlyDurable { s.st.waitDurableOrUnlock(seq, relSeq, left) } else { s.st.waitDurable(seq, left) }
             if inBlock { try s.st.renewSnapshot(mut &s.txn[0]) }
             if !woken {
                 if task.cancelled() { return Err(e("57014", "canceling statement: its session has ended")) }

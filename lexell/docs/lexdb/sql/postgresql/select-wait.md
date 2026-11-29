@@ -11,17 +11,20 @@ clause works in the SQL Server and Oracle doors.
 ```
 SELECT select_list
 FROM table_name [ [ AS ] alias ]
-WHERE cursor_column > value [ AND key_column = value ... ] [ AND condition ... ]
-ORDER BY cursor_column
+[ WHERE [ cursor_column > value ] [ AND ] [ key_column = value ... ] [ AND condition ... ] ]
+ORDER BY cursor_column [, ...]
 LIMIT count
+[ FOR { UPDATE | NO KEY UPDATE | SHARE | KEY SHARE } [ OF table_name ] [ NOWAIT | SKIP LOCKED ] ]
 WAIT count { SECOND | SECONDS | MILLISECOND | MILLISECONDS | MS }
 ```
 
 ## Arguments
 
 *cursor_column*
-: The column the stream is read in order of, typically a sequence number that only grows. `WHERE` bounds it from
-  below (`>` or `>=`) by the last value the consumer has seen, and `ORDER BY` sorts by it, ascending.
+: The column the stream or queue is read in ascending order of, typically a sequence number or job id. Without a locking
+  clause, `WHERE` bounds it from below (`>` or `>=`) by the last value the consumer has seen and `ORDER BY` sorts by a
+  single column ascending. With `FOR UPDATE` (or another locking clause), the lower bound in `WHERE` is optional and
+  `ORDER BY` may name one or more ascending columns covered by an index.
 
 *value*
 : A literal or a parameter (`$1`).
@@ -49,7 +52,22 @@ WAIT count { SECOND | SECONDS | MILLISECOND | MILLISECONDS | MS }
   *cursor_column*, so that each run reads only the rows after the cursor.
 - The query must have this shape; anything else is 0A000 with a message beginning `lexdb: WAITFOR`. It reads one
   ordinary table (not a view, a catalog relation or a temporary table), without a column alias list, and has no
-  aggregates, `GROUP BY`, `DISTINCT`, window functions, `OFFSET`, `WITH TIES`, locking clause or subqueries.
+  aggregates, `GROUP BY`, `DISTINCT`, window functions, `OFFSET`, `WITH TIES` or subqueries.
+- A locking clause (`FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, `FOR KEY SHARE`, optionally with `SKIP LOCKED` or
+  `NOWAIT`) may precede `WAIT` to build an exclusive reader or blocking work queue:
+  - **`FOR UPDATE SKIP LOCKED ... WAIT`** skips rows currently locked by other transactions and locks up to `LIMIT`
+    unlocked rows in `ORDER BY` order. If all matching rows are locked (or none exist), it holds no locks, parks, and
+    wakes on either a new durable commit or a row-lock release (such as another worker rolling back). Skipped rows do
+    not cause `40001` serialization conflicts when their lock holders commit.
+  - **`FOR UPDATE ... WAIT`** (without `SKIP LOCKED`) blocks on a contended row's lock up to the remaining `WAIT` (or
+    `statement_timeout`) deadline; once the holder commits or rolls back, it re-evaluates on a fresh durable snapshot,
+    releases any stale lock that no longer matches, and either claims the next row or parks. If the `WAIT` deadline
+    expires while waiting on a lock, partial locks are released and zero rows are returned.
+  - **`FOR UPDATE NOWAIT ... WAIT`** parks while no rows match, and raises `55P03` immediately if a matching row is
+    locked by another transaction.
+  - Locking `WAIT` queries are refused in `READ ONLY` transactions (`25006`) and on replicas (`0A000`). In the Oracle
+    door, bare `FOR UPDATE WAIT n` (without a time unit) remains unsupported (`ORA-00900`), while
+    `FOR UPDATE [SKIP LOCKED] WAIT n SECONDS|MILLISECONDS` is accepted.
 - `WAIT` is taken by a top-level statement that begins with `SELECT`, or by the **first top-level CTE** of a `WITH`
   statement. A `WAIT` CTE is always materialized once before the rest of the statement runs (so `NOT MATERIALIZED`,
   views, subqueries, recursive CTEs, and later CTEs are refused with 0A000; `WAIT` on the outer `SELECT` after `WITH`
@@ -202,7 +220,41 @@ ORDER BY b.seq;
 (2 rows)
 ```
 
-### F. Refused shapes
+### F. Exclusive work-queue claiming with `FOR UPDATE SKIP LOCKED`
+
+Combine `FOR UPDATE SKIP LOCKED` with `WAIT` in the first CTE to park until an unlocked job exists, claim it exclusively
+for a worker, and commit in one round-trip:
+
+<!-- example: postgresql -->
+```sql
+CREATE TABLE job (id bigint PRIMARY KEY, status text NOT NULL, payload text, worker text);
+CREATE INDEX job_q ON job (status, id);
+INSERT INTO job VALUES (1, 'queued', 'send-email', NULL), (2, 'queued', 'build-pdf', NULL);
+
+WITH claimed AS (
+    SELECT id, payload
+    FROM job
+    WHERE status = 'queued'
+    ORDER BY id
+    LIMIT 1
+    FOR UPDATE SKIP LOCKED
+    WAIT 30 SECONDS
+)
+UPDATE job
+SET status = 'running', worker = 'worker-1'
+FROM claimed
+WHERE job.id = claimed.id
+RETURNING job.id, job.payload, job.worker;
+```
+
+```text
+ id |  payload   |  worker  
+----+------------+----------
+  1 | send-email | worker-1
+(1 row)
+```
+
+### G. Refused shapes
 
 <!-- example: postgresql -->
 ```sql

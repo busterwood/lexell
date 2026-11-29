@@ -5,6 +5,7 @@
 // the storage lock.
 import "strings"
 import "task"
+import "time"
 import "collections"
 import "./lexdb_base"
 
@@ -48,6 +49,7 @@ pub fn (l: &Locks) newId(): int {
 pub const LOCKED = 0
 pub const LOCKED_AFTER_WAIT = 1     // the row may have changed meanwhile
 pub const LOCK_SKIPPED = 2          // SKIP LOCKED: another holds it
+pub const LOCK_TIMED_OUT = 3        // deadline passed while waiting for the lock
 
 // Takes lock key lk in mode (lexdb_sql.LOCK_*) for owner me, waiting while
 // others hold it in a conflicting mode (wait 0), failing (1: 55P03), or
@@ -55,11 +57,20 @@ pub const LOCK_SKIPPED = 2          // SKIP LOCKED: another holds it
 // outside a block: its own commit ends it at once). added: me did not hold
 // it before.
 pub fn (l: &Locks) lockAs(me: int, lk: &str, mode: int, wait: int, keep: bool, added: mut &bool): Result[int, lexdb_base.DbErr] {
+    return l.lockAsUntil(me, lk, mode, wait, keep, 0, added)
+}
+
+// lockAs with an optional monotonic nanosecond deadline (0: no deadline).
+// When deadlineNs > 0 and wait == 0, returns LOCK_TIMED_OUT if the deadline
+// passes while waiting for another transaction's lock, cleaning up its waiter
+// entry before returning.
+pub fn (l: &Locks) lockAsUntil(me: int, lk: &str, mode: int, wait: int, keep: bool, deadlineNs: int, added: mut &bool): Result[int, lexdb_base.DbErr] {
     var waited = false
     while true {
         var out = -1
         var bad: []lexdb_base.DbErr = []
         var fut: []task.Future[Unit] = []
+        var leftMs = 0
         l.sh.with(fn(s: mut &LockState) {
             if s.waitFor.size() > 0 { let gone = s.waitFor.remove(&me) }
             if !s.held.has(lk) {
@@ -119,6 +130,13 @@ pub fn (l: &Locks) lockAs(me: int, lk: &str, mode: int, wait: int, keep: bool, a
                 append(mut &bad, lexdb_base.err("40P01", "deadlock detected"))
                 return
             }
+            if deadlineNs > 0 {
+                leftMs = (deadlineNs - time.monotonicNs() + 999999) / 1000000
+                if leftMs <= 0 {
+                    out = LOCK_TIMED_OUT
+                    return
+                }
+            }
             let task.Handoff{promise: p, future: f} = task.promise[Unit]()
             let lw = LockWait{key: lk.toStr(), id: me, p: p}
             if s.waitByKey.has(lk) {
@@ -131,9 +149,39 @@ pub fn (l: &Locks) lockAs(me: int, lk: &str, mode: int, wait: int, keep: bool, a
         })
         if len(bad) > 0 { return Err(bad[0].clone()) }
         if out >= 0 { return Ok(out) }
-        match pop(mut &fut).wait() {
-            Ok(_) {}
-            Err(_) { return Err(lexdb_base.err(lexdb_base.S_INTERNAL, "lock: the waker has gone")) }
+        if deadlineNs > 0 {
+            match pop(mut &fut).waitFor(leftMs) {
+                Ok(_) {}
+                Err(c) {
+                    var dropped: []LockWait = []
+                    l.sh.with(fn(s: mut &LockState) {
+                        if s.waitFor.size() > 0 { let gone = s.waitFor.remove(&me) }
+                        if s.waitByKey.size() > 0 && s.waitByKey.has(lk) {
+                            var empty = false
+                            {
+                                let ws = s.waitByKey.atMut(lk)
+                                var i = 0
+                                while i < len(ws) {
+                                    if ws[i].id == me {
+                                        append(mut &dropped, collections.swapRemove(ws, i))
+                                    } else {
+                                        i += 1
+                                    }
+                                }
+                                empty = len(ws) == 0
+                            }
+                            if empty { let rm = s.waitByKey.remove(lk) }
+                        }
+                    })
+                    if c.eq(&task.Cancelled.Timeout) { return Ok(LOCK_TIMED_OUT) }
+                    return Err(lexdb_base.err("57014", "canceling statement: its session has ended"))
+                }
+            }
+        } else {
+            match pop(mut &fut).wait() {
+                Ok(_) {}
+                Err(_) { return Err(lexdb_base.err(lexdb_base.S_INTERNAL, "lock: the waker has gone")) }
+            }
         }
         waited = true
     }
