@@ -96,6 +96,19 @@ UPDATE consumer SET last_seen = $2 WHERE name = 'mailer' AND last_seen = $1;
 COMMIT;
 ```
 
+```mermaid
+sequenceDiagram
+    participant Prod as Producer
+    participant DB as LexDB (event + consumer tables)
+    participant Cons as Consumer Task
+
+    Cons->>DB: SELECT ... WHERE seq > $1 WAIT 30 SECONDS
+    Note over Cons,DB: No new rows yet — task parks (zero polling)
+    Prod->>DB: INSERT INTO event ... + COMMIT
+    DB-->>Cons: Wakes task immediately with new rows
+    Cons->>DB: UPDATE consumer SET last_seen = $2 + COMMIT
+```
+
 On read replicas, PostgreSQL 19's **`WAIT FOR LSN`** gives clients zero-polling read-your-writes consistency: wait for a replica to replay the master's commit position (`WAIT FOR LSN '0/00000005' WITH (TIMEOUT '1s')`) before running your read.
 
 See [SELECT ... WAIT](lexell/docs/lexdb/sql/postgresql/select-wait.md) and [WAIT FOR LSN](lexell/docs/lexdb/sql/postgresql/wait-for-lsn.md).
@@ -120,6 +133,14 @@ GROUP BY order_date, region_id, status;
 CREATE SKIPPING INDEX ix_hits_url ON hits (url) USING ngrambf(3, 2048, 3);
 ```
 
+```mermaid
+flowchart LR
+    wr["INSERT / UPDATE / DELETE<br/>on orders"] --> base["Base Table: orders"]
+    base -->|"delta only (under 1 ms)"| mv["mv_orders_daily<br/>(always fresh)"]
+    app["Unchanged App Query<br/>SELECT ... FROM orders"] --> planner["Optimizer<br/>(transparent rewrite)"]
+    planner -.->|"reads summary instead of scanning"| mv
+```
+
 See [Materialized views](lexell/docs/lexdb/materialized-views.md), [Data skipping indexes](lexell/docs/lexdb/skipping-indexes.md), and the ClickBench / 1M-row benchmarks in [Unlocking even more performance](#unlocking-even-more-performance) below.
 
 ### 4. Row pattern recognition with `MATCH_RECOGNIZE`
@@ -138,6 +159,17 @@ FROM events MATCH_RECOGNIZE (
 ) AS m;
 ```
 
+```mermaid
+flowchart LR
+    subgraph s1["Session 1 (sid = 1, n = 3)"]
+        e1["ts=10<br/>strt"] -->|"gap 4"| e2["ts=14<br/>cont"] -->|"gap 6"| e3["ts=20<br/>cont"]
+    end
+    e3 -.->|"gap 25 (exceeds 10)"| e4
+    subgraph s2["Session 2 (sid = 2, n = 2)"]
+        e4["ts=45<br/>strt"] -->|"gap 5"| e5["ts=50<br/>cont"]
+    end
+```
+
 See [MATCH_RECOGNIZE (PostgreSQL)](lexell/docs/lexdb/sql/postgresql/match-recognize.md), [MATCH_RECOGNIZE (SQL Server)](lexell/docs/lexdb/sql/tsql/match-recognize.md), and [MATCH_RECOGNIZE (Oracle)](lexell/docs/lexdb/sql/oracle/match-recognize.md).
 
 ### 5. SQL:2023 Property Graphs (`CREATE PROPERTY GRAPH`, `GRAPH_TABLE` & `ANY SHORTEST`)
@@ -151,6 +183,17 @@ FROM GRAPH_TABLE (social
         -[k IS knows]->+(b IS person WHERE b.city = 'city_JP_3')
   COLUMNS (path_length(p) AS hops)
 );
+```
+
+```mermaid
+flowchart LR
+    rel["Relational Tables<br/>person(id, city)<br/>knows(src, dst)"] -->|"CREATE PROPERTY GRAPH"| traversal
+
+    subgraph traversal["ANY SHORTEST Path Match (zero ETL)"]
+        p42(("person 42")) -->|"knows"| p108(("person 108"))
+        p108 -->|"knows"| p731(("person 731<br/>city_JP_3"))
+        p42 -.->|"knows"| p55(("person 55"))
+    end
 ```
 
 Under the hood, LexDB executes `GRAPH_TABLE` patterns natively with FK-verified vertex-table elimination, join flattening, direct-indexed and 64-bit composite integer hash joins, weighted count-only pipelines, cold bidirectional index-only BFS, and an MVCC-safe cached CSR engine. See **[Property graphs in LexDB](lexell/docs/lexdb/property-graphs.md)**.
