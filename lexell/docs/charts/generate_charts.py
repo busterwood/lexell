@@ -395,6 +395,67 @@ def make_lexdb_summary_chart(theme_name: str) -> str:
     return svg_wrap(w, h, "\n".join(parts), t)
 
 
+def make_lexdb_mv_skip_chart(theme_name: str) -> str:
+    t = THEMES[theme_name]
+    w, h = 840, 354
+    parts = [
+        text_el(22, 30, "Incremental Materialized Views & Data Skipping Indexes (1M Rows)", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Fixed 3.8 GHz (4 cores) — lower is better · Unmodified base-table queries transparently rewritten or block-pruned", size=11.5, fill=t["sub"]),
+        draw_legend([("LexDB FAST / Skip Index", t["lex"]), ("LexDB MV Query Rewrite", t["lex_cold"]), ("PG 18 REFRESH (4p) / Baseline", t["peer1"])], 22, 70, t),
+    ]
+
+    # Left panel: Incremental FAST update vs PG 18 4-proc REFRESH (ms, shared scale)
+    px, py, pw, ph = 22, 84, 388, 250
+    parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+    parts.append(text_el(px + 14, py + 22, "1-Row Live Update: LexDB FAST vs PG REFRESH", size=12, fill=t["title"], weight="600"))
+    left_rows = [
+        ("Grouped MV", 0.50, 58.9, "118× faster"),
+        ("3-Level DAG", 0.45, 133.9, "298× faster"),
+        ("4 Analytic MVs", 4.73, 243.2, "51× faster"),
+        ("HLL++ / t-digest", 0.49, 359.7, "734× faster"),
+    ]
+    bar_x = px + 118
+    bar_w = pw - 196
+    ry = py + 42
+    for label, lv, pv, badge in left_rows:
+        parts.append(text_el(bar_x - 10, ry + 12, label, size=11, fill=t["label"], weight="600", anchor="end"))
+        parts.append(text_el(bar_x - 10, ry + 25, badge, size=10, fill=t["badge_fg"], weight="600", anchor="end"))
+        lw = max(4.0, (lv / 375.0) * bar_w)
+        pw_bar = max(4.0, (pv / 375.0) * bar_w)
+        parts.append(f'  <rect x="{bar_x:.1f}" y="{ry:.1f}" width="{lw:.1f}" height="12" rx="3" fill="{t["lex"]}"/>')
+        parts.append(text_el(bar_x + lw + 6, ry + 10, f"{lv:.2f} ms", size=10.5, fill=t["val"], weight="700"))
+        parts.append(f'  <rect x="{bar_x:.1f}" y="{ry+16:.1f}" width="{pw_bar:.1f}" height="12" rx="3" fill="{t["peer1"]}"/>')
+        parts.append(text_el(bar_x + pw_bar + 6, ry + 26, f"{pv:.1f} ms", size=10.5, fill=t["val_muted"]))
+        ry += 50
+
+    # Right panel: Query latency Before vs After (per-row normalized to baseline = 100%)
+    px, py, pw, ph = 430, 84, 388, 250
+    parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+    parts.append(text_el(px + 14, py + 22, "Query Latency: Baseline vs MV / Skip Index", size=12, fill=t["title"], weight="600"))
+    right_rows = [
+        ("Sketch MV rewrite", 0.55, 228.5, "415× faster", t["lex_cold"]),
+        ("Grouped MV rewrite", 0.18, 9.54, "53× faster", t["lex_cold"]),
+        ("CB q19 (Bloom)", 8.77, 57.3, "6.53× faster", t["lex"]),
+        ("CB q22 (ngrambf)", 40.34, 82.9, "2.05× faster", t["lex"]),
+    ]
+    bar_x = px + 132
+    bar_w = pw - 210
+    ry = py + 42
+    for label, av, bv, badge, col in right_rows:
+        parts.append(text_el(bar_x - 10, ry + 12, label, size=11, fill=t["label"], weight="600", anchor="end"))
+        parts.append(text_el(bar_x - 10, ry + 25, badge, size=10, fill=t["badge_fg"], weight="600", anchor="end"))
+        aw = max(4.0, (av / bv) * bar_w)
+        bw = bar_w
+        parts.append(f'  <rect x="{bar_x:.1f}" y="{ry:.1f}" width="{aw:.1f}" height="12" rx="3" fill="{col}"/>')
+        parts.append(text_el(bar_x + aw + 6, ry + 10, f"{av:.2f} ms", size=10.5, fill=t["val"], weight="700"))
+        parts.append(f'  <rect x="{bar_x:.1f}" y="{ry+16:.1f}" width="{bw:.1f}" height="12" rx="3" fill="{t["peer1"]}"/>')
+        bfmt = f"{bv:.1f} ms" if bv >= 10 else f"{bv:.2f} ms"
+        parts.append(text_el(bar_x + bw + 6, ry + 26, bfmt, size=10.5, fill=t["val_muted"]))
+        ry += 50
+
+    return svg_wrap(w, h, "\n".join(parts), t)
+
+
 GENERATORS = {
     "lexell-http": make_http_chart,
     "lexell-compile": make_compile_chart,
@@ -402,6 +463,7 @@ GENERATORS = {
     "lexdb-olap": make_lexdb_olap_chart,
     "lexdb-oltp": make_lexdb_oltp_chart,
     "lexdb-graph": make_lexdb_graph_chart,
+    "lexdb-mv-skip": make_lexdb_mv_skip_chart,
 }
 
 

@@ -171,24 +171,11 @@ GROUP BY order_date, region_id, status;
 CREATE SKIPPING INDEX ix_hits_url ON hits (url) USING ngrambf(3, 2048, 3);
 ```
 
-```mermaid
-flowchart LR
-    wr["INSERT / UPDATE / DELETE<br/>on orders"] --> base["Base Table: orders"]
-    base -->|"delta only (under 1 ms)"| mv["mv_orders_daily<br/>(always fresh)"]
-    app["Unchanged App Query<br/>SELECT ... FROM orders"] --> planner["Optimizer<br/>(transparent rewrite)"]
-    planner -.->|"reads summary instead of scanning"| mv
-
-    classDef cAmber fill:#b45309,stroke:#92400e,color:#ffffff
-    classDef cSlate fill:#334155,stroke:#1e293b,color:#ffffff
-    classDef cGreen fill:#1a7f37,stroke:#116329,color:#ffffff
-    classDef cBlue fill:#0969da,stroke:#0550ae,color:#ffffff
-    classDef cPurple fill:#6d28d9,stroke:#5b21b6,color:#ffffff
-    class wr cAmber
-    class base cSlate
-    class mv cGreen
-    class app cBlue
-    class planner cPurple
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexdb-mv-skip-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexdb-mv-skip-light.svg">
+  <img alt="LexDB incremental materialized view FAST updates vs PostgreSQL 18 REFRESH and MV/skipping index query speedups" src="lexell/docs/charts/lexdb-mv-skip-light.svg">
+</picture>
 
 See [Materialized views](lexell/docs/lexdb/materialized-views.md), [Data skipping indexes](lexell/docs/lexdb/skipping-indexes.md), and the ClickBench / 1M-row benchmarks in [Unlocking even more performance](#unlocking-even-more-performance) below.
 

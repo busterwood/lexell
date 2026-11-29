@@ -248,6 +248,12 @@ and join-aggregate queries transparently rewrite onto those views with exact res
 
 ## Materialized views (1M rows)
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../charts/lexdb-mv-skip-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../charts/lexdb-mv-skip-light.svg">
+  <img alt="LexDB incremental materialized view FAST updates vs PostgreSQL 18 REFRESH and MV/skipping index query speedups" src="../charts/lexdb-mv-skip-light.svg">
+</picture>
+
 Direct comparison against PostgreSQL 18 on a 1,000,000-row table (`ev`: 100 groups, 1,000 subgroups,
 50,000 distinct user IDs), pinned to CPUs 0–3, `cpu-boost off`, server-side `psql \timing` (median of 5 for LexDB,
 median of 3 for PG). PostgreSQL has only full `REFRESH MATERIALIZED VIEW [CONCURRENTLY]`, whereas LexDB maintains
