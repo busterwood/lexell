@@ -136,7 +136,7 @@ def make_compile_chart(theme_name: str) -> str:
     w, h = 840, 270
     parts = [
         text_el(22, 30, "Lexell vs Rust — Compile Time & Executable Size", size=15.5, fill=t["title"], weight="700"),
-        text_el(22, 48, "Native -O builds at fixed 3.8 GHz — lower is better · Compiler self-build: 895.2 ms (3.56 MB)", size=11.5, fill=t["sub"]),
+        text_el(22, 48, "Native -O builds at fixed 3.8 GHz — lower is better · Compiler self-build: 889.2 ms (3.77 MB)", size=11.5, fill=t["sub"]),
         draw_legend([("Lexell (lxlc)", t["lex"]), ("Rust 1.99.1 (cargo)", t["peer1"])], 22, 70, t),
     ]
 
@@ -145,8 +145,8 @@ def make_compile_chart(theme_name: str) -> str:
             22, 84, 388, 166,
             "Compile Time (ms, lower is better)",
             [
-                ("Hello world", 24.9, 51.4, "2.1× faster", 70.0),
-                ("9-program suite", 227.8, 4300.0, "18.9× faster", 4600.0),
+                ("Hello world", 23.8, 52.3, "2.2× faster", 70.0),
+                ("9-program suite", 221.6, 4240.0, "19.1× faster", 4600.0),
             ],
             lambda v: f"{v:,.0f} ms" if v >= 1000 else f"{v:.1f} ms",
         ),
@@ -198,8 +198,8 @@ def make_lexdb_olap_chart(theme_name: str) -> str:
             22, 84, 388, 222,
             "Warm Cache (seconds, lower is better)",
             [
-                ("TPC-H SF1 (22q)", 3.15, 9.23, "2.93× faster", 12.2),
-                ("ClickBench 1M (43q)", 4.25, 11.40, "2.68× faster", 12.2),
+                ("TPC-H SF1 (22q)", 3.11, 9.23, "2.96× faster", 12.2),
+                ("ClickBench 1M (43q)", 4.21, 11.40, "2.71× faster", 12.2),
                 ("35 Analytic (1M)", 3.25, 4.77, "1.70× geomean", 12.2),
             ],
         ),
@@ -347,8 +347,8 @@ def make_lexdb_summary_chart(theme_name: str) -> str:
     w, h = 840, 392
     rows = [
         ("TPC-H SF1 (Disk-Cold, 22q)", 3.19, "12.48 s vs 39.86 s · 18/22 faster", t["lex_cold"]),
-        ("TPC-H SF1 (Warm, 22q)", 2.93, "3.15 s vs 9.23 s · 3.34× less CPU", t["lex"]),
-        ("ClickBench 1M (Warm, 43q)", 2.68, "4.25 s vs 11.40 s · 43/43 faster", t["lex"]),
+        ("TPC-H SF1 (Warm, 22q)", 2.96, "3.11 s vs 9.23 s · 3.37× less CPU", t["lex"]),
+        ("ClickBench 1M (Warm, 43q)", 2.71, "4.21 s vs 11.40 s · 43/43 faster", t["lex"]),
         ("Durable OLTP Updates (32c)", 2.66, "66.7k/s vs 25.0k/s · 0.42 ms p50", t["lex"]),
         ("Bulk \\copy Load (10M rows)", 2.52, "3.18 s vs 8.01 s · 2.1 GB RSS", t["lex"]),
         ("OLTP Selects (32c, 3 replicas)", 1.49, "475–480k/s vs 321.3k/s · 0.17 ms lag", t["lex"]),
@@ -574,27 +574,27 @@ def make_lexell_micro_chart(theme_name: str) -> str:
     w, h = 840, 560
     # All 19 shared normal scalar benchmarks (Lexell / Rust ratio, <1.0 = Lexell faster)
     rows = [
-        ("alloc", 43, 475),
-        ("lists", 109, 592),
+        ("alloc", 43, 488),
         ("trees", 76, 420),
+        ("lists", 109, 597),
         ("strings", 94, 345),
-        ("maps", 311, 716),
+        ("maps", 313, 749),
         ("matmul", 99, 179),
-        ("fib", 701, 1063),
-        ("array", 325, 436),
-        ("sieve", 381, 507),
-        ("enum_eval", 156, 179),
+        ("fib", 720, 1065),
+        ("sieve", 381, 512),
+        ("array", 327, 437),
+        ("interp", 170, 190),
+        ("enum_eval", 159, 178),
         ("varint_csv", 96, 101),
-        ("hashagg", 157, 162),
-        ("loop", 534, 534),
-        ("btree", 133, 132),
-        ("tokens", 140, 132),
-        ("bitpack", 510, 472),
+        ("hashagg", 155, 160),
+        ("loop", 534, 535),
+        ("btree", 131, 130),
+        ("tokens", 141, 134),
+        ("bitpack", 511, 472),
         ("closures", 84, 77),
-        ("nbody", 234, 208),
-        ("interp", 248, 190),
+        ("nbody", 233, 208),
     ]
-    max_ratio = 1.45
+    max_ratio = 1.25
     left = 108
     right = 620
     bar_span = right - left
@@ -631,7 +631,74 @@ def make_lexell_micro_chart(theme_name: str) -> str:
     by = 516
     parts.append(f'  <rect x="22" y="{by}" width="{w-44}" height="28" rx="6" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
     parts.append(text_el(34, by + 18, "Summary:", size=11, fill=t["badge_fg"], weight="700"))
-    parts.append(text_el(98, by + 18, "12/19 faster than Rust (2 level, max 1.30×) · 12/20 faster than warm Java (1 level) · pingpong 1.83× Go (240 vs 439 ms)", size=10.6, fill=t["label"], weight="500"))
+    parts.append(text_el(98, by + 18, "13/19 faster than Rust (2 level, max 1.12×) · 13/20 faster than warm Java · pingpong 1.78× Go (248 vs 441 ms)", size=10.6, fill=t["label"], weight="500"))
+    return svg_wrap(w, h, "\n".join(parts), t)
+
+
+def make_lexell_micro_java_chart(theme_name: str) -> str:
+    t = THEMES[theme_name]
+    w, h = 840, 580
+    # All 20 normal scalar benchmarks (Lexell / Java 21 warm C2 JIT ratio, <1.0 = Lexell faster)
+    rows = [
+        ("pingpong", 248, 2742),
+        ("interp", 170, 423),
+        ("closures", 84, 202),
+        ("sieve", 381, 671),
+        ("tokens", 141, 229),
+        ("bitpack", 511, 740),
+        ("nbody", 233, 317),
+        ("varint_csv", 96, 131),
+        ("loop", 534, 635),
+        ("fib", 720, 793),
+        ("array", 327, 351),
+        ("maps", 313, 318),
+        ("hashagg", 155, 157),
+        ("btree", 131, 126),
+        ("enum_eval", 159, 142),
+        ("alloc", 43, 36),
+        ("lists", 109, 73),
+        ("trees", 76, 50),
+        ("strings", 94, 56),
+        ("matmul", 99, 40),
+    ]
+    max_ratio = 2.75
+    left = 108
+    right = 620
+    bar_span = right - left
+    top = 82
+    bottom = 514
+
+    parts = [
+        text_el(22, 30, "Scalar Microbenchmarks — Lexell vs Java 21 Warm JIT (Relative Wall Time)", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Ratio = Lexell / Java 21 (warm C2 JIT) at fixed 3.8 GHz — lower is better (below 1.0× favors Lexell)", size=11.5, fill=t["sub"]),
+        draw_legend([("Lexell faster or level (<= 1.02×)", t["lex"]), ("Java 21 C2 JIT faster (> 1.02×)", t["peer1"]), ("Java baseline (1.0×)", t["peer2"])], 22, 70, t),
+    ]
+
+    for tick in [0.0, 0.5, 1.0, 1.5, 2.0, 2.5]:
+        tx = left + (tick / max_ratio) * bar_span
+        is_base = tick == 1.0
+        stroke = t["peer2"] if is_base else t["grid"]
+        dash = ' stroke-dasharray="4,3"' if is_base else ""
+        sw = "1.5" if is_base else "1"
+        parts.append(f'  <line x1="{tx:.1f}" y1="{top-4}" x2="{tx:.1f}" y2="{bottom}" stroke="{stroke}" stroke-width="{sw}"{dash}/>')
+        lbl = "1.0× (Java)" if is_base else f"{tick:.1f}×"
+        parts.append(text_el(tx, bottom + 15, lbl, size=10.5, fill=t["label"] if is_base else t["sub"], weight="600" if is_base else "400", anchor="middle"))
+
+    y = top + 2
+    for name, lv, jv in rows:
+        ratio = lv / jv
+        bw = max(4.0, (ratio / max_ratio) * bar_span)
+        col = t["lex"] if ratio <= 1.02 else t["peer1"]
+        parts.append(text_el(left - 10, y + 12, name, size=11, fill=t["label"], weight="600", anchor="end"))
+        parts.append(f'  <rect x="{left:.1f}" y="{y+1:.1f}" width="{bw:.1f}" height="14" rx="3" fill="{col}"/>')
+        parts.append(text_el(left + bw + 6, y + 12, f"{ratio:.2f}×", size=10.5, fill=t["val"] if ratio <= 1.02 else t["val_muted"], weight="700" if ratio <= 1.02 else "400"))
+        parts.append(text_el(w - 20, y + 12, f"{lv:,} ms vs {jv:,} ms", size=10, fill=t["val_muted"], anchor="end"))
+        y += 21.4
+
+    by = 538
+    parts.append(f'  <rect x="22" y="{by}" width="{w-44}" height="28" rx="6" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+    parts.append(text_el(34, by + 18, "Summary:", size=11, fill=t["badge_fg"], weight="700"))
+    parts.append(text_el(98, by + 18, "13/20 faster than warm Java (pingpong 11×, interp 2.5×, closures 2.4×) · 2–163 MB RSS vs JVM 51–2,324 MB", size=10.6, fill=t["label"], weight="500"))
     return svg_wrap(w, h, "\n".join(parts), t)
 
 
@@ -925,6 +992,7 @@ GENERATORS = {
     "lexell-http": make_http_chart,
     "lexell-compile": make_compile_chart,
     "lexell-micro": make_lexell_micro_chart,
+    "lexell-micro-java": make_lexell_micro_java_chart,
     "lexell-simd": make_lexell_simd_chart,
     "lexell-regex": make_lexell_regex_chart,
     "lexell-json": make_lexell_json_chart,

@@ -28,8 +28,8 @@ For a high-level introduction to LexDB's architecture, features, and performance
 
 | Area | LexDB | PostgreSQL 18 | Result |
 |---|---:|---:|---|
-| **TPC-H SF1** (22 queries, 4 cores via `par.map`) | **3,148 ms** *(4,642 ms CPU)* | 9,229 ms (4 proc) *(15,503 ms 1c CPU)* | **2.93× faster** than 4-proc PG (`0.47` geomean, 18/22 faster; `q1` **251 ms** — **3.54×**, `q6` **97 ms** — **2.13×**, `q9` **317 ms** — **2.54×**, `q13` **223 ms** — **4.53×**, `q18` **100 ms** — **29.3×**); **3.34× less total CPU** (`0.35` geomean) |
-| **ClickBench 1M** (43 queries, 105 cols, 4 cores via `par.map`) | **4,251 ms** *(6,379 ms CPU)* | 11,401 ms (4 proc) *(23,119 ms 1c CPU)* | **2.68× faster** than 4-proc PG (**43/43** faster, `0.44` geomean, no MVs); **3.62× less total CPU** (`0.25` geomean) |
+| **TPC-H SF1** (22 queries, 4 cores via `par.map`) | **3,113 ms** *(4,595 ms CPU)* | 9,229 ms (4 proc) *(15,503 ms 1c CPU)* | **2.96× faster** than 4-proc PG (`0.46` geomean, 18/22 faster; `q1` **248 ms** — **3.58×**, `q6` **95 ms** — **2.18×**, `q9` **302 ms** — **2.67×**, `q13` **218 ms** — **4.63×**, `q18` **99 ms** — **29.7×**); **3.37× less total CPU** (`0.34` geomean) |
+| **ClickBench 1M** (43 queries, 105 cols, 4 cores via `par.map`) | **4,206 ms** *(6,340 ms CPU)* | 11,401 ms (4 proc) *(23,119 ms 1c CPU)* | **2.71× faster** than 4-proc PG (**43/43** faster, `0.44` geomean, no MVs); **3.65× less total CPU** (`0.25` geomean) |
 | **ClickBench 1M + 8 MVs** (unmodified queries, 1 core) | **0.46–139.75 ms** *(21 rewritten)* | 22,081 ms (1 core) / 11,401 ms (4 proc) | 21 of 43 queries transparently rewritten (`0.03` rewritten / `0.11` all 43 geomean vs PG4); 1 / 100 live INSERT: **4.29 / 9.89 ms** |
 | **ClickBench 1M + 3 skipping indexes** | **8.77–40.34 ms** (`q19`/`q22`) | — | **6.53×** (`q19` `UserID` Bloom) & **2.05×** (`q22` `Title` `ngrambf`) over AVX2 baseline; `q20`/`q21`/`q23` at `92.3–94.0 ms` |
 | **Selective star-schema joins** (1M fact rows, 6 patterns, 1 core) | **0.70–78.15 ms** | 0.18–77.1 ms (1 core) / 0.18–48.9 ms (4 proc) | **2.56× faster** than 1-core PG / **1.43×** vs 4-proc PG (geomean); `J6` **0.70 ms** (**35.1×** PG4), `J5` **6.87 ms** (**3.66×** PG4) |
@@ -49,37 +49,37 @@ PostgreSQL is ahead on single-process multi-thread reads (before adding replicas
 
 | | LexDB (4 cores) | PostgreSQL (4 processes) | Ratio (LexDB / PG) |
 |---|---:|---:|---:|
-| all 22 queries, summed (wall) | **3,148 ms** | 9,229 ms | **0.34** (**2.93× faster**) |
-| geometric mean (wall, 4c vs 4p) | | | **0.47** |
+| all 22 queries, summed (wall) | **3,113 ms** | 9,229 ms | **0.34** (**2.96× faster**) |
+| geometric mean (wall, 4c vs 4p) | | | **0.46** |
 | queries faster than 4-proc PG | **18 of 22** | | |
-| total server CPU vs PG 1-core CPU | **4,642 ms** | 15,503 ms *(1c)* | **0.30** (geomean **0.35**) |
+| total server CPU vs PG 1-core CPU | **4,595 ms** | 15,503 ms *(1c)* | **0.30** (geomean **0.34**) |
 
 | query | LexDB wall (4c) | PG 4-proc wall | LexDB / PG4 | LexDB total CPU | PG 1-core CPU | CPU ratio |
 |---|---:|---:|---:|---:|---:|---:|
-| q1 | 250.9 ms | 887.0 ms | 0.28 | 764.4 ms | 3,411.4 ms | 0.22 |
-| q2 | 40.2 ms | 143.0 ms | 0.28 | 40.1 ms | 157.7 ms | 0.25 |
-| q3 | 217.7 ms | 363.4 ms | 0.60 | 251.2 ms | 586.5 ms | 0.43 |
-| q4 | 113.8 ms | 104.6 ms | 1.09 | 113.4 ms | 220.0 ms | 0.52 |
-| q5 | 128.2 ms | 175.5 ms | 0.73 | 127.6 ms | 344.1 ms | 0.37 |
-| q6 | 96.7 ms | 205.7 ms | 0.47 | 162.6 ms | 303.1 ms | 0.54 |
-| q7 | 200.6 ms | 289.1 ms | 0.69 | 298.4 ms | 618.3 ms | 0.48 |
-| q8 | 138.4 ms | 148.7 ms | 0.93 | 137.9 ms | 260.1 ms | 0.53 |
-| q9 | 317.0 ms | 805.7 ms | 0.39 | 449.2 ms | 1,828.0 ms | 0.25 |
-| q10 | 216.9 ms | 171.6 ms | 1.26 | 215.9 ms | 429.1 ms | 0.50 |
-| q11 | 47.1 ms | 71.8 ms | 0.66 | 46.9 ms | 74.7 ms | 0.63 |
-| q12 | 195.5 ms | 270.1 ms | 0.72 | 409.4 ms | 904.6 ms | 0.45 |
-| q13 | 223.0 ms | 1,011.3 ms | 0.22 | 437.4 ms | 994.3 ms | 0.44 |
-| q14 | 80.6 ms | 96.1 ms | 0.84 | 88.2 ms | 165.4 ms | 0.53 |
-| q15 | 148.4 ms | 375.9 ms | 0.39 | 148.2 ms | 355.8 ms | 0.42 |
+| q1 | 248.0 ms | 887.0 ms | 0.28 | 758.5 ms | 3,411.4 ms | 0.22 |
+| q2 | 39.3 ms | 143.0 ms | 0.27 | 39.2 ms | 157.7 ms | 0.25 |
+| q3 | 218.6 ms | 363.4 ms | 0.60 | 248.6 ms | 586.5 ms | 0.42 |
+| q4 | 113.7 ms | 104.6 ms | 1.09 | 113.2 ms | 220.0 ms | 0.51 |
+| q5 | 125.1 ms | 175.5 ms | 0.71 | 124.5 ms | 344.1 ms | 0.36 |
+| q6 | 94.5 ms | 205.7 ms | 0.46 | 164.8 ms | 303.1 ms | 0.54 |
+| q7 | 205.9 ms | 289.1 ms | 0.71 | 297.3 ms | 618.3 ms | 0.48 |
+| q8 | 136.8 ms | 148.7 ms | 0.92 | 136.2 ms | 260.1 ms | 0.52 |
+| q9 | 301.6 ms | 805.7 ms | 0.37 | 439.5 ms | 1,828.0 ms | 0.24 |
+| q10 | 214.4 ms | 171.6 ms | 1.25 | 213.4 ms | 429.1 ms | 0.50 |
+| q11 | 45.6 ms | 71.8 ms | 0.64 | 45.3 ms | 74.7 ms | 0.61 |
+| q12 | 199.7 ms | 270.1 ms | 0.74 | 414.2 ms | 904.6 ms | 0.46 |
+| q13 | 218.2 ms | 1,011.3 ms | 0.22 | 431.6 ms | 994.3 ms | 0.43 |
+| q14 | 79.4 ms | 96.1 ms | 0.83 | 88.0 ms | 165.4 ms | 0.53 |
+| q15 | 147.6 ms | 375.9 ms | 0.39 | 147.4 ms | 355.8 ms | 0.41 |
 | q16 | 182.3 ms | 104.6 ms | 1.74 | 180.0 ms | 268.1 ms | 0.67 |
 | q17 | 20.2 ms | 577.6 ms | 0.03 | 20.2 ms | 594.9 ms | 0.03 |
-| q18 | 100.1 ms | 2,934.9 ms | 0.03 | 223.6 ms | 2,819.6 ms | 0.08 |
-| q19 | 28.1 ms | 40.2 ms | 0.70 | 28.1 ms | 56.7 ms | 0.50 |
-| q20 | 28.0 ms | 129.9 ms | 0.22 | 28.0 ms | 155.3 ms | 0.18 |
-| q21 | 332.3 ms | 271.6 ms | 1.22 | 429.3 ms | 860.4 ms | 0.50 |
-| q22 | 42.3 ms | 50.6 ms | 0.84 | 42.2 ms | 94.5 ms | 0.45 |
-| **sum** | **3,148.3 ms** | **9,228.9 ms** | **0.34** | **4,642.0 ms** | **15,502.5 ms** | **0.30** |
-| **geomean** | | | **0.47** | | | **0.35** |
+| q18 | 98.7 ms | 2,934.9 ms | 0.03 | 218.9 ms | 2,819.6 ms | 0.08 |
+| q19 | 27.3 ms | 40.2 ms | 0.68 | 27.3 ms | 56.7 ms | 0.48 |
+| q20 | 27.1 ms | 129.9 ms | 0.21 | 27.0 ms | 155.3 ms | 0.17 |
+| q21 | 327.0 ms | 271.6 ms | 1.20 | 418.0 ms | 860.4 ms | 0.49 |
+| q22 | 41.7 ms | 50.6 ms | 0.82 | 41.6 ms | 94.5 ms | 0.44 |
+| **sum** | **3,112.7 ms** | **9,228.9 ms** | **0.34** | **4,595.1 ms** | **15,502.5 ms** | **0.30** |
+| **geomean** | | | **0.46** | | | **0.34** |
 
 ## ClickBench (1M rows)
 
@@ -106,57 +106,57 @@ bit-for-bit identical; `q10` and `q11` match exact counts with tie-breaking at e
 
 | | LexDB (4 cores) | PostgreSQL (4 processes) | Ratio (LexDB / PG) | LexDB + 8 MVs (1c, 21 rewritten) |
 |---|---:|---:|---:|---:|
-| all 43 queries, summed (wall) | **4,251 ms** | 11,401 ms | **0.37** (**2.68× faster**) | *(see per-query rewritten latencies below)* |
+| all 43 queries, summed (wall) | **4,206 ms** | 11,401 ms | **0.37** (**2.71× faster**) | *(see per-query rewritten latencies below)* |
 | geometric mean (wall, 4c vs 4p) | | | **0.44** | **0.03** *(21 rewritten)* / **0.11** *(all 43)* vs PG4 |
 | queries faster than 4-proc PG | **43 of 43** | | | **42 of 43** *(21 rewritten)* |
-| total server CPU vs PG 1-core CPU | **6,379 ms** | 23,119 ms *(1c)* | **0.28** (**3.62× less CPU**, geomean **0.25**) | |
+| total server CPU vs PG 1-core CPU | **6,340 ms** | 23,119 ms *(1c)* | **0.27** (**3.65× less CPU**, geomean **0.25**) | |
 
 | query | LexDB wall (4c) | PG 4-proc wall | LexDB / PG4 | LexDB total CPU | PG 1-core CPU | CPU ratio | LexDB + MV |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| q0 | 6.6 ms | 36.4 ms | 0.18 | 6.7 ms | 116.2 ms | 0.06 | **0.50 ms** |
-| q1 | 63.9 ms | 100.7 ms | 0.63 | 63.6 ms | 359.5 ms | 0.18 | **0.53 ms** |
-| q2 | 62.7 ms | 104.4 ms | 0.60 | 62.5 ms | 404.3 ms | 0.15 | **0.57 ms** |
-| q3 | 44.7 ms | 76.4 ms | 0.59 | 44.6 ms | 282.8 ms | 0.16 | **0.52 ms** |
-| q4 | 54.8 ms | 296.6 ms | 0.18 | 83.4 ms | 331.3 ms | 0.25 | **4.86 ms** |
-| q5 | 65.5 ms | 410.2 ms | 0.16 | 110.2 ms | 452.2 ms | 0.24 | — |
-| q6 | 61.4 ms | 78.3 ms | 0.78 | 109.0 ms | 283.0 ms | 0.39 | **0.48 ms** |
-| q7 | 64.6 ms | 101.7 ms | 0.64 | 64.3 ms | 353.5 ms | 0.18 | **0.46 ms** |
-| q8 | 71.8 ms | 465.5 ms | 0.15 | 108.5 ms | 513.2 ms | 0.21 | **3.08 ms** |
-| q9 | 112.9 ms | 590.8 ms | 0.19 | 171.3 ms | 640.4 ms | 0.27 | **7.00 ms** |
-| q10 | 70.7 ms | 103.5 ms | 0.68 | 92.5 ms | 367.5 ms | 0.25 | **0.69 ms** |
-| q11 | 74.6 ms | 108.6 ms | 0.69 | 95.8 ms | 372.2 ms | 0.26 | **0.79 ms** |
-| q12 | 62.0 ms | 114.6 ms | 0.54 | 89.7 ms | 393.8 ms | 0.23 | **41.68 ms** |
-| q13 | 106.1 ms | 146.7 ms | 0.72 | 142.5 ms | 410.5 ms | 0.35 | **31.98 ms** |
-| q14 | 73.0 ms | 351.2 ms | 0.21 | 104.8 ms | 393.3 ms | 0.27 | **46.67 ms** |
-| q15 | 70.6 ms | 134.8 ms | 0.52 | 70.4 ms | 356.5 ms | 0.20 | **139.75 ms** |
-| q16 | 108.1 ms | 453.9 ms | 0.24 | 206.9 ms | 495.9 ms | 0.42 | — |
-| q17 | 131.7 ms | 165.9 ms | 0.79 | 131.2 ms | 475.9 ms | 0.28 | — |
-| q18 | 195.7 ms | 639.2 ms | 0.31 | 450.3 ms | 694.3 ms | 0.65 | — |
-| q19 | 57.3 ms | 74.8 ms | 0.77 | 57.1 ms | 269.3 ms | 0.21 | — |
-| q20 | 82.0 ms | 110.6 ms | 0.74 | 81.6 ms | 398.1 ms | 0.21 | **82.37 ms** |
-| q21 | 83.5 ms | 131.0 ms | 0.64 | 83.1 ms | 461.9 ms | 0.18 | — |
-| q22 | 82.9 ms | 147.3 ms | 0.56 | 82.6 ms | 515.0 ms | 0.16 | — |
-| q23 | 88.7 ms | 107.3 ms | 0.83 | 88.2 ms | 384.8 ms | 0.23 | — |
-| q24 | 76.6 ms | 105.6 ms | 0.73 | 76.3 ms | 357.6 ms | 0.21 | — |
-| q25 | 73.0 ms | 102.6 ms | 0.71 | 72.7 ms | 357.7 ms | 0.20 | — |
-| q26 | 80.2 ms | 103.5 ms | 0.77 | 79.9 ms | 358.9 ms | 0.22 | — |
-| q27 | 130.7 ms | 166.3 ms | 0.79 | 200.7 ms | 506.1 ms | 0.40 | **0.50 ms** |
-| q28 | 128.0 ms | 1,078.7 ms | 0.12 | 229.7 ms | 4,017.1 ms | 0.06 | — |
-| q29 | 47.0 ms | 342.1 ms | 0.14 | 46.9 ms | 876.0 ms | 0.05 | — |
-| q30 | 104.9 ms | 356.6 ms | 0.29 | 136.0 ms | 380.4 ms | 0.36 | — |
-| q31 | 114.8 ms | 382.0 ms | 0.30 | 153.3 ms | 402.2 ms | 0.38 | — |
-| q32 | 181.1 ms | 924.6 ms | 0.20 | 478.5 ms | 928.8 ms | 0.52 | — |
-| q33 | 176.3 ms | 467.7 ms | 0.38 | 326.7 ms | 496.4 ms | 0.66 | **35.49 ms** |
-| q34 | 168.3 ms | 470.1 ms | 0.36 | 327.7 ms | 499.2 ms | 0.66 | **35.55 ms** |
-| q35 | 82.0 ms | 158.6 ms | 0.52 | 185.6 ms | 420.1 ms | 0.44 | **4.20 ms** |
-| q36 | 169.7 ms | 255.0 ms | 0.67 | 272.8 ms | 562.6 ms | 0.48 | — |
-| q37 | 115.1 ms | 173.0 ms | 0.67 | 169.0 ms | 507.1 ms | 0.33 | — |
-| q38 | 100.9 ms | 156.8 ms | 0.64 | 113.2 ms | 423.9 ms | 0.27 | — |
-| q39 | 255.4 ms | 529.9 ms | 0.48 | 483.0 ms | 546.8 ms | 0.88 | — |
-| q40 | 113.7 ms | 208.1 ms | 0.55 | 156.9 ms | 642.9 ms | 0.24 | — |
-| q41 | 118.8 ms | 200.3 ms | 0.59 | 150.8 ms | 608.1 ms | 0.25 | — |
-| q42 | 118.6 ms | 168.8 ms | 0.70 | 118.1 ms | 501.1 ms | 0.24 | **3.08 ms** |
-| **sum** | **4,250.9 ms** | **11,400.7 ms** | **0.37** | **6,378.9 ms** | **23,118.7 ms** | **0.28** | — |
+| q0 | 6.6 ms | 36.4 ms | 0.18 | 6.6 ms | 116.2 ms | 0.06 | **0.50 ms** |
+| q1 | 61.3 ms | 100.7 ms | 0.61 | 61.0 ms | 359.5 ms | 0.17 | **0.53 ms** |
+| q2 | 63.2 ms | 104.4 ms | 0.61 | 62.9 ms | 404.3 ms | 0.16 | **0.57 ms** |
+| q3 | 45.0 ms | 76.4 ms | 0.59 | 44.8 ms | 282.8 ms | 0.16 | **0.52 ms** |
+| q4 | 55.6 ms | 296.6 ms | 0.19 | 84.2 ms | 331.3 ms | 0.25 | **4.86 ms** |
+| q5 | 66.1 ms | 410.2 ms | 0.16 | 111.1 ms | 452.2 ms | 0.25 | — |
+| q6 | 57.5 ms | 78.3 ms | 0.73 | 108.5 ms | 283.0 ms | 0.38 | **0.48 ms** |
+| q7 | 61.8 ms | 101.7 ms | 0.61 | 61.5 ms | 353.5 ms | 0.17 | **0.46 ms** |
+| q8 | 69.7 ms | 465.5 ms | 0.15 | 105.5 ms | 513.2 ms | 0.21 | **3.08 ms** |
+| q9 | 109.4 ms | 590.8 ms | 0.19 | 166.6 ms | 640.4 ms | 0.26 | **7.00 ms** |
+| q10 | 70.5 ms | 103.5 ms | 0.68 | 91.9 ms | 367.5 ms | 0.25 | **0.69 ms** |
+| q11 | 73.4 ms | 108.6 ms | 0.68 | 95.3 ms | 372.2 ms | 0.26 | **0.79 ms** |
+| q12 | 61.8 ms | 114.6 ms | 0.54 | 89.4 ms | 393.8 ms | 0.23 | **41.68 ms** |
+| q13 | 105.5 ms | 146.7 ms | 0.72 | 142.5 ms | 410.5 ms | 0.35 | **31.98 ms** |
+| q14 | 72.5 ms | 351.2 ms | 0.21 | 104.0 ms | 393.3 ms | 0.26 | **46.67 ms** |
+| q15 | 70.0 ms | 134.8 ms | 0.52 | 69.8 ms | 356.5 ms | 0.20 | **139.75 ms** |
+| q16 | 107.0 ms | 453.9 ms | 0.24 | 205.4 ms | 495.9 ms | 0.41 | — |
+| q17 | 131.0 ms | 165.9 ms | 0.79 | 130.5 ms | 475.9 ms | 0.27 | — |
+| q18 | 182.5 ms | 639.2 ms | 0.29 | 449.1 ms | 694.3 ms | 0.65 | — |
+| q19 | 57.2 ms | 74.8 ms | 0.76 | 57.0 ms | 269.3 ms | 0.21 | — |
+| q20 | 82.2 ms | 110.6 ms | 0.74 | 81.8 ms | 398.1 ms | 0.21 | **82.37 ms** |
+| q21 | 83.3 ms | 131.0 ms | 0.64 | 82.9 ms | 461.9 ms | 0.18 | — |
+| q22 | 83.2 ms | 147.3 ms | 0.56 | 82.8 ms | 515.0 ms | 0.16 | — |
+| q23 | 89.1 ms | 107.3 ms | 0.83 | 88.6 ms | 384.8 ms | 0.23 | — |
+| q24 | 76.1 ms | 105.6 ms | 0.72 | 75.8 ms | 357.6 ms | 0.21 | — |
+| q25 | 71.4 ms | 102.6 ms | 0.70 | 71.1 ms | 357.7 ms | 0.20 | — |
+| q26 | 79.9 ms | 103.5 ms | 0.77 | 79.6 ms | 358.9 ms | 0.22 | — |
+| q27 | 130.4 ms | 166.3 ms | 0.78 | 199.5 ms | 506.1 ms | 0.39 | **0.50 ms** |
+| q28 | 129.9 ms | 1,078.7 ms | 0.12 | 231.3 ms | 4,017.1 ms | 0.06 | — |
+| q29 | 47.2 ms | 342.1 ms | 0.14 | 47.0 ms | 876.0 ms | 0.05 | — |
+| q30 | 105.5 ms | 356.6 ms | 0.30 | 135.0 ms | 380.4 ms | 0.35 | — |
+| q31 | 110.1 ms | 382.0 ms | 0.29 | 151.3 ms | 402.2 ms | 0.38 | — |
+| q32 | 177.7 ms | 924.6 ms | 0.19 | 455.4 ms | 928.8 ms | 0.49 | — |
+| q33 | 170.1 ms | 467.7 ms | 0.36 | 329.8 ms | 496.4 ms | 0.66 | **35.49 ms** |
+| q34 | 174.8 ms | 470.1 ms | 0.37 | 337.3 ms | 499.2 ms | 0.68 | **35.55 ms** |
+| q35 | 82.4 ms | 158.6 ms | 0.52 | 184.7 ms | 420.1 ms | 0.44 | **4.20 ms** |
+| q36 | 168.8 ms | 255.0 ms | 0.66 | 272.2 ms | 562.6 ms | 0.48 | — |
+| q37 | 114.6 ms | 173.0 ms | 0.66 | 168.8 ms | 507.1 ms | 0.33 | — |
+| q38 | 100.0 ms | 156.8 ms | 0.64 | 112.4 ms | 423.9 ms | 0.27 | — |
+| q39 | 252.5 ms | 529.9 ms | 0.48 | 480.1 ms | 546.8 ms | 0.88 | — |
+| q40 | 113.2 ms | 208.1 ms | 0.54 | 157.1 ms | 642.9 ms | 0.24 | — |
+| q41 | 118.7 ms | 200.3 ms | 0.59 | 150.6 ms | 608.1 ms | 0.25 | — |
+| q42 | 117.4 ms | 168.8 ms | 0.70 | 116.9 ms | 501.1 ms | 0.23 | **3.08 ms** |
+| **sum** | **4,206.1 ms** | **11,400.7 ms** | **0.37** | **6,339.9 ms** | **23,118.7 ms** | **0.27** | — |
 | **geomean** | | | **0.44** | | | **0.25** | **0.11 vs PG4** |
 
 ### Optional data skipping indexes on ClickBench 1M
@@ -368,8 +368,8 @@ The tables above measure **warm** operation (both buffer pools and Linux OS page
 
 | Cold suite (OS cache flushed per trial) | LexDB (warm → cold) | PostgreSQL 18 (warm → cold) | Cold ratio (LexDB / PG) | Notes |
 |---|---:|---:|---:|---|
-| **TPC-H SF1** (22 queries, 4c vs 4p) | `3.15 s` → **12.48 s** *(3.96×)* | `9.23 s` → 39.86 s *(4.32×)* | **0.31×** (**3.19× faster**, `0.41×` geomean, **18/22** faster) | Compact single-file `data.lxdb` + parallel 1–2 MiB slab `io_uring` read-ahead + lazy `cdir`: `q20` **355.5 vs 5,943.7 ms** (**16.7×**), `q17` **153.0 vs 1,562.2 ms** (**10.2×**), `q18` **455.8 vs 3,890.0 ms** (**8.5×**), `q7` **622.2 vs 3,587.2 ms** (**5.8×**), `q9` **835.3 vs 4,731.4 ms** (**5.7×**), `q3` **702.0 vs 3,571.4 ms** (**5.1×**) |
-| **ClickBench 1M** (43 queries, 4c vs 4p) | `4.25 s` → **18.97 s** *(4.46×)* | `11.40 s` → 21.83 s *(1.91×)* | **0.87×** (**1.15× faster**, `0.91×` geomean, **26/43** faster) | Improved **1.85×** from `35.18 s` via `runAcross` 1–2 MiB slab `io_uring` read-ahead, zero-allocation `CheckDecode`, `par.map` `decodeChunks`, lazy `cdir` (`scanLeavesRaw`/`WarmRaw`), and `IoBufPool` reuse; wins 26/43 cold (`q28` **474.0 vs 1,319.9 ms** [**2.78×**], `q32` **496.3 vs 1,057.0 ms** [**2.13×**], `q9` **424.7 vs 734.0 ms** [**1.73×**]) |
+| **TPC-H SF1** (22 queries, 4c vs 4p) | `3.11 s` → **12.48 s** *(4.01×)* | `9.23 s` → 39.86 s *(4.32×)* | **0.31×** (**3.19× faster**, `0.41×` geomean, **18/22** faster) | Compact single-file `data.lxdb` + parallel 1–2 MiB slab `io_uring` read-ahead + lazy `cdir`: `q20` **355.5 vs 5,943.7 ms** (**16.7×**), `q17` **153.0 vs 1,562.2 ms** (**10.2×**), `q18` **455.8 vs 3,890.0 ms** (**8.5×**), `q7` **622.2 vs 3,587.2 ms** (**5.8×**), `q9` **835.3 vs 4,731.4 ms** (**5.7×**), `q3` **702.0 vs 3,571.4 ms** (**5.1×**) |
+| **ClickBench 1M** (43 queries, 4c vs 4p) | `4.21 s` → **18.97 s** *(4.51×)* | `11.40 s` → 21.83 s *(1.91×)* | **0.87×** (**1.15× faster**, `0.91×` geomean, **26/43** faster) | Improved **1.85×** from `35.18 s` via `runAcross` 1–2 MiB slab `io_uring` read-ahead, zero-allocation `CheckDecode`, `par.map` `decodeChunks`, lazy `cdir` (`scanLeavesRaw`/`WarmRaw`), and `IoBufPool` reuse; wins 26/43 cold (`q28` **474.0 vs 1,319.9 ms** [**2.78×**], `q32` **496.3 vs 1,057.0 ms** [**2.13×**], `q9` **424.7 vs 734.0 ms** [**1.73×**]) |
 | **ClickBench + 3 skipping indexes** (`q19`–`q23`, 4c) | `341–566 ms` *(base cold)* → `720–1,149 ms` | — | 0.35–0.49× *(cold load overhead)* | Lazy per-queried-column companion B+tree loading cuts cold skip-index load roughly in half vs eager loading (`1,623–2,194 ms` → `720–1,149 ms`), though cold scanning all pages (`341–566 ms`) still beats loading Bloom summaries when cold |
 | **Social Graph 11q** (`G1`–`G11`, 1c) | `487.6 ms` → **875.8 ms** *(1.80×)* | `5,661 ms` → 8,151 ms *(1.44×)* | **0.11×** (**9.31× faster**, `0.14×` geomean, **11/11** faster) | LexDB wins every query cold: `G1` **1.79 vs 9.22 ms**, `G2` **3.89 vs 12.68 ms**, `G10` **20.51 vs 1,404.40 ms** (**68.5×**), `G11` **68.97 vs 1,662.51 ms** (**24.1×**), `G8` **192.74 vs 1,325.97 ms** (**6.9×**), `G9` **261.06 vs 2,279.09 ms** (**8.7×**) |
 | **Star-schema joins** (`J1`–`J6`, 1c) | `0.70–78.15 ms` → `153.2–196.3 ms` | `0.18–48.9 ms` → **5.9–70.0 ms** (PG4) | 2.23–25.8× vs PG4 | First-touch `fact_sales` companion skipping-index tree load floor (~`153 ms`, down from `179–253 ms`) vs PG's **5.93–70.00 ms** |

@@ -19,8 +19,8 @@ Method: **fixed 3.8 GHz clock** (`/sys/devices/system/cpu/cpufreq/boost = 0`, `s
 
 | Area | Against | Result (fixed 3.8 GHz) |
 |---|---|---|
-| Compile time | Rust | Much faster: about 2.1 times for hello world, about 19 times for nine programs |
-| Microbenchmarks (normal) | Rust, Java, Go | Faster than Rust on twelve of nineteen (including `hashagg` at `0.97×`), level on two (`loop`, `btree`), and within `1.06–1.30×` on the remaining five (`closures` `1.09×`, `nbody` `1.12×`); faster than warmed-up Java on twelve of twenty (including `nbody` at `0.74×`, `closures` at `0.48×`, and `maps` at `0.99×`), level on one (`btree`); task switching about 1.8 times Go's speed; 2–31 MB on nineteen of twenty against the JVM's 56–753 MB |
+| Compile time | Rust | Much faster: about 2.2 times for hello world, about 19 times for nine programs |
+| Microbenchmarks (normal) | Rust, Java, Go | Faster than Rust on thirteen of nineteen (including `interp` at `0.89×` and `hashagg` at `0.97×`), level on two (`loop`, `btree`), and within `1.05–1.12×` on the remaining four (`tokens` `1.05×`, `bitpack` `1.08×`, `closures` `1.09×`, `nbody` `1.12×`); faster than warmed-up Java on thirteen of twenty (including `pingpong` at `0.09×`, `interp` at `0.40×`, `closures` at `0.42×`, `nbody` at `0.73×`, `maps` at `0.98×`, and `hashagg` at `0.99×`); task switching about 1.8 times Go's speed; 2–31 MB on nineteen of twenty against the JVM's 51–2,324 MB |
 | Microbenchmarks (explicit SIMD) | Rust (`std::arch`), Java (Vector API) | Safe built-in `vector[T]` speeds up Lexell by up to 3.46× over scalar; ahead of Rust `unsafe` AVX2 on `sieve_vec` (`0.98×`), level on `dot_vec` (`1.00×`), within 3–4% on `bitpack_vec` and `array_vec` (`1.03–1.04×`), and `1.23×` on `matmul_vec`; ahead of Java Vector API on `bitpack_vec` (`0.55×`) and `sieve_vec` (`0.72×`) at 3–31 MB vs 144–277 MB RSS |
 | Regex | Go, Rust | Faster than Go on all; slower than Rust on six of seven, 3.9 times faster on `(?m)^ERROR .*timeout$` |
 | JSON | Python, jq | 3.2 times faster than Python to parse and 1.7 times faster to write, slower to query; 2.0 to 3.3 times faster than jq 1.7.1 on every filter |
@@ -47,12 +47,12 @@ step fails on a broken system symlink.
 
 | case | Lexell | Rust |
 |---|---:|---:|
-| hello world, compile | 24.9 ms | 51.4 ms |
+| hello world, compile | 23.8 ms | 52.3 ms |
 | hello world, binary | 22 KB | 330 KB |
-| nine benchmark programs, clean compile | 227.8 ms | 4,300 ms |
+| nine benchmark programs, clean compile | 221.6 ms | 4,240 ms |
 | nine benchmark programs, binaries | 219 KB | 551 KB |
 
-The compiler's own self-build takes 895.2 ms at 3.8 GHz (no external reference; compiler binary 3.56 MB).
+The compiler's own self-build takes 889.2 ms at 3.8 GHz (no external reference; compiler binary 3.77 MB).
 
 ## Microbenchmarks
 
@@ -93,28 +93,28 @@ prints the same checksum.
 
 | program | Lexell | Rust | Lexell / Rust | Java (warm) | Lexell / Java |
 |---|---:|---:|---:|---:|---:|
-| fib | 701 ms | 1,063 ms | 0.66 | 793 ms | 0.88 |
-| loop | 534 ms | 534 ms | 1.00 | 632 ms | 0.85 |
-| array | 325 ms | 436 ms | 0.74 | 350 ms | 0.93 |
-| sieve | 381 ms | 507 ms | 0.75 | 655 ms | 0.58 |
-| alloc | 43 ms | 475 ms | 0.09 | 39 ms | 1.11 |
-| strings | 94 ms | 345 ms | 0.27 | 57 ms | 1.66 |
-| lists | 109 ms | 592 ms | 0.18 | 77 ms | 1.41 |
-| trees | 76 ms | 420 ms | 0.18 | 48 ms | 1.58 |
-| tokens | 140 ms | 132 ms | 1.06 | 224 ms | 0.63 |
-| maps | 311 ms | 716 ms | 0.43 | 314 ms | 0.99 |
-| nbody | 234 ms | 208 ms | 1.12 | 316 ms | 0.74 |
-| interp | 248 ms | 190 ms | 1.30 | 442 ms | 0.56 |
-| closures | 84 ms | 77 ms | 1.09 | 186 ms | 0.45 |
-| matmul | 99 ms | 179 ms | 0.56 | 39 ms | 2.55 |
-| pingpong | 240 ms | - | - | 2,058 ms | 0.12 |
-| bitpack | 510 ms | 472 ms | 1.08 | 785 ms | 0.65 |
-| btree | 133 ms | 132 ms | 1.01 | 131 ms | 1.01 |
-| hashagg | 157 ms | 162 ms | 0.97 | 149 ms | 1.06 |
-| varint_csv | 96 ms | 101 ms | 0.95 | 109 ms | 0.88 |
-| enum_eval | 156 ms | 179 ms | 0.87 | 143 ms | 1.09 |
+| fib | 720 ms | 1,065 ms | 0.68 | 793 ms | 0.91 |
+| loop | 534 ms | 535 ms | 1.00 | 635 ms | 0.84 |
+| array | 327 ms | 437 ms | 0.75 | 351 ms | 0.93 |
+| sieve | 381 ms | 512 ms | 0.74 | 671 ms | 0.57 |
+| alloc | 43 ms | 488 ms | 0.09 | 36 ms | 1.20 |
+| strings | 94 ms | 345 ms | 0.27 | 56 ms | 1.68 |
+| lists | 109 ms | 597 ms | 0.18 | 73 ms | 1.49 |
+| trees | 76 ms | 420 ms | 0.18 | 50 ms | 1.53 |
+| tokens | 141 ms | 134 ms | 1.05 | 229 ms | 0.61 |
+| maps | 313 ms | 749 ms | 0.42 | 318 ms | 0.98 |
+| nbody | 233 ms | 208 ms | 1.12 | 317 ms | 0.73 |
+| interp | 170 ms | 190 ms | 0.89 | 423 ms | 0.40 |
+| closures | 84 ms | 77 ms | 1.09 | 202 ms | 0.42 |
+| matmul | 99 ms | 179 ms | 0.55 | 40 ms | 2.48 |
+| pingpong | 248 ms | - | - | 2,742 ms | 0.09 |
+| bitpack | 511 ms | 472 ms | 1.08 | 740 ms | 0.69 |
+| btree | 131 ms | 130 ms | 1.01 | 126 ms | 1.04 |
+| hashagg | 155 ms | 160 ms | 0.97 | 157 ms | 0.99 |
+| varint_csv | 96 ms | 101 ms | 0.95 | 131 ms | 0.73 |
+| enum_eval | 159 ms | 178 ms | 0.90 | 142 ms | 1.12 |
 
-Go runs `pingpong` in 439 ms at 3.8 GHz (Lexell / Go 0.55), with its default threads or with one.
+Go runs `pingpong` in 441 ms at 3.8 GHz (Lexell / Go 0.56), with its default threads or with one.
 
 `alloc` runs about 43 ms: its records never escape, so neither Lexell nor the JVM
 allocates them (`lexell/design/opt-experiments.md`, section 18), while Rust's `Box` does.
@@ -124,26 +124,26 @@ runs, with its default heap, which may grow to a quarter of RAM):
 
 | program | Lexell | Rust | Java |
 |---|---:|---:|---:|
-| fib | 2.0 MB | 2.4 MB | 56.2 MB |
-| loop | 2.0 MB | 2.3 MB | 56.3 MB |
-| array | 9.7 MB | 9.8 MB | 168.7 MB |
-| sieve | 12.0 MB | 11.9 MB | 264.9 MB |
-| alloc | 2.0 MB | 2.4 MB | 62.4 MB |
-| strings | 2.0 MB | 2.8 MB | 273.5 MB |
-| lists | 2.2 MB | 2.7 MB | 265.4 MB |
-| trees | 6.0 MB | 7.2 MB | 269.9 MB |
-| tokens | 3.8 MB | 4.6 MB | 276.6 MB |
-| maps | 162.8 MB | 208.0 MB | 753.3 MB |
-| nbody | 2.0 MB | 2.4 MB | 57.0 MB |
-| interp | 2.0 MB | 2.3 MB | 58.2 MB |
-| closures | 11.5 MB | 21.4 MB | 208.7 MB |
-| matmul | 4.0 MB | 5.8 MB | 117.7 MB |
-| pingpong | 2.0 MB | - | 548.5 MB |
-| bitpack | 31.2 MB | 28.3 MB | 242.4 MB |
-| btree | 4.0 MB | 5.2 MB | 91.0 MB |
-| hashagg | 27.8 MB | 26.1 MB | 231.7 MB |
-| varint_csv | 5.2 MB | 5.2 MB | 274.0 MB |
-| enum_eval | 18.0 MB | 17.5 MB | 166.3 MB |
+| fib | 2.0 MB | 2.1 MB | 50.9 MB |
+| loop | 2.0 MB | 2.4 MB | 51.3 MB |
+| array | 9.5 MB | 9.9 MB | 205.8 MB |
+| sieve | 12.0 MB | 11.7 MB | 326.7 MB |
+| alloc | 2.0 MB | 2.4 MB | 66.9 MB |
+| strings | 2.0 MB | 2.7 MB | 548.5 MB |
+| lists | 2.2 MB | 2.4 MB | 536.6 MB |
+| trees | 6.0 MB | 7.2 MB | 1,363.6 MB |
+| tokens | 3.8 MB | 4.6 MB | 553.6 MB |
+| maps | 162.7 MB | 207.8 MB | 2,324.1 MB |
+| nbody | 2.0 MB | 2.3 MB | 52.6 MB |
+| interp | 2.0 MB | 2.3 MB | 53.5 MB |
+| closures | 11.5 MB | 22.3 MB | 163.3 MB |
+| matmul | 4.0 MB | 5.7 MB | 92.5 MB |
+| pingpong | 2.0 MB | - | 548.4 MB |
+| bitpack | 31.2 MB | 28.2 MB | 244.2 MB |
+| btree | 4.0 MB | 5.0 MB | 90.3 MB |
+| hashagg | 27.8 MB | 26.3 MB | 233.4 MB |
+| varint_csv | 5.0 MB | 5.2 MB | 378.1 MB |
+| enum_eval | 18.0 MB | 17.5 MB | 134.3 MB |
 
 Java's speed here does not depend on that memory. With its heap capped at 64 MB (`-Xmx64m`),
 `lists`, `strings` and `trees` run at a peak of 86 to 105 MB; at 16 MB they
@@ -154,26 +154,34 @@ nothing to free, whereas Lexell frees each node when its owner is dropped. Lexel
 larger: an `Option` of a box is a pointer, so its `lists` and `trees` nodes are 16 and 24 bytes
 with their headers, against Java's 24.
 
-In plain scalar code at 3.8 GHz, Lexell leads Rust on `array` (325 vs 436 ms, 0.74×), `sieve` (381 vs 507 ms,
-0.75×), and `matmul` (99 vs 179 ms, 0.56×; Java's C2 JIT auto-vectorises the inner float loop to
-39 ms). Monomorphized `FastMap` with vectorized SIMD probing brings `maps` to 311 ms (2.30× faster than Rust's
-716 ms and ahead of warmed-up Java's 314 ms at 163 MB vs 753 MB RSS). On `nbody` (234 ms), general
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexell-micro-java-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexell-micro-java-light.svg">
+  <img alt="Lexell vs Java 21 warm JIT scalar microbenchmarks relative wall time at fixed 3.8 GHz" src="lexell/docs/charts/lexell-micro-java-light.svg">
+</picture>
+
+In plain scalar code at 3.8 GHz, Lexell leads Rust on `array` (327 vs 437 ms, 0.75×), `sieve` (381 vs 512 ms,
+0.74×), and `matmul` (99 vs 179 ms, 0.55×; Java's C2 JIT auto-vectorises the inner float loop to
+40 ms). Monomorphized `FastMap` with vectorized SIMD probing brings `maps` to 313 ms (2.39× faster than Rust's
+749 ms and ahead of warmed-up Java's 318 ms at 163 MB vs 2,324 MB RSS). On `nbody` (233 ms), general
 triangular pairwise FP loop fission (`fvec.lxl`) with 4-wide AVX2 `sqrt`/`div` and 3-operand VEX scalar
-FP puts Lexell 1.35× ahead of Java (316 ms) and within 12% of Rust (208 ms, `1.12×`, strictly IEEE-754
+FP puts Lexell 1.36× ahead of Java (317 ms) and within 12% of Rust (208 ms, `1.12×`, strictly IEEE-754
 bit-exact). On `closures` (84 ms), closure specialization + inlining (`opt.lxl`), branchless `i32`
 ping-pong Driftsort (`collections.sortBy`), short-string `rt_str_cmp`, and constant div/rem strength
-reduction cut runtime by 36% (down from 131 ms) and RSS to 11.5 MB, putting Lexell 2.2× ahead of Java's
-`List.sort` (186 ms) and within 9% of Rust's `sort_by` (77 ms, `1.09×`). `interp` (248 ms) is 1.78× faster
-than Java (442 ms) and trails Rust (190 ms). In `pingpong`, a round trip of two task hand-overs takes
-120 ns in Lexell at 3.8 GHz, against 220 ns over Go channels and 1,029 ns for Java virtual threads.
-`tokens` uses `&str` views of the source in all three languages (140 ms vs Rust's 132 ms and Java's 213 ms).
+reduction cut runtime by 36% (down from 131 ms) and RSS to 11.5 MB, putting Lexell 2.4× ahead of Java's
+`List.sort` (202 ms) and within 9% of Rust's `sort_by` (77 ms, `1.09×`). On `interp` (170 ms), exhaustive
+closed-enum jump tables, hoisted jump-table bases with threaded `while (1)` dispatch, inductive bounded
+loop-state analysis (`loops.lxl`), power-of-2 pointer-add shifts, and indexed memory-operand folding cut
+runtime by 31% (down from 248 ms), beating both Rust (190 ms, `0.89×`) and warm Java (423 ms, `0.40×`).
+In `pingpong`, a round trip of two task hand-overs takes 124 ns in Lexell at 3.8 GHz, against 221 ns over
+Go channels and 1,371 ns for Java virtual threads. `tokens` uses `&str` views of the source in all three
+languages (141 ms vs Rust's 134 ms and Java's 229 ms).
 
 On the five scalar database-kernel benchmarks, Lexell leads both Rust and Java on `varint_csv`
-(96 vs 101 and 109 ms), leads Rust on `enum_eval` (156 vs 179 ms; Java 143 ms) and `hashagg`
-(157 vs 162 ms, `0.97×` — branchless `cmov` min/max updates, `cmp [mem], reg`, `RDX` temp holding,
-`R11` unlocking, and loop-exit weight discounting; Java 149 ms), matches Rust and Java on
-`btree` (133 vs 132 and 131 ms), and leads Java while trailing Rust on `bitpack` (510 vs 472 and
-785 ms).
+(96 vs 101 and 131 ms) and `hashagg` (155 vs 160 and 157 ms — branchless `cmov` min/max updates,
+`cmp [mem], reg`, `RDX` temp holding, `R11` unlocking, and loop-exit weight discounting), leads Rust
+on `enum_eval` (159 vs 178 ms; Java 142 ms), matches Rust on `btree` (131 vs 130 ms; Java 126 ms),
+and leads Java while trailing Rust on `bitpack` (511 vs 472 and 740 ms).
 
 ### Explicit SIMD microbenchmarks
 
