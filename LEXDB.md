@@ -60,17 +60,7 @@ flowchart LR
 
 ## Standout features you rarely find together
 
-Beyond standard relational SQL (joins, CTEs, subqueries, window functions, secondary B+tree indexes, foreign keys, views, stored procedures and functions, roles, and fast native bulk loading via `COPY`, `bcp`/`SqlBulkCopy`, and Oracle array DML), LexDB ships several rare SQL capabilities — many of them unavailable in PostgreSQL or SQL Server today — all powered directly by one storage engine with zero ETL:
-
-```mermaid
-flowchart TB
-    core["Single CoW Columnar B+tree Engine<br/>(data.lxdb + WAL, MVCC snapshots)"]
-    core --> oltp["OLTP & Assertions<br/>Group commit, SERIALIZABLE / RC,<br/>CREATE ASSERTION across all 3 doors"]
-    core --> olap["Vectorized Analytics<br/>AVX2 columnar scans, zone maps,<br/>skipping indexes & 4-core par.map"]
-    core --> mvs["Incremental Materialized Views<br/>FAST updates (under 1 ms), realtime deltas,<br/>HLL++/t-digest & transparent rewrite"]
-    core --> wait["Transactional Event Streams<br/>SELECT ... WAIT n SECONDS<br/>& replica WAIT FOR LSN"]
-    core --> pgq["SQL:2023 Property Graphs<br/>GRAPH_TABLE, ANY SHORTEST,<br/>bidirectional BFS & cached CSR"]
-```
+Beyond standard relational SQL (joins, CTEs, subqueries, window functions, secondary B+tree indexes, foreign keys, views, stored procedures and functions, roles, and fast native bulk loading via `COPY`, `bcp`/`SqlBulkCopy`, and Oracle array DML), LexDB ships several rare SQL capabilities — many of them unavailable in PostgreSQL or SQL Server today:
 
 ### 1. Database-wide `CREATE ASSERTION` across all three doors
 
