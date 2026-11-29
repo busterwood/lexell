@@ -1928,12 +1928,12 @@ fn (g: &Gen) pureIdxOffBase(v: int): int {
     return -1
 }
 
-// Finds local t used directly as the index (n.b) of a scaleOk E_PADD inside an E_VECOP in x.
+// Finds local t used directly as the index (n.b) of a scaleOk E_PADD in x.
 fn (g: &Gen) findPaddIdx(x: int, t: int, inVec: bool): int {
     if x < 0 { return -1 }
     let n = g.u.nodes[x]
     let k = n.k
-    if inVec && k == ir.E_PADD && scaleOk(n.v) && g.u.nk(n.b) == ir.E_LOCAL && g.u.nodes[n.b].a == t {
+    if k == ir.E_PADD && scaleOk(n.v) && g.u.nk(n.b) == ir.E_LOCAL && g.u.nodes[n.b].a == t {
         return n.b
     }
     let iv = inVec || k == ir.E_VECOP
@@ -3378,6 +3378,8 @@ fn (g: mut &Gen) stmt1(s: int) {
                 // computed in the register
             } else if n.b >= 0 && g.u.nodes[n.b].ty == t && g.loadInto(n.b, g.reg[l]) {
                 // loaded into the register
+            } else if n.b >= 0 && g.u.nodes[n.b].ty == t && g.u.nk(n.b) == ir.E_PADD && g.paddFold(n.b) {
+                g.a.lea(g.reg[l], g.paddMem(n.b))
             } else if n.b >= 0 {
                 g.gen(n.b)
                 if !g.normAs(g.u.nodes[n.b].ty, t) { g.normR(g.tk(t), RAX) }
@@ -3445,6 +3447,8 @@ fn (g: mut &Gen) stmt1(s: int) {
         }
     } else if k == ir.S_WHILE && g.rotTest(s) >= 0 {
         g.rotated(s)
+    } else if k == ir.S_WHILE && g.genDispatchLoop(s) {
+        // done: dispatch loop with hoisted table base and threaded dispatch
     } else if k == ir.S_WHILE {
         let oldTop = replace(mut &g.rotTop, -1)
         let top = g.a.newLabel()
@@ -4444,17 +4448,39 @@ type Link = value record {
     cond: int       // the condition it tests
 }
 
-// `if (x == a) A else if (x == b || x == c) B ... else D` (if-chains and match on one x, a
-// load that cannot fail), with eight or more constants in a dense range and eight or more arms
-// (shorter chains predict better than one indirect jump: json.writeValue, six arms, missed more),
-// as a jump table: true when generated so.
-fn (g: mut &Gen) genChain(cond: int, then: int, els: int): bool {
-    if els < 0 { return false }
+type Chain = record {
+    ok: bool
+    x: int
+    lo: int
+    hi: int
+    span: int
+    exhaustive: bool
+    bodies: []int
+    rest: int
+    slot: []int
+}
+
+// Closed-enum variant count if x is the `.tag` field of a closed-enum struct, else 0.
+fn (g: &Gen) enumTagCount(x: int): int {
+    let n = g.u.nodes[x]
+    if n.k != ir.E_MEMBER || n.v != 0 { return 0 }
+    let at = g.u.nodes[n.a].ty
+    if g.u.tk(at) != ir.TY_STRUCT { return 0 }
+    let sid = g.u.tys[at].sid
+    if sid < 0 { return 0 }
+    let st = &g.u.structs[sid]
+    if st.nTags > 0 && len(st.fields) > 0 && st.fields[0].name == "tag" { return st.nTags }
+    return 0
+}
+
+fn (g: &Gen) parseChain(cond: int, then: int, els: int): Chain {
+    let no = Chain{ok: false, x: -1, lo: 0, hi: 0, span: 0, exhaustive: false, bodies: [], rest: -1, slot: []}
+    if els < 0 { return no }
     var x = -1
     var vals: []int = []
     var arms: []int = []            // for each constant, the arm it goes to
     var bodies: []int = [then]
-    if !g.caseSet(cond, mut &x, mut &vals) { return false }
+    if !g.caseSet(cond, mut &x, mut &vals) { return no }
     for v in vals { append(mut &arms, 0) }
     var rest = els
     while rest >= 0 {
@@ -4469,47 +4495,184 @@ fn (g: mut &Gen) genChain(cond: int, then: int, els: int): bool {
         append(mut &bodies, g.u.nodes[lk.s].b)
         rest = g.u.nodes[lk.s].c
     }
-    if len(bodies) + (if rest >= 0 { 1 } else { 0 }) < 8 || len(vals) < 7 { return false }
+    if len(bodies) + (if rest >= 0 { 1 } else { 0 }) < 8 || len(vals) < 7 { return no }
     var lo = vals[0]
     var hi = vals[0]
     for v in vals {
         if v < lo { lo = v }
         if v > hi { hi = v }
     }
-    let span = hi - lo + 1
-    if span > 4 * len(vals) || span > 1024 { return false }
-    var lbs: []int = []
-    for b in bodies { append(mut &lbs, g.a.newLabel()) }
-    let dl = g.a.newLabel()
+    var span = hi - lo + 1
+    var exhaustive = false
+    let nt = g.enumTagCount(x)
+    if nt > 0 && lo >= 0 && hi < nt && nt <= 4 * len(vals) && nt <= 1024 {
+        lo = 0
+        span = nt
+        exhaustive = true
+    } else if span > 4 * len(vals) || span > 1024 {
+        return no
+    }
     // the arm of each value of the range (the first test of a constant wins)
     var slot = array(span, -1)
     for j in 0..len(vals) {
         if slot[vals[j] - lo] < 0 { slot[vals[j] - lo] = arms[j] }
     }
-    g.gen(x)
-    if lo != 0 { g.a.aluI(x64.SUB, 8, RAX, lo) }
-    g.a.aluI(x64.CMP, 8, RAX, hi - lo)
-    g.a.jcc(x64.CC_A, dl)
+    return Chain{ok: true, x: x, lo: lo, hi: hi, span: span, exhaustive: exhaustive, bodies: bodies, rest: rest, slot: slot}
+}
+
+// `if (x == a) A else if (x == b || x == c) B ... else D` (if-chains and match on one x, a
+// load that cannot fail), with eight or more constants in a dense range and eight or more arms
+// (shorter chains predict better than one indirect jump: json.writeValue, six arms, missed more),
+// as a jump table: true when generated so.
+fn (g: mut &Gen) genChain(cond: int, then: int, els: int): bool {
+    let c = g.parseChain(cond, then, els)
+    if !c.ok { return false }
+    var lbs: []int = []
+    for b in c.bodies { append(mut &lbs, g.a.newLabel()) }
+    let dl = g.a.newLabel()
+    g.gen(c.x)
+    if c.lo != 0 { g.a.aluI(x64.SUB, 8, RAX, c.lo) }
+    if !c.exhaustive {
+        g.a.aluI(x64.CMP, 8, RAX, c.hi - c.lo)
+        g.a.jcc(x64.CC_A, dl)
+    }
     let tbl = g.a.newLabel()
     g.a.leaLabel(RCX, tbl)
     g.a.loadSX(4, RAX, x64.memx(RCX, RAX, 4, 0))
     g.a.alu(x64.ADD, 8, RAX, RCX)
     g.a.jmpR(RAX)
     g.a.bind(tbl)
-    for i in 0..span { g.a.tableEntry(if slot[i] < 0 { dl } else { lbs[slot[i]] }, tbl) }
+    for i in 0..c.span { g.a.tableEntry(if c.slot[i] < 0 { dl } else { lbs[c.slot[i]] }, tbl) }
     let end = g.a.newLabel()
     let before = g.frame
-    for i in 0..len(bodies) {
+    for i in 0..len(c.bodies) {
         g.a.bind(lbs[i])
-        g.stmt(bodies[i])
+        g.stmt(c.bodies[i])
         g.frame = before
-        if !g.alwaysJumps(bodies[i]) { g.a.jmp(end) }
+        if !g.alwaysJumps(c.bodies[i]) { g.a.jmp(end) }
     }
     g.a.bind(dl)
-    if rest >= 0 {
-        g.stmt(rest)
+    if c.rest >= 0 {
+        g.stmt(c.rest)
         g.frame = before
     }
+    g.a.bind(end)
+    return true
+}
+
+// Reserves a callee-saved register free across the entire function for a loop-hoisted constant
+// (e.g., a jump-table base address), or -1 if none is available.
+fn (g: mut &Gen) loopCalleeReg(): int {
+    for i in 0..len(g.saved) {
+        if g.calleeFree(i, -1) { return LOCAL_REGS[i] }
+    }
+    if len(g.saved) < len(LOCAL_REGS) && !g.bareRet {
+        append(mut &g.saved, 0)
+        return LOCAL_REGS[len(g.saved) - 1]
+    }
+    return -1
+}
+
+fn (g: &Gen) dispatchPreOk(s: int): bool {
+    if g.spillsHere(s) { return false }
+    let n = g.u.nodes[s]
+    if n.k == ir.S_DECL {
+        return n.c < 0 && n.b >= 0 && g.reg[n.a] >= 0 && g.quietTree(n.b)
+    }
+    if n.k == ir.S_EXPR {
+        return g.quietTree(n.a)
+    }
+    return false
+}
+
+fn (g: mut &Gen) emitDispatch(pre: &[]int, c: &Chain, dl: int, rTbl: int) {
+    for p in pre { g.stmt(p) }
+    g.gen(c.x)
+    if c.lo != 0 { g.a.aluI(x64.SUB, 8, RAX, c.lo) }
+    if !c.exhaustive {
+        g.a.aluI(x64.CMP, 8, RAX, c.hi - c.lo)
+        g.a.jcc(x64.CC_A, dl)
+    }
+    g.a.loadSX(4, RAX, x64.memx(rTbl, RAX, 4, 0))
+    g.a.alu(x64.ADD, 8, RAX, rTbl)
+    g.a.jmpR(RAX)
+}
+
+// `while (1) { <small quiet preamble>; <jump-table if-chain> }`: hoists the jump-table base
+// pointer out of the loop and tail-duplicates the dispatch into each falling-through arm
+// (threaded dispatch: eliminates the unconditional back-jump and gives each arm its own
+// indirect branch predictor entry).
+fn (g: mut &Gen) genDispatchLoop(s: int): bool {
+    let n = g.u.nodes[s]
+    if g.spillActive != 0 || g.u.nk(n.a) != ir.E_INT || g.u.nodes[n.a].v == 0 { return false }
+    let body = n.b
+    if g.u.nk(body) != ir.S_BLOCK || g.u.nodes[body].v == 1 { return false }
+    let lst = g.u.nodes[body].a
+    var stmts: []int = []
+    for j in 0..g.u.listLen(lst) {
+        let st = g.u.listAt(lst, j)
+        if g.u.nk(st) != ir.S_EMPTY { append(mut &stmts, st) }
+    }
+    let m = len(stmts)
+    if m < 1 { return false }
+    let last = stmts[m - 1]
+    if g.spillsHere(last) || g.u.nk(last) != ir.S_IF { return false }
+    let ifn = g.u.nodes[last]
+    var cond = ifn.a
+    var preEnd = m - 1
+    if m >= 2 && g.fusesIf(stmts[m - 2], last) && !g.spillsHere(stmts[m - 2]) {
+        if g.u.nk(ifn.a) == ir.E_LNOT { return false }
+        cond = g.u.nodes[stmts[m - 2]].b
+        preEnd = m - 2
+    } else if g.u.nk(cond) == ir.E_LNOT {
+        return false
+    }
+    if preEnd > 4 { return false }
+    var pre: []int = []
+    for j in 0..preEnd {
+        if !g.dispatchPreOk(stmts[j]) { return false }
+        append(mut &pre, stmts[j])
+    }
+    let c = g.parseChain(cond, ifn.b, ifn.c)
+    if !c.ok || len(c.bodies) > 32 { return false }
+    let rTbl = g.loopCalleeReg()
+    if rTbl < 0 { return false }
+    let oldTop = replace(mut &g.rotTop, -1)
+    let top = g.a.newLabel()
+    let end = g.a.newLabel()
+    let tbl = g.a.newLabel()
+    let dl = g.a.newLabel()
+    var lbs: []int = []
+    for b in c.bodies { append(mut &lbs, g.a.newLabel()) }
+    append(mut &g.held, rTbl)
+    g.a.leaLabel(rTbl, tbl)
+    g.a.bind(top)
+    g.loops += 1
+    append(mut &g.breakL, end)
+    append(mut &g.contL, top)
+    let mark = g.frame
+    g.emitDispatch(&pre, &c, dl, rTbl)
+    g.a.bind(tbl)
+    for i in 0..c.span { g.a.tableEntry(if c.slot[i] < 0 { dl } else { lbs[c.slot[i]] }, tbl) }
+    for i in 0..len(c.bodies) {
+        g.a.bind(lbs[i])
+        g.stmt(c.bodies[i])
+        g.frame = mark
+        if !g.alwaysJumps(c.bodies[i]) { g.emitDispatch(&pre, &c, dl, rTbl) }
+    }
+    g.a.bind(dl)
+    if c.rest >= 0 {
+        g.stmt(c.rest)
+        g.frame = mark
+        if !g.alwaysJumps(c.rest) { g.a.jmp(top) }
+    } else {
+        g.a.jmp(top)
+    }
+    pop(mut &g.breakL)
+    pop(mut &g.contL)
+    g.loops -= 1
+    pop(mut &g.held)
+    g.rotTop = oldTop
     g.a.bind(end)
     return true
 }
@@ -5261,7 +5424,7 @@ fn (g: mut &Gen) pairSrcK(a: int, b: int, comm: bool): Src {
     if a < 0 {
         if bn.k == ir.E_INT { return Src{imm: true, v: bn.v, r: -1, m: NO_MEM} }
         if g.regOf(b) >= 0 { return Src{imm: false, v: 0, r: g.regOf(b), m: NO_MEM} }
-        return Src{imm: false, v: 0, r: -2, m: g.staticMem(b)}
+        return Src{imm: false, v: 0, r: -2, m: g.opMem(b)}
     }
     if bn.k == ir.E_INT && x64.fits32(bn.v) {
         g.gen(a)
@@ -5273,7 +5436,7 @@ fn (g: mut &Gen) pairSrcK(a: int, b: int, comm: bool): Src {
     }
     if g.memOperand(b) {
         g.gen(a)
-        return Src{imm: false, v: 0, r: -2, m: g.staticMem(b)}
+        return Src{imm: false, v: 0, r: -2, m: g.opMem(b)}
     }
     return g.pairC(a, b, comm)
 }
@@ -5294,13 +5457,44 @@ fn (g: &Gen) srcOnly(x: int): bool {
     return (n.k == ir.E_INT && x64.fits32(n.v)) || g.regOf(x) >= 0 || g.memOperand(x)
 }
 
+// Zero-code indexed memory operand [base + idx*scale + disp] when e is an 8-byte integer/ptr
+// deref of an E_PADD whose base and index are both in registers, else NO_MEM.
+fn (g: &Gen) regPaddMem(e: int): x64.Mem {
+    let n = g.u.nodes[e]
+    if n.k != ir.E_DEREF || g.size(n.ty) != 8 || g.isFV(n.ty) || g.isAggr(n.ty) { return NO_MEM }
+    let p = g.u.nodes[n.a]
+    if p.k != ir.E_PADD || !scaleOk(p.v) { return NO_MEM }
+    let ra = g.regOf(p.a)
+    if ra < 0 { return NO_MEM }
+    let rb = g.regOf(p.b)
+    if rb >= 0 { return x64.memx(ra, rb, p.v, 0) }
+    let io = g.idxAddConst(p.b)
+    if io.reg >= 0 && io.off > -100000000 && io.off < 100000000 && x64.fits32(io.off * p.v) {
+        return x64.memx(ra, io.reg, p.v, io.off * p.v)
+    }
+    return NO_MEM
+}
+
+fn (g: &Gen) opMem(e: int): x64.Mem {
+    let m = g.staticMem(e)
+    if m.base != -9 { return m }
+    return g.regPaddMem(e)
+}
+
+// Whether srcOnly operand x reads register r (either directly or as a memory base/index).
+fn (g: &Gen) srcUsesReg(x: int, r: int): bool {
+    if g.regOf(x) == r { return true }
+    let m = g.opMem(x)
+    return m.base != -9 && (m.base == r || m.index == r)
+}
+
 // Whether e is an 8-byte integer or pointer in memory that needs no code (a local in its
-// slot, a member of one).
+// slot, a member of one, or a register-indexed array element).
 fn (g: &Gen) memOperand(e: int): bool {
     let n = g.u.nodes[e]
     return (n.k == ir.E_LOCAL || n.k == ir.E_MEMBER || n.k == ir.E_DEREF) && g.size(n.ty) == 8 && !g.isF(n.ty) &&
         !g.isAggr(n.ty) &&
-        g.regOf(e) < 0 && g.staticMem(e).base != -9
+        g.regOf(e) < 0 && g.opMem(e).base != -9
 }
 
 // Compares a with b (integers or pointers of 8 bytes or less, normalized), comparing the
@@ -5325,7 +5519,7 @@ fn (g: mut &Gen) cmpPair(a: int, b: int) {
     }
     let rb = g.regOf(b)
     if ra < 0 && rb >= 0 && g.memOperand(a) {
-        g.a.aluMR(x64.CMP, 8, g.staticMem(a), rb)
+        g.a.aluMR(x64.CMP, 8, g.opMem(a), rb)
         return
     }
     if ra < 0 && rb >= 0 && g.u.nk(a) == ir.E_DEREF && g.size(g.u.nodes[a].ty) == 8 &&
@@ -5337,10 +5531,19 @@ fn (g: mut &Gen) cmpPair(a: int, b: int) {
             return
         }
     }
+    if ra < 0 && bn.k == ir.E_INT && x64.fits32(bn.v) && g.u.nk(a) == ir.E_DEREF &&
+       g.size(g.u.nodes[a].ty) == 8 && !g.isFV(g.u.nodes[a].ty) && g.paddFold(g.u.nodes[a].a) {
+        let pa = g.u.nodes[g.u.nodes[a].a]
+        if g.quietTree(pa.a) && (g.regOf(pa.b) >= 0 || g.idxReg(pa.b) >= 0) {
+            let m = g.paddMem(g.u.nodes[a].a)
+            g.a.aluMI(x64.CMP, 8, m, bn.v)
+            return
+        }
+    }
     if ra < 0 && g.memOperand(a) && !g.srcOnly(b) && !g.simple(b) && g.pure(b) {
         // a in memory b cannot change, read by the compare after b
         g.gen(b)
-        g.a.aluMR(x64.CMP, 8, g.staticMem(a), RAX)
+        g.a.aluMR(x64.CMP, 8, g.opMem(a), RAX)
         return
     }
     g.aluSrc(x64.CMP, 8, RAX, g.pairSrc(a, b))
@@ -5360,8 +5563,7 @@ fn (g: mut &Gen) imulSrc(size: int, dst: int, s: Src) {
     if s.imm {
         g.a.imulI(size, dst, dst, s.v)
     } else if s.r == -2 {
-        g.a.load(8, RCX, s.m)
-        g.a.imul(size, dst, RCX)
+        g.a.imulRM(size, dst, s.m)
     } else {
         g.a.imul(size, dst, s.r)
     }
@@ -6652,7 +6854,12 @@ fn (g: mut &Gen) paddMem(e: int): x64.Mem {
     }
     if ri >= 0 {
         if !scaleOk(sc) {
-            g.a.imulI(8, RCX, ri, sc)
+            if sc > 1 && (sc & (sc - 1)) == 0 {
+                if ri != RCX { g.a.movRR(8, RCX, ri) }
+                g.a.shiftI(x64.SHL, 8, RCX, pow2Exp(sc))
+            } else {
+                g.a.imulI(8, RCX, ri, sc)
+            }
             ri = RCX
             sc = 1
         }
@@ -6663,7 +6870,12 @@ fn (g: mut &Gen) paddMem(e: int): x64.Mem {
     g.gen(n.b)
     if !scaleOk(sc) && g.regOf(n.a) < 0 && !g.simple(n.a) {
         // the offset straight into rcx, the base (loads only) into rax after it
-        g.a.imulI(8, RCX, RAX, sc)
+        if sc > 1 && (sc & (sc - 1)) == 0 {
+            g.a.movRR(8, RCX, RAX)
+            g.a.shiftI(x64.SHL, 8, RCX, pow2Exp(sc))
+        } else {
+            g.a.imulI(8, RCX, RAX, sc)
+        }
         g.gen(n.a)
         return x64.memx(RAX, RCX, 1, 0)
     }
@@ -9655,9 +9867,9 @@ fn (g: mut &Gen) arithInto(e: int, r: int, gen: bool): bool {
         return false
     }
     var loadA = false
-    if !(g.simple(a) && g.srcOnly(b) && g.regOf(b) != r) {
+    if !(g.simple(a) && g.srcOnly(b) && !g.srcUsesReg(b, r)) {
         // commutative: the other way round
-        if op != ir.OP_SUB && g.simple(b) && g.srcOnly(a) && g.regOf(a) != r {
+        if op != ir.OP_SUB && g.simple(b) && g.srcOnly(a) && !g.srcUsesReg(a, r) {
             let x = a
             a = b
             b = x
@@ -9739,9 +9951,17 @@ fn (g: mut &Gen) inlineRt(e: int, name: &str): bool {
         if !ar.wrap && (nargs != 3 || !g.isWhere(g.u.listAt(n.b, 2))) { return false }
         let k = ar.k
         let sz = if k == ir.TY_I64 || k == ir.TY_U64 { 8 } else { 4 }
-        // the local times the constant, straight from its register into rax
+        // the local times or plus/minus the constant, straight from its register into rax
         if ar.wrap && ar.op == ir.OP_MUL && g.u.nk(b) == ir.E_INT && g.regOf(a) >= 0 {
             if g.leaMul(RAX, g.regOf(a), g.u.nodes[b].v) {
+                g.normR(k, RAX)
+                return true
+            }
+        }
+        if ar.wrap && (ar.op == ir.OP_ADD || ar.op == ir.OP_SUB) && sz == 8 && g.u.nk(b) == ir.E_INT && g.regOf(a) >= 0 {
+            let bv = g.u.nodes[b].v
+            if x64.fits32(bv) && (ar.op == ir.OP_ADD || bv != -2147483648) {
+                g.a.lea(RAX, x64.mem(g.regOf(a), if ar.op == ir.OP_ADD { bv } else { -bv }))
                 g.normR(k, RAX)
                 return true
             }
@@ -9786,7 +10006,7 @@ fn (g: mut &Gen) inlineRt(e: int, name: &str): bool {
         if ri < 0 && g.memOperand(ix) && !g.srcOnly(ln) && !g.simple(ln) && g.pure(ln) {
             // the index in memory the length cannot change, read by the compare after it
             g.gen(ln)
-            let m = g.staticMem(ix)
+            let m = g.opMem(ix)
             g.a.aluMR(x64.CMP, 8, m, RAX)
             g.a.jcc(x64.CC_AE, g.stub(3, &(idxMsg(name)), g.u.listAt(n.b, 2)))
             g.a.load(8, RAX, m)
