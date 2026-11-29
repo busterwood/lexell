@@ -569,9 +569,367 @@ def make_lexdb_match_recognize_chart(theme_name: str) -> str:
     return svg_wrap(w, h, "\n".join(parts), t)
 
 
+def make_lexell_micro_chart(theme_name: str) -> str:
+    t = THEMES[theme_name]
+    w, h = 840, 560
+    # All 19 shared normal scalar benchmarks (Lexell / Rust ratio, <1.0 = Lexell faster)
+    rows = [
+        ("alloc", 43, 505),
+        ("lists", 109, 594),
+        ("trees", 76, 421),
+        ("strings", 94, 349),
+        ("maps", 305, 718),
+        ("matmul", 112, 179),
+        ("fib", 705, 1065),
+        ("sieve", 379, 510),
+        ("array", 326, 436),
+        ("enum_eval", 154, 184),
+        ("varint_csv", 101, 105),
+        ("loop", 534, 534),
+        ("btree", 138, 137),
+        ("tokens", 140, 132),
+        ("bitpack", 511, 480),
+        ("hashagg", 195, 169),
+        ("interp", 244, 190),
+        ("nbody", 316, 208),
+        ("closures", 131, 77),
+    ]
+    max_ratio = 1.85
+    left = 108
+    right = 620
+    bar_span = right - left
+    top = 82
+    bottom = 492
+
+    parts = [
+        text_el(22, 30, "Scalar Microbenchmarks — Lexell vs Rust (Relative Wall Time)", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Ratio = Lexell / Rust at fixed 3.8 GHz (native -O vs rustc opt-level=3) — lower is better (below 1.0× favors Lexell)", size=11.5, fill=t["sub"]),
+        draw_legend([("Lexell faster or level (<= 1.02×)", t["lex"]), ("Rust faster (> 1.02×)", t["peer1"]), ("Rust baseline (1.0×)", t["peer2"])], 22, 70, t),
+    ]
+
+    for tick in [0.0, 0.5, 1.0, 1.5]:
+        tx = left + (tick / max_ratio) * bar_span
+        is_base = tick == 1.0
+        stroke = t["peer2"] if is_base else t["grid"]
+        dash = ' stroke-dasharray="4,3"' if is_base else ""
+        sw = "1.5" if is_base else "1"
+        parts.append(f'  <line x1="{tx:.1f}" y1="{top-4}" x2="{tx:.1f}" y2="{bottom}" stroke="{stroke}" stroke-width="{sw}"{dash}/>')
+        lbl = "1.0× (Rust)" if is_base else f"{tick:.1f}×"
+        parts.append(text_el(tx, bottom + 15, lbl, size=10.5, fill=t["label"] if is_base else t["sub"], weight="600" if is_base else "400", anchor="middle"))
+
+    y = top + 2
+    for name, lv, rv in rows:
+        ratio = lv / rv
+        bw = max(4.0, (ratio / max_ratio) * bar_span)
+        col = t["lex"] if ratio <= 1.02 else t["peer1"]
+        parts.append(text_el(left - 10, y + 12, name, size=11, fill=t["label"], weight="600", anchor="end"))
+        parts.append(f'  <rect x="{left:.1f}" y="{y+1:.1f}" width="{bw:.1f}" height="14" rx="3" fill="{col}"/>')
+        parts.append(text_el(left + bw + 6, y + 12, f"{ratio:.2f}×", size=10.5, fill=t["val"] if ratio <= 1.02 else t["val_muted"], weight="700" if ratio <= 1.02 else "400"))
+        parts.append(text_el(w - 20, y + 12, f"{lv:,} ms vs {rv:,} ms", size=10, fill=t["val_muted"], anchor="end"))
+        y += 21.4
+
+    by = 516
+    parts.append(f'  <rect x="22" y="{by}" width="{w-44}" height="28" rx="6" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+    parts.append(text_el(34, by + 18, "Summary:", size=11, fill=t["badge_fg"], weight="700"))
+    parts.append(text_el(98, by + 18, "11/19 faster than Rust (2 level) · 11/20 faster than warm Java (1 level) · pingpong 1.79× Go (244 vs 437 ms) · 2–31 MB RSS", size=10.8, fill=t["label"], weight="500"))
+    return svg_wrap(w, h, "\n".join(parts), t)
+
+
+def make_lexell_simd_chart(theme_name: str) -> str:
+    t = THEMES[theme_name]
+    w, h = 840, 360
+    groups = [
+        ("array_vec", 108, 105, 97, "3.02× vs scalar"),
+        ("sieve_vec", 370, 386, 428, "0.96× Rust · 0.87× Java"),
+        ("matmul_vec", 57, 48, 57, "1.96× vs scalar · 1.00× Java"),
+        ("bitpack_vec", 213, 210, 358, "2.40× vs scalar · 0.59× Java"),
+        ("dot_vec", 46, 46, 39, "1.00× Rust AVX2"),
+    ]
+    max_val = 450.0
+    left = 112
+    right = 640
+    bar_span = right - left
+    top = 86
+    bottom = 326
+
+    parts = [
+        text_el(22, 30, "Explicit 256-bit AVX2 SIMD — Safe vector[T] vs Rust unsafe & Java Vector API", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Wall time in milliseconds at fixed 3.8 GHz — lower is better · Lexell RSS 3–31 MB vs JVM 100–690 MB", size=11.5, fill=t["sub"]),
+        draw_legend([("Lexell vector[T] (safe)", t["lex"]), ("Rust std::arch AVX2 (unsafe)", t["peer1"]), ("Java 21 Vector API (warm)", t["peer2"])], 22, 70, t),
+    ]
+
+    for tick in [0, 100, 200, 300, 400]:
+        tx = left + (tick / max_val) * bar_span
+        parts.append(f'  <line x1="{tx:.1f}" y1="{top-4}" x2="{tx:.1f}" y2="{bottom}" stroke="{t["grid"]}" stroke-width="1"/>')
+        parts.append(text_el(tx, bottom + 15, f"{tick} ms", size=10.5, fill=t["sub"], anchor="middle"))
+
+    y = top + 4
+    for name, lv, rv, jv, note in groups:
+        bh = 10
+        gap = 3
+        gh = 3 * bh + 2 * gap
+        parts.append(text_el(left - 12, y + gh / 2 + 4, name, size=11.5, fill=t["label"], weight="600", anchor="end"))
+        for idx, (val, col) in enumerate([(lv, t["lex"]), (rv, t["peer1"]), (jv, t["peer2"])]):
+            by = y + idx * (bh + gap)
+            bw = max(4.0, (val / max_val) * bar_span)
+            parts.append(f'  <rect x="{left:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh}" rx="2.5" fill="{col}"/>')
+            parts.append(text_el(left + bw + 6, by + bh - 1, f"{val} ms", size=10, fill=t["val"] if idx == 0 else t["val_muted"], weight="700" if idx == 0 else "400"))
+        parts.append(text_el(w - 20, y + gh / 2 + 4, note, size=10.5, fill=t["badge_fg"], weight="600", anchor="end"))
+        y += gh + 12
+        if name != groups[-1][0]:
+            parts.append(f'  <line x1="20" y1="{y-6:.1f}" x2="{w-20}" y2="{y-6:.1f}" stroke="{t["grid"]}" stroke-width="1" stroke-dasharray="3,3"/>')
+
+    return svg_wrap(w, h, "\n".join(parts), t)
+
+
+def make_lexell_regex_chart(theme_name: str) -> str:
+    t = THEMES[theme_name]
+    w, h = 840, 344
+    # Relative wall time Lexell vs Rust regex + Go speedup callouts (3.2 MB corpus)
+    rows = [
+        ("(?m)^ERROR .*timeout$", 0.19, 0.74, 38.6),
+        ("email", 0.12, 0.11, 98.8),
+        ("\\w+", 24.8, 21.0, 160.8),
+        ("(?i)sherlock", 0.68, 0.55, 93.9),
+        ("Sherlock Holmes", 0.12, 0.09, 0.54),
+        ("alternation (4 words)", 0.73, 0.53, 172.0),
+        ("ISO dates (captures)", 2.78, 1.61, 88.7),
+    ]
+    max_ratio = 1.9
+    left = 165
+    right = 560
+    bar_span = right - left
+    top = 84
+    bottom = 308
+
+    parts = [
+        text_el(22, 30, "Regex Engine — Lexell vs Rust regex & Go regexp (3.2 MB Corpus)", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Ratio = Lexell / Rust regex (fixed 3.8 GHz) — lower is better · Lexell is 4.5×–823× faster than Go regexp on every pattern", size=11.5, fill=t["sub"]),
+        draw_legend([("Lexell faster than Rust", t["lex"]), ("Rust regex faster (50.5k + 20.8k LOC vs Lexell 5.8k LOC)", t["peer1"]), ("Rust baseline (1.0×)", t["peer2"])], 22, 70, t),
+    ]
+
+    for tick in [0.0, 0.5, 1.0, 1.5]:
+        tx = left + (tick / max_ratio) * bar_span
+        is_base = tick == 1.0
+        stroke = t["peer2"] if is_base else t["grid"]
+        dash = ' stroke-dasharray="4,3"' if is_base else ""
+        sw = "1.5" if is_base else "1"
+        parts.append(f'  <line x1="{tx:.1f}" y1="{top-4}" x2="{tx:.1f}" y2="{bottom}" stroke="{stroke}" stroke-width="{sw}"{dash}/>')
+        lbl = "1.0× (Rust)" if is_base else f"{tick:.1f}×"
+        parts.append(text_el(tx, bottom + 15, lbl, size=10.5, fill=t["label"] if is_base else t["sub"], weight="600" if is_base else "400", anchor="middle"))
+
+    y = top + 6
+    for name, lv, rv, gv in rows:
+        ratio = lv / rv
+        go_mult = gv / lv
+        bw = max(6.0, (ratio / max_ratio) * bar_span)
+        col = t["lex"] if ratio <= 1.0 else t["peer1"]
+        parts.append(text_el(left - 10, y + 12, name, size=11, fill=t["label"], weight="600", anchor="end"))
+        parts.append(f'  <rect x="{left:.1f}" y="{y:.1f}" width="{bw:.1f}" height="16" rx="3" fill="{col}"/>')
+        parts.append(text_el(left + bw + 6, y + 12, f"{ratio:.2f}×", size=10.5, fill=t["val"] if ratio <= 1.0 else t["val_muted"], weight="700" if ratio <= 1.0 else "500"))
+        go_s = f"{go_mult:.0f}×" if go_mult >= 10 else f"{go_mult:.1f}×"
+        parts.append(text_el(w - 20, y + 12, f"{lv:g} vs {rv:g} ms Rust · {go_s} faster than Go", size=10, fill=t["badge_fg"] if ratio <= 1.0 else t["val_muted"], weight="600" if ratio <= 1.0 else "400", anchor="end"))
+        y += 31
+
+    return svg_wrap(w, h, "\n".join(parts), t)
+
+
+def make_lexell_json_chart(theme_name: str) -> str:
+    t = THEMES[theme_name]
+    w, h = 840, 396
+    parts = [
+        text_el(22, 30, "JSON Library & jq Port — Lexell vs jq 1.7.1 & Python json (80.2 MB)", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Wall time in milliseconds at fixed 3.8 GHz (identical SHA-256 outputs) — lower is better", size=11.5, fill=t["sub"]),
+        draw_legend([("Lexell", t["lex"]), ("jq 1.7.1 / Python 3.14 json", t["peer1"])], 22, 70, t),
+    ]
+
+    # Left panel: jq filters
+    px, py, pw, ph = 22, 84, 412, 292
+    parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+    parts.append(text_el(px + 14, py + 22, "Lexell jq vs jq 1.7.1 (ms, lower is better)", size=12, fill=t["title"], weight="600"))
+    jq_rows = [
+        ("jq .", 940, 3080, "3.3×"),
+        ("jq -c .", 820, 2710, "3.3×"),
+        ("jq length", 510, 1390, "2.7×"),
+        ("qty | add", 640, 1710, "2.7×"),
+        ("map(select)", 710, 1690, "2.4×"),
+        ("group_by", 1000, 2040, "2.0×"),
+    ]
+    bar_x = px + 96
+    bar_w = pw - 178
+    ry = py + 38
+    for label, lv, rv, mult in jq_rows:
+        parts.append(text_el(bar_x - 8, ry + 11, label, size=10.5, fill=t["label"], weight="600", anchor="end"))
+        parts.append(text_el(bar_x - 8, ry + 23, mult + " faster", size=9.5, fill=t["badge_fg"], weight="600", anchor="end"))
+        lw = max(4.0, (lv / 3200.0) * bar_w)
+        rw = max(4.0, (rv / 3200.0) * bar_w)
+        parts.append(f'  <rect x="{bar_x:.1f}" y="{ry:.1f}" width="{lw:.1f}" height="10.5" rx="2.5" fill="{t["lex"]}"/>')
+        parts.append(text_el(bar_x + lw + 5, ry + 9, f"{lv:,} ms", size=10, fill=t["val"], weight="700"))
+        parts.append(f'  <rect x="{bar_x:.1f}" y="{ry+14:.1f}" width="{rw:.1f}" height="10.5" rx="2.5" fill="{t["peer1"]}"/>')
+        parts.append(text_el(bar_x + rw + 5, ry + 23, f"{rv:,} ms", size=10, fill=t["val_muted"]))
+        ry += 41
+
+    # Right panel: Library vs Python json
+    px, py, pw, ph = 450, 84, 368, 292
+    parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+    parts.append(text_el(px + 14, py + 22, "JSON Library vs Python json (ms)", size=12, fill=t["title"], weight="600"))
+    py_rows = [
+        ("parse", 351, 1130, "3.2× faster", True),
+        ("compact write", 451, 783, "1.7× faster", True),
+        ("pretty write", 507, 861, "1.7× faster", True),
+        ("query (sum)", 139, 54, "2.6× slower", False),
+        ("visit (each)", 152, 54, "2.8× slower", False),
+    ]
+    bar_x = px + 102
+    bar_w = pw - 180
+    ry = py + 44
+    for label, lv, rv, note, win in py_rows:
+        parts.append(text_el(bar_x - 8, ry + 11, label, size=10.5, fill=t["label"], weight="600", anchor="end"))
+        parts.append(text_el(bar_x - 8, ry + 23, note, size=9.5, fill=t["badge_fg"] if win else t["val_muted"], weight="600" if win else "400", anchor="end"))
+        lw = max(4.0, (lv / 1200.0) * bar_w)
+        rw = max(4.0, (rv / 1200.0) * bar_w)
+        parts.append(f'  <rect x="{bar_x:.1f}" y="{ry:.1f}" width="{lw:.1f}" height="11" rx="2.5" fill="{t["lex"]}"/>')
+        parts.append(text_el(bar_x + lw + 5, ry + 9.5, f"{lv:,} ms", size=10, fill=t["val"], weight="700"))
+        parts.append(f'  <rect x="{bar_x:.1f}" y="{ry+15:.1f}" width="{rw:.1f}" height="11" rx="2.5" fill="{t["peer1"]}"/>')
+        parts.append(text_el(bar_x + rw + 5, ry + 24.5, f"{rv:,} ms", size=10, fill=t["val_muted"]))
+        ry += 48
+
+    return svg_wrap(w, h, "\n".join(parts), t)
+
+
+def make_lexell_decimal_chart(theme_name: str) -> str:
+    t = THEMES[theme_name]
+    w, h = 840, 378
+    parts = [
+        text_el(22, 30, "38-Digit Decimal — Lexell vs .NET System.Decimal & Java BigDecimal", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Nanoseconds per operation at fixed 3.8 GHz (CPU 2) — lower is better", size=11.5, fill=t["sub"]),
+        draw_legend([("Lexell Decimal", t["lex"]), (".NET 10 System.Decimal", t["peer3"]), ("Java 21 BigDecimal", t["peer2"])], 22, 70, t),
+    ]
+
+    # Left panel: 19-digit ops (3 languages)
+    px, py, pw, ph = 22, 84, 412, 274
+    parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+    parts.append(text_el(px + 14, py + 22, "19-Digit Operations (ns/op, lower is better)", size=12, fill=t["title"], weight="600"))
+    d19 = [
+        ("add (19d)", 10.1, 14.3, 18.2),
+        ("mul (6×6)", 11.2, 14.5, 13.4),
+        ("div (12/6)", 14.3, 84.1, 15.6),
+        ("parse (20d)", 42.3, 115.8, 149.6),
+        ("format (19d)", 55.5, 100.8, 59.3),
+        ("cmp (19d)", 2.8, 4.5, 2.0),
+    ]
+    bar_x = px + 94
+    bar_w = pw - 166
+    ry = py + 36
+    for label, lv, nv, jv in d19:
+        parts.append(text_el(bar_x - 8, ry + 18, label, size=10.5, fill=t["label"], weight="600", anchor="end"))
+        for idx, (val, col) in enumerate([(lv, t["lex"]), (nv, t["peer3"]), (jv, t["peer2"])]):
+            by = ry + idx * 10.5
+            bw = max(3.0, (val / 155.0) * bar_w)
+            parts.append(f'  <rect x="{bar_x:.1f}" y="{by:.1f}" width="{bw:.1f}" height="8.5" rx="2" fill="{col}"/>')
+            parts.append(text_el(bar_x + bw + 5, by + 7.5, f"{val:.1f} ns", size=9.2, fill=t["val"] if idx == 0 else t["val_muted"], weight="700" if idx == 0 else "400"))
+        ry += 39
+
+    # Right panel: 37/38-digit ops (Lexell vs Java BigDecimal)
+    px, py, pw, ph = 450, 84, 368, 274
+    parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+    parts.append(text_el(px + 14, py + 22, "37–38 Digit Operations vs Java BigDecimal", size=12, fill=t["title"], weight="600"))
+    d38 = [
+        ("add (37d)", 10.9, 19.8, "1.8× faster"),
+        ("mul (19d)", 17.4, 24.9, "1.4× faster"),
+        ("parse (38d)", 60.5, 274.6, "4.5× faster"),
+        ("format (38d)", 91.6, 319.3, "3.5× faster"),
+    ]
+    bar_x = px + 98
+    bar_w = pw - 178
+    ry = py + 48
+    for label, lv, jv, badge in d38:
+        parts.append(text_el(bar_x - 8, ry + 11, label, size=10.5, fill=t["label"], weight="600", anchor="end"))
+        parts.append(text_el(bar_x - 8, ry + 24, badge, size=9.5, fill=t["badge_fg"], weight="600", anchor="end"))
+        lw = max(4.0, (lv / 335.0) * bar_w)
+        jw = max(4.0, (jv / 335.0) * bar_w)
+        parts.append(f'  <rect x="{bar_x:.1f}" y="{ry:.1f}" width="{lw:.1f}" height="12" rx="3" fill="{t["lex"]}"/>')
+        parts.append(text_el(bar_x + lw + 6, ry + 10, f"{lv:.1f} ns", size=10.5, fill=t["val"], weight="700"))
+        parts.append(f'  <rect x="{bar_x:.1f}" y="{ry+16:.1f}" width="{jw:.1f}" height="12" rx="3" fill="{t["peer2"]}"/>')
+        parts.append(text_el(bar_x + jw + 6, ry + 26, f"{jv:.1f} ns", size=10.5, fill=t["val_muted"]))
+        ry += 55
+
+    return svg_wrap(w, h, "\n".join(parts), t)
+
+
+def make_lexell_commands_chart(theme_name: str) -> str:
+    t = THEMES[theme_name]
+    w, h = 840, 336
+    parts = [
+        text_el(22, 30, "Command-Line Tools — Lexell vs GNU grep / sort / tail, ripgrep & eza", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Wall time in milliseconds at fixed 3.8 GHz (best of 5, each row scaled to its reference tool) — lower is better", size=11.5, fill=t["sub"]),
+        draw_legend([("Lexell (native -O)", t["lex"]), ("System tool (GNU grep / sort / tail / eza 0.23.5)", t["peer1"])], 22, 70, t),
+    ]
+
+    # Left panel: 100 MB text tools (grep, sort, tail)
+    px, py, pw, ph = 22, 84, 412, 232
+    parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+    parts.append(text_el(px + 14, py + 22, "100 MB Text Tools vs GNU", size=12, fill=t["title"], weight="600"))
+    txt_rows = [
+        ("grep -c", 28.6, 74.5, "2.6× faster (rg 26.7)"),
+        ("grep -o -w", 93.0, 171.5, "1.8× faster"),
+        ("sort (100 MB)", 215.7, 240.3, "1.11× faster"),
+        ("tail -n 5", 9.6, 9.5, "level (1.01×)"),
+    ]
+    bar_x = px + 114
+    bar_w = pw - 196
+    ry = py + 40
+    for label, lv, rv, note in txt_rows:
+        scale = max(lv, rv)
+        parts.append(text_el(bar_x - 8, ry + 11, label, size=10.5, fill=t["label"], weight="600", anchor="end"))
+        parts.append(text_el(bar_x - 8, ry + 23, note, size=9.2, fill=t["badge_fg"], weight="600", anchor="end"))
+        lw = max(4.0, (lv / scale) * bar_w)
+        rw = max(4.0, (rv / scale) * bar_w)
+        parts.append(f'  <rect x="{bar_x:.1f}" y="{ry:.1f}" width="{lw:.1f}" height="11" rx="2.5" fill="{t["lex"]}"/>')
+        parts.append(text_el(bar_x + lw + 6, ry + 9.5, f"{lv:.1f} ms", size=10, fill=t["val"], weight="700"))
+        parts.append(f'  <rect x="{bar_x:.1f}" y="{ry+15:.1f}" width="{rw:.1f}" height="11" rx="2.5" fill="{t["peer1"]}"/>')
+        parts.append(text_el(bar_x + rw + 6, ry + 24.5, f"{rv:.1f} ms", size=10, fill=t["val_muted"]))
+        ry += 46
+
+    # Right panel: eza & Markdown (cmark)
+    px, py, pw, ph = 450, 84, 368, 232
+    parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+    parts.append(text_el(px + 14, py + 22, "Directory Listing (eza) & Markdown (cmark)", size=12, fill=t["title"], weight="600"))
+    misc_rows = [
+        ("eza -T /usr/share", 233.0, 1147.0, "4.9× faster"),
+        ("eza -l /usr/lib", 29.8, 54.4, "1.8× faster"),
+        ("cmark examples", 402.0, 455.0, "1.13× faster"),
+        ("cmark repo MD", 223.0, 224.0, "level (1.00×)"),
+    ]
+    bar_x = px + 114
+    bar_w = pw - 194
+    ry = py + 40
+    for label, lv, rv, note in misc_rows:
+        scale = max(lv, rv)
+        parts.append(text_el(bar_x - 8, ry + 11, label, size=10.5, fill=t["label"], weight="600", anchor="end"))
+        parts.append(text_el(bar_x - 8, ry + 23, note, size=9.2, fill=t["badge_fg"], weight="600", anchor="end"))
+        lw = max(4.0, (lv / scale) * bar_w)
+        rw = max(4.0, (rv / scale) * bar_w)
+        parts.append(f'  <rect x="{bar_x:.1f}" y="{ry:.1f}" width="{lw:.1f}" height="11" rx="2.5" fill="{t["lex"]}"/>')
+        lfmt = f"{lv:.0f} ms" if lv >= 100 else f"{lv:.1f} ms"
+        rfmt = f"{rv:.0f} ms" if rv >= 100 else f"{rv:.1f} ms"
+        parts.append(text_el(bar_x + lw + 6, ry + 9.5, lfmt, size=10, fill=t["val"], weight="700"))
+        parts.append(f'  <rect x="{bar_x:.1f}" y="{ry+15:.1f}" width="{rw:.1f}" height="11" rx="2.5" fill="{t["peer1"]}"/>')
+        parts.append(text_el(bar_x + rw + 6, ry + 24.5, rfmt, size=10, fill=t["val_muted"]))
+        ry += 46
+
+    return svg_wrap(w, h, "\n".join(parts), t)
+
+
 GENERATORS = {
     "lexell-http": make_http_chart,
     "lexell-compile": make_compile_chart,
+    "lexell-micro": make_lexell_micro_chart,
+    "lexell-simd": make_lexell_simd_chart,
+    "lexell-regex": make_lexell_regex_chart,
+    "lexell-json": make_lexell_json_chart,
+    "lexell-decimal": make_lexell_decimal_chart,
+    "lexell-commands": make_lexell_commands_chart,
     "lexdb-summary": make_lexdb_summary_chart,
     "lexdb-olap": make_lexdb_olap_chart,
     "lexdb-oltp": make_lexdb_oltp_chart,

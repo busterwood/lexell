@@ -56,6 +56,12 @@ The compiler's own self-build takes 864.1 ms at 3.8 GHz (no external reference; 
 
 ## Microbenchmarks
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexell-micro-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexell-micro-light.svg">
+  <img alt="Lexell vs Rust scalar microbenchmarks relative wall time at fixed 3.8 GHz" src="lexell/docs/charts/lexell-micro-light.svg">
+</picture>
+
 Rust is the reference: the ports in `bench/rust` are built with `opt-level = 3`, thin LTO and one codegen unit, the strongest mainstream native reference for the same work.
 Java is the managed-runtime reference: the ports in `bench/java/Bench.java` run on OpenJDK 21.0.13
 (default tiered C1/C2), one JVM per program, timed inside the JVM as the best of 5 runs after a
@@ -166,6 +172,12 @@ On the five scalar database-kernel benchmarks, Lexell leads both Rust and Java o
 
 ### Explicit SIMD microbenchmarks
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexell-simd-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexell-simd-light.svg">
+  <img alt="Lexell safe vector[T] AVX2 SIMD vs Rust std::arch and Java Vector API at fixed 3.8 GHz" src="lexell/docs/charts/lexell-simd-light.svg">
+</picture>
+
 When explicit vector code is allowed, all three languages use their explicit 256-bit AVX2 SIMD APIs
 on the exact same kernels at fixed 3.8 GHz (`bench/simd_bench.py --opt -n 5`):
 
@@ -215,6 +227,12 @@ and `sieve_vec` (0.87×), matches on `matmul_vec` (1.00×), and trails on `array
 
 ### Regex
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexell-regex-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexell-regex-light.svg">
+  <img alt="Lexell regex engine vs Rust regex and Go regexp at fixed 3.8 GHz" src="lexell/docs/charts/lexell-regex-light.svg">
+</picture>
+
 Go's `regexp` is the reference because Lexell's regex library is a port of it (`lib/regex.lxl`), with the same algorithms and semantics. Rust's `regex` crate is the other mature engine, and the one ripgrep uses.
 
 Lexell's regex is deliberately much smaller than Rust's. Lines of code, without
@@ -252,6 +270,12 @@ the library side: Lexell uses AVX2/SSE2 runtime string search (`strFind`, `strFi
 while Rust's `regex` crate adds multi-literal Teddy prefilters and specialized capture DFAs.
 
 ### JSON
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexell-json-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexell-json-light.svg">
+  <img alt="Lexell JSON library and jq port vs jq 1.7.1 and Python json at fixed 3.8 GHz" src="lexell/docs/charts/lexell-json-light.svg">
+</picture>
 
 Python's `json` module and jq 1.7.1 are the common tools for parsing and filtering JSON.
 
@@ -291,6 +315,12 @@ The perf mode checks no output.
 | spec examples, 643 times (10.0 MB) | 402 ms | 455 ms | 0.88 |
 
 ### Decimal
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexell-decimal-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexell-decimal-light.svg">
+  <img alt="Lexell 38-digit Decimal vs .NET System.Decimal and Java BigDecimal at fixed 3.8 GHz" src="lexell/docs/charts/lexell-decimal-light.svg">
+</picture>
 
 Java `BigDecimal` and .NET `System.Decimal` are the standard decimal types in those languages.
 
@@ -412,6 +442,12 @@ Even without UDP GSO/GRO or `recvmmsg`/`sendmmsg`, Lexell's pure-Lexell QUIC + H
 server beats Go's `quic-go/http3` on every case at ~58% of the RSS.
 
 ## Commands
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexell-commands-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexell-commands-light.svg">
+  <img alt="Lexell command-line tools vs GNU grep, sort, tail, ripgrep, eza, and cmark at fixed 3.8 GHz" src="lexell/docs/charts/lexell-commands-light.svg">
+</picture>
 
 GNU grep, sort and tail, ripgrep (`rg`), and eza are the common tools for the same jobs.
 
