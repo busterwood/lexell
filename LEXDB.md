@@ -1,6 +1,6 @@
 # LexDB
 
-LexDB is a fast, full-featured SQL database server written in [Lexell](README.md). It ships as a single native executable built for modern NVMe/SSD storage, and handles both **OLTP transactions** and **columnar analytics** in one engine — with no locks, no page latches, and no separate analytics cluster to maintain.
+LexDB is a fast, full-featured SQL database server written in [Lexell](README.md). It ships as a single native executable built for modern NVMe/SSD storage, and handles **OLTP transactions**, **columnar analytics**, and **SQL:2023 property graphs** in one engine — with no locks, no page latches, and no separate analytics or graph database to maintain.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexdb-summary-dark.svg">
