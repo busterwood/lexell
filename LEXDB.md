@@ -10,6 +10,19 @@ One server speaks **three native wire protocols and SQL dialects simultaneously*
 
 Existing drivers and tools — `psql`, `pgbench`, `libpq`, JDBC, ODBC, `sqlcmd`, `SqlClient`, `SQLcl`, and Lexell's own database clients — connect unchanged, see that database's own catalog views and error codes, and share one live database underneath.
 
+```mermaid
+flowchart LR
+    pgc["PostgreSQL Clients<br/>psql, libpq, JDBC, psycopg"] -->|"pgwire :5433"| evloop
+    tdsc["SQL Server Clients<br/>sqlcmd, EF Core, ODBC"] -->|"TDS :1433"| evloop
+    tnsc["Oracle Clients<br/>SQLcl, ODP.NET, oracledb"] -->|"TNS :1521"| evloop
+
+    subgraph proc["One LexDB Process (single-threaded, zero locks)"]
+        evloop["io_uring Event Loop<br/>cooperative sessions & group commit"] --> btree["CoW Columnar B+trees<br/>one shared catalog & tables"]
+    end
+
+    btree -->|"io_uring async I/O"| disk["NVMe / SSD<br/>data.lxdb + WAL"]
+```
+
 ---
 
 ## Why the design is different
@@ -24,36 +37,15 @@ LexDB follows the exact same **shared-nothing** architecture as the [Lexell lang
 
 ```mermaid
 flowchart LR
-    subgraph doors["Three Native Wire Protocols"]
-        pgc["PostgreSQL Clients<br/>psql, libpq, JDBC, psycopg<br/>pgwire :5433"]
-        tdsc["SQL Server Clients<br/>sqlcmd, EF Core, ODBC<br/>TDS :1433"]
-        tnsc["Oracle Clients<br/>SQLcl, ODP.NET, oracledb<br/>TNS :1521"]
-    end
-
-    subgraph primary["Primary Process (Core 0 — 1 io_uring thread, zero locks)"]
-        sessions["Cooperative Sessions<br/>& Group Commit"]
-        store["Copy-on-Write Columnar<br/>B+trees (data.lxdb + WAL)"]
-        parpool["par.map Pure Workers<br/>(4-core AVX2 analytics)"]
-        sessions --> store
-        sessions --> parpool
-        parpool --> store
-    end
+    rw["Read / Write Clients"] --> primary["Primary Process (Core 0)<br/>writes, queries & WAL"]
+    ro["Read-Only Clients<br/>target_session_attrs / ReadOnly"] -->|"routed to replicas"| replicas
+    primary -.->|"real-time WAL stream<br/>(0.17–0.20 ms p50 lag)"| replicas
 
     subgraph replicas["Shared-Nothing Read Replicas (Cores 1..3)"]
-        r1["Replica 1 Process<br/>own event loop & cache"]
-        r2["Replica 2 Process<br/>own event loop & cache"]
-        r3["Replica 3 Process<br/>own event loop & cache"]
+        r1["Replica 1<br/>own event loop & cache"]
+        r2["Replica 2<br/>own event loop & cache"]
+        r3["Replica 3<br/>own event loop & cache"]
     end
-
-    pgc -->|"reads & writes"| primary
-    tdsc -->|"reads & writes"| primary
-    tnsc -->|"reads & writes"| primary
-    pgc -.->|"read-only routing"| replicas
-    tdsc -.->|"ApplicationIntent=ReadOnly"| replicas
-    tnsc -.->|"read-only service"| replicas
-    store -->|"real-time WAL stream<br/>(0.17–0.20 ms p50 lag)"| r1
-    store -->|"real-time WAL stream"| r2
-    store -->|"real-time WAL stream"| r3
 ```
 
 ---
