@@ -22,7 +22,7 @@ Method: **fixed 3.8 GHz clock** (`/sys/devices/system/cpu/cpufreq/boost = 0`, `s
 | Compile time | Rust | Much faster: about 2.2 times for hello world, about 19 times for nine programs |
 | Microbenchmarks (normal) | Rust, Java, Go | Faster than Rust on thirteen of nineteen (including `interp` at `0.89×` and `hashagg` at `0.97×`), level on two (`loop`, `btree`), and within `1.05–1.12×` on the remaining four (`tokens` `1.05×`, `bitpack` `1.08×`, `closures` `1.09×`, `nbody` `1.12×`); faster than warmed-up Java on thirteen of twenty (including `pingpong` at `0.09×`, `interp` at `0.40×`, `closures` at `0.42×`, `nbody` at `0.73×`, `maps` at `0.98×`, and `hashagg` at `0.99×`); task switching about 1.8 times Go's speed; 2–31 MB on nineteen of twenty against the JVM's 51–2,324 MB |
 | Microbenchmarks (explicit SIMD) | Rust (`std::arch`), Java (Vector API) | Safe built-in `vector[T]` speeds up Lexell by up to 3.46× over scalar; ahead of Rust `unsafe` AVX2 on `sieve_vec` (`0.98×`), level on `dot_vec` (`1.00×`), within 3–4% on `bitpack_vec` and `array_vec` (`1.03–1.04×`), and `1.23×` on `matmul_vec`; ahead of Java Vector API on `bitpack_vec` (`0.55×`) and `sieve_vec` (`0.72×`) at 3–31 MB vs 144–277 MB RSS |
-| Regex | Go, Rust | Faster than Go on all (4.4×–789×); **10.9× faster than Rust on `\w+`** (`1.89` vs `20.55 ms`) and **3.7× faster on `(?m)^ERROR .*timeout$`** (`0.20` vs `0.74 ms`), within `0.01–0.03 ms` on `email` and `literal`, and slower on `(?i)sherlock`, `alternation`, and `dates` |
+| Regex | Go, Rust | Faster than Go on all (4.5×–789×); **10.7× faster than Rust on `\w+`** (`1.90` vs `20.42 ms`) and **3.9× faster on `(?m)^ERROR .*timeout$`** (`0.19` vs `0.74 ms`), within `0.01–0.03 ms` on `email` and `literal`, and within `1.21–1.40×` on `(?i)sherlock`, `dates`, and `alternation` |
 | JSON | Python, jq | 3.2 times faster than Python to parse and 1.7 times faster to write, slower to query; 2.0 to 3.3 times faster than jq 1.7.1 on every filter |
 | Markdown | cmark | Faster on the spec examples (`0.88×`), level on repository Markdown (`1.00×`), slightly slower on the spec text (`1.11×`) |
 | Decimal | Java, .NET | Faster than .NET on every operation (1.3 to 5.9 times); faster than Java on nine of ten (only slower on 19-digit cmp) |
@@ -253,7 +253,7 @@ comments, blank lines or generated Unicode tables:
 
 | implementation | lines of code |
 |---|---:|
-| Lexell (`regex.lxl`, `regex_syntax.lxl`, `regex_dfa.lxl`) | 5,986 |
+| Lexell (`regex.lxl`, `regex_syntax.lxl`, `regex_dfa.lxl`) | 6,032 |
 | Rust `regex` 1.12.3, `regex-syntax` 0.8.10, `regex-automata` 0.4.14 (inline unit tests included) | 50,536 |
 | `aho-corasick` and `memchr`, used by `regex` by default for literal search | 20,770 |
 
@@ -265,18 +265,18 @@ with the same target flags as the other Rust ports (`opt-level = 3`,
 
 | pattern | Lexell | Go regexp | Rust regex | Lexell / Go | Lexell / Rust |
 |---|---:|---:|---:|---:|---:|
-| literal `Sherlock Holmes` | 0.12 ms | 0.53 ms | 0.09 ms | 0.23 | 1.33 |
-| alternation `Sherlock\|Holmes\|Watson\|Irene` | 0.73 ms | 167.5 ms | 0.53 ms | 0.004 | 1.38 |
-| `\w+` | 1.89 ms | 152.3 ms | 20.55 ms | 0.012 | 0.09 |
-| `(?i)sherlock` | 0.69 ms | 90.0 ms | 0.55 ms | 0.008 | 1.25 |
+| literal `Sherlock Holmes` | 0.12 ms | 0.54 ms | 0.09 ms | 0.22 | 1.33 |
+| alternation `Sherlock\|Holmes\|Watson\|Irene` | 0.73 ms | 167.9 ms | 0.52 ms | 0.004 | 1.40 |
+| `\w+` | 1.90 ms | 149.3 ms | 20.42 ms | 0.013 | 0.09 |
+| `(?i)sherlock` | 0.68 ms | 89.1 ms | 0.56 ms | 0.008 | 1.21 |
 | email | 0.12 ms | 94.7 ms | 0.11 ms | 0.001 | 1.09 |
-| `(?m)^ERROR .*timeout$` | 0.20 ms | 38.1 ms | 0.74 ms | 0.005 | 0.27 |
-| dates `(?P<y>\d{4})-(?P<m>\d{2})-(?P<d>\d{2})` | 2.77 ms | 87.8 ms | 1.63 ms | 0.032 | 1.70 |
-| `(a*)*b` on 100 KB | below timer resolution | 4.11 ms | below timer resolution | | |
+| `(?m)^ERROR .*timeout$` | 0.19 ms | 38.1 ms | 0.74 ms | 0.005 | 0.26 |
+| dates `(?P<y>\d{4})-(?P<m>\d{2})-(?P<d>\d{2})` | 2.14 ms | 86.9 ms | 1.57 ms | 0.025 | 1.36 |
+| `(a*)*b` on 100 KB | below timer resolution | 4.07 ms | below timer resolution | | |
 
-Against Rust, Lexell is **10.9× faster on `\w+`** (`1.89` vs `20.55 ms`) and **3.7× faster on `errors`** (`0.20` vs `0.74 ms`), `email` (`0.12` vs `0.11 ms`) and `literal` (`0.12` vs `0.09 ms`) are within `0.01–0.03 ms`, and Rust's `regex` crate leads on the remaining three patterns; `(a*)*b` is below timer resolution for both.
+Against Rust, Lexell is **10.7× faster on `\w+`** (`1.90` vs `20.42 ms`) and **3.9× faster on `errors`** (`0.19` vs `0.74 ms`), `email` (`0.12` vs `0.11 ms`) and `literal` (`0.12` vs `0.09 ms`) are within `0.01–0.03 ms`, and Rust's `regex` crate leads by `1.21–1.40×` on the remaining three patterns; `(a*)*b` is below timer resolution for both.
 
-Against Rust, the `vector[byte].shuffle` ASCII class scanner closes the `\w+` gap (`24.8` ms down to `1.89 ms`), while the remaining gap on `alternation`, `(?i)sherlock` and `dates` is on the library side: Lexell uses AVX2/SSE2 runtime string search (`strFind`, `strFindPair`, `strFindByte`) plus `vector[byte]` nibble-LUT class scanning, while Rust's `regex` crate adds multi-literal Teddy prefilters and specialized capture DFAs.
+Against Rust, the `vector[byte].shuffle` ASCII class scanner closes the `\w+` gap (`24.8` ms down to `1.90 ms`) and anchored one-pass capture extraction over DFA spans cuts `dates` from `2.77` ms to `2.14` ms. The remaining small gap on `alternation`, `(?i)sherlock` and `dates` is on the library side: Lexell uses AVX2/SSE2 runtime string search (`strFind`, `strFindPair`, `strFindByte`) plus `vector[byte]` nibble-LUT class scanning and anchored one-pass captures, while Rust's `regex` crate adds multi-literal Teddy prefilters and avoids per-match capture-array allocation.
 
 ### JSON
 
