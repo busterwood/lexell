@@ -1,0 +1,1409 @@
+// fvec: triangular pairwise floating-point loop fission and 4-wide AVX2 vectorization.
+//
+// Targets nested triangular loops over an array of structs:
+//
+//   for i in 0..N {
+//       for j in i+1..N {
+//           // pre: reads fields of bs[i], bs[j] -> scalar double d2
+//           // mag: sqrt(d2), num / sqrt(d2), or num / (d2 * sqrt(d2))
+//           // post: reads/writes fields of bs[i], bs[j] disjoint from pre reads
+//       }
+//   }
+//
+// For small N (1 < N <= MAX_N, up to 120 pairs fitting in <2 KiB on the stack), fissions
+// the loop into three phases so the expensive sqrt/div executes 4-wide via AVX2 (vsqrtpd,
+// vmulpd, vdivpd) while preserving strict IEEE-754 bit-exact evaluation order:
+//   Phase 1: pointer-IV scan computing d2 into stack array d2a[] (hoisting bs[i] fields).
+//   Phase 2: 4-wide TY_VEC(TY_F64, 4) loop computing ma[k..k+4] from d2a[k..k+4].
+//   Phase 3: pointer-IV scan hoisting bs[i] read/write fields into registers, recomputing
+//            only the Pre locals live in Post, loading ma[], and updating bs[i]/bs[j].
+//
+// For N <= 1 or N > MAX_N, falls through to the original loop unchanged.
+// LXL_FVEC=0 disables the pass; LXL_FVEC=v prints the count of transformed loops.
+
+import "./ir"
+import "os"
+
+const MAX_N = 16
+const ARR_LEN = 124       // (16 * 15 / 2) = 120, rounded up to multiple of 4 + 4 margin
+
+const FV_NONE = 0
+const FV_SQRT = 1         // mag = sqrt(d2)
+const FV_INV_SQRT = 2     // mag = num / sqrt(d2)
+const FV_INV_D3 = 3       // mag = num / (d2 * sqrt(d2))
+
+type FVec = record {
+    u: ir.Ir
+    n: int
+    // Per-function summary
+    written: []bool       // local assigned or postinc'd anywhere in function
+    taken: []bool         // local has address taken anywhere in function
+    copyOf: []int         // single-assignment local copy: copyOf[l] = src (-1 if none)
+    dataSlice: []int      // local initialized from s->data or s.data: encoded slice local id (-1 if none)
+}
+
+pub fn optimize(p: ir.Ir): ir.Ir {
+    let mode = os.envOr("LXL_FVEC", "")
+    if mode == "0" { return p }
+    var fv = FVec{u: p, n: 0, written: [], taken: [], copyOf: [], dataSlice: []}
+    for f in fv.u.nRtFuncs..len(fv.u.funcs) {
+        if fv.u.funcs[f].body < 0 { continue }
+        fv.runFunc(f)
+    }
+    if mode == "v" {
+        writeFd(2, "fvec: " + intToStr(fv.n) + "\n")
+    }
+    return fv.u
+}
+
+// ---------------------------------------------------------------- IR builders
+
+fn (fv: mut &FVec) add(n: ir.Node): int {
+    append(mut &fv.u.nodes, n)
+    return len(fv.u.nodes) - 1
+}
+
+fn (fv: mut &FVec) newLocal(name: &str, ty: int): int {
+    append(mut &fv.u.locals, ir.Local{name: name.clone(), ty: ty})
+    return len(fv.u.locals) - 1
+}
+
+fn (fv: mut &FVec) loc(l: int): int {
+    return fv.add(ir.Node{k: ir.E_LOCAL, ty: fv.u.locals[l].ty, line: 0, a: l, b: 0, c: 0, d: 0, v: 0})
+}
+
+fn (fv: mut &FVec) intC(v: int): int {
+    return fv.add(ir.Node{k: ir.E_INT, ty: ir.TY_I64, line: 0, a: 0, b: 0, c: 0, d: 0, v: v})
+}
+
+fn (fv: mut &FVec) fltC(x: float): int {
+    let idx = fv.u.addFlt(x)
+    return fv.add(ir.Node{k: ir.E_FLT, ty: ir.TY_F64, line: 0, a: 0, b: 0, c: 0, d: 0, v: idx})
+}
+
+fn (fv: mut &FVec) cast(e: int, ty: int): int {
+    return fv.add(ir.Node{k: ir.E_CAST, ty: ty, line: 0, a: e, b: 0, c: 0, d: 0, v: 0})
+}
+
+fn (fv: mut &FVec) decay(e: int, ptrTy: int): int {
+    return fv.add(ir.Node{k: ir.E_DECAY, ty: ptrTy, line: 0, a: e, b: 0, c: 0, d: 0, v: 0})
+}
+
+fn (fv: mut &FVec) deref(p: int): int {
+    let elemTy = fv.u.tys[fv.u.nty(p)].base
+    return fv.add(ir.Node{k: ir.E_DEREF, ty: elemTy, line: 0, a: p, b: 0, c: 0, d: 0, v: 0})
+}
+
+fn (fv: mut &FVec) member(s: int, off: int, ty: int): int {
+    return fv.add(ir.Node{k: ir.E_MEMBER, ty: ty, line: 0, a: s, b: 0, c: 0, d: 0, v: off})
+}
+
+fn (fv: mut &FVec) padd(p: int, idx: int, sz: int): int {
+    return fv.add(ir.Node{k: ir.E_PADD, ty: fv.u.nty(p), line: 0, a: p, b: idx, c: 0, d: 0, v: sz})
+}
+
+fn (fv: mut &FVec) bin(op: int, a: int, b: int, ty: int, cty: int): int {
+    return fv.add(ir.Node{k: ir.E_BIN, ty: ty, line: 0, a: a, b: b, c: cty, d: 0, v: op})
+}
+
+fn (fv: mut &FVec) assign(lhs: int, rhs: int): int {
+    return fv.add(ir.Node{k: ir.E_ASSIGN, ty: fv.u.nty(lhs), line: 0, a: lhs, b: rhs, c: 0, d: 0, v: 0})
+}
+
+fn (fv: mut &FVec) postinc(lhs: int, step: int): int {
+    return fv.add(ir.Node{k: ir.E_POSTINC, ty: fv.u.nty(lhs), line: 0, a: lhs, b: 0, c: 0, d: 0, v: step})
+}
+
+fn (fv: mut &FVec) vecop(op: int, ty: int, a: int, b: int, c: int): int {
+    return fv.add(ir.Node{k: ir.E_VECOP, ty: ty, line: 0, a: a, b: b, c: c, d: 0, v: op})
+}
+
+fn (fv: mut &FVec) sDecl(l: int, init: int): int {
+    return fv.add(ir.Node{k: ir.S_DECL, ty: 0, line: 0, a: l, b: init, c: -1, d: 0, v: 0})
+}
+
+fn (fv: mut &FVec) sExpr(e: int): int {
+    return fv.add(ir.Node{k: ir.S_EXPR, ty: 0, line: 0, a: e, b: 0, c: 0, d: 0, v: 0})
+}
+
+fn (fv: mut &FVec) sBlock(stmts: &[]int): int {
+    let lst = fv.u.list(stmts)
+    return fv.add(ir.Node{k: ir.S_BLOCK, ty: 0, line: 0, a: lst, b: 0, c: 0, d: 0, v: 0})
+}
+
+fn (fv: mut &FVec) sFor(init: int, cond: int, step: int, body: int): int {
+    return fv.add(ir.Node{k: ir.S_FOR, ty: 0, line: 0, a: init, b: cond, c: step, d: body, v: 0})
+}
+
+// ---------------------------------------------------------------- function pre-scan
+
+fn (fv: mut &FVec) runFunc(f: int) {
+    let nl = len(fv.u.locals)
+    fv.written = []
+    fv.taken = []
+    fv.copyOf = []
+    fv.dataSlice = []
+    for i in 0..nl {
+        append(mut &fv.written, false)
+        append(mut &fv.taken, false)
+        append(mut &fv.copyOf, -1)
+        append(mut &fv.dataSlice, -1)
+    }
+    fv.scanMod(fv.u.funcs[f].body)
+    fv.scanCopies(fv.u.funcs[f].body)
+    fv.walkStmt(fv.u.funcs[f].body)
+}
+
+fn (fv: mut &FVec) scanMod(x: int) {
+    if x < 0 { return }
+    let n = fv.u.nodes[x]
+    let k = n.k
+    if (k == ir.E_ASSIGN || k == ir.E_POSTINC) && fv.u.nk(n.a) == ir.E_LOCAL {
+        let l = fv.u.nodes[n.a].a
+        if l < len(fv.written) { fv.written[l] = true }
+    }
+    if (k == ir.E_ADDR || k == ir.E_DECAY) && fv.u.nk(n.a) == ir.E_LOCAL {
+        let l = fv.u.nodes[n.a].a
+        if l < len(fv.taken) { fv.taken[l] = true }
+    }
+    let kd = ir.KIDS[k]
+    if kd == ir.K_A { fv.scanMod(n.a) }
+    else if kd == ir.K_AB { fv.scanMod(n.a); fv.scanMod(n.b) }
+    else if kd == ir.K_ABC { fv.scanMod(n.a); fv.scanMod(n.b); fv.scanMod(n.c) }
+    else if kd == ir.K_CALL {
+        fv.scanMod(n.a)
+        for j in 0..fv.u.listLen(n.b) { fv.scanMod(fv.u.listAt(n.b, j)) }
+    } else if kd == ir.K_CLIT {
+        for j in 0..fv.u.listLen(n.b) { fv.scanMod(fv.u.listAt(n.b, j)) }
+    } else if kd == ir.K_BLOCK {
+        for j in 0..fv.u.listLen(n.a) { fv.scanMod(fv.u.listAt(n.a, j)) }
+    } else if kd == ir.K_DECL {
+        fv.scanMod(n.b)
+        if n.c >= 0 { for j in 0..fv.u.listLen(n.c) { fv.scanMod(fv.u.listAt(n.c, j)) } }
+    } else if kd == ir.K_FOR {
+        fv.scanMod(n.a); fv.scanMod(n.b); fv.scanMod(n.c); fv.scanMod(n.d)
+    }
+}
+
+fn (fv: mut &FVec) scanCopies(x: int) {
+    if x < 0 { return }
+    let n = fv.u.nodes[x]
+    let k = n.k
+    if k == ir.S_DECL && n.b >= 0 && fv.u.nk(n.b) == ir.E_LOCAL {
+        let l = n.a
+        let src = fv.u.nodes[n.b].a
+        if l < len(fv.written) && src < len(fv.written) && !fv.written[l] && !fv.taken[l] && !fv.written[src] && !fv.taken[src] {
+            fv.copyOf[l] = src
+        }
+    } else if k == ir.S_DECL && n.b >= 0 && fv.u.nk(n.b) == ir.E_MEMBER && fv.u.nodes[n.b].v == 0 {
+        let l = n.a
+        let ma = fv.u.nodes[n.b].a
+        if l < len(fv.written) && !fv.written[l] {
+            if fv.u.nk(ma) == ir.E_LOCAL {
+                let s = fv.u.nodes[ma].a
+                if s < len(fv.written) && !fv.written[s] { fv.dataSlice[l] = s * 2 }
+            } else if fv.u.nk(ma) == ir.E_DEREF && fv.u.nk(fv.u.nodes[ma].a) == ir.E_LOCAL {
+                let s = fv.u.nodes[fv.u.nodes[ma].a].a
+                if s < len(fv.written) && !fv.written[s] { fv.dataSlice[l] = s * 2 + 1 }
+            }
+        }
+    }
+    let kd = ir.KIDS[k]
+    if kd == ir.K_A { fv.scanCopies(n.a) }
+    else if kd == ir.K_AB { fv.scanCopies(n.a); fv.scanCopies(n.b) }
+    else if kd == ir.K_ABC { fv.scanCopies(n.a); fv.scanCopies(n.b); fv.scanCopies(n.c) }
+    else if kd == ir.K_BLOCK {
+        for j in 0..fv.u.listLen(n.a) { fv.scanCopies(fv.u.listAt(n.a, j)) }
+    } else if kd == ir.K_FOR {
+        fv.scanCopies(n.a); fv.scanCopies(n.d)
+    }
+}
+
+fn (fv: &FVec) canonLoc(l: int): int {
+    var cur = l
+    var hops = 0
+    while cur >= 0 && cur < len(fv.copyOf) && fv.copyOf[cur] >= 0 && hops < 16 {
+        cur = fv.copyOf[cur]
+        hops += 1
+    }
+    return cur
+}
+
+fn (fv: &FVec) sameSliceData(hd1: int, hd2: int): bool {
+    if hd1 == hd2 { return true }
+    if hd1 >= 0 && hd1 < len(fv.dataSlice) && hd2 >= 0 && hd2 < len(fv.dataSlice) {
+        return fv.dataSlice[hd1] >= 0 && fv.dataSlice[hd1] == fv.dataSlice[hd2]
+    }
+    return false
+}
+
+fn (fv: mut &FVec) walkStmt(s: int) {
+    if s < 0 { return }
+    let n = fv.u.nodes[s]
+    let k = n.k
+    if k == ir.S_BLOCK {
+        let lst = n.a
+        let cnt = fv.u.listLen(lst)
+        var j = 0
+        while j < cnt {
+            let child = fv.u.listAt(lst, j)
+            if fv.u.nk(child) == ir.S_FOR {
+                // Look ahead past up to 4 pure S_DECLs (e.g. end41 = n; hd = bs->data) for a fusible post-loop
+                var nextLoop = -1
+                var nextIdx = -1
+                var skipped: []int = []
+                var k2 = j + 1
+                while k2 < cnt && k2 <= j + 5 {
+                    let st2 = fv.u.listAt(lst, k2)
+                    let sk2 = fv.u.nk(st2)
+                    if sk2 == ir.S_FOR {
+                        nextLoop = st2
+                        nextIdx = k2
+                        break
+                    } else if sk2 == ir.S_DECL && fv.u.nodes[st2].c < 0 {
+                        append(mut &skipped, st2)
+                        k2 += 1
+                    } else {
+                        break
+                    }
+                }
+                var fused = false
+                let rep = fv.tryTransform(child, nextLoop, &skipped, mut &fused)
+                if rep >= 0 {
+                    fv.u.items[lst + 1 + j] = rep
+                    fv.n += 1
+                    if fused && nextIdx > j {
+                        let empty = fv.add(ir.Node{k: ir.S_EMPTY, ty: 0, line: 0, a: 0, b: 0, c: 0, d: 0, v: 0})
+                        for z in (j + 1)..(nextIdx + 1) {
+                            fv.u.items[lst + 1 + z] = empty
+                        }
+                        j = nextIdx + 1
+                        continue
+                    }
+                    j += 1
+                    continue
+                }
+            }
+            fv.walkStmt(child)
+            j += 1
+        }
+    } else if k == ir.S_IF {
+        fv.walkStmt(n.b)
+        fv.walkStmt(n.c)
+    } else if k == ir.S_WHILE {
+        fv.walkStmt(n.b)
+    } else if k == ir.S_FOR {
+        fv.walkStmt(n.d)
+    } else if k == ir.S_SWITCH {
+        fv.walkStmt(n.b)
+    }
+}
+
+// ---------------------------------------------------------------- loop matcher
+
+fn (fv: &FVec) isStepPlusOne(e: int, iv: int): bool {
+    if e < 0 { return false }
+    let n = fv.u.nodes[e]
+    if n.k == ir.E_POSTINC && n.v == 1 && fv.u.nk(n.a) == ir.E_LOCAL && fv.u.nodes[n.a].a == iv { return true }
+    if n.k == ir.E_ASSIGN && fv.u.nk(n.a) == ir.E_LOCAL && fv.u.nodes[n.a].a == iv {
+        let r = fv.u.nodes[n.b]
+        if r.k == ir.E_BIN && r.v == ir.OP_ADD && fv.u.nk(r.a) == ir.E_LOCAL && fv.u.nodes[r.a].a == iv &&
+           fv.u.nk(r.b) == ir.E_INT && fv.u.nodes[r.b].v == 1 { return true }
+    }
+    return false
+}
+
+fn (fv: &FVec) isIvPlusOne(e: int, iv: int): bool {
+    if e < 0 { return false }
+    let n = fv.u.nodes[e]
+    if n.k == ir.E_BIN && n.v == ir.OP_ADD {
+        if fv.u.nk(n.a) == ir.E_LOCAL && fv.u.nodes[n.a].a == iv && fv.u.nk(n.b) == ir.E_INT && fv.u.nodes[n.b].v == 1 { return true }
+        if fv.u.nk(n.b) == ir.E_LOCAL && fv.u.nodes[n.b].a == iv && fv.u.nk(n.a) == ir.E_INT && fv.u.nodes[n.a].v == 1 { return true }
+    }
+    if n.k == ir.E_CALL && fv.u.listLen(n.b) == 2 {
+        let c = n.a
+        if fv.u.nk(c) == ir.E_DECAY && fv.u.nk(fv.u.nodes[c].a) == ir.E_FUNC {
+            let fnId = fv.u.nodes[fv.u.nodes[c].a].a
+            if fv.u.funcs[fnId].name == "rt_wadd_int" {
+                let a0 = fv.u.listAt(n.b, 0)
+                let a1 = fv.u.listAt(n.b, 1)
+                if fv.u.nk(a0) == ir.E_LOCAL && fv.u.nodes[a0].a == iv && fv.u.nk(a1) == ir.E_INT && fv.u.nodes[a1].v == 1 { return true }
+                if fv.u.nk(a1) == ir.E_LOCAL && fv.u.nodes[a1].a == iv && fv.u.nk(a0) == ir.E_INT && fv.u.nodes[a0].v == 1 { return true }
+            }
+        }
+    }
+    return false
+}
+
+fn (fv: &FVec) isSqrtCall(e: int): int {
+    if e < 0 { return -1 }
+    let n = fv.u.nodes[e]
+    if n.k != ir.E_CALL || fv.u.listLen(n.b) != 1 || fv.u.tk(n.ty) != ir.TY_F64 { return -1 }
+    let c = n.a
+    if fv.u.nk(c) != ir.E_DECAY || fv.u.nk(fv.u.nodes[c].a) != ir.E_FUNC { return -1 }
+    let f = fv.u.nodes[fv.u.nodes[c].a].a
+    if fv.u.funcs[f].body >= 0 || fv.u.funcs[f].asmName != "sqrt" { return -1 }
+    let arg = fv.u.listAt(n.b, 0)
+    return if fv.u.tk(fv.u.nty(arg)) == ir.TY_F64 { arg } else { -1 }
+}
+
+fn (fv: &FVec) sameBound(a: int, b: int): bool {
+    if fv.u.nk(a) == ir.E_INT && fv.u.nk(b) == ir.E_INT {
+        return fv.u.nodes[a].v == fv.u.nodes[b].v
+    }
+    if fv.u.nk(a) == ir.E_LOCAL && fv.u.nk(b) == ir.E_LOCAL {
+        return fv.canonLoc(fv.u.nodes[a].a) == fv.canonLoc(fv.u.nodes[b].a)
+    }
+    return false
+}
+
+type BodyInfo = record {
+    ok: bool
+    hd: int                         // base pointer local (void* or T*)
+    elemTy: int                     // struct type id
+    ptrTy: int                      // T* type id
+    elemSz: int                     // sizeof(T)
+    idxRole: FastMap[int, int]      // local -> 1 (i) or 2 (j)
+    ptrRole: FastMap[int, int]      // local -> 1 (ptrI) or 2 (ptrJ)
+    innerDecl: FastMap[int, bool]   // locals declared inside inner loop
+    defStmt: FastMap[int, int]      // innerDecl local -> statement index
+    fCopyOf: FastMap[int, int]      // single-def TY_F64 copy local -> src local
+    sqrtStmt: int                   // statement index containing sqrt call
+    sqrtLocal: int                  // local assigned sqrt(d2)
+    sqrtArgLocal: int               // canonical local passed to sqrt
+    fieldWriteStmt: []bool          // per stmt: writes any I/J field
+    preReadOffs: FastMap[int, bool]
+    preReadIOffs: FastMap[int, bool]
+    postReadOffs: FastMap[int, bool]
+    postReadIOffs: FastMap[int, bool]
+    postWriteOffs: FastMap[int, bool]
+    postWriteIOffs: FastMap[int, bool]
+    outerWritten: FastMap[int, bool]
+}
+
+fn (bi: &BodyInfo) fCanon(l: int): int {
+    var cur = l
+    var hops = 0
+    while hops < 16 {
+        let nxt = bi.fCopyOf.getOr(&cur, -1)
+        if nxt < 0 { break }
+        cur = nxt
+        hops += 1
+    }
+    return cur
+}
+
+// Returns 1 if p is an I-ptr expression, 2 if a J-ptr expression, 0 otherwise.
+// Also validates and records hd/elemTy/ptrRole when mutating during scan.
+fn (fv: &FVec) classifyPtr(e: int, bi: mut &BodyInfo, rec: bool): int {
+    if e < 0 { return 0 }
+    let n = fv.u.nodes[e]
+    if n.k == ir.E_LOCAL {
+        return bi.ptrRole.getOr(&n.a, 0)
+    }
+    if n.k == ir.E_ASSIGN && fv.u.nk(n.a) == ir.E_LOCAL {
+        let pLoc = fv.u.nodes[n.a].a
+        if !bi.innerDecl.getOr(&pLoc, false) { return 0 }
+        let role = fv.classifyPadd(n.b, bi, rec)
+        if role == 0 { return 0 }
+        if rec {
+            let prev = bi.ptrRole.getOr(&pLoc, 0)
+            if prev != 0 && prev != role { return 0 }
+            bi.ptrRole.put(pLoc, role)
+        }
+        return role
+    }
+    return fv.classifyPadd(e, bi, rec)
+}
+
+fn (fv: &FVec) classifyPadd(e: int, bi: mut &BodyInfo, rec: bool): int {
+    let n = fv.u.nodes[e]
+    if n.k != ir.E_PADD || fv.u.tk(n.ty) != ir.TY_PTR { return 0 }
+    let ety = fv.u.tys[n.ty].base
+    if fv.u.tk(ety) != ir.TY_STRUCT { return 0 }
+    let esz = fv.u.sizeOf(ety)
+    if esz <= 0 || n.v != esz { return 0 }
+    // Base pointer: E_LOCAL(hd) or E_CAST(E_LOCAL(hd), T*)
+    var base = n.a
+    if fv.u.nk(base) == ir.E_CAST { base = fv.u.nodes[base].a }
+    if fv.u.nk(base) != ir.E_LOCAL { return 0 }
+    let hdL = fv.u.nodes[base].a
+    if bi.innerDecl.getOr(&hdL, false) || bi.outerWritten.getOr(&hdL, false) { return 0 }
+    if fv.u.nk(n.b) != ir.E_LOCAL { return 0 }
+    let idxL = fv.u.nodes[n.b].a
+    let role = bi.idxRole.getOr(&idxL, 0)
+    if role == 0 { return 0 }
+    if rec {
+        if bi.hd < 0 {
+            bi.hd = hdL
+            bi.elemTy = ety
+            bi.ptrTy = n.ty
+            bi.elemSz = esz
+        } else if bi.hd != hdL || bi.elemTy != ety || bi.elemSz != esz {
+            return 0
+        }
+    } else {
+        if bi.hd != hdL || bi.elemTy != ety || bi.elemSz != esz { return 0 }
+    }
+    return role
+}
+
+fn (fv: &FVec) validateExpr(e: int, bi: mut &BodyInfo, stmtIdx: int, isAssignLhs: bool): bool {
+    if e < 0 { return true }
+    let n = fv.u.nodes[e]
+    let k = n.k
+    if k == ir.E_INT || k == ir.E_FLT { return true }
+    if k == ir.E_LOCAL {
+        if isAssignLhs {
+            // Only inner-declared locals may be assigned
+            return bi.innerDecl.getOr(&n.a, false)
+        }
+        // Index locals and ptr locals must not escape outside E_PADD / E_DEREF
+        if bi.idxRole.getOr(&n.a, 0) != 0 { return false }
+        if bi.ptrRole.getOr(&n.a, 0) != 0 { return false }
+        return true
+    }
+    if k == ir.E_MEMBER {
+        if fv.u.nk(n.a) != ir.E_DEREF || fv.u.tk(n.ty) != ir.TY_F64 { return false }
+        let p = fv.u.nodes[n.a].a
+        let role = fv.classifyPtr(p, bi, true)
+        if role == 0 { return false }
+        return true
+    }
+    if k == ir.E_ASSIGN {
+        if fv.u.nk(n.a) == ir.E_MEMBER {
+            if !fv.validateExpr(n.a, bi, stmtIdx, true) { return false }
+            bi.fieldWriteStmt[stmtIdx] = true
+            return fv.validateExpr(n.b, bi, stmtIdx, false)
+        }
+        if fv.u.nk(n.a) == ir.E_LOCAL {
+            let l = fv.u.nodes[n.a].a
+            if !bi.innerDecl.getOr(&l, false) { return false }
+            if bi.idxRole.getOr(&l, 0) != 0 { return false }
+            if bi.ptrRole.getOr(&l, 0) != 0 { return false }
+            return fv.validateExpr(n.b, bi, stmtIdx, false)
+        }
+        return false
+    }
+    if k == ir.E_BIN {
+        if fv.u.tk(n.ty) != ir.TY_F64 { return false }
+        return fv.validateExpr(n.a, bi, stmtIdx, false) && fv.validateExpr(n.b, bi, stmtIdx, false)
+    }
+    if k == ir.E_NEG {
+        if fv.u.tk(n.ty) != ir.TY_F64 { return false }
+        return fv.validateExpr(n.a, bi, stmtIdx, false)
+    }
+    if k == ir.E_CALL {
+        let arg = fv.isSqrtCall(e)
+        if arg < 0 { return false }
+        if bi.sqrtStmt >= 0 { return false }   // only one sqrt call supported
+        if fv.u.nk(arg) != ir.E_LOCAL { return false }
+        bi.sqrtStmt = stmtIdx
+        bi.sqrtArgLocal = bi.fCanon(fv.u.nodes[arg].a)
+        return true
+    }
+    return false
+}
+
+fn (fv: &FVec) collectFieldAccess(e: int, bi: mut &BodyInfo, isPre: bool, isWrite: bool) {
+    if e < 0 { return }
+    let n = fv.u.nodes[e]
+    let k = n.k
+    if k == ir.E_MEMBER && fv.u.nk(n.a) == ir.E_DEREF {
+        let p = fv.u.nodes[n.a].a
+        let role = fv.classifyPtr(p, bi, false)
+        let off = n.v
+        if isWrite {
+            bi.postWriteOffs.put(off, true)
+            if role == 1 { bi.postWriteIOffs.put(off, true) }
+        } else if isPre {
+            bi.preReadOffs.put(off, true)
+            if role == 1 { bi.preReadIOffs.put(off, true) }
+        } else {
+            bi.postReadOffs.put(off, true)
+            if role == 1 { bi.postReadIOffs.put(off, true) }
+        }
+        return
+    }
+    if k == ir.E_ASSIGN {
+        if fv.u.nk(n.a) == ir.E_MEMBER {
+            fv.collectFieldAccess(n.a, bi, isPre, true)
+        }
+        fv.collectFieldAccess(n.b, bi, isPre, false)
+        return
+    }
+    let kd = ir.KIDS[k]
+    if kd == ir.K_A { fv.collectFieldAccess(n.a, bi, isPre, false) }
+    else if kd == ir.K_AB {
+        fv.collectFieldAccess(n.a, bi, isPre, false)
+        fv.collectFieldAccess(n.b, bi, isPre, false)
+    } else if kd == ir.K_ABC {
+        fv.collectFieldAccess(n.a, bi, isPre, false)
+        fv.collectFieldAccess(n.b, bi, isPre, false)
+        fv.collectFieldAccess(n.c, bi, isPre, false)
+    } else if kd == ir.K_CALL {
+        for j in 0..fv.u.listLen(n.b) { fv.collectFieldAccess(fv.u.listAt(n.b, j), bi, isPre, false) }
+    } else if kd == ir.K_DECL {
+        fv.collectFieldAccess(n.b, bi, isPre, false)
+    }
+}
+
+fn (fv: &FVec) collectInnerRefs(e: int, bi: &BodyInfo, out: mut &FastMap[int, bool]) {
+    if e < 0 { return }
+    let n = fv.u.nodes[e]
+    let k = n.k
+    if k == ir.E_LOCAL {
+        if bi.innerDecl.getOr(&n.a, false) && bi.idxRole.getOr(&n.a, 0) == 0 && bi.ptrRole.getOr(&n.a, 0) == 0 {
+            out.put(n.a, true)
+        }
+        return
+    }
+    if k == ir.E_MEMBER && fv.u.nk(n.a) == ir.E_DEREF {
+        // Don't descend into pointer expression (cs_203 = hd + ix6)
+        return
+    }
+    let kd = ir.KIDS[k]
+    if kd == ir.K_A { fv.collectInnerRefs(n.a, bi, out) }
+    else if kd == ir.K_AB {
+        fv.collectInnerRefs(n.a, bi, out)
+        fv.collectInnerRefs(n.b, bi, out)
+    } else if kd == ir.K_ABC {
+        fv.collectInnerRefs(n.a, bi, out)
+        fv.collectInnerRefs(n.b, bi, out)
+        fv.collectInnerRefs(n.c, bi, out)
+    } else if kd == ir.K_CALL {
+        for j in 0..fv.u.listLen(n.b) { fv.collectInnerRefs(fv.u.listAt(n.b, j), bi, out) }
+    } else if kd == ir.K_DECL {
+        fv.collectInnerRefs(n.b, bi, out)
+    }
+}
+
+fn (fv: &FVec) isLoopInvariantNum(e: int, bi: &BodyInfo): int {
+    if e < 0 { return -1 }
+    let n = fv.u.nodes[e]
+    if n.k == ir.E_FLT { return e }
+    if n.k == ir.E_LOCAL {
+        let root = bi.fCanon(n.a)
+        if !bi.innerDecl.getOr(&root, false) && !bi.outerWritten.getOr(&root, false) && fv.u.tk(fv.u.locals[root].ty) == ir.TY_F64 {
+            return root
+        }
+    }
+    return -1
+}
+
+fn (fv: &FVec) classifyPaddRO(e: int, bi: &BodyInfo): int {
+    let n = fv.u.nodes[e]
+    if n.k != ir.E_PADD || fv.u.tk(n.ty) != ir.TY_PTR { return 0 }
+    let ety = fv.u.tys[n.ty].base
+    if ety != bi.elemTy || n.v != bi.elemSz { return 0 }
+    var base = n.a
+    if fv.u.nk(base) == ir.E_CAST { base = fv.u.nodes[base].a }
+    if fv.u.nk(base) != ir.E_LOCAL || fv.u.nodes[base].a != bi.hd { return 0 }
+    if fv.u.nk(n.b) != ir.E_LOCAL { return 0 }
+    let idxL = fv.u.nodes[n.b].a
+    return bi.idxRole.getOr(&idxL, 0)
+}
+
+fn (fv: &FVec) classifyPtrRO(e: int, bi: &BodyInfo): int {
+    if e < 0 { return 0 }
+    let n = fv.u.nodes[e]
+    if n.k == ir.E_LOCAL { return bi.ptrRole.getOr(&n.a, 0) }
+    if n.k == ir.E_ASSIGN && fv.u.nk(n.a) == ir.E_LOCAL {
+        let pLoc = fv.u.nodes[n.a].a
+        let r = bi.ptrRole.getOr(&pLoc, 0)
+        if r != 0 { return r }
+        return fv.classifyPaddRO(n.b, bi)
+    }
+    return fv.classifyPaddRO(e, bi)
+}
+
+fn (fv: &FVec) collectIOffs(e: int, bi: &BodyInfo, out: mut &FastMap[int, bool]) {
+    if e < 0 { return }
+    let n = fv.u.nodes[e]
+    let k = n.k
+    if k == ir.E_MEMBER && fv.u.nk(n.a) == ir.E_DEREF {
+        if fv.classifyPtrRO(fv.u.nodes[n.a].a, bi) == 1 { out.put(n.v, true) }
+        return
+    }
+    let kd = ir.KIDS[k]
+    if kd == ir.K_A { fv.collectIOffs(n.a, bi, out) }
+    else if kd == ir.K_AB { fv.collectIOffs(n.a, bi, out); fv.collectIOffs(n.b, bi, out) }
+    else if kd == ir.K_ABC {
+        fv.collectIOffs(n.a, bi, out)
+        fv.collectIOffs(n.b, bi, out)
+        fv.collectIOffs(n.c, bi, out)
+    } else if kd == ir.K_CALL {
+        for j in 0..fv.u.listLen(n.b) { fv.collectIOffs(fv.u.listAt(n.b, j), bi, out) }
+    } else if kd == ir.K_DECL {
+        fv.collectIOffs(n.b, bi, out)
+    }
+}
+
+// ---------------------------------------------------------------- cloning with rewrite
+
+fn (fv: mut &FVec) cloneExpr(e: int, bi: &BodyInfo, locMap: &FastMap[int, int], biLoc: int, bjLoc: int, iFieldMap: &FastMap[int, int]): int {
+    if e < 0 { return -1 }
+    let n = fv.u.nodes[e]
+    let k = n.k
+    if k == ir.E_INT || k == ir.E_FLT {
+        return fv.add(n)
+    }
+    if k == ir.E_LOCAL {
+        let mapped = locMap.getOr(&n.a, -1)
+        let l = if mapped >= 0 { mapped } else { n.a }
+        return fv.loc(l)
+    }
+    if k == ir.E_MEMBER && fv.u.nk(n.a) == ir.E_DEREF {
+        let p = fv.u.nodes[n.a].a
+        let role = fv.classifyPtrRO(p, bi)
+        if role == 1 {
+            let hl = iFieldMap.getOr(&n.v, -1)
+            if hl >= 0 { return fv.loc(hl) }
+            return fv.member(fv.deref(fv.loc(biLoc)), n.v, n.ty)
+        }
+        return fv.member(fv.deref(fv.loc(bjLoc)), n.v, n.ty)
+    }
+    if k == ir.E_ASSIGN {
+        let a = fv.cloneExpr(n.a, bi, locMap, biLoc, bjLoc, iFieldMap)
+        let b = fv.cloneExpr(n.b, bi, locMap, biLoc, bjLoc, iFieldMap)
+        return fv.assign(a, b)
+    }
+    if k == ir.E_BIN {
+        let a = fv.cloneExpr(n.a, bi, locMap, biLoc, bjLoc, iFieldMap)
+        let b = fv.cloneExpr(n.b, bi, locMap, biLoc, bjLoc, iFieldMap)
+        return fv.bin(n.v, a, b, n.ty, n.c)
+    }
+    if k == ir.E_NEG {
+        let a = fv.cloneExpr(n.a, bi, locMap, biLoc, bjLoc, iFieldMap)
+        return fv.add(ir.Node{k: ir.E_NEG, ty: n.ty, line: 0, a: a, b: 0, c: 0, d: 0, v: 0})
+    }
+    return fv.add(n)
+}
+
+fn (fv: mut &FVec) cloneStmt(s: int, bi: &BodyInfo, locMap: mut &FastMap[int, int], biLoc: int, bjLoc: int, iFieldMap: &FastMap[int, int], tag: &str): int {
+    let n = fv.u.nodes[s]
+    if n.k == ir.S_DECL {
+        let oldL = n.a
+        let nl = fv.newLocal(&(fv.u.locals[oldL].name + tag), fv.u.locals[oldL].ty)
+        locMap.put(oldL, nl)
+        let init = if n.b >= 0 { fv.cloneExpr(n.b, bi, locMap, biLoc, bjLoc, iFieldMap) } else { -1 }
+        return fv.sDecl(nl, init)
+    }
+    let e = fv.cloneExpr(n.a, bi, locMap, biLoc, bjLoc, iFieldMap)
+    return fv.sExpr(e)
+}
+
+// ---------------------------------------------------------------- fusible post-loop matcher
+
+type PostLoopInfo = record {
+    ok: bool
+    stmts: []int
+    stmtKind: []int                 // 0 normal, 1 idx/ptr boilerplate
+    writeOffs: FastMap[int, bool]
+    readOffs: FastMap[int, bool]
+    outerF64: FastMap[int, bool]    // outer TY_F64 locals referenced (e.g. p_dt)
+}
+
+fn (fv: &FVec) matchPostLoop(loop2: int, endO: int, bi: &BodyInfo): PostLoopInfo {
+    var empty = PostLoopInfo{ok: false, stmts: [], stmtKind: [], writeOffs: newFastMap(), readOffs: newFastMap(), outerF64: newFastMap()}
+    if loop2 < 0 { return empty }
+    let lp = fv.u.nodes[loop2]
+    if lp.k != ir.S_FOR || lp.a < 0 || lp.b < 0 || lp.c < 0 || lp.d < 0 { return empty }
+    let ini = fv.u.nodes[lp.a]
+    if ini.k != ir.S_DECL || ini.b < 0 || ini.c >= 0 { return empty }
+    let iv = ini.a
+    if fv.u.tk(fv.u.locals[iv].ty) != ir.TY_I64 { return empty }
+    if fv.u.nk(ini.b) != ir.E_INT || fv.u.nodes[ini.b].v != 0 { return empty }
+    let cnd = fv.u.nodes[lp.b]
+    if cnd.k != ir.E_BIN || cnd.v != ir.OP_LT { return empty }
+    if fv.u.nk(cnd.a) != ir.E_LOCAL || fv.u.nodes[cnd.a].a != iv { return empty }
+    if !fv.sameBound(endO, cnd.b) { return empty }
+    if !fv.isStepPlusOne(lp.c, iv) { return empty }
+    if fv.u.nk(lp.d) != ir.S_BLOCK { return empty }
+    let lst = fv.u.nodes[lp.d].a
+    let m = fv.u.listLen(lst)
+    if m < 1 { return empty }
+
+    var stmts: []int = []
+    for j in 0..m { append(mut &stmts, fv.u.listAt(lst, j)) }
+
+    var pbi = BodyInfo{
+        ok: true, hd: -1, elemTy: bi.elemTy, ptrTy: bi.ptrTy, elemSz: bi.elemSz,
+        idxRole: newFastMap(), ptrRole: newFastMap(), innerDecl: newFastMap(),
+        defStmt: newFastMap(), fCopyOf: newFastMap(),
+        sqrtStmt: -1, sqrtLocal: -1, sqrtArgLocal: -1,
+        fieldWriteStmt: [], preReadOffs: newFastMap(), preReadIOffs: newFastMap(),
+        postReadOffs: newFastMap(), postReadIOffs: newFastMap(),
+        postWriteOffs: newFastMap(), postWriteIOffs: newFastMap(),
+        outerWritten: newFastMap()
+    }
+    pbi.idxRole.put(iv, 1)
+    for j in 0..m { append(mut &pbi.fieldWriteStmt, false) }
+
+    var stmtKind: []int = []
+    for j in 0..m {
+        let st = stmts[j]
+        let sn = fv.u.nodes[st]
+        if sn.k == ir.S_DECL {
+            if sn.c >= 0 { return empty }
+            let l = sn.a
+            pbi.innerDecl.put(l, true)
+            if sn.b < 0 {
+                if fv.u.tk(fv.u.locals[l].ty) != ir.TY_PTR { return empty }
+                append(mut &stmtKind, 1)
+                continue
+            }
+            if fv.u.nk(sn.b) == ir.E_LOCAL {
+                let src = fv.u.nodes[sn.b].a
+                if pbi.idxRole.getOr(&src, 0) == 1 {
+                    if l < len(fv.written) && fv.written[l] { return empty }
+                    pbi.idxRole.put(l, 1)
+                    append(mut &stmtKind, 1)
+                    continue
+                }
+            }
+            if fv.u.tk(fv.u.locals[l].ty) == ir.TY_PTR {
+                let r = fv.classifyPadd(sn.b, mut &pbi, true)
+                if r == 1 {
+                    if l < len(fv.written) && fv.written[l] { return empty }
+                    pbi.ptrRole.put(l, 1)
+                    append(mut &stmtKind, 1)
+                    continue
+                }
+                return empty
+            }
+            if !fv.validateExpr(sn.b, mut &pbi, j, false) { return empty }
+            if pbi.sqrtStmt >= 0 { return empty }
+            append(mut &stmtKind, 0)
+        } else if sn.k == ir.S_EXPR {
+            if !fv.validateExpr(sn.a, mut &pbi, j, false) { return empty }
+            if pbi.sqrtStmt >= 0 { return empty }
+            append(mut &stmtKind, 0)
+        } else {
+            return empty
+        }
+    }
+
+    if pbi.hd < 0 || !fv.sameSliceData(pbi.hd, bi.hd) { return empty }
+    for j in 0..m { fv.collectFieldAccess(stmts[j], mut &pbi, false, false) }
+
+    // Every field written by loop2 must not be read or written in Post of loop1
+    var hasW = false
+    for off in pbi.postWriteOffs.keys() {
+        hasW = true
+        if bi.postWriteOffs.getOr(&off, false) || bi.postReadOffs.getOr(&off, false) { return empty }
+    }
+    if !hasW { return empty }
+
+    // Collect outer TY_F64 locals referenced in loop2 (e.g. p_dt)
+    var outerF64: FastMap[int, bool] = newFastMap()
+    for j in 0..m {
+        if stmtKind[j] == 0 { fv.collectOuterF64(stmts[j], &pbi, mut &outerF64) }
+    }
+
+    var wOffs: FastMap[int, bool] = newFastMap()
+    for off in pbi.postWriteOffs.keys() { wOffs.put(off, true) }
+    var rOffs: FastMap[int, bool] = newFastMap()
+    for off in pbi.postReadOffs.keys() { rOffs.put(off, true) }
+
+    return PostLoopInfo{ok: true, stmts: stmts, stmtKind: stmtKind, writeOffs: wOffs, readOffs: rOffs, outerF64: outerF64}
+}
+
+fn (fv: &FVec) collectOuterF64(e: int, pbi: &BodyInfo, out: mut &FastMap[int, bool]) {
+    if e < 0 { return }
+    let n = fv.u.nodes[e]
+    let k = n.k
+    if k == ir.E_LOCAL {
+        if !pbi.innerDecl.getOr(&n.a, false) && fv.u.tk(fv.u.locals[n.a].ty) == ir.TY_F64 &&
+           (n.a >= len(fv.written) || !fv.written[n.a]) {
+            out.put(n.a, true)
+        }
+        return
+    }
+    if k == ir.E_MEMBER && fv.u.nk(n.a) == ir.E_DEREF { return }
+    let kd = ir.KIDS[k]
+    if kd == ir.K_A { fv.collectOuterF64(n.a, pbi, out) }
+    else if kd == ir.K_AB { fv.collectOuterF64(n.a, pbi, out); fv.collectOuterF64(n.b, pbi, out) }
+    else if kd == ir.K_ABC {
+        fv.collectOuterF64(n.a, pbi, out); fv.collectOuterF64(n.b, pbi, out); fv.collectOuterF64(n.c, pbi, out)
+    } else if kd == ir.K_DECL { fv.collectOuterF64(n.b, pbi, out) }
+}
+
+fn (fv: mut &FVec) clonePostExpr(e: int, locMap: &FastMap[int, int], biLoc: int, iFieldMap: &FastMap[int, int]): int {
+    if e < 0 { return -1 }
+    let n = fv.u.nodes[e]
+    let k = n.k
+    if k == ir.E_INT || k == ir.E_FLT { return fv.add(n) }
+    if k == ir.E_LOCAL {
+        let mapped = locMap.getOr(&n.a, -1)
+        return fv.loc(if mapped >= 0 { mapped } else { n.a })
+    }
+    if k == ir.E_MEMBER && fv.u.nk(n.a) == ir.E_DEREF {
+        let hl = iFieldMap.getOr(&n.v, -1)
+        if hl >= 0 { return fv.loc(hl) }
+        return fv.member(fv.deref(fv.loc(biLoc)), n.v, n.ty)
+    }
+    if k == ir.E_ASSIGN {
+        let a = fv.clonePostExpr(n.a, locMap, biLoc, iFieldMap)
+        let b = fv.clonePostExpr(n.b, locMap, biLoc, iFieldMap)
+        return fv.assign(a, b)
+    }
+    if k == ir.E_BIN {
+        let a = fv.clonePostExpr(n.a, locMap, biLoc, iFieldMap)
+        let b = fv.clonePostExpr(n.b, locMap, biLoc, iFieldMap)
+        return fv.bin(n.v, a, b, n.ty, n.c)
+    }
+    if k == ir.E_NEG {
+        let a = fv.clonePostExpr(n.a, locMap, biLoc, iFieldMap)
+        return fv.add(ir.Node{k: ir.E_NEG, ty: n.ty, line: 0, a: a, b: 0, c: 0, d: 0, v: 0})
+    }
+    return fv.add(n)
+}
+
+fn (fv: mut &FVec) clonePostStmt(s: int, locMap: mut &FastMap[int, int], biLoc: int, iFieldMap: &FastMap[int, int]): int {
+    let n = fv.u.nodes[s]
+    if n.k == ir.S_DECL {
+        let oldL = n.a
+        let nl = fv.newLocal(&(fv.u.locals[oldL].name + "_f2"), fv.u.locals[oldL].ty)
+        locMap.put(oldL, nl)
+        let init = if n.b >= 0 { fv.clonePostExpr(n.b, locMap, biLoc, iFieldMap) } else { -1 }
+        return fv.sDecl(nl, init)
+    }
+    return fv.sExpr(fv.clonePostExpr(n.a, locMap, biLoc, iFieldMap))
+}
+
+// ---------------------------------------------------------------- main transformation
+
+fn (fv: mut &FVec) tryTransform(outerStmt: int, nextLoop: int, skipped: &[]int, fusedOut: mut &bool): int {
+    let outer = fv.u.nodes[outerStmt]
+    if outer.k != ir.S_FOR || outer.a < 0 || outer.b < 0 || outer.c < 0 || outer.d < 0 { return -1 }
+
+    // Outer init: int64_t iv_i = 0
+    let oInit = fv.u.nodes[outer.a]
+    if oInit.k != ir.S_DECL || oInit.b < 0 || oInit.c >= 0 { return -1 }
+    let ivI = oInit.a
+    if fv.u.tk(fv.u.locals[ivI].ty) != ir.TY_I64 { return -1 }
+    if fv.u.nk(oInit.b) != ir.E_INT || fv.u.nodes[oInit.b].v != 0 { return -1 }
+
+    // Outer cond: iv_i < endO
+    let oCond = fv.u.nodes[outer.b]
+    if oCond.k != ir.E_BIN || oCond.v != ir.OP_LT { return -1 }
+    if fv.u.nk(oCond.a) != ir.E_LOCAL || fv.u.nodes[oCond.a].a != ivI { return -1 }
+    let endO = oCond.b
+    if fv.u.tk(fv.u.nty(endO)) != ir.TY_I64 { return -1 }
+    if fv.u.nk(endO) != ir.E_LOCAL && fv.u.nk(endO) != ir.E_INT { return -1 }
+    if fv.u.nk(endO) == ir.E_LOCAL && fv.u.nodes[endO].a == ivI { return -1 }
+
+    // Outer step: iv_i++
+    if !fv.isStepPlusOne(outer.c, ivI) { return -1 }
+
+    // Outer body: optional pure S_DECLs (like end4 = n) followed by a single inner S_FOR
+    if fv.u.nk(outer.d) != ir.S_BLOCK { return -1 }
+    let oLst = fv.u.nodes[outer.d].a
+    let oCnt = fv.u.listLen(oLst)
+    if oCnt < 1 { return -1 }
+    var innerStmt = -1
+    for j in 0..oCnt {
+        let st = fv.u.listAt(oLst, j)
+        let sk = fv.u.nk(st)
+        if j == oCnt - 1 && sk == ir.S_FOR {
+            innerStmt = st
+        } else if sk == ir.S_DECL && fv.u.nodes[st].c < 0 && fv.u.nodes[st].b >= 0 && fv.u.nk(fv.u.nodes[st].b) == ir.E_LOCAL {
+            // invariant bound copy
+        } else {
+            return -1
+        }
+    }
+    if innerStmt < 0 { return -1 }
+
+    // Inner S_FOR
+    let inner = fv.u.nodes[innerStmt]
+    if inner.a < 0 || inner.b < 0 || inner.c < 0 || inner.d < 0 { return -1 }
+    let iInit = fv.u.nodes[inner.a]
+    if iInit.k != ir.S_DECL || iInit.b < 0 || iInit.c >= 0 { return -1 }
+    let ivJ = iInit.a
+    if fv.u.tk(fv.u.locals[ivJ].ty) != ir.TY_I64 { return -1 }
+    if !fv.isIvPlusOne(iInit.b, ivI) { return -1 }
+
+    let iCond = fv.u.nodes[inner.b]
+    if iCond.k != ir.E_BIN || iCond.v != ir.OP_LT { return -1 }
+    if fv.u.nk(iCond.a) != ir.E_LOCAL || fv.u.nodes[iCond.a].a != ivJ { return -1 }
+    if !fv.sameBound(endO, iCond.b) { return -1 }
+    if !fv.isStepPlusOne(inner.c, ivJ) { return -1 }
+
+    if fv.u.nk(inner.d) != ir.S_BLOCK { return -1 }
+    let iLst = fv.u.nodes[inner.d].a
+    let m = fv.u.listLen(iLst)
+    if m < 4 { return -1 }
+
+    var stmts: []int = []
+    for j in 0..m { append(mut &stmts, fv.u.listAt(iLst, j)) }
+
+    // Prepare BodyInfo
+    var bi = BodyInfo{
+        ok: true, hd: -1, elemTy: -1, ptrTy: -1, elemSz: 0,
+        idxRole: newFastMap(), ptrRole: newFastMap(), innerDecl: newFastMap(),
+        defStmt: newFastMap(), fCopyOf: newFastMap(),
+        sqrtStmt: -1, sqrtLocal: -1, sqrtArgLocal: -1,
+        fieldWriteStmt: [], preReadOffs: newFastMap(), preReadIOffs: newFastMap(),
+        postReadOffs: newFastMap(), postReadIOffs: newFastMap(), postWriteOffs: newFastMap(), postWriteIOffs: newFastMap(),
+        outerWritten: newFastMap()
+    }
+    bi.idxRole.put(ivI, 1)
+    bi.idxRole.put(ivJ, 2)
+    for j in 0..m { append(mut &bi.fieldWriteStmt, false) }
+
+    // Collect outer-written locals (any non-inner local assigned inside outer body? We reject them in validateExpr anyway)
+    if fv.u.nk(endO) == ir.E_LOCAL {
+        let el = fv.u.nodes[endO].a
+        if el < len(fv.written) && fv.written[el] { return -1 }
+    }
+
+    // Pass 1: validate every statement in inner body
+    var stmtKind: []int = []   // 0 normal, 1 idx/ptr boilerplate (drop in clones)
+    for j in 0..m {
+        let st = stmts[j]
+        let sn = fv.u.nodes[st]
+        if sn.k == ir.S_DECL {
+            if sn.c >= 0 { return -1 }
+            let l = sn.a
+            bi.innerDecl.put(l, true)
+            bi.defStmt.put(l, j)
+            if sn.b < 0 {
+                // Uninitialized ptr local (e.g. struct Body* cs_203;)
+                if fv.u.tk(fv.u.locals[l].ty) != ir.TY_PTR { return -1 }
+                append(mut &stmtKind, 1)
+                continue
+            }
+            // Check index copy: int64_t ix = iv_i / iv_j
+            if fv.u.nk(sn.b) == ir.E_LOCAL {
+                let src = fv.u.nodes[sn.b].a
+                let r = bi.idxRole.getOr(&src, 0)
+                if r != 0 {
+                    if l < len(fv.written) && fv.written[l] { return -1 }
+                    bi.idxRole.put(l, r)
+                    append(mut &stmtKind, 1)
+                    continue
+                }
+                if fv.u.tk(fv.u.locals[l].ty) == ir.TY_F64 && (l >= len(fv.written) || !fv.written[l]) {
+                    bi.fCopyOf.put(l, src)
+                }
+            }
+            // Check direct pointer decl: T* p = hd + ix
+            if fv.u.tk(fv.u.locals[l].ty) == ir.TY_PTR {
+                let r = fv.classifyPadd(sn.b, mut &bi, true)
+                if r != 0 {
+                    if l < len(fv.written) && fv.written[l] { return -1 }
+                    bi.ptrRole.put(l, r)
+                    append(mut &stmtKind, 1)
+                    continue
+                }
+                return -1
+            }
+            let prevSqrt = bi.sqrtStmt
+            if !fv.validateExpr(sn.b, mut &bi, j, false) { return -1 }
+            if bi.sqrtStmt == j && prevSqrt < 0 {
+                // Require the sqrt call to be the direct initializer of S_DECL(sqrtLocal, sqrt(d2))
+                if fv.isSqrtCall(sn.b) < 0 { return -1 }
+                bi.sqrtLocal = l
+            }
+            append(mut &stmtKind, 0)
+        } else if sn.k == ir.S_EXPR {
+            if !fv.validateExpr(sn.a, mut &bi, j, false) { return -1 }
+            append(mut &stmtKind, 0)
+        } else {
+            return -1
+        }
+    }
+
+    if bi.hd < 0 || bi.sqrtStmt < 0 || bi.sqrtLocal < 0 || bi.sqrtArgLocal < 0 { return -1 }
+    if !bi.innerDecl.getOr(&bi.sqrtArgLocal, false) { return -1 }
+    let d2Local = bi.sqrtArgLocal
+    let d2Def = bi.defStmt.getOr(&d2Local, -1)
+    if d2Def < 0 || d2Def >= bi.sqrtStmt { return -1 }
+    if d2Local < len(fv.written) && fv.written[d2Local] { return -1 }
+    if bi.sqrtLocal < len(fv.written) && fv.written[bi.sqrtLocal] { return -1 }
+    if bi.hd < len(fv.written) && fv.written[bi.hd] { return -1 }
+
+    // Recognize Form: FV_INV_D3, FV_INV_SQRT, or FV_SQRT
+    var form = FV_SQRT
+    var magStmt = bi.sqrtStmt
+    var magLocal = bi.sqrtLocal
+    var numIsConst = false
+    var numConstVal = 0.0f
+    var numLocal = -1
+
+    // Look ahead past simple fCopyOf S_DECLs after sqrtStmt for mag = num / (d2 * sq) or num / sq
+    var scan = bi.sqrtStmt + 1
+    while scan < m {
+        let sn = fv.u.nodes[stmts[scan]]
+        if sn.k == ir.S_DECL && sn.b >= 0 && fv.u.nk(sn.b) == ir.E_LOCAL && fv.u.tk(fv.u.locals[sn.a].ty) == ir.TY_F64 {
+            scan += 1
+            continue
+        }
+        break
+    }
+    if scan < m && fv.u.nk(stmts[scan]) == ir.S_DECL && fv.u.nodes[stmts[scan]].b >= 0 {
+        let mDecl = fv.u.nodes[stmts[scan]]
+        let rhs = fv.u.nodes[mDecl.b]
+        if rhs.k == ir.E_BIN && rhs.v == ir.OP_DIV && fv.u.tk(rhs.ty) == ir.TY_F64 {
+            let numOk = fv.isLoopInvariantNum(rhs.a, &bi)
+            var gotNum = false
+            if numOk >= 0 {
+                if fv.u.nk(rhs.a) == ir.E_FLT {
+                    numIsConst = true
+                    numConstVal = fv.u.flts[fv.u.nodes[rhs.a].v]
+                    gotNum = true
+                } else {
+                    numLocal = numOk
+                    gotNum = true
+                }
+            }
+            if gotNum {
+                let den = fv.u.nodes[rhs.b]
+                if den.k == ir.E_LOCAL && bi.fCanon(den.a) == bi.sqrtLocal {
+                    form = FV_INV_SQRT
+                    magStmt = scan
+                    magLocal = mDecl.a
+                } else if den.k == ir.E_BIN && den.v == ir.OP_MUL && fv.u.nk(den.a) == ir.E_LOCAL && fv.u.nk(den.b) == ir.E_LOCAL {
+                    let ca = bi.fCanon(fv.u.nodes[den.a].a)
+                    let cb = bi.fCanon(fv.u.nodes[den.b].a)
+                    if (ca == d2Local && cb == bi.sqrtLocal) || (ca == bi.sqrtLocal && cb == d2Local) {
+                        form = FV_INV_D3
+                        magStmt = scan
+                        magLocal = mDecl.a
+                    }
+                }
+            }
+        }
+    }
+
+    if magLocal < len(fv.written) && fv.written[magLocal] { return -1 }
+
+    // Verify no field writes in 0..magStmt
+    for j in 0..(magStmt + 1) {
+        if bi.fieldWriteStmt[j] { return -1 }
+    }
+
+    // Collect Pre reads (0..magStmt) and Post reads/writes (magStmt+1..m-1)
+    for j in 0..(magStmt + 1) { fv.collectFieldAccess(stmts[j], mut &bi, true, false) }
+    for j in (magStmt + 1)..m { fv.collectFieldAccess(stmts[j], mut &bi, false, false) }
+
+    // Check disjointness: preReadOffs ∩ postWriteOffs == ∅, and at least one write
+    var hasWrite = false
+    for off in bi.postWriteOffs.keys() {
+        hasWrite = true
+        if bi.preReadOffs.getOr(&off, false) { return -1 }
+    }
+    if !hasWrite { return -1 }
+
+    // Compute backward dependency slice for Phase 1 (to compute d2Local)
+    var needP1: []bool = []
+    for j in 0..m { append(mut &needP1, false) }
+    var work1: []int = [d2Local]
+    var seen1: FastMap[int, bool] = newFastMap()
+    seen1.put(d2Local, true)
+    while len(work1) > 0 {
+        let cur = pop(mut &work1)
+        let idx = bi.defStmt.getOr(&cur, -1)
+        if idx < 0 || idx >= bi.sqrtStmt { return -1 }
+        needP1[idx] = true
+        var refs: FastMap[int, bool] = newFastMap()
+        fv.collectInnerRefs(stmts[idx], &bi, mut &refs)
+        for r in refs.keys() {
+            if !seen1.getOr(&r, false) {
+                seen1.put(r, true)
+                append(mut &work1, r)
+            }
+        }
+    }
+
+    // Compute backward dependency slice for Phase 3 (Pre locals needed by Post, excluding magLocal)
+    var needP3: []bool = []
+    for j in 0..m { append(mut &needP3, false) }
+    var postRefs: FastMap[int, bool] = newFastMap()
+    for j in (magStmt + 1)..m {
+        if stmtKind[j] == 0 { fv.collectInnerRefs(stmts[j], &bi, mut &postRefs) }
+    }
+    var work3: []int = []
+    var seen3: FastMap[int, bool] = newFastMap()
+    for r in postRefs.keys() {
+        if r == magLocal { continue }
+        let idx = bi.defStmt.getOr(&r, -1)
+        if idx >= bi.sqrtStmt && idx <= magStmt {
+            // Post directly references sqrtLocal or an intermediate between sqrt and mag: bail out
+            return -1
+        }
+        if idx >= 0 && idx < bi.sqrtStmt && !seen3.getOr(&r, false) {
+            seen3.put(r, true)
+            append(mut &work3, r)
+        }
+    }
+    while len(work3) > 0 {
+        let cur = pop(mut &work3)
+        let idx = bi.defStmt.getOr(&cur, -1)
+        if idx < 0 || idx >= bi.sqrtStmt { return -1 }
+        needP3[idx] = true
+        var refs: FastMap[int, bool] = newFastMap()
+        fv.collectInnerRefs(stmts[idx], &bi, mut &refs)
+        for r in refs.keys() {
+            if !seen3.getOr(&r, false) {
+                seen3.put(r, true)
+                append(mut &work3, r)
+            }
+        }
+    }
+
+    // Also make sure any non-decl S_EXPR before sqrtStmt is rejected (would mean side effects/assignments to locals)
+    for j in 0..magStmt {
+        if stmtKind[j] == 0 && fv.u.nk(stmts[j]) != ir.S_DECL { return -1 }
+    }
+
+    // Collect offsets on I actually read in Phase 1 (needP1) and Phase 3 (needP3 + Post)
+    var p1IOffs: FastMap[int, bool] = newFastMap()
+    var p3IOffs: FastMap[int, bool] = newFastMap()
+    for j in 0..magStmt {
+        if needP1[j] { fv.collectIOffs(stmts[j], &bi, mut &p1IOffs) }
+        if needP3[j] { fv.collectIOffs(stmts[j], &bi, mut &p3IOffs) }
+    }
+    for off in bi.postReadIOffs.keys() { p3IOffs.put(off, true) }
+    for off in bi.postWriteIOffs.keys() { p3IOffs.put(off, true) }
+
+    // ---------------------------------------------------------------- build fast path!
+    let ptrTy = bi.ptrTy
+    let f64PtrTy = fv.u.ptrTo(ir.TY_F64)
+    let arrTy = fv.u.arrOf(ir.TY_F64, ARR_LEN)
+    let vecTy = fv.u.vecOf(ir.TY_F64, 4)
+
+    var fastStmts: []int = []
+
+    // int64_t fv_n = endO;
+    let nLoc = fv.newLocal("fv_n", ir.TY_I64)
+    let endInit = if fv.u.nk(endO) == ir.E_LOCAL { fv.loc(fv.u.nodes[endO].a) } else { fv.intC(fv.u.nodes[endO].v) }
+    append(mut &fastStmts, fv.sDecl(nLoc, endInit))
+
+    // double fv_d2[ARR_LEN]; double fv_ma[ARR_LEN];
+    let d2Arr = fv.newLocal("fv_d2", arrTy)
+    let maArr = fv.newLocal("fv_ma", arrTy)
+    append(mut &fastStmts, fv.sDecl(d2Arr, -1))
+    append(mut &fastStmts, fv.sDecl(maArr, -1))
+
+    // T* fv_b0 = (T*)hd; T* fv_bEnd = fv_b0 + fv_n; T* fv_bLast = fv_b0 + (fv_n - 1);
+    let b0Loc = fv.newLocal("fv_b0", ptrTy)
+    let hdExpr = if fv.u.locals[bi.hd].ty == ptrTy { fv.loc(bi.hd) } else { fv.cast(fv.loc(bi.hd), ptrTy) }
+    append(mut &fastStmts, fv.sDecl(b0Loc, hdExpr))
+
+    let bEndLoc = fv.newLocal("fv_bEnd", ptrTy)
+    append(mut &fastStmts, fv.sDecl(bEndLoc, fv.padd(fv.loc(b0Loc), fv.loc(nLoc), bi.elemSz)))
+
+    let bLastLoc = fv.newLocal("fv_bLast", ptrTy)
+    let nMinus1 = fv.bin(ir.OP_SUB, fv.loc(nLoc), fv.intC(1), ir.TY_I64, ir.TY_I64)
+    append(mut &fastStmts, fv.sDecl(bLastLoc, fv.padd(fv.loc(b0Loc), nMinus1, bi.elemSz)))
+
+    // -------- Phase 1: fill fv_d2
+    let p1Loc = fv.newLocal("fv_p1", f64PtrTy)
+    append(mut &fastStmts, fv.sDecl(p1Loc, fv.decay(fv.loc(d2Arr), f64PtrTy)))
+
+    let bi1Loc = fv.newLocal("fv_bi1", ptrTy)
+    let bj1Loc = fv.newLocal("fv_bj1", ptrTy)
+    var p1OuterBody: []int = []
+    var iMap1: FastMap[int, int] = newFastMap()
+    for off in p1IOffs.keys() {
+        let fl = fv.newLocal(&("fv_i1_" + intToStr(off)), ir.TY_F64)
+        iMap1.put(off, fl)
+        append(mut &p1OuterBody, fv.sDecl(fl, fv.member(fv.deref(fv.loc(bi1Loc)), off, ir.TY_F64)))
+    }
+    var p1InnerBody: []int = []
+    var locMap1: FastMap[int, int] = newFastMap()
+    for j in 0..magStmt {
+        if needP1[j] {
+            append(mut &p1InnerBody, fv.cloneStmt(stmts[j], &bi, mut &locMap1, bi1Loc, bj1Loc, &iMap1, "_p1"))
+        }
+    }
+    let d2P1Loc = locMap1.getOr(&d2Local, -1)
+    if d2P1Loc < 0 { return -1 }
+    // *fv_p1 = d2_p1; fv_p1++;
+    append(mut &p1InnerBody, fv.sExpr(fv.assign(fv.deref(fv.loc(p1Loc)), fv.loc(d2P1Loc))))
+    append(mut &p1InnerBody, fv.sExpr(fv.postinc(fv.loc(p1Loc), 8)))
+
+    let p1InnerFor = fv.sFor(
+        fv.sDecl(bj1Loc, fv.padd(fv.loc(bi1Loc), fv.intC(1), bi.elemSz)),
+        fv.bin(ir.OP_LT, fv.loc(bj1Loc), fv.loc(bEndLoc), ir.TY_BOOL, ptrTy),
+        fv.postinc(fv.loc(bj1Loc), bi.elemSz),
+        fv.sBlock(&p1InnerBody)
+    )
+    append(mut &p1OuterBody, p1InnerFor)
+    let p1OuterFor = fv.sFor(
+        fv.sDecl(bi1Loc, fv.loc(b0Loc)),
+        fv.bin(ir.OP_LT, fv.loc(bi1Loc), fv.loc(bLastLoc), ir.TY_BOOL, ptrTy),
+        fv.postinc(fv.loc(bi1Loc), bi.elemSz),
+        fv.sBlock(&p1OuterBody)
+    )
+    append(mut &fastStmts, p1OuterFor)
+
+    // Pad up to 3 trailing elements unconditionally (ARR_LEN = 124 >= 120 + 3) so Phase 2
+    // can run 4-wide up to fv_p1 without a pad loop or pair-count arithmetic.
+    let oneLoc = fv.newLocal("fv_one", ir.TY_F64)
+    append(mut &fastStmts, fv.sDecl(oneLoc, fv.fltC(1.0f)))
+    append(mut &fastStmts, fv.sExpr(fv.assign(fv.deref(fv.loc(p1Loc)), fv.loc(oneLoc))))
+    append(mut &fastStmts, fv.sExpr(fv.assign(fv.deref(fv.padd(fv.loc(p1Loc), fv.intC(1), 8)), fv.loc(oneLoc))))
+    append(mut &fastStmts, fv.sExpr(fv.assign(fv.deref(fv.padd(fv.loc(p1Loc), fv.intC(2), 8)), fv.loc(oneLoc))))
+
+    // -------- Phase 2: 4-wide AVX2 sqrt/div loop (pointer IVs qd, qm while qd < p1)
+    let qdLoc = fv.newLocal("fv_qd", f64PtrTy)
+    let qmLoc = fv.newLocal("fv_qm", f64PtrTy)
+    append(mut &fastStmts, fv.sDecl(qmLoc, fv.decay(fv.loc(maArr), f64PtrTy)))
+
+    var vnumLoc = -1
+    if form == FV_INV_SQRT || form == FV_INV_D3 {
+        vnumLoc = fv.newLocal("fv_vnum", vecTy)
+        let numNode = if numIsConst { fv.fltC(numConstVal) } else { fv.loc(numLocal) }
+        append(mut &fastStmts, fv.sDecl(vnumLoc, fv.vecop(ir.V_SPLAT, vecTy, numNode, -1, -1)))
+    }
+
+    let vd2Loc = fv.newLocal("fv_vd2", vecTy)
+    let vsqLoc = fv.newLocal("fv_vsq", vecTy)
+    var p2Body: []int = []
+    append(mut &p2Body, fv.sDecl(vd2Loc, fv.vecop(ir.V_LOAD_SCALAR, vecTy, fv.loc(qdLoc), -1, -1)))
+    append(mut &p2Body, fv.sDecl(vsqLoc, fv.vecop(ir.V_SQRT, vecTy, fv.loc(vd2Loc), -1, -1)))
+    var vres = fv.loc(vsqLoc)
+    if form == FV_INV_SQRT {
+        vres = fv.bin(ir.OP_DIV, fv.loc(vnumLoc), fv.loc(vsqLoc), vecTy, vecTy)
+    } else if form == FV_INV_D3 {
+        let vprod = fv.bin(ir.OP_MUL, fv.loc(vd2Loc), fv.loc(vsqLoc), vecTy, vecTy)
+        vres = fv.bin(ir.OP_DIV, fv.loc(vnumLoc), vprod, vecTy, vecTy)
+    }
+    append(mut &p2Body, fv.sExpr(fv.vecop(ir.V_STORE, ir.TY_VOID, fv.loc(qmLoc), vres, -1)))
+    append(mut &p2Body, fv.sExpr(fv.postinc(fv.loc(qmLoc), 32)))
+
+    let p2For = fv.sFor(
+        fv.sDecl(qdLoc, fv.decay(fv.loc(d2Arr), f64PtrTy)),
+        fv.bin(ir.OP_LT, fv.loc(qdLoc), fv.loc(p1Loc), ir.TY_BOOL, f64PtrTy),
+        fv.postinc(fv.loc(qdLoc), 32),
+        fv.sBlock(&p2Body)
+    )
+    append(mut &fastStmts, p2For)
+
+    // Check if an immediately-following 0..N loop can be fused into Phase 3
+    let pl = fv.matchPostLoop(nextLoop, endO, &bi)
+    if pl.ok { fusedOut = true }
+
+    // -------- Phase 3: update bs[i] and bs[j] with hoisted bs[i] fields
+    let p3Loc = fv.newLocal("fv_p3", f64PtrTy)
+    append(mut &fastStmts, fv.sDecl(p3Loc, fv.decay(fv.loc(maArr), f64PtrTy)))
+
+    let bi3Loc = fv.newLocal("fv_bi3", ptrTy)
+    let bj3Loc = fv.newLocal("fv_bj3", ptrTy)
+    var p3OuterBody: []int = []
+    var iMap3: FastMap[int, int] = newFastMap()
+    // Cap hoisted bi fields at 8 (prioritizing writes, then Pre reads, then Post reads)
+    var hoistedOffs: []int = []
+    for off in bi.postWriteIOffs.keys() {
+        if len(hoistedOffs) < 8 && iMap3.getOr(&off, -1) < 0 {
+            let fl = fv.newLocal(&("fv_i3_" + intToStr(off)), ir.TY_F64)
+            iMap3.put(off, fl)
+            append(mut &hoistedOffs, off)
+            append(mut &p3OuterBody, fv.sDecl(fl, fv.member(fv.deref(fv.loc(bi3Loc)), off, ir.TY_F64)))
+        }
+    }
+    for off in p3IOffs.keys() {
+        if len(hoistedOffs) < 8 && iMap3.getOr(&off, -1) < 0 {
+            let fl = fv.newLocal(&("fv_i3_" + intToStr(off)), ir.TY_F64)
+            iMap3.put(off, fl)
+            append(mut &hoistedOffs, off)
+            append(mut &p3OuterBody, fv.sDecl(fl, fv.member(fv.deref(fv.loc(bi3Loc)), off, ir.TY_F64)))
+        }
+    }
+    if pl.ok {
+        for off in pl.readOffs.keys() {
+            if len(hoistedOffs) < 8 && iMap3.getOr(&off, -1) < 0 {
+                let fl = fv.newLocal(&("fv_i3_" + intToStr(off)), ir.TY_F64)
+                iMap3.put(off, fl)
+                append(mut &hoistedOffs, off)
+                append(mut &p3OuterBody, fv.sDecl(fl, fv.member(fv.deref(fv.loc(bi3Loc)), off, ir.TY_F64)))
+            }
+        }
+        for off in pl.writeOffs.keys() {
+            if len(hoistedOffs) < 8 && iMap3.getOr(&off, -1) < 0 {
+                let fl = fv.newLocal(&("fv_i3_" + intToStr(off)), ir.TY_F64)
+                iMap3.put(off, fl)
+                append(mut &hoistedOffs, off)
+                append(mut &p3OuterBody, fv.sDecl(fl, fv.member(fv.deref(fv.loc(bi3Loc)), off, ir.TY_F64)))
+            }
+        }
+    }
+
+    var p3InnerBody: []int = []
+    var locMap3: FastMap[int, int] = newFastMap()
+    for j in 0..magStmt {
+        if needP3[j] {
+            append(mut &p3InnerBody, fv.cloneStmt(stmts[j], &bi, mut &locMap3, bi3Loc, bj3Loc, &iMap3, "_p3"))
+        }
+    }
+    let mag3Loc = fv.newLocal("fv_mag3", ir.TY_F64)
+    locMap3.put(magLocal, mag3Loc)
+    append(mut &p3InnerBody, fv.sDecl(mag3Loc, fv.deref(fv.loc(p3Loc))))
+    append(mut &p3InnerBody, fv.sExpr(fv.postinc(fv.loc(p3Loc), 8)))
+    for j in (magStmt + 1)..m {
+        if stmtKind[j] == 0 {
+            append(mut &p3InnerBody, fv.cloneStmt(stmts[j], &bi, mut &locMap3, bi3Loc, bj3Loc, &iMap3, "_p3"))
+        }
+    }
+
+    let p3InnerFor = fv.sFor(
+        fv.sDecl(bj3Loc, fv.padd(fv.loc(bi3Loc), fv.intC(1), bi.elemSz)),
+        fv.bin(ir.OP_LT, fv.loc(bj3Loc), fv.loc(bEndLoc), ir.TY_BOOL, ptrTy),
+        fv.postinc(fv.loc(bj3Loc), bi.elemSz),
+        fv.sBlock(&p3InnerBody)
+    )
+    append(mut &p3OuterBody, p3InnerFor)
+    for off in bi.postWriteIOffs.keys() {
+        let fl = iMap3.getOr(&off, -1)
+        if fl >= 0 {
+            append(mut &p3OuterBody, fv.sExpr(fv.assign(fv.member(fv.deref(fv.loc(bi3Loc)), off, ir.TY_F64), fv.loc(fl))))
+        }
+    }
+    if pl.ok {
+        var plLocMap: FastMap[int, int] = newFastMap()
+        for ol in pl.outerF64.keys() {
+            let nl = fv.newLocal(&(fv.u.locals[ol].name + "_f3"), ir.TY_F64)
+            plLocMap.put(ol, nl)
+            append(mut &p3OuterBody, fv.sDecl(nl, fv.loc(ol)))
+        }
+        for j in 0..len(pl.stmts) {
+            if pl.stmtKind[j] == 0 {
+                append(mut &p3OuterBody, fv.clonePostStmt(pl.stmts[j], mut &plLocMap, bi3Loc, &iMap3))
+            }
+        }
+        for off in pl.writeOffs.keys() {
+            let fl = iMap3.getOr(&off, -1)
+            if fl >= 0 {
+                append(mut &p3OuterBody, fv.sExpr(fv.assign(fv.member(fv.deref(fv.loc(bi3Loc)), off, ir.TY_F64), fv.loc(fl))))
+            }
+        }
+    }
+
+    let p3Limit = if pl.ok { bEndLoc } else { bLastLoc }
+    let p3OuterFor = fv.sFor(
+        fv.sDecl(bi3Loc, fv.loc(b0Loc)),
+        fv.bin(ir.OP_LT, fv.loc(bi3Loc), fv.loc(p3Limit), ir.TY_BOOL, ptrTy),
+        fv.postinc(fv.loc(bi3Loc), bi.elemSz),
+        fv.sBlock(&p3OuterBody)
+    )
+    append(mut &fastStmts, p3OuterFor)
+
+    // Guard: if (endO > 1 && endO <= MAX_N) { fastStmts } else { outerStmt [; skipped...; nextLoop] }
+    let endC1 = if fv.u.nk(endO) == ir.E_LOCAL { fv.loc(fv.u.nodes[endO].a) } else { fv.intC(fv.u.nodes[endO].v) }
+    let endC2 = if fv.u.nk(endO) == ir.E_LOCAL { fv.loc(fv.u.nodes[endO].a) } else { fv.intC(fv.u.nodes[endO].v) }
+    let condGt1 = fv.bin(ir.OP_GT, endC1, fv.intC(1), ir.TY_BOOL, ir.TY_I64)
+    let condLeMax = fv.bin(ir.OP_LE, endC2, fv.intC(MAX_N), ir.TY_BOOL, ir.TY_I64)
+    let guard = fv.add(ir.Node{k: ir.E_LAND, ty: ir.TY_BOOL, line: 0, a: condGt1, b: condLeMax, c: 0, d: 0, v: 0})
+    var elseBranch = outerStmt
+    if pl.ok {
+        var es: []int = [outerStmt]
+        for s in skipped { append(mut &es, s) }
+        append(mut &es, nextLoop)
+        elseBranch = fv.sBlock(&es)
+    }
+    return fv.add(ir.Node{k: ir.S_IF, ty: 0, line: 0, a: guard, b: fv.sBlock(&fastStmts), c: elseBranch, d: 0, v: 0})
+}
