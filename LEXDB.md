@@ -29,6 +29,20 @@ flowchart LR
     end
 
     btree -->|"io_uring async I/O"| disk["NVMe / SSD<br/>data.lxdb + WAL"]
+
+    classDef cPg fill:#336791,stroke:#1e4060,color:#ffffff
+    classDef cTds fill:#b91c1c,stroke:#991b1b,color:#ffffff
+    classDef cTns fill:#c2410c,stroke:#9a3412,color:#ffffff
+    classDef cBlue fill:#0969da,stroke:#0550ae,color:#ffffff
+    classDef cPurple fill:#6d28d9,stroke:#5b21b6,color:#ffffff
+    classDef cGreen fill:#1a7f37,stroke:#116329,color:#ffffff
+    class pgc cPg
+    class tdsc cTds
+    class tnsc cTns
+    class evloop cBlue
+    class btree cPurple
+    class disk cGreen
+    style proc fill:none,stroke:#0969da,stroke-width:2px
 ```
 
 ---
@@ -54,6 +68,16 @@ flowchart LR
         r2["Replica 2<br/>own event loop & cache"]
         r3["Replica 3<br/>own event loop & cache"]
     end
+
+    classDef cSlate fill:#334155,stroke:#1e293b,color:#ffffff
+    classDef cBlue fill:#0969da,stroke:#0550ae,color:#ffffff
+    classDef cTeal fill:#0f766e,stroke:#115e59,color:#ffffff
+    classDef cGreen fill:#1a7f37,stroke:#116329,color:#ffffff
+    class rw cSlate
+    class primary cBlue
+    class ro cTeal
+    class r1,r2,r3 cGreen
+    style replicas fill:none,stroke:#1a7f37,stroke-width:2px
 ```
 
 ---
@@ -110,6 +134,17 @@ flowchart LR
         db2 -->|"wakes parked task<br/>(zero polling)"| c2["Consumer"]
         c2 -->|"UPDATE offset + COMMIT<br/>(same ACID txn)"| db2
     end
+
+    classDef cMuted fill:#475569,stroke:#334155,color:#ffffff
+    classDef cRed fill:#b91c1c,stroke:#991b1b,color:#ffffff
+    classDef cTeal fill:#0f766e,stroke:#115e59,color:#ffffff
+    classDef cBlue fill:#0969da,stroke:#0550ae,color:#ffffff
+    class p1,db1,c1 cMuted
+    class mq cRed
+    class p2,c2 cTeal
+    class db2 cBlue
+    style typical fill:none,stroke:#94a3b8,stroke-width:1.5px,stroke-dasharray:5 3
+    style lexwait fill:none,stroke:#0969da,stroke-width:2px
 ```
 
 On read replicas, PostgreSQL 19's **`WAIT FOR LSN`** gives clients zero-polling read-your-writes consistency: wait for a replica to replay the master's commit position (`WAIT FOR LSN '0/00000005' WITH (TIMEOUT '1s')`) before running your read.
@@ -142,6 +177,17 @@ flowchart LR
     base -->|"delta only (under 1 ms)"| mv["mv_orders_daily<br/>(always fresh)"]
     app["Unchanged App Query<br/>SELECT ... FROM orders"] --> planner["Optimizer<br/>(transparent rewrite)"]
     planner -.->|"reads summary instead of scanning"| mv
+
+    classDef cAmber fill:#b45309,stroke:#92400e,color:#ffffff
+    classDef cSlate fill:#334155,stroke:#1e293b,color:#ffffff
+    classDef cGreen fill:#1a7f37,stroke:#116329,color:#ffffff
+    classDef cBlue fill:#0969da,stroke:#0550ae,color:#ffffff
+    classDef cPurple fill:#6d28d9,stroke:#5b21b6,color:#ffffff
+    class wr cAmber
+    class base cSlate
+    class mv cGreen
+    class app cBlue
+    class planner cPurple
 ```
 
 See [Materialized views](lexell/docs/lexdb/materialized-views.md), [Data skipping indexes](lexell/docs/lexdb/skipping-indexes.md), and the ClickBench / 1M-row benchmarks in [Unlocking even more performance](#unlocking-even-more-performance) below.
@@ -171,6 +217,13 @@ flowchart LR
     subgraph s2["Session 2 (sid = 2, n = 2)"]
         e4["ts=45<br/>strt"] -->|"gap 5"| e5["ts=50<br/>cont"]
     end
+
+    classDef cBlue fill:#0969da,stroke:#0550ae,color:#ffffff
+    classDef cTeal fill:#0f766e,stroke:#115e59,color:#ffffff
+    class e1,e4 cBlue
+    class e2,e3,e5 cTeal
+    style s1 fill:none,stroke:#0969da,stroke-width:2px
+    style s2 fill:none,stroke:#6d28d9,stroke-width:2px
 ```
 
 See [MATCH_RECOGNIZE (PostgreSQL)](lexell/docs/lexdb/sql/postgresql/match-recognize.md), [MATCH_RECOGNIZE (SQL Server)](lexell/docs/lexdb/sql/tsql/match-recognize.md), and [MATCH_RECOGNIZE (Oracle)](lexell/docs/lexdb/sql/oracle/match-recognize.md).
@@ -197,6 +250,18 @@ flowchart LR
         p108 -->|"knows"| p731(("person 731<br/>city_JP_3"))
         p42 -.->|"knows"| p55(("person 55"))
     end
+
+    classDef cSlate fill:#334155,stroke:#1e293b,color:#ffffff
+    classDef cBlue fill:#0969da,stroke:#0550ae,color:#ffffff
+    classDef cPurple fill:#6d28d9,stroke:#5b21b6,color:#ffffff
+    classDef cGreen fill:#1a7f37,stroke:#116329,color:#ffffff
+    classDef cMuted fill:#64748b,stroke:#475569,color:#ffffff
+    class rel cSlate
+    class p42 cBlue
+    class p108 cPurple
+    class p731 cGreen
+    class p55 cMuted
+    style traversal fill:none,stroke:#6d28d9,stroke-width:2px
 ```
 
 Under the hood, LexDB executes `GRAPH_TABLE` patterns natively with FK-verified vertex-table elimination, join flattening, direct-indexed and 64-bit composite integer hash joins, weighted count-only pipelines, cold bidirectional index-only BFS, and an MVCC-safe cached CSR engine. See **[Property graphs in LexDB](lexell/docs/lexdb/property-graphs.md)**.

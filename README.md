@@ -88,6 +88,20 @@ flowchart TB
     w1 --> extstate["Shared External State<br/>(LexDB / PostgreSQL / Redis)"]
     w2 --> extstate
     wn --> extstate
+
+    classDef cSlate fill:#334155,stroke:#1e293b,color:#ffffff
+    classDef cPurple fill:#6d28d9,stroke:#5b21b6,color:#ffffff
+    classDef cBlue fill:#0969da,stroke:#0550ae,color:#ffffff
+    classDef cTeal fill:#0f766e,stroke:#115e59,color:#ffffff
+    classDef cGreen fill:#1a7f37,stroke:#116329,color:#ffffff
+    class clients cSlate
+    class kernel cPurple
+    class ev1,ev2,evn cBlue
+    class t1,t2,tn cTeal
+    class extstate cGreen
+    style w1 fill:none,stroke:#0969da,stroke-width:2px
+    style w2 fill:none,stroke:#0969da,stroke-width:2px
+    style wn fill:none,stroke:#0969da,stroke-width:2px
 ```
 
 Inside each worker process, sequential handlers yield automatically on `io_uring` waits without `async`/`await` or locks:
@@ -101,8 +115,10 @@ sequenceDiagram
 
     T1->>EvLoop: c.conn().query(...) — parks on I/O
     EvLoop->>DB: submit async read/write via io_uring
-    EvLoop->>T2: resume Task 2 on the same thread
-    T2->>EvLoop: send response / wait for next request
+    rect rgba(9, 105, 218, 0.14)
+        EvLoop->>T2: resume Task 2 on the same thread
+        T2->>EvLoop: send response / wait for next request
+    end
     DB-->>EvLoop: io_uring completion ready
     EvLoop->>T1: resume Task 1 with rows — zero locks
 ```
