@@ -23,6 +23,14 @@ flowchart LR
     btree -->|"io_uring async I/O"| disk["NVMe / SSD<br/>data.lxdb + WAL"]
 ```
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexdb-summary-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexdb-summary-light.svg">
+  <img alt="LexDB vs PostgreSQL 18.6 performance overview across TPC-H, ClickBench, OLTP, bulk load, and property graphs at fixed 3.8 GHz" src="lexell/docs/charts/lexdb-summary-light.svg">
+</picture>
+
+*(Measured apples-to-apples against PostgreSQL 18.6 on the same 4 physical cores at fixed 3.8 GHz — see [Performance out of the box](#performance-out-of-the-box) and the [full LexDB performance report](lexell/docs/lexdb/performance.md).)*
+
 ---
 
 ## Why the design is different

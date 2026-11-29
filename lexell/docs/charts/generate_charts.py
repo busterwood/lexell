@@ -342,9 +342,63 @@ def make_lexdb_graph_chart(theme_name: str) -> str:
     return svg_wrap(w, h, "\n".join(parts), t)
 
 
+def make_lexdb_summary_chart(theme_name: str) -> str:
+    t = THEMES[theme_name]
+    w, h = 840, 392
+    rows = [
+        ("TPC-H SF1 (Disk-Cold, 22q)", 3.19, "12.48 s vs 39.86 s · 18/22 faster", t["lex_cold"]),
+        ("TPC-H SF1 (Warm, 22q)", 2.93, "3.15 s vs 9.23 s · 3.34× less CPU", t["lex"]),
+        ("ClickBench 1M (Warm, 43q)", 2.68, "4.25 s vs 11.40 s · 43/43 faster", t["lex"]),
+        ("Durable OLTP Updates (32c)", 2.66, "66.7k/s vs 25.0k/s · 0.42 ms p50", t["lex"]),
+        ("Bulk \\copy Load (10M rows)", 2.52, "3.18 s vs 8.01 s · 2.1 GB RSS", t["lex"]),
+        ("OLTP Selects (32c, 3 replicas)", 1.49, "475–480k/s vs 321.3k/s · 0.17 ms lag", t["lex"]),
+        ("ClickBench 1M (Disk-Cold, 43q)", 1.15, "18.97 s vs 21.83 s · 26/43 faster", t["lex_cold"]),
+    ]
+    max_val = 3.5
+    left = 205
+    right = 605
+    bar_span = right - left
+    top = 84
+    bottom = 324
+
+    parts = [
+        text_el(22, 30, "LexDB vs PostgreSQL 18.6 — Performance Overview", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Speedup multiple over 4-core PostgreSQL 18.6 (fixed 3.8 GHz, durable fsync on, no MVs) — higher is better", size=11.5, fill=t["sub"]),
+        draw_legend([("LexDB Warm / OLTP / Load", t["lex"]), ("LexDB True Disk-Cold (drop_caches=3)", t["lex_cold"]), ("PostgreSQL 18.6 baseline (1.0×)", t["peer1"])], 22, 70, t),
+    ]
+
+    for tick in [0.0, 1.0, 2.0, 3.0]:
+        tx = left + (tick / max_val) * bar_span
+        is_base = tick == 1.0
+        stroke = t["peer1"] if is_base else t["grid"]
+        dash = ' stroke-dasharray="4,3"' if is_base else ""
+        sw = "1.4" if is_base else "1"
+        parts.append(f'  <line x1="{tx:.1f}" y1="{top-4}" x2="{tx:.1f}" y2="{bottom}" stroke="{stroke}" stroke-width="{sw}"{dash}/>')
+        lbl = "1.0× (PG 18)" if is_base else f"{tick:.0f}×"
+        parts.append(text_el(tx, bottom + 15, lbl, size=10.5, fill=t["label"] if is_base else t["sub"], weight="600" if is_base else "400", anchor="middle"))
+
+    y = top + 6
+    for label, mult, detail, col in rows:
+        bw = (mult / max_val) * bar_span
+        parts.append(text_el(left - 12, y + 13, label, size=11.5, fill=t["label"], weight="600", anchor="end"))
+        parts.append(f'  <rect x="{left:.1f}" y="{y:.1f}" width="{bw:.1f}" height="18" rx="3.5" fill="{col}"/>')
+        parts.append(text_el(left + bw + 7, y + 13, f"{mult:.2f}×", size=11.5, fill=t["val"], weight="700"))
+        parts.append(text_el(w - 20, y + 13, detail, size=10.5, fill=t["val_muted"], anchor="end"))
+        y += 33
+
+    # Property graph highlight footer banner
+    by = 348
+    parts.append(f'  <rect x="22" y="{by}" width="{w-44}" height="28" rx="6" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+    parts.append(text_el(34, by + 18, "Property Graphs (1 core):", size=11, fill=t["badge_fg"], weight="700"))
+    parts.append(text_el(174, by + 18, "Social 11q: 11.6× PG 18 (488 ms, #1 vs DuckPGQ & Kùzu) · LDBC LSQB SF1: 8.63 s (#1 disk-backed DB, 12.2× Kùzu)", size=11, fill=t["label"], weight="500"))
+
+    return svg_wrap(w, h, "\n".join(parts), t)
+
+
 GENERATORS = {
     "lexell-http": make_http_chart,
     "lexell-compile": make_compile_chart,
+    "lexdb-summary": make_lexdb_summary_chart,
     "lexdb-olap": make_lexdb_olap_chart,
     "lexdb-oltp": make_lexdb_oltp_chart,
     "lexdb-graph": make_lexdb_graph_chart,
