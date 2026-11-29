@@ -195,23 +195,11 @@ FROM events MATCH_RECOGNIZE (
 ) AS m;
 ```
 
-```mermaid
-flowchart LR
-    subgraph s1["Session 1 (sid = 1, n = 3)"]
-        e1["ts=10<br/>strt"] -->|"gap 4"| e2["ts=14<br/>cont"] -->|"gap 6"| e3["ts=20<br/>cont"]
-    end
-    e3 -.->|"gap 25 (exceeds 10)"| e4
-    subgraph s2["Session 2 (sid = 2, n = 2)"]
-        e4["ts=45<br/>strt"] -->|"gap 5"| e5["ts=50<br/>cont"]
-    end
-
-    classDef cBlue fill:#0969da,stroke:#0550ae,color:#ffffff
-    classDef cTeal fill:#0f766e,stroke:#115e59,color:#ffffff
-    class e1,e4 cBlue
-    class e2,e3,e5 cTeal
-    style s1 fill:none,stroke:#0969da,stroke-width:2px
-    style s2 fill:none,stroke:#6d28d9,stroke-width:2px
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexdb-match-recognize-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexdb-match-recognize-light.svg">
+  <img alt="SQL:2016 MATCH_RECOGNIZE V-shaped price reversal and sessionization pattern matching" src="lexell/docs/charts/lexdb-match-recognize-light.svg">
+</picture>
 
 See [MATCH_RECOGNIZE (PostgreSQL)](lexell/docs/lexdb/sql/postgresql/match-recognize.md), [MATCH_RECOGNIZE (SQL Server)](lexell/docs/lexdb/sql/tsql/match-recognize.md), and [MATCH_RECOGNIZE (Oracle)](lexell/docs/lexdb/sql/oracle/match-recognize.md).
 

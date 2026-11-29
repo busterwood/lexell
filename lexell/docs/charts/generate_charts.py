@@ -456,6 +456,119 @@ def make_lexdb_mv_skip_chart(theme_name: str) -> str:
     return svg_wrap(w, h, "\n".join(parts), t)
 
 
+def make_lexdb_match_recognize_chart(theme_name: str) -> str:
+    t = THEMES[theme_name]
+    w, h = 840, 316
+    parts = [
+        text_el(22, 30, "SQL:2016 MATCH_RECOGNIZE — Row Pattern Matching in One Query", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Declarative regex matching over ordered rows across PostgreSQL, SQL Server, and Oracle doors", size=11.5, fill=t["sub"]),
+    ]
+
+    # Left panel: V-shaped price reversal PATTERN (strt down+ up+)
+    px, py, pw, ph = 22, 64, 428, 232
+    parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+    parts.append(text_el(px + 14, py + 22, "V-Shaped Reversal:  PATTERN (strt down+ up+)", size=12, fill=t["title"], weight="600"))
+
+    # Time series points: (x_idx, price, role)
+    pts = [
+        (0, 102, "none"),
+        (1, 104, "strt"),
+        (2, 97, "down"),
+        (3, 89, "down"),
+        (4, 83, "down"),
+        (5, 91, "up"),
+        (6, 99, "up"),
+        (7, 105, "up"),
+        (8, 103, "none"),
+        (9, 104, "none"),
+    ]
+    gx0, gx1 = px + 46, px + pw - 22
+    gy0, gy1 = py + 56, py + ph - 42
+
+    def map_x(i):
+        return gx0 + (i / 9.0) * (gx1 - gx0)
+
+    def map_y(v):
+        return gy1 - ((v - 78.0) / 34.0) * (gy1 - gy0)
+
+    # Grid lines
+    for pv in [80, 90, 100, 110]:
+        yy = map_y(pv)
+        parts.append(f'  <line x1="{gx0:.1f}" y1="{yy:.1f}" x2="{gx1:.1f}" y2="{yy:.1f}" stroke="{t["grid"]}" stroke-width="1"/>')
+        parts.append(text_el(gx0 - 8, yy + 3.5, f"${pv}", size=9.5, fill=t["sub"], anchor="end"))
+
+    # Highlighted match region (indices 1..7)
+    mx0 = map_x(1) - 12
+    mx1 = map_x(7) + 12
+    parts.append(f'  <rect x="{mx0:.1f}" y="{gy0-18:.1f}" width="{mx1-mx0:.1f}" height="{gy1-gy0+22:.1f}" rx="6" fill="{t["badge_bg"]}" opacity="0.55"/>')
+    parts.append(text_el((mx0 + mx1) / 2, gy0 - 5, "Matched V-Reversal ($83 bottom → $105 rebound)", size=10, fill=t["badge_fg"], weight="700", anchor="middle"))
+
+    # Polyline segments colored by direction
+    for idx in range(len(pts) - 1):
+        i0, v0, r0 = pts[idx]
+        i1, v1, r1 = pts[idx + 1]
+        seg_col = t["peer4"] if r1 == "down" else (t["lex_cold"] if r1 == "up" else t["peer1"])
+        sw = "2.6" if r1 in ("down", "up") else "1.6"
+        parts.append(f'  <line x1="{map_x(i0):.1f}" y1="{map_y(v0):.1f}" x2="{map_x(i1):.1f}" y2="{map_y(v1):.1f}" stroke="{seg_col}" stroke-width="{sw}" stroke-linecap="round"/>')
+
+    # Dots + annotations
+    role_col = {"none": t["peer1"], "strt": t["lex"], "down": t["peer4"], "up": t["lex_cold"]}
+    for i, v, role in pts:
+        cx, cy = map_x(i), map_y(v)
+        r = "4.8" if role != "none" else "3.3"
+        parts.append(f'  <circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r}" fill="{role_col[role]}" stroke="{t["panel"]}" stroke-width="1.5"/>')
+        parts.append(text_el(cx, gy1 + 14, f"t{i+1}", size=9.5, fill=t["sub"], anchor="middle"))
+    parts.append(text_el(map_x(1), map_y(104) - 9, "strt", size=9.5, fill=t["lex"], weight="700", anchor="middle"))
+    parts.append(text_el(map_x(4), map_y(83) + 14, "down+", size=9.5, fill=t["peer4"], weight="700", anchor="middle"))
+    parts.append(text_el(map_x(7), map_y(105) - 9, "up+", size=9.5, fill=t["lex_cold"], weight="700", anchor="middle"))
+
+    # Mini legend at bottom of left panel
+    parts.append(draw_legend([("strt", t["lex"]), ("down+", t["peer4"]), ("up+", t["lex_cold"]), ("unmatched", t["peer1"])], px + 16, py + ph - 9, t))
+
+    # Right panel: Sessionization / Gaps & Islands PATTERN (strt cont*)
+    px, py, pw, ph = 468, 64, 350, 232
+    parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+    parts.append(text_el(px + 14, py + 22, "Sessionization:  PATTERN (strt cont*)", size=12, fill=t["title"], weight="600"))
+    parts.append(text_el(px + 14, py + 38, "DEFINE cont AS ts - prev(ts) <= 10", size=10.5, fill=t["sub"]))
+
+    tx0, tx1 = px + 24, px + pw - 24
+    ty = py + 128
+
+    def map_t(ts):
+        return tx0 + ((ts - 4.0) / 55.0) * (tx1 - tx0)
+
+    # Session highlight boxes (generous padding so titles fit comfortably inside)
+    s1x0, s1x1 = map_t(10) - 18, map_t(20) + 18
+    s2_mid = (map_t(45) + map_t(50)) / 2
+    s2_hw = max((map_t(50) - map_t(45)) / 2 + 24, 52.0)
+    s2x0, s2x1 = s2_mid - s2_hw, s2_mid + s2_hw
+    parts.append(f'  <rect x="{s1x0:.1f}" y="{ty-46:.1f}" width="{s1x1-s1x0:.1f}" height="76" rx="7" fill="{t["badge_bg"]}" stroke="{t["lex"]}" stroke-width="1.3"/>')
+    parts.append(text_el((s1x0 + s1x1) / 2, ty - 29, "Session 1 (n=3)", size=10.5, fill=t["badge_fg"], weight="700", anchor="middle"))
+    parts.append(f'  <rect x="{s2x0:.1f}" y="{ty-46:.1f}" width="{s2x1-s2x0:.1f}" height="76" rx="7" fill="{t["badge_bg"]}" stroke="{t["peer3"]}" stroke-width="1.3"/>')
+    parts.append(text_el((s2x0 + s2x1) / 2, ty - 29, "Session 2 (n=2)", size=10.5, fill=t["peer3"], weight="700", anchor="middle"))
+
+    # Timeline axis
+    parts.append(f'  <line x1="{tx0:.1f}" y1="{ty:.1f}" x2="{tx1:.1f}" y2="{ty:.1f}" stroke="{t["border"]}" stroke-width="2"/>')
+    # Gap callout between Session 1 box and Session 2 box
+    gx_mid = (s1x1 + s2x0) / 2
+    parts.append(f'  <line x1="{s1x1+4:.1f}" y1="{ty-12:.1f}" x2="{s2x0-4:.1f}" y2="{ty-12:.1f}" stroke="{t["peer4"]}" stroke-width="1.4" stroke-dasharray="3,2"/>')
+    parts.append(text_el(gx_mid, ty - 18, "gap 25 (> 10)", size=10, fill=t["peer4"], weight="700", anchor="middle"))
+
+    # Event nodes
+    events = [(10, "strt", t["lex"]), (14, "cont", t["lex_cold"]), (20, "cont", t["lex_cold"]), (45, "strt", t["peer3"]), (50, "cont", t["lex_cold"])]
+    for ts, role, col in events:
+        ex = map_t(ts)
+        parts.append(f'  <circle cx="{ex:.1f}" cy="{ty:.1f}" r="5.5" fill="{col}" stroke="{t["panel"]}" stroke-width="1.5"/>')
+        parts.append(text_el(ex, ty + 18, str(ts), size=10, fill=t["label"], weight="600", anchor="middle"))
+        parts.append(text_el(ex, ty - 10, role, size=9, fill=col, weight="700", anchor="middle"))
+
+    # Output rows summary at bottom of right panel
+    parts.append(text_el(px + 14, py + ph - 34, "Returned summary rows (ONE ROW PER MATCH):", size=10, fill=t["sub"], weight="600"))
+    parts.append(text_el(px + 14, py + ph - 16, "sid=1: n=3, t0=10, t1=20   ·   sid=2: n=2, t0=45, t1=50", size=10.5, fill=t["label"], weight="600"))
+
+    return svg_wrap(w, h, "\n".join(parts), t)
+
+
 GENERATORS = {
     "lexell-http": make_http_chart,
     "lexell-compile": make_compile_chart,
@@ -464,6 +577,7 @@ GENERATORS = {
     "lexdb-oltp": make_lexdb_oltp_chart,
     "lexdb-graph": make_lexdb_graph_chart,
     "lexdb-mv-skip": make_lexdb_mv_skip_chart,
+    "lexdb-match-recognize": make_lexdb_match_recognize_chart,
 }
 
 
