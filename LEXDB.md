@@ -97,16 +97,19 @@ COMMIT;
 ```
 
 ```mermaid
-sequenceDiagram
-    participant Prod as Producer
-    participant DB as LexDB (event + consumer tables)
-    participant Cons as Consumer Task
+flowchart LR
+    subgraph typical["Typical Stack: Separate Message Broker"]
+        p1["Producer"] --> db1["Database"]
+        p1 -.->|"dual-write / outbox"| mq["Kafka / RabbitMQ"]
+        mq --> c1["Consumer"]
+        c1 --> db1
+    end
 
-    Cons->>DB: SELECT ... WHERE seq > $1 WAIT 30 SECONDS
-    Note over Cons,DB: No new rows yet — task parks (zero polling)
-    Prod->>DB: INSERT INTO event ... + COMMIT
-    DB-->>Cons: Wakes task immediately with new rows
-    Cons->>DB: UPDATE consumer SET last_seen = $2 + COMMIT
+    subgraph lexwait["With LexDB: SELECT ... WAIT (no broker)"]
+        p2["Producer"] -->|"INSERT + COMMIT"| db2["LexDB<br/>event + consumer tables"]
+        db2 -->|"wakes parked task<br/>(zero polling)"| c2["Consumer"]
+        c2 -->|"UPDATE offset + COMMIT<br/>(same ACID txn)"| db2
+    end
 ```
 
 On read replicas, PostgreSQL 19's **`WAIT FOR LSN`** gives clients zero-polling read-your-writes consistency: wait for a replica to replay the master's commit position (`WAIT FOR LSN '0/00000005' WITH (TIMEOUT '1s')`) before running your read.
