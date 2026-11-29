@@ -36,6 +36,12 @@ Method: **fixed 3.8 GHz clock** (`/sys/devices/system/cpu/cpufreq/boost = 0`, `s
 
 Rust (rustc with cargo) is the reference here: it is the compiled-language toolchain that the microbenchmark ports use.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexell-compile-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexell-compile-light.svg">
+  <img alt="Lexell vs Rust compile time and executable size at fixed 3.8 GHz" src="lexell/docs/charts/lexell-compile-light.svg">
+</picture>
+
 From `bench/compile.py -n 3` at fixed 3.8 GHz. The Rust toolchain sizes are missing: the sizing
 step fails on a broken system symlink.
 
@@ -311,6 +317,12 @@ checksums for most cases, so those cases cannot be compared. The format cases pr
 the same checksum in Lexell and Java (the 19-digit format case also in .NET).
 
 ### HTTP/1.1 server
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexell-http-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexell-http-light.svg">
+  <img alt="Lexell HTTP/1.1, HTTP/2, and HTTP/3 throughput vs Go and Node.js at fixed 3.8 GHz" src="lexell/docs/charts/lexell-http-light.svg">
+</picture>
 
 Go's `net/http` and Node.js's `http` module are the references: plain servers
 that answer `GET /` with the same body as Lexell's `cmd/httpd.lxl` (native).

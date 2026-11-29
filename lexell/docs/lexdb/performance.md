@@ -14,6 +14,18 @@ For a high-level introduction to LexDB's architecture, features, and performance
 
 ## Headline summary
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../charts/lexdb-olap-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../charts/lexdb-olap-light.svg">
+  <img alt="LexDB vs PostgreSQL 18.6 warm and true disk-cold analytical benchmark wall times at fixed 3.8 GHz" src="../charts/lexdb-olap-light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../charts/lexdb-oltp-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../charts/lexdb-oltp-light.svg">
+  <img alt="LexDB vs PostgreSQL 18.6 durable OLTP updates and 3-replica point selects at fixed 3.8 GHz" src="../charts/lexdb-oltp-light.svg">
+</picture>
+
 | Area | LexDB | PostgreSQL 18 | Result |
 |---|---:|---:|---|
 | **TPC-H SF1** (22 queries, 4 cores via `par.map`) | **3,148 ms** *(4,642 ms CPU)* | 9,229 ms (4 proc) *(15,503 ms 1c CPU)* | **2.93× faster** than 4-proc PG (`0.47` geomean, 18/22 faster; `q1` **251 ms** — **3.54×**, `q6` **97 ms** — **2.13×**, `q9` **317 ms** — **2.54×**, `q13` **223 ms** — **4.53×**, `q18` **100 ms** — **29.3×**); **3.34× less total CPU** (`0.35` geomean) |

@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""Generate clean, self-contained light and dark SVG benchmark charts for GitHub Markdown.
+
+All figures come from the fixed 3.8 GHz (cpu-boost off, LXL_HASH_SEED=42) measurements
+documented in PERFORMANCE.md, LEXDB.md, lexell/docs/lexdb/performance.md, and
+lexell/docs/lexdb/property-graphs.md.
+
+SVGs avoid <foreignObject>, external fonts, and <script> so they render reliably
+under GitHub's strict image CSP in both light and dark themes via <picture>.
+"""
+from html import escape
+from pathlib import Path
+
+OUT_DIR = Path(__file__).resolve().parent
+FONT = "system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif"
+
+THEMES = {
+    "light": {
+        "bg": "#ffffff",
+        "panel": "#f6f8fa",
+        "border": "#d0d7de",
+        "grid": "#e5e9ef",
+        "title": "#1f2328",
+        "sub": "#59636e",
+        "label": "#1f2328",
+        "val": "#1f2328",
+        "val_muted": "#59636e",
+        "lex": "#0969da",       # primary Lexell/LexDB blue
+        "lex_cold": "#1a7f37",  # secondary highlight green
+        "peer1": "#6e7781",     # neutral slate (PG / Go / Rust)
+        "peer2": "#bf8700",     # amber (Node.js / DuckPGQ)
+        "peer3": "#8250df",     # purple (Kuzu)
+        "peer4": "#cf222e",     # coral/red (Neo4j)
+        "badge_bg": "#ddf4ff",
+        "badge_fg": "#0550ae",
+    },
+    "dark": {
+        "bg": "#0d1117",
+        "panel": "#161b22",
+        "border": "#30363d",
+        "grid": "#21262d",
+        "title": "#e6edf3",
+        "sub": "#8b949e",
+        "label": "#e6edf3",
+        "val": "#e6edf3",
+        "val_muted": "#8b949e",
+        "lex": "#58a6ff",
+        "lex_cold": "#3fb950",
+        "peer1": "#8b949e",
+        "peer2": "#d29922",
+        "peer3": "#bc8cff",
+        "peer4": "#f85149",
+        "badge_bg": "#1f3a5f",
+        "badge_fg": "#79c0ff",
+    },
+}
+
+
+def svg_wrap(w: int, h: int, body: str, t: dict) -> str:
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" '
+        f'viewBox="0 0 {w} {h}" role="img">\n'
+        f'  <rect x="0.5" y="0.5" width="{w-1}" height="{h-1}" rx="10" '
+        f'fill="{t["bg"]}" stroke="{t["border"]}" stroke-width="1"/>\n'
+        f'{body}\n'
+        f'</svg>\n'
+    )
+
+
+def text_el(x, y, s, size=12, fill="#000", weight="400", anchor="start"):
+    return (
+        f'  <text x="{x:.1f}" y="{y:.1f}" font-family="{FONT}" '
+        f'font-size="{size}" font-weight="{weight}" fill="{fill}" '
+        f'text-anchor="{anchor}">{escape(s)}</text>'
+    )
+
+
+def draw_legend(items, x, y, t):
+    parts = []
+    cx = x
+    for label, color in items:
+        parts.append(f'  <rect x="{cx:.1f}" y="{y-9:.1f}" width="11" height="11" rx="2.5" fill="{color}"/>')
+        parts.append(text_el(cx + 16, y, label, size=11.5, fill=t["sub"], weight="500"))
+        cx += 28 + len(label) * 6.5
+    return "\n".join(parts)
+
+
+def make_http_chart(theme_name: str) -> str:
+    t = THEMES[theme_name]
+    w, h = 840, 410
+    groups = [
+        ("HTTP/1.1 (10 clients)", [("Lexell", 143.9, t["lex"]), ("Node.js", 109.0, t["peer2"]), ("Go net/http", 92.7, t["peer1"])], "1.55× Go · 1.32× Node"),
+        ("HTTP/1.1 (100 clients)", [("Lexell", 139.3, t["lex"]), ("Node.js", 109.3, t["peer2"]), ("Go net/http", 90.8, t["peer1"])], "1.53× Go · 1.27× Node"),
+        ("HTTP/2 h2c (10×10)", [("Lexell", 243.1, t["lex"]), ("Node.js", 88.4, t["peer2"]), ("Go net/http", 40.2, t["peer1"])], "6.05× Go · 2.75× Node"),
+        ("HTTP/2 TLS 1.3 (10×10)", [("Lexell", 202.6, t["lex"]), ("Node.js", 74.8, t["peer2"]), ("Go net/http", 38.2, t["peer1"])], "5.30× Go · 2.71× Node"),
+        ("HTTP/3 QUIC (1×100)", [("Lexell", 115.2, t["lex"]), ("Go quic-go", 90.9, t["peer1"])], "1.27× Go quic-go"),
+        ("HTTP/3 QUIC (10×10)", [("Lexell", 113.6, t["lex"]), ("Go quic-go", 74.2, t["peer1"])], "1.53× Go quic-go"),
+    ]
+    max_val = 260.0
+    left = 172
+    right = 665
+    bar_span = right - left
+    parts = [
+        text_el(22, 30, "Lexell HTTP/1.1, HTTP/2 & HTTP/3 Throughput vs Go and Node.js", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Requests/sec (thousands) on 1 core at fixed 3.8 GHz — higher is better · Lexell RSS 7.3–13.0 MB vs Node.js 155–163 MB", size=11.5, fill=t["sub"]),
+        draw_legend([("Lexell (native -O)", t["lex"]), ("Node.js 26.13", t["peer2"]), ("Go 1.27 (net/http, quic-go)", t["peer1"])], 22, 70, t),
+    ]
+    top = 86
+    bottom = 374
+    for tick in [0, 50, 100, 150, 200, 250]:
+        tx = left + (tick / max_val) * bar_span
+        parts.append(f'  <line x1="{tx:.1f}" y1="{top-4}" x2="{tx:.1f}" y2="{bottom}" stroke="{t["grid"]}" stroke-width="1"/>')
+        parts.append(text_el(tx, bottom + 16, f"{tick}k", size=10.5, fill=t["sub"], anchor="middle"))
+
+    y = top + 6
+    for gname, bars, note in groups:
+        bh = 10.5
+        gap = 3.5
+        gh = len(bars) * bh + (len(bars) - 1) * gap
+        parts.append(text_el(left - 12, y + gh / 2 + 4, gname, size=12, fill=t["label"], weight="600", anchor="end"))
+        for idx, (sname, val, col) in enumerate(bars):
+            by = y + idx * (bh + gap)
+            bw = max(2.0, (val / max_val) * bar_span)
+            parts.append(f'  <rect x="{left:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="3" fill="{col}"/>')
+            parts.append(text_el(left + bw + 6, by + bh - 1.5, f"{val:.1f}k", size=10.5, fill=t["val"] if idx == 0 else t["val_muted"], weight="600" if idx == 0 else "400"))
+        parts.append(text_el(w - 20, y + gh / 2 + 4, note, size=10.5, fill=t["badge_fg"], weight="600", anchor="end"))
+        y += gh + 16
+        if gname != groups[-1][0]:
+            parts.append(f'  <line x1="20" y1="{y-8:.1f}" x2="{w-20}" y2="{y-8:.1f}" stroke="{t["grid"]}" stroke-width="1" stroke-dasharray="3,3"/>')
+
+    return svg_wrap(w, h, "\n".join(parts), t)
+
+
+def make_compile_chart(theme_name: str) -> str:
+    t = THEMES[theme_name]
+    w, h = 840, 270
+    parts = [
+        text_el(22, 30, "Lexell vs Rust — Compile Time & Executable Size", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Native -O builds at fixed 3.8 GHz — lower is better · Compiler self-build: 864.1 ms (3.61 MB)", size=11.5, fill=t["sub"]),
+        draw_legend([("Lexell (lxlc)", t["lex"]), ("Rust 1.99.1 (cargo)", t["peer1"])], 22, 70, t),
+    ]
+
+    panels = [
+        (
+            22, 84, 388, 166,
+            "Compile Time (ms, lower is better)",
+            [
+                ("Hello world", 24.1, 58.6, "2.4× faster", 70.0),
+                ("9-program suite", 221.7, 4300.0, "19.4× faster", 4600.0),
+            ],
+            lambda v: f"{v:,.0f} ms" if v >= 1000 else f"{v:.1f} ms",
+        ),
+        (
+            430, 84, 388, 166,
+            "Executable Size (KB, lower is better)",
+            [
+                ("Hello world", 22, 330, "15.0× smaller", 380.0),
+                ("9 programs total", 219, 551, "2.5× smaller", 620.0),
+            ],
+            lambda v: f"{v:,.0f} KB",
+        ),
+    ]
+
+    for px, py, pw, ph, ptitle, rows, fmt in panels:
+        parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+        parts.append(text_el(px + 14, py + 22, ptitle, size=12.5, fill=t["title"], weight="600"))
+        ry = py + 44
+        bar_x = px + 112
+        bar_w = pw - 210
+        for label, lv, rv, badge, scale in rows:
+            parts.append(text_el(bar_x - 10, ry + 16, label, size=11.5, fill=t["label"], weight="600", anchor="end"))
+            # Lexell bar
+            lw = max(4.0, (lv / scale) * bar_w)
+            parts.append(f'  <rect x="{bar_x:.1f}" y="{ry:.1f}" width="{lw:.1f}" height="13" rx="3" fill="{t["lex"]}"/>')
+            parts.append(text_el(bar_x + lw + 6, ry + 10.5, fmt(lv), size=11, fill=t["val"], weight="700"))
+            # Rust bar
+            rw = max(4.0, (rv / scale) * bar_w)
+            parts.append(f'  <rect x="{bar_x:.1f}" y="{ry+17:.1f}" width="{rw:.1f}" height="13" rx="3" fill="{t["peer1"]}"/>')
+            parts.append(text_el(bar_x + rw + 6, ry + 27.5, fmt(rv), size=11, fill=t["val_muted"]))
+            # Badge
+            parts.append(text_el(px + pw - 12, ry + 10.5, badge, size=10.5, fill=t["badge_fg"], weight="700", anchor="end"))
+            ry += 56
+
+    return svg_wrap(w, h, "\n".join(parts), t)
+
+
+def make_lexdb_olap_chart(theme_name: str) -> str:
+    t = THEMES[theme_name]
+    w, h = 840, 326
+    parts = [
+        text_el(22, 30, "LexDB vs PostgreSQL 18.6 — Analytics Warm & True Disk-Cold", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Total suite wall time in seconds (4 physical cores, Social Graph 1c, fixed 3.8 GHz, no MVs) — lower is better", size=11.5, fill=t["sub"]),
+        draw_legend([("LexDB", t["lex"]), ("PostgreSQL 18.6 (4 proc)", t["peer1"])], 22, 70, t),
+    ]
+
+    panels = [
+        (
+            22, 84, 388, 222,
+            "Warm Cache (seconds, lower is better)",
+            [
+                ("TPC-H SF1 (22q)", 3.15, 9.23, "2.93× faster", 12.2),
+                ("ClickBench 1M (43q)", 4.25, 11.40, "2.68× faster", 12.2),
+                ("35 Analytic (1M)", 3.25, 4.77, "1.70× geomean", 12.2),
+            ],
+        ),
+        (
+            430, 84, 388, 222,
+            "True Disk-Cold (drop_caches=3 per trial)",
+            [
+                ("TPC-H SF1 (22q)", 12.48, 39.86, "3.19× faster", 42.0),
+                ("ClickBench 1M (43q)", 18.97, 21.83, "1.15× faster", 42.0),
+                ("Social Graph (11q, 1c)", 0.88, 8.15, "9.31× faster", 42.0),
+            ],
+        ),
+    ]
+
+    for px, py, pw, ph, ptitle, rows in panels:
+        parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+        parts.append(text_el(px + 14, py + 22, ptitle, size=12.5, fill=t["title"], weight="600"))
+        bar_x = px + 138
+        bar_w = pw - 214
+        ry = py + 44
+        for label, lv, pv, badge, scale in rows:
+            parts.append(text_el(bar_x - 10, ry + 13, label, size=11, fill=t["label"], weight="600", anchor="end"))
+            parts.append(text_el(bar_x - 10, ry + 27, badge, size=10, fill=t["badge_fg"], weight="600", anchor="end"))
+            lw = max(4.0, (lv / scale) * bar_w)
+            pw_bar = max(4.0, (pv / scale) * bar_w)
+            parts.append(f'  <rect x="{bar_x:.1f}" y="{ry:.1f}" width="{lw:.1f}" height="13" rx="3" fill="{t["lex"]}"/>')
+            parts.append(text_el(bar_x + lw + 6, ry + 10.5, f"{lv:.2f} s", size=11, fill=t["val"], weight="700"))
+            parts.append(f'  <rect x="{bar_x:.1f}" y="{ry+17:.1f}" width="{pw_bar:.1f}" height="13" rx="3" fill="{t["peer1"]}"/>')
+            parts.append(text_el(bar_x + pw_bar + 6, ry + 27.5, f"{pv:.2f} s", size=11, fill=t["val_muted"]))
+            ry += 56
+
+    return svg_wrap(w, h, "\n".join(parts), t)
+
+
+def make_lexdb_oltp_chart(theme_name: str) -> str:
+    t = THEMES[theme_name]
+    w, h = 840, 326
+    parts = [
+        text_el(22, 30, "LexDB vs PostgreSQL 18.6 — Durable OLTP Writes & 3-Replica Read Scaling", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Transactions/sec on 1M rows, 4 physical cores at fixed 3.8 GHz (fsync + synchronous commit on) — higher is better", size=11.5, fill=t["sub"]),
+        draw_legend([("LexDB (group commit / 3 replicas)", t["lex"]), ("PostgreSQL 18.6 (4 cores)", t["peer1"])], 22, 70, t),
+    ]
+
+    panels = [
+        (
+            22, 84, 388, 222,
+            "Durable Updates (pgbench, commits/s)",
+            [
+                ("1 client", 3.98, 1.61, "2.48×", 72.0),
+                ("8 clients", 18.09, 6.72, "2.69×", 72.0),
+                ("32 clients", 66.68, 25.04, "2.66×", 72.0),
+            ],
+            lambda v: f"{v:.1f}k/s",
+        ),
+        (
+            430, 84, 388, 222,
+            "Point Selects (1c & 3-Replica 32c, ops/s)",
+            [
+                ("pgbench 1c (1 proc)", 82.8, 64.3, "1.29×", 520.0),
+                ("pgbench 32c (3 rep)", 477.2, 321.3, "1.49×", 520.0),
+                ("sysbench 32c (3 rep)", 431.3, 334.1, "1.29×", 520.0),
+            ],
+            lambda v: f"{v:.1f}k/s",
+        ),
+    ]
+
+    for px, py, pw, ph, ptitle, rows, fmt in panels:
+        parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+        parts.append(text_el(px + 14, py + 22, ptitle, size=12.5, fill=t["title"], weight="600"))
+        bar_x = px + 136
+        bar_w = pw - 210
+        ry = py + 44
+        for label, lv, pv, badge, scale in rows:
+            parts.append(text_el(bar_x - 10, ry + 13, label, size=11, fill=t["label"], weight="600", anchor="end"))
+            parts.append(text_el(bar_x - 10, ry + 27, badge + " faster", size=10, fill=t["badge_fg"], weight="600", anchor="end"))
+            lw = max(4.0, (lv / scale) * bar_w)
+            pw_bar = max(4.0, (pv / scale) * bar_w)
+            parts.append(f'  <rect x="{bar_x:.1f}" y="{ry:.1f}" width="{lw:.1f}" height="13" rx="3" fill="{t["lex"]}"/>')
+            parts.append(text_el(bar_x + lw + 6, ry + 10.5, fmt(lv), size=11, fill=t["val"], weight="700"))
+            parts.append(f'  <rect x="{bar_x:.1f}" y="{ry+17:.1f}" width="{pw_bar:.1f}" height="13" rx="3" fill="{t["peer1"]}"/>')
+            parts.append(text_el(bar_x + pw_bar + 6, ry + 27.5, fmt(pv), size=11, fill=t["val_muted"]))
+            ry += 56
+
+    return svg_wrap(w, h, "\n".join(parts), t)
+
+
+def make_lexdb_graph_chart(theme_name: str) -> str:
+    t = THEMES[theme_name]
+    w, h = 840, 310
+    parts = [
+        text_el(22, 30, "LexDB SQL:2023 Property Graphs (GRAPH_TABLE) vs Relational & Graph Engines", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Total suite wall time on 1 core / 1 thread at fixed 3.8 GHz (exact result parity) — lower is better", size=11.5, fill=t["sub"]),
+    ]
+
+    # Left panel: Social Graph 11q (ms)
+    px, py, pw, ph = 22, 66, 388, 224
+    parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+    parts.append(text_el(px + 14, py + 22, "Social Graph 11q (1.1M edges, ms)", size=12.5, fill=t["title"], weight="600"))
+    social = [
+        ("LexDB (#1)", 487.6, t["lex"], "1.0×"),
+        ("DuckDB + DuckPGQ", 962.2, t["peer2"], "1.97×"),
+        ("Kùzu 0.11.3", 1367.4, t["peer3"], "2.80×"),
+        ("PostgreSQL 18", 5660.5, t["peer1"], "11.6×"),
+    ]
+    bar_x = px + 130
+    bar_w = pw - 216
+    ry = py + 44
+    for name, val, col, mult in social:
+        bw = max(6.0, (val / 5800.0) * bar_w)
+        is_lex = name.startswith("LexDB")
+        parts.append(text_el(bar_x - 10, ry + 14, name, size=11.5, fill=t["label"], weight="700" if is_lex else "500", anchor="end"))
+        parts.append(f'  <rect x="{bar_x:.1f}" y="{ry+2:.1f}" width="{bw:.1f}" height="16" rx="3.5" fill="{col}"/>')
+        vtxt = f"{val:,.1f} ms" if is_lex else f"{val:,.0f} ms ({mult})"
+        parts.append(text_el(bar_x + bw + 6, ry + 14, vtxt, size=10.5, fill=t["val"] if is_lex else t["val_muted"], weight="700" if is_lex else "400"))
+        ry += 42
+
+    # Right panel: LDBC LSQB SF1 (seconds)
+    px, py, pw, ph = 430, 66, 388, 224
+    parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+    parts.append(text_el(px + 14, py + 22, "LDBC LSQB SF1 (22.2M edges, seconds)", size=12.5, fill=t["title"], weight="600"))
+    lsqb = [
+        ("DuckPGQ (+FK, mem)", 4.56, t["peer2"], "in-mem"),
+        ("LexDB (#1 disk DB)", 8.63, t["lex"], "1.0×"),
+        ("PG 18 (8/9, Q9 T/O)", 98.10, t["peer1"], "8/9"),
+        ("Kùzu 0.11.3", 104.96, t["peer3"], "12.2×"),
+        ("Neo4j 5.26 CE", 156.04, t["peer4"], "18.1×"),
+    ]
+    bar_x = px + 132
+    bar_w = pw - 220
+    ry = py + 40
+    for name, val, col, note in lsqb:
+        bw = max(6.0, (val / 162.0) * bar_w)
+        is_lex = name.startswith("LexDB")
+        parts.append(text_el(bar_x - 10, ry + 13, name, size=11, fill=t["label"], weight="700" if is_lex else "500", anchor="end"))
+        parts.append(f'  <rect x="{bar_x:.1f}" y="{ry+2:.1f}" width="{bw:.1f}" height="14" rx="3" fill="{col}"/>')
+        vtxt = f"{val:.2f} s" if is_lex else f"{val:.1f} s ({note})"
+        parts.append(text_el(bar_x + bw + 6, ry + 13, vtxt, size=10.5, fill=t["val"] if is_lex else t["val_muted"], weight="700" if is_lex else "400"))
+        ry += 35
+
+    return svg_wrap(w, h, "\n".join(parts), t)
+
+
+GENERATORS = {
+    "lexell-http": make_http_chart,
+    "lexell-compile": make_compile_chart,
+    "lexdb-olap": make_lexdb_olap_chart,
+    "lexdb-oltp": make_lexdb_oltp_chart,
+    "lexdb-graph": make_lexdb_graph_chart,
+}
+
+
+def main():
+    for name, fn in GENERATORS.items():
+        for theme in ("light", "dark"):
+            out = OUT_DIR / f"{name}-{theme}.svg"
+            out.write_text(fn(theme), encoding="utf-8")
+            print(f"wrote {out.name} ({out.stat().st_size} bytes)")
+
+
+if __name__ == "__main__":
+    main()

@@ -152,6 +152,12 @@ To measure property graph performance apples-to-apples against both a relational
 
 ### Results (median ms, single core / single thread, `cpu-boost off`)
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../charts/lexdb-graph-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../charts/lexdb-graph-light.svg">
+  <img alt="LexDB SQL:2023 property graphs vs PostgreSQL 18, DuckPGQ, Kuzu, and Neo4j at fixed 3.8 GHz" src="../charts/lexdb-graph-light.svg">
+</picture>
+
 | Query | Pattern | LexDB (warm) | LexDB (cold) | PG 18 (1 core) | DuckPGQ (1T) | Kùzu (1T) | LexDB / PG1 | LexDB / DuckPGQ | LexDB / Kùzu |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | **G1** | 1-hop neighborhood + weight sum | **0.29 ms** | 0.51 ms | **0.20 ms** | 1.28 ms | 1.20 ms | 1.48× | **0.23×** | **0.25×** |

@@ -22,11 +22,55 @@ LexDB follows the exact same **shared-nothing** architecture as the [Lexell lang
 - **Strong consistency without blocking.** Read-write transactions run at `SERIALIZABLE` isolation by default (with opt-in `READ COMMITTED` in the PostgreSQL door). Read-only queries run against clean snapshots: readers never block writers, and writers never block readers.
 - **Scale reads across cores with read replicas.** Just as Lexell services scale across cores with separate worker processes, LexDB scales reads with shared-nothing read-replica processes (`lexdb ./data --replicas 3`). Replicas follow the master's write-ahead log in real time — staying within **0.17–0.20 ms median / 0.34–0.37 ms p99** under heavy mixed load — and route read-only clients using each protocol's native mechanism (`target_session_attrs`, `ApplicationIntent=ReadOnly`, Oracle read-only service).
 
+```mermaid
+flowchart LR
+    subgraph doors["Three Native Wire Protocols"]
+        pgc["PostgreSQL Clients<br/>psql, libpq, JDBC, psycopg<br/>pgwire :5433"]
+        tdsc["SQL Server Clients<br/>sqlcmd, EF Core, ODBC<br/>TDS :1433"]
+        tnsc["Oracle Clients<br/>SQLcl, ODP.NET, oracledb<br/>TNS :1521"]
+    end
+
+    subgraph primary["Primary Process (Core 0 — 1 io_uring thread, zero locks)"]
+        loop["Cooperative Sessions<br/>& Group Commit"]
+        store["Copy-on-Write Columnar<br/>B+trees (data.lxdb + WAL)"]
+        par["par.map Pure Workers<br/>(4-core AVX2 analytics)"]
+        loop --> store
+        loop --> par
+        par --> store
+    end
+
+    subgraph replicas["Shared-Nothing Read Replicas (Cores 1..3)"]
+        r1["Replica 1 Process<br/>own event loop & cache"]
+        r2["Replica 2 Process<br/>own event loop & cache"]
+        r3["Replica 3 Process<br/>own event loop & cache"]
+    end
+
+    pgc -->|"reads & writes"| primary
+    tdsc -->|"reads & writes"| primary
+    tnsc -->|"reads & writes"| primary
+    pgc -.->|"read-only routing"| replicas
+    tdsc -.->|"ApplicationIntent=ReadOnly"| replicas
+    tnsc -.->|"read-only service"| replicas
+    store -->|"real-time WAL stream<br/>(0.17–0.20 ms p50 lag)"| r1
+    store -->|"real-time WAL stream"| r2
+    store -->|"real-time WAL stream"| r3
+```
+
 ---
 
 ## Standout features you rarely find together
 
-Beyond standard relational SQL (joins, CTEs, subqueries, window functions, secondary B+tree indexes, foreign keys, views, stored procedures and functions, roles, and fast native bulk loading via `COPY`, `bcp`/`SqlBulkCopy`, and Oracle array DML), LexDB ships several rare SQL capabilities — many of them unavailable in PostgreSQL or SQL Server today:
+Beyond standard relational SQL (joins, CTEs, subqueries, window functions, secondary B+tree indexes, foreign keys, views, stored procedures and functions, roles, and fast native bulk loading via `COPY`, `bcp`/`SqlBulkCopy`, and Oracle array DML), LexDB ships several rare SQL capabilities — many of them unavailable in PostgreSQL or SQL Server today — all powered directly by one storage engine with zero ETL:
+
+```mermaid
+flowchart TB
+    core["Single CoW Columnar B+tree Engine<br/>(data.lxdb + WAL, MVCC snapshots)"]
+    core --> oltp["OLTP & Assertions<br/>Group commit, SERIALIZABLE / RC,<br/>CREATE ASSERTION across all 3 doors"]
+    core --> olap["Vectorized Analytics<br/>AVX2 columnar scans, zone maps,<br/>skipping indexes & 4-core par.map"]
+    core --> mvs["Incremental Materialized Views<br/>FAST updates (under 1 ms), realtime deltas,<br/>HLL++/t-digest & transparent rewrite"]
+    core --> wait["Transactional Event Streams<br/>SELECT ... WAIT n SECONDS<br/>& replica WAIT FOR LSN"]
+    core --> graph["SQL:2023 Property Graphs<br/>GRAPH_TABLE, ANY SHORTEST,<br/>bidirectional BFS & cached CSR"]
+```
 
 ### 1. Database-wide `CREATE ASSERTION` across all three doors
 
@@ -129,7 +173,13 @@ All comparisons below are measured apples-to-apples against **PostgreSQL 18.6** 
 
 ### 1. OLTP writes and read scaling
 
-On durable transactional writes, LexDB's lock-free `io_uring` event loop with group commit sustains **2.48–2.68×** PostgreSQL's update throughput with sub-millisecond commit latency. Because a single LexDB process runs SQL on one thread, scaling read concurrency works by launching shared-nothing read replicas (`--replicas 3` on 4 cores — the same 4-core budget as PostgreSQL):
+On durable transactional writes, LexDB's lock-free `io_uring` event loop with group commit sustains **2.48–2.69×** PostgreSQL's update throughput with sub-millisecond commit latency. Because a single LexDB process runs SQL on one thread, scaling read concurrency works by launching shared-nothing read replicas (`--replicas 3` on 4 cores — the same 4-core budget as PostgreSQL):
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexdb-oltp-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexdb-oltp-light.svg">
+  <img alt="LexDB vs PostgreSQL 18.6 durable OLTP updates and 3-replica point selects at fixed 3.8 GHz" src="lexell/docs/charts/lexdb-oltp-light.svg">
+</picture>
 
 | OLTP workload (1M rows, 3.8 GHz) | LexDB | PostgreSQL 18 | Takeaway |
 |---|---:|---:|---|
@@ -143,6 +193,12 @@ On durable transactional writes, LexDB's lock-free `io_uring` event loop with gr
 
 With **no materialized views and no explicit skipping indexes**, LexDB's AVX2-vectorized columnar engine — using pure `par.map` worker threads across the same 4-core budget as PostgreSQL for large scans, hash-join probes, and aggregations while keeping small tables and low-compute scans single-threaded — beats 4-process PostgreSQL across every analytical suite and bulk load:
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexdb-olap-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexdb-olap-light.svg">
+  <img alt="LexDB vs PostgreSQL 18.6 warm and true disk-cold analytical benchmark wall times at fixed 3.8 GHz" src="lexell/docs/charts/lexdb-olap-light.svg">
+</picture>
+
 | OLAP & load workload (3.8 GHz) | LexDB | PostgreSQL 18 | Takeaway |
 |---|---:|---:|---|
 | **TPC-H SF1** (22 queries, 4 cores via `par.map`) | **3.15 s** *(4.64 s CPU)* | 9.23 s (4 proc) *(15.50 s 1c CPU)* | **2.93× faster** than 4-process PG overall (`0.47×` geomean, 18/22 faster; `q1` **251 ms** — **3.54×**, `q6` **97 ms** — **2.13×**, `q9` **317 ms** — **2.54×**, `q13` **223 ms** — **4.53×**, `q18` **100 ms** — **29.3×**); **3.34× less total CPU** |
@@ -154,6 +210,12 @@ With **no materialized views and no explicit skipping indexes**, LexDB's AVX2-ve
 ### 3. Property graphs (SQL/PGQ)
 
 Measured single-core / single-thread (`cpu-boost off`, 3.8 GHz) with 100% exact result parity across relational and dedicated graph engines:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexdb-graph-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexdb-graph-light.svg">
+  <img alt="LexDB SQL:2023 property graphs vs PostgreSQL 18, DuckPGQ, Kuzu, and Neo4j at fixed 3.8 GHz" src="lexell/docs/charts/lexdb-graph-light.svg">
+</picture>
 
 | Graph benchmark (1 core / 1 thread) | LexDB | PostgreSQL 18 | DuckDB 2.0 + DuckPGQ | Kùzu 0.11 | Neo4j 5.26 CE |
 |---|---:|---:|---:|---:|---:|

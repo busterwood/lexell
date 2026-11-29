@@ -5,7 +5,7 @@ Lexell is a memory-safe language that compiles in milliseconds and produces smal
 - **Memory safe, without a garbage collector.** Every value has one owner, and the compiler checks that a borrow never outlives what it borrows, so there is no use after free and no double free. Memory is released as soon as its owner goes away: no collector, no pauses, and a small footprint (2–31 MB peak in the benchmarks, where the JVM takes 51 MB–1.4 GB). Reference counting is there when you ask for it (`rc T`).
 - **No nulls, no unchecked memory access.** A value that may be missing is an `Option`, and the compiler makes you handle the missing case. Indexes are bounds-checked, and integer overflow stops the program instead of wrapping silently. There is no pointer arithmetic and no `unsafe` block; the only unchecked code is a call into a C library declared `extern`, which the standard library wraps.
 - **No data races, and scaling by sharing nothing.** A server handles thousands of connections as cooperative tasks on one thread, written as plain sequential code, with no threads, locks or `async`. One thread per process is a performance choice as well as a safety one: to use more cores you run more processes that share nothing, as nginx does, so adding cores adds no locks and no contention (see [concurrency](#concurrency-without-threads-or-locks)).
-- **A quick feedback loop.** Hello world compiles in 20 ms, against 58 ms for Rust, and the nine benchmark programs in 181 ms, against 3.41 s.
+- **A quick feedback loop.** Hello world compiles in 24 ms, against 59 ms for Rust, and the nine benchmark programs in 222 ms, against 4.30 s (at fixed 3.8 GHz).
 - **Small, fast executables.** The compiler writes Linux executables directly. Hello world is 22 KB, against Rust's 330 KB, and the generated normal (scalar) code is faster than Rust's on 11 of the 19 [benchmarks](#performance) they share, and level on two more.
 - **Built for modern Linux, without legacy baggage.** Rather than targeting decades-old baselines, the native backend assumes Linux `x86-64-v3` (AVX2, BMI2, CRC32C) out of the box with built-in explicit `vector[T]` SIMD types, and the event loop uses `io_uring` natively for sockets and files with an automatic `epoll` fallback on older kernels or restricted containers.
 
@@ -21,18 +21,30 @@ I wanted the quick edit–compile–run loop I remember from Turbo Pascal, with 
 
 ## Performance
 
-Measured on an AMD Ryzen 7 8745HS running Linux 7.2 (28 November 2026). Full tables, caveats and reproduction steps are in the [performance report](PERFORMANCE.md) and [LexDB performance](lexell/docs/lexdb/performance.md).
+Measured on an AMD Ryzen 7 8745HS running Linux 7.2 at a fixed 3.8 GHz clock (`cpu-boost off`, 28 November 2026). Full tables, caveats and reproduction steps are in the [performance report](PERFORMANCE.md) and [LexDB performance](lexell/docs/lexdb/performance.md).
 
-| Area | Headline result | Details |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexell-compile-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexell-compile-light.svg">
+  <img alt="Lexell vs Rust compile time and executable size at fixed 3.8 GHz" src="lexell/docs/charts/lexell-compile-light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexell-http-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexell-http-light.svg">
+  <img alt="Lexell HTTP/1.1, HTTP/2, and HTTP/3 throughput vs Go and Node.js at fixed 3.8 GHz" src="lexell/docs/charts/lexell-http-light.svg">
+</picture>
+
+| Area | Headline result (fixed 3.8 GHz) | Details |
 |---|---|---|
-| Compile time | Hello world in 20 ms (2.9× faster than Rust); 9-program suite in 181 ms (19× faster) | [PERFORMANCE.md](PERFORMANCE.md) |
-| Generated code (`-O`, scalar) | Ahead of Rust on 11 of 19 shared normal benchmarks (level on 2); ahead of warmed-up Java on 10 of 20 (level on 1) | [PERFORMANCE.md](PERFORMANCE.md) |
-| Explicit SIMD (`vector[T]`) | 1.15–3.45× faster than scalar Lexell; ahead of Rust `unsafe` AVX2 on `sieve_vec`, within 2–5% on `bitpack_vec`, `dot_vec`, & `array_vec`; ahead of or level with Java Vector API on 4 of 5 | [PERFORMANCE.md](PERFORMANCE.md) |
-| Peak memory | 2–31 MB across 19 of 20 benchmarks (vs. 51 MB–2.38 GB on the JVM) | [PERFORMANCE.md](PERFORMANCE.md) |
-| HTTP/1.1, HTTP/2 & HTTP/3 server | Up to 203k req/s HTTP/1.1, 367k req/s (`h2c`), 313k req/s HTTP/2 TLS, and 140k req/s pure-Lexell HTTP/3 (QUIC v1) on 1 core — 1.6–6.7× Go `net/http`, 1.1–3.5× Node.js, and 1.13–1.47× Go `quic-go/http3` at 7–13 MB RSS | [PERFORMANCE.md](PERFORMANCE.md) |
-| CLI tools & parsers | Faster than Go's `regexp`, `jq`, `eza`, GNU `grep` (ahead of `rg` on `grep -c`), multi-threaded GNU `sort`, `cmark` on repo/example Markdown, and Python JSON | [PERFORMANCE.md](PERFORMANCE.md) |
+| Compile time | Hello world in 24.1 ms (2.4× faster than Rust); 9-program suite in 221.7 ms (19.4× faster) | [PERFORMANCE.md](PERFORMANCE.md) |
+| Generated code (`-O`, scalar) | Ahead of Rust on 11 of 19 shared normal benchmarks (level on 2); ahead of warmed-up Java on 11 of 20 (level on 1) | [PERFORMANCE.md](PERFORMANCE.md) |
+| Explicit SIMD (`vector[T]`) | Up to 3.02× faster than scalar Lexell; ahead of Rust `unsafe` AVX2 on `sieve_vec`, level on `dot_vec`, within 1–3% on `bitpack_vec` & `array_vec`; ahead of or level with Java Vector API on 3 of 5 | [PERFORMANCE.md](PERFORMANCE.md) |
+| Peak memory | 2–31 MB across 19 of 20 benchmarks (vs. 51 MB–2.26 GB on the JVM) | [PERFORMANCE.md](PERFORMANCE.md) |
+| HTTP/1.1, HTTP/2 & HTTP/3 server | Up to 144k req/s HTTP/1.1, 243k req/s (`h2c`), 203k req/s HTTP/2 TLS, and 115k req/s pure-Lexell HTTP/3 (QUIC v1) on 1 core — 1.3–6.05× Go, 1.3–2.75× Node.js at 7.3–13.0 MB RSS | [PERFORMANCE.md](PERFORMANCE.md) |
+| CLI tools & parsers | Faster than Go's `regexp`, `jq`, `eza`, GNU `grep`, multi-threaded GNU `sort`, `cmark` on spec examples, and Python JSON | [PERFORMANCE.md](PERFORMANCE.md) |
 | 38-digit `Decimal` | Faster than .NET `Decimal` on every operation and Java `BigDecimal` on 9 of 10 | [PERFORMANCE.md](PERFORMANCE.md) |
-| LexDB vs. PostgreSQL 18 | **2.47–2.88× faster** than 4-core PostgreSQL on ClickBench and TPC-H analytics (43/43 ClickBench queries faster, 3.32–3.41× less total CPU), 2.48–2.68× durable updates (`pgbench`), 1.42–1.46× 4-core OLTP reads via replicas | [LexDB performance](lexell/docs/lexdb/performance.md) |
+| LexDB vs. PostgreSQL 18 | **2.68–2.93× faster** than 4-core PostgreSQL on ClickBench and TPC-H warm (**1.15–3.19×** disk-cold), **43/43** ClickBench warm faster, 2.48–2.69× durable updates (`pgbench`), 1.48–1.49× 4-core OLTP reads via 3 replicas | [LEXDB.md](LEXDB.md) · [full report](lexell/docs/lexdb/performance.md) |
 
 Where others are ahead: Rust leads on floating-point (`nbody`), sorting with closures, the bytecode interpreter, byte tokenizing, scalar `bitpack`, hash aggregation, and `matmul_vec`; Java leads on allocation-heavy microbenchmarks, scalar matrix multiplication, and `dot_vec`; PostgreSQL leads on single-process multi-threaded reads and high-concurrency multi-statement read-write transactions. See the linked reports for the full breakdown.
 
@@ -47,6 +59,53 @@ Only one task runs at a time, and a task can only be switched out where it waits
 A single thread is not a limitation to be fixed later. On a multicore machine, threads that share memory pay for it all the time: in locks, in atomic counters, and in cache lines passed back and forth between cores. Those costs grow as cores are added. The fastest servers avoid them by sharing nothing between cores: nginx runs one process per core, Redis executes commands on one thread, and LMAX matched millions of orders a second on one. A Lexell process pays none of these costs. Reference counts are plain increments, the allocator takes no lock, and nothing waits for another core.
 
 To use more cores, run more processes. Each worker has its own event loop, memory and connections, and they share nothing but the database, so adding a core adds capacity without adding a lock. A crash stops one worker, not the server. `task.workers` starts the workers, restarts any that crash and stops them together. What you give up is memory that every core reads and writes, such as one in-process cache for all workers. Keep that state in the database or Redis, where it is shared safely already. For CPU-bound work on one batch, `par.map` spreads a closure that the compiler has proved pure over a pool of threads ([design](lexell/design/parallel.md)).
+
+```mermaid
+flowchart TB
+    clients["HTTP/1.1, HTTP/2 & HTTP/3 Clients"] --> kernel["Linux Kernel SO_REUSEPORT (:8080)"]
+    kernel --> w1
+    kernel --> w2
+    kernel --> wn
+
+    subgraph w1["Worker 1 (Core 0 — own process)"]
+        ev1["Single-threaded io_uring event loop"]
+        t1["Lightweight tasks (1 per conn/stream)<br/>Private heap & DB pool — zero locks"]
+        ev1 --- t1
+    end
+
+    subgraph w2["Worker 2 (Core 1 — own process)"]
+        ev2["Single-threaded io_uring event loop"]
+        t2["Lightweight tasks (1 per conn/stream)<br/>Private heap & DB pool — zero locks"]
+        ev2 --- t2
+    end
+
+    subgraph wn["Worker N (Core N-1 — own process)"]
+        evn["Single-threaded io_uring event loop"]
+        tn["Lightweight tasks (1 per conn/stream)<br/>Private heap & DB pool — zero locks"]
+        evn --- tn
+    end
+
+    w1 --> state["Shared External State<br/>(LexDB / PostgreSQL / Redis)"]
+    w2 --> state
+    wn --> state
+```
+
+Inside each worker process, sequential handlers yield automatically on `io_uring` waits without `async`/`await` or locks:
+
+```mermaid
+sequenceDiagram
+    participant T1 as Task 1 (GET /orders)
+    participant Loop as Event Loop (1 thread, io_uring)
+    participant T2 as Task 2 (GET /orders)
+    participant DB as Database Socket
+
+    T1->>Loop: c.conn().query(...) — parks on I/O
+    Loop->>DB: submit async read/write via io_uring
+    Loop->>T2: resume Task 2 on the same thread
+    T2->>Loop: send response / wait for next request
+    DB-->>Loop: io_uring completion ready
+    Loop->>T1: resume Task 1 with rows — zero locks
+```
 
 This web server runs that way on four cores:
 
