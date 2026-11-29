@@ -163,7 +163,19 @@ Measured single-core / single-thread (`cpu-boost off`, 3.8 GHz) with 100% exact 
 
 On the **11-query social-graph suite** (local traversals, triangles, and shortest paths), LexDB is the **fastest of all four engines** (`487.6 ms` total — **1.97× faster than DuckPGQ**, **2.80× faster than Kùzu**, **11.61× faster than PG1**; `0.44 ms` warm / `0.72 ms` cold 5-hop shortest path, `213.1 ms` 1M-edge triangles; geomean **7.57×** vs PG1, **2.97×** vs DuckPGQ, **5.68×** vs Kùzu). On **LDBC LSQB** (pure full-graph analytical pattern counting), in-memory DuckDB 2.0 + DuckPGQ (with matching `PRIMARY KEY` / `FOREIGN KEY` constraints) leads overall, while LexDB is **#2 overall and #1 among disk-backed transactional & graph databases** (`8.63 s` at SF1), beating PostgreSQL 18 (**7.42×** geomean on completed queries), Kùzu (**3.66×** geomean, **12.16×** total), and Neo4j Community (**14.51×** geomean, **18.07×** total), and ranking **#1 fastest of all five engines** on `Q6` at both SF1 (`122.9 ms` — **4.63× faster than DuckPGQ+FK**) and SF0.1 (`12.1 ms` — **1.62× faster than DuckPGQ+FK**). See **[Property graphs in LexDB](lexell/docs/lexdb/property-graphs.md)** for full query-by-query tables and methodology.
 
-**True disk-cold I/O (`drop_caches=3` before every query):** On cold NVMe runs, LexDB's single-file columnar storage + parallel slab `io_uring` read-ahead + `par.map` page decode beats PostgreSQL 18 across all three flagship cold suites: **3.19× faster on TPC-H SF1** (`12.48 s` vs `39.86 s`, **18/22** queries faster, up to `16.7×` on `q20`), **9.31× faster on Social Graph 11q** (`875.8 ms` vs `8,150.6 ms`, **11/11** queries faster), and **1.15× faster on 105-column ClickBench 1M** (`18.97 s` vs `21.83 s`, **26/43** queries faster, up to `2.78×` on `q28`); meanwhile, cold first-touch queries on tables with explicit skipping indexes load only queried companion index trees lazily (`720–1,149 ms` on ClickBench `q19`–`q23`, see [LexDB performance](lexell/docs/lexdb/performance.md#true-disk-cold-benchmarks-drop_caches3)).
+### 4. True disk-cold NVMe benchmarks (`drop_caches=3`)
+
+To isolate true disk-cold NVMe I/O (`btrfs` over LUKS), each server was stopped, `sync` + `echo 3 > /proc/sys/vm/drop_caches` was run, and a fresh server started before **every** single query trial (median of 3 cold runs at fixed 3.8 GHz, `cpu-boost off`, pinned identically to the warm runs):
+
+| Cold suite (OS cache flushed per trial) | LexDB (warm → cold) | PostgreSQL 18 cold | LexDB / PG cold | Highlights |
+|---|---:|---:|---:|---|
+| **TPC-H SF1** (22 queries, 4c vs 4p) | `3.15 s` → **12.48 s** | 39.86 s | **0.31×** (**3.19× faster**, **18/22**) | `q20` **355.5 vs 5,943.7 ms** (**16.7×**), `q17` **153.0 vs 1,562.2 ms** (**10.2×**), `q18` **455.8 vs 3,890.0 ms** (**8.5×**) |
+| **ClickBench 1M** (43 queries, 4c vs 4p) | `4.25 s` → **18.97 s** | 21.83 s | **0.87×** (**1.15× faster**, **26/43**) | Parallel 1–2 MiB slab `io_uring` read-ahead + `par.map` page decode + lazy `cdir`: `q28` **2.78×**, `q32` **2.13×**, `q9` **1.73×** |
+| **ClickBench + 3 skipping indexes** (`q19`–`q23`, 4c) | `341–566 ms` → `720–1,149 ms` | — | — | Lazy per-queried-column companion B+tree loading cuts cold skip-index load roughly in half (`720–1,149 ms`) |
+| **Social Graph 11q** (`G1`–`G11`, 1c) | `487.6 ms` → **875.8 ms** | 8,150.6 ms | **0.11×** (**9.31× faster**, **11/11**) | `G10` **20.5 vs 1,404.4 ms** (**68.5×**), `G11` **69.0 vs 1,662.5 ms** (**24.1×**), `G9` **261.1 vs 2,279.1 ms** (**8.7×**) |
+| **Star-schema joins** (`J1`–`J6`, 1c) | `0.70–78.15 ms` → `153.2–196.3 ms` | 5.9–70.0 ms *(PG4)* | 2.23–25.8× | Cold first touch still pays the `fact_sales` companion skipping-index tree load floor (~`153 ms`) |
+
+See [True disk-cold benchmarks](lexell/docs/lexdb/performance.md#true-disk-cold-benchmarks-drop_caches3) for details.
 
 **Where PostgreSQL is ahead today:** Multi-threaded reads against a single LexDB process (before adding replicas) and multi-statement read-write transaction blocks under high concurrency.
 
@@ -194,15 +206,15 @@ Read the user guide: **[Materialized views and transparent query rewrite](lexell
 
 A regular B+tree index is great for exact key lookups, but indexing five or ten text and analytics columns on a wide table bloats storage and slows down writes. LexDB solves this in two layers:
 
-1. **Always-on automatic zone maps & hash-join runtime filters.** Every columnar table tracks min/max bounds hierarchically inside its B+tree automatically — pruning irrelevant blocks for range filters, dynamic `ORDER BY ... LIMIT` queries (`sort_lim` runs in **7 ms** vs 40–111 ms), and selective hash joins (pushing build-side MinMax bounds, small `IN` sets, and register-blocked L1 Bloom filters into probe scans — **4.26×** faster than 1-core PostgreSQL 18 and **2.37×** faster than 4-process PostgreSQL 18 across 6 star-schema join patterns, up to **50.7×** PG4 on `J6`).
+1. **Always-on automatic zone maps & hash-join runtime filters.** Every columnar table tracks min/max bounds hierarchically inside its B+tree automatically — pruning irrelevant blocks for range filters, dynamic `ORDER BY ... LIMIT` queries (`sort_lim` runs in **7 ms** vs 40–111 ms), and selective hash joins (pushing build-side MinMax bounds, small `IN` sets, and register-blocked L1 Bloom filters into probe scans — **2.56×** faster than 1-core PostgreSQL 18 and **1.43×** faster than 4-process PostgreSQL 18 across 6 star-schema join patterns, up to **35.1×** PG4 on `J6`).
 2. **Optional data skipping indexes.** Add lightweight per-block summaries (`minmax`/`brin`, `set`, `bloom_filter`, `ngrambf`, or `tokenbf`) on columns you filter or join on — including selective point lookups and text searches.
 
 | ClickBench 1M query | Filter | Skipping index | Baseline | With skipping index | Speedup |
 |---|---|---|---:|---:|---:|
-| `q19` | `WHERE UserID = 435090932899640449` | `bloom_filter(UserID)` | 65.7 ms | **17.9 ms** | **3.67×** |
-| `q22` | `WHERE Title LIKE '%Google%' AND URL NOT LIKE '%.google.%'` | `ngrambf(Title)` | 90.0 ms | **43.4 ms** | **2.07×** |
+| `q19` | `WHERE UserID = 435090932899640449` | `bloom_filter(UserID)` | 57.3 ms | **8.77 ms** | **6.53×** |
+| `q22` | `WHERE Title LIKE '%Google%' AND URL NOT LIKE '%.google.%'` | `ngrambf(Title)` | 82.9 ms | **40.34 ms** | **2.05×** |
 
-With AVX2 leaf `memmem` already scanning `URL LIKE '%google%'` in 93–100 ms in baseline runs, `q20`/`q21`/`q23` are ~1.0× with `ngrambf(3, 2048, 3)` on `URL`, while `q19` and `q22` gain a further **2.07–3.67×**; adding all three skipping indexes on the 105-column `hits` table preserves zero OLTP write/read regression (verified in `cb-skip`).
+With AVX2 leaf `memmem` already scanning `URL LIKE '%google%'` in 82–89 ms in baseline runs, `q20`/`q21`/`q23` run in `92.3–94.0 ms` with `ngrambf(3, 2048, 3)` on `URL`, while `q19` and `q22` gain a further **2.05–6.53×**; adding all three skipping indexes on the 105-column `hits` table preserves zero OLTP write/read regression (verified in `cb-skip`).
 
 Read the user guide: **[Data skipping indexes](lexell/docs/lexdb/skipping-indexes.md)**.
 
