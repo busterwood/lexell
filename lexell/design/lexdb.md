@@ -10451,6 +10451,15 @@ of rows:
   parent, and parents that overflow split in turn); snapshots keep the
   leaf's version from before (`willChange`).
 - No merges, as before (an empty leaf leaves its parent).
+- **A bulk load into an empty table** (`applyBulkLoad`) sizes its leaves the
+  same way. From 513bc194 (2026-11-27) to 2026-11-30, a load of 100,000 rows
+  or more in one transaction (`DIRECT_COL_MIN`) packed them to a page of rows
+  instead, and nothing merges leaves, so each became a column leaf under half
+  full. One COPY of TPC-H SF1 `lineitem` gave 207,341 leaves, 28.9 rows each,
+  43% full, 856 MB; packed by `leafRoom` it gives 83,673 leaves, 71.7 rows each,
+  96% full, 346 MB, with the same COPY time (5.5 s) and a quicker checkpoint
+  (2.8 s against 3.6 s). Test: `exec_colsfill_bulk`. A database loaded in those
+  days keeps its half-full leaves until reloaded.
 
 **Leaf skipping.** A column leaf keeps each integer place's least and
 greatest (FOR's base and range; raw's two varints). A level's conditions,
