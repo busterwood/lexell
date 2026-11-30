@@ -3,6 +3,8 @@
 Status: DEFERRED (2026-11-14). Design only, nothing built; the user parked this work, so do not implement it until they say so. It supersedes the "one database,
 for good" decision of design/lexdb-tds.md section 7 (2026-11-11) once the user
 agrees to section 10. Stages D1 to D10 (section 8) are sized for one agent each.
+See also [lexdb-forks.md](lexdb-forks.md) (2026-11-30): forks and test databases,
+which would replace D8's logical copy with a copy-on-write fork.
 Error messages and states quoted here are the expected ones: where a recorded
 answer (section 9) differs, the recording wins.
 
