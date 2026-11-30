@@ -2877,7 +2877,8 @@ static int64_t rt_nreg;
 static void rt_sig_read(void);
 static void rt_hup_seen(int64_t fd, uint32_t e);
 static int64_t rt_nio;
-static int64_t rt_njobs;                   /* tasks parked in a blocking C call (the helper pool) */
+static int64_t rt_njobs;                   /* tasks parked in a blocking C call (the helper pool) or a par.map */
+static int64_t rt_npjobs;                  /* of them, those in a par.map: while any is, malloc is the pool's (rt_heap_slow) */
 #define RT_POOL_TAG (~(uint64_t)0)
 static void rt_pool_drain(bool rd);
 static int rt_pool_check(int ms);
@@ -4848,10 +4849,13 @@ void* lxllib_par_run(int64_t n, void* (*item)(void*, void*, int64_t), void* f, v
     memset(&j, 0, sizeof j);
     j.done.t = rt_cur;
     j.item = item; j.f = f; j.xs = xs; j.res = r; j.n = n; j.chunk = chunk;
-    if (rt_njobs == 0) {
+    /* The pool's allocation from the first map on (its workers' heaps), whatever helper calls are parked: keyed on
+       rt_njobs, a map that began while a task was in a blocking call left the workers on the main thread's heap. */
+    if (rt_npjobs == 0) {
         rt_heap_slow = true;
         rt_mheap.inline_ok = 0;
     }
+    rt_npjobs++;
     rt_njobs++;
     rt_pool_lock();
     if (rt_pq_tail) rt_pq_tail->qnext = &j; else rt_pq = &j;
@@ -4872,7 +4876,8 @@ void* lxllib_par_run(int64_t n, void* (*item)(void*, void*, int64_t), void* f, v
     }
     while (!__atomic_load_n(&j.done.done, __ATOMIC_ACQUIRE)) rt_park(false, w);
     rt_njobs--;
-    if (rt_njobs == 0) {
+    rt_npjobs--;
+    if (rt_npjobs == 0) {
         rt_heap_slow = false;
         rt_mheap.inline_ok = !rt_check;
     }
