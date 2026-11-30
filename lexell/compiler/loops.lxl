@@ -81,6 +81,12 @@ const RC_REM = 7        // checked remainder of a kind (rtk)
 const RC_SHL = 8        // checked left shift (rt_shl_*)
 const RC_SHR = 9        // checked right shift (rt_shr_*)
 
+type Range = value record {
+    ok: bool
+    lo: int
+    hi: int
+}
+
 type Fact = value record {
     k: int
     a: int
@@ -165,6 +171,7 @@ type Loops = record {
     nHoist: int
     nIdx: int
     nAndIf: int             // && tests made branch-free in unchecked loop copies (andIf)
+    nReassoc: int           // checked additions regrouped (reassoc)
     andOk: FastMap[int, bool]   // the bool locals whose && andIf may change (andConsumers)
     nWrap: int
     nFwd: int
@@ -195,7 +202,7 @@ pub fn optimize(p: ir.Ir): ir.Ir {
     var o = Loops{u: p, wfn: [], rtc: [], rtk: [], arrSid: -1, fillFn: -1, newFn: -1, sliceSid: -1, strSid: -1, byteFn: -1, sidxFn: -1, sps: [], hdOf: [], nStr: 0, rootsOf: -1, seen: [], named: [], taken: [],
         esc: [], asg: [], decls: [], cinit: [], cval: [], isParam: [], aliasOf: [], kmark: [], lenOf: [], rr: -1, places: [],
         klist: [], kmem: false, kstamp: 0, kbad: [], kvs: [], rmark: [], rstamp: 0, rall: false, facts: [], switches: [],
-        nHoist: 0, nIdx: 0, nAndIf: 0, andOk: newFastMap(), nWrap: 0, nFwd: 0, rtw: [], atSet: newFastMap(), cont: newFastMap(), eAll: false, eK1: [], eTy: [],
+        nHoist: 0, nIdx: 0, nAndIf: 0, nReassoc: 0, andOk: newFastMap(), nWrap: 0, nFwd: 0, rtw: [], atSet: newFastMap(), cont: newFastMap(), eAll: false, eK1: [], eTy: [],
         eFn: false, sState: [], sAll: [], sK1: [], sTy: [], vmark: [], vstamp: 0, labelsOk: true, nLoad: 0, nChk: 0, nIf: 0}
     for j in 0..12 { append(mut &o.wfn, -1) }
     for f in 0..o.u.nRtFuncs {
@@ -255,7 +262,7 @@ pub fn optimize(p: ir.Ir): ir.Ir {
     if ev == "v" {
         eprintln("loops: " + intToStr(o.nHoist) + " headers hoisted, " + intToStr(o.nLoad) + " loads hoisted, " +
             intToStr(o.nIdx) + " bounds checks, " + intToStr(o.nWrap) + " overflow checks, " + intToStr(o.nFwd) +
-            " loads forwarded, " + intToStr(o.nStr) + " str headers, " + intToStr(o.nAndIf) + " && without a branch")
+            " loads forwarded, " + intToStr(o.nStr) + " str headers, " + intToStr(o.nAndIf) + " && without a branch, " + intToStr(o.nReassoc) + " additions regrouped")
     }
     return replace(mut &o.u, ir.newIr())
 }
@@ -3451,7 +3458,10 @@ fn (o: mut &Loops) call(x: int) {
     let a = o.symOf(o.arg(x, 0))
     let b = o.symOf(o.arg(x, 1))
     let k = kindAt(ki)
-    if w < 0 || a.l == -2 || b.l == -2 || !inKind(a, k) || !inKind(b, k) || !o.fits(op, a, b, k) { return }
+    if w < 0 || a.l == -2 || b.l == -2 || !inKind(a, k) || !inKind(b, k) || !o.fits(op, a, b, k) {
+        if rc == RC_ADD && w >= 0 { o.reassoc(x, f, w, k) }
+        return
+    }
     if k == ir.TY_I64 && a.l == -1 && b.l == -1 {
         let res = if op == ir.OP_ADD { a.c + b.c } else if op == ir.OP_SUB { a.c - b.c } else { a.c * b.c }
         o.u.nodes[x].k = ir.E_INT
@@ -3473,6 +3483,65 @@ fn (o: mut &Loops) call(x: int) {
     o.u.nodes[x].b = l
     o.u.nodes[x].c = ft
     o.nWrap += 1
+}
+
+// `(A + B) + C`, both additions checked (the runtime function f, of the kind k) at one location,
+// as `A + (B + C)` with B + C wrapping (w), when B and C are both >= 0 (or both <= 0) and B + C
+// cannot overflow: the same value, and the program stops in the same cases at the same place
+// (with B, C >= 0, A + B overflows only above the kind, so A + B + C does too; the other way round
+// the original stops at its second addition). An accumulator `t = t + x + y` then has one
+// addition on its chain from one iteration to the next instead of two (bench alloc). B and C are
+// constants, locals, or such sums already regrouped, so nothing in them depends on the order.
+fn (o: mut &Loops) reassoc(x: int, f: int, w: int, k: int) {
+    let inner = o.arg(x, 0)
+    if o.rtFn(inner) != f || o.nargs(inner) != 3 || !o.sameWhere(o.arg(x, 2), o.arg(inner, 2)) { return }
+    let bx = o.arg(inner, 1)
+    let cx = o.arg(x, 1)
+    let rb = o.rangeOf(bx, w, k)
+    let rcr = o.rangeOf(cx, w, k)
+    if !rb.ok || !rcr.ok { return }
+    let same = rb.lo >= 0 && rcr.lo >= 0 || rb.hi <= 0 && rcr.hi <= 0
+    if !same || rb.hi > 0 && rb.hi > kmax(k) - rcr.hi || rb.lo < 0 && rb.lo < kmin(k) - rcr.lo { return }
+    let ax = o.arg(inner, 0)
+    let line = o.u.nodes[inner].line
+    let ft = o.u.funcs[w].ty
+    let fnode = o.mk(ir.E_FUNC, ft, w, line)
+    let callee = o.mk(ir.E_DECAY, o.u.ptrTo(ft), fnode, line)
+    let bc: []int = [bx, cx]
+    o.u.nodes[inner].a = callee
+    o.u.nodes[inner].b = o.u.list(&bc)
+    o.u.nodes[inner].c = ft
+    let outer: []int = [ax, inner, o.arg(x, 2)]
+    o.u.nodes[x].b = o.u.list(&outer)
+    o.nReassoc += 1
+}
+
+// The range of e of the kind k from the facts: a constant, a local, or a wrapping sum w of such.
+fn (o: &Loops) rangeOf(e: int, w: int, k: int): Range {
+    let s = o.symOf(e)
+    if s.l != -2 {
+        if !inKind(s, k) { return Range{ok: false, lo: 0, hi: 0} }
+        return Range{ok: true, lo: o.lo(s, k), hi: o.hi(s, k)}
+    }
+    if o.rtFn(e) == w && o.nargs(e) == 2 {
+        let r1 = o.rangeOf(o.arg(e, 0), w, k)
+        let r2 = o.rangeOf(o.arg(e, 1), w, k)
+        if !r1.ok || !r2.ok { return Range{ok: false, lo: 0, hi: 0} }
+        let lo = satAdd(r1.lo, r2.lo)
+        let hi = satAdd(r1.hi, r2.hi)
+        if lo.c != 0 || hi.c != 0 || lo.v < kmin(k) || hi.v > kmax(k) { return Range{ok: false, lo: 0, hi: 0} }
+        return Range{ok: true, lo: lo.v, hi: hi.v}
+    }
+    return Range{ok: false, lo: 0, hi: 0}
+}
+
+// Whether the location arguments x and y (`"file:line"`, decayed) name the same place.
+fn (o: &Loops) sameWhere(x: int, y: int): bool {
+    if o.u.nk(x) != ir.E_DECAY || o.u.nk(y) != ir.E_DECAY { return false }
+    let sx = o.u.nodes[x].a
+    let sy = o.u.nodes[y].a
+    if o.u.nk(sx) != ir.E_STR || o.u.nk(sy) != ir.E_STR { return false }
+    return o.u.nodes[sx].v == o.u.nodes[sy].v || o.u.strs[o.u.nodes[sx].v] == o.u.strs[o.u.nodes[sy].v]
 }
 
 // Whether a op b, values of the kind k, stays within the kind (the operands' ranges from the

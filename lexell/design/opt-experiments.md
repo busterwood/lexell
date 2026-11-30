@@ -1566,3 +1566,29 @@ Tests: tests/run/native_select_store (the three changes, the slot after the last
 element keeping its value, a negated test, byte elements, a shorter array in the second test) and
 native_select_and_trap (the second test's bounds check stops the program only where the first
 holds).
+
+## 38. `t = t + x + y` as `t + (x + y)` when x and y have one sign (as built)
+
+**What the code showed.** bench alloc (against Java 1.20) is, after section 28's scalar
+replacement, `total = total + i + 2`: two checked additions in a row on `total`, `add; jo; add; jo`,
+two cycles a pass on the chain from one iteration to the next, 160M cycles for 80M passes.
+
+**The change** (loops.lxl `reassoc`, in the rewrite of a checked addition that its operands'
+ranges cannot prove). `(A + B) + C`, both additions checked at one location, becomes
+`A + (B + C)` with `B + C` wrapping, when B and C are constants, locals or such sums already
+regrouped, both >= 0 (or both <= 0), and their sum cannot overflow. The value is the same, and the
+program stops in the same cases at the same place: with B, C >= 0, A + B overflows only above the
+kind, and then A + B + C does too; the other way round the original stops at its second addition.
+Operands of mixed signs are left alone (`p + j + (0 - j)` must stop where p + j overflows). The
+accumulator then has one addition on its chain, and one overflow check is gone.
+
+| measure (section 37's compiler against this; interleaved on CPU 4, 5 rounds, boost on) | instructions | cycles |
+|---|---:|---:|
+| bench alloc | -30.0% | -50.0% (160M to 80M) |
+| bench regex / jq / grep -c / grep -o -w / tail | -0.09 / 0 / 0 / 0 / 0% | -0.65 / -0.19 / 0 / -0.02 / noise |
+| compiler self-build | -0.14% | +0.32% (median -0.43%) |
+| lexdb point select (icount6, 2 rounds each) | -83, -108 a statement (58,726-58,758 against 58,809-58,866) | -1.6%, -2.8% |
+| other microbenchmarks, cmark, json, decimal, eza | identical executables | |
+
+Tests: tests/run/native_reassoc_add (values, a mixed-sign pair that must not be regrouped) and
+native_reassoc_trap (a regrouped sum stops where the original does).
