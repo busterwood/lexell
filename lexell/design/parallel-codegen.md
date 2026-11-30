@@ -1,6 +1,6 @@
 # Native code generation in parallel (par.map)
 
-Status: plan, 2026-11-30. Nothing built beyond stage 0.
+Status: S0 done, S1 in progress (2026-11-30): each function on an assembler of its own (S1a).
 
 ## 0. Why, and how much
 
@@ -71,6 +71,19 @@ Everything a worker runs must be a kernel (design/parallel.md 2.5): no I/O, no `
 - **S1. Units, still sequential.** Reachability up front; per-function `Asm`, local symbols and stubs; the linker
   of 2.4. Single-threaded. Gate: `tools/gate.sh quick`, the lexdb suite and TPC-H level, lexdb's binary size within
   1%, and point selects level in instructions (the layout differs: cycles are reported, not gated).
+  - **S1a** (built): `genLive` generates each function on a fresh `x64.Asm` and then appends it
+    (`Asm.appendUnit`), moving its relocations. The unit starts at the function's final position modulo 64,
+    which the loops' padding reads (`placeCode`). The symbol table is still shared.
+    - Output: byte-identical for lexdb without -O and for the compiler's self-build. Optimized lexdb differs in
+      one function (`tds.Cur.usvarchar`): a stale `wideAt` from the function before had matched a position
+      there by accident (that function's layout shortens its jumps, which moves later code down), so one copy
+      went 16 bytes at a time. `wideAt` is now reset per function, as intended.
+    - Gate quick passes; lexdb suite 454/454.
+  - **S1b** (next): symbols per unit (keys, mapped at append), so a unit names nothing global; reachability up
+    front.
+  - **Placement in S3.** Running units in parallel, their final positions are not known when they are made. Either
+    lay out a unit's loops at link time (keep its pre-layout form), or start every unit with loops at a 64-byte
+    boundary (more padding: measure).
 - **S2. Worker state.** Split `Gen` into the program-wide part and the worker part; generate chunk by chunk through
   one worker record per chunk. Still sequential; the same gates.
 - **S3. par.map.** The kernel check passes; `LXL_PAR=0` gives the same output; timed on lexdb and the compiler's
