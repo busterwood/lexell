@@ -1,8 +1,8 @@
 # lexdb: several databases, forks and fast test databases
 
-Status: research and proposal, 2026-11-30. Nothing is built. This note builds on
-[lexdb-multidb.md](lexdb-multidb.md), which is parked (2026-11-14). The
-decisions in section 8 are the user's.
+Status: decided 2026-11-30 (section 8), being built in stages (section 7). This
+note builds on [lexdb-multidb.md](lexdb-multidb.md), which is resumed for its
+stages D1 to D7 and D9; its D8 is replaced by the fork.
 
 ## 1. The question
 
@@ -35,9 +35,8 @@ Three lexdb additions serve testing, and none of the other databases has them:
 - **Forks of a database in use:** PostgreSQL refuses to copy a database while
   other sessions are connected to it; a lexdb fork reads one snapshot instead.
 
-Before any of that exists, a whole-server fork (a reflink copy of the data
-directory, plus a second process) gives isolated test servers in under 10 ms with
-almost no code (section 5.1).
+A whole-server fork (a reflink copy of the data directory, plus a second process,
+section 5.1) was considered and not chosen: all of this is done inside one server.
 
 ## 2. What a test run needs
 
@@ -330,14 +329,22 @@ through its usual driver.
 ## 7. Stages
 
 Each stage keeps the lexdb suite passing (native, `LXL_NOCACHE=1`) and point
-selects level (A/B instructions per statement).
+selects level (A/B instructions per statement). One agent at a time builds a
+stage in its own worktree; the coordinator reviews, gates and merges it to main.
 
-- **F0. The whole-server fork** (5.1), optional, about a day:
-  - `lexdb fork SRC DST` with a pause over the control socket;
-  - the flags `--port 0`, `--ephemeral` and `--exit-with-parent`;
-  - FICLONE with a fallback to an ordinary copy;
-  - a test that forks under write load and checks that the copy equals a
-    snapshot.
+| Stage | Content | Status |
+|---|---|---|
+| F1 | D1: catalog routing, no behaviour change | next |
+| F2 | D2: databases in the engine, PG syntax | |
+| F3 | D3: the PG door | |
+| F4 | the store's clone (5.3) | |
+| F5 | forks: TEMPLATE, TEMPORARY, RESET, lexdb_fork | |
+| F6 | D4 + D7: the TDS door, AS COPY OF, snapshots | |
+| F7 | D5 + D9: the TNS door, SNAPSHOT COPY | |
+| F6b | D6: privileges | |
+| F8 | documentation | |
+
+
 - **F1 to F3. The parked design's D1, D2 and D3**: databases in the engine and the
   PG door.
 - **F4. The store's clone** (5.3):
@@ -356,20 +363,18 @@ selects level (A/B instructions per statement).
 - **F8.** Documentation (docs/lexdb), and a page of test recipes for pytest, .NET,
   JUnit and Lexell.
 
-## 8. Decisions for the user
+## 8. Decisions (the user's, 2026-11-30)
 
-1. **Resume the multi-database design?** Database-level forks need F1 to F3 (D1
-   to D3) first. Recommendation: yes, with D8 replaced by the fork.
-2. **F0 first?** It gives isolated test servers now and needs no multi-database
-   work, but its API (a port per fork) is not the long-term one.
-   Recommendation: build it only if the tests are wanted before F5.
-3. **Fork mechanism:** shared pages on disk (5.3) or memory-only forks (5.4).
-   Recommendation: 5.3.
-4. **What RESET returns to:** the fork point by default and `RESET FROM SOURCE`
-   for the source's latest (recommended), or only one of the two.
-5. **The lexdb extensions:** `TEMPORARY`, `RESET` and `lexdb_fork` in all three
-   dialects, or the native statements only. Recommendation: all three; they are
-   what makes lexdb better than the others for tests.
+1. **The multi-database design resumes**, with D8's logical copy replaced by the
+   fork (5.3).
+2. **No whole-server fork:** F0 is dropped; all of it is done inside the server.
+3. **Shared pages on disk** (5.3).
+4. **RESET:** to the fork point, and `RESET FROM SOURCE` for the source's latest
+   state (6.3).
+5. **The lexdb additions:** `TEMPORARY`, `RESET` and `lexdb_fork`, in all three
+   dialects.
+
+The user's options as first offered are in this file's history (b46254b6).
 
 ## 9. Sources
 

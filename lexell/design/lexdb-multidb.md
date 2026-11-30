@@ -1,6 +1,8 @@
 # lexdb: several databases in one server
 
-Status: DEFERRED (2026-11-14). Design only, nothing built; the user parked this work, so do not implement it until they say so. It supersedes the "one database,
+Status: RESUMED (2026-11-30) as part of [lexdb-forks.md](lexdb-forks.md), whose
+section 7 orders the stages; D8 is replaced by the copy-on-write fork. Parked
+from 2026-11-14 to 2026-11-30. It supersedes the "one database,
 for good" decision of design/lexdb-tds.md section 7 (2026-11-11) once the user
 agrees to section 10. Stages D1 to D10 (section 8) are sized for one agent each.
 See also [lexdb-forks.md](lexdb-forks.md) (2026-11-30): forks and test databases,
