@@ -765,3 +765,29 @@ found.
   - **Instructions per statement:** about +9 for every kind. They come from
     `runStmt` growing (the dispatch and the database check), through the
     compiler's inlining; a version with the check in `runIn` measured +25.
+
+### D3 (forks stage F3, 2026-11-30)
+
+- **The PostgreSQL door.** `lexdb_wire.startup` reads the `database` startup
+  parameter; with none, it uses the user's name, as PostgreSQL does. After
+  AuthenticationOk the session attaches to it; `postgres` names the default
+  database. Its checks give FATAL with PostgreSQL's states and messages:
+  - 3D000 missing;
+  - 55000 template0, or not accepting connections;
+  - 53300 over the connection limit.
+- **A missing name.** Without `--strict-databases` (`lexdb.lxl`, passed with
+  `lexdb_wire.setStrictDatabases`), a database that does not exist is the
+  default one (O1): existing clients naming `test` or their user keep working.
+- **A dropped database's sessions.** Its connection ends after the FATAL 57P01,
+  which the session gets at its next statement; the loop in `serveConn` checks
+  `isDead`. PostgreSQL ends such a session at once, and its client then finds
+  the connection gone.
+- **Gates.**
+  - `tests/lexdb/multidb.py` runs 22 psql steps over several connections. Its
+    answers were recorded from PostgreSQL 18.6 (`--record`, a throwaway initdb)
+    into `multidb_expect.json`. lexdb with `--strict-databases` gives the same
+    answers. The dropped session is compared by its FATAL line. The case of a
+    missing name without the flag is checked too.
+  - Suite 449/449.
+  - Point selects over the wire (`pts.sh`, 2 rounds): server CPU 327 against
+    336 for main, which is code placement.
