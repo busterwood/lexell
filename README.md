@@ -46,7 +46,7 @@ Measured on an AMD Ryzen 7 8745HS running Linux 7.2 at a fixed 3.8 GHz clock (`c
 | 38-digit `Decimal` | Faster than .NET `Decimal` on every operation and Java `BigDecimal` on 9 of 10 | [PERFORMANCE.md](PERFORMANCE.md) |
 | LexDB vs. PostgreSQL 18 | **2.71–2.96× faster** than 4-core PostgreSQL on ClickBench and TPC-H warm (**1.15–3.19×** disk-cold), **43/43** ClickBench warm faster, 2.48–2.69× durable updates (`pgbench`), 1.48–1.49× 4-core OLTP reads via 3 replicas | [LEXDB.md](LEXDB.md) · [full report](lexell/docs/lexdb/performance.md) |
 
-Where others are ahead: Rust leads on floating-point (`nbody`), sorting with closures (`closures`), byte tokenizing (`tokens`), and `matmul_vec`; Java leads on allocation-heavy microbenchmarks (`lists`, `trees`, `strings`), scalar `matmul`, `btree`, `enum_eval`, and `array_vec`/`matmul_vec`/`dot_vec`; PostgreSQL leads on single-process multi-threaded reads and high-concurrency multi-statement read-write transactions. See the linked reports for the full breakdown.
+Where others are ahead: Rust leads on floating-point (`nbody`), sorting with closures (`closures`), byte tokenizing (`tokens`), and `matmul_vec`; Java leads on allocation-heavy microbenchmarks (`lists`, `trees`, `strings`), scalar `matmul`, `btree`, `enum_eval`, and `array_vec`/`matmul_vec`/`dot_vec`; PostgreSQL leads on single-process multi-threaded reads, high-concurrency multi-statement read-write transactions, and analytics over JSON documents (JSONBench). See the linked reports for the full breakdown.
 
 ## Concurrency without threads or locks
 

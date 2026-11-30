@@ -35,13 +35,15 @@ def cpu_ns(unit):
         return 0
 
 
-def parse_result(path):
+def parse_result(path, unordered=False):
     try:
         with open(path, "rb") as f:
             raw = f.read().decode("utf-8", errors="replace")
             lines = [line for line in raw.splitlines() if not NOISE_RE.match(line)]
     except FileNotFoundError:
         return 0, hashlib.md5(b"").hexdigest()
+    if unordered:
+        lines.sort()
     return len(lines), hashlib.md5("\n".join(lines).encode("utf-8")).hexdigest()
 
 
@@ -64,6 +66,8 @@ def main():
     ap.add_argument("--timeout", type=float, default=300)
     ap.add_argument("--only", default="", help="query numbers, e.g. 0,1,28")
     ap.add_argument("--pre", default="", help="SQL before each query (e.g. SET)")
+    ap.add_argument("--unordered", default="",
+                    help="queries whose md5 is of their sorted lines (ties an ORDER BY leaves open), e.g. q1")
     args = ap.parse_args()
 
     if args.runs < 1:
@@ -73,6 +77,7 @@ def main():
     if not psql:
         raise SystemExit("psql is not on PATH")
 
+    unordered = {q if q.startswith("q") else "q" + q for q in args.unordered.replace(",", " ").split()}
     only = set()
     if args.only:
         for part in args.only.replace(",", " ").split():
@@ -154,7 +159,7 @@ def main():
             continue
 
         walls, cpus = [], []
-        rows, digest = parse_result(result_path)
+        rows, digest = parse_result(result_path, name in unordered)
         for _ in range(args.runs):
             try:
                 proc, elapsed, cpu = attempt()
@@ -165,7 +170,7 @@ def main():
                 error = first_line(proc.stderr)
                 break
             times = [float(x) for x in TIME_RE.findall(proc.stdout)]
-            n, d = parse_result(result_path)
+            n, d = parse_result(result_path, name in unordered)
             walls.append(max(times) if times else elapsed)
             cpus.append(cpu)
             if n != rows:

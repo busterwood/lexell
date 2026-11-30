@@ -330,7 +330,7 @@ To isolate true disk-cold NVMe I/O (`btrfs` over LUKS), each server was stopped,
 
 See [True disk-cold benchmarks](lexell/docs/lexdb/performance.md#true-disk-cold-benchmarks-drop_caches3) for details.
 
-**Where PostgreSQL is ahead today:** Multi-threaded reads against a single LexDB process (before adding replicas) and multi-statement read-write transaction blocks under high concurrency.
+**Where PostgreSQL is ahead today:** Multi-threaded reads against a single LexDB process (before adding replicas), multi-statement read-write transaction blocks under high concurrency, and analytics over JSON documents ([JSONBench](lexell/docs/lexdb/performance.md#jsonbench-1m-documents): LexDB reparses `jsonb` text at every operator).
 
 ---
 
