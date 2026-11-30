@@ -466,9 +466,8 @@ in the oracle's order with its ties).
   know (most of Latin Extended-B, much else): ignored, equal to nothing.
   Expansions: `æ` = `ae`, `ß` = `ss`, `þ` = `th`, `œ`, `ĳ`, `ǆ` and the like.
   Each character is ranked as c + 'a': a lone space is a trailing one.
-- **The key:** the primary weights (3 bytes each; a code point beyond the
-  BMP after all of them), 0 0 0, the secondary ones (2 bytes each), then
-  the hyphen-like marks (position, weight). A combining mark after a letter
+- **The key:** the primary weights, a terminator, the secondary ones, then
+  the hyphen-like marks (position, weight); as encoded since 2026-11-30 (below). A combining mark after a letter
   composes with it where Unicode has the letter (`e` + U+0301 is `é`);
   trailing spaces are dropped after ignored characters (`'Éå ẞ'` =
   `'Éå'`). Checked: no difference from the oracle in 1500 + 4000 + 6000
@@ -479,6 +478,32 @@ in the oracle's order with its ties).
   An index on such a column made with the first part's build (the commit
   before) holds the old keys: drop and make it again (there is no release
   with the first part).
+- **Compact keys (2026-11-30).** The encoding above took 3 bytes of primary
+  and 2 of secondary weight a letter, several of them 0, which the key
+  encoding doubles: about 7 bytes a letter, so a 512-byte key held 72
+  characters (`varchar(100)` composite keys failed with "key too large").
+  Now, with the same order and equalities (`tests/lexdb/run/ci_key.lxl`
+  checks 40,000 pairs against the encoding before; `exec_sqlcoll` the
+  oracle's order), and no 0 byte:
+  - **Primary:** the 72 primary weights of ASCII's letters (`CI_W`, derived
+    from `lexdb_sqlcoll.ASCII`) take one byte each, 3 + 2i. Another weight
+    is a gap byte, 2 + 2i (i: how many of `CI_W` are below it), and the
+    weight in three base-255 digits each plus 1. The primaries end with 1,
+    below every code.
+  - **Secondary:** a byte each (x + 2), 0xFD and four digits for a large
+    one. The trailing 0s are left out: texts with equal primaries have as
+    many secondaries, so the order is the same.
+  - **Hyphen-like marks:** after a 1, when there are any.
+  - **Result:** an ASCII text's key is one byte a letter and one more, as the
+    PostgreSQL door's is: 509 characters in a key, and two 250-character
+    columns. `ciKey` is also faster: 162 ns a 20-character key, down from 269.
+  - **Upgrade:** a store made before is rewritten once at its first start
+    (`lexdb_exec.ciUpgrade`): each table whose primary key or an index holds
+    a case-insensitive column, in every database and fork point, rows and
+    indexes under the new keys (`rewrite`). Then a mark in GLOBAL
+    (`\x02cikey2`, which a store made now gets in its first commit).
+    Replicas get the rewritten tables from their master's log, so the master
+    is upgraded first. A read-only store not yet rewritten is refused (55000).
 - LIKE under the collation folds case only (`#cifold`); SQL Server's
   character matching under its weights (`'æ' LIKE 'ae'`) is not done.
 
