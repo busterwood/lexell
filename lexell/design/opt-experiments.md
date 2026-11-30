@@ -1518,3 +1518,51 @@ v1, v0`, and one `rol`.
 latency. SipHash's speed is its dependency chain (add, rotate, xor) and the miss on the key, so
 the instructions fell and the cycles did not. Point selects took 4% more cycles from code that
 moved. The pass meets neither rule in HISTORY.md ("Judging a pass").
+
+## 37. Filter loops without a branch: `&&` as `&`, the selection-vector append by cmov (as built)
+
+**What the profile showed.** bench bitpack (against Rust 1.08) spends most of its time in the
+filter `if d >= lo && d <= hi && qty[i] < max { sel[nsel] = i; nsel += 1 }`: three
+data-dependent branches and a bounds check on `sel[nsel]`. perf counted 51.9M branch misses
+against Rust's 36.7M, at 1.91G against 1.76G cycles.
+
+**The changes.**
+
+- **`l = x < b ? x : b` bounds l by b whatever x is** (loops.lxl `defineCond`, `minOfExpr`,
+  `sameVal`). The batch length `cnt = if n - pos < batch { n - pos } else { batch }` was
+  unknown because its arms are calls (`rt_sub_int`); now `cnt <= 1024`, and with the counter
+  fact `nsel <= i < cnt`, `sel[nsel]` is proved.
+- **`&&` as `&` in a versioned loop's unchecked copy** (loops.lxl `andIf`). The C of `b = x && y`
+  is `bool b = x; if (b) { b = y; }`; when y can be evaluated whatever b is (locals, constants,
+  conversions, operators other than division, and loads whose bounds checks the versioning
+  removed, which hold on every iteration), the if becomes `b = b & y`. Only for the bool locals
+  that decide, directly or through copies, an if the native code generator makes branch-free
+  (`andConsumers`): a count `n += 1` (incIf) or a selection-vector append. Everywhere else an `&&`
+  of predictable tests is cheaper as branches: applied to every `&&` in a versioned loop (about
+  100 sites in lexdb, most of them character classes in parsers), point selects took +38 to +75
+  instructions a statement.
+- **The append to a selection vector without a branch** (x64gen `selIf`, for an if the loop pass
+  marks `IF_FILTER`): `if (c) { *(p + n) = v; n = n + 1; }` with its bounds check proved computes
+  the element's address, replaces it by a frame slot's when c is false (`cmp c, 1; cmovb`), stores,
+  and adds c to n (`sbb n, -1`). The element is written only when c holds, as by the if, so no
+  store is speculated; the slot takes the other stores. Unmarked, the same shape in lexdb's
+  per-statement code cost point selects +21 instructions.
+
+**Results** (lxlc before against after, interleaved on CPU 4, 5 rounds, boost on):
+
+| measure | instructions | cycles | branch misses |
+|---|---:|---:|---:|
+| bench bitpack | +20.8% | -40.0% (1,910M to 1,146M; Rust 1,758M) | -99.4% (51.9M to 0.3M) |
+| bench bitpack, the && change alone | +16.5% | -28.3% | -80.6% |
+| other microbenchmarks, cmark, jq, json, regex, decimal, eza, compiler | identical executables | | |
+| lexdb point select (icount6, 2 rounds each) | 58,775-58,783 against 58,766-58,793 | | |
+| compile of lexdb -O | +0.01% | | |
+
+lexdb's code changed in one loop, `leafk.countOfCols` (`lo <= v && v <= hi`, counted). The suites
+(conformance 939, library 385, run_native --lib --opt --redteam 1,886, run_prev --native 3,103,
+loopgen and vrgen 300 each) pass.
+
+Tests: tests/run/native_select_store (the three changes, the slot after the last selected
+element keeping its value, a negated test, byte elements, a shorter array in the second test) and
+native_select_and_trap (the second test's bounds check stops the program only where the first
+holds).
