@@ -611,6 +611,7 @@ pub fn tailOf(ix: int, los: &[]Val, his: &[]Val, capNulls: bool): Tail {
 pub type Cursor = record {
     at: str; started: bool; pub done: bool; pub want: int; pub pos: int; pub sorted: bool
     chunk: Option[rc []str]; tail: bool
+    chunkI: Option[rc []int]        // a chunk of 8-byte keys (an integer primary key's, a row id's) as their integers
     skipReady: bool; skipHasMetas: bool; skipEpoch: int
     skipBarOn: bool; skipBarVal: int
     skipVisited: int; skipBypass: bool
@@ -618,7 +619,7 @@ pub type Cursor = record {
 }
 
 pub fn newCursor(): Cursor {
-    return Cursor{at: "", started: false, done: false, want: 0, pos: 0, sorted: false, chunk: None, tail: false,
+    return Cursor{at: "", started: false, done: false, want: 0, pos: 0, sorted: false, chunk: None, tail: false, chunkI: None,
                   skipReady: false, skipHasMetas: false, skipEpoch: 0,
                   skipBarOn: false, skipBarVal: 0, skipVisited: 0, skipBypass: false,
                   skipSc: lexdb_store.newSkipScanScratch()}
@@ -626,7 +627,7 @@ pub fn newCursor(): Cursor {
 
 pub fn (c: &Cursor) copy(): Cursor {
     return Cursor{at: c.at.clone(), started: c.started, done: c.done, want: c.want, pos: c.pos, sorted: c.sorted,
-                  chunk: c.chunk.clone(), tail: c.tail,
+                  chunk: c.chunk.clone(), tail: c.tail, chunkI: c.chunkI.clone(),
                   skipReady: c.skipReady, skipHasMetas: c.skipHasMetas, skipEpoch: c.skipEpoch,
                   skipBarOn: false, skipBarVal: 0, skipVisited: 0, skipBypass: false,
                   skipSc: lexdb_store.newSkipScanScratch()}
@@ -1432,8 +1433,18 @@ const SORT_CHUNK = 262144
 
 var sortChunk: int = SORT_CHUNK
 
-// The chunks' size (the tests: several chunks of a small table; 0 SORT_CHUNK).
-pub fn setSortChunk(n: int) { sortChunk = if n > 0 { n } else { SORT_CHUNK } }
+// The keys a chunk of 8-byte keys holds at most (as integers, 8 bytes each: 16 MB, and as much again for their
+// order while they are sorted).
+const SORT_CHUNK_INT = 2097152
+
+var sortChunkI: int = SORT_CHUNK_INT
+
+// The chunks' size, texts' and integers' alike (the tests: several chunks of a small table; 0 SORT_CHUNK and
+// SORT_CHUNK_INT).
+pub fn setSortChunk(n: int) {
+    sortChunk = if n > 0 { n } else { SORT_CHUNK }
+    sortChunkI = if n > 0 { n } else { SORT_CHUNK_INT }
+}
 
 // The chunks of keys sorted (the tests).
 var sortedChunkN: int = 0
@@ -1448,11 +1459,20 @@ fn sortedChunk(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, ix: i
         Some(ks) { if cur.pos < len(ks) { return Ok(Unit{}) } }
         None {}
     }
+    match &cur.chunkI {
+        Some(ks) { if cur.pos < len(ks) { return Ok(Unit{}) } }
+        None {}
+    }
+    cur.chunk = None
+    cur.chunkI = None
     if cur.tail || sc.empty {
         cur.done = true
         return Ok(Unit{})
     }
     let tree = t.indexes[ix].tree
+    // 8-byte keys as their integers (SORT_CHUNK_INT of them: 8 bytes a key, design/lexdb-json.md 5e), until one is not
+    var ints: []int = []
+    var asInts = true
     var pks: []str = []
     var stopKey = ""
     var full = false
@@ -1461,10 +1481,31 @@ fn sortedChunk(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, ix: i
     try st.scanLeaves(txn, tree, &from, sc.hi.clone(), fn(leaf: &lexdb_rows.LeafView, i: int, j: int): bool {
         var k = i
         while k < j {
-            if len(pks) == sortChunk {
+            if (asInts && len(ints) == sortChunkI) || (!asInts && len(pks) == sortChunk) {
                 full = true
                 stopKey = lexdb_rows.leafKey(leaf, k)
                 return false
+            }
+            if asInts {
+                let v = if leaf.isCols { lexdb_rows.leafVal(leaf, k) } else { lexdb_rows.leafValAt(leaf, k).toStr() }
+                if len(v) == 8 {
+                    append(mut &ints, binary.readI64BEStr(&v, 0) ^ (-9223372036854775807 - 1))
+                    k += 1
+                    continue
+                }
+                // not all 8 bytes: the chunk's keys as texts
+                asInts = false
+                for x in ints {
+                    var e = ""
+                    binary.addU64BE(mut &e, x ^ (-9223372036854775807 - 1))
+                    append(mut &pks, e)
+                }
+                ints = []
+                if len(pks) >= sortChunk {
+                    full = true
+                    stopKey = lexdb_rows.leafKey(leaf, k)
+                    return false
+                }
             }
             append(mut &pks, lexdb_rows.leafVal(leaf, k))
             k += 1
@@ -1472,13 +1513,67 @@ fn sortedChunk(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, ix: i
         return true
     })
     if full { cur.at = stopKey } else { cur.tail = true }
-    idxTaken += len(pks)
     sortedChunkN += 1
+    cur.pos = 0
+    if asInts {
+        let n = len(ints)
+        idxTaken += n
+        if n == 0 { cur.done = true }
+        var lo = 0
+        var hi = 0
+        for i in 0..n {
+            if i == 0 || ints[i] < lo { lo = ints[i] }
+            if i == 0 || ints[i] > hi { hi = ints[i] }
+        }
+        var bits = 0
+        let span = hi - lo
+        if span < 0 {
+            // (a span past int: compared as they are)
+            collections.sort(mut &ints)
+            cur.chunkI = Some(rc(ints))
+            return Ok(Unit{})
+        }
+        while bits < 63 && (span >> bits) > 0 { bits += 1 }
+        // (sorted as their distances from the least, in place)
+        for i in 0..n { ints[i] = ints[i] - lo }
+        let perm = lexdb_vec.radixPerm(&ints, bits)
+        var out: []int = withCapacity(n)
+        if len(perm) == 0 {
+            for x in ints { append(mut &out, x + lo) }
+        } else {
+            for i in perm { append(mut &out, ints[i] + lo) }
+        }
+        cur.chunkI = Some(rc(out))
+        return Ok(Unit{})
+    }
+    idxTaken += len(pks)
     let n = len(pks)
     cur.chunk = Some(rc(sortedKeys(pks)))
-    cur.pos = 0
     if n == 0 { cur.done = true }
     return Ok(Unit{})
+}
+
+// The next keys of the cursor's integer chunk to read, at most n, encoded
+// (8 bytes in key order); the cursor moves past them, done when they are the
+// range's last. None: the chunk is of texts (sortedTake).
+fn sortedTakeI(cur: mut &Cursor, n: int): Option[[]str] {
+    let got: Option[rc []int] = cur.chunkI.clone()
+    match &got {
+        Some(ks) {
+            let from = cur.pos
+            let to = min(len(ks), cur.pos + n)
+            var out: []str = withCapacity(to - from)
+            for i in from..to {
+                var e = ""
+                binary.addU64BE(mut &e, ks[i] ^ (-9223372036854775807 - 1))
+                append(mut &out, e)
+            }
+            cur.pos = to
+            if to == len(ks) && cur.tail { cur.done = true }
+            return Some(out)
+        }
+        None { return None }
+    }
 }
 
 // Keys ks in key order (sortKeysPerm's), moved.
@@ -1517,7 +1612,21 @@ fn sortedTake(cur: mut &Cursor, n: int, from: mut &int, to: mut &int): Option[rc
 fn fillSorted(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, ix: int, sc: &Scan, part: bool, cur: mut &Cursor,
               bp: &BPlan): Result[Option[Batch], DbErr] {
     try sortedChunk(st, txn, t, ix, sc, cur)
-    if cur.done && cur.chunk.isNone() { return Ok(Some(lexdb_rows.newBatch(bp, 0))) }
+    if cur.done && cur.chunk.isNone() && cur.chunkI.isNone() { return Ok(Some(lexdb_rows.newBatch(bp, 0))) }
+    match sortedTakeI(cur, BROWS) {
+        Some(owned) {
+            if len(owned) == 0 { return Ok(Some(lexdb_rows.newBatch(bp, 0))) }
+            var iv: []&str = withCapacity(len(owned))
+            for i in 0..len(owned) { append(mut &iv, &owned[i]) }
+            var ib = lexdb_rows.newBatch(bp, len(owned))
+            var iat: []int = []
+            let inone: []int = []
+            if !(try rowsOfKeys(st, txn, t, &iv, part, bp, &inone, mut &ib, mut &iat)) { return Ok(None) }
+            for r in iat { if r < 0 { return Err(lexdb_base.corrupt(&("an index entry of \"" + t.name + "\" without its row"))) } }
+            return Ok(Some(ib))
+        }
+        None {}
+    }
     var from = 0
     var to = 0
     let got = sortedTake(cur, BROWS, mut &from, mut &to)
@@ -1539,6 +1648,19 @@ fn fillSorted(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, ix: in
 fn fetchSorted(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, ix: int, sc: &Scan, need: &[]bool, cur: mut &Cursor,
                out: mut &[][]Val): Result[Unit, DbErr] {
     try sortedChunk(st, txn, t, ix, sc, cur)
+    match sortedTakeI(cur, BATCH) {
+        Some(owned) {
+            let rri = rowRead(t, need)
+            for k in owned {
+                match try getRow(st, txn, t, &rri, &k) {
+                    Some(r) { append(out, r) }
+                    None { return Err(lexdb_base.corrupt(&("an index entry of \"" + t.name + "\" without its row"))) }
+                }
+            }
+            return Ok(Unit{})
+        }
+        None {}
+    }
     var from = 0
     var to = 0
     let got = sortedTake(cur, BATCH, mut &from, mut &to)
