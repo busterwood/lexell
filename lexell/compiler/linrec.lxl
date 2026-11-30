@@ -1,0 +1,329 @@
+// linrec: a linear recursion that sums, as a loop (-O, before opt's inlining).
+//
+// A function of one parameter whose body is
+//
+//   T q = p;                         // copies of the parameter (any number)
+//   if (C) {                         // C, and everything below but the call, reads and computes
+//       U n = ...; int64_t v = ...;  // only: no call, no store, no check
+//       int64_t t = f(A);            // its one call of itself
+//       int64_t r = rt_add_int(v, t, w);    // (or t + v; or `return rt_add_int(..)`)
+//       return r;
+//   } else {
+//       return K;                    // a constant, or a local declared to one just before
+//   }
+//
+// computes v0 + (v1 + (... + (v_last + K))): checked additions from the deepest call out, one call
+// (a frame, saved registers) per element. The function becomes a loop that walks the same steps
+// in the same order (the copies, C, the declarations, A) and adds K + v0 + v1 + ... with wrapping
+// additions, noting whether one overflowed and the values' signs. The sum is the same when nothing
+// overflowed, and when every value has one sign (K = 0 has none) the recursion's partial sums,
+// from the end, overflow exactly when the loop's, from the front, do: both run monotonically to
+// the total. In every other case (an overflow, values of both signs) the function returns what the
+// recursion, kept as f_rec, computes, which stops the program where the recursion does. The walk
+// itself only reads, so walking it twice is not seen. The loop needs no frame per element.
+//
+// LXL_LINREC=0 turns the pass off; LXL_LINREC=v prints how many functions it changed.
+
+import "./ir"
+import "os"
+
+type LinRec = record {
+    u: ir.Ir
+    n: int
+    wadd: int           // rt_wadd_int
+    add: int            // rt_add_int
+    f: int              // the function being tried
+}
+
+pub fn optimize(p: ir.Ir): ir.Ir {
+    let mode = os.envOr("LXL_LINREC", "")
+    if mode == "0" { return p }
+    var o = LinRec{u: p, n: 0, wadd: -1, add: -1, f: -1}
+    for f in 0..o.u.nRtFuncs {
+        if o.u.funcs[f].name == "rt_wadd_int" { o.wadd = f }
+        if o.u.funcs[f].name == "rt_add_int" { o.add = f }
+    }
+    if o.wadd >= 0 && o.add >= 0 {
+        let nf = len(o.u.funcs)
+        for f in o.u.nRtFuncs..nf {
+            if o.u.funcs[f].body >= 0 && len(o.u.funcs[f].params) == 1 { o.tryFn(f) }
+        }
+    }
+    if mode == "v" { eprintln("linrec: " + intToStr(o.n) + " functions") }
+    return replace(mut &o.u, ir.newIr())
+}
+
+// ---------------------------------------------------------------- nodes
+
+fn (o: mut &LinRec) mk(k: int, ty: int, a: int, b: int, c: int, v: int, line: int): int {
+    append(mut &o.u.nodes, ir.Node{k: k, ty: ty, line: line, a: a, b: b, c: c, d: 0, v: v})
+    return len(o.u.nodes) - 1
+}
+
+fn (o: mut &LinRec) newLocal(name: &str, ty: int): int {
+    append(mut &o.u.locals, ir.Local{name: name.clone(), ty: ty})
+    return len(o.u.locals) - 1
+}
+
+fn (o: mut &LinRec) loc(l: int, line: int): int { return o.mk(ir.E_LOCAL, o.u.locals[l].ty, l, 0, 0, 0, line) }
+
+fn (o: mut &LinRec) int64(v: int, line: int): int { return o.mk(ir.E_INT, ir.TY_I64, 0, 0, 0, v, line) }
+
+fn (o: mut &LinRec) bin(op: int, a: int, b: int, ty: int, cty: int, line: int): int { return o.mk(ir.E_BIN, ty, a, b, cty, op, line) }
+
+fn (o: mut &LinRec) decl(l: int, init: int, line: int): int {
+    append(mut &o.u.nodes, ir.Node{k: ir.S_DECL, ty: ir.TY_VOID, line: line, a: l, b: init, c: -1, d: 0, v: 0})
+    return len(o.u.nodes) - 1
+}
+
+fn (o: mut &LinRec) sExpr(e: int, line: int): int { return o.mk(ir.S_EXPR, ir.TY_VOID, e, 0, 0, 0, line) }
+
+fn (o: mut &LinRec) assign(l: int, v: int, line: int): int {
+    return o.sExpr(o.mk(ir.E_ASSIGN, o.u.locals[l].ty, o.loc(l, line), v, 0, 0, line), line)
+}
+
+fn (o: mut &LinRec) block(xs: &[]int, line: int): int {
+    let l = o.u.list(xs)
+    return o.mk(ir.S_BLOCK, ir.TY_VOID, l, 0, 0, 0, line)
+}
+
+// A call of the function fi (by its index) with the arguments args.
+fn (o: mut &LinRec) call(fi: int, args: &[]int, line: int): int {
+    let ft = o.u.funcs[fi].ty
+    let fnode = o.mk(ir.E_FUNC, ft, fi, 0, 0, 0, line)
+    let callee = o.mk(ir.E_DECAY, o.u.ptrTo(ft), fnode, 0, 0, 0, line)
+    let l = o.u.list(args)
+    return o.mk(ir.E_CALL, o.u.tys[ft].base, callee, l, ft, 0, line)
+}
+
+// The function a call x calls directly, or -1.
+fn (o: &LinRec) callee(x: int): int {
+    if o.u.nk(x) != ir.E_CALL { return -1 }
+    let c = o.u.nodes[x].a
+    if o.u.nk(c) != ir.E_DECAY || o.u.nk(o.u.nodes[c].a) != ir.E_FUNC { return -1 }
+    return o.u.nodes[o.u.nodes[c].a].a
+}
+
+// ---------------------------------------------------------------- matching
+
+// Whether e only reads and computes: locals, constants, members, loads, addresses, conversions,
+// and operators other than division (no call, no assignment).
+fn (o: &LinRec) pure(e: int): bool {
+    if e < 0 { return true }
+    let n = o.u.nodes[e]
+    let k = n.k
+    if k == ir.E_INT || k == ir.E_LOCAL { return true }
+    if k == ir.E_MEMBER || k == ir.E_DEREF || k == ir.E_ADDR || k == ir.E_CAST || k == ir.E_LNOT || k == ir.E_NEG || k == ir.E_BNOT {
+        return o.pure(n.a)
+    }
+    if k == ir.E_BIN { return n.v != ir.OP_DIV && n.v != ir.OP_REM && o.pure(n.a) && o.pure(n.b) }
+    if k == ir.E_PADD || k == ir.E_LAND || k == ir.E_LOR { return o.pure(n.a) && o.pure(n.b) }
+    return false
+}
+
+fn (o: &LinRec) stmts(s: int): []int {
+    var xs: []int = []
+    if s >= 0 && o.u.nk(s) == ir.S_BLOCK {
+        for j in 0..o.u.listLen(o.u.nodes[s].a) {
+            let x = o.u.listAt(o.u.nodes[s].a, j)
+            if o.u.nk(x) != ir.S_EMPTY { append(mut &xs, x) }
+        }
+    } else if s >= 0 {
+        append(mut &xs, s)
+    }
+    return xs
+}
+
+fn (o: &LinRec) pureDecl(s: int): bool {
+    return o.u.nk(s) == ir.S_DECL && o.u.nodes[s].c < 0 && o.u.nodes[s].b >= 0 && o.pure(o.u.nodes[s].b)
+}
+
+fn (o: &LinRec) isLocal(e: int, l: int): bool { return o.u.nk(e) == ir.E_LOCAL && o.u.nodes[e].a == l }
+
+// The value added to the call's result t in `rt_add_int(v, t, w)` or `rt_add_int(t, v, w)` (a pure
+// v that does not name t), else -1.
+fn (o: &LinRec) addend(e: int, t: int): int {
+    if o.callee(e) != o.add || o.u.listLen(o.u.nodes[e].b) != 3 { return -1 }
+    let a0 = o.u.listAt(o.u.nodes[e].b, 0)
+    let a1 = o.u.listAt(o.u.nodes[e].b, 1)
+    if o.isLocal(a1, t) && o.pure(a0) && !o.names(a0, t) { return a0 }
+    if o.isLocal(a0, t) && o.pure(a1) && !o.names(a1, t) { return a1 }
+    return -1
+}
+
+fn (o: &LinRec) names(e: int, l: int): bool {
+    if e < 0 { return false }
+    let n = o.u.nodes[e]
+    if n.k == ir.E_LOCAL { return n.a == l }
+    let kc = ir.KIDS[n.k]
+    if kc == ir.K_A { return o.names(n.a, l) }
+    if kc == ir.K_AB { return o.names(n.a, l) || o.names(n.b, l) }
+    if kc == ir.K_ABC { return o.names(n.a, l) || o.names(n.b, l) || o.names(n.c, l) }
+    return false
+}
+
+fn (o: mut &LinRec) tryFn(f: int) {
+    o.f = f
+    let ft = o.u.funcs[f].ty
+    if o.u.tk(o.u.tys[ft].base) != ir.TY_I64 { return }
+    let p = o.u.funcs[f].params[0]
+    let top = o.stmts(o.u.funcs[f].body)
+    if len(top) == 0 || len(top) > 4 { return }
+    for j in 0..len(top) - 1 {
+        if !o.pureDecl(top[j]) { return }
+    }
+    let ifs = top[len(top) - 1]
+    if o.u.nk(ifs) != ir.S_IF || o.u.nodes[ifs].c < 0 || !o.pure(o.u.nodes[ifs].a) { return }
+    // the else: declarations of constants, then `return K`
+    let el = o.stmts(o.u.nodes[ifs].c)
+    if len(el) == 0 { return }
+    for j in 0..len(el) - 1 {
+        if o.u.nk(el[j]) != ir.S_DECL || o.u.nodes[el[j]].b < 0 || o.u.nk(o.u.nodes[el[j]].b) != ir.E_INT { return }
+    }
+    let er = el[len(el) - 1]
+    if o.u.nk(er) != ir.S_RETURN || o.u.nodes[er].a < 0 { return }
+    var ke = o.u.nodes[er].a
+    if o.u.nk(ke) == ir.E_LOCAL {
+        // `int64_t r = K; return r;`
+        for j in 0..len(el) - 1 {
+            if o.u.nodes[el[j]].a == o.u.nodes[ke].a { ke = o.u.nodes[el[j]].b }
+        }
+    }
+    if o.u.nk(ke) != ir.E_INT { return }
+    let kv = o.u.nodes[ke].v
+    // the then: pure declarations, the call, the addition, the return
+    let th = o.stmts(o.u.nodes[ifs].b)
+    var ci = -1
+    for j in 0..len(th) {
+        let s = th[j]
+        if o.u.nk(s) == ir.S_DECL && o.u.nodes[s].c < 0 && o.callee(o.u.nodes[s].b) == f {
+            ci = j
+            break
+        }
+        if !o.pureDecl(s) { return }
+    }
+    if ci < 0 { return }
+    let cd = th[ci]
+    let t = o.u.nodes[cd].a
+    let cx = o.u.nodes[cd].b
+    if o.u.listLen(o.u.nodes[cx].b) != 1 { return }
+    let arg = o.u.listAt(o.u.nodes[cx].b, 0)
+    if !o.pure(arg) { return }
+    var v = -1
+    if ci + 2 == len(th) {
+        // `return rt_add_int(v, t, w);`
+        let r = th[ci + 1]
+        if o.u.nk(r) != ir.S_RETURN || o.u.nodes[r].a < 0 { return }
+        v = o.addend(o.u.nodes[r].a, t)
+    } else if ci + 3 == len(th) {
+        let d = th[ci + 1]
+        let r = th[ci + 2]
+        if o.u.nk(d) != ir.S_DECL || o.u.nodes[d].c >= 0 || o.u.nodes[d].b < 0 { return }
+        if o.u.nk(r) != ir.S_RETURN || !o.isLocal(o.u.nodes[r].a, o.u.nodes[d].a) { return }
+        v = o.addend(o.u.nodes[d].b, t)
+    }
+    if v < 0 || o.u.tk(o.u.nodes[v].ty) != ir.TY_I64 { return }
+    o.rewrite(f, p, &top, ifs, &th, ci, arg, v, kv)
+    o.n += 1
+}
+
+// ---------------------------------------------------------------- the rewrite
+
+fn (o: mut &LinRec) rewrite(f: int, p: int, top: &[]int, ifs: int, th: &[]int, ci: int, arg: int, v: int, kv: int) {
+    let line = o.u.funcs[f].line
+    // the recursion, kept whole as f_rec (its calls of itself call f_rec)
+    let rf = len(o.u.funcs)
+    let rname = o.u.funcs[f].name + "_rec"
+    let fty = o.u.funcs[f].ty
+    let fps = o.u.funcs[f].params.clone()
+    let fbody = o.u.funcs[f].body
+    let fker = o.u.funcs[f].kernel
+    append(mut &o.u.funcs, ir.Func{name: rname.clone(), ty: fty, params: fps, body: fbody,
+        asmName: rname, isExtern: false, line: line, kernel: fker})
+    let cx = o.u.nodes[th[ci]].b
+    let cn = o.u.nodes[cx].a
+    o.u.nodes[o.u.nodes[cn].a].a = rf
+    // f: a new parameter and the loop
+    let pt = o.u.locals[p].ty
+    let np = o.newLocal(&(o.u.locals[p].name.clone()), pt)
+    let i64 = ir.TY_I64
+    let acc = o.newLocal("lr_acc", i64)
+    let any = o.newLocal("lr_any", i64)
+    let all = o.newLocal("lr_all", i64)
+    let ovf = o.newLocal("lr_ovf", i64)
+    let cur = o.newLocal("lr_cur", pt)
+    let s = o.newLocal("lr_s", i64)
+    let x = o.newLocal("lr_v", i64)
+    var body: []int = [
+        o.decl(acc, o.int64(kv, line), line),
+        o.decl(any, o.int64(kv, line), line),
+        o.decl(all, o.int64(if kv == 0 { -1 } else { kv }, line), line),
+        o.decl(ovf, o.int64(0, line), line),
+        o.decl(cur, o.loc(np, line), line)]
+    var m: FastMap[int, int] = newFastMap()
+    m.put(p, cur)
+    var lb: []int = []
+    for j in 0..len(top) - 1 { append(mut &lb, o.clone(top[j], mut &m)) }
+    let c = o.clone(o.u.nodes[ifs].a, mut &m)
+    let brk = o.mk(ir.S_BREAK, ir.TY_VOID, 0, 0, 0, 0, line)
+    append(mut &lb, o.mk(ir.S_IF, ir.TY_VOID, o.mk(ir.E_LNOT, ir.TY_I32, c, 0, 0, 0, line), brk, -1, 0, line))
+    for j in 0..ci { append(mut &lb, o.clone(th[j], mut &m)) }
+    append(mut &lb, o.decl(x, o.clone(v, mut &m), line))
+    let wargs: []int = [o.loc(acc, line), o.loc(x, line)]
+    append(mut &lb, o.decl(s, o.call(o.wadd, &wargs, line), line))
+    // ovf |= (acc ^ s) & (x ^ s): negative when acc + x overflowed
+    let d1 = o.bin(ir.OP_XOR, o.loc(acc, line), o.loc(s, line), i64, i64, line)
+    let d2 = o.bin(ir.OP_XOR, o.loc(x, line), o.loc(s, line), i64, i64, line)
+    let d = o.bin(ir.OP_AND, d1, d2, i64, i64, line)
+    append(mut &lb, o.assign(ovf, o.bin(ir.OP_OR, o.loc(ovf, line), d, i64, i64, line), line))
+    append(mut &lb, o.assign(any, o.bin(ir.OP_OR, o.loc(any, line), o.loc(x, line), i64, i64, line), line))
+    append(mut &lb, o.assign(all, o.bin(ir.OP_AND, o.loc(all, line), o.loc(x, line), i64, i64, line), line))
+    append(mut &lb, o.assign(acc, o.loc(s, line), line))
+    append(mut &lb, o.assign(cur, o.clone(arg, mut &m), line))
+    let one = o.mk(ir.E_INT, ir.TY_I32, 0, 0, 0, 1, line)
+    append(mut &body, o.mk(ir.S_WHILE, ir.TY_VOID, one, o.block(&lb, line), 0, 0, line))
+    // exact unless an addition overflowed or the values have both signs
+    let ok1 = o.bin(ir.OP_GE, o.loc(ovf, line), o.int64(0, line), ir.TY_I32, i64, line)
+    let mixed = o.mk(ir.E_LAND, ir.TY_I32, o.bin(ir.OP_LT, o.loc(any, line), o.int64(0, line), ir.TY_I32, i64, line),
+        o.bin(ir.OP_GE, o.loc(all, line), o.int64(0, line), ir.TY_I32, i64, line), 0, 0, line)
+    let ok = o.mk(ir.E_LAND, ir.TY_I32, ok1, o.mk(ir.E_LNOT, ir.TY_I32, mixed, 0, 0, 0, line), 0, 0, line)
+    let retAcc = o.mk(ir.S_RETURN, ir.TY_VOID, o.loc(acc, line), 0, 0, 0, line)
+    append(mut &body, o.mk(ir.S_IF, ir.TY_VOID, ok, retAcc, -1, 0, line))
+    let rargs: []int = [o.loc(np, line)]
+    append(mut &body, o.mk(ir.S_RETURN, ir.TY_VOID, o.call(rf, &rargs, line), 0, 0, 0, line))
+    o.u.funcs[f].params = [np]
+    o.u.funcs[f].body = o.block(&body, line)
+}
+
+// A copy of x with the locals renamed by m (its declarations get new locals).
+fn (o: mut &LinRec) clone(x: int, m: mut &FastMap[int, int]): int {
+    if x < 0 { return -1 }
+    let n = o.u.nodes[x]
+    append(mut &o.u.nodes, n)
+    let y = len(o.u.nodes) - 1
+    let k = n.k
+    if k == ir.E_LOCAL {
+        let r = m.getOr(&n.a, -1)
+        if r >= 0 { o.u.nodes[y].a = r }
+        return y
+    }
+    if k == ir.S_DECL {
+        let nl = o.newLocal(&(o.u.locals[n.a].name.clone()), o.u.locals[n.a].ty)
+        if n.b >= 0 { o.u.nodes[y].b = o.clone(n.b, m) }
+        m.put(n.a, nl)
+        o.u.nodes[y].a = nl
+        return y
+    }
+    let kc = ir.KIDS[k]
+    if kc == ir.K_A {
+        o.u.nodes[y].a = o.clone(n.a, m)
+    } else if kc == ir.K_AB {
+        o.u.nodes[y].a = o.clone(n.a, m)
+        o.u.nodes[y].b = o.clone(n.b, m)
+    } else if kc == ir.K_ABC {
+        o.u.nodes[y].a = o.clone(n.a, m)
+        o.u.nodes[y].b = o.clone(n.b, m)
+        o.u.nodes[y].c = o.clone(n.c, m)
+    }
+    return y
+}

@@ -1625,3 +1625,35 @@ lexdb has six such loops, among them the float arrays the join planner fills (`c
 
 Tests: tests/run/native_lvec (every length from 0 to 13, a loop from 2, the same array read and
 written, a store read back in its iteration, an invariant and constants, x / 0, 0 / 0, -0).
+
+## 40. A recursion that sums, as a loop (compiler/linrec.lxl, as built)
+
+**What the profile showed.** bench lists (against Java 1.49) spends 47% of its time in
+`sum(list) = n.value + sum(&n.next)`: one call per two nodes (section 18 inlines the recursion
+once), each saving four callee-saved registers, about 9.5 cycles a node against about 6 for
+Java's walk (section 22).
+
+**The change** (a pass before opt's inlining, `-O` only; LXL_LINREC=0 turns it off). A function of
+one parameter, `copies; if (C) { pure declarations; t = f(A); return v + t (checked) } else
+{ return K }`, with nothing but the one call that can write, call or stop the program, becomes a
+loop over the same steps in the same order (the copies, C, the declarations, A) that adds
+K + v0 + v1 + ... with wrapping additions, noting whether one overflowed (`(acc ^ s) & (v ^ s)`)
+and the values' signs (`|` and `&` of them). Its sum is the recursion's when nothing overflowed;
+and when all values have one sign, the recursion's partial sums from the end overflow exactly
+when the loop's from the front do, since both run monotonically to the total. Otherwise (an
+overflow, or values of both signs: `[max, 1, -5]` sums to max - 4 from the end although max + 1
+overflows from the front) the function returns what the recursion, kept as `f_rec`, computes, and
+stops where it does. The walk only reads, so walking twice is not seen. A list so long that the
+recursion would overflow the stack is summed by the loop (the fallback still recurses).
+
+| measure (section 39's compiler against this; CPU 4, boost on) | instructions | cycles |
+|---|---:|---:|
+| bench lists | +3.2% | -9.0% (405M to 369M); `sum` 47% to 35% of the program, about 6.5 cycles a node |
+| other microbenchmarks, apps, commands, compiler | identical executables | |
+| lexdb point select (icount6, 2 rounds each) | 58,764-58,784 against 58,717-58,794 | |
+
+lexdb has one such function, `pipe.joinDepth`. What is left of lists is building (33%) and
+freeing (32%) its nodes, the per-object cost Java does not pay (section 22).
+
+Tests: tests/run/native_linrec (ascending, descending and empty lists, a mixed-sign list whose
+front sum overflows, a long list, an overflow that stops the program where the recursion does).

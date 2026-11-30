@@ -14,7 +14,7 @@ front end is `syntax.lxl` (lexer, parser), `sema.lxl` (modules, types,
 constraints) and `check.lxl` (bodies: moves, borrows, drops, the order of
 run-time checks), which writes templates (`tmpl.lxl`). `emit.lxl` instantiates
 them and `lower.lxl` builds the IR (`ir.lxl`). The IR passes run in this
-order: `borrow.lxl` (`-O` only), `opt.lxl` (inlining), then with `-O` `bfold.lxl`,
+order: `borrow.lxl` and `linrec.lxl` (`-O` only), `opt.lxl` (inlining), then with `-O` `bfold.lxl`,
 `loops.lxl`, `cse.lxl`, `fvec.lxl` and `lvec.lxl`; `kernel.lxl` checks `par.map` closures. Two back
 ends read the IR: `cgen.lxl` prints C, and `x64gen.lxl`, `x64.lxl` and `elf.lxl`
 write the executable. `main.lxl` is the driver.
@@ -91,6 +91,7 @@ LXL_CSE=0 ...           # repeated-load reuse (cse.lxl)
 LXL_INLINE=0 ...        # the inliner (opt.lxl); LXL_INLINE=N sets its size limit (default 25)
 LXL_STRS=0 ...          # str values left out of the loop optimisations
 LXL_LVEC=0 ...          # element-wise float loops left one element at a time (lvec.lxl)
+LXL_LINREC=0 ...        # recursions that sum left as recursions (linrec.lxl)
 LXL_NOBORROW=1 ...      # borrow inference for str parameters (-O)
 lexell/compiler/out/lxlc prog.lxl -o prog                    # no -O at all
 ```

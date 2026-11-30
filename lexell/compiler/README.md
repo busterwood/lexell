@@ -53,6 +53,7 @@ the ones a built program reads at run time).
 | `opt.lxl` | 1,202 | inlining in the IR before the native backend: small functions of the program in place of their calls, value records read by fields made their fields, functions no longer named dropped (design/native.md, section 4) |
 | `loops.lxl` | 2,413 | loop optimizations in the IR before the native backend: array headers read before loops that cannot change them, bounds and overflow checks proved by facts (conditions, passed checks, induction variables), stored elements forwarded (design/native.md, sections 4 and 8); `-O` only |
 | `cse.lxl` | 547 | loads and checked element addresses reused along straight runs, before the native backend (design/native.md, section 4); `-O` only |
+| `linrec.lxl` | 329 | a recursion that sums (`v + f(next)`, a constant at the end) as a loop, the recursion kept for a list whose sum overflows or has values of both signs; before opt, `-O` only (design/opt-experiments.md 40) |
 | `lvec.lxl` | 417 | element-wise loops of floats four lanes at a time (AVX), behind a guard that the arrays written are each other array or apart from it: the same doubles, bit for bit; `-O` only (design/opt-experiments.md 39) |
 | `x64gen.lxl` | 3,305 | the x86-64 target: instruction selection, locals in registers, the runtime's checks inline, SysV ABI, frames, the link with the runtime (its sections the program reaches) and (dynamic linking) the imports and GOT |
 | `x64.lxl` | 808 | the x86-64 encoder (and `--encode-test`), a store-load peephole |
