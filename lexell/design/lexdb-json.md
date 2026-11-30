@@ -1,6 +1,6 @@
 # lexdb's JSON operators: speed (JSONBench)
 
-Status: stage 1 built (2026-11-30); stages 2 and 3 planned.
+Status: stages 1 and 2b built (2026-11-30); stages 2 and 3 planned.
 
 ## 1. Where it started
 
@@ -50,9 +50,14 @@ JSONBench 1M (`bench/jsonbench`, design/lexdb-benchmarks.md) on main `6f78d5eb`:
   - **The problem:** these queries run on one core. The parallel aggregation (`canParAgg`) takes typed batch nodes (`BNode`) only, and a JSON operator is a generic call (`BNode.Gen`, which reads the session's zone: not a `par.map` kernel).
   - **The fix:** a node `BNode.Json(col, keys, asText, jsonb)` evaluated with the pure scanner, in `bEval` and `bEvalPure`, and allowed by `canParBNode`.
   - **Gain:** Q1 (a GROUP BY of a path) and Q2's conditions go parallel, about 4x. Q3-Q5's `to_timestamp(...)` and `timestamp 'epoch' + interval * x` need their own nodes, or `TsPart` over a computed column.
-- **Stage 2b: conditions the index range implies.**
-  - **The problem:** a row from `idx_bluesky`'s equality range is checked again against the three conditions on `kind`, `operation` and `collection` that chose it: three path walks per row. On 87k rows Q4's count takes 1.7 s against 0.3 ms for an empty range.
-  - **The fix:** drop a condition `expr = const` that the path's equality prefix consumes, for an expression column of exact collation (the index key's equality is the condition's).
+- **Stage 2b: conditions the index range implies (built).**
+  - **The problem:** a row from `idx_bluesky`'s equality range was checked again against the three conditions on `kind`, `operation` and `collection` that chose it: three path walks per row. On 87k rows Q4's count took 1.7 s against 0.3 ms for an empty range.
+  - **The rule** (`lexdb_plan.dropImplied`): a condition `expression = 'text'` whose expression is a column of the path's index, in its equality prefix with that value, is dropped from the level's conditions. Every entry the prefix reads has that value.
+    - Only an expression's column, and a text value of a text expression: the key's equality is then the text's.
+    - An IN list after the prefix keeps its own condition.
+  - **No switch:** the level is marked (`Level.implied`), so the executor's switch to a scan (`firstSwitch`, optimizer 19) does not apply. `keeps`, which also reads rows in index order, is not used.
+  - **Checks:** `exec_jsonops`' 20 more queries against PostgreSQL: a range over most of the table, other conditions, ORs, LIMIT, a join, GROUP BY, IN lists and arrays after the prefix, a row changed.
+  - **Result:** summed 12.1 s to 6.3 s (Q4 2,454 to 349 ms, Q5 2,788 to 648 ms, Q2 2,611 to 1,790 ms). Point selects unchanged (PostgreSQL), T-SQL +17 instructions per statement.
 - **Stage 3, if needed: a binary jsonb.**
   - **The problem:** a walk is linear in the bytes before the member. PostgreSQL's binary jsonb has an offset table per object (binary search on keys).
   - **Either:** keep the text and add a per-object index of member offsets, written with the value (a header the text output skips),
