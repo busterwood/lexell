@@ -355,8 +355,11 @@ differences of its statement.
     (`DROP INDEX a.x, b.y`) is still 102 (SQL Server takes it).
   - `ALTER TABLE t ADD CONSTRAINT df DEFAULT 0 FOR col` is 102; a DEFAULT constraint's own name is not kept (it shows
     as `DF_table_col`), and `DROP CONSTRAINT` finds it by neither name.
-  - `ALTER TABLE` takes one action per statement (`ADD b int, c int` is 50000), and refuses `SET (LOCK_ESCALATION =
-    ...)`, `SWITCH`, `REBUILD` and `DISABLE TRIGGER` (50000).
+  - `ALTER TABLE` takes several items after one `ADD` or `DROP`, as SQL Server does, and also `ADD a int, ADD b int`
+    (SQL Server: 156). It drops a column of the primary key, and the key with it (SQL Server: 5074). It refuses `SET
+    (LOCK_ESCALATION = ...)`, `SWITCH`, `REBUILD` and `DISABLE TRIGGER` (50000).
+  - A filtered index's or a CHECK's comparison of a `bit` column with a number other than 0 or 1 (`flag = 2`) shows the
+    number as `(1)` in `filter_definition` and `definition` (SQL Server keeps `(2)`); the rows it takes are the same.
   - **Constraint states** (`WITH NOCHECK`, `NOCHECK CONSTRAINT`, `CHECK CONSTRAINT`):
     - The 547 of `ADD` and of `WITH CHECK CHECK CONSTRAINT` says `The INSERT statement conflicted with ...` (a foreign
       key under `ADD`: `insert or update on table ... violates foreign key constraint`); SQL Server says `The ALTER TABLE
@@ -443,8 +446,8 @@ differences of its statement.
   - Refused, with the whole batch: column privileges, `WITH GRANT OPTION`, `REVOKE GRANT OPTION FOR`, `ON SCHEMA::`
     (50000), `GRANT CREATE TABLE` (156), `DENY` (102). `EXECUTE AS USER` is 2812 and `SETUSER` 102.
   - `ALTER DATABASE` inside a transaction is 226, which ends the batch and leaves the transaction open. After `SET
-    RECOVERY SIMPLE`, `DATABASEPROPERTYEX(..., 'Recovery')` still says FULL (`sys.databases` says SIMPLE). `MODIFY
-    NAME`, `COLLATE` and `CREATE DATABASE` are 50000; `DROP DATABASE` is 102.
+    RECOVERY SIMPLE`, `DATABASEPROPERTYEX(..., 'Recovery')` still says FULL (`sys.databases` says SIMPLE). `ALTER
+    DATABASE ... COLLATE` and `SET SINGLE_USER` are 50000.
   - SET options: `SET STATISTICS IO ON` (and `TIME`, `XML`) is 156; `SET BOGUS ON` is accepted; `NOEXEC`,
     `PARSEONLY` and the `SHOWPLAN` options still run the statements; `SET DATEFIRST` and `SET LOCK_TIMEOUT` change
     neither `@@DATEFIRST` nor `@@LOCK_TIMEOUT`; `ANSI_NULLS OFF` and `CONCAT_NULL_YIELDS_NULL OFF` have no effect;
@@ -497,7 +500,7 @@ differences of its statement.
   - **Operators:** `!<` and `!>` are 102; `SELECT 1 = 1` and `SELECT NOT 1 = 2` are accepted (SQL Server: 102); `||`
     joins strings.
   - **System functions:** `IDENT_CURRENT`, `NEWSEQUENTIALID`, `ROWCOUNT_BIG`, `TRIGGER_NESTLEVEL`,
-    `SESSION_CONTEXT`, `COL_NAME`, `COL_LENGTH`, `HOST_NAME`, `APP_NAME`, `SUSER_ID`, `USER_ID`, `PARSENAME`,
+    `SESSION_CONTEXT`, `COL_NAME`, `HOST_NAME`, `APP_NAME`, `SUSER_ID`, `USER_ID`, `PARSENAME`,
     `@@FETCH_STATUS`, `@@CURSOR_ROWS`, `@@DBTS`, `@@OPTIONS` and `SQL_VARIANT_PROPERTY` are 195; `USER_NAME(id)` is
     195; `@@IDENTITY` takes the value of `NEXT VALUE FOR`; `IS_MEMBER('db_owner')` and
     `IS_SRVROLEMEMBER('sysadmin')` are 0 for `sa`; `xml` has no methods (`doc.value(...)` is 4121); `NTH_VALUE`

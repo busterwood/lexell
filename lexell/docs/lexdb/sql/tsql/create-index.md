@@ -46,7 +46,7 @@ DROP SKIPPING INDEX [ IF EXISTS ] index_name [ ON table_name ] [ ; ]
 
 `WHERE` *filter_predicate*
 : A filtered index: only the rows for which the condition is true are in it. A unique filtered index checks only
-  those rows.
+  those rows. A `bit` column may be compared with a number (`WHERE IsDeleted = 0`), as in a query.
 
 ## Remarks
 
@@ -147,8 +147,8 @@ SELECT name, has_filter, filter_definition FROM sys.indexes WHERE name = 'ux_emp
 Msg 2601, Level 14, State 1, Line 3
 Cannot insert duplicate key row in object 'dbo.emp' with unique index 'ux_emp_name_high'. The duplicate key value is (Ann).
 name             has_filter filter_definition
----------------- ---------- -------------------
-ux_emp_name_high 1          (([salary]>(5000)))
+---------------- ---------- -----------------
+ux_emp_name_high 1          ([salary]>(5000))
 
 (1 row affected)
 ```

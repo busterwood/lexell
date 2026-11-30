@@ -105,7 +105,9 @@ HAS_PERMS_BY_NAME ( securable, class, permission )
 ### Names, ids and properties of objects
 
 `DB_NAME([id])`, `DB_ID([name])`
-: The database's name or id. Without an argument, the current one (`lexdb`, id 5; `master` is 1).
+: The database's name or id, of any of the server's databases (`sys.databases.database_id`), NULL for one that
+  does not exist. Without an argument, the session's (`lexdb` is id 5; `master` is 1). So
+  `IF DB_ID('name') IS NOT NULL DROP DATABASE name` drops it.
 
 `SCHEMA_NAME([id])`, `SCHEMA_ID([name])`
 : The schema's name or id; without an argument, the default schema (`dbo`, id 1).
@@ -123,6 +125,11 @@ HAS_PERMS_BY_NAME ( securable, class, permission )
 
 `COLUMNPROPERTY(id, column, property)`, `INDEXPROPERTY(id, index, property)`
 : A property of a column (`IsIdentity`, `AllowsNull`, `ColumnId`) or of an index.
+
+`COL_LENGTH(table, column)`
+: The column's defined length in bytes, as `sys.columns.max_length` gives it: `nvarchar(50)` is 100, `int` 4,
+  `nvarchar(max)` -1. NULL if the table or the column does not exist, so `IF COL_LENGTH('t', 'c') IS NULL ALTER
+  TABLE t ADD c ...` adds a column once.
 
 `TYPE_NAME(id)`, `TYPE_ID(name)`
 : The name of a system type from its id, and the other way round: `TYPE_ID('int')` is 56.
@@ -152,7 +159,7 @@ HAS_PERMS_BY_NAME ( securable, class, permission )
 ## Differences from SQL Server
 
 - `IDENT_CURRENT`, `NEWSEQUENTIALID`, `ROWCOUNT_BIG`, `TRIGGER_NESTLEVEL`, `SESSION_CONTEXT`, `APPLOCK_MODE`,
-  `DATABASEPROPERTY`, `COL_NAME`, `COL_LENGTH`, `HOST_NAME`, `APP_NAME`, `SUSER_ID`, `USER_ID`, `PARSENAME`,
+  `DATABASEPROPERTY`, `COL_NAME`, `HOST_NAME`, `APP_NAME`, `SUSER_ID`, `USER_ID`, `PARSENAME`,
   `@@CURSOR_ROWS`, `@@FETCH_STATUS`, `@@DBTS`, `@@TOTAL_ERRORS`, `@@OPTIONS` and `SQL_VARIANT_PROPERTY` do not
   exist (error 195). `USER_NAME` and `SUSER_SNAME` take no argument.
 - `DB_NAME(id)` and `SCHEMA_NAME(id)` give NULL for an id that does not exist; `TYPE_NAME` of an unknown id is NULL.

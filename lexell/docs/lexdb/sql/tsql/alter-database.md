@@ -37,7 +37,9 @@ option ::=
 ## Arguments
 
 *database_name*, `CURRENT`
-: `lexdb` (or `CURRENT`). Another name is error 5011.
+: Any of the server's databases (see [Databases](../../databases.md)), or `CURRENT`, the session's. Each database keeps
+  its own settings, which `sys.databases` shows. A database that does not exist, or one of SQL Server's system
+  databases (`master`, `tempdb`, `model`, `msdb`), is error 5011.
 
 *option*
 : The option and its value. Several options may be set in one statement.

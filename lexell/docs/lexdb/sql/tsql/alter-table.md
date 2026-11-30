@@ -9,12 +9,10 @@ Changes a table's definition: adds, changes and drops columns and constraints.
 ```
 ALTER TABLE { database_name.schema_name.table_name | schema_name.table_name | table_name }
 {
-    ADD column_definition
-  | ADD computed_column_definition
-  | [ WITH { CHECK | NOCHECK } ] ADD [ CONSTRAINT constraint_name ] table_constraint
+    [ WITH { CHECK | NOCHECK } ] ADD
+        { column_definition | computed_column_definition | [ CONSTRAINT constraint_name ] table_constraint } [ ,...n ]
   | ALTER COLUMN column_name new_data_type [ COLLATE collation_name ] [ NULL | NOT NULL ]
-  | DROP COLUMN [ IF EXISTS ] column_name
-  | DROP CONSTRAINT [ IF EXISTS ] constraint_name
+  | DROP { CONSTRAINT [ IF EXISTS ] constraint_name | [ COLUMN ] [ IF EXISTS ] column_name } [ ,...n ]
   | [ WITH { CHECK | NOCHECK } ] { CHECK | NOCHECK } CONSTRAINT { ALL | constraint_name [ ,...n ] }
 }
 [ ; ]
@@ -24,6 +22,10 @@ ALTER TABLE { database_name.schema_name.table_name | schema_name.table_name | ta
 [CREATE TABLE](create-table.md).
 
 ## Arguments
+
+`ADD` *item* [ `,` ...*n* ]
+: One `ADD` takes several columns, computed columns and constraints, separated by commas
+  (`ADD c1 int, c2 nvarchar(10) NULL, CONSTRAINT ck CHECK (c1 > 0)`); they are added in the order written.
 
 `ADD` *column_definition*
 : Adds a column at the end. Existing rows get its default, or NULL. A `NOT NULL` column without a default cannot be
@@ -87,8 +89,10 @@ ALTER TABLE { database_name.schema_name.table_name | schema_name.table_name | ta
   `SELECT *` view over a table that lost a column and gained another reads the columns by position under their old
   names (see [CREATE VIEW](create-view.md); `sp_refreshview` makes the view again from the table's columns as they are
   now). `ALTER COLUMN` of a column a schema-bound view reads is 5074, as in SQL Server.
-- One action per statement: several columns or constraints in one `ADD`, or `DROP COLUMN a, b`, give error 50000
-  ("lexdb: ALTER TABLE takes ADD, DROP, ALTER COLUMN, VALIDATE CONSTRAINT, RENAME and SET SCHEMA").
+- One `ADD` or `DROP` takes several items, as SQL Server's does (`ADD a int, b int`; `DROP COLUMN a, b, CONSTRAINT c`).
+  After a comma, a name without `CONSTRAINT` or `COLUMN` is of the kind before it; a first name without either is a
+  column (SQL Server: a constraint). `ADD a int, ADD b int`, which SQL Server refuses, is taken too. A column of the primary key can be dropped, the key
+  with it (SQL Server: 5074).
 - **`ADD CONSTRAINT name DEFAULT value FOR column`** is error 102. Give the default when the column is made.
 - `SET (LOCK_ESCALATION = ...)`, `SWITCH`, `REBUILD`, and `ENABLE` and `DISABLE TRIGGER` give the same error 50000.
 - Disabling and enabling takes `CHECK` and `FOREIGN KEY` constraints only, as in SQL Server (error 11415 for a key).
@@ -96,8 +100,7 @@ ALTER TABLE { database_name.schema_name.table_name | schema_name.table_name | ta
   foreign key under `ADD`: PostgreSQL's `insert or update on table ... violates foreign key constraint`); SQL Server
   says `The ALTER TABLE statement conflicted with ...`.
 - Adding a `NOT NULL` column without a default to a table with rows is error 515 with lexdb's text (SQL Server:
-  4901). A column that already exists is 50000 (SQL Server: 2705); dropping an unknown column is 207 (SQL Server:
-  4924).
+  4901). A column that already exists is 50000 (SQL Server: 2705).
 - PostgreSQL's `VALIDATE CONSTRAINT` and `SET SCHEMA` are taken in this door.
 
 ## Examples
@@ -239,8 +242,8 @@ Msg 515, Level 16, State 1, Line 2
 column "extra" of relation "emp" contains null values
 Msg 4902, Level 16, State 1, Line 3
 Cannot find the object "nothere" because it does not exist or you do not have permissions.
-Msg 207, Level 16, State 1, Line 1
-Invalid column name 'nothere'.
+Msg 4924, Level 16, State 1, Line 1
+ALTER TABLE DROP COLUMN failed because column 'nothere' does not exist in table 'emp'.
 Msg 1779, Level 16, State 1, Line 1
 Table 'emp' already has a primary key defined on it.
 ```
@@ -477,8 +480,6 @@ Cannot find the object "nothere" because it does not exist or you do not have pe
 ```sql
 ALTER TABLE dbo.emp ADD CONSTRAINT df_emp_salary DEFAULT 0 FOR salary;
 GO
-ALTER TABLE dbo.emp ADD a int NULL, b int NULL;
-GO
 ALTER TABLE dbo.emp REBUILD;
 GO
 ```
@@ -486,8 +487,6 @@ GO
 ```text
 Msg 102, Level 15, State 1, Line 1
 Incorrect syntax near 'DEFAULT'.
-Msg 50000, Level 16, State 1, Line 1
-lexdb: ALTER TABLE takes ADD, DROP, ALTER COLUMN, VALIDATE CONSTRAINT, RENAME and SET SCHEMA
 Msg 50000, Level 16, State 1, Line 1
 lexdb: ALTER TABLE takes ADD, DROP, ALTER COLUMN, VALIDATE CONSTRAINT, RENAME and SET SCHEMA
 ```
