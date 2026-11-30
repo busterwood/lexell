@@ -157,6 +157,14 @@ def steps(t, lexdb):
     step('rename', t.psql('alter database lexdb_gen_b rename to lexdb_gen_c;') + ' / ' +
          t.psql("select datname from pg_database where datname like 'lexdb_gen_%' order by 1;"))
     step('drop if exists', t.psql('drop database if exists lexdb_gen_nope;'))
+    # a copy made with TEMPLATE (lexdb's is a fork: design/lexdb-forks.md F5)
+    step('template source', t.psql('create database lexdb_gen_src;') + ' / ' +
+         t.psql("create table lexdb_gen_t (id int primary key, v text); insert into lexdb_gen_t select g, 'v' || g from generate_series(1, 500) g;", db='lexdb_gen_src'))
+    step('template copy', t.psql('create database lexdb_gen_copy template lexdb_gen_src;') + ' / ' +
+         t.psql('select count(*), sum(id) from lexdb_gen_t;', db='lexdb_gen_copy'))
+    step('copy apart', t.psql('delete from lexdb_gen_t where id <= 100;', db='lexdb_gen_copy') + ' / ' +
+         t.psql('select count(*) from lexdb_gen_t;', db='lexdb_gen_src') + ' ' + t.psql('select count(*) from lexdb_gen_t;', db='lexdb_gen_copy'))
+    step('template cleanup', t.psql('drop database lexdb_gen_copy;\ndrop database lexdb_gen_src;'))
     step('cleanup', t.psql('drop database lexdb_gen_c;\ndrop role lexdb_gen_r;'))
     return r
 
@@ -217,6 +225,33 @@ def main():
             if w != g:
                 bad += 1
                 print('FAIL %s\n  want: %s\n  got:  %s' % (n, w, g))
+        # lexdb's own: a fork of a database in use, RESET, a temporary database ended with its connection, lexdb_fork
+        lt = Target(port)
+        extra = []
+        extra.append(('fork in use', lt.psql('create database lexdb_gen_s2;') and lt.psql(
+            "create table lexdb_gen_t (id int primary key); insert into lexdb_gen_t select g from generate_series(1, 300) g;", db='lexdb_gen_s2'), None))
+        hs = lt.hold('lexdb_gen_s2')
+        extra.append(('fork in use', hs.run('select count(*) from lexdb_gen_t;') + ' / ' + lt.psql('create database lexdb_gen_f2 template lexdb_gen_s2;'),
+                      '300 / CREATE DATABASE'))
+        extra.append(('reset', lt.psql('delete from lexdb_gen_t;', db='lexdb_gen_f2') + ' / ' + lt.psql('alter database lexdb_gen_f2 reset;') + ' / ' +
+                      lt.psql('select count(*) from lexdb_gen_t;', db='lexdb_gen_f2'), 'DELETE 300 / ALTER DATABASE / 300'))
+        hs.run('insert into lexdb_gen_t values (301);')
+        extra.append(('reset from source', lt.psql('alter database lexdb_gen_f2 reset from source;') + ' / ' +
+                      lt.psql('select count(*) from lexdb_gen_t;', db='lexdb_gen_f2'), 'ALTER DATABASE / 301'))
+        ho = lt.hold('postgres')
+        extra.append(('temporary', ho.run('create temporary database lexdb_gen_tmp template lexdb_gen_s2;') + ' / ' +
+                      lt.psql('select count(*) from lexdb_gen_t;', db='lexdb_gen_tmp'), 'CREATE DATABASE / 301'))
+        ho.close()
+        time.sleep(0.5)
+        extra.append(('temporary gone', lt.psql("select count(*) from pg_database where datname = 'lexdb_gen_tmp';"), '0'))
+        name = lt.psql("select lexdb_fork('lexdb_gen_s2');")
+        extra.append(('lexdb_fork', name.startswith('lexdb_gen_s2_fork_') and lt.psql('select count(*) from lexdb_gen_t;', db=name), '301'))
+        hs.close()
+        lt.psql('drop database lexdb_gen_f2;\ndrop database %s;\ndrop database lexdb_gen_s2;' % name)
+        for n, g, w in extra:
+            if w is not None and g != w:
+                bad += 1
+                print('FAIL %s\n  want: %s\n  got:  %s' % (n, w, g))
         # without --strict-databases a missing name joins the default database (O1)
         p2, port2 = start_lexdb(tmp, exe, strict=False)
         procs.append(p2)
@@ -224,7 +259,7 @@ def main():
         if lax != 'lexdb':
             bad += 1
             print('FAIL lax missing\n  want: lexdb\n  got:  %s' % lax)
-        print('%d of %d steps differ' % (bad, len(want) + 1))
+        print('%d of %d steps differ' % (bad, len(want) + 1 + len([x for x in extra if x[2] is not None])))
         sys.exit(1 if bad else 0)
     finally:
         for p in procs:

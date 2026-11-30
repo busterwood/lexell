@@ -338,8 +338,8 @@ stage in its own worktree; the coordinator reviews, gates and merges it to main.
 | F2 | D2: databases in the engine, PG syntax | merged |
 | F3 | D3: the PG door | merged |
 | F4 | the store's clone (5.3) | merged |
-| F5 | forks: TEMPLATE, TEMPORARY, RESET, lexdb_fork | next |
-| F6 | D4 + D7: the TDS door, AS COPY OF, snapshots | |
+| F5 | forks: TEMPLATE, TEMPORARY, RESET, lexdb_fork | merged |
+| F6 | D4 + D7: the TDS door, AS COPY OF, snapshots | next |
 | F7 | D5 + D9: the TNS door, SNAPSHOT COPY | |
 | F6b | D6: privileges | |
 | F8 | documentation | |
@@ -465,3 +465,68 @@ The user's options as first offered are in this file's history (b46254b6).
   The profile spreads it over functions this stage did not change: the
   compiler's inlining shifted as the store's write paths grew. The extra
   tests on a write's path are three comparisons.
+
+### F5: forks in SQL (2026-11-30)
+
+- **`CREATE DATABASE f TEMPLATE src`** (PostgreSQL's form; `postgres` names the
+  default database) is a fork (`lexdb_dbs.fork`, `copyCatalog`). One commit:
+  - every tree of src's tables and indexes, skipping indexes and materialized
+    views' delta trees is cloned (`Store.cloneTree`);
+  - the catalog rows of src's own are copied, with the clones' tree ids
+    (`decTable`/`encTable`, `lexdb_skip` and `lexdb_mview` meta codecs);
+  - the sequences get new ids and go on from the source's last value given
+    (`seqNowOf`), as PostgreSQL's copy does;
+  - the statistics come along.
+
+  Sessions in src do not block it (PostgreSQL's 55006 is not copied). The
+  caller must be a superuser or src's owner, unless src IS_TEMPLATE. Any
+  database forks, the default one included.
+- **The fork point.** A hidden database (state "h", named `\x01origin\x01` id)
+  is made by the same commit. It is not listed and takes no connections, and it
+  goes when the fork is dropped.
+- **`ALTER DATABASE f RESET`** puts f back to its fork point, and **`RESET FROM
+  SOURCE`** to its source as it is (which becomes the new fork point). Both are
+  `lexdb_dbs.reset`: f's trees are dropped, its catalog's rows deleted, and the
+  fork point's copied in. f keeps its catalog tree, so its sessions stay. Their
+  kept plans are made again: the catalog version moves on and the store's
+  catalog generation is bumped. Refused in a block (25001) and for a database
+  that is not a fork (55000).
+- **`CREATE TEMPORARY DATABASE`** (PG form) ties the database to the session.
+  - The database's row has `temp` (that session's id), `origin` and `source`.
+  - `Session.close` drops the session's temporaries. Sessions of others in them
+    then end (57P01).
+  - `lexdb_dbs.startup` drops whatever a crash or a stop left.
+- **`SELECT lexdb_fork('src' [, temporary])`** returns the new database's name,
+  `src_fork_N`. The parser makes it a CREATE DATABASE marked as a fork
+  (`lexdb_parse.forkCall`), so it runs on the database statements' path; a
+  check at execution time cost every prepared statement 17 to 32 instructions.
+  It describes as one text column, for drivers' extended protocol, and takes
+  parameters.
+- **Not built.** Commits to a temporary database not waiting for the log
+  flush: lexdb's snapshots read durable commits only, so a statement would not
+  see the commit before it. A test server's `--unsafe-no-sync` already takes
+  the flush's cost away.
+- **Times** (psql over TCP, `--unsafe-no-sync`, a fixture of 40 tables with an
+  index each and 100,000 rows that takes 278 ms to make):
+
+  | step | time |
+  |---|---:|
+  | fork after a checkpoint | 0.7 ms |
+  | fork of a just-loaded fixture | 2.5 ms |
+  | RESET of a changed fork | 2.1 ms |
+  | `lexdb_fork(..., true)` | 0.5 ms |
+  | DROP of a fork | 3.6 ms |
+
+- **Tests and gates.**
+  - `exec_fork.lxl` covers fork, isolation, sequences, the view and the index,
+    the statistics, a fork of the default database, RESET with its session kept
+    and its plan made again, RESET FROM SOURCE, temporary databases, lexdb_fork
+    (plain, temporary, prepared), DROP with its fork point, and a reopen dropping
+    a leftover temporary database.
+  - `multidb.py` has 32 steps. The TEMPLATE copy steps are recorded from
+    PostgreSQL 18.6; the lexdb-only steps cover a fork of a database in use,
+    RESET, RESET FROM SOURCE, a temporary database ended with its connection,
+    and lexdb_fork.
+  - Suite 452/452; TPC-H 22/22 equal, total 1.003.
+  - Per statement against F4: prepared statements level; a text point select
+    +24 (the parse-time check).

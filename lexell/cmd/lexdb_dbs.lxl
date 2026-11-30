@@ -8,6 +8,9 @@ import "./lexdb_store"
 import "./lexdb_catalog"
 import "./lexdb_priv"
 import "./lexdb_sql"
+import "./lexdb_parse"
+import "./lexdb_skip"
+import "./lexdb_mview"
 
 type DbErr = lexdb_base.DbErr
 type DbInfo = lexdb_catalog.DbInfo
@@ -95,7 +98,7 @@ pub fn ownerOf(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, name: &str): R
 
 // Makes database s.table (PostgreSQL's options, 3.2): a ready database with an empty catalog. A TEMPLATE naming a real
 // database is a fork (stage F5); until then only the empty templates.
-pub fn create(st: &lexdb_store.Store, sess: int, s: &Stmt): Result[DbInfo, DbErr] {
+pub fn create(st: &lexdb_store.Store, sess: int, s: &Stmt, seqNow: &fn(&lexdb_catalog.Seq): Option[str]): Result[DbInfo, DbErr] {
     let name = s.table.clone()
     if len(name) == 0 || len(name) > 63 { return Err(e("42602", &("invalid database name \"" + name + "\""))) }
     if reserved(&name) { return Err(exists(&name)) }
@@ -103,17 +106,14 @@ pub fn create(st: &lexdb_store.Store, sess: int, s: &Stmt): Result[DbInfo, DbErr
     d.name = name.clone()
     d.spell = if s.alias != name && len(s.alias) > 0 { s.alias.clone() } else { "" }
     var owner = ""
+    var template = ""
     for o in s.names {
         let c = strings.indexOf(&o, ":", 0)
         let opt = o[0..c].toStr()
         let v = o[c + 1..len(o)].toStr()
         match opt {
             "owner" { owner = if v == "current_user" || v == "current_role" || v == "session_user" { "" } else { v } }
-            "template" {
-                if !emptyTemplate(&v) && v != "default" {
-                    return Err(e("0A000", "lexdb: TEMPLATE must be template0 or template1 (a fork of a database comes with stage F5)"))
-                }
-            }
+            "template" { if !emptyTemplate(&v) && v != "default" { template = if v == "postgres" { lexdb_catalog.DEFAULT_DB.toStr() } else { v } } }
             "encoding" {
                 let w = strings.toLowerAscii(&v)
                 if w != "utf8" && w != "utf-8" && w != "unicode" && w != "6" && w != "default" {
@@ -132,6 +132,8 @@ pub fn create(st: &lexdb_store.Store, sess: int, s: &Stmt): Result[DbInfo, DbErr
             else {}         // the locale options: lexdb is C everywhere
         }
     }
+    if s.temp { d.temp = sess }
+    if len(template) > 0 { return fork(st, sess, &template, &d, &owner, seqNow) }
     var made = d.clone()
     let r = retried(st, sess, fn(t: mut &lexdb_store.Txn): Result[str, DbErr] {
         if (try lexdb_catalog.findDbIn(st, t, &name)).isSome() { return Err(exists(&name)) }
@@ -150,6 +152,243 @@ pub fn create(st: &lexdb_store.Store, sess: int, s: &Stmt): Result[DbInfo, DbErr
     })
     try r
     return Ok(made)
+}
+
+// ---- forks (design/lexdb-forks.md 5.3, 6)
+
+// The hidden database that keeps fork id's fork point (ALTER DATABASE ... RESET): a name no statement can give.
+fn originName(id: int): str { return "\x01origin\x01" + id.toStr() }
+
+// The next database number, taken in t.
+fn nextId(st: &lexdb_store.Store, t: mut &lexdb_store.Txn): Result[int, DbErr] {
+    let next = match try st.get(t, lexdb_catalog.GLOBAL, lexdb_catalog.DB_NEXT) {
+        Some(v) { lexdb_base.num(&v) }
+        None { lexdb_catalog.DEFAULT_DB_ID + 1 }
+    }
+    try t.put(lexdb_catalog.GLOBAL, lexdb_catalog.DB_NEXT, &((next + 1).toStr()))
+    return Ok(next)
+}
+
+// Database d (its row as CREATE gave it: name, options) made as a fork of database srcName, as it is at the commit: its
+// tables' and indexes' trees clones of the source's (lexdb_store.cloneTree: they share its pages until either changes them),
+// its catalog the source's rows with the clones' trees and new sequences (copyCatalog). A hidden database made the same way
+// keeps the fork point for RESET. The source may be in use. owner "" the session's role.
+pub fn fork(st: &lexdb_store.Store, sess: int, srcName: &str, d0: &DbInfo, owner: &str, seqNow: &fn(&lexdb_catalog.Seq): Option[str]): Result[DbInfo, DbErr] {
+    let name = d0.name.clone()
+    var made = d0.clone()
+    let r = retried(st, sess, fn(t: mut &lexdb_store.Txn): Result[str, DbErr] {
+        if (try lexdb_catalog.findDbIn(st, t, &name)).isSome() { return Err(exists(&name)) }
+        let src = match try lexdb_catalog.findDbIn(st, t, srcName) {
+            Some(x) { x }
+            None { return Err(e("3D000", &("template database \"" + srcName + "\" does not exist"))) }
+        }
+        if src.state != "r" { return Err(e("3D000", &("template database \"" + srcName + "\" does not exist"))) }
+        // (PostgreSQL's rule: a superuser, the source's owner, or a source marked IS_TEMPLATE)
+        if !src.isTemplate { try needOwner(st, t, &src) }
+        if len(owner) > 0 && !(try lexdb_priv.roleExists(st, t, owner)) { return Err(e("42704", &("role \"" + owner + "\" does not exist"))) }
+        made.id = try nextId(st, t)
+        made.cat = st.createTree(t)
+        made.source = src.name.clone()
+        // the fork point: a hidden copy, state "h"
+        var org = lexdb_catalog.defaultDb()
+        org.name = originName(made.id)
+        org.id = try nextId(st, t)
+        org.cat = st.createTree(t)
+        org.state = "h"
+        org.allowConn = false
+        org.temp = made.temp
+        made.origin = org.name.clone()
+        try copyCatalog(st, t, &src, made.cat, made.id, seqNow)
+        try copyCatalog(st, t, &src, org.cat, org.id, seqNow)
+        try t.put(lexdb_catalog.GLOBAL, &(lexdb_catalog.dbKey(&org.name)), &(lexdb_catalog.encDb(&org)))
+        try t.put(lexdb_catalog.GLOBAL, &(lexdb_catalog.dbKey(&name)), &(lexdb_catalog.encDb(&made)))
+        let who = if len(owner) > 0 { owner.toStr() } else { lexdb_priv.currentRole(st, t.sql.sess) }
+        try lexdb_priv.writeAcl(t, &("d:" + name), &lexdb_catalog.Acl{owner: who, grants: [], set: false})
+        return Ok("")
+    })
+    try r
+    return Ok(made)
+}
+
+// Copies database src's catalog into tree toCat (in t, a commit of its own): every row of its own (not cluster-wide, nor a
+// temporary object's), a table's or index's tree, a skipping index's and a materialized view's delta tree each cloned and
+// named by the copy's rows; its sequences given new ids (database dbId's), with their values. Its catalog version moves on,
+// so no kept plan of a database that had toCat before (RESET) is run again.
+fn copyCatalog(st: &lexdb_store.Store, t: mut &lexdb_store.Txn, src: &DbInfo, toCat: int, dbId: int, seqNow: &fn(&lexdb_catalog.Seq): Option[str]): Result[Unit, DbErr] {
+    var keys: []str = []
+    var vals: []str = []
+    try st.scan(t, src.cat, "", "", fn(en: &lexdb_store.Entry): bool {
+        if lexdb_catalog.perDatabaseKey(&en.key) {
+            append(mut &keys, en.key.clone())
+            append(mut &vals, en.val.clone())
+        }
+        return true
+    })
+    var olds: []int = []
+    var news: []int = []
+    let seqTree = match try st.get(t, lexdb_catalog.GLOBAL, "\x02seqs") {
+        Some(v) { lexdb_base.num(&v) }
+        None { 0 }
+    }
+    var nseq = 0
+    for i in 0..len(keys) {
+        let k = &keys[i]
+        var v = vals[i].clone()
+        if k[0] == 4 {
+            // a sequence: a new id, going on from the source's last value given (seqNow: as its durable value, which the
+            // next value follows), else from its durable value
+            var q = lexdb_catalog.decSeq(&v)
+            let oldId = q.id.clone()
+            let now = seqNow(&q)
+            nseq += 1
+            q.id = "f" + dbId.toStr() + "." + nseq.toStr() + "." + toCat.toStr()
+            if seqTree > 0 {
+                match now {
+                    Some(x) { try t.put(seqTree, &q.id, &x) }
+                    None {
+                        match try st.get(t, seqTree, &oldId) {
+                            Some(x) { try t.put(seqTree, &q.id, &x) }
+                            None {}
+                        }
+                    }
+                }
+            }
+            v = lexdb_catalog.encSeq(&q)
+        } else if strings.startsWith(k, lexdb_catalog.SKIP_PRE) {
+            match lexdb_skip.decMeta(&v) {
+                Some(m0) {
+                    var m = m0
+                    m.tree = cloned(st, t, m.tree, mut &olds, mut &news)
+                    m.tableTree = cloned(st, t, m.tableTree, mut &olds, mut &news)
+                    v = lexdb_skip.encMeta(&m)
+                }
+                None {}
+            }
+        } else if strings.startsWith(k, lexdb_catalog.MV_PRE) {
+            var mv = lexdb_mview.decMeta(&v)
+            if mv.deltaTree > 0 {
+                mv.deltaTree = cloned(st, t, mv.deltaTree, mut &olds, mut &news)
+                v = lexdb_mview.encMeta(&mv)
+            }
+        } else if k[0] >= 6 && !strings.startsWith(&v, lexdb_catalog.VIEW_MARK) {
+            var tb = try lexdb_catalog.decTable(k, &v, lexdb_parse.parseExpr)
+            if tb.tree > 0 {
+                tb.tree = cloned(st, t, tb.tree, mut &olds, mut &news)
+                for j in 0..len(tb.indexes) { if tb.indexes[j].tree > 0 { tb.indexes[j].tree = cloned(st, t, tb.indexes[j].tree, mut &olds, mut &news) } }
+                v = lexdb_catalog.encTable(&tb)
+            }
+        }
+        try t.put(toCat, k, &v)
+    }
+    // the catalog's version past any it had (a session in it plans again), and tree 1 written (the plan caches' fast check)
+    let was = (try st.get(t, toCat, lexdb_catalog.CAT_VERSION_KEY)).unwrapOr("0".toStr())
+    let from = (try st.get(t, src.cat, lexdb_catalog.CAT_VERSION_KEY)).unwrapOr("0".toStr())
+    let top = if lexdb_base.num(&was) > lexdb_base.num(&from) { was } else { from }
+    try t.put(toCat, lexdb_catalog.CAT_VERSION_KEY, &(lexdb_catalog.nextVersion(&top)))
+    try t.put(lexdb_catalog.GLOBAL, lexdb_catalog.DDL_KEY, "1")
+    return Ok(Unit{})
+}
+
+// Tree old's clone in t, made once (old to new in olds, news); 0 and below as they are.
+fn cloned(st: &lexdb_store.Store, t: mut &lexdb_store.Txn, old: int, olds: mut &[]int, news: mut &[]int): int {
+    if old <= 0 { return old }
+    for i in 0..len(olds) { if olds[i] == old { return news[i] } }
+    let n = st.cloneTree(t, old)
+    append(olds, old)
+    append(news, n)
+    return n
+}
+
+// ALTER DATABASE name RESET [FROM SOURCE]: the fork back to its fork point, or to its source as it is now (which becomes
+// its fork point). Its catalog tree stays (its sessions stay in it, planning again: copyCatalog moves its version on); its
+// rows and trees are replaced. trees(t, d) lists d's trees as DROP DATABASE does (and forgets its sequences' values).
+pub fn reset(st: &lexdb_store.Store, sess: int, name: &str, fromSource: bool,
+             trees: &fn(mut &lexdb_store.Txn, &DbInfo): Result[[]int, DbErr], seqNow: &fn(&lexdb_catalog.Seq): Option[str]): Result[Unit, DbErr] {
+    var oldOrigin: Option[DbInfo] = None
+    let r = retried(st, sess, fn(t: mut &lexdb_store.Txn): Result[str, DbErr] {
+        var d = match try lexdb_catalog.findDbIn(st, t, name) {
+            Some(x) { x }
+            None { return Err(missing(name)) }
+        }
+        if d.state != "r" { return Err(missing(name)) }
+        try needOwner(st, t, &d)
+        if len(d.origin) == 0 { return Err(e("55000", &("database \"" + shown(&d) + "\" is not a fork: it has nothing to reset to"))) }
+        let org = match try lexdb_catalog.findDbIn(st, t, &d.origin) {
+            Some(x) { x }
+            None { return Err(e("XX000", &("database \"" + shown(&d) + "\" has lost its fork point"))) }
+        }
+        var from = org.clone()
+        if fromSource {
+            let src = match try lexdb_catalog.findDbIn(st, t, &d.source) {
+                Some(x) { x }
+                None { return Err(e("3D000", &("source database \"" + d.source + "\" of \"" + shown(&d) + "\" does not exist"))) }
+            }
+            if src.state != "r" { return Err(e("3D000", &("source database \"" + d.source + "\" does not exist"))) }
+            // a new fork point: the source now; the old one goes after this commit
+            var no = lexdb_catalog.defaultDb()
+            let nid = try nextId(st, t)
+            no.name = originName(nid)
+            no.id = nid
+            no.cat = st.createTree(t)
+            no.state = "h"
+            no.allowConn = false
+            no.temp = d.temp
+            try copyCatalog(st, t, &src, no.cat, no.id, seqNow)
+            try t.put(lexdb_catalog.GLOBAL, &(lexdb_catalog.dbKey(&no.name)), &(lexdb_catalog.encDb(&no)))
+            d.origin = no.name.clone()
+            try t.put(lexdb_catalog.GLOBAL, &(lexdb_catalog.dbKey(&d.name)), &(lexdb_catalog.encDb(&d)))
+            oldOrigin = Some(org.clone())
+            from = src
+        }
+        // its trees dropped and its rows gone, then the fork point's copied in
+        for x in try trees(t, &d) { t.dropTree(x) }
+        t.delRange(d.cat, "", "")
+        try copyCatalog(st, t, &from, d.cat, d.id, seqNow)
+        return Ok("")
+    })
+    try r
+    match oldOrigin {
+        Some(o) { try dropNow(st, sess, &o, trees) }
+        None {}
+    }
+    return Ok(Unit{})
+}
+
+// Drops database d (found: a hidden fork point, a temporary database at its session's end or at the start) as DROP
+// DATABASE ... WITH (FORCE) does, with its fork point.
+pub fn dropNow(st: &lexdb_store.Store, sess: int, d: &DbInfo, trees: &fn(mut &lexdb_store.Txn, &DbInfo): Result[[]int, DbErr]): Result[Unit, DbErr] {
+    var cats: []int = []
+    let r = retried(st, sess, fn(t: mut &lexdb_store.Txn): Result[str, DbErr] {
+        cats = []
+        for nm in [d.name.clone(), d.origin.clone()] {
+            if len(nm) == 0 { continue }
+            match try lexdb_catalog.findDbIn(st, t, &nm) {
+                Some(x) {
+                    var ts = try trees(t, &x)
+                    append(mut &ts, x.cat)
+                    t.del(lexdb_catalog.GLOBAL, &(lexdb_catalog.dbKey(&x.name)))
+                    lexdb_priv.dropAcl(t, &("d:" + x.name))
+                    try t.put(lexdb_catalog.GLOBAL, &(lexdb_catalog.DB_GONE + x.cat.toStr()), &(joinInts(&ts)))
+                    append(mut &cats, x.cat)
+                }
+                None {}
+            }
+        }
+        return Ok("")
+    })
+    try r
+    for c in cats { try finishGone(st, c) }
+    return Ok(Unit{})
+}
+
+// The temporary databases of session sess (all of them when sess is 0: at the start), with their fork points.
+pub fn temporaries(st: &lexdb_store.Store, sess: int): Result[[]DbInfo, DbErr] {
+    var t = lexdb_store.begin()
+    let all = lexdb_catalog.databasesIn(st, mut &t, true)
+    st.abort(t)
+    var out: []DbInfo = []
+    for d in try all { if d.temp != 0 && d.state == "r" && (sess == 0 || d.temp == sess) { append(mut &out, d) } }
+    return Ok(out)
 }
 
 // ---- ALTER DATABASE
@@ -237,6 +476,7 @@ pub fn drop(st: &lexdb_store.Store, sess: int, s: &Stmt, cur: &str, others: &fn(
     if name == lexdb_catalog.DEFAULT_DB || name == "postgres" { return Err(e("0A000", "lexdb: the default database cannot be dropped or renamed")) }
     if emptyTemplate(&name) { return Err(e("42809", "cannot drop a template database")) }
     var cat = 0
+    var origin = ""
     let r = retried(st, sess, fn(t: mut &lexdb_store.Txn): Result[str, DbErr] {
         let d = match try lexdb_catalog.findDbIn(st, t, &name) {
             Some(x) { x }
@@ -257,11 +497,22 @@ pub fn drop(st: &lexdb_store.Store, sess: int, s: &Stmt, cur: &str, others: &fn(
         lexdb_priv.dropAcl(t, &("d:" + d.name))
         try t.put(lexdb_catalog.GLOBAL, &(lexdb_catalog.DB_GONE + d.cat.toStr()), &(joinInts(&ts)))
         cat = d.cat
+        origin = d.origin.clone()
         return Ok("")
     })
     let what = try r
     if what == "skip" { return Ok(what) }
     try finishGone(st, cat)
+    // its fork point with it
+    if len(origin) > 0 {
+        var t = lexdb_store.begin()
+        let o = lexdb_catalog.findDbIn(st, mut &t, &origin)
+        st.abort(t)
+        match try o {
+            Some(x) { try dropNow(st, sess, &x, trees) }
+            None {}
+        }
+    }
     return Ok("")
 }
 
@@ -305,9 +556,10 @@ pub fn finishGone(st: &lexdb_store.Store, cat: int): Result[Unit, DbErr] {
     return Ok(Unit{})
 }
 
-// At the start (lexdb_exec.bootstrap, a master only): the drops a crash left half done are finished. The default database
+// At the start (lexdb_exec.bootstrap, a master only): the drops a crash left half done are finished, and the temporary
+// databases dropped. The default database
 // needs no row: a store without one reads as having it (lexdb_catalog.databasesIn, findDbIn), and starting writes nothing.
-pub fn startup(st: &lexdb_store.Store): Result[Unit, DbErr] {
+pub fn startup(st: &lexdb_store.Store, trees: &fn(mut &lexdb_store.Txn, &DbInfo): Result[[]int, DbErr]): Result[Unit, DbErr] {
     var t = lexdb_store.begin()
     var cats: []int = []
     try st.scan(mut &t, lexdb_catalog.GLOBAL, lexdb_catalog.DB_GONE, "\x02dbgone\x01", fn(en: &lexdb_store.Entry): bool {
@@ -316,5 +568,7 @@ pub fn startup(st: &lexdb_store.Store): Result[Unit, DbErr] {
     })
     st.abort(t)
     for c in cats { try finishGone(st, c) }
+    // the temporary databases (and their fork points) of the sessions before this start
+    for d in try temporaries(st, 0) { try dropNow(st, 0, &d, trees) }
     return Ok(Unit{})
 }
