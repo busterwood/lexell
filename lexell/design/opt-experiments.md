@@ -1592,3 +1592,36 @@ accumulator then has one addition on its chain, and one overflow check is gone.
 
 Tests: tests/run/native_reassoc_add (values, a mixed-sign pair that must not be regrouped) and
 native_reassoc_trap (a regrouped sum stops where the original does).
+
+## 39. Element-wise float loops four lanes at a time (compiler/lvec.lxl, as built)
+
+**What the code showed.** bench matmul (against Java 2.48, Rust 0.55) spends its time in
+`row[j] += aik * bk[j]`, which `-O` had already made an unchecked loop (loops' versioning) and the
+backend ran one element a pass: `vmovsd; vmulsd; vaddsd; vmovsd`. Java's C2 runs it in vectors.
+
+**The change** (a pass after fvec, `-O` only; LXL_LVEC=0 turns it off). An innermost counted loop
+`for (j = lo; j < h; j++)`, lo a constant >= 0, whose body is only copies of j, doubles computed
+from elements at j, loop-invariant locals, constants and `+ - * /`, and stores of such doubles to
+elements at j (no call, no check, no other write), becomes, under the guard `h >= lo`,
+`h <= 2^40` and "every array written is each other array or apart from it over [0, h)", a loop of
+four lanes (`V_LOAD`, `V_STORE`, splats of the invariants made before it) and then the rest one
+element at a time; otherwise the loop as it was. Each lane does what its iteration did, by the
+same operations in the same order (no fused multiply-add, no reassociation), so the doubles are
+bit for bit the scalar ones, x / 0, NaN and -0 included. A vector reads lanes v .. v + 3 before it
+writes them; that differs from one element at a time only when an array written overlaps another
+at a different offset, which the guard sends to the original loop (safe Lexell cannot make
+such a pair: a `mut &` and a `&` of one array cannot both be live).
+
+**Tried and dropped.** Eight elements a pass (two vectors): bench matmul +3% cycles at -12%
+instructions. The loop waits on memory: b's 400 rows are 1.28 MB, more than the 1 MB L2.
+
+| measure (section 38's compiler against this; CPU 4, boost on) | instructions | cycles |
+|---|---:|---:|
+| bench matmul | -71.8% (2,318M to 655M) | -52.5% (374M to 177M) |
+| other microbenchmarks, apps, commands, compiler | identical executables | |
+| lexdb point select (icount6, 2 rounds each) | 58,771-58,889 against 58,840-58,898 | |
+
+lexdb has six such loops, among them the float arrays the join planner fills (`costOrder`).
+
+Tests: tests/run/native_lvec (every length from 0 to 13, a loop from 2, the same array read and
+written, a store read back in its iteration, an invariant and constants, x / 0, 0 / 0, -0).

@@ -1,0 +1,417 @@
+// lvec: element-wise loops of doubles, four lanes at a time (AVX), after loops and cse (-O).
+//
+// An innermost counted loop whose every iteration works on element j of some arrays and on
+// nothing else,
+//
+//   for (int64_t j = lo; j < h; j++) {           // lo a constant >= 0, h a constant or a local
+//       int64_t ix = j;                          // copies of j
+//       double t = *((double*)a + ix) * s;       // doubles from elements at j, loop-invariant
+//       *((double*)c + ix) = *((double*)c + ix) + t;    // locals and constants, + - * /
+//   }
+//
+// with no call, no check and no other write (the bounds checks gone: loops proved them, or this
+// is the unchecked copy of a versioned loop), becomes
+//
+//   if (h >= lo && h <= 2^40 && <every stored array is each other array or apart from it>) {
+//       <s as four lanes>; int64_t e = lo + ((h - lo) & -4);
+//       for (int64_t v = lo; v < e; v = v + 4) { <the body on lanes v .. v + 3> }
+//       for (int64_t r = e; r < h; r++) { <the body on element r> }
+//   } else {
+//       <the loop as it was>
+//   }
+//
+// Each lane computes what the iteration of its element computes, by the same operations in the
+// same order (no fused multiply-add, no reassociation), so the doubles are bit for bit the
+// scalar ones. The loop reads and writes the same elements: a vector reads lanes v .. v + 3
+// before it writes them, which only differs from one element at a time when an array written
+// overlaps another array at a different offset, and the guard sends that case (and any other
+// overlap) to the original loop. Two arrays the same (`c[j] = c[j] + ...`) are element by element
+// already. LXL_LVEC=0 turns the pass off; LXL_LVEC=v prints how many loops it changed.
+
+import "./ir"
+import "os"
+
+const MAX_STMTS = 24
+const MAX_LEN = 1099511627776      // 2^40: no array is longer (rt_arr_fill), so h * 8 cannot wrap
+
+type LVec = record {
+    u: ir.Ir
+    n: int
+    // the loop being tried
+    iv: int
+    idx: FastMap[int, bool]         // copies of the induction variable declared in the body
+    tmp: FastMap[int, bool]         // doubles declared in the body
+    bases: []int                    // the array data locals the body reads or writes
+    stored: []bool                  // per base: written
+    inv: []int                      // loop-invariant double locals read
+    flts: []int                     // E_FLT nodes read (each its own splat)
+}
+
+pub fn optimize(p: ir.Ir): ir.Ir {
+    let mode = os.envOr("LXL_LVEC", "")
+    if mode == "0" { return p }
+    var o = LVec{u: p, n: 0, iv: -1, idx: newFastMap(), tmp: newFastMap(), bases: [], stored: [], inv: [], flts: []}
+    for f in o.u.nRtFuncs..len(o.u.funcs) {
+        if o.u.funcs[f].body >= 0 { o.walk(o.u.funcs[f].body) }
+    }
+    if mode == "v" { eprintln("lvec: " + intToStr(o.n) + " loops") }
+    return replace(mut &o.u, ir.newIr())
+}
+
+fn (o: mut &LVec) mk(n: ir.Node): int {
+    append(mut &o.u.nodes, n)
+    return len(o.u.nodes) - 1
+}
+
+fn (o: mut &LVec) node(k: int, ty: int, a: int, b: int, c: int, v: int): int {
+    return o.mk(ir.Node{k: k, ty: ty, line: 0, a: a, b: b, c: c, d: 0, v: v})
+}
+
+fn (o: mut &LVec) newLocal(name: &str, ty: int): int {
+    append(mut &o.u.locals, ir.Local{name: name.clone(), ty: ty})
+    return len(o.u.locals) - 1
+}
+
+fn (o: mut &LVec) loc(l: int): int { return o.node(ir.E_LOCAL, o.u.locals[l].ty, l, 0, 0, 0) }
+
+fn (o: mut &LVec) int64(v: int): int { return o.node(ir.E_INT, ir.TY_I64, 0, 0, 0, v) }
+
+fn (o: mut &LVec) bin(op: int, a: int, b: int, ty: int, cty: int): int { return o.node(ir.E_BIN, ty, a, b, cty, op) }
+
+fn (o: mut &LVec) sDecl(l: int, init: int): int {
+    return o.mk(ir.Node{k: ir.S_DECL, ty: ir.TY_VOID, line: 0, a: l, b: init, c: -1, d: 0, v: 0})
+}
+
+fn (o: mut &LVec) sExpr(e: int): int { return o.node(ir.S_EXPR, ir.TY_VOID, e, 0, 0, 0) }
+
+fn (o: mut &LVec) sBlock(xs: &[]int): int {
+    let l = o.u.list(xs)
+    return o.node(ir.S_BLOCK, ir.TY_VOID, l, 0, 0, 0)
+}
+
+// ---------------------------------------------------------------- the walk
+
+fn (o: mut &LVec) walk(s: int) {
+    if s < 0 { return }
+    let n = o.u.nodes[s]
+    let k = n.k
+    if k == ir.S_BLOCK {
+        for j in 0..o.u.listLen(n.a) { o.walk(o.u.listAt(n.a, j)) }
+    } else if k == ir.S_IF {
+        o.walk(n.b)
+        o.walk(n.c)
+    } else if k == ir.S_WHILE || k == ir.S_SWITCH {
+        o.walk(n.b)
+    } else if k == ir.S_FOR {
+        if o.hasLoop(n.d) {
+            o.walk(n.d)
+        } else {
+            o.tryLoop(s)
+        }
+    }
+}
+
+fn (o: &LVec) hasLoop(s: int): bool {
+    if s < 0 { return false }
+    let n = o.u.nodes[s]
+    let k = n.k
+    if k == ir.S_FOR || k == ir.S_WHILE || k == ir.S_SWITCH { return true }
+    if k == ir.S_BLOCK {
+        for j in 0..o.u.listLen(n.a) {
+            if o.hasLoop(o.u.listAt(n.a, j)) { return true }
+        }
+        return false
+    }
+    if k == ir.S_IF { return o.hasLoop(n.b) || o.hasLoop(n.c) }
+    return false
+}
+
+// ---------------------------------------------------------------- matching
+
+fn (o: &LVec) isLocal(e: int, l: int): bool { return o.u.nk(e) == ir.E_LOCAL && o.u.nodes[e].a == l }
+
+// The base local of `(double*)p` or `p` (a pointer local not declared in the body), else -1.
+fn (o: &LVec) baseOf(e: int): int {
+    var b = e
+    if o.u.nk(b) == ir.E_CAST { b = o.u.nodes[b].a }
+    if o.u.nk(b) != ir.E_LOCAL || o.u.tk(o.u.nodes[b].ty) != ir.TY_PTR { return -1 }
+    let l = o.u.nodes[b].a
+    if l == o.iv || o.idx.has(&l) || o.tmp.has(&l) { return -1 }
+    return l
+}
+
+// Whether e is `*((double*)p + j)` (j the induction variable or a copy): notes p.
+fn (o: mut &LVec) elem(e: int, store: bool): bool {
+    if o.u.nk(e) != ir.E_DEREF || o.u.tk(o.u.nodes[e].ty) != ir.TY_F64 { return false }
+    let pa = o.u.nodes[e].a
+    if o.u.nk(pa) != ir.E_PADD || o.u.nodes[pa].v != 8 { return false }
+    let ix = o.u.nodes[pa].b
+    if o.u.nk(ix) != ir.E_LOCAL { return false }
+    let il = o.u.nodes[ix].a
+    if il != o.iv && !o.idx.has(&il) { return false }
+    let b = o.baseOf(o.u.nodes[pa].a)
+    if b < 0 { return false }
+    for j in 0..len(o.bases) {
+        if o.bases[j] == b {
+            if store { o.stored[j] = true }
+            return true
+        }
+    }
+    append(mut &o.bases, b)
+    append(mut &o.stored, store)
+    return true
+}
+
+// Whether e is a double the lanes can compute: notes the bases, invariant locals and constants.
+fn (o: mut &LVec) fexpr(e: int): bool {
+    let n = o.u.nodes[e]
+    if o.u.tk(n.ty) != ir.TY_F64 { return false }
+    if n.k == ir.E_FLT {
+        append(mut &o.flts, e)
+        return true
+    }
+    if n.k == ir.E_LOCAL {
+        if o.tmp.has(&n.a) { return true }
+        if n.a == o.iv || o.idx.has(&n.a) { return false }
+        for l in o.inv {
+            if l == n.a { return true }
+        }
+        append(mut &o.inv, n.a)
+        return true
+    }
+    if n.k == ir.E_DEREF { return o.elem(e, false) }
+    if n.k == ir.E_BIN {
+        if n.v != ir.OP_ADD && n.v != ir.OP_SUB && n.v != ir.OP_MUL && n.v != ir.OP_DIV { return false }
+        if o.u.tk(n.c) != ir.TY_F64 { return false }
+        return o.fexpr(n.a) && o.fexpr(n.b)
+    }
+    return false
+}
+
+fn (o: &LVec) stmts(body: int): []int {
+    var xs: []int = []
+    if o.u.nk(body) == ir.S_BLOCK {
+        for j in 0..o.u.listLen(o.u.nodes[body].a) {
+            let x = o.u.listAt(o.u.nodes[body].a, j)
+            if o.u.nk(x) != ir.S_EMPTY { append(mut &xs, x) }
+        }
+    } else {
+        append(mut &xs, body)
+    }
+    return xs
+}
+
+// The loop s, `for (int64_t j = lo; j < h; j++) body`, when lvec can make it four lanes wide.
+fn (o: mut &LVec) tryLoop(s: int) {
+    let n = o.u.nodes[s]
+    let init = n.a
+    if init < 0 || n.b < 0 || n.c < 0 || n.d < 0 || o.u.nk(init) != ir.S_DECL || o.u.nodes[init].c >= 0 { return }
+    let iv = o.u.nodes[init].a
+    let lo = o.u.nodes[init].b
+    if lo < 0 || o.u.tk(o.u.locals[iv].ty) != ir.TY_I64 || o.u.nk(lo) != ir.E_INT || o.u.nodes[lo].v < 0 { return }
+    var cond = n.b
+    if o.u.nk(cond) == ir.E_CAST { cond = o.u.nodes[cond].a }
+    if o.u.nk(cond) != ir.E_BIN || o.u.nodes[cond].v != ir.OP_LT || !o.isLocal(o.u.nodes[cond].a, iv) { return }
+    let h = o.u.nodes[cond].b
+    let hk = o.u.nk(h)
+    if hk != ir.E_INT && hk != ir.E_LOCAL || o.u.tk(o.u.nodes[h].ty) != ir.TY_I64 { return }
+    if hk == ir.E_INT && o.u.nodes[h].v - o.u.nodes[lo].v < 8 { return }
+    let st = n.c
+    if o.u.nk(st) != ir.E_POSTINC || o.u.nodes[st].v != 1 || !o.isLocal(o.u.nodes[st].a, iv) { return }
+    o.iv = iv
+    o.idx = newFastMap()
+    o.tmp = newFastMap()
+    o.bases = []
+    o.stored = []
+    o.inv = []
+    o.flts = []
+    let xs = o.stmts(n.d)
+    if len(xs) == 0 || len(xs) > MAX_STMTS { return }
+    var nStore = 0
+    for x in xs {
+        let k = o.u.nk(x)
+        if k == ir.S_DECL {
+            let l = o.u.nodes[x].a
+            let v = o.u.nodes[x].b
+            if v < 0 || o.u.nodes[x].c >= 0 { return }
+            let lk = o.u.tk(o.u.locals[l].ty)
+            if lk == ir.TY_I64 && o.isLocal(v, iv) {
+                o.idx.put(l, true)
+            } else if lk == ir.TY_F64 && o.fexpr(v) {
+                o.tmp.put(l, true)
+            } else {
+                return
+            }
+        } else if k == ir.S_EXPR {
+            let e = o.u.nodes[x].a
+            if o.u.nk(e) != ir.E_ASSIGN || !o.elem(o.u.nodes[e].a, true) || !o.fexpr(o.u.nodes[e].b) { return }
+            nStore += 1
+        } else {
+            return
+        }
+    }
+    if nStore == 0 { return }
+    // h, and the invariant locals and bases, are not written in the body: the body declares
+    // only its own temporaries and copies, and stores only to elements
+    if hk == ir.E_LOCAL && (o.idx.has(&o.u.nodes[h].a) || o.tmp.has(&o.u.nodes[h].a) || o.u.nodes[h].a == iv) { return }
+    o.rewrite(s, &xs, lo, h)
+    o.n += 1
+}
+
+// ---------------------------------------------------------------- the rewrite
+
+fn (o: mut &LVec) rewrite(s: int, xs: &[]int, lo: int, h: int) {
+    let vty = o.u.vecOf(ir.TY_F64, 4)
+    let fpty = o.u.ptrTo(ir.TY_F64)
+    let line = o.u.nodes[s].line
+    // the guard
+    let loV = o.u.nodes[lo].v
+    var g = o.bin(ir.OP_GE, o.copy(h), o.int64(loV), ir.TY_BOOL, ir.TY_I64)
+    g = o.land(g, o.bin(ir.OP_LE, o.copy(h), o.int64(MAX_LEN), ir.TY_BOOL, ir.TY_I64))
+    for i in 0..len(o.bases) {
+        if !o.stored[i] { continue }
+        for j in 0..len(o.bases) {
+            if j == i || o.stored[j] && j < i { continue }
+            g = o.land(g, o.apart(o.bases[i], o.bases[j], h))
+        }
+    }
+    var fast: []int = []
+    // the splats
+    var splatOf: FastMap[int, int] = newFastMap()
+    for i in 0..len(o.inv) {
+        let l = o.inv[i]
+        let v = o.newLocal("lv_s", vty)
+        append(mut &fast, o.sDecl(v, o.node(ir.E_VECOP, vty, o.loc(l), -1, -1, ir.V_SPLAT)))
+        splatOf.put(l, v)
+    }
+    var fltOf: FastMap[int, int] = newFastMap()
+    for i in 0..len(o.flts) {
+        let e = o.flts[i]
+        let v = o.newLocal("lv_c", vty)
+        append(mut &fast, o.sDecl(v, o.node(ir.E_VECOP, vty, o.copy(e), -1, -1, ir.V_SPLAT)))
+        fltOf.put(e, v)
+    }
+    // e = lo + ((h - lo) & -4) (a loop of eight a pass was 3% slower on bench matmul, whose loop
+    // waits on memory)
+    let eL = o.newLocal("lv_e", ir.TY_I64)
+    let span = o.bin(ir.OP_SUB, o.copy(h), o.int64(loV), ir.TY_I64, ir.TY_I64)
+    let whole = o.bin(ir.OP_AND, span, o.int64(-4), ir.TY_I64, ir.TY_I64)
+    append(mut &fast, o.sDecl(eL, o.bin(ir.OP_ADD, o.int64(loV), whole, ir.TY_I64, ir.TY_I64)))
+    // the lanes: each statement of the body in its order, on lanes v .. v + 3
+    let vL = o.newLocal("lv_j", ir.TY_I64)
+    var vmap: FastMap[int, int] = newFastMap()
+    var vbody: []int = []
+    for x in xs {
+        if o.u.nk(x) == ir.S_DECL {
+            let l = o.u.nodes[x].a
+            if o.idx.has(&l) { continue }
+            let t = o.newLocal("lv_t", vty)
+            let v = o.vexpr(o.u.nodes[x].b, vL, &vmap, &splatOf, &fltOf, vty, fpty)
+            append(mut &vbody, o.sDecl(t, v))
+            vmap.put(l, t)
+        } else {
+            let e = o.u.nodes[x].a
+            let p = o.vaddr(o.u.nodes[e].a, vL, fpty)
+            let v = o.vexpr(o.u.nodes[e].b, vL, &vmap, &splatOf, &fltOf, vty, fpty)
+            append(mut &vbody, o.sExpr(o.node(ir.E_VECOP, ir.TY_VOID, p, v, -1, ir.V_STORE)))
+        }
+    }
+    let vstep = o.node(ir.E_ASSIGN, ir.TY_I64, o.loc(vL), o.bin(ir.OP_ADD, o.loc(vL), o.int64(4), ir.TY_I64, ir.TY_I64), 0, 0)
+    let vfor = o.mk(ir.Node{k: ir.S_FOR, ty: ir.TY_VOID, line: line, a: o.sDecl(vL, o.int64(loV)),
+        b: o.bin(ir.OP_LT, o.loc(vL), o.loc(eL), ir.TY_BOOL, ir.TY_I64), c: vstep, d: o.sBlock(&vbody), v: 0})
+    append(mut &fast, vfor)
+    // the rest, one element at a time
+    let rL = o.newLocal("lv_r", ir.TY_I64)
+    var smap: FastMap[int, int] = newFastMap()
+    smap.put(o.iv, rL)
+    var sbody: []int = []
+    for x in xs { append(mut &sbody, o.clone(x, mut &smap)) }
+    let rfor = o.mk(ir.Node{k: ir.S_FOR, ty: ir.TY_VOID, line: line, a: o.sDecl(rL, o.loc(eL)),
+        b: o.bin(ir.OP_LT, o.loc(rL), o.copy(h), ir.TY_BOOL, ir.TY_I64),
+        c: o.node(ir.E_POSTINC, ir.TY_I64, o.loc(rL), 0, 0, 1), d: o.sBlock(&sbody), v: 0})
+    append(mut &fast, rfor)
+    // the original loop as the other branch
+    append(mut &o.u.nodes, o.u.nodes[s])
+    let orig = len(o.u.nodes) - 1
+    let fb = o.sBlock(&fast)
+    o.u.nodes[s] = ir.Node{k: ir.S_IF, ty: ir.TY_VOID, line: line, a: g, b: fb, c: orig, d: -1, v: 0}
+}
+
+fn (o: mut &LVec) land(a: int, b: int): int { return o.node(ir.E_LAND, ir.TY_BOOL, a, b, 0, 0) }
+
+// `p == q || p + h * 8 <= q || q + h * 8 <= p` on the addresses as integers: the arrays at p and q,
+// h elements each from 0 (lo >= 0, so the loop's elements are among them), are the same or apart.
+fn (o: mut &LVec) apart(p: int, q: int, h: int): int {
+    let u = ir.TY_U64
+    let pa = o.node(ir.E_CAST, u, o.loc(p), 0, 0, 0)
+    let qa = o.node(ir.E_CAST, u, o.loc(q), 0, 0, 0)
+    let eq = o.bin(ir.OP_EQ, pa, qa, ir.TY_BOOL, u)
+    let bytes = o.bin(ir.OP_MUL, o.node(ir.E_CAST, u, o.copy(h), 0, 0, 0), o.node(ir.E_INT, u, 0, 0, 0, 8), u, u)
+    let pEnd = o.bin(ir.OP_ADD, o.node(ir.E_CAST, u, o.loc(p), 0, 0, 0), bytes, u, u)
+    let bytes2 = o.bin(ir.OP_MUL, o.node(ir.E_CAST, u, o.copy(h), 0, 0, 0), o.node(ir.E_INT, u, 0, 0, 0, 8), u, u)
+    let qEnd = o.bin(ir.OP_ADD, o.node(ir.E_CAST, u, o.loc(q), 0, 0, 0), bytes2, u, u)
+    let before = o.bin(ir.OP_LE, pEnd, o.node(ir.E_CAST, u, o.loc(q), 0, 0, 0), ir.TY_BOOL, u)
+    let after = o.bin(ir.OP_LE, qEnd, o.node(ir.E_CAST, u, o.loc(p), 0, 0, 0), ir.TY_BOOL, u)
+    return o.node(ir.E_LOR, ir.TY_BOOL, o.node(ir.E_LOR, ir.TY_BOOL, eq, before, 0, 0), after, 0, 0)
+}
+
+fn (o: mut &LVec) copy(e: int): int {
+    append(mut &o.u.nodes, o.u.nodes[e])
+    return len(o.u.nodes) - 1
+}
+
+// `(double*)p + v`, the address of lane 0 of the element e (`*((double*)p + j)`).
+fn (o: mut &LVec) vaddr(e: int, vL: int, fpty: int): int {
+    let pa = o.u.nodes[e].a
+    let b = o.baseOf(o.u.nodes[pa].a)
+    let bp = o.node(ir.E_CAST, fpty, o.loc(b), 0, 0, 0)
+    return o.node(ir.E_PADD, fpty, bp, o.loc(vL), 0, 8)
+}
+
+fn (o: mut &LVec) vexpr(e: int, vL: int, vmap: &FastMap[int, int], splatOf: &FastMap[int, int], fltOf: &FastMap[int, int], vty: int, fpty: int): int {
+    let n = o.u.nodes[e]
+    if n.k == ir.E_FLT { return o.loc(fltOf.getOr(&e, -1)) }
+    if n.k == ir.E_LOCAL {
+        let t = vmap.getOr(&n.a, -1)
+        if t >= 0 { return o.loc(t) }
+        return o.loc(splatOf.getOr(&n.a, -1))
+    }
+    if n.k == ir.E_DEREF { return o.node(ir.E_VECOP, vty, o.vaddr(e, vL, fpty), -1, -1, ir.V_LOAD) }
+    let a = o.vexpr(n.a, vL, vmap, splatOf, fltOf, vty, fpty)
+    let b = o.vexpr(n.b, vL, vmap, splatOf, fltOf, vty, fpty)
+    return o.bin(n.v, a, b, vty, vty)
+}
+
+// A copy of the statement or expression x with the locals renamed by m (declarations in it get
+// new locals).
+fn (o: mut &LVec) clone(x: int, m: mut &FastMap[int, int]): int {
+    if x < 0 { return -1 }
+    let n = o.u.nodes[x]
+    append(mut &o.u.nodes, n)
+    let y = len(o.u.nodes) - 1
+    let k = n.k
+    if k == ir.E_LOCAL {
+        let r = m.getOr(&n.a, -1)
+        if r >= 0 { o.u.nodes[y].a = r }
+        return y
+    }
+    if k == ir.S_DECL {
+        let nl = o.newLocal(&(o.u.locals[n.a].name.clone()), o.u.locals[n.a].ty)
+        if n.b >= 0 { o.u.nodes[y].b = o.clone(n.b, m) }
+        m.put(n.a, nl)
+        o.u.nodes[y].a = nl
+        return y
+    }
+    let kc = ir.KIDS[k]
+    if kc == ir.K_A {
+        o.u.nodes[y].a = o.clone(n.a, m)
+    } else if kc == ir.K_AB {
+        o.u.nodes[y].a = o.clone(n.a, m)
+        o.u.nodes[y].b = o.clone(n.b, m)
+    } else if kc == ir.K_ABC {
+        o.u.nodes[y].a = o.clone(n.a, m)
+        o.u.nodes[y].b = o.clone(n.b, m)
+        o.u.nodes[y].c = o.clone(n.c, m)
+    }
+    return y
+}
