@@ -8,7 +8,8 @@ Makes a new table.
 
 ```
 CREATE [ [ GLOBAL | LOCAL ] { TEMPORARY | TEMP } | UNLOGGED ] TABLE [ IF NOT EXISTS ] table_name (
-    { column_name data_type [ COLLATE collation ] [ column_constraint [ ... ] ]
+    { column_name data_type [ STORAGE { PLAIN | EXTERNAL | EXTENDED | MAIN | DEFAULT } ]
+        [ COMPRESSION compression_method ] [ COLLATE collation ] [ column_constraint [ ... ] ]
     | table_constraint } [, ... ]
 )
 [ ON COMMIT { PRESERVE ROWS | DELETE ROWS | DROP } ]
@@ -63,6 +64,12 @@ table from a query, see [CREATE TABLE AS](create-table-as.md).
 
 *column_name* *data_type*
 : A column and its type. See the data types in the [index](README.md#data-types). A table has at least one column.
+
+`STORAGE` *storage*, `COMPRESSION` *compression_method*
+: Accepted and checked as PostgreSQL checks them, then not kept: lexdb's pages have their own format, which neither
+  changes, and `pg_attribute` shows the defaults. The method is `pglz`, `lz4` or `default` (else 22023). Only a type
+  stored with a length (text, `numeric`, `bytea`, `json`, `jsonb`, arrays) takes a compression or a storage other than
+  `PLAIN` (else 0A000). JSONBench's table, `data JSONB COMPRESSION lz4 NOT NULL`, is made as written.
 
 `COLLATE` *collation*
 : Accepted and kept in the catalog; text always compares by its bytes.

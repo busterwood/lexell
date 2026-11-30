@@ -19,6 +19,8 @@ action:
     | DROP [ COLUMN ] [ IF EXISTS ] column_name [ RESTRICT | CASCADE ]
     | ALTER [ COLUMN ] column_name [ SET DATA ] TYPE data_type [ USING expression ]
     | ALTER [ COLUMN ] column_name SET DEFAULT expression
+    | ALTER [ COLUMN ] column_name SET STORAGE { PLAIN | EXTERNAL | EXTENDED | MAIN | DEFAULT }
+    | ALTER [ COLUMN ] column_name SET COMPRESSION compression_method
     | ALTER [ COLUMN ] column_name DROP DEFAULT
     | ALTER [ COLUMN ] column_name { SET | DROP } NOT NULL
     | ALTER [ COLUMN ] column_name SET EXPRESSION AS ( expression )
@@ -58,6 +60,9 @@ action:
 
 `SET DEFAULT`, `DROP DEFAULT`
 : The default for rows inserted from now on.
+
+`SET STORAGE`, `SET COMPRESSION`
+: Checked against the column's type as in [CREATE TABLE](create-table.md) (22023, 0A000), and otherwise change nothing.
 
 `SET NOT NULL`, `DROP NOT NULL`
 : `SET NOT NULL` checks the rows first (23502 if one is NULL), and makes a `NOT NULL` constraint named
