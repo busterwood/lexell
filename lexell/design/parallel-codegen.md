@@ -1,6 +1,6 @@
 # Native code generation in parallel (par.map)
 
-Status: S0 done, S1 in progress (2026-11-30): each function on an assembler of its own (S1a).
+Status: S0 done, S1 in progress (2026-11-30): units with their own assembler (S1a) and symbols (S1b).
 
 ## 0. Why, and how much
 
@@ -79,8 +79,20 @@ Everything a worker runs must be a kernel (design/parallel.md 2.5): no I/O, no `
       there by accident (that function's layout shortens its jumps, which moves later code down), so one copy
       went 16 bytes at a time. `wideAt` is now reset per function, as intended.
     - Gate quick passes; lexdb suite 454/454.
-  - **S1b** (next): symbols per unit (keys, mapped at append), so a unit names nothing global; reachability up
-    front.
+  - **S1b** (built): while a function is generated (`Gen.unit`), `symFunc`, `symStr`, `symFlt`, `symRt` and
+    `symImport` make the unit's own symbols (`LSym`, numbered from `LOCAL_SYM` = 2^40, with memos per unit).
+    `mapUnit` makes the program's symbols for them in the order the unit made them, which is the order generating
+    the function made them before, and `appendUnit` maps the relocations. Globals' symbols are the program's
+    already. `symKind` reads either table.
+    - One rule depended on the order functions were generated in: a string literal's address counted as a
+      constant (`constAddrSym`, a simple operand) only if some function before had made its symbol. Now it
+      always does (`isConstAddr`). With the old rule kept (strSym or the unit's memo), lexdb was byte-identical
+      with and without -O, which checks the mapping.
+    - The new rule: lexdb -O 12 KB smaller (19,918,408 to 19,906,120 bytes). Point selects, instructions per
+      statement: PostgreSQL 22,167.6 to 22,159.6; T-SQL 108,210.1 to 108,134.6.
+    - Gate quick passes; lexdb suite 454/454.
+  - **S1c** (next): reachability up front, and stubs checked to be per function (`genStubs` already clears
+    `stubOf` per function).
   - **Placement in S3.** Running units in parallel, their final positions are not known when they are made. Either
     lay out a unit's loops at link time (keep its pre-layout form), or start every unit with loops at a 64-byte
     boundary (more padding: measure).
