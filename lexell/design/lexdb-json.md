@@ -1,6 +1,6 @@
 # lexdb's JSON operators: speed (JSONBench)
 
-Status: stages 1, 2b and 4, and steps 5a, 5c, 5d and 5f of section 4 built (2026-11-30, single core): JSONBench 1M sums 0.97 s against PostgreSQL's 2.17 s on one core and 1.90 s with 4 processes, every query ahead (section 5). 5b, 5e and 5g (parallel) are not built.
+Status: stages 1, 2b and 4, and steps 5a, 5c, 5d, 5f and part of 5e of section 4 built (2026-11-30, single core): JSONBench 1M sums 0.85 s against PostgreSQL's 2.17 s on one core and 1.90 s with 4 processes, every query ahead; 10M 9.47 s against 23.4 s and 16.2 s (section 5). 5b, the rest of 5e and 5g (parallel) are not built.
 
 ## 1. Where it started
 
@@ -242,9 +242,27 @@ All on one core, all five answers PostgreSQL's.
   - top-N over 20,000 groups with NULL groups, ties, NULLS FIRST and LAST, a second key, OFFSET.
   - Counters show each new path ran. Suite 470/470 at each commit.
 
+- **5e, in part: integer key chunks** (`4b30c030`).
+  - **The problem:** an index range read in key order collected 262,144 primary keys a chunk, as texts (about 50 bytes each). At 10M documents a chunk's keys were 2.6% of the table, so each key was a descent of its own.
+  - **The change:** keys of 8 bytes (an integer primary key's, a row id's) are held as their integers and sorted by `radixPerm`, 2,097,152 a chunk (16 MB).
+  - **Result:** 10M Q3 5.93 to 3.72 s (boost on).
+- **EXPLAIN ANALYZE** says when a batch aggregate read its JSON paths from an index alone (`Counts.ixAlone`).
+
+**Result after these, and the first 10M run** (boost off; `4b30c030`; raw `saved/results/2026-11-30-jsonbench/1m-stage5b/`, `10m-stage5b/`):
+
+| query | 1M | PG1 | PG4 | 10M | PG1 | PG4 |
+|---|---:|---:|---:|---:|---:|---:|
+| Q1 | **96.7** | 373.3 | 110.1 | **975.9** | 3,620.1 | 1,382.2 |
+| Q2 | **167.4** | 814.1 | 812.7 | **1,719.3** | 8,442.6 | 8,478.5 |
+| Q3 | **377.3** | 714.5 | 711.7 | 4,589.2 | 8,439.3 | **3,508.6** |
+| Q4 | **90.8** | 123.1 | 122.9 | **986.1** | 1,330.8 | 1,333.3 |
+| Q5 | **120.5** | 143.5 | 143.5 | **1,201.4** | 1,528.3 | 1,527.1 |
+| total, ms | **852.7** | 2,168.5 | 1,900.9 | **9,471.9** | 23,361.1 | 16,229.7 |
+
+At 10M, PostgreSQL runs Q3 with 4 processes; it is the one query where that is ahead of LexDB's one core.
+
 **Not built:**
 - **5b (direction per step):** Q1 and Q2 no longer walk documents, and Q3's collection comes from the lookup. Walks remain for `time_us`, found from the end already.
-- **5e (dense fetch):** fetching rows by key is now the largest part of Q3 (about half) and of Q4 and Q5 (about a third).
+- **The rest of 5e:** fetching rows by key is still the largest part of Q3 (65% at 10M). About a quarter of Q3 is decoding each fetched row's document into a value, when only `time_us` is needed. Reading the path from the leaf's bytes during the decode would save that copy.
 - **5g (parallel):** deferred by the user.
 - **EXPLAIN:** still names the path the planner chose, not the index the batches read alone.
-- **10M documents:** not yet run.
