@@ -12,6 +12,7 @@ CREATE [ [ GLOBAL | LOCAL ] { TEMPORARY | TEMP } | UNLOGGED ] TABLE [ IF NOT EXI
         [ COMPRESSION compression_method ] [ COLLATE collation ] [ column_constraint [ ... ] ]
     | table_constraint } [, ... ]
 )
+[ USING method ]
 [ ON COMMIT { PRESERVE ROWS | DELETE ROWS | DROP } ]
 
 column_constraint:
@@ -129,6 +130,11 @@ table from a query, see [CREATE TABLE AS](create-table-as.md).
   (`pg_constraint.convalidated` is false). [ALTER TABLE](alter-table.md) `ALTER CONSTRAINT` changes the state. A
   primary key, a unique constraint, `NOT NULL` and a default have no such state: on a column they are 42601
   (`misplaced NOT ENFORCED clause`), on a table's primary key or unique constraint 0A000.
+
+`USING` *method*
+: The table's access method: `heap`, the default, or `compressed`, which keeps more rows in each page as zstd frames
+  (see [Compressed tables](../../compression.md)). Another table method is 42704 (`access method "x" does not
+  exist`), an index's (`btree`, `hash`, `gist`, `gin`, `spgist`, `brin`) 42809. `pg_class.relam` names it.
 
 `ON COMMIT`
 : For a temporary table: `PRESERVE ROWS` (the default) keeps its rows at each commit; `DELETE ROWS` empties it;

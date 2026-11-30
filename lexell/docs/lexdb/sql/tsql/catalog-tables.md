@@ -1,7 +1,7 @@
 # Catalog views: schemas, tables, columns and indexes (Transact-SQL)
 
 `sys.schemas`, `sys.objects`, `sys.tables`, `sys.columns`, `sys.types`, `sys.indexes`, `sys.index_columns`,
-`sys.identity_columns`, `sys.computed_columns` and the `sys.all_*` forms.
+`sys.identity_columns`, `sys.computed_columns`, `sys.partitions` and the `sys.all_*` forms.
 
 **Door:** SQL Server (TDS). **Follows:** SQL Server 2022 and 2025.
 
@@ -61,6 +61,12 @@ others are 0, NULL or a fixed value (for example `is_replicated` is 0).
 `sys.index_columns`
 : `object_id`, `index_id`, `index_column_id`, `column_id`, `key_ordinal`, `is_descending_key`,
   `is_included_column`.
+
+`sys.partitions`
+: One row per index (lexdb's tables are not partitioned: `partition_number` 1): `partition_id`, `object_id`,
+  `index_id`, `partition_number`, `hobt_id`, `data_compression` and `data_compression_desc`, the table's
+  `DATA_COMPRESSION` on its heap or clustered index (`PAGE` for a [compressed table](../../compression.md)) and `NONE`
+  on the others. `rows` is 0.
 
 `sys.identity_columns`, `sys.computed_columns`
 : The columns of `sys.columns` for identity and computed columns, with `seed_value`, `increment_value` and

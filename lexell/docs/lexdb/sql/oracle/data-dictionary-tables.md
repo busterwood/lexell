@@ -141,7 +141,9 @@ An assertion is also a row of `USER_OBJECTS` with `OBJECT_TYPE` `UNDEFINED` and 
   `"A" IS NOT NULL`); [CREATE TABLE](create-table.md), example K.
 - `ALL_` and `DBA_ANNOTATIONS_USAGE` have no rows for the built-in domains of `SYS` (Oracle Free lists about a
   hundred, `OBJECT_TYPE` `DOMAIN`): lexdb has no domains. A global temporary table's annotations are not listed.
-- `USER_INDEXES.COMPRESSION` is `DISABLED` and the storage columns are empty.
+- `USER_INDEXES.COMPRESSION` is `DISABLED` and the storage columns are empty. `USER_TABLES.COMPRESSION` and
+  `COMPRESS_FOR` show a table's compression (`ENABLED` and `BASIC` or `ADVANCED`, or `DISABLED`); a table made
+  compressed in another door shows `ADVANCED`. See [Compressed tables](../../compression.md).
 - A property graph's `USER_OBJECTS.STATUS` says whether the tables and columns it names are there; Oracle marks it
   `INVALID` when a column of one of its tables is changed, until its next use. `USER_PG_ELEMENTS.OBJECT_NAME`,
   `USER_PG_PROP_DEFINITIONS.COLUMN_NAME` and the types in `USER_PG_LABEL_PROPERTIES` are as they were at `CREATE

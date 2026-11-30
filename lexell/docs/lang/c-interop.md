@@ -99,6 +99,9 @@ fn main() {
   no state and calls no callback; what it computes depends only on its
   arguments. A `par.map` kernel may call it ([concurrency.md](concurrency.md)),
   otherwise only the maths functions. The compiler cannot check the promise.
+  The pool's threads have no libc thread state: a function that allocates
+  (`malloc`) or sets `errno` is not pure, even when it keeps nothing (a
+  compression library's, for one); call it outside the kernel, or as `blocking`.
 - **`blocking`** (after `as`) marks a call that may take long: it runs on a helper
   thread while other tasks go on ([concurrency.md](concurrency.md)). It cannot
   take an `extern fn` parameter, be variadic or be `pure`, and inside

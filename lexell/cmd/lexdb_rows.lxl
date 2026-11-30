@@ -17,6 +17,7 @@ import "./lexdb_cols"
 import "./lexdb_like"
 import "./lexdb_sql"
 import "./lexdb_time"
+import "./lexdb_zip"
 
 type Val = lexdb_sql.Val
 type DbErr = lexdb_base.DbErr
@@ -493,6 +494,14 @@ pub fn placesNeeded(r: &Rows, need: &[]bool): []bool {
 pub const CB: int = 6
 pub const PAGE: int = 4096
 
+// A compressed column leaf (9.152, lexdb_page T_ZLEAF): its page holds, from
+// ZHDR, one zstd frame of what a T_CLEAF page holds from 22 (the keys front
+// coded, then the columns); ZROOM the frame's bytes at most. Its keys and
+// columns take ZMAX bytes at most unpacked (each column's u16 ends hold).
+pub const ZHDR: int = 28
+pub const ZROOM: int = PAGE - ZHDR
+pub const ZMAX: int = 60000
+
 // The bytes a leaf's keys from..to take front coded on a T_CLEAF page.
 fn colKeysSize(keys: &[]&str, from: int, to: int): int {
     var size = 0
@@ -524,16 +533,29 @@ pub fn colBody(keys: &[]&str, vals: &[]&str, spec: &Spec): Option[str] {
 // colBody of the entries from..to.
 pub fn colBodyRange(keys: &[]&str, vals: &[]&str, from: int, to: int, spec: &Spec): Option[str] {
     var conv = false
-    let got = colBodyRangeK(keys, vals, from, to, spec, lexdb_cols.checking(), mut &conv)
+    var zb = ""
+    let got = colBodyRangeZ(keys, vals, from, to, spec, lexdb_cols.checking(), mut &conv, mut &zb)
     if conv { lexdb_cols.noteConverted() }
     return got
 }
 
-// colBodyRange as a kernel (par.map): check is lexdb_cols.checking(); conv
-// set when the rows were converted (9.114), which the caller counts
+// colBodyRange with check lexdb_cols.checking()'s value; conv set when the
+// rows were converted (9.114), which the caller counts
 // (lexdb_cols.noteConverted).
 pub fn colBodyRangeK(keys: &[]&str, vals: &[]&str, from: int, to: int, spec: &Spec,
                      check: bool, conv: mut &bool): Option[str] {
+    var zb = ""
+    return colBodyRangeZ(keys, vals, from, to, spec, check, conv, mut &zb)
+}
+
+// colBodyRangeK, and for a compressed table's leaf (spec.zip) whose page
+// of columns would not hold it, zb its page as compressed (zipBody's): its
+// body when the frame fits ZROOM, None when it does not either. A leaf
+// that fits a page as it is stays one (zb ""): compressed, it would take
+// the page all the same.
+pub fn colBodyRangeZ(keys: &[]&str, vals: &[]&str, from: int, to: int, spec: &Spec,
+                     check: bool, conv: mut &bool, zb: mut &str): Option[str] {
+    zb = ""
     let cnt = to - from
     if cnt <= 0 { return None }
     var rows: []&str = withCapacity(cnt)
@@ -551,7 +573,21 @@ pub fn colBodyRangeK(keys: &[]&str, vals: &[]&str, from: int, to: int, spec: &Sp
         }
     }
     if len(cv) > 0 { conv = true }
-    if 22 + colKeysSize(keys, from, to) + len(cols) > PAGE { return None }
+    let ks = colKeysSize(keys, from, to)
+    let plain = 22 + ks + len(cols) <= PAGE
+    if !plain && (!spec.zip || ks + len(cols) > ZMAX) { return None }
+    let body = colBodyFrom(keys, from, to, &cols)
+    if !plain {
+        match zipBody(&body, cnt) {
+            Some(z) { zb = z }
+            None { return None }
+        }
+    }
+    return Some(body)
+}
+
+// The column leaf body of keys from..to and columns cols.
+fn colBodyFrom(keys: &[]&str, from: int, to: int, cols: &str): str {
     var kb = 0
     for i in from..to { kb += 4 + len(keys[i]) }
     var keyBytes: []byte = withCapacity(kb)
@@ -561,24 +597,103 @@ pub fn colBodyRangeK(keys: &[]&str, vals: &[]&str, from: int, to: int, spec: &Sp
         binary.appendU16LE(mut &keyBytes, 0)
         appendStr(mut &keyBytes, k)
     }
-    return Some(colBodyOf(&keyBytes, kb, &cols))
+    return colBodyOf(&keyBytes, kb, cols)
+}
+
+// What a T_CLEAF page holds from 22 for column leaf body (colBody's) of cnt
+// rows: its keys front coded (kl bytes of it), then its columns.
+pub fn colPayload(body: &str, cnt: int, kl: mut &int): []byte {
+    let kb = binary.readU32LEStr(body, 2)
+    let cols = &body[CB + kb..len(body)]
+    var w: []byte = withCapacity(len(body))
+    var p = CB
+    var prev = -1
+    for i in 0..cnt {
+        let k0 = binary.readU16LEStr(body, p)
+        let k = &body[p + 4..p + 4 + k0]
+        let c = if prev < 0 { 0 } else { commonLen(&body[prev + 4..prev + 4 + binary.readU16LEStr(body, prev)], &k) }
+        putUVarB(mut &w, c)
+        putUVarB(mut &w, k0 - c)
+        appendStr(mut &w, &k[c..k0])
+        prev = p
+        p += 4 + k0
+    }
+    kl = len(w)
+    appendStr(mut &w, cols)
+    return w
+}
+
+fn putUVarB(w: mut &[]byte, x0: int) {
+    var x = x0
+    while x >= 0x80 {
+        append(w, byte((x & 0x7f) | 0x80))
+        x = x >> 7
+    }
+    append(w, byte(x))
+}
+
+// Column leaf body (colBody's) of cnt rows as a compressed page's body (9.152):
+// 0xff 0xfe, a u32 of its keys' bytes front coded K, a u32 of its columns'
+// bytes L, then the zstd frame of colPayload's K + L bytes; None when the
+// frame does not fit ZROOM (lexdb_page.bodyPage makes the page).
+pub fn zipBody(body: &str, cnt: int): Option[str] {
+    var kl = 0
+    let pay = colPayload(body, cnt, mut &kl)
+    if len(pay) > ZMAX { return None }
+    match lexdb_zip.pack(&pay, len(pay), ZROOM) {
+        Some(fr) {
+            var w: []byte = withCapacity(10 + len(fr))
+            append(mut &w, byte(0xff))
+            append(mut &w, byte(0xfe))
+            binary.appendU32LE(mut &w, kl)
+            binary.appendU32LE(mut &w, len(pay) - kl)
+            appendStr(mut &w, &strFromBytes(&fr))
+            return Some(strFromBytes(&w))
+        }
+        None { return None }
+    }
+}
+
+// Whether body is a compressed page's (zipBody's).
+pub fn isZipBody(body: &str): bool { return len(body) >= 10 && body[0] == 0xff && body[1] == 0xfe }
+
+// The bytes a page of column leaf body would take compressed (the frame at
+// any size: leafRoom's sample), -1 when its payload is over ZMAX.
+pub fn zipSize(body: &str, cnt: int): int {
+    var kl = 0
+    let pay = colPayload(body, cnt, mut &kl)
+    if len(pay) > ZMAX { return -1 }
+    match lexdb_zip.pack(&pay, len(pay), -1) {
+        Some(fr) { return ZHDR + len(fr) }
+        None { return -1 }
+    }
 }
 
 // The bytes a column leaf of the entries from..to would take on its page
 // (its header, keys and columns), -1 when the rows do not encode.
+// A compressed table's (spec.zip): its compressed page's, at any size (the
+// ratio leafRoom learns is the frame's, even from a leaf a page of columns
+// would hold: else it would learn the plain one, size leaves to a page of
+// columns, and never see a frame), the columns' when its payload is over
+// ZMAX.
 pub fn colSize(keys: &[]&str, vals: &[]&str, from: int, to: int, spec: &Spec): int {
     if to <= from { return -1 }
     var rows: []&str = withCapacity(to - from)
     for i in from..to { append(mut &rows, vals[i]) }
+    var cols = ""
     match lexdb_cols.encodeRows(&rows, spec) {
-        Some(cols) { return 22 + colKeysSize(keys, from, to) + len(cols) }
+        Some(c) { cols = c }
         None {
             match lexdb_cols.encodeAny(&rows) {
-                Some(cols) { return 22 + colKeysSize(keys, from, to) + len(cols) }
+                Some(c) { cols = c }
                 None { return -1 }
             }
         }
     }
+    let e = 22 + colKeysSize(keys, from, to) + len(cols)
+    if !spec.zip { return e }
+    let z = zipSize(&colBodyFrom(keys, from, to, &cols), to - from)
+    return if z < 0 { e } else { z }
 }
 
 // The bytes two keys share at the start (front coding), and the bytes a

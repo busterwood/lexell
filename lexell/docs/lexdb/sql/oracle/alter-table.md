@@ -19,7 +19,12 @@ ALTER TABLE [ schema. ] table
     | MODIFY CONSTRAINT name constraint_state
     | RENAME COLUMN old TO new
     | RENAME TO new_table
+    | table_compression
+    | MOVE [ ONLINE ] [ table_compression ] [ TABLESPACE name ]
     | annotations_clause }
+
+table_compression:
+    { COMPRESS [ BASIC | FOR OLTP ] | ROW STORE COMPRESS [ BASIC | ADVANCED ] | NOCOMPRESS }
 
 column_modification:
     column [ datatype ] [ DEFAULT expr ] [ NULL | NOT NULL ] [ annotations_clause ]
@@ -35,6 +40,15 @@ constraint_state:
 constraint states mean.
 
 ## Arguments
+
+*table_compression*
+: The table's compression for the leaves written from now on, as Oracle's applies to new blocks: the others keep
+  theirs until `MOVE`. See [CREATE TABLE](create-table.md) and [Compressed tables](../../compression.md).
+
+`MOVE`
+: Writes the table's rows again, compressed or not as *table_compression* says (as it was when it is not given). Its
+  indexes are kept and stay valid. `ONLINE` and `TABLESPACE` are read and not kept. The rows are held in memory for the
+  statement, as for `MODIFY` of a type.
 
 `ADD`
 : Adds columns, with their defaults and constraints, or a constraint. A column with `DEFAULT` gives existing rows

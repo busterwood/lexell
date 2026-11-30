@@ -26,6 +26,7 @@ import "crypto"
 import "./lexdb_base"
 import "./lexdb_disk"
 import "./lexdb_page"
+import "./lexdb_zip"
 import "./lexdb_cols"
 import "./lexdb_locks"
 import "./lexdb_memo"
@@ -255,6 +256,7 @@ pub type Db = record {
     specs: []lexdb_rows.Spec
     pub colLeaves: int
     pub rowLeaves: int
+    pub zipLeaves: int          // of colLeaves, those written compressed (9.152)
     colsOff: bool               // no column leaves written (setColumns)
     // per spec: a column leaf's page bytes per 1000 of its rows' T_FLEAF
     // bytes, as last sampled (0 not yet, -1 its rows did not encode), and
@@ -1743,8 +1745,96 @@ fn decodeSpanRes(c: &DecodeChunk, sp: &DecodeSpan): DecodeRes {
 }
 
 // Checks headers (CRC32C) and decodes chunks of contiguous pages, fanning out
-// across CPU cores via par.map when worthwhile.
+// across CPU cores via par.map when worthwhile; then unpacks the compressed
+// leaves (T_ZLEAF, 9.152) here, on this thread: zstd is not a kernel's.
 fn decodeChunks(chunks: mut &[]DecodeChunk, totalPages: int): Result[[]lexdb_page.DecodedPage, lexdb_base.DbErr] {
+    var all = try decodeChunksPar(chunks, totalPages)
+    var zi: []int = []          // the compressed ones: their places in all, and their pages
+    var zp: []int = []
+    var at = 0
+    for c in chunks {
+        for j in 0..c.n {
+            if at < len(all) && len(all[at].zraw) > 0 {
+                append(mut &zi, at)
+                append(mut &zp, c.page0 + j)
+            }
+            at += 1
+        }
+    }
+    if len(zi) < ZIP_BATCH_MIN {
+        for k in 0..len(zi) { all[zi[k]] = try lexdb_page.finishDecoded(replace(mut &all[zi[k]], lexdb_page.emptyDecoded()), zp[k]) }
+        return Ok(all)
+    }
+    try unzipPages(mut &all, &zi, &zp)
+    return Ok(all)
+}
+
+// Compressed leaves read together (9.152): their frames in batches, each
+// unpacked by one zstd call on a helper thread (lexdb_zip.unpackBatch: zstd
+// is not a kernel's), the batches at once; then the column leaves decoded
+// across the cores (par.map). Fewer than ZIP_BATCH_MIN: one by one, here.
+const ZIP_BATCH_MIN = 8
+const ZIP_BATCHES = 4
+
+type ZipAt = value record { batch: int; at: int; k: int }
+
+fn unzipPages(all: mut &[]lexdb_page.DecodedPage, zi: &[]int, zp: &[]int): Result[Unit, lexdb_base.DbErr] {
+    let n = len(zi)
+    let nb = min(ZIP_BATCHES, (n + ZIP_BATCH_MIN - 1) / ZIP_BATCH_MIN)
+    let per = (n + nb - 1) / nb
+    var batches: []lexdb_zip.Batch = []
+    var where: []ZipAt = withCapacity(n)
+    var k = 0
+    while k < n {
+        var src: []byte = []
+        var total = 0
+        let bi = len(batches)
+        let end = min(k + per, n)
+        while k < end {
+            let got = lexdb_page.appendZipFrame(&all[zi[k]], mut &src)
+            if got < 0 { return Err(lexdb_base.corrupt(&("page " + zp[k].toStr() + ": a compressed leaf's frame"))) }
+            append(mut &where, ZipAt{batch: bi, at: total, k: k})
+            total += got
+            k += 1
+        }
+        append(mut &batches, lexdb_zip.Batch{src: src, total: total})
+    }
+    var outs: []Option[[]byte] = []
+    var res: Result[Unit, lexdb_base.DbErr] = Ok(Unit{})
+    task.scope(fn(sc: mut &task.Scope) {
+        var fs: []task.Future[Option[[]byte]] = []
+        while len(batches) > 0 { append(mut &fs, sc.start(lexdb_zip.unpackBatch, pop(mut &batches))) }
+        match task.all(fs) {
+            Ok(rs) { outs = rs }
+            Err(_) { res = Err(lexdb_base.err(lexdb_base.S_INTERNAL, "load: an unpack was cancelled")) }
+        }
+    })
+    try res
+    // (started from the end: pop above)
+    var pays: [][]byte = []
+    for i in 0..len(outs) {
+        match replace(mut &outs[len(outs) - 1 - i], None) {
+            Some(b) { append(mut &pays, b) }
+            None { return Err(lexdb_base.corrupt(&("pages " + zp[0].toStr() + "...: a compressed leaf's frame"))) }
+        }
+    }
+    let src: &[]lexdb_page.DecodedPage = all
+    let paysV: &[][]byte = &pays
+    let decs = par.map(&where, fn(w: &ZipAt): DecodeRes {
+        match lexdb_page.decodeUnzipped(&src[zi[w.k]], &paysV[w.batch], w.at, zp[w.k]) {
+            Ok(d) { return DecodeRes{ok: true, err: lexdb_base.err("", ""), pages: [d]} }
+            Err(e) { return DecodeRes{ok: false, err: e, pages: []} }
+        }
+    })
+    for j in 0..len(decs) {
+        if !decs[j].ok { return Err(decs[j].err.clone()) }
+    }
+    var decs2 = decs
+    for j in 0..len(decs2) { all[zi[where[j].k]] = replace(mut &decs2[j].pages[0], lexdb_page.emptyDecoded()) }
+    return Ok(Unit{})
+}
+
+fn decodeChunksPar(chunks: mut &[]DecodeChunk, totalPages: int): Result[[]lexdb_page.DecodedPage, lexdb_base.DbErr] {
     for i in 0..len(chunks) { try checkChunkHeaders(mut &chunks[i]) }
     var all: []lexdb_page.DecodedPage = withCapacity(totalPages)
     if len(chunks) > 1 && totalPages >= 64 && par.threads() > 1 {
@@ -2241,6 +2331,12 @@ fn (db: mut &Db) hang(tree: int, path: &[]int, j: int, sp: &Descent, atEnd: bool
 
 const CAP_LEAF = 4 * lexdb_page.NODE_ROOM      // the most row bytes a leaf holds in memory
 const COL_ROOM = lexdb_page.PAGE - 22          // a column leaf's keys and columns at most
+// A compressed table's leaf (9.152): up to 12 pages of rows in memory, and
+// a page's frame at most on its page
+const ZCAP_LEAF = 12 * lexdb_page.NODE_ROOM
+
+fn capOf(sp: &lexdb_rows.Spec): int { return if sp.zip { ZCAP_LEAF } else { CAP_LEAF } }
+fn colRoomOf(sp: &lexdb_rows.Spec): int { return if sp.zip { lexdb_rows.ZROOM } else { COL_ROOM } }
 
 // The bytes leaf s of tree may take before it splits.
 fn (db: mut &Db) leafRoom(tree: int, s: int): int {
@@ -2253,21 +2349,23 @@ fn (db: mut &Db) leafRoom(tree: int, s: int): int {
     // sampled at first, and when a leaf is about to split (it is about
     // as full as a column leaf then: a ratio taken from a leaf of fewer
     // rows counts its dictionaries and headers more)
-    if db.specRatio[i] == 0 || (db.specSplits[i] >= 64 && size > roomOf(db.specRatio[i])) {
+    if db.specRatio[i] == 0 || (db.specSplits[i] >= 64 && size > roomOf(db.specRatio[i], &db.specs[i])) {
         db.specSplits[i] = 0
         let f = db.meta[s].frame
         let e = lexdb_page.colSize(&db.pool[f], 0, db.pool[f].count(), &db.specs[i])
         db.noteRatio(i, e, size)
-        if e >= 0 && e <= lexdb_page.PAGE && size <= CAP_LEAF { return size }        // fits as it is
+        if e >= 0 && e <= lexdb_page.PAGE && size <= capOf(&db.specs[i]) { return size }        // fits as it is
     }
-    return roomOf(db.specRatio[i])
+    return roomOf(db.specRatio[i], &db.specs[i])
 }
 
-// The row bytes a column leaf holds at ratio r (noteRatio's), less 3%.
-fn roomOf(r: int): int {
+// The row bytes a column leaf of spec sp holds at ratio r (noteRatio's),
+// less 3%: a compressed table's, its frame's room (9.152).
+fn roomOf(r: int, sp: &lexdb_rows.Spec): int {
     if r <= 0 { return lexdb_page.NODE_ROOM }
-    let room = COL_ROOM * 1000 / r * 97 / 100
-    return if room < lexdb_page.NODE_ROOM { lexdb_page.NODE_ROOM } else if room > CAP_LEAF { CAP_LEAF } else { room }
+    let cap = capOf(sp)
+    let room = colRoomOf(sp) * 1000 / r * 97 / 100
+    return if room < lexdb_page.NODE_ROOM { lexdb_page.NODE_ROOM } else if room > cap { cap } else { room }
 }
 
 // A sample of spec i's leaves: e page bytes as a column leaf (-1: its rows
@@ -2379,7 +2477,7 @@ fn (db: mut &Db) refitLeaf(tree: int, i: int, first: &str) {
         var body = ""
         if e > 0 {
             // as many rows as fit a column leaf: estimated, then fewer until they do
-            m = n * COL_ROOM / e
+            m = n * colRoomOf(&db.specs[i]) / e
             if m >= n { m = n - 1 }
             if m < 1 { m = 1 }
             while true {
@@ -6845,7 +6943,7 @@ fn (db: mut &Db) applyBulkLoad(tree: int, writes: mut &[]TxWrite, order: &[]int,
         var cnt = 0
         var fitRowCnt = 0
         var fitRowSz = 0
-        var room = if specIdx >= 0 && db.specRatio[specIdx] > 0 { roomOf(db.specRatio[specIdx]) } else { lexdb_page.NODE_ROOM }
+        var room = if specIdx >= 0 && db.specRatio[specIdx] > 0 { roomOf(db.specRatio[specIdx], &db.specs[specIdx]) } else { lexdb_page.NODE_ROOM }
         while k < end {
             let idx = ordIdx(order, k)
             let e = if cnt == 0 {
@@ -6854,7 +6952,7 @@ fn (db: mut &Db) applyBulkLoad(tree: int, writes: mut &[]TxWrite, order: &[]int,
                 lexdb_page.frontEntry(&writes[ordIdx(order, k - 1)].key, &writes[idx].key, &writes[idx].val)
             }
             if cnt > 0 && sz + e > room {
-                if specIdx >= 0 && (db.specRatio[specIdx] == 0 || (db.specSplits[specIdx] >= 64 && sz + e > roomOf(db.specRatio[specIdx]))) {
+                if specIdx >= 0 && (db.specRatio[specIdx] == 0 || (db.specSplits[specIdx] >= 64 && sz + e > roomOf(db.specRatio[specIdx], &db.specs[specIdx]))) {
                     db.specSplits[specIdx] = 0
                     var sKeys: []&str = withCapacity(cnt)
                     var sVals: []&str = withCapacity(cnt)
@@ -6865,8 +6963,8 @@ fn (db: mut &Db) applyBulkLoad(tree: int, writes: mut &[]TxWrite, order: &[]int,
                     }
                     let ce = lexdb_rows.colSize(&sKeys, &sVals, 0, cnt, &db.specs[specIdx])
                     db.noteRatio(specIdx, ce, sz)
-                    room = roomOf(db.specRatio[specIdx])
-                    if ce >= 0 && ce <= lexdb_page.PAGE && sz + e <= CAP_LEAF && sz + e > room { room = sz + e }
+                    room = roomOf(db.specRatio[specIdx], &db.specs[specIdx])
+                    if ce >= 0 && ce <= lexdb_page.PAGE && sz + e <= capOf(&db.specs[specIdx]) && sz + e > room { room = sz + e }
                 }
                 if sz + e > room { break }
             }
@@ -7900,33 +7998,38 @@ fn (db: mut &Db) encodeSlot(s: int, n: int, out: mut &[]PageOut, tree: int): int
         for k in kids { append(mut &pages, db.encodeSlot(k, n, mut &out, tree)) }
     }
     let p = db.allocPage()
-    let body = db.leafBody(s, &pages, tree)
+    var zb = ""
+    let body = db.leafBody(s, &pages, tree, mut &zb)
     lexdb_page.repack(mut &db.pool[db.meta[s].frame], &body)
     db.recost(s)
     db.meta[s].dirty = false
     db.meta[s].disk = p
     db.meta[s].ckpt = n
-    append(mut &out, PageOut{no: p, leaf: db.pool[db.meta[s].frame].leaf, n: db.pool[db.meta[s].frame].count(), body: body, raw: []})
+    append(mut &out, PageOut{no: p, leaf: db.pool[db.meta[s].frame].leaf, n: db.pool[db.meta[s].frame].count(), body: if len(zb) > 0 { zb } else { body }, raw: []})
     return p
 }
 
 // What a checkpoint writes of node s of tree (nodeBody): a leaf of a tree
 // with layouts (setColSpec) as a column leaf when its rows encode
-// (lexdb_page.colBody, 9.112), else as rows.
-fn (db: mut &Db) leafBody(s: int, pages: &[]int, tree: int): str {
+// (lexdb_page.colBody, 9.112), else as rows; zb set to a compressed
+// table's leaf's page body when it is written compressed (9.152).
+fn (db: mut &Db) leafBody(s: int, pages: &[]int, tree: int, zb: mut &str): str {
+    zb = ""
     let f = db.meta[s].frame
     if db.pool[f].leaf && db.colsOn() {
         match db.colSpecs.get(&tree) {
             Some(i) {
                 let c0 = lexdb_cols.converted()
-                match lexdb_page.colBody(&db.pool[f], &db.specs[i]) {
+                match lexdb_page.colBodyZ(&db.pool[f], &db.specs[i], mut &zb) {
                     Some(b) {
                         // its rows rewritten (9.114): a snapshot keeps them as they were
                         if lexdb_cols.converted() != c0 { db.willChange(s) }
                         db.colLeaves += 1
+                        if len(zb) > 0 { db.zipLeaves += 1 }
                         // a full leaf's ratio (leafRoom)
                         let size = db.pool[f].size
-                        if size > lexdb_page.NODE_ROOM && !db.pool[f].isCols() { db.noteRatio(i, lexdb_page.colPageBytes(&b, db.pool[f].count()), size) }
+                        let pb = if len(zb) > 0 { lexdb_rows.ZHDR + len(zb) - 10 } else { lexdb_page.colPageBytes(&b, db.pool[f].count()) }
+                        if size > lexdb_page.NODE_ROOM && !db.pool[f].isCols() { db.noteRatio(i, pb, size) }
                         return b
                     }
                     None { db.rowLeaves += 1 }
@@ -7951,21 +8054,26 @@ fn (db: mut &Db) leafBody(s: int, pages: &[]int, tree: int): str {
 // transaction has written. A table's layouts are only ever added to, so
 // layouts that begin the ones already given (a snapshot's older catalog)
 // are not taken. fill, fillOk: lexdb_rows.Spec's.
-pub fn (st: &Store) setColSpec(tree: int, layouts: &[][]byte, fill: &str, fillOk: bool) {
+pub fn (st: &Store) setColSpec(tree: int, layouts: &[][]byte, fill: &str, fillOk: bool, zip: bool) {
     if st.fo.isSome() { return }
     st.sh.with(fn(db: mut &Db) {
         match db.colSpecs.get(&tree) {
             Some(i) {
-                if lexdb_cols.sameSpec(&db.specs[i], layouts, fill, fillOk) { return }
-                let given = lexdb_rows.Spec{layouts: copyLayouts(layouts), fill: fill.toStr(), fillOk: fillOk}
-                if len(layouts) < len(db.specs[i].layouts) && lexdb_cols.extends(&given, &db.specs[i].layouts) { return }
+                if lexdb_cols.sameSpec(&db.specs[i], layouts, fill, fillOk, zip) { return }
+                let given = lexdb_rows.Spec{layouts: copyLayouts(layouts), fill: fill.toStr(), fillOk: fillOk, zip: zip}
+                if len(layouts) < len(db.specs[i].layouts) && lexdb_cols.extends(&given, &db.specs[i].layouts) {
+                    // (an older catalog's layouts, but compression as given: the ALTER that changed it committed)
+                    db.specs[i].zip = zip
+                    return
+                }
+                if db.specs[i].zip != zip { db.specRatio[i] = 0 }
                 db.specs[i] = given
                 // leaves whose rows did not convert may now
                 for x in 0..len(db.meta) { if db.meta[x].upg == 2 { db.meta[x].upg = 0 } }
             }
             None {
                 db.colSpecs.put(tree, len(db.specs))
-                append(mut &db.specs, lexdb_rows.Spec{layouts: copyLayouts(layouts), fill: fill.toStr(), fillOk: fillOk})
+                append(mut &db.specs, lexdb_rows.Spec{layouts: copyLayouts(layouts), fill: fill.toStr(), fillOk: fillOk, zip: zip})
                 append(mut &db.specRatio, 0)
                 append(mut &db.specSplits, 0)
             }
@@ -8004,7 +8112,7 @@ fn cutCounts(st: &Store): []int {
 // layouts: their rows did not all encode), and cut to fit (refit): 9.112.
 fn colCounts(st: &Store): []int {
     var out: []int = []
-    st.sh.with(fn(db: mut &Db) { out = [db.colLeaves, db.rowLeaves, db.refitCuts] })
+    st.sh.with(fn(db: mut &Db) { out = [db.colLeaves, db.rowLeaves, db.refitCuts, db.zipLeaves] })
     return out
 }
 
@@ -8460,6 +8568,8 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
                         }
                     }
                     c.nodes[ci].body = body
+                    c.nodes[ci].zb = replace(mut &encs[j].zb, "")
+                    if len(c.nodes[ci].zb) > 0 { db.zipLeaves += 1 }
                 }
             })
             at = end
@@ -8584,7 +8694,8 @@ const CUT_CHUNK_TASK = 1    // in the checkpointer's task: one leaf, then a yiel
 // the tree's layouts (CkCut.specs; -1 none); an inner node's children's pages
 // then (-1: a child this checkpoint writes too, given its page by cutPages).
 // Its page, body and count once known; conv: its rows were converted (9.114).
-type CutNode = record { slot: int; gen: int; tree: int; spec: int; leaf: bool; kids: []int; page: int; body: str; n: int; conv: bool }
+// zb: a compressed leaf's page body (lexdb_rows.zipBody), written instead of body (9.152)
+type CutNode = record { slot: int; gen: int; tree: int; spec: int; leaf: bool; kids: []int; page: int; body: str; n: int; conv: bool; zb: str }
 
 // What a checkpoint writes, as of its cut: the snapshot that keeps it
 // (-1 none: lockedCut's), the commits it holds (seq; target, the last batch
@@ -8650,7 +8761,7 @@ fn (db: mut &Db) takeCut(): CkCut {
     c.chunk = max(if !db.fs.isReal() { db.cutChunk } else { min(db.cutChunk, CUT_CHUNK_TASK) }, 1)
     for i in 0..len(db.specs) {
         let sp = &db.specs[i]
-        append(mut &c.specs, lexdb_rows.Spec{layouts: copyLayouts(&sp.layouts), fill: sp.fill.toStr(), fillOk: sp.fillOk})
+        append(mut &c.specs, lexdb_rows.Spec{layouts: copyLayouts(&sp.layouts), fill: sp.fill.toStr(), fillOk: sp.fillOk, zip: sp.zip})
     }
     for i in 0..len(c.roots) { db.cutSlot(c.roots[i], c.ids[i], mut &c) }
     return c
@@ -8678,7 +8789,7 @@ fn (db: &Db) cutSlot(s: int, tree: int, c: mut &CkCut) {
         }
     }
     c.at.put(s, len(c.nodes))
-    append(mut &c.nodes, CutNode{slot: s, gen: db.meta[s].gen, tree: tree, spec: spec, leaf: leaf, kids: kids, page: -1, body: "", n: 0, conv: false})
+    append(mut &c.nodes, CutNode{slot: s, gen: db.meta[s].gen, tree: tree, spec: spec, leaf: leaf, kids: kids, page: -1, body: "", n: 0, conv: false, zb: ""})
 }
 
 // Whether the snapshot still has every inner node of the cut.
@@ -8732,7 +8843,8 @@ fn (db: mut &Db) cutPages(n: int, c: mut &CkCut, out: mut &[]PageOut): []int {
             db.meta[s].disk = c.nodes[i].page
             db.meta[s].ckpt = n
         } else { db.freePage(c.nodes[i].page) }
-        append(mut &out, PageOut{no: c.nodes[i].page, leaf: c.nodes[i].leaf, n: c.nodes[i].n, body: replace(mut &c.nodes[i].body, ""), raw: []})
+        let pb = if len(c.nodes[i].zb) > 0 { replace(mut &c.nodes[i].zb, "") } else { replace(mut &c.nodes[i].body, "") }
+        append(mut &out, PageOut{no: c.nodes[i].page, leaf: c.nodes[i].leaf, n: c.nodes[i].n, body: pb, raw: []})
     }
     var roots: []int = []
     for i in 0..len(c.ids) {
@@ -8872,7 +8984,8 @@ type LeafJob = record { node: lexdb_page.Node; spec: int }
 // were converted to the current layout (9.114).
 // packed: the leaf as repack would make it of body (lexdb_page.packedLeaf),
 // none when it is already a column leaf of that body.
-type LeafEnc = record { body: str; kind: int; conv: bool; packed: Option[lexdb_page.Node] }
+// zb: a compressed leaf's page body (9.152), written instead of body.
+type LeafEnc = record { body: str; kind: int; conv: bool; packed: Option[lexdb_page.Node]; zb: str }
 
 // What the checkpoint writes of a leaf (leafBody's choice, and refit's test
 // of a leaf that does not fit): a kernel, run on the par pool.
@@ -8880,22 +8993,33 @@ fn encodeLeaf(j: &LeafJob, specs: &[]lexdb_rows.Spec, colsOn: bool, check: bool)
     let n = &j.node
     if j.spec >= 0 {
         if colsOn {
-            if n.isCols() { return LeafEnc{body: n.colBodyBytes(), kind: 1, conv: false, packed: None} }
+            if n.isCols() {
+                let b = n.colBodyBytes()
+                // a compressed table's leaf over a page of columns (read from a T_ZLEAF page, 9.152)
+                if lexdb_page.colPageBytes(&b, n.count()) > lexdb_page.PAGE {
+                    match lexdb_rows.zipBody(&b, n.count()) {
+                        Some(z) { return LeafEnc{body: b, kind: 1, conv: false, packed: None, zb: z} }
+                        None { return LeafEnc{body: "", kind: 2, conv: false, packed: None, zb: ""} }
+                    }
+                }
+                return LeafEnc{body: b, kind: 1, conv: false, packed: None, zb: ""}
+            }
             var conv = false
-            match lexdb_page.colBodyRangeK(n, 0, n.count(), &specs[j.spec], check, mut &conv) {
+            var zb = ""
+            match lexdb_page.colBodyRangeZ(n, 0, n.count(), &specs[j.spec], check, mut &conv, mut &zb) {
                 Some(b) {
                     let p = lexdb_page.packedLeaf(&b, n.count())
-                    return LeafEnc{body: b, kind: 1, conv: conv, packed: Some(p)}
+                    return LeafEnc{body: b, kind: 1, conv: conv, packed: Some(p), zb: zb}
                 }
                 None {}
             }
         }
-        if n.size > lexdb_page.NODE_ROOM && !n.isCols() && n.count() > 0 { return LeafEnc{body: "", kind: 2, conv: false, packed: None} }
+        if n.size > lexdb_page.NODE_ROOM && !n.isCols() && n.count() > 0 { return LeafEnc{body: "", kind: 2, conv: false, packed: None, zb: ""} }
     }
     let b = lexdb_page.leafNodeBody(n)
-    if n.lazy { return LeafEnc{body: b, kind: 0, conv: false, packed: None} }
+    if n.lazy { return LeafEnc{body: b, kind: 0, conv: false, packed: None, zb: ""} }
     let p = lexdb_page.packedLeaf(&b, n.count())
-    return LeafEnc{body: b, kind: 0, conv: false, packed: Some(p)}
+    return LeafEnc{body: b, kind: 0, conv: false, packed: Some(p), zb: ""}
 }
 
 // A run of consecutive pages, written with one call (writePages).
@@ -9181,7 +9305,7 @@ fn newDb(fs: lexdb_disk.Fs, logFs: lexdb_disk.Fs, data: lexdb_disk.File, opts: O
               segOff: m.replayOff, logSinceCkpt: 0, failed: [], closing: false, seq: 0, catGen: 1, catSeq: 0, treeSeq: newFastMap(), snaps: [], nextSnap: 0,
               hist: [], histCount: 0, histSlots: [], histAdded: 0, pruneMinSnap: -1, deferred: [], lateRelease: false, rootHist: [], lateRoots: 0, durableSeq: 0, flushedUpto: 0, holds: newFastMap(), holdCkpt: -1, holdSeg: -1, heldFree: [], changeWake: [], recent: [], recentAt: 0, recentBytes: 0, durWaits: [], nextDurWait: 0, lockRelSeq: 0, ckptCovers: m.covers, snapshots: 0, tooOld: 0, commits: 0,
               conflicts: 0, loads: 0, aheadReads: 0, aheadPages: 0, evictions: 0, flushes: 0, logBytes: 0, checkpoints: 0, pagesWritten: 0, held: 0, wholes: 0,
-              colSpecs: newFastMap(), specs: [], colLeaves: 0, rowLeaves: 0, colsOff: false,
+              colSpecs: newFastMap(), specs: [], colLeaves: 0, rowLeaves: 0, zipLeaves: 0, colsOff: false,
               specRatio: [], specSplits: [], refitCuts: 0, upgTree: [], upgKey: [], upgBudget: UPG_BUDGET, upgLeaves: 0, upgFailed: 0, ckptLocked: 0, cutRetries: 0, cutChunk: CUT_CHUNK, cutEnds: 0}
 }
 

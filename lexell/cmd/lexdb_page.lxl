@@ -27,6 +27,11 @@
 // varint of the tail's length, the tail); then L bytes, the rows by
 // column (lexdb_cols). The rows are given back as they were written,
 // byte for byte (lexdb_cols.rowOf).
+// Leaf (type 8, T_ZLEAF, 9.152; a compressed table's column leaf that a
+// T_CLEAF page would not hold): [16..18) n; [18..22) K and [22..26) L, the
+// bytes a T_CLEAF page would give its keys and its columns (u32); [26..28)
+// Z; [28..28 + Z) one zstd frame of those K + L bytes (lexdb_zip). Read, it
+// is the column leaf the T_CLEAF page would give.
 // Internal (type 3): [16..18) n keys; [18..26) child 0; then n entries: u16
 // key length, key, u64 child. Child i+1 holds the keys >= key i.
 // Meta (type 1, pages 0 and 1): see Meta.
@@ -38,6 +43,7 @@ import "./lexdb_base"
 import "./lexdb_disk"
 import "./lexdb_cols"
 import "./lexdb_rows"
+import "./lexdb_zip"
 
 extern "c" fn memcpy(dst: mut &[byte], src: &[byte], n: int): ptr
 
@@ -48,9 +54,10 @@ pub const T_INTERNAL = 3
 pub const T_LIST = 5
 pub const T_FLEAF = 6
 pub const T_CLEAF = 7
+pub const T_ZLEAF = 8
 
 // Whether page type t is a leaf's (any form).
-pub fn isLeafType(t: int): bool { return t == T_FLEAF || t == T_CLEAF }
+pub fn isLeafType(t: int): bool { return t == T_FLEAF || t == T_CLEAF || t == T_ZLEAF }
 
 const HDR = 16
 // The bytes a node's entries may use: the page less the header and count
@@ -783,6 +790,36 @@ pub fn colBodyRange(n: &Node, from: int, to: int, spec: &lexdb_rows.Spec): Optio
     return lexdb_rows.colBodyRange(&keys, &vals, from, to, spec)
 }
 
+// colBody, and zb a compressed table's leaf's page body when it is written
+// compressed (lexdb_rows.colBodyRangeZ, 9.152).
+pub fn colBodyZ(n: &Node, spec: &lexdb_rows.Spec, zb: mut &str): Option[str] {
+    zb = ""
+    if !n.leaf { return None }
+    if n.isCols() {
+        let b = n.colBodyBytes()
+        if colPageBytes(&b, n.count()) > PAGE {
+            match lexdb_rows.zipBody(&b, n.count()) {
+                Some(z) { zb = z }
+                None { return None }
+            }
+        }
+        return Some(b)
+    }
+    var conv = false
+    let got = colBodyRangeZ(n, 0, n.count(), spec, lexdb_cols.checking(), mut &conv, zb)
+    if conv { lexdb_cols.noteConverted() }
+    return got
+}
+
+// colBodyRangeK, and zb (lexdb_rows.colBodyRangeZ).
+pub fn colBodyRangeZ(n: &Node, from: int, to: int, spec: &lexdb_rows.Spec, check: bool, conv: mut &bool, zb: mut &str): Option[str] {
+    let cnt = n.count()
+    var keys: []&str = withCapacity(cnt)
+    var vals: []&str = withCapacity(cnt)
+    for i in 0..cnt { append(mut &keys, n.keyView(i)); append(mut &vals, n.valView(i)) }
+    return lexdb_rows.colBodyRangeZ(&keys, &vals, from, to, spec, check, conv, zb)
+}
+
 // colBodyRange as a kernel (par.map): check is lexdb_cols.checking(); conv
 // set when the rows were converted (9.114), which the caller counts
 // (lexdb_cols.noteConverted).
@@ -851,6 +888,18 @@ fn colPage(body: &str, cnt: int, pageNo: int): []byte {
     return w
 }
 
+// Page pageNo holding compressed body (lexdb_rows.zipBody's) of cnt rows.
+fn zPage(body: &str, cnt: int, pageNo: int): []byte {
+    var b = array(PAGE, byte(0))
+    let z = len(body) - 10
+    binary.setU16LE(mut &b, 16, cnt)
+    for i in 2..10 { b[16 + i] = body[i] }
+    binary.setU16LE(mut &b, 26, z)
+    for i in 0..z { b[lexdb_rows.ZHDR + i] = body[10 + i] }
+    seal(mut &b, pageNo, T_ZLEAF)
+    return b
+}
+
 fn getVar(b: &[]byte, at: mut &int): int {
     var v = 0
     var sh = 0
@@ -868,23 +917,25 @@ fn getVar(b: &[]byte, at: mut &int): int {
 // within them, and its columns a column region (a page that passed its
 // checksum, so a check of the format, not of the bytes).
 fn colPageOk(b: &[]byte): bool {
-    let n = binary.readU16LE(b, 16)
-    let kl = binary.readU16LE(b, 18)
-    let cl = binary.readU16LE(b, 20)
-    if n == 0 || 22 + kl + cl > PAGE { return false }
-    var at = 22
+    return colPartsOk(b, 22, binary.readU16LE(b, 16), binary.readU16LE(b, 18), binary.readU16LE(b, 20))
+}
+
+// colPageOk of a column leaf's parts at b[at0] (decodeColParts').
+fn colPartsOk(b: &[]byte, at0: int, n: int, kl: int, cl: int): bool {
+    if n == 0 || at0 + kl + cl > len(b) { return false }
+    var at = at0
     var prevLen = 0
     for i in 0..n {
-        if at + 2 > 22 + kl { return false }
+        if at + 2 > at0 + kl { return false }
         let c = getVar(b, mut &at)
-        if at >= 22 + kl { return false }
+        if at >= at0 + kl { return false }
         let t = getVar(b, mut &at)
-        if c > prevLen || at + t > 22 + kl || c + t > MAX_KEY { return false }
+        if c > prevLen || at + t > at0 + kl || c + t > MAX_KEY { return false }
         at += t
         prevLen = c + t
     }
-    if at != 22 + kl { return false }
-    return lexdb_cols.parse(&getStr(b, 22 + kl, cl), n).isSome()
+    if at != at0 + kl { return false }
+    return lexdb_cols.parse(&getStr(b, at0 + kl, cl), n).isSome()
 }
 
 // Pure byte-slice helpers (no extern "c" calls, so par.map kernels can call checkDecode).
@@ -942,10 +993,14 @@ pub type DecodedPage = record {
     pub pfx: []u64
     pub kmin: int
     pub kmax: int
+    // A T_ZLEAF page, its bytes from 16 (to its frame's end): a kernel does
+    // not unpack it (lexdb_zip); finishDecoded does, on the caller's thread.
+    // Empty otherwise.
+    pub zraw: str
 }
 
 pub fn emptyDecoded(): DecodedPage {
-    return DecodedPage{leaf: true, keys: [], kids: [], size: 0, body: "", ents: [], cols: "", cdir: [], pfx: [], kmin: 0, kmax: 0}
+    return DecodedPage{leaf: true, keys: [], kids: [], size: 0, body: "", ents: [], cols: "", cdir: [], pfx: [], kmin: 0, kmax: 0, zraw: ""}
 }
 
 fn rewordLazy(body: &str, ents: &[]int, pfx: mut &[]u64, kmin: mut &int, kmax: mut &int) {
@@ -1019,7 +1074,8 @@ fn rewordKeys(keys: &[]str, pfx: mut &[]u64, kmin: mut &int, kmax: mut &int) {
 
 // Wraps a pure DecodedPage into a store Node (O(1) move for leaves).
 pub fn intoNode(d: DecodedPage): Node {
-    let DecodedPage{leaf: leaf, keys: keys, kids: kids, size: size, body: body, ents: ents, cols: cols, cdir: cdir, pfx: pfx, kmin: kmin, kmax: kmax} = move(d)
+    if len(d.zraw) > 0 { panic("lexdb: a compressed page installed before it was unpacked (finishDecoded)") }
+    let DecodedPage{leaf: leaf, keys: keys, kids: kids, size: size, body: body, ents: ents, cols: cols, cdir: cdir, pfx: pfx, kmin: kmin, kmax: kmax, zraw: _z} = move(d)
     if leaf {
         return Node{leaf: true, keys: noKeys(), vals: [], kids: [], size: size, packed: true, lazy: true,
                     body: body, ents: ents, cols: cols, cdir: cdir, pfx: pfx, kmin: kmin, kmax: kmax}
@@ -1070,7 +1126,7 @@ fn frontLeafDecoded(b: &[byte], cnt: int): DecodedPage {
     var kmin = 0
     var kmax = 0
     rewordLazy(&body, &ents, mut &pfx, mut &kmin, mut &kmax)
-    return DecodedPage{leaf: true, keys: [], kids: [], size: size, body: body, ents: ents, cols: "", cdir: [], pfx: pfx, kmin: kmin, kmax: kmax}
+    return DecodedPage{leaf: true, keys: [], kids: [], size: size, body: body, ents: ents, cols: "", cdir: [], pfx: pfx, kmin: kmin, kmax: kmax, zraw: ""}
 }
 
 fn getVarSlice(b: &[byte], at: mut &int): int {
@@ -1095,18 +1151,22 @@ fn getVarSlice(b: &[byte], at: mut &int): int {
 // Leaves cdir empty (lazy!) so cold scans skip eager 105-column directory parsing and
 // avoid allocating ~6.7 KB of cdir per 4 KB page; cols is copied once via strFromBytes (C memcpy).
 fn checkDecodeColLeaf(b: &[byte], pageNo: int): Result[DecodedPage, lexdb_base.DbErr] {
-    let cnt = rdU16(b, 16)
-    let kl = rdU16(b, 18)
-    let cl = rdU16(b, 20)
-    if cnt == 0 || 22 + kl + cl > PAGE || cl < 4 {
+    return decodeColParts(b, 22, rdU16(b, 16), rdU16(b, 18), rdU16(b, 20), pageNo)
+}
+
+// A column leaf of cnt rows whose keys (front coded, kl bytes) start at b[at]
+// and whose columns (cl bytes) follow: a T_CLEAF page's from 22, an
+// unpacked T_ZLEAF's from 0.
+fn decodeColParts(b: &[byte], at0: int, cnt: int, kl: int, cl: int, pageNo: int): Result[DecodedPage, lexdb_base.DbErr] {
+    if cnt == 0 || at0 + kl + cl > len(b) || cl < 4 {
         return Err(lexdb_base.corrupt(&("page " + pageNo.toStr() + ": a column leaf's columns")))
     }
-    let kend = 22 + kl
+    let kend = at0 + kl
     if int(b[kend]) != 1 || cl < 4 + int(b[kend + 3]) {
         return Err(lexdb_base.corrupt(&("page " + pageNo.toStr() + ": a column leaf's columns")))
     }
     var kb = 0
-    var at = 22
+    var at = at0
     var prevLen = 0
     for i in 0..cnt {
         if at + 2 > kend {
@@ -1133,7 +1193,7 @@ fn checkDecodeColLeaf(b: &[byte], pageNo: int): Result[DecodedPage, lexdb_base.D
     out[1] = byte(0xff)
     binary.setU32LE(mut &out, 2, kb)
     var ents: []int = array(cnt, 0)
-    at = 22
+    at = at0
     var o = CB
     var prev = CB
     for i in 0..cnt {
@@ -1154,7 +1214,7 @@ fn checkDecodeColLeaf(b: &[byte], pageNo: int): Result[DecodedPage, lexdb_base.D
     var kmin = 0
     var kmax = 0
     rewordLazy(&body, &ents, mut &pfx, mut &kmin, mut &kmax)
-    return Ok(DecodedPage{leaf: true, keys: [], kids: [], size: 22 + kl + cl, body: body, ents: ents, cols: cols, cdir: [], pfx: pfx, kmin: kmin, kmax: kmax})
+    return Ok(DecodedPage{leaf: true, keys: [], kids: [], size: 22 + kl + cl, body: body, ents: ents, cols: cols, cdir: [], pfx: pfx, kmin: kmin, kmax: kmax, zraw: ""})
 }
 
 // Checks a 4 KiB page slice's CRC32C, page number, and type; returns the page type.
@@ -1178,6 +1238,16 @@ pub fn checkHeader(b: &[byte], pageNo: int, typ: int): Result[int, lexdb_base.Db
 // parses T_CLEAF column directory once instead of twice).
 pub fn decodeChecked(b: &[byte], pageNo: int, pt: int): Result[DecodedPage, lexdb_base.DbErr] {
     if pt == T_CLEAF { return checkDecodeColLeaf(b, pageNo) }
+    if pt == T_ZLEAF {
+        // left to finishDecoded (lexdb_zip is not a kernel's)
+        let z = rdU16(b, 26)
+        if rdU16(b, 16) == 0 || z == 0 || z > lexdb_rows.ZROOM {
+            return Err(lexdb_base.corrupt(&("page " + pageNo.toStr() + ": a compressed leaf's frame")))
+        }
+        var d = emptyDecoded()
+        d.zraw = strFromBytes(&b[16..28 + z])       // (memcpy)
+        return Ok(d)
+    }
     let n = rdU16(b, 16)
     if pt == T_FLEAF { return Ok(frontLeafDecoded(b, n)) }
     var end = 26
@@ -1199,22 +1269,74 @@ pub fn decodeChecked(b: &[byte], pageNo: int, pt: int): Result[DecodedPage, lexd
     var kmin = 0
     var kmax = 0
     rewordKeys(&keys, mut &pfx, mut &kmin, mut &kmax)
-    return Ok(DecodedPage{leaf: false, keys: keys, kids: kids, size: end - 18, body: "", ents: [], cols: "", cdir: [], pfx: pfx, kmin: kmin, kmax: kmax})
+    return Ok(DecodedPage{leaf: false, keys: keys, kids: kids, size: end - 18, body: "", ents: [], cols: "", cdir: [], pfx: pfx, kmin: kmin, kmax: kmax, zraw: ""})
 }
 
 // Fused check + decode on a 4 KiB page slice (parses T_CLEAF column directory once).
+// Not a kernel's: a T_ZLEAF page is unpacked (finishDecoded).
 pub fn checkDecode(b: &[byte], pageNo: int, typ: int): Result[DecodedPage, lexdb_base.DbErr] {
     let pt = try checkHeader(b, pageNo, typ)
-    return decodeChecked(b, pageNo, pt)
+    return finishDecoded(try decodeChecked(b, pageNo, pt), pageNo)
+}
+
+// A page decodeChecked left compressed (zraw), unpacked and decoded; any
+// other as it is. Not a kernel's (lexdb_zip).
+pub fn finishDecoded(d: DecodedPage, pageNo: int): Result[DecodedPage, lexdb_base.DbErr] {
+    if len(d.zraw) == 0 { return Ok(d) }
+    let h = strToBytes(&d.zraw)
+    let pay = try unzipParts(&h, 0, pageNo)
+    return decodeColParts(&pay, 0, rdU16(&h, 0), rdU32(&h, 2), rdU32(&h, 6), pageNo)
+}
+
+// A page decodeChecked left compressed: its frame appended to buf, and the
+// bytes it unpacks to (K + L); -1 when its header is not one (corrupt).
+pub fn appendZipFrame(d: &DecodedPage, buf: mut &[]byte): int {
+    let kl = binary.readU32LEStr(&d.zraw, 2)
+    let cl = binary.readU32LEStr(&d.zraw, 6)
+    let z = binary.readU16LEStr(&d.zraw, 10)
+    if kl + cl > lexdb_rows.ZMAX || cl < 4 || 12 + z > len(d.zraw) { return -1 }
+    appendStr(buf, &d.zraw[12..12 + z])
+    return kl + cl
+}
+
+// The column leaf of a page decodeChecked left compressed (d), its K + L
+// bytes unpacked at pay[at] (a kernel's: par.map).
+pub fn decodeUnzipped(d: &DecodedPage, pay: &[byte], at: int, pageNo: int): Result[DecodedPage, lexdb_base.DbErr] {
+    return decodeColParts(pay, at, binary.readU16LEStr(&d.zraw, 0), binary.readU32LEStr(&d.zraw, 2), binary.readU32LEStr(&d.zraw, 6), pageNo)
+}
+
+// The K + L bytes of the T_ZLEAF page whose bytes from 16 start at h[at].
+fn unzipParts(h: &[]byte, at: int, pageNo: int): Result[[]byte, lexdb_base.DbErr] {
+    let kl = rdU32(h, at + 2)
+    let cl = rdU32(h, at + 6)
+    let z = rdU16(h, at + 10)
+    if kl + cl > lexdb_rows.ZMAX || cl < 4 || at + 12 + z > len(h) {
+        return Err(lexdb_base.corrupt(&("page " + pageNo.toStr() + ": a compressed leaf's frame")))
+    }
+    match lexdb_zip.unpack(h, at + 12, z, kl + cl) {
+        Some(p) { return Ok(p) }
+        None { return Err(lexdb_base.corrupt(&("page " + pageNo.toStr() + ": a compressed leaf's frame"))) }
+    }
 }
 
 // The column leaf on T_CLEAF page b (cnt rows; colPageOk checked it).
 fn colLeaf(b: &[]byte, cnt: int): Node {
-    let kl = binary.readU16LE(b, 18)
-    let cl = binary.readU16LE(b, 20)
+    return colLeafParts(b, 22, cnt, binary.readU16LE(b, 18), binary.readU16LE(b, 20))
+}
+
+// The column leaf on T_ZLEAF page b (cnt rows; check checked it).
+fn zLeaf(b: &[]byte, cnt: int): Node {
+    match unzipParts(b, 16, int(binary.readU64LE(b, 4))) {
+        Ok(pay) { return colLeafParts(&pay, 0, cnt, rdU32(b, 18), rdU32(b, 22)) }
+        Err(_) { panic("lexdb: a compressed leaf's frame (the page was checked)") }
+    }
+}
+
+// colLeaf of a column leaf's parts at b[at0] (decodeColParts').
+fn colLeafParts(b: &[]byte, at0: int, cnt: int, kl: int, cl: int): Node {
     // the keys made whole
     var kb = 0
-    var at = 22
+    var at = at0
     for i in 0..cnt {
         let c = getVar(b, mut &at)
         let t = getVar(b, mut &at)
@@ -1225,7 +1347,7 @@ fn colLeaf(b: &[]byte, cnt: int): Node {
     out[0] = byte(0xff)
     out[1] = byte(0xff)
     binary.setU32LE(mut &out, 2, kb)
-    at = 22
+    at = at0
     var o = CB
     var prev = CB
     for i in 0..cnt {
@@ -1238,7 +1360,7 @@ fn colLeaf(b: &[]byte, cnt: int): Node {
         prev = o
         o += 4 + c + t
     }
-    let kend = 22 + kl
+    let kend = at0 + kl
     for j in 0..cl { out[o + j] = b[kend + j] }
     var l = colNode(strFromBytes(&out), cnt)
     l.size = 22 + kl + cl
@@ -1268,6 +1390,12 @@ pub fn check(b: &[]byte, pageNo: int, typ: int): Result[Unit, lexdb_base.DbErr] 
     }
     if int(b[12]) == T_CLEAF && !colPageOk(b) {
         return Err(lexdb_base.corrupt(&("page " + pageNo.toStr() + ": a column leaf's columns")))
+    }
+    if int(b[12]) == T_ZLEAF {
+        let pay = try unzipParts(b, 16, pageNo)
+        if !colPartsOk(&pay, 0, binary.readU16LE(b, 16), rdU32(b, 18), rdU32(b, 22)) {
+            return Err(lexdb_base.corrupt(&("page " + pageNo.toStr() + ": a column leaf's columns")))
+        }
     }
     return Ok(Unit{})
 }
@@ -1307,6 +1435,7 @@ pub fn decodeNode(b: &[]byte): Node {
     let n = binary.readU16LE(b, 16)
     if int(b[12]) == T_FLEAF { return frontLeaf(b, n) }
     if int(b[12]) == T_CLEAF { return colLeaf(b, n) }
+    if int(b[12]) == T_ZLEAF { return zLeaf(b, n) }
     var end = 26
     for i in 0..n {
         end += 2 + binary.readU16LE(b, end) + 8
@@ -1353,6 +1482,7 @@ pub fn leafNodeBody(n: &Node): str {
 // coded (T_FLEAF), an internal node's whole.
 pub fn bodyPage(leaf: bool, n: int, body: &str, pageNo: int): []byte {
     if leaf && isColBody(body) { return colPage(body, n, pageNo) }
+    if leaf && lexdb_rows.isZipBody(body) { return zPage(body, n, pageNo) }
     if leaf { return leafPage(&lazyLeaf(body, n), pageNo) }
     var b = array(PAGE, byte(0))
     binary.setU16LE(mut &b, 16, n)

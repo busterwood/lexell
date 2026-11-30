@@ -13230,3 +13230,101 @@ The user loaded a file larger than memory with lexmigrate and found two problems
 Not changed: one transaction still holds all its writes in memory (no spill), and lexdb's TDS door holds a
 SELECT's whole result before sending it (bounded by `max_statement_mem`, 256 MB by default), so lexmigrate cannot
 dump a large table from lexdb itself; the PostgreSQL door streams (`runStreamed`).
+
+## As built: compressed tables (2026-11-30)
+
+### 9.152 Compressed tables
+
+The user asked for compression for some tables (history tables), with an outside analysis
+(`lexdb-history-compression.md`, not in the repo): a standalone segment format of 65,536-row groups, typed column
+frames of 64 KiB and zstd level 3 took TPC-H SF1 `lineitem` to 131 MB, against 855 MB for the live table, and 141 MB
+for Parquet v2 with zstd-3. Its baseline was a bug: a bulk load of 100,000 rows or more packed its leaves to a page of
+rows, which the checkpoint encoded as column leaves 43% full (fixed in 6f69a00c, 9.112 "A bulk load into an empty
+table"); the table is 346 MB.
+
+**The choice, measured** on the 83,673 column leaves of the fixed table (Python with libzstd over the pages' bytes):
+- zstd does nothing for lexdb's numbers, already frame-of-reference and bit packed (1.00x at 16 leaves a frame); what
+  it compresses is text (`l_comment`, 171 of 326 MB of columns: 2.2x at one leaf a frame, 3.0x at sixteen) and each
+  leaf's dictionaries and headers, which larger leaves share among more rows.
+- One frame of a page's keys and columns is as small as frames of its text columns alone (212.5 against 211.5 MB), and
+  much simpler: the bytes unpacked are a T_CLEAF page's, so every reader is unchanged.
+- A leaf whose frame fits one 4 KiB page holds about 120 rows of `lineitem` (72 as a plain column leaf): about 200 MB,
+  against about 170 MB for frames of sixteen leaves on several pages. One page per leaf keeps every part of the store
+  as it is (a slot is a page: the free runs, forks' shared pages, read-ahead, followers, `countPages`), and a lookup
+  reads one page. A zstd dictionary trained per column would take one-page leaves to about 178 MB (not built).
+- LZ4 HC, which Lexell could decode in a par.map kernel, was 6% larger than zstd-3 (209 against 196.5 MB).
+
+**The format.** Page type 8, `T_ZLEAF` (lexdb_page): `[16..18)` n, `[18..22)` K and `[22..26)` L (u32: what a
+T_CLEAF page would give its keys, front coded, and its columns), `[26..28)` Z, `[28..28+Z)` one zstd frame (level 3,
+`lexdb_zip`) of those K + L bytes. Read, it is the column leaf the T_CLEAF page would give (`decodeColParts`,
+`colLeafParts`, `colPartsOk`: the T_CLEAF readers made to take the parts from any buffer). An older lexdb reports the
+page as damaged (its type).
+
+**Writing.** A table's compression is `Spec.zip` (lexdb_cols), given with its layouts (`setColSpec`):
+- `lexdb_rows.colBodyRangeZ`: a leaf that fits a page of columns is a T_CLEAF as before (compressed, it would take the
+  page all the same, and cost a read an unpack); a larger one (keys and columns up to `ZMAX`, 60,000 bytes) is kept
+  when its frame fits `ZROOM` (4,068), and its compressed page body (`zipBody`: `\xff\xfe`, K, L, the frame) goes to
+  the checkpoint's `PageOut` (`CutNode.zb`, `LeafEnc.zb`, `leafBody`'s `zb`), never into a node; else None, and refit
+  cuts it, as a column leaf over a page is cut.
+- Room: `leafRoom`, `roomOf`, `applyBulkLoad` and refit size a compressed table's leaves by its frame's room and a
+  cap of 12 pages of rows (`ZCAP_LEAF`). `colSize` of a compressed table is its frame's size at any size, even for a
+  leaf a page of columns holds: measured from the plain size, the ratio learned was the plain one, leaves were sized
+  to a page of columns, and none was ever compressed (the first load gave 3.6 million of 6 million rows in plain
+  leaves).
+- Each leaf written compressed is compressed once, in its fit test, on the checkpoint's task (libzstd's own
+  allocations: not in a kernel).
+
+**Reading.** zstd is not a kernel's: libzstd allocates with libc's malloc, and par.map's pool threads are made by raw
+clone, with no TLS (the compiler's kernel check refuses an extern not declared `pure`; one declared pure that
+allocates crashes there, as a probe showed). `decodeChecked` (a kernel's) leaves a T_ZLEAF page as `zraw` (its bytes
+from 16, one memcpy); `finishDecoded` unpacks it (`load`, `installOnly`, `checkDecode`), and `decodeChunks` unpacks
+a read's run in up to four batches, each one `ZSTD_decompress` of its frames one after another (zstd takes a run of
+frames) on a helper thread (`lexdb_zip.unpackBatch`, a `blocking` extern; lexdb sets `LXL_HELPERS` to 32), then
+decodes the leaves across the cores (par.map). `intoNode` refuses a page not unpacked. A first version copied frames
+byte by byte and unpacked one page at a time: the cold scan below took 839 ms; batches made it 668, memcpy 464, four
+batches (sixteen kept the helpers spinning on the four cores) 437.
+
+**SQL** (lexdb_catalog `ZIP_MARK`: the setting as its door names it, an entry of `Table.invalid` as `CL_MARK` is;
+`zipOn` reads it; `pruneInvalid` keeps it, or any ALTER TABLE dropped it):
+- PostgreSQL: `CREATE TABLE ... USING compressed | heap`, also in CREATE TABLE AS; `ALTER TABLE ... SET ACCESS METHOD
+  { name | DEFAULT }` (the rows written again); 42704 for another method, 42809 for an index's. `pg_am` has
+  `compressed` (oid 9152, type t); `pg_class.relam` names it.
+- T-SQL: `WITH (DATA_COMPRESSION = NONE | ROW | PAGE [ON PARTITIONS (...)])` on the table or its clustered key (PAGE
+  compresses; ROW is kept and shown); `ALTER TABLE ... REBUILD [PARTITION = ALL] [WITH (...)]`; COLUMNSTORE and
+  COLUMNSTORE_ARCHIVE 10798, another word 102, `PARTITION = n` 7729, as SQL Server 2022 gives them. `sys.partitions`
+  (new: tools/gen_sqlserver_syscat.py lists it; its two lines were added by hand, since a full run of the generator
+  would have changed every date and GUID and dropped `trigger_events`, which is not in its list) shows it on the heap
+  or clustered index.
+- Oracle: `COMPRESS [BASIC | FOR OLTP]`, `ROW STORE COMPRESS [BASIC | ADVANCED]`, `NOCOMPRESS` on CREATE TABLE (and
+  CREATE TABLE AS); `ALTER TABLE ... COMPRESS | NOCOMPRESS` (the leaves written from then on, as Oracle's new
+  blocks), `ALTER TABLE ... MOVE [clause]` (the rows written again; alone, as it was); `COLUMN STORE COMPRESS`
+  ORA-64307 as Oracle Database Free gives it. `USER_TABLES.COMPRESSION` and `COMPRESS_FOR`.
+- Rows written again: `rewrite` with no changes, the new tree given its spec before the rows go in (`spec`), so the
+  commit's bulk load sizes its leaves for it. Its rows are held as a type change's are (`max_statement_mem`).
+
+**Measured** (lineitem SF1 loaded by one COPY, the server on CPUs 0-3, psql on 4-7; median of 5 cold scans, a
+restart and the file evicted before each; 256 lookups by key):
+
+| | Plain | Compressed |
+|---|---:|---:|
+| Data file after load and checkpoint | 346 MB | 207 MB |
+| Leaves, rows each | 83,673, 71.7 | 50,004, 120.0 |
+| COPY / its checkpoint | 5.5 / 2.8 s | 5.5 / 3.7 s |
+| Scan of three decimals, cold / warm | 329 / 49 ms | 443 / 41 ms |
+| Lookup p50, cold / warm | 0.242 / 0.018 ms | 0.208 / 0.018 ms |
+| 20,000 random updates in one transaction / its checkpoint | 3.37 / 0.61 s | 3.36 / 1.18 s |
+| Data file after the updates | 427 MB | 281 MB |
+
+The analysis's segments remain 37% smaller (131 MB): they compress numbers too (byte-aligned, then zstd over 64 KiB),
+and a frame is a column of 65,536 rows. lexdb's leaves keep 4 KiB pages, a lookup of 0.2 ms cold (the segments: 0.9
+ms warm) and every write.
+
+**Tests:** `exec_zip` (a compressed and a plain table, the same statements, 12 queries in both engines; a bulk load,
+random inserts, updates of a long text, range deletes, between checkpoints; a snapshot across a checkpoint; SET
+ACCESS METHOD both ways, kept through ADD, ALTER TYPE and DROP COLUMN; reopened after a crash; LEXDB_COLCHECK),
+`tds_zip` (checked against SQL Server 2022: the same answers), `tns_zip` (checked against Oracle Database Free 23 by
+hand, sqlplus in the container), replica.py with `t` and `r` compressed (the replica reads T_ZLEAF pages). User
+documentation: docs/lexdb/compression.md, and each door's CREATE TABLE, ALTER TABLE and catalog pages.
+
+Not done: secondary indexes are not compressed; a zstd dictionary per column (about 12% more); compressing numbers;
+a partition's own setting (lexdb has no partitions).

@@ -38,7 +38,8 @@ hash_indexes identity_columns index_columns index_resumable_operations indexes k
 selective_xml_index_paths sensitivity_classifications server_principals server_sql_modules server_triggers
 spatial_index_tessellations spatial_indexes sql_modules stats synonyms syslanguages system_sql_modules table_types tables
 triggers types xml_indexes xml_schema_collections
-views procedures sequences parameters system_objects system_views system_columns sql_expression_dependencies'''.split()
+views procedures sequences parameters system_objects system_views system_columns sql_expression_dependencies
+partitions'''.split()
 
 # Views whose rows are SQL Server's own, every one (WHERE, ORDER BY).
 FULL = {
@@ -73,6 +74,7 @@ TEMPLATE = {
     'system_columns': "where object_id = object_id('sys.tables') and column_id = 1",
     'indexes': "where object_id = object_id('dbo.customers') and index_id = 1",
     'index_columns': "where object_id = object_id('dbo.customers') and index_id = 1",
+    'partitions': "where object_id = object_id('dbo.customers') and index_id = 1",
     'key_constraints': "where parent_object_id = object_id('dbo.customers') and type = 'PK'",
     'foreign_keys': "where parent_object_id = object_id('dbo.orders')",
     'foreign_key_columns': "where parent_object_id = object_id('dbo.orders')",

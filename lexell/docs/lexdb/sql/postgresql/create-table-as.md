@@ -9,6 +9,7 @@ Makes a new table from the result of a query. `SELECT ... INTO` does the same.
 ```
 CREATE [ [ GLOBAL | LOCAL ] { TEMPORARY | TEMP } | UNLOGGED ] TABLE [ IF NOT EXISTS ] table_name
     [ ( column_name [, ...] ) ]
+    [ USING method ]
     [ ON COMMIT { PRESERVE ROWS | DELETE ROWS | DROP } ]
     AS query
     [ WITH [ NO ] DATA ]
@@ -18,7 +19,7 @@ SELECT select_list INTO [ TEMPORARY | TEMP | UNLOGGED ] [ TABLE ] new_table [ FR
 
 ## Arguments
 
-`TEMPORARY`, `UNLOGGED`, `IF NOT EXISTS`, `ON COMMIT`
+`TEMPORARY`, `UNLOGGED`, `IF NOT EXISTS`, `USING`, `ON COMMIT`
 : As in [CREATE TABLE](create-table.md).
 
 *column_name*

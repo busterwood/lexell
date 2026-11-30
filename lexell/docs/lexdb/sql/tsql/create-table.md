@@ -106,8 +106,12 @@ INDEX index_name [ UNIQUE ] [ CLUSTERED | NONCLUSTERED ] ( column [ ASC | DESC ]
   `sys.indexes` shows the clustered index as `CLUSTERED` (a primary key is, unless `NONCLUSTERED` is said for it or
   another key says `CLUSTERED`) and a table with none as a heap (`index_id` 0). Two `CLUSTERED` keys in one `CREATE
   TABLE` are error 8112; a second clustered index by `CREATE INDEX` is error 1902. See [CREATE INDEX](create-index.md).
-- `ON filegroup`, `TEXTIMAGE_ON`, `WITH (...)` options on a key or the table (`FILLFACTOR`, `DATA_COMPRESSION` ...)
-  are read and not kept.
+- **`DATA_COMPRESSION = PAGE`** in the table's `WITH (...)`, or in its clustered key's, compresses the table (lexdb's
+  rows are the clustered index): see [Compressed tables](../../compression.md). `ROW` and `NONE` are kept and shown,
+  and compress nothing more (lexdb encodes every table a column at a time). A nonclustered key's setting is not the
+  table's. `COLUMNSTORE` and `COLUMNSTORE_ARCHIVE` are error 10798, as in SQL Server. `sys.partitions` shows it.
+- `ON filegroup`, `TEXTIMAGE_ON` and the other `WITH (...)` options on a key or the table (`FILLFACTOR` ...) are read
+  and not kept.
 - The names lexdb gives constraints that have none follow PostgreSQL: `emp_pkey`, `emp_name_key` (unique),
   `emp_dept_id_fkey`, `emp_name_check`. A `DEFAULT`'s constraint is named `DF_table_column`. SQL Server makes
   names such as `PK__emp__3213E83F...`: name the constraints that a script will refer to.

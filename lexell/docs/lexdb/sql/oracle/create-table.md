@@ -9,9 +9,12 @@ Creates a table, or a global temporary table, with its columns, defaults and con
 ```
 CREATE [ GLOBAL TEMPORARY ] TABLE [ schema. ] table
     ( column_definition [, column_definition ]... [, table_constraint ]... )
-    [ ON COMMIT { DELETE | PRESERVE } ROWS ] [ annotations_clause ]
+    [ ON COMMIT { DELETE | PRESERVE } ROWS ] [ table_compression ] [ annotations_clause ]
 
-CREATE TABLE [ schema. ] table [ ( column [, column ]... ) ] [ annotations_clause ] AS subquery
+CREATE TABLE [ schema. ] table [ ( column [, column ]... ) ] [ table_compression ] [ annotations_clause ] AS subquery
+
+table_compression:
+    { COMPRESS [ BASIC | FOR OLTP ] | ROW STORE COMPRESS [ BASIC | ADVANCED ] | NOCOMPRESS }
 
 column_definition:
     column datatype [ DEFAULT [ ON NULL ] expr ]
@@ -85,6 +88,12 @@ annotations_clause:
 `ANNOTATIONS`
 : Names, with or without a value, kept for the table (after the column list) or a column (the last part of its
   definition) and shown in `USER_ANNOTATIONS_USAGE`; see [annotations](annotations.md) and example M below.
+
+*table_compression*
+: Compresses the table's leaves ([Compressed tables](../../compression.md)). `COMPRESS` and `ROW STORE COMPRESS
+  [BASIC]` are `BASIC` in `USER_TABLES.COMPRESS_FOR`, `ROW STORE COMPRESS ADVANCED` and `COMPRESS FOR OLTP`
+  `ADVANCED`; lexdb compresses both the same way. `NOCOMPRESS`, the default, does not. `COLUMN STORE COMPRESS`
+  (Exadata's hybrid columnar compression) is ORA-64307, as Oracle Database Free gives it.
 
 ## Remarks
 

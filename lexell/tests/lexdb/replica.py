@@ -529,10 +529,10 @@ def main():
         w = door('tns', mtns, q)
         if not w.startswith('ok'):
             fail('the graph was not made: %s: %s' % (q, w))
-    psql(mport, "create table t (id int primary key, v int not null, g int not null, s text)")
+    psql(mport, "create table t (id int primary key, v int not null, g int not null, s text) using compressed")   # (compressed leaves on a replica: 9.152)
     psql(mport, "create index t_g on t (g)")
     psql(mport, "create table u (id int primary key, name text)")
-    psql(mport, "create table r (id int primary key, s text)")
+    psql(mport, "create table r (id int primary key, s text) using compressed")
     psql(mport, "insert into r select i, repeat('r', 60) from generate_series(1, 30000) i")
     psql(mport, "insert into t select i, i % 97, i % 5, 'row ' || i from generate_series(1, 20000) i")
     replica.start()

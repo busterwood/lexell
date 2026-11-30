@@ -12,6 +12,7 @@ ALTER TABLE [ IF EXISTS ] [ ONLY ] name RENAME [ COLUMN ] column_name TO new_col
 ALTER TABLE [ IF EXISTS ] [ ONLY ] name RENAME CONSTRAINT constraint_name TO new_constraint_name
 ALTER TABLE [ IF EXISTS ] name RENAME TO new_name
 ALTER TABLE [ IF EXISTS ] name SET SCHEMA new_schema
+ALTER TABLE [ IF EXISTS ] name SET ACCESS METHOD { new_access_method | DEFAULT }
 ALTER TABLE [ IF EXISTS ] name OWNER TO { new_owner | CURRENT_USER | SESSION_USER }
 
 action:
@@ -110,6 +111,11 @@ action:
 
 `SET SCHEMA`
 : Moves the table to another schema.
+
+`SET ACCESS METHOD`
+: Writes the table's rows again in another access method: `compressed`, or `heap` (`DEFAULT`), as
+  [CREATE TABLE](create-table.md)'s `USING`. Its indexes are kept. Like a change of a column's type, the rows are held
+  in memory for the statement (`max_statement_mem`). See [Compressed tables](../../compression.md).
 
 `OWNER TO`
 : Gives the table to another role.

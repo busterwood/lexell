@@ -14,6 +14,7 @@ ALTER TABLE { database_name.schema_name.table_name | schema_name.table_name | ta
   | ALTER COLUMN column_name new_data_type [ COLLATE collation_name ] [ NULL | NOT NULL ]
   | DROP { CONSTRAINT [ IF EXISTS ] constraint_name | [ COLUMN ] [ IF EXISTS ] column_name } [ ,...n ]
   | [ WITH { CHECK | NOCHECK } ] { CHECK | NOCHECK } CONSTRAINT { ALL | constraint_name [ ,...n ] }
+  | REBUILD [ PARTITION = ALL ] [ WITH ( DATA_COMPRESSION = { NONE | ROW | PAGE } [ , ...n ] ) ]
 }
 [ ; ]
 ```
@@ -22,6 +23,12 @@ ALTER TABLE { database_name.schema_name.table_name | schema_name.table_name | ta
 [CREATE TABLE](create-table.md).
 
 ## Arguments
+
+`REBUILD`
+: Writes the table's rows again, compressed or not as `DATA_COMPRESSION` says (as it was when it is not given): see
+  [Compressed tables](../../compression.md). Its indexes are kept. The rows are held in memory for the statement,
+  as for `ALTER COLUMN` of a type. `PARTITION = ALL` is the table; a partition's number is error 7729 (lexdb's
+  tables are not partitioned).
 
 `ADD` *item* [ `,` ...*n* ]
 : One `ADD` takes several columns, computed columns and constraints, separated by commas
@@ -94,7 +101,7 @@ ALTER TABLE { database_name.schema_name.table_name | schema_name.table_name | ta
   column (SQL Server: a constraint). `ADD a int, ADD b int`, which SQL Server refuses, is taken too. A column of the primary key can be dropped, the key
   with it (SQL Server: 5074).
 - **`ADD CONSTRAINT name DEFAULT value FOR column`** is error 102. Give the default when the column is made.
-- `SET (LOCK_ESCALATION = ...)`, `SWITCH`, `REBUILD`, and `ENABLE` and `DISABLE TRIGGER` give the same error 50000.
+- `SET (LOCK_ESCALATION = ...)`, `SWITCH`, and `ENABLE` and `DISABLE TRIGGER` give the same error 50000.
 - Disabling and enabling takes `CHECK` and `FOREIGN KEY` constraints only, as in SQL Server (error 11415 for a key).
 - The error 547 of `ADD` and of `WITH CHECK CHECK CONSTRAINT` says `The INSERT statement conflicted with ...` (a
   foreign key under `ADD`: PostgreSQL's `insert or update on table ... violates foreign key constraint`); SQL Server
@@ -480,7 +487,7 @@ Cannot find the object "nothere" because it does not exist or you do not have pe
 ```sql
 ALTER TABLE dbo.emp ADD CONSTRAINT df_emp_salary DEFAULT 0 FOR salary;
 GO
-ALTER TABLE dbo.emp REBUILD;
+ALTER TABLE dbo.emp SWITCH TO dbo.emp_old;
 GO
 ```
 
