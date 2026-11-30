@@ -1,0 +1,60 @@
+# lexdb's JSON operators: speed (JSONBench)
+
+Status: stage 1 built (2026-11-30); stages 2 and 3 planned.
+
+## 1. Where it started
+
+JSONBench 1M (`bench/jsonbench`, design/lexdb-benchmarks.md) on main `6f78d5eb`:
+- **Totals:** lexdb summed 69.8 s over the five queries, against PostgreSQL 18's 1.9 s with 4 processes and 2.1 s on one core. Per query that is 16-116x.
+- **Cause:** a `jsonb` value is kept as its canonical text (`formatJsonb`: keys in jsonb's order, `", "` and `": "`). Every `->`, `->>`, `#>`, `#>>`:
+  1. parsed the whole document into a tree (`json.parse`), then checked it for `\u0000` (`hasNul`);
+  2. took the member;
+  3. wrote that member out again as text (`formatJsonb`, or compact for `json`).
+- **The chains:** in `data->'commit'->>'collection'`, the middle step wrote `commit`'s whole object out, and the next operator parsed it again. Q4 makes five such calls a row.
+
+## 2. Stage 1 (built)
+
+- **In place** (`lexdb_json.arrow`, `arrowPath`, `extractPathKeys`). The member or element is found by scanning the text, without building it:
+  - `valueEnd` skips a value: strings from quote to quote by `memchr` (`strEnd`), brackets by depth;
+  - `fieldSpan` and `itemSpan` find a member or an element.
+  - **Results:** `->` gives the member's text as it is in the value. Under `jsonb` that is canonical text already: `formatJsonb` writes each value alike wherever it is. Under `json` it is the text as written, which is what PostgreSQL gives. `->>` unescapes a string (no copy when it has no backslash), gives NULL for `null`, and gives an object's or array's text.
+  - **Duplicate keys:** for a key given twice (`json` only), the last, as PostgreSQL's.
+  - **Fallback:** a text the scan does not follow goes to the parser, which reports the error.
+  - **The document:** read where it is, not copied.
+- **jsonb's order:** the keys of a `jsonb` object are unique and sorted (length, then bytes), so the scan stops at the key, or where it would be.
+  - The binder now also gives `->>` on `jsonb` its own call (`#jsonb_arrow_text`), so the scanner knows it may stop early.
+- **Chains in one walk:** `x -> a -> b ... [->> z]` on `jsonb` is bound as one call (`#jsonb_path`, `#jsonb_path_text`). It walks the keys in one pass, each key as `->` takes it (a number an array's element, a text an object's member), with no copy of the steps.
+  - `lexdb_sql.jsonbOp` makes these calls. A stored index expression is read back through the same function (`jsonbNorm`, from the column types), so a query's condition still matches an expression index. Before, only `data ->> 'kind'` matched `idx_bluesky`; now all of its first three columns do.
+- **Old indexes:** the values of an index on `col -> 'k'` (an object's text) changed from compact to canonical text. A store made before is rewritten once at its first start: the tables with an index on an expression with these operators, as `ciUpgrade` does for the case-insensitive keys, under the mark `\x02jsonidx2`.
+- **Checks:**
+  - `tests/lexdb/run/exec_jsonops.lxl`, generated from PostgreSQL 18.6 (26 queries): whitespace, duplicate keys, escapes, negative indexes, NULL keys, scalars, chains, and the expression index used;
+  - `exec_json`, `tds_json`, `tns_json`; the lexdb suite 456/456.
+  - Two differences found that are older than this work are in KNOWN-ISSUES: `'1e3'::jsonb` stays `1e3`, and `'5'::jsonb -> 0` is NULL.
+
+**Result (boost off, warm median of 3), against `6f78d5eb`:**
+
+| query | before | stage 1 | PG 1 core | PG 4 processes |
+|---|---:|---:|---:|---:|
+| Q1 | 5,903.5 | 993.6 | 363.4 | 106.1 |
+| Q2 | 15,618.2 | 2,611.4 | 791.8 | 785.5 |
+| Q3 | 18,655.8 | 3,247.6 | 721.7 | 724.5 |
+| Q4 | 14,425.4 | 2,453.6 | 124.2 | 124.7 |
+| Q5 | 15,246.0 | 2,788.0 | 144.3 | 145.2 |
+| total, ms | 69,848.9 | 12,094.2 | 2,145.4 | 1,886.0 |
+
+**Tried and dropped:** scanning a string's first 32 bytes a byte at a time before `memchr`. It doubled the time, because Bluesky's identifiers and URIs are about 60 bytes, so the loop ran out and then called `memchr` anyway.
+
+## 3. Next
+
+- **Stage 2: parallel and batch.**
+  - **The problem:** these queries run on one core. The parallel aggregation (`canParAgg`) takes typed batch nodes (`BNode`) only, and a JSON operator is a generic call (`BNode.Gen`, which reads the session's zone: not a `par.map` kernel).
+  - **The fix:** a node `BNode.Json(col, keys, asText, jsonb)` evaluated with the pure scanner, in `bEval` and `bEvalPure`, and allowed by `canParBNode`.
+  - **Gain:** Q1 (a GROUP BY of a path) and Q2's conditions go parallel, about 4x. Q3-Q5's `to_timestamp(...)` and `timestamp 'epoch' + interval * x` need their own nodes, or `TsPart` over a computed column.
+- **Stage 2b: conditions the index range implies.**
+  - **The problem:** a row from `idx_bluesky`'s equality range is checked again against the three conditions on `kind`, `operation` and `collection` that chose it: three path walks per row. On 87k rows Q4's count takes 1.7 s against 0.3 ms for an empty range.
+  - **The fix:** drop a condition `expr = const` that the path's equality prefix consumes, for an expression column of exact collation (the index key's equality is the condition's).
+- **Stage 3, if needed: a binary jsonb.**
+  - **The problem:** a walk is linear in the bytes before the member. PostgreSQL's binary jsonb has an offset table per object (binary search on keys).
+  - **Either:** keep the text and add a per-object index of member offsets, written with the value (a header the text output skips),
+  - **or:** a binary format with a text writer.
+  - Either changes the stored format: a store rewrite like `ciUpgrade`.

@@ -2028,10 +2028,184 @@ pub fn jsonTransform(doc: &Val, ops: &[]TransformOp, jsonb: bool, z: &lexdb_time
 
 // ---- PostgreSQL json/jsonb operators and functions
 
+// ---- a value found in a JSON text in place (the operators' fast path)
+//
+// A json value is kept as its text, a jsonb one as its canonical text (formatJsonb): -> and ->> find the member or element by
+// scanning the text, without building the value, and give the text it has there. Under jsonb that text is the member's
+// canonical text (formatJsonb writes each value alike wherever it is); under json it is the text as written, as PostgreSQL's json
+// operators give it. A key given twice (json only): the last one, as PostgreSQL's. A text the scan does not follow (it is not
+// JSON) goes to the parser, which says what is wrong.
+
+// The end of the JSON value at s[i] (past it), -1 when the text is not one.
+fn valueEnd(s: &str, i: int): int {
+    if i >= len(s) { return -1 }
+    let c = s[i]
+    if c == '"' { return strEnd(s, i) }
+    if c == '{' || c == '[' {
+        var depth = 0
+        var k = i
+        while k < len(s) {
+            let d = s[k]
+            if d == '"' {
+                let q = strEnd(s, k)
+                if q < 0 { return -1 }
+                k = q
+                continue
+            } else if d == '{' || d == '[' {
+                depth += 1
+            } else if d == '}' || d == ']' {
+                depth -= 1
+                if depth == 0 { return k + 1 }
+            }
+            k += 1
+        }
+        return -1
+    }
+    var k = i
+    while k < len(s) {
+        let d = s[k]
+        if d == ',' || d == '}' || d == ']' || d == ' ' || d == '\n' || d == '\t' || d == '\r' { break }
+        k += 1
+    }
+    return if k > i { k } else { -1 }
+}
+
+// The end of the string at s[i] (its '"'), past its closing quote, -1 if it has none: from quote to quote (memchr), a quote
+// after an odd run of backslashes escaped.
+fn strEnd(s: &str, i: int): int {
+    var k = i + 1
+    while true {
+        let q = strings.indexOfByte(s, '"', k)
+        if q < 0 { return -1 }
+        var b = q - 1
+        while b > i && s[b] == '\\' { b -= 1 }
+        if (q - 1 - b) % 2 == 0 { return q + 1 }
+        k = q + 1
+    }
+    return -1
+}
+
+fn wsAt(s: &str, i: int): int {
+    if i < len(s) && s[i] > ' ' { return i }
+    var k = i
+    while k < len(s) && (s[k] == ' ' || s[k] == '\n' || s[k] == '\t' || s[k] == '\r') { k += 1 }
+    return k
+}
+
+// A member's or element's place: [a, b) in the text; a = -1: none there; a = -2: the text is not followed (parse it).
+type Span = value record { a: int; b: int }
+
+fn noSpan(): Span { return Span{a: -1, b: -1} }
+fn badSpan(): Span { return Span{a: -2, b: -2} }
+
+// The member key of the object at s[i] (its last, when the key is given twice). sorted: a jsonb text's object, whose keys are
+// unique and in jsonb's order (cmpJsonbKey): the scan stops at the key, or where it would be.
+fn fieldSpan(s: &str, i: int, key: &str, sorted: bool): Span {
+    var k = wsAt(s, i + 1)
+    var found = noSpan()
+    if k < len(s) && s[k] == '}' { return found }
+    while true {
+        if k >= len(s) || s[k] != '"' { return badSpan() }
+        let ke = valueEnd(s, k)
+        if ke < 0 { return badSpan() }
+        var same = false
+        if ke - k - 2 == len(key) {
+            same = true
+            for q in 0..len(key) { if s[k + 1 + q] != key[q] { same = false; break } }
+        }
+        let esc = !same && strings.indexOfByte(&s[k + 1..ke - 1], '\\', 0) >= 0
+        if esc {
+            // a key with escapes: compared as its text
+            match json.parse(&s[k..ke]) {
+                Ok(kj) { same = kj.asStr().unwrapOr("") == key }
+                Err(_) { return badSpan() }
+            }
+        } else if sorted && !same && cmpJsonbKey(&s[k + 1..ke - 1], key) > 0 {
+            return found
+        }
+        k = wsAt(s, ke)
+        if k >= len(s) || s[k] != ':' { return badSpan() }
+        let vs = wsAt(s, k + 1)
+        let ve = valueEnd(s, vs)
+        if ve < 0 { return badSpan() }
+        if same {
+            found = Span{a: vs, b: ve}
+            if sorted { return found }
+        }
+        k = wsAt(s, ve)
+        if k < len(s) && s[k] == ',' { k = wsAt(s, k + 1); continue }
+        if k < len(s) && s[k] == '}' { return found }
+        return badSpan()
+    }
+    return found
+}
+
+// Element idx of the array at s[i] (from the end when idx is negative).
+fn itemSpan(s: &str, i: int, idx: int): Span {
+    var spans: []Span = []
+    var k = wsAt(s, i + 1)
+    if k < len(s) && s[k] == ']' { return noSpan() }
+    while true {
+        let ve = valueEnd(s, k)
+        if ve < 0 { return badSpan() }
+        if idx >= 0 && len(spans) == idx { return Span{a: k, b: ve} }
+        append(mut &spans, Span{a: k, b: ve})
+        k = wsAt(s, ve)
+        if k < len(s) && s[k] == ',' { k = wsAt(s, k + 1); continue }
+        if k < len(s) && s[k] == ']' { break }
+        return badSpan()
+    }
+    if idx >= 0 { return noSpan() }
+    let p = len(spans) + idx
+    return if p >= 0 { spans[p] } else { noSpan() }
+}
+
+// The value at a span as -> gives it (its text) or ->> (a string's text unescaped, null's SQL NULL, any other's text).
+fn spanVal(s: &str, sp: Span, asText: bool): Val {
+    let t = &s[sp.a..sp.b]
+    if !asText { return Val.Text(t.toStr()) }
+    let c = t[0]
+    if c == '"' {
+        if strings.indexOfByte(t, '\\', 0) < 0 { return Val.Text(t[1..len(t) - 1].toStr()) }
+        match json.parse(t) {
+            Ok(j) { return Val.Text(j.asStr().unwrapOr("")) }
+            Err(_) { return Val.Text(t.toStr()) }
+        }
+    }
+    if c == 'n' && t == "null" { return Val.Null }
+    return Val.Text(t.toStr())
+}
+
+// The member key (or element idx) of the value s, by scanning (sorted: s is jsonb's text, fieldSpan): None when the scan does
+// not follow the text.
+fn stepFast(s: &str, at: int, key: &Val, sorted: bool): Option[Span] {
+    let i = wsAt(s, at)
+    if i >= len(s) { return None }
+    let c = s[i]
+    var sp = noSpan()
+    match key {
+        Val.Int(idx) { if c == '[' { sp = itemSpan(s, i, idx) } else if c != '{' && valueEnd(s, i) < 0 { sp = badSpan() } }
+        else { if c == '{' { sp = fieldSpan(s, i, &lexdb_sql.text(key), sorted) } else if c != '[' && valueEnd(s, i) < 0 { sp = badSpan() } }
+    }
+    if sp.a == -2 { return None }
+    return Some(sp)
+}
+
 // -> (asText = false) and ->> (asText = true)
 pub fn arrow(doc: &Val, key: &Val, asText: bool, jsonb: bool): Result[Val, DbErr] {
     if isNullVal(doc) || isNullVal(key) { return Ok(Val.Null) }
-    let j = try parse(&lexdb_sql.text(doc), jsonb)
+    // (the document's text read where it is, not copied)
+    match doc {
+        Val.Text(dt) {
+            match stepFast(&dt, 0, key, jsonb) {
+                Some(sp) { return Ok(if sp.a < 0 { Val.Null } else { spanVal(&dt, sp, asText) }) }
+                None {}
+            }
+        }
+        else {}
+    }
+    let ds = lexdb_sql.text(doc)
+    let j = try parse(&ds, jsonb)
     match key {
         Val.Int(idx) {
             if !j.isArray() { return Ok(Val.Null) }
@@ -2051,6 +2225,46 @@ pub fn arrow(doc: &Val, key: &Val, asText: bool, jsonb: bool): Result[Val, DbErr
     }
 }
 
+// doc -> k1 -> k2 ... (asText: the last ->>), one walk (lexdb_bind fuses such a chain): the keys are keys[from..], each as ->
+// takes it (a number an array's element, a text an object's member); NULL where a step finds nothing or a key is NULL.
+pub fn arrowPath(doc: &Val, keys: &[]Val, from: int, asText: bool, jsonb: bool): Result[Val, DbErr] {
+    if isNullVal(doc) { return Ok(Val.Null) }
+    for ki in from..len(keys) { if isNullVal(&keys[ki]) { return Ok(Val.Null) } }
+    match doc {
+        Val.Text(dt) {
+            match pathSpan(&dt, keys, from, jsonb) {
+                Some(sp) { return Ok(if sp.a < 0 { Val.Null } else { spanVal(&dt, sp, asText) }) }
+                None {}
+            }
+        }
+        else {}
+    }
+    // a text the scan does not follow, or a value not held as text: step by step as the operators do
+    var cur = doc.clone()
+    for i in from..len(keys) {
+        cur = try arrow(&cur, &keys[i], asText && i == len(keys) - 1, jsonb)
+        if isNullVal(&cur) { return Ok(Val.Null) }
+    }
+    return Ok(cur)
+}
+
+// The span keys[from..] reach in ds (a = -1: none), None when the scan does not follow the text.
+fn pathSpan(ds: &str, keys: &[]Val, from: int, jsonb: bool): Option[Span] {
+    var at = 0
+    var end = len(ds)
+    for ki in from..len(keys) {
+        match stepFast(&ds[0..end], at, &keys[ki], jsonb) {
+            Some(sp) {
+                if sp.a < 0 { return Some(sp) }
+                at = sp.a
+                end = sp.b
+            }
+            None { return None }
+        }
+    }
+    return Some(Span{a: at, b: end})
+}
+
 // #> (asText = false) and #>> (asText = true)
 pub fn hashArrow(doc: &Val, pathArr: &Val, asText: bool, jsonb: bool): Result[Val, DbErr] {
     if isNullVal(doc) || isNullVal(pathArr) { return Ok(Val.Null) }
@@ -2059,6 +2273,34 @@ pub fn hashArrow(doc: &Val, pathArr: &Val, asText: bool, jsonb: bool): Result[Va
 }
 
 pub fn extractPathKeys(docStr: &str, keys: &[]str, asText: bool, jsonb: bool): Result[Val, DbErr] {
+    // by scanning (an array's element: a key that is a number)
+    var at = 0
+    var end = len(docStr)
+    var fast = true
+    for k in keys {
+        let i = wsAt(docStr, at)
+        if i >= end { fast = false; break }
+        var kv = Val.Text(k.clone())
+        if docStr[i] == '[' {
+            match strings.parseIntOpt(&k) {
+                Some(n) { kv = Val.Int(n) }
+                None { return Ok(Val.Null) }
+            }
+        }
+        match stepFast(&docStr[0..end], i, &kv, jsonb) {
+            Some(sp) {
+                if sp.a < 0 { return Ok(Val.Null) }
+                at = sp.a
+                end = sp.b
+            }
+            None { fast = false; break }
+        }
+    }
+    if fast {
+        let i = wsAt(docStr, at)
+        let ve = valueEnd(&docStr[0..end], i)
+        if ve > i { return Ok(spanVal(docStr, Span{a: i, b: ve}, asText)) }
+    }
     var cur = try parse(docStr, jsonb)
     for k in keys {
         if cur.isObject() {

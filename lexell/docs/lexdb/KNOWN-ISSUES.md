@@ -281,11 +281,13 @@ differences of its statement.
     empty row (or wrong rows); in `FROM` they work.
   - `SELECT DISTINCT jsonb_col ... ORDER BY jsonb_col` sorts an array before `null`; a plain `ORDER BY` is right. PostgreSQL puts an empty array
     before `null` (lexdb: after the booleans).
-  - `->>`, `#>>`, `jsonb_each_text` and `jsonb_array_elements_text` of an object or array give compact text (`{"b":[1]}`; PostgreSQL: `{"b": [1]}`);
+  - `jsonb_each_text` and `jsonb_array_elements_text` of an object or array give compact text (`{"b":[1]}`; PostgreSQL: `{"b": [1]}`;
+    `->>` and `#>>` give PostgreSQL's text);
     `json_agg`, `json_object_agg`, `JSON_ARRAYAGG`, `JSON_OBJECTAGG`, `JSON_OBJECT`, `JSON_ARRAY`, `JSON_QUERY`, `JSON_SERIALIZE`, `json_object` and `array_to_json` give
     compact JSON (PostgreSQL: `[1, 2]`, `{ "a" : 1 }`); `json_object_agg` keeps the last of a repeated key (PostgreSQL's `json` keeps both).
   - `jsonb_pretty` indents by two spaces and ends with a blank line (PostgreSQL: four); `to_json(timestamp)` is `"2020-01-02 03:04:05"` (PostgreSQL: `T`);
-    `to_json` of a two-dimensional array is an array of strings; `'1e400'::jsonb` prints `1e400`.
+    `to_json` of a two-dimensional array is an array of strings; `'1e400'::jsonb` prints `1e400`, and a jsonb
+    number in exponent form keeps it (`'1e3'::jsonb` is `1e3`; PostgreSQL: `1000`); `'5'::jsonb -> 0` is NULL (PostgreSQL: `5`).
   - `JSON_QUERY ... WITH CONDITIONAL WRAPPER` wraps a single item (PostgreSQL: not); `OMIT QUOTES` with `jsonb` gives `x` (PostgreSQL: `NULL`);
     `JSON_EXISTS ... TRUE ON ERROR` and `JSON_QUERY ... ON ERROR` accept text that is not JSON (PostgreSQL: 22P02); a `JSON_TABLE` column with `NULL ON
     ERROR` of a value that does not convert is 22P02 (PostgreSQL: `NULL`); `5 IS JSON` is true (PostgreSQL: 42804); a missing path variable is no error;
