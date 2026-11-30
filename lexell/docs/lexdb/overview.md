@@ -66,12 +66,12 @@ See [architecture](architecture.md) for the files, checkpoints and recovery from
 
 ## Transactions
 
-- **Read-write transactions are serializable.** Every transaction that writes runs at SERIALIZABLE, phantoms
-  included. lexdb checks at commit whether anything a transaction read has changed; if so, the commit fails with
-  a serialization error (SQLSTATE `40001`, SQL Server 1205, `ORA-08177`) and the client retries. In the
-  PostgreSQL door `READ COMMITTED` can be asked for and then has no commit check; in the SQL Server and Oracle doors
-  the levels are accepted and run as serializable. Row locks (`SELECT ... FOR UPDATE`) avoid the retries
-  in the common read-then-update case.
+- **Read committed by default, serializable when asked for.** In every door a transaction runs at READ COMMITTED
+  unless it asks for SERIALIZABLE, as in PostgreSQL, SQL Server and Oracle. At read committed each statement reads
+  what is committed when it starts, and writers of the same row wait for each other. At serializable, phantoms
+  included, lexdb checks at commit whether anything the transaction read has changed; if so, the commit fails with
+  a serialization error (SQLSTATE `40001`, SQL Server 1205, `ORA-08177`) and the client retries. A constraint's check
+  that another transaction's commit breaks fails the commit at either level.
 - **Read-only transactions are snapshots.** A read-only transaction sees the database as it was when it began.
 - **Readers never wait for writers, and writers never wait for readers.**
 - **Assertions** (`CREATE ASSERTION`, the SQL standard's constraint across tables) are checked at the end of each
@@ -82,8 +82,8 @@ See [transactions](transactions.md).
 ## How it runs
 
 - **One SQL thread per process.** Sessions are coroutines on one event loop. A session that waits for the disk or
-  the network lets the others run. The commit step cannot be interrupted, which is what makes the serializable
-  check simple.
+  the network lets the others run. The commit step cannot be interrupted, which is what makes the commit's checks
+  simple.
 - **io_uring** for files and sockets.
 - **Batches, not rows.** Scans, filters, joins, grouping, sorting and most expressions work on batches of rows
   decoded column by column.

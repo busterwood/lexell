@@ -13,7 +13,7 @@ Standard [sysbench](https://github.com/akopytov/sysbench) 1.0.20 OLTP benchmark 
   - `oltp_update_index` — single indexed `UPDATE k = k + 1` per event (autocommit)
   - `oltp_update_non_index` — single non-indexed `UPDATE c = ...` per event (autocommit)
 - **Concurrency:** `1`, `8`, `32` threads (`--db-ps-mode=auto`, prepared statements over Unix domain sockets).
-- **Isolation:** Both databases run durable (`fsync` and `synchronous_commit` on). Every LexDB transaction block runs at `SERIALIZABLE` isolation; PostgreSQL runs at its default `READ COMMITTED`. Serialization retries (`40001`) are reported under `errors`.
+- **Isolation:** Both databases run durable (`fsync` and `synchronous_commit` on). Both run at their default `READ COMMITTED` (for LexDB's `SERIALIZABLE`, set its `default_transaction_isolation` to `serializable` through `PGOPTIONS`). Serialization retries (`40001`) are reported under `errors`.
 - **Hardware pinning:** Servers confined to `SERVER_CPUS` (`0-3`, SMT siblings idle) via transient `systemd-run --user` units; `sysbench` client pinned to `CLIENT_CPUS` (`4-7,12-15`); CPU boost disabled (`SB_BOOST=off`) for fixed-clock repeatability.
 
 ## Usage

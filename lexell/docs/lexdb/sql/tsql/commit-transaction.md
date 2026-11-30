@@ -26,8 +26,9 @@ COMMIT [ WORK ]
 - When `@@TRANCOUNT` is 1, `COMMIT` commits the transaction and sets `@@TRANCOUNT` to 0. When it is more than 1,
   `COMMIT` only lowers it by one; nothing is committed until the outermost `COMMIT`.
 - `COMMIT` with no transaction is error 3902.
-- Every read-write transaction is serializable: a `COMMIT` may fail with error 1205 when another transaction
-  changed what this one read. The transaction is then rolled back; run it again.
+- A `COMMIT` may fail with error 1205: at `SERIALIZABLE` when another transaction changed what this one read, and at
+  either level when another transaction's commit broke a check this one made (a foreign key, a unique value). The
+  transaction is then rolled back; run it again.
 - After an error that dooms the transaction (`XACT_STATE()` is -1, in a `CATCH` block under
   [SET XACT_ABORT ON](set-xact-abort.md)), the transaction can only be rolled back (error 3930).
 

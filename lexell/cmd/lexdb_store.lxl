@@ -455,6 +455,10 @@ pub type Txn = record {
     // locks the rows it gives (9.86), as PostgreSQL's READ COMMITTED: the
     // locks keep those rows as they were read
     pub quiet: bool
+    // Above 0 while a write checks a constraint (a unique key's probe, a foreign key's: holdOn, holdOff): the reads it notes
+    // are kept to COMMIT's check while marking, a READ COMMITTED block's statement that forgets the others (forgetScanReads)
+    hold: int
+    marking: bool
     // A scan's read that reaches the end of what it asked for is noted only
     // up to the last key it read: rows added after that key do not fail the
     // commit. WAITFOR's (lexdb_exec, design/lexdb-events.md): a consumer
@@ -483,7 +487,7 @@ pub type Txn = record {
 
 pub fn begin(): Txn {
     return Txn{reads: [], writes: [], cuts: [], idxTrees: [], idx: [], runs: [], sortedN: [], created: [], snap: -1, snapSeq: 0, snapTrees: newFastMap(), snapLate: 0, track: false, live: false, lazySnap: false, rc: false, sql: lexdb_session.newSqlTxn(), now: time.now().unixMicros(),
-               raTree: -1, ra: AHEAD_MIN, coldLoads: 0, fsnap: [], lockId: 0, held: [], quiet: false, openEnd: false,
+               raTree: -1, ra: AHEAD_MIN, coldLoads: 0, fsnap: [], lockId: 0, held: [], quiet: false, hold: 0, marking: false, openEnd: false,
                tmp: "", tmpDdl: false, onCommit: [], sortedTrees: [], visCap: -1, cat: 1}
 }
 
@@ -494,6 +498,10 @@ pub fn (t: mut &Txn) setRc(rc: bool) {
     t.rc = rc
     t.track = !rc
 }
+
+// A READ COMMITTED block's DDL statement: its snapshot's reads noted (on) for the COMMIT's check, as a serializable
+// block's, then not (lexdb_exec's rcNote)
+pub fn (t: mut &Txn) noteSnapReads(on: bool) { t.track = on }
 
 // The owner id of its row locks (0 before its first lock).
 pub fn (t: &Txn) lockOwner(): int { return t.lockId }
@@ -526,6 +534,52 @@ pub fn (t: &Txn) noting(): bool { return !t.quiet && (t.snap < 0 || t.live || t.
 pub fn (t: &Txn) readCount(): int { return len(t.reads) }
 
 pub fn (t: mut &Txn) forgetReads(n: int) { while len(t.reads) > n { let r = pop(mut &t.reads) } }
+
+// While marking, the reads noted while a constraint is checked sit between a KEEP_ON mark and a KEEP_OFF one: no write's
+// tree (so COMMIT's check passes them by), no read widens across them, and their seq (KEEP_SEQ) is past any commit's
+// (txnStartSeq). Checks one after another share one pair.
+const KEEP_ON = -1
+const KEEP_OFF = -2
+const KEEP_SEQ = 1 << 62
+
+// A READ COMMITTED block's statement that forgets its reads at its end (lexdb_exec): on while it runs.
+pub fn (t: mut &Txn) markKept(on: bool) { t.marking = on }
+
+// A constraint's check begins (lexdb_access's probes, lexdb_exec's foreign keys): its reads kept (forgetScanReads).
+pub fn (t: mut &Txn) holdOn() {
+    if t.hold == 0 && t.marking {
+        let n = len(t.reads)
+        if n > 0 && t.reads[n - 1].tree == KEEP_OFF { let x = pop(mut &t.reads) }
+        else { append(mut &t.reads, Mark{tree: KEEP_ON, lo: "", hi: "", seq: KEEP_SEQ}) }
+    }
+    t.hold += 1
+}
+
+// ... and ends.
+pub fn (t: mut &Txn) holdOff() {
+    t.hold -= 1
+    if t.hold == 0 && t.marking { append(mut &t.reads, Mark{tree: KEEP_OFF, lo: "", hi: "", seq: KEEP_SEQ}) }
+}
+
+// A READ COMMITTED statement's end (UPDATE, DELETE, MERGE, a locking SELECT): its reads after the first n are forgotten,
+// the rows it changed being kept by their locks, but for those its constraints' checks noted (holdOn): a row another
+// session commits meanwhile that breaks one (a parent deleted, a unique value taken) fails the COMMIT (40001).
+pub fn (t: mut &Txn) forgetScanReads(n: int) {
+    var w = n
+    var keep = false
+    for i in n..len(t.reads) {
+        let tr = t.reads[i].tree
+        if tr == KEEP_ON {
+            keep = true
+        } else if tr == KEEP_OFF {
+            keep = false
+        } else if keep {
+            if w != i { t.reads[w] = t.reads[i].clone() }
+            w += 1
+        }
+    }
+    while len(t.reads) > w { let r = pop(mut &t.reads) }
+}
 
 fn hexTo(b: mut &str, s: &str) {
     let ds = "0123456789abcdef"
@@ -6085,17 +6139,18 @@ fn (db: &Db) anyReadChanged(t: &Txn): bool {
             }
         }
     }
-    var last = -1
-    for w in t.writes {
-        if w.op == OP_CREATE || w.op == OP_CLONE || w.tree == last { continue }
-        last = w.tree
-        if !db.trees.has(&w.tree) {
-            var mine = false
-            for c in t.created { if c == w.tree { mine = true } }
-            if !mine { return true }
-        }
-    }
+    // a tree it wrote dropped since: those of its own-writes map and its range deletes (not every write: a READ COMMITTED
+    // block's statements ask at each row lock; a load's tree, written without the map, is COMMIT's to check)
+    for tr in t.idxTrees { if db.droppedUnder(t, tr) { return true } }
+    for c in t.cuts { if db.droppedUnder(t, c.tree) { return true } }
     return false
+}
+
+// Whether tree, which t wrote, is gone (and t did not make it).
+fn (db: &Db) droppedUnder(t: &Txn, tree: int): bool {
+    if db.trees.has(&tree) { return false }
+    for c in t.created { if c == tree { return false } }
+    return true
 }
 
 // Finds the RW SsiCommit entry for commit sequence `seq` in db.ssi[ssiHead..], or -1.
@@ -6903,6 +6958,12 @@ fn (db: mut &Db) applyBulkLoad(tree: int, writes: mut &[]TxWrite, order: &[]int,
     return end - from
 }
 
+// Whether a transaction other than t holds a row lock in one of t's range deletes (commitLive).
+fn (st: &Store) cutsLocked(t: &Txn): bool {
+    for c in t.cuts { if st.locks.locksIn(t.lockId, c.tree, &c.lo, &c.hi) { return true } }
+    return false
+}
+
 fn (st: &Store) commitLive(t: mut &Txn, durable: bool): Result[Unit, lexdb_base.DbErr] {
     var wait: []task.Future[Result[Unit, lexdb_base.DbErr]] = []
     var wake: []task.Promise[Unit] = []
@@ -6985,6 +7046,14 @@ fn (st: &Store) commitLive(t: mut &Txn, durable: bool): Result[Unit, lexdb_base.
                 }
             }
             if len(needs) > 0 { return }
+            // a range delete takes no row locks: one another transaction took in its range since (a READ COMMITTED UPDATE's,
+            // which did not see it) fails it, else that one's commit would bring a deleted row back. (A lock taken after
+            // this commit reads the rows gone.)
+            if len(t.cuts) > 0 && st.cutsLocked(&t) {
+                db.conflicts += 1
+                append(mut &bad, lexdb_base.conflict())
+                return
+            }
             var ssiPlan = SsiPlan{outConflict: false, outMinSeq: 0}
             if !db.validateAndPlanSSI(&t, mut &ssiPlan) {
                 db.conflicts += 1

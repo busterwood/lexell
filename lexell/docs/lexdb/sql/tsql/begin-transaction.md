@@ -25,9 +25,10 @@ BEGIN { TRAN | TRANSACTION } [ transaction_name | @tran_name_variable ]
   `@@TRANCOUNT` to 0.
 - A statement that fails inside a transaction is undone, and the transaction goes on (`XACT_STATE()` is 1), unless
   [SET XACT_ABORT ON](set-xact-abort.md): then the error rolls the transaction back and ends the batch.
-- Every read-write transaction is serializable. When it read rows that another transaction changed and committed
-  meanwhile, its statement or its `COMMIT` fails with error 1205; run the transaction again. The isolation level set
-  by [SET TRANSACTION ISOLATION LEVEL](set-transaction-isolation-level.md) does not change this.
+- The transaction runs at the session's isolation level, [SET TRANSACTION ISOLATION LEVEL](set-transaction-isolation-level.md):
+  `READ COMMITTED` unless set. At `SERIALIZABLE`, when it read rows that another transaction changed and committed
+  meanwhile, its statement or its `COMMIT` fails with error 1205; run the transaction again. At either level a check
+  it made (a foreign key, a unique value) that another transaction's commit breaks fails its `COMMIT` with 1205.
 - Table changes and DDL (`CREATE TABLE`, `ALTER TABLE`, `DROP TABLE` ...) are both undone by `ROLLBACK`. A
   sequence's `NEXT VALUE FOR` is not.
 

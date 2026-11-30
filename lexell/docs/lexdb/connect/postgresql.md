@@ -108,7 +108,7 @@ SHOW transaction_isolation;
 
  transaction_isolation
 -----------------------
- serializable
+ read committed
 (1 row)
 ```
 

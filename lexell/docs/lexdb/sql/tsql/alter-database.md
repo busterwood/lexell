@@ -51,8 +51,8 @@ option ::=
 
 - The values are kept and shown in `sys.databases` (`snapshot_isolation_state_desc`, `is_read_committed_snapshot_on`,
   `recovery_model_desc`, `compatibility_level`, `is_auto_shrink_on` ...). They do not change how lexdb works:
-  lexdb's transactions read snapshots and its read-write transactions are serializable, whatever
-  `ALLOW_SNAPSHOT_ISOLATION` and `READ_COMMITTED_SNAPSHOT` say (lexdb-dialect-gaps.md 4, package B).
+  its `READ COMMITTED` reads snapshots, as with `READ_COMMITTED_SNAPSHOT ON`, and its `SNAPSHOT` is serializable,
+  whatever `ALLOW_SNAPSHOT_ISOLATION` says ([SET TRANSACTION ISOLATION LEVEL](set-transaction-isolation-level.md)).
 - `MULTI_USER`, `READ_WRITE` and `ONLINE` are the states lexdb is in: they change nothing.
 - `ALTER DATABASE` cannot run inside a transaction (error 226); the error ends the batch, and the transaction stays
   open.

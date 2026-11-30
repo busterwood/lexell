@@ -83,8 +83,9 @@ UPDATE
 - A subquery in `SET` or `OUTPUT` sees the table as it was when the statement began, not the rows the statement has
   already changed (example D).
 - With `FROM`, a target row that joins to several rows is changed once, with the values of one of them.
-- Every read-write transaction is serializable: an `UPDATE` whose rows another transaction changed and committed
-  meanwhile fails with error 1205, to be run again.
+- At `READ COMMITTED`, the default, an `UPDATE` of a row another transaction is changing waits for that one, then
+  reads the row again. At `SERIALIZABLE` an `UPDATE` whose rows another transaction changed and committed meanwhile
+  fails with error 1205, to be run again.
 - On a replica, `UPDATE` of a table is error 3906; `#temp` tables and table variables can be changed there.
 
 ## Differences from SQL Server

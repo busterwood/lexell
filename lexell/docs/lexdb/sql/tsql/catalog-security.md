@@ -40,8 +40,9 @@ SELECT ... FROM sys.configurations
   `public`.
 
 `sys.dm_exec_sessions`
-: One row of fixed, recorded session facts (login `sa`, program `SQLCMD`, isolation level 2). It does not describe
-  the current connection.
+: One row of fixed, recorded session facts (login `sa`, program `SQLCMD`), but for the session's isolation level
+  (`transaction_isolation_level`, 2 unless [SET TRANSACTION ISOLATION LEVEL](set-transaction-isolation-level.md) set
+  another). It does not otherwise describe the current connection.
 
 `sys.configurations`
 : The `sp_configure` options (97 rows) with their documented defaults.

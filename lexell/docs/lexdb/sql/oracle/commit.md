@@ -25,8 +25,9 @@ COMMIT [ WORK ]
 
 ## Differences from Oracle
 
-- Every read-write transaction is serializable; a transaction that conflicts with another gets ORA-08177 and is
-  retried by the program.
+- A `COMMIT` can fail with ORA-08177: in a `SERIALIZABLE` transaction when another changed what it read (also in a
+  write skew, which Oracle's snapshot isolation allows), and at either level when another transaction's commit broke a
+  check it made (a foreign key, a unique value). The program runs the transaction again.
 - `COMMIT COMMENT '...'`, `COMMIT WRITE ...` and `COMMIT FORCE` are ORA-00900 (example C).
 
 ## Examples

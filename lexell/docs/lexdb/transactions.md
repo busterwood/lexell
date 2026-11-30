@@ -4,21 +4,44 @@ How a transaction starts and ends in each door, what isolation lexdb gives, and 
 
 ## Isolation
 
-- Every transaction that writes runs at **serializable** isolation, phantoms included, unless the PostgreSQL door is
-  asked for read committed (below). At commit lexdb checks whether anything the transaction read has changed. If so
-  the commit fails with a serialization error and the client retries the whole transaction.
-- A transaction that only reads sees a **snapshot**: the database as it was when the transaction began. It never
-  waits for writers, and writers never wait for it.
-- **PostgreSQL door: `READ COMMITTED` is opt-in.** `BEGIN ISOLATION LEVEL READ COMMITTED`, `SET TRANSACTION ISOLATION
-  LEVEL READ COMMITTED` (before the block's first statement), `SET default_transaction_isolation = 'read committed'`
-  and the connection's startup options give a transaction that reads what is committed when each statement starts and
-  checks nothing at commit; writers of the same row wait for each other, and there is no 40001. `READ UNCOMMITTED` is
-  the same level; `REPEATABLE READ` and `SERIALIZABLE` are serializable. `SHOW transaction_isolation` says what the
-  block runs at (`read committed` or `serializable`).
-- **SQL Server and Oracle doors:** the levels are read and **do not change anything**: `SET TRANSACTION ISOLATION
-  LEVEL READ COMMITTED` runs as serializable. In the PostgreSQL door `READ ONLY` is enforced (a write gives 25006); in
-  the Oracle door `SET TRANSACTION READ ONLY` is accepted and does not stop writes.
-- Row locks (`SELECT ... FOR UPDATE`) avoid the retries in the common read-then-update case.
+lexdb has two isolation levels: **read committed**, the default in every door (as in PostgreSQL, SQL Server and
+Oracle), and **serializable**.
+
+- **Read committed.** Each statement reads what was committed when it started. A transaction's own changes are seen
+  by its later statements. Two transactions that change the same row run one after the other: the second waits for the
+  first to commit or roll back, then reads the row again. A write skew is allowed: two transactions that each read
+  both rows and change one of them both commit.
+- **Constraints still hold at read committed.** A foreign key, a unique key, a `NOT NULL` or `CHECK` that
+  `ALTER TABLE` adds, and a new foreign key are checked against what is committed. If another transaction commits a
+  change that breaks a check the transaction already made (it deletes the parent row, takes the unique value, adds a
+  `NULL`), the transaction's `COMMIT` fails with a serialization error. PostgreSQL and SQL Server make the other
+  transaction wait instead.
+- **Serializable.** At commit lexdb checks whether anything the transaction read has changed, phantoms included. If
+  so the commit fails with a serialization error and the client runs the transaction again. lexdb's serializable is
+  serializable in every door: Oracle's `SERIALIZABLE` and SQL Server's `SNAPSHOT` are snapshot isolation and allow a
+  write skew, which lexdb fails.
+- A **range delete** (a `DELETE` of a primary key range, which drops the range without reading its rows) takes no row
+  locks. Its `COMMIT` fails with a serialization error when another transaction holds a row lock in the range, or
+  committed a row into it after the `DELETE`.
+- A transaction that only reads (`READ ONLY`, or a read replica's) sees a **snapshot**: the database as it was when
+  it began. It never waits for writers, and writers never wait for it.
+- Row locks (`SELECT ... FOR UPDATE`) avoid the retries in the common read-then-update case at serializable.
+
+| | PostgreSQL | SQL Server | Oracle |
+|---|---|---|---|
+| Read committed | the default; `READ UNCOMMITTED` too | the default; `READ UNCOMMITTED` too | the default |
+| Serializable | `SERIALIZABLE`, `REPEATABLE READ` | `SERIALIZABLE`, `REPEATABLE READ`, `SNAPSHOT` | `SERIALIZABLE` |
+| For one transaction | `BEGIN ISOLATION LEVEL ...`, `SET TRANSACTION ISOLATION LEVEL ...` before its first statement | (none: the level is the session's) | `SET TRANSACTION ISOLATION LEVEL ...`, first in the transaction |
+| For the session | `SET default_transaction_isolation`, `SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL ...`, the connection's options | `SET TRANSACTION ISOLATION LEVEL ...`; a driver's `BeginTransaction(level)` | `ALTER SESSION SET ISOLATION_LEVEL = READ_COMMITTED \| SERIALIZABLE` |
+| Shown by | `SHOW transaction_isolation` | `sys.dm_exec_sessions.transaction_isolation_level` (1 to 5, the level named) | |
+
+- lexdb's read committed is SQL Server's with `READ_COMMITTED_SNAPSHOT ON` (Azure SQL's default): a reader does not
+  wait for a writer and never reads uncommitted rows, whatever `READ UNCOMMITTED` or `ALTER DATABASE` says.
+- In the Oracle door a serializable session's transaction begins at its first query, so that its reads are checked;
+  a read committed one begins at the first `INSERT`, `UPDATE`, `DELETE`, `MERGE` or `SELECT ... FOR UPDATE`, as
+  Oracle's.
+- In the PostgreSQL door `READ ONLY` is enforced (a write gives 25006); in the Oracle door `SET TRANSACTION READ ONLY`
+  is accepted and does not stop writes.
 
 | Door | The serialization failure |
 |---|---|
@@ -26,13 +49,13 @@ How a transaction starts and ends in each door, what isolation lexdb gives, and 
 | SQL Server | error 1205 |
 | Oracle | `ORA-08177` |
 
-A program that writes should be ready to run its transaction again after one of these.
+A program that writes should be ready to run its transaction again after one of these, at either level.
 
 ## Starting and ending a transaction
 
 | | PostgreSQL | SQL Server | Oracle |
 |---|---|---|---|
-| Begin | `BEGIN` or `START TRANSACTION`; otherwise each statement is its own transaction | `BEGIN TRANSACTION`; otherwise each statement is its own transaction (`SET IMPLICIT_TRANSACTIONS ON` begins one at the first statement) | the first `INSERT`, `UPDATE`, `DELETE`, `MERGE` or `SELECT ... FOR UPDATE` |
+| Begin | `BEGIN` or `START TRANSACTION`; otherwise each statement is its own transaction | `BEGIN TRANSACTION`; otherwise each statement is its own transaction (`SET IMPLICIT_TRANSACTIONS ON` begins one at the first statement) | the first `INSERT`, `UPDATE`, `DELETE`, `MERGE` or `SELECT ... FOR UPDATE`, or `SET TRANSACTION`; in a serializable session also the first query |
 | End | `COMMIT`, `ROLLBACK` | `COMMIT`, `ROLLBACK` | `COMMIT`, `ROLLBACK` |
 | Savepoints | `SAVEPOINT`, `ROLLBACK TO` | `SAVE TRANSACTION`, `ROLLBACK TRANSACTION name` | `SAVEPOINT`, `ROLLBACK TO` |
 | Reference pages | [BEGIN](sql/postgresql/begin.md), [COMMIT](sql/postgresql/commit.md) | [BEGIN TRANSACTION](sql/tsql/begin-transaction.md), [COMMIT](sql/tsql/commit-transaction.md) | [COMMIT](sql/oracle/commit.md), [ROLLBACK](sql/oracle/rollback.md), [SAVEPOINT](sql/oracle/savepoint.md) |

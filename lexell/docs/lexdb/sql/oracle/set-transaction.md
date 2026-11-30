@@ -14,13 +14,19 @@ SET TRANSACTION { READ ONLY | READ WRITE
 
 ## Remarks
 
-- The statement is accepted and **changes nothing**: every read-write transaction is serializable, and a
-  transaction declared `READ ONLY` can still change data.
+- `ISOLATION LEVEL READ COMMITTED` (the default) and `ISOLATION LEVEL SERIALIZABLE` set the level of the transaction
+  the statement begins; the next one has the session's level again (`ALTER SESSION SET ISOLATION_LEVEL`). At
+  `SERIALIZABLE`, `COMMIT` checks whether anything the transaction read has changed; if so it fails with ORA-08177 and
+  the transaction should be run again. See [Transactions](../../transactions.md).
+- `READ ONLY`, `READ WRITE` and `NAME` are accepted and change nothing: a transaction declared `READ ONLY` can still
+  change data.
 - Oracle requires `SET TRANSACTION` to be the first statement of a transaction; lexdb does not check.
 
 ## Differences from Oracle
 
-- `READ ONLY` is not enforced (example B). `ISOLATION LEVEL READ COMMITTED` gives a serializable transaction.
+- `READ ONLY` is not enforced (example B).
+- lexdb's `SERIALIZABLE` is serializable: two transactions that each read both rows and change one of them (a write
+  skew) cannot both commit, the second fails with ORA-08177. Oracle's is snapshot isolation and lets both commit.
 - `USE ROLLBACK SEGMENT` is not supported.
 
 ## Examples

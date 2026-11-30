@@ -82,8 +82,8 @@ conflict_action:
   every row. Foreign keys are checked at the end of the statement.
 - An `INSERT` is one statement: all its rows go in, or none do.
 - `INSERT ... SELECT` streams the query's rows into the table; it does not hold the query's result first.
-- In a serializable transaction (every read-write transaction in lexdb), two transactions that insert the same key
-  conflict: the second gets 23505, or 40001 when the first has not committed yet.
+- Two transactions that insert the same key conflict: the second gets 23505, or 40001 when the first has not
+  committed yet (PostgreSQL makes it wait for the first, then gives 23505 or goes on).
 - Inside a read-only transaction, and on a replica, `INSERT` gives 25006.
 - Many rows load faster with [COPY](copy.md) than with `INSERT`.
 

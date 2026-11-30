@@ -185,10 +185,8 @@ In three tiers, by how soon a real application meets the gap.
   - cursors, `DECLARE` and `FETCH`;
   - `LISTEN` and `NOTIFY`;
   - `LOCK TABLE`.
-- **Isolation levels.** `BEGIN ISOLATION LEVEL READ COMMITTED` is accepted
-  and runs serializable (`SHOW transaction_isolation` says so).
-  Applications written for read committed meet more serialization
-  failures to retry. Row locks (9.86) remove the common case.
+- **Isolation levels.** Done: READ COMMITTED was built (opt-in), then made
+  the default in every door on 2026-11-30 (docs/lexdb/transactions.md).
 - **Locks:**
   - no `lock_timeout`;
   - `statement_timeout` does not end a wait for a lock;
@@ -432,4 +430,4 @@ through the other two doors. Each server differs:
 - Is this order right?
 - When should json come?
 - Should `READ COMMITTED` stay serializable underneath? Or should it be
-  refused, or built?
+  refused, or built? (Answered: built, and the default since 2026-11-30.)

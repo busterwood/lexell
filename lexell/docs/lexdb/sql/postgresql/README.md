@@ -62,7 +62,7 @@ This index lists everything the door takes today. Pages not written yet are list
 
 | Statement | What it does |
 |---|---|
-| [BEGIN, START TRANSACTION](begin.md) | `READ ONLY`, `READ WRITE`, `ISOLATION LEVEL` (serializable unless `READ COMMITTED` is asked for). |
+| [BEGIN, START TRANSACTION](begin.md) | `READ ONLY`, `READ WRITE`, `ISOLATION LEVEL` (read committed unless `SERIALIZABLE` is asked for). |
 | [COMMIT, END](commit.md) | |
 | [ROLLBACK, ABORT](rollback.md) | |
 | [SAVEPOINT](savepoint.md), [RELEASE SAVEPOINT](release-savepoint.md), [ROLLBACK TO SAVEPOINT](rollback-to-savepoint.md) | |

@@ -47,7 +47,12 @@ ALTER SESSION SET parameter = value [ parameter = value ]...
 `QUERY_REWRITE_ENABLED`
 : `TRUE` (default) or `FORCE` enables automatic query rewrite onto materialized views created with `ENABLE QUERY REWRITE`; `FALSE` disables it for the session.
 
-Other `NLS_*` parameters, `OPTIMIZER_*`, `SQL_TRACE`, `ISOLATION_LEVEL`, `CURSOR_SHARING` and many more
+`ISOLATION_LEVEL`
+: `READ_COMMITTED` (the default) or `SERIALIZABLE`: the isolation level of the session's transactions from the next
+  one ([SET TRANSACTION](set-transaction.md) for one transaction). A serializable session's transaction begins at its
+  first query, so that its reads are checked at `COMMIT`. Another value is ORA-02248.
+
+Other `NLS_*` parameters, `OPTIMIZER_*`, `SQL_TRACE`, `CURSOR_SHARING` and many more
 : Accepted and ignored.
 
 ## Remarks

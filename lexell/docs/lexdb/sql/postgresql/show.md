@@ -35,7 +35,7 @@ SHOW ALL
   | `standard_conforming_strings` | `on` |
   | `integer_datetimes` | `on` |
   | `max_identifier_length` | `63` |
-  | `transaction_isolation` | `serializable`; `read committed` in a block begun with that level, and after `SET default_transaction_isolation` |
+  | `transaction_isolation` | `read committed`; `serializable` in a block begun with that level (or `REPEATABLE READ`), and after `SET default_transaction_isolation` to it |
   | `is_superuser` | `on` |
   | `transaction_read_only`, `default_transaction_read_only`, `in_hot_standby` | `on` on a replica, else `off`; `default_transaction_read_only` follows `SET`, and `transaction_read_only` is `on` in a read-only block |
 
@@ -78,7 +78,7 @@ RESET ROLE;
 
  transaction_isolation
 -----------------------
- serializable
+ read committed
 (1 row)
 
  server_version

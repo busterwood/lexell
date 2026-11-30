@@ -74,7 +74,7 @@ This index lists everything the door takes today. Pages not written yet are list
 | Statement | What it does |
 |---|---|
 | [BEGIN TRANSACTION](begin-transaction.md), [COMMIT](commit-transaction.md), [ROLLBACK](rollback-transaction.md), [SAVE TRANSACTION](save-transaction.md) | Named transactions and savepoints; `@@TRANCOUNT`. |
-| [SET TRANSACTION ISOLATION LEVEL](set-transaction-isolation-level.md) | Accepted; every read-write transaction is serializable. |
+| [SET TRANSACTION ISOLATION LEVEL](set-transaction-isolation-level.md) | The session's level: `READ COMMITTED` (default) or serializable (`SERIALIZABLE`, `REPEATABLE READ`, `SNAPSHOT`). |
 | [SET IMPLICIT_TRANSACTIONS](set-implicit-transactions.md), [SET XACT_ABORT](set-xact-abort.md) | |
 | [SET CONSTRAINTS](set-constraints.md) | lexdb's own: defers or runs the check of an assertion. |
 

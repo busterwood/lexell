@@ -1,18 +1,42 @@
-// lexdb_exec: READ COMMITTED isolation level (opt-in; default stays SERIALIZABLE):
-// - SHOW [default_]transaction_isolation defaults to serializable;
-// - BEGIN ISOLATION LEVEL READ COMMITTED takes a fresh snapshot per statement;
+// lexdb_exec: READ COMMITTED isolation level, the default (as PostgreSQL's and SQL Server's):
+// - SHOW [default_]transaction_isolation is read committed;
+// - BEGIN, and BEGIN ISOLATION LEVEL READ COMMITTED, take a fresh snapshot per statement;
 // - SET TRANSACTION ISOLATION LEVEL and SET SESSION CHARACTERISTICS AS TRANSACTION
 //   ISOLATION LEVEL / SET default_transaction_isolation work and restore cleanly;
 // - Concurrent range read + disjoint update in READ COMMITTED commits without
-//   40001, while default SERIALIZABLE raises 40001;
+//   40001, while SERIALIZABLE raises 40001;
 // - Concurrent updates to the same row in READ COMMITTED serialize via row locks
 //   with no lost updates and zero 40001 errors.
-// expect: defaults: serializable / serializable
-// expect: begin rc: read committed, sees 3 60 then 4 105, after commit: serializable
-// expect: set tx: SET / read committed, late set: 25001, after rollback: serializable
-// expect: set default: read committed / read committed, reset: serializable
+// - Constraints hold against another session's commit in the meantime: a READ
+//   COMMITTED statement forgets the reads of its rows (they are locked), not
+//   those of its checks (Txn.hold), and DDL notes its reads; the COMMIT fails
+//   (40001) where the other commit broke what the check found: a NULL under SET
+//   NOT NULL, a row breaking ADD CHECK or ADD FOREIGN KEY, a parent deleted or a
+//   child added, a unique value taken.
+// - A range delete in a block (its rows unlocked) keeps its range's read, and
+//   its commit fails while another holds a row lock in the range: a READ
+//   COMMITTED update of one of its rows does not bring it back.
+// expect: defaults: read committed / read committed
+// expect: begin rc: read committed, sees 3 60 then 4 105, after commit: read committed
+// expect: plain begin: read committed, sees 4 105 then 5 155
+// expect: set tx: SET / serializable, late set: 25001, after rollback: read committed
+// expect: set default: serializable / serializable, reset: read committed
 // expect: rc disjoint: COMMIT / COMMIT
 // expect: ser disjoint: COMMIT / 40001
+// expect: set not null: ALTER TABLE / INSERT 0 1 / 40001, NOT NULL kept false
+// expect: fk update: UPDATE 1 / DELETE 1 / 40001, orphans 0
+// expect: fk insert: INSERT 0 1 / DELETE 1 / 40001, orphans 0
+// expect: fk parent delete: DELETE 1 / INSERT 0 1 / 40001, orphans 0
+// expect: same key: INSERT 0 1 / INSERT 0 1 / 40001, rows 1
+// expect: same unique: INSERT 0 1 / INSERT 0 1 / 40001, rows 1
+// expect: unique update: UPDATE 1 / INSERT 0 1 / 40001, rows 1
+// expect: add check: ALTER TABLE / INSERT 0 1 / 40001, bad rows 1 and the check kept false
+// expect: add fk: ALTER TABLE / INSERT 0 1 / 40001, the key kept false
+// expect: no race: UPDATE 1 / COMMIT / INSERT 0 1 / COMMIT
+// expect: range delete vs an update: DELETE 501 / UPDATE 1 / 40001 / COMMIT, left 501
+// expect: serializable range delete vs an update: DELETE 501 / UPDATE 1 / 40001 / COMMIT, left 501
+// expect: range delete vs an insert: DELETE 500 / INSERT 0 1 / 40001, left 501
+// expect: range delete alone: DELETE 501 / 1 / COMMIT, left 0, the range path true
 // expect: rc lock wait: UPDATE 1 / COMMIT, final 30
 // expect: rc concurrent: 70, failures 0
 import "task"
@@ -67,6 +91,68 @@ fn rcWorker(a: Inc): int {
 
 fn pause() { let z = task.sleep(30) }
 
+// a's block (READ COMMITTED, the default) and b's statement in the meantime, then a's COMMIT: the tags
+fn race(a: mut &lexdb_exec.Session, b: mut &lexdb_exec.Session, mine: &str, other: &str): str {
+    let x = one(a, "begin")
+    let y = one(a, mine.toStr())
+    let z = one(b, other.toStr())
+    return y + " / " + z + " / " + one(a, "commit")
+}
+
+fn races(a: mut &lexdb_exec.Session, b: mut &lexdb_exec.Session) {
+    for x in ["create table p (id int primary key)", "insert into p values (1), (2), (3), (4), (5), (6)",
+              "create table c (id int primary key, pid int references p (id), u int unique, v int)",
+              "insert into c values (1, 1, 1, 1), (2, 1, 2, 2), (3, 1, 3, 3)", "create table n (id int primary key, v int)",
+              "insert into n values (1, 1)", "create table k (id int primary key, pid int)",
+              "create table rd (id int primary key, v int)", "insert into rd select g, 0 from generate_series(1, 6000) g", "delete from rd where id = 3250"] {
+        let r = one(a, x.toStr())
+    }
+    let orphans = "select count(*) from c where pid not in (select id from p)"
+    println("set not null: " + race(a, b, "alter table n alter v set not null", "insert into n values (2, null)") + ", NOT NULL kept " +
+            (one(b, "insert into n values (3, null)") != "INSERT 0 1").toStr())
+    println("fk update: " + race(a, b, "update c set pid = 2 where id = 1", "delete from p where id = 2") + ", orphans " + one(b, orphans.clone()))
+    println("fk insert: " + race(a, b, "insert into c values (10, 3, 10, 0)", "delete from p where id = 3") + ", orphans " + one(b, orphans.clone()))
+    println("fk parent delete: " + race(a, b, "delete from p where id = 4", "insert into c values (11, 4, 11, 0)") + ", orphans " + one(b, orphans.clone()))
+    println("same key: " + race(a, b, "insert into c values (20, 1, 20, 0)", "insert into c values (20, 1, 21, 0)") + ", rows " +
+            one(b, "select count(*) from c where id = 20"))
+    println("same unique: " + race(a, b, "insert into c values (30, 1, 30, 0)", "insert into c values (31, 1, 30, 0)") + ", rows " +
+            one(b, "select count(*) from c where u = 30"))
+    println("unique update: " + race(a, b, "update c set u = 40 where id = 2", "insert into c values (41, 1, 40, 0)") + ", rows " +
+            one(b, "select count(*) from c where u = 40"))
+    println("add check: " + race(a, b, "alter table c add constraint vpos check (v >= 0)", "insert into c values (50, 1, 50, -1)") + ", bad rows " +
+            one(b, "select count(*) from c where v < 0") + " and the check kept " + (one(b, "insert into c values (51, 1, 51, -1)") != "INSERT 0 1").toStr())
+    println("add fk: " + race(a, b, "alter table k add constraint kfk foreign key (pid) references p (id)", "insert into k values (1, 999)") +
+            ", the key kept " + (one(b, "insert into k values (2, 998)") != "INSERT 0 1").toStr())
+    // (READ COMMITTED's point: a row of another key, a read of the table, do not fail it)
+    let nr1 = one(a, "begin")
+    let nr2 = one(a, "select count(*) from c")
+    let nr3 = one(a, "update c set v = v + 1 where id = 1")
+    let nr4 = one(b, "insert into c values (60, 1, 60, 6)")
+    println("no race: " + nr3 + " / " + one(a, "commit") + " / " + nr4 + " / COMMIT")
+    // range deletes: an update of a row in the range, open when the range delete commits, fails it; so does an insert
+    // into the range committed before it
+    let e1 = one(a, "begin")
+    let e2 = one(a, "delete from rd where id between 1000 and 1500")
+    let e3 = one(b, "begin")
+    let e4 = one(b, "update rd set v = 4 where id = 1200")
+    let e5 = one(a, "commit")
+    let e6 = one(b, "commit")
+    println("range delete vs an update: " + e2 + " / " + e4 + " / " + e5 + " / " + e6 + ", left " + one(b, "select count(*) from rd where id between 1000 and 1500"))
+    let f1 = one(a, "begin isolation level serializable")
+    let f2 = one(a, "delete from rd where id between 2000 and 2500")
+    let f3 = one(b, "begin")
+    let f4 = one(b, "update rd set v = 4 where id = 2200")
+    let f5 = one(a, "commit")
+    let f6 = one(b, "commit")
+    println("serializable range delete vs an update: " + f2 + " / " + f4 + " / " + f5 + " / " + f6 + ", left " +
+            one(b, "select count(*) from rd where id between 2000 and 2500"))
+    println("range delete vs an insert: " + race(a, b, "delete from rd where id between 3000 and 3500", "insert into rd values (3250, 1)") +
+            ", left " + one(b, "select count(*) from rd where id between 3000 and 3500"))
+    let rd0 = lexdb_exec.rangeDeletes()
+    println("range delete alone: " + race(a, b, "delete from rd where id between 4000 and 4500", "select 1") + ", left " +
+            one(b, "select count(*) from rd where id between 4000 and 4500") + ", the range path " + (lexdb_exec.rangeDeletes() > rd0).toStr())
+}
+
 fn body(st: lexdb_store.Store): int {
     lexdb_exec.bootstrap(&st).unwrap()
     var a = lexdb_exec.newSession(st.share())
@@ -86,20 +172,32 @@ fn body(st: lexdb_store.Store): int {
     let cm1 = one(mut &a, "commit")
     println("begin rc: " + iso1 + ", sees " + s1 + " then " + s2 + ", after commit: " + one(mut &a, "show transaction_isolation"))
 
+    // ... and a plain BEGIN, the default
+    let pb = one(mut &a, "begin")
+    let pi = one(mut &a, "show transaction_isolation")
+    let ps1 = one(mut &a, "select count(*), sum(v) from t")
+    let pw = one(mut &b, "insert into t values (5, 50)")
+    let ps2 = one(mut &a, "select count(*), sum(v) from t")
+    let pc = one(mut &a, "commit")
+    let pd = one(mut &b, "delete from t where id = 5")
+    println("plain begin: " + pi + ", sees " + ps1 + " then " + ps2)
+
     // SET TRANSACTION ISOLATION LEVEL inside a block, rejected after a query, restored on ROLLBACK
     let b2 = one(mut &a, "begin")
-    let st1 = one(mut &a, "set transaction isolation level read committed")
+    let st1 = one(mut &a, "set transaction isolation level serializable")
     let iso2 = one(mut &a, "show transaction_isolation")
     let q2 = one(mut &a, "select count(*) from t")
-    let late = one(mut &a, "set transaction isolation level serializable")
+    let late = one(mut &a, "set transaction isolation level read committed")
     let rb2 = one(mut &a, "rollback")
     println("set tx: " + st1 + " / " + iso2 + ", late set: " + late + ", after rollback: " + one(mut &a, "show transaction_isolation"))
 
     // SET default_transaction_isolation and SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL
-    let sd1 = one(mut &a, "set default_transaction_isolation = 'read committed'")
+    let sd1 = one(mut &a, "set default_transaction_isolation = 'serializable'")
     let d1 = one(mut &a, "show default_transaction_isolation")
     let d2 = one(mut &a, "show transaction_isolation")
-    let sd2 = one(mut &a, "set session characteristics as transaction isolation level serializable")
+    let sd2 = one(mut &a, "set session characteristics as transaction isolation level read committed")
+    let sd3 = one(mut &a, "set default_transaction_isolation = 'serializable'")
+    let sd4 = one(mut &a, "reset default_transaction_isolation")
     println("set default: " + d1 + " / " + d2 + ", reset: " + one(mut &a, "show default_transaction_isolation"))
 
     // Disjoint updates after full-table range read: commits in READ COMMITTED, 40001 in SERIALIZABLE
@@ -111,14 +209,16 @@ fn body(st: lexdb_store.Store): int {
     let xu2 = one(mut &b, "update t set v = v + 1 where id = 3")
     println("rc disjoint: " + one(mut &a, "commit") + " / " + one(mut &b, "commit"))
 
-    let y1 = one(mut &a, "begin")
-    let y2 = one(mut &b, "begin")
+    let y1 = one(mut &a, "begin isolation level serializable")
+    let y2 = one(mut &b, "begin isolation level serializable")
     let yr1 = one(mut &a, "select sum(v) from t")
     let yr2 = one(mut &b, "select sum(v) from t")
     let yu1 = one(mut &a, "update t set v = v + 1 where id = 2")
     let yu2 = one(mut &b, "update t set v = v + 1 where id = 3")
     println("ser disjoint: " + one(mut &a, "commit") + " / " + one(mut &b, "commit"))
     let rb3 = one(mut &b, "rollback")
+
+    races(mut &a, mut &b)
 
     // Concurrent updates to the same row in READ COMMITTED: wait on row lock + re-evaluate fresh row
     task.scope(fn(sc: mut &task.Scope) {

@@ -23,7 +23,7 @@ SET option value
 | `XACT_ABORT { ON \| OFF }` | See [SET XACT_ABORT](set-xact-abort.md). |
 | `IMPLICIT_TRANSACTIONS { ON \| OFF }` | See [SET IMPLICIT_TRANSACTIONS](set-implicit-transactions.md). |
 | `IDENTITY_INSERT table { ON \| OFF }` | See [SET IDENTITY_INSERT](set-identity-insert.md). |
-| `TRANSACTION ISOLATION LEVEL ...` | Taken; see [SET TRANSACTION ISOLATION LEVEL](set-transaction-isolation-level.md). |
+| `TRANSACTION ISOLATION LEVEL ...` | The session's isolation level; see [SET TRANSACTION ISOLATION LEVEL](set-transaction-isolation-level.md). |
 | `QUOTED_IDENTIFIER { ON \| OFF }` | `OFF`: double quotes enclose strings, not names. It applies from the next batch. |
 | `FMTONLY { ON \| OFF }` | `ON`: a `SELECT` returns its columns and no rows, and nothing else runs. |
 | `LEXDB_DIALECT { POSTGRES \| TSQL }` | lexdb's own: see [SET LEXDB_DIALECT](set-lexdb-dialect.md). |

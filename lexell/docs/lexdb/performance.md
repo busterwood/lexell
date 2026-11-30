@@ -329,8 +329,8 @@ On the five 1M-row aggregates in `vspg.sh` (median of 3 rounds), LexDB runs in *
 `bench/sysbench/run.sh`: sysbench 1.0.20, 4 tables × 250,000 rows (`sbtest1..4` with secondary index `k_i`),
 prepared statements (`--db-ps-mode=auto`), Unix sockets, 10 s per run at a fixed clock (`cpu-boost off`),
 servers on CPUs 0–3 and client on CPUs 4–7 and 12–15. Both servers run durable (`fsync` and `synchronous_commit` on).
-LexDB defaults to `SERIALIZABLE` isolation and also supports opt-in `READ COMMITTED`; PostgreSQL runs at its default `READ COMMITTED`.
-Both isolation levels are shown for `oltp_read_write`.
+LexDB's two isolation levels are shown for `oltp_read_write`: `READ COMMITTED`, its default (as PostgreSQL's), and
+`SERIALIZABLE`. PostgreSQL runs at its default `READ COMMITTED`.
 
 LexDB (1 process) vs PostgreSQL 18 (4 cores):
 

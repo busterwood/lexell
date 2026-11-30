@@ -129,8 +129,9 @@ A query in parentheses, `( select )`, may stand where a `select` does, and takes
 - Text sorts and compares by its bytes, as in PostgreSQL's `C` collation.
 - A locking clause is not allowed with `GROUP BY`, `HAVING`, `DISTINCT`, aggregates, window functions or set
   operations, nor on the nullable side of an outer join (0A000), as in PostgreSQL. Inside a read-only transaction it is 25006.
-- Every read-write transaction is serializable. A transaction whose reads another commit has changed fails at its
-  commit with 40001; `FOR UPDATE` makes the second writer wait instead.
+- In a serializable transaction, one whose reads another commit has changed fails at its commit with 40001; `FOR
+  UPDATE` makes the second writer wait instead. At read committed, the default, a query reads what is committed when
+  it starts.
 
 ## Differences from PostgreSQL
 

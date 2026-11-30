@@ -34,7 +34,11 @@ machine, through WSL2's virtual disk.
   read-write snapshot isolation, which allows write skew. Read-only
   transactions are snapshots (4.5): every statement sees the database as of
   the start, for a page built from several queries on one connection. Both
-  are built (section 9).
+  are built (section 9). (2026-11-30: READ COMMITTED is built too and is
+  the default in every door, as PostgreSQL's, SQL Server's and Oracle's;
+  constraint checks keep their reads to the commit's check: design note in
+  docs/lexdb/transactions.md, tests exec_readcommitted, tds_isolation,
+  tns_isolation.)
 - **A cost-based optimizer, the rules kept behind a setting.** The planner's
   rules (4.8) gave predictable plans, and the user decided (2026-11-09) to
   leave costs for now. Later that month the optimizer was built on branch
@@ -1481,7 +1485,7 @@ Caught, each put back:
   [CASCADE | RESTRICT]`**. DROP refuses (2BP01) while the schema holds a
   table; CASCADE drops them and their indexes. public cannot be dropped.
 - **`SHOW name`**, **`SHOW ALL`**: lexdb's settings, and
-  `transaction_isolation` (serializable).
+  `transaction_isolation` (read committed since 2026-11-30; serializable before).
 
 Not done: `ALTER ... SET SCHEMA`, privileges, `$user` in the path (a
 schema named `$user` is looked for and usually not there, which is what

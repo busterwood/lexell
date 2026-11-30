@@ -57,7 +57,7 @@ def main():
 
     print(f"# sysbench OLTP ({args.tables} tables × {args.table_size:,} rows, {args.seconds}s per run)\n")
     print("Throughput in transactions/sec (higher favours lexdb); p95 latency in ms and server CPU in µs/tx (lower favours lexdb).")
-    print("Note: every lexdb transaction block runs at `SERIALIZABLE` isolation; PostgreSQL runs at its default `READ COMMITTED`.\n")
+    print("Note: both run at their default `READ COMMITTED` unless the run set lexdb's `default_transaction_isolation` (PGOPTIONS).\n")
 
     print("## LexDB (1 process) vs PostgreSQL (4 cores)\n")
     print("| workload | threads | lexdb TPS | PG TPS | TPS ratio | lexdb p95 (ms) | PG p95 (ms) | lexdb CPU µs/tx | PG CPU µs/tx | CPU ratio | lexdb err | PG err |")

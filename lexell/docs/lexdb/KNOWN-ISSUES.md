@@ -127,10 +127,9 @@ differences of its statement.
     excepted). Not undone when the block that set it rolls back (PostgreSQL undoes it: after `BEGIN; SET SESSION
     CHARACTERISTICS AS TRANSACTION READ ONLY; ROLLBACK;` it is `off` there, `on` in lexdb). `SET TRANSACTION` outside a
     block gives no WARNING (PostgreSQL: `can only be used in transaction blocks`).
-  - The default isolation level is `serializable` (PostgreSQL: `read committed`); `READ COMMITTED` is opt-in
-    (`BEGIN ISOLATION LEVEL`, `SET TRANSACTION`, `SET default_transaction_isolation`). `READ UNCOMMITTED` shows as
-    `read committed` and `REPEATABLE READ` as `serializable` in `SHOW transaction_isolation` (PostgreSQL: their own
-    names).
+  - `READ UNCOMMITTED` shows as `read committed` and `REPEATABLE READ` as `serializable` in `SHOW
+    transaction_isolation` (PostgreSQL: their own names). At read committed a constraint's check that another
+    transaction's commit breaks fails the `COMMIT` with 40001 (PostgreSQL makes that transaction wait).
   - No WARNINGs for `BEGIN` inside a block, `COMMIT` or `ROLLBACK` outside one, or `SET CONSTRAINTS` outside one;
     outside a block `SET CONSTRAINTS nosuch DEFERRED` succeeds.
   - `COMMIT AND CHAIN`, `ROLLBACK AND CHAIN` and `PREPARE TRANSACTION` are syntax errors.
@@ -408,8 +407,8 @@ differences of its statement.
     `@a` (SQL Server: 2).
   - `ROLLBACK TRAN` with a name that is neither the outermost transaction's nor a savepoint's rolls back everything
     (SQL Server: 6401, the transaction stays open).
-  - `SET TRANSACTION ISOLATION LEVEL` takes any word (`CHAOS`) and keeps nothing:
-    `sys.dm_exec_sessions.transaction_isolation_level` stays 2.
+  - `SNAPSHOT` runs serializable (a write skew fails with 1205) and does not check `ALLOW_SNAPSHOT_ISOLATION`
+    (3952); a level set after the open transaction ran a statement waits for the next transaction.
   - `BEGIN TRANSACTION ... WITH MARK` is 102 and `BEGIN DISTRIBUTED TRANSACTION` 156; cursors (`DECLARE @c CURSOR`,
     `DECLARE c CURSOR FOR`) are 50000 and 102.
   - With `XACT_ABORT ON`, a failed `UPDATE` inside `BEGIN TRY` sends `(0 rows affected)` before the `CATCH` output.
@@ -653,6 +652,7 @@ differences of its statement.
     `DBA_ROLES` are empty; `SESSION_PRIVS`, `SESSION_ROLES` and `USER_ROLE_PRIVS` are recorded samples;
     `USER_TAB_PRIVS_MADE`, `USER_TAB_PRIVS_RECD` and `ROLE_TAB_PRIVS` do not exist; `GRANT bogus_priv TO user` succeeds.
   - `SET TRANSACTION READ ONLY` does not stop changes; `ROLLBACK TO` an unknown savepoint is ORA-20000.
+  - `SERIALIZABLE` is serializable: a write skew fails with ORA-08177 (Oracle's snapshot isolation lets both commit).
   - `NLS_NUMERIC_CHARACTERS` and `NLS_LANGUAGE` do not change `TO_CHAR` of numbers or messages;
     `SYS_CONTEXT('USERENV', 'NLS_CURRENCY')` is `$` until a territory is set.
   - PL/SQL: records, subtypes, exceptions and collections in a package are not supported (scalar variables and

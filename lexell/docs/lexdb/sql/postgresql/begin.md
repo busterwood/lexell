@@ -29,9 +29,9 @@ transaction_mode:
   `SELECT ... FOR UPDATE` give 25006.
 
 `ISOLATION LEVEL`
-: `READ COMMITTED` and `READ UNCOMMITTED` give a block that takes a new snapshot for each statement (PostgreSQL's
-  read committed); `SERIALIZABLE` and `REPEATABLE READ` give the serializable block described below. Without the
-  clause the block is serializable, unless the session's `default_transaction_isolation` says otherwise.
+: `READ COMMITTED` (the default) and `READ UNCOMMITTED` give a block that takes a new snapshot for each statement
+  (PostgreSQL's read committed); `SERIALIZABLE` and `REPEATABLE READ` give the serializable block described below.
+  Without the clause the block runs at the session's `default_transaction_isolation`, `read committed` unless set.
 
 `DEFERRABLE`
 : Accepted and ignored.
@@ -39,6 +39,11 @@ transaction_mode:
 ## Remarks
 
 - Outside a block, each statement is a transaction of its own (autocommit).
+- **Read committed, the default.** Each statement reads what is committed when it starts. The rows `UPDATE`, `DELETE`
+  and `SELECT ... FOR UPDATE` change or lock are locked: a second writer of one waits, then reads it again. A check a
+  statement made against other rows (a foreign key's parent, a unique value, what `ALTER TABLE` checks) that another
+  transaction's commit then breaks fails the `COMMIT` with 40001; PostgreSQL makes that transaction wait instead. See
+  [Transactions](../../transactions.md).
 - **Serializable, checked at commit.** A read-write block reads the latest committed data and notes what it read. At
   `COMMIT`, if another transaction has committed a change to something it read since, the commit fails with 40001
   (`could not serialize access due to concurrent update`) and nothing of the block is kept. The application runs the block again. Row locks
@@ -59,12 +64,11 @@ transaction_mode:
 
 ## Differences from PostgreSQL
 
-- **The default level is `serializable`** (PostgreSQL: `read committed`), and `read committed` is opt-in: `BEGIN
-  ISOLATION LEVEL READ COMMITTED`, `SET TRANSACTION ISOLATION LEVEL`, `SET default_transaction_isolation` and the
-  connection's startup options take it. `READ UNCOMMITTED` is read committed, as in PostgreSQL, but `SHOW
-  transaction_isolation` says `read committed` for it (PostgreSQL: `read uncommitted`), and `REPEATABLE READ` runs
-  serializable and says `serializable` (PostgreSQL: `repeatable read`). An application written for read committed
-  meets 40001 failures unless it asks for the level (lexdb-gaps.md 2.2).
+- `READ UNCOMMITTED` is read committed, as in PostgreSQL, but `SHOW transaction_isolation` says `read committed` for
+  it (PostgreSQL: `read uncommitted`), and `REPEATABLE READ` runs serializable and says `serializable` (PostgreSQL:
+  `repeatable read`, snapshot isolation).
+- At read committed a `COMMIT` can fail with 40001, where a constraint's check meets another transaction's commit
+  (above); PostgreSQL's read committed does not fail a commit.
 - `BEGIN` ignores words it does not know: `BEGIN nonsense` starts a block where PostgreSQL gives 42601.
 - `BEGIN` inside a block, and `COMMIT` or `ROLLBACK` outside one, give no `WARNING` (PostgreSQL warns `there is
   already a transaction in progress` and `there is no transaction in progress`).
@@ -159,42 +163,43 @@ ROLLBACK
 
 ### D. Isolation levels
 
-The default is serializable. `READ COMMITTED` and `READ UNCOMMITTED` give a block that reads what is committed when each
-statement starts; `REPEATABLE READ` is serializable.
+The default is read committed: a block reads what is committed when each statement starts. `SERIALIZABLE` and
+`REPEATABLE READ` give a serializable block.
 
 <!-- example: postgresql -->
 ```sql
 SHOW transaction_isolation;
-BEGIN ISOLATION LEVEL READ COMMITTED;
+BEGIN ISOLATION LEVEL SERIALIZABLE;
 SHOW transaction_isolation;
 COMMIT;
 BEGIN ISOLATION LEVEL REPEATABLE READ;
 SHOW transaction_isolation;
 COMMIT;
 BEGIN;
-SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;
 SHOW transaction_isolation;
 COMMIT;
 BEGIN;
 SELECT 1;
-SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;
 ROLLBACK;
-SET default_transaction_isolation = 'read committed';
+SET default_transaction_isolation = 'serializable';
 BEGIN;
 SHOW transaction_isolation;
 COMMIT;
+RESET default_transaction_isolation;
 ```
 
 ```text
  transaction_isolation
 -----------------------
- serializable
+ read committed
 (1 row)
 
 BEGIN
  transaction_isolation
 -----------------------
- read committed
+ serializable
 (1 row)
 
 COMMIT
@@ -209,7 +214,7 @@ BEGIN
 SET
  transaction_isolation
 -----------------------
- read committed
+ serializable
 (1 row)
 
 COMMIT
@@ -225,10 +230,11 @@ SET
 BEGIN
  transaction_isolation
 -----------------------
- read committed
+ serializable
 (1 row)
 
 COMMIT
+RESET
 ```
 
 ### E. READ ONLY, in BEGIN and in SET TRANSACTION

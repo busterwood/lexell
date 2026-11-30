@@ -69,7 +69,7 @@ Oracle. Each page names what lexdb lacks or does differently.
 | Statement | What it does |
 |---|---|
 | [COMMIT](commit.md), [ROLLBACK](rollback.md), [SAVEPOINT](savepoint.md) | Transactions and savepoints. |
-| [SET TRANSACTION](set-transaction.md) | Accepted; every read-write transaction is serializable. |
+| [SET TRANSACTION](set-transaction.md) | `ISOLATION LEVEL READ COMMITTED` (default) or `SERIALIZABLE` for the transaction; `READ ONLY` is accepted and not enforced. |
 | [ALTER SESSION](alter-session.md) | `SET CONTAINER`, `CURRENT_SCHEMA`, `TIME_ZONE`, the `NLS_*` parameters; many others accepted and ignored. |
 | [CREATE PLUGGABLE DATABASE](create-pluggable-database.md), [ALTER PLUGGABLE DATABASE](alter-pluggable-database.md), [DROP PLUGGABLE DATABASE](drop-pluggable-database.md) | Databases; `FROM ... SNAPSHOT COPY` forks one. |
 
