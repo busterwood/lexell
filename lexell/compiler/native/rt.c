@@ -292,7 +292,13 @@ _Static_assert(__builtin_offsetof(rt_hp, cur) == 8, "x64gen RT_HP_CUR");
 _Static_assert(__builtin_offsetof(rt_hp, cur_live) == 16, "x64gen RT_HP_LIVE");
 _Static_assert(__builtin_offsetof(rt_hp, cur_free) == 24, "x64gen RT_HP_FREE");
 _Static_assert(NCLASS == 40 && CHUNK == ((size_t)1 << 21), "x64gen RT_NCLASS, RT_CHUNK_BITS");
-static rt_chunk* hp_freelist;             /* whole chunks returned, for reuse */
+/* Whole chunks returned (MADV_DONTNEED), for reuse. Their list is kept here, not in the chunks:
+   one word written into a returned chunk faults it in again, and where the kernel's huge pages
+   are "always" that is the whole 2 MiB (each retired chunk stayed resident). Past HP_FREE, a
+   retired chunk is unmapped. */
+#define HP_FREE 4096
+static rt_chunk* hp_free[HP_FREE];
+static int hp_nfree;
 /* A par worker's context, at the top of its stack slot (design/parallel.md 2.1). rt_wme() is the
    calling thread's, or 0 on the main thread: a stack-range test, no TLS. */
 typedef struct { rt_dfn f; void* p; } rt_dact;
@@ -409,9 +415,8 @@ __attribute__((noinline)) static bool heap_chunk(rt_hp* h) {
     rt_chunk* qch = heap_take_queued(h);
     if (qch) {
         p = (char*)qch;
-    } else if (h == &rt_mheap && hp_freelist) {
-        p = (char*)hp_freelist;
-        hp_freelist = hp_freelist->qnext;
+    } else if (h == &rt_mheap && hp_nfree) {
+        p = (char*)hp_free[--hp_nfree];
     } else
         p = sys_mmap_thp(CHUNK);
     if (!p) return false;
@@ -731,9 +736,11 @@ int64_t lxllib_heaptrim(void) {
     if (ch->live != 0 || ch == rt_mheap.cur) { ch->queued = 0; return 1; }
     for (int c = 0; c < NCLASS; c++)
         if (ch->free_list[c]) class_unlink(&rt_mheap, ch, c);
-    SYS(S_MADVISE, (char*)ch, CHUNK, 4);            /* MADV_DONTNEED */
-    ch->qnext = hp_freelist;
-    hp_freelist = ch;
+    if (hp_nfree < HP_FREE) {
+        SYS(S_MADVISE, (char*)ch, CHUNK, 4);        /* MADV_DONTNEED: nothing written to it after */
+        hp_free[hp_nfree++] = ch;
+    } else
+        SYS(S_MUNMAP, (char*)ch, CHUNK, 0);
     return 1;
 }
 
