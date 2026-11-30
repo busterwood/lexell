@@ -1,6 +1,7 @@
 # Native code generation in parallel (par.map)
 
-Status: S0 done, S1 in progress (2026-11-30): units with their own assembler (S1a) and symbols (S1b).
+Status: paused after S1b (2026-11-30). Units have their own assembler (S1a) and symbols (S1b); the obstacles found
+then (section 6) make the rest a large refactor for at most ~0.9 s, so it waits for a decision.
 
 ## 0. Why, and how much
 
@@ -109,3 +110,32 @@ Everything a worker runs must be a kernel (design/parallel.md 2.5): no I/O, no `
   fine; per function it would bring fvec's quadratic cost back.
 - Results come back to the main thread without copying (par's heaps, design/parallel.md 2.2), so code buffers
   cost nothing to return.
+
+## 6. Found after S1b: what generating a function shares besides symbols
+
+Measured on lexdb's -O build: 562,140 locals, 5,600,618 nodes, 12,069 functions, 7,529 of them generated.
+
+- **Worker memory.** The per-local arrays (22 of them, about 400 accesses in x64gen.lxl) and the per-node arrays
+  (`posOf`, `posSeen`, `siteIdx`, `siteStamp`) are as long as the program's: about 370 MB per generator. A copy per
+  worker (16) is out. Workers need arrays indexed relative to their functions, which first needs each function's
+  locals and nodes made contiguous (a renumbering pass before x64gen), and the ones of the functions the generator
+  inlines (`inlineTarget`) covered too.
+- **The generator writes the IR while it generates a function.**
+  - `remat` (called by `genFunc`) rewrites the function's own body for good: declarations dropped, uses
+    replaced by the place.
+  - `applyAlias`/`unalias` rewrite an inlined callee's body for the time it is generated in place, then put it
+    back. Two workers inlining one callee would race.
+  - The inlined callee's body is read as it is at that moment, so it depends on whether the callee was itself
+    generated (and `remat`-ed) before. That is a dependence on generation order, like the string rule fixed in S1b.
+- **`inl`**, the inlining memo, is filled lazily; it depends only on the IR before generation, so a pass up front
+  can fill it.
+
+So parallel workers need, besides the renumbering: `remat` as an overlay, or run on all functions before
+generation; `applyAlias` as an overlay that the generator's node reads consult; and an `inl` pass up front. That
+is a refactor of the generator's core, for at most ~0.9 s of lexdb's 5.1 s -O build (`genAll` is 19.5%).
+
+The rest of the profile is flat (no function over 3.5% self). Small known items, about 1-2% each:
+- `simplify`'s `rename` walks the whole rest of a block for each merged declaration (quadratic in block length).
+  It could stop when all of t's names are renamed (`uses[t] - 1`).
+- `Ir.funcHasVec`/`nodeHasVec` walk a body again at each query, from `genFunc`, `inlinable` and the register
+  scan. A memo per function would do.
