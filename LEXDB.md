@@ -256,6 +256,33 @@ and the source may be in use while it is made. Each door has its own statement f
 
 See [Databases, forks and test databases](lexell/docs/lexdb/databases.md).
 
+### 7. Compressed tables in every dialect, for history and log data
+
+A compressed table keeps two to three pages' worth of rows in each 4 KiB page: its leaves are encoded a column at a
+time, as every LexDB table is, then packed with zstd and a dictionary LexDB trains on the table's own rows. TPC-H's
+`lineitem` takes **6.0× less disk than in PostgreSQL 18.6** and half as much as an uncompressed LexDB table, and it
+stays a normal table: every query, index, constraint, transaction, replica and fork works unchanged, scans from memory
+are faster (its leaves hold more rows), and a lookup by key still reads one page. Each door turns it on in its own
+words:
+
+```sql
+CREATE TABLE events_2025 (id bigint PRIMARY KEY, kind text, note text) USING compressed;          -- PostgreSQL
+CREATE TABLE dbo.audit (id int PRIMARY KEY, msg nvarchar(200)) WITH (DATA_COMPRESSION = PAGE);    -- SQL Server
+CREATE TABLE audit_trail (id NUMBER PRIMARY KEY, msg VARCHAR2(200)) ROW STORE COMPRESS ADVANCED;  -- Oracle
+```
+
+`ALTER TABLE ... SET ACCESS METHOD`, `REBUILD` and `MOVE` compress a table that already has rows. What it costs: a
+scan of a table not yet in memory unpacks its pages, and a checkpoint that writes changed leaves compresses them
+again, so both take longer than for a plain table.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexdb-compression-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexdb-compression-light.svg">
+  <img alt="TPC-H lineitem on disk: PostgreSQL 18.6 1,057 MB, LexDB 346 MB, LexDB compressed 207 MB, with the table's dictionary 175 MB" src="lexell/docs/charts/lexdb-compression-light.svg">
+</picture>
+
+See [Compressed tables](lexell/docs/lexdb/compression.md).
+
 ---
 
 ## Performance out of the box
@@ -400,6 +427,7 @@ psql -h 127.0.0.1 -p 5433 -U postgres lexdb
 | [LexDB performance report](lexell/docs/lexdb/performance.md) | Full query-by-query TPC-H, ClickBench, 35 analytic, OLTP (`pgbench`/`sysbench`), materialized view, and bulk load numbers against PostgreSQL 18. |
 | [Materialized views](lexell/docs/lexdb/materialized-views.md) | Incremental `FAST` updates, transparent query rewrite, real-time delta merging, sketches, and cascading DAGs. |
 | [Data skipping indexes](lexell/docs/lexdb/skipping-indexes.md) | When to use `minmax`/`brin`, `set`, `bloom_filter`, `ngrambf`, and `tokenbf` — with plain-English examples. |
+| [Compressed tables](lexell/docs/lexdb/compression.md) | `USING compressed`, `DATA_COMPRESSION = PAGE` and `ROW STORE COMPRESS`: what they save, what they cost, and the table's dictionary. |
 | [Read replicas](lexell/docs/lexdb/replicas.md) | Scaling reads across cores, per-door read-only routing, and `WAIT FOR LSN`. |
 | [Assertions](lexell/docs/lexdb/assertions.md) | SQL-standard `CREATE ASSERTION` enforced across PostgreSQL, SQL Server, and Oracle doors. |
 | [SELECT ... WAIT](lexell/docs/lexdb/sql/postgresql/select-wait.md) & [MATCH_RECOGNIZE](lexell/docs/lexdb/sql/postgresql/match-recognize.md) | Transactional event streams (`WAIT n SECONDS`) and SQL:2016 row pattern recognition. |

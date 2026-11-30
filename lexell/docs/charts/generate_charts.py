@@ -456,6 +456,39 @@ def make_lexdb_mv_skip_chart(theme_name: str) -> str:
     return svg_wrap(w, h, "\n".join(parts), t)
 
 
+def make_lexdb_compression_chart(theme_name: str) -> str:
+    """Disk size of TPC-H SF1 lineitem (6,001,215 rows, one COPY), measured 2026-11-30 (design/lexdb.md 9.152, 9.153).
+    PostgreSQL 18.6: pg_relation_size of the heap (922,419,200) and lineitem_pkey (134,897,664); LexDB: its data file
+    after the load's checkpoint (the table is its primary key's tree). Sizes do not depend on the clock."""
+    t = THEMES[theme_name]
+    w, h = 840, 262
+    parts = [
+        text_el(22, 30, "Compressed Tables: TPC-H lineitem on Disk (6M Rows)", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Smaller is better · Table plus primary key, after the same COPY · Every query and update works unchanged", size=11.5, fill=t["sub"]),
+    ]
+    px, py, pw, ph = 22, 64, 796, 182
+    parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+    rows = [
+        ("PostgreSQL 18.6", "heap + primary key", 1057, t["peer1"], ""),
+        ("LexDB", "column leaves", 346, t["lex"], "3.1× smaller"),
+        ("LexDB compressed", "USING compressed (zstd)", 207, t["lex_cold"], "5.1× smaller"),
+        ("LexDB compressed", "+ the table's dictionary", 175, t["lex_cold"], "6.0× smaller"),
+    ]
+    bar_x = px + 210
+    bar_w = pw - 330
+    ry = py + 22
+    for label, sub, mb, col, badge in rows:
+        parts.append(text_el(bar_x - 12, ry + 12, label, size=12, fill=t["label"], weight="600", anchor="end"))
+        parts.append(text_el(bar_x - 12, ry + 26, sub, size=10, fill=t["val_muted"], anchor="end"))
+        bw = max(4.0, mb / 1057.0 * bar_w)
+        parts.append(f'  <rect x="{bar_x:.1f}" y="{ry + 4:.1f}" width="{bw:.1f}" height="18" rx="3" fill="{col}"/>')
+        parts.append(text_el(bar_x + bw + 8, ry + 17, f"{mb:,} MB", size=11.5, fill=t["val"], weight="700"))
+        if badge:
+            parts.append(text_el(bar_x + bw + 82, ry + 17, badge, size=11, fill=t["badge_fg"], weight="600"))
+        ry += 40
+    return svg_wrap(w, h, "\n".join(parts), t)
+
+
 def make_lexdb_match_recognize_chart(theme_name: str) -> str:
     t = THEMES[theme_name]
     w, h = 840, 316
@@ -1004,6 +1037,7 @@ GENERATORS = {
     "lexdb-graph": make_lexdb_graph_chart,
     "lexdb-mv-skip": make_lexdb_mv_skip_chart,
     "lexdb-match-recognize": make_lexdb_match_recognize_chart,
+    "lexdb-compression": make_lexdb_compression_chart,
 }
 
 
