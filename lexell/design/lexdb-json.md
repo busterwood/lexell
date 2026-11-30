@@ -1,6 +1,6 @@
 # lexdb's JSON operators: speed (JSONBench)
 
-Status: stages 1, 2b and 4 (single core) built (2026-11-30); stages 2 and 3 planned.
+Status: stages 1, 2b and 4 (single core) built (2026-11-30); the plan to equal or beat PostgreSQL is section 4.
 
 ## 1. Where it started
 
@@ -77,7 +77,7 @@ JSONBench 1M (`bench/jsonbench`, design/lexdb-benchmarks.md) on main `6f78d5eb`:
 
 ## 3. Next
 
-- **Stage 2: parallel and batch.**
+- **Stage 2: parallel and batch** (now steps 5a and 5g of section 4).
   - **The problem:** these queries run on one core. The parallel aggregation (`canParAgg`) takes typed batch nodes (`BNode`) only, and a JSON operator is a generic call (`BNode.Gen`, which reads the session's zone: not a `par.map` kernel).
   - **The fix:** a node `BNode.Json(col, keys, asText, jsonb)` evaluated with the pure scanner, in `bEval` and `bEvalPure`, and allowed by `canParBNode`.
   - **Gain:** Q1 (a GROUP BY of a path) and Q2's conditions go parallel, about 4x. Q3-Q5's `to_timestamp(...)` and `timestamp 'epoch' + interval * x` need their own nodes, or `TsPart` over a computed column.
@@ -94,3 +94,109 @@ JSONBench 1M (`bench/jsonbench`, design/lexdb-benchmarks.md) on main `6f78d5eb`:
   - **Either:** keep the text and add a per-object index of member offsets, written with the value (a header the text output skips),
   - **or:** a binary format with a text writer.
   - Either changes the stored format: a store rewrite like `ciUpgrade`.
+
+## 4. Plan: equal or beat PostgreSQL (2026-11-30)
+
+**Where it stands.** Main is `0b6b9a87`, measured with CPU boost on, so a little quicker than the boost-off record in section 2c:
+
+| | Q1 | Q2 | Q3 | Q4 | Q5 | total |
+|---|---:|---:|---:|---:|---:|---:|
+| lexdb (ms) | 480 | 1,190 | 1,370 | 187 | 335 | 3,560 |
+| PG 1 core (ms) | 353 | 741 | 656 | 108 | 125 | ~2,000 |
+
+PostgreSQL's plans:
+- **Q1:** a sequential scan (272 ms), with 4 processes 106 ms.
+- **Q2 to Q5:** `idx_bluesky`'s range, one index search each. Q3's `IN` is in the index condition, and Q4 and Q5 group in the index's order (`did` is its fourth column).
+
+**Where lexdb's time goes** (perf, inclusive; and timings on a copy of the store):
+- **Q1, 1M documents:**
+  - the scan, documents decoded: 127 ms (`count(*) where data is not null`);
+  - the per-row generic call: about 137 ms. `data->>'did' is not null`, a walk of three bytes, takes 264 ms. In the call, `bxEval` copies the whole document (`dup`, `memcpy`), then allocates the result value and frees it.
+  - the walk to `commit -> collection`: about 170 ms more. `commit`'s whole value is skipped forward to find its end, and the last key is then looked for from there backward.
+- **Q2:** fetching the rows the range gives, by key (`fillSorted`, `getManyIn`, `fingerTo`, `snapNode`): 34%, about 420 ns a key. The aggregate and its JSON walks: 61%.
+- **Q3:** the same fetch, but of all 954,611 rows of the `commit`/`create` range. `collection IN (...)` is checked on each fetched document, and 588,328 rows are kept.
+- **Q4, Q5:** the fetch about 32%. The rest is per-row generic evaluation of the time expressions, and 50k groups' accumulators (`newAcc`, `rt_arr_new`, `agg_finish`).
+
+**An experiment that rules a thing out.** The five fields were copied into a plain table, `(k, o, c, d, t)`: what shredding JSON into columns would give.
+- **A full scan of the copy:**
+  - Q1's shape: 92 ms.
+  - Q2's: 299 ms.
+  - Q3's: 378 ms.
+  - Q4's: 172 ms. This is slower than PostgreSQL's index path.
+- **With an index on `(k, o, c, d)`:**
+  - Q2's shape, index-only: 350 ms.
+  - Q3's: 1,243 ms. The three `IN` lookups run on the row path, at 2.1 µs a row.
+- **So:** columns alone do not win. The gaps are in the executor, and they apply to JSON and plain columns alike.
+
+### The steps, in order
+
+- **5a. Batch JSON nodes.**
+  - **What:** `BNode.Json(col, keys, asText)`, and `BNode.JsonInt` for `(x ->> k)::bigint`.
+  - **How:** the pure scanner reads the batch's column where it is, with no copy of the document. Its result is a slice of the column, or an integer, with NULL bits.
+  - **Removes:** most of the ~137 ns a row of the generic call, on every query.
+  - **Also:** it is the `par.map` kernel that 5g needs.
+- **5b. A direction for each step of a chain.**
+  - **The idea:** walking an object backward from its parent's end gives the object's end for free. Walking forward gives only its start, and the object must be skipped to find its end.
+  - **Q1's path:** the top level's keys, sorted, are `did`, `kind`, `commit`, `time_us`. So `commit`'s end is found by stepping backward over one number. `collection` is `commit`'s longest key, so it is the last member. The walk becomes a few dozen bytes, not the whole `commit`.
+  - **The rule:** a step goes backward when the step after it does, and when the members after it are short. Which is cheaper is measured on the statement's first batch, for each path (the bytes each way read), and kept for the statement.
+  - **Aim:** the walk at under 40 ns, from about 170.
+- **5c. Index-only reads of an expression index.**
+  - **What:** a level that uses only expressions equal to an index's columns (the binder's normalised form, as range matching already uses) reads them from the entries.
+  - **Q2:** read whole from `idx_bluesky`, with no fetch and no walk. The plain-column analogue takes 350 ms; PostgreSQL takes 741.
+  - **Q3:** `collection` comes from the entry.
+  - **Q4, Q5:** `did` comes from the entry.
+  - **Q1:** a full index-only scan becomes a choice for the cost model.
+  - **Note:** PostgreSQL cannot do this for expression indexes, so this is where lexdb can pull ahead.
+- **5d. Conditions on the index entry before the fetch, and IN lists in the batch index path.**
+  - **On the entry:** Q3's `collection IN (...)` is the index's third column. Checked on the entry, it cuts the fetch to 588k rows, and no walk is needed for the condition.
+  - **The IN list:** an `IN` after the equality prefix gets a batch path. It now goes to the row path, at 2.1 µs a row.
+- **5e. A dense fetch.**
+  - **When:** a range's primary keys are a large share of the table: Q3 has 59%, and Q2 95% without 5c.
+  - **How:** walk the table's leaves in key order and merge them with the sorted keys, instead of one descent (`fingerTo`) per key.
+  - **Aim:** about the scan's 127 ns a row, instead of 420.
+- **5f. Typed time and group accumulators.**
+  - **The epoch expression:** `timestamptz 'epoch' + interval '1 microsecond' * n` is folded to a timestamp from microseconds. That is exact when the interval has only microseconds.
+  - **Q3's hour:** `extract(hour from to_timestamp(n / 1000000))`, with integer `n`, becomes integer arithmetic.
+  - **Accumulators:** `min` and `max` of a timestamp are kept as integers in the group's arena, not a value array per group.
+  - **Helps:** Q3, Q4 and Q5. Like 5d and 5e, this is not JSON-specific: ClickBench and TPC-H shapes use the same paths.
+- **5g. Parallel** (deferred before by the user: ask first).
+  - **What:** `canParBNode` takes the JSON nodes, and Q1 runs on 4 cores.
+  - **Needed for:** beating PostgreSQL's 4 processes on Q1 (106 ms). No other query is parallel in PostgreSQL.
+
+### Aims (ms, single core unless marked; estimates)
+
+| query | now | after 5a-5f | PG 1 core | PG 4 processes | steps |
+|---|---:|---:|---:|---:|---|
+| Q1 | 480 | ~200 (~60 with 5g) | 353 | 106 | 5a, 5b (5g) |
+| Q2 | 1,190 | ~350 | 741 | 741 | 5c |
+| Q3 | 1,370 | ~400 | 656 | 656 | 5a, 5c, 5d, 5e, 5f |
+| Q4 | 187 | ~90 | 108 | 108 | 5a, 5c, 5f |
+| Q5 | 335 | ~110 | 125 | 125 | 5a, 5c, 5f |
+| total | 3,560 | ~1,150 | ~2,000 | ~1,740 | |
+
+On one core this is about 1.7x quicker than PostgreSQL in total, with each query equal or better, except Q1 against its 4 processes. With 5g every query wins.
+
+### Not now
+
+- **Shredding JSON into hidden columns** (ClickHouse's JSON type): the experiment above shows lexdb's column scan with text conditions is 85-135 ns a row.
+  - The cases:
+    - `count(*) where k = 'commit'` on a dictionary column: 86 ms per 1M rows;
+    - with two conditions: 134 ms;
+    - `where t > 0`: 67 ms.
+  - So shredding would mostly help Q1, and it changes the format. Revisit after 5a-5f.
+  - **A separate finding:** an equality on a dictionary column should compare the leaf's entries once and then the codes. 86 ms suggests it does not. Worth its own look, for ClickBench too.
+- **Binary jsonb, or a per-object offset table** (stage 3): only if 5b leaves the walk above ~60 ns.
+
+### Checks for each step
+
+- `exec_jsonops` against PostgreSQL 18.6, with new cases for:
+  - index-only expressions,
+  - `IN` on an entry,
+  - a dense fetch with a row changed in the transaction,
+  - the folded epoch expression at the interval's limits,
+  - NULL and missing paths.
+- The stage 4 fuzzer (33,000 operator queries) rerun for 5a and 5b: the batch node and the row path must agree.
+- The lexdb suite.
+- Point selects unchanged (instructions per statement, A/B).
+- JSONBench 1M after each step, boost off.
+- After 5f, the first 10M run: index-only and the dense fetch must hold at a table ten times the cache's share. Every result goes in design/lexdb-benchmarks.md.
