@@ -38,7 +38,7 @@ Measured on an AMD Ryzen 7 8745HS running Linux 7.2 at a fixed 3.8 GHz clock (`c
 | Area | Headline result (fixed 3.8 GHz) | Details |
 |---|---|---|
 | Compile time | Hello world in 23.8 ms (2.2× faster than Rust); 9-program suite in 221.6 ms (19.1× faster) | [PERFORMANCE.md](PERFORMANCE.md) |
-| Generated code (`-O`, scalar) | Ahead of Rust on 13 of 19 shared normal benchmarks (`interp` 0.89×, `hashagg` 0.97×; level on 2, within 5–12% on the remaining 4); ahead of warmed-up Java on 13 of 20 | [PERFORMANCE.md](PERFORMANCE.md) |
+| Generated code (`-O`, scalar) | Ahead of Rust on 14 of 19 shared normal benchmarks (`matmul` 3.8×, `bitpack` 1.5×, `interp` 1.1× faster; level on 2, within 6–12% on the remaining 3); ahead of warmed-up Java on 14 of 20 (`bitpack` 2.4×, `alloc` 1.6× faster) | [PERFORMANCE.md](PERFORMANCE.md) |
 | Explicit SIMD (`vector[T]`) | Up to 3.46× faster than scalar Lexell; ahead of Rust `unsafe` AVX2 on `sieve_vec`, level on `dot_vec`, within 3–4% on `bitpack_vec` & `array_vec`; ahead of Java Vector API on `bitpack_vec` & `sieve_vec` | [PERFORMANCE.md](PERFORMANCE.md) |
 | Peak memory | 2–31 MB across 19 of 20 benchmarks (vs. 51 MB–2.32 GB on the JVM) | [PERFORMANCE.md](PERFORMANCE.md) |
 | HTTP/1.1, HTTP/2 & HTTP/3 server | Up to 144k req/s HTTP/1.1, 243k req/s (`h2c`), 203k req/s HTTP/2 TLS, and 115k req/s pure-Lexell HTTP/3 (QUIC v1) on 1 core — 1.3–6.05× Go, 1.3–2.75× Node.js at 7.3–13.0 MB RSS | [PERFORMANCE.md](PERFORMANCE.md) |
@@ -46,7 +46,7 @@ Measured on an AMD Ryzen 7 8745HS running Linux 7.2 at a fixed 3.8 GHz clock (`c
 | 38-digit `Decimal` | Faster than .NET `Decimal` on every operation and Java `BigDecimal` on 9 of 10 | [PERFORMANCE.md](PERFORMANCE.md) |
 | LexDB vs. PostgreSQL 18 | **2.71–2.96× faster** than 4-core PostgreSQL on ClickBench and TPC-H warm (**1.15–3.19×** disk-cold), **43/43** ClickBench warm faster, 2.48–2.69× durable updates (`pgbench`), 1.48–1.49× 4-core OLTP reads via 3 replicas | [LEXDB.md](LEXDB.md) · [full report](lexell/docs/lexdb/performance.md) |
 
-Where others are ahead: Rust leads on floating-point (`nbody`), sorting with closures (`closures`), scalar `bitpack`, byte tokenizing (`tokens`), and `matmul_vec`; Java leads on allocation-heavy microbenchmarks (`lists`, `trees`, `strings`, `alloc`), scalar `matmul`, `btree`, `enum_eval`, and `array_vec`/`matmul_vec`/`dot_vec`; PostgreSQL leads on single-process multi-threaded reads and high-concurrency multi-statement read-write transactions. See the linked reports for the full breakdown.
+Where others are ahead: Rust leads on floating-point (`nbody`), sorting with closures (`closures`), byte tokenizing (`tokens`), and `matmul_vec`; Java leads on allocation-heavy microbenchmarks (`lists`, `trees`, `strings`), scalar `matmul`, `btree`, `enum_eval`, and `array_vec`/`matmul_vec`/`dot_vec`; PostgreSQL leads on single-process multi-threaded reads and high-concurrency multi-statement read-write transactions. See the linked reports for the full breakdown.
 
 ## Concurrency without threads or locks
 

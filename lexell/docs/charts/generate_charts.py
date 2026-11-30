@@ -574,24 +574,24 @@ def make_lexell_micro_chart(theme_name: str) -> str:
     w, h = 840, 560
     # All 19 shared normal scalar benchmarks (Lexell / Rust ratio, <1.0 = Lexell faster)
     rows = [
-        ("alloc", 43, 488),
-        ("trees", 76, 420),
-        ("lists", 109, 597),
-        ("strings", 94, 345),
-        ("maps", 313, 749),
-        ("matmul", 99, 179),
-        ("fib", 720, 1065),
-        ("sieve", 381, 512),
-        ("array", 327, 437),
-        ("interp", 170, 190),
-        ("enum_eval", 159, 178),
+        ("alloc", 22, 501),
+        ("lists", 94, 605),
+        ("trees", 76, 422),
+        ("matmul", 47, 179),
+        ("strings", 95, 348),
+        ("maps", 313, 750),
+        ("bitpack", 307, 469),
+        ("fib", 715, 1064),
+        ("sieve", 380, 511),
+        ("array", 325, 436),
+        ("enum_eval", 153, 179),
+        ("interp", 169, 190),
         ("varint_csv", 96, 101),
-        ("hashagg", 155, 160),
-        ("loop", 534, 535),
-        ("btree", 131, 130),
-        ("tokens", 141, 134),
-        ("bitpack", 511, 472),
-        ("closures", 84, 77),
+        ("hashagg", 155, 161),
+        ("loop", 534, 534),
+        ("btree", 132, 131),
+        ("tokens", 141, 133),
+        ("closures", 86, 79),
         ("nbody", 233, 208),
     ]
     max_ratio = 1.25
@@ -631,7 +631,7 @@ def make_lexell_micro_chart(theme_name: str) -> str:
     by = 516
     parts.append(f'  <rect x="22" y="{by}" width="{w-44}" height="28" rx="6" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
     parts.append(text_el(34, by + 18, "Summary:", size=11, fill=t["badge_fg"], weight="700"))
-    parts.append(text_el(98, by + 18, "13/19 faster than Rust (2 level, max 1.12×) · 13/20 faster than warm Java · pingpong 1.78× Go (248 vs 441 ms)", size=10.6, fill=t["label"], weight="500"))
+    parts.append(text_el(98, by + 18, "14/19 faster than Rust (2 level, max 1.12×) · 14/20 faster than warm Java · pingpong 1.79× Go (246 vs 440 ms)", size=10.6, fill=t["label"], weight="500"))
     return svg_wrap(w, h, "\n".join(parts), t)
 
 
@@ -640,26 +640,26 @@ def make_lexell_micro_java_chart(theme_name: str) -> str:
     w, h = 840, 580
     # All 20 normal scalar benchmarks (Lexell / Java 21 warm C2 JIT ratio, <1.0 = Lexell faster)
     rows = [
-        ("pingpong", 248, 2742),
-        ("interp", 170, 423),
-        ("closures", 84, 202),
-        ("sieve", 381, 671),
-        ("tokens", 141, 229),
-        ("bitpack", 511, 740),
-        ("nbody", 233, 317),
+        ("pingpong", 246, 980),
+        ("closures", 86, 220),
+        ("interp", 169, 424),
+        ("bitpack", 307, 742),
+        ("sieve", 380, 661),
+        ("tokens", 141, 240),
+        ("alloc", 22, 36),
         ("varint_csv", 96, 131),
-        ("loop", 534, 635),
-        ("fib", 720, 793),
-        ("array", 327, 351),
-        ("maps", 313, 318),
+        ("nbody", 233, 317),
+        ("loop", 534, 677),
+        ("fib", 715, 793),
+        ("array", 325, 351),
         ("hashagg", 155, 157),
-        ("btree", 131, 126),
-        ("enum_eval", 159, 142),
-        ("alloc", 43, 36),
-        ("lists", 109, 73),
+        ("maps", 313, 315),
+        ("btree", 132, 126),
+        ("enum_eval", 153, 143),
+        ("matmul", 47, 39),
+        ("lists", 94, 73),
         ("trees", 76, 50),
-        ("strings", 94, 56),
-        ("matmul", 99, 40),
+        ("strings", 95, 56),
     ]
     max_ratio = 2.75
     left = 108
@@ -698,7 +698,7 @@ def make_lexell_micro_java_chart(theme_name: str) -> str:
     by = 538
     parts.append(f'  <rect x="22" y="{by}" width="{w-44}" height="28" rx="6" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
     parts.append(text_el(34, by + 18, "Summary:", size=11, fill=t["badge_fg"], weight="700"))
-    parts.append(text_el(98, by + 18, "13/20 faster than warm Java (pingpong 11×, interp 2.5×, closures 2.4×) · 2–163 MB RSS vs JVM 51–2,324 MB", size=10.6, fill=t["label"], weight="500"))
+    parts.append(text_el(98, by + 18, "14/20 faster than warm Java (pingpong 4.0×, closures 2.6×, interp 2.5×, bitpack 2.4×) · 2–163 MB RSS vs JVM 50–2,381 MB", size=10.6, fill=t["label"], weight="500"))
     return svg_wrap(w, h, "\n".join(parts), t)
 
 
