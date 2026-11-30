@@ -4979,6 +4979,10 @@ fn scanRow(txn: mut &lexdb_store.Txn, sc: &lexdb_plan.PScan, conds: &[]BX, xs: &
 var groupRuns: int = 0
 var jsonIxRuns: int = 0       // batch aggregates whose JSON columns came from an index's entries (5c)
 var topKeyRuns: int = 0       // ... whose groups were cut by an expression key (finishKey, 5f)
+var jsonCstN: int = 0         // JSON columns of a batch given by its scan's prefix (5d)
+
+// The JSON columns of batches given by their scan's prefix (the tests).
+pub fn jsonConstCount(): int { return jsonCstN }
 var topMmRuns: int = 0        // ... by a min's or max's top N (finishTop, 5f)
 
 // The batch aggregates cut by an ORDER BY expression key, and by a min or max (the tests).
@@ -5427,11 +5431,28 @@ fn jsonDerSrc(c: int, nc: int, ders: &[]JDer): int { return if c >= nc && c - nc
 // The JSON path columns of b's rows idx, added after its columns (at nc +
 // k), each a text column. false: a text too long for a batch (the batches
 // give way).
-fn deriveJson(b: mut &Batch, ders: &[]JDer, idx: &[]int): Result[bool, DbErr] {
-    for d in ders {
+fn deriveJson(b: mut &Batch, ders: &[]JDer, idx: &[]int, cst: &[]int, cstv: &[]str): Result[bool, DbErr] {
+    for di in 0..len(ders) {
+        let d = &ders[di]
         var col = BVec{v: array(b.n, 0), nul: array(b.n, true)}
         var buf = ""
         let src = d.src
+        if di < len(cst) && cst[di] >= 0 {
+            // the scan's prefix gives it: the same text (or NULL) every row
+            jsonCstN += 1
+            if cst[di] == 1 {
+                buf += &cstv[di]
+                if len(buf) > lexdb_rows.TEXT_MAX { return Ok(false) }
+                for r in idx {
+                    col.v[r] = len(buf)
+                    col.nul[r] = false
+                }
+            }
+            append(mut &b.cols, col)
+            append(mut &b.vals, [])
+            append(mut &b.txt, buf)
+            continue
+        }
         for r in idx {
             let at = len(buf)
             var got = 0
@@ -5577,6 +5598,60 @@ fn jsonIxOf(rel: &lexdb_access.Rel, i: int, ders: &[]JDer, nc: int, nq: int, ag:
             return true
         }
         None { return false }
+    }
+}
+
+// The JSON columns (ders) that are parts of index ix: per one its part
+// (-1 none), and codes the parts' (lexdb_access.ixTextCodes) up to the last
+// such part. false: none is, or a part before it is not read back.
+fn jsonIxParts(rel: &lexdb_access.Rel, ix: int, ders: &[]JDer, partOf: mut &[]int, codes: mut &[]int): bool {
+    let x = &rel.indexes[ix]
+    var texts: []bool = array(len(x.cols), false)
+    var pk: []int = array(len(ders), -1)
+    var upto = 0
+    for p in 0..len(x.cols) {
+        if x.cols[p] >= 0 || p >= len(x.exprs) { continue }
+        match jsonIxSig(&x.exprs[p], rel.cols) {
+            Some(sg) {
+                texts[p] = true
+                for k in 0..len(ders) {
+                    if pk[k] < 0 && ders[k].sig == sg {
+                        pk[k] = p
+                        if p + 1 > upto { upto = p + 1 }
+                    }
+                }
+            }
+            None {}
+        }
+    }
+    if upto == 0 { return false }
+    match lexdb_access.ixTextCodes(rel, ix, &texts, upto) {
+        Some(cs) {
+            codes = cs
+            partOf = pk
+            return true
+        }
+        None { return false }
+    }
+}
+
+// Per JSON column, the text every row of scan sc gives it when it is a part
+// of the scan's prefix (design/lexdb-json.md 5d): cst[k] -1 none (read each
+// row), 0 NULL, 1 the text cstv[k].
+fn jsonScanConsts(sc: &lexdb_access.Scan, partOf: &[]int, codes: &[]int, cst: mut &[]int, cstv: mut &[]str) {
+    cst = array(len(partOf), -1)
+    cstv = array(len(partOf), "")
+    if len(codes) == 0 { return }
+    var nul: []bool = []
+    var texts: []str = []
+    let n = lexdb_access.scanPrefixTexts(sc, codes, mut &nul, mut &texts)
+    for k in 0..len(partOf) {
+        let p = partOf[k]
+        if p < 0 || p >= n { continue }
+        if nul[p] { cst[k] = 0 } else {
+            cst[k] = 1
+            cstv[k] = texts[p].clone()
+        }
     }
 }
 
@@ -5938,9 +6013,16 @@ fn aggBatches(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan
             }
         }
     }
+    // the JSON columns that are parts of the index's prefix of a scan: the same for all its rows
+    var dPart: []int = []
+    var dCodes: []int = []
+    let dIx = !held && len(ders) > 0 && src.rd.ix >= 0 && !src.rd.only && jsonIxParts(&rel, src.rd.ix, &ders, mut &dPart, mut &dCodes)
+    var cst: []int = []
+    var cstv: []str = []
     for sj in 0..(if parDone || ixOnly { 0 } else if held { 1 } else { len(src.scans) }) {
         var cur = lexdb_access.newCursor()
         var hpos = lexdb_held.newPos()
+        if dIx { jsonScanConsts(&src.scans[sj], &dPart, &dCodes, mut &cst, mut &cstv) }
         var spare = lexdb_rows.noRows()            // the last batch read, used again (lexdb_rows.reuse)
         while !(if held { hpos.done } else { cur.done }) {
             var idx: []int = []
@@ -5952,7 +6034,7 @@ fn aggBatches(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan
                 b = got.unwrap()
                 idx = withCapacity(b.n)
                 for r in 0..b.n { append(mut &idx, r) }
-                if len(ders) > 0 && !(try deriveJson(mut &b, &ders, &idx)) { return Ok(None) }
+                if len(ders) > 0 && !(try deriveJson(mut &b, &ders, &idx, &cst, &cstv)) { return Ok(None) }
                 // WHERE: the rows chosen, narrowed condition by condition
                 for c in bconds {
                     if len(idx) == 0 { break }
@@ -5991,7 +6073,7 @@ fn aggBatches(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan
                 b = replace(mut &pk.b, lexdb_rows.noRows())
                 idx = replace(mut &pk.idx, [])
                 if len(ders) > 0 && len(idx) > 0 {
-                    if !(try deriveJson(mut &b, &ders, &idx)) { return Ok(None) }
+                    if !(try deriveJson(mut &b, &ders, &idx, &cst, &cstv)) { return Ok(None) }
                     for c in bconds {
                         if len(idx) == 0 { break }
                         let pos = try bTrue(&c, &b, &idx)
