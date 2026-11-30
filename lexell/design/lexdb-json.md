@@ -261,6 +261,10 @@ All on one core, all five answers PostgreSQL's.
 
 At 10M, PostgreSQL runs Q3 with 4 processes; it is the one query where that is ahead of LexDB's one core.
 
+**Tried and dropped:** decoding a document that is read only by its JSON columns as a batch text column (its bytes in
+the batch's one buffer, no value per row). Q3 did not change (311 to 316 ms) and Q4 and Q5 were slower (77 to 87 ms,
+100 to 113 ms): the text decode of a long value costs more than the value's copy.
+
 **Not built:**
 - **5b (direction per step):** Q1 and Q2 no longer walk documents, and Q3's collection comes from the lookup. Walks remain for `time_us`, found from the end already.
 - **The rest of 5e:** fetching rows by key is still the largest part of Q3 (65% at 10M). About a quarter of Q3 is decoding each fetched row's document into a value, when only `time_us` is needed. Reading the path from the leaf's bytes during the decode would save that copy.
