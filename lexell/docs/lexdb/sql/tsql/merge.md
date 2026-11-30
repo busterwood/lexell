@@ -19,7 +19,7 @@ MERGE
         THEN INSERT [ ( column_list ) ] { VALUES ( values_list ) | DEFAULT VALUES } ]
     [ WHEN NOT MATCHED BY SOURCE [ AND clause_search_condition ]
         THEN { UPDATE SET set_clause | DELETE } ] [ ...n ]
-    [ OUTPUT output_list [ INTO { @table_variable | table_name } [ ( column_list ) ] ] ]
+    [ OUTPUT output_list [ INTO { @table_variable | table_name } [ ( column_list ) ] [ OUTPUT output_list ] ] ]
     [ OPTION ( query_hint [ ,...n ] ) ]
 ;
 ```
@@ -51,7 +51,8 @@ MERGE
 
 `OUTPUT`
 : Returns a row for each row changed, with `$action` (`INSERT`, `UPDATE` or `DELETE`), `INSERTED`, `DELETED`, and
-  the source's columns. See [OUTPUT](output.md).
+  the source's columns; or puts them into a table, and with a second `OUTPUT` returns them as well. An `INSERT ...
+  SELECT` can read the rows a `MERGE ... OUTPUT` returns, to keep only some actions' rows. See [OUTPUT](output.md).
 
 ## Remarks
 

@@ -330,14 +330,17 @@ differences of its statement.
     `sp_refreshview` exists and brings the table's columns as they are now. With a column dropped and none added,
     both give 4502 (naming the view as written). Oracle reads by name.
   - `UPDATE t SET @v = @v + col` and `SET @v = col = expr` are 102.
-  - `OUTPUT ... INTO t` followed by an `OUTPUT` that returns rows is 50000.
+  - `OUTPUT` to the client on a table with an enabled trigger (334), and an `INSERT ... SELECT` from a nested `UPDATE`
+    (or `INSERT`, `DELETE`, `MERGE`) into such a table (355), are found when the statement runs: the statements before
+    it in the batch have run (SQL Server finds them compiling the batch, and runs none). Two nested statements joined
+    by a comma are 10727 (SQL Server: 10731).
   - `SET IDENTITY_INSERT` checks nothing: a missing table (208), a table without an identity (8106), a second table
     ON (8107) are taken; with it ON, an `INSERT` that leaves out the identity column gets the next value (545), and one
     without a column list is taken (8101).
   - Taken where SQL Server refuses: `TOP ... WITH TIES` without `ORDER BY` (1062), `TOP 2.5` (1060), `TOP` with
     `OFFSET` (10741), `OFFSET` without `ORDER BY`, `FETCH` without `OFFSET`, `FETCH` 0 rows (10744), `ORDER BY` in a
     derived table without `TOP` (1033), `ROW_NUMBER() OVER ()` (4112), `RANGE` with a numeric offset (4194), a column
-    set twice in one `UPDATE` (264), `DELETED` in an `INSERT`'s `OUTPUT` (4104), `NATURAL JOIN`, `USING`, `LATERAL`,
+    set twice in one `UPDATE` (264), `NATURAL JOIN`, `USING`, `LATERAL`,
     a standalone `VALUES`, `WITH RECURSIVE`, `TRUNCATE TABLE a, b`, a `VALUES` derived table without column names
     (8155).
   - A `UNION` of an int column and an nvarchar column gives mixed text rows (SQL Server: 245).

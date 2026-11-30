@@ -8,7 +8,9 @@ client as a result set or into a table.
 ## Syntax
 
 ```
-OUTPUT dml_select_list [ INTO { @table_variable | table_name | #temp_table } [ ( column_list ) ] ]
+OUTPUT dml_select_list
+| OUTPUT dml_select_list INTO { @table_variable | table_name | #temp_table } [ ( column_list ) ]
+    [ OUTPUT dml_select_list ]
 
 dml_select_list ::=
 { column_name | scalar_expression } [ [ AS ] column_alias ] [ ,...n ]
@@ -25,7 +27,8 @@ column_name ::=
   defaults and computed columns are filled in.
 
 `DELETED.`*column*, `DELETED.*`
-: The row as it was before an `UPDATE` or a `DELETE`.
+: The row as it was before an `UPDATE`, a `DELETE` or a `MERGE`. In a `MERGE`, a row it inserted has NULLs here,
+  and a row it deleted has NULLs in `INSERTED`.
 
 *from_table_name*`.`*column*
 : A column of another table the statement reads: the source of a `MERGE`, or a table of an `UPDATE`'s or a
@@ -42,6 +45,10 @@ column_name ::=
   exist (error 208, or 1087 for an undeclared table variable). Without *column_list*, the values go to the target's
   columns in order.
 
+`INTO` ... `OUTPUT` *dml_select_list*
+: A second list after `INTO`: its rows go to the client as well, as a result set (example F). The two lists are
+  independent; each can name any column of `INSERTED`, `DELETED` and the other tables.
+
 ## Remarks
 
 - With `INTO`, the statement returns no result set; its `(n rows affected)` counts the rows it changed. The statement
@@ -52,14 +59,42 @@ column_name ::=
 - The order of the output rows is not defined.
 - `OUTPUT` takes no subquery, in any of the four statements: it is error 10705, as in SQL Server. Read the other
   table in a join or the `MERGE` source, and use `INSERTED` and `DELETED` for the changed row.
+- The target's own name or alias is not in scope (error 4104): write `INSERTED.id`, not `t.id`. Nor is `DELETED` in
+  an `INSERT` (4104), `$action` outside `MERGE` (207), or the source of a `MERGE` whose only clauses are `WHEN NOT
+  MATCHED BY SOURCE` (4104).
+- A table with an enabled trigger for what the statement does (an `AFTER` or `INSTEAD OF` trigger on `UPDATE` for an
+  `UPDATE`, and so on) takes no `OUTPUT` that returns rows to the client: error 334. `OUTPUT ... INTO` alone is
+  allowed there.
+
+## Nested in INSERT ... SELECT
+
+An `INSERT ... SELECT` can read the rows of an `INSERT`, `UPDATE`, `DELETE` or `MERGE` with `OUTPUT`, written in
+parentheses in its `FROM` as a derived table (example G):
+
+```
+INSERT [ INTO ] target [ ( column_list ) ]
+SELECT select_list FROM ( dml_statement_with_OUTPUT ) [ AS ] alias [ ( column_alias [ ,...n ] ) ]
+[ WHERE search_condition ]
+```
+
+The nested statement runs first and in full; the `SELECT` filters and shapes its output rows, and the `INSERT` adds
+them. The two are one statement: if either fails, both are undone. SQL Server's rules hold, with its error numbers:
+
+- The nested statement must have an `OUTPUT` list that returns rows: 10716 without one, 10720 with `OUTPUT ... INTO`
+  before it. Its columns need names (8155), each name once (8156); a column list after the alias gives them.
+- The `SELECT` reads only the nested statement: no join (10727); no `DISTINCT` (10722); no `TOP`, `OFFSET`, `ORDER
+  BY`, `GROUP BY` or `HAVING` (10717); no aggregate (5322) or window function (5329) in its list; no subquery in its
+  list or `WHERE` (5323); no `UNION`, `INTERSECT` or `EXCEPT` (10732).
+- Only the `SELECT` that is the `INSERT`'s source may have it (10729): not a plain `SELECT`, `SELECT ... INTO`, a
+  subquery, a CTE, a `MERGE`'s `USING` (10733) or an `UPDATE`'s `FROM` (10727). One cannot be inside another (10731).
+- The `INSERT`'s target cannot have an enabled `INSERT` trigger (355).
 
 ## Differences from SQL Server
 
-- `OUTPUT ... INTO` followed by a second `OUTPUT` that returns the rows is not supported (error 50000, "lexdb: OUTPUT
-  INTO followed by an OUTPUT clause that returns rows is not supported yet").
-- `DELETED` in an `INSERT` gives the inserted row's values; SQL Server refuses it (error 4104).
-- There are no triggers, so the rules SQL Server has for `OUTPUT` to a client on a table with triggers do not
-  apply.
+- SQL Server checks the trigger rules (334, 355) when it compiles the batch: none of the batch's statements runs, and
+  a trigger disabled earlier in the same batch still counts. lexdb checks them when the statement runs, so the
+  statements before it in the batch have run, and the batch ends there. The other errors on this page come before
+  anything runs, as in SQL Server.
 
 ## Examples
 
@@ -178,25 +213,80 @@ INSERT 50     6  pin
 (2 rows affected)
 ```
 
-### F. Errors
+### F. INTO a table, and the rows to the client too
+
+<!-- example: tsql -->
+```sql
+UPDATE dbo.item SET qty = qty + 5
+OUTPUT N'update', INSERTED.id, DELETED.qty, INSERTED.qty INTO dbo.audit
+OUTPUT INSERTED.id, INSERTED.name, INSERTED.qty
+WHERE id = 2;
+SELECT * FROM dbo.audit WHERE item_id = 2;
+```
+
+```text
+id name qty
+-- ---- ---
+2  nut  45
+
+(1 row affected)
+
+act    item_id old_qty new_qty
+------ ------- ------- -------
+update 2       40      45
+
+(1 row affected)
+```
+
+### G. An UPDATE's output inserted by the statement around it
+
+The `UPDATE` restocks every item; the `INSERT` keeps a history row only for the items that were empty.
+
+<!-- example: tsql -->
+```sql
+CREATE TABLE dbo.history (item_id int, old_qty int, new_qty int);
+INSERT INTO dbo.history (item_id, old_qty, new_qty)
+SELECT id, before, after
+FROM (UPDATE dbo.item SET qty = qty + 10
+      OUTPUT INSERTED.id, DELETED.qty AS before, INSERTED.qty AS after) AS changed
+WHERE before = 0;
+SELECT * FROM dbo.history ORDER BY item_id;
+```
+
+```text
+(2 rows affected)
+
+item_id old_qty new_qty
+------- ------- -------
+1       0       10
+6       0       10
+
+(2 rows affected)
+```
+
+### H. Errors
 
 <!-- example: tsql -->
 ```sql
 UPDATE dbo.item SET qty = 1 OUTPUT INSERTED.id INTO #missing WHERE id = 1;
 GO
-UPDATE dbo.item SET qty = 1 OUTPUT INSERTED.id INTO dbo.audit (item_id) OUTPUT INSERTED.name WHERE id = 1;
+UPDATE dbo.item SET qty = 1 OUTPUT item.id WHERE id = 1;
 GO
 UPDATE dbo.item SET qty = 1 OUTPUT INSERTED.id, (SELECT COUNT(*) FROM dbo.audit) AS audited WHERE id = 1;
+GO
+INSERT INTO dbo.history (item_id) SELECT id FROM (UPDATE dbo.item SET qty = 1 WHERE id = 1) AS d;
 GO
 ```
 
 ```text
 Msg 208, Level 16, State 1, Line 1
 Invalid object name '#missing'.
-Msg 50000, Level 16, State 1, Line 1
-lexdb: OUTPUT INTO followed by an OUTPUT clause that returns rows is not supported yet
-Msg 10705, Level 16, State 1, Line 1
+Msg 4104, Level 16, State 1, Line 1
+The multi-part identifier "item.id" could not be bound.
+Msg 10705, Level 15, State 1, Line 1
 Subqueries are not allowed in the OUTPUT clause.
+Msg 10716, Level 15, State 1, Line 1
+A nested INSERT, UPDATE, DELETE, or MERGE statement must have an OUTPUT clause.
 ```
 
 ## See also

@@ -16,7 +16,7 @@ UPDATE
         { column_name = { expression | DEFAULT | NULL }
         | column_name { += | -= | *= | /= | %= | &= | ^= | |= } expression
         } [ ,...n ]
-    [ OUTPUT output_list [ INTO { @table_variable | table_name } [ ( column_list ) ] ] ]
+    [ OUTPUT output_list [ INTO { @table_variable | table_name } [ ( column_list ) ] [ OUTPUT output_list ] ] ]
     [ FROM table_source [ ,...n ] ]
     [ WHERE search_condition ]
     [ OPTION ( query_hint [ ,...n ] ) ]
@@ -50,8 +50,9 @@ UPDATE
 : Compound assignment: `SET qty += 1` is `SET qty = qty + 1`.
 
 `OUTPUT`
-: Returns the rows as they were (`DELETED`) and as they are (`INSERTED`), or puts them into a table. See
-  [OUTPUT](output.md).
+: Returns the rows as they were (`DELETED`) and as they are (`INSERTED`), with the columns of the `FROM` tables; or
+  puts them into a table, and with a second `OUTPUT` returns them as well. An `INSERT ... SELECT` can read the
+  rows an `UPDATE ... OUTPUT` returns. See [OUTPUT](output.md).
 
 `FROM` *table_source*
 : Other tables to join to the target, for its `SET` and `WHERE`. When the target is named in `FROM`, `UPDATE` names

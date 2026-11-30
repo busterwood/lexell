@@ -12,7 +12,7 @@ DELETE
     [ TOP ( expression ) ]
     [ FROM ] { table_name | table_alias | @table_variable | #temp_table }
     [ WITH ( table_hint [ ,...n ] ) ]
-    [ OUTPUT output_list [ INTO { @table_variable | table_name } [ ( column_list ) ] ] ]
+    [ OUTPUT output_list [ INTO { @table_variable | table_name } [ ( column_list ) ] [ OUTPUT output_list ] ] ]
     [ FROM table_source [ ,...n ] ]
     [ WHERE search_condition ]
     [ OPTION ( query_hint [ ,...n ] ) ]

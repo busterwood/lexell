@@ -11,9 +11,11 @@ Adds one or more rows to a table or a table variable.
 INSERT [ TOP ( expression ) [ PERCENT ] ] [ INTO ] { table_name | @table_variable | #temp_table }
     [ ( column_list ) ]
     [ OUTPUT { INSERTED.column_name | INSERTED.* | expression } [ [ AS ] column_alias ] [ ,...n ]
-        [ INTO { @table_variable | table_name } [ ( column_list ) ] ] ]
+        [ INTO { @table_variable | table_name } [ ( column_list ) ] [ OUTPUT ... ] ] ]
     { VALUES ( { DEFAULT | NULL | expression } [ ,...n ] ) [ ,...n ]
     | select_statement
+    | SELECT select_list FROM ( { INSERT | UPDATE | DELETE | MERGE } ... OUTPUT ... ) [ AS ] alias [ ( column_list ) ]
+        [ WHERE search_condition ]
     | EXECUTE procedure_name [ argument [ ,...n ] ]
     | DEFAULT VALUES }
 [ ; ]
@@ -56,6 +58,11 @@ table_name ::= [ database_name . [ schema_name ] . | schema_name . ] table_name
 
 *select_statement*
 : A query whose rows are inserted.
+
+`SELECT ... FROM (` *dml_statement* `) AS` *alias*
+: The output rows of a nested `INSERT`, `UPDATE`, `DELETE` or `MERGE` with `OUTPUT`, filtered by `WHERE` (SQL
+  Server's composable DML). The `SELECT` reads nothing else, and has no `DISTINCT`, `TOP`, `ORDER BY`, `GROUP BY`,
+  aggregate, window function or subquery. See [OUTPUT](output.md#nested-in-insert--select).
 
 `EXECUTE` *procedure_name*
 : Inserts the rows of the procedure's result set (INSERT ... EXEC).

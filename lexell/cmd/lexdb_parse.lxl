@@ -830,6 +830,7 @@ type P = record {
     ora: bool           // Oracle (design/lexdb-oracle.md O3): its names, types, functions, ROWNUM, DUAL, ...
     mr: int             // inside a MATCH_RECOGNIZE clause (how deep): PREV, FIRST, RUNNING, CLASSIFIER, ... are read
     udf: bool           // T-SQL: a schema-qualified function call or a function in FROM was read (Stmt.udf)
+    nest: int           // T-SQL: where a nested INSERT, UPDATE, DELETE or MERGE in FROM is read (NEST_*; nestedDml)
 }
 
 // (No field of P for what one of its functions hands to another only in a rare form: a field costs every statement's
@@ -837,6 +838,15 @@ type P = record {
 // selectCore to select in the SELECT's sets, GALL_SET; a column list's spellings back from aliasOf after SPELL_MARK.)
 const GALL_SET = "\x00gall"
 const SPELL_MARK = "\x00spell"
+
+// Where a T-SQL nested INSERT, UPDATE, DELETE or MERGE in FROM is read (P.nest): nowhere it may be (10729); the FROM of
+// the SELECT an INSERT reads (the only place it may be); inside one (10731); a MERGE's USING (10733); an UPDATE's or a
+// DELETE's FROM (10727).
+const NEST_NONE = 0
+const NEST_OK = 1
+const NEST_BODY = 2
+const NEST_USING = 3
+const NEST_JOIN = 4
 
 
 // A CTE: kept as its text (where its tokens start), parsed again as a
@@ -2944,16 +2954,18 @@ fn (p: mut &P) primary(): Result[Expr, lexdb_base.DbErr] {
 
 // T-SQL's OUTPUT list, after OUTPUT: its items in out, and INTO target [(columns)] (a table variable, a #temporary or
 // a table) in s.outInto and s.outCols: the rows the statement outputs are inserted there (lexdb_tsql). A second OUTPUT
-// after INTO (rows to the client as well) is not supported yet.
+// after INTO returns rows to the client as well: its items follow the first list's in out, after an item named
+// lexdb_sql.OUT_SPLIT (a NULL) that lexdb_tsql.outputInto splits the rows at.
 fn (p: mut &P) outputList(s: mut &Stmt, out: mut &[]SelItem): Result[Unit, lexdb_base.DbErr] {
-    try p.itemList(out)
-    for it in out {
-        match it.expr {
-            Some(x) { if hasSubRef(&x) { return Err(lexdb_base.err("TS10705", "Subqueries are not allowed in the OUTPUT clause.")) } }
-            None {}
-        }
-    }
+    try p.outputItems(out)
     if !p.acceptKw("into") { return Ok(Unit{}) }
+    if p.nest == NEST_BODY {
+        // (SQL Server: a nested statement's OUTPUT INTO alone is one without OUTPUT)
+        let tgt = try p.rname()
+        if p.isKw("(") && !p.selectNext() { p.skipParens() }
+        if p.isKw("output") { return Err(lexdb_base.err("TS10720", "An OUTPUT INTO clause is not allowed in a nested INSERT, UPDATE, DELETE, or MERGE statement.")) }
+        return Err(nestErr(10716))
+    }
     if p.depth > 0 { return Err(lexdb_base.err("0A000", "lexdb: OUTPUT INTO is not allowed in a data-modifying CTE")) }
     let t = p.peek().clone()
     if t.kind == T_VAR { return Err(lexdb_base.err("TS1087", &("Must declare the table variable \"" + t.text + "\"."))) }
@@ -2964,8 +2976,193 @@ fn (p: mut &P) outputList(s: mut &Stmt, out: mut &[]SelItem): Result[Unit, lexdb
         while p.acceptKw(",") { append(mut &s.outCols, try p.name()) }
         try p.expectKw(")")
     }
-    if p.isKw("output") { return Err(lexdb_base.err("0A000", "lexdb: OUTPUT INTO followed by an OUTPUT clause that returns rows is not supported yet")) }
+    if p.acceptKw("output") {
+        append(out, SelItem{star: false, qual: "", expr: Some(Expr.Lit(Val.Null)), alias: lexdb_sql.OUT_SPLIT.toStr(), spell: ""})
+        try p.outputItems(out)
+    }
     return Ok(Unit{})
+}
+
+// OUTPUT's items, appended to out; none calls a subquery (10705).
+fn (p: mut &P) outputItems(out: mut &[]SelItem): Result[Unit, lexdb_base.DbErr] {
+    let from = len(out)
+    try p.itemList(out)
+    for i in from..len(out) {
+        match &out[i].expr {
+            Some(x) { if hasSubRef(x) { return Err(lexdb_base.err("TS10705", "Subqueries are not allowed in the OUTPUT clause.")) } }
+            None {}
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn nestErr(n: int): lexdb_base.DbErr {
+    let m = if n == 10716 { "A nested INSERT, UPDATE, DELETE, or MERGE statement must have an OUTPUT clause." }
+            else if n == 10727 { "A nested INSERT, UPDATE, DELETE, or MERGE statement is not allowed on either side of a JOIN or APPLY operator." }
+            else if n == 10731 { "A nested INSERT, UPDATE, DELETE, or MERGE statement is not allowed inside another nested INSERT, UPDATE, DELETE, or MERGE statement." }
+            else if n == 10732 { "A nested INSERT, UPDATE, DELETE, or MERGE statement is not allowed on either side of a UNION, INTERSECT, or EXCEPT operator." }
+            else if n == 10733 { "A nested INSERT, UPDATE, DELETE, or MERGE statement is not allowed in the USING clause of a MERGE statement." }
+            else { "A nested INSERT, UPDATE, DELETE, or MERGE statement is not allowed in a SELECT statement that is not the immediate source of rows for an INSERT statement." }
+    return lexdb_base.err(&("TS" + n.toStr()), m)
+}
+
+// T-SQL's composable DML: INSERT ... SELECT ... FROM (UPDATE | DELETE | MERGE | INSERT ... OUTPUT list) AS d [(cols)]
+// [WHERE ...], after "(". The statement is a data-modifying CTE of the INSERT's (lexdb_wcte), as PostgreSQL's WITH d AS
+// (UPDATE ... RETURNING ...) INSERT ... SELECT ... FROM d: the reference here carries it (inner[0], its name in index,
+// "\x01" and the alias) until insertNested moves it to the INSERT's wctes. Where else it is read is SQL Server's error.
+fn (p: mut &P) nestedDml(join: int): Result[FromItem, lexdb_base.DbErr] {
+    if p.nest == NEST_BODY { return Err(nestErr(10731)) }
+    if p.nest == NEST_USING { return Err(nestErr(10733)) }
+    if p.nest == NEST_JOIN { return Err(nestErr(10727)) }
+    if p.nest != NEST_OK || p.depth != 0 { return Err(nestErr(10729)) }
+    let savedSubs = replace(mut &p.subs, [])
+    let savedWins = replace(mut &p.wins, [])
+    p.depth += 1
+    p.nest = NEST_BODY
+    let kw = p.next().text
+    var dr: Result[Stmt, lexdb_base.DbErr] = Err(near(&p.peek()))
+    if kw == "insert" { dr = p.insert() }
+    else if kw == "update" { dr = p.update() }
+    else if kw == "delete" { dr = p.delete() }
+    else { dr = p.merge() }
+    p.nest = NEST_OK
+    p.depth -= 1
+    let innerSubs = replace(mut &p.subs, savedSubs)
+    let innerWins = replace(mut &p.wins, savedWins)
+    var dml = try dr
+    dml.subs = innerSubs
+    dml.wins = innerWins
+    dml.params = p.params
+    try p.expectKw(")")
+    if len(dml.items) == 0 { return Err(nestErr(10716)) }
+    // a derived table: its alias is required
+    let at = p.peek().clone()
+    var alias = ""
+    var cols: []str = []
+    try p.aliasOf(mut &alias, mut &cols, true)
+    if len(alias) == 0 { return Err(near(&at)) }
+    let spells = spellsOff(mut &cols)
+    // its columns: named, and once each (OUTPUT's stars name theirs when it runs)
+    if len(cols) == 0 {
+        var seen: []str = []
+        for k in 0..len(dml.items) {
+            let it = &dml.items[k]
+            if it.star { continue }
+            let n = if len(it.alias) > 0 { it.alias.clone() } else { nestedName(&it.expr) }
+            if len(n) == 0 { return Err(lexdb_base.err("TS8155", &("No column name was specified for column " + (k + 1).toStr() + " of '" + alias + "'."))) }
+            for o in seen { if o == n { return Err(lexdb_base.err("TS8156", &("The column '" + n + "' was specified multiple times for '" + alias + "'."))) } }
+            append(mut &seen, n)
+        }
+    }
+    let id = p.nextCte
+    p.nextCte += 1
+    var ref = lexdb_sql.newStmt(S_SELECT)
+    ref.srf = "#wcte:" + id.toStr()
+    ref.cte = id
+    ref.use = SUB_FROM
+    ref.index = "\x01" + alias
+    if len(cols) > 0 { ref.spells = spells }
+    append(mut &ref.inner, dml)
+    append(mut &p.subs, ref)
+    return Ok(FromItem{table: "", alias: alias, join: join, on: None, sub: len(p.subs) - 1, cols: cols, work: -1, lateral: false, using: [], natural: false, comma: false})
+}
+
+// The name of an OUTPUT item as tsqlDml left it: a column's (INSERTED.c, DELETED.c, s.c); "" none.
+fn nestedName(x: &Option[Expr]): str {
+    match x {
+        Some(e) {
+            match e {
+                Expr.Col(n, _) { return colName(n) }
+                Expr.Call(f, a, _) { if f == "#old" && len(a) == 1 { match &a[0] { Expr.Col(n, _) { return colName(n) } else {} } } }
+                else {}
+            }
+        }
+        None {}
+    }
+    return ""
+}
+
+fn colName(n: &str): str {
+    let d = strings.indexOf(n, ".", 0)
+    return if d < 0 { n.clone() } else { n[d + 1..len(n)].toStr() }
+}
+
+// INSERT ... SELECT's query q with nested statements in its FROM (nestedDml): SQL Server's rules for the query, and the
+// statements made the INSERT's data-modifying CTEs.
+fn insertNested(s: mut &Stmt, q: mut &Stmt): Result[Unit, lexdb_base.DbErr] {
+    if !hasNested(q) { return Ok(Unit{}) }
+    let clause = "clause is not allowed when the FROM clause contains a nested INSERT, UPDATE, DELETE, or MERGE statement."
+    if q.setop != 0 { return Err(nestErr(10732)) }
+    if len(q.from) > 1 { return Err(nestErr(10727)) }
+    if q.distinct { return Err(lexdb_base.err("TS10722", "The DISTINCT keyword is not allowed when the FROM clause contains a nested INSERT, UPDATE, DELETE, or MERGE statement.")) }
+    if len(q.order) > 0 { return Err(lexdb_base.err("TS10717", &("The ORDER BY " + clause))) }
+    if q.limit.isSome() || q.offset.isSome() { return Err(lexdb_base.err("TS10717", &("The TOP or OFFSET " + clause))) }
+    if len(q.group) > 0 { return Err(lexdb_base.err("TS10717", &("The GROUP BY " + clause))) }
+    if q.having.isSome() { return Err(lexdb_base.err("TS10717", &("The HAVING " + clause))) }
+    for it in q.items {
+        match &it.expr {
+            Some(x) {
+                if hasAggCall(x) { return Err(lexdb_base.err("TS5322", "An aggregate function is not allowed in the SELECT clause when the FROM clause contains a nested INSERT, UPDATE, DELETE, or MERGE statement.")) }
+                if hasCallNamed(x, "#win") { return Err(lexdb_base.err("TS5329", "Windowed functions are not allowed in the SELECT clause when the FROM clause contains a nested INSERT, UPDATE, DELETE, or MERGE statement.")) }
+                if hasSubRef(x) { return Err(lexdb_base.err("TS5323", "Subqueries are not allowed in the SELECT clause when the FROM clause contains a nested INSERT, UPDATE, DELETE, or MERGE statement.")) }
+            }
+            None {}
+        }
+    }
+    match &q.where {
+        Some(w) { if hasSubRef(w) { return Err(lexdb_base.err("TS5323", "Subqueries are not allowed in the WHERE clause when the FROM clause contains a nested INSERT, UPDATE, DELETE, or MERGE statement.")) } }
+        None {}
+    }
+    for i in 0..len(q.subs) {
+        if len(q.subs[i].inner) == 1 && strings.startsWith(&q.subs[i].index, "\x01") {
+            let dml = pop(mut &q.subs[i].inner)
+            let name = replace(mut &q.subs[i].index, "")
+            var cols: []str = []
+            var spells: []str = []
+            for f in q.from { if f.sub == i { for c in f.cols { append(mut &cols, c.clone()) } } }
+            for c in q.subs[i].spells { append(mut &spells, c.clone()) }
+            append(mut &s.wctes, lexdb_sql.Wcte{id: q.subs[i].cte, name: name, cols: cols, spells: spells, stmt: dml})
+        }
+    }
+    return Ok(Unit{})
+}
+
+// Whether q (or an operand of its UNION, INTERSECT or EXCEPT, which keeps its own subqueries) reads a nested statement.
+fn hasNested(q: &Stmt): bool {
+    for sub in q.subs { if len(sub.inner) == 1 && strings.startsWith(&sub.index, "\x01") { return true } }
+    if q.setop != 0 { for a in q.inner { if hasNested(&a) { return true } } }
+    return false
+}
+
+fn hasAggCall(x: &Expr): bool {
+    match x {
+        Expr.Call(n, args, _) {
+            if n == "#win" || lexdb_sql.isSubCall(&n) { return false }
+            if lexdb_sql.isAgg(&n) { return true }
+            for a in args { if hasAggCall(&a) { return true } }
+            return false
+        }
+        Expr.Unary(_, a) { return hasAggCall(&a) }
+        Expr.Bin(_, a, b) { return hasAggCall(&a) || hasAggCall(&b) }
+        Expr.IsNull(a, _) { return hasAggCall(&a) }
+        Expr.Cast(a, _) { return hasAggCall(&a) }
+        else { return false }
+    }
+}
+
+fn hasCallNamed(x: &Expr, f: &str): bool {
+    match x {
+        Expr.Call(n, args, _) {
+            if n == f { return true }
+            for a in args { if hasCallNamed(&a, f) { return true } }
+            return false
+        }
+        Expr.Unary(_, a) { return hasCallNamed(&a, f) }
+        Expr.Bin(_, a, b) { return hasCallNamed(&a, f) || hasCallNamed(&b, f) }
+        Expr.IsNull(a, _) { return hasCallNamed(&a, f) }
+        Expr.Cast(a, _) { return hasCallNamed(&a, f) }
+        else { return false }
+    }
 }
 
 // T-SQL's UPDATE and DELETE (design/lexdb-tds.md S3): a target named in
@@ -3002,10 +3199,13 @@ fn tsqlDml(s: mut &Stmt, out: []SelItem): Result[Unit, lexdb_base.DbErr] {
     }
     if len(out) == 0 { return Ok(Unit{}) }
     let q = if len(s.alias) > 0 { s.alias.toStr() } else { lexdb_sql.baseName(&s.table) }
+    try outputCheck(&out, s.kind, &q, &lexdb_sql.baseName(&s.table), &"")
     var items = out
     for i in 0..len(items) {
         if items[i].star {
-            if items[i].qual == "inserted" || items[i].qual == "deleted" { items[i].qual = q.clone() }
+            // (an UPDATE's DELETED.*: the old row's columns, as MERGE's)
+            if items[i].qual == "deleted" && s.kind == S_UPDATE { items[i].qual = "\x01deleted" }
+            else if items[i].qual == "inserted" || items[i].qual == "deleted" { items[i].qual = q.clone() }
             continue
         }
         match replace(mut &items[i].expr, None) {
@@ -3015,6 +3215,60 @@ fn tsqlDml(s: mut &Stmt, out: []SelItem): Result[Unit, lexdb_base.DbErr] {
     }
     s.items = items
     return Ok(Unit{})
+}
+
+// What SQL Server's OUTPUT cannot name: the target by its name or alias (q, base: its table's name; it is INSERTED and
+// DELETED there), a MERGE source that only NOT MATCHED BY SOURCE reads (src), DELETED in an INSERT (4104 each), and
+// $action outside MERGE (207).
+fn outputCheck(items: &[]SelItem, kind: int, q: &str, base: &str, src: &str): Result[Unit, lexdb_base.DbErr] {
+    for it in items {
+        if it.star {
+            if len(it.qual) > 0 && it.qual[0] != '\x01' && outputBadQual(&it.qual, kind, q, base, src) { return Err(unbound(&(it.qual + ".*"))) }
+            continue
+        }
+        match &it.expr {
+            Some(x) {
+                let bad = outputBad(x, kind, q, base, src)
+                if bad == "$action" { return Err(lexdb_base.err("TS207", "Invalid column name '$action'.")) }
+                if len(bad) > 0 { return Err(unbound(&bad)) }
+            }
+            None {}
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn unbound(n: &str): lexdb_base.DbErr { return lexdb_base.err("TS4104", &("The multi-part identifier \"" + n + "\" could not be bound.")) }
+
+fn outputBadQual(t: &str, kind: int, q: &str, base: &str, src: &str): bool {
+    return (t == "deleted" && kind == S_INSERT) || t == q || t == base || (len(src) > 0 && t == src)
+}
+
+// The first name in x that OUTPUT cannot have (outputCheck), "" none.
+fn outputBad(x: &Expr, kind: int, q: &str, base: &str, src: &str): str {
+    match x {
+        Expr.Col(n, _) {
+            if n == "$action" { return if kind == S_MERGE { "" } else { n.toStr() } }
+            let d = strings.indexOf(n, ".", 0)
+            if d > 0 && outputBadQual(&n[0..d].toStr(), kind, q, base, src) { return n.toStr() }
+            return ""
+        }
+        Expr.Unary(_, a) { return outputBad(&a, kind, q, base, src) }
+        Expr.Bin(_, a, b) {
+            let l = outputBad(&a, kind, q, base, src)
+            return if len(l) > 0 { l } else { outputBad(&b, kind, q, base, src) }
+        }
+        Expr.Cast(a, _) { return outputBad(&a, kind, q, base, src) }
+        Expr.IsNull(a, _) { return outputBad(&a, kind, q, base, src) }
+        Expr.Call(_, args, _) {
+            for a in args {
+                let r = outputBad(&a, kind, q, base, src)
+                if len(r) > 0 { return r }
+            }
+            return ""
+        }
+        else { return "" }
+    }
 }
 
 fn outputRefs(x: &Expr, q: &str, upd: bool): Expr {
@@ -5382,13 +5636,17 @@ fn (p: mut &P) insert(): Result[Stmt, lexdb_base.DbErr] {
     let paren = p.isKw("(") && p.parenQueryStart()
     if paren || p.isKw("select") {
         var q = lexdb_sql.newStmt(S_SELECT)
-        if paren { q = try p.parenSelect() } else {
-            p.pos += 1
-            q = try p.select()
-        }
+        // (T-SQL: its FROM may have a nested INSERT, UPDATE, DELETE or MERGE: nestedDml)
+        let nest = p.nest
+        if p.tsql && nest == NEST_NONE && p.depth == 0 { p.nest = NEST_OK }
+        if !paren { p.pos += 1 }
+        let qr = if paren { p.parenSelect() } else { p.select() }
+        p.nest = nest
+        q = try qr
         q.subs = replace(mut &p.subs, [])
         q.wins = replace(mut &p.wins, [])
         q.params = p.params
+        if p.tsql { try insertNested(mut &s, mut &q) }
         append(mut &s.inner, q)
         try p.onConflict(mut &s)
         if p.depth == 0 { try p.oraNoReturning() }
@@ -7226,7 +7484,11 @@ fn (p: mut &P) fromTrees(from: mut &[]FromItem, target: &str): Result[Unit, lexd
 // An UPDATE's FROM or a DELETE's USING list (fromTrees; T-SQL's target named).
 fn (p: mut &P) dmlFrom(s: mut &Stmt): Result[Unit, lexdb_base.DbErr] {
     let target = if p.tsql { s.table.clone() } else { "" }
-    return p.fromTrees(mut &s.from, &target)
+    let nest = p.nest
+    if p.nest != NEST_BODY { p.nest = NEST_JOIN }
+    let r = p.fromTrees(mut &s.from, &target)
+    p.nest = nest
+    return r
 }
 
 // One join tree (fromList's, up to a comma), its first item joined as join.
@@ -7392,6 +7654,8 @@ fn (p: mut &P) fromItem0(join: int): Result[FromItem, lexdb_base.DbErr] {
         return Ok(FromItem{table: "", alias: valias, join: join, on: None, sub: vi, cols: vcols, work: -1, lateral: false, using: [], natural: false, comma: false})
     }
     if p.acceptKw("(") {
+        // T-SQL: a nested INSERT, UPDATE, DELETE or MERGE ... OUTPUT
+        if p.tsql && (p.isKw("insert") || p.isKw("update") || p.isKw("delete") || p.isKw("merge")) { return p.nestedDml(join) }
         // a subquery in FROM
         if !p.isKw("select") && !p.isKw("with") && !p.parenQuery() { return p.parenTree(join) }
         let i = try p.subquery(SUB_FROM)
@@ -8461,7 +8725,11 @@ fn (p: mut &P) merge(): Result[Stmt, lexdb_base.DbErr] {
     try p.tableHints()
     if len(cols) > 0 { return Err(lexdb_base.err("42601", "syntax error at or near \"(\"")) }
     try p.expectKw("using")
-    append(mut &s.from, try p.fromItem(J_CROSS))
+    let nest = p.nest
+    if p.nest != NEST_BODY { p.nest = NEST_USING }
+    let src = p.fromItem(J_CROSS)
+    p.nest = nest
+    append(mut &s.from, try src)
     if p.ora && !(p.isKw("on") && p.peekAt(1).kind == T_OP && p.peekAt(1).text == "(") {
         return Err(lexdb_base.err("ORA00969", "missing ON keyword"))
     }
@@ -8641,6 +8909,10 @@ fn renameCall(x: &Expr, from: &str, to: &str): Expr {
 fn mergeOutput(s: mut &Stmt, out: []SelItem): Result[Unit, lexdb_base.DbErr] {
     if len(out) == 0 { return Ok(Unit{}) }
     let q = if len(s.alias) > 0 { s.alias.toStr() } else { lexdb_sql.baseName(&s.table) }
+    // (a source only NOT MATCHED BY SOURCE reads is not in OUTPUT's scope)
+    var bySource = len(s.merges) > 0
+    for c in s.merges { if c.when != MC_BY_SOURCE { bySource = false } }
+    try outputCheck(&out, S_MERGE, &q, &lexdb_sql.baseName(&s.table), &(if bySource && len(s.from) > 0 { s.from[0].alias.clone() } else { "" }))
     var items = out
     for i in 0..len(items) {
         if items[i].star {
@@ -10398,7 +10670,7 @@ pub fn oraSyntaxAt(sql: &str, nls: []str): str {
     let toks = match lexOra(sql, pgDialect(), true) { Ok(t) { t } Err(_) { return "" } }
     var tk = toks
     oraWordNames(mut &tk)
-    var p = P{toks: tk, pos: 0, params: 0, subs: [], ctes: [], nextCte: 0, inCte: [], depth: 0, seqs: [], wins: [], src: sql.toStr(), tsql: false, vars: [], spelled: "", ora: true, rnLimit: -1, nls: nls, mr: 0, udf: false}
+    var p = P{toks: tk, pos: 0, params: 0, subs: [], ctes: [], nextCte: 0, inCte: [], depth: 0, seqs: [], wins: [], src: sql.toStr(), tsql: false, vars: [], spelled: "", ora: true, rnLimit: -1, nls: nls, mr: 0, udf: false, nest: NEST_NONE}
     match p.statement() {
         Ok(_) { return "" }
         Err(e) {
@@ -10484,7 +10756,7 @@ fn parseIn(sql0: &str, ora: bool, nls: []str): Result[[]Stmt, lexdb_base.DbErr] 
         oraWordNames(mut &toks)
     }
     let sql = if len(rewritten) > 0 { &rewritten } else { sql0 }
-    var p = P{toks: toks, pos: 0, params: 0, subs: [], ctes: [], nextCte: 0, inCte: [], depth: 0, seqs: [], wins: [], src: sql.toStr(), tsql: false, vars: [], spelled: "", ora: ora, rnLimit: -1, nls: nls, mr: 0, udf: false}
+    var p = P{toks: toks, pos: 0, params: 0, subs: [], ctes: [], nextCte: 0, inCte: [], depth: 0, seqs: [], wins: [], src: sql.toStr(), tsql: false, vars: [], spelled: "", ora: ora, rnLimit: -1, nls: nls, mr: 0, udf: false, nest: NEST_NONE}
     var out: []Stmt = []
     while true {
         // (the parser's per-statement state is as P was made: reset after a ";", below, for the next; resetting it here
@@ -10559,7 +10831,7 @@ pub fn parseExpr(sql: &str): Result[Expr, lexdb_base.DbErr] {
         append(mut &toks, t.clone())
         i += 1
     }
-    var p = P{toks: toks, pos: 0, params: 0, subs: [], ctes: [], nextCte: 0, inCte: [], depth: 0, seqs: [], wins: [], src: sql.toStr(), tsql: false, vars: [], spelled: "", ora: false, rnLimit: -1, nls: [], mr: 0, udf: false}
+    var p = P{toks: toks, pos: 0, params: 0, subs: [], ctes: [], nextCte: 0, inCte: [], depth: 0, seqs: [], wins: [], src: sql.toStr(), tsql: false, vars: [], spelled: "", ora: false, rnLimit: -1, nls: [], mr: 0, udf: false, nest: NEST_NONE}
     let x = try p.expr()
     let t = p.peek().clone()
     if t.kind != T_EOF { return Err(near(&t)) }
@@ -10670,7 +10942,7 @@ pub fn tsqlParser(sql: &str, d: Dialect, vars: &[]str): Result[Parser, lexdb_bas
     let toks = try lexIn(sql, dt)
     var given: []str = []
     for v in vars { append(mut &given, v.clone()) }
-    return Ok(Parser{p: P{toks: toks, pos: 0, params: 0, subs: [], ctes: [], nextCte: 0, inCte: [], depth: 0, seqs: [], wins: [], src: sql.toStr(), tsql: true, vars: given, spelled: "", ora: false, rnLimit: -1, nls: [], mr: 0, udf: false}, lnAt: 0, lnN: 1})
+    return Ok(Parser{p: P{toks: toks, pos: 0, params: 0, subs: [], ctes: [], nextCte: 0, inCte: [], depth: 0, seqs: [], wins: [], src: sql.toStr(), tsql: true, vars: given, spelled: "", ora: false, rnLimit: -1, nls: [], mr: 0, udf: false, nest: NEST_NONE}, lnAt: 0, lnN: 1})
 }
 
 pub fn (q: &Parser) peek(): &Tok { return q.p.peek() }
