@@ -339,8 +339,8 @@ stage in its own worktree; the coordinator reviews, gates and merges it to main.
 | F3 | D3: the PG door | merged |
 | F4 | the store's clone (5.3) | merged |
 | F5 | forks: TEMPLATE, TEMPORARY, RESET, lexdb_fork | merged |
-| F6 | D4 + D7: the TDS door, AS COPY OF, snapshots | next |
-| F7 | D5 + D9: the TNS door, SNAPSHOT COPY | |
+| F6 | D4: the TDS door, AS COPY OF, snapshots (D7 cross-database reads not yet) | merged |
+| F7 | D5 + D9: the TNS door, SNAPSHOT COPY | next |
 | F6b | D6: privileges | |
 | F8 | documentation | |
 
@@ -530,3 +530,50 @@ The user's options as first offered are in this file's history (b46254b6).
   - Suite 452/452; TPC-H 22/22 equal, total 1.003.
   - Per statement against F4: prepared statements level; a text point select
     +24 (the parse-time check).
+
+### F6: SQL Server's door (2026-11-30)
+
+- **The login.** It attaches the session to LOGIN7's database (Initial
+  Catalog; "" and master the default one); any refusal is 4060. The login's
+  answer names the session's database (ENVCHANGE 1, INFO 5701).
+- **USE.** master is the default database; tempdb, model and msdb are 916.
+  Otherwise USE is `Session.useDatabase`: a missing database is 911, a refusal
+  916. ENVCHANGE 1 carries the new name and the one before.
+- **Statements.**
+  - `CREATE DATABASE` with T-SQL's forms (file specs, CONTAINMENT, COLLATE and
+    WITH options read; the collation kept).
+  - `CREATE DATABASE x AS COPY OF [server.]src` (Azure SQL's form): a fork.
+  - `CREATE DATABASE s ON (...) AS SNAPSHOT OF src`: a read-only fork.
+    `Session.setDatabase` makes its sessions read-only (`roDefault` and the
+    store handle's `ro`), so writes are 3906.
+  - `RESTORE DATABASE src FROM DATABASE_SNAPSHOT = 's'`: src put back to the
+    snapshot's state, as RESET does, its sessions kept (SQL Server makes them
+    leave first). A snapshot of another database is 3141, a missing one 3201,
+    one in a transaction 3021.
+  - `ALTER DATABASE {name | CURRENT} MODIFY NAME = new`.
+  - `DROP DATABASE [IF EXISTS] a [, b ...]`.
+- **Errors.** `lexdb_tsqlerr.dbErr` maps the database statements' errors to
+  SQL Server's numbers:
+  - 1801 exists; 226 in a transaction;
+  - 3701 drop missing; 3702 drop in use;
+  - 5011 alter missing; 5030 rename refused; 262 permission.
+
+  Messages that name a database name the session's.
+- **sys.databases** lists every database: its id, collation, is_read_only, and
+  a snapshot's source_database_id.
+- **Names in another database.** `db.schema.name`, `db..name` and
+  `server.db.schema.name` put a mark on the statement (`lexdb_sql.DB_MARK` in
+  seqNames). The door checks it when the statement runs (`lexdb_tsql.dbNamed`):
+  - the session's own database (or master in the default one) is read as
+    before;
+  - another existing one is 0A000 until cross-database reads (D7);
+  - a missing one is 911.
+
+  Before, the database part was dropped and the current database read.
+- **Not built.** Cross-database reads (D7), and answers recorded from SQL
+  Server 2022 for these statements (the numbers are the documented ones).
+- **Gates.** `tds_multidb.lxl` (login, USE, tables per database, names in other
+  databases, a login to a database and to a missing one, sys.databases, AS COPY
+  OF, a snapshot and RESTORE, MODIFY NAME, the drops); `tds_ddlgaps`
+  expectation updated (renaming the default database is lexdb's refusal); suite
+  453/453; per statement level with F5 (prepared and text).
