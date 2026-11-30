@@ -13326,5 +13326,66 @@ ACCESS METHOD both ways, kept through ADD, ALTER TYPE and DROP COLUMN; reopened 
 hand, sqlplus in the container), replica.py with `t` and `r` compressed (the replica reads T_ZLEAF pages). User
 documentation: docs/lexdb/compression.md, and each door's CREATE TABLE, ALTER TABLE and catalog pages.
 
-Not done: secondary indexes are not compressed; a zstd dictionary per column (about 12% more); compressing numbers;
-a partition's own setting (lexdb has no partitions).
+Not done: secondary indexes are not compressed; compressing numbers; a partition's own setting (lexdb has no
+partitions). The table's dictionary: 9.153.
+
+### 9.153 Compressed tables' dictionaries (2026-11-30)
+
+The user asked, after 9.152, whether text could compress better. Measured on three high-cardinality text columns
+(TPC-H's `l_comment`, Bluesky post texts and record URIs, in 4 KiB blocks): zstd-3 2.96 / 1.60 / 2.89x; with a 64 KiB
+dictionary trained per column 3.60 / 1.86 / 3.17x; LZ4 HC 2.17 / 1.19 / 1.81x; FSST (one table per column, a simple
+build) 3.08 / 1.41 / 2.17x; order-0 entropy 1.87 / 1.47 / 1.62x. Compressing only the text columns, each in its own
+frame, does not pay unless the text is unpacked only when read (keys and text frames unpacked at a read: 7.5 us a page
+against 8.0 for the whole page; the text left packed: 2.4 us, the keys alone), which reaches every column reader; the
+user chose a dictionary per table on the whole-page frame. On lineitem's pages: frames 15% smaller (16 KiB: 13%), trained
+on the first tenth of the table only (500 samples, 0.15 s; 2,000, 0.6 s and 0.2% more), unpacked 7% faster; compressed
+35% slower (34 against 25 us a page at level 3: level 1 with it is 25 us at 1.82x against 1.95x, kept at 3).
+
+**Kept in the catalog tree** (lexdb_zip `DICT_KEY`, `TREE_KEY`): a dictionary as rows of 1 KiB pieces ("\x02zdict\x00"
++ its id + "\x00" + the piece's number and the count, four digits each; a 64 KiB value would be stored apart, and
+the apply path sees only its stub), and "\x02ztree\x00" + the tree, its id. Logged, checkpointed and replicated as
+any row. The id is zstd's (ZDICT_getDictID, from the content): a frame names it, so the page format is 9.152's and a
+dictionary is the same in every process. The process's registry (lexdb_zip, `register`: a CDict and a DDict each)
+takes a dictionary when all its pieces are applied (`piece`; `Db.zipRow` from `applyPut` of tree 1, `Fol.apply` on a
+follower), when a store opens, before its log is replayed (`loadZipDicts`, after a count of the range: most stores
+have none, and a scan would read ahead), and when a follower adopts a base, before a snapshot can read its pages
+(`adopt`, `baseScan(-1, ...)` of the base not yet adopted: rows from before its checkpoint are in its pages only). A
+tree's row gives its spec `zdict` (`giveDict`; a tree whose dictionary is not yet whole waits, `zipWaiting`).
+
+**Safe with recovery:** a checkpoint compresses with its cut's copy of the specs (`CkCut.specs`); a spec has a
+dictionary only once its rows are applied, so the checkpoint that writes pages with it has its rows in its tree 1:
+recovery reads them before any page that names it. Dictionaries are never removed (pages of a dropped tree or of a
+fork may name one).
+
+**Trained** (`makeDict`: ZDICT_trainFromBuffer on a helper thread, at most 64 KiB and a tenth of the samples' bytes, at
+least 32 samples):
+- before a commit of 20,000 writes or more to a compressed table without one (`dictForLoad`, from `commit`): its rows,
+  as leaves of about 12 KB of rows encoded by column (`lexdb_rows.colBodyAny`), at most 512; committed first, so the
+  load's leaves are sized (the ratio is sampled again: `giveDict`) and compressed with it. COPY, INSERT ... SELECT, a
+  bulk load's first batch, and the rewrites of 9.152 (`rewrite` gives the new tree its spec before the commit);
+- after a checkpoint that brought a table's compressed leaves written without one to 64 (`wantDicts`), by a task of
+  its own (`zipTrainer`, beside the writer and the checkpointer: a checkpoint cannot commit, a commit may wait for
+  one): from its compressed leaves in memory. The leaves written before keep their frames until they change.
+
+**Measured** (lineitem SF1, one COPY, as 9.152's table; the server on CPUs 0-3):
+
+| | Plain | 9.152 | With its dictionary |
+|---|---:|---:|---:|
+| Data file | 346 MB | 207 MB | 175 MB |
+| Rows a page | 72 | 120 | 141.5 |
+| COPY / its checkpoint | 5.9 / 3.0 s | 5.5 / 3.7 s | 5.4 / 5.3 s |
+| Scan of three decimals, cold / warm | 332 / 55 ms | 443 / 41 ms | 379 / 39 ms |
+| Lookup p50, cold / warm | 0.248 / 0.018 ms | 0.208 / 0.018 ms | 0.204 / 0.018 ms |
+| 20,000 random updates / their checkpoint | 3.49 / 0.60 s | 3.36 / 1.18 s | 3.40 / 1.45 s |
+
+**A runtime bug found on the way** (e4644e9b): a par.map that began while a task was parked in a blocking C call left
+the workers allocating from the main thread's heap, unlocked (the allocator's mode was keyed on every parked call,
+rt_njobs, not on the maps, rt_npjobs): the trainer's ZDICT call on a helper during a parallel scan broke the heap.
+Not a zstd matter: libzstd's malloc is libc's. (A first reading blamed the helpers' allocations; unpacking was
+changed anyway to make each batch's context and output on the calling task, `lexdb_zip.newDCtx`, `Batch.out`.)
+
+**Tests:** `exec_zipdict` (a table loaded by one statement of 30,000 rows: its dictionary made before the commit,
+fewer pages than a table loaded in statements of 10,000, whose dictionary the trainer then makes; updates, deletes,
+inserts; reopened after a crash with the registry emptied, `lexdb_zip.forgetAll`: the dictionaries read back at open),
+replica.py (table `r` loaded with 25,000 rows: every compressed page names its dictionary; the replica, killed and
+started again, reads them). User documentation: docs/lexdb/compression.md, "The table's dictionary".

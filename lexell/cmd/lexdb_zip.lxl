@@ -1,6 +1,8 @@
 // lexdb_zip: zstd for compressed column leaves (design/lexdb.md 9.152,
 // lexdb_page T_ZLEAF): a leaf's page bytes packed into one zstd frame,
-// and back.
+// and back; and a compressed table's dictionary (9.153), trained on its
+// leaves, which a frame names by its id (zstd's, from the dictionary's
+// content: the same in every process), kept in the process's registry.
 //
 // Not for a par.map kernel: libzstd allocates with libc's malloc, and the
 // pool's threads are made by raw clone, without the TLS libc needs (the
@@ -8,25 +10,51 @@
 // these are not). The page decoders leave a compressed page to the caller
 // (lexdb_page.finishDecoded), which unpacks it on its own thread.
 //
-// Each call makes and frees its own context (ZSTD_compress,
-// ZSTD_decompress): no state is kept between calls, so any task may call.
+// Each call makes and frees its own context: no state is kept between
+// calls but the registry's dictionaries (read only once made), so any task
+// may call.
+
+import "task"
+import "strings"
 
 extern "zstd" fn ZSTD_compress(dst: mut &[byte], cap: int, src: &[byte], n: int, level: i32): u64
 extern "zstd" fn ZSTD_decompress(dst: mut &[byte], cap: int, src: &[byte], n: int): u64
 extern "zstd" fn ZSTD_compressBound(n: int): u64
 extern "zstd" fn ZSTD_isError(code: u64): u32
-// The same as ZSTD_decompress, run on a helper thread (lexdb sets LXL_HELPERS): several batches unpack at once
-extern "zstd" fn ZSTD_decompressBlocking(dst: mut &[byte], cap: int, src: &[byte], n: int): u64 as "ZSTD_decompress" blocking
+extern "zstd" fn ZSTD_createCDict(dict: &[byte], n: int, level: i32): ptr
+extern "zstd" fn ZSTD_createDDict(dict: &[byte], n: int): ptr
+extern "zstd" fn ZSTD_createCCtx(): ptr
+extern "zstd" fn ZSTD_freeCCtx(c: ptr): u64
+extern "zstd" fn ZSTD_compressCCtx(cctx: ptr, dst: mut &[byte], cap: int, src: &[byte], n: int, level: i32): u64
+extern "zstd" fn ZSTD_createDCtx(): ptr
+extern "zstd" fn ZSTD_freeDCtx(c: ptr): u64
+extern "zstd" fn ZSTD_compress_usingCDict(cctx: ptr, dst: mut &[byte], cap: int, src: &[byte], n: int, cdict: ptr): u64
+extern "zstd" fn ZSTD_decompress_usingDDict(dctx: ptr, dst: mut &[byte], cap: int, src: &[byte], n: int, ddict: ptr): u64
+extern "zstd" fn ZSTD_decompress_usingDDictBlocking(dctx: ptr, dst: mut &[byte], cap: int, src: &[byte], n: int, ddict: ptr): u64 as "ZSTD_decompress_usingDDict" blocking
+extern "zstd" fn ZSTD_getDictID_fromFrame(src: &[byte], n: int): u32
+// (on a helper thread: a fraction of a second, once per table)
+extern "zstd" fn ZDICT_trainFromBuffer(dst: mut &[byte], cap: int, samples: &[byte], sizes: &[int], nb: u32): u64 as "ZDICT_trainFromBuffer" blocking
+extern "zstd" fn ZDICT_isError(code: u64): u32
+extern "zstd" fn ZDICT_getDictID(dict: &[byte], n: int): u32
+// On a helper thread (lexdb sets LXL_HELPERS): several batches unpack at once, each with a context the caller made once
+// (newDCtx) for its frames.
+extern "zstd" fn ZSTD_decompressDCtxBlocking(dctx: ptr, dst: mut &[byte], cap: int, src: &[byte], n: int): u64 as "ZSTD_decompressDCtx" blocking
 
 // The level: 3, zstd's default. Level 1 took the lineitem pages 2% larger
 // for 13% less time; 6 and up cost more than they save (9.152).
 pub const LEVEL = 3
 
-// src[0..n]'s frame when it takes at most room bytes (-1: any size), else None.
-pub fn pack(src: &[]byte, n: int, room: int): Option[[]byte] {
+// src[0..n]'s frame when it takes at most room bytes (-1: any size), else
+// None; with dictionary dict (0 none; one not in the registry: none).
+pub fn pack(src: &[]byte, n: int, room: int, dict: int): Option[[]byte] {
     let cap = if room < 0 { int(ZSTD_compressBound(n)) } else { room }
     var out = array(if cap > 0 { cap } else { 1 }, byte(0))
-    let r = ZSTD_compress(mut &out, cap, src, n, i32(LEVEL))
+    var r = u64(0)
+    let e = if dict != 0 { find(dict) } else { None }
+    match e {
+        Some(x) { r = ZSTD_compress_usingCDict(cctx(), mut &out, cap, src, n, x.cd) }
+        None { r = ZSTD_compressCCtx(cctx(), mut &out, cap, src, n, i32(LEVEL)) }
+    }
     if ZSTD_isError(r) != 0 { return None }
     let z = int(r)
     if z == len(out) { return Some(out) }
@@ -38,20 +66,177 @@ pub fn pack(src: &[]byte, n: int, room: int): Option[[]byte] {
 pub fn unpack(src: &[byte], at: int, z: int, n: int): Option[[]byte] {
     if at < 0 || z <= 0 || at + z > len(src) || n <= 0 { return None }
     var out = array(n, byte(0))
-    let r = ZSTD_decompress(mut &out, n, &src[at..at + z], z)
+    let id = int(ZSTD_getDictID_fromFrame(&src[at..at + z], z))
+    var r = u64(0)
+    if id == 0 {
+        r = ZSTD_decompress(mut &out, n, &src[at..at + z], z)
+    } else {
+        match find(id) {
+            Some(x) {
+                let dc = ZSTD_createDCtx()
+                r = ZSTD_decompress_usingDDict(dc, mut &out, n, &src[at..at + z], z, x.dd)
+                let f = ZSTD_freeDCtx(dc)
+            }
+            None { return None }
+        }
+    }
     if ZSTD_isError(r) != 0 || int(r) != n { return None }
     return Some(out)
+}
+
+// The dictionary frame src[0..n] names (0 none).
+pub fn frameDict(src: &[byte], n: int): int { return int(ZSTD_getDictID_fromFrame(src, n)) }
+
+// ---- dictionaries (9.153)
+
+type ZEnt = record { id: int; cd: ptr; dd: ptr }
+// cc: a compression context made once and used again (compression runs on
+// the program's thread only: a checkpoint's, a commit's; never a helper's)
+type ZPiece = record { id: int; at: int; of: int; bytes: str }
+type ZReg = record { ents: []ZEnt; cc: ptr; pieces: []ZPiece }
+
+var REG: once task.Shared[ZReg]
+
+fn reg(): task.Shared[ZReg] {
+    if !REG.isSet() { REG.set(task.shared(ZReg{ents: [], cc: nullPtr(), pieces: []})) }
+    return REG.get().share()
+}
+
+fn find(id: int): Option[ZEnt] {
+    var out: Option[ZEnt] = None
+    reg().with(fn(r: mut &ZReg) {
+        for e in r.ents { if e.id == id { out = Some(ZEnt{id: e.id, cd: e.cd, dd: e.dd}) } }
+    })
+    return out
+}
+
+fn cctx(): ptr {
+    var c = nullPtr()
+    reg().with(fn(r: mut &ZReg) {
+        if isNull(r.cc) { r.cc = ZSTD_createCCtx() }
+        c = r.cc
+    })
+    return c
+}
+
+// A dictionary's rows (in a store's catalog tree, lexdb_store 9.153):
+// DICT_KEY + its id + "\x00" + the piece's number and their count (four
+// digits each), its bytes; TREE_KEY + a table's tree, the id of the
+// dictionary its leaves use.
+pub const DICT_KEY = "\x02zdict\x00"
+pub const TREE_KEY = "\x02ztree\x00"
+
+fn four(n: int): str {
+    let t = n.toStr()
+    return if len(t) >= 4 { t } else { strings.repeat("0", 4 - len(t)) + t }
+}
+
+// The key of dictionary id's piece at of of.
+pub fn pieceKey(id: int, at: int, of: int): str { return DICT_KEY + id.toStr() + "\x00" + four(at) + four(of) }
+
+// A dictionary's row (key, val) read or applied: kept until its pieces are
+// all there, then the dictionary registered. Its id when it is registered
+// (now or before), 0 else.
+pub fn piece(key: &str, val: &str): int {
+    if !strings.startsWith(key, DICT_KEY) { return 0 }
+    let rest = &key[len(DICT_KEY)..len(key)]
+    let z = strings.indexOf(rest, "\x00", 0)
+    if z < 0 || len(rest) < z + 9 { return 0 }
+    let id = strings.parseInt(&rest[0..z]).unwrapOr(0)
+    let at = strings.parseInt(&rest[z + 1..z + 5]).unwrapOr(-1)
+    let of = strings.parseInt(&rest[z + 5..z + 9]).unwrapOr(0)
+    if id == 0 || at < 0 || of <= 0 { return 0 }
+    if has(id) { return id }
+    var whole: []byte = []
+    reg().with(fn(r: mut &ZReg) {
+        var keep: []ZPiece = []
+        for p in r.pieces { if !(p.id == id && p.at == at) { append(mut &keep, ZPiece{id: p.id, at: p.at, of: p.of, bytes: p.bytes.clone()}) } }
+        append(mut &keep, ZPiece{id: id, at: at, of: of, bytes: val.toStr()})
+        var have = 0
+        for p in keep { if p.id == id { have += 1 } }
+        if have < of {
+            r.pieces = keep
+            return
+        }
+        for k in 0..of { for p in keep { if p.id == id && p.at == k { appendStr(mut &whole, &p.bytes) } } }
+        var rest2: []ZPiece = []
+        for p in keep { if p.id != id { append(mut &rest2, ZPiece{id: p.id, at: p.at, of: p.of, bytes: p.bytes.clone()}) } }
+        r.pieces = rest2
+    })
+    if len(whole) == 0 { return 0 }
+    return if register(&whole) == id { id } else { 0 }
+}
+
+// The registry emptied (a test's: a store opened again must find its
+// dictionaries itself). The contexts are not freed.
+pub fn forgetAll() {
+    reg().with(fn(r: mut &ZReg) {
+        r.ents = []
+        r.pieces = []
+    })
+}
+
+// Whether dictionary id is in the registry.
+pub fn has(id: int): bool { return find(id).isSome() }
+
+// Dictionary dict (its bytes) made usable, under its id; nothing when it is
+// there already. Its contexts live as long as the process (a few, 64 KiB
+// each). The id: the dictionary's own (dictId), 0 when it is not one.
+pub fn register(dict: &[]byte): int {
+    let id = dictId(dict)
+    if id == 0 || has(id) { return id }
+    let cd = ZSTD_createCDict(dict, len(dict), i32(LEVEL))
+    let dd = ZSTD_createDDict(dict, len(dict))
+    if isNull(cd) || isNull(dd) { return 0 }
+    reg().with(fn(r: mut &ZReg) {
+        var there = false
+        for e in r.ents { if e.id == id { there = true } }
+        if !there { append(mut &r.ents, ZEnt{id: id, cd: cd, dd: dd}) }
+    })
+    return id
+}
+
+// A dictionary's id (zstd's, from its content), 0 for bytes that are not one.
+pub fn dictId(dict: &[]byte): int { return if len(dict) < 8 { 0 } else { int(ZDICT_getDictID(dict, len(dict))) } }
+
+// A dictionary of at most cap bytes trained on samples (their bytes one
+// after another, sizes each one's), on a helper thread; None when zstd
+// cannot make one of them (too few, too small).
+pub fn train(samples: &[]byte, sizes: &[]int, cap: int): Option[[]byte] {
+    if len(sizes) == 0 { return None }
+    var out = array(cap, byte(0))
+    let r = ZDICT_trainFromBuffer(mut &out, cap, samples, sizes, u32(len(sizes)))
+    if ZDICT_isError(r) != 0 || int(r) <= 0 { return None }
+    return Some(strToBytes(&strFromBytes(&out[0..int(r)])))
 }
 
 // Frames one after another in src (zstd reads a run of frames as one), the
 // total bytes they hold: unpacked on a helper thread, None unless they give
 // exactly total bytes. lexdb_store.decodeChunks runs several at once.
-pub type Batch = record { pub src: []byte; pub total: int }
+// dict: the dictionary all its frames name (0 none); dctx: a context the
+// caller made (newDCtx) and frees after (freeDCtx); out: total bytes, which
+// the frames are unpacked into.
+pub type Batch = record { pub src: []byte; pub total: int; pub dict: int; pub dctx: ptr; pub out: []byte }
 
-pub fn unpackBatch(b: Batch): Option[[]byte] {
-    if b.total <= 0 || len(b.src) == 0 { return None }
-    var out = array(b.total, byte(0))
-    let r = ZSTD_decompressBlocking(mut &out, b.total, &b.src, len(b.src))
-    if ZSTD_isError(r) != 0 || int(r) != b.total { return None }
-    return Some(out)
+pub fn newDCtx(): ptr { return ZSTD_createDCtx() }
+pub fn freeDCtx(p: ptr) { let f = ZSTD_freeDCtx(p) }
+
+// The batch's frames unpacked into its out (the batch back, ok when they
+// gave exactly total bytes).
+pub type Unpacked = record { pub ok: bool; pub out: []byte }
+
+pub fn unpackBatch(b0: Batch): Unpacked {
+    var b = b0
+    if b.total <= 0 || len(b.src) == 0 || len(b.out) != b.total || isNull(b.dctx) { return Unpacked{ok: false, out: []} }
+    var r = u64(0)
+    if b.dict == 0 {
+        r = ZSTD_decompressDCtxBlocking(b.dctx, mut &b.out, b.total, &b.src, len(b.src))
+    } else {
+        match find(b.dict) {
+            Some(x) { r = ZSTD_decompress_usingDDictBlocking(b.dctx, mut &b.out, b.total, &b.src, len(b.src), x.dd) }
+            None { return Unpacked{ok: false, out: []} }
+        }
+    }
+    let ok = ZSTD_isError(r) == 0 && int(r) == b.total
+    return Unpacked{ok: ok, out: replace(mut &b.out, [])}
 }

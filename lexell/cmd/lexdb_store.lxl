@@ -257,6 +257,17 @@ pub type Db = record {
     pub colLeaves: int
     pub rowLeaves: int
     pub zipLeaves: int          // of colLeaves, those written compressed (9.152)
+    // Compressed tables' dictionaries (9.153): each table tree's (its id), the
+    // compressed leaves written per spec since (specZips), the trees whose
+    // dictionary the trainer is to make, its wake; dictionaries' pieces
+    // applied and not yet whole (zipPieces), a tree's dictionary named before
+    // the dictionary is (zipWaiting: tree, id pairs; its pieces wait in lexdb_zip)
+    treeDict: FastMap[int, int]
+    specZips: []int
+    dictWant: []int
+    dictWake: []task.Promise[Unit]
+    zipWaiting: []int
+    pub dictsMade: int
     colsOff: bool               // no column leaves written (setColumns)
     // per spec: a column leaf's page bytes per 1000 of its rows' T_FLEAF
     // bytes, as last sampled (0 not yet, -1 its rows did not encode), and
@@ -1778,45 +1789,62 @@ const ZIP_BATCHES = 4
 
 type ZipAt = value record { batch: int; at: int; k: int }
 
+fn hasIntIn(xs: &[]int, x: int): bool {
+    for y in xs { if y == x { return true } }
+    return false
+}
+
 fn unzipPages(all: mut &[]lexdb_page.DecodedPage, zi: &[]int, zp: &[]int): Result[Unit, lexdb_base.DbErr] {
     let n = len(zi)
     let nb = min(ZIP_BATCHES, (n + ZIP_BATCH_MIN - 1) / ZIP_BATCH_MIN)
     let per = (n + nb - 1) / nb
     var batches: []lexdb_zip.Batch = []
     var where: []ZipAt = withCapacity(n)
-    var k = 0
-    while k < n {
+    // the pages by their dictionary (one batch, one dictionary: 9.153), in their order within it
+    var dicts: []int = withCapacity(n)
+    for k0 in 0..n { append(mut &dicts, lexdb_page.zipFrameDict(&all[zi[k0]])) }
+    var order: []int = []
+    var seenD: []int = []
+    for d in dicts { if !hasIntIn(&seenD, d) { append(mut &seenD, d) } }
+    for d in seenD { for k0 in 0..n { if dicts[k0] == d { append(mut &order, k0) } } }
+    var o = 0
+    while o < n {
         var src: []byte = []
         var total = 0
         let bi = len(batches)
-        let end = min(k + per, n)
-        while k < end {
+        let d = dicts[order[o]]
+        var cnt = 0
+        while o < n && cnt < per && dicts[order[o]] == d {
+            let k = order[o]
             let got = lexdb_page.appendZipFrame(&all[zi[k]], mut &src)
             if got < 0 { return Err(lexdb_base.corrupt(&("page " + zp[k].toStr() + ": a compressed leaf's frame"))) }
             append(mut &where, ZipAt{batch: bi, at: total, k: k})
             total += got
-            k += 1
+            o += 1
+            cnt += 1
         }
-        append(mut &batches, lexdb_zip.Batch{src: src, total: total})
+        append(mut &batches, lexdb_zip.Batch{src: src, total: total, dict: d, dctx: lexdb_zip.newDCtx(), out: array(total, byte(0))})
     }
-    var outs: []Option[[]byte] = []
+    var ctxs: []ptr = []
+    for b in batches { append(mut &ctxs, b.dctx) }
+    var outs: []lexdb_zip.Unpacked = []
     var res: Result[Unit, lexdb_base.DbErr] = Ok(Unit{})
     task.scope(fn(sc: mut &task.Scope) {
-        var fs: []task.Future[Option[[]byte]] = []
+        var fs: []task.Future[lexdb_zip.Unpacked] = []
         while len(batches) > 0 { append(mut &fs, sc.start(lexdb_zip.unpackBatch, pop(mut &batches))) }
         match task.all(fs) {
             Ok(rs) { outs = rs }
             Err(_) { res = Err(lexdb_base.err(lexdb_base.S_INTERNAL, "load: an unpack was cancelled")) }
         }
     })
+    for c in ctxs { lexdb_zip.freeDCtx(c) }
     try res
     // (started from the end: pop above)
     var pays: [][]byte = []
     for i in 0..len(outs) {
-        match replace(mut &outs[len(outs) - 1 - i], None) {
-            Some(b) { append(mut &pays, b) }
-            None { return Err(lexdb_base.corrupt(&("pages " + zp[0].toStr() + "...: a compressed leaf's frame"))) }
-        }
+        let u = len(outs) - 1 - i
+        if !outs[u].ok { return Err(lexdb_base.corrupt(&("pages " + zp[0].toStr() + "...: a compressed leaf's frame (or its dictionary is not known)"))) }
+        append(mut &pays, replace(mut &outs[u].out, []))
     }
     let src: &[]lexdb_page.DecodedPage = all
     let paysV: &[][]byte = &pays
@@ -2519,6 +2547,7 @@ fn (db: mut &Db) applyPut(tree: int, key: &str, val: &str) {
     if tree == 1 {
         db.catGen += 1
         db.catSeq = db.seq
+        if len(key) > 2 && key[0] == 0x02 && key[1] == 0x7a { db.zipRow(key, val) }      // "\x02z...": a dictionary's row (9.153)
     }
     let d = db.descend(tree, key)
     if len(d.path) == 0 { return }       // no such tree (recovery replays a dropped tree's rows)
@@ -6652,6 +6681,8 @@ pub fn (st: &Store) commit(t0: Txn): Result[Unit, lexdb_base.DbErr] {
         if !ok { return Err(lexdb_base.conflict()) }
         return Ok(Unit{})
     }
+    // a load into a compressed table that has no dictionary: one made from its rows first (9.153)
+    if len(t.writes) >= ZDICT_LOAD_ROWS { st.dictForLoad(&t) }
     let r = st.commitLive(mut &t, true)
     st.endSnap(id)
     st.locks.release(lid, &held)            // after the commit: those woken read what it wrote
@@ -8025,7 +8056,10 @@ fn (db: mut &Db) leafBody(s: int, pages: &[]int, tree: int, zb: mut &str): str {
                         // its rows rewritten (9.114): a snapshot keeps them as they were
                         if lexdb_cols.converted() != c0 { db.willChange(s) }
                         db.colLeaves += 1
-                        if len(zb) > 0 { db.zipLeaves += 1 }
+                        if len(zb) > 0 {
+                            db.zipLeaves += 1
+                            db.specZips[i] += 1
+                        }
                         // a full leaf's ratio (leafRoom)
                         let size = db.pool[f].size
                         let pb = if len(zb) > 0 { lexdb_rows.ZHDR + len(zb) - 10 } else { lexdb_page.colPageBytes(&b, db.pool[f].count()) }
@@ -8060,7 +8094,7 @@ pub fn (st: &Store) setColSpec(tree: int, layouts: &[][]byte, fill: &str, fillOk
         match db.colSpecs.get(&tree) {
             Some(i) {
                 if lexdb_cols.sameSpec(&db.specs[i], layouts, fill, fillOk, zip) { return }
-                let given = lexdb_rows.Spec{layouts: copyLayouts(layouts), fill: fill.toStr(), fillOk: fillOk, zip: zip}
+                let given = lexdb_rows.Spec{layouts: copyLayouts(layouts), fill: fill.toStr(), fillOk: fillOk, zip: zip, zdict: db.treeDict.get(&tree).unwrapOr(0)}
                 if len(layouts) < len(db.specs[i].layouts) && lexdb_cols.extends(&given, &db.specs[i].layouts) {
                     // (an older catalog's layouts, but compression as given: the ALTER that changed it committed)
                     db.specs[i].zip = zip
@@ -8073,7 +8107,8 @@ pub fn (st: &Store) setColSpec(tree: int, layouts: &[][]byte, fill: &str, fillOk
             }
             None {
                 db.colSpecs.put(tree, len(db.specs))
-                append(mut &db.specs, lexdb_rows.Spec{layouts: copyLayouts(layouts), fill: fill.toStr(), fillOk: fillOk, zip: zip})
+                append(mut &db.specs, lexdb_rows.Spec{layouts: copyLayouts(layouts), fill: fill.toStr(), fillOk: fillOk, zip: zip, zdict: db.treeDict.get(&tree).unwrapOr(0)})
+                append(mut &db.specZips, 0)
                 append(mut &db.specRatio, 0)
                 append(mut &db.specSplits, 0)
             }
@@ -8112,7 +8147,7 @@ fn cutCounts(st: &Store): []int {
 // layouts: their rows did not all encode), and cut to fit (refit): 9.112.
 fn colCounts(st: &Store): []int {
     var out: []int = []
-    st.sh.with(fn(db: mut &Db) { out = [db.colLeaves, db.rowLeaves, db.refitCuts, db.zipLeaves] })
+    st.sh.with(fn(db: mut &Db) { out = [db.colLeaves, db.rowLeaves, db.refitCuts, db.zipLeaves, db.dictsMade] })
     return out
 }
 
@@ -8569,7 +8604,10 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
                     }
                     c.nodes[ci].body = body
                     c.nodes[ci].zb = replace(mut &encs[j].zb, "")
-                    if len(c.nodes[ci].zb) > 0 { db.zipLeaves += 1 }
+                    if len(c.nodes[ci].zb) > 0 {
+                        db.zipLeaves += 1
+                        if sp >= 0 && sp < len(db.specZips) { db.specZips[sp] += 1 }
+                    }
                 }
             })
             at = end
@@ -8667,6 +8705,8 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
         db.listPages = replace(mut &newLists, [])
         db.fileEnd = max(db.fileEnd, ckPages * PAGE)
         db.ckptRunning = false
+        // compressed tables that wrote enough leaves without a dictionary: the trainer makes theirs (9.153)
+        db.wantDicts(mut &woken)
         db.logSinceCkpt = 0
         db.checkpoints += 1
         db.maybeEvict()
@@ -8761,7 +8801,7 @@ fn (db: mut &Db) takeCut(): CkCut {
     c.chunk = max(if !db.fs.isReal() { db.cutChunk } else { min(db.cutChunk, CUT_CHUNK_TASK) }, 1)
     for i in 0..len(db.specs) {
         let sp = &db.specs[i]
-        append(mut &c.specs, lexdb_rows.Spec{layouts: copyLayouts(&sp.layouts), fill: sp.fill.toStr(), fillOk: sp.fillOk, zip: sp.zip})
+        append(mut &c.specs, lexdb_rows.Spec{layouts: copyLayouts(&sp.layouts), fill: sp.fill.toStr(), fillOk: sp.fillOk, zip: sp.zip, zdict: sp.zdict})
     }
     for i in 0..len(c.roots) { db.cutSlot(c.roots[i], c.ids[i], mut &c) }
     return c
@@ -8997,7 +9037,7 @@ fn encodeLeaf(j: &LeafJob, specs: &[]lexdb_rows.Spec, colsOn: bool, check: bool)
                 let b = n.colBodyBytes()
                 // a compressed table's leaf over a page of columns (read from a T_ZLEAF page, 9.152)
                 if lexdb_page.colPageBytes(&b, n.count()) > lexdb_page.PAGE {
-                    match lexdb_rows.zipBody(&b, n.count()) {
+                    match lexdb_rows.zipBody(&b, n.count(), specs[j.spec].zdict) {
                         Some(z) { return LeafEnc{body: b, kind: 1, conv: false, packed: None, zb: z} }
                         None { return LeafEnc{body: "", kind: 2, conv: false, packed: None, zb: ""} }
                     }
@@ -9156,6 +9196,264 @@ pub fn checkpointer(st: Store): int {
     return 0
 }
 
+// ---- compressed tables' dictionaries (design/lexdb.md 9.153)
+//
+// A compressed table's leaves are compressed with a zstd dictionary trained
+// on its own leaves, once enough of them have been written without one. The
+// dictionary is kept in the catalog tree (tree 1) as rows of ZDICT_PIECE
+// bytes, ZDICT_KEY + its id + "\x00" + the piece's number and the count
+// (both four digits), and the table's tree names it by ZTREE_KEY + the tree:
+// logged, checkpointed and replicated as any row, and read back into the
+// process's registry (lexdb_zip) when they are applied (zipRow) and when the
+// store opens, before its log is replayed (loadZipDicts). A frame names its
+// dictionary, so a page needs nothing more.
+//
+// A checkpoint compresses with the dictionary of the spec its cut copied
+// (CkCut.specs), which a tree has only once its row is applied: the
+// checkpoint that writes pages with a dictionary holds its rows too, so
+// recovery finds it before any page that needs it. Dictionaries are never
+// removed (64 KiB each): pages of a dropped table, or of a fork, may still
+// name one.
+pub const ZDICT_KEY = lexdb_zip.DICT_KEY
+pub const ZTREE_KEY = lexdb_zip.TREE_KEY
+const ZDICT_PIECE = 1024
+const ZDICT_BYTES = 65536           // a dictionary's bytes at most (16 KiB gave 13% smaller frames on lineitem, 64 KiB 14.8%)
+const ZDICT_MIN_LEAVES = 64          // compressed leaves written before one is made
+const ZDICT_SAMPLES = 512            // the leaves it is trained on, at most (500 on lineitem: 0.15 s, frames 14.6% smaller; 2,000: 0.6 s, 14.8%)
+const ZDICT_MIN_SAMPLES = 32
+
+// A row of tree 1 under "\x02z" applied (applyPut): a dictionary's piece,
+// registered when it has them all; a tree's dictionary, given to its spec.
+fn (db: mut &Db) zipRow(key: &str, val: &str) {
+    if strings.startsWith(key, ZDICT_KEY) {
+        let id = lexdb_zip.piece(key, val)
+        if id == 0 { return }
+        // a tree that named it before it was whole
+        var w = 0
+        while w + 1 < len(db.zipWaiting) {
+            if db.zipWaiting[w + 1] == id { db.giveDict(db.zipWaiting[w], id) }
+            w += 2
+        }
+        return
+    }
+    if strings.startsWith(key, ZTREE_KEY) {
+        let tree = strings.parseInt(&key[len(ZTREE_KEY)..len(key)]).unwrapOr(0)
+        let id = strings.parseInt(val).unwrapOr(0)
+        if tree <= 0 || id == 0 { return }
+        if lexdb_zip.has(id) { db.giveDict(tree, id) } else {
+            append(mut &db.zipWaiting, tree)
+            append(mut &db.zipWaiting, id)
+        }
+    }
+}
+
+// Tree's dictionary from now on: its spec's (a new ratio is sampled: frames are smaller with it).
+fn (db: mut &Db) giveDict(tree: int, id: int) {
+    db.treeDict.put(tree, id)
+    match db.colSpecs.get(&tree) {
+        Some(i) {
+            db.specs[i].zdict = id
+            db.specRatio[i] = 0
+        }
+        None {}
+    }
+}
+
+// At a checkpoint's end: the compressed tables with ZDICT_MIN_LEAVES
+// compressed leaves written and no dictionary, for the trainer.
+fn (db: mut &Db) wantDicts(woken: mut &[]task.Promise[Unit]) {
+    var any = false
+    for x in 0..db.colSpecs.size() {
+        let tree: int = db.colSpecs.keyAt(x)
+        let i: int = db.colSpecs.valAt(x)
+        if !db.specs[i].zip || db.specs[i].zdict != 0 || i >= len(db.specZips) || db.specZips[i] < ZDICT_MIN_LEAVES { continue }
+        if hasIntIn(&db.dictWant, tree) { continue }
+        db.specZips[i] = 0
+        append(mut &db.dictWant, tree)
+        any = true
+    }
+    if any { while len(db.dictWake) > 0 { append(woken, pop(mut &db.dictWake)) } }
+}
+
+// The dictionaries' rows in tree 1, read into the registry (at open). Counted
+// first (from the leaves' headers, nothing kept in the cache): most stores
+// have none, and a scan would read ahead (a store's tests may use tree 1).
+fn (st: &Store) loadZipDicts(): Result[Unit, lexdb_base.DbErr] {
+    var t = begin()
+    if (try st.countRange(mut &t, 1, &ZDICT_KEY, &(ZTREE_KEY + "\xff"))) == 0 { return Ok(Unit{}) }
+    var keys: []str = []
+    var vals: []str = []
+    try st.scan(mut &t, 1, &ZDICT_KEY, &(ZDICT_KEY + "\xff"), fn(e: &Entry): bool {
+        append(mut &keys, e.key.clone())
+        append(mut &vals, e.val.clone())
+        return true
+    })
+    try st.scan(mut &t, 1, &ZTREE_KEY, &(ZTREE_KEY + "\xff"), fn(e: &Entry): bool {
+        append(mut &keys, e.key.clone())
+        append(mut &vals, e.val.clone())
+        return true
+    })
+    st.sh.with(fn(db: mut &Db) { for i in 0..len(keys) { db.zipRow(&keys[i], &vals[i]) } })
+    return Ok(Unit{})
+}
+
+// Makes tree's dictionary from its compressed leaves in memory, and commits
+// it (its rows in tree 1): true when made. Nothing when the tree is not a
+// compressed table's, has one, or has too few leaves in memory.
+pub fn (st: &Store) trainDict(tree: int): Result[bool, lexdb_base.DbErr] {
+    if st.fo.isSome() || st.ro { return Ok(false) }
+    var pays: []byte = []
+    var sizes: []int = []
+    st.sh.with(fn(db: mut &Db) {
+        match db.colSpecs.get(&tree) {
+            Some(i) { if !db.specs[i].zip || db.specs[i].zdict != 0 { return } }
+            None { return }
+        }
+        let root = match db.trees.get(&tree) {
+            Some(r) { r }
+            None { return }
+        }
+        var stack = [root]
+        while len(stack) > 0 && len(sizes) < ZDICT_SAMPLES {
+            let s = pop(mut &stack)
+            if !db.meta[s].loaded { continue }
+            let f = db.meta[s].frame
+            if db.pool[f].leaf {
+                if db.pool[f].isCols() && db.pool[f].count() > 0 {
+                    var kl = 0
+                    let p = lexdb_rows.colPayload(&db.pool[f].colBodyBytes(), db.pool[f].count(), mut &kl)
+                    appendStr(mut &pays, &strFromBytes(&p))
+                    append(mut &sizes, len(p))
+                }
+                continue
+            }
+            for k in db.pool[f].kids { append(mut &stack, k) }
+        }
+    })
+    return st.makeDict(tree, &pays, &sizes)
+}
+
+// A dictionary trained on samples (their bytes one after another, sizes
+// each one's), committed as tree's: true when made.
+fn (st: &Store) makeDict(tree: int, pays: &[]byte, sizes: &[]int): Result[bool, lexdb_base.DbErr] {
+    if len(sizes) < ZDICT_MIN_SAMPLES { return Ok(false) }
+    let cap = min(ZDICT_BYTES, len(pays) / 10)
+    match lexdb_zip.train(pays, sizes, cap) {
+        Some(d) {
+            let id = lexdb_zip.dictId(&d)
+            if id == 0 { return Ok(false) }
+            var t = begin()
+            let of = (len(d) + ZDICT_PIECE - 1) / ZDICT_PIECE
+            for k in 0..of {
+                let piece = strFromBytes(&d[k * ZDICT_PIECE..min((k + 1) * ZDICT_PIECE, len(d))])
+                try t.put(1, &(lexdb_zip.pieceKey(id, k, of)), &piece)
+            }
+            try t.put(1, &(ZTREE_KEY + tree.toStr()), &id.toStr())
+            try st.commit(t)
+            st.sh.with(fn(db: mut &Db) { db.dictsMade += 1 })
+            return Ok(true)
+        }
+        None { return Ok(false) }
+    }
+}
+
+// A commit of at least ZDICT_LOAD_ROWS writes: for each compressed table
+// it writes that many rows of and that has no dictionary, one trained on
+// those rows (as leaves of about ZDICT_LEAF_BYTES of rows, encoded by
+// column) and committed before it, so that the load's leaves are sized and
+// compressed with it. A failure leaves the table without one (the trainer
+// may make it later).
+const ZDICT_LOAD_ROWS = 20000
+const ZDICT_LEAF_BYTES = 12000
+
+fn (st: &Store) dictForLoad(t: &Txn) {
+    if st.fo.isSome() || st.ro { return }
+    var cand: []int = []
+    var specs: []lexdb_rows.Spec = []
+    st.sh.with(fn(db: mut &Db) {
+        for x in 0..db.colSpecs.size() {
+            let tree: int = db.colSpecs.keyAt(x)
+            let i: int = db.colSpecs.valAt(x)
+            if !db.specs[i].zip || db.specs[i].zdict != 0 || db.treeDict.get(&tree).isSome() { continue }
+            append(mut &cand, tree)
+            append(mut &specs, lexdb_rows.Spec{layouts: copyLayouts(&db.specs[i].layouts), fill: db.specs[i].fill.toStr(), fillOk: db.specs[i].fillOk, zip: false, zdict: 0})
+        }
+    })
+    for c in 0..len(cand) {
+        let tree = cand[c]
+        var n = 0
+        for w in &t.writes { if w.tree == tree && w.op == OP_PUT && !marked(&w.val) { n += 1 } }
+        if n < ZDICT_LOAD_ROWS { continue }
+        var pays: []byte = []
+        var sizes: []int = []
+        var keys: []&str = []
+        var vals: []&str = []
+        var bytes = 0
+        for w in &t.writes {
+            if len(sizes) >= ZDICT_SAMPLES { break }
+            if w.tree != tree || w.op != OP_PUT || marked(&w.val) { continue }
+            append(mut &keys, &w.key)
+            append(mut &vals, &w.val)
+            bytes += len(w.key) + len(w.val) + 4
+            if bytes >= ZDICT_LEAF_BYTES {
+                match lexdb_rows.colBodyAny(&keys, &vals, &specs[c]) {
+                    Some(b) {
+                        var kl = 0
+                        let p = lexdb_rows.colPayload(&b, len(keys), mut &kl)
+                        appendStr(mut &pays, &strFromBytes(&p))
+                        append(mut &sizes, len(p))
+                    }
+                    None {}
+                }
+                keys = []
+                vals = []
+                bytes = 0
+            }
+        }
+        match st.makeDict(tree, &pays, &sizes) {
+            Ok(_) {}
+            Err(_) {}
+        }
+    }
+}
+
+// The dictionary trainer's loop: the trees a checkpoint asked for (wantDicts).
+pub fn zipTrainer(st: Store): int {
+    while true {
+        var stop = false
+        var trees: []int = []
+        var idle: []task.Future[Unit] = []
+        st.sh.with(fn(db: mut &Db) {
+            if db.closing || len(db.failed) > 0 {
+                stop = true
+                return
+            }
+            if len(db.dictWant) > 0 {
+                trees = replace(mut &db.dictWant, [])
+                return
+            }
+            let task.Handoff{promise: p, future: f} = task.promise[Unit]()
+            append(mut &db.dictWake, p)
+            append(mut &idle, f)
+        })
+        if stop { break }
+        if len(idle) > 0 {
+            match pop(mut &idle).wait() {
+                Ok(_) {}
+                Err(_) { break }
+            }
+            continue
+        }
+        for tree in trees {
+            match st.trainDict(tree) {
+                Ok(_) {}
+                Err(_) {}
+            }
+        }
+    }
+    return 0
+}
+
 // ---- the log directory's check (--log-dir, design/lexdb.md 9.124)
 //
 // A data directory made with a log directory has a small file, LOGDIR_MARK,
@@ -9305,7 +9603,7 @@ fn newDb(fs: lexdb_disk.Fs, logFs: lexdb_disk.Fs, data: lexdb_disk.File, opts: O
               segOff: m.replayOff, logSinceCkpt: 0, failed: [], closing: false, seq: 0, catGen: 1, catSeq: 0, treeSeq: newFastMap(), snaps: [], nextSnap: 0,
               hist: [], histCount: 0, histSlots: [], histAdded: 0, pruneMinSnap: -1, deferred: [], lateRelease: false, rootHist: [], lateRoots: 0, durableSeq: 0, flushedUpto: 0, holds: newFastMap(), holdCkpt: -1, holdSeg: -1, heldFree: [], changeWake: [], recent: [], recentAt: 0, recentBytes: 0, durWaits: [], nextDurWait: 0, lockRelSeq: 0, ckptCovers: m.covers, snapshots: 0, tooOld: 0, commits: 0,
               conflicts: 0, loads: 0, aheadReads: 0, aheadPages: 0, evictions: 0, flushes: 0, logBytes: 0, checkpoints: 0, pagesWritten: 0, held: 0, wholes: 0,
-              colSpecs: newFastMap(), specs: [], colLeaves: 0, rowLeaves: 0, zipLeaves: 0, colsOff: false,
+              colSpecs: newFastMap(), specs: [], colLeaves: 0, rowLeaves: 0, zipLeaves: 0, treeDict: newFastMap(), specZips: [], dictWant: [], dictWake: [], zipWaiting: [], dictsMade: 0, colsOff: false,
               specRatio: [], specSplits: [], refitCuts: 0, upgTree: [], upgKey: [], upgBudget: UPG_BUDGET, upgLeaves: 0, upgFailed: 0, ckptLocked: 0, cutRetries: 0, cutChunk: CUT_CHUNK, cutEnds: 0}
 }
 
@@ -9373,6 +9671,8 @@ fn openIn(fs: lexdb_disk.Fs, logFs: lexdb_disk.Fs, split: bool, opts: Options): 
         i += 2
     }
     let st = Store{sh: task.shared(db), fo: None, memo: lexdb_memo.newMemo(), locks: lexdb_locks.newLocks(), ro: false, id: nextStoreId()}
+    // the compressed tables' dictionaries, before a page that names one is read (9.153)
+    try st.loadZipDicts()
     try st.replay(&m)
     return Ok(st)
 }
@@ -9598,6 +9898,7 @@ pub fn (st: &Store) close() {
         db.closing = true
         while len(db.writerWake) > 0 { append(mut &wake, pop(mut &db.writerWake)) }
         while len(db.ckptWake) > 0 { append(mut &wake, pop(mut &db.ckptWake)) }
+        while len(db.dictWake) > 0 { append(mut &wake, pop(mut &db.dictWake)) }
         while len(db.durWaits) > 0 {
             let DurWait{id: _, p: p, onUnlock: _} = pop(mut &db.durWaits)
             append(mut &wake, p)
@@ -9928,6 +10229,7 @@ fn runWith[R](opened: Result[Store, lexdb_base.DbErr], f: &fn(Store): R): Result
     task.scope(fn(s: mut &task.Scope) {
         s.spawn(writer, st.share())
         s.spawn(checkpointer, st.share())
+        s.spawn(zipTrainer, st.share())
         append(mut &out, f(st.share()))
         st.close()
     })
@@ -10390,6 +10692,7 @@ fn (f: mut &Fol) apply(batch: int, w: &TxWrite) {
     if w.tree == 1 {
         f.catGen += 1
         f.catBatch = batch
+        if w.op == OP_PUT { let z = lexdb_zip.piece(&w.key, &w.val) }        // a compressed table's dictionary (9.153)
     }
     if w.tree == f.watched { f.watchedWrites += 1 }
     let e = len(f.eps) - 1
@@ -10576,6 +10879,16 @@ fn (fo: &Follower) checkMeta(): Result[Unit, lexdb_base.DbErr] {
 }
 
 fn (fo: &Follower) adopt() {
+    // the compressed tables' dictionaries of the base about to be adopted, before a snapshot can read its pages (9.153):
+    // those committed before its checkpoint are in its pages only (those after come in the log: Fol.apply)
+    var due = false
+    fo.sh.with(fn(f: mut &Fol) { due = len(f.next) > 0 && f.next[0].covers >= 0 && f.next[0].covers <= f.applied })
+    if due {
+        let r = fo.baseScan(-1, 1, &ZDICT_KEY, &(ZDICT_KEY + "\xff"), fn(e: &Entry): bool {
+            let z = lexdb_zip.piece(&e.key, &e.val)
+            return true
+        })
+    }
     fo.sh.with(fn(f: mut &Fol) {
         if len(f.next) > 0 && f.next[0].covers >= 0 && f.next[0].covers <= f.applied {
             append(mut &f.bases, pop(mut &f.next))
@@ -10934,6 +11247,7 @@ fn (fo: &Follower) baseGet(bi: int, tree: int, key: &str): Result[Option[str], l
 
 // The entries of the base's tree with keys in [from, to) (to "": to the
 // end), in order, while f gives true; as stored.
+// bi -1: the base not yet adopted (next[0]).
 fn (fo: &Follower) baseScan(bi: int, tree: int, from: &str, to: &str, f: &fn(&Entry): bool): Result[Unit, lexdb_base.DbErr] {
     var cursor = lexdb_base.own(from)
     while true {
@@ -10943,7 +11257,8 @@ fn (fo: &Follower) baseScan(bi: int, tree: int, from: &str, to: &str, f: &fn(&En
         var last = true
         var none = false
         fo.sh.with(fn(fl: mut &Fol) {
-            match fl.bases[bi].roots.get(&tree) {
+            let rootOf = if bi < 0 { fl.next[0].roots.get(&tree) } else { fl.bases[bi].roots.get(&tree) }
+            match rootOf {
                 Some(root) {
                     let st = fl.descend(root, &cursor, true)
                     if st.need >= 0 {

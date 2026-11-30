@@ -2,8 +2,8 @@
 
 A compressed table keeps more rows in each 4 KiB page of its data file: lexdb packs a leaf of the table's B+tree with
 two to three pages' worth of rows, encodes it a column at a time as it does any table, and stores it as one zstd frame
-on one page. TPC-H's `lineitem` takes 40% less disk; how much a table saves depends mostly on its text, since
-numbers are already packed tightly in every table.
+on one page, compressed with a dictionary trained on the table's own rows. TPC-H's `lineitem` takes 49% less disk;
+how much a table saves depends mostly on its text, since numbers are already packed tightly in every table.
 
 Compression is a property of the table, set when you create it or later with `ALTER TABLE`, in each door's own
 words:
@@ -25,23 +25,23 @@ the first read after a restart, with the file out of the operating system's cach
 
 | | Not compressed | Compressed |
 |---|---:|---:|
-| Table on disk | 346 MB | 207 MB (60%) |
-| Rows per page | 72 | 120 |
-| `COPY` | 5.5 s | 5.5 s |
-| Its checkpoint | 2.8 s | 3.7 s |
-| Scan, cold | 329 ms | 443 ms |
-| Scan, in memory | 49 ms | 41 ms |
-| Lookup by key, cold (median) | 0.24 ms | 0.21 ms |
+| Table on disk | 346 MB | 175 MB (51%) |
+| Rows per page | 72 | 142 |
+| `COPY` (with the dictionary's training) | 5.9 s | 5.4 s |
+| Its checkpoint | 3.0 s | 5.3 s |
+| Scan, cold | 332 ms | 379 ms |
+| Scan, in memory | 55 ms | 39 ms |
+| Lookup by key, cold (median) | 0.25 ms | 0.20 ms |
 | Lookup by key, in memory (median) | 0.018 ms | 0.018 ms |
-| 20,000 updates of random rows | 3.4 s | 3.4 s |
-| Their checkpoint | 0.6 s | 1.2 s |
+| 20,000 updates of random rows | 3.5 s | 3.4 s |
+| Their checkpoint | 0.6 s | 1.4 s |
 
 - **Reads from memory** are as fast as before, and scans a little faster: lexdb's cache holds a compressed leaf
   unpacked, and its leaves hold more rows each.
-- **Reads from disk** read fewer pages, and unpack each (several at once on lexdb's helper threads): a cold scan
-  costs about a third more on four cores; a lookup reads one page either way.
+- **Reads from disk** read half the pages, and unpack each (several at once on lexdb's helper threads): a cold
+  scan costs about 15% more on four cores; a lookup reads one page either way.
 - **Changes** cost the same while they run; the checkpoint that writes them compresses each changed leaf again,
-  about twice the work of a plain one. Tables that are mostly appended to, and read, gain the most.
+  two to three times the work of a plain one. Tables that are mostly appended to, and read, gain the most.
 - What compresses is mostly text: numbers and dates are already packed to their bits in every table. A table of
   numbers saves little.
 
@@ -153,6 +153,23 @@ to make a compressed copy and load it: `CREATE TABLE ... USING compressed`, then
 Oracle's `ALTER TABLE ... COMPRESS` rewrites nothing: leaves that change afterwards are written compressed, the
 others stay as they are until `MOVE`.
 
+## The table's dictionary
+
+zstd compresses a page much better with a dictionary of what the table's pages usually hold: on `lineitem` the
+frames are 15% smaller, so a page holds 142 rows instead of 120 (207 MB without one). lexdb trains each compressed
+table's dictionary (up to 64 KiB) from its own rows, once:
+
+- when one transaction writes 20,000 rows or more to a compressed table that has none (a `COPY`, an `INSERT ...
+  SELECT`, a bulk load's first batch, `ALTER TABLE ... SET ACCESS METHOD`, `REBUILD` or `MOVE`): from those rows,
+  before they are written, so the whole load is compressed with it;
+- otherwise, after a checkpoint has written 64 compressed leaves of the table without one: from its leaves in
+  memory, in the background. The leaves written before keep their compression until they change.
+
+Training takes a fraction of a second (0.15 s on `lineitem`'s sample). A dictionary is kept with the catalog, so it
+is logged, checkpointed, copied by backups and read by replicas like any catalog row; a page names the dictionary it
+was compressed with. Dictionaries are never removed: pages of a dropped table, or a fork's, may still name one, and
+each is at most 64 KiB.
+
 ## How it works
 
 The table's leaves are column leaves, as any table's are (see [architecture](architecture.md)), with two differences:
@@ -160,8 +177,9 @@ The table's leaves are column leaves, as any table's are (see [architecture](arc
 - **Room.** A leaf splits when its rows would no longer compress into one page, instead of when they no longer fit a
   page of columns. lexdb learns each table's compression ratio from the leaves it writes.
 - **The page.** A checkpoint writes a leaf that does not fit a plain page as a compressed one (a page of type
-  `T_ZLEAF`): its keys and columns, exactly as a plain column page holds them, in one zstd frame (level 3). Reading the
-  page gives back the same column leaf, so every reader, scan and lookup works on it unchanged.
+  `T_ZLEAF`): its keys and columns, exactly as a plain column page holds them, in one zstd frame (level 3, with the
+  table's dictionary). Reading the page gives back the same column leaf, so every reader, scan and lookup works on it
+  unchanged.
 
 Pages written this way are read only by a lexdb that knows them: an older lexdb reports them as damaged.
 

@@ -1,0 +1,158 @@
+// lexdb: compressed tables' dictionaries (design/lexdb.md 9.153). Tables z and n are compressed, p is not; all get the same
+// rows. z's come in one statement of 30,000 rows: a dictionary is trained on them and committed before them, and its leaves
+// are compressed with it. n's come in statements of 10,000 (fewer than a load's 20,000): its leaves have none, and after
+// the checkpoint that wrote 64 of them the trainer makes its dictionary. Every query gives the same on the three, row engine
+// and batches.
+// - z takes fewer pages than n (on this text, which compresses well without one, about 5% fewer; lineitem's 15%);
+//   two dictionaries are made.
+// - Rows changed after (updates, deletes, inserts) are written with them.
+// - Reopened after a crash with the process's registry emptied: the dictionaries are read back from the catalog tree
+//   before the log is replayed, and the queries give the same.
+// expect: loaded: z's dictionary true; z fewer pages than n true, n under half of p true; queries 8 of 8 the same
+// expect: trained: n's dictionary true
+// expect: changed: queries 8 of 8 the same
+// expect: reopened: queries 8 of 8 the same
+// expect: different 0
+import "strings"
+import "task"
+import "../../../cmd/lexdb_store"
+import "../../../cmd/lexdb_disk"
+import "../../../cmd/lexdb_exec"
+import "../../../cmd/lexdb_sql"
+import "../../../cmd/lexdb_cols"
+import "../../../cmd/lexdb_zip"
+
+var DIFF: int = 0
+
+fn q(s: mut &lexdb_exec.Session, sql: &str): str {
+    match s.exec(sql) {
+        Ok(rs) {
+            var out: []str = []
+            for r in rs {
+                if !r.hasRows { append(mut &out, r.tag.clone()) }
+                for row in r.rows {
+                    var vs: []str = []
+                    for v in row { append(mut &vs, lexdb_sql.text(&v)) }
+                    append(mut &out, strings.join(&vs, "|"))
+                }
+            }
+            return strings.join(&out, " ")
+        }
+        Err(e) { return "ERROR " + e.state + " " + e.msg }
+    }
+}
+
+fn all3(s: mut &lexdb_exec.Session, sql: &str) {
+    for t in ["z", "n", "p"] {
+        let r = q(s, &(strings.replaceAll(sql, "T", t)))
+        if strings.startsWith(&r, "ERROR") {
+            DIFF += 1
+            println("ERROR on " + t + ": " + sql + "\n  " + r)
+        }
+    }
+}
+
+fn queries(): []str {
+    return ["select count(*), sum(id), sum(a), count(t), sum(length(t)), sum(n) from T",
+            "select city, count(*), min(id), max(id) from T group by city order by 1",
+            "select id, a, t, city, n, d from T where id % 997 = 1 order by id",
+            "select count(*) from T where t like '%river%' and a < 50",
+            "select * from T where id = 4321",
+            "select id from T order by length(t) desc, id limit 5",
+            "select min(d), max(d), count(distinct d) from T",
+            "select id, t from T where t like '%note 12%' order by id limit 5"]
+}
+
+fn compare(s: mut &lexdb_exec.Session): int {
+    var same = 0
+    for x in queries() {
+        var ok = true
+        for mode in ["on", "off"] {
+            let m = q(s, &("set lexdb_batch = " + mode))
+            let a = q(s, &(strings.replaceAll(&x, "T", "z")))
+            let b = q(s, &(strings.replaceAll(&x, "T", "n")))
+            let c = q(s, &(strings.replaceAll(&x, "T", "p")))
+            if a != c || b != c || strings.startsWith(&c, "ERROR") {
+                ok = false
+                DIFF += 1
+                println("DIFFERENT (" + mode + "): " + x + "\n  z: " + a + "\n  n: " + b + "\n  p: " + c)
+            }
+        }
+        if ok { same += 1 }
+    }
+    let m = q(s, &"set lexdb_batch = on")
+    return same
+}
+
+fn pages(s: mut &lexdb_exec.Session, t: &str): int {
+    return strings.parseInt(&(q(s, &("select pg_relation_size('" + t + "')")))).unwrapOr(0) / 4096
+}
+
+// row g's values: text from a vocabulary, with a number in it (a column of many values)
+fn vals(lo: int, hi: int): str {
+    return "select g, g % 100, case when g % 11 = 0 then null else " +
+           "(array['alpha','beta','gamma','delta','note','river','stone','cloud'])[g % 8 + 1] || ' ' || " +
+           "(array['quick','slow','red','blue','old','new','tall','flat'])[(g / 8) % 8 + 1] || ' note ' || (g % 300) || ' ' || " +
+           "(array['river','stone','cloud','wind','rain','sun','moon','star'])[(g * 7) % 8 + 1] || ' of the ' || " +
+           "(array['north','south','east','west'])[(g / 3) % 4 + 1] end, " +
+           "(array['Paris','Rome','Oslo','Lima'])[g % 4 + 1], (g % 1000) + 0.25, date '2024-01-01' + (g % 400) from generate_series(" +
+           lo.toStr() + ", " + hi.toStr() + ") g"
+}
+
+fn opts(): lexdb_store.Options {
+    return lexdb_store.Options{cacheBytes: 64 * 1024 * 1024, segBytes: 16 * 1024 * 1024, ckptBytes: 8 * 1024 * 1024, snapNodes: 100000}
+}
+
+fn body(st: lexdb_store.Store) {
+    lexdb_exec.bootstrap(&st).unwrap()
+    var s = lexdb_exec.newSession(st.share())
+    for t in ["z", "n", "p"] {
+        let c = q(mut &s, &("create table " + t + " (id int primary key, a int, t text, city text, n numeric(10,2), d date)" +
+                           (if t == "p" { "" } else { " using compressed" })))
+    }
+    let made0 = lexdb_store.testHooks().colCounts(st)[4]
+    let i1 = q(mut &s, &("insert into z " + vals(1, 30000)))
+    let made1 = lexdb_store.testHooks().colCounts(st)[4]
+    for k in 0..3 {
+        let i2 = q(mut &s, &("insert into n " + vals(k * 10000 + 1, k * 10000 + 10000)))
+        let i3 = q(mut &s, &("insert into p " + vals(k * 10000 + 1, k * 10000 + 10000)))
+    }
+    st.checkpointAll().unwrap()
+    let pz = pages(mut &s, &"z")
+    let pn = pages(mut &s, &"n")
+    println("loaded: z's dictionary " + (made1 == made0 + 1).toStr() + "; z fewer pages than n " + (pz < pn).toStr() + ", n under half of p " + (pn * 2 < pages(mut &s, &"p")).toStr() +
+            "; queries " + compare(mut &s).toStr() + " of 8 the same")
+    // the trainer: n's dictionary, after the checkpoint that wrote its leaves
+    var tries = 0
+    while lexdb_store.testHooks().colCounts(st)[4] < made1 + 1 && tries < 1000 {
+        let y = task.yield()
+        tries += 1
+    }
+    println("trained: n's dictionary " + (lexdb_store.testHooks().colCounts(st)[4] == made1 + 1).toStr())
+    all3(mut &s, &"update T set t = t || ' and more', a = a + 1 where id % 7 = 0")
+    all3(mut &s, &"delete from T where id between 1000 and 1500")
+    all3(mut &s, &("insert into T " + vals(30001, 34000)))
+    st.checkpointAll().unwrap()
+    println("changed: queries " + compare(mut &s).toStr() + " of 8 the same")
+}
+
+fn main() {
+    lexdb_cols.setChecking(true)
+    let f = lexdb_disk.sim(43)
+    var crashed = f.share()
+    let r = lexdb_store.run(f.share(), opts(), fn(st: lexdb_store.Store): int {
+        body(st.share())
+        var s = lexdb_exec.newSession(st.share())
+        all3(mut &s, &"update T set n = n + 1 where id % 5 = 0")
+        crashed = f.crash(5)
+        return 0
+    })
+    lexdb_zip.forgetAll()
+    let r2 = lexdb_store.run(crashed, opts(), fn(st: lexdb_store.Store): int {
+        lexdb_exec.bootstrap(&st).unwrap()
+        var s = lexdb_exec.newSession(st.share())
+        println("reopened: queries " + compare(mut &s).toStr() + " of 8 the same")
+        return 0
+    })
+    println("different " + DIFF.toStr())
+}

@@ -533,6 +533,8 @@ def main():
     psql(mport, "create index t_g on t (g)")
     psql(mport, "create table u (id int primary key, name text)")
     psql(mport, "create table r (id int primary key, s text) using compressed")
+    # (one load of 25,000 rows: a dictionary is trained for r at its commit, which the replica reads from the catalog and the log: 9.153)
+    psql(mport, "insert into r select g, 'row ' || g || ' of the load, ' || (g % 97) || ' things noted' from generate_series(2000000, 2024999) g")
     psql(mport, "insert into r select i, repeat('r', 60) from generate_series(1, 30000) i")
     psql(mport, "insert into t select i, i % 97, i % 5, 'row ' || i from generate_series(1, 20000) i")
     replica.start()
