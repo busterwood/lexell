@@ -1,6 +1,6 @@
 # lexdb's JSON operators: speed (JSONBench)
 
-Status: stages 1, 2b and 4 (single core) built (2026-11-30); the plan to equal or beat PostgreSQL is section 4.
+Status: stages 1, 2b and 4, and steps 5a, 5c, 5d and 5f of section 4 built (2026-11-30, single core): JSONBench 1M sums 0.97 s against PostgreSQL's 2.17 s on one core and 1.90 s with 4 processes, every query ahead (section 5). 5b, 5e and 5g (parallel) are not built.
 
 ## 1. Where it started
 
@@ -200,3 +200,51 @@ On one core this is about 1.7x quicker than PostgreSQL in total, with each query
 - Point selects unchanged (instructions per statement, A/B).
 - JSONBench 1M after each step, boost off.
 - After 5f, the first 10M run: index-only and the dense fetch must hold at a table ten times the cache's share. Every result goes in design/lexdb-benchmarks.md.
+
+## 5. Built: steps 5a, 5c, 5d, 5f (2026-11-30)
+
+**Result** (`bench/jsonbench/run.sh`, boost off, warm median of 3; `964ddd28`; raw in `saved/results/2026-11-30-jsonbench/1m-stage5/`):
+
+| query | stage 4 | now | PG 1 core | PG 4 processes |
+|---|---:|---:|---:|---:|
+| Q1 | 605.0 | **96.0** | 373.3 | 110.1 |
+| Q2 | 1,419.1 | **167.9** | 814.1 | 812.7 |
+| Q3 | 1,706.4 | **480.7** | 714.5 | 711.7 |
+| Q4 | 213.3 | **99.3** | 123.1 | 122.9 |
+| Q5 | 387.4 | **130.1** | 143.5 | 143.5 |
+| total, ms | 4,331.2 | **974.0** | 2,168.5 | 1,900.9 |
+
+All on one core, all five answers PostgreSQL's.
+
+- **5a. JSON paths as batch columns** (`ae3d145a`).
+  - **What:** a `->>` path of a json or jsonb column, its keys constants (`jsonDerOf`), is read once per batch into a text column after the table's (`deriveJson`, `lexdb_json.pathTextInto`). Conditions, keys and calls then read it as any text column: no value per row, no copy of the document.
+  - **Errors:** `->>` raises none on a stored value, so every row of a batch is read before the conditions narrow it.
+  - **Keys:** a GROUP BY key the kernels do not run is grouped by its values (`BT_VALS`, a Gen, `encHashVal` as the row path groups); `exec_aggsets` now groups all 336 of its queries in batches.
+- **5d. IN lists on an index expression** (`ac877e0b`, `964ddd28`).
+  - **Lookups:** `exprInList` gives an index expression the lookup per value a column has (Q3: 588k rows, not the commit/create range's 954k), and an index's IN lookups read their rows in key order (`sortable`).
+  - **The prefix's text:** a lookup or equality range is a prefix's range (`hi = succ(lo)`), so every row of it has the parts `lo` holds whole (`scanPrefixTexts`). A JSON column that is such a part takes that text instead of a walk (Q3's collection: 509 to 395 ms).
+- **5c. Expression indexes read alone** (`d5b732b8`).
+  - **When:** every JSON column of a batch aggregate is a part of the index its range reads, and nothing else of the table is read. Then the batches are the index's entries (`lexdb_access.fillIxTexts`: the wanted text parts decoded, the others skipped by their codes).
+  - **Whole table:** a whole table's scan reads instead the whole of an index without a predicate that has every JSON column as a part (Q1: 306 to 75 ms).
+  - **Output rows:** a group's first row (the outputs' columns) is the row of the entry that made it, read by key. A document read after grouping only inside GROUP BY expressions of its paths (`condSafe`) is not read at all: the group keeps the first row's path texts, and its first row gets a document made from them (`jsonSynthPlan`, `jsonSynthDoc`, members in jsonb's order).
+  - **PostgreSQL:** it cannot read an expression index alone; this is most of Q2's lead (168 against 813 ms).
+- **5f. Typed nodes** (`ec58776b`).
+  - **The nodes:** `TextInt` (a text column cast to an integer), `TsMicros` (`'epoch' + interval of microseconds * n`, min and max only: `BSpec.tz`), `TzPart` (a key `extract(hour|minute FROM to_timestamp(n))` in the session's zone).
+  - **Past the fast path:** each node takes the row path's own function for the row (`castTo`, `binOp`, the key's generic step), so values and errors are the row path's.
+- **Top N over many groups** (`2bfb3ea5`).
+  - **Min and max:** `ORDER BY min(...)/max(...) LIMIT n` cuts the groups before their rows are made (an integer kernel, no NULL group).
+  - **An expression of the aggregates:** an ORDER BY expression of the aggregates alone (`TopAgg.keyExpr`) is evaluated per group from its accumulators (`finishKey`, `accsPeek`), and only the first n groups' rows are made (Q5: 206 to 108 ms).
+  - **Accumulators:** an accumulator's DISTINCT set is made at its first value.
+- **Checks:** `tests/lexdb/run/exec_jsoncols.lxl`, 72 queries, each run with batches on and off (the row engine as the reference):
+  - escapes, arrays, NULL and missing members, json and jsonb;
+  - casts' limits and errors, overflow past a timestamptz's range, another time zone;
+  - index reads in a transaction that inserted and deleted rows of the range;
+  - top-N over 20,000 groups with NULL groups, ties, NULLS FIRST and LAST, a second key, OFFSET.
+  - Counters show each new path ran. Suite 470/470 at each commit.
+
+**Not built:**
+- **5b (direction per step):** Q1 and Q2 no longer walk documents, and Q3's collection comes from the lookup. Walks remain for `time_us`, found from the end already.
+- **5e (dense fetch):** fetching rows by key is now the largest part of Q3 (about half) and of Q4 and Q5 (about a third).
+- **5g (parallel):** deferred by the user.
+- **EXPLAIN:** still names the path the planner chose, not the index the batches read alone.
+- **10M documents:** not yet run.

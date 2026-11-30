@@ -37,13 +37,12 @@ For a high-level introduction to LexDB's architecture, features, and performance
 | **Materialized view maintenance** (1M rows, 1 row) | **0.45–0.50 ms** (`FAST`) | 59–360 ms (`REFRESH`) | **118–735× faster** incremental updates; sketch MV build **210 vs 432 ms**; hot-key `realtime` **23,367 commits/s** |
 | **Durable OLTP updates** (1–32 clients) | up to **66.7k/s** (`pgbench`) / **58.1k/s** (`sysbench`) | 25.0k/s / 23.0k/s | **2.48–2.69×** (`pgbench`); **2.53–3.17×** (`sysbench` non-index); **1.59–2.91×** (`sysbench` indexed) |
 | **Point selects (3 read replicas, 32 clients)** | **475–480k/s** (`pgbench`) / **431.3k/s** (`sysbench`) | 321.3k/s / 334.1k/s (4 cores) | **1.48–1.49×** (`pgbench`, half the CPU/op); **1.29×** (`sysbench`, 42% less CPU); replica lag **0.17–0.20 ms** p50 / **0.34–0.37 ms** p99 |
-| **JSONBench 1M** (5 queries over one `JSONB` column) | 4.33 s (1 core) | 1.89 s (4 proc) / 2.15 s (1 core) | **2.3× slower** than 4-proc PG, **2.0×** 1-core PG (1.7–2.7× PG1 per query; answers match; was 37×); one core ([below](#jsonbench-1m-documents)) |
+| **JSONBench 1M** (5 queries over one `JSONB` column) | **0.97 s** (1 core) | 1.90 s (4 proc) / 2.17 s (1 core) | **1.95× faster** than 4-proc PG and **2.23×** than 1-core PG on one core; **5/5** queries ahead of both (Q2 **4.8×**, Q1 **3.9×** PG1); answers match ([below](#jsonbench-1m-documents)) |
 | **Bulk `\copy` loads** (5 cases, 1M–10M rows) | 0.30–3.18 s | 0.71–8.01 s | **1.27–2.53× faster** (`0.40–0.79×`) on all 5 workloads (`225–2,104 MB` peak RSS) |
 | **Property graphs — LDBC LSQB SF1** (9 queries, 22.2M edges, 1 core) | **8.63 s** (`0.12 s` Q6 / `0.87 s` Q1 / `1.50 s` Q9) | 98.1 s (PG1, 8/9) / 4.56 s (DuckPGQ+FK) / 105.0 s (Kùzu) / 156.0 s (Neo4j CE) | **#2 overall behind in-memory DuckPGQ+FK; #1 disk-backed DB** — geomean **7.42×** vs PG1, **3.66×** vs Kùzu (**12.16×** total), **14.51×** vs Neo4j CE (**18.07×** total); **#1 of all 5** on `Q6` (**4.63×** DuckPGQ+FK) ([full report](property-graphs.md#benchmark-2-ldbc-lsqb-sf01-and-sf1-5-engines)) |
 | **Property graphs — social suite** (11 queries, 1.1M edges, 1 core) | **487.6 ms** (`0.44 ms` G10 / `6.00 ms` G11 / `213.1 ms` G9) | 5,661 ms (PG1) / 962 ms (DuckPGQ) / 1,367 ms (Kùzu) | **Fastest total time of all 4** (**1.97×** DuckPGQ, **2.80×** Kùzu, **11.61×** PG1); geomean **7.57×** vs PG1, **2.97×** vs DuckPGQ, **5.68×** vs Kùzu ([full report](property-graphs.md#benchmark-1-social-network-graph-suite-11-queries-11m-edges)) |
 
-PostgreSQL is ahead on single-process multi-thread reads (before adding replicas), multi-statement read-write blocks, and
-queries over JSON documents ([JSONBench](#jsonbench-1m-documents)).
+PostgreSQL is ahead on single-process multi-thread reads (before adding replicas) and multi-statement read-write blocks.
 
 ## TPC-H derived (SF1)
 
@@ -194,16 +193,16 @@ Measured on a 1,000,000-row `fact_sales` star schema (`6` selective join pattern
 `bench/jsonbench/run.sh`: ClickHouse's [JSONBench](https://github.com/ClickHouse/ClickBench/tree/main/json), the usual
 comparison for analytics on JSON. One million Bluesky events in one `JSONB` column, with JSONBench's PostgreSQL DDL
 (`COMPRESSION lz4`, an index of five JSON expressions), load and five queries as published. Warm, median of 3, fixed
-clock, both servers on CPUs 0–3; main, 2026-11-30. All five answers match PostgreSQL's.
+clock, both servers on CPUs 0–3; LexDB on one core; main `964ddd28`, 2026-11-30. All five answers match PostgreSQL's.
 
-| Query | LexDB | PG 1 core | PG 4 proc | LexDB / PG 4 proc |
-|---|---:|---:|---:|---:|
-| Q1 events per collection | 605.0 ms | 363.4 ms | 106.1 ms | 5.7× slower |
-| Q2 ... and distinct users, creates only | 1,419.1 ms | 791.8 ms | 785.5 ms | 1.8× slower |
-| Q3 creates per hour, three collections | 1,706.4 ms | 721.7 ms | 724.5 ms | 2.4× slower |
-| Q4 users' first posts | 213.3 ms | 124.2 ms | 124.7 ms | 1.7× slower |
-| Q5 users' longest activity spans | 387.4 ms | 144.3 ms | 145.2 ms | 2.7× slower |
-| **Total** | **4,331.2 ms** | 2,145.4 ms | 1,886.0 ms | **2.3× slower** |
+| Query | LexDB | PG 1 core | PG 4 proc | LexDB / PG 1 core | LexDB / PG 4 proc |
+|---|---:|---:|---:|---:|---:|
+| Q1 events per collection | **96.0 ms** | 373.3 ms | 110.1 ms | 0.26 | 0.87 |
+| Q2 ... and distinct users, creates only | **167.9 ms** | 814.1 ms | 812.7 ms | 0.21 | 0.21 |
+| Q3 creates per hour, three collections | **480.7 ms** | 714.5 ms | 711.7 ms | 0.67 | 0.68 |
+| Q4 users' first posts | **99.3 ms** | 123.1 ms | 122.9 ms | 0.81 | 0.81 |
+| Q5 users' longest activity spans | **130.1 ms** | 143.5 ms | 143.5 ms | 0.91 | 0.91 |
+| **Total** | **974.0 ms** | 2,168.5 ms | 1,900.9 ms | **0.45** | **0.51** |
 
 | | LexDB | PostgreSQL |
 |---|---:|---:|
@@ -215,8 +214,13 @@ clock, both servers on CPUs 0–3; main, 2026-11-30. All five answers match Post
 LexDB keeps a `jsonb` value as its canonical text. `->`, `->>`, `#>` and `#>>` find the member in that text without
 parsing the document, and a chain like `data -> 'commit' ->> 'collection'` is one walk. A row an expression index's
 equality range gives is not checked again against the conditions that chose it. Nested values are skipped 32 bytes at a time, and a long last key is looked for from its object's end.
-Together these took the five queries from 69.8 s to 4.3 s (see [design/lexdb-json.md](../../design/lexdb-json.md)). They still run on one core: the JSON
-operators are not yet in the parallel batch engine, the next step.
+In the batch engine a JSON path read as text is a column of the batch, read once per batch. When every path a
+query reads is a part of an expression index, the index's entries are read alone, with no document: PostgreSQL cannot
+read an expression index alone (Q1 reads the whole index instead of the table, Q2 its range). A path that is a part
+of an index lookup's prefix takes the lookup's value. Typed nodes evaluate `(x ->> 'k')::bigint`,
+`'epoch' + interval * n` and `extract(hour FROM to_timestamp(n))` per batch, and `ORDER BY ... LIMIT` over many
+groups makes the rows of the first groups only. Together these took the five queries from 69.8 s to 0.97 s, all on
+one core (see [design/lexdb-json.md](../../design/lexdb-json.md)).
 
 ## Analytic queries (35 queries, 1M rows)
 
