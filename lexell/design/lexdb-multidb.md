@@ -704,3 +704,64 @@ found.
   comparison before each catalog lookup.
 - **TPC-H** (SF1, against 267057ff, one run each): all 22 results equal; total
   0.995, geometric mean 1.002.
+
+### D2 (forks stage F2, 2026-11-30)
+
+- **Rows.** `lexdb_catalog.DbInfo` (`encDb`, `decDb`, `databasesIn`, `findDbIn`,
+  `dbOfCat`, `catTrees`), keys `\x02db\x00` name, `\x02dbnext`, `\x02dbgone\x00`
+  cat, all in GLOBAL. The default database needs no row: a store without one
+  reads as having it, so starting writes nothing and the log positions of
+  existing stores do not move.
+- **Statements** (`lexdb_dbs`, PostgreSQL's forms; `S_CREATE_DATABASE`,
+  `S_DROP_DATABASE`, `S_ALTER_DATABASE`).
+  - **CREATE DATABASE.** TEMPLATE is template0 or template1 until F5. ENCODING must
+    be UTF8, TABLESPACE `pg_default`, STRATEGY `wal_log` or `file_copy`; OID is
+    refused; the locale options are read and ignored.
+  - **ALTER DATABASE.** RENAME, OWNER, ALLOW_CONNECTIONS, CONNECTION LIMIT,
+    IS_TEMPLATE, and SET, RESET and SET FROM CURRENT. The SET defaults are applied
+    when a session attaches.
+  - **DROP DATABASE** [IF EXISTS] [WITH (FORCE)]. The trees are listed by
+    `lexdb_exec.dbTrees`: tables, indexes, skipping indexes and the
+    materialized views' delta trees, then the catalog tree. They are dropped in
+    commits of 256, and the sequences' values are deleted. `lexdb_dbs.startup`
+    finishes a drop that a crash left half done.
+  - **Owners.** The owner is the ACL row `d:` name in GLOBAL, written at CREATE
+    and checked by ALTER and DROP. CREATEDB and the database privileges are D6.
+- **Sessions.** `attach`, `useDatabase`, `database`, `databaseId` and `isDead`:
+  - `attach` and `useDatabase` give 3D000, 55000 and 53300 (superusers are
+    exempt from the limit).
+  - Connections are counted in the memo (`\x00dbconn\x00` id). The count is a
+    get and a put: two sessions entering at the same instant can miscount by
+    one, which only matters to DROP's "in use" check. An atomic `Memo.add` cost
+    every statement about 12 instructions through the compiler's inlining of
+    the memo's other calls.
+  - `dbCheck` runs at a statement's start in a database other than the
+    default one. If that database was dropped, it gives 57P01 and the session
+    is dead; if it was renamed, the session follows the new name.
+  - `current_database` and `current_catalog` are read from the memo per session
+    (`CAT_FNS`, type name).
+  - `pg_database` lists template1 (oid 1) and template0 (oid 4), then each
+    database (oid 16384 + id - 5, its owner, its options).
+  - `pg_database_size` counts each database's own trees.
+  - REINDEX DATABASE checks the name at run time.
+- **Background and startup.** These look in every database's catalog:
+  - autoanalyze (`autoLook` lists each database's tables, and `autoOne` runs in
+    that database);
+  - the materialized views' folding (`foldIn` per catalog);
+  - the "seen" flags for graphs, assertions and triggers
+    (`lexdb_catalog.anyInSomeDb`).
+- **Kept plans.** The store's fast catalog check (`fastCatMatch`, `catGenNow`)
+  serves any catalog tree. It reads tree 1's generation, which a database's
+  catalog changes move: `bumpCatalog` and the statistics' `bumpVersion` write
+  `\x02dbddl` there. A session moving to another catalog bumps it
+  (`Store.catalogSwitched`), so a kept plan never runs in another database.
+- **Not built (later stages).**
+  - PostgreSQL's three-part names, which go with T-SQL's in F6 (D4/D7).
+  - The PG door's database parameter (F3).
+  - Database privileges (D6).
+- **Gates** (against main 81348a27 = F1):
+  - **Tests:** `exec_multidb.lxl`; suite 449/449.
+  - **TPC-H:** 22/22 equal, total 0.991.
+  - **Instructions per statement:** about +9 for every kind. They come from
+    `runStmt` growing (the dispatch and the database check), through the
+    compiler's inlining; a version with the check in `runIn` measured +25.

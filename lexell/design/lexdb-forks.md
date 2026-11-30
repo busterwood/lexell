@@ -335,8 +335,8 @@ stage in its own worktree; the coordinator reviews, gates and merges it to main.
 | Stage | Content | Status |
 |---|---|---|
 | F1 | D1: catalog routing, no behaviour change | merged 3b6d6ff0 |
-| F2 | D2: databases in the engine, PG syntax | in progress |
-| F3 | D3: the PG door | |
+| F2 | D2: databases in the engine, PG syntax | merged |
+| F3 | D3: the PG door | next |
 | F4 | the store's clone (5.3) | |
 | F5 | forks: TEMPLATE, TEMPORARY, RESET, lexdb_fork | |
 | F6 | D4 + D7: the TDS door, AS COPY OF, snapshots | |
