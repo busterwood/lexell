@@ -23,6 +23,7 @@ import "time"
 import "task"
 import "os"
 import "./lexdb_base"
+import "./lexdb_dbs"
 import "./lexdb_time"
 import "./lexdb_float"
 import "./lexdb_pgcat"
@@ -1198,6 +1199,8 @@ pub fn bootstrap(st: &lexdb_store.Store): Result[Unit, DbErr] {
     }
     // temporary objects left by a crash (9.96); a replica's go with the master's
     if !st.follower().isSome() { try dropLeftTemps(st) } else { lexdb_dialect.setReplica(true) }
+    // databases: the default one's row, and the drops a crash left half done (design/lexdb-multidb.md 2.3, 5.9)
+    if !st.follower().isSome() && !st.ro { try lexdb_dbs.startup(st) }
     try lexdb_graph.noteGraphs(st)          // (O22: a graph's name is taken for a table's, lexdb_graph.freeKey)
     return Ok(Unit{})
 }
@@ -14481,6 +14484,11 @@ pub type Session = record {
     roDefault: bool             // SET default_transaction_read_only (SET SESSION CHARACTERISTICS ... READ ONLY): its later transactions are read-only
     savedRc: []bool             // in a transaction block: rcDefault at its BEGIN
     cat: int                    // the catalog tree of its database (Txn.cat of its transactions; 1 the default database's): setUp
+    dbId: int                   // its database's number (5 the default one's) and name (design/lexdb-multidb.md 3.1)
+    dbName: str
+    dbSeen: int                 // Store.changes() when its database was last checked (dbCheck: dropped or renamed since)
+    dead: bool                  // its database was dropped: every statement is 57P01 (the door closes the connection)
+    counted: bool               // it counts in its database's connections (attach; close takes it off)
 }
 
 fn parseIsolation(v: &str): Result[bool, DbErr] {
@@ -14604,6 +14612,201 @@ pub fn (s: mut &Session) useCatalogTree(tree: int) {
     s.pathAt += 1
     s.fnGen = -1
     if len(s.txn) > 0 { s.txn[0].cat = tree }
+}
+
+// ---- databases (design/lexdb-multidb.md 3.1, 5.8; lexdb_dbs)
+
+fn dbConnKey(id: int): str { return "\x00dbconn\x00" + id.toStr() }
+fn dbNameKey(sess: int): str { return "\x00dbname\x00" + sess.toStr() }
+
+// The session's database's name, as written (current_database).
+pub fn (s: &Session) database(): str { return s.dbName.clone() }
+pub fn (s: &Session) databaseId(): int { return s.dbId }
+
+// The other sessions in database id.
+fn (s: &Session) othersIn(id: int): int {
+    let n = lexdb_base.num(&s.st.memo.get(&dbConnKey(id)).unwrapOr("0"))
+    return if id == s.dbId { n - 1 } else { n }
+}
+
+// The session joins database name ("" the default one) at its connection's start: it must exist, take connections, and
+// have room under its connection limit (superusers exempt). The checks of PostgreSQL's, with its states: 3D000, 55000, 53300.
+pub fn (s: mut &Session) attach(name: &str): Result[Unit, DbErr] { return s.enter(name, true) }
+
+// USE name (T-SQL) and SET CONTAINER (Oracle): as attach, leaving the database the session is in.
+pub fn (s: mut &Session) useDatabase(name: &str): Result[Unit, DbErr] { return s.enter(name, false) }
+
+fn (s: mut &Session) enter(name0: &str, first: bool): Result[Unit, DbErr] {
+    let name = if len(name0) == 0 || name0 == "postgres" { lexdb_catalog.DEFAULT_DB.toStr() } else { name0.toStr() }
+    if name == "template0" || name == "template1" { return Err(e("55000", &("database \"" + name + "\" is not currently accepting connections"))) }
+    var t = lexdb_store.begin()
+    t.sql.sess = s.id
+    let found = lexdb_catalog.findDbIn(&s.st, mut &t, &name)
+    let super = match lexdb_priv.whoNow(&s.st, mut &t) { Ok(w) { w.super } Err(_) { true } }
+    s.st.abort(t)
+    let d = match try found {
+        Some(x) { x }
+        None { return Err(lexdb_dbs.missing(&name)) }
+    }
+    if d.state != "r" { return Err(lexdb_dbs.missing(&name)) }
+    if !first && d.id == s.dbId { return Ok(Unit{}) }
+    let shown = if len(d.spell) > 0 { d.spell.clone() } else { d.name.clone() }
+    if !d.allowConn { return Err(e("55000", &("database \"" + shown + "\" is not currently accepting connections"))) }
+    let n = s.st.memo.add(&dbConnKey(d.id), 1)
+    if d.connLimit >= 0 && n > d.connLimit && !super {
+        let back = s.st.memo.add(&dbConnKey(d.id), -1)
+        return Err(e("53300", &("too many connections for database \"" + shown + "\"")))
+    }
+    if s.counted { let back = s.st.memo.add(&dbConnKey(s.dbId), -1) }
+    s.counted = true
+    s.setDatabase(&d)
+    if !first { s.setPath(&["public"]) }
+    for x in d.settings {
+        let z = strings.indexOf(&x, "\x1f", 0)
+        if z > 0 { let r = s.applySetting(&x[0..z], &x[z + 1..len(x)], false) }
+    }
+    return Ok(Unit{})
+}
+
+fn (s: mut &Session) setDatabase(d: &lexdb_catalog.DbInfo) {
+    s.dbId = d.id
+    s.dbName = if len(d.spell) > 0 { d.spell.clone() } else { d.name.clone() }
+    s.dbSeen = s.st.changes()
+    if d.cat == lexdb_catalog.CATALOG { s.st.memo.del(&dbNameKey(s.id)) } else { s.st.memo.put(&dbNameKey(s.id), &s.dbName) }
+    if d.cat != s.cat { s.useCatalogTree(d.cat) }
+}
+
+// At a statement's start in a database other than the default one: dropped since (57P01, the session dead), or renamed.
+fn (s: mut &Session) dbCheck(): Result[Unit, DbErr] {
+    if s.dead { return Err(e("57P01", "terminating connection due to administrator command")) }
+    let now = s.st.changes()
+    if now == s.dbSeen { return Ok(Unit{}) }
+    s.dbSeen = now
+    var t = lexdb_store.begin()
+    let r = lexdb_catalog.dbOfCat(&s.st, mut &t, s.cat)
+    s.st.abort(t)
+    match try r {
+        Some(d) {
+            if d.state == "r" {
+                let nm = if len(d.spell) > 0 { d.spell.clone() } else { d.name.clone() }
+                if nm != s.dbName {
+                    s.dbName = nm
+                    s.st.memo.put(&dbNameKey(s.id), &s.dbName)
+                }
+                return Ok(Unit{})
+            }
+        }
+        None {}
+    }
+    s.dead = true
+    if len(s.txn) > 0 {
+        let t0 = pop(mut &s.txn)
+        s.st.abort(t0)
+    }
+    return Err(e("57P01", "terminating connection due to administrator command"))
+}
+
+// Whether the session's database was dropped (its door closes the connection after the 57P01).
+pub fn (s: &Session) isDead(): bool { return s.dead }
+
+// CREATE, DROP and ALTER DATABASE (lexdb_dbs).
+fn (s: mut &Session) databaseStmt(stmt: &lexdb_sql.Stmt): Result[Res, DbErr] {
+    let what = if stmt.kind == lexdb_sql.S_CREATE_DATABASE { "CREATE DATABASE" } else if stmt.kind == lexdb_sql.S_DROP_DATABASE { "DROP DATABASE" } else { "ALTER DATABASE" }
+    if s.st.ro { return Err(e("25006", &("cannot execute " + what + " in a read-only transaction"))) }
+    let me = s.id
+    let cur = s.dbName.clone()
+    let curKey = strings.toLowerAscii(&cur)
+    let st = s.st.share()
+    let myDb = s.dbId
+    let others = fn(id: int): int {
+        let n = lexdb_base.num(&st.memo.get(&dbConnKey(id)).unwrapOr("0"))
+        return if id == myDb { n - 1 } else { n }
+    }
+    if stmt.kind == lexdb_sql.S_ALTER_DATABASE {
+        if len(s.txn) > 0 {
+            if s.failed { return Err(e("25P02", "current transaction is aborted, commands ignored until end of transaction block")) }
+            match lexdb_dbs.alter(&st, mut &s.txn[0], stmt, &curKey, others) {
+                Ok(_) { return Ok(tagOnly(what)) }
+                Err(x) {
+                    s.failed = true
+                    return Err(x)
+                }
+            }
+        }
+        var t = lexdb_store.begin()
+        s.setUp(mut &t)
+        match lexdb_dbs.alter(&st, mut &t, stmt, &curKey, others) {
+            Ok(_) {}
+            Err(x) {
+                st.abort(t)
+                return Err(x)
+            }
+        }
+        try st.commit(t)
+        return Ok(tagOnly(what))
+    }
+    if len(s.txn) > 0 {
+        s.failed = true
+        return Err(e("25001", &(what + " cannot run inside a transaction block")))
+    }
+    if stmt.kind == lexdb_sql.S_CREATE_DATABASE {
+        let d = try lexdb_dbs.create(&st, me, stmt)
+        return Ok(tagOnly(what))
+    }
+    let r = try lexdb_dbs.drop(&st, me, stmt, &curKey, others, fn(t: mut &lexdb_store.Txn, d: &lexdb_catalog.DbInfo): Result[[]int, DbErr] {
+        return dbTrees(&st, t, d, true)
+    })
+    if r == "skip" {
+        var nt = lexdb_store.begin()
+        nt.sql.sess = me
+        notice(&st, &nt, "00000", &("database \"" + stmt.table + "\" does not exist, skipping"), "")
+    }
+    return Ok(tagOnly(what))
+}
+
+// The trees database d's catalog names: its tables' and indexes' (a column store's companions go with them), its skipping
+// indexes' and its materialized views' delta trees. forget: its sequences' values (in GLOBAL's tree) are deleted in t.
+fn dbTrees(st: &lexdb_store.Store, t: mut &lexdb_store.Txn, d: &lexdb_catalog.DbInfo, forget: bool): Result[[]int, DbErr] {
+    let was = t.cat
+    t.cat = d.cat
+    var out: []int = []
+    let r = dbTreesIn(st, t, mut &out, forget)
+    t.cat = was
+    try r
+    return Ok(out)
+}
+
+fn dbTreesIn(st: &lexdb_store.Store, t: mut &lexdb_store.Txn, out: mut &[]int, forget: bool): Result[Unit, DbErr] {
+    for tb in try lexdb_catalog.allTables(st, t, lexdb_parse.parseExpr) {
+        if tb.tree > 0 { append(out, tb.tree) }
+        for ix in tb.indexes { if ix.tree > 0 { append(out, ix.tree) } }
+    }
+    var metas: []str = []
+    try lexdb_catalog.catRange(st, t, lexdb_catalog.SKIP_PRE, lexdb_catalog.SKIP_END, fn(en: &lexdb_store.Entry): bool {
+        append(mut &metas, en.val.clone())
+        return true
+    })
+    for m in metas {
+        match lexdb_skip.decMeta(&m) {
+            Some(sm) { if sm.tree > 0 { append(out, sm.tree) } }
+            None {}
+        }
+    }
+    var mvs: []str = []
+    try lexdb_catalog.catRange(st, t, lexdb_catalog.MV_PRE, lexdb_catalog.MV_END, fn(en: &lexdb_store.Entry): bool {
+        append(mut &mvs, en.val.clone())
+        return true
+    })
+    for m in mvs {
+        let mv = lexdb_mview.decMeta(&m)
+        if mv.deltaTree > 0 { append(out, mv.deltaTree) }
+    }
+    if forget {
+        for sq in try lexdb_catalog.allSeqs(st, t, &"") {
+            if len(sq.id) > 0 && sq.id[0] != 't' { t.del(try seqTree(st, t), &sq.id) }
+        }
+    }
+    return Ok(Unit{})
 }
 
 // A transaction ended without committing: if it changed temporary objects'
@@ -14863,7 +15066,7 @@ fn (s: &Session) waitLsn(stmt: &lexdb_sql.Stmt): Result[Res, DbErr] {
 pub fn parkedSession(st: lexdb_store.Store): Session {
     return Session{st: st, txn: [], failed: false, maxRecursion: MAX_RECURSION, maxSteps: MAX_MATCH_STEPS, timeoutMs: 0, dword: 0, maxMem: MAX_STATEMENT_MEM,
                    saved: [], readOnly: false, path: [], pathAt: 0, savedPath: [], id: 0, batch: true, rules: false, auto: true, rdel: true, saves: [], savedRoles: [],
-                   custom: [], savedCustom: [], localUndo: [], zone: lexdb_time.utc().clone(), savedZone: [], tmp: "", onCommit: [], fresh: false, fnGen: -1, fnNames: [], rcDefault: false, roDefault: false, savedRc: [], cat: 1}
+                   custom: [], savedCustom: [], localUndo: [], zone: lexdb_time.utc().clone(), savedZone: [], tmp: "", onCommit: [], fresh: false, fnGen: -1, fnNames: [], rcDefault: false, roDefault: false, savedRc: [], cat: 1, dbId: lexdb_catalog.DEFAULT_DB_ID, dbName: lexdb_catalog.DEFAULT_DB.toStr(), dbSeen: 0, dead: false, counted: false}
 }
 
 pub fn newSession(st: lexdb_store.Store): Session {
@@ -14872,7 +15075,7 @@ pub fn newSession(st: lexdb_store.Store): Session {
     st.memo.put(&"sessions", &id.toStr())
     return Session{st: st, txn: [], failed: false, maxRecursion: MAX_RECURSION, maxSteps: MAX_MATCH_STEPS, timeoutMs: 0, dword: id, maxMem: MAX_STATEMENT_MEM,
                    saved: [], readOnly: false, path: [], pathAt: 0, savedPath: [], id: id, batch: true, rules: false, auto: true, rdel: true, saves: [], savedRoles: [],
-                   custom: [], savedCustom: [], localUndo: [], zone: lexdb_time.utc().clone(), savedZone: [], tmp: "", onCommit: [], fresh: false, fnGen: -1, fnNames: [], rcDefault: false, roDefault: false, savedRc: [], cat: 1}
+                   custom: [], savedCustom: [], localUndo: [], zone: lexdb_time.utc().clone(), savedZone: [], tmp: "", onCommit: [], fresh: false, fnGen: -1, fnNames: [], rcDefault: false, roDefault: false, savedRc: [], cat: 1, dbId: lexdb_catalog.DEFAULT_DB_ID, dbName: lexdb_catalog.DEFAULT_DB.toStr(), dbSeen: 0, dead: false, counted: false}
 }
 
 // max_statement_mem's default.
@@ -14973,6 +15176,11 @@ pub fn (s: mut &Session) close() {
     }
     advRelease(&s.st, s.id, true)
     if s.cat != lexdb_catalog.CATALOG { s.st.memo.del(&catMemo(s.id)) }
+    if s.counted {
+        let left = s.st.memo.add(&dbConnKey(s.dbId), -1)
+        s.counted = false
+    }
+    if s.cat != lexdb_catalog.CATALOG { s.st.memo.del(&dbNameKey(s.id)) }
     s.st.memo.del(&collKey(s.id))
     s.st.memo.del(&identKey(s.id))
     s.st.memo.del(&noticeKey(s.id))
@@ -15760,8 +15968,10 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
             None {}
         }
     }
+    if s.dbId != lexdb_catalog.DEFAULT_DB_ID { try s.dbCheck() }        // (its database dropped or renamed since: 5.8)
     match stmt.kind {
         lexdb_sql.S_EMPTY { return Ok(tagOnly("")) }
+        lexdb_sql.S_CREATE_DATABASE, lexdb_sql.S_DROP_DATABASE, lexdb_sql.S_ALTER_DATABASE { return s.databaseStmt(stmt) }
         lexdb_sql.S_CALL { return s.callRoutine(stmt, params, ptypes) }
         lexdb_sql.S_SHOW {
             if stmt.table == lexdb_sql.WAIT_LSN { return s.waitLsn(stmt) }
@@ -21903,6 +22113,9 @@ fn callCat(name: &str, vs: &[]Val, se: &SeqEnv): Result[Option[Val], DbErr] {
         }
     }
     if name == "current_user" { return Ok(Some(Val.Text(catUser(se)))) }
+    if name == "current_database" || name == "current_catalog" {
+        return Ok(Some(Val.Text(se.st.memo.get(&dbNameKey(se.sess)).unwrapOr(lexdb_catalog.DEFAULT_DB.toStr()))))
+    }
     // the Oracle door's SYS_CONTEXT('USERENV', 'NETWORK_PROTOCOL'): tcps on a TLS connection
     if name == "#netproto" { return Ok(Some(Val.Text(if se.st.memo.get(&netKey(se.sess)).isSome() { "tcps" } else { "tcp" }))) }
     // PostgreSQL's SYSTEM_USER: "method:identity" of an authenticated login, NULL of a trusted one
@@ -22114,8 +22327,12 @@ fn catRows(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, rel: &str, tsqlIs:
     // (Oracle's NLS views show what ALTER SESSION set)
     let sets = if rel == "ora.NLS_SESSION_PARAMETERS" || rel == "ora.V_$NLS_PARAMETERS" { st.memo.get(&settingsKey(txn.sql.sess)).unwrapOr("") } else { "" }
     let verrs = try lexdb_viewdep.viewErrs(st, txn, rel, &snap, &viewCols)
+    let dbs = if rel == "pg_database" { try lexdb_catalog.databasesIn(st, txn, false) } else { [] }
+    var dbOwners: []str = []
+    if rel == "pg_database" { for d in dbs { append(mut &dbOwners, try lexdb_dbs.ownerOf(st, txn, &d.name)) } }
     var cq = CatView{snap: snap, roles: roles, sess: txn.sql.sess, mems: mems, used: used, cur: cur, who: who, whoSuper: whoSuper, dbopts: dbopts,
-                     replica: lexdb_standby.isReplica(st), sets: sets, verrs: verrs}
+                     replica: lexdb_standby.isReplica(st), sets: sets, verrs: verrs, dbs: dbs, dbOwners: dbOwners,
+                     db: st.memo.get(&dbNameKey(txn.sql.sess)).unwrapOr(lexdb_catalog.DEFAULT_DB.toStr())}
     if strings.startsWith(rel, "sys.") { return lexdb_syscat.viewRows(&cq, &rel[4..len(rel)]) }
     if strings.startsWith(rel, "ora.") { return lexdb_oracat.viewRows(&cq, &rel[4..len(rel)]) }
     var stats: FastMap[int, TabStat] = newFastMap()

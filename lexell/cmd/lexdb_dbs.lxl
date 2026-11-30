@@ -1,0 +1,320 @@
+// lexdb_dbs: databases (design/lexdb-multidb.md 2 to 5, design/lexdb-forks.md stage F2). CREATE, ALTER and DROP DATABASE on
+// the store: a database is a row in GLOBAL (lexdb_catalog.DbInfo) and a catalog tree of its own; its tables' and indexes'
+// trees are named by that catalog. A session's side (attaching, USE, the connections counted, a dropped database's sessions
+// ended) is lexdb_exec's.
+import "strings"
+import "./lexdb_base"
+import "./lexdb_store"
+import "./lexdb_catalog"
+import "./lexdb_priv"
+import "./lexdb_sql"
+
+type DbErr = lexdb_base.DbErr
+type DbInfo = lexdb_catalog.DbInfo
+type Stmt = lexdb_sql.Stmt
+
+fn e(state: &str, msg: &str): DbErr { return lexdb_base.err(state, msg) }
+
+// Names no database may take: the system databases of the three doors (they name the default one, or none).
+pub fn reserved(name: &str): bool {
+    return lexdb_base.hasStr(&["template0", "template1", "postgres", "master", "tempdb", "model", "msdb", "freepdb1", "cdb$root", "pdb$seed",
+                               lexdb_catalog.DEFAULT_DB], name)
+}
+
+// A template that stands for an empty database (O5): PostgreSQL's two, SQL Server's model.
+pub fn emptyTemplate(name: &str): bool { return name == "template0" || name == "template1" || name == "model" }
+
+fn parseBool(opt: &str, v: &str): Result[bool, DbErr] {
+    let w = strings.toLowerAscii(v)
+    if w == "true" || w == "on" || w == "1" || w == "yes" || w == "t" || w == "y" { return Ok(true) }
+    if w == "false" || w == "off" || w == "0" || w == "no" || w == "f" || w == "n" { return Ok(false) }
+    return Err(e("22023", &(opt + " requires a Boolean value")))
+}
+
+fn connLimit(v: &str): Result[int, DbErr] {
+    match strings.parseIntOpt(v) {
+        Some(n) {
+            if n < -1 || n > 2147483647 { return Err(e("22023", &("invalid connection limit: " + v))) }
+            return Ok(n)
+        }
+        None { return Err(e("22023", &("invalid connection limit: " + v))) }
+    }
+}
+
+fn exists(name: &str): DbErr { return e("42P04", &("database \"" + name + "\" already exists")) }
+pub fn missing(name: &str): DbErr { return e("3D000", &("database \"" + name + "\" does not exist")) }
+
+fn shown(d: &DbInfo): str { return if len(d.spell) > 0 { d.spell.clone() } else { d.name.clone() } }
+
+// A transaction of session sess on GLOBAL's rows (the session's role is its owner's and its checks').
+fn txnOf(sess: int): lexdb_store.Txn {
+    var t = lexdb_store.begin()
+    t.sql.sess = sess
+    return t
+}
+
+// Runs f in a transaction of its own, again after a serialization failure (two sessions making databases at once).
+fn retried(st: &lexdb_store.Store, sess: int, f: &fn(mut &lexdb_store.Txn): Result[str, DbErr]): Result[str, DbErr] {
+    var tries = 0
+    while true {
+        var t = txnOf(sess)
+        match f(mut &t) {
+            Ok(v) {
+                match st.commit(t) {
+                    Ok(_) { return Ok(v) }
+                    Err(x) {
+                        tries += 1
+                        if x.state != "40001" || tries >= 20 { return Err(x) }
+                    }
+                }
+            }
+            Err(x) {
+                st.abort(t)
+                return Err(x)
+            }
+        }
+    }
+    return Err(e("XX000", "unreachable"))
+}
+
+// The owner's check: the database's owner, a member of its role, or a superuser.
+fn needOwner(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, d: &DbInfo): Result[Unit, DbErr] {
+    let w = try lexdb_priv.whoNow(st, txn)
+    if w.super { return Ok(Unit{}) }
+    let a = try lexdb_priv.readAcl(st, txn, &("d:" + d.name))
+    if len(a.owner) == 0 || lexdb_base.hasStr(&w.roles, &a.owner) { return Ok(Unit{}) }
+    return Err(e("42501", &("must be owner of database " + shown(d))))
+}
+
+// The database's owner (pg_database.datdba), "" none recorded.
+pub fn ownerOf(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, name: &str): Result[str, DbErr] {
+    return Ok((try lexdb_priv.readAcl(st, txn, &("d:" + name))).owner)
+}
+
+// ---- CREATE DATABASE
+
+// Makes database s.table (PostgreSQL's options, 3.2): a ready database with an empty catalog. A TEMPLATE naming a real
+// database is a fork (stage F5); until then only the empty templates.
+pub fn create(st: &lexdb_store.Store, sess: int, s: &Stmt): Result[DbInfo, DbErr] {
+    let name = s.table.clone()
+    if len(name) == 0 || len(name) > 63 { return Err(e("42602", &("invalid database name \"" + name + "\""))) }
+    if reserved(&name) { return Err(exists(&name)) }
+    var d = lexdb_catalog.defaultDb()
+    d.name = name.clone()
+    d.spell = if s.alias != name && len(s.alias) > 0 { s.alias.clone() } else { "" }
+    var owner = ""
+    for o in s.names {
+        let c = strings.indexOf(&o, ":", 0)
+        let opt = o[0..c].toStr()
+        let v = o[c + 1..len(o)].toStr()
+        match opt {
+            "owner" { owner = if v == "current_user" || v == "current_role" || v == "session_user" { "" } else { v } }
+            "template" {
+                if !emptyTemplate(&v) && v != "default" {
+                    return Err(e("0A000", "lexdb: TEMPLATE must be template0 or template1 (a fork of a database comes with stage F5)"))
+                }
+            }
+            "encoding" {
+                let w = strings.toLowerAscii(&v)
+                if w != "utf8" && w != "utf-8" && w != "unicode" && w != "6" && w != "default" {
+                    return Err(e("0A000", &("lexdb: databases are UTF8; ENCODING " + v + " is not supported")))
+                }
+            }
+            "tablespace" { if v != "pg_default" && v != "default" { return Err(e("42704", &("tablespace \"" + v + "\" does not exist"))) } }
+            "allow_connections" { d.allowConn = try parseBool(&"allow_connections", &v) }
+            "is_template" { d.isTemplate = try parseBool(&"is_template", &v) }
+            "connection_limit" { d.connLimit = try connLimit(&v) }
+            "strategy" {
+                let w = strings.toLowerAscii(&v)
+                if w != "wal_log" && w != "file_copy" { return Err(e("22023", &("invalid create database strategy \"" + v + "\""))) }
+            }
+            "oid" { return Err(e("0A000", "lexdb: CREATE DATABASE ... OID is not supported")) }
+            else {}         // the locale options: lexdb is C everywhere
+        }
+    }
+    var made = d.clone()
+    let r = retried(st, sess, fn(t: mut &lexdb_store.Txn): Result[str, DbErr] {
+        if (try lexdb_catalog.findDbIn(st, t, &name)).isSome() { return Err(exists(&name)) }
+        if len(owner) > 0 && !(try lexdb_priv.roleExists(st, t, &owner)) { return Err(e("42704", &("role \"" + owner + "\" does not exist"))) }
+        let next = match try st.get(t, lexdb_catalog.GLOBAL, lexdb_catalog.DB_NEXT) {
+            Some(v) { lexdb_base.num(&v) }
+            None { lexdb_catalog.DEFAULT_DB_ID + 1 }
+        }
+        made.id = next
+        made.cat = st.createTree(t)
+        try t.put(lexdb_catalog.GLOBAL, lexdb_catalog.DB_NEXT, &((next + 1).toStr()))
+        try t.put(lexdb_catalog.GLOBAL, &(lexdb_catalog.dbKey(&name)), &(lexdb_catalog.encDb(&made)))
+        let who = if len(owner) > 0 { owner.clone() } else { lexdb_priv.currentRole(st, t.sql.sess) }
+        try lexdb_priv.writeAcl(t, &("d:" + name), &lexdb_catalog.Acl{owner: who, grants: [], set: false})
+        return Ok("")
+    })
+    try r
+    return Ok(made)
+}
+
+// ---- ALTER DATABASE
+
+// ALTER DATABASE s.table ... in transaction txn: cur is the session's database's name, others(id) the sessions in database id
+// other than this one.
+pub fn alter(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &Stmt, cur: &str, others: &fn(int): int): Result[Unit, DbErr] {
+    let name = s.table.clone()
+    if emptyTemplate(&name) { return Err(e("0A000", &("lexdb: database \"" + name + "\" is virtual and cannot be altered"))) }
+    let alias = if name == "postgres" { lexdb_catalog.DEFAULT_DB.toStr() } else { name.clone() }
+    var d = match try lexdb_catalog.findDbIn(st, txn, &alias) {
+        Some(x) { x }
+        None { return Err(missing(&name)) }
+    }
+    if d.state != "r" { return Err(missing(&name)) }
+    try needOwner(st, txn, &d)
+    let act = &s.names[0]
+    if strings.startsWith(act, "rename:") {
+        let to = act[7..len(act)].toStr()
+        if d.cat == lexdb_catalog.CATALOG { return Err(e("0A000", "lexdb: the default database cannot be dropped or renamed")) }
+        if d.name == cur { return Err(e("0A000", "current database cannot be renamed")) }
+        if len(to) == 0 || len(to) > 63 { return Err(e("42602", &("invalid database name \"" + to + "\""))) }
+        if reserved(&to) || (try lexdb_catalog.findDbIn(st, txn, &to)).isSome() { return Err(exists(&to)) }
+        let n = others(d.id)
+        if n > 0 { return Err(inUse(&d, n)) }
+        txn.del(lexdb_catalog.GLOBAL, &(lexdb_catalog.dbKey(&d.name)))
+        let a = try lexdb_priv.readAcl(st, txn, &("d:" + d.name))
+        lexdb_priv.dropAcl(txn, &("d:" + d.name))
+        try lexdb_priv.writeAcl(txn, &("d:" + to), &a)
+        d.spell = if len(s.spells) > 0 && s.spells[0] != to { s.spells[0].clone() } else { "" }
+        d.name = to
+        try txn.put(lexdb_catalog.GLOBAL, &(lexdb_catalog.dbKey(&d.name)), &(lexdb_catalog.encDb(&d)))
+        return Ok(Unit{})
+    }
+    if strings.startsWith(act, "owner:") {
+        var to = act[6..len(act)].toStr()
+        if to == "#current_user" || to == "#session_user" { to = lexdb_priv.currentRole(st, txn.sql.sess) }
+        if len(to) == 0 || !(try lexdb_priv.roleExists(st, txn, &to)) { return Err(e("42704", &("role \"" + to + "\" does not exist"))) }
+        var a = try lexdb_priv.readAcl(st, txn, &("d:" + d.name))
+        a.owner = to
+        try lexdb_priv.writeAcl(txn, &("d:" + d.name), &a)
+        return Ok(Unit{})
+    }
+    if strings.startsWith(act, "set:") || strings.startsWith(act, "reset:") || strings.startsWith(act, "setcurrent:") {
+        let set = strings.startsWith(act, "set:")
+        let body = act[strings.indexOf(act, ":", 0) + 1..len(act)].toStr()
+        let z = strings.indexOf(&body, "\x00", 0)
+        let param = if z >= 0 { body[0..z].toStr() } else { body.clone() }
+        var keep: []str = []
+        if !(strings.startsWith(act, "reset:") && param == "all") {
+            for x in d.settings { if !strings.startsWith(&x, &(param + "\x1f")) { append(mut &keep, x.clone()) } }
+        }
+        if set { append(mut &keep, param + "\x1f" + body[z + 1..len(body)]) }
+        d.settings = keep
+        try txn.put(lexdb_catalog.GLOBAL, &(lexdb_catalog.dbKey(&d.name)), &(lexdb_catalog.encDb(&d)))
+        return Ok(Unit{})
+    }
+    for o in s.names {
+        let c = strings.indexOf(&o, ":", 0)
+        let opt = o[0..c].toStr()
+        let v = o[c + 1..len(o)].toStr()
+        if opt == "allow_connections" { d.allowConn = try parseBool(&"allow_connections", &v) }
+        else if opt == "is_template" { d.isTemplate = try parseBool(&"is_template", &v) }
+        else if opt == "connection_limit" { d.connLimit = try connLimit(&v) }
+    }
+    try txn.put(lexdb_catalog.GLOBAL, &(lexdb_catalog.dbKey(&d.name)), &(lexdb_catalog.encDb(&d)))
+    return Ok(Unit{})
+}
+
+fn inUse(d: &DbInfo, n: int): DbErr {
+    var x = e("55006", &("database \"" + shown(d) + "\" is being accessed by other users"))
+    x.detail = if n == 1 { "There is 1 other session using the database." } else { "There are " + n.toStr() + " other sessions using the database." }
+    return x
+}
+
+// ---- DROP DATABASE
+
+// Drops database s.table (5.9): "" when it is gone, "skip" when IF EXISTS found none. cur is the session's database's name;
+// others(id) counts the other sessions in database id; trees(txn, d) lists the trees its catalog names (tables, indexes and
+// the rest; the catalog tree is added here) and forgets what it keeps in GLOBAL (its sequences' values) in txn.
+pub fn drop(st: &lexdb_store.Store, sess: int, s: &Stmt, cur: &str, others: &fn(int): int,
+            trees: &fn(mut &lexdb_store.Txn, &DbInfo): Result[[]int, DbErr]): Result[str, DbErr] {
+    let name = s.table.clone()
+    let force = len(s.names) > 0
+    if name == lexdb_catalog.DEFAULT_DB || name == "postgres" { return Err(e("0A000", "lexdb: the default database cannot be dropped or renamed")) }
+    if emptyTemplate(&name) { return Err(e("42809", "cannot drop a template database")) }
+    var cat = 0
+    let r = retried(st, sess, fn(t: mut &lexdb_store.Txn): Result[str, DbErr] {
+        let d = match try lexdb_catalog.findDbIn(st, t, &name) {
+            Some(x) { x }
+            None { return if s.ifFlag { Ok("skip") } else { Err(missing(&name)) } }
+        }
+        if d.state != "r" {
+            if s.ifFlag { return Ok("skip") }
+            return Err(missing(&name))
+        }
+        if d.name == cur { return Err(e("55006", "cannot drop the currently open database")) }
+        try needOwner(st, t, &d)
+        if d.isTemplate { return Err(e("42809", "cannot drop a template database")) }
+        let n = others(d.id)
+        if n > 0 && !force { return Err(inUse(&d, n)) }
+        var ts = try trees(t, &d)
+        append(mut &ts, d.cat)                  // the catalog tree last
+        t.del(lexdb_catalog.GLOBAL, &(lexdb_catalog.dbKey(&d.name)))
+        lexdb_priv.dropAcl(t, &("d:" + d.name))
+        try t.put(lexdb_catalog.GLOBAL, &(lexdb_catalog.DB_GONE + d.cat.toStr()), &(joinInts(&ts)))
+        cat = d.cat
+        return Ok("")
+    })
+    let what = try r
+    if what == "skip" { return Ok(what) }
+    try finishGone(st, cat)
+    return Ok("")
+}
+
+fn joinInts(xs: &[]int): str {
+    var b = ""
+    for i in 0..len(xs) {
+        if i > 0 { b.addByte(' ') }
+        b += &(xs[i].toStr())
+    }
+    return b
+}
+
+// The trees of a dropped database still to drop: in commits of at most 256, the row rewritten with what is left after each,
+// deleted with the last (a crash between them leaves the row, which bootstrap finishes: goneLeft).
+pub const GONE_CHUNK = 256
+
+pub fn finishGone(st: &lexdb_store.Store, cat: int): Result[Unit, DbErr] {
+    let key = lexdb_catalog.DB_GONE + cat.toStr()
+    while true {
+        var t = lexdb_store.begin()
+        let got = try st.get(mut &t, lexdb_catalog.GLOBAL, &key)
+        if got.isNone() {
+            st.abort(t)
+            return Ok(Unit{})
+        }
+        let v = got.unwrap()
+        var ids: []int = []
+        for w in strings.split(&v, " ") { if len(w) > 0 { append(mut &ids, lexdb_base.num(&w)) } }
+        let k = if len(ids) < GONE_CHUNK { len(ids) } else { GONE_CHUNK }
+        let have = st.trees()
+        for i in 0..k {
+            var there = false
+            for h in have { if h == ids[i] { there = true } }
+            if there { t.dropTree(ids[i]) }
+        }
+        var rest: []int = []
+        for i in k..len(ids) { append(mut &rest, ids[i]) }
+        if len(rest) == 0 { t.del(lexdb_catalog.GLOBAL, &key) } else { try t.put(lexdb_catalog.GLOBAL, &key, &(joinInts(&rest))) }
+        try st.commit(t)
+    }
+    return Ok(Unit{})
+}
+
+// At the start (lexdb_exec.bootstrap, a master only): the drops a crash left half done are finished. The default database
+// needs no row: a store without one reads as having it (lexdb_catalog.databasesIn, findDbIn), and starting writes nothing.
+pub fn startup(st: &lexdb_store.Store): Result[Unit, DbErr] {
+    var t = lexdb_store.begin()
+    var cats: []int = []
+    try st.scan(mut &t, lexdb_catalog.GLOBAL, lexdb_catalog.DB_GONE, "\x02dbgone\x01", fn(en: &lexdb_store.Entry): bool {
+        append(mut &cats, lexdb_base.num(&en.key[len(lexdb_catalog.DB_GONE)..len(en.key)]))
+        return true
+    })
+    st.abort(t)
+    for c in cats { try finishGone(st, c) }
+    return Ok(Unit{})
+}

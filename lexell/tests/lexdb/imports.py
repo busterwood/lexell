@@ -43,7 +43,7 @@ CMD = os.path.normpath(os.path.join(HERE, "..", "..", "cmd"))
 IMPORT = re.compile(r'import\s+"\./([A-Za-z0-9_]+)"')
 
 CORE = {
-    "lexdb_access", "lexdb_agg", "lexdb_base", "lexdb_bind", "lexdb_catalog", "lexdb_census", "lexdb_conerr", "lexdb_cols", "lexdb_dbopt", "lexdb_dialect", "lexdb_disk",
+    "lexdb_access", "lexdb_agg", "lexdb_base", "lexdb_bind", "lexdb_catalog", "lexdb_census", "lexdb_conerr", "lexdb_cols", "lexdb_dbopt", "lexdb_dbs", "lexdb_dialect", "lexdb_disk",
     "lexdb_enum", "lexdb_exec", "lexdb_fkconv", "lexdb_fkprobe", "lexdb_float", "lexdb_func", "lexdb_gen", "lexdb_held", "lexdb_ht", "lexdb_leafk", "lexdb_lib", "lexdb_like", "lexdb_token",
     "lexdb_locks", "lexdb_match", "lexdb_recur", "lexdb_recrun", "lexdb_recprobe", "lexdb_litint",
     "lexdb_memo", "lexdb_mview", "lexdb_newfn", "lexdb_nncon", "lexdb_nnalter", "lexdb_annot", "lexdb_csr", "lexdb_graph", "lexdb_assert", "lexdb_copyjson", "lexdb_json", "lexdb_oldnew", "lexdb_ops", "lexdb_vec", "lexdb_decfit",
@@ -143,7 +143,7 @@ PLAN_USERS = {"lexdb_pipe", "lexdb_exec", "lexdb_recprobe"}
 # protocol modules (the roles for authentication) import it.
 PRIV = "lexdb_priv"
 PRIV_MAY_IMPORT = {"lexdb_base", "lexdb_sql", "lexdb_store", "lexdb_catalog"}
-PRIV_USERS = {"lexdb_exec", "lexdb_wire", "lexdb_tds", "lexdb_tns"}
+PRIV_USERS = {"lexdb_exec", "lexdb_dbs", "lexdb_wire", "lexdb_tds", "lexdb_tns"}
 
 # How rows are put in order (lexdb_sort, design/lexdb-layers.md 6.2.3, slice
 # P3): the sort keys the pipeline's Sort and the row engine share. Values and
