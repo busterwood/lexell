@@ -340,8 +340,8 @@ stage in its own worktree; the coordinator reviews, gates and merges it to main.
 | F4 | the store's clone (5.3) | merged |
 | F5 | forks: TEMPLATE, TEMPORARY, RESET, lexdb_fork | merged |
 | F6 | D4: the TDS door, AS COPY OF, snapshots (D7 cross-database reads not yet) | merged |
-| F7 | D5 + D9: the TNS door, SNAPSHOT COPY | next |
-| F6b | D6: privileges | |
+| F7 | D5 + D9: the TNS door, SNAPSHOT COPY | merged |
+| F6b | D6: privileges | next |
 | F8 | documentation | |
 
 
@@ -577,3 +577,33 @@ The user's options as first offered are in this file's history (b46254b6).
   OF, a snapshot and RESTORE, MODIFY NAME, the drops); `tds_ddlgaps`
   expectation updated (renaming the default database is lexdb's refusal); suite
   453/453; per statement level with F5 (prepared and text).
+
+### F7: Oracle's door (2026-11-30)
+
+- **Services are databases.** A connect descriptor's SERVICE_NAME or SID
+  naming an existing database is that database. lexdb, freepdb1 and none are
+  the default one; any other name is REFUSE 12514, as before. The session
+  attaches at logon: ORA-01109 when the database is closed, ORA-00018 over its
+  limit, ORA-01045 otherwise.
+- **`ALTER SESSION SET CONTAINER = name`.** freepdb1, lexdb and cdb$root are
+  the default database. It is refused in an open transaction (ORA-65023), and a
+  missing database is ORA-65011. The session's schema becomes the user's own
+  again.
+- **SYS_CONTEXT('USERENV', ...)** CON_NAME and SERVICE_NAME are calls now
+  (`#con_name`, `#con_id`): FREEPDB1 and 3 in the default database, else its
+  name in capitals and its id - 2. CDB_NAME and DB_NAME stay LEXDB.
+- **Statements** (D9).
+  - `CREATE PLUGGABLE DATABASE x [...] [FROM src [@link] [SNAPSHOT COPY]]`: a
+    fork when FROM names a source, else an empty database. The ADMIN USER
+    clause, file name and storage clauses are read and set aside.
+  - `DROP PLUGGABLE DATABASE x [INCLUDING | KEEP DATAFILES]`.
+  - `ALTER PLUGGABLE DATABASE x OPEN [READ WRITE | READ ONLY] | CLOSE
+    [IMMEDIATE]`, which allow connections or not.
+  - Errors: ORA-65012 exists, ORA-65011 missing, ORA-65025 in use
+    (`lexdb_oratext.oraOf`).
+- **Not built.** V$PDBS (a view the catalog generator has not got) and
+  V$CONTAINERS rows per database; ADMIN USER making a user.
+- **Gates.** `tns_multidb.lxl` (CON_NAME/CON_ID, CREATE twice, a service per
+  database and a missing one, SET CONTAINER there, back and to a missing one,
+  SNAPSHOT COPY, CLOSE and OPEN, DROP); suite 454/454; per statement level with
+  F6.
