@@ -16,6 +16,7 @@ showcase, start with [LEXDB.md](../../../LEXDB.md). The storage internals and hi
 | [Driver & ORM compatibility](compatibility.md) | Verified compatibility matrix and reproducible test suite (`SQLAlchemy`, `Alembic`, `Django`, `EF Core`, `asyncpg`, `psycopg`, `pymssql`, `oracledb`, `ODP.NET`, `Knex`) across all three doors. |
 | [Performance](performance.md) | Full TPC-H, ClickBench, analytic, OLTP (`pgbench`/`sysbench`), materialized view, skipping index, property graph, and bulk load benchmarks. |
 | [Server options](server-options.md) | Every command-line option and environment variable, with defaults. |
+| [Databases, forks and test databases](databases.md) | Several databases per server; forks in milliseconds (`TEMPLATE`, `AS COPY OF`, `SNAPSHOT COPY`, `lexdb_fork`); `RESET`; temporary databases; recipes for integration tests. |
 | [Read replicas](replicas.md) | Replicas, routing per door, read-your-writes with `WAIT FOR LSN`. |
 | [Architecture](architecture.md) | The files, commits, checkpoints and recovery, from a user's point of view. |
 | [Transactions](transactions.md) | Isolation, how a transaction starts and ends in each door, retries. |

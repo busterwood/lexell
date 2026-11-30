@@ -43,7 +43,7 @@ NULL, zero, false or empty.
 
 ## Differences from PostgreSQL
 
-- There is one database; `CREATE DATABASE` is refused.
+- `pg_database` lists the server's databases ([CREATE DATABASE](create-database.md)); schemas are each database's.
 
 ## Examples
 
@@ -107,10 +107,12 @@ SELECT spcname FROM pg_tablespace ORDER BY oid;
 ```
 
 ```text
- datname |  owner   | encoding | datcollate | datallowconn | datconnlimit
----------+----------+----------+------------+--------------+--------------
- lexdb   | postgres | UTF8     | C          | t            |           -1
-(1 row)
+  datname  |  owner   | encoding | datcollate | datallowconn | datconnlimit
+-----------+----------+----------+------------+--------------+--------------
+ template1 | postgres | UTF8     | C          | t            |           -1
+ template0 | postgres | UTF8     | C          | f            |           -1
+ lexdb     | postgres | UTF8     | C          | t            |           -1
+(3 rows)
 
   spcname
 ------------

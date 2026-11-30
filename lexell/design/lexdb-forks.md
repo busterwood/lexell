@@ -342,7 +342,7 @@ stage in its own worktree; the coordinator reviews, gates and merges it to main.
 | F6 | D4: the TDS door, AS COPY OF, snapshots (D7 cross-database reads not yet) | merged |
 | F7 | D5 + D9: the TNS door, SNAPSHOT COPY | merged |
 | F6b | D6: privileges | next |
-| F8 | documentation | |
+| F8 | documentation | merged |
 
 
 - **F1 to F3. The parked design's D1, D2 and D3**: databases in the engine and the
@@ -607,3 +607,24 @@ The user's options as first offered are in this file's history (b46254b6).
   database and a missing one, SET CONTAINER there, back and to a missing one,
   SNAPSHOT COPY, CLOSE and OPEN, DROP); suite 454/454; per statement level with
   F6.
+
+### F8: documentation (2026-11-30)
+
+- **New pages.**
+  - The guide, `docs/lexdb/databases.md`: databases per door, forks, RESET,
+    temporary databases, recipes for pytest and xUnit, times, limits.
+  - PostgreSQL: CREATE, ALTER and DROP DATABASE.
+  - T-SQL: CREATE DATABASE, DROP DATABASE, RESTORE DATABASE.
+  - Oracle: CREATE, ALTER and DROP PLUGGABLE DATABASE.
+- **Updated pages.** USE, T-SQL's ALTER DATABASE (MODIFY NAME, RESET), Oracle's
+  ALTER SESSION (SET CONTAINER), the connect pages, server options
+  (`--strict-databases`), the overview, the catalog and session-function pages,
+  KNOWN-ISSUES, the indexes, and a section in LEXDB.md.
+- **RESET in all three dialects.** T-SQL's `ALTER DATABASE x RESET [FROM
+  SOURCE]` and Oracle's `ALTER PLUGGABLE DATABASE x RESET [FROM SOURCE]`, as the
+  design asked (tds_multidb, tns_multidb).
+- **Checked.** Every new and changed page's examples pass (check_examples). Of
+  the whole tree (1,720 examples), 15 differ, and they differ the same way with
+  the build from before F1 (267057ff): older drift, not from this work. The
+  docs tool now says "Pluggable database created." as SQL*Plus does.
+

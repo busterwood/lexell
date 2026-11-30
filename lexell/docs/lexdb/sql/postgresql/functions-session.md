@@ -33,8 +33,9 @@ pg_typeof ( value ) → regtype
 `current_schema`
 : The first schema of `search_path`, where a table made without a schema goes.
 
-`current_database`
-: The database's name, `lexdb`.
+`current_database`, `current_catalog`
+: The session's database's name: the one its connection named (`dbname=`), `lexdb` by default
+  (see [Databases, forks and test databases](../../databases.md)).
 
 `version`
 : lexdb's version string, `PostgreSQL 16.0 (lexdb 0.1)`.
@@ -63,7 +64,7 @@ pg_typeof ( value ) → regtype
 
 ## Differences from PostgreSQL
 
-- `current_catalog`, `current_schemas`, `pg_client_encoding`, `inet_server_port` (and the other `inet_*`),
+- `pg_client_encoding`, `inet_server_port` (and the other `inet_*`),
   `pg_postmaster_start_time`, `current_query` and `pg_my_temp_schema` do not exist (42883).
 - `current_schema` is the first schema of `search_path` even when it does not exist (PostgreSQL skips it).
 - `pg_typeof` returns text, and says `text` for `name`, `oid`, the `reg` types and enum values, and for a string
@@ -218,12 +219,15 @@ SELECT pg_typeof(1) AS a, pg_typeof(1.5) AS b, pg_typeof(now()) AS c, pg_typeof(
 <!-- example: postgresql -->
 ```sql
 SELECT current_setting('no.such');
-SELECT current_catalog;
+SELECT current_schemas(true);
 ```
 
 ```text
 ERROR:  unrecognized configuration parameter "no.such"
-ERROR:  function current_catalog with 0 arguments does not exist
+   current_schemas
+---------------------
+ {pg_catalog,public}
+(1 row)
 ```
 
 ## See also

@@ -15,8 +15,9 @@ TCP only. There is no separate listener process and no `listener.ora`: lexdb is 
 
 ## The protocol
 
-- **CONNECT** with a connect descriptor or Easy Connect. The service name (or SID) must be `lexdb` or `FREEPDB1`
-  (any case), or none. Another name is refused with ORA-12514. The read-only service names (`lexdb_ro`,
+- **CONNECT** with a connect descriptor or Easy Connect. The service name (or SID) is a pluggable database's name
+  ([CREATE PLUGGABLE DATABASE](../sql/oracle/create-pluggable-database.md)), or `lexdb` or `FREEPDB1` (any case) or
+  none for the default one. Another name is refused with ORA-12514. The read-only service names (`lexdb_ro`,
   `freepdb1_ro`) are redirected to a replica: see [replicas](../replicas.md#oracle).
 - **Thin drivers only.** Clients that use Oracle's client libraries (OCI, "thick" mode, SQL*Plus, Instant Client
   programs) do not work: they need Net Native Encryption and other negotiations lexdb does not have.

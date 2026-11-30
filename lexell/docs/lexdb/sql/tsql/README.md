@@ -52,6 +52,7 @@ This index lists everything the door takes today. Pages not written yet are list
 | [CREATE SEQUENCE](create-sequence.md), [ALTER SEQUENCE](alter-sequence.md), [DROP SEQUENCE](drop-sequence.md) | `NEXT VALUE FOR`. |
 | [CREATE ASSERTION](create-assertion.md), [DROP ASSERTION](drop-assertion.md) | The SQL standard's constraint across tables; lexdb's own here (SQL Server has none); `DEFERRABLE`. |
 | [CREATE PROPERTY GRAPH](create-property-graph.md), [DROP PROPERTY GRAPH](drop-property-graph.md) | SQL:2023 property graphs (SQL/PGQ; SQL Server has none), queried with [`GRAPH_TABLE`](graph-table.md). |
+| [CREATE DATABASE](create-database.md), [DROP DATABASE](drop-database.md), [RESTORE DATABASE](restore-database.md) | Databases; `AS COPY OF` forks one, `AS SNAPSHOT OF` and `RESTORE ... FROM DATABASE_SNAPSHOT`. |
 | [CREATE SCHEMA](create-schema.md), [DROP SCHEMA](drop-schema.md) | |
 | [ALTER DATABASE](alter-database.md) | `SET` options (most read and kept; `READ_ONLY`, `SINGLE_USER`, `OFFLINE` refused). |
 | [sp_rename](sp-rename.md) | Renames a table, column or index. |

@@ -106,8 +106,8 @@ service, libpq's and pgjdbc's `target_session_attrs` / `targetServerType`. See [
 - **Not a drop-in for every program.** Each door covers a defined and growing part of its product, checked against
   the real product. [Known issues](KNOWN-ISSUES.md) and the "Differences" section of each reference page list what
   is missing or different.
-- **One database per server.** `current_database()` is always `lexdb`; a database name given at connection time is
-  accepted and ignored. Schemas (PostgreSQL), `dbo` and other schemas (SQL Server) and users (Oracle) divide it.
+- **No queries across databases.** A server holds many databases, and any of them can be forked in milliseconds
+  ([Databases, forks and test databases](databases.md)), but a statement reads the session's database only.
 - **One machine.** Replicas run on the same machine as the master and share its data directory. There is no
   replication to another machine yet.
 - **No parallel query.** One statement runs on one core. Replicas add cores for reads.

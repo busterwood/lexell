@@ -5,12 +5,12 @@ lexdb DATADIR [ADDR ...] [--tds HOST:PORT ...] [--tns HOST:PORT ...] [--tcps HOS
       [--tns-ro-service NAME]
       [--replicas N [--replica-addr ADDR ...] [--replica-tds HOST:PORT ...]
                     [--replica-tns HOST:PORT ...] [--replica-tcps HOST:PORT ...]]
-      [--log-dir DIR] [--cache-mb N] [--unsafe-no-sync]
+      [--log-dir DIR] [--cache-mb N] [--unsafe-no-sync] [--strict-databases]
       [--auth trust|scram-sha-256] [--auth-local trust|scram-sha-256]
       [--tls-cert FILE [--tls-key FILE]] [--require-tls]
 
 lexdb --replica DATADIR [ADDR ...] [--tds HOST:PORT ...] [--tns HOST:PORT ...] [--tcps HOST:PORT ...]
-      [--tns-ro-service NAME] [--log-dir DIR] [--cache-mb N] [--unsafe-no-sync] [AUTH options]
+      [--tns-ro-service NAME] [--log-dir DIR] [--cache-mb N] [--unsafe-no-sync] [--strict-databases] [AUTH options]
 ```
 
 The options may come in any order. An unknown option, or an option without its value, prints the usage and exits
@@ -95,6 +95,7 @@ serves only the doors it is given. See [replicas](replicas.md).
 |---|---|---|
 | `--cache-mb N` | a quarter of the memory, at least 128 MB | The cache budget of each process (master and every replica), 1 to 1048576 MB. Beats `LEXDB_CACHE_MB`. |
 | `--log-dir DIR` | the data directory | Keep the write-ahead log segments in DIR, for example on another device. Fixed when the database is made. |
+| `--strict-databases` | off | A PostgreSQL connection naming a database that does not exist is refused (FATAL 3D000), as PostgreSQL does. Without it, such a connection joins the default database `lexdb`, so programs written before lexdb had databases keep working. |
 | `--unsafe-no-sync` | off | **For tests only.** Never call `fdatasync` or `fsync`. A clean stop keeps everything; a power cut or kernel crash can lose or corrupt data. Prints a warning. |
 
 `--log-dir` is checked at every start: a data directory made with a log directory is refused without `--log-dir` or

@@ -12,6 +12,12 @@ ALTER SESSION SET parameter = value [ parameter = value ]...
 
 ## Arguments
 
+`CONTAINER`
+: The session's database (a pluggable database, [CREATE PLUGGABLE DATABASE](create-pluggable-database.md)): its
+  tables from then on, its schema the user's own. `freepdb1` (and `lexdb`, `CDB$ROOT`) is the default database. Not
+  in an open transaction (ORA-65023); a database that is not there is ORA-65011.
+  `SYS_CONTEXT('USERENV', 'CON_NAME')` gives its name.
+
 `CURRENT_SCHEMA`
 : The schema that unqualified names resolve in: `ALTER SESSION SET CURRENT_SCHEMA = hr` makes `SELECT * FROM t` read
   `hr.t`. A schema that is not a user is ORA-01435.

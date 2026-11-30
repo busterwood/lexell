@@ -43,6 +43,13 @@ differences of its statement.
     temporary table is not available there: Active Data Guard allows it for a table the primary defined, but in
     lexdb no such definition reaches a replica's session (see the Oracle door's entry below).
 
+- **Databases** (design/lexdb-forks.md; see [Databases, forks and test databases](databases.md#limits)):
+  - a statement reads the session's database only (three-part names to another database are refused);
+  - database privileges (`CREATEDB`, `CONNECT`, `TEMPORARY`, `CREATE`) are not checked;
+  - Oracle's `V$PDBS` is missing, and `V$CONTAINERS` shows the default database only;
+  - `lexdb_fork(...)` must be a `SELECT`'s only item;
+  - a session in a database that another session drops with `FORCE` ends at its next statement, not at once.
+
 ## PostgreSQL door
 
 - **`inet_server_port()`** and the other `inet_*` functions do not exist (42883).
@@ -231,7 +238,7 @@ differences of its statement.
     `generate_subscripts` works only in the select list.
   - `array_append(ARRAY[1, 2], 'x')` gives `{1,2,x}` (PostgreSQL: 22P02); `array_fill` and `array_sort` do
     not exist.
-  - `current_catalog`, `current_schemas`, `pg_client_encoding`, `pg_postmaster_start_time`, `current_query` and
+  - `pg_client_encoding`, `pg_postmaster_start_time`, `current_query` and
     `pg_my_temp_schema` do not exist (42883).
   - `current_schema` names a schema of `search_path` that does not exist (PostgreSQL skips it).
   - `pg_typeof` says text for `current_user` (PostgreSQL: name), `'x'` and `NULL` (unknown), and

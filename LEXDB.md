@@ -241,6 +241,21 @@ flowchart LR
 
 Under the hood, LexDB executes `GRAPH_TABLE` patterns natively with FK-verified vertex-table elimination, join flattening, direct-indexed and 64-bit composite integer hash joins, weighted count-only pipelines, cold bidirectional index-only BFS, and an MVCC-safe cached CSR engine. See **[Property graphs in LexDB](lexell/docs/lexdb/property-graphs.md)**.
 
+### 6. Database forks in a millisecond, for fast integration tests
+
+A LexDB server holds many databases, and any of them can be **forked**: a new database that starts as an exact copy
+and then changes on its own. A fork shares its source's pages until either side writes, so it takes about a
+millisecond however large the source — a 100,000-row fixture forks in 0.7 ms against the 278 ms it took to load —
+and the source may be in use while it is made. Each door has its own statement for it (PostgreSQL's
+`CREATE DATABASE f TEMPLATE src`, SQL Server's `AS COPY OF` and `AS SNAPSHOT OF`, Oracle's `SNAPSHOT COPY`), plus:
+
+- `ALTER DATABASE f RESET` puts a fork back to its fork point in 2 ms, **with its sessions still connected**, so an
+  application server under test keeps its connection pool between tests;
+- `CREATE TEMPORARY DATABASE` and `SELECT lexdb_fork('fixture', true)` make a fork that goes when the session that
+  made it ends, even when the test runner is killed.
+
+See [Databases, forks and test databases](lexell/docs/lexdb/databases.md).
+
 ---
 
 ## Performance out of the box

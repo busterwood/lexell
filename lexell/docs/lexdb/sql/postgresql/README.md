@@ -41,6 +41,7 @@ This index lists everything the door takes today. Pages not written yet are list
 | [CREATE VIEW](create-view.md), [ALTER VIEW](alter-view.md), [DROP VIEW](drop-view.md) | Views (read-only). |
 | [CREATE MATERIALIZED VIEW](create-materialized-view.md) | `REFRESH [CONCURRENTLY]`, `WITH [NO] DATA`, `ALTER` / `DROP MATERIALIZED VIEW`, incremental `FAST ON COMMIT` / `ON STATEMENT`, `pg_matviews`. |
 | [CREATE SEQUENCE](create-sequence.md), [ALTER SEQUENCE](alter-sequence.md), [DROP SEQUENCE](drop-sequence.md) | Sequences. |
+| [CREATE DATABASE](create-database.md), [ALTER DATABASE](alter-database.md), [DROP DATABASE](drop-database.md) | Databases; `TEMPLATE` forks one, `RESET` puts a fork back, `lexdb_fork`. |
 | [CREATE SCHEMA](create-schema.md), [ALTER SCHEMA](alter-schema.md), [DROP SCHEMA](drop-schema.md) | Schemas. |
 | [CREATE TYPE](create-type.md), [ALTER TYPE](alter-type.md), [DROP TYPE](drop-type.md) | Enum types. |
 | [CREATE ASSERTION](create-assertion.md), [DROP ASSERTION](drop-assertion.md) | The SQL standard's constraint across tables; lexdb's own here (PostgreSQL has none); `DEFERRABLE`. |

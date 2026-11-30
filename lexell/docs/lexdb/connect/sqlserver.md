@@ -40,8 +40,9 @@ name).
 - Under `--auth trust` (the default) any user name and any password log in. Under `--auth scram-sha-256` the password
   is checked against the role's stored password. The door has no `CREATE LOGIN`: set the password in the
   PostgreSQL door (`CREATE ROLE name LOGIN PASSWORD '...'`) or the Oracle door (`CREATE USER name IDENTIFIED BY ...`).
-- **Database.** `lexdb` or `master`, or none: they are the one database. Another name is refused, as SQL Server
-  refuses a database that does not exist.
+- **Database.** `Database=` (Initial Catalog) names the session's first database: one made with
+  [CREATE DATABASE](../sql/tsql/create-database.md), or `lexdb` (`master`, or none). A database that is not there is
+  error 4060, as in SQL Server. [USE](../sql/tsql/use.md) changes it.
 - The default schema is `dbo`, which is the PostgreSQL door's `public`. Tables that an Oracle login made are in the
   login's schema, with upper-case names: `sa.CITY` (see the [Oracle door's schemas](oracle.md#schemas)).
 

@@ -13,6 +13,10 @@ SET option [ ,...n ]
     [ WITH { ROLLBACK AFTER n [ SECONDS ] | ROLLBACK IMMEDIATE | NO_WAIT } ]
 [ ; ]
 
+ALTER DATABASE { database_name | CURRENT } MODIFY NAME = new_database_name [ ; ]
+
+ALTER DATABASE database_name RESET [ FROM SOURCE ] [ ; ]      -- lexdb's, for a fork
+
 option ::=
     { ALLOW_SNAPSHOT_ISOLATION | READ_COMMITTED_SNAPSHOT | AUTO_CLOSE | AUTO_SHRINK
     | AUTO_CREATE_STATISTICS | AUTO_UPDATE_STATISTICS | AUTO_UPDATE_STATISTICS_ASYNC | TRUSTWORTHY | DB_CHAINING
@@ -57,8 +61,11 @@ option ::=
 - `READ_ONLY`, `SINGLE_USER`, `RESTRICTED_USER`, `OFFLINE`, `EMERGENCY`, `CHANGE_TRACKING`, `ENCRYPTION`, `HADR`,
   `LEDGER`, the broker options and SQL Server's other options are error 50000 ("lexdb: ALTER DATABASE ... SET
   READ_ONLY is not supported yet").
-- `MODIFY NAME`, `MODIFY FILE`, `ADD FILE`, `COLLATE` and the other clauses besides `SET` are error 50000.
-  `CREATE DATABASE` is error 50000 and `DROP DATABASE` error 102: lexdb has one database.
+- `MODIFY NAME = new` renames a database (not `lexdb`, nor one in use: 5030). lexdb's `RESET` and `RESET FROM SOURCE`
+  put a fork (`CREATE DATABASE ... AS COPY OF`) back to its fork point, or to its source as it is now, its sessions
+  kept (see [Databases, forks and test databases](../../databases.md)). `MODIFY FILE`, `ADD FILE`, `COLLATE` and the
+  other clauses are error 50000.
+  [CREATE DATABASE](create-database.md) and [DROP DATABASE](drop-database.md) make and drop databases.
 - `DATABASEPROPERTYEX(DB_NAME(), 'Recovery')` keeps saying `FULL` after `SET RECOVERY SIMPLE`, which
   `sys.databases` shows.
 
