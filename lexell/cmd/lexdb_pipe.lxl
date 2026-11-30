@@ -4747,6 +4747,10 @@ fn scanRow(txn: mut &lexdb_store.Txn, sc: &lexdb_plan.PScan, conds: &[]BX, xs: &
 // Grouped runs over batches, those that read numerics as units, and the
 // unit runs that gave way to values (the tests' look).
 var groupRuns: int = 0
+var jsonIxRuns: int = 0       // batch aggregates whose JSON columns came from an index's entries (5c)
+
+// The batch aggregates that read their JSON columns from an index's entries (the tests).
+pub fn jsonIxCount(): int { return jsonIxRuns }
 var decRuns: int = 0
 var decSpills: int = 0
 
@@ -5093,6 +5097,123 @@ fn deriveJson(b: mut &Batch, ders: &[]JDer, idx: &[]int): Result[bool, DbErr] {
     return Ok(true)
 }
 
+// ---- JSON columns from an index's entries (design/lexdb-json.md 5c)
+//
+// When every JSON column of a batch aggregate is a part of the index its
+// range reads (the index's expression is the same path), and the
+// conditions, keys and calls read nothing else of the table, the batches
+// are the index's entries (lexdb_access.fillIxTexts): no row is read. A
+// group's first row (the outputs' columns) is the row of the entry that
+// made the group, read by its key when the group is made.
+
+// The signature (JDer.sig) of an index's expression that is a JSON path read
+// as text, as jsonDerOf makes it of a bound call; None another.
+fn jsonIxSig(x: &lexdb_sql.Expr, cols: &[]lexdb_sql.ColDef): Option[str] {
+    match lexdb_sql.jsonbNorm(x, cols) {
+        lexdb_sql.Expr.Call(n, args, _) {
+            let jsonb = n == "#jsonb_path_text" || n == "#jsonb_arrow_text"
+            if !jsonb && n != "#json_arrow_text" { return None }
+            if len(args) < 2 { return None }
+            var src = -1
+            match &args[0] {
+                lexdb_sql.Expr.Col(name, _) {
+                    for c in 0..len(cols) { if cols[c].name == name { src = c } }
+                }
+                else { return None }
+            }
+            if src < 0 || cols[src].typ.oid != (if jsonb { lexdb_sql.OID_JSONB } else { lexdb_sql.OID_JSON }) { return None }
+            var sig = src.toStr() + (if jsonb { "b" } else { "j" })
+            for i in 1..len(args) {
+                match &args[i] {
+                    lexdb_sql.Expr.Lit(v) {
+                        match v {
+                            Val.Text(s) { sig += "\x00t" + s }
+                            Val.Int(k) { sig += "\x00i" + k.toStr() }
+                            else { return None }
+                        }
+                    }
+                    else { return None }
+                }
+            }
+            return Some(sig)
+        }
+        else { return None }
+    }
+}
+
+// Whether src's index gives every JSON column (ders, at nc + k) from its
+// entries and ag and bconds read no other column of the table (nq columns
+// with the JSON ones): then cols per part up to the last wanted, its batch
+// column (-1 none), and codes, the parts' (lexdb_access.ixTextCodes).
+//
+// A whole table's scan (no conditions on the index) reads instead the whole
+// of an index that holds every row (no predicate) and has every JSON column
+// as a part: its entries are narrower than the rows (ix: the index; whole).
+fn jsonIxPlan(rel: &lexdb_access.Rel, src: &Src, ders: &[]JDer, nc: int, nq: int, ag: &AggSets, bconds: &[]BNode,
+              cols: mut &[]int, codes: mut &[]int, ix: mut &int, whole: mut &bool): bool {
+    if src.held || src.rd.only || src.rd.desc || src.rd.byKeys || len(src.pts) > 0 || len(src.keys) > 0 || src.desc { return false }
+    if ag.set || len(ag.ags) != 1 || len(ders) == 0 { return false }
+    if src.index < 0 || src.rd.ix < 0 {
+        if src.index >= 0 || src.rd.ix >= 0 || len(src.scans) != 1 || !src.scans[0].isAll() { return false }
+        for i in 0..len(rel.indexes) {
+            if rel.indexes[i].pred.isNone() && jsonIxOf(rel, i, ders, nc, nq, ag, bconds, cols, codes) {
+                ix = i
+                whole = true
+                return true
+            }
+        }
+        return false
+    }
+    ix = src.rd.ix
+    whole = false
+    return jsonIxOf(rel, src.rd.ix, ders, nc, nq, ag, bconds, cols, codes)
+}
+
+fn copyScans(ss: &[]lexdb_access.Scan): []lexdb_access.Scan {
+    var out: []lexdb_access.Scan = []
+    for x in ss { append(mut &out, x.copy()) }
+    return out
+}
+
+// jsonIxPlan for index i.
+fn jsonIxOf(rel: &lexdb_access.Rel, i: int, ders: &[]JDer, nc: int, nq: int, ag: &AggSets, bconds: &[]BNode,
+            cols: mut &[]int, codes: mut &[]int): bool {
+    let x = &rel.indexes[i]
+    var at: []int = array(len(x.cols), -1)
+    var texts: []bool = array(len(x.cols), false)
+    var upto = 0
+    for k in 0..len(ders) {
+        var found = -1
+        for p in 0..len(x.cols) {
+            if x.cols[p] >= 0 || p >= len(x.exprs) { continue }
+            match jsonIxSig(&x.exprs[p], rel.cols) {
+                Some(sg) {
+                    texts[p] = true
+                    if sg == ders[k].sig && found < 0 { found = p }
+                }
+                None {}
+            }
+        }
+        if found < 0 { return false }
+        at[found] = nc + k
+        if found + 1 > upto { upto = found + 1 }
+    }
+    // the others: read nothing of the table but the JSON columns
+    var used = aggUses(ag, nq, false)
+    for c in bconds { bColsOf(&c, mut &used) }
+    for c in 0..nc { if used[c] { return false } }
+    match lexdb_access.ixTextCodes(rel, i, &texts, upto) {
+        Some(cs) {
+            codes = cs
+            var out: []int = []
+            for p in 0..upto { append(mut &out, at[p]) }
+            cols = out
+            return true
+        }
+        None { return false }
+    }
+}
+
 // Whether x calls a volatile or user function (cannot be re-evaluated if a
 // units-mode batch run spills and retries).
 fn bxVolatile(x: &BX): bool {
@@ -5125,7 +5246,10 @@ fn bxVolatile(x: &BX): bool {
 }
 
 // Columns of the scanned table read by ag after WHERE (keys, aggregate args/filters, first-row cols).
-fn aggAfter(ag: &AggSets, nc: int): []bool {
+fn aggAfter(ag: &AggSets, nc: int): []bool { return aggUses(ag, nc, true) }
+
+// aggAfter; withFirst false: not the groups' first rows' columns.
+fn aggUses(ag: &AggSets, nc: int, withFirst: bool): []bool {
     var after: []bool = array(nc, false)
     for x in ag.ags {
         for k in x.keys { bColsOf(&k.n, mut &after) }
@@ -5141,7 +5265,7 @@ fn aggAfter(ag: &AggSets, nc: int): []bool {
             match &gc.arg { Some(g) { for c in g.cols { if c >= 0 && c < nc { after[c] = true } } } None {} }
             for g in gc.more { for c in g.cols { if c >= 0 && c < nc { after[c] = true } } }
         }
-        for c in x.fcols { if c >= 0 && c < nc { after[c] = true } }
+        if withFirst { for c in x.fcols { if c >= 0 && c < nc { after[c] = true } } }
         if x.textCol >= 0 && x.textCol < nc { after[x.textCol] = true }
         if x.reCol >= 0 && x.reCol < nc { after[x.reCol] = true }
         if x.keyCol0 >= 0 && x.keyCol0 < nc { after[x.keyCol0] = true }
@@ -5375,7 +5499,69 @@ fn aggBatches(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan
             parDone = true
         }
     }
-    for sj in 0..(if parDone { 0 } else if held { 1 } else { len(src.scans) }) {
+    // the JSON columns from the index's entries, no row read (design/lexdb-json.md 5c)
+    var ixCols: []int = []
+    var ixCodes: []int = []
+    var ixAt = -1
+    var ixWhole = false
+    let ixOnly = !parDone && len(ders) > 0 && jsonIxPlan(&rel, src, &ders, nc0, len(kindsJ), &ag, &bconds, mut &ixCols, mut &ixCodes, mut &ixAt, mut &ixWhole)
+    if ixOnly {
+        jsonIxRuns += 1
+        // (a group's first row read when it is made: the entry that made it, track's born)
+        ag.ags[0].track = true
+        let nf = len(ag.ags[0].fcols)
+        var needF: []bool = array(nc0, false)
+        for c in ag.ags[0].fcols { if c < nc0 { needF[c] = true } }
+        let rr = lexdb_access.rowRead(&rel, &needF)
+        let ixScans = if ixWhole { [lexdb_access.allScan()] } else { copyScans(&src.scans) }
+        for sj in 0..len(ixScans) {
+            var cur = lexdb_access.newCursor()
+            var b = bJoined(len(kindsJ), 0)
+            var keys: []str = []
+            while !cur.done {
+                if !(try lexdb_access.fillIxTexts(st, txn, &rel, ixAt, &ixScans[sj], mut &cur, &ixCodes, &ixCols, mut &b, mut &keys)) { return Ok(None) }
+                let nr = b.n
+                if nr == 0 { continue }
+                try bud.tickN(nr)
+                nRead += nr
+                nBatches += 1
+                var idx: []int = withCapacity(nr)
+                for r in 0..nr { append(mut &idx, r) }
+                for c in bconds {
+                    if len(idx) == 0 { break }
+                    let pos = try bTrue(&c, &b, &idx)
+                    var next: []int = withCapacity(len(pos))
+                    for j in pos { append(mut &next, idx[j]) }
+                    idx = next
+                }
+                nJoined += len(idx)
+                if len(idx) == 0 { continue }
+                let g0 = ag.ags[0].ngroups
+                let born0 = ag.rows
+                if !(try ag.eat(mut &b, &idx)) { return Ok(None) }
+                if nf > 0 {
+                    for g in g0..ag.ags[0].ngroups {
+                        let j = ag.ags[0].born[g] - born0
+                        match try lexdb_access.getRow(st, txn, &rel, &rr, &keys[idx[j]]) {
+                            Some(row) {
+                                for fi in 0..nf {
+                                    let c = ag.ags[0].fcols[fi]
+                                    if c < nc0 { ag.ags[0].fv[g * nf + fi] = row[c].clone() }
+                                }
+                            }
+                            None { return Err(lexdb_base.corrupt(&("an index entry of \"" + t.name + "\" without its row"))) }
+                        }
+                    }
+                }
+                let curAdd = ag.added()
+                if curAdd > peakAdded { peakAdded = curAdd }
+                while len(b.cols) > len(kindsJ) { let gone = pop(mut &b.cols) }
+                while len(b.vals) > len(kindsJ) { let gone2 = pop(mut &b.vals) }
+                while len(b.txt) > len(kindsJ) { let gone3 = pop(mut &b.txt) }
+            }
+        }
+    }
+    for sj in 0..(if parDone || ixOnly { 0 } else if held { 1 } else { len(src.scans) }) {
         var cur = lexdb_access.newCursor()
         var hpos = lexdb_held.newPos()
         var spare = lexdb_rows.noRows()            // the last batch read, used again (lexdb_rows.reuse)

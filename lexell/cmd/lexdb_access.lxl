@@ -448,6 +448,9 @@ pub fn wholeScan(): Scan { return Scan{empty: false, point: false, lo: "", hi: "
 // Every entry of the path's tree: its index's, or the primary key's.
 pub fn allScan(): Scan { return Scan{empty: false, point: false, lo: "", hi: "", whole: false} }
 
+// Whether sc is every key of its tree (allScan's, or wholeScan's).
+pub fn (sc: &Scan) isAll(): bool { return !sc.empty && !sc.point && len(sc.lo) == 0 && len(sc.hi) == 0 }
+
 // Whether a and b cover the same keys [lo, hi).
 pub fn sameRange(a: &Scan, b: &Scan): bool { return a.lo == b.lo && a.hi == b.hi }
 
@@ -1685,6 +1688,144 @@ fn fillIdxOnly(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, rd: &
     }
     idxTaken += b.n
     return Ok(Some(b))
+}
+
+// ---- an index's text parts read alone (design/lexdb-json.md 5c)
+//
+// An index whose parts include expressions' texts (a JSON path read as
+// text: lexdb_pipe's JSON columns) gives them from its entries: no row is
+// read. The parts before the last one wanted are skipped by their codes.
+
+// Per part of index ix's keys up to upto (exclusive), its code: a column's
+// (idCode), an expression's ID_TEXT where texts says it is a text; None
+// where a part is not read back.
+pub fn ixTextCodes(t: &Rel, ix: int, texts: &[]bool, upto: int): Option[[]int] {
+    let x = &t.indexes[ix]
+    if upto > len(x.cols) { return None }
+    var out: []int = []
+    for p in 0..upto {
+        let c = x.cols[p]
+        let code = if c >= 0 { idCode(&t.cols[c]) } else if p < len(texts) && texts[p] { ID_TEXT } else { 0 }
+        if code == 0 { return None }
+        append(mut &out, code)
+    }
+    return Some(out)
+}
+
+// The text of an index key's part at at (after its marker: encBytesKey's
+// bytes), appended to out; at goes past it.
+fn idTextInto(s: &str, at: mut &int, out: mut &str) {
+    var i = at + 0
+    while true {
+        let z = strings.indexOfByte(s, 0, i)
+        if z < 0 || z + 1 >= len(s) {
+            out += &s[i..len(s)]
+            at = len(s)
+            return
+        }
+        if s[z + 1] == 0xFF {
+            out += &s[i..z + 1]
+            i = z + 2
+            continue
+        }
+        out += &s[i..z]
+        at = z + 2
+        return
+    }
+}
+
+// Past the value of an index key's part at at (after its marker), of code.
+fn idSkip(s: &str, at: mut &int, code: int) {
+    if code == ID_BOOL { at += 1; return }
+    if code == ID_TEXT || code == ID_UUID || code == ID_BYTES {
+        var i = at + 0
+        while true {
+            let z = strings.indexOfByte(s, 0, i)
+            if z < 0 || z + 1 >= len(s) { at = len(s); return }
+            if s[z + 1] == 0xFF { i = z + 2; continue }
+            at = z + 2
+            return
+        }
+    }
+    at += 8
+}
+
+// The next batch of index ix's entries of sc from the cursor on, forward,
+// up to BROWS: per entry, part p's text (codes: ixTextCodes) into b's
+// BK_TEXT column cols[p] (-1: not wanted) at the entry's row, and its row's
+// key into keys. b's wanted columns are made here (as many rows as
+// entries); b.n the entries read. false: not such an entry.
+pub fn fillIxTexts(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, ix: int, sc: &Scan, cur: mut &Cursor, codes: &[]int,
+                   cols: &[]int, b: mut &Batch, keys: mut &[]str): Result[bool, DbErr] {
+    let tree = t.indexes[ix].tree
+    let want = BROWS
+    b.n = 0
+    for c in cols {
+        if c < 0 { continue }
+        b.cols[c] = lexdb_rows.BVec{v: array(want, 0), nul: array(want, true)}
+        b.vals[c] = []
+        b.txt[c] = ""
+    }
+    keys = []
+    if sc.empty {
+        cur.done = true
+        return Ok(true)
+    }
+    var bail = false
+    while b.n < want && !cur.done {
+        let from: &str = if cur.started { &cur.at } else { &sc.lo }
+        cur.started = true
+        var stopKey = ""
+        var full = false
+        try st.scanLeaves(txn, tree, from, sc.hi.clone(), fn(leaf: &lexdb_rows.LeafView, i: int, j: int): bool {
+            var k = i
+            while k < j {
+                if b.n == want {
+                    full = true
+                    stopKey = lexdb_rows.leafKey(leaf, k)
+                    return false
+                }
+                let s = lexdb_rows.leafKey(leaf, k)
+                let r = b.n
+                var at = 0
+                for p in 0..len(codes) {
+                    if at >= len(s) {
+                        bail = true
+                        return false
+                    }
+                    let m = s[at]
+                    at += 1
+                    if m == 2 { continue }
+                    let c = cols[p]
+                    if c < 0 {
+                        idSkip(&s, mut &at, codes[p])
+                        continue
+                    }
+                    let a0 = len(b.txt[c])
+                    idTextInto(&s, mut &at, mut &b.txt[c])
+                    let n = len(b.txt[c]) - a0
+                    if n > lexdb_rows.TEXT_MAX {
+                        bail = true
+                        return false
+                    }
+                    b.cols[c].v[r] = (a0 << 24) | n
+                    b.cols[c].nul[r] = false
+                }
+                append(keys, lexdb_rows.leafVal(leaf, k))
+                b.n += 1
+                k += 1
+            }
+            return true
+        })
+        if bail { return Ok(false) }
+        if full {
+            cur.at = stopKey
+            break
+        }
+        cur.done = true
+    }
+    idxTaken += b.n
+    return Ok(true)
 }
 
 // The next batch of an index's entries' rows: up to BROWS entries from the
