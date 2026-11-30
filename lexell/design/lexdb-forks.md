@@ -337,8 +337,8 @@ stage in its own worktree; the coordinator reviews, gates and merges it to main.
 | F1 | D1: catalog routing, no behaviour change | merged 3b6d6ff0 |
 | F2 | D2: databases in the engine, PG syntax | merged |
 | F3 | D3: the PG door | merged |
-| F4 | the store's clone (5.3) | next |
-| F5 | forks: TEMPLATE, TEMPORARY, RESET, lexdb_fork | |
+| F4 | the store's clone (5.3) | merged |
+| F5 | forks: TEMPLATE, TEMPORARY, RESET, lexdb_fork | next |
 | F6 | D4 + D7: the TDS door, AS COPY OF, snapshots | |
 | F7 | D5 + D9: the TNS door, SNAPSHOT COPY | |
 | F6b | D6: privileges | |
@@ -393,3 +393,75 @@ The user's options as first offered are in this file's history (b46254b6).
   [connecting with branches](https://www.dolthub.com/blog/2023-04-28-connecting-to-a-database-with-branches)
 - lexdb measurements (section 4): a `-O` build of `cmd/lexdb.lxl` started with
   `--unsafe-no-sync`, timed from Python with psql, under the bench lock.
+
+## 10. As built
+
+### F4: the store's clone (2026-11-30)
+
+- **API.** `Store.cloneTree(txn, src)` gives a new tree's id. At the commit, an
+  `OP_CLONE` record (key: the source's id) makes it a copy of src as of then.
+  Its companion tree of large values comes with it. A commit whose source is
+  gone fails with 40001.
+- **On the master** (`applyClone`, `cloneSlot`).
+  - **Making the clone.** The source's changed nodes are in memory (dirty nodes
+    are never evicted), so they are copied. Its clean nodes are named by page,
+    and each such page gains a reference. A clone of a checkpointed tree writes
+    nothing: only its root page is shared. The column layouts are copied.
+  - **Counting.** `Db.shared` holds the pages more than one tree reaches, as
+    their references less one. A store with no clone has none, and its write
+    paths pay one length test.
+  - **A shared node changes** (`markDirty`, `unshare`). Its children gain a
+    reference and its page loses one. Every write dirties its path from the
+    root down, so a shared parent is always handled before its children.
+  - **A shared node is let go** whole (`dropSubtree`, `releaseWhole`,
+    `letGoShared`). Its page loses this tree's reference, and the slots below it
+    forget their pages. This happens at the drop's commit, whether or not the
+    node is loaded.
+  - **A shared node merges** into another node of the tree (`releaseSlot`). It
+    is treated as `unshare`.
+  - **Dropped subtrees on disk.** The walk (`walkDropped`) stops at a shared
+    page and takes one reference away, a decision taken under the lock page by
+    page.
+- **Persistence.**
+  - The counts as of each checkpoint's cut are written as list pages, (page,
+    references less one) pairs, named by the meta page at offset 112 (0 in
+    older files). `sharedLog` holds the changes since, split at the cut as the
+    freed pages are.
+  - Recovery loads the counts, and replaying the log redoes the changes made
+    after the cut.
+  - `audit` walks a shared subtree once and checks that every count equals the
+    references the trees make (`miscounted`).
+- **A leak at close, found and fixed on the way.** It was there before this
+  stage. A drop applied before a checkpoint's cut, whose slots a snapshot kept,
+  had its pages released after that cut; a store stopped before the next
+  checkpoint lost those pages for good. The checkpointer now takes one more
+  checkpoint at close when such a release happened (`lateRelease`) or counts
+  changed after the cut.
+- **On a replica** (`Fol.cloneIn`, `aliasRoot`).
+  - A base from before the clone names the source's root for it (later bases
+    too, when the master wrote them before the clone).
+  - Every epoch's changes to the source up to the clone's batch, range cuts
+    included, are copied to the clone.
+  - The master's next checkpoint names the clone's own root.
+- **Tests.**
+  - `store_clone`: clean and changed sources, clones of clones, changes and
+    range deletes on both sides, drops in either order with the walk a page or
+    two at a time, everything freed at the end, 16 random crashes. Each step is
+    audited: nothing lost, freed twice or miscounted.
+  - `follow_clone`: a replica equal to the master through clones, changes, a
+    checkpoint, a tree its base has not, a dropped source and a snapshot kept
+    across them.
+  - Suite 451/451; `crash.py` 20 rounds; `replica.py` passed; TPC-H 22/22
+    equal, total 0.986 of caf2050a.
+- **Cost** (in-process instructions per statement, fixed hash seed, against
+  caf2050a):
+
+  | statement | change |
+  |---|---:|
+  | point select | 0 |
+  | single-row INSERT, UPDATE | +80 (0.06%) |
+  | block UPDATE | about +90 |
+
+  The profile spreads it over functions this stage did not change: the
+  compiler's inlining shifted as the store's write paths grew. The extra
+  tests on a write's path are three comparisons.

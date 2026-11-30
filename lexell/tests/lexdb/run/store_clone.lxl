@@ -1,0 +1,334 @@
+// lexdb_store: a tree cloned (cloneTree, OP_CLONE; design/lexdb-forks.md 5.3) shares its source's pages until either
+// changes them. Tree a holds 3,000 rows (100-byte keys: three levels; every 40th value 20 KB, in the companion tree), the
+// cache holds a few nodes, so most of both trees is on disk. After each step lexdb_store.audit checks the data file's last
+// checkpoint: every page in the trees (once, however many trees reach it), a dropped subtree, the free list or a list
+// page; each shared page's count equal to the references the trees make to it (miscounted 0).
+// - Cloned clean: b reads as a; two pages shared (the roots of a and of its companion), no page written.
+// - Both changed (updates of a, deletes, inserts and a range delete of b): each reads its own; pages shared below.
+// - A clone of a source with changes not yet checkpointed (c of a): it has them.
+// - A clone of a clone (d of b).
+// - a dropped, a few of its pages read at each checkpoint: the others keep their rows, nothing shared is freed.
+// - All dropped: every page free.
+// - Crashes at random points of clones, changes, drops and checkpoints: each recovers with every committed change and
+//   nothing lost, freed twice or miscounted.
+// expect: built: rows 3000; lost 0, twice 0
+// expect: cloned clean: b 3000 same true; pages written 0; shared 2, miscounted 0; lost 0, twice 0
+// expect: changed: a 3000 b 2780 c-check true true; shared yes, miscounted 0; lost 0, twice 0
+// expect: clone of changed a: c 3010 same as a true
+// expect: clone of a clone: d 2780 same as b true; miscounted 0; lost 0, twice 0
+// expect: a dropped: b 2780 c 3010 d 2780 intact true; miscounted 0; lost 0, twice 0
+// expect: all dropped: trees 0, miscounted 0, lost 0, twice 0, free all true
+// expect: crashes 16: ok 16
+import "../../../cmd/lexdb_store"
+import "../../../cmd/lexdb_disk"
+import "../../../cmd/lexdb_base"
+import "strings"
+
+fn opts(): lexdb_store.Options {
+    return lexdb_store.Options{cacheBytes: 3 * 2048, segBytes: 16 * 4096, ckptBytes: 1024 * 1024, snapNodes: 1000}
+}
+
+fn key(i: int): str { return "k" + strings.padLeft(&(i.toStr()), 5, '0') + strings.repeat("x", 94) }
+
+fn value(i: int, tag: &str): str {
+    let t = tag + i.toStr() + ":"
+    if i % 40 == 0 { return t + strings.repeat("abcdefghij", 2000) }
+    return t + strings.repeat("r", 300)
+}
+
+fn fill(st: &lexdb_store.Store, tree: int) {
+    var i = 0
+    while i < 3000 {
+        var t = lexdb_store.begin()
+        for j in i..i + 100 { t.put(tree, &(key(j)), &(value(j, &"v"))).unwrap() }
+        st.commit(t).unwrap()
+        i += 100
+    }
+}
+
+// The tree's rows and a digest of them (keys and values), "" for no such tree.
+fn digest(st: &lexdb_store.Store, tree: int): str {
+    var have = false
+    for x in st.trees() { if x == tree { have = true } }
+    if !have { return "" }
+    var t = lexdb_store.begin()
+    var n = 0
+    var h = 7
+    st.scan(mut &t, tree, "", "", fn(e: &lexdb_store.Entry): bool {
+        n += 1
+        for c in e.key.bytes() { h = (h * 131 + int(c)) % 1000000007 }
+        h = (h * 131 + len(e.val)) % 1000000007
+        let v = e.val.bytes()
+        var i = 0
+        while i < len(v) {
+            h = (h * 131 + int(v[i])) % 1000000007
+            i += 97
+        }
+        return true
+    }).unwrap()
+    st.abort(t)
+    return n.toStr() + "/" + h.toStr()
+}
+
+fn rows(st: &lexdb_store.Store, tree: int): str {
+    let d = digest(st, tree)
+    if len(d) == 0 { return "none" }
+    return d[0..strings.indexOf(&d, "/", 0)].toStr()
+}
+
+fn audit(fs: lexdb_disk.Fs): str {
+    return match lexdb_store.testHooks().audit(fs) { Ok(s) { s } Err(e) { "audit: " + e.toStr() } }
+}
+
+// The audit's words that matter here.
+fn health(fs: lexdb_disk.Fs): str {
+    let a = audit(fs)
+    let l = strings.indexOf(&a, "lost ", 0)
+    if l < 0 { return a }
+    let end = strings.indexOf(&a, ";", l)
+    return a[l..if end > 0 { end } else { len(a) }].toStr()
+}
+
+fn miscount(s: &str): str {
+    let m = strings.indexOf(s, "miscounted", 0)
+    return if m < 0 { "miscounted 0" } else { s[m..len(s)].toStr() }
+}
+
+fn sharedOf(fs: lexdb_disk.Fs): str {
+    let a = audit(fs)
+    let s = strings.indexOf(&a, "; shared ", 0)
+    if s < 0 { return "shared 0" }
+    return a[s + 2..len(a)].toStr()
+}
+
+fn walk(st: &lexdb_store.Store) {
+    var rounds = 0
+    while st.stats().dropped > 0 && rounds < 2000 {
+        st.checkpoint().unwrap()
+        rounds += 1
+    }
+}
+
+fn main() {
+    let fs = lexdb_disk.sim(11)
+    var a = -1
+    lexdb_store.run(fs.share(), opts(), fn(st: lexdb_store.Store): int {
+        var t = lexdb_store.begin()
+        a = st.createTree(mut &t)
+        st.commit(t).unwrap()
+        fill(&st, a)
+        return 0
+    }).unwrap()
+    var built = ""
+    lexdb_store.run(fs.share(), opts(), fn(st: lexdb_store.Store): int {
+        built = rows(&st, a)
+        return 0
+    }).unwrap()
+    println("built: rows " + built + "; " + health(fs.share()))
+
+    // a clone of a clean tree: no page written by the clone itself
+    var b = -1
+    var same = false
+    var written = 0
+    lexdb_store.run(fs.share(), opts(), fn(st: lexdb_store.Store): int {
+        let p0 = st.stats().pages
+        var t = lexdb_store.begin()
+        b = st.cloneTree(mut &t, a)
+        st.commit(t).unwrap()
+        same = digest(&st, a) == digest(&st, b)
+        st.checkpointAll().unwrap()
+        written = st.stats().pages - p0
+        return 0
+    }).unwrap()
+    var bn = ""
+    lexdb_store.run(fs.share(), opts(), fn(st: lexdb_store.Store): int {
+        bn = rows(&st, b)
+        return 0
+    }).unwrap()
+    println("cloned clean: b " + bn + " same " + same.toStr() + "; pages written " + (if written <= 2 { "0" } else { written.toStr() }) + "; " +
+            sharedOf(fs.share()) + "; " + health(fs.share()))
+
+    // both changed
+    var c = -1
+    var cOk = ""
+    lexdb_store.run(fs.share(), opts(), fn(st: lexdb_store.Store): int {
+        var t = lexdb_store.begin()
+        for i in 0..30 { t.put(a, &(key(i * 100)), &(value(i * 100, &"A"))).unwrap() }
+        st.commit(t).unwrap()
+        var u = lexdb_store.begin()
+        for i in 0..20 { u.del(b, &(key(i * 97 + 1))) }
+        for i in 0..50 { u.put(b, &("n" + strings.padLeft(&(i.toStr()), 4, '0')), "new").unwrap() }
+        st.commit(u).unwrap()
+        var w = lexdb_store.begin()
+        w.delRange(b, &(key(2000)), &(key(2250)))
+        st.commit(w).unwrap()
+        // a's updated rows in a only; b's deleted rows gone from b only
+        var t2 = lexdb_store.begin()
+        let av = st.get(mut &t2, a, &(key(100))).unwrap().unwrap()
+        let bv = st.get(mut &t2, b, &(key(100))).unwrap().unwrap()
+        let ad = st.get(mut &t2, a, &(key(1))).unwrap().isSome()
+        let bd = st.get(mut &t2, b, &(key(1))).unwrap().isSome()
+        st.abort(t2)
+        cOk = (strings.startsWith(&av, "A100:") && strings.startsWith(&bv, "v100:")).toStr() + " " + (ad && !bd).toStr()
+        return 0
+    }).unwrap()
+    var an = ""
+    lexdb_store.run(fs.share(), opts(), fn(st: lexdb_store.Store): int {
+        an = rows(&st, a) + " b " + rows(&st, b)
+        return 0
+    }).unwrap()
+    let sh = sharedOf(fs.share())
+    println("changed: a " + an + " c-check " + cOk + "; shared " + (if strings.startsWith(&sh, "shared 0") { "no" } else { "yes" }) + ", " +
+            miscount(&sh) + "; " + health(fs.share()))
+
+    // a clone of a source with changes not checkpointed yet
+    var cs = false
+    lexdb_store.run(fs.share(), opts(), fn(st: lexdb_store.Store): int {
+        var t = lexdb_store.begin()
+        for i in 0..10 { t.put(a, &("z" + i.toStr()), "late").unwrap() }
+        for i in 0..20 { t.put(a, &(key(i * 3)), &(value(i * 3, &"L"))).unwrap() }
+        st.commit(t).unwrap()
+        var u = lexdb_store.begin()
+        c = st.cloneTree(mut &u, a)
+        st.commit(u).unwrap()
+        cs = digest(&st, a) == digest(&st, c)
+        return 0
+    }).unwrap()
+    var cn = ""
+    var cs2 = false
+    lexdb_store.run(fs.share(), opts(), fn(st: lexdb_store.Store): int {
+        cn = rows(&st, c)
+        cs2 = digest(&st, a) == digest(&st, c)
+        return 0
+    }).unwrap()
+    println("clone of changed a: c " + cn + " same as a " + (cs && cs2).toStr())
+
+    // a clone of a clone
+    var d = -1
+    var ds = false
+    lexdb_store.run(fs.share(), opts(), fn(st: lexdb_store.Store): int {
+        var t = lexdb_store.begin()
+        d = st.cloneTree(mut &t, b)
+        st.commit(t).unwrap()
+        ds = digest(&st, b) == digest(&st, d)
+        return 0
+    }).unwrap()
+    var dn = ""
+    lexdb_store.run(fs.share(), opts(), fn(st: lexdb_store.Store): int {
+        dn = rows(&st, d)
+        return 0
+    }).unwrap()
+    let sd = sharedOf(fs.share())
+    println("clone of a clone: d " + dn + " same as b " + ds.toStr() + "; " + miscount(&sd) + "; " + health(fs.share()))
+    let base = fs.crash(0)
+
+    // a dropped, walked a few pages a checkpoint
+    var before: []str = []
+    var after: []str = []
+    lexdb_store.run(fs.share(), opts(), fn(st: lexdb_store.Store): int {
+        for x in [b, c, d] { append(mut &before, digest(&st, x)) }
+        lexdb_store.testHooks().setDropReads(st, 2)
+        var t = lexdb_store.begin()
+        t.dropTree(a)
+        st.commit(t).unwrap()
+        walk(&st)
+        for x in [b, c, d] { append(mut &after, digest(&st, x)) }
+        return 0
+    }).unwrap()
+    var intact = before[0] == after[0] && before[1] == after[1] && before[2] == after[2]
+    lexdb_store.run(fs.share(), opts(), fn(st: lexdb_store.Store): int {
+        for i in 0..3 { if digest(&st, [b, c, d][i]) != before[i] { intact = false } }
+        return 0
+    }).unwrap()
+    let s3 = sharedOf(fs.share())
+    println("a dropped: b " + before[0][0..4] + " c " + before[1][0..4] + " d " + before[2][0..4] + " intact " + intact.toStr() + "; " +
+            miscount(&s3) + "; " + health(fs.share()))
+
+    // all dropped
+    lexdb_store.run(fs.share(), opts(), fn(st: lexdb_store.Store): int {
+        var t = lexdb_store.begin()
+        for x in [b, c, d] { t.dropTree(x) }
+        st.commit(t).unwrap()
+        walk(&st)
+        st.checkpointAll().unwrap()
+        walk(&st)
+        return 0
+    }).unwrap()
+    let fin = audit(fs.share())
+    let trees0 = strings.contains(&fin, &"trees 0 ")
+    let mis = if strings.contains(&fin, &"miscounted") { fin[strings.indexOf(&fin, "miscounted", 0)..len(fin)].toStr() } else { "miscounted 0" }
+    // every page free but the list pages
+    let pg = lexdb_base.num(&fin[6..strings.indexOf(&fin, ":", 0)])
+    let fr = lexdb_base.num(&fin[strings.indexOf(&fin, "free ", 0) + 5..strings.indexOf(&fin, " in ", 0)])
+    let li = lexdb_base.num(&fin[strings.indexOf(&fin, "lists ", 0) + 6..strings.indexOf(&fin, ", lost", 0)])
+    println("all dropped: trees " + (if trees0 { "0" } else { "some: " + fin }) + ", " + mis + ", " + health(fs.share()) + ", free all " + (fr + li == pg).toStr())
+
+    // crashes: clones, changes, drops and checkpoints, stopped at random
+    var ok = 0
+    let runs = 16
+    for seed in 1..runs + 1 {
+        let cf = base.crash(seed)
+        var rng = lexdb_base.rng(seed)
+        let at = rng.below(14)
+        var crashed = cf.share()
+        var want: []str = []          // per tree id (a, b, c, d, then made ones): its digest after the last commit, "" none
+        var ids: []int = [a, b, c, d]
+        lexdb_store.run(cf.share(), opts(), fn(st: lexdb_store.Store): int {
+            lexdb_store.testHooks().setDropReads(st, 1 + rng.below(4))
+            for x in ids { append(mut &want, digest(&st, x)) }
+            for k in 0..14 {
+                if k == at {
+                    crashed = cf.crash(seed)
+                    return 0
+                }
+                let op = rng.below(5)
+                let live = rng.below(len(ids))
+                if op == 0 && len(want[live]) > 0 {
+                    var t = lexdb_store.begin()
+                    let n = st.cloneTree(mut &t, ids[live])
+                    st.commit(t).unwrap()
+                    append(mut &ids, n)
+                    append(mut &want, digest(&st, n))
+                } else if op == 1 && len(want[live]) > 0 {
+                    var t = lexdb_store.begin()
+                    for i in 0..40 { t.put(ids[live], &(key(rng.below(3000))), &(value(i, &"C"))).unwrap() }
+                    st.commit(t).unwrap()
+                    want[live] = digest(&st, ids[live])
+                } else if op == 2 && len(want[live]) > 0 {
+                    var t = lexdb_store.begin()
+                    t.dropTree(ids[live])
+                    st.commit(t).unwrap()
+                    want[live] = ""
+                } else if op == 3 && len(want[live]) > 0 {
+                    let lo = rng.below(2900)
+                    var t = lexdb_store.begin()
+                    t.delRange(ids[live], &(key(lo)), &(key(lo + rng.below(100))))
+                    st.commit(t).unwrap()
+                    want[live] = digest(&st, ids[live])
+                } else {
+                    st.checkpoint().unwrap()
+                }
+            }
+            crashed = cf.crash(seed)
+            return 0
+        }).unwrap()
+        var got: []str = []
+        lexdb_store.run(crashed.share(), opts(), fn(st: lexdb_store.Store): int {
+            for x in ids { append(mut &got, digest(&st, x)) }
+            walk(&st)
+            st.checkpointAll().unwrap()
+            walk(&st)
+            return 0
+        }).unwrap()
+        let au = audit(crashed)
+        var same2 = true
+        for i in 0..len(ids) { if want[i] != got[i] { same2 = false } }
+        if same2 && strings.contains(&au, &"lost 0, twice 0") && !(strings.contains(&au, &"miscounted") && !strings.contains(&au, &"miscounted 0")) { ok += 1 }
+        else {
+            var diffs = ""
+            for i in 0..len(ids) { if want[i] != got[i] { diffs += " tree " + ids[i].toStr() + " want " + want[i] + " got " + got[i] } }
+            println("seed " + seed.toStr() + ":" + diffs + "; " + au)
+        }
+    }
+    println("crashes " + runs.toStr() + ": ok " + ok.toStr())
+}

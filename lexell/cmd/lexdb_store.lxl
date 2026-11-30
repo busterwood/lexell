@@ -51,6 +51,9 @@ const OP_PUT_HEAD = 5       // in the log only: a put with its head (TxWrite.hea
 // Every key of [key, val) of a tree removed (val "": to its end); the
 // subtrees wholly inside are freed as a dropped tree's are (design/lexdb-bulkdelete.md).
 pub const OP_DELRANGE = 6
+// A tree made as a copy of another (key: the source tree's id), sharing its pages until either changes them (design/lexdb-
+// forks.md 5.3): applyClone. Its companion tree of large values is cloned with it.
+pub const OP_CLONE = 7
 
 fn segName(g: int): str { return "log." + g.toStr() }
 
@@ -170,6 +173,13 @@ pub type Db = record {
     pendingFree: []int          // runs the checkpoint in flight frees when durable
     ovfLens: FastMap[int, str]  // per companion tree: the key lengths (u16 each) its chunks had when the commit's writes were last planned (applyRange's fallback)
     dropped: []int              // subtrees no tree reaches, their pages to free: (page, height or -1) pairs (9.32)
+    // Pages more than one tree reaches (clones: design/lexdb-forks.md 5.3), as their references less one; a page not here
+    // has one. A node on such a page that changes gives its children a reference each and takes its own away (unshare);
+    // a page that loses a reference is freed only when it had one (releasePage). sharedLog holds the changes, in order,
+    // since sharedBase, the counts the last checkpoint wrote: the next one writes those before its cut.
+    shared: FastMap[int, int]
+    sharedLog: []int            // (page, change) pairs
+    sharedBase: FastMap[int, int]
     frameMax: int               // FRAME_MAX (tests set fewer)
     countHook: []fn(Store, int, str, int)       // a test's, called in countRange between its finding and its reading
     countMode: int
@@ -206,6 +216,7 @@ pub type Db = record {
     histAdded: int              // old versions added since the last prune
     pruneMinSnap: int           // oldest live snapshot seq at the last prune (-1 none)
     deferred: []Deferred        // slots freed while a snapshot may reach them
+    lateRelease: bool           // a dropped subtree's deferred slot was released since the last checkpoint's cut (checkpointer: once more at close)
     rootHist: []RootChange      // root changes a snapshot may still need
     lateRoots: int              // root changes a live snapshot saw at its own commit (setRoot, snapRoot)
     durableSeq: int             // the last commit the log holds: snapshots read as of it
@@ -965,6 +976,7 @@ fn (db: mut &Db) freeSubtree(s: int, h: int, whole: bool) {
 // own entries, after their parent's, which came first): freed here, down to
 // the pages not in memory (9.127).
 fn (db: mut &Db) releaseWhole(s: int, h: int) {
+    if db.meta[s].disk >= 0 && db.refsOver(db.meta[s].disk) > 0 { db.letGoShared(s, db.meta[s].disk) }
     if db.meta[s].loaded && !db.pool[db.meta[s].frame].leaf {
         var kids: []int = []
         for k in db.pool[db.meta[s].frame].kids { append(mut &kids, k) }
@@ -980,7 +992,13 @@ fn (db: mut &Db) releaseSlot(s: int, h: int) {
         // A node not in memory: its page's subtree is on disk as it was
         // written, and a checkpoint reads it to free its pages (9.32); its
         // height says which of them are leaves, freed unread.
-        if db.meta[s].loaded { db.freePage(db.meta[s].disk) }
+        // (a page another tree reaches too: a node let go here is one whose entries or children another node of this tree
+        // takes, merged or moved up, so its children gain a reference, as when it changes; a subtree let go whole forgot
+        // its pages first: letGoShared)
+        if db.meta[s].loaded {
+            let p = db.meta[s].disk
+            if db.refsOver(p) > 0 { db.unshare(s, p) } else { db.freePage(p) }
+        }
         else {
             append(mut &db.dropped, db.meta[s].disk)
             append(mut &db.dropped, h)
@@ -993,6 +1011,49 @@ fn (db: mut &Db) releaseSlot(s: int, h: int) {
 // the next checkpoint.
 fn (db: mut &Db) freePage(p: int) {
     append(mut &db.freeAfterNext, p)
+}
+
+// The references page p has beyond one (0 for every page of a store with no clone).
+fn (db: &Db) refsOver(p: int): int {
+    if db.shared.size() == 0 { return 0 }
+    return db.shared.get(&p).unwrapOr(0)
+}
+
+fn (db: mut &Db) addRef(p: int, d: int) {
+    let n = db.shared.get(&p).unwrapOr(0) + d
+    if n <= 0 { let gone = db.shared.remove(&p) } else { db.shared.put(p, n) }
+    append(mut &db.sharedLog, p)
+    append(mut &db.sharedLog, d)
+}
+
+// A reference to page p let go: the page is freed (after the next checkpoint) when it was its last.
+fn (db: mut &Db) releasePage(p: int) {
+    if db.refsOver(p) > 0 { db.addRef(p, -1) } else { db.freePage(p) }
+}
+
+// Node s, clean on page p, which another tree reaches too, is about to change: its new version, which a checkpoint
+// writes elsewhere, names the children p names, so each child's page gains a reference, and p loses this tree's.
+fn (db: mut &Db) unshare(s: int, p: int) {
+    if db.meta[s].loaded && !db.pool[db.meta[s].frame].leaf {
+        var kids: []int = []
+        for k in db.pool[db.meta[s].frame].kids { append(mut &kids, k) }
+        for k in kids { if db.meta[k].disk >= 0 { db.addRef(db.meta[k].disk, 1) } }
+    }
+    db.addRef(p, -1)
+}
+
+// The subtree of slot s let go where s's page p is another tree's too: p loses this tree's reference, and no page below
+// s is freed (they are reached through p): s and every slot under it in memory forget their pages.
+fn (db: mut &Db) letGoShared(s: int, p: int) {
+    db.addRef(p, -1)
+    var stack = [s]
+    while len(stack) > 0 {
+        let x = pop(mut &stack)
+        db.meta[x].disk = -1
+        if db.meta[x].loaded && !db.pool[db.meta[x].frame].leaf {
+            for k in db.pool[db.meta[x].frame].kids { append(mut &stack, k) }
+        }
+    }
 }
 
 // Frees slot s, its page kept: the slot of a child of a node being evicted
@@ -1025,7 +1086,10 @@ fn (db: mut &Db) markDirty(s: int) {
     if !db.meta[s].dirty {
         db.meta[s].dirty = true
         db.meta[s].upg = 0
-        if db.meta[s].disk >= 0 { db.freePage(db.meta[s].disk) }
+        if db.meta[s].disk >= 0 {
+            let p = db.meta[s].disk
+            if db.shared.size() > 0 && db.refsOver(p) > 0 { db.unshare(s, p) } else { db.freePage(p) }
+        }
         db.meta[s].disk = -1
     }
 }
@@ -1302,6 +1366,7 @@ fn (db: mut &Db) prune() {
                 append(mut &still, d)
             } else if d.whole {
                 db.releaseWhole(d.slot, d.height)
+                db.lateRelease = true
             } else {
                 db.releaseSlot(d.slot, d.height)
             }
@@ -2489,6 +2554,53 @@ fn (db: mut &Db) applyCreate(tree: int) {
     if !isOvf(tree) && tree >= db.nextTree { db.nextTree = tree + 1 }
 }
 
+// Makes tree a copy of tree src as it is now (OP_CLONE, design/lexdb-forks.md 5.3): src's nodes changed since the last
+// checkpoint (in memory) are copied, and its clean ones are named by their pages, each of which gains a reference, so the
+// two trees share them until either changes them (markDirty's unshare). Nothing when src has no such tree (its companion
+// of large values, mostly) or tree is there already (the log replayed again).
+fn (db: mut &Db) applyClone(tree: int, src: int) {
+    if db.trees.has(&tree) { return }
+    let r = match db.trees.get(&src) { Some(x) { x } None { -1 } }
+    if r < 0 { return }
+    db.treeSeq.put(tree, db.seq)
+    let s = db.cloneSlot(r)
+    db.meta[s].root = true
+    db.setRoot(tree, s)
+    if !isOvf(tree) && tree >= db.nextTree { db.nextTree = tree + 1 }
+    // the column leaves' layouts, as src's (the SQL layer gives them again when it reads the table)
+    match db.colSpecs.get(&src) {
+        Some(i) {
+            if db.colSpecs.get(&tree).isNone() {
+                let sp = db.specs[i].clone()
+                db.colSpecs.put(tree, len(db.specs))
+                append(mut &db.specs, sp)
+                append(mut &db.specRatio, db.specRatio[i])
+                append(mut &db.specSplits, 0)
+            }
+        }
+        None {}
+    }
+}
+
+// A slot for a copy of slot r's subtree: r's page when r is clean (a reference more), else a copy of its node in memory
+// with its children copied the same way.
+fn (db: mut &Db) cloneSlot(r: int): int {
+    if !db.meta[r].dirty && db.meta[r].disk >= 0 {
+        let s = db.allocSlot()
+        db.meta[s].disk = db.meta[r].disk
+        db.meta[s].ckpt = db.meta[r].ckpt
+        db.addRef(db.meta[r].disk, 1)
+        return s
+    }
+    var n = copyNode(&db.pool[db.meta[r].frame])
+    if !n.leaf {
+        var kids: []int = []
+        for k in n.kids { append(mut &kids, db.cloneSlot(k)) }
+        n.kids = kids
+    }
+    return db.newNode(n)
+}
+
 // Drops a tree. Its nodes in memory are freed; those that are not go to the
 // dropped subtrees, which checkpoints free (9.32).
 fn (db: mut &Db) applyDrop(tree: int) {
@@ -2515,6 +2627,9 @@ fn (db: mut &Db) dropSubtree(s: int, h: int) {
     while len(stack) > 0 {
         let depth = pop(mut &stack)
         let x = pop(mut &stack)
+        // a page another tree reaches too: it loses this tree's reference now, at the drop's commit (a checkpoint whose
+        // cut comes after it writes the counts without it), and nothing under it is freed
+        if db.meta[x].disk >= 0 && db.refsOver(db.meta[x].disk) > 0 { db.letGoShared(x, db.meta[x].disk) }
         if db.meta[x].loaded && !db.pool[db.meta[x].frame].leaf {
             for k in db.pool[db.meta[x].frame].kids {
                 append(mut &stack, k)
@@ -2765,6 +2880,11 @@ fn (db: mut &Db) applyWrite(w: &TxWrite) {
         db.applyDel(w.tree, &w.key)
     }
     else if w.op == OP_CREATE { db.applyCreate(w.tree) }
+    else if w.op == OP_CLONE {
+        let src = lexdb_base.num(&w.key)
+        db.applyClone(w.tree, src)
+        db.applyClone(w.tree + OVF, src + OVF)
+    }
     else if w.op == OP_DROP {
         db.applyDrop(w.tree)
         db.applyDrop(w.tree + OVF)
@@ -2804,6 +2924,8 @@ fn (db: mut &Db) writeNeeds(w: &TxWrite): int {
         }
         return -1
     }
+    // A clone copies the source's changed nodes, which are in memory, and names its clean ones by their pages.
+    if w.op == OP_CLONE { return -1 }
     // A range delete: the paths to its two ends, in the tree and in the
     // companion (per key length); nothing inside the range.
     if w.op == OP_DELRANGE {
@@ -3047,7 +3169,7 @@ fn parseRecords(b: &[]byte, from: int, to: int): Result[[]TxWrite, lexdb_base.Db
         let op = int(b[at])
         // An op this binary does not know would be skipped by the apply, and
         // its effect lost (a range delete's rows come back): stop here.
-        if op < OP_PUT || op > OP_DELRANGE { return Err(lexdb_base.corrupt(&("log record with unknown op " + op.toStr()))) }
+        if op < OP_PUT || op > OP_CLONE { return Err(lexdb_base.corrupt(&("log record with unknown op " + op.toStr()))) }
         let tree = binary.readU32LE(b, at + 1)
         let kl = binary.readU32LE(b, at + 5)
         if at + 9 + kl + 4 > to { return Err(lexdb_base.corrupt("log record cut short")) }
@@ -5814,6 +5936,20 @@ pub fn (st: &Store) createTree(t: mut &Txn): int {
     return id
 }
 
+// A new tree, made at the commit as a copy of tree src as it is then (design/lexdb-forks.md 5.3): the two share src's pages
+// until either changes them, so the copy costs src's nodes changed since the last checkpoint, not its size. Its id now.
+// A commit whose src is gone by then fails (40001).
+pub fn (st: &Store) cloneTree(t: mut &Txn, src: int): int {
+    var id = 0
+    st.sh.with(fn(db: mut &Db) {
+        id = db.nextTree
+        db.nextTree += 1
+    })
+    append(mut &t.writes, TxWrite{op: OP_CLONE, tree: id, key: src.toStr(), val: "", head: 0})
+    append(mut &t.created, id)
+    return id
+}
+
 fn treeBit(tree: int): u64 { return u64(1) << (tree & 63) }
 
 fn wEntryOverlapsMark(e: &WEntry, m: &Mark): bool {
@@ -5951,7 +6087,7 @@ fn (db: &Db) anyReadChanged(t: &Txn): bool {
     }
     var last = -1
     for w in t.writes {
-        if w.op == OP_CREATE || w.tree == last { continue }
+        if w.op == OP_CREATE || w.op == OP_CLONE || w.tree == last { continue }
         last = w.tree
         if !db.trees.has(&w.tree) {
             var mine = false
@@ -6017,10 +6153,13 @@ fn (db: &Db) txnStartSeq(t: &Txn): int {
 // read-only anomalies, First-Committer-Wins ww conflicts, and dropped trees)
 // while allowing non-cyclic single rw-antidependency edges to commit cleanly.
 fn (db: &Db) validateAndPlanSSI(t: &Txn, plan: mut &SsiPlan): bool {
-    // 1. Check written trees still exist.
+    // 1. Check written trees still exist, and the sources of clones.
     var last = -1
     for w in t.writes {
-        if w.op == OP_CREATE || w.tree == last { continue }
+        if w.op == OP_CREATE || w.op == OP_CLONE || w.tree == last {
+            if w.op == OP_CLONE && !db.trees.has(&(lexdb_base.num(&w.key))) { return false }
+            continue
+        }
         last = w.tree
         if !db.trees.has(&w.tree) {
             var mine = false
@@ -6053,7 +6192,7 @@ fn (db: &Db) validateAndPlanSSI(t: &Txn, plan: mut &SsiPlan): bool {
     // lock-read it live after that commit), abort with 40001.
     if t.track && t.snap >= 0 && len(t.writes) > 0 {
         for w in t.writes {
-            if w.op == OP_CREATE || w.tree == 1 { continue }
+            if w.op == OP_CREATE || w.op == OP_CLONE || w.tree == 1 { continue }
             match db.wlogIdx.get(&w.tree) {
                 None {}
                 Some(ri) {
@@ -6121,7 +6260,7 @@ fn (db: &Db) validateAndPlanSSI(t: &Txn, plan: mut &SsiPlan): bool {
         if firstC < len(db.ssi) {
             var wMask = u64(0)
             for w in t.writes {
-                if w.op != OP_CREATE { wMask = wMask | treeBit(w.tree) }
+                if w.op != OP_CREATE && w.op != OP_CLONE { wMask = wMask | treeBit(w.tree) }
             }
             // Summarize large write sets (> 64 writes) per tree as [minKey, maxKey] to stay O(trees) not O(writes).
             let summarize = len(t.writes) > 64
@@ -6132,7 +6271,7 @@ fn (db: &Db) validateAndPlanSSI(t: &Txn, plan: mut &SsiPlan): bool {
             if summarize {
                 for wi in 0..len(t.writes) {
                     let w = &t.writes[wi]
-                    if w.op == OP_CREATE { continue }
+                    if w.op == OP_CREATE || w.op == OP_CLONE { continue }
                     var k = 0
                     while k < len(sumTrees) && sumTrees[k] != w.tree { k += 1 }
                     if k == len(sumTrees) {
@@ -7648,12 +7787,14 @@ fn heightAt(f: &lexdb_disk.File, p: int, b: mut &[]byte, reads: mut &int): Resul
 // height not known), reading up to most of them: a leaf of known
 // height is freed unread, an internal page read for its children. The
 // pages freed are added to gone; todo keeps what is left.
-fn walkDropped(f: &lexdb_disk.File, todo: mut &[]int, gone: mut &[]int, most: int): Result[Unit, lexdb_base.DbErr] {
+fn walkDropped(f: &lexdb_disk.File, todo: mut &[]int, gone: mut &[]int, most: int, shared: &fn(int): bool): Result[Unit, lexdb_base.DbErr] {
     var b = array(PAGE, byte(0))
     var reads = 0
     while len(todo) >= 2 && reads < most {
         let h = pop(mut &todo)
         let p = pop(mut &todo)
+        // a page another tree reaches too (a clone's): it loses the dropped tree's reference, and its subtree stays
+        if shared(p) { continue }
         if h == 0 {
             append(mut &gone, p)
             continue
@@ -8138,7 +8279,17 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
     // Some of the dropped subtrees' pages: freed by this checkpoint, which
     // names the rest.
     var gone: []int = []
-    match walkDropped(&f, mut &todo, mut &gone, most) {
+    let shared = fn(p: int): bool {
+        var was = false
+        st.sh.with(fn(db: mut &Db) {
+            if db.refsOver(p) > 0 {
+                db.addRef(p, -1)
+                was = true
+            }
+        })
+        return was
+    }
+    match walkDropped(&f, mut &todo, mut &gone, most, shared) {
         Ok(_) {}
         Err(e) {
             st.fail(e.clone())
@@ -8169,6 +8320,7 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
                 return
             }
             c = db.takeCut()
+            db.lateRelease = false
         })
         if len(bad) > 0 { return Err(bad[0].clone()) }
         // its leaves, encoded a chunk at a time
@@ -8292,6 +8444,7 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
             n = db.ckpt
             db.refit()      // (it may split leaves, and roots: before the roots are taken)
             var c = db.lockedCut()
+            db.lateRelease = false
             var roots: []int = []
             for i in 0..len(c.ids) {
                 append(mut &roots, c.ids[i])
@@ -8372,6 +8525,7 @@ type CutNode = record { slot: int; gen: int; tree: int; spec: int; leaf: bool; k
 type CkCut = record {
     snap: int; seq: int; target: int; seg: int; off: int; batch: int; nextTree: int
     freedLen: int; dropped: []int
+    sharedLen: int      // how many of sharedLog's entries were made before it (the shared pages' counts it writes)
     ids: []int; roots: []int; rootDisk: []int
     nodes: []CutNode; at: FastMap[int, int]
     specs: []lexdb_rows.Spec; colsOn: bool; check: bool
@@ -8379,7 +8533,7 @@ type CkCut = record {
 }
 
 fn emptyCut(): CkCut {
-    return CkCut{snap: -1, seq: 0, target: 0, seg: 0, off: 0, batch: 0, nextTree: 0, freedLen: 0, dropped: [], ids: [], roots: [], rootDisk: [],
+    return CkCut{snap: -1, seq: 0, target: 0, seg: 0, off: 0, batch: 0, nextTree: 0, freedLen: 0, dropped: [], sharedLen: 0, ids: [], roots: [], rootDisk: [],
                nodes: [], at: newFastMap(), specs: [], colsOn: false, check: false, chunk: CUT_CHUNK}
 }
 
@@ -8394,6 +8548,7 @@ fn (db: &Db) cutHead(snap: int): CkCut {
     c.batch = db.durableBatch + 1
     c.nextTree = db.nextTree
     c.freedLen = len(db.freeAfterNext)
+    c.sharedLen = len(db.sharedLog)
     for x in db.dropped { append(mut &c.dropped, x) }
     for i in 0..db.trees.size() {
         let id: int = db.trees.keyAt(i)
@@ -8531,6 +8686,24 @@ fn (db: mut &Db) ckptLists(n: int, c: &CkCut, roots: &[]int, out: mut &[]PageOut
     for i in 0..len(db.freeAfterNext) { if i < c.freedLen { append(mut &freed, db.freeAfterNext[i]) } else { append(mut &rest, db.freeAfterNext[i]) } }
     db.freeAfterNext = rest
     for p in db.listPages { append(mut &freed, p) }
+    // the shared pages' counts as of the cut: the last ones written and the changes made before it
+    var k = 0
+    while k + 1 < c.sharedLen && k + 1 < len(db.sharedLog) {
+        let p = db.sharedLog[k]
+        let cnt = db.sharedBase.get(&p).unwrapOr(0) + db.sharedLog[k + 1]
+        if cnt <= 0 { let gone = db.sharedBase.remove(&p) } else { db.sharedBase.put(p, cnt) }
+        k += 2
+    }
+    var restLog: []int = []
+    for j in k..len(db.sharedLog) { append(mut &restLog, db.sharedLog[j]) }
+    db.sharedLog = restLog
+    var sharedVals: []int = []
+    for j in 0..db.sharedBase.size() {
+        append(mut &sharedVals, db.sharedBase.keyAt(j))
+        append(mut &sharedVals, db.sharedBase.valAt(j))
+    }
+    var sharedPages: []int = []
+    for j in 0..lexdb_page.listPages(len(sharedVals)) { append(mut &sharedPages, db.allocPage()) }
     // The list pages come from the free pages; the free list then holds
     // what is left, and what this checkpoint frees.
     var rootPages: []int = []
@@ -8572,6 +8745,13 @@ fn (db: mut &Db) ckptLists(n: int, c: &CkCut, roots: &[]int, out: mut &[]PageOut
         append(mut &out, PageOut{no: freePages[i], leaf: false, n: 0, body: "", raw: pop(mut &fl)})
         i -= 1
     }
+    var sl = lexdb_page.encodeList(&sharedVals, &sharedPages)
+    i = len(sl) - 1
+    while i >= 0 {
+        append(mut &out, PageOut{no: sharedPages[i], leaf: false, n: 0, body: "", raw: pop(mut &sl)})
+        i -= 1
+    }
+    for p in sharedPages { append(mut &lists, p) }
     for p in rootPages { append(mut &lists, p) }
     for p in dropPages { append(mut &lists, p) }
     for p in freePages { append(mut &lists, p) }
@@ -8581,7 +8761,7 @@ fn (db: mut &Db) ckptLists(n: int, c: &CkCut, roots: &[]int, out: mut &[]PageOut
                             runs: if len(freePages) > 0 { freePages[0] } else { 0 },
                             replaySeg: c.seg, replayOff: c.off, replayBatch: c.batch,
                             nextTree: c.nextTree, dropped: if len(dropPages) > 0 { dropPages[0] } else { 0 },
-                            covers: c.target}
+                            covers: c.target, shared: if len(sharedPages) > 0 { sharedPages[0] } else { 0 }}
     return lexdb_page.encodeMeta(&m, n % 2)
 }
 
@@ -8766,6 +8946,17 @@ pub fn checkpointer(st: Store): int {
             Ok(_) {}
             Err(_) { break }
         }
+        // closing: once more when slots a drop kept for a snapshot were released after the cut (their pages go to the
+        // dropped subtrees and the free list, and the clones' counts change, but the log, replayed from the cut, has not
+        // their commits: unwritten, they would be lost)
+        var closing = false
+        st.sh.with(fn(db: mut &Db) { closing = db.closing && (db.lateRelease || len(db.sharedLog) > 0) && len(db.failed) == 0 })
+        if closing {
+            match st.checkpoint() {
+                Ok(_) {}
+                Err(_) { break }
+            }
+        }
     }
     return 0
 }
@@ -8913,11 +9104,11 @@ fn checkLog(fs: &lexdb_disk.Fs, logFs: &lexdb_disk.Fs, split: bool, create: bool
 fn newDb(fs: lexdb_disk.Fs, logFs: lexdb_disk.Fs, data: lexdb_disk.File, opts: Options, m: &lexdb_page.Meta): Db {
     return Db{opts: opts, fs: fs, logFs: logFs, data: data, watched: -1, watchedWrites: 0, pool: [], owner: [], meta: [], freeSlots: [], ovfLens: newFastMap(), loadedCount: 0, cacheUsed: 0, wlogIdx: newFastMap(), wlogs: [], ssi: [], ssiHead: 0, ssiFloor: 0, hand: 0,
               trees: newFastMap(), lastLeaf: LastLeaf{tree: -1, shape: -1, path: [], lo: [], hasLo: [], hi: [], hasHi: []}, shape: 0, nextTree: m.nextTree, npages: m.npages, fileEnd: 0, reserving: true, free: [], freeAfterNext: [],
-              pendingFree: [], dropped: [], frameMax: FRAME_MAX, dropReads: DROP_READS, countHook: [], countMode: 0, countArg: "", countCalls: 0, listPages: [], ckpt: m.ckpt, durableCkpt: m.ckpt, ckptRunning: false,
+              pendingFree: [], dropped: [], shared: newFastMap(), sharedLog: [], sharedBase: newFastMap(), frameMax: FRAME_MAX, dropReads: DROP_READS, countHook: [], countMode: 0, countArg: "", countCalls: 0, listPages: [], ckpt: m.ckpt, durableCkpt: m.ckpt, ckptRunning: false,
               batch: [], batchCount: 0, batchNo: m.replayBatch, appliedBatch: m.replayBatch - 1,
               durableBatch: m.replayBatch - 1, waiters: [], writerWake: [], ckptWake: [], ckptDone: [], seg: m.replaySeg,
               segOff: m.replayOff, logSinceCkpt: 0, failed: [], closing: false, seq: 0, catGen: 1, catSeq: 0, treeSeq: newFastMap(), snaps: [], nextSnap: 0,
-              hist: [], histCount: 0, histSlots: [], histAdded: 0, pruneMinSnap: -1, deferred: [], rootHist: [], lateRoots: 0, durableSeq: 0, flushedUpto: 0, holds: newFastMap(), holdCkpt: -1, holdSeg: -1, heldFree: [], changeWake: [], recent: [], recentAt: 0, recentBytes: 0, durWaits: [], nextDurWait: 0, lockRelSeq: 0, ckptCovers: m.covers, snapshots: 0, tooOld: 0, commits: 0,
+              hist: [], histCount: 0, histSlots: [], histAdded: 0, pruneMinSnap: -1, deferred: [], lateRelease: false, rootHist: [], lateRoots: 0, durableSeq: 0, flushedUpto: 0, holds: newFastMap(), holdCkpt: -1, holdSeg: -1, heldFree: [], changeWake: [], recent: [], recentAt: 0, recentBytes: 0, durWaits: [], nextDurWait: 0, lockRelSeq: 0, ckptCovers: m.covers, snapshots: 0, tooOld: 0, commits: 0,
               conflicts: 0, loads: 0, aheadReads: 0, aheadPages: 0, evictions: 0, flushes: 0, logBytes: 0, checkpoints: 0, pagesWritten: 0, held: 0, wholes: 0,
               colSpecs: newFastMap(), specs: [], colLeaves: 0, rowLeaves: 0, colsOff: false,
               specRatio: [], specSplits: [], refitCuts: 0, upgTree: [], upgKey: [], upgBudget: UPG_BUDGET, upgLeaves: 0, upgFailed: 0, ckptLocked: 0, cutRetries: 0, cutChunk: CUT_CHUNK, cutEnds: 0}
@@ -8955,14 +9146,21 @@ fn openIn(fs: lexdb_disk.Fs, logFs: lexdb_disk.Fs, split: bool, opts: Options): 
         return Err(lexdb_base.corrupt("no valid meta page, and the log does not start at its beginning"))
     }
     let m = best.unwrapOr(lexdb_page.Meta{ckpt: 0, npages: 2, roots: 0, replaySeg: 1, replayOff: 0,
-                                          replayBatch: 1, nextTree: 1, dropped: 0, runs: 0, covers: -1})
+                                          replayBatch: 1, nextTree: 1, dropped: 0, runs: 0, covers: -1, shared: 0})
     var lists: []int = []
     let roots = try lexdb_page.readList(&data, m.roots, mut &lists)
     let runs = try lexdb_page.readList(&data, m.runs, mut &lists)
     let dropped = try lexdb_page.readList(&data, m.dropped, mut &lists)
+    let sharedVals = if m.shared > 0 { try lexdb_page.readList(&data, m.shared, mut &lists) } else { [] }
     var db = newDb(fs, logFs, data, opts, &m)
     db.fileEnd = size
     db.free = runs
+    var q = 0
+    while q + 1 < len(sharedVals) {
+        db.shared.put(sharedVals[q], sharedVals[q + 1])
+        db.sharedBase.put(sharedVals[q], sharedVals[q + 1])
+        q += 2
+    }
     var d = 0
     while d + 1 < len(dropped) {
         append(mut &db.dropped, dropped[d])
@@ -9009,6 +9207,16 @@ fn audit(fs: lexdb_disk.Fs): Result[str, lexdb_base.DbErr] {
     let roots = try lexdb_page.readList(&data, m.roots, mut &lists)
     let runs = try lexdb_page.readList(&data, m.runs, mut &lists)
     let dropped = try lexdb_page.readList(&data, m.dropped, mut &lists)
+    let sharedVals = if m.shared > 0 { try lexdb_page.readList(&data, m.shared, mut &lists) } else { [] }
+    var over = array(m.npages, 0)        // a page's references beyond one (clones)
+    var sv = 0
+    while sv + 1 < len(sharedVals) {
+        if sharedVals[sv] >= 2 && sharedVals[sv] < m.npages { over[sharedVals[sv]] = sharedVals[sv + 1] }
+        sv += 2
+    }
+    var refs = array(m.npages, 0)        // the references the trees and dropped subtrees make to each page
+    var whose = array(m.npages, -1)
+    var leafy = array(m.npages, false)
     var uses = array(m.npages, 0)
     for p in lists { uses[p] += 1 }
     var free: []int = []
@@ -9028,33 +9236,52 @@ fn audit(fs: lexdb_disk.Fs): Result[str, lexdb_base.DbErr] {
     for pass in 0..2 {
         var i = 0
         let tops = if pass == 0 { &roots } else { &dropped }
+        var owners: []int = []
         while i + 1 < len(tops) {
             append(mut &stack, if pass == 0 { tops[i + 1] } else { tops[i] })
+            append(mut &owners, if pass == 0 { tops[i] } else { -2 })
             i += 2
         }
         while len(stack) > 0 {
             let p = pop(mut &stack)
+            let ow = pop(mut &owners)
+            if p >= 0 && p < m.npages && whose[p] == -1 { whose[p] = ow }
             if p < 2 || p >= m.npages { return Err(lexdb_base.corrupt(&("page " + p.toStr() + " is past the file's pages"))) }
+            // a page more than one tree reaches is used once, its subtree walked once
+            refs[p] += 1
+            if refs[p] > 1 { continue }
             uses[p] += 1
             if pass == 0 { inTrees += 1 } else { inDropped += 1 }
             try data.read(p * PAGE, mut &b[0..PAGE], PAGE)
             try lexdb_page.check(&b, p, lexdb_page.T_ANY)
             if int(b[12]) == lexdb_page.T_INTERNAL {
                 internal += 1
-                for k in lexdb_page.decodeNode(&b).kids { append(mut &stack, k) }
-            }
+                for k in lexdb_page.decodeNode(&b).kids {
+                    append(mut &stack, k)
+                    append(mut &owners, ow)
+                }
+            } else { leafy[p] = true }
         }
     }
     var lost = 0
     var twice = 0
+    var sharedN = 0
+    var miscounted = 0
+    var misAt = ""
     for p in 2..m.npages {
         if uses[p] == 0 { lost += 1 }
         if uses[p] > 1 { twice += 1 }
+        if over[p] > 0 { sharedN += 1 }
+        if (refs[p] > 0 && refs[p] != 1 + over[p]) || (refs[p] == 0 && over[p] > 0) {
+            miscounted += 1
+            if miscounted <= 6 { misAt += " " + p.toStr() + ":" + refs[p].toStr() + "/" + over[p].toStr() + "t" + whose[p].toStr() + (if leafy[p] { "leaf" } else { "inner" }) }
+        }
     }
     data.close()
     return Ok("pages " + (m.npages - 2).toStr() + ": trees " + (len(roots) / 2).toStr() + " " + inTrees.toStr() +
               ", dropped " + inDropped.toStr() + ", free " + len(free).toStr() + " in " + (len(runs) / 2).toStr() + " runs, lists " + len(lists).toStr() +
-              ", lost " + lost.toStr() + ", twice " + twice.toStr() + "; internal " + internal.toStr())
+              ", lost " + lost.toStr() + ", twice " + twice.toStr() + "; internal " + internal.toStr() +
+              (if sharedN > 0 || miscounted > 0 { "; shared " + sharedN.toStr() + ", miscounted " + miscounted.toStr() + (if len(misAt) > 0 { " (" + misAt + " )" } else { "" }) } else { "" }))
 }
 
 fn (st: &Store) applyRecovered(w: &TxWrite): Result[Unit, lexdb_base.DbErr] {
@@ -9665,6 +9892,9 @@ type Life = value record { batch: int; created: bool }
 
 type FolSnap = value record { id: int; batch: int; ckpt: int }
 
+// Tree made by the batch as a copy of src (OP_CLONE, design/lexdb-forks.md 5.3).
+type FolClone = value record { tree: int; src: int; batch: int }
+
 type Fol = record {
     link: Link
     data: lexdb_disk.File
@@ -9680,6 +9910,7 @@ type Fol = record {
     hand: int
     eps: []Epoch            // oldest first; never empty
     life: FastMap[int, []Life]
+    clones: []FolClone      // the clones applied (OP_CLONE): a base from before one reads the clone as its source
     applied: int            // the last batch applied
     catGen: int             // bumped on any applied write to catalog tree (1)
     catBatch: int           // batch of the last applied catalog tree write
@@ -9772,7 +10003,7 @@ fn openFollowerHow(link: Link, fs: lexdb_disk.Fs, logFs: lexdb_disk.Fs, cacheByt
                   catGen: 1, catBatch: 0, treeBatch: newFastMap(),
                   seg: m.replaySeg, off: m.replayOff, segF: [], segNo: -1, snaps: [], nextSnap: 0,
                   loads: 0, evictions: 0, batches: 0, pushes: 0, freed: 0, watched: -1, watchedWrites: 0, metaDue: false, wakes: [],
-                  tmp: lexdb_tmpstore.newTmps()}
+                  tmp: lexdb_tmpstore.newTmps(), clones: []}
     let fo = Follower{sh: task.shared(fol)}
     fo.adopt()
     return Ok(fo)
@@ -9983,6 +10214,41 @@ fn (f: mut &Fol) apply(batch: int, w: &TxWrite) {
     } else if w.op == OP_CREATE || w.op == OP_DROP {
         if !f.life.has(&w.tree) { f.life.put(w.tree, []) }
         append(f.life.atMut(w.tree), Life{batch: batch, created: w.op == OP_CREATE})
+    } else if w.op == OP_CLONE {
+        let src = lexdb_base.num(&w.key)
+        f.cloneIn(batch, w.tree, src)
+        f.cloneIn(batch, w.tree + OVF, src + OVF)
+    }
+}
+
+// A clone applied at batch: the tree reads as src did then. A base from before the batch names src's root for it (the
+// master's next checkpoint names the clone's own), and every epoch's changes to src up to the batch are the tree's too;
+// its own come after.
+fn (f: mut &Fol) cloneIn(batch: int, tree: int, src: int) {
+    if !f.life.has(&tree) { f.life.put(tree, []) }
+    append(f.life.atMut(tree), Life{batch: batch, created: true})
+    let c = FolClone{tree: tree, src: src, batch: batch}
+    append(mut &f.clones, c)
+    for i in 0..len(f.bases) { aliasRoot(mut &f.bases[i], &c) }
+    for i in 0..len(f.next) { aliasRoot(mut &f.next[i], &c) }
+    for e in 0..len(f.eps) {
+        if !f.eps[e].deltas.has(&src) { continue }
+        var d = newDelta()
+        let sd = f.eps[e].deltas.at(src)
+        for k in 0..len(sd.keys) {
+            for v in sd.vers[k] { if v.batch <= batch { d.add(&sd.keys[k], v.clone()) } }
+        }
+        for cut in sd.cuts { if cut.batch <= batch { append(mut &d.cuts, cut.clone()) } }
+        f.eps[e].deltas.put(tree, d)
+    }
+}
+
+// A base from before clone c (or of a checkpoint whose batches are not known) without the clone's tree reads it at src's root.
+fn aliasRoot(b: mut &Base, c: &FolClone) {
+    if b.roots.has(&c.tree) || (b.covers >= 0 && b.covers >= c.batch) { return }
+    match b.roots.get(&c.src) {
+        Some(r) { b.roots.put(c.tree, r) }
+        None {}
     }
 }
 
@@ -10105,7 +10371,10 @@ fn (fo: &Follower) checkMeta(): Result[Unit, lexdb_base.DbErr] {
     // covers -1: a file from before covers was kept; not used
     if m.ckpt > newest && m.covers >= 0 {
         var nb = [try loadBase(&data, &m)]
-        fo.sh.with(fn(f: mut &Fol) { f.next = replace(mut &nb, []) })
+        fo.sh.with(fn(f: mut &Fol) {
+            f.next = replace(mut &nb, [])
+            for i in 0..len(f.next) { for c in f.clones { aliasRoot(mut &f.next[i], &c) } }
+        })
     }
     fo.adopt()
     return Ok(Unit{})
@@ -11005,7 +11274,7 @@ fn openReplicaIn(fs: lexdb_disk.Fs, logFs: lexdb_disk.Fs, split: bool, opts: Opt
     // trees are the replica sessions' temporary ones, numbered from
     // lexdb_tmpstore.LOCAL_BASE (createTree; 9.137 phase 5)
     let m = lexdb_page.Meta{ckpt: 0, npages: 2, roots: 0, replaySeg: 1, replayOff: 0, replayBatch: 1, nextTree: lexdb_tmpstore.LOCAL_BASE,
-                            dropped: 0, runs: 0, covers: -1}
+                            dropped: 0, runs: 0, covers: -1, shared: 0}
     let db = newDb(fs, logFs, lexdb_disk.File.Real(-1, false), opts, &m)
     return Ok(Store{sh: task.shared(db), fo: Some(fo), memo: lexdb_memo.newMemo(), locks: lexdb_locks.newLocks(), ro: true, id: nextStoreId()})
 }
@@ -11215,6 +11484,7 @@ fn (st: &Store) tmpCommit(t: &Txn): Result[Unit, lexdb_base.DbErr] {
         if w.op == OP_PUT { tm.write(w.tree, &t.tmp, &w.key, &w.val, false) }
         else if w.op == OP_DEL { tm.write(w.tree, &t.tmp, &w.key, "", true) }
         else if w.op == OP_CREATE { tm.create(w.tree, &t.tmp) }
+        else if w.op == OP_CLONE { return Err(readOnly(&"a clone on a replica")) }
         else if w.op == OP_DROP { tm.dropTree(w.tree) }
         else if w.op == OP_DELRANGE { tm.delRange(w.tree, &w.key, &w.val) }
     }
