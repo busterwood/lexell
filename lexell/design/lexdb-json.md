@@ -1,6 +1,6 @@
 # lexdb's JSON operators: speed (JSONBench)
 
-Status: stages 1 and 2b built (2026-11-30); stages 2 and 3 planned.
+Status: stages 1, 2b and 4 (single core) built (2026-11-30); stages 2 and 3 planned.
 
 ## 1. Where it started
 
@@ -43,6 +43,37 @@ JSONBench 1M (`bench/jsonbench`, design/lexdb-benchmarks.md) on main `6f78d5eb`:
 | total, ms | 69,848.9 | 12,094.2 | 2,145.4 | 1,886.0 |
 
 **Tried and dropped:** scanning a string's first 32 bytes a byte at a time before `memchr`. It doubled the time, because Bluesky's identifiers and URIs are about 60 bytes, so the loop ran out and then called `memchr` anyway.
+
+## 2c. Stage 4: one core as fast as it goes (built)
+
+- **Vector skipping** (`skipSimd`, `strEndSimd`). A 32-byte block at a time (`VB`), each of quotes, backslashes and brackets found by one compare. In a block with no backslash, the bytes inside strings come from the running XOR of the quote bits, carried between blocks. Only brackets outside strings are walked for the depth. A block with a backslash is walked event by event, the byte after the backslash skipped.
+- **Separators:** canonical jsonb's `": "` and `", "` are taken without a whitespace scan.
+- **From the end** (`fieldSpanBack`): the walk's last key, when it is 5 bytes or longer, is looked for from its object's end. jsonb sorts keys by length, so long keys sit near the end. The steps before it go forward: reading a key backward means skipping its value backward, which for a large object such as `commit` costs more than the forward vector skip, which also gives the end the last step starts from. For `json`, from the end finds a repeated key's last value first, PostgreSQL's.
+- **jsonb's scalar as an array of itself:** `'5'::jsonb -> 0` and `-> -1` give the scalar, as PostgreSQL's do (was NULL; found by fuzzing).
+- **Not JSON, found in Q4 and Q5:**
+  - aggregates' arguments, FILTERs and GROUP BY keys are folded (`bxFold`), as conditions already were. `INTERVAL '1 microsecond'` was parsed again for every row.
+  - `'epoch'`, `'infinity'` and `'-infinity'` as a date or timestamp fold too: they are the same instant in every zone.
+  - `timestamptz 'epoch'` is 1970-01-01 00:00:00+00 whatever the session's zone. It was local midnight: an old bug.
+  - An interval times an integer is field by field (`ivalTimes`), not by decimals, and is "interval out of range" past the fields' ranges, as PostgreSQL's (was no error).
+- **Checks:**
+  - 33,000 fuzzed operator queries against PostgreSQL 18.6: random documents with brackets, quotes and backslashes in strings, long and escaped keys, chains of up to three keys, negative indexes, `json` and `jsonb`. No difference.
+  - `exec_time` and `exec_tz` have the interval and `'epoch'` cases, regenerated.
+  - Lexdb suite 457/457.
+- **Result (boost off):** summed 6.26 to 4.33 s.
+
+| query | stage 2b | stage 4 | PG 1 core |
+|---|---:|---:|---:|
+| Q1 | 989.8 | 605.0 | 363.4 |
+| Q2 | 1,790.2 | 1,419.1 | 791.8 |
+| Q3 | 2,486.1 | 1,706.4 | 721.7 |
+| Q4 | 348.6 | 213.3 | 124.2 |
+| Q5 | 648.2 | 387.4 | 144.3 |
+| total, ms | 6,262.9 | 4,331.2 | 2,145.4 |
+
+**Where the rest goes.** Q1 reads 1M documents for about 280 ms (rows decoded, each document a text value) before any JSON. The walk to `commit -> collection` is about 200 ms more. Q2 and Q3 also fetch each row the index range gives (about 95% and 59% of the table), by key.
+
+- **Index-only scans of an expression index** would answer Q1 and Q2 from `idx_bluesky`'s entries: `collection` and `did` are its columns. Not built.
+- **Skipping indexes** (`bloom_filter` and the others) do not help JSONBench: its conditions match in every block (`kind = 'commit'` is 99% of rows). They would help a selective condition on a JSON field (`data->>'did' = '...'`) once they take an expression, not only a column.
 
 ## 3. Next
 

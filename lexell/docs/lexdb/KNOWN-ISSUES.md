@@ -287,7 +287,7 @@ differences of its statement.
     compact JSON (PostgreSQL: `[1, 2]`, `{ "a" : 1 }`); `json_object_agg` keeps the last of a repeated key (PostgreSQL's `json` keeps both).
   - `jsonb_pretty` indents by two spaces and ends with a blank line (PostgreSQL: four); `to_json(timestamp)` is `"2020-01-02 03:04:05"` (PostgreSQL: `T`);
     `to_json` of a two-dimensional array is an array of strings; `'1e400'::jsonb` prints `1e400`, and a jsonb
-    number in exponent form keeps it (`'1e3'::jsonb` is `1e3`; PostgreSQL: `1000`); `'5'::jsonb -> 0` is NULL (PostgreSQL: `5`).
+    number in exponent form keeps it (`'1e3'::jsonb` is `1e3`; PostgreSQL: `1000`).
   - `JSON_QUERY ... WITH CONDITIONAL WRAPPER` wraps a single item (PostgreSQL: not); `OMIT QUOTES` with `jsonb` gives `x` (PostgreSQL: `NULL`);
     `JSON_EXISTS ... TRUE ON ERROR` and `JSON_QUERY ... ON ERROR` accept text that is not JSON (PostgreSQL: 22P02); a `JSON_TABLE` column with `NULL ON
     ERROR` of a value that does not convert is 22P02 (PostgreSQL: `NULL`); `5 IS JSON` is true (PostgreSQL: 42804); a missing path variable is no error;
