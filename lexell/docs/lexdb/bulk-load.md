@@ -354,6 +354,54 @@ COUNT(*) MAX(NAME)
 - External tables are not supported.
 - `FORALL` and `BULK COLLECT` are not supported: lexdb's PL/SQL has no collections.
 
+## Building indexes on large tables
+
+A large load is quickest into a table with its primary key only, its other indexes made after: lexmigrate does
+this, and so may you. `CREATE INDEX` on a large table keeps within the server's cache and a fixed amount for its
+sort, whatever the table's size:
+
+- Its entries are sorted in at most `maintenance_work_mem` (64MB by default; a PostgreSQL setting, which the other
+  doors' sessions use at its default). Past it, they are sorted in runs written to a temporary file in the data
+  directory, then merged. The file is removed when the statement ends, and when lexdb starts after a stop.
+- An index of more entries than that memory holds, or than 250,000, is written in pieces, each its own commit, while
+  the table's rows are read; checkpoints write the pieces out as it goes, so the server's memory stays near its
+  cache's size. The index is not there for any query until the statement's own commit publishes it; a build that
+  fails or is stopped by a crash leaves nothing behind (lexdb drops the half-built index when it starts again).
+- In a transaction block, the index is written in the block's transaction as before (sorted in
+  `maintenance_work_mem` all the same), so a large index takes memory in proportion to its size there.
+
+Raising `maintenance_work_mem` makes fewer runs, and the build a little faster:
+
+<!-- example: postgresql -->
+```sql
+SET maintenance_work_mem = '256MB';
+SHOW maintenance_work_mem;
+SET maintenance_work_mem = '512kB';
+```
+
+```text
+SET
+ maintenance_work_mem
+----------------------
+ 256MB
+(1 row)
+
+ERROR:  512 kB is outside the valid range for parameter "maintenance_work_mem" (1024 .. 2147483647)
+```
+
+On TPC-H's `lineitem` at scale factor 5 (30 million rows):
+
+| Index | Cache | Memory above where it was, then before | Time, then before (with its checkpoint) |
+|---|---|---:|---:|
+| `l_comment` (text) | 12.8 GB | +5.1 GB, then +12.6 GB | 43 s, then 59 s |
+| `l_shipdate` (date) | 12.8 GB | +4.3 GB, then +7.8 GB | 16 s, then 18 s |
+| `l_comment` (text) | 256 MB | +0.47 GB, then +10.1 GB | 51 s, then 53 s |
+| `l_shipdate` (date) | 256 MB | +0.35 GB, then +7.4 GB | 23 s, then 17 s |
+
+With a large cache the memory is the new index's pages kept there, as the cache allows. With a small one the build
+checkpoints as it goes, so the memory stays about the same at any table size; an index on a number or date column
+is then up to a third slower.
+
 ## See also
 
 [INSERT (PostgreSQL)](sql/postgresql/insert.md) · [INSERT (T-SQL)](sql/tsql/insert.md) ·

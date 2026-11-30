@@ -25,6 +25,7 @@ import "./lexdb_like"
 import "./lexdb_vec"
 import "./lexdb_leafk"
 import "./lexdb_skip"
+import "./lexdb_ixbuild"
 
 type Val = lexdb_sql.Val
 type Expr = lexdb_sql.Expr
@@ -4117,96 +4118,17 @@ fn isKeyIntCol(c: &lexdb_sql.ColDef): bool {
     return false
 }
 
-// Permutation sorting ents in lexicographical order via radix sort on the 8 bytes
-// after the longest common prefix, then breaking ties by full string comparison.
-fn sortOrderStr(ents: &[]str): []int {
-    let n = len(ents)
-    var order: []int = array(n, 0)
-    for i in 0..n { order[i] = i }
-    if n <= 1 || inOrder(ents) { return order }
-    var lcp = len(ents[0])
-    let k0 = &ents[0]
-    for i in 1..n {
-        let k = &ents[i]
-        if len(k) < lcp { lcp = len(k) }
-        var c = 0
-        while c < lcp && k[c] == k0[c] { c += 1 }
-        lcp = c
-    }
-    var pre: []int = withCapacity(n)
-    var lo = 0
-    var hi = 0
-    for i in 0..n {
-        let k = &ents[i]
-        var x = 0
-        if len(k) >= lcp + 8 {
-            x = binary.readI64BEStr(k, lcp)
-        } else {
-            for j in 0..8 { x = (x << 8) | (if lcp + j < len(k) { int(k[lcp + j]) } else { 0 }) }
-        }
-        x = x ^ (-9223372036854775807 - 1)
-        if i == 0 || x < lo { lo = x }
-        if i == 0 || x > hi { hi = x }
-        append(mut &pre, x)
-    }
-    var span = -1
-    match hi.checkedSub(lo) {
-        Some(d) { if d < (1 << 62) { span = d } }
-        None {}
-    }
-    if span < 0 {
-        collections.sortBy(mut &order, fn(a: &int, b: &int): int { return ents[a].cmp(&ents[b]) })
-        return order
-    }
-    var bits = 0
-    while bits < 62 && (span >> bits) > 0 { bits += 1 }
-    for i in 0..n { pre[i] = pre[i] - lo }
-    var perm = lexdb_vec.radixPerm(&pre, bits)
-    var a = 0
-    while a < n {
-        var z = a + 1
-        while z < n && pre[perm[z]] == pre[perm[a]] { z += 1 }
-        if z - a > 1 {
-            // Check if this tie run is already sorted (always true when prefix + PK is already ordered).
-            var runSorted = true
-            for i in a + 1..z {
-                if ents[perm[i]] < ents[perm[i - 1]] {
-                    runSorted = false
-                    break
-                }
-            }
-            if !runSorted {
-                if z - a > SORT_FEW {
-                    var run: []int = withCapacity(z - a)
-                    for i in a..z { append(mut &run, perm[i]) }
-                    collections.sortBy(mut &run, fn(x: &int, y: &int): int { return ents[x].cmp(&ents[y]) })
-                    for i in a..z { perm[i] = run[i - a] }
-                } else {
-                    for i in a + 1..z {
-                        let v = perm[i]
-                        var j = i
-                        while j > a && ents[perm[j - 1]] > ents[v] {
-                            perm[j] = perm[j - 1]
-                            j -= 1
-                        }
-                        perm[j] = v
-                    }
-                }
-            }
-        }
-        a = z
-    }
-    return perm
-}
+// ---- CREATE INDEX: the entries from the table's rows put in order by lexdb_ixbuild's sorter (in at most
+// maintenance_work_mem; past it in sorted runs on disk), then written (9.154)
 
-// Fast CREATE INDEX path for a single integer/date/time/ts/tstz column plain index:
-// scans column/fixed leaves directly without decoding any other columns or re-encoding PKs,
-// sorts non-NULL values stably via radixPerm (preserving the table's strictly ascending PK
-// order within every value run -> zero string comparisons!), and writes directly via
-// putRowLoadMoved when outside a transaction block.
-// Returns Ok(Some(None)) if handled with no duplicate, Ok(Some(Some(row))) on unique clash,
-// or Ok(None) to fall back to the general path.
-fn buildIndexFastInt(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, ix: &Index): Result[Option[Option[[]Val]], DbErr] {
+// What an index build sorts in memory at most (SET maintenance_work_mem).
+fn sortBudget(txn: &lexdb_store.Txn): int { return if txn.sql.ixMem > 0 { txn.sql.ixMem } else { lexdb_ixbuild.DEFAULT_BUDGET } }
+
+// A single integer/date/time/ts/tstz column plain index's entries: its column read from the column/fixed leaves
+// alone (no other column decoded), the row keys as the leaves hold them, each key the column's word (tag 1, then
+// big-endian, the sign flipped) and the row's key; a NULL's tag 2 and the row's key. False: a leaf it cannot read
+// so (what it added is then the caller's to forget).
+fn entriesInt(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, ix: &Index, so: mut &lexdb_ixbuild.Sorter): Result[bool, DbErr] {
     let col = ix.cols[0]
     let pl = if len(t.slots) == 0 { col } else { t.slots[col] }
     let rw = rowsFor(t)
@@ -4220,19 +4142,20 @@ fn buildIndexFastInt(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel,
             Val.Time(x) { missVal = x; missNull = false }
             Val.Ts(x) { missVal = x; missNull = false }
             Val.Tstz(x) { missVal = x; missNull = false }
-            else { return Ok(None) }
+            else { return Ok(false) }
         }
     }
-    var vals: []int = []
-    var pks: []str = []
-    var nullPks: []str = []
     var leafVals: []int = array(256, 0)
     var leafNul: []bool = array(256, false)
-    var lo = 0
-    var hi = 0
-    var haveRange = false
+    var kb: []byte = []
+    var bad: Option[DbErr] = None
     var fallback = false
-    try st.scanLeaves(txn, t.tree, "", "", fn(leaf: &lexdb_rows.LeafView, a: int, b: int): bool {
+    let minInt = -9223372036854775807 - 1
+    let uniq = ix.unique
+    var from = ""
+    var stopAt = ""
+    while true {
+    try st.scanLeaves(txn, t.tree, from, "", fn(leaf: &lexdb_rows.LeafView, a: int, b: int): bool {
         let cnt = b - a
         if cnt <= 0 { return true }
         if cnt > len(leafVals) {
@@ -4244,173 +4167,70 @@ fn buildIndexFastInt(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel,
             fallback = true
             return false
         }
-        if rc == 2 || (rc == 3 && missNull) {
-            for j in 0..cnt { append(mut &nullPks, lexdb_rows.leafKey(leaf, a + j)) }
-            return true
-        }
-        if rc == 3 {
-            if !haveRange {
-                lo = missVal
-                hi = missVal
-                haveRange = true
-            } else {
-                if missVal < lo { lo = missVal }
-                if missVal > hi { hi = missVal }
-            }
-            for j in 0..cnt {
-                append(mut &vals, missVal)
-                append(mut &pks, lexdb_rows.leafKey(leaf, a + j))
-            }
-            return true
-        }
-        if rc == 1 {
-            for j in 0..cnt {
-                let v = leafVals[j]
-                if !haveRange {
-                    lo = v
-                    hi = v
-                    haveRange = true
-                } else {
-                    if v < lo { lo = v }
-                    if v > hi { hi = v }
-                }
-                append(mut &vals, v)
-                append(mut &pks, lexdb_rows.leafKey(leaf, a + j))
-            }
-            return true
-        }
         for j in 0..cnt {
-            if leafNul[j] {
-                append(mut &nullPks, lexdb_rows.leafKey(leaf, a + j))
+            // rc 2: all NULL; rc 3: the column's missing value (NULL or missVal); 1: none NULL
+            let nul = rc == 2 || (rc == 3 && missNull) || (rc != 1 && rc != 3 && leafNul[j])
+            let v = if rc == 3 { missVal } else { leafVals[j] }
+            let pk = lexdb_rows.leafKey(leaf, a + j)
+            let pln = len(pk)
+            if nul {
+                let klen = 1 + pln
+                if len(kb) != klen { kb = array(klen, byte(0)) }
+                kb[0] = byte(2)
+                for q in 0..pln { kb[1 + q] = pk[q] }
             } else {
-                let v = leafVals[j]
-                if !haveRange {
-                    lo = v
-                    hi = v
-                    haveRange = true
-                } else {
-                    if v < lo { lo = v }
-                    if v > hi { hi = v }
-                }
-                append(mut &vals, v)
-                append(mut &pks, lexdb_rows.leafKey(leaf, a + j))
+                let klen = 9 + pln
+                if len(kb) != klen { kb = array(klen, byte(0)) }
+                kb[0] = byte(1)
+                let u = v ^ minInt
+                kb[1] = byte((u >> 56) & 0xFF)
+                kb[2] = byte((u >> 48) & 0xFF)
+                kb[3] = byte((u >> 40) & 0xFF)
+                kb[4] = byte((u >> 32) & 0xFF)
+                kb[5] = byte((u >> 24) & 0xFF)
+                kb[6] = byte((u >> 16) & 0xFF)
+                kb[7] = byte((u >> 8) & 0xFF)
+                kb[8] = byte(u & 0xFF)
+                for q in 0..pln { kb[9 + q] = pk[q] }
             }
+            match so.add(strFromBytes(&kb), pln, if !uniq || nul { -1 } else { 9 }) {
+                Ok(_) {}
+                Err(x) {
+                    bad = Some(x)
+                    return false
+                }
+            }
+        }
+        if so.full() {
+            stopAt = lexdb_rows.leafKey(leaf, b - 1)
+            return false
         }
         return true
     })
-    if fallback { return Ok(None) }
-    let n = len(vals)
-    var perm: []int = []
-    var shifted = false
-    if n > 1 {
-        var sorted = true
-        for i in 1..n {
-            if vals[i] < vals[i - 1] {
-                sorted = false
-                break
-            }
-        }
-        if !sorted {
-            var span = -1
-            match hi.checkedSub(lo) {
-                Some(d) { if d < (1 << 62) { span = d } }
-                None {}
-            }
-            if span >= 0 {
-                var bits = 0
-                while bits < 62 && (span >> bits) > 0 { bits += 1 }
-                for i in 0..n { vals[i] = vals[i] - lo }
-                shifted = true
-                perm = lexdb_vec.radixPerm(&vals, bits)
-            } else {
-                perm = array(n, 0)
-                for i in 0..n { perm[i] = i }
-                collections.sortBy(mut &perm, fn(x: &int, y: &int): int {
-                    let c = vals[x].cmp(&vals[y])
-                    return if c != 0 { c } else { x.cmp(y) }
-                })
-            }
-        }
+    match replace(mut &bad, None) { Some(x) { return Err(x) } None {} }
+    if fallback { return Ok(false) }
+    if len(stopAt) == 0 { break }
+    try so.spill()
+    from = replace(mut &stopAt, "") + "\x00"
     }
-    let usePerm = len(perm) > 0
-    if ix.unique && n > 1 {
-        for j in 1..n {
-            let i = if usePerm { perm[j] } else { j }
-            let h = if usePerm { perm[j - 1] } else { j - 1 }
-            if vals[i] == vals[h] {
-                var row: []Val = []
-                match try st.get(txn, t.tree, &pks[i]) {
-                    Some(v) { row = try rowOf(st, txn, t, &pks[i], &v, rowWidth(t), &[], &placesMissing(t)) }
-                    None {}
-                }
-                return Ok(Some(Some(row)))
-            }
-        }
-    }
-    let minInt = -9223372036854775807 - 1
-    let noOwn = !txn.inBlock()
-    if noOwn { txn.reserveWrites(n + len(nullPks)) }
-    var kb: []byte = []
-    for j in 0..n {
-        let i = if usePerm { perm[j] } else { j }
-        let v = if shifted { vals[i] + lo } else { vals[i] }
-        let pk = replace(mut &pks[i], "")
-        let pln = len(pk)
-        let klen = 9 + pln
-        if len(kb) != klen { kb = array(klen, byte(0)) }
-        kb[0] = byte(1)
-        let u = v ^ minInt
-        kb[1] = byte((u >> 56) & 0xFF)
-        kb[2] = byte((u >> 48) & 0xFF)
-        kb[3] = byte((u >> 40) & 0xFF)
-        kb[4] = byte((u >> 32) & 0xFF)
-        kb[5] = byte((u >> 24) & 0xFF)
-        kb[6] = byte((u >> 16) & 0xFF)
-        kb[7] = byte((u >> 8) & 0xFF)
-        kb[8] = byte(u & 0xFF)
-        for q in 0..pln { kb[9 + q] = pk[q] }
-        let ent = strFromBytes(&kb)
-        if noOwn {
-            if klen > 512 { try lexdb_store.keyFits(&ent) }
-            txn.putLoadFast(ix.tree, ent, pk, 0)
-        } else {
-            try txn.put(ix.tree, &ent, &pk)
-        }
-    }
-    var nkb: []byte = []
-    for j in 0..len(nullPks) {
-        let pk = replace(mut &nullPks[j], "")
-        let pln = len(pk)
-        let klen = 1 + pln
-        if len(nkb) != klen { nkb = array(klen, byte(0)) }
-        nkb[0] = byte(2)
-        for q in 0..pln { nkb[1 + q] = pk[q] }
-        let ent = strFromBytes(&nkb)
-        if noOwn {
-            if klen > 512 { try lexdb_store.keyFits(&ent) }
-            txn.putLoadFast(ix.tree, ent, pk, 0)
-        } else {
-            try txn.put(ix.tree, &ent, &pk)
-        }
-    }
-    if noOwn && n + len(nullPks) > 0 { txn.markSortedTree(ix.tree) }
-    return Ok(Some(None))
+    return Ok(true)
 }
 
-// Fast CREATE INDEX path for any plain (non-predicate, non-expression, non-virtual) index:
-// scans leaves directly with a projection narrowed to ONLY ix.cols and uses raw leaf PKs.
-fn buildIndexFastPlain(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, ix: &Index): Result[Option[Option[[]Val]], DbErr] {
+// Any plain (no predicate, no expression, no virtual column) index's entries: the leaves read with a projection of
+// its columns alone, the row keys as the leaves hold them. False as entriesInt's.
+fn entriesPlain(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, ix: &Index, so: mut &lexdb_ixbuild.Sorter): Result[bool, DbErr] {
     var needCol: []bool = array(len(t.cols), false)
     for c in ix.cols { needCol[c] = true }
     let kinds: []int = array(len(t.cols), BK_VAL)
     let rw = rowsFor(t)
     let bp = lexdb_rows.projectionOf(kinds, needCol, t.slots, rowWidth(t), placesMissing(t), placesNeeded(t, &needCol))
     var batch = lexdb_rows.newBatch(&bp, BROWS)
-    var ents: []str = []
-    var pks: []str = []
-    var pres: []int = []
     var fallback = false
-    try st.scanLeaves(txn, t.tree, "", "", fn(leaf: &lexdb_rows.LeafView, a: int, b: int): bool {
+    var bad: Option[DbErr] = None
+    var from = ""
+    var stopAt = ""
+    while true {
+    try st.scanLeaves(txn, t.tree, from, "", fn(leaf: &lexdb_rows.LeafView, a: int, b: int): bool {
         var k = a
         while k < b {
             let want = min(b - k, BROWS)
@@ -4436,10 +4256,16 @@ fn buildIndexFastPlain(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Re
                                 encIdxPart(mut &pre, &v)
                             }
                         }
-                        if ix.unique { append(mut &pres, if nul { -1 } else { len(pre) }) }
+                        let parts = if !ix.unique || nul { -1 } else { len(pre) }
+                        let pln = len(pk)
                         pre += &pk
-                        append(mut &ents, pre)
-                        append(mut &pks, pk)
+                        match so.add(pre, pln, parts) {
+                            Ok(_) {}
+                            Err(x) {
+                                bad = Some(x)
+                                return false
+                            }
+                        }
                     }
                     k += got
                 }
@@ -4449,18 +4275,24 @@ fn buildIndexFastPlain(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Re
                 }
             }
         }
+        if so.full() {
+            stopAt = lexdb_rows.leafKey(leaf, b - 1)
+            return false
+        }
         return true
     })
-    if fallback { return Ok(None) }
-    return Ok(Some(try fillIndex(st, txn, t, ix, &ents, &pks, &pres)))
+    match replace(mut &bad, None) { Some(x) { return Err(x) } None {} }
+    if fallback { return Ok(false) }
+    if len(stopAt) == 0 { break }
+    try so.spill()
+    from = replace(mut &stopAt, "") + "\x00"
+    }
+    return Ok(true)
 }
 
-// Index ix (not yet one of t's: CREATE INDEX) filled from t's rows, a
-// unique one checked: the entries sorted, so a unique index's duplicates
-// are neighbours (the tree is new, so they are all there is to check).
-// Some: a duplicate, one of its rows ([] not known).
-pub fn buildIndex(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, ix: &Index, pred: &fn(&Index, &[]Val): Result[bool, DbErr],
-                  expr: &fn(&Index, int, &[]Val): Result[Val, DbErr]): Result[Option[[]Val], DbErr] {
+// Index ix's entries from t's rows into so: by entriesInt or entriesPlain where they can, else from each row.
+fn collectEntries(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, ix: &Index, pred: &fn(&Index, &[]Val): Result[bool, DbErr],
+                  expr: &fn(&Index, int, &[]Val): Result[Val, DbErr], so: mut &lexdb_ixbuild.Sorter): Result[Unit, DbErr] {
     if ix.pred.isNone() && len(ix.exprs) == 0 && len(ix.cols) > 0 {
         var plain = true
         for c in ix.cols {
@@ -4471,22 +4303,15 @@ pub fn buildIndex(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, ix
         }
         if plain {
             if len(ix.cols) == 1 && isKeyIntCol(&t.cols[ix.cols[0]]) {
-                match try buildIndexFastInt(st, txn, t, ix) {
-                    Some(res) { return Ok(res) }
-                    None {}
-                }
+                if try entriesInt(st, txn, t, ix, so) { return Ok(Unit{}) }
+                so.reset()
             }
-            match try buildIndexFastPlain(st, txn, t, ix) {
-                Some(res) { return Ok(res) }
-                None {}
-            }
+            if try entriesPlain(st, txn, t, ix, so) { return Ok(Unit{}) }
+            so.reset()
         }
     }
     let sc = allScan()
     var cur = newCursor()
-    var ents: []str = []
-    var pks: []str = []
-    var pres: []int = []                // a unique index's: the length of each entry's parts, -1 one NULL
     while !cur.done {
         var batch: [][]Val = []
         let all: []bool = []
@@ -4495,21 +4320,166 @@ pub fn buildIndex(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, ix
             if !(try ixHolds(ix, &r, pred)) { continue }
             let pk = keyOf(t, &r)
             let k = try ixKey(t, ix, &r, expr)
-            if ix.unique { append(mut &pres, if k.nul { -1 } else { len(k.pre) }) }
-            append(mut &ents, k.pre + pk)
-            append(mut &pks, pk)
+            let parts = if !ix.unique || k.nul { -1 } else { len(k.pre) }
+            try so.add(k.pre + pk, len(pk), parts)
+        }
+        if so.full() { try so.spill() }
+    }
+    return Ok(Unit{})
+}
+
+// An index built: a unique one's duplicate (Some: one of its rows, [] not known), and the tree holding its entries.
+pub type Built = record { pub dup: Option[[]Val]; pub tree: int }
+
+// Index ix (not yet one of t's) filled from t's rows in the transaction, a unique one checked: Some, a duplicate,
+// one of its rows ([] not known).
+pub fn buildIndex(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, ix: &Index, pred: &fn(&Index, &[]Val): Result[bool, DbErr],
+                  expr: &fn(&Index, int, &[]Val): Result[Val, DbErr]): Result[Option[[]Val], DbErr] {
+    let b = try buildIndexHow(st, txn, t, ix, pred, expr, -1)
+    return Ok(b.dup)
+}
+
+// CREATE INDEX's buildIndex: an index of many entries (more than the sort's memory, or STREAM_MIN) built in a
+// statement of its own (outside a block, ix's tree its transaction's only write) is written to a tree of its own
+// in commits of lexdb_ixbuild.pieceOf entries, its marker in catalog tree cat: Built names that tree, and ix's is
+// then not made. The transaction deletes the marker: its commit publishes the index.
+pub fn buildIndexStreamed(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, ix: &Index, pred: &fn(&Index, &[]Val): Result[bool, DbErr],
+                          expr: &fn(&Index, int, &[]Val): Result[Val, DbErr], cat: int): Result[Built, DbErr] {
+    return buildIndexHow(st, txn, t, ix, pred, expr, cat)
+}
+
+fn buildIndexHow(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, ix: &Index, pred: &fn(&Index, &[]Val): Result[bool, DbErr],
+                 expr: &fn(&Index, int, &[]Val): Result[Val, DbErr], cat: int): Result[Built, DbErr] {
+    var so = lexdb_ixbuild.newSorter(st.scratchFs(), lexdb_ixbuild.FILE_PRE + ix.tree.toStr(), sortBudget(txn))
+    let r = buildSorted(st, txn, t, ix, pred, expr, cat, mut &so)
+    so.close()
+    return r
+}
+
+fn buildSorted(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, ix: &Index, pred: &fn(&Index, &[]Val): Result[bool, DbErr],
+               expr: &fn(&Index, int, &[]Val): Result[Val, DbErr], cat: int, so: mut &lexdb_ixbuild.Sorter): Result[Built, DbErr] {
+    try collectEntries(st, txn, t, ix, pred, expr, so)
+    let stream = cat >= 0 && !txn.inBlock() && txn.onlyCreates(ix.tree) && (so.spilled() || so.count >= lexdb_ixbuild.STREAM_MIN)
+    let n = so.count
+    let piece = so.pieceOf()
+    var m = try so.finish()
+    if stream { return writeStreamed(st, txn, t, ix, cat, piece, mut &m) }
+    return writeInTxn(st, txn, t, ix, n, mut &m)
+}
+
+// A unique index's entry whose parts (pre bytes, none NULL) equal the entry's before (prev, its parts alone).
+fn sameParts(prev: &str, prevPre: int, key: &str, pre: int): bool { return pre >= 0 && prevPre == pre && key[0..pre] == prev }
+
+// The row of the entry key (its row's key its last pkLen bytes), for a duplicate's error.
+fn rowOfEntry(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, key: &str, pkLen: int): Result[[]Val, DbErr] {
+    let pk = key[len(key) - pkLen..len(key)].toStr()
+    var row: []Val = []
+    match try st.get(txn, t.tree, &pk) {
+        Some(v) { row = try rowOf(st, txn, t, &pk, &v, rowWidth(t), &[], &placesMissing(t)) }
+        None {}
+    }
+    return Ok(row)
+}
+
+// The entries written to ix's tree in the transaction, in key order (each past the tree's last, so its leaves are
+// left full, lexdb_store applyPut); a unique index's duplicates are neighbours: the first found takes back what
+// was written.
+fn writeInTxn(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, ix: &Index, n: int, m: mut &lexdb_ixbuild.Merge): Result[Built, DbErr] {
+    let noOwn = !txn.inBlock()
+    let mark = txn.mark()
+    if noOwn { txn.reserveWrites(n) }
+    var prev = ""
+    var prevPre = -2
+    var any = false
+    while try m.next() {
+        let key = replace(mut &m.key, "")
+        if ix.unique {
+            if sameParts(&prev, prevPre, &key, m.pre) {
+                let row = try rowOfEntry(st, txn, t, &key, m.pkLen)
+                txn.undoTo(mark)
+                return Ok(Built{dup: Some(row), tree: ix.tree})
+            }
+            prev = if m.pre >= 0 { key[0..m.pre].toStr() } else { "" }
+            prevPre = m.pre
+        }
+        let pk = key[len(key) - m.pkLen..len(key)].toStr()
+        if noOwn {
+            txn.putLoadFast(ix.tree, key, pk, 0)
+            any = true
+        } else {
+            try txn.put(ix.tree, &key, &pk)
         }
     }
-    return fillIndex(st, txn, t, ix, &ents, &pks, &pres)
+    if any { txn.markSortedTree(ix.tree) }
+    return Ok(Built{dup: None, tree: ix.tree})
+}
+
+// The entries written to a tree of their own (lexdb_ixbuild.newBuildTree) in commits of piece entries: what the build
+// holds is the sort's memory and a piece, the checkpoints between the commits writing out the leaves made. A
+// duplicate, or an error, drops the tree.
+fn writeStreamed(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, ix: &Index, cat: int, piece: int, m: mut &lexdb_ixbuild.Merge): Result[Built, DbErr] {
+    let swept = try lexdb_ixbuild.sweep(st, cat)
+    let tree = try lexdb_ixbuild.newBuildTree(st, cat)
+    match writePieces(st, txn, t, ix, tree, piece, m) {
+        Ok(dup) {
+            match dup {
+                Some(row) {
+                    lexdb_ixbuild.dropBuild(st, cat, tree)
+                    return Ok(Built{dup: Some(row), tree: ix.tree})
+                }
+                None {}
+            }
+        }
+        Err(x) {
+            lexdb_ixbuild.dropBuild(st, cat, tree)
+            return Err(x)
+        }
+    }
+    txn.forgetCreate(ix.tree)
+    txn.del(cat, &lexdb_ixbuild.markKey(tree))
+    return Ok(Built{dup: None, tree: tree})
+}
+
+fn writePieces(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, ix: &Index, tree: int, piece: int, m: mut &lexdb_ixbuild.Merge): Result[Option[[]Val], DbErr] {
+    var prev = ""
+    var prevPre = -2
+    var pt = lexdb_store.begin()
+    pt.reserveWrites(piece)
+    var n = 0
+    while try m.next() {
+        let key = replace(mut &m.key, "")
+        if ix.unique {
+            if sameParts(&prev, prevPre, &key, m.pre) { return Ok(Some(try rowOfEntry(st, txn, t, &key, m.pkLen))) }
+            prev = if m.pre >= 0 { key[0..m.pre].toStr() } else { "" }
+            prevPre = m.pre
+        }
+        let pk = key[len(key) - m.pkLen..len(key)].toStr()
+        pt.putLoadFast(tree, key, pk, 0)
+        n += 1
+        if n == piece {
+            pt.markSortedTree(tree)
+            var next = lexdb_store.begin()
+            next.reserveWrites(piece)
+            try st.commit(replace(mut &pt, next))
+            try st.relieveCache()
+            n = 0
+        }
+    }
+    if n > 0 {
+        pt.markSortedTree(tree)
+        try st.commit(pt)
+    }
+    return Ok(None)
 }
 
 // Fills index ix's (new) tree with its entries ents, each ending with its
 // row's key pks[i], in their order; a unique one's (pres: each entry's
 // parts' length, -1 one NULL) two of equal parts are then neighbours: a
-// duplicate, its row read back from t's tree (Some).
+// duplicate, its row read back from t's tree (Some). A table's rewrite
+// (buildWrite): its rows are in memory already.
 fn fillIndex(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, ix: &Index, ents: &[]str, pks: &[]str,
              pres: &[]int): Result[Option[[]Val], DbErr] {
-    let order = sortOrderStr(ents)
+    let order = lexdb_ixbuild.sortOrder(ents)
     if ix.unique {
         for j in 1..len(order) {
             let i = order[j]

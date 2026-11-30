@@ -13389,3 +13389,89 @@ fewer pages than a table loaded in statements of 10,000, whose dictionary the tr
 inserts; reopened after a crash with the registry emptied, `lexdb_zip.forgetAll`: the dictionaries read back at open),
 replica.py (table `r` loaded with 25,000 rows: every compressed page names its dictionary; the replica, killed and
 started again, reads them). User documentation: docs/lexdb/compression.md, "The table's dictionary".
+
+### 9.154 CREATE INDEX in bounded memory (2026-11-30)
+
+The user loaded a 17 GB database with lexmigrate and saw the server's memory climb while it built the indexes.
+Measured on TPC-H lineitem (the server's cache 256 MB, each index built on a server just started): at SF1 (6M rows)
+an index took +1.5 GB (a date), +2.2 GB (two integers), +2.5 GB (a text column) at its peak, and 1.0 to 2.0 GB of it
+stayed resident for good; at SF5 (30M rows) +7.4 GB (the date) and +10.1 GB (the text). Two causes:
+
+- **The build held the whole index about four times over.** `buildIndex` gathered every entry and every row's key as
+  strings, sorted a permutation of them, copied them into the transaction's writes (`putRowLoad` cloned each key and
+  value), and the commit built the whole log frame and every leaf in memory, dirty until a checkpoint: 250 to 400
+  bytes of memory an entry, for entries of 30 to 50 bytes. One commit's records must also fit a frame (`FRAME_MAX`,
+  4 GiB): an index of some 75M text entries would have failed with "transaction too large".
+- **The runtime never gave the memory back** (fixed in compiler/native/rt.c): a chunk with no live block was retired
+  with MADV_DONTNEED, and then the free-chunk list's link was written into it (`ch->qnext = hp_freelist`); with the
+  kernel's huge pages "always" (this machine's), that one write faulted the whole 2 MiB back in. Retired chunks were
+  all resident (1.1 GB of 2.3 GB after the text index); LXL_THP=0 showed it. The list is now kept apart (`hp_free`,
+  4,096 chunks; past it a retired chunk is unmapped). Test lib/tests/run/heap_trim_returns.lxl (100 MB freed, then
+  idle on a socket: returned after the fix, not before).
+
+**The build now** (lexdb_ixbuild; lexdb_access `buildIndexStreamed`, from `addIndex`):
+
+- **Sorted in at most `maintenance_work_mem`** (a session setting, PostgreSQL's name, units and range: 1MB to
+  2147483647kB, 64MB by default; kept with the custom settings, so a block's ROLLBACK restores it). The entries are
+  gathered by the three ways the build had (an integer column's words, plain columns by projection, any index row by
+  row), each entry its key (the parts, then the row's key) and the length of the row's key at its end (the value is
+  that suffix: no second string). When the sorter's buffer has taken the budget (a key's bytes and 64 an entry), the
+  scan stops at the end of its leaf (a scan's callback holds the store: no file I/O there), the buffer is sorted
+  (`sortOrder`, the radix sort the build had) and written as a run to a file `ixsort.<tree>` in the data directory
+  (blocks of 64 KiB, each key front-coded against the one before; an entry never spans two: keys are 512 bytes at
+  most), and the scan resumes after the last row key. The runs are merged with a heap, one block of each in memory.
+  The file is removed at the end, and any left by a stop when a store opens.
+- **Written in pieces before it is published** when it holds more than the budget, or 250,000 entries (`STREAM_MIN`),
+  and the statement is the transaction's own (outside a block, the index's tree its only write so far): a commit of
+  its own makes a tree with a marker row in the catalog tree ("\x02ixbuild\x00" + the tree), then the entries go into
+  it in commits of a quarter of the budget's bytes (`pieceOf`: 1,000 to 100,000 entries); after each, when more than
+  the cache's size is in memory, the build takes a checkpoint and evicts down to three quarters of the cache
+  (`Store.relieveCache`; other commits wait only past twice the cache). The statement's transaction then takes back
+  the creation of the index's first tree (`Txn.forgetCreate`), names the built one, and deletes the marker: its commit
+  publishes the index. A unique index's duplicates are neighbours in the merge, as before; one found, or an error,
+  drops the tree with its marker (`dropBuild`). A tree whose marker remains (a crash, a publish that failed) is dropped
+  by `sweep`, at `bootstrap` and before each streamed build; trees being built in this process are noted in the memo.
+  The tree is invisible to every query until the publish; its pieces are logged and replicated as any commit.
+- **In a block, or for a rewrite's indexes** (`buildIndex`, the materialized views'; `buildWrite`'s `fillIndex`): the
+  entries are still sorted in the budget, then written in the transaction as before (a unique duplicate takes them
+  back, `undoTo`).
+- **Each piece's leaves are packed whole** (`Db.applyBulkAppend`, beside `applyBulkLoad`, which needs an empty tree):
+  a sorted run of puts whose keys all follow the tree's last, to a tree without a column layout, is packed into full
+  leaves and each is hung at the right edge (`hang`, then `fixOverflow` up the edge), the edge's inner nodes marked
+  dirty first, as `applyPut` marks its path (without that, a checkpoint never reached the new leaves: found by the
+  cache growing to 5.7 GB at SF5). Entry-by-entry puts cost the first version a quarter of its time.
+
+- **Sorted by the parts alone** (`sortOrderParts`): the entries of a buffer come in their rows' order (a scan's), so
+  the radix sort reads only the bytes of each entry's parts past the common prefix (the low bits every value has as
+  zero dropped), and equal parts stay in the rows' order (the sort is stable). An integer column's entries need some
+  3 bytes, where the 8 bytes past the prefix ran into the row's key (62 bits, 6 passes): the date index's sort went
+  from slower than the old build's to as fast.
+
+**Measured** (lineitem, the server on CPUs 0-3, each index on a server just started; its memory's peak above where
+it was before the build; the build's time, and the checkpoint's after it):
+
+| Cache 256 MB | SF1 before | SF1 now | SF5 before | SF5 now |
+|---|---:|---:|---:|---:|
+| `l_shipdate` | +1.5 GB, 2.5 + 0.4 s | +0.39 GB, 4.7 s | +7.4 GB, 14.8 + 2.2 s | +0.35 GB, 22.7 s |
+| `(l_partkey, l_suppkey)` | +2.2 GB, 4.1 + 0.5 s | +0.39 GB, 5.6 s | | +0.40 GB, 33.9 s |
+| `l_comment` | +2.5 GB, 8.0 + 0.7 s | +0.41 GB, 8.8 s | +10.1 GB, 50.0 + 3.3 s | +0.47 GB, 50.9 s |
+| `lower(l_comment)` | +2.3 GB, 21.3 + 0.7 s | +0.38 GB, 22.4 s | | +0.40 GB, 117 s |
+
+| Cache 12.8 GB (the default here, a quarter of memory) | SF1 before | SF1 now | SF5 before | SF5 now |
+|---|---:|---:|---:|---:|
+| `l_shipdate` | +1.5 GB, 2.5 + 0.4 s | +1.1 GB, 2.8 + 0.5 s | +7.8 GB, 16.1 + 2.2 s | +4.3 GB, 14.3 + 1.9 s |
+| `(l_partkey, l_suppkey)` | +2.3 GB, 4.0 + 0.5 s | +1.1 GB, 4.0 + 0.6 s | | |
+| `l_comment` | | +1.2 GB, 6.7 + 0.8 s | +12.6 GB, 54.8 + 4.5 s | +5.1 GB, 39.7 + 2.9 s |
+
+With a small cache the build takes its checkpoints as it goes (so "now" has none after) and stays near +0.4 GB at any
+size; an integer column's index is then 25 to 35% slower than before at SF5. With a large one the new index's pages
+stay in the cache, which is what holds the memory (bounded by the cache), and the build is as fast or faster. The
+memory left resident after a build (some 300 MB over a 256 MB cache) is fragmentation: main-heap chunks holding a
+few cached pages each.
+
+**Tests:** `exec_ixbuild` (maintenance_work_mem 1MB: six indexes over 30,000 rows, each way of gathering, the first in
+32 commits; queries against an unindexed copy; a unique duplicate leaves no tree and no marker; no run file left; in a
+block, ROLLBACK and COMMIT; a build stopped by a crash, its tree dropped at the next bootstrap; the setting's SHOW,
+RESET, units and range); `exec_analyze`'s SHOW ALL. By hand: a master and a replica, an index of 300,000 entries
+built in pieces, the same answers on both. User documentation: docs/lexdb/bulk-load.md, "Building indexes on large
+tables"; the PostgreSQL SET and SHOW pages.

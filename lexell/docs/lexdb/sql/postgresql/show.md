@@ -114,6 +114,7 @@ SHOW ALL;
  max_recursion         | 1000
  statement_timeout     | 0
  max_statement_mem     | 262144kB
+ maintenance_work_mem  | 64MB
  search_path           | public
  lexdb_batch           | on
  lexdb_planner         | cost
@@ -121,7 +122,7 @@ SHOW ALL;
  lexdb_range_delete    | on
  max_match_steps       | 10000000
  query_rewrite_enabled | on
-(10 rows)
+(11 rows)
 ```
 
 ### C. Errors

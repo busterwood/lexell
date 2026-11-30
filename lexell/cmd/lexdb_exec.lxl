@@ -91,6 +91,7 @@ import "./lexdb_assert"
 import "./lexdb_viewdep"
 import "./lexdb_txmode"
 import "./lexdb_ixname"
+import "./lexdb_ixbuild"
 
 type Val = lexdb_sql.Val
 type Expr = lexdb_sql.Expr
@@ -1212,6 +1213,8 @@ pub fn bootstrap(st: &lexdb_store.Store): Result[Unit, DbErr] {
     }
     // temporary objects left by a crash (9.96); a replica's go with the master's
     if !st.follower().isSome() { try dropLeftTemps(st) } else { lexdb_dialect.setReplica(true) }
+    // index builds a stop left half written (9.154)
+    if !st.follower().isSome() { let swept = try lexdb_ixbuild.sweep(st, lexdb_catalog.GLOBAL) }
     // databases: the drops a crash left half done (design/lexdb-multidb.md 5.9)
     if !st.follower().isSome() && !st.ro {
         try lexdb_dbs.startup(st, fn(t: mut &lexdb_store.Txn, d: &lexdb_catalog.DbInfo): Result[[]int, DbErr] { return dbTrees(st, t, d, true) })
@@ -7290,13 +7293,18 @@ fn createSkipIndex(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_
 // them anywhere and left them about 70% full (design/lexdb.md 9.109). A
 // unique index's duplicates are then neighbours: two entries with the same
 // columns, none NULL (the tree is new, so they are all there is to check).
-fn addIndex(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: mut &Table, ix: Index): Result[Unit, DbErr] {
-    match try lexdb_access.buildIndex(st, txn, &lexdb_catalog.relOf(t), &ix,
-                                      fn(xi: &Index, r: &[]Val): Result[bool, DbErr] { return inIndex(t, xi, r) },
-                                      fn(xi: &Index, k: int, r: &[]Val): Result[Val, DbErr] { return idxVal(t, xi, k, r) }) {
+fn addIndex(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: mut &Table, ix0: Index): Result[Unit, DbErr] {
+    var ix = ix0
+    // (a large build writes a tree of its own, 9.154: the index takes it)
+    let b = try lexdb_access.buildIndexStreamed(st, txn, &lexdb_catalog.relOf(t), &ix,
+                                                fn(xi: &Index, r: &[]Val): Result[bool, DbErr] { return inIndex(t, xi, r) },
+                                                fn(xi: &Index, k: int, r: &[]Val): Result[Val, DbErr] { return idxVal(t, xi, k, r) },
+                                                lexdb_catalog.GLOBAL)
+    match b.dup {
         Some(row) { return Err(dupMade(t, &lexdb_sql.baseName(&ix.name), &ix.cols, &ix.exprs, &row)) }
         None {}
     }
+    ix.tree = b.tree
     try lexdb_catalog.catPut(txn, &(idxName(&ix.name)), &t.name)
     append(mut &t.indexes, ix)
     return Ok(Unit{})
@@ -14783,6 +14791,7 @@ fn (s: &Session) setUp(t: mut &lexdb_store.Txn) {
     t.sql.zone = s.zone.clone()
     t.sql.rules = s.rules
     t.sql.memMax = s.maxMem
+    t.sql.ixMem = s.ixMem()
     t.cat = s.cat
 }
 
@@ -15167,6 +15176,7 @@ fn (s: &Session) setting(name: &str): Option[str] {
         "max_match_steps" { return Some(s.maxSteps.toStr()) }
         "statement_timeout" { return Some(if s.timeoutMs == 0 { "0" } else { s.timeoutMs.toStr() + "ms" }) }
         "max_statement_mem" { return Some(if s.maxMem == 0 { "0" } else { (s.maxMem / 1024).toStr() + "kB" }) }
+        "maintenance_work_mem" { return Some(memText(s.ixMem())) }
         "default_transaction_isolation" { return Some(if s.rcDefault { "read committed" } else { "serializable" }) }
         "transaction_isolation" {
             let rc = if len(s.txn) > 0 { s.txn[0].rc } else { s.rcDefault }
@@ -15205,8 +15215,38 @@ fn (s: &Session) setting(name: &str): Option[str] {
     return None
 }
 
+// SET maintenance_work_mem (9.154): the bytes an index build sorts in memory, kept with the custom settings (so a
+// block's ROLLBACK restores it); 64MB, PostgreSQL's default, when not set.
+fn (s: &Session) ixMem(): int {
+    for c in s.custom {
+        if strings.startsWith(&c, "maintenance_work_mem\x00") { return strings.parseIntOpt(&c[len("maintenance_work_mem\x00")..len(c)]).unwrapOr(0) }
+    }
+    return lexdb_ixbuild.DEFAULT_BUDGET
+}
+
+// Sets it (bytes; negative: the default), as PostgreSQL checks it: 1024 kB to 2147483647 kB.
+fn (s: mut &Session) setIxMem(v: int): Result[Unit, DbErr] {
+    if v >= 0 && (v < lexdb_ixbuild.MIN_BUDGET || v / 1024 > 2147483647) {
+        return Err(e("22023", &((v / 1024).toStr() + " kB is outside the valid range for parameter \"maintenance_work_mem\" (1024 .. 2147483647)")))
+    }
+    var out: []str = []
+    for c in s.custom { if !strings.startsWith(&c, "maintenance_work_mem\x00") { append(mut &out, c.clone()) } }
+    if v >= 0 { append(mut &out, "maintenance_work_mem\x00" + v.toStr()) }
+    s.custom = out
+    if len(s.txn) > 0 { s.txn[0].sql.ixMem = s.ixMem() }
+    return Ok(Unit{})
+}
+
+// A memory setting as PostgreSQL shows it: in GB, MB or kB, the largest that divides it.
+fn memText(b: int): str {
+    let k = b / 1024
+    if k % (1024 * 1024) == 0 { return (k / (1024 * 1024)).toStr() + "GB" }
+    if k % 1024 == 0 { return (k / 1024).toStr() + "MB" }
+    return k.toStr() + "kB"
+}
+
 // The settings setting() knows by name (besides the custom ones).
-const SHOWN: []str = ["search_path", "max_recursion", "max_match_steps", "statement_timeout", "max_statement_mem", "transaction_isolation",
+const SHOWN: []str = ["search_path", "max_recursion", "max_match_steps", "statement_timeout", "max_statement_mem", "maintenance_work_mem", "transaction_isolation",
                       "default_transaction_isolation", "standard_conforming_strings", "integer_datetimes", "is_superuser",
                       "transaction_read_only", "default_transaction_read_only", "in_hot_standby", "server_version",
                       "server_version_num", "server_encoding", "client_encoding", "datestyle", "timezone", "log_timezone",
@@ -15233,6 +15273,7 @@ fn (s: &Session) publishSettings() {
     }
     for c in s.custom {
         let z = strings.indexOf(&c, "\x00", 0)
+        if c[0..z] == "maintenance_work_mem" { continue }      // (kept with these, shown above as SET shows it)
         b += &(c[0..z].toStr())
         b.addByte('\t')
         b += &(c[z + 1..len(c)].toStr())
@@ -15328,6 +15369,10 @@ fn (s: mut &Session) applySetting(name: &str, value: &str, local: bool): Result[
             None { return Err(e("22023", "parameter \"query_rewrite_enabled\" requires a Boolean value")) }
         }
         return Ok(Unit{})
+    }
+    if k == "maintenance_work_mem" {
+        if value == "\x01" { return s.setIxMem(-1) }
+        return s.setIxMem(try settingValue(&k, &Val.Text(value.toStr())))
     }
     if k == "max_recursion" || k == "max_match_steps" || k == "statement_timeout" || k == "max_statement_mem" {
         let v = try settingValue(&k, &Val.Text(value.toStr()))
@@ -15476,7 +15521,7 @@ fn settingValue(name: &str, v: &Val): Result[int, DbErr] {
         if unit == "h" { return Ok(n * 3600000) }
         return Err(bad)
     }
-    if name == "max_statement_mem" {
+    if name == "max_statement_mem" || name == "maintenance_work_mem" {
         if unit == "" || unit == "kb" { return Ok(n * 1024) }
         if unit == "mb" { return Ok(n * 1024 * 1024) }
         if unit == "gb" { return Ok(n * 1024 * 1024 * 1024) }
@@ -15658,6 +15703,7 @@ fn (s: mut &Session) resetAll() {
     s.setTimeout(0)
     s.maxMem = MAX_STATEMENT_MEM
     if len(s.txn) > 0 { s.txn[0].sql.memMax = s.maxMem }
+    let ixr = s.setIxMem(-1)
     s.batch = true
     s.rules = false
     if len(s.txn) > 0 { s.txn[0].sql.rules = false }
@@ -16488,6 +16534,7 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
                     s.maxMem = if v < 0 { MAX_STATEMENT_MEM } else { v }
                     if len(s.txn) > 0 { s.txn[0].sql.memMax = s.maxMem }
                 }
+                if stmt.table == "maintenance_work_mem" { try s.setIxMem(v) }
             }
             return Ok(tagOnly(if stmt.ifFlag { "RESET" } else { "SET" }))
         }
@@ -16524,6 +16571,7 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
                 s.txn[0].sql.zone = s.zone.clone()
                 s.txn[0].sql.rules = s.rules
                 s.txn[0].sql.memMax = s.maxMem
+                s.txn[0].sql.ixMem = s.ixMem()
                 s.txn[0].cat = s.cat
             }
             return Ok(tagOnly("BEGIN"))
@@ -22430,7 +22478,7 @@ fn sessCall(name: &str, vs: &[]Val, env: &Env): Result[Val, DbErr] {
         var v = if lexdb_ops.isNull(&vs[1]) { "" } else { lexdb_sql.text(&vs[1]) }
         if k == "timezone" { v = (try lexdb_time.settingZone(&v)).name }    // as SHOW will give it (9.95)
         if strings.contains(&v, "\n") || strings.contains(&v, "\t") { return Err(e("0A000", "lexdb: a setting's value may not hold a newline or a tab")) }
-        if k == "max_recursion" || k == "max_match_steps" || k == "statement_timeout" || k == "max_statement_mem" { let ok = try settingValue(&k, &Val.Text(v.clone())) }
+        if k == "max_recursion" || k == "max_match_steps" || k == "statement_timeout" || k == "max_statement_mem" || k == "maintenance_work_mem" { let ok = try settingValue(&k, &Val.Text(v.clone())) }
         let local = lexdb_ops.truth(&vs[2]) == Some(true)
         let pend = se.st.memo.get(&setCfgKey(se.sess)).unwrapOr("")
         se.st.memo.put(&setCfgKey(se.sess), &(pend + k + "\t" + v + "\t" + (if local { "1" } else { "0" }) + "\n"))

@@ -29,6 +29,7 @@ SET SCHEMA 'schema_name'
   | `TimeZone` | `UTC` | The time zone of `timestamptz` input and output: a name (`'Europe/London'`), `LOCAL` (the server's), or an offset in hours. |
   | `statement_timeout` | `0` | Milliseconds (or `'2s'`, `'1min'`) a statement may run before 57014; 0 is no limit. |
   | `max_statement_mem` | `256MB` | The memory a statement may hold for sorts, groups and the like, before 53200. |
+  | `maintenance_work_mem` | `64MB` | The memory `CREATE INDEX` sorts in; a larger index is sorted in runs on disk (see [Bulk loading](../../bulk-load.md#building-indexes-on-large-tables)). In kB without a unit; 1MB to 2147483647kB. |
   | `max_recursion` | `1000` | Rounds a recursive `WITH` query may add rows in, before 54001; 0 is no limit. |
   | `max_match_steps` | `10000000` | Steps a `MATCH_RECOGNIZE` search from one row may take, before 54001; 0 is no limit. |
   | `default_transaction_read_only` | `off` | Whether blocks and statements outside a block start read-only (25006 for a write); `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` sets it (see [BEGIN](begin.md), example G). |

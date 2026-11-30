@@ -1,0 +1,474 @@
+// lexdb_ixbuild: an index's entries put in key order in a bounded amount of memory, for CREATE INDEX on a table of
+// any size (design/lexdb.md 9.154).
+//
+// The entries come in the table's order. The sorter keeps them until they take its budget (maintenance_work_mem,
+// 64 MB by default: full), then the caller has it sort them and write them to a file in the data directory as a run: blocks of BLOCK
+// bytes, each key front-coded (the bytes it shares with the key before it in its block, then the rest). merge then
+// gives every entry in key order, from the runs (one block of each in memory), or from memory when none was
+// written. An entry is its key (the index's parts, then its row's key), the length of the row's key at its end, and
+// for a unique index the length of its parts (-1: one of them is NULL).
+//
+// A build too large for one transaction writes its entries into a tree of its own in commits of PIECE entries
+// before the index is published (lexdb_access.buildIndexStreamed): the tree is made by a commit that also writes a
+// marker row in the catalog (MARK_PRE), and the commit that publishes the index deletes the marker. A tree whose
+// marker remains (the build failed, or the server stopped in it) is dropped by sweep.
+import "binary"
+import "collections"
+import "./lexdb_base"
+import "./lexdb_disk"
+import "./lexdb_store"
+import "./lexdb_vec"
+
+type DbErr = lexdb_base.DbErr
+
+pub const DEFAULT_BUDGET = 64 * 1024 * 1024     // maintenance_work_mem's default, as PostgreSQL's
+pub const MIN_BUDGET = 1024 * 1024              // ... and its least (1024 kB)
+const ENTRY_COST = 64           // an entry's memory besides its key's bytes: its str, the allocator's header, two ints
+const BLOCK = 65536             // a run's unit in the file; an entry (a key of at most lexdb_page.MAX_KEY) never spans two
+pub const PIECE = 100000        // the entries a streamed build commits at once, at most (pieceOf)
+pub const STREAM_MIN = 250000   // fewer entries than this, none spilled: written in the statement's transaction
+pub const MARK_PRE = "\x02ixbuild\x00"
+pub const FILE_PRE = "ixsort."  // the runs' files: removed when the build ends, and when a store opens
+
+type Run = value record { from: int; to: int }
+
+pub type Sorter = record {
+    fs: lexdb_disk.Fs
+    name: str
+    file: Option[lexdb_disk.File]
+    budget: int
+    used: int
+    keys: []str
+    pkl: []int
+    pres: []int
+    runs: []Run
+    end: int
+    pub count: int
+}
+
+// A sorter of budget bytes (at least MIN_BUDGET), its runs in the file name of fs (made when the first is written).
+pub fn newSorter(fs: lexdb_disk.Fs, name: str, budget: int): Sorter {
+    return Sorter{fs: fs, name: name, file: None, budget: max(budget, MIN_BUDGET), used: 0, keys: [], pkl: [], pres: [],
+                  runs: [], end: 0, count: 0}
+}
+
+// The entries a streamed build commits at once: about a quarter of the budget's bytes in the commit's writes and log
+// (some 250 bytes an entry), PIECE at most.
+pub fn (s: &Sorter) pieceOf(): int { return min(PIECE, max(1000, s.budget / 1024)) }
+
+// Whether a run was written: the entries are more than the budget holds.
+pub fn (s: &Sorter) spilled(): bool { return len(s.runs) > 0 }
+
+// An entry: key, the last pkLen bytes of which are its row's key; pre its parts' length (-1 one NULL).
+pub fn (s: mut &Sorter) add(key: str, pkLen: int, pre: int): Result[Unit, DbErr] {
+    if len(key) > 512 { try lexdb_store.keyFits(&key) }
+    s.used += len(key) + ENTRY_COST
+    append(mut &s.keys, key)
+    append(mut &s.pkl, pkLen)
+    append(mut &s.pres, pre)
+    s.count += 1
+    return Ok(Unit{})
+}
+
+// Whether the buffer has taken the budget: spill it, outside any of the store's locks (a table scan's callback
+// holds one, and spill writes a file).
+pub fn (s: &Sorter) full(): bool { return s.used >= s.budget }
+
+// Everything added forgotten (a scan that gives up for another way), its file kept for the next runs.
+pub fn (s: mut &Sorter) reset() {
+    s.keys = []
+    s.pkl = []
+    s.pres = []
+    s.used = 0
+    s.runs = []
+    s.end = 0
+    s.count = 0
+}
+
+// The run file removed, if one was made.
+pub fn (s: mut &Sorter) close() {
+    match replace(mut &s.file, None) {
+        Some(f) {
+            { let gone = f }
+            let r = s.fs.remove(&s.name)
+        }
+        None {}
+    }
+}
+
+fn putUVar(b: mut &[]byte, x0: int) {
+    var x = x0
+    while x >= 128 {
+        append(b, byte((x & 127) | 128))
+        x = x >> 7
+    }
+    append(b, byte(x))
+}
+
+fn getUVar(b: &[]byte, at: mut &int): int {
+    var x = 0
+    var sh = 0
+    while true {
+        let c = int(b[at])
+        at += 1
+        x = x | ((c & 127) << sh)
+        if c < 128 { break }
+        sh += 7
+    }
+    return x
+}
+
+// The buffer sorted and written as a run, then emptied.
+pub fn (s: mut &Sorter) spill(): Result[Unit, DbErr] {
+    if len(s.keys) == 0 { return Ok(Unit{}) }
+    if s.file.isNone() { s.file = Some(try s.fs.openBuffered(&s.name, true)) }
+    let f = match &s.file { Some(x) { x.share() } None { return Ok(Unit{}) } }
+    let order = sortOrderParts(&s.keys, &s.pkl)
+    let from = s.end
+    var end = s.end
+    var blk: []byte = withCapacity(BLOCK)
+    for i in 0..4 { append(mut &blk, byte(0)) }
+    var prev = -1
+    for i in order {
+        let k = &s.keys[i]
+        let sh = if prev >= 0 { sharedLen(&s.keys[prev], k) } else { 0 }
+        var at = sh
+        if len(blk) + 40 + len(k) - sh > BLOCK {
+            try writeBlock(&f, mut &end, mut &blk)
+            at = 0
+        }
+        putUVar(mut &blk, at)
+        putUVar(mut &blk, len(k) - at)
+        appendStr(mut &blk, &k[at..len(k)])
+        putUVar(mut &blk, s.pkl[i])
+        putUVar(mut &blk, s.pres[i] + 1)
+        prev = i
+    }
+    if len(blk) > 4 { try writeBlock(&f, mut &end, mut &blk) }
+    s.end = end
+    append(mut &s.runs, Run{from: from, to: end})
+    s.keys = []
+    s.pkl = []
+    s.pres = []
+    s.used = 0
+    return Ok(Unit{})
+}
+
+// The bytes a and b begin with alike.
+fn sharedLen(a: &str, b: &str): int {
+    let m = min(len(a), len(b))
+    var n = 0
+    while n < m && a[n] == b[n] { n += 1 }
+    return n
+}
+
+// A block written at end (its length in its first 4 bytes, then zeros to BLOCK), and begun again.
+fn writeBlock(f: &lexdb_disk.File, end: mut &int, blk: mut &[]byte): Result[Unit, DbErr] {
+    binary.setU32LE(blk, 0, len(blk))
+    while len(blk) < BLOCK { append(blk, byte(0)) }
+    try f.write(end, blk)
+    end += BLOCK
+    var nb: []byte = withCapacity(BLOCK)
+    for i in 0..4 { append(mut &nb, byte(0)) }
+    let old = replace(blk, nb)
+    return Ok(Unit{})
+}
+
+// A run being read: its next block's offset, the block, where in it the next entry is, the last key.
+type Reader = record {
+    to: int
+    at: int
+    blk: []byte
+    pos: int
+    used: int
+    kb: []byte
+    pub key: str
+    pub pkl: int
+    pub pre: int
+}
+
+fn (r: mut &Reader) next(f: &lexdb_disk.File): Result[bool, DbErr] {
+    if r.pos >= r.used {
+        if r.at >= r.to { return Ok(false) }
+        try f.read(r.at, mut &r.blk, BLOCK)
+        r.at += BLOCK
+        r.used = binary.readU32LE(&r.blk, 0)
+        r.pos = 4
+    }
+    var at = r.pos
+    let sh = getUVar(&r.blk, mut &at)
+    let rest = getUVar(&r.blk, mut &at)
+    while len(r.kb) < sh + rest { append(mut &r.kb, byte(0)) }
+    for j in 0..rest { r.kb[sh + j] = r.blk[at + j] }
+    at += rest
+    r.pkl = getUVar(&r.blk, mut &at)
+    r.pre = getUVar(&r.blk, mut &at) - 1
+    r.pos = at
+    r.key = strFromBytes(&r.kb[0..sh + rest])
+    return Ok(true)
+}
+
+// The entries in key order: next gives each (key, pkLen, pre), from memory or from the runs.
+pub type Merge = record {
+    file: Option[lexdb_disk.File]
+    keys: []str
+    pkl: []int
+    pres: []int
+    order: []int
+    pos: int
+    rds: []Reader
+    heap: []int
+    started: bool
+    pub key: str
+    pub pkLen: int
+    pub pre: int
+}
+
+// The sorter's entries, merged: its buffer written as a last run when there are runs already; the sorter keeps its
+// file (close removes it once the merge is done).
+pub fn (s: mut &Sorter) finish(): Result[Merge, DbErr] {
+    if len(s.runs) == 0 {
+        let order = sortOrderParts(&s.keys, &s.pkl)
+        return Ok(Merge{file: None, keys: replace(mut &s.keys, []), pkl: replace(mut &s.pkl, []), pres: replace(mut &s.pres, []),
+                        order: order, pos: 0, rds: [], heap: [], started: false, key: "", pkLen: 0, pre: -1})
+    }
+    try s.spill()
+    let f = match &s.file { Some(x) { x.share() } None { return Err(lexdb_base.corrupt("index build: runs without their file")) } }
+    var rds: []Reader = []
+    for r in s.runs {
+        append(mut &rds, Reader{to: r.to, at: r.from, blk: array(BLOCK, byte(0)), pos: 0, used: 0, kb: [], key: "", pkl: 0, pre: -1})
+    }
+    return Ok(Merge{file: Some(f), keys: [], pkl: [], pres: [], order: [], pos: 0, rds: rds, heap: [], started: false, key: "",
+                    pkLen: 0, pre: -1})
+}
+
+// The next entry into key, pkLen and pre; false after the last.
+pub fn (m: mut &Merge) next(): Result[bool, DbErr] {
+    if m.file.isNone() {
+        if m.pos >= len(m.order) { return Ok(false) }
+        let i = m.order[m.pos]
+        m.pos += 1
+        m.key = replace(mut &m.keys[i], "")
+        m.pkLen = m.pkl[i]
+        m.pre = m.pres[i]
+        return Ok(true)
+    }
+    let f = match &m.file { Some(x) { x.share() } None { return Ok(false) } }
+    if !m.started {
+        m.started = true
+        for i in 0..len(m.rds) {
+            if try m.rds[i].next(&f) { m.heapPush(i) }
+        }
+    } else if len(m.heap) > 0 {
+        // the top was given last: its reader moves on
+        let top = m.heap[0]
+        if try m.rds[top].next(&f) { m.siftDown(0) } else { m.heapPop() }
+    }
+    if len(m.heap) == 0 { return Ok(false) }
+    let at = m.heap[0]
+    m.key = replace(mut &m.rds[at].key, "")       // (its reader moves on before the heap compares it again)
+    m.pkLen = m.rds[at].pkl
+    m.pre = m.rds[at].pre
+    return Ok(true)
+}
+
+fn (m: &Merge) less(a: int, b: int): bool { return m.rds[m.heap[a]].key < m.rds[m.heap[b]].key }
+
+fn (m: mut &Merge) heapPush(i: int) {
+    append(mut &m.heap, i)
+    var c = len(m.heap) - 1
+    while c > 0 {
+        let p = (c - 1) / 2
+        if !m.less(c, p) { break }
+        let x = m.heap[c]
+        m.heap[c] = m.heap[p]
+        m.heap[p] = x
+        c = p
+    }
+}
+
+fn (m: mut &Merge) heapPop() {
+    let last = pop(mut &m.heap)
+    if len(m.heap) > 0 {
+        m.heap[0] = last
+        m.siftDown(0)
+    }
+}
+
+fn (m: mut &Merge) siftDown(at: int) {
+    var c = at
+    let n = len(m.heap)
+    while true {
+        var s = c
+        let l = 2 * c + 1
+        if l < n && m.less(l, s) { s = l }
+        if l + 1 < n && m.less(l + 1, s) { s = l + 1 }
+        if s == c { break }
+        let x = m.heap[c]
+        m.heap[c] = m.heap[s]
+        m.heap[s] = x
+        c = s
+    }
+}
+
+// ---- the tree a streamed build writes, and its marker
+
+pub fn markKey(tree: int): str { return MARK_PRE + tree.toStr() }
+
+fn activeKey(tree: int): str { return "ixbuild:" + tree.toStr() }
+
+// A new tree for a build, made by a commit of its own with its marker in catalog tree cat; noted as being built.
+pub fn newBuildTree(st: &lexdb_store.Store, cat: int): Result[int, DbErr] {
+    var pt = lexdb_store.begin()
+    let tree = st.createTree(mut &pt)
+    try pt.put(cat, &markKey(tree), &"")
+    st.memo.put(&activeKey(tree), &"1")
+    match st.commit(pt) {
+        Ok(_) {}
+        Err(x) {
+            st.memo.del(&activeKey(tree))
+            return Err(x)
+        }
+    }
+    return Ok(tree)
+}
+
+// The build of tree ended (published, or dropped).
+pub fn ended(st: &lexdb_store.Store, tree: int) { st.memo.del(&activeKey(tree)) }
+
+// A build's tree dropped with its marker (it failed); an error doing so is left for sweep.
+pub fn dropBuild(st: &lexdb_store.Store, cat: int, tree: int) {
+    var pt = lexdb_store.begin()
+    pt.dropTree(tree)
+    pt.del(cat, &markKey(tree))
+    let r = st.commit(pt)
+    ended(st, tree)
+}
+
+// The trees of builds that did not end (a crash, a failed publish) dropped: those with a marker in catalog tree cat
+// that no build of this process is writing.
+pub fn sweep(st: &lexdb_store.Store, cat: int): Result[int, DbErr] {
+    var found: []int = []
+    var t = lexdb_store.begin()
+    try st.scan(mut &t, cat, MARK_PRE, "\x02ixbuild\x01", fn(en: &lexdb_store.Entry): bool {
+        let digits = en.key[len(MARK_PRE)..len(en.key)]
+        var n = 0
+        for i in 0..len(digits) { n = n * 10 + (int(digits[i]) - 48) }
+        append(mut &found, n)
+        return true
+    })
+    st.abort(t)
+    var dropped = 0
+    for tree in found {
+        if st.memo.get(&activeKey(tree)).isSome() { continue }
+        dropBuild(st, cat, tree)
+        dropped += 1
+    }
+    return Ok(dropped)
+}
+
+// ---- sorting a buffer of keys
+
+const SORT_FEW = 32
+
+fn inOrder(xs: &[]str): bool {
+    for i in 1..len(xs) { if xs[i - 1].cmp(&xs[i]) > 0 { return false } }
+    return true
+}
+
+// Permutation sorting ents in lexicographical order via radix sort on the 8 bytes
+// after the longest common prefix, then breaking ties by full string comparison.
+pub fn sortOrder(ents: &[]str): []int { return sortOrderParts(ents, &[]) }
+
+// sortOrder of index entries that come in their rows' order (a table scan's), each ending with its row's key of pkl[i]
+// bytes: the radix sort reads the entry's parts only (an integer column's: some 3 bytes past the common prefix, where
+// the row's key in the 8 would need some 62 bits, 8 passes), and entries whose parts are equal are already in order
+// (the sort is stable). pkl empty: sortOrder's.
+fn sortOrderParts(ents: &[]str, pkl: &[]int): []int {
+    let n = len(ents)
+    var order: []int = array(n, 0)
+    for i in 0..n { order[i] = i }
+    if n <= 1 || inOrder(ents) { return order }
+    var lcp = len(ents[0])
+    let k0 = &ents[0]
+    for i in 1..n {
+        let k = &ents[i]
+        if len(k) < lcp { lcp = len(k) }
+        var c = 0
+        while c < lcp && k[c] == k0[c] { c += 1 }
+        lcp = c
+    }
+    var pre: []int = withCapacity(n)
+    var lo = 0
+    var hi = 0
+    for i in 0..n {
+        let k = &ents[i]
+        let end = if len(pkl) > 0 { len(k) - pkl[i] } else { len(k) }
+        var x = 0
+        if end >= lcp + 8 {
+            x = binary.readI64BEStr(k, lcp)
+        } else {
+            for j in 0..8 { x = (x << 8) | (if lcp + j < end { int(k[lcp + j]) } else { 0 }) }
+        }
+        x = x ^ (-9223372036854775807 - 1)
+        if i == 0 || x < lo { lo = x }
+        if i == 0 || x > hi { hi = x }
+        append(mut &pre, x)
+    }
+    var span = -1
+    match hi.checkedSub(lo) {
+        Some(d) { if d < (1 << 62) { span = d } }
+        None {}
+    }
+    if span < 0 {
+        collections.sortBy(mut &order, fn(a: &int, b: &int): int { return ents[a].cmp(&ents[b]) })
+        return order
+    }
+    // the low bits every value has as zero (a short part, padded) need no pass
+    var any = 0
+    for i in 0..n {
+        pre[i] = pre[i] - lo
+        any = any | pre[i]
+    }
+    var low = 0
+    while low < 62 && any != 0 && ((any >> low) & 1) == 0 { low += 1 }
+    if low > 0 { for i in 0..n { pre[i] = pre[i] >> low } }
+    span = span >> low
+    var bits = 0
+    while bits < 62 && (span >> bits) > 0 { bits += 1 }
+    var perm = lexdb_vec.radixPerm(&pre, bits)
+    var a = 0
+    while a < n {
+        var z = a + 1
+        while z < n && pre[perm[z]] == pre[perm[a]] { z += 1 }
+        if z - a > 1 {
+            var runSorted = true
+            for i in a + 1..z {
+                if ents[perm[i]] < ents[perm[i - 1]] {
+                    runSorted = false
+                    break
+                }
+            }
+            if !runSorted {
+                if z - a > SORT_FEW {
+                    var run: []int = withCapacity(z - a)
+                    for i in a..z { append(mut &run, perm[i]) }
+                    collections.sortBy(mut &run, fn(x: &int, y: &int): int { return ents[x].cmp(&ents[y]) })
+                    for i in a..z { perm[i] = run[i - a] }
+                } else {
+                    for i in a + 1..z {
+                        let v = perm[i]
+                        var j = i
+                        while j > a && ents[perm[j - 1]] > ents[v] {
+                            perm[j] = perm[j - 1]
+                            j -= 1
+                        }
+                        perm[j] = v
+                    }
+                }
+            }
+        }
+        a = z
+    }
+    return perm
+}

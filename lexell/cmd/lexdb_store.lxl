@@ -841,6 +841,28 @@ pub fn (t: mut &Txn) dropTree(tree: int) {
 
 pub fn (t: &Txn) hasWrites(): bool { return len(t.writes) > 0 }
 
+// Whether the transaction's only write is tree's creation (CREATE INDEX before its entries).
+pub fn (t: &Txn) onlyCreates(tree: int): bool {
+    return len(t.writes) == 1 && t.writes[0].op == OP_CREATE && t.writes[0].tree == tree && len(t.cuts) == 0
+}
+
+// tree's creation taken back: a build that wrote its entries to a tree of its own (lexdb_ixbuild).
+pub fn (t: mut &Txn) forgetCreate(tree: int) {
+    var ws: []TxWrite = []
+    for w in replace(mut &t.writes, []) { if !(w.op == OP_CREATE && w.tree == tree) { append(mut &ws, w) } }
+    t.writes = ws
+    var cs: []int = []
+    for c in t.created { if c != tree { append(mut &cs, c) } }
+    t.created = cs
+}
+
+// The store's file system (its data directory), for files of its own: an index build's runs.
+pub fn (st: &Store) scratchFs(): lexdb_disk.Fs {
+    var out: Option[lexdb_disk.Fs] = None
+    st.sh.with(fn(db: mut &Db) { out = Some(db.fs.share()) })
+    return out.unwrap()
+}
+
 // The keys of tree the transaction put since its write from (a statement's mark), each once, in the order first put; at
 // most most + 1 of them (lexdb_assert: the rows a statement wrote to a table an assertion reads).
 pub fn (t: &Txn) putKeys(tree: int, from: int, most: int): []str {
@@ -1480,10 +1502,13 @@ fn (db: &Db) kidsOut(s: int): bool {
 // one, so a commit that needs many paths in memory at once (every descent
 // marks its path) never loses them while it loads the rest; the cache
 // then holds more than its size for a while.
-fn (db: mut &Db) maybeEvict() {
-    if db.cacheUsed > db.opts.cacheBytes && db.histAdded > 0 { db.prune() }
+fn (db: mut &Db) maybeEvict() { db.evictTo(db.opts.cacheBytes) }
+
+// ... while more than limit bytes are.
+fn (db: mut &Db) evictTo(limit: int) {
+    if db.cacheUsed > limit && db.histAdded > 0 { db.prune() }
     var tries = 0
-    while db.cacheUsed > db.opts.cacheBytes && tries < len(db.meta) {
+    while db.cacheUsed > limit && tries < len(db.meta) {
         tries += 1
         db.hand += 1
         if db.hand >= len(db.meta) { db.hand = 0 }
@@ -7089,6 +7114,93 @@ fn (db: mut &Db) applyBulkLoad(tree: int, writes: mut &[]TxWrite, order: &[]int,
     return end - from
 }
 
+// A sorted run of puts to tree whose keys all come after the tree's last (an index build's later pieces, 9.154):
+// its leaves packed full as applyBulkLoad packs them, each hung at the tree's right edge (hang, and fixOverflow for
+// the parents that overflow), where applyPut would descend and insert entry by entry. For trees without a column
+// layout (an index's). The entries it applied (0: none, the caller applies them one by one).
+fn (db: mut &Db) applyBulkAppend(tree: int, writes: mut &[]TxWrite, order: &[]int, from: int, knownSorted: bool): int {
+    let total = len(writes)
+    if total - from < BULK_LOAD_MIN || !knownSorted { return 0 }
+    if tree == 1 || tree == db.watched || isOvf(tree) || db.trees.has(&(tree + OVF)) { return 0 }
+    if db.colsOn() && db.colSpecs.has(&tree) { return 0 }
+    var end = from
+    while end < total {
+        let w = &writes[ordIdx(order, end)]
+        if w.op != OP_PUT || w.tree != tree { break }
+        if marked(&w.val) || lexdb_page.leafEntry(&w.key, &w.val) > lexdb_page.MAX_ENTRY { break }
+        end += 1
+    }
+    if end - from < BULK_LOAD_MIN { return 0 }
+    let first = writes[ordIdx(order, from)].key.clone()
+    var d = db.descend(tree, &first)
+    if d.need >= 0 || len(d.path) == 0 { return 0 }
+    let last = d.path[len(d.path) - 1]
+    let lf = db.meta[last].frame
+    if !db.pool[lf].leaf || d.hasUpper { return 0 }             // not the rightmost leaf
+    let n0 = db.pool[lf].count()
+    if n0 == 0 || !(db.pool[lf].key(n0 - 1) < first) { return 0 }
+    let directPack = (end - from) >= DIRECT_COL_MIN
+    var k = from
+    while k < end {
+        let k0 = k
+        var sz = 0
+        var cnt = 0
+        while k < end {
+            let idx = ordIdx(order, k)
+            let e = if cnt == 0 {
+                lexdb_page.frontEntry(&"", &writes[idx].key, &writes[idx].val)
+            } else {
+                lexdb_page.frontEntry(&writes[ordIdx(order, k - 1)].key, &writes[idx].key, &writes[idx].val)
+            }
+            if cnt > 0 && sz + e > lexdb_page.NODE_ROOM { break }
+            sz += e
+            cnt += 1
+            k += 1
+        }
+        var leaf = lexdb_page.newNode(true)
+        if directPack {
+            var keys: []&str = withCapacity(cnt)
+            var vals: []&str = withCapacity(cnt)
+            for q in k0..k {
+                let qi = ordIdx(order, q)
+                append(mut &keys, &writes[qi].key)
+                append(mut &vals, &writes[qi].val)
+            }
+            leaf = lexdb_page.packEntries(&keys, &vals, sz)
+            for q in k0..k {
+                let qi = ordIdx(order, q)
+                addRecord(mut &db.batch, &writes[qi])
+                db.batchCount += 1
+                let _dk = replace(mut &writes[qi].key, "")
+                let _dv = replace(mut &writes[qi].val, "")
+            }
+        } else {
+            for q in k0..k {
+                let qi = ordIdx(order, q)
+                addRecord(mut &db.batch, &writes[qi])
+                db.batchCount += 1
+                let mk = replace(mut &writes[qi].key, "")
+                let mv = replace(mut &writes[qi].val, "")
+                append(leaf.keys.unshare(), rc(mk))
+                append(mut &leaf.vals, rc(mv))
+            }
+            leaf.size = sz
+        }
+        let sep = leaf.key(0)
+        let r = db.newNode(leaf)
+        // beside the rightmost leaf (the path's last), then up the right edge as the parents overflow; the inner
+        // nodes of the edge change, so they are dirty (as applyPut's path), and a checkpoint reaches the new leaves
+        let j = len(d.path) - 1
+        for x in 0..j { db.markDirty(d.path[x]) }
+        let sp = Descent{path: [r], need: -1, upper: sep.clone(), hasUpper: true}
+        let atEnd = db.hang(tree, &d.path, j, &sp, true)
+        if j > 0 { db.fixOverflow(tree, &d.path, j - 1, atEnd, -1) }
+        d = db.descend(tree, &sep)
+        if d.need >= 0 || len(d.path) == 0 { return k - from }  // (the right edge is in memory: it was just written)
+    }
+    return end - from
+}
+
 // Whether a transaction other than t holds a row lock in one of t's range deletes (commitLive).
 fn (st: &Store) cutsLocked(t: &Txn): bool {
     for c in t.cuts { if st.locks.locksIn(t.lockId, c.tree, &c.lo, &c.hi) { return true } }
@@ -7222,7 +7334,8 @@ fn (st: &Store) commitLive(t: mut &Txn, durable: bool): Result[Unit, lexdb_base.
                     let wop = t.writes[wi].op
                     let wtree = t.writes[wi].tree
                     if wop == OP_PUT {
-                        let done = db.applyBulkLoad(wtree, mut &t.writes, &order, oi, t.isSortedTree(wtree))
+                        var done = db.applyBulkLoad(wtree, mut &t.writes, &order, oi, t.isSortedTree(wtree))
+                        if done == 0 { done = db.applyBulkAppend(wtree, mut &t.writes, &order, oi, t.isSortedTree(wtree)) }
                         if done > 0 {
                             oi += done
                             continue
@@ -8417,6 +8530,20 @@ fn (db: &Db) reserveAhead(): []int {
     let step = min(max(db.fileEnd / 8, RESERVE_MIN), RESERVE_MAX)
     let to = (max(need, db.fileEnd + step) + RESERVE_ALIGN - 1) / RESERVE_ALIGN * RESERVE_ALIGN
     return [db.fileEnd, to]
+}
+
+// A writer that makes many nodes no reader waits for (an index build's pieces, 9.154): when more than the cache's
+// size is in memory and commits are not yet checkpointed, a checkpoint now, then the clean nodes evicted, so its
+// memory stays about the cache's size (commits otherwise wait for a checkpoint only past twice it, commitLive).
+pub fn (st: &Store) relieveCache(): Result[Unit, lexdb_base.DbErr] {
+    if st.fo.isSome() { return Ok(Unit{}) }
+    var over = false
+    st.sh.with(fn(db: mut &Db) { over = db.cacheUsed > db.opts.cacheBytes && db.logSinceCkpt > 0 && len(db.failed) == 0 })
+    if !over { return Ok(Unit{}) }
+    try st.checkpointAll()
+    // down to three quarters of the cache: the next commits have room before another checkpoint
+    st.sh.with(fn(db: mut &Db) { db.evictTo(db.opts.cacheBytes - db.opts.cacheBytes / 4) })
+    return Ok(Unit{})
 }
 
 pub fn (st: &Store) checkpointAll(): Result[Unit, lexdb_base.DbErr] {
@@ -9619,6 +9746,8 @@ pub fn openSplit(fs: lexdb_disk.Fs, logFs: lexdb_disk.Fs, opts: Options): Result
 
 fn openIn(fs: lexdb_disk.Fs, logFs: lexdb_disk.Fs, split: bool, opts: Options): Result[Store, lexdb_base.DbErr] {
     try checkLog(&fs, &logFs, split, true)
+    // an index build's sorted runs (lexdb_ixbuild.FILE_PRE) that a stop left
+    for n in fs.names() { if strings.startsWith(&n, "ixsort.") { let r = fs.remove(&n) } }
     let data = try fs.openBuffered(DATA, true)
     let size = try data.size()
     var best: Option[lexdb_page.Meta] = None

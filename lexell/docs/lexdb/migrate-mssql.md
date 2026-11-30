@@ -120,6 +120,8 @@ Measured with 5 million rows (1 GB) restored into a server started with `--cache
 
 The server's memory settles at about two to three times `--cache-mb`, which defaults to a quarter of the machine's memory. To keep a large load in a smaller footprint, start the server with a lower `--cache-mb`.
 
+The indexes and unique constraints are made after the rows are in. Each `CREATE INDEX` sorts its entries in a fixed amount of memory (64 MB, spilling to a temporary file past it) and writes a large index in commits of its own, so building them keeps the server near its cache budget too, whatever the table's size. See [Building indexes on large tables](bulk-load.md#building-indexes-on-large-tables).
+
 > [!IMPORTANT]
 > With `--commit-rows` above `0`, a table whose load fails keeps the rows of the loads that committed before the failure. Empty the table (`TRUNCATE TABLE`) before you load it again. `--commit-rows 0` loads each table all or nothing, but needs memory for the whole table, and one transaction's log records are limited to 4 GB (error 54000).
 
