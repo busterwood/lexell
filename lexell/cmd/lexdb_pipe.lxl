@@ -4978,6 +4978,11 @@ fn scanRow(txn: mut &lexdb_store.Txn, sc: &lexdb_plan.PScan, conds: &[]BX, xs: &
 // unit runs that gave way to values (the tests' look).
 var groupRuns: int = 0
 var jsonIxRuns: int = 0       // batch aggregates whose JSON columns came from an index's entries (5c)
+var topKeyRuns: int = 0       // ... whose groups were cut by an expression key (finishKey, 5f)
+var topMmRuns: int = 0        // ... by a min's or max's top N (finishTop, 5f)
+
+// The batch aggregates cut by an ORDER BY expression key, and by a min or max (the tests).
+pub fn topCutCounts(): []int { return [topKeyRuns, topMmRuns] }
 
 // The batch aggregates that read their JSON columns from an index's entries (the tests).
 pub fn jsonIxCount(): int { return jsonIxRuns }
@@ -5013,7 +5018,7 @@ fn runAggTop(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, cols:
                     match i {
                         lexdb_plan.PPlan.Filter(j, cs) {
                             match j {
-                                lexdb_plan.PPlan.Scan(sc, _) { return aggRun(st, txn, &sc, &cs, &a, cols, t, src, hrows, cx, room, bud, cnt, top, give) }
+                                lexdb_plan.PPlan.Scan(sc, _) { return aggRun(st, txn, &sc, &cs, &a, cols, t, src, hrows, cx, room, bud, cnt, top, &topKeyOf(pg, &a, top), give) }
                                 else {}
                             }
                         }
@@ -5029,7 +5034,7 @@ fn runAggTop(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, cols:
                                 else {}
                             }
                         }
-                        lexdb_plan.PPlan.Scan(sc, _) { return aggRun(st, txn, &sc, &none, &a, cols, t, src, hrows, cx, room, bud, cnt, top, give) }
+                        lexdb_plan.PPlan.Scan(sc, _) { return aggRun(st, txn, &sc, &none, &a, cols, t, src, hrows, cx, room, bud, cnt, top, &topKeyOf(pg, &a, top), give) }
                         else {}
                     }
                 }
@@ -5101,7 +5106,7 @@ fn aggFirst(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan.P
 // The aggregate a over scan sc filtered by conds: units, values, rows.
 fn aggRun(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan.PScan, conds: &[]BX, a: &lexdb_plan.PAgg,
           cols: &[]lexdb_sql.ColDef, t: &lexdb_catalog.Table, src: &Src, hrows: &[][]Val, cx: &Ctx, room: int, bud: mut &Budget, cnt: mut &[]Counts,
-          top: &TopAgg, give: &fn(mut &[]Val, int, mut &[]Acc): Result[Unit, DbErr]): Result[int, DbErr] {
+          top: &TopAgg, tk: &TopKey, give: &fn(mut &[]Val, int, mut &[]Acc): Result[Unit, DbErr]): Result[int, DbErr] {
     // the counts so far: each try counts from the start again
     let c0 = cnt[0]
     // (a collation's key or call: row by row, Q8 R2)
@@ -5109,7 +5114,7 @@ fn aggRun(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan.PSc
         batchRuns += 1
         var usedDec = false
         var values = false
-        match aggBatches(st, txn, sc, conds, a, cols, t, src, hrows, cx, room, bud, cnt, top, give, true, mut &usedDec) {
+        match aggBatches(st, txn, sc, conds, a, cols, t, src, hrows, cx, room, bud, cnt, top, tk, give, true, mut &usedDec) {
             Ok(x) {
                 match x {
                     Some(n) { return Ok(n) }
@@ -5138,7 +5143,7 @@ fn aggRun(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan.PSc
         }
         if values {
             var none = false
-            match try aggBatches(st, txn, sc, conds, a, cols, t, src, hrows, cx, room, bud, cnt, top, give, false, mut &none) {
+            match try aggBatches(st, txn, sc, conds, a, cols, t, src, hrows, cx, room, bud, cnt, top, tk, give, false, mut &none) {
                 Some(n) { return Ok(n) }
                 None {
                     if top.canStream {
@@ -5283,6 +5288,137 @@ fn jsonDerAgg(a: &lexdb_plan.PAgg, cols: &[]lexdb_sql.ColDef, nc: int, ders: mut
     for s in a.sets { append(mut &sets, collections.copyOf(&s)) }
     return lexdb_plan.PAgg{keys: keys, calls: calls, keep: collections.copyOf(&a.keep), condSafe: collections.copyOf(&a.condSafe),
                            sets: sets, kinds: collections.copyOf(&a.kinds), fuse: a.fuse}
+}
+
+// A document a group's first row makes from its JSON key columns: the
+// document's column, and per path its column (nc + k) and keys.
+type JSynth = record {
+    doc: int
+    cols: []int
+    paths: [][]str
+}
+
+// A document read after grouping only inside GROUP BY expressions
+// (PAgg.condSafe), every one of which reads it only by JSON paths read as
+// text (JSON columns, their keys texts, none a prefix of another): a group
+// keeps the first row's texts of those paths (keep) instead of the document,
+// and its first row is given a document made from them (jsonSynthDoc), on
+// which every such expression has the value it has on the first row's.
+fn jsonSynthPlan(a: mut &lexdb_plan.PAgg, nc: int, ders: &[]JDer, out: mut &[]JSynth) {
+    while len(a.keep) < nc + len(ders) { append(mut &a.keep, false) }
+    var read: []int = []
+    for k in a.keys { lexdb_bind.colsRead(&k, mut &read) }
+    for d in 0..nc {
+        if d >= len(a.condSafe) || !a.keep[d] || !a.condSafe[d] { continue }
+        var bad = false
+        var cols: []int = []
+        var paths: [][]str = []
+        for c in read {
+            if c == d { bad = true }
+            if c >= nc && c - nc < len(ders) && ders[c - nc].src == d && !hasIntIn(&cols, c) {
+                var ks: []str = []
+                for kv in ders[c - nc].keys {
+                    match kv {
+                        Val.Text(t) { append(mut &ks, t.clone()) }
+                        else { bad = true }
+                    }
+                }
+                append(mut &cols, c)
+                append(mut &paths, ks)
+            }
+        }
+        if bad || len(cols) == 0 { continue }
+        // (a path a prefix of another: an object and a text at one place)
+        for i in 0..len(paths) {
+            for j in 0..len(paths) {
+                if i == j || len(paths[i]) > len(paths[j]) { continue }
+                var pre = true
+                for q in 0..len(paths[i]) { if paths[i][q] != paths[j][q] { pre = false } }
+                if pre { bad = true }
+            }
+        }
+        if bad { continue }
+        a.keep[d] = false
+        for c in cols { a.keep[c] = true }
+        append(out, JSynth{doc: d, cols: cols, paths: paths})
+    }
+}
+
+// sy's document for a first row: its paths' texts (NULL: the member left out),
+// each object's members in jsonb's order (length, then bytes).
+fn jsonSynthDoc(sy: &JSynth, first: &[]Val): str {
+    var sel: []int = []
+    for i in 0..len(sy.paths) { append(mut &sel, i) }
+    var out = ""
+    jsonSynthObj(sy, first, &sel, 0, mut &out)
+    return out
+}
+
+fn jsonSynthObj(sy: &JSynth, first: &[]Val, sel: &[]int, depth: int, out: mut &str) {
+    var keys: []str = []
+    for i in sel {
+        let k = &sy.paths[i][depth]
+        var seen = false
+        for x in keys { if x == k { seen = true } }
+        if !seen { append(mut &keys, k.clone()) }
+    }
+    // jsonb's order: by length, then bytes
+    for i in 1..len(keys) {
+        var j = i
+        while j > 0 && (len(keys[j - 1]) > len(keys[j]) || (len(keys[j - 1]) == len(keys[j]) && keys[j - 1].cmp(&keys[j]) > 0)) {
+            let t = replace(mut &keys[j], "")
+            keys[j] = replace(mut &keys[j - 1], "")
+            keys[j - 1] = t
+            j -= 1
+        }
+    }
+    out.addByte('{')
+    var any = false
+    for k in keys {
+        var sub: []int = []
+        var leaf = -1
+        for i in sel {
+            if sy.paths[i][depth] == k {
+                if len(sy.paths[i]) == depth + 1 { leaf = i } else { append(mut &sub, i) }
+            }
+        }
+        if leaf >= 0 {
+            match &first[sy.cols[leaf]] {
+                Val.Text(t) {
+                    if any { out += ", " }
+                    any = true
+                    jsonQuoted(&k, out)
+                    out += ": "
+                    jsonQuoted(&t, out)
+                }
+                else {}
+            }
+        } else {
+            if any { out += ", " }
+            any = true
+            jsonQuoted(&k, out)
+            out += ": "
+            jsonSynthObj(sy, first, &sub, depth + 1, out)
+        }
+    }
+    out.addByte('}')
+}
+
+// s as a JSON string.
+fn jsonQuoted(s: &str, out: mut &str) {
+    out.addByte('"')
+    for i in 0..len(s) {
+        let c = s[i]
+        if c == '"' { out += "\\\"" }
+        else if c == '\\' { out += "\\\\" }
+        else if c < 0x20 {
+            out += "\\u00"
+            let h = "0123456789abcdef"
+            out.addByte(h[int(c) >> 4])
+            out.addByte(h[int(c) & 15])
+        } else { out.addByte(c) }
+    }
+    out.addByte('"')
 }
 
 // The column a JSON path column (nc + k) is read from; any other its own.
@@ -5509,7 +5645,7 @@ fn aggUses(ag: &AggSets, nc: int, withFirst: bool): []bool {
 // (nothing given).
 fn aggBatches(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan.PScan, conds: &[]BX, a: &lexdb_plan.PAgg,
               cols: &[]lexdb_sql.ColDef, t: &lexdb_catalog.Table, src: &Src, hrows: &[][]Val, cx: &Ctx, room: int, bud: mut &Budget, cnt: mut &[]Counts,
-              top: &TopAgg, give: &fn(mut &[]Val, int, mut &[]Acc): Result[Unit, DbErr], dec: bool, usedDec: mut &bool): Result[Option[int], DbErr] {
+              top: &TopAgg, tk: &TopKey, give: &fn(mut &[]Val, int, mut &[]Acc): Result[Unit, DbErr], dec: bool, usedDec: mut &bool): Result[Option[int], DbErr] {
     let rel = lexdb_catalog.relOf(t)
     // the table's columns' kinds (the query's: they are its only ones)
     var kinds: []int = []
@@ -5521,7 +5657,10 @@ fn aggBatches(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan
     var ders: []JDer = []
     var condsJ: []BX = []
     for c in conds { append(mut &condsJ, jsonDerRw(&c, cols, nc0, mut &ders)) }
-    let aJ = jsonDerAgg(a, cols, nc0, mut &ders)
+    var aJ = jsonDerAgg(a, cols, nc0, mut &ders)
+    // a document read after grouping only in its JSON keys: their texts kept, the document made from them
+    var synth: []JSynth = []
+    if len(ders) > 0 && len(aJ.sets) == 0 { jsonSynthPlan(mut &aJ, nc0, &ders, mut &synth) }
     var colsJ: []lexdb_sql.ColDef = []
     if len(ders) > 0 { for c in cols { append(mut &colsJ, c.clone()) } }
     var kindsJ = collections.copyOf(&kinds)
@@ -5552,6 +5691,7 @@ fn aggBatches(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan
         Some(x) { x }
         None { return Ok(None) }
     }
+    if len(synth) > 0 { ag.ags[0].synth = synth }
     if top.groupCap > 0 && !ag.set && len(ag.ags) == 1 && len(ag.ags[0].keys) > 0 && !ag.ags[0].track {
         var capOk = true
         for sp in ag.ags[0].specs {
@@ -5739,9 +5879,16 @@ fn aggBatches(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan
         jsonIxRuns += 1
         // (a group's first row read when it is made: the entry that made it, track's born)
         ag.ags[0].track = true
-        let nf = len(ag.ags[0].fcols)
+        var nf = len(ag.ags[0].fcols)
         var needF: []bool = array(nc0, false)
-        for c in ag.ags[0].fcols { if c < nc0 { needF[c] = true } }
+        var anyF = false
+        for c in ag.ags[0].fcols {
+            if c < nc0 {
+                needF[c] = true
+                anyF = true
+            }
+        }
+        if !anyF { nf = 0 }
         let rr = lexdb_access.rowRead(&rel, &needF)
         let ixScans = if ixWhole { [lexdb_access.allScan()] } else { copyScans(&src.scans) }
         for sj in 0..len(ixScans) {
@@ -5887,7 +6034,7 @@ fn aggBatches(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan
     cnt[0].joined += nJoined
     cnt[0].batches += nBatches
     cnt[len(cnt) - 1].joined += streamed + (if parEmitted { 0 } else { ag.ngroups() })
-    if !parEmitted { try ag.finishTop(len(cols), top, give) }
+    if !parEmitted && !(tk.on && !streamOn && streamed == 0 && (try ag.finishKey(len(cols), top, tk, cx, give))) { try ag.finishTop(len(cols), top, give) }
     let finalAdd = ag.added()
     return Ok(Some(if peakAdded > finalAdd { peakAdded } else { finalAdd }))
 }
@@ -5914,11 +6061,44 @@ type TopAgg = value record {
     havInt: int
     havNum: Decimal
     canStream: bool         // caller supports resetting output if aggBatches retries
+    keyExpr: bool           // ORDER BY ... LIMIT whose first key is an expression of the aggregates alone (TopKey)
+    nullsFirst: bool        // ... its NULLs first
+}
+
+// An ORDER BY ... LIMIT whose first key is an expression of the groups'
+// aggregates alone (TopAgg.keyExpr; design/lexdb-json.md 5f): the key, the
+// calls' specs, from the plan (topKeyOf). finishKey evaluates the key of
+// each group from its accumulators and makes the rows of the first topN
+// groups only (their ties too when more keys follow).
+type TopKey = record {
+    on: bool
+    x: BX
+    specs: []lexdb_agg.AggSpec
+}
+
+fn noTopKey(): TopKey { return TopKey{on: false, x: BX.Const(Val.Null), specs: []} }
+
+// pg's TopKey for a (top.keyExpr).
+fn topKeyOf(pg: &Prog, a: &lexdb_plan.PAgg, top: &TopAgg): TopKey {
+    if !top.keyExpr { return noTopKey() }
+    let tp = underMatch(&pg.plan)
+    var go = GOut{rows: [], held: 0, sorting: false, desc: [], nf: [], don: 0, ties: 0, pct: false, top: -1, limit: -1, offset: 0}
+    var srt = lexdb_plan.PSort{shown: -1, out: [], desc: [], nf: [], coll: [], don: 0, ties: 0, pct: false, top: -1}
+    groupsCutOf(tp, -1, mut &go, mut &srt)
+    if len(srt.out) == 0 { return noTopKey() }
+    match projUnder(tp) {
+        lexdb_plan.PPlan.Project(_, xs) {
+            let sc0 = srt.out[0]
+            if sc0 < 0 || sc0 >= len(xs) { return noTopKey() }
+            return TopKey{on: true, x: xs[sc0].clone(), specs: callSpecs(a)}
+        }
+        else { return noTopKey() }
+    }
 }
 
 fn noTopAgg(): TopAgg {
     return TopAgg{on: false, aggIdx: -1, desc: false, oneOrd: false, topN: -1, groupCap: -1,
-                  havOn: false, havAgg: -1, havOp: 0, havIsNum: false, havInt: 0, havNum: 0m, canStream: false}
+                  havOn: false, havAgg: -1, havOp: 0, havIsNum: false, havInt: 0, havNum: 0m, canStream: false, keyExpr: false, nullsFirst: false}
 }
 
 type HavBound = value record { ok: bool; bound: i128; isSum: bool }
@@ -5979,6 +6159,7 @@ type AggSt = record {
     gcs: []GCall            // per call: what a BA_GEN call accumulates by (the others': nothing)
     kinds: []int            // per column of the batches eaten
     fcols: []int            // a group's first row's columns kept (excluding elided key columns)
+    synth: []JSynth         // documents a group's first row makes from its JSON key columns (jsonSynthPlan)
     fv: []Val
     ngroups: int
     an: [][]int
@@ -6528,7 +6709,7 @@ fn aggState(a: &lexdb_plan.PAgg, ks: &[]int, cols: &[]lexdb_sql.ColDef, kinds: &
                    twoText: false, twoTextC0: -1, twoTextC1: -1,
                    elideComp: false, compCols: [], compTypes: [], padMask: padMask, shareOf: array(ns, -1),
                    added: 0, room: room, maxHeld: maxHeld,
-                   track: false, base: 0, born: [], groupCap: -1}
+                   track: false, base: 0, born: [], groupCap: -1, synth: []}
     for i in 0..ns {
         append(mut &ag.an, [])
         append(mut &ag.asum, [])
@@ -7649,6 +7830,7 @@ fn (ag: mut &AggSt) groupAt(g: int, first: mut &[]Val, accs: mut &[]Acc): Result
     } else if ag.elideComp {
         decodeCompKey(&ag.keyHt.keyAt(g), &ag.compCols, &ag.compTypes, first)
     }
+    for sy in ag.synth { first[sy.doc] = Val.Text(jsonSynthDoc(&sy, first)) }
     for si in 0..ns {
         let kd = ag.specs[si].kind
         if kd == BA_GEN {
@@ -7860,6 +8042,154 @@ fn (ag: mut &AggSt) flushSorted(rowLen: int, top: &TopAgg, hb: &HavBound,
     return Ok(last)
 }
 
+// Group g's accumulators as groupAt gives them, without taking anything from
+// the group (its kernels' integers, units, counts and kept values); false:
+// a call whose state groupAt moves (BA_GEN, a generic argument's: vcol -2).
+fn (ag: &AggSt) accsPeek(g: int, accs: mut &[]Acc): Result[bool, DbErr] {
+    for si in 0..len(ag.specs) {
+        let kd = ag.specs[si].kind
+        if kd == BA_GEN || ag.specs[si].vcol == -2 { return Ok(false) }
+        let acc = mut &accs[si]
+        acc.sum = Val.Null
+        acc.sumsq = Val.Null
+        acc.val = Val.Null
+        if kd == BA_CNTD {
+            acc.n = ag.asets[si][g].size()
+            continue
+        }
+        if kd == BA_CNTD_TEXT {
+            acc.n = ag.atsets[si][g].size()
+            continue
+        }
+        let src = if ag.shareOf[si] >= 0 { ag.shareOf[si] } else { si }
+        acc.n = ag.an[src][g]
+        if acc.n == 0 { continue }
+        if kd == BA_VAR {
+            acc.sum = Val.Float(ag.afs[si][g])
+            acc.sumsq = Val.Float(ag.afq[si][g])
+        } else if kd == BA_AND || kd == BA_OR {
+            acc.val = Val.Bool(ag.amm[si][g] != 0)
+        } else if ag.specs[si].vcol >= 0 {
+            if kd == BA_SUM || kd == BA_AVG { acc.sum = ag.aval[si][g].clone() }
+            if kd == BA_MIN || kd == BA_MAX { acc.val = ag.aval[si][g].clone() }
+        } else if ag.specs[si].dsc >= 0 {
+            let ds = ag.specs[si].dsc
+            if kd == BA_SUM || kd == BA_AVG {
+                match lexdb_vec.sumVal(ag.adec[src][g], ds) {
+                    Some(v) { acc.sum = v }
+                    None { return Err(lexdb_ops.decErr()) }
+                }
+            }
+            if kd == BA_MIN || kd == BA_MAX { acc.val = lexdb_rows.decVal(ag.amm[si][g], ds) }
+        } else {
+            if kd == BA_SUM || kd == BA_AVG {
+                let u = ag.adec[src][g]
+                if u >= i128(-9223372036854775807 - 1) && u <= i128(9223372036854775807) {
+                    acc.sum = Val.Int(int(u))
+                } else {
+                    match lexdb_vec.sumVal(u, 0) {
+                        Some(v) { acc.sum = v }
+                        None { return Err(lexdb_ops.decErr()) }
+                    }
+                }
+            }
+            if kd == BA_MIN || kd == BA_MAX { acc.val = if ag.specs[si].tz { Val.Tstz(ag.amm[si][g]) } else { Val.Int(ag.amm[si][g]) } }
+        }
+    }
+    return Ok(true)
+}
+
+// How ORDER BY's first key places a and b (top's direction and NULLs):
+// negative a first.
+fn topKeyCmp(top: &TopAgg, a: &Val, b: &Val): int {
+    let na = lexdb_ops.isNull(a)
+    let nb = lexdb_ops.isNull(b)
+    if na && nb { return 0 }
+    if na { return if top.nullsFirst { -1 } else { 1 } }
+    if nb { return if top.nullsFirst { 1 } else { -1 } }
+    let c = lexdb_sort.sortCmp(a, b)
+    return if top.desc { -c } else { c }
+}
+
+// cand (groups) by their keys, then their order; cut to the first topN, and
+// their ties when more keys follow (top.oneOrd false).
+fn topKeyCut(top: &TopAgg, cand: mut &[]int, ckeys: mut &[]Val) {
+    var order: []int = []
+    for i in 0..len(cand) { append(mut &order, i) }
+    collections.sortBy(mut &order, fn(x: &int, y: &int): int {
+        let c = topKeyCmp(top, &ckeys[x], &ckeys[y])
+        if c != 0 { return c }
+        return cand[x] - cand[y]
+    })
+    var keep = min(top.topN, len(order))
+    if !top.oneOrd {
+        while keep < len(order) && keep > 0 && topKeyCmp(top, &ckeys[order[keep]], &ckeys[order[keep - 1]]) == 0 { keep += 1 }
+    }
+    var nc: []int = withCapacity(keep)
+    var nk: []Val = withCapacity(keep)
+    for i in 0..keep {
+        append(mut &nc, cand[order[i]])
+        append(mut &nk, replace(mut &ckeys[order[i]], Val.Null))
+    }
+    cand = nc
+    ckeys = nk
+}
+
+// The groups of an ORDER BY ... LIMIT whose first key is an expression of
+// the aggregates alone (tk): each group's key from its accumulators (no
+// first row made), then the rows of the first topN groups (and their ties
+// when more keys follow) given, in the groups' order. false: not done (a
+// call whose state the peek cannot read, grouping sets, few groups).
+fn (ag: mut &AggSets) finishKey(nq: int, top: &TopAgg, tk: &TopKey, cx: &Ctx, give: &fn(mut &[]Val, int, mut &[]Acc): Result[Unit, DbErr]): Result[bool, DbErr] {
+    if ag.set || len(ag.ags) != 1 || top.topN <= 0 || ag.ags[0].ngroups <= 2048 { return Ok(false) }
+    let ng = ag.ags[0].ngroups
+    let ns = len(ag.ags[0].specs)
+    if len(tk.specs) != ns { return Ok(false) }
+    let noRow: []Val = []
+    var accs = lexdb_agg.newAccs(ns)
+    var cand: []int = []
+    var ckeys: []Val = []
+    var hasBar = false
+    var bar = Val.Null
+    let capN = max(top.topN * 2, 64)
+    for g in 0..ng {
+        if !(try ag.ags[0].accsPeek(g, mut &accs)) { return Ok(false) }
+        var vals: []Val = withCapacity(ns)
+        for k in 0..ns { append(mut &vals, try lexdb_agg.finish(&tk.specs[k], &accs[k])) }
+        let kv = try bxEval(&tk.x, &noRow, &vals, cx)
+        if hasBar {
+            let c = topKeyCmp(top, &kv, &bar)
+            if c > 0 || (top.oneOrd && c == 0) { continue }
+        }
+        append(mut &cand, g)
+        append(mut &ckeys, kv)
+        if len(cand) >= capN {
+            topKeyCut(top, mut &cand, mut &ckeys)
+            if len(cand) > 0 {
+                bar = ckeys[len(ckeys) - 1].clone()
+                hasBar = len(cand) >= top.topN
+            }
+        }
+    }
+    topKeyCut(top, mut &cand, mut &ckeys)
+    collections.sort(mut &cand)
+    topKeyRuns += 1
+    var rowLen = 0
+    for c in ag.ags[0].fcols { if c + 1 > rowLen { rowLen = c + 1 } }
+    let x = &ag.ags[0]
+    if x.elideText && x.textCol + 1 > rowLen { rowLen = x.textCol + 1 }
+    if x.keyCol0 >= 0 && x.keyCol0 + 1 > rowLen { rowLen = x.keyCol0 + 1 }
+    if x.keyCol1 >= 0 && x.keyCol1 + 1 > rowLen { rowLen = x.keyCol1 + 1 }
+    if x.elideComp { for c in x.compCols { if c + 1 > rowLen { rowLen = c + 1 } } }
+    for g in cand {
+        var first: []Val = array(rowLen, Val.Null)
+        var gaccs = lexdb_agg.newAccs(ns)
+        try ag.ags[0].groupAt(g, mut &first, mut &gaccs)
+        try give(mut &first, -1, mut &gaccs)
+    }
+    return Ok(true)
+}
+
 fn (ag: mut &AggSets) finishTop(nq: int, top: &TopAgg, give: &fn(mut &[]Val, int, mut &[]Acc): Result[Unit, DbErr]): Result[Unit, DbErr] {
     let ns = len(ag.ags[0].specs)
     var rowLen = 0
@@ -7882,6 +8212,16 @@ fn (ag: mut &AggSets) finishTop(nq: int, top: &TopAgg, give: &fn(mut &[]Val, int
             let srcIdx = if ag.ags[0].shareOf[top.aggIdx] >= 0 { ag.ags[0].shareOf[top.aggIdx] } else { top.aggIdx }
             keepGids = lexdb_ht.selectTopDecGroups(&ag.ags[0].adec[srcIdx], &ag.ags[0].an[srcIdx], ag.ags[0].ngroups, top.topN, top.desc, top.oneOrd)
             didTop = true
+        } else if (kd == BA_MIN || kd == BA_MAX) && ag.ags[0].specs[top.aggIdx].vcol == -1 && ag.ags[0].gens[top.aggIdx].isNone() {
+            // an integer kernel's min or max (units, a timestamptz's microseconds: in the values' order), when no
+            // group's is NULL (a NULL's place, first or last, is not the integers')
+            var anyNull = false
+            for g in 0..ag.ags[0].ngroups { if ag.ags[0].an[top.aggIdx][g] == 0 { anyNull = true; break } }
+            if !anyNull {
+                keepGids = lexdb_ht.selectTopIntGroups(&ag.ags[0].amm[top.aggIdx], ag.ags[0].ngroups, top.topN, top.desc, top.oneOrd)
+                didTop = true
+                topMmRuns += 1
+            }
         }
         if didTop {
             var first: []Val = array(rowLen, Val.Null)
@@ -16427,7 +16767,7 @@ fn topAggOf(pg: &Prog, specs: &[]lexdb_agg.AggSpec, hs: &[]BX, canTop: bool): To
                 }
                 if !safeProj { return noTopAgg() }
                 return TopAgg{on: false, aggIdx: -1, desc: false, oneOrd: false, topN: -1, groupCap: topN,
-                              havOn: false, havAgg: -1, havOp: 0, havIsNum: false, havInt: 0, havNum: 0m, canStream: false}
+                              havOn: false, havAgg: -1, havOp: 0, havIsNum: false, havInt: 0, havNum: 0m, canStream: false, keyExpr: false, nullsFirst: false}
             }
             if len(srt.desc) == 0 || len(srt.out) == 0 || len(srt.coll) == 0 || srt.coll[0] != lexdb_sql.COLL_EXACT {
                 return noTopAgg()
@@ -16437,12 +16777,27 @@ fn topAggOf(pg: &Prog, specs: &[]lexdb_agg.AggSpec, hs: &[]BX, canTop: bool): To
                 match &xs[sc0] {
                     lexdb_bind.BX.Agg(ai) {
                         if ai >= 0 && ai < len(specs) && !specs[ai].distinct &&
-                           (specs[ai].star || specs[ai].op == lexdb_agg.OP_COUNT || specs[ai].op == lexdb_agg.OP_SUM) {
+                           (specs[ai].star || specs[ai].op == lexdb_agg.OP_COUNT || specs[ai].op == lexdb_agg.OP_SUM ||
+                            specs[ai].op == lexdb_agg.OP_MIN || specs[ai].op == lexdb_agg.OP_MAX) {
                             return TopAgg{on: true, aggIdx: ai, desc: srt.desc[0], oneOrd: len(srt.desc) == 1, topN: topN, groupCap: -1,
-                                          havOn: false, havAgg: -1, havOp: 0, havIsNum: false, havInt: 0, havNum: 0m, canStream: false}
+                                          havOn: false, havAgg: -1, havOp: 0, havIsNum: false, havInt: 0, havNum: 0m, canStream: false, keyExpr: false, nullsFirst: false}
                         }
                     }
-                    else {}
+                    lexdb_bind.BX.Col(_) {}
+                    else {
+                        // an expression of the aggregates alone (design/lexdb-json.md 5f): finishKey
+                        var read: []int = []
+                        lexdb_bind.colsRead(&xs[sc0], mut &read)
+                        if len(read) == 0 && !lexdb_bind.isEvalMark(&xs[sc0]) && !lexdb_bind.hasSub(&xs[sc0]) && len(srt.nf) > 0 {
+                            var tk = noTopAgg()
+                            tk.keyExpr = true
+                            tk.desc = srt.desc[0]
+                            tk.oneOrd = len(srt.desc) == 1
+                            tk.topN = topN
+                            tk.nullsFirst = srt.nf[0]
+                            return tk
+                        }
+                    }
                 }
             }
         }
@@ -16696,6 +17051,8 @@ fn groupsBody(txn: mut &lexdb_store.Txn, pg: &Prog, cols: &[]lexdb_sql.ColDef, c
     // Top-N early filter when ORDER BY leads with a pure aggregate (e.g. COUNT(*) DESC LIMIT 10):
     // reject groups strictly worse than the topN-th threshold before evaluating SELECT outputs.
     var aggKey = -1
+    // (or an expression of the group's values and keys: evaluated alone first, design/lexdb-json.md 5f)
+    var exprKey = -1
     let topN = if go.limit >= 0 { go.limit + max(go.offset, 0) } else { -1 }
     if go.sorting && !windowed && !sets && !dist && go.don == 0 && go.ties == 0 && !go.pct &&
        len(hs) == 0 && topN > 0 && topN <= 4096 && len(firsts) > 8192 && len(go.desc) > 0 && len(srt.out) > 0 &&
@@ -16704,7 +17061,8 @@ fn groupsBody(txn: mut &lexdb_store.Txn, pg: &Prog, cols: &[]lexdb_sql.ColDef, c
         if sc0 >= 0 && sc0 < len(xs) {
             match &xs[sc0] {
                 lexdb_bind.BX.Agg(ai) { if ai >= 0 && ai < ns { aggKey = ai } }
-                else {}
+                lexdb_bind.BX.Col(_) {}
+                else { if !lexdb_bind.isEvalMark(&xs[sc0]) && !lexdb_bind.hasSub(&xs[sc0]) { exprKey = sc0 } }
             }
         }
     }
@@ -16742,6 +17100,20 @@ fn groupsBody(txn: mut &lexdb_store.Txn, pg: &Prog, cols: &[]lexdb_sql.ColDef, c
         }
         var vals: []Val = withCapacity(ns)
         for k in 0..ns { append(mut &vals, try lexdb_agg.finish(&specs[k], &accss[gi][k])) }
+        if exprKey >= 0 && hasBar {
+            let kv = try bxEval(&xs[exprKey], if len(firsts[gi]) == 0 { &nullRow } else { &firsts[gi] }, &vals, cx)
+            let na = lexdb_ops.isNull(&kv)
+            let nb = lexdb_ops.isNull(&barVal)
+            var c = 0
+            if na && nb { c = 0 }
+            else if na { c = if go.nf[0] { -1 } else { 1 } }
+            else if nb { c = if go.nf[0] { 1 } else { -1 } }
+            else {
+                c = lexdb_sort.sortCmp(&kv, &barVal)
+                if go.desc[0] { c = -c }
+            }
+            if c > 0 || (oneOrd && c == 0) { continue }
+        }
         if len(hs) > 0 {
             let h = &hs[if sets { si } else { 0 }]
             let v = if lexdb_bind.isEvalMark(h) { try ev(txn, GV_HAVING, si, 0, &firsts[gi], &vals, &noVals) }
@@ -16754,7 +17126,7 @@ fn groupsBody(txn: mut &lexdb_store.Txn, pg: &Prog, cols: &[]lexdb_sql.ColDef, c
         }
         try groupOut(txn, ev, xs, if sets { si * stride } else { 0 }, nOut, si, if len(firsts[gi]) == 0 { &nullRow } else { &firsts[gi] }, &firsts[gi], &vals, cx,
                      dist, dk, srt, mut &seen, go)
-        if aggKey >= 0 && len(go.rows) >= capN {
+        if (aggKey >= 0 || exprKey >= 0) && len(go.rows) >= capN {
             let desc = &go.desc
             let nf = &go.nf
             collections.sortBy(mut &go.rows, fn(a: &GRow, b: &GRow): int { return ordCmpOf(desc, nf, &a.ord, &b.ord) })
