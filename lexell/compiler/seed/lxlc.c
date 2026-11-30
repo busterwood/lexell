@@ -7958,7 +7958,7 @@ union A222 { struct A223 V_Ok; struct A224 V_Err; char _e; };
 struct S78_std_Result { int64_t tag; union A222 u; };
 struct S80_rcstat_St { int64_t f_strTy; int64_t f_dupF; int64_t f_dropF; int64_t f_dupK; int64_t f_dropK; lxl_arr f_taken; lxl_arr f_ps; };
 struct S81_lvec_LVec { struct S8_ir_Ir*f_u; int64_t f_n; int64_t f_iv; struct S77_collections_HashMap*f_idx; struct S77_collections_HashMap*f_tmp; lxl_arr f_bases; lxl_arr f_stored; lxl_arr f_inv; lxl_arr f_flts; };
-struct S82_fvec_FVec { struct S8_ir_Ir*f_u; int64_t f_n; lxl_arr f_written; lxl_arr f_taken; lxl_arr f_copyOf; lxl_arr f_dataSlice; };
+struct S82_fvec_FVec { struct S8_ir_Ir*f_u; int64_t f_n; lxl_arr f_written; lxl_arr f_taken; lxl_arr f_copyOf; lxl_arr f_dataSlice; lxl_arr f_touched; };
 struct S83_fvec_BodyInfo { bool f_ok; int64_t f_hd; int64_t f_elemTy; int64_t f_ptrTy; int64_t f_elemSz; struct S65_collections_HashMap*f_idxRole; struct S65_collections_HashMap*f_ptrRole; struct S77_collections_HashMap*f_innerDecl; struct S65_collections_HashMap*f_defStmt; struct S65_collections_HashMap*f_fCopyOf; int64_t f_sqrtStmt; int64_t f_sqrtLocal; int64_t f_sqrtArgLocal; lxl_arr f_fieldWriteStmt; struct S77_collections_HashMap*f_preReadOffs; struct S77_collections_HashMap*f_preReadIOffs; struct S77_collections_HashMap*f_postReadOffs; struct S77_collections_HashMap*f_postReadIOffs; struct S77_collections_HashMap*f_postWriteOffs; struct S77_collections_HashMap*f_postWriteIOffs; struct S77_collections_HashMap*f_outerWritten; };
 struct S84_fvec_PostLoopInfo { bool f_ok; lxl_arr f_stmts; lxl_arr f_stmtKind; struct S77_collections_HashMap*f_writeOffs; struct S77_collections_HashMap*f_readOffs; struct S77_collections_HashMap*f_outerF64; };
 struct S85_cse_Avail { int64_t f_x; int64_t f_h; int64_t f_t; int64_t f_blk; int64_t f_at; int64_t f_sid; bool f_dead; int64_t f_mask; bool f_held; bool f_addr; };
@@ -79305,72 +79305,72 @@ static struct S8_ir_Ir*f172_fvec_optimize(struct S8_ir_Ir*p_p) {
   lxl_arr a6 = rt_arr_new(0LL, 1ULL);
   lxl_arr a7 = rt_arr_new(0LL, 8ULL);
   lxl_arr a8 = rt_arr_new(0LL, 8ULL);
-  struct S82_fvec_FVec*o9 = (struct S82_fvec_FVec*)rt_alloc(112ULL);
-  o9->f_u = p_p;
-  o9->f_n = 0LL;
-  o9->f_written = a5;
-  o9->f_taken = a6;
-  o9->f_copyOf = a7;
-  o9->f_dataSlice = a8;
-  struct S82_fvec_FVec*t10 = o9;
-  struct S82_fvec_FVec*v_fv_11 = t10;
-  int64_t t12 = v_fv_11->f_u->f_nRtFuncs;
-  int64_t end13 = v_fv_11->f_u->f_funcs.len;
-  for (int64_t v_f_14 = t12; v_f_14 < end13; v_f_14++) {
-    int64_t ix15 = v_f_14;
-    bool c16 = (bool)((*((struct S31_ir_Func**)v_fv_11->f_u->f_funcs.data + rt_idx(ix15, v_fv_11->f_u->f_funcs.len, "fvec.lxl:50")))->f_body < 0LL);
-    if (c16) {
+  lxl_arr a9 = rt_arr_new(0LL, 8ULL);
+  struct S82_fvec_FVec*o10 = (struct S82_fvec_FVec*)rt_alloc(136ULL);
+  o10->f_u = p_p;
+  o10->f_n = 0LL;
+  o10->f_written = a5;
+  o10->f_taken = a6;
+  o10->f_copyOf = a7;
+  o10->f_dataSlice = a8;
+  o10->f_touched = a9;
+  struct S82_fvec_FVec*t11 = o10;
+  struct S82_fvec_FVec*v_fv_12 = t11;
+  int64_t t13 = v_fv_12->f_u->f_nRtFuncs;
+  int64_t end14 = v_fv_12->f_u->f_funcs.len;
+  for (int64_t v_f_15 = t13; v_f_15 < end14; v_f_15++) {
+    int64_t ix16 = v_f_15;
+    bool c17 = (bool)((*((struct S31_ir_Func**)v_fv_12->f_u->f_funcs.data + rt_idx(ix16, v_fv_12->f_u->f_funcs.len, "fvec.lxl:52")))->f_body < 0LL);
+    if (c17) {
       continue;
     }
-    f894_fvec_FVec_runFunc(&v_fv_11, v_f_14);
+    f894_fvec_FVec_runFunc(&v_fv_12, v_f_15);
   }
-  bool c17 = rt_str_eq(v_mode_2, sl9769);
-  if (c17) {
-    lxl_str t18 = sl9780;
-    int64_t t19 = v_fv_11->f_n;
-    lxl_str t20 = rt_str_concat3(t18, (lxl_str){.p = (char*)t19, .len = 2U, .cap = 1U}, sl9347);
-    int64_t t21 = rt_write_fd(2LL, t20);
-    rt_str_drop(t20);
-    rt_str_drop(t18);
+  bool c18 = rt_str_eq(v_mode_2, sl9769);
+  if (c18) {
+    lxl_str t19 = sl9780;
+    int64_t t20 = v_fv_12->f_n;
+    lxl_str t21 = rt_str_concat3(t19, (lxl_str){.p = (char*)t20, .len = 2U, .cap = 1U}, sl9347);
+    int64_t t22 = rt_write_fd(2LL, t21);
+    rt_str_drop(t21);
+    rt_str_drop(t19);
   }
-  struct S8_ir_Ir*mv22 = v_fv_11->f_u;
-  gl10_drop(v_fv_11->f_dataSlice);
-  gl10_drop(v_fv_11->f_copyOf);
-  gl13_drop(v_fv_11->f_taken);
-  gl13_drop(v_fv_11->f_written);
-  rt_free((void*)v_fv_11);
-  struct S8_ir_Ir*r23 = mv22;
+  struct S8_ir_Ir*mv23 = v_fv_12->f_u;
+  gl10_drop(v_fv_12->f_touched);
+  gl10_drop(v_fv_12->f_dataSlice);
+  gl10_drop(v_fv_12->f_copyOf);
+  gl13_drop(v_fv_12->f_taken);
+  gl13_drop(v_fv_12->f_written);
+  rt_free((void*)v_fv_12);
+  struct S8_ir_Ir*r24 = mv23;
   rt_str_drop(v_mode_2);
-  return r23;
+  return r24;
 }
 static void f894_fvec_FVec_runFunc(struct S82_fvec_FVec**p_fv, int64_t p_f) {
-  int64_t v_nl_1 = (*p_fv)->f_u->f_locals.len;
-  lxl_arr a2 = rt_arr_new(0LL, 1ULL);
-  {
-    lxl_arr nw3 = a2;
-    gl13_drop((*p_fv)->f_written);
-    (*p_fv)->f_written = nw3;
-  }
-  lxl_arr a4 = rt_arr_new(0LL, 1ULL);
-  {
-    lxl_arr nw5 = a4;
-    gl13_drop((*p_fv)->f_taken);
-    (*p_fv)->f_taken = nw5;
-  }
-  lxl_arr a6 = rt_arr_new(0LL, 8ULL);
-  {
-    lxl_arr nw7 = a6;
-    gl10_drop((*p_fv)->f_copyOf);
-    (*p_fv)->f_copyOf = nw7;
+  lxl_slice ap1 = rt_as_slice(&(*p_fv)->f_touched);
+  for (int64_t i2 = 0LL; i2 < ap1.len; i2++) {
+    int64_t v_l_3 = *((int64_t*)ap1.data + i2);
+    int64_t ix4 = v_l_3;
+    *((bool*)(*p_fv)->f_written.data + rt_idx(ix4, (*p_fv)->f_written.len, "fvec.lxl:145")) = (bool)0LL;
+    int64_t ix5 = v_l_3;
+    *((bool*)(*p_fv)->f_taken.data + rt_idx(ix5, (*p_fv)->f_taken.len, "fvec.lxl:146")) = (bool)0LL;
+    int64_t ix6 = v_l_3;
+    *((int64_t*)(*p_fv)->f_copyOf.data + rt_idx(ix6, (*p_fv)->f_copyOf.len, "fvec.lxl:147")) = -1LL;
+    int64_t ix7 = v_l_3;
+    *((int64_t*)(*p_fv)->f_dataSlice.data + rt_idx(ix7, (*p_fv)->f_dataSlice.len, "fvec.lxl:148")) = -1LL;
   }
   lxl_arr a8 = rt_arr_new(0LL, 8ULL);
   {
     lxl_arr nw9 = a8;
-    gl10_drop((*p_fv)->f_dataSlice);
-    (*p_fv)->f_dataSlice = nw9;
+    gl10_drop((*p_fv)->f_touched);
+    (*p_fv)->f_touched = nw9;
   }
-  int64_t end10 = v_nl_1;
-  for (int64_t v_i_11 = 0LL; v_i_11 < end10; v_i_11++) {
+  int64_t v_nl_10 = (*p_fv)->f_u->f_locals.len;
+  while (1) {
+    bool c11 = (bool)((*p_fv)->f_written.len < v_nl_10);
+    if (!c11) {
+      break;
+    }
     bool ap12 = (bool)0LL;
     *(bool*)rt_arr_push(&(*p_fv)->f_written, 1ULL) = ap12;
     bool ap13 = (bool)0LL;
@@ -79381,11 +79381,11 @@ static void f894_fvec_FVec_runFunc(struct S82_fvec_FVec**p_fv, int64_t p_f) {
     *(int64_t*)rt_arr_push(&(*p_fv)->f_dataSlice, 8ULL) = ap15;
   }
   int64_t ix16 = p_f;
-  f895_fvec_FVec_scanMod(p_fv, (*((struct S31_ir_Func**)(*p_fv)->f_u->f_funcs.data + rt_idx(ix16, (*p_fv)->f_u->f_funcs.len, "fvec.lxl:152")))->f_body);
+  f895_fvec_FVec_scanMod(p_fv, (*((struct S31_ir_Func**)(*p_fv)->f_u->f_funcs.data + rt_idx(ix16, (*p_fv)->f_u->f_funcs.len, "fvec.lxl:158")))->f_body);
   int64_t ix17 = p_f;
-  f896_fvec_FVec_scanCopies(p_fv, (*((struct S31_ir_Func**)(*p_fv)->f_u->f_funcs.data + rt_idx(ix17, (*p_fv)->f_u->f_funcs.len, "fvec.lxl:153")))->f_body);
+  f896_fvec_FVec_scanCopies(p_fv, (*((struct S31_ir_Func**)(*p_fv)->f_u->f_funcs.data + rt_idx(ix17, (*p_fv)->f_u->f_funcs.len, "fvec.lxl:159")))->f_body);
   int64_t ix18 = p_f;
-  f897_fvec_FVec_walkStmt(p_fv, (*((struct S31_ir_Func**)(*p_fv)->f_u->f_funcs.data + rt_idx(ix18, (*p_fv)->f_u->f_funcs.len, "fvec.lxl:154")))->f_body);
+  f897_fvec_FVec_walkStmt(p_fv, (*((struct S31_ir_Func**)(*p_fv)->f_u->f_funcs.data + rt_idx(ix18, (*p_fv)->f_u->f_funcs.len, "fvec.lxl:160")))->f_body);
 }
 static void f897_fvec_FVec_walkStmt(struct S82_fvec_FVec**p_fv, int64_t p_s) {
   bool c1 = (bool)(p_s < 0LL);
@@ -79393,7 +79393,7 @@ static void f897_fvec_FVec_walkStmt(struct S82_fvec_FVec**p_fv, int64_t p_s) {
     return;
   }
   int64_t ix2 = p_s;
-  struct S32_ir_Node v_n_3 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix2, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:242"));
+  struct S32_ir_Node v_n_3 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix2, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:261"));
   int64_t v_k_4 = v_n_3.f_k;
   bool c5 = (bool)(v_k_4 == 48LL);
   if (c5) {
@@ -79415,11 +79415,11 @@ static void f897_fvec_FVec_walkStmt(struct S82_fvec_FVec**p_fv, int64_t p_s) {
         int64_t v_nextIdx_16 = -1LL;
         lxl_arr a17 = rt_arr_new(0LL, 8ULL);
         lxl_arr v_skipped_18 = a17;
-        int64_t v_k2_19 = rt_add_int(v_j_9, 1LL, "fvec.lxl:255");
+        int64_t v_k2_19 = rt_add_int(v_j_9, 1LL, "fvec.lxl:274");
         while (1) {
           bool b20 = (bool)(v_k2_19 < v_cnt_8);
           if (b20) {
-            b20 = (bool)(v_k2_19 <= rt_add_int(v_j_9, 5LL, "fvec.lxl:256"));
+            b20 = (bool)(v_k2_19 <= rt_add_int(v_j_9, 5LL, "fvec.lxl:275"));
           }
           bool c21 = b20;
           if (!c21) {
@@ -79438,13 +79438,13 @@ static void f897_fvec_FVec_walkStmt(struct S82_fvec_FVec**p_fv, int64_t p_s) {
             bool b27 = (bool)(v_sk2_25 == 40LL);
             if (b27) {
               int64_t ix28 = v_st2_23;
-              b27 = (bool)(((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix28, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:263"))->f_c < 0LL);
+              b27 = (bool)(((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix28, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:282"))->f_c < 0LL);
             }
             bool c29 = b27;
             if (c29) {
               int64_t ap30 = v_st2_23;
               *(int64_t*)rt_arr_push(&v_skipped_18, 8ULL) = ap30;
-              v_k2_19 = rt_add_int(v_k2_19, 1LL, "fvec.lxl:265");
+              v_k2_19 = rt_add_int(v_k2_19, 1LL, "fvec.lxl:284");
             } else {
               break;
             }
@@ -79456,9 +79456,9 @@ static void f897_fvec_FVec_walkStmt(struct S82_fvec_FVec**p_fv, int64_t p_s) {
         bool c34 = (bool)(v_rep_33 >= 0LL);
         if (c34) {
           int64_t t35 = v_rep_33;
-          int64_t ix36 = rt_add_int(rt_add_int(v_lst_6, 1LL, "fvec.lxl:273"), v_j_9, "fvec.lxl:273");
-          *((int64_t*)(*p_fv)->f_u->f_items.data + rt_idx(ix36, (*p_fv)->f_u->f_items.len, "fvec.lxl:273")) = t35;
-          (*p_fv)->f_n = rt_add_int((*p_fv)->f_n, 1LL, "fvec.lxl:274");
+          int64_t ix36 = rt_add_int(rt_add_int(v_lst_6, 1LL, "fvec.lxl:292"), v_j_9, "fvec.lxl:292");
+          *((int64_t*)(*p_fv)->f_u->f_items.data + rt_idx(ix36, (*p_fv)->f_u->f_items.len, "fvec.lxl:292")) = t35;
+          (*p_fv)->f_n = rt_add_int((*p_fv)->f_n, 1LL, "fvec.lxl:293");
           bool b37 = v_fused_31;
           if (b37) {
             b37 = (bool)(v_nextIdx_16 > v_j_9);
@@ -79468,25 +79468,25 @@ static void f897_fvec_FVec_walkStmt(struct S82_fvec_FVec**p_fv, int64_t p_s) {
             struct S32_ir_Node t39 = (struct S32_ir_Node){.f_k = 52LL, .f_ty = 0LL, .f_line = 0LL, .f_a = 0LL, .f_b = 0LL, .f_c = 0LL, .f_d = 0LL, .f_v = 0LL};
             int64_t t40 = f899_fvec_FVec_add(p_fv, t39);
             int64_t v_empty_41 = t40;
-            int64_t t42 = rt_add_int(v_j_9, 1LL, "fvec.lxl:277");
-            int64_t end43 = rt_add_int(v_nextIdx_16, 1LL, "fvec.lxl:277");
+            int64_t t42 = rt_add_int(v_j_9, 1LL, "fvec.lxl:296");
+            int64_t end43 = rt_add_int(v_nextIdx_16, 1LL, "fvec.lxl:296");
             for (int64_t v_z_44 = t42; v_z_44 < end43; v_z_44++) {
               int64_t t45 = v_empty_41;
-              int64_t ix46 = rt_add_int(rt_add_int(v_lst_6, 1LL, "fvec.lxl:278"), v_z_44, "fvec.lxl:278");
-              *((int64_t*)(*p_fv)->f_u->f_items.data + rt_idx(ix46, (*p_fv)->f_u->f_items.len, "fvec.lxl:278")) = t45;
+              int64_t ix46 = rt_add_int(rt_add_int(v_lst_6, 1LL, "fvec.lxl:297"), v_z_44, "fvec.lxl:297");
+              *((int64_t*)(*p_fv)->f_u->f_items.data + rt_idx(ix46, (*p_fv)->f_u->f_items.len, "fvec.lxl:297")) = t45;
             }
-            v_j_9 = rt_add_int(v_nextIdx_16, 1LL, "fvec.lxl:280");
+            v_j_9 = rt_add_int(v_nextIdx_16, 1LL, "fvec.lxl:299");
             gl10_drop(v_skipped_18);
             continue;
           }
-          v_j_9 = rt_add_int(v_j_9, 1LL, "fvec.lxl:283");
+          v_j_9 = rt_add_int(v_j_9, 1LL, "fvec.lxl:302");
           gl10_drop(v_skipped_18);
           continue;
         }
         gl10_drop(v_skipped_18);
       }
       f897_fvec_FVec_walkStmt(p_fv, v_child_12);
-      v_j_9 = rt_add_int(v_j_9, 1LL, "fvec.lxl:288");
+      v_j_9 = rt_add_int(v_j_9, 1LL, "fvec.lxl:307");
     }
   } else {
     bool c47 = (bool)(v_k_4 == 42LL);
@@ -79514,12 +79514,12 @@ static void f897_fvec_FVec_walkStmt(struct S82_fvec_FVec**p_fv, int64_t p_s) {
 static int64_t f899_fvec_FVec_add(struct S82_fvec_FVec**p_fv, struct S32_ir_Node p_n) {
   struct S32_ir_Node ap1 = p_n;
   *(struct S32_ir_Node*)rt_arr_push(&(*p_fv)->f_u->f_nodes, 64ULL) = ap1;
-  int64_t r2 = rt_sub_int((*p_fv)->f_u->f_nodes.len, 1LL, "fvec.lxl:63");
+  int64_t r2 = rt_sub_int((*p_fv)->f_u->f_nodes.len, 1LL, "fvec.lxl:65");
   return r2;
 }
 static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p_outerStmt, int64_t p_nextLoop, lxl_arr*p_skipped, bool*p_fusedOut) {
   int64_t ix1 = p_outerStmt;
-  struct S32_ir_Node v_outer_2 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix1, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:878"));
+  struct S32_ir_Node v_outer_2 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix1, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:897"));
   bool b3 = (bool)(v_outer_2.f_k != 44LL);
   if (!b3) {
     b3 = (bool)(v_outer_2.f_a < 0LL);
@@ -79542,7 +79542,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
     return r8;
   }
   int64_t ix9 = v_outer_2.f_a;
-  struct S32_ir_Node v_oInit_10 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix9, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:882"));
+  struct S32_ir_Node v_oInit_10 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix9, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:901"));
   bool b11 = (bool)(v_oInit_10.f_k != 40LL);
   if (!b11) {
     b11 = (bool)(v_oInit_10.f_b < 0LL);
@@ -79558,7 +79558,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
   }
   int64_t v_ivI_15 = v_oInit_10.f_a;
   int64_t ix16 = v_ivI_15;
-  int64_t t17 = f89_ir_Ir_tk((*p_fv)->f_u, ((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix16, (*p_fv)->f_u->f_locals.len, "fvec.lxl:885"))->f_ty);
+  int64_t t17 = f89_ir_Ir_tk((*p_fv)->f_u, ((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix16, (*p_fv)->f_u->f_locals.len, "fvec.lxl:904"))->f_ty);
   bool c18 = (bool)(t17 != 8LL);
   if (c18) {
     int64_t r19 = -1LL;
@@ -79568,7 +79568,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
   bool b21 = (bool)(t20 != 1LL);
   if (!b21) {
     int64_t ix22 = v_oInit_10.f_b;
-    b21 = (bool)(((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix22, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:886"))->f_v != 0LL);
+    b21 = (bool)(((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix22, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:905"))->f_v != 0LL);
   }
   bool c23 = b21;
   if (c23) {
@@ -79576,7 +79576,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
     return r24;
   }
   int64_t ix25 = v_outer_2.f_b;
-  struct S32_ir_Node v_oCond_26 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix25, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:889"));
+  struct S32_ir_Node v_oCond_26 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix25, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:908"));
   bool b27 = (bool)(v_oCond_26.f_k != 13LL);
   if (!b27) {
     b27 = (bool)(v_oCond_26.f_v != 12LL);
@@ -79590,7 +79590,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
   bool b31 = (bool)(t30 != 4LL);
   if (!b31) {
     int64_t ix32 = v_oCond_26.f_a;
-    b31 = (bool)(((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix32, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:891"))->f_a != v_ivI_15);
+    b31 = (bool)(((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix32, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:910"))->f_a != v_ivI_15);
   }
   bool c33 = b31;
   if (c33) {
@@ -79620,7 +79620,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
   bool b46 = (bool)(t45 == 4LL);
   if (b46) {
     int64_t ix47 = v_endO_35;
-    b46 = (bool)(((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix47, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:895"))->f_a == v_ivI_15);
+    b46 = (bool)(((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix47, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:914"))->f_a == v_ivI_15);
   }
   bool c48 = b46;
   if (c48) {
@@ -79640,7 +79640,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
     return r55;
   }
   int64_t ix56 = v_outer_2.f_d;
-  int64_t v_oLst_57 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix56, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:902"))->f_a;
+  int64_t v_oLst_57 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix56, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:921"))->f_a;
   int64_t t58 = f79_ir_Ir_listLen((*p_fv)->f_u, v_oLst_57);
   int64_t v_oCnt_59 = t58;
   bool c60 = (bool)(v_oCnt_59 < 1LL);
@@ -79655,7 +79655,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
     int64_t v_st_66 = t65;
     int64_t t67 = f84_ir_Ir_nk((*p_fv)->f_u, v_st_66);
     int64_t v_sk_68 = t67;
-    bool b69 = (bool)(v_j_64 == rt_sub_int(v_oCnt_59, 1LL, "fvec.lxl:909"));
+    bool b69 = (bool)(v_j_64 == rt_sub_int(v_oCnt_59, 1LL, "fvec.lxl:928"));
     if (b69) {
       b69 = (bool)(v_sk_68 == 44LL);
     }
@@ -79666,17 +79666,17 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
       bool b71 = (bool)(v_sk_68 == 40LL);
       if (b71) {
         int64_t ix72 = v_st_66;
-        b71 = (bool)(((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix72, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:911"))->f_c < 0LL);
+        b71 = (bool)(((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix72, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:930"))->f_c < 0LL);
       }
       bool b73 = b71;
       if (b73) {
         int64_t ix74 = v_st_66;
-        b73 = (bool)(((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix74, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:911"))->f_b >= 0LL);
+        b73 = (bool)(((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix74, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:930"))->f_b >= 0LL);
       }
       bool b75 = b73;
       if (b75) {
         int64_t ix76 = v_st_66;
-        int64_t t77 = f84_ir_Ir_nk((*p_fv)->f_u, ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix76, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:911"))->f_b);
+        int64_t t77 = f84_ir_Ir_nk((*p_fv)->f_u, ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix76, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:930"))->f_b);
         b75 = (bool)(t77 == 4LL);
       }
       bool c78 = b75;
@@ -79693,7 +79693,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
     return r81;
   }
   int64_t ix82 = v_innerStmt_62;
-  struct S32_ir_Node v_inner_83 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix82, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:920"));
+  struct S32_ir_Node v_inner_83 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix82, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:939"));
   bool b84 = (bool)(v_inner_83.f_a < 0LL);
   if (!b84) {
     b84 = (bool)(v_inner_83.f_b < 0LL);
@@ -79712,7 +79712,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
     return r88;
   }
   int64_t ix89 = v_inner_83.f_a;
-  struct S32_ir_Node v_iInit_90 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix89, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:922"));
+  struct S32_ir_Node v_iInit_90 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix89, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:941"));
   bool b91 = (bool)(v_iInit_90.f_k != 40LL);
   if (!b91) {
     b91 = (bool)(v_iInit_90.f_b < 0LL);
@@ -79728,7 +79728,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
   }
   int64_t v_ivJ_95 = v_iInit_90.f_a;
   int64_t ix96 = v_ivJ_95;
-  int64_t t97 = f89_ir_Ir_tk((*p_fv)->f_u, ((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix96, (*p_fv)->f_u->f_locals.len, "fvec.lxl:925"))->f_ty);
+  int64_t t97 = f89_ir_Ir_tk((*p_fv)->f_u, ((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix96, (*p_fv)->f_u->f_locals.len, "fvec.lxl:944"))->f_ty);
   bool c98 = (bool)(t97 != 8LL);
   if (c98) {
     int64_t r99 = -1LL;
@@ -79741,7 +79741,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
     return r102;
   }
   int64_t ix103 = v_inner_83.f_b;
-  struct S32_ir_Node v_iCond_104 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix103, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:928"));
+  struct S32_ir_Node v_iCond_104 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix103, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:947"));
   bool b105 = (bool)(v_iCond_104.f_k != 13LL);
   if (!b105) {
     b105 = (bool)(v_iCond_104.f_v != 12LL);
@@ -79755,7 +79755,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
   bool b109 = (bool)(t108 != 4LL);
   if (!b109) {
     int64_t ix110 = v_iCond_104.f_a;
-    b109 = (bool)(((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix110, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:930"))->f_a != v_ivJ_95);
+    b109 = (bool)(((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix110, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:949"))->f_a != v_ivJ_95);
   }
   bool c111 = b109;
   if (c111) {
@@ -79781,7 +79781,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
     return r121;
   }
   int64_t ix122 = v_inner_83.f_d;
-  int64_t v_iLst_123 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix122, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:935"))->f_a;
+  int64_t v_iLst_123 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix122, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:954"))->f_a;
   int64_t t124 = f79_ir_Ir_listLen((*p_fv)->f_u, v_iLst_123);
   int64_t v_m_125 = t124;
   bool c126 = (bool)(v_m_125 < 4LL);
@@ -79851,12 +79851,12 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
   bool c160 = (bool)(t159 == 4LL);
   if (c160) {
     int64_t ix161 = v_endO_35;
-    int64_t v_el_162 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix161, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:958"))->f_a;
+    int64_t v_el_162 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix161, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:977"))->f_a;
     int64_t t163 = v_el_162;
     bool b164 = (bool)(t163 < (*p_fv)->f_written.len);
     if (b164) {
       int64_t ix165 = v_el_162;
-      b164 = *((bool*)(*p_fv)->f_written.data + rt_idx(ix165, (*p_fv)->f_written.len, "fvec.lxl:959"));
+      b164 = *((bool*)(*p_fv)->f_written.data + rt_idx(ix165, (*p_fv)->f_written.len, "fvec.lxl:978"));
     }
     bool c166 = b164;
     if (c166) {
@@ -79871,9 +79871,9 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
   int64_t end170 = v_m_125;
   for (int64_t v_j_171 = 0LL; v_j_171 < end170; v_j_171++) {
     int64_t ix172 = v_j_171;
-    int64_t v_st_173 = *((int64_t*)v_stmts_129.data + rt_idx(ix172, v_stmts_129.len, "fvec.lxl:965"));
+    int64_t v_st_173 = *((int64_t*)v_stmts_129.data + rt_idx(ix172, v_stmts_129.len, "fvec.lxl:984"));
     int64_t ix174 = v_st_173;
-    struct S32_ir_Node v_sn_175 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix174, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:966"));
+    struct S32_ir_Node v_sn_175 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix174, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:985"));
     bool c176 = (bool)(v_sn_175.f_k == 40LL);
     if (c176) {
       bool c177 = (bool)(v_sn_175.f_c >= 0LL);
@@ -79890,7 +79890,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
       bool c180 = (bool)(v_sn_175.f_b < 0LL);
       if (c180) {
         int64_t ix181 = v_l_179;
-        int64_t t182 = f89_ir_Ir_tk((*p_fv)->f_u, ((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix181, (*p_fv)->f_u->f_locals.len, "fvec.lxl:974"))->f_ty);
+        int64_t t182 = f89_ir_Ir_tk((*p_fv)->f_u, ((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix181, (*p_fv)->f_u->f_locals.len, "fvec.lxl:993"))->f_ty);
         bool c183 = (bool)(t182 != 13LL);
         if (c183) {
           int64_t r184 = -1LL;
@@ -79907,7 +79907,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
       bool c187 = (bool)(t186 == 4LL);
       if (c187) {
         int64_t ix188 = v_sn_175.f_b;
-        int64_t v_src_189 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix188, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:980"))->f_a;
+        int64_t v_src_189 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix188, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:999"))->f_a;
         int64_t t190 = f574_collections_HashMap_getOr(v_bi_155->f_idxRole, &v_src_189, 0LL);
         int64_t v_r_191 = t190;
         bool c192 = (bool)(v_r_191 != 0LL);
@@ -79916,7 +79916,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
           bool b194 = (bool)(t193 < (*p_fv)->f_written.len);
           if (b194) {
             int64_t ix195 = v_l_179;
-            b194 = *((bool*)(*p_fv)->f_written.data + rt_idx(ix195, (*p_fv)->f_written.len, "fvec.lxl:983"));
+            b194 = *((bool*)(*p_fv)->f_written.data + rt_idx(ix195, (*p_fv)->f_written.len, "fvec.lxl:1002"));
           }
           bool c196 = b194;
           if (c196) {
@@ -79932,14 +79932,14 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
           continue;
         }
         int64_t ix199 = v_l_179;
-        int64_t t200 = f89_ir_Ir_tk((*p_fv)->f_u, ((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix199, (*p_fv)->f_u->f_locals.len, "fvec.lxl:988"))->f_ty);
+        int64_t t200 = f89_ir_Ir_tk((*p_fv)->f_u, ((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix199, (*p_fv)->f_u->f_locals.len, "fvec.lxl:1007"))->f_ty);
         bool b201 = (bool)(t200 == 12LL);
         if (b201) {
           int64_t t202 = v_l_179;
           bool b203 = (bool)(t202 >= (*p_fv)->f_written.len);
           if (!b203) {
             int64_t ix204 = v_l_179;
-            b203 = (bool)!*((bool*)(*p_fv)->f_written.data + rt_idx(ix204, (*p_fv)->f_written.len, "fvec.lxl:988"));
+            b203 = (bool)!*((bool*)(*p_fv)->f_written.data + rt_idx(ix204, (*p_fv)->f_written.len, "fvec.lxl:1007"));
           }
           b201 = b203;
         }
@@ -79949,7 +79949,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
         }
       }
       int64_t ix206 = v_l_179;
-      int64_t t207 = f89_ir_Ir_tk((*p_fv)->f_u, ((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix206, (*p_fv)->f_u->f_locals.len, "fvec.lxl:993"))->f_ty);
+      int64_t t207 = f89_ir_Ir_tk((*p_fv)->f_u, ((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix206, (*p_fv)->f_u->f_locals.len, "fvec.lxl:1012"))->f_ty);
       bool c208 = (bool)(t207 == 13LL);
       if (c208) {
         int64_t t209 = f903_fvec_FVec_classifyPadd(*p_fv, v_sn_175.f_b, &v_bi_155, (bool)1LL);
@@ -79960,7 +79960,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
           bool b213 = (bool)(t212 < (*p_fv)->f_written.len);
           if (b213) {
             int64_t ix214 = v_l_179;
-            b213 = *((bool*)(*p_fv)->f_written.data + rt_idx(ix214, (*p_fv)->f_written.len, "fvec.lxl:996"));
+            b213 = *((bool*)(*p_fv)->f_written.data + rt_idx(ix214, (*p_fv)->f_written.len, "fvec.lxl:1015"));
           }
           bool c215 = b213;
           if (c215) {
@@ -80081,7 +80081,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
   bool b250 = (bool)(t249 < (*p_fv)->f_written.len);
   if (b250) {
     int64_t ix251 = v_d2Local_243;
-    b250 = *((bool*)(*p_fv)->f_written.data + rt_idx(ix251, (*p_fv)->f_written.len, "fvec.lxl:1024"));
+    b250 = *((bool*)(*p_fv)->f_written.data + rt_idx(ix251, (*p_fv)->f_written.len, "fvec.lxl:1043"));
   }
   bool c252 = b250;
   if (c252) {
@@ -80095,7 +80095,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
   bool b255 = (bool)(t254 < (*p_fv)->f_written.len);
   if (b255) {
     int64_t ix256 = v_bi_155->f_sqrtLocal;
-    b255 = *((bool*)(*p_fv)->f_written.data + rt_idx(ix256, (*p_fv)->f_written.len, "fvec.lxl:1025"));
+    b255 = *((bool*)(*p_fv)->f_written.data + rt_idx(ix256, (*p_fv)->f_written.len, "fvec.lxl:1044"));
   }
   bool c257 = b255;
   if (c257) {
@@ -80109,7 +80109,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
   bool b260 = (bool)(t259 < (*p_fv)->f_written.len);
   if (b260) {
     int64_t ix261 = v_bi_155->f_hd;
-    b260 = *((bool*)(*p_fv)->f_written.data + rt_idx(ix261, (*p_fv)->f_written.len, "fvec.lxl:1026"));
+    b260 = *((bool*)(*p_fv)->f_written.data + rt_idx(ix261, (*p_fv)->f_written.len, "fvec.lxl:1045"));
   }
   bool c262 = b260;
   if (c262) {
@@ -80125,15 +80125,15 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
   bool v_numIsConst_267 = (bool)0LL;
   double v_numConstVal_268 = 0.0;
   int64_t v_numLocal_269 = -1LL;
-  int64_t v_scan_270 = rt_add_int(v_bi_155->f_sqrtStmt, 1LL, "fvec.lxl:1037");
+  int64_t v_scan_270 = rt_add_int(v_bi_155->f_sqrtStmt, 1LL, "fvec.lxl:1056");
   while (1) {
     bool c271 = (bool)(v_scan_270 < v_m_125);
     if (!c271) {
       break;
     }
     int64_t ix272 = v_scan_270;
-    int64_t ix273 = *((int64_t*)v_stmts_129.data + rt_idx(ix272, v_stmts_129.len, "fvec.lxl:1039"));
-    struct S32_ir_Node v_sn_274 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix273, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1039"));
+    int64_t ix273 = *((int64_t*)v_stmts_129.data + rt_idx(ix272, v_stmts_129.len, "fvec.lxl:1058"));
+    struct S32_ir_Node v_sn_274 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix273, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1058"));
     bool b275 = (bool)(v_sn_274.f_k == 40LL);
     if (b275) {
       b275 = (bool)(v_sn_274.f_b >= 0LL);
@@ -80146,12 +80146,12 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
     bool b278 = b276;
     if (b278) {
       int64_t ix279 = v_sn_274.f_a;
-      int64_t t280 = f89_ir_Ir_tk((*p_fv)->f_u, ((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix279, (*p_fv)->f_u->f_locals.len, "fvec.lxl:1040"))->f_ty);
+      int64_t t280 = f89_ir_Ir_tk((*p_fv)->f_u, ((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix279, (*p_fv)->f_u->f_locals.len, "fvec.lxl:1059"))->f_ty);
       b278 = (bool)(t280 == 12LL);
     }
     bool c281 = b278;
     if (c281) {
-      v_scan_270 = rt_add_int(v_scan_270, 1LL, "fvec.lxl:1041");
+      v_scan_270 = rt_add_int(v_scan_270, 1LL, "fvec.lxl:1060");
       continue;
     }
     break;
@@ -80159,22 +80159,22 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
   bool b282 = (bool)(v_scan_270 < v_m_125);
   if (b282) {
     int64_t ix283 = v_scan_270;
-    int64_t t284 = f84_ir_Ir_nk((*p_fv)->f_u, *((int64_t*)v_stmts_129.data + rt_idx(ix283, v_stmts_129.len, "fvec.lxl:1046")));
+    int64_t t284 = f84_ir_Ir_nk((*p_fv)->f_u, *((int64_t*)v_stmts_129.data + rt_idx(ix283, v_stmts_129.len, "fvec.lxl:1065")));
     b282 = (bool)(t284 == 40LL);
   }
   bool b285 = b282;
   if (b285) {
     int64_t ix286 = v_scan_270;
-    int64_t ix287 = *((int64_t*)v_stmts_129.data + rt_idx(ix286, v_stmts_129.len, "fvec.lxl:1046"));
-    b285 = (bool)(((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix287, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1046"))->f_b >= 0LL);
+    int64_t ix287 = *((int64_t*)v_stmts_129.data + rt_idx(ix286, v_stmts_129.len, "fvec.lxl:1065"));
+    b285 = (bool)(((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix287, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1065"))->f_b >= 0LL);
   }
   bool c288 = b285;
   if (c288) {
     int64_t ix289 = v_scan_270;
-    int64_t ix290 = *((int64_t*)v_stmts_129.data + rt_idx(ix289, v_stmts_129.len, "fvec.lxl:1047"));
-    struct S32_ir_Node v_mDecl_291 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix290, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1047"));
+    int64_t ix290 = *((int64_t*)v_stmts_129.data + rt_idx(ix289, v_stmts_129.len, "fvec.lxl:1066"));
+    struct S32_ir_Node v_mDecl_291 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix290, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1066"));
     int64_t ix292 = v_mDecl_291.f_b;
-    struct S32_ir_Node v_rhs_293 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix292, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1048"));
+    struct S32_ir_Node v_rhs_293 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix292, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1067"));
     bool b294 = (bool)(v_rhs_293.f_k == 13LL);
     if (b294) {
       b294 = (bool)(v_rhs_293.f_v == 3LL);
@@ -80196,8 +80196,8 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
         if (c303) {
           v_numIsConst_267 = (bool)1LL;
           int64_t ix304 = v_rhs_293.f_a;
-          int64_t ix305 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix304, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1055"))->f_v;
-          v_numConstVal_268 = *((double*)(*p_fv)->f_u->f_flts.data + rt_idx(ix305, (*p_fv)->f_u->f_flts.len, "fvec.lxl:1055"));
+          int64_t ix305 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix304, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1074"))->f_v;
+          v_numConstVal_268 = *((double*)(*p_fv)->f_u->f_flts.data + rt_idx(ix305, (*p_fv)->f_u->f_flts.len, "fvec.lxl:1074"));
           v_gotNum_300 = (bool)1LL;
         } else {
           v_numLocal_269 = v_numOk_299;
@@ -80207,7 +80207,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
       bool c306 = v_gotNum_300;
       if (c306) {
         int64_t ix307 = v_rhs_293.f_b;
-        struct S32_ir_Node v_den_308 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix307, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1063"));
+        struct S32_ir_Node v_den_308 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix307, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1082"));
         bool b309 = (bool)(v_den_308.f_k == 4LL);
         if (b309) {
           int64_t t310 = f908_fvec_BodyInfo_fCanon(v_bi_155, v_den_308.f_a);
@@ -80236,10 +80236,10 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
           bool c317 = b315;
           if (c317) {
             int64_t ix318 = v_den_308.f_a;
-            int64_t t319 = f908_fvec_BodyInfo_fCanon(v_bi_155, ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix318, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1069"))->f_a);
+            int64_t t319 = f908_fvec_BodyInfo_fCanon(v_bi_155, ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix318, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1088"))->f_a);
             int64_t v_ca_320 = t319;
             int64_t ix321 = v_den_308.f_b;
-            int64_t t322 = f908_fvec_BodyInfo_fCanon(v_bi_155, ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix321, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1070"))->f_a);
+            int64_t t322 = f908_fvec_BodyInfo_fCanon(v_bi_155, ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix321, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1089"))->f_a);
             int64_t v_cb_323 = t322;
             bool b324 = (bool)(v_ca_320 == v_d2Local_243);
             if (b324) {
@@ -80268,7 +80268,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
   bool b329 = (bool)(t328 < (*p_fv)->f_written.len);
   if (b329) {
     int64_t ix330 = v_magLocal_266;
-    b329 = *((bool*)(*p_fv)->f_written.data + rt_idx(ix330, (*p_fv)->f_written.len, "fvec.lxl:1081"));
+    b329 = *((bool*)(*p_fv)->f_written.data + rt_idx(ix330, (*p_fv)->f_written.len, "fvec.lxl:1100"));
   }
   bool c331 = b329;
   if (c331) {
@@ -80278,10 +80278,10 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
     gl10_drop(v_stmts_129);
     return r332;
   }
-  int64_t end333 = rt_add_int(v_magStmt_265, 1LL, "fvec.lxl:1084");
+  int64_t end333 = rt_add_int(v_magStmt_265, 1LL, "fvec.lxl:1103");
   for (int64_t v_j_334 = 0LL; v_j_334 < end333; v_j_334++) {
     int64_t ix335 = v_j_334;
-    bool c336 = *((bool*)v_bi_155->f_fieldWriteStmt.data + rt_idx(ix335, v_bi_155->f_fieldWriteStmt.len, "fvec.lxl:1085"));
+    bool c336 = *((bool*)v_bi_155->f_fieldWriteStmt.data + rt_idx(ix335, v_bi_155->f_fieldWriteStmt.len, "fvec.lxl:1104"));
     if (c336) {
       int64_t r337 = -1LL;
       gl10_drop(v_stmtKind_169);
@@ -80290,15 +80290,15 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
       return r337;
     }
   }
-  int64_t end338 = rt_add_int(v_magStmt_265, 1LL, "fvec.lxl:1089");
+  int64_t end338 = rt_add_int(v_magStmt_265, 1LL, "fvec.lxl:1108");
   for (int64_t v_j_339 = 0LL; v_j_339 < end338; v_j_339++) {
     int64_t ix340 = v_j_339;
-    f909_fvec_FVec_collectFieldAccess(*p_fv, *((int64_t*)v_stmts_129.data + rt_idx(ix340, v_stmts_129.len, "fvec.lxl:1089")), &v_bi_155, (bool)1LL, (bool)0LL);
+    f909_fvec_FVec_collectFieldAccess(*p_fv, *((int64_t*)v_stmts_129.data + rt_idx(ix340, v_stmts_129.len, "fvec.lxl:1108")), &v_bi_155, (bool)1LL, (bool)0LL);
   }
   int64_t end341 = v_m_125;
-  for (int64_t v_j_342 = rt_add_int(v_magStmt_265, 1LL, "fvec.lxl:1090"); v_j_342 < end341; v_j_342++) {
+  for (int64_t v_j_342 = rt_add_int(v_magStmt_265, 1LL, "fvec.lxl:1109"); v_j_342 < end341; v_j_342++) {
     int64_t ix343 = v_j_342;
-    f909_fvec_FVec_collectFieldAccess(*p_fv, *((int64_t*)v_stmts_129.data + rt_idx(ix343, v_stmts_129.len, "fvec.lxl:1090")), &v_bi_155, (bool)0LL, (bool)0LL);
+    f909_fvec_FVec_collectFieldAccess(*p_fv, *((int64_t*)v_stmts_129.data + rt_idx(ix343, v_stmts_129.len, "fvec.lxl:1109")), &v_bi_155, (bool)0LL, (bool)0LL);
   }
   bool v_hasWrite_344 = (bool)0LL;
   lxl_arr t345 = f910_collections_HashMap_keys(v_bi_155->f_postWriteOffs);
@@ -80344,7 +80344,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
     if (!c363) {
       break;
     }
-    int64_t t364 = *(int64_t*)rt_arr_pop(&v_work1_360, 8ULL, "fvec.lxl:1107");
+    int64_t t364 = *(int64_t*)rt_arr_pop(&v_work1_360, 8ULL, "fvec.lxl:1126");
     int64_t v_cur_365 = t364;
     int64_t t366 = f574_collections_HashMap_getOr(v_bi_155->f_defStmt, &v_cur_365, -1LL);
     int64_t v_idx_367 = t366;
@@ -80364,11 +80364,11 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
       return r370;
     }
     int64_t ix371 = v_idx_367;
-    *((bool*)v_needP1_355.data + rt_idx(ix371, v_needP1_355.len, "fvec.lxl:1110")) = (bool)1LL;
+    *((bool*)v_needP1_355.data + rt_idx(ix371, v_needP1_355.len, "fvec.lxl:1129")) = (bool)1LL;
     struct S77_collections_HashMap*t372 = f853_std_newFastMap();
     struct S77_collections_HashMap*v_refs_373 = t372;
     int64_t ix374 = v_idx_367;
-    f911_fvec_FVec_collectInnerRefs(*p_fv, *((int64_t*)v_stmts_129.data + rt_idx(ix374, v_stmts_129.len, "fvec.lxl:1112")), v_bi_155, &v_refs_373);
+    f911_fvec_FVec_collectInnerRefs(*p_fv, *((int64_t*)v_stmts_129.data + rt_idx(ix374, v_stmts_129.len, "fvec.lxl:1131")), v_bi_155, &v_refs_373);
     lxl_arr t375 = f910_collections_HashMap_keys(v_refs_373);
     lxl_slice ap376 = rt_as_slice(&t375);
     for (int64_t i377 = 0LL; i377 < ap376.len; i377++) {
@@ -80394,12 +80394,12 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
   struct S77_collections_HashMap*t387 = f853_std_newFastMap();
   struct S77_collections_HashMap*v_postRefs_388 = t387;
   int64_t end389 = v_m_125;
-  for (int64_t v_j_390 = rt_add_int(v_magStmt_265, 1LL, "fvec.lxl:1125"); v_j_390 < end389; v_j_390++) {
+  for (int64_t v_j_390 = rt_add_int(v_magStmt_265, 1LL, "fvec.lxl:1144"); v_j_390 < end389; v_j_390++) {
     int64_t ix391 = v_j_390;
-    bool c392 = (bool)(*((int64_t*)v_stmtKind_169.data + rt_idx(ix391, v_stmtKind_169.len, "fvec.lxl:1126")) == 0LL);
+    bool c392 = (bool)(*((int64_t*)v_stmtKind_169.data + rt_idx(ix391, v_stmtKind_169.len, "fvec.lxl:1145")) == 0LL);
     if (c392) {
       int64_t ix393 = v_j_390;
-      f911_fvec_FVec_collectInnerRefs(*p_fv, *((int64_t*)v_stmts_129.data + rt_idx(ix393, v_stmts_129.len, "fvec.lxl:1126")), v_bi_155, &v_postRefs_388);
+      f911_fvec_FVec_collectInnerRefs(*p_fv, *((int64_t*)v_stmts_129.data + rt_idx(ix393, v_stmts_129.len, "fvec.lxl:1145")), v_bi_155, &v_postRefs_388);
     }
   }
   lxl_arr a394 = rt_arr_new(0LL, 8ULL);
@@ -80458,7 +80458,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
     if (!c413) {
       break;
     }
-    int64_t t414 = *(int64_t*)rt_arr_pop(&v_work3_395, 8ULL, "fvec.lxl:1143");
+    int64_t t414 = *(int64_t*)rt_arr_pop(&v_work3_395, 8ULL, "fvec.lxl:1162");
     int64_t v_cur_415 = t414;
     int64_t t416 = f574_collections_HashMap_getOr(v_bi_155->f_defStmt, &v_cur_415, -1LL);
     int64_t v_idx_417 = t416;
@@ -80482,11 +80482,11 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
       return r420;
     }
     int64_t ix421 = v_idx_417;
-    *((bool*)v_needP3_383.data + rt_idx(ix421, v_needP3_383.len, "fvec.lxl:1146")) = (bool)1LL;
+    *((bool*)v_needP3_383.data + rt_idx(ix421, v_needP3_383.len, "fvec.lxl:1165")) = (bool)1LL;
     struct S77_collections_HashMap*t422 = f853_std_newFastMap();
     struct S77_collections_HashMap*v_refs_423 = t422;
     int64_t ix424 = v_idx_417;
-    f911_fvec_FVec_collectInnerRefs(*p_fv, *((int64_t*)v_stmts_129.data + rt_idx(ix424, v_stmts_129.len, "fvec.lxl:1148")), v_bi_155, &v_refs_423);
+    f911_fvec_FVec_collectInnerRefs(*p_fv, *((int64_t*)v_stmts_129.data + rt_idx(ix424, v_stmts_129.len, "fvec.lxl:1167")), v_bi_155, &v_refs_423);
     lxl_arr t425 = f910_collections_HashMap_keys(v_refs_423);
     lxl_slice ap426 = rt_as_slice(&t425);
     for (int64_t i427 = 0LL; i427 < ap426.len; i427++) {
@@ -80505,10 +80505,10 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
   int64_t end432 = v_magStmt_265;
   for (int64_t v_j_433 = 0LL; v_j_433 < end432; v_j_433++) {
     int64_t ix434 = v_j_433;
-    bool b435 = (bool)(*((int64_t*)v_stmtKind_169.data + rt_idx(ix434, v_stmtKind_169.len, "fvec.lxl:1159")) == 0LL);
+    bool b435 = (bool)(*((int64_t*)v_stmtKind_169.data + rt_idx(ix434, v_stmtKind_169.len, "fvec.lxl:1178")) == 0LL);
     if (b435) {
       int64_t ix436 = v_j_433;
-      int64_t t437 = f84_ir_Ir_nk((*p_fv)->f_u, *((int64_t*)v_stmts_129.data + rt_idx(ix436, v_stmts_129.len, "fvec.lxl:1159")));
+      int64_t t437 = f84_ir_Ir_nk((*p_fv)->f_u, *((int64_t*)v_stmts_129.data + rt_idx(ix436, v_stmts_129.len, "fvec.lxl:1178")));
       b435 = (bool)(t437 != 40LL);
     }
     bool c438 = b435;
@@ -80534,16 +80534,16 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
   int64_t end444 = v_magStmt_265;
   for (int64_t v_j_445 = 0LL; v_j_445 < end444; v_j_445++) {
     int64_t ix446 = v_j_445;
-    bool c447 = *((bool*)v_needP1_355.data + rt_idx(ix446, v_needP1_355.len, "fvec.lxl:1166"));
+    bool c447 = *((bool*)v_needP1_355.data + rt_idx(ix446, v_needP1_355.len, "fvec.lxl:1185"));
     if (c447) {
       int64_t ix448 = v_j_445;
-      f912_fvec_FVec_collectIOffs(*p_fv, *((int64_t*)v_stmts_129.data + rt_idx(ix448, v_stmts_129.len, "fvec.lxl:1166")), v_bi_155, &v_p1IOffs_441);
+      f912_fvec_FVec_collectIOffs(*p_fv, *((int64_t*)v_stmts_129.data + rt_idx(ix448, v_stmts_129.len, "fvec.lxl:1185")), v_bi_155, &v_p1IOffs_441);
     }
     int64_t ix449 = v_j_445;
-    bool c450 = *((bool*)v_needP3_383.data + rt_idx(ix449, v_needP3_383.len, "fvec.lxl:1167"));
+    bool c450 = *((bool*)v_needP3_383.data + rt_idx(ix449, v_needP3_383.len, "fvec.lxl:1186"));
     if (c450) {
       int64_t ix451 = v_j_445;
-      f912_fvec_FVec_collectIOffs(*p_fv, *((int64_t*)v_stmts_129.data + rt_idx(ix451, v_stmts_129.len, "fvec.lxl:1167")), v_bi_155, &v_p3IOffs_443);
+      f912_fvec_FVec_collectIOffs(*p_fv, *((int64_t*)v_stmts_129.data + rt_idx(ix451, v_stmts_129.len, "fvec.lxl:1186")), v_bi_155, &v_p3IOffs_443);
     }
   }
   lxl_arr t452 = f910_collections_HashMap_keys(v_bi_155->f_postReadIOffs);
@@ -80575,11 +80575,11 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
   int64_t ifx472;
   if (t471 == 4LL) {
     int64_t ix473 = v_endO_35;
-    int64_t t474 = f915_fvec_FVec_loc(p_fv, ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix473, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1182"))->f_a);
+    int64_t t474 = f915_fvec_FVec_loc(p_fv, ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix473, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1201"))->f_a);
     ifx472 = t474;
   } else {
     int64_t ix475 = v_endO_35;
-    int64_t t476 = f916_fvec_FVec_intC(p_fv, ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix475, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1182"))->f_v);
+    int64_t t476 = f916_fvec_FVec_intC(p_fv, ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix475, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1201"))->f_v);
     ifx472 = t476;
   }
   int64_t v_endInit_477 = ifx472;
@@ -80600,7 +80600,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
   int64_t v_b0Loc_489 = t488;
   int64_t ix490 = v_bi_155->f_hd;
   int64_t ifx491;
-  if (((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix490, (*p_fv)->f_u->f_locals.len, "fvec.lxl:1193"))->f_ty == v_ptrTy_460) {
+  if (((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix490, (*p_fv)->f_u->f_locals.len, "fvec.lxl:1212"))->f_ty == v_ptrTy_460) {
     int64_t t492 = f915_fvec_FVec_loc(p_fv, v_bi_155->f_hd);
     ifx491 = t492;
   } else {
@@ -80678,10 +80678,10 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
   int64_t end551 = v_magStmt_265;
   for (int64_t v_j_552 = 0LL; v_j_552 < end551; v_j_552++) {
     int64_t ix553 = v_j_552;
-    bool c554 = *((bool*)v_needP1_355.data + rt_idx(ix553, v_needP1_355.len, "fvec.lxl:1219"));
+    bool c554 = *((bool*)v_needP1_355.data + rt_idx(ix553, v_needP1_355.len, "fvec.lxl:1238"));
     if (c554) {
       int64_t ix555 = v_j_552;
-      int64_t t556 = f924_fvec_FVec_cloneStmt(p_fv, *((int64_t*)v_stmts_129.data + rt_idx(ix555, v_stmts_129.len, "fvec.lxl:1220")), v_bi_155, &v_locMap1_550, v_bi1Loc_525, v_bj1Loc_527, v_iMap1_531, sl9791);
+      int64_t t556 = f924_fvec_FVec_cloneStmt(p_fv, *((int64_t*)v_stmts_129.data + rt_idx(ix555, v_stmts_129.len, "fvec.lxl:1239")), v_bi_155, &v_locMap1_550, v_bi1Loc_525, v_bj1Loc_527, v_iMap1_531, sl9791);
       int64_t ap557 = t556;
       *(int64_t*)rt_arr_push(&v_p1InnerBody_548, 8ULL) = ap557;
     }
@@ -81042,10 +81042,10 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
   int64_t end800 = v_magStmt_265;
   for (int64_t v_j_801 = 0LL; v_j_801 < end800; v_j_801++) {
     int64_t ix802 = v_j_801;
-    bool c803 = *((bool*)v_needP3_383.data + rt_idx(ix802, v_needP3_383.len, "fvec.lxl:1339"));
+    bool c803 = *((bool*)v_needP3_383.data + rt_idx(ix802, v_needP3_383.len, "fvec.lxl:1358"));
     if (c803) {
       int64_t ix804 = v_j_801;
-      int64_t t805 = f924_fvec_FVec_cloneStmt(p_fv, *((int64_t*)v_stmts_129.data + rt_idx(ix804, v_stmts_129.len, "fvec.lxl:1340")), v_bi_155, &v_locMap3_799, v_bi3Loc_710, v_bj3Loc_712, v_iMap3_716, sl9802);
+      int64_t t805 = f924_fvec_FVec_cloneStmt(p_fv, *((int64_t*)v_stmts_129.data + rt_idx(ix804, v_stmts_129.len, "fvec.lxl:1359")), v_bi_155, &v_locMap3_799, v_bi3Loc_710, v_bj3Loc_712, v_iMap3_716, sl9802);
       int64_t ap806 = t805;
       *(int64_t*)rt_arr_push(&v_p3InnerBody_797, 8ULL) = ap806;
     }
@@ -81065,12 +81065,12 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
   int64_t ap817 = t816;
   *(int64_t*)rt_arr_push(&v_p3InnerBody_797, 8ULL) = ap817;
   int64_t end818 = v_m_125;
-  for (int64_t v_j_819 = rt_add_int(v_magStmt_265, 1LL, "fvec.lxl:1347"); v_j_819 < end818; v_j_819++) {
+  for (int64_t v_j_819 = rt_add_int(v_magStmt_265, 1LL, "fvec.lxl:1366"); v_j_819 < end818; v_j_819++) {
     int64_t ix820 = v_j_819;
-    bool c821 = (bool)(*((int64_t*)v_stmtKind_169.data + rt_idx(ix820, v_stmtKind_169.len, "fvec.lxl:1348")) == 0LL);
+    bool c821 = (bool)(*((int64_t*)v_stmtKind_169.data + rt_idx(ix820, v_stmtKind_169.len, "fvec.lxl:1367")) == 0LL);
     if (c821) {
       int64_t ix822 = v_j_819;
-      int64_t t823 = f924_fvec_FVec_cloneStmt(p_fv, *((int64_t*)v_stmts_129.data + rt_idx(ix822, v_stmts_129.len, "fvec.lxl:1349")), v_bi_155, &v_locMap3_799, v_bi3Loc_710, v_bj3Loc_712, v_iMap3_716, sl9802);
+      int64_t t823 = f924_fvec_FVec_cloneStmt(p_fv, *((int64_t*)v_stmts_129.data + rt_idx(ix822, v_stmts_129.len, "fvec.lxl:1368")), v_bi_155, &v_locMap3_799, v_bi3Loc_710, v_bj3Loc_712, v_iMap3_716, sl9802);
       int64_t ap824 = t823;
       *(int64_t*)rt_arr_push(&v_p3InnerBody_797, 8ULL) = ap824;
     }
@@ -81118,7 +81118,7 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
     for (int64_t i858 = 0LL; i858 < ap857.len; i858++) {
       int64_t v_ol_859 = *((int64_t*)ap857.data + i858);
       int64_t ix860 = v_ol_859;
-      lxl_str t861 = rt_str_concat(((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix860, (*p_fv)->f_u->f_locals.len, "fvec.lxl:1369"))->f_name, sl9804);
+      lxl_str t861 = rt_str_concat(((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix860, (*p_fv)->f_u->f_locals.len, "fvec.lxl:1388"))->f_name, sl9804);
       int64_t t862 = f914_fvec_FVec_newLocal(p_fv, t861, 12LL);
       int64_t v_nl_863 = t862;
       rt_str_drop(t861);
@@ -81133,10 +81133,10 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
     int64_t end868 = v_pl_700->f_stmts.len;
     for (int64_t v_j_869 = 0LL; v_j_869 < end868; v_j_869++) {
       int64_t ix870 = v_j_869;
-      bool c871 = (bool)(*((int64_t*)v_pl_700->f_stmtKind.data + rt_idx(ix870, v_pl_700->f_stmtKind.len, "fvec.lxl:1374")) == 0LL);
+      bool c871 = (bool)(*((int64_t*)v_pl_700->f_stmtKind.data + rt_idx(ix870, v_pl_700->f_stmtKind.len, "fvec.lxl:1393")) == 0LL);
       if (c871) {
         int64_t ix872 = v_j_869;
-        int64_t t873 = f933_fvec_FVec_clonePostStmt(p_fv, *((int64_t*)v_pl_700->f_stmts.data + rt_idx(ix872, v_pl_700->f_stmts.len, "fvec.lxl:1375")), &v_plLocMap_855, v_bi3Loc_710, v_iMap3_716);
+        int64_t t873 = f933_fvec_FVec_clonePostStmt(p_fv, *((int64_t*)v_pl_700->f_stmts.data + rt_idx(ix872, v_pl_700->f_stmts.len, "fvec.lxl:1394")), &v_plLocMap_855, v_bi3Loc_710, v_iMap3_716);
         int64_t ap874 = t873;
         *(int64_t*)rt_arr_push(&v_p3OuterBody_714, 8ULL) = ap874;
       }
@@ -81180,11 +81180,11 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
   int64_t ifx904;
   if (t903 == 4LL) {
     int64_t ix905 = v_endO_35;
-    int64_t t906 = f915_fvec_FVec_loc(p_fv, ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix905, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1396"))->f_a);
+    int64_t t906 = f915_fvec_FVec_loc(p_fv, ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix905, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1415"))->f_a);
     ifx904 = t906;
   } else {
     int64_t ix907 = v_endO_35;
-    int64_t t908 = f916_fvec_FVec_intC(p_fv, ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix907, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1396"))->f_v);
+    int64_t t908 = f916_fvec_FVec_intC(p_fv, ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix907, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1415"))->f_v);
     ifx904 = t908;
   }
   int64_t v_endC1_909 = ifx904;
@@ -81192,11 +81192,11 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
   int64_t ifx911;
   if (t910 == 4LL) {
     int64_t ix912 = v_endO_35;
-    int64_t t913 = f915_fvec_FVec_loc(p_fv, ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix912, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1397"))->f_a);
+    int64_t t913 = f915_fvec_FVec_loc(p_fv, ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix912, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1416"))->f_a);
     ifx911 = t913;
   } else {
     int64_t ix914 = v_endO_35;
-    int64_t t915 = f916_fvec_FVec_intC(p_fv, ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix914, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1397"))->f_v);
+    int64_t t915 = f916_fvec_FVec_intC(p_fv, ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix914, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:1416"))->f_v);
     ifx911 = t915;
   }
   int64_t v_endC2_916 = ifx911;
@@ -81262,14 +81262,14 @@ static int64_t f898_fvec_FVec_tryTransform(struct S82_fvec_FVec**p_fv, int64_t p
 }
 static int64_t f933_fvec_FVec_clonePostStmt(struct S82_fvec_FVec**p_fv, int64_t p_s, struct S65_collections_HashMap**p_locMap, int64_t p_biLoc, struct S65_collections_HashMap*p_iFieldMap) {
   int64_t ix1 = p_s;
-  struct S32_ir_Node v_n_2 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix1, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:864"));
+  struct S32_ir_Node v_n_2 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix1, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:883"));
   bool c3 = (bool)(v_n_2.f_k == 40LL);
   if (c3) {
     int64_t v_oldL_4 = v_n_2.f_a;
     int64_t ix5 = v_oldL_4;
-    lxl_str t6 = rt_str_concat(((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix5, (*p_fv)->f_u->f_locals.len, "fvec.lxl:867"))->f_name, sl9805);
+    lxl_str t6 = rt_str_concat(((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix5, (*p_fv)->f_u->f_locals.len, "fvec.lxl:886"))->f_name, sl9805);
     int64_t ix7 = v_oldL_4;
-    int64_t t8 = f914_fvec_FVec_newLocal(p_fv, t6, ((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix7, (*p_fv)->f_u->f_locals.len, "fvec.lxl:867"))->f_ty);
+    int64_t t8 = f914_fvec_FVec_newLocal(p_fv, t6, ((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix7, (*p_fv)->f_u->f_locals.len, "fvec.lxl:886"))->f_ty);
     int64_t v_nl_9 = t8;
     rt_str_drop(t6);
     f575_collections_HashMap_put(p_locMap, v_oldL_4, v_nl_9);
@@ -81297,7 +81297,7 @@ static int64_t f934_fvec_FVec_clonePostExpr(struct S82_fvec_FVec**p_fv, int64_t 
     return r2;
   }
   int64_t ix3 = p_e;
-  struct S32_ir_Node v_n_4 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix3, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:834"));
+  struct S32_ir_Node v_n_4 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix3, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:853"));
   int64_t v_k_5 = v_n_4.f_k;
   bool b6 = (bool)(v_k_5 == 1LL);
   if (!b6) {
@@ -81392,7 +81392,7 @@ static struct S84_fvec_PostLoopInfo*f932_fvec_FVec_matchPostLoop(struct S82_fvec
     return r10;
   }
   int64_t ix11 = p_loop2;
-  struct S32_ir_Node v_lp_12 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix11, p_fv->f_u->f_nodes.len, "fvec.lxl:710"));
+  struct S32_ir_Node v_lp_12 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix11, p_fv->f_u->f_nodes.len, "fvec.lxl:729"));
   bool b13 = (bool)(v_lp_12.f_k != 44LL);
   if (!b13) {
     b13 = (bool)(v_lp_12.f_a < 0LL);
@@ -81415,7 +81415,7 @@ static struct S84_fvec_PostLoopInfo*f932_fvec_FVec_matchPostLoop(struct S82_fvec
     return r18;
   }
   int64_t ix19 = v_lp_12.f_a;
-  struct S32_ir_Node v_ini_20 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix19, p_fv->f_u->f_nodes.len, "fvec.lxl:712"));
+  struct S32_ir_Node v_ini_20 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix19, p_fv->f_u->f_nodes.len, "fvec.lxl:731"));
   bool b21 = (bool)(v_ini_20.f_k != 40LL);
   if (!b21) {
     b21 = (bool)(v_ini_20.f_b < 0LL);
@@ -81431,7 +81431,7 @@ static struct S84_fvec_PostLoopInfo*f932_fvec_FVec_matchPostLoop(struct S82_fvec
   }
   int64_t v_iv_25 = v_ini_20.f_a;
   int64_t ix26 = v_iv_25;
-  int64_t t27 = f89_ir_Ir_tk(p_fv->f_u, ((struct S36_ir_Local*)p_fv->f_u->f_locals.data + rt_idx(ix26, p_fv->f_u->f_locals.len, "fvec.lxl:715"))->f_ty);
+  int64_t t27 = f89_ir_Ir_tk(p_fv->f_u, ((struct S36_ir_Local*)p_fv->f_u->f_locals.data + rt_idx(ix26, p_fv->f_u->f_locals.len, "fvec.lxl:734"))->f_ty);
   bool c28 = (bool)(t27 != 8LL);
   if (c28) {
     struct S84_fvec_PostLoopInfo*r29 = v_empty_8;
@@ -81441,7 +81441,7 @@ static struct S84_fvec_PostLoopInfo*f932_fvec_FVec_matchPostLoop(struct S82_fvec
   bool b31 = (bool)(t30 != 1LL);
   if (!b31) {
     int64_t ix32 = v_ini_20.f_b;
-    b31 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix32, p_fv->f_u->f_nodes.len, "fvec.lxl:716"))->f_v != 0LL);
+    b31 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix32, p_fv->f_u->f_nodes.len, "fvec.lxl:735"))->f_v != 0LL);
   }
   bool c33 = b31;
   if (c33) {
@@ -81449,7 +81449,7 @@ static struct S84_fvec_PostLoopInfo*f932_fvec_FVec_matchPostLoop(struct S82_fvec
     return r34;
   }
   int64_t ix35 = v_lp_12.f_b;
-  struct S32_ir_Node v_cnd_36 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix35, p_fv->f_u->f_nodes.len, "fvec.lxl:717"));
+  struct S32_ir_Node v_cnd_36 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix35, p_fv->f_u->f_nodes.len, "fvec.lxl:736"));
   bool b37 = (bool)(v_cnd_36.f_k != 13LL);
   if (!b37) {
     b37 = (bool)(v_cnd_36.f_v != 12LL);
@@ -81463,7 +81463,7 @@ static struct S84_fvec_PostLoopInfo*f932_fvec_FVec_matchPostLoop(struct S82_fvec
   bool b41 = (bool)(t40 != 4LL);
   if (!b41) {
     int64_t ix42 = v_cnd_36.f_a;
-    b41 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix42, p_fv->f_u->f_nodes.len, "fvec.lxl:719"))->f_a != v_iv_25);
+    b41 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix42, p_fv->f_u->f_nodes.len, "fvec.lxl:738"))->f_a != v_iv_25);
   }
   bool c43 = b41;
   if (c43) {
@@ -81489,7 +81489,7 @@ static struct S84_fvec_PostLoopInfo*f932_fvec_FVec_matchPostLoop(struct S82_fvec
     return r53;
   }
   int64_t ix54 = v_lp_12.f_d;
-  int64_t v_lst_55 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix54, p_fv->f_u->f_nodes.len, "fvec.lxl:723"))->f_a;
+  int64_t v_lst_55 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix54, p_fv->f_u->f_nodes.len, "fvec.lxl:742"))->f_a;
   int64_t t56 = f79_ir_Ir_listLen(p_fv->f_u, v_lst_55);
   int64_t v_m_57 = t56;
   bool c58 = (bool)(v_m_57 < 1LL);
@@ -81560,9 +81560,9 @@ static struct S84_fvec_PostLoopInfo*f932_fvec_FVec_matchPostLoop(struct S82_fvec
   int64_t end94 = v_m_57;
   for (int64_t v_j_95 = 0LL; v_j_95 < end94; v_j_95++) {
     int64_t ix96 = v_j_95;
-    int64_t v_st_97 = *((int64_t*)v_stmts_61.data + rt_idx(ix96, v_stmts_61.len, "fvec.lxl:745"));
+    int64_t v_st_97 = *((int64_t*)v_stmts_61.data + rt_idx(ix96, v_stmts_61.len, "fvec.lxl:764"));
     int64_t ix98 = v_st_97;
-    struct S32_ir_Node v_sn_99 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix98, p_fv->f_u->f_nodes.len, "fvec.lxl:746"));
+    struct S32_ir_Node v_sn_99 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix98, p_fv->f_u->f_nodes.len, "fvec.lxl:765"));
     bool c100 = (bool)(v_sn_99.f_k == 40LL);
     if (c100) {
       bool c101 = (bool)(v_sn_99.f_c >= 0LL);
@@ -81578,7 +81578,7 @@ static struct S84_fvec_PostLoopInfo*f932_fvec_FVec_matchPostLoop(struct S82_fvec
       bool c104 = (bool)(v_sn_99.f_b < 0LL);
       if (c104) {
         int64_t ix105 = v_l_103;
-        int64_t t106 = f89_ir_Ir_tk(p_fv->f_u, ((struct S36_ir_Local*)p_fv->f_u->f_locals.data + rt_idx(ix105, p_fv->f_u->f_locals.len, "fvec.lxl:752"))->f_ty);
+        int64_t t106 = f89_ir_Ir_tk(p_fv->f_u, ((struct S36_ir_Local*)p_fv->f_u->f_locals.data + rt_idx(ix105, p_fv->f_u->f_locals.len, "fvec.lxl:771"))->f_ty);
         bool c107 = (bool)(t106 != 13LL);
         if (c107) {
           struct S84_fvec_PostLoopInfo*r108 = v_empty_8;
@@ -81595,7 +81595,7 @@ static struct S84_fvec_PostLoopInfo*f932_fvec_FVec_matchPostLoop(struct S82_fvec
       bool c111 = (bool)(t110 == 4LL);
       if (c111) {
         int64_t ix112 = v_sn_99.f_b;
-        int64_t v_src_113 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix112, p_fv->f_u->f_nodes.len, "fvec.lxl:757"))->f_a;
+        int64_t v_src_113 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix112, p_fv->f_u->f_nodes.len, "fvec.lxl:776"))->f_a;
         int64_t t114 = f574_collections_HashMap_getOr(v_pbi_88->f_idxRole, &v_src_113, 0LL);
         bool c115 = (bool)(t114 == 1LL);
         if (c115) {
@@ -81603,7 +81603,7 @@ static struct S84_fvec_PostLoopInfo*f932_fvec_FVec_matchPostLoop(struct S82_fvec
           bool b117 = (bool)(t116 < p_fv->f_written.len);
           if (b117) {
             int64_t ix118 = v_l_103;
-            b117 = *((bool*)p_fv->f_written.data + rt_idx(ix118, p_fv->f_written.len, "fvec.lxl:759"));
+            b117 = *((bool*)p_fv->f_written.data + rt_idx(ix118, p_fv->f_written.len, "fvec.lxl:778"));
           }
           bool c119 = b117;
           if (c119) {
@@ -81620,7 +81620,7 @@ static struct S84_fvec_PostLoopInfo*f932_fvec_FVec_matchPostLoop(struct S82_fvec
         }
       }
       int64_t ix122 = v_l_103;
-      int64_t t123 = f89_ir_Ir_tk(p_fv->f_u, ((struct S36_ir_Local*)p_fv->f_u->f_locals.data + rt_idx(ix122, p_fv->f_u->f_locals.len, "fvec.lxl:765"))->f_ty);
+      int64_t t123 = f89_ir_Ir_tk(p_fv->f_u, ((struct S36_ir_Local*)p_fv->f_u->f_locals.data + rt_idx(ix122, p_fv->f_u->f_locals.len, "fvec.lxl:784"))->f_ty);
       bool c124 = (bool)(t123 == 13LL);
       if (c124) {
         int64_t t125 = f903_fvec_FVec_classifyPadd(p_fv, v_sn_99.f_b, &v_pbi_88, (bool)1LL);
@@ -81631,7 +81631,7 @@ static struct S84_fvec_PostLoopInfo*f932_fvec_FVec_matchPostLoop(struct S82_fvec
           bool b129 = (bool)(t128 < p_fv->f_written.len);
           if (b129) {
             int64_t ix130 = v_l_103;
-            b129 = *((bool*)p_fv->f_written.data + rt_idx(ix130, p_fv->f_written.len, "fvec.lxl:768"));
+            b129 = *((bool*)p_fv->f_written.data + rt_idx(ix130, p_fv->f_written.len, "fvec.lxl:787"));
           }
           bool c131 = b129;
           if (c131) {
@@ -81718,7 +81718,7 @@ static struct S84_fvec_PostLoopInfo*f932_fvec_FVec_matchPostLoop(struct S82_fvec
   int64_t end153 = v_m_57;
   for (int64_t v_j_154 = 0LL; v_j_154 < end153; v_j_154++) {
     int64_t ix155 = v_j_154;
-    f909_fvec_FVec_collectFieldAccess(p_fv, *((int64_t*)v_stmts_61.data + rt_idx(ix155, v_stmts_61.len, "fvec.lxl:788")), &v_pbi_88, (bool)0LL, (bool)0LL);
+    f909_fvec_FVec_collectFieldAccess(p_fv, *((int64_t*)v_stmts_61.data + rt_idx(ix155, v_stmts_61.len, "fvec.lxl:807")), &v_pbi_88, (bool)0LL, (bool)0LL);
   }
   bool v_hasW_156 = (bool)0LL;
   lxl_arr t157 = f910_collections_HashMap_keys(v_pbi_88->f_postWriteOffs);
@@ -81756,10 +81756,10 @@ static struct S84_fvec_PostLoopInfo*f932_fvec_FVec_matchPostLoop(struct S82_fvec
   int64_t end170 = v_m_57;
   for (int64_t v_j_171 = 0LL; v_j_171 < end170; v_j_171++) {
     int64_t ix172 = v_j_171;
-    bool c173 = (bool)(*((int64_t*)v_stmtKind_93.data + rt_idx(ix172, v_stmtKind_93.len, "fvec.lxl:801")) == 0LL);
+    bool c173 = (bool)(*((int64_t*)v_stmtKind_93.data + rt_idx(ix172, v_stmtKind_93.len, "fvec.lxl:820")) == 0LL);
     if (c173) {
       int64_t ix174 = v_j_171;
-      f936_fvec_FVec_collectOuterF64(p_fv, *((int64_t*)v_stmts_61.data + rt_idx(ix174, v_stmts_61.len, "fvec.lxl:801")), v_pbi_88, &v_outerF64_169);
+      f936_fvec_FVec_collectOuterF64(p_fv, *((int64_t*)v_stmts_61.data + rt_idx(ix174, v_stmts_61.len, "fvec.lxl:820")), v_pbi_88, &v_outerF64_169);
     }
   }
   struct S77_collections_HashMap*t175 = f853_std_newFastMap();
@@ -81799,7 +81799,7 @@ static void f936_fvec_FVec_collectOuterF64(struct S82_fvec_FVec*p_fv, int64_t p_
     return;
   }
   int64_t ix2 = p_e;
-  struct S32_ir_Node v_n_3 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix2, p_fv->f_u->f_nodes.len, "fvec.lxl:814"));
+  struct S32_ir_Node v_n_3 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix2, p_fv->f_u->f_nodes.len, "fvec.lxl:833"));
   int64_t v_k_4 = v_n_3.f_k;
   bool c5 = (bool)(v_k_4 == 4LL);
   if (c5) {
@@ -81807,7 +81807,7 @@ static void f936_fvec_FVec_collectOuterF64(struct S82_fvec_FVec*p_fv, int64_t p_
     bool b7 = (bool)!t6;
     if (b7) {
       int64_t ix8 = v_n_3.f_a;
-      int64_t t9 = f89_ir_Ir_tk(p_fv->f_u, ((struct S36_ir_Local*)p_fv->f_u->f_locals.data + rt_idx(ix8, p_fv->f_u->f_locals.len, "fvec.lxl:817"))->f_ty);
+      int64_t t9 = f89_ir_Ir_tk(p_fv->f_u, ((struct S36_ir_Local*)p_fv->f_u->f_locals.data + rt_idx(ix8, p_fv->f_u->f_locals.len, "fvec.lxl:836"))->f_ty);
       b7 = (bool)(t9 == 12LL);
     }
     bool b10 = b7;
@@ -81816,7 +81816,7 @@ static void f936_fvec_FVec_collectOuterF64(struct S82_fvec_FVec*p_fv, int64_t p_
       bool b12 = (bool)(t11 >= p_fv->f_written.len);
       if (!b12) {
         int64_t ix13 = v_n_3.f_a;
-        b12 = (bool)!*((bool*)p_fv->f_written.data + rt_idx(ix13, p_fv->f_written.len, "fvec.lxl:818"));
+        b12 = (bool)!*((bool*)p_fv->f_written.data + rt_idx(ix13, p_fv->f_written.len, "fvec.lxl:837"));
       }
       b10 = b12;
     }
@@ -81837,7 +81837,7 @@ static void f936_fvec_FVec_collectOuterF64(struct S82_fvec_FVec*p_fv, int64_t p_
   }
   lxl_slice t18 = k2_ir_KIDS;
   int64_t ix19 = v_k_4;
-  int64_t v_kd_20 = *((int64_t*)t18.data + rt_idx(ix19, t18.len, "fvec.lxl:824"));
+  int64_t v_kd_20 = *((int64_t*)t18.data + rt_idx(ix19, t18.len, "fvec.lxl:843"));
   bool c21 = (bool)(v_kd_20 == 1LL);
   if (c21) {
     f936_fvec_FVec_collectOuterF64(p_fv, v_n_3.f_a, p_pbi, p_out);
@@ -81884,12 +81884,12 @@ static bool f935_fvec_FVec_sameSliceData(struct S82_fvec_FVec*p_fv, int64_t p_hd
   bool c8 = b6;
   if (c8) {
     int64_t ix9 = p_hd1;
-    bool b10 = (bool)(*((int64_t*)p_fv->f_dataSlice.data + rt_idx(ix9, p_fv->f_dataSlice.len, "fvec.lxl:235")) >= 0LL);
+    bool b10 = (bool)(*((int64_t*)p_fv->f_dataSlice.data + rt_idx(ix9, p_fv->f_dataSlice.len, "fvec.lxl:254")) >= 0LL);
     if (b10) {
       int64_t ix11 = p_hd1;
-      int64_t t12 = *((int64_t*)p_fv->f_dataSlice.data + rt_idx(ix11, p_fv->f_dataSlice.len, "fvec.lxl:235"));
+      int64_t t12 = *((int64_t*)p_fv->f_dataSlice.data + rt_idx(ix11, p_fv->f_dataSlice.len, "fvec.lxl:254"));
       int64_t ix13 = p_hd2;
-      b10 = (bool)(t12 == *((int64_t*)p_fv->f_dataSlice.data + rt_idx(ix13, p_fv->f_dataSlice.len, "fvec.lxl:235")));
+      b10 = (bool)(t12 == *((int64_t*)p_fv->f_dataSlice.data + rt_idx(ix13, p_fv->f_dataSlice.len, "fvec.lxl:254")));
     }
     bool r14 = b10;
     return r14;
@@ -81953,14 +81953,14 @@ static int64_t f925_fvec_FVec_assign(struct S82_fvec_FVec**p_fv, int64_t p_lhs, 
 }
 static int64_t f924_fvec_FVec_cloneStmt(struct S82_fvec_FVec**p_fv, int64_t p_s, struct S83_fvec_BodyInfo*p_bi, struct S65_collections_HashMap**p_locMap, int64_t p_biLoc, int64_t p_bjLoc, struct S65_collections_HashMap*p_iFieldMap, lxl_str p_tag) {
   int64_t ix1 = p_s;
-  struct S32_ir_Node v_n_2 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix1, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:684"));
+  struct S32_ir_Node v_n_2 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix1, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:703"));
   bool c3 = (bool)(v_n_2.f_k == 40LL);
   if (c3) {
     int64_t v_oldL_4 = v_n_2.f_a;
     int64_t ix5 = v_oldL_4;
-    lxl_str t6 = rt_str_concat(((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix5, (*p_fv)->f_u->f_locals.len, "fvec.lxl:687"))->f_name, p_tag);
+    lxl_str t6 = rt_str_concat(((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix5, (*p_fv)->f_u->f_locals.len, "fvec.lxl:706"))->f_name, p_tag);
     int64_t ix7 = v_oldL_4;
-    int64_t t8 = f914_fvec_FVec_newLocal(p_fv, t6, ((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix7, (*p_fv)->f_u->f_locals.len, "fvec.lxl:687"))->f_ty);
+    int64_t t8 = f914_fvec_FVec_newLocal(p_fv, t6, ((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix7, (*p_fv)->f_u->f_locals.len, "fvec.lxl:706"))->f_ty);
     int64_t v_nl_9 = t8;
     rt_str_drop(t6);
     f575_collections_HashMap_put(p_locMap, v_oldL_4, v_nl_9);
@@ -81989,7 +81989,7 @@ static int64_t f938_fvec_FVec_cloneExpr(struct S82_fvec_FVec**p_fv, int64_t p_e,
     return r2;
   }
   int64_t ix3 = p_e;
-  struct S32_ir_Node v_n_4 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix3, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:646"));
+  struct S32_ir_Node v_n_4 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix3, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:665"));
   int64_t v_k_5 = v_n_4.f_k;
   bool b6 = (bool)(v_k_5 == 1LL);
   if (!b6) {
@@ -82018,7 +82018,7 @@ static int64_t f938_fvec_FVec_cloneExpr(struct S82_fvec_FVec**p_fv, int64_t p_e,
   bool c19 = b17;
   if (c19) {
     int64_t ix20 = v_n_4.f_a;
-    int64_t v_p_21 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix20, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:657"))->f_a;
+    int64_t v_p_21 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix20, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:676"))->f_a;
     int64_t t22 = f939_fvec_FVec_classifyPtrRO(*p_fv, v_p_21, p_bi);
     int64_t v_role_23 = t22;
     bool c24 = (bool)(v_role_23 == 1LL);
@@ -82083,7 +82083,7 @@ static int64_t f939_fvec_FVec_classifyPtrRO(struct S82_fvec_FVec*p_fv, int64_t p
     return r2;
   }
   int64_t ix3 = p_e;
-  struct S32_ir_Node v_n_4 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix3, p_fv->f_u->f_nodes.len, "fvec.lxl:609"));
+  struct S32_ir_Node v_n_4 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix3, p_fv->f_u->f_nodes.len, "fvec.lxl:628"));
   bool c5 = (bool)(v_n_4.f_k == 4LL);
   if (c5) {
     int64_t t6 = f574_collections_HashMap_getOr(p_bi->f_ptrRole, &v_n_4.f_a, 0LL);
@@ -82098,7 +82098,7 @@ static int64_t f939_fvec_FVec_classifyPtrRO(struct S82_fvec_FVec*p_fv, int64_t p
   bool c10 = b8;
   if (c10) {
     int64_t ix11 = v_n_4.f_a;
-    int64_t v_pLoc_12 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix11, p_fv->f_u->f_nodes.len, "fvec.lxl:612"))->f_a;
+    int64_t v_pLoc_12 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix11, p_fv->f_u->f_nodes.len, "fvec.lxl:631"))->f_a;
     int64_t t13 = f574_collections_HashMap_getOr(p_bi->f_ptrRole, &v_pLoc_12, 0LL);
     int64_t v_r_14 = t13;
     bool c15 = (bool)(v_r_14 != 0LL);
@@ -82116,7 +82116,7 @@ static int64_t f939_fvec_FVec_classifyPtrRO(struct S82_fvec_FVec*p_fv, int64_t p
 }
 static int64_t f940_fvec_FVec_classifyPaddRO(struct S82_fvec_FVec*p_fv, int64_t p_e, struct S83_fvec_BodyInfo*p_bi) {
   int64_t ix1 = p_e;
-  struct S32_ir_Node v_n_2 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix1, p_fv->f_u->f_nodes.len, "fvec.lxl:595"));
+  struct S32_ir_Node v_n_2 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix1, p_fv->f_u->f_nodes.len, "fvec.lxl:614"));
   bool b3 = (bool)(v_n_2.f_k != 24LL);
   if (!b3) {
     int64_t t4 = f89_ir_Ir_tk(p_fv->f_u, v_n_2.f_ty);
@@ -82128,7 +82128,7 @@ static int64_t f940_fvec_FVec_classifyPaddRO(struct S82_fvec_FVec*p_fv, int64_t 
     return r6;
   }
   int64_t ix7 = v_n_2.f_ty;
-  int64_t v_ety_8 = ((struct S33_ir_Ty*)p_fv->f_u->f_tys.data + rt_idx(ix7, p_fv->f_u->f_tys.len, "fvec.lxl:597"))->f_base;
+  int64_t v_ety_8 = ((struct S33_ir_Ty*)p_fv->f_u->f_tys.data + rt_idx(ix7, p_fv->f_u->f_tys.len, "fvec.lxl:616"))->f_base;
   bool b9 = (bool)(v_ety_8 != p_bi->f_elemTy);
   if (!b9) {
     b9 = (bool)(v_n_2.f_v != p_bi->f_elemSz);
@@ -82143,13 +82143,13 @@ static int64_t f940_fvec_FVec_classifyPaddRO(struct S82_fvec_FVec*p_fv, int64_t 
   bool c14 = (bool)(t13 == 12LL);
   if (c14) {
     int64_t ix15 = v_base_12;
-    v_base_12 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix15, p_fv->f_u->f_nodes.len, "fvec.lxl:600"))->f_a;
+    v_base_12 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix15, p_fv->f_u->f_nodes.len, "fvec.lxl:619"))->f_a;
   }
   int64_t t16 = f84_ir_Ir_nk(p_fv->f_u, v_base_12);
   bool b17 = (bool)(t16 != 4LL);
   if (!b17) {
     int64_t ix18 = v_base_12;
-    b17 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix18, p_fv->f_u->f_nodes.len, "fvec.lxl:601"))->f_a != p_bi->f_hd);
+    b17 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix18, p_fv->f_u->f_nodes.len, "fvec.lxl:620"))->f_a != p_bi->f_hd);
   }
   bool c19 = b17;
   if (c19) {
@@ -82163,7 +82163,7 @@ static int64_t f940_fvec_FVec_classifyPaddRO(struct S82_fvec_FVec*p_fv, int64_t 
     return r23;
   }
   int64_t ix24 = v_n_2.f_b;
-  int64_t v_idxL_25 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix24, p_fv->f_u->f_nodes.len, "fvec.lxl:603"))->f_a;
+  int64_t v_idxL_25 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix24, p_fv->f_u->f_nodes.len, "fvec.lxl:622"))->f_a;
   int64_t t26 = f574_collections_HashMap_getOr(p_bi->f_idxRole, &v_idxL_25, 0LL);
   int64_t r27 = t26;
   return r27;
@@ -82177,7 +82177,7 @@ static int64_t f923_fvec_FVec_member(struct S82_fvec_FVec**p_fv, int64_t p_s, in
 static int64_t f922_fvec_FVec_deref(struct S82_fvec_FVec**p_fv, int64_t p_p) {
   int64_t t1 = f114_ir_Ir_nty((*p_fv)->f_u, p_p);
   int64_t ix2 = t1;
-  int64_t v_elemTy_3 = ((struct S33_ir_Ty*)(*p_fv)->f_u->f_tys.data + rt_idx(ix2, (*p_fv)->f_u->f_tys.len, "fvec.lxl:93"))->f_base;
+  int64_t v_elemTy_3 = ((struct S33_ir_Ty*)(*p_fv)->f_u->f_tys.data + rt_idx(ix2, (*p_fv)->f_u->f_tys.len, "fvec.lxl:95"))->f_base;
   struct S32_ir_Node t4 = (struct S32_ir_Node){.f_k = 9LL, .f_ty = v_elemTy_3, .f_line = 0LL, .f_a = p_p, .f_b = 0LL, .f_c = 0LL, .f_d = 0LL, .f_v = 0LL};
   int64_t t5 = f899_fvec_FVec_add(p_fv, t4);
   int64_t r6 = t5;
@@ -82222,7 +82222,7 @@ static int64_t f916_fvec_FVec_intC(struct S82_fvec_FVec**p_fv, int64_t p_v) {
 }
 static int64_t f915_fvec_FVec_loc(struct S82_fvec_FVec**p_fv, int64_t p_l) {
   int64_t ix1 = p_l;
-  struct S32_ir_Node t2 = (struct S32_ir_Node){.f_k = 4LL, .f_ty = ((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix1, (*p_fv)->f_u->f_locals.len, "fvec.lxl:72"))->f_ty, .f_line = 0LL, .f_a = p_l, .f_b = 0LL, .f_c = 0LL, .f_d = 0LL, .f_v = 0LL};
+  struct S32_ir_Node t2 = (struct S32_ir_Node){.f_k = 4LL, .f_ty = ((struct S36_ir_Local*)(*p_fv)->f_u->f_locals.data + rt_idx(ix1, (*p_fv)->f_u->f_locals.len, "fvec.lxl:74"))->f_ty, .f_line = 0LL, .f_a = p_l, .f_b = 0LL, .f_c = 0LL, .f_d = 0LL, .f_v = 0LL};
   int64_t t3 = f899_fvec_FVec_add(p_fv, t2);
   int64_t r4 = t3;
   return r4;
@@ -82232,7 +82232,7 @@ static int64_t f914_fvec_FVec_newLocal(struct S82_fvec_FVec**p_fv, lxl_str p_nam
   struct S36_ir_Local t2 = (struct S36_ir_Local){.f_name = t1, .f_ty = p_ty};
   struct S36_ir_Local ap3 = t2;
   *(struct S36_ir_Local*)rt_arr_push(&(*p_fv)->f_u->f_locals, 24ULL) = ap3;
-  int64_t r4 = rt_sub_int((*p_fv)->f_u->f_locals.len, 1LL, "fvec.lxl:68");
+  int64_t r4 = rt_sub_int((*p_fv)->f_u->f_locals.len, 1LL, "fvec.lxl:70");
   return r4;
 }
 static int64_t f913_ir_Ir_arrOf(struct S8_ir_Ir**p_p, int64_t p_t, int64_t p_n) {
@@ -82250,7 +82250,7 @@ static void f912_fvec_FVec_collectIOffs(struct S82_fvec_FVec*p_fv, int64_t p_e, 
     return;
   }
   int64_t ix2 = p_e;
-  struct S32_ir_Node v_n_3 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix2, p_fv->f_u->f_nodes.len, "fvec.lxl:622"));
+  struct S32_ir_Node v_n_3 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix2, p_fv->f_u->f_nodes.len, "fvec.lxl:641"));
   int64_t v_k_4 = v_n_3.f_k;
   bool b5 = (bool)(v_k_4 == 8LL);
   if (b5) {
@@ -82260,7 +82260,7 @@ static void f912_fvec_FVec_collectIOffs(struct S82_fvec_FVec*p_fv, int64_t p_e, 
   bool c7 = b5;
   if (c7) {
     int64_t ix8 = v_n_3.f_a;
-    int64_t t9 = f939_fvec_FVec_classifyPtrRO(p_fv, ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix8, p_fv->f_u->f_nodes.len, "fvec.lxl:625"))->f_a, p_bi);
+    int64_t t9 = f939_fvec_FVec_classifyPtrRO(p_fv, ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix8, p_fv->f_u->f_nodes.len, "fvec.lxl:644"))->f_a, p_bi);
     bool c10 = (bool)(t9 == 1LL);
     if (c10) {
       f864_collections_HashMap_put(p_out, v_n_3.f_v, (bool)1LL);
@@ -82269,7 +82269,7 @@ static void f912_fvec_FVec_collectIOffs(struct S82_fvec_FVec*p_fv, int64_t p_e, 
   }
   lxl_slice t11 = k2_ir_KIDS;
   int64_t ix12 = v_k_4;
-  int64_t v_kd_13 = *((int64_t*)t11.data + rt_idx(ix12, t11.len, "fvec.lxl:628"));
+  int64_t v_kd_13 = *((int64_t*)t11.data + rt_idx(ix12, t11.len, "fvec.lxl:647"));
   bool c14 = (bool)(v_kd_13 == 1LL);
   if (c14) {
     f912_fvec_FVec_collectIOffs(p_fv, v_n_3.f_a, p_bi, p_out);
@@ -82309,7 +82309,7 @@ static void f911_fvec_FVec_collectInnerRefs(struct S82_fvec_FVec*p_fv, int64_t p
     return;
   }
   int64_t ix2 = p_e;
-  struct S32_ir_Node v_n_3 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix2, p_fv->f_u->f_nodes.len, "fvec.lxl:553"));
+  struct S32_ir_Node v_n_3 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix2, p_fv->f_u->f_nodes.len, "fvec.lxl:572"));
   int64_t v_k_4 = v_n_3.f_k;
   bool c5 = (bool)(v_k_4 == 4LL);
   if (c5) {
@@ -82341,7 +82341,7 @@ static void f911_fvec_FVec_collectInnerRefs(struct S82_fvec_FVec*p_fv, int64_t p
   }
   lxl_slice t15 = k2_ir_KIDS;
   int64_t ix16 = v_k_4;
-  int64_t v_kd_17 = *((int64_t*)t15.data + rt_idx(ix16, t15.len, "fvec.lxl:565"));
+  int64_t v_kd_17 = *((int64_t*)t15.data + rt_idx(ix16, t15.len, "fvec.lxl:584"));
   bool c18 = (bool)(v_kd_17 == 1LL);
   if (c18) {
     f911_fvec_FVec_collectInnerRefs(p_fv, v_n_3.f_a, p_bi, p_out);
@@ -82394,7 +82394,7 @@ static void f909_fvec_FVec_collectFieldAccess(struct S82_fvec_FVec*p_fv, int64_t
     return;
   }
   int64_t ix2 = p_e;
-  struct S32_ir_Node v_n_3 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix2, p_fv->f_u->f_nodes.len, "fvec.lxl:510"));
+  struct S32_ir_Node v_n_3 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix2, p_fv->f_u->f_nodes.len, "fvec.lxl:529"));
   int64_t v_k_4 = v_n_3.f_k;
   bool b5 = (bool)(v_k_4 == 8LL);
   if (b5) {
@@ -82404,7 +82404,7 @@ static void f909_fvec_FVec_collectFieldAccess(struct S82_fvec_FVec*p_fv, int64_t
   bool c7 = b5;
   if (c7) {
     int64_t ix8 = v_n_3.f_a;
-    int64_t v_p_9 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix8, p_fv->f_u->f_nodes.len, "fvec.lxl:513"))->f_a;
+    int64_t v_p_9 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix8, p_fv->f_u->f_nodes.len, "fvec.lxl:532"))->f_a;
     int64_t t10 = f941_fvec_FVec_classifyPtr(p_fv, v_p_9, p_bi, (bool)0LL);
     int64_t v_role_11 = t10;
     int64_t v_off_12 = v_n_3.f_v;
@@ -82445,7 +82445,7 @@ static void f909_fvec_FVec_collectFieldAccess(struct S82_fvec_FVec*p_fv, int64_t
   }
   lxl_slice t21 = k2_ir_KIDS;
   int64_t ix22 = v_k_4;
-  int64_t v_kd_23 = *((int64_t*)t21.data + rt_idx(ix22, t21.len, "fvec.lxl:535"));
+  int64_t v_kd_23 = *((int64_t*)t21.data + rt_idx(ix22, t21.len, "fvec.lxl:554"));
   bool c24 = (bool)(v_kd_23 == 1LL);
   if (c24) {
     f909_fvec_FVec_collectFieldAccess(p_fv, v_n_3.f_a, p_bi, p_isPre, (bool)0LL);
@@ -82486,7 +82486,7 @@ static int64_t f941_fvec_FVec_classifyPtr(struct S82_fvec_FVec*p_fv, int64_t p_e
     return r2;
   }
   int64_t ix3 = p_e;
-  struct S32_ir_Node v_n_4 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix3, p_fv->f_u->f_nodes.len, "fvec.lxl:400"));
+  struct S32_ir_Node v_n_4 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix3, p_fv->f_u->f_nodes.len, "fvec.lxl:419"));
   bool c5 = (bool)(v_n_4.f_k == 4LL);
   if (c5) {
     int64_t t6 = f574_collections_HashMap_getOr((*p_bi)->f_ptrRole, &v_n_4.f_a, 0LL);
@@ -82501,7 +82501,7 @@ static int64_t f941_fvec_FVec_classifyPtr(struct S82_fvec_FVec*p_fv, int64_t p_e
   bool c10 = b8;
   if (c10) {
     int64_t ix11 = v_n_4.f_a;
-    int64_t v_pLoc_12 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix11, p_fv->f_u->f_nodes.len, "fvec.lxl:405"))->f_a;
+    int64_t v_pLoc_12 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix11, p_fv->f_u->f_nodes.len, "fvec.lxl:424"))->f_a;
     bool t13 = f906_collections_HashMap_getOr((*p_bi)->f_innerDecl, &v_pLoc_12, (bool)0LL);
     bool c14 = (bool)!t13;
     if (c14) {
@@ -82552,7 +82552,7 @@ static int64_t f908_fvec_BodyInfo_fCanon(struct S83_fvec_BodyInfo*p_bi, int64_t 
       break;
     }
     v_cur_1 = v_nxt_5;
-    v_hops_2 = rt_add_int(v_hops_2, 1LL, "fvec.lxl:391");
+    v_hops_2 = rt_add_int(v_hops_2, 1LL, "fvec.lxl:410");
   }
   int64_t r7 = v_cur_1;
   return r7;
@@ -82564,7 +82564,7 @@ static int64_t f907_fvec_FVec_isLoopInvariantNum(struct S82_fvec_FVec*p_fv, int6
     return r2;
   }
   int64_t ix3 = p_e;
-  struct S32_ir_Node v_n_4 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix3, p_fv->f_u->f_nodes.len, "fvec.lxl:583"));
+  struct S32_ir_Node v_n_4 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix3, p_fv->f_u->f_nodes.len, "fvec.lxl:602"));
   bool c5 = (bool)(v_n_4.f_k == 2LL);
   if (c5) {
     int64_t r6 = p_e;
@@ -82583,7 +82583,7 @@ static int64_t f907_fvec_FVec_isLoopInvariantNum(struct S82_fvec_FVec*p_fv, int6
     bool b13 = b11;
     if (b13) {
       int64_t ix14 = v_root_9;
-      int64_t t15 = f89_ir_Ir_tk(p_fv->f_u, ((struct S36_ir_Local*)p_fv->f_u->f_locals.data + rt_idx(ix14, p_fv->f_u->f_locals.len, "fvec.lxl:587"))->f_ty);
+      int64_t t15 = f89_ir_Ir_tk(p_fv->f_u, ((struct S36_ir_Local*)p_fv->f_u->f_locals.data + rt_idx(ix14, p_fv->f_u->f_locals.len, "fvec.lxl:606"))->f_ty);
       b13 = (bool)(t15 == 12LL);
     }
     bool c16 = b13;
@@ -82625,7 +82625,7 @@ static int64_t f905_fvec_FVec_isSqrtCall(struct S82_fvec_FVec*p_fv, int64_t p_e)
     return r2;
   }
   int64_t ix3 = p_e;
-  struct S32_ir_Node v_n_4 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix3, p_fv->f_u->f_nodes.len, "fvec.lxl:340"));
+  struct S32_ir_Node v_n_4 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix3, p_fv->f_u->f_nodes.len, "fvec.lxl:359"));
   bool b5 = (bool)(v_n_4.f_k != 7LL);
   if (!b5) {
     int64_t t6 = f79_ir_Ir_listLen(p_fv->f_u, v_n_4.f_b);
@@ -82646,7 +82646,7 @@ static int64_t f905_fvec_FVec_isSqrtCall(struct S82_fvec_FVec*p_fv, int64_t p_e)
   bool b13 = (bool)(t12 != 11LL);
   if (!b13) {
     int64_t ix14 = v_c_11;
-    int64_t t15 = f84_ir_Ir_nk(p_fv->f_u, ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix14, p_fv->f_u->f_nodes.len, "fvec.lxl:343"))->f_a);
+    int64_t t15 = f84_ir_Ir_nk(p_fv->f_u, ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix14, p_fv->f_u->f_nodes.len, "fvec.lxl:362"))->f_a);
     b13 = (bool)(t15 != 6LL);
   }
   bool c16 = b13;
@@ -82655,13 +82655,13 @@ static int64_t f905_fvec_FVec_isSqrtCall(struct S82_fvec_FVec*p_fv, int64_t p_e)
     return r17;
   }
   int64_t ix18 = v_c_11;
-  int64_t ix19 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix18, p_fv->f_u->f_nodes.len, "fvec.lxl:344"))->f_a;
-  int64_t v_f_20 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix19, p_fv->f_u->f_nodes.len, "fvec.lxl:344"))->f_a;
+  int64_t ix19 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix18, p_fv->f_u->f_nodes.len, "fvec.lxl:363"))->f_a;
+  int64_t v_f_20 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix19, p_fv->f_u->f_nodes.len, "fvec.lxl:363"))->f_a;
   int64_t ix21 = v_f_20;
-  bool b22 = (bool)((*((struct S31_ir_Func**)p_fv->f_u->f_funcs.data + rt_idx(ix21, p_fv->f_u->f_funcs.len, "fvec.lxl:345")))->f_body >= 0LL);
+  bool b22 = (bool)((*((struct S31_ir_Func**)p_fv->f_u->f_funcs.data + rt_idx(ix21, p_fv->f_u->f_funcs.len, "fvec.lxl:364")))->f_body >= 0LL);
   if (!b22) {
     int64_t ix23 = v_f_20;
-    b22 = (bool)!rt_str_eq((*((struct S31_ir_Func**)p_fv->f_u->f_funcs.data + rt_idx(ix23, p_fv->f_u->f_funcs.len, "fvec.lxl:345")))->f_asmName, sl652);
+    b22 = (bool)!rt_str_eq((*((struct S31_ir_Func**)p_fv->f_u->f_funcs.data + rt_idx(ix23, p_fv->f_u->f_funcs.len, "fvec.lxl:364")))->f_asmName, sl652);
   }
   bool c24 = b22;
   if (c24) {
@@ -82682,7 +82682,7 @@ static bool f904_fvec_FVec_validateExpr(struct S82_fvec_FVec*p_fv, int64_t p_e, 
     return r2;
   }
   int64_t ix3 = p_e;
-  struct S32_ir_Node v_n_4 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix3, p_fv->f_u->f_nodes.len, "fvec.lxl:453"));
+  struct S32_ir_Node v_n_4 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix3, p_fv->f_u->f_nodes.len, "fvec.lxl:472"));
   int64_t v_k_5 = v_n_4.f_k;
   bool b6 = (bool)(v_k_5 == 1LL);
   if (!b6) {
@@ -82730,7 +82730,7 @@ static bool f904_fvec_FVec_validateExpr(struct S82_fvec_FVec*p_fv, int64_t p_e, 
       return r25;
     }
     int64_t ix26 = v_n_4.f_a;
-    int64_t v_p_27 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix26, p_fv->f_u->f_nodes.len, "fvec.lxl:468"))->f_a;
+    int64_t v_p_27 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix26, p_fv->f_u->f_nodes.len, "fvec.lxl:487"))->f_a;
     int64_t t28 = f941_fvec_FVec_classifyPtr(p_fv, v_p_27, p_bi, (bool)1LL);
     int64_t v_role_29 = t28;
     bool c30 = (bool)(v_role_29 == 0LL);
@@ -82753,7 +82753,7 @@ static bool f904_fvec_FVec_validateExpr(struct S82_fvec_FVec*p_fv, int64_t p_e, 
         return r38;
       }
       int64_t ix39 = p_stmtIdx;
-      *((bool*)(*p_bi)->f_fieldWriteStmt.data + rt_idx(ix39, (*p_bi)->f_fieldWriteStmt.len, "fvec.lxl:476")) = (bool)1LL;
+      *((bool*)(*p_bi)->f_fieldWriteStmt.data + rt_idx(ix39, (*p_bi)->f_fieldWriteStmt.len, "fvec.lxl:495")) = (bool)1LL;
       bool t40 = f904_fvec_FVec_validateExpr(p_fv, v_n_4.f_b, p_bi, p_stmtIdx, (bool)0LL);
       bool r41 = t40;
       return r41;
@@ -82762,7 +82762,7 @@ static bool f904_fvec_FVec_validateExpr(struct S82_fvec_FVec*p_fv, int64_t p_e, 
     bool c43 = (bool)(t42 == 4LL);
     if (c43) {
       int64_t ix44 = v_n_4.f_a;
-      int64_t v_l_45 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix44, p_fv->f_u->f_nodes.len, "fvec.lxl:480"))->f_a;
+      int64_t v_l_45 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix44, p_fv->f_u->f_nodes.len, "fvec.lxl:499"))->f_a;
       bool t46 = f906_collections_HashMap_getOr((*p_bi)->f_innerDecl, &v_l_45, (bool)0LL);
       bool c47 = (bool)!t46;
       if (c47) {
@@ -82839,7 +82839,7 @@ static bool f904_fvec_FVec_validateExpr(struct S82_fvec_FVec*p_fv, int64_t p_e, 
     }
     (*p_bi)->f_sqrtStmt = p_stmtIdx;
     int64_t ix82 = v_arg_74;
-    int64_t t83 = f908_fvec_BodyInfo_fCanon(*p_bi, ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix82, p_fv->f_u->f_nodes.len, "fvec.lxl:502"))->f_a);
+    int64_t t83 = f908_fvec_BodyInfo_fCanon(*p_bi, ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix82, p_fv->f_u->f_nodes.len, "fvec.lxl:521"))->f_a);
     (*p_bi)->f_sqrtArgLocal = t83;
     bool r84 = (bool)1LL;
     return r84;
@@ -82849,7 +82849,7 @@ static bool f904_fvec_FVec_validateExpr(struct S82_fvec_FVec*p_fv, int64_t p_e, 
 }
 static int64_t f903_fvec_FVec_classifyPadd(struct S82_fvec_FVec*p_fv, int64_t p_e, struct S83_fvec_BodyInfo**p_bi, bool p_rec) {
   int64_t ix1 = p_e;
-  struct S32_ir_Node v_n_2 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix1, p_fv->f_u->f_nodes.len, "fvec.lxl:420"));
+  struct S32_ir_Node v_n_2 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix1, p_fv->f_u->f_nodes.len, "fvec.lxl:439"));
   bool b3 = (bool)(v_n_2.f_k != 24LL);
   if (!b3) {
     int64_t t4 = f89_ir_Ir_tk(p_fv->f_u, v_n_2.f_ty);
@@ -82861,7 +82861,7 @@ static int64_t f903_fvec_FVec_classifyPadd(struct S82_fvec_FVec*p_fv, int64_t p_
     return r6;
   }
   int64_t ix7 = v_n_2.f_ty;
-  int64_t v_ety_8 = ((struct S33_ir_Ty*)p_fv->f_u->f_tys.data + rt_idx(ix7, p_fv->f_u->f_tys.len, "fvec.lxl:422"))->f_base;
+  int64_t v_ety_8 = ((struct S33_ir_Ty*)p_fv->f_u->f_tys.data + rt_idx(ix7, p_fv->f_u->f_tys.len, "fvec.lxl:441"))->f_base;
   int64_t t9 = f89_ir_Ir_tk(p_fv->f_u, v_ety_8);
   bool c10 = (bool)(t9 != 15LL);
   if (c10) {
@@ -82884,7 +82884,7 @@ static int64_t f903_fvec_FVec_classifyPadd(struct S82_fvec_FVec*p_fv, int64_t p_
   bool c19 = (bool)(t18 == 12LL);
   if (c19) {
     int64_t ix20 = v_base_17;
-    v_base_17 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix20, p_fv->f_u->f_nodes.len, "fvec.lxl:428"))->f_a;
+    v_base_17 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix20, p_fv->f_u->f_nodes.len, "fvec.lxl:447"))->f_a;
   }
   int64_t t21 = f84_ir_Ir_nk(p_fv->f_u, v_base_17);
   bool c22 = (bool)(t21 != 4LL);
@@ -82893,7 +82893,7 @@ static int64_t f903_fvec_FVec_classifyPadd(struct S82_fvec_FVec*p_fv, int64_t p_
     return r23;
   }
   int64_t ix24 = v_base_17;
-  int64_t v_hdL_25 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix24, p_fv->f_u->f_nodes.len, "fvec.lxl:430"))->f_a;
+  int64_t v_hdL_25 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix24, p_fv->f_u->f_nodes.len, "fvec.lxl:449"))->f_a;
   bool t26 = f906_collections_HashMap_getOr((*p_bi)->f_innerDecl, &v_hdL_25, (bool)0LL);
   bool b27 = t26;
   if (!b27) {
@@ -82912,7 +82912,7 @@ static int64_t f903_fvec_FVec_classifyPadd(struct S82_fvec_FVec*p_fv, int64_t p_
     return r33;
   }
   int64_t ix34 = v_n_2.f_b;
-  int64_t v_idxL_35 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix34, p_fv->f_u->f_nodes.len, "fvec.lxl:433"))->f_a;
+  int64_t v_idxL_35 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix34, p_fv->f_u->f_nodes.len, "fvec.lxl:452"))->f_a;
   int64_t t36 = f574_collections_HashMap_getOr((*p_bi)->f_idxRole, &v_idxL_35, 0LL);
   int64_t v_role_37 = t36;
   bool c38 = (bool)(v_role_37 == 0LL);
@@ -82971,9 +82971,9 @@ static bool f902_fvec_FVec_sameBound(struct S82_fvec_FVec*p_fv, int64_t p_a, int
   bool c4 = b2;
   if (c4) {
     int64_t ix5 = p_a;
-    int64_t t6 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix5, p_fv->f_u->f_nodes.len, "fvec.lxl:352"))->f_v;
+    int64_t t6 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix5, p_fv->f_u->f_nodes.len, "fvec.lxl:371"))->f_v;
     int64_t ix7 = p_b;
-    bool r8 = (bool)(t6 == ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix7, p_fv->f_u->f_nodes.len, "fvec.lxl:352"))->f_v);
+    bool r8 = (bool)(t6 == ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix7, p_fv->f_u->f_nodes.len, "fvec.lxl:371"))->f_v);
     return r8;
   }
   int64_t t9 = f84_ir_Ir_nk(p_fv->f_u, p_a);
@@ -82985,9 +82985,9 @@ static bool f902_fvec_FVec_sameBound(struct S82_fvec_FVec*p_fv, int64_t p_a, int
   bool c12 = b10;
   if (c12) {
     int64_t ix13 = p_a;
-    int64_t t14 = f942_fvec_FVec_canonLoc(p_fv, ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix13, p_fv->f_u->f_nodes.len, "fvec.lxl:355"))->f_a);
+    int64_t t14 = f942_fvec_FVec_canonLoc(p_fv, ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix13, p_fv->f_u->f_nodes.len, "fvec.lxl:374"))->f_a);
     int64_t ix15 = p_b;
-    int64_t t16 = f942_fvec_FVec_canonLoc(p_fv, ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix15, p_fv->f_u->f_nodes.len, "fvec.lxl:355"))->f_a);
+    int64_t t16 = f942_fvec_FVec_canonLoc(p_fv, ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix15, p_fv->f_u->f_nodes.len, "fvec.lxl:374"))->f_a);
     bool r17 = (bool)(t14 == t16);
     return r17;
   }
@@ -83006,7 +83006,7 @@ static int64_t f942_fvec_FVec_canonLoc(struct S82_fvec_FVec*p_fv, int64_t p_l) {
     bool b5 = b3;
     if (b5) {
       int64_t ix6 = v_cur_1;
-      b5 = (bool)(*((int64_t*)p_fv->f_copyOf.data + rt_idx(ix6, p_fv->f_copyOf.len, "fvec.lxl:225")) >= 0LL);
+      b5 = (bool)(*((int64_t*)p_fv->f_copyOf.data + rt_idx(ix6, p_fv->f_copyOf.len, "fvec.lxl:244")) >= 0LL);
     }
     bool b7 = b5;
     if (b7) {
@@ -83017,8 +83017,8 @@ static int64_t f942_fvec_FVec_canonLoc(struct S82_fvec_FVec*p_fv, int64_t p_l) {
       break;
     }
     int64_t ix9 = v_cur_1;
-    v_cur_1 = *((int64_t*)p_fv->f_copyOf.data + rt_idx(ix9, p_fv->f_copyOf.len, "fvec.lxl:226"));
-    v_hops_2 = rt_add_int(v_hops_2, 1LL, "fvec.lxl:227");
+    v_cur_1 = *((int64_t*)p_fv->f_copyOf.data + rt_idx(ix9, p_fv->f_copyOf.len, "fvec.lxl:245"));
+    v_hops_2 = rt_add_int(v_hops_2, 1LL, "fvec.lxl:246");
   }
   int64_t r10 = v_cur_1;
   return r10;
@@ -83030,7 +83030,7 @@ static bool f901_fvec_FVec_isIvPlusOne(struct S82_fvec_FVec*p_fv, int64_t p_e, i
     return r2;
   }
   int64_t ix3 = p_e;
-  struct S32_ir_Node v_n_4 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix3, p_fv->f_u->f_nodes.len, "fvec.lxl:318"));
+  struct S32_ir_Node v_n_4 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix3, p_fv->f_u->f_nodes.len, "fvec.lxl:337"));
   bool b5 = (bool)(v_n_4.f_k == 13LL);
   if (b5) {
     b5 = (bool)(v_n_4.f_v == 0LL);
@@ -83041,7 +83041,7 @@ static bool f901_fvec_FVec_isIvPlusOne(struct S82_fvec_FVec*p_fv, int64_t p_e, i
     bool b8 = (bool)(t7 == 4LL);
     if (b8) {
       int64_t ix9 = v_n_4.f_a;
-      b8 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix9, p_fv->f_u->f_nodes.len, "fvec.lxl:320"))->f_a == p_iv);
+      b8 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix9, p_fv->f_u->f_nodes.len, "fvec.lxl:339"))->f_a == p_iv);
     }
     bool b10 = b8;
     if (b10) {
@@ -83051,7 +83051,7 @@ static bool f901_fvec_FVec_isIvPlusOne(struct S82_fvec_FVec*p_fv, int64_t p_e, i
     bool b12 = b10;
     if (b12) {
       int64_t ix13 = v_n_4.f_b;
-      b12 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix13, p_fv->f_u->f_nodes.len, "fvec.lxl:320"))->f_v == 1LL);
+      b12 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix13, p_fv->f_u->f_nodes.len, "fvec.lxl:339"))->f_v == 1LL);
     }
     bool c14 = b12;
     if (c14) {
@@ -83062,7 +83062,7 @@ static bool f901_fvec_FVec_isIvPlusOne(struct S82_fvec_FVec*p_fv, int64_t p_e, i
     bool b17 = (bool)(t16 == 4LL);
     if (b17) {
       int64_t ix18 = v_n_4.f_b;
-      b17 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix18, p_fv->f_u->f_nodes.len, "fvec.lxl:321"))->f_a == p_iv);
+      b17 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix18, p_fv->f_u->f_nodes.len, "fvec.lxl:340"))->f_a == p_iv);
     }
     bool b19 = b17;
     if (b19) {
@@ -83072,7 +83072,7 @@ static bool f901_fvec_FVec_isIvPlusOne(struct S82_fvec_FVec*p_fv, int64_t p_e, i
     bool b21 = b19;
     if (b21) {
       int64_t ix22 = v_n_4.f_a;
-      b21 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix22, p_fv->f_u->f_nodes.len, "fvec.lxl:321"))->f_v == 1LL);
+      b21 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix22, p_fv->f_u->f_nodes.len, "fvec.lxl:340"))->f_v == 1LL);
     }
     bool c23 = b21;
     if (c23) {
@@ -83092,16 +83092,16 @@ static bool f901_fvec_FVec_isIvPlusOne(struct S82_fvec_FVec*p_fv, int64_t p_e, i
     bool b30 = (bool)(t29 == 11LL);
     if (b30) {
       int64_t ix31 = v_c_28;
-      int64_t t32 = f84_ir_Ir_nk(p_fv->f_u, ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix31, p_fv->f_u->f_nodes.len, "fvec.lxl:325"))->f_a);
+      int64_t t32 = f84_ir_Ir_nk(p_fv->f_u, ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix31, p_fv->f_u->f_nodes.len, "fvec.lxl:344"))->f_a);
       b30 = (bool)(t32 == 6LL);
     }
     bool c33 = b30;
     if (c33) {
       int64_t ix34 = v_c_28;
-      int64_t ix35 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix34, p_fv->f_u->f_nodes.len, "fvec.lxl:326"))->f_a;
-      int64_t v_fnId_36 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix35, p_fv->f_u->f_nodes.len, "fvec.lxl:326"))->f_a;
+      int64_t ix35 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix34, p_fv->f_u->f_nodes.len, "fvec.lxl:345"))->f_a;
+      int64_t v_fnId_36 = ((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix35, p_fv->f_u->f_nodes.len, "fvec.lxl:345"))->f_a;
       int64_t ix37 = v_fnId_36;
-      bool c38 = rt_str_eq((*((struct S31_ir_Func**)p_fv->f_u->f_funcs.data + rt_idx(ix37, p_fv->f_u->f_funcs.len, "fvec.lxl:327")))->f_name, sl403);
+      bool c38 = rt_str_eq((*((struct S31_ir_Func**)p_fv->f_u->f_funcs.data + rt_idx(ix37, p_fv->f_u->f_funcs.len, "fvec.lxl:346")))->f_name, sl403);
       if (c38) {
         int64_t t39 = f80_ir_Ir_listAt(p_fv->f_u, v_n_4.f_b, 0LL);
         int64_t v_a0_40 = t39;
@@ -83111,7 +83111,7 @@ static bool f901_fvec_FVec_isIvPlusOne(struct S82_fvec_FVec*p_fv, int64_t p_e, i
         bool b44 = (bool)(t43 == 4LL);
         if (b44) {
           int64_t ix45 = v_a0_40;
-          b44 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix45, p_fv->f_u->f_nodes.len, "fvec.lxl:330"))->f_a == p_iv);
+          b44 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix45, p_fv->f_u->f_nodes.len, "fvec.lxl:349"))->f_a == p_iv);
         }
         bool b46 = b44;
         if (b46) {
@@ -83121,7 +83121,7 @@ static bool f901_fvec_FVec_isIvPlusOne(struct S82_fvec_FVec*p_fv, int64_t p_e, i
         bool b48 = b46;
         if (b48) {
           int64_t ix49 = v_a1_42;
-          b48 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix49, p_fv->f_u->f_nodes.len, "fvec.lxl:330"))->f_v == 1LL);
+          b48 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix49, p_fv->f_u->f_nodes.len, "fvec.lxl:349"))->f_v == 1LL);
         }
         bool c50 = b48;
         if (c50) {
@@ -83132,7 +83132,7 @@ static bool f901_fvec_FVec_isIvPlusOne(struct S82_fvec_FVec*p_fv, int64_t p_e, i
         bool b53 = (bool)(t52 == 4LL);
         if (b53) {
           int64_t ix54 = v_a1_42;
-          b53 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix54, p_fv->f_u->f_nodes.len, "fvec.lxl:331"))->f_a == p_iv);
+          b53 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix54, p_fv->f_u->f_nodes.len, "fvec.lxl:350"))->f_a == p_iv);
         }
         bool b55 = b53;
         if (b55) {
@@ -83142,7 +83142,7 @@ static bool f901_fvec_FVec_isIvPlusOne(struct S82_fvec_FVec*p_fv, int64_t p_e, i
         bool b57 = b55;
         if (b57) {
           int64_t ix58 = v_a0_40;
-          b57 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix58, p_fv->f_u->f_nodes.len, "fvec.lxl:331"))->f_v == 1LL);
+          b57 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix58, p_fv->f_u->f_nodes.len, "fvec.lxl:350"))->f_v == 1LL);
         }
         bool c59 = b57;
         if (c59) {
@@ -83162,7 +83162,7 @@ static bool f900_fvec_FVec_isStepPlusOne(struct S82_fvec_FVec*p_fv, int64_t p_e,
     return r2;
   }
   int64_t ix3 = p_e;
-  struct S32_ir_Node v_n_4 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix3, p_fv->f_u->f_nodes.len, "fvec.lxl:306"));
+  struct S32_ir_Node v_n_4 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix3, p_fv->f_u->f_nodes.len, "fvec.lxl:325"));
   bool b5 = (bool)(v_n_4.f_k == 21LL);
   if (b5) {
     b5 = (bool)(v_n_4.f_v == 1LL);
@@ -83175,7 +83175,7 @@ static bool f900_fvec_FVec_isStepPlusOne(struct S82_fvec_FVec*p_fv, int64_t p_e,
   bool b8 = b6;
   if (b8) {
     int64_t ix9 = v_n_4.f_a;
-    b8 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix9, p_fv->f_u->f_nodes.len, "fvec.lxl:307"))->f_a == p_iv);
+    b8 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix9, p_fv->f_u->f_nodes.len, "fvec.lxl:326"))->f_a == p_iv);
   }
   bool c10 = b8;
   if (c10) {
@@ -83190,12 +83190,12 @@ static bool f900_fvec_FVec_isStepPlusOne(struct S82_fvec_FVec*p_fv, int64_t p_e,
   bool b14 = b12;
   if (b14) {
     int64_t ix15 = v_n_4.f_a;
-    b14 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix15, p_fv->f_u->f_nodes.len, "fvec.lxl:308"))->f_a == p_iv);
+    b14 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix15, p_fv->f_u->f_nodes.len, "fvec.lxl:327"))->f_a == p_iv);
   }
   bool c16 = b14;
   if (c16) {
     int64_t ix17 = v_n_4.f_b;
-    struct S32_ir_Node v_r_18 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix17, p_fv->f_u->f_nodes.len, "fvec.lxl:309"));
+    struct S32_ir_Node v_r_18 = *((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix17, p_fv->f_u->f_nodes.len, "fvec.lxl:328"));
     bool b19 = (bool)(v_r_18.f_k == 13LL);
     if (b19) {
       b19 = (bool)(v_r_18.f_v == 0LL);
@@ -83208,7 +83208,7 @@ static bool f900_fvec_FVec_isStepPlusOne(struct S82_fvec_FVec*p_fv, int64_t p_e,
     bool b22 = b20;
     if (b22) {
       int64_t ix23 = v_r_18.f_a;
-      b22 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix23, p_fv->f_u->f_nodes.len, "fvec.lxl:310"))->f_a == p_iv);
+      b22 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix23, p_fv->f_u->f_nodes.len, "fvec.lxl:329"))->f_a == p_iv);
     }
     bool b24 = b22;
     if (b24) {
@@ -83218,7 +83218,7 @@ static bool f900_fvec_FVec_isStepPlusOne(struct S82_fvec_FVec*p_fv, int64_t p_e,
     bool b26 = b24;
     if (b26) {
       int64_t ix27 = v_r_18.f_b;
-      b26 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix27, p_fv->f_u->f_nodes.len, "fvec.lxl:311"))->f_v == 1LL);
+      b26 = (bool)(((struct S32_ir_Node*)p_fv->f_u->f_nodes.data + rt_idx(ix27, p_fv->f_u->f_nodes.len, "fvec.lxl:330"))->f_v == 1LL);
     }
     bool c28 = b26;
     if (c28) {
@@ -83235,7 +83235,7 @@ static void f896_fvec_FVec_scanCopies(struct S82_fvec_FVec**p_fv, int64_t p_x) {
     return;
   }
   int64_t ix2 = p_x;
-  struct S32_ir_Node v_n_3 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix2, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:190"));
+  struct S32_ir_Node v_n_3 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix2, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:202"));
   int64_t v_k_4 = v_n_3.f_k;
   bool b5 = (bool)(v_k_4 == 40LL);
   if (b5) {
@@ -83250,7 +83250,7 @@ static void f896_fvec_FVec_scanCopies(struct S82_fvec_FVec**p_fv, int64_t p_x) {
   if (c8) {
     int64_t v_l_9 = v_n_3.f_a;
     int64_t ix10 = v_n_3.f_b;
-    int64_t v_src_11 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix10, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:194"))->f_a;
+    int64_t v_src_11 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix10, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:206"))->f_a;
     int64_t t12 = v_l_9;
     bool b13 = (bool)(t12 < (*p_fv)->f_written.len);
     if (b13) {
@@ -83260,132 +83260,138 @@ static void f896_fvec_FVec_scanCopies(struct S82_fvec_FVec**p_fv, int64_t p_x) {
     bool b15 = b13;
     if (b15) {
       int64_t ix16 = v_l_9;
-      b15 = (bool)!*((bool*)(*p_fv)->f_written.data + rt_idx(ix16, (*p_fv)->f_written.len, "fvec.lxl:195"));
+      b15 = (bool)!*((bool*)(*p_fv)->f_written.data + rt_idx(ix16, (*p_fv)->f_written.len, "fvec.lxl:207"));
     }
     bool b17 = b15;
     if (b17) {
       int64_t ix18 = v_l_9;
-      b17 = (bool)!*((bool*)(*p_fv)->f_taken.data + rt_idx(ix18, (*p_fv)->f_taken.len, "fvec.lxl:195"));
+      b17 = (bool)!*((bool*)(*p_fv)->f_taken.data + rt_idx(ix18, (*p_fv)->f_taken.len, "fvec.lxl:207"));
     }
     bool b19 = b17;
     if (b19) {
       int64_t ix20 = v_src_11;
-      b19 = (bool)!*((bool*)(*p_fv)->f_written.data + rt_idx(ix20, (*p_fv)->f_written.len, "fvec.lxl:195"));
+      b19 = (bool)!*((bool*)(*p_fv)->f_written.data + rt_idx(ix20, (*p_fv)->f_written.len, "fvec.lxl:207"));
     }
     bool b21 = b19;
     if (b21) {
       int64_t ix22 = v_src_11;
-      b21 = (bool)!*((bool*)(*p_fv)->f_taken.data + rt_idx(ix22, (*p_fv)->f_taken.len, "fvec.lxl:195"));
+      b21 = (bool)!*((bool*)(*p_fv)->f_taken.data + rt_idx(ix22, (*p_fv)->f_taken.len, "fvec.lxl:207"));
     }
     bool c23 = b21;
     if (c23) {
       int64_t ix24 = v_l_9;
-      *((int64_t*)(*p_fv)->f_copyOf.data + rt_idx(ix24, (*p_fv)->f_copyOf.len, "fvec.lxl:196")) = v_src_11;
+      *((int64_t*)(*p_fv)->f_copyOf.data + rt_idx(ix24, (*p_fv)->f_copyOf.len, "fvec.lxl:208")) = v_src_11;
+      int64_t ap25 = v_l_9;
+      *(int64_t*)rt_arr_push(&(*p_fv)->f_touched, 8ULL) = ap25;
     }
   } else {
-    bool b25 = (bool)(v_k_4 == 40LL);
-    if (b25) {
-      b25 = (bool)(v_n_3.f_b >= 0LL);
-    }
-    bool b26 = b25;
+    bool b26 = (bool)(v_k_4 == 40LL);
     if (b26) {
-      int64_t t27 = f84_ir_Ir_nk((*p_fv)->f_u, v_n_3.f_b);
-      b26 = (bool)(t27 == 8LL);
+      b26 = (bool)(v_n_3.f_b >= 0LL);
     }
-    bool b28 = b26;
-    if (b28) {
-      int64_t ix29 = v_n_3.f_b;
-      b28 = (bool)(((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix29, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:198"))->f_v == 0LL);
+    bool b27 = b26;
+    if (b27) {
+      int64_t t28 = f84_ir_Ir_nk((*p_fv)->f_u, v_n_3.f_b);
+      b27 = (bool)(t28 == 8LL);
     }
-    bool c30 = b28;
-    if (c30) {
-      int64_t v_l_31 = v_n_3.f_a;
-      int64_t ix32 = v_n_3.f_b;
-      int64_t v_ma_33 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix32, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:200"))->f_a;
-      int64_t t34 = v_l_31;
-      bool b35 = (bool)(t34 < (*p_fv)->f_written.len);
-      if (b35) {
-        int64_t ix36 = v_l_31;
-        b35 = (bool)!*((bool*)(*p_fv)->f_written.data + rt_idx(ix36, (*p_fv)->f_written.len, "fvec.lxl:201"));
+    bool b29 = b27;
+    if (b29) {
+      int64_t ix30 = v_n_3.f_b;
+      b29 = (bool)(((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix30, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:211"))->f_v == 0LL);
+    }
+    bool c31 = b29;
+    if (c31) {
+      int64_t v_l_32 = v_n_3.f_a;
+      int64_t ix33 = v_n_3.f_b;
+      int64_t v_ma_34 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix33, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:213"))->f_a;
+      int64_t t35 = v_l_32;
+      bool b36 = (bool)(t35 < (*p_fv)->f_written.len);
+      if (b36) {
+        int64_t ix37 = v_l_32;
+        b36 = (bool)!*((bool*)(*p_fv)->f_written.data + rt_idx(ix37, (*p_fv)->f_written.len, "fvec.lxl:214"));
       }
-      bool c37 = b35;
-      if (c37) {
-        int64_t t38 = f84_ir_Ir_nk((*p_fv)->f_u, v_ma_33);
-        bool c39 = (bool)(t38 == 4LL);
-        if (c39) {
-          int64_t ix40 = v_ma_33;
-          int64_t v_s_41 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix40, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:203"))->f_a;
-          int64_t t42 = v_s_41;
-          bool b43 = (bool)(t42 < (*p_fv)->f_written.len);
-          if (b43) {
-            int64_t ix44 = v_s_41;
-            b43 = (bool)!*((bool*)(*p_fv)->f_written.data + rt_idx(ix44, (*p_fv)->f_written.len, "fvec.lxl:204"));
+      bool c38 = b36;
+      if (c38) {
+        int64_t t39 = f84_ir_Ir_nk((*p_fv)->f_u, v_ma_34);
+        bool c40 = (bool)(t39 == 4LL);
+        if (c40) {
+          int64_t ix41 = v_ma_34;
+          int64_t v_s_42 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix41, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:216"))->f_a;
+          int64_t t43 = v_s_42;
+          bool b44 = (bool)(t43 < (*p_fv)->f_written.len);
+          if (b44) {
+            int64_t ix45 = v_s_42;
+            b44 = (bool)!*((bool*)(*p_fv)->f_written.data + rt_idx(ix45, (*p_fv)->f_written.len, "fvec.lxl:217"));
           }
-          bool c45 = b43;
-          if (c45) {
-            int64_t t46 = rt_mul_int(v_s_41, 2LL, "fvec.lxl:204");
-            int64_t ix47 = v_l_31;
-            *((int64_t*)(*p_fv)->f_dataSlice.data + rt_idx(ix47, (*p_fv)->f_dataSlice.len, "fvec.lxl:204")) = t46;
+          bool c46 = b44;
+          if (c46) {
+            int64_t t47 = rt_mul_int(v_s_42, 2LL, "fvec.lxl:218");
+            int64_t ix48 = v_l_32;
+            *((int64_t*)(*p_fv)->f_dataSlice.data + rt_idx(ix48, (*p_fv)->f_dataSlice.len, "fvec.lxl:218")) = t47;
+            int64_t ap49 = v_l_32;
+            *(int64_t*)rt_arr_push(&(*p_fv)->f_touched, 8ULL) = ap49;
           }
         } else {
-          int64_t t48 = f84_ir_Ir_nk((*p_fv)->f_u, v_ma_33);
-          bool b49 = (bool)(t48 == 9LL);
-          if (b49) {
-            int64_t ix50 = v_ma_33;
-            int64_t t51 = f84_ir_Ir_nk((*p_fv)->f_u, ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix50, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:205"))->f_a);
-            b49 = (bool)(t51 == 4LL);
+          int64_t t50 = f84_ir_Ir_nk((*p_fv)->f_u, v_ma_34);
+          bool b51 = (bool)(t50 == 9LL);
+          if (b51) {
+            int64_t ix52 = v_ma_34;
+            int64_t t53 = f84_ir_Ir_nk((*p_fv)->f_u, ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix52, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:221"))->f_a);
+            b51 = (bool)(t53 == 4LL);
           }
-          bool c52 = b49;
-          if (c52) {
-            int64_t ix53 = v_ma_33;
-            int64_t ix54 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix53, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:206"))->f_a;
-            int64_t v_s_55 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix54, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:206"))->f_a;
-            int64_t t56 = v_s_55;
-            bool b57 = (bool)(t56 < (*p_fv)->f_written.len);
-            if (b57) {
-              int64_t ix58 = v_s_55;
-              b57 = (bool)!*((bool*)(*p_fv)->f_written.data + rt_idx(ix58, (*p_fv)->f_written.len, "fvec.lxl:207"));
+          bool c54 = b51;
+          if (c54) {
+            int64_t ix55 = v_ma_34;
+            int64_t ix56 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix55, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:222"))->f_a;
+            int64_t v_s_57 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix56, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:222"))->f_a;
+            int64_t t58 = v_s_57;
+            bool b59 = (bool)(t58 < (*p_fv)->f_written.len);
+            if (b59) {
+              int64_t ix60 = v_s_57;
+              b59 = (bool)!*((bool*)(*p_fv)->f_written.data + rt_idx(ix60, (*p_fv)->f_written.len, "fvec.lxl:223"));
             }
-            bool c59 = b57;
-            if (c59) {
-              int64_t t60 = rt_add_int(rt_mul_int(v_s_55, 2LL, "fvec.lxl:207"), 1LL, "fvec.lxl:207");
-              int64_t ix61 = v_l_31;
-              *((int64_t*)(*p_fv)->f_dataSlice.data + rt_idx(ix61, (*p_fv)->f_dataSlice.len, "fvec.lxl:207")) = t60;
+            bool c61 = b59;
+            if (c61) {
+              int64_t t62 = rt_add_int(rt_mul_int(v_s_57, 2LL, "fvec.lxl:224"), 1LL, "fvec.lxl:224");
+              int64_t ix63 = v_l_32;
+              *((int64_t*)(*p_fv)->f_dataSlice.data + rt_idx(ix63, (*p_fv)->f_dataSlice.len, "fvec.lxl:224")) = t62;
+              int64_t ap64 = v_l_32;
+              *(int64_t*)rt_arr_push(&(*p_fv)->f_touched, 8ULL) = ap64;
             }
           }
         }
       }
     }
   }
-  lxl_slice t62 = k2_ir_KIDS;
-  int64_t ix63 = v_k_4;
-  int64_t v_kd_64 = *((int64_t*)t62.data + rt_idx(ix63, t62.len, "fvec.lxl:211"));
-  bool c65 = (bool)(v_kd_64 == 1LL);
-  if (c65) {
+  lxl_slice t65 = k2_ir_KIDS;
+  int64_t ix66 = v_k_4;
+  int64_t v_kd_67 = *((int64_t*)t65.data + rt_idx(ix66, t65.len, "fvec.lxl:230"));
+  bool c68 = (bool)(v_kd_67 == 1LL);
+  if (c68) {
     f896_fvec_FVec_scanCopies(p_fv, v_n_3.f_a);
   } else {
-    bool c66 = (bool)(v_kd_64 == 2LL);
-    if (c66) {
+    bool c69 = (bool)(v_kd_67 == 2LL);
+    if (c69) {
       f896_fvec_FVec_scanCopies(p_fv, v_n_3.f_a);
       f896_fvec_FVec_scanCopies(p_fv, v_n_3.f_b);
     } else {
-      bool c67 = (bool)(v_kd_64 == 3LL);
-      if (c67) {
+      bool c70 = (bool)(v_kd_67 == 3LL);
+      if (c70) {
         f896_fvec_FVec_scanCopies(p_fv, v_n_3.f_a);
         f896_fvec_FVec_scanCopies(p_fv, v_n_3.f_b);
         f896_fvec_FVec_scanCopies(p_fv, v_n_3.f_c);
       } else {
-        bool c68 = (bool)(v_kd_64 == 6LL);
-        if (c68) {
-          int64_t t69 = f79_ir_Ir_listLen((*p_fv)->f_u, v_n_3.f_a);
-          int64_t end70 = t69;
-          for (int64_t v_j_71 = 0LL; v_j_71 < end70; v_j_71++) {
-            int64_t t72 = f80_ir_Ir_listAt((*p_fv)->f_u, v_n_3.f_a, v_j_71);
-            f896_fvec_FVec_scanCopies(p_fv, t72);
+        bool c71 = (bool)(v_kd_67 == 6LL);
+        if (c71) {
+          int64_t t72 = f79_ir_Ir_listLen((*p_fv)->f_u, v_n_3.f_a);
+          int64_t end73 = t72;
+          for (int64_t v_j_74 = 0LL; v_j_74 < end73; v_j_74++) {
+            int64_t t75 = f80_ir_Ir_listAt((*p_fv)->f_u, v_n_3.f_a, v_j_74);
+            f896_fvec_FVec_scanCopies(p_fv, t75);
           }
         } else {
-          bool c73 = (bool)(v_kd_64 == 8LL);
-          if (c73) {
+          bool c76 = (bool)(v_kd_67 == 8LL);
+          if (c76) {
             f896_fvec_FVec_scanCopies(p_fv, v_n_3.f_a);
             f896_fvec_FVec_scanCopies(p_fv, v_n_3.f_d);
           }
@@ -83400,7 +83406,7 @@ static void f895_fvec_FVec_scanMod(struct S82_fvec_FVec**p_fv, int64_t p_x) {
     return;
   }
   int64_t ix2 = p_x;
-  struct S32_ir_Node v_n_3 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix2, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:159"));
+  struct S32_ir_Node v_n_3 = *((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix2, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:165"));
   int64_t v_k_4 = v_n_3.f_k;
   bool b5 = (bool)(v_k_4 == 20LL);
   if (!b5) {
@@ -83414,95 +83420,99 @@ static void f895_fvec_FVec_scanMod(struct S82_fvec_FVec**p_fv, int64_t p_x) {
   bool c8 = b6;
   if (c8) {
     int64_t ix9 = v_n_3.f_a;
-    int64_t v_l_10 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix9, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:162"))->f_a;
+    int64_t v_l_10 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix9, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:168"))->f_a;
     int64_t t11 = v_l_10;
     bool c12 = (bool)(t11 < (*p_fv)->f_written.len);
     if (c12) {
       int64_t ix13 = v_l_10;
-      *((bool*)(*p_fv)->f_written.data + rt_idx(ix13, (*p_fv)->f_written.len, "fvec.lxl:163")) = (bool)1LL;
+      *((bool*)(*p_fv)->f_written.data + rt_idx(ix13, (*p_fv)->f_written.len, "fvec.lxl:170")) = (bool)1LL;
+      int64_t ap14 = v_l_10;
+      *(int64_t*)rt_arr_push(&(*p_fv)->f_touched, 8ULL) = ap14;
     }
   }
-  bool b14 = (bool)(v_k_4 == 10LL);
-  if (!b14) {
-    b14 = (bool)(v_k_4 == 11LL);
+  bool b15 = (bool)(v_k_4 == 10LL);
+  if (!b15) {
+    b15 = (bool)(v_k_4 == 11LL);
   }
-  bool b15 = b14;
-  if (b15) {
-    int64_t t16 = f84_ir_Ir_nk((*p_fv)->f_u, v_n_3.f_a);
-    b15 = (bool)(t16 == 4LL);
+  bool b16 = b15;
+  if (b16) {
+    int64_t t17 = f84_ir_Ir_nk((*p_fv)->f_u, v_n_3.f_a);
+    b16 = (bool)(t17 == 4LL);
   }
-  bool c17 = b15;
-  if (c17) {
-    int64_t ix18 = v_n_3.f_a;
-    int64_t v_l_19 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix18, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:166"))->f_a;
-    int64_t t20 = v_l_19;
-    bool c21 = (bool)(t20 < (*p_fv)->f_taken.len);
-    if (c21) {
-      int64_t ix22 = v_l_19;
-      *((bool*)(*p_fv)->f_taken.data + rt_idx(ix22, (*p_fv)->f_taken.len, "fvec.lxl:167")) = (bool)1LL;
+  bool c18 = b16;
+  if (c18) {
+    int64_t ix19 = v_n_3.f_a;
+    int64_t v_l_20 = ((struct S32_ir_Node*)(*p_fv)->f_u->f_nodes.data + rt_idx(ix19, (*p_fv)->f_u->f_nodes.len, "fvec.lxl:175"))->f_a;
+    int64_t t21 = v_l_20;
+    bool c22 = (bool)(t21 < (*p_fv)->f_taken.len);
+    if (c22) {
+      int64_t ix23 = v_l_20;
+      *((bool*)(*p_fv)->f_taken.data + rt_idx(ix23, (*p_fv)->f_taken.len, "fvec.lxl:177")) = (bool)1LL;
+      int64_t ap24 = v_l_20;
+      *(int64_t*)rt_arr_push(&(*p_fv)->f_touched, 8ULL) = ap24;
     }
   }
-  lxl_slice t23 = k2_ir_KIDS;
-  int64_t ix24 = v_k_4;
-  int64_t v_kd_25 = *((int64_t*)t23.data + rt_idx(ix24, t23.len, "fvec.lxl:169"));
-  bool c26 = (bool)(v_kd_25 == 1LL);
-  if (c26) {
+  lxl_slice t25 = k2_ir_KIDS;
+  int64_t ix26 = v_k_4;
+  int64_t v_kd_27 = *((int64_t*)t25.data + rt_idx(ix26, t25.len, "fvec.lxl:181"));
+  bool c28 = (bool)(v_kd_27 == 1LL);
+  if (c28) {
     f895_fvec_FVec_scanMod(p_fv, v_n_3.f_a);
   } else {
-    bool c27 = (bool)(v_kd_25 == 2LL);
-    if (c27) {
+    bool c29 = (bool)(v_kd_27 == 2LL);
+    if (c29) {
       f895_fvec_FVec_scanMod(p_fv, v_n_3.f_a);
       f895_fvec_FVec_scanMod(p_fv, v_n_3.f_b);
     } else {
-      bool c28 = (bool)(v_kd_25 == 3LL);
-      if (c28) {
+      bool c30 = (bool)(v_kd_27 == 3LL);
+      if (c30) {
         f895_fvec_FVec_scanMod(p_fv, v_n_3.f_a);
         f895_fvec_FVec_scanMod(p_fv, v_n_3.f_b);
         f895_fvec_FVec_scanMod(p_fv, v_n_3.f_c);
       } else {
-        bool c29 = (bool)(v_kd_25 == 4LL);
-        if (c29) {
+        bool c31 = (bool)(v_kd_27 == 4LL);
+        if (c31) {
           f895_fvec_FVec_scanMod(p_fv, v_n_3.f_a);
-          int64_t t30 = f79_ir_Ir_listLen((*p_fv)->f_u, v_n_3.f_b);
-          int64_t end31 = t30;
-          for (int64_t v_j_32 = 0LL; v_j_32 < end31; v_j_32++) {
-            int64_t t33 = f80_ir_Ir_listAt((*p_fv)->f_u, v_n_3.f_b, v_j_32);
-            f895_fvec_FVec_scanMod(p_fv, t33);
+          int64_t t32 = f79_ir_Ir_listLen((*p_fv)->f_u, v_n_3.f_b);
+          int64_t end33 = t32;
+          for (int64_t v_j_34 = 0LL; v_j_34 < end33; v_j_34++) {
+            int64_t t35 = f80_ir_Ir_listAt((*p_fv)->f_u, v_n_3.f_b, v_j_34);
+            f895_fvec_FVec_scanMod(p_fv, t35);
           }
         } else {
-          bool c34 = (bool)(v_kd_25 == 5LL);
-          if (c34) {
-            int64_t t35 = f79_ir_Ir_listLen((*p_fv)->f_u, v_n_3.f_b);
-            int64_t end36 = t35;
-            for (int64_t v_j_37 = 0LL; v_j_37 < end36; v_j_37++) {
-              int64_t t38 = f80_ir_Ir_listAt((*p_fv)->f_u, v_n_3.f_b, v_j_37);
-              f895_fvec_FVec_scanMod(p_fv, t38);
+          bool c36 = (bool)(v_kd_27 == 5LL);
+          if (c36) {
+            int64_t t37 = f79_ir_Ir_listLen((*p_fv)->f_u, v_n_3.f_b);
+            int64_t end38 = t37;
+            for (int64_t v_j_39 = 0LL; v_j_39 < end38; v_j_39++) {
+              int64_t t40 = f80_ir_Ir_listAt((*p_fv)->f_u, v_n_3.f_b, v_j_39);
+              f895_fvec_FVec_scanMod(p_fv, t40);
             }
           } else {
-            bool c39 = (bool)(v_kd_25 == 6LL);
-            if (c39) {
-              int64_t t40 = f79_ir_Ir_listLen((*p_fv)->f_u, v_n_3.f_a);
-              int64_t end41 = t40;
-              for (int64_t v_j_42 = 0LL; v_j_42 < end41; v_j_42++) {
-                int64_t t43 = f80_ir_Ir_listAt((*p_fv)->f_u, v_n_3.f_a, v_j_42);
-                f895_fvec_FVec_scanMod(p_fv, t43);
+            bool c41 = (bool)(v_kd_27 == 6LL);
+            if (c41) {
+              int64_t t42 = f79_ir_Ir_listLen((*p_fv)->f_u, v_n_3.f_a);
+              int64_t end43 = t42;
+              for (int64_t v_j_44 = 0LL; v_j_44 < end43; v_j_44++) {
+                int64_t t45 = f80_ir_Ir_listAt((*p_fv)->f_u, v_n_3.f_a, v_j_44);
+                f895_fvec_FVec_scanMod(p_fv, t45);
               }
             } else {
-              bool c44 = (bool)(v_kd_25 == 7LL);
-              if (c44) {
+              bool c46 = (bool)(v_kd_27 == 7LL);
+              if (c46) {
                 f895_fvec_FVec_scanMod(p_fv, v_n_3.f_b);
-                bool c45 = (bool)(v_n_3.f_c >= 0LL);
-                if (c45) {
-                  int64_t t46 = f79_ir_Ir_listLen((*p_fv)->f_u, v_n_3.f_c);
-                  int64_t end47 = t46;
-                  for (int64_t v_j_48 = 0LL; v_j_48 < end47; v_j_48++) {
-                    int64_t t49 = f80_ir_Ir_listAt((*p_fv)->f_u, v_n_3.f_c, v_j_48);
-                    f895_fvec_FVec_scanMod(p_fv, t49);
+                bool c47 = (bool)(v_n_3.f_c >= 0LL);
+                if (c47) {
+                  int64_t t48 = f79_ir_Ir_listLen((*p_fv)->f_u, v_n_3.f_c);
+                  int64_t end49 = t48;
+                  for (int64_t v_j_50 = 0LL; v_j_50 < end49; v_j_50++) {
+                    int64_t t51 = f80_ir_Ir_listAt((*p_fv)->f_u, v_n_3.f_c, v_j_50);
+                    f895_fvec_FVec_scanMod(p_fv, t51);
                   }
                 }
               } else {
-                bool c50 = (bool)(v_kd_25 == 8LL);
-                if (c50) {
+                bool c52 = (bool)(v_kd_27 == 8LL);
+                if (c52) {
                   f895_fvec_FVec_scanMod(p_fv, v_n_3.f_a);
                   f895_fvec_FVec_scanMod(p_fv, v_n_3.f_b);
                   f895_fvec_FVec_scanMod(p_fv, v_n_3.f_c);
