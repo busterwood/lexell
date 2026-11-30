@@ -38,6 +38,7 @@ import "./lexdb_skip"
 import "./lexdb_store"
 import "./lexdb_census"
 import "./lexdb_window"
+import "./lexdb_json"
 
 type Val = lexdb_sql.Val
 type Prog = lexdb_plan.Prog
@@ -366,6 +367,7 @@ pub const BT_INT = 0        // an expression's type in a batch
 pub const BT_BOOL = 1
 pub const BT_NULL = 2       // a NULL constant: any type
 pub const BT_OTHER = 3      // a column of another type: IS NULL and count only
+pub const BT_VALS = 4       // a GROUP BY key of any type, its values by the scalar evaluator (a Gen: aggKeyCompile)
 
 // a numeric as its units at a scale (lexdb_rows.BK_DEC): BT_DEC + the
 // scale; only where the operator asked for them (bCompileD's dec)
@@ -4918,6 +4920,179 @@ fn aggRun(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan.PSc
     return aggRows(st, txn, sc, conds, a, cols, t, src, hrows, cx, room, bud, cnt, top, give)
 }
 
+// ---- JSON paths as a batch's own columns (design/lexdb-json.md 5a)
+//
+// A path of a json or jsonb column read as text (->>, a chain of -> ending
+// in ->>: #jsonb_arrow_text, #jsonb_path_text, #json_arrow_text), its keys
+// constants, is read once per batch into a text column (BK_TEXT) after the
+// table's columns: the conditions, group keys and calls then read it as
+// they read a text column, with no value per row and no copy of the
+// document. The walk is lexdb_json's (pathTextInto), arrowPath's where it
+// gives way, so the text is the operator's. ->> raises no error on a
+// stored value (it was parsed when written), so every row of the batch is
+// read before the conditions narrow it.
+type JDer = record {
+    src: int            // the document's column
+    keys: []Val         // the path
+    jsonb: bool
+    sig: str            // the column, the operator and the keys, to find the same path again
+}
+
+// x as a JSON path column's (JDer), over the table's nc columns; None another.
+fn jsonDerOf(x: &BX, cols: &[]lexdb_sql.ColDef, nc: int): Option[JDer] {
+    match x {
+        BX.Call(fr, cs) {
+            let n = &fr.name
+            let jsonb = n == "#jsonb_path_text" || n == "#jsonb_arrow_text"
+            if !jsonb && n != "#json_arrow_text" { return None }
+            if len(cs) < 2 || (n != "#jsonb_path_text" && len(cs) != 2) { return None }
+            var src = -1
+            match &cs[0] {
+                BX.Col(c) { src = c }
+                else { return None }
+            }
+            if src < 0 || src >= nc || src >= len(cols) { return None }
+            let o = cols[src].typ.oid
+            if o != (if jsonb { lexdb_sql.OID_JSONB } else { lexdb_sql.OID_JSON }) { return None }
+            var keys: []Val = []
+            var sig = src.toStr() + (if jsonb { "b" } else { "j" })
+            for i in 1..len(cs) {
+                match &cs[i] {
+                    BX.Const(v) {
+                        match v {
+                            Val.Text(s) { sig += "\x00t" + s }
+                            Val.Int(k) { sig += "\x00i" + k.toStr() }
+                            else { return None }
+                        }
+                        append(mut &keys, v.clone())
+                    }
+                    else { return None }
+                }
+            }
+            return Some(JDer{src: src, keys: keys, jsonb: jsonb, sig: sig})
+        }
+        else { return None }
+    }
+}
+
+// x with each JSON path column's call (jsonDerOf) read as its column, nc +
+// its place in ders (added when first seen).
+fn jsonDerRw(x: &BX, cols: &[]lexdb_sql.ColDef, nc: int, ders: mut &[]JDer): BX {
+    match jsonDerOf(x, cols, nc) {
+        Some(d) {
+            for k in 0..len(ders) { if ders[k].sig == d.sig { return BX.Col(nc + k) } }
+            append(ders, d)
+            return BX.Col(nc + len(ders) - 1)
+        }
+        None {}
+    }
+    match x {
+        BX.Un(u, a) { return BX.Un(u, jsonDerRw(&a, cols, nc, ders)) }
+        BX.And(a, b) {
+            let ra = jsonDerRw(&a, cols, nc, ders)
+            return BX.And(ra, jsonDerRw(&b, cols, nc, ders))
+        }
+        BX.Or(a, b) {
+            let ra = jsonDerRw(&a, cols, nc, ders)
+            return BX.Or(ra, jsonDerRw(&b, cols, nc, ders))
+        }
+        BX.Op(op, a, b) {
+            let ra = jsonDerRw(&a, cols, nc, ders)
+            return BX.Op(op, ra, jsonDerRw(&b, cols, nc, ders))
+        }
+        BX.Cat(a, b, f) {
+            let ra = jsonDerRw(&a, cols, nc, ders)
+            return BX.Cat(ra, jsonDerRw(&b, cols, nc, ders), f.clone())
+        }
+        BX.IsNull(a, neg) { return BX.IsNull(jsonDerRw(&a, cols, nc, ders), neg) }
+        BX.Cast(a, t) { return BX.Cast(jsonDerRw(&a, cols, nc, ders), t) }
+        BX.Case(cs, hasElse) {
+            var bs: []BX = withCapacity(len(cs))
+            for c in cs { append(mut &bs, jsonDerRw(&c, cols, nc, ders)) }
+            return BX.Case(bs, hasElse)
+        }
+        BX.Try(a) { return BX.Try(jsonDerRw(&a, cols, nc, ders)) }
+        BX.Call(fr, cs) {
+            var bs: []BX = withCapacity(len(cs))
+            for c in cs { append(mut &bs, jsonDerRw(&c, cols, nc, ders)) }
+            return BX.Call(lexdb_bind.FnRef{name: fr.name.clone(), way: fr.way, f: fr.f, f1: fr.f1, dialect: fr.dialect, re: lexdb_lib.cloneReCompiled(&fr.re)}, bs)
+        }
+        BX.Sub(u, i, xs) {
+            var bs: []BX = []
+            for c in xs { append(mut &bs, jsonDerRw(&c, cols, nc, ders)) }
+            return BX.Sub(u, i, bs)
+        }
+        else { return x.clone() }
+    }
+}
+
+fn jsonDerOpt(x: &Option[BX], cols: &[]lexdb_sql.ColDef, nc: int, ders: mut &[]JDer): Option[BX] {
+    match x {
+        Some(y) { return Some(jsonDerRw(&y, cols, nc, ders)) }
+        None { return None }
+    }
+}
+
+// a with its keys' and calls' JSON path columns read as columns (jsonDerRw).
+fn jsonDerAgg(a: &lexdb_plan.PAgg, cols: &[]lexdb_sql.ColDef, nc: int, ders: mut &[]JDer): lexdb_plan.PAgg {
+    var keys: []BX = []
+    for k in a.keys { append(mut &keys, jsonDerRw(&k, cols, nc, ders)) }
+    var calls: []lexdb_plan.PCall = []
+    for c in a.calls {
+        var more: []BX = []
+        for m in c.more { append(mut &more, jsonDerRw(&m, cols, nc, ders)) }
+        append(mut &calls, lexdb_plan.PCall{fname: c.fname.clone(), star: c.star, arg: jsonDerOpt(&c.arg, cols, nc, ders),
+                                             filter: jsonDerOpt(&c.filter, cols, nc, ders), distinct: c.distinct, more: more,
+                                             dirs: c.dirs.clone(), dia: c.dia, kind: c.kind})
+    }
+    var sets: [][]int = []
+    for s in a.sets { append(mut &sets, collections.copyOf(&s)) }
+    return lexdb_plan.PAgg{keys: keys, calls: calls, keep: collections.copyOf(&a.keep), condSafe: collections.copyOf(&a.condSafe),
+                           sets: sets, kinds: collections.copyOf(&a.kinds), fuse: a.fuse}
+}
+
+// The column a JSON path column (nc + k) is read from; any other its own.
+fn jsonDerSrc(c: int, nc: int, ders: &[]JDer): int { return if c >= nc && c - nc < len(ders) { ders[c - nc].src } else { c } }
+
+// The JSON path columns of b's rows idx, added after its columns (at nc +
+// k), each a text column. false: a text too long for a batch (the batches
+// give way).
+fn deriveJson(b: mut &Batch, ders: &[]JDer, idx: &[]int): Result[bool, DbErr] {
+    for d in ders {
+        var col = BVec{v: array(b.n, 0), nul: array(b.n, true)}
+        var buf = ""
+        let src = d.src
+        for r in idx {
+            let at = len(buf)
+            var got = 0
+            match &b.vals[src][r] {
+                Val.Null {}
+                Val.Text(ds) { got = lexdb_json.pathTextInto(&ds, &d.keys, 0, d.jsonb, mut &buf) }
+                else { got = -1 }
+            }
+            if got < 0 {
+                match try lexdb_json.arrowPath(&b.vals[src][r], &d.keys, 0, true, d.jsonb) {
+                    Val.Text(s) {
+                        buf += &s
+                        got = 1
+                    }
+                    else { got = 0 }
+                }
+            }
+            if got > 0 {
+                let n = len(buf) - at
+                if n > lexdb_rows.TEXT_MAX { return Ok(false) }
+                col.v[r] = (at << 24) | n
+                col.nul[r] = false
+            }
+        }
+        append(mut &b.cols, col)
+        append(mut &b.vals, [])
+        append(mut &b.txt, buf)
+    }
+    return Ok(true)
+}
+
 // Whether x calls a volatile or user function (cannot be re-evaluated if a
 // units-mode batch run spills and retries).
 fn bxVolatile(x: &BX): bool {
@@ -4987,16 +5162,39 @@ fn aggBatches(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan
     for c in t.cols { append(mut &kinds, lexdb_rows.pipeKind(&c, dec)) }
     let needCol = collections.copyOf(&sc.need)
     if dec { for i in 0..len(kinds) { if needCol[i] && lexdb_rows.isDecKind(kinds[i]) { usedDec = true } } }
+    // JSON paths read as text: columns of the batch after the table's (deriveJson)
+    let nc0 = len(kinds)
+    var ders: []JDer = []
+    var condsJ: []BX = []
+    for c in conds { append(mut &condsJ, jsonDerRw(&c, cols, nc0, mut &ders)) }
+    let aJ = jsonDerAgg(a, cols, nc0, mut &ders)
+    var colsJ: []lexdb_sql.ColDef = []
+    if len(ders) > 0 { for c in cols { append(mut &colsJ, c.clone()) } }
+    var kindsJ = collections.copyOf(&kinds)
+    var needJ = collections.copyOf(&needCol)
+    for d in ders {
+        var cd = cols[d.src].clone()
+        cd.typ = lexdb_sql.TypeName{kind: lexdb_sql.K_TEXT, oid: lexdb_sql.OID_TEXT, prec: 0, scale: 0, len: 0}
+        cd.coll = ""
+        append(mut &colsJ, cd)
+        append(mut &kindsJ, lexdb_rows.BK_TEXT)
+        append(mut &needJ, true)
+    }
+    let colsX = if len(ders) == 0 { cols } else { &colsJ }
     // the conditions, the group keys and the calls over batches
     var bconds: []BNode = []
-    for c in conds {
+    for c in condsJ {
         if bxVolatile(&c) { return Ok(None) }
-        match condNodeD(&c, cols, &kinds, cx, 0, &needCol, dec) {
+        match condNodeD(&c, colsX, &kindsJ, cx, 0, &needJ, dec) {
             Some(n) { append(mut &bconds, n) }
             None { return Ok(None) }
         }
     }
-    var ag = match aggSets(a, cols, &kinds, &needCol, cx, dec, room, bud.maxHeld) {
+    // (with JSON columns the conditions run after the batch is read and its
+    // JSON columns made, not in the read)
+    let none: []BNode = []
+    let bcondsIn = if len(ders) == 0 { &bconds } else { &none }
+    var ag = match aggSets(&aJ, colsX, &kindsJ, &needJ, cx, dec, room, bud.maxHeld) {
         Some(x) { x }
         None { return Ok(None) }
     }
@@ -5020,7 +5218,7 @@ fn aggBatches(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan
     let needP = lexdb_access.placesNeeded(&rel, &needCol)
     var bp = lexdb_rows.projectionOf(collections.copyOf(&kinds), collections.copyOf(&needCol), &t.slots, lexdb_catalog.rowWidth(t),
                                      lexdb_access.placesMissing(&rel), needP)
-    bp.ranges = cRanges(&bconds, &bp.kinds, t)
+    bp.ranges = cRanges(bcondsIn, &bp.kinds, t)
     // The table read in primary key order, grouped by the key's first
     // column: each group's rows come together (PostgreSQL's GroupAggregate
     // over presorted input, nodeAgg.c), so a row is in the group before it
@@ -5103,13 +5301,15 @@ fn aggBatches(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan
         return Ok(Some(ag.added()))
     }
     // (a table's scan decoded in two steps: lazyOf)
-    let afterA = aggAfter(&ag, len(bp.kinds))
-    let lazy = lazyOfAfter(&bp, t, &bconds, -1, &afterA)
+    let afterJ = aggAfter(&ag, len(kindsJ))
+    var afterA: []bool = array(len(bp.kinds), false)
+    for c in 0..len(afterJ) { if afterJ[c] { afterA[jsonDerSrc(c, nc0, &ders)] = true } }
+    let lazy = lazyOfAfter(&bp, t, bcondsIn, -1, &afterA)
     var parDone = false
     var parEmitted = false
     if !held && par.threads() > 1 && src.index < 0 && src.rd.ix < 0 && !src.desc && !src.rd.small &&
        len(src.scans) == 1 && !src.scans[0].empty && !src.scans[0].point &&
-       !ag.set && len(ag.ags) == 1 && top.groupCap < 0 && canParAgg(&bconds, &ag.ags[0]) &&
+       !ag.set && len(ag.ags) == 1 && top.groupCap < 0 && len(ders) == 0 && canParAgg(&bconds, &ag.ags[0]) &&
        parAggWorthIt(t, &lazy, &bconds, &ag.ags[0]) {
         var parCur = lexdb_access.newCursor()
         let pr = try parAggBatches(st, txn, &rel, &src.scans[0], sc.part, mut &parCur, &bp, &lazy, &bconds,
@@ -5189,6 +5389,7 @@ fn aggBatches(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan
                 b = got.unwrap()
                 idx = withCapacity(b.n)
                 for r in 0..b.n { append(mut &idx, r) }
+                if len(ders) > 0 && !(try deriveJson(mut &b, &ders, &idx)) { return Ok(None) }
                 // WHERE: the rows chosen, narrowed condition by condition
                 for c in bconds {
                     if len(idx) == 0 { break }
@@ -5202,10 +5403,10 @@ fn aggBatches(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan
                 let got = try lexdb_access.fillPickIn(st, txn, &rel, &src.scans[sj], sc.part, mut &cur, &bp, &src.rd, &lazy,
                                                       fn(skip: &[]bool, b2: &Batch, idx0: []int): Option[[]int] {
                     var cur2 = idx0
-                    for ci in 0..len(bconds) {
+                    for ci in 0..len(bcondsIn) {
                         if len(cur2) == 0 { break }
                         if ci < len(skip) && skip[ci] { continue }
-                        match bTrue(&bconds[ci], b2, &cur2) {
+                        match bTrue(&bcondsIn[ci], b2, &cur2) {
                             Ok(pos) {
                                 var nx: []int = withCapacity(len(pos))
                                 for j in pos { append(mut &nx, cur2[j]) }
@@ -5226,6 +5427,16 @@ fn aggBatches(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan
                 var pk = got.unwrap()
                 b = replace(mut &pk.b, lexdb_rows.noRows())
                 idx = replace(mut &pk.idx, [])
+                if len(ders) > 0 && len(idx) > 0 {
+                    if !(try deriveJson(mut &b, &ders, &idx)) { return Ok(None) }
+                    for c in bconds {
+                        if len(idx) == 0 { break }
+                        let pos = try bTrue(&c, &b, &idx)
+                        var next: []int = withCapacity(len(pos))
+                        for j in pos { append(mut &next, idx[j]) }
+                        idx = next
+                    }
+                }
             }
             let nr = b.n
             if nr == 0 {
@@ -5594,7 +5805,7 @@ fn typedSpec(c: &lexdb_plan.PCall, cols: &[]lexdb_sql.ColDef, kinds: &[]int, nee
 // Compiles a GROUP BY key expression into a BComp, adding fast paths for:
 // - extract(minute|hour FROM ts_col) on TIMESTAMP columns (ClickBench q18)
 // - CASE WHEN cond THEN text_col ELSE text_lit END (ClickBench q39)
-fn aggKeyCompile(x: &BX, cols: &[]lexdb_sql.ColDef, kinds: &[]int, cx: &Ctx, dec: bool): Option[BComp] {
+fn aggKeyCompile(x: &BX, cols: &[]lexdb_sql.ColDef, kinds: &[]int, need: &[]bool, cx: &Ctx, dec: bool): Option[BComp] {
     match bCompileD(x, cols, kinds, cx, 0, dec) {
         Some(cc) {
             if cc.typ == BT_OTHER {
@@ -5741,6 +5952,12 @@ fn aggKeyCompile(x: &BX, cols: &[]lexdb_sql.ColDef, kinds: &[]int, cx: &Ctx, dec
         }
         else {}
     }
+    // any other: its values per row by the scalar evaluator, grouped by
+    // their encoding (encHashVal), as the row path groups them
+    match bGenOf(x, kinds, 0, need, cx) {
+        Some(g) { return Some(BComp{n: BNode.Gen(g), typ: BT_VALS}) }
+        None {}
+    }
     return None
 }
 
@@ -5772,7 +5989,7 @@ fn aggState(a: &lexdb_plan.PAgg, ks: &[]int, cols: &[]lexdb_sql.ColDef, kinds: &
     var keys: []BComp = []
     var padMask = 0
     for ki in ks {
-        let got = aggKeyCompile(&a.keys[ki], cols, kinds, cx, dec)
+        let got = aggKeyCompile(&a.keys[ki], cols, kinds, need, cx, dec)
         if got.isNone() { return None }
         let cc = got.unwrap()
         // Constant GROUP BY keys (e.g. ClickBench q34: GROUP BY 1, URL) do not vary per row:
@@ -5870,7 +6087,7 @@ fn aggState(a: &lexdb_plan.PAgg, ks: &[]int, cols: &[]lexdb_sql.ColDef, kinds: &
             }
         }
     }
-    ag.oneKey = len(ag.keys) == 1 && ag.keys[0].typ != BT_OTHER
+    ag.oneKey = len(ag.keys) == 1 && ag.keys[0].typ != BT_OTHER && ag.keys[0].typ != BT_VALS
     ag.twoInt = len(ag.keys) == 2 &&
                 (ag.keys[0].typ == BT_INT || ag.keys[0].typ == BT_BOOL) &&
                 (ag.keys[1].typ == BT_INT || ag.keys[1].typ == BT_BOOL)
@@ -6530,14 +6747,33 @@ fn (ag: mut &AggSt) eat(b: mut &Batch, idx: &[]int): Result[bool, DbErr] {
         // Composite keys in adaptive two-level bump-arena with batch-grouped 256-bucket L2 probe (ClickBench q18/q39!)
         let ktxt = keyTexts(&ag.keys, b)
         var kvs: []BVec = []
-        for k in ag.keys { append(mut &kvs, try bEval(&k.n, b, idx)) }
+        var kvals: [][]Val = []
+        for k in ag.keys {
+            if k.typ == BT_VALS {
+                match &k.n {
+                    BNode.Gen(g) { append(mut &kvals, try bGenVals(&g, b, idx)) }
+                    else { append(mut &kvals, []) }
+                }
+                append(mut &kvs, lexdb_rows.bvec(0))
+            } else {
+                append(mut &kvals, [])
+                append(mut &kvs, try bEval(&k.n, b, idx))
+            }
+        }
         var kbuf = ""
         var koff: []int = array(nc, 0)
         var klenA: []int = array(nc, 0)
         for j in 0..nc {
             let st0 = len(kbuf)
             koff[j] = st0
-            for ki in 0..len(ag.keys) { bKeyEncFast(mut &kbuf, &ag.keys[ki], &kvs[ki], j, b, idx[j], ktxt[ki], (ag.padMask & (1 << ki)) != 0) }
+            for ki in 0..len(ag.keys) {
+                if ag.keys[ki].typ == BT_VALS {
+                    if (ag.padMask & (1 << ki)) != 0 { encHashVal(mut &kbuf, &lexdb_sort.collVal(lexdb_sql.COLL_PAD, &kvals[ki][j])) }
+                    else { encHashVal(mut &kbuf, &kvals[ki][j]) }
+                } else {
+                    bKeyEncFast(mut &kbuf, &ag.keys[ki], &kvs[ki], j, b, idx[j], ktxt[ki], (ag.padMask & (1 << ki)) != 0)
+                }
+            }
             klenA[j] = len(kbuf) - st0
         }
         var khs: []u64 = array(nc, u64(0))
