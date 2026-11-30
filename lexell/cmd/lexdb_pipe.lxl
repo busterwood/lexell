@@ -368,6 +368,7 @@ pub const BT_BOOL = 1
 pub const BT_NULL = 2       // a NULL constant: any type
 pub const BT_OTHER = 3      // a column of another type: IS NULL and count only
 pub const BT_VALS = 4       // a GROUP BY key of any type, its values by the scalar evaluator (a Gen: aggKeyCompile)
+pub const BT_TSTZ = 5       // a timestamptz as its microseconds (TsMicros): min and max only (BSpec.tz)
 
 // a numeric as its units at a scale (lexdb_rows.BK_DEC): BT_DEC + the
 // scale; only where the operator asked for them (bCompileD's dec)
@@ -449,6 +450,16 @@ pub type BNode = closed {
     ReReplace(int, lexdb_lib.ReCompiled, str) // textCol, compiled regex, replacement string
     CaseNum(BNode, BNode, int, BNode, int)    // cond, then, thenScale (-1=int), else, elseScale (-1=int)
     BpCmp(int, int, str, bool, bool, bool)    // op, col, lit, litNull, left, txt (#bptrim(col) op const_text)
+    // (design/lexdb-json.md 5f) a text column (BK_TEXT) cast to an integer of bits (64, 32, 16): plain digits read
+    // here, any other text cast as the row path casts it (its value or its error)
+    TextInt(int, int, lexdb_sql.TypeName)
+    // a timestamptz constant plus an interval of microseconds only times an integer (JSONBench's 'epoch' + interval
+    // '1 microsecond' * n): x, the interval's microseconds, the constant's; then the interval and the constant as values,
+    // and whether each is the left operand (a row past the fast path's range: the row path's binOp, its value or error)
+    TsMicros(BNode, int, int, Val, Val, bool, bool)
+    // a GROUP BY key extract(hour|minute FROM to_timestamp(x)), x an integer's seconds, in the session's zone: x, the
+    // part (1 hour, 0 minute), the zone, and the key's generic step for a row past the fast path's range
+    TzPart(BNode, int, lexdb_time.Zone, BGen)
 }
 
 // A compiled expression over a batch (9.108): per row, the columns it
@@ -487,6 +498,7 @@ pub type BSpec = record {
     // the scale of a numeric argument as units (BT_DEC): its sums in 128
     // bits (lexdb_vec.sum), its minima and maxima as units; -1 none
     pub dsc: int
+    pub tz: bool            // min or max of a timestamptz's microseconds (BT_TSTZ): the value a timestamptz
 }
 
 // c's node (c given up).
@@ -570,6 +582,113 @@ pub fn cmpOf(code: int): int { return if code >= lexdb_ops.OP_EQ && code <= lexd
 // another.
 pub fn arithOf(code: int): int { return if code >= lexdb_ops.OP_ADD && code <= lexdb_ops.OP_MOD { code } else { -1 } }
 
+// A constant expression's value (bxConst), None for another or an error.
+fn bConstVal(x: &BX, ce: &Ctx): Option[Val] {
+    if !bxConst(x) { return None }
+    let none: []Val = []
+    match bxEval(x, &none, &none, ce) {
+        Ok(v) { return Some(v) }
+        Err(_) { return None }
+    }
+}
+
+// a + b as TsMicros (design/lexdb-json.md 5f): a timestamptz constant (finite) plus an interval constant of microseconds
+// only times an integer expression, either way round.
+fn tsMicrosOf(a: &BX, b: &BX, cols: &[]lexdb_sql.ColDef, kinds: &[]int, ce: &Ctx, base: int, dec: bool): Option[BComp] {
+    match bConstVal(a, ce) {
+        Some(tv) { return tsMicrosSide(tv, true, b, cols, kinds, ce, base, dec) }
+        None {}
+    }
+    match bConstVal(b, ce) {
+        Some(tv) { return tsMicrosSide(tv, false, a, cols, kinds, ce, base, dec) }
+        None { return None }
+    }
+}
+
+// tsMicrosOf with the constant tv found (baseLeft: on the left) and the other operand other.
+fn tsMicrosSide(tv: Val, baseLeft: bool, other: &BX, cols: &[]lexdb_sql.ColDef, kinds: &[]int, ce: &Ctx, base: int, dec: bool): Option[BComp] {
+    var bu = 0
+    match &tv {
+        Val.Tstz(u) {
+            if u == lexdb_time.INF || u == lexdb_time.NINF { return None }
+            bu = u
+        }
+        else { return None }
+    }
+    match other {
+        BX.Op(code, p, q) {
+            if code != lexdb_ops.OP_MUL { return None }
+            match bConstVal(&p, ce) {
+                Some(iv) { return tsMicrosMul(bu, tv, baseLeft, iv, true, &q, cols, kinds, ce, base, dec) }
+                None {}
+            }
+            match bConstVal(&q, ce) {
+                Some(iv) { return tsMicrosMul(bu, tv, baseLeft, iv, false, &p, cols, kinds, ce, base, dec) }
+                None { return None }
+            }
+        }
+        else { return None }
+    }
+}
+
+fn tsMicrosMul(bu: int, tv: Val, baseLeft: bool, iv: Val, ivLeft: bool, x: &BX, cols: &[]lexdb_sql.ColDef, kinds: &[]int, ce: &Ctx, base: int,
+               dec: bool): Option[BComp] {
+    var k = 0
+    match &iv {
+        Val.Ival(i) {
+            if i.months != 0 || i.days != 0 { return None }
+            k = i.us
+        }
+        else { return None }
+    }
+    let cx = bCompileD(x, cols, kinds, ce, base, dec)
+    if cx.isNone() { return None }
+    let c = cx.unwrap()
+    if c.typ != BT_INT { return None }
+    return Some(BComp{n: BNode.TsMicros(takeN(c), k, bu, iv, tv, ivLeft, baseLeft), typ: BT_TSTZ})
+}
+
+// A min's or max's argument over the batch: a timestamptz constant plus an
+// interval times an integer as its microseconds (TsMicros, BT_TSTZ: the
+// call's value made a timestamptz, BSpec.tz), else bCompileD's.
+fn argCompile(x: &BX, cols: &[]lexdb_sql.ColDef, kinds: &[]int, cx: &Ctx, dec: bool): Option[BComp] {
+    match x {
+        BX.Op(code, a, b) {
+            if code == lexdb_ops.OP_ADD {
+                match tsMicrosOf(&a, &b, cols, kinds, cx, 0, dec) {
+                    Some(tm) { return Some(tm) }
+                    None {}
+                }
+            }
+        }
+        else {}
+    }
+    return bCompileD(x, cols, kinds, cx, 0, dec)
+}
+
+// A text's integer when it is plain digits (an optional '-' first, at most
+// 18 digits) within bits; false: another text (the cast decides).
+fn plainInt(s: &str, bits: int, out: mut &int): bool {
+    let n = len(s)
+    if n == 0 || n > 19 { return false }
+    var i = 0
+    let neg = s[0] == '-'
+    if neg { i = 1 }
+    if i == n || n - i > 18 { return false }
+    var v = 0
+    while i < n {
+        let c = s[i]
+        if c < '0' || c > '9' { return false }
+        v = v * 10 + int(c - '0')
+        i += 1
+    }
+    if neg { v = -v }
+    if bits == 32 && (v < -2147483648 || v > 2147483647) { return false }
+    if bits == 16 && (v < -32768 || v > 32767) { return false }
+    out = v
+    return true
+}
+
 // bCompile; dec: numerics as units (kinds may hold BK_DEC columns, and a
 // numeric constant is one), else a numeric is a value as any other.
 pub fn bCompileD(x: &BX, cols: &[]lexdb_sql.ColDef, kinds: &[]int, ce: &Ctx, base: int, dec: bool): Option[BComp] {
@@ -621,6 +740,18 @@ pub fn bCompileD(x: &BX, cols: &[]lexdb_sql.ColDef, kinds: &[]int, ce: &Ctx, bas
         BX.And(a, b) { return bAndOr(true, &a, &b, cols, kinds, ce, base, dec) }
         BX.Or(a, b) { return bAndOr(false, &a, &b, cols, kinds, ce, base, dec) }
         BX.Cast(a, t) {
+            // a text column made an integer (design/lexdb-json.md 5f: (data ->> 'k')::bigint)
+            if t.oid == lexdb_sql.OID_INT8 || t.oid == lexdb_sql.OID_INT4 || t.oid == lexdb_sql.OID_INT2 {
+                match a {
+                    BX.Col(i) {
+                        if i >= 0 && i < len(kinds) && kinds[i] == lexdb_rows.BK_TEXT && i - base >= 0 {
+                            let bits = if t.oid == lexdb_sql.OID_INT8 { 64 } else if t.oid == lexdb_sql.OID_INT4 { 32 } else { 16 }
+                            return Some(BComp{n: BNode.TextInt(i - base, bits, t), typ: BT_INT})
+                        }
+                    }
+                    else {}
+                }
+            }
             // an integer made a smallint or an integer (lexdb_bind.intArith's check of their arithmetic): the integer
             // kernels' value, then its range
             if t.oid != lexdb_sql.OID_INT4 && t.oid != lexdb_sql.OID_INT2 { return None }
@@ -1513,6 +1644,99 @@ pub fn bEval(n: &BNode, b: &Batch, idx: &[]int): Result[BVec, DbErr] {
             let c = try bEval(&y, b, idx)
             lexdb_vec.cmp(op, mut &a, sa, &c, sb)
             return Ok(a)
+        }
+        BNode.TextInt(c, bits, t) {
+            var out = lexdb_rows.bvec(m)
+            for j in 0..m {
+                let r = idx[j]
+                if b.cols[c].nul[r] {
+                    out.nul[j] = true
+                    continue
+                }
+                let s = lexdb_rows.textAt(b, c, r)
+                var v = 0
+                if !plainInt(s, bits, mut &v) {
+                    match try lexdb_ops.castTo(Val.Text(s.clone()), &t, fn(): lexdb_time.Zone { return lexdb_time.utc().clone() }) {
+                        Val.Int(x) { v = x }
+                        Val.Null {
+                            out.nul[j] = true
+                            continue
+                        }
+                        else { return Err(e("XX000", "a cast to an integer gave another value")) }
+                    }
+                }
+                out.v[j] = v
+            }
+            return Ok(out)
+        }
+        BNode.TsMicros(x, k, bu, iv, tv, ivLeft, baseLeft) {
+            let xv = try bEval(&x, b, idx)
+            var out = lexdb_rows.bvec(m)
+            for j in 0..m {
+                if xv.nul[j] {
+                    out.nul[j] = true
+                    continue
+                }
+                let p = i128(k) * i128(xv.v[j])
+                if p > i128(-9223372036854775807) && p < i128(9223372036854775807) {
+                    let u = i128(bu) + p
+                    if u > i128(-9223372036854775807) && u < i128(9223372036854775807) && lexdb_time.tstzIn(int(u)) {
+                        out.v[j] = int(u)
+                        continue
+                    }
+                }
+                // past the fast path: the row path's arithmetic, its value or its error
+                let prod = if ivLeft { try lexdb_ops.binOp(lexdb_ops.OP_MUL, iv.clone(), Val.Int(xv.v[j]), fn(): lexdb_time.Zone { return lexdb_time.utc().clone() }) }
+                           else { try lexdb_ops.binOp(lexdb_ops.OP_MUL, Val.Int(xv.v[j]), iv.clone(), fn(): lexdb_time.Zone { return lexdb_time.utc().clone() }) }
+                let sum = if baseLeft { try lexdb_ops.binOp(lexdb_ops.OP_ADD, tv.clone(), prod, fn(): lexdb_time.Zone { return lexdb_time.utc().clone() }) }
+                          else { try lexdb_ops.binOp(lexdb_ops.OP_ADD, prod, tv.clone(), fn(): lexdb_time.Zone { return lexdb_time.utc().clone() }) }
+                match sum {
+                    Val.Tstz(u) { out.v[j] = u }
+                    Val.Null { out.nul[j] = true }
+                    else { return Err(e("XX000", "a timestamptz's arithmetic gave another value")) }
+                }
+            }
+            return Ok(out)
+        }
+        BNode.TzPart(x, part, z, fb) {
+            let xv = try bEval(&x, b, idx)
+            var out = lexdb_rows.bvec(m)
+            var slow: []int = []
+            for j in 0..m {
+                if xv.nul[j] {
+                    out.nul[j] = true
+                    continue
+                }
+                let sec = xv.v[j]
+                if sec > -8589934592 && sec < 8589934592 {
+                    let local = lexdb_time.tstzToTs(sec * 1000000 - 946684800000000, &z)
+                    let tod = lexdb_time.floorMod(local, lexdb_time.DAY_US)
+                    out.v[j] = if part == 1 { tod / 3600000000 } else { (tod / 60000000) % 60 }
+                } else {
+                    append(mut &slow, j)
+                }
+            }
+            if len(slow) > 0 {
+                // the key's generic step for those rows: its value (a numeric's whole part) or its error
+                var rows: []int = []
+                for j in slow { append(mut &rows, idx[j]) }
+                let vs = try bGenVals(&fb, b, &rows)
+                for q in 0..len(slow) {
+                    let j = slow[q]
+                    match &vs[q] {
+                        Val.Null { out.nul[j] = true }
+                        Val.Int(hv) { out.v[j] = hv }
+                        Val.Num(d) {
+                            match d.toInt(Rounding.TOWARD_ZERO) {
+                                Ok(hv) { out.v[j] = hv }
+                                Err(_) { return Err(e("XX000", "an extract's part out of range")) }
+                            }
+                        }
+                        else { return Err(e("XX000", "an extract gave another value")) }
+                    }
+                }
+            }
+            return Ok(out)
         }
         BNode.TsPart(col, part) {
             var out = lexdb_rows.bvec(m)
@@ -3009,6 +3233,12 @@ pub fn bColsOf(n: &BNode, used: mut &[]bool) {
             bColsOf(&el, used)
         }
         BNode.BpCmp(_, c, _, _, _, _) { used[c] = true }
+        BNode.TextInt(c, _, _) { used[c] = true }
+        BNode.TsMicros(x, _, _, _, _, _, _) { bColsOf(&x, used) }
+        BNode.TzPart(x, _, _, g) {
+            bColsOf(&x, used)
+            for c in g.cols { used[c] = true }
+        }
     }
 }
 
@@ -5899,7 +6129,7 @@ fn kernelOf(c: &lexdb_plan.PCall, bx: &BX, isBool: bool, isVar: bool, isCnt: boo
     }
     var filt: Option[BNode] = None
     if !filterOf(c, cols, kinds, cx, dec, mut &filt) { return false }
-    append(specs, BSpec{kind: kind, arg: arg, filter: filt, vcol: vcol, dsc: -1})
+    append(specs, BSpec{kind: kind, arg: arg, filter: filt, vcol: vcol, dsc: -1, tz: false})
     append(gens, None)
     return true
 }
@@ -5916,12 +6146,14 @@ fn typedSpec(c: &lexdb_plan.PCall, cols: &[]lexdb_sql.ColDef, kinds: &[]int, nee
     var arg: Option[BNode] = None
     var vcol = -1
     var dsc = -1
+    var tz = false
     var gen: Option[BGen] = None
     match c.arg {
         Some(bx) {
-            let got = bCompileD(&bx, cols, kinds, cx, 0, dec)
+            let got = if kind == BA_MIN || kind == BA_MAX { argCompile(&bx, cols, kinds, cx, dec) } else { bCompileD(&bx, cols, kinds, cx, 0, dec) }
             let other = match got {
-                Some(cc) { kind != BA_COUNT && !isDecT(cc.typ) && cc.typ != BT_INT && bValCol(&bx, kinds, 0) < 0 }
+                Some(cc) { kind != BA_COUNT && !isDecT(cc.typ) && cc.typ != BT_INT && !(cc.typ == BT_TSTZ && (kind == BA_MIN || kind == BA_MAX)) &&
+                           bValCol(&bx, kinds, 0) < 0 }
                 None { true }
             }
             if other && (kind == BA_SUM || kind == BA_MIN || kind == BA_MAX) {
@@ -5948,18 +6180,21 @@ fn typedSpec(c: &lexdb_plan.PCall, cols: &[]lexdb_sql.ColDef, kinds: &[]int, nee
             }
             None {}
         }
-        append(specs, BSpec{kind: kind, arg: None, filter: filt, vcol: -2, dsc: -1})
+        append(specs, BSpec{kind: kind, arg: None, filter: filt, vcol: -2, dsc: -1, tz: false})
         append(gens, gen)
         return true
     }
     match c.arg {
         Some(bx) {
-            let got = bCompileD(&bx, cols, kinds, cx, 0, dec)
+            let got = if kind == BA_MIN || kind == BA_MAX { argCompile(&bx, cols, kinds, cx, dec) } else { bCompileD(&bx, cols, kinds, cx, 0, dec) }
             if got.isNone() { return false }
             let cc = got.unwrap()
             if kind != BA_COUNT && isDecT(cc.typ) {
                 // a numeric as units: its sum in 128 bits, its min or max as units
                 dsc = decSc(cc.typ)
+            } else if cc.typ == BT_TSTZ && (kind == BA_MIN || kind == BA_MAX) {
+                // a timestamptz's microseconds (design/lexdb-json.md 5f): an integer's min or max, a timestamptz given
+                tz = true
             } else if kind != BA_COUNT && cc.typ != BT_INT {
                 // min or max of a column of values, sum or avg of a numeric one
                 let vc = bValCol(&bx, kinds, 0)
@@ -5983,7 +6218,7 @@ fn typedSpec(c: &lexdb_plan.PCall, cols: &[]lexdb_sql.ColDef, kinds: &[]int, nee
         }
         None {}
     }
-    append(specs, BSpec{kind: kind, arg: arg, filter: filt, vcol: vcol, dsc: dsc})
+    append(specs, BSpec{kind: kind, arg: arg, filter: filt, vcol: vcol, dsc: dsc, tz: tz})
     append(gens, None)
     return true
 }
@@ -6141,11 +6376,57 @@ fn aggKeyCompile(x: &BX, cols: &[]lexdb_sql.ColDef, kinds: &[]int, need: &[]bool
     // any other: its values per row by the scalar evaluator, grouped by
     // their encoding (encHashVal), as the row path groups them
     match bGenOf(x, kinds, 0, need, cx) {
-        Some(g) { return Some(BComp{n: BNode.Gen(g), typ: BT_VALS}) }
+        Some(g) {
+            // extract(hour|minute FROM to_timestamp(integer seconds)) in the session's zone (design/lexdb-json.md 5f)
+            var part = -1
+            match tzPartOf(x, cols, kinds, cx, dec, mut &part) {
+                Some(xn) { return Some(BComp{n: BNode.TzPart(xn, part, cx.zone.clone(), g), typ: BT_INT}) }
+                None {}
+            }
+            return Some(BComp{n: BNode.Gen(g), typ: BT_VALS})
+        }
         None {}
     }
     return None
 }
+
+// x as extract(hour|minute FROM to_timestamp(y)), y an integer over the batch: y's node, and the part (1 hour, 0 minute).
+fn tzPartOf(x: &BX, cols: &[]lexdb_sql.ColDef, kinds: &[]int, cx: &Ctx, dec: bool, part: mut &int): Option[BNode] {
+    match x {
+        BX.Call(fr, args) {
+            if (fr.name != "extract" && fr.name != "date_part") || len(args) != 2 { return None }
+            part = -1
+            match bConstVal(&args[0], cx) {
+                Some(v) {
+                    match v {
+                        Val.Text(f) {
+                            let lo = strings.toLowerAscii(&f)
+                            if lo == "hour" || lo == "hours" { part = 1 } else if lo == "minute" || lo == "minutes" { part = 0 }
+                        }
+                        else {}
+                    }
+                }
+                None {}
+            }
+            if part < 0 { return None }
+            match &args[1] {
+                BX.Call(f2, a2) {
+                    if f2.name != "to_timestamp" || len(a2) != 1 { return None }
+                    match bCompileD(&a2[0], cols, kinds, cx, 0, dec) {
+                        Some(c) {
+                            if c.typ != BT_INT { return None }
+                            return Some(takeN(c))
+                        }
+                        None { return None }
+                    }
+                }
+                else { return None }
+            }
+        }
+        else { return None }
+    }
+}
+
 
 fn isConstKey(c: &BComp): bool {
     match c.n {
@@ -6226,7 +6507,7 @@ fn aggState(a: &lexdb_plan.PAgg, ks: &[]int, cols: &[]lexdb_sql.ColDef, kinds: &
             }
             None {}
         }
-        append(mut &specs, BSpec{kind: BA_GEN, arg: None, filter: gf, vcol: -1, dsc: -1})
+        append(mut &specs, BSpec{kind: BA_GEN, arg: None, filter: gf, vcol: -1, dsc: -1, tz: false})
         append(mut &gens, None)
         append(mut &gcs, GCall{sp: callSpec(&c), arg: arg, more: more, accs: []})
     }
@@ -7428,7 +7709,7 @@ fn (ag: mut &AggSt) groupAt(g: int, first: mut &[]Val, accs: mut &[]Acc): Result
                     }
                 }
             }
-            if kd == BA_MIN || kd == BA_MAX { acc.val = Val.Int(ag.amm[si][g]) }
+            if kd == BA_MIN || kd == BA_MAX { acc.val = if ag.specs[si].tz { Val.Tstz(ag.amm[si][g]) } else { Val.Int(ag.amm[si][g]) } }
         }
     }
     return Ok(Unit{})
