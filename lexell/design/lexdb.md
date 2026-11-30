@@ -13193,3 +13193,31 @@ cannot be pruned soundly, since `%` may hold the rest of a longer word. Two ways
 Tested by `exec_skip_token` (the runs of 21 patterns; the functions; exact, case-insensitive and n-gram indexes;
 OR; a pattern's error not hidden; a cold restart) and `has_token` / `REGEXP_LIKE` cases in `tds_skip_index` and
 `tns_skip_index`.
+
+## As built: large loads, 2 GiB I/O and bulk loads that commit (2026-11-30)
+
+The user loaded a file larger than memory with lexmigrate and found two problems.
+
+- **One read or write moves at most 2 GiB.** Linux's `pread` and `pwrite` move at most 0x7ffff000 bytes per call
+  and return a short count for more. A log frame may be up to 4 GiB (`FRAME_MAX`, 9.127), and `lexdb_disk`'s
+  `write`, `writePages` and `read` made one call for the whole length: a commit whose frame passed 2 GiB failed
+  with "pwrite (short)", and a frame of 2 to 4 GiB read back at recovery would have had its tail as zeros, failed its
+  CRC, and ended replay there. They now go in pieces of `IO_CHUNK` (64 MiB) through one aligned buffer of at most that
+  size (`pwriteAll`; a short write goes on from where it stopped, a short read is the end of the file), so a large
+  write no longer needs a second copy of itself in C memory either. Test `disk_chunks` (2.5 pieces each way, a read
+  across a piece's edge and past the end of the file, on a real directory with O_DIRECT).
+- **A bulk load was one transaction.** lexmigrate sent a table as one `INSERT BULK`, and a transaction's writes stay
+  in memory (`Txn.writes`) until its commit: the server grew with the table (4,256 MB for 5 million rows of 200
+  bytes, 1 GB of data, with `--cache-mb 256`), and the commit's frame was the whole table. lib/tds's `BulkOptions`
+  has `batchRows` (not an INSERT BULK option); lib/sqlserver's `bulkStream` with `batchRows > 0` sends loads of
+  that many rows, each its own INSERT BULK and message (`bulkLoads`), as bcp -b and SqlBulkCopy.BatchSize: outside a
+  transaction each commits, and a failure ends that load only. lexmigrate's `--commit-rows N` (default 100,000; 0
+  for one load per table) sets it for `migrate` and `restore`. The same restore peaks at 496 MB (10.4 s against 7.7
+  s in one transaction; 1,700 MB and 9.6 s at 1,000,000 rows), and 30 million rows (6.6 GB of log) at about 730 MB
+  during the load: the cache's budget with commits held at twice it (`commitLive`) and the allocator's share, flat
+  over the load. Tests `tds_bulk_batches` (lexdb), the batch-rows case of `sqlserver_live_bulk_stream` (SQL Server
+  2022, the same results), `tds_migrate` (direct at 250 rows a load, raw restore at 70, zstd in one).
+
+Not changed: one transaction still holds all its writes in memory (no spill), and lexdb's TDS door holds a
+SELECT's whole result before sending it (bounded by `max_statement_mem`, 256 MB by default), so lexmigrate cannot
+dump a large table from lexdb itself; the PostgreSQL door streams (`runStreamed`).

@@ -99,11 +99,29 @@ Because `01_pre.sql` and `02_post.sql` are plain `GO`-delimited T-SQL, you can i
 | `--schema-only` | `migrate`, `dump`, `restore` | Transfer/emit DDL only, skipping table rows. |
 | `--data-only` | `migrate`, `restore` | Transfer table rows only, skipping DDL. |
 | `--batch-size N` | `migrate`, `dump`, `restore` | Rows per streaming batch (default: `2000`). |
+| `--commit-rows N` | `migrate`, `restore` | Rows per committed bulk load (default: `100000`); `0` loads each table in one transaction. See [Loading tables larger than memory](#loading-tables-larger-than-memory). |
 | `--no-compress` | `dump` | Write uncompressed `.lxrd` files instead of `.lxrd.zst`. |
 | `--no-verify` | `migrate`, `restore` | Skip post-load `COUNT(*)` verification across every migrated table. |
 | `--skip-unsupported` | `inspect`, `migrate`, `dump` | Omit unsupported column types (e.g., `hierarchyid`, `geography`, `geometry`, `sql_variant`) instead of aborting. |
 | `--continue-on-error` | `migrate`, `restore` | Collect DDL/module errors and finish remaining objects rather than stopping at the first error. |
 | `-v`, `--verbose` | `migrate`, `restore` | Print every executed DDL batch. |
+
+### Loading tables larger than memory
+
+A table's rows go into LexDB as a series of bulk loads of `--commit-rows` rows each (100,000 by default), and each load commits on its own, as `bcp -b` and `SqlBulkCopy.BatchSize` do. LexDB keeps an open transaction's rows in memory until it commits, so this keeps the server's memory near its cache budget (`--cache-mb`) however large the table is. lexmigrate itself holds one `--batch-size` batch at a time.
+
+Measured with 5 million rows (1 GB) restored into a server started with `--cache-mb 256`:
+
+| `--commit-rows` | Server's peak memory | Restore time |
+|---|---|---|
+| `100000` (default) | 496 MB | 10.4 s |
+| `1000000` | 1,700 MB | 9.6 s |
+| `0` (one transaction per table) | 4,256 MB | 7.7 s |
+
+The server's memory settles at about two to three times `--cache-mb`, which defaults to a quarter of the machine's memory. To keep a large load in a smaller footprint, start the server with a lower `--cache-mb`.
+
+> [!IMPORTANT]
+> With `--commit-rows` above `0`, a table whose load fails keeps the rows of the loads that committed before the failure. Empty the table (`TRUNCATE TABLE`) before you load it again. `--commit-rows 0` loads each table all or nothing, but needs memory for the whole table, and one transaction's log records are limited to 4 GB (error 54000).
 
 ---
 

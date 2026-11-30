@@ -117,6 +117,39 @@ fn alignedCheck(off: int, n: int, op: &str): Result[Unit, lexdb_base.DbErr] {
     return Ok(Unit{})
 }
 
+// The most one pread or pwrite moves. Linux moves at most 0x7ffff000 bytes
+// (2 GiB less a page) per call and returns a short count for more, and a
+// log frame may hold up to 4 GiB (lexdb_store.FRAME_MAX): larger reads and
+// writes go in pieces of this many bytes, staged through one aligned buffer
+// of at most this size, not one the size of the whole.
+pub const IO_CHUNK = 64 * 1048576
+
+// Writes n bytes at off with pwrite in pieces of at most IO_CHUNK; fill(buf,
+// at, k) puts bytes [at, at + k) of the data in buf from its start. A short
+// write goes on from where it stopped.
+fn pwriteAll(fd: i32, off: int, n: int, fill: &fn(ptr, int, int)): Result[Unit, lexdb_base.DbErr] {
+    let step = min(n, IO_CHUNK)
+    var buf = nullPtr()
+    if posix_memalign(mut &buf, PAGE, step) != 0 { panic("lexdb: out of memory (an I/O buffer)") }
+    var at = 0
+    while at < n {
+        let k = min(n - at, step)
+        fill(buf, at, k)
+        let put = fs.pwrite(int(fd), buf, k, off + at)
+        if put < 0 {
+            freeMem(buf)
+            return Err(lexdb_base.ioErr("pwrite", -put))
+        }
+        if put == 0 {
+            freeMem(buf)
+            return Err(lexdb_base.ioErr("pwrite (short)", 5))
+        }
+        at += put
+    }
+    freeMem(buf)
+    return Ok(Unit{})
+}
+
 // ---- the file system
 
 fn simFind(st: &SimFs, name: &str): int {
@@ -609,15 +642,23 @@ pub fn (f: &File) read(off: int, dst: mut &[byte], n: int): Result[Unit, lexdb_b
     try alignedCheck(off, n, "read")
     match f {
         File.Real(fd, buffered) {
-            let io = acquireIoBuf(n)
-            let got = if buffered { fs.pread(int(fd), io.p, n, off) } else { fs.preadDirect(int(fd), io.p, n, off) }
-            if got < 0 {
-                releaseIoBuf(io)
-                return Err(lexdb_base.ioErr("pread", -got))
+            // in pieces of at most IO_CHUNK: one pread moves at most 2 GiB
+            let step = min(n, IO_CHUNK)
+            let io = acquireIoBuf(step)
+            var at = 0
+            while at < n {
+                let k = min(n - at, step)
+                let got = if buffered { fs.pread(int(fd), io.p, k, off + at) } else { fs.preadDirect(int(fd), io.p, k, off + at) }
+                if got < 0 {
+                    releaseIoBuf(io)
+                    return Err(lexdb_base.ioErr("pread", -got))
+                }
+                if got > 0 { copyOut(mut &dst[at..at + got], io.p, 0, got) }
+                at += got
+                if got < k { break }          // the end of the file
             }
-            if got > 0 { copyOut(dst, io.p, 0, got) }
             releaseIoBuf(io)
-            for i in got..n { dst[i] = 0 }
+            for i in at..n { dst[i] = 0 }
             return Ok(Unit{})
         }
         File.Sim(sh, idx) {
@@ -642,14 +683,7 @@ pub fn (f: &File) write(off: int, src: &[byte]): Result[Unit, lexdb_base.DbErr] 
     try alignedCheck(off, n, "write")
     match f {
         File.Real(fd, _) {
-            var buf = nullPtr()
-            if posix_memalign(mut &buf, PAGE, n) != 0 { panic("lexdb: out of memory (an I/O buffer)") }
-            copyIn(buf, 0, src, n)
-            let put = fs.pwrite(int(fd), buf, n, off)
-            freeMem(buf)
-            if put < 0 { return Err(lexdb_base.ioErr("pwrite", -put)) }
-            if put != n { return Err(lexdb_base.ioErr("pwrite (short)", 5)) }
-            return Ok(Unit{})
+            return pwriteAll(fd, off, n, fn(buf: ptr, at: int, k: int) { copyIn(buf, 0, &src[at..at + k], k) })
         }
         File.Sim(sh, idx) {
             let yd = task.yield()
@@ -683,14 +717,17 @@ pub fn (f: &File) writePages(off: int, pages: &[][]byte): Result[Unit, lexdb_bas
     try alignedCheck(off, n, "write")
     match f {
         File.Real(fd, _) {
-            var buf = nullPtr()
-            if posix_memalign(mut &buf, PAGE, n) != 0 { panic("lexdb: out of memory (an I/O buffer)") }
-            for j in 0..len(pages) { copyIn(buf, j * PAGE, &pages[j], PAGE) }
-            let put = fs.pwrite(int(fd), buf, n, off)
-            freeMem(buf)
-            if put < 0 { return Err(lexdb_base.ioErr("pwrite", -put)) }
-            if put != n { return Err(lexdb_base.ioErr("pwrite (short)", 5)) }
-            return Ok(Unit{})
+            return pwriteAll(fd, off, n, fn(buf: ptr, at: int, k: int) {
+                var x = at
+                var d = 0
+                while d < k {
+                    let o = x % PAGE
+                    let c = min(PAGE - o, k - d)
+                    copyIn(buf, d, &pages[x / PAGE][o..o + c], c)
+                    x += c
+                    d += c
+                }
+            })
         }
         File.Sim(_, _) {
             for j in 0..len(pages) { try f.write(off + j * PAGE, &pages[j]) }

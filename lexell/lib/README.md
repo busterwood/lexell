@@ -1932,7 +1932,11 @@ broken when that fails, or when the request could not be sent whole
   kind, more decimal places, text too long for a column that is not (max))
   or an error from `next` ends the message with IGNORE: the server loads
   none of it (INFO 3621), that error is the result and the connection is
-  idle.
+  idle. With `opts.batchRows` above 0 the rows go as loads of that many
+  rows, each its own `INSERT BULK` and message (as `bcp -b` and
+  `SqlBulkCopy.BatchSize`): outside a transaction each commits, so the
+  server holds one load's rows at a time; a failure ends that load only,
+  and the loads before it stay. `bulkOptions()` sets it to 0 (one load).
 - Types: tinyint, smallint, int, bigint, bit, real, float (exact), decimal
   and numeric (`decimal()`, Value.Dec, straight from the wire's sign and
   magnitude), money and smallmoney (scale 4), nchar, nvarchar, ntext and

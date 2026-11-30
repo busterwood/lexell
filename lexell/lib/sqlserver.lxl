@@ -793,7 +793,7 @@ pub fn (c: mut &Conn) callProc(proc: &str, args: &[Arg], tables: &[Table], w: Wh
 // as the column's DEFAULT, when it has one).
 pub type BulkOptions = tds.BulkOptions
 
-pub fn bulkOptions(): BulkOptions { return BulkOptions{tablock: false, checkConstraints: false, fireTriggers: false, keepNulls: false} }
+pub fn bulkOptions(): BulkOptions { return BulkOptions{tablock: false, checkConstraints: false, fireTriggers: false, keepNulls: false, batchRows: 0} }
 
 // Loads rows into table by bulk copy (the BULK_LOAD protocol: what bcp and
 // SqlBulkCopy send), and returns the rows loaded. table is one to three
@@ -839,6 +839,15 @@ pub fn (c: mut &Conn) bulkInsert(table: &str, columns: &[str], rows: &[[]Value],
 // error from next ends the message with IGNORE, the server loads none of
 // it, and that error is the result, the connection idle.
 //
+// With opts.batchRows > 0 the rows go as loads of that many rows (the last
+// fewer), each its own INSERT BULK and message, as bcp -b and
+// SqlBulkCopy.BatchSize: outside a transaction each load commits, so the
+// server holds one load's rows at a time, not the whole stream's. Each
+// load's first rows fix its columns' types. A failure ends that load as
+// above; the loads before it stay committed (outside a transaction) and
+// are not counted in the error. bulkInsert sends one load whatever
+// batchRows says.
+//
 //     var day = 0
 //     let n = try conn.bulkStream("dbo.events", &["at", "kind"], &sqlserver.bulkOptions(), fn(): Result[[][]Value, Error] {
 //         day += 1
@@ -848,7 +857,65 @@ pub fn (c: mut &Conn) bulkInsert(table: &str, columns: &[str], rows: &[[]Value],
 pub fn (c: mut &Conn) bulkStream(table: &str, columns: &[str], opts: &BulkOptions, next: &fn(): Result[[][]Value, Error],
                                  w: Where): Result[int, Error] {
     let first = try next()
+    if opts.batchRows > 0 { return c.bulkLoads(table, columns, opts, first, next, w) }
     return c.bulkLoad(table, columns, opts, &first, next, w)
+}
+
+// bulkStream in loads of opts.batchRows rows: queue holds the rows next gave
+// that no load has taken yet, from qi.
+fn (c: mut &Conn) bulkLoads(table: &str, columns: &[str], opts: &BulkOptions, var queue: [][]Value,
+                            next: &fn(): Result[[][]Value, Error], w: Where): Result[int, Error] {
+    let q = try tds.bulkColumnsQuery(table, columns)
+    let meta = try c.query(&q, &[], w)
+    let per = opts.batchRows
+    var qi = 0
+    var ended = len(queue) == 0
+    var total = 0
+    while !ended || qi < len(queue) {
+        if qi >= len(queue) {
+            queue = try next()              // between loads: no message is open
+            qi = 0
+            if len(queue) == 0 { break }
+        }
+        var part = takeRows(mut &queue, qi, min(per, len(queue) - qi))
+        qi += len(part)
+        var sent = len(part)
+        var bw = try tds.bulkWriter(table, &meta.cols, &part, opts, &c.s.collation)
+        let accepted = try checked(try c.s.batch(&bw.statement, w))
+        while sent < per {
+            try c.s.bulkSend(mut &bw, false, w)
+            if qi >= len(queue) {
+                queue = match next() {
+                    Ok(x) { x }
+                    Err(e) { return Err(c.cancelBulk(e, w)) }
+                }
+                qi = 0
+                if len(queue) == 0 {
+                    ended = true
+                    break
+                }
+            }
+            part = takeRows(mut &queue, qi, min(per - sent, len(queue) - qi))
+            qi += len(part)
+            sent += len(part)
+            match bw.add(&part) {
+                Ok(_) {}
+                Err(e) { return Err(c.cancelBulk(e, w)) }
+            }
+        }
+        bw.end()
+        try c.s.bulkSend(mut &bw, true, w)
+        let r = try checked(try c.s.partReply(w))
+        total += r.affected
+    }
+    return Ok(total)
+}
+
+// rows[at..at + n], moved out.
+fn takeRows(rows: mut &[][]Value, at: int, n: int): [][]Value {
+    var out: [][]Value = withCapacity(n)
+    for i in at..at + n { append(mut &out, replace(mut &rows[i], [])) }
+    return out
 }
 
 fn (c: mut &Conn) bulkLoad(table: &str, columns: &[str], opts: &BulkOptions, first: &[[]Value],

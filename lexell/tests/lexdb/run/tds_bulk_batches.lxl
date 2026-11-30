@@ -1,0 +1,112 @@
+// lib/sqlserver's bulkStream with BulkOptions.batchRows against lexdb's TDS
+// door: the rows go as loads of batchRows rows, each its own INSERT BULK and
+// message (bcp -b, SqlBulkCopy.BatchSize), so outside a transaction each
+// commits and the server holds one load's rows at a time.
+// - 10 rows in chunks of 4, batchRows 3: four loads (3, 3, 3, 1), loaded 10.
+// - batchRows 3, next failing at its third chunk: the two loads before it
+//   stay, the third (rows 6 and 7) is ended with IGNORE.
+// - a duplicate key in the third load: error 2627, the two loads before it
+//   stay.
+// - in a transaction the loads are part of it: a rollback takes them all.
+// - batchRows equal to the rows, and more: one load.
+// expect: four loads: loaded 10, rows 10, sum 45
+// expect: next failed: error 1000: the source broke | rows 6
+// expect: duplicate: error 2627 | rows 6
+// expect: in a transaction: loaded 10, rows 10, after rollback 0
+// expect: exact: loaded 8, rows 8 | more: loaded 8, rows 8
+// expect: no rows: loaded 0
+import "task"
+import "net"
+import "sqlserver"
+import "sqldialect"
+import "../../../cmd/lexdb_store"
+import "../../../cmd/lexdb_disk"
+import "../../../cmd/lexdb_exec"
+import "../../../cmd/lexdb_wire"
+import "../../../cmd/lexdb_tds"
+
+type V = sqlserver.Value
+type Error = sqlserver.Error
+
+fn one(c: mut &sqlserver.Conn, sql: str): str { return c.query(&sql, &[]).unwrap().value(0, 0).unwrap().toStr() }
+
+fn reset(c: mut &sqlserver.Conn) {
+    let d = c.run("drop table if exists t", &[]).unwrap()
+    let m = c.run("create table t (id int primary key, v int)", &[]).unwrap()
+}
+
+// rows 0..n in chunks of size; chunk number bad (1-based) fails; id dup repeats id 1 at that row
+fn load(c: mut &sqlserver.Conn, n: int, size: int, per: int, bad: int, dupAt: int): Result[int, Error] {
+    var opts = sqlserver.bulkOptions()
+    opts.batchRows = per
+    var k = 0
+    var chunk = 0
+    return c.bulkStream("t", &["id", "v"], &opts, fn(): Result[[][]V, Error] {
+        chunk += 1
+        if chunk == bad { return Err(sqldialect.inputError("the source broke")) }
+        var out: [][]V = []
+        while k < n && len(out) < size {
+            append(mut &out, [V.Int(if k == dupAt { 1 } else { k }), V.Int(k)])
+            k += 1
+        }
+        return Ok(out)
+    })
+}
+
+fn said(r: &Result[int, Error]): str {
+    match r {
+        Ok(n) { return "loaded " + n.toStr() }
+        Err(e) { return if e.code == sqldialect.E_INPUT { "error " + e.code.toStr() + ": " + e.msg } else { "error " + e.code.toStr() } }
+    }
+}
+
+fn tests(c: mut &sqlserver.Conn) {
+    reset(c)
+    let a = load(c, 10, 4, 3, -1, -1)
+    println("four loads: " + said(&a) + ", rows " + one(c, "select count(*) from t") + ", sum " + one(c, "select sum(v) from t"))
+
+    reset(c)
+    let b = load(c, 10, 4, 3, 3, -1)
+    println("next failed: " + said(&b) + " | rows " + one(c, "select count(*) from t"))
+
+    reset(c)
+    let d = load(c, 10, 4, 3, -1, 7)
+    println("duplicate: " + said(&d) + " | rows " + one(c, "select count(*) from t"))
+
+    reset(c)
+    let x = c.run("begin transaction", &[]).unwrap()
+    let e = load(c, 10, 4, 3, -1, -1)
+    let inside = one(c, "select count(*) from t")
+    let y = c.run("rollback", &[]).unwrap()
+    println("in a transaction: " + said(&e) + ", rows " + inside + ", after rollback " + one(c, "select count(*) from t"))
+
+    reset(c)
+    let f = load(c, 8, 3, 8, -1, -1)
+    let fr = one(c, "select count(*) from t")
+    reset(c)
+    let g = load(c, 8, 3, 100, -1, -1)
+    println("exact: " + said(&f) + ", rows " + fr + " | more: " + said(&g) + ", rows " + one(c, "select count(*) from t"))
+
+    let h = load(c, 0, 3, 2, -1, -1)
+    println("no rows: " + said(&h))
+}
+
+fn body(st: lexdb_store.Store): int {
+    lexdb_exec.bootstrap(&st).unwrap()
+    task.scope(fn(sc: mut &task.Scope) {
+        let ln = net.listen("127.0.0.1:0").unwrap()
+        let addr = ln.localAddr()
+        lexdb_wire.configure(&st, &lexdb_wire.noAuth()).unwrap()
+        let f = sc.start(lexdb_tds.acceptLoop, lexdb_tds.AcceptArg{ln: ln, st: st.share()})
+        var c = sqlserver.connect(&("Server=127.0.0.1," + addr[10..len(addr)] + ";UID=sa;PWD=x;Encrypt=no")).unwrap()
+        tests(mut &c)
+        c.close()
+        { let stop = f }
+    })
+    return 0
+}
+
+fn main() {
+    lexdb_store.run(lexdb_disk.sim(7), lexdb_store.Options{cacheBytes: 32 * 1024 * 1024, segBytes: 256 * 1024, ckptBytes: 128 * 1024,
+                                                           snapNodes: 50000}, body).unwrap()
+}
