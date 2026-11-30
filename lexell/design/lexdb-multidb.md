@@ -653,3 +653,54 @@ found.
 - **O9. `ALTER DATABASE ... SET` defaults.** Apply at attach (as PostgreSQL's
   `pg_db_role_setting`, per database only, not per role and database) or leave
   them out. **Recommendation: apply them** (D2): migrations set `timezone` this way.
+
+## 11. As built
+
+### D1 (forks stage F1, 2026-11-30)
+
+- **Routing.** `lexdb_catalog`: `GLOBAL` (= `CATALOG` = 1), `catOf`, `catGet`,
+  `catGetUnnoted`, `catPut`, `catDel`, `catWrote`, `catRange` (a prefix's range:
+  the database's tree, GLOBAL for cluster-wide prefixes, and merged with GLOBAL's
+  temporary keys where temporary objects may be), and `catScan` merging the
+  session's own temporary keys (`scanMerged`). `bumpCatalog` moved there; it writes
+  the blind `\x02dbddl` row when `Txn.cat` is not 1. Roles, memberships, the
+  sequences' values tree and temporary objects name GLOBAL explicitly.
+- **Transactions and sessions.** `Txn.cat` (1 from `begin`), `Session.cat`, copied by
+  `setUp`, `freshTxn` and into an open block. `describe` and `paramTypes` take the
+  session's tree. `Txn.dbCats` is left to D7: it cost every statement's
+  transaction for nothing yet.
+- **Plans.** `catVersion` is prefixed with the tree (`"7/..."`) outside tree 1. The
+  store's fast catalog check (`fastCatMatch`, `catGenNow`) knows tree 1 only, so a
+  session in another catalog reads `CAT_VERSION` for each kept plan. F2 should
+  give the store a generation per catalog tree, so that forked test databases
+  keep the fast path.
+- **Advisory locks.** The key is per database: `"adv:" tree ":"` before the
+  numbers outside tree 1. The session's tree is in the memo (`catMemo`) only
+  then, so the default database's keys are unchanged.
+- **Test hook.** `Session.useCatalogTree(tree)` (it makes the tree if the store has
+  none). `tests/lexdb/run/exec_catroute.lxl` covers the D1 list.
+- **Left for D2 (startup and background scans of tree 1 only).** They are correct
+  while tree 1 is the only catalog:
+  - the "seen" flags at the start (`noteGraphs`, `noteAsserts`, trigger
+    `storeHasAny`);
+  - materialized-view folding (`lexdb_mview.listFoldable`);
+  - the test-only looks in exec;
+  - bootstrap.
+
+  D2 makes them loop over databases.
+- **Per statement** (in-process instructions, fixed hash seed, against main
+  267057ff), and the hot lookups (`catKey`, `findTableRc`) route inline:
+
+  | statement | change |
+  |---|---:|
+  | prepared point select | +7 |
+  | prepared INSERT by key | +7 |
+  | prepared UPDATE by key | +7 |
+  | text point select | +30 |
+  | text INSERT, UPDATE | +19 |
+  | inside a block | +4 |
+
+  That is at most 0.03%: one field set at `begin`, copied by `setUp`, and a
+  comparison before each catalog lookup.
+- **TPC-H** (SF1, against 267057ff, one run each): all 22 results equal; total
+  0.995, geometric mean 1.002.

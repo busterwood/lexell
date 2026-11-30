@@ -404,7 +404,7 @@ fn srfRows(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, args: [
         }, fn(n: &str, vs: &[]Val): Result[Val, DbErr] { return call(n, vs) })
     } else if strings.startsWith(&sel.srf, &("#" + SEQ_REL)) {
         let k = sel.srf[1 + len(SEQ_REL)..len(sel.srf)]
-        match try st.get(txn, lexdb_catalog.CATALOG, &(lexdb_catalog.seqRow(&k))) {
+        match try lexdb_catalog.catGet(st, txn, &(lexdb_catalog.seqRow(&k))) {
             Some(v) { append(mut &rows, try seqState(st, &lexdb_catalog.decSeq(&v))) }
             None {}
         }
@@ -779,18 +779,22 @@ fn decRowNeed(s: &str, n: int, need: &[]bool, missing: &[]Val, lays: &[]FixedLay
 // start with 1, table names with a letter).
 const CAT_VERSION: str = lexdb_catalog.CAT_VERSION_KEY
 
+// In the default database (Txn.cat is 1) it is the row's own text; in another it is prefixed with its tree ("7/..."), so a plan or
+// description kept under one database's version never matches another's (design/lexdb-multidb.md 5.6).
 fn catVersion(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn): Result[str, DbErr] {
-    match try st.get(txn, lexdb_catalog.CATALOG, CAT_VERSION) {
-        Some(v) { return Ok(v) }
-        None { return Ok("0") }
+    match try st.get(txn, txn.cat, CAT_VERSION) {
+        Some(v) {
+            if txn.cat == lexdb_catalog.CATALOG { return Ok(v) }
+            return Ok(txn.cat.toStr() + "/" + v)
+        }
+        None {
+            if txn.cat == lexdb_catalog.CATALOG { return Ok("0") }
+            return Ok(txn.cat.toStr() + "/0")
+        }
     }
 }
 
-fn bumpCatalog(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn): Result[Unit, DbErr] {
-    let v = try catVersion(st, txn)
-    try txn.put(lexdb_catalog.CATALOG, CAT_VERSION, &(lexdb_catalog.nextVersion(&v)))
-    return Ok(Unit{})
-}
+fn bumpCatalog(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn): Result[Unit, DbErr] { return lexdb_catalog.bumpCatalog(st, txn) }
 
 // ---- ANALYZE (optimizer 20): the statement; the statistics, their row,
 // the estimates and the automatic statistics are lexdb_stats'.
@@ -864,7 +868,7 @@ pub fn foldAll(st: &lexdb_store.Store): Result[int, DbErr] {
     let lim = Limits{rounds: MAX_RECURSION, steps: MAX_MATCH_STEPS, mem: 0, deadline: 0, batch: true, rules: false, auto: false, rdel: true}
     for key in keys {
         for attempt in 0..3 {
-            var txn = lexdb_store.begin()
+            var txn = lexdb_store.begin()           // (GLOBAL, the default database's catalog: D2 folds in every database's)
             let up = mvUp(st, txn.sql.sess, lim)
             match lexdb_mview.foldDeltas(st, mut &txn, &key, &up) {
                 Ok(n) {
@@ -922,7 +926,7 @@ fn schemaExists(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, n: &str): Res
     if n == "public" { return Ok(true) }
     // the session's temporary schema, once it has one (9.96); another's is none
     if len(n) > 0 && n[0] == 'p' && (n == "pg_temp" || lexdb_base.isTempSchema(n)) { return Ok(len(txn.tmp) > 0 && (n == "pg_temp" || n == txn.tmp)) }
-    return Ok((try st.get(txn, lexdb_catalog.CATALOG, &(schemaKey(n)))).isSome())
+    return Ok((try lexdb_catalog.catGet(st, txn, &(schemaKey(n)))).isSome())
 }
 
 // The schema new unqualified names go in: the first on the path that
@@ -967,8 +971,11 @@ fn catKey(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, n: &str, idx: bool)
     for i in 0..len(txn.sql.path) {
         let sc = &txn.sql.path[i]
         let k = lexdb_sql.qual(sc, n)
-        let found = if idx { try st.get(txn, lexdb_catalog.CATALOG, &(idxName(&k))) } else { try st.get(txn, lexdb_catalog.CATALOG, &k) }
-        if found.isSome() { return Ok(k) }
+        // (catGet's body: a statement's own lookup is not a call more; the default database's tree is one comparison)
+        if idx {
+            let ik = idxName(&k)
+            if (try st.get(txn, if txn.cat == lexdb_catalog.CATALOG { lexdb_catalog.CATALOG } else { lexdb_catalog.catOf(txn, &ik) }, &ik)).isSome() { return Ok(k) }
+        } else if (try st.get(txn, if txn.cat == lexdb_catalog.CATALOG { lexdb_catalog.CATALOG } else { lexdb_catalog.catOf(txn, &k) }, &k)).isSome() { return Ok(k) }
     }
     let sc = try createSchema(st, txn)
     var first = txn.sql.path[0].clone()
@@ -1100,12 +1107,13 @@ fn copyTable(t: &Table): Table { return t.clone() }
 // (lexdb_catalog.decTableCached): unshare it to change it.
 fn findTableRc(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, name: &str): Result[Option[rc Table], DbErr] {
     let k = try catKey(st, txn, name, false)
-    match try st.get(txn, lexdb_catalog.CATALOG, &k) {
+    let ct = if txn.cat == lexdb_catalog.CATALOG { lexdb_catalog.CATALOG } else { lexdb_catalog.catOf(txn, &k) }
+    match try st.get(txn, ct, &k) {     // (catGet's body: a statement's own lookup is not a call more)
         Some(s) {
             let t = try lexdb_catalog.decTableCached(&k, &s, lexdb_parse.parseExpr)
             // its layouts, for the store's column leaves (9.112): committed
             // ones only, which rows may be converted to (9.114)
-            if !txn.wrote(lexdb_catalog.CATALOG, &k) { setSpec(st, t) }
+            if !txn.wrote(ct, &k) { setSpec(st, t) }
             return Ok(Some(t))
         }
         None { return Ok(None) }
@@ -1178,13 +1186,13 @@ pub fn bootstrap(st: &lexdb_store.Store): Result[Unit, DbErr] {
     // the sequences' values (9.43): a tree of their own, made once. Its number is written with a leading 0 in a store made now, whose
     // Oracle names are exact (lexdb_sql.oraQuoted; one made before keeps folding them): a mark that adds no key and no page.
     var r = lexdb_store.begin()
-    let seqs = try st.get(mut &r, lexdb_catalog.CATALOG, SEQ_TREE)
+    let seqs = try st.get(mut &r, lexdb_catalog.GLOBAL, SEQ_TREE)
     if seqs.isSome() {
         lexdb_sql.setOraExact(strings.startsWith(&seqs.unwrap(), "0"))
         st.abort(r)
     } else {
         let tree = st.createTree(mut &r)
-        try r.put(lexdb_catalog.CATALOG, SEQ_TREE, &((if have { "" } else { "0" }) + tree.toStr()))
+        try r.put(lexdb_catalog.GLOBAL, SEQ_TREE, &((if have { "" } else { "0" }) + tree.toStr()))
         lexdb_sql.setOraExact(!have)
         try st.commit(r)
     }
@@ -4600,11 +4608,11 @@ fn createTable(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.
     try lexdb_annot.onCreate(mut &t, &s.alters)
     t.onCommit = s.onCommit
     if s.onCommit > lexdb_sql.ONC_PRESERVE { append(mut &txn.onCommit, key.clone()) }
-    try txn.put(lexdb_catalog.CATALOG, &key, &(lexdb_catalog.encTable(&t)))
+    try lexdb_catalog.catPut(txn, &key, &(lexdb_catalog.encTable(&t)))
     try bumpFor(st, txn, &key)
     // its owner, and its columns' sequences' (9.83)
     try lexdb_priv.ownNew(st, txn, &lexdb_catalog.relObj(&key))
-    match try st.get(txn, lexdb_catalog.CATALOG, &key) {
+    match try lexdb_catalog.catGet(st, txn, &key) {
         Some(v) {
             let made = try decTable(&key, &v)
             for c in made.cols { if len(c.seq) > 0 { try lexdb_priv.ownNew(st, txn, &lexdb_catalog.relObj(&c.seq)) } }
@@ -4640,7 +4648,7 @@ fn createType(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
     }
     if isTable {
         let spell = if len(s.spell) > 0 { s.spell.clone() } else { lexdb_sql.baseName(&key) }
-        try txn.put(lexdb_catalog.CATALOG, &(lexdb_catalog.tabTypeKey(&key)), &(lexdb_catalog.encTabType(&TabType{key: key, spell: spell, body: s.index.clone(), cols: parseTabTypeCols(&s.index)})))
+        try lexdb_catalog.catPut(txn, &(lexdb_catalog.tabTypeKey(&key)), &(lexdb_catalog.encTabType(&TabType{key: key, spell: spell, body: s.index.clone(), cols: parseTabTypeCols(&s.index)})))
         try bumpCatalog(st, txn)
         return Ok(tagOnly("CREATE TYPE"))
     }
@@ -4651,7 +4659,7 @@ fn createType(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
         // (PostgreSQL's: its pg_enum's unique index)
         for j in 0..i { if s.names[j] == s.names[i] { return Err(e("23505", "duplicate key value violates unique constraint \"pg_enum_typid_label_index\"")) } }
     }
-    try txn.put(lexdb_catalog.CATALOG, &(lexdb_catalog.enumKey(oid)), &(lexdb_catalog.encEnum(&EnumType{key: key, oid: oid, labels: collections.copyOf(&s.names)})))
+    try lexdb_catalog.catPut(txn, &(lexdb_catalog.enumKey(oid)), &(lexdb_catalog.encEnum(&EnumType{key: key, oid: oid, labels: collections.copyOf(&s.names)})))
     lexdb_catalog.noteEnums()
     try bumpCatalog(st, txn)
     return Ok(tagOnly("CREATE TYPE"))
@@ -4664,7 +4672,7 @@ fn dropType(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stm
         let n = &names[ni]
         let oid = lexdb_sql.nameOid(&"T", &n)
         if (try lexdb_catalog.readEnum(st, txn, oid)).isNone() && (try lexdb_catalog.readTabType(st, txn, &n)).isSome() {
-            txn.del(lexdb_catalog.CATALOG, &(lexdb_catalog.tabTypeKey(&n)))
+            lexdb_catalog.catDel(txn, &(lexdb_catalog.tabTypeKey(&n)))
             continue
         }
         if (try lexdb_catalog.readEnum(st, txn, oid)).isNone() {
@@ -4687,7 +4695,7 @@ fn dropType(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stm
                 }
             }
         }
-        txn.del(lexdb_catalog.CATALOG, &(lexdb_catalog.enumKey(oid)))
+        lexdb_catalog.catDel(txn, &(lexdb_catalog.enumKey(oid)))
     }
     try bumpCatalog(st, txn)
     return Ok(tagOnly("DROP TYPE"))
@@ -4721,7 +4729,7 @@ fn alterType(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.St
     }
     if at == len(en.labels) { append(mut &labels, v.clone()) }
     en.labels = labels
-    try txn.put(lexdb_catalog.CATALOG, &(lexdb_catalog.enumKey(oid)), &(lexdb_catalog.encEnum(&en)))
+    try lexdb_catalog.catPut(txn, &(lexdb_catalog.enumKey(oid)), &(lexdb_catalog.encEnum(&en)))
     try bumpCatalog(st, txn)
     return Ok(tagOnly("ALTER TYPE"))
 }
@@ -4979,12 +4987,12 @@ fn truncate(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stm
 fn dropTempIn(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &str): Result[int, DbErr] {
     var views: []str = []
     var tabs: []str = []
-    try st.scan(txn, lexdb_catalog.CATALOG, &(sc + "\x1f"), &(sc + "\x20"), fn(en: &lexdb_store.Entry): bool {
+    try lexdb_catalog.catRange(st, txn, &(sc + "\x1f"), &(sc + "\x20"), fn(en: &lexdb_store.Entry): bool {
         if strings.startsWith(&en.val, lexdb_catalog.VIEW_MARK) { append(mut &views, en.key.clone()) } else { append(mut &tabs, en.key.clone()) }
         return true
     })
     for v in views {
-        txn.del(lexdb_catalog.CATALOG, &v)
+        lexdb_catalog.catDel(txn, &v)
         lexdb_priv.dropAcl(txn, &lexdb_catalog.relObj(&v))
     }
     for k in tabs {
@@ -5015,7 +5023,7 @@ fn dropLeftTemps(st: &lexdb_store.Store): Result[Unit, DbErr] {
     var r = lexdb_store.begin()
     var scs: []str = []
     for pre in ["", "\x04"] {
-        try st.scan(mut &r, lexdb_catalog.CATALOG, &(pre + "pg_temp_"), &(pre + "pg_temp`"), fn(en: &lexdb_store.Entry): bool {
+        try st.scan(mut &r, lexdb_catalog.GLOBAL, &(pre + "pg_temp_"), &(pre + "pg_temp`"), fn(en: &lexdb_store.Entry): bool {
             let k = &en.key[len(pre)..len(en.key)]
             let sc = lexdb_sql.schemaOf(k)
             if lexdb_sql.isQual(k) && lexdb_base.isTempSchema(&sc) && !lexdb_base.hasStr(&scs, &sc) { append(mut &scs, sc) }
@@ -5029,11 +5037,11 @@ fn dropLeftTemps(st: &lexdb_store.Store): Result[Unit, DbErr] {
     for sc in scs { let n = try dropTempIn(st, mut &r, &sc) }
     // their owners' rows, should any be left without their objects
     var acls: []str = []
-    try st.scan(mut &r, lexdb_catalog.CATALOG, &(lexdb_catalog.ACL_PRE + "r:pg_temp_"), &(lexdb_catalog.ACL_PRE + "r:pg_temp`"), fn(en: &lexdb_store.Entry): bool {
+    try st.scan(mut &r, lexdb_catalog.GLOBAL, &(lexdb_catalog.ACL_PRE + "r:pg_temp_"), &(lexdb_catalog.ACL_PRE + "r:pg_temp`"), fn(en: &lexdb_store.Entry): bool {
         if lexdb_base.tempCatKey(&en.key) { append(mut &acls, en.key.clone()) }
         return true
     })
-    for k in acls { r.del(lexdb_catalog.CATALOG, &k) }
+    for k in acls { r.del(lexdb_catalog.GLOBAL, &k) }
     return st.commit(r)
 }
 
@@ -5154,7 +5162,7 @@ fn maint(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt):
         }
     } else if len(s.index) > 0 {
         let ixKey = try catKey(st, txn, &s.index, true)
-        var found = try st.get(txn, lexdb_catalog.CATALOG, &(idxName(&ixKey)))
+        var found = try lexdb_catalog.catGet(st, txn, &(idxName(&ixKey)))
         if found.isNone() {
             // a primary key's index is its table's own tree
             match try pkIndexTable(st, txn, &ixKey) {
@@ -5188,10 +5196,10 @@ fn dropOne(txn: mut &lexdb_store.Txn, t: &Table) {
     lexdb_priv.dropAcl(txn, &lexdb_catalog.relObj(&t.name))
     for ix in t.indexes {
         txn.dropTree(ix.tree)
-        txn.del(lexdb_catalog.CATALOG, &(idxName(&ix.name)))
+        lexdb_catalog.catDel(txn, &(idxName(&ix.name)))
     }
     txn.dropTree(t.tree)
-    txn.del(lexdb_catalog.CATALOG, &t.name)
+    lexdb_catalog.catDel(txn, &t.name)
     lexdb_stats.dropStats(txn, &t.name)         // its statistics (optimizer 20)
 }
 
@@ -5289,7 +5297,7 @@ fn dropColumn(txn: mut &lexdb_store.Txn, t: mut &Table, i: int): Result[Unit, Db
         }
         if uses {
             txn.dropTree(ix.tree)
-            txn.del(lexdb_catalog.CATALOG, &(idxName(&ix.name)))
+            lexdb_catalog.catDel(txn, &(idxName(&ix.name)))
         } else {
             for k in 0..len(ix.cols) { if ix.cols[k] > i { ix.cols[k] -= 1 } }
             append(mut &rev, ix)
@@ -5314,7 +5322,7 @@ fn dropColumn(txn: mut &lexdb_store.Txn, t: mut &Table, i: int): Result[Unit, Db
 // Moves table t and its indexes to schema sc, their names kept: their
 // catalog rows under the new keys, the index rows naming the table's.
 fn moveTable(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: mut &Table, sc: &str): Result[Unit, DbErr] {
-    txn.del(lexdb_catalog.CATALOG, &t.name)
+    lexdb_catalog.catDel(txn, &t.name)
     let old = t.name.clone()
     t.name = lexdb_sql.qual(sc, &lexdb_sql.baseName(&t.name))
     try lexdb_priv.moveAcl(st, txn, &lexdb_catalog.relObj(&old), &lexdb_catalog.relObj(&t.name))
@@ -5323,11 +5331,11 @@ fn moveTable(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: mut &Table, s
     try lexdb_stats.moveStats(st, txn, &old, &t.name)
     try ownerMoved(st, txn, t, &old, &"", &"", sc)
     for k in 0..len(t.indexes) {
-        txn.del(lexdb_catalog.CATALOG, &(idxName(&t.indexes[k].name)))
+        lexdb_catalog.catDel(txn, &(idxName(&t.indexes[k].name)))
         t.indexes[k].name = lexdb_sql.qual(sc, &lexdb_sql.baseName(&t.indexes[k].name))
     }
-    for ix in t.indexes { try txn.put(lexdb_catalog.CATALOG, &(idxName(&ix.name)), &t.name) }
-    try txn.put(lexdb_catalog.CATALOG, &t.name, &(lexdb_catalog.encTable(t)))
+    for ix in t.indexes { try lexdb_catalog.catPut(txn, &(idxName(&ix.name)), &t.name) }
+    try lexdb_catalog.catPut(txn, &t.name, &(lexdb_catalog.encTable(t)))
     return Ok(Unit{})
 }
 
@@ -5346,8 +5354,8 @@ fn pkIndexTable(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, k: &str): Res
 
 // Whether a table or an index has catalog key k.
 fn relExists(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, k: &str): Result[bool, DbErr] {
-    return Ok((try st.get(txn, lexdb_catalog.CATALOG, &k)).isSome() || (try st.get(txn, lexdb_catalog.CATALOG, &(idxName(k)))).isSome() ||
-              (try st.get(txn, lexdb_catalog.CATALOG, &(lexdb_catalog.seqRow(k)))).isSome())
+    return Ok((try lexdb_catalog.catGet(st, txn, &k)).isSome() || (try lexdb_catalog.catGet(st, txn, &(idxName(k)))).isSome() ||
+              (try lexdb_catalog.catGet(st, txn, &(lexdb_catalog.seqRow(k)))).isSome())
 }
 
 // ALTER TABLE ... SET SCHEMA: the table and its indexes, unless a name is
@@ -5368,7 +5376,7 @@ fn setSchema(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: mut &Table, s
 
 fn alterIndex(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt): Result[Res, DbErr] {
     let ixKey = try catKey(st, txn, &s.index, true)
-    let owner = try st.get(txn, lexdb_catalog.CATALOG, &(idxName(&ixKey)))
+    let owner = try lexdb_catalog.catGet(st, txn, &(idxName(&ixKey)))
     if owner.isNone() {
         // a primary key's index (its table's own tree): the key renamed,
         // as Rails' rename_table renames it (9.117)
@@ -5385,7 +5393,7 @@ fn alterIndex(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
                 if conTaken(&t, &to) { return Err(e("42710", &("constraint \"" + to + "\" for relation \"" + lexdb_sql.baseName(&t.name) + "\" already exists"))) }
                 lexdb_annot.renameIndex(mut &t.invalid, &lexdb_sql.baseName(&ixKey), &to)
                 t.pkName = to
-                try txn.put(lexdb_catalog.CATALOG, &t.name, &(lexdb_catalog.encTable(&t)))
+                try lexdb_catalog.catPut(txn, &t.name, &(lexdb_catalog.encTable(&t)))
                 try bumpFor(st, txn, &t.name)
                 return Ok(tagOnly("ALTER INDEX"))
             }
@@ -5407,9 +5415,9 @@ fn alterIndex(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
     if try relExists(st, txn, &key) { return Err(e("42P07", &("relation \"" + to + "\" already exists"))) }
     for k in 0..len(t.indexes) { if t.indexes[k].name == ixKey { t.indexes[k].name = key.clone() } }
     lexdb_annot.renameIndex(mut &t.invalid, &lexdb_sql.baseName(&ixKey), &to)
-    txn.del(lexdb_catalog.CATALOG, &(idxName(&ixKey)))
-    try txn.put(lexdb_catalog.CATALOG, &(idxName(&key)), &t.name)
-    try txn.put(lexdb_catalog.CATALOG, &t.name, &(lexdb_catalog.encTable(&t)))
+    lexdb_catalog.catDel(txn, &(idxName(&ixKey)))
+    try lexdb_catalog.catPut(txn, &(idxName(&key)), &t.name)
+    try lexdb_catalog.catPut(txn, &t.name, &(lexdb_catalog.encTable(&t)))
     try bumpFor(st, txn, &t.name)
     return Ok(tagOnly("ALTER INDEX"))
 }
@@ -5432,7 +5440,7 @@ fn alterSchema(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.
     }
     let from = lexdb_sql.qual(&s.table, &"")
     var keys: []str = []
-    try st.scan(txn, lexdb_catalog.CATALOG, &from, &(from + "\xff"), fn(en: &lexdb_store.Entry): bool {
+    try lexdb_catalog.catRange(st, txn, &from, &(from + "\xff"), fn(en: &lexdb_store.Entry): bool {
         append(mut &keys, en.key.clone())
         return true
     })
@@ -5447,14 +5455,14 @@ fn alterSchema(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.
     }
     for d in try lexdb_catalog.allSeqs(st, txn, &s.table) {
         var m = lexdb_catalog.seqCopy(&d)
-        txn.del(lexdb_catalog.CATALOG, &(lexdb_catalog.seqRow(&m.key)))
+        lexdb_catalog.catDel(txn, &(lexdb_catalog.seqRow(&m.key)))
         let was = m.key.clone()
         m.key = lexdb_sql.qual(&to, &lexdb_sql.baseName(&m.key))
         try lexdb_priv.moveAcl(st, txn, &lexdb_catalog.relObj(&was), &lexdb_catalog.relObj(&m.key))
-        try txn.put(lexdb_catalog.CATALOG, &(lexdb_catalog.seqRow(&m.key)), &(lexdb_catalog.encSeq(&m)))
+        try lexdb_catalog.catPut(txn, &(lexdb_catalog.seqRow(&m.key)), &(lexdb_catalog.encSeq(&m)))
     }
-    txn.del(lexdb_catalog.CATALOG, &(schemaKey(&s.table)))
-    try txn.put(lexdb_catalog.CATALOG, &(schemaKey(&to)), "")
+    lexdb_catalog.catDel(txn, &(schemaKey(&s.table)))
+    try lexdb_catalog.catPut(txn, &(schemaKey(&to)), "")
     try lexdb_priv.moveAcl(st, txn, &lexdb_catalog.nspObj(&s.table), &lexdb_catalog.nspObj(&to))
     try bumpCatalog(st, txn)
     return Ok(tagOnly("ALTER SCHEMA"))
@@ -5633,7 +5641,7 @@ fn rewrite(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: mut &Table, cha
     var found: [][]Val = []
     if withUsing {
         // USING's values, of the row as it was: by a query over the table
-        try txn.put(lexdb_catalog.CATALOG, &t.name, &(lexdb_catalog.encTable(t)))
+        try lexdb_catalog.catPut(txn, &t.name, &(lexdb_catalog.encTable(t)))
         var sc = newScopeIn(st, txn, &[], &[])
         let noWhere: Option[Expr] = None
         let noParams: []Val = []
@@ -6103,7 +6111,7 @@ fn alterTable(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
             if lexdb_catalog.hasPk(&t) && len(t.pkName) == 0 { t.pkName = lexdb_catalog.pkConName(&t) }
             try lexdb_assert.renamed(st, txn, &t, s.mdialect)
             lexdb_nnalter.beforeRenameTable(mut &t)
-            txn.del(lexdb_catalog.CATALOG, &t.name)
+            lexdb_catalog.catDel(txn, &t.name)
             let old = t.name.clone()
             t.name = key.clone()
             try lexdb_priv.moveAcl(st, txn, &lexdb_catalog.relObj(&old), &lexdb_catalog.relObj(&key))
@@ -6111,7 +6119,7 @@ fn alterTable(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
             try lexdb_trigger.renameTargetRef(st, txn, &old, &t.name, mut &t.refBy)
             try lexdb_stats.moveStats(st, txn, &old, &t.name)
             try ownerMoved(st, txn, mut &t, &old, &"", &"", &"")
-            for ix in t.indexes { try txn.put(lexdb_catalog.CATALOG, &(idxName(&ix.name)), &key) }
+            for ix in t.indexes { try lexdb_catalog.catPut(txn, &(idxName(&ix.name)), &key) }
             try followApply(st, txn, &follow, &old, &key)
         } else {
             let i = lexdb_bind.colIndex(&t.cols, &a.name)
@@ -6236,7 +6244,7 @@ fn alterTable(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
                     notice(st, txn, &"00000", &("column \"" + a.name + "\" of relation \"" + rel + "\" is not an identity column, skipping"), &"")
                     continue
                 }
-                match try st.get(txn, lexdb_catalog.CATALOG, &(lexdb_catalog.seqRow(&t.cols[i].seq))) {
+                match try lexdb_catalog.catGet(st, txn, &(lexdb_catalog.seqRow(&t.cols[i].seq))) {
                     Some(v) { try dropSeqRows(st, txn, &lexdb_catalog.decSeq(&v)) }
                     None {}
                 }
@@ -6346,7 +6354,7 @@ fn alterTable(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
         // the hidden key's sequence goes on after the rows numbered
         if rw.rowid >= 0 {
             if n > 0 {
-                match try st.get(txn, lexdb_catalog.CATALOG, &(lexdb_catalog.seqRow(&t.cols[rw.rowid].seq))) {
+                match try lexdb_catalog.catGet(st, txn, &(lexdb_catalog.seqRow(&t.cols[rw.rowid].seq))) {
                     Some(v) { try setVal(st, &lexdb_catalog.decSeq(&v), n, true) }
                     None {}
                 }
@@ -6373,7 +6381,7 @@ fn alterTable(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
         // type's where they were the old's (PostgreSQL's AS; a serial's
         // sequence keeps its own), 9.117
         if isIdentity(&t.cols[ch.col]) && ch.typ.kind == lexdb_sql.K_INT {
-            match try st.get(txn, lexdb_catalog.CATALOG, &(lexdb_catalog.seqRow(&t.cols[ch.col].seq))) {
+            match try lexdb_catalog.catGet(st, txn, &(lexdb_catalog.seqRow(&t.cols[ch.col].seq))) {
                 Some(v) {
                     var d = lexdb_catalog.decSeq(&v)
                     if d.typ != ch.typ.oid {
@@ -6383,7 +6391,7 @@ fn alterTable(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
                             return Err(e("22023", &("MAXVALUE (" + d.max.toStr() + ") is out of range for sequence data type " + lexdb_sql.typeText(&ch.typ))))
                         }
                         d.typ = ch.typ.oid
-                        try txn.put(lexdb_catalog.CATALOG, &(lexdb_catalog.seqRow(&d.key)), &(lexdb_catalog.encSeq(&d)))
+                        try lexdb_catalog.catPut(txn, &(lexdb_catalog.seqRow(&d.key)), &(lexdb_catalog.encSeq(&d)))
                     }
                 }
                 None {}
@@ -6391,7 +6399,7 @@ fn alterTable(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
         }
     }
     pruneInvalid(mut &t)
-    try txn.put(lexdb_catalog.CATALOG, &t.name, &(lexdb_catalog.encTable(&t)))
+    try lexdb_catalog.catPut(txn, &t.name, &(lexdb_catalog.encTable(&t)))
     try bumpFor(st, txn, &t.name)
     try lexdb_viewdep.afterAlter(st, txn, s, &t.name, &viewCols, &bumpCatalog)
     return Ok(tagOnly("ALTER TABLE"))
@@ -6437,7 +6445,7 @@ fn addPrimary(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: mut &Table, 
         // the key is the table's own tree: the index goes
         let ix = collections.removeAt(mut &t.indexes, k)
         txn.dropTree(ix.tree)
-        txn.del(lexdb_catalog.CATALOG, &(idxName(&ix.name)))
+        lexdb_catalog.catDel(txn, &(idxName(&ix.name)))
     } else {
         for n in c.cols {
             let i = lexdb_bind.colIndex(&t.cols, &n)
@@ -6564,7 +6572,7 @@ fn keyDepends(dropped: &str, on: &str, what: &str): DbErr {
 // checks, in its order.
 fn usableIndex(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Table, n: &str): Result[int, DbErr] {
     let key = lexdb_sql.qual(&lexdb_sql.schemaOf(&t.name), n)
-    let owner = try st.get(txn, lexdb_catalog.CATALOG, &(idxName(&key)))
+    let owner = try lexdb_catalog.catGet(st, txn, &(idxName(&key)))
     if owner.isNone() { return Err(e("42704", &("index \"" + n + "\" does not exist"))) }
     var k = -1
     for x in 0..len(t.indexes) { if t.indexes[x].name == key { k = x } }
@@ -6599,9 +6607,9 @@ fn uniqueUsing(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: mut &Table,
         let key = lexdb_sql.qual(&lexdb_sql.schemaOf(&t.name), &name)
         if try relExists(st, txn, &key) { return Err(e("42P07", &("relation \"" + name + "\" already exists"))) }
         notice(st, txn, &"00000", &("ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index \"" + was + "\" to \"" + name + "\""), &"")
-        txn.del(lexdb_catalog.CATALOG, &(idxName(&t.indexes[k].name)))
+        lexdb_catalog.catDel(txn, &(idxName(&t.indexes[k].name)))
         t.indexes[k].name = key.clone()
-        try txn.put(lexdb_catalog.CATALOG, &(idxName(&key)), &t.name)
+        try lexdb_catalog.catPut(txn, &(idxName(&key)), &t.name)
     }
     t.indexes[k].con = true
     return Ok(Unit{})
@@ -6625,9 +6633,9 @@ fn renameConstraint(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: mut &T
     for k in 0..len(t.indexes) {
         if t.indexes[k].con && lexdb_sql.baseName(&t.indexes[k].name) == from {
             if try relExists(st, txn, &key) { return Err(e("42P07", &("relation \"" + to + "\" already exists"))) }
-            txn.del(lexdb_catalog.CATALOG, &(idxName(&t.indexes[k].name)))
+            lexdb_catalog.catDel(txn, &(idxName(&t.indexes[k].name)))
             t.indexes[k].name = key.clone()
-            try txn.put(lexdb_catalog.CATALOG, &(idxName(&key)), &t.name)
+            try lexdb_catalog.catPut(txn, &(idxName(&key)), &t.name)
         }
     }
     if lexdb_catalog.hasPk(t) && lexdb_catalog.pkConName(t) == from {
@@ -6841,12 +6849,12 @@ fn setIdentity(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: mut &Table,
     let o = &a.seq
     let any = o.typ != 0 || o.hasInc || o.hasMin != 0 || o.hasMax != 0 || o.hasStart || o.cache != 0 || o.cycle != 0 || o.restart != 0
     if !any { return Ok(Unit{}) }
-    let old = match try st.get(txn, lexdb_catalog.CATALOG, &(lexdb_catalog.seqRow(&t.cols[i].seq))) {
+    let old = match try lexdb_catalog.catGet(st, txn, &(lexdb_catalog.seqRow(&t.cols[i].seq))) {
         Some(v) { lexdb_catalog.decSeq(&v) }
         None { return Err(lexdb_base.corrupt(&("the sequence of column \"" + t.cols[i].name + "\""))) }
     }
     let d = try seqFrom(o, &old, false)
-    try txn.put(lexdb_catalog.CATALOG, &(lexdb_catalog.seqRow(&d.key)), &(lexdb_catalog.encSeq(&d)))
+    try lexdb_catalog.catPut(txn, &(lexdb_catalog.seqRow(&d.key)), &(lexdb_catalog.encSeq(&d)))
     seqForget(st, &d)
     if o.restart > 0 { try restartSeq(st, &d, if o.restart == 2 { o.restartWith } else { d.start }) }
     return Ok(Unit{})
@@ -6877,7 +6885,7 @@ fn createSchemaStmt(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb
         owner = lexdb_priv.roleName(st, txn, &s.names[0])
         if !(try lexdb_priv.roleExists(st, txn, &owner)) { return Err(e("42704", &("role \"" + owner + "\" does not exist"))) }
     }
-    try txn.put(lexdb_catalog.CATALOG, &(schemaKey(&s.table)), "")
+    try lexdb_catalog.catPut(txn, &(schemaKey(&s.table)), "")
     try lexdb_priv.writeAcl(txn, &lexdb_catalog.nspObj(&s.table), &Acl{owner: owner, grants: [], set: false})
     try bumpCatalog(st, txn)
     return Ok(tagOnly("CREATE SCHEMA"))
@@ -6897,7 +6905,7 @@ fn dropSchema(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
     try lexdb_priv.needOwner(st, txn, &(try lexdb_priv.whoNow(st, txn)), &lexdb_catalog.nspObj(&s.table), &"schema", &s.table)
     let from = lexdb_sql.qual(&s.table, &"")
     var keys: []str = []
-    try st.scan(txn, lexdb_catalog.CATALOG, &from, &(from + "\xff"), fn(en: &lexdb_store.Entry): bool {
+    try lexdb_catalog.catRange(st, txn, &from, &(from + "\xff"), fn(en: &lexdb_store.Entry): bool {
         append(mut &keys, en.key.clone())
         return true
     })
@@ -6908,7 +6916,7 @@ fn dropSchema(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
         return Err(e("2BP01", &("cannot drop schema " + s.table + " because other objects depend on it")))
     }
     for r in rtns {
-        txn.del(lexdb_catalog.CATALOG, &(lexdb_catalog.routineKey(r.dialect, &r.key, &lexdb_routine.sigOf(&r))))
+        lexdb_catalog.catDel(txn, &(lexdb_catalog.routineKey(r.dialect, &r.key, &lexdb_routine.sigOf(&r))))
         lexdb_priv.dropAcl(txn, &lexdb_catalog.routineObjOf(&r))
     }
     for k in keys {
@@ -6916,7 +6924,7 @@ fn dropSchema(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
             Some(t) {
                 if len(t.view) > 0 {
                     try dropDependentViews(st, txn, &t.name, true, &"view")
-                    txn.del(lexdb_catalog.CATALOG, &t.name)
+                    lexdb_catalog.catDel(txn, &t.name)
                     lexdb_priv.dropAcl(txn, &lexdb_catalog.relObj(&t.name))
                 } else {
                     var d = t
@@ -6930,7 +6938,7 @@ fn dropSchema(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
         }
     }
     for d in try lexdb_catalog.allSeqs(st, txn, &s.table) { try dropSeqRows(st, txn, &d) }
-    txn.del(lexdb_catalog.CATALOG, &(schemaKey(&s.table)))
+    lexdb_catalog.catDel(txn, &(schemaKey(&s.table)))
     lexdb_priv.dropAcl(txn, &lexdb_catalog.nspObj(&s.table))
     try bumpCatalog(st, txn)
     return Ok(tagOnly("DROP SCHEMA"))
@@ -7034,7 +7042,7 @@ fn createIndex(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.
     try addIndex(st, txn, mut &t, ix)
     if s.cluster == 1 { lexdb_catalog.setCluster(mut &t, &ixBase) }
     try lexdb_annot.onIndex(mut &t, &ixBase, &s.alters)
-    try txn.put(lexdb_catalog.CATALOG, &t.name, &(lexdb_catalog.encTable(&t)))
+    try lexdb_catalog.catPut(txn, &t.name, &(lexdb_catalog.encTable(&t)))
     try bumpFor(st, txn, &t.name)
     return Ok(tagOnly("CREATE INDEX"))
 }
@@ -7118,7 +7126,7 @@ fn createSkipIndex(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_
         m.p2 = max(1, min(m.p2, 8))
     }
     m.tree = st.createTree(txn)
-    try txn.put(lexdb_catalog.CATALOG, &(lexdb_skip.SKIP_PRE + m.key), &(lexdb_skip.encMeta(&m)))
+    try lexdb_catalog.catPut(txn, &(lexdb_skip.SKIP_PRE + m.key), &(lexdb_skip.encMeta(&m)))
     let rel = lexdb_catalog.relOf(&t)
     let rw = lexdb_access.rowsFor(&rel)
     let _ = try lexdb_skip.buildAndPersistIndex(st, txn, &m, &rw)
@@ -7141,7 +7149,7 @@ fn addIndex(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: mut &Table, ix
         Some(row) { return Err(dupMade(t, &lexdb_sql.baseName(&ix.name), &ix.cols, &ix.exprs, &row)) }
         None {}
     }
-    try txn.put(lexdb_catalog.CATALOG, &(idxName(&ix.name)), &t.name)
+    try lexdb_catalog.catPut(txn, &(idxName(&ix.name)), &t.name)
     append(mut &t.indexes, ix)
     return Ok(Unit{})
 }
@@ -7407,7 +7415,7 @@ fn dropConstraint(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: mut &Tab
             try dropNeeded(st, txn, t, k, cascade, &("constraint " + name + " on table " + lexdb_sql.baseName(&t.name)))
             let ix = collections.removeAt(mut &t.indexes, k)
             txn.dropTree(ix.tree)
-            txn.del(lexdb_catalog.CATALOG, &(idxName(&ix.name)))
+            lexdb_catalog.catDel(txn, &(idxName(&ix.name)))
             return Ok(true)
         }
     }
@@ -7423,7 +7431,7 @@ fn dropIndex(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.St
         tblKey = (try needTable(st, txn, &s.table)).name.clone()
         ixKey = try lexdb_ixname.onTable(st, txn, &ixKey, &tblKey)
     }
-    match try st.get(txn, lexdb_catalog.CATALOG, &(idxName(&ixKey))) {
+    match try lexdb_catalog.catGet(st, txn, &(idxName(&ixKey))) {
         Some(tn) {
             var t = try needTable(st, txn, &tn)
             try lexdb_priv.needRelOwner(st, txn, &t.name, &"index")
@@ -7458,8 +7466,8 @@ fn dropIndex(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.St
             if lexdb_catalog.clusterLabel(&t) == lexdb_sql.baseName(&ixKey) { lexdb_catalog.setCluster(mut &t, if lexdb_catalog.hasPk(&t) { lexdb_catalog.CL_NONE } else { "" }) }
             while len(rev) > 0 { append(mut &t.indexes, pop(mut &rev)) }
             lexdb_annot.dropIndex(mut &t.invalid, &lexdb_sql.baseName(&ixKey))
-            txn.del(lexdb_catalog.CATALOG, &(idxName(&ixKey)))
-            try txn.put(lexdb_catalog.CATALOG, &t.name, &(lexdb_catalog.encTable(&t)))
+            lexdb_catalog.catDel(txn, &(idxName(&ixKey)))
+            try lexdb_catalog.catPut(txn, &t.name, &(lexdb_catalog.encTable(&t)))
             try bumpFor(st, txn, &t.name)
             return Ok(tagOnly("DROP INDEX"))
         }
@@ -7475,7 +7483,7 @@ fn dropIndex(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.St
                 Some(sm) {
                     let t = try needTable(st, txn, &sm.table)
                     try lexdb_priv.needRelOwner(st, txn, &t.name, &"index")
-                    txn.del(lexdb_catalog.CATALOG, &(lexdb_skip.SKIP_PRE + sm.key))
+                    lexdb_catalog.catDel(txn, &(lexdb_skip.SKIP_PRE + sm.key))
                     if sm.tree > 0 { txn.dropTree(sm.tree) }
                     lexdb_skip.invalidateTree(st.id, sm.tableTree)
                     try bumpFor(st, txn, &t.name)
@@ -8998,6 +9006,7 @@ fn freshTxn(txn: &lexdb_store.Txn): lexdb_store.Txn {
     fresh.sql.zone = txn.sql.zone.clone()
     fresh.sql.rules = txn.sql.rules
     fresh.sql.memMax = txn.sql.memMax
+    fresh.cat = txn.cat
     return fresh
 }
 
@@ -10103,7 +10112,7 @@ fn select(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt,
         if pc.fastGen > 0 && len(txn.sql.path) == 0 && len(txn.tmp) == 0 && txn.sql.zone.isUtc() &&
            pc.fastRules == txn.sql.rules && pc.fastMem == txn.sql.memMax && pc.fastNoting == txn.noting() &&
            st.memo.roleGen() == pc.fastRole &&
-           st.fastCatMatch(txn, lexdb_catalog.CATALOG, CAT_VERSION, pc.fastGen) {
+           txn.cat == lexdb_catalog.CATALOG && st.fastCatMatch(txn, lexdb_catalog.CATALOG, CAT_VERSION, pc.fastGen) {
             fastHit = true
         }
         if !fastHit {
@@ -10115,7 +10124,7 @@ fn select(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt,
                 pc.ver = ver
             }
             if len(txn.sql.path) == 0 && len(txn.tmp) == 0 && txn.sql.zone.isUtc() {
-                pc.fastGen = st.catGenNow(txn, lexdb_catalog.CATALOG)
+                pc.fastGen = if txn.cat == lexdb_catalog.CATALOG { st.catGenNow(txn, lexdb_catalog.CATALOG) } else { -1 }   // (the store's fast check knows tree 1 only)
                 pc.fastRole = st.memo.roleGen()
                 pc.fastRules = txn.sql.rules
                 pc.fastMem = txn.sql.memMax
@@ -11503,7 +11512,7 @@ fn emitFastSelEmpty(fs: &FastSelPlan, sink: &fn(&[]OutCol, &[]Val, &OutBatch, bo
 fn checkDmlCache(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pc: mut &PlanCache): Result[Unit, DbErr] {
     if pc.fastGen > 0 && len(txn.sql.path) == 0 && len(txn.tmp) == 0 && txn.sql.zone.isUtc() &&
        st.memo.roleGen() == pc.fastRole &&
-       st.fastCatMatch(txn, lexdb_catalog.CATALOG, CAT_VERSION, pc.fastGen) {
+       txn.cat == lexdb_catalog.CATALOG && st.fastCatMatch(txn, lexdb_catalog.CATALOG, CAT_VERSION, pc.fastGen) {
         return Ok(Unit{})
     }
     let ver = try dmlVersion(st, txn)
@@ -11512,7 +11521,7 @@ fn checkDmlCache(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pc: mut &Pla
         pc.ver = ver
     }
     if len(txn.sql.path) == 0 && len(txn.tmp) == 0 && txn.sql.zone.isUtc() {
-        pc.fastGen = st.catGenNow(txn, lexdb_catalog.CATALOG)
+        pc.fastGen = if txn.cat == lexdb_catalog.CATALOG { st.catGenNow(txn, lexdb_catalog.CATALOG) } else { -1 }   // (the store's fast check knows tree 1 only)
         pc.fastRole = st.memo.roleGen()
     } else {
         pc.fastGen = -1
@@ -14159,14 +14168,14 @@ fn winBatch(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &Query, m: &Ma
 
 // The parameter types of a statement: the client's, else what the
 // statement compares or assigns them to, else text.
-fn paramTypes(st: &lexdb_store.Store, s: &lexdb_sql.Stmt, given: &[]int, path: &[]str): []int {
+fn paramTypes(st: &lexdb_store.Store, s: &lexdb_sql.Stmt, given: &[]int, path: &[]str, cat: int): []int {
     var out: []int = []
     for i in 0..s.params { append(mut &out, if i < len(given) { given[i] } else { 0 }) }
     stmtCasts(s, mut &out)              // $1::int[]: the cast's type
     if s.kind == lexdb_sql.S_EXPLAIN && len(s.inner) > 0 {
-        guessParams(st, &s.inner[0], mut &out, path)
+        guessParams(st, &s.inner[0], mut &out, path, cat)
     } else {
-        guessParams(st, s, mut &out, path)
+        guessParams(st, s, mut &out, path, cat)
     }
     for i in 0..len(out) { if out[i] == 0 { out[i] = lexdb_sql.OID_TEXT } }
     return out
@@ -14221,18 +14230,19 @@ fn setParam(x: &Expr, oid: int, out: mut &[]int) {
     }
 }
 
-fn guessParams(st: &lexdb_store.Store, s: &lexdb_sql.Stmt, out: mut &[]int, path: &[]str) {
-    for w in s.wctes { guessParams(st, &w.stmt, out, path) }
+fn guessParams(st: &lexdb_store.Store, s: &lexdb_sql.Stmt, out: mut &[]int, path: &[]str, cat: int) {
+    for w in s.wctes { guessParams(st, &w.stmt, out, path, cat) }
     match s.waitMs {
         Some(x) { setParam(&x, lexdb_sql.OID_INT8, out) }         // WAIT $n
         None {}
     }
-    if s.kind == lexdb_sql.S_INSERT && len(s.inner) > 0 { guessParams(st, &s.inner[0], out, path) }
+    if s.kind == lexdb_sql.S_INSERT && len(s.inner) > 0 { guessParams(st, &s.inner[0], out, path, cat) }
     if s.setop != 0 {
-        for b in s.inner { guessParams(st, &b, out, path) }
+        for b in s.inner { guessParams(st, &b, out, path, cat) }
         return
     }
     var txn = lexdb_store.begin()
+    txn.cat = cat
     for x in path { append(mut &txn.sql.path, x.clone()) }
     txn.tmp = tmpOf(path)
     match findTable(st, mut &txn, &s.table) {
@@ -14350,12 +14360,13 @@ pub fn returnsRows(s: &lexdb_sql.Stmt): bool {
 
 // The columns a statement returns (none unless it is a SELECT, EXPLAIN,
 // SHOW, or has RETURNING).
-fn describe(st: &lexdb_store.Store, s: &lexdb_sql.Stmt, ptypes: &[]int, path: &[]str): Result[[]OutCol, DbErr] {
+fn describe(st: &lexdb_store.Store, s: &lexdb_sql.Stmt, ptypes: &[]int, path: &[]str, cat: int): Result[[]OutCol, DbErr] {
     if s.kind == lexdb_sql.S_EXPLAIN { return Ok([OutCol{name: "QUERY PLAN", oid: lexdb_sql.OID_TEXT, spell: "", coll: "", scale: -1}]) }
     if s.kind == lexdb_sql.S_SHOW { return Ok(showCols(&s.table)) }
     let dml = s.kind == lexdb_sql.S_INSERT || s.kind == lexdb_sql.S_UPDATE || s.kind == lexdb_sql.S_DELETE || s.kind == lexdb_sql.S_MERGE
     if s.kind != lexdb_sql.S_SELECT && !(dml && len(s.items) > 0) { return Ok([]) }
     var txn = lexdb_store.begin()
+    txn.cat = cat
     for x in path { append(mut &txn.sql.path, x.clone()) }
     txn.tmp = tmpOf(path)
     var wworks: []Work = []
@@ -14469,6 +14480,7 @@ pub type Session = record {
     rcDefault: bool             // SET default_transaction_isolation: true = read committed, false = serializable
     roDefault: bool             // SET default_transaction_read_only (SET SESSION CHARACTERISTICS ... READ ONLY): its later transactions are read-only
     savedRc: []bool             // in a transaction block: rcDefault at its BEGIN
+    cat: int                    // the catalog tree of its database (Txn.cat of its transactions; 1 the default database's): setUp
 }
 
 fn parseIsolation(v: &str): Result[bool, DbErr] {
@@ -14520,10 +14532,10 @@ pub fn (s: mut &Session) describe(stmt: &lexdb_sql.Stmt, ptypes: &[]int): Result
     // a CALL's columns are its procedure's OUT parameters; a query's calls of SQL functions are written as their bodies (package F)
     if stmt.kind == lexdb_sql.S_CALL { return s.callCols(stmt) }
     match try s.inlineFunctions(stmt) {
-        Some(t) { return describe(&s.st, &t, ptypes, &s.txnPath()) }
+        Some(t) { return describe(&s.st, &t, ptypes, &s.txnPath(), s.cat) }
         None {}
     }
-    return describe(&s.st, stmt, ptypes, &s.txnPath())
+    return describe(&s.st, stmt, ptypes, &s.txnPath(), s.cat)
 }
 
 // A statement's parameter types (paramTypes), along the session's path.
@@ -14531,19 +14543,20 @@ pub fn (s: &Session) paramTypes(stmt: &lexdb_sql.Stmt, given: &[]int): []int {
     let path = s.txnPath()
     if stmt.udf && lexdb_graph.hasGraph(stmt) {
         var t = lexdb_store.begin()
+        t.cat = s.cat
         for x in path { append(mut &t.sql.path, x.clone()) }
         t.tmp = tmpOf(&path)
         match lexdb_graph.flatQuery(&s.st, mut &t, stmt) {
             Ok(opt) {
                 match opt {
-                    Some(flat) { return paramTypes(&s.st, &flat, given, &path) }
+                    Some(flat) { return paramTypes(&s.st, &flat, given, &path, s.cat) }
                     None {}
                 }
             }
             Err(_) {}
         }
     }
-    return paramTypes(&s.st, stmt, given, &path)
+    return paramTypes(&s.st, stmt, given, &path, s.cat)
 }
 
 // Changes when the search path does: a statement's description kept from
@@ -14578,6 +14591,19 @@ fn (s: &Session) setUp(t: mut &lexdb_store.Txn) {
     t.sql.zone = s.zone.clone()
     t.sql.rules = s.rules
     t.sql.memMax = s.maxMem
+    t.cat = s.cat
+}
+
+// A test's way to a second catalog (design/lexdb-multidb.md D1, before databases have rows): the session's statements use the
+// catalog in tree from now on (1 is the default database's), made empty when the store has no such tree (lexdb_catalog.ensureTree).
+// Its kept plans and descriptions go, as when the search path changes; an open block follows.
+pub fn (s: mut &Session) useCatalogTree(tree: int) {
+    lexdb_catalog.ensureTree(&s.st, tree)
+    s.cat = tree
+    if tree == lexdb_catalog.CATALOG { s.st.memo.del(&catMemo(s.id)) } else { s.st.memo.put(&catMemo(s.id), &tree.toStr()) }
+    s.pathAt += 1
+    s.fnGen = -1
+    if len(s.txn) > 0 { s.txn[0].cat = tree }
 }
 
 // A transaction ended without committing: if it changed temporary objects'
@@ -14837,7 +14863,7 @@ fn (s: &Session) waitLsn(stmt: &lexdb_sql.Stmt): Result[Res, DbErr] {
 pub fn parkedSession(st: lexdb_store.Store): Session {
     return Session{st: st, txn: [], failed: false, maxRecursion: MAX_RECURSION, maxSteps: MAX_MATCH_STEPS, timeoutMs: 0, dword: 0, maxMem: MAX_STATEMENT_MEM,
                    saved: [], readOnly: false, path: [], pathAt: 0, savedPath: [], id: 0, batch: true, rules: false, auto: true, rdel: true, saves: [], savedRoles: [],
-                   custom: [], savedCustom: [], localUndo: [], zone: lexdb_time.utc().clone(), savedZone: [], tmp: "", onCommit: [], fresh: false, fnGen: -1, fnNames: [], rcDefault: false, roDefault: false, savedRc: []}
+                   custom: [], savedCustom: [], localUndo: [], zone: lexdb_time.utc().clone(), savedZone: [], tmp: "", onCommit: [], fresh: false, fnGen: -1, fnNames: [], rcDefault: false, roDefault: false, savedRc: [], cat: 1}
 }
 
 pub fn newSession(st: lexdb_store.Store): Session {
@@ -14846,7 +14872,7 @@ pub fn newSession(st: lexdb_store.Store): Session {
     st.memo.put(&"sessions", &id.toStr())
     return Session{st: st, txn: [], failed: false, maxRecursion: MAX_RECURSION, maxSteps: MAX_MATCH_STEPS, timeoutMs: 0, dword: id, maxMem: MAX_STATEMENT_MEM,
                    saved: [], readOnly: false, path: [], pathAt: 0, savedPath: [], id: id, batch: true, rules: false, auto: true, rdel: true, saves: [], savedRoles: [],
-                   custom: [], savedCustom: [], localUndo: [], zone: lexdb_time.utc().clone(), savedZone: [], tmp: "", onCommit: [], fresh: false, fnGen: -1, fnNames: [], rcDefault: false, roDefault: false, savedRc: []}
+                   custom: [], savedCustom: [], localUndo: [], zone: lexdb_time.utc().clone(), savedZone: [], tmp: "", onCommit: [], fresh: false, fnGen: -1, fnNames: [], rcDefault: false, roDefault: false, savedRc: [], cat: 1}
 }
 
 // max_statement_mem's default.
@@ -14946,6 +14972,7 @@ pub fn (s: mut &Session) close() {
         if s.st.follower().isSome() { s.st.dropTmp(&s.tmp) } else { let r = s.dropTemps() }
     }
     advRelease(&s.st, s.id, true)
+    if s.cat != lexdb_catalog.CATALOG { s.st.memo.del(&catMemo(s.id)) }
     s.st.memo.del(&collKey(s.id))
     s.st.memo.del(&identKey(s.id))
     s.st.memo.del(&noticeKey(s.id))
@@ -15946,6 +15973,7 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
                 s.txn[0].sql.zone = s.zone.clone()
                 s.txn[0].sql.rules = s.rules
                 s.txn[0].sql.memMax = s.maxMem
+                s.txn[0].cat = s.cat
             }
             return Ok(tagOnly("BEGIN"))
         }
@@ -16845,7 +16873,7 @@ pub fn (s: mut &Session) exec(sql: &str): Result[[]Res, DbErr] {
 
 // Table k from the catalog (k a catalog key, not a name to look up).
 fn byKeyOpt(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, k: &str): Result[Option[Table], DbErr] {
-    match try st.get(txn, lexdb_catalog.CATALOG, k) {
+    match try lexdb_catalog.catGet(st, txn, k) {
         Some(v) { return Ok(Some(try decTable(k, &v))) }
         None { return Ok(None) }
     }
@@ -16866,7 +16894,7 @@ fn byKey(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, k: &str): Result[Tab
 }
 
 fn putTable(txn: mut &lexdb_store.Txn, t: &Table): Result[Unit, DbErr] {
-    try txn.put(lexdb_catalog.CATALOG, &t.name, &(lexdb_catalog.encTable(t)))
+    try lexdb_catalog.catPut(txn, &t.name, &(lexdb_catalog.encTable(t)))
     return Ok(Unit{})
 }
 
@@ -17808,7 +17836,7 @@ fn findSeq(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, n: &str): Result[O
         for sc in txn.sql.path { append(mut &keys, lexdb_sql.qual(&sc, n)) }
     }
     for k in keys {
-        match try st.get(txn, lexdb_catalog.CATALOG, &(lexdb_catalog.seqRow(&k))) {
+        match try lexdb_catalog.catGet(st, txn, &(lexdb_catalog.seqRow(&k))) {
             Some(v) { return Ok(Some(lexdb_catalog.decSeq(&v))) }
             None {}
         }
@@ -17825,7 +17853,8 @@ fn needSeq(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, n: &str): Result[S
 
 // The id of the sequences' tree (made by bootstrap).
 fn seqTree(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn): Result[int, DbErr] {
-    match try st.get(txn, lexdb_catalog.CATALOG, SEQ_TREE) {
+    // (the values are cluster-wide: a sequence's definition is its database's, the values are keyed by its unique id)
+    match try st.get(txn, lexdb_catalog.GLOBAL, SEQ_TREE) {
         Some(v) { return Ok(lexdb_base.num(&v)) }
         None { return Err(lexdb_base.corrupt("the sequences' tree")) }
     }
@@ -17866,7 +17895,7 @@ fn newSeq(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, key: &str, typ: int
     d.id = (if lexdb_catalog.tempRel(key) { "t" + txn.sql.sess.toStr() } else { try catVersion(st, txn) }) + "." + time.unixMillis().toStr() + "." +
            time.monotonicNs().toStr()
     let r = try seqFrom(o, &d, true)
-    try txn.put(lexdb_catalog.CATALOG, &(lexdb_catalog.seqRow(key)), &(lexdb_catalog.encSeq(&r)))
+    try lexdb_catalog.catPut(txn, &(lexdb_catalog.seqRow(key)), &(lexdb_catalog.encSeq(&r)))
     return Ok(r)
 }
 
@@ -17910,7 +17939,7 @@ fn seqLock(st: &lexdb_store.Store, d: &Seq) {
 // not waiting for the disk: a commit using its values waits for it too.
 fn seqWrite(st: &lexdb_store.Store, d: &Seq, v: int): Result[Unit, DbErr] {
     if tmpSeqOnReplica(st, d) { return Ok(Unit{}) }
-    var t = lexdb_store.begin()
+    var t = lexdb_store.begin()             // (GLOBAL: the values' tree, keyed by the sequence's id)
     let tree = try seqTree(st, mut &t)
     try t.put(tree, &d.id, &(v.toStr()))
     // durable before any transaction using the block's values is
@@ -17934,7 +17963,7 @@ fn nextRun(st: &lexdb_store.Store, d: &Seq, want: int): Result[SeqRun, DbErr] {
             // first used since the store opened: after its last value written
             seqLock(st, d)
             if st.memo.get(&kn).isNone() {
-                var t = lexdb_store.begin()
+                var t = lexdb_store.begin()     // (GLOBAL: the values' tree)
                 let tree = seqTree(st, mut &t)
                 match tree {
                     Ok(tr) {
@@ -18260,7 +18289,7 @@ fn seqState(st: &lexdb_store.Store, d: &Seq): Result[[]Val, DbErr] {
         return Ok([Val.Int(g), Val.Int(left), Val.Bool(true)])
     }
     if len(nv) > 0 && nv != "e" { return Ok([Val.Int(lexdb_base.num(&nv)), Val.Int(0), Val.Bool(false)]) }
-    var t = lexdb_store.begin()
+    var t = lexdb_store.begin()             // (GLOBAL: the values' tree)
     let tree = seqTree(st, mut &t)
     var got: Option[str] = None
     match tree {
@@ -18322,7 +18351,7 @@ fn bindSeqs(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, names: &[]str): R
             let t = found.unwrap()
             let ci = lexdb_bind.colIndex(&t.cols, &strings.toLowerAscii(&(tc[z + 1..len(tc)].toStr())))
             if ci < 0 || len(t.cols[ci].seq) == 0 { continue }
-            match try st.get(txn, lexdb_catalog.CATALOG, &(lexdb_catalog.seqRow(&t.cols[ci].seq))) {
+            match try lexdb_catalog.catGet(st, txn, &(lexdb_catalog.seqRow(&t.cols[ci].seq))) {
                 Some(v) { st.memo.put(&bindKey(txn.sql.sess, &seqShown(&t.cols[ci].seq)), &(no.toStr() + "\n" + v)) }
                 None {}
             }
@@ -18378,7 +18407,8 @@ fn boundSeq(q: &SeqEnv, name: &str, f: &str): Result[Seq, DbErr] {
 // ---- advisory locks (9.86)
 //
 // pg_advisory_lock and the rest, on the store's lock table (row locks'):
-// key "adv:" and the bigint, or "adv:" a "," b for two ints. The owner is
+// key "adv:" and the bigint, or "adv:" a "," b for two ints; in a database other than the default one "adv:" its catalog tree ":"
+// before them (they are per database: the session's tree is in the memo, catMemo, only when it is not 1). The owner is
 // the session (-its id), so a lock outlives its transaction; the session
 // counts its holds (memo "\x00adv\x00" + id: a line each, "s" or "x" for
 // session or transaction, "e" or "s" exclusive or shared, the key) and
@@ -18388,6 +18418,9 @@ fn boundSeq(q: &SeqEnv, name: &str, f: &str): Result[Seq, DbErr] {
 var ADV_ACTIVE: int = 0
 
 fn advMemo(sess: int): str { return "\x00adv\x00" + sess.toStr() }
+
+// A session's catalog tree when it is not 1, the default database's (Session.cat), for what has only the session's id (advCall).
+fn catMemo(sess: int): str { return "\x00dbtree\x00" + sess.toStr() }
 
 fn advCall(name: &str, vs: &[]Val, env: &Env): Result[Val, DbErr] {
     let known = name == "pg_advisory_lock" || name == "pg_advisory_lock_shared" || name == "pg_try_advisory_lock" ||
@@ -18405,7 +18438,10 @@ fn advCall(name: &str, vs: &[]Val, env: &Env): Result[Val, DbErr] {
             }
             if len(vs) != 1 && len(vs) != 2 { return Err(e("42883", &("function " + name + " takes one bigint or two integers"))) }
             for v in vs { if lexdb_ops.isNull(&v) { return Ok(Val.Null) } }
-            var k = "adv:"
+            var k = match q.st.memo.get(&catMemo(q.sess)) {
+                Some(c) { "adv:" + c + ":" }
+                None { "adv:" }
+            }
             let i8 = lexdb_sql.TypeName{kind: lexdb_sql.K_INT, oid: lexdb_sql.OID_INT8, prec: 0, scale: 0, len: 0}
             for i in 0..len(vs) {
                 let iv = try lexdb_ops.coerce(vs[i].clone(), &i8)
@@ -18609,7 +18645,7 @@ fn defaultsOf(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Table): Res
         var sq = lexdb_catalog.noSeq()
         var x: Option[Expr] = None
         if len(c.seq) > 0 {
-            match try st.get(txn, lexdb_catalog.CATALOG, &(lexdb_catalog.seqRow(&c.seq))) {
+            match try lexdb_catalog.catGet(st, txn, &(lexdb_catalog.seqRow(&c.seq))) {
                 Some(r) { sq = lexdb_catalog.decSeq(&r) }
                 None { return Err(lexdb_base.corrupt(&("the sequence of column \"" + c.name + "\""))) }
             }
@@ -18676,7 +18712,7 @@ fn createSeq(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.St
     var d = try newSeq(st, txn, &key, lexdb_sql.OID_INT8, &s.seq)
     if len(s.seq.owned) == 2 && len(s.seq.owned[0]) > 0 {
         try ownSeq(st, txn, mut &d, &s.seq.owned)
-        try txn.put(lexdb_catalog.CATALOG, &(lexdb_catalog.seqRow(&key)), &(lexdb_catalog.encSeq(&d)))
+        try lexdb_catalog.catPut(txn, &(lexdb_catalog.seqRow(&key)), &(lexdb_catalog.encSeq(&d)))
     }
     try bumpFor(st, txn, &key)
     return Ok(tagOnly("CREATE SEQUENCE"))
@@ -18716,7 +18752,7 @@ fn alterSeq(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stm
     if len(s.alters) > 0 { return moveSeq(st, txn, &old, &s.alters[0]) }
     var d = try seqFrom(&s.seq, &old, false)
     if len(s.seq.owned) == 2 { try ownSeq(st, txn, mut &d, &s.seq.owned) }
-    try txn.put(lexdb_catalog.CATALOG, &(lexdb_catalog.seqRow(&d.key)), &(lexdb_catalog.encSeq(&d)))
+    try lexdb_catalog.catPut(txn, &(lexdb_catalog.seqRow(&d.key)), &(lexdb_catalog.encSeq(&d)))
     seqForget(st, &d)
     if s.seq.restart > 0 { try restartSeq(st, &d, if s.seq.restart == 2 { s.seq.restartWith } else { d.start }) }
     try bumpFor(st, txn, &d.key)
@@ -18745,10 +18781,10 @@ fn moveSeq(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, old: &Seq, a: &lex
         return Err(e("42P07", &("relation \"" + a.name + "\" already exists")))
     }
     var d = lexdb_catalog.seqCopy(old)
-    txn.del(lexdb_catalog.CATALOG, &(lexdb_catalog.seqRow(&old.key)))
+    lexdb_catalog.catDel(txn, &(lexdb_catalog.seqRow(&old.key)))
     try lexdb_priv.moveAcl(st, txn, &lexdb_catalog.relObj(&old.key), &lexdb_catalog.relObj(&key))
     d.key = key.clone()
-    try txn.put(lexdb_catalog.CATALOG, &(lexdb_catalog.seqRow(&key)), &(lexdb_catalog.encSeq(&d)))
+    try lexdb_catalog.catPut(txn, &(lexdb_catalog.seqRow(&key)), &(lexdb_catalog.encSeq(&d)))
     // the tables whose columns take it: their own (serial, identity) or a
     // default naming it
     var tabs = try seenTables(st, txn)
@@ -18825,7 +18861,7 @@ fn seqText(k: &str): str {
 
 // Sequence d's rows deleted (its definition and last value).
 fn dropSeqRows(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, d: &Seq): Result[Unit, DbErr] {
-    txn.del(lexdb_catalog.CATALOG, &(lexdb_catalog.seqRow(&d.key)))
+    lexdb_catalog.catDel(txn, &(lexdb_catalog.seqRow(&d.key)))
     lexdb_priv.dropAcl(txn, &lexdb_catalog.relObj(&d.key))
     if !tmpSeqOnReplica(st, d) { txn.del(try seqTree(st, txn), &d.id) }
     return Ok(Unit{})
@@ -18987,7 +19023,7 @@ fn makeColSeqs(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: mut &Table,
         var d = try newSeq(st, txn, &key, ctyp.oid, o)
         d.ownerT = t.name.clone()
         d.ownerC = cname.clone()
-        try txn.put(lexdb_catalog.CATALOG, &(lexdb_catalog.seqRow(&key)), &(lexdb_catalog.encSeq(&d)))
+        try lexdb_catalog.catPut(txn, &(lexdb_catalog.seqRow(&key)), &(lexdb_catalog.encSeq(&d)))
         t.cols[i].seq = key
     }
     return Ok(Unit{})
@@ -19016,11 +19052,11 @@ fn ownerMoved(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: mut &Table, 
             if try relExists(st, txn, &nk) {
                 return Err(e("42P07", &("relation \"" + lexdb_sql.baseName(&m.key) + "\" already exists in schema \"" + sc + "\"")))
             }
-            txn.del(lexdb_catalog.CATALOG, &(lexdb_catalog.seqRow(&m.key)))
+            lexdb_catalog.catDel(txn, &(lexdb_catalog.seqRow(&m.key)))
             for i in 0..len(t.cols) { if t.cols[i].seq == m.key { t.cols[i].seq = nk.clone() } }
             m.key = nk
         }
-        try txn.put(lexdb_catalog.CATALOG, &(lexdb_catalog.seqRow(&m.key)), &(lexdb_catalog.encSeq(&m)))
+        try lexdb_catalog.catPut(txn, &(lexdb_catalog.seqRow(&m.key)), &(lexdb_catalog.encSeq(&m)))
     }
     return Ok(Unit{})
 }
@@ -21314,7 +21350,7 @@ fn batchLevel(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &Query, m: &
 // How many of table name's stored rows are in the fixed layout (a test's
 // look at the bytes).
 pub fn countFixedRows(st: &lexdb_store.Store, name: &str): int {
-    var txn = lexdb_store.begin()
+    var txn = lexdb_store.begin()           // (a test's look: the default database's)
     var n = 0
     let found = findTable(st, mut &txn, name).unwrapOr(None)
     match found {
@@ -21331,7 +21367,7 @@ pub fn countFixedRows(st: &lexdb_store.Store, name: &str): int {
 // for rows in the tagged form) and its layouts' count: a test's look at
 // the bytes.
 pub fn rowLayouts(st: &lexdb_store.Store, name: &str): str {
-    var txn = lexdb_store.begin()
+    var txn = lexdb_store.begin()           // (a test's look: the default database's)
     var counts: []int = []
     var tagged = 0
     var nl = 0
@@ -21354,7 +21390,7 @@ pub fn rowLayouts(st: &lexdb_store.Store, name: &str): str {
 // Table name's leaves: "C cols R rows" (column leaves, leaves of rows; a
 // test's look, 9.114).
 pub fn leafKinds(st: &lexdb_store.Store, name: &str): str {
-    var txn = lexdb_store.begin()
+    var txn = lexdb_store.begin()           // (a test's look: the default database's)
     var out = "no table"
     let found = findTable(st, mut &txn, name).unwrapOr(None)
     st.abort(txn)
@@ -21374,7 +21410,7 @@ pub fn leafKinds(st: &lexdb_store.Store, name: &str): str {
 // first and then each index's: every entry's key and value (a test's
 // comparison of what two ways of deleting left in the indexes).
 pub fn treeDump(st: &lexdb_store.Store, name: &str): str {
-    var txn = lexdb_store.begin()
+    var txn = lexdb_store.begin()           // (a test's look: the default database's)
     var out: []str = []
     let found = findTable(st, mut &txn, name).unwrapOr(None)
     match found {
@@ -22038,7 +22074,7 @@ fn catRows(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, rel: &str, tsqlIs:
     let roles = try lexdb_priv.rolesIn(st, txn)
     var mems: []str = []
     if rel == "pg_auth_members" {
-        try st.scan(txn, lexdb_catalog.CATALOG, lexdb_priv.MEM_PRE, &(lexdb_priv.MEM_PRE + "\xff"), fn(en: &lexdb_store.Entry): bool {
+        try st.scan(txn, lexdb_catalog.GLOBAL, lexdb_priv.MEM_PRE, &(lexdb_priv.MEM_PRE + "\xff"), fn(en: &lexdb_store.Entry): bool {
             append(mut &mems, en.key[len(lexdb_priv.MEM_PRE)..len(en.key)].toStr())
             return true
         })
@@ -22074,7 +22110,7 @@ fn catRows(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, rel: &str, tsqlIs:
         whoSuper = w.super
     }
     var dbopts = ""
-    if rel == "sys.databases" { dbopts = (try st.get(txn, lexdb_catalog.CATALOG, &lexdb_dbopt.KEY)).unwrapOr("") }
+    if rel == "sys.databases" { dbopts = (try lexdb_catalog.catGet(st, txn, &lexdb_dbopt.KEY)).unwrapOr("") }
     // (Oracle's NLS views show what ALTER SESSION set)
     let sets = if rel == "ora.NLS_SESSION_PARAMETERS" || rel == "ora.V_$NLS_PARAMETERS" { st.memo.get(&settingsKey(txn.sql.sess)).unwrapOr("") } else { "" }
     let verrs = try lexdb_viewdep.viewErrs(st, txn, rel, &snap, &viewCols)
@@ -22605,7 +22641,7 @@ fn roleStmt(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stm
     try bumpCatalog(st, txn)
     if s.kind == lexdb_sql.S_DROP_ROLE {
         for c in s.cols {
-            let had = (try st.get(txn, lexdb_catalog.CATALOG, &(lexdb_priv.roleKey(&c.name)))).isSome()
+            let had = (try st.get(txn, lexdb_catalog.GLOBAL, &(lexdb_priv.roleKey(&c.name)))).isSome()
             if !had {
                 if s.ifFlag {
                     notice(st, txn, &"00000", &("role \"" + c.name + "\" does not exist, skipping"), &"")
@@ -22620,18 +22656,18 @@ fn roleStmt(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stm
                 return Err(e("2BP01", &("role \"" + c.name + "\" cannot be dropped because some objects depend on it (it owns " + owned + ")")))
             }
             let x = try lexdb_priv.renameInAcls(st, txn, &c.name, &"", false)
-            txn.del(lexdb_catalog.CATALOG, &(lexdb_priv.roleKey(&c.name)))
+            txn.del(lexdb_catalog.GLOBAL, &(lexdb_priv.roleKey(&c.name)))
         }
         return Ok(tagOnly("DROP ROLE"))
     }
     let k = lexdb_priv.roleKey(&s.table)
-    let have = try st.get(txn, lexdb_catalog.CATALOG, &k)
+    let have = try st.get(txn, lexdb_catalog.GLOBAL, &k)
     if s.kind == lexdb_sql.S_CREATE_ROLE {
         if have.isSome() { return Err(e("42710", &("role \"" + s.table + "\" already exists"))) }
         if strings.startsWith(&s.table, "pg_") { return Err(e("42939", &("role name \"" + s.table + "\" is reserved"))) }
         var r = Role{name: s.table.clone(), login: false, superuser: false, verifier: "", oraVerifier: ""}
         try applyRoleOpts(mut &r, &s.names)
-        try txn.put(lexdb_catalog.CATALOG, &k, &(lexdb_priv.encRole(&r)))
+        try txn.put(lexdb_catalog.GLOBAL, &k, &(lexdb_priv.encRole(&r)))
         return Ok(tagOnly("CREATE ROLE"))
     }
     var r = match have {
@@ -22641,15 +22677,15 @@ fn roleStmt(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stm
     if len(s.names) == 1 && strings.startsWith(&s.names[0], "rename:") {
         let to = s.names[0][7..len(s.names[0])]
         if s.table == me { return Err(e("0A000", "session user cannot be renamed")) }
-        if (try st.get(txn, lexdb_catalog.CATALOG, &(lexdb_priv.roleKey(&to)))).isSome() { return Err(e("42710", &("role \"" + to + "\" already exists"))) }
-        txn.del(lexdb_catalog.CATALOG, &k)
+        if (try st.get(txn, lexdb_catalog.GLOBAL, &(lexdb_priv.roleKey(&to)))).isSome() { return Err(e("42710", &("role \"" + to + "\" already exists"))) }
+        txn.del(lexdb_catalog.GLOBAL, &k)
         r.name = to.toStr()
-        try txn.put(lexdb_catalog.CATALOG, &(lexdb_priv.roleKey(&to)), &(lexdb_priv.encRole(&r)))
+        try txn.put(lexdb_catalog.GLOBAL, &(lexdb_priv.roleKey(&to)), &(lexdb_priv.encRole(&r)))
         let x = try lexdb_priv.renameInAcls(st, txn, &s.table, &to, false)
         return Ok(tagOnly("ALTER ROLE"))
     }
     try applyRoleOpts(mut &r, &s.names)
-    try txn.put(lexdb_catalog.CATALOG, &k, &(lexdb_priv.encRole(&r)))
+    try txn.put(lexdb_catalog.GLOBAL, &k, &(lexdb_priv.encRole(&r)))
     return Ok(tagOnly("ALTER ROLE"))
 }
 
@@ -22706,7 +22742,7 @@ fn readsOf(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt
     for f in s.from {
         if f.sub >= 0 || f.work >= 0 || len(f.table) == 0 { continue }
         let k = try catKey(st, txn, &f.table, false)
-        if (try st.get(txn, lexdb_catalog.CATALOG, &k)).isSome() {
+        if (try lexdb_catalog.catGet(st, txn, &k)).isSome() {
             var have = false
             for x in out { if x == k { have = true } }
             if !have { append(out, k) }
@@ -22733,7 +22769,7 @@ fn dropDependentViews(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, k: &str
         return Err(e("2BP01", &("cannot drop " + kind + " " + lexdb_sql.shown(k) + " because other objects depend on it")))
     }
     for d in deps {
-        txn.del(lexdb_catalog.CATALOG, &d)
+        lexdb_catalog.catDel(txn, &d)
         lexdb_priv.dropAcl(txn, &lexdb_catalog.relObj(&d))
     }
     return Ok(Unit{})
@@ -22804,7 +22840,7 @@ fn createView(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
         None {}
     }
     let an = try lexdb_annot.forView(&key, &s.spell, &s.alters, &cols)
-    try txn.put(lexdb_catalog.CATALOG, &key, &(lexdb_catalog.encViewRn(&cols, &s.index, &deps, &s.spell, &[], &an)))
+    try lexdb_catalog.catPut(txn, &key, &(lexdb_catalog.encViewRn(&cols, &s.index, &deps, &s.spell, &[], &an)))
     if old.isNone() { try lexdb_priv.ownNew(st, txn, &lexdb_catalog.relObj(&key)) }
     try bumpFor(st, txn, &key)
     return Ok(tagOnly("CREATE VIEW"))
@@ -22815,7 +22851,7 @@ fn createView(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
 fn viewOld(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, key: &str, s: &lexdb_sql.Stmt): Result[Option[Table], DbErr] {
     let base = lexdb_sql.baseName(key)
     if try relExists(st, txn, key) {
-        let have = try st.get(txn, lexdb_catalog.CATALOG, key)
+        let have = try lexdb_catalog.catGet(st, txn, key)
         let isView = match have {
             Some(v) { strings.startsWith(&v, lexdb_catalog.VIEW_MARK) }
             None { false }
@@ -22857,7 +22893,7 @@ fn dropView(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stm
                 try lexdb_priv.needRelOwner(st, txn, &t.name, &"view")
                 try dropDependentViews(st, txn, &t.name, s.cascade, &"view")
                 try lexdb_trigger.dropForTarget(st, txn, &t)
-                txn.del(lexdb_catalog.CATALOG, &t.name)
+                lexdb_catalog.catDel(txn, &t.name)
                 lexdb_priv.dropAcl(txn, &lexdb_catalog.relObj(&t.name))
                 append(mut &keys, t.name.clone())
             }
@@ -22937,7 +22973,7 @@ fn mvFindTable(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, name: &str, pa
 }
 
 fn mvSaveTable(txn: mut &lexdb_store.Txn, t: &Table): Result[Unit, DbErr] {
-    return txn.put(lexdb_catalog.CATALOG, &t.name, &(lexdb_catalog.encTable(t)))
+    return lexdb_catalog.catPut(txn, &t.name, &(lexdb_catalog.encTable(t)))
 }
 
 fn mvRebuildIdx(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: mut &Table): Result[Unit, DbErr] {
@@ -23028,7 +23064,7 @@ fn createMview(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.
     if (s.noData || opts.buildDeferred) && s.mdialect == lexdb_sql.MD_PG {
         append(mut &t.invalid, lexdb_mview.UNPOP_MARK.toStr())
     }
-    try txn.put(lexdb_catalog.CATALOG, &key, &(lexdb_catalog.encTable(&t)))
+    try lexdb_catalog.catPut(txn, &key, &(lexdb_catalog.encTable(&t)))
     try lexdb_priv.ownNew(st, txn, &lexdb_catalog.relObj(&key))
 
     let meta = lexdb_mview.MvMeta{
@@ -23167,11 +23203,11 @@ fn alterMview(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
         let newKey = lexdb_sql.qual(&lexdb_sql.schemaOf(&t.name), &s.index)
         if try relExists(st, txn, &newKey) { return Err(e("42P07", &("relation \"" + s.index + "\" already exists"))) }
         let oldKey = t.name.clone()
-        txn.del(lexdb_catalog.CATALOG, &oldKey)
+        lexdb_catalog.catDel(txn, &oldKey)
         t.name = newKey.clone()
         t.spell = ""
-        for ix in t.indexes { try txn.put(lexdb_catalog.CATALOG, &(idxName(&ix.name)), &newKey) }
-        try txn.put(lexdb_catalog.CATALOG, &newKey, &(lexdb_catalog.encTable(&t)))
+        for ix in t.indexes { try lexdb_catalog.catPut(txn, &(idxName(&ix.name)), &newKey) }
+        try lexdb_catalog.catPut(txn, &newKey, &(lexdb_catalog.encTable(&t)))
         try lexdb_priv.moveAcl(st, txn, &lexdb_catalog.relObj(&oldKey), &lexdb_catalog.relObj(&newKey))
         try lexdb_mview.renameMeta(st, txn, &oldKey, &newKey, &up)
         try bumpFor(st, txn, &newKey)
@@ -23188,7 +23224,7 @@ fn alterMview(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
         }
         t.cols[ci].name = s.index.clone()
         t.cols[ci].spell = ""
-        try txn.put(lexdb_catalog.CATALOG, &t.name, &(lexdb_catalog.encTable(&t)))
+        try lexdb_catalog.catPut(txn, &t.name, &(lexdb_catalog.encTable(&t)))
         try bumpFor(st, txn, &t.name)
         return Ok(tagOnly("ALTER MATERIALIZED VIEW"))
     }
@@ -23208,14 +23244,14 @@ fn alterMview(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
         mv.deltaTree = st.createTree(txn)
         var t = t0
         lexdb_mview.setOqcMark(mut &t, true)
-        try txn.put(lexdb_catalog.CATALOG, &t.name, &(lexdb_catalog.encTable(&t)))
+        try lexdb_catalog.catPut(txn, &t.name, &(lexdb_catalog.encTable(&t)))
     } else if !wantDelta && mv.deltaTree > 0 {
         let _f = try lexdb_mview.foldDeltas(st, txn, &mv.key, &up)
         txn.dropTree(mv.deltaTree)
         mv.deltaTree = 0
         var t = t0
         lexdb_mview.setOqcMark(mut &t, false)
-        try txn.put(lexdb_catalog.CATALOG, &t.name, &(lexdb_catalog.encTable(&t)))
+        try lexdb_catalog.catPut(txn, &t.name, &(lexdb_catalog.encTable(&t)))
     }
     try lexdb_mview.writeMeta(txn, &mv)
     try bumpFor(st, txn, &mv.key)
@@ -23287,7 +23323,7 @@ fn promoteIndexedView(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, vt: &Ta
     append(mut &t.pk, gkIdx)
     t.tree = st.createTree(txn)
     append(mut &t.invalid, lexdb_mview.MV_MARK.toStr())
-    try txn.put(lexdb_catalog.CATALOG, &t.name, &(lexdb_catalog.encTable(&t)))
+    try lexdb_catalog.catPut(txn, &t.name, &(lexdb_catalog.encTable(&t)))
 
     let meta = lexdb_mview.MvMeta{
         key: t.name.clone(), query: rawSql, mdialect: lexdb_sql.MD_TSQL, mode: lexdb_sql.MV_FAST,
@@ -23311,7 +23347,7 @@ fn demoteIndexedView(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Tabl
     // Drop the backing tree and all indexes on the view.
     for ix in t.indexes {
         txn.dropTree(ix.tree)
-        txn.del(lexdb_catalog.CATALOG, &(idxName(&ix.name)))
+        lexdb_catalog.catDel(txn, &(idxName(&ix.name)))
     }
     txn.dropTree(t.tree)
     // Restore original view catalog row (visible columns only).
@@ -23319,7 +23355,7 @@ fn demoteIndexedView(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Tabl
     for c in t.cols { if !lexdb_catalog.hiddenName(&c.name) { append(mut &visCols, c.clone()) } }
     var depKeys: []str = []
     for d in mv.deps { append(mut &depKeys, d.table.clone()) }
-    try txn.put(lexdb_catalog.CATALOG, &t.name, &(lexdb_catalog.encViewRn(&visCols, &mv.viewDef, &depKeys, &t.spell, &[], &[])))
+    try lexdb_catalog.catPut(txn, &t.name, &(lexdb_catalog.encViewRn(&visCols, &mv.viewDef, &depKeys, &t.spell, &[], &[])))
     try bumpFor(st, txn, &t.name)
     return Ok(Unit{})
 }
@@ -23524,9 +23560,9 @@ fn alterDatabase(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sq
         return Err(e("TS5011", &("User does not have permission to alter database '" + s.table +
                      "', the database does not exist, or the database is not in a state that allows access checks.")))
     }
-    let cur = (try st.get(txn, lexdb_catalog.CATALOG, &lexdb_dbopt.KEY)).unwrapOr("")
+    let cur = (try lexdb_catalog.catGet(st, txn, &lexdb_dbopt.KEY)).unwrapOr("")
     let now = try lexdb_dbopt.apply(&cur, &s.names)
-    try txn.put(lexdb_catalog.CATALOG, &lexdb_dbopt.KEY, &now)
+    try lexdb_catalog.catPut(txn, &lexdb_dbopt.KEY, &now)
     return Ok(tagOnly("ALTER DATABASE"))
 }
 
@@ -23574,7 +23610,7 @@ fn followPlan(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, old: &str): Res
 }
 
 fn putView(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, v: &Table, deps: &[]str, rn: &[]str): Result[Unit, DbErr] {
-    try txn.put(lexdb_catalog.CATALOG, &v.name, &(lexdb_catalog.encViewRn(&v.cols, &v.view, deps, &v.spell, rn, &v.invalid)))
+    try lexdb_catalog.catPut(txn, &v.name, &(lexdb_catalog.encViewRn(&v.cols, &v.view, deps, &v.spell, rn, &v.invalid)))
     try bumpFor(st, txn, &v.name)
     return Ok(Unit{})
 }
@@ -23582,7 +23618,7 @@ fn putView(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, v: &Table, deps: &
 // Relation old is now new: its views follow.
 fn followApply(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, plan: &[]Follow, old: &str, new: &str): Result[Unit, DbErr] {
     for p in plan {
-        let raw = (try st.get(txn, lexdb_catalog.CATALOG, &p.view)).unwrap()
+        let raw = (try lexdb_catalog.catGet(st, txn, &p.view)).unwrap()
         let v = lexdb_catalog.decView(&p.view, &raw)
         var deps: []str = []
         for d in v.deps { append(mut &deps, if d == old { new.toStr() } else { d.clone() }) }
@@ -23670,10 +23706,10 @@ fn renameView(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Table, name
     if try relExists(st, txn, &to) { return Err(e("42P07", &("relation \"" + name + "\" already exists"))) }
     var plan: []Follow = []
     if follow { plan = try followPlan(st, txn, &t.name) }
-    let raw = (try st.get(txn, lexdb_catalog.CATALOG, &t.name)).unwrap()
+    let raw = (try lexdb_catalog.catGet(st, txn, &t.name)).unwrap()
     let v = lexdb_catalog.decView(&t.name, &raw)
-    txn.del(lexdb_catalog.CATALOG, &t.name)
-    try txn.put(lexdb_catalog.CATALOG, &to, &(lexdb_catalog.encViewRn(&v.cols, &v.view, &v.deps, spell, &v.rn, &v.invalid)))
+    lexdb_catalog.catDel(txn, &t.name)
+    try lexdb_catalog.catPut(txn, &to, &(lexdb_catalog.encViewRn(&v.cols, &v.view, &v.deps, spell, &v.rn, &v.invalid)))
     try lexdb_priv.moveAcl(st, txn, &lexdb_catalog.relObj(&t.name), &lexdb_catalog.relObj(&to))
     try lexdb_trigger.renameTarget(st, txn, &t.name, &to)
     try followApply(st, txn, &plan, &t.name, &to)
@@ -23776,7 +23812,7 @@ fn grantTargets(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql
                 // its tables and views, as they are now
                 let from = lexdb_sql.qual(&c.name, &"")
                 var keys: []str = []
-                try st.scan(txn, lexdb_catalog.CATALOG, if c.name == "public" { "\x06" } else { &from }, &(if c.name == "public" { "" } else { from + "\xff" }),
+                try lexdb_catalog.catRange(st, txn, if c.name == "public" { "\x06" } else { &from }, &(if c.name == "public" { "" } else { from + "\xff" }),
                             fn(en: &lexdb_store.Entry): bool {
                     if lexdb_sql.schemaOf(&en.key) == c.name { append(mut &keys, en.key.clone()) }
                     return true
@@ -23841,9 +23877,9 @@ fn grantStmt(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.St
                     // no cycles: c may not already be a member of m
                     let up = try lexdb_priv.whoIs(st, txn, &c.name)
                     if lexdb_base.hasStr(&up.roles, &m) { return Err(e("0LP01", &("role \"" + c.name + "\" is a member of role \"" + m + "\""))) }
-                    try txn.put(lexdb_catalog.CATALOG, &(lexdb_priv.MEM_PRE + c.name + "\x00" + m), "")
+                    try txn.put(lexdb_catalog.GLOBAL, &(lexdb_priv.MEM_PRE + c.name + "\x00" + m), "")
                 } else {
-                    txn.del(lexdb_catalog.CATALOG, &(lexdb_priv.MEM_PRE + c.name + "\x00" + m))
+                    txn.del(lexdb_catalog.GLOBAL, &(lexdb_priv.MEM_PRE + c.name + "\x00" + m))
                 }
             }
         }
@@ -24055,7 +24091,7 @@ fn colsIn(x: &Expr): bool {
 fn (s: mut &Session) setRole(stmt: &lexdb_sql.Stmt): Result[Res, DbErr] {
     let name: &str = if len(stmt.names) > 0 && !stmt.ifFlag { &stmt.names[0] } else { "" }
     let tag = if stmt.ifFlag { "RESET" } else { "SET" }
-    var t = try s.st.beginSnapshot()
+    var t = try s.st.beginSnapshot()        // (GLOBAL: it reads roles and memberships only)
     let st = &s.st
     let r = lexdb_priv.setRoleIn(st, mut &t, s.id, &stmt.table, name)
     st.abort(t)
@@ -26045,7 +26081,7 @@ fn trgRelOutCols(srf: &str): []OutCol {
 
 // Whether ALTER DATABASE ... SET RECURSIVE_TRIGGERS ON is set (default OFF).
 fn isRecursiveTriggersOn(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn): bool {
-    match st.get(txn, lexdb_catalog.CATALOG, &lexdb_dbopt.KEY) {
+    match lexdb_catalog.catGet(st, txn, &lexdb_dbopt.KEY) {
         Ok(opt) {
             match opt {
                 Some(cur) {

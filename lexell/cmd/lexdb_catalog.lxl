@@ -547,8 +547,111 @@ type RParam = lexdb_sql.RParam
 // ---- the catalog tree: keys, encoding, readers, snapshot
 
 pub const CATALOG: int = 1
+// The cluster catalog's tree, where a call that is cluster-wide by its nature names it (roles, memberships, the sequences'
+// values' tree, bootstrap: design/lexdb-multidb.md 2.2). It is CATALOG, the default database's catalog, too.
+pub const GLOBAL: int = 1
 pub const ACL_PRE: str = "\x02acl\x00"
 pub const VIEW_MARK: str = "\xff\xff\xff\xffview"
+
+// ---- routing: which tree a catalog key is in (design/lexdb-multidb.md 2.2 and 5.2)
+//
+// Every catalog key is in the transaction's catalog tree (Txn.cat, 1 until a session says otherwise) unless its prefix says it
+// is cluster-wide: roles, memberships, the databases' own rows, a database's ACL row, the sequences' values tree, and the
+// temporary objects of every session, which are in GLOBAL whatever the current database (tempdb's semantics).
+
+// Whether catalog key k is cluster-wide by its prefix alone (not counting temporary objects, which tempCatKey knows).
+fn clusterPrefix(k: &str): bool {
+    if len(k) < 2 { return len(k) == 1 && k[0] == 5 }
+    if k[0] == 5 { return true }
+    if k[0] != 2 { return false }
+    if k[1] == 'm' { return strings.startsWith(k, "\x02mem\x00") }
+    if k[1] == 'd' { return strings.startsWith(k, "\x02db\x00") || strings.startsWith(k, "\x02dbnext") || strings.startsWith(k, "\x02dbddl") || strings.startsWith(k, "\x02dbgone\x00") }
+    if k[1] == 's' { return strings.startsWith(k, "\x02seqs") }
+    if k[1] == 'a' { return strings.startsWith(k, "\x02acl\x00d:") }
+    return false
+}
+
+// The tree key k of the transaction's catalog is in. The default (Txn.cat is 1) is one comparison.
+pub fn catOf(txn: &lexdb_store.Txn, k: &str): int { return if txn.cat == CATALOG { CATALOG } else { catOfIn(txn, k) } }
+
+fn catOfIn(txn: &lexdb_store.Txn, k: &str): int {
+    if clusterPrefix(k) || lexdb_base.tempCatKey(k) { return GLOBAL }
+    return txn.cat
+}
+
+pub fn catGet(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, k: &str): Result[Option[str], lexdb_base.DbErr] {
+    return st.get(txn, catOf(txn, k), k)
+}
+
+// As catGet, the read not noted for the commit's check (statistics' rows).
+pub fn catGetUnnoted(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, k: &str): Result[Option[str], lexdb_base.DbErr] {
+    let tree = if txn.cat == CATALOG { CATALOG } else { catOfIn(txn, k) }
+    return st.getUnnoted(txn, tree, k)
+}
+
+pub fn catPut(txn: mut &lexdb_store.Txn, k: &str, v: &str): Result[Unit, lexdb_base.DbErr] {
+    let tree = if txn.cat == CATALOG { CATALOG } else { catOfIn(txn, k) }
+    return txn.put(tree, k, v)
+}
+
+pub fn catDel(txn: mut &lexdb_store.Txn, k: &str) {
+    let tree = if txn.cat == CATALOG { CATALOG } else { catOfIn(txn, k) }
+    txn.del(tree, k)
+}
+
+// Whether the transaction wrote catalog key k.
+pub fn catWrote(txn: &lexdb_store.Txn, k: &str): bool { return txn.wrote(if txn.cat == CATALOG { CATALOG } else { catOfIn(txn, k) }, k) }
+
+// A scan of the catalog from lo to hi, the range of one prefix. In the default database (Txn.cat is 1) it is the tree's range.
+// Elsewhere it is the database's tree for a range of its own keys; the cluster-wide ones (roles, memberships) are GLOBAL's; and
+// a range that may hold temporary keys (relations, indexes, sequences, ACLs and statistics) is merged by key with GLOBAL's
+// temporary keys, so it holds what the default database's does. catScan is for those ranges when other sessions' temporary
+// objects are to be left out.
+pub fn catRange(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, lo: &str, hi: &str, f: &fn(&lexdb_store.Entry): bool): Result[Unit, lexdb_base.DbErr] {
+    let cat = txn.cat
+    if cat == CATALOG { return st.scan(txn, CATALOG, lo, hi, f) }
+    if clusterPrefix(lo) { return st.scan(txn, GLOBAL, lo, hi, f) }
+    if !mayHoldTemp(lo) { return st.scan(txn, cat, lo, hi, f) }
+    var going = true
+    return scanMerged(st, txn, cat, lo, hi, "", "", true, f, mut &going)
+}
+
+// Whether a range starting at lo may hold temporary objects' keys (lexdb_base.tempCatKey's prefixes, relations).
+fn mayHoldTemp(lo: &str): bool {
+    if len(lo) == 0 { return true }
+    let c = lo[0]
+    if c == 1 || c == 4 || c > 5 { return true }
+    if c == 2 { return strings.startsWith(lo, "\x02acl\x00") || strings.startsWith(lo, "\x02stat\x00") }
+    return false
+}
+
+// The row DDL in a database other than the default one writes in GLOBAL as well (blind, so it never conflicts): the watched
+// tree's change count (Store.changes) moves on DDL in any database (2.3).
+pub const DDL_KEY: str = "\x02dbddl"
+
+// The catalog's version bumped: DDL in this transaction's database.
+pub fn bumpCatalog(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn): Result[Unit, lexdb_base.DbErr] {
+    let cat = txn.cat
+    let raw = match try st.get(txn, cat, CAT_VERSION_KEY) {
+        Some(v) { v }
+        None { "0" }
+    }
+    try txn.put(cat, CAT_VERSION_KEY, &(nextVersion(&raw)))
+    if cat != CATALOG { try txn.put(GLOBAL, DDL_KEY, &(nextVersion(&"0"))) }
+    return Ok(Unit{})
+}
+
+// Makes the store have a tree of this id for a catalog (empty: a catalog without rows is a new database's): tree ids are given in
+// order, so the trees before it are made too.
+pub fn ensureTree(st: &lexdb_store.Store, tree: int) {
+    var have = false
+    for id in st.trees() { if id == tree { have = true } }
+    while !have {
+        var t = lexdb_store.begin()
+        have = st.createTree(mut &t) == tree
+        st.commit(t).unwrap()
+    }
+}
 
 // Whether relation key k is a temporary one (9.96).
 pub fn tempRel(k: &str): bool {
@@ -1245,11 +1348,12 @@ pub fn slotExprs(t: mut &Table) {
 pub fn catScan(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, lo: &str, hi: &str, pre: &str, f: &fn(&lexdb_store.Entry): bool): Result[Unit, lexdb_base.DbErr] {
     let tlo = pre + "pg_temp_"
     let thi = pre + "pg_temp`"
+    let cat = txn.cat
     var going = true
     // below the temporary range
     if lo < tlo {
         let to = if len(hi) == 0 || hi > tlo { tlo.clone() } else { hi.toStr() }
-        try st.scan(txn, CATALOG, lo, &to, fn(en: &lexdb_store.Entry): bool {
+        try st.scan(txn, cat, lo, &to, fn(en: &lexdb_store.Entry): bool {
             going = f(en)
             return going
         })
@@ -1262,20 +1366,66 @@ pub fn catScan(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, lo: &str, hi: 
         let mine = txn.tmp.clone()
         let quiet = txn.quiet
         txn.quiet = true
-        let r = st.scan(txn, CATALOG, &a, &b, fn(en: &lexdb_store.Entry): bool {
-            let k = &en.key[len(pre)..len(en.key)]
-            let sc = lexdb_sql.schemaOf(k)
-            if lexdb_base.isTempSchema(&sc) && lexdb_sql.isQual(k) && sc != mine { return true }
-            going = f(en)
-            return going
-        })
+        var r: Result[Unit, lexdb_base.DbErr] = Ok(Unit{})
+        if cat == GLOBAL {
+            r = st.scan(txn, GLOBAL, &a, &b, fn(en: &lexdb_store.Entry): bool {
+                let k = &en.key[len(pre)..len(en.key)]
+                let sc = lexdb_sql.schemaOf(k)
+                if lexdb_base.isTempSchema(&sc) && lexdb_sql.isQual(k) && sc != mine { return true }
+                going = f(en)
+                return going
+            })
+        } else {
+            r = scanMerged(st, txn, cat, &a, &b, pre, &mine, false, f, mut &going)
+        }
         txn.quiet = quiet
         try r
     }
     if !going || (len(hi) > 0 && hi <= thi) { return Ok(Unit{}) }
     // above it
-    if lo > thi { return st.scan(txn, CATALOG, lo, hi, f) }
-    return st.scan(txn, CATALOG, &thi, hi, f)
+    if lo > thi { return st.scan(txn, cat, lo, hi, f) }
+    return st.scan(txn, cat, &thi, hi, f)
+}
+
+// A range of the database's tree and of GLOBAL's temporary keys, merged by key as one tree would give them (5.3). all: every
+// session's temporary keys (catRange: what one tree's whole range holds in the default database), else only the session's own
+// (mine) and the database's keys of no other session's temporary schema (catScan's temporary range).
+fn scanMerged(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, cat: int, a: &str, b: &str, pre: &str, mine: &str, all: bool,
+              f: &fn(&lexdb_store.Entry): bool, going: mut &bool): Result[Unit, lexdb_base.DbErr] {
+    var ks: [][]str = [[], []]
+    var vs: [][]str = [[], []]
+    let quiet = txn.quiet
+    for w in 0..2 {
+        let tree = if w == 0 { cat } else { GLOBAL }
+        if w == 1 { txn.quiet = true }
+        let r = st.scan(txn, tree, a, b, fn(en: &lexdb_store.Entry): bool {
+            if all {
+                if w == 1 && !lexdb_base.tempCatKey(&en.key) { return true }
+            } else {
+                let k = &en.key[len(pre)..len(en.key)]
+                let sc = lexdb_sql.schemaOf(k)
+                if lexdb_base.isTempSchema(&sc) && lexdb_sql.isQual(k) && sc != mine { return true }
+            }
+            append(mut &ks[w], en.key.clone())
+            append(mut &vs[w], en.val.clone())
+            return true
+        })
+        txn.quiet = quiet
+        try r
+    }
+    var i = 0
+    var j = 0
+    while going && (i < len(ks[0]) || j < len(ks[1])) {
+        let takeOwn = j >= len(ks[1]) || (i < len(ks[0]) && ks[0][i] <= ks[1][j])
+        if takeOwn {
+            going = f(&lexdb_store.Entry{key: ks[0][i].clone(), val: vs[0][i].clone()})
+            i += 1
+        } else {
+            going = f(&lexdb_store.Entry{key: ks[1][j].clone(), val: vs[1][j].clone()})
+            j += 1
+        }
+    }
+    return Ok(Unit{})
 }
 
 // Every table (not a view, nor another session's temporary table).
@@ -1323,7 +1473,7 @@ pub fn enumsOn(): bool { return enumsSeen }
 pub fn noteEnums() { enumsSeen = true }
 
 pub fn readEnum(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, oid: int): Result[Option[EnumType], lexdb_base.DbErr] {
-    match try st.get(txn, CATALOG, &(enumKey(oid))) {
+    match try catGet(st, txn, &(enumKey(oid))) {
         Some(v) {
             enumsSeen = true
             return Ok(Some(decEnum(oid, &v)))
@@ -1335,7 +1485,7 @@ pub fn readEnum(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, oid: int): Re
 pub fn allEnums(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn): Result[[]EnumType, lexdb_base.DbErr] {
     var keys: []str = []
     var vals: []str = []
-    try st.scan(txn, CATALOG, "\x02enum\x00", "\x02enum\x01", fn(en: &lexdb_store.Entry): bool {
+    try catRange(st, txn, "\x02enum\x00", "\x02enum\x01", fn(en: &lexdb_store.Entry): bool {
         append(mut &keys, en.key.clone())
         append(mut &vals, en.val.clone())
         return true
@@ -1399,7 +1549,7 @@ pub fn decTabType(v: &str): TabType {
 }
 
 pub fn readTabType(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, key: &str): Result[Option[TabType], lexdb_base.DbErr] {
-    match try st.get(txn, CATALOG, &(tabTypeKey(key))) {
+    match try catGet(st, txn, &(tabTypeKey(key))) {
         Some(v) { return Ok(Some(decTabType(&v))) }
         None { return Ok(None) }
     }
@@ -1407,7 +1557,7 @@ pub fn readTabType(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, key: &str)
 
 pub fn allTabTypes(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn): Result[[]TabType, lexdb_base.DbErr] {
     var out: []TabType = []
-    try st.scan(txn, CATALOG, "\x02ttype\x00", "\x02ttype\x01", fn(en: &lexdb_store.Entry): bool {
+    try catRange(st, txn, "\x02ttype\x00", "\x02ttype\x01", fn(en: &lexdb_store.Entry): bool {
         append(mut &out, decTabType(&en.val))
         return true
     })
@@ -1459,7 +1609,7 @@ pub fn decRoutine(v: &str): Routine {
 // The routines of the catalog, in key order.
 pub fn allRoutines(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn): Result[[]Routine, lexdb_base.DbErr] {
     var out: []Routine = []
-    try st.scan(txn, CATALOG, RTN_PRE, &(RTN_PRE + "\xff"), fn(en: &lexdb_store.Entry): bool {
+    try catRange(st, txn, RTN_PRE, &(RTN_PRE + "\xff"), fn(en: &lexdb_store.Entry): bool {
         append(mut &out, decRoutine(&en.val))
         return true
     })
@@ -1470,7 +1620,7 @@ pub fn allRoutines(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn): Result[[]
 pub fn units(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn): Result[[]ProcSrc, lexdb_base.DbErr] {
     var procs: []ProcSrc = []
     let srcPre = "\x02src\x00"
-    try st.scan(txn, CATALOG, &srcPre, &(srcPre + "\xff"), fn(en: &lexdb_store.Entry): bool {
+    try catRange(st, txn, &srcPre, &(srcPre + "\xff"), fn(en: &lexdb_store.Entry): bool {
         let f = strings.split(&en.key[len(srcPre)..len(en.key)], "\x00")
         if len(f) == 3 {
             // (a unit stored invalid: its source, a NUL, the compile error as "line\x1fposition\x1ftext")
@@ -1513,7 +1663,7 @@ pub fn allSeqs(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &str): Res
             return true
         })
     } else {
-        try st.scan(txn, CATALOG, &from, &to, fn(en: &lexdb_store.Entry): bool {
+        try catRange(st, txn, &from, &to, fn(en: &lexdb_store.Entry): bool {
             append(mut &out, decSeq(&en.val))
             return true
         })
@@ -1606,7 +1756,7 @@ pub fn viewsIn(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, lo: &str, hi: 
     var out: []Table = []
     var keys: []str = []
     var vals: []str = []
-    try st.scan(txn, CATALOG, lo, hi, fn(en: &lexdb_store.Entry): bool {
+    try catRange(st, txn, lo, hi, fn(en: &lexdb_store.Entry): bool {
         if strings.startsWith(&en.val, VIEW_MARK) {
             append(mut &keys, en.key.clone())
             append(mut &vals, en.val.clone())
@@ -1621,7 +1771,7 @@ pub fn viewsIn(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, lo: &str, hi: 
 pub fn allTables(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, parseExpr: &fn(&str): Result[Expr, lexdb_base.DbErr]): Result[[]Table, lexdb_base.DbErr] {
     var keys: []str = []
     var vals: []str = []
-    try st.scan(txn, CATALOG, "\x06", "", fn(en: &lexdb_store.Entry): bool {
+    try catRange(st, txn, "\x06", "", fn(en: &lexdb_store.Entry): bool {
         if !strings.startsWith(&en.val, VIEW_MARK) {
             append(mut &keys, en.key.clone())
             append(mut &vals, en.val.clone())
@@ -1670,7 +1820,7 @@ pub fn hiddenName(n: &str): bool { return strings.contains(&n, "\x00rowid") }
 pub fn catSnap(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, parseExpr: &fn(&str): Result[Expr, lexdb_base.DbErr], naming: &Naming): Result[CatSnap, lexdb_base.DbErr] {
     var keys: []str = []
     var schemas: []str = ["public"]
-    try st.scan(txn, CATALOG, "\x03", "\x04", fn(en: &lexdb_store.Entry): bool {
+    try catRange(st, txn, "\x03", "\x04", fn(en: &lexdb_store.Entry): bool {
         append(mut &schemas, en.key[1..len(en.key)].clone())
         return true
     })
@@ -1685,27 +1835,27 @@ pub fn catSnap(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, parseExpr: &fn
     for d in try allSeqs(st, txn, &"") { if !hiddenName(&d.key) { append(mut &seqs, seqCopy(&d)) } }
     let procs = try units(st, txn)
     var graphs: []str = []
-    try st.scan(txn, CATALOG, GRAPH_PRE, GRAPH_END, fn(en: &lexdb_store.Entry): bool {
+    try catRange(st, txn, GRAPH_PRE, GRAPH_END, fn(en: &lexdb_store.Entry): bool {
         append(mut &graphs, en.val.clone())
         return true
     })
     var asserts: []str = []
-    try st.scan(txn, CATALOG, ASSERT_PRE, ASSERT_END, fn(en: &lexdb_store.Entry): bool {
+    try catRange(st, txn, ASSERT_PRE, ASSERT_END, fn(en: &lexdb_store.Entry): bool {
         append(mut &asserts, en.val.clone())
         return true
     })
     var mviews: []str = []
-    try st.scan(txn, CATALOG, MV_PRE, MV_END, fn(en: &lexdb_store.Entry): bool {
+    try catRange(st, txn, MV_PRE, MV_END, fn(en: &lexdb_store.Entry): bool {
         append(mut &mviews, en.val.clone())
         return true
     })
     var mvlogs: []str = []
-    try st.scan(txn, CATALOG, MVLOG_PRE, MVLOG_END, fn(en: &lexdb_store.Entry): bool {
+    try catRange(st, txn, MVLOG_PRE, MVLOG_END, fn(en: &lexdb_store.Entry): bool {
         append(mut &mvlogs, en.val.clone())
         return true
     })
     var triggers: []str = []
-    try st.scan(txn, CATALOG, TRG_PRE, TRG_END, fn(en: &lexdb_store.Entry): bool {
+    try catRange(st, txn, TRG_PRE, TRG_END, fn(en: &lexdb_store.Entry): bool {
         append(mut &triggers, en.val.clone())
         return true
     })

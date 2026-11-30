@@ -1,0 +1,215 @@
+// lexdb_exec: catalog routing (design/lexdb-multidb.md D1, 2.2 and 5.2 to 5.7). A session can use a catalog tree of its own
+// (Session.useCatalogTree, a test's way to a second database before databases have rows); the keys that are per database go to
+// it, those that are cluster-wide to tree 1:
+// - tables, views and indexes made in tree N are invisible from tree 1, and the other way, in every session; one session
+//   switching back and forth sees each tree's;
+// - pg_class lists the tables of the session's tree, a kept plan is made again after the session switches;
+// - roles and memberships are shared: made through either tree, seen through both;
+// - a temporary table is visible after switching (and listed by pg_class in order with the tree's own tables), whatever tree
+//   made it;
+// - a sequence of the same name in each tree has its own definition and values, and nextval goes on where it was;
+// - DDL in tree N moves the store's change count (Store.changes), data changes do not;
+// - an advisory lock is per tree; a transaction block stays in its tree.
+// expect: a sees 1 table; b sees 1 table; own lists: only_a | only_b
+// expect: from a: t=1 a-only=ok b-only=42P01; from b: t=b a-only=42P01 b-only=ok
+// expect: c in 1: 1; c in N: b; c in 1 again: 1
+// expect: roles from a: grp,r1; from b: grp,r1; member: 1 1; dropped in b, from a: 0
+// expect: temp: tree 1: 7; tree N: 7; pg_class order: a1,tmpx,zz1
+// expect: sequences: a 1 2; b 1 2; a 3; b 3; c 4 4 5
+// expect: plan: tree 1 1 1 (plans 1); tree N b (plans 2); tree 1 again 1 (plans 3); 1 (plans 3)
+// expect: changes: ddl true; insert false; ddl in 1 true
+// expect: advisory: a t, b t, a2 f, b2 f
+// expect: block: committed 1, n=3 in N, 1 in 1
+// expect: views and indexes per tree: 1 3 ok ok DROP INDEX DROP INDEX
+import "strings"
+import "../../../cmd/lexdb_store"
+import "../../../cmd/lexdb_disk"
+import "../../../cmd/lexdb_exec"
+import "../../../cmd/lexdb_sql"
+import "../../../cmd/lexdb_parse"
+
+type Val = lexdb_sql.Val
+
+fn one(s: mut &lexdb_exec.Session, sql: str): str {
+    match s.exec(&sql) {
+        Ok(rs) {
+            let r = &rs[len(rs) - 1]
+            if r.hasRows {
+                var rows: []str = []
+                for row in r.rows {
+                    var cells: []str = []
+                    for v in row { append(mut &cells, lexdb_sql.text(&v)) }
+                    append(mut &rows, strings.join(&cells, "|"))
+                }
+                return strings.join(&rows, ";")
+            }
+            return r.tag.clone()
+        }
+        Err(e) { return e.state.clone() }
+    }
+}
+
+fn stmt(sql: &str): lexdb_sql.Stmt {
+    var ss = lexdb_parse.parse(sql).unwrap()
+    return pop(mut &ss)
+}
+
+fn cached(s: mut &lexdb_exec.Session, st: &lexdb_sql.Stmt, pc: mut &lexdb_exec.PlanCache): str {
+    let none: []Val = []
+    let pt: []int = []
+    match s.runCached(st, &none, &pt, pc) {
+        Ok(r) {
+            var out: []str = []
+            for row in r.rows { append(mut &out, lexdb_sql.text(&row[0])) }
+            return strings.join(&out, " ")
+        }
+        Err(e) { return e.state.clone() }
+    }
+}
+
+fn nextTree(st: &lexdb_store.Store): int {
+    var top = 0
+    for id in st.trees() { if id > top { top = id } }
+    return top + 1
+}
+
+fn ok(r: str): str { return if r == "" || strings.startsWith(&r, "42") { r } else { "ok" } }
+
+fn main() {
+    lexdb_store.run(lexdb_disk.sim(31), lexdb_store.Options{cacheBytes: 16 * 1024 * 1024, segBytes: 256 * 1024, ckptBytes: 128 * 1024, snapNodes: 50000}, fn(st: lexdb_store.Store): int {
+        lexdb_exec.bootstrap(&st).unwrap()
+        var a = lexdb_exec.newSession(st.share())
+        var b = lexdb_exec.newSession(st.share())
+        let n = nextTree(&st)
+        b.useCatalogTree(n)
+
+        // tables in either tree, invisible from the other
+        let a1 = one(mut &a, "create table t (v int)")
+        let a2 = one(mut &a, "insert into t values (1)")
+        let a3 = one(mut &a, "create table only_a (x int)")
+        let b1 = one(mut &b, "create table t (v text)")
+        let b2 = one(mut &b, "insert into t values ('b')")
+        let b3 = one(mut &b, "create table only_b (x int)")
+        println("a sees " + one(mut &a, "select count(*) from pg_class where relname = 't' and relkind = 'r'") + " table; b sees " +
+                one(mut &b, "select count(*) from pg_class where relname = 't' and relkind = 'r'") + " table; own lists: " +
+                one(mut &a, "select relname from pg_class where relname like 'only_%' order by relname") + " | " +
+                one(mut &b, "select relname from pg_class where relname like 'only_%' order by relname"))
+        println("from a: t=" + one(mut &a, "select v from t") + " a-only=" + ok(one(mut &a, "select count(*) from only_a")) + " b-only=" +
+                one(mut &a, "select count(*) from only_b") + "; from b: t=" + one(mut &b, "select v from t") + " a-only=" +
+                one(mut &b, "select count(*) from only_a") + " b-only=" + ok(one(mut &b, "select count(*) from only_b")))
+
+        // one session going back and forth
+        var c = lexdb_exec.newSession(st.share())
+        let s1 = one(mut &c, "select v from t")
+        c.useCatalogTree(n)
+        let s2 = one(mut &c, "select v from t")
+        c.useCatalogTree(1)
+        println("c in 1: " + s1 + "; c in N: " + s2 + "; c in 1 again: " + one(mut &c, "select v from t"))
+
+        // roles and memberships are shared
+        let r1 = one(mut &a, "create role r1")
+        let r2 = one(mut &b, "create role grp")
+        let r3 = one(mut &a, "grant grp to r1")
+        let ra = one(mut &a, "select string_agg(rolname, ',' order by rolname) from pg_roles where rolname in ('r1', 'grp')")
+        let rb = one(mut &b, "select string_agg(rolname, ',' order by rolname) from pg_roles where rolname in ('r1', 'grp')")
+        let mq = "select count(*) from pg_auth_members m join pg_roles r on r.oid = m.roleid join pg_roles u on u.oid = m.member where r.rolname = 'grp' and u.rolname = 'r1'"
+        let ma = one(mut &a, mq.clone())
+        let mb = one(mut &b, mq.clone())
+        let r4 = one(mut &b, "drop role r1")
+        println("roles from a: " + ra + "; from b: " + rb + "; member: " + ma + " " + mb + "; dropped in b, from a: " +
+                one(mut &a, "select count(*) from pg_roles where rolname = 'r1'"))
+
+        // a temporary table of a session, before and after it switches
+        var d = lexdb_exec.newSession(st.share())
+        let t1 = one(mut &d, "create temp table tmpx (v int)")
+        let t2 = one(mut &d, "insert into tmpx values (7)")
+        let t3 = one(mut &d, "create table a1 (v int)")
+        let t4 = one(mut &d, "create table zz1 (v int)")
+        let in1 = one(mut &d, "select v from tmpx")
+        d.useCatalogTree(n)
+        let t5 = one(mut &d, "create table a1 (v int)")
+        let t6 = one(mut &d, "create table zz1 (v int)")
+        let inN = one(mut &d, "select v from tmpx")
+        let order = one(mut &d, "select string_agg(relname, ',') from pg_class where relname in ('a1', 'tmpx', 'zz1') and relkind = 'r'")
+        println("temp: tree 1: " + in1 + "; tree N: " + inN + "; pg_class order: " + order)
+
+        // sequences: the same name in both, own definitions and values
+        let q1 = one(mut &a, "create sequence sq")
+        let q2 = one(mut &b, "create sequence sq start 1 increment 1")
+        let va = one(mut &a, "select nextval('sq')") + " " + one(mut &a, "select nextval('sq')")
+        let vb = one(mut &b, "select nextval('sq')") + " " + one(mut &b, "select nextval('sq')")
+        let va3 = one(mut &a, "select nextval('sq')")
+        let vb3 = one(mut &b, "select nextval('sq')")
+        var e = lexdb_exec.newSession(st.share())
+        let q3 = one(mut &e, "select nextval('sq')")
+        e.useCatalogTree(n)
+        let q4 = one(mut &e, "select nextval('sq')")
+        e.useCatalogTree(1)
+        let q5 = one(mut &e, "select nextval('sq')")
+        println("sequences: a " + va + "; b " + vb + "; a " + va3 + "; b " + vb3 + "; c " + q3 + " " + q4 + " " + q5)
+
+        // a kept plan is made again after a switch (and not otherwise)
+        var f = lexdb_exec.newSession(st.share())
+        let qs = stmt(&"select v from t")
+        var pc = lexdb_exec.newPlanCache()
+        let p1 = cached(mut &f, &qs, mut &pc)
+        let p2 = cached(mut &f, &qs, mut &pc)
+        let plans1 = pc.plans
+        f.useCatalogTree(n)
+        let p3 = cached(mut &f, &qs, mut &pc)
+        let plans2 = pc.plans
+        f.useCatalogTree(1)
+        let p4 = cached(mut &f, &qs, mut &pc)
+        let plans3 = pc.plans
+        let p5 = cached(mut &f, &qs, mut &pc)
+        println("plan: tree 1 " + p1 + " " + p2 + " (plans " + plans1.toStr() + "); tree N " + p3 + " (plans " + plans2.toStr() + "); tree 1 again " + p4 + " (plans " + plans3.toStr() + "); " + p5 + " (plans " + pc.plans.toStr() + ")")
+
+        // DDL in tree N moves the change count; data does not
+        let ch0 = st.changes()
+        let g1 = one(mut &b, "create table moved (x int)")
+        let ch1 = st.changes()
+        let g2 = one(mut &b, "insert into moved values (1), (2)")
+        let ch2 = st.changes()
+        let g3 = one(mut &a, "create table moved1 (x int)")
+        let ch3 = st.changes()
+        println("changes: ddl " + (ch1 > ch0).toStr() + "; insert " + (ch2 > ch1).toStr() + "; ddl in 1 " + (ch3 > ch2).toStr())
+
+        // advisory locks are per tree
+        let k1 = one(mut &a, "select pg_try_advisory_lock(5)")
+        let k2 = one(mut &b, "select pg_try_advisory_lock(5)")
+        var a2s = lexdb_exec.newSession(st.share())
+        var b2s = lexdb_exec.newSession(st.share())
+        b2s.useCatalogTree(n)
+        let k3 = one(mut &a2s, "select pg_try_advisory_lock(5)")
+        let k4 = one(mut &b2s, "select pg_try_advisory_lock(5)")
+        println("advisory: a " + k1 + ", b " + k2 + ", a2 " + k3 + ", b2 " + k4)
+
+        // a transaction block stays in its tree
+        let x1 = one(mut &b, "begin")
+        let x2 = one(mut &b, "insert into t values ('b2')")
+        let x3 = one(mut &b, "insert into t values ('b3')")
+        let x4 = one(mut &b, "commit")
+        println("block: " + (if x4 == "COMMIT" { "committed 1" } else { x4 }) + ", n=" + one(mut &b, "select count(*) from t") + " in N, " + one(mut &a, "select count(*) from t") + " in 1")
+
+        // views and indexes are per tree too: the same names in both
+        let w1 = one(mut &a, "create view tv as select v from t")
+        let w2 = one(mut &b, "create view tv as select count(*) as v from t")
+        let w3 = one(mut &a, "create index ti on t (v)")
+        let w4 = one(mut &b, "create index ti on t (v)")
+        let w5 = one(mut &b, "drop index ti")
+        let w6 = one(mut &a, "drop index ti")
+        let wa = one(mut &a, "select v from tv")
+        let wb = one(mut &b, "select v from tv")
+        println("views and indexes per tree: " + wa + " " + wb + " " + ok(w3) + " " + ok(w4) + " " + w5 + " " + w6)
+
+        a.close()
+        b.close()
+        c.close()
+        d.close()
+        e.close()
+        f.close()
+        a2s.close()
+        b2s.close()
+        return 0
+    }).unwrap()
+}
