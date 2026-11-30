@@ -10420,7 +10420,12 @@ bitmap, data, base, width, greatest, scale, entries). In a checkpoint's
 **The store and the executor.** The store learns each table tree's
 layouts from the executor (`Store.setColSpec`, called by `findTable` with
 `Table.layouts`); trees without (indexes, the catalog, companion trees)
-keep row leaves. What a column leaf holds does not depend on the spec being
+keep row leaves. A table's tree that the transaction itself created (CREATE
+TABLE AS, CREATE and INSERT in a block) is given its layouts at once, its
+layouts uncommitted: a rollback drops the tree. Until 2026-11-30 it was not
+(only committed layouts were given), so such a table's rows were checkpointed
+as row leaves and stayed rows, a leaf being encoded again only when it
+changes; `VACUUM` converts a table made so before (test `exec_ctas_cols`). What a column leaf holds does not depend on the spec being
 right: given wrong kinds the encoder either refuses the rows or keeps them
 byte for byte. `LEXDB_COLUMNS=0` (or `Store.setColumns(false)`) writes row
 leaves only; column leaves already on disk are still read.
