@@ -3572,6 +3572,7 @@ fn (st: &Store) getIn(t: mut &Txn, tree: int, key: &str, mode: int): Result[Opti
             }
             None {}
         }
+        if st.locks.dirtyCutKey(t.lockId, tree, key) { return Ok(None) }
     }
     return st.getBaseIn(t, tree, key, mode)
 }
@@ -3951,10 +3952,23 @@ const COUNT_OWN_MAX = 10000
 //          the only row of its key).
 // Ok(-1): not exact (countRange gave up, or more than COUNT_OWN_MAX own
 // writes in the range): the caller counts rows.
+fn addCutInterval(lo: &str, hi: &str, cLo: &str, cHi: &str, ls: mut &[]str, hs: mut &[]str) {
+    if len(hi) > 0 && cLo >= hi { return }
+    if len(cHi) > 0 && cHi <= lo { return }
+    let a = if cLo > lo { cLo.toStr() } else { lo.toStr() }
+    let b = if len(hi) == 0 { cHi.toStr() } else if len(cHi) == 0 || cHi > hi { hi.toStr() } else { cHi.toStr() }
+    // insert in order of a, then merge with the neighbours it meets
+    var at = len(ls)
+    while at > 0 && ls[at - 1] > a { at -= 1 }
+    collections.insert(ls, at, a)
+    collections.insert(hs, at, b)
+}
+
 pub fn (st: &Store) countView(t: mut &Txn, tree: int, lo: &str, hi: &str): Result[int, lexdb_base.DbErr] {
     if len(hi) > 0 && lo >= hi { return Ok(0) }
     let own = st.ownAndDirtyRange(t, tree, lo, hi)
-    if len(own) == 0 && !t.cutsMeet(tree, lo, hi) { return st.countRange(t, tree, lo, hi) }
+    let dcuts: []lexdb_locks.DirtyCut = if t.dirty && st.locks.hasDirty() { st.locks.dirtyCuts(t.lockId, tree, lo, hi) } else { [] }
+    if len(own) == 0 && !t.cutsMeet(tree, lo, hi) && len(dcuts) == 0 { return st.countRange(t, tree, lo, hi) }
     if len(own) > COUNT_OWN_MAX { return Ok(-1) }
     var n = try st.countRange(t, tree, lo, hi)
     if n < 0 { return Ok(-1) }
@@ -3963,16 +3977,9 @@ pub fn (st: &Store) countView(t: mut &Txn, tree: int, lo: &str, hi: &str): Resul
     var hs: []str = []
     for c in t.cuts {
         if c.tree != tree { continue }
-        if len(hi) > 0 && c.lo >= hi { continue }
-        if len(c.hi) > 0 && c.hi <= lo { continue }
-        let a = if c.lo > lo { c.lo.clone() } else { lo.toStr() }
-        let b = if len(hi) == 0 { c.hi.clone() } else if len(c.hi) == 0 || c.hi > hi { hi.toStr() } else { c.hi.clone() }
-        // insert in order of a, then merge with the neighbours it meets
-        var at = len(ls)
-        while at > 0 && ls[at - 1] > a { at -= 1 }
-        collections.insert(mut &ls, at, a)
-        collections.insert(mut &hs, at, b)
+        addCutInterval(lo, hi, &c.lo, &c.hi, mut &ls, mut &hs)
     }
+    for c in dcuts { addCutInterval(lo, hi, &c.lo, &c.hi, mut &ls, mut &hs) }
     var ml: []str = []
     var mh: []str = []
     for i in 0..len(ls) {
@@ -4227,7 +4234,9 @@ pub fn (st: &Store) getManyIn(t: mut &Txn, tree: int, keys: &[]&str, part: bool,
                     if dw.del { dirtyHit[k] = 2 }
                     else { dirtyHit[k] = 1; dirtyVal[k] = dw.val }
                 }
-                None {}
+                None {
+                    if st.locks.dirtyCutKey(t.lockId, tree, keys[k]) { dirtyHit[k] = 2 }
+                }
             }
         }
     }
@@ -4764,7 +4773,7 @@ fn (st: &Store) ownAndDirtyRange(t: mut &Txn, tree: int, from: &str, to: &str): 
 
 // Publishes t's uncommitted row/index writes so WITH (NOLOCK) / READ UNCOMMITTED readers can see them.
 pub fn (st: &Store) syncDirty(t: mut &Txn) {
-    if len(t.writes) == 0 {
+    if len(t.writes) == 0 && len(t.cuts) == 0 {
         if t.lockId != 0 { st.locks.clearDirty(t.lockId) }
         return
     }
@@ -4787,7 +4796,13 @@ pub fn (st: &Store) syncDirty(t: mut &Txn) {
             }
         }
     }
-    st.locks.publishDirty(t.lockId, ws)
+    var cs: []lexdb_locks.DirtyCut = []
+    for i in 0..len(t.cuts) {
+        let c = &t.cuts[i]
+        if c.tree <= 1 { continue }
+        append(mut &cs, lexdb_locks.DirtyCut{tree: c.tree, lo: c.lo.clone(), hi: c.hi.clone()})
+    }
+    st.locks.publishDirty(t.lockId, ws, cs)
 }
 
 // scan; raw: the stored forms, no reads noted (a companion tree's chunks).
@@ -4804,6 +4819,8 @@ fn (st: &Store) scanIn(t: mut &Txn, tree: int, from: &str, to: &str, f: &fn(&Ent
     }
     let raw = mode == M_RAW
     let own: []TxWrite = if raw { [] } else { st.ownAndDirtyRange(t, tree, &from, &to) }
+    let dcuts: []lexdb_locks.DirtyCut = if !raw && t.dirty && st.locks.hasDirty() { st.locks.dirtyCuts(t.lockId, tree, &from, &to) } else { [] }
+    let dirtyCut = len(dcuts) > 0
     let cut = !raw && t.hasCuts(tree)           // stored keys in a range delete of its own are skipped
     let snap = view == View.Snap
     var oi = 0
@@ -4902,7 +4919,7 @@ fn (st: &Store) scanIn(t: mut &Txn, tree: int, from: &str, to: &str, f: &fn(&Ent
                     }
                 }
             } else {
-                if cut && t.cutKey(tree, &chunk[ci].key) {
+                if (cut && t.cutKey(tree, &chunk[ci].key)) || (dirtyCut && lexdb_locks.cutsMatchKey(&dcuts, &chunk[ci].key)) {
                     ci += 1
                     continue
                 }
@@ -6120,6 +6137,8 @@ fn (st: &Store) scanBackIn(t: mut &Txn, tree: int, from: &str, to: &str, f: &fn(
         else {}
     }
     let own = st.ownAndDirtyRange(t, tree, &from, &to)
+    let dcuts: []lexdb_locks.DirtyCut = if t.dirty && st.locks.hasDirty() { st.locks.dirtyCuts(t.lockId, tree, &from, &to) } else { [] }
+    let dirtyCut = len(dcuts) > 0
     let cut = t.hasCuts(tree)
     let snap = view == View.Snap
     var oi = len(own) - 1
@@ -6207,7 +6226,7 @@ fn (st: &Store) scanBackIn(t: mut &Txn, tree: int, from: &str, to: &str, f: &fn(
                     }
                 }
             } else {
-                if cut && t.cutKey(tree, &chunk[ci].key) {
+                if (cut && t.cutKey(tree, &chunk[ci].key)) || (dirtyCut && lexdb_locks.cutsMatchKey(&dcuts, &chunk[ci].key)) {
                     ci += 1
                     continue
                 }
@@ -6803,6 +6822,7 @@ pub fn (st: &Store) commit(t0: Txn): Result[Unit, lexdb_base.DbErr] {
             })
         }
         st.endSnap(id)
+        st.locks.clearDirty(lid)
         st.locks.release(lid, &held)
         if hadLocks { st.noteLockRelease() }
         if !ok { return Err(lexdb_base.conflict()) }
@@ -6812,6 +6832,7 @@ pub fn (st: &Store) commit(t0: Txn): Result[Unit, lexdb_base.DbErr] {
     if len(t.writes) >= ZDICT_LOAD_ROWS { st.dictForLoad(&t) }
     let r = st.commitLive(mut &t, true)
     st.endSnap(id)
+    st.locks.clearDirty(lid)
     st.locks.release(lid, &held)            // after the commit: those woken read what it wrote
     if hadLocks { st.noteLockRelease() }
     return r

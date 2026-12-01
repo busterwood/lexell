@@ -28,6 +28,7 @@
 // expect: lock timeout ok
 // expect: tds attention ok
 // expect: nolock dirty ok
+// expect: nolock whereless delete and drop ok
 import "strings"
 import "task"
 import "time"
@@ -639,7 +640,8 @@ fn runWithTimeout(a: AttnArg): ConcurrentRes {
 fn testTdsAttention(dsn: &str) {
     var cA = sqlserver.connect(dsn).unwrap()
     cA.exec("CREATE TABLE dbo.attn_t (code nvarchar(64) PRIMARY KEY, v int NOT NULL);").unwrap()
-    cA.exec("BEGIN TRAN; INSERT INTO dbo.attn_t VALUES (N'K', 1);").unwrap()
+    cA.exec("INSERT INTO dbo.attn_t VALUES (N'C', 1);").unwrap()
+    cA.exec("BEGIN TRAN; INSERT INTO dbo.attn_t VALUES (N'K', 1); UPDATE dbo.attn_t SET v = 2 WHERE code = N'C';").unwrap()
 
     // 12a. Repro 2 from report: client timeout sends PT_ATTENTION while INSERT is blocked on Conn A's lock
     let r1 = runWithTimeout(AttnArg{
@@ -650,7 +652,24 @@ fn testTdsAttention(dsn: &str) {
     assertTrue("attn lock wait cancelled & usable: " + r1.out, !r1.ok && strings.contains(&r1.out, "|usable"))
     assertTrue("attn lock wait elapsed < 1500ms, got " + r1.elapsedMs.toStr(), r1.elapsedMs < 1500)
 
-    // 12b. PT_ATTENTION also interrupts WAITFOR DELAY cleanly and leaves connection usable
+    // 12b. PT_ATTENTION also interrupts UPDATE and SELECT ... WITH (UPDLOCK) lock waits
+    let r2u = runWithTimeout(AttnArg{
+        dsn: dsn.clone(),
+        sql: "UPDATE dbo.attn_t SET v = 3 WHERE code = N'C';",
+        timeoutMs: 250
+    })
+    assertTrue("attn update lock wait cancelled & usable: " + r2u.out, !r2u.ok && strings.contains(&r2u.out, "|usable"))
+    assertTrue("attn update lock wait elapsed < 1500ms, got " + r2u.elapsedMs.toStr(), r2u.elapsedMs < 1500)
+
+    let r2s = runWithTimeout(AttnArg{
+        dsn: dsn.clone(),
+        sql: "SELECT v FROM dbo.attn_t WITH (UPDLOCK) WHERE code = N'C';",
+        timeoutMs: 250
+    })
+    assertTrue("attn updlock select cancelled & usable: " + r2s.out, !r2s.ok && strings.contains(&r2s.out, "|usable"))
+    assertTrue("attn updlock select elapsed < 1500ms, got " + r2s.elapsedMs.toStr(), r2s.elapsedMs < 1500)
+
+    // 12c. PT_ATTENTION also interrupts WAITFOR DELAY cleanly and leaves connection usable
     let r2 = runWithTimeout(AttnArg{
         dsn: dsn.clone(),
         sql: "WAITFOR DELAY '00:00:10';",
@@ -705,6 +724,63 @@ fn testNolockDirty(dsn: &str) {
     println("nolock dirty ok")
 }
 
+fn testNolockWhereLessDeleteAndDrop(dsn: &str) {
+    var cA = sqlserver.connect(dsn).unwrap()
+    var cB = sqlserver.connect(dsn).unwrap()
+    cA.exec("CREATE TABLE dbo.nl_del (code nvarchar(64) PRIMARY KEY, owner nvarchar(32) NOT NULL);").unwrap()
+    cA.exec("CREATE INDEX ix_nld_owner ON dbo.nl_del (owner);").unwrap()
+
+    // Bug 1a: Same-session INSERT -> COMMIT -> WHERE-less DELETE -> COMMIT must not poison NOLOCK overlay
+    cA.exec("BEGIN TRAN; INSERT INTO dbo.nl_del VALUES (N'R1', N'o1'); COMMIT TRAN;").unwrap()
+    assertEq("nld committed R1 visible", &q1(mut &cB, "SELECT code FROM dbo.nl_del WITH (NOLOCK)"), "R1")
+    cA.exec("BEGIN TRAN; DELETE FROM dbo.nl_del; COMMIT TRAN;").unwrap()
+    assertEq("nld scan empty after commit", &q1(mut &cB, "SELECT code, owner FROM dbo.nl_del WITH (NOLOCK) ORDER BY code"), "")
+    assertEq("nld count 0 after commit", &q1(mut &cB, "SELECT COUNT(*) FROM dbo.nl_del WITH (NOLOCK)"), "0")
+    assertEq("nld pk empty after commit", &q1(mut &cB, "SELECT owner FROM dbo.nl_del WITH (NOLOCK) WHERE code = N'R1'"), "")
+    assertEq("nld idx empty after commit", &q1(mut &cB, "SELECT code FROM dbo.nl_del WITH (NOLOCK) WHERE owner = N'o1'"), "")
+
+    // Bug 1b: Uncommitted WHERE-less DELETE hides committed rows from NOLOCK, while keeping later uncommitted INSERTs visible
+    cA.exec("BEGIN TRAN; INSERT INTO dbo.nl_del VALUES (N'R2', N'o2'); COMMIT TRAN;").unwrap()
+    cA.exec("BEGIN TRAN; DELETE FROM dbo.nl_del; INSERT INTO dbo.nl_del VALUES (N'R3', N'o3');").unwrap()
+    assertEq("nld uncommitted cut hides R2 in scan", &q1(mut &cB, "SELECT code, owner FROM dbo.nl_del WITH (NOLOCK) ORDER BY code"), "R3|o3")
+    assertEq("nld uncommitted cut count", &q1(mut &cB, "SELECT COUNT(*) FROM dbo.nl_del WITH (NOLOCK)"), "1")
+    assertEq("nld uncommitted cut hides R2 pk", &q1(mut &cB, "SELECT owner FROM dbo.nl_del WITH (NOLOCK) WHERE code = N'R2'"), "")
+    assertEq("nld uncommitted cut hides R2 idx", &q1(mut &cB, "SELECT code FROM dbo.nl_del WITH (NOLOCK) WHERE owner = N'o2'"), "")
+    assertEq("nld uncommitted post-cut R3 pk", &q1(mut &cB, "SELECT owner FROM dbo.nl_del WITH (NOLOCK) WHERE code = N'R3'"), "o3")
+    assertEq("nld uncommitted post-cut R3 idx", &q1(mut &cB, "SELECT code FROM dbo.nl_del WITH (NOLOCK) WHERE owner = N'o3'"), "R3")
+
+    // Rollback restores R2 and hides R3
+    cA.exec("ROLLBACK TRAN;").unwrap()
+    assertEq("nld rollback restores R2", &q1(mut &cB, "SELECT code, owner FROM dbo.nl_del WITH (NOLOCK) ORDER BY code"), "R2|o2")
+    assertEq("nld rollback count", &q1(mut &cB, "SELECT COUNT(*) FROM dbo.nl_del WITH (NOLOCK)"), "1")
+
+    // SAVE TRAN partial rollback also updates NOLOCK overlay
+    cA.exec("BEGIN TRAN; INSERT INTO dbo.nl_del VALUES (N'R4', N'o4'); SAVE TRAN sp1; INSERT INTO dbo.nl_del VALUES (N'R5', N'o5'); ROLLBACK TRAN sp1;").unwrap()
+    assertEq("nld savepoint rollback hides R5", &q1(mut &cB, "SELECT code FROM dbo.nl_del WITH (NOLOCK) ORDER BY code"), "R2\nR4")
+    cA.exec("ROLLBACK TRAN;").unwrap()
+
+    // Bug 2: Abrupt connection close mid-transaction (after a prior commit) must clear uncommitted NOLOCK overlay
+    var cDrop = sqlserver.connect(dsn).unwrap()
+    cDrop.exec("BEGIN TRAN; INSERT INTO dbo.nl_del VALUES (N'LIVE1', N'alive'); COMMIT TRAN;").unwrap()
+    cDrop.exec("BEGIN TRAN; INSERT INTO dbo.nl_del VALUES (N'GHOST1', N'dead');").unwrap()
+    assertEq("nld ghost visible while alive", &q1(mut &cB, "SELECT owner FROM dbo.nl_del WITH (NOLOCK) WHERE code = N'GHOST1'"), "dead")
+    cDrop.close()
+    var cleared = false
+    for _ in 0..40 {
+        if q1(mut &cB, "SELECT COUNT(*) FROM dbo.nl_del WITH (NOLOCK) WHERE code = N'GHOST1'") == "0" {
+            cleared = true
+            break
+        }
+        task.sleep(25)
+    }
+    assertTrue("nld ghost cleared after client disconnect", cleared)
+    assertEq("nld live committed rows remain", &q1(mut &cB, "SELECT code FROM dbo.nl_del WITH (NOLOCK) ORDER BY code"), "LIVE1\nR2")
+
+    cA.close()
+    cB.close()
+    println("nolock whereless delete and drop ok")
+}
+
 fn body(st: lexdb_store.Store): int {
     lexdb_exec.bootstrap(&st).unwrap()
     task.scope(fn(sc: mut &task.Scope) {
@@ -727,6 +803,7 @@ fn body(st: lexdb_store.Store): int {
         testLockTimeout(&dsn)
         testTdsAttention(&dsn)
         testNolockDirty(&dsn)
+        testNolockWhereLessDeleteAndDrop(&dsn)
 
         { let stop = f }
     })
