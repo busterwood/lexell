@@ -1326,6 +1326,17 @@ fn ciKeyed(t: &Table): bool {
 
 // A query's run: the counts, and per RIGHT or FULL JOIN table which of its
 // rows have joined.
+// A LATERAL subquery's batch runs (latPrefetch): off after a batch it could not run so; its rows over no rows (for a key
+// with none), made once; the current batch's rows by key (each batch's replace the last's, their bytes given back).
+type LatRun = record {
+    off: bool
+    empty: [][]Val
+    hasEmpty: bool
+    batch: SecureMap[str, int]
+    res: []SubRes
+    bytes: int
+}
+
 type Run = record {
     noLimit: bool               // the SELECT's LIMIT and OFFSET not applied (a locking one applies them as it locks, 9.86)
     cnt: []lexdb_pipe.Counts
@@ -1389,7 +1400,13 @@ pub const MAX_MATCH_STEPS = 10000000
 
 // What a subquery did: runs, results taken from the cache, and its own
 // counts and subqueries' over all its runs.
-type SubStat = record { runs: int; hits: int; cnt: []lexdb_pipe.Counts; inner: []SubStat }
+type SubStat = record {
+    runs: int
+    hits: int
+    cnt: []lexdb_pipe.Counts
+    inner: []SubStat
+    lat: []LatRun       // a LATERAL subquery's batch runs (latPrefetch): one once it has run one, else none
+}
 
 fn newRun(q: &Query): Run {
     var seen: [][]bool = []
@@ -1400,7 +1417,7 @@ fn newRun(q: &Query): Run {
     for i in 0..len(q.subs) {
         append(mut &memo, newSecureMap())
         append(mut &memoRes, [])
-        append(mut &stats, SubStat{runs: 0, hits: 0, cnt: [], inner: []})
+        append(mut &stats, SubStat{runs: 0, hits: 0, cnt: [], inner: [], lat: []})
     }
     return Run{noLimit: false, cnt: array(len(q.levels), lexdb_pipe.noCounts()),
                seen: seen, memo: memo, memoRes: memoRes, stats: stats, cache: newCache(), maxRounds: MAX_RECURSION, maxSteps: MAX_MATCH_STEPS,
@@ -1609,6 +1626,8 @@ fn bindFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, from: &[]lexdb_sq
             // with an aggregate, a join and a grouping where it may be (optimizer 51, 5e): its keys hidden columns after its own
             let nHid = if lateral { lexdb_plan.lateralGroup(mut &sp, sc.names.base, f.join, lexdb_plan.onTrue(&f.on)) } else { 0 }
             if nHid > 0 { lateral = false }
+            // run per row: a batch of outer rows' integer keys run once, grouped (latPrefetch), where its shape allows
+            if lateral { latBatchOf(&subs[f.sub], mut &sp) }
             let fcols = fromCols(&sp.sel)
             if len(f.cols) > len(fcols) - nHid {
                 return Err(e("42P10", &("table \"" + f.alias + "\" has " + (len(fcols) - nHid).toStr() + " columns available but " +
@@ -2997,7 +3016,7 @@ fn planSubIn(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.St
     let oid = if len(sel.forJson) > 0 { lexdb_sql.OID_JSON } else if s.use == lexdb_sql.SUB_EXISTS || len(sel.outs) == 0 { lexdb_sql.OID_BOOL } else { sel.outs[0].oid }
     let name = if s.use == lexdb_sql.SUB_EXISTS { "exists" } else if s.use == lexdb_sql.SUB_SCALAR { sel.outs[0].name.clone() } else { "?column?" }
     // (in FROM: its columns are its outs)
-    var sp = SubPlan{use: s.use, sel: sel, oid: oid, name: name, hashed: false, keyOuter: [], keyText: [], cte: s.cte, kind: lexdb_sql.COLL_EXACT, semi: false, res: [], resText: [], readAs: 0, view: None, lat: [], need: if s.use == lexdb_sql.SUB_FROM && s.cteOnce && sel.rec >= 0 { -2 } else { -1 }, viewKey: "", rollup: [], sipCol: -1}
+    var sp = SubPlan{use: s.use, sel: sel, oid: oid, name: name, hashed: false, keyOuter: [], keyText: [], cte: s.cte, kind: lexdb_sql.COLL_EXACT, semi: false, res: [], resText: [], readAs: 0, view: None, lat: [], need: if s.use == lexdb_sql.SUB_FROM && s.cteOnce && sel.rec >= 0 { -2 } else { -1 }, viewKey: "", rollup: [], sipCol: -1, latStmt: [], latConj: -1, latInner: []}
     // res: a semi-join's alternative (buildQuery), which may keep correlated
     // filters that are not keys as residuals (SubPlan.res) for its level to
     // check. Any other hashed subquery must not: nothing else reads them.
@@ -3164,7 +3183,7 @@ fn runSemiSip(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sp: &SubPlan, p
     parent.cache = replace(mut &rs.cache, newCache())
     parent.bud.ticks = rs.bud.ticks
     parent.bud.turnEnd = rs.bud.turnEnd
-    while len(parent.stats) <= i { append(mut &parent.stats, SubStat{runs: 0, hits: 0, cnt: [], inner: []}) }
+    while len(parent.stats) <= i { append(mut &parent.stats, SubStat{runs: 0, hits: 0, cnt: [], inner: [], lat: []}) }
     parent.stats[i].runs += 1
     addCounts(mut &parent.stats[i].cnt, &rs.cnt)
     mergeStats(mut &parent.stats[i].inner, &rs.stats)
@@ -3267,7 +3286,7 @@ fn addCounts(a: mut &[]lexdb_pipe.Counts, b: &[]lexdb_pipe.Counts) {
 
 fn mergeStats(a: mut &[]SubStat, b: &[]SubStat) {
     for i in 0..len(b) {
-        if i >= len(a) { append(a, SubStat{runs: 0, hits: 0, cnt: [], inner: []}) }
+        if i >= len(a) { append(a, SubStat{runs: 0, hits: 0, cnt: [], inner: [], lat: []}) }
         a[i].runs += b[i].runs
         a[i].hits += b[i].hits
         addCounts(mut &a[i].cnt, &b[i].cnt)
@@ -3723,7 +3742,7 @@ fn evalRollups(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, acc
         sr.v.rows = 1
         sr.v.val = v
         subs[i] = sr
-        while len(rs.stats) <= i { append(mut &rs.stats, SubStat{runs: 0, hits: 0, cnt: [], inner: []}) }
+        while len(rs.stats) <= i { append(mut &rs.stats, SubStat{runs: 0, hits: 0, cnt: [], inner: [], lat: []}) }
         rs.stats[i].hits += 1
     }
     return Ok(Unit{})
@@ -3830,7 +3849,7 @@ fn runChild(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, params
     parent.cache = replace(mut &rs.cache, newCache())
     parent.bud.ticks = rs.bud.ticks
     parent.bud.turnEnd = rs.bud.turnEnd
-    while len(parent.stats) <= i { append(mut &parent.stats, SubStat{runs: 0, hits: 0, cnt: [], inner: []}) }
+    while len(parent.stats) <= i { append(mut &parent.stats, SubStat{runs: 0, hits: 0, cnt: [], inner: [], lat: []}) }
     parent.stats[i].runs += 1
     addCounts(mut &parent.stats[i].cnt, &rs.cnt)
     mergeStats(mut &parent.stats[i].inner, &rs.stats)
@@ -26637,7 +26656,7 @@ fn lat0Memo(st: &lexdb_store.Store, txn: &lexdb_store.Txn, q: &Query, params: &[
     var r = emptyRes()
     r.data = replace(mut &subs[i].data, [])
     append(mut &rs.memoRes[i], r)
-    while len(rs.stats) <= i { append(mut &rs.stats, SubStat{runs: 0, hits: 0, cnt: [], inner: []}) }
+    while len(rs.stats) <= i { append(mut &rs.stats, SubStat{runs: 0, hits: 0, cnt: [], inner: [], lat: []}) }
     rs.stats[i].hits -= 1
     return Ok(Unit{})
 }
@@ -26663,6 +26682,254 @@ fn setHeldRes(txn: mut &lexdb_store.Txn, sel: &Sel, rows: mut &[][]Val, limit: i
     }
 }
 
+// ---- LATERAL subqueries a batch of outer rows at a time (design/lexdb-json.md 8)
+
+// A LATERAL subquery run per row that can be run for a batch of outer rows at once (SubPlan.latStmt): an aggregate's one
+// row (no GROUP BY, HAVING, LIMIT, OFFSET, DISTINCT, ORDER BY, window; no column outside its aggregates, no subquery in
+// its outputs), one outer value, an outer table's column, in a WHERE conjunct inner = outer. Run with its conjunct inner
+// IN (the batch's keys) and grouped by inner, it gives each key's row; a key with none, its row over no rows. (An outer
+// value used anywhere else leaves the statement with a name it cannot resolve: its plan fails, and it runs per row.)
+fn latBatchOf(s: &lexdb_sql.Stmt, sp: mut &SubPlan) {
+    if len(sp.sel.q.refs) != 1 || !sp.sel.aggQ || len(sp.sel.groupBy) > 0 || sp.sel.setop != 0 { return }
+    let outer = match &sp.sel.q.refs[0] {
+        Expr.Col(n, _) { n.clone() }
+        else { return }
+    }
+    let d = lexdb_bind.dotAt(&outer)
+    if d < 0 { return }
+    let qual = outer[0..d].clone()
+    if s.setop != 0 || len(s.group) > 0 || s.having.isSome() || s.limit.isSome() || s.offset.isSome() || s.distinct ||
+       len(s.distinctOn) > 0 || len(s.order) > 0 || len(s.wins) > 0 || len(s.items) == 0 || len(s.gsets) > 0 { return }
+    for f in s.from { if f.alias == qual { return } }
+    for it in s.items {
+        if it.star { return }
+        match &it.expr {
+            Some(x) { if colOutsideAgg(x) { return } }
+            None { return }
+        }
+    }
+    var cs: []Expr = []
+    match &s.where {
+        Some(x) { andConjs(x, mut &cs) }
+        None { return }
+    }
+    var at = -1
+    var inner: []Expr = []
+    for k in 0..len(cs) {
+        match &cs[k] {
+            Expr.Bin(op, a, b) {
+                if op != "=" { continue }
+                if colNamed(&a, &outer) && !namesHas(&b, &outer) {
+                    if at >= 0 { return }
+                    at = k
+                    inner = [lexdb_sql.cloneExpr(&b)]
+                } else if colNamed(&b, &outer) && !namesHas(&a, &outer) {
+                    if at >= 0 { return }
+                    at = k
+                    inner = [lexdb_sql.cloneExpr(&a)]
+                }
+            }
+            else {}
+        }
+    }
+    if at < 0 { return }
+    sp.latStmt = [s.clone()]
+    sp.latConj = at
+    sp.latInner = inner
+}
+
+// x's ANDed conjuncts, in order.
+fn andConjs(x: &Expr, out: mut &[]Expr) {
+    match x {
+        Expr.Bin(op, a, b) {
+            if op == "and" {
+                andConjs(&a, out)
+                andConjs(&b, out)
+                return
+            }
+        }
+        else {}
+    }
+    append(out, lexdb_sql.cloneExpr(x))
+}
+
+fn colNamed(x: &Expr, name: &str): bool {
+    match x {
+        Expr.Col(n, _) { return n == name }
+        else { return false }
+    }
+}
+
+fn namesHas(x: &Expr, name: &str): bool {
+    var ns: []str = []
+    lexdb_sql.colNames(x, mut &ns)
+    for n in ns { if n == name { return true } }
+    return false
+}
+
+// Whether x reads a column outside an aggregate's call, or holds a subquery.
+fn colOutsideAgg(x: &Expr): bool {
+    match x {
+        Expr.Col(_, _) { return true }
+        Expr.Unary(_, a) { return colOutsideAgg(&a) }
+        Expr.Bin(_, a, b) { return colOutsideAgg(&a) || colOutsideAgg(&b) }
+        Expr.IsNull(a, _) { return colOutsideAgg(&a) }
+        Expr.Cast(a, _) { return colOutsideAgg(&a) }
+        Expr.Call(n, args, _) {
+            if lexdb_sql.isSubCall(n) { return true }
+            if lexdb_sql.isAgg(n) { return false }
+            for a in args { if colOutsideAgg(&a) { return true } }
+            return false
+        }
+        else { return false }
+    }
+}
+
+// A batch of outer rows (env.row: each row, its level last, one after another) asked of a LATERAL level whose subquery has
+// a batch form (latBatchOf): the keys not in the memo yet run at once, with inner IN (them) and grouped by inner, each
+// key's row put in the memo; a key with no row, and NULL, the subquery's row over no rows (its run with NULL). Only
+// integer keys (an integer equal to another is the same key, and a key absent from the groups has no rows); anything
+// else, or a batch it cannot plan or run, turns it off: each row then runs as before (latAsk).
+fn latPrefetch(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &Query, env: &Env, rs: mut &Run): Result[bool, DbErr] {
+    let w = len(q.cols) + 1
+    let n = len(env.row) / w
+    let k = match env.row[len(q.cols)] {
+        Val.Int(x) { x }
+        else { -1 }
+    }
+    if k < 1 || k >= len(q.levels) || !q.levels[k].lateral { return Ok(true) }
+    let i = q.levels[k].src
+    let sp = &q.subs[i]
+    if len(sp.latStmt) == 0 { return Ok(true) }
+    while len(rs.stats) <= i { append(mut &rs.stats, SubStat{runs: 0, hits: 0, cnt: [], inner: [], lat: []}) }
+    if len(rs.stats[i].lat) == 0 { rs.stats[i].lat = [LatRun{off: false, empty: [], hasEmpty: false, batch: newSecureMap(), res: [], bytes: 0}] }
+    if rs.stats[i].lat[0].off { return Ok(true) }
+    // the last batch's rows given back
+    rs.bud.held -= rs.stats[i].lat[0].bytes
+    rs.stats[i].lat[0].bytes = 0
+    rs.stats[i].lat[0].batch = newSecureMap()
+    rs.stats[i].lat[0].res = []
+    var want: []Val = []
+    var wantKeys: []str = []
+    var asked: SecureMap[str, int] = newSecureMap()
+    var nullKey = false
+    for j in 0..n {
+        var rowj: []Val = withCapacity(w)
+        for c in 0..w { append(mut &rowj, env.row[j * w + c].clone()) }
+        let ej = Env{cols: env.cols, row: &rowj, aggs: env.aggs, params: env.params, subs: env.subs, cur: env.cur, seq: env.seq}
+        let ev = eval(&sp.sel.q.refs[0], &ej)
+        if ev.isErr() { return Ok(true) }
+        let v = ev.unwrap()
+        let key = valsKey(&[v.clone()])
+        if asked.has(&key) { continue }
+        match v {
+            Val.Int(_) {
+                asked.put(key.clone(), 1)
+                append(mut &want, v)
+                append(mut &wantKeys, key)
+            }
+            Val.Null {
+                asked.put(key.clone(), 1)
+                nullKey = true
+            }
+            else {
+                rs.stats[i].lat[0].off = true
+                return Ok(true)
+            }
+        }
+    }
+    if len(want) == 0 && !nullKey { return Ok(true) }
+    var ps: []Val = []
+    for j in 0..q.base { append(mut &ps, env.params[j].clone()) }
+    var got: SecureMap[str, int] = newSecureMap()
+    if len(want) > 0 {
+        // the batch's statement: inner IN (keys) for its key's conjunct, inner its first output and its grouping
+        var s2 = sp.latStmt[0].clone()
+        var cs: []Expr = []
+        match &s2.where {
+            Some(x) { andConjs(x, mut &cs) }
+            None {}
+        }
+        if sp.latConj >= len(cs) {
+            rs.stats[i].lat[0].off = true
+            return Ok(true)
+        }
+        var inArgs: []Expr = [lexdb_sql.cloneExpr(&sp.latInner[0])]
+        for v in want { append(mut &inArgs, Expr.Lit(v.clone())) }
+        cs[sp.latConj] = Expr.Call("in", inArgs, false)
+        var wx = replace(mut &cs[0], Expr.Lit(Val.Null))
+        for c in 1..len(cs) { wx = Expr.Bin("and", wx, replace(mut &cs[c], Expr.Lit(Val.Null))) }
+        s2.where = Some(wx)
+        collections.insert(mut &s2.items, 0, lexdb_sql.SelItem{star: false, qual: "", expr: Some(lexdb_sql.cloneExpr(&sp.latInner[0])), alias: "#latkey", spell: ""})
+        s2.group = [lexdb_sql.cloneExpr(&sp.latInner[0])]
+        let noTypes: []int = []
+        var sc2 = newScopeIn(st, txn, &ps, &noTypes)
+        let planned = planSelect(st, txn, &s2, &ps, mut &sc2)
+        if planned.isErr() {
+            rs.stats[i].lat[0].off = true
+            return Ok(true)
+        }
+        var sel2 = planned.unwrap()
+        bindSel(mut &sel2)
+        pipeSel(mut &sel2)
+        let ran = runChild(st, txn, &sel2, &ps, -1, rs, i)
+        if ran.isErr() {
+            rs.stats[i].lat[0].off = true
+            return Ok(true)
+        }
+        var res = ran.unwrap()
+        for r in res.rows {
+            match r[0] {
+                Val.Int(_) {}
+                else {
+                    rs.stats[i].lat[0].off = true
+                    return Ok(true)
+                }
+            }
+        }
+        for r0 in res.rows {
+            let key = valsKey(&[r0[0].clone()])
+            if got.has(&key) { continue }
+            got.put(key.clone(), 1)
+            var r: []Val = withCapacity(len(r0) - 1)
+            for c in 1..len(r0) { append(mut &r, r0[c].clone()) }
+            var sr = emptyRes()
+            sr.data = [r]
+            let nb = lexdb_pipe.rowsBytes(&sr.data) + len(key) + 48
+            try rs.bud.hold(nb)
+            rs.stats[i].lat[0].bytes += nb
+            rs.stats[i].lat[0].batch.put(key, len(rs.stats[i].lat[0].res))
+            append(mut &rs.stats[i].lat[0].res, sr)
+        }
+    }
+    // the keys with no row, and NULL: the subquery's row over no rows
+    var missing: []str = []
+    for key in wantKeys { if !got.has(&key) { append(mut &missing, key) } }
+    if nullKey { append(mut &missing, valsKey(&[Val.Null])) }
+    if len(missing) == 0 { return Ok(true) }
+    if !rs.stats[i].lat[0].hasEmpty {
+        var pn = collections.copyOf(&ps)
+        append(mut &pn, Val.Null)
+        match runChild(st, txn, &sp.sel, &pn, -1, rs, i) {
+            Ok(r) {
+                rs.stats[i].lat[0].empty = copyRows(&r.rows)
+                rs.stats[i].lat[0].hasEmpty = true
+            }
+            Err(_) { return Ok(true) }
+        }
+    }
+    for key in missing {
+        var sr = emptyRes()
+        sr.data = copyRows(&rs.stats[i].lat[0].empty)
+        let nb = lexdb_pipe.rowsBytes(&sr.data) + len(key) + 48
+        try rs.bud.hold(nb)
+        rs.stats[i].lat[0].bytes += nb
+        rs.stats[i].lat[0].batch.put(key, len(rs.stats[i].lat[0].res))
+        append(mut &rs.stats[i].lat[0].res, sr)
+    }
+    return Ok(true)
+}
+
 // ---- LATERAL after the first level (Q8 R4b; design/lexdb-layers.md 6.3.Q8 R4b as built)
 
 // A join plan's ask for env's row (runApplyJ's, pipeGroups'): a LATERAL
@@ -26679,6 +26946,8 @@ fn applyAsk(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &Query, ak: in
 // with them after the run's parameters (runChild), kept in the memo while
 // it holds under MEMO_MAX results (their bytes held).
 fn latAsk(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &Query, env: &Env, rows: mut &[][]Val, rs: mut &Run): Result[bool, DbErr] {
+    // a batch's rows one after another (lexdb_pipe.latRows): its keys run at once, into the memo
+    if len(env.row) > len(q.cols) + 1 { return latPrefetch(st, txn, q, env, rs) }
     let k = match env.row[len(q.cols)] {
         Val.Int(x) { x }
         else { -1 }
@@ -26688,6 +26957,16 @@ fn latAsk(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &Query, env: &En
     var refVals: []Val = []
     for x in q.subs[i].sel.q.refs { append(mut &refVals, try eval(&x, env)) }
     let key = valsKey(&refVals)
+    if i < len(rs.stats) && len(rs.stats[i].lat) > 0 {
+        match rs.stats[i].lat[0].batch.get(&key) {
+            Some(at) {
+                rs.stats[i].hits += 1
+                rows = copyRows(&rs.stats[i].lat[0].res[at].data)
+                return Ok(true)
+            }
+            None {}
+        }
+    }
     match rs.memo[i].get(&key) {
         Some(at) {
             rs.stats[i].hits += 1

@@ -478,10 +478,11 @@ pub type JObj = record {
 }
 
 pub type JVal = record {
-    pub col: int                // the batch's column; -1: gen's values
+    pub col: int                // the batch's column; -1: gen's values, or cst
     pub kind: int               // the column's batch kind (BK_INT, BK_BOOL, BK_TEXT, BK_DEC + s, BK_VAL)
     pub oid: int                // the value's type (a json or jsonb value is written as it is)
     pub gen: Option[BGen]
+    pub cst: Option[Val]        // a constant's value
 }
 
 // A compiled expression over a batch (9.108): per row, the columns it
@@ -1931,6 +1932,18 @@ fn utf8CharLen(s: &str): int {
 
 // g's values for the rows idx of b.
 pub fn bGenVals(g: &BGen, b: &Batch, idx: &[]int): Result[[]Val, DbErr] {
+    // a JSON object of columns and constants: a batch at a time (design/lexdb-json.md 8)
+    match g.cx {
+        lexdb_bind.BX.Call(fr, _) {
+            if len(fr.name) > 6 && fr.name[0] == '#' && fr.name[1] == 'j' {
+                match genJsonVals(g, b, idx) {
+                    Some(vs) { return Ok(vs) }
+                    None {}
+                }
+            }
+        }
+        else {}
+    }
     let m = len(idx)
     let ns = len(g.cols)
     // two shapes run without a row or a walk, as cEval would run them: a
@@ -3765,7 +3778,7 @@ fn jsonObjOf(x: &BX, cols: &[]lexdb_sql.ColDef, kinds: &[]int, ce: &Ctx, base: i
         BX.Call(fr, args) {
             let nm = &fr.name
             let jsonb = nm == "#jsonb_build_object"
-            let row = nm == "#json_row"
+            let row = nm == "#json_row" || nm == "#json_rec"
             if !jsonb && !row && nm != "#json_build_object" { return None }
             if len(args) < 1 || len(args) % 2 != 1 { return None }
             var oids: []str = []
@@ -3793,7 +3806,7 @@ fn jsonObjOf(x: &BX, cols: &[]lexdb_sql.ColDef, kinds: &[]int, ce: &Ctx, base: i
                 }
                 let oi = (k - 1) / 2
                 let oid = if oi < len(oids) { strings.parseInt(&oids[oi]).unwrapOr(0) } else { lexdb_sql.OID_TEXT }
-                var jv = JVal{col: -1, kind: lexdb_rows.BK_VAL, oid: oid, gen: None}
+                var jv = JVal{col: -1, kind: lexdb_rows.BK_VAL, oid: oid, gen: None, cst: None}
                 match &args[k + 1] {
                     BX.Col(i) {
                         let c = i - base
@@ -3811,39 +3824,145 @@ fn jsonObjOf(x: &BX, cols: &[]lexdb_sql.ColDef, kinds: &[]int, ce: &Ctx, base: i
                 append(mut &xs, jv)
                 k += 2
             }
-            // jsonb: its keys in jsonb's order (shorter first, then by bytes), the last of a key's kept
-            var order: []int = []
-            for i in 0..len(keys) { append(mut &order, i) }
-            if jsonb {
-                collections.sortBy(mut &order, fn(a: &int, b: &int): int {
-                    let ka = &keys[a]
-                    let kb = &keys[b]
-                    if len(ka) != len(kb) { return len(ka) - len(kb) }
-                    let c = ka.cmp(kb)
-                    if c != 0 { return c }
-                    return a - b
-                })
-                var kept: []int = []
-                for i in 0..len(order) {
-                    if i + 1 < len(order) && keys[order[i + 1]] == keys[order[i]] { continue }
-                    append(mut &kept, order[i])
-                }
-                order = kept
-            }
-            let sep = if row { "," } else { ", " }
-            let colon = if row { ":" } else if jsonb { ": " } else { " : " }
-            var pre: []str = []
-            var vals: []JVal = []
-            for n in 0..len(order) {
-                var t = if n == 0 { "{" } else { sep.clone() }
-                lexdb_json.quoteInto(mut &t, &keys[order[n]])
-                t += colon
-                append(mut &pre, t)
-                append(mut &vals, replace(mut &xs[order[n]], JVal{col: -1, kind: 0, oid: 0, gen: None}))
-            }
-            return Some(JObj{pre: pre, post: if len(order) == 0 { "{}" } else { "}" }, vals: vals, jsonb: jsonb})
+            return Some(jsonObjBuild(&keys, xs, jsonb, row))
         }
         else { return None }
+    }
+}
+
+// x as a JSON object (jsonObjOf's calls) whose values are a BGen's places (its row's columns: gcols, gkinds) or
+// constants: what writes it for a BGen's rows (genJsonVals). None another.
+fn jsonObjOfGen(x: &BX, gcols: &[]int, gkinds: &[]int): Option[JObj] {
+    match x {
+        BX.Call(fr, args) {
+            let nm = &fr.name
+            let jsonb = nm == "#jsonb_build_object"
+            let row = nm == "#json_row" || nm == "#json_rec"
+            if !jsonb && !row && nm != "#json_build_object" { return None }
+            if len(args) < 1 || len(args) % 2 != 1 { return None }
+            var oids: []str = []
+            match &args[0] {
+                BX.Const(v) {
+                    match v {
+                        Val.Text(t) { if len(t) > 0 { for part in strings.split(t, ",") { append(mut &oids, part.toStr()) } } }
+                        else { return None }
+                    }
+                }
+                else { return None }
+            }
+            var keys: []str = []
+            var xs: []JVal = []
+            var k = 1
+            while k + 1 < len(args) {
+                match &args[k] {
+                    BX.Const(v) {
+                        match v {
+                            Val.Text(t) { append(mut &keys, t.clone()) }
+                            else { return None }
+                        }
+                    }
+                    else { return None }
+                }
+                let oi = (k - 1) / 2
+                let oid = if oi < len(oids) { strings.parseInt(&oids[oi]).unwrapOr(0) } else { lexdb_sql.OID_TEXT }
+                var jv = JVal{col: -1, kind: lexdb_rows.BK_VAL, oid: oid, gen: None, cst: None}
+                match &args[k + 1] {
+                    BX.Col(i) {
+                        if i < 0 || i >= len(gcols) { return None }
+                        jv.col = gcols[i]
+                        jv.kind = gkinds[i]
+                    }
+                    BX.Const(v) { jv.cst = Some(v.clone()) }
+                    else { return None }
+                }
+                append(mut &xs, jv)
+                k += 2
+            }
+            return Some(jsonObjBuild(&keys, xs, jsonb, row))
+        }
+        else { return None }
+    }
+}
+
+// An object of keys and their values vals: the text around them (keys quoted once), in jsonb's order for a jsonb (shorter
+// first, then by bytes; the last of a key's kept), as written for a json.
+fn jsonObjBuild(keys: &[]str, vals0: []JVal, jsonb: bool, row: bool): JObj {
+    var xs = vals0
+    var order: []int = []
+    for i in 0..len(keys) { append(mut &order, i) }
+    if jsonb {
+        collections.sortBy(mut &order, fn(a: &int, b: &int): int {
+            let ka = &keys[a]
+            let kb = &keys[b]
+            if len(ka) != len(kb) { return len(ka) - len(kb) }
+            let c = ka.cmp(kb)
+            if c != 0 { return c }
+            return a - b
+        })
+        var kept: []int = []
+        for i in 0..len(order) {
+            if i + 1 < len(order) && keys[order[i + 1]] == keys[order[i]] { continue }
+            append(mut &kept, order[i])
+        }
+        order = kept
+    }
+    let sep = if row { "," } else { ", " }
+    let colon = if row { ":" } else if jsonb { ": " } else { " : " }
+    var pre: []str = []
+    var vals: []JVal = []
+    for n in 0..len(order) {
+        var t = if n == 0 { "{" } else { sep.clone() }
+        lexdb_json.quoteInto(mut &t, &keys[order[n]])
+        t += colon
+        append(mut &pre, t)
+        append(mut &vals, replace(mut &xs[order[n]], JVal{col: -1, kind: 0, oid: 0, gen: None, cst: None}))
+    }
+    return JObj{pre: pre, post: if len(order) == 0 { "{}" } else { "}" }, vals: vals, jsonb: jsonb}
+}
+
+// Row r (the jj-th of idx) of j's object appended to buf; gv: an expression's values per value (by jj).
+fn jsonRowInto(j: &JObj, b: &Batch, r: int, jj: int, gv: &[][]Val, ce: &Ctx, buf: mut &str) {
+    for k in 0..len(j.vals) {
+        buf += &j.pre[k]
+        let v = &j.vals[k]
+        if v.col < 0 {
+            match &v.cst {
+                Some(c) { lexdb_json.valueInto(buf, c, v.oid, j.jsonb, &ce.zone) }
+                None { lexdb_json.valueInto(buf, &gv[k][jj], v.oid, j.jsonb, &ce.zone) }
+            }
+            continue
+        }
+        if b.cols[v.col].nul[r] {
+            buf += "null"
+        } else if v.kind == lexdb_rows.BK_INT {
+            buf += b.cols[v.col].v[r].toStr()
+        } else if v.kind == lexdb_rows.BK_BOOL {
+            buf += if b.cols[v.col].v[r] != 0 { "true" } else { "false" }
+        } else if v.kind == lexdb_rows.BK_TEXT {
+            lexdb_json.quoteInto(buf, lexdb_rows.textAt(b, v.col, r))
+        } else if lexdb_rows.isDecKind(v.kind) {
+            unitsInto(buf, b.cols[v.col].v[r], lexdb_rows.decScale(v.kind))
+        } else {
+            lexdb_json.valueInto(buf, &b.vals[v.col][r], v.oid, j.jsonb, &ce.zone)
+        }
+    }
+    buf += &j.post
+}
+
+// A BGen's values when it is a JSON object (jsonObjOfGen), each row's text made a batch at a time. None: another.
+fn genJsonVals(g: &BGen, b: &Batch, idx: &[]int): Option[[]Val] {
+    match jsonObjOfGen(&g.cx, &g.cols, &g.kinds) {
+        Some(j) {
+            let noGv: [][]Val = []
+            var out: []Val = withCapacity(len(idx))
+            for jj in 0..len(idx) {
+                var t = ""
+                jsonRowInto(&j, b, idx[jj], jj, &noGv, &g.ce, mut &t)
+                append(mut &out, Val.Text(t))
+            }
+            return Some(out)
+        }
+        None { return None }
     }
 }
 
@@ -3862,28 +3981,7 @@ fn bJsonCol(j: &JObj, b: mut &Batch, idx: &[]int, ce: &Ctx): Result[int, DbErr] 
     for jj in 0..len(idx) {
         let r = idx[jj]
         let at = len(buf)
-        for k in 0..len(j.vals) {
-            buf += &j.pre[k]
-            let v = &j.vals[k]
-            if v.col < 0 {
-                lexdb_json.valueInto(mut &buf, &gv[k][jj], v.oid, j.jsonb, &ce.zone)
-                continue
-            }
-            if b.cols[v.col].nul[r] {
-                buf += "null"
-            } else if v.kind == lexdb_rows.BK_INT {
-                buf += b.cols[v.col].v[r].toStr()
-            } else if v.kind == lexdb_rows.BK_BOOL {
-                buf += if b.cols[v.col].v[r] != 0 { "true" } else { "false" }
-            } else if v.kind == lexdb_rows.BK_TEXT {
-                lexdb_json.quoteInto(mut &buf, lexdb_rows.textAt(b, v.col, r))
-            } else if lexdb_rows.isDecKind(v.kind) {
-                unitsInto(mut &buf, b.cols[v.col].v[r], lexdb_rows.decScale(v.kind))
-            } else {
-                lexdb_json.valueInto(mut &buf, &b.vals[v.col][r], v.oid, j.jsonb, &ce.zone)
-            }
-        }
-        buf += &j.post
+        jsonRowInto(j, b, r, jj, &gv, ce, mut &buf)
         let n = len(buf) - at
         if n > lexdb_rows.TEXT_MAX { return Err(e("54000", "a JSON object longer than a batch's text holds")) }
         col.v[r] = (at << 24) | n
@@ -6384,7 +6482,10 @@ fn aggBatches(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan
     let dIx = !held && len(ders) > 0 && src.rd.ix >= 0 && !src.rd.only && jsonIxParts(&rel, src.rd.ix, &ders, mut &dPart, mut &dCodes)
     var cst: []int = []
     var cstv: []str = []
-    for sj in 0..(if parDone || ixOnly { 0 } else if held { 1 } else { len(src.scans) }) {
+    // a lookup list's ranges (an IN list's, src.multi) read together, a batch of them at a time, as runScan reads them
+    let multi = src.multi && !held && !dIx && len(src.scans) > 1
+    let mroom = if bud.maxHeld > 0 { bud.maxHeld - bud.held - bud.aside } else { -1 }
+    for sj in 0..(if parDone || ixOnly { 0 } else if held || multi { 1 } else { len(src.scans) }) {
         var cur = lexdb_access.newCursor()
         var hpos = lexdb_held.newPos()
         if dIx { jsonScanConsts(&src.scans[sj], &dPart, &dCodes, mut &cst, mut &cstv) }
@@ -6407,6 +6508,22 @@ fn aggBatches(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan
                     var next: []int = []
                     for j in pos { append(mut &next, idx[j]) }
                     idx = next
+                }
+            } else if multi {
+                let got = try rangesPick(st, txn, &rel, src.index, &src.scans, src.desc, sc.part, mut &cur, &bp, &bcondsIn, mroom, sc.stops)
+                if got.isNone() { return Ok(None) }
+                var pk = got.unwrap()
+                b = replace(mut &pk.b, lexdb_rows.noRows())
+                idx = replace(mut &pk.idx, [])
+                if len(ders) > 0 && len(idx) > 0 {
+                    if !(try deriveJson(mut &b, &ders, &idx, &cst, &cstv)) { return Ok(None) }
+                    for c in bconds {
+                        if len(idx) == 0 { break }
+                        let pos = try bTrue(&c, &b, &idx)
+                        var next: []int = withCapacity(len(pos))
+                        for j in pos { append(mut &next, idx[j]) }
+                        idx = next
+                    }
                 }
             } else {
                 // (the conditions narrow as they do above; an error is the statement's)
@@ -10343,6 +10460,26 @@ fn readRows(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &lexdb_catalog
     try lexdb_access.warmPoints(st, txn, &rel, &src.scans)
     let tryPar = par.threads() > 1 && len(src.scans) == 1 && src.rd.ix < 0 && !src.desc && !src.rd.small &&
                  !src.scans[0].empty && !src.scans[0].point && allCanPar(conds)
+    // a lookup list's ranges (an IN list's, src.multi) read together, a batch of them at a time (not one batch a range),
+    // where no join's keys are pushed into the read and no condition can fail (its error then the row's, as before)
+    var noErr = true
+    for c in conds { if !bNoErr(&c, t) { noErr = false } }
+    if src.multi && len(src.scans) > 1 && pushCol < 0 && !hasCut && noErr {
+        var cur = lexdb_access.newCursor()
+        while !cur.done {
+            let got = try rangesPick(st, txn, &rel, src.index, &src.scans, src.desc, sc.part, mut &cur, bp, conds, -1, sc.stops)
+            if got.isNone() { return Err(batErr()) }
+            var pk = got.unwrap()
+            var b = replace(mut &pk.b, lexdb_rows.noRows())
+            let idx = replace(mut &pk.idx, [])
+            if b.n == 0 { continue }
+            rc.read += b.n
+            rc.kept += len(idx)
+            rc.batches += 1
+            if !(try each(txn, mut &b, idx, false)) { return Ok(true) }
+        }
+        return Ok(false)
+    }
     for s in src.scans {
         var cur = lexdb_access.newCursor()
         if tryPar {
@@ -17909,6 +18046,21 @@ fn latRows(tx: mut &lexdb_store.Txn, f: mut &Batch, nq: int, kinds: &[]int,
     let w = intOf(&tag[1])
     var row: []Val = array(nq + 1, Val.Null)
     row[nq] = tag[0].clone()
+    // the batch's rows asked at once first (lexdb_exec.latPrefetch: a subquery that can, run once for their keys)
+    if f.n > 1 {
+        var all: []Val = withCapacity(f.n * (nq + 1))
+        for r in 0..f.n {
+            let at = len(all)
+            for _ in 0..nq { append(mut &all, Val.Null) }
+            append(mut &all, tag[0].clone())
+            for t in 2..len(tag) {
+                let c = intOf(&tag[t])
+                all[at + c] = if f.cols[c].nul[r] { Val.Null } else { bValAt(f, c, kinds[c], r) }
+            }
+        }
+        var none: [][]Val = []
+        let _ = try ask(tx, &all, mut &none)
+    }
     var counts: []int = withCapacity(f.n)
     var flat: []Val = []
     for r in 0..f.n {
