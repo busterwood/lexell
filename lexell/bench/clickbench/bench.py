@@ -66,6 +66,9 @@ def main():
     ap.add_argument("--timeout", type=float, default=300)
     ap.add_argument("--only", default="", help="query numbers, e.g. 0,1,28")
     ap.add_argument("--pre", default="", help="SQL before each query (e.g. SET)")
+    ap.add_argument("--restart", default="",
+                    help="shell command run before every timed run (cold runs: stop the server, drop the OS "
+                         "page cache, start it again); no untimed warm run is made")
     ap.add_argument("--unordered", default="",
                     help="queries whose md5 is of their sorted lines (ties an ORDER BY leaves open), e.g. q1")
     args = ap.parse_args()
@@ -143,13 +146,15 @@ def main():
             after = cpu_ns(args.unit)
             return proc, elapsed, max(0, after - before) / 1e6
 
-        try:
-            warm, _, _ = attempt()
-        except subprocess.TimeoutExpired:
-            warm = None
-            error = "warm run timed out after %gs" % args.timeout
-        else:
-            error = None if warm.returncode == 0 else first_line(warm.stderr)
+        error = None
+        if not args.restart:
+            try:
+                warm, _, _ = attempt()
+            except subprocess.TimeoutExpired:
+                warm = None
+                error = "warm run timed out after %gs" % args.timeout
+            else:
+                error = None if warm.returncode == 0 else first_line(warm.stderr)
 
         if error:
             failed += 1
@@ -159,8 +164,16 @@ def main():
             continue
 
         walls, cpus = [], []
-        rows, digest = parse_result(result_path, name in unordered)
+        if args.restart:
+            rows, digest = None, "-"
+        else:
+            rows, digest = parse_result(result_path, name in unordered)
         for _ in range(args.runs):
+            if args.restart:
+                r = subprocess.run(args.restart, shell=True)
+                if r.returncode != 0:
+                    error = "restart command failed (%d)" % r.returncode
+                    break
             try:
                 proc, elapsed, cpu = attempt()
             except subprocess.TimeoutExpired:
@@ -171,6 +184,8 @@ def main():
                 break
             times = [float(x) for x in TIME_RE.findall(proc.stdout)]
             n, d = parse_result(result_path, name in unordered)
+            if rows is None:
+                rows, digest = n, d
             walls.append(max(times) if times else elapsed)
             cpus.append(cpu)
             if n != rows:
@@ -196,7 +211,7 @@ def main():
 
         failed += 1
         print("%-4s  FAIL  %s" % (name, error), flush=True)
-        out.write("%s\t%d\t0\t0\t0\t0\t0\t0\t%s\terror\n" % (name, rows, digest))
+        out.write("%s\t%d\t0\t0\t0\t0\t0\t0\t%s\terror\n" % (name, rows or 0, digest))
         out.flush()
 
     out.close()

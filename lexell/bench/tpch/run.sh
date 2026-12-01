@@ -42,6 +42,10 @@
 #                             lexdb's results when this run has no pg1
 #   TPCH_BOOST=off            CPU frequency boost for the run: off (default:
 #                             a fixed clock, restored after), or keep
+#   TPCH_QUERY_DIR=DIR        another suite's q*.sql over the same tables
+#                             (bench/jsonout); default the 22 TPC-H queries
+#   TPCH_OUT=DIR              results directory (default WORKDIR/out)
+#   TPCH_TITLE=TEXT           the summary's heading
 #
 # First time:
 #   lexell/bench/tpch/fetch.sh WORKDIR/tpch-kit
@@ -66,7 +70,8 @@ DBUSER=tpch
 DBNAME=tpch
 LPORT=${LEXDB_PORT:-5598}
 PPORT=${PG_PORT:-5599}
-OUT=$W/out
+OUT=${TPCH_OUT:-$W/out}
+QDIR=${TPCH_QUERY_DIR:-$HERE/queries}
 DATA=$W/sf$SF
 UNIT_L=tpch-lexdb
 UNIT_P=tpch-pg
@@ -128,8 +133,12 @@ PG_BIN=$(dirname "$POSTGRES")
 INITDB=$PG_BIN/initdb
 [ -x "$INITDB" ] || { echo "run.sh: $INITDB is missing" >&2; exit 2; }
 
-NQ=$(find "$HERE/queries" -maxdepth 1 -name 'q[0-9]*.sql' | wc -l)
-[ "$NQ" -eq 22 ] || { echo "run.sh: expected 22 queries in $HERE/queries, found $NQ" >&2; exit 2; }
+NQ=$(find "$QDIR" -maxdepth 1 -name 'q[0-9]*.sql' | wc -l)
+if [ -z "${TPCH_QUERY_DIR:-}" ]; then
+    [ "$NQ" -eq 22 ] || { echo "run.sh: expected 22 queries in $QDIR, found $NQ" >&2; exit 2; }
+else
+    [ "$NQ" -gt 0 ] || { echo "run.sh: no q*.sql in $QDIR" >&2; exit 2; }
+fi
 
 for d in "$W"/sf*; do
     [ -e "$d" ] || continue
@@ -288,7 +297,7 @@ run_bench() {
     local client_timeout=$((QUERY_TIMEOUT + 30))
     local cmd=(python3 "$HERE/bench.py" --label "$label" --unit "$unit"
         --port "$port" --user "$DBUSER" --db "$DBNAME"
-        --queries "$HERE/queries" --out "$OUT/$label.tsv"
+        --queries "$QDIR" --out "$OUT/$label.tsv"
         --runs "$RUNS" --timeout "$client_timeout")
     if [ -n "${TPCH_QUERIES:-}" ]; then
         cmd+=(--only "$TPCH_QUERIES")

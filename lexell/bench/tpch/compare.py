@@ -85,7 +85,7 @@ def main():
 
     names = sorted(set(lex) | set(pg1) | set(pg4), key=lambda q: int(q[1:]))
     lines = []
-    lines.append("# TPC-H (derived, unaudited)\n")
+    lines.append("# %s\n" % os.environ.get("TPCH_TITLE", "TPC-H (derived, unaudited)"))
     lines.append("Times in milliseconds; ratios are lexdb / PostgreSQL "
                  "(below 1 favours lexdb).\n")
     if refnote:

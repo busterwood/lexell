@@ -296,7 +296,12 @@ differences of its statement.
     numbers`.
   - Missing: `GIN` indexes (`index method "gin" is not supported`), subscripts (`b['a']`, `UPDATE ... SET b['a']`), `jsonb_set_lax`, `jsonb_concat`, `json_each_text` and
     `jsonb_each` in the select list, the functions that take a column definition list (`jsonb_to_record`, `jsonb_to_recordset`, `json_to_record`, `jsonb_populate_record`,
-    `json_populate_record`), `row_to_json` and `to_jsonb` of a whole row or a subquery alias, `ARRAY[[1,2],[3,4]]`.
+    `json_populate_record`), `row_to_json(record, true)` (pretty), a whole row that is a record value other than a FROM item's
+    name (`to_json(row(1, 2))`), `ARRAY[[1,2],[3,4]]`.
+  - The SQL-standard constructors `JSON_OBJECT`, `JSON_ARRAY`, `JSON_OBJECTAGG` and `JSON_ARRAYAGG` returning `json` write
+    it without spaces in every door (`{"a":1}`, `[1,2]`), as Oracle and SQL Server do; PostgreSQL writes `{"a" : 1}`,
+    `[1, 2]` and `{ "a" : 1 }`. PostgreSQL's own functions (`json_build_object`, `json_build_array`, `json_agg`,
+    `json_object_agg`, `row_to_json`) write what PostgreSQL does, and a `json` value inside them as it is.
 
 ## SQL Server door
 

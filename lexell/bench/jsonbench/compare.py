@@ -66,7 +66,8 @@ def main():
     md.append("| data directory on disk | %s | %s |" % (cell(lx, "disk_bytes", gb), cell(pg, "disk_bytes", gb)))
     md.append("")
 
-    md += ["Warm, ms: median of the timed runs (best in brackets). Ratio: lexdb / PostgreSQL (below 1 favours lexdb).", "",
+    cold = os.path.basename(os.path.normpath(outdir)) == "out-cold"
+    md += [("Disk-cold (server restarted and OS page cache dropped before every run)" if cold else "Warm") + ", ms: median of the timed runs (best in brackets). Ratio: lexdb / PostgreSQL (below 1 favours lexdb).", "",
            "| query | lexdb | pg1 | pg4 | lexdb / pg1 | lexdb / pg4 | rows | same answer |",
            "|---|---:|---:|---:|---:|---:|---:|---|"]
     names = sorted(set().union(*[r.keys() for r in runs.values()]), key=lambda q: int(q[1:]))

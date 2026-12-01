@@ -757,7 +757,8 @@ pub fn exprOid(x: &Expr, cols: &[]lexdb_sql.ColDef, ptypes: &[]int, ty: &Typing)
                     return lexdb_sql.OID_TEXT
                 }
                 // JSON / JSONB functions, operators, and aggregates
-                "to_json", "#to_json", "array_to_json", "#array_to_json", "json_build_object", "#json_build_object",
+                "#json_rec" { return lexdb_sql.OID_RECORD }
+                "to_json", "#to_json", "row_to_json", "#json_row", "array_to_json", "#array_to_json", "json_build_object", "#json_build_object",
                 "json_build_array", "#json_build_array", "json_extract_path", "json_strip_nulls", "json_object",
                 "json_agg", "json_object_agg", "json_arrayagg", "json_arrayagg_null",
                 "json_objectagg", "json_objectagg_abs", "json_objectagg_uniq", "json_objectagg_abs_uniq",
@@ -1318,6 +1319,69 @@ pub fn colPart(q: &str): str {
 // Marks a column name repeated in one FROM item: name DUPSEP position.
 pub const DUPSEP: str = "\x1e"
 
+// to_json(t), row_to_json(t), to_jsonb(t), json_agg(t) or jsonb_agg(t) (nm, args) of a FROM item's name t, among the first n
+// columns: its row as an object of its columns, as alias.* gives them (to_jsonb's, jsonb_agg's a jsonb_build_object; to_json's
+// and row_to_json's a #json_row, PostgreSQL's row_to_json text; json_agg's a #json_rec, a row, which json_agg writes as
+// PostgreSQL does). row_to_json of a bare name that is no FROM item's: to_json of it.
+fn wholeRowJson(nm: &str, args: &[]Expr, star: bool, cols: &[]lexdb_sql.ColDef, n: int, ns: mut &Names): Result[Expr, DbErr] {
+    let wb = lexdb_sql.aggBase(nm)
+    let ix = rowCols(&args[0], cols, n)
+    if len(ix) == 0 {
+        // row_to_json(x) of a value that is not a FROM item's row (resolve sends no other here): to_json(x)
+        return resolve(&Expr.Call("to_json", [clone(&args[0])], false), cols, n, ns)
+    }
+    // (its columns read whole: lexdb_exec.planSelect)
+    ns.rows = true
+    let jb = wb == "to_jsonb" || wb == "jsonb_agg"
+    var os: []str = []
+    var a2: []Expr = [Expr.Lit(Val.Null)]
+    for i in ix {
+        append(mut &a2, Expr.Lit(Val.Text(colPart(&cols[i].name))))
+        append(mut &a2, colAt(cols, i))
+        append(mut &os, cols[i].typ.oid.toStr())
+    }
+    a2[0] = Expr.Lit(Val.Text(strings.join(&os, ",")))
+    let obj = Expr.Call(if jb { "#jsonb_build_object" } else if wb == "json_agg" { "#json_rec" } else { "#json_row" }, a2, false)
+    if wb != "json_agg" && wb != "jsonb_agg" {
+        if len(args) != 1 { return Err(e("42883", &("function " + wb + " with " + len(args).toStr() + " arguments does not exist"))) }
+        return Ok(obj)
+    }
+    var out: []Expr = [obj]
+    for k in 1..len(args) { append(mut &out, try resolve(&args[k], cols, n, ns)) }
+    return Ok(Expr.Call(nm.clone(), out, star))
+}
+
+// Whether x is a name without a table's.
+fn bareName(x: &Expr): bool {
+    match x {
+        Expr.Col(name, _) { return dotAt(name) < 0 }
+        else { return false }
+    }
+}
+
+// x as a whole row: a bare name that is no column but a FROM item's name among the first n columns, its columns' places as
+// alias.* gives them (none: x is not one).
+fn rowCols(x: &Expr, cols: &[]lexdb_sql.ColDef, n: int): []int {
+    var ix: []int = []
+    match x {
+        Expr.Col(name, _) {
+            if dotAt(name) >= 0 { return ix }
+            match resolveName(cols, n, name) {
+                Ok(_) { return ix }
+                Err(_) {}
+            }
+            for i in 0..n {
+                let c = &cols[i]
+                let d = dotAt(&c.name)
+                if d < 0 || c.name[0..d] != name || lexdb_catalog.hiddenName(&c.name) { continue }
+                append(mut &ix, i)
+            }
+        }
+        else {}
+    }
+    return ix
+}
+
 // The column a name refers to among the first n columns: alias.column, or a
 // column name only one table has. Its place (its slot); cols[i].name is its
 // name as resolved (alias.column).
@@ -1414,6 +1478,7 @@ pub type Names = record {
     pub colScale: fn(&lexdb_sql.TypeName): int  // a column's OutCol.scale (lexdb_exec.typScale: the dialects' wire types)
     pub outScale: fn(&Expr, &[]lexdb_sql.ColDef): int  // an expression's (lexdb_exec.exprScale)
     pub virt: bool                  // a query's table has a virtual column (lexdb_gen.setQueryGen)
+    pub rows: bool                  // an expression names a FROM item's whole row (wholeRowJson)
 }
 
 // Whether PostgreSQL's own conversions apply (a char's blanks dropped in a
@@ -1912,6 +1977,11 @@ pub fn resolve(x: &Expr, cols: &[]lexdb_sql.ColDef, n: int, ns: mut &Names): Res
         }
         Expr.Call(nm, args, star) {
             var out: []Expr = []
+            // to_json(t), row_to_json(t), to_jsonb(t), json_agg(t), jsonb_agg(t) of a FROM item's name t (wholeRowJson)
+            if len(args) >= 1 && len(nm) > 0 && (nm[0] == 't' || nm[0] == 'r' || nm[0] == 'j') && bareName(&args[0]) && lexdb_sql.wholeRowCall(&nm) &&
+               (len(rowCols(&args[0], cols, n)) > 0 || (lexdb_sql.aggBase(&nm) == "row_to_json" && len(args) == 1)) {
+                return wholeRowJson(&nm, &args, star, cols, n, ns)
+            }
             if nm == "#bitint" && len(args) == 1 {
                 // T-SQL: a bit in arithmetic as 0 or 1; anything else as it is
                 let a = try resolve(&args[0], cols, n, ns)

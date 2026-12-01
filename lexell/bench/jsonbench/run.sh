@@ -15,12 +15,17 @@
 #   PG_SHARED_BUFFERS=8GB
 #   QUERY_TIMEOUT=600         seconds per query
 #   LEXDB_CACHE_MB=N          passed to lexdb when set
+#   JB_LEXDB_AM=compressed    lexdb's table USING this access method (a compressed table, docs/lexdb/compression.md);
+#                             use its own WORKDIR (JB_ONLY=lexdb), since a loaded database is kept
+#   JB_COLD=1                 disk-cold runs: before every timed run the server is stopped, the OS page cache dropped
+#                             (sudo -n /usr/local/sbin/drop-caches, bench/tpch/README.md) and the server started again;
+#                             no warm run. Results in WORKDIR/out-cold. Both databases must be loaded already.
 set -euo pipefail
 export LC_ALL=C
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 if [ $# -lt 2 ]; then
-    sed -n '2,17p' "$0" >&2
+    sed -n '2,22p' "$0" >&2
     exit 2
 fi
 
@@ -36,6 +41,8 @@ DBNAME=bluesky
 LPORT=${LEXDB_PORT:-5596}
 PPORT=${PG_PORT:-5597}
 OUT=$W/out
+COLD=${JB_COLD:-}
+if [ -n "$COLD" ]; then OUT=$W/out-cold; fi
 UNIT_L=jb-lexdb
 UNIT_P=jb-pg
 PG_SHARED_BUFFERS=${PG_SHARED_BUFFERS:-8GB}
@@ -104,6 +111,23 @@ wait_up() {
     exit 1
 }
 
+# WORKDIR/restart-NAME.sh for --restart: stop the unit, drop the OS page cache, run the start command given, wait
+# until the server answers.
+write_restart() {
+    local name=$1 unit=$2 port=$3 db=$4; shift 4
+    {
+        echo '#!/bin/bash'
+        echo 'set -e'
+        printf 'systemctl --user stop %q 2>/dev/null || true\n' "$unit"
+        printf 'systemctl --user reset-failed %q 2>/dev/null || true\n' "$unit"
+        echo 'sudo -n /usr/local/sbin/drop-caches'
+        printf '%q ' "$@"; echo
+        printf 'for _ in $(seq 300); do psql -X -q -h 127.0.0.1 -p %q -U %q -d %q -Atc "select 1" >/dev/null 2>&1 && exit 0; sleep 0.1; done\n' "$port" "$DBUSER" "$db"
+        echo 'echo "restart: server did not start" >&2; exit 1'
+    } > "$W/restart-$name.sh"
+    chmod +x "$W/restart-$name.sh"
+}
+
 start_lexdb() {
     stop lexdb
     local envargs=() cap=() v
@@ -115,6 +139,7 @@ start_lexdb() {
     if [ -n "${LEXDB_CACHE_MB:-}" ]; then args+=(--cache-mb "$LEXDB_CACHE_MB"); fi
     systemd-run --user --quiet --collect -u "$UNIT_L" -p TimeoutStopSec=30 "${cap[@]}" "${envargs[@]}" "$BIN" "${args[@]}"
     wait_up "$LPORT" lexdb "$UNIT_L"
+    write_restart lexdb "$UNIT_L" "$LPORT" lexdb systemd-run --user --quiet --collect -u "$UNIT_L" -p TimeoutStopSec=30 "${cap[@]}" "${envargs[@]}" "$BIN" "${args[@]}"
 }
 
 start_pg() {
@@ -122,12 +147,14 @@ start_pg() {
     local cap=()
     if [ -n "$JB_CPUS" ]; then cap+=(-p "CPUAffinity=$JB_CPUS"); fi
     mkdir -p "$W/psock"
-    systemd-run --user --quiet --collect -u "$UNIT_P" -p TimeoutStopSec=60 "${cap[@]}" \
-        "$POSTGRES" -D "$W/pg" -k "$W/psock" -p "$PPORT" \
-        -c listen_addresses=127.0.0.1 -c shared_buffers="$PG_SHARED_BUFFERS" \
-        -c effective_cache_size=34GB -c work_mem=256MB -c maintenance_work_mem=2GB \
-        -c random_page_cost=1.1 -c effective_io_concurrency=200 -c max_wal_size=16GB
+    local cmd=(systemd-run --user --quiet --collect -u "$UNIT_P" -p TimeoutStopSec=60 "${cap[@]}"
+        "$POSTGRES" -D "$W/pg" -k "$W/psock" -p "$PPORT"
+        -c listen_addresses=127.0.0.1 -c shared_buffers="$PG_SHARED_BUFFERS"
+        -c effective_cache_size=34GB -c work_mem=256MB -c maintenance_work_mem=2GB
+        -c random_page_cost=1.1 -c effective_io_concurrency=200 -c max_wal_size=16GB)
+    "${cmd[@]}"
     wait_up "$PPORT" postgres "$UNIT_P"
+    write_restart pg "$UNIT_P" "$PPORT" postgres "${cmd[@]}"
 }
 
 # JSONBench's load (json/postgresql/load): the table and its index first, then one COPY per file of the documents
@@ -135,7 +162,14 @@ start_pg() {
 # then VACUUM ANALYZE. Writes OUT/load-LABEL.tsv: documents, load ms, analyze ms, size in bytes (SQL), size on disk.
 load_bluesky() {
     local port=$1 label=$2 dir=$3
-    psql_at "$port" -f "$W/src/ddl.sql"
+    local ddl=$W/src/ddl.sql
+    if [ "$label" = lexdb ] && [ -n "${JB_LEXDB_AM:-}" ]; then
+        # JSONBench's DDL with the table's access method: ");" ends the CREATE TABLE, the first such line
+        ddl=$W/src/ddl-lexdb.sql
+        awk -v am="$JB_LEXDB_AM" '!done && /^\);/ { print ") USING " am ";"; done = 1; next } { print }' "$W/src/ddl.sql" > "$ddl"
+        grep -q "USING $JB_LEXDB_AM" "$ddl" || { echo "run.sh: could not add USING $JB_LEXDB_AM to the DDL" >&2; exit 1; }
+    fi
+    psql_at "$port" -f "$ddl"
     local t0 t1 a1 n f
     t0=$(date +%s%N)
     for f in $(ls "$DATA"/file_*.json.gz | head -n "$SIZE"); do
@@ -145,6 +179,10 @@ load_bluesky() {
     t1=$(date +%s%N)
     psql_at "$port" -c 'VACUUM ANALYZE bluesky'
     a1=$(date +%s%N)
+    # written out before anything is timed: a compressed table's checkpoint (its leaves compressed) would otherwise run
+    # during the first queries (CHECKPOINT waits for it in both servers)
+    psql_at "$port" -c 'CHECKPOINT'
+    printf 'checkpoint after the load: %d ms\n' $(( ($(date +%s%N) - a1) / 1000000 ))
     n=$(psql_at "$port" -Atc 'SELECT count(*) FROM bluesky')
     local sz disk
     sz=$(psql_at "$port" -Atc "SELECT pg_total_relation_size('bluesky')" 2>/dev/null || echo 0)
@@ -161,6 +199,11 @@ run_bench() {
         --port "$port" --user "$DBUSER" --db "$DBNAME"
         --queries "$W/queries" --out "$OUT/$label.tsv"
         --runs "$RUNS" --timeout $((QUERY_TIMEOUT + 30)) --unordered q1)
+    if [ -n "$COLD" ]; then
+        local rs=lexdb
+        if [ "$label" != lexdb ]; then rs=pg; fi
+        cmd+=(--restart "$W/restart-$rs.sh")
+    fi
     if [ -n "${JB_QUERIES:-}" ]; then cmd+=(--only "$JB_QUERIES"); fi
     if [ "$label" = lexdb ]; then
         cmd+=(--pre "SET max_statement_mem = 0; SET statement_timeout = '${QUERY_TIMEOUT}s';")
@@ -178,6 +221,25 @@ run_bench() {
     return "$r"
 }
 
+# OUT/explain-LABEL.txt: each query's EXPLAIN ANALYZE as the mode runs it (lexdb's says when it read an index's
+# entries alone; PostgreSQL's with its buffers). Warm runs only.
+explain_all() {
+    local label=$1 port=$2 pgoptions=$3 q n
+    local f=$OUT/explain-$label.txt
+    : > "$f"
+    for q in $(ls "$W/queries"/q*.sql | sort -V); do
+        n=$(basename "$q" .sql)
+        if [ -n "${JB_QUERIES:-}" ] && ! [[ ",$JB_QUERIES," == *",${n#q},"* ]]; then continue; fi
+        echo "-- $n" >> "$f"
+        if [ "$label" = lexdb ]; then
+            { echo "SET max_statement_mem = 0;"; printf 'EXPLAIN ANALYZE '; cat "$q"; } | psql_at "$port" -A -t >> "$f" 2>&1 || true
+        else
+            { printf 'EXPLAIN (ANALYZE, BUFFERS) '; cat "$q"; } | PGOPTIONS="$pgoptions" psql_at "$port" -A -t >> "$f" 2>&1 || true
+        fi
+        echo >> "$f"
+    done
+}
+
 mkdir -p "$OUT"
 DATA=$("$HERE/fetch.sh" "$W" "$SIZE")
 
@@ -190,6 +252,12 @@ case "${JB_BOOST:-off}" in
         fi ;;
     *) echo "run.sh: JB_BOOST is off or keep" >&2; exit 2 ;;
 esac
+
+if [ -n "$COLD" ]; then
+    if want lexdb && [ ! -f "$W/lexdb.loaded" ]; then echo "run.sh: JB_COLD needs lexdb loaded first (a warm run)" >&2; exit 2; fi
+    if { want pg1 || want pg4; } && [ ! -f "$W/pg.loaded" ]; then echo "run.sh: JB_COLD needs PostgreSQL loaded first (a warm run)" >&2; exit 2; fi
+    sudo -n /usr/local/sbin/drop-caches || { echo "run.sh: JB_COLD needs drop-caches (bench/tpch/README.md)" >&2; exit 2; }
+fi
 
 rc=0
 if want lexdb; then
@@ -206,6 +274,7 @@ if want lexdb; then
         start_lexdb
     fi
     run_bench lexdb "$UNIT_L" "$LPORT" "" || rc=1
+    if [ -z "$COLD" ]; then explain_all lexdb "$LPORT" ""; fi
     stop lexdb
 fi
 
@@ -222,8 +291,14 @@ if want pg1 || want pg4; then
     else
         start_pg
     fi
-    if want pg1; then run_bench pg1 "$UNIT_P" "$PPORT" "-c max_parallel_workers_per_gather=0" || rc=1; fi
-    if want pg4; then run_bench pg4 "$UNIT_P" "$PPORT" "-c max_parallel_workers_per_gather=3 -c max_parallel_workers=3" || rc=1; fi
+    if want pg1; then
+        run_bench pg1 "$UNIT_P" "$PPORT" "-c max_parallel_workers_per_gather=0" || rc=1
+        if [ -z "$COLD" ]; then explain_all pg1 "$PPORT" "-c max_parallel_workers_per_gather=0"; fi
+    fi
+    if want pg4; then
+        run_bench pg4 "$UNIT_P" "$PPORT" "-c max_parallel_workers_per_gather=3 -c max_parallel_workers=3" || rc=1
+        if [ -z "$COLD" ]; then explain_all pg4 "$PPORT" "-c max_parallel_workers_per_gather=3 -c max_parallel_workers=3"; fi
+    fi
     stop pg
 fi
 
