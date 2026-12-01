@@ -150,6 +150,21 @@ Use `--where [SCHEMA.]TABLE=EXPR` (repeatable) to migrate only a slice of a larg
 - On `restore`, `lexmigrate` compiles and evaluates `EXPR` client-side while streaming `.lxrd[.zst]` rows before sending them to LexDB, supporting SQL 3-valued `NULL` logic, comparisons (`=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`), `AND`/`OR`/`NOT`, `IS [NOT] NULL`, `[NOT] BETWEEN`, `[NOT] IN`, `[NOT] LIKE`, arithmetic, `CAST`, `COALESCE`/`ISNULL`, `LOWER`/`UPPER`/`TRIM`/`LEN`, `YEAR`/`MONTH`/`DAY`, `GETDATE()`/`GETUTCDATE()`/`CURRENT_TIMESTAMP`, and `DATEADD(...)` (string comparisons are exact; use `LOWER(...)` for case-insensitive matching).
 - An unrecognized `--where` table name fails before any data moves so a typo cannot accidentally load an entire table unfiltered.
 
+### Passing SQL Server table hints (`--hint`)
+
+When a filtered extraction query gets a poor execution plan on SQL Server, pass `--hint [SCHEMA.]TABLE=HINT` (repeatable; alias `--table-hint`) to emit `WITH (<HINT>)` on the upstream `SELECT` and source-side `COUNT(*)` verification queries:
+
+```sh
+# Force a specific index (and NOLOCK) when extracting a large filtered table
+./lexmigrate mssql migrate \
+  --from "$LEXMIGRATE_FROM" --to "$LEXMIGRATE_TO" \
+  --where "dbo.events=created_at >= '2025-01-01'" \
+  --hint "dbo.events=INDEX(IX_events_created_at), NOLOCK"
+```
+
+- Accepts bare hints (`INDEX(ix_foo)`, `INDEX(ix_foo), NOLOCK`, `FORCESEEK`) or wrapped forms (`WITH (INDEX(ix_foo))`, `(NOLOCK)`). Multiple `--hint` flags for the same table are joined with `, ` inside a single `WITH (...)` clause.
+- Applies to source queries in `inspect`, `migrate`, and `dump` (target verification counts on LexDB do not apply the source hint). Unrecognized table names fail fast before any data moves.
+
 ### Deferring index creation (`--no-indexes` / `--indexes-only`)
 
 To finish loading tables first and build secondary indexes as a separate step later:
