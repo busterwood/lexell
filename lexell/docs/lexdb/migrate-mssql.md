@@ -184,6 +184,7 @@ Source tables that already use `DATA_COMPRESSION = PAGE` in `sys.partitions` pre
 ## How SQL Server-specific features are handled
 
 - **User-defined alias types (`CREATE TYPE dbo.ShortName FROM nvarchar(50)`):** Automatically unfolded to their underlying SQL Server system type and logged as an `[INFO]` note in the report.
+- **`decimal(p, 0)` / `numeric(p, 0)` `IDENTITY` columns:** Translated to `int IDENTITY` (for precision ≤ 9) or `bigint IDENTITY` (for precision ≥ 10) because LexDB requires an integer type for identity columns, logged as `[INFO]`. Source values are converted to integers during migration/dump, and `decimal`/`numeric` foreign keys referencing the translated column continue to work.
 - **`rowversion` / `timestamp` columns:** Mapped to `varbinary(8)` so the raw 8-byte values are preserved verbatim during migration (logged as `[INFO]`).
 - **DML Triggers:** Migrated in post-data DDL (`02_post.sql` / `applyPostSchema`) after data loading and view/routine creation, preserving `AFTER` and `INSTEAD OF` triggers (on tables and views) and disabled state (`DISABLE TRIGGER`).
 - **Synonyms, CLR objects, and XML/spatial/columnstore indexes:** Detected from `sys.objects` and `sys.indexes`, skipped cleanly, and listed in the compatibility report (`[WARN]`).
