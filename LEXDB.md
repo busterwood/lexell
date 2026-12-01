@@ -5,7 +5,7 @@ LexDB is a fast, full-featured SQL database server written in [Lexell](README.md
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexdb-summary-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexdb-summary-light.svg">
-  <img alt="LexDB speedup relative to PostgreSQL 18.6 across TPC-H, ClickBench, OLTP, bulk load, and property graphs at fixed 3.8 GHz" src="lexell/docs/charts/lexdb-summary-light.svg">
+  <img alt="LexDB speedup relative to PostgreSQL 18.6 across TPC-H, ClickBench, OLTP, bulk load, JSONBench, JSON output, and property graphs at fixed 3.8 GHz" src="lexell/docs/charts/lexdb-summary-light.svg">
 </picture>
 
 *(Measured apples-to-apples against PostgreSQL 18.6 on the same 4 physical cores at fixed 3.8 GHz — see [Performance out of the box](#performance-out-of-the-box) and the [full LexDB performance report](lexell/docs/lexdb/performance.md).)*

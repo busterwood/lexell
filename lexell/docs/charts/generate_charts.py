@@ -346,13 +346,15 @@ def make_lexdb_graph_chart(theme_name: str) -> str:
 
 def make_lexdb_summary_chart(theme_name: str) -> str:
     t = THEMES[theme_name]
-    w, h = 840, 392
+    w, h = 840, 458
     rows = [
         ("TPC-H SF1 (Disk-Cold, 22q)", 3.19, "12.48 s vs 39.86 s · 18/22 faster", t["lex_cold"]),
         ("TPC-H SF1 (Warm, 22q)", 2.96, "3.11 s vs 9.23 s · 3.37× less CPU", t["lex"]),
         ("ClickBench 1M (Warm, 43q)", 2.71, "4.21 s vs 11.40 s · 43/43 faster", t["lex"]),
         ("Durable OLTP Updates (32c)", 2.66, "66.7k/s vs 25.0k/s · 0.42 ms p50", t["lex"]),
         ("Bulk \\copy Load (10M rows)", 2.52, "3.18 s vs 8.01 s · 2.1 GB RSS", t["lex"]),
+        ("JSONBench 1M (Warm, 5q, 1 core)", 2.26, "0.88 s vs 1.98 s · 5/5 faster · cold 7.60×", t["lex"]),
+        ("JSON Output (TPC-H, 10q, 1 core)", 1.69, "geomean · 9/10 level or faster · bulk 3.0–3.6×", t["lex"]),
         ("OLTP Selects (32c, 3 replicas)", 1.49, "475–480k/s vs 321.3k/s · 0.17 ms lag", t["lex"]),
         ("ClickBench 1M (Disk-Cold, 43q)", 1.15, "18.97 s vs 21.83 s · 26/43 faster", t["lex_cold"]),
     ]
@@ -361,7 +363,7 @@ def make_lexdb_summary_chart(theme_name: str) -> str:
     right = 605
     bar_span = right - left
     top = 84
-    bottom = 324
+    bottom = 390
 
     parts = [
         text_el(22, 30, "LexDB Speedup Relative to PostgreSQL 18.6", size=15.5, fill=t["title"], weight="700"),
@@ -389,7 +391,7 @@ def make_lexdb_summary_chart(theme_name: str) -> str:
         y += 33
 
     # Property graph highlight footer banner
-    by = 348
+    by = 414
     parts.append(f'  <rect x="22" y="{by}" width="{w-44}" height="28" rx="6" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
     parts.append(text_el(34, by + 18, "Property Graphs (1 core):", size=11, fill=t["badge_fg"], weight="700"))
     parts.append(text_el(174, by + 18, "Social 11q: 11.6× PG 18 (488 ms, #1 vs DuckPGQ & Kùzu) · LDBC LSQB SF1: 8.63 s (#1 disk-backed DB, 12.2× Kùzu)", size=11, fill=t["label"], weight="500"))
