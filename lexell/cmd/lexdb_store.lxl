@@ -2423,11 +2423,12 @@ fn (db: mut &Db) leafRoom(tree: int, s: int): int {
 }
 
 // The row bytes a column leaf of spec sp holds at ratio r (noteRatio's),
-// less 3%: a compressed table's, its frame's room (9.152).
+// less 3% (8% for compressed leaves whose zstd frame size varies more leaf to leaf: 9.152).
 fn roomOf(r: int, sp: &lexdb_rows.Spec): int {
     if r <= 0 { return lexdb_page.NODE_ROOM }
     let cap = capOf(sp)
-    let room = colRoomOf(sp) * 1000 / r * 97 / 100
+    let fill = if sp.zip { 92 } else { 97 }
+    let room = colRoomOf(sp) * 1000 / r * fill / 100
     return if room < lexdb_page.NODE_ROOM { lexdb_page.NODE_ROOM } else if room > cap { cap } else { room }
 }
 
@@ -2480,10 +2481,15 @@ fn (db: mut &Db) cutLeaf(tree: int, path: &[]int, m: int) {
     if j > 0 { db.fixOverflow(tree, path, j - 1, false, -1) }
 }
 
+// Compressed leaf body cached for the duration of a single checkpoint so cut
+// retries, refit, and the locked fallback never compress the same unchanged
+// leaf more than once. Keyed by slot; valid while (gen, ver, since, zdict) match.
+type ZipMemo = record { gen: int; ver: int; since: int; zdict: int; zb: str }
+
 // Before a checkpoint writes the trees: every changed leaf of a table tree
 // over a page of rows becomes a column leaf that fits a page, or is cut
 // into leaves that do (refitLeaf).
-fn (db: mut &Db) refit() {
+fn (db: mut &Db) refit(zcache: mut &FastMap[int, ZipMemo]) {
     for x in 0..db.colSpecs.size() {
         let tree: int = db.colSpecs.keyAt(x)
         let i: int = db.colSpecs.valAt(x)
@@ -2506,11 +2512,11 @@ fn (db: mut &Db) refit() {
             }
             for k in db.pool[f].kids { append(mut &stack, k) }
         }
-        for k in firsts { db.refitLeaf(tree, i, &k) }
+        for k in firsts { db.refitLeaf(tree, i, &k, zcache) }
     }
 }
 
-fn (db: mut &Db) refitLeaf(tree: int, i: int, first: &str) {
+fn (db: mut &Db) refitLeaf(tree: int, i: int, first: &str, zcache: mut &FastMap[int, ZipMemo]) {
     var k = first.toStr()
     let cols = db.colsOn()
     var guard = 0
@@ -2524,11 +2530,15 @@ fn (db: mut &Db) refitLeaf(tree: int, i: int, first: &str) {
         let n = db.pool[f].count()
         if cols {
             let c0 = lexdb_cols.converted()
-            match lexdb_page.colBody(&db.pool[f], &db.specs[i]) {
+            var zb0 = ""
+            match lexdb_page.colBodyZ(&db.pool[f], &db.specs[i], mut &zb0) {
                 Some(b) {
                     if lexdb_cols.converted() != c0 { db.willChange(s) }
                     lexdb_page.repack(mut &db.pool[f], &b)
                     db.recost(s)
+                    if len(zb0) > 0 {
+                        zcache.put(s, ZipMemo{gen: db.meta[s].gen, ver: db.meta[s].version, since: db.meta[s].since, zdict: db.specs[i].zdict, zb: zb0})
+                    }
                     return
                 }
                 None {}
@@ -2536,17 +2546,23 @@ fn (db: mut &Db) refitLeaf(tree: int, i: int, first: &str) {
         }
         if db.pool[f].size <= lexdb_page.NODE_ROOM { return }
         let e = if cols { lexdb_page.colSize(&db.pool[f], 0, n, &db.specs[i]) } else { -1 }
+        if e > colRoomOf(&db.specs[i]) && db.specs[i].zip { db.noteRatio(i, e, db.pool[f].size) }
         var m = 0
         var body = ""
+        var bodyZb = ""
         if e > 0 {
             // as many rows as fit a column leaf: estimated, then fewer until they do
             m = n * colRoomOf(&db.specs[i]) / e
             if m >= n { m = n - 1 }
             if m < 1 { m = 1 }
             while true {
-                match lexdb_page.colBodyRange(&db.pool[f], 0, m, &db.specs[i]) {
+                var conv = false
+                var zb = ""
+                match lexdb_page.colBodyRangeZ(&db.pool[f], 0, m, &db.specs[i], lexdb_cols.checking(), mut &conv, mut &zb) {
                     Some(b) {
+                        if conv { lexdb_cols.noteConverted() }
                         body = b
+                        bodyZb = zb
                         break
                     }
                     None {}
@@ -2573,6 +2589,9 @@ fn (db: mut &Db) refitLeaf(tree: int, i: int, first: &str) {
         if len(body) > 0 {
             lexdb_page.repack(mut &db.pool[db.meta[s].frame], &body)
             db.recost(s)
+            if len(bodyZb) > 0 {
+                zcache.put(s, ZipMemo{gen: db.meta[s].gen, ver: db.meta[s].version, since: db.meta[s].since, zdict: db.specs[i].zdict, zb: bodyZb})
+            }
         }
         k = next
     }
@@ -8297,17 +8316,17 @@ fn walkDropped(f: &lexdb_disk.File, todo: mut &[]int, gone: mut &[]int, most: in
 }
 
 // Writes out the dirty nodes under s (children first) of tree: s's page.
-fn (db: mut &Db) encodeSlot(s: int, n: int, out: mut &[]PageOut, tree: int): int {
+fn (db: mut &Db) encodeSlot(s: int, n: int, out: mut &[]PageOut, tree: int, zcache: mut &FastMap[int, ZipMemo]): int {
     if !db.meta[s].dirty { return db.meta[s].disk }
     var pages: []int = []
     if !db.pool[db.meta[s].frame].leaf {
         var kids: []int = []
         for k in db.pool[db.meta[s].frame].kids { append(mut &kids, k) }
-        for k in kids { append(mut &pages, db.encodeSlot(k, n, mut &out, tree)) }
+        for k in kids { append(mut &pages, db.encodeSlot(k, n, mut &out, tree, zcache)) }
     }
     let p = db.allocPage()
     var zb = ""
-    let body = db.leafBody(s, &pages, tree, mut &zb)
+    let body = db.leafBody(s, &pages, tree, mut &zb, zcache)
     lexdb_page.repack(mut &db.pool[db.meta[s].frame], &body)
     db.recost(s)
     db.meta[s].dirty = false
@@ -8321,12 +8340,26 @@ fn (db: mut &Db) encodeSlot(s: int, n: int, out: mut &[]PageOut, tree: int): int
 // with layouts (setColSpec) as a column leaf when its rows encode
 // (lexdb_page.colBody, 9.112), else as rows; zb set to a compressed
 // table's leaf's page body when it is written compressed (9.152).
-fn (db: mut &Db) leafBody(s: int, pages: &[]int, tree: int, zb: mut &str): str {
+fn (db: mut &Db) leafBody(s: int, pages: &[]int, tree: int, zb: mut &str, zcache: mut &FastMap[int, ZipMemo]): str {
     zb = ""
     let f = db.meta[s].frame
     if db.pool[f].leaf && db.colsOn() {
         match db.colSpecs.get(&tree) {
             Some(i) {
+                if db.pool[f].isCols() && db.specs[i].zip {
+                    match zcache.get(&s) {
+                        Some(m) {
+                            if m.gen == db.meta[s].gen && m.ver == db.meta[s].version && m.since == db.meta[s].since && m.zdict == db.specs[i].zdict && len(m.zb) > 0 {
+                                zb = m.zb.clone()
+                                db.colLeaves += 1
+                                db.zipLeaves += 1
+                                db.specZips[i] += 1
+                                return db.pool[f].colBodyBytes()
+                            }
+                        }
+                        None {}
+                    }
+                }
                 let c0 = lexdb_cols.converted()
                 match lexdb_page.colBodyZ(&db.pool[f], &db.specs[i], mut &zb) {
                     Some(b) {
@@ -8801,6 +8834,7 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
             return Err(e)
         }
     }
+    var realFs = false
     st.sh.with(fn(db: mut &Db) {
         if len(db.failed) > 0 {
             append(mut &bad, db.failed[0].clone())
@@ -8811,8 +8845,11 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
         for p in gone { db.freePage(p) }
         f = db.data.share()
         fs = db.logFs.share()
+        realFs = db.fs.isReal()
     })
     if len(bad) > 0 { return Err(bad[0].clone()) }
+    var zcache: FastMap[int, ZipMemo] = newFastMap()
+    var cctxPool: []ptr = []
     var tries = 0
     var done = false
     while !done && tries < CUT_TRIES {
@@ -8827,7 +8864,10 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
             c = db.takeCut()
             db.lateRelease = false
         })
-        if len(bad) > 0 { return Err(bad[0].clone()) }
+        if len(bad) > 0 {
+            freeCCtxs(mut &cctxPool)
+            return Err(bad[0].clone())
+        }
         // its leaves, encoded a chunk at a time
         var leaves: []int = []
         for i in 0..len(c.nodes) { if c.nodes[i].leaf { append(mut &leaves, i) } }
@@ -8838,31 +8878,63 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
         while at < len(leaves) && !lost {
             let end = min(at + c.chunk, len(leaves))
             var jobs: []LeafJob = []
+            var jobCi: []int = []
+            var cached: []CachedLeaf = []
             st.sh.with(fn(db: mut &Db) {
                 if len(db.failed) > 0 || !db.snapLive(c.snap) {
                     lost = true
                     return
                 }
                 for x in at..end {
-                    let cn = &c.nodes[leaves[x]]
+                    let ci = leaves[x]
+                    let cn = &c.nodes[ci]
                     let v = db.verOf(cn.slot, c.seq)
                     if v <= -2 || db.meta[cn.slot].gen != cn.gen {      // (a version missing, or not in memory: the cut's are)
                         lost = true
                         return
                     }
+                    if v == -1 && cn.spec >= 0 && c.colsOn && c.specs[cn.spec].zip {
+                        let fr = db.meta[cn.slot].frame
+                        if db.pool[fr].isCols() {
+                            match zcache.get(&cn.slot) {
+                                Some(m) {
+                                    if m.gen == cn.gen && m.ver == db.meta[cn.slot].version && m.since == db.meta[cn.slot].since && m.zdict == c.specs[cn.spec].zdict && len(m.zb) > 0 {
+                                        append(mut &cached, CachedLeaf{ci: ci, body: db.pool[fr].colBodyBytes(), zb: m.zb.clone(), n: db.pool[fr].count()})
+                                        continue
+                                    }
+                                }
+                                None {}
+                            }
+                        }
+                    }
                     append(mut &jobs, LeafJob{node: copyNode(db.snapNode(cn.slot, v)), spec: cn.spec})
+                    append(mut &jobCi, ci)
                 }
             })
             if lost { break }
-            let colsOn = c.colsOn
-            let check = c.check
-            let specs = &c.specs
             var encs: []LeafEnc = []
-            for j in &jobs { append(mut &encs, encodeLeaf(j, specs, colsOn, check)) }
+            if len(jobs) > 0 {
+                var zipOk = true
+                encs = encodeChunk(&jobs, &c.specs, c.colsOn, c.check, realFs, mut &cctxPool, mut &zipOk)
+                if !zipOk {
+                    lost = true
+                    break
+                }
+            }
             st.sh.with(fn(db: mut &Db) {
-                for x in at..end {
-                    let j = x - at
-                    let ci = leaves[x]
+                for k in 0..len(cached) {
+                    let ci = cached[k].ci
+                    let sp = c.nodes[ci].spec
+                    c.nodes[ci].n = cached[k].n
+                    c.nodes[ci].conv = false
+                    c.nodes[ci].body = replace(mut &cached[k].body, "")
+                    c.nodes[ci].zb = replace(mut &cached[k].zb, "")
+                    if sp >= 0 && c.colsOn { db.colLeaves += 1 }
+                    db.zipLeaves += 1
+                    if sp >= 0 && sp < len(db.specZips) { db.specZips[sp] += 1 }
+                }
+                for j in 0..len(jobs) {
+                    let ci = jobCi[j]
                     if encs[j].kind == 2 {
                         append(mut &offTree, c.nodes[ci].tree)
                         append(mut &offKey, lexdb_base.own(jobs[j].node.keyView(0)))
@@ -8898,6 +8970,9 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
                     if len(c.nodes[ci].zb) > 0 {
                         db.zipLeaves += 1
                         if sp >= 0 && sp < len(db.specZips) { db.specZips[sp] += 1 }
+                        if same && !encs[j].conv && sp >= 0 && c.specs[sp].zip {
+                            zcache.put(s, ZipMemo{gen: db.meta[s].gen, ver: db.meta[s].version, since: db.meta[s].since, zdict: c.specs[sp].zdict, zb: c.nodes[ci].zb.clone()})
+                        }
                     }
                 }
             })
@@ -8932,16 +9007,20 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
                 for s in 1..c.seg { if db.holdSeg < 0 || s < db.holdSeg { append(mut &oldSegs, s) } }
                 done = true
             })
-            if len(bad) > 0 { return Err(bad[0].clone()) }
+            if len(bad) > 0 {
+                freeCCtxs(mut &cctxPool)
+                return Err(bad[0].clone())
+            }
         }
         if !done {
             st.sh.with(fn(db: mut &Db) { db.endSnapIn(c.snap) })
             if lost { break }
             // the leaves that do not fit, cut (refit), and the cut taken again
-            refitAll(st, &offTree, &offKey)
+            refitAll(st, &offTree, &offKey, mut &zcache)
             st.sh.with(fn(db: mut &Db) { db.cutRetries += 1 })
         }
     }
+    freeCCtxs(mut &cctxPool)
     if !done {
         // whole, under one with
         st.sh.with(fn(db: mut &Db) {
@@ -8952,13 +9031,13 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
             db.ckptLocked += 1
             db.ckpt += 1
             n = db.ckpt
-            db.refit()      // (it may split leaves, and roots: before the roots are taken)
+            db.refit(mut &zcache)      // (it may split leaves, and roots: before the roots are taken)
             var c = db.lockedCut()
             db.lateRelease = false
             var roots: []int = []
             for i in 0..len(c.ids) {
                 append(mut &roots, c.ids[i])
-                append(mut &roots, db.encodeSlot(c.roots[i], n, mut &out, c.ids[i]))
+                append(mut &roots, db.encodeSlot(c.roots[i], n, mut &out, c.ids[i], mut &zcache))
             }
             metaPage = db.ckptLists(n, &c, &roots, mut &out, mut &newLists)
             target = c.target
@@ -9086,10 +9165,11 @@ fn (db: mut &Db) takeCut(): CkCut {
     var c = db.cutHead(id)
     c.colsOn = db.colsOn()
     c.check = lexdb_cols.checking()
-    // (on lexdb_disk.sim, CUT_CHUNK in the task too: the tests' runs were set
-    // with checkpoints that took their encode at once, and a step that size
-    // is closer to it; setCutChunk sets fewer)
-    c.chunk = max(if !db.fs.isReal() { db.cutChunk } else { min(db.cutChunk, CUT_CHUNK_TASK) }, 1)
+    // Columnar encoding runs on par.map and zstd compression runs asynchronously
+    // on helper threads, so a chunk of db.cutChunk (default CUT_CHUNK = 64;
+    // tests may call setCutChunk(st, 1)) keeps the event loop free while giving
+    // parallel workers enough leaves per batch.
+    c.chunk = max(db.cutChunk, 1)
     for i in 0..len(db.specs) {
         let sp = &db.specs[i]
         append(mut &c.specs, lexdb_rows.Spec{layouts: copyLayouts(&sp.layouts), fill: sp.fill.toStr(), fillOk: sp.fillOk, zip: sp.zip, zdict: sp.zdict})
@@ -9295,18 +9375,24 @@ fn (db: mut &Db) endSnapIn(id: int) {
 
 // The leaves of trees whose rows did not fit a page (the cut's leaf with
 // key(0) of each), cut to fit (refitLeaf), each in its own with.
-fn refitAll(st: &Store, trees: &[]int, keys: &[]str) {
+fn refitAll(st: &Store, trees: &[]int, keys: &[]str, zcache: mut &FastMap[int, ZipMemo]) {
     for i in 0..len(trees) {
         st.sh.with(fn(db: mut &Db) {
             match db.colSpecs.get(&trees[i]) {
-                Some(x) { db.refitLeaf(trees[i], x, &keys[i]) }
+                Some(x) { db.refitLeaf(trees[i], x, &keys[i], zcache) }
                 None {}
             }
         })
     }
 }
 
-// A leaf to encode (encodeLeaf): its version at the cut, and the index of
+fn freeCCtxs(pool: mut &[]ptr) {
+    while len(pool) > 0 { lexdb_zip.freeCCtx(pop(pool)) }
+}
+
+type CachedLeaf = record { ci: int; body: str; zb: str; n: int }
+
+// A leaf to encode (encodeChunk): its version at the cut, and the index of
 // its tree's layouts in the cut's (-1 none).
 type LeafJob = record { node: lexdb_page.Node; spec: int }
 
@@ -9318,9 +9404,13 @@ type LeafJob = record { node: lexdb_page.Node; spec: int }
 // zb: a compressed leaf's page body (9.152), written instead of body.
 type LeafEnc = record { body: str; kind: int; conv: bool; packed: Option[lexdb_page.Node]; zb: str }
 
-// What the checkpoint writes of a leaf (leafBody's choice, and refit's test
-// of a leaf that does not fit): a kernel, run on the par pool.
-fn encodeLeaf(j: &LeafJob, specs: &[]lexdb_rows.Spec, colsOn: bool, check: bool): LeafEnc {
+// Stage 1 output of encodeLeafCol (pure Lexell, par.map-safe): when needZip is
+// true, pay holds colPayload(body) of kl key bytes to be zstd-compressed in
+// Stage 2 with dictionary zdict.
+type LeafCol = record { body: str; kind: int; conv: bool; wantPack: bool; needZip: bool; kl: int; pay: []byte; zdict: int }
+
+// Stage 1: columnar/row encoding without zstd or rc handles (pure Lexell kernel).
+fn encodeLeafCol(j: &LeafJob, specs: &[]lexdb_rows.Spec, colsOn: bool, check: bool): LeafCol {
     let n = &j.node
     if j.spec >= 0 {
         if colsOn {
@@ -9328,29 +9418,132 @@ fn encodeLeaf(j: &LeafJob, specs: &[]lexdb_rows.Spec, colsOn: bool, check: bool)
                 let b = n.colBodyBytes()
                 // a compressed table's leaf over a page of columns (read from a T_ZLEAF page, 9.152)
                 if lexdb_page.colPageBytes(&b, n.count()) > lexdb_page.PAGE {
-                    match lexdb_rows.zipBody(&b, n.count(), specs[j.spec].zdict) {
-                        Some(z) { return LeafEnc{body: b, kind: 1, conv: false, packed: None, zb: z} }
-                        None { return LeafEnc{body: "", kind: 2, conv: false, packed: None, zb: ""} }
+                    var kl = 0
+                    let pay = lexdb_rows.colPayload(&b, n.count(), mut &kl)
+                    if len(pay) > lexdb_rows.ZMAX {
+                        return LeafCol{body: "", kind: 2, conv: false, wantPack: false, needZip: false, kl: 0, pay: [], zdict: 0}
                     }
+                    return LeafCol{body: b, kind: 1, conv: false, wantPack: false, needZip: true, kl: kl, pay: pay, zdict: specs[j.spec].zdict}
                 }
-                return LeafEnc{body: b, kind: 1, conv: false, packed: None, zb: ""}
+                return LeafCol{body: b, kind: 1, conv: false, wantPack: false, needZip: false, kl: 0, pay: [], zdict: 0}
             }
             var conv = false
-            var zb = ""
-            match lexdb_page.colBodyRangeZ(n, 0, n.count(), &specs[j.spec], check, mut &conv, mut &zb) {
+            var needZip = false
+            var kl = 0
+            var pay: []byte = []
+            match lexdb_page.colBodyRangeNoZip(n, 0, n.count(), &specs[j.spec], check, mut &conv, mut &needZip, mut &kl, mut &pay) {
                 Some(b) {
-                    let p = lexdb_page.packedLeaf(&b, n.count())
-                    return LeafEnc{body: b, kind: 1, conv: conv, packed: Some(p), zb: zb}
+                    return LeafCol{body: b, kind: 1, conv: conv, wantPack: true, needZip: needZip, kl: kl, pay: pay, zdict: specs[j.spec].zdict}
                 }
                 None {}
             }
         }
-        if n.size > lexdb_page.NODE_ROOM && !n.isCols() && n.count() > 0 { return LeafEnc{body: "", kind: 2, conv: false, packed: None, zb: ""} }
+        if n.size > lexdb_page.NODE_ROOM && !n.isCols() && n.count() > 0 {
+            return LeafCol{body: "", kind: 2, conv: false, wantPack: false, needZip: false, kl: 0, pay: [], zdict: 0}
+        }
+    }
+    let b = lexdb_page.leafNodeBody(n)
+    return LeafCol{body: b, kind: 0, conv: false, wantPack: !n.lazy, needZip: false, kl: 0, pay: [], zdict: 0}
+}
+
+// Fallback when a compressed leaf's zstd frame does not fit ZROOM: matches
+// original encodeLeaf (refit when over NODE_ROOM or already isCols, else row leaf).
+fn zipOverflowEnc(n: &lexdb_page.Node): LeafEnc {
+    if n.isCols() || (n.size > lexdb_page.NODE_ROOM && n.count() > 0) {
+        return LeafEnc{body: "", kind: 2, conv: false, packed: None, zb: ""}
     }
     let b = lexdb_page.leafNodeBody(n)
     if n.lazy { return LeafEnc{body: b, kind: 0, conv: false, packed: None, zb: ""} }
     let p = lexdb_page.packedLeaf(&b, n.count())
     return LeafEnc{body: b, kind: 0, conv: false, packed: Some(p), zb: ""}
+}
+
+const ZIP_PACK_MIN = 4
+const ZIP_PACK_WORKERS = 12
+
+// Two-stage parallel chunk encoder:
+//   Stage 1: columnar/row encoding across CPU cores via par.map (pure Lexell).
+//   Stage 2: zstd compression across LXL_HELPERS pthreads via blocking externs,
+//            sharing each table's read-only ZSTD_CDict with per-worker CCtx.
+fn encodeChunk(jobs: &[]LeafJob, specs: &[]lexdb_rows.Spec, colsOn: bool, check: bool,
+               realFs: bool, cctxPool: mut &[]ptr, ok: mut &bool): []LeafEnc {
+    ok = true
+    var stage1: []LeafCol = []
+    if realFs && len(jobs) >= ZIP_PACK_MIN && par.threads() > 1 {
+        stage1 = par.map(jobs, fn(j: &LeafJob): LeafCol { return encodeLeafCol(j, specs, colsOn, check) })
+    } else {
+        for j in jobs { append(mut &stage1, encodeLeafCol(j, specs, colsOn, check)) }
+    }
+    var zipIdx: []int = []
+    for i in 0..len(stage1) { if stage1[i].needZip { append(mut &zipIdx, i) } }
+    var encs: []LeafEnc = withCapacity(len(stage1))
+    for i in 0..len(stage1) {
+        let b = replace(mut &stage1[i].body, "")
+        let p = if stage1[i].wantPack && !stage1[i].needZip { Some(lexdb_page.packedLeaf(&b, jobs[i].node.count())) } else { None }
+        append(mut &encs, LeafEnc{body: b, kind: stage1[i].kind, conv: stage1[i].conv, packed: p, zb: ""})
+    }
+    let nz = len(zipIdx)
+    if nz == 0 { return encs }
+    if nz >= ZIP_PACK_MIN && realFs {
+        let nw = min(nz, min(ZIP_PACK_WORKERS, max(2, par.threads())))
+        while len(cctxPool) < nw { append(mut &cctxPool, lexdb_zip.newCCtx()) }
+        var perW: [][]lexdb_zip.PackItem = []
+        for w in 0..nw { append(mut &perW, []) }
+        var kls: []int = withCapacity(nz)
+        var cls: []int = withCapacity(nz)
+        for q in 0..nz {
+            let idx = zipIdx[q]
+            let pay = replace(mut &stage1[idx].pay, [])
+            append(mut &kls, stage1[idx].kl)
+            append(mut &cls, len(pay) - stage1[idx].kl)
+            let cd = lexdb_zip.cdictOf(stage1[idx].zdict)
+            append(mut &perW[q % nw], lexdb_zip.PackItem{idx: q, pay: pay, cd: cd})
+        }
+        var batches: []lexdb_zip.PackBatch = []
+        for w in 0..nw {
+            let items = replace(mut &perW[w], [])
+            if len(items) > 0 { append(mut &batches, lexdb_zip.PackBatch{items: items, room: lexdb_rows.ZROOM, cctx: cctxPool[w]}) }
+        }
+        var outs: [][]lexdb_zip.PackOut = []
+        var zok = true
+        task.scope(fn(sc: mut &task.Scope) {
+            var fs: []task.Future[[]lexdb_zip.PackOut] = []
+            while len(batches) > 0 { append(mut &fs, sc.start(lexdb_zip.packBatch, pop(mut &batches))) }
+            match task.all(fs) {
+                Ok(rs) { outs = rs }
+                Err(_) { zok = false }
+            }
+        })
+        if !zok {
+            ok = false
+            return encs
+        }
+        for batchOut in &outs {
+            for po in batchOut {
+                let q = po.idx
+                let idx = zipIdx[q]
+                if len(po.frame) > 0 {
+                    encs[idx].zb = lexdb_rows.wrapZipBody(kls[q], cls[q], &po.frame)
+                    if stage1[idx].wantPack { encs[idx].packed = Some(lexdb_page.packedLeaf(&encs[idx].body, jobs[idx].node.count())) }
+                } else {
+                    encs[idx] = zipOverflowEnc(&jobs[idx].node)
+                }
+            }
+        }
+    } else {
+        for q in 0..nz {
+            let idx = zipIdx[q]
+            let pay = &stage1[idx].pay
+            match lexdb_zip.pack(pay, len(pay), lexdb_rows.ZROOM, stage1[idx].zdict) {
+                Some(fr) {
+                    encs[idx].zb = lexdb_rows.wrapZipBody(stage1[idx].kl, len(pay) - stage1[idx].kl, &fr)
+                    if stage1[idx].wantPack { encs[idx].packed = Some(lexdb_page.packedLeaf(&encs[idx].body, jobs[idx].node.count())) }
+                }
+                None { encs[idx] = zipOverflowEnc(&jobs[idx].node) }
+            }
+        }
+    }
+    return encs
 }
 
 // A run of consecutive pages, written with one call (writePages).
