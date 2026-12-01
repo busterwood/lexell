@@ -38,21 +38,21 @@ What the TDS (SQL Server) door does on 67 core SQL tests translated from Postgre
 | crash | 4 | `char`, `date`, `timestamp`, `timestamptz` |
 | timeout | 0 | — |
 
-### After Tier 1 + Tier 2 pass (`lexdb_run2`)
+### Progress across passes (`lexdb_run` → `lexdb_run2` → `lexdb_run3`)
 
-| metric | baseline | after Tier 1 + 2 | delta |
-|---|---:|---:|---:|
-| passing test files (of 67) | 18 | **24** | +6 (`test_setup`, `varchar`, `case`, `with`, `limit`, plus cleaner `foreign_key`) |
-| crashing test files | 4 | **0** | −4 (0 server panics / 0 restarts) |
-| matching batches (of 7,136) | 5,826 (81.6%) | **6,234 (87.4%)** | +408 |
-| lexdb-only errors | 613 | **203** | −410 (−67%) |
-| `Msg 195` missing functions | 49 | **0** | −49 |
-| `Msg 208` missing objects | 70 | **3** | −67 |
-| `Msg 241` date parse errors | 65 | **11** | −54 |
-| `Msg 8114` numeric parse errors | 37 | **8** | −29 |
-| `Msg 156` syntax errors | 14 | **3** | −11 |
-| missing errors | 139 | **124** | −15 |
-| quiet diffs | 354 | **381** | +27 (newly unblocked `window`/`char` batches now execute) |
+| metric | baseline | Tier 1 + 2 (`run2`) | Tier 3 (`run3`) | total delta |
+|---|---:|---:|---:|---:|
+| passing test files (of 67) | 18 | 24 | **26** | +8 (`+strings`, `+bit`, `+test_setup`, `+varchar`, `+case`, `+with`, `+limit`, ...) |
+| crashing test files | 4 | 0 | **0** | −4 (0 panics / 0 restarts) |
+| matching batches (of 7,136) | 5,826 (81.6%) | 6,234 (87.4%) | **6,458 (90.5%)** | +632 (+8.9 pp) |
+| lexdb-only errors | 613 | 203 | **168** | −445 (−73%; 76 of 168 are read-only views) |
+| quiet diffs | 354 | 381 | **275** | −79 |
+| missing errors | 139 | 124 | **69** | −70 (−50%) |
+| `Msg 195` missing functions | 49 | 0 | **0** | −49 |
+| `Msg 208` missing objects | 70 | 3 | **3** | −67 |
+| `Msg 241` date/time parse errors | 65 | 11 | **1** | −64 |
+| `Msg 8114` numeric parse errors | 37 | 8 | **8** | −29 |
+| `Msg 156` syntax errors | 14 | 3 | **3** | −11 |
 
 | batch classification | count | share |
 |---|---:|---:|
