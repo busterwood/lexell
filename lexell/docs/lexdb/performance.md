@@ -37,7 +37,9 @@ For a high-level introduction to LexDB's architecture, features, and performance
 | **Materialized view maintenance** (1M rows, 1 row) | **0.45–0.50 ms** (`FAST`) | 59–360 ms (`REFRESH`) | **118–735× faster** incremental updates; sketch MV build **210 vs 432 ms**; hot-key `realtime` **23,367 commits/s** |
 | **Durable OLTP updates** (1–32 clients) | up to **66.7k/s** (`pgbench`) / **58.1k/s** (`sysbench`) | 25.0k/s / 23.0k/s | **2.48–2.69×** (`pgbench`); **2.53–3.17×** (`sysbench` non-index); **1.59–2.91×** (`sysbench` indexed) |
 | **Point selects (3 read replicas, 32 clients)** | **475–480k/s** (`pgbench`) / **431.3k/s** (`sysbench`) | 321.3k/s / 334.1k/s (4 cores) | **1.48–1.49×** (`pgbench`, half the CPU/op); **1.29×** (`sysbench`, 42% less CPU); replica lag **0.17–0.20 ms** p50 / **0.34–0.37 ms** p99 |
-| **JSONBench 1M / 10M** (5 queries over one `JSONB` column) | **0.85 s** (1M) / **9.47 s** (10M), wall, 1 core | 1.90 s (1M) / 16.2 s (10M), 4 proc; 2.17 s (1M) / 23.4 s (10M), 1 core | **2.23× / 1.71× faster** than 4-proc PG and **2.54× / 2.47×** than 1-core PG on one core; 1M **5/5** queries ahead of both, 10M 5/5 ahead of PG1 and 4/5 of PG4 (Q3 1.31×); answers match ([below](#jsonbench-1m-documents)) |
+| **JSONBench 1M** (5 queries over one `JSONB` column) | **0.88 s** wall, 1 core | 1.98 s (4 proc); 2.28 s (1 core) | **2.26× faster** than 4-proc PG, **2.61×** than 1-core PG; **5/5** queries ahead of both; disk-cold **7.60×** ([JSON](#json)) |
+| **JSONBench 10M** | **9.72 s** wall, 1 core | 16.36 s (4 proc); 23.37 s (1 core) | **1.68×** / **2.40×**; 4/5 ahead of 4-proc PG (Q3 1.35×); disk-cold **6.10×** |
+| **JSON output** (10 queries building JSON from TPC-H SF1) | 0.7–3.4 ms pages, 368–1,426 ms bulk | 1.3–2.8 ms, 131–713 ms (1 core) | pages of rows, objects and arrays **1.35–1.86× faster**; nested pages and bulk exports slower (1.14–2.81×) ([JSON output](#json-output-tpc-h-sf1)) |
 | **Bulk `\copy` loads** (5 cases, 1M–10M rows) | 0.30–3.18 s | 0.71–8.01 s | **1.27–2.53× faster** (`0.40–0.79×`) on all 5 workloads (`225–2,104 MB` peak RSS) |
 | **Property graphs — LDBC LSQB SF1** (9 queries, 22.2M edges, 1 core) | **8.63 s** (`0.12 s` Q6 / `0.87 s` Q1 / `1.50 s` Q9) | 98.1 s (PG1, 8/9) / 4.56 s (DuckPGQ+FK) / 105.0 s (Kùzu) / 156.0 s (Neo4j CE) | **#2 overall behind in-memory DuckPGQ+FK; #1 disk-backed DB** — geomean **7.42×** vs PG1, **3.66×** vs Kùzu (**12.16×** total), **14.51×** vs Neo4j CE (**18.07×** total); **#1 of all 5** on `Q6` (**4.63×** DuckPGQ+FK) ([full report](property-graphs.md#benchmark-2-ldbc-lsqb-sf01-and-sf1-5-engines)) |
 | **Property graphs — social suite** (11 queries, 1.1M edges, 1 core) | **487.6 ms** (`0.44 ms` G10 / `6.00 ms` G11 / `213.1 ms` G9) | 5,661 ms (PG1) / 962 ms (DuckPGQ) / 1,367 ms (Kùzu) | **Fastest total time of all 4** (**1.97×** DuckPGQ, **2.80×** Kùzu, **11.61×** PG1); geomean **7.57×** vs PG1, **2.97×** vs DuckPGQ, **5.68×** vs Kùzu ([full report](property-graphs.md#benchmark-1-social-network-graph-suite-11-queries-11m-edges)) |
@@ -188,53 +190,130 @@ Measured on a 1,000,000-row `fact_sales` star schema (`6` selective join pattern
 | `J6_text_minmax_skip` | 0.5% `text` join (`JK_TEXT`) via `minmax` index | **0.70 ms** | 51.87 ms | 24.58 ms | **0.014×** | **0.029×** |
 | **geomean** | | | | | **0.39× (2.56× faster)** | **0.70× (1.43× faster)** |
 
-## JSONBench (1M documents)
+## JSON
 
-`bench/jsonbench/run.sh`: ClickHouse's [JSONBench](https://github.com/ClickHouse/ClickBench/tree/main/json), the usual
-comparison for analytics on JSON. One million Bluesky events in one `JSONB` column, with JSONBench's PostgreSQL DDL
-(`COMPRESSION lz4`, an index of five JSON expressions), load and five queries as published. Warm, median of 3, fixed
-clock, both servers on CPUs 0–3; LexDB on one core; main `4b30c030`, 2026-11-30. All five answers match PostgreSQL's.
+Measured on 1 December 2026, `b5d8bb46` (JSONBench) and `9f0f5764` (JSON output), fixed clock, both servers on CPUs
+0–3, LexDB's queries on one core. Both suites give the two servers the same schema, the same indexes and the same SQL,
+and check every answer against PostgreSQL's.
 
-| Query | LexDB | PG 1 core | PG 4 proc | LexDB / PG 1 core | LexDB / PG 4 proc |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../charts/lexdb-jsonbench-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../charts/lexdb-jsonbench-light.svg">
+  <img alt="JSONBench totals at 1M and 10M documents, warm and disk-cold" src="../charts/lexdb-jsonbench-light.svg">
+</picture>
+
+### JSONBench
+
+`bench/jsonbench/run.sh`: ClickHouse's [JSONBench](https://github.com/ClickHouse/JSONBench), the usual comparison for
+analytics on JSON. Bluesky events in one `JSONB` column, with JSONBench's PostgreSQL DDL (`COMPRESSION lz4`, one index of
+five JSON expressions), load and five queries as published, on both servers. "Compressed" is the same with LexDB's table
+`USING compressed` ([compressed tables](compression.md)); nothing else changes. Warm: median of 3 after one run.
+Disk-cold (`JB_COLD=1`): before each of 3 runs the server is stopped, the OS page cache dropped and the server started.
+
+**Warm, 1M documents (ms)**
+
+| Query | LexDB | LexDB compressed | PG 1 core | PG 4 proc | LexDB / PG 4 proc |
 |---|---:|---:|---:|---:|---:|
-| Q1 events per collection | **96.7 ms** | 373.3 ms | 110.1 ms | 0.26 | 0.88 |
-| Q2 ... and distinct users, creates only | **167.4 ms** | 814.1 ms | 812.7 ms | 0.21 | 0.21 |
-| Q3 creates per hour, three collections | **377.3 ms** | 714.5 ms | 711.7 ms | 0.53 | 0.53 |
-| Q4 users' first posts | **90.8 ms** | 123.1 ms | 122.9 ms | 0.74 | 0.74 |
-| Q5 users' longest activity spans | **120.5 ms** | 143.5 ms | 143.5 ms | 0.84 | 0.84 |
-| **Total** | **852.7 ms** | 2,168.5 ms | 1,900.9 ms | **0.39** | **0.45** |
+| Q1 events per collection | **97.1** | **95.9** | 376.2 | 110.0 | 0.88 |
+| Q2 ... and distinct users, creates only | **169.1** | 178.0 | 879.5 | 843.0 | 0.20 |
+| Q3 creates per hour, three collections | 386.3 | **350.7** | 750.9 | 749.0 | 0.52 |
+| Q4 users' first posts | 96.5 | **78.6** | 128.4 | 124.8 | 0.77 |
+| Q5 users' longest activity spans | 125.9 | **112.7** | 148.8 | 149.2 | 0.84 |
+| **Total** | **874.9** | **815.9** | 2,283.8 | 1,976.0 | **0.44** |
 
-At 10M documents (the same, `bench/jsonbench/run.sh LEXDB W 10 3`):
+**Warm, 10M documents (ms)**
 
-| Query | LexDB | PG 1 core | PG 4 proc | LexDB / PG 1 core | LexDB / PG 4 proc |
+| Query | LexDB | LexDB compressed | PG 1 core | PG 4 proc | LexDB / PG 4 proc |
 |---|---:|---:|---:|---:|---:|
-| Q1 | **975.9 ms** | 3,620.1 ms | 1,382.2 ms | 0.27 | 0.71 |
-| Q2 | **1,719.3 ms** | 8,442.6 ms | 8,478.5 ms | 0.20 | 0.20 |
-| Q3 | 4,589.2 ms | 8,439.3 ms | **3,508.6 ms** | 0.54 | 1.31 |
-| Q4 | **986.1 ms** | 1,330.8 ms | 1,333.3 ms | 0.74 | 0.74 |
-| Q5 | **1,201.4 ms** | 1,528.3 ms | 1,527.1 ms | 0.79 | 0.79 |
-| **Total** | **9,471.9 ms** | 23,361.1 ms | 16,229.7 ms | **0.41** | **0.58** |
+| Q1 | 976.3 | **968.9** | 3,602.8 | 1,523.3 | 0.64 |
+| Q2 | 1,771.4 | 1,778.2 | 8,538.8 | 8,511.9 | 0.21 |
+| Q3 | 4,704.8 | 4,075.0 | 8,381.9 | **3,483.1** | 1.35 |
+| Q4 | 1,006.2 | **852.5** | 1,333.1 | 1,327.2 | 0.76 |
+| Q5 | 1,263.5 | **1,075.9** | 1,518.0 | 1,518.1 | 0.83 |
+| **Total** | **9,722.2** | **8,750.5** | 23,374.6 | 16,363.6 | **0.59** |
 
-PostgreSQL runs Q3 with 4 processes at 10M; LexDB's JSON queries run on one core.
+**Disk-cold, 1M documents (ms)**
 
-| | LexDB | PostgreSQL |
-|---|---:|---:|
-| load (one `\copy` per file) | 33.6 s | 11.1 s |
-| `VACUUM ANALYZE` | 1.2 s | 1.0 s |
-| `pg_total_relation_size('bluesky')` | 0.59 GB | 0.73 GB |
-| data directory on disk | 0.79 GB | 1.55 GB |
+| Query | LexDB | LexDB compressed | PG 1 core | PG 4 proc | LexDB / PG 4 proc |
+|---|---:|---:|---:|---:|---:|
+| Q1 | 151.1 | **148.4** | 460.9 | 335.0 | 0.45 |
+| Q2 | 227.3 | **224.9** | 6,475.3 | 6,243.5 | 0.04 |
+| Q3 | 890.1 | **840.0** | 6,058.7 | 6,171.7 | 0.14 |
+| Q4 | 741.6 | **502.1** | 4,321.2 | 4,242.6 | 0.17 |
+| Q5 | 778.3 | **529.9** | 4,241.0 | 4,213.4 | 0.18 |
+| **Total** | **2,788.4** | **2,245.3** | 21,557.1 | 21,206.2 | **0.13** |
+
+**Disk-cold, 10M documents (ms)**
+
+| Query | LexDB | LexDB compressed | PG 1 core | PG 4 proc | LexDB / PG 4 proc |
+|---|---:|---:|---:|---:|---:|
+| Q1 | 1,977.0 | **1,963.3** | 4,018.6 | 2,486.7 | 0.80 |
+| Q2 | 2,771.1 | **2,697.6** | 65,137.8 | 65,721.0 | 0.04 |
+| Q3 | 10,366.7 | **9,531.0** | 63,401.8 | 25,610.1 | 0.40 |
+| Q4 | 6,988.5 | **4,947.4** | 43,103.4 | 42,448.8 | 0.16 |
+| Q5 | 7,226.5 | **5,148.7** | 42,870.1 | 42,753.7 | 0.17 |
+| **Total** | **29,329.8** | **24,288.0** | 218,531.7 | 179,020.3 | **0.16** |
+
+**How each server reads** (`EXPLAIN ANALYZE`, kept with the results as `explain-*.txt`): both use JSONBench's index.
+
+| Query | LexDB | PostgreSQL |
+|---|---|---|
+| Q1 | the whole index, its entries alone (no document read) | parallel sequential scan of the table |
+| Q2 | the index range, its entries alone | Index Scan, each document read |
+| Q3 | an index lookup per collection, then the documents by key | Index Scan (at 10M with 4 processes: Parallel Index Scan) |
+| Q4, Q5 | the index range, then the documents by key | Index Scan |
+
+**Load and size**
+
+| | LexDB | LexDB compressed | PostgreSQL |
+|---|---:|---:|---:|
+| load 1M (one `\copy` per file) | 33.6 s | 19.4 s | 11.1 s |
+| load 10M | 266.5 s | 296.8 s | 119.2 s |
+| `pg_total_relation_size('bluesky')`, 1M / 10M | 0.59 / 6.07 GB | **0.18 / 2.35 GB** | 0.73 / 7.40 GB |
 
 LexDB keeps a `jsonb` value as its canonical text. `->`, `->>`, `#>` and `#>>` find the member in that text without
 parsing the document, and a chain like `data -> 'commit' ->> 'collection'` is one walk. A row an expression index's
-equality range gives is not checked again against the conditions that chose it. Nested values are skipped 32 bytes at a time, and a long last key is looked for from its object's end.
-In the batch engine a JSON path read as text is a column of the batch, read once per batch. When every path a
-query reads is a part of an expression index, the index's entries are read alone, with no document: PostgreSQL cannot
-read an expression index alone (Q1 reads the whole index instead of the table, Q2 its range). A path that is a part
-of an index lookup's prefix takes the lookup's value. Typed nodes evaluate `(x ->> 'k')::bigint`,
-`'epoch' + interval * n` and `extract(hour FROM to_timestamp(n))` per batch, and `ORDER BY ... LIMIT` over many
-groups makes the rows of the first groups only. An index range's rows are read by their keys in key order, the keys
-collected as integers where they are 8 bytes. Together these took the five queries from 69.8 s to 0.85 s, all on one
-core (see [design/lexdb-json.md](../../design/lexdb-json.md)).
+equality range gives is not checked again against the conditions that chose it. Nested values are skipped 32 bytes at a
+time, and a long last key is looked for from its object's end. In the batch engine a JSON path read as text is a column
+of the batch, read once per batch. When every path a query reads is a part of an expression index, the index's entries
+are read alone, with no document: PostgreSQL cannot read an expression index alone (Q1 reads the whole index instead of
+the table, Q2 its range), and cold this is the difference between reading the index and reading every document (Q2:
+0.23 against 6.24 s). A path that is a part of an index lookup's prefix takes the lookup's value. Typed nodes evaluate
+`(x ->> 'k')::bigint`, `'epoch' + interval * n` and `extract(hour FROM to_timestamp(n))` per batch, and
+`ORDER BY ... LIMIT` over many groups makes the rows of the first groups only. An index range's rows are read by their
+keys in key order, the keys collected as integers where they are 8 bytes. Together these took the five queries from
+69.8 s to 0.88 s, all on one core (see [design/lexdb-json.md](../../design/lexdb-json.md)).
+
+### JSON output (TPC-H SF1)
+
+`bench/jsonout/run.sh`: ten queries that build JSON documents from TPC-H SF1's tables and return them, in the shapes
+GraphQL and REST layers over PostgreSQL generate (Hasura, PostGraphile, PostgREST), each as an API page (customers
+1000–1009, or one day) and as a bulk export. Both servers have TPC-H's tables with the same keys and indexes
+(`bench/tpch/indexes.sql`). Every result is PostgreSQL's byte for byte, spacing and key order included. Median of 3.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../charts/lexdb-jsonout-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../charts/lexdb-jsonout-light.svg">
+  <img alt="JSON output over TPC-H SF1: per-query wall times of LexDB and PostgreSQL 18.6" src="../charts/lexdb-jsonout-light.svg">
+</picture>
+
+| Query | Shape | Documents | LexDB | PG 1 core | PG 4 proc | LexDB / PG 1 core |
+|---|---|---:|---:|---:|---:|---:|
+| q1 | `to_json(o)`, page | 113 | **0.8 ms** | 1.4 ms | 1.4 ms | 0.57 |
+| q2 | `to_jsonb(c)`, bulk | 150,000 | 608.0 ms | 439.2 ms | 442.9 ms | 1.38 |
+| q3 | `json_build_object`, page | 603 | **2.0 ms** | 2.7 ms | 2.7 ms | 0.74 |
+| q4 | `jsonb_build_object`, bulk | 228,637 | 748.4 ms | 655.7 ms | 655.8 ms | 1.14 |
+| q5 | order with its lines (lateral `json_agg`), page | 113 | 3.4 ms | 2.6 ms | 2.6 ms | 1.31 |
+| q6 | order with its lines, bulk | 19,313 | 498.6 ms | 212.4 ms | 208.8 ms | 2.35 |
+| q7 | customer, orders, lines, page | 10 | 3.3 ms | 2.8 ms | 2.7 ms | 1.18 |
+| q8 | customer, orders, lines, bulk | 5,908 | 1,425.7 ms | 712.8 ms | 715.3 ms | 2.00 |
+| q9 | one `json_agg` of rows, page | 113 in one array | **0.7 ms** | 1.3 ms | 1.3 ms | 0.54 |
+| q10 | one `json_agg` of rows, bulk | 150,000 in one array | 367.7 ms | 130.7 ms | 130.2 ms | 2.81 |
+
+LexDB is ahead on API-sized pages of whole rows, flat objects and single arrays, and behind on nested pages and every
+bulk export. It builds JSON in the row engine, a row at a time, and each nested array is a lateral subquery run per
+parent row; PostgreSQL's 4 processes do not help it here (it plans none of these in parallel). Building documents in
+the batch engine is the next step.
 
 ## Analytic queries (35 queries, 1M rows)
 
@@ -421,6 +500,7 @@ The tables above measure **warm** operation (both buffer pools and Linux OS page
 | **ClickBench 1M** (43 queries, 4c vs 4p) | `4.21 s` → **18.97 s** *(4.51×)* | `11.40 s` → 21.83 s *(1.91×)* | **0.87×** (**1.15× faster**, `0.91×` geomean, **26/43** faster) | Improved **1.85×** from `35.18 s` via `runAcross` 1–2 MiB slab `io_uring` read-ahead, zero-allocation `CheckDecode`, `par.map` `decodeChunks`, lazy `cdir` (`scanLeavesRaw`/`WarmRaw`), and `IoBufPool` reuse; wins 26/43 cold (`q28` **474.0 vs 1,319.9 ms** [**2.78×**], `q32` **496.3 vs 1,057.0 ms** [**2.13×**], `q9` **424.7 vs 734.0 ms** [**1.73×**]) |
 | **ClickBench + 3 skipping indexes** (`q19`–`q23`, 4c) | `341–566 ms` *(base cold)* → `720–1,149 ms` | — | 0.35–0.49× *(cold load overhead)* | Lazy per-queried-column companion B+tree loading cuts cold skip-index load roughly in half vs eager loading (`1,623–2,194 ms` → `720–1,149 ms`), though cold scanning all pages (`341–566 ms`) still beats loading Bloom summaries when cold |
 | **Social Graph 11q** (`G1`–`G11`, 1c) | `487.6 ms` → **875.8 ms** *(1.80×)* | `5,661 ms` → 8,151 ms *(1.44×)* | **0.11×** (**9.31× faster**, `0.14×` geomean, **11/11** faster) | LexDB wins every query cold: `G1` **1.79 vs 9.22 ms**, `G2` **3.89 vs 12.68 ms**, `G10` **20.51 vs 1,404.40 ms** (**68.5×**), `G11` **68.97 vs 1,662.51 ms** (**24.1×**), `G8` **192.74 vs 1,325.97 ms** (**6.9×**), `G9` **261.06 vs 2,279.09 ms** (**8.7×**) |
+| **JSONBench 1M / 10M** (5 queries, 1c vs 4p) | `0.88 s` → **2.79 s** / `9.72 s` → **29.33 s** | `1.98 s` → 21.21 s / `16.36 s` → 179.02 s | **0.13× / 0.16×** (**7.60× / 6.10× faster**, **5/5** both) | Q2 reads its index alone: **0.23 vs 6.24 s** (1M), **2.77 vs 65.72 s** (10M); a compressed table **2.25 s / 24.29 s** ([JSON](#json)) |
 | **Star-schema joins** (`J1`–`J6`, 1c) | `0.70–78.15 ms` → `153.2–196.3 ms` | `0.18–48.9 ms` → **5.9–70.0 ms** (PG4) | 2.23–25.8× vs PG4 | First-touch `fact_sales` companion skipping-index tree load floor (~`153 ms`, down from `179–253 ms`) vs PG's **5.93–70.00 ms** |
 
 ## Not measured in this run

@@ -270,3 +270,59 @@ the batch's one buffer, no value per row). Q3 did not change (311 to 316 ms) and
 - **The rest of 5e:** fetching rows by key is still the largest part of Q3 (65% at 10M). About a quarter of Q3 is decoding each fetched row's document into a value, when only `time_us` is needed. Reading the path from the leaf's bytes during the decode would save that copy.
 - **5g (parallel):** deferred by the user.
 - **EXPLAIN:** still names the path the planner chose, not the index the batches read alone.
+
+## 6. Cold, compressed, and building JSON (2026-12-01)
+
+**JSONBench disk-cold and compressed** (`b5d8bb46`; `bench/jsonbench/run.sh` with `JB_COLD=1`, `JB_LEXDB_AM=compressed`):
+
+| total | LexDB | LexDB compressed | PG 1 core | PG 4 proc |
+|---|---:|---:|---:|---:|
+| 1M warm | 875 ms | **816 ms** | 2,284 ms | 1,976 ms |
+| 10M warm | 9.72 s | **8.75 s** | 23.37 s | 16.36 s |
+| 1M cold | 2.79 s | **2.25 s** | 21.56 s | 21.21 s |
+| 10M cold | 29.33 s | **24.29 s** | 218.53 s | 179.02 s |
+| table + index, 1M / 10M | 0.59 / 6.07 GB | **0.18 / 2.35 GB** | 0.73 / 7.40 GB | |
+
+- **Cold:** Q1 and Q2 read the index alone and stay near their warm times (Q2 at 10M: 2.77 s against PostgreSQL's 65.7 s,
+  which reads every document). Q3-Q5 fetch documents by key, which is most of their cold time.
+- **Compressed:** faster warm and cold, since a leaf holds two to three times the documents and Q3-Q5's fetches read
+  fewer pages. A first compressed run straight after its load was slower (1,187 ms): the load's checkpoint was still
+  compressing leaves during the queries. The harness now takes a `CHECKPOINT` after a load.
+- **Plans:** each run keeps every query's `EXPLAIN ANALYZE` per mode (`explain-*.txt`), so the same-index claim is checked
+  each time.
+
+**JSON output** (`bench/jsonout`, ten queries building JSON from TPC-H SF1). It needed:
+
+- whole rows as JSON: `to_json(t)`, `row_to_json(t)`, `to_jsonb(t)`, `json_agg(t)`, `jsonb_agg(t)` of a FROM item
+  (`lexdb_bind.wholeRowJson`: the item's columns as alias.* gives them; `Names.rows` makes the statement read every
+  column, since `narrow` sees only names; +7 instructions per point select for the flag);
+- PostgreSQL's json text: `json_agg` (", " between values, a new line before rows and arrays), `json_build_array`,
+  `json_object_agg` (`{ "k" : v }`), and a json or jsonb value inside them copied as it is, not parsed and rewritten.
+
+Then all ten answers are PostgreSQL's byte for byte. lexdb leads on pages of rows, objects and arrays (1.35-1.86x) and
+trails on nested pages (1.18-1.31x) and bulk exports (1.14-2.81x).
+
+**Next for JSON output:** build documents in the batch engine. A `json_build_object` of columns is a text column made
+per batch (the keys' quoted text written once; each value's JSON text appended from the batch's typed columns). A
+lateral `json_agg` keyed by its parent's key is a grouped aggregate over the child table, joined back by the key, not
+a subquery per parent row (q6, q8: 19,313 and 5,908 parents).
+
+## 7. Plan: skipping indexes on expressions and on JSON columns
+
+Skipping indexes (`lexdb_skip`) summarise one plain column per leaf: `minmax`, `set`, `bloom_filter`, `ngrambf`,
+`tokenbf`. Queries find them by the column's place (`SkipQuery.strPl`, `likePl`, `tokPl` ...), filled by
+`lexdb_pipe.cSkipOf` from the batch conditions.
+
+- **On an expression:** `CREATE INDEX i ON t USING ngrambf ((data ->> 'text'))`, or any immutable expression of one
+  column. The index gets a place of its own beyond the table's (`SkipMeta.xplace`), and its summary of a leaf is built
+  from the expression's value per row: a JSON path's by `lexdb_json`'s path walk over the column's text, any other
+  expression by an evaluator the executor registers. A condition on the same expression (a JSON path is a derived batch
+  column, `JDer`; anything else a `BNode.Gen`) is matched to the index by its normalised text, as expression B-tree
+  indexes are, and filtered at the index's place.
+- **On a JSON column itself:** `CREATE INDEX i ON t USING bloom_filter (data)` (and `ngrambf`, `tokenbf`) on a `json`
+  or `jsonb` column summarise every scalar value in the documents (each string's text as `->>` gives it, numbers and
+  booleans as written). Then a condition on any path of the column can skip leaves: `data ->> 'k' = 'v'`, `IN`,
+  `LIKE '%x%'` (ngrams), `has_token`, and `data @> '{"k": "v"}'` (each scalar of the right side). A constant that could
+  be an object's or array's text (`{`, `[`) is not used. `minmax` and `set` are refused on a JSON column.
+- **Checks:** every query run with and without the index gives the same rows (skipping never drops a matching row),
+  counters show leaves skipped, and a JSONBench-style needle query set (one `did`, a word in post text) measures it.

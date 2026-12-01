@@ -21,13 +21,24 @@ lexell/bench/jsonbench/run.sh /tmp/lexdb ~/jsonbench-10m 10 3    # 10M
 
 `JB_ONLY=lexdb` or `JB_QUERIES=1,4` repeat a part without reloading (a workdir keeps its loaded servers).
 
+```sh
+JB_COLD=1 lexell/bench/jsonbench/run.sh /tmp/lexdb ~/jsonbench-1m 1 3          # disk-cold, after a warm run loaded it
+JB_ONLY=lexdb JB_LEXDB_AM=compressed lexell/bench/jsonbench/run.sh /tmp/lexdb ~/jsonbench-1m-c 1 3
+```
+
+- `JB_COLD=1`: before every timed run the server is stopped, the OS page cache dropped (`drop-caches`, installed as
+  `bench/tpch/README.md` says) and the server started again; results in `WORKDIR/out-cold`.
+- `JB_LEXDB_AM=compressed`: lexdb's table `USING compressed` (its own workdir; compare its `lexdb.tsv` with a plain
+  workdir's PostgreSQL results).
+- Each warm run keeps every query's `EXPLAIN ANALYZE` per mode in `out/explain-*.txt`.
+
 ## How it differs from JSONBench's own runs
 
 - Like `bench/clickbench/run.sh`: both servers on CPUs 0-3, CPU boost off, PostgreSQL 18 on one core (`pg1`) and with
   4 processes (`pg4`, `max_parallel_workers_per_gather = 3`), PostgreSQL's memory settings as there
   (`shared_buffers` 8 GB here).
-- Warm only: one untimed run, then the median (and best) of 3. JSONBench's first run of each query follows a drop of
-  the page cache, which needs root.
+- Warm: one untimed run, then the median (and best) of 3. Cold (`JB_COLD=1`): the median of 3 runs, each the first
+  query of a fresh server after the page cache is dropped (JSONBench's own cold run is one such run).
 - The answers are compared: an md5 of each query's rows against PostgreSQL's (Q1's sorted, since it orders by a count
   that ties).
 - Load time and size are reported, which JSONBench leaves out for its comparisons.

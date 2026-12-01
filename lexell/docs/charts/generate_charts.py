@@ -186,30 +186,32 @@ def make_compile_chart(theme_name: str) -> str:
 
 def make_lexdb_olap_chart(theme_name: str) -> str:
     t = THEMES[theme_name]
-    w, h = 840, 326
+    w, h = 840, 382
     parts = [
         text_el(22, 30, "LexDB vs PostgreSQL 18.6 — Analytics Warm & True Disk-Cold", size=15.5, fill=t["title"], weight="700"),
-        text_el(22, 48, "Total suite wall time in seconds (4 physical cores, Social Graph 1c, fixed 3.8 GHz, no MVs) — lower is better", size=11.5, fill=t["sub"]),
+        text_el(22, 48, "Total suite wall time in seconds (4 physical cores; Social Graph and JSONBench 1 core; fixed 3.8 GHz, no MVs) — lower is better", size=11.5, fill=t["sub"]),
         draw_legend([("LexDB", t["lex"]), ("PostgreSQL 18.6 (4 proc)", t["peer1"])], 22, 70, t),
     ]
 
     panels = [
         (
-            22, 84, 388, 222,
+            22, 84, 388, 278,
             "Warm Cache (seconds, lower is better)",
             [
                 ("TPC-H SF1 (22q)", 3.11, 9.23, "2.96× faster", 12.2),
                 ("ClickBench 1M (43q)", 4.21, 11.40, "2.71× faster", 12.2),
                 ("35 Analytic (1M)", 3.25, 4.77, "1.70× geomean", 12.2),
+                ("JSONBench 1M (5q, 1c)", 0.88, 1.98, "2.26× faster", 12.2),
             ],
         ),
         (
-            430, 84, 388, 222,
+            430, 84, 388, 278,
             "True Disk-Cold (drop_caches=3 per trial)",
             [
                 ("TPC-H SF1 (22q)", 12.48, 39.86, "3.19× faster", 42.0),
                 ("ClickBench 1M (43q)", 18.97, 21.83, "1.15× faster", 42.0),
                 ("Social Graph (11q, 1c)", 0.88, 8.15, "9.31× faster", 42.0),
+                ("JSONBench 1M (5q, 1c)", 2.79, 21.21, "7.60× faster", 42.0),
             ],
         ),
     ]
@@ -1021,6 +1023,81 @@ def make_lexell_commands_chart(theme_name: str) -> str:
     return svg_wrap(w, h, "\n".join(parts), t)
 
 
+def make_lexdb_jsonbench_chart(theme_name: str) -> str:
+    t = THEMES[theme_name]
+    w, h = 840, 330
+    parts = [
+        text_el(22, 30, "LexDB vs PostgreSQL 18.6 — JSONBench (Bluesky events in one JSONB column)", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Total wall time of the 5 queries in seconds; LexDB on 1 core, fixed 3.8 GHz; each size scaled to its longest bar — lower is better", size=11.5, fill=t["sub"]),
+        draw_legend([("LexDB", t["lex"]), ("LexDB compressed", t["lex_cold"]), ("PostgreSQL 1 core", t["peer1"]), ("PostgreSQL 4 proc", t["peer2"])], 22, 70, t),
+    ]
+    panels = [
+        (22, "Warm cache", [("1M documents", [0.875, 0.816, 2.284, 1.976]), ("10M documents", [9.72, 8.75, 23.37, 16.36])]),
+        (430, "Disk-cold (page cache dropped before every run)", [("1M documents", [2.79, 2.25, 21.56, 21.21]), ("10M documents", [29.33, 24.29, 218.53, 179.02])]),
+    ]
+    cols = [t["lex"], t["lex_cold"], t["peer1"], t["peer2"]]
+    for px, ptitle, groups in panels:
+        py, pw, ph = 84, 388, 226
+        parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+        parts.append(text_el(px + 14, py + 22, ptitle, size=12.5, fill=t["title"], weight="600"))
+        bar_x = px + 112
+        bar_w = pw - 186
+        ry = py + 40
+        for gname, vals in groups:
+            scale = max(vals)
+            best_pg = min(vals[2], vals[3])
+            parts.append(text_el(bar_x - 10, ry + 12, gname, size=11, fill=t["label"], weight="700", anchor="end"))
+            parts.append(text_el(bar_x - 10, ry + 26, f"{best_pg / vals[0]:.2f}× faster", size=10, fill=t["badge_fg"], weight="600", anchor="end"))
+            parts.append(text_el(bar_x - 10, ry + 39, f"({best_pg / vals[1]:.2f}× compressed)", size=9.5, fill=t["badge_fg"], weight="500", anchor="end"))
+            for k, v in enumerate(vals):
+                bw = max(4.0, (v / scale) * bar_w)
+                y = ry + k * 21
+                parts.append(f'  <rect x="{bar_x:.1f}" y="{y:.1f}" width="{bw:.1f}" height="15" rx="3" fill="{cols[k]}"/>')
+                parts.append(text_el(bar_x + bw + 6, y + 12, f"{v:,.2f} s", size=10.5, fill=t["val"] if k < 2 else t["val_muted"], weight="700" if k < 2 else "400"))
+            ry += 92
+    return svg_wrap(w, h, "\n".join(parts), t)
+
+
+def make_lexdb_jsonout_chart(theme_name: str) -> str:
+    t = THEMES[theme_name]
+    w, h = 840, 348
+    parts = [
+        text_el(22, 30, "LexDB vs PostgreSQL 18.6 — Building JSON from TPC-H SF1 tables", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Wall time per query in ms; LexDB 1 core vs PostgreSQL 1 core (4 processes within 3%); each row scaled to its longer bar — lower is better", size=11.5, fill=t["sub"]),
+        draw_legend([("LexDB", t["lex"]), ("PostgreSQL 18.6 (1 core)", t["peer1"])], 22, 70, t),
+    ]
+    panels = [
+        (22, "API pages (customers 1000–1009, one day)", [
+            ("q1 row as JSON", 0.8, 1.4), ("q3 flat object", 2.0, 2.7), ("q5 order + lines", 3.4, 2.6),
+            ("q7 cust→order→line", 3.3, 2.8), ("q9 one array", 0.7, 1.3)]),
+        (430, "Bulk exports (thousands of documents)", [
+            ("q2 row as JSONB", 608.0, 439.2), ("q4 flat object", 748.4, 655.7), ("q6 order + lines", 498.6, 212.4),
+            ("q8 cust→order→line", 1425.7, 712.8), ("q10 one array", 367.7, 130.7)]),
+    ]
+    for px, ptitle, rows in panels:
+        py, pw, ph = 84, 388, 244
+        parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+        parts.append(text_el(px + 14, py + 22, ptitle, size=12.5, fill=t["title"], weight="600"))
+        bar_x = px + 132
+        bar_w = pw - 206
+        ry = py + 38
+        for label, lv, pv in rows:
+            scale = max(lv, pv)
+            r = pv / lv
+            badge = f"{r:.2f}× faster" if r >= 1 else f"{1 / r:.2f}× slower"
+            parts.append(text_el(bar_x - 10, ry + 12, label, size=11, fill=t["label"], weight="600", anchor="end"))
+            parts.append(text_el(bar_x - 10, ry + 26, badge, size=10, fill=t["badge_fg"] if r >= 1 else t["val_muted"], weight="600", anchor="end"))
+            lw = max(4.0, (lv / scale) * bar_w)
+            pw_bar = max(4.0, (pv / scale) * bar_w)
+            fmt = (lambda v: f"{v:.1f} ms") if scale < 10 else (lambda v: f"{v:,.0f} ms")
+            parts.append(f'  <rect x="{bar_x:.1f}" y="{ry:.1f}" width="{lw:.1f}" height="13" rx="3" fill="{t["lex"]}"/>')
+            parts.append(text_el(bar_x + lw + 6, ry + 10.5, fmt(lv), size=11, fill=t["val"], weight="700"))
+            parts.append(f'  <rect x="{bar_x:.1f}" y="{ry+16:.1f}" width="{pw_bar:.1f}" height="13" rx="3" fill="{t["peer1"]}"/>')
+            parts.append(text_el(bar_x + pw_bar + 6, ry + 26.5, fmt(pv), size=11, fill=t["val_muted"]))
+            ry += 40
+    return svg_wrap(w, h, "\n".join(parts), t)
+
+
 GENERATORS = {
     "lexell-http": make_http_chart,
     "lexell-compile": make_compile_chart,
@@ -1033,6 +1110,8 @@ GENERATORS = {
     "lexell-commands": make_lexell_commands_chart,
     "lexdb-summary": make_lexdb_summary_chart,
     "lexdb-olap": make_lexdb_olap_chart,
+    "lexdb-jsonbench": make_lexdb_jsonbench_chart,
+    "lexdb-jsonout": make_lexdb_jsonout_chart,
     "lexdb-oltp": make_lexdb_oltp_chart,
     "lexdb-graph": make_lexdb_graph_chart,
     "lexdb-mv-skip": make_lexdb_mv_skip_chart,

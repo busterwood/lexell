@@ -322,11 +322,53 @@ With **no materialized views and no explicit skipping indexes**, LexDB's AVX2-ve
 | **TPC-H SF1** (22 queries, 4 cores via `par.map`) | **3.11 s** *(4.60 s CPU)* | 9.23 s (4 proc) *(15.50 s 1c CPU)* | **2.96× faster** than 4-process PG overall (`0.46×` geomean, 18/22 faster; `q1` **248 ms** — **3.58×**, `q6` **95 ms** — **2.18×**, `q9` **302 ms** — **2.67×**, `q13` **218 ms** — **4.63×**, `q18` **99 ms** — **29.7×**); **3.37× less total CPU** |
 | **ClickBench 1M** (43 queries, 105 cols, 4 cores via `par.map`) | **4.21 s** *(6.34 s CPU)* | 11.40 s (4 proc) *(23.12 s 1c CPU)* | **2.71× faster** than 4-process PG (**43/43** faster, `0.44×` geomean, no MVs); **3.65× less total CPU** (`0.25×` geomean) |
 | **35 Analytic Queries** (1M rows, 4 cores via `par.map`) | **0.35× CPU / 0.59× wall** | 1 core / 4 proc | **2.89× less total CPU** than 1-core PG (**35/35** ahead of PG1 on wall); **1.70× faster** geomean wall time than 4-process PG (**32/35** level or ahead, summed **3,249** vs 4,770 ms) |
-| **JSONBench 1M / 10M** (5 queries over one `JSONB` column, 1 core) | **0.85 s** (1M) / **9.47 s** (10M), wall | 2.17 s (1M) / 23.4 s (10M), 1 core; 1.90 s (1M) / 16.2 s (10M), 4 proc | **2.23× / 1.71× faster** than 4-process PG on one core, **2.54× / 2.47×** than 1-core PG; 1M **5/5** ahead (Q2 **167 vs 813 ms**: an expression index read alone) ([details](lexell/docs/lexdb/performance.md#jsonbench-1m-documents)) |
+| **JSONBench 1M** (5 queries over one `JSONB` column, LexDB on 1 core) | **0.88 s** wall | 1.98 s (4 proc) / 2.28 s (1 core) | **2.26× faster** than 4-process PG, **2.61×** than 1-core PG; **5/5** queries ahead of both ([JSON](#3-json)) |
+| **JSONBench 10M** (the same, 10M documents) | **9.72 s** wall | 16.36 s (4 proc) / 23.37 s (1 core) | **1.68× faster** than 4-process PG, **2.40×** than 1-core PG; 4/5 ahead of 4-process PG (Q3 **4.70 vs 3.48 s**, PG parallel) |
 | **Selective star-schema joins** (1M fact rows, 6 patterns, 1 core) | **0.70–78.15 ms** | 0.18–77.1 ms (1 core) / 0.18–48.9 ms (4 proc) | **2.56×** vs PG1 / **1.43×** vs PG4 (geomean); `J6` **0.70 ms** (**35.1×** PG4), `J5` **6.87 ms** (**3.66×** PG4) |
 | **Bulk `\copy` loads** (5 cases, 1M–10M rows) | **0.30–3.18 s** | 0.71–8.01 s | **1.27–2.53× faster** on every workload (`225–2,104 MB` peak RSS) |
 
-### 3. Property graphs (SQL/PGQ)
+### 3. JSON
+
+Two kinds of JSON work, both against PostgreSQL 18.6 with the same schema, the same indexes and the same SQL on both
+sides, every answer checked against PostgreSQL's:
+
+- **Reading JSON:** ClickHouse's [JSONBench](lexell/bench/jsonbench/README.md), Bluesky events in one `JSONB` column with
+  JSONBench's own PostgreSQL DDL (one five-part expression index, which both servers use: the `EXPLAIN ANALYZE` plans
+  are kept with the results) and its five analytical queries, at 1M and 10M documents. LexDB runs on one core; it reads
+  an expression index's entries alone where every path a query needs is in it, which PostgreSQL cannot do.
+- **Writing JSON:** [JSON output](lexell/bench/jsonout/README.md), ten queries that build documents from TPC-H SF1's
+  tables the way GraphQL and REST layers do (`to_json` of rows, `json_build_object`, nested `json_agg` in lateral
+  joins), each as an API page and as a bulk export. Every result is PostgreSQL's byte for byte.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexdb-jsonbench-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexdb-jsonbench-light.svg">
+  <img alt="JSONBench totals at 1M and 10M documents, warm and disk-cold: LexDB, LexDB compressed, PostgreSQL 18.6 on 1 core and 4 processes" src="lexell/docs/charts/lexdb-jsonbench-light.svg">
+</picture>
+
+| JSONBench (5 queries, seconds) | LexDB | LexDB compressed | PostgreSQL 1 core | PostgreSQL 4 proc | Takeaway |
+|---|---:|---:|---:|---:|---|
+| **1M warm** | **0.88** | **0.82** | 2.28 | 1.98 | **2.26×** faster than 4-process PG (**2.42×** compressed), 5/5 queries ahead |
+| **10M warm** | **9.72** | **8.75** | 23.37 | 16.36 | **1.68×** (**1.87×** compressed); Q3 trails PG's 4 processes (4.70 vs 3.48 s) |
+| **1M disk-cold** | **2.79** | **2.25** | 21.56 | 21.21 | **7.60×** (**9.43×** compressed): Q2 reads its index alone, **0.23 vs 6.24 s** |
+| **10M disk-cold** | **29.33** | **24.29** | 218.53 | 179.02 | **6.10×** (**7.37×** compressed) |
+| table + index (`pg_total_relation_size`), 1M / 10M | 0.59 / 6.07 GB | **0.18 / 2.35 GB** | 0.73 / 7.40 GB | | a [compressed table](lexell/docs/lexdb/compression.md) holds JSONBench's documents in **a quarter to a third** of PostgreSQL's space (its `COMPRESSION lz4` included) |
+
+A compressed table is faster as well as smaller here: its leaves hold more documents each, so the row fetches of Q3–Q5
+read fewer pages. It loads 1M documents faster (19.4 s against 33.6 s) and 10M a little slower (297 s against 267 s;
+PostgreSQL 119 s).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexdb-jsonout-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexdb-jsonout-light.svg">
+  <img alt="JSON output over TPC-H SF1: per-query wall times of LexDB and PostgreSQL 18.6 for API pages and bulk exports" src="lexell/docs/charts/lexdb-jsonout-light.svg">
+</picture>
+
+Building JSON, LexDB is ahead on API-sized pages of whole rows, flat objects and single arrays (**1.35–1.86×**), and
+behind on nested pages (1.18–1.31×) and on every bulk export (1.14–2.81×): it builds JSON a row at a time, and each
+nested array is a lateral subquery per parent row. Building documents in the batch engine is the next step.
+
+### 4. Property graphs (SQL/PGQ)
 
 Measured single-core / single-thread (`cpu-boost off`, 3.8 GHz) with 100% exact result parity across relational and dedicated graph engines:
 
@@ -344,7 +386,7 @@ Measured single-core / single-thread (`cpu-boost off`, 3.8 GHz) with 100% exact 
 
 On the **11-query social-graph suite** (local traversals, triangles, and shortest paths), LexDB is the **fastest of all four engines** (`487.6 ms` total — **1.97× faster than DuckPGQ**, **2.80× faster than Kùzu**, **11.61× faster than PG1**; `0.44 ms` warm / `0.72 ms` cold 5-hop shortest path, `213.1 ms` 1M-edge triangles; geomean **7.57×** vs PG1, **2.97×** vs DuckPGQ, **5.68×** vs Kùzu). On **LDBC LSQB** (pure full-graph analytical pattern counting), in-memory DuckDB 2.0 + DuckPGQ (with matching `PRIMARY KEY` / `FOREIGN KEY` constraints) leads overall, while LexDB is **#2 overall and #1 among disk-backed transactional & graph databases** (`8.63 s` at SF1), beating PostgreSQL 18 (**7.42×** geomean on completed queries), Kùzu (**3.66×** geomean, **12.16×** total), and Neo4j Community (**14.51×** geomean, **18.07×** total), and ranking **#1 fastest of all five engines** on `Q6` at both SF1 (`122.9 ms` — **4.63× faster than DuckPGQ+FK**) and SF0.1 (`12.1 ms` — **1.62× faster than DuckPGQ+FK**). See **[Property graphs in LexDB](lexell/docs/lexdb/property-graphs.md)** for full query-by-query tables and methodology.
 
-### 4. True disk-cold NVMe benchmarks (`drop_caches=3`)
+### 5. True disk-cold NVMe benchmarks (`drop_caches=3`)
 
 To isolate true disk-cold NVMe I/O (`btrfs` over LUKS), each server was stopped, `sync` + `echo 3 > /proc/sys/vm/drop_caches` was run, and a fresh server started before **every** single query trial (median of 3 cold runs at fixed 3.8 GHz, `cpu-boost off`, pinned identically to the warm runs):
 
@@ -354,6 +396,7 @@ To isolate true disk-cold NVMe I/O (`btrfs` over LUKS), each server was stopped,
 | **ClickBench 1M** (43 queries, 4c vs 4p) | `4.21 s` → **18.97 s** | 21.83 s | **0.87×** (**1.15× faster**, **26/43**) | Parallel 1–2 MiB slab `io_uring` read-ahead + `par.map` page decode + lazy `cdir`: `q28` **2.78×**, `q32` **2.13×**, `q9` **1.73×** |
 | **ClickBench + 3 skipping indexes** (`q19`–`q23`, 4c) | `341–566 ms` → `720–1,149 ms` | — | — | Lazy per-queried-column companion B+tree loading cuts cold skip-index load roughly in half (`720–1,149 ms`) |
 | **Social Graph 11q** (`G1`–`G11`, 1c) | `487.6 ms` → **875.8 ms** | 8,150.6 ms | **0.11×** (**9.31× faster**, **11/11**) | `G10` **20.5 vs 1,404.4 ms** (**68.5×**), `G11` **69.0 vs 1,662.5 ms** (**24.1×**), `G9` **261.1 vs 2,279.1 ms** (**8.7×**) |
+| **JSONBench 1M / 10M** (5 queries, LexDB 1c vs 4p) | `0.88 s` → **2.79 s** / `9.72 s` → **29.33 s** | 21.21 s / 179.02 s | **0.13× / 0.16×** (**7.60× / 6.10× faster**, **5/5** both) | Q2 reads its index alone: **0.23 vs 6.24 s** (1M), **2.77 vs 65.72 s** (10M); compressed: **2.25 s / 24.29 s** |
 | **Star-schema joins** (`J1`–`J6`, 1c) | `0.70–78.15 ms` → `153.2–196.3 ms` | 5.9–70.0 ms *(PG4)* | 2.23–25.8× | Cold first touch still pays the `fact_sales` companion skipping-index tree load floor (~`153 ms`) |
 
 See [True disk-cold benchmarks](lexell/docs/lexdb/performance.md#true-disk-cold-benchmarks-drop_caches3) for details.
