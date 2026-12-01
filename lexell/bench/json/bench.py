@@ -35,7 +35,7 @@ FILTERS = [
 
 
 def build(src, out, native):
-    cmd = [LXLC, src, '-o', out] + (['--native'] if native else ['--c'])
+    cmd = [LXLC, src, '-o', out] + (['--native', '-O'] if native else ['--c'])
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         sys.exit('building %s failed: %s' % (src, r.stderr[-800:]))

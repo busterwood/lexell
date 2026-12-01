@@ -840,63 +840,85 @@ def make_lexell_regex_chart(theme_name: str) -> str:
 
 def make_lexell_json_chart(theme_name: str) -> str:
     t = THEMES[theme_name]
-    w, h = 840, 396
+    w, h = 840, 412
     parts = [
-        text_el(22, 30, "JSON Library & jq Port — Lexell vs jq 1.7.1 & Python json (80.2 MB)", size=15.5, fill=t["title"], weight="700"),
-        text_el(22, 48, "Wall time in milliseconds at fixed 3.8 GHz (identical SHA-256 outputs) — lower is better", size=11.5, fill=t["sub"]),
-        draw_legend([("Lexell", t["lex"]), ("jq 1.7.1 / Python 3.14 json", t["peer1"])], 22, 70, t),
+        text_el(22, 30, "JSON Library & jq Port — Lexell vs Rust, Node.js & jq 1.7.1 (80.2 MB)", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Wall time in milliseconds at fixed 3.8 GHz (best of 5; jq best of 3, identical SHA-256) — lower is better", size=11.5, fill=t["sub"]),
+        draw_legend([
+            ("Lexell (-O)", t["lex"]),
+            ("Rust serde_json", t["peer1"]),
+            ("Rust simd-json", t["peer3"]),
+            ("Rust sonic-rs", t["lex_cold"]),
+            ("Node.js v26", t["peer2"]),
+        ], 22, 70, t),
     ]
 
-    # Left panel: jq filters
-    px, py, pw, ph = 22, 84, 412, 292
+    # Left panel: DOM Library vs Rust crates & Node.js
+    px, py, pw, ph = 22, 84, 424, 308
+    parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+    parts.append(text_el(px + 14, py + 22, "Dynamic DOM vs Rust & Node.js (ms, lower is better)", size=12, fill=t["title"], weight="600"))
+    dom_groups = [
+        ("parse", "1.11× vs serde_json", [
+            (215.5, t["lex"], True),
+            (238.3, t["peer1"], False),
+            (231.0, t["peer3"], False),
+            (59.8, t["lex_cold"], False),
+            (456.2, t["peer2"], False),
+        ]),
+        ("compact", "level vs serde_json", [
+            (148.9, t["lex"], True),
+            (147.2, t["peer1"], False),
+            (160.8, t["peer3"], False),
+            (108.8, t["lex_cold"], False),
+            (247.7, t["peer2"], False),
+        ]),
+        ("pretty", "1.11× vs serde_json", [
+            (191.5, t["lex"], True),
+            (212.4, t["peer1"], False),
+            (175.1, t["peer3"], False),
+            (159.6, t["lex_cold"], False),
+            (333.6, t["peer2"], False),
+        ]),
+    ]
+    bar_x = px + 114
+    bar_w = pw - 186
+    ry = py + 40
+    for label, note, bars in dom_groups:
+        scale = max(v for v, _, _ in bars)
+        parts.append(text_el(bar_x - 8, ry + 26, label, size=11, fill=t["label"], weight="700", anchor="end"))
+        parts.append(text_el(bar_x - 8, ry + 40, note, size=9.5, fill=t["badge_fg"], weight="600", anchor="end"))
+        for k, (val, col, bold) in enumerate(bars):
+            bw = max(4.0, (val / scale) * bar_w)
+            y = ry + k * 15
+            parts.append(f'  <rect x="{bar_x:.1f}" y="{y:.1f}" width="{bw:.1f}" height="11.5" rx="2.5" fill="{col}"/>')
+            parts.append(text_el(bar_x + bw + 5, y + 9.5, f"{val:.1f} ms", size=9.5, fill=t["val"] if bold else t["val_muted"], weight="700" if bold else "400"))
+        ry += 88
+
+    # Right panel: jq filters vs jq 1.7.1
+    px, py, pw, ph = 462, 84, 356, 308
     parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
     parts.append(text_el(px + 14, py + 22, "Lexell jq vs jq 1.7.1 (ms, lower is better)", size=12, fill=t["title"], weight="600"))
     jq_rows = [
-        ("jq .", 940, 3080, "3.3×"),
-        ("jq -c .", 820, 2710, "3.3×"),
-        ("jq length", 510, 1390, "2.7×"),
-        ("qty | add", 640, 1710, "2.7×"),
-        ("map(select)", 710, 1690, "2.4×"),
-        ("group_by", 1000, 2040, "2.0×"),
+        ("jq .", 811, 2838, "3.5×"),
+        ("jq -c .", 733, 2522, "3.4×"),
+        ("jq length", 439, 1299, "3.0×"),
+        ("qty | add", 585, 1581, "2.7×"),
+        ("map(select)", 609, 1566, "2.6×"),
+        ("group_by", 665, 1830, "2.8×"),
     ]
-    bar_x = px + 96
-    bar_w = pw - 178
-    ry = py + 38
+    bar_x = px + 92
+    bar_w = pw - 166
+    ry = py + 42
     for label, lv, rv, mult in jq_rows:
         parts.append(text_el(bar_x - 8, ry + 11, label, size=10.5, fill=t["label"], weight="600", anchor="end"))
         parts.append(text_el(bar_x - 8, ry + 23, mult + " faster", size=9.5, fill=t["badge_fg"], weight="600", anchor="end"))
-        lw = max(4.0, (lv / 3200.0) * bar_w)
-        rw = max(4.0, (rv / 3200.0) * bar_w)
+        lw = max(4.0, (lv / 3000.0) * bar_w)
+        rw = max(4.0, (rv / 3000.0) * bar_w)
         parts.append(f'  <rect x="{bar_x:.1f}" y="{ry:.1f}" width="{lw:.1f}" height="10.5" rx="2.5" fill="{t["lex"]}"/>')
         parts.append(text_el(bar_x + lw + 5, ry + 9, f"{lv:,} ms", size=10, fill=t["val"], weight="700"))
         parts.append(f'  <rect x="{bar_x:.1f}" y="{ry+14:.1f}" width="{rw:.1f}" height="10.5" rx="2.5" fill="{t["peer1"]}"/>')
         parts.append(text_el(bar_x + rw + 5, ry + 23, f"{rv:,} ms", size=10, fill=t["val_muted"]))
-        ry += 41
-
-    # Right panel: Library vs Python json
-    px, py, pw, ph = 450, 84, 368, 292
-    parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
-    parts.append(text_el(px + 14, py + 22, "JSON Library vs Python json (ms)", size=12, fill=t["title"], weight="600"))
-    py_rows = [
-        ("parse", 351, 1130, "3.2× faster", True),
-        ("compact write", 451, 783, "1.7× faster", True),
-        ("pretty write", 507, 861, "1.7× faster", True),
-        ("query (sum)", 139, 54, "2.6× slower", False),
-        ("visit (each)", 152, 54, "2.8× slower", False),
-    ]
-    bar_x = px + 102
-    bar_w = pw - 180
-    ry = py + 44
-    for label, lv, rv, note, win in py_rows:
-        parts.append(text_el(bar_x - 8, ry + 11, label, size=10.5, fill=t["label"], weight="600", anchor="end"))
-        parts.append(text_el(bar_x - 8, ry + 23, note, size=9.5, fill=t["badge_fg"] if win else t["val_muted"], weight="600" if win else "400", anchor="end"))
-        lw = max(4.0, (lv / 1200.0) * bar_w)
-        rw = max(4.0, (rv / 1200.0) * bar_w)
-        parts.append(f'  <rect x="{bar_x:.1f}" y="{ry:.1f}" width="{lw:.1f}" height="11" rx="2.5" fill="{t["lex"]}"/>')
-        parts.append(text_el(bar_x + lw + 5, ry + 9.5, f"{lv:,} ms", size=10, fill=t["val"], weight="700"))
-        parts.append(f'  <rect x="{bar_x:.1f}" y="{ry+15:.1f}" width="{rw:.1f}" height="11" rx="2.5" fill="{t["peer1"]}"/>')
-        parts.append(text_el(bar_x + rw + 5, ry + 24.5, f"{rv:,} ms", size=10, fill=t["val_muted"]))
-        ry += 48
+        ry += 43
 
     return svg_wrap(w, h, "\n".join(parts), t)
 

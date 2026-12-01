@@ -1,6 +1,6 @@
 # Lexell performance
 
-Measured on 29 November 2026 on `main` (with `FastMap` / `SecureMap` / `HashMap` / `Map` interface, closure specialization, branchless `sortBy` Driftsort, VEX scalar FP, and AVX2 pairwise FP loop fission); the scalar microbenchmarks on 30 November 2026 at `8fa04c0d` (branch-free filter loops, regrouped additions, element-wise float loops in four lanes, and recursions that sum as loops) with **CPU frequency boost disabled (`cpu-boost off`, locked to the 3.8 GHz base clock)** across every suite so all languages and long runs execute at an identical, thermally stable clock with no boost decay or thermal throttling.
+Measured on 29 November 2026 on `main` (with `FastMap` / `SecureMap` / `HashMap` / `Map` interface, closure specialization, branchless `sortBy` Driftsort, VEX scalar FP, and AVX2 pairwise FP loop fission); the scalar microbenchmarks on 30 November 2026 at `8fa04c0d` (branch-free filter loops, regrouped additions, element-wise float loops in four lanes, and recursions that sum as loops); and the JSON section on 1 December 2026 at `c7c2ce59` (pure-Lexell AVX2 `lib/json`, `lib/json_scan`, and `lib/json_num`) with **CPU frequency boost disabled (`cpu-boost off`, locked to the 3.8 GHz base clock)** across every suite so all languages and long runs execute at an identical, thermally stable clock with no boost decay or thermal throttling.
 Every number compares Lexell only with external tools.
 Lexell's own C backend and earlier builds are not compared.
 For LexDB database benchmarks against PostgreSQL 18, see [LEXDB.md](LEXDB.md) and the dedicated [LexDB performance report](lexell/docs/lexdb/performance.md).
@@ -23,7 +23,7 @@ Method: **fixed 3.8 GHz clock** (`/sys/devices/system/cpu/cpufreq/boost = 0`, `s
 | Microbenchmarks (normal) | Rust, Java, Go | Faster than Rust on fourteen of nineteen (including `matmul` at `0.26×`, `bitpack` at `0.66×`, `enum_eval` at `0.85×` and `interp` at `0.89×`), level on two (`loop`, `btree`), and within `1.06–1.12×` on the remaining three (`tokens` `1.06×`, `closures` `1.10×`, `nbody` `1.12×`); faster than warmed-up Java on fourteen of twenty (including `pingpong` at `0.25×`, `closures` at `0.39×`, `interp` at `0.40×`, `bitpack` at `0.41×`, `alloc` at `0.60×`, and `maps` and `hashagg` at `0.99×`); task switching about 1.8 times Go's speed; 2–31 MB on nineteen of twenty against the JVM's 50–2,381 MB |
 | Microbenchmarks (explicit SIMD) | Rust (`std::arch`), Java (Vector API) | Safe built-in `vector[T]` speeds up Lexell by up to 3.46× over scalar; ahead of Rust `unsafe` AVX2 on `sieve_vec` (`0.98×`), level on `dot_vec` (`1.00×`), within 3–4% on `bitpack_vec` and `array_vec` (`1.03–1.04×`), and `1.23×` on `matmul_vec`; ahead of Java Vector API on `bitpack_vec` (`0.55×`) and `sieve_vec` (`0.72×`) at 3–31 MB vs 144–277 MB RSS |
 | Regex | Go, Rust | Faster than Go on all (4.5×–865×); **ahead of Rust on four of seven and level on `email`** (`0.11` vs `0.11 ms`): **10.7× faster on `\w+`** (`1.92` vs `20.48 ms`), **3.7× faster on `(?m)^ERROR .*timeout$`** (`0.20` vs `0.74 ms`), **1.90× faster on `(?i)sherlock`** (`0.29` vs `0.55 ms`), **1.37× faster on `alternation`** (`0.38` vs `0.52 ms`), and within `1.28×–1.33×` on `dates` and `literal` |
-| JSON | Python, jq | 3.2 times faster than Python to parse and 1.7 times faster to write, slower to query; 2.0 to 3.3 times faster than jq 1.7.1 on every filter |
+| JSON | Rust (`serde_json`, `simd-json`, `sonic-rs`), Node.js, Python, jq | DOM parse (`215.5 ms`) **1.11× faster than Rust `serde_json`**, **1.07× faster than Rust `simd-json`**, **2.12× faster than Node.js**, and **4.63× faster than Python**; compact write (`148.9 ms`) level with `serde_json` (`1.01×`), **1.08× faster than `simd-json`**, and **1.66× faster than Node.js**; pretty write (`191.5 ms`) **1.11× faster than `serde_json`** (behind Rust `sonic-rs` on DOM and behind Rust `serde` derive on typed structs); `jq` port **2.6× to 3.5× faster** than jq 1.7.1 on every filter |
 | Markdown | cmark | Faster on the spec examples (`0.88×`), level on repository Markdown (`1.00×`), slightly slower on the spec text (`1.11×`) |
 | Decimal | Java, .NET | Faster than .NET on every operation (1.3 to 5.9 times); faster than Java on nine of ten (only slower on 19-digit cmp) |
 | HTTP/1.1 server | Go net/http, Node.js | Faster at 1, 10 and 100 clients: 1.5–1.6 times Go's requests a second, 1.3 times Node's (up to 144k req/s on one core at 3.8 GHz, 5.2× lower p99 than Go at 100 clients) |
@@ -289,32 +289,50 @@ Against Rust, Lexell uses AVX2/SSE2 runtime string search (`strFind`, `strFindPa
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexell-json-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexell-json-light.svg">
-  <img alt="Lexell JSON library and jq port vs jq 1.7.1 and Python json at fixed 3.8 GHz" src="lexell/docs/charts/lexell-json-light.svg">
+  <img alt="Lexell JSON library vs Rust serde_json, simd-json, sonic-rs, Node.js, and jq 1.7.1 at fixed 3.8 GHz" src="lexell/docs/charts/lexell-json-light.svg">
 </picture>
 
-Python's `json` module and jq 1.7.1 are the common tools for parsing and filtering JSON.
+Rust (`serde_json` 1.0.154, `simd-json` 0.15.1, and `sonic-rs` 0.5.12), Node.js 26.13.1 (V8 `JSON.parse` / `JSON.stringify`), Python 3.14.8 `json`, and jq 1.7.1 are the references.
 
-`bench/json/bench.py --no-c --jq <jq 1.7.1>` at fixed 3.8 GHz, an 80.2 MB generated document. Library times are
-best of 3, in-process; jq times are whole-process wall time, best of 3. Each
-driver's output is identical (sha256 checked).
+Measured at fixed 3.8 GHz (`cpu-boost off`, pinned to CPU 4, `LXL_HASH_SEED=42`) on the 80.2 MB generated document from `bench/json/gen_data.py` (182,290 records, 3,827,222 total `qty`). Lexell (`bench/json/json_bench.lxl`, `bench/json/typed_bench.lxl`, `cmd/jq.lxl`) is built natively with `-O`; Rust (`bench/json/rust`) is built with `opt-level = 3`, thin LTO, `codegen-units = 1`, and `target-cpu=x86-64-v3` (matching Lexell's ISA). Library steps are timed in-process after reading the file (best of 5 for Lexell, Rust, and Node.js; best of 3 for Python); `simd-json` mutates its input buffer in place, so its input clone is excluded from timing. Every driver verifies the same record count and `qty` sum; every jq filter's output is sha256-checked against jq 1.7.1.
 
-| step | Lexell | Reference | Lexell / reference |
+#### Dynamic DOM (`json.Json` vs Rust, Node.js, and Python)
+
+| step | Lexell (`-O`) | Rust `serde_json` | Rust `simd-json` | Rust `sonic-rs` | Node.js v26 | Python 3.14 | Lexell / `serde_json` | Lexell / `simd-json` | Lexell / `sonic-rs` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| parse (80.2 MB) | 215.5 ms | 238.3 ms | 231.0 ms | 59.8 ms | 456.2 ms | 996.8 ms | **0.90** | **0.93** | 3.60 |
+| compact output | 148.9 ms | 147.2 ms | 160.8 ms | 108.8 ms | 247.7 ms | 745.9 ms | 1.01 | **0.93** | 1.37 |
+| pretty output | 191.5 ms | 212.4 ms | 175.1 ms | 159.6 ms | 333.6 ms | 782.8 ms | **0.90** | 1.09 | 1.20 |
+| query (sum of `qty`) | 108.2 ms | 61.8 ms | 47.4 ms | 35.1 ms | 10.2 ms | 49.0 ms | 1.75 | 2.28 | 3.08 |
+| visit (`eachItem`) | 109.0 ms | - | - | - | 10.2 ms | 49.0 ms | - | - | - |
+
+On dynamic DOM work, Lexell's pure-Lexell AVX2 library (`lib/json.lxl`, `lib/json_scan.lxl`, `lib/json_num.lxl`) parses at 372 MB/s (**1.11× faster than Rust `serde_json`**, **1.07× faster than Rust `simd-json`**, **2.12× faster than Node.js**, and **4.63× faster than Python**), writes compact JSON at 538 MB/s (level with `serde_json` at `1.01×`, **1.08× faster than `simd-json`**, **1.66× faster than Node.js**, and **5.01× faster than Python**), and writes pretty JSON **1.11× faster than `serde_json`** and **1.74× faster than Node.js**. It uses safe `vector[byte]` speculative 32-byte string quoting, `vpshufb` whitespace classification, branchless odd-backslash masking, whole-buffer AVX2 UTF-8 pre-validation, O(1) object-shape key matching, and pure-Lexell Schubfach / Eisel-Lemire number conversion. Rust's `sonic-rs` leads on DOM parse (`59.8 ms`) through an arena-allocated, lazy-backed DOM; Lexell's DOM query (`108.2 ms`) still walks per-object hash lookups through `get()` / `eachItem` rather than hidden classes (V8 `10.2 ms`) or typed structs. For database and streaming workloads that do not need a DOM, `lib/json` also exposes zero-DOM AVX2 validation (`validateFast`), path extraction (`extractPathTextInto`), scalar scanning (`eachScalar`), and containment (`rawContains`), which LexDB calls directly.
+
+#### Typed struct serialization (`json.decode` / `json.encode` vs Rust `serde`)
+
+| step (`[]Record`, 182,290 structs) | Lexell (`-O`) | Rust `serde_json` | Rust `sonic-rs` | Lexell / `serde_json` | Lexell / `sonic-rs` |
+|---|---:|---:|---:|---:|---:|
+| decode | 541.2 ms | 152.2 ms | 129.5 ms | 3.56 | 4.18 |
+| encode (compact) | 617.8 ms | 82.3 ms | 86.1 ms | 7.51 | 7.17 |
+| encode (pretty) | 670.3 ms | 97.0 ms | 131.5 ms | 6.91 | 5.10 |
+| query (sum of `qty`) | 4.3 ms | 3.3 ms | 3.3 ms | 1.31 | 1.30 |
+
+Rust's `#[derive(Serialize, Deserialize)]` macro generates specialized streaming visitors directly for each struct field with no intermediate representation. Lexell's generic `json.decode` and `json.encode` currently route through the library's `Data` intermediate tree (`toData` / `fromData`) before direct `Data <-> []byte` conversion, which accounts for the 3.6×–7.5× gap on typed struct serde; once decoded into `[]Record`, querying the typed slice runs in `4.3 ms` against Rust's `3.3 ms` (`1.31×`).
+
+#### `jq` port (`cmd/jq.lxl` vs jq 1.7.1)
+
+Whole-process wall time, best of 3 at fixed 3.8 GHz, identical sha256 output on every filter:
+
+| filter | Lexell jq (`-O`) | jq 1.7.1 | Lexell / jq 1.7.1 |
 |---|---:|---:|---:|
-| parse | 351 ms | Python json 1,130 ms | 0.31 |
-| compact output | 451 ms | Python json 783 ms | 0.58 |
-| pretty output | 507 ms | Python json 861 ms | 0.59 |
-| query (sum of qty) | 139 ms | Python json 54 ms | 2.59 |
-| visit (eachItem) | 152 ms | Python json 54 ms | 2.84 |
-| jq `.` | 940 ms | jq 1.7.1 3,080 ms | 0.31 |
-| jq `-c .` | 820 ms | jq 1.7.1 2,710 ms | 0.30 |
-| jq `length` | 510 ms | jq 1.7.1 1,390 ms | 0.37 |
-| jq `[.[].items[].qty] \| add` | 640 ms | jq 1.7.1 1,710 ms | 0.37 |
-| jq `map(select(...))` | 710 ms | jq 1.7.1 1,690 ms | 0.42 |
-| jq `group_by(.address.city)` | 1,000 ms | jq 1.7.1 2,040 ms | 0.49 |
+| jq `.` | 811 ms | 2,838 ms | 0.29 |
+| jq `-c .` | 733 ms | 2,522 ms | 0.29 |
+| jq `length` | 439 ms | 1,299 ms | 0.34 |
+| jq `[.[].items[].qty] \| add` | 585 ms | 1,581 ms | 0.37 |
+| jq `map(select(...))` | 609 ms | 1,566 ms | 0.39 |
+| jq `group_by(.address.city)` | 665 ms | 1,830 ms | 0.36 |
 
-The jq times are rounded to 10 ms by the script. Lexell's jq takes 0.30 to 0.49
-times jq 1.7.1's time (2.0 to 3.3× faster), with identical output on every filter. The query and
-visit steps read values through `get()` and `eachItem`, which borrow, so they copy nothing.
+Lexell's jq takes 0.29 to 0.39 times jq 1.7.1's time (**2.6× to 3.5× faster**) with identical output on every filter.
 
 ### Markdown
 
