@@ -1,0 +1,1352 @@
+// lexmigrate_where: client-side SQL WHERE expression compiler and evaluator
+// for filtering rows streamed from LXRD dump files during `lexmigrate restore`.
+//
+// Supports SQL 3-valued logic (NULL), comparisons (=, !=, <>, <, <=, >, >=),
+// boolean connectives (AND, OR, NOT), IS [NOT] NULL, [NOT] BETWEEN, [NOT] IN,
+// [NOT] LIKE, arithmetic (+, -, *, /, %), parentheses, CAST(x AS type),
+// COALESCE / ISNULL, LOWER / UPPER / TRIM / LEN, YEAR / MONTH / DAY,
+// GETDATE / GETUTCDATE / CURRENT_TIMESTAMP / SYSUTCDATETIME, and DATEADD.
+
+import "sqlserver"
+import "strings"
+import "time"
+
+type V = sqlserver.Value
+
+const TK_EOF = 0
+const TK_IDENT = 1      // unquoted identifier or keyword
+const TK_QIDENT = 2     // [bracketed] or "quoted" identifier
+const TK_INT = 3
+const TK_NUM = 4        // decimal or scientific literal
+const TK_STR = 5        // '...' or N'...'
+const TK_OP = 6         // = != <> < <= > >= + - * / % ( ) ,
+
+type Tok = value record {
+    kind: int
+    text: str
+}
+
+// ---------------------------------------------------------------- lexer
+
+fn isIdentStart(c: byte): bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+fn isIdentCont(c: byte): bool {
+    return isIdentStart(c) || (c >= '0' && c <= '9') || c == '$'
+}
+
+fn isDigit(c: byte): bool {
+    return c >= '0' && c <= '9'
+}
+
+fn tokenize(src: &str): Result[[]Tok, str] {
+    var toks: []Tok = []
+    var i = 0
+    let n = len(src)
+    while i < n {
+        let c = src[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            i += 1
+            continue
+        }
+        // Single-line comment --
+        if c == '-' && i + 1 < n && src[i + 1] == '-' {
+            i += 2
+            while i < n && src[i] != '\n' { i += 1 }
+            continue
+        }
+        // String literal '...' or N'...'
+        if c == '\'' || ((c == 'N' || c == 'n') && i + 1 < n && src[i + 1] == '\'') {
+            if c != '\'' { i += 1 }
+            i += 1
+            var s = ""
+            var isClosed = false
+            while i < n {
+                if src[i] == '\'' {
+                    if i + 1 < n && src[i + 1] == '\'' {
+                        s.addByte('\'')
+                        i += 2
+                    } else {
+                        i += 1
+                        isClosed = true
+                        break
+                    }
+                } else {
+                    s.addByte(src[i])
+                    i += 1
+                }
+            }
+            if !isClosed { return Err("unterminated string literal in WHERE clause") }
+            append(mut &toks, Tok{kind: TK_STR, text: s})
+            continue
+        }
+        // Bracketed identifier [...]
+        if c == '[' {
+            i += 1
+            var s = ""
+            var isClosed = false
+            while i < n {
+                if src[i] == ']' {
+                    if i + 1 < n && src[i + 1] == ']' {
+                        s.addByte(']')
+                        i += 2
+                    } else {
+                        i += 1
+                        isClosed = true
+                        break
+                    }
+                } else {
+                    s.addByte(src[i])
+                    i += 1
+                }
+            }
+            if !isClosed { return Err("unterminated [identifier] in WHERE clause") }
+            append(mut &toks, Tok{kind: TK_QIDENT, text: s})
+            continue
+        }
+        // Double-quoted identifier "..."
+        if c == '"' {
+            i += 1
+            var s = ""
+            var isClosed = false
+            while i < n {
+                if src[i] == '"' {
+                    if i + 1 < n && src[i + 1] == '"' {
+                        s.addByte('"')
+                        i += 2
+                    } else {
+                        i += 1
+                        isClosed = true
+                        break
+                    }
+                } else {
+                    s.addByte(src[i])
+                    i += 1
+                }
+            }
+            if !isClosed { return Err("unterminated \"identifier\" in WHERE clause") }
+            append(mut &toks, Tok{kind: TK_QIDENT, text: s})
+            continue
+        }
+        // Numeric literal
+        if isDigit(c) || (c == '.' && i + 1 < n && isDigit(src[i + 1])) {
+            let start = i
+            var isNum = false
+            while i < n && isDigit(src[i]) { i += 1 }
+            if i < n && src[i] == '.' {
+                isNum = true
+                i += 1
+                while i < n && isDigit(src[i]) { i += 1 }
+            }
+            if i < n && (src[i] == 'e' || src[i] == 'E') {
+                isNum = true
+                i += 1
+                if i < n && (src[i] == '+' || src[i] == '-') { i += 1 }
+                if i >= n || !isDigit(src[i]) { return Err("invalid exponent in numeric literal") }
+                while i < n && isDigit(src[i]) { i += 1 }
+            }
+            let lit = src[start..i].toStr()
+            append(mut &toks, Tok{kind: if isNum { TK_NUM } else { TK_INT }, text: lit})
+            continue
+        }
+        // Unquoted identifier or keyword
+        if isIdentStart(c) {
+            let start = i
+            while i < n && isIdentCont(src[i]) { i += 1 }
+            append(mut &toks, Tok{kind: TK_IDENT, text: src[start..i].toStr()})
+            continue
+        }
+        // Two-character operators
+        if i + 1 < n {
+            let c2 = src[i + 1]
+            if (c == '<' && c2 == '=') || (c == '>' && c2 == '=') ||
+               (c == '<' && c2 == '>') || (c == '!' && c2 == '=') {
+                append(mut &toks, Tok{kind: TK_OP, text: src[i..i + 2].toStr()})
+                i += 2
+                continue
+            }
+        }
+        // Single-character operators and punctuation
+        if c == '=' || c == '<' || c == '>' || c == '+' || c == '-' ||
+           c == '*' || c == '/' || c == '%' || c == '(' || c == ')' || c == ',' || c == '.' {
+            append(mut &toks, Tok{kind: TK_OP, text: src[i..i + 1].toStr()})
+            i += 1
+            continue
+        }
+        return Err("unexpected character '" + src[i..i + 1].toStr() + "' in WHERE clause")
+    }
+    append(mut &toks, Tok{kind: TK_EOF, text: ""})
+    return Ok(toks)
+}
+
+// ---------------------------------------------------------------- AST & parser
+
+const NK_LIT = 0
+const NK_COL = 1
+const NK_UNARY = 2
+const NK_BIN = 3
+const NK_ISNULL = 4
+const NK_BETWEEN = 5
+const NK_IN = 6
+const NK_LIKE = 7
+const NK_CALL = 8
+const NK_CAST = 9
+
+type ExprNode = record {
+    kind: int
+    op: str
+    colIdx: int
+    lit: V
+    a: int
+    b: int
+    c: int
+    negate: bool
+    args: []int
+}
+
+pub type CompiledWhere = record {
+    nodes: []ExprNode
+    root: int
+    nowUtc: time.Time
+}
+
+type Parser = record {
+    toks: []Tok
+    pos: int
+    colMap: FastMap[str, int]
+    nodes: []ExprNode
+}
+
+fn (p: &Parser) peek(): Tok {
+    if p.pos >= len(p.toks) { return Tok{kind: TK_EOF, text: ""} }
+    return p.toks[p.pos].clone()
+}
+
+fn (p: mut &Parser) next(): Tok {
+    let t = p.peek()
+    if p.pos < len(p.toks) { p.pos += 1 }
+    return t
+}
+
+fn (p: &Parser) isKw(kw: &str): bool {
+    let t = p.peek()
+    return t.kind == TK_IDENT && strings.toUpperAscii(&t.text) == kw
+}
+
+fn (p: mut &Parser) acceptKw(kw: &str): bool {
+    if p.isKw(kw) {
+        p.pos += 1
+        return true
+    }
+    return false
+}
+
+fn (p: &Parser) isOp(op: &str): bool {
+    let t = p.peek()
+    return t.kind == TK_OP && t.text == op
+}
+
+fn (p: mut &Parser) acceptOp(op: &str): bool {
+    if p.isOp(op) {
+        p.pos += 1
+        return true
+    }
+    return false
+}
+
+fn (p: mut &Parser) expectOp(op: &str): Result[Unit, str] {
+    if p.acceptOp(op) { return Ok(Unit{}) }
+    let t = p.peek()
+    return Err("expected '" + op + "' near '" + t.text + "' in WHERE clause")
+}
+
+fn (p: mut &Parser) addNode(nd: ExprNode): int {
+    let id = len(p.nodes)
+    append(mut &p.nodes, nd)
+    return id
+}
+
+fn emptyNode(kind: int): ExprNode {
+    return ExprNode{kind: kind, op: "", colIdx: -1, lit: V.Null, a: -1, b: -1, c: -1, negate: false, args: []}
+}
+
+fn (p: mut &Parser) parseOr(): Result[int, str] {
+    var left = try p.parseAnd()
+    while p.acceptKw("OR") {
+        let right = try p.parseAnd()
+        var nd = emptyNode(NK_BIN)
+        nd.op = "OR"
+        nd.a = left
+        nd.b = right
+        left = p.addNode(nd)
+    }
+    return Ok(left)
+}
+
+fn (p: mut &Parser) parseAnd(): Result[int, str] {
+    var left = try p.parseNot()
+    while p.acceptKw("AND") {
+        let right = try p.parseNot()
+        var nd = emptyNode(NK_BIN)
+        nd.op = "AND"
+        nd.a = left
+        nd.b = right
+        left = p.addNode(nd)
+    }
+    return Ok(left)
+}
+
+fn (p: mut &Parser) parseNot(): Result[int, str] {
+    if p.acceptKw("NOT") {
+        let sub = try p.parseNot()
+        var nd = emptyNode(NK_UNARY)
+        nd.op = "NOT"
+        nd.a = sub
+        return Ok(p.addNode(nd))
+    }
+    return p.parsePredicate()
+}
+
+fn (p: mut &Parser) parsePredicate(): Result[int, str] {
+    var left = try p.parseAdd()
+
+    // IS [NOT] NULL
+    if p.acceptKw("IS") {
+        let neg = p.acceptKw("NOT")
+        if !p.acceptKw("NULL") {
+            return Err("expected NULL after IS in WHERE clause")
+        }
+        var nd = emptyNode(NK_ISNULL)
+        nd.a = left
+        nd.negate = neg
+        return Ok(p.addNode(nd))
+    }
+
+    // [NOT] IN / BETWEEN / LIKE
+    let negPos = p.pos
+    let negated = p.acceptKw("NOT")
+    if p.acceptKw("IN") {
+        try p.expectOp("(")
+        var items: []int = []
+        if !p.isOp(")") {
+            while true {
+                append(mut &items, try p.parseOr())
+                if !p.acceptOp(",") { break }
+            }
+        }
+        try p.expectOp(")")
+        if len(items) == 0 { return Err("empty IN () list in WHERE clause") }
+        var nd = emptyNode(NK_IN)
+        nd.a = left
+        nd.negate = negated
+        nd.args = items
+        return Ok(p.addNode(nd))
+    }
+    if p.acceptKw("BETWEEN") {
+        let lo = try p.parseAdd()
+        if !p.acceptKw("AND") { return Err("expected AND in BETWEEN expression") }
+        let hi = try p.parseAdd()
+        var nd = emptyNode(NK_BETWEEN)
+        nd.a = left
+        nd.b = lo
+        nd.c = hi
+        nd.negate = negated
+        return Ok(p.addNode(nd))
+    }
+    if p.acceptKw("LIKE") {
+        let pat = try p.parseAdd()
+        var nd = emptyNode(NK_LIKE)
+        nd.a = left
+        nd.b = pat
+        nd.negate = negated
+        return Ok(p.addNode(nd))
+    }
+    if negated {
+        p.pos = negPos
+        return Err("unexpected NOT after expression in WHERE clause")
+    }
+
+    // Comparison operators
+    let t = p.peek()
+    if t.kind == TK_OP && (t.text == "=" || t.text == "!=" || t.text == "<>" ||
+                           t.text == "<" || t.text == "<=" || t.text == ">" || t.text == ">=") {
+        let opTok = p.next()
+        let right = try p.parseAdd()
+        var nd = emptyNode(NK_BIN)
+        nd.op = if opTok.text == "<>" { "!=" } else { opTok.text.clone() }
+        nd.a = left
+        nd.b = right
+        return Ok(p.addNode(nd))
+    }
+    return Ok(left)
+}
+
+fn (p: mut &Parser) parseAdd(): Result[int, str] {
+    var left = try p.parseMul()
+    while p.isOp("+") || p.isOp("-") {
+        let op = p.next().text
+        let right = try p.parseMul()
+        var nd = emptyNode(NK_BIN)
+        nd.op = op
+        nd.a = left
+        nd.b = right
+        left = p.addNode(nd)
+    }
+    return Ok(left)
+}
+
+fn (p: mut &Parser) parseMul(): Result[int, str] {
+    var left = try p.parseUnary()
+    while p.isOp("*") || p.isOp("/") || p.isOp("%") {
+        let op = p.next().text
+        let right = try p.parseUnary()
+        var nd = emptyNode(NK_BIN)
+        nd.op = op
+        nd.a = left
+        nd.b = right
+        left = p.addNode(nd)
+    }
+    return Ok(left)
+}
+
+fn (p: mut &Parser) parseUnary(): Result[int, str] {
+    if p.acceptOp("-") {
+        let sub = try p.parseUnary()
+        var nd = emptyNode(NK_UNARY)
+        nd.op = "-"
+        nd.a = sub
+        return Ok(p.addNode(nd))
+    }
+    if p.acceptOp("+") {
+        return p.parseUnary()
+    }
+    return p.parsePrimary()
+}
+
+fn (p: mut &Parser) parsePrimary(): Result[int, str] {
+    if p.acceptOp("(") {
+        let sub = try p.parseOr()
+        try p.expectOp(")")
+        return Ok(sub)
+    }
+
+    let t = p.peek()
+    if t.kind == TK_INT {
+        let _ = p.next()
+        match strings.parseIntOpt(&t.text) {
+            Some(iv) {
+                var nd = emptyNode(NK_LIT)
+                nd.lit = V.Int(iv)
+                return Ok(p.addNode(nd))
+            }
+            None {
+                match Decimal.parse(&t.text) {
+                    Ok(dv) {
+                        var nd = emptyNode(NK_LIT)
+                        nd.lit = V.Dec(dv)
+                        return Ok(p.addNode(nd))
+                    }
+                    Err(_) { return Err("invalid integer literal '" + t.text + "'") }
+                }
+            }
+        }
+    }
+    if t.kind == TK_NUM {
+        let _ = p.next()
+        match Decimal.parse(&t.text) {
+            Ok(dv) {
+                var nd = emptyNode(NK_LIT)
+                nd.lit = V.Dec(dv)
+                return Ok(p.addNode(nd))
+            }
+            Err(_) { return Err("invalid numeric literal '" + t.text + "'") }
+        }
+    }
+    if t.kind == TK_STR {
+        let _ = p.next()
+        var nd = emptyNode(NK_LIT)
+        nd.lit = V.Text(t.text.clone())
+        return Ok(p.addNode(nd))
+    }
+
+    if t.kind == TK_IDENT {
+        let up = strings.toUpperAscii(&t.text)
+        if up == "NULL" {
+            let _ = p.next()
+            var nd = emptyNode(NK_LIT)
+            nd.lit = V.Null
+            return Ok(p.addNode(nd))
+        }
+        if up == "TRUE" {
+            let _ = p.next()
+            var nd = emptyNode(NK_LIT)
+            nd.lit = V.Bool(true)
+            return Ok(p.addNode(nd))
+        }
+        if up == "FALSE" {
+            let _ = p.next()
+            var nd = emptyNode(NK_LIT)
+            nd.lit = V.Bool(false)
+            return Ok(p.addNode(nd))
+        }
+        if up == "CURRENT_TIMESTAMP" {
+            let _ = p.next()
+            var nd = emptyNode(NK_CALL)
+            nd.op = "getdate"
+            return Ok(p.addNode(nd))
+        }
+        if up == "CAST" {
+            let _ = p.next()
+            try p.expectOp("(")
+            let expr = try p.parseOr()
+            if !p.acceptKw("AS") { return Err("expected AS inside CAST(...)") }
+            let tyTok = p.next()
+            if tyTok.kind != TK_IDENT && tyTok.kind != TK_QIDENT {
+                return Err("expected target type name inside CAST(...)")
+            }
+            // Skip optional length/precision e.g. varchar(50), decimal(18, 2)
+            if p.acceptOp("(") {
+                var depth = 1
+                while depth > 0 {
+                    let pt = p.next()
+                    if pt.kind == TK_EOF { return Err("unterminated type length in CAST(...)") }
+                    if pt.kind == TK_OP && pt.text == "(" { depth += 1 }
+                    if pt.kind == TK_OP && pt.text == ")" { depth -= 1 }
+                }
+            }
+            try p.expectOp(")")
+            var nd = emptyNode(NK_CAST)
+            nd.a = expr
+            nd.op = strings.toLowerAscii(&tyTok.text)
+            return Ok(p.addNode(nd))
+        }
+        // Function call? Look ahead for '('
+        if p.pos + 1 < len(p.toks) && p.toks[p.pos + 1].kind == TK_OP && p.toks[p.pos + 1].text == "(" {
+            let fname = strings.toLowerAscii(&t.text)
+            p.pos += 2 // function name and '('
+            var args: []int = []
+            if fname == "dateadd" {
+                // First argument of T-SQL DATEADD is a bare datepart keyword
+                let partTok = p.next()
+                if partTok.kind != TK_IDENT { return Err("DATEADD expects a datepart keyword as first argument") }
+                var pnd = emptyNode(NK_LIT)
+                pnd.lit = V.Text(strings.toLowerAscii(&partTok.text))
+                append(mut &args, p.addNode(pnd))
+                try p.expectOp(",")
+                append(mut &args, try p.parseOr())
+                try p.expectOp(",")
+                append(mut &args, try p.parseOr())
+                try p.expectOp(")")
+            } else {
+                if !p.isOp(")") {
+                    while true {
+                        append(mut &args, try p.parseOr())
+                        if !p.acceptOp(",") { break }
+                    }
+                }
+                try p.expectOp(")")
+            }
+            if !isSupportedFunc(&fname) {
+                return Err("unsupported function '" + t.text + "' in restore WHERE clause")
+            }
+            var nd = emptyNode(NK_CALL)
+            nd.op = fname
+            nd.args = args
+            return Ok(p.addNode(nd))
+        }
+    }
+
+    // Column reference (supports optional table qualifier e.g. t.col)
+    if t.kind == TK_IDENT || t.kind == TK_QIDENT {
+        var name = p.next().text.clone()
+        while p.acceptOp(".") {
+            let nxt = p.next()
+            if nxt.kind != TK_IDENT && nxt.kind != TK_QIDENT {
+                return Err("expected column name after '.' in WHERE clause")
+            }
+            name = nxt.text.clone()
+        }
+        let low = strings.toLowerAscii(&name)
+        match p.colMap.get(&low) {
+            Some(idx) {
+                var nd = emptyNode(NK_COL)
+                nd.colIdx = idx
+                return Ok(p.addNode(nd))
+            }
+            None {
+                return Err("unknown column '" + name + "' in WHERE clause")
+            }
+        }
+    }
+
+    return Err("unexpected token '" + t.text + "' in WHERE clause")
+}
+
+fn isSupportedFunc(fname: &str): bool {
+    match fname.toStr() {
+        "getdate", "getutcdate", "sysutcdatetime", "sysdatetime",
+        "dateadd", "year", "month", "day",
+        "lower", "upper", "trim", "ltrim", "rtrim", "len", "length",
+        "coalesce", "isnull" { return true }
+        else { return false }
+    }
+}
+
+pub fn compile(expr: &str, cols: &[]str): Result[CompiledWhere, str] {
+    let toks = try tokenize(expr)
+    var cmap: FastMap[str, int] = newFastMap()
+    for i in 0..len(cols) {
+        cmap.put(strings.toLowerAscii(&cols[i]), i)
+    }
+    var p = Parser{toks: toks, pos: 0, colMap: cmap, nodes: []}
+    let root = try p.parseOr()
+    if p.peek().kind != TK_EOF {
+        return Err("unexpected trailing token '" + p.peek().text + "' in WHERE clause")
+    }
+    return Ok(CompiledWhere{nodes: p.nodes, root: root, nowUtc: time.now()})
+}
+
+// ---------------------------------------------------------------- temporal helpers
+
+fn looksTemporal(s: &str): bool {
+    return len(s) >= 10 && s[4] == '-' && s[7] == '-' &&
+           isDigit(s[0]) && isDigit(s[1]) && isDigit(s[2]) && isDigit(s[3]) &&
+           isDigit(s[5]) && isDigit(s[6]) && isDigit(s[8]) && isDigit(s[9])
+}
+
+fn parseDateParts(s: &str): Option[time.Date] {
+    let tr = strings.trim(s)
+    if !looksTemporal(&tr) { return None }
+    match time.parseOffsetDateTime(&tr) {
+        Some(o) { return Some(o.local.date) }
+        None {}
+    }
+    match time.parseLocalDateTime(&tr) {
+        Some(l) { return Some(l.date) }
+        None {}
+    }
+    return time.parseDate(&tr)
+}
+
+// Compare two temporal strings if both parse as Date/LocalDateTime/OffsetDateTime.
+fn tryCompareTemporal(a: &str, b: &str): Option[int] {
+    let ta = strings.trim(a)
+    let tb = strings.trim(b)
+    if !looksTemporal(&ta) || !looksTemporal(&tb) { return None }
+
+    let oa = time.parseOffsetDateTime(&ta)
+    let ob = time.parseOffsetDateTime(&tb)
+    if oa.isSome() && ob.isSome() {
+        return Some(oa.unwrap().instant().cmp(&(ob.unwrap().instant())))
+    }
+
+    let la = match time.parseLocalDateTime(&ta) {
+        Some(l) { Some(l) }
+        None {
+            match time.parseDate(&ta) {
+                Some(d) { Some(time.localDateTime(d, time.TimeOfDay{nanos: 0})) }
+                None { None }
+            }
+        }
+    }
+    let lb = match time.parseLocalDateTime(&tb) {
+        Some(l) { Some(l) }
+        None {
+            match time.parseDate(&tb) {
+                Some(d) { Some(time.localDateTime(d, time.TimeOfDay{nanos: 0})) }
+                None { None }
+            }
+        }
+    }
+    if la.isSome() && lb.isSome() {
+        return Some(la.unwrap().cmp(&(lb.unwrap())))
+    }
+    return None
+}
+
+fn addMonthsClamped(d: time.Date, deltaMonths: int): time.Date {
+    let total = (d.year * 12 + (d.month - 1)) + deltaMonths
+    var y = total / 12
+    var m0 = total % 12
+    if m0 < 0 {
+        m0 += 12
+        y -= 1
+    }
+    let m = m0 + 1
+    let maxD = time.daysInMonth(y, m)
+    let day = if d.day > maxD { maxD } else { d.day }
+    return time.Date{year: y, month: m, day: day}
+}
+
+fn floorDiv64(a: int, b: int): int {
+    var q = a / b
+    let r = a % b
+    if r != 0 && ((r < 0) != (b < 0)) { q -= 1 }
+    return q
+}
+
+fn addNanosToLocal(l: time.LocalDateTime, deltaNanos: int): time.LocalDateTime {
+    let dayNanos = 86400 * 1000000000
+    let sum = l.time.nanos + deltaNanos
+    let extraDays = floorDiv64(sum, dayNanos)
+    let rem = sum - extraDays * dayNanos
+    let nd = time.dateOfDays(time.daysOfDate(l.date) + extraDays)
+    return time.LocalDateTime{date: nd, time: time.TimeOfDay{nanos: rem}}
+}
+
+fn evalDateAdd(part: &str, delta: int, raw: &str): Result[V, str] {
+    let s = strings.trim(raw)
+    var hasOffset = false
+    var offsetMins = 0
+    var hasTime = false
+    var loc = time.LocalDateTime{date: time.Date{year: 1970, month: 1, day: 1}, time: time.TimeOfDay{nanos: 0}}
+
+    match time.parseOffsetDateTime(&s) {
+        Some(o) {
+            hasOffset = true
+            offsetMins = o.offset
+            hasTime = true
+            loc = o.local
+        }
+        None {
+            match time.parseLocalDateTime(&s) {
+                Some(l) {
+                    hasTime = true
+                    loc = l
+                }
+                None {
+                    match time.parseDate(&s) {
+                        Some(d) {
+                            loc = time.LocalDateTime{date: d, time: time.TimeOfDay{nanos: 0}}
+                        }
+                        None { return Err("DATEADD: cannot parse date/time '" + s + "'") }
+                    }
+                }
+            }
+        }
+    }
+
+    match part.toStr() {
+        "year", "yy", "yyyy" {
+            loc = time.LocalDateTime{date: addMonthsClamped(loc.date, delta * 12), time: loc.time}
+        }
+        "quarter", "qq", "q" {
+            loc = time.LocalDateTime{date: addMonthsClamped(loc.date, delta * 3), time: loc.time}
+        }
+        "month", "mm", "m" {
+            loc = time.LocalDateTime{date: addMonthsClamped(loc.date, delta), time: loc.time}
+        }
+        "week", "wk", "ww" {
+            loc = time.LocalDateTime{date: time.dateOfDays(time.daysOfDate(loc.date) + delta * 7), time: loc.time}
+        }
+        "day", "dd", "d", "dayofyear", "dy", "y" {
+            loc = time.LocalDateTime{date: time.dateOfDays(time.daysOfDate(loc.date) + delta), time: loc.time}
+        }
+        "hour", "hh" {
+            hasTime = true
+            loc = addNanosToLocal(loc, delta * 3600 * 1000000000)
+        }
+        "minute", "mi", "n" {
+            hasTime = true
+            loc = addNanosToLocal(loc, delta * 60 * 1000000000)
+        }
+        "second", "ss", "s" {
+            hasTime = true
+            loc = addNanosToLocal(loc, delta * 1000000000)
+        }
+        "millisecond", "ms" {
+            hasTime = true
+            loc = addNanosToLocal(loc, delta * 1000000)
+        }
+        else { return Err("DATEADD: unsupported datepart '" + part + "'") }
+    }
+
+    if hasOffset {
+        return Ok(V.Text((time.OffsetDateTime{local: loc, offset: offsetMins}).toStr()))
+    }
+    if hasTime {
+        return Ok(V.Text(loc.toStr()))
+    }
+    return Ok(V.Text(loc.date.toStr()))
+}
+
+// ---------------------------------------------------------------- value operations
+
+fn isNullV(v: &V): bool {
+    match v {
+        V.Null { return true }
+        else { return false }
+    }
+}
+
+fn toBoolOpt(v: &V): Result[Option[bool], str] {
+    match v {
+        V.Null { return Ok(None) }
+        V.Bool(b) { return Ok(Some(b)) }
+        V.Int(n) { return Ok(Some(n != 0)) }
+        else { return Err("expected boolean expression in WHERE clause") }
+    }
+}
+
+fn toIntOpt(v: &V): Option[int] {
+    match v {
+        V.Int(n) { return Some(n) }
+        V.Bool(b) { return Some(if b { 1 } else { 0 }) }
+        V.Text(s) { return strings.parseIntOpt(&(strings.trim(&s))) }
+        else { return None }
+    }
+}
+
+fn toDecOpt(v: &V): Option[Decimal] {
+    match v {
+        V.Int(n) { return Some(Decimal.fromInt(n)) }
+        V.Dec(d) { return Some(d) }
+        V.Bool(b) { return Some(Decimal.fromInt(if b { 1 } else { 0 })) }
+        else { return None }
+    }
+}
+
+fn toFloatOpt(v: &V): Option[float] {
+    match v {
+        V.Float(f) { return Some(f) }
+        V.Int(n) { return Some(float(n)) }
+        V.Dec(d) { return Some(d.toFloat()) }
+        V.Bool(b) { return Some(if b { 1.0f } else { 0.0f }) }
+        else { return None }
+    }
+}
+
+fn toStrVal(v: &V): str {
+    match v {
+        V.Null { return "" }
+        V.Int(n) { return n.toStr() }
+        V.Float(f) { return f.toStr() }
+        V.Bool(b) { return if b { "1" } else { "0" } }
+        V.Text(s) { return s.clone() }
+        V.Bytes(b) { return b.clone() }
+        V.Dec(d) { return d.toStr() }
+    }
+}
+
+fn isNumericV(v: &V): bool {
+    match v {
+        V.Int(_) { return true }
+        V.Float(_) { return true }
+        V.Dec(_) { return true }
+        else { return false }
+    }
+}
+
+fn cmpStr(a: &str, b: &str): int {
+    let la = len(a)
+    let lb = len(b)
+    let n = if la < lb { la } else { lb }
+    for i in 0..n {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    if la < lb { return -1 }
+    if la > lb { return 1 }
+    return 0
+}
+
+// SQL comparison; returns None if either operand is NULL.
+fn compareVals(a: &V, b: &V): Result[Option[int], str] {
+    if isNullV(a) || isNullV(b) { return Ok(None) }
+
+    // Same-type fast paths
+    match a {
+        V.Int(x) {
+            match b {
+                V.Int(y) { return Ok(Some(if x < y { -1 } else if x > y { 1 } else { 0 })) }
+                V.Bool(y) {
+                    let yi = if y { 1 } else { 0 }
+                    return Ok(Some(if x < yi { -1 } else if x > yi { 1 } else { 0 }))
+                }
+                else {}
+            }
+        }
+        V.Bool(x) {
+            match b {
+                V.Bool(y) {
+                    let xi = if x { 1 } else { 0 }
+                    let yi = if y { 1 } else { 0 }
+                    return Ok(Some(if xi < yi { -1 } else if xi > yi { 1 } else { 0 }))
+                }
+                V.Int(y) {
+                    let xi = if x { 1 } else { 0 }
+                    return Ok(Some(if xi < y { -1 } else if xi > y { 1 } else { 0 }))
+                }
+                else {}
+            }
+        }
+        V.Text(sa) {
+            match b {
+                V.Text(sb) {
+                    match tryCompareTemporal(&sa, &sb) {
+                        Some(c) { return Ok(Some(c)) }
+                        None { return Ok(Some(cmpStr(&sa, &sb))) }
+                    }
+                }
+                else {}
+            }
+        }
+        V.Bytes(ba) {
+            match b {
+                V.Bytes(bb) { return Ok(Some(cmpStr(&ba, &bb))) }
+                else {}
+            }
+        }
+        else {}
+    }
+
+    // Exact decimal comparison when neither is Float and both are Int/Dec/Bool
+    let da = toDecOpt(a)
+    let db = toDecOpt(b)
+    if da.isSome() && db.isSome() {
+        let x = da.unwrap()
+        let y = db.unwrap()
+        return Ok(Some(if x < y { -1 } else if x > y { 1 } else { 0 }))
+    }
+
+    // Float comparison if both numeric
+    if isNumericV(a) && isNumericV(b) {
+        let fa = toFloatOpt(a).unwrap()
+        let fb = toFloatOpt(b).unwrap()
+        return Ok(Some(if fa < fb { -1 } else if fa > fb { 1 } else { 0 }))
+    }
+
+    // Numeric vs numeric-text coercion (e.g. bit/int column compared with '1' or vice versa)
+    match a {
+        V.Text(sa) {
+            if isNumericV(b) {
+                match Decimal.parse(&(strings.trim(&sa))) {
+                    Ok(dv) { return compareVals(&V.Dec(dv), b) }
+                    Err(_) {}
+                }
+            }
+        }
+        else {}
+    }
+    match b {
+        V.Text(sb) {
+            if isNumericV(a) {
+                match Decimal.parse(&(strings.trim(&sb))) {
+                    Ok(dv) { return compareVals(a, &V.Dec(dv)) }
+                    Err(_) {}
+                }
+            }
+        }
+        else {}
+    }
+
+    return Ok(Some(cmpStr(&(toStrVal(a)), &(toStrVal(b)))))
+}
+
+fn evalArith(op: &str, a: &V, b: &V): Result[V, str] {
+    if isNullV(a) || isNullV(b) { return Ok(V.Null) }
+
+    // String concatenation with '+'
+    if op == "+" {
+        match a {
+            V.Text(sa) {
+                match b {
+                    V.Text(sb) { return Ok(V.Text(sa + sb)) }
+                    else {}
+                }
+            }
+            else {}
+        }
+    }
+
+    match a {
+        V.Int(x) {
+            match b {
+                V.Int(y) {
+                    if op == "+" { return Ok(V.Int(x + y)) }
+                    if op == "-" { return Ok(V.Int(x - y)) }
+                    if op == "*" { return Ok(V.Int(x * y)) }
+                    if op == "/" {
+                        if y == 0 { return Err("division by zero in WHERE clause") }
+                        return Ok(V.Int(x / y))
+                    }
+                    if op == "%" {
+                        if y == 0 { return Err("modulo by zero in WHERE clause") }
+                        return Ok(V.Int(x % y))
+                    }
+                }
+                else {}
+            }
+        }
+        else {}
+    }
+
+    let da = toDecOpt(a)
+    let db = toDecOpt(b)
+    if da.isSome() && db.isSome() {
+        let x = da.unwrap()
+        let y = db.unwrap()
+        if op == "+" { return Ok(V.Dec(x + y)) }
+        if op == "-" { return Ok(V.Dec(x - y)) }
+        if op == "*" { return Ok(V.Dec(x * y)) }
+        if op == "/" {
+            if y == Decimal.zero() { return Err("division by zero in WHERE clause") }
+            match x.div(y, 12, Rounding.HALF_EVEN) {
+                Ok(q) { return Ok(V.Dec(q)) }
+                Err(_) { return Ok(V.Float(x.toFloat() / y.toFloat())) }
+            }
+        }
+    }
+
+    let fa = toFloatOpt(a)
+    let fb = toFloatOpt(b)
+    if fa.isSome() && fb.isSome() {
+        let x = fa.unwrap()
+        let y = fb.unwrap()
+        if op == "+" { return Ok(V.Float(x + y)) }
+        if op == "-" { return Ok(V.Float(x - y)) }
+        if op == "*" { return Ok(V.Float(x * y)) }
+        if op == "/" {
+            if y == 0.0f { return Err("division by zero in WHERE clause") }
+            return Ok(V.Float(x / y))
+        }
+    }
+    return Err("invalid operands for '" + op + "' in WHERE clause")
+}
+
+// SQL LIKE matcher (% = 0+ chars, _ = 1 UTF-8 codepoint).
+fn utf8Next(s: &str, i: int): int {
+    let b = int(s[i])
+    if (b & 0x80) == 0 { return i + 1 }
+    if (b & 0xe0) == 0xc0 { return min(i + 2, len(s)) }
+    if (b & 0xf0) == 0xe0 { return min(i + 3, len(s)) }
+    return min(i + 4, len(s))
+}
+
+fn matchLike(s: &str, pat: &str): bool {
+    var si = 0
+    var pi = 0
+    var starPi = -1
+    var starSi = 0
+    let sn = len(s)
+    let pn = len(pat)
+    while si < sn {
+        if pi < pn && pat[pi] == '%' {
+            starPi = pi
+            starSi = si
+            pi += 1
+        } else if pi < pn && pat[pi] == '_' {
+            si = utf8Next(s, si)
+            pi += 1
+        } else if pi < pn && pat[pi] == s[si] {
+            si += 1
+            pi += 1
+        } else if starPi >= 0 {
+            starSi = utf8Next(s, starSi)
+            si = starSi
+            pi = starPi + 1
+        } else {
+            return false
+        }
+    }
+    while pi < pn && pat[pi] == '%' { pi += 1 }
+    return pi == pn
+}
+
+fn evalCast(v: &V, target: &str): Result[V, str] {
+    if isNullV(v) { return Ok(V.Null) }
+    match target.toStr() {
+        "int", "integer", "bigint", "smallint", "tinyint" {
+            match toIntOpt(v) {
+                Some(n) { return Ok(V.Int(n)) }
+                None {
+                    match toFloatOpt(v) {
+                        Some(f) { return Ok(V.Int(int(f))) }
+                        None { return Err("CAST to " + target + " failed for '" + toStrVal(v) + "'") }
+                    }
+                }
+            }
+        }
+        "decimal", "numeric", "money", "smallmoney" {
+            match toDecOpt(v) {
+                Some(d) { return Ok(V.Dec(d)) }
+                None {
+                    let s = strings.trim(&(toStrVal(v)))
+                    match Decimal.parse(&s) {
+                        Ok(d) { return Ok(V.Dec(d)) }
+                        Err(_) { return Err("CAST to " + target + " failed for '" + s + "'") }
+                    }
+                }
+            }
+        }
+        "float", "real" {
+            match toFloatOpt(v) {
+                Some(f) { return Ok(V.Float(f)) }
+                None {
+                    let s = strings.trim(&(toStrVal(v)))
+                    match Decimal.parse(&s) {
+                        Ok(d) { return Ok(V.Float(d.toFloat())) }
+                        Err(_) { return Err("CAST to " + target + " failed for '" + s + "'") }
+                    }
+                }
+            }
+        }
+        "bit", "bool", "boolean" {
+            match toIntOpt(v) {
+                Some(n) { return Ok(V.Bool(n != 0)) }
+                None {
+                    let s = strings.toLowerAscii(&(strings.trim(&(toStrVal(v)))))
+                    if s == "true" { return Ok(V.Bool(true)) }
+                    if s == "false" { return Ok(V.Bool(false)) }
+                    return Err("CAST to bit failed for '" + s + "'")
+                }
+            }
+        }
+        "date" {
+            let s = toStrVal(v)
+            match parseDateParts(&s) {
+                Some(d) { return Ok(V.Text(d.toStr())) }
+                None { return Err("CAST to date failed for '" + s + "'") }
+            }
+        }
+        "datetime", "datetime2", "smalldatetime" {
+            let s = strings.trim(&(toStrVal(v)))
+            match time.parseOffsetDateTime(&s) {
+                Some(o) { return Ok(V.Text(o.local.toStr())) }
+                None {}
+            }
+            match time.parseLocalDateTime(&s) {
+                Some(l) { return Ok(V.Text(l.toStr())) }
+                None {}
+            }
+            match time.parseDate(&s) {
+                Some(d) { return Ok(V.Text(time.localDateTime(d, time.TimeOfDay{nanos: 0}).toStr())) }
+                None { return Err("CAST to " + target + " failed for '" + s + "'") }
+            }
+        }
+        "varchar", "nvarchar", "char", "nchar", "text", "ntext" {
+            return Ok(V.Text(toStrVal(v)))
+        }
+        else {
+            return Ok(v.clone())
+        }
+    }
+}
+
+fn evalNode(w: &CompiledWhere, id: int, row: &[]V): Result[V, str] {
+    let nd = &w.nodes[id]
+    if nd.kind == NK_LIT { return Ok(nd.lit.clone()) }
+    if nd.kind == NK_COL {
+        if nd.colIdx < 0 || nd.colIdx >= len(row) { return Ok(V.Null) }
+        return Ok(row[nd.colIdx].clone())
+    }
+    if nd.kind == NK_UNARY {
+        let sub = try evalNode(w, nd.a, row)
+        if nd.op == "NOT" {
+            match try toBoolOpt(&sub) {
+                Some(b) { return Ok(V.Bool(!b)) }
+                None { return Ok(V.Null) }
+            }
+        }
+        if nd.op == "-" {
+            match sub {
+                V.Null { return Ok(V.Null) }
+                V.Int(n) { return Ok(V.Int(-n)) }
+                V.Float(f) { return Ok(V.Float(-f)) }
+                V.Dec(d) { return Ok(V.Dec(-d)) }
+                else { return Err("unary '-' applied to non-numeric value") }
+            }
+        }
+        return Ok(sub)
+    }
+    if nd.kind == NK_ISNULL {
+        let sub = try evalNode(w, nd.a, row)
+        let isN = isNullV(&sub)
+        return Ok(V.Bool(if nd.negate { !isN } else { isN }))
+    }
+    if nd.kind == NK_BIN {
+        if nd.op == "AND" {
+            let lv = try evalNode(w, nd.a, row)
+            let lb = try toBoolOpt(&lv)
+            match lb {
+                Some(b) { if !b { return Ok(V.Bool(false)) } }
+                None {}
+            }
+            let rv = try evalNode(w, nd.b, row)
+            let rb = try toBoolOpt(&rv)
+            match rb {
+                Some(b) {
+                    if !b { return Ok(V.Bool(false)) }
+                    match lb {
+                        Some(b2) { return Ok(V.Bool(b2)) }
+                        None { return Ok(V.Null) }
+                    }
+                }
+                None { return Ok(V.Null) }
+            }
+        }
+        if nd.op == "OR" {
+            let lv = try evalNode(w, nd.a, row)
+            let lb = try toBoolOpt(&lv)
+            match lb {
+                Some(b) { if b { return Ok(V.Bool(true)) } }
+                None {}
+            }
+            let rv = try evalNode(w, nd.b, row)
+            let rb = try toBoolOpt(&rv)
+            match rb {
+                Some(b) {
+                    if b { return Ok(V.Bool(true)) }
+                    match lb {
+                        Some(b2) { return Ok(V.Bool(b2)) }
+                        None { return Ok(V.Null) }
+                    }
+                }
+                None { return Ok(V.Null) }
+            }
+        }
+        let lv = try evalNode(w, nd.a, row)
+        let rv = try evalNode(w, nd.b, row)
+        if nd.op == "+" || nd.op == "-" || nd.op == "*" || nd.op == "/" || nd.op == "%" {
+            return evalArith(&nd.op, &lv, &rv)
+        }
+        let cmpOpt = try compareVals(&lv, &rv)
+        match cmpOpt {
+            None { return Ok(V.Null) }
+            Some(c) {
+                if nd.op == "=" { return Ok(V.Bool(c == 0)) }
+                if nd.op == "!=" { return Ok(V.Bool(c != 0)) }
+                if nd.op == "<" { return Ok(V.Bool(c < 0)) }
+                if nd.op == "<=" { return Ok(V.Bool(c <= 0)) }
+                if nd.op == ">" { return Ok(V.Bool(c > 0)) }
+                if nd.op == ">=" { return Ok(V.Bool(c >= 0)) }
+                return Err("unknown binary operator '" + nd.op + "'")
+            }
+        }
+    }
+    if nd.kind == NK_BETWEEN {
+        let xv = try evalNode(w, nd.a, row)
+        let lov = try evalNode(w, nd.b, row)
+        let hiv = try evalNode(w, nd.c, row)
+        let cLo = try compareVals(&xv, &lov)
+        let cHi = try compareVals(&xv, &hiv)
+        // SQL 3VL: (x >= lo) AND (x <= hi)
+        let ge = match cLo { Some(c) { Some(c >= 0) } None { None } }
+        let le = match cHi { Some(c) { Some(c <= 0) } None { None } }
+        var res: Option[bool] = None
+        match ge {
+            Some(g) {
+                if !g { res = Some(false) } else { res = le }
+            }
+            None {
+                match le {
+                    Some(l) { if !l { res = Some(false) } }
+                    None {}
+                }
+            }
+        }
+        match res {
+            Some(b) { return Ok(V.Bool(if nd.negate { !b } else { b })) }
+            None { return Ok(V.Null) }
+        }
+    }
+    if nd.kind == NK_IN {
+        let xv = try evalNode(w, nd.a, row)
+        if isNullV(&xv) { return Ok(V.Null) }
+        var sawNull = false
+        for argId in nd.args {
+            let iv = try evalNode(w, argId, row)
+            match try compareVals(&xv, &iv) {
+                None { sawNull = true }
+                Some(c) {
+                    if c == 0 {
+                        return Ok(V.Bool(!nd.negate))
+                    }
+                }
+            }
+        }
+        if sawNull { return Ok(V.Null) }
+        return Ok(V.Bool(nd.negate))
+    }
+    if nd.kind == NK_LIKE {
+        let xv = try evalNode(w, nd.a, row)
+        let pv = try evalNode(w, nd.b, row)
+        if isNullV(&xv) || isNullV(&pv) { return Ok(V.Null) }
+        let ok = matchLike(&(toStrVal(&xv)), &(toStrVal(&pv)))
+        return Ok(V.Bool(if nd.negate { !ok } else { ok }))
+    }
+    if nd.kind == NK_CAST {
+        let sub = try evalNode(w, nd.a, row)
+        return evalCast(&sub, &nd.op)
+    }
+    if nd.kind == NK_CALL {
+        let fn_ = nd.op.toStr()
+        if fn_ == "getdate" || fn_ == "getutcdate" || fn_ == "sysutcdatetime" || fn_ == "sysdatetime" {
+            if len(nd.args) != 0 { return Err(fn_ + "() takes no arguments") }
+            return Ok(V.Text(time.localOf(w.nowUtc).toStr()))
+        }
+        if fn_ == "dateadd" {
+            if len(nd.args) != 3 { return Err("DATEADD expects 3 arguments") }
+            let partV = try evalNode(w, nd.args[0], row)
+            let numV = try evalNode(w, nd.args[1], row)
+            let dtV = try evalNode(w, nd.args[2], row)
+            if isNullV(&numV) || isNullV(&dtV) { return Ok(V.Null) }
+            let delta = match toIntOpt(&numV) {
+                Some(n) { n }
+                None { return Err("DATEADD: second argument must be an integer") }
+            }
+            return evalDateAdd(&(toStrVal(&partV)), delta, &(toStrVal(&dtV)))
+        }
+        if fn_ == "year" || fn_ == "month" || fn_ == "day" {
+            if len(nd.args) != 1 { return Err(fn_ + "() expects 1 argument") }
+            let v = try evalNode(w, nd.args[0], row)
+            if isNullV(&v) { return Ok(V.Null) }
+            let s = toStrVal(&v)
+            match parseDateParts(&s) {
+                Some(d) {
+                    if fn_ == "year" { return Ok(V.Int(d.year)) }
+                    if fn_ == "month" { return Ok(V.Int(d.month)) }
+                    return Ok(V.Int(d.day))
+                }
+                None { return Err(fn_ + "(): cannot parse date '" + s + "'") }
+            }
+        }
+        if fn_ == "lower" || fn_ == "upper" || fn_ == "trim" || fn_ == "ltrim" || fn_ == "rtrim" || fn_ == "len" || fn_ == "length" {
+            if len(nd.args) != 1 { return Err(fn_ + "() expects 1 argument") }
+            let v = try evalNode(w, nd.args[0], row)
+            if isNullV(&v) { return Ok(V.Null) }
+            let s = toStrVal(&v)
+            if fn_ == "lower" { return Ok(V.Text(strings.toLowerAscii(&s))) }
+            if fn_ == "upper" { return Ok(V.Text(strings.toUpperAscii(&s))) }
+            if fn_ == "trim" { return Ok(V.Text(strings.trim(&s))) }
+            if fn_ == "ltrim" { return Ok(V.Text(strings.trimLeft(&s))) }
+            if fn_ == "rtrim" { return Ok(V.Text(strings.trimRight(&s))) }
+            return Ok(V.Int(len(s)))
+        }
+        if fn_ == "coalesce" {
+            if len(nd.args) == 0 { return Err("COALESCE expects at least 1 argument") }
+            for aId in nd.args {
+                let v = try evalNode(w, aId, row)
+                if !isNullV(&v) { return Ok(v) }
+            }
+            return Ok(V.Null)
+        }
+        if fn_ == "isnull" {
+            if len(nd.args) != 2 { return Err("ISNULL expects 2 arguments") }
+            let a = try evalNode(w, nd.args[0], row)
+            if !isNullV(&a) { return Ok(a) }
+            return evalNode(w, nd.args[1], row)
+        }
+        return Err("unsupported function '" + fn_ + "'")
+    }
+    return Err("internal error: unknown WHERE node kind")
+}
+
+pub fn eval(w: &CompiledWhere, row: &[]V): Result[bool, str] {
+    let v = try evalNode(w, w.root, row)
+    match try toBoolOpt(&v) {
+        Some(b) { return Ok(b) }
+        None { return Ok(false) }
+    }
+}

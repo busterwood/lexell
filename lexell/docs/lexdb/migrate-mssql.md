@@ -93,11 +93,16 @@ Because `01_pre.sql` and `02_post.sql` are plain `GO`-delimited T-SQL, you can i
 | `--to DSN` | `migrate`, `restore` | Target LexDB TDS connection string (fallback: `LEXMIGRATE_TO`). |
 | `--out DIR` | `dump` | Output directory for the dump bundle. |
 | `--in DIR` | `restore` | Input dump bundle directory. |
-| `--schema NAME` | `inspect`, `migrate`, `dump` | Include only objects in this schema (repeatable). |
-| `--table [S.]NAME` | `inspect`, `migrate`, `dump` | Include only this table (repeatable; bare names default to `dbo`). |
-| `--exclude-table [S.]NAME` | `inspect`, `migrate`, `dump` | Exclude this table (repeatable). |
+| `--schema NAME` | `inspect`, `migrate`, `dump`, `restore` | Include only objects in this schema (repeatable). |
+| `--table [S.]NAME` | `inspect`, `migrate`, `dump`, `restore` | Include only this table (repeatable; bare names default to `dbo`). |
+| `--exclude-table [S.]NAME` | `inspect`, `migrate`, `dump`, `restore` | Exclude this table (repeatable). |
+| `--where [S.]TABLE=EXPR` | `inspect`, `migrate`, `dump`, `restore` | Filter a table's rows using a SQL `WHERE` predicate (repeatable; multiple rules for the same table combine with `AND`). On `migrate`/`dump`/`inspect` the predicate runs on the source server; on `restore` it filters rows client-side while streaming `.lxrd[.zst]` files. |
 | `--schema-only` | `migrate`, `dump`, `restore` | Transfer/emit DDL only, skipping table rows. |
 | `--data-only` | `migrate`, `restore` | Transfer table rows only, skipping DDL. |
+| `--no-indexes` | `migrate`, `restore` | Skip creating secondary indexes (`CREATE ... INDEX` on tables and indexed views) so they can be built later with `--indexes-only`. Primary keys and constraints still apply. |
+| `--indexes-only` | `migrate`, `restore` | Create only the secondary indexes skipped by `--no-indexes` (skips pre-DDL, table data, and other post-DDL). Combines with `--table`/`--schema` to build indexes per table. |
+| `--compress-tables` | `migrate`, `dump`, `restore` | Create all tables in LexDB's [compressed storage form](compression.md) (`WITH (DATA_COMPRESSION = PAGE)`), even when the source table is uncompressed. |
+| `--compress-table [S.]NAME` | `migrate`, `dump`, `restore` | Create the named table in compressed storage (`WITH (DATA_COMPRESSION = PAGE)`) (repeatable). |
 | `--batch-size N` | `migrate`, `dump`, `restore` | Rows per streaming batch (default: `2000`). |
 | `--commit-rows N` | `migrate`, `restore` | Rows per committed bulk load (default: `100000`); `0` loads each table in one transaction. See [Loading tables larger than memory](#loading-tables-larger-than-memory). |
 | `--no-compress` | `dump` | Write uncompressed `.lxrd` files instead of `.lxrd.zst`. |
@@ -124,6 +129,55 @@ The indexes and unique constraints are made after the rows are in. Each `CREATE 
 
 > [!IMPORTANT]
 > With `--commit-rows` above `0`, a table whose load fails keeps the rows of the loads that committed before the failure. Empty the table (`TRUNCATE TABLE`) before you load it again. `--commit-rows 0` loads each table all or nothing, but needs memory for the whole table, and one transaction's log records are limited to 4 GB (error 54000).
+
+### Filtering large tables (`--where`)
+
+Use `--where [SCHEMA.]TABLE=EXPR` (repeatable) to migrate only a slice of a large table — for example, the last year of data — either on extraction (`migrate` / `dump`) or while importing from an existing dump bundle (`restore`):
+
+```sh
+# Extract only 2025+ rows of dbo.events during dump or live migrate
+./lexmigrate mssql migrate \
+  --from "$LEXMIGRATE_FROM" --to "$LEXMIGRATE_TO" \
+  --where "dbo.events=created_at >= '2025-01-01'"
+
+# Or filter client-side while restoring from a full dump bundle
+./lexmigrate mssql restore \
+  --in ./appdb_dump --to "$LEXMIGRATE_TO" \
+  --where "dbo.events=created_at >= DATEADD(year, -1, GETDATE())"
+```
+
+- On `migrate` and `dump`, `EXPR` is sent to the source SQL engine as `WHERE (EXPR)`, and post-load verification counts matching source rows with the same predicate.
+- On `restore`, `lexmigrate` compiles and evaluates `EXPR` client-side while streaming `.lxrd[.zst]` rows before sending them to LexDB, supporting SQL 3-valued `NULL` logic, comparisons (`=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`), `AND`/`OR`/`NOT`, `IS [NOT] NULL`, `[NOT] BETWEEN`, `[NOT] IN`, `[NOT] LIKE`, arithmetic, `CAST`, `COALESCE`/`ISNULL`, `LOWER`/`UPPER`/`TRIM`/`LEN`, `YEAR`/`MONTH`/`DAY`, `GETDATE()`/`GETUTCDATE()`/`CURRENT_TIMESTAMP`, and `DATEADD(...)` (string comparisons are exact; use `LOWER(...)` for case-insensitive matching).
+- An unrecognized `--where` table name fails before any data moves so a typo cannot accidentally load an entire table unfiltered.
+
+### Deferring index creation (`--no-indexes` / `--indexes-only`)
+
+To finish loading tables first and build secondary indexes as a separate step later:
+
+```sh
+# Step 1: schema, data, constraints, views, routines, triggers — skip secondary indexes
+./lexmigrate mssql migrate --from "$LEXMIGRATE_FROM" --to "$LEXMIGRATE_TO" --no-indexes
+
+# Step 2 (later): build secondary indexes (optionally scoped with --table / --schema)
+./lexmigrate mssql migrate --from "$LEXMIGRATE_FROM" --to "$LEXMIGRATE_TO" --indexes-only
+```
+
+The same two-step workflow works with `restore --in DIR --to DSN --no-indexes` followed by `restore --in DIR --to DSN --indexes-only` (including on existing dump bundles).
+
+### Importing into compressed tables (`--compress-tables` / `--compress-table`)
+
+Pass `--compress-tables` to create every migrated or restored table in LexDB's [compressed storage form](compression.md) (`WITH (DATA_COMPRESSION = PAGE)`), or `--compress-table [S.]NAME` (repeatable) to compress selected tables even when the source table is uncompressed:
+
+```sh
+# Compress all tables on restore, even from an uncompressed SQL Server dump
+./lexmigrate mssql restore --in ./appdb_dump --to "$LEXMIGRATE_TO" --compress-tables
+
+# Or compress only specific large tables during live migration
+./lexmigrate mssql migrate --from "$LEXMIGRATE_FROM" --to "$LEXMIGRATE_TO" \
+  --compress-table dbo.events --compress-table dbo.audit_log
+```
+
+Source tables that already use `DATA_COMPRESSION = PAGE` in `sys.partitions` preserve `WITH (DATA_COMPRESSION = PAGE)` automatically. With the default `--commit-rows 100000`, LexDB automatically trains each compressed table's zstd dictionary on the first batch.
 
 ---
 

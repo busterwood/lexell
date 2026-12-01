@@ -17,6 +17,7 @@ import "binary"
 import "math"
 import "zstd"
 import "./lexmigrate_mssql"
+import "./lexmigrate_where"
 
 type V = sqlserver.Value
 
@@ -101,10 +102,14 @@ pub fn copyableCols(t: &lexmigrate_mssql.TableInfo): []str {
     return cols
 }
 
-fn buildSelectSql(t: &lexmigrate_mssql.TableInfo, cols: &[]str): str {
+fn buildSelectSql(t: &lexmigrate_mssql.TableInfo, cols: &[]str, whereClause: &str): str {
     var parts: []str = []
     for c in cols { append(mut &parts, lexmigrate_mssql.quoteIdent(&c)) }
-    return "SELECT " + strings.join(&parts, ", ") + " FROM " + lexmigrate_mssql.qualName(&t.schemaName, &t.name)
+    var sql = "SELECT " + strings.join(&parts, ", ") + " FROM " + lexmigrate_mssql.qualName(&t.schemaName, &t.name)
+    if len(whereClause) > 0 {
+        sql += " WHERE (" + whereClause + ")"
+    }
+    return sql
 }
 
 // commitRows rows per load, each committed (sqlserver.bulkStream's
@@ -120,13 +125,15 @@ fn bulkOpts(commitRows: int): sqlserver.BulkOptions {
 // ---------------------------------------------------------------- direct live streaming
 
 // Streams rows directly from src into dst using TDS bulk copy (INSERT BULK),
-// holding at most batchSize rows in memory at once.
-pub fn streamTableDirect(src: mut &sqlserver.Conn, dst: mut &sqlserver.Conn,
-                         t: &lexmigrate_mssql.TableInfo, batchSize: int, commitRows: int): Result[int, str] {
+// holding at most batchSize rows in memory at once. Optional whereClause filters
+// rows on the source server.
+pub fn streamTableDirectWhere(src: mut &sqlserver.Conn, dst: mut &sqlserver.Conn,
+                              t: &lexmigrate_mssql.TableInfo, whereClause: &str,
+                              batchSize: int, commitRows: int): Result[int, str] {
     let cols = copyableCols(t)
     if len(cols) == 0 { return Ok(0) }
     let qual = lexmigrate_mssql.qualName(&t.schemaName, &t.name)
-    let selSql = buildSelectSql(t, &cols)
+    let selSql = buildSelectSql(t, &cols, whereClause)
     let bsz = max(batchSize, 1)
 
     var stream = match src.stream(&selSql, [], bindRowCols, readRowVals) {
@@ -156,6 +163,11 @@ pub fn streamTableDirect(src: mut &sqlserver.Conn, dst: mut &sqlserver.Conn,
         }
         Err(e) { return Err("bulk load " + qual + ": " + e.toStr()) }
     }
+}
+
+pub fn streamTableDirect(src: mut &sqlserver.Conn, dst: mut &sqlserver.Conn,
+                         t: &lexmigrate_mssql.TableInfo, batchSize: int, commitRows: int): Result[int, str] {
+    return streamTableDirectWhere(src, dst, t, "", batchSize, commitRows)
 }
 
 // ---------------------------------------------------------------- binary LXRD dump format
@@ -228,8 +240,9 @@ fn writeChunk(w: mut &io.Writer, comp: mut &[]zstd.Compressor, data: &[byte]): R
 }
 
 // Streams table rows from src into an LXRD (optionally zstd-compressed) file.
-pub fn dumpTableToFile(src: mut &sqlserver.Conn, t: &lexmigrate_mssql.TableInfo,
-                       path: &str, compress: bool, batchSize: int): Result[int, str] {
+// Optional whereClause filters rows on the source server.
+pub fn dumpTableToFileWhere(src: mut &sqlserver.Conn, t: &lexmigrate_mssql.TableInfo,
+                            whereClause: &str, path: &str, compress: bool, batchSize: int): Result[int, str] {
     let cols = copyableCols(t)
     let qual = lexmigrate_mssql.qualName(&t.schemaName, &t.name)
     let bsz = max(batchSize, 1)
@@ -253,7 +266,7 @@ pub fn dumpTableToFile(src: mut &sqlserver.Conn, t: &lexmigrate_mssql.TableInfo,
 
     var total = 0
     if len(cols) > 0 {
-        let selSql = buildSelectSql(t, &cols)
+        let selSql = buildSelectSql(t, &cols, whereClause)
         var stream = match src.stream(&selSql, [], bindRowCols, readRowVals) {
             Ok(s) { s }
             Err(e) { return Err("select " + qual + ": " + e.toStr()) }
@@ -298,6 +311,11 @@ pub fn dumpTableToFile(src: mut &sqlserver.Conn, t: &lexmigrate_mssql.TableInfo,
         Ok(_) { return Ok(total) }
         Err(e) { return Err("close " + path + ": " + e.toStr()) }
     }
+}
+
+pub fn dumpTableToFile(src: mut &sqlserver.Conn, t: &lexmigrate_mssql.TableInfo,
+                       path: &str, compress: bool, batchSize: int): Result[int, str] {
+    return dumpTableToFileWhere(src, t, "", path, compress, batchSize)
 }
 
 // ---------------------------------------------------------------- streaming LXRD reader -> TDS bulkStream
@@ -465,13 +483,26 @@ fn readLxrdRow(br: mut &BinReader, ncols: int): Result[Option[[]V], str] {
 }
 
 // Restores an LXRD[.zst] file into dst using streaming TDS bulk copy.
-pub fn restoreTableFromFile(dst: mut &sqlserver.Conn, qualTable: &str, path: &str,
-                            compressed: bool, batchSize: int, commitRows: int): Result[int, str] {
+// When whereClause is non-empty, rows are filtered client-side via
+// lexmigrate_where before being sent over TDS.
+pub fn restoreTableFromFileWhere(dst: mut &sqlserver.Conn, qualTable: &str, path: &str,
+                                 compressed: bool, whereClause: &str,
+                                 batchSize: int, commitRows: int): Result[int, str] {
     var br = try openBinReader(path, compressed)
     let cols = try readLxrdHeader(mut &br)
     if len(cols) == 0 {
         let _ = br.rd.close()
         return Ok(0)
+    }
+    var compiled: []lexmigrate_where.CompiledWhere = []
+    if len(whereClause) > 0 {
+        match lexmigrate_where.compile(whereClause, &cols) {
+            Ok(cw) { append(mut &compiled, cw) }
+            Err(msg) {
+                let _ = br.rd.close()
+                return Err("restore " + qualTable + " WHERE: " + msg)
+            }
+        }
     }
     let bsz = max(batchSize, 1)
     var done = false
@@ -479,11 +510,22 @@ pub fn restoreTableFromFile(dst: mut &sqlserver.Conn, qualTable: &str, path: &st
     let loaded = dst.bulkStream(qualTable, &cols, &opts, fn(): Result[[][]V, sqlserver.Error] {
         if done { return Ok([]) }
         var batch: [][]V = []
-        for _ in 0..bsz {
+        while len(batch) < bsz {
             match readLxrdRow(mut &br, len(cols)) {
                 Ok(opt) {
                     match opt {
-                        Some(row) { append(mut &batch, row) }
+                        Some(row) {
+                            if len(compiled) > 0 {
+                                match lexmigrate_where.eval(&compiled[0], &row) {
+                                    Ok(keep) {
+                                        if keep { append(mut &batch, row) }
+                                    }
+                                    Err(msg) { return Err(sqldialect.inputError(&msg)) }
+                                }
+                            } else {
+                                append(mut &batch, row)
+                            }
+                        }
                         None {
                             done = true
                             break
@@ -502,6 +544,11 @@ pub fn restoreTableFromFile(dst: mut &sqlserver.Conn, qualTable: &str, path: &st
     }
 }
 
+pub fn restoreTableFromFile(dst: mut &sqlserver.Conn, qualTable: &str, path: &str,
+                            compressed: bool, batchSize: int, commitRows: int): Result[int, str] {
+    return restoreTableFromFileWhere(dst, qualTable, path, compressed, "", batchSize, commitRows)
+}
+
 // ---------------------------------------------------------------- verification
 
 pub type VerifyResult = value record {
@@ -511,8 +558,12 @@ pub type VerifyResult = value record {
     pub ok: bool
 }
 
-fn countTable(c: mut &sqlserver.Conn, qualTable: &str): Result[int, str] {
-    let r = match c.query(&("SELECT COUNT(*) FROM " + qualTable), &[]) {
+pub fn countTableWhere(c: mut &sqlserver.Conn, qualTable: &str, whereClause: &str): Result[int, str] {
+    var sql = "SELECT COUNT(*) FROM " + qualTable
+    if len(whereClause) > 0 {
+        sql += " WHERE (" + whereClause + ")"
+    }
+    let r = match c.query(&sql, &[]) {
         Ok(x) { x }
         Err(e) { return Err("count " + qualTable + ": " + e.toStr()) }
     }
@@ -523,16 +574,29 @@ fn countTable(c: mut &sqlserver.Conn, qualTable: &str): Result[int, str] {
     }
 }
 
-pub fn verifyDirect(src: mut &sqlserver.Conn, dst: mut &sqlserver.Conn,
-                    tables: &[]lexmigrate_mssql.TableInfo): Result[[]VerifyResult, str] {
+fn countTable(c: mut &sqlserver.Conn, qualTable: &str): Result[int, str] {
+    return countTableWhere(c, qualTable, "")
+}
+
+pub fn verifyDirectWhere(src: mut &sqlserver.Conn, dst: mut &sqlserver.Conn,
+                         tables: &[]lexmigrate_mssql.TableInfo,
+                         whereMap: &FastMap[str, str]): Result[[]VerifyResult, str] {
     var out: []VerifyResult = []
     for i in 0..len(tables) {
         let q = lexmigrate_mssql.qualName(&tables[i].schemaName, &tables[i].name)
-        let exp = try countTable(src, &q)
+        let k = lexmigrate_mssql.tableKey(&tables[i].schemaName, &tables[i].name)
+        let wc = whereMap.get(&k).unwrapOr("")
+        let exp = try countTableWhere(src, &q, &wc)
         let act = try countTable(dst, &q)
         append(mut &out, VerifyResult{table: q, expected: exp, actual: act, ok: exp == act})
     }
     return Ok(out)
+}
+
+pub fn verifyDirect(src: mut &sqlserver.Conn, dst: mut &sqlserver.Conn,
+                    tables: &[]lexmigrate_mssql.TableInfo): Result[[]VerifyResult, str] {
+    let empty: FastMap[str, str] = newFastMap()
+    return verifyDirectWhere(src, dst, tables, &empty)
 }
 
 pub fn verifyEntries(dst: mut &sqlserver.Conn, entries: &[]lexmigrate_mssql.TableDumpEntry): Result[[]VerifyResult, str] {

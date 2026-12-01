@@ -154,6 +154,7 @@ pub type TableInfo = record {
     pub cols: []ColInfo
     pub pk: Option[IdxInfo]
     pub hasUnsupportedCols: bool
+    pub pageCompressed: bool
 }
 
 pub type Schema = record {
@@ -180,6 +181,13 @@ pub type TableDumpEntry = value record {
     pub tableName: str
     pub fileName: str
     pub rows: int
+    pub whereClause: str
+}
+
+pub type WhereRule = value record {
+    pub rawTable: str
+    pub tableKey: str
+    pub predicate: str
 }
 
 pub type Manifest = record {
@@ -236,10 +244,43 @@ pub fn safeFilePart(s: &str): str {
 
 // ---------------------------------------------------------------- filtering
 
-fn normTableSpec(spec: &str): str {
+pub fn tableKey(schema: &str, table: &str): str {
+    return strings.toLowerAscii(schema) + "." + strings.toLowerAscii(table)
+}
+
+fn findCharOutsideBrackets(s: &str, target: byte): int {
+    var inBr = false
+    var i = 0
+    let n = len(s)
+    while i < n {
+        let c = s[i]
+        if inBr {
+            if c == ']' {
+                if i + 1 < n && s[i + 1] == ']' {
+                    i += 2
+                    continue
+                }
+                inBr = false
+            }
+        } else {
+            if c == '[' {
+                inBr = true
+            } else if c == target {
+                return i
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+pub fn normTableSpec(spec: &str): str {
     let t = strings.trim(spec)
-    let dot = strings.indexOf(&t, ".", 0)
-    if dot < 0 { return "dbo." + strings.toLowerAscii(&t) }
+    let dot = findCharOutsideBrackets(&t, '.')
+    if dot < 0 {
+        let n = stripBrackets(&t)
+        return "dbo." + strings.toLowerAscii(&n)
+    }
     let s = stripBrackets(&(t[0..dot].toStr()))
     let n = stripBrackets(&(t[dot + 1..len(t)].toStr()))
     return strings.toLowerAscii(&s) + "." + strings.toLowerAscii(&n)
@@ -253,7 +294,35 @@ fn stripBrackets(s: &str): str {
     return t
 }
 
-fn schemaAllowed(filter: &Filter, schema: &str): bool {
+pub fn parseWhereSpec(spec: &str): Result[WhereRule, str] {
+    let eq = findCharOutsideBrackets(spec, '=')
+    if eq < 0 {
+        return Err("--where must be [SCHEMA.]TABLE=EXPR (got '" + spec + "')")
+    }
+    let rawTab = strings.trim(&(spec[0..eq].toStr()))
+    var pred = strings.trim(&(spec[eq + 1..len(spec)].toStr()))
+    if len(rawTab) == 0 {
+        return Err("--where missing table name before '=' in '" + spec + "'")
+    }
+    // Strip optional leading "WHERE " if the user included it
+    let up = strings.toUpperAscii(&pred)
+    if len(up) > 6 && strings.startsWith(&up, "WHERE") {
+        let ch = pred[5]
+        if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+            pred = strings.trim(&(pred[6..len(pred)].toStr()))
+        }
+    }
+    if len(pred) == 0 {
+        return Err("--where missing predicate expression after '=' for '" + rawTab + "'")
+    }
+    return Ok(WhereRule{rawTable: rawTab.clone(), tableKey: normTableSpec(&rawTab), predicate: pred})
+}
+
+pub fn hasObjectFilter(filter: &Filter): bool {
+    return len(filter.schemas) > 0 || len(filter.tables) > 0 || len(filter.excludeTables) > 0
+}
+
+pub fn schemaAllowed(filter: &Filter, schema: &str): bool {
     if len(filter.schemas) == 0 { return true }
     let ls = strings.toLowerAscii(schema)
     for want in filter.schemas {
@@ -262,9 +331,9 @@ fn schemaAllowed(filter: &Filter, schema: &str): bool {
     return false
 }
 
-fn tableAllowed(filter: &Filter, schema: &str, table: &str): bool {
+pub fn tableAllowed(filter: &Filter, schema: &str, table: &str): bool {
     if !schemaAllowed(filter, schema) { return false }
-    let full = strings.toLowerAscii(schema) + "." + strings.toLowerAscii(table)
+    let full = tableKey(schema, table)
     if len(filter.tables) > 0 {
         var matched = false
         for want in filter.tables {
@@ -279,6 +348,16 @@ fn tableAllowed(filter: &Filter, schema: &str, table: &str): bool {
         if normTableSpec(&ex) == full { return false }
     }
     return true
+}
+
+pub fn shouldCompressTable(schema: &str, table: &str, compressAll: bool, compressTables: &[]str): bool {
+    if compressAll { return true }
+    if len(compressTables) == 0 { return false }
+    let full = tableKey(schema, table)
+    for want in compressTables {
+        if normTableSpec(&want) == full { return true }
+    }
+    return false
 }
 
 // ---------------------------------------------------------------- row helpers
@@ -426,8 +505,30 @@ pub fn extractSchema(c: mut &sqlserver.Conn, filter: &Filter): Result[Schema, st
         tabIdxByOid.put(oid, idx)
         append(mut &sc.tables, TableInfo{
             objId: oid, schemaName: sname, name: tname,
-            cols: [], pk: None, hasUnsupportedCols: false
+            cols: [], pk: None, hasUnsupportedCols: false, pageCompressed: false
         })
+    }
+
+    // 3b. Source table compression (best-effort from sys.partitions)
+    match c.query(
+        "SELECT p.object_id, MAX(p.data_compression) " +
+        "FROM sys.partitions p " +
+        "JOIN sys.tables t ON t.object_id = p.object_id " +
+        "WHERE t.is_ms_shipped = 0 AND p.index_id IN (0, 1) " +
+        "GROUP BY p.object_id", &[]) {
+        Ok(rComp) {
+            for i in 0..rComp.rowCount() {
+                let oid = qInt(&rComp, i, 0)
+                let dc = qInt(&rComp, i, 1)
+                if dc == 2 {
+                    match tabIdxByOid.get(oid) {
+                        Some(ti) { sc.tables[ti].pageCompressed = true }
+                        None {}
+                    }
+                }
+            }
+        }
+        Err(_) {}
     }
 
     // 4. Table columns (LEFT JOIN base system type so CLR UDTs don't vanish)
@@ -1010,7 +1111,7 @@ fn emitColDef(c: &ColInfo, dbCollation: &str): str {
     return s
 }
 
-pub fn emitCreateTable(t: &TableInfo, dbCollation: &str): str {
+pub fn emitCreateTableWithOpts(t: &TableInfo, dbCollation: &str, forceCompress: bool): str {
     var lines: []str = []
     for i in 0..len(t.cols) {
         if t.cols[i].unsupported { continue }
@@ -1024,7 +1125,12 @@ pub fn emitCreateTable(t: &TableInfo, dbCollation: &str): str {
         }
         None {}
     }
-    return "CREATE TABLE " + qualName(&t.schemaName, &t.name) + " (\n" + strings.join(&lines, ",\n") + "\n);"
+    let tail = if forceCompress || t.pageCompressed { "\n) WITH (DATA_COMPRESSION = PAGE);" } else { "\n);" }
+    return "CREATE TABLE " + qualName(&t.schemaName, &t.name) + " (\n" + strings.join(&lines, ",\n") + tail
+}
+
+pub fn emitCreateTable(t: &TableInfo, dbCollation: &str): str {
+    return emitCreateTableWithOpts(t, dbCollation, false)
 }
 
 pub fn emitCreateSequence(sq: &SeqInfo): str {
@@ -1118,7 +1224,7 @@ pub fn emitFkCon(fk: &FkInfo): []str {
     return stmts
 }
 
-pub fn emitPreSql(sc: &Schema): str {
+pub fn emitPreSqlWithCompress(sc: &Schema, compressAll: bool, compressTables: &[]str): str {
     var out = "-- LexDB T-SQL migration pre-data DDL\n"
     out += "-- Source: " + sc.sourceDatabase + " (TDS " + sc.sourceVersion + ", collation " + sc.dbCollation + ")\n\n"
     if len(sc.schemas) > 0 {
@@ -1145,10 +1251,15 @@ pub fn emitPreSql(sc: &Schema): str {
     if len(sc.tables) > 0 {
         out += "-- Tables\n"
         for i in 0..len(sc.tables) {
-            out += emitCreateTable(&sc.tables[i], &sc.dbCollation) + "\nGO\n\n"
+            let fc = shouldCompressTable(&sc.tables[i].schemaName, &sc.tables[i].name, compressAll, compressTables)
+            out += emitCreateTableWithOpts(&sc.tables[i], &sc.dbCollation, fc) + "\nGO\n\n"
         }
     }
     return out
+}
+
+pub fn emitPreSql(sc: &Schema): str {
+    return emitPreSqlWithCompress(sc, false, &[])
 }
 
 pub fn emitPostSql(sc: &Schema): str {
@@ -1282,6 +1393,229 @@ fn execOneBatch(dst: mut &sqlserver.Conn, sql: &str): Result[Unit, str] {
     }
 }
 
+// Skips whitespace and SQL comments starting at pos, returning the next byte index.
+fn skipSqlWs(s: &str, start: int): int {
+    var i = start
+    let n = len(s)
+    while i < n {
+        let c = s[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            i += 1
+            continue
+        }
+        if c == '-' && i + 1 < n && s[i + 1] == '-' {
+            i += 2
+            while i < n && s[i] != '\n' { i += 1 }
+            continue
+        }
+        if c == '/' && i + 1 < n && s[i + 1] == '*' {
+            i += 2
+            while i + 1 < n && !(s[i] == '*' && s[i + 1] == '/') { i += 1 }
+            if i + 1 < n { i += 2 }
+            continue
+        }
+        break
+    }
+    return i
+}
+
+type SqlWord = value record {
+    word: str
+    nextPos: int
+}
+
+// Reads one SQL keyword/identifier token (plain or [bracketed]) starting at pos.
+fn readSqlWord(s: &str, start: int): SqlWord {
+    let i0 = skipSqlWs(s, start)
+    let n = len(s)
+    if i0 >= n { return SqlWord{word: "", nextPos: i0} }
+    if s[i0] == '[' {
+        var i = i0 + 1
+        while i < n {
+            if s[i] == ']' {
+                if i + 1 < n && s[i + 1] == ']' {
+                    i += 2
+                    continue
+                }
+                i += 1
+                break
+            }
+            i += 1
+        }
+        return SqlWord{word: s[i0..i].toStr(), nextPos: i}
+    }
+    var i = i0
+    while i < n {
+        let c = s[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok { break }
+        i += 1
+    }
+    if i == i0 { return SqlWord{word: s[i0..i0 + 1].toStr(), nextPos: i0 + 1} }
+    return SqlWord{word: s[i0..i].toStr(), nextPos: i}
+}
+
+// Reads a one- or two-part SQL object name ([schema].[table] or table) at start.
+fn readSqlObjectName(s: &str, start: int): SqlWord {
+    let r1 = readSqlWord(s, start)
+    if len(r1.word) == 0 { return r1 }
+    let posDot = skipSqlWs(s, r1.nextPos)
+    if posDot < len(s) && s[posDot] == '.' {
+        let r2 = readSqlWord(s, posDot + 1)
+        if len(r2.word) > 0 { return SqlWord{word: r1.word + "." + r2.word, nextPos: r2.nextPos} }
+    }
+    return r1
+}
+
+// Returns true if batch executes CREATE [UNIQUE] [CLUSTERED|NONCLUSTERED] INDEX.
+pub fn isIndexBatch(batch: &str): bool {
+    let r1 = readSqlWord(batch, 0)
+    if strings.toUpperAscii(&r1.word) != "CREATE" { return false }
+    var pos = r1.nextPos
+    for _ in 0..4 {
+        let r = readSqlWord(batch, pos)
+        let uw = strings.toUpperAscii(&r.word)
+        if uw == "INDEX" { return true }
+        if uw == "UNIQUE" || uw == "CLUSTERED" || uw == "NONCLUSTERED" {
+            pos = r.nextPos
+            continue
+        }
+        return false
+    }
+    return false
+}
+
+// Returns normalized "schema.table" if batch is CREATE TABLE, ALTER TABLE, or CREATE ... INDEX ... ON.
+pub fn batchTargetTable(batch: &str): Option[str] {
+    let r1 = readSqlWord(batch, 0)
+    let u1 = strings.toUpperAscii(&r1.word)
+    if u1 == "CREATE" {
+        let r2 = readSqlWord(batch, r1.nextPos)
+        let u2 = strings.toUpperAscii(&r2.word)
+        if u2 == "TABLE" {
+            let nm = readSqlObjectName(batch, r2.nextPos)
+            if len(nm.word) > 0 { return Some(normTableSpec(&nm.word)) }
+            return None
+        }
+        if isIndexBatch(batch) {
+            // Advance past INDEX <name> ON <target>
+            var pos = r1.nextPos
+            while pos < len(batch) {
+                let r = readSqlWord(batch, pos)
+                if len(r.word) == 0 { break }
+                pos = r.nextPos
+                if strings.toUpperAscii(&r.word) == "ON" {
+                    let nm = readSqlObjectName(batch, pos)
+                    if len(nm.word) > 0 { return Some(normTableSpec(&nm.word)) }
+                    return None
+                }
+            }
+        }
+        return None
+    }
+    if u1 == "ALTER" {
+        let r2 = readSqlWord(batch, r1.nextPos)
+        if strings.toUpperAscii(&r2.word) == "TABLE" {
+            let nm = readSqlObjectName(batch, r2.nextPos)
+            if len(nm.word) > 0 { return Some(normTableSpec(&nm.word)) }
+        }
+        return None
+    }
+    return None
+}
+
+// Rewrites a CREATE TABLE batch to include WITH (DATA_COMPRESSION = PAGE) if
+// compressAll is set or its target table matches compressTables.
+pub fn applyTableCompressionToBatch(batch: &str, compressAll: bool, compressTables: &[]str): str {
+    if !compressAll && len(compressTables) == 0 { return batch.clone() }
+    let r1 = readSqlWord(batch, 0)
+    if strings.toUpperAscii(&r1.word) != "CREATE" { return batch.clone() }
+    let r2 = readSqlWord(batch, r1.nextPos)
+    if strings.toUpperAscii(&r2.word) != "TABLE" { return batch.clone() }
+    let nm = readSqlObjectName(batch, r2.nextPos)
+    if len(nm.word) == 0 { return batch.clone() }
+    let norm = normTableSpec(&nm.word)
+    if !compressAll {
+        var matched = false
+        for want in compressTables {
+            if normTableSpec(&want) == norm {
+                matched = true
+                break
+            }
+        }
+        if !matched { return batch.clone() }
+    }
+
+    // Find the opening '(' of the column definition list and its matching ')'
+    let openPos = skipSqlWs(batch, nm.nextPos)
+    if openPos >= len(batch) || batch[openPos] != '(' { return batch.clone() }
+    var i = openPos + 1
+    let n = len(batch)
+    var depth = 1
+    while i < n && depth > 0 {
+        let c = batch[i]
+        if c == '\'' {
+            i += 1
+            while i < n {
+                if batch[i] == '\'' {
+                    if i + 1 < n && batch[i + 1] == '\'' { i += 2; continue }
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        if c == '[' {
+            i += 1
+            while i < n {
+                if batch[i] == ']' {
+                    if i + 1 < n && batch[i + 1] == ']' { i += 2; continue }
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        if c == '-' && i + 1 < n && batch[i + 1] == '-' {
+            i += 2
+            while i < n && batch[i] != '\n' { i += 1 }
+            continue
+        }
+        if c == '(' { depth += 1 }
+        if c == ')' { depth -= 1 }
+        i += 1
+    }
+    if depth != 0 { return batch.clone() }
+    let closeEnd = i  // index just after matching ')'
+    let head = batch[0..closeEnd].toStr()
+    let tail = batch[closeEnd..n].toStr()
+    let upTail = strings.toUpperAscii(&tail)
+    let dcIdx = strings.indexOf(&upTail, "DATA_COMPRESSION", 0)
+    if dcIdx >= 0 {
+        // Already has DATA_COMPRESSION: ensure its value is PAGE
+        let eqIdx = strings.indexOf(&upTail, "=", dcIdx + 16)
+        if eqIdx < 0 { return batch.clone() }
+        let rv = readSqlWord(&tail, eqIdx + 1)
+        if strings.toUpperAscii(&rv.word) == "PAGE" { return batch.clone() }
+        let valStart = skipSqlWs(&tail, eqIdx + 1)
+        return head + tail[0..valStart].toStr() + "PAGE" + tail[rv.nextPos..len(tail)].toStr()
+    }
+    let trimmedTail = strings.trim(&tail)
+    if trimmedTail == ";" {
+        return head + " WITH (DATA_COMPRESSION = PAGE);"
+    }
+    if len(trimmedTail) == 0 {
+        return head + " WITH (DATA_COMPRESSION = PAGE)"
+    }
+    if strings.endsWith(&trimmedTail, ";") {
+        let bodyTail = strings.trim(&(trimmedTail[0..len(trimmedTail) - 1].toStr()))
+        return head + " " + bodyTail + " WITH (DATA_COMPRESSION = PAGE);"
+    }
+    return head + " " + trimmedTail + " WITH (DATA_COMPRESSION = PAGE)"
+}
+
 // Runs a list of batches with optional multi-pass dependency retry (useful when
 // view B references view A, or proc/func order isn't topological).
 pub fn runBatches(dst: mut &sqlserver.Conn, batches: &[]str, label: &str, retryDeps: bool,
@@ -1342,8 +1676,9 @@ pub fn runBatches(dst: mut &sqlserver.Conn, batches: &[]str, label: &str, retryD
 }
 
 // Applies pre-DDL from a live Schema (skipping schemas that already exist on target).
-pub fn applyPreSchema(dst: mut &sqlserver.Conn, sc: &Schema, continueOnErr: bool,
-                      verbose: bool, errs: mut &[]str): Result[int, str] {
+pub fn applyPreSchemaWithCompress(dst: mut &sqlserver.Conn, sc: &Schema,
+                                  compressAll: bool, compressTables: &[]str,
+                                  continueOnErr: bool, verbose: bool, errs: mut &[]str): Result[int, str] {
     var existingSchemas: FastMap[str, bool] = newFastMap()
     match dst.query("SELECT name FROM sys.schemas", &[]) {
         Ok(r) {
@@ -1366,39 +1701,52 @@ pub fn applyPreSchema(dst: mut &sqlserver.Conn, sc: &Schema, continueOnErr: bool
         append(mut &batches, emitCreateSequence(&sc.sequences[i]))
     }
     for i in 0..len(sc.tables) {
-        append(mut &batches, emitCreateTable(&sc.tables[i], &sc.dbCollation))
+        let fc = shouldCompressTable(&sc.tables[i].schemaName, &sc.tables[i].name, compressAll, compressTables)
+        append(mut &batches, emitCreateTableWithOpts(&sc.tables[i], &sc.dbCollation, fc))
     }
     return runBatches(dst, &batches, "pre-ddl", false, continueOnErr, verbose, errs)
 }
 
+pub fn applyPreSchema(dst: mut &sqlserver.Conn, sc: &Schema, continueOnErr: bool,
+                      verbose: bool, errs: mut &[]str): Result[int, str] {
+    return applyPreSchemaWithCompress(dst, sc, false, &[], continueOnErr, verbose, errs)
+}
+
 // Applies post-DDL from a live Schema in dependency-safe phases.
-pub fn applyPostSchema(dst: mut &sqlserver.Conn, sc: &Schema, continueOnErr: bool,
-                       verbose: bool, errs: mut &[]str): Result[int, str] {
+// When includeIndexes is false, table indexes and indexed-view indexes are
+// omitted so they can be built later via applyIndexesOnly.
+pub fn applyPostSchemaWithOpts(dst: mut &sqlserver.Conn, sc: &Schema, includeIndexes: bool,
+                               continueOnErr: bool, verbose: bool, errs: mut &[]str): Result[int, str] {
     var total = 0
     var structBatches: []str = []
     for i in 0..len(sc.uniqueCons) { append(mut &structBatches, emitUniqueCon(&sc.uniqueCons[i])) }
-    for i in 0..len(sc.tableIndexes) { append(mut &structBatches, emitCreateIndex(&sc.tableIndexes[i])) }
+    if includeIndexes {
+        for i in 0..len(sc.tableIndexes) { append(mut &structBatches, emitCreateIndex(&sc.tableIndexes[i])) }
+    }
     for i in 0..len(sc.checks) {
         for st in emitCheckCon(&sc.checks[i]) { append(mut &structBatches, st) }
     }
     for i in 0..len(sc.fks) {
         for st in emitFkCon(&sc.fks[i]) { append(mut &structBatches, st) }
     }
-    total += try runBatches(dst, &structBatches, "constraints/indexes", false, continueOnErr, verbose, errs)
+    let structLabel = if includeIndexes { "constraints/indexes" } else { "constraints" }
+    total += try runBatches(dst, &structBatches, structLabel, false, continueOnErr, verbose, errs)
 
     var viewBatches: []str = []
     for i in 0..len(sc.views) { append(mut &viewBatches, strings.trim(&sc.views[i].definition)) }
     total += try runBatches(dst, &viewBatches, "views", true, continueOnErr, verbose, errs)
 
-    var vidxBatches: []str = []
-    for pass in 0..2 {
-        for i in 0..len(sc.viewIndexes) {
-            let isCl = sc.viewIndexes[i].idxType == 1
-            if (pass == 0) != isCl { continue }
-            append(mut &vidxBatches, emitCreateIndex(&sc.viewIndexes[i]))
+    if includeIndexes {
+        var vidxBatches: []str = []
+        for pass in 0..2 {
+            for i in 0..len(sc.viewIndexes) {
+                let isCl = sc.viewIndexes[i].idxType == 1
+                if (pass == 0) != isCl { continue }
+                append(mut &vidxBatches, emitCreateIndex(&sc.viewIndexes[i]))
+            }
         }
+        total += try runBatches(dst, &vidxBatches, "view-indexes", false, continueOnErr, verbose, errs)
     }
-    total += try runBatches(dst, &vidxBatches, "view-indexes", false, continueOnErr, verbose, errs)
 
     var routBatches: []str = []
     for i in 0..len(sc.routines) { append(mut &routBatches, strings.trim(&sc.routines[i].definition)) }
@@ -1421,6 +1769,31 @@ pub fn applyPostSchema(dst: mut &sqlserver.Conn, sc: &Schema, continueOnErr: boo
         }
     }
     total += try runBatches(dst, &seqBatches, "sequences", false, continueOnErr, verbose, errs)
+    return Ok(total)
+}
+
+pub fn applyPostSchema(dst: mut &sqlserver.Conn, sc: &Schema, continueOnErr: bool,
+                       verbose: bool, errs: mut &[]str): Result[int, str] {
+    return applyPostSchemaWithOpts(dst, sc, true, continueOnErr, verbose, errs)
+}
+
+// Applies only table indexes and indexed-view indexes (clustered first).
+pub fn applyIndexesOnly(dst: mut &sqlserver.Conn, sc: &Schema, continueOnErr: bool,
+                        verbose: bool, errs: mut &[]str): Result[int, str] {
+    var total = 0
+    var tabIdxBatches: []str = []
+    for i in 0..len(sc.tableIndexes) { append(mut &tabIdxBatches, emitCreateIndex(&sc.tableIndexes[i])) }
+    total += try runBatches(dst, &tabIdxBatches, "indexes", false, continueOnErr, verbose, errs)
+
+    var vidxBatches: []str = []
+    for pass in 0..2 {
+        for i in 0..len(sc.viewIndexes) {
+            let isCl = sc.viewIndexes[i].idxType == 1
+            if (pass == 0) != isCl { continue }
+            append(mut &vidxBatches, emitCreateIndex(&sc.viewIndexes[i]))
+        }
+    }
+    total += try runBatches(dst, &vidxBatches, "view-indexes", false, continueOnErr, verbose, errs)
     return Ok(total)
 }
 
@@ -1480,6 +1853,9 @@ pub fn manifestToJson(sc: &Schema, entries: &[]TableDumpEntry, compressed: bool)
         o.set("table", json.string(&e.tableName))
         o.set("file", json.string(&e.fileName))
         o.set("rows", json.integer(e.rows))
+        if len(e.whereClause) > 0 {
+            o.set("where", json.string(&e.whereClause))
+        }
         tabs.push(o)
     }
     root.set("tables", tabs)
@@ -1524,7 +1900,8 @@ pub fn parseManifest(text: &str): Result[Manifest, str] {
                 schemaName: item.field("schema").asStr().unwrapOr("dbo"),
                 tableName: item.field("table").asStr().unwrapOr(""),
                 fileName: item.field("file").asStr().unwrapOr(""),
-                rows: item.field("rows").asInt().unwrapOr(0)
+                rows: item.field("rows").asInt().unwrapOr(0),
+                whereClause: item.field("where").asStr().unwrapOr("")
             })
         }
     }

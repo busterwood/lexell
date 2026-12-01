@@ -1,0 +1,433 @@
+// lexmigrate options end-to-end test over LexDB's TDS door:
+// - Per-table --where filtering on direct migrate, dump, and client-side restore
+//   from LXRD[.zst] files (dates, timestamps, DATEADD, IN, LIKE, BETWEEN, NULL 3VL,
+//   CAST, decimals, bracketed identifiers, parse/column error checks)
+// - Deferred index creation (--no-indexes followed by --indexes-only) for both
+//   direct migrate and dump/restore (table indexes + indexed view indexes)
+// - Compressed target tables (--compress-tables, --compress-table, and preserving
+//   source PAGE compression) on direct migrate, dump, and restore of an
+//   uncompressed dump bundle
+// timeout: 60
+// expect: where eval unit ok
+// expect: direct where+noindex+compress ok
+// expect: direct indexes-only ok
+// expect: selective compress ok
+// expect: dump+restore where+noindex+compress ok
+// expect: restore indexes-only ok
+// expect: dump with where+compress ok
+import "os"
+import "fs"
+import "io"
+import "strings"
+import "task"
+import "net"
+import "sqlserver"
+import "../../../cmd/lexdb_store"
+import "../../../cmd/lexdb_disk"
+import "../../../cmd/lexdb_exec"
+import "../../../cmd/lexdb_wire"
+import "../../../cmd/lexdb_tds"
+import "../../../cmd/lexmigrate_mssql"
+import "../../../cmd/lexmigrate_data"
+import "../../../cmd/lexmigrate_where"
+
+type V = sqlserver.Value
+
+fn mustExec(c: mut &sqlserver.Conn, sql: &str) {
+    c.exec(sql).unwrap()
+}
+
+fn q1(c: mut &sqlserver.Conn, sql: &str): str {
+    let r = c.query(sql, &[]).unwrap()
+    var lines: []str = []
+    for row in 0..r.rowCount() {
+        var cols: []str = []
+        for col in 0..r.columnCount() {
+            if r.isNull(row, col).unwrap() {
+                append(mut &cols, "NULL")
+            } else {
+                append(mut &cols, r.text(row, col).unwrap())
+            }
+        }
+        append(mut &lines, strings.join(&cols, "|"))
+    }
+    return strings.join(&lines, "\n")
+}
+
+fn assertEq(name: &str, got: &str, want: &str) {
+    if got != want {
+        println("FAIL " + name + ": got=[" + got + "] want=[" + want + "]")
+        exit(1)
+    }
+}
+
+fn assertBool(name: &str, got: bool, want: bool) {
+    if got != want {
+        println("FAIL " + name + ": got=" + got.toStr() + " want=" + want.toStr())
+        exit(1)
+    }
+}
+
+fn testWhereUnit() {
+    let cols = ["id", "Event Date", "ts", "status", "amount", "note", "active"]
+    let r1: []V = [V.Int(10), V.Text("2025-06-15"), V.Text("2025-06-15T14:30:00"), V.Text("open"), V.Dec(125.50m), V.Text("Alpha-1"), V.Bool(true)]
+    let r2: []V = [V.Int(20), V.Text("2023-03-01"), V.Text("2023-03-01T08:00:00"), V.Text("closed"), V.Dec(40.00m), V.Null, V.Bool(false)]
+
+    let w1 = lexmigrate_where.compile("[Event Date] >= '2025-01-01' AND amount > 100", &cols).unwrap()
+    assertBool("w1 r1", lexmigrate_where.eval(&w1, &r1).unwrap(), true)
+    assertBool("w1 r2", lexmigrate_where.eval(&w1, &r2).unwrap(), false)
+
+    // Space vs T separator in datetime comparison + DATEADD
+    let w2 = lexmigrate_where.compile("ts >= '2025-06-15 12:00:00' AND [Event Date] >= DATEADD(year, -1, '2026-01-01')", &cols).unwrap()
+    assertBool("w2 r1", lexmigrate_where.eval(&w2, &r1).unwrap(), true)
+    assertBool("w2 r2", lexmigrate_where.eval(&w2, &r2).unwrap(), false)
+
+    // IN, LIKE, BETWEEN, IS NULL / IS NOT NULL, SQL 3VL
+    let w3 = lexmigrate_where.compile("status IN ('open', 'pending') AND note LIKE 'Al%1' AND id BETWEEN 5 AND 15", &cols).unwrap()
+    assertBool("w3 r1", lexmigrate_where.eval(&w3, &r1).unwrap(), true)
+    assertBool("w3 r2", lexmigrate_where.eval(&w3, &r2).unwrap(), false)
+
+    let w4 = lexmigrate_where.compile("note IS NULL AND status NOT IN ('open', 'pending') AND YEAR([Event Date]) = 2023", &cols).unwrap()
+    assertBool("w4 r1", lexmigrate_where.eval(&w4, &r1).unwrap(), false)
+    assertBool("w4 r2", lexmigrate_where.eval(&w4, &r2).unwrap(), true)
+
+    // SQL 3VL: NULL comparison is UNKNOWN (false at top level); NOT UNKNOWN is still UNKNOWN
+    let w5 = lexmigrate_where.compile("NOT (note = 'anything')", &cols).unwrap()
+    assertBool("w5 r1", lexmigrate_where.eval(&w5, &r1).unwrap(), true)
+    assertBool("w5 r2", lexmigrate_where.eval(&w5, &r2).unwrap(), false)
+
+    // COALESCE, CAST, LOWER, active bit
+    let w6 = lexmigrate_where.compile("COALESCE(note, 'missing') = 'missing' AND active = 0 AND CAST(amount AS int) = 40", &cols).unwrap()
+    assertBool("w6 r1", lexmigrate_where.eval(&w6, &r1).unwrap(), false)
+    assertBool("w6 r2", lexmigrate_where.eval(&w6, &r2).unwrap(), true)
+
+    // Unknown column must fail compile
+    match lexmigrate_where.compile("no_such_col > 1", &cols) {
+        Ok(_) { println("FAIL expected unknown col error"); exit(1) }
+        Err(_) {}
+    }
+
+    // parseWhereSpec handles bracketed names, leading WHERE, and = inside expression
+    let pr = lexmigrate_mssql.parseWhereSpec("[dbo].[Order Details]=WHERE [Qty] = 5 AND [Order ID] >= 10").unwrap()
+    assertEq("where key", &pr.tableKey, "dbo.order details")
+    assertEq("where pred", &pr.predicate, "[Qty] = 5 AND [Order ID] >= 10")
+
+    println("where eval unit ok")
+}
+
+fn dsnOf(addr: &str): str {
+    return "Server=127.0.0.1," + addr[10..len(addr)] + ";UID=sa;PWD=x;Encrypt=no"
+}
+
+fn populate(c: mut &sqlserver.Conn) {
+    mustExec(c, "CREATE SCHEMA sales;")
+    mustExec(c,
+        "CREATE TABLE dbo.orders (" +
+        "  id int NOT NULL," +
+        "  cust nvarchar(40) NOT NULL," +
+        "  order_date date NOT NULL," +
+        "  created_at datetime2(0) NOT NULL," +
+        "  status nvarchar(20) NOT NULL," +
+        "  amount decimal(12, 2) NOT NULL," +
+        "  note nvarchar(60) NULL," +
+        "  CONSTRAINT PK_orders PRIMARY KEY CLUSTERED (id ASC)" +
+        ");")
+    mustExec(c, "ALTER TABLE dbo.orders ADD CONSTRAINT UQ_orders_cust_dt UNIQUE NONCLUSTERED (cust, order_date);")
+    mustExec(c, "CREATE NONCLUSTERED INDEX IX_orders_date ON dbo.orders (order_date DESC) INCLUDE (amount);")
+    mustExec(c, "CREATE NONCLUSTERED INDEX IX_orders_status ON dbo.orders (status) WHERE (note IS NOT NULL);")
+    mustExec(c,
+        "INSERT INTO dbo.orders VALUES " +
+        "  (1, N'Acme',   '2023-05-10', '2023-05-10T09:00:00', N'closed',  50.00, N'old1')," +
+        "  (2, N'Beta',   '2024-11-20', '2024-11-20T15:30:00', N'closed', 120.00, NULL)," +
+        "  (3, N'Gamma',  '2025-02-14', '2025-02-14T10:15:00', N'open',   300.50, N'recent1')," +
+        "  (4, N'Delta',  '2025-08-01', '2025-08-01T18:45:00', N'open',   750.00, N'recent2')," +
+        "  (5, N'Epsilon','2026-01-12', '2026-01-12T11:00:00', N'pending', 95.25, NULL);")
+
+    mustExec(c,
+        "CREATE TABLE sales.already_comp (" +
+        "  id int NOT NULL PRIMARY KEY," +
+        "  payload nvarchar(100) NOT NULL" +
+        ") WITH (DATA_COMPRESSION = PAGE);")
+    mustExec(c, "CREATE NONCLUSTERED INDEX IX_already_comp_payload ON sales.already_comp (payload);")
+    mustExec(c, "INSERT INTO sales.already_comp VALUES (1, N'p1'), (2, N'p2');")
+
+    mustExec(c,
+        "CREATE VIEW sales.v_order_totals WITH SCHEMABINDING AS " +
+        "SELECT status, COUNT_BIG(*) AS cnt, SUM(amount) AS tot FROM dbo.orders GROUP BY status;")
+    mustExec(c, "CREATE UNIQUE CLUSTERED INDEX IX_v_order_totals ON sales.v_order_totals (status);")
+}
+
+fn body(srcSt: lexdb_store.Store): int {
+    lexdb_exec.bootstrap(&srcSt).unwrap()
+    task.scope(fn(sc: mut &task.Scope) {
+        let ln = net.listen("127.0.0.1:0").unwrap()
+        let addr = ln.localAddr()
+        lexdb_wire.configure(&srcSt, &lexdb_wire.noAuth()).unwrap()
+        let f = sc.start(lexdb_tds.acceptLoop, lexdb_tds.AcceptArg{ln: ln, st: srcSt.share()})
+        let srcDsn = dsnOf(&addr)
+
+        var srcSetup = sqlserver.connect(&srcDsn).unwrap()
+        populate(mut &srcSetup)
+        srcSetup.close()
+
+        // 1. Direct live migration: --where + --no-indexes + --compress-tables, then --indexes-only
+        lexdb_store.run(lexdb_disk.sim(51),
+                        lexdb_store.Options{cacheBytes: 32 * 1024 * 1024, segBytes: 256 * 1024, ckptBytes: 128 * 1024, snapNodes: 50000},
+                        fn(dstSt: lexdb_store.Store): int {
+            lexdb_exec.bootstrap(&dstSt).unwrap()
+            task.scope(fn(sc2: mut &task.Scope) {
+                let ln2 = net.listen("127.0.0.1:0").unwrap()
+                let addr2 = ln2.localAddr()
+                lexdb_wire.configure(&dstSt, &lexdb_wire.noAuth()).unwrap()
+                let f2 = sc2.start(lexdb_tds.acceptLoop, lexdb_tds.AcceptArg{ln: ln2, st: dstSt.share()})
+                let dstDsn = dsnOf(&addr2)
+
+                var s = sqlserver.connect(&srcDsn).unwrap()
+                var d = sqlserver.connect(&dstDsn).unwrap()
+                let schema = lexmigrate_mssql.extractSchema(mut &s, &(lexmigrate_mssql.emptyFilter())).unwrap()
+
+                // Verify source PAGE compression was detected on sales.already_comp only
+                var sawAlreadyComp = false
+                var sawOrdersPlain = false
+                for i in 0..len(schema.tables) {
+                    if schema.tables[i].name == "already_comp" { sawAlreadyComp = schema.tables[i].pageCompressed }
+                    if schema.tables[i].name == "orders" { sawOrdersPlain = !schema.tables[i].pageCompressed }
+                }
+                assertBool("src already_comp", sawAlreadyComp, true)
+                assertBool("src orders plain", sawOrdersPlain, true)
+
+                var errs: []str = []
+                let _p = lexmigrate_mssql.applyPreSchemaWithCompress(mut &d, &schema, true, &[], false, false, mut &errs).unwrap()
+
+                var wmap: FastMap[str, str] = newFastMap()
+                wmap.put("dbo.orders", "order_date >= '2025-01-01'")
+                for i in 0..len(schema.tables) {
+                    let k = lexmigrate_mssql.tableKey(&schema.tables[i].schemaName, &schema.tables[i].name)
+                    let wc = wmap.get(&k).unwrapOr("")
+                    let _n = lexmigrate_data.streamTableDirectWhere(mut &s, mut &d, &schema.tables[i], &wc, 200, 100).unwrap()
+                }
+                let _q = lexmigrate_mssql.applyPostSchemaWithOpts(mut &d, &schema, false, false, false, mut &errs).unwrap()
+                let vr = lexmigrate_data.verifyDirectWhere(mut &s, mut &d, &schema.tables, &wmap).unwrap()
+                for v in vr { assertBool("direct verify " + v.table, v.ok, true) }
+
+                // Only rows from 2025+ were migrated into dbo.orders
+                assertEq("orders ids", &q1(mut &d, "SELECT id FROM dbo.orders ORDER BY id"), "3\n4\n5")
+                assertEq("already_comp cnt", &q1(mut &d, "SELECT COUNT(*) FROM sales.already_comp"), "2")
+
+                // Both tables are PAGE compressed even though dbo.orders was NONE on source
+                assertEq("compress all", &q1(mut &d,
+                    "SELECT OBJECT_NAME(object_id), data_compression_desc FROM sys.partitions " +
+                    "WHERE object_id IN (OBJECT_ID('dbo.orders'), OBJECT_ID('sales.already_comp')) " +
+                    "AND index_id IN (0, 1) ORDER BY 1"),
+                    "already_comp|PAGE\norders|PAGE")
+
+                // Secondary indexes and view indexes must NOT exist yet, while PK + UNIQUE + view DO exist
+                assertEq("no secondary idx yet", &q1(mut &d,
+                    "SELECT COUNT(*) FROM sys.indexes WHERE LOWER(name) IN ('ix_orders_date', 'ix_orders_status', 'ix_already_comp_payload', 'ix_v_order_totals')"), "0")
+                assertEq("uq exists", &q1(mut &d,
+                    "SELECT COUNT(*) FROM sys.indexes WHERE LOWER(name) = 'uq_orders_cust_dt'"), "1")
+                assertEq("view exists", &q1(mut &d,
+                    "SELECT status, cnt FROM sales.v_order_totals ORDER BY status"), "open|2\npending|1")
+                println("direct where+noindex+compress ok")
+
+                // Separate step: --indexes-only
+                let nIdx = lexmigrate_mssql.applyIndexesOnly(mut &d, &schema, false, false, mut &errs).unwrap()
+                assertEq("direct idx count", &(nIdx.toStr()), "4")
+                assertEq("all secondary idx created", &q1(mut &d,
+                    "SELECT COUNT(*) FROM sys.indexes WHERE LOWER(name) IN ('ix_orders_date', 'ix_orders_status', 'ix_already_comp_payload', 'ix_v_order_totals')"), "4")
+                assertEq("indexed view works", &q1(mut &d,
+                    "SELECT status, cnt FROM sales.v_order_totals ORDER BY status"), "open|2\npending|1")
+                println("direct indexes-only ok")
+
+                s.close()
+                d.close()
+                { let stop2 = f2 }
+            })
+            return 0
+        }).unwrap()
+
+        // 2. Selective --compress-table (compress neither via all, only preserve already_comp, or force orders only)
+        lexdb_store.run(lexdb_disk.sim(52),
+                        lexdb_store.Options{cacheBytes: 32 * 1024 * 1024, segBytes: 256 * 1024, ckptBytes: 128 * 1024, snapNodes: 50000},
+                        fn(dstSt: lexdb_store.Store): int {
+            lexdb_exec.bootstrap(&dstSt).unwrap()
+            task.scope(fn(sc2: mut &task.Scope) {
+                let ln2 = net.listen("127.0.0.1:0").unwrap()
+                let addr2 = ln2.localAddr()
+                lexdb_wire.configure(&dstSt, &lexdb_wire.noAuth()).unwrap()
+                let f2 = sc2.start(lexdb_tds.acceptLoop, lexdb_tds.AcceptArg{ln: ln2, st: dstSt.share()})
+                let dstDsn = dsnOf(&addr2)
+
+                var s = sqlserver.connect(&srcDsn).unwrap()
+                var d = sqlserver.connect(&dstDsn).unwrap()
+                let schema = lexmigrate_mssql.extractSchema(mut &s, &(lexmigrate_mssql.emptyFilter())).unwrap()
+                var errs: []str = []
+                // Without --compress-tables, source PAGE compression on already_comp is preserved while orders stays NONE
+                let _p = lexmigrate_mssql.applyPreSchemaWithCompress(mut &d, &schema, false, &[], false, false, mut &errs).unwrap()
+                assertEq("preserve src comp", &q1(mut &d,
+                    "SELECT OBJECT_NAME(object_id), data_compression_desc FROM sys.partitions " +
+                    "WHERE object_id IN (OBJECT_ID('dbo.orders'), OBJECT_ID('sales.already_comp')) " +
+                    "AND index_id IN (0, 1) ORDER BY 1"),
+                    "already_comp|PAGE\norders|NONE")
+                println("selective compress ok")
+                s.close()
+                d.close()
+                { let stop2 = f2 }
+            })
+            return 0
+        }).unwrap()
+
+        // 3. Full unfiltered dump -> restore WITH client-side --where + --no-indexes + --compress-tables, then --indexes-only
+        let tmpDir = os.envOr("TMPDIR", "/tmp") + "/lxl_tds_mig_opts_full"
+        let _rm0 = fs.removeAll(&tmpDir)
+        let dataDir = fs.join(&tmpDir, "data")
+        fs.mkdirAll(&dataDir).unwrap()
+
+        var srcDump = sqlserver.connect(&srcDsn).unwrap()
+        let scDump = lexmigrate_mssql.extractSchema(mut &srcDump, &(lexmigrate_mssql.emptyFilter())).unwrap()
+        // Plain dump (no --compress-tables, no --where)
+        io.write(&(fs.join(&tmpDir, "01_pre.sql")), &(lexmigrate_mssql.emitPreSql(&scDump))).unwrap()
+        io.write(&(fs.join(&tmpDir, "02_post.sql")), &(lexmigrate_mssql.emitPostSql(&scDump))).unwrap()
+        var entries: []lexmigrate_mssql.TableDumpEntry = []
+        for i in 0..len(scDump.tables) {
+            let t = &scDump.tables[i]
+            let fname = (i + 1).toStr() + "_" + lexmigrate_mssql.safeFilePart(&t.schemaName) + "_" + lexmigrate_mssql.safeFilePart(&t.name) + ".lxrd.zst"
+            let n = lexmigrate_data.dumpTableToFile(mut &srcDump, t, &(fs.join(&dataDir, &fname)), true, 200).unwrap()
+            append(mut &entries, lexmigrate_mssql.TableDumpEntry{
+                schemaName: t.schemaName.clone(), tableName: t.name.clone(), fileName: "data/" + fname, rows: n, whereClause: ""
+            })
+        }
+        srcDump.close()
+        io.write(&(fs.join(&tmpDir, "manifest.json")), &(lexmigrate_mssql.manifestToJson(&scDump, &entries, true))).unwrap()
+
+        lexdb_store.run(lexdb_disk.sim(53),
+                        lexdb_store.Options{cacheBytes: 32 * 1024 * 1024, segBytes: 256 * 1024, ckptBytes: 128 * 1024, snapNodes: 50000},
+                        fn(dstSt: lexdb_store.Store): int {
+            lexdb_exec.bootstrap(&dstSt).unwrap()
+            task.scope(fn(sc2: mut &task.Scope) {
+                let ln2 = net.listen("127.0.0.1:0").unwrap()
+                let addr2 = ln2.localAddr()
+                lexdb_wire.configure(&dstSt, &lexdb_wire.noAuth()).unwrap()
+                let f2 = sc2.start(lexdb_tds.acceptLoop, lexdb_tds.AcceptArg{ln: ln2, st: dstSt.share()})
+                let dstDsn = dsnOf(&addr2)
+
+                var d = sqlserver.connect(&dstDsn).unwrap()
+                let m = lexmigrate_mssql.parseManifest(&(io.read(&(fs.join(&tmpDir, "manifest.json"))).unwrap())).unwrap()
+                var errs: []str = []
+
+                // Pre-DDL with --compress-table dbo.orders applied at restore time
+                let preRaw = lexmigrate_mssql.splitBatches(&(io.read(&(fs.join(&tmpDir, &m.preSql))).unwrap()))
+                var preComp: []str = []
+                for b in preRaw {
+                    append(mut &preComp, lexmigrate_mssql.applyTableCompressionToBatch(&b, false, &["dbo.orders"]))
+                }
+                let _nPre = lexmigrate_mssql.runBatches(mut &d, &preComp, "pre", false, false, false, mut &errs).unwrap()
+
+                // Data restore with client-side WHERE filter on dbo.orders
+                var verifyEntriesList: []lexmigrate_mssql.TableDumpEntry = []
+                for e in m.tables {
+                    let q = lexmigrate_mssql.qualName(&e.schemaName, &e.tableName)
+                    let k = lexmigrate_mssql.tableKey(&e.schemaName, &e.tableName)
+                    let wc = if k == "dbo.orders" { "order_date >= '2025-01-01' AND status = 'open'" } else { "" }
+                    let n = lexmigrate_data.restoreTableFromFileWhere(mut &d, &q, &(fs.join(&tmpDir, &e.fileName)), m.compressed, &wc, 200, 100).unwrap()
+                    append(mut &verifyEntriesList, lexmigrate_mssql.TableDumpEntry{
+                        schemaName: e.schemaName.clone(), tableName: e.tableName.clone(), fileName: e.fileName.clone(),
+                        rows: if len(wc) > 0 { n } else { e.rows }, whereClause: wc
+                    })
+                }
+
+                // Post-DDL with --no-indexes
+                let postAll = lexmigrate_mssql.splitBatches(&(io.read(&(fs.join(&tmpDir, &m.postSql))).unwrap()))
+                var postNoIdx: []str = []
+                for b in postAll {
+                    if !lexmigrate_mssql.isIndexBatch(&b) { append(mut &postNoIdx, b.clone()) }
+                }
+                let _nPost = lexmigrate_mssql.runBatches(mut &d, &postNoIdx, "post", true, false, false, mut &errs).unwrap()
+
+                let vr = lexmigrate_data.verifyEntries(mut &d, &verifyEntriesList).unwrap()
+                for v in vr { assertBool("restore verify " + v.table, v.ok, true) }
+                assertEq("restore filtered ids", &q1(mut &d, "SELECT id FROM dbo.orders ORDER BY id"), "3\n4")
+                assertEq("restore compress table", &q1(mut &d,
+                    "SELECT OBJECT_NAME(object_id), data_compression_desc FROM sys.partitions " +
+                    "WHERE object_id IN (OBJECT_ID('dbo.orders'), OBJECT_ID('sales.already_comp')) " +
+                    "AND index_id IN (0, 1) ORDER BY 1"),
+                    "already_comp|PAGE\norders|PAGE")
+                assertEq("restore no idx yet", &q1(mut &d,
+                    "SELECT COUNT(*) FROM sys.indexes WHERE LOWER(name) IN ('ix_orders_date', 'ix_orders_status', 'ix_already_comp_payload', 'ix_v_order_totals')"), "0")
+                println("dump+restore where+noindex+compress ok")
+
+                // Separate step: restore --indexes-only (first just dbo.orders, then remaining)
+                var ordersIdx: []str = []
+                var otherIdx: []str = []
+                for b in postAll {
+                    if !lexmigrate_mssql.isIndexBatch(&b) { continue }
+                    match lexmigrate_mssql.batchTargetTable(&b) {
+                        Some(norm) {
+                            if norm == "dbo.orders" { append(mut &ordersIdx, b.clone()) } else { append(mut &otherIdx, b.clone()) }
+                        }
+                        None { append(mut &otherIdx, b.clone()) }
+                    }
+                }
+                let nOrd = lexmigrate_mssql.runBatches(mut &d, &ordersIdx, "indexes", false, false, false, mut &errs).unwrap()
+                assertEq("orders idx count", &(nOrd.toStr()), "2")
+                assertEq("only orders idx created", &q1(mut &d,
+                    "SELECT COUNT(*) FROM sys.indexes WHERE LOWER(name) IN ('ix_orders_date', 'ix_orders_status', 'ix_already_comp_payload', 'ix_v_order_totals')"), "2")
+                let nRest = lexmigrate_mssql.runBatches(mut &d, &otherIdx, "indexes", false, false, false, mut &errs).unwrap()
+                assertEq("rest idx count", &(nRest.toStr()), "2")
+                assertEq("all restore idx created", &q1(mut &d,
+                    "SELECT COUNT(*) FROM sys.indexes WHERE LOWER(name) IN ('ix_orders_date', 'ix_orders_status', 'ix_already_comp_payload', 'ix_v_order_totals')"), "4")
+                println("restore indexes-only ok")
+
+                d.close()
+                { let stop2 = f2 }
+            })
+            return 0
+        }).unwrap()
+        let _rm1 = fs.removeAll(&tmpDir)
+
+        // 4. Dump WITH --where and --compress-tables -> verify manifest + 01_pre.sql
+        let tmpDir2 = os.envOr("TMPDIR", "/tmp") + "/lxl_tds_mig_opts_filt"
+        let _rm2 = fs.removeAll(&tmpDir2)
+        let dataDir2 = fs.join(&tmpDir2, "data")
+        fs.mkdirAll(&dataDir2).unwrap()
+        var srcDump2 = sqlserver.connect(&srcDsn).unwrap()
+        let sc2 = lexmigrate_mssql.extractSchema(mut &srcDump2, &(lexmigrate_mssql.emptyFilter())).unwrap()
+        let preSql2 = lexmigrate_mssql.emitPreSqlWithCompress(&sc2, true, &[])
+        assertBool("preSql has DATA_COMPRESSION = PAGE", strings.indexOf(&preSql2, "WITH (DATA_COMPRESSION = PAGE)", 0) >= 0, true)
+        var entries2: []lexmigrate_mssql.TableDumpEntry = []
+        for i in 0..len(sc2.tables) {
+            let t = &sc2.tables[i]
+            let fname = (i + 1).toStr() + "_" + lexmigrate_mssql.safeFilePart(&t.schemaName) + "_" + lexmigrate_mssql.safeFilePart(&t.name) + ".lxrd"
+            let k = lexmigrate_mssql.tableKey(&t.schemaName, &t.name)
+            let wc = if k == "dbo.orders" { "created_at >= '2025-08-01'" } else { "" }
+            let n = lexmigrate_data.dumpTableToFileWhere(mut &srcDump2, t, &wc, &(fs.join(&dataDir2, &fname)), false, 200).unwrap()
+            append(mut &entries2, lexmigrate_mssql.TableDumpEntry{
+                schemaName: t.schemaName.clone(), tableName: t.name.clone(), fileName: "data/" + fname, rows: n, whereClause: wc
+            })
+        }
+        srcDump2.close()
+        let mjson2 = lexmigrate_mssql.manifestToJson(&sc2, &entries2, false)
+        let m2 = lexmigrate_mssql.parseManifest(&mjson2).unwrap()
+        var ordersRows = -1
+        var ordersWhere = ""
+        for e in m2.tables {
+            if e.tableName == "orders" {
+                ordersRows = e.rows
+                ordersWhere = e.whereClause.clone()
+            }
+        }
+        assertEq("dump where rows", &(ordersRows.toStr()), "2")
+        assertEq("dump where clause", &ordersWhere, "created_at >= '2025-08-01'")
+        let _rm3 = fs.removeAll(&tmpDir2)
+        println("dump with where+compress ok")
+
+        { let stop = f }
+    })
+    return 0
+}
+
+fn main() {
+    testWhereUnit()
+    lexdb_store.run(lexdb_disk.sim(50), lexdb_store.Options{cacheBytes: 32 * 1024 * 1024, segBytes: 256 * 1024, ckptBytes: 128 * 1024,
+                                                             snapNodes: 50000}, body).unwrap()
+}
