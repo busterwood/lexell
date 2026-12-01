@@ -12487,7 +12487,7 @@ fn lockOf(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Table, key: &st
     match st.lockRow(txn, t.tree, key, mode, wait, keep) {
         Ok(g) { return Ok(g) }
         Err(x) {
-            if x.state == "55P03" { return Err(e("55P03", &("could not obtain lock on row in relation \"" + lexdb_sql.baseName(&t.name) + "\""))) }
+            if x.state == "55P03" && wait == lexdb_sql.WAIT_NOWAIT { return Err(e("55P03", &("could not obtain lock on row in relation \"" + lexdb_sql.baseName(&t.name) + "\""))) }
             return Err(x)
         }
     }
@@ -14842,6 +14842,7 @@ pub type Session = record {
     maxRecursion: int           // SET max_recursion: a recursive CTE's rounds at most; 0 no limit
     maxSteps: int               // SET max_match_steps: MATCH_RECOGNIZE's steps per start row at most; 0 no limit
     timeoutMs: int              // SET statement_timeout: a statement's time at most; 0 no limit
+    lockTimeoutMs: int          // SET LOCK_TIMEOUT / lock_timeout: -1 wait forever, 0 fail immediately, >0 max wait ms
     dword: int                  // its statements' deadline word without a timeout: the session's number; -1 with one (setTimeout; limits)
     maxMem: int                 // SET max_statement_mem: the bytes of rows a statement holds at most; 0 no limit
     saved: []Limits             // in a transaction block: the settings at its BEGIN (a ROLLBACK restores them)
@@ -14870,6 +14871,8 @@ pub type Session = record {
     fnNames: []str
     rcDefault: bool             // SET default_transaction_isolation: true = read committed (the default, as PostgreSQL's and SQL Server's), false = serializable
     roDefault: bool             // SET default_transaction_read_only (SET SESSION CHARACTERISTICS ... READ ONLY): its later transactions are read-only
+    readUncommitted: bool       // SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED (T-SQL)
+    pubDirty: bool              // T-SQL door: publish uncommitted block writes for WITH (NOLOCK) / READ UNCOMMITTED readers
     savedRc: []bool             // in a transaction block: rcDefault at its BEGIN
     cat: int                    // the catalog tree of its database (Txn.cat of its transactions; 1 the default database's): setUp
     dbId: int                   // its database's number (5 the default one's) and name (design/lexdb-multidb.md 3.1)
@@ -14902,9 +14905,20 @@ fn rcPlain(k: int): bool {
 // Server's number for the level named (lexdb_catalog.isoKey), 0 none.
 pub fn (s: mut &Session) setIsolation(rc: bool, shown: int) {
     s.rcDefault = rc
+    s.readUncommitted = shown == 1
     if len(s.savedRc) > 0 { s.savedRc[0] = rc }
     if len(s.txn) > 0 && s.fresh { s.txn[0].setRc(rc) }
     if shown > 0 { s.st.memo.put(&lexdb_catalog.isoKey(s.id), &shown.toStr()) }
+}
+
+// Enables publishing uncommitted block writes to the store's dirty overlay (T-SQL door for WITH (NOLOCK)).
+pub fn (s: mut &Session) enableDirtyPublish() { s.pubDirty = true }
+
+fn hasNoLock(s: &lexdb_sql.Stmt): bool {
+    if s.lockMode == 0 && s.lockWait == lexdb_sql.WAIT_NOLOCK { return true }
+    for sub in s.subs { if hasNoLock(&sub) { return true } }
+    for inn in s.inner { if hasNoLock(&inn) { return true } }
+    return false
 }
 
 // Whether the session's transactions are READ COMMITTED (else serializable): the Oracle door begins one at a query too when not.
@@ -15016,6 +15030,9 @@ fn (s: &Session) setUp(t: mut &lexdb_store.Txn) {
     t.sql.rules = s.rules
     t.sql.memMax = s.maxMem
     t.sql.ixMem = s.ixMem()
+    t.lockSess = s.id
+    t.lockTimeoutMs = s.lockTimeoutMs
+    t.stmtDeadlineNs = if s.timeoutMs > 0 { time.monotonicNs() + s.timeoutMs * 1000000 } else { 0 }
     t.cat = s.cat
 }
 
@@ -15399,6 +15416,7 @@ fn (s: &Session) setting(name: &str): Option[str] {
         "max_recursion" { return Some(s.maxRecursion.toStr()) }
         "max_match_steps" { return Some(s.maxSteps.toStr()) }
         "statement_timeout" { return Some(if s.timeoutMs == 0 { "0" } else { s.timeoutMs.toStr() + "ms" }) }
+        "lock_timeout" { return Some(if s.lockTimeoutMs < 0 { "0" } else { s.lockTimeoutMs.toStr() + "ms" }) }
         "max_statement_mem" { return Some(if s.maxMem == 0 { "0" } else { (s.maxMem / 1024).toStr() + "kB" }) }
         "maintenance_work_mem" { return Some(memText(s.ixMem())) }
         "default_transaction_isolation" { return Some(if s.rcDefault { "read committed" } else { "serializable" }) }
@@ -15598,11 +15616,12 @@ fn (s: mut &Session) applySetting(name: &str, value: &str, local: bool): Result[
         if value == "\x01" { return s.setIxMem(-1) }
         return s.setIxMem(try settingValue(&k, &Val.Text(value.toStr())))
     }
-    if k == "max_recursion" || k == "max_match_steps" || k == "statement_timeout" || k == "max_statement_mem" {
+    if k == "max_recursion" || k == "max_match_steps" || k == "statement_timeout" || k == "lock_timeout" || k == "max_statement_mem" {
         let v = try settingValue(&k, &Val.Text(value.toStr()))
         if k == "max_recursion" { s.maxRecursion = v }
         if k == "max_match_steps" { s.maxSteps = v }
         if k == "statement_timeout" { s.setTimeout(v) }
+        if k == "lock_timeout" { s.setLockTimeout(if v == 0 { -1 } else { v }) }
         if k == "max_statement_mem" { s.maxMem = if v == 0 { MAX_STATEMENT_MEM } else { v } }
         return Ok(Unit{})
     }
@@ -15660,18 +15679,18 @@ fn (s: &Session) waitLsn(stmt: &lexdb_sql.Stmt): Result[Res, DbErr] {
 // A Session holding a Wire's place while its own is out (a COPY TO's run,
 // lexdb_wire): no id of its own, never run.
 pub fn parkedSession(st: lexdb_store.Store): Session {
-    return Session{st: st, txn: [], failed: false, maxRecursion: MAX_RECURSION, maxSteps: MAX_MATCH_STEPS, timeoutMs: 0, dword: 0, maxMem: MAX_STATEMENT_MEM,
+    return Session{st: st, txn: [], failed: false, maxRecursion: MAX_RECURSION, maxSteps: MAX_MATCH_STEPS, timeoutMs: 0, lockTimeoutMs: -1, dword: 0, maxMem: MAX_STATEMENT_MEM,
                    saved: [], readOnly: false, path: [], pathAt: 0, savedPath: [], id: 0, batch: true, rules: false, auto: true, rdel: true, saves: [], savedRoles: [],
-                   custom: [], savedCustom: [], localUndo: [], zone: lexdb_time.utc().clone(), savedZone: [], tmp: "", onCommit: [], fresh: false, fnGen: -1, fnNames: [], rcDefault: true, roDefault: false, savedRc: [], cat: 1, dbId: lexdb_catalog.DEFAULT_DB_ID, dbName: lexdb_catalog.DEFAULT_DB.toStr(), dbSeen: 0, dead: false, counted: false, madeTemp: false, dbRo: false}
+                   custom: [], savedCustom: [], localUndo: [], zone: lexdb_time.utc().clone(), savedZone: [], tmp: "", onCommit: [], fresh: false, fnGen: -1, fnNames: [], rcDefault: true, roDefault: false, readUncommitted: false, pubDirty: false, savedRc: [], cat: 1, dbId: lexdb_catalog.DEFAULT_DB_ID, dbName: lexdb_catalog.DEFAULT_DB.toStr(), dbSeen: 0, dead: false, counted: false, madeTemp: false, dbRo: false}
 }
 
 pub fn newSession(st: lexdb_store.Store): Session {
     lexdb_plan.hook(planUp)
     let id = lexdb_base.num(&st.memo.get(&"sessions").unwrapOr("0")) + 1
     st.memo.put(&"sessions", &id.toStr())
-    return Session{st: st, txn: [], failed: false, maxRecursion: MAX_RECURSION, maxSteps: MAX_MATCH_STEPS, timeoutMs: 0, dword: id, maxMem: MAX_STATEMENT_MEM,
+    return Session{st: st, txn: [], failed: false, maxRecursion: MAX_RECURSION, maxSteps: MAX_MATCH_STEPS, timeoutMs: 0, lockTimeoutMs: -1, dword: id, maxMem: MAX_STATEMENT_MEM,
                    saved: [], readOnly: false, path: [], pathAt: 0, savedPath: [], id: id, batch: true, rules: false, auto: true, rdel: true, saves: [], savedRoles: [],
-                   custom: [], savedCustom: [], localUndo: [], zone: lexdb_time.utc().clone(), savedZone: [], tmp: "", onCommit: [], fresh: false, fnGen: -1, fnNames: [], rcDefault: true, roDefault: false, savedRc: [], cat: 1, dbId: lexdb_catalog.DEFAULT_DB_ID, dbName: lexdb_catalog.DEFAULT_DB.toStr(), dbSeen: 0, dead: false, counted: false, madeTemp: false, dbRo: false}
+                   custom: [], savedCustom: [], localUndo: [], zone: lexdb_time.utc().clone(), savedZone: [], tmp: "", onCommit: [], fresh: false, fnGen: -1, fnNames: [], rcDefault: true, roDefault: false, readUncommitted: false, pubDirty: false, savedRc: [], cat: 1, dbId: lexdb_catalog.DEFAULT_DB_ID, dbName: lexdb_catalog.DEFAULT_DB.toStr(), dbSeen: 0, dead: false, counted: false, madeTemp: false, dbRo: false}
 }
 
 // max_statement_mem's default.
@@ -15738,7 +15757,7 @@ fn settingValue(name: &str, v: &Val): Result[int, DbErr] {
         else { return Err(bad) }
     }
     if n < 0 { return Err(bad) }
-    if name == "statement_timeout" {
+    if name == "statement_timeout" || name == "lock_timeout" {
         if unit == "" || unit == "ms" { return Ok(n) }
         if unit == "s" { return Ok(n * 1000) }
         if unit == "min" { return Ok(n * 60000) }
@@ -16754,6 +16773,7 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
                 if stmt.table == "max_recursion" { s.maxRecursion = if v < 0 { MAX_RECURSION } else { v } }
                 if stmt.table == "max_match_steps" { s.maxSteps = if v < 0 { MAX_MATCH_STEPS } else { v } }
                 if stmt.table == "statement_timeout" { s.setTimeout(if v < 0 { 0 } else { v }) }
+                if stmt.table == "lock_timeout" { s.setLockTimeout(if v <= 0 { -1 } else { v }) }
                 if stmt.table == "max_statement_mem" {
                     s.maxMem = if v < 0 { MAX_STATEMENT_MEM } else { v }
                     if len(s.txn) > 0 { s.txn[0].sql.memMax = s.maxMem }
@@ -16904,6 +16924,7 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
             }
             // ROLLBACK TO: its writes since, and the error if any, gone; it stays
             s.txn[0].undoTo(s.saves[i].mark)
+            if s.pubDirty { s.st.syncDirty(mut &s.txn[0]) }
             lexdb_mview.undoTo(s.id, s.saves[i].mark)
             lexdb_trigger.undoTo(s.id, s.saves[i].mark)
             if s.txn[0].tmpDdl { tmpChanged(&s.st, s.id) }          // (temporary objects' DDL may be gone, 9.96)
@@ -16936,10 +16957,14 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
         let st = &s.st
         // UPDATE and DELETE read the live tree: the rows they change are
         // checked at COMMIT either way, and the latest is less often stale
+        let isDirty = stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode == 0 && (hasNoLock(stmt) || s.readUncommitted)
         var isLive = stmt.kind == lexdb_sql.S_UPDATE || stmt.kind == lexdb_sql.S_DELETE || stmt.kind == lexdb_sql.S_INSERT || stmt.kind == lexdb_sql.S_MERGE ||
-                     wcteW || (stmt.kind == lexdb_sql.S_COPY && stmt.copy.from) || (stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode > 0)
+                     wcteW || (stmt.kind == lexdb_sql.S_COPY && stmt.copy.from) || (stmt.kind == lexdb_sql.S_SELECT && (stmt.lockMode > 0 || isDirty))
         if s.readOnly { isLive = false }       // (a temporary table's writes: its snapshot is the session's own, 9.96)
         s.txn[0].live = isLive
+        s.txn[0].dirty = isDirty
+        let wasQuiet = s.txn[0].quiet
+        if isDirty { s.txn[0].quiet = true }
         let rcSnap = s.txn[0].rc && !isLive && !s.readOnly
         // (READ COMMITTED: a statement's own snapshot; DDL's reads noted on it, as a serializable block's, for the COMMIT's
         // check: a row committed meanwhile that the change did not see, a NULL under SET NOT NULL, fails it)
@@ -16963,7 +16988,15 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
         let rcForget = s.txn[0].rc && (stmt.kind == lexdb_sql.S_UPDATE || stmt.kind == lexdb_sql.S_DELETE || stmt.kind == lexdb_sql.S_MERGE ||
                                        wcteW || (stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode > 0))
         if rcForget { s.txn[0].markKept(true) }
+        s.txn[0].lockSess = s.id
+        s.txn[0].lockTimeoutMs = s.lockTimeoutMs
+        s.txn[0].stmtDeadlineNs = if s.timeoutMs > 0 { time.monotonicNs() + s.timeoutMs * 1000000 } else { 0 }
         var r = execIn(&st, mut &s.txn[0], stmt, params, ptypes, s.limits(), pc, input, out, pull, sink)
+        if len(s.txn) > 0 {
+            s.txn[0].stmtDeadlineNs = 0
+            s.txn[0].dirty = false
+            s.txn[0].quiet = wasQuiet
+        }
         if rcForget { s.txn[0].markKept(false) }
         if rcSnap {
             s.st.releaseSnapshot(mut &s.txn[0])
@@ -16990,6 +17023,7 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
             }
         }
         if len(s.txn) == 0 { return r }
+        if s.pubDirty && r.isOk() && (isWrite(stmt.kind) || wcteW) { s.st.syncDirty(mut &s.txn[0]) }
         if len(s.txn[0].onCommit) > 0 || lexdb_mview.hasStmtDeltas(s.id) { return s.blockEnd(stmt, r) }        // (its assertions, O23; materialized views; a temporary schema it made: TMP_MADE)
         s.txn[0].live = false
         if r.isErr() { s.failed = true }
@@ -17013,10 +17047,15 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
         // kind of transaction as the SELECT it shows, so that it shows what
         // the SELECT does (the index-to-scan switch is off where reads are
         // noted); EXPLAIN alone writes nothing
+        let isDirty = stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode == 0 && (hasNoLock(stmt) || s.readUncommitted)
         let explained = stmt.kind == lexdb_sql.S_EXPLAIN && len(stmt.inner) > 0 && stmt.inner[0].lockMode == 0 && !(stmt.ifFlag && lexdb_wcte.hasDmlWctes(&stmt.inner[0]))
-        let snap = (stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode == 0 && !lexdb_wcte.hasDmlWctes(stmt)) || explained || (stmt.kind == lexdb_sql.S_COPY && !stmt.copy.from)
+        let snap = (stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode == 0 && !isDirty && !lexdb_wcte.hasDmlWctes(stmt)) || explained || (stmt.kind == lexdb_sql.S_COPY && !stmt.copy.from)
         var t = if snap { try s.st.beginSnapshot() } else { lexdb_store.begin() }
         s.setUp(mut &t)
+        if isDirty {
+            t.dirty = true
+            t.quiet = true
+        }
         lexdb_mview.clearTxn(s.id)
         lexdb_stats.chgEnd(&s.st, s.id, false)          // (a try before that failed: its counts go, optimizer 44)
         // (and its notices: those of the statements before kept)
@@ -23031,7 +23070,7 @@ fn catRows(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, rel: &str, tsqlIs:
     if rel == "sys.databases" { dbopts = (try st.get(txn, lexdb_catalog.CATALOG, &lexdb_dbopt.KEY)).unwrapOr("") }
     // (Oracle's NLS views show what ALTER SESSION set; sys.dm_exec_sessions the isolation level SET TRANSACTION set)
     let sets = if rel == "ora.NLS_SESSION_PARAMETERS" || rel == "ora.V_$NLS_PARAMETERS" { st.memo.get(&settingsKey(txn.sql.sess)).unwrapOr("") }
-               else if rel == "sys.dm_exec_sessions" { st.memo.get(&lexdb_catalog.isoKey(txn.sql.sess)).unwrapOr("") } else { "" }
+               else if rel == "sys.dm_exec_sessions" { st.memo.get(&lexdb_catalog.isoKey(txn.sql.sess)).unwrapOr("2") + "," + txn.lockTimeoutMs.toStr() } else { "" }
     let verrs = try lexdb_viewdep.viewErrs(st, txn, rel, &snap, &viewCols)
     let dbs = if rel == "pg_database" || rel == "sys.databases" { try lexdb_catalog.databasesIn(st, txn, false) } else { [] }
     var dbOwners: []str = []
@@ -27153,6 +27192,14 @@ fn (s: mut &Session) setTimeout(ms: int) {
     s.timeoutMs = ms
     s.dword = if ms > 0 { -1 } else { s.id }
 }
+
+// SET LOCK_TIMEOUT / lock_timeout: -1 wait forever, 0 fail immediately, >0 max wait ms.
+pub fn (s: mut &Session) setLockTimeout(ms: int) {
+    s.lockTimeoutMs = if ms < 0 { -1 } else { ms }
+    if len(s.txn) > 0 { s.txn[0].lockTimeoutMs = s.lockTimeoutMs }
+}
+
+pub fn (s: &Session) lockTimeout(): int { return s.lockTimeoutMs }
 
 fn (s: &Session) timedWord(): int { return lexdb_pipe.deadlineWord((time.monotonicNs() + 999999) / 1000000 + s.timeoutMs, s.id) }
 

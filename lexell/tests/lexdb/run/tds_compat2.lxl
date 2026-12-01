@@ -11,6 +11,9 @@
 // 8. T-SQL date coercions (DATEDIFF/DATEADD with integer 0, CAST('00:00:00' AS DATETIME2/DATETIME/DATETIMEOFFSET))
 // 9. Stored procedure TVP parameters in non-first position (sp_executesql RPC, direct RPC, T-SQL batch, omitted, READONLY 10700)
 // 10. FK 547 error wording across non-dbo schemas (both FOREIGN KEY and REFERENCE constraints)
+// 11. SET LOCK_TIMEOUT <ms> / 0 / -1 / @var, @@LOCK_TIMEOUT, sys.dm_exec_sessions.lock_timeout, and Msg 1222 on PK/row lock wait
+// 12. TDS PT_ATTENTION (client query timeout / settle) interrupting lock wait and WAITFOR DELAY with connection remaining usable
+// 13. WITH (NOLOCK) / WITH (READUNCOMMITTED) / READ UNCOMMITTED dirty reads (uncommitted insert/update/delete, EXISTS, rollback cleanup)
 // timeout: 30
 // expect: merge output ok
 // expect: readpast updlock ok
@@ -22,6 +25,9 @@
 // expect: date coercions ok
 // expect: tvp proc ok
 // expect: fk 547 schemas ok
+// expect: lock timeout ok
+// expect: tds attention ok
+// expect: nolock dirty ok
 import "strings"
 import "task"
 import "time"
@@ -541,6 +547,164 @@ fn testFk547Schemas(dsn: &str) {
     println("fk 547 schemas ok")
 }
 
+fn testLockTimeout(dsn: &str) {
+    var cA = sqlserver.connect(dsn).unwrap()
+    var cB = sqlserver.connect(dsn).unwrap()
+    cA.exec("CREATE TABLE dbo.lt_t (code nvarchar(64) PRIMARY KEY, v int NOT NULL);").unwrap()
+    cA.exec("INSERT INTO dbo.lt_t VALUES (N'EXIST', 10);").unwrap()
+
+    // Default @@LOCK_TIMEOUT is -1
+    assertEq("default @@LOCK_TIMEOUT", &q1(mut &cB, "SELECT @@LOCK_TIMEOUT"), "-1")
+    assertEq("default dm_exec_sessions.lock_timeout",
+        &q1(mut &cB, "SELECT lock_timeout FROM sys.dm_exec_sessions WHERE session_id = @@SPID"), "-1")
+
+    // Conn A holds uncommitted INSERT ('K', 1) and uncommitted UPDATE on 'EXIST'
+    cA.exec("BEGIN TRAN; INSERT INTO dbo.lt_t VALUES (N'K', 1); UPDATE dbo.lt_t SET v = 20 WHERE code = N'EXIST';").unwrap()
+
+    // 11a. Repro 1 from report: SET LOCK_TIMEOUT 200 -> INSERT 'K' fails after ~200ms with Msg 1222; session & open txn remain usable
+    cB.exec("SET LOCK_TIMEOUT 200;").unwrap()
+    assertEq("@@LOCK_TIMEOUT 200", &q1(mut &cB, "SELECT @@LOCK_TIMEOUT"), "200")
+    assertEq("dm_exec_sessions 200", &q1(mut &cB, "SELECT lock_timeout FROM sys.dm_exec_sessions WHERE session_id = @@SPID"), "200")
+
+    cB.exec("BEGIN TRAN;").unwrap()
+    let t0 = time.now()
+    match cB.exec("INSERT INTO dbo.lt_t VALUES (N'K', 99);") {
+        Ok(_) { println("FAIL lock_timeout insert should fail 1222"); exit(1) }
+        Err(e) {
+            let ms = t0.millisUntil(time.now())
+            let msg = e.toStr()
+            assertTrue("lock_timeout err 1222: " + msg, strings.contains(&msg, "1222"))
+            assertTrue("lock_timeout elapsed >= 150ms, got " + ms.toStr(), ms >= 150)
+        }
+    }
+    // Transaction & session remain usable after 1222
+    assertEq("trancount still 1", &q1(mut &cB, "SELECT @@TRANCOUNT"), "1")
+    cB.exec("INSERT INTO dbo.lt_t VALUES (N'OTHER', 5);").unwrap()
+    cB.exec("COMMIT TRAN;").unwrap()
+
+    // 11b. SET LOCK_TIMEOUT 0 fails immediately on locked row (UPDLOCK on 'EXIST')
+    cB.exec("SET LOCK_TIMEOUT 0;").unwrap()
+    assertEq("@@LOCK_TIMEOUT 0", &q1(mut &cB, "SELECT @@LOCK_TIMEOUT"), "0")
+    let t1 = time.now()
+    match cB.query("SELECT v FROM dbo.lt_t WITH (UPDLOCK) WHERE code = N'EXIST'", &[]) {
+        Ok(_) { println("FAIL lock_timeout 0 should fail 1222"); exit(1) }
+        Err(e) {
+            let ms = t1.millisUntil(time.now())
+            assertTrue("lock_timeout 0 err 1222: " + e.toStr(), strings.contains(&(e.toStr()), "1222"))
+            assertTrue("lock_timeout 0 fast (< 200ms), got " + ms.toStr(), ms < 200)
+        }
+    }
+
+    // 11c. Restore via variable: DECLARE @prev int = -1; SET LOCK_TIMEOUT @prev
+    cB.exec("DECLARE @prev int = -1; SET LOCK_TIMEOUT @prev;").unwrap()
+    assertEq("restored @@LOCK_TIMEOUT -1", &q1(mut &cB, "SELECT @@LOCK_TIMEOUT"), "-1")
+
+    cA.exec("ROLLBACK TRAN;").unwrap()
+    assertEq("other row survived", &q1(mut &cB, "SELECT code, v FROM dbo.lt_t ORDER BY code"), "EXIST|10\nOTHER|5")
+    cA.close()
+    cB.close()
+    println("lock timeout ok")
+}
+
+type AttnArg = record {
+    dsn: str
+    sql: str
+    timeoutMs: int
+}
+
+fn runWithTimeout(a: AttnArg): ConcurrentRes {
+    let cfg = sqlserver.parseConnString(&a.dsn).unwrap()
+    var s = tds.open(&cfg.config).unwrap()
+    let t0 = time.now()
+    let r = task.within(a.timeoutMs, fn(): Result[tds.Reply, sqldialect.DbError] {
+        return s.batch(&a.sql)
+    })
+    let ms = t0.millisUntil(time.now())
+    let settled = s.settle()
+    let okAfter = match s.batch("SELECT 42 AS ok_val") {
+        Ok(rep) { replyRows(&rep) == "42" }
+        Err(_) { false }
+    }
+    var ok = false
+    var out = ""
+    match r {
+        Ok(rep) { ok = true; out = replyRows(&rep) }
+        Err(e) { ok = false; out = e.toStr() }
+    }
+    if settled.isErr() { out = out + " settle_err=" + settled.unwrapErr().toStr() }
+    if !okAfter { out = out + " after_broken" }
+    return ConcurrentRes{ok: ok && okAfter, out: out + (if okAfter { "|usable" } else { "" }), elapsedMs: ms}
+}
+
+fn testTdsAttention(dsn: &str) {
+    var cA = sqlserver.connect(dsn).unwrap()
+    cA.exec("CREATE TABLE dbo.attn_t (code nvarchar(64) PRIMARY KEY, v int NOT NULL);").unwrap()
+    cA.exec("BEGIN TRAN; INSERT INTO dbo.attn_t VALUES (N'K', 1);").unwrap()
+
+    // 12a. Repro 2 from report: client timeout sends PT_ATTENTION while INSERT is blocked on Conn A's lock
+    let r1 = runWithTimeout(AttnArg{
+        dsn: dsn.clone(),
+        sql: "INSERT INTO dbo.attn_t VALUES (N'K', 99);",
+        timeoutMs: 250
+    })
+    assertTrue("attn lock wait cancelled & usable: " + r1.out, !r1.ok && strings.contains(&r1.out, "|usable"))
+    assertTrue("attn lock wait elapsed < 1500ms, got " + r1.elapsedMs.toStr(), r1.elapsedMs < 1500)
+
+    // 12b. PT_ATTENTION also interrupts WAITFOR DELAY cleanly and leaves connection usable
+    let r2 = runWithTimeout(AttnArg{
+        dsn: dsn.clone(),
+        sql: "WAITFOR DELAY '00:00:10';",
+        timeoutMs: 200
+    })
+    assertTrue("attn waitfor cancelled & usable: " + r2.out, !r2.ok && strings.contains(&r2.out, "|usable"))
+    assertTrue("attn waitfor elapsed < 1500ms, got " + r2.elapsedMs.toStr(), r2.elapsedMs < 1500)
+
+    cA.exec("ROLLBACK TRAN;").unwrap()
+    cA.close()
+    println("tds attention ok")
+}
+
+fn testNolockDirty(dsn: &str) {
+    var cA = sqlserver.connect(dsn).unwrap()
+    var cB = sqlserver.connect(dsn).unwrap()
+    cA.exec("CREATE TABLE dbo.nl_lease (code nvarchar(64) PRIMARY KEY, owner nvarchar(32) NOT NULL);").unwrap()
+    cA.exec("CREATE INDEX ix_nl_owner ON dbo.nl_lease (owner);").unwrap()
+    cA.exec("INSERT INTO dbo.nl_lease VALUES (N'L1', N'init');").unwrap()
+
+    // Conn A inserts uncommitted row 'K' and updates 'L1'
+    cA.exec("BEGIN TRAN; INSERT INTO dbo.nl_lease VALUES (N'K', N'nodeA'); UPDATE dbo.nl_lease SET owner = N'nodeA2' WHERE code = N'L1';").unwrap()
+
+    // Normal READ COMMITTED (and READPAST) on Conn B does NOT see uncommitted insert 'K' and sees committed 'L1'
+    assertEq("rc no K", &q1(mut &cB, "SELECT COUNT(*) FROM dbo.nl_lease WHERE code = N'K'"), "0")
+    assertEq("readpast no K", &q1(mut &cB, "SELECT code FROM dbo.nl_lease WITH (UPDLOCK, READPAST, ROWLOCK) WHERE code = N'K'"), "")
+    assertEq("readpast skips locked L1", &q1(mut &cB, "SELECT code FROM dbo.nl_lease WITH (UPDLOCK, READPAST, ROWLOCK) WHERE code = N'L1'"), "")
+
+    // WITH (NOLOCK) existence probe on Conn B SEES uncommitted insert 'K' (both by PK and by secondary index) and uncommitted update on 'L1'!
+    assertEq("nolock pk lookup K", &q1(mut &cB, "SELECT owner FROM dbo.nl_lease WITH (NOLOCK) WHERE code = N'K'"), "nodeA")
+    assertEq("nolock idx lookup K", &q1(mut &cB, "SELECT code FROM dbo.nl_lease WITH (NOLOCK) WHERE owner = N'nodeA'"), "K")
+    assertEq("nolock exists K", &q1(mut &cB, "SELECT CASE WHEN EXISTS (SELECT 1 FROM dbo.nl_lease WITH (NOLOCK) WHERE code = N'K') THEN 1 ELSE 0 END"), "1")
+    assertEq("nolock scan sees both", &q1(mut &cB, "SELECT code, owner FROM dbo.nl_lease WITH (NOLOCK) ORDER BY code"), "K|nodeA\nL1|nodeA2")
+    assertEq("nolock count", &q1(mut &cB, "SELECT COUNT(*) FROM dbo.nl_lease WITH (NOLOCK)"), "2")
+    assertEq("readuncommitted hint", &q1(mut &cB, "SELECT owner FROM dbo.nl_lease WITH (READUNCOMMITTED) WHERE code = N'K'"), "nodeA")
+
+    // SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED also sees uncommitted writes
+    cB.exec("SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;").unwrap()
+    assertEq("iso read uncommitted K", &q1(mut &cB, "SELECT owner FROM dbo.nl_lease WHERE code = N'K'"), "nodeA")
+    cB.exec("SET TRANSACTION ISOLATION LEVEL READ COMMITTED;").unwrap()
+
+    // Uncommitted DELETE is also visible to NOLOCK
+    cA.exec("DELETE FROM dbo.nl_lease WHERE code = N'L1';").unwrap()
+    assertEq("nolock sees uncommitted delete", &q1(mut &cB, "SELECT code FROM dbo.nl_lease WITH (NOLOCK) ORDER BY code"), "K")
+
+    // After Conn A rolls back, dirty reads see only committed 'L1|init'
+    cA.exec("ROLLBACK TRAN;").unwrap()
+    assertEq("nolock after rollback", &q1(mut &cB, "SELECT code, owner FROM dbo.nl_lease WITH (NOLOCK) ORDER BY code"), "L1|init")
+
+    cA.close()
+    cB.close()
+    println("nolock dirty ok")
+}
+
 fn body(st: lexdb_store.Store): int {
     lexdb_exec.bootstrap(&st).unwrap()
     task.scope(fn(sc: mut &task.Scope) {
@@ -560,6 +724,9 @@ fn body(st: lexdb_store.Store): int {
         testDateCoercions(&dsn)
         testTvpProc(&dsn)
         testFk547Schemas(&dsn)
+        testLockTimeout(&dsn)
+        testTdsAttention(&dsn)
+        testNolockDirty(&dsn)
 
         { let stop = f }
     })

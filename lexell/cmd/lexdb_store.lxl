@@ -464,6 +464,10 @@ pub type Txn = record {
     fsnap: []RepPin             // on a replica: its follower snapshot, from its first read to its end (or its drop)
     lockId: int                 // its row locks' owner (9.86); 0 none yet
     held: []str                 // the rows it has locked ("tree:key")
+    pub lockSess: int           // session id for lock-wait cancel wakeups (0 none)
+    pub lockTimeoutMs: int      // SET LOCK_TIMEOUT / lock_timeout: -1 wait forever, 0 fail immediately, >0 max wait ms
+    pub stmtDeadlineNs: int     // SET statement_timeout: monotonic ns deadline for lock waits; 0 none
+    pub dirty: bool             // WITH (NOLOCK) / READ UNCOMMITTED: overlay uncommitted writes from other active txns
     // Its reads not noted for the commit's check, for now: a SELECT that
     // locks the rows it gives (9.86), as PostgreSQL's READ COMMITTED: the
     // locks keep those rows as they were read
@@ -500,7 +504,7 @@ pub type Txn = record {
 
 pub fn begin(): Txn {
     return Txn{reads: [], writes: [], cuts: [], idxTrees: [], idx: [], runs: [], sortedN: [], created: [], snap: -1, snapSeq: 0, snapTrees: newFastMap(), snapLate: 0, track: false, live: false, lazySnap: false, rc: false, sql: lexdb_session.newSqlTxn(), now: time.now().unixMicros(),
-               raTree: -1, ra: AHEAD_MIN, coldLoads: 0, fsnap: [], lockId: 0, held: [], quiet: false, hold: 0, marking: false, openEnd: false,
+               raTree: -1, ra: AHEAD_MIN, coldLoads: 0, fsnap: [], lockId: 0, held: [], lockSess: 0, lockTimeoutMs: -1, stmtDeadlineNs: 0, dirty: false, quiet: false, hold: 0, marking: false, openEnd: false,
                tmp: "", tmpDdl: false, onCommit: [], sortedTrees: [], visCap: -1, cat: 1}
 }
 
@@ -3560,6 +3564,15 @@ fn (st: &Store) getIn(t: mut &Txn, tree: int, key: &str, mode: int): Result[Opti
     }
     // a key in one of its range deletes, not written since: gone
     if t.cutKey(tree, key) { return Ok(None) }
+    if t.dirty {
+        match st.locks.dirtyGet(t.lockId, tree, key) {
+            Some(dw) {
+                if dw.del { return Ok(None) }
+                return Ok(Some(dw.val))
+            }
+            None {}
+        }
+    }
     return st.getBaseIn(t, tree, key, mode)
 }
 
@@ -3940,7 +3953,7 @@ const COUNT_OWN_MAX = 10000
 // writes in the range): the caller counts rows.
 pub fn (st: &Store) countView(t: mut &Txn, tree: int, lo: &str, hi: &str): Result[int, lexdb_base.DbErr] {
     if len(hi) > 0 && lo >= hi { return Ok(0) }
-    let own = t.ownRange(tree, lo, hi)
+    let own = st.ownAndDirtyRange(t, tree, lo, hi)
     if len(own) == 0 && !t.cutsMeet(tree, lo, hi) { return st.countRange(t, tree, lo, hi) }
     if len(own) > COUNT_OWN_MAX { return Ok(-1) }
     var n = try st.countRange(t, tree, lo, hi)
@@ -4203,6 +4216,21 @@ pub fn (st: &Store) getManyIn(t: mut &Txn, tree: int, keys: &[]&str, part: bool,
     }
     let snap = view == View.Snap
     let noting = t.noting()
+    var dirtyHit: []int = []        // 0 none, 1 put, 2 del (populated outside st.sh.with when t.dirty)
+    var dirtyVal: []str = []
+    if t.dirty && st.locks.hasDirty() {
+        dirtyHit = array(n, 0)
+        dirtyVal = array(n, "")
+        for k in 0..n {
+            match st.locks.dirtyGet(t.lockId, tree, keys[k]) {
+                Some(dw) {
+                    if dw.del { dirtyHit[k] = 2 }
+                    else { dirtyHit[k] = 1; dirtyVal[k] = dw.val }
+                }
+                None {}
+            }
+        }
+    }
     var i = 0
     var go = true
     while i < n && go {
@@ -4235,6 +4263,11 @@ pub fn (st: &Store) getManyIn(t: mut &Txn, tree: int, keys: &[]&str, part: bool,
                     None {}
                 }
                 if t.cutKey(tree, keys[i]) {
+                    i += 1
+                    continue
+                }
+                if len(dirtyHit) > 0 && dirtyHit[i] != 0 {
+                    if dirtyHit[i] == 1 { vals[i] = Some(dirtyVal[i].clone()) }
                     i += 1
                     continue
                 }
@@ -4694,6 +4727,69 @@ pub fn (st: &Store) scanPart(t: mut &Txn, tree: int, from: &str, to: &str, f: &f
     return st.scanIn(t, tree, from, to, f, M_PART)
 }
 
+// t's own writes in [from, to) merged with other active T-SQL transactions' uncommitted
+// writes when t.dirty is true (WITH (NOLOCK) / READ UNCOMMITTED); own writes win on key ties.
+fn (st: &Store) ownAndDirtyRange(t: mut &Txn, tree: int, from: &str, to: &str): []TxWrite {
+    var own = t.ownRange(tree, from, to)
+    if !t.dirty { return own }
+    let dws = st.locks.dirtyRange(t.lockId, tree, from, to)
+    if len(dws) == 0 { return own }
+    var out: []TxWrite = withCapacity(len(own) + len(dws))
+    var oi = 0
+    var di = 0
+    while oi < len(own) && di < len(dws) {
+        let c = own[oi].key.cmp(&dws[di].key)
+        if c < 0 {
+            append(mut &out, TxWrite{op: own[oi].op, tree: own[oi].tree, key: own[oi].key.clone(), val: own[oi].val.clone(), head: own[oi].head})
+            oi += 1
+        } else if c == 0 {
+            append(mut &out, TxWrite{op: own[oi].op, tree: own[oi].tree, key: own[oi].key.clone(), val: own[oi].val.clone(), head: own[oi].head})
+            oi += 1
+            di += 1
+        } else {
+            append(mut &out, TxWrite{op: if dws[di].del { OP_DEL } else { OP_PUT }, tree: tree, key: dws[di].key.clone(), val: dws[di].val.clone(), head: 0})
+            di += 1
+        }
+    }
+    while oi < len(own) {
+        append(mut &out, TxWrite{op: own[oi].op, tree: own[oi].tree, key: own[oi].key.clone(), val: own[oi].val.clone(), head: own[oi].head})
+        oi += 1
+    }
+    while di < len(dws) {
+        append(mut &out, TxWrite{op: if dws[di].del { OP_DEL } else { OP_PUT }, tree: tree, key: dws[di].key.clone(), val: dws[di].val.clone(), head: 0})
+        di += 1
+    }
+    return out
+}
+
+// Publishes t's uncommitted row/index writes so WITH (NOLOCK) / READ UNCOMMITTED readers can see them.
+pub fn (st: &Store) syncDirty(t: mut &Txn) {
+    if len(t.writes) == 0 {
+        if t.lockId != 0 { st.locks.clearDirty(t.lockId) }
+        return
+    }
+    if t.lockId == 0 { t.lockId = st.locks.newId() }
+    // Keep only the latest PUT/DEL per (tree, key) for non-catalog trees
+    var seen: SecureMap[str, int] = newSecureMap()
+    var ws: []lexdb_locks.DirtyWrite = []
+    for i in 0..len(t.writes) {
+        let w = &t.writes[i]
+        if w.tree <= 1 || (w.op != OP_PUT && w.op != OP_DEL) { continue }
+        let tk = w.tree.toStr() + ":" + w.key
+        match seen.get(&tk) {
+            Some(at) {
+                ws[at].val = if w.op == OP_DEL { "" } else { w.val.clone() }
+                ws[at].del = w.op == OP_DEL
+            }
+            None {
+                seen.put(tk, len(ws))
+                append(mut &ws, lexdb_locks.DirtyWrite{tree: w.tree, key: w.key.clone(), val: if w.op == OP_DEL { "" } else { w.val.clone() }, del: w.op == OP_DEL})
+            }
+        }
+    }
+    st.locks.publishDirty(t.lockId, ws)
+}
+
 // scan; raw: the stored forms, no reads noted (a companion tree's chunks).
 fn (st: &Store) scanIn(t: mut &Txn, tree: int, from: &str, to: &str, f: &fn(&Entry): bool, mode: int): Result[Unit, lexdb_base.DbErr] {
     let view = st.viewOf(t)
@@ -4707,7 +4803,7 @@ fn (st: &Store) scanIn(t: mut &Txn, tree: int, from: &str, to: &str, f: &fn(&Ent
         else {}
     }
     let raw = mode == M_RAW
-    let own: []TxWrite = if raw { [] } else { t.ownRange(tree, &from, &to) }
+    let own: []TxWrite = if raw { [] } else { st.ownAndDirtyRange(t, tree, &from, &to) }
     let cut = !raw && t.hasCuts(tree)           // stored keys in a range delete of its own are skipped
     let snap = view == View.Snap
     var oi = 0
@@ -5032,7 +5128,7 @@ fn (st: &Store) scanLeavesIn(t: mut &Txn, tree: int, from: &str, to: str, dirMod
         }
         return st.scanLeavesMerged(t, tree, from, to, f)
     }
-    if len(t.ownRange(tree, &from, &to)) > 0 || t.cutsMeet(tree, &from, &to) { return st.scanLeavesMerged(t, tree, from, to, f) }
+    if (t.dirty && st.locks.hasDirty()) || len(t.ownRange(tree, &from, &to)) > 0 || t.cutsMeet(tree, &from, &to) { return st.scanLeavesMerged(t, tree, from, to, f) }
     let snap = view == View.Snap
     var cursor: str = from.clone()
     var more = true
@@ -5338,7 +5434,7 @@ fn (st: &Store) scanLeavesSkipIn(t: mut &Txn, tree: int, from: &str, to: str,
                                  f: &fn(&lexdb_rows.LeafView, int, int): bool): Result[Unit, lexdb_base.DbErr] {
     let view = st.viewOf(t)
     if view == View.Repl { return st.scanLeavesIn(t, tree, from, to, if rawOk { 2 } else { 1 }, f) }
-    if len(t.ownRange(tree, &from, &to)) > 0 || t.cutsMeet(tree, &from, &to) { return st.scanLeavesIn(t, tree, from, to, if rawOk { 2 } else { 1 }, f) }
+    if (t.dirty && st.locks.hasDirty()) || len(t.ownRange(tree, &from, &to)) > 0 || t.cutsMeet(tree, &from, &to) { return st.scanLeavesIn(t, tree, from, to, if rawOk { 2 } else { 1 }, f) }
     let snap = view == View.Snap
     var cursor: str = from.clone()
     var more = true
@@ -5754,7 +5850,7 @@ pub fn (st: &Store) scanRanges(t: mut &Txn, tree: int, los: &[]str, his: &[]str,
                                f: &fn(int, &lexdb_rows.LeafView, int, int): int): Result[Unit, lexdb_base.DbErr] {
     let nr = len(los)
     let view = st.viewOf(t)
-    let each = view == View.Repl || t.noting()
+    let each = view == View.Repl || t.noting() || (t.dirty && st.locks.hasDirty())
     let snap = view == View.Snap
     // per range: one the transaction's own writes or cuts meet (scanLeaves')
     var slow: []bool = array(nr, each)
@@ -5846,7 +5942,7 @@ pub fn (st: &Store) scanRangesBatched(t: mut &Txn, tree: int, los: &[]str, his: 
                                       fBatch: &fn(&lexdb_rows.LeafView, &[]int, &[]int, &[]int): int): Result[Unit, lexdb_base.DbErr] {
     let nr = len(los)
     let view = st.viewOf(t)
-    let each = view == View.Repl || t.noting()
+    let each = view == View.Repl || t.noting() || (t.dirty && st.locks.hasDirty())
     let snap = view == View.Snap
     var slow: []bool = array(nr, each)
     if !each { for z in 0..nr { slow[z] = len(t.ownRange(tree, &los[z], &his[z])) > 0 || t.cutsMeet(tree, &los[z], &his[z]) } }
@@ -6023,7 +6119,7 @@ fn (st: &Store) scanBackIn(t: mut &Txn, tree: int, from: &str, to: &str, f: &fn(
         }
         else {}
     }
-    let own = t.ownRange(tree, &from, &to)
+    let own = st.ownAndDirtyRange(t, tree, &from, &to)
     let cut = t.hasCuts(tree)
     let snap = view == View.Snap
     var oi = len(own) - 1
@@ -6734,6 +6830,7 @@ pub fn (st: &Store) commitAhead(t0: Txn): Result[Unit, lexdb_base.DbErr] {
     let hadLocks = lid != 0 && len(held) > 0
     let r = st.commitLive(mut &t, false)
     st.endSnap(id)
+    st.locks.clearDirty(lid)
     st.locks.release(lid, &held)
     if hadLocks { st.noteLockRelease() }
     return r
@@ -7543,6 +7640,7 @@ fn (st: &Store) endSnap(id: int) {
 // Ends a transaction without committing it.
 pub fn (st: &Store) abort(t: &Txn) {
     let had = t.lockId != 0 && len(t.held) > 0
+    st.locks.clearDirty(t.lockId)
     st.locks.release(t.lockId, &t.held)
     if had { st.noteLockRelease() }
     st.endSnapshot(&t)
@@ -7563,9 +7661,36 @@ pub fn (st: &Store) abort(t: &Txn) {
 pub fn (st: &Store) lockRow(t: mut &Txn, tree: int, key: &str, mode: int, wait: int, keep: bool): Result[int, lexdb_base.DbErr] {
     if t.lockId == 0 { t.lockId = st.locks.newId() }
     let lk = tree.toStr() + ":" + key
+    var effWait = wait
+    var dl = 0
+    var stmtDl = false
+    if wait == 0 {
+        if t.lockTimeoutMs == 0 {
+            effWait = 1
+        } else if t.lockTimeoutMs > 0 {
+            dl = time.monotonicNs() + t.lockTimeoutMs * 1000000
+        }
+        if t.stmtDeadlineNs > 0 && (dl == 0 || t.stmtDeadlineNs < dl) {
+            dl = t.stmtDeadlineNs
+            stmtDl = true
+        }
+    }
     var added = false
-    let r = try st.locks.lockAs(t.lockId, &lk, mode, wait, keep, mut &added)
+    let r = match st.locks.lockAsUntilSess(t.lockId, t.lockSess, &lk, mode, effWait, keep, dl, mut &added) {
+        Ok(g) { g }
+        Err(e) {
+            if wait == 0 && t.lockTimeoutMs == 0 && e.state == "55P03" {
+                return Err(lexdb_base.err("55P03", "Lock request time out period exceeded."))
+            } else {
+                return Err(e)
+            }
+        }
+    }
     if added { append(mut &t.held, lk) }
+    if r == lexdb_locks.LOCK_TIMED_OUT {
+        if stmtDl { return Err(lexdb_base.err("57014", "canceling statement due to statement timeout")) }
+        return Err(lexdb_base.err("55P03", "Lock request time out period exceeded."))
+    }
     return Ok(r)
 }
 
@@ -7574,7 +7699,7 @@ pub fn (st: &Store) lockRowUntil(t: mut &Txn, tree: int, key: &str, mode: int, w
     if t.lockId == 0 { t.lockId = st.locks.newId() }
     let lk = tree.toStr() + ":" + key
     var added = false
-    let r = try st.locks.lockAsUntil(t.lockId, &lk, mode, wait, keep, deadlineNs, mut &added)
+    let r = try st.locks.lockAsUntilSess(t.lockId, t.lockSess, &lk, mode, wait, keep, deadlineNs, mut &added)
     if added { append(mut &t.held, lk) }
     return Ok(r)
 }

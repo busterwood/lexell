@@ -14,7 +14,7 @@ pub type Locks = value record { sh: task.Shared[LockState] }
 // Another handle to the same lock table (a handle: clone, a copy, does not apply).
 pub fn (l: &Locks) share(): Locks { return Locks{sh: l.sh.share()} }
 
-type LockWait = record { key: str; id: int; p: task.Promise[Unit] }
+type LockWait = record { key: str; id: int; sess: int; p: task.Promise[Unit] }
 
 // Typed holder entry: single-owner fast path (zero slice allocs) + rare shared multi-owner overflow.
 type LockEntry = record {
@@ -24,15 +24,25 @@ type LockEntry = record {
     extraModes: []int
 }
 
+// Uncommitted write published by an active T-SQL transaction block so WITH (NOLOCK) /
+// READ UNCOMMITTED readers can observe uncommitted inserts, updates, and deletes.
+pub type DirtyWrite = record {
+    pub tree: int
+    pub key: str
+    pub val: str
+    pub del: bool
+}
+
 type LockState = record {
     held: SecureMap[str, LockEntry]
     waitByKey: SecureMap[str, []LockWait]
     waitFor: FastMap[int, str] // owner -> the key it waits for
     next: int
+    dirty: FastMap[int, []DirtyWrite] // owner -> published uncommitted writes
 }
 
 pub fn newLocks(): Locks {
-    return Locks{sh: task.shared(LockState{held: newSecureMap(), waitByKey: newSecureMap(), waitFor: newFastMap(), next: 0})}
+    return Locks{sh: task.shared(LockState{held: newSecureMap(), waitByKey: newSecureMap(), waitFor: newFastMap(), next: 0, dirty: newFastMap()})}
 }
 
 // A new owner id (a transaction's first lock).
@@ -57,16 +67,22 @@ pub const LOCK_TIMED_OUT = 3        // deadline passed while waiting for the loc
 // outside a block: its own commit ends it at once). added: me did not hold
 // it before.
 pub fn (l: &Locks) lockAs(me: int, lk: &str, mode: int, wait: int, keep: bool, added: mut &bool): Result[int, lexdb_base.DbErr] {
-    return l.lockAsUntil(me, lk, mode, wait, keep, 0, added)
+    return l.lockAsUntilSess(me, 0, lk, mode, wait, keep, 0, added)
 }
 
-// lockAs with an optional monotonic nanosecond deadline (0: no deadline).
-// When deadlineNs > 0 and wait == 0, returns LOCK_TIMED_OUT if the deadline
-// passes while waiting for another transaction's lock, cleaning up its waiter
-// entry before returning.
 pub fn (l: &Locks) lockAsUntil(me: int, lk: &str, mode: int, wait: int, keep: bool, deadlineNs: int, added: mut &bool): Result[int, lexdb_base.DbErr] {
+    return l.lockAsUntilSess(me, 0, lk, mode, wait, keep, deadlineNs, added)
+}
+
+// lockAs with session id (for cancel wakeups) and optional monotonic nanosecond deadline (0: no deadline).
+// When deadlineNs > 0 and wait == 0, returns LOCK_TIMED_OUT if the deadline passes while waiting.
+pub fn (l: &Locks) lockAsUntilSess(me: int, sess: int, lk: &str, mode: int, wait: int, keep: bool, deadlineNs: int, added: mut &bool): Result[int, lexdb_base.DbErr] {
+    let sb = lexdb_base.sidBits(sess)
     var waited = false
     while true {
+        if sb != 0 && lexdb_base.isCancelled(sb) {
+            return Err(lexdb_base.err("57014", "canceling statement due to user request"))
+        }
         var out = -1
         var bad: []lexdb_base.DbErr = []
         var fut: []task.Future[Unit] = []
@@ -130,6 +146,10 @@ pub fn (l: &Locks) lockAsUntil(me: int, lk: &str, mode: int, wait: int, keep: bo
                 append(mut &bad, lexdb_base.err("40P01", "deadlock detected"))
                 return
             }
+            if sb != 0 && lexdb_base.isCancelled(sb) {
+                append(mut &bad, lexdb_base.err("57014", "canceling statement due to user request"))
+                return
+            }
             if deadlineNs > 0 {
                 leftMs = (deadlineNs - time.monotonicNs() + 999999) / 1000000
                 if leftMs <= 0 {
@@ -138,7 +158,7 @@ pub fn (l: &Locks) lockAsUntil(me: int, lk: &str, mode: int, wait: int, keep: bo
                 }
             }
             let task.Handoff{promise: p, future: f} = task.promise[Unit]()
-            let lw = LockWait{key: lk.toStr(), id: me, p: p}
+            let lw = LockWait{key: lk.toStr(), id: me, sess: sb, p: p}
             if s.waitByKey.has(lk) {
                 append(mut &s.waitByKey.atMut(lk), lw)
             } else {
@@ -173,6 +193,9 @@ pub fn (l: &Locks) lockAsUntil(me: int, lk: &str, mode: int, wait: int, keep: bo
                             if empty { let rm = s.waitByKey.remove(lk) }
                         }
                     })
+                    if sb != 0 && lexdb_base.isCancelled(sb) {
+                        return Err(lexdb_base.err("57014", "canceling statement due to user request"))
+                    }
                     if c.eq(&task.Cancelled.Timeout) { return Ok(LOCK_TIMED_OUT) }
                     return Err(lexdb_base.err("57014", "canceling statement: its session has ended"))
                 }
@@ -180,12 +203,126 @@ pub fn (l: &Locks) lockAsUntil(me: int, lk: &str, mode: int, wait: int, keep: bo
         } else {
             match pop(mut &fut).wait() {
                 Ok(_) {}
-                Err(_) { return Err(lexdb_base.err(lexdb_base.S_INTERNAL, "lock: the waker has gone")) }
+                Err(_) {
+                    if sb != 0 && lexdb_base.isCancelled(sb) {
+                        return Err(lexdb_base.err("57014", "canceling statement due to user request"))
+                    }
+                    return Err(lexdb_base.err(lexdb_base.S_INTERNAL, "lock: the waker has gone"))
+                }
             }
+        }
+        if sb != 0 && lexdb_base.isCancelled(sb) {
+            return Err(lexdb_base.err("57014", "canceling statement due to user request"))
         }
         waited = true
     }
     return Ok(LOCKED)
+}
+
+// Wakes any lock waiter belonging to session sid so it sees cancellation immediately.
+pub fn (l: &Locks) wakeSession(sid: int) {
+    let sb = lexdb_base.sidBits(sid)
+    if sb == 0 { return }
+    var wake: []task.Promise[Unit] = []
+    l.sh.with(fn(s: mut &LockState) {
+        if s.waitByKey.size() == 0 { return }
+        var emptyKeys: []str = []
+        var wids: []int = []
+        for ki in 0..s.waitByKey.size() {
+            let k = s.waitByKey.keyAt(ki).clone()
+            var empty = false
+            {
+                let ws = s.waitByKey.atMut(&k)
+                var i = 0
+                while i < len(ws) {
+                    if ws[i].sess == sb {
+                        let LockWait{key: _, id: wid, sess: _, p: p} = collections.swapRemove(ws, i)
+                        append(mut &wids, wid)
+                        append(mut &wake, p)
+                    } else {
+                        i += 1
+                    }
+                }
+                empty = len(ws) == 0
+            }
+            if empty { append(mut &emptyKeys, k) }
+        }
+        for wid in wids { let gone = s.waitFor.remove(&wid) }
+        for k in emptyKeys { let rm = s.waitByKey.remove(&k) }
+    })
+    while len(wake) > 0 { pop(mut &wake).complete(Unit{}) }
+}
+
+pub fn (l: &Locks) publishDirty(owner: int, ws: []DirtyWrite) {
+    if owner == 0 { return }
+    var box: [][]DirtyWrite = [ws]
+    l.sh.with(fn(s: mut &LockState) {
+        let cur = pop(mut &box)
+        if len(cur) == 0 {
+            let _ = s.dirty.remove(&owner)
+        } else {
+            s.dirty.put(owner, cur)
+        }
+    })
+}
+
+pub fn (l: &Locks) clearDirty(owner: int) {
+    if owner == 0 { return }
+    l.sh.with(fn(s: mut &LockState) {
+        if s.dirty.size() > 0 { let _ = s.dirty.remove(&owner) }
+    })
+}
+
+pub fn (l: &Locks) hasDirty(): bool {
+    var any = false
+    l.sh.with(fn(s: mut &LockState) { any = s.dirty.size() > 0 })
+    return any
+}
+
+pub fn (l: &Locks) dirtyGet(skipOwner: int, tree: int, key: &str): Option[DirtyWrite] {
+    var found: Option[DirtyWrite] = None
+    l.sh.with(fn(s: mut &LockState) {
+        if s.dirty.size() == 0 { return }
+        for oi in 0..s.dirty.size() {
+            let owner = s.dirty.keyAt(oi)
+            if owner == skipOwner { continue }
+            let ws = s.dirty.valAt(oi)
+            for i in 0..len(ws) {
+                if ws[i].tree == tree && ws[i].key == key {
+                    found = Some(DirtyWrite{tree: ws[i].tree, key: ws[i].key.clone(), val: ws[i].val.clone(), del: ws[i].del})
+                }
+            }
+        }
+    })
+    return found
+}
+
+pub fn (l: &Locks) dirtyRange(skipOwner: int, tree: int, from: &str, to: &str): []DirtyWrite {
+    var out: []DirtyWrite = []
+    l.sh.with(fn(s: mut &LockState) {
+        if s.dirty.size() == 0 { return }
+        let hasTo = len(to) > 0
+        for oi in 0..s.dirty.size() {
+            let owner = s.dirty.keyAt(oi)
+            if owner == skipOwner { continue }
+            let ws = s.dirty.valAt(oi)
+            for i in 0..len(ws) {
+                if ws[i].tree != tree { continue }
+                if ws[i].key < from { continue }
+                if hasTo && ws[i].key >= to { continue }
+                append(mut &out, DirtyWrite{tree: ws[i].tree, key: ws[i].key.clone(), val: ws[i].val.clone(), del: ws[i].del})
+            }
+        }
+    })
+    if len(out) <= 1 { return out }
+    collections.sortBy(mut &out, fn(a: &DirtyWrite, b: &DirtyWrite): int { return a.key.cmp(&b.key) })
+    // deduplicate equal keys keeping the last one
+    var dedup: []DirtyWrite = []
+    for i in 0..len(out) {
+        if i + 1 < len(out) && out[i].key == out[i + 1].key { continue }
+        append(mut &dedup, DirtyWrite{tree: out[i].tree, key: out[i].key.clone(), val: out[i].val.clone(), del: out[i].del})
+    }
+    return dedup
 }
 
 // Releases the row locks of owner id (held, its keys), waking those waiting
@@ -229,7 +366,7 @@ pub fn (l: &Locks) release(id: int, held: &[]str) {
             if s.waitByKey.size() > 0 && s.waitByKey.has(&lk) {
                 var ws = s.waitByKey.remove(&lk).unwrap()
                 while len(ws) > 0 {
-                    let LockWait{key: _, id: _, p: p} = pop(mut &ws)
+                    let LockWait{key: _, id: _, sess: _, p: p} = pop(mut &ws)
                     append(mut &wake, p)
                 }
             }

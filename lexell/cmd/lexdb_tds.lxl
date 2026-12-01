@@ -797,7 +797,7 @@ fn (o: mut &Out) rowSet(cols: &[]lexdb_bind.OutCol, rows: &[][]Val): Result[Unit
 type Prep = record { decls: str; sql: str; live: bool }
 
 type Conn = record {
-    t: tds.Transport
+    t: []tds.Transport          // length 1 (moved into watchAttn while a request runs, then returned)
     sess: lexdb_exec.Session
     st: lexdb_store.Store
     o: Out
@@ -811,7 +811,7 @@ type Conn = record {
 
 fn (c: mut &Conn) send(): Result[Unit, tds.Error] {
     let msg = c.o.take()
-    return c.t.send(tds.PT_REPLY, &msg)
+    return c.t[0].send(tds.PT_REPLY, &msg)
 }
 
 fn descriptor(n: int): str {
@@ -1524,7 +1524,7 @@ fn bulkErr(n: int, msg: &str): DbErr { return tsErr(n, msg) }
 // Err when the message has ended, or another comes.
 fn (c: mut &Conn) bulkMore(rd: mut &BulkRd): Result[Unit, DbErr] {
     if rd.eom { return Err(protoErr("the bulk load's rows end inside a row or before DONE")) }
-    match c.t.receivePacket() {
+    match c.t[0].receivePacket() {
         Ok(p) {
             if p.ptype != tds.PT_BULK { return Err(protoErr(&("a packet of type " + p.ptype.toStr() + " inside a bulk load's rows"))) }
             rd.buf = if rd.at >= len(rd.buf) { p.data.clone() } else { rd.buf[rd.at..len(rd.buf)] + p.data }
@@ -1540,7 +1540,7 @@ fn (c: mut &Conn) bulkMore(rd: mut &BulkRd): Result[Unit, DbErr] {
 // The rest of the message read and dropped.
 fn (c: mut &Conn) bulkDrain(rd: mut &BulkRd): Result[Unit, tds.Error] {
     while !rd.eom {
-        let p = try c.t.receivePacket()
+        let p = try c.t[0].receivePacket()
         rd.eom = p.eom
         if p.eom && (p.status & tds.STATUS_IGNORE) != 0 { rd.ignore = true }
     }
@@ -1827,6 +1827,7 @@ fn (c: mut &Conn) reset() {
     c.sess = lexdb_exec.newSession(c.st.share())
     c.sess.setCollation(&lexdb_sql.TSQL_COLLATION)
     c.sess.setDoor(&"tds")
+    c.sess.enableDirtyPublish()
     c.sess.setRecursionLimit(lexdb_tsql.MAXRECURSION)
     c.sess.setUser(&c.user)
     c.ts = lexdb_tsql.newState(c.ts.spid)
@@ -1837,11 +1838,67 @@ fn (c: mut &Conn) reset() {
 // The rest of a request whose first packet is p: its packets' payloads
 // joined. E_LIMIT past MAX_REQUEST bytes, E_PROTOCOL for a packet of
 // another type.
-fn (c: mut &Conn) message(p: tds.Packet): Result[tds.Received, tds.Error] {
+type WatchState = record {
+    t: []tds.Transport
+    attn: bool
+    eof: bool
+    extra: []tds.Packet
+}
+
+type WatchArg = record {
+    st: lexdb_store.Store
+    sid: int
+    sh: task.Shared[WatchState]
+}
+
+// Watches the client socket while a request runs so TDS PT_ATTENTION (e.g. JDBC
+// Statement.setQueryTimeout) or client disconnect interrupts lock waits and queries immediately.
+fn watchAttn(a: WatchArg): int {
+    let WatchArg{st: st, sid: sid, sh: sh} = move(a)
+    var t0: []tds.Transport = []
+    sh.with(fn(w: mut &WatchState) { t0 = replace(mut &w.t, []) })
+    if len(t0) == 0 { return 0 }
+    var tr = pop(mut &t0)
+    var gotAttn = false
+    var gotEof = false
+    var extra: []tds.Packet = []
+    while !task.cancelled() {
+        match tr.receivePacket() {
+            Ok(p) {
+                if p.ptype == tds.PT_ATTENTION {
+                    gotAttn = true
+                    lexdb_base.askCancel(sid)
+                    st.locks.wakeSession(sid)
+                    break
+                }
+                append(mut &extra, p)
+                break
+            }
+            Err(_) {
+                if !task.cancelled() {
+                    gotEof = true
+                    lexdb_base.askCancel(sid)
+                    st.locks.wakeSession(sid)
+                }
+                break
+            }
+        }
+    }
+    var ret: []tds.Transport = [tr]
+    sh.with(fn(w: mut &WatchState) {
+        if len(ret) > 0 { append(mut &w.t, pop(mut &ret)) }
+        if gotAttn { w.attn = true }
+        if gotEof { w.eof = true }
+        while len(extra) > 0 { append(mut &w.extra, pop(mut &extra)) }
+    })
+    return 0
+}
+
+fn (c: mut &Conn) message(p: tds.Packet, pending: mut &[]tds.Packet): Result[tds.Received, tds.Error] {
     if p.eom { return Ok(tds.Received{ptype: p.ptype, data: p.data.clone(), status: p.status}) }
     var b = strToBytes(p.data)
     while true {
-        let q = try c.t.receivePacket()
+        let q = if len(pending) > 0 { pop(pending) } else { try c.t[0].receivePacket() }
         if q.ptype != p.ptype {
             return Err(sqldialect.dbError(sqldialect.E_PROTOCOL, &("tds: a packet of type " + q.ptype.toStr() + " inside a message of type " + p.ptype.toStr())))
         }
@@ -1852,11 +1909,43 @@ fn (c: mut &Conn) message(p: tds.Packet): Result[tds.Received, tds.Error] {
     return Ok(tds.Received{ptype: p.ptype, data: strFromBytes(&b), status: p.status})
 }
 
+// Runs a request while concurrently watching the socket for PT_ATTENTION or disconnect.
+// Returns true if the client disconnected while the request ran.
+fn (c: mut &Conn) runWatched(pending: mut &[]tds.Packet, body: &fn(mut &Conn)): bool {
+    let sid = c.sess.number()
+    let c0 = lexdb_base.takeCancel(sid)
+    let tr = pop(mut &c.t)
+    let sh = task.shared(WatchState{t: [tr], attn: false, eof: false, extra: []})
+    task.scope(fn(sc: mut &task.Scope) {
+        let wf = sc.start(watchAttn, WatchArg{st: c.st.share(), sid: sid, sh: sh.share()})
+        body(c)
+        { let stop = wf }
+    })
+    var attn = false
+    var eof = false
+    sh.with(fn(w: mut &WatchState) {
+        if len(w.t) > 0 { append(mut &c.t, pop(mut &w.t)) }
+        attn = w.attn
+        eof = w.eof
+        while len(w.extra) > 0 { append(pending, pop(mut &w.extra)) }
+    })
+    let c1 = lexdb_base.takeCancel(sid)
+    if attn && !eof {
+        if c.o.lastDone >= 0 {
+            let prev = binary.readU16LE(&c.o.b, c.o.lastDone)
+            binary.setU16LE(mut &c.o.b, c.o.lastDone, prev | tds.DONE_MORE)
+        }
+        c.o.done(tds.DONE_ATTN, 0, 0)
+    }
+    return eof
+}
+
 // Requests until the client goes: Ok(()) at its end, Err on the wire. A
 // request is read whole, but a bulk load's rows, read as they come.
 fn (c: mut &Conn) requests(): Result[Unit, tds.Error] {
+    var pending: []tds.Packet = []
     while true {
-        let first = try c.t.receivePacket()
+        let first = if len(pending) > 0 { pop(mut &pending) } else { try c.t[0].receivePacket() }
         if (first.status & tds.STATUS_RESET) != 0 { c.reset() }
         if first.ptype == tds.PT_BULK {
             try c.bulkLoad(first)
@@ -1865,10 +1954,11 @@ fn (c: mut &Conn) requests(): Result[Unit, tds.Error] {
         }
         // an INSERT BULK's rows must come next
         c.ts.bulk = []
-        let m = try c.message(first)
+        let m = try c.message(first, mut &pending)
+        var eof = false
         if m.ptype == tds.PT_SQLBATCH {
             match batchText(&m.data) {
-                Ok(sql) { c.batch(&sql) }
+                Ok(sql) { eof = c.runWatched(mut &pending, fn(cn: mut &Conn) { cn.batch(&sql) }) }
                 Err(e) {
                     c.o.error(&e)
                     c.o.done(tds.DONE_ERROR, 0, 0)
@@ -1877,13 +1967,14 @@ fn (c: mut &Conn) requests(): Result[Unit, tds.Error] {
         } else if m.ptype == tds.PT_ATTENTION {
             c.o.done(tds.DONE_ATTN, 0, 0)
         } else if m.ptype == tds.PT_RPC {
-            c.rpc(&m.data)
+            eof = c.runWatched(mut &pending, fn(cn: mut &Conn) { cn.rpc(&m.data) })
         } else if m.ptype == 14 {
-            c.transMgr(&m.data)
+            eof = c.runWatched(mut &pending, fn(cn: mut &Conn) { cn.transMgr(&m.data) })
         } else {
             c.o.error(&lexdb_base.err("08P01", &("requests of packet type " + m.ptype.toStr() + " are not supported")))
             c.o.done(tds.DONE_ERROR, 0, 0)
         }
+        if eof { return Ok(Unit{}) }
         try c.send()
         // a fatal error (RAISERROR with severity 20 or more) ended the session
         if c.ts.kill { return Ok(Unit{}) }
@@ -2068,7 +2159,7 @@ fn handshake(t: mut &tds.Transport, ctx: &tls.Context): Result[bool, tds.Error] 
 // PRELOGIN, TLS and LOGIN7; Ok(true) once logged in, Ok(false) when the
 // client was refused or went.
 fn (c: mut &Conn) login(ctx: &[]tls.Context): Result[bool, tds.Error] {
-    let m = try c.t.receive(65536)
+    let m = try c.t[0].receive(65536)
     if m.ptype != tds.PT_PRELOGIN { return Ok(false) }
     let pre = match tds.parsePrelogin(&m.data) {
         Ok(x) { x }
@@ -2088,17 +2179,17 @@ fn (c: mut &Conn) login(ctx: &[]tls.Context): Result[bool, tds.Error] {
             answer = if conf.requireTls { tds.ENCRYPT_REQ } else { tds.ENCRYPT_NOT_SUP }
         }
     }
-    try c.t.send(tds.PT_REPLY, &(preloginAnswer(answer)))
+    try c.t[0].send(tds.PT_REPLY, &(preloginAnswer(answer)))
     if answer == tds.ENCRYPT_NOT_SUP && asked != tds.ENCRYPT_NOT_SUP && asked != tds.ENCRYPT_OFF { return Ok(false) }
     if answer == tds.ENCRYPT_REQ && asked == tds.ENCRYPT_NOT_SUP { return Ok(false) }
     let tlsUsed = answer != tds.ENCRYPT_NOT_SUP
     if tlsUsed {
-        if !(try handshake(mut &c.t, &ctx[0])) { return Ok(false) }
+        if !(try handshake(mut &c.t[0], &ctx[0])) { return Ok(false) }
     }
-    let lm = try c.t.receive(65536)
+    let lm = try c.t[0].receive(65536)
     if lm.ptype != tds.PT_LOGIN7 { return Ok(false) }
     let loginOnly = answer == tds.ENCRYPT_OFF
-    if loginOnly { try c.t.stopTls() }
+    if loginOnly { try c.t[0].stopTls() }
     let parsed = parseLogin(&lm.data)
     if parsed.isErr() {
         c.o.message(tds.TK_ERROR, 18456, 1, 14, &parsed.unwrapErr().msg)
@@ -2136,7 +2227,7 @@ fn (c: mut &Conn) login(ctx: &[]tls.Context): Result[bool, tds.Error] {
     if l.readOnly && !lexdb_standby.isReplica(&c.st) { route = lexdb_repl.routeOf(&c.st, "tds", c.id) }
     c.welcome(ps, &route)
     try c.send()
-    c.t.packetSize = ps
+    c.t[0].packetSize = ps
     return Ok(route.isNone())
 }
 
@@ -2150,11 +2241,12 @@ pub fn serve(a: ConnArg): int {
     let sess = lexdb_exec.newSession(st.share())
     let spid = sess.number()
     let local = sock.localAddr()
-    var c = Conn{t: tds.transport(sock), sess: sess, st: st, o: newOut(), ts: lexdb_tsql.newState(spid),
+    var c = Conn{t: [tds.transport(sock)], sess: sess, st: st, o: newOut(), ts: lexdb_tsql.newState(spid),
                  user: "", txn: 0, preps: [], id: id, local: local}
     // SQL Server's default collation, a literal's and a variable's (L2)
     c.sess.setCollation(&lexdb_sql.TSQL_COLLATION)
     c.sess.setDoor(&"tds")
+    c.sess.enableDirtyPublish()
     c.sess.setRecursionLimit(lexdb_tsql.MAXRECURSION)
     if c.login(&ctx).unwrapOr(false) {
         let r = c.requests()

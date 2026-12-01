@@ -456,8 +456,8 @@ differences of its statement.
     RECOVERY SIMPLE`, `DATABASEPROPERTYEX(..., 'Recovery')` still says FULL (`sys.databases` says SIMPLE). `ALTER
     DATABASE ... COLLATE` and `SET SINGLE_USER` are 50000.
   - SET options: `SET STATISTICS IO ON` (and `TIME`, `XML`) is 156; `SET BOGUS ON` is accepted; `NOEXEC`,
-    `PARSEONLY` and the `SHOWPLAN` options still run the statements; `SET DATEFIRST` and `SET LOCK_TIMEOUT` change
-    neither `@@DATEFIRST` nor `@@LOCK_TIMEOUT`; `ANSI_NULLS OFF` and `CONCAT_NULL_YIELDS_NULL OFF` have no effect;
+    `PARSEONLY` and the `SHOWPLAN` options still run the statements; `SET DATEFIRST` does not change
+    `@@DATEFIRST` (`SET LOCK_TIMEOUT` and `@@LOCK_TIMEOUT` are supported); `ANSI_NULLS OFF` and `CONCAT_NULL_YIELDS_NULL OFF` have no effect;
     `SET ROWCOUNT` limits `SELECT` only; `SET QUOTED_IDENTIFIER OFF` applies from the next batch; `@@OPTIONS` is 195;
     `CONTEXT_INFO()` stays NULL after `SET CONTEXT_INFO`; `SET DATEFORMAT dmy` does not make `'01/02/2026'` readable
     (241).

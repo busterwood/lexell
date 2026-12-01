@@ -100,8 +100,10 @@ select_list ::=
   `'Ann'`. `COLLATE` changes it for one comparison or sort.
 - Table lock hints in `FROM` (`WITH (UPDLOCK, READPAST, ROWLOCK)`, `XLOCK`, `HOLDLOCK`, `NOWAIT`) take row locks
   (`UPDLOCK`/`XLOCK`/`TABLOCKX` exclusive, `HOLDLOCK`/`REPEATABLEREAD`/`SERIALIZABLE` shared), skip locked rows under
-  `READPAST`, and fail immediately with error 1222 under `NOWAIT`. Non-locking hints (`NOLOCK`, `READUNCOMMITTED`,
-  `ROWLOCK`, `PAGLOCK`, `TABLOCK`, `INDEX(...)`, `FORCESEEK`, `FORCESCAN`) are read and ignored.
+  `READPAST`, and fail immediately with error 1222 under `NOWAIT`. `NOLOCK` and `READUNCOMMITTED` (as well as
+  `SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED`) read without locking and observe uncommitted writes from other
+  active T-SQL transactions. Other hints (`ROWLOCK`, `PAGLOCK`, `TABLOCK`, `INDEX(...)`, `FORCESEEK`, `FORCESCAN`) are
+  read and ignored.
 - A syntax error anywhere in a batch stops the whole batch before it runs, as in SQL Server. An error 207 or 208
   (unknown column or table) ends the batch at that statement. Other errors end only their statement.
 - `SET ROWCOUNT n` makes a `SELECT` return at most *n* rows.

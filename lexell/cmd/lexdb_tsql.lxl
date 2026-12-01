@@ -249,7 +249,7 @@ pub fn sqlState(n: int, e: &DbErr): int {
 // An error SQL Server finds compiling the batch's statement: the batch ends.
 fn endsBatch(e: &DbErr): bool {
     let n = sqlNumber(&e.state)
-    return n == 208 || n == 207 || n == 102 || n == 195 || n == 137 || n == 134 || n == 2812 || n == 468 || n == 108 || n == 334 || n == 355
+    return n == 208 || n == 207 || n == 102 || n == 195 || n == 137 || n == 134 || n == 2812 || n == 468 || n == 108 || n == 334 || n == 355 || n == 3617
 }
 
 // An error after which the transaction cannot go on.
@@ -266,6 +266,7 @@ pub type State = record {
     pub trancount: int
     pub rowcount: int
     pub rowLimit: int           // SET ROWCOUNT n: a SELECT returns at most n rows (0: all)
+    pub lockTimeout: int        // SET LOCK_TIMEOUT n: -1 wait forever, 0 fail immediately, >0 max wait ms
     pub error: int
     pub spid: int
     pub kill: bool              // the session is to end after this batch's answer (RAISERROR severity 20 or more WITH LOG)
@@ -310,7 +311,7 @@ pub type BulkReq = record { pub table: str; pub cols: []str; pub keepNulls: bool
 
 pub fn newState(spid: int): State {
     return State{nocount: false, xactAbort: false, implicitTx: false, quotedIdent: true, postgres: false, trancount: 0,
-                 rowcount: 0, rowLimit: 0, error: 0, spid: spid, kill: false, saves: [], committed: false, tryDepth: 0, jump: false,
+                 rowcount: 0, rowLimit: 0, lockTimeout: -1, error: 0, spid: spid, kill: false, saves: [], committed: false, tryDepth: 0, jump: false,
                  pending: Caught{number: 0, message: "", severity: 0, state: 0}, caught: [], doomed: false, temps: [], tableVars: [],
                  fmtOnly: false, bulk: [], roTables: [], roParams: [], nest: 0, procId: 0, procs: [], retVal: 0, scopeEnd: false, tryNest: 0, uncatchable: false, pendingProc: "", caughtProc: [],
                  line: 1, pendingLine: 1, caughtLine: [], text: ""}
@@ -355,7 +356,7 @@ pub type Frame = record {
 
 const SYSVARS: []str = ["@@trancount", "@@rowcount", "@@error", "@@spid", "@@version", "@@servername", "@@language", "@@identity",
                          "@@error_number", "@@error_message", "@@error_severity", "@@error_state", "@@error_line", "@@error_procedure",
-                         "@@xact_state", "@@nestlevel", "@@procid"]
+                         "@@xact_state", "@@nestlevel", "@@procid", "@@lock_timeout"]
 
 fn intType(oid: int): TypeName { return TypeName{kind: lexdb_sql.K_INT, oid: oid, prec: 0, scale: 0, len: 0} }
 fn textType(): TypeName { return TypeName{kind: lexdb_sql.K_TEXT, oid: lexdb_sql.OID_TEXT, prec: 0, scale: 0, len: 0} }
@@ -414,6 +415,7 @@ fn (st: &State) refresh(sess: &lexdb_exec.Session, f: mut &Frame) {
     f.vals[14] = Val.Int(if sess.status() == 'I' { 0 } else if st.doomed { -1 } else { 1 })
     f.vals[15] = Val.Int(st.nest)
     f.vals[16] = if st.procId != 0 { Val.Int(st.procId) } else { Val.Null }
+    f.vals[17] = Val.Int(st.lockTimeout)
 }
 
 fn (f: &Frame) oids(): []int {
@@ -861,6 +863,35 @@ fn (st: mut &State) exec(sess: mut &lexdb_exec.Session, t: &lexdb_tsqlparse.TStm
             else if n == "quoted_identifier" { st.quotedIdent = on }
             else if n == "fmtonly" { st.fmtOnly = on }
             else if n == "rowcount" { st.rowLimit = max(strings.parseIntOpt(&t.value).unwrapOr(0), 0) }
+            else if n == "lock_timeout" {
+                var parsed: Option[int] = None
+                if strings.startsWith(&t.value, "@") {
+                    let ki = f.find(&t.value)
+                    if ki >= 0 {
+                        match &f.vals[ki] {
+                            Val.Int(v) { parsed = Some(v) }
+                            Val.Text(s) { parsed = strings.parseIntOpt(&strings.trim(s)) }
+                            else {}
+                        }
+                    } else {
+                        st.fail(ev, Caught{number: 137, message: "Must declare the scalar variable \"" + t.value + "\".", severity: 15, state: 2}, 0)
+                        return false
+                    }
+                } else {
+                    parsed = strings.parseIntOpt(&t.value)
+                }
+                match parsed {
+                    Some(v) {
+                        let ms = if v < 0 { -1 } else { v }
+                        st.lockTimeout = ms
+                        sess.setLockTimeout(ms)
+                    }
+                    None {
+                        st.fail(ev, Caught{number: 102, message: "Incorrect syntax near '" + t.value + "'.", severity: 15, state: 1}, 0)
+                        return false
+                    }
+                }
+            }
             else if n == "transaction isolation level" {
                 // READ UNCOMMITTED and READ COMMITTED run as read committed (as READ_COMMITTED_SNAPSHOT ON: no dirty reads);
                 // REPEATABLE READ, SNAPSHOT and SERIALIZABLE as serializable. sys.dm_exec_sessions shows the level named
@@ -1553,7 +1584,21 @@ fn (st: mut &State) one(sess: mut &lexdb_exec.Session, t: &lexdb_tsqlparse.TStmt
                             let nowMs = nowLoc.time.nanos / 1000000
                             waitMs = if todMs >= nowMs { todMs - nowMs } else { 86400000 - nowMs + todMs }
                         }
-                        if waitMs > 0 { let _ = task.sleep(waitMs) }
+                        let sid = sess.number()
+                        var left = waitMs
+                        while left > 0 {
+                            if lexdb_base.isCancelled(sid) {
+                                st.failErr(ev, &lexdb_base.err("57014", "Operation cancelled by user."), CMD_WAITFOR)
+                                return F_END
+                            }
+                            let step = min(left, 50)
+                            let _ = task.sleep(step)
+                            left -= step
+                        }
+                        if lexdb_base.isCancelled(sid) {
+                            st.failErr(ev, &lexdb_base.err("57014", "Operation cancelled by user."), CMD_WAITFOR)
+                            return F_END
+                        }
                         doneEv(ev, -1, CMD_WAITFOR, false)
                         return F_NEXT
                     }
@@ -2719,11 +2764,11 @@ fn litOf(v: &Val): str {
 // sp_executesql) gives back when it ends, as SQL Server's: a SET in it
 // lasts to its end (mssql-jdbc's "sp_executesql N'SET FMTONLY ON SELECT
 // ...'" before a bulk copy leaves FMTONLY off).
-type Opts = record { nocount: bool; xactAbort: bool; implicitTx: bool; quotedIdent: bool; rowLimit: int; fmtOnly: bool; ident: str }
+type Opts = record { nocount: bool; xactAbort: bool; implicitTx: bool; quotedIdent: bool; rowLimit: int; lockTimeout: int; fmtOnly: bool; ident: str }
 
 fn (st: &State) opts(sess: &lexdb_exec.Session): Opts {
     return Opts{nocount: st.nocount, xactAbort: st.xactAbort, implicitTx: st.implicitTx, quotedIdent: st.quotedIdent, rowLimit: st.rowLimit,
-                fmtOnly: st.fmtOnly, ident: sess.identityInsert()}
+                lockTimeout: st.lockTimeout, fmtOnly: st.fmtOnly, ident: sess.identityInsert()}
 }
 
 fn (st: mut &State) restoreOpts(sess: mut &lexdb_exec.Session, o: &Opts) {
@@ -2732,6 +2777,8 @@ fn (st: mut &State) restoreOpts(sess: mut &lexdb_exec.Session, o: &Opts) {
     st.implicitTx = o.implicitTx
     st.quotedIdent = o.quotedIdent
     st.rowLimit = o.rowLimit
+    st.lockTimeout = o.lockTimeout
+    sess.setLockTimeout(o.lockTimeout)
     st.fmtOnly = o.fmtOnly
     if sess.identityInsert() != o.ident { sess.setIdentityInsert(&o.ident) }
 }
