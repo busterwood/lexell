@@ -1,0 +1,262 @@
+// tsql_runner: runs a T-SQL script (batches separated by GO lines) over TDS
+// using Lexell's native sqlserver client, recording deterministic results and
+// per-batch structured telemetry for differential testing (SQL Server vs LexDB).
+//
+// Usage:
+//   tsql_runner --ping <dsn>
+//   tsql_runner --exec <dsn> <sql>
+//   tsql_runner <dsn> <sql_file> <out_file> [tsv_file]
+//
+// Exit codes:
+//   0  completed all batches
+//   1  connect / usage / I/O error
+//   2  server disconnected / connection broke mid-script
+import "os"
+import "io"
+import "strings"
+import "sqlserver"
+
+fn main() {
+    let a = os.arguments()
+    if len(a) == 2 && a[0] == "--ping" {
+        ping(&a[1])
+        return
+    }
+    if len(a) == 3 && a[0] == "--exec" {
+        execOne(&a[1], &a[2])
+        return
+    }
+    if len(a) != 3 && len(a) != 4 {
+        eprintln("usage: tsql_runner <dsn> <sql_file> <out_file> [tsv_file]")
+        eprintln("       tsql_runner --ping <dsn>")
+        eprintln("       tsql_runner --exec <dsn> <sql>")
+        exit(1)
+    }
+    let tsvPath = if len(a) == 4 { a[3].clone() } else { "" }
+    runScript(&a[0], &a[1], &a[2], &tsvPath)
+}
+
+fn ping(dsn: &str) {
+    match sqlserver.connect(dsn) {
+        Ok(c0) {
+            var c = c0
+            match c.queryAll("SELECT 1", &[]) {
+                Ok(_) { c.close() }
+                Err(e) {
+                    eprintln("ping query error " + e.code.toStr() + ": " + e.msg)
+                    c.close()
+                    exit(1)
+                }
+            }
+        }
+        Err(e) {
+            eprintln("ping connect error " + e.code.toStr() + ": " + e.msg)
+            exit(1)
+        }
+    }
+}
+
+fn execOne(dsn: &str, sql: &str) {
+    match sqlserver.connect(dsn) {
+        Ok(c0) {
+            var c = c0
+            match c.queryAll(sql, &[]) {
+                Ok(_) { c.close() }
+                Err(e) {
+                    eprintln("exec error " + e.code.toStr() + ": " + e.msg)
+                    c.close()
+                    exit(1)
+                }
+            }
+        }
+        Err(e) {
+            eprintln("exec connect error " + e.code.toStr() + ": " + e.msg)
+            exit(1)
+        }
+    }
+}
+
+fn hasSqlContent(lines: &[str]): bool {
+    for line in lines {
+        let t = strings.trim(line)
+        if len(t) == 0 { continue }
+        if strings.startsWith(&t, "--") { continue }
+        return true
+    }
+    return false
+}
+
+fn splitBatches(text: &str): []str {
+    var batches: []str = []
+    var cur: []str = []
+    for rawLine in strings.lines(text) {
+        let line = if strings.endsWith(&rawLine, "\r") { rawLine[0..len(rawLine) - 1].toStr() } else { rawLine.toStr() }
+        let low = strings.toLowerAscii(&(strings.trim(&line)))
+        if low == "go" {
+            if hasSqlContent(&cur) {
+                append(mut &batches, strings.join(&cur, "\n"))
+            }
+            cur = []
+        } else {
+            append(mut &cur, line)
+        }
+    }
+    if hasSqlContent(&cur) {
+        append(mut &batches, strings.join(&cur, "\n"))
+    }
+    return batches
+}
+
+fn oneLine(s: &str): str {
+    var r = strings.replaceAll(s, "\r", "")
+    r = strings.replaceAll(&r, "\t", " ")
+    r = strings.replaceAll(&r, "\n", "\\n")
+    return r
+}
+
+fn sqlPreview(batch: &str): str {
+    var parts: []str = []
+    for line in strings.lines(batch) {
+        let t = strings.trim(&line)
+        if len(t) == 0 || strings.startsWith(&t, "--") { continue }
+        append(mut &parts, t)
+        if len(parts) >= 3 { break }
+    }
+    var joined = strings.replaceAll(&(strings.join(&parts, " ")), "\t", " ")
+    if len(joined) > 200 {
+        joined = joined[0..200].toStr() + "..."
+    }
+    return joined
+}
+
+fn formatSet(r: &sqlserver.Rows): str {
+    var out: []str = []
+    var names: []str = []
+    for j in 0..r.columnCount() {
+        append(mut &names, r.columnName(j).unwrap())
+    }
+    append(mut &out, strings.join(&names, " | "))
+    for i in 0..r.rowCount() {
+        var cells: []str = []
+        for j in 0..r.columnCount() {
+            match r.value(i, j) {
+                Ok(v) { append(mut &cells, oneLine(&(v.toStr()))) }
+                Err(e) { append(mut &cells, "<ERR " + e.code.toStr() + ">") }
+            }
+        }
+        append(mut &out, strings.join(&cells, " | "))
+    }
+    append(mut &out, "(" + r.rowCount().toStr() + " rows)")
+    return strings.join(&out, "\n")
+}
+
+fn runScript(dsn: &str, sqlPath: &str, outPath: &str, tsvPath: &str) {
+    let readRes = io.read(sqlPath)
+    if readRes.isErr() {
+        let e = readRes.unwrapErr()
+        eprintln("tsql_runner: cannot read " + sqlPath + ": " + io.errorText(e.errno))
+        exit(1)
+    }
+    let text = readRes.unwrap()
+    let batches = splitBatches(&text)
+    let connRes = sqlserver.connect(dsn)
+    if connRes.isErr() {
+        let e = connRes.unwrapErr()
+        eprintln("tsql_runner: connect error " + e.code.toStr() + ": " + e.msg)
+        exit(1)
+    }
+    var c = connRes.unwrap()
+    // Allow large result sets (e.g. tenk1 scans)
+    c.setMaxReply(256 * 1024 * 1024)
+
+    var outLines: []str = []
+    var tsvLines: []str = []
+    append(mut &tsvLines, "batch\tstatus\terr_code\tn_sets\tn_rows\terr_msg\tsql")
+    var disconnected = false
+
+    for idx in 0..len(batches) {
+        let bnum = idx + 1
+        let batch = &batches[idx]
+        let prev = sqlPreview(batch)
+        append(mut &outLines, "=== BATCH " + bnum.toStr() + " ===")
+        append(mut &outLines, batch.clone())
+        append(mut &outLines, "--- RESULT ---")
+
+        match c.queryAll(batch, &[]) {
+            Ok(r) {
+                var parts: []str = []
+                var shown = 0
+                var totalRows = 0
+                for n in r.counts {
+                    if n.resultSet >= 0 {
+                        let s = &r.sets[n.resultSet]
+                        append(mut &parts, formatSet(s))
+                        totalRows += s.rowCount()
+                        shown += 1
+                    } else {
+                        append(mut &parts, "(" + n.rows.toStr() + " rows affected)")
+                    }
+                }
+                if shown == 0 {
+                    for s in r.sets {
+                        append(mut &parts, formatSet(&s))
+                        totalRows += s.rowCount()
+                        shown += 1
+                    }
+                }
+                if len(parts) == 0 {
+                    append(mut &outLines, "OK")
+                } else {
+                    append(mut &outLines, strings.join(&parts, "\n"))
+                }
+                let st = if shown > 0 { "rows" } else { "ok" }
+                append(mut &tsvLines, bnum.toStr() + "\t" + st + "\t0\t" + shown.toStr() + "\t" + totalRows.toStr() + "\t\t" + prev)
+            }
+            Err(e) {
+                let ms = c.errors()
+                if len(ms) > 0 {
+                    let m = &ms[0]
+                    let msg = oneLine(&m.text)
+                    append(mut &outLines, "ERROR " + m.number.toStr() + ": " + msg)
+                    append(mut &tsvLines, bnum.toStr() + "\terror\t" + m.number.toStr() + "\t0\t0\t" + msg + "\t" + prev)
+                } else {
+                    let msg = oneLine(&e.msg)
+                    append(mut &outLines, "DISCONNECT: " + msg)
+                    append(mut &tsvLines, bnum.toStr() + "\tdisconnect\t" + e.code.toStr() + "\t0\t0\t" + msg + "\t" + prev)
+                    disconnected = true
+                    break
+                }
+                // Check if connection died even after an error message
+                if !c.inTransaction() && !c.idle() {
+                    append(mut &outLines, "DISCONNECT: connection broken after error")
+                    disconnected = true
+                    break
+                }
+            }
+        }
+    }
+
+    c.close()
+
+    let outText = strings.join(&outLines, "\n") + "\n"
+    match io.write(outPath, &outText) {
+        Ok(_) {}
+        Err(e) {
+            eprintln("tsql_runner: cannot write " + outPath + ": " + io.errorText(e.errno))
+            exit(1)
+        }
+    }
+    if len(tsvPath) > 0 {
+        let tsvText = strings.join(&tsvLines, "\n") + "\n"
+        match io.write(tsvPath, &tsvText) {
+            Ok(_) {}
+            Err(e) {
+                eprintln("tsql_runner: cannot write " + tsvPath + ": " + io.errorText(e.errno))
+                exit(1)
+            }
+        }
+    }
+    if disconnected {
+        exit(2)
+    }
+}
