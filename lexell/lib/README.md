@@ -94,7 +94,9 @@ for leaks.
 | `regex_dfa.lxl` | 1,423 | the regex engine's lazy DFA (after RE2's) and literal searches (after Rust's regex) |
 | `regex_syntax.lxl` | 3,057 | the regex parser, simplifier and compiler to a program, forward and reversed (Go's regexp/syntax) |
 | `regex_unicode.lxl` | 2,019 | generated (`gen_regex_unicode.py`): Unicode 15.0.0 categories, scripts and simple case folding |
-| `json.lxl` | 1,944 | JSON values (shared, copy on write; objects in insertion order), parsing with positioned errors, a decoder for sequences, compact and indented writing with jq's options |
+| `json.lxl` | 4,062 | JSON values (shared, copy on write; objects in insertion order), AVX2-accelerated parsing with positioned errors, a decoder for sequences, compact/indented/jsonb writing with jq's options, zero-alloc generation primitives (`ByteWriter`, `appendQuoted`, `appendInt`, `appendScaledInt`, `appendFloat`), zero-DOM scanning (`skipValueAt`, `findField`, `findFieldBack`, `extractPath`, `rawContains`, `eachScalar`, `validateFast`), and direct `encode`/`decode` |
+| `json_num.lxl` | 912 | internal helper for `json`: shared 128-bit power-of-10 table, zero-alloc integer/scaled-decimal formatting, Schubfach double formatting, and Eisel-Lemire double parsing |
+| `json_scan.lxl` | 681 | internal helper for `json`: AVX2 `vpshufb` whitespace classification, 64-byte branchless backslash/prefix-XOR container skipping, forward/backward field lookup, and scalar extraction |
 | `yaml.lxl` | 5,293 | YAML 1.2 (Core Schema): comment- and style-preserving `Node` tree (shared, copy on write; insertion-ordered arbitrary keys), borrow-class `MapDecoder` with unknown-key rejection, pull `EventParser`, multi-document streams, anchors/aliases, merge keys (`<<`), round-trip writing and `json` bridge |
 | `csv.lxl` | 1,448 | RFC 4180 CSV, Excel CSV (UTF-8 BOM, `sep=` directive, semicolon, CRLF, Mac CR, formula guard), TSV (quoted & raw), PostgreSQL `COPY` (`FORMAT csv` with NULL vs `""` and custom `ESCAPE`, `FORMAT text` with backslash escapes, `\N`, `\.`), streaming `Reader`/`Writer` over `io.Read`/`io.Write`, and typed `Serialize`/`Deserialize` struct codecs |
 

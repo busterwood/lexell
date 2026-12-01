@@ -1,0 +1,681 @@
+// json_scan: AVX2 zero-DOM / on-demand JSON scanning primitives (simdjson / sonic-rs ideas):
+// - 32-byte vpshufb whitespace classification
+// - 64-byte branchless odd-backslash-run masking + prefix-XOR string parity
+// - separate open/close bracket bitmasks for fast depth skipping without byte loads
+// - zero-DOM forward & AVX2-backward object field lookup, array indexing, path extraction
+// - AVX2 unescape, scalar extraction (for bloom filters), fast validation, and raw containment.
+
+import "strings"
+
+type VB = vector[byte]
+
+const ALL64: u64     = 0xFFFFFFFFFFFFFFFF
+const ALL32: u64     = 0x00000000FFFFFFFF
+const EVEN_BITS: u64 = 0x5555555555555555
+const ODD_BITS: u64  = 0xAAAAAAAAAAAAAAAA
+
+// 32-byte vpshufb lookup table for JSON whitespace: ' '(0x20), '\t'(0x09), '\n'(0x0a), '\r'(0x0d).
+// v.shuffle(wsLut) == v iff v is one of those 4 bytes.
+const WS_LUT_BYTES: []byte = [
+    0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0x09, 0x0a, 0, 0, 0x0d, 0, 0,
+    0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0x09, 0x0a, 0, 0, 0x0d, 0, 0
+]
+
+// 256-byte lookup table: 1 for bytes that may continue a JSON primitive (number/true/false/null).
+// 0 for whitespace, structural chars { } [ ] : , and '"'.
+pub const WORD_LUT: []byte = [
+    1,1,1,1,1,1,1,1, 1,0,0,1,1,0,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+    0,1,0,1,1,1,1,1, 1,1,1,1,0,1,1,1, 1,1,1,1,1,1,1,1, 1,1,0,1,1,1,1,1,
+    1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,0,1,0,1,1,
+    1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,0,1,0,1,1,
+    1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1
+]
+
+// 256-byte lookup table: 1 for JSON whitespace (' ', '\t', '\n', '\r').
+pub const WS_BYTE: []byte = [
+    0,0,0,0,0,0,0,0, 0,1,1,0,0,1,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    1,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0
+]
+
+// A byte range [a, b) inside a raw JSON string.
+// a == -1: not found; a == -2: malformed / scan could not follow.
+pub type Span = value record {
+    pub a: int
+    pub b: int
+}
+
+pub fn noSpan(): Span { return Span{a: -1, b: -1} }
+pub fn badSpan(): Span { return Span{a: -2, b: -2} }
+
+// Branchless 64-bit simdjson backslash-run finder: returns bitmask of non-backslash
+// positions escaped by an odd run of preceding backslashes, updating prevEsc (0 or 1).
+pub fn findEscaped64(bs: u64, prevEsc: mut &u64): u64 {
+    let pe = prevEsc + u64(0)
+    if bs == u64(0) {
+        prevEsc = u64(0)
+        return pe
+    }
+    let bsNoPrev = bs & ~pe
+    let starts = bsNoPrev & ~(bsNoPrev << 1)
+    let evenCarries = bsNoPrev +% (starts & EVEN_BITS)
+    let oddStarts = starts & ODD_BITS
+    let oddSum = bsNoPrev +% oddStarts
+    prevEsc = if oddSum < bsNoPrev { u64(1) } else { u64(0) }
+    let oddCarries = oddSum | pe
+    return ((evenCarries & ODD_BITS) | (oddCarries & EVEN_BITS)) & ~bs
+}
+
+fn findEscaped32(bs: u64, prevEsc: mut &u64): u64 {
+    let pe = prevEsc + u64(0)
+    if bs == u64(0) {
+        prevEsc = u64(0)
+        return pe
+    }
+    let bsNoPrev = bs & ~pe
+    let starts = bsNoPrev & ~(bsNoPrev << 1)
+    let evenCarries = (bsNoPrev +% (starts & EVEN_BITS)) & ALL32
+    let oddSum = bsNoPrev +% (starts & ODD_BITS)
+    prevEsc = (oddSum >> 32) & u64(1)
+    let oddCarries = (oddSum & ALL32) | pe
+    return ((evenCarries & ODD_BITS) | (oddCarries & EVEN_BITS)) & ~bs
+}
+
+// 64-bit prefix XOR (equivalent to clmul(q, ~0ULL) in 6 shifts).
+pub fn prefixXor64(q0: u64): u64 {
+    var x = q0
+    x = x ^ (x << 1)
+    x = x ^ (x << 2)
+    x = x ^ (x << 4)
+    x = x ^ (x << 8)
+    x = x ^ (x << 16)
+    x = x ^ (x << 32)
+    return x
+}
+
+// AVX2 vpshufb whitespace skipper: returns index of first non-whitespace byte >= pos.
+pub fn skipSpaceAt(s: &str, pos: int): int {
+    let n = len(s)
+    var i = pos
+    if i >= n { return n }
+    if s[i] > ' ' { return i }
+    if WS_BYTE[int(s[i])] == 0 { return i }
+    i += 1
+    if i < n && s[i] > ' ' { return i }
+    if n - i >= 32 {
+        let wsLut = VB.load(&WS_LUT_BYTES, 0)
+        while i + 32 <= n {
+            let v = VB.load(s, i)
+            let ws = v == wsLut.shuffle(v)
+            let m = (~ws).bitmask() & ALL32
+            if m != u64(0) { return i + m.trailingZeros() }
+            i += 32
+        }
+    }
+    while i < n && WS_BYTE[int(s[i])] != 0 { i += 1 }
+    return i
+}
+
+// Fast ASCII-only / valid-UTF-8 whole-buffer check via AVX2.
+// Returns 1 if pure ASCII (all bytes < 0x80), 2 if valid UTF-8 with non-ASCII, 0 if invalid UTF-8.
+pub fn checkUtf8Fast(s: &str): int {
+    let n = len(s)
+    var i = 0
+    var hasNonAscii = false
+    let vHigh = VB.splat(byte(0x80))
+    while i + 32 <= n {
+        let v = VB.load(s, i)
+        let m = (v >= vHigh).bitmask()
+        if m == u64(0) {
+            i += 32
+            continue
+        }
+        hasNonAscii = true
+        i += m.trailingZeros()
+        while i < n {
+            let c = s[i]
+            if c < byte(0x80) {
+                i += 1
+                if i + 32 <= n { break }
+            } else {
+                let k = utf8SeqLen(s, i, n)
+                if k < 0 { return 0 }
+                i += k
+            }
+        }
+    }
+    while i < n {
+        let c = s[i]
+        if c < byte(0x80) {
+            i += 1
+        } else {
+            hasNonAscii = true
+            let k = utf8SeqLen(s, i, n)
+            if k < 0 { return 0 }
+            i += k
+        }
+    }
+    return if hasNonAscii { 2 } else { 1 }
+}
+
+// Validates one UTF-8 sequence at s[i..end]: returns positive byte length (1..4) if valid,
+// or negative consumed length (-1..-4) matching jq's replacement rule if invalid.
+pub fn utf8SeqLen(s: &str, i: int, end: int): int {
+    let c0 = s[i]
+    if c0 < byte(0x80) { return 1 }
+    if c0 < byte(0xC2) || c0 >= byte(0xF5) { return -1 }
+    let n = if c0 < byte(0xE0) { 2 } else if c0 < byte(0xF0) { 3 } else { 4 }
+    if i + n > end { return -(end - i) }
+    var cp = int(c0) & (if n == 2 { 0x1F } else if n == 3 { 0x0F } else { 0x07 })
+    for k in 1..n {
+        let c = s[i + k]
+        if c < byte(0x80) || c >= byte(0xC0) { return -k }
+        cp = (cp << 6) | (int(c) & 0x3F)
+    }
+    let first = if n == 2 { 0x80 } else if n == 3 { 0x800 } else { 0x10000 }
+    if cp < first || (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF { return -n }
+    return n
+}
+
+// Skips a JSON string starting at s[pos] == '"', returning index past the closing '"', or -1.
+// Uses 64-byte AVX2 + branchless backslash-run masking.
+pub fn skipStringAt(s: &str, pos: int): int {
+    let n = len(s)
+    var at = pos + 1
+    let vQ = VB.splat('"')
+    let vB = VB.splat('\\')
+    var prevEsc: u64 = u64(0)
+    while at + 64 <= n {
+        let v0 = VB.load(s, at)
+        let v1 = VB.load(s, at + 32)
+        let q = (v0 == vQ).bitmask() | ((v1 == vQ).bitmask() << 32)
+        let bs = (v0 == vB).bitmask() | ((v1 == vB).bitmask() << 32)
+        let esc = findEscaped64(bs, mut &prevEsc)
+        let unq = q & ~esc
+        if unq != u64(0) { return at + unq.trailingZeros() + 1 }
+        at += 64
+    }
+    while at < n {
+        let full = at + 32 <= n
+        let v = if full { VB.load(s, at) } else { VB.loadPartial(s, at, byte(0)) }
+        let tail = if full { ALL32 } else { VB.tailMask(n - at) }
+        let q = (v == vQ).bitmask() & tail
+        let bs = (v == vB).bitmask() & tail
+        let esc = findEscaped32(bs, mut &prevEsc)
+        let unq = q & ~esc
+        if unq != u64(0) { return at + unq.trailingZeros() + 1 }
+        at += 32
+    }
+    return -1
+}
+
+// Skips a JSON container ('{' or '[') starting at s[pos], returning index past matching '}' or ']', or -1.
+// Uses 64-byte AVX2 blocks, branchless backslash runs, prefix-XOR quote parity, and separate open/close masks.
+pub fn skipContainerAt(s: &str, pos: int): int {
+    let n = len(s)
+    let vQ = VB.splat('"')
+    let vB = VB.splat('\\')
+    let v20 = VB.splat(byte(0x20))
+    let vOpen = VB.splat('{')
+    let vClose = VB.splat('}')
+    var prevEsc: u64 = u64(0)
+    var inStr: u64 = u64(0)
+    var depth = 0
+    var at = pos
+    while at + 64 <= n {
+        let v0 = VB.load(s, at)
+        let v1 = VB.load(s, at + 32)
+        let q = (v0 == vQ).bitmask() | ((v1 == vQ).bitmask() << 32)
+        let bs = (v0 == vB).bitmask() | ((v1 == vB).bitmask() << 32)
+        let esc = findEscaped64(bs, mut &prevEsc)
+        let unq = q & ~esc
+        let strMask = prefixXor64(unq) ^ inStr
+        inStr = if (strMask >> 63) != u64(0) { ALL64 } else { u64(0) }
+        let outMask = ~strMask
+        let lo0 = v0 | v20
+        let lo1 = v1 | v20
+        let openBr = ((lo0 == vOpen).bitmask() | ((lo1 == vOpen).bitmask() << 32)) & outMask
+        let closeBr = ((lo0 == vClose).bitmask() | ((lo1 == vClose).bitmask() << 32)) & outMask
+        if closeBr == u64(0) {
+            depth += openBr.countOnes()
+            at += 64
+            continue
+        }
+        if openBr == u64(0) {
+            let cc = closeBr.countOnes()
+            if cc < depth {
+                depth -= cc
+                at += 64
+                continue
+            }
+        }
+        var m = openBr | closeBr
+        while m != u64(0) {
+            let bit = m & (u64(0) -% m)
+            let k = m.trailingZeros()
+            m = m & (m - u64(1))
+            if (openBr & bit) != u64(0) {
+                depth += 1
+            } else {
+                depth -= 1
+                if depth <= 0 { return at + k + 1 }
+            }
+        }
+        at += 64
+    }
+    while at < n {
+        let full = at + 32 <= n
+        let v = if full { VB.load(s, at) } else { VB.loadPartial(s, at, byte(0)) }
+        let tail = if full { ALL32 } else { VB.tailMask(n - at) }
+        let q = (v == vQ).bitmask() & tail
+        let bs = (v == vB).bitmask() & tail
+        let esc = findEscaped32(bs, mut &prevEsc)
+        let unq = q & ~esc
+        let strMask = (prefixXor64(unq) ^ inStr) & ALL32
+        inStr = if ((strMask >> 31) & u64(1)) != u64(0) { ALL64 } else { u64(0) }
+        let outMask = (~strMask) & tail
+        let lo = v | v20
+        let openBr = (lo == vOpen).bitmask() & outMask
+        let closeBr = (lo == vClose).bitmask() & outMask
+        if closeBr == u64(0) {
+            depth += openBr.countOnes()
+            at += 32
+            continue
+        }
+        var m = openBr | closeBr
+        while m != u64(0) {
+            let bit = m & (u64(0) -% m)
+            let k = m.trailingZeros()
+            m = m & (m - u64(1))
+            if (openBr & bit) != u64(0) {
+                depth += 1
+            } else {
+                depth -= 1
+                if depth <= 0 { return at + k + 1 }
+            }
+        }
+        at += 32
+    }
+    return -1
+}
+
+// Skips any JSON value starting at s[pos], returning the index right after it, or -1.
+pub fn skipValueAt(s: &str, pos: int): int {
+    let n = len(s)
+    if pos >= n { return -1 }
+    let c = s[pos]
+    if c == '"' { return skipStringAt(s, pos) }
+    if c == '{' || c == '[' { return skipContainerAt(s, pos) }
+    var k = pos
+    while k < n && WORD_LUT[int(s[k])] != 0 { k += 1 }
+    return if k > pos { k } else { -1 }
+}
+
+fn hex4At(s: &str, at: int): int {
+    if at + 4 > len(s) { return -1 }
+    var r = 0
+    for k in 0..4 {
+        let c = s[at + k]
+        var v = -1
+        if c >= '0' && c <= '9' { v = int(c - '0') }
+        else if c >= 'a' && c <= 'f' { v = int(c - 'a') + 10 }
+        else if c >= 'A' && c <= 'F' { v = int(c - 'A') + 10 }
+        if v < 0 { return -1 }
+        r = (r << 4) | v
+    }
+    return r
+}
+
+fn appendUtf8Cp(out: mut &str, r: int) {
+    var c = r
+    if c < 0 || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF) { c = 0xFFFD }
+    if c < 0x80 {
+        out.addByte(byte(c))
+    } else if c < 0x800 {
+        out.addByte(byte(0xC0 | (c >> 6)))
+        out.addByte(byte(0x80 | (c & 0x3F)))
+    } else if c < 0x10000 {
+        out.addByte(byte(0xE0 | (c >> 12)))
+        out.addByte(byte(0x80 | ((c >> 6) & 0x3F)))
+        out.addByte(byte(0x80 | (c & 0x3F)))
+    } else {
+        out.addByte(byte(0xF0 | (c >> 18)))
+        out.addByte(byte(0x80 | ((c >> 12) & 0x3F)))
+        out.addByte(byte(0x80 | ((c >> 6) & 0x3F)))
+        out.addByte(byte(0x80 | (c & 0x3F)))
+    }
+}
+
+// Fast AVX2 unescaper for raw JSON string content (WITHOUT surrounding quotes) into out.
+// Returns false on invalid escape / unpaired high surrogate / unescaped control char.
+pub fn unescapeContentInto(out: mut &str, inner: &str): bool {
+    let n = len(inner)
+    var i = 0
+    let vB = VB.splat('\\')
+    let vCtrl = VB.splat(byte(0x20))
+    while i < n {
+        let run = i
+        if n - i >= 32 {
+            while i + 32 <= n {
+                let v = VB.load(inner, i)
+                let m = ((v == vB) | (v < vCtrl)).bitmask()
+                if m != u64(0) {
+                    i += m.trailingZeros()
+                    break
+                }
+                i += 32
+            }
+        }
+        while i < n && inner[i] != '\\' && inner[i] >= byte(0x20) { i += 1 }
+        if i > run { out += inner[run..i] }
+        if i >= n { return true }
+        let c = inner[i]
+        if c < byte(0x20) { return false }
+        if i + 1 >= n { return false }
+        let e = inner[i + 1]
+        if e == '"' || e == '\\' || e == '/' { out.addByte(e); i += 2 }
+        else if e == 'n' { out.addByte('\n'); i += 2 }
+        else if e == 't' { out.addByte('\t'); i += 2 }
+        else if e == 'r' { out.addByte('\r'); i += 2 }
+        else if e == 'b' { out.addByte(byte(0x08)); i += 2 }
+        else if e == 'f' { out.addByte(byte(0x0C)); i += 2 }
+        else if e == 'u' {
+            let h = hex4At(inner, i + 2)
+            if h < 0 { return false }
+            var cp = h
+            i += 6
+            if h >= 0xD800 && h <= 0xDBFF {
+                var lo = -1
+                if i + 1 < n && inner[i] == '\\' && inner[i + 1] == 'u' { lo = hex4At(inner, i + 2) }
+                if lo < 0xDC00 || lo > 0xDFFF { return false }
+                cp = 0x10000 + ((h - 0xD800) << 10) + (lo - 0xDC00)
+                i += 6
+            } else if h >= 0xDC00 && h <= 0xDFFF {
+                cp = 0xFFFD
+            }
+            appendUtf8Cp(out, cp)
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+// Unescapes a quoted JSON string literal rawQuoted (`"..."`) into out.
+pub fn unescapeInto(out: mut &str, rawQuoted: &str): bool {
+    let n = len(rawQuoted)
+    if n < 2 || rawQuoted[0] != '"' || rawQuoted[n - 1] != '"' { return false }
+    return unescapeContentInto(out, rawQuoted[1..n - 1])
+}
+
+// PostgreSQL jsonb key order comparison: shorter first, then lexicographical bytes.
+pub fn cmpJsonbKey(a: &str, b: &str): int {
+    if len(a) != len(b) { return if len(a) < len(b) { -1 } else { 1 } }
+    return a.cmp(b)
+}
+
+// Finds member `key` in the JSON object starting at s[objPos] == '{'.
+// If sortedJsonb is true, keys are unique and sorted by cmpJsonbKey so scan stops early.
+// For unsorted JSON, returns the LAST occurrence of a duplicate key.
+pub fn findField(s: &str, objPos: int, key: &str, sortedJsonb: bool): Span {
+    let n = len(s)
+    var k = skipSpaceAt(s, objPos + 1)
+    var found = noSpan()
+    if k < n && s[k] == '}' { return found }
+    let kn = len(key)
+    while true {
+        if k >= n || s[k] != '"' { return badSpan() }
+        let ke = skipStringAt(s, k)
+        if ke < 0 { return badSpan() }
+        let inner = s[k + 1..ke - 1]
+        var same = false
+        let hasBs = strings.indexOfByte(&inner, '\\', 0) >= 0
+        if !hasBs {
+            if len(inner) == kn && inner == key {
+                same = true
+            } else if sortedJsonb && cmpJsonbKey(&inner, key) > 0 {
+                return found
+            }
+        } else {
+            var un = ""
+            if !unescapeContentInto(mut &un, &inner) { return badSpan() }
+            if un == key {
+                same = true
+            } else if sortedJsonb && cmpJsonbKey(&un, key) > 0 {
+                return found
+            }
+        }
+        k = if ke < n && s[ke] == ':' { ke } else { skipSpaceAt(s, ke) }
+        if k >= n || s[k] != ':' { return badSpan() }
+        let vs = if k + 2 < n && s[k + 1] == ' ' && s[k + 2] > ' ' { k + 2 } else { skipSpaceAt(s, k + 1) }
+        let ve = skipValueAt(s, vs)
+        if ve < 0 { return badSpan() }
+        if same {
+            found = Span{a: vs, b: ve}
+            if sortedJsonb { return found }
+        }
+        k = if ve < n && (s[ve] == ',' || s[ve] == '}') { ve } else { skipSpaceAt(s, ve) }
+        if k < n && s[k] == ',' {
+            k = if k + 2 < n && s[k + 1] == ' ' && s[k + 2] == '"' { k + 2 } else { skipSpaceAt(s, k + 1) }
+            continue
+        }
+        if k < n && s[k] == '}' { return found }
+        return badSpan()
+    }
+    return found
+}
+
+// AVX2 backward search for the unescaped opening '"' of the string ending at s[q] == '"'.
+fn bwStrStartSimd(s: &str, q: int): int {
+    var k = q - 1
+    let vQ = VB.splat('"')
+    let vB = VB.splat('\\')
+    while k >= 31 {
+        let base = k - 31
+        let v = VB.load(s, base)
+        let qm = (v == vQ).bitmask()
+        if qm == u64(0) {
+            k = base - 1
+            continue
+        }
+        let bm = (v == vB).bitmask()
+        if bm == u64(0) {
+            let hiBit = 63 - qm.leadingZeros()
+            let p = base + hiBit
+            if hiBit > 0 || p == 0 || s[p - 1] != '\\' { return p }
+            var b = p - 1
+            while b >= 0 && s[b] == '\\' { b -= 1 }
+            if (p - 1 - b) % 2 == 0 { return p }
+            k = base - 1
+            continue
+        }
+        // Walk quote bits from high to low
+        var m = qm
+        while m != u64(0) {
+            let hiBit = 63 - m.leadingZeros()
+            let p = base + hiBit
+            var b = p - 1
+            while b >= 0 && s[b] == '\\' { b -= 1 }
+            if (p - 1 - b) % 2 == 0 { return p }
+            m = m & ~(u64(1) << hiBit)
+        }
+        k = base - 1
+    }
+    while k >= 0 {
+        if s[k] == '"' {
+            var b = k - 1
+            while b >= 0 && s[b] == '\\' { b -= 1 }
+            if (k - 1 - b) % 2 == 0 { return k }
+        }
+        k -= 1
+    }
+    return -1
+}
+
+fn bwWs(s: &str, i: int): int {
+    var k = i
+    while k >= 0 && WS_BYTE[int(s[k])] != 0 { k -= 1 }
+    return k
+}
+
+// Backward start of the value whose last byte is s[e], using AVX2 string skipping.
+fn bwValueStart(s: &str, e: int): int {
+    if e < 0 { return -1 }
+    let c = s[e]
+    if c == '"' { return bwStrStartSimd(s, e) }
+    if c == '}' || c == ']' {
+        var depth = 0
+        var k = e
+        while k >= 0 {
+            let d = s[k]
+            if d == '"' {
+                k = bwStrStartSimd(s, k)
+                if k < 0 { return -1 }
+            } else if d == '}' || d == ']' {
+                depth += 1
+            } else if d == '{' || d == '[' {
+                depth -= 1
+                if depth == 0 { return k }
+            }
+            k -= 1
+        }
+        return -1
+    }
+    var k = e
+    while k >= 0 && WORD_LUT[int(s[k])] != 0 { k -= 1 }
+    return if k < e { k + 1 } else { -1 }
+}
+
+// Finds member `key` scanning backward from the end of object s (useful for long keys in sorted jsonb,
+// and finds the last duplicate key immediately in unsorted JSON).
+pub fn findFieldBack(s: &str, key: &str, sortedJsonb: bool): Span {
+    var k = bwWs(s, len(s) - 1)
+    if k < 0 || s[k] != '}' { return badSpan() }
+    k = bwWs(s, k - 1)
+    if k >= 0 && s[k] == '{' { return noSpan() }
+    let kn = len(key)
+    while true {
+        let vs = bwValueStart(s, k)
+        if vs < 0 { return badSpan() }
+        let colon = bwWs(s, vs - 1)
+        if colon < 0 || s[colon] != ':' { return badSpan() }
+        let kq = bwWs(s, colon - 1)
+        if kq < 0 || s[kq] != '"' { return badSpan() }
+        let ks = bwStrStartSimd(s, kq)
+        if ks < 0 { return badSpan() }
+        let inner = s[ks + 1..kq]
+        var same = false
+        let hasBs = strings.indexOfByte(&inner, '\\', 0) >= 0
+        if !hasBs {
+            if len(inner) == kn && inner == key {
+                same = true
+            } else if sortedJsonb && cmpJsonbKey(&inner, key) < 0 {
+                return noSpan()
+            }
+        } else {
+            var un = ""
+            if !unescapeContentInto(mut &un, &inner) { return badSpan() }
+            if un == key {
+                same = true
+            } else if sortedJsonb && cmpJsonbKey(&un, key) < 0 {
+                return noSpan()
+            }
+        }
+        if same { return Span{a: vs, b: k + 1} }
+        k = bwWs(s, ks - 1)
+        if k >= 0 && s[k] == ',' {
+            k = bwWs(s, k - 1)
+            continue
+        }
+        if k >= 0 && s[k] == '{' { return noSpan() }
+        return badSpan()
+    }
+    return noSpan()
+}
+
+// Finds element `idx` (negative counts from the end) in the JSON array starting at s[arrPos] == '['.
+pub fn findIndex(s: &str, arrPos: int, idx: int): Span {
+    let n = len(s)
+    var k = skipSpaceAt(s, arrPos + 1)
+    if k < n && s[k] == ']' { return noSpan() }
+    if idx >= 0 {
+        var cur = 0
+        while true {
+            let ve = skipValueAt(s, k)
+            if ve < 0 { return badSpan() }
+            if cur == idx { return Span{a: k, b: ve} }
+            cur += 1
+            k = if ve < n && (s[ve] == ',' || s[ve] == ']') { ve } else { skipSpaceAt(s, ve) }
+            if k < n && s[k] == ',' {
+                k = if k + 2 < n && s[k + 1] == ' ' && s[k + 2] > ' ' { k + 2 } else { skipSpaceAt(s, k + 1) }
+                continue
+            }
+            if k < n && s[k] == ']' { return noSpan() }
+            return badSpan()
+        }
+    }
+    var spans: []Span = []
+    while true {
+        let ve = skipValueAt(s, k)
+        if ve < 0 { return badSpan() }
+        append(mut &spans, Span{a: k, b: ve})
+        k = if ve < n && (s[ve] == ',' || s[ve] == ']') { ve } else { skipSpaceAt(s, ve) }
+        if k < n && s[k] == ',' {
+            k = skipSpaceAt(s, k + 1)
+            continue
+        }
+        if k < n && s[k] == ']' { break }
+        return badSpan()
+    }
+    let p = len(spans) + idx
+    return if p >= 0 { spans[p] } else { noSpan() }
+}
+
+// Extracts every scalar value in raw JSON doc (as ->> gives it: strings unescaped, numbers/bools as written;
+// no nulls, no object keys). Strings containing escapes are also added to `escaped`.
+// AVX2-accelerated replacement for lexdb_json.docScalars.
+pub fn eachScalar(doc: &str, vals: mut &[]str, escaped: mut &[]str): bool {
+    let n = len(doc)
+    var i = 0
+    while i < n {
+        i = skipSpaceAt(doc, i)
+        if i >= n { break }
+        let c = doc[i]
+        if c == '"' {
+            let se = skipStringAt(doc, i)
+            if se < 0 { return false }
+            let k = skipSpaceAt(doc, se)
+            if k >= n || doc[k] != ':' {
+                let inner = doc[i + 1..se - 1]
+                if strings.indexOfByte(&inner, '\\', 0) >= 0 {
+                    var un = ""
+                    if !unescapeContentInto(mut &un, &inner) { return false }
+                    append(vals, un.clone())
+                    append(escaped, un)
+                } else {
+                    append(vals, inner.clone())
+                }
+            }
+            i = se
+            continue
+        }
+        if WORD_LUT[int(c)] != 0 {
+            var j = i + 1
+            while j < n && WORD_LUT[int(doc[j])] != 0 { j += 1 }
+            let t = doc[i..j]
+            if t != "null" { append(vals, t.clone()) }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    return true
+}
