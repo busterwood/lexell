@@ -38,21 +38,27 @@ What the TDS (SQL Server) door does on 67 core SQL tests translated from Postgre
 | crash | 4 | `char`, `date`, `timestamp`, `timestamptz` |
 | timeout | 0 | — |
 
-### Progress across passes (`lexdb_run` → `lexdb_run2` → `lexdb_run3`)
+### Progress across passes (`lexdb_run` → `lexdb_run2` → `lexdb_run3` → `lexdb_run4`)
 
-| metric | baseline | Tier 1 + 2 (`run2`) | Tier 3 (`run3`) | total delta |
-|---|---:|---:|---:|---:|
-| passing test files (of 67) | 18 | 24 | **26** | +8 (`+strings`, `+bit`, `+test_setup`, `+varchar`, `+case`, `+with`, `+limit`, ...) |
-| crashing test files | 4 | 0 | **0** | −4 (0 panics / 0 restarts) |
-| matching batches (of 7,136) | 5,826 (81.6%) | 6,234 (87.4%) | **6,458 (90.5%)** | +632 (+8.9 pp) |
-| lexdb-only errors | 613 | 203 | **168** | −445 (−73%; 76 of 168 are read-only views) |
-| quiet diffs | 354 | 381 | **275** | −79 |
-| missing errors | 139 | 124 | **69** | −70 (−50%) |
-| `Msg 195` missing functions | 49 | 0 | **0** | −49 |
-| `Msg 208` missing objects | 70 | 3 | **3** | −67 |
-| `Msg 241` date/time parse errors | 65 | 11 | **1** | −64 |
-| `Msg 8114` numeric parse errors | 37 | 8 | **8** | −29 |
-| `Msg 156` syntax errors | 14 | 3 | **3** | −11 |
+| metric | baseline | Tier 1 + 2 (`run2`) | Tier 3a (`run3`) | Tier 3b (`run4`) | total delta |
+|---|---:|---:|---:|---:|---:|
+| passing test files (of 67) | 18 | 24 | 26 | **26** | +8 (`+strings`, `+bit`, `+test_setup`, `+varchar`, `+case`, `+with`, `+limit`, ...) |
+| crashing test files | 4 | 0 | 0 | **0** | −4 (0 panics / 0 restarts) |
+| matching batches (of 7,136) | 5,826 (81.6%) | 6,234 (87.4%) | 6,458 (90.5%) | **6,505 (91.2%)** | +679 (+9.6 pp) |
+| lexdb-only errors | 613 | 203 | 168 | **162** | −451 (−74%; 76 of 162 are read-only views) |
+| quiet diffs | 354 | 381 | 275 | **236** | −118 (−33%) |
+| missing errors | 139 | 124 | 69 | **67** | −72 (−52%) |
+| `Msg 195` missing functions | 49 | 0 | 0 | **0** | −49 |
+| `Msg 208` missing objects | 70 | 3 | 3 | **3** | −67 |
+| `Msg 241` date/time parse errors | 65 | 11 | 1 | **1** | −64 |
+| `Msg 8114` numeric parse errors | 37 | 8 | 8 | **2** | −35 |
+| `Msg 156` syntax errors | 14 | 3 | 3 | **3** | −11 |
+
+Notes from `run4`:
+- `merge` quiet diffs dropped 20 → 3 after rejecting target-qualified refs in `WHEN NOT MATCHED` (`TS4104`).
+- `money` errors dropped 6 → 0 and quiet diffs 20 → 9 after parsing `$`/`,` in `money`/`smallmoney`.
+- `groupingsets` quiet diffs dropped 12 → 5 (the remaining 5 have no `ORDER BY`); `window`'s 24 `VAR`/`VARP`/`STDEV`/`STDEVP` diffs compute identical values to the 16th digit in reverse row order (no outer `ORDER BY`).
+- The `join` ~13s outlier is a single query (batch 316: `tenk1 × tenk1` 3-way `OR` join, 100M candidate pairs).
 
 | batch classification | count | share |
 |---|---:|---:|
