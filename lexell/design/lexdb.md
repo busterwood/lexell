@@ -13485,3 +13485,47 @@ block, ROLLBACK and COMMIT; a build stopped by a crash, its tree dropped at the 
 RESET, units and range); `exec_analyze`'s SHOW ALL. By hand: a master and a replica, an index of 300,000 entries
 built in pieces, the same answers on both. User documentation: docs/lexdb/bulk-load.md, "Building indexes on large
 tables"; the PostgreSQL SET and SHOW pages.
+
+### 9.155 Coarse-grained persistent skipping indexes (`minmax_multi`, `imprint`, `(diskPageNo, writeCkpt)`)
+
+On a 100M-row / 12 GB compressed table (~3.1M 4 KiB `T_ZLEAF` leaves), summarizing every leaf individually in RAM
+multiplies summary memory by ~250× relative to ClickHouse granules or PostgreSQL BRIN ranges (a single 2 KiB Bloom
+filter per leaf would take ~6 GB of RAM), and `d6bf4cd8` disabled disk persistence after finding that `diskPageNo` alone
+is reused across checkpoints (`exec_skip_reuse`) and that merging absent indexes into one shared array could treat a
+missing/saturated index as empty.
+
+- **Immutable `(diskPageNo, writeCkpt)` node identity (backwards-compatible):**
+  - `T_INTERNAL` pages (`lexdb_page.nodeBodyE` / `bodyPage` / `decodeChecked`) store RLE-encoded varint per-child
+    `writeCkpt` numbers after the child list whenever `b[13] = 1` (typically 3–5 bytes for a bulk-loaded internal node,
+    zero fanout loss; legacy `b[13] = 0` pages still decode cleanly with `ckpt = 0`, which conservatively never matches
+    persisted summaries).
+  - `Meta` embeds up to `META_INLINE_MAX_TREES = 240` `(tree, rootWriteCkpt)` pairs directly in bytes `[128..4096)` of
+    the `Meta` page (zero extra list pages), spilling to `Meta.rootCkpts` list pages only above 240 trees.
+  - `Store.ensureTreeCkpts(tree)` runs on `CREATE SKIPPING INDEX` and `ANALYZE` (outside a transaction block) to
+    checkpoint dirty roots or upgrade legacy `ckpt == 0` internal nodes without reading or recompressing clean data
+    leaves.
+- **Coarse granularity & bounded RAM (`lexdb_skip`):**
+  - `SkipMeta` (v2 metadata; `decMeta` reads both v1 and v2) carries `granularity` (`WITH (granularity = N)` or
+    `WITH (pages_per_range = N)`, `1..4096`; defaults: `64` for `minmax`/`minmax_multi`/`imprint`, `16` for
+    `bloom_filter`, `4` for `set`/`ngrambf`/`tokenbf`).
+  - Coarse indexes (`granularity > 1`) fold leaves into bounded parent-scoped staging accumulators during scans and
+    `buildAndPersistIndex` instead of retaining per-leaf `IdxSum`s in RAM.
+  - Non-saturated summaries persist in each index's companion B+tree `m.tree` keyed by 20-byte
+    `(disk: u64 BE, ckpt: u64 BE, chunkIdx: u32 BE)` (`WHOLE_CHUNK = 0x7fffffff` for whole-node summaries; Bloom
+    bitsets `>= 256 B` zstd-compressed via `lexdb_zip`), loaded lazily per queried index in `wantQuery` into per-index
+    `DiskMap`s where every absent slot defaults to `saturatedIdxSum`.
+  - `scanLeavesSkipMode` invokes `checkChunkSkipBar` inside internal nodes to jump across excluded `[ci .. ci + skip)`
+    leaf chunks without loading their pages from disk (supporting both `AND` and mixed-granularity `OR`).
+- **New compact methods:**
+  - `minmax_multi` (`brin_multi`): up to `max_ranges` (`2..64`, default `16`) sorted disjoint `[lo, hi]` intervals per
+    coarse range (int, date/time, text, JSON path), coalescing closest gaps (unsigned integer gap / longest common text
+    prefix) so outliers do not defeat gap pruning.
+  - `imprint`: 64-bit Column Imprint bitmask over `[minI, maxI]` (24 bytes/range, overflow-free `u64` binning and
+    conservative monoidal re-binning on rollup) for integer/date/time columns.
+
+**Tests:** `exec_skip_coarse` (first-query cold skipping verified with low `Store.stats().loads`, double-`UPDATE` page
+reuse + `ANALYZE` refresh, `minmax_multi` int/text gap pruning with outliers, `imprint` gap pruning, mixed-granularity
+`OR`, DML & MVCC `REPEATABLE READ` snapshot isolation, option errors), plus `exec_skip_index`, `exec_skip_json`,
+`exec_skip_like`, `exec_skip_reuse`, `exec_skip_token`, `exec_rt_filter`, `exec_oldformats`, `page_codec`, `store_drop`.
+User documentation: `LEXDB.md`, `docs/lexdb/skipping-indexes.md`, and the PostgreSQL / Oracle / SQL Server
+`CREATE INDEX` reference pages.

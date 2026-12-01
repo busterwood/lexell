@@ -8,13 +8,14 @@ Creates an index on one or more columns, or on an expression.
 
 ```
 CREATE [ UNIQUE ] INDEX [ schema. ] index
-    ON [ schema. ] table [ USING { btree | minmax | brin | set | bloom_filter | ngrambf | tokenbf } [ ( param [, ...] ) ] ]
+    ON [ schema. ] table [ USING { btree | minmax | brin | minmax_multi | brin_multi | imprint | set | bloom_filter | ngrambf | tokenbf } [ ( param [, ...] ) ] ]
     ( { column | expr } [ ASC | DESC ] [, { column | expr } [ ASC | DESC ] ]... )
     [ annotations_clause ]
 
 CREATE SKIPPING INDEX [ IF NOT EXISTS ] [ schema. ] index
     ON [ schema. ] table ( column )
-    [ USING { minmax | brin | set | bloom_filter | ngrambf | tokenbf } [ ( param [, ...] ) ] ]
+    [ USING { minmax | brin | minmax_multi | brin_multi | imprint | set | bloom_filter | ngrambf | tokenbf } [ ( param [, ...] ) ] ]
+    [ WITH ( option = value [, ...] ) ]
 
 DROP [ SKIPPING ] INDEX [ IF EXISTS ] [ schema. ] index
 
@@ -285,7 +286,7 @@ ORA-01418: specified index does not exist
 
 ### I. Data skipping indexes
 
-lexdb also supports hierarchical B+tree data skipping indexes (`minmax`/`brin`, `set(max_rows)`, `bloom_filter(bits_per_key, size_bytes, hashes)`, `ngrambf(n, size_bytes, hashes)`, `tokenbf(size_bytes, hashes)`, plus `WITH (...)` options) to prune subtrees on analytical equality, `IN`, range, and substring `LIKE` filters (also inside `OR`, when every branch has one) with zero OLTP write-path maintenance. `ngrambf` and `tokenbf` accept `WITH (case_insensitive = true)` to store ASCII-folded summaries. See [Data skipping indexes](../../skipping-indexes.md) for the full method and parameter reference.
+lexdb also supports coarse-grained persistent B+tree data skipping indexes (`minmax`/`brin`, `minmax_multi`/`brin_multi`, `imprint`, `set(max_rows)`, `bloom_filter(bits_per_key, size_bytes, hashes)`, `ngrambf(n, size_bytes, hashes)`, `tokenbf(size_bytes, hashes)`, plus `WITH (granularity = ..., pages_per_range = ..., max_ranges = ..., ...)` options) to prune subtrees and coarse leaf ranges on analytical equality, `IN`, range, and substring `LIKE` filters (also inside `OR`, when every branch has one) with zero OLTP write-path maintenance. `ngrambf` and `tokenbf` accept `WITH (case_insensitive = true)` to store ASCII-folded summaries. See [Data skipping indexes](../../skipping-indexes.md) for the full method and parameter reference.
 
 <!-- example: oracle -->
 ```sql

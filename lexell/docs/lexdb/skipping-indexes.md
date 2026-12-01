@@ -13,8 +13,8 @@ entire subtrees can be skipped in one check). That gives you three practical adv
   high-cardinality filters across wide tables.
 
 Data skipping works identically across the PostgreSQL, Oracle (TNS), and SQL Server (TDS) doors and respects MVCC
-snapshot isolation. Summaries are kept in memory: `CREATE INDEX` makes them, and after a restart the first scan of a
-table makes them again.
+snapshot isolation. Coarse-grained summaries are persisted on disk (keyed by each clean node's exact `(page, checkpoint)`
+write epoch) so cold restarts skip excluded subtrees and ranges from the very first query without reading data pages.
 
 ## What you already get for free (automatic zone maps)
 
@@ -47,6 +47,8 @@ With zero configuration, lexdb automatically skips non-matching subtrees and blo
 |---|---|
 | `WHERE created_at BETWEEN ...` or `WHERE amount > 1000` (numeric/date) | **None needed** (automatic zone maps already handle it) |
 | `WHERE code BETWEEN 'US-001' AND 'US-099'` (clustered/ordered **text**) | **`minmax`** (alias `brin`) |
+| `WHERE amount BETWEEN 200 AND 300` or text ranges on data with **outliers / multiple clusters** | **`minmax_multi`** (alias `brin_multi`) |
+| `WHERE val BETWEEN ...` on **gapped / skewed numeric** columns (64-bit bin bitmask, ~24 B/range) | **`imprint`** |
 | `WHERE status = 'failed'` or `WHERE country IN ('JP', 'KR')` (**few distinct values** per block, unsorted) | **`set`** |
 | `WHERE user_id = 435090932899640449` or `WHERE trace_id = '...'` (**many distinct values**, exact `=` / `IN`) | **`bloom_filter`** (alias `bloom`) |
 | `WHERE url LIKE '%google%'` or `WHERE title ILIKE '%error%'` (**any substring** match in text) | **`ngrambf`** |
@@ -55,27 +57,64 @@ With zero configuration, lexdb automatically skips non-matching subtrees and blo
 Conditions joined by `OR` can use skipping indexes too, as long as every branch of the `OR` has a condition one of the
 table's indexes (or the automatic zone maps) can check — see [OR conditions](#or-conditions).
 
-## The five index types explained
+## The seven index types explained
 
 ### 1. `minmax` (alias `brin`) — ranges on clustered data
 
-**What it stores:** Only the smallest and largest value in each block (and the combined min/max of each parent subtree).
+**What it stores:** Only the smallest and largest value in each coarse block range (and the combined min/max of each parent subtree).
 
 **When it helps:**
 - **Text columns with natural ordering or clustering**, such as ISO timestamp strings (`'2026-11-26T...'`), sequential
   invoice/order numbers (`'INV-000142'`), or data loaded grouped by region or tenant. Automatic zone maps cover numbers
   and dates, so `minmax` brings the same range and Top-N pruning to `text` / `varchar` / `nvarchar` columns.
 
-**When it does not help:** Randomly shuffled values (like random UUIDs or hashed IDs). If every block contains values
-spanning from `'000...'` to `'fff...'`, the min/max range covers everything and nothing can be skipped.
+**When it does not help:** Randomly shuffled values (like random UUIDs or hashed IDs), or clustered data with occasional
+outliers in every block (use `minmax_multi` or `imprint` below instead).
 
 ```sql
-CREATE SKIPPING INDEX ix_logs_iso_ts ON app_logs (iso_timestamp) USING minmax;
+CREATE SKIPPING INDEX ix_logs_iso_ts ON app_logs (iso_timestamp) USING minmax WITH (pages_per_range = 64);
 -- Helps: WHERE iso_timestamp >= '2026-11-20' AND iso_timestamp < '2026-11-21'
 -- Helps: ORDER BY iso_timestamp DESC LIMIT 50
 ```
 
-### 2. `set` — low-cardinality columns (even when unsorted)
+### 2. `minmax_multi` (alias `brin_multi`) — outlier-tolerant multi-range bounds
+
+**What it stores:** Up to `max_ranges` (default `16`, configurable `2..64`) sorted disjoint `[min, max]` sub-intervals per
+coarse block range (default `granularity = 64` leaves). When a range accumulates more intervals than `max_ranges`, the two
+closest adjacent intervals merge automatically (smallest numeric gap or longest common text prefix).
+
+**When it helps:**
+- **Clustered data with outliers or multi-tenant/interleaved loads** where plain `minmax` fails. For example, if every
+  block holds normal values in `0..1000` and `1000000..1001000` plus one sentinel outlier at `-5000000` and `+5000000`,
+  plain `minmax` spans `[-5000000, +5000000]` and skips nothing, whereas `minmax_multi` keeps the clusters separate and
+  skips queries in the empty gaps (`WHERE val BETWEEN 200000 AND 300000`).
+- Works on integers, dates, times, timestamps, text columns, and JSON paths (`((data ->> 'key'))`).
+
+```sql
+CREATE INDEX ix_orders_amt_mmm ON orders USING minmax_multi (amount) WITH (max_ranges = 16, pages_per_range = 64);
+-- Helps: WHERE amount BETWEEN 200000 AND 300000
+-- Helps: WHERE amount = 250000
+```
+
+### 3. `imprint` — 64-bit Column Imprints for gapped numeric data
+
+**What it stores:** `[min, max]` plus a **64-bit bin bitmask** partitioning `[min, max]` into 64 equal-width bins (24 bytes
+per coarse range, default `granularity = 64` leaves). When rolling up across internal B+tree nodes, set bits are
+conservatively re-binned into the parent's wider `[min, max]` range with zero false negatives.
+
+**When it helps:**
+- **Very wide tables with skewed, sparse, or gapped numeric/date/timestamp columns** where you want maximum compression
+  (~1 MB on 100M rows) while still pruning range, equality, and `IN` predicates inside `[min, max]`.
+
+**When it does not help:** Text columns (refused with `0A000`), or uniformly dense values filling all 64 bins of every block.
+
+```sql
+CREATE INDEX ix_events_val_imp ON events USING imprint (val) WITH (granularity = 64);
+-- Helps: WHERE val BETWEEN 2500000 AND 3500000
+-- Helps: WHERE val = 250000
+```
+
+### 4. `set` — low-cardinality columns (even when unsorted)
 
 **What it stores:** The exact set of distinct values present in each block, up to `max_rows` (default `32`). If a block
 has more than `max_rows` distinct values, that block is marked saturated and skipped checks conservatively fall back
@@ -98,7 +137,7 @@ CREATE SKIPPING INDEX ix_events_status ON events (status) USING set WITH (max_ro
 -- Helps: WHERE status IN ('failed', 'timeout')
 ```
 
-### 3. `bloom_filter` (alias `bloom`) — needle-in-a-haystack equality lookups
+### 5. `bloom_filter` (alias `bloom`) — needle-in-a-haystack equality lookups
 
 **What it stores:** A fixed-size Bloom filter bitset per block (and bitwise-OR'd into parent subtrees). A Bloom filter
 can guarantee "this value is **definitely not** in this block" (zero false negatives) with only a small chance of a
@@ -121,7 +160,7 @@ CREATE INDEX hits_uid_bf ON hits USING bloom_filter (userid);
 -- Helps: WHERE userid IN (101, 202, 303)
 ```
 
-### 4. `ngrambf` (alias `ngrambf_v1`) — substring search (`LIKE '%...%'`)
+### 6. `ngrambf` (alias `ngrambf_v1`) — substring search (`LIKE '%...%'`)
 
 **What it stores:** A Bloom filter containing every `n`-character sliding substring (default `n = 3`, trigrams) of the
 text values in the block. For example, `'google'` inserts `'goo'`, `'oog'`, `'ogl'`, and `'gle'`. When you query
@@ -156,7 +195,7 @@ CREATE SKIPPING INDEX hits_url_ng ON hits (url) USING ngrambf(3, 2048, 3);
 -- Helps: WHERE url LIKE '%/checkout/%'
 ```
 
-### 5. `tokenbf` (alias `tokenbf_v1`) — whole-word / keyword search in long text
+### 7. `tokenbf` (alias `tokenbf_v1`) — whole-word / keyword search in long text
 
 **What it stores:** A Bloom filter of **whole alphanumeric tokens** split on non-alphanumeric separators (spaces,
 punctuation, slashes, hyphens). For example, `'https://news.example.com/checkout/error-503'` indexes the tokens
@@ -317,7 +356,8 @@ with explicit `minmax`, `set`, and `bloom_filter` skipping indexes (**7.68×** f
 A skipping index can summarise JSON documents in two ways (PostgreSQL door):
 
 - **A path's text:** `CREATE INDEX ... USING bloom_filter ((data ->> 'did'))`, or a nested path
-  (`(data -> 'commit' ->> 'text')`), with any of the five methods. A condition on the same path uses it: `=`, `<>`, `<`,
+  (`(data -> 'commit' ->> 'text')`), with any of the six text-capable methods (`minmax`, `minmax_multi`, `set`,
+  `bloom_filter`, `ngrambf`, `tokenbf`). A condition on the same path uses it: `=`, `<>`, `<`,
   `<=`, `>`, `>=` with a text constant, `LIKE` and `ILIKE` (`ngrambf`, `tokenbf`), and `has_token`.
 - **The whole column:** `bloom_filter`, `ngrambf` or `tokenbf` on a `json` or `jsonb` column itself summarise every
   value in its documents, so one index serves a condition on **any** path: `data ->> 'kind' = 'x'`,
@@ -391,11 +431,13 @@ Constraints:
 
 | Method (aliases) | Positional parameters & defaults | `WITH (...)` options | Valid bounds | Supported types | Predicates pruned |
 |---|---|---|---|---|---|
-| `minmax` (`brin`) | none | none | — | integer, date, time, timestamp, `text`/`varchar`/`nvarchar` | `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, dynamic Top-N |
-| `set` | `(max_rows)` — default `32` | `max_rows` | `1..4096` | integer, date, time, timestamp, `text`/`varchar`/`nvarchar` | `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, `LIKE` (case-sensitive text) |
-| `bloom_filter` (`bloom`) | `(bits_per_key, size_bytes, hashes)` — default `(10, 2048, 3)` | `bits_per_key`, `size` / `size_bytes`, `hashes` | `size`: `64..65536`, `hashes`: `1..8` | integer, date, time, timestamp, `text`/`varchar`/`nvarchar` | `=`, `IN`, `OR` of equalities |
-| `ngrambf` (`ngrambf_v1`) | `(n, size_bytes, hashes)` — default `(3, 2048, 3)` | `n` / `ngram`, `size` / `size_bytes`, `hashes`, `case_insensitive` | `n`: `2..8`, `size`: `128..65536`, `hashes`: `1..8` | `text`/`varchar`/`nvarchar` | `=`, `IN`, `LIKE`, `ILIKE` (any literal piece of length `>= n`; case-insensitive on `COLL_CI` or `case_insensitive`), `has_token`, `~` / `regexp_like` (their literal runs) |
-| `tokenbf` (`tokenbf_v1`) | `(size_bytes, hashes)` — default `(2048, 3)` | `size` / `size_bytes`, `hashes`, `case_insensitive` | `size`: `128..65536`, `hashes`: `1..8` | `text`/`varchar`/`nvarchar` | `=`, `IN`, `LIKE` (complete alphanumeric tokens; case-insensitive on `COLL_CI` or `case_insensitive`), `ILIKE` (tokens of digits; every token with `case_insensitive`), `has_token` / `has_token_ci`, `~` / `~*` / `regexp_like` (whole tokens next to a word boundary) |
+| `minmax` (`brin`) | none | `granularity` / `pages_per_range` (default `64`) | `granularity`: `1..4096` | integer, date, time, timestamp, `text`/`varchar`/`nvarchar` | `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, dynamic Top-N |
+| `minmax_multi` (`brin_multi`) | `(max_ranges)` — default `16` | `max_ranges`, `granularity` / `pages_per_range` (default `64`) | `max_ranges`: `2..64`, `granularity`: `1..4096` | integer, date, time, timestamp, `text`/`varchar`/`nvarchar`, JSON path | `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, dynamic Top-N (prunes gaps between clusters even with outliers) |
+| `imprint` | none | `granularity` / `pages_per_range` (default `64`) | `granularity`: `1..4096` | integer, date, time, timestamp | `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, dynamic Top-N (64-bit bin bitmask over `[min, max]`) |
+| `set` | `(max_rows)` — default `32` | `max_rows`, `granularity` / `pages_per_range` (default `4`) | `max_rows`: `1..4096`, `granularity`: `1..4096` | integer, date, time, timestamp, `text`/`varchar`/`nvarchar` | `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, `LIKE` (case-sensitive text) |
+| `bloom_filter` (`bloom`) | `(bits_per_key, size_bytes, hashes)` — default `(10, 2048, 3)` | `bits_per_key`, `size` / `size_bytes`, `hashes`, `granularity` / `pages_per_range` (default `16`) | `size`: `64..65536`, `hashes`: `1..8`, `granularity`: `1..4096` | integer, date, time, timestamp, `text`/`varchar`/`nvarchar` | `=`, `IN`, `OR` of equalities |
+| `ngrambf` (`ngrambf_v1`) | `(n, size_bytes, hashes)` — default `(3, 2048, 3)` | `n` / `ngram`, `size` / `size_bytes`, `hashes`, `case_insensitive`, `granularity` / `pages_per_range` (default `4`) | `n`: `2..8`, `size`: `128..65536`, `hashes`: `1..8`, `granularity`: `1..4096` | `text`/`varchar`/`nvarchar` | `=`, `IN`, `LIKE`, `ILIKE` (any literal piece of length `>= n`; case-insensitive on `COLL_CI` or `case_insensitive`), `has_token`, `~` / `regexp_like` (their literal runs) |
+| `tokenbf` (`tokenbf_v1`) | `(size_bytes, hashes)` — default `(2048, 3)` | `size` / `size_bytes`, `hashes`, `case_insensitive`, `granularity` / `pages_per_range` (default `4`) | `size`: `128..65536`, `hashes`: `1..8`, `granularity`: `1..4096` | `text`/`varchar`/`nvarchar` | `=`, `IN`, `LIKE` (complete alphanumeric tokens; case-insensitive on `COLL_CI` or `case_insensitive`), `ILIKE` (tokens of digits; every token with `case_insensitive`), `has_token` / `has_token_ci`, `~` / `~*` / `regexp_like` (whole tokens next to a word boundary) |
 
 All of these predicates are also pruned inside an `OR` when every branch has one (see [OR conditions](#or-conditions)).
 
@@ -416,9 +458,10 @@ column has slightly more than 32 distinct values per block (for example `max_row
   summaries are ignored immediately and refreshed lazily on the next scan or eagerly on `ANALYZE`.
 - **MVCC safety:** Each B+tree node tracks the commit sequence of the last mutation in its subtree, so `REPEATABLE READ`
   and `SERIALIZABLE` snapshots only consult summaries that are guaranteed consistent with the reader's snapshot.
-- **Restarts and lifecycle:** summaries are kept in memory, made by `CREATE [SKIPPING] INDEX` and by scans as they
-  read a table's blocks. After a restart the first scan of a table reads its blocks and makes their summaries; the
-  scans after it skip. (Summaries are not kept on disk: a page's number is given to other data once the page is freed,
-  so a summary kept by page number could describe rows that are no longer there.) `TRUNCATE TABLE` clears summaries,
-  `DROP TABLE` drops them, and `CREATE`/`DROP` skipping indexes are fully transactional (`ROLLBACK` restores the
-  previous state).
+- **Restarts and lifecycle:** Coarse-grained summaries (grouped per `granularity` / `pages_per_range` leaf pages and rolled
+  up to internal B+tree nodes) are persisted in each index's companion B+tree keyed by `(diskPageNo, writeCkpt)` — the
+  immutable checkpoint epoch that wrote each page (stored RLE-compressed in internal pages and inline in `Meta`). Because
+  reused pages always receive a strictly newer `writeCkpt`, stale summaries can never match rewritten data; unmodified
+  subtrees keep their persisted summaries across restarts and incremental writes, and `ANALYZE` refreshes persisted
+  summaries for modified subtrees. `TRUNCATE TABLE` clears summaries, `DROP TABLE` drops them, and `CREATE`/`DROP`
+  skipping indexes are fully transactional (`ROLLBACK` restores the previous state).

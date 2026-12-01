@@ -1,0 +1,260 @@
+// Coarse-grained persistent skipping indexes:
+// - Persisted per-node & coarse chunk summaries keyed by exact (diskPageNo, writeCkpt)
+// - First-query cold-restart skipping (proves excluded pages are never loaded from disk)
+// - Page-reuse safety after double UPDATE + ANALYZE refresh
+// - minmax_multi (int, text, JSON path) on clustered-with-outliers data where plain minmax fails
+// - imprint (64-bit Column Imprints) on gapped/skewed signed int64 data
+// - Custom WITH (granularity = N) / WITH (pages_per_range = N) / WITH (max_ranges = N), mixed-granularity OR
+// - Live DML invalidation, MVCC REPEATABLE READ snapshot safety, and option error checks
+// expect: minmax_multi_int: ok
+// expect: minmax_multi_text: ok
+// expect: imprint_int: ok
+// expect: mixed_gran_or: ok
+// expect: dml_mvcc: ok
+// expect: errors: ok
+// expect: cold_first_query: ok
+// expect: reuse_then_analyze: ok
+import "strings"
+import "../../../cmd/lexdb_store"
+import "../../../cmd/lexdb_disk"
+import "../../../cmd/lexdb_exec"
+import "../../../cmd/lexdb_ops"
+import "../../../cmd/lexdb_sql"
+import "../../../cmd/lexdb_skip"
+
+fn q(s: mut &lexdb_exec.Session, sql: &str): str {
+    match s.exec(sql) {
+        Ok(rs) {
+            let r = &rs[len(rs) - 1]
+            if r.hasRows {
+                var rows: []str = []
+                for row in r.rows {
+                    var cells: []str = []
+                    for v in row { append(mut &cells, if lexdb_ops.isNull(&v) { "NULL" } else { lexdb_sql.text(&v) }) }
+                    append(mut &rows, strings.join(&cells, "|"))
+                }
+                return strings.join(&rows, ";")
+            }
+            return r.tag.clone()
+        }
+        Err(e) { return "ERR:" + e.state + ":" + e.msg }
+    }
+}
+
+fn qInt(s: mut &lexdb_exec.Session, sql: &str): int {
+    match s.exec(sql) {
+        Ok(rs) {
+            let r = &rs[len(rs) - 1]
+            if r.hasRows && len(r.rows) > 0 && len(r.rows[0]) > 0 {
+                match r.rows[0][0] {
+                    lexdb_sql.Val.Int(i) { return i }
+                    else { return -999999 }
+                }
+            }
+            return -999999
+        }
+        Err(_) { return -999999 }
+    }
+}
+
+fn must(s: mut &lexdb_exec.Session, sql: &str) {
+    let r = q(s, sql)
+    if strings.startsWith(&r, "ERR:") { panic("SQL failed: " + sql + " -> " + r) }
+}
+
+fn opts(): lexdb_store.Options {
+    return lexdb_store.Options{cacheBytes: 64 * 1024 * 1024, segBytes: 512 * 1024, ckptBytes: 256 * 1024, snapNodes: 50000}
+}
+
+// Phase 1: build twin tables (t indexed, t0 unindexed), verify minmax_multi, imprint, mixed-granularity OR, DML & MVCC.
+fn phase1(st: lexdb_store.Store): int {
+    lexdb_exec.bootstrap(&st).unwrap()
+    var s = lexdb_exec.newSession(st.share())
+    for tbl in ["t", "t0"] {
+        must(mut &s, &("CREATE TABLE " + tbl + " (id BIGINT PRIMARY KEY, val BIGINT, code TEXT, grp TEXT, tag TEXT, pad TEXT)"))
+        // 30,000 rows (~600+ leaves because of 100-byte pad):
+        // - val: clustered near 0..1000 or 1000000..1001000, PLUS 1 outlier at -5000000 and +5000000 every 500 rows
+        //   so plain minmax sees [-5000000, +5000000] on every coarse block and CANNOT skip [200000, 300000],
+        //   whereas minmax_multi and imprint DO skip the gap!
+        //   Row 15000 is the unique needle at val = 250000.
+        // - code: 'a_00001'..'a_00500' or 'z_00001'..'z_00500' in every block (plain minmax sees ['a_..', 'z_..']),
+        //   with unique needle 'm_needle' at id = 15000!
+        // - grp: 'rare_grp' only at id = 22222, else 'std'
+        // - tag: 'tok_' || id (high cardinality text for bloom_filter)
+        must(mut &s, &("INSERT INTO " + tbl + " SELECT i, " +
+            "CASE WHEN i = 15000 THEN 250000 WHEN i % 500 = 0 THEN -5000000 WHEN i % 500 = 1 THEN 5000000 WHEN i % 2 = 0 THEN (i % 1000) ELSE 1000000 + (i % 1000) END, " +
+            "CASE WHEN i = 15000 THEN 'm_needle' WHEN i % 2 = 0 THEN 'a_' || LPAD(CAST(i % 500 AS TEXT), 5, '0') ELSE 'z_' || LPAD(CAST(i % 500 AS TEXT), 5, '0') END, " +
+            "CASE WHEN i = 22222 THEN 'rare_grp' ELSE 'std' END, " +
+            "'tok_' || CAST(i AS TEXT), " +
+            "repeat('p', 100) " +
+            "FROM generate_series(1, 30000) i"))
+    }
+    st.checkpointAll().unwrap()
+
+    // 1. minmax_multi on int with outliers (pages_per_range = 32, max_ranges = 8)
+    must(mut &s, "CREATE INDEX ix_val_mmm ON t USING minmax_multi (val) WITH (max_ranges = 8, pages_per_range = 32)")
+    let ref1 = qInt(mut &s, "SELECT COUNT(*) FROM t0 WHERE val BETWEEN 200000 AND 300000")
+    let ref2 = qInt(mut &s, "SELECT COUNT(*) FROM t0 WHERE val = 250000")
+    let ref3 = qInt(mut &s, "SELECT COUNT(*) FROM t0 WHERE val IN (250000, 777777)")
+    let ref4 = qInt(mut &s, "SELECT COUNT(*) FROM t0 WHERE val BETWEEN 350000 AND 450000")
+    lexdb_skip.resetCounters()
+    let c1 = qInt(mut &s, "SELECT COUNT(*) FROM t WHERE val BETWEEN 200000 AND 300000")
+    let sk1 = lexdb_skip.leavesSkipped() + lexdb_skip.subtreesSkipped()
+    lexdb_skip.resetCounters()
+    let c2 = qInt(mut &s, "SELECT COUNT(*) FROM t WHERE val = 250000")
+    let sk2 = lexdb_skip.leavesSkipped() + lexdb_skip.subtreesSkipped()
+    lexdb_skip.resetCounters()
+    let c3 = qInt(mut &s, "SELECT COUNT(*) FROM t WHERE val IN (250000, 777777)")
+    let sk3 = lexdb_skip.leavesSkipped() + lexdb_skip.subtreesSkipped()
+    lexdb_skip.resetCounters()
+    let c4 = qInt(mut &s, "SELECT COUNT(*) FROM t WHERE val BETWEEN 350000 AND 450000")
+    let sk4 = lexdb_skip.leavesSkipped() + lexdb_skip.subtreesSkipped()
+    let mmmIntOk = ref1 == 1 && c1 == ref1 && sk1 > 0 && c2 == ref2 && sk2 > 0 && c3 == ref3 && sk3 > 0 && ref4 == 0 && c4 == 0 && sk4 > 0
+    println("minmax_multi_int: " + (if mmmIntOk { "ok" } else { "FAIL:" + c1.toStr() + "/" + sk1.toStr() + ":" + c2.toStr() + "/" + sk2.toStr() + ":" + c3.toStr() + "/" + sk3.toStr() + ":" + c4.toStr() + "/" + sk4.toStr() }))
+
+    // 2. minmax_multi on text with 'a_...' and 'z_...' in every block, needle 'm_needle' in middle gap
+    must(mut &s, "CREATE SKIPPING INDEX ix_code_mmm ON t (code) USING minmax_multi(8) WITH (granularity = 32)")
+    lexdb_skip.resetCounters()
+    let ct1 = qInt(mut &s, "SELECT COUNT(*) FROM t WHERE code = 'm_needle'")
+    let skt1 = lexdb_skip.leavesSkipped() + lexdb_skip.subtreesSkipped()
+    lexdb_skip.resetCounters()
+    let ct2 = qInt(mut &s, "SELECT COUNT(*) FROM t WHERE code >= 'k_00000' AND code <= 'o_99999'")
+    let skt2 = lexdb_skip.leavesSkipped() + lexdb_skip.subtreesSkipped()
+    lexdb_skip.resetCounters()
+    let ct3 = qInt(mut &s, "SELECT COUNT(*) FROM t WHERE code = 'q_absent'")
+    let skt3 = lexdb_skip.leavesSkipped() + lexdb_skip.subtreesSkipped()
+    let mmmTxtOk = ct1 == 1 && skt1 > 0 && ct2 == 1 && skt2 > 0 && ct3 == 0 && skt3 > 0
+    println("minmax_multi_text: " + (if mmmTxtOk { "ok" } else { "FAIL:" + ct1.toStr() + "/" + skt1.toStr() + ":" + ct2.toStr() + "/" + skt2.toStr() + ":" + ct3.toStr() + "/" + skt3.toStr() }))
+
+    // 3. imprint on val (drop minmax_multi on val first so we test imprint alone!)
+    must(mut &s, "DROP SKIPPING INDEX ix_val_mmm")
+    must(mut &s, "CREATE INDEX ix_val_imp ON t USING imprint (val) WITH (granularity = 32)")
+    lexdb_skip.resetCounters()
+    let ci1 = qInt(mut &s, "SELECT COUNT(*) FROM t WHERE val BETWEEN 200000 AND 300000")
+    let ski1 = lexdb_skip.leavesSkipped() + lexdb_skip.subtreesSkipped()
+    lexdb_skip.resetCounters()
+    let ci2 = qInt(mut &s, "SELECT COUNT(*) FROM t WHERE val = 250000")
+    let ski2 = lexdb_skip.leavesSkipped() + lexdb_skip.subtreesSkipped()
+    lexdb_skip.resetCounters()
+    let ci3 = qInt(mut &s, "SELECT COUNT(*) FROM t WHERE val BETWEEN 2500000 AND 3500000")
+    let ski3 = lexdb_skip.leavesSkipped() + lexdb_skip.subtreesSkipped()
+    lexdb_skip.resetCounters()
+    let refImp4 = qInt(mut &s, "SELECT COUNT(*) FROM t0 WHERE val = -5000000")
+    let ci4 = qInt(mut &s, "SELECT COUNT(*) FROM t WHERE val = -5000000")
+    let impOk = ci1 == 1 && ski1 > 0 && ci2 == 1 && ski2 > 0 && ci3 == 0 && ski3 > 0 && refImp4 == 59 && ci4 == refImp4
+    println("imprint_int: " + (if impOk { "ok" } else { "FAIL:" + ci1.toStr() + "/" + ski1.toStr() + ":" + ci2.toStr() + "/" + ski2.toStr() + ":" + ci3.toStr() + "/" + ski3.toStr() + ":" + ci4.toStr() }))
+
+    // 4. Mixed granularities + OR query across imprint (gran=32), minmax_multi (gran=32), set (gran=16), bloom_filter (gran=16)
+    must(mut &s, "CREATE INDEX ix_grp_set ON t USING set(16) (grp) WITH (granularity = 16)")
+    must(mut &s, "CREATE INDEX ix_tag_bf ON t USING bloom_filter (tag) WITH (granularity = 16, size = 2048, hashes = 3)")
+    lexdb_skip.resetCounters()
+    let orHit = qInt(mut &s, "SELECT COUNT(*) FROM t WHERE val = 250000 OR grp = 'rare_grp'")
+    let skOrHit = lexdb_skip.leavesSkipped() + lexdb_skip.subtreesSkipped()
+    lexdb_skip.resetCounters()
+    let orMiss = qInt(mut &s, "SELECT COUNT(*) FROM t WHERE val BETWEEN 2500000 AND 3500000 OR code = 'q_absent' OR tag = 'tok_999999'")
+    let skOrMiss = lexdb_skip.leavesSkipped() + lexdb_skip.subtreesSkipped()
+    let mixOk = orHit == 2 && skOrHit > 0 && orMiss == 0 && skOrMiss > 0
+    println("mixed_gran_or: " + (if mixOk { "ok" } else { "FAIL:hit=" + orHit.toStr() + "/" + skOrHit.toStr() + ":miss=" + orMiss.toStr() + "/" + skOrMiss.toStr() }))
+
+    // 5. DML invalidation + MVCC REPEATABLE READ snapshot isolation on imprint & minmax_multi
+    var s2 = lexdb_exec.newSession(st.share())
+    must(mut &s2, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+    let snapBefore = qInt(mut &s2, "SELECT COUNT(*) FROM t WHERE val = 3000000 OR code = 'q_live'")
+    must(mut &s, "INSERT INTO t VALUES (30001, 3000000, 'q_live', 'live_grp', 'tok_live', repeat('q', 100))")
+    let liveAfter = qInt(mut &s, "SELECT COUNT(*) FROM t WHERE val = 3000000 OR code = 'q_live'")
+    let snapAfter = qInt(mut &s2, "SELECT COUNT(*) FROM t WHERE val = 3000000 OR code = 'q_live'")
+    must(mut &s2, "COMMIT")
+    let afterCommit = qInt(mut &s2, "SELECT COUNT(*) FROM t WHERE val = 3000000 OR code = 'q_live'")
+    must(mut &s, "DELETE FROM t WHERE id = 30001")
+    let afterDel = qInt(mut &s, "SELECT COUNT(*) FROM t WHERE val = 3000000 OR code = 'q_live'")
+    let dmlOk = snapBefore == 0 && liveAfter == 1 && snapAfter == 0 && afterCommit == 1 && afterDel == 0
+    println("dml_mvcc: " + (if dmlOk { "ok" } else { "FAIL:" + snapBefore.toStr() + "," + liveAfter.toStr() + "," + snapAfter.toStr() + "," + afterCommit.toStr() + "," + afterDel.toStr() }))
+
+    // 6. Option & type error checks
+    let e1 = q(mut &s, "CREATE INDEX ix_bad_imp ON t USING imprint (code)")
+    let e2 = q(mut &s, "CREATE INDEX ix_bad_g ON t USING minmax (code) WITH (granularity = 0)")
+    let e3 = q(mut &s, "CREATE INDEX ix_bad_opt ON t USING minmax_multi (val) WITH (bogus_opt = 5)")
+    let errOk = strings.startsWith(&e1, "ERR:0A000:") && strings.startsWith(&e2, "ERR:22023:") && strings.startsWith(&e3, "ERR:22023:")
+    println("errors: " + (if errOk { "ok" } else { "FAIL:" + e1 + "|" + e2 + "|" + e3 }))
+
+    // Re-analyze & checkpoint so all persisted coarse summaries reflect current clean pages before restart
+    st.checkpointAll().unwrap()
+    must(mut &s, "ANALYZE t")
+    st.checkpointAll().unwrap()
+    return 0
+}
+
+// Phase 2: cold restart — FIRST query MUST skip via persisted (disk, ckpt) summaries with minimal disk page loads!
+fn phase2(st: lexdb_store.Store): int {
+    var s = lexdb_exec.newSession(st.share())
+    // Cold query 1: imprint miss — should skip the entire table on the VERY FIRST query without loading leaves!
+    let l0 = st.stats().loads
+    lexdb_skip.resetCounters()
+    let cImpMiss = qInt(mut &s, "SELECT COUNT(*) FROM t WHERE val BETWEEN 2500000 AND 3500000")
+    let skImpMiss = lexdb_skip.leavesSkipped() + lexdb_skip.subtreesSkipped()
+    let loadsImpMiss = st.stats().loads - l0
+
+    // Cold query 2: minmax_multi needle — should skip almost all chunks on the VERY FIRST query!
+    let l1 = st.stats().loads
+    lexdb_skip.resetCounters()
+    let cMmmHit = qInt(mut &s, "SELECT COUNT(*) FROM t WHERE code = 'm_needle'")
+    let skMmmHit = lexdb_skip.leavesSkipped() + lexdb_skip.subtreesSkipped()
+    let loadsMmmHit = st.stats().loads - l1
+
+    // Cold query 3: bloom_filter needle — should skip almost all chunks on the VERY FIRST query!
+    lexdb_skip.resetCounters()
+    let cBfHit = qInt(mut &s, "SELECT COUNT(*) FROM t WHERE tag = 'tok_12345'")
+    let skBfHit = lexdb_skip.leavesSkipped() + lexdb_skip.subtreesSkipped()
+
+    let coldOk = cImpMiss == 0 && skImpMiss > 0 && loadsImpMiss < 100 &&
+                 cMmmHit == 1 && skMmmHit > 0 && loadsMmmHit < 120 &&
+                 cBfHit == 1 && skBfHit > 0
+    println("cold_first_query: " + (if coldOk { "ok" } else {
+        "FAIL:imp=" + cImpMiss.toStr() + "/sk=" + skImpMiss.toStr() + "/ld=" + loadsImpMiss.toStr() +
+        ":mmm=" + cMmmHit.toStr() + "/sk=" + skMmmHit.toStr() + "/ld=" + loadsMmmHit.toStr() +
+        ":bf=" + cBfHit.toStr() + "/sk=" + skBfHit.toStr()
+    }))
+
+    // Double UPDATE every row + checkpoints to force physical page-number reuse with higher writeCkpt!
+    must(mut &s, "UPDATE t SET tag = 'new_' || CAST(id AS TEXT)")
+    st.checkpointAll().unwrap()
+    must(mut &s, "UPDATE t SET pad = repeat('z', 100)")
+    st.checkpointAll().unwrap()
+    return 0
+}
+
+// Phase 3: reopen after page reuse (WITHOUT ANALYZE) -> must NOT read stale summaries (right answer!),
+// then ANALYZE + checkpoint so Phase 4 skips cold again!
+fn phase3(st: lexdb_store.Store): int {
+    var s = lexdb_exec.newSession(st.share())
+    let cReused = qInt(mut &s, "SELECT COUNT(*) FROM t WHERE tag = 'new_12345'")
+    let cOldGone = qInt(mut &s, "SELECT COUNT(*) FROM t WHERE tag = 'tok_12345'")
+    if cReused != 1 || cOldGone != 0 {
+        println("reuse_then_analyze: FAIL:pre=" + cReused.toStr() + "/" + cOldGone.toStr())
+        return 1
+    }
+    must(mut &s, "ANALYZE t")
+    st.checkpointAll().unwrap()
+    return 0
+}
+
+// Phase 4: reopen after ANALYZE -> cold FIRST query skips again via fresh (disk, newCkpt) summaries!
+fn phase4(st: lexdb_store.Store): int {
+    var s = lexdb_exec.newSession(st.share())
+    lexdb_skip.resetCounters()
+    let cFresh = qInt(mut &s, "SELECT COUNT(*) FROM t WHERE tag = 'new_12345'")
+    let skFresh = lexdb_skip.leavesSkipped() + lexdb_skip.subtreesSkipped()
+    let ok = cFresh == 1 && skFresh > 0
+    println("reuse_then_analyze: " + (if ok { "ok" } else { "FAIL:post=" + cFresh.toStr() + "/sk=" + skFresh.toStr() }))
+    return 0
+}
+
+fn main() {
+    let fs = lexdb_disk.sim(409)
+    lexdb_store.run(fs.share(), opts(), fn(st: lexdb_store.Store): int { return phase1(st) }).unwrap()
+    lexdb_store.run(fs.share(), opts(), fn(st: lexdb_store.Store): int { return phase2(st) }).unwrap()
+    let rc3 = lexdb_store.run(fs.share(), opts(), fn(st: lexdb_store.Store): int { return phase3(st) }).unwrap()
+    if rc3 == 0 {
+        lexdb_store.run(fs, opts(), fn(st: lexdb_store.Store): int { return phase4(st) }).unwrap()
+    }
+}

@@ -543,6 +543,10 @@ fn lazyLeaf(body: &str, cnt: int): Node {
 
 // The bytes of an entry whole: what bounds an entry (MAX_ENTRY), and
 // what it takes at most in T_FLEAF.
+// Internal nodes keep a small tail margin (INNER_ROOM) for RLE-encoded per-child write epochs
+// (stored after the keys/kids when b[13] == 1) without reducing fanout.
+pub const INNER_CHILD0 = 8
+pub const INNER_ROOM = NODE_ROOM - 16
 pub fn leafEntry(k: &str, v: &str): int { return 4 + len(k) + len(v) }
 pub fn kidEntry(k: &str): int { return 2 + len(k) + 8 }
 
@@ -995,6 +999,7 @@ pub type DecodedPage = record {
     pub leaf: bool
     pub keys: []str
     pub kids: []int
+    pub kidCkpts: []int     // per-child write checkpoints when T_INTERNAL has b[13] == 1; empty for legacy pages
     pub size: int
     pub body: str
     pub ents: []int
@@ -1010,7 +1015,7 @@ pub type DecodedPage = record {
 }
 
 pub fn emptyDecoded(): DecodedPage {
-    return DecodedPage{leaf: true, keys: [], kids: [], size: 0, body: "", ents: [], cols: "", cdir: [], pfx: [], kmin: 0, kmax: 0, zraw: ""}
+    return DecodedPage{leaf: true, keys: [], kids: [], kidCkpts: [], size: 0, body: "", ents: [], cols: "", cdir: [], pfx: [], kmin: 0, kmax: 0, zraw: ""}
 }
 
 fn rewordLazy(body: &str, ents: &[]int, pfx: mut &[]u64, kmin: mut &int, kmax: mut &int) {
@@ -1085,7 +1090,7 @@ fn rewordKeys(keys: &[]str, pfx: mut &[]u64, kmin: mut &int, kmax: mut &int) {
 // Wraps a pure DecodedPage into a store Node (O(1) move for leaves).
 pub fn intoNode(d: DecodedPage): Node {
     if len(d.zraw) > 0 { panic("lexdb: a compressed page installed before it was unpacked (finishDecoded)") }
-    let DecodedPage{leaf: leaf, keys: keys, kids: kids, size: size, body: body, ents: ents, cols: cols, cdir: cdir, pfx: pfx, kmin: kmin, kmax: kmax, zraw: _z} = move(d)
+    let DecodedPage{leaf: leaf, keys: keys, kids: kids, kidCkpts: _kc, size: size, body: body, ents: ents, cols: cols, cdir: cdir, pfx: pfx, kmin: kmin, kmax: kmax, zraw: _z} = move(d)
     if leaf {
         return Node{leaf: true, keys: noKeys(), vals: [], kids: [], size: size, packed: true, lazy: true,
                     body: body, ents: ents, cols: cols, cdir: cdir, pfx: pfx, kmin: kmin, kmax: kmax}
@@ -1136,7 +1141,7 @@ fn frontLeafDecoded(b: &[byte], cnt: int): DecodedPage {
     var kmin = 0
     var kmax = 0
     rewordLazy(&body, &ents, mut &pfx, mut &kmin, mut &kmax)
-    return DecodedPage{leaf: true, keys: [], kids: [], size: size, body: body, ents: ents, cols: "", cdir: [], pfx: pfx, kmin: kmin, kmax: kmax, zraw: ""}
+    return DecodedPage{leaf: true, keys: [], kids: [], kidCkpts: [], size: size, body: body, ents: ents, cols: "", cdir: [], pfx: pfx, kmin: kmin, kmax: kmax, zraw: ""}
 }
 
 fn getVarSlice(b: &[byte], at: mut &int): int {
@@ -1224,7 +1229,7 @@ fn decodeColParts(b: &[byte], at0: int, cnt: int, kl: int, cl: int, pageNo: int)
     var kmin = 0
     var kmax = 0
     rewordLazy(&body, &ents, mut &pfx, mut &kmin, mut &kmax)
-    return Ok(DecodedPage{leaf: true, keys: [], kids: [], size: 22 + kl + cl, body: body, ents: ents, cols: cols, cdir: [], pfx: pfx, kmin: kmin, kmax: kmax, zraw: ""})
+    return Ok(DecodedPage{leaf: true, keys: [], kids: [], kidCkpts: [], size: 22 + kl + cl, body: body, ents: ents, cols: cols, cdir: [], pfx: pfx, kmin: kmin, kmax: kmax, zraw: ""})
 }
 
 // Checks a 4 KiB page slice's CRC32C, page number, and type; returns the page type.
@@ -1242,6 +1247,62 @@ pub fn checkHeader(b: &[byte], pageNo: int, typ: int): Result[int, lexdb_base.Db
         return Err(lexdb_base.corrupt(&("page " + pageNo.toStr() + ": type " + pt.toStr())))
     }
     return Ok(pt)
+}
+
+fn appendVarU64(b: mut &[]byte, v0: int) {
+    var v = if v0 < 0 { 0 } else { v0 }
+    while v >= 0x80 {
+        append(b, byte((v & 0x7f) | 0x80))
+        v = v >> 7
+    }
+    append(b, byte(v))
+}
+
+fn readVarU64Slice(b: &[byte], at: mut &int, end: int): Option[int] {
+    var v = 0
+    var sh = 0
+    while at < end {
+        let x = int(b[at])
+        at += 1
+        v = v | ((x & 0x7f) << sh)
+        if x < 0x80 { return Some(v) }
+        sh += 7
+        if sh >= 63 { return None }
+    }
+    return None
+}
+
+fn encodeRleCkpts(ckpts: &[]int): []byte {
+    var out: []byte = withCapacity(16)
+    let n = len(ckpts)
+    var i = 0
+    while i < n {
+        let v = ckpts[i]
+        var run = 1
+        while i + run < n && ckpts[i + run] == v { run += 1 }
+        appendVarU64(mut &out, run)
+        appendVarU64(mut &out, v)
+        i += run
+    }
+    return out
+}
+
+fn decodeRleCkpts(b: &[byte], at0: int, end: int, count: int): Option[[]int] {
+    var out: []int = withCapacity(count)
+    var at = at0
+    while len(out) < count {
+        let run = match readVarU64Slice(b, mut &at, end) {
+            Some(r) { r }
+            None { return None }
+        }
+        if run <= 0 || len(out) + run > count { return None }
+        let v = match readVarU64Slice(b, mut &at, end) {
+            Some(x) { x }
+            None { return None }
+        }
+        for _ in 0..run { append(mut &out, v) }
+    }
+    return Some(out)
 }
 
 // Decodes a header-checked 4 KiB page slice (100% pure / zero-rc / zero-C for par.map:
@@ -1275,11 +1336,19 @@ pub fn decodeChecked(b: &[byte], pageNo: int, pt: int): Result[DecodedPage, lexd
         kids[i + 1] = int(binary.readU64LEStr(&s, at + 2 + kl))
         at += 2 + kl + 8
     }
+    var kidCkpts: []int = []
+    if int(b[13]) == 1 {
+        match decodeRleCkpts(b, end, PAGE, n + 1) {
+            Some(kc) { kidCkpts = kc }
+            None { return Err(lexdb_base.corrupt(&("page " + pageNo.toStr() + ": internal child epochs"))) }
+        }
+    }
     var pfx: []u64 = []
     var kmin = 0
     var kmax = 0
     rewordKeys(&keys, mut &pfx, mut &kmin, mut &kmax)
-    return Ok(DecodedPage{leaf: false, keys: keys, kids: kids, size: end - 18, body: "", ents: [], cols: "", cdir: [], pfx: pfx, kmin: kmin, kmax: kmax, zraw: ""})
+    let sz = end - 18
+    return Ok(DecodedPage{leaf: false, keys: keys, kids: kids, kidCkpts: kidCkpts, size: sz, body: "", ents: [], cols: "", cdir: [], pfx: pfx, kmin: kmin, kmax: kmax, zraw: ""})
 }
 
 // Fused check + decode on a 4 KiB page slice (parses T_CLEAF column directory once).
@@ -1439,7 +1508,7 @@ pub fn encodeNode(n: &Node, pages: &[]int, pageNo: int): []byte {
         binary.setU16LE(mut &b, at, len(n.keys[i]))
         putStr(mut &b, at + 2, &n.keys[i])
         binary.setU64LE(mut &b, at + 2 + len(n.keys[i]), pages[i + 1])
-        at += kidEntry(&n.keys[i])
+        at += 2 + len(n.keys[i]) + 8
     }
     seal(mut &b, pageNo, T_INTERNAL)
     return b
@@ -1470,8 +1539,29 @@ pub fn decodeNode(b: &[]byte): Node {
 // page from byte 18 (with its kids' pages, pages[i] for kid i).
 pub fn nodeBody(n: &Node, pages: &[]int): str {
     if n.leaf { return leafNodeBody(n) }
+    var rawLen = 8
+    for i in 0..len(n.keys) { rawLen += 2 + len(n.keys[i]) + 8 }
     let b = encodeNode(n, pages, 0)
-    return getStr(&b, 18, n.size)
+    return getStr(&b, 18, rawLen)
+}
+
+// Internal node body with optional RLE-encoded per-child write checkpoints appended
+// when they fit on PAGE (b[13] = 1 in bodyPage); falls back cleanly to legacy body if not.
+pub fn nodeBodyE(n: &Node, pages: &[]int, ckpts: &[]int): str {
+    if n.leaf { return leafNodeBody(n) }
+    var rawLen = 8
+    for i in 0..len(n.keys) { rawLen += 2 + len(n.keys[i]) + 8 }
+    let b = encodeNode(n, pages, 0)
+    if len(ckpts) == len(pages) {
+        let rle = encodeRleCkpts(ckpts)
+        if 18 + rawLen + len(rle) <= PAGE {
+            var out: []byte = withCapacity(rawLen + len(rle))
+            for i in 0..rawLen { append(mut &out, b[18 + i]) }
+            for x in rle { append(mut &out, x) }
+            return strFromBytes(&out)
+        }
+    }
+    return getStr(&b, 18, rawLen)
 }
 
 // nodeBody of a leaf (a kernel's: par.map).
@@ -1496,7 +1586,7 @@ pub fn leafNodeBody(n: &Node): str {
 }
 
 // Page pageNo holding a node's body (nodeBody) and count: a leaf's front
-// coded (T_FLEAF), an internal node's whole.
+// coded (T_FLEAF), an internal node's whole (with b[13] = 1 when RLE child epochs follow).
 pub fn bodyPage(leaf: bool, n: int, body: &str, pageNo: int): []byte {
     if leaf && isColBody(body) { return colPage(body, n, pageNo) }
     if leaf && lexdb_rows.isZipBody(body) { return zPage(body, n, pageNo) }
@@ -1504,6 +1594,9 @@ pub fn bodyPage(leaf: bool, n: int, body: &str, pageNo: int): []byte {
     var b = array(PAGE, byte(0))
     binary.setU16LE(mut &b, 16, n)
     putStr(mut &b, 18, body)
+    var rawLen = 8
+    for i in 0..n { rawLen += 2 + binary.readU16LEStr(body, rawLen) + 8 }
+    if len(body) > rawLen { b[13] = byte(1) }
     seal(mut &b, pageNo, T_INTERNAL)
     return b
 }
@@ -1643,9 +1736,19 @@ pub type Meta = value record {
                            // known (files from before it); kept as covers + 1, so 0 is that
     pub shared: int        // first list page of the pages more than one tree reaches (clones, design/lexdb-forks.md
                            // 5.3) as (page, references - 1) pairs, 0 when none (and in files from before it)
+    pub rootCkpts: int     // first list page of (tree, root write checkpoint) pairs, 0 when none (and in files from before it)
 }
 
+pub const META_INLINE_MAX_TREES = 240
+
 pub fn encodeMeta(m: &Meta, pageNo: int): []byte {
+    let empty: []int = []
+    return encodeMetaWithCkpts(m, &empty, pageNo)
+}
+
+// Encodes Meta, optionally embedding up to META_INLINE_MAX_TREES (tree, rootCkpt) pairs
+// directly in bytes [128..4096) of the Meta page when m.rootCkpts == 0 (zero extra list pages).
+pub fn encodeMetaWithCkpts(m: &Meta, inlineCkpts: &[]int, pageNo: int): []byte {
     var b = array(PAGE, byte(0))
     binary.setU64LE(mut &b, 16, MAGIC)
     binary.setU64LE(mut &b, 24, m.ckpt)
@@ -1660,8 +1763,28 @@ pub fn encodeMeta(m: &Meta, pageNo: int): []byte {
     binary.setU64LE(mut &b, 96, m.runs)
     binary.setU64LE(mut &b, 104, m.covers + 1)
     binary.setU64LE(mut &b, 112, m.shared)
+    binary.setU64LE(mut &b, 120, m.rootCkpts)
+    if m.rootCkpts == 0 && len(inlineCkpts) > 0 && len(inlineCkpts) <= META_INLINE_MAX_TREES * 2 {
+        let pairs = len(inlineCkpts) / 2
+        binary.setU32LE(mut &b, 128, pairs)
+        for i in 0..pairs * 2 {
+            binary.setU64LE(mut &b, 132 + i * 8, inlineCkpts[i])
+        }
+    }
     seal(mut &b, pageNo, T_META)
     return b
+}
+
+// Decodes inline (tree, rootCkpt) pairs stored in a validated Meta page (empty on legacy or list-spilled pages).
+pub fn decodeMetaInlineCkpts(b: &[]byte): []int {
+    if len(b) < PAGE { return [] }
+    let pairs = binary.readU32LE(b, 128)
+    if pairs <= 0 || pairs > META_INLINE_MAX_TREES { return [] }
+    var out: []int = withCapacity(pairs * 2)
+    for i in 0..pairs * 2 {
+        append(mut &out, int(binary.readU64LE(b, 132 + i * 8)))
+    }
+    return out
 }
 
 // The meta page in b, or None when it is not a valid one (never written, or
@@ -1677,7 +1800,8 @@ pub fn decodeMeta(b: &[]byte, pageNo: int): Option[Meta] {
                      replayOff: int(binary.readU64LE(b, 64)),
                      replayBatch: int(binary.readU64LE(b, 72)), nextTree: int(binary.readU64LE(b, 80)),
                      dropped: int(binary.readU64LE(b, 88)), runs: int(binary.readU64LE(b, 96)),
-                     covers: int(binary.readU64LE(b, 104)) - 1, shared: int(binary.readU64LE(b, 112))})
+                     covers: int(binary.readU64LE(b, 104)) - 1, shared: int(binary.readU64LE(b, 112)),
+                     rootCkpts: int(binary.readU64LE(b, 120))})
 }
 
 // ---- list pages

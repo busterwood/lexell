@@ -351,6 +351,11 @@ Skipping indexes (`lexdb_skip`) summarise one plain column per leaf (`minmax`, `
 - **To get back skipping before reading after a restart:** a write epoch on disk, the checkpoint number that wrote each
   page (in its header, or each tree's in the checkpoint's list of roots). Then a root that is the same page with the same
   epoch is the same tree, and summaries kept with that identity hold. That is an on-disk format change.
+- **Update (coarse-grained persistent skipping indexes, `design/lexdb.md` 9.155):** per-child RLE write epochs in
+  `T_INTERNAL` (`b[13] = 1`) and inline/list root write epochs in `Meta` now give every clean node an immutable
+  `(diskPageNo, writeCkpt)` identity (100% backwards-compatible with legacy `b[13] = 0` files). Skipping indexes persist
+  coarse chunk and internal-node summaries keyed by `(disk, ckpt, chunkIdx)` in per-index `DiskMap`s (absent slots
+  always default to saturated), restoring cold-restart skipping from the first query while staying safe under page reuse.
 
 **Needle queries** (JSONBench 1M, `d6bf4cd8`; `docs/lexdb/performance.md` JSON): one user's events 259 ms, 82 ms with a
 `bloom_filter ((data ->> 'did'))` (PostgreSQL 0.15 ms: JSONBench's index read past its three leading columns, PostgreSQL

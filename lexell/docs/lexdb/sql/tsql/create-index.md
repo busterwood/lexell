@@ -9,7 +9,7 @@ Makes an index on a table: unique or not, on columns or computed columns, with i
 ```
 CREATE [ UNIQUE ] [ CLUSTERED | NONCLUSTERED ] INDEX index_name
     ON { schema_name.table_name | table_name | #table_name }
-    [ USING { btree | minmax | brin | set | bloom_filter | ngrambf | tokenbf } [ ( param [, ...] ) ] ]
+    [ USING { btree | minmax | brin | minmax_multi | brin_multi | imprint | set | bloom_filter | ngrambf | tokenbf } [ ( param [, ...] ) ] ]
     ( column [ ASC | DESC ] [ ,...n ] )
     [ INCLUDE ( column_name [ ,...n ] ) ]
     [ WHERE filter_predicate ]
@@ -19,7 +19,8 @@ CREATE [ UNIQUE ] [ CLUSTERED | NONCLUSTERED ] INDEX index_name
 
 CREATE SKIPPING INDEX [ IF NOT EXISTS ] index_name
     ON { schema_name.table_name | table_name } ( column )
-    [ USING { minmax | brin | set | bloom_filter | ngrambf | tokenbf } [ ( param [, ...] ) ] ]
+    [ USING { minmax | brin | minmax_multi | brin_multi | imprint | set | bloom_filter | ngrambf | tokenbf } [ ( param [, ...] ) ] ]
+    [ WITH ( option = value [ ,...n ] ) ]
 [ ; ]
 
 DROP SKIPPING INDEX [ IF EXISTS ] index_name [ ON table_name ] [ ; ]
@@ -277,7 +278,7 @@ lexdb: ALTER INDEX takes RENAME TO only
 
 ### H. Data skipping indexes
 
-lexdb supports hierarchical B+tree data skipping indexes (`minmax`/`brin`, `set(max_rows)`, `bloom_filter(bits_per_key, size_bytes, hashes)`, `ngrambf(n, size_bytes, hashes)`, `tokenbf(size_bytes, hashes)`, plus `WITH (...)` options) for pruning subtrees on analytical equality, `IN`, range, and substring `LIKE` queries (also inside `OR`, when every branch has one) with zero OLTP write-path maintenance. Case-insensitive `NVARCHAR` columns automatically fold ASCII case in `ngrambf` and `tokenbf` summaries; `WITH (case_insensitive = true)` folds them on any text column. See [Data skipping indexes](../../skipping-indexes.md) for the full method and parameter reference.
+lexdb supports coarse-grained persistent B+tree data skipping indexes (`minmax`/`brin`, `minmax_multi`/`brin_multi`, `imprint`, `set(max_rows)`, `bloom_filter(bits_per_key, size_bytes, hashes)`, `ngrambf(n, size_bytes, hashes)`, `tokenbf(size_bytes, hashes)`, plus `WITH (granularity = ..., pages_per_range = ..., max_ranges = ..., ...)` options) for pruning subtrees and coarse leaf ranges on analytical equality, `IN`, range, and substring `LIKE` queries (also inside `OR`, when every branch has one) with zero OLTP write-path maintenance. Case-insensitive `NVARCHAR` columns automatically fold ASCII case in `ngrambf` and `tokenbf` summaries; `WITH (case_insensitive = true)` folds them on any text column. See [Data skipping indexes](../../skipping-indexes.md) for the full method and parameter reference.
 
 <!-- example: tsql -->
 ```sql

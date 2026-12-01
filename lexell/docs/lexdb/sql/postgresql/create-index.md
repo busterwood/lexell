@@ -8,14 +8,14 @@ Makes an index on a table's columns or expressions.
 
 ```
 CREATE [ UNIQUE ] INDEX [ CONCURRENTLY ] [ [ IF NOT EXISTS ] name ] ON table_name
-    [ USING { btree | minmax | brin | set | bloom_filter | ngrambf | tokenbf } [ ( param [, ...] ) ] ]
+    [ USING { btree | minmax | brin | minmax_multi | brin_multi | imprint | set | bloom_filter | ngrambf | tokenbf } [ ( param [, ...] ) ] ]
     ( { column_name | ( expression ) | function_call } [ COLLATE collation ] [ opclass ]
       [ ASC | DESC ] [ NULLS { FIRST | LAST } ] [, ...] )
     [ WHERE predicate ]
     [ WITH ( option = value [, ...] ) ]
 
 CREATE SKIPPING INDEX [ IF NOT EXISTS ] [ name ] ON table_name ( column_name )
-    [ USING { minmax | brin | set | bloom_filter | ngrambf | tokenbf } [ ( param [, ...] ) ] ]
+    [ USING { minmax | brin | minmax_multi | brin_multi | imprint | set | bloom_filter | ngrambf | tokenbf } [ ( param [, ...] ) ] ]
     [ WITH ( option = value [, ...] ) ]
 
 DROP [ SKIPPING ] INDEX [ IF EXISTS ] name
@@ -39,7 +39,7 @@ DROP [ SKIPPING ] INDEX [ IF EXISTS ] name
 : A table, optionally schema-qualified. A view cannot have an index.
 
 `USING btree` | *skipping_method*
-: The index method. `btree` is the default. Data skipping methods (`minmax`/`brin`, `set(max_rows)`, `bloom_filter(bits_per_key, size_bytes, hashes)`, `ngrambf(n, size_bytes, hashes)`, `tokenbf(size_bytes, hashes)`) store compact per-node summaries across the table's B+tree hierarchy so analytical scans prune entire subtrees without reading non-matching leaves. Skipping indexes cannot be `UNIQUE` and index a single column, or the text `->>` gives of a `json` or `jsonb` column's path (`((data ->> 'k'))`); `bloom_filter`, `ngrambf` and `tokenbf` on a `json` or `jsonb` column itself summarise every value in its documents. They incur zero maintenance work on OLTP writes (subtrees invalidate via a version counter and refresh lazily), and their summaries are kept in memory: after a restart the first scan of a table makes them again.
+: The index method. `btree` is the default. Data skipping methods (`minmax`/`brin`, `minmax_multi`/`brin_multi`, `imprint`, `set(max_rows)`, `bloom_filter(bits_per_key, size_bytes, hashes)`, `ngrambf(n, size_bytes, hashes)`, `tokenbf(size_bytes, hashes)`) store compact coarse-grained summaries across the table's B+tree hierarchy so analytical scans prune entire subtrees and leaf ranges without reading non-matching leaves. Skipping indexes cannot be `UNIQUE` and index a single column, or the text `->>` gives of a `json` or `jsonb` column's path (`((data ->> 'k'))`); `bloom_filter`, `ngrambf` and `tokenbf` on a `json` or `jsonb` column itself summarise every value in its documents. They incur zero maintenance work on OLTP writes (subtrees invalidate via a version counter and refresh lazily), and coarse summaries are persisted in each index's companion B+tree keyed by `(diskPageNo, writeCkpt)` so cold restarts skip from the first query.
 
 *column_name*, `(` *expression* `)`, *function_call*
 : What the index holds: columns, or expressions of the row's columns (`lower(email)`, `(a + b)`), with no
@@ -64,8 +64,8 @@ DROP [ SKIPPING ] INDEX [ IF EXISTS ] name
 
 ## Differences from PostgreSQL
 
-- Supported index methods are `btree` and the data skipping methods (`minmax`, `brin`, `set`, `bloom_filter`, `ngrambf`, `tokenbf`); `USING hash`, `gin`, `gist` and `spgist` are refused (0A000).
-- `INCLUDE (...)`, `TABLESPACE` and `NULLS NOT DISTINCT` are not supported. `WITH ( option = value )` is supported for data skipping index parameters (`max_rows`, `n`, `size`, `hashes`, and `case_insensitive` for `ngrambf` / `tokenbf`).
+- Supported index methods are `btree` and the data skipping methods (`minmax`, `brin`, `minmax_multi`, `brin_multi`, `imprint`, `set`, `bloom_filter`, `ngrambf`, `tokenbf`); `USING hash`, `gin`, `gist` and `spgist` are refused (0A000).
+- `INCLUDE (...)`, `TABLESPACE` and `NULLS NOT DISTINCT` are not supported. `WITH ( option = value )` is supported for data skipping index parameters (`granularity` / `pages_per_range`, `max_ranges`, `max_rows`, `n`, `size`, `hashes`, and `case_insensitive` for `ngrambf` / `tokenbf`).
 - `CONCURRENTLY` does not change how the index is built.
 - `pg_indexes.indexdef` shows an index on `(n + 1)` as `(((n + 1)))`; PostgreSQL shows `((n + 1))`.
 
@@ -203,7 +203,7 @@ ROLLBACK
 
 ### F. Data skipping indexes
 
-Data skipping indexes prune B+tree subtrees for equality, `IN`, range, and substring `LIKE` / `ILIKE` predicates (also inside `OR`, when every branch has one) without secondary B+tree write amplification. Supported methods are `minmax` (alias `brin`), `set(max_rows)` (default `32`), `bloom_filter(bits_per_key, size_bytes, hashes)` (default `10, 2048, 3`), `ngrambf(n, size_bytes, hashes)` (default `3, 2048, 3`), and `tokenbf(size_bytes, hashes)` (default `2048, 3`); parameters can also be passed via `WITH (max_rows = ..., bits_per_key = ..., n = ..., size = ..., hashes = ...)`, and `ngrambf` / `tokenbf` take `WITH (case_insensitive = true)` to store ASCII-folded summaries for `ILIKE`. See [Data skipping indexes](../../skipping-indexes.md) for the full parameter, predicate and JSON reference.
+Data skipping indexes prune B+tree subtrees and coarse leaf ranges for equality, `IN`, range, and substring `LIKE` / `ILIKE` predicates (also inside `OR`, when every branch has one) without secondary B+tree write amplification. Supported methods are `minmax` (alias `brin`), `minmax_multi(max_ranges)` (alias `brin_multi`, default `16`), `imprint`, `set(max_rows)` (default `32`), `bloom_filter(bits_per_key, size_bytes, hashes)` (default `10, 2048, 3`), `ngrambf(n, size_bytes, hashes)` (default `3, 2048, 3`), and `tokenbf(size_bytes, hashes)` (default `2048, 3`); parameters can also be passed via `WITH (granularity = ..., pages_per_range = ..., max_ranges = ..., max_rows = ..., bits_per_key = ..., n = ..., size = ..., hashes = ...)`, and `ngrambf` / `tokenbf` take `WITH (case_insensitive = true)` to store ASCII-folded summaries for `ILIKE`. See [Data skipping indexes](../../skipping-indexes.md) for the full parameter, predicate and JSON reference.
 
 <!-- example: postgresql -->
 ```sql

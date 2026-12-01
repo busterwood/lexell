@@ -1591,12 +1591,13 @@ fn (db: mut &Db) installDecoded(r: LoadReq, dec: lexdb_page.DecodedPage) {
     if !db.meta[s].used || db.meta[s].gen != r.gen || db.meta[s].loaded || db.meta[s].disk != r.page {
         return
     }
+    let kidCkpts = collections.copyOf(&dec.kidCkpts)
     var n = lexdb_page.intoNode(dec)
     if !n.leaf {
         for i in 0..len(n.kids) {
             let k = db.allocSlot()
             db.meta[k].disk = n.kids[i]
-            db.meta[k].ckpt = db.meta[s].ckpt
+            db.meta[k].ckpt = if i < len(kidCkpts) { kidCkpts[i] } else { 0 }
             n.kids[i] = k
         }
     }
@@ -2240,7 +2241,7 @@ fn nodeSize(n: &lexdb_page.Node): int {
     if n.leaf {
         size = lexdb_page.leafSize(n)       // front coded (lexdb_page T_FLEAF, 9.109)
     } else {
-        size = 8
+        size = lexdb_page.INNER_CHILD0
         for k in n.keys { size += lexdb_page.kidEntry(&k) }
     }
     return size
@@ -2299,7 +2300,7 @@ fn (db: mut &Db) split(s: int, atEnd: bool, at: int): Descent {
         }
         sep = lexdb_base.own(&right.keys[0])
     } else {
-        var acc = 8
+        var acc = lexdb_page.INNER_CHILD0
         var m = 1
         while m < n - 1 {
             let e = lexdb_page.kidEntry(db.pool[db.meta[s].frame].keyView(m - 1))
@@ -5439,14 +5440,111 @@ pub fn (s: mut &SkipScanScratch) clearPass() {
     for i in 0..len(s.passSlot) { s.passSlot[i] = -1 }
 }
 
+// Ensures all internal nodes (and root) of tree are clean on disk with write epoch ckpt > 0,
+// without loading or rewriting any clean data leaves. Used by CREATE SKIPPING INDEX / ANALYZE
+// outside a transaction block so coarse skipping summaries can be persisted immediately even
+// on freshly inserted tables or legacy tables upgraded from older T_INTERNAL (b[13] = 0) pages.
+pub fn (st: &Store) ensureTreeCkpts(tree: int): Result[Unit, lexdb_base.DbErr] {
+    if st.ro { return Ok(Unit{}) }
+    var root = -1
+    var needCkpt = false
+    var legacy = false
+    st.sh.with(fn(db: mut &Db) {
+        match db.trees.get(&tree) {
+            Some(r) {
+                root = r
+                if db.meta[r].dirty { needCkpt = true }
+                else if db.meta[r].ckpt == 0 { legacy = true }
+            }
+            None {}
+        }
+    })
+    if root < 0 { return Ok(Unit{}) }
+    if legacy {
+        // Measure tree height H along leftmost spine (at most ~4 pages) so we only inspect internal levels 0..H-1.
+        var h = 0
+        var cur = root
+        while true {
+            var loaded = false
+            var isLeaf = false
+            var firstKid = -1
+            st.sh.with(fn(db: mut &Db) {
+                if db.meta[cur].loaded {
+                    loaded = true
+                    let f = db.meta[cur].frame
+                    isLeaf = db.pool[f].leaf
+                    if !isLeaf && len(db.pool[f].kids) > 0 { firstKid = db.pool[f].kids[0] }
+                }
+            })
+            if !loaded {
+                try st.load(cur)
+                continue
+            }
+            if isLeaf { break }
+            h += 1
+            if firstKid < 0 { break }
+            cur = firstKid
+        }
+        // Walk ONLY internal nodes (depths 0..h-1); mark any clean ckpt == 0 internal node dirty.
+        if h == 0 {
+            st.sh.with(fn(db: mut &Db) {
+                if db.meta[root].used && !db.meta[root].dirty && db.meta[root].ckpt == 0 {
+                    db.markDirty(root)
+                    needCkpt = true
+                }
+            })
+        } else {
+            var stackSlot: []int = [root]
+            var stackDepth: []int = [0]
+            while len(stackSlot) > 0 {
+                let s = pop(mut &stackSlot)
+                let dep = pop(mut &stackDepth)
+                var loaded = false
+                var kids: []int = []
+                st.sh.with(fn(db: mut &Db) {
+                    if !db.meta[s].used { loaded = true; return }
+                    if db.meta[s].loaded {
+                        loaded = true
+                        let f = db.meta[s].frame
+                        if !db.pool[f].leaf {
+                            if !db.meta[s].dirty && db.meta[s].ckpt == 0 {
+                                db.markDirty(s)
+                                needCkpt = true
+                            }
+                            if dep + 1 < h {
+                                for k in db.pool[f].kids {
+                                    if !db.meta[k].dirty && db.meta[k].ckpt == 0 { append(mut &kids, k) }
+                                }
+                            }
+                        }
+                    }
+                })
+                if !loaded {
+                    try st.load(s)
+                    append(mut &stackSlot, s)
+                    append(mut &stackDepth, dep)
+                    continue
+                }
+                for k in kids {
+                    append(mut &stackSlot, k)
+                    append(mut &stackDepth, dep + 1)
+                }
+            }
+        }
+    }
+    if needCkpt { try st.checkpoint() }
+    return Ok(Unit{})
+}
+
 pub fn (st: &Store) scanLeavesSkip(t: mut &Txn, tree: int, from: &str, to: str,
                                    checkLoadedLeaves: bool, skipEpoch: int,
                                    sc: mut &SkipScanScratch,
-                                   checkNode: &fn(int, int, int, int, bool, int, bool): bool,
-                                   onLeaf: &fn(int, int, int, int, int, &lexdb_rows.LeafView),
-                                   onInner: &fn(int, int, int, int, int, &[]int, &[]int, &[]int),
+                                   checkNode: &fn(int, int, int, int, int, bool, int, bool): bool,
+                                   checkChunk: &fn(int, int, int, int, int, int, int, bool, int): int,
+                                   onLeaf: &fn(int, int, int, int, int, int, int, int, int, int, int, &lexdb_rows.LeafView),
+                                   onInner: &fn(int, int, int, int, int, int, &[]int, &[]int, &[]int),
                                    f: &fn(&lexdb_rows.LeafView, int, int): bool): Result[Unit, lexdb_base.DbErr] {
-    return st.scanLeavesSkipIn(t, tree, from, to, checkLoadedLeaves, skipEpoch, false, sc, checkNode, onLeaf, onInner, f)
+    return st.scanLeavesSkipIn(t, tree, from, to, checkLoadedLeaves, skipEpoch, false, sc, checkNode, checkChunk, onLeaf, onInner, f)
 }
 
 // Like scanLeavesSkip, with rawOk controlling whether a large cold table without explicit
@@ -5454,19 +5552,21 @@ pub fn (st: &Store) scanLeavesSkip(t: mut &Txn, tree: int, from: &str, to: str,
 pub fn (st: &Store) scanLeavesSkipMode(t: mut &Txn, tree: int, from: &str, to: str,
                                        checkLoadedLeaves: bool, skipEpoch: int, rawOk: bool,
                                        sc: mut &SkipScanScratch,
-                                       checkNode: &fn(int, int, int, int, bool, int, bool): bool,
-                                       onLeaf: &fn(int, int, int, int, int, &lexdb_rows.LeafView),
-                                       onInner: &fn(int, int, int, int, int, &[]int, &[]int, &[]int),
+                                       checkNode: &fn(int, int, int, int, int, bool, int, bool): bool,
+                                       checkChunk: &fn(int, int, int, int, int, int, int, bool, int): int,
+                                       onLeaf: &fn(int, int, int, int, int, int, int, int, int, int, int, &lexdb_rows.LeafView),
+                                       onInner: &fn(int, int, int, int, int, int, &[]int, &[]int, &[]int),
                                        f: &fn(&lexdb_rows.LeafView, int, int): bool): Result[Unit, lexdb_base.DbErr] {
-    return st.scanLeavesSkipIn(t, tree, from, to, checkLoadedLeaves, skipEpoch, rawOk, sc, checkNode, onLeaf, onInner, f)
+    return st.scanLeavesSkipIn(t, tree, from, to, checkLoadedLeaves, skipEpoch, rawOk, sc, checkNode, checkChunk, onLeaf, onInner, f)
 }
 
 fn (st: &Store) scanLeavesSkipIn(t: mut &Txn, tree: int, from: &str, to: str,
                                  checkLoadedLeaves: bool, skipEpoch: int, rawOk: bool,
                                  sc: mut &SkipScanScratch,
-                                 checkNode: &fn(int, int, int, int, bool, int, bool): bool,
-                                 onLeaf: &fn(int, int, int, int, int, &lexdb_rows.LeafView),
-                                 onInner: &fn(int, int, int, int, int, &[]int, &[]int, &[]int),
+                                 checkNode: &fn(int, int, int, int, int, bool, int, bool): bool,
+                                 checkChunk: &fn(int, int, int, int, int, int, int, bool, int): int,
+                                 onLeaf: &fn(int, int, int, int, int, int, int, int, int, int, int, &lexdb_rows.LeafView),
+                                 onInner: &fn(int, int, int, int, int, int, &[]int, &[]int, &[]int),
                                  f: &fn(&lexdb_rows.LeafView, int, int): bool): Result[Unit, lexdb_base.DbErr] {
     let view = st.viewOf(t)
     if view == View.Repl { return st.scanLeavesIn(t, tree, from, to, if rawOk { 2 } else { 1 }, f) }
@@ -5518,7 +5618,9 @@ fn (st: &Store) scanLeavesSkipIn(t: mut &Txn, tree: int, from: &str, to: str,
                     if rm.subSeq <= t.snapSeq && (rootClean || db.verOf(root, t.snapSeq) == -1) {
                         let rLeaf = rm.loaded && db.pool[rm.frame].leaf
                         if checkLoadedLeaves || !rLeaf || !rm.loaded {
-                            if checkNode(root, rm.gen, rm.subVer, rm.disk, true, t.snapSeq, rLeaf) {
+                            let rDisk = if rm.dirty { -1 } else { rm.disk }
+                            let rCkpt = if rm.dirty { 0 } else { rm.ckpt }
+                            if checkNode(root, rm.gen, rm.subVer, rDisk, rCkpt, true, t.snapSeq, rLeaf) {
                                 hasUpper = false
                                 go = false
                                 return
@@ -5548,12 +5650,29 @@ fn (st: &Store) scanLeavesSkipIn(t: mut &Txn, tree: int, from: &str, to: str,
                     if db.snapNode(s, v).leaf {
                         if v == -1 { db.noteLeaf(tree, s) }
                         let sm = db.meta[s]
-                        let needRec = v == -1 && (sm.skipVer != sm.subVer || sm.skipEp != skipEpoch)
+                        var pSlot = -1
+                        var pGen = 0
+                        var pSubVer = 0
+                        var pCi = 0
+                        var pNk = 0
+                        var pNeedRec = false
+                        if len(sc.spath) > 0 && sc.spvers[len(sc.spath) - 1] == -1 {
+                            pSlot = sc.spath[len(sc.spath) - 1]
+                            let pm0 = db.meta[pSlot]
+                            pGen = pm0.gen
+                            pSubVer = pm0.subVer
+                            pCi = sc.satIdx[len(sc.satIdx) - 1]
+                            pNk = len(db.pool[pm0.frame].kids)
+                            pNeedRec = pm0.skipVer != pm0.subVer || pm0.skipEp != skipEpoch
+                        }
+                        let needRec = v == -1 && (sm.skipVer != sm.subVer || sm.skipEp != skipEpoch || pNeedRec)
                         db.ensureLeafDir(s, v)
                         let n = db.snapNode(s, v)
                         let lv = lexdb_page.leafView(&n)
                         if needRec {
-                            onLeaf(s, sm.gen, sm.subVer, sm.subSeq, sm.disk, &lv)
+                            let sDisk = if sm.dirty { -1 } else { sm.disk }
+                            let sCkpt = if sm.dirty { 0 } else { sm.ckpt }
+                            onLeaf(s, sm.gen, sm.subVer, sm.subSeq, sDisk, sCkpt, pSlot, pGen, pSubVer, pCi, pNk, &lv)
                         }
                         let i = n.lower(&cursor)
                         var j = n.count()
@@ -5586,7 +5705,9 @@ fn (st: &Store) scanLeavesSkipIn(t: mut &Txn, tree: int, from: &str, to: str,
                                     append(mut &kg, db.meta[c].gen)
                                     append(mut &kv, db.meta[c].subVer)
                                 }
-                                onInner(p, pm.gen, pm.subVer, pm.subSeq, pm.disk, &ks, &kg, &kv)
+                                let pDisk = if pm.dirty { -1 } else { pm.disk }
+                                let pCkpt = if pm.dirty { 0 } else { pm.ckpt }
+                                onInner(p, pm.gen, pm.subVer, pm.subSeq, pDisk, pCkpt, &ks, &kg, &kv)
                                 db.meta[p].skipVer = pm.subVer
                                 db.meta[p].skipEp = skipEpoch
                             }
@@ -5598,7 +5719,22 @@ fn (st: &Store) scanLeavesSkipIn(t: mut &Txn, tree: int, from: &str, to: str,
                     var ci = db.snapNode(s, v).child(&cursor)
                     let ci0 = ci
                     let cdepth = depth + 1
+                    let smCur = db.meta[s]
+                    let canChunk = v == -1 && smCur.subSeq <= t.snapSeq
+                    let sDisk = if smCur.dirty { -1 } else { smCur.disk }
+                    let sCkpt = if smCur.dirty { 0 } else { smCur.ckpt }
                     while ci < nk {
+                        if canChunk {
+                            let csk = checkChunk(s, smCur.gen, smCur.subVer, sDisk, sCkpt, ci, nk, true, t.snapSeq)
+                            if csk > 0 {
+                                ci += min(csk, nk - ci)
+                                if ci < nk {
+                                    let sep = db.snapNode(s, v).key(ci - 1)
+                                    if len(to) > 0 && sep >= to { upper = sep; hasUpper = true; return }
+                                }
+                                continue
+                            }
+                        }
                         let kid = db.snapNode(s, v).kids[ci]
                         let km = db.meta[kid]
                         if cdepth < 16 && sc.passSlot[cdepth] == kid && sc.passGen[cdepth] == km.gen && sc.passVer[cdepth] == km.subVer {
@@ -5610,7 +5746,9 @@ fn (st: &Store) scanLeavesSkipIn(t: mut &Txn, tree: int, from: &str, to: str,
                         }
                         let kidClean = !km.loaded && km.disk >= 0 && len(db.hist[kid]) == 0
                         if km.subSeq <= t.snapSeq && (kidClean || db.verOf(kid, t.snapSeq) == -1) {
-                            if checkNode(kid, km.gen, km.subVer, km.disk, true, t.snapSeq, kLeaf) {
+                            let kDisk = if km.dirty { -1 } else { km.disk }
+                            let kCkpt = if km.dirty { 0 } else { km.ckpt }
+                            if checkNode(kid, km.gen, km.subVer, kDisk, kCkpt, true, t.snapSeq, kLeaf) {
                                 ci += 1
                                 if ci < nk {
                                     let sep = db.snapNode(s, v).key(ci - 1)
@@ -5638,7 +5776,9 @@ fn (st: &Store) scanLeavesSkipIn(t: mut &Txn, tree: int, from: &str, to: str,
                                     append(mut &kg0, db.meta[c].gen)
                                     append(mut &kv0, db.meta[c].subVer)
                                 }
-                                onInner(s, sm0.gen, sm0.subVer, sm0.subSeq, sm0.disk, &ks0, &kg0, &kv0)
+                                let s0Disk = if sm0.dirty { -1 } else { sm0.disk }
+                                let s0Ckpt = if sm0.dirty { 0 } else { sm0.ckpt }
+                                onInner(s, sm0.gen, sm0.subVer, sm0.subSeq, s0Disk, s0Ckpt, &ks0, &kg0, &kv0)
                                 db.meta[s].skipVer = sm0.subVer
                                 db.meta[s].skipEp = skipEpoch
                             }
@@ -5661,7 +5801,9 @@ fn (st: &Store) scanLeavesSkipIn(t: mut &Txn, tree: int, from: &str, to: str,
                                     append(mut &kg, db.meta[c].gen)
                                     append(mut &kv, db.meta[c].subVer)
                                 }
-                                onInner(p, pm.gen, pm.subVer, pm.subSeq, pm.disk, &ks, &kg, &kv)
+                                let pDisk = if pm.dirty { -1 } else { pm.disk }
+                                let pCkpt = if pm.dirty { 0 } else { pm.ckpt }
+                                onInner(p, pm.gen, pm.subVer, pm.subSeq, pDisk, pCkpt, &ks, &kg, &kv)
                                 db.meta[p].skipVer = pm.subVer
                                 db.meta[p].skipEp = skipEpoch
                             }
@@ -5691,7 +5833,9 @@ fn (st: &Store) scanLeavesSkipIn(t: mut &Txn, tree: int, from: &str, to: str,
             if sc.passSlot[0] != root || sc.passGen[0] != rm.gen || sc.passVer[0] != rm.subVer {
                 let rLeaf = rm.loaded && db.pool[rm.frame].leaf
                 if checkLoadedLeaves || !rLeaf || !rm.loaded {
-                    if checkNode(root, rm.gen, rm.subVer, rm.disk, false, rseq, rLeaf) {
+                    let rDisk = if rm.dirty { -1 } else { rm.disk }
+                    let rCkpt = if rm.dirty { 0 } else { rm.ckpt }
+                    if checkNode(root, rm.gen, rm.subVer, rDisk, rCkpt, false, rseq, rLeaf) {
                         hasUpper = false
                         go = false
                         return
@@ -5716,12 +5860,29 @@ fn (st: &Store) scanLeavesSkipIn(t: mut &Txn, tree: int, from: &str, to: str,
                 if db.pool[fidx].leaf {
                     db.noteLeaf(tree, s)
                     let sm = db.meta[s]
-                    let needRec = sm.skipVer != sm.subVer || sm.skipEp != skipEpoch
+                    var pSlot = -1
+                    var pGen = 0
+                    var pSubVer = 0
+                    var pCi = 0
+                    var pNk = 0
+                    var pNeedRec = false
+                    if len(sc.spath) > 0 {
+                        pSlot = sc.spath[len(sc.spath) - 1]
+                        let pm0 = db.meta[pSlot]
+                        pGen = pm0.gen
+                        pSubVer = pm0.subVer
+                        pCi = sc.satIdx[len(sc.satIdx) - 1]
+                        pNk = len(db.pool[pm0.frame].kids)
+                        pNeedRec = pm0.skipVer != pm0.subVer || pm0.skipEp != skipEpoch
+                    }
+                    let needRec = sm.skipVer != sm.subVer || sm.skipEp != skipEpoch || pNeedRec
                     db.ensureLeafDir(s, -1)
                     let n = &db.pool[fidx]
                     let lv = lexdb_page.leafView(n)
                     if needRec {
-                        onLeaf(s, sm.gen, sm.subVer, sm.subSeq, sm.disk, &lv)
+                        let sDisk = if sm.dirty { -1 } else { sm.disk }
+                        let sCkpt = if sm.dirty { 0 } else { sm.ckpt }
+                        onLeaf(s, sm.gen, sm.subVer, sm.subSeq, sDisk, sCkpt, pSlot, pGen, pSubVer, pCi, pNk, &lv)
                     }
                     let i = n.lower(&cursor)
                     var j = n.count()
@@ -5752,7 +5913,9 @@ fn (st: &Store) scanLeavesSkipIn(t: mut &Txn, tree: int, from: &str, to: str,
                                 append(mut &kg, db.meta[c].gen)
                                 append(mut &kv, db.meta[c].subVer)
                             }
-                            onInner(p, pm.gen, pm.subVer, pm.subSeq, pm.disk, &ks, &kg, &kv)
+                            let pDisk = if pm.dirty { -1 } else { pm.disk }
+                            let pCkpt = if pm.dirty { 0 } else { pm.ckpt }
+                            onInner(p, pm.gen, pm.subVer, pm.subSeq, pDisk, pCkpt, &ks, &kg, &kv)
                             db.meta[p].skipVer = pm.subVer
                             db.meta[p].skipEp = skipEpoch
                         }
@@ -5764,7 +5927,19 @@ fn (st: &Store) scanLeavesSkipIn(t: mut &Txn, tree: int, from: &str, to: str,
                 var ci = db.pool[fidx].child(&cursor)
                 let ci0 = ci
                 let cdepth = depth + 1
+                let smCur = db.meta[s]
+                let sDisk = if smCur.dirty { -1 } else { smCur.disk }
+                let sCkpt = if smCur.dirty { 0 } else { smCur.ckpt }
                 while ci < nk {
+                    let csk = checkChunk(s, smCur.gen, smCur.subVer, sDisk, sCkpt, ci, nk, false, rseq)
+                    if csk > 0 {
+                        ci += min(csk, nk - ci)
+                        if ci < nk {
+                            let sep = db.pool[fidx].key(ci - 1)
+                            if len(to) > 0 && sep >= to { upper = sep; hasUpper = true; return }
+                        }
+                        continue
+                    }
                     let kid = db.pool[fidx].kids[ci]
                     let km = db.meta[kid]
                     if cdepth < 16 && sc.passSlot[cdepth] == kid && sc.passGen[cdepth] == km.gen && sc.passVer[cdepth] == km.subVer {
@@ -5774,7 +5949,9 @@ fn (st: &Store) scanLeavesSkipIn(t: mut &Txn, tree: int, from: &str, to: str,
                     if !checkLoadedLeaves && kLeaf && km.loaded {
                         break
                     }
-                    if checkNode(kid, km.gen, km.subVer, km.disk, false, rseq, kLeaf) {
+                    let kDisk = if km.dirty { -1 } else { km.disk }
+                    let kCkpt = if km.dirty { 0 } else { km.ckpt }
+                    if checkNode(kid, km.gen, km.subVer, kDisk, kCkpt, false, rseq, kLeaf) {
                         ci += 1
                         if ci < nk {
                             let sep = db.pool[fidx].key(ci - 1)
@@ -5800,7 +5977,9 @@ fn (st: &Store) scanLeavesSkipIn(t: mut &Txn, tree: int, from: &str, to: str,
                             append(mut &kg0, db.meta[c].gen)
                             append(mut &kv0, db.meta[c].subVer)
                         }
-                        onInner(s, sm0.gen, sm0.subVer, sm0.subSeq, sm0.disk, &ks0, &kg0, &kv0)
+                        let s0Disk = if sm0.dirty { -1 } else { sm0.disk }
+                        let s0Ckpt = if sm0.dirty { 0 } else { sm0.ckpt }
+                        onInner(s, sm0.gen, sm0.subVer, sm0.subSeq, s0Disk, s0Ckpt, &ks0, &kg0, &kv0)
                         db.meta[s].skipVer = sm0.subVer
                         db.meta[s].skipEp = skipEpoch
                     }
@@ -5821,7 +6000,9 @@ fn (st: &Store) scanLeavesSkipIn(t: mut &Txn, tree: int, from: &str, to: str,
                                 append(mut &kg, db.meta[c].gen)
                                 append(mut &kv, db.meta[c].subVer)
                             }
-                            onInner(p, pm.gen, pm.subVer, pm.subSeq, pm.disk, &ks, &kg, &kv)
+                            let pDisk = if pm.dirty { -1 } else { pm.disk }
+                            let pCkpt = if pm.dirty { 0 } else { pm.ckpt }
+                            onInner(p, pm.gen, pm.subVer, pm.subSeq, pDisk, pCkpt, &ks, &kg, &kv)
                             db.meta[p].skipVer = pm.subVer
                             db.meta[p].skipEp = skipEpoch
                         }
@@ -7221,7 +7402,7 @@ fn (db: mut &Db) applyBulkLoad(tree: int, writes: mut &[]TxWrite, order: &[]int,
             var node = lexdb_page.newNode(false)
             let firstSep = seps[i].clone()
             append(mut &node.kids, level[i])
-            var sz = 8
+            var sz = lexdb_page.INNER_CHILD0
             i += 1
             while i < len(level) {
                 let e = lexdb_page.kidEntry(&seps[i])
@@ -8319,14 +8500,18 @@ fn walkDropped(f: &lexdb_disk.File, todo: mut &[]int, gone: mut &[]int, most: in
 fn (db: mut &Db) encodeSlot(s: int, n: int, out: mut &[]PageOut, tree: int, zcache: mut &FastMap[int, ZipMemo]): int {
     if !db.meta[s].dirty { return db.meta[s].disk }
     var pages: []int = []
+    var ckpts: []int = []
     if !db.pool[db.meta[s].frame].leaf {
         var kids: []int = []
         for k in db.pool[db.meta[s].frame].kids { append(mut &kids, k) }
-        for k in kids { append(mut &pages, db.encodeSlot(k, n, mut &out, tree, zcache)) }
+        for k in kids {
+            append(mut &pages, db.encodeSlot(k, n, mut &out, tree, zcache))
+            append(mut &ckpts, db.meta[k].ckpt)
+        }
     }
     let p = db.allocPage()
     var zb = ""
-    let body = db.leafBody(s, &pages, tree, mut &zb, zcache)
+    let body = db.leafBody(s, &pages, &ckpts, tree, mut &zb, zcache)
     lexdb_page.repack(mut &db.pool[db.meta[s].frame], &body)
     db.recost(s)
     db.meta[s].dirty = false
@@ -8340,7 +8525,7 @@ fn (db: mut &Db) encodeSlot(s: int, n: int, out: mut &[]PageOut, tree: int, zcac
 // with layouts (setColSpec) as a column leaf when its rows encode
 // (lexdb_page.colBody, 9.112), else as rows; zb set to a compressed
 // table's leaf's page body when it is written compressed (9.152).
-fn (db: mut &Db) leafBody(s: int, pages: &[]int, tree: int, zb: mut &str, zcache: mut &FastMap[int, ZipMemo]): str {
+fn (db: mut &Db) leafBody(s: int, pages: &[]int, ckpts: &[]int, tree: int, zb: mut &str, zcache: mut &FastMap[int, ZipMemo]): str {
     zb = ""
     let f = db.meta[s].frame
     if db.pool[f].leaf && db.colsOn() {
@@ -8382,7 +8567,7 @@ fn (db: mut &Db) leafBody(s: int, pages: &[]int, tree: int, zb: mut &str, zcache
             None {}
         }
     }
-    return lexdb_page.nodeBody(&db.pool[f], pages)
+    return lexdb_page.nodeBodyE(&db.pool[f], pages, ckpts)
 }
 
 // Gives tree (a table's) its layouts, layout i's kind per place
@@ -8997,8 +9182,9 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
                 }
                 db.ckpt += 1
                 n = db.ckpt
-                var roots = db.cutPages(n, mut &c, mut &out)
-                metaPage = db.ckptLists(n, &c, &roots, mut &out, mut &newLists)
+                var rootCkpts: []int = []
+                var roots = db.cutPages(n, mut &c, mut &out, mut &rootCkpts)
+                metaPage = db.ckptLists(n, &c, &roots, &rootCkpts, mut &out, mut &newLists)
                 db.endSnapIn(c.snap)
                 db.cutEnds += 1
                 target = c.target
@@ -9035,11 +9221,14 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
             var c = db.lockedCut()
             db.lateRelease = false
             var roots: []int = []
+            var rootCkpts: []int = []
             for i in 0..len(c.ids) {
                 append(mut &roots, c.ids[i])
                 append(mut &roots, db.encodeSlot(c.roots[i], n, mut &out, c.ids[i], mut &zcache))
+                append(mut &rootCkpts, c.ids[i])
+                append(mut &rootCkpts, db.meta[c.roots[i]].ckpt)
             }
-            metaPage = db.ckptLists(n, &c, &roots, mut &out, mut &newLists)
+            metaPage = db.ckptLists(n, &c, &roots, &rootCkpts, mut &out, mut &newLists)
             target = c.target
             reserve = db.reserveAhead()
             ckPages = db.npages
@@ -9105,27 +9294,27 @@ const CUT_CHUNK_TASK = 1    // in the checkpointer's task: one leaf, then a yiel
 // then (-1: a child this checkpoint writes too, given its page by cutPages).
 // Its page, body and count once known; conv: its rows were converted (9.114).
 // zb: a compressed leaf's page body (lexdb_rows.zipBody), written instead of body (9.152)
-type CutNode = record { slot: int; gen: int; tree: int; spec: int; leaf: bool; kids: []int; page: int; body: str; n: int; conv: bool; zb: str }
+type CutNode = record { slot: int; gen: int; tree: int; spec: int; leaf: bool; kids: []int; kidCkpts: []int; page: int; body: str; n: int; conv: bool; zb: str }
 
 // What a checkpoint writes, as of its cut: the snapshot that keeps it
 // (-1 none: lockedCut's), the commits it holds (seq; target, the last batch
 // applied), where recovery replays from (seg, off, batch), the next tree's
 // id; how many of freeAfterNext's pages were freed before it and the
 // dropped subtrees then; the trees (ids, roots: their root slots, rootDisk:
-// a clean root's page, -1 one written); the nodes to write, children before
-// parents (at: slot -> index), and the trees' layouts then.
+// a clean root's page, -1 one written; rootCkpt: a clean root's write ckpt);
+// the nodes to write, children before parents (at: slot -> index), and the trees' layouts then.
 type CkCut = record {
     snap: int; seq: int; target: int; seg: int; off: int; batch: int; nextTree: int
     freedLen: int; dropped: []int
     sharedLen: int      // how many of sharedLog's entries were made before it (the shared pages' counts it writes)
-    ids: []int; roots: []int; rootDisk: []int
+    ids: []int; roots: []int; rootDisk: []int; rootCkpt: []int
     nodes: []CutNode; at: FastMap[int, int]
     specs: []lexdb_rows.Spec; colsOn: bool; check: bool
     chunk: int          // leaves encoded at a time (Db.cutChunk)
 }
 
 fn emptyCut(): CkCut {
-    return CkCut{snap: -1, seq: 0, target: 0, seg: 0, off: 0, batch: 0, nextTree: 0, freedLen: 0, dropped: [], sharedLen: 0, ids: [], roots: [], rootDisk: [],
+    return CkCut{snap: -1, seq: 0, target: 0, seg: 0, off: 0, batch: 0, nextTree: 0, freedLen: 0, dropped: [], sharedLen: 0, ids: [], roots: [], rootDisk: [], rootCkpt: [],
                nodes: [], at: newFastMap(), specs: [], colsOn: false, check: false, chunk: CUT_CHUNK}
 }
 
@@ -9148,6 +9337,7 @@ fn (db: &Db) cutHead(snap: int): CkCut {
         append(mut &c.ids, id)
         append(mut &c.roots, r)
         append(mut &c.rootDisk, if db.meta[r].dirty { -1 } else { db.meta[r].disk })
+        append(mut &c.rootCkpt, if db.meta[r].dirty { 0 } else { db.meta[r].ckpt })
     }
     return c
 }
@@ -9183,13 +9373,18 @@ fn (db: &Db) cutSlot(s: int, tree: int, c: mut &CkCut) {
     let f = db.meta[s].frame
     let leaf = db.pool[f].leaf
     var kids: []int = []
+    var kidCkpts: []int = []
     if !leaf {
         for i in 0..len(db.pool[f].kids) {
             let k = db.pool[f].kids[i]
             if db.meta[k].dirty {
                 db.cutSlot(k, tree, mut &c)
                 append(mut &kids, -1)
-            } else { append(mut &kids, db.meta[k].disk) }
+                append(mut &kidCkpts, 0)
+            } else {
+                append(mut &kids, db.meta[k].disk)
+                append(mut &kidCkpts, db.meta[k].ckpt)
+            }
         }
     }
     var spec = -1
@@ -9200,7 +9395,7 @@ fn (db: &Db) cutSlot(s: int, tree: int, c: mut &CkCut) {
         }
     }
     c.at.put(s, len(c.nodes))
-    append(mut &c.nodes, CutNode{slot: s, gen: db.meta[s].gen, tree: tree, spec: spec, leaf: leaf, kids: kids, page: -1, body: "", n: 0, conv: false, zb: ""})
+    append(mut &c.nodes, CutNode{slot: s, gen: db.meta[s].gen, tree: tree, spec: spec, leaf: leaf, kids: kids, kidCkpts: kidCkpts, page: -1, body: "", n: 0, conv: false, zb: ""})
 }
 
 // Whether the snapshot still has every inner node of the cut.
@@ -9220,24 +9415,31 @@ fn (db: mut &Db) innersAt(c: &CkCut): bool {
 // a node changed since stays changed, and the page it was given is freed
 // after the next checkpoint, as markDirty frees a clean node's. The
 // trees' roots: (id, page) pairs.
-fn (db: mut &Db) cutPages(n: int, c: mut &CkCut, out: mut &[]PageOut): []int {
+fn (db: mut &Db) cutPages(n: int, c: mut &CkCut, out: mut &[]PageOut, rootCkpts: mut &[]int): []int {
     for i in 0..len(c.nodes) { c.nodes[i].page = db.allocPage() }
     for i in 0..len(c.nodes) {
         let s = c.nodes[i].slot
         if !c.nodes[i].leaf {
             var pages: []int = []
+            var ckpts: []int = []
             let v = db.verOf(s, c.seq)
             let node = db.snapNode(s, v)
             for j in 0..len(c.nodes[i].kids) {
                 let p = c.nodes[i].kids[j]
-                if p >= 0 { append(mut &pages, p) } else {
+                if p >= 0 {
+                    append(mut &pages, p)
+                    append(mut &ckpts, c.nodes[i].kidCkpts[j])
+                } else {
                     match c.at.get(&node.kids[j]) {
-                        Some(x) { append(mut &pages, c.nodes[x].page) }
+                        Some(x) {
+                            append(mut &pages, c.nodes[x].page)
+                            append(mut &ckpts, n)
+                        }
                         None { panic("lexdb: checkpoint: a changed child is not in the cut") }
                     }
                 }
             }
-            c.nodes[i].body = lexdb_page.nodeBody(node, &pages)
+            c.nodes[i].body = lexdb_page.nodeBodyE(node, &pages, &ckpts)
             c.nodes[i].n = node.count()
         }
         var ok = db.meta[s].used && db.meta[s].gen == c.nodes[i].gen && db.meta[s].dirty && db.meta[s].loaded && db.meta[s].since <= c.seq
@@ -9260,9 +9462,16 @@ fn (db: mut &Db) cutPages(n: int, c: mut &CkCut, out: mut &[]PageOut): []int {
     var roots: []int = []
     for i in 0..len(c.ids) {
         append(mut &roots, c.ids[i])
-        if c.rootDisk[i] >= 0 { append(mut &roots, c.rootDisk[i]) } else {
+        append(rootCkpts, c.ids[i])
+        if c.rootDisk[i] >= 0 {
+            append(mut &roots, c.rootDisk[i])
+            append(rootCkpts, c.rootCkpt[i])
+        } else {
             match c.at.get(&c.roots[i]) {
-                Some(x) { append(mut &roots, c.nodes[x].page) }
+                Some(x) {
+                    append(mut &roots, c.nodes[x].page)
+                    append(rootCkpts, n)
+                }
                 None { panic("lexdb: checkpoint: a changed root is not in the cut") }
             }
         }
@@ -9271,9 +9480,9 @@ fn (db: mut &Db) cutPages(n: int, c: mut &CkCut, out: mut &[]PageOut): []int {
 }
 
 // The rest of checkpoint n after its nodes' pages: the list pages of the
-// trees' roots (roots: (id, page) pairs), of the dropped subtrees and of the
-// free pages, added to out (and to lists), and its meta page.
-fn (db: mut &Db) ckptLists(n: int, c: &CkCut, roots: &[]int, out: mut &[]PageOut, lists: mut &[]int): []byte {
+// trees' roots (roots: (id, page) pairs), root write checkpoints, dropped subtrees
+// and free pages, added to out (and to lists), and its meta page.
+fn (db: mut &Db) ckptLists(n: int, c: &CkCut, roots: &[]int, rootCkpts: &[]int, out: mut &[]PageOut, lists: mut &[]int): []byte {
     // the pages freed before the cut (those freed since are the next one's)
     var freed: []int = []
     var rest: []int = []
@@ -9302,6 +9511,11 @@ fn (db: mut &Db) ckptLists(n: int, c: &CkCut, roots: &[]int, out: mut &[]PageOut
     // what is left, and what this checkpoint frees.
     var rootPages: []int = []
     for i in 0..lexdb_page.listPages(len(roots)) { append(mut &rootPages, db.allocPage()) }
+    let inlineCkpts = len(rootCkpts) <= lexdb_page.META_INLINE_MAX_TREES * 2
+    var rootCkptPages: []int = []
+    if !inlineCkpts {
+        for i in 0..lexdb_page.listPages(len(rootCkpts)) { append(mut &rootCkptPages, db.allocPage()) }
+    }
     var dropVals: []int = []
     var i = 0
     while i + 1 < len(c.dropped) {
@@ -9333,6 +9547,14 @@ fn (db: mut &Db) ckptLists(n: int, c: &CkCut, roots: &[]int, out: mut &[]PageOut
         append(mut &out, PageOut{no: rootPages[i], leaf: false, n: 0, body: "", raw: pop(mut &rl)})
         i -= 1
     }
+    if !inlineCkpts {
+        var rcl = lexdb_page.encodeList(rootCkpts, &rootCkptPages)
+        i = len(rcl) - 1
+        while i >= 0 {
+            append(mut &out, PageOut{no: rootCkptPages[i], leaf: false, n: 0, body: "", raw: pop(mut &rcl)})
+            i -= 1
+        }
+    }
     var fl = lexdb_page.encodeList(&freeVals, &freePages)
     i = len(fl) - 1
     while i >= 0 {
@@ -9347,6 +9569,7 @@ fn (db: mut &Db) ckptLists(n: int, c: &CkCut, roots: &[]int, out: mut &[]PageOut
     }
     for p in sharedPages { append(mut &lists, p) }
     for p in rootPages { append(mut &lists, p) }
+    for p in rootCkptPages { append(mut &lists, p) }
     for p in dropPages { append(mut &lists, p) }
     for p in freePages { append(mut &lists, p) }
     db.pendingFree = freedRuns
@@ -9355,8 +9578,10 @@ fn (db: mut &Db) ckptLists(n: int, c: &CkCut, roots: &[]int, out: mut &[]PageOut
                             runs: if len(freePages) > 0 { freePages[0] } else { 0 },
                             replaySeg: c.seg, replayOff: c.off, replayBatch: c.batch,
                             nextTree: c.nextTree, dropped: if len(dropPages) > 0 { dropPages[0] } else { 0 },
-                            covers: c.target, shared: if len(sharedPages) > 0 { sharedPages[0] } else { 0 }}
-    return lexdb_page.encodeMeta(&m, n % 2)
+                            covers: c.target, shared: if len(sharedPages) > 0 { sharedPages[0] } else { 0 },
+                            rootCkpts: if len(rootCkptPages) > 0 { rootCkptPages[0] } else { 0 }}
+    let emptyCk: []int = []
+    return lexdb_page.encodeMetaWithCkpts(&m, if inlineCkpts { rootCkpts } else { &emptyCk }, n % 2)
 }
 
 fn (db: &Db) snapLive(id: int): bool {
@@ -10108,6 +10333,7 @@ fn openIn(fs: lexdb_disk.Fs, logFs: lexdb_disk.Fs, split: bool, opts: Options): 
     let data = try fs.openBuffered(DATA, true)
     let size = try data.size()
     var best: Option[lexdb_page.Meta] = None
+    var bestInlineCkpts: []int = []
     if size >= 2 * PAGE {
         var b = array(PAGE, byte(0))
         for i in 0..2 {
@@ -10115,7 +10341,10 @@ fn openIn(fs: lexdb_disk.Fs, logFs: lexdb_disk.Fs, split: bool, opts: Options): 
             match lexdb_page.decodeMeta(&b, i) {
                 Some(m) {
                     let better = match best { Some(o) { m.ckpt > o.ckpt } None { true } }
-                    if better { best = Some(m) }
+                    if better {
+                        best = Some(m)
+                        bestInlineCkpts = lexdb_page.decodeMetaInlineCkpts(&b)
+                    }
                 }
                 None {}
             }
@@ -10125,12 +10354,19 @@ fn openIn(fs: lexdb_disk.Fs, logFs: lexdb_disk.Fs, split: bool, opts: Options): 
         return Err(lexdb_base.corrupt("no valid meta page, and the log does not start at its beginning"))
     }
     let m = best.unwrapOr(lexdb_page.Meta{ckpt: 0, npages: 2, roots: 0, replaySeg: 1, replayOff: 0,
-                                          replayBatch: 1, nextTree: 1, dropped: 0, runs: 0, covers: -1, shared: 0})
+                                          replayBatch: 1, nextTree: 1, dropped: 0, runs: 0, covers: -1, shared: 0, rootCkpts: 0})
     var lists: []int = []
     let roots = try lexdb_page.readList(&data, m.roots, mut &lists)
+    let rootCkptVals = if m.rootCkpts > 0 { try lexdb_page.readList(&data, m.rootCkpts, mut &lists) } else { bestInlineCkpts }
     let runs = try lexdb_page.readList(&data, m.runs, mut &lists)
     let dropped = try lexdb_page.readList(&data, m.dropped, mut &lists)
     let sharedVals = if m.shared > 0 { try lexdb_page.readList(&data, m.shared, mut &lists) } else { [] }
+    var rootCkptMap: FastMap[int, int] = newFastMap()
+    var rcIdx = 0
+    while rcIdx + 1 < len(rootCkptVals) {
+        rootCkptMap.put(rootCkptVals[rcIdx], rootCkptVals[rcIdx + 1])
+        rcIdx += 2
+    }
     var db = newDb(fs, logFs, data, opts, &m)
     db.fileEnd = size
     db.free = runs
@@ -10151,7 +10387,7 @@ fn openIn(fs: lexdb_disk.Fs, logFs: lexdb_disk.Fs, split: bool, opts: Options): 
     while i + 1 < len(roots) {
         let s = db.allocSlot()
         db.meta[s].disk = roots[i + 1]
-        db.meta[s].ckpt = m.ckpt
+        db.meta[s].ckpt = rootCkptMap.get(&roots[i]).unwrapOr(0)
         db.meta[s].root = true
         db.trees.put(roots[i], s)
         i += 2
@@ -10186,6 +10422,7 @@ fn audit(fs: lexdb_disk.Fs): Result[str, lexdb_base.DbErr] {
     }
     var lists: []int = []
     let roots = try lexdb_page.readList(&data, m.roots, mut &lists)
+    if m.rootCkpts > 0 { let _rc = try lexdb_page.readList(&data, m.rootCkpts, mut &lists) }
     let runs = try lexdb_page.readList(&data, m.runs, mut &lists)
     let dropped = try lexdb_page.readList(&data, m.dropped, mut &lists)
     let sharedVals = if m.shared > 0 { try lexdb_page.readList(&data, m.shared, mut &lists) } else { [] }
@@ -12270,7 +12507,7 @@ fn openReplicaIn(fs: lexdb_disk.Fs, logFs: lexdb_disk.Fs, split: bool, opts: Opt
     // trees are the replica sessions' temporary ones, numbered from
     // lexdb_tmpstore.LOCAL_BASE (createTree; 9.137 phase 5)
     let m = lexdb_page.Meta{ckpt: 0, npages: 2, roots: 0, replaySeg: 1, replayOff: 0, replayBatch: 1, nextTree: lexdb_tmpstore.LOCAL_BASE,
-                            dropped: 0, runs: 0, covers: -1, shared: 0}
+                            dropped: 0, runs: 0, covers: -1, shared: 0, rootCkpts: 0}
     let db = newDb(fs, logFs, lexdb_disk.File.Real(-1, false), opts, &m)
     return Ok(Store{sh: task.shared(db), fo: Some(fo), memo: lexdb_memo.newMemo(), locks: lexdb_locks.newLocks(), ro: true, id: nextStoreId()})
 }

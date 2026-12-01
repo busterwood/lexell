@@ -157,7 +157,7 @@ In most databases (including PostgreSQL), materialized views are static snapshot
 
 - **Automatic incremental maintenance (`FAST`).** Inserts, updates, deletes, and bulk loads update only the affected summary rows in **under 1 ms** — supporting cascading multi-level rollup DAGs, composable **HyperLogLog++ / t-digest sketches** for approximate distinct counts and percentiles, and sharded append-only delta trees (`refresh = 'realtime'`) for high-contention hot keys (**23,367 durable commits/s**).
 - **Transparent query rewrite (`query_rewrite = true`).** Your application keeps querying the base tables unchanged; the planner automatically rewrites coarser rollups, filtered slices, `DATE_TRUNC` groupings, exact `COUNT(DISTINCT)` over MV keys, and dimension join-backs onto the materialized view.
-- **Automatic zone maps & five data skipping index types.** Every columnar table automatically tracks hierarchical min/max bounds for range and Top-N pruning, and optional per-block skipping indexes (`minmax`/`brin`, `set`, `bloom_filter`, `ngrambf`, `tokenbf`) prune wide-table scans — including leading-wildcard `LIKE '%substring%'` and `ILIKE` — with **zero OLTP write slowdown**.
+- **Automatic zone maps & seven coarse-grained persistent data skipping index types.** Every columnar table automatically tracks hierarchical min/max bounds for range and Top-N pruning, and optional coarse-grained skipping indexes (`minmax`/`brin`, `minmax_multi`, `imprint`, `set`, `bloom_filter`, `ngrambf`, `tokenbf`) — persisted on disk keyed by each page's immutable `(page, checkpoint)` write epoch with configurable `WITH (granularity = N)` / `pages_per_range = N` — prune wide-table scans (including leading-wildcard `LIKE '%substring%'` and `ILIKE`) from the very first cold query after restart with **zero OLTP write slowdown**.
 
 ```sql
 -- Maintained incrementally on every write; base-table queries rewrite onto it automatically
@@ -437,7 +437,7 @@ Read the user guide: **[Materialized views and transparent query rewrite](lexell
 A regular B+tree index is great for exact key lookups, but indexing five or ten text and analytics columns on a wide table bloats storage and slows down writes. LexDB solves this in two layers:
 
 1. **Always-on automatic zone maps & hash-join runtime filters.** Every columnar table tracks min/max bounds hierarchically inside its B+tree automatically — pruning irrelevant blocks for range filters, dynamic `ORDER BY ... LIMIT` queries (`sort_lim` runs in **7 ms** vs 40–111 ms), and selective hash joins (pushing build-side MinMax bounds, small `IN` sets, and register-blocked L1 Bloom filters into probe scans — **2.56×** faster than 1-core PostgreSQL 18 and **1.43×** faster than 4-process PostgreSQL 18 across 6 star-schema join patterns, up to **35.1×** PG4 on `J6`).
-2. **Optional data skipping indexes.** Add lightweight per-block summaries (`minmax`/`brin`, `set`, `bloom_filter`, `ngrambf`, or `tokenbf`) on columns you filter or join on — including selective point lookups and text searches.
+2. **Optional coarse-grained persistent data skipping indexes.** Add compact persisted block-range summaries (`minmax`/`brin`, `minmax_multi`, `imprint`, `set`, `bloom_filter`, `ngrambf`, or `tokenbf`, with tunable `granularity` / `pages_per_range`) on columns you filter or join on — including selective point lookups, outlier-tolerant ranges, and text searches.
 
 | ClickBench 1M query | Filter | Skipping index | Baseline | With skipping index | Speedup |
 |---|---|---|---:|---:|---:|
@@ -476,7 +476,7 @@ psql -h 127.0.0.1 -p 5433 -U postgres lexdb
 | [Driver & ORM compatibility](lexell/docs/lexdb/compatibility.md) | Verified matrix and reproducible test suite across SQLAlchemy, Alembic, Django, Entity Framework Core, psycopg, asyncpg, pymssql, oracledb, ODP.NET, and Knex on all three doors. |
 | [LexDB performance report](lexell/docs/lexdb/performance.md) | Full query-by-query TPC-H, ClickBench, 35 analytic, OLTP (`pgbench`/`sysbench`), materialized view, and bulk load numbers against PostgreSQL 18. |
 | [Materialized views](lexell/docs/lexdb/materialized-views.md) | Incremental `FAST` updates, transparent query rewrite, real-time delta merging, sketches, and cascading DAGs. |
-| [Data skipping indexes](lexell/docs/lexdb/skipping-indexes.md) | When to use `minmax`/`brin`, `set`, `bloom_filter`, `ngrambf`, and `tokenbf` — with plain-English examples. |
+| [Data skipping indexes](lexell/docs/lexdb/skipping-indexes.md) | When to use `minmax`/`brin`, `minmax_multi`, `imprint`, `set`, `bloom_filter`, `ngrambf`, and `tokenbf` — plus `granularity` / `pages_per_range` and cold-restart persistence. |
 | [Compressed tables](lexell/docs/lexdb/compression.md) | `USING compressed`, `DATA_COMPRESSION = PAGE` and `ROW STORE COMPRESS`: what they save, what they cost, and the table's dictionary. |
 | [Read replicas](lexell/docs/lexdb/replicas.md) | Scaling reads across cores, per-door read-only routing, and `WAIT FOR LSN`. |
 | [Assertions](lexell/docs/lexdb/assertions.md) | SQL-standard `CREATE ASSERTION` enforced across PostgreSQL, SQL Server, and Oracle doors. |
