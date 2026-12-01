@@ -353,8 +353,8 @@ def make_lexdb_summary_chart(theme_name: str) -> str:
         ("ClickBench 1M (Warm, 43q)", 2.71, "4.21 s vs 11.40 s · 43/43 faster", t["lex"]),
         ("Durable OLTP Updates (32c)", 2.66, "66.7k/s vs 25.0k/s · 0.42 ms p50", t["lex"]),
         ("Bulk \\copy Load (10M rows)", 2.52, "3.18 s vs 8.01 s · 2.1 GB RSS", t["lex"]),
-        ("JSONBench 1M (Warm, 5q, 1 core)", 2.26, "0.88 s vs 1.98 s · 5/5 faster · cold 7.60×", t["lex"]),
-        ("JSON Output (TPC-H, 10q, 1 core)", 1.69, "geomean · 9/10 level or faster · bulk 3.0–3.6×", t["lex"]),
+        ("JSONBench 1M (Warm, 5q, 1 core)", 2.32, "0.85 s vs 1.98 s · 5/5 faster · cold 7.60×", t["lex"]),
+        ("JSON Output (TPC-H, 10q, 1 core)", 1.92, "geomean · 9/10 faster · bulk 3.9–5.0×", t["lex"]),
         ("OLTP Selects (32c, 3 replicas)", 1.49, "475–480k/s vs 321.3k/s · 0.17 ms lag", t["lex"]),
         ("ClickBench 1M (Disk-Cold, 43q)", 1.15, "18.97 s vs 21.83 s · 26/43 faster", t["lex_cold"]),
     ]
@@ -1056,7 +1056,7 @@ def make_lexdb_jsonbench_chart(theme_name: str) -> str:
         draw_legend([("LexDB", t["lex"]), ("LexDB compressed", t["lex_cold"]), ("PostgreSQL 1 core", t["peer1"]), ("PostgreSQL 4 proc", t["peer2"])], 22, 70, t),
     ]
     panels = [
-        (22, "Warm cache", [("1M documents", [0.875, 0.816, 2.284, 1.976]), ("10M documents", [9.72, 8.75, 23.37, 16.36])]),
+        (22, "Warm cache", [("1M documents", [0.853, 0.795, 2.284, 1.976]), ("10M documents", [9.40, 8.60, 23.37, 16.36])]),
         (430, "Disk-cold (page cache dropped before every run)", [("1M documents", [2.79, 2.25, 21.56, 21.21]), ("10M documents", [29.33, 24.29, 218.53, 179.02])]),
     ]
     cols = [t["lex"], t["lex_cold"], t["peer1"], t["peer2"]]
@@ -1092,11 +1092,11 @@ def make_lexdb_jsonout_chart(theme_name: str) -> str:
     ]
     panels = [
         (22, "API pages (customers 1000–1009, one day)", [
-            ("q1 row as JSON", 0.6, 1.4), ("q3 flat object", 1.3, 2.7), ("q5 order + lines", 1.7, 2.7),
-            ("q7 cust→order→line", 2.3, 2.8), ("q9 one array", 0.6, 1.3)]),
+            ("q1 row as JSON", 0.5, 1.4), ("q3 flat object", 1.2, 2.7), ("q5 order + lines", 1.6, 2.7),
+            ("q7 cust→order→line", 2.1, 2.8), ("q9 one array", 0.6, 1.3)]),
         (430, "Bulk exports (thousands of documents)", [
-            ("q2 row as JSONB", 122.0, 439.0), ("q4 flat object", 221.0, 656.9), ("q6 order + lines", 178.8, 220.2),
-            ("q8 cust→order→line", 737.6, 730.6), ("q10 one array", 183.0, 133.9)]),
+            ("q2 row as JSONB", 88.0, 439.0), ("q4 flat object", 168.0, 656.9), ("q6 order + lines", 162.4, 220.2),
+            ("q8 cust→order→line", 707.6, 730.6), ("q10 one array", 162.6, 133.9)]),
     ]
     for px, ptitle, rows in panels:
         py, pw, ph = 84, 388, 244
