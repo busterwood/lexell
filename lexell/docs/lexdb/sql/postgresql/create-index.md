@@ -39,7 +39,7 @@ DROP [ SKIPPING ] INDEX [ IF EXISTS ] name
 : A table, optionally schema-qualified. A view cannot have an index.
 
 `USING btree` | *skipping_method*
-: The index method. `btree` is the default. Data skipping methods (`minmax`/`brin`, `set(max_rows)`, `bloom_filter(bits_per_key, size_bytes, hashes)`, `ngrambf(n, size_bytes, hashes)`, `tokenbf(size_bytes, hashes)`) store compact per-node summaries across the table's B+tree hierarchy so analytical scans prune entire subtrees without reading non-matching leaves. Skipping indexes cannot be `UNIQUE` and index a single column; they incur zero maintenance work on OLTP writes (subtrees invalidate via a version counter and refresh lazily or on `ANALYZE`).
+: The index method. `btree` is the default. Data skipping methods (`minmax`/`brin`, `set(max_rows)`, `bloom_filter(bits_per_key, size_bytes, hashes)`, `ngrambf(n, size_bytes, hashes)`, `tokenbf(size_bytes, hashes)`) store compact per-node summaries across the table's B+tree hierarchy so analytical scans prune entire subtrees without reading non-matching leaves. Skipping indexes cannot be `UNIQUE` and index a single column, or the text `->>` gives of a `json` or `jsonb` column's path (`((data ->> 'k'))`); `bloom_filter`, `ngrambf` and `tokenbf` on a `json` or `jsonb` column itself summarise every value in its documents. They incur zero maintenance work on OLTP writes (subtrees invalidate via a version counter and refresh lazily), and their summaries are kept in memory: after a restart the first scan of a table makes them again.
 
 *column_name*, `(` *expression* `)`, *function_call*
 : What the index holds: columns, or expressions of the row's columns (`lower(email)`, `(a + b)`), with no
@@ -203,7 +203,7 @@ ROLLBACK
 
 ### F. Data skipping indexes
 
-Data skipping indexes prune B+tree subtrees for equality, `IN`, range, and substring `LIKE` / `ILIKE` predicates (also inside `OR`, when every branch has one) without secondary B+tree write amplification. Supported methods are `minmax` (alias `brin`), `set(max_rows)` (default `32`), `bloom_filter(bits_per_key, size_bytes, hashes)` (default `10, 2048, 3`), `ngrambf(n, size_bytes, hashes)` (default `3, 2048, 3`), and `tokenbf(size_bytes, hashes)` (default `2048, 3`); parameters can also be passed via `WITH (max_rows = ..., bits_per_key = ..., n = ..., size = ..., hashes = ...)`, and `ngrambf` / `tokenbf` take `WITH (case_insensitive = true)` to store ASCII-folded summaries for `ILIKE`. See [Data skipping indexes](../../skipping-indexes.md) for the full parameter, predicate, and persistence reference.
+Data skipping indexes prune B+tree subtrees for equality, `IN`, range, and substring `LIKE` / `ILIKE` predicates (also inside `OR`, when every branch has one) without secondary B+tree write amplification. Supported methods are `minmax` (alias `brin`), `set(max_rows)` (default `32`), `bloom_filter(bits_per_key, size_bytes, hashes)` (default `10, 2048, 3`), `ngrambf(n, size_bytes, hashes)` (default `3, 2048, 3`), and `tokenbf(size_bytes, hashes)` (default `2048, 3`); parameters can also be passed via `WITH (max_rows = ..., bits_per_key = ..., n = ..., size = ..., hashes = ...)`, and `ngrambf` / `tokenbf` take `WITH (case_insensitive = true)` to store ASCII-folded summaries for `ILIKE`. See [Data skipping indexes](../../skipping-indexes.md) for the full parameter, predicate and JSON reference.
 
 <!-- example: postgresql -->
 ```sql

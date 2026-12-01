@@ -7228,19 +7228,81 @@ fn skipColPlaceKind(col: &lexdb_sql.ColDef): byte {
     return lexdb_rows.PK_NONE
 }
 
+// x as a JSON path's text: col ->> k, or col -> k1 -> ... ->> kn (each k a constant name or element number): col's name
+// and the keys ("t" and a name, "i" and a number), as lexdb_pipe's conditions name them. false: another expression.
+fn skipJsonPath(x: &Expr, col: mut &str, keys: mut &[]str): bool {
+    match x {
+        Expr.Call(n, args, _) {
+            if n != "#json_arrow_text" || len(args) != 2 { return false }
+            var ks: []str = []
+            var at = lexdb_sql.cloneExpr(&args[0])
+            var last = lexdb_sql.cloneExpr(&args[1])
+            while true {
+                match &last {
+                    Expr.Lit(v) {
+                        match v {
+                            Val.Text(k) { collections.insert(mut &ks, 0, "t" + k) }
+                            Val.Int(k) { collections.insert(mut &ks, 0, "i" + k.toStr()) }
+                            else { return false }
+                        }
+                    }
+                    else { return false }
+                }
+                match &at {
+                    Expr.Col(c, _) {
+                        col = c.clone()
+                        keys = ks
+                        return true
+                    }
+                    Expr.Call(n2, a2, _) {
+                        if n2 != "#json_arrow" || len(a2) != 2 { return false }
+                        let nx = lexdb_sql.cloneExpr(&a2[0])
+                        last = lexdb_sql.cloneExpr(&a2[1])
+                        at = nx
+                    }
+                    else { return false }
+                }
+            }
+            return false
+        }
+        else { return false }
+    }
+}
+
 fn createSkipIndex(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt): Result[Res, DbErr] {
     if s.conc && txn.inBlock() { return Err(e("25001", "CREATE INDEX CONCURRENTLY cannot run inside a transaction block")) }
     let kind = lexdb_skip.parseKind(&s.skipMethod)
     if kind == 0 { return Err(e("0A000", &("skipping index method \"" + s.skipMethod + "\" is not supported"))) }
-    if len(s.names) != 1 || len(s.names[0]) == 0 {
-        return Err(e("0A000", "skipping indexes support a single plain column"))
+    if len(s.names) != 1 {
+        return Err(e("0A000", "skipping indexes support a single column or expression"))
     }
     let t = try needTable(st, txn, &s.table)
     try lexdb_priv.needRelOwner(st, txn, &t.name, &"table")
-    let colName = s.names[0].clone()
+    // a column; a JSON path's text of a json or jsonb column (data ->> 'k', data -> 'a' ->> 'b': XM_PATH); a json or jsonb
+    // column itself, every value in its documents (XM_ALL) (design/lexdb-json.md 7)
+    var colName = s.names[0].clone()
+    var xmode = lexdb_skip.XM_NONE
+    var xkeys: []str = []
+    if len(colName) == 0 {
+        if len(s.exprs) == 0 || !skipJsonPath(&s.exprs[0], mut &colName, mut &xkeys) {
+            return Err(e("0A000", "skipping indexes support a column, or the text ->> gives of a json or jsonb column's path"))
+        }
+        xmode = lexdb_skip.XM_PATH
+    }
     let ci = lexdb_bind.colIndex(&t.cols, &colName)
     if ci < 0 { return Err(e("42703", &("column \"" + colName + "\" does not exist"))) }
-    let pk = skipColPlaceKind(&t.cols[ci])
+    let jo = t.cols[ci].typ.oid
+    let isJson = jo == lexdb_sql.OID_JSON || jo == lexdb_sql.OID_JSONB
+    if xmode == lexdb_skip.XM_PATH && !isJson {
+        return Err(e("0A000", &("column \"" + colName + "\" is not of type json or jsonb")))
+    }
+    if xmode == lexdb_skip.XM_NONE && isJson {
+        if kind != lexdb_skip.SKIP_BLOOM && kind != lexdb_skip.SKIP_NGRAM && kind != lexdb_skip.SKIP_TOKEN {
+            return Err(e("0A000", &("skipping index method \"" + lexdb_skip.kindName(kind) + "\" does not support a json column (index a path's text, (" + colName + " ->> 'key'), instead)")))
+        }
+        xmode = lexdb_skip.XM_ALL
+    }
+    let pk = if xmode != lexdb_skip.XM_NONE { lexdb_rows.PK_TEXT } else { skipColPlaceKind(&t.cols[ci]) }
     if pk == lexdb_rows.PK_NONE {
         return Err(e("0A000", &("skipping index method \"" + lexdb_skip.kindName(kind) + "\" does not support column \"" + colName + "\" type")))
     }
@@ -7248,7 +7310,7 @@ fn createSkipIndex(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_
         return Err(e("0A000", &("skipping index method \"" + lexdb_skip.kindName(kind) + "\" requires a text column")))
     }
     var ixName = s.index.clone()
-    if len(ixName) == 0 { ixName = try chooseIndexName(st, txn, &t, &[colName.clone()]) }
+    if len(ixName) == 0 { ixName = try chooseIndexName(st, txn, &t, &[if xmode == lexdb_skip.XM_PATH { indexColName(&s.exprs[0]) } else { colName.clone() }]) }
     var ixKey = lexdb_sql.qual(&lexdb_sql.schemaOf(&t.name), &ixName)
     if s.mdialect == lexdb_sql.MD_TSQL { ixKey = try lexdb_ixname.createKey(st, txn, &t, &ixKey) }
     let existsRel = try relExists(st, txn, &ixKey)
@@ -7262,7 +7324,13 @@ fn createSkipIndex(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_
     }
     let pl = if len(t.slots) == 0 { ci } else { t.slots[ci] }
     var m = lexdb_skip.defaultMeta(ixKey.clone(), ixName, t.name.clone(), t.tree, colName, pl, pk, kind)
-    if pk == lexdb_rows.PK_TEXT && lexdb_sql.collKind(&t.cols[ci].coll) == lexdb_sql.COLL_CI { m.ci = true }
+    if xmode == lexdb_skip.XM_NONE && pk == lexdb_rows.PK_TEXT && lexdb_sql.collKind(&t.cols[ci].coll) == lexdb_sql.COLL_CI { m.ci = true }
+    if xmode != lexdb_skip.XM_NONE {
+        m.xmode = xmode
+        m.xkeys = xkeys
+        m.xjsonb = jo == lexdb_sql.OID_JSONB
+        m.xpl = lexdb_skip.xplaceOf(pl, xmode, &m.xkeys)
+    }
     // WITH (case_insensitive = true): ASCII letters folded in the summaries, so ILIKE
     // prunes (tokenbf can only so); LIKE still prunes, its pieces folded the same way
     if len(s.skipParams) >= 4 && s.skipParams[3] > 0 {

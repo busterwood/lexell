@@ -12,8 +12,9 @@ entire subtrees can be skipped in one check). That gives you three practical adv
 - **Accelerates queries B+trees cannot:** including leading-wildcard `LIKE '%google%'` substring searches and unsorted
   high-cardinality filters across wide tables.
 
-Data skipping works identically across the PostgreSQL, Oracle (TNS), and SQL Server (TDS) doors, respects MVCC snapshot
-isolation, and persists across restarts.
+Data skipping works identically across the PostgreSQL, Oracle (TNS), and SQL Server (TDS) doors and respects MVCC
+snapshot isolation. Summaries are kept in memory: `CREATE INDEX` makes them, and after a restart the first scan of a
+table makes them again.
 
 ## What you already get for free (automatic zone maps)
 
@@ -44,7 +45,7 @@ With zero configuration, lexdb automatically skips non-matching subtrees and blo
 
 | What your query looks like | Recommended index |
 |---|---|
-| `WHERE created_at BETWEEN ...` or `WHERE amount > 1000` (numeric/date) | **None needed** (automatic zone maps already handle it; add `minmax` if you also want cold-start disk skipping) |
+| `WHERE created_at BETWEEN ...` or `WHERE amount > 1000` (numeric/date) | **None needed** (automatic zone maps already handle it) |
 | `WHERE code BETWEEN 'US-001' AND 'US-099'` (clustered/ordered **text**) | **`minmax`** (alias `brin`) |
 | `WHERE status = 'failed'` or `WHERE country IN ('JP', 'KR')` (**few distinct values** per block, unsorted) | **`set`** |
 | `WHERE user_id = 435090932899640449` or `WHERE trace_id = '...'` (**many distinct values**, exact `=` / `IN`) | **`bloom_filter`** (alias `bloom`) |
@@ -64,9 +65,6 @@ table's indexes (or the automatic zone maps) can check — see [OR conditions](#
 - **Text columns with natural ordering or clustering**, such as ISO timestamp strings (`'2026-11-26T...'`), sequential
   invoice/order numbers (`'INV-000142'`), or data loaded grouped by region or tenant. Automatic zone maps cover numbers
   and dates, so `minmax` brings the same range and Top-N pruning to `text` / `varchar` / `nvarchar` columns.
-- **Cold-restart disk pruning** on numeric/date columns: running `CREATE SKIPPING INDEX ... USING minmax` (and
-  `ANALYZE`) persists summaries in a companion index so lexdb can skip non-matching pages without even reading them
-  from disk after a restart.
 
 **When it does not help:** Randomly shuffled values (like random UUIDs or hashed IDs). If every block contains values
 spanning from `'000...'` to `'fff...'`, the min/max range covers everything and nothing can be skipped.
@@ -314,6 +312,51 @@ on clustered numeric keys (`3.11×` via automatic zone maps, `13.7×` on empty b
 with explicit `minmax`, `set`, and `bloom_filter` skipping indexes (**7.68×** faster than 1-core PostgreSQL 18 and
 **4.46×** faster than 4-process PostgreSQL 18).
 
+## JSON documents
+
+A skipping index can summarise JSON documents in two ways (PostgreSQL door):
+
+- **A path's text:** `CREATE INDEX ... USING bloom_filter ((data ->> 'did'))`, or a nested path
+  (`(data -> 'commit' ->> 'text')`), with any of the five methods. A condition on the same path uses it: `=`, `<>`, `<`,
+  `<=`, `>`, `>=` with a text constant, `LIKE` and `ILIKE` (`ngrambf`, `tokenbf`), and `has_token`.
+- **The whole column:** `bloom_filter`, `ngrambf` or `tokenbf` on a `json` or `jsonb` column itself summarise every
+  value in its documents, so one index serves a condition on **any** path: `data ->> 'kind' = 'x'`,
+  `data -> 'a' ->> 'b' LIKE '%word%'`, `has_token(data ->> 'note', 'word')`, and `data @> '{"k": "v"}'` (each value of
+  the right side). An equality with an object's or an array's text is not skipped by it. `minmax` and `set` on a whole
+  JSON column are refused: index a path's text instead.
+
+<!--setup: postgresql
+CREATE TABLE events (id bigint PRIMARY KEY, data jsonb);
+INSERT INTO events SELECT g, jsonb_build_object('did', 'did:' || g, 'kind', CASE WHEN g % 3 = 0 THEN 'commit' ELSE 'identity' END, 'commit', jsonb_build_object('text', 'post ' || g || ' word' || (g % 997))) FROM generate_series(1, 20000) g;
+-->
+
+<!-- example: postgresql -->
+```sql
+CREATE INDEX events_did ON events USING bloom_filter ((data ->> 'did'));
+CREATE INDEX events_docs ON events USING bloom_filter (data);
+SELECT id, data ->> 'kind' AS kind FROM events WHERE data ->> 'did' = 'did:12345';
+SELECT count(*) FROM events WHERE data @> '{"did": "did:777"}';
+```
+
+```text
+CREATE INDEX
+CREATE INDEX
+  id   |  kind  
+-------+--------
+ 12345 | commit
+(1 row)
+
+ count 
+-------
+     1
+(1 row)
+
+```
+
+A summary of a path or of a whole document is made from each document's text when a block is summarised, so documents
+stored as long values outside their block (larger than a page) leave that block's summary unknown, and it is not
+skipped.
+
 ## Syntax across doors
 
 All three doors accept both `CREATE INDEX ... USING <method>` and `CREATE SKIPPING INDEX ... USING <method>`, as well
@@ -340,7 +383,8 @@ as `DROP [SKIPPING] INDEX`:
 
 Constraints:
 
-- Skipping indexes index a single plain column (no expressions, multi-column keys, or `UNIQUE`).
+- Skipping indexes index a single column, or the text `->>` gives of a `json` or `jsonb` column's path (see
+  [JSON documents](#json-documents)); no other expression, no multi-column keys, no `UNIQUE`.
 - `ngrambf` and `tokenbf` require a text column (`0A000` otherwise).
 
 ## Parameter reference
@@ -372,6 +416,9 @@ column has slightly more than 32 distinct values per block (for example `max_row
   summaries are ignored immediately and refreshed lazily on the next scan or eagerly on `ANALYZE`.
 - **MVCC safety:** Each B+tree node tracks the commit sequence of the last mutation in its subtree, so `REPEATABLE READ`
   and `SERIALIZABLE` snapshots only consult summaries that are guaranteed consistent with the reader's snapshot.
-- **Persistence and lifecycle:** `CREATE [SKIPPING] INDEX` and `ANALYZE` persist per-page summaries in a companion
-  B+tree so cold restarts prune disk pages before reading them. `TRUNCATE TABLE` clears summaries, `DROP TABLE` drops
-  companion trees, and `CREATE`/`DROP` skipping indexes are fully transactional (`ROLLBACK` restores previous state).
+- **Restarts and lifecycle:** summaries are kept in memory, made by `CREATE [SKIPPING] INDEX` and by scans as they
+  read a table's blocks. After a restart the first scan of a table reads its blocks and makes their summaries; the
+  scans after it skip. (Summaries are not kept on disk: a page's number is given to other data once the page is freed,
+  so a summary kept by page number could describe rows that are no longer there.) `TRUNCATE TABLE` clears summaries,
+  `DROP TABLE` drops them, and `CREATE`/`DROP` skipping indexes are fully transactional (`ROLLBACK` restores the
+  previous state).

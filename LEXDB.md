@@ -394,10 +394,10 @@ To isolate true disk-cold NVMe I/O (`btrfs` over LUKS), each server was stopped,
 |---|---:|---:|---:|---|
 | **TPC-H SF1** (22 queries, 4c vs 4p) | `3.11 s` → **12.48 s** | 39.86 s | **0.31×** (**3.19× faster**, **18/22**) | `q20` **355.5 vs 5,943.7 ms** (**16.7×**), `q17` **153.0 vs 1,562.2 ms** (**10.2×**), `q18` **455.8 vs 3,890.0 ms** (**8.5×**) |
 | **ClickBench 1M** (43 queries, 4c vs 4p) | `4.21 s` → **18.97 s** | 21.83 s | **0.87×** (**1.15× faster**, **26/43**) | Parallel 1–2 MiB slab `io_uring` read-ahead + `par.map` page decode + lazy `cdir`: `q28` **2.78×**, `q32` **2.13×**, `q9` **1.73×** |
-| **ClickBench + 3 skipping indexes** (`q19`–`q23`, 4c) | `341–566 ms` → `720–1,149 ms` | — | — | Lazy per-queried-column companion B+tree loading cuts cold skip-index load roughly in half (`720–1,149 ms`) |
+| **ClickBench + 3 skipping indexes** (`q19`–`q23`, 4c) | `349–573 ms` *(no index, cold)* → `744–1,486 ms` | — | — | The first query after a restart reads every block and builds the summaries of the index it uses (none are kept on disk); later queries skip (`8.4–80.4 ms` warm) |
 | **Social Graph 11q** (`G1`–`G11`, 1c) | `487.6 ms` → **875.8 ms** | 8,150.6 ms | **0.11×** (**9.31× faster**, **11/11**) | `G10` **20.5 vs 1,404.4 ms** (**68.5×**), `G11` **69.0 vs 1,662.5 ms** (**24.1×**), `G9` **261.1 vs 2,279.1 ms** (**8.7×**) |
 | **JSONBench 1M / 10M** (5 queries, LexDB 1c vs 4p) | `0.88 s` → **2.79 s** / `9.72 s` → **29.33 s** | 21.21 s / 179.02 s | **0.13× / 0.16×** (**7.60× / 6.10× faster**, **5/5** both) | Q2 reads its index alone: **0.23 vs 6.24 s** (1M), **2.77 vs 65.72 s** (10M); compressed: **2.25 s / 24.29 s** |
-| **Star-schema joins** (`J1`–`J6`, 1c) | `0.70–78.15 ms` → `153.2–196.3 ms` | 5.9–70.0 ms *(PG4)* | 2.23–25.8× | Cold first touch still pays the `fact_sales` companion skipping-index tree load floor (~`153 ms`) |
+| **Star-schema joins** (`J1`–`J6`, 1c) | `0.70–78.15 ms` → `153.2–196.3 ms` | 5.9–70.0 ms *(PG4)* | 2.23–25.8× | Measured 2026-11-28, when skipping-index summaries were kept on disk; not re-measured since |
 
 See [True disk-cold benchmarks](lexell/docs/lexdb/performance.md#true-disk-cold-benchmarks-drop_caches3) for details.
 

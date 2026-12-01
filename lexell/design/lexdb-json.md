@@ -307,22 +307,47 @@ per batch (the keys' quoted text written once; each value's JSON text appended f
 lateral `json_agg` keyed by its parent's key is a grouped aggregate over the child table, joined back by the key, not
 a subquery per parent row (q6, q8: 19,313 and 5,908 parents).
 
-## 7. Plan: skipping indexes on expressions and on JSON columns
+## 7. Skipping indexes on a JSON path and on a JSON column (built 2026-12-01)
 
-Skipping indexes (`lexdb_skip`) summarise one plain column per leaf: `minmax`, `set`, `bloom_filter`, `ngrambf`,
-`tokenbf`. Queries find them by the column's place (`SkipQuery.strPl`, `likePl`, `tokPl` ...), filled by
-`lexdb_pipe.cSkipOf` from the batch conditions.
+Skipping indexes (`lexdb_skip`) summarise one plain column per leaf (`minmax`, `set`, `bloom_filter`, `ngrambf`,
+`tokenbf`); queries find a summary by its column's place (`SkipQuery.strPl`, `likePl`, `tokPl`, ...).
 
-- **On an expression:** `CREATE INDEX i ON t USING ngrambf ((data ->> 'text'))`, or any immutable expression of one
-  column. The index gets a place of its own beyond the table's (`SkipMeta.xplace`), and its summary of a leaf is built
-  from the expression's value per row: a JSON path's by `lexdb_json`'s path walk over the column's text, any other
-  expression by an evaluator the executor registers. A condition on the same expression (a JSON path is a derived batch
-  column, `JDer`; anything else a `BNode.Gen`) is matched to the index by its normalised text, as expression B-tree
-  indexes are, and filtered at the index's place.
-- **On a JSON column itself:** `CREATE INDEX i ON t USING bloom_filter (data)` (and `ngrambf`, `tokenbf`) on a `json`
-  or `jsonb` column summarise every scalar value in the documents (each string's text as `->>` gives it, numbers and
-  booleans as written). Then a condition on any path of the column can skip leaves: `data ->> 'k' = 'v'`, `IN`,
-  `LIKE '%x%'` (ngrams), `has_token`, and `data @> '{"k": "v"}'` (each scalar of the right side). A constant that could
-  be an object's or array's text (`{`, `[`) is not used. `minmax` and `set` are refused on a JSON column.
-- **Checks:** every query run with and without the index gives the same rows (skipping never drops a matching row),
-  counters show leaves skipped, and a JSONBench-style needle query set (one `did`, a word in post text) measures it.
+- **On a path's text:** `CREATE INDEX i ON t USING ngrambf ((data -> 'commit' ->> 'text'))`, any of the five methods
+  (`SkipMeta.xmode = XM_PATH`, the keys in `xkeys`, as `t`/`i` and a name or number). Each leaf's summary is of
+  `lexdb_json.pathTextInto` of each document (`buildIdxX`, the documents from `leafTexts`: a column leaf's dictionary or
+  texts, or a row leaf's rows).
+- **On a whole column:** `bloom_filter`, `ngrambf` or `tokenbf` on a `json` or `jsonb` column (`XM_ALL`): `bloom_filter`
+  summarises every scalar value (`lexdb_json.docScalars`: a string unescaped, a number or boolean as written), `ngrambf`
+  and `tokenbf` the document's text and the strings that held an escape. `minmax` and `set` are refused.
+- **Places:** an expression's summaries are at a place past every table's (`XPL_BASE` + a number interned from the
+  column's place, the mode and the keys: `xplaceOf` for a meta, `xplaceFind` for a query, which adds no filter for a place
+  no meta has).
+- **Queries:** `lexdb_pipe.xSkipAdd` reads the bound conditions before JSON paths become batch columns (both the
+  aggregate's scan and `runScan`): a path compared with a text constant, `LIKE`/`ILIKE` of a simple pattern, `has_token`,
+  and `jsonb @>` a constant (each scalar of it, at the column's `XM_ALL` place). An equality with a constant that could be
+  an object's or array's text (`{`, `[`) is not given to `XM_ALL`.
+- **Checks:** `tests/lexdb/run/exec_skip_json.lxl`: each query on the indexed table and its twin without; the same rows,
+  and skipping where it should; escaped strings, decimals, an object's text, rows inserted after, a reopen.
+
+**Summaries kept on disk: removed (two wrong-answer bugs found here).**
+
+- Summaries were kept by page number in each index's companion tree (at `CREATE INDEX` and `ANALYZE`) and read before a
+  page, to skip it without reading it after a restart. A freed page's number is given to other nodes: an `UPDATE` of every
+  row twice gives the leaves their first pages back, so the summaries of the rows before were read for the rows after,
+  and a matching row was skipped, after a restart and in the same process (`exec_skip_reuse`: 0 rows for 1).
+- A page with one index's summary loaded and another's not (a saturated one is not kept) had the other's filled with an
+  empty summary, which says the page holds no value: every page skipped (`exec_skip_json`, several indexes).
+- A tree's root's page and checksum do not tell one write of a tree from another either: after two rewrites the root's
+  bytes came back the same (the leaves' pages reused in the same order). Nothing on a page or in the checkpoint's list
+  of roots says which checkpoint wrote it, so no summary kept by page number can be trusted.
+- Now none is kept or read. `CREATE INDEX` builds its index's summaries (the scan in `buildAndPersistIndex`); a scan
+  builds those of the indexes its query uses (`wantQuery`: `TreeSkip.want` and a new epoch when a query uses one more;
+  a node made under an older epoch is made again when visited). Summary building got cheaper: one splitmix64 hash per
+  gram or integer for double hashing, power-of-two masks, the one bits counted as set (not a popcount per leaf), and each
+  gram's word rolled.
+- **Cost:** the first query after a restart reads every block and builds the summaries it needs. ClickBench 1M q19-q23
+  with three skipping indexes, disk-cold: 744-1,486 ms (no index 349-573 ms; summaries kept on disk 725-1,102 ms);
+  warm 8.4-80.4 ms.
+- **To get back skipping before reading after a restart:** a write epoch on disk, the checkpoint number that wrote each
+  page (in its header, or each tree's in the checkpoint's list of roots). Then a root that is the same page with the same
+  epoch is the same tree, and summaries kept with that identity hold. That is an on-disk format change.

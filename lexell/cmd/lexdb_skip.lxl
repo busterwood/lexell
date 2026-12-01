@@ -35,6 +35,7 @@ import "./lexdb_cols"
 import "./lexdb_rows"
 import "./lexdb_like"
 import "./lexdb_store"
+import "./lexdb_json"
 
 type Val = lexdb_sql.Val
 type DbErr = lexdb_base.DbErr
@@ -85,7 +86,69 @@ pub type SkipMeta = record {
     pub p3: int             // BLOOM/NGRAM: hashes (3)
     pub tree: int           // companion B+tree id storing diskPageNo -> IdxSum
     pub ci: bool            // true for case-insensitive collated text columns (e.g. T-SQL NVARCHAR)
+    // Of an expression (design/lexdb-json.md 7): XM_NONE the column itself; XM_PATH the text ->> gives of the json or jsonb
+    // column at xkeys (each "t" and a member's name or "i" and an element's number); XM_ALL every value in the column's
+    // documents. Its summaries are at a place of their own (xpl, xplaceOf; not kept: interned when the meta is read).
+    pub xmode: int
+    pub xkeys: []str
+    pub xjsonb: bool
+    pub xpl: int
 }
+
+pub const XM_NONE = 0
+pub const XM_PATH = 1
+pub const XM_ALL = 2
+
+// The places of expressions' summaries, past any table's (XPL_BASE + an interned number: the column's place, the mode
+// and the keys as text, the same in a meta and a query's condition).
+pub const XPL_BASE = 16777216
+
+type XPlaces = record {
+    ids: SecureMap[str, int]
+}
+
+var XPLACES: once task.Shared[XPlaces]
+
+fn xplaces(): task.Shared[XPlaces] {
+    if !XPLACES.isSet() { XPLACES.set(task.shared(XPlaces{ids: newSecureMap()})) }
+    return XPLACES.get().share()
+}
+
+fn xplaceText(colPlace: int, xmode: int, keys: &[]str): str {
+    return colPlace.toStr() + "\x1f" + xmode.toStr() + "\x1f" + strings.join(keys, "\x1e")
+}
+
+// An expression's summaries' place (a meta's), interned.
+pub fn xplaceOf(colPlace: int, xmode: int, keys: &[]str): int {
+    let k = xplaceText(colPlace, xmode, keys)
+    var out = 0
+    xplaces().with(fn(xp: mut &XPlaces) {
+        match xp.ids.get(&k) {
+            Some(i) { out = i }
+            None {
+                out = XPL_BASE + xp.ids.size()
+                xp.ids.put(k.clone(), out)
+            }
+        }
+    })
+    return out
+}
+
+// The place a condition on that expression is filtered at (a query's): -1 when no meta has it (no filter).
+pub fn xplaceFind(colPlace: int, xmode: int, keys: &[]str): int {
+    let k = xplaceText(colPlace, xmode, keys)
+    var out = -1
+    xplaces().with(fn(xp: mut &XPlaces) {
+        match xp.ids.get(&k) {
+            Some(i) { out = i }
+            None {}
+        }
+    })
+    return out
+}
+
+// The place m's summaries are matched at: its expression's, or its column's.
+pub fn effPlace(m: &SkipMeta): int { return if m.xmode != XM_NONE { m.xpl } else { m.colPlace } }
 
 pub fn defaultMeta(key: str, name: str, table: str, tableTree: int, colName: str, colPlace: int, colKind: byte, kind: int): SkipMeta {
     var p1 = 0
@@ -96,13 +159,15 @@ pub fn defaultMeta(key: str, name: str, table: str, tableTree: int, colName: str
     else if kind == SKIP_NGRAM { p1 = 3; p2 = 2048; p3 = 3 }
     else if kind == SKIP_TOKEN { p1 = 2048; p2 = 3 }
     return SkipMeta{key: key, name: name, table: table, tableTree: tableTree, colName: colName, colPlace: colPlace,
-                    colKind: colKind, kind: kind, p1: p1, p2: p2, p3: p3, tree: 0, ci: false}
+                    colKind: colKind, kind: kind, p1: p1, p2: p2, p3: p3, tree: 0, ci: false, xmode: XM_NONE, xkeys: [],
+                    xjsonb: false, xpl: 0}
 }
 
 pub fn cloneMeta(m: &SkipMeta): SkipMeta {
     return SkipMeta{key: m.key.clone(), name: m.name.clone(), table: m.table.clone(), tableTree: m.tableTree,
                     colName: m.colName.clone(), colPlace: m.colPlace, colKind: m.colKind, kind: m.kind,
-                    p1: m.p1, p2: m.p2, p3: m.p3, tree: m.tree, ci: m.ci}
+                    p1: m.p1, p2: m.p2, p3: m.p3, tree: m.tree, ci: m.ci, xmode: m.xmode, xkeys: cloneStrs(&m.xkeys),
+                    xjsonb: m.xjsonb, xpl: m.xpl}
 }
 
 fn cloneMetas(ms: &[]SkipMeta): []SkipMeta {
@@ -133,6 +198,13 @@ pub fn encMeta(m: &SkipMeta): str {
     binary.appendU32LE(mut &b, m.p3)
     binary.appendU64LE(mut &b, m.tree)
     append(mut &b, byte(if m.ci { 1 } else { 0 }))
+    // (an expression's: after ci, absent in a plain column's meta written before)
+    if m.xmode != XM_NONE {
+        append(mut &b, byte(m.xmode))
+        append(mut &b, byte(if m.xjsonb { 1 } else { 0 }))
+        binary.appendU32LE(mut &b, len(m.xkeys))
+        for k in m.xkeys { encStr(mut &b, &k) }
+    }
     return strFromBytes(&b)
 }
 
@@ -154,8 +226,26 @@ pub fn decMeta(s: &str): Option[SkipMeta] {
     let p3 = binary.readU32LEStr(s, at); at += 4
     let tree = readI64LE(s, at); at += 8
     let ci = at < len(s) && s[at] != 0
+    at += 1
+    var xmode = XM_NONE
+    var xjsonb = false
+    var xkeys: []str = []
+    if at + 6 <= len(s) {
+        xmode = int(s[at])
+        xjsonb = s[at + 1] != 0
+        let nk = binary.readU32LEStr(s, at + 2)
+        at += 6
+        for _ in 0..nk {
+            match decStr(s, mut &at) {
+                Some(k) { append(mut &xkeys, k) }
+                None { return None }
+            }
+        }
+    }
+    let xpl = if xmode != XM_NONE { xplaceOf(colPlace, xmode, &xkeys) } else { 0 }
     return Some(SkipMeta{key: key, name: name, table: table, tableTree: tableTree, colName: colName, colPlace: colPlace,
-                         colKind: colKind, kind: kind, p1: p1, p2: p2, p3: p3, tree: tree, ci: ci})
+                         colKind: colKind, kind: kind, p1: p1, p2: p2, p3: p3, tree: tree, ci: ci, xmode: xmode, xkeys: xkeys,
+                         xjsonb: xjsonb, xpl: xpl})
 }
 
 fn encStr(b: mut &[]byte, s: &str) {
@@ -316,12 +406,13 @@ pub type IdxSum = record {
     pub strSet: []str
     pub maxSet: int
     pub bits: []byte            // Bloom / NgramBF / TokenBF bytes (empty when saturated)
+    pub ones: int               // bits' one bits, counted as they are set (-1 not known: a merge's, counted when needed)
     pub hashes: int
     pub ngramN: int
 }
 
 fn emptyIdxSum(m: &SkipMeta): IdxSum {
-    let isText = m.colKind == lexdb_rows.PK_TEXT
+    let isText = m.colKind == lexdb_rows.PK_TEXT || m.xmode != XM_NONE
     let maxSet = if m.kind == SKIP_SET { max(m.p1, 1) } else { 0 }
     let sz = if m.kind == SKIP_BLOOM { max(m.p2, 64) }
              else if m.kind == SKIP_NGRAM { max(m.p2, 128) }
@@ -332,11 +423,18 @@ fn emptyIdxSum(m: &SkipMeta): IdxSum {
              else if m.kind == SKIP_TOKEN { max(m.p2, 1) }
              else { 0 }
     let ng = if m.kind == SKIP_NGRAM { max(m.p1, 2) } else { 0 }
-    return IdxSum{idxKey: m.key.clone(), colPlace: m.colPlace, kind: m.kind, isText: isText, ci: m.ci,
+    return IdxSum{idxKey: m.key.clone(), colPlace: effPlace(m), kind: m.kind, isText: isText, ci: m.ci,
                   saturated: false, hasVal: false, hasNull: false, minI: 0, maxI: 0, minS: "", maxS: "",
                   intSet: [], strSet: [], maxSet: maxSet,
-                  bits: if sz > 0 { array(sz, byte(0)) } else { [] },
+                  bits: if sz > 0 { array(sz, byte(0)) } else { [] }, ones: 0,
                   hashes: hs, ngramN: ng}
+}
+
+// A summary of m not made (no query has used m: TreeSkip.want): saturated, so it skips nothing; no bits allocated.
+fn unbuiltIdxSum(m: &SkipMeta): IdxSum {
+    return IdxSum{idxKey: m.key.clone(), colPlace: effPlace(m), kind: m.kind, isText: m.colKind == lexdb_rows.PK_TEXT || m.xmode != XM_NONE,
+                  ci: m.ci, saturated: true, hasVal: false, hasNull: false, minI: 0, maxI: 0, minS: "", maxS: "",
+                  intSet: [], strSet: [], maxSet: 0, bits: [], ones: 0, hashes: 0, ngramN: 0}
 }
 
 pub type NodeSum = record {
@@ -358,39 +456,46 @@ fn emptyNodeSum(): NodeSum {
 
 // ---- Fast zero-allocation Bloom hashing (deterministic across reopens)
 
-fn mixInt64(x: u64, seed: u64): u64 {
-    // 32-bit-lane ARX mixer (matches lexdb_sketch; zero allocations, cannot overflow u64).
-    let m32 = u64(0xffffffff)
-    var lo = ((x ^ seed) & m32) ^ u64(0x27220a95)
-    var hi = (((x ^ seed) >> 32) & m32) ^ u64(0x517cc1b7)
-    for _ in 0..3 {
-        lo = (lo + hi + u64(0x9e3779b9)) & m32
-        lo = ((lo << 13) | (lo >> 19)) & m32
-        hi = (hi + lo + u64(0x85ebca6b)) & m32
-        hi = ((hi << 17) | (hi >> 15)) & m32
-    }
-    return (hi << 32) | lo
+// A word's hash pair for double hashing (Kirsch-Mitzenmacher): one 64-bit hash (splitmix64's finalizer), h1 it and h2 its
+// halves swapped. (Summaries are made and probed in one process, never kept: lexdb_skip's hashes may change.)
+fn wordPair(w: u64): HashPair {
+    var z = w ^ u64(0x243f6a8885a308d3)
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb
+    z = z ^ (z >> 31)
+    return HashPair{h1: z, h2: (z >> 32) | (z << 32)}
 }
 
-fn bloomSet(bits: mut &[]byte, hashes: int, h1: u64, h2: u64) {
+// Sets h1's and h2's bits; how many were not set before.
+fn bloomSet(bits: mut &[]byte, hashes: int, h1: u64, h2: u64): int {
     let nBits = u64(len(bits) * 8)
-    if nBits == 0 { return }
+    if nBits == 0 { return 0 }
+    // (a power of two, as the defaults are: a mask, not a division)
+    let mask = if (nBits & (nBits - u64(1))) == u64(0) { nBits - u64(1) } else { u64(0) }
     let step = h2 | u64(1)
     var h = h1
+    var added = 0
     for _ in 0..hashes {
-        let pos = int(h % nBits)
-        bits[pos >> 3] = bits[pos >> 3] | byte(1 << (pos & 7))
+        let pos = int(if mask != u64(0) { h & mask } else { h % nBits })
+        let b = bits[pos >> 3]
+        let m = byte(1 << (pos & 7))
+        if (b & m) == byte(0) {
+            bits[pos >> 3] = b | m
+            added += 1
+        }
         h = h +% step
     }
+    return added
 }
 
 fn bloomHas(bits: &[byte], hashes: int, h1: u64, h2: u64): bool {
     let nBits = u64(len(bits) * 8)
     if nBits == 0 { return true }
+    let mask = if (nBits & (nBits - u64(1))) == u64(0) { nBits - u64(1) } else { u64(0) }
     let step = h2 | u64(1)
     var h = h1
     for _ in 0..hashes {
-        let pos = int(h % nBits)
+        let pos = int(if mask != u64(0) { h & mask } else { h % nBits })
         if (int(bits[pos >> 3]) & (1 << (pos & 7))) == 0 { return false }
         h = h +% step
     }
@@ -403,24 +508,20 @@ fn intToU64(v: int): u64 {
     return (hi << 32) | lo
 }
 
-fn bloomAddInt(bits: mut &[]byte, hashes: int, v: int) {
-    let u = intToU64(v)
-    let h1 = mixInt64(u, u64(0x243f6a8885a308d3))
-    let h2 = mixInt64(u, u64(0x13198a2e03707344))
-    bloomSet(bits, hashes, h1, h2)
+fn bloomAddInt(bits: mut &[]byte, hashes: int, v: int): int {
+    let hp = wordPair(intToU64(v))
+    return bloomSet(bits, hashes, hp.h1, hp.h2)
 }
 
 fn bloomHasInt(bits: &[byte], hashes: int, v: int): bool {
-    let u = intToU64(v)
-    let h1 = mixInt64(u, u64(0x243f6a8885a308d3))
-    let h2 = mixInt64(u, u64(0x13198a2e03707344))
-    return bloomHas(bits, hashes, h1, h2)
+    let hp = wordPair(intToU64(v))
+    return bloomHas(bits, hashes, hp.h1, hp.h2)
 }
 
-fn bloomAddStr(bits: mut &[]byte, hashes: int, s: &str) {
+fn bloomAddStr(bits: mut &[]byte, hashes: int, s: &str): int {
     let h1 = hash.sipHash13(0x4c4558534b495030, 0x1122334455667788, s)
     let h2 = hash.sipHash13(0x4c4558534b495031, 0x2233445566778899, s)
-    bloomSet(bits, hashes, h1, h2)
+    return bloomSet(bits, hashes, h1, h2)
 }
 
 fn bloomHasStr(bits: &[byte], hashes: int, s: &str): bool {
@@ -436,20 +537,53 @@ fn ngramHashPair(s: &str, at: int, n: int): HashPair {
     if n <= 8 {
         var w: u64 = u64(n) << 56
         for i in 0..n { w |= u64(int(s[at + i])) << (i * 8) }
-        return HashPair{h1: mixInt64(w, u64(0x243f6a8885a308d3)), h2: mixInt64(w, u64(0x13198a2e03707344))}
+        return wordPair(w)
     }
     let sub = &s[at..at + n]
     return HashPair{h1: hash.sipHash13(0x4c4558534b495030, 0x1122334455667788, sub),
                     h2: hash.sipHash13(0x4c4558534b495031, 0x2233445566778899, sub)}
 }
 
-fn bloomAddNgrams(bits: mut &[]byte, hashes: int, ng: int, s: &str) {
+// s's grams of ng bytes added; the bits newly set. A gram of at most 8 bytes is the word ngramHashPair makes (its bytes
+// little-endian under the length's byte), kept rolling here: each next gram's word by one shift and one byte.
+fn bloomAddNgrams(bits: mut &[]byte, hashes: int, ng: int, s: &str): int {
     let n = len(s)
-    if n < ng { return }
-    for i in 0..(n - ng + 1) {
-        let hp = ngramHashPair(s, i, ng)
-        bloomSet(bits, hashes, hp.h1, hp.h2)
+    if n < ng { return 0 }
+    var added = 0
+    let nb = len(bits) * 8
+    if ng > 8 || nb == 0 || (nb & (nb - 1)) != 0 {
+        for i in 0..(n - ng + 1) {
+            let hp = ngramHashPair(s, i, ng)
+            added += bloomSet(bits, hashes, hp.h1, hp.h2)
+        }
+        return added
     }
+    // (a power-of-two filter, as the defaults are: each gram's bits set here, bloomSet's positions)
+    let mask = u64(nb - 1)
+    let top = (ng - 1) * 8
+    let tag = u64(ng) << 56
+    var w: u64 = 0
+    for i in 0..ng - 1 { w |= u64(int(s[i])) << ((i + 1) * 8) }
+    for i in ng - 1..n {
+        w = (w >> 8) | (u64(int(s[i])) << top)
+        var z = (w | tag) ^ u64(0x243f6a8885a308d3)
+        z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9
+        z = (z ^ (z >> 27)) *% 0x94d049bb133111eb
+        z = z ^ (z >> 31)
+        let step = ((z >> 32) | (z << 32)) | u64(1)
+        var h = z
+        for _ in 0..hashes {
+            let pos = int(h & mask)
+            let b = bits[pos >> 3]
+            let m = BIT8[pos & 7]
+            if (b & m) == byte(0) {
+                bits[pos >> 3] = b | m
+                added += 1
+            }
+            h = h +% step
+        }
+    }
+    return added
 }
 
 fn bloomHasNgrams(bits: &[byte], hashes: int, ng: int, s: &str): bool {
@@ -496,7 +630,8 @@ fn bloomHasNgramsFold(bits: &[byte], hashes: int, ng: int, s: &str, variants: bo
         var any = false
         while true {
             let v = w ^ sub
-            if bloomHas(bits, hashes, mixInt64(v, u64(0x243f6a8885a308d3)), mixInt64(v, u64(0x13198a2e03707344))) {
+            let hp = wordPair(v)
+            if bloomHas(bits, hashes, hp.h1, hp.h2) {
                 any = true
                 break
             }
@@ -512,15 +647,17 @@ fn isTokenByte(c: byte): bool {
     return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
 }
 
-fn bloomAddTokens(bits: mut &[]byte, hashes: int, s: &str) {
+fn bloomAddTokens(bits: mut &[]byte, hashes: int, s: &str): int {
     let n = len(s)
+    var added = 0
     var i = 0
     while i < n {
         while i < n && !isTokenByte(s[i]) { i += 1 }
         let st = i
         while i < n && isTokenByte(s[i]) { i += 1 }
-        if i > st { bloomAddStr(bits, hashes, &s[st..i]) }
+        if i > st { added += bloomAddStr(bits, hashes, &s[st..i]) }
     }
+    return added
 }
 
 // Checks tokens guaranteed to appear whole in any matching text:
@@ -560,18 +697,28 @@ fn bloomHasTokens(bits: &[byte], hashes: int, s: &str, anchorStart: bool, anchor
     return true
 }
 
+// The bit of each place in a byte.
+const BIT8: []byte = [1, 2, 4, 8, 16, 32, 64, 128]
+
+// Each byte's count of one bits.
+const POP8: []int = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 5,
+    1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 5, 2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6,
+    1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 5, 2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6,
+    2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6, 3, 4, 4, 5, 4, 5, 5, 6, 4, 5, 5, 6, 5, 6, 6, 7,
+    1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 5, 2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6,
+    2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6, 3, 4, 4, 5, 4, 5, 5, 6, 4, 5, 5, 6, 5, 6, 6, 7,
+    2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6, 3, 4, 4, 5, 4, 5, 5, 6, 4, 5, 5, 6, 5, 6, 6, 7,
+    3, 4, 4, 5, 4, 5, 5, 6, 4, 5, 5, 6, 5, 6, 6, 7, 4, 5, 5, 6, 5, 6, 6, 7, 5, 6, 6, 7, 6, 7, 7, 8]
+
 fn popcountBytes(bs: &[byte]): int {
     var c = 0
-    for b in bs {
-        var x = int(b)
-        while x != 0 { x &= x - 1; c += 1 }
-    }
+    for b in bs { c += POP8[int(b)] }
     return c
 }
 
 fn checkBloomSaturated(ix: mut &IdxSum) {
     if ix.saturated || len(ix.bits) == 0 { return }
-    let ones = popcountBytes(&ix.bits)
+    let ones = if ix.ones >= 0 { ix.ones } else { popcountBytes(&ix.bits) }
     if ones * 4 > len(ix.bits) * 8 * 3 {
         ix.saturated = true
         ix.bits = []
@@ -599,7 +746,8 @@ fn idxAddInt(ix: mut &IdxSum, v: int) {
             append(mut &ix.intSet, v)
         }
     } else if ix.kind == SKIP_BLOOM {
-        bloomAddInt(mut &ix.bits, ix.hashes, v)
+        let a = bloomAddInt(mut &ix.bits, ix.hashes, v)
+        if ix.ones >= 0 { ix.ones += a }
     }
 }
 
@@ -622,12 +770,11 @@ fn idxAddStr(ix: mut &IdxSum, raw: &str) {
         } else {
             append(mut &ix.strSet, s.toStr())
         }
-    } else if ix.kind == SKIP_BLOOM {
-        bloomAddStr(mut &ix.bits, ix.hashes, s)
-    } else if ix.kind == SKIP_NGRAM {
-        bloomAddNgrams(mut &ix.bits, ix.hashes, ix.ngramN, s)
-    } else if ix.kind == SKIP_TOKEN {
-        bloomAddTokens(mut &ix.bits, ix.hashes, s)
+    } else if ix.kind == SKIP_BLOOM || ix.kind == SKIP_NGRAM || ix.kind == SKIP_TOKEN {
+        let a = if ix.kind == SKIP_BLOOM { bloomAddStr(mut &ix.bits, ix.hashes, s) }
+                else if ix.kind == SKIP_NGRAM { bloomAddNgrams(mut &ix.bits, ix.hashes, ix.ngramN, s) }
+                else { bloomAddTokens(mut &ix.bits, ix.hashes, s) }
+        if ix.ones >= 0 { ix.ones += a }
     }
 }
 
@@ -690,6 +837,7 @@ fn mergeIdxSum(dst: mut &IdxSum, src: &IdxSum) {
             dst.bits[i] = dst.bits[i] | src.bits[i]
             i += 1
         }
+        dst.ones = -1
     }
 }
 
@@ -698,7 +846,7 @@ fn cloneIdxSum(s: &IdxSum): IdxSum {
                   saturated: s.saturated, hasVal: s.hasVal, hasNull: s.hasNull,
                   minI: s.minI, maxI: s.maxI, minS: s.minS.clone(), maxS: s.maxS.clone(),
                   intSet: collections.copyOf(&s.intSet), strSet: cloneStrs(&s.strSet),
-                  maxSet: s.maxSet, bits: collections.copyOf(&s.bits), hashes: s.hashes, ngramN: s.ngramN}
+                  maxSet: s.maxSet, bits: collections.copyOf(&s.bits), ones: s.ones, hashes: s.hashes, ngramN: s.ngramN}
 }
 
 fn cloneNodeSum(s: &NodeSum): NodeSum {
@@ -927,8 +1075,162 @@ fn buildIdxOnRowLeaf(leaf: &LeafView, m: &SkipMeta, rw: &lexdb_rows.Rows): IdxSu
     return ix
 }
 
+// The texts of place pl in leaf (each document once at least; a column leaf's dictionary: each value once), and
+// whether any is NULL. false: a value it cannot read here (a long value's stub, a layout it does not know).
+fn leafTexts(leaf: &LeafView, pl: int, rw: &lexdb_rows.Rows, isColOk: bool, out: mut &[]str, nulls: mut &bool): bool {
+    let n = leaf.n
+    if isColOk {
+        let dir = leaf.dir
+        let s = leaf.cols
+        if pl < 0 || pl >= lexdb_cols.places(dir) || lexdb_cols.kindOf(s, pl) != lexdb_rows.PK_TEXT { return false }
+        let codec = lexdb_cols.codecOf(dir, pl)
+        let hn = lexdb_cols.hasNulls(dir, pl)
+        if hn { nulls = true }
+        if codec == lexdb_cols.C_DICT {
+            for j in 0..lexdb_cols.dictSize(dir, pl) {
+                let sp = lexdb_cols.entryAt(s, dir, pl, j)
+                append(out, s[lexdb_cols.spanStart(sp)..lexdb_cols.spanEnd(sp)].clone())
+            }
+            return true
+        }
+        if codec == lexdb_cols.C_TEXT {
+            for i in 0..n {
+                if hn && lexdb_cols.isNull(s, dir, pl, i) { continue }
+                let sp = lexdb_cols.varAt(s, dir, pl, i)
+                append(out, s[lexdb_cols.spanStart(sp)..lexdb_cols.spanEnd(sp)].clone())
+            }
+            return true
+        }
+        if codec != lexdb_cols.C_ANY { return false }
+    }
+    // row by row (a row leaf, or a column leaf's rows kept whole: C_ANY)
+    if pl < 0 || pl >= rw.width { return false }
+    var needPl: []bool = array(pl + 1, false)
+    needPl[pl] = true
+    let noMiss: []Val = []
+    for i in 0..n {
+        let row = lexdb_rows.leafVal(leaf, i)
+        if len(row) == 0 { return false }
+        if row[0] != lexdb_rows.FIXED {
+            var part = ""
+            var usePart = false
+            if lexdb_rows.isStub(&row) {
+                match lexdb_rows.partOf(&row) {
+                    Some(p) {
+                        if !lexdb_rows.fitsIn(&p, pl + 1, &needPl) { return false }
+                        part = p
+                        usePart = true
+                    }
+                    None { return false }
+                }
+            }
+            let dec = if usePart { lexdb_rows.decodeRowNeed(&part, pl + 1, &needPl, &noMiss, rw.lays) }
+                      else { lexdb_rows.decodeRowNeed(&row, pl + 1, &needPl, &noMiss, rw.lays) }
+            match dec {
+                Ok(vs) {
+                    if pl >= len(vs) { return false }
+                    match &vs[pl] {
+                        Val.Null { nulls = true }
+                        Val.Text(t) { append(out, t.clone()) }
+                        else { return false }
+                    }
+                }
+                Err(_) { return false }
+            }
+            continue
+        }
+        if len(row) < 4 { return false }
+        let lid = binary.readU16LEStr(&row, 1)
+        if lid < 0 || lid >= len(rw.lays) { return false }
+        let lay = &rw.lays[lid]
+        if pl >= len(lay.off) || pl >= len(lay.kinds) || lay.kinds[pl] != lexdb_rows.PK_TEXT { return false }
+        let bmAt = lay.bm + pl / 8
+        if bmAt >= len(row) { return false }
+        if (int(row[bmAt]) >> (pl % 8)) & 1 == 1 {
+            nulls = true
+            continue
+        }
+        let o = lay.off[pl]
+        if o + 2 > len(row) { return false }
+        let e = binary.readU16LEStr(&row, o)
+        let pv = lay.prev[pl]
+        let st = if pv < 0 { 0 } else { binary.readU16LEStr(&row, pv) }
+        if st > e || lay.v0 + e > len(row) { return false }
+        append(out, row[lay.v0 + st..lay.v0 + e].clone())
+    }
+    return true
+}
+
+// An expression's summary of a leaf (m.xmode, design/lexdb-json.md 7): XM_PATH the text ->> gives at m.xkeys of each
+// document (NULL where there is none), XM_ALL every scalar value of each document (bloom_filter: each value; ngrambf,
+// tokenbf: the document's text, which holds every value's text and every object's and array's, and the strings that held
+// an escape, unescaped). A leaf it cannot read: saturated (it skips nothing).
+fn buildIdxX(leaf: &LeafView, m: &SkipMeta, rw: &lexdb_rows.Rows, isColOk: bool): IdxSum {
+    var ix = emptyIdxSum(m)
+    var docs: []str = []
+    var nulls = false
+    if !leafTexts(leaf, m.colPlace, rw, isColOk, mut &docs, mut &nulls) {
+        ix.saturated = true
+        ix.bits = []
+        return ix
+    }
+    if nulls { ix.hasNull = true }
+    if m.xmode == XM_PATH {
+        var keys: []Val = withCapacity(len(m.xkeys))
+        for k in m.xkeys {
+            if len(k) > 0 && k[0] == 'i' { append(mut &keys, Val.Int(strings.parseInt(&k[1..len(k)]).unwrapOr(0))) }
+            else { append(mut &keys, Val.Text(k[1..len(k)].clone())) }
+        }
+        for d in docs {
+            var t = ""
+            let r = lexdb_json.pathTextInto(&d, &keys, 0, m.xjsonb, mut &t)
+            if r == 0 {
+                ix.hasNull = true
+                continue
+            }
+            if r < 0 {
+                match lexdb_json.arrowPath(&Val.Text(d.clone()), &keys, 0, true, m.xjsonb) {
+                    Ok(v) {
+                        match v {
+                            Val.Text(x) { t = x }
+                            Val.Null { ix.hasNull = true; continue }
+                            else { ix.saturated = true; ix.bits = []; return ix }
+                        }
+                    }
+                    Err(_) { ix.saturated = true; ix.bits = []; return ix }
+                }
+            }
+            idxAddStr(mut &ix, &t)
+            if ix.saturated { return ix }
+        }
+        checkBloomSaturated(mut &ix)
+        return ix
+    }
+    for d in docs {
+        var vals: []str = []
+        var escaped: []str = []
+        if !lexdb_json.docScalars(&d, mut &vals, mut &escaped) {
+            ix.saturated = true
+            ix.bits = []
+            return ix
+        }
+        if m.kind == SKIP_BLOOM {
+            for v in vals {
+                idxAddStr(mut &ix, &v)
+                if ix.saturated { return ix }
+            }
+        } else {
+            idxAddStr(mut &ix, &d)
+            for v in escaped { idxAddStr(mut &ix, &v) }
+            if ix.saturated { return ix }
+        }
+    }
+    checkBloomSaturated(mut &ix)
+    return ix
+}
+
 // Builds a full NodeSum for one leaf (automatic O(places) T_CLEAF zone map + all explicit SkipMeta indexes).
-pub fn buildLeafSum(leaf: &LeafView, metas: &[]SkipMeta, rw: &lexdb_rows.Rows): NodeSum {
+pub fn buildLeafSum(leaf: &LeafView, metas: &[]SkipMeta, want: &[]bool, rw: &lexdb_rows.Rows): NodeSum {
     var out = emptyNodeSum()
     let isColOk = leaf.isCols && lexdb_rows.layoutOk(leaf, rw)
     if isColOk {
@@ -953,110 +1255,18 @@ pub fn buildLeafSum(leaf: &LeafView, metas: &[]SkipMeta, rw: &lexdb_rows.Rows): 
     }
     if len(metas) > 0 {
         out.idxs = withCapacity(len(metas))
-        for m in metas {
-            if isColOk { append(mut &out.idxs, buildIdxOnColLeaf(leaf, &m, rw)) }
-            else { append(mut &out.idxs, buildIdxOnRowLeaf(leaf, &m, rw)) }
+        for mi in 0..len(metas) {
+            let m = &metas[mi]
+            if mi >= len(want) || !want[mi] { append(mut &out.idxs, unbuiltIdxSum(m)) }
+            else if m.xmode != XM_NONE { append(mut &out.idxs, buildIdxX(leaf, m, rw, isColOk)) }
+            else if isColOk { append(mut &out.idxs, buildIdxOnColLeaf(leaf, m, rw)) }
+            else { append(mut &out.idxs, buildIdxOnRowLeaf(leaf, m, rw)) }
         }
     }
     return out
 }
 
 // ---- Persist / decode IdxSum in companion B+tree (keyed by diskPageNo)
-
-pub fn encIdxSum(ix: &IdxSum): str {
-    var b: []byte = withCapacity(64 + len(ix.bits))
-    append(mut &b, byte(1))
-    append(mut &b, byte(ix.kind))
-    var flags = 0
-    if ix.isText { flags |= 1 }
-    if ix.saturated { flags |= 2 }
-    if ix.hasVal { flags |= 4 }
-    if ix.hasNull { flags |= 8 }
-    if ix.ci { flags |= 16 }
-    append(mut &b, byte(flags))
-    binary.appendU32LE(mut &b, ix.colPlace)
-    binary.appendU32LE(mut &b, ix.maxSet)
-    binary.appendU32LE(mut &b, ix.hashes)
-    binary.appendU32LE(mut &b, ix.ngramN)
-    if ix.saturated { return strFromBytes(&b) }
-    if !ix.isText {
-        binary.appendU64LE(mut &b, ix.minI)
-        binary.appendU64LE(mut &b, ix.maxI)
-    } else if ix.kind == SKIP_MINMAX {
-        encStr(mut &b, &ix.minS)
-        encStr(mut &b, &ix.maxS)
-    }
-    if ix.kind == SKIP_SET {
-        if !ix.isText {
-            binary.appendU32LE(mut &b, len(ix.intSet))
-            for v in ix.intSet { binary.appendU64LE(mut &b, v) }
-        } else {
-            binary.appendU32LE(mut &b, len(ix.strSet))
-            for v in ix.strSet { encStr(mut &b, &v) }
-        }
-    } else if ix.kind == SKIP_BLOOM || ix.kind == SKIP_NGRAM || ix.kind == SKIP_TOKEN {
-        binary.appendU32LE(mut &b, len(ix.bits))
-        for x in ix.bits { append(mut &b, x) }
-    }
-    return strFromBytes(&b)
-}
-
-pub fn decIdxSum(idxKey: &str, s: &str): Option[IdxSum] {
-    if len(s) < 19 || s[0] != 1 { return None }
-    let kind = int(s[1])
-    let flags = int(s[2])
-    let isText = (flags & 1) != 0
-    let saturated = (flags & 2) != 0
-    let hasVal = (flags & 4) != 0
-    let hasNull = (flags & 8) != 0
-    let ci = (flags & 16) != 0
-    var at = 3
-    let colPlace = binary.readU32LEStr(s, at); at += 4
-    let maxSet = binary.readU32LEStr(s, at); at += 4
-    let hashes = binary.readU32LEStr(s, at); at += 4
-    let ngramN = binary.readU32LEStr(s, at); at += 4
-    var ix = IdxSum{idxKey: idxKey.toStr(), colPlace: colPlace, kind: kind, isText: isText, ci: ci,
-                    saturated: saturated, hasVal: hasVal, hasNull: hasNull,
-                    minI: 0, maxI: 0, minS: "", maxS: "",
-                    intSet: [], strSet: [], maxSet: maxSet, bits: [], hashes: hashes, ngramN: ngramN}
-    if saturated { return Some(ix) }
-    if !isText {
-        if at + 16 > len(s) { return None }
-        ix.minI = readI64LE(s, at); at += 8
-        ix.maxI = readI64LE(s, at); at += 8
-    } else if kind == SKIP_MINMAX {
-        ix.minS = match decStr(s, mut &at) { Some(v) { v } None { return None } }
-        ix.maxS = match decStr(s, mut &at) { Some(v) { v } None { return None } }
-    }
-    if kind == SKIP_SET {
-        if at + 4 > len(s) { return None }
-        let n = binary.readU32LEStr(s, at); at += 4
-        if !isText {
-            if at + n * 8 > len(s) { return None }
-            for _ in 0..n { append(mut &ix.intSet, readI64LE(s, at)); at += 8 }
-        } else {
-            for _ in 0..n {
-                match decStr(s, mut &at) {
-                    Some(v) { append(mut &ix.strSet, v) }
-                    None { return None }
-                }
-            }
-        }
-    } else if kind == SKIP_BLOOM || kind == SKIP_NGRAM || kind == SKIP_TOKEN {
-        if at + 4 > len(s) { return None }
-        let n = binary.readU32LEStr(s, at); at += 4
-        if at + n > len(s) { return None }
-        ix.bits = withCapacity(n)
-        for i in 0..n { append(mut &ix.bits, s[at + i]) }
-    }
-    return Some(ix)
-}
-
-pub fn encDiskKey(disk: int): str {
-    var b: []byte = withCapacity(8)
-    binary.appendU64LE(mut &b, disk)
-    return strFromBytes(&b)
-}
 
 // ---- Pruning check: returns true ONLY when NodeSum proves ZERO rows in the subtree can match q!
 
@@ -1371,6 +1581,7 @@ type CachedNode = record {
     gen: int
     subVer: int
     seq: int
+    ep: int                     // the tree's epoch when made (its want then: a later epoch makes it again)
     sum: NodeSum
 }
 
@@ -1382,7 +1593,10 @@ type TreeSkip = record {
     slotMap: []int                      // O(1) slot -> index in nodes + 1 (0 = empty)
     nodes: []CachedNode
     diskIdx: FastMap[int, int]          // diskPageNo -> index in diskSums
-    diskSums: [][]IdxSum                // persisted explicit IdxSums (loaded lazily per index!)
+    diskSums: [][]IdxSum                // persisted explicit IdxSums: none loaded (see wantQuery)
+    // per meta: whether summaries of it are made (a query has used it since its metas were read: wantQuery; CREATE INDEX's
+    // own). One no query uses costs nothing; its summary is a saturated one, which skips nothing.
+    want: []bool
 }
 
 pub type TreeSkipInfo = value record {
@@ -1442,7 +1656,7 @@ pub fn invalidateTree(storeId: int, tree: int) {
         match ss.treeIdx.get(&sk) {
             Some(ti) {
                 let nextEp = ss.trees[ti].epoch + 1
-                ss.trees[ti] = TreeSkip{metasLoaded: false, epoch: nextEp, metas: [], diskLoaded: [], slotMap: [], nodes: [], diskIdx: newFastMap(), diskSums: []}
+                ss.trees[ti] = TreeSkip{metasLoaded: false, epoch: nextEp, metas: [], diskLoaded: [], slotMap: [], nodes: [], diskIdx: newFastMap(), diskSums: [], want: []}
             }
             None {}
         }
@@ -1454,7 +1668,7 @@ fn getOrCreateTree(ss: mut &SkipStore, sk: int): int {
         Some(ti) { return ti }
         None {
             let ti = len(ss.trees)
-            append(mut &ss.trees, TreeSkip{metasLoaded: false, epoch: 1, metas: [], diskLoaded: [], slotMap: [], nodes: [], diskIdx: newFastMap(), diskSums: []})
+            append(mut &ss.trees, TreeSkip{metasLoaded: false, epoch: 1, metas: [], diskLoaded: [], slotMap: [], nodes: [], diskIdx: newFastMap(), diskSums: [], want: []})
             ss.treeIdx.put(sk, ti)
             return ti
         }
@@ -1471,24 +1685,6 @@ fn putCachedNode(ts: mut &TreeSkip, slot: int, cn: CachedNode) {
         let ni = len(ts.nodes)
         append(mut &ts.nodes, cn)
         ts.slotMap[slot] = ni + 1
-    }
-}
-
-fn putDiskIdx(ts: mut &TreeSkip, disk: int, idxPos: int, ix: IdxSum) {
-    match ts.diskIdx.get(&disk) {
-        Some(di) {
-            while len(ts.diskSums[di]) < idxPos { append(mut &ts.diskSums[di], emptyIdxSum(&ts.metas[len(ts.diskSums[di])])) }
-            if len(ts.diskSums[di]) == idxPos { append(mut &ts.diskSums[di], ix) }
-            else { ts.diskSums[di][idxPos] = ix }
-        }
-        None {
-            var arr: []IdxSum = []
-            while len(arr) < idxPos { append(mut &arr, emptyIdxSum(&ts.metas[len(arr)])) }
-            append(mut &arr, ix)
-            let di = len(ts.diskSums)
-            append(mut &ts.diskSums, arr)
-            ts.diskIdx.put(disk, di)
-        }
     }
 }
 
@@ -1547,6 +1743,7 @@ pub fn ensureTreeInfo(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, tree: i
         if !ss.trees[ti].metasLoaded {
             ss.trees[ti].metasLoaded = true
             ss.trees[ti].diskLoaded = array(len(metas), false)
+            ss.trees[ti].want = array(len(metas), false)
             ss.trees[ti].metas = cloneMetas(&metas)
         }
         ep = ss.trees[ti].epoch
@@ -1556,116 +1753,45 @@ pub fn ensureTreeInfo(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, tree: i
 
 // Lazily loads persisted diskPageNo -> IdxSum entries ONLY for skipping indexes whose
 // column is referenced by query q (or barPl), avoiding scanning unrelated index B+trees on cold queries.
-pub fn ensureQueryDiskLoaded(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, tree: int, q: &SkipQuery, barPl: int): Result[Unit, DbErr] {
+// Marks the metas query q (and a Top-N bar's place barPl) filters on as wanted; when that adds one, a new epoch, so the nodes
+// a scan visits are summarised again with it. The epoch for the scan. (Nothing is read from disk: no summary is kept there,
+// since a page's number is given to other nodes once freed and a summary kept by number could be of rows no longer in it;
+// design/lexdb-json.md 7.)
+pub fn wantQuery(st: &lexdb_store.Store, tree: int, q: &SkipQuery, barPl: int): int {
     let sk = skipKey(st.id, tree)
-    var toLoadIdx: []int = []
-    var toLoadMeta: []SkipMeta = []
+    var ep = 0
     skipStore().with(fn(ss: mut &SkipStore) {
         match ss.treeIdx.get(&sk) {
             Some(ti) {
-                let ts = &ss.trees[ti]
-                for mi in 0..len(ts.metas) {
-                    if mi < len(ts.diskLoaded) && ts.diskLoaded[mi] { continue }
-                    if ts.metas[mi].tree <= 0 { continue }
-                    if queryUsesPlace(q, barPl, ts.metas[mi].colPlace) {
-                        append(mut &toLoadIdx, mi)
-                        append(mut &toLoadMeta, cloneMeta(&ts.metas[mi]))
+                var more = false
+                for mi in 0..len(ss.trees[ti].metas) {
+                    if mi < len(ss.trees[ti].want) && ss.trees[ti].want[mi] { continue }
+                    if queryUsesPlace(q, barPl, effPlace(&ss.trees[ti].metas[mi])) {
+                        while len(ss.trees[ti].want) <= mi { append(mut &ss.trees[ti].want, false) }
+                        ss.trees[ti].want[mi] = true
+                        more = true
                     }
                 }
+                if more { ss.trees[ti].epoch += 1 }
+                ep = ss.trees[ti].epoch
             }
             None {}
         }
     })
-    if len(toLoadIdx) == 0 { return Ok(Unit{}) }
-    for k in 0..len(toLoadIdx) {
-        let mi = toLoadIdx[k]
-        let m = &toLoadMeta[k]
-        var disks: []int = []
-        var sums: []IdxSum = []
-        try st.scan(txn, m.tree, "", "", fn(en: &lexdb_store.Entry): bool {
-            if len(en.key) == 8 {
-                let disk = readI64LE(&en.key, 0)
-                match decIdxSum(&m.key, &en.val) {
-                    Some(ix) {
-                        append(mut &disks, disk)
-                        append(mut &sums, ix)
-                    }
-                    None {}
-                }
-            }
-            return true
-        })
-        skipStore().with(fn(ss: mut &SkipStore) {
-            match ss.treeIdx.get(&sk) {
-                Some(ti) {
-                    if mi < len(ss.trees[ti].diskLoaded) && !ss.trees[ti].diskLoaded[mi] {
-                        for j in 0..len(disks) {
-                            putDiskIdx(mut &ss.trees[ti], disks[j], mi, replace(mut &sums[j], emptyIdxSum(m)))
-                        }
-                        ss.trees[ti].diskLoaded[mi] = true
-                    }
-                }
-                None {}
-            }
-        })
-    }
-    return Ok(Unit{})
+    return ep
 }
 
 // Ensures TreeSkip entry exists and its explicit SkipMeta list + ALL persisted disk summaries are loaded.
 pub fn ensureTreeLoaded(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, tree: int, tableKey: &str): Result[[]SkipMeta, DbErr] {
     let _ = try ensureTreeInfo(st, txn, tree, tableKey)
     let sk = skipKey(st.id, tree)
-    var toLoadIdx: []int = []
-    var toLoadMeta: []SkipMeta = []
     var allMetas: []SkipMeta = []
     skipStore().with(fn(ss: mut &SkipStore) {
         match ss.treeIdx.get(&sk) {
-            Some(ti) {
-                let ts = &ss.trees[ti]
-                allMetas = cloneMetas(&ts.metas)
-                for mi in 0..len(ts.metas) {
-                    if mi < len(ts.diskLoaded) && ts.diskLoaded[mi] { continue }
-                    if ts.metas[mi].tree <= 0 { continue }
-                    append(mut &toLoadIdx, mi)
-                    append(mut &toLoadMeta, cloneMeta(&ts.metas[mi]))
-                }
-            }
+            Some(ti) { allMetas = cloneMetas(&ss.trees[ti].metas) }
             None {}
         }
     })
-    for k in 0..len(toLoadIdx) {
-        let mi = toLoadIdx[k]
-        let m = &toLoadMeta[k]
-        var disks: []int = []
-        var sums: []IdxSum = []
-        try st.scan(txn, m.tree, "", "", fn(en: &lexdb_store.Entry): bool {
-            if len(en.key) == 8 {
-                let disk = readI64LE(&en.key, 0)
-                match decIdxSum(&m.key, &en.val) {
-                    Some(ix) {
-                        append(mut &disks, disk)
-                        append(mut &sums, ix)
-                    }
-                    None {}
-                }
-            }
-            return true
-        })
-        skipStore().with(fn(ss: mut &SkipStore) {
-            match ss.treeIdx.get(&sk) {
-                Some(ti) {
-                    if mi < len(ss.trees[ti].diskLoaded) && !ss.trees[ti].diskLoaded[mi] {
-                        for j in 0..len(disks) {
-                            putDiskIdx(mut &ss.trees[ti], disks[j], mi, replace(mut &sums[j], emptyIdxSum(m)))
-                        }
-                        ss.trees[ti].diskLoaded[mi] = true
-                    }
-                }
-                None {}
-            }
-        })
-    }
     return Ok(allMetas)
 }
 
@@ -1755,13 +1881,14 @@ pub fn recordLeaf(storeId: int, tree: int, slot: int, gen: int, subVer: int, seq
     let sk = skipKey(storeId, tree)
     skipStore().with(fn(ss: mut &SkipStore) {
         let ti = getOrCreateTree(ss, sk)
+        let ep = ss.trees[ti].epoch
         let ni = slotGet(&ss.trees[ti], slot)
         if ni >= 0 {
             let cn = &ss.trees[ti].nodes[ni]
-            if cn.gen == gen && cn.subVer == subVer { return }
+            if cn.gen == gen && cn.subVer == subVer && cn.ep == ep { return }
         }
-        let sum = buildLeafSum(leaf, &ss.trees[ti].metas, rw)
-        putCachedNode(mut &ss.trees[ti], slot, CachedNode{gen: gen, subVer: subVer, seq: seq, sum: sum})
+        let sum = buildLeafSum(leaf, &ss.trees[ti].metas, &ss.trees[ti].want, rw)
+        putCachedNode(mut &ss.trees[ti], slot, CachedNode{gen: gen, subVer: subVer, seq: seq, ep: ep, sum: sum})
     })
 }
 
@@ -1776,17 +1903,18 @@ pub fn recordInner(storeId: int, tree: int, slot: int, gen: int, subVer: int, se
         match ss.treeIdx.get(&sk) {
             Some(ti) {
                 let ts = &ss.trees[ti]
+                let ep = ts.epoch
                 let ni = slotGet(ts, slot)
                 if ni >= 0 {
                     let cn = &ts.nodes[ni]
-                    if cn.gen == gen && cn.subVer == subVer { return }
+                    if cn.gen == gen && cn.subVer == subVer && cn.ep == ep { return }
                 }
                 var knis: []int = withCapacity(nk)
                 for i in 0..nk {
                     let kni = slotGet(ts, kidSlots[i])
                     if kni < 0 { return }
                     let kc = &ts.nodes[kni]
-                    if kc.gen != kidGens[i] || kc.subVer != kidSubVers[i] { return }
+                    if kc.gen != kidGens[i] || kc.subVer != kidSubVers[i] || kc.ep != ep { return }
                     append(mut &knis, kni)
                 }
                 var out = cloneNodeSum(&ts.nodes[knis[0]].sum)
@@ -1826,7 +1954,7 @@ pub fn recordInner(storeId: int, tree: int, slot: int, gen: int, subVer: int, se
                     }
                 }
                 for i in 0..len(out.idxs) { checkBloomSaturated(mut &out.idxs[i]) }
-                putCachedNode(mut &ss.trees[ti], slot, CachedNode{gen: gen, subVer: subVer, seq: seq, sum: out})
+                putCachedNode(mut &ss.trees[ti], slot, CachedNode{gen: gen, subVer: subVer, seq: seq, ep: ep, sum: out})
             }
             None {}
         }
@@ -1834,26 +1962,26 @@ pub fn recordInner(storeId: int, tree: int, slot: int, gen: int, subVer: int, se
 }
 
 // Builds & persists all node summaries (leaves + internal nodes) for a newly created skipping index!
+// m's summaries of every node of its table, made now (a scan of every leaf: recordLeaf, recordInner), so that queries skip
+// from the first. None is kept on disk (wantQuery): after a restart the first scans make them again. m.tree,
+// its companion tree, stays empty (ANALYZE empties the ones that held summaries before, design/lexdb-json.md 7).
 pub fn buildAndPersistIndex(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, m: &SkipMeta, rw: &lexdb_rows.Rows): Result[int, DbErr] {
     let sid = st.id
-    let sk = skipKey(sid, m.tableTree)
     invalidateTree(sid, m.tableTree)
     let _ = try ensureTreeLoaded(st, txn, m.tableTree, &m.table)
     var built = 0
-    // Collect (diskPageNo -> IdxSum) to persist into m.tree after the scan (cannot mutate txn inside scanLeavesSkip lock!)
-    var leafDisks: []int = []
-    var leafVals: []str = []
-    var innerDisks: []int = []
-    var innerVals: []str = []
-    // Find m's index in TreeSkip.metas so we extract the right IdxSum
-    var idxPos = -1
     var ep = 1
     skipStore().with(fn(ss: mut &SkipStore) {
-        match ss.treeIdx.get(&sk) {
+        match ss.treeIdx.get(&skipKey(sid, m.tableTree)) {
             Some(ti) {
-                let ts = &ss.trees[ti]
-                ep = ts.epoch
-                for i in 0..len(ts.metas) { if ts.metas[i].key == m.key { idxPos = i; break } }
+                // (the index made now is summarised now: its queries skip from the first)
+                for mi in 0..len(ss.trees[ti].metas) {
+                    if ss.trees[ti].metas[mi].key == m.key {
+                        while len(ss.trees[ti].want) <= mi { append(mut &ss.trees[ti].want, false) }
+                        ss.trees[ti].want[mi] = true
+                    }
+                }
+                ep = ss.trees[ti].epoch
             }
             None {}
         }
@@ -1864,76 +1992,12 @@ pub fn buildAndPersistIndex(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, m
         fn(slot: int, gen: int, subVer: int, seq: int, disk: int, lv: &LeafView) {
             recordLeaf(sid, m.tableTree, slot, gen, subVer, seq, lv, rw)
             built += 1
-            if disk >= 0 && idxPos >= 0 {
-                skipStore().with(fn(ss: mut &SkipStore) {
-                    match ss.treeIdx.get(&sk) {
-                        Some(ti) {
-                            let ts = &ss.trees[ti]
-                            let ni = slotGet(ts, slot)
-                            if ni >= 0 {
-                                let cn = &ts.nodes[ni]
-                                if idxPos < len(cn.sum.idxs) && !cn.sum.idxs[idxPos].saturated {
-                                    append(mut &leafDisks, disk)
-                                    append(mut &leafVals, encIdxSum(&cn.sum.idxs[idxPos]))
-                                }
-                            }
-                        }
-                        None {}
-                    }
-                })
-            }
         },
         fn(slot: int, gen: int, subVer: int, seq: int, disk: int,
            kidSlots: &[]int, kidGens: &[]int, kidSubVers: &[]int) {
             recordInner(sid, m.tableTree, slot, gen, subVer, seq, kidSlots, kidGens, kidSubVers)
-            if disk >= 0 && idxPos >= 0 {
-                skipStore().with(fn(ss: mut &SkipStore) {
-                    match ss.treeIdx.get(&sk) {
-                        Some(ti) {
-                            let ts = &ss.trees[ti]
-                            let ni = slotGet(ts, slot)
-                            if ni >= 0 {
-                                let cn = &ts.nodes[ni]
-                                if idxPos < len(cn.sum.idxs) && !cn.sum.idxs[idxPos].saturated {
-                                    append(mut &innerDisks, disk)
-                                    append(mut &innerVals, encIdxSum(&cn.sum.idxs[idxPos]))
-                                }
-                            }
-                        }
-                        None {}
-                    }
-                })
-            }
         },
         fn(lv: &LeafView, i: int, j: int): bool { return true })
-    // Merge leaf + inner disk-page summaries and persist into m.tree!
-    var persistDisks = leafDisks
-    var persistVals = leafVals
-    for i in 0..len(innerDisks) {
-        append(mut &persistDisks, innerDisks[i])
-        append(mut &persistVals, innerVals[i].clone())
-    }
-    // Persist collected disk-page summaries into m.tree!
-    for i in 0..len(persistDisks) {
-        let dk = encDiskKey(persistDisks[i])
-        try txn.put(m.tree, &dk, &persistVals[i])
-    }
-    // Reload diskSums cache for this tree so reopen/cold paths match immediately
-    if len(persistDisks) > 0 && idxPos >= 0 {
-        skipStore().with(fn(ss: mut &SkipStore) {
-            match ss.treeIdx.get(&sk) {
-                Some(ti) {
-                    for i in 0..len(persistDisks) {
-                        match decIdxSum(&m.key, &persistVals[i]) {
-                            Some(ix) { putDiskIdx(mut &ss.trees[ti], persistDisks[i], idxPos, ix) }
-                            None {}
-                        }
-                    }
-                }
-                None {}
-            }
-        })
-    }
     return Ok(built)
 }
 

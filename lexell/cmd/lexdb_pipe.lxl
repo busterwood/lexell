@@ -2555,6 +2555,164 @@ pub fn cSkipQuery(conds: &[]BNode, kinds: &[]int, t: &lexdb_catalog.Table): lexd
     return q
 }
 
+// Filters for skipping indexes on a JSON path's text and on a whole json or jsonb column (lexdb_skip XM_PATH, XM_ALL;
+// design/lexdb-json.md 7), from conds (each must hold): a path compared with a text constant, LIKE or ILIKE of a simple
+// pattern, has_token, and jsonb @> a constant (each scalar of it). cols: the query's columns, the table's from base. A
+// place no meta has (xplaceFind) gets none, so a query of a table without such an index adds nothing.
+fn xSkipAdd(conds: &[]BX, cols: &[]lexdb_sql.ColDef, base: int, t: &lexdb_catalog.Table, q: mut &lexdb_skip.SkipQuery) {
+    for c in conds { xSkipOf(&c, cols, base, t, q) }
+    if q.hasFilters() { q.active = true }
+}
+
+// x as a JSON path's text over the table (jsonDerOf): its column's place and its keys as lexdb_skip names them.
+fn xPathOf(x: &BX, cols: &[]lexdb_sql.ColDef, base: int, t: &lexdb_catalog.Table, pl: mut &int, keys: mut &[]str): bool {
+    match jsonDerOf(x, cols, len(cols)) {
+        Some(d) {
+            let c = d.src - base
+            if c < 0 || c >= len(t.cols) { return false }
+            var ks: []str = []
+            for k in d.keys {
+                match k {
+                    Val.Text(n) { append(mut &ks, "t" + n) }
+                    Val.Int(n) { append(mut &ks, "i" + n.toStr()) }
+                    else { return false }
+                }
+            }
+            pl = placeOfCol(t, c)
+            keys = ks
+            return true
+        }
+        None { return false }
+    }
+}
+
+// x as a json or jsonb column of the table: its place.
+fn xJsonCol(x: &BX, cols: &[]lexdb_sql.ColDef, base: int, t: &lexdb_catalog.Table): int {
+    match x {
+        BX.Col(i) {
+            let c = i - base
+            if i < 0 || i >= len(cols) || c < 0 || c >= len(t.cols) { return -1 }
+            let o = t.cols[c].typ.oid
+            if o != lexdb_sql.OID_JSON && o != lexdb_sql.OID_JSONB { return -1 }
+            return placeOfCol(t, c)
+        }
+        else { return -1 }
+    }
+}
+
+fn xConstText(x: &BX): Option[str] {
+    match x {
+        BX.Const(v) {
+            match v {
+                Val.Text(t) { return Some(t.clone()) }
+                else { return None }
+            }
+        }
+        else { return None }
+    }
+}
+
+fn xSkipOf(x: &BX, cols: &[]lexdb_sql.ColDef, base: int, t: &lexdb_catalog.Table, q: mut &lexdb_skip.SkipQuery) {
+    match x {
+        BX.And(a, b) {
+            xSkipOf(&a, cols, base, t, q)
+            xSkipOf(&b, cols, base, t, q)
+        }
+        BX.Op(op, a, b) {
+            if op < lexdb_ops.OP_EQ || op > lexdb_ops.OP_GE { return }
+            var pl = -1
+            var keys: []str = []
+            var o = op - lexdb_ops.OP_EQ
+            var k: Option[str] = None
+            if xPathOf(&a, cols, base, t, mut &pl, mut &keys) {
+                k = xConstText(&b)
+            } else if xPathOf(&b, cols, base, t, mut &pl, mut &keys) {
+                k = xConstText(&a)
+                o = if o == 2 { 4 } else if o == 3 { 5 } else if o == 4 { 2 } else if o == 5 { 3 } else { o }
+            }
+            match k {
+                Some(v) {
+                    let pp = lexdb_skip.xplaceFind(pl, lexdb_skip.XM_PATH, &keys)
+                    if pp >= 0 {
+                        append(mut &q.strPl, pp)
+                        append(mut &q.strOp, o)
+                        append(mut &q.strVals, [v.clone()])
+                    }
+                    // every value of the documents: an equality with a scalar's text (an object's or an array's is
+                    // not among them)
+                    if o == 0 && !strings.startsWith(&v, "{") && !strings.startsWith(&v, "[") {
+                        let none: []str = []
+                        let pa = lexdb_skip.xplaceFind(pl, lexdb_skip.XM_ALL, &none)
+                        if pa >= 0 {
+                            append(mut &q.strPl, pa)
+                            append(mut &q.strOp, 0)
+                            append(mut &q.strVals, [v])
+                        }
+                    }
+                }
+                None {}
+            }
+        }
+        BX.Call(fr, args) {
+            let nm = &fr.name
+            let lk = (nm == "like" || nm == "ilike") && (len(args) == 2 || len(args) == 3)
+            let tok = (nm == "has_token" || nm == "hastoken" || nm == "has_token_ci" || nm == "hastokencaseinsensitive") && len(args) == 2
+            if lk || tok {
+                var pl = -1
+                var keys: []str = []
+                if !xPathOf(&args[0], cols, base, t, mut &pl, mut &keys) { return }
+                let pat = match xConstText(&args[1]) { Some(p) { p } None { return } }
+                let none: []str = []
+                var places: []int = []
+                let pp = lexdb_skip.xplaceFind(pl, lexdb_skip.XM_PATH, &keys)
+                if pp >= 0 { append(mut &places, pp) }
+                let pa = lexdb_skip.xplaceFind(pl, lexdb_skip.XM_ALL, &none)
+                if pa >= 0 { append(mut &places, pa) }
+                if len(places) == 0 { return }
+                if lk {
+                    let esc = if len(args) == 3 { match xConstText(&args[2]) { Some(e) { e } None { return } } } else { "\\" }
+                    if !lexdb_like.likeSimple(&pat, &esc) || len(strings.runes(&esc)) > 1 { return }
+                    let fold = nm == "ilike"
+                    let p2 = if fold { strings.toLowerAscii(&pat) } else { pat }
+                    for xp in places {
+                        append(mut &q.likePl, xp)
+                        append(mut &q.likePieces, lexdb_like.likeSplit(&p2))
+                        append(mut &q.likeFold, fold)
+                    }
+                    return
+                }
+                if !lexdb_token.validToken(&pat) { return }
+                let fold = nm == "has_token_ci" || nm == "hastokencaseinsensitive"
+                for xp in places {
+                    append(mut &q.tokPl, xp)
+                    append(mut &q.tokRuns, if fold { strings.toLowerAscii(&pat) } else { pat.clone() })
+                    append(mut &q.tokFlags, lexdb_skip.TF_START | lexdb_skip.TF_END | (if fold { lexdb_skip.TF_ASCII } else { 0 }))
+                }
+                return
+            }
+            // doc @> c (c <@ doc): every scalar of c is a value of doc
+            if (nm == "#jsonb_contains" || nm == "#jsonb_contained") && len(args) == 2 {
+                let di = if nm == "#jsonb_contains" { 0 } else { 1 }
+                let pl = xJsonCol(&args[di], cols, base, t)
+                if pl < 0 { return }
+                let c = match xConstText(&args[1 - di]) { Some(v) { v } None { return } }
+                let none: []str = []
+                let pa = lexdb_skip.xplaceFind(pl, lexdb_skip.XM_ALL, &none)
+                if pa < 0 { return }
+                var vals: []str = []
+                var escaped: []str = []
+                if !lexdb_json.docScalars(&c, mut &vals, mut &escaped) { return }
+                for v in vals {
+                    append(mut &q.strPl, pa)
+                    append(mut &q.strOp, 0)
+                    append(mut &q.strVals, [v])
+                }
+            }
+        }
+        else {}
+    }
+}
+
 fn placeOfCol(t: &lexdb_catalog.Table, col: int): int {
     return if len(t.slots) == 0 { col } else { t.slots[col] }
 }
@@ -4716,7 +4874,8 @@ fn runScan(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan.PS
         if isIntKind(okinds[kc]) && osrc[kc] >= 0 { barCol = osrc[kc] }
     }
     let hmode = src.held
-    let lazy = lazyOf(&bp, t, &cn, barCol)
+    var lazy = lazyOf(&bp, t, &cn, barCol)
+    if !src.held { xSkipAdd(conds, cols, base, t, mut &lazy.skipQ) }
     let no = len(nodes)
     try lexdb_access.warmPoints(st, txn, &rel, &src.scans)
     // a point list (src.pts) is one pass over its keys, read together; else
@@ -5876,7 +6035,8 @@ fn aggBatches(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan
     let afterJ = aggAfter(&ag, len(kindsJ))
     var afterA: []bool = array(len(bp.kinds), false)
     for c in 0..len(afterJ) { if afterJ[c] { afterA[jsonDerSrc(c, nc0, &ders)] = true } }
-    let lazy = lazyOfAfter(&bp, t, bcondsIn, -1, &afterA)
+    var lazy = lazyOfAfter(&bp, t, bcondsIn, -1, &afterA)
+    if !held { xSkipAdd(conds, cols, 0, t, mut &lazy.skipQ) }
     var parDone = false
     var parEmitted = false
     if !held && par.threads() > 1 && src.index < 0 && src.rd.ix < 0 && !src.desc && !src.rd.small &&
