@@ -463,6 +463,25 @@ pub type BNode = closed {
     // a GROUP BY key extract(hour|minute FROM to_timestamp(x)), x an integer's seconds, in the session's zone: x, the
     // part (1 hour, 0 minute), the zone, and the key's generic step for a row past the fast path's range
     TzPart(BNode, int, lexdb_time.Zone, BGen)
+    // a JSON object an output makes (json_build_object, jsonb_build_object, a whole row's: design/lexdb-json.md 8): its
+    // text per row written into a text column of the batch (bJsonCol), the keys' text written once
+    JsonObj(JObj)
+}
+
+// An object's text around its values: pre[i] before value i (the brace or the separator, the key quoted, the colon),
+// post after the last; each value's column of the batch or compiled expression.
+pub type JObj = record {
+    pub pre: []str
+    pub post: str
+    pub vals: []JVal
+    pub jsonb: bool
+}
+
+pub type JVal = record {
+    pub col: int                // the batch's column; -1: gen's values
+    pub kind: int               // the column's batch kind (BK_INT, BK_BOOL, BK_TEXT, BK_DEC + s, BK_VAL)
+    pub oid: int                // the value's type (a json or jsonb value is written as it is)
+    pub gen: Option[BGen]
 }
 
 // A compiled expression over a batch (9.108): per row, the columns it
@@ -1741,6 +1760,7 @@ pub fn bEval(n: &BNode, b: &Batch, idx: &[]int): Result[BVec, DbErr] {
             }
             return Ok(out)
         }
+        BNode.JsonObj(_) { return Err(e("XX000", "a JSON object is an output's text, not a kernel's value")) }
         BNode.TsPart(col, part) {
             var out = lexdb_rows.bvec(m)
             if part == 2 {
@@ -3400,6 +3420,15 @@ pub fn bColsOf(n: &BNode, used: mut &[]bool) {
             bColsOf(&x, used)
             for c in g.cols { used[c] = true }
         }
+        BNode.JsonObj(j) {
+            for v in j.vals {
+                if v.col >= 0 { used[v.col] = true }
+                match &v.gen {
+                    Some(g) { for c in g.cols { used[c] = true } }
+                    None {}
+                }
+            }
+        }
     }
 }
 
@@ -3729,7 +3758,169 @@ pub fn takeON(c: ONode): BNode {
 // BK_VAL; bGenOf). kinds: per column of the query (base: the batch's
 // first), need: per column of the batch, decoded. None: not one the
 // batches evaluate.
+// x as a JSON object made of its keys and values (lexdb_bind's #json_build_object, #jsonb_build_object, #json_row, every
+// key a constant text): what writes it a batch at a time. None: another expression (the scalar evaluator's).
+fn jsonObjOf(x: &BX, cols: &[]lexdb_sql.ColDef, kinds: &[]int, ce: &Ctx, base: int, need: &[]bool): Option[JObj] {
+    match x {
+        BX.Call(fr, args) {
+            let nm = &fr.name
+            let jsonb = nm == "#jsonb_build_object"
+            let row = nm == "#json_row"
+            if !jsonb && !row && nm != "#json_build_object" { return None }
+            if len(args) < 1 || len(args) % 2 != 1 { return None }
+            var oids: []str = []
+            match &args[0] {
+                BX.Const(v) {
+                    match v {
+                        Val.Text(t) { if len(t) > 0 { for part in strings.split(t, ",") { append(mut &oids, part.toStr()) } } }
+                        else { return None }
+                    }
+                }
+                else { return None }
+            }
+            var keys: []str = []
+            var xs: []JVal = []
+            var k = 1
+            while k + 1 < len(args) {
+                match &args[k] {
+                    BX.Const(v) {
+                        match v {
+                            Val.Text(t) { append(mut &keys, t.clone()) }
+                            else { return None }
+                        }
+                    }
+                    else { return None }
+                }
+                let oi = (k - 1) / 2
+                let oid = if oi < len(oids) { strings.parseInt(&oids[oi]).unwrapOr(0) } else { lexdb_sql.OID_TEXT }
+                var jv = JVal{col: -1, kind: lexdb_rows.BK_VAL, oid: oid, gen: None}
+                match &args[k + 1] {
+                    BX.Col(i) {
+                        let c = i - base
+                        if c < 0 || c >= len(need) || !need[c] || i >= len(kinds) { return None }
+                        jv.col = c
+                        jv.kind = kinds[i]
+                    }
+                    else {
+                        match bGenOf(&args[k + 1], kinds, base, need, ce) {
+                            Some(g) { jv.gen = Some(g) }
+                            None { return None }
+                        }
+                    }
+                }
+                append(mut &xs, jv)
+                k += 2
+            }
+            // jsonb: its keys in jsonb's order (shorter first, then by bytes), the last of a key's kept
+            var order: []int = []
+            for i in 0..len(keys) { append(mut &order, i) }
+            if jsonb {
+                collections.sortBy(mut &order, fn(a: &int, b: &int): int {
+                    let ka = &keys[a]
+                    let kb = &keys[b]
+                    if len(ka) != len(kb) { return len(ka) - len(kb) }
+                    let c = ka.cmp(kb)
+                    if c != 0 { return c }
+                    return a - b
+                })
+                var kept: []int = []
+                for i in 0..len(order) {
+                    if i + 1 < len(order) && keys[order[i + 1]] == keys[order[i]] { continue }
+                    append(mut &kept, order[i])
+                }
+                order = kept
+            }
+            let sep = if row { "," } else { ", " }
+            let colon = if row { ":" } else if jsonb { ": " } else { " : " }
+            var pre: []str = []
+            var vals: []JVal = []
+            for n in 0..len(order) {
+                var t = if n == 0 { "{" } else { sep.clone() }
+                lexdb_json.quoteInto(mut &t, &keys[order[n]])
+                t += colon
+                append(mut &pre, t)
+                append(mut &vals, replace(mut &xs[order[n]], JVal{col: -1, kind: 0, oid: 0, gen: None}))
+            }
+            return Some(JObj{pre: pre, post: if len(order) == 0 { "{}" } else { "}" }, vals: vals, jsonb: jsonb})
+        }
+        else { return None }
+    }
+}
+
+// The JSON objects j makes of b's rows idx, added to b as a text column (its place).
+fn bJsonCol(j: &JObj, b: mut &Batch, idx: &[]int, ce: &Ctx): Result[int, DbErr] {
+    // (an expression's values first, a batch at a time)
+    var gv: [][]Val = []
+    for v in j.vals {
+        match &v.gen {
+            Some(g) { append(mut &gv, try bGenVals(g, b, idx)) }
+            None { append(mut &gv, []) }
+        }
+    }
+    var col = BVec{v: array(b.n, 0), nul: array(b.n, true)}
+    var buf = ""
+    for jj in 0..len(idx) {
+        let r = idx[jj]
+        let at = len(buf)
+        for k in 0..len(j.vals) {
+            buf += &j.pre[k]
+            let v = &j.vals[k]
+            if v.col < 0 {
+                lexdb_json.valueInto(mut &buf, &gv[k][jj], v.oid, j.jsonb, &ce.zone)
+                continue
+            }
+            if b.cols[v.col].nul[r] {
+                buf += "null"
+            } else if v.kind == lexdb_rows.BK_INT {
+                buf += b.cols[v.col].v[r].toStr()
+            } else if v.kind == lexdb_rows.BK_BOOL {
+                buf += if b.cols[v.col].v[r] != 0 { "true" } else { "false" }
+            } else if v.kind == lexdb_rows.BK_TEXT {
+                lexdb_json.quoteInto(mut &buf, lexdb_rows.textAt(b, v.col, r))
+            } else if lexdb_rows.isDecKind(v.kind) {
+                unitsInto(mut &buf, b.cols[v.col].v[r], lexdb_rows.decScale(v.kind))
+            } else {
+                lexdb_json.valueInto(mut &buf, &b.vals[v.col][r], v.oid, j.jsonb, &ce.zone)
+            }
+        }
+        buf += &j.post
+        let n = len(buf) - at
+        if n > lexdb_rows.TEXT_MAX { return Err(e("54000", "a JSON object longer than a batch's text holds")) }
+        col.v[r] = (at << 24) | n
+        col.nul[r] = false
+    }
+    let c = len(b.cols)
+    append(mut &b.cols, col)
+    append(mut &b.vals, [])
+    append(mut &b.txt, buf)
+    return Ok(c)
+}
+
+// u units at scale sc (u times 10^-sc) as a numeric's text, appended to out.
+fn unitsInto(out: mut &str, u: int, sc: int) {
+    if sc <= 0 {
+        out += u.toStr()
+        return
+    }
+    var a = u
+    if a < 0 {
+        out.addByte('-')
+        a = -a
+    }
+    let p = lexdb_rows.pow10i(sc)
+    out += (a / p).toStr()
+    out.addByte('.')
+    let f = (a % p).toStr()
+    for _ in 0..sc - len(f) { out.addByte('0') }
+    out += f
+}
+
 pub fn outNode(x: &BX, cols: &[]lexdb_sql.ColDef, kinds: &[]int, ce: &Ctx, base: int, need: &[]bool): Option[ONode] {
+    // a JSON object: its text made a batch at a time (src -3: a text column added, bOutVal)
+    match jsonObjOf(x, cols, kinds, ce, base, need) {
+        Some(j) { return Some(ONode{n: BNode.JsonObj(j), kind: lexdb_rows.BK_TEXT, src: -3}) }
+        None {}
+    }
     let c = bCompile(x, cols, kinds, ce, base)
     if c.isSome() {
         let cc = c.unwrap()
@@ -3754,7 +3945,7 @@ pub fn outNode(x: &BX, cols: &[]lexdb_sql.ColDef, kinds: &[]int, ce: &Ctx, base:
 // idx: an integer or boolean expression's into ex (src -1); a compiled
 // one's (-2) added to b as a column of values, its place in srcs (as a
 // column's own: src >= 0). Err: an expression's error on one of the rows.
-pub fn bOutVal(n: &BNode, src: int, b: mut &Batch, idx: &[]int, ex: mut &[]BVec, srcs: mut &[]int): Result[Unit, DbErr] {
+pub fn bOutVal(n: &BNode, src: int, b: mut &Batch, idx: &[]int, ex: mut &[]BVec, srcs: mut &[]int, ce: &Ctx): Result[Unit, DbErr] {
     if src >= 0 {
         append(ex, lexdb_rows.bvec(0))
         append(srcs, src)
@@ -3764,6 +3955,16 @@ pub fn bOutVal(n: &BNode, src: int, b: mut &Batch, idx: &[]int, ex: mut &[]BVec,
         append(ex, try bEval(n, b, idx))
         append(srcs, -1)
         return Ok(Unit{})
+    }
+    if src == -3 {
+        match n {
+            BNode.JsonObj(j) {
+                append(srcs, try bJsonCol(&j, b, idx, ce))
+                append(ex, lexdb_rows.bvec(0))
+                return Ok(Unit{})
+            }
+            else { return Err(e("XX000", "an output's node")) }
+        }
     }
     var vs: []Val = []
     match n {
@@ -4929,7 +5130,7 @@ fn runScan(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan.PS
             var srcs: []int = []
             var failed = false
             for o in 0..no {
-                match bOutVal(&nodes[o], osrc[o], mut &b, &idx, mut &ex, mut &srcs) {
+                match bOutVal(&nodes[o], osrc[o], mut &b, &idx, mut &ex, mut &srcs, cx) {
                     Ok(_) {}
                     Err(_) {
                         failed = true
@@ -13289,7 +13490,7 @@ fn runJProj(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, pr: &l
                 for r in 0..f.n { append(mut &all, r) }
                 var ex: []BVec = []
                 var srcs2: []int = []
-                for o in 0..no { try bOutVal(&nodes[o], osrc[o], f, &all, mut &ex, mut &srcs2) }
+                for o in 0..no { try bOutVal(&nodes[o], osrc[o], f, &all, mut &ex, mut &srcs2, cx) }
                 var take = f.n
                 if lim >= 0 && given + take > lim { take = lim - given }
                 if take <= 0 { return Ok(false) }
