@@ -284,6 +284,26 @@ the table, Q2 its range), and cold this is the difference between reading the in
 keys in key order, the keys collected as integers where they are 8 bytes. Together these took the five queries from
 69.8 s to 0.88 s, all on one core (see [design/lexdb-json.md](../../design/lexdb-json.md)).
 
+### Needle queries on JSON (skipping indexes)
+
+JSONBench's 1M documents, three queries that find a few documents: one user's 3 events (`data ->> 'did' = ...`), the 2
+posts with a rare word (`data -> 'commit' -> 'record' ->> 'text' LIKE '%thunderstorm%'`) and the user's events by
+containment (`data @> '{"did": ...}'`). LexDB without and with three skipping indexes (`bloom_filter ((data ->> 'did'))`,
+`ngrambf ((data -> 'commit' -> 'record' ->> 'text'))`, `bloom_filter (data)`); PostgreSQL with JSONBench's index only.
+Median of 3 after a first run; answers the same. `d6bf4cd8`, 2026-12-01.
+
+| Query | LexDB | LexDB + skipping indexes | PG 1 core | PG 4 proc |
+|---|---:|---:|---:|---:|
+| one user's events | 259.3 ms | 82.2 ms | **0.15 ms** | 0.18 ms |
+| a rare word in post text | 500.8 ms | 109.1 ms | 277.9 ms | **91.7 ms** |
+| `@>` the user | 3,272.6 ms | 267.7 ms | 183.9 ms | **64.1 ms** |
+
+- The skipping indexes make LexDB's needle queries **3.2–12.2×** faster. The first query after a restart builds the
+  summaries it needs (1.7 s and 2.5 s for the first two here).
+- PostgreSQL answers the user's events from JSONBench's index, though `did` is its fourth column (PostgreSQL 18 reads a
+  B-tree index past leading columns with few values); LexDB reads such an index only by its leading columns.
+- LexDB's `@>` is evaluated a row at a time, each document parsed: 3.3 s for 1M documents against PostgreSQL's 184 ms.
+
 ### JSON output (TPC-H SF1)
 
 `bench/jsonout/run.sh`: ten queries that build JSON documents from TPC-H SF1's tables and return them, in the shapes

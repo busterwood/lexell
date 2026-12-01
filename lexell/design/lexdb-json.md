@@ -351,3 +351,14 @@ Skipping indexes (`lexdb_skip`) summarise one plain column per leaf (`minmax`, `
 - **To get back skipping before reading after a restart:** a write epoch on disk, the checkpoint number that wrote each
   page (in its header, or each tree's in the checkpoint's list of roots). Then a root that is the same page with the same
   epoch is the same tree, and summaries kept with that identity hold. That is an on-disk format change.
+
+**Needle queries** (JSONBench 1M, `d6bf4cd8`; `docs/lexdb/performance.md` JSON): one user's events 259 ms, 82 ms with a
+`bloom_filter ((data ->> 'did'))` (PostgreSQL 0.15 ms: JSONBench's index read past its three leading columns, PostgreSQL
+18's skip scan); a rare word 501 ms, 109 ms with `ngrambf` (PostgreSQL 278 ms, 92 ms on 4); `@>` 3,273 ms, 268 ms with
+`bloom_filter (data)` (PostgreSQL 184 ms, 64 ms on 4).
+
+**Gaps found, next:**
+- `@>` (`#jsonb_contains`) runs a row at a time and parses each document: a batch node over the document's text (the
+  containment of a constant checked by walking the text, as `->>` does) is the fix.
+- A B-tree index read past leading columns with few distinct values (skip scan: a range per value of the leading columns),
+  as PostgreSQL 18 does; JSONBench's index has `kind`, `operation`, `collection` first, `did` fourth.
