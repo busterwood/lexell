@@ -57,18 +57,28 @@ whether a Lexell runtime trap should ever reach the client. Tests here cannot pa
 
 ## P1: parser
 
-Syntax errors are the largest class (190 tests touch one). The main sources:
+Syntax errors are the largest class (190 tests touch one). Attributed to the statement that raised them
+(distinct tests in brackets):
 
-1. **Typed literals** `type 'text'`: `int4 '2'`, `bool 'true'`, `text '…'`, `name '…'`. The most common failing
-   tokens (`"2"`, `"0"`, `"true"`, `"t"`, `"false"`, `"f"`) come from these. Used in many type tests.
-2. **Keywords as column labels:** `SELECT true AS true;`.
-3. **`VARIADIC` arguments and `ARRAY[...]` as function arguments:** `concat(variadic array[1,2,3])`.
-4. **`INHERITS (…)`** on `CREATE TABLE` (inheritance tests).
-5. **`TABLE t` as a query:** `FROM (TABLE int2_tbl) AS s (a, b)`.
-6. **`DO` blocks** (mvcc test). Anonymous PL blocks.
-7. **`ALTER DATABASE … CONNECTION LIMIT`** and `REASSIGN OWNED` (database test).
-8. Smaller, to confirm one by one: nested block comments (comments test: `syntax error at or near "embedded"`),
-   `\if` in psql scripts (numa test: `unrecognized value ":skip_test"`).
+1. **`EXPLAIN (option, …)`**: `EXPLAIN (COSTS OFF) …`, `(VERBOSE, …)`, `(ANALYZE, TIMING OFF, …)` [about 85
+   tests, over 1,600 errors]. The largest single parser cause.
+2. **Declarative partitioning:** `PARTITION BY`, `PARTITION OF … FOR VALUES`, `ALTER TABLE … ATTACH/DETACH
+   PARTITION` [about 30].
+3. **`CREATE TABLE` forms:** `(LIKE t …)` [25], `INHERITS (…)` [24], storage options `WITH (fillfactor=…,
+   autovacuum_enabled=…)` [21], `OF type` [11].
+4. **Typed literals** `type 'text'`: `int4 '2'`, `float8 '…'`, `bool 'true'`, `box '…'` [34 tests, 479 errors,
+   concentrated in the type tests].
+5. **`DO` blocks** [about 25].
+6. **SQL-level `PREPARE` / `EXECUTE`** [about 26] and **cursors** `DECLARE … CURSOR [WITH HOLD]`, `FETCH`,
+   `MOVE` [about 20].
+7. **`TABLE t` as a query** [19]; **array slices** `a[1:3]` [16]; **`VARIADIC`** arguments [8]; **`LOCK
+   TABLE`** [6]; `UPDATE … SET (a, b) = (SELECT …)` [4]; keywords as labels (`SELECT true AS true`); `COPY …
+   (FORCE_NULL *)`.
+8. **Composite-field references** `(y).b`, `insert into t (d1.r)` [28 with the composite-type gap].
+9. **Geometric and other operators** (`&<`, `<<|`, `|>>`, `~=`, `<->`): follow from the missing types.
+10. Smaller, to confirm one by one: nested block comments (comments test: `syntax error at or near
+    "embedded"`), `\if` in psql scripts (numa test: `unrecognized value ":skip_test"`), `ALTER DATABASE …
+    CONNECTION LIMIT`, `REASSIGN OWNED`, `DROP OWNED`.
 
 ## P2: DDL and commands (distinct tests affected, in brackets)
 
@@ -162,11 +172,69 @@ Measured against PostgreSQL 18.6's `doc/src/sgml/func.sgml` (1,164 documented fu
   the output and from the server answering.
 - `infinite_recurse` passes, so recursion limits do work for plpgsql. The JSON nesting path does not.
 
-## Suggested order
+## Priority order
 
-1. P0 crashes: checked arithmetic at the eight sites above, a depth guard for JSON and the parser, and the empty
-   `ROW()` panic. Each is small; together they stop the suite from losing connections.
-2. Typed literals and the other parser forms (P1). They unblock most type tests.
-3. `pg_input_is_valid`, `pg_input_error_info`, and the date and time input formats: cheap, and used throughout.
-4. plpgsql functions that return values (P3), then DDL (P2), starting with `ALTER TABLE` coverage and domains.
-5. Re-run and add the value-mismatch count before choosing among the remaining items.
+Ranked by: harm first (crashes, then wrong answers), then what real applications, drivers and tools send,
+then reach in the suite (distinct tests, in brackets), with cost as the tie-breaker. Suite reach alone would
+over-rank things only the suite uses (`pg_input_is_valid`) and under-rank things every application uses
+(plpgsql functions).
+
+**Tier 1: safety and correctness**
+
+1. The eight crash sites (P0) [10 tests]. Fix each site, and also decide whether a runtime trap inside one
+   session should become an SQL error (SQLSTATE XX000) instead of ending the process. That one decision covers
+   crash sites nobody has found yet.
+2. Select-list set-returning functions (P4): `jsonb_path_query` returns a blank row, and `generate_series`
+   errors in the select list [18]. Then add the value-mismatch count to the runner to find the rest of this
+   class.
+
+**Tier 2: what applications and tools hit**
+
+3. `EXPLAIN (options)` syntax [about 85]. Only the syntax: plan text will never match PostgreSQL's.
+4. plpgsql functions that return values [58], and `DO` blocks [about 25].
+5. Cursors (`DECLARE`, `FETCH`, `MOVE`, `CLOSE`, `WITH HOLD`) [about 20] and SQL `PREPARE`/`EXECUTE`/
+   `DEALLOCATE` [about 26]. psycopg's named (server-side) cursors send `DECLARE`.
+6. `CREATE TABLE` forms: accept and ignore `WITH (storage options)` [21]; `(LIKE t INCLUDING …)` [25].
+7. Declarative partitioning: `PARTITION BY`, `PARTITION OF`, `ATTACH`/`DETACH` [about 30].
+8. The rest of `ALTER TABLE` [49]: after partitions, `SET (…)`/`RESET` storage options, `REPLICA IDENTITY`,
+   `ENABLE/FORCE ROW LEVEL SECURITY`, `SET LOGGED/UNLOGGED`, `CLUSTER ON`. Also `ALTER FUNCTION` [8] and
+   `ALTER DEFAULT PRIVILEGES` [6].
+9. Common functions missing: `mode() WITHIN GROUP`, `corr`, `regr_*`, `sha224/256/384/512`,
+   `convert_to`/`convert_from`, `justify_days/hours/interval`, `json_populate_record(set)`,
+   `json(b)_to_record(set)` with `AS x(a int, …)` column lists.
+10. Numeric `NaN` and `±Infinity` [9 tests, 128 errors], and date/time input formats (textual months, `BC`,
+    Julian days) [date, timestamp, timestamptz, horology].
+11. `CREATE DOMAIN` [32] and composite types (`CREATE TYPE … AS (…)`, `(y).b` field references) [42 with
+    ranges].
+12. Monitoring and introspection catalogs that tools read: `pg_stat_activity`, `pg_locks`, `pg_stats`,
+    `pg_prepared_statements`, `pg_authid`, `pg_operator`, `pg_cast`, `pg_aggregate` [54 tests reach a
+    missing `pg_*` relation].
+13. Updatable simple views: INSERT, UPDATE, DELETE and MERGE through a view [11].
+
+**Tier 3: cheap wins for the suite (and for measuring)**
+
+14. `pg_input_is_valid` and `pg_input_error_info` [45]. Few applications call them, but almost every type test
+    does, so they make later runs readable.
+15. Parser odds and ends: typed literals [34], `TABLE t` [19], array slices [16], `VARIADIC` [8], `LOCK
+    TABLE` [6], `SET (a, b) = (SELECT …)` [4], keywords as labels, integer literals `0x`/`0o`/`0b`/`_`.
+16. Error-message parity: `invalid reference to FROM-clause entry` with its hint [13]; check the
+    `savepoint does not exist` cases [12] for a real gap.
+17. Small functions: `getdatabaseencoding` [9], `pg_partition_tree`, `num_nulls`/`num_nonnulls`.
+
+**Tier 4: large features, each its own project**
+
+18. Network types `inet`, `cidr`, `macaddr` [7]. Common in applications; the cheapest of this tier.
+19. Full text search: `tsvector`, `tsquery`, `to_tsvector`, ranking, dictionaries [4 tests, about 300
+    errors]. Common in applications.
+20. Range and multirange types [17], then exclusion constraints [9] (which need GiST).
+21. Index access methods GIN, GiST, hash, BRIN, SP-GiST [27].
+22. `INHERITS` [24], `CREATE TABLE … OF type` [11].
+23. Roles and privileges: column privileges [8], row-level security and `CREATE POLICY` [9], more role
+    options.
+24. Extensibility: `CREATE OPERATOR` [25], `CREATE AGGREGATE` [9], `CREATE CAST` [8], `CREATE COLLATION`,
+    `CREATE RULE` [18], `CREATE STATISTICS` [9], pseudo-types (`anyelement`, `anyarray`, …) in function
+    signatures [20].
+25. Geometric types [24] (they also break `test_setup`'s `point_tbl`).
+
+**Decide, don't fix:** tablespaces, publications and subscriptions, foreign data wrappers, C-language
+functions (`regress.so`), server-side `COPY FROM` a file, `xml`, plan-text output of `EXPLAIN`.
