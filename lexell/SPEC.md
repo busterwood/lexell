@@ -1599,7 +1599,10 @@ loop for sockets (`net`) and timers. The rules the language relies on:
   nest.
 - A panic or any other runtime error in a task stops the program, as in
   `main`. Stack overflow in a task is exit 4: each task has its own 256 KiB
-  stack with a guard page. If every task is parked and no socket is waited
+  stack with a guard page. `task.stackLeft()` gives the bytes the running
+  task has left (main's: down to the process's stack limit), so that code
+  that recurses as deep as its input can fail with an error of its own
+  first. If every task is parked and no socket is waited
   on and no timer is pending, nothing can wake any of them: the program
   stops with a deadlock report, exit 14. A task parked in `sleep` or on a
   socket is not a deadlock, even when nothing will ever arrive.

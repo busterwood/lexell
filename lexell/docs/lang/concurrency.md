@@ -17,7 +17,9 @@ A task runs until it parks: at `wait`, `task.all`, `task.any`, `task.yield()`,
 and the end of a scope. The next runnable task then runs, first in first out. A
 task that never parks keeps every other task and socket waiting: call
 `task.yield()` in a long loop. `main` is the first task. Each task has its own
-256 KiB stack (overflow is exit 4).
+256 KiB stack (overflow is exit 4); `task.stackLeft()` gives the bytes the
+running task has left, for code that recurses as deep as its input (a parser, a
+tree walk) to stop with an error of its own first.
 
 ## Scopes, tasks and cancellation
 

@@ -3409,6 +3409,14 @@ int64_t lxllib_task_yield(const char* w) {
     return rt_cur->cancelled ? 1 : rt_expired() ? 3 : 0;
 }
 int64_t lxllib_task_cancelled(void) { return rt_cur->cancelled; }
+/* The bytes of stack the running task has left below the caller's frame (task.stackLeft): a task's
+   down to its guard page, the root task's down to the stack limit (RLIMIT_STACK) under main's first
+   frame. A program that recurses on input checks it to fail gracefully before an overflow (exit 4). */
+int64_t lxllib_task_stack_left(void) {
+    char* sp = (char*)__builtin_frame_address(0);
+    if (rt_cur->stk) return (int64_t)(sp - (rt_cur->stk + RT_GUARD));
+    return (int64_t)rt_stack_max - (int64_t)(rt_stack_top - sp);
+}
 int64_t lxllib_task_check(const char* w) {
     rt_nopark(w);
     return rt_cur->cancelled ? 1 : rt_expired() ? 3 : 0;
