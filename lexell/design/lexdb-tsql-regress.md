@@ -29,12 +29,30 @@ What the TDS (SQL Server) door does on 67 core SQL tests translated from Postgre
 
 ## Result
 
+### Baseline (commit `550d5f82`)
+
 | outcome | tests | notes |
 |---|---:|---|
 | pass | 18 | `text`, `expressions`, `insert`, `create_table`, `create_index` (185), `create_procedure`, `create_function_sql`, `select` (35), `select_into`, `join_hash` (67), `returning` (29), `transactions` (255), `select_views`, `truncate` (76), `collate`, `sqljson`, `sqljson_queryfuncs`, `sqljson_jsontable` |
 | fail | 45 | output or error status differs on ≥1 batch |
 | crash | 4 | `char`, `date`, `timestamp`, `timestamptz` |
 | timeout | 0 | — |
+
+### After Tier 1 + Tier 2 pass (`lexdb_run2`)
+
+| metric | baseline | after Tier 1 + 2 | delta |
+|---|---:|---:|---:|
+| passing test files (of 67) | 18 | **24** | +6 (`test_setup`, `varchar`, `case`, `with`, `limit`, plus cleaner `foreign_key`) |
+| crashing test files | 4 | **0** | −4 (0 server panics / 0 restarts) |
+| matching batches (of 7,136) | 5,826 (81.6%) | **6,234 (87.4%)** | +408 |
+| lexdb-only errors | 613 | **203** | −410 (−67%) |
+| `Msg 195` missing functions | 49 | **0** | −49 |
+| `Msg 208` missing objects | 70 | **3** | −67 |
+| `Msg 241` date parse errors | 65 | **11** | −54 |
+| `Msg 8114` numeric parse errors | 37 | **8** | −29 |
+| `Msg 156` syntax errors | 14 | **3** | −11 |
+| missing errors | 139 | **124** | −15 |
+| quiet diffs | 354 | **381** | +27 (newly unblocked `window`/`char` batches now execute) |
 
 | batch classification | count | share |
 |---|---:|---:|
