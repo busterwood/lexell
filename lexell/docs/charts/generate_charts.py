@@ -1068,11 +1068,11 @@ def make_lexdb_jsonout_chart(theme_name: str) -> str:
     ]
     panels = [
         (22, "API pages (customers 1000–1009, one day)", [
-            ("q1 row as JSON", 0.8, 1.4), ("q3 flat object", 2.0, 2.7), ("q5 order + lines", 3.4, 2.6),
-            ("q7 cust→order→line", 3.3, 2.8), ("q9 one array", 0.7, 1.3)]),
+            ("q1 row as JSON", 0.6, 1.4), ("q3 flat object", 1.3, 2.7), ("q5 order + lines", 1.7, 2.7),
+            ("q7 cust→order→line", 2.3, 2.8), ("q9 one array", 0.6, 1.3)]),
         (430, "Bulk exports (thousands of documents)", [
-            ("q2 row as JSONB", 608.0, 439.2), ("q4 flat object", 748.4, 655.7), ("q6 order + lines", 498.6, 212.4),
-            ("q8 cust→order→line", 1425.7, 712.8), ("q10 one array", 367.7, 130.7)]),
+            ("q2 row as JSONB", 122.0, 439.0), ("q4 flat object", 221.0, 656.9), ("q6 order + lines", 178.8, 220.2),
+            ("q8 cust→order→line", 737.6, 730.6), ("q10 one array", 183.0, 133.9)]),
     ]
     for px, ptitle, rows in panels:
         py, pw, ph = 84, 388, 244

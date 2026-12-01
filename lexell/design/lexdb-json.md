@@ -362,3 +362,38 @@ Skipping indexes (`lexdb_skip`) summarise one plain column per leaf (`minmax`, `
   containment of a constant checked by walking the text, as `->>` does) is the fix.
 - A B-tree index read past leading columns with few distinct values (skip scan: a range per value of the leading columns),
   as PostgreSQL 18 does; JSONBench's index has `kind`, `operation`, `collection` first, `did` fourth.
+
+## 8. JSON output a batch at a time (built 2026-12-01, `6a4d94ca`, `66901a98`)
+
+The JSON output suite (`bench/jsonout`) started at 1.22 of PostgreSQL's time: JSON was built a row at a time (a value
+and a tree per row), and a lateral `json_agg` ran its subquery once per parent row (19,313 runs for q6).
+
+- **Objects a batch at a time:** `BNode.JsonObj` (an output) and `genJsonVals` (a compiled expression: an aggregate's
+  argument, `json_agg`'s whole row) write each row's text from the batch's typed columns: integers, booleans, texts
+  and numerics as units directly, other values by `lexdb_json.valueInto`. The text around the values (braces,
+  separators, keys quoted, colons; jsonb's key order and its last duplicate) is made once (`jsonObjBuild`). A
+  timestamp in JSON is now ISO 8601, as PostgreSQL writes it.
+- **Lateral subqueries per batch of parents:** `latBatchOf` (at planning) keeps a LATERAL aggregate subquery's statement
+  when its one outer value is a column in a WHERE conjunct `inner = outer` (no GROUP BY, HAVING, LIMIT, DISTINCT,
+  ORDER BY; no column outside its aggregates). `lexdb_pipe.latRows` asks for a batch's rows at once first;
+  `lexdb_exec.latPrefetch` runs the statement with `inner IN (the batch's keys)`, grouped by `inner` (planned like a
+  top-level query: `newScopeIn`, `bindSel`, `pipeSel`), and keeps each key's row for the batch (`SubStat.lat`, read
+  first by `latAsk`); a key with no rows gets the subquery's row over no rows (its run with NULL). Only integer keys
+  (equal integers are the same key, and a key absent from the groups has no rows); any other key, or a statement that
+  does not plan or run, turns it off and the rows run one by one as before. Its state lives on `SubStat`, which a
+  statement without subqueries never makes: point selects pay nothing.
+- **Key lists read together:** an index's list of key ranges (`src.multi`) is read into full batches (`rangesPick`)
+  in the aggregate driver and in a join's first level, not a batch per key (q8's orders level: 3,974 batches to 35).
+
+| query | `9f0f5764` | `66901a98` | PG 1 core |
+|---|---:|---:|---:|
+| q2 `to_jsonb`, 150,000 rows | 608.0 | **122.0** | 439.0 |
+| q4 `jsonb_build_object`, 228,637 rows | 748.4 | **221.0** | 656.9 |
+| q6 orders with lines, 19,313 | 498.6 | **178.8** | 220.2 |
+| q8 customers, orders, lines, 5,908 | 1,425.7 | 737.6 | 730.6 |
+| q10 one array of 150,000 rows | 367.7 | 183.0 | 133.9 |
+| geomean of the ten / PG 1 core | 1.22 | **0.59** | |
+
+**Left:** q10's `json_agg` of 150,000 rows sorts values and joins texts at the end; q8's two levels still make an
+object per order through the scalar evaluator at the outer level. A batch `json_agg` (texts appended as each batch is
+eaten, its ORDER BY a sort of keys) is next.

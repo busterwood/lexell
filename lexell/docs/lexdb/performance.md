@@ -39,7 +39,7 @@ For a high-level introduction to LexDB's architecture, features, and performance
 | **Point selects (3 read replicas, 32 clients)** | **475–480k/s** (`pgbench`) / **431.3k/s** (`sysbench`) | 321.3k/s / 334.1k/s (4 cores) | **1.48–1.49×** (`pgbench`, half the CPU/op); **1.29×** (`sysbench`, 42% less CPU); replica lag **0.17–0.20 ms** p50 / **0.34–0.37 ms** p99 |
 | **JSONBench 1M** (5 queries over one `JSONB` column) | **0.88 s** wall, 1 core | 1.98 s (4 proc); 2.28 s (1 core) | **2.26× faster** than 4-proc PG, **2.61×** than 1-core PG; **5/5** queries ahead of both; disk-cold **7.60×** ([JSON](#json)) |
 | **JSONBench 10M** | **9.72 s** wall, 1 core | 16.36 s (4 proc); 23.37 s (1 core) | **1.68×** / **2.40×**; 4/5 ahead of 4-proc PG (Q3 1.35×); disk-cold **6.10×** |
-| **JSON output** (10 queries building JSON from TPC-H SF1) | 0.7–3.4 ms pages, 368–1,426 ms bulk | 1.3–2.8 ms, 131–713 ms (1 core) | pages of rows, objects and arrays **1.35–1.86× faster**; nested pages and bulk exports slower (1.14–2.81×) ([JSON output](#json-output-tpc-h-sf1)) |
+| **JSON output** (10 queries building JSON from TPC-H SF1) | 0.6–2.3 ms pages, 122–738 ms bulk | 1.3–2.8 ms, 134–731 ms (1 core) | **0.59×** PG's time (geomean), **9/10** level or ahead: bulk rows and objects **3.0–3.6× faster**; one 150,000-row array 1.37× slower ([JSON output](#json-output-tpc-h-sf1)) |
 | **Bulk `\copy` loads** (5 cases, 1M–10M rows) | 0.30–3.18 s | 0.71–8.01 s | **1.27–2.53× faster** (`0.40–0.79×`) on all 5 workloads (`225–2,104 MB` peak RSS) |
 | **Property graphs — LDBC LSQB SF1** (9 queries, 22.2M edges, 1 core) | **8.63 s** (`0.12 s` Q6 / `0.87 s` Q1 / `1.50 s` Q9) | 98.1 s (PG1, 8/9) / 4.56 s (DuckPGQ+FK) / 105.0 s (Kùzu) / 156.0 s (Neo4j CE) | **#2 overall behind in-memory DuckPGQ+FK; #1 disk-backed DB** — geomean **7.42×** vs PG1, **3.66×** vs Kùzu (**12.16×** total), **14.51×** vs Neo4j CE (**18.07×** total); **#1 of all 5** on `Q6` (**4.63×** DuckPGQ+FK) ([full report](property-graphs.md#benchmark-2-ldbc-lsqb-sf01-and-sf1-5-engines)) |
 | **Property graphs — social suite** (11 queries, 1.1M edges, 1 core) | **487.6 ms** (`0.44 ms` G10 / `6.00 ms` G11 / `213.1 ms` G9) | 5,661 ms (PG1) / 962 ms (DuckPGQ) / 1,367 ms (Kùzu) | **Fastest total time of all 4** (**1.97×** DuckPGQ, **2.80×** Kùzu, **11.61×** PG1); geomean **7.57×** vs PG1, **2.97×** vs DuckPGQ, **5.68×** vs Kùzu ([full report](property-graphs.md#benchmark-1-social-network-graph-suite-11-queries-11m-edges)) |
@@ -192,7 +192,7 @@ Measured on a 1,000,000-row `fact_sales` star schema (`6` selective join pattern
 
 ## JSON
 
-Measured on 1 December 2026, `b5d8bb46` (JSONBench) and `9f0f5764` (JSON output), fixed clock, both servers on CPUs
+Measured on 1 December 2026, `b5d8bb46` (JSONBench) and `66901a98` (JSON output), fixed clock, both servers on CPUs
 0–3, LexDB's queries on one core. Both suites give the two servers the same schema, the same indexes and the same SQL,
 and check every answer against PostgreSQL's.
 
@@ -319,21 +319,23 @@ GraphQL and REST layers over PostgreSQL generate (Hasura, PostGraphile, PostgRES
 
 | Query | Shape | Documents | LexDB | PG 1 core | PG 4 proc | LexDB / PG 1 core |
 |---|---|---:|---:|---:|---:|---:|
-| q1 | `to_json(o)`, page | 113 | **0.8 ms** | 1.4 ms | 1.4 ms | 0.57 |
-| q2 | `to_jsonb(c)`, bulk | 150,000 | 608.0 ms | 439.2 ms | 442.9 ms | 1.38 |
-| q3 | `json_build_object`, page | 603 | **2.0 ms** | 2.7 ms | 2.7 ms | 0.74 |
-| q4 | `jsonb_build_object`, bulk | 228,637 | 748.4 ms | 655.7 ms | 655.8 ms | 1.14 |
-| q5 | order with its lines (lateral `json_agg`), page | 113 | 3.4 ms | 2.6 ms | 2.6 ms | 1.31 |
-| q6 | order with its lines, bulk | 19,313 | 498.6 ms | 212.4 ms | 208.8 ms | 2.35 |
-| q7 | customer, orders, lines, page | 10 | 3.3 ms | 2.8 ms | 2.7 ms | 1.18 |
-| q8 | customer, orders, lines, bulk | 5,908 | 1,425.7 ms | 712.8 ms | 715.3 ms | 2.00 |
-| q9 | one `json_agg` of rows, page | 113 in one array | **0.7 ms** | 1.3 ms | 1.3 ms | 0.54 |
-| q10 | one `json_agg` of rows, bulk | 150,000 in one array | 367.7 ms | 130.7 ms | 130.2 ms | 2.81 |
+| q1 | `to_json(o)`, page | 113 | **0.6 ms** | 1.4 ms | 1.4 ms | 0.43 |
+| q2 | `to_jsonb(c)`, bulk | 150,000 | **122.0 ms** | 439.0 ms | 440.3 ms | 0.28 |
+| q3 | `json_build_object`, page | 603 | **1.3 ms** | 2.7 ms | 2.6 ms | 0.48 |
+| q4 | `jsonb_build_object`, bulk | 228,637 | **221.0 ms** | 656.9 ms | 655.8 ms | 0.34 |
+| q5 | order with its lines (lateral `json_agg`), page | 113 | **1.7 ms** | 2.7 ms | 2.6 ms | 0.63 |
+| q6 | order with its lines, bulk | 19,313 | **178.8 ms** | 220.2 ms | 216.5 ms | 0.81 |
+| q7 | customer, orders, lines, page | 10 | **2.3 ms** | 2.8 ms | 2.8 ms | 0.82 |
+| q8 | customer, orders, lines, bulk | 5,908 | 737.6 ms | **730.6 ms** | 737.7 ms | 1.01 |
+| q9 | one `json_agg` of rows, page | 113 in one array | **0.6 ms** | 1.3 ms | 1.3 ms | 0.46 |
+| q10 | one `json_agg` of rows, bulk | 150,000 in one array | 183.0 ms | **133.9 ms** | 136.5 ms | 1.37 |
 
-LexDB is ahead on API-sized pages of whole rows, flat objects and single arrays, and behind on nested pages and every
-bulk export. It builds JSON in the row engine, a row at a time, and each nested array is a lateral subquery run per
-parent row; PostgreSQL's 4 processes do not help it here (it plans none of these in parallel). Building documents in
-the batch engine is the next step.
+`9f0f5764` (the suite's first run) built JSON a row at a time and ran each nested array as a lateral subquery per parent
+row: 1.22× PostgreSQL's time. Now (`66901a98`, boost off, 2026-12-01) an object is written a batch at a time from the
+batch's typed columns (its keys' text made once), in outputs and in an aggregate's argument; a lateral aggregate
+subquery keyed on an integer runs once per batch of parent rows, its keys read together (`inner IN (keys)`) and grouped;
+and an index's list of keys is read into full batches, not a batch per key. 0.59× PostgreSQL's time, 9 of 10 level or
+ahead; q10 (one 150,000-element array over a sort) is the one behind. PostgreSQL plans none of these in parallel.
 
 ## Analytic queries (35 queries, 1M rows)
 

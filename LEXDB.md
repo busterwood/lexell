@@ -364,9 +364,11 @@ PostgreSQL 119 s).
   <img alt="JSON output over TPC-H SF1: per-query wall times of LexDB and PostgreSQL 18.6 for API pages and bulk exports" src="lexell/docs/charts/lexdb-jsonout-light.svg">
 </picture>
 
-Building JSON, LexDB is ahead on API-sized pages of whole rows, flat objects and single arrays (**1.35–1.86×**), and
-behind on nested pages (1.18–1.31×) and on every bulk export (1.14–2.81×): it builds JSON a row at a time, and each
-nested array is a lateral subquery per parent row. Building documents in the batch engine is the next step.
+Building JSON, LexDB is level with or ahead of PostgreSQL on 9 of the 10 queries (**0.59×** its time, geometric mean):
+pages of rows, objects and nested arrays **1.2–2.3×** faster, bulk exports of rows and objects **3.0–3.6×** faster, a
+month's orders with their lines **1.23×**. JSON objects are written a batch at a time from the batch's typed columns,
+and a lateral `json_agg` runs once per batch of parent rows (their keys looked up together and grouped), not once per
+parent. One array of 150,000 rows is 1.37× slower (`json_agg` over a sort).
 
 ### 4. Property graphs (SQL/PGQ)
 
