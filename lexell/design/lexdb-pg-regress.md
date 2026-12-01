@@ -118,9 +118,36 @@ Syntax errors are the largest class (190 tests touch one). The main sources:
   with `invalid reference to FROM-clause entry … HINT: Perhaps you meant to reference the table alias "dt"`.
   lexdb reports `missing FROM-clause entry`. The error is right; the message and hint differ.
 
-Not yet measured: wrong values with no error (PostgreSQL's expected output has rows, lexdb returns different
-rows). The runner counts only lexdb-only ERROR lines. Those are the subtle failures and a follow-up should add
-that count.
+- **Set-returning functions in the select list give wrong answers without an error.** `select
+  jsonb_path_query('[1,2]', '$[*]')` returns one blank (NULL) row; PostgreSQL returns 1 and 2. The same call in
+  `FROM` (`select * from jsonb_path_query(…)`) is correct. `select unnest(array[7,8,9])` is correct, but
+  `select generate_series(1,3)` errors, though `FROM generate_series(1,3)` works. The select-list path is
+  inconsistent between functions.
+
+The runner counts only lexdb-only ERROR lines, so these silent wrong results are not in the counts. Probing
+found this one by hand. A systematic count (PostgreSQL's expected rows against lexdb's rows, where no error
+is printed) is still to do.
+
+## Function coverage
+
+Measured against PostgreSQL 18.6's `doc/src/sgml/func.sgml` (1,164 documented function names) and a list of
+174 commonly used functions written for this check.
+
+- **Regression suite calls:** 560 of the 1,164 documented names appear in the suite's SQL. 168 of the 174
+  common functions appear. A name in the SQL does not mean its behaviour is checked, so this is name coverage.
+- **lexdb source mentions:** 378 of the 1,164 documented names appear as strings in `lexell/cmd/lexdb*.lxl`
+  (a heuristic: a name can appear without being dispatched). 164 of the 174 common functions do.
+- **Common functions the suite calls that lexdb does not mention:** `corr`, `regr_slope`, `sha256`,
+  `convert_from`, `convert_to`, `justify_days`, `justify_hours`, `json_populate_record`, `jsonb_to_record`,
+  `jsonb_to_recordset`.
+- **Spot checks of the common list on lexdb:** `stddev`, `percentile_cont`, `width_bucket`,
+  `regexp_split_to_array`, `to_char`, `to_number`, `date_trunc`, `make_interval`, `json_object_agg`,
+  `jsonb_set`, `overlay`, `translate`, `to_timestamp`, `md5`, `lag`, `nth_value`, `string_agg … order by`,
+  `array_position`, `unnest`, `gcd`, `ntile`, `gen_random_uuid`, `current_schema` all match PostgreSQL.
+  Failing: `mode() WITHIN GROUP` (syntax error), `sha256`, `convert_to`, `corr`, and the select-list
+  set-returning cases above.
+- Lists and per-name status: `~/Work/lexdb-bench/pgreg/doc_functions.txt`, `doc_fn_status.tsv`,
+  `common_fns.txt`, `common_status.tsv`.
 
 ## Decisions rather than bugs
 
