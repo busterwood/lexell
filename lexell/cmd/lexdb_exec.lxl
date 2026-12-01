@@ -8756,6 +8756,63 @@ fn update(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt,
     return Ok(r)
 }
 
+// Sorts UPDATE/DELETE candidate rows by s.order (from an inlined updatable CTE's ORDER BY) before TOP/READPAST.
+fn sortDmlFound(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &Query, m: &Mats, params: &[]Val,
+                ordExprs: &[]Expr, ordDesc: &[]bool, ordNf: &[]bool, found: mut &[][]Val, rs: mut &Run): Result[Unit, DbErr] {
+    let n = len(found)
+    let k = len(ordExprs)
+    if n <= 1 || k == 0 { return Ok(Unit{}) }
+    let noAggs: []Val = []
+    let noSeq: Option[SeqEnv] = None
+    var cols: [][]Val = []
+    for j in 0..k { append(mut &cols, withCapacity(n)) }
+    for i in 0..n {
+        let env = Env{cols: &q.cols, row: &found[i], aggs: &noAggs, params: params, subs: &m.subs, cur: &noAggs, seq: &noSeq}
+        for j in 0..k {
+            let v = try evalX(st, txn, q, &ordExprs[j], &env, rs)
+            append(mut &cols[j], v)
+        }
+    }
+    var keys: []lexdb_sort.SKey = []
+    var ok = true
+    for j in 0..k {
+        var key = lexdb_sort.newSKey(lexdb_sort.SK_VAL, ordDesc[j], ordNf[j])
+        if !lexdb_sort.skOfVals(collections.copyOf(&cols[j]), ordDesc[j], ordNf[j], mut &key) {
+            ok = false
+            break
+        }
+        append(mut &keys, key)
+    }
+    if ok {
+        let perm = lexdb_sort.skSort(mut &keys, n)
+        var out: [][]Val = withCapacity(n)
+        for p in perm { append(mut &out, replace(mut &found[p], [])) }
+        found = out
+        return Ok(Unit{})
+    }
+    var idx: []int = []
+    for i in 0..n { append(mut &idx, i) }
+    collections.sortBy(mut &idx, fn(a: &int, b: &int): int {
+        for j in 0..k {
+            let va = &cols[j][a]
+            let vb = &cols[j][b]
+            let an = lexdb_ops.isNull(va)
+            let bn = lexdb_ops.isNull(vb)
+            if an || bn {
+                if an && bn { continue }
+                return if an == ordNf[j] { -1 } else { 1 }
+            }
+            let c = lexdb_sort.sortCmp(va, vb)
+            if c != 0 { return if ordDesc[j] { -c } else { c } }
+        }
+        return if a < b { -1 } else if a > b { 1 } else { 0 }
+    })
+    var out: [][]Val = withCapacity(n)
+    for p in idx { append(mut &out, replace(mut &found[p], [])) }
+    found = out
+    return Ok(Unit{})
+}
+
 fn updateB(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]int, lim: Limits, win: mut &Win, wr: mut &[]WcteRun): Result[Res, DbErr] {
     let wOn = len(wr) > 0
     let baseMark = if wOn { wr[0].baseMark } else { -1 }
@@ -8792,6 +8849,14 @@ fn updateB(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt
         append(mut &sets, try lexdb_bind.resolveAssign(&set.expr, &q.levels[0].t.cols[i].typ, &q.cols, len(q.cols), mut &sc.names))
     }
     var ret = try retOf(s, &q, mut &sc)
+    var ordExprs: []Expr = []
+    var ordDesc: []bool = []
+    var ordNf: []bool = []
+    for o in s.order {
+        append(mut &ordExprs, try lexdb_bind.resolve(&o.expr, &q.cols, len(q.cols), mut &sc.names))
+        append(mut &ordDesc, o.desc)
+        append(mut &ordNf, o.nullsFirst)
+    }
     // the logical plan (read by nothing yet): the FROM and WHERE part its source
     let lp = lexdb_bind.LPlan.Update(replace(mut &q.lp, lexdb_bind.noPlan()), collections.copyOf(&targets), retBCols(&ret))
     endScope(mut &sc, mut &q)
@@ -8839,8 +8904,15 @@ fn updateB(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt
             return Ok(wn == 0 || len(found) < wn)         // a batch stops at its n rows
         }, mut &rs)
         if len(s.from) > 0 { found = onceEach(t, found, true) }
-        if s.limit.isSome() { found = firstN(found, try lexdb_plan.topOf(&s.limit, params, s.topMode, len(found))) }     // T-SQL's UPDATE TOP (n), DELETE TOP (n)
-        let waited = try lockFound(st, txn, t, &found, lmode)
+        if len(ordExprs) > 0 && len(found) > 1 { try sortDmlFound(st, txn, &q, &m, params, &ordExprs, &ordDesc, &ordNf, mut &found, mut &rs) }
+        var waited = false
+        if s.lockWait != lexdb_sql.WAIT_BLOCK {
+            let cap = if s.limit.isSome() { try lexdb_plan.topOf(&s.limit, params, s.topMode, len(found)) } else { -1 }
+            waited = try lockFoundWith(st, txn, t, mut &found, lmode, s.lockWait, cap)
+        } else {
+            if s.limit.isSome() { found = firstN(found, try lexdb_plan.topOf(&s.limit, params, s.topMode, len(found))) }     // T-SQL's UPDATE TOP (n), DELETE TOP (n)
+            waited = try lockFound(st, txn, t, &found, lmode)
+        }
         if !waited && (!txn.rc || !st.liveStale(txn)) { break }
         // a lock waited for: the rows found again, holding the locks
         if wOn { wr[0].sh.giveBack(mut &rs) }
@@ -9075,6 +9147,14 @@ fn deleteB(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt
     sc.target = try catKey(st, txn, &s.table, false)
     var q = try buildQuery(st, txn, &(try dmlFrom(s)), &s.where, params, &s.subs, &newSecureMap(), true, mut &sc, false)
     var ret = try retOf(s, &q, mut &sc)
+    var ordExprs: []Expr = []
+    var ordDesc: []bool = []
+    var ordNf: []bool = []
+    for o in s.order {
+        append(mut &ordExprs, try lexdb_bind.resolve(&o.expr, &q.cols, len(q.cols), mut &sc.names))
+        append(mut &ordDesc, o.desc)
+        append(mut &ordNf, o.nullsFirst)
+    }
     // the logical plan (read by nothing yet): the FROM and WHERE part its source
     let lp = lexdb_bind.LPlan.Delete(replace(mut &q.lp, lexdb_bind.noPlan()), retBCols(&ret))
     endScope(mut &sc, mut &q)
@@ -9117,8 +9197,15 @@ fn deleteB(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt
             return Ok(wn == 0 || len(found) < wn)         // a batch stops at its n rows
         }, mut &rs)
         if len(s.from) > 0 { found = onceEach(t, found, true) }
-        if s.limit.isSome() { found = firstN(found, try lexdb_plan.topOf(&s.limit, params, s.topMode, len(found))) }     // T-SQL's UPDATE TOP (n), DELETE TOP (n)
-        let waited = try lockFound(st, txn, t, &found, lexdb_sql.LOCK_UPDATE)
+        if len(ordExprs) > 0 && len(found) > 1 { try sortDmlFound(st, txn, &q, &m, params, &ordExprs, &ordDesc, &ordNf, mut &found, mut &rs) }
+        var waited = false
+        if s.lockWait != lexdb_sql.WAIT_BLOCK {
+            let cap = if s.limit.isSome() { try lexdb_plan.topOf(&s.limit, params, s.topMode, len(found)) } else { -1 }
+            waited = try lockFoundWith(st, txn, t, mut &found, lexdb_sql.LOCK_UPDATE, s.lockWait, cap)
+        } else {
+            if s.limit.isSome() { found = firstN(found, try lexdb_plan.topOf(&s.limit, params, s.topMode, len(found))) }     // T-SQL's UPDATE TOP (n), DELETE TOP (n)
+            waited = try lockFound(st, txn, t, &found, lexdb_sql.LOCK_UPDATE)
+        }
         if !waited && (!txn.rc || !st.liveStale(txn)) { break }
         if wOn { wr[0].sh.giveBack(mut &rs) }
         found = []
@@ -9469,7 +9556,7 @@ fn rangePlan(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.St
     // (EXPLAIN runs on a snapshot, whose reads are not noted: it shows what a DELETE would do)
     // (inside a block, or after writes, the count is corrected for the transaction's own writes and range deletes: countView)
     if !lim.rdel || txn.quiet || !(shown || txn.noting()) { return Ok(None) }
-    if len(s.items) > 0 || s.limit.isSome() || len(s.from) > 0 || len(q.levels) != 1 || len(q.top) > 0 { return Ok(None) }
+    if len(s.items) > 0 || s.limit.isSome() || len(s.from) > 0 || len(s.order) > 0 || s.lockWait != lexdb_sql.WAIT_BLOCK || len(q.levels) != 1 || len(q.top) > 0 { return Ok(None) }
     let lv = &q.levels[0]
     if lv.virt() || lv.lateral { return Ok(None) }
     let t = &lv.t
@@ -12349,7 +12436,7 @@ fn wholeRows(q: mut &Query) {
 // w's million rows decoded all nine columns of every row to delete by key
 // (design/lexdb.md 9.109).
 fn delNarrow(q: mut &Query, s: &lexdb_sql.Stmt) {
-    if len(q.levels) != 1 || len(s.from) > 0 || q.levels[0].virt() || len(q.levels[0].t.refBy) > 0 { return }
+    if len(q.levels) != 1 || len(s.from) > 0 || len(s.order) > 0 || q.levels[0].virt() || len(q.levels[0].t.refBy) > 0 { return }
     var names: SecureMap[str, int] = newSecureMap()
     var star = false
     stmtNames(s, mut &names, mut &star)
@@ -12417,6 +12504,29 @@ fn lockFound(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Table, found
         let got = try lockOf(st, txn, t, &keyOf(t, &r), mode, lexdb_sql.WAIT_BLOCK, keep)
         if got == lexdb_locks.LOCKED_AFTER_WAIT { waited = true }
     }
+    return Ok(waited)
+}
+
+// lockFound for T-SQL READPAST (WAIT_SKIP) / NOWAIT (WAIT_NOWAIT) on UPDATE and DELETE.
+// Skipped rows do not count toward cap (UPDATE/DELETE TOP (n)).
+fn lockFoundWith(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Table, found: mut &[][]Val,
+                 mode: int, wait: int, cap: int): Result[bool, DbErr] {
+    let keep = txn.inBlock()
+    if !keep && st.locks.count() == 0 {
+        if cap >= 0 && len(found) > cap { found = firstN(replace(found, []), cap) }
+        return Ok(false)
+    }
+    var kept: [][]Val = []
+    var waited = false
+    let rows = replace(found, [])
+    for i in 0..len(rows) {
+        if cap >= 0 && len(kept) >= cap { break }
+        let got = try lockOf(st, txn, t, &keyOf(t, &rows[i]), mode, wait, keep)
+        if got == lexdb_locks.LOCK_SKIPPED { continue }
+        if got == lexdb_locks.LOCKED_AFTER_WAIT { waited = true }
+        append(mut &kept, rows[i].clone())
+    }
+    found = kept
     return Ok(waited)
 }
 
@@ -23353,6 +23463,15 @@ fn sysCall(name: &str, vs: &[]Val, se: &SeqEnv): Result[Option[Val], DbErr] {
                 else { return Ok(Some(Val.Null)) }      // IsDeterministic, IsPrecise: a computed column's
             }
         }
+        "#col_name" {
+            if n < 2 || lexdb_ops.isNull(&vs[0]) || lexdb_ops.isNull(&vs[1]) { return Ok(Some(Val.Null)) }
+            let id = sysInt(&vs[0]).unwrapOr(0).toStr()
+            let cid = sysInt(&vs[1]).unwrapOr(0).toStr()
+            for l in catLines(se, &"K") {
+                if l[0] == id && l[2] == cid { return Ok(Some(Val.Text(l[1].clone()))) }
+            }
+            return Ok(Some(Val.Null))
+        }
         "#indexproperty" {
             if n < 3 || lexdb_ops.isNull(&vs[0]) || lexdb_ops.isNull(&vs[1]) || lexdb_ops.isNull(&vs[2]) { return Ok(Some(Val.Null)) }
             let id = sysInt(&vs[0]).unwrapOr(0).toStr()
@@ -27000,6 +27119,29 @@ pub fn (s: &Session) sessionId(): int { return s.id }
 
 // A table by its name along the session's path (the T-SQL door's error texts read its keys, checks and foreign keys).
 pub fn (s: mut &Session) tableInfo(name: &str): Result[Table, DbErr] { return s.tableNamed(name) }
+
+// A table whose base name is base and which carries foreign key constraint con (across all schemas; for T-SQL 547 error texts).
+pub fn (s: mut &Session) tableByFk(base: &str, con: &str): Result[Table, DbErr] {
+    var r: Result[[]Table, DbErr] = Ok([])
+    if len(s.txn) > 0 {
+        let st = &s.st
+        r = allTables(st, mut &s.txn[0])
+    } else {
+        var t = lexdb_store.begin()
+        s.setUp(mut &t)
+        r = allTables(&s.st, mut &t)
+        s.st.abort(t)
+    }
+    for t0 in try r {
+        if lexdb_sql.baseName(&t0.name) != base { continue }
+        var t = t0
+        lexdb_catalog.joinFks(mut &t)
+        var hit = false
+        for f in t.fks { if f.name == con { hit = true } }
+        if hit { return Ok(t) }
+    }
+    return Err(lexdb_base.err("42P01", &("relation \"" + base + "\" does not exist")))
+}
 
 fn netKey(sess: int): str { return "\x00tcps\x00" + sess.toStr() }
 

@@ -131,6 +131,10 @@ HAS_PERMS_BY_NAME ( securable, class, permission )
   `nvarchar(max)` -1. NULL if the table or the column does not exist, so `IF COL_LENGTH('t', 'c') IS NULL ALTER
   TABLE t ADD c ...` adds a column once.
 
+`COL_NAME(table_id, column_id)`
+: The column's name for `(object_id, column_id)` (1-based, matching `sys.columns.column_id` and
+  `sys.foreign_key_columns`), or NULL if the object or column does not exist.
+
 `TYPE_NAME(id)`, `TYPE_ID(name)`
 : The name of a system type from its id, and the other way round: `TYPE_ID('int')` is 56.
 
@@ -159,7 +163,7 @@ HAS_PERMS_BY_NAME ( securable, class, permission )
 ## Differences from SQL Server
 
 - `IDENT_CURRENT`, `NEWSEQUENTIALID`, `ROWCOUNT_BIG`, `TRIGGER_NESTLEVEL`, `SESSION_CONTEXT`, `APPLOCK_MODE`,
-  `DATABASEPROPERTY`, `COL_NAME`, `HOST_NAME`, `APP_NAME`, `SUSER_ID`, `USER_ID`, `PARSENAME`,
+  `DATABASEPROPERTY`, `HOST_NAME`, `APP_NAME`, `SUSER_ID`, `USER_ID`, `PARSENAME`,
   `@@CURSOR_ROWS`, `@@FETCH_STATUS`, `@@DBTS`, `@@TOTAL_ERRORS`, `@@OPTIONS` and `SQL_VARIANT_PROPERTY` do not
   exist (error 195). `USER_NAME` and `SUSER_SNAME` take no argument.
 - `DB_NAME(id)` and `SCHEMA_NAME(id)` give NULL for an id that does not exist; `TYPE_NAME` of an unknown id is NULL.

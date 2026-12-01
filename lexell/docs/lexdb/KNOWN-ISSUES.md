@@ -429,13 +429,11 @@ differences of its statement.
     `NOWAIT` changes nothing.
   - `THROW 49999, 'too low', 1` is accepted (SQL Server: 35100).
   - `EXECUTE AS USER = 'dbo'` is 2812 (`Could not find stored procedure 'as'`); `EXEC ('...') AT linked` is 102;
-    `GOTO` and `WAITFOR` are 102.
+    `GOTO` is 102 (`WAITFOR DELAY` and `WAITFOR TIME` are supported).
   - `GETDATE() - GETDATE()` is an interval (`00:00:00`); SQL Server gives a datetime (1900-01-01).
 - **Procedures, functions, types and schemas** (found writing those T-SQL pages):
   - Multi-statement table-valued functions are made but cannot be read: `SELECT * FROM dbo.squares(4)` is 50000
     ("not supported yet (an inline one is)").
-  - A table-valued parameter passed from a T-SQL batch fails: `DECLARE @l dbo.id_list; ... EXEC dbo.take_ids @ids =
-    @l` is 207 `Invalid column name '#tv_l'` (over RPC it works).
   - A table type a procedure uses can be dropped (SQL Server: 3732); an index in a table type is 102.
   - `CREATE PROCEDURE` takes a parameter of a type that does not exist; `WITH EXECUTE AS OWNER` is 102; `WITH
     ENCRYPTION` is accepted.
@@ -509,7 +507,7 @@ differences of its statement.
   - **Operators:** `!<` and `!>` are 102; `SELECT 1 = 1` and `SELECT NOT 1 = 2` are accepted (SQL Server: 102); `||`
     joins strings.
   - **System functions:** `IDENT_CURRENT`, `NEWSEQUENTIALID`, `ROWCOUNT_BIG`, `TRIGGER_NESTLEVEL`,
-    `SESSION_CONTEXT`, `COL_NAME`, `HOST_NAME`, `APP_NAME`, `SUSER_ID`, `USER_ID`, `PARSENAME`,
+    `SESSION_CONTEXT`, `HOST_NAME`, `APP_NAME`, `SUSER_ID`, `USER_ID`, `PARSENAME`,
     `@@FETCH_STATUS`, `@@CURSOR_ROWS`, `@@DBTS`, `@@OPTIONS` and `SQL_VARIANT_PROPERTY` are 195; `USER_NAME(id)` is
     195; `@@IDENTITY` takes the value of `NEXT VALUE FOR`; `IS_MEMBER('db_owner')` and
     `IS_SRVROLEMEMBER('sysadmin')` are 0 for `sa`; `xml` has no methods (`doc.value(...)` is 4121); `NTH_VALUE`

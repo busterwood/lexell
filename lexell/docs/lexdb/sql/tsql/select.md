@@ -98,8 +98,10 @@ select_list ::=
   keywords (`name`, `status`, `type`, `date` ...) are names.
 - Strings compare as their column's collation says. The default collation is case-insensitive, so `'ANN'` equals
   `'Ann'`. `COLLATE` changes it for one comparison or sort.
-- Table hints in `FROM` (`WITH (NOLOCK)`, `(NOLOCK)`, `WITH (UPDLOCK, ROWLOCK)`, `WITH (INDEX(...))`) are read and
-  ignored: the isolation level is the session's, [SET TRANSACTION ISOLATION LEVEL](set-transaction-isolation-level.md).
+- Table lock hints in `FROM` (`WITH (UPDLOCK, READPAST, ROWLOCK)`, `XLOCK`, `HOLDLOCK`, `NOWAIT`) take row locks
+  (`UPDLOCK`/`XLOCK`/`TABLOCKX` exclusive, `HOLDLOCK`/`REPEATABLEREAD`/`SERIALIZABLE` shared), skip locked rows under
+  `READPAST`, and fail immediately with error 1222 under `NOWAIT`. Non-locking hints (`NOLOCK`, `READUNCOMMITTED`,
+  `ROWLOCK`, `PAGLOCK`, `TABLOCK`, `INDEX(...)`, `FORCESEEK`, `FORCESCAN`) are read and ignored.
 - A syntax error anywhere in a batch stops the whole batch before it runs, as in SQL Server. An error 207 or 208
   (unknown column or table) ends the batch at that statement. Other errors end only their statement.
 - `SET ROWCOUNT n` makes a `SELECT` return at most *n* rows.

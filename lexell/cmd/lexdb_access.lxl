@@ -4007,6 +4007,16 @@ fn pkTaken(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, key: &str
     return Ok((try r).isSome())
 }
 
+// Takes an exclusive lock on a primary key or unique index key prefix so
+// concurrent INSERT/UPDATE on the same uncommitted key blocks until the first
+// transaction commits (then sees the duplicate key error) or rolls back.
+fn lockUniqueKey(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, tree: int, key: &str): Result[Unit, DbErr] {
+    let keep = txn.inBlock()
+    if !keep && st.locks.count() == 0 { return Ok(Unit{}) }
+    let _ = try st.lockRow(txn, tree, key, lexdb_sql.LOCK_UPDATE, lexdb_sql.WAIT_BLOCK, keep)
+    return Ok(Unit{})
+}
+
 // Row's entries (its key pk) added to t's indexes: a unique one's value
 // held for another row is a conflict (its index), and the entries after
 // it are not added. NO_CONFLICT: all added.
@@ -4016,7 +4026,10 @@ fn addEntries(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, row: &
         let ix = &t.indexes[i]
         if !(try ixHolds(ix, row, pred)) { continue }
         let k = try ixKey(t, ix, row, expr)
-        if ix.unique && !k.nul && (try ixClash(st, txn, ix, &k.pre, pk)) { return Ok(i) }
+        if ix.unique && !k.nul {
+            try lockUniqueKey(st, txn, ix.tree, &k.pre)
+            if try ixClash(st, txn, ix, &k.pre, pk) { return Ok(i) }
+        }
         try txn.put(ix.tree, &(k.pre + pk), pk)
     }
     return Ok(NO_CONFLICT)
@@ -4040,12 +4053,21 @@ pub fn insert(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, rows: 
 pub fn insertRow(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, row: &[]Val,
                  pred: &fn(&Index, &[]Val): Result[bool, DbErr], expr: &fn(&Index, int, &[]Val): Result[Val, DbErr],
                  wrote: &fn(&lexdb_store.Txn)): Result[int, DbErr] {
+    let lmark = txn.lockMark()
     let key = keyOf(t, row)
-    if !rowidKeyed(t) && (try pkTaken(st, txn, t, &key)) { return Ok(PK_CONFLICT) }
+    if !rowidKeyed(t) {
+        try lockUniqueKey(st, txn, t.tree, &key)
+        if try pkTaken(st, txn, t, &key) {
+            st.releaseLocksFrom(txn, lmark)
+            return Ok(PK_CONFLICT)
+        }
+    }
     let enc = encRow(t, row)
     try txn.putRow(t.tree, &key, &enc, lexdb_rows.rowHead(&enc))
     wrote(txn)
-    return addEntries(st, txn, t, row, &key, pred, expr)
+    let c = try addEntries(st, txn, t, row, &key, pred, expr)
+    if c != NO_CONFLICT { st.releaseLocksFrom(txn, lmark) }
+    return Ok(c)
 }
 
 // Rows olds[i] of t changed to news[i], their index entries with them: a
@@ -4065,10 +4087,15 @@ pub fn update(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, olds: 
 pub fn updateRow(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, old: &[]Val, row: &[]Val,
                  pred: &fn(&Index, &[]Val): Result[bool, DbErr], expr: &fn(&Index, int, &[]Val): Result[Val, DbErr],
                  wrote: &fn(&lexdb_store.Txn)): Result[int, DbErr] {
+    let lmark = txn.lockMark()
     let oldKey = keyOf(t, old)
     let key = keyOf(t, row)
     if key != oldKey {
-        if try pkTaken(st, txn, t, &key) { return Ok(PK_CONFLICT) }
+        try lockUniqueKey(st, txn, t.tree, &key)
+        if try pkTaken(st, txn, t, &key) {
+            st.releaseLocksFrom(txn, lmark)
+            return Ok(PK_CONFLICT)
+        }
         txn.del(t.tree, &oldKey)
     }
     let enc = encRow(t, row)
@@ -4091,7 +4118,14 @@ pub fn updateRow(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, old
         if a == b && was == now { continue }
         if was { txn.del(ix.tree, &a) }
         if now {
-            if ix.unique && !nul && (try ixClash(st, txn, ix, &b[0..len(b) - len(key)], &key)) { return Ok(i) }
+            if ix.unique && !nul {
+                let pre = b[0..len(b) - len(key)]
+                try lockUniqueKey(st, txn, ix.tree, &pre)
+                if try ixClash(st, txn, ix, &pre, &key) {
+                    st.releaseLocksFrom(txn, lmark)
+                    return Ok(i)
+                }
+            }
             try txn.put(ix.tree, &b, &key)
         }
     }
@@ -4113,7 +4147,13 @@ pub fn deleteRow(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, row
     let key = keyOf(t, row)
     txn.del(t.tree, &key)
     wrote(txn)
-    for ix in t.indexes { if try ixHolds(&ix, row, pred) { txn.del(ix.tree, &((try ixKey(t, &ix, row, expr)).pre + key)) } }
+    for ix in t.indexes {
+        if try ixHolds(&ix, row, pred) {
+            let k = try ixKey(t, &ix, row, expr)
+            if ix.unique && !k.nul { try lockUniqueKey(st, txn, ix.tree, &k.pre) }
+            txn.del(ix.tree, &(k.pre + key))
+        }
+    }
     return Ok(Unit{})
 }
 
@@ -4135,6 +4175,7 @@ pub fn conflictRow(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, a
         var pk = ""
         if a < 0 {
             pk = keyOf(t, row)
+            try lockUniqueKey(st, txn, t.tree, &pk)
         } else {
             let ix = &t.indexes[a]
             // (its parts first, then its predicate, as the check reads them)
@@ -4142,6 +4183,7 @@ pub fn conflictRow(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Rel, a
             for k in 0..len(ix.cols) { if isNull(&(try ixPart(t, ix, k, row, expr))) { nul = true; break } }
             if nul || !(try ixHolds(ix, row, pred)) { continue }
             let pre = (try ixKey(t, ix, row, expr)).pre
+            try lockUniqueKey(st, txn, ix.tree, &pre)
             var hit: []str = []
             try st.scan(txn, ix.tree, &pre, &(succ(&pre)), fn(en: &lexdb_store.Entry): bool {
                 append(mut &hit, en.val.clone())

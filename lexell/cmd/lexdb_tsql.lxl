@@ -25,6 +25,7 @@
 // LEXDB_DIALECT TSQL goes back.
 import "strings"
 import "task"
+import "time"
 import "./lexdb_base"
 import "./lexdb_sql"
 import "./lexdb_tsqlparse"
@@ -146,6 +147,7 @@ pub const CMD_MERGE = 0x117       // (SQL Server's MERGE; its DONE carries the r
 pub const CMD_BULK = 0xF0       // a bulk load's rows (SQL Server's BULK INSERT)
 pub const CMD_SETOPT = 0xFD     // what SQL Server's DONE gives INSERT BULK
 pub const CMD_PRINT = 0xF7      // a PRINT's DONE
+pub const CMD_WAITFOR = 0xF9    // a WAITFOR DELAY / TIME's DONE
 
 fn cmdOf(kind: int): int {
     if kind == lexdb_sql.S_SELECT { return CMD_SELECT }
@@ -212,6 +214,7 @@ pub fn sqlNumber(state: &str): int {
         "22008" { return 517 }      // Adding a value to a 'datetime' column caused an overflow
         "40001" { return 1205 }     // deadlock victim / serialization
         "40P01" { return 1205 }
+        "55P03" { return 1222 }     // Lock request time out period exceeded (NOWAIT)
         "25P02" { return 3930 }     // The current transaction cannot be committed
         "25006" { return 3906 }     // Failed to update database because the database is read-only (a replica's, 9.137)
         "28000" { return 18456 }    // Login failed
@@ -451,6 +454,7 @@ fn txStmt(kind: int): bool {
 // reads or writes a table.
 fn startsTx(s: &lexdb_sql.Stmt): bool {
     if txStmt(s.kind) || s.kind == lexdb_sql.S_SET || s.kind == lexdb_sql.S_SHOW { return false }
+    if s.kind == lexdb_sql.S_ALTER_DB || s.kind == lexdb_sql.S_CREATE_DATABASE || s.kind == lexdb_sql.S_DROP_DATABASE || s.kind == lexdb_sql.S_ALTER_DATABASE { return false }
     if s.kind == lexdb_sql.S_SELECT { return len(s.from) > 0 || len(s.wctes) > 0 }
     return true
 }
@@ -1537,6 +1541,31 @@ fn (st: mut &State) one(sess: mut &lexdb_exec.Session, t: &lexdb_tsqlparse.TStmt
             None { return st.flowAfterError() }
         }
     }
+    if k == lexdb_tsqlparse.TS_WAITFOR {
+        match st.args(sess, &t.stmt[0], f, ev) {
+            Some(vs) {
+                let raw = if len(vs) == 0 || lexdb_ops.isNull(&vs[0]) { "" } else { lexdb_sql.text(&vs[0]) }
+                match parseWaitforMs(&raw) {
+                    Ok(todMs) {
+                        var waitMs = todMs
+                        if t.value == "time" {
+                            let nowLoc = time.localOf(time.now())
+                            let nowMs = nowLoc.time.nanos / 1000000
+                            waitMs = if todMs >= nowMs { todMs - nowMs } else { 86400000 - nowMs + todMs }
+                        }
+                        if waitMs > 0 { let _ = task.sleep(waitMs) }
+                        doneEv(ev, -1, CMD_WAITFOR, false)
+                        return F_NEXT
+                    }
+                    Err(msg) {
+                        st.failErr(ev, &tsErr(148, &msg), CMD_WAITFOR)
+                        return st.flowAfterError()
+                    }
+                }
+            }
+            None { return st.flowAfterError() }
+        }
+    }
     if k == lexdb_tsqlparse.TS_RAISERROR {
         match st.args(sess, &t.stmt[0], f, ev) {
             Some(vs) {
@@ -1748,21 +1777,72 @@ fn (st: mut &State) call(sess: mut &lexdb_exec.Session, t: &lexdb_tsqlparse.TStm
         }
         var fr = newFrame()
         st.refresh(sess, mut &fr)
+        var tvNames: []str = []
+        var tvTables: []str = []
+        var tvTemps: []str = []
         for i in 0..len(decls) {
             var v = Val.Null
+            var found = false
             for j in 2..len(vals) {
                 let pn = if 1 + j < len(t.names) { t.names[1 + j].clone() } else { "" }
-                if pn == decls[i].name || (pn == "" && j - 2 == i) { v = vals[j].clone() }
+                if pn == decls[i].name || (pn == "" && j - 2 == i) {
+                    v = vals[j].clone()
+                    found = true
+                }
+            }
+            if decls[i].readonly || len(decls[i].tableType) > 0 {
+                var tmp = ""
+                if found {
+                    match tvpVal(&v) {
+                        Some(tn) { tmp = tn }
+                        None {
+                            dropTempList(sess, &tvTemps)
+                            st.fail(ev, Caught{number: 206, message: "Operand type clash: " + valueTypeName(&v) + " is incompatible with " + decls[i].typeText + ".", severity: 16, state: 2}, 0)
+                            return F_NEXT
+                        }
+                    }
+                } else {
+                    tmp = "#tvp_dyn_" + st.nest.toStr() + "_" + i.toStr()
+                    match emptyTvpTable(sess, &tmp, &decls[i].tableType, &decls[i].typeText) {
+                        Ok(_) { append(mut &tvTemps, tmp.clone()) }
+                        Err(e) {
+                            dropTempList(sess, &tvTemps)
+                            st.failErr(ev, &e, 0)
+                            return F_NEXT
+                        }
+                    }
+                }
+                append(mut &tvNames, decls[i].name.clone())
+                append(mut &tvTables, tmp)
+                continue
+            }
+            if tvpVal(&v).isSome() {
+                dropTempList(sess, &tvTemps)
+                st.fail(ev, Caught{number: 206, message: "Operand type clash: table is incompatible with " + decls[i].typeText + ".", severity: 16, state: 2}, 0)
+                return F_NEXT
             }
             match lexdb_ops.coerce(v, &decls[i].typ) {
                 Ok(cv) { let x = fr.add(&decls[i].name, decls[i].typ, cv) }
                 Err(e) {
+                    dropTempList(sess, &tvTemps)
                     st.failErr(ev, &e, 0)
                     return F_NEXT
                 }
             }
         }
-        let r = st.nested(sess, &lexdb_sql.text(&vals[0]), mut &fr, ev)
+        var dynSql = lexdb_sql.text(&vals[0])
+        if len(tvNames) > 0 { dynSql = lexdb_tsqlparse.renameVars(&dynSql, &tvNames, &tvTables) }
+        let roMark = len(st.roTables)
+        for i in 0..len(tvTables) {
+            append(mut &st.roTables, tvTables[i].clone())
+            append(mut &st.roParams, tvNames[i].clone())
+        }
+        let r = st.nested(sess, &dynSql, mut &fr, ev)
+        while len(st.roTables) > roMark {
+            let x = pop(mut &st.roTables)
+            let y = pop(mut &st.roParams)
+        }
+        dropTempList(sess, &tvTemps)
         // OUTPUT parameters back to the caller's variables
         for j in 2..len(vals) {
             if j >= len(outs) || len(outs[j]) == 0 { continue }
@@ -2071,6 +2151,41 @@ fn (st: mut &State) callScalarFn(sess: mut &lexdb_exec.Session, t: &lexdb_tsqlpa
     return F_NEXT
 }
 
+// A table-valued argument carried from execStmt (#tvp_* or #tv_*): its temporary table name.
+fn tvpVal(v: &Val): Option[str] {
+    match v {
+        Val.Text(s) { if strings.startsWith(&s, "\x00tvp:") { return Some(s[5..len(s)].toStr()) } }
+        else {}
+    }
+    return None
+}
+
+fn dropTempList(sess: mut &lexdb_exec.Session, names: &[]str) {
+    for tn in names { let d = simple(sess, &("DROP TABLE IF EXISTS " + quoteName(&tn))) }
+}
+
+// An empty temporary table for an omitted READONLY table-valued parameter.
+fn emptyTvpTable(sess: mut &lexdb_exec.Session, tmp: &str, key: &str, shown: &str): Result[Unit, DbErr] {
+    var k = key.toStr()
+    if len(k) == 0 {
+        let ds = try lexdb_tsqlparse.parseParamDecls(&("@_ " + shown + " READONLY"))
+        if len(ds) > 0 { k = ds[0].tableType.clone() }
+    }
+    match try sess.tableType(&k) {
+        Some(tt) {
+            let none: []Val = []
+            let nt: []int = []
+            let noVars: []str = []
+            let d0 = simple(sess, &("DROP TABLE IF EXISTS " + quoteName(tmp)))
+            var q = try lexdb_parse.tsqlParser(&tt.body, lexdb_parse.Dialect{tsql: true, quotedIdent: true}, &noVars)
+            let create = try q.tableDef(tmp)
+            let made = try sess.run(&create, &none, &nt)
+            return Ok(Unit{})
+        }
+        None { return Err(tsErr(2715, &("Column, parameter, or variable : Cannot find data type " + shown + "."))) }
+    }
+}
+
 // The value of a parameter's default.
 fn paramDefault(sess: mut &lexdb_exec.Session, st: &State, p: &lexdb_sql.RParam): Result[Val, DbErr] {
     let none: []str = []
@@ -2114,13 +2229,13 @@ fn (st: mut &State) callProc(sess: mut &lexdb_exec.Session, t: &lexdb_tsqlparse.
         }
         slot[k] = j
     }
-    // a parameter with no argument takes its default; else the call is refused
+    // a parameter with no argument takes its default (a READONLY table parameter defaults to empty); else the call is refused
     var given: []bool = []
     for i in 0..np {
         var dflt = slot[i] < 0
         if slot[i] >= 0 { for fl in t.flags { if fl == slot[i] { dflt = true } } }
         append(mut &given, !dflt)
-        if dflt && !rt.params[i].has {
+        if dflt && !rt.params[i].has && !rt.params[i].readonly {
             st.fail(ev, Caught{number: 201, message: "Procedure or function '" + shown + "' expects parameter '" + rt.params[i].name + "', which was not supplied.", severity: 16, state: 4}, 0)
             return F_NEXT
         }
@@ -2132,18 +2247,61 @@ fn (st: mut &State) callProc(sess: mut &lexdb_exec.Session, t: &lexdb_tsqlparse.
     var fr = newFrame()
     st.refresh(sess, mut &fr)
     let pbase = len(fr.names)
+    var tvNames: []str = []
+    var tvTables: []str = []
+    var tvTemps: []str = []
     for i in 0..np {
         let p = &rt.params[i]
         var v = Val.Null
+        if p.readonly {
+            var tmp = ""
+            if given[i] {
+                let j = slot[i]
+                if j < len(outs) && len(outs[j]) > 0 {
+                    dropTempList(sess, &tvTemps)
+                    st.fail(ev, Caught{number: 8162, message: "Formal parameter '" + p.name + "' was not declared as an OUTPUT parameter, but the actual parameter passed in requested output.", severity: 16, state: 1}, 0)
+                    return F_NEXT
+                }
+                match tvpVal(&vals[j]) {
+                    Some(tn) { tmp = tn }
+                    None {
+                        dropTempList(sess, &tvTemps)
+                        st.fail(ev, Caught{number: 206, message: "Operand type clash: " + valueTypeName(&vals[j]) + " is incompatible with " + p.spell + ".", severity: 16, state: 2}, 0)
+                        return F_NEXT
+                    }
+                }
+            } else {
+                tmp = "#tvp_def_" + st.nest.toStr() + "_" + i.toStr()
+                match emptyTvpTable(sess, &tmp, &"", &p.spell) {
+                    Ok(_) { append(mut &tvTemps, tmp.clone()) }
+                    Err(e) {
+                        dropTempList(sess, &tvTemps)
+                        st.failErr(ev, &e, 0)
+                        return F_NEXT
+                    }
+                }
+            }
+            append(mut &tvNames, p.name.clone())
+            append(mut &tvTables, tmp)
+            let x = fr.add(&p.name, p.typ, Val.Null)
+            continue
+        }
         if given[i] {
             let j = slot[i]
             if j < len(outs) && len(outs[j]) > 0 && p.mode != "out" {
+                dropTempList(sess, &tvTemps)
                 st.fail(ev, Caught{number: 8162, message: "Formal parameter '" + p.name + "' was not declared as an OUTPUT parameter, but the actual parameter passed in requested output.", severity: 16, state: 1}, 0)
+                return F_NEXT
+            }
+            if tvpVal(&vals[j]).isSome() {
+                dropTempList(sess, &tvTemps)
+                st.fail(ev, Caught{number: 206, message: "Operand type clash: table is incompatible with " + paramTypeName(p) + ".", severity: 16, state: 2}, 0)
                 return F_NEXT
             }
             match bindArg(vals[j].clone(), p) {
                 Ok(c) { v = c }
                 Err(e) {
+                    dropTempList(sess, &tvTemps)
                     st.failErr(ev, &e, 0)
                     return F_NEXT
                 }
@@ -2152,6 +2310,7 @@ fn (st: mut &State) callProc(sess: mut &lexdb_exec.Session, t: &lexdb_tsqlparse.
             match paramDefault(sess, st, p) {
                 Ok(c) { v = c }
                 Err(e) {
+                    dropTempList(sess, &tvTemps)
                     st.failErr(ev, &e, 0)
                     return F_NEXT
                 }
@@ -2159,6 +2318,7 @@ fn (st: mut &State) callProc(sess: mut &lexdb_exec.Session, t: &lexdb_tsqlparse.
             match bindArg(v.clone(), p) {
                 Ok(c) { v = c }
                 Err(e) {
+                    dropTempList(sess, &tvTemps)
                     st.failErr(ev, &e, 0)
                     return F_NEXT
                 }
@@ -2167,17 +2327,39 @@ fn (st: mut &State) callProc(sess: mut &lexdb_exec.Session, t: &lexdb_tsqlparse.
         let x = fr.add(&p.name, p.typ, v)
     }
     if st.nest >= 32 {
+        dropTempList(sess, &tvTemps)
         st.fail(ev, Caught{number: 217, message: "Maximum stored procedure, function, trigger, or view nesting level exceeded (limit 32).", severity: 16, state: 1}, 0)
         return if st.tryDepth > 0 { F_NEXT } else { F_END }
     }
-    let text = withTableTypes(sess, &rt.body)
+    var text = withTableTypes(sess, &rt.body)
+    if len(tvNames) > 0 { text = lexdb_tsqlparse.renameVars(&text, &tvNames, &tvTables) }
     let parsed = lexdb_tsqlparse.parseBatch(&text, lexdb_parse.Dialect{tsql: true, quotedIdent: st.quotedIdent}, &fr.names)
     if parsed.isErr() {
+        dropTempList(sess, &tvTemps)
         let e = parsed.unwrapErr()
         st.failErr(ev, &e, 0)
         return F_NEXT
     }
     let b = parsed.unwrap()
+    let roMark = len(st.roTables)
+    for i in 0..len(tvTables) {
+        append(mut &st.roTables, tvTables[i].clone())
+        append(mut &st.roParams, tvNames[i].clone())
+    }
+    if len(st.roTables) > 0 {
+        match st.writesReadOnly(&b.stmts) {
+            Some(c) {
+                while len(st.roTables) > roMark {
+                    let x = pop(mut &st.roTables)
+                    let y = pop(mut &st.roParams)
+                }
+                dropTempList(sess, &tvTemps)
+                st.fail(ev, c, 0)
+                return F_NEXT
+            }
+            None {}
+        }
+    }
     let given0 = len(fr.names)
     for k in given0..len(b.vars) { let x = fr.add(&b.vars[k], b.types[k - given0], Val.Null) }
     // the scope: its depth, its name, the temporary tables and table variables it makes are its own
@@ -2200,6 +2382,11 @@ fn (st: mut &State) callProc(sess: mut &lexdb_exec.Session, t: &lexdb_tsqlparse.
     st.restoreOpts(sess, &o)
     st.nest -= 1
     st.procId = savedId
+    while len(st.roTables) > roMark {
+        let x = pop(mut &st.roTables)
+        let y = pop(mut &st.roParams)
+    }
+    dropTempList(sess, &tvTemps)
     while len(st.temps) > tempMark {
         let tn = pop(mut &st.temps)
         let d = simple(sess, &("DROP TABLE IF EXISTS " + quoteName(&tn)))
@@ -2569,6 +2756,15 @@ fn (st: mut &State) nested1(sess: mut &lexdb_exec.Session, text: &str, fr: mut &
         return F_NEXT
     }
     let b = parsed.unwrap()
+    if len(st.roTables) > 0 {
+        match st.writesReadOnly(&b.stmts) {
+            Some(c) {
+                st.fail(ev, c, 0)
+                return F_NEXT
+            }
+            None {}
+        }
+    }
     let given = len(fr.names)
     for k in given..len(b.vars) { let i = fr.add(&b.vars[k], b.types[k - given], Val.Null) }
     if hasValueReturn(&b.stmts) {
@@ -2970,4 +3166,62 @@ pub fn runTrigger(sess: mut &lexdb_exec.Session, req: &lexdb_trigger.FireReq): R
         return Err(tsErr(tState.error, "Trigger execution failed."))
     }
     return Ok(Unit{})
+}
+
+// Parses a T-SQL WAITFOR DELAY / TIME string ('hh:mm[:ss[.fff]]' or
+// 'YYYY-MM-DD[T ]hh:mm:ss[.fff]') into milliseconds since 00:00:00.000.
+fn parseWaitforMs(raw: &str): Result[int, str] {
+    let bad = "Incorrect time syntax in time string '" + raw + "' used with WAITFOR."
+    var s = strings.trim(raw)
+    if len(s) == 0 { return Err(bad) }
+    // Allow a leading date part ('YYYY-MM-DD hh:mm:ss...' or 'YYYY-MM-DDThh:mm:ss...')
+    let sp = strings.indexOf(&s, " ", 0)
+    let tp = strings.indexOf(&s, "T", 0)
+    let cut = if sp > 0 && strings.indexOf(&s, ":", 0) > sp { sp }
+              else if tp > 0 && strings.indexOf(&s, ":", 0) > tp { tp }
+              else { -1 }
+    if cut >= 0 { s = strings.trim(&(s[cut + 1..len(s)].toStr())) }
+    // Strip optional trailing timezone offset or Z
+    if strings.endsWith(&s, "Z") || strings.endsWith(&s, "z") { s = s[0..len(s) - 1].toStr() }
+    let parts = strings.split(&s, ":")
+    if len(parts) < 2 || len(parts) > 3 { return Err(bad) }
+    let hh = match strings.parseIntOpt(&parts[0]) {
+        Some(v) { v }
+        None { return Err(bad) }
+    }
+    let mm = match strings.parseIntOpt(&parts[1]) {
+        Some(v) { v }
+        None { return Err(bad) }
+    }
+    var ss = 0
+    var ms = 0
+    if len(parts) == 3 {
+        let dot = strings.indexOf(&parts[2], ".", 0)
+        if dot < 0 {
+            ss = match strings.parseIntOpt(&parts[2]) {
+                Some(v) { v }
+                None { return Err(bad) }
+            }
+        } else {
+            let sp0 = parts[2][0..dot].toStr()
+            let fp0 = parts[2][dot + 1..len(parts[2])].toStr()
+            if len(fp0) == 0 { return Err(bad) }
+            ss = match strings.parseIntOpt(&sp0) {
+                Some(v) { v }
+                None { return Err(bad) }
+            }
+            // Convert fractional seconds to milliseconds (first 3 digits, right-padded with 0)
+            var scale = 100
+            for i in 0..len(fp0) {
+                let c = fp0[i]
+                if c < '0' || c > '9' { return Err(bad) }
+                if scale > 0 {
+                    ms += int(c - '0') * scale
+                    scale = scale / 10
+                }
+            }
+        }
+    }
+    if hh < 0 || hh >= 24 || mm < 0 || mm >= 60 || ss < 0 || ss >= 60 { return Err(bad) }
+    return Ok(((hh * 3600 + mm * 60 + ss) * 1000) + ms)
 }

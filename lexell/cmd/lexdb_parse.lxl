@@ -3166,24 +3166,305 @@ fn hasCallNamed(x: &Expr, f: &str): bool {
     }
 }
 
+// Rewrites an expression moved from an inlined CTE into the outer DML:
+// shifts subquery indices by subBase and renames table qualifier oldQ to newQ.
+fn cteExpr(x: &Expr, oldQ: &str, newQ: &str, subBase: int): Expr {
+    match x {
+        Expr.Col(n, slot) {
+            if len(oldQ) > 0 && oldQ != newQ {
+                let d = strings.indexOf(n, ".", 0)
+                if d > 0 && n[0..d] == oldQ { return Expr.Col(newQ + "." + n[d + 1..len(n)], slot) }
+            }
+            return Expr.Col(n.clone(), slot)
+        }
+        Expr.Unary(op, a) { return Expr.Unary(op.clone(), cteExpr(&a, oldQ, newQ, subBase)) }
+        Expr.Bin(op, a, b) { return Expr.Bin(op.clone(), cteExpr(&a, oldQ, newQ, subBase), cteExpr(&b, oldQ, newQ, subBase)) }
+        Expr.IsNull(a, notNull) { return Expr.IsNull(cteExpr(&a, oldQ, newQ, subBase), notNull) }
+        Expr.Cast(a, t) { return Expr.Cast(cteExpr(&a, oldQ, newQ, subBase), t) }
+        Expr.Call(name, args, star) {
+            var out: []Expr = []
+            let sub = lexdb_sql.isSubCall(name)
+            for i in 0..len(args) {
+                if sub && i == 0 && subBase != 0 {
+                    let k = lexdb_sql.litInt(&args[0])
+                    if k >= 0 {
+                        append(mut &out, Expr.Lit(Val.Int(k + subBase)))
+                        continue
+                    }
+                }
+                append(mut &out, cteExpr(&args[i], oldQ, newQ, subBase))
+            }
+            return Expr.Call(name.clone(), out, star)
+        }
+        else { return lexdb_sql.cloneExpr(x) }
+    }
+}
+
+// Rewrites correlated references to oldQ inside a subquery moved from an inlined CTE, unless shadowed in its FROM.
+fn rewriteStmtQual(st: mut &Stmt, oldQ: &str, newQ: &str) {
+    if len(oldQ) == 0 || oldQ == newQ { return }
+    for f in st.from { if f.alias == oldQ { return } }
+    match replace(mut &st.where, None) { Some(w) { st.where = Some(cteExpr(&w, oldQ, newQ, 0)) } None {} }
+    match replace(mut &st.having, None) { Some(h) { st.having = Some(cteExpr(&h, oldQ, newQ, 0)) } None {} }
+    match replace(mut &st.limit, None) { Some(l) { st.limit = Some(cteExpr(&l, oldQ, newQ, 0)) } None {} }
+    match replace(mut &st.offset, None) { Some(o) { st.offset = Some(cteExpr(&o, oldQ, newQ, 0)) } None {} }
+    for i in 0..len(st.items) {
+        if st.items[i].star {
+            if st.items[i].qual == oldQ { st.items[i].qual = newQ.clone() }
+            continue
+        }
+        match replace(mut &st.items[i].expr, None) { Some(x) { st.items[i].expr = Some(cteExpr(&x, oldQ, newQ, 0)) } None {} }
+    }
+    for i in 0..len(st.group) { st.group[i] = cteExpr(&st.group[i], oldQ, newQ, 0) }
+    for i in 0..len(st.order) { st.order[i].expr = cteExpr(&st.order[i].expr, oldQ, newQ, 0) }
+    for i in 0..len(st.from) {
+        match replace(mut &st.from[i].on, None) { Some(x) { st.from[i].on = Some(cteExpr(&x, oldQ, newQ, 0)) } None {} }
+    }
+    for i in 0..len(st.subs) { rewriteStmtQual(mut &st.subs[i], oldQ, newQ) }
+    for i in 0..len(st.inner) { rewriteStmtQual(mut &st.inner[i], oldQ, newQ) }
+}
+
+fn mapColName(c: &str, from: &[]str, to: &[]str): str {
+    for i in 0..len(from) { if from[i] == c { return to[i].clone() } }
+    return c.toStr()
+}
+
+fn mapCteColExpr(x: &Expr, targetQ: &str, from: &[]str, to: &[]str): Expr {
+    match x {
+        Expr.Col(n, slot) {
+            let d = strings.indexOf(n, ".", 0)
+            if d < 0 { return Expr.Col(mapColName(n, from, to), slot) }
+            let q = n[0..d].toStr()
+            if q == targetQ { return Expr.Col(q + "." + mapColName(&n[d + 1..len(n)].toStr(), from, to), slot) }
+            return Expr.Col(n.clone(), slot)
+        }
+        Expr.Unary(op, a) { return Expr.Unary(op.clone(), mapCteColExpr(&a, targetQ, from, to)) }
+        Expr.Bin(op, a, b) { return Expr.Bin(op.clone(), mapCteColExpr(&a, targetQ, from, to), mapCteColExpr(&b, targetQ, from, to)) }
+        Expr.IsNull(a, notNull) { return Expr.IsNull(mapCteColExpr(&a, targetQ, from, to), notNull) }
+        Expr.Cast(a, t) { return Expr.Cast(mapCteColExpr(&a, targetQ, from, to), t) }
+        Expr.Call(name, args, star) {
+            var out: []Expr = []
+            let sub = lexdb_sql.isSubCall(name)
+            for i in 0..len(args) {
+                if sub && i == 0 { append(mut &out, lexdb_sql.cloneExpr(&args[0])) }
+                else { append(mut &out, mapCteColExpr(&args[i], targetQ, from, to)) }
+            }
+            return Expr.Call(name.clone(), out, star)
+        }
+        else { return lexdb_sql.cloneExpr(x) }
+    }
+}
+
+fn mapCteOutExpr(x: &Expr, from: &[]str, to: &[]str): Expr {
+    match x {
+        Expr.Col(n, slot) {
+            let d = strings.indexOf(n, ".", 0)
+            if d > 0 {
+                let q = n[0..d].toStr()
+                if q == "inserted" || q == "deleted" {
+                    return Expr.Col(q + "." + mapColName(&n[d + 1..len(n)].toStr(), from, to), slot)
+                }
+            }
+            return Expr.Col(n.clone(), slot)
+        }
+        Expr.Unary(op, a) { return Expr.Unary(op.clone(), mapCteOutExpr(&a, from, to)) }
+        Expr.Bin(op, a, b) { return Expr.Bin(op.clone(), mapCteOutExpr(&a, from, to), mapCteOutExpr(&b, from, to)) }
+        Expr.IsNull(a, notNull) { return Expr.IsNull(mapCteOutExpr(&a, from, to), notNull) }
+        Expr.Cast(a, t) { return Expr.Cast(mapCteOutExpr(&a, from, to), t) }
+        Expr.Call(name, args, star) {
+            var out: []Expr = []
+            let sub = lexdb_sql.isSubCall(name)
+            for i in 0..len(args) {
+                if sub && i == 0 { append(mut &out, lexdb_sql.cloneExpr(&args[0])) }
+                else { append(mut &out, mapCteOutExpr(&args[i], from, to)) }
+            }
+            return Expr.Call(name.clone(), out, star)
+        }
+        else { return lexdb_sql.cloneExpr(x) }
+    }
+}
+
+// Inlines an updatable T-SQL CTE targeted by UPDATE or DELETE into s: base table, WHERE, ORDER BY, TOP/LIMIT,
+// table lock hints (UPDLOCK, READPAST, ROWLOCK), joins, subqueries, and any CTE column renamings.
+fn (p: mut &P) inlineCteDml(s: mut &Stmt, subIdx: int, outerRef: &str, cteCols: &[]str, out: mut &[]SelItem): Result[Unit, lexdb_base.DbErr] {
+    var curSub = subIdx
+    var curCols: []str = []
+    for c in cteCols { append(mut &curCols, c.clone()) }
+    for step in 0..8 {
+        var cte = replace(mut &p.subs[curSub], lexdb_sql.newStmt(S_SELECT))
+        if !(cte.kind == S_SELECT && !cte.rec && cte.setop == 0 && len(cte.group) == 0 && !cte.distinct && len(cte.from) >= 1 && len(cte.wins) == 0 &&
+             (cte.from[0].sub >= 0 || len(cte.from[0].table) > 0)) {
+            return Err(lexdb_base.err("TS4405", &("View or function '" + outerRef + "' is not updatable because the modification affects multiple base tables.")))
+        }
+        let baseAlias = cte.from[0].alias.clone()
+        // column renamings from SELECT col AS alias or WITH cte(alias, ...)
+        var fromNames: []str = []
+        var toNames: []str = []
+        var hasStar = false
+        for it in cte.items { if it.star { hasStar = true } }
+        if !hasStar {
+            for k in 0..len(cte.items) {
+                match &cte.items[k].expr {
+                    Some(x) {
+                        match x {
+                            Expr.Col(cn, _) {
+                                let d = strings.indexOf(cn, ".", 0)
+                                let cq = if d > 0 { cn[0..d].toStr() } else { "" }
+                                let bc = if d > 0 { cn[d + 1..len(cn)].toStr() } else { cn.clone() }
+                                if len(cq) == 0 || cq == baseAlias {
+                                    let on = if k < len(curCols) { curCols[k].clone() } else if len(cte.items[k].alias) > 0 { cte.items[k].alias.clone() } else { bc.clone() }
+                                    if len(on) > 0 && on != bc {
+                                        append(mut &fromNames, on)
+                                        append(mut &toNames, bc)
+                                    }
+                                }
+                            }
+                            else {}
+                        }
+                    }
+                    None {}
+                }
+            }
+        }
+        if len(fromNames) > 0 {
+            for i in 0..len(s.sets) {
+                s.sets[i].col = mapColName(&s.sets[i].col, &fromNames, &toNames)
+                s.sets[i].expr = mapCteColExpr(&s.sets[i].expr, outerRef, &fromNames, &toNames)
+            }
+            match replace(mut &s.where, None) { Some(w) { s.where = Some(mapCteColExpr(&w, outerRef, &fromNames, &toNames)) } None {} }
+            for i in 0..len(s.from) {
+                match replace(mut &s.from[i].on, None) { Some(onx) { s.from[i].on = Some(mapCteColExpr(&onx, outerRef, &fromNames, &toNames)) } None {} }
+            }
+            for i in 0..len(out) {
+                if out[i].star { continue }
+                match replace(mut &out[i].expr, None) {
+                    Some(ox) {
+                        if len(out[i].alias) == 0 {
+                            match &ox {
+                                Expr.Col(cn, _) {
+                                    let d = strings.indexOf(cn, ".", 0)
+                                    if d > 0 {
+                                        let q = cn[0..d].toStr()
+                                        let c = cn[d + 1..len(cn)].toStr()
+                                        if (q == "inserted" || q == "deleted") && mapColName(&c, &fromNames, &toNames) != c { out[i].alias = c }
+                                    }
+                                }
+                                else {}
+                            }
+                        }
+                        out[i].expr = Some(mapCteOutExpr(&ox, &fromNames, &toNames))
+                    }
+                    None {}
+                }
+            }
+        }
+        // move CTE's own subqueries into p.subs, rewriting correlated references from baseAlias to outerRef
+        let subBase = len(p.subs)
+        for i in 0..len(cte.subs) {
+            var sub = replace(mut &cte.subs[i], lexdb_sql.newStmt(S_SELECT))
+            rewriteStmtQual(mut &sub, &baseAlias, outerRef)
+            append(mut &p.subs, sub)
+        }
+        for sn in cte.seqNames { append(mut &s.seqNames, sn.clone()) }
+        // prepend any extra FROM items from the CTE before outer FROM items
+        if len(cte.from) > 1 {
+            var merged: []FromItem = []
+            for k in 1..len(cte.from) {
+                var fi = replace(mut &cte.from[k], FromItem{table: "", alias: "", join: 0, on: None, sub: -1, cols: [], work: -1, lateral: false, using: [], natural: false, comma: false})
+                if fi.sub >= 0 { fi.sub += subBase }
+                match replace(mut &fi.on, None) { Some(onx) { fi.on = Some(cteExpr(&onx, &baseAlias, outerRef, subBase)) } None {} }
+                append(mut &merged, fi)
+            }
+            for fi in replace(mut &s.from, []) { append(mut &merged, fi) }
+            s.from = merged
+        }
+        match replace(mut &cte.where, None) {
+            Some(cw0) {
+                let cw = cteExpr(&cw0, &baseAlias, outerRef, subBase)
+                s.where = match replace(mut &s.where, None) {
+                    Some(sw) { Some(Expr.Bin("and", cw, sw)) }
+                    None { Some(cw) }
+                }
+            }
+            None {}
+        }
+        if len(s.order) == 0 && len(cte.order) > 0 {
+            for o in cte.order {
+                var oe = lexdb_sql.cloneExpr(&o.expr)
+                let pos = lexdb_sql.litInt(&oe)
+                if pos >= 1 && pos <= len(cte.items) {
+                    match &cte.items[pos - 1].expr { Some(ix) { oe = lexdb_sql.cloneExpr(ix) } None {} }
+                } else {
+                    match &o.expr {
+                        Expr.Col(cn, _) {
+                            if strings.indexOf(cn, ".", 0) < 0 {
+                                for it in cte.items {
+                                    if it.alias == cn {
+                                        match &it.expr { Some(ix) { oe = lexdb_sql.cloneExpr(ix) } None {} }
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        else {}
+                    }
+                }
+                append(mut &s.order, OrderItem{expr: cteExpr(&oe, &baseAlias, outerRef, subBase), desc: o.desc, nullsFirst: o.nullsFirst})
+            }
+        }
+        if s.limit.isNone() {
+            match replace(mut &cte.limit, None) {
+                Some(lm) {
+                    s.limit = Some(cteExpr(&lm, &baseAlias, outerRef, subBase))
+                    s.topMode = cte.topMode
+                }
+                None {}
+            }
+        }
+        if cte.lockMode != 0 && s.lockMode == 0 { s.lockMode = cte.lockMode }
+        if cte.lockWait != WAIT_BLOCK && s.lockWait == WAIT_BLOCK { s.lockWait = cte.lockWait }
+        if cte.from[0].sub >= 0 {
+            curSub = cte.from[0].sub + subBase
+            curCols = replace(mut &cte.from[0].cols, [])
+            continue
+        }
+        s.table = cte.from[0].table.clone()
+        s.alias = outerRef.clone()
+        return Ok(Unit{})
+    }
+    return Err(lexdb_base.err("TS4405", &("View or function '" + outerRef + "' is not updatable because the modification affects multiple base tables.")))
+}
+
 // T-SQL's UPDATE and DELETE (design/lexdb-tds.md S3): a target named in
 // FROM (UPDATE p SET ... FROM Posts AS p JOIN ...; UPDATE Posts ... FROM
-// Posts JOIN ...) is that FROM item, taken out of the list, its join's
-// condition the WHERE's; OUTPUT's items are RETURNING's, INSERTED.c the
-// row's c and DELETED.c (an UPDATE's) the old row's (#old).
-fn tsqlDml(s: mut &Stmt, out: []SelItem): Result[Unit, lexdb_base.DbErr] {
+// Posts JOIN ...; UPDATE c SET ... FROM cte c) is that FROM item, taken out
+// of the list, its join's condition the WHERE's; an updatable CTE target
+// (named directly or via FROM) is inlined onto its base table; OUTPUT's
+// items are RETURNING's, INSERTED.c the row's c and DELETED.c (an UPDATE's)
+// the old row's (#old).
+fn (p: mut &P) tsqlDml(s: mut &Stmt, out0: []SelItem): Result[Unit, lexdb_base.DbErr] {
+    var out = out0
     var at = -1
     for i in 0..len(s.from) {
-        if s.from[i].sub < 0 && (s.from[i].alias == s.table || (s.from[i].table == s.table && s.from[i].alias == lexdb_sql.baseName(&s.from[i].table))) { at = i }
+        if s.from[i].alias == s.table || (s.from[i].table == s.table && s.from[i].alias == lexdb_sql.baseName(&s.from[i].table)) { at = i }
     }
     if at >= 0 {
         var all = replace(mut &s.from, [])
         var keep: []FromItem = []
+        var cteSub = -1
+        var cteAlias = ""
+        var cteCols: []str = []
         for k in 0..len(all) {
             var f = replace(mut &all[k], FromItem{table: "", alias: "", join: 0, on: None, sub: -1, cols: [], work: -1, lateral: false, using: [], natural: false, comma: false})
             if k == at {
-                s.table = f.table.clone()
-                if f.alias != lexdb_sql.baseName(&f.table) { s.alias = f.alias.clone() }
+                if f.sub >= 0 {
+                    cteSub = f.sub
+                    cteAlias = f.alias.clone()
+                    cteCols = replace(mut &f.cols, [])
+                } else {
+                    s.table = f.table.clone()
+                    if f.alias != lexdb_sql.baseName(&f.table) { s.alias = f.alias.clone() }
+                }
                 match replace(mut &f.on, None) {
                     Some(c) {
                         s.where = match replace(mut &s.where, None) {
@@ -3197,6 +3478,17 @@ fn tsqlDml(s: mut &Stmt, out: []SelItem): Result[Unit, lexdb_base.DbErr] {
         }
         if len(keep) > 0 && keep[0].join == J_FIRST { keep[0].join = J_CROSS }
         s.from = keep
+        if cteSub >= 0 { try p.inlineCteDml(s, cteSub, &cteAlias, &cteCols, mut &out) }
+    } else if len(p.ctes) > 0 && (s.kind == S_UPDATE || s.kind == S_DELETE) {
+        var ci = -1
+        for i in 0..len(p.ctes) { if p.ctes[i].name == s.table { ci = i } }
+        if ci >= 0 {
+            let outerRef = if len(s.alias) > 0 { s.alias.clone() } else { s.table.clone() }
+            var cteCols: []str = []
+            for c in p.ctes[ci].cols { append(mut &cteCols, c.clone()) }
+            let subIdx = try p.cteRef(ci)
+            try p.inlineCteDml(s, subIdx, &outerRef, &cteCols, mut &out)
+        }
     }
     if len(out) == 0 { return Ok(Unit{}) }
     let q = if len(s.alias) > 0 { s.alias.toStr() } else { lexdb_sql.baseName(&s.table) }
@@ -3667,7 +3959,7 @@ fn (p: mut &P) tsqlCatCall(name: &str, a: mut &[]Expr): Result[Option[Expr], lex
     }
     match name.toStr() {
         "schema_name", "schema_id", "object_name", "object_schema_name", "objectproperty", "objectpropertyex", "columnproperty",
-        "indexproperty", "type_name", "type_id", "suser_sid", "sid_binary", "is_srvrolemember", "is_member", "has_perms_by_name" {
+        "col_name", "indexproperty", "type_name", "type_id", "suser_sid", "sid_binary", "is_srvrolemember", "is_member", "has_perms_by_name" {
             if n == 0 && (name == "schema_name" || name == "schema_id" || name == "suser_sid" || name == "is_member" || name == "is_srvrolemember") {
                 if name == "schema_name" { return Ok(none) }
                 if name == "schema_id" { return Ok(Some(Expr.Lit(Val.Int(1)))) }
@@ -5760,7 +6052,7 @@ fn (p: mut &P) insert(): Result[Stmt, lexdb_base.DbErr] {
         // T-SQL: OUTPUT INSERTED.col, ... [INTO target [(columns)]]: RETURNING
         var out: []SelItem = []
         try p.outputList(mut &s, mut &out)
-        try tsqlDml(mut &s, out)
+        try p.tsqlDml(mut &s, out)
     }
     if p.acceptKw("overriding") {
         if p.acceptKw("system") { s.overriding = OVR_SYSTEM } else {
@@ -5951,6 +6243,42 @@ fn (p: mut &P) setList(s: mut &Stmt): Result[Unit, lexdb_base.DbErr] {
 // SELECT, after its keyword: a query, or queries joined by UNION,
 // INTERSECT (first) and EXCEPT; then ORDER BY, LIMIT and OFFSET, of the
 // whole. The queries joined each keep their subqueries.
+fn exprHasAgg(x: &Expr): bool {
+    match x {
+        Expr.Call(f, args, _) {
+            let b = lexdb_sql.aggBase(f)
+            if b == "count" || b == "count_big" || b == "sum" || b == "avg" || b == "min" || b == "max" ||
+               b == "string_agg" || b == "stdev" || b == "stdevp" || b == "var" || b == "varp" ||
+               b == "approx_count_distinct" || b == "checksum_agg" { return true }
+            for a in args { if exprHasAgg(&a) { return true } }
+            return false
+        }
+        Expr.Unary(_, a) { return exprHasAgg(a) }
+        Expr.Bin(_, a, b) { return exprHasAgg(a) || exprHasAgg(b) }
+        Expr.Cast(a, _) { return exprHasAgg(a) }
+        Expr.IsNull(a, _) { return exprHasAgg(a) }
+        else { return false }
+    }
+}
+
+fn tsqlDropUnsupportedLock(s: mut &Stmt, nWins: int) {
+    if s.lockMode == 0 { return }
+    var drop = len(s.group) > 0 || s.having.isSome() || s.distinct || len(s.distinctOn) > 0 || s.withTies || nWins > 0 || len(s.wins) > 0
+    if !drop {
+        for it in s.items {
+            match &it.expr {
+                Some(x) { if exprHasAgg(x) { drop = true; break } }
+                None {}
+            }
+        }
+    }
+    if drop {
+        s.lockMode = 0
+        s.lockWait = 0
+        s.lockOf = []
+    }
+}
+
 fn (p: mut &P) select(): Result[Stmt, lexdb_base.DbErr] {
     var first = try p.selectCore()
     let rn = replace(mut &p.rnLimit, -1)
@@ -5961,14 +6289,17 @@ fn (p: mut &P) select(): Result[Stmt, lexdb_base.DbErr] {
         if !p.isKw("union") && !p.isKw("intersect") && !p.isKw("except") {
             try p.orderLimit(mut &first)
             for i in 0..len(first.order) { first.order[i].expr = allAgg(&first.order[i].expr, &w) }
+            if p.tsql { tsqlDropUnsupportedLock(mut &first, len(p.wins)) }
             return Ok(first)
         }
     }
     if !p.isKw("union") && !p.isKw("intersect") && !p.isKw("except") {
         try p.orderLimit(mut &first)
         if rn >= 0 { first = p.oraLimit(first, rn) }
+        if p.tsql { tsqlDropUnsupportedLock(mut &first, len(p.wins)) }
         return Ok(first)
     }
+    if p.tsql { tsqlDropUnsupportedLock(mut &first, len(p.wins)) }
     if rn >= 0 { first.limit = Some(Expr.Lit(Val.Int(rn))) }
     first.subs = replace(mut &p.subs, [])
     first.wins = replace(mut &p.wins, [])
@@ -7539,26 +7870,26 @@ fn (p: mut &P) orderLimit(s: mut &Stmt): Result[Unit, lexdb_base.DbErr] {
 // first item joined as join, the rest by commas and JOINs. A JOIN binds
 // tighter than a comma: from the first comma on, fromTrees reads the list
 // (one join tree read alone, treeList's, stops at the comma: J_TREE).
-fn (p: mut &P) fromList(from: mut &[]FromItem, join: int): Result[Unit, lexdb_base.DbErr] {
-    var first = try p.fromItem(join)
+fn (p: mut &P) fromList(s: mut &Stmt, join: int): Result[Unit, lexdb_base.DbErr] {
+    var first = try p.fromItem(s, join)
     first.comma = true
-    append(from, first)
+    append(mut &s.from, first)
     while true {
         if p.isKw(",") {
             if join == J_TREE { break }
-            return p.fromTrees(from, &"")
+            return p.fromTrees(s, &"")
         } else if (p.tsql || p.ora) && (p.isKw("cross") || p.isKw("outer")) && p.peekAt(1).kind == T_IDENT && p.peekAt(1).text == "apply" {
             // T-SQL and Oracle 12c: CROSS APPLY x, OUTER APPLY x: a LATERAL join (inner, left)
             let outer = p.acceptKw("outer")
             if !outer { let c = p.acceptKw("cross") }
             p.pos += 1
-            var f = try p.fromItem(if outer { J_LEFT } else { J_CROSS })
+            var f = try p.fromItem(s, if outer { J_LEFT } else { J_CROSS })
             f.lateral = true
             if outer { f.on = Some(Expr.Lit(Val.Bool(true))) }
-            append(from, f)
+            append(mut &s.from, f)
         } else if p.acceptKw("cross") {
             try p.expectKw("join")
-            append(from, try p.fromItem(J_CROSS))
+            append(mut &s.from, try p.fromItem(s, J_CROSS))
         } else if p.isKw("join") || p.isKw("inner") || p.isKw("left") || p.isKw("right") || p.isKw("full") || p.isKw("natural") {
             let natural = p.acceptKw("natural")
             var kind = J_INNER
@@ -7575,7 +7906,7 @@ fn (p: mut &P) fromList(from: mut &[]FromItem, join: int): Result[Unit, lexdb_ba
                 let i = p.acceptKw("inner")
             }
             try p.expectKw("join")
-            var f = try p.fromItem(kind)
+            var f = try p.fromItem(s, kind)
             if natural {
                 f.natural = true
             } else if p.acceptKw("using") {
@@ -7589,7 +7920,7 @@ fn (p: mut &P) fromList(from: mut &[]FromItem, join: int): Result[Unit, lexdb_ba
                 try p.expectKw("on")
                 f.on = Some(try p.expr())
             }
-            append(from, f)
+            append(mut &s.from, f)
         } else {
             break
         }
@@ -7603,18 +7934,18 @@ fn (p: mut &P) fromList(from: mut &[]FromItem, join: int): Result[Unit, lexdb_ba
 // tree after a comma (or that first one) with a RIGHT or FULL JOIN is read
 // again as a subquery of its own (nestTree). target: a T-SQL UPDATE's or
 // DELETE's table, else "".
-fn (p: mut &P) fromTrees(from: mut &[]FromItem, target: &str): Result[Unit, lexdb_base.DbErr] {
+fn (p: mut &P) fromTrees(s: mut &Stmt, target: &str): Result[Unit, lexdb_base.DbErr] {
     var nested = false
-    var whole = len(from) == 0
+    var whole = len(s.from) == 0
     while whole || p.acceptKw(",") {
         whole = false
-        let g = len(from)
+        let g = len(s.from)
         let at = p.pos
         let atSubs = len(p.subs)
-        try p.treeList(from, J_CROSS)
-        nested = (try p.nestTree(from, g, at, atSubs, target)) || nested
+        try p.treeList(s, J_CROSS)
+        nested = (try p.nestTree(mut &s.from, g, at, atSubs, target)) || nested
     }
-    if nested { try p.treeAliases(from) }
+    if nested { try p.treeAliases(&s.from) }
     return Ok(Unit{})
 }
 
@@ -7623,16 +7954,16 @@ fn (p: mut &P) dmlFrom(s: mut &Stmt): Result[Unit, lexdb_base.DbErr] {
     let target = if p.tsql { s.table.clone() } else { "" }
     let nest = p.nest
     if p.nest != NEST_BODY { p.nest = NEST_JOIN }
-    let r = p.fromTrees(mut &s.from, &target)
+    let r = p.fromTrees(s, &target)
     p.nest = nest
     return r
 }
 
 // One join tree (fromList's, up to a comma), its first item joined as join.
-fn (p: mut &P) treeList(from: mut &[]FromItem, join: int): Result[Unit, lexdb_base.DbErr] {
-    let g = len(from)
-    try p.fromList(from, J_TREE)
-    from[g].join = join
+fn (p: mut &P) treeList(s: mut &Stmt, join: int): Result[Unit, lexdb_base.DbErr] {
+    let g = len(s.from)
+    try p.fromList(s, J_TREE)
+    s.from[g].join = join
     return Ok(Unit{})
 }
 
@@ -7682,7 +8013,7 @@ fn (p: mut &P) nestTree(from: mut &[]FromItem, g: int, at: int, atSubs: int, tar
     let saved = replace(mut &p.subs, [])
     let savedW = replace(mut &p.wins, [])
     var d = lexdb_sql.newStmt(S_SELECT)
-    try p.treeList(mut &d.from, J_FIRST)
+    try p.treeList(mut &d, J_FIRST)
     d.subs = replace(mut &p.subs, saved)
     d.wins = replace(mut &p.wins, savedW)
     d.use = SUB_FROM
@@ -7707,7 +8038,7 @@ fn (p: mut &P) parenTree(join: int): Result[FromItem, lexdb_base.DbErr] {
     let saved = replace(mut &p.subs, [])
     let savedW = replace(mut &p.wins, [])
     var d = lexdb_sql.newStmt(S_SELECT)
-    let read = p.treeList(mut &d.from, J_FIRST)
+    let read = p.treeList(mut &d, J_FIRST)
     d.subs = replace(mut &p.subs, saved)
     d.wins = replace(mut &p.wins, savedW)
     let ok = try read
@@ -7739,13 +8070,13 @@ fn isJsonFromFn(n: &str): bool {
            n == "json_object_keys" || n == "jsonb_object_keys" || n == "jsonb_path_query"
 }
 
-fn (p: mut &P) fromItem(join: int): Result[FromItem, lexdb_base.DbErr] {
-    var f = try p.fromItem0(join)
+fn (p: mut &P) fromItem(stmt: mut &Stmt, join: int): Result[FromItem, lexdb_base.DbErr] {
+    var f = try p.fromItem0(stmt, join)
     if p.isKw("match_recognize") && p.peekAt(1).kind == T_OP && p.peekAt(1).text == "(" { f = try p.matchRecognize(f) }
     return Ok(f)
 }
 
-fn (p: mut &P) fromItem0(join: int): Result[FromItem, lexdb_base.DbErr] {
+fn (p: mut &P) fromItem0(stmt: mut &Stmt, join: int): Result[FromItem, lexdb_base.DbErr] {
     let lateral = p.acceptKw("lateral")
     if p.peek().kind == T_IDENT && p.peek().text == "pg_catalog" && p.peekAt(1).kind == T_OP && p.peekAt(1).text == "." &&
        p.peekAt(3).kind == T_OP && p.peekAt(3).text == "(" {
@@ -7818,7 +8149,7 @@ fn (p: mut &P) fromItem0(join: int): Result[FromItem, lexdb_base.DbErr] {
     var alias = lexdb_sql.baseName(&table)
     var cols: []str = []
     try p.aliasOf(mut &alias, mut &cols, false)
-    try p.tableHints()
+    let hint = try p.tableHints()
     if p.ora && lexdb_sql.baseName(&table) == "dual" && !p.cteNamed(&"dual") {
         // Oracle's DUAL: one row, one column DUMMY = 'X'
         var d = lexdb_sql.newStmt(S_SELECT)
@@ -7894,6 +8225,7 @@ fn (p: mut &P) fromItem0(join: int): Result[FromItem, lexdb_base.DbErr] {
         }
         return Ok(FromItem{table: table, alias: alias, join: join, on: None, sub: i, cols: cols, work: -1, lateral: false, using: [], natural: false, comma: false})
     }
+    if hint > 0 { applyHintLock(stmt, hint, &alias) }
     return Ok(FromItem{table: table, alias: alias, join: join, on: None, sub: -1, cols: cols, work: -1, lateral: false, using: [], natural: false, comma: false})
 }
 
@@ -8049,25 +8381,53 @@ fn (p: mut &P) udfFrom(join: int): Result[FromItem, lexdb_base.DbErr] {
     return Ok(FromItem{table: key, alias: alias, join: join, on: None, sub: i, cols: cols, work: -1, lateral: true, using: [], natural: false, comma: false})
 }
 
-// T-SQL's table hints, WITH (NOLOCK, ...) or (NOLOCK): read, not used
-// (lexdb's reads are snapshots; its writes lock rows).
-fn (p: mut &P) tableHints(): Result[Unit, lexdb_base.DbErr] {
-    if !p.tsql { return Ok(Unit{}) }
+// Applies a T-SQL table lock hint ((wait << 4) | mode) to statement s.
+fn applyHintLock(s: mut &Stmt, hint: int, alias: &str) {
+    if hint == 0 { return }
+    let mode = hint & 0xf
+    let wait = hint >> 4
+    if mode > s.lockMode { s.lockMode = mode }
+    if wait > 0 { s.lockWait = wait }
+    if len(alias) > 0 && !lexdb_base.hasStr(&s.lockOf, alias) {
+        append(mut &s.lockOf, alias.clone())
+    }
+}
+
+// T-SQL's table hints, WITH (UPDLOCK, READPAST, ROWLOCK, ...) or (NOLOCK):
+// returns (wait << 4) | mode (0 when no locking hint is present).
+fn (p: mut &P) tableHints(): Result[int, lexdb_base.DbErr] {
+    if !p.tsql { return Ok(0) }
     // (not WITH (batch_rows n), lexdb's own at the end of an UPDATE or DELETE: batchOpt)
     let w = p.isKw("with") && p.peekAt(1).kind == T_OP && p.peekAt(1).text == "(" && !(p.peekAt(2).kind == T_IDENT && p.peekAt(2).text == "batch_rows")
     let bare = p.isKw("(") && p.peekAt(1).kind == T_IDENT && (p.peekAt(1).text == "nolock" || p.peekAt(1).text == "readuncommitted" ||
-               p.peekAt(1).text == "holdlock" || p.peekAt(1).text == "updlock" || p.peekAt(1).text == "rowlock" || p.peekAt(1).text == "tablock")
-    if !w && !bare { return Ok(Unit{}) }
+               p.peekAt(1).text == "holdlock" || p.peekAt(1).text == "updlock" || p.peekAt(1).text == "rowlock" || p.peekAt(1).text == "tablock" ||
+               p.peekAt(1).text == "readpast" || p.peekAt(1).text == "xlock" || p.peekAt(1).text == "nowait" || p.peekAt(1).text == "tablockx" ||
+               p.peekAt(1).text == "paglock" || p.peekAt(1).text == "serializable" || p.peekAt(1).text == "repeatableread")
+    if !w && !bare { return Ok(0) }
     if w { p.pos += 1 }
     try p.expectKw("(")
     var depth = 1
+    var mode = 0
+    var wait = 0
     while depth > 0 {
         let t = p.next()
         if t.kind == T_EOF { return Err(near(&t)) }
         if t.kind == T_OP && t.text == "(" { depth += 1 }
-        if t.kind == T_OP && t.text == ")" { depth -= 1 }
+        else if t.kind == T_OP && t.text == ")" { depth -= 1 }
+        else if depth == 1 && t.kind == T_IDENT {
+            if t.text == "updlock" || t.text == "xlock" || t.text == "tablockx" {
+                mode = LOCK_UPDATE
+            } else if t.text == "holdlock" || t.text == "serializable" || t.text == "repeatableread" {
+                if mode < LOCK_SHARE { mode = LOCK_SHARE }
+            } else if t.text == "readpast" {
+                wait = WAIT_SKIP
+            } else if t.text == "nowait" {
+                wait = WAIT_NOWAIT
+            }
+        }
     }
-    return Ok(Unit{})
+    if wait > 0 && mode == 0 { mode = LOCK_SHARE }
+    return Ok((wait << 4) | mode)
 }
 
 // spelled: after a column list, SPELL_MARK and its names' spellings (p.spelled's: the T-SQL and Oracle doors' names as
@@ -8778,7 +9138,7 @@ fn (p: mut &P) update(): Result[Stmt, lexdb_base.DbErr] {
     }
     try p.returning(mut &s)
     try p.batchOpt(mut &s)
-    if p.tsql { try tsqlDml(mut &s, out) }
+    if p.tsql { try p.tsqlDml(mut &s, out) }
     return Ok(s)
 }
 
@@ -8827,7 +9187,7 @@ fn (p: mut &P) delete(): Result[Stmt, lexdb_base.DbErr] {
     }
     try p.returning(mut &s)
     try p.batchOpt(mut &s)
-    if p.tsql { try tsqlDml(mut &s, out) }
+    if p.tsql { try p.tsqlDml(mut &s, out) }
     return Ok(s)
 }
 
@@ -8857,14 +9217,16 @@ fn (p: mut &P) merge(): Result[Stmt, lexdb_base.DbErr] {
     if p.tsql { let into = p.acceptKw("into") } else { try p.expectKw("into") }
     s.table = try p.rname()
     var cols: []str = []
-    try p.tableHints()
+    let h1 = try p.tableHints()
     try p.aliasOf(mut &s.alias, mut &cols, false)
-    try p.tableHints()
+    let h2 = try p.tableHints()
+    if h1 > 0 { applyHintLock(mut &s, h1, &"") }
+    if h2 > 0 { applyHintLock(mut &s, h2, &"") }
     if len(cols) > 0 { return Err(lexdb_base.err("42601", "syntax error at or near \"(\"")) }
     try p.expectKw("using")
     let nest = p.nest
     if p.nest != NEST_BODY { p.nest = NEST_USING }
-    let src = p.fromItem(J_CROSS)
+    let src = p.fromItem(mut &s, J_CROSS)
     p.nest = nest
     append(mut &s.from, try src)
     if p.ora && !(p.isKw("on") && p.peekAt(1).kind == T_OP && p.peekAt(1).text == "(") {
@@ -8872,11 +9234,14 @@ fn (p: mut &P) merge(): Result[Stmt, lexdb_base.DbErr] {
     }
     try p.expectKw("on")
     s.where = Some(try p.expr())
+    var out: []SelItem = []
+    // T-SQL: accept OUTPUT both between ON and WHEN (for compatibility with SQL
+    // apps placing it there) and after the WHEN clauses (SQL Server's standard position).
+    if p.tsql && p.acceptKw("output") { try p.outputList(mut &s, mut &out) }
     if !p.isKw("when") { return Err(if p.ora { oraKeyword("WHEN") } else { near(&p.peek()) }) }
     while p.isKw("when") { try p.mergeWhen(mut &s) }
     if s.mdialect == MD_ORA && len(s.merges) > 2 { return Err(near(&p.peek())) }
-    var out: []SelItem = []
-    if p.tsql && p.acceptKw("output") { try p.outputList(mut &s, mut &out) }
+    if p.tsql && len(out) == 0 && p.acceptKw("output") { try p.outputList(mut &s, mut &out) }
     if !p.tsql { try p.returning(mut &s) }
     // Oracle: no RETURNING with DELETE WHERE (ORA-03001)
     if p.ora && len(s.items) > 0 { for c in s.merges { if c.delWhere.isSome() { return Err(lexdb_base.err("ORA03001", "unimplemented feature")) } } }
@@ -9080,7 +9445,8 @@ fn (p: mut &P) dmlTarget(s: mut &Stmt): Result[Unit, lexdb_base.DbErr] {
     let star = p.acceptKw("*")
     var cols: []str = []
     try p.aliasOf(mut &s.alias, mut &cols, false)
-    try p.tableHints()
+    let h = try p.tableHints()
+    if h > 0 { applyHintLock(s, h, &"") }
     if len(cols) > 0 { return Err(lexdb_base.err("42601", "syntax error at or near \"(\"")) }
     return Ok(Unit{})
 }
@@ -11056,7 +11422,7 @@ fn (p: mut &P) tsqlType(w: &str): Result[Option[TypeName], lexdb_base.DbErr] {
             // prec: 1 (the scale given), or SQL Server's datetime or smalldatetime (tsqlCode)
             t.prec = if w == "datetime" { lexdb_dialect.TS_DATETIME } else if w == "smalldatetime" { lexdb_dialect.TS_SMALLDATETIME } else { 1 }
             t.scale = n                     // (lexdb keeps microseconds: 7 rounds as 6; TDS sends the 7)
-            if w == "datetimeoffset" { t.len = lexdb_sql.TSZ_TSQL }       // it keeps each value's offset (Val.Tsz)
+            if w == "datetimeoffset" || w == "datetime" || w == "smalldatetime" || w == "datetime2" { t.len = lexdb_sql.TSZ_TSQL }
             return Ok(Some(t))
         }
         else { return Ok(None) }
@@ -12506,7 +12872,7 @@ fn (p: mut &P) selectCore(): Result[Stmt, lexdb_base.DbErr] {
         s.spell = p.spelled.clone()
     }
     if p.acceptKw("from") {
-        try p.fromList(mut &s.from, J_FIRST)
+        try p.fromList(mut &s, J_FIRST)
         s.table = s.from[0].table.clone()
     }
     var rn = -1

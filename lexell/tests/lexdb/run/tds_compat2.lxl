@@ -1,0 +1,572 @@
+// SQL Server compatibility & concurrency tests over LexDB's TDS door:
+// 1. MERGE ... ON ... OUTPUT ... WHEN ... (both before-WHEN and after-WHEN placement)
+// 2. Table hints: WITH (UPDLOCK, READPAST, ROWLOCK), WITH (UPDLOCK, NOWAIT),
+//    WITH (HOLDLOCK) with aggregates, and UPDATE TOP (1) WITH (READPAST)
+// 3. Concurrent INSERT PK & UNIQUE constraint conflict blocking (commit -> 2627, rollback -> ok)
+// 4. COL_NAME(object_id, column_id) including sys.foreign_key_columns
+// 5. WAITFOR DELAY literal & variable + invalid time error 148
+// 6. ALTER DATABASE under SET IMPLICIT_TRANSACTIONS ON (idle succeeds, explicit BEGIN TRAN -> 226)
+// 7. Updatable CTEs as DML targets (UPDATE c ... FROM cte c with TOP + ORDER BY + UPDLOCK/READPAST + OUTPUT,
+//    DELETE FROM cte with TOP + ORDER BY + OUTPUT, aliased columns, correlated subquery)
+// 8. T-SQL date coercions (DATEDIFF/DATEADD with integer 0, CAST('00:00:00' AS DATETIME2/DATETIME/DATETIMEOFFSET))
+// 9. Stored procedure TVP parameters in non-first position (sp_executesql RPC, direct RPC, T-SQL batch, omitted, READONLY 10700)
+// 10. FK 547 error wording across non-dbo schemas (both FOREIGN KEY and REFERENCE constraints)
+// timeout: 30
+// expect: merge output ok
+// expect: readpast updlock ok
+// expect: unique block ok
+// expect: col_name ok
+// expect: waitfor delay ok
+// expect: alter db implicit ok
+// expect: cte dml ok
+// expect: date coercions ok
+// expect: tvp proc ok
+// expect: fk 547 schemas ok
+import "strings"
+import "task"
+import "time"
+import "net"
+import "sqlserver"
+import "tds"
+import "sqldialect"
+import "../../../cmd/lexdb_store"
+import "../../../cmd/lexdb_disk"
+import "../../../cmd/lexdb_exec"
+import "../../../cmd/lexdb_wire"
+import "../../../cmd/lexdb_tds"
+
+fn dsnOf(addr: &str): str {
+    return "Server=127.0.0.1," + addr[10..len(addr)] + ";UID=sa;PWD=x;Encrypt=no"
+}
+
+fn q1(c: mut &sqlserver.Conn, sql: &str): str {
+    let r = c.query(sql, &[]).unwrap()
+    var lines: []str = []
+    for row in 0..r.rowCount() {
+        var cols: []str = []
+        for col in 0..r.columnCount() {
+            if r.isNull(row, col).unwrap() {
+                append(mut &cols, "NULL")
+            } else {
+                append(mut &cols, r.text(row, col).unwrap())
+            }
+        }
+        append(mut &lines, strings.join(&cols, "|"))
+    }
+    return strings.join(&lines, "\n")
+}
+
+fn assertEq(name: &str, got: &str, want: &str) {
+    if got != want {
+        println("FAIL " + name + ": got=[" + got + "] want=[" + want + "]")
+        exit(1)
+    }
+}
+
+fn assertTrue(name: &str, cond: bool) {
+    if !cond {
+        println("FAIL " + name)
+        exit(1)
+    }
+}
+
+type ConcurrentArg = record {
+    dsn: str
+    sql: str
+}
+
+type ConcurrentRes = value record {
+    ok: bool
+    out: str
+    elapsedMs: int
+}
+
+fn runSqlTask(arg: ConcurrentArg): ConcurrentRes {
+    var c = sqlserver.connect(&arg.dsn).unwrap()
+    let t0 = time.now()
+    let r = c.query(&arg.sql, &[])
+    let ms = t0.millisUntil(time.now())
+    var res = ConcurrentRes{ok: false, out: "", elapsedMs: ms}
+    match r {
+        Ok(rows) {
+            var lines: []str = []
+            for row in 0..rows.rowCount() {
+                var cols: []str = []
+                for col in 0..rows.columnCount() {
+                    if rows.isNull(row, col).unwrap() { append(mut &cols, "NULL") }
+                    else { append(mut &cols, rows.text(row, col).unwrap()) }
+                }
+                append(mut &lines, strings.join(&cols, "|"))
+            }
+            res = ConcurrentRes{ok: true, out: strings.join(&lines, "\n"), elapsedMs: ms}
+        }
+        Err(e) {
+            res = ConcurrentRes{ok: false, out: e.toStr(), elapsedMs: ms}
+        }
+    }
+    c.close()
+    return res
+}
+
+fn testMergeOutput(dsn: &str) {
+    var c = sqlserver.connect(dsn).unwrap()
+    c.exec("CREATE TABLE dbo.m_tgt (id int PRIMARY KEY, v nvarchar(30) NOT NULL);").unwrap()
+    c.exec("CREATE TABLE dbo.m_log (act nvarchar(10), id int, v nvarchar(30));").unwrap()
+    c.exec("INSERT INTO dbo.m_tgt VALUES (1, N'old1'), (2, N'old2');").unwrap()
+
+    // 1a. OUTPUT between ON and WHEN
+    let out1 = q1(mut &c,
+        "MERGE INTO dbo.m_tgt AS t " +
+        "USING (VALUES (1, N'new1'), (3, N'ins3')) AS s(id, v) " +
+        "ON t.id = s.id " +
+        "OUTPUT $action, inserted.id, inserted.v, deleted.v " +
+        "WHEN MATCHED THEN UPDATE SET v = s.v " +
+        "WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v);")
+    assertEq("merge output before when", &out1, "UPDATE|1|new1|old1\nINSERT|3|ins3|NULL")
+
+    // 1b. OUTPUT ... INTO + second OUTPUT before WHEN
+    let out2 = q1(mut &c,
+        "MERGE INTO dbo.m_tgt AS t " +
+        "USING (VALUES (2, N'new2'), (4, N'ins4')) AS s(id, v) " +
+        "ON t.id = s.id " +
+        "OUTPUT $action, inserted.id, inserted.v INTO dbo.m_log (act, id, v) " +
+        "OUTPUT $action, inserted.id " +
+        "WHEN MATCHED THEN UPDATE SET v = s.v " +
+        "WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v);")
+    assertEq("merge output into+out before when", &out2, "UPDATE|2\nINSERT|4")
+    assertEq("merge log rows", &q1(mut &c, "SELECT act, id, v FROM dbo.m_log ORDER BY id"), "UPDATE|2|new2\nINSERT|4|ins4")
+
+    // 1c. Trailing OUTPUT after WHEN still works
+    let out3 = q1(mut &c,
+        "MERGE INTO dbo.m_tgt AS t " +
+        "USING (VALUES (4, N'upd4')) AS s(id, v) " +
+        "ON t.id = s.id " +
+        "WHEN MATCHED THEN UPDATE SET v = s.v " +
+        "OUTPUT $action, inserted.id, inserted.v;")
+    assertEq("merge output after when", &out3, "UPDATE|4|upd4")
+
+    // 1d. Composable DML with OUTPUT before WHEN
+    c.exec("CREATE TABLE dbo.m_cap (id int, v nvarchar(30));").unwrap()
+    c.exec(
+        "INSERT INTO dbo.m_cap (id, v) " +
+        "SELECT id, v FROM (" +
+        "  MERGE INTO dbo.m_tgt AS t " +
+        "  USING (VALUES (5, N'ins5')) AS s(id, v) " +
+        "  ON t.id = s.id " +
+        "  OUTPUT inserted.id, inserted.v " +
+        "  WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)" +
+        ") AS d;").unwrap()
+    assertEq("merge composable", &q1(mut &c, "SELECT id, v FROM dbo.m_cap"), "5|ins5")
+
+    c.close()
+    println("merge output ok")
+}
+
+fn testReadpastUpdlock(dsn: &str) {
+    var cA = sqlserver.connect(dsn).unwrap()
+    var cB = sqlserver.connect(dsn).unwrap()
+    var cC = sqlserver.connect(dsn).unwrap()
+
+    cA.exec("CREATE TABLE dbo.leases (id int PRIMARY KEY, owner nvarchar(20) NOT NULL);").unwrap()
+    cA.exec("INSERT INTO dbo.leases VALUES (1, N'free'), (2, N'free'), (3, N'free'), (4, N'free');").unwrap()
+
+    // Conn A holds uncommitted UPDATE on id=1
+    cA.exec("BEGIN TRAN; UPDATE dbo.leases SET owner = N'A' WHERE id = 1;").unwrap()
+
+    // Conn B claims next available lease via WITH (UPDLOCK, READPAST, ROWLOCK) -> skips id=1, locks id=2
+    cB.exec("BEGIN TRAN;").unwrap()
+    let gotB = q1(mut &cB, "SELECT TOP (1) id, owner FROM dbo.leases WITH (UPDLOCK, READPAST, ROWLOCK) WHERE owner = N'free' ORDER BY id")
+    assertEq("B skips 1 gets 2", &gotB, "2|free")
+
+    // Conn C claims next available lease -> skips id=1 (A's UPDATE) and id=2 (B's UPDLOCK), locks id=3
+    cC.exec("BEGIN TRAN;").unwrap()
+    let gotC = q1(mut &cC, "SELECT TOP (1) id, owner FROM dbo.leases WITH (UPDLOCK, READPAST, ROWLOCK) WHERE owner = N'free' ORDER BY id")
+    assertEq("C skips 1,2 gets 3", &gotC, "3|free")
+
+    // NOWAIT against Conn A's locked row fails immediately with error 1222
+    match cC.query("SELECT id FROM dbo.leases WITH (UPDLOCK, NOWAIT) WHERE id = 1", &[]) {
+        Ok(_) { println("FAIL NOWAIT should have failed"); exit(1) }
+        Err(e) { assertTrue("NOWAIT err 1222: " + e.toStr(), strings.contains(&(e.toStr()), "1222")) }
+    }
+
+    // Aggregate query with WITH (HOLDLOCK) still succeeds
+    assertEq("agg with holdlock", &q1(mut &cC, "SELECT COUNT(*) FROM dbo.leases WITH (HOLDLOCK)"), "4")
+
+    // UPDATE TOP (1) WITH (UPDLOCK, READPAST, ROWLOCK) skips 1, 2, 3 and updates 4
+    var cD = sqlserver.connect(dsn).unwrap()
+    cD.exec("UPDATE TOP (1) dbo.leases WITH (UPDLOCK, READPAST, ROWLOCK) SET owner = N'D' WHERE owner = N'free';").unwrap()
+    assertEq("D updated 4", &q1(mut &cD, "SELECT id FROM dbo.leases WHERE owner = N'D'"), "4")
+    cD.close()
+
+    // Blocking UPDLOCK (without READPAST) waits for Conn A's commit and sees new value 'A'
+    task.scope(fn(sc: mut &task.Scope) {
+        let fut = sc.start(runSqlTask, ConcurrentArg{
+            dsn: dsn.clone(),
+            sql: "SELECT id, owner FROM dbo.leases WITH (UPDLOCK, ROWLOCK) WHERE id = 1"
+        })
+        let _ = task.sleep(80)
+        cA.exec("COMMIT TRAN;").unwrap()
+        let r = fut.wait().unwrap()
+        assertTrue("blocking updlock ok: " + r.out, r.ok)
+        assertEq("blocking updlock sees A", &r.out, "1|A")
+        assertTrue("blocking updlock waited >= 50ms", r.elapsedMs >= 50)
+    })
+
+    cB.exec("ROLLBACK TRAN;").unwrap()
+    cC.exec("ROLLBACK TRAN;").unwrap()
+    cA.close()
+    cB.close()
+    cC.close()
+    println("readpast updlock ok")
+}
+
+fn testUniqueBlock(dsn: &str) {
+    var cA = sqlserver.connect(dsn).unwrap()
+    cA.exec("CREATE TABLE dbo.uniq_t (id int PRIMARY KEY, code nvarchar(20) NOT NULL UNIQUE);").unwrap()
+
+    // 3a. Concurrent INSERT of uncommitted PK -> blocks until Conn A commits -> 2627
+    cA.exec("BEGIN TRAN; INSERT INTO dbo.uniq_t VALUES (100, N'C100');").unwrap()
+    task.scope(fn(sc: mut &task.Scope) {
+        let fut = sc.start(runSqlTask, ConcurrentArg{
+            dsn: dsn.clone(),
+            sql: "INSERT INTO dbo.uniq_t VALUES (100, N'C100_b');"
+        })
+        let _ = task.sleep(80)
+        cA.exec("COMMIT TRAN;").unwrap()
+        let r = fut.wait().unwrap()
+        assertTrue("pk dup must fail", !r.ok)
+        assertTrue("pk dup err 2627: " + r.out, strings.contains(&r.out, "2627"))
+        assertTrue("pk dup blocked >= 50ms", r.elapsedMs >= 50)
+    })
+
+    // 3b. Concurrent INSERT of uncommitted PK -> blocks until Conn A rolls back -> succeeds
+    cA.exec("BEGIN TRAN; INSERT INTO dbo.uniq_t VALUES (101, N'C101');").unwrap()
+    task.scope(fn(sc: mut &task.Scope) {
+        let fut = sc.start(runSqlTask, ConcurrentArg{
+            dsn: dsn.clone(),
+            sql: "INSERT INTO dbo.uniq_t VALUES (101, N'C101_b');"
+        })
+        let _ = task.sleep(80)
+        cA.exec("ROLLBACK TRAN;").unwrap()
+        let r = fut.wait().unwrap()
+        assertTrue("pk rollback insert ok: " + r.out, r.ok)
+        assertTrue("pk rollback blocked >= 50ms", r.elapsedMs >= 50)
+    })
+    assertEq("pk rollback row", &q1(mut &cA, "SELECT id, code FROM dbo.uniq_t WHERE id = 101"), "101|C101_b")
+
+    // 3c. Concurrent INSERT of uncommitted UNIQUE index value (different PK) -> blocks -> 2627
+    cA.exec("BEGIN TRAN; INSERT INTO dbo.uniq_t VALUES (200, N'UNIQ_X');").unwrap()
+    task.scope(fn(sc: mut &task.Scope) {
+        let fut = sc.start(runSqlTask, ConcurrentArg{
+            dsn: dsn.clone(),
+            sql: "INSERT INTO dbo.uniq_t VALUES (201, N'UNIQ_X');"
+        })
+        let _ = task.sleep(80)
+        cA.exec("COMMIT TRAN;").unwrap()
+        let r = fut.wait().unwrap()
+        assertTrue("uq dup must fail", !r.ok)
+        assertTrue("uq dup err 2627/2601: " + r.out, strings.contains(&r.out, "2627") || strings.contains(&r.out, "2601"))
+        assertTrue("uq dup blocked >= 50ms", r.elapsedMs >= 50)
+    })
+
+    cA.close()
+    println("unique block ok")
+}
+
+fn testColName(dsn: &str) {
+    var c = sqlserver.connect(dsn).unwrap()
+    c.exec("CREATE TABLE dbo.cn_parent (ParentId int PRIMARY KEY, Label nvarchar(20));").unwrap()
+    c.exec("CREATE TABLE dbo.cn_child (ChildId int PRIMARY KEY, ParentRef int NOT NULL, CONSTRAINT FK_cn FOREIGN KEY (ParentRef) REFERENCES dbo.cn_parent (ParentId));").unwrap()
+    assertEq("col_name basic",
+        &q1(mut &c, "SELECT COL_NAME(OBJECT_ID('dbo.cn_parent'), 1), COL_NAME(OBJECT_ID('dbo.cn_parent'), 2), COL_NAME(OBJECT_ID('dbo.cn_parent'), 99), COL_NAME(NULL, 1)"),
+        "ParentId|Label|NULL|NULL")
+    assertEq("col_name fk",
+        &q1(mut &c, "SELECT COL_NAME(parent_object_id, parent_column_id), COL_NAME(referenced_object_id, referenced_column_id) FROM sys.foreign_key_columns WHERE parent_object_id = OBJECT_ID('dbo.cn_child')"),
+        "ParentRef|ParentId")
+    c.close()
+    println("col_name ok")
+}
+
+fn testWaitforDelay(dsn: &str) {
+    var c = sqlserver.connect(dsn).unwrap()
+    let t0 = time.now()
+    c.exec("WAITFOR DELAY '00:00:00.120';").unwrap()
+    let ms1 = t0.millisUntil(time.now())
+    assertTrue("waitfor literal >= 90ms", ms1 >= 90)
+
+    let t1 = time.now()
+    c.exec("DECLARE @d varchar(16) = '00:00:00.060'; WAITFOR DELAY @d;").unwrap()
+    let ms2 = t1.millisUntil(time.now())
+    assertTrue("waitfor var >= 40ms", ms2 >= 40)
+
+    match c.exec("WAITFOR DELAY 'invalid';") {
+        Ok(_) { println("FAIL invalid WAITFOR DELAY should fail"); exit(1) }
+        Err(e) { assertTrue("waitfor err 148: " + e.toStr(), strings.contains(&(e.toStr()), "148")) }
+    }
+    c.close()
+    println("waitfor delay ok")
+}
+
+fn testAlterDbImplicit(dsn: &str) {
+    var c = sqlserver.connect(dsn).unwrap()
+    // Under SET IMPLICIT_TRANSACTIONS ON on an idle connection, ALTER DATABASE does NOT start a txn and succeeds
+    c.exec("SET IMPLICIT_TRANSACTIONS ON;").unwrap()
+    c.exec("ALTER DATABASE CURRENT SET ALLOW_SNAPSHOT_ISOLATION ON;").unwrap()
+    assertEq("implicit trancount 0", &q1(mut &c, "SELECT @@TRANCOUNT"), "0")
+    assertEq("snapshot on", &q1(mut &c, "SELECT snapshot_isolation_state_desc FROM sys.databases WHERE name = DB_NAME()"), "ON")
+    c.exec("COMMIT TRAN;").unwrap() // closes txn started by SELECT FROM sys.databases
+    c.exec("SET IMPLICIT_TRANSACTIONS OFF;").unwrap()
+
+    // Explicit BEGIN TRAN still returns Msg 226
+    c.exec("BEGIN TRAN;").unwrap()
+    match c.exec("ALTER DATABASE CURRENT SET AUTO_SHRINK OFF;") {
+        Ok(_) { println("FAIL explicit BEGIN TRAN ALTER DB should fail 226"); exit(1) }
+        Err(e) { assertTrue("explicit alter db err 226: " + e.toStr(), strings.contains(&(e.toStr()), "226")) }
+    }
+    c.exec("ROLLBACK TRAN;").unwrap()
+    c.close()
+    println("alter db implicit ok")
+}
+
+fn testCteDml(dsn: &str) {
+    var cA = sqlserver.connect(dsn).unwrap()
+    var cB = sqlserver.connect(dsn).unwrap()
+    cA.exec("CREATE SCHEMA execution;").unwrap()
+    cA.exec("CREATE TABLE execution.work_item (id int PRIMARY KEY, prio int NOT NULL, status nvarchar(20) NOT NULL, worker nvarchar(20));").unwrap()
+    cA.exec("CREATE TABLE execution.deps (item_id int NOT NULL);").unwrap()
+    cA.exec("INSERT INTO execution.work_item VALUES " +
+            "(1, 10, N'PENDING', NULL), (2, 30, N'PENDING', NULL), (3, 20, N'PENDING', NULL), " +
+            "(4, 40, N'PENDING', NULL), (5, 50, N'PENDING', NULL), (6, 5, N'EXTRA', NULL);").unwrap()
+    cA.exec("INSERT INTO execution.deps VALUES (5);").unwrap() // item 5 blocked by dependency
+
+    // 7a. Claim SQL shape: WITH candidates AS (SELECT TOP (2) ... WITH (UPDLOCK, READPAST, ROWLOCK) ... NOT EXISTS ... ORDER BY ...)
+    //     UPDATE c SET ... OUTPUT inserted.id, deleted.status, inserted.status FROM candidates c
+    cA.exec("BEGIN TRAN;").unwrap()
+    let claimA = q1(mut &cA,
+        "WITH candidates AS (" +
+        "  SELECT TOP (2) w.id, w.status, w.prio " +
+        "  FROM execution.work_item w WITH (UPDLOCK, READPAST, ROWLOCK) " +
+        "  WHERE w.status = N'PENDING' AND NOT EXISTS (SELECT 1 FROM execution.deps d WHERE d.item_id = w.id) " +
+        "  ORDER BY w.prio DESC, w.id ASC" +
+        ") " +
+        "UPDATE c SET status = N'RUNNING', worker = N'wA' " +
+        "OUTPUT inserted.id, deleted.status, inserted.status " +
+        "FROM candidates c;")
+    assertEq("cte claim A", &claimA, "4|PENDING|RUNNING\n2|PENDING|RUNNING")
+
+    // While cA is uncommitted, cB runs the exact same claim SQL and skips locked rows 4 and 2 via READPAST -> gets 3 and 1
+    let claimB = q1(mut &cB,
+        "WITH candidates AS (" +
+        "  SELECT TOP (2) w.id, w.status, w.prio " +
+        "  FROM execution.work_item w WITH (UPDLOCK, READPAST, ROWLOCK) " +
+        "  WHERE w.status = N'PENDING' AND NOT EXISTS (SELECT 1 FROM execution.deps d WHERE d.item_id = w.id) " +
+        "  ORDER BY w.prio DESC, w.id ASC" +
+        ") " +
+        "UPDATE c SET status = N'RUNNING', worker = N'wB' " +
+        "OUTPUT inserted.id, inserted.worker " +
+        "FROM candidates c;")
+    assertEq("cte claim B readpast", &claimB, "3|wB\n1|wB")
+    cA.exec("COMMIT TRAN;").unwrap()
+
+    // 7b. Plain CTE update without TOP and with column alias
+    let plainUpd = q1(mut &cA,
+        "WITH cand AS (SELECT id, status AS st FROM execution.work_item WHERE status = N'EXTRA') " +
+        "UPDATE cand SET st = N'DONE' OUTPUT inserted.id, inserted.st;")
+    assertEq("cte plain aliased update", &plainUpd, "6|DONE")
+
+    // 7c. Resource-unit release shape: WITH ToDelete AS (SELECT TOP (n) ... ORDER BY ...) DELETE FROM ToDelete OUTPUT deleted.x
+    cA.exec("CREATE TABLE execution.resource_unit (id int PRIMARY KEY, owner_id int NOT NULL, ord int NOT NULL, tag nvarchar(20) NOT NULL);").unwrap()
+    cA.exec("INSERT INTO execution.resource_unit VALUES (10, 7, 30, N't3'), (11, 7, 10, N't1'), (12, 7, 20, N't2'), (13, 8, 5, N'other');").unwrap()
+    let delOut = q1(mut &cA,
+        "WITH ToDelete AS (" +
+        "  SELECT TOP (2) * FROM execution.resource_unit WHERE owner_id = 7 ORDER BY ord ASC" +
+        ") " +
+        "DELETE FROM ToDelete OUTPUT deleted.id, deleted.tag;")
+    assertEq("cte delete top order output", &delOut, "11|t1\n12|t2")
+    assertEq("cte delete remaining", &q1(mut &cA, "SELECT id FROM execution.resource_unit ORDER BY id"), "10\n13")
+
+    cA.close()
+    cB.close()
+    println("cte dml ok")
+}
+
+fn testDateCoercions(dsn: &str) {
+    var c = sqlserver.connect(dsn).unwrap()
+    // 8a. DATEDIFF / DATEADD with integer 0 (1900-01-01 base)
+    assertEq("datediff day 0", &q1(mut &c, "SELECT DATEDIFF(DAY, 0, CAST('1900-01-11' AS DATETIME2))"), "10")
+    assertEq("dateadd hour bucket",
+        &q1(mut &c, "SELECT CONVERT(varchar(19), DATEADD(HOUR, DATEDIFF(HOUR, 0, CAST('2026-05-01 14:35:42' AS DATETIME2)), 0), 120)"),
+        "2026-05-01 14:00:00")
+    assertEq("dateadd day 0",
+        &q1(mut &c, "SELECT CONVERT(varchar(19), DATEADD(DAY, 10, 0), 120)"),
+        "1900-01-11 00:00:00")
+
+    // 8b. Time-only string cast to DATETIME2 / DATETIME / DATETIMEOFFSET
+    assertEq("cast time to datetime2",
+        &q1(mut &c, "SELECT CONVERT(varchar(19), CAST('00:00:00' AS DATETIME2), 120)"),
+        "1900-01-01 00:00:00")
+    assertEq("cast time to datetime2(0)",
+        &q1(mut &c, "SELECT CONVERT(varchar(19), CAST('13:45:30' AS DATETIME2(0)), 120)"),
+        "1900-01-01 13:45:30")
+    assertEq("cast time to datetime",
+        &q1(mut &c, "SELECT CONVERT(varchar(19), CAST('08:15:00' AS DATETIME), 120)"),
+        "1900-01-01 08:15:00")
+    assertEq("cast int 0 to datetime",
+        &q1(mut &c, "SELECT CONVERT(varchar(19), CAST(0 AS DATETIME), 120)"),
+        "1900-01-01 00:00:00")
+    assertEq("cast time to dto",
+        &q1(mut &c, "SELECT YEAR(CAST('00:00:00' AS DATETIMEOFFSET(0))), HOUR_P = DATEPART(HOUR, CAST('07:30:00' AS DATETIMEOFFSET(0)))"),
+        "1900|7")
+
+    c.close()
+    println("date coercions ok")
+}
+
+fn replyRows(rep: &tds.Reply): str {
+    if len(rep.errors) > 0 { return "ERR:" + rep.errors[0].number.toStr() + ":" + rep.errors[0].text }
+    var lines: []str = []
+    for rs in rep.results {
+        for row in rs.rows {
+            var cols: []str = []
+            for i in 0..len(row) {
+                append(mut &cols, tds.cellText(&rs.columns[i], &row[i]).unwrapOr("NULL"))
+            }
+            append(mut &lines, strings.join(&cols, "|"))
+        }
+    }
+    return strings.join(&lines, "\n")
+}
+
+fn mkTextParam(name: &str, v: &str): tds.Param {
+    var p = tds.textParam(&(v.toStr()), &tds.noCollation()).unwrap()
+    p.name = name.toStr()
+    return p
+}
+
+fn mkIntParam(name: &str, v: int): tds.Param {
+    var p = tds.intParam(v)
+    p.name = name.toStr()
+    return p
+}
+
+fn testTvpProc(dsn: &str) {
+    let cfg = sqlserver.parseConnString(&(dsn.toStr())).unwrap()
+    var s = tds.open(&cfg.config).unwrap()
+
+    let r0a = s.batch("CREATE TYPE dbo.CapList AS TABLE (cap nvarchar(40) NOT NULL);").unwrap()
+    assertTrue("tvp setup type ok: " + replyRows(&r0a), len(r0a.errors) == 0)
+    let r0b = s.batch(
+        "CREATE PROCEDURE dbo.RegisterWorker " +
+        "  @p0 nvarchar(40), @p1 nvarchar(40), @p2 int, @p3 nvarchar(40), @p4 dbo.CapList READONLY " +
+        "AS BEGIN " +
+        "  SELECT @p0 + N':' + @p1 + N':' + CAST(@p2 AS nvarchar(10)) + N':' + @p3 + N':' + cap AS v FROM @p4 ORDER BY cap; " +
+        "END;"
+    ).unwrap()
+    assertTrue("tvp setup proc1 ok: " + replyRows(&r0b), len(r0b.errors) == 0)
+    let r0c = s.batch(
+        "CREATE PROCEDURE dbo.BadWriteTvp @p0 int, @caps dbo.CapList READONLY AS BEGIN INSERT INTO @caps VALUES (N'x'); END;"
+    ).unwrap()
+    assertTrue("tvp setup proc2 ok: " + replyRows(&r0c), len(r0c.errors) == 0)
+
+    let tvpRows: [][]sqldialect.Value = [[sqldialect.Value.Text("gpu")], [sqldialect.Value.Text("cpu")]]
+    var tvpP4 = tds.tableParam(&"dbo.CapList", &tvpRows, &[], &[], &tds.noCollation()).unwrap()
+    tvpP4.name = "@P4"
+
+    // 9a. sp_executesql RPC with TVP in 5th position (JDBC PreparedStatement shape: EXEC dbo.RegisterWorker @P0, @P1, @P2, @P3, @P4)
+    let p0 = mkTextParam(&"@P0", &"n1")
+    let p1 = mkTextParam(&"@P1", &"h1")
+    let p2 = mkIntParam(&"@P2", 4)
+    let p3 = mkTextParam(&"@P3", &"v1")
+    let r1 = s.executeSql(&"EXEC dbo.RegisterWorker @P0, @P1, @P2, @P3, @P4", &[p0, p1, p2, p3, tvpP4]).unwrap()
+    assertEq("tvp proc sp_executesql 5th", &replyRows(&r1), "n1:h1:4:v1:cpu\nn1:h1:4:v1:gpu")
+
+    // 9b. Direct RPC call to dbo.RegisterWorker with TVP in 5th position
+    let d0 = mkTextParam(&"@p0", &"n2")
+    let d1 = mkTextParam(&"@p1", &"h2")
+    let d2 = mkIntParam(&"@p2", 8)
+    let d3 = mkTextParam(&"@p3", &"v2")
+    var d4 = tds.tableParam(&"dbo.CapList", &tvpRows, &[], &[], &tds.noCollation()).unwrap()
+    d4.name = "@p4"
+    let r2 = s.callProc("dbo.RegisterWorker", &[d0, d1, d2, d3, d4]).unwrap()
+    assertEq("tvp proc direct rpc 5th", &replyRows(&r2), "n2:h2:8:v2:cpu\nn2:h2:8:v2:gpu")
+
+    // 9c. T-SQL batch declaring a table variable of table type and passing to EXEC
+    let r3 = s.batch(
+        "DECLARE @l dbo.CapList; INSERT INTO @l VALUES (N'net'), (N'disk'); " +
+        "EXEC dbo.RegisterWorker N'n3', N'h3', 2, N'v3', @l;"
+    ).unwrap()
+    assertEq("tvp proc tsql batch", &replyRows(&r3), "n3:h3:2:v3:disk\nn3:h3:2:v3:net")
+
+    // 9d. Omitted READONLY TVP defaults to empty table
+    let r4 = s.batch("EXEC dbo.RegisterWorker N'n4', N'h4', 1, N'v4';").unwrap()
+    assertEq("tvp proc omitted empty", &replyRows(&r4), "")
+
+    // 9e. Writing to READONLY TVP inside procedure fails with Msg 10700
+    let r5 = s.batch("DECLARE @l dbo.CapList; EXEC dbo.BadWriteTvp 1, @l;").unwrap()
+    assertTrue("tvp proc readonly 10700: " + replyRows(&r5), len(r5.errors) > 0 && r5.errors[0].number == 10700)
+
+    println("tvp proc ok")
+}
+
+fn testFk547Schemas(dsn: &str) {
+    var c = sqlserver.connect(dsn).unwrap()
+    c.exec("CREATE TABLE execution.fk_parent (id int PRIMARY KEY);").unwrap()
+    c.exec("CREATE TABLE execution.fk_child (id int PRIMARY KEY, pid int NOT NULL, CONSTRAINT fk_child_parent FOREIGN KEY (pid) REFERENCES execution.fk_parent (id));").unwrap()
+    c.exec("INSERT INTO execution.fk_parent VALUES (1);").unwrap()
+    c.exec("INSERT INTO execution.fk_child VALUES (10, 1);").unwrap()
+
+    // 10a. Child INSERT violating FK in non-dbo schema -> SQL Server 547 wording
+    match c.exec("INSERT INTO execution.fk_child VALUES (11, 999);") {
+        Ok(_) { println("FAIL fk insert should fail"); exit(1) }
+        Err(e) {
+            let msg = e.toStr()
+            assertTrue("fk insert 547: " + msg,
+                strings.contains(&msg, "The INSERT statement conflicted with the FOREIGN KEY constraint \"fk_child_parent\"") &&
+                strings.contains(&msg, "table \"execution.fk_parent\", column 'id'"))
+        }
+    }
+
+    // 10b. Parent DELETE violating FK in non-dbo schema -> SQL Server 547 REFERENCE wording
+    match c.exec("DELETE FROM execution.fk_parent WHERE id = 1;") {
+        Ok(_) { println("FAIL fk delete should fail"); exit(1) }
+        Err(e) {
+            let msg = e.toStr()
+            assertTrue("fk delete 547: " + msg,
+                strings.contains(&msg, "The DELETE statement conflicted with the REFERENCE constraint \"fk_child_parent\"") &&
+                strings.contains(&msg, "table \"execution.fk_child\", column 'pid'"))
+        }
+    }
+
+    c.close()
+    println("fk 547 schemas ok")
+}
+
+fn body(st: lexdb_store.Store): int {
+    lexdb_exec.bootstrap(&st).unwrap()
+    task.scope(fn(sc: mut &task.Scope) {
+        let ln = net.listen("127.0.0.1:0").unwrap()
+        let addr = ln.localAddr()
+        lexdb_wire.configure(&st, &lexdb_wire.noAuth()).unwrap()
+        let f = sc.start(lexdb_tds.acceptLoop, lexdb_tds.AcceptArg{ln: ln, st: st.share()})
+        let dsn = dsnOf(&addr)
+
+        testMergeOutput(&dsn)
+        testReadpastUpdlock(&dsn)
+        testUniqueBlock(&dsn)
+        testColName(&dsn)
+        testWaitforDelay(&dsn)
+        testAlterDbImplicit(&dsn)
+        testCteDml(&dsn)
+        testDateCoercions(&dsn)
+        testTvpProc(&dsn)
+        testFk547Schemas(&dsn)
+
+        { let stop = f }
+    })
+    return 0
+}
+
+fn main() {
+    lexdb_store.run(lexdb_disk.sim(60), lexdb_store.Options{cacheBytes: 32 * 1024 * 1024, segBytes: 256 * 1024, ckptBytes: 128 * 1024,
+                                                             snapNodes: 50000}, body).unwrap()
+}
