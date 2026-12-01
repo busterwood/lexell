@@ -6,6 +6,11 @@ are built (2026-11-09, branch `lexdb`); section 9 records how, with what differs
 the measurements. Section 3's measurements were taken on the development
 machine, through WSL2's virtual disk.
 
+Testing and hardening: [lexdb-testing.md](lexdb-testing.md) gives how lexdb is
+tested at each layer (storage, engine, the three doors, real clients, fuzzing,
+PostgreSQL's own regression suite), what a client cannot do to the server, and
+what the PostgreSQL door supports and does not.
+
 ## 0. Decisions
 
 2026-11-09:

@@ -77,6 +77,7 @@ cd lexell && python3 tests/lexdb.py --compiler compiler/out/lxlc exec_compat
 
 ## See also
 
+- [Testing and hardening](../../design/lexdb-testing.md): how lexdb is tested at each layer, and what the PostgreSQL door supports and does not.
 - [Connecting through the PostgreSQL door](connect/postgresql.md)
 - [Connecting through the SQL Server door](connect/sqlserver.md)
 - [Connecting through the Oracle door](connect/oracle.md)
