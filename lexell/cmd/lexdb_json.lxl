@@ -41,6 +41,67 @@ pub type PassVar = record {
 }
 
 fn e(state: &str, msg: &str): DbErr { return lexdb_base.err(state, msg) }
+
+// Arrays and objects nested deeper than this are PostgreSQL's "stack depth limit exceeded" (54001). A session runs on a
+// task's 256 KiB stack, and parsing, writing and comparing a document recurse once a level: 10,000 levels of '[' stopped
+// the server (the json library's own limit, 512, is past what that stack holds).
+pub const MAX_JSON_DEPTH = 256
+
+// A JSON text parsed with lexdb's depth limit: every parse of a document goes through here.
+pub fn jparse(s: &str): Result[J, json.Error] {
+    var o = json.parseOptions()
+    o.maxDepth = MAX_JSON_DEPTH
+    return json.parseWith(s, o)
+}
+
+fn tooDeep(er: &json.Error): bool { return er.kind == json.ErrorKind.Depth }
+
+fn depthErr(): DbErr { return e("54001", "stack depth limit exceeded") }
+
+// .bigint() / .integer(): a number rounded (a half away from zero) to the type, a string read as one; past the type's
+// range an error, as PostgreSQL's (a huge number's float has no int: converting it stopped the server).
+fn jpIntOf(x: &J, big: bool): Result[J, DbErr] {
+    let tname = if big { "bigint" } else { "integer" }
+    let lo = if big { -9223372036854775807 - 1 } else { -2147483648 }
+    let hi = if big { 9223372036854775807 } else { 2147483647 }
+    match x.asNumber() {
+        Some(n) {
+            match n.toDecimal() {
+                Some(d) {
+                    match d.toInt(Rounding.HALF_AWAY) {
+                        Ok(v) { if v >= lo && v <= hi { return Ok(json.integer(v)) } }
+                        Err(_) {}
+                    }
+                }
+                None {}
+            }
+            return Err(jpBadArg(&json.formatNumber(&n, false), tname))
+        }
+        None {}
+    }
+    match x.asStr() {
+        Some(s) {
+            match strings.parseIntOpt(&strings.trim(&s)) {
+                Some(v) { if v >= lo && v <= hi { return Ok(json.integer(v)) } }
+                None { return Err(e("2203B", "jsonpath .integer() invalid integer string")) }
+            }
+            return Err(jpBadArg(&s, tname))
+        }
+        None { return Err(e("2203B", "jsonpath .integer() requires number or string")) }
+    }
+}
+
+fn jpBadArg(arg: &str, tname: &str): DbErr {
+    return e("22036", &("argument \"" + arg + "\" of jsonpath item method ." + tname + "() is invalid for type " + tname))
+}
+
+// .ceiling() / .floor()'s whole number f of the number x: an integer, or x itself past 10^18 (a float that large is
+// whole already, and has no int when it is past 2^63).
+fn jpWhole(f: float, x: &J): J {
+    if f > -1000000000000000000.0f && f < 1000000000000000000.0f { return json.integer(int(f)) }
+    return x.clone()
+}
+
 fn badJson(s: &str, jsonb: bool): DbErr {
     return e("22P02", &("invalid input syntax for type " + (if jsonb { "jsonb" } else { "json" }) + ": \"" + s[0..min(len(s), 80)] + "\""))
 }
@@ -88,22 +149,28 @@ pub fn validate(s: &str, jsonb: bool): Result[str, DbErr] {
             Err(_) { return Err(badJson(s, false)) }
         }
     }
-    match json.parse(s) {
+    match jparse(s) {
         Ok(j) {
             if hasNul(&j) { return Err(e("22P05", "unsupported Unicode escape sequence: \\u0000 cannot be converted to text")) }
             return Ok(json.writeJsonb(&j))
         }
-        Err(_) { return Err(badJson(s, true)) }
+        Err(er) {
+            if tooDeep(&er) { return Err(depthErr()) }
+            return Err(badJson(s, true))
+        }
     }
 }
 
 pub fn parse(s: &str, jsonb: bool): Result[J, DbErr] {
-    match json.parse(s) {
+    match jparse(s) {
         Ok(j) {
             if jsonb && hasNul(&j) { return Err(e("22P05", "unsupported Unicode escape sequence: \\u0000 cannot be converted to text")) }
             return Ok(j)
         }
-        Err(_) { return Err(badJson(s, jsonb)) }
+        Err(er) {
+            if tooDeep(&er) { return Err(depthErr()) }
+            return Err(badJson(s, jsonb))
+        }
     }
 }
 
@@ -184,8 +251,8 @@ pub fn cmpJsonVal(a: &J, b: &J): int {
 }
 
 pub fn jsonbCmp(a: &str, b: &str): int {
-    let ja = json.parse(a)
-    let jb = json.parse(b)
+    let ja = jparse(a)
+    let jb = jparse(b)
     if ja.isOk() && jb.isOk() {
         let xa = ja.unwrap()
         let xb = jb.unwrap()
@@ -310,7 +377,7 @@ pub fn valToJson(v: &Val, oid: int, z: &lexdb_time.Zone): J {
         Val.Tsz(u, _) { return json.string(&isoStamp(&lexdb_time.fmtTstz(u, z), true)) }
         Val.Text(t) {
             if oid == lexdb_sql.OID_JSON || oid == lexdb_sql.OID_JSONB {
-                match json.parse(&t) {
+                match jparse(&t) {
                     Ok(jv) { return jv }
                     Err(_) { return json.string(&t) }
                 }
@@ -367,7 +434,7 @@ fn pgArrayToJson(t: &str, elemOid: int): J {
 
 fn scalarStrToJson(s: &str, oid: int): J {
     if oid == lexdb_sql.OID_JSON || oid == lexdb_sql.OID_JSONB {
-        match json.parse(s) {
+        match jparse(s) {
             Ok(j) { return j }
             Err(_) { return json.string(s) }
         }
@@ -1004,13 +1071,13 @@ fn applyMethod(meth: &str, seq: &[]J, args: &[]J, strict: bool): Result[[]J, DbE
             }
             "ceiling" {
                 match x.asFloat() {
-                    Some(f) { append(mut &out, json.integer(int(f.ceil()))) }
+                    Some(f) { append(mut &out, jpWhole(f.ceil(), &x)) }
                     None { return Err(e("2203B", "jsonpath .ceiling() requires a number")) }
                 }
             }
             "floor" {
                 match x.asFloat() {
-                    Some(f) { append(mut &out, json.integer(int(f.floor()))) }
+                    Some(f) { append(mut &out, jpWhole(f.floor(), &x)) }
                     None { return Err(e("2203B", "jsonpath .floor() requires a number")) }
                 }
             }
@@ -1049,27 +1116,7 @@ fn applyMethod(meth: &str, seq: &[]J, args: &[]J, strict: bool): Result[[]J, DbE
                     }
                 }
             }
-            "bigint", "integer" {
-                match x.asInt() {
-                    Some(n) { append(mut &out, json.integer(n)) }
-                    None {
-                        match x.asFloat() {
-                            Some(f) { append(mut &out, json.integer(int(f))) }
-                            None {
-                                match x.asStr() {
-                                    Some(s) {
-                                        match strings.parseIntOpt(&strings.trim(&s)) {
-                                            Some(n) { append(mut &out, json.integer(n)) }
-                                            None { return Err(e("2203B", "jsonpath .integer() invalid integer string")) }
-                                        }
-                                    }
-                                    None { return Err(e("2203B", "jsonpath .integer() requires number or string")) }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            "bigint", "integer" { append(mut &out, try jpIntOf(&x, meth == "bigint")) }
             "boolean" {
                 match x {
                     J.Bool(b) { append(mut &out, json.boolean(b)) }
@@ -1398,7 +1445,7 @@ pub fn jsonValue(doc: &Val, path: &Val, passing: &[]PassVar, onEmpty: int, empty
     if isNullVal(doc) || isNullVal(path) { return Ok(Val.Null) }
     let docStr = lexdb_sql.text(doc)
     let pathStr = lexdb_sql.text(path)
-    let root = match json.parse(&docStr) {
+    let root = match jparse(&docStr) {
         Ok(j) { j }
         Err(_) { return applyOnErr(onErr, errDef, badJson(&docStr, false)) }
     }
@@ -1427,7 +1474,7 @@ pub fn jsonQuery(doc: &Val, path: &Val, passing: &[]PassVar, wrapper: int, quote
     if isNullVal(doc) || isNullVal(path) { return Ok(Val.Null) }
     let docStr = lexdb_sql.text(doc)
     let pathStr = lexdb_sql.text(path)
-    let root = match json.parse(&docStr) {
+    let root = match jparse(&docStr) {
         Ok(j) { j }
         Err(_) { return applyOnErr(onErr, errDef, badJson(&docStr, jsonb)) }
     }
@@ -1468,7 +1515,7 @@ pub fn tsqlJsonQuery(doc: &Val, path: &Val, z: &lexdb_time.Zone): Result[Val, Db
     if isNullVal(doc) || isNullVal(path) { return Ok(Val.Null) }
     let docStr = lexdb_sql.text(doc)
     let pathStr = lexdb_sql.text(path)
-    let root = match json.parse(&docStr) {
+    let root = match jparse(&docStr) {
         Ok(j) { j }
         Err(_) { return Err(lexdb_base.err("TS13609", "JSON text is not properly formatted. Unexpected character.")) }
     }
@@ -1494,7 +1541,7 @@ pub fn tsqlJsonValue(doc: &Val, path: &Val, z: &lexdb_time.Zone): Result[Val, Db
     if isNullVal(doc) || isNullVal(path) { return Ok(Val.Null) }
     let docStr = lexdb_sql.text(doc)
     let pathStr = lexdb_sql.text(path)
-    let root = match json.parse(&docStr) {
+    let root = match jparse(&docStr) {
         Ok(j) { j }
         Err(_) { return Err(lexdb_base.err("TS13609", "JSON text is not properly formatted. Unexpected character.")) }
     }
@@ -1520,7 +1567,7 @@ pub fn jsonExists(doc: &Val, path: &Val, passing: &[]PassVar, onErr: int, z: &le
     if isNullVal(doc) || isNullVal(path) { return Ok(Val.Null) }
     let docStr = lexdb_sql.text(doc)
     let pathStr = lexdb_sql.text(path)
-    let root = match json.parse(&docStr) {
+    let root = match jparse(&docStr) {
         Ok(j) { j }
         Err(_) { return applyOnErr(onErr, &Val.Null, badJson(&docStr, false)) }
     }
@@ -1535,7 +1582,7 @@ pub fn tsqlJsonPathExists(doc: &Val, path: &Val, z: &lexdb_time.Zone): Result[Va
     if isNullVal(doc) || isNullVal(path) { return Ok(Val.Null) }
     let docStr = lexdb_sql.text(doc)
     let pathStr = lexdb_sql.text(path)
-    let root = match json.parse(&docStr) {
+    let root = match jparse(&docStr) {
         Ok(j) { j }
         Err(_) { return Err(lexdb_base.err("TS13609", "JSON text is not properly formatted.")) }
     }
@@ -1932,7 +1979,7 @@ fn modApply(cur: &J, steps: &[]ModStep, depth: int, op: &str, newVal: &J, isNull
 // SQL Server JSON_MODIFY(expr, path, newValue)
 pub fn jsonModify(doc: &Val, path: &Val, newVal: &Val, newOid: int, z: &lexdb_time.Zone): Result[Val, DbErr] {
     if isNullVal(doc) || isNullVal(path) { return Ok(Val.Null) }
-    let root = match json.parse(&lexdb_sql.text(doc)) {
+    let root = match jparse(&lexdb_sql.text(doc)) {
         Ok(j) { j }
         Err(_) { return Err(lexdb_base.err("TS13609", "JSON text is not properly formatted.")) }
     }
@@ -1948,7 +1995,7 @@ pub fn jsonModify(doc: &Val, path: &Val, newVal: &Val, newOid: int, z: &lexdb_ti
 // SQL Server 2025 JSON_CONTAINS(target, search [, path]) -> int (1, 0, NULL)
 pub fn tsqlJsonContains(target: &Val, search: &Val, path: &Val, z: &lexdb_time.Zone): Result[Val, DbErr] {
     if isNullVal(target) || isNullVal(search) { return Ok(Val.Null) }
-    let jt = match json.parse(&lexdb_sql.text(target)) {
+    let jt = match jparse(&lexdb_sql.text(target)) {
         Ok(j) { j }
         Err(_) { return Err(lexdb_base.err("TS13609", "JSON text is not properly formatted.")) }
     }
@@ -2747,7 +2794,7 @@ fn openJsonType(j: &J): int {
 // SQL Server OPENJSON(doc [, path]) default schema: (key, value, type).
 pub fn openJsonDefault(doc: &Val, path: &Val, z: &lexdb_time.Zone): Result[[][]Val, DbErr] {
     if isNullVal(doc) { return Ok([]) }
-    let root = match json.parse(&lexdb_sql.text(doc)) {
+    let root = match jparse(&lexdb_sql.text(doc)) {
         Ok(j) { j }
         Err(_) { return Err(lexdb_base.err("TS13609", "JSON text is not properly formatted.")) }
     }
@@ -2843,7 +2890,7 @@ pub fn decodeCols(s: &str): []JTabCol {
 pub fn jsonTableRows(doc: &Val, path: &Val, passing: &[]PassVar, colsSpec: &str, openJson: bool, onErr: int, z: &lexdb_time.Zone): Result[[][]Val, DbErr] {
     if isNullVal(doc) { return Ok([]) }
     let docStr = lexdb_sql.text(doc)
-    let root = match json.parse(&docStr) {
+    let root = match jparse(&docStr) {
         Ok(j) { j }
         Err(_) {
             if openJson { return Err(lexdb_base.err("TS13609", "JSON text is not properly formatted.")) }

@@ -3,8 +3,9 @@
 
     python3 lexell/tests/lexdb/pg_regress/summarize.py ~/Work/lexdb-bench/pgreg/suite
 
-prints: outcome counts, the tests that crashed the server, and the lexdb-only errors grouped by family
-(message with quoted names and numbers replaced), most frequent first, with the tests each family touches.
+prints: outcome counts, the tests that crashed the server, the quiet hunks (output that differs with no error on
+either side: wrong values, missing or extra rows) per test, and the lexdb-only errors grouped by family (message with
+quoted names and numbers replaced), most frequent first, with the tests each family touches.
 """
 import collections
 import csv
@@ -32,6 +33,12 @@ def main():
     for r in rows:
         if r['outcome'] == 'crash':
             print('- %s' % r['test'])
+    print()
+    quiet = [(int(r.get('quiet_hunks') or 0), r['test']) for r in rows]
+    quiet = sorted([q for q in quiet if q[0] > 0], reverse=True)
+    print('## Quiet differences (no error on either side): %d hunks in %d tests' % (sum(q[0] for q in quiet), len(quiet)))
+    for n, t in quiet[:40]:
+        print('- %4d  %s' % (n, t))
     print()
     fams = collections.defaultdict(lambda: [0, set()])
     with open(os.path.join(out, 'errors.tsv'), encoding='utf-8') as f:

@@ -57,13 +57,23 @@ fn range(kind: &str, s: &str): lexdb_base.DbErr {
     return lexdb_base.err("22008", &(kind + " out of range: \"" + s + "\""))
 }
 
+// An interval text whose fields add up past their ranges (PostgreSQL's 22015).
+fn ivalFieldRange(s: &str): lexdb_base.DbErr {
+    return lexdb_base.err("22015", &("interval field value out of range: \"" + s + "\""))
+}
+
 fn floorDiv(a: int, b: int): int {
     let q = a / b
     if a % b != 0 && (a < 0) != (b < 0) { return q - 1 }
     return q
 }
 
-pub fn floorMod(a: int, b: int): int { return a - floorDiv(a, b) * b }
+// (from the remainder: a - floorDiv(a, b) * b overflows for a near -2^63)
+pub fn floorMod(a: int, b: int): int {
+    let r = a % b
+    if r != 0 && (r < 0) != (b < 0) { return r + b }
+    return r
+}
 
 // ---- to and from the library's types
 
@@ -513,10 +523,11 @@ pub fn fmtIval(v: &Ival): str {
     }
     if zero || v.us != 0 {
         let neg = v.us < 0
-        let a = if neg { -v.us } else { v.us }
-        let s = a / SEC_US
+        // the seconds and the fraction negated apart: -2^63 microseconds has no positive
+        let s = if neg { -(v.us / SEC_US) } else { v.us / SEC_US }
+        let rest = if neg { -(v.us % SEC_US) } else { v.us % SEC_US }
         out = out + (if zero { "" } else { " " }) + (if neg { "-" } else if before { "+" } else { "" }) +
-              pad(s / 3600, 2) + ":" + pad(s / 60 % 60, 2) + ":" + pad(s % 60, 2) + frac(a % SEC_US)
+              pad(s / 3600, 2) + ":" + pad(s / 60 % 60, 2) + ":" + pad(s % 60, 2) + frac(rest)
     }
     return out
 }
@@ -941,9 +952,21 @@ pub fn tstzToTs(us: int, z: &Zone): int {
     return us + z.offsetOf(us) * SEC_US
 }
 
+// A date's midnight as a timestamp; a date past the timestamps' range (PostgreSQL's dates reach 5874897 AD, its
+// timestamps 294276 AD) as infinity, which compares as PostgreSQL's date-to-timestamp comparisons do. A cast or
+// arithmetic that needs the timestamp itself uses dateToTsOk.
 pub fn dateToTs(days: int): int {
     if days == INF || days == NINF { return days }
+    if days >= MAX_TS / DAY_US { return INF }
+    if days < MIN_TS / DAY_US { return NINF }
     return days * DAY_US
+}
+
+// dateToTs, out of range (22008) for a date past the timestamps' range, as PostgreSQL's date::timestamp.
+pub fn dateToTsOk(days: int): Result[int, lexdb_base.DbErr] {
+    let t = dateToTs(days)
+    if (t == INF || t == NINF) && days != INF && days != NINF { return Err(lexdb_base.err("22008", "date out of range for timestamp")) }
+    return Ok(t)
 }
 
 pub fn tsToDate(us: int): int {
@@ -1023,7 +1046,7 @@ pub fn parseIvalFields(s: &str, mask: int): Result[Ival, lexdb_base.DbErr] {
         if len(f) == 2 { text = f[0] + " day " + f[1] + " hour" }
     }
     let iv = try parseIval(&text)
-    return Ok(adjustFields(&iv, mask, 6))
+    return adjustFields(&iv, mask, 6)
 }
 
 fn hasLetter(t: &str): bool {
@@ -1032,7 +1055,7 @@ fn hasLetter(t: &str): bool {
 }
 
 // An interval without what is below the fields' lowest, its seconds rounded to prec digits (6 any).
-pub fn adjustFields(iv: &Ival, mask: int, prec: int): Ival {
+pub fn adjustFields(iv: &Ival, mask: int, prec: int): Result[Ival, lexdb_base.DbErr] {
     var months = iv.months
     var days = iv.days
     var us = iv.us
@@ -1050,9 +1073,9 @@ pub fn adjustFields(iv: &Ival, mask: int, prec: int): Ival {
     } else if mask == IF_MINUTE || mask == (IF_DAY | IF_HOUR | IF_MINUTE) || mask == (IF_HOUR | IF_MINUTE) {
         us = (us / MINUTE_US) * MINUTE_US
     } else if mask != 0 {
-        us = roundUs(us, prec)
+        us = try roundIvalUs(us, prec)
     }
-    return Ival{months: months, days: days, us: us}
+    return Ok(Ival{months: months, days: days, us: us})
 }
 
 const HOUR_US = 3600000000
@@ -1094,12 +1117,15 @@ pub fn parseIval(s: &str): Result[Ival, lexdb_base.DbErr] {
             let h = num(&parts[0], 0, len(parts[0]))
             let m = num(&parts[1], 0, len(parts[1]))
             if h < 0 || m < 0 { return Err(bad(&"interval", s)) }
-            var x = (h * 60 + m) * 60 * SEC_US
+            // in 128 bits, then checked: hours past 2^63 microseconds are out of range, not a trap
+            var x = (i128(h) * i128(60) + i128(m)) * i128(60) * i128(SEC_US)
             if len(parts) == 3 {
                 let sec = try secondsUs(&parts[2], s)
-                x += sec
+                x = x + i128(sec)
             }
-            us += if neg { -x } else { x }
+            let sum = i128(us) + (if neg { -x } else { x })
+            if sum > i128(9223372036854775807) || sum < i128(-9223372036854775807) - i128(1) { return Err(ivalFieldRange(s)) }
+            us = int(sum)
             i += 1
             continue
         }
@@ -1127,7 +1153,12 @@ pub fn parseIval(s: &str): Result[Ival, lexdb_base.DbErr] {
         i += 1
     }
     var r = Ival{months: months, days: days, us: us}
-    if ago { r = Ival{months: -months, days: -days, us: -us} }
+    if ago {
+        match ivalNeg(&r) {
+            Ok(x) { r = x }
+            Err(_) { return Err(ivalFieldRange(s)) }
+        }
+    }
     return Ok(r)
 }
 
@@ -1174,15 +1205,15 @@ fn unitOf(u: &str): str {
 fn addUnit(months: mut &int, days: mut &int, us: mut &int, n: &Decimal, u: &str, s: &str): Result[Unit, lexdb_base.DbErr] {
     if u == "us" || u == "ms" || u == "s" || u == "min" || u == "h" {
         let per = if u == "us" { 1 } else if u == "ms" { 1000 } else if u == "s" { SEC_US } else if u == "min" { 60 * SEC_US } else { 3600 * SEC_US }
-        us = us + (try roundInt(&(try timesFit(n, per, s)), s))
+        us = try sumFit(us, (try roundInt(&(try timesFit(n, per, s)), s)), s)
         return Ok(Unit{})
     }
     if u == "d" || u == "w" {
         let x = if u == "w" { try timesFit(n, 7, s) } else { n.clone() }
         let whole = try truncInt(&x, s)
-        days = days + whole
+        days = try sumFit(days, whole, s)
         let rest = x.sub(Decimal.fromInt(whole))
-        us = us + (try roundInt(&(try timesFit(&rest, DAY_US, s)), s))
+        us = try sumFit(us, (try roundInt(&(try timesFit(&rest, DAY_US, s)), s)), s)
         return Ok(Unit{})
     }
     let per = if u == "mon" { 1 } else if u == "y" { 12 } else if u == "dec" { 120 } else if u == "c" { 1200 } else { 12000 }
@@ -1191,18 +1222,26 @@ fn addUnit(months: mut &int, days: mut &int, us: mut &int, n: &Decimal, u: &str,
     // years' is 1 year, '1.2345 years' 1 year 3 months); a month's fraction spills into days
     if u != "mon" {
         match x.toInt(Rounding.HALF_EVEN) {
-            Ok(m) { months = months + m }
+            Ok(m) { months = try sumFit(months, m, s) }
             Err(_) { return Err(range(&"interval", s)) }
         }
         return Ok(Unit{})
     }
     let whole = try truncInt(&x, s)
-    months = months + whole
+    months = try sumFit(months, whole, s)
     let rest = try timesFit(&x.sub(Decimal.fromInt(whole)), 30, s)
     let wd = try truncInt(&rest, s)
-    days = days + wd
-    us = us + (try roundInt(&(try timesFit(&rest.sub(Decimal.fromInt(wd)), DAY_US, s)), s))
+    days = try sumFit(days, wd, s)
+    us = try sumFit(us, (try roundInt(&(try timesFit(&rest.sub(Decimal.fromInt(wd)), DAY_US, s)), s)), s)
     return Ok(Unit{})
+}
+
+// a + b for an interval's field being read; out of range past 64 bits (the fields' own ranges are checked after).
+fn sumFit(a: int, b: int, s: &str): Result[int, lexdb_base.DbErr] {
+    match a.checkedAdd(b) {
+        Some(x) { return Ok(x) }
+        None { return Err(ivalFieldRange(s)) }
+    }
 }
 
 // n times k, exact or rounded to 38 digits where the exact product has more (a fraction of 38 digits times a unit's
@@ -1230,8 +1269,33 @@ fn truncInt(d: &Decimal, s: &str): Result[int, lexdb_base.DbErr] {
     }
 }
 
-pub fn ivalPlus(a: &Ival, b: &Ival): Ival { return Ival{months: a.months + b.months, days: a.days + b.days, us: a.us + b.us} }
-pub fn ivalNeg(a: &Ival): Ival { return Ival{months: -a.months, days: -a.days, us: -a.us} }
+// The sum of two intervals, out of range as PostgreSQL's when the months or days leave 32 bits or the microseconds 64.
+pub fn ivalPlus(a: &Ival, b: &Ival): Result[Ival, lexdb_base.DbErr] {
+    return ivalChecked(a.months.checkedAdd(b.months), a.days.checkedAdd(b.days), a.us.checkedAdd(b.us))
+}
+
+// The negated interval: out of range for a field at its type's minimum (-2^31 days, -2^63 microseconds).
+pub fn ivalNeg(a: &Ival): Result[Ival, lexdb_base.DbErr] {
+    return ivalChecked((0).checkedSub(a.months), (0).checkedSub(a.days), (0).checkedSub(a.us))
+}
+
+// The days and microseconds of an interval as microseconds (a day of 24 hours), None past 64 bits.
+pub fn ivalSpanUs(iv: &Ival): Option[int] {
+    match iv.days.checkedMul(DAY_US) {
+        Some(d) { return d.checkedAdd(iv.us) }
+        None { return None }
+    }
+}
+
+fn ivalChecked(months: Option[int], days: Option[int], us: Option[int]): Result[Ival, lexdb_base.DbErr] {
+    if months.isNone() || days.isNone() || us.isNone() { return Err(lexdb_base.err("22008", "interval out of range")) }
+    let m = months.unwrap()
+    let d = days.unwrap()
+    if m < -2147483648 || m > 2147483647 || d < -2147483648 || d > 2147483647 {
+        return Err(lexdb_base.err("22008", "interval out of range"))
+    }
+    return Ok(Ival{months: m, days: d, us: us.unwrap()})
+}
 
 // An interval times a number, as PostgreSQL's (interval_mul): the
 // months' fraction spills into days (30 a month), rounded to six places
@@ -1339,7 +1403,10 @@ pub fn tstzPlus(us: int, v: &Ival, z: &Zone): Result[int, lexdb_base.DbErr] {
             None { return Err(ovf()) }
         }
     }
-    x = x + v.us
+    x = match x.checkedAdd(v.us) {
+        Some(y) { y }
+        None { return Err(ovf()) }
+    }
     if x < MIN_TS || x >= MAX_TS { return Err(ovf()) }
     return Ok(x)
 }
@@ -1348,7 +1415,10 @@ pub fn tstzPlus(us: int, v: &Ival, z: &Zone): Result[int, lexdb_base.DbErr] {
 // the time left, of the same sign, as PostgreSQL gives it.
 pub fn tsDiff(a: int, b: int): Result[Ival, lexdb_base.DbErr] {
     if a == INF || a == NINF || b == INF || b == NINF { return Err(lexdb_base.err("22008", "cannot subtract infinite timestamps")) }
-    let d = a - b
+    let d = match a.checkedSub(b) {
+        Some(x) { x }
+        None { return Err(lexdb_base.err("22008", "interval out of range")) }
+    }
     return Ok(Ival{months: 0, days: d / DAY_US, us: d % DAY_US})
 }
 
@@ -1378,7 +1448,7 @@ pub fn age(a: int, b: int): Result[Ival, lexdb_base.DbErr] {
         year -= 1
     }
     let r = Ival{months: year * 12 + mon, days: day, us: us}
-    return Ok(if neg { ivalNeg(&r) } else { r })
+    return Ok(if neg { try ivalNeg(&r) } else { r })
 }
 
 // ---- extract and date_trunc
@@ -1467,7 +1537,8 @@ pub fn extractTs(field: &str, local: int, epochUs: int, kind: &str, off: int): R
                 Err(_) { return Ok(jd) }
             }
         }
-        "epoch" { return Ok(decUs(epochUs + UNIX_US)) }
+        // (in decimal: a timestamp near the range's end plus 1970's offset is past 64 bits)
+        "epoch" { return Ok(decUs(epochUs).add(decInt(UNIX_US / SEC_US))) }
         "timezone", "timezone_hour", "timezone_minute" {
             if kind != "timestamp with time zone" { return Err(unknownField(field, kind)) }
             if f == "timezone" { return Ok(decInt(off)) }
@@ -1613,9 +1684,28 @@ pub fn fromEpochSeconds(d: &Decimal): Result[int, lexdb_base.DbErr] {
 // A value rounded to p fractional digits of a second (0 to 6), halves
 // away from zero: a column's precision (timestamp(3)).
 pub fn roundUs(us: int, p: int): int {
-    if p >= 6 || us == INF || us == NINF { return us }
+    if us == INF || us == NINF { return us }
+    return roundUsOpt(us, p).unwrapOr(us)
+}
+
+// roundUs, None when the rounded value is past 64 bits (an interval's microseconds near ±2^63: PostgreSQL's
+// "interval out of range"; a timestamp's are far inside). In integers: a Duration's microseconds overflowed there.
+// (No infinity here: an interval's 2^63 - 1 microseconds are a value, a timestamp's INF is roundUs's to keep.)
+pub fn roundUsOpt(us: int, p: int): Option[int] {
+    if p >= 6 { return Some(us) }
     var unit = 1
     for i in 0..6 - p { unit *= 10 }
-    let d = time.micros(us).roundTo(unit * 1000)
-    return d.totalMicros()
+    let r = us % unit
+    let q = us - r                       // toward zero: fits
+    let half = if r < 0 { -r * 2 >= unit } else { r * 2 >= unit }
+    if !half { return Some(q) }
+    return if r < 0 { q.checkedSub(unit) } else { q.checkedAdd(unit) }
+}
+
+// An interval's microseconds rounded to p digits (a column's or a cast's interval second(p)); out of range past 64 bits.
+pub fn roundIvalUs(us: int, p: int): Result[int, lexdb_base.DbErr] {
+    match roundUsOpt(us, p) {
+        Some(x) { return Ok(x) }
+        None { return Err(lexdb_base.err("22008", "interval out of range")) }
+    }
 }

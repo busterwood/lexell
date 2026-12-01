@@ -13,8 +13,11 @@ For each test the runner records one outcome:
   timeout  the test ran longer than --timeout seconds
 
 and writes:
-  results.tsv   test, outcome, diff lines, seconds, server up after
+  results.tsv   test, outcome, diff lines, quiet hunks, seconds, server up after
   errors.tsv    test, message: each ERROR lexdb printed where PostgreSQL's expected output has no such error
+  quiet/<test>.diff  the quiet hunks: output that differs where neither side has an ERROR, WARNING, NOTICE, DETAIL,
+                HINT or CONTEXT line, so a wrong value, a missing or extra row, or different formatting, with no error to
+                show for it (the error counts cannot see these)
 
 lexdb is expected to be run under a restart-on-exit loop (a crash ends the process); the runner waits up to
 --restart-wait seconds for the server to answer again before the next test, so a crash costs one test only.
@@ -111,6 +114,28 @@ def lexdb_only_errors(args, name):
     return out
 
 
+MSG_PREFIXES = ('ERROR:', 'WARNING:', 'NOTICE:', 'DETAIL:', 'HINT:', 'CONTEXT:', 'LINE ', 'INFO:',
+                'server closed the connection', 'connection to server was lost')
+
+
+def quiet_hunks(args, name):
+    """The differing stretches of output where neither side has a message line: wrong or missing values."""
+    import difflib
+    exp = expected_text(args, name).splitlines()
+    got = result_text(args, name).splitlines()
+    out = []
+    sm = difflib.SequenceMatcher(None, exp, got, autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == 'equal':
+            continue
+        a, b = exp[i1:i2], got[j1:j2]
+        if any(l.lstrip().startswith(MSG_PREFIXES) or l.strip() == '^' or l.rstrip().endswith('^') for l in a + b):
+            continue
+        out.append('@@ expected %d-%d, lexdb %d-%d\n' % (i1 + 1, i2, j1 + 1, j2) +
+                   ''.join('-' + l + '\n' for l in a) + ''.join('+' + l + '\n' for l in b))
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--pg-src', required=True, help='PostgreSQL source tree (its src/test/regress is used)')
@@ -125,7 +150,7 @@ def main():
 
     args.pg_src_regress = os.path.join(os.path.expanduser(args.pg_src), 'src', 'test', 'regress')
     args.out = os.path.abspath(os.path.expanduser(args.out))
-    for d in ('results', 'diffs'):
+    for d in ('results', 'diffs', 'quiet'):
         os.makedirs(os.path.join(args.out, d), exist_ok=True)
     conn = 'host=127.0.0.1 port=%d user=%s dbname=postgres' % (args.port, args.user)
 
@@ -159,14 +184,18 @@ def main():
         if os.path.exists(dpath):
             with open(dpath, encoding='utf-8', errors='replace') as f:
                 ndiff = sum(1 for l in f if l[:1] in '+-' and not l.startswith(('+++', '---')))
-        rows.append((name, outcome, ndiff, '%.2f' % secs, 'yes' if up else 'no'))
+        quiet = quiet_hunks(args, name) if outcome == 'fail' else []
+        if quiet:
+            with open(os.path.join(args.out, 'quiet', name + '.diff'), 'w', encoding='utf-8') as f:
+                f.write(''.join(quiet))
+        rows.append((name, outcome, ndiff, len(quiet), '%.2f' % secs, 'yes' if up else 'no'))
         for m in lexdb_only_errors(args, name):
             errs.append((name, m))
-        print('%-28s %-8s %6d  %.2fs' % (name, outcome, ndiff, secs), flush=True)
+        print('%-28s %-8s %6d %4d  %.2fs' % (name, outcome, ndiff, len(quiet), secs), flush=True)
         first = False
 
     with open(os.path.join(args.out, 'results.tsv'), 'w', encoding='utf-8') as f:
-        f.write('test\toutcome\tdiff_lines\tseconds\tserver_up_after\n')
+        f.write('test\toutcome\tdiff_lines\tquiet_hunks\tseconds\tserver_up_after\n')
         for r in rows:
             f.write('\t'.join(str(x) for x in r) + '\n')
     with open(os.path.join(args.out, 'errors.tsv'), 'w', encoding='utf-8') as f:

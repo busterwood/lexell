@@ -698,12 +698,18 @@ fn fnRefOf(name: &str, n: int): lexdb_bind.FnRef {
 fn call(name: &str, vs: &[]Val): Result[Val, DbErr] { return lexdb_pipe.callAt(name, vs, 0, lexdb_time.utc(), catEntry) }
 
 // The two catalog functions that read PostgreSQL's dialect (lexdb_pgcat,
-// lexdb_pg): the evaluator's entry hook (Up.entry).
+// lexdb_pg), and generate_series in a select list (it makes lexdb_srf's rows): the evaluator's entry hook (Up.entry).
 fn catEntry(name: &str, n: int): Option[lexdb_lib.LibFn] {
     if name == "format_type" && n == 2 { return Some(formatTypeFn) }
     if name == "pg_size_pretty" && n == 1 { return Some(sizePrettyFn) }
     if name == "#mv_var" && n == 4 { return Some(mvVarFn) }
+    if name == "generate_series" && (n == 2 || n == 3) { return Some(seriesFn) }
     return None
+}
+
+// generate_series in a select list (lexdb_srf.seriesMark; in FROM it is a function's rows, srfRows).
+fn seriesFn(name: &str, vs: &[]Val, now: int, z: &lexdb_time.Zone): Result[Val, DbErr] {
+    return lexdb_srf.seriesMark(vs, z, fn(n: &str, xs: &[]Val): Result[Val, DbErr] { return call(n, xs) })
 }
 
 fn mvVarFn(name: &str, vs: &[]Val, now: int, z: &lexdb_time.Zone): Result[Val, DbErr] {
@@ -1577,6 +1583,19 @@ fn buildQuery(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, from: &[]lexdb_
     return Ok(q)
 }
 
+// Views and FROM subqueries nested deeper than this are "stack depth limit exceeded" (54001): each level plans the next
+// inside it, and a session's task has 256 KiB of stack (a chain of 40 views stopped the server). A level being planned
+// is a frame bindFrom marked hidden.
+const MAX_FROM_NEST = 32
+
+fn nestOk(sc: &Scope): Result[Unit, DbErr] {
+    var n = 0
+    for fr in sc.names.frames { if fr.hidden { n += 1 } }
+    if n < MAX_FROM_NEST { return Ok(Unit{}) }
+    return Err(lexdb_base.errDetail("54001", "stack depth limit exceeded",
+                                    &("views and subqueries in FROM are nested more than " + MAX_FROM_NEST.toStr() + " deep"), ""))
+}
+
 // The binder's pass over FROM (2e slice 2): each FROM item read (a table,
 // a view planned under its owner, a FROM subquery planned first, a working
 // table) and its columns added, USING's and NATURAL's ON made, the
@@ -1612,6 +1631,7 @@ fn bindFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, from: &[]lexdb_sq
                          view: "", deps: [], rn: [], onCommit: 0, spell: "", pkName: "", invalid: []})
         var lateral = false
         if f.sub >= 0 {
+            try nestOk(sc)
             sc.names.frames[me].hidden = !f.lateral
             let planning = if lexdb_graph.isGraph(&subs[f.sub]) { planSub(st, txn, &(try lexdb_graph.expand(st, txn, &subs[f.sub])), params, sc, false) } else { planSub(st, txn, &subs[f.sub], params, sc, false) }     // (GRAPH_TABLE: its query, O22)
             sc.names.frames[me].hidden = false
@@ -1704,6 +1724,7 @@ fn bindFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, from: &[]lexdb_sq
                 // its plan after the statement's own subqueries; its
                 // relations read as its owner (9.83)
                 if len(sc.names.frames) > 64 { return Err(e("42P17", &("infinite recursion detected in rules for relation \"" + lexdb_sql.shown(&f.table) + "\""))) }
+                try nestOk(sc)
                 var vs = try viewQuery(&t)
                 let fg =try lexdb_routine.viewPlfGone(st, txn, &t.view)       // (a stored function it calls is gone: ORA-04063, 04067)
                 if fg == "!" { return Err(viewErr(st, txn, &t, e("42703", "a function the view calls is gone"))) }
@@ -23850,6 +23871,14 @@ fn createView(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
         }
     }
     for d in deps { if d == key { return Err(e("42P17", &("infinite recursion detected in rules for relation \"" + base + "\""))) } }
+    // OR REPLACE over a view that reads this one, directly or through others: a cycle, which planning would follow until
+    // the stack ran out (PostgreSQL lets it be made and fails on use; lexdb's views are planned through, so it is refused here)
+    if old.isSome() {
+        let above = try lexdb_catalog.dependentViews(st, txn, &key)
+        for d in deps {
+            for a in above { if d == a { return Err(e("42P17", &("infinite recursion detected in rules for relation \"" + base + "\""))) } }
+        }
+    }
     match old {
         Some(o) {
             // CREATE OR ALTER (SQL Server) and CREATE OR REPLACE (Oracle) give the view any new
