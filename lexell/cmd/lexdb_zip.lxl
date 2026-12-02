@@ -17,6 +17,8 @@
 import "task"
 import "strings"
 
+extern "c" fn memcmp(a: &[byte], b: &[byte], n: int): i32
+extern "zstd" fn ZSTD_CCtx_reset(cctx: ptr, reset: i32): u64
 extern "zstd" fn ZSTD_compress(dst: mut &[byte], cap: int, src: &[byte], n: int, level: i32): u64
 extern "zstd" fn ZSTD_decompress(dst: mut &[byte], cap: int, src: &[byte], n: int): u64
 extern "zstd" fn ZSTD_compressBound(n: int): u64
@@ -52,10 +54,12 @@ pub fn pack(src: &[]byte, n: int, room: int, dict: int): Option[[]byte] {
     let cap = if room < 0 { int(ZSTD_compressBound(n)) } else { room }
     var out = array(if cap > 0 { cap } else { 1 }, byte(0))
     var r = u64(0)
+    let cc = cctx()
+    let _rst = ZSTD_CCtx_reset(cc, i32(3))
     let e = if dict != 0 { find(dict) } else { None }
     match e {
-        Some(x) { r = ZSTD_compress_usingCDict(cctx(), mut &out, cap, src, n, x.cd) }
-        None { r = ZSTD_compressCCtx(cctx(), mut &out, cap, src, n, i32(LEVEL)) }
+        Some(x) { r = ZSTD_compress_usingCDict(cc, mut &out, cap, src, n, x.cd) }
+        None { r = ZSTD_compressCCtx(cc, mut &out, cap, src, n, i32(LEVEL)) }
     }
     if ZSTD_isError(r) != 0 { return None }
     let z = int(r)
@@ -259,18 +263,40 @@ pub fn cdictOf(id: int): ptr {
     }
 }
 
-pub type PackItem = record { pub idx: int; pub pay: []byte; pub cd: ptr }
-pub type PackBatch = record { pub items: []PackItem; pub room: int; pub cctx: ptr }
-pub type PackOut = record { pub idx: int; pub frame: []byte }
+// Read-only ZSTD_DDict pointer for dictionary id (nullPtr when 0 or absent).
+pub fn ddictOf(id: int): ptr {
+    if id == 0 { return nullPtr() }
+    match find(id) {
+        Some(x) { return x.dd }
+        None { return nullPtr() }
+    }
+}
+
+pub type PackItem = record { pub idx: int; pub pay: []byte; pub cd: ptr; pub dd: ptr }
+pub type PackBatch = record { pub items: []PackItem; pub room: int; pub cctx: ptr; pub dctx: ptr }
+pub type PackOut = record { pub idx: int; pub frame: []byte; pub err: str }
+
+fn verifyFrame(dctx: ptr, vbuf: mut &[]byte, buf: &[]byte, z: int, pay: &[]byte, n: int, dd: ptr): bool {
+    if len(vbuf) < n { vbuf = array(n, byte(0)) }
+    var dr = u64(0)
+    if !isNull(dd) {
+        dr = ZSTD_decompress_usingDDictBlocking(dctx, vbuf, n, buf, z, dd)
+    } else {
+        dr = ZSTD_decompressDCtxBlocking(dctx, vbuf, n, buf, z)
+    }
+    return ZSTD_isError(dr) == 0 && int(dr) == n && memcmp(vbuf, pay, n) == 0
+}
 
 pub fn packBatch(b0: PackBatch): []PackOut {
     var b = b0
     var outs: []PackOut = withCapacity(len(b.items))
     if isNull(b.cctx) || b.room <= 0 { return outs }
     var buf = array(b.room, byte(0))
+    var vbuf: []byte = []
     for i in 0..len(b.items) {
         let it = &b.items[i]
         let n = len(it.pay)
+        let _rst = ZSTD_CCtx_reset(b.cctx, i32(3))
         var r = u64(0)
         if !isNull(it.cd) {
             r = ZSTD_compress_usingCDictBlocking(b.cctx, mut &buf, b.room, &it.pay, n, it.cd)
@@ -279,9 +305,39 @@ pub fn packBatch(b0: PackBatch): []PackOut {
         }
         if ZSTD_isError(r) == 0 {
             let z = int(r)
-            append(mut &outs, PackOut{idx: it.idx, frame: strToBytes(&strFromBytes(&buf[0..z]))})
+            if !isNull(b.dctx) && !verifyFrame(b.dctx, mut &vbuf, &buf, z, &it.pay, n, it.dd) {
+                var diag = "zstd packBatch round-trip mismatch (n=" + n.toStr() + " z=" + z.toStr() + " dict=" + (!isNull(it.cd)).toStr() + ")"
+                // Retry once with a brand-new CCtx; if still mismatched with dict, retry without dict.
+                let fresh = ZSTD_createCCtx()
+                var r2 = u64(0)
+                if !isNull(fresh) {
+                    if !isNull(it.cd) {
+                        r2 = ZSTD_compress_usingCDictBlocking(fresh, mut &buf, b.room, &it.pay, n, it.cd)
+                    } else {
+                        r2 = ZSTD_compressCCtxBlocking(fresh, mut &buf, b.room, &it.pay, n, i32(LEVEL))
+                    }
+                    if ZSTD_isError(r2) == 0 && verifyFrame(b.dctx, mut &vbuf, &buf, int(r2), &it.pay, n, it.dd) {
+                        let _fc = ZSTD_freeCCtx(fresh)
+                        append(mut &outs, PackOut{idx: it.idx, frame: strToBytes(&strFromBytes(&buf[0..int(r2)])), err: diag + "; recovered with fresh CCtx"})
+                        continue
+                    }
+                    if !isNull(it.cd) {
+                        let _rst2 = ZSTD_CCtx_reset(fresh, i32(3))
+                        r2 = ZSTD_compressCCtxBlocking(fresh, mut &buf, b.room, &it.pay, n, i32(LEVEL))
+                        if ZSTD_isError(r2) == 0 && verifyFrame(b.dctx, mut &vbuf, &buf, int(r2), &it.pay, n, nullPtr()) {
+                            let _fc = ZSTD_freeCCtx(fresh)
+                            append(mut &outs, PackOut{idx: it.idx, frame: strToBytes(&strFromBytes(&buf[0..int(r2)])), err: diag + "; recovered without dict"})
+                            continue
+                        }
+                    }
+                    let _fc = ZSTD_freeCCtx(fresh)
+                }
+                append(mut &outs, PackOut{idx: it.idx, frame: [], err: diag + "; retry failed"})
+                continue
+            }
+            append(mut &outs, PackOut{idx: it.idx, frame: strToBytes(&strFromBytes(&buf[0..z])), err: ""})
         } else {
-            append(mut &outs, PackOut{idx: it.idx, frame: []})
+            append(mut &outs, PackOut{idx: it.idx, frame: [], err: ""})
         }
     }
     return outs
