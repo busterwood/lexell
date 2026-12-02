@@ -13,9 +13,12 @@
 // expect: changed: queries 8 of 8 the same
 // expect: reopened: queries 8 of 8 the same
 // expect: real disk parallel: compressed true; rows 25000|1237500; reopened 25000|1237500
+// expect: mid-ckpt dict race: reopened 45000
+// expect: corrupt leaf drop: read failed true; drop ok true; ckpt ok true
 // expect: different 0
 import "os"
 import "fs"
+import "binary"
 import "strings"
 import "task"
 import "../../../cmd/lexdb_store"
@@ -24,6 +27,8 @@ import "../../../cmd/lexdb_exec"
 import "../../../cmd/lexdb_sql"
 import "../../../cmd/lexdb_cols"
 import "../../../cmd/lexdb_zip"
+import "../../../cmd/lexdb_base"
+import "../../../cmd/lexdb_page"
 
 var DIFF: int = 0
 
@@ -139,6 +144,19 @@ fn body(st: lexdb_store.Store) {
     println("changed: queries " + compare(mut &s).toStr() + " of 8 the same")
 }
 
+type RaceArg = record { st: lexdb_store.Store; tree: int }
+
+fn raceTrain(a: RaceArg): int {
+    let _s = task.sleep(1)
+    let _r = a.st.trainDict(a.tree)
+    return 0
+}
+
+fn raceCkpt(a: RaceArg): int {
+    let _r = a.st.checkpointAll()
+    return 0
+}
+
 fn main() {
     lexdb_cols.setChecking(true)
     let f = lexdb_disk.sim(43)
@@ -185,5 +203,91 @@ fn main() {
     })
     let gone = fs.removeAll(&dir)
     println("real disk parallel: compressed " + (zLeaves > 0).toStr() + "; rows " + z1 + "; reopened " + z2)
+
+    // Regression: mid-checkpoint dictionary training while adopted isCols() leaves expand past
+    // ZROOM under the new dictionary must loosen and cut them in refitLeaf/refit instead of
+    // writing truncated T_CLEAF pages in the locked fallback.
+    let dir2 = fs.join(&(os.tempDir()), &("lexdb_ziprace_" + os.pid().toStr()))
+    let _m2 = fs.mkdirAll(&dir2)
+    let _rr1 = lexdb_store.run(lexdb_disk.real(&dir2), opts(), fn(st: lexdb_store.Store): int {
+        lexdb_exec.bootstrap(&st).unwrap()
+        var s = lexdb_exec.newSession(st.share())
+        let _c = q(mut &s, &"create table rt (id int primary key, p text) using compressed")
+        for b in 0..3 {
+            let lo = b * 5000 + 1
+            let hi = (b + 1) * 5000
+            let _i1 = q(mut &s, &("insert into rt select g, 'homogeneous_prefix_' || (g % 20)::text || '_constant_padding_text_abcdefg_1234567890_xyz_' || (g % 100)::text from generate_series(" + lo.toStr() + ", " + hi.toStr() + ") g"))
+        }
+        st.checkpointAll().unwrap()
+        for b in 0..3 {
+            let lo = 15000 + b * 10000 + 1
+            let hi = 15000 + (b + 1) * 10000
+            let _i2 = q(mut &s, &("insert into rt select g, md5(g::text) || md5((g*3)::text) || md5((g*7)::text) || md5((g*13)::text) || md5((g*29)::text) || md5((g*31)::text) from generate_series(" + lo.toStr() + ", " + hi.toStr() + ") g"))
+        }
+        let _u = q(mut &s, &"update rt set p = p || md5((id*37)::text) || md5((id*41)::text) || md5((id*43)::text) || md5((id*47)::text) where id >= 43000")
+        lexdb_store.testHooks().setCutChunk(st.share(), 1)
+        task.scope(fn(sc: mut &task.Scope) {
+            let fc = sc.start(raceCkpt, RaceArg{st: st.share(), tree: 0})
+            for tr in 2..10 { let _ft = sc.start(raceTrain, RaceArg{st: st.share(), tree: tr}) }
+            let _w = fc.wait().unwrap()
+        })
+        st.checkpointAll().unwrap()
+        return 0
+    })
+    lexdb_zip.forgetAll()
+    var r2cnt = ""
+    let _rr2 = lexdb_store.run(lexdb_disk.real(&dir2), opts(), fn(st: lexdb_store.Store): int {
+        lexdb_exec.bootstrap(&st).unwrap()
+        var s = lexdb_exec.newSession(st.share())
+        r2cnt = q(mut &s, &"select count(*) from rt")
+        return 0
+    })
+    let _g2 = fs.removeAll(&dir2)
+    println("mid-ckpt dict race: reopened " + r2cnt)
+
+    // Regression: DROP TABLE (and subsequent checkpoint page-freeing) succeeds even when
+    // a table's leaf pages have corrupt column bodies (valid page header + CRC).
+    let dir3 = fs.join(&(os.tempDir()), &("lexdb_dropbad_" + os.pid().toStr()))
+    let _m3 = fs.mkdirAll(&dir3)
+    let _dr1 = lexdb_store.run(lexdb_disk.real(&dir3), opts(), fn(st: lexdb_store.Store): int {
+        lexdb_exec.bootstrap(&st).unwrap()
+        var s = lexdb_exec.newSession(st.share())
+        let _c = q(mut &s, &"create table badt (id int primary key, p text) using compressed")
+        let _i = q(mut &s, &"insert into badt select g, 'payload_' || g::text || '_abcdefg' from generate_series(1, 5000) g")
+        st.checkpointAll().unwrap()
+        return 0
+    })
+    // Corrupt every T_CLEAF and T_ZLEAF page body on disk while keeping valid CRC32C headers
+    let df = lexdb_disk.real(&dir3).open(lexdb_store.DATA, false).unwrap()
+    let fsz = df.size().unwrap()
+    var pg = array(4096, byte(0))
+    for pno in 2..fsz / 4096 {
+        df.read(pno * 4096, mut &pg[0..4096], 4096).unwrap()
+        let pt = int(pg[12])
+        if pt == lexdb_page.T_CLEAF || pt == lexdb_page.T_ZLEAF {
+            // Corrupt cl (u16 at 20 for T_CLEAF; u32 at 22 for T_ZLEAF) and re-seal CRC32C
+            if pt == lexdb_page.T_CLEAF { binary.setU16LE(mut &pg, 20, 9999) }
+            else { binary.setU32LE(mut &pg, 22, 0) }
+            let crc = lexdb_base.crc32c(&pg, 4, 4096)
+            binary.setU32LE(mut &pg, 0, int(crc))
+            df.write(pno * 4096, &pg).unwrap()
+        }
+    }
+    df.flush().unwrap()
+    lexdb_zip.forgetAll()
+    var readFailed = false
+    var dropOk = false
+    var ckptOk = false
+    let _dr2 = lexdb_store.run(lexdb_disk.real(&dir3), opts(), fn(st: lexdb_store.Store): int {
+        lexdb_exec.bootstrap(&st).unwrap()
+        var s = lexdb_exec.newSession(st.share())
+        readFailed = s.exec(&"select count(*) from badt").isErr()
+        dropOk = s.exec(&"drop table badt").isOk()
+        ckptOk = st.checkpointAll().isOk()
+        return 0
+    })
+    let _g3 = fs.removeAll(&dir3)
+    println("corrupt leaf drop: read failed " + readFailed.toStr() + "; drop ok " + dropOk.toStr() + "; ckpt ok " + ckptOk.toStr())
+
     println("different " + DIFF.toStr())
 }

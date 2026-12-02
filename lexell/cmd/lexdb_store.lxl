@@ -2508,7 +2508,30 @@ fn (db: mut &Db) refit(zcache: mut &FastMap[int, ZipMemo]) {
             if !db.meta[s].dirty || !db.meta[s].loaded { continue }
             let f = db.meta[s].frame
             if db.pool[f].leaf {
-                if db.pool[f].size > lexdb_page.NODE_ROOM && !db.pool[f].isCols() && db.pool[f].count() > 0 { append(mut &firsts, db.pool[f].key(0)) }
+                if db.pool[f].count() > 0 {
+                    if !db.pool[f].isCols() {
+                        if db.pool[f].size > lexdb_page.NODE_ROOM { append(mut &firsts, db.pool[f].key(0)) }
+                    } else {
+                        // A dirty isCols() leaf (e.g. adopted in an earlier cut try before
+                        // zdict changed) whose uncompressed column body exceeds PAGE may no
+                        // longer fit ZROOM under the current spec/dictionary. Skip only when
+                        // zcache already has a valid frame for this exact (gen, ver, since, zdict).
+                        var hit = false
+                        if db.specs[i].zip {
+                            match zcache.get(&s) {
+                                Some(m) {
+                                    if m.gen == db.meta[s].gen && m.ver == db.meta[s].version && m.since == db.meta[s].since && m.zdict == db.specs[i].zdict && len(m.zb) > 0 {
+                                        hit = true
+                                    }
+                                }
+                                None {}
+                            }
+                        }
+                        if !hit && lexdb_page.colPageBytes(&db.pool[f].colBodyBytes(), db.pool[f].count()) > lexdb_page.PAGE {
+                            append(mut &firsts, db.pool[f].key(0))
+                        }
+                    }
+                }
                 continue
             }
             for k in db.pool[f].kids { append(mut &stack, k) }
@@ -2527,9 +2550,31 @@ fn (db: mut &Db) refitLeaf(tree: int, i: int, first: &str, zcache: mut &FastMap[
         if d.need >= 0 || len(d.path) == 0 { return }
         let s = d.path[len(d.path) - 1]
         let f = db.meta[s].frame
-        if db.pool[f].isCols() { return }
+        var triedCols = false
+        if db.pool[f].isCols() {
+            if cols {
+                triedCols = true
+                var zb0 = ""
+                match lexdb_page.colBodyZ(&db.pool[f], &db.specs[i], mut &zb0) {
+                    Some(_) {
+                        if len(zb0) > 0 {
+                            zcache.put(s, ZipMemo{gen: db.meta[s].gen, ver: db.meta[s].version, since: db.meta[s].since, zdict: db.specs[i].zdict, zb: zb0})
+                        }
+                        return
+                    }
+                    None {}
+                }
+            }
+            // Oversized isCols() leaf that no longer fits a page or ZROOM (e.g. zdict
+            // changed after adopt): loosen back to rows so the cut loop below splits it.
+            db.willChange(s)
+            db.pool[f].loosen()
+            db.pool[f].size = nodeSize(&db.pool[f])
+            db.meta[s].version += 1
+            db.recost(s)
+        }
         let n = db.pool[f].count()
-        if cols {
+        if cols && !triedCols {
             let c0 = lexdb_cols.converted()
             var zb0 = ""
             match lexdb_page.colBodyZ(&db.pool[f], &db.specs[i], mut &zb0) {
@@ -7535,8 +7580,11 @@ fn (st: &Store) commitLive(t: mut &Txn, durable: bool): Result[Unit, lexdb_base.
     var wait: []task.Future[Result[Unit, lexdb_base.DbErr]] = []
     var wake: []task.Promise[Unit] = []
     let order = commitOrder(t)
+    var skipDrop: []int = []
     while true {
         var needs: []int = []
+        var dropNeeds: []int = []
+        var dropTrees: []int = []
         var bad: []lexdb_base.DbErr = []
         var held: []task.Future[Unit] = []
         st.sh.with(fn(db: mut &Db) {
@@ -7576,6 +7624,7 @@ fn (st: &Store) commitLive(t: mut &Txn, durable: bool): Result[Unit, lexdb_base.
                 let i = ordIdx(&order, oi0)
                 let w = &t.writes[i]
                 if (w.op == OP_PUT || w.op == OP_DEL) && w.tree == skipTree { continue }
+                if w.op == OP_DROP && hasIntIn(&skipDrop, w.tree) { continue }
                 let n = db.writeNeeds(w)
                 if n < 0 {
                     // A tree not yet in db.trees (created by this txn) or whose root is a
@@ -7591,6 +7640,13 @@ fn (st: &Store) commitLive(t: mut &Txn, durable: bool): Result[Unit, lexdb_base.
                                 }
                             }
                         }
+                    }
+                    continue
+                }
+                if w.op == OP_DROP {
+                    if !hasIntIn(&dropNeeds, n) {
+                        append(mut &dropNeeds, n)
+                        append(mut &dropTrees, w.tree)
                     }
                     continue
                 }
@@ -7612,7 +7668,7 @@ fn (st: &Store) commitLive(t: mut &Txn, durable: bool): Result[Unit, lexdb_base.
                     }
                 }
             }
-            if len(needs) > 0 { return }
+            if len(needs) > 0 || len(dropNeeds) > 0 { return }
             // a range delete takes no row locks: one another transaction took in its range since (a READ COMMITTED UPDATE's,
             // which did not see it) fails it, else that one's commit would bring a deleted row back. (A lock taken after
             // this commit reads the rows gone.)
@@ -7695,6 +7751,21 @@ fn (st: &Store) commitLive(t: mut &Txn, durable: bool): Result[Unit, lexdb_base.
         }
         if len(needs) > 0 {
             try st.loadMany(&needs)
+            continue
+        }
+        if len(dropNeeds) > 0 {
+            // Loading a dropped tree's leftmost path is an optimization to learn
+            // its height up front; if a leaf body is corrupt, skip loading it so
+            // DROP TABLE still succeeds and walkDropped frees the tree via checkHeader.
+            for k in 0..len(dropNeeds) {
+                let one = [dropNeeds[k]]
+                match st.loadMany(&one) {
+                    Ok(_) {}
+                    Err(_) {
+                        if !hasIntIn(&skipDrop, dropTrees[k]) { append(mut &skipDrop, dropTrees[k]) }
+                    }
+                }
+            }
             continue
         }
         break
@@ -8450,9 +8521,9 @@ fn heightAt(f: &lexdb_disk.File, p: int, b: mut &[]byte, reads: mut &int): Resul
     var at = p
     while true {
         try f.read(at * PAGE, mut &b[0..PAGE], PAGE)
-        try lexdb_page.check(b, at, lexdb_page.T_ANY)
+        let pt = try lexdb_page.checkHeader(b, at, lexdb_page.T_ANY)
         reads += 1
-        if lexdb_page.isLeafType(int(b[12])) { return Ok(h) }
+        if lexdb_page.isLeafType(pt) { return Ok(h) }
         if h > 64 { return Err(lexdb_base.corrupt(&("page " + p.toStr() + ": its subtree is over 64 deep"))) }
         at = lexdb_page.decodeNode(b).kids[0]
         h += 1
@@ -8477,9 +8548,9 @@ fn walkDropped(f: &lexdb_disk.File, todo: mut &[]int, gone: mut &[]int, most: in
             continue
         }
         try f.read(p * PAGE, mut &b[0..PAGE], PAGE)
-        try lexdb_page.check(&b, p, lexdb_page.T_ANY)
+        let pt = try lexdb_page.checkHeader(&b, p, lexdb_page.T_ANY)
         reads += 1
-        if int(b[12]) == lexdb_page.T_INTERNAL {
+        if pt == lexdb_page.T_INTERNAL {
             let node = lexdb_page.decodeNode(&b)
             let kids = &node.kids
             var kh = h - 1
@@ -8561,7 +8632,16 @@ fn (db: mut &Db) leafBody(s: int, pages: &[]int, ckpts: &[]int, tree: int, zb: m
                         if size > lexdb_page.NODE_ROOM && !db.pool[f].isCols() { db.noteRatio(i, pb, size) }
                         return b
                     }
-                    None { db.rowLeaves += 1 }
+                    None {
+                        if db.pool[f].isCols() {
+                            db.willChange(s)
+                            db.pool[f].loosen()
+                            db.pool[f].size = nodeSize(&db.pool[f])
+                            db.meta[s].version += 1
+                            db.recost(s)
+                        }
+                        db.rowLeaves += 1
+                    }
                 }
             }
             None {}
