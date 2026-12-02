@@ -111,8 +111,11 @@ fn main() {
 `panic` on bad data, or add numbers from input with `+`.
 
 **Why** a closed error is matched exhaustively, so a new case breaks every
-caller that ignores it. `try` needs the same `E` in callee and caller; `mapErr`
-converts. `panic` and a failed `unwrap` stop the program (exit 12), for bugs
+caller that ignores it. `try` requires the same `E` in callee and caller, or
+a caller returning `Result[_, box Error]` (or any `box I` satisfied by `E`),
+which automatically boxes any non-borrow `E: Error`. Use `.mapErr(...)` to
+convert between concrete error types, and `.context("msg")` / `errors.wrap` to
+add context. `panic` and a failed `unwrap` stop the program (exit 12), for bugs
 only. `+ - *` stop it on overflow (exit 10), which is right for a program's own
 counters; `checkedAdd`, `checkedSub`, `checkedMul`, `checkedDiv` and
 `checkedRem` (every integer type) return `None` instead. SPEC 7.1, 7.6.
@@ -237,14 +240,16 @@ fn main() {
 **Don't** use `m.get(k)` to look at a large value, or `m.has(k)` and then a
 second lookup.
 
-**Why** `Map` keeps insertion order and takes any key with `eq` and `hash`,
-including records that get them derived. `get` clones the value; `find` and
-`at` borrow it; `atMut` borrows it mutably; `atOrPut(k, d)` inserts and
-borrows in one lookup, but takes an owned key, so it clones on every call when
-the key is a view. The heap containers take no borrowed type arguments, so a key
-or value that is a view must be cloned into the map. `Set` is in
-`collections` (`newSet`, `add`, `has`). `sort` is an unstable heap sort;
-`sortBy` and `sortStable` are stable merge sorts.
+**Why** `FastMap` (FxHash, for trusted keys), `SecureMap` (keyed SipHash-1-3, for
+untrusted keys) and `HashMap[K, V, H]` keep insertion order and satisfy the
+`Map[K, V]` interface. Records without `drop` or borrows derive `eq`, `hash`
+and `fastHash` from their fields. `get` clones the value; `find` and `at` borrow
+it; `atMut` borrows it mutably; `atOrPut(k, d)` inserts and borrows in one
+lookup, but takes an owned key, so it clones on every call when the key is a
+view. The heap containers take no borrowed type arguments, so a key or value
+that is a view must be cloned into the map. `Set` is in `collections` (`newSet`,
+`add`, `has`, backed by `SecureMap`). `sort` is an unstable heap sort; `sortBy`
+and `sortStable` are stable merge sorts.
 
 ## 8. `rc str` for a buffer several readers share
 
@@ -356,12 +361,13 @@ everything it reaches is pure and names the chain of calls when it is not. It
 may read what it captures. Use it for CPU-bound work over a slice; I/O belongs
 to tasks. SPEC 16, `design/parallel.md`.
 
-## 11. Closures are parameters; stored callbacks are `fn` values
+## 11. Borrowed closures for parameters; `fn` or `box fn` when stored
 
 **Do**
 
 ```lxl
 type Op = value record { name: str; f: fn(int): int }
+type Hook = record { f: box fn(int): int }
 
 fn inc(x: int): int { return x + 1 }
 
@@ -369,19 +375,22 @@ fn each(xs: &[]int, f: &fn(int)) { for x in xs { f(x) } }
 
 fn main() {
     let op = Op{name: "inc", f: inc}
+    let delta = 10
+    let hook = Hook{f: fn(x) { return x + delta }}
     var total = 0
     each(&[1, 2, 3], fn(x) { total += x })    // borrowed for the call
-    println((op.f)(total))
+    println((op.f)(total) + (hook.f)(0))
 }
-// expect: 7
+// expect: 17
 ```
 
-**Don't** put a closure type in a field, global or result: `record { f:
-&fn(int): int }` is an error.
+**Don't** put a borrowed closure type (`&fn`) in a field, global or result:
+`record { f: &fn(int): int }` is an error.
 
-**Why** a closure borrows its surroundings and costs no allocation, so it cannot
-outlive them. A top-level function is a `fn(A): R` value: it can be stored,
-returned and sent to a task, but captures nothing.
+**Why** `&fn(A): R` borrows its surroundings and costs no allocation, so it
+cannot outlive them. A top-level function is a `fn(A): R` value (no allocation,
+captures nothing); `box fn(A): R` is an owned, heap-allocated escaping closure
+that moves or copies non-borrow captures so it can be stored and returned.
 
 ## 12. Iterators with `next`; files and stdin with `io`
 

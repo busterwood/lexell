@@ -21,12 +21,12 @@ for leaks.
 
 | Module | Lines | Contents |
 |---|---:|---|
-| `std.lxl` | 734 | the prelude facade: Option, Result, Unit, Where; Eq/Ord/Hash/Show/Error/WrappedError; checked arithmetic and float methods; print/println/eprint/eprintln; min/max; prelude aliases/wrappers for Decimal, Map and sort; in-place string building (addByte, addInt, addLine, clear, bytes) |
+| `std.lxl` | 782 | the prelude facade: Option, Result, Unit, Where; Eq/Ord/Hash/FastHash/KeyHash/Show/Error/WrappedError/Serialize/Deserialize; checked arithmetic and float methods; print/println/eprint/eprintln; min/max; prelude aliases/wrappers for Decimal, FastMap/SecureMap/HashMap/Map interface and sort; in-place string building (addByte, addInt, addLine, clear, bytes) |
 | `hash.lxl` | 224 | SipHash-1-3 and the per-process hash key (AT_RANDOM); `sipHash13`, `sipStr`, `sipWords`, `hashSeed`; CRC32C with the CPU's crc32 instruction, `crc32c`, `crc32cMore` |
 | `decimal.lxl` | 1,041 | Decimal, Rounding, DecError, exact arithmetic, parse/format, POW10, sumDecimals (the `m` literal's implementation) |
 | `money.lxl` | 196 | Currency, USD/EUR/GBP/JPY/CHF, Money[C] |
 | `math.lxl` | 306 | float constants, parse, fixed, toDecimal, near, IEEE bit patterns |
-| `collections.lxl` | 1,080 | Map (insertion-ordered, SipHash by default, opt-in Fx), sort (unstable heap sort), sortBy/sortStable, searching, rearranging, copying, Set, UniqueList, Heap |
+| `collections.lxl` | 1,394 | HashMap[K, V, H], FastMap, SecureMap (insertion-ordered; FxHash or keyed SipHash-1-3), sort (unstable heap sort), sortBy/sortStable, searching, rearranging, copying, Set, UniqueList, Heap |
 | `strings.lxl` | 1,025 | SIMD-backed search (indexOf/indexOfAny/count), split/splitByte/join, replace, trim, ASCII case (`toUpperAscii`/`toLowerAscii`/`equalFoldAscii`), int parse/format, padding, UTF-8, eza's natcmp/quoteName |
 | `io.lxl` | 454 | IoError, whole-file read/write/append, readLines, readStdin, streaming Reader, buffered Writer, ChunkReader/copy/count/readAll |
 | `fs.lxl` | 485 | stat/lstat, list, mkdirAll, remove/removeAll, rename, symlink, chmod, paths, walk, realpath, temp/atomic write |
@@ -103,8 +103,9 @@ for leaks.
 ### std (prelude)
 
 `std` is a facade over the modules below. The prelude names stay
-unqualified, but the implementations of `Decimal` are in `decimal`, `Map`
-and `sort` in `collections`, and SipHash in `hash`.
+unqualified, but the implementations of `Decimal` are in `decimal`,
+`HashMap`/`FastMap`/`SecureMap` and `sort` in `collections`, and SipHash/FxHash
+in `hash`.
 The basic string helpers (`substr`, `indexOf`, `startsWith`, `endsWith`,
 `contains`, `split`, `trim`, `repeat`, `isSpace`, `isDigit`, `parseInt`) are
 in `strings` only and are imported explicitly; `split` there is
@@ -134,26 +135,28 @@ methods of the primitive types there.
   passes the call's location. `here(): Where` is the location of its own call
   (or the `Where` passed to it). `task` uses it to name the user's line when a
   task parks inside `with` or deadlocks.
-- **Eq, Ord, Hash, Show** with implementations for `int i32 u32 u64 byte i128
-  u128 float bool str` (float has no `hash`). `min`, `max` for `T: Ord + copy`.
-- **Keyed hashing** (implementation in `hash`). A `Map` keyed by input (query parameters, header names,
-  JSON keys, ids) must not let the sender pick keys that collide (hash
-  flooding: n colliding keys cost n² probes). So `str`, `i128`, `u128` and
-  `Decimal` (and so `Money`) hash with **SipHash-1-3** under a 128-bit key
-  chosen at random per process, as Rust's std does; a seeded FNV or Murmur
-  would not do, their collisions are found without the seed (Aumasson and
-  Bernstein 2012). The key is derived (with SipHash) from the 16 random
-  bytes the kernel gives every process (`AT_RANDOM`, no system call; glibc
-  uses those bytes for its stack canary, hence derived, never used as is).
-  The 64-bit integers keep a multiplicative hash, a bijection, and `Map`
-  mixes a per-process seed into the slot of every hash, so integer keys land
-  in slots no sender can predict either. Workers forked by `task.workers`
-  share their supervisor's key; another run gets another key. `Map` keeps
-  insertion order, so the key changes no program's output; a hash value is
-  never meant to be printed or stored. `sipHash13(k0, k1, &s)` (prelude
-  wrapper; `hash.sipHash13` is the implementation) is SipHash-1-3 of a
-  string's bytes under a key you give (tests, or a hash you need to be the
-  same across runs).
+- **Eq, Ord, Hash, FastHash, Show, Serialize, Deserialize** with
+  implementations for `int i32 u32 u64 byte i128 u128 float bool str` (`float`
+  has no `hash`/`fastHash`). `min`, `max` for `T: borrow + Ord`.
+- **Keyed hashing** (implementation in `hash`). A `SecureMap` keyed by untrusted
+  input (query parameters, header names, JSON keys, ids) must not let the sender
+  pick keys that collide (hash flooding: n colliding keys cost n² probes). So
+  `str`, `i128`, `u128` and `Decimal` (and so `Money`) implement `Hash` with
+  **SipHash-1-3** under a 128-bit key chosen at random per process, as Rust's
+  std does; a seeded FNV or Murmur would not do, their collisions are found
+  without the seed (Aumasson and Bernstein 2012). The key is derived (with
+  SipHash) from the 16 random bytes the kernel gives every process (`AT_RANDOM`,
+  no system call; glibc uses those bytes for its stack canary, hence derived,
+  never used as is). The 64-bit integers keep a multiplicative hash, a
+  bijection, and `SecureMap` mixes a per-process seed into the slot of every
+  hash, so integer keys land in slots no sender can predict either. (`FastMap`
+  uses `FastHash` / FxHash instead—non-cryptographic and fastest when keys are
+  trusted.) Workers forked by `task.workers` share their supervisor's key;
+  another run gets another key. Both `FastMap` and `SecureMap` keep insertion
+  order, so the key changes no program's output; a hash value is never meant to
+  be printed or stored. `sipHash13(k0, k1, &s)` (prelude wrapper;
+  `hash.sipHash13` is the implementation) is SipHash-1-3 of a string's bytes
+  under a key you give (tests, or a hash you need to be the same across runs).
 - **Checked arithmetic** on every integer type: `a.checkedAdd(b)`,
   `checkedSub`, `checkedMul`, `checkedDiv`, `checkedRem` return `None` exactly
   where the operator would stop the program (overflow, zero divisor,
@@ -290,7 +293,7 @@ insertion point), `lowerBound`, `upperBound`, `find`, `findBy`, `contains`,
 `count(xs, pred)`, `any(xs, pred)`, `all(xs, pred)`, `equal`, `reverse`, `rotateLeft`, `insert(xs, i, x)`,
 `removeAt(xs, i): T`, `swapRemove`, `retain(xs, pred)`, `dedup`,
 `copyRange(xs, a, b)`, `copyOf`, `extend`, `filter`, `mapTo`.
-**Set[T: Eq + Hash]** (a Map to Unit): `newSet`, `setOf(&xs)`, `size`,
+**Set[T: Eq + Hash]** (a `SecureMap[T, Unit]` wrapper): `newSet`, `setOf(&xs)`, `size`,
 `isEmpty`, `has`, `add(x): bool`, `remove(&x): bool` (O(1), order changes),
 `removeStable(&x): bool` (O(size), order kept), `clear`, `at(i)`,
 `each(f)`, `filter(pred): Set[T]`, `items()`, `sorted()`, `union`,
@@ -316,11 +319,12 @@ strings (`$"..."`, `` $`...` ``) and re-exported by `fmt`: `Spec`, `parseSpec`,
 `formatInt`, `formatUint`, `formatI128`, `formatU128`, `formatFloat`,
 `formatDecimal`, `formatStr`; string-spec wrappers `intFmt`, `uintFmt`,
 `floatFmt`, `decimalFmt`, `strFmt`; and `apply(tmpl, &args)` for runtime
-`{}` / `{0:>10}` template formatting. `fmt` also provides `digits(n)` (decimal
-width, `digits(0) == 1`), `appendPadded(mut buf, n, width)`, `writePadded(w, n,
-width)` (through an `io.Writer`, no `Result`: the Writer keeps the first write
-error for `flush`/`close`), and `modeString(mode)` (eza's ten-character
-permission form: type, rwx triples, `s/S` and `t/T`; no xattr `@`).
+`{}` / `{0:>10}` template formatting. `fmt` also provides `ByteSink` (`writeBytes`, `writeStr`), `writePaddedTo(w:
+mut &ByteSink, n, width)`, `digits(n)` (decimal width, `digits(0) == 1`),
+`appendPadded(mut buf, n, width)`, `writePadded(w, n, width)` (through an
+`io.Writer`, no `Result`: the Writer keeps the first write error for
+`flush`/`close`), and `modeString(mode)` (eza's ten-character permission form:
+type, rwx triples, `s/S` and `t/T`; no xattr `@`).
 `strings.padLeft` remains the string primitive.
 
 ### paths
@@ -805,9 +809,12 @@ HTTP/1.1 server built on it, `cmd/httpd.lxl` an example program on that
 would, in order, while a pool of threads works through the items
 (design/parallel.md):
 
+- `par.threads(): int` returns the number of threads `par.map` will use (`1`
+  when `LXL_PAR=0` or pinned to 1 CPU) without starting the pool.
 - `f` is a kernel. The compiler refuses the call when `f`, or anything it
   can reach, could do I/O, park, read or write a `var` or `once` global, or
-  call a C function other than the maths functions and the hash key. The
+  call a C function other than the maths functions, float bit-casts
+  (`math.bitsOf`/`fromBits`), and the hash key. The
   error names the chain of calls from the closure to the first such call.
   Calls through function values count every function of that type whose
   address is taken. A function whose result is `never` may write its message
@@ -1053,7 +1060,8 @@ let r = try c.send(&rq)
   (`"HTTP/1.1"`, `"HTTP/1.0"` or `"HTTP/2.0"`), `headers`, `url` (after
   redirects); `ok()`, `header(name)`, `contentLength()` (-1 when not
   given), `text()` and `bytes()` (the whole body, at most `maxBody`, else
-  `TooLarge`), `read(mut &buf)` (streams; 0 at the end), `discard(limit)`,
+  `TooLarge`), `read(mut &buf)` (streams; 0 at the end), `responseReader(r)` /
+  `ResponseReader` (`io.Read` adapter over `Response`), `discard(limit)`,
   `close()`.
 - `Error {kind, msg, url}`; `Kind`: `Url`, `Invalid`, `Dns`, `Connect`,
   `Tls`, `Timeout`, `Cancelled`, `Io`, `Protocol`, `TooLarge`,
@@ -1173,10 +1181,12 @@ let st = try http.serve(net.listen(":8080").expect("listen"), app, r, http.defau
   another method gets 405 with `Allow`; `/dir` is redirected (301) to
   `/dir/` when only the subtree pattern matches; otherwise 404.
 - Middleware: `Middleware[A] = fn(&A, mut &Request, mut &Response,
-  Next[A]): Result[Unit, Error]` and stateful `MiddlewareFn[A] = box fn(...)`;
-  `next.run(app, rq, w)` runs the rest. `r.use(m)` / `r.useFn(m)` for every
-  request (404s and 405s too), `r.useUnder(prefix, m)` / `r.useFnUnder(prefix, m)`
-  for paths under prefix; the first added runs outermost. In the
+  Next[A]): Result[Unit, Error]`, stateful `MiddlewareFn[A] = box fn(...)`,
+  and object-safe `HttpMiddleware[A]` interface; `next.run(app, rq, w)` runs
+  the rest. `r.use(m)` / `r.useFn(m)` / `r.useObj(box m)` for every request
+  (404s and 405s too), `r.useUnder(prefix, m)` / `r.useFnUnder(prefix, m)` /
+  `r.useObjUnder(prefix, box m)` for paths under prefix; the first added runs
+  outermost. In the
   library: `requestId` (16 random bytes in hex, or a trusted proxy's
   `X-Request-Id` of 1 to 64 token characters; sent back as
   `X-Request-Id`), `accessLog` (below), `securityHeaders`
@@ -1191,14 +1201,16 @@ let st = try http.serve(net.listen(":8080").expect("listen"), app, r, http.defau
   `rawTarget()`, `rawQuery()`, `client()` (the peer, or for a trusted proxy
   the rightmost untrusted `X-Forwarded-For` address), `note(key, value)`
   (a field for the access log), `serverStats()`, `stopServer()`. The body:
-  `read(mut &buf)` (streams; 0 at the end), `bytes(limit)`, `text(limit)`, and
+  `read(mut &buf)` (streams; 0 at the end), `readTo(mut &dst, limit)` (streams
+  to any `io.Write`), `bytes(limit)`, `text(limit)`, and
   `decodeBody(limit, &codecs)` (bounded `Content-Encoding` request decompression,
   413 past limit, 415 unsupported encoding, 400 corrupt payload), `bodyRead()`, `trailers()`. With `Expect:
   100-continue` the 100 is sent at the first read; a body nobody read is
   read and dropped up to `maxDrain`, else the connection closes.
 - `Response`: `status(code)`, `header(name, value)` (replaces),
   `addHeader` (adds: `Set-Cookie`), `trailer(name, value)`, `write(data)`,
-  `writeStr(s)`, `flush()`, `text(s)`, `json(s)`, `fail(code)` (the
+  `writeStr(s)`, `writeFrom(mut &src)` (streams from any `io.Read`),
+  `flush()`, `text(s)`, `json(s)`, `fail(code)` (the
   library's fixed body: the status line and the request id),
   `redirect(code, location)`, `startEvents()` and `event(name, data)`
   (server-sent events), `statusCode()`, `headWritten()`, `bodyBytes()`.
@@ -1676,6 +1688,13 @@ json.write(&out, &json.pretty())    // two spaces per level, newline at the end
 - **Writing.** `write(&j, &options)` returns the text;
   `writeTo(mut &sink, &j, &options)` streams it. `WriteOptions` has
   `indent`, `tab`, `sortKeys`, `ascii`, `raw` and `jqNumbers`.
+- **Direct serde, zero-alloc generation, and zero-DOM scanning.**
+  `encode[T: Serialize](&v)` / `encodePretty` and `decode[T: Deserialize](s)`
+  convert typed structs directly; `ByteWriter` and `appendQuoted`, `appendInt`,
+  `appendScaledInt`, `appendFloat` emit JSON directly into a buffer; and
+  `validateFast`, `skipValueAt`, `findField`, `findFieldBack`, `extractPath`,
+  `rawContains`, `eachScalar` scan raw JSON bytes with AVX2 without allocating
+  a DOM.
 - **Order.** `cmp` is jq's total order.
 
 **Tests:** `tests/run/json_*.lxl`, and `tests/jsonsuite.py`, which runs
@@ -1739,8 +1758,10 @@ that need one are skipped when it is not installed). Examples:
 
 - **sqldialect** (shared): `Value` (`Null Int Float Bool Text Bytes Dec`,
   `toStr` as an SQL literal), `DbError {code, state, msg}` (`"error 19:
-  UNIQUE constraint failed: t.id"`, `"error 7 (23505): duplicate key ..."`)
-  and the adapters' own codes `E_INPUT E_NULL E_TYPE E_NONFINITE E_INEXACT
+  UNIQUE constraint failed: t.id"`, `"error 7 (23505): duplicate key ..."`),
+  the polymorphic `Db` and `Rows` interfaces (satisfied by `sqlite`,
+  `postgres`, `sqlserver`, and `oracle`, with `queryRows`, `querySqlRows`,
+  `runSql`), and the adapters' own codes `E_INPUT E_NULL E_TYPE E_NONFINITE E_INEXACT
   E_DEC_* E_CLOSED E_LIMIT E_CANCELLED E_TIMEOUT E_PROTOCOL E_IO` (1000
   and up, above every SQLite and libpq code); `Sql` fragments (`sql(text)`, `add`, `arg(v)`, `of(parts, args)`,
   `render(dialect)` with `?`, `$n`, `@pn`, `:n` placeholders); `parseDecimal`, `decimalText`,

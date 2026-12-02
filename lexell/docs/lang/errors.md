@@ -155,8 +155,12 @@ fn main() {
 // error: try needs a function whose result type has an Err variant
 ```
 
-**`try: the error type <A> is not the Err type <B> of <f>`**. `try` does not
-convert errors. Convert with `mapErr`, or return the same type.
+**`try: the error type <A> is not the Err type <B> of <f>`**, and **`try: the error
+type <A> does not satisfy <I>: ...`**, **`try: cannot box error type <A> into
+box <I>: it holds borrows`**. `try` converts concrete errors only when the
+enclosing function returns `Result[T, box I]` (such as `Result[T, box Error]`)
+and `A` is a non-borrow type satisfying `I`. Otherwise convert with `mapErr` or
+`.context(...)`, or return the same error type.
 
 ```lxl
 type A = closed { X }
@@ -358,9 +362,10 @@ fn f(): int { return big(P{x: 1}, P{x: 2}).x }
 ```
 
 **`a borrow type (&str) cannot be a type argument (type parameter K): borrows
-are second class, and only a parameter declared K: borrow takes one`**. `Map`,
-`Set`, `Heap` and `task.Scope.start` take owned type arguments only; `Option`
-and `Result` take borrows. Store owned values (`w.clone()`) in the container.
+are second class, and only a parameter declared K: borrow takes one`**.
+`FastMap`, `SecureMap`, `HashMap`, `Set`, `Heap` and `task.Scope.start` take
+owned type arguments only; `Option` and `Result` take borrows. Store owned
+values (`w.clone()`) in the container.
 
 ```lxl
 fn f() { var m: FastMap[&str, int] = newFastMap() }
@@ -370,8 +375,9 @@ fn f() { var m: FastMap[&str, int] = newFastMap() }
 ## Closures and tasks
 
 **`a closure type cannot be stored: closures are second class (a parameter or a
-let)`**, and the same `cannot be a result`. A closure borrows its surroundings.
-Store a plain `fn(A): R` value instead.
+let)`**, and the same `cannot be a result`. A `&fn(A): R` closure borrows its
+surroundings. Store a plain `fn(A): R` value, or an escaping closure
+`box fn(A): R` (which moves or copies non-borrow captures), instead.
 
 ```lxl
 type H = record { f: &fn(int): int }

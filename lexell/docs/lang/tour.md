@@ -49,7 +49,9 @@ fn main() {
 `str` is an owned, immutable byte string; `&str` is a view (pointer and
 length). `s[a..b]` is always a view and `.clone()` makes an owned copy.
 `s += x` appends in place; `addByte`, `addInt`, `addLine`, `clear` and `bytes`
-make a string its own buffer. `s[i]` is a `byte`. SPEC 4.1.
+make a string its own buffer. `s[i]` is a `byte`. Interpolated strings
+`$"..."` (and multiline raw `` $`...` ``) embed `{expr}` (`Show`) or
+`{expr:spec}` checked at compile time. SPEC 2, 4.1.
 
 ```lxl
 fn main() {
@@ -59,6 +61,8 @@ fn main() {
     println(view)
     println(s[1])                      // a byte: 101
     let own = s[7..].clone()
+    let price = 12.50m
+    println($"{view}: ${price:.2f}")
     s.clear()                          // keeps the buffer
     s.addByte('x')
     s.addInt(42)
@@ -67,6 +71,7 @@ fn main() {
 }
 // expect: hello
 // expect: 101
+// expect: hello: $12.50
 // expect: x42world
 ```
 
@@ -104,8 +109,9 @@ fn main() {
 `record` is boxed and owned; `value record` is inline, and a copy type when all
 its fields are. A literal names every field. A receiver is `&T` to read,
 `mut &T` to write, or has no name for an associated function; methods are
-declared in the type's module. A type with no `eq`, `hash` or `toStr` of its
-own gets them derived. SPEC 4.3, 5.3, 7.4.
+declared in the type's module. A type without `drop` or borrows derives
+`eq`, `hash`, `fastHash`, `toStr`, `toData` (`Serialize`) and `fromData`
+(`Deserialize`) when its fields have them. SPEC 4.3, 5.3, 7.4.
 
 ```lxl
 type Point = value record { x: int; y: int }
@@ -136,8 +142,9 @@ type. A `match` covers every variant or ends in `else`; patterns are one level
 deep and fields bind by position. `if` and `match` are also expressions with
 one expression per branch. `Option` and `Result` are closed types whose
 variants (`Some`, `None`, `Ok`, `Err`) may be written bare. `try e` yields the
-`Ok` value, or returns the `Err` from a function with the same error type.
-SPEC 4.4, 7.6, 8.
+`Ok` value, or returns the `Err` when the enclosing function has the same error
+type—or automatically boxes any non-borrow `E: Error` into `Result[_, box Error]`
+(or any `box I`). SPEC 4.4, 7.6, 8.
 
 ```lxl
 import "strings"
@@ -157,15 +164,22 @@ fn twice(s: &str): Result[int, strings.ParseError] {
     return Ok(n * 2)
 }
 
+fn twiceAny(s: &str): Result[int, box Error] {
+    let n = try strings.parseInt(s).context("bad count")
+    return Ok(n * 2)
+}
+
 fn main() {
     println(area(&Shape.Rect{w: 2, h: 3}))
     println(twice("21").unwrapOr(0))
     println(twice("x").isErr())
+    println(twiceAny("x").isErr())
     let n = 5
     println(match n { 0 { "none" } 1, 2 { "few" } else { "many" } })
 }
 // expect: 6
 // expect: 42
+// expect: true
 // expect: true
 // expect: many
 ```
@@ -174,14 +188,18 @@ fn main() {
 
 A generic body sees only what its constraints promise. An unconstrained `T` is
 owned and has no methods; `copy` allows copies (a `str` is not a copy type).
-An interface lists method signatures over `Self`, is satisfied structurally and
-is used only as a constraint. The prelude has `Eq`, `Ord`, `Hash`, `Show` and
-`Clone`. SPEC 5.4, 6.
+An interface lists method signatures over `Self` and is satisfied structurally.
+Object-safe interfaces (methods taking `&Self` or `mut &Self` with no `Self` in
+parameters or results) also work as dynamic values: `box I` (owned), `&I`, and
+`mut &I`. The prelude has `Eq`, `Ord`, `Hash`, `FastHash`, `KeyHash`, `Map`,
+`Show`, `Error`, `Clone`, `Serialize` and `Deserialize`. SPEC 5.4, 6.
 
 ```lxl
 type HasArea = interface { fn (&Self) area(): int }
 type Sq = value record { s: int }
 fn (q: &Sq) area(): int { return q.s * q.s }
+type Boxed = record { w: int; h: int }
+fn (b: &Boxed) area(): int { return b.w * b.h }
 
 fn total[T: HasArea](xs: &[]T): int {
     var t = 0
@@ -195,24 +213,31 @@ fn main() {
     let xs: []Sq = [Sq{s: 2}, Sq{s: 3}]
     println(total(&xs))
     println(largest(3, 9))
+    let shapes: []box HasArea = [Sq{s: 3}, Boxed{w: 2, h: 5}]
+    println(shapes[0].area() + shapes[1].area())
 }
 // expect: 13
 // expect: 9
+// expect: 19
 ```
 
 ## Closures
 
-`&fn(A): R` is a closure: a borrow of the surrounding locals. It is a
-parameter or a `let`, never a field, a result or a task argument. It assigns
-only to captured `var`s. Its types may be left out when the callee declares
-them, and a named function converts to one. `fn(A): R` is a plain function
-value. SPEC 4.6.
+`&fn(A): R` is a zero-allocation borrowed closure: a parameter or a `let`,
+never a field or result. `box fn(A): R` is an owned, escaping closure that
+moves or copies its captures onto the heap (it cannot capture borrows) and can
+be stored, returned, and coerced to `&fn(A): R`. A plain function value has
+type `fn(A): R`. SPEC 4.6.
 
 ```lxl
 fn apply(xs: &[]int, f: &fn(int): int): []int {
     var out: []int = []
     for x in xs { append(mut &out, f(x)) }
     return out
+}
+
+fn makeAdder(k: int): box fn(int): int {
+    return fn(x) { return x + k }
 }
 
 fn double(x: int): int { return x * 2 }
@@ -222,10 +247,11 @@ fn main() {
     var calls = 0
     let xs: []int = [1, 2, 3]
     let a = apply(&xs, fn(x) { calls += 1; return x + k })
-    println(a[2] + apply(&xs, double)[2])
+    let add5 = makeAdder(5)
+    println(a[2] + apply(&xs, double)[2] + add5(1))
     println(calls)
 }
-// expect: 19
+// expect: 25
 // expect: 3
 ```
 
@@ -264,10 +290,10 @@ fn main() {
 
 A `&T` parameter takes the argument with no `&` written; a `mut &T` parameter
 needs `mut &x`, and `x` must be a `var`. A borrow freezes what it borrows until
-its last use. Borrows are second class: parameters, `let`s, results and fields
-of value records, never globals. A function that returns a borrow returns one of
-its parameters'. A string literal is a view with no root and may go anywhere.
-SPEC 7.5, 10.
+its last use. Borrows are second class: parameters, `let`s, shared-borrow
+`var`s, results, array elements, and fields of records or closed types, never
+globals. A function that returns a borrow returns one of its parameters'. A
+string literal is a view with no root and may go anywhere. SPEC 7.5, 10.
 
 ```lxl
 type Tok = value record { text: &str; n: int }
@@ -377,4 +403,27 @@ fn main() {
     println(labs(-5))
 }
 // expect: 5
+```
+
+## Maps and explicit SIMD
+
+The prelude provides `FastMap[K: Eq + FastHash, V]` (FxHash, for trusted keys),
+`SecureMap[K: Eq + Hash, V]` (keyed SipHash-1-3, for untrusted keys), and
+`HashMap[K, V, H]` behind the `Map[K, V]` interface. Explicit 256-bit AVX2 SIMD
+uses `vector[T]` (`float`, `int`, `i32`, `byte`) and `V.chunks(xs[, mut &i])`.
+
+```lxl
+type VI = vector[int]
+
+fn main() {
+    var m: FastMap[str, int] = newFastMap()
+    m.put("ok", 1)
+    let xs: []int = [10, 20, 30, 40, 5]
+    var i = 0
+    var acc = VI.zero()
+    for v in VI.chunks(&xs, mut &i) { acc = acc +% v }
+    let tail = VI.loadPartial(&xs, i, 0)
+    println($"{m.at("ok")} {(acc +% tail).sum()}")
+}
+// expect: 1 105
 ```

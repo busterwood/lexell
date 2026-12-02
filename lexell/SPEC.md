@@ -15,8 +15,9 @@ separate decision from the user; they are the ones to revisit first.
 - One owner per value, borrows that cannot outlive their owner, no collector.
   Copy types are copied; every other type is moved.
 - Generics from day one. The compiler knows primitives, arrays, strings,
-  borrows and function values. Option, Result, Decimal, Money, Map and the
-  formatting functions are library code.
+  borrows, function values, boxed interface/closure values, and SIMD vectors.
+  Option, Result, Decimal, Money, HashMap/FastMap/SecureMap and the formatting
+  functions are library code.
 - Generic code is checked once, where it is written. A generic body may use
   only what its constraints promise, and code generation is per instance.
 - Each module is parsed to a tree, checked, then compiled in one walk per
@@ -78,8 +79,10 @@ interface let match mut never once pub record return true try type value var
 while
 ```
 
-`value` is reserved only before `record` and `closed`. `copy` and `Self` are
-names with a fixed meaning in constraint and interface positions.
+`value` is reserved only before `record` and `closed`. `rc` and `box` are
+contextual keywords before types (`rc T`, `box I`, `box fn(...)`, and
+`box fn(...) { ... }`). `copy` and `Self` are names with a fixed meaning in
+constraint and interface positions.
 
 ## 3. Grammar
 
@@ -112,9 +115,10 @@ constdecl   = "const" IDENT [ ":" type ] "=" expr sep ;
 globaldecl  = "var" IDENT ":" type "=" expr sep
             | "var" IDENT ":" "once" type sep ;
 externdecl  = "extern" STRING "fn" IDENT "(" [ params [ "," "..." ] ] ")"
-              [ ":" type ] [ "as" STRING ] [ "blocking" ] sep ;
+              [ ":" type ] [ "as" STRING ] [ "blocking" | "pure" ] sep ;
 
 type        = "never" | "&" type | "mut" "&" type | "[]" type
+            | "rc" type | "box" type | "vector" "[" type "]"
             | "&" "fn" "(" [ type { "," type } ] ")" [ ":" type ]  (* closure *)
             | "&" "[" type "]" | "mut" "&" "[" type "]"     (* slices *)
             | [ "extern" ] "fn" "(" [ type { "," type } ] ")" [ ":" type ]
@@ -152,13 +156,14 @@ unary       = ( "-" | "!" | "~" | "&" | "mut" "&" | "try" ) unary | postfix ;
 postfix     = primary { "." IDENT [ targs ] | "[" index "]" | "(" [ args ] ")" } ;
 index       = expr | [ expr ] ".." [ expr ] ;
 args        = expr { "," expr } ;
-primary     = INT | FRACTION | CHAR | STRING | RAWSTRING | "true" | "false"
+primary     = INT | FRACTION | CHAR | STRING | RAWSTRING | INTERPSTRING
+            | "true" | "false"
             | qualname [ targs ] [ "{" [ inits ] "}" ]
             | "[" [ args ] "]"
             | "(" expr ")"
             | ifexpr
             | "match" expr "{" { arm(branch) } [ "else" branch ] "}"
-            | "fn" "(" [ lparam { "," lparam } ] ")" [ ":" type ] block ;  (* closure *)
+            | [ "box" ] "fn" "(" [ lparam { "," lparam } ] ")" [ ":" type ] block ;  (* closure *)
 ifexpr      = "if" expr branch "else" ( branch | ifexpr ) ;
 branch      = "{" ( expr | "return" [ expr ] | "break" | "continue" ) "}" ;
 lparam      = IDENT [ ":" type ] ;
@@ -328,10 +333,10 @@ A variant with positional fields is built like a call, `Expr.Num(3)`,
 
 `&T` borrows a `T` for reading; `mut &T` borrows it for writing. A borrow is
 second class (section 10): it can be the type of a parameter, a receiver, a
-`let`, a function result, a field of a value record or value closed type, an
-array element, or a type argument of a parameter declared `borrow` (section
-6.1). Such a record, closed type or array *holds borrows*, and is second class
-too. Section 10 has the rules.
+`let`, a shared-borrow `var` (rule 7), a function result, a field of a record
+or closed type (boxed or value), an array element, or a type argument of a
+parameter declared `borrow` (section 6.1). Such a record, closed type or array
+*holds borrows*, and is second class too. Section 10 has the rules.
 
 A borrow is never rebound. Reading a borrow reads the value it points to;
 assigning to a `mut &T` variable writes through it, and so does assigning to
@@ -486,6 +491,44 @@ Every box is freed with its last handle, without a collector. Counts are not
 atomic, so a `par.map` closure may read through a handle but not share or
 drop one: the kernel check refuses it (design/parallel.md).
 
+### 4.10 SIMD vectors: vector[T]
+
+`vector[T]` is a 256-bit AVX2 SIMD vector type for `T` in `float` (4 lanes),
+`int` (4 lanes), `i32` (8 lanes), or `byte` (32 lanes). Vectors are copy types
+and may appear as locals, parameters, and return types; using `vector[T]` in a
+field, array, slice, global, borrow, `box`, or generic type argument is a
+compile error.
+
+- **Associated constants and constructors.** `V.lanes` is the lane count (`int`).
+  `V.zero()` returns all-zero lanes; `V.splat(x)` broadcasts scalar `x` to all
+  lanes; `V.load(p, i)` loads `V.lanes` elements from an array, slice, or
+  `&str` (`vector[byte]`) starting at checked index `i` (exit 3 if fewer than
+  `V.lanes` elements remain); `V.loadPartial(p, i, fill)` loads up to `V.lanes`
+  remaining elements from `i` and fills trailing lanes with `fill`;
+  `V.tailMask(n)` returns a `u64` bitmask with the low `clamp(n, 0, V.lanes)`
+  bits set.
+- **Widening loads.** `vector[int]` and `vector[i32]` provide `loadU8(p, i)`,
+  `loadU16(p, i)`, and `loadI16(p, i)` over `[]byte`/`&[byte]`/`&str`, and
+  `vector[int]` provides `loadU32(p, i)` and `loadI32(p, i)`.
+- **Vector loops.** `for v in V.chunks(xs)` and `for v in V.chunks(xs, mut &i)`
+  iterate over full `V.lanes`-element chunks of `xs` (starting at `0` or `i`,
+  advancing `i` by `V.lanes` per iteration so `i` holds the tail offset after
+  the loop) while freezing `xs` (and `i`) for the loop body.
+- **Operators and methods.**
+  - `vector[float]` supports `+`, `-`, `*`, `/`, unary `-`, `fma(b, c)`,
+    `sqrt()`, and `abs()`.
+  - `vector[int]`, `vector[i32]`, and `vector[byte]` support wrapping `+%` and
+    `-%`, `*%` (`vector[i32]` only), bitwise `& | ^ ~`, and `<< >>` by an `int`
+    shift count (arithmetic right shift for `int`/`i32`, logical for `byte`).
+  - Comparisons (`== != < <= > >=`) yield a mask vector (`vector[int]` for
+    `vector[float]`, otherwise the same vector type) with all-ones or all-zeros
+    lanes, supporting `.bitmask(): u64`, `.any(): bool`, `.all(): bool`, and (on
+    integer/byte masks) `.select(whenTrue, whenFalse)`.
+  - All vector types support `store(mut dst, i)`, `storePartial(mut dst, i)`,
+    `lane(k)` (bounds-checked), `sum()`, `reduceMin()`, `reduceMax()`,
+    `min(other)`, and `max(other)`; `vector[byte]` also provides `shuffle(idx)`
+    (16-byte in-lane table lookup, `vpshufb`).
+
 ## 5. Declarations and modules
 
 ### 5.1 Modules
@@ -588,7 +631,7 @@ record it creates, and be passed down by borrow.
 ```lxl
 fn gcd(a: int, b: int): int { ... }
 fn (p: &Point) norm2(): int { return p.x * p.x + p.y * p.y }
-fn (m: mut &Map[K, V]) put(k: K, v: V) { ... }
+fn (m: mut &HashMap[K, V, H]) put(k: K, v: V) { ... }
 fn (USD) code(): str { return "USD" }        // associated function
 fn (Decimal) parse(s: str): Result[Decimal, str] { ... }
 ```
@@ -596,9 +639,9 @@ fn (Decimal) parse(s: str): Result[Decimal, str] { ... }
 - A receiver is a value (`p: T`), a borrow (`p: &T`) or a mutable borrow
   (`p: mut &T`). A receiver with no name declares an associated function,
   called as `T.name(...)` or, on a type parameter, `C.name(...)`.
-- The type parameters of a generic receiver type (`Map[K, V]`) are declared
+- The type parameters of a generic receiver type (`HashMap[K, V, H]`) are declared
   by the receiver and are in scope in the method. The receiver may add
-  constraints for that method only: `fn (m: &Map[K, V: copy]) get(k: &K): Option[V]`
+  constraints for that method only: `fn (m: &HashMap[K, V: copy, H]) get(k: &K): Option[V]`
   exists only on instances whose `V` is a copy type.
 - Methods may be declared only in the module that declares the type. `std`
   declares the methods of the primitive types.
@@ -661,8 +704,8 @@ and display interfaces for the primitive types.
 ### 6.1 Parameters and constraints
 
 Functions and types take type parameters: `fn max[T: Ord + copy](a: T, b: T): T`,
-`type Map[K: Eq + Hash, V] = record { ... }`. A constraint is an interface,
-possibly generic (`T: Into[str]`), `copy`, or `borrow`.
+`type FastMap[K: Eq + FastHash, V] = HashMap[K, V, FastHasher[K]]`. A constraint
+is an interface, possibly generic (`T: Into[str]`), `copy`, or `borrow`.
 
 `borrow` (`type Option[T: borrow]`) lets the parameter take a type argument
 that holds borrows (section 10): `Option[&str]`, or `[]Token` with
@@ -670,8 +713,8 @@ that holds borrows (section 10): `Option[&str]`, or `[]Token` with
 `borrow` takes one. In the body a value of such a parameter is treated as
 holding borrows, and a type with such a parameter as one that may: it follows
 the rules of section 10 and cannot have a `drop` method. `std`'s `Option` and
-`Result` take `borrow` parameters; its heap containers (`Map`, `Set`, `Heap`)
-and `task.Scope.start` do not. A `borrow` parameter may also be constrained
+`Result` take `borrow` parameters; its heap containers (`FastMap`, `SecureMap`,
+`HashMap`, `Set`, `Heap`) and `task.Scope.start` do not. A `borrow` parameter may also be constrained
 by an interface (`I: borrow + Iter[X]`), so adapters over iterators can be
 written; a type argument named only in another parameter's constraint is not
 inferred. A method on a generic type inherits `borrow` for any bare receiver
@@ -728,7 +771,8 @@ generic function that instantiates itself with a larger type (`f[T]` calling
 - `<< >>` take a shift count of type `int`; a count outside 0 to width-1
   stops the program. `>>` is arithmetic on signed types. Bits shifted out of
   `<<` are lost.
-- `& | ^ ~` are bitwise.
+- `& | ^ ~` are bitwise. `int`, `u64`, `i32`, and `u32` also provide
+  `trailingZeros(): int`, `leadingZeros(): int`, and `countOnes(): int`.
 - Both operands of a binary operator must have the same type; there are no
   implicit conversions. An integer literal takes the type its context expects,
   or `int`, and must fit it. In a binary operator, a literal operand takes the
@@ -815,7 +859,8 @@ arrays `[]T` also derive `toData` and `fromData` when `T` does):
   `{"V": payload}`, multi-field positional variants to `{"V": [...]}` and
   named-field variants to `{"V": {...}}`. A declared method always wins.
 
-So such a type satisfies `Eq`, `Hash` and `Show`, can be a `Map` key and can
+So such a type satisfies `Eq`, `Hash`, `FastHash`, `Show`, `Serialize`, and
+`Deserialize`, can be a `FastMap`/`SecureMap` key, can be serialized, and can
 be printed. A shared borrow `&U` satisfies the interfaces `U` satisfies,
 except one whose methods take `mut &Self`: its methods are `U`'s, on the
 borrowed value (so a `[]&str` can be sorted with `sort`). A declared method always wins. `cmp` is not derived: an order by
@@ -1399,9 +1444,9 @@ compiler small. None of them needs a change to the rules above.
   owned globals and borrows of them.
 - **Templates** (sql, html): to be a desugaring onto a library protocol.
 - **Concurrency beyond tasks**: tasks, futures, promises and shared values
-  inside a process, parking sockets and timers, and C calls on helper
-  threads (`blocking`, section 12) are in section 16; several processes for
-  several cores are planned ([design/concurrency.md](design/concurrency.md)).
+  inside a process, parking sockets and timers, C calls on helper threads
+  (`blocking`, section 12), and multi-process workers (`task.workers`) are in
+  section 16 ([design/concurrency.md](design/concurrency.md)).
   Lexell code has no threads (the helper threads run only C) but for
   `par.map`'s pool, whose threads run only closures the compiler has proved
   pure (section 16): a shared-nothing decision, for safety and for
@@ -1544,13 +1589,14 @@ loop for sockets (`net`) and timers. The rules the language relies on:
   microseconds, `0` never, `aN` adapts up to N. Observable behaviour is the
   same either way; only CPU time and latency change.
 - `par.map(xs, f)` (`lib/par.lxl`; design/parallel.md) gives what a loop of
-  `f` over `xs` would, in order, computed on a pool of `LXL_PAR` threads.
+  `f` over `xs` would, in order, computed on a pool of `LXL_PAR` threads
+  (`par.threads()` returns the thread count it will use).
   The calling task parks until the items are done, and is not cancellable
   meanwhile. `f` must be written at the call (a closure or a named
   function) and may not change what it captures. Everything `f` can reach,
   after instantiation, must be a kernel: no I/O, no park, no `var` or
-  `once` global, and no extern other than the maths functions and those
-  declared `pure` (section 12). A call
+  `once` global, and no extern other than the maths functions, float
+  bit-casts, and those declared `pure` (section 12). A call
   through a function value counts every function of its type whose address
   is taken. A function whose result is `never` may write to stderr and exit.
   Otherwise the call is a compile error naming the chain of calls. A trap in

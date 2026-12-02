@@ -3,8 +3,11 @@
 Lexell is a systems language with single ownership, `&T` borrows, no garbage
 collector and generics. Source files end in `.lxl`.
 
-Decimal, money, `Option`, `Result` and the containers are library code, not
-compiler features. Checked handles (`^T`) are planned.
+`Option`, `Result`, `Error`, `Decimal`, `Money`, `FastMap`, `SecureMap`,
+`HashMap`, `Map`, `Serialize`/`Deserialize`, `vector[T]`, and the formatting
+functions are implemented in the standard library with compiler support where
+needed (borrow types, `try` auto-boxing, `$"..."` interpolation, derived
+traits, `box I`/`box fn`, and SIMD lowering).
 
 ## How the compiler works
 
@@ -31,7 +34,7 @@ It is retired in [../archive/obx-ref/](../archive/obx-ref/README.md).
 | [PLAN.md](PLAN.md) | the stages, their gates and state |
 | [compiler/](compiler/README.md) | the compiler, and its C seed |
 | [lib/](lib/README.md) | the library, one module per file |
-| [cmd/](cmd/README.md) | programs: eza, the coreutils subset, grep, zoxide, jq, redis-cli, cmark, an HTTP server and its load client, tlsbench |
+| [cmd/](cmd/README.md) | programs: eza, the coreutils subset, grep, zoxide, jq, redis-cli, cmark, an HTTP server and its load client, tlsbench, lexdb, lexmigrate |
 | [tests/](tests/README.md) | the test suites and their runners |
 | [bench/](bench/README.md) | benchmarks, native against C |
 | [design/](design/) | design notes, one per stage or subsystem |

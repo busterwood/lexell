@@ -34,7 +34,7 @@ C's `int` is `i32` and `long` is `int`, and nothing converts on its own:
 | parameter | integers, `float`, `bool`, `ptr`; `mut &ptr` and `mut &int` (out parameters); `&str`; `&[]T`, `mut &[]T`, `&[T]`, `mut &[T]` for integer, `float` and `ptr` elements (`bool` read-only); `extern fn(...)` |
 | result | integers, `float`, `bool`, `ptr`, `str`, or none |
 
-A record, a closure, a `Map` or an owned `str` parameter is a compile error. A
+A record, a closure, a `box` value, a `vector[T]`, a map or an owned `str` parameter is a compile error. A
 `str` parameter is refused with `extern parameter s is read by C: declare it
 &str`, because C cannot take ownership of a Lexell string.
 

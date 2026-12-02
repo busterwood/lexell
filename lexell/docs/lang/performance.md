@@ -56,8 +56,8 @@ LXL_HASH_SEED=1 perf stat -e instructions:u ./prog_new
 ```
 
 User-mode instruction counts repeat to within about 100 instructions when both
-builds run with `LXL_HASH_SEED=1` (a fixed hash key; `Map` iteration order
-never depends on it). Times spread by percents between runs of one binary.
+builds run with `LXL_HASH_SEED=1` (a fixed hash key; `FastMap` and `SecureMap`
+iteration order never depends on it). Times spread by percents between runs of one binary.
 Judge a change to what the code does (fewer checks, a better algorithm, fewer
 copies) by instructions, and require cycles to agree in sign.
 [HISTORY.md](../../../HISTORY.md), "Judging a pass", gives the rule for keeping

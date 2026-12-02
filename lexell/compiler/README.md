@@ -50,10 +50,12 @@ the ones a built program reads at run time).
 | `kernel.lxl` | 367 | the purity check of par.map's closures after instantiation, with the chain of calls, and the kernel marks (design/parallel.md 2.5) |
 | `borrow.lxl` | 418 | borrow inference for str parameters before the inliner: a function's body that only reads a str parameter becomes f_b, called with no count where its argument is a copy of a stable local; f a wrapper (design/borrow-inference.md); `-O` only |
 | `rcstat.lxl` | 220 | `LXL_RCSTAT=1`: str dups and drops counted by kind at run time, to measure borrow inference (design/borrow-inference.md) |
-| `opt.lxl` | 1,202 | inlining in the IR before the native backend: small functions of the program in place of their calls, value records read by fields made their fields, functions no longer named dropped (design/native.md, section 4) |
+| `opt.lxl` | 1,202 | inlining in the IR before the native backend: small functions of the program in place of their calls, closure specialization, devirtualization, value records read by fields made their fields, functions no longer named dropped (design/native.md, section 4) |
+| `bfold.lxl` | 236 | branch folding and constant/vtable branch simplification in the IR (`-O` only) |
 | `loops.lxl` | 2,413 | loop optimizations in the IR before the native backend: array headers read before loops that cannot change them, bounds and overflow checks proved by facts (conditions, passed checks, induction variables), stored elements forwarded (design/native.md, sections 4 and 8); `-O` only |
 | `cse.lxl` | 547 | loads and checked element addresses reused along straight runs, before the native backend (design/native.md, section 4); `-O` only |
 | `linrec.lxl` | 329 | a recursion that sums (`v + f(next)`, a constant at the end) as a loop, the recursion kept for a list whose sum overflows or has values of both signs; before opt, `-O` only (design/opt-experiments.md 40) |
+| `fvec.lxl` | 1,428 | pairwise floating-point loop fission and 4-wide AVX2 vectorization (`-O` only) |
 | `lvec.lxl` | 417 | element-wise loops of floats four lanes at a time (AVX), behind a guard that the arrays written are each other array or apart from it: the same doubles, bit for bit; `-O` only (design/opt-experiments.md 39) |
 | `x64gen.lxl` | 3,305 | the x86-64 target: instruction selection, locals in registers, the runtime's checks inline, SysV ABI, frames, the link with the runtime (its sections the program reaches) and (dynamic linking) the imports and GOT |
 | `x64.lxl` | 808 | the x86-64 encoder (and `--encode-test`), a store-load peephole |
@@ -105,9 +107,9 @@ The reasons:
 
 The cost is that field names are positional (`a`, `b`, ...) and the kinds are
 not checked by the type system; accessor functions per kind can be added when
-sema needs them. Kinds are `int` constants rather than a closed type because
-`match` arms cannot name constants and a closed type of ~55 payload-free
-variants would need an `eq` method or a `match` for every comparison.
+sema needs them. Kinds remain `int` constants (originally chosen before
+constant `match` arms and derived `eq` on closed types existed) rather than a
+~55-variant closed type.
 
 **Tokens** are value records `{k, op, line, s, v}`. Names, keywords and
 symbols share their bytes with the source (a substring is not a copy), as do
@@ -159,8 +161,8 @@ with what their holes stand for, to `lower`, which builds the IR: a type hole
 is a C type name (`S3_foo*`, `fn5`) that lower resolves, and a flat line
 stream (`if (c) {`, `} else {`, `}`) is read back into nested statements.
 Both backends start from the IR: `cgen` prints it as C, `x64gen` compiles it.
-The driver runs gcc with `system()` (an extern; the library has no process
-spawning) on shell-quoted words, in a `mkdtemp` directory.
+The driver runs gcc with `system()` (an extern; written before `lib/proc.lxl`
+existed) on shell-quoted words, in a `mkdtemp` directory.
 
 **Tasks** (SPEC 16) are library code (`lib/task.lxl`) over runtime helpers
 in both runtimes; the compiler knows four things. A module loaded from a
@@ -198,11 +200,9 @@ blocks and each task's park location, for the exit 13 and 14 messages.
   compiler change; the gate fails while the seed is stale. A language change
   the compiler's own source uses takes two rounds: implement it and reseed,
   then use it.
-- Speed: the compiler itself to C (`--emit-c`) in 0.30 s, to a complete
-  native executable in 0.51 s (best of 11, one core), with the native
-  out/lxlc; the gcc build of the seed is level with it (0.30 s and
-  0.51 s, 2026-11-24).
-  A C build is then mostly gcc (9 s for the compiler).
+- Speed: the compiler builds itself natively in ~0.89 s at fixed 3.8 GHz
+  ([../../PERFORMANCE.md](../../PERFORMANCE.md); ~0.51 s with boost enabled,
+  2026-11-24). A C build is then mostly gcc (9 s for the compiler).
 - By default `lxlc` writes an x86-64 ELF without gcc (design/native.md);
   `--c` selects the C backend. The native output is static, or dynamically linked when the program calls C
   functions the native runtime does not have (libm, sqlite3, pq, ...). The

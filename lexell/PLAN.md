@@ -1,4 +1,10 @@
-# Lexell plan
+# Lexell plan (historical record, Nov 2–8 2026)
+
+> **Note:** This file is the historical stage plan and backlog from Nov 2–8, 2026
+> (several deferred/planned items here—such as interface values, escaping
+> closures, derived `eq`/`hash`, `FastMap`/`SecureMap`, and replacing `StrBuf`—have
+> since landed). For the current language and library, see
+> [SPEC.md](SPEC.md) and [lib/README.md](lib/README.md).
 
 The stages come from section 7 of
 [generic-core-rethink.md](design/generic-core-rethink.md). The user set

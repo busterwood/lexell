@@ -202,12 +202,14 @@ meanwhile (`lib/sqlite.lxl` registers `sqlite3_interrupt`).
 
 `par.map(&xs, f)` gives what a loop of `f` over `xs` would, in order, computed
 on `LXL_PAR` pool threads (default: the CPUs the process may use, less one, at
-most 64; `0` runs it as a loop on the calling thread). The calling task parks
+most 64; `0` runs it as a loop on the calling thread; `par.threads()` returns the
+count it will use without starting the pool). The calling task parks
 and cannot be cancelled meanwhile. A trap in `f` stops the program as in a loop.
 `f` is written at the call, as a closure or a function's name, may read what it
 captures and never change it, and must be a kernel: it and everything it can
 reach do no I/O, no park, touch no `var` or `once` global, and call no extern
-except the maths functions and those declared `pure`. A function whose result is
+except the maths functions, float bit-casts (`math.bitsOf`/`fromBits`), and
+those declared `pure`. A function whose result is
 `never` may print and exit. The compiler checks this after instantiation and
 names the chain of calls (`the closure is not a kernel: it can reach the global
 hits`). It also refuses a closure that assigns a captured variable and one

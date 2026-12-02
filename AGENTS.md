@@ -90,26 +90,36 @@ It prints `line 2: bad qty x` to stderr and `total 7.00` to stdout.
    associated function. They can only be declared in the type's own module.
 9. **Generics see only their constraints:** `fn max[T: Ord + copy](a: T, b: T): T`.
    An unconstrained `T` is owned and has no methods. Interfaces are
-   structural and are used only as constraints; there are no interface values.
-10. **Closures (`&fn(...)`) are borrows.** They can be parameters and `let`s
-    but cannot be stored, returned or sent to a task. Tasks take a plain `fn`
-    value and an owned argument.
+   structural; object-safe interfaces can also be used as dynamic values
+   (`box I`, `&I`, `mut &I`).
+10. **Closures:** `&fn(...)` is a zero-allocation borrowed closure (parameters
+    and `let`s only). Escaping closures (`box fn(...)`) own their captures on
+    the heap and can be stored and returned. Tasks (`task.Scope.start`/`spawn`)
+    still take a plain `fn` value and an owned argument.
 11. **Arithmetic is checked.** Overflow, division by zero, an out-of-range
     index and a lossy conversion stop the program (`Lexell: ... at file:line`,
     exit 10 or 3). `+% -% *%` wrap. There are no implicit conversions:
     `int(b)`, `byte(n)`, `float(n)`.
-12. **Errors are values:** return `Result[T, E]` with a `closed` error type
-    and propagate with `try e` (the function's `E` must be the same type).
-    `panic` is for bugs, not input.
-13. **You cannot move out of a field, an element or a borrow.** Use
+12. **Errors are values:** return `Result[T, E]` (with a `closed` error type or
+    `box Error`) and propagate with `try e`. `try` matches identical error
+    types and automatically boxes any non-borrow `E: Error` into `box Error`
+    (or any `box I`); `Result.context` wraps with call-site info. `panic` is
+    for bugs, not input.
+13. **You cannot move out of a field, an element or a borrow** (except a field
+    of a temporary or last-use local record without `drop`). Use
     `replace(mut &p, v)`, `swap`, `pop` or `move(x)`.
 14. **`if` and `match` expressions have one expression per branch**, in
     braces: `let k = if a { 1 } else { 2 }`.
 15. **Imports:** `import "strings"` names a library module, used qualified
     (`strings.split`). A program's own modules are `import "./ast"`. The
-    prelude (`lib/std.lxl`: `Option`, `Result`, `println`, `Map`, `sort`, ...)
-    needs no import.
-16. **The compiler stops at the first error** and prints `file:line: message`.
+    prelude (`lib/std.lxl`: `Option`, `Result`, `Error`, `println`,
+    `FastMap`, `SecureMap`, `Map`, `sort`, ...) needs no import.
+16. **Interpolated strings & derived traits:** `$"x={x:.2f}"` (and raw
+    `` $`...` ``) formats `Show` values and type-checked specs at compile time.
+    Records and closed types without `drop` or borrows automatically derive
+    `Eq`, `Hash`, `FastHash`, `Show`, `Serialize`, and `Deserialize` when
+    their fields have them. Explicit SIMD uses `vector[T]` and `V.chunks`.
+17. **The compiler stops at the first error** and prints `file:line: message`.
     Messages usually say what to write instead; read them literally.
 
 ## Build, run, test
