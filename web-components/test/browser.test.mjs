@@ -496,7 +496,7 @@ async function runTests() {
     assert.ok(virtualChecks.domCountMid > 5 && virtualChecks.domCountMid < 60);
     assert.ok(virtualChecks.firstVisibleId > 4000 && virtualChecks.firstVisibleId < 6000, `Expected mid-table row, got ${virtualChecks.firstVisibleId}`);
 
-    console.log('4. Testing <split-pane> keyboard resize and bounds...');
+    console.log('4. Testing <split-pane> keyboard resize, anchor="secondary", collapsed, and bounds...');
     const splitChecks = await evalJs(cdp, sessionId, `(() => {
       const sp = document.getElementById('sp1');
       const div = sp.shadowRoot.querySelector('.divider');
@@ -506,11 +506,24 @@ async function runTests() {
       const clampedMin = sp.size;
       sp.size = 900; // clamp to max=400
       const clampedMax = sp.size;
-      return { afterRight, clampedMin, clampedMax };
+
+      sp.setAttribute('anchor', 'secondary');
+      div.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', shiftKey: true, bubbles: true }));
+      const secAfterLeft = sp.size;
+      div.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      const secAfterRight = sp.size;
+      sp.collapsed = true;
+      const collapsedCols = sp.style.gridTemplateColumns;
+      sp.collapsed = false;
+      sp.removeAttribute('anchor');
+      return { afterRight, clampedMin, clampedMax, secAfterLeft, secAfterRight, collapsedCols };
     })()`);
     assert.equal(splitChecks.afterRight, 260);
     assert.equal(splitChecks.clampedMin, 150);
     assert.equal(splitChecks.clampedMax, 400);
+    assert.equal(splitChecks.secAfterLeft, 400); // clamped at max=400 (ArrowLeft expands secondary)
+    assert.equal(splitChecks.secAfterRight, 388); // ArrowRight shrinks secondary by 12
+    assert.equal(splitChecks.collapsedCols, '1fr');
 
     console.log('5. Testing <execution-plan> for SQL Server XML, PostgreSQL JSON, and Oracle DBMS_XPLAN...');
     const planChecks = await evalJs(cdp, sessionId, `(async () => {

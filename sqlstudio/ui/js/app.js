@@ -57,6 +57,7 @@ const el = {
   btnRoLock: document.getElementById('btn-ro-lock'),
   tranBadge: document.getElementById('tran-badge'),
   btnTheme: document.getElementById('btn-theme'),
+  aiSplit: document.getElementById('ai-split'),
   aiChatPane: document.getElementById('ai-chat-pane'),
   aiChat: document.getElementById('ai-chat'),
   editorResultsWrap: document.getElementById('editor-results-wrap'),
@@ -794,12 +795,15 @@ el.btnTheme.addEventListener('click', () => {
 });
 
 el.btnAiChat.addEventListener('click', () => {
-  const hidden = el.aiChatPane.classList.toggle('hidden');
-  el.btnAiChat.classList.toggle('active', !hidden);
-  if (!hidden) syncAiChatContext();
+  const open = el.aiSplit.hasAttribute('collapsed');
+  el.aiSplit.toggleAttribute('collapsed', !open);
+  el.aiChatPane.classList.toggle('hidden', !open);
+  el.btnAiChat.classList.toggle('active', open);
+  if (open) syncAiChatContext();
 });
 
 el.aiChat?.addEventListener('close-request', () => {
+  el.aiSplit.setAttribute('collapsed', '');
   el.aiChatPane.classList.add('hidden');
   el.btnAiChat.classList.remove('active');
 });

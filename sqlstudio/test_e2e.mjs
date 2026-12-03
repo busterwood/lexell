@@ -159,11 +159,15 @@ async function main() {
       const planDefined = Boolean(customElements.get('execution-plan'));
       const chatDefined = Boolean(customElements.get('ai-sql-chat'));
 
-      // Toggle AI Chat panel open and closed cleanly
+      // Toggle AI Chat panel open, resize it via splitter, and close cleanly
       document.getElementById('btn-ai-chat').click();
       const chatOpened = !document.getElementById('ai-chat-pane').classList.contains('hidden');
+      const aiSplit = document.getElementById('ai-split');
+      aiSplit.shadowRoot.querySelector('.divider').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', shiftKey: true, bubbles: true }));
+      const aiResized = aiSplit.size;
       document.getElementById('ai-chat').shadowRoot.getElementById('btn-close').click();
       const chatClosed = document.getElementById('ai-chat-pane').classList.contains('hidden');
+      const aiCollapsedAfterClose = aiSplit.collapsed;
 
       // Verify <execution-plan> renders under strict CSP
       const pv = document.getElementById('plan-viewer');
@@ -211,7 +215,7 @@ async function main() {
       const lightAttr = document.documentElement.getAttribute('data-theme');
 
       document.getElementById('btn-close-connect').click();
-      return { status, splitDefined, gridDefined, formDefined, planDefined, chatDefined, chatOpened, chatClosed, planCards, dialogOpen, portMs, portPg, portOra, prodColor, formRo, darkAttr, lightAttr };
+      return { status, splitDefined, gridDefined, formDefined, planDefined, chatDefined, chatOpened, aiResized, chatClosed, aiCollapsedAfterClose, planCards, dialogOpen, portMs, portPg, portOra, prodColor, formRo, darkAttr, lightAttr };
     })()`);
 
     assert.equal(uiCheck.status, 'Disconnected');
@@ -221,7 +225,9 @@ async function main() {
     assert.equal(uiCheck.planDefined, true);
     assert.equal(uiCheck.chatDefined, true);
     assert.equal(uiCheck.chatOpened, true);
+    assert.equal(uiCheck.aiResized, 420);
     assert.equal(uiCheck.chatClosed, true);
+    assert.equal(uiCheck.aiCollapsedAfterClose, true);
     assert.equal(uiCheck.planCards, 1);
     assert.equal(uiCheck.dialogOpen, true);
     assert.equal(uiCheck.portMs, '1433');

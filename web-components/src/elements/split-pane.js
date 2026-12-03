@@ -40,6 +40,11 @@ ${SHARED_VARS_CSS}
   background: var(--bui-accent);
   outline: none;
 }
+
+:host([collapsed]) .divider,
+:host([collapsed]) .secondary {
+  display: none;
+}
 `;
 
 /**
@@ -50,7 +55,7 @@ ${SHARED_VARS_CSS}
  */
 export class SplitPaneElement extends HTMLElement {
   static get observedAttributes() {
-    return ['direction', 'size', 'min', 'max'];
+    return ['direction', 'size', 'min', 'max', 'anchor', 'collapsed'];
   }
 
   constructor() {
@@ -67,13 +72,14 @@ export class SplitPaneElement extends HTMLElement {
     this._divider.addEventListener('pointerdown', (e) => this._startDrag(e));
     this._divider.addEventListener('keydown', (e) => {
       const vertical = this.direction === 'vertical';
+      const sec = this.anchor === 'secondary';
       const step = e.shiftKey ? 40 : 12;
       if ((!vertical && e.key === 'ArrowLeft') || (vertical && e.key === 'ArrowUp')) {
         e.preventDefault();
-        this.size = this._size - step;
+        this.size = sec ? this._size + step : this._size - step;
       } else if ((!vertical && e.key === 'ArrowRight') || (vertical && e.key === 'ArrowDown')) {
         e.preventDefault();
-        this.size = this._size + step;
+        this.size = sec ? this._size - step : this._size + step;
       }
     });
   }
@@ -98,6 +104,18 @@ export class SplitPaneElement extends HTMLElement {
 
   get direction() {
     return this.getAttribute('direction') === 'vertical' ? 'vertical' : 'horizontal';
+  }
+
+  get anchor() {
+    return this.getAttribute('anchor') === 'secondary' ? 'secondary' : 'primary';
+  }
+
+  get collapsed() {
+    return this.hasAttribute('collapsed');
+  }
+
+  set collapsed(v) {
+    this.toggleAttribute('collapsed', Boolean(v));
   }
 
   get minSize() {
@@ -132,12 +150,18 @@ export class SplitPaneElement extends HTMLElement {
   _applyLayout() {
     const clamped = Math.max(this.minSize, Math.min(this.maxSize, this._size));
     this._size = clamped;
+    if (this.collapsed) {
+      this.style.gridTemplateColumns = '1fr';
+      this.style.gridTemplateRows = '1fr';
+      return;
+    }
+    const sec = this.anchor === 'secondary';
     if (this.direction === 'vertical') {
-      this.style.gridTemplateRows = `${clamped}px 4px 1fr`;
+      this.style.gridTemplateRows = sec ? `1fr 4px ${clamped}px` : `${clamped}px 4px 1fr`;
       this.style.gridTemplateColumns = '1fr';
       this._divider.setAttribute('aria-orientation', 'horizontal');
     } else {
-      this.style.gridTemplateColumns = `${clamped}px 4px 1fr`;
+      this.style.gridTemplateColumns = sec ? `1fr 4px ${clamped}px` : `${clamped}px 4px 1fr`;
       this.style.gridTemplateRows = '1fr';
       this._divider.setAttribute('aria-orientation', 'vertical');
     }
@@ -146,6 +170,7 @@ export class SplitPaneElement extends HTMLElement {
   _startDrag(e) {
     e.preventDefault();
     const vertical = this.direction === 'vertical';
+    const sec = this.anchor === 'secondary';
     const startPos = vertical ? e.clientY : e.clientX;
     const startSize = this._size;
     this._divider.classList.add('dragging');
@@ -153,7 +178,8 @@ export class SplitPaneElement extends HTMLElement {
 
     const onMove = (ev) => {
       const cur = vertical ? ev.clientY : ev.clientX;
-      this.size = startSize + (cur - startPos);
+      const delta = cur - startPos;
+      this.size = sec ? startSize - delta : startSize + delta;
     };
     const onUp = () => {
       this._divider.classList.remove('dragging');
