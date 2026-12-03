@@ -332,6 +332,24 @@ def main(argv):
                 assert_in('PIPE_O', so)
                 assert_in('rc=2 err=false state=00000', so)
 
+                # DuckDB-style bar(x, min, max[, width]) in SQL + client-side \gbar and \pset bar
+                bar_sql = (
+                    "SELECT id, bar(price, 0, 100, 10) AS chart FROM items_pg ORDER BY id;\n"
+                    "SELECT length(bar(5, 0, 10)) AS half_w, length(bar(10, 0, 10)) AS full_w, bar(NULL, 0, 10, 10) AS nbar;\n"
+                    "SELECT name, price FROM items_pg ORDER BY id \\gbar price 10\n"
+                    "\\pset bar 8\n"
+                    "SELECT id, price FROM items_pg ORDER BY id;\n"
+                    "\\pset bar off\n"
+                )
+                rc, so, se = run_psql(psql_bin, pg_base + ['-q'], stdin=bar_sql)
+                assert_eq(rc, 0, se)
+                assert_eq(se, '', 'stderr')
+                assert_in('█▎', so)
+                assert_in('█████████▉', so)
+                assert_in('40 |     80', so)
+                assert_in('████████', so)
+                assert_in('  1 | 12.50 | █\n', so)
+
             check('pg_advanced_cmds', test_pg_advanced_cmds)
 
             # --- SQL Server (TDS) tests ---
@@ -395,6 +413,18 @@ def main(argv):
                 assert_eq(rc, 0, se)
                 assert_in('123\n', so)
 
+                # SQL bar() and client-side \gbar over TDS
+                rc, so, se = run_psql(
+                    psql_bin,
+                    [tds_uri],
+                    stdin="SELECT id, bar(amount, 0, 100, 10) AS chart FROM items_ms ORDER BY id;\nSELECT name, amount FROM items_ms WHERE name IS NOT NULL \\gbar 8\n",
+                )
+                assert_eq(rc, 0, se)
+                assert_eq(se, '', 'stderr')
+                assert_in('█▎', so)
+                assert_in('█████████▉', so)
+                assert_in('████████', so)
+
             check('sqlserver_tds', test_mssql)
 
             # --- Oracle (TNS) tests ---
@@ -456,6 +486,19 @@ def main(argv):
                 rc, so, se = run_psql(psql_bin, [tns_uri, '-At'], stdin="SELECT 'SELECT 456 AS ora_dyn FROM DUAL;' FROM DUAL \\gexec\n")
                 assert_eq(rc, 0, se)
                 assert_in('456\n', so)
+
+                # SQL bar() and client-side \gbar over TNS
+                rc, so, se = run_psql(
+                    psql_bin,
+                    [tns_uri],
+                    stdin="SELECT id, bar(amount, 0, 100, 10) AS chart FROM items_ora ORDER BY id;\nSELECT id, amount FROM items_ora ORDER BY id \\gbar amount 8\n",
+                )
+                assert_eq(rc, 0, se)
+                assert_eq(se, '', 'stderr')
+                assert_in('█▎', so)
+                assert_in('█████████▉', so)
+                assert_in('▌', so)
+                assert_in('████████', so)
 
             check('oracle_tns', test_oracle)
 

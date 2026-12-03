@@ -429,7 +429,8 @@ and [`sqldialect.Rows`](../lib/sqldialect.lxl) interfaces:
   (ASCII, `old-ascii`, Unicode box-drawing with `unicode_width` display
   widths and multi-line wrapping), unaligned (`-A`/`\a`), CSV (`--csv`), HTML
   (`-H`/`\H`), and expanded (`-x`/`\x`, including `\x auto`) output, `\gdesc`
-  column descriptions, `|CMD` pipe sinks, and command status tags;
+  column descriptions, DuckDB-style Unicode horizontal bar charts (`\gbar`,
+  `\pset bar`), `|CMD` pipe sinks, and command status tags;
 - `cmd/psql.lxl` implements the CLI options (`-h`, `-p`, `-U`, `-d`, `-c`,
   `-f`, `-l`, `-1`, `-X`, `-v`, `-q`, `-a`, `-e`, `-E`, `-S`, `-A`, `-H`,
   `--csv`, `-x`, `-t`, `-F`, `-R`, `-P`, `-o`, `-L`, `-W`, `-w`, `--target`),
@@ -438,8 +439,8 @@ and [`sqldialect.Rows`](../lib/sqldialect.lxl) interfaces:
   interpolation, status variables (`ERROR`, `SQLSTATE`, `ROW_COUNT`),
   conditionals (`\if`, `\elif`, `\else`, `\endif`), `\c`, `\conninfo`, `\pset`,
   `\timing`, `\echo`, `\qecho`, `\i`, `\ir`, `\o [FILE | |CMD]`,
-  `\g [FILE | |CMD]`, `\gx`, `\gset`, `\gexec`, `\gdesc`, `\watch`, `\set`,
-  `\unset`, `\getenv`, `\p`, `\r`, `\w`, `\cd`, `\?`, and `\!`.
+  `\g [FILE | |CMD]`, `\gbar [COL] [WIDTH]`, `\gx`, `\gset`, `\gexec`, `\gdesc`,
+  `\watch`, `\set`, `\unset`, `\getenv`, `\p`, `\r`, `\w`, `\cd`, `\?`, and `\!`.
 
     compiler/out/lxlc cmd/psql.lxl -o psql          # native (default)
     compiler/out/lxlc cmd/psql.lxl --c -o psql      # through C
