@@ -999,6 +999,9 @@ async function init() {
   applyTheme(localStorage.getItem(THEME_KEY) || 'light');
   try {
     const boot = await api.bootstrap();
+    if (el.aiChat && api.token) {
+      el.aiChat.proxyHeaders = { 'X-Studio-Token': api.token };
+    }
     (boot.servers || []).forEach((s) => state.servers.set(s.id, s));
     explorer.setServers(boot.servers || []);
     updateToolbarAndStatus();

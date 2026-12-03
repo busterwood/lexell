@@ -11,13 +11,10 @@ export function normalizeChatCompletionsUrl(rawUrl) {
   const pathPart = (qIdx >= 0 ? s.slice(0, qIdx) : s).replace(/\/+$/, '');
   const queryPart = qIdx >= 0 ? s.slice(qIdx) : '';
 
-  if (/\/chat\/completions$/i.test(pathPart)) {
+  if (/\/(chat\/completions|responses)$/i.test(pathPart)) {
     return `${pathPart}${queryPart}`;
   }
-  if (/\/v1$/i.test(pathPart)) {
-    return `${pathPart}/chat/completions${queryPart}`;
-  }
-  if (/\/openai\/deployments\/[^/]+$/i.test(pathPart)) {
+  if (/\/(v\d+[a-z0-9]*|openai)$/i.test(pathPart) || /\/openai\/deployments\/[^/]+$/i.test(pathPart)) {
     return `${pathPart}/chat/completions${queryPart}`;
   }
   return `${pathPart}/v1/chat/completions${queryPart}`;
@@ -132,7 +129,9 @@ export async function streamOpenAIChat({
   apiKey = '',
   model,
   messages,
-  temperature = 0.2,
+  temperature = undefined,
+  proxyUrl = '',
+  proxyHeaders = {},
   signal = undefined,
   onDelta = undefined,
 }) {
@@ -140,26 +139,47 @@ export async function streamOpenAIChat({
   if (!url) throw new Error('OpenAI API URL is required.');
   if (!model || !model.trim()) throw new Error('Model name is required.');
 
-  const headers = {
-    'Content-Type': 'application/json',
-    Accept: 'text/event-stream, application/json',
+  const bodyObj = {
+    model: model.trim(),
+    messages,
+    stream: true,
   };
-  if (apiKey && apiKey.trim()) {
-    const trimmedKey = apiKey.trim();
-    headers.Authorization = trimmedKey.startsWith('Bearer ') ? trimmedKey : `Bearer ${trimmedKey}`;
+  if (temperature !== undefined && temperature !== null) {
+    bodyObj.temperature = temperature;
   }
 
-  const res = await fetch(url, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      model: model.trim(),
-      messages,
-      temperature,
-      stream: true,
-    }),
-    signal,
-  });
+  let res;
+  if (proxyUrl && proxyUrl.trim()) {
+    res = await fetch(proxyUrl.trim(), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream, application/json',
+        ...proxyHeaders,
+      },
+      body: JSON.stringify({
+        url,
+        apiKey: (apiKey || '').trim(),
+        payload: JSON.stringify(bodyObj),
+      }),
+      signal,
+    });
+  } else {
+    const headers = {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream, application/json',
+    };
+    if (apiKey && apiKey.trim()) {
+      const trimmedKey = apiKey.trim();
+      headers.Authorization = trimmedKey.startsWith('Bearer ') ? trimmedKey : `Bearer ${trimmedKey}`;
+    }
+    res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(bodyObj),
+      signal,
+    });
+  }
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');

@@ -434,7 +434,7 @@ function appendFormattedSegment(parent, text) {
  */
 export class AiSqlChatElement extends HTMLElement {
   static get observedAttributes() {
-    return ['storage-key'];
+    return ['storage-key', 'proxy-url'];
   }
 
   constructor() {
@@ -444,7 +444,9 @@ export class AiSqlChatElement extends HTMLElement {
       model: 'gpt-4.1-mini',
       apiKey: '',
       rememberKey: false,
+      useProxy: true,
     };
+    this._proxyHeaders = {};
     this._context = {};
     this._messages = []; // [{ role: 'user' | 'assistant' | 'error', content: string }]
     this._busy = false;
@@ -481,7 +483,11 @@ export class AiSqlChatElement extends HTMLElement {
           </label>
           <button class="c-btn primary" id="btn-save-cfg" type="button">Done</button>
         </div>
-        <div class="s-note">Direct browser-to-API connection via fetch() — nothing is sent to the SQL Studio web server.</div>
+        <label class="s-check" id="row-proxy">
+          <input id="cfg-use-proxy" type="checkbox" checked />
+          <span>Forward via local server (avoids CORS issues)</span>
+        </label>
+        <div class="s-note" id="cfg-note">Configure API endpoint &amp; model; credentials remain in your browser.</div>
       </div>
 
       <div class="ctx-bar" id="ctx-bar">
@@ -523,6 +529,9 @@ export class AiSqlChatElement extends HTMLElement {
       cfgModel: shadow.getElementById('cfg-model'),
       cfgKey: shadow.getElementById('cfg-key'),
       cfgRememberKey: shadow.getElementById('cfg-remember-key'),
+      rowProxy: shadow.getElementById('row-proxy'),
+      cfgUseProxy: shadow.getElementById('cfg-use-proxy'),
+      cfgNote: shadow.getElementById('cfg-note'),
       btnSaveCfg: shadow.getElementById('btn-save-cfg'),
       ctxSummary: shadow.getElementById('ctx-summary'),
       chkIncQuery: shadow.getElementById('chk-inc-query'),
@@ -561,6 +570,7 @@ export class AiSqlChatElement extends HTMLElement {
         if (saved.baseUrl !== undefined) this._config.baseUrl = String(saved.baseUrl);
         if (saved.model !== undefined) this._config.model = String(saved.model);
         this._config.rememberKey = Boolean(saved.rememberKey);
+        if (saved.useProxy !== undefined) this._config.useProxy = Boolean(saved.useProxy);
         if (this._config.rememberKey && saved.apiKey) {
           this._config.apiKey = String(saved.apiKey);
         }
@@ -576,6 +586,7 @@ export class AiSqlChatElement extends HTMLElement {
         baseUrl: this._config.baseUrl,
         model: this._config.model,
         rememberKey: this._config.rememberKey,
+        useProxy: this._config.useProxy,
       };
       if (this._config.rememberKey) {
         payload.apiKey = this._config.apiKey;
@@ -591,6 +602,7 @@ export class AiSqlChatElement extends HTMLElement {
     this._el.cfgModel.value = this._config.model;
     this._el.cfgKey.value = this._config.apiKey;
     this._el.cfgRememberKey.checked = this._config.rememberKey;
+    this._el.cfgUseProxy.checked = this._config.useProxy;
   }
 
   _readSettingsInputs() {
@@ -598,8 +610,17 @@ export class AiSqlChatElement extends HTMLElement {
     this._config.model = this._el.cfgModel.value.trim();
     this._config.apiKey = this._el.cfgKey.value;
     this._config.rememberKey = Boolean(this._el.cfgRememberKey.checked);
+    this._config.useProxy = Boolean(this._el.cfgUseProxy.checked);
     this._saveConfig();
     this._renderState();
+  }
+
+  get proxyHeaders() {
+    return this._proxyHeaders;
+  }
+
+  set proxyHeaders(h) {
+    this._proxyHeaders = h || {};
   }
 
   _isConfigured() {
@@ -611,6 +632,7 @@ export class AiSqlChatElement extends HTMLElement {
     if (cfg.model !== undefined) this._config.model = String(cfg.model).trim();
     if (cfg.apiKey !== undefined) this._config.apiKey = String(cfg.apiKey);
     if (cfg.rememberKey !== undefined) this._config.rememberKey = Boolean(cfg.rememberKey);
+    if (cfg.useProxy !== undefined) this._config.useProxy = Boolean(cfg.useProxy);
     this._saveConfig();
     this._syncSettingsInputs();
     this._renderState();
@@ -647,7 +669,7 @@ export class AiSqlChatElement extends HTMLElement {
         this._renderState();
       }
     });
-    for (const inp of [this._el.cfgUrl, this._el.cfgModel, this._el.cfgKey, this._el.cfgRememberKey]) {
+    for (const inp of [this._el.cfgUrl, this._el.cfgModel, this._el.cfgKey, this._el.cfgRememberKey, this._el.cfgUseProxy]) {
       inp.addEventListener('change', () => this._readSettingsInputs());
     }
     this._el.btnClear.addEventListener('click', () => this.clearChat());
@@ -676,6 +698,8 @@ export class AiSqlChatElement extends HTMLElement {
     const okCfg = this._isConfigured();
     this._el.settingsPane.classList.toggle('hidden', !this._settingsOpen);
     this._el.btnSettings.classList.toggle('active', this._settingsOpen);
+    const hasProxy = Boolean(this.getAttribute('proxy-url'));
+    this._el.rowProxy.classList.toggle('hidden', !hasProxy);
     this._el.modelPill.textContent = okCfg ? this._config.model : 'Unconfigured';
     this._el.modelPill.classList.toggle('ok', okCfg);
 
@@ -844,11 +868,14 @@ export class AiSqlChatElement extends HTMLElement {
     ];
 
     try {
+      const proxyUrl = this._config.useProxy ? (this.getAttribute('proxy-url') || '') : '';
       await streamOpenAIChat({
         baseUrl: this._config.baseUrl,
         apiKey: this._config.apiKey,
         model: this._config.model,
         messages: apiMessages,
+        proxyUrl,
+        proxyHeaders: this._proxyHeaders,
         signal: this._abortCtrl.signal,
         onDelta: (chunk) => {
           assistantMsg.content += chunk;

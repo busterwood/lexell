@@ -276,6 +276,7 @@ Note
 test('AI chat URL normalization, SQL block extraction, and context prompt builder work cleanly', () => {
   assert.equal(normalizeChatCompletionsUrl('https://api.openai.com/v1'), 'https://api.openai.com/v1/chat/completions');
   assert.equal(normalizeChatCompletionsUrl('https://api.openai.com'), 'https://api.openai.com/v1/chat/completions');
+  assert.equal(normalizeChatCompletionsUrl('https://generativelanguage.googleapis.com/v1beta/openai'), 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions');
   assert.equal(normalizeChatCompletionsUrl('http://localhost:11434/v1/chat/completions'), 'http://localhost:11434/v1/chat/completions');
   assert.equal(normalizeChatCompletionsUrl('https://my.azure.com/openai/deployments/gpt4?api-version=2024-06-01'), 'https://my.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01');
 

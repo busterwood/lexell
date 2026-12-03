@@ -545,13 +545,10 @@ async function main() {
     assert.match(prodRoCheck.relockedBtnTxt, /Read-Only/);
     assert.match(prodRoCheck.reblockedMsg, /Connection is Read-Only.*blocked DELETE/);
 
-    console.log('6. Testing client-side AI Chat panel seeing active query & execution plan...');
+    console.log('6. Testing AI Chat panel via /api/ai/proxy forwarder against a zero-CORS endpoint...');
     let capturedPrompt = '';
     const aiServer = http.createServer(async (req, res) => {
-      res.setHeader('Access-Control-Allow-Origin', '*');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-      res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-      if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
+      // Deliberately NO Access-Control-Allow-* CORS headers to verify sqlstudio forwarder works cleanly
       if (req.url === '/v1/chat/completions' && req.method === 'POST') {
         let body = '';
         for await (const chunk of req) body += chunk;
