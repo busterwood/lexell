@@ -259,10 +259,11 @@ def main(argv):
             check('pg_lexer_vars_meta', test_pg_lexer_vars_meta)
 
             def test_pg_introspect_and_tx():
-                rc, so, se = run_psql(psql_bin, pg_base + ['-c', '\\dt', '-c', '\\dt+ items_*', '-c', '\\d+ items_pg', '-c', '\\l+', '-c', '\\conninfo'])
+                rc, so, se = run_psql(psql_bin, pg_base + ['-c', 'CREATE INDEX ix_items_pg ON items_pg(id)', '-c', '\\dt', '-c', '\\dt+ items_*', '-c', '\\di+', '-c', '\\d+ items_pg', '-c', '\\l+', '-c', '\\conninfo'])
                 assert_eq(rc, 0, se)
                 assert_eq(se, '', 'stderr')
                 assert_in('items_pg', so)
+                assert_in('ix_items_pg', so)
                 assert_in('bytes', so)
                 assert_in('Column', so)
                 assert_in('Storage', so)
@@ -361,14 +362,34 @@ def main(argv):
                 assert_in('-[ RECORD 1 ]', so)
                 assert_in(' name | alice', so)
 
-                # 3) SQL Server introspection (\dt, \dt+, \d+, \l+, \dn, \du, \conninfo) & \gexec
-                rc, so, se = run_psql(psql_bin, [tds_uri, '-c', '\\dt', '-c', '\\dt+ items_*', '-c', '\\d+ items_ms', '-c', '\\l+', '-c', '\\conninfo'])
+                # 3) SQL Server introspection (\dt, \dt+, \di+, \d+, \l+, \dn, \du, \conninfo) & size views
+                rc, so, se = run_psql(psql_bin, [tds_uri, '-c', 'CREATE INDEX ix_items_ms ON items_ms(id)', '-c', '\\dt', '-c', '\\dt+ items_*', '-c', '\\di+', '-c', '\\d+ items_ms', '-c', '\\l+', '-c', '\\conninfo'])
                 assert_eq(rc, 0, se)
                 assert_eq(se, '', 'stderr')
                 assert_in('items_ms', so)
+                assert_in('ix_items_ms', so)
+                assert_in('Size', so)
+                assert_in('Rows', so)
+                assert_in('kB', so)
                 assert_in('Column', so)
                 assert_in('Created', so)
                 assert_in('SQL Server', so)
+
+                rc, so, se = run_psql(
+                    psql_bin,
+                    [tds_uri, '-At'],
+                    stdin=(
+                        "SELECT p.rows, a.total_pages, s.row_count, s.used_page_count "
+                        "FROM sys.tables t "
+                        "JOIN sys.partitions p ON p.object_id = t.object_id AND p.index_id IN (0, 1) "
+                        "JOIN sys.allocation_units a ON a.container_id = p.hobt_id "
+                        "JOIN sys.dm_db_partition_stats s ON s.partition_id = p.partition_id "
+                        "WHERE t.name = N'items_ms';\n"
+                    ),
+                )
+                assert_eq(rc, 0, se)
+                assert_eq(se, '', 'stderr')
+                assert_in('2|1|2|1', so)
 
                 rc, so, se = run_psql(psql_bin, [tds_uri, '-At'], stdin="SELECT 'SELECT 123 AS ms_dyn;' \\gexec\n")
                 assert_eq(rc, 0, se)
@@ -402,14 +423,35 @@ def main(argv):
                 assert_eq(rc, 0, se)
                 assert_in('3\n', so)
 
-                # Oracle introspection (\dt, \dt+, \d+, \l, \dn, \du, \conninfo) & \gexec
-                rc, so, se = run_psql(psql_bin, [tns_uri, '-c', '\\dt', '-c', '\\dt+ items_*', '-c', '\\d+ items_ora', '-c', '\\l', '-c', '\\conninfo'])
+                # Oracle introspection (\dt, \dt+, \di+, \d+, \l, \dn, \du, \conninfo) & size views
+                rc, so, se = run_psql(psql_bin, [tns_uri, '-c', 'CREATE INDEX ix_items_ora ON items_ora(id)', '-c', '\\dt', '-c', '\\dt+ items_*', '-c', '\\di+', '-c', '\\d+ items_ora', '-c', '\\l', '-c', '\\conninfo'])
                 assert_eq(rc, 0, se)
                 assert_eq(se, '', 'stderr')
                 assert_in('ITEMS_ORA', so.upper())
+                assert_in('IX_ITEMS_ORA', so.upper())
+                assert_in('Size', so)
+                assert_in('4096 bytes', so)
+                assert_in('Blocks', so)
                 assert_in('Status', so)
                 assert_in('Bytes', so)
                 assert_in('Oracle', so)
+
+                rc, so, se = run_psql(
+                    psql_bin,
+                    [tns_uri, '-At'],
+                    stdin=(
+                        "SELECT t.num_rows, t.blocks, s.bytes, s.blocks FROM user_tables t "
+                        "JOIN user_segments s ON s.segment_name = t.table_name AND s.segment_type = 'TABLE' "
+                        "WHERE t.table_name = 'ITEMS_ORA';\n"
+                        "SELECT i.num_rows, i.leaf_blocks, s.bytes FROM user_indexes i "
+                        "JOIN dba_segments s ON s.segment_name = i.index_name AND s.segment_type = 'INDEX' "
+                        "WHERE i.index_name = 'IX_ITEMS_ORA';\n"
+                    ),
+                )
+                assert_eq(rc, 0, se)
+                assert_eq(se, '', 'stderr')
+                assert_in('3|1|4096|1', so)
+                assert_in('3|1|4096', so)
 
                 rc, so, se = run_psql(psql_bin, [tns_uri, '-At'], stdin="SELECT 'SELECT 456 AS ora_dyn FROM DUAL;' FROM DUAL \\gexec\n")
                 assert_eq(rc, 0, se)
