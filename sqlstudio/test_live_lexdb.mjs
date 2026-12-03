@@ -1,0 +1,335 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '..');
+const STUDIO_BIN = path.join(__dirname, 'sqlstudio');
+const LEXDB_BIN = process.env.LEXDB_BIN || '/tmp/lexdb_test';
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.listen(0, '127.0.0.1', () => {
+      const p = s.address().port;
+      s.close(() => resolve(p));
+    });
+    s.on('error', reject);
+  });
+}
+
+async function waitPort(port, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      await new Promise((res, rej) => {
+        const c = net.connect(port, '127.0.0.1', () => { c.destroy(); res(); });
+        c.on('error', rej);
+      });
+      return;
+    } catch {
+      await new Promise((r) => setTimeout(r, 40));
+    }
+  }
+  throw new Error(`Port ${port} did not open in time`);
+}
+
+async function startLexdb(dataDir, pgPort, msPort, oraPort) {
+  const proc = spawn(LEXDB_BIN, [
+    dataDir,
+    `127.0.0.1:${pgPort}`,
+    '--tds', `127.0.0.1:${msPort}`,
+    '--tns', `127.0.0.1:${oraPort}`,
+    '--auth', 'trust',
+    '--unsafe-no-sync',
+  ], { stdio: ['ignore', 'pipe', 'pipe'] });
+
+  let errBuf = '';
+  proc.stderr.on('data', (d) => { errBuf += d.toString(); });
+  proc.on('exit', (code) => {
+    if (code !== null && code !== 0) {
+      console.error(`lexdb exited ${code}: ${errBuf}`);
+    }
+  });
+  await Promise.all([waitPort(pgPort), waitPort(msPort), waitPort(oraPort)]);
+  return proc;
+}
+
+async function startSqlStudio() {
+  const proc = spawn(STUDIO_BIN, [
+    '--listen', '127.0.0.1:0',
+    '--ui-dir', path.join(__dirname, 'ui'),
+    '--components-dir', path.join(ROOT, 'web-components', 'src'),
+  ], { stdio: ['ignore', 'pipe', 'pipe'] });
+
+  let stdout = '';
+  const baseUrl = await new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('sqlstudio start timeout: ' + stdout)), 8000);
+    proc.stdout.on('data', (d) => {
+      stdout += d.toString();
+      const m = stdout.match(/listening on (http:\/\/127\.0\.0\.1:\d+)/);
+      if (m) { clearTimeout(t); resolve(m[1]); }
+    });
+  });
+  return { proc, baseUrl };
+}
+
+class CdpClient {
+  constructor(wsUrl) {
+    this.ws = new WebSocket(wsUrl);
+    this.id = 0;
+    this.pending = new Map();
+    this.events = [];
+  }
+  async connect() {
+    await new Promise((res, rej) => {
+      this.ws.addEventListener('open', res, { once: true });
+      this.ws.addEventListener('error', rej, { once: true });
+    });
+    this.ws.addEventListener('message', (msg) => {
+      const data = JSON.parse(msg.data);
+      if (data.id && this.pending.has(data.id)) {
+        const { resolve, reject } = this.pending.get(data.id);
+        this.pending.delete(data.id);
+        if (data.error) reject(new Error(data.error.message));
+        else resolve(data.result);
+      } else if (data.method) {
+        this.events.push(data);
+      }
+    });
+  }
+  send(method, params = {}, sessionId = undefined) {
+    const id = ++this.id;
+    const payload = { id, method, params };
+    if (sessionId) payload.sessionId = sessionId;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify(payload));
+    });
+  }
+  close() { this.ws.close(); }
+}
+
+async function launchChromium() {
+  const proc = spawn('chromium', [
+    '--headless', '--no-sandbox', '--disable-gpu', '--remote-debugging-port=0', 'about:blank',
+  ]);
+  let stderr = '';
+  const wsUrl = await new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('Chromium timeout: ' + stderr)), 10000);
+    proc.stderr.on('data', (d) => {
+      stderr += d.toString();
+      const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (m) { clearTimeout(t); resolve(m[1]); }
+    });
+  });
+  const cdp = new CdpClient(wsUrl);
+  await cdp.connect();
+  return { proc, cdp };
+}
+
+async function evalJs(cdp, sessionId, expression) {
+  const res = await cdp.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId);
+  if (res.exceptionDetails) {
+    throw new Error('JS exception: ' + JSON.stringify(res.exceptionDetails));
+  }
+  return res.result?.value;
+}
+
+async function main() {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lexdb-studio-e2e-'));
+  const pgPort = await freePort();
+  const msPort = await freePort();
+  const oraPort = await freePort();
+
+  const dbProc = await startLexdb(dataDir, pgPort, msPort, oraPort);
+  const { proc: srvProc, baseUrl } = await startSqlStudio();
+  const { proc: crProc, cdp } = await launchChromium();
+
+  try {
+    const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+    const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+    await cdp.send('Page.enable', {}, sessionId);
+    await cdp.send('Runtime.enable', {}, sessionId);
+    await cdp.send('Page.navigate', { url: `${baseUrl}/` }, sessionId);
+    await new Promise((r) => setTimeout(r, 400));
+
+    console.log('1. Connecting Chromium SSMS UI to PostgreSQL, SQL Server (TDS), and Oracle (TNS)...');
+    const boot = await (await fetch(`${baseUrl}/api/bootstrap`)).json();
+    const hdr = { 'Content-Type': 'application/json', 'X-Studio-Token': boot.token };
+
+    // Connect Postgres via UI Connect dialog!
+    const pgConnect = await evalJs(cdp, sessionId, `(async () => {
+      document.getElementById('btn-connect').click();
+      const form = document.getElementById('connect-form');
+      form.rowElement.setData({
+        dialect: 'postgres',
+        label: 'Live PG',
+        host: '127.0.0.1',
+        port: '${pgPort}',
+        user: 'postgres',
+        password: '',
+        database: 'postgres',
+        encrypt: 'disable',
+        dsn: ''
+      });
+      await form.submit();
+      await new Promise((r) => setTimeout(r, 250));
+      return {
+        dialogOpen: document.getElementById('connect-dialog').open,
+        tabs: document.querySelectorAll('.q-tab').length,
+        sbStatus: document.getElementById('sb-status').textContent,
+        oeRows: document.querySelectorAll('.oe-row').length,
+      };
+    })()`);
+    assert.equal(pgConnect.dialogOpen, false);
+    assert.equal(pgConnect.tabs, 1);
+    assert.equal(pgConnect.sbStatus, 'Connected');
+    assert.ok(pgConnect.oeRows >= 2);
+
+    // Execute DDL + DML + SELECT + BEGIN TRAN in Postgres tab via editor & Execute button!
+    const pgQuery = await evalJs(cdp, sessionId, `(async () => {
+      const ta = document.querySelector('.sql-textarea');
+      ta.value = "CREATE TABLE orders (id INT PRIMARY KEY, customer TEXT, amount NUMERIC(10,2), note TEXT);\\n" +
+                 "INSERT INTO orders VALUES (1, 'Acme', 1250.50, NULL), (2, 'Beta', 99.00, 'VIP');\\n" +
+                 "SELECT id, customer, amount, note FROM orders ORDER BY id;";
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('btn-execute').click();
+      await new Promise((r) => setTimeout(r, 400));
+      const grid = document.querySelector('data-grid');
+      const sr = grid.shadowRoot;
+      const nulls = sr.querySelectorAll('.null-pill').length;
+      const csv = grid.toCSV();
+      return {
+        sbStatus: document.getElementById('sb-status').textContent,
+        sbRows: document.getElementById('sb-rows').textContent,
+        rowCount: grid.rowCount,
+        nulls,
+        csv,
+      };
+    })()`);
+    assert.equal(pgQuery.sbStatus, 'Query executed successfully');
+    assert.equal(pgQuery.rowCount, 2);
+    assert.equal(pgQuery.nulls, 1);
+    assert.match(pgQuery.csv, /1,Acme,1250\.50,/);
+    assert.match(pgQuery.csv, /2,Beta,99\.00,VIP/);
+
+    // Test Transaction badge (BEGIN -> IN TRAN -> COMMIT)
+    const txCheck = await evalJs(cdp, sessionId, `(async () => {
+      const ta = document.querySelector('.sql-textarea');
+      ta.value = "BEGIN;";
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('btn-execute').click();
+      await new Promise((r) => setTimeout(r, 200));
+      const inTranDuring = !document.getElementById('tran-badge').classList.contains('hidden');
+
+      ta.value = "COMMIT;";
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('btn-execute').click();
+      await new Promise((r) => setTimeout(r, 200));
+      const inTranAfter = !document.getElementById('tran-badge').classList.contains('hidden');
+      return { inTranDuring, inTranAfter };
+    })()`);
+    assert.equal(txCheck.inTranDuring, true);
+    assert.equal(txCheck.inTranAfter, false);
+
+    // Connect SQL Server (TDS) and run multi-result-set GO batch + PRINT
+    console.log('2. Testing SQL Server (TDS) multi-result-set GO batch + PRINT + Object Explorer...');
+    const msSrv = await (await fetch(`${baseUrl}/api/servers`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({
+        dialect: 'sqlserver', label: 'Live MSSQL', host: '127.0.0.1', port: msPort,
+        user: 'sa', password: 'pw', database: 'master', encrypt: 'disable',
+      }),
+    })).json();
+    assert.equal(msSrv.ok, true, 'msSrv failed: ' + JSON.stringify(msSrv));
+    const msTab = await (await fetch(`${baseUrl}/api/tabs`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ serverId: msSrv.server.id, database: 'master' }),
+    })).json();
+    assert.equal(msTab.ok, true);
+
+    const msExec = await (await fetch(`${baseUrl}/api/tabs/${msTab.tab.tabId}/execute`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({
+        sql: "PRINT 'hello from mssql';\nSELECT 10 AS a;\nSELECT 20 AS b;\nGO\nSELECT id, customer, amount FROM orders ORDER BY id;",
+        maxRows: 5000,
+      }),
+    })).json();
+    assert.equal(msExec.ok, true);
+    assert.equal(msExec.resultSets.length, 3);
+    assert.equal(msExec.resultSets[2].rows.length, 2);
+    assert.ok(msExec.messages.some((m) => m.text.includes('hello from mssql')));
+
+    // Connect Oracle (TNS) and run SQL + PL/SQL
+    console.log('3. Testing Oracle (TNS) SQL + PL/SQL + CSV export...');
+    const oraSrv = await (await fetch(`${baseUrl}/api/servers`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({
+        dialect: 'oracle', label: 'Live Oracle', host: '127.0.0.1', port: oraPort,
+        user: 'postgres', password: 'postgres', database: 'FREEPDB1', encrypt: 'disable',
+      }),
+    })).json();
+    assert.equal(oraSrv.ok, true, 'oraSrv failed: ' + JSON.stringify(oraSrv));
+    const oraTab = await (await fetch(`${baseUrl}/api/tabs`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ serverId: oraSrv.server.id, database: '' }),
+    })).json();
+    assert.equal(oraTab.ok, true);
+
+    const oraExec = await (await fetch(`${baseUrl}/api/tabs/${oraTab.tab.tabId}/execute`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({
+        sql: "SELECT id, customer, amount FROM orders ORDER BY id;\nBEGIN\n  NULL;\nEND;\n/",
+        maxRows: 5000,
+      }),
+    })).json();
+    assert.equal(oraExec.ok, true, 'oraExec failed: ' + JSON.stringify(oraExec));
+    assert.equal(oraExec.resultSets.length, 1);
+    assert.equal(oraExec.resultSets[0].rows.length, 2);
+
+    // CSV export check
+    const csvRes = await fetch(`${baseUrl}/api/tabs/${msTab.tab.tabId}/export?format=csv`, {
+      headers: { 'X-Studio-Token': boot.token },
+    });
+    assert.equal(csvRes.status, 200);
+    const csvBody = await csvRes.text();
+    assert.match(csvBody, /^a\n10\n/);
+
+    // Verify Object Explorer tree expansion on PostgreSQL
+    const pgTreeDbs = await (await fetch(`${baseUrl}/api/servers/${boot.servers?.[0]?.id || 'srv_1'}/tree?node=dbs`, {
+      headers: { 'X-Studio-Token': boot.token },
+    })).json();
+    assert.equal(pgTreeDbs.ok, true);
+    assert.ok(pgTreeDbs.nodes.length >= 1);
+
+    const browserErrors = cdp.events.filter((e) => e.sessionId === sessionId && (
+      e.method === 'Runtime.exceptionThrown' ||
+      (e.method === 'Runtime.consoleAPICalled' && e.params?.type === 'error')
+    ));
+    assert.equal(browserErrors.length, 0, 'Unexpected Chromium errors: ' + JSON.stringify(browserErrors));
+
+    console.log('ALL LIVE 3-PROTOCOL SQL STUDIO TESTS PASSED');
+  } finally {
+    cdp.close();
+    crProc.kill();
+    srvProc.kill();
+    dbProc.kill();
+    await fs.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

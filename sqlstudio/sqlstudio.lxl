@@ -1,0 +1,668 @@
+// Lexell SQL Studio — SSMS-style multi-database web client backend.
+// Serves static vanilla-JS / Web Component UI and JSON/SSE APIs over httpserver,
+// connecting directly via pure-Lexell sqlserver, postgres, and oracle wire drivers.
+
+import "os"
+import "io"
+import "fs"
+import "net"
+import "tls"
+import "task"
+import "json"
+import "zlib"
+import "crypto"
+import "strings"
+import "httpserver" as http
+import "./sqlstudio_types" as st
+import "./sqlstudio_engine" as eng
+import "./sqlstudio_catalog" as cat
+import "./sqlstudio_state" as state
+
+type App = value record {
+    pub s: state.StudioState
+}
+
+// ---- Security & static file helpers
+
+fn mimeTypeFor(path: &str): str {
+    let low = strings.toLowerAscii(path)
+    if strings.endsWith(&low, ".html") { return "text/html; charset=utf-8" }
+    if strings.endsWith(&low, ".js") || strings.endsWith(&low, ".mjs") { return "text/javascript; charset=utf-8" }
+    if strings.endsWith(&low, ".css") { return "text/css; charset=utf-8" }
+    if strings.endsWith(&low, ".json") { return "application/json; charset=utf-8" }
+    if strings.endsWith(&low, ".svg") { return "image/svg+xml" }
+    if strings.endsWith(&low, ".png") { return "image/png" }
+    return "application/octet-stream"
+}
+
+fn cleanRelPath(raw: &str): Option[str] {
+    if len(raw) == 0 || strings.contains(raw, "\x00") { return None }
+    let parts = strings.splitByte(raw, '/')
+    var clean: []str = []
+    for p in parts {
+        if len(p) == 0 || p == "." { continue }
+        if p == ".." { return None }
+        append(mut &clean, p.clone())
+    }
+    if len(clean) == 0 { return None }
+    return Some(strings.join(&clean, "/"))
+}
+
+fn failText(w: mut &http.Response, status: int, msg: &str): Result[Unit, http.Error] {
+    w.status(status)
+    return w.text(msg)
+}
+
+fn die(msg: &str): never {
+    eprintln(msg)
+    os.quit(1)
+}
+
+fn serveFileFrom(rootDir: &str, relPath: &str, w: mut &http.Response): Result[Unit, http.Error] {
+    let rootReal = match fs.realpath(rootDir) {
+        Ok(r) { r }
+        Err(_) { return failText(w, 404, "asset root missing\n") }
+    }
+    let rel = match cleanRelPath(relPath) {
+        Some(r) { r }
+        None { return failText(w, 400, "bad asset path\n") }
+    }
+    let joined = fs.join(&rootReal, &rel)
+    let fileReal = match fs.realpath(&joined) {
+        Ok(r) { r }
+        Err(_) { return failText(w, 404, "not found\n") }
+    }
+    if !strings.startsWith(&fileReal, &(rootReal + "/")) && fileReal != rootReal {
+        return failText(w, 403, "forbidden\n")
+    }
+    if !fs.isFile(&fileReal) {
+        return failText(w, 404, "not found\n")
+    }
+    let content = match io.read(&fileReal) {
+        Ok(c) { c }
+        Err(_) { return failText(w, 500, "failed to read asset\n") }
+    }
+    w.header("Content-Type", &mimeTypeFor(&fileReal))
+    w.header("X-Content-Type-Options", "nosniff")
+    w.header("Cache-Control", "no-store")
+    return w.writeStr(&content)
+}
+
+fn checkToken(app: &App, rq: &http.Request): Result[Unit, http.Error] {
+    if !app.s.requireToken { return Ok(Unit{}) }
+    match rq.header("X-Studio-Token") {
+        Some(tok) {
+            if crypto.constantTimeEq(tok, &app.s.token) { return Ok(Unit{}) }
+        }
+        None {}
+    }
+    return Err(http.error(403, "missing or invalid X-Studio-Token"))
+}
+
+fn jsonError(w: mut &http.Response, status: int, msg: &str): Result[Unit, http.Error] {
+    w.status(status)
+    return w.json(&(st.encodeErrorJson(status, msg)))
+}
+
+fn parseJsonObj(rq: mut &http.Request, limit: int): Result[json.Json, http.Error] {
+    let body = try rq.text(limit)
+    match json.parse(&body) {
+        Ok(j) {
+            if !j.isObject() { return Err(http.error(400, "JSON body must be an object")) }
+            return Ok(j)
+        }
+        Err(e) { return Err(http.error(400, &("invalid JSON: " + e.toStr()))) }
+    }
+}
+
+fn jStr(j: &json.Json, k: &str, def: &str): str {
+    match j.get(k) {
+        Some(v) { return v.asStr().unwrapOr(def.clone()) }
+        None { return def.clone() }
+    }
+}
+
+fn jInt(j: &json.Json, k: &str, def: int): int {
+    match j.get(k) {
+        Some(v) {
+            match v.asInt() {
+                Some(n) { return n }
+                None {
+                    match v.asStr() {
+                        Some(s) { return strings.parseIntOpt(&s).unwrapOr(def) }
+                        None { return def }
+                    }
+                }
+            }
+        }
+        None { return def }
+    }
+}
+
+fn jBool(j: &json.Json, k: &str, def: bool): bool {
+    match j.get(k) {
+        Some(v) { return v.asBool().unwrapOr(def) }
+        None { return def }
+    }
+}
+
+fn readConnectReq(rq: mut &http.Request): Result[st.ConnectReq, http.Error] {
+    let j = try parseJsonObj(rq, 65536)
+    return Ok(st.ConnectReq{
+        dialect: jStr(&j, "dialect", ""),
+        label: jStr(&j, "label", ""),
+        dsn: jStr(&j, "dsn", ""),
+        host: jStr(&j, "host", ""),
+        port: jInt(&j, "port", 0),
+        user: jStr(&j, "user", ""),
+        password: jStr(&j, "password", ""),
+        database: jStr(&j, "database", ""),
+        encrypt: jStr(&j, "encrypt", "optional"),
+    })
+}
+
+fn readOpenTabReq(rq: mut &http.Request): Result[st.OpenTabReq, http.Error] {
+    let j = try parseJsonObj(rq, 16384)
+    return Ok(st.OpenTabReq{
+        serverId: jStr(&j, "serverId", ""),
+        database: jStr(&j, "database", ""),
+    })
+}
+
+fn readSwitchDbReq(rq: mut &http.Request): Result[st.SwitchDbReq, http.Error] {
+    let j = try parseJsonObj(rq, 16384)
+    return Ok(st.SwitchDbReq{database: jStr(&j, "database", "")})
+}
+
+fn readExecuteReq(rq: mut &http.Request): Result[st.ExecuteReq, http.Error] {
+    let j = try parseJsonObj(rq, 4194304)
+    return Ok(st.ExecuteReq{
+        sql: jStr(&j, "sql", ""),
+        maxRows: jInt(&j, "maxRows", 5000),
+        database: jStr(&j, "database", ""),
+    })
+}
+
+fn readExplainReq(rq: mut &http.Request): Result[st.ExplainReq, http.Error] {
+    let j = try parseJsonObj(rq, 4194304)
+    return Ok(st.ExplainReq{
+        sql: jStr(&j, "sql", ""),
+        actual: jBool(&j, "actual", false),
+    })
+}
+
+// ---- Middleware
+
+fn apiAuthMiddleware(app: &App, rq: mut &http.Request, w: mut &http.Response, next: http.Next[App]): Result[Unit, http.Error] {
+    // /api/bootstrap issues the session token on initial same-origin page load.
+    if rq.rawTarget() == "/api/bootstrap" && rq.method == "GET" {
+        return next.run(app, rq, w)
+    }
+    match checkToken(app, rq) {
+        Ok(_) { return next.run(app, rq, w) }
+        Err(e) { return jsonError(w, e.status, &e.msg) }
+    }
+}
+
+// ---- Static UI & Bootstrap handlers
+
+fn indexHandler(app: &App, rq: mut &http.Request, w: mut &http.Response): Result[Unit, http.Error] {
+    return serveFileFrom(&app.s.uiDir, "index.html", w)
+}
+
+fn uiAssetHandler(app: &App, rq: mut &http.Request, w: mut &http.Response): Result[Unit, http.Error] {
+    let p = rq.param("path")
+    return serveFileFrom(&app.s.uiDir, &p, w)
+}
+
+fn componentAssetHandler(app: &App, rq: mut &http.Request, w: mut &http.Response): Result[Unit, http.Error] {
+    let p = rq.param("path")
+    return serveFileFrom(&app.s.componentsDir, &p, w)
+}
+
+type BootstrapResp = record {
+    pub ok: bool
+    pub token: str
+    pub servers: []st.ServerSummary
+    pub tabs: []st.TabSummary
+}
+
+fn bootstrapHandler(app: &App, rq: mut &http.Request, w: mut &http.Response): Result[Unit, http.Error] {
+    let resp = BootstrapResp{
+        ok: true,
+        token: if app.s.requireToken { app.s.token.clone() } else { "" },
+        servers: app.s.listServers(),
+        tabs: app.s.listTabs(),
+    }
+    w.header("Cache-Control", "no-store")
+    return w.json(&(json.encode(&resp)))
+}
+
+// ---- Connection & Server handlers
+
+type TestConnResp = record {
+    pub ok: bool
+    pub dialect: str
+    pub serverVersion: str
+    pub database: str
+    pub encryption: str
+    pub banner: str
+    pub error: str
+}
+
+fn testConnectionHandler(app: &App, rq: mut &http.Request, w: mut &http.Response): Result[Unit, http.Error] {
+    let req = match readConnectReq(rq) {
+        Ok(v) { v }
+        Err(e) { return jsonError(w, e.status, &e.msg) }
+    }
+    match eng.connectOne(&req, here()) {
+        Ok(conn) {
+            let eng.ConnectInfo{dialect: d, serverVersion: sv, database: db, encryption: enc, banner: ban, spid: _} = eng.connInfo(&conn)
+            let resp = TestConnResp{
+                ok: true,
+                dialect: d,
+                serverVersion: sv,
+                database: db,
+                encryption: enc,
+                banner: ban,
+                error: "",
+            }
+            return w.json(&(json.encode(&resp)))
+        }
+        Err(e) {
+            w.status(400)
+            let resp = TestConnResp{
+                ok: false,
+                dialect: req.dialect,
+                serverVersion: "",
+                database: "",
+                encryption: "",
+                banner: "",
+                error: e.toStr(),
+            }
+            return w.json(&(json.encode(&resp)))
+        }
+    }
+}
+
+type ListServersResp = record {
+    pub ok: bool
+    pub servers: []st.ServerSummary
+}
+
+fn listServersHandler(app: &App, rq: mut &http.Request, w: mut &http.Response): Result[Unit, http.Error] {
+    let resp = ListServersResp{ok: true, servers: app.s.listServers()}
+    return w.json(&(json.encode(&resp)))
+}
+
+type ConnectServerResp = record {
+    pub ok: bool
+    pub server: st.ServerSummary
+}
+
+fn connectServerHandler(app: &App, rq: mut &http.Request, w: mut &http.Response): Result[Unit, http.Error] {
+    let req = match readConnectReq(rq) {
+        Ok(v) { v }
+        Err(e) { return jsonError(w, e.status, &e.msg) }
+    }
+    match app.s.connectServer(&req, here()) {
+        Ok(sum) {
+            let resp = ConnectServerResp{ok: true, server: sum}
+            return w.json(&(json.encode(&resp)))
+        }
+        Err(e) { return jsonError(w, 400, &(e.toStr())) }
+    }
+}
+
+fn disconnectServerHandler(app: &App, rq: mut &http.Request, w: mut &http.Response): Result[Unit, http.Error] {
+    let id = rq.param("id")
+    if !app.s.disconnectServer(&id) {
+        return jsonError(w, 404, "server not found")
+    }
+    return w.json("{\"ok\":true}")
+}
+
+// ---- Object Explorer & Scripting
+
+type TreeResp = record {
+    pub ok: bool
+    pub nodes: []st.TreeNode
+}
+
+fn treeHandler(app: &App, rq: mut &http.Request, w: mut &http.Response): Result[Unit, http.Error] {
+    let id = rq.param("id")
+    let srv = match app.s.getServer(&id) {
+        Some(x) { x }
+        None { return jsonError(w, 404, "server not found") }
+    }
+    let nodeId = rq.query("node").unwrapOr("")
+    match cat.treeNodes(&srv.summary.dialect, &srv.pool, &srv.req, &nodeId, here()) {
+        Ok(nodes) {
+            let resp = TreeResp{ok: true, nodes: nodes}
+            return w.json(&(json.encode(&resp)))
+        }
+        Err(e) { return jsonError(w, 500, &(e.toStr())) }
+    }
+}
+
+fn scriptHandler(app: &App, rq: mut &http.Request, w: mut &http.Response): Result[Unit, http.Error] {
+    let id = rq.param("id")
+    let srv = match app.s.getServer(&id) {
+        Some(x) { x }
+        None { return jsonError(w, 404, "server not found") }
+    }
+    let op = rq.query("op").unwrapOr("select")
+    let kind = rq.query("kind").unwrapOr("table")
+    let db = rq.query("db").unwrapOr("")
+    let schema = rq.query("schema").unwrapOr("")
+    let name = rq.query("name").unwrapOr("")
+    if len(name) == 0 {
+        return jsonError(w, 400, "missing object name")
+    }
+    match cat.scriptObject(&srv.summary.dialect, &srv.pool, &srv.req, &op, &kind, &db, &schema, &name, here()) {
+        Ok(sql) {
+            let resp = st.ScriptResp{ok: true, sql: sql, error: ""}
+            return w.json(&(json.encode(&resp)))
+        }
+        Err(e) { return jsonError(w, 500, &(e.toStr())) }
+    }
+}
+
+fn autocompleteHandler(app: &App, rq: mut &http.Request, w: mut &http.Response): Result[Unit, http.Error] {
+    let id = rq.param("id")
+    let srv = match app.s.getServer(&id) {
+        Some(x) { x }
+        None { return jsonError(w, 404, "server not found") }
+    }
+    let db = rq.query("db").unwrapOr("")
+    match cat.autocompleteData(&srv.summary.dialect, &srv.pool, &srv.req, &db, here()) {
+        Ok(resp) { return w.json(&(json.encode(&resp))) }
+        Err(e) { return jsonError(w, 500, &(e.toStr())) }
+    }
+}
+
+// ---- Query Tab Session Handlers
+
+type OpenTabResp = record {
+    pub ok: bool
+    pub tab: st.TabSummary
+}
+
+fn openTabHandler(app: &App, rq: mut &http.Request, w: mut &http.Response): Result[Unit, http.Error] {
+    let req = match readOpenTabReq(rq) {
+        Ok(v) { v }
+        Err(e) { return jsonError(w, e.status, &e.msg) }
+    }
+    match app.s.openTab(&req.serverId, &req.database, here()) {
+        Ok(tab) {
+            let resp = OpenTabResp{ok: true, tab: tab}
+            return w.json(&(json.encode(&resp)))
+        }
+        Err(e) { return jsonError(w, 400, &(e.toStr())) }
+    }
+}
+
+fn closeTabHandler(app: &App, rq: mut &http.Request, w: mut &http.Response): Result[Unit, http.Error] {
+    let tabId = rq.param("tabId")
+    let _closed = app.s.closeTab(&tabId)
+    return w.json("{\"ok\":true}")
+}
+
+fn switchDbHandler(app: &App, rq: mut &http.Request, w: mut &http.Response): Result[Unit, http.Error] {
+    let tabId = rq.param("tabId")
+    let req = match readSwitchDbReq(rq) {
+        Ok(v) { v }
+        Err(e) { return jsonError(w, e.status, &e.msg) }
+    }
+    match app.s.switchTabDatabase(&tabId, &req.database, here()) {
+        Ok(db) {
+            var out = "{\"ok\":true,\"database\":"
+            st.pushJsonStr(mut &out, &db)
+            out += "}"
+            return w.json(&out)
+        }
+        Err(e) { return jsonError(w, 400, &(e.toStr())) }
+    }
+}
+
+fn executeTabHandler(app: &App, rq: mut &http.Request, w: mut &http.Response): Result[Unit, http.Error] {
+    let tabId = rq.param("tabId")
+    let req = match readExecuteReq(rq) {
+        Ok(v) { v }
+        Err(e) { return jsonError(w, e.status, &e.msg) }
+    }
+    let wantSse = rq.query("stream").unwrapOr("0") == "1"
+    if wantSse {
+        try w.startEvents()
+        try w.event("started", "{\"status\":\"executing\"}")
+        match app.s.executeTab(&tabId, &req.sql, req.maxRows, &req.database, here()) {
+            Ok(res) {
+                let payload = st.encodeBatchResult(&res)
+                return w.event("result", &payload)
+            }
+            Err(e) {
+                return w.event("error", &(st.encodeErrorJson(400, &(e.toStr()))))
+            }
+        }
+    }
+    match app.s.executeTab(&tabId, &req.sql, req.maxRows, &req.database, here()) {
+        Ok(res) { return w.json(&(st.encodeBatchResult(&res))) }
+        Err(e) { return jsonError(w, 400, &(e.toStr())) }
+    }
+}
+
+fn cancelTabHandler(app: &App, rq: mut &http.Request, w: mut &http.Response): Result[Unit, http.Error] {
+    let tabId = rq.param("tabId")
+    let triggered = app.s.cancelTab(&tabId)
+    let resp = if triggered { "{\"ok\":true,\"cancelled\":true}" } else { "{\"ok\":true,\"cancelled\":false}" }
+    return w.json(resp)
+}
+
+fn explainTabHandler(app: &App, rq: mut &http.Request, w: mut &http.Response): Result[Unit, http.Error] {
+    let tabId = rq.param("tabId")
+    let req = match readExplainReq(rq) {
+        Ok(v) { v }
+        Err(e) { return jsonError(w, e.status, &e.msg) }
+    }
+    match app.s.explainTab(&tabId, &req.sql, req.actual, here()) {
+        Ok(resp) { return w.json(&(json.encode(&resp))) }
+        Err(e) { return jsonError(w, 400, &(e.toStr())) }
+    }
+}
+
+fn csvEscape(s: &str): str {
+    if strings.contains(s, ",") || strings.contains(s, "\"") || strings.contains(s, "\n") || strings.contains(s, "\r") {
+        return "\"" + strings.replaceAll(s, "\"", "\"\"") + "\""
+    }
+    return s.clone()
+}
+
+fn exportTabHandler(app: &App, rq: mut &http.Request, w: mut &http.Response): Result[Unit, http.Error] {
+    let tabId = rq.param("tabId")
+    let fmt = rq.query("format").unwrapOr("csv")
+    let last = match app.s.lastTabSql(&tabId) {
+        Some(x) { x }
+        None { return jsonError(w, 404, "tab not found") }
+    }
+    if len(strings.trim(&last.sql)) == 0 {
+        return jsonError(w, 400, "no query executed in this tab yet")
+    }
+    let res = match app.s.executeTab(&tabId, &last.sql, 50000, &last.database, here()) {
+        Ok(r) { r }
+        Err(e) { return jsonError(w, 400, &(e.toStr())) }
+    }
+    if fmt == "json" {
+        w.header("Content-Disposition", "attachment; filename=\"results.json\"")
+        return w.json(&(st.encodeBatchResult(&res)))
+    }
+    w.header("Content-Type", "text/csv; charset=utf-8")
+    w.header("Content-Disposition", "attachment; filename=\"results.csv\"")
+    if len(res.resultSets) == 0 {
+        return w.writeStr("")
+    }
+    let rs = &res.resultSets[0]
+    var hdr = ""
+    for ci in 0..len(rs.columns) {
+        if ci > 0 { hdr += "," }
+        hdr += &(csvEscape(&rs.columns[ci].label))
+    }
+    hdr += "\n"
+    try w.writeStr(&hdr)
+    for row in rs.rows {
+        var line = ""
+        for ci in 0..len(row) {
+            if ci > 0 { line += "," }
+            match &row[ci] {
+                None {}
+                Some(v) { line += &(csvEscape(v)) }
+            }
+        }
+        line += "\n"
+        try w.writeStr(&line)
+    }
+    return w.flush()
+}
+
+fn shutdownHandler(app: &App, rq: mut &http.Request, w: mut &http.Response): Result[Unit, http.Error] {
+    match checkToken(app, rq) {
+        Ok(_) {}
+        Err(e) { return jsonError(w, e.status, &e.msg) }
+    }
+    rq.stopServer()
+    w.header("Connection", "close")
+    return w.json("{\"ok\":true,\"stopping\":true}")
+}
+
+fn buildRouter(): http.Router[App] {
+    var r = http.router[App]()
+    r.use(http.requestId[App])
+    r.use(http.securityHeaders[App])
+    r.use(http.accessLog[App])
+    r.useFn(http.compress[App]([zlib.gzipCodec()], http.compressOpts()))
+    r.useFnUnder("/api/", apiAuthMiddleware)
+
+    r.handle("GET /{$}", indexHandler)
+    r.handle("GET /assets/{path...}", uiAssetHandler)
+    r.handle("GET /components/{path...}", componentAssetHandler)
+
+    r.handle("GET /api/bootstrap", bootstrapHandler)
+    r.handle("POST /api/connections/test", testConnectionHandler)
+    r.handle("GET /api/servers", listServersHandler)
+    r.handle("POST /api/servers", connectServerHandler)
+    r.handle("DELETE /api/servers/{id}", disconnectServerHandler)
+    r.handle("GET /api/servers/{id}/tree", treeHandler)
+    r.handle("GET /api/servers/{id}/script", scriptHandler)
+    r.handle("GET /api/servers/{id}/autocomplete", autocompleteHandler)
+
+    var longOpts = http.routeOpts()
+    longOpts.deadlineMs = 600000
+    longOpts.maxBody = 8388608
+
+    r.handle("POST /api/tabs", openTabHandler)
+    r.handle("DELETE /api/tabs/{tabId}", closeTabHandler)
+    r.handle("POST /api/tabs/{tabId}/database", switchDbHandler)
+    r.handleWith("POST /api/tabs/{tabId}/execute", executeTabHandler, longOpts)
+    r.handle("POST /api/tabs/{tabId}/cancel", cancelTabHandler)
+    r.handleWith("POST /api/tabs/{tabId}/explain", explainTabHandler, longOpts)
+    r.handleWith("GET /api/tabs/{tabId}/export", exportTabHandler, longOpts)
+    r.handle("POST /api/shutdown", shutdownHandler)
+    return r
+}
+
+fn makeRandomToken(): str {
+    match crypto.randomBytes(16) {
+        Ok(b) { return crypto.hex(&b) }
+        Err(_) { return "dev-token-fallback" }
+    }
+}
+
+fn defaultSiblingDir(sub: &str): str {
+    let cwd = os.cwd()
+    let direct = fs.join(&cwd, sub)
+    if fs.isDir(&direct) { return direct }
+    let up = fs.join(&cwd, &("../" + sub))
+    if fs.isDir(&up) { return up }
+    return direct
+}
+
+fn main() {
+    var listenAddr = "127.0.0.1:5050"
+    var uiDir = defaultSiblingDir("sqlstudio/ui")
+    if !fs.isDir(&uiDir) { uiDir = defaultSiblingDir("ui") }
+    var compDir = defaultSiblingDir("web-components/src")
+    var tlsCert = ""
+    var tlsKey = ""
+    var requireToken = true
+
+    let args = os.arguments()
+    var i = 0
+    while i < len(args) {
+        let a = &args[i]
+        if a == "--listen" && i + 1 < len(args) {
+            i += 1
+            listenAddr = args[i].clone()
+        } else if a == "--ui-dir" && i + 1 < len(args) {
+            i += 1
+            uiDir = args[i].clone()
+        } else if a == "--components-dir" && i + 1 < len(args) {
+            i += 1
+            compDir = args[i].clone()
+        } else if a == "--tls-cert" && i + 1 < len(args) {
+            i += 1
+            tlsCert = args[i].clone()
+        } else if a == "--tls-key" && i + 1 < len(args) {
+            i += 1
+            tlsKey = args[i].clone()
+        } else if a == "--no-auth" {
+            requireToken = false
+        } else if a == "-h" || a == "--help" {
+            println("usage: sqlstudio [--listen HOST:PORT] [--ui-dir DIR] [--components-dir DIR] [--tls-cert FILE --tls-key FILE] [--no-auth]")
+            return
+        } else {
+            eprintln("sqlstudio: unknown argument " + a)
+            os.quit(2)
+        }
+        i += 1
+    }
+
+    let ln = match net.listen(&listenAddr) {
+        Ok(l) { l }
+        Err(e) { die(&("sqlstudio: listen " + listenAddr + ": " + e.toStr())) }
+    }
+    let bound = ln.localAddr()
+    let scheme = if len(tlsCert) > 0 { "https" } else { "http" }
+    println("Lexell SQL Studio listening on " + scheme + "://" + bound)
+    let _fl = io.flushStdout()
+
+    let tok = makeRandomToken()
+    let stVal = state.newStudioState(tok, uiDir, compDir, requireToken)
+    let app = App{s: stVal}
+    var cfg = http.defaults()
+    cfg.maxBody = 8388608
+
+    if len(tlsCert) > 0 {
+        var o = tls.defaults()
+        o.certFile = tlsCert.clone()
+        o.keyFile = if len(tlsKey) > 0 { tlsKey.clone() } else { tlsCert.clone() }
+        o.alpn = "h2,http/1.1"
+        let ctx = match tls.server(o) {
+            Ok(c) { c }
+            Err(e) { die(&("sqlstudio: tls: " + e.toStr())) }
+        }
+        match http.serveTls(ln, ctx, app, buildRouter(), cfg) {
+            Ok(stats) { println("stopped: " + stats.toStr()) }
+            Err(e) {
+                eprintln("sqlstudio: serveTls: " + e.toStr())
+                os.quit(1)
+            }
+        }
+    } else {
+        match http.serve(ln, app, buildRouter(), cfg) {
+            Ok(stats) { println("stopped: " + stats.toStr()) }
+            Err(e) {
+                eprintln("sqlstudio: serve: " + e.toStr())
+                os.quit(1)
+            }
+        }
+    }
+}

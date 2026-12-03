@@ -1,0 +1,566 @@
+// In-memory server and per-tab session state for Lexell SQL Studio.
+// Uses task.Shared so state reads/mutations never park on I/O, and task.any
+// to race active query execution against an explicit Cancel button.
+
+import "task"
+import "strings"
+import "sqldialect"
+import "./sqlstudio_types" as st
+import "./sqlstudio_engine" as eng
+
+type ServerEntry = record {
+    pub id: str
+    pub req: st.ConnectReq
+    pub summary: st.ServerSummary
+    pub pool: eng.EnginePool
+}
+
+type TabEntry = record {
+    pub tabId: str
+    pub serverId: str
+    pub dialect: str
+    pub req: st.ConnectReq
+    pub conn: Option[eng.EngineConn]
+    pub busy: bool
+    pub cancel: Option[task.Promise[Unit]]
+    pub database: str
+    pub inTransaction: bool
+    pub spid: str
+    pub lastSql: str
+}
+
+type StudioData = record {
+    pub servers: FastMap[str, ServerEntry]
+    pub serverOrder: []str
+    pub tabs: FastMap[str, TabEntry]
+    pub nextServerId: int
+    pub nextTabId: int
+}
+
+pub type StudioState = value record {
+    pub sh: task.Shared[StudioData]
+    pub token: str
+    pub uiDir: str
+    pub componentsDir: str
+    pub requireToken: bool
+}
+
+pub fn newStudioState(token: str, uiDir: str, componentsDir: str, requireToken: bool): StudioState {
+    let data = StudioData{
+        servers: newFastMap(),
+        serverOrder: [],
+        tabs: newFastMap(),
+        nextServerId: 1,
+        nextTabId: 1,
+    }
+    return StudioState{
+        sh: task.shared(data),
+        token: token,
+        uiDir: uiDir,
+        componentsDir: componentsDir,
+        requireToken: requireToken,
+    }
+}
+
+pub fn (s: &StudioState) share(): StudioState {
+    return StudioState{
+        sh: s.sh.share(),
+        token: s.token.clone(),
+        uiDir: s.uiDir.clone(),
+        componentsDir: s.componentsDir.clone(),
+        requireToken: s.requireToken,
+    }
+}
+
+pub fn (s: &StudioState) listServers(): []st.ServerSummary {
+    var out: []st.ServerSummary = []
+    s.sh.with(fn(d: mut &StudioData) {
+        for id in d.serverOrder {
+            match d.servers.find(&id) {
+                Some(entry) { append(mut &out, entry.summary.clone()) }
+                None {}
+            }
+        }
+    })
+    return out
+}
+
+pub fn (s: &StudioState) listTabs(): []st.TabSummary {
+    var out: []st.TabSummary = []
+    s.sh.with(fn(d: mut &StudioData) {
+        for i in 0..d.tabs.size() {
+            let t = d.tabs.valAt(i)
+            append(mut &out, st.TabSummary{
+                tabId: t.tabId.clone(),
+                serverId: t.serverId.clone(),
+                dialect: t.dialect.clone(),
+                database: t.database.clone(),
+                inTransaction: t.inTransaction,
+                busy: t.busy,
+                spid: t.spid.clone(),
+            })
+        }
+    })
+    return out
+}
+
+pub type ServerLookup = record {
+    pub req: st.ConnectReq
+    pub summary: st.ServerSummary
+    pub pool: eng.EnginePool
+}
+
+pub fn (s: &StudioState) getServer(serverId: &str): Option[ServerLookup] {
+    var out: Option[ServerLookup] = None
+    s.sh.with(fn(d: mut &StudioData) {
+        match d.servers.find(serverId) {
+            Some(entry) {
+                out = Some(ServerLookup{
+                    req: entry.req.clone(),
+                    summary: entry.summary.clone(),
+                    pool: entry.pool.share(),
+                })
+            }
+            None {}
+        }
+    })
+    return out
+}
+
+pub fn (s: &StudioState) connectServer(rawReq: &st.ConnectReq, w: Where): Result[st.ServerSummary, sqldialect.DbError] {
+    let dialect = match st.normalizeDialect(&rawReq.dialect) {
+        Ok(d) { d }
+        Err(e) { return Err(sqldialect.inputError(&e)) }
+    }
+    var req = rawReq.clone()
+    req.dialect = dialect.clone()
+
+    let dsn = match eng.buildDsn(&req) {
+        Ok(x) { x }
+        Err(e) { return Err(sqldialect.inputError(&e)) }
+    }
+    let conn = try eng.connectOne(&req, w)
+    let eng.ConnectInfo{dialect: _, serverVersion: sv, database: infoDb, encryption: enc, banner: ban, spid: _} = eng.connInfo(&conn)
+    let pool = try eng.openPool(&req, 3)
+
+    let hostLabel = if len(strings.trim(&req.host)) > 0 { req.host.clone() } else { "localhost" }
+    let defPort = if req.port > 0 { req.port } else if dialect == "sqlserver" { 1433 } else if dialect == "postgres" { 5432 } else { 1521 }
+    let lbl = if len(strings.trim(&req.label)) > 0 {
+        req.label.clone()
+    } else {
+        hostLabel + ":" + defPort.toStr()
+    }
+    let dbName = if len(infoDb) > 0 { infoDb } else { req.database.clone() }
+
+    var id = ""
+    var summary = st.ServerSummary{
+        id: "",
+        dialect: dialect.clone(),
+        label: lbl,
+        host: hostLabel,
+        port: defPort,
+        user: req.user.clone(),
+        database: dbName,
+        dsnMasked: eng.maskDsn(&dialect, &dsn),
+        serverVersion: sv,
+        encryption: enc,
+        banner: ban,
+    }
+    s.sh.with(fn(d: mut &StudioData) {
+        id = "srv_" + d.nextServerId.toStr()
+        d.nextServerId += 1
+        summary.id = id.clone()
+        d.servers.put(id.clone(), ServerEntry{
+            id: id.clone(),
+            req: req.clone(),
+            summary: summary.clone(),
+            pool: pool.share(),
+        })
+        append(mut &d.serverOrder, id.clone())
+    })
+    return Ok(summary)
+}
+
+pub fn (s: &StudioState) disconnectServer(serverId: &str): bool {
+    var removed = false
+    s.sh.with(fn(d: mut &StudioData) {
+        match d.servers.remove(serverId) {
+            Some(_) {
+                removed = true
+                var nextOrder: []str = []
+                for x in d.serverOrder {
+                    if x != serverId { append(mut &nextOrder, x.clone()) }
+                }
+                d.serverOrder = nextOrder
+                // Also drop idle tabs belonging to this server and cancel busy ones.
+                var killIds: []str = []
+                for i in 0..d.tabs.size() {
+                    if d.tabs.valAt(i).serverId == serverId {
+                        append(mut &killIds, d.tabs.keyAt(i).clone())
+                    }
+                }
+                for tid in killIds {
+                    if d.tabs.has(&tid) {
+                        let t = d.tabs.atMut(&tid)
+                        match replace(mut &t.cancel, None) {
+                            Some(p) {
+                                var pr = p
+                                pr.complete(Unit{})
+                            }
+                            None {}
+                        }
+                    }
+                    let _r = d.tabs.remove(&tid)
+                }
+            }
+            None {}
+        }
+    })
+    return removed
+}
+
+pub fn (s: &StudioState) openTab(serverId: &str, dbOverride: &str, w: Where): Result[st.TabSummary, sqldialect.DbError] {
+    let srv = match s.getServer(serverId) {
+        Some(x) { x }
+        None { return Err(sqldialect.inputError("unknown server id")) }
+    }
+    var req = srv.req
+    if len(dbOverride) > 0 {
+        req.database = dbOverride.clone()
+        if len(req.dsn) > 0 && req.dialect == "postgres" {
+            req.dsn = ""
+        }
+    }
+    var conn = try eng.connectOne(&req, w)
+    if len(dbOverride) > 0 && req.dialect != "postgres" {
+        let _sw = try eng.switchDatabase(mut &conn, &req, dbOverride, w)
+    }
+    let eng.ConnectInfo{dialect: _, serverVersion: _, database: infoDb, encryption: _, banner: _, spid: spidVal} = eng.connInfo(&conn)
+    var optConn: Option[eng.EngineConn] = Some(conn)
+    let dbName = if len(infoDb) > 0 { infoDb } else { req.database.clone() }
+
+    var summary = st.TabSummary{
+        tabId: "",
+        serverId: serverId.clone(),
+        dialect: req.dialect.clone(),
+        database: dbName.clone(),
+        inTransaction: false,
+        busy: false,
+        spid: spidVal.clone(),
+    }
+    s.sh.with(fn(d: mut &StudioData) {
+        let tid = "tab_" + d.nextTabId.toStr()
+        d.nextTabId += 1
+        summary.tabId = tid.clone()
+        d.tabs.put(tid.clone(), TabEntry{
+            tabId: tid,
+            serverId: serverId.clone(),
+            dialect: req.dialect.clone(),
+            req: req.clone(),
+            conn: replace(mut &optConn, None),
+            busy: false,
+            cancel: None,
+            database: dbName.clone(),
+            inTransaction: false,
+            spid: spidVal.clone(),
+            lastSql: "",
+        })
+    })
+    return Ok(summary)
+}
+
+pub fn (s: &StudioState) closeTab(tabId: &str): bool {
+    var removed = false
+    s.sh.with(fn(d: mut &StudioData) {
+        if d.tabs.has(tabId) {
+            let t = d.tabs.atMut(tabId)
+            match replace(mut &t.cancel, None) {
+                Some(p) {
+                    var pr = p
+                    pr.complete(Unit{})
+                }
+                None {}
+            }
+        }
+        match d.tabs.remove(tabId) {
+            Some(_) { removed = true }
+            None {}
+        }
+    })
+    return removed
+}
+
+pub fn (s: &StudioState) cancelTab(tabId: &str): bool {
+    var triggered = false
+    s.sh.with(fn(d: mut &StudioData) {
+        if d.tabs.has(tabId) {
+            let t = d.tabs.atMut(tabId)
+            match replace(mut &t.cancel, None) {
+                Some(p) {
+                    var pr = p
+                    pr.complete(Unit{})
+                    triggered = true
+                }
+                None {}
+            }
+        }
+    })
+    return triggered
+}
+
+type CheckedOut = record {
+    pub dialect: str
+    pub req: st.ConnectReq
+    pub conn: Option[eng.EngineConn]
+    pub database: str
+    pub cancelFut: task.Future[Unit]
+}
+
+fn checkoutTab(s: &StudioState, tabId: &str, sql: &str): Result[CheckedOut, sqldialect.DbError] {
+    var found = false
+    var busy = false
+    var out: Option[CheckedOut] = None
+
+    s.sh.with(fn(d: mut &StudioData) {
+        if d.tabs.has(tabId) {
+            found = true
+            let t = d.tabs.atMut(tabId)
+            if t.busy {
+                busy = true
+            } else {
+                t.busy = true
+                if len(sql) > 0 { t.lastSql = sql.clone() }
+                let task.Handoff{promise: p, future: f} = task.promise[Unit]()
+                t.cancel = Some(p)
+                let c = replace(mut &t.conn, None)
+                out = Some(CheckedOut{
+                    dialect: t.dialect.clone(),
+                    req: t.req.clone(),
+                    conn: c,
+                    database: t.database.clone(),
+                    cancelFut: f,
+                })
+            }
+        }
+    })
+    if !found { return Err(sqldialect.inputError("unknown tab session")) }
+    if busy { return Err(sqldialect.inputError("tab is already executing a query")) }
+    return Ok(out.unwrap())
+}
+
+fn returnTab(s: &StudioState, tabId: &str, conn: Option[eng.EngineConn], db: &str, inTx: bool, spid: &str) {
+    var optConn = conn
+    s.sh.with(fn(d: mut &StudioData) {
+        if d.tabs.has(tabId) {
+            let t = d.tabs.atMut(tabId)
+            t.busy = false
+            t.cancel = None
+            t.conn = replace(mut &optConn, None)
+            if len(db) > 0 { t.database = db.clone() }
+            t.inTransaction = inTx
+            if len(spid) > 0 { t.spid = spid.clone() }
+        }
+    })
+}
+
+type ExecJob = record {
+    pub conn: Option[eng.EngineConn]
+    pub req: st.ConnectReq
+    pub database: str
+    pub sql: str
+    pub maxRows: int
+}
+
+type ExecDone = record {
+    pub conn: Option[eng.EngineConn]
+    pub res: st.BatchResult
+}
+
+type RaceOut = closed {
+    Done(ExecDone)
+    Cancelled
+}
+
+fn openTabFallback(req: &st.ConnectReq, db: &str, w: Where): Result[eng.EngineConn, sqldialect.DbError] {
+    var r2 = req.clone()
+    if len(db) > 0 {
+        r2.database = db.clone()
+        if len(r2.dsn) > 0 && r2.dialect == "postgres" { r2.dsn = "" }
+    }
+    return eng.connectOne(&r2, w)
+}
+
+fn ensureTabConn(s: &StudioState, tabId: &str, maybeConn: Option[eng.EngineConn], req: &st.ConnectReq, curDb: &str, w: Where): Result[eng.EngineConn, sqldialect.DbError] {
+    match move(maybeConn) {
+        Some(c) { return Ok(c) }
+        None {
+            match openTabFallback(req, curDb, w) {
+                Ok(c) { return Ok(c) }
+                Err(e) {
+                    returnTab(s, tabId, None, curDb, false, "")
+                    return Err(e)
+                }
+            }
+        }
+    }
+}
+
+fn runExecJob(job: ExecJob): RaceOut {
+    let ExecJob{conn: maybe, req: req, database: db, sql: sql, maxRows: maxRows} = move(job)
+    var connRes: Result[eng.EngineConn, sqldialect.DbError] = match move(maybe) {
+        Some(c) { Ok(c) }
+        None { openTabFallback(&req, &db, here()) }
+    }
+    match move(connRes) {
+        Err(e) {
+            return RaceOut.Done(ExecDone{
+                conn: None,
+                res: st.BatchResult{
+                    ok: false, elapsedMs: 0, inTransaction: false, database: db,
+                    resultSets: [],
+                    messages: [st.MessageItem{kind: "error", code: e.code, state: e.state.clone(), severity: 16, line: 1, text: e.msg.clone(), detail: "", hint: ""}],
+                },
+            })
+        }
+        Ok(c) {
+            var conn = c
+            let res = eng.executeSql(mut &conn, &sql, maxRows, here())
+            return RaceOut.Done(ExecDone{conn: Some(conn), res: res})
+        }
+    }
+}
+
+type RaceInputs = record {
+    pub job: ExecJob
+    pub fut: task.Future[Unit]
+}
+
+fn waitCancel(fut: task.Future[Unit]): RaceOut {
+    var f = fut
+    let _r = f.wait(here())
+    return RaceOut.Cancelled
+}
+
+pub fn (s: &StudioState) executeTab(tabId: &str, sql: &str, maxRows: int, dbOverride: &str, w: Where): Result[st.BatchResult, sqldialect.DbError] {
+    let co = try checkoutTab(s, tabId, sql)
+    let CheckedOut{dialect: dialect, req: req, conn: mutConn, database: curDb, cancelFut: cFut} = move(co)
+    let targetDb = if len(dbOverride) > 0 { dbOverride.clone() } else { curDb }
+    let inputsBox = task.shared[Option[RaceInputs]](Some(RaceInputs{
+        job: ExecJob{
+            conn: mutConn,
+            req: req.clone(),
+            database: targetDb.clone(),
+            sql: sql.clone(),
+            maxRows: maxRows,
+        },
+        fut: cFut,
+    }))
+
+    let race = task.scoped(fn(sc: mut &task.Scope): RaceOut {
+        var taken: Option[RaceInputs] = None
+        inputsBox.with(fn(b: mut &Option[RaceInputs]) {
+            taken = replace(b, None)
+        })
+        let RaceInputs{job: job, fut: fut} = move(taken).unwrap()
+        let fExec = sc.start(runExecJob, job)
+        let fCancel = sc.start(waitCancel, fut)
+        match task.any([fExec, fCancel], w) {
+            Ok(v) { return v }
+            Err(_) { return RaceOut.Cancelled }
+        }
+    }, w)
+
+    var backConn: Option[eng.EngineConn] = None
+    var finalRes = st.BatchResult{
+        ok: false, elapsedMs: 0, inTransaction: false, database: targetDb.clone(),
+        resultSets: [], messages: [],
+    }
+    match move(race) {
+        RaceOut.Done(d) {
+            let ExecDone{conn: c, res: r} = move(d)
+            backConn = c
+            finalRes = r
+        }
+        RaceOut.Cancelled {
+            finalRes = st.BatchResult{
+                ok: false,
+                elapsedMs: 0,
+                inTransaction: false,
+                database: targetDb.clone(),
+                resultSets: [],
+                messages: [st.MessageItem{
+                    kind: "error", code: sqldialect.E_CANCELLED, state: "", severity: 16, line: 1,
+                    text: "Query execution was cancelled by user.", detail: "", hint: ""
+                }],
+            }
+        }
+    }
+
+    var inTx = finalRes.inTransaction
+    var spid = ""
+    var dbOut = if len(finalRes.database) > 0 { finalRes.database.clone() } else { targetDb }
+    match &backConn {
+        Some(c) {
+            let eng.ConnectInfo{dialect: _, serverVersion: _, database: cDb, encryption: _, banner: _, spid: cSpid} = eng.connInfo(c)
+            inTx = eng.connInTransaction(c)
+            if len(cDb) > 0 { dbOut = cDb }
+            spid = cSpid
+        }
+        None {}
+    }
+    returnTab(s, tabId, backConn, &dbOut, inTx, &spid)
+    return Ok(finalRes)
+}
+
+pub fn (s: &StudioState) switchTabDatabase(tabId: &str, dbName: &str, w: Where): Result[str, sqldialect.DbError] {
+    let co = try checkoutTab(s, tabId, "")
+    let CheckedOut{dialect: _, req: req, conn: maybeConn, database: curDb, cancelFut: _} = move(co)
+    var conn = try ensureTabConn(s, tabId, maybeConn, &req, &curDb, w)
+    match eng.switchDatabase(mut &conn, &req, dbName, w) {
+        Ok(newDb) {
+            let info = eng.connInfo(&conn)
+            let inTx = eng.connInTransaction(&conn)
+            returnTab(s, tabId, Some(conn), &newDb, inTx, &info.spid)
+            return Ok(newDb)
+        }
+        Err(e) {
+            let inTx = eng.connInTransaction(&conn)
+            returnTab(s, tabId, Some(conn), &curDb, inTx, "")
+            return Err(e)
+        }
+    }
+}
+
+pub fn (s: &StudioState) explainTab(tabId: &str, sql: &str, actual: bool, w: Where): Result[st.ExplainResp, sqldialect.DbError] {
+    let co = try checkoutTab(s, tabId, "")
+    let CheckedOut{dialect: _, req: req, conn: maybeConn, database: curDb, cancelFut: _} = move(co)
+    var conn = try ensureTabConn(s, tabId, maybeConn, &req, &curDb, w)
+    let resp = eng.explainSql(mut &conn, sql, actual, w)
+    let info = eng.connInfo(&conn)
+    let inTx = eng.connInTransaction(&conn)
+    returnTab(s, tabId, Some(conn), &curDb, inTx, &info.spid)
+    return Ok(resp)
+}
+
+pub type LastTabSql = record {
+    pub sql: str
+    pub req: st.ConnectReq
+    pub database: str
+}
+
+pub fn (s: &StudioState) lastTabSql(tabId: &str): Option[LastTabSql] {
+    var out: Option[LastTabSql] = None
+    s.sh.with(fn(d: mut &StudioData) {
+        match d.tabs.find(tabId) {
+            Some(t) {
+                out = Some(LastTabSql{
+                    sql: t.lastSql.clone(),
+                    req: t.req.clone(),
+                    database: t.database.clone(),
+                })
+            }
+            None {}
+        }
+    })
+    return out
+}

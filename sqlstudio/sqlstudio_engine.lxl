@@ -1,0 +1,1233 @@
+// Multi-database engine abstraction for Lexell SQL Studio.
+// Wraps sqlserver (TDS), postgres (pgwire), and oracle (TNS) with:
+// - DSN building & credential masking
+// - Dialect-aware batch/statement splitting (GO [N], ; with $$...$$, PL/SQL /)
+// - Multi-result-set execution, diagnostics/warnings/errors, and exact type mapping
+// - Execution plan capture (Showplan XML / EXPLAIN JSON / DBMS_XPLAN)
+
+import "strings"
+import "time"
+import "url"
+import "sqldialect"
+import "sqlserver"
+import "postgres"
+import "oracle"
+import "pgwire"
+import "tds"
+import "./sqlstudio_types" as st
+
+// ---- DSN building and masking
+
+fn quoteLibpq(v: &str): str {
+    var b = "'"
+    for i in 0..len(v) {
+        let c = v[i]
+        if c == '\'' || c == '\\' { b.addByte('\\') }
+        b.addByte(c)
+    }
+    b.addByte('\'')
+    return b
+}
+
+fn appendLibpqKv(dst: mut &str, key: &str, val: &str) {
+    if len(val) == 0 { return }
+    if len(dst) > 0 { dst += " " }
+    dst += key
+    dst += "="
+    dst += &(quoteLibpq(val))
+}
+
+fn quoteSemiVal(v: &str): str {
+    if strings.indexOfByte(v, ';', 0) < 0 && strings.indexOfByte(v, '{', 0) < 0 &&
+       strings.indexOfByte(v, '}', 0) < 0 && strings.indexOfByte(v, ' ', 0) < 0 {
+        return v.clone()
+    }
+    var b = "{"
+    for i in 0..len(v) {
+        let c = v[i]
+        if c == '}' { b += "}}" } else { b.addByte(c) }
+    }
+    b += "}"
+    return b
+}
+
+fn appendSemiKv(dst: mut &str, key: &str, val: &str) {
+    if len(val) == 0 { return }
+    if len(dst) > 0 && dst[len(dst) - 1] != ';' { dst += ";" }
+    dst += key
+    dst += "="
+    dst += &(quoteSemiVal(val))
+}
+
+pub fn buildDsn(req: &st.ConnectReq): Result[str, str] {
+    let dialect = try st.normalizeDialect(&req.dialect)
+    let raw = strings.trim(&req.dsn)
+    if len(raw) > 0 {
+        return Ok(raw)
+    }
+    let host = if len(strings.trim(&req.host)) > 0 { strings.trim(&req.host) } else { "127.0.0.1" }
+    if dialect == "sqlserver" {
+        let port = if req.port > 0 { req.port } else { 1433 }
+        var out = ""
+        appendSemiKv(mut &out, "Server", &(host + "," + port.toStr()))
+        if len(req.database) > 0 { appendSemiKv(mut &out, "Database", &req.database) }
+        if len(req.user) > 0 { appendSemiKv(mut &out, "UID", &req.user) }
+        if len(req.password) > 0 { appendSemiKv(mut &out, "PWD", &req.password) }
+        let enc = strings.toLowerAscii(&(strings.trim(&req.encrypt)))
+        if enc == "disable" || enc == "no" {
+            appendSemiKv(mut &out, "Encrypt", "no")
+        } else if enc == "strict" {
+            appendSemiKv(mut &out, "Encrypt", "strict")
+            appendSemiKv(mut &out, "TrustServerCertificate", "no")
+        } else if enc == "require" || enc == "yes" || enc == "mandatory" {
+            appendSemiKv(mut &out, "Encrypt", "yes")
+            appendSemiKv(mut &out, "TrustServerCertificate", "yes")
+        } else {
+            appendSemiKv(mut &out, "Encrypt", "optional")
+            appendSemiKv(mut &out, "TrustServerCertificate", "yes")
+        }
+        return Ok(out)
+    }
+    if dialect == "postgres" {
+        var out = ""
+        appendLibpqKv(mut &out, "host", &host)
+        if req.port > 0 { appendLibpqKv(mut &out, "port", &(req.port.toStr())) }
+        if len(req.user) > 0 { appendLibpqKv(mut &out, "user", &req.user) }
+        if len(req.password) > 0 { appendLibpqKv(mut &out, "password", &req.password) }
+        let db = if len(req.database) > 0 { req.database.clone() } else { "postgres" }
+        appendLibpqKv(mut &out, "dbname", &db)
+        let enc = strings.toLowerAscii(&(strings.trim(&req.encrypt)))
+        if enc == "disable" {
+            appendLibpqKv(mut &out, "sslmode", "disable")
+        } else if enc == "require" || enc == "strict" {
+            appendLibpqKv(mut &out, "sslmode", "require")
+        }
+        return Ok(out)
+    }
+    // oracle
+    let port = if req.port > 0 { req.port } else { 1521 }
+    let svc = if len(req.database) > 0 { req.database.clone() } else { "FREEPDB1" }
+    let enc = strings.toLowerAscii(&(strings.trim(&req.encrypt)))
+    let ds = (if enc == "require" || enc == "strict" { "tcps://" } else { "" }) + host + ":" + port.toStr() + "/" + svc
+    var out = ""
+    appendSemiKv(mut &out, "Data Source", &ds)
+    if len(req.user) > 0 { appendSemiKv(mut &out, "User Id", &req.user) }
+    if len(req.password) > 0 { appendSemiKv(mut &out, "Password", &req.password) }
+    return Ok(out)
+}
+
+pub fn maskDsn(dialect: &str, dsn: &str): str {
+    if dialect == "sqlserver" { return sqlserver.masked(dsn) }
+    if dialect == "oracle" { return oracle.masked(dsn) }
+    // Postgres: redact password=... or :pass@ in URI
+    var out = dsn.clone()
+    let schemePos = strings.indexOf(&out, "://", 0)
+    if schemePos >= 0 {
+        let restStart = schemePos + 3
+        let atPos = strings.indexOfByte(&out, '@', restStart)
+        if atPos >= 0 {
+            let colonPos = strings.indexOfByte(&out, ':', restStart)
+            if colonPos >= 0 && colonPos < atPos {
+                return out[0..colonPos + 1] + "***" + out[atPos..]
+            }
+        }
+        return out
+    }
+    // key=val style: redact password=...
+    var res = ""
+    var i = 0
+    while i < len(out) {
+        if i + 9 <= len(out) && strings.equalFoldAscii(&out[i..i + 9], "password=") && (i == 0 || out[i - 1] == ' ') {
+            res += "password=***"
+            i += 9
+            if i < len(out) && out[i] == '\'' {
+                i += 1
+                while i < len(out) {
+                    if out[i] == '\\' && i + 1 < len(out) { i += 2; continue }
+                    if out[i] == '\'' { i += 1; break }
+                    i += 1
+                }
+            } else {
+                while i < len(out) && out[i] != ' ' { i += 1 }
+            }
+        } else {
+            res.addByte(out[i])
+            i += 1
+        }
+    }
+    return res
+}
+
+// ---- Batch and statement splitters
+
+fn isIdentStart(c: byte): bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+fn isIdentChar(c: byte): bool {
+    return isIdentStart(c) || (c >= '0' && c <= '9')
+}
+
+fn matchDollarTag(s: &str, pos: int): Option[str] {
+    if pos >= len(s) || s[pos] != '$' { return None }
+    var j = pos + 1
+    if j < len(s) && s[j] == '$' { return Some("$$") }
+    if j >= len(s) || !isIdentStart(s[j]) { return None }
+    j += 1
+    while j < len(s) && isIdentChar(s[j]) { j += 1 }
+    if j < len(s) && s[j] == '$' {
+        return Some(s[pos..j + 1].clone())
+    }
+    return None
+}
+
+fn hasNonWs(s: &str): bool {
+    for i in 0..len(s) {
+        let c = s[i]
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' { return true }
+    }
+    return false
+}
+
+// Parse a SQL Server batch separator line: optional spaces, "GO" (case-insensitive), optional spaces + repeat count.
+fn parseGoLine(line: &str): Option[int] {
+    let t = strings.trim(line)
+    if len(t) < 2 { return None }
+    if !strings.equalFoldAscii(&t[0..2], "go") { return None }
+    if len(t) == 2 { return Some(1) }
+    if t[2] != ' ' && t[2] != '\t' { return None }
+    let rest = strings.trim(&t[2..])
+    if len(rest) == 0 { return Some(1) }
+    match strings.parseIntOpt(&rest) {
+        Some(n) {
+            if n >= 1 && n <= 1000 { return Some(n) }
+            return None
+        }
+        None { return None }
+    }
+}
+
+pub type BatchUnit = value record {
+    pub sql: str
+    pub startLine: int
+    pub repeat: int
+}
+
+// Splits T-SQL scripts on standalone GO [N] lines outside quotes and block comments.
+pub fn splitSqlServerBatches(script: &str): []BatchUnit {
+    var out: []BatchUnit = []
+    var buf = ""
+    var batchStartLine = 1
+    var curLineNo = 1
+    var inSingle = false
+    var inDouble = false
+    var inBracket = false
+    var blockDepth = 0
+
+    let lines = strings.split(script, "\n")
+    for li in 0..len(lines) {
+        var line = lines[li]
+        if len(line) > 0 && line[len(line) - 1] == '\r' {
+            line = line[0..len(line) - 1]
+        }
+        if !inSingle && !inDouble && !inBracket && blockDepth == 0 {
+            match parseGoLine(&line) {
+                Some(rep) {
+                    if hasNonWs(&buf) {
+                        append(mut &out, BatchUnit{sql: buf.clone(), startLine: batchStartLine, repeat: rep})
+                    }
+                    buf = ""
+                    batchStartLine = curLineNo + 1
+                    curLineNo += 1
+                    continue
+                }
+                None {}
+            }
+        }
+        if len(buf) > 0 { buf += "\n" }
+        buf += &line
+
+        // Advance lexical state across line
+        var i = 0
+        var inLineComment = false
+        while i < len(line) {
+            let c = line[i]
+            if inLineComment { break }
+            if blockDepth > 0 {
+                if c == '/' && i + 1 < len(line) && line[i + 1] == '*' {
+                    blockDepth += 1
+                    i += 2
+                    continue
+                }
+                if c == '*' && i + 1 < len(line) && line[i + 1] == '/' {
+                    blockDepth -= 1
+                    i += 2
+                    continue
+                }
+                i += 1
+                continue
+            }
+            if inSingle {
+                if c == '\'' {
+                    if i + 1 < len(line) && line[i + 1] == '\'' { i += 2; continue }
+                    inSingle = false
+                }
+                i += 1
+                continue
+            }
+            if inDouble {
+                if c == '"' {
+                    if i + 1 < len(line) && line[i + 1] == '"' { i += 2; continue }
+                    inDouble = false
+                }
+                i += 1
+                continue
+            }
+            if inBracket {
+                if c == ']' {
+                    if i + 1 < len(line) && line[i + 1] == ']' { i += 2; continue }
+                    inBracket = false
+                }
+                i += 1
+                continue
+            }
+            if c == '-' && i + 1 < len(line) && line[i + 1] == '-' {
+                inLineComment = true
+                break
+            }
+            if c == '/' && i + 1 < len(line) && line[i + 1] == '*' {
+                blockDepth += 1
+                i += 2
+                continue
+            }
+            if c == '\'' { inSingle = true; i += 1; continue }
+            if c == '"' { inDouble = true; i += 1; continue }
+            if c == '[' { inBracket = true; i += 1; continue }
+            i += 1
+        }
+        curLineNo += 1
+    }
+    if hasNonWs(&buf) {
+        append(mut &out, BatchUnit{sql: buf, startLine: batchStartLine, repeat: 1})
+    }
+    return out
+}
+
+// Splits PostgreSQL scripts on top-level ';' outside quotes, comments, and $tag$...$tag$.
+pub fn splitPostgresStatements(script: &str): []BatchUnit {
+    var out: []BatchUnit = []
+    var buf = ""
+    var startLine = 1
+    var curLine = 1
+    var inSingle = false
+    var inDouble = false
+    var inLineComment = false
+    var blockDepth = 0
+    var dollarTag = ""
+    var i = 0
+    while i < len(script) {
+        let c = script[i]
+        if c == '\n' { curLine += 1; inLineComment = false }
+        if inLineComment {
+            buf.addByte(c)
+            i += 1
+            continue
+        }
+        if blockDepth > 0 {
+            if c == '/' && i + 1 < len(script) && script[i + 1] == '*' {
+                blockDepth += 1
+                buf += "/*"
+                i += 2
+                continue
+            }
+            if c == '*' && i + 1 < len(script) && script[i + 1] == '/' {
+                blockDepth -= 1
+                buf += "*/"
+                i += 2
+                continue
+            }
+            buf.addByte(c)
+            i += 1
+            continue
+        }
+        if len(dollarTag) > 0 {
+            if i + len(dollarTag) <= len(script) && script[i..i + len(dollarTag)] == dollarTag {
+                buf += &dollarTag
+                i += len(dollarTag)
+                dollarTag = ""
+                continue
+            }
+            buf.addByte(c)
+            i += 1
+            continue
+        }
+        if inSingle {
+            buf.addByte(c)
+            if c == '\'' {
+                if i + 1 < len(script) && script[i + 1] == '\'' {
+                    buf.addByte('\'')
+                    i += 2
+                    continue
+                }
+                inSingle = false
+            }
+            i += 1
+            continue
+        }
+        if inDouble {
+            buf.addByte(c)
+            if c == '"' {
+                if i + 1 < len(script) && script[i + 1] == '"' {
+                    buf.addByte('"')
+                    i += 2
+                    continue
+                }
+                inDouble = false
+            }
+            i += 1
+            continue
+        }
+        if c == '-' && i + 1 < len(script) && script[i + 1] == '-' {
+            inLineComment = true
+            buf += "--"
+            i += 2
+            continue
+        }
+        if c == '/' && i + 1 < len(script) && script[i + 1] == '*' {
+            blockDepth += 1
+            buf += "/*"
+            i += 2
+            continue
+        }
+        if c == '\'' { inSingle = true; buf.addByte(c); i += 1; continue }
+        if c == '"' { inDouble = true; buf.addByte(c); i += 1; continue }
+        if c == '$' {
+            match matchDollarTag(script, i) {
+                Some(tag) {
+                    dollarTag = tag.clone()
+                    buf += &tag
+                    i += len(tag)
+                    continue
+                }
+                None {}
+            }
+        }
+        if c == ';' {
+            if hasNonWs(&buf) {
+                append(mut &out, BatchUnit{sql: strings.trim(&buf), startLine: startLine, repeat: 1})
+            }
+            buf = ""
+            startLine = curLine
+            i += 1
+            continue
+        }
+        if len(buf) == 0 && (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            startLine = curLine
+            i += 1
+            continue
+        }
+        buf.addByte(c)
+        i += 1
+    }
+    if hasNonWs(&buf) {
+        append(mut &out, BatchUnit{sql: strings.trim(&buf), startLine: startLine, repeat: 1})
+    }
+    return out
+}
+
+fn skipWsAndSqlComments(s: &str): str {
+    var i = 0
+    while i < len(s) {
+        let c = s[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' { i += 1; continue }
+        if c == '-' && i + 1 < len(s) && s[i + 1] == '-' {
+            i += 2
+            while i < len(s) && s[i] != '\n' { i += 1 }
+            continue
+        }
+        if c == '/' && i + 1 < len(s) && s[i + 1] == '*' {
+            i += 2
+            while i + 1 < len(s) && !(s[i] == '*' && s[i + 1] == '/') { i += 1 }
+            if i + 1 < len(s) { i += 2 } else { i = len(s) }
+            continue
+        }
+        break
+    }
+    return s[i..].clone()
+}
+
+fn startsWordCi(s: &str, word: &str): bool {
+    if len(s) < len(word) { return false }
+    if !strings.equalFoldAscii(&s[0..len(word)], word) { return false }
+    if len(s) == len(word) { return true }
+    let next = s[len(word)]
+    return next == ' ' || next == '\t' || next == '\r' || next == '\n' || next == ';' || next == '/'
+}
+
+fn isOraclePlsqlStart(sql: &str): bool {
+    let clean = skipWsAndSqlComments(sql)
+    if startsWordCi(&clean, "begin") || startsWordCi(&clean, "declare") { return true }
+    if !startsWordCi(&clean, "create") { return false }
+    var rest = skipWsAndSqlComments(&clean[6..])
+    if startsWordCi(&rest, "or") {
+        let afterOr = skipWsAndSqlComments(&rest[2..])
+        if startsWordCi(&afterOr, "replace") { rest = skipWsAndSqlComments(&afterOr[7..]) }
+    }
+    if startsWordCi(&rest, "editionable") { rest = skipWsAndSqlComments(&rest[11..]) }
+    if startsWordCi(&rest, "noneditionable") { rest = skipWsAndSqlComments(&rest[14..]) }
+    return startsWordCi(&rest, "procedure") || startsWordCi(&rest, "function") ||
+           startsWordCi(&rest, "package") || startsWordCi(&rest, "trigger") ||
+           startsWordCi(&rest, "type")
+}
+
+// Splits Oracle SQL (;) and PL/SQL blocks (terminated by standalone '/').
+pub fn splitOracleStatements(script: &str): []BatchUnit {
+    var out: []BatchUnit = []
+    var buf = ""
+    var startLine = 1
+    var curLine = 1
+    var inSingle = false
+    var inDouble = false
+    var blockComment = false
+    var plsqlMode = false
+
+    let lines = strings.split(script, "\n")
+    for li in 0..len(lines) {
+        var line = lines[li]
+        if len(line) > 0 && line[len(line) - 1] == '\r' {
+            line = line[0..len(line) - 1]
+        }
+        if !inSingle && !inDouble && !blockComment && strings.trim(&line) == "/" {
+            if hasNonWs(&buf) {
+                append(mut &out, BatchUnit{sql: strings.trim(&buf), startLine: startLine, repeat: 1})
+            }
+            buf = ""
+            plsqlMode = false
+            startLine = curLine + 1
+            curLine += 1
+            continue
+        }
+
+        if len(buf) == 0 {
+            startLine = curLine
+            plsqlMode = isOraclePlsqlStart(&line)
+        } else if !plsqlMode {
+            plsqlMode = isOraclePlsqlStart(&(buf + "\n" + line))
+        }
+
+        if plsqlMode {
+            if len(buf) > 0 { buf += "\n" }
+            buf += &line
+            // Update quote/comment state across line
+            var i = 0
+            while i < len(line) {
+                let c = line[i]
+                if blockComment {
+                    if c == '*' && i + 1 < len(line) && line[i + 1] == '/' { blockComment = false; i += 2; continue }
+                    i += 1; continue
+                }
+                if inSingle {
+                    if c == '\'' {
+                        if i + 1 < len(line) && line[i + 1] == '\'' { i += 2; continue }
+                        inSingle = false
+                    }
+                    i += 1; continue
+                }
+                if inDouble {
+                    if c == '"' { inDouble = false }
+                    i += 1; continue
+                }
+                if c == '-' && i + 1 < len(line) && line[i + 1] == '-' { break }
+                if c == '/' && i + 1 < len(line) && line[i + 1] == '*' { blockComment = true; i += 2; continue }
+                if c == '\'' { inSingle = true; i += 1; continue }
+                if c == '"' { inDouble = true; i += 1; continue }
+                i += 1
+            }
+        } else {
+            // SQL mode: split on top-level ';'
+            var i = 0
+            while i < len(line) {
+                let c = line[i]
+                if blockComment {
+                    buf.addByte(c)
+                    if c == '*' && i + 1 < len(line) && line[i + 1] == '/' {
+                        buf.addByte('/')
+                        blockComment = false
+                        i += 2
+                        continue
+                    }
+                    i += 1; continue
+                }
+                if inSingle {
+                    buf.addByte(c)
+                    if c == '\'' {
+                        if i + 1 < len(line) && line[i + 1] == '\'' {
+                            buf.addByte('\'')
+                            i += 2; continue
+                        }
+                        inSingle = false
+                    }
+                    i += 1; continue
+                }
+                if inDouble {
+                    buf.addByte(c)
+                    if c == '"' { inDouble = false }
+                    i += 1; continue
+                }
+                if c == '-' && i + 1 < len(line) && line[i + 1] == '-' {
+                    buf += &line[i..]
+                    break
+                }
+                if c == '/' && i + 1 < len(line) && line[i + 1] == '*' {
+                    blockComment = true
+                    buf += "/*"
+                    i += 2
+                    continue
+                }
+                if c == '\'' { inSingle = true; buf.addByte(c); i += 1; continue }
+                if c == '"' { inDouble = true; buf.addByte(c); i += 1; continue }
+                if c == ';' {
+                    if hasNonWs(&buf) {
+                        append(mut &out, BatchUnit{sql: strings.trim(&buf), startLine: startLine, repeat: 1})
+                    }
+                    buf = ""
+                    startLine = curLine
+                    i += 1
+                    continue
+                }
+                if len(buf) == 0 && (c == ' ' || c == '\t') { i += 1; continue }
+                buf.addByte(c)
+                i += 1
+            }
+            if hasNonWs(&buf) {
+                buf += "\n"
+                if isOraclePlsqlStart(&buf) { plsqlMode = true }
+            }
+        }
+        curLine += 1
+    }
+    if hasNonWs(&buf) {
+        append(mut &out, BatchUnit{sql: strings.trim(&buf), startLine: startLine, repeat: 1})
+    }
+    return out
+}
+
+// ---- Concrete multi-dialect connection and pool wrappers
+
+pub type EngineConn = record {
+    pub dialect: str
+    pub ms: []sqlserver.Conn
+    pub pg: []postgres.Conn
+    pub ora: []oracle.Conn
+}
+
+pub type EnginePool = closed {
+    SqlServer(sqlserver.Pool)
+    Postgres(postgres.Pool)
+    Oracle(oracle.Pool)
+}
+
+pub fn (p: &EnginePool) share(): EnginePool {
+    match p {
+        EnginePool.SqlServer(x) { return EnginePool.SqlServer(x.share()) }
+        EnginePool.Postgres(x) { return EnginePool.Postgres(x.share()) }
+        EnginePool.Oracle(x) { return EnginePool.Oracle(x.share()) }
+    }
+}
+
+pub type ConnectInfo = value record {
+    pub dialect: str
+    pub serverVersion: str
+    pub database: str
+    pub encryption: str
+    pub banner: str
+    pub spid: str
+}
+
+pub fn connectOne(req: &st.ConnectReq, w: Where): Result[EngineConn, sqldialect.DbError] {
+    let dialect = match st.normalizeDialect(&req.dialect) {
+        Ok(d) { d }
+        Err(e) { return Err(sqldialect.inputError(&e)) }
+    }
+    let dsn = match buildDsn(req) {
+        Ok(s) { s }
+        Err(e) { return Err(sqldialect.inputError(&e)) }
+    }
+    match dialect {
+        "sqlserver" {
+            let c = try sqlserver.connect(&dsn, w)
+            return Ok(EngineConn{dialect: "sqlserver", ms: [c], pg: [], ora: []})
+        }
+        "postgres" {
+            let c = try postgres.connect(&dsn, w)
+            return Ok(EngineConn{dialect: "postgres", ms: [], pg: [c], ora: []})
+        }
+        else {
+            let c = try oracle.connect(&dsn, w)
+            return Ok(EngineConn{dialect: "oracle", ms: [], pg: [], ora: [c]})
+        }
+    }
+}
+
+pub fn openPool(req: &st.ConnectReq, size: int): Result[EnginePool, sqldialect.DbError] {
+    let dialect = match st.normalizeDialect(&req.dialect) {
+        Ok(d) { d }
+        Err(e) { return Err(sqldialect.inputError(&e)) }
+    }
+    let dsn = match buildDsn(req) {
+        Ok(s) { s }
+        Err(e) { return Err(sqldialect.inputError(&e)) }
+    }
+    match dialect {
+        "sqlserver" { return Ok(EnginePool.SqlServer(try sqlserver.newPool(&dsn, size))) }
+        "postgres" { return Ok(EnginePool.Postgres(try postgres.newPool(&dsn, size))) }
+        else { return Ok(EnginePool.Oracle(try oracle.newPool(&dsn, size))) }
+    }
+}
+
+pub fn connInfo(c: &EngineConn): ConnectInfo {
+    if len(c.ms) > 0 {
+        let ms = &c.ms[0]
+        return ConnectInfo{
+            dialect: "sqlserver",
+            serverVersion: ms.serverVersion(),
+            database: ms.database(),
+            encryption: ms.encryption(),
+            banner: "SQL Server " + ms.serverVersion(),
+            spid: "",
+        }
+    }
+    if len(c.pg) > 0 {
+        let pg = &c.pg[0]
+        let ver = pg.serverVersion()
+        let maj = ver / 10000
+        let min = ver % 10000
+        let verStr = maj.toStr() + "." + min.toStr()
+        let db = pg.parameter("database").unwrapOr("")
+        return ConnectInfo{
+            dialect: "postgres",
+            serverVersion: verStr.clone(),
+            database: db,
+            encryption: "pgwire",
+            banner: "PostgreSQL " + verStr,
+            spid: pg.backendPid().toStr(),
+        }
+    }
+    let ora = &c.ora[0]
+    return ConnectInfo{
+        dialect: "oracle",
+        serverVersion: ora.serverVersion(),
+        database: "",
+        encryption: "tns",
+        banner: ora.banner(),
+        spid: ora.sessionId().toStr() + "," + ora.serial().toStr(),
+    }
+}
+
+pub fn connDialect(c: &EngineConn): str { return c.dialect.clone() }
+
+pub fn connInTransaction(c: &EngineConn): bool {
+    if len(c.ms) > 0 { return c.ms[0].inTransaction() }
+    if len(c.pg) > 0 { return c.pg[0].inTransaction() }
+    if len(c.ora) > 0 { return c.ora[0].inTransaction() }
+    return false
+}
+
+pub fn connDatabase(c: &EngineConn): str {
+    if len(c.ms) > 0 { return c.ms[0].database() }
+    if len(c.pg) > 0 { return c.pg[0].parameter("database").unwrapOr("") }
+    return ""
+}
+
+// Run a single read-only query on a pooled connection (used by Object Explorer / catalog).
+pub fn poolQueryRows(pool: &EnginePool, sql: &str, w: Where): Result[box sqldialect.Rows, sqldialect.DbError] {
+    match pool {
+        EnginePool.SqlServer(p) {
+            var lease = try p.acquire(w)
+            return lease.conn().queryRows(sql, &[], w)
+        }
+        EnginePool.Postgres(p) {
+            var lease = try p.acquire(w)
+            return lease.conn().queryRows(sql, &[], w)
+        }
+        EnginePool.Oracle(p) {
+            var lease = try p.acquire(w)
+            return lease.conn().queryRows(sql, &[], w)
+        }
+    }
+}
+
+// ---- Column classification & row conversion
+
+fn classifySqlServerType(typeName: &str): str {
+    let t = strings.toLowerAscii(typeName)
+    if strings.startsWith(&t, "int") || strings.startsWith(&t, "bigint") ||
+       strings.startsWith(&t, "smallint") || strings.startsWith(&t, "tinyint") {
+        return "int"
+    }
+    if strings.startsWith(&t, "decimal") || strings.startsWith(&t, "numeric") ||
+       strings.startsWith(&t, "money") || strings.startsWith(&t, "smallmoney") {
+        return "decimal"
+    }
+    if strings.startsWith(&t, "float") || strings.startsWith(&t, "real") { return "float" }
+    if t == "bit" { return "bool" }
+    if t == "date" { return "date" }
+    if strings.contains(&t, "date") || strings.contains(&t, "time") { return "datetime" }
+    if strings.contains(&t, "binary") || t == "image" || t == "timestamp" || t == "rowversion" { return "bytes" }
+    return "text"
+}
+
+type PgKind = value record { kind: str; sqlType: str }
+
+fn classifyPgOid(oid: int): PgKind {
+    if oid == postgres.OID_INT2 || oid == postgres.OID_INT4 || oid == postgres.OID_INT8 || oid == 26 {
+        return PgKind{kind: "int", sqlType: if oid == postgres.OID_INT2 { "int2" } else if oid == postgres.OID_INT4 { "int4" } else { "int8" }}
+    }
+    if oid == postgres.OID_NUMERIC { return PgKind{kind: "decimal", sqlType: "numeric"} }
+    if oid == postgres.OID_FLOAT4 || oid == postgres.OID_FLOAT8 {
+        return PgKind{kind: "float", sqlType: if oid == postgres.OID_FLOAT4 { "float4" } else { "float8" }}
+    }
+    if oid == postgres.OID_BOOL { return PgKind{kind: "bool", sqlType: "bool"} }
+    if oid == postgres.OID_DATE { return PgKind{kind: "date", sqlType: "date"} }
+    if oid == postgres.OID_TIMESTAMP || oid == postgres.OID_TIMESTAMPTZ || oid == postgres.OID_TIME {
+        return PgKind{kind: "datetime", sqlType: if oid == postgres.OID_TIME { "time" } else { "timestamp" }}
+    }
+    if oid == postgres.OID_BYTEA { return PgKind{kind: "bytes", sqlType: "bytea"} }
+    if oid == 114 || oid == 3802 { return PgKind{kind: "text", sqlType: "json"} }
+    if oid == 2950 { return PgKind{kind: "text", sqlType: "uuid"} }
+    return PgKind{kind: "text", sqlType: "text"}
+}
+
+fn classifyOracleType(typeName: &str): str {
+    let t = strings.toUpperAscii(typeName)
+    if t == "NUMBER" || strings.startsWith(&t, "NUMBER(") {
+        if strings.contains(&t, ",") { return "decimal" }
+        return "decimal"
+    }
+    if t == "BINARY_FLOAT" || t == "BINARY_DOUBLE" || t == "FLOAT" { return "float" }
+    if t == "BOOLEAN" { return "bool" }
+    if t == "DATE" { return "datetime" }
+    if strings.startsWith(&t, "TIMESTAMP") { return "datetime" }
+    if strings.startsWith(&t, "RAW") || t == "LONG RAW" || t == "BLOB" { return "bytes" }
+    return "text"
+}
+
+fn readCellText(rows: &sqldialect.Rows, r: int, c: int, kind: &str): Option[str] {
+    match rows.isNull(r, c) {
+        Ok(isN) { if isN { return None } }
+        Err(_) { return None }
+    }
+    if kind == "bytes" {
+        match rows.bytes(r, c) {
+            Ok(b) { return Some("0x" + sqldialect.hex(&b)) }
+            Err(_) {}
+        }
+    }
+    match rows.text(r, c) {
+        Ok(s) { return Some(s) }
+        Err(_) {
+            match rows.bytes(r, c) {
+                Ok(b) { return Some("0x" + sqldialect.hex(&b)) }
+                Err(_) { return Some("") }
+            }
+        }
+    }
+}
+
+fn convertSqlServerRows(r: &sqlserver.Rows, maxRows: int): st.ResultSet {
+    let ncols = r.columnCount()
+    var cols: []st.ColumnMeta = []
+    for c in 0..ncols {
+        let name = r.columnName(c).unwrapOr("col_" + c.toStr())
+        let tname = r.columnTypeName(c).unwrapOr("")
+        let kind = classifySqlServerType(&tname)
+        var scale = 0
+        match r.decimalType(c) {
+            Ok(dt) { scale = dt.scale }
+            Err(_) {}
+        }
+        let field = if len(name) > 0 { name.clone() } else { "(No column name " + (c + 1).toStr() + ")" }
+        append(mut &cols, st.ColumnMeta{field: "c" + c.toStr(), label: field, kind: kind, sqlType: tname, nullable: true, scale: scale})
+    }
+    let total = r.rowCount()
+    let take = if maxRows > 0 && total > maxRows { maxRows } else { total }
+    var outRows: [][]Option[str] = []
+    for ri in 0..take {
+        var row: []Option[str] = []
+        for ci in 0..ncols {
+            append(mut &row, readCellText(r, ri, ci, &cols[ci].kind))
+        }
+        append(mut &outRows, row)
+    }
+    return st.ResultSet{columns: cols, rows: outRows, totalRows: total, truncated: total > take, affected: r.affected()}
+}
+
+fn convertPgRows(r: &postgres.Rows, maxRows: int): st.ResultSet {
+    let ncols = r.columnCount()
+    var cols: []st.ColumnMeta = []
+    for c in 0..ncols {
+        let name = r.columnName(c).unwrapOr("col_" + c.toStr())
+        let oid = r.columnType(c).unwrapOr(0)
+        let PgKind{kind: kind, sqlType: tname} = classifyPgOid(oid)
+        var scale = 0
+        match r.decimalType(c) {
+            Ok(dt) { scale = dt.scale }
+            Err(_) {}
+        }
+        let field = if len(name) > 0 { name.clone() } else { "?column?" }
+        append(mut &cols, st.ColumnMeta{field: "c" + c.toStr(), label: field, kind: kind, sqlType: tname, nullable: true, scale: scale})
+    }
+    let total = r.rowCount()
+    let take = if maxRows > 0 && total > maxRows { maxRows } else { total }
+    var outRows: [][]Option[str] = []
+    for ri in 0..take {
+        var row: []Option[str] = []
+        for ci in 0..ncols {
+            append(mut &row, readCellText(r, ri, ci, &cols[ci].kind))
+        }
+        append(mut &outRows, row)
+    }
+    return st.ResultSet{columns: cols, rows: outRows, totalRows: total, truncated: total > take, affected: r.affected()}
+}
+
+fn convertOracleRows(r: &oracle.Rows, maxRows: int): st.ResultSet {
+    let ncols = r.columnCount()
+    var cols: []st.ColumnMeta = []
+    for c in 0..ncols {
+        let name = r.columnName(c).unwrapOr("col_" + c.toStr())
+        let tname = r.columnTypeName(c).unwrapOr("")
+        let kind = classifyOracleType(&tname)
+        var scale = 0
+        match r.decimalType(c) {
+            Ok(dt) { scale = max(dt.scale, 0) }
+            Err(_) {}
+        }
+        let field = if len(name) > 0 { name.clone() } else { "COL_" + (c + 1).toStr() }
+        append(mut &cols, st.ColumnMeta{field: "c" + c.toStr(), label: field, kind: kind, sqlType: tname, nullable: true, scale: scale})
+    }
+    let total = r.rowCount()
+    let take = if maxRows > 0 && total > maxRows { maxRows } else { total }
+    var outRows: [][]Option[str] = []
+    for ri in 0..take {
+        var row: []Option[str] = []
+        for ci in 0..ncols {
+            append(mut &row, readCellText(r, ri, ci, &cols[ci].kind))
+        }
+        append(mut &outRows, row)
+    }
+    return st.ResultSet{columns: cols, rows: outRows, totalRows: total, truncated: total > take, affected: r.affected()}
+}
+
+// Compute 1-based line number from 1-based byte/char position in sql.
+fn lineOfPos(sql: &str, pos1: int): int {
+    if pos1 <= 1 { return 1 }
+    var line = 1
+    let lim = min(pos1 - 1, len(sql))
+    for i in 0..lim {
+        if sql[i] == '\n' { line += 1 }
+    }
+    return line
+}
+
+// ---- Batch execution
+
+pub fn executeSql(conn: mut &EngineConn, rawSql: &str, maxRows: int, w: Where): st.BatchResult {
+    let t0 = time.monotonicNs()
+    let lim = if maxRows <= 0 { 5000 } else { min(maxRows, 50000) }
+    var sets: []st.ResultSet = []
+    var msgs: []st.MessageItem = []
+    var allOk = true
+
+    if len(conn.ms) > 0 {
+        let ms = mut &conn.ms[0]
+        let batches = splitSqlServerBatches(rawSql)
+        for b in batches {
+            for rep in 0..b.repeat {
+                match ms.queryAll(&b.sql, &[], w) {
+                    Ok(res) {
+                        for diag in ms.diagnostics() {
+                            append(mut &msgs, st.MessageItem{
+                                kind: "info", code: diag.number, state: diag.state.toStr(),
+                                severity: diag.class, line: b.startLine + max(diag.line - 1, 0),
+                                text: diag.text.clone(), detail: "", hint: ""
+                            })
+                        }
+                        for rs in res.sets {
+                            append(mut &sets, convertSqlServerRows(&rs, lim))
+                        }
+                        for cnt in res.counts {
+                            if cnt.rows >= 0 {
+                                let noun = if cnt.rows == 1 { "row" } else { "rows" }
+                                append(mut &msgs, st.MessageItem{
+                                    kind: "rows", code: 0, state: "", severity: 0, line: b.startLine,
+                                    text: "(" + cnt.rows.toStr() + " " + noun + " affected)",
+                                    detail: "", hint: ""
+                                })
+                            }
+                        }
+                    }
+                    Err(e) {
+                        allOk = false
+                        let errs = ms.errors()
+                        if len(errs) > 0 {
+                            for m in errs {
+                                let ln = if m.line > 0 { b.startLine + m.line - 1 } else { b.startLine }
+                                append(mut &msgs, st.MessageItem{
+                                    kind: "error", code: m.number, state: m.state.toStr(),
+                                    severity: m.class, line: ln,
+                                    text: m.toStr(), detail: m.proc.clone(), hint: ""
+                                })
+                            }
+                        } else {
+                            append(mut &msgs, st.MessageItem{
+                                kind: "error", code: e.code, state: e.state.clone(),
+                                severity: 16, line: b.startLine,
+                                text: e.msg.clone(), detail: "", hint: ""
+                            })
+                        }
+                    }
+                }
+                if !allOk { break }
+            }
+            if !allOk { break }
+        }
+    } else if len(conn.pg) > 0 {
+        let pg = mut &conn.pg[0]
+        let stmts = splitPostgresStatements(rawSql)
+        for s in stmts {
+            match pg.query(&s.sql, &[], w) {
+                Ok(r) {
+                    if r.columnCount() > 0 {
+                        let rs = convertPgRows(&r, lim)
+                        let noun = if rs.totalRows == 1 { "row" } else { "rows" }
+                        append(mut &msgs, st.MessageItem{
+                            kind: "rows", code: 0, state: "", severity: 0, line: s.startLine,
+                            text: "(" + rs.totalRows.toStr() + " " + noun + " returned)",
+                            detail: "", hint: ""
+                        })
+                        append(mut &sets, rs)
+                    } else {
+                        let aff = r.affected()
+                        var txt = "Command completed successfully."
+                        if aff >= 0 {
+                            let noun = if aff == 1 { "row" } else { "rows" }
+                            txt = "(" + aff.toStr() + " " + noun + " affected)"
+                        }
+                        append(mut &msgs, st.MessageItem{
+                            kind: "rows", code: 0, state: "", severity: 0, line: s.startLine,
+                            text: txt, detail: "", hint: ""
+                        })
+                    }
+                }
+                Err(e) {
+                    allOk = false
+                    match pg.lastServerError() {
+                        Some(se) {
+                            var ln = s.startLine
+                            match strings.parseIntOpt(&se.position) {
+                                Some(p) { ln = s.startLine + lineOfPos(&s.sql, p) - 1 }
+                                None {}
+                            }
+                            append(mut &msgs, st.MessageItem{
+                                kind: "error", code: e.code, state: se.code.clone(),
+                                severity: 16, line: ln,
+                                text: se.toStr(), detail: se.detail.clone(), hint: se.hint.clone()
+                            })
+                        }
+                        None {
+                            append(mut &msgs, st.MessageItem{
+                                kind: "error", code: e.code, state: e.state.clone(),
+                                severity: 16, line: s.startLine,
+                                text: e.msg.clone(), detail: "", hint: ""
+                            })
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    } else if len(conn.ora) > 0 {
+        let ora = mut &conn.ora[0]
+        let stmts = splitOracleStatements(rawSql)
+        for s in stmts {
+            match ora.query(&s.sql, &[], w) {
+                Ok(r) {
+                    for warn in ora.warnings() {
+                        append(mut &msgs, st.MessageItem{
+                            kind: "info", code: 0, state: "", severity: 0, line: s.startLine,
+                            text: warn, detail: "", hint: ""
+                        })
+                    }
+                    if r.columnCount() > 0 {
+                        let rs = convertOracleRows(&r, lim)
+                        let noun = if rs.totalRows == 1 { "row" } else { "rows" }
+                        append(mut &msgs, st.MessageItem{
+                            kind: "rows", code: 0, state: "", severity: 0, line: s.startLine,
+                            text: "(" + rs.totalRows.toStr() + " " + noun + " fetched)",
+                            detail: "", hint: ""
+                        })
+                        append(mut &sets, rs)
+                    } else {
+                        let aff = r.affected()
+                        var txt = "PL/SQL or DDL statement completed."
+                        if aff > 0 {
+                            let noun = if aff == 1 { "row" } else { "rows" }
+                            txt = "(" + aff.toStr() + " " + noun + " affected)"
+                        }
+                        append(mut &msgs, st.MessageItem{
+                            kind: "rows", code: 0, state: "", severity: 0, line: s.startLine,
+                            text: txt, detail: "", hint: ""
+                        })
+                    }
+                }
+                Err(e) {
+                    allOk = false
+                    append(mut &msgs, st.MessageItem{
+                        kind: "error", code: e.code, state: e.state.clone(),
+                        severity: 16, line: s.startLine,
+                        text: e.msg.clone(), detail: "", hint: ""
+                    })
+                    break
+                }
+            }
+        }
+    }
+
+    let elapsedMs = (time.monotonicNs() - t0) / 1000000
+    if len(msgs) == 0 && allOk {
+        append(mut &msgs, st.MessageItem{
+            kind: "info", code: 0, state: "", severity: 0, line: 1,
+            text: "Commands completed successfully.", detail: "", hint: ""
+        })
+    }
+    return st.BatchResult{
+        ok: allOk,
+        elapsedMs: elapsedMs,
+        inTransaction: connInTransaction(conn),
+        database: connDatabase(conn),
+        resultSets: sets,
+        messages: msgs,
+    }
+}
+
+pub fn explainSql(conn: mut &EngineConn, rawSql: &str, actual: bool, w: Where): st.ExplainResp {
+    let t0 = time.monotonicNs()
+    var msgs: []st.MessageItem = []
+    if len(conn.ms) > 0 {
+        let ms = mut &conn.ms[0]
+        let onCmd = if actual { "SET STATISTICS XML ON" } else { "SET SHOWPLAN_XML ON" }
+        let offCmd = if actual { "SET STATISTICS XML OFF" } else { "SET SHOWPLAN_XML OFF" }
+        match ms.exec(onCmd, w) {
+            Err(e) {
+                append(mut &msgs, st.MessageItem{kind: "error", code: e.code, state: e.state.clone(), severity: 16, line: 1, text: e.msg.clone(), detail: "", hint: ""})
+                return st.ExplainResp{ok: false, format: "xml", plan: "", messages: msgs, elapsedMs: (time.monotonicNs() - t0) / 1000000}
+            }
+            Ok(_) {}
+        }
+        let res = ms.queryAll(rawSql, &[], w)
+        let _off = ms.exec(offCmd, w)
+        match res {
+            Err(e) {
+                append(mut &msgs, st.MessageItem{kind: "error", code: e.code, state: e.state.clone(), severity: 16, line: 1, text: e.msg.clone(), detail: "", hint: ""})
+                return st.ExplainResp{ok: false, format: "xml", plan: "", messages: msgs, elapsedMs: (time.monotonicNs() - t0) / 1000000}
+            }
+            Ok(r) {
+                var plan = ""
+                if len(r.sets) > 0 {
+                    let last = &r.sets[len(r.sets) - 1]
+                    if last.rowCount() > 0 && last.columnCount() > 0 {
+                        plan = last.text(0, 0).unwrapOr("")
+                    }
+                }
+                return st.ExplainResp{ok: true, format: "xml", plan: plan, messages: msgs, elapsedMs: (time.monotonicNs() - t0) / 1000000}
+            }
+        }
+    }
+    if len(conn.pg) > 0 {
+        let pg = mut &conn.pg[0]
+        let stmts = splitPostgresStatements(rawSql)
+        if len(stmts) == 0 {
+            append(mut &msgs, st.MessageItem{kind: "error", code: 0, state: "", severity: 16, line: 1, text: "No SQL statement to explain", detail: "", hint: ""})
+            return st.ExplainResp{ok: false, format: "json", plan: "", messages: msgs, elapsedMs: 0}
+        }
+        let opts = if actual { "(ANALYZE, BUFFERS, FORMAT JSON)" } else { "(FORMAT JSON)" }
+        let q = "EXPLAIN " + opts + " " + stmts[0].sql
+        match pg.query(&q, &[], w) {
+            Err(e) {
+                append(mut &msgs, st.MessageItem{kind: "error", code: e.code, state: e.state.clone(), severity: 16, line: 1, text: e.msg.clone(), detail: "", hint: ""})
+                return st.ExplainResp{ok: false, format: "json", plan: "", messages: msgs, elapsedMs: (time.monotonicNs() - t0) / 1000000}
+            }
+            Ok(r) {
+                var plan = ""
+                for ri in 0..r.rowCount() {
+                    if ri > 0 { plan += "\n" }
+                    plan += &(r.text(ri, 0).unwrapOr(""))
+                }
+                return st.ExplainResp{ok: true, format: "json", plan: plan, messages: msgs, elapsedMs: (time.monotonicNs() - t0) / 1000000}
+            }
+        }
+    }
+    let ora = mut &conn.ora[0]
+    let stmts = splitOracleStatements(rawSql)
+    if len(stmts) == 0 {
+        append(mut &msgs, st.MessageItem{kind: "error", code: 0, state: "", severity: 16, line: 1, text: "No SQL statement to explain", detail: "", hint: ""})
+        return st.ExplainResp{ok: false, format: "text", plan: "", messages: msgs, elapsedMs: 0}
+    }
+    match ora.exec(&("EXPLAIN PLAN FOR " + stmts[0].sql), w) {
+        Err(e) {
+            append(mut &msgs, st.MessageItem{kind: "error", code: e.code, state: e.state.clone(), severity: 16, line: 1, text: e.msg.clone(), detail: "", hint: ""})
+            return st.ExplainResp{ok: false, format: "text", plan: "", messages: msgs, elapsedMs: (time.monotonicNs() - t0) / 1000000}
+        }
+        Ok(_) {}
+    }
+    match ora.query("SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY())", &[], w) {
+        Err(e) {
+            append(mut &msgs, st.MessageItem{kind: "error", code: e.code, state: e.state.clone(), severity: 16, line: 1, text: e.msg.clone(), detail: "", hint: ""})
+            return st.ExplainResp{ok: false, format: "text", plan: "", messages: msgs, elapsedMs: (time.monotonicNs() - t0) / 1000000}
+        }
+        Ok(r) {
+            var plan = ""
+            for ri in 0..r.rowCount() {
+                if ri > 0 { plan += "\n" }
+                plan += &(r.text(ri, 0).unwrapOr(""))
+            }
+            return st.ExplainResp{ok: true, format: "text", plan: plan, messages: msgs, elapsedMs: (time.monotonicNs() - t0) / 1000000}
+        }
+    }
+}
+
+pub fn switchDatabase(conn: mut &EngineConn, req: &st.ConnectReq, dbName: &str, w: Where): Result[str, sqldialect.DbError] {
+    if len(conn.ms) > 0 {
+        let esc = strings.replaceAll(dbName, "]", "]]")
+        try conn.ms[0].exec(&("USE [" + esc + "]"), w)
+        return Ok(conn.ms[0].database())
+    }
+    if len(conn.ora) > 0 {
+        let esc = strings.replaceAll(dbName, "\"", "\"\"")
+        try conn.ora[0].exec(&("ALTER SESSION SET CURRENT_SCHEMA = \"" + esc + "\""), w)
+        return Ok(dbName.clone())
+    }
+    // PostgreSQL switches database by opening a connection to the target dbname.
+    var nextReq = req.clone()
+    nextReq.database = dbName.clone()
+    if len(nextReq.dsn) > 0 {
+        if strings.indexOf(&nextReq.dsn, "://", 0) >= 0 {
+            let sPos = strings.indexOfByte(&nextReq.dsn, '/', strings.indexOf(&nextReq.dsn, "://", 0) + 3)
+            let qPos = strings.indexOfByte(&nextReq.dsn, '?', 0)
+            let encDb = url.encode(dbName)
+            if sPos >= 0 {
+                let tail = if qPos >= 0 && qPos > sPos { nextReq.dsn[qPos..].clone() } else { "" }
+                nextReq.dsn = nextReq.dsn[0..sPos + 1] + encDb + tail
+            } else if qPos >= 0 {
+                nextReq.dsn = nextReq.dsn[0..qPos] + "/" + encDb + nextReq.dsn[qPos..]
+            } else {
+                nextReq.dsn = nextReq.dsn + "/" + encDb
+            }
+        } else {
+            appendLibpqKv(mut &nextReq.dsn, "dbname", dbName)
+        }
+    }
+    let nextConn = try connectOne(&nextReq, w)
+    let _old = replace(conn, nextConn)
+    return Ok(dbName.clone())
+}
