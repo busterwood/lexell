@@ -115,7 +115,7 @@ constdecl   = "const" IDENT [ ":" type ] "=" expr sep ;
 globaldecl  = "var" IDENT ":" type "=" expr sep
             | "var" IDENT ":" "once" type sep ;
 externdecl  = "extern" STRING "fn" IDENT "(" [ params [ "," "..." ] ] ")"
-              [ ":" type ] [ "as" STRING ] [ "blocking" | "pure" ] sep ;
+              [ ":" type ] [ "as" STRING ] { "blocking" | "pure" | "optional" } sep ;
 
 type        = "never" | "&" type | "mut" "&" type | "[]" type
             | "rc" type | "box" type | "vector" "[" type "]"
@@ -1382,6 +1382,19 @@ check the promise.
 
 ```lxl
 extern "c" fn labs(x: int): int pure
+```
+
+**Optional symbols.** `optional` at the end of an extern declaration (not a
+keyword; may be combined with `blocking` or `pure`) marks a C function that may
+be missing from the target library at compile/link time. In the native backend,
+a missing optional symbol emits a warning instead of failing the build and
+traps at runtime (exit code 12) if called; in the C backend it emits a weak
+declaration and traps at runtime if the symbol resolves to `NULL`. When two
+declarations name the same C function and one omits `optional`, the symbol is
+required.
+
+```lxl
+extern "ssl" fn SSL_set_quic_tls_cbs(s: ptr, d: ptr, arg: ptr): i32 optional
 ```
 
 **Blocking calls.** `blocking` at the end of an extern declaration, after
