@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import net from 'node:net';
@@ -543,6 +544,59 @@ async function main() {
     assert.match(prodRoCheck.insertCsv, /c\n3/);
     assert.match(prodRoCheck.relockedBtnTxt, /Read-Only/);
     assert.match(prodRoCheck.reblockedMsg, /Connection is Read-Only.*blocked DELETE/);
+
+    console.log('6. Testing client-side AI Chat panel seeing active query & execution plan...');
+    let capturedPrompt = '';
+    const aiServer = http.createServer(async (req, res) => {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+      if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
+      if (req.url === '/v1/chat/completions' && req.method === 'POST') {
+        let body = '';
+        for await (const chunk of req) body += chunk;
+        const payload = JSON.parse(body || '{}');
+        capturedPrompt = (payload.messages || []).find((m) => m.role === 'system')?.content || '';
+        res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Try selecting explicit columns:\n\n```sql\nSELECT id, customer FROM orders WHERE id = 1;\n```' } }] })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+      res.writeHead(404); res.end();
+    });
+    await new Promise((r) => aiServer.listen(0, '127.0.0.1', r));
+    const aiPort = aiServer.address().port;
+    try {
+      const aiCheck = await evalJs(cdp, sessionId, `(async () => {
+        document.querySelectorAll('.q-tab')[0].click();
+        await new Promise((r) => setTimeout(r, 100));
+        const ta = document.querySelector('.sql-textarea');
+        ta.value = "SELECT id, customer, amount FROM orders ORDER BY id;";
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        document.getElementById('btn-est-plan').click();
+        await new Promise((r) => setTimeout(r, 350));
+
+        document.getElementById('btn-ai-chat').click();
+        const chat = document.getElementById('ai-chat');
+        chat.setConfig({ baseUrl: 'http://127.0.0.1:${aiPort}/v1', model: 'gpt-4.1-mini', apiKey: 'sk-local' });
+        chat.shadowRoot.getElementById('btn-save-cfg').click();
+        const ctxSummary = chat.shadowRoot.getElementById('ctx-summary').textContent;
+
+        Array.from(chat.shadowRoot.querySelectorAll('.chip-btn')).find((b) => b.textContent === 'Optimize Query').click();
+        await new Promise((r) => setTimeout(r, 300));
+        const applyBtn = Array.from(chat.shadowRoot.querySelectorAll('.sql-act-btn')).find((b) => b.textContent === 'Apply');
+        applyBtn?.click();
+        return { ctxSummary, appliedSql: document.querySelector('.sql-textarea').value };
+      })()`);
+      assert.match(aiCheck.ctxSummary, /POSTGRES/);
+      assert.match(aiCheck.ctxSummary, /Plan/);
+      assert.match(capturedPrompt, /SELECT id, customer, amount FROM orders ORDER BY id/);
+      assert.match(capturedPrompt, /Execution Plan/);
+      assert.equal(aiCheck.appliedSql, 'SELECT id, customer FROM orders WHERE id = 1;');
+    } finally {
+      aiServer.close();
+    }
 
     const msSchemas = await (await fetch(`${baseUrl}/api/servers/${msSrv.server.id}/tree?node=${encodeURIComponent('db:master')}`, {
       headers: { 'X-Studio-Token': boot.token },

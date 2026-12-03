@@ -8,6 +8,7 @@ import { registerTransactionSubmit, TransactionSubmitElement } from './elements/
 import { registerDataGrid, DataGridElement } from './elements/data-grid.js';
 import { registerSplitPane, SplitPaneElement } from './elements/split-pane.js';
 import { registerExecutionPlan, ExecutionPlanElement } from './elements/execution-plan.js';
+import { registerAiSqlChat, AiSqlChatElement } from './elements/ai-sql-chat.js';
 
 export function registerAll() {
   registerDataRow();
@@ -20,6 +21,7 @@ export function registerAll() {
   registerDataGrid();
   registerSplitPane();
   registerExecutionPlan();
+  registerAiSqlChat();
 }
 
 // Auto-register when imported directly via <script type="module"> or importmap.
@@ -38,4 +40,5 @@ export {
   DataGridElement,
   SplitPaneElement,
   ExecutionPlanElement,
+  AiSqlChatElement,
 };

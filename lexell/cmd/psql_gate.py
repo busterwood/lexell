@@ -526,6 +526,72 @@ def main(argv):
 
             check('cross_db_connect', test_cross_db_connect)
 
+            # --- Read-only mode (--read-only, \ro, READ_ONLY) across all three dialects ---
+            def test_read_only_mode():
+                # 1. Postgres: SELECT allowed; INSERT / DELETE / \gexec blocked; \ro off unlocks; \ro locks again
+                rc, so, se = run_psql(
+                    psql_bin,
+                    pg_base + ['--read-only'],
+                    stdin=(
+                        "\\conninfo\n"
+                        "\\ro off\n"
+                        "CREATE TABLE ro_pg (id int, val text);\n"
+                        "INSERT INTO ro_pg VALUES (1, 'init');\n"
+                        "\\ro on\n"
+                        "SELECT COUNT(*) AS cnt FROM ro_pg;\n"
+                        "DELETE FROM ro_pg;\n"
+                        "SELECT 'DROP TABLE ro_pg;' \\gexec\n"
+                        "\\ro off\n"
+                        "INSERT INTO ro_pg VALUES (99, 'ro_ok');\n"
+                        "\\ro\n"
+                        "DELETE FROM ro_pg WHERE id = 99;\n"
+                    ),
+                )
+                assert_eq(rc, 0, se)
+                assert_in('read-only', so)
+                assert_in('Read-only mode is off.', so)
+                assert_in('Read-only mode is on.', so)
+                assert_in('CREATE TABLE', so)
+                assert_in('INSERT 0 1', so)
+                assert_in('connection is read-only: blocked DELETE statement', se)
+                assert_in('connection is read-only: blocked DROP statement', se)
+
+                # Confirm row 99 survived the blocked DELETE, then clean table up with READ_ONLY=off
+                rc, so, se = run_psql(
+                    psql_bin,
+                    pg_base + ['--read-only', '-v', 'ON_ERROR_STOP=1'],
+                    stdin="SELECT COUNT(*) AS c FROM ro_pg;\n\\set READ_ONLY off\nDROP TABLE ro_pg;\n",
+                )
+                assert_eq(rc, 0, se)
+                assert_in('2', so)
+
+                # 2. --read-only + ON_ERROR_STOP exits non-zero cleanly when mutation attempted
+                rc, so, se = run_psql(
+                    psql_bin,
+                    pg_base + ['--read-only', '-v', 'ON_ERROR_STOP=1', '-c', 'DROP TABLE nonexistent'],
+                )
+                assert_eq(rc, 3, f'expected exit code 3 on ON_ERROR_STOP read-only block, got {rc}')
+                assert_in('blocked DROP statement', se)
+
+                # 3. SQL Server TDS & Oracle TNS read-only checks
+                rc, so, se = run_psql(
+                    psql_bin,
+                    [tds_uri, '--read-only'],
+                    stdin="SELECT 1 AS ok;\nSELECT * INTO #ro_tmp FROM (SELECT 1 AS x) q;\n",
+                )
+                assert_eq(rc, 0, se)
+                assert_in('connection is read-only: blocked SELECT INTO statement', se)
+
+                rc, so, se = run_psql(
+                    psql_bin,
+                    [tns_uri, '-v', 'READ_ONLY=on'],
+                    stdin="SELECT 1 AS ok FROM DUAL;\nBEGIN INSERT INTO items_ora VALUES (88, 'bad', 1); END;\n/\n",
+                )
+                assert_eq(rc, 0, se)
+                assert_in('connection is read-only: blocked BEGIN (PL/SQL) statement', se)
+
+            check('read_only_mode', test_read_only_mode)
+
             passed = sum(1 for _, ok, _ in results if ok)
             failed = sum(1 for _, ok, _ in results if not ok)
             for name, ok, err in results:

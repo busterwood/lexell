@@ -50,12 +50,15 @@ const el = {
   btnCancel: document.getElementById('btn-cancel'),
   btnEstPlan: document.getElementById('btn-est-plan'),
   btnActPlan: document.getElementById('btn-act-plan'),
+  btnAiChat: document.getElementById('btn-ai-chat'),
   selMaxRows: document.getElementById('sel-max-rows'),
   btnExportCsv: document.getElementById('btn-export-csv'),
   envBadge: document.getElementById('env-badge'),
   btnRoLock: document.getElementById('btn-ro-lock'),
   tranBadge: document.getElementById('tran-badge'),
   btnTheme: document.getElementById('btn-theme'),
+  aiChatPane: document.getElementById('ai-chat-pane'),
+  aiChat: document.getElementById('ai-chat'),
   editorResultsWrap: document.getElementById('editor-results-wrap'),
   envBanner: document.getElementById('env-banner'),
   envBannerLabel: document.getElementById('env-banner-label'),
@@ -351,6 +354,7 @@ function mountActiveEditor() {
   if (!tab) {
     editorView = null;
     el.editorContainer.innerHTML = '<div class="editor-empty">Open a connection in Object Explorer or click <strong>Connect...</strong> to start querying.</div>';
+    syncAiChatContext();
     return;
   }
   if (!editorView) {
@@ -359,6 +363,7 @@ function mountActiveEditor() {
       onChange: (val) => {
         const cur = activeTab();
         if (cur) cur.sql = val;
+        syncAiChatContext();
       },
       onCursorChange: (pos) => {
         const cur = activeTab();
@@ -385,6 +390,32 @@ function mountActiveEditor() {
   const errLines = (tab.lastResult?.messages || []).filter((m) => m.kind === 'error' && m.line > 0).map((m) => m.line);
   editorView.setErrorLines(errLines);
   el.sbCursor.textContent = `Ln ${tab.cursor.line}, Col ${tab.cursor.col}`;
+  syncAiChatContext();
+}
+
+function syncAiChatContext() {
+  if (!el.aiChat) return;
+  const tab = activeTab();
+  if (!tab) {
+    el.aiChat.setContext({});
+    return;
+  }
+  const srv = state.servers.get(tab.serverId);
+  const ta = editorView?.textarea;
+  const selectedSql = ta && ta.selectionEnd > ta.selectionStart
+    ? ta.value.slice(ta.selectionStart, ta.selectionEnd)
+    : '';
+  el.aiChat.setContext({
+    dialect: tab.dialect,
+    database: tab.database,
+    env: srv?.env || '',
+    readOnly: Boolean(srv?.readOnly),
+    sql: editorView ? editorView.value : (tab.sql || ''),
+    selectedSql,
+    lastResult: tab.lastResult,
+    lastPlan: tab.lastPlan,
+    planSummary: el.planViewer?.getSummary?.() || null,
+  });
 }
 
 // ---- Query Execution, Cancellation & Explain
@@ -608,6 +639,7 @@ function renderActiveResults() {
   } else {
     el.planViewer.clear();
   }
+  syncAiChatContext();
 }
 
 function startExecTimer() {
@@ -759,6 +791,32 @@ el.btnExportCsv.addEventListener('click', async () => {
 el.btnTheme.addEventListener('click', () => {
   const dark = document.documentElement.getAttribute('data-theme') === 'dark';
   applyTheme(dark ? 'light' : 'dark');
+});
+
+el.btnAiChat.addEventListener('click', () => {
+  const hidden = el.aiChatPane.classList.toggle('hidden');
+  el.btnAiChat.classList.toggle('active', !hidden);
+  if (!hidden) syncAiChatContext();
+});
+
+el.aiChat?.addEventListener('close-request', () => {
+  el.aiChatPane.classList.add('hidden');
+  el.btnAiChat.classList.remove('active');
+});
+
+el.aiChat?.addEventListener('apply-sql', async (e) => {
+  const { sql = '', mode = 'replace' } = e.detail || {};
+  if (!sql) return;
+  const tab = activeTab();
+  if (!tab) return;
+  if (mode === 'new-tab') {
+    await openNewQueryTab(tab.serverId, tab.database, sql);
+  } else if (editorView) {
+    editorView.value = sql;
+    tab.sql = sql;
+    syncAiChatContext();
+    editorView.focus();
+  }
 });
 
 el.btnRoLock.addEventListener('click', async () => {

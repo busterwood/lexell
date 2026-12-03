@@ -157,6 +157,13 @@ async function main() {
       const gridDefined = Boolean(customElements.get('data-grid'));
       const formDefined = Boolean(customElements.get('data-form'));
       const planDefined = Boolean(customElements.get('execution-plan'));
+      const chatDefined = Boolean(customElements.get('ai-sql-chat'));
+
+      // Toggle AI Chat panel open and closed cleanly
+      document.getElementById('btn-ai-chat').click();
+      const chatOpened = !document.getElementById('ai-chat-pane').classList.contains('hidden');
+      document.getElementById('ai-chat').shadowRoot.getElementById('btn-close').click();
+      const chatClosed = document.getElementById('ai-chat-pane').classList.contains('hidden');
 
       // Verify <execution-plan> renders under strict CSP
       const pv = document.getElementById('plan-viewer');
@@ -204,7 +211,7 @@ async function main() {
       const lightAttr = document.documentElement.getAttribute('data-theme');
 
       document.getElementById('btn-close-connect').click();
-      return { status, splitDefined, gridDefined, formDefined, planDefined, planCards, dialogOpen, portMs, portPg, portOra, prodColor, formRo, darkAttr, lightAttr };
+      return { status, splitDefined, gridDefined, formDefined, planDefined, chatDefined, chatOpened, chatClosed, planCards, dialogOpen, portMs, portPg, portOra, prodColor, formRo, darkAttr, lightAttr };
     })()`);
 
     assert.equal(uiCheck.status, 'Disconnected');
@@ -212,6 +219,9 @@ async function main() {
     assert.equal(uiCheck.gridDefined, true);
     assert.equal(uiCheck.formDefined, true);
     assert.equal(uiCheck.planDefined, true);
+    assert.equal(uiCheck.chatDefined, true);
+    assert.equal(uiCheck.chatOpened, true);
+    assert.equal(uiCheck.chatClosed, true);
     assert.equal(uiCheck.planCards, 1);
     assert.equal(uiCheck.dialogOpen, true);
     assert.equal(uiCheck.portMs, '1433');

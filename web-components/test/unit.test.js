@@ -14,6 +14,11 @@ import {
 } from '../src/core/format.js';
 import { extractRowRecord, computeDirtyFields, valuesEqual } from '../src/core/row-data.js';
 import { parseExecutionPlan } from '../src/core/plan-parser.js';
+import {
+  normalizeChatCompletionsUrl,
+  extractSqlBlocks,
+  buildSqlContextSystemPrompt,
+} from '../src/core/ai-client.js';
 
 test('parseDecimal preserves exact precision and rejects silent rounding', () => {
   const big = parseDecimal('123456789012345678.90', { scale: 2 });
@@ -266,4 +271,43 @@ Note
   assert.equal(st.roots[0].children[0].children[0].objectName, 'ORDERS');
   assert.deepEqual(st.roots[0].children[0].children[0].predicates, ['filter("AMOUNT">100)']);
   assert.deepEqual(st.notes, ['dynamic statistics used: dynamic sampling']);
+});
+
+test('AI chat URL normalization, SQL block extraction, and context prompt builder work cleanly', () => {
+  assert.equal(normalizeChatCompletionsUrl('https://api.openai.com/v1'), 'https://api.openai.com/v1/chat/completions');
+  assert.equal(normalizeChatCompletionsUrl('https://api.openai.com'), 'https://api.openai.com/v1/chat/completions');
+  assert.equal(normalizeChatCompletionsUrl('http://localhost:11434/v1/chat/completions'), 'http://localhost:11434/v1/chat/completions');
+  assert.equal(normalizeChatCompletionsUrl('https://my.azure.com/openai/deployments/gpt4?api-version=2024-06-01'), 'https://my.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01');
+
+  const reply = 'Consider adding an index:\n```sql\nCREATE INDEX ix_orders_cust ON orders(customer);\n```\nOr query:\n```pgsql\nSELECT id FROM orders;\n```';
+  assert.deepEqual(extractSqlBlocks(reply), [
+    'CREATE INDEX ix_orders_cust ON orders(customer);',
+    'SELECT id FROM orders;',
+  ]);
+
+  const sys = buildSqlContextSystemPrompt({
+    dialect: 'postgres',
+    database: 'appdb',
+    env: 'production',
+    readOnly: true,
+    sql: 'SELECT * FROM orders WHERE customer = \'Acme\';',
+    lastResult: {
+      ok: false,
+      elapsedMs: 14,
+      messages: [{ kind: 'error', line: 1, text: 'permission denied' }],
+    },
+    lastPlan: {
+      ok: true,
+      format: 'json',
+      plan: '[{"Plan":{"Node Type":"Seq Scan"}}]',
+    },
+    planSummary: { operatorCount: 1, totalCost: 22.5, missingIndexCount: 0 },
+  });
+  assert.match(sys, /Dialect: postgres \| Database: appdb \| Environment: production \| Connection Policy: Read-Only/);
+  assert.match(sys, /SELECT \* FROM orders/);
+  assert.match(sys, /permission denied/);
+  assert.match(sys, /Seq Scan/);
+
+  const noPlan = buildSqlContextSystemPrompt({ sql: 'SELECT 1;', lastPlan: { ok: true, plan: 'SECRET_PLAN' } }, { includePlan: false });
+  assert.equal(noPlan.includes('SECRET_PLAN'), false);
 });

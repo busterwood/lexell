@@ -20,6 +20,22 @@ function startTestServer() {
   const server = http.createServer(async (req, res) => {
     const urlPath = (req.url || '/').split('?')[0];
 
+    if (urlPath === '/mock-openai/v1/chat/completions' && req.method === 'POST') {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      const reqJson = JSON.parse(body || '{}');
+      const auth = req.headers.authorization || '';
+      const sysMsg = (reqJson.messages || []).find((m) => m.role === 'system')?.content || '';
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache' });
+      const reply = `Model=${reqJson.model}; AuthOK=${auth === 'Bearer test-key-123'}; HasPlan=${sysMsg.includes('Seq Scan')}\n\n\`\`\`sql\nSELECT id, customer FROM orders WHERE amount > 100;\n\`\`\``;
+      const mid = Math.floor(reply.length / 2);
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: reply.slice(0, mid) } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: reply.slice(mid) } }] })}\n\n`);
+      res.write('data: [DONE]\n\n');
+      res.end();
+      return;
+    }
+
     if (urlPath === '/api/orders/123' && req.method === 'POST') {
       let body = '';
       for await (const chunk of req) body += chunk;
@@ -83,6 +99,10 @@ function startTestServer() {
 
   <div style="width:820px; height:320px;">
     <execution-plan id="ep1"></execution-plan>
+  </div>
+
+  <div style="width:400px; height:420px;">
+    <ai-sql-chat id="chat1" storage-key="bui.test.chat"></ai-sql-chat>
   </div>
 </body>
 </html>`);
@@ -555,7 +575,42 @@ async function runTests() {
     const harnessErrors = collectConsoleErrors(cdp, sessionId);
     assert.equal(harnessErrors.length, 0, 'Unexpected browser errors: ' + JSON.stringify(harnessErrors));
 
-    console.log('6. Smoke-testing static demo pages (order-amendment.html & ssms-preview.html)...');
+    console.log('6. Testing <ai-sql-chat> settings, context, SSE streaming, and Apply SQL...');
+    const chatChecks = await evalJs(cdp, sessionId, `(async () => {
+      const chat = document.getElementById('chat1');
+      let applied = null;
+      chat.addEventListener('apply-sql', (e) => { applied = e.detail; });
+
+      chat.setConfig({ baseUrl: '${baseUrl}/mock-openai/v1', model: 'gpt-4.1-mini', apiKey: 'test-key-123', rememberKey: false });
+      chat.setContext({
+        dialect: 'postgres',
+        database: 'appdb',
+        sql: 'SELECT * FROM orders;',
+        lastPlan: { ok: true, format: 'json', plan: JSON.stringify([{ Plan: { 'Node Type': 'Seq Scan', 'Relation Name': 'orders', 'Total Cost': 22 } }]) },
+        planSummary: { operatorCount: 1, totalCost: 22 },
+      });
+
+      const ctxLabel = chat.shadowRoot.getElementById('ctx-summary').textContent;
+      chat.shadowRoot.getElementById('chat-input').value = 'Optimize this query';
+      chat.shadowRoot.getElementById('btn-send').click();
+      await new Promise((r) => setTimeout(r, 250));
+
+      const bubbleText = chat.shadowRoot.querySelector('.msg.assistant .msg-bubble')?.textContent || '';
+      const applyBtn = Array.from(chat.shadowRoot.querySelectorAll('.sql-act-btn')).find((b) => b.textContent === 'Apply');
+      applyBtn?.click();
+
+      return { ctxLabel, bubbleText, applied };
+    })()`);
+    assert.match(chatChecks.ctxLabel, /POSTGRES · appdb · SQL 1L · Plan \(1 ops\)/);
+    assert.match(chatChecks.bubbleText, /Model=gpt-4\.1-mini; AuthOK=true; HasPlan=true/);
+    assert.deepEqual(chatChecks.applied, {
+      sql: 'SELECT id, customer FROM orders WHERE amount > 100;',
+      mode: 'replace',
+    });
+
+    assert.equal(collectConsoleErrors(cdp, sessionId).length, 0);
+
+    console.log('7. Smoke-testing static demo pages (order-amendment.html & ssms-preview.html)...');
     const demo1 = await openTab(cdp, `${baseUrl}/demo/order-amendment.html`);
     const demo1Count = await evalJs(cdp, demo1.sessionId, `document.getElementById('alloc-grid').rowCount`);
     assert.equal(demo1Count, 3);
