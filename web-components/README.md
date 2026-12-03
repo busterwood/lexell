@@ -14,6 +14,7 @@ Zero-build, standard ES-module Web Components for dense 9-to-5 business interfac
 | `<transaction-submit>` | Form/grid-aware action button that disables when clean, shows busy spinner in-flight, and supports two-click `confirm`. |
 | `<data-grid>` + `<data-column>` | Virtual-scrolled dense grid (`NULL` pills, column sort & resize, keyboard navigation, inline typed editing, dirty-row tracking, CSV/TSV export). |
 | `<split-pane>` | Resizable horizontal/vertical workbench split container with pointer drag and keyboard support. |
+| `<execution-plan>` | Interactive multi-dialect SQL execution plan visualizer (SQL Server Showplan XML, PostgreSQL JSON/text EXPLAIN, Oracle DBMS_XPLAN) with operator graph, table, missing-index hints, and inspector. |
 
 ## Usage with `<script type="importmap">` (Zero Build)
 

@@ -7,6 +7,7 @@ import { registerDataForm, DataFormElement } from './elements/data-form.js';
 import { registerTransactionSubmit, TransactionSubmitElement } from './elements/transaction-submit.js';
 import { registerDataGrid, DataGridElement } from './elements/data-grid.js';
 import { registerSplitPane, SplitPaneElement } from './elements/split-pane.js';
+import { registerExecutionPlan, ExecutionPlanElement } from './elements/execution-plan.js';
 
 export function registerAll() {
   registerDataRow();
@@ -18,6 +19,7 @@ export function registerAll() {
   registerTransactionSubmit();
   registerDataGrid();
   registerSplitPane();
+  registerExecutionPlan();
 }
 
 // Auto-register when imported directly via <script type="module"> or importmap.
@@ -35,4 +37,5 @@ export {
   TransactionSubmitElement,
   DataGridElement,
   SplitPaneElement,
+  ExecutionPlanElement,
 };

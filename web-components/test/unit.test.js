@@ -13,6 +13,7 @@ import {
   escapeDelimited,
 } from '../src/core/format.js';
 import { extractRowRecord, computeDirtyFields, valuesEqual } from '../src/core/row-data.js';
+import { parseExecutionPlan } from '../src/core/plan-parser.js';
 
 test('parseDecimal preserves exact precision and rejects silent rounding', () => {
   const big = parseDecimal('123456789012345678.90', { scale: 2 });
@@ -126,4 +127,143 @@ test('extractRowRecord and computeDirtyFields distinguish null vs empty string',
   assert.equal(valuesEqual(null, ''), false);
   assert.equal(valuesEqual(null, undefined), true);
   assert.deepEqual(computeDirtyFields({ a: '1', b: null }, { a: '1', b: '' }), ['b']);
+});
+
+test('parseExecutionPlan parses SQL Server Showplan XML with MissingIndexes and RunTimeInformation', () => {
+  const xml = `<?xml version="1.0" encoding="utf-16"?>
+  <ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan">
+    <BatchSequence><Batch><Statements>
+      <StmtSimple StatementText="SELECT id, customer FROM dbo.orders WHERE amount &gt; 100" StatementType="SELECT" StatementSubTreeCost="0.045" StatementEstRows="25" StatementOptmLevel="FULL">
+        <QueryPlan DegreeOfParallelism="1" MemoryGrant="1024">
+          <MissingIndexes>
+            <MissingIndexGroup Impact="84.5">
+              <MissingIndex Database="[appdb]" Schema="[dbo]" Table="[orders]">
+                <ColumnGroup Usage="INEQUALITY"><Column Name="amount" /></ColumnGroup>
+                <ColumnGroup Usage="INCLUDE"><Column Name="customer" /></ColumnGroup>
+              </MissingIndex>
+            </MissingIndexGroup>
+          </MissingIndexes>
+          <RelOp NodeId="0" PhysicalOp="Filter" LogicalOp="Filter" EstimateRows="25" EstimateCPU="0.001" EstimateIO="0" EstimatedTotalSubtreeCost="0.045">
+            <Filter>
+              <Predicate><ScalarOperator ScalarString="[dbo].[orders].[amount]&gt;(100)" /></Predicate>
+              <RelOp NodeId="1" PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan" EstimateRows="1000" EstimateCPU="0.01" EstimateIO="0.034" EstimatedTotalSubtreeCost="0.044">
+                <RunTimeInformation>
+                  <RunTimeCountersPerThread Thread="0" ActualRows="12" ActualExecutions="1" ActualElapsedms="3" ActualLogicalReads="18" />
+                </RunTimeInformation>
+                <IndexScan Ordered="0">
+                  <Object Database="[appdb]" Schema="[dbo]" Table="[orders]" Index="[PK_orders]" />
+                </IndexScan>
+              </RelOp>
+            </Filter>
+          </RelOp>
+        </QueryPlan>
+      </StmtSimple>
+    </Statements></Batch></Statements>
+    </ShowPlanXML>`.replace('</Statements>\n    </ShowPlanXML>', '</BatchSequence></ShowPlanXML>');
+
+  const parsed = parseExecutionPlan(xml, 'xml');
+  assert.equal(parsed.dialect, 'sqlserver');
+  assert.equal(parsed.statements.length, 1);
+  const st = parsed.statements[0];
+  assert.equal(st.flat.length, 3); // StmtSimple -> Filter -> Clustered Index Scan
+  assert.equal(st.missingIndexes.length, 1);
+  assert.equal(st.missingIndexes[0].impact, 84.5);
+  assert.match(st.missingIndexes[0].ddl, /CREATE NONCLUSTERED INDEX .* ON \[appdb\]\.\[dbo\]\.\[orders\] \(\[amount\]\) INCLUDE \(\[customer\]\);/);
+  const scan = st.flat[2];
+  assert.equal(scan.name, 'Clustered Index Scan');
+  assert.equal(scan.objectName, '[dbo].[orders] ([PK_orders])');
+  assert.equal(scan.actualRows, 12);
+  assert.equal(scan.actualTimeMs, 3);
+  assert.ok(scan.costPct > 90);
+});
+
+test('parseExecutionPlan parses PostgreSQL EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)', () => {
+  const pgJson = JSON.stringify([{
+    Plan: {
+      'Node Type': 'Hash Join',
+      'Join Type': 'Inner',
+      'Startup Cost': 12.5,
+      'Total Cost': 42.5,
+      'Plan Rows': 10,
+      'Plan Width': 64,
+      'Actual Startup Time': 0.2,
+      'Actual Total Time': 1.8,
+      'Actual Rows': 2000,
+      'Actual Loops': 1,
+      'Hash Cond': '(o.customer_id = c.id)',
+      'Shared Hit Blocks': 45,
+      'Shared Read Blocks': 2,
+      Plans: [
+        {
+          'Node Type': 'Seq Scan',
+          'Relation Name': 'orders',
+          Schema: 'public',
+          'Startup Cost': 0,
+          'Total Cost': 22.0,
+          'Plan Rows': 1000,
+          'Plan Width': 40,
+          'Actual Total Time': 0.9,
+          'Actual Rows': 1000,
+          'Actual Loops': 1,
+          Filter: '(amount > 0)',
+        },
+        {
+          'Node Type': 'Hash',
+          'Startup Cost': 10.0,
+          'Total Cost': 10.0,
+          'Plan Rows': 50,
+          'Plan Width': 24,
+          'Actual Total Time': 0.3,
+          'Actual Rows': 50,
+          'Actual Loops': 1,
+        },
+      ],
+    },
+    'Planning Time': 0.145,
+    'Execution Time': 2.05,
+  }]);
+
+  const parsed = parseExecutionPlan(pgJson, 'json');
+  assert.equal(parsed.dialect, 'postgres');
+  assert.equal(parsed.format, 'json');
+  assert.equal(parsed.statements.length, 1);
+  const st = parsed.statements[0];
+  assert.equal(st.planningMs, 0.145);
+  assert.equal(st.executionMs, 2.05);
+  assert.equal(st.flat.length, 3);
+  assert.equal(st.flat[0].name, 'Hash Join');
+  assert.match(st.flat[0].warnings.join(' '), /Cardinality skew/);
+  assert.equal(st.flat[1].objectName, 'public.orders');
+  assert.equal(st.flat[1].predicates[0], 'Filter: (amount > 0)');
+});
+
+test('parseExecutionPlan parses Oracle DBMS_XPLAN text table and predicates', () => {
+  const ora = `Plan hash value: 3829104512
+
+---------------------------------------------------------------------------
+| Id  | Operation          | Name   | Rows  | Bytes | Cost (%CPU)| Time     |
+---------------------------------------------------------------------------
+|   0 | SELECT STATEMENT   |        |     2 |    58 |     4   (0)| 00:00:01 |
+|   1 |  SORT ORDER BY     |        |     2 |    58 |     4   (0)| 00:00:01 |
+|*  2 |   TABLE ACCESS FULL| ORDERS |     2 |    58 |     3   (0)| 00:00:01 |
+---------------------------------------------------------------------------
+
+Predicate Information (identified by operation id):
+---------------------------------------------------
+
+   2 - filter("AMOUNT">100)
+
+Note
+-----
+   - dynamic statistics used: dynamic sampling`;
+
+  const parsed = parseExecutionPlan(ora, 'text');
+  assert.equal(parsed.dialect, 'oracle');
+  assert.equal(parsed.statements.length, 1);
+  const st = parsed.statements[0];
+  assert.equal(st.flat.length, 3);
+  assert.equal(st.roots[0].children[0].children[0].name, 'TABLE ACCESS FULL');
+  assert.equal(st.roots[0].children[0].children[0].objectName, 'ORDERS');
+  assert.deepEqual(st.roots[0].children[0].children[0].predicates, ['filter("AMOUNT">100)']);
+  assert.deepEqual(st.notes, ['dynamic statistics used: dynamic sampling']);
 });

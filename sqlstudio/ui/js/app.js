@@ -460,7 +460,7 @@ async function explainCurrentTab(actual) {
     tab.lastPlan = resp;
     if (tab.tabId === state.activeTabId) {
       renderActiveResults();
-      selectResultsTab(resp.ok ? 'plan' : 'messages');
+      selectResultsTab('plan');
     }
   } catch (err) {
     tab.lastPlan = {
@@ -564,22 +564,9 @@ function renderActiveResults() {
   }
 
   if (tab?.lastPlan) {
-    const p = tab.lastPlan;
-    if (p.ok) {
-      if (p.format === 'json') {
-        try {
-          el.planViewer.textContent = JSON.stringify(JSON.parse(p.plan), null, 2);
-        } catch {
-          el.planViewer.textContent = p.plan;
-        }
-      } else {
-        el.planViewer.textContent = p.plan;
-      }
-    } else {
-      el.planViewer.textContent = (p.messages || []).map((m) => m.text).join('\n') || 'Explain failed.';
-    }
+    el.planViewer.setPlan({ ...tab.lastPlan, dialect: tab.dialect });
   } else {
-    el.planViewer.textContent = 'Run Est. Plan or Act. Plan to inspect the execution plan.';
+    el.planViewer.clear();
   }
 }
 

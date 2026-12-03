@@ -156,6 +156,17 @@ async function main() {
       const splitDefined = Boolean(customElements.get('split-pane'));
       const gridDefined = Boolean(customElements.get('data-grid'));
       const formDefined = Boolean(customElements.get('data-form'));
+      const planDefined = Boolean(customElements.get('execution-plan'));
+
+      // Verify <execution-plan> renders under strict CSP
+      const pv = document.getElementById('plan-viewer');
+      pv.setPlan({
+        ok: true,
+        format: 'json',
+        plan: JSON.stringify([{ Plan: { 'Node Type': 'Seq Scan', 'Relation Name': 'orders', 'Total Cost': 10, 'Plan Rows': 2 } }]),
+      });
+      const planCards = pv.shadowRoot.querySelectorAll('.ep-card').length;
+      pv.clear();
 
       // Open Connect modal and switch dialect sqlserver -> postgres -> oracle
       document.getElementById('btn-connect').click();
@@ -179,13 +190,15 @@ async function main() {
       const lightAttr = document.documentElement.getAttribute('data-theme');
 
       document.getElementById('btn-close-connect').click();
-      return { status, splitDefined, gridDefined, formDefined, dialogOpen, portMs, portPg, portOra, darkAttr, lightAttr };
+      return { status, splitDefined, gridDefined, formDefined, planDefined, planCards, dialogOpen, portMs, portPg, portOra, darkAttr, lightAttr };
     })()`);
 
     assert.equal(uiCheck.status, 'Disconnected');
     assert.equal(uiCheck.splitDefined, true);
     assert.equal(uiCheck.gridDefined, true);
     assert.equal(uiCheck.formDefined, true);
+    assert.equal(uiCheck.planDefined, true);
+    assert.equal(uiCheck.planCards, 1);
     assert.equal(uiCheck.dialogOpen, true);
     assert.equal(uiCheck.portMs, '1433');
     assert.equal(uiCheck.portPg, '5432');

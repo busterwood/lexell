@@ -447,6 +447,26 @@ async function main() {
     assert.equal(pgTreeDbs.ok, true);
     assert.ok(pgTreeDbs.nodes.length >= 1);
 
+    // Verify Est. Plan button renders PostgreSQL JSON execution plan inside <execution-plan>
+    const livePlanCheck = await evalJs(cdp, sessionId, `(async () => {
+      document.querySelectorAll('.q-tab')[0].click();
+      await new Promise((r) => setTimeout(r, 100));
+      const ta = document.querySelector('.sql-textarea');
+      ta.value = "SELECT id, customer, amount FROM orders ORDER BY id;";
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('btn-est-plan').click();
+      await new Promise((r) => setTimeout(r, 400));
+      const pv = document.getElementById('plan-viewer');
+      return {
+        planTabActive: document.getElementById('panel-plan').classList.contains('active'),
+        badge: pv.shadowRoot.getElementById('badge-fmt')?.textContent || '',
+        cards: pv.shadowRoot.querySelectorAll('.ep-card').length,
+      };
+    })()`);
+    assert.equal(livePlanCheck.planTabActive, true);
+    assert.ok(livePlanCheck.badge === 'POSTGRESQL JSON' || livePlanCheck.badge === 'POSTGRESQL TEXT', `unexpected plan badge: ${livePlanCheck.badge}`);
+    assert.ok(livePlanCheck.cards >= 1, 'expected graphical plan cards from live PG EXPLAIN');
+
     const msSchemas = await (await fetch(`${baseUrl}/api/servers/${msSrv.server.id}/tree?node=${encodeURIComponent('db:master')}`, {
       headers: { 'X-Studio-Token': boot.token },
     })).json();

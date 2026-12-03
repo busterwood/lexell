@@ -80,6 +80,10 @@ function startTestServer() {
       <div id="right-pane">Right</div>
     </split-pane>
   </div>
+
+  <div style="width:820px; height:320px;">
+    <execution-plan id="ep1"></execution-plan>
+  </div>
 </body>
 </html>`);
       return;
@@ -488,10 +492,70 @@ async function runTests() {
     assert.equal(splitChecks.clampedMin, 150);
     assert.equal(splitChecks.clampedMax, 400);
 
+    console.log('5. Testing <execution-plan> for SQL Server XML, PostgreSQL JSON, and Oracle DBMS_XPLAN...');
+    const planChecks = await evalJs(cdp, sessionId, `(async () => {
+      const ep = document.getElementById('ep1');
+      let lastSelected = null;
+      ep.addEventListener('node-select', (e) => { lastSelected = e.detail.node.name; });
+
+      ep.setPlan({
+        ok: true,
+        format: 'xml',
+        plan: '<ShowPlanXML><BatchSequence><Batch><Statements><StmtSimple StatementText="SELECT * FROM dbo.orders" StatementType="SELECT" StatementSubTreeCost="0.2" StatementEstRows="10"><QueryPlan><MissingIndexes><MissingIndexGroup Impact="75.0"><MissingIndex Database="[appdb]" Schema="[dbo]" Table="[orders]"><ColumnGroup Usage="EQUALITY"><Column Name="customer"/></ColumnGroup></MissingIndex></MissingIndexGroup></MissingIndexes><RelOp NodeId="0" PhysicalOp="Table Scan" LogicalOp="Table Scan" EstimateRows="10" EstimatedTotalSubtreeCost="0.2"><TableScan><Object Database="[appdb]" Schema="[dbo]" Table="[orders]"/></TableScan></RelOp></QueryPlan></StmtSimple></Statements></Batch></BatchSequence></ShowPlanXML>'
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      const xmlBadge = ep.shadowRoot.getElementById('badge-fmt').textContent;
+      const xmlCards = ep.shadowRoot.querySelectorAll('.ep-card').length;
+      const xmlEdges = ep.shadowRoot.querySelectorAll('.ep-edge').length;
+      const missingText = ep.shadowRoot.getElementById('missing-banner').textContent;
+
+      ep.setPlan({
+        ok: true,
+        format: 'json',
+        plan: JSON.stringify([{
+          Plan: {
+            'Node Type': 'Limit', 'Total Cost': 15.0, 'Plan Rows': 5, 'Actual Rows': 2, 'Actual Total Time': 0.5, 'Actual Loops': 1,
+            Plans: [{ 'Node Type': 'Seq Scan', 'Relation Name': 'orders', 'Total Cost': 15.0, 'Plan Rows': 50, 'Actual Rows': 2, 'Actual Total Time': 0.4, 'Actual Loops': 1, Filter: '(id > 0)' }]
+          },
+          'Planning Time': 0.1, 'Execution Time': 0.6
+        }])
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      const pgCards = ep.shadowRoot.querySelectorAll('.ep-card').length;
+      ep.shadowRoot.querySelectorAll('.ep-card')[1].click();
+      const inspTitle = ep.shadowRoot.getElementById('insp-title').textContent;
+      ep.shadowRoot.querySelector('[data-view="table"]').click();
+      const tableRows = ep.shadowRoot.querySelectorAll('tbody tr').length;
+      ep.shadowRoot.querySelector('[data-view="raw"]').click();
+      const rawLen = ep.shadowRoot.querySelector('.ep-raw-pre').textContent.length;
+
+      ep.setView('diagram');
+      ep.setPlan({
+        ok: true,
+        format: 'text',
+        plan: 'Plan hash value: 12345\\n----------------------------------------\\n| Id  | Operation | Name | Rows | Cost (%CPU)|\\n|   0 | SELECT STATEMENT | | 1 | 2 (0)|\\n|*  1 |  TABLE ACCESS FULL | DUAL | 1 | 2 (0)|'
+      });
+      const oraBadge = ep.shadowRoot.getElementById('badge-fmt').textContent;
+      const oraCards = ep.shadowRoot.querySelectorAll('.ep-card').length;
+
+      return { xmlBadge, xmlCards, xmlEdges, missingText, pgCards, lastSelected, inspTitle, tableRows, rawLen, oraBadge, oraCards };
+    })()`);
+    assert.equal(planChecks.xmlBadge, 'SQL SERVER XML');
+    assert.equal(planChecks.xmlCards, 2);
+    assert.equal(planChecks.xmlEdges, 1);
+    assert.match(planChecks.missingText, /CREATE NONCLUSTERED INDEX/);
+    assert.equal(planChecks.pgCards, 2);
+    assert.equal(planChecks.lastSelected, 'Seq Scan');
+    assert.equal(planChecks.inspTitle, 'Seq Scan');
+    assert.equal(planChecks.tableRows, 2);
+    assert.ok(planChecks.rawLen > 40);
+    assert.equal(planChecks.oraBadge, 'ORACLE XPLAN');
+    assert.equal(planChecks.oraCards, 2);
+
     const harnessErrors = collectConsoleErrors(cdp, sessionId);
     assert.equal(harnessErrors.length, 0, 'Unexpected browser errors: ' + JSON.stringify(harnessErrors));
 
-    console.log('5. Smoke-testing static demo pages (order-amendment.html & ssms-preview.html)...');
+    console.log('6. Smoke-testing static demo pages (order-amendment.html & ssms-preview.html)...');
     const demo1 = await openTab(cdp, `${baseUrl}/demo/order-amendment.html`);
     const demo1Count = await evalJs(cdp, demo1.sessionId, `document.getElementById('alloc-grid').rowCount`);
     assert.equal(demo1Count, 3);
