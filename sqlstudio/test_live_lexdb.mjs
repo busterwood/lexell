@@ -306,6 +306,140 @@ async function main() {
     const csvBody = await csvRes.text();
     assert.match(csvBody, /^a\n10\n/);
 
+    // Verify psql meta-language features in PostgreSQL UI tab (vars, conditionals, \g*, \d*, SSE \watch, cancel, blocked \!)
+    console.log('4. Testing psql meta-language features across UI + SSE \\watch + PostgreSQL/MSSQL/Oracle...');
+    const pgMetaUi = await evalJs(cdp, sessionId, `(async () => {
+      // Switch back to first tab (PostgreSQL)
+      document.querySelectorAll('.q-tab')[0].click();
+      await new Promise((r) => setTimeout(r, 100));
+
+      const ta = document.querySelector('.sql-textarea');
+      // Verify editor syntax highlighting marks \\cmd (.tok-meta) and :var (.tok-var)
+      ta.value = "\\\\set oid 2\\n\\\\if :oid = 2\\nSELECT id, customer, amount FROM orders WHERE id = :oid;\\n\\\\else\\nSELECT 999 AS wrong;\\n\\\\endif";
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      const hlHtml = document.querySelector('.sql-highlight')?.innerHTML || '';
+      const hasMetaTok = hlHtml.includes('tok-meta');
+      const hasVarTok = hlHtml.includes('tok-var');
+
+      document.getElementById('btn-execute').click();
+      await new Promise((r) => setTimeout(r, 400));
+      const grid = document.querySelector('data-grid');
+      const condCsv = grid ? grid.toCSV() : '';
+
+      // \\gbar & \\gdesc & \\gset & \\gexec in same persistent MetaState tab (oid still = 2!)
+      ta.value = "SELECT customer, amount FROM orders ORDER BY id \\\\gbar amount 8";
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('btn-execute').click();
+      await new Promise((r) => setTimeout(r, 350));
+      const gbarCsv = document.querySelector('data-grid')?.toCSV() || '';
+
+      // Persistence check: :oid is still set in this tab from the previous execution!
+      ta.value = "SELECT id, customer FROM orders WHERE id = :oid \\\\gset o_\\nSELECT :o_id AS id2, :'o_customer' AS cust2;";
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('btn-execute').click();
+      await new Promise((r) => setTimeout(r, 350));
+      const gsetCsv = document.querySelector('data-grid')?.toCSV() || '';
+
+      // \\gdesc + \\gexec
+      ta.value = "SELECT id, customer, amount FROM orders \\\\gdesc\\nSELECT 'SELECT ' || CAST(id AS TEXT) || ' AS dyn_id' FROM orders WHERE id = :oid \\\\gexec";
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('btn-execute').click();
+      await new Promise((r) => setTimeout(r, 400));
+      const gridsDescExec = Array.from(document.querySelectorAll('data-grid')).map((g) => g.toCSV());
+
+      // \\watch 1 2 live SSE stream via Execute button
+      ta.value = "\\\\timing\\nSELECT COUNT(*) AS cnt FROM orders;\\n\\\\watch 0.2 2";
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('btn-execute').click();
+      await new Promise((r) => setTimeout(r, 900));
+      const watchBusyAfterDone = document.getElementById('btn-execute').disabled;
+      const watchCsv = document.querySelector('data-grid')?.toCSV() || '';
+
+      // \\watch long interval cancelled mid-stream via Cancel button
+      ta.value = "SELECT COUNT(*) AS cnt FROM orders;\\n\\\\watch 5 20";
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('btn-execute').click();
+      await new Promise((r) => setTimeout(r, 250));
+      const cancelWasEnabled = !document.getElementById('btn-cancel').disabled;
+      document.getElementById('btn-cancel').click();
+      await new Promise((r) => setTimeout(r, 250));
+      const idleAfterCancel = !document.getElementById('btn-execute').disabled;
+
+      return {
+        hasMetaTok, hasVarTok, condCsv, gbarCsv, gsetCsv, gridsDescExec,
+        watchBusyAfterDone, watchCsv, cancelWasEnabled, idleAfterCancel,
+      };
+    })()`);
+    assert.equal(pgMetaUi.hasMetaTok, true, 'editor should highlight backslash command as tok-meta');
+    assert.equal(pgMetaUi.hasVarTok, true, 'editor should highlight :oid variable as tok-var');
+    assert.match(pgMetaUi.condCsv, /2,Beta,99\.00/);
+    assert.match(pgMetaUi.gbarCsv, /Acme,1250\.50,████████/);
+    assert.match(pgMetaUi.gsetCsv, /id2,cust2\n2,Beta/);
+    assert.equal(pgMetaUi.gridsDescExec.length, 2);
+    assert.match(pgMetaUi.gridsDescExec[0], /Column,Type,Nullable\nid,/);
+    assert.match(pgMetaUi.gridsDescExec[1], /dyn_id\n2/);
+    assert.equal(pgMetaUi.watchBusyAfterDone, false, '\\watch 0.2 2 should complete');
+    assert.match(pgMetaUi.watchCsv, /cnt\n2/);
+    assert.equal(pgMetaUi.cancelWasEnabled, true);
+    assert.equal(pgMetaUi.idleAfterCancel, true);
+
+    // Check PostgreSQL \dt, \d orders, \conninfo, \?, and blocked host-OS escapes via HTTP
+    const pgTabId = boot.tabs?.[0]?.tabId || 'tab_1';
+    const pgIntro = await (await fetch(`${baseUrl}/api/tabs/${pgTabId}/execute`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({
+        sql: "\\conninfo\n\\echo hello from meta\n\\dt\n\\d orders\n\\?\n\\! whoami\n\\i /etc/passwd",
+        maxRows: 5000,
+      }),
+    })).json();
+    assert.equal(pgIntro.ok, false, 'blocked \\! and \\i set batch ok=false');
+    assert.ok(pgIntro.messages.some((m) => m.text.includes('hello from meta')));
+    assert.ok(pgIntro.messages.some((m) => m.text.includes('Connected (postgres')));
+    assert.ok(pgIntro.messages.some((m) => m.text.includes('shell commands are disabled')));
+    assert.ok(pgIntro.messages.some((m) => m.text.includes('host OS/file/exit commands')));
+    assert.ok(pgIntro.resultSets.some((rs) => rs.rows.some((r) => r.includes('orders'))), '\\dt should list orders table');
+
+    // SQL Server (TDS) meta variables, bracket-quoted identifiers :"col", \gbar, and SSE stream endpoint
+    const msMeta = await (await fetch(`${baseUrl}/api/tabs/${msTab.tab.tabId}/execute`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({
+        sql: "\\set cname customer\n\\set min_amt 500\nSELECT :\"cname\", amount FROM orders WHERE amount >= :min_amt \\gbar amount 6",
+        maxRows: 5000,
+      }),
+    })).json();
+    assert.equal(msMeta.ok, true, 'mssql meta failed: ' + JSON.stringify(msMeta));
+    assert.equal(msMeta.resultSets.length, 1);
+    assert.equal(msMeta.resultSets[0].rows.length, 1);
+    assert.equal(msMeta.resultSets[0].rows[0][0], 'Acme');
+    assert.equal(msMeta.resultSets[0].rows[0][2], '██████');
+
+    // Oracle (TNS) meta conditionals, \gset, and \conninfo
+    const oraMeta = await (await fetch(`${baseUrl}/api/tabs/${oraTab.tab.tabId}/execute`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({
+        sql: "\\conninfo\n\\if :USER = postgres\nSELECT id, customer FROM orders WHERE id = 1 \\gset r_\n\\endif\nSELECT :r_ID AS id1, :'r_CUSTOMER' AS c1 FROM DUAL",
+        maxRows: 5000,
+      }),
+    })).json();
+    assert.equal(oraMeta.ok, true, 'oracle meta failed: ' + JSON.stringify(oraMeta));
+    assert.equal(oraMeta.resultSets.length, 1);
+    assert.equal(oraMeta.resultSets[0].rows[0][1], 'Acme');
+
+    // Direct HTTP SSE ?stream=1 check for \watch 0.1 2 on PostgreSQL
+    const sseRes = await fetch(`${baseUrl}/api/tabs/${pgTabId}/execute?stream=1`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ sql: "SELECT 77 AS ping;\n\\watch 0.1 2", maxRows: 100 }),
+    });
+    assert.equal(sseRes.status, 200);
+    const sseText = await sseRes.text();
+    const resultEvents = sseText.match(/event: result/g) || [];
+    assert.equal(resultEvents.length, 2, 'expected 2 SSE result events from \\watch 0.1 2, got: ' + sseText);
+    assert.match(sseText, /event: done/);
+
     // Verify Object Explorer tree expansion on PostgreSQL
     const pgTreeDbs = await (await fetch(`${baseUrl}/api/servers/${boot.servers?.[0]?.id || 'srv_1'}/tree?node=dbs`, {
       headers: { 'X-Studio-Token': boot.token },

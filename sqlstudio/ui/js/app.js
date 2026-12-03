@@ -361,9 +361,9 @@ async function executeCurrentTab() {
   renderTabs();
   updateToolbarAndStatus();
 
-  try {
-    const maxRows = Number(el.selMaxRows.value || '5000');
-    const res = await api.executeTab(tab.tabId, { sql, maxRows, database: tab.database }, tab.abortCtrl.signal);
+  let switchedTab = false;
+  const applyBatchResult = (res) => {
+    if (!res) return;
     tab.lastResult = res;
     tab.inTransaction = Boolean(res.inTransaction);
     if (res.database) tab.database = res.database;
@@ -375,25 +375,58 @@ async function executeCurrentTab() {
       const errLines = (res.messages || []).filter((m) => m.kind === 'error' && m.line > 0).map((m) => m.line);
       editorView?.setErrorLines(errLines);
       renderActiveResults();
-      if ((res.resultSets || []).length > 0) {
-        selectResultsTab('results');
-      } else {
-        selectResultsTab('messages');
+      updateToolbarAndStatus();
+      if (!switchedTab) {
+        switchedTab = true;
+        if ((res.resultSets || []).length > 0) {
+          selectResultsTab('results');
+        } else {
+          selectResultsTab('messages');
+        }
       }
     }
+  };
+
+  try {
+    const maxRows = Number(el.selMaxRows.value || '5000');
+    const useStream = /(?:^|[\s;])\\watch(?:\s|$)/im.test(sql);
+    if (useStream) {
+      await api.executeTabStream(
+        tab.tabId,
+        { sql, maxRows, database: tab.database },
+        {
+          signal: tab.abortCtrl.signal,
+          onResult: applyBatchResult,
+          onError: (errPayload) => {
+            throw new Error(errPayload.error || 'Query execution error');
+          },
+        },
+      );
+    } else {
+      const res = await api.executeTab(tab.tabId, { sql, maxRows, database: tab.database }, tab.abortCtrl.signal);
+      applyBatchResult(res);
+    }
   } catch (err) {
-    const msg = err.name === 'AbortError' ? 'Query execution cancelled.' : err.message;
-    tab.lastResult = {
-      ok: false,
-      elapsedMs: Math.max(0, Date.now() - state.execStartMs),
-      inTransaction: tab.inTransaction,
-      database: tab.database,
-      resultSets: [],
-      messages: [{ kind: 'error', code: 0, state: '', severity: 16, line: 1, text: msg, detail: '', hint: '' }],
-    };
-    if (tab.tabId === state.activeTabId) {
-      renderActiveResults();
-      selectResultsTab('messages');
+    if (err.name === 'AbortError' && tab.lastResult && switchedTab) {
+      const msgs = [...(tab.lastResult.messages || []), {
+        kind: 'info', code: 0, state: '', severity: 0, line: 0, text: '\\watch stopped.', detail: '', hint: '',
+      }];
+      tab.lastResult = { ...tab.lastResult, messages: msgs };
+      if (tab.tabId === state.activeTabId) renderActiveResults();
+    } else {
+      const msg = err.name === 'AbortError' ? 'Query execution cancelled.' : err.message;
+      tab.lastResult = {
+        ok: false,
+        elapsedMs: Math.max(0, Date.now() - state.execStartMs),
+        inTransaction: tab.inTransaction,
+        database: tab.database,
+        resultSets: [],
+        messages: [{ kind: 'error', code: 0, state: '', severity: 16, line: 1, text: msg, detail: '', hint: '' }],
+      };
+      if (tab.tabId === state.activeTabId) {
+        renderActiveResults();
+        selectResultsTab('messages');
+      }
     }
   } finally {
     tab.busy = false;

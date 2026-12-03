@@ -18,10 +18,22 @@ lexell/compiler/out/lxlc -O sqlstudio/sqlstudio.lxl -o sqlstudio/sqlstudio
 ./sqlstudio/sqlstudio --listen 127.0.0.1:5050
 ```
 
+## `psql` Meta-Language Support
+
+Each query tab maintains persistent `MetaState` (variables, `\timing`, `\if` stack, last query buffer) across PostgreSQL, SQL Server, and Oracle:
+- **Schema introspection**: `\d[+]`, `\dt[+]`, `\dv[+]`, `\di[+]`, `\ds[+]`, `\df[+]`, `\dn[+]`, `\du[+]`, `\dg[+]`, `\l[+]` translated for the active database dialect.
+- **Variables & conditionals**: `\set`, `\unset`, `:var`, `:'var'`, `:"var"`, `:{?var}`, `\if` / `\elif` / `\else` / `\endif` (plus built-ins `USER`, `HOST`, `PORT`, `DBNAME`, `ROW_COUNT`, `ERROR`, `SQLSTATE`).
+- **Execution & output helpers**: `\g`, `\gx`, `\gdesc`, `\gset [PREFIX]`, `\gexec`, `\gbar [COL] [WIDTH]`, `\watch [SEC] [COUNT]` (live SSE streaming via `?stream=1` with Cancel support), `\echo`, `\qecho`, `\warn`, `\timing`, `\conninfo`, `\encoding`, `\c [DBNAME]`, `\r`, `\?`, `\h`.
+- Host OS/file escapes (`\!`, `\i`, `\ir`, `\w`, `\o`, `\cd`, `\getenv`, `\q`) are disabled in web server mode.
+
 ## Tests
 
 ```sh
 lexell/compiler/out/lxlc sqlstudio/test_engine.lxl -o /tmp/sqlstudio_test_engine
 LXL_CHECK=1 /tmp/sqlstudio_test_engine
+lexell/compiler/out/lxlc sqlstudio/test_meta.lxl -o /tmp/sqlstudio_test_meta
+LXL_CHECK=1 /tmp/sqlstudio_test_meta
 node sqlstudio/test_e2e.mjs
+lexell/compiler/out/lxlc lexell/cmd/lexdb.lxl -o /tmp/lexdb_test
+node sqlstudio/test_live_lexdb.mjs
 ```

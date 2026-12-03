@@ -51,6 +51,47 @@ function highlightSql(src) {
       i = j;
       continue;
     }
+    // psql backslash meta-command (\d, \dt+, \set, \if, \watch, \?, \!)
+    if (ch === '\\') {
+      let j = i + 1;
+      if (j < n && (src[j] === '!' || src[j] === '?')) {
+        j += 1;
+      } else {
+        while (j < n && /[A-Za-z0-9_+]/.test(src[j])) j += 1;
+      }
+      out += `<span class="tok-meta">${escapeHtml(src.slice(i, j))}</span>`;
+      i = j;
+      continue;
+    }
+    // psql variable interpolation (:var, :'var', :"var", :{?var}) outside :: casts
+    if (ch === ':' && src[i + 1] !== ':' && (i === 0 || src[i - 1] !== ':')) {
+      const next = src[i + 1];
+      if (next === '\'' || next === '"') {
+        let j = i + 2;
+        while (j < n && src[j] !== next && src[j] !== '\n') j += 1;
+        if (j < n && src[j] === next) {
+          j += 1;
+          out += `<span class="tok-var">${escapeHtml(src.slice(i, j))}</span>`;
+          i = j;
+          continue;
+        }
+      } else if (next === '{' && src[i + 2] === '?' && /[A-Za-z_]/.test(src[i + 3] || '')) {
+        let j = i + 4;
+        while (j < n && /[A-Za-z0-9_]/.test(src[j])) j += 1;
+        if (j < n && src[j] === '}') {
+          j += 1;
+          out += `<span class="tok-var">${escapeHtml(src.slice(i, j))}</span>`;
+          i = j;
+          continue;
+        }
+      } else if (/[A-Za-z_]/.test(next || '')) {
+        let j = i + 2;
+        while (j < n && /[A-Za-z0-9_]/.test(src[j])) j += 1;
+        out += `<span class="tok-var">${escapeHtml(src.slice(i, j))}</span>`;
+        i = j;
+        continue;
+      }
+    }
     // 'single-quoted string'
     if (ch === '\'') {
       let j = i + 1;

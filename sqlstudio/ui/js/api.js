@@ -100,6 +100,80 @@ export class StudioApi {
     return data;
   }
 
+  async executeTabStream(tabId, { sql, maxRows = 5000, database = '' }, { signal, onResult, onError } = {}) {
+    const headers = {
+      Accept: 'text/event-stream',
+      'Content-Type': 'application/json',
+    };
+    if (this.token) headers['X-Studio-Token'] = this.token;
+    const res = await fetch(`/api/tabs/${encodeURIComponent(tabId)}/execute?stream=1`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ sql, maxRows, database }),
+      signal,
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      let msg = `Execute failed (${res.status})`;
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed.error) msg = parsed.error;
+      } catch {
+        if (text) msg = text;
+      }
+      throw new Error(msg);
+    }
+
+    const reader = res.body?.getReader();
+    if (!reader) throw new Error('Streaming response body unavailable');
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let lastResult = null;
+
+    const dispatchFrame = (rawFrame) => {
+      if (!rawFrame.trim()) return;
+      let eventName = 'message';
+      const dataLines = [];
+      for (const line of rawFrame.split(/\r?\n/)) {
+        if (line.startsWith(':')) continue;
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+      if (dataLines.length === 0) return;
+      let payload;
+      try {
+        payload = JSON.parse(dataLines.join('\n'));
+      } catch {
+        return;
+      }
+      if (eventName === 'result') {
+        lastResult = payload;
+        if (onResult) onResult(payload);
+      } else if (eventName === 'error') {
+        if (onError) onError(payload);
+        else throw new Error(payload.error || 'Execution error');
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let match;
+      while ((match = /\r?\n\r?\n/.exec(buffer)) !== null) {
+        const frame = buffer.slice(0, match.index);
+        buffer = buffer.slice(match.index + match[0].length);
+        dispatchFrame(frame);
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) dispatchFrame(buffer);
+    return lastResult;
+  }
+
   cancelTab(tabId) {
     return this._json(`/api/tabs/${encodeURIComponent(tabId)}/cancel`, { method: 'POST', body: {} });
   }

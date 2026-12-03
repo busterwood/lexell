@@ -1,0 +1,1357 @@
+// psql-compatible meta-language engine for Lexell SQL Studio.
+// Supports backslash commands (\d[+], \dt, \dv, \di, \ds, \df, \dn, \du, \dg, \l,
+// \set, \unset, \if/\elif/\else/\endif, \g, \gx, \gdesc, \gset, \gexec, \gbar,
+// \watch, \echo, \qecho, \warn, \timing, \conninfo, \encoding, \c, \?, \h),
+// and :var / :'var' / :"var" / :{?var} interpolation across SQL Server, Postgres, and Oracle.
+
+import "strings"
+import "time"
+import "math"
+import "sqldialect"
+import "./sqlstudio_types" as st
+import "./sqlstudio_engine" as eng
+
+pub type MetaState = record {
+    pub vars: FastMap[str, str]
+    pub lastQuery: str
+    pub timing: bool
+    pub ifStack: []int
+}
+
+const IF_ACTIVE = 1
+const IF_SKIP_CAN_ELIF = 2
+const IF_DONE = 3
+const IF_NESTED_INACTIVE = 4
+
+pub fn newMetaState(dialect: &str, user: &str, host: &str, port: int, db: &str): MetaState {
+    var m = newFastMap[str, str]()
+    m.put("DIALECT", dialect.clone())
+    m.put("USER", user.clone())
+    m.put("HOST", host.clone())
+    m.put("PORT", port.toStr())
+    m.put("DBNAME", db.clone())
+    m.put("ENCODING", "UTF8")
+    m.put("ERROR", "false")
+    m.put("SQLSTATE", "00000")
+    m.put("ROW_COUNT", "0")
+    m.put("ON_ERROR_STOP", "off")
+    return MetaState{vars: m, lastQuery: "", timing: false, ifStack: []}
+}
+
+pub fn (m: &MetaState) clone(): MetaState {
+    var vc = newFastMap[str, str]()
+    for i in 0..m.vars.size() {
+        vc.put(m.vars.keyAt(i).clone(), m.vars.valAt(i).clone())
+    }
+    var ifs: []int = []
+    for x in m.ifStack { append(mut &ifs, x) }
+    return MetaState{vars: vc, lastQuery: m.lastQuery.clone(), timing: m.timing, ifStack: ifs}
+}
+
+pub fn syncConnVars(m: mut &MetaState, dialect: &str, user: &str, host: &str, port: int, db: &str) {
+    m.vars.put("DIALECT", dialect.clone())
+    m.vars.put("USER", user.clone())
+    m.vars.put("HOST", host.clone())
+    m.vars.put("PORT", port.toStr())
+    m.vars.put("DBNAME", db.clone())
+}
+
+fn varTrue(vars: &FastMap[str, str], name: &str): bool {
+    match vars.find(name) {
+        Some(v) {
+            let low = strings.toLowerAscii(v)
+            return low == "1" || low == "on" || low == "true" || low == "yes" || low == "t" || low == "y"
+        }
+        None { return false }
+    }
+}
+
+fn isIdentStart(c: byte): bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+fn isIdentChar(c: byte): bool {
+    return isIdentStart(c) || (c >= '0' && c <= '9')
+}
+
+fn matchDollarTag(s: &str, pos: int): Option[str] {
+    if pos >= len(s) || s[pos] != '$' { return None }
+    var j = pos + 1
+    if j < len(s) && s[j] == '$' { return Some("$$") }
+    if j >= len(s) || !isIdentStart(s[j]) { return None }
+    j += 1
+    while j < len(s) && isIdentChar(s[j]) { j += 1 }
+    if j < len(s) && s[j] == '$' { return Some(s[pos..j + 1].clone()) }
+    return None
+}
+
+fn quoteSqlString(s: &str): str {
+    var b = "'"
+    for i in 0..len(s) {
+        if s[i] == '\'' { b += "''" } else { b.addByte(s[i]) }
+    }
+    b += "'"
+    return b
+}
+
+fn quoteSqlIdent(s: &str, dialect: &str): str {
+    if dialect == "sqlserver" {
+        return "[" + strings.replaceAll(s, "]", "]]") + "]"
+    }
+    return "\"" + strings.replaceAll(s, "\"", "\"\"") + "\""
+}
+
+type VarSubst = value record {
+    text: str
+    next: int
+}
+
+fn tryInterpolateVar(m: &MetaState, dialect: &str, line: &str, pos: int): Option[VarSubst] {
+    let n = len(line)
+    if pos + 1 >= n || line[pos] != ':' { return None }
+    if pos > 0 && line[pos - 1] == ':' { return None }
+    if line[pos + 1] == ':' { return None }
+    if pos + 3 < n && line[pos + 1] == '{' && line[pos + 2] == '?' {
+        var j = pos + 3
+        while j < n && line[j] != '}' { j += 1 }
+        if j >= n { return None }
+        let name = line[pos + 3..j]
+        let def = if m.vars.has(&name) { "true" } else { "false" }
+        return Some(VarSubst{text: def, next: j + 1})
+    }
+    if line[pos + 1] == '\'' {
+        var j = pos + 2
+        while j < n && line[j] != '\'' { j += 1 }
+        if j >= n { return None }
+        let name = line[pos + 2..j]
+        match m.vars.find(&name) {
+            Some(val) { return Some(VarSubst{text: quoteSqlString(val), next: j + 1}) }
+            None { return None }
+        }
+    }
+    if line[pos + 1] == '"' {
+        var j = pos + 2
+        while j < n && line[j] != '"' { j += 1 }
+        if j >= n { return None }
+        let name = line[pos + 2..j]
+        match m.vars.find(&name) {
+            Some(val) { return Some(VarSubst{text: quoteSqlIdent(val, dialect), next: j + 1}) }
+            None { return None }
+        }
+    }
+    if isIdentStart(line[pos + 1]) {
+        var j = pos + 2
+        while j < n && isIdentChar(line[j]) { j += 1 }
+        let name = line[pos + 1..j]
+        match m.vars.find(&name) {
+            Some(val) { return Some(VarSubst{text: val.clone(), next: j}) }
+            None { return None }
+        }
+    }
+    return None
+}
+
+pub fn expandVarsInToken(m: &MetaState, dialect: &str, tok: &str): str {
+    var out = ""
+    var i = 0
+    let n = len(tok)
+    while i < n {
+        if tok[i] == ':' {
+            match tryInterpolateVar(m, dialect, tok, i) {
+                Some(sub) {
+                    out += &sub.text
+                    i = sub.next
+                    continue
+                }
+                None {}
+            }
+        }
+        out.addByte(tok[i])
+        i += 1
+    }
+    return out
+}
+
+pub fn parseMetaTokens(line: &str): Result[[]str, str] {
+    var out: []str = []
+    var cur = ""
+    var have = false
+    var quote = byte(0)
+    var i = 0
+    while i < len(line) {
+        let c = line[i]
+        if quote != 0 {
+            if c == quote {
+                if quote == '\'' && i + 1 < len(line) && line[i + 1] == '\'' {
+                    cur.addByte('\'')
+                    i += 2
+                    continue
+                }
+                quote = 0
+            } else if c == '\\' && quote == '"' && i + 1 < len(line) {
+                i += 1
+                let n = line[i]
+                if n == 'n' { cur.addByte('\n') }
+                else if n == 't' { cur.addByte('\t') }
+                else if n == 'r' { cur.addByte('\r') }
+                else { cur.addByte(n) }
+            } else {
+                cur.addByte(c)
+            }
+        } else if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            if have {
+                append(mut &out, cur)
+                cur = ""
+                have = false
+            }
+        } else if c == '\'' || c == '"' {
+            quote = c
+            have = true
+        } else if c == '\\' && i + 1 < len(line) && line[i + 1] != '\\' {
+            i += 1
+            cur.addByte(line[i])
+            have = true
+        } else {
+            cur.addByte(c)
+            have = true
+        }
+        i += 1
+    }
+    if quote != 0 { return Err("unterminated quoted string") }
+    if have { append(mut &out, cur) }
+    return Ok(out)
+}
+
+fn joinTail(toks: &[]str): str {
+    var parts: []str = []
+    for idx in 1..len(toks) { append(mut &parts, toks[idx].clone()) }
+    return strings.join(&parts, " ")
+}
+
+fn isBranchActive(m: &MetaState): bool {
+    let n = len(m.ifStack)
+    if n == 0 { return true }
+    return m.ifStack[n - 1] == IF_ACTIVE
+}
+
+fn unquoteSimple(s: &str): str {
+    let t = strings.trim(s)
+    if len(t) >= 2 && ((t[0] == '\'' && t[len(t) - 1] == '\'') || (t[0] == '"' && t[len(t) - 1] == '"')) {
+        return t[1..len(t) - 1].clone()
+    }
+    return t
+}
+
+fn stripOuterParens(s: &str): str {
+    var expr = strings.trim(s)
+    while len(expr) >= 2 && expr[0] == '(' && expr[len(expr) - 1] == ')' {
+        var depth = 0
+        var q = byte(0)
+        var enclosed = true
+        for i in 0..len(expr) {
+            let c = expr[i]
+            if q != 0 {
+                if c == q { q = 0 }
+            } else if c == '\'' || c == '"' {
+                q = c
+            } else if c == '(' {
+                depth += 1
+            } else if c == ')' {
+                depth -= 1
+                if depth == 0 && i < len(expr) - 1 {
+                    enclosed = false
+                    break
+                }
+            }
+        }
+        if !enclosed || depth != 0 { break }
+        expr = strings.trim(&expr[1..len(expr) - 1])
+    }
+    return expr
+}
+
+pub fn evalIfExpr(m: &MetaState, dialect: &str, rawExpr: &str): Result[bool, str] {
+    let expanded = expandVarsInToken(m, dialect, &(strings.trim(rawExpr)))
+    var expr = stripOuterParens(&expanded)
+    if len(expr) == 0 { return Err("missing expression") }
+    var negate = false
+    while len(expr) > 0 && expr[0] == '!' && !(len(expr) > 1 && expr[1] == '=') {
+        negate = !negate
+        expr = stripOuterParens(&expr[1..])
+    }
+    var val = false
+    let ne1 = strings.indexOf(&expr, "!=", 0)
+    let ne2 = strings.indexOf(&expr, "<>", 0)
+    let eq2 = strings.indexOf(&expr, "==", 0)
+    let eq1 = strings.indexOfByte(&expr, '=', 0)
+    if ne1 >= 0 {
+        let lhs = unquoteSimple(&expr[0..ne1])
+        let rhs = unquoteSimple(&expr[ne1 + 2..])
+        val = (lhs != rhs)
+    } else if ne2 >= 0 {
+        let lhs = unquoteSimple(&expr[0..ne2])
+        let rhs = unquoteSimple(&expr[ne2 + 2..])
+        val = (lhs != rhs)
+    } else if eq2 >= 0 {
+        let lhs = unquoteSimple(&expr[0..eq2])
+        let rhs = unquoteSimple(&expr[eq2 + 2..])
+        val = (lhs == rhs)
+    } else if eq1 >= 0 {
+        let lhs = unquoteSimple(&expr[0..eq1])
+        let rhs = unquoteSimple(&expr[eq1 + 1..])
+        val = (lhs == rhs)
+    } else {
+        let low = strings.toLowerAscii(&(unquoteSimple(&expr)))
+        match low {
+            "1", "t", "true", "y", "yes", "on" { val = true }
+            "0", "f", "false", "n", "no", "off", "" { val = false }
+            else { return Err("invalid boolean expression: " + expr) }
+        }
+    }
+    return Ok(if negate { !val } else { val })
+}
+
+fn pushInfo(msgs: mut &[]st.MessageItem, line: int, text: &str) {
+    append(msgs, st.MessageItem{
+        kind: "info", code: 0, state: "", severity: 0, line: line,
+        text: text.clone(), detail: "", hint: ""
+    })
+}
+
+fn pushErr(msgs: mut &[]st.MessageItem, line: int, text: &str) {
+    append(msgs, st.MessageItem{
+        kind: "error", code: 1000, state: "", severity: 16, line: line,
+        text: text.clone(), detail: "", hint: ""
+    })
+}
+
+fn handleConditionalCmd(m: mut &MetaState, dialect: &str, cmd: &str, expr: &str, line: int, msgs: mut &[]st.MessageItem): bool {
+    if cmd == "if" {
+        if !isBranchActive(m) {
+            append(mut &m.ifStack, IF_NESTED_INACTIVE)
+            return true
+        }
+        match evalIfExpr(m, dialect, expr) {
+            Ok(b) { append(mut &m.ifStack, if b { IF_ACTIVE } else { IF_SKIP_CAN_ELIF }) }
+            Err(msg) {
+                pushErr(msgs, line, &("\\if: " + msg))
+                append(mut &m.ifStack, IF_SKIP_CAN_ELIF)
+            }
+        }
+        return true
+    }
+    if cmd == "elif" {
+        let n = len(m.ifStack)
+        if n == 0 { pushErr(msgs, line, "\\elif: no matching \\if"); return true }
+        let top = m.ifStack[n - 1]
+        if top == IF_NESTED_INACTIVE || top == IF_DONE { return true }
+        if top == IF_ACTIVE {
+            m.ifStack[n - 1] = IF_DONE
+            return true
+        }
+        match evalIfExpr(m, dialect, expr) {
+            Ok(b) { if b { m.ifStack[n - 1] = IF_ACTIVE } }
+            Err(msg) { pushErr(msgs, line, &("\\elif: " + msg)) }
+        }
+        return true
+    }
+    if cmd == "else" {
+        let n = len(m.ifStack)
+        if n == 0 { pushErr(msgs, line, "\\else: no matching \\if"); return true }
+        let top = m.ifStack[n - 1]
+        if top == IF_NESTED_INACTIVE { return true }
+        if top == IF_ACTIVE || top == IF_DONE {
+            m.ifStack[n - 1] = IF_DONE
+        } else {
+            m.ifStack[n - 1] = IF_ACTIVE
+        }
+        return true
+    }
+    if cmd == "endif" {
+        let n = len(m.ifStack)
+        if n == 0 { pushErr(msgs, line, "\\endif: no matching \\if"); return true }
+        let _pop = pop(mut &m.ifStack)
+        return true
+    }
+    return false
+}
+
+// ---- Multi-dialect introspection queries (mirrors cmd/psql_db.lxl)
+
+type SchemaName = value record { schema: str; name: str }
+
+fn escSqlLit(s: &str): str {
+    return strings.replaceAll(s, "'", "''")
+}
+
+fn splitSchemaName(pat: &str): SchemaName {
+    match strings.cut(pat, ".") {
+        Some(c) { return SchemaName{schema: c.before.clone(), name: c.after.clone()} }
+        None { return SchemaName{schema: "", name: pat.clone()} }
+    }
+}
+
+fn hasWildcards(s: &str): bool {
+    return strings.indexOfByte(s, '*', 0) >= 0 || strings.indexOfByte(s, '?', 0) >= 0
+}
+
+fn globToLike(s: &str): str {
+    var out = ""
+    for i in 0..len(s) {
+        let c = s[i]
+        if c == '*' { out.addByte('%') }
+        else if c == '?' { out.addByte('_') }
+        else if c == '%' || c == '_' || c == '\\' { out.addByte('\\'); out.addByte(c) }
+        else { out.addByte(c) }
+    }
+    return out
+}
+
+fn pgRelationsSql(relkinds: &str, pat: &str, plus: bool): str {
+    var cond = "c.relkind IN (" + relkinds + ") AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'"
+    if len(pat) > 0 {
+        let sn = splitSchemaName(pat)
+        if len(sn.schema) > 0 {
+            cond = "c.relkind IN (" + relkinds + ") AND n.nspname LIKE '" + escSqlLit(&(globToLike(&sn.schema))) + "' ESCAPE '\\' " +
+                   "AND c.relname LIKE '" + escSqlLit(&(globToLike(&sn.name))) + "' ESCAPE '\\'"
+        } else {
+            cond += " AND c.relname LIKE '" + escSqlLit(&(globToLike(&sn.name))) + "' ESCAPE '\\'"
+        }
+    }
+    let extra = if plus {
+        ", pg_catalog.pg_size_pretty(pg_catalog.pg_table_size(c.oid)) AS \"Size\", " +
+        "COALESCE(pg_catalog.obj_description(c.oid, 'pg_class'), '') AS \"Description\""
+    } else { "" }
+    return "SELECT n.nspname AS \"Schema\", c.relname AS \"Name\", " +
+           "CASE c.relkind WHEN 'r' THEN 'table' WHEN 'p' THEN 'partitioned table' " +
+           "WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' " +
+           "WHEN 'S' THEN 'sequence' WHEN 'f' THEN 'foreign table' ELSE c.relkind::text END AS \"Type\", " +
+           "pg_catalog.pg_get_userbyid(c.relowner) AS \"Owner\"" + extra + " " +
+           "FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace " +
+           "WHERE " + cond + " ORDER BY 1, 2"
+}
+
+fn mssqlRelationsSql(types: &str, pat: &str, plus: bool): str {
+    var cond = "o.is_ms_shipped = 0 AND o.type IN (" + types + ")"
+    if len(pat) > 0 {
+        let sn = splitSchemaName(pat)
+        if len(sn.schema) > 0 {
+            cond += " AND s.name LIKE N'" + escSqlLit(&(globToLike(&sn.schema))) + "' ESCAPE N'\\'"
+        }
+        cond += " AND o.name LIKE N'" + escSqlLit(&(globToLike(&sn.name))) + "' ESCAPE N'\\'"
+    }
+    let extra = if plus { ", o.create_date AS [Created], o.modify_date AS [Modified]" } else { "" }
+    return "SELECT s.name AS [Schema], o.name AS [Name], o.type_desc AS [Type]" + extra + " " +
+           "FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id WHERE " + cond + " ORDER BY 1, 2"
+}
+
+fn oracleRelationsSql(types: &str, pat: &str, plus: bool): str {
+    var cond = "o.object_type IN (" + types + ")"
+    if len(pat) > 0 {
+        let sn = splitSchemaName(pat)
+        let upName = strings.toUpperAscii(&(globToLike(&sn.name)))
+        if len(sn.schema) > 0 {
+            let upSch = strings.toUpperAscii(&(globToLike(&sn.schema)))
+            let extra = if plus { ", o.status AS \"Status\"" } else { "" }
+            return "SELECT o.owner AS \"Schema\", o.object_name AS \"Name\", o.object_type AS \"Type\"" + extra + " " +
+                   "FROM all_objects o WHERE " + cond + " AND o.owner LIKE '" + escSqlLit(&upSch) + "' ESCAPE '\\' " +
+                   "AND o.object_name LIKE '" + escSqlLit(&upName) + "' ESCAPE '\\' ORDER BY 1, 2"
+        }
+        cond += " AND o.object_name LIKE '" + escSqlLit(&upName) + "' ESCAPE '\\'"
+    }
+    let extra = if plus { ", o.status AS \"Status\"" } else { "" }
+    return "SELECT USER AS \"Schema\", o.object_name AS \"Name\", o.object_type AS \"Type\"" + extra + " " +
+           "FROM user_objects o WHERE " + cond + " ORDER BY 2"
+}
+
+pub type MetaQuery = value record {
+    pub title: str
+    pub sql: str
+}
+
+pub fn introspectQueries(dialect: &str, baseCmd: &str, arg: &str, plus: bool): Result[[]MetaQuery, str] {
+    let cmd = strings.toLowerAscii(baseCmd)
+    let pat = strings.trim(arg)
+    if dialect == "postgres" {
+        if cmd == "l" {
+            let extra = if plus {
+                ", CASE WHEN d.datallowconn AND NOT d.datistemplate THEN pg_catalog.pg_size_pretty(pg_catalog.pg_database_size(d.datname)) ELSE '' END AS \"Size\""
+            } else { "" }
+            return Ok([MetaQuery{
+                title: "List of databases",
+                sql: "SELECT d.datname AS \"Name\", pg_catalog.pg_get_userbyid(d.datdba) AS \"Owner\", pg_catalog.pg_encoding_to_char(d.encoding) AS \"Encoding\"" + extra + " FROM pg_catalog.pg_database d ORDER BY 1"
+            }])
+        }
+        if cmd == "dn" {
+            return Ok([MetaQuery{title: "List of schemas", sql: "SELECT n.nspname AS \"Name\", pg_catalog.pg_get_userbyid(n.nspowner) AS \"Owner\" FROM pg_catalog.pg_namespace n WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' ORDER BY 1"}])
+        }
+        if cmd == "du" || cmd == "dg" {
+            return Ok([MetaQuery{title: "List of roles", sql: "SELECT r.rolname AS \"Role name\", r.rolsuper AS \"Superuser\", r.rolcreaterole AS \"Create role\", r.rolcreatedb AS \"Create DB\", r.rolcanlogin AS \"Login\" FROM pg_catalog.pg_roles r ORDER BY 1"}])
+        }
+        if cmd == "df" {
+            return Ok([MetaQuery{title: "List of functions", sql: "SELECT n.nspname AS \"Schema\", p.proname AS \"Name\", pg_catalog.pg_get_function_result(p.oid) AS \"Result data type\", pg_catalog.pg_get_function_arguments(p.oid) AS \"Argument data types\" FROM pg_catalog.pg_proc p LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') ORDER BY 1, 2"}])
+        }
+        if cmd == "dt" { return Ok([MetaQuery{title: "List of relations", sql: pgRelationsSql("'r','p'", &pat, plus)}]) }
+        if cmd == "dv" { return Ok([MetaQuery{title: "List of relations", sql: pgRelationsSql("'v','m'", &pat, plus)}]) }
+        if cmd == "di" { return Ok([MetaQuery{title: "List of relations", sql: pgRelationsSql("'i'", &pat, plus)}]) }
+        if cmd == "ds" { return Ok([MetaQuery{title: "List of relations", sql: pgRelationsSql("'S'", &pat, plus)}]) }
+        if cmd == "d" {
+            if len(pat) == 0 || hasWildcards(&pat) {
+                return Ok([MetaQuery{title: "List of relations", sql: pgRelationsSql("'r','p','v','m','S','f'", &pat, plus)}])
+            }
+            let sn = splitSchemaName(&pat)
+            let schCond = if len(sn.schema) > 0 { "n.nspname = '" + escSqlLit(&sn.schema) + "'" } else { "n.nspname NOT IN ('pg_catalog','information_schema')" }
+            return Ok([MetaQuery{
+                title: "Table \"" + pat + "\"",
+                sql: "SELECT a.attname AS \"Column\", pg_catalog.format_type(a.atttypid, a.atttypmod) AS \"Type\", CASE WHEN a.attnotnull THEN 'not null' ELSE '' END AS \"Nullable\", COALESCE(pg_catalog.pg_get_expr(ad.adbin, ad.adrelid), '') AS \"Default\" FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum WHERE a.attnum > 0 AND NOT a.attisdropped AND " + schCond + " AND c.relname = '" + escSqlLit(&sn.name) + "' ORDER BY a.attnum"
+            }])
+        }
+    } else if dialect == "sqlserver" {
+        if cmd == "l" {
+            let extra = if plus { ", compatibility_level AS [Compatibility], recovery_model_desc AS [Recovery]" } else { "" }
+            return Ok([MetaQuery{title: "List of databases", sql: "SELECT name AS [Name], SUSER_SNAME(owner_sid) AS [Owner], collation_name AS [Collation], state_desc AS [State]" + extra + " FROM sys.databases ORDER BY name"}])
+        }
+        if cmd == "dn" {
+            return Ok([MetaQuery{title: "List of schemas", sql: "SELECT s.name AS [Name], COALESCE(dp.name, '') AS [Owner] FROM sys.schemas s LEFT JOIN sys.database_principals dp ON dp.principal_id = s.principal_id WHERE s.schema_id < 16384 AND s.name NOT IN ('sys','INFORMATION_SCHEMA','guest') ORDER BY s.name"}])
+        }
+        if cmd == "du" || cmd == "dg" {
+            return Ok([MetaQuery{title: "List of database principals", sql: "SELECT name AS [Role name], type_desc AS [Type], default_schema_name AS [Default Schema] FROM sys.database_principals WHERE type IN ('S','U','G','R') ORDER BY name"}])
+        }
+        if cmd == "df" {
+            return Ok([MetaQuery{title: "List of functions and procedures", sql: "SELECT s.name AS [Schema], o.name AS [Name], o.type_desc AS [Type] FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id WHERE o.is_ms_shipped = 0 AND o.type IN ('P','FN','IF','TF') ORDER BY 1, 2"}])
+        }
+        if cmd == "dt" { return Ok([MetaQuery{title: "List of relations", sql: mssqlRelationsSql("'U'", &pat, plus)}]) }
+        if cmd == "dv" { return Ok([MetaQuery{title: "List of relations", sql: mssqlRelationsSql("'V'", &pat, plus)}]) }
+        if cmd == "di" {
+            return Ok([MetaQuery{title: "List of indexes", sql: "SELECT s.name AS [Schema], t.name AS [Table], i.name AS [Index], i.type_desc AS [Type], CASE WHEN i.is_unique = 1 THEN 'yes' ELSE 'no' END AS [Unique] FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id JOIN sys.schemas s ON s.schema_id = t.schema_id WHERE i.name IS NOT NULL AND t.is_ms_shipped = 0 ORDER BY 1, 2, 3"}])
+        }
+        if cmd == "ds" { return Ok([MetaQuery{title: "List of sequences", sql: mssqlRelationsSql("'SO'", &pat, plus)}]) }
+        if cmd == "d" {
+            if len(pat) == 0 || hasWildcards(&pat) {
+                return Ok([MetaQuery{title: "List of relations", sql: mssqlRelationsSql("'U','V','SO'", &pat, plus)}])
+            }
+            let sn = splitSchemaName(&pat)
+            let schName = if len(sn.schema) > 0 { sn.schema.clone() } else { "dbo" }
+            return Ok([MetaQuery{
+                title: "Table \"" + schName + "." + sn.name + "\"",
+                sql: "SELECT COLUMN_NAME AS [Column], DATA_TYPE + CASE WHEN CHARACTER_MAXIMUM_LENGTH = -1 THEN '(max)' WHEN CHARACTER_MAXIMUM_LENGTH IS NOT NULL THEN '(' + CAST(CHARACTER_MAXIMUM_LENGTH AS varchar(16)) + ')' WHEN DATA_TYPE IN ('decimal','numeric') THEN '(' + CAST(NUMERIC_PRECISION AS varchar(8)) + ',' + CAST(NUMERIC_SCALE AS varchar(8)) + ')' ELSE '' END AS [Type], CASE WHEN IS_NULLABLE = 'NO' THEN 'not null' ELSE '' END AS [Nullable], COALESCE(COLUMN_DEFAULT, '') AS [Default] FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = N'" + escSqlLit(&schName) + "' AND TABLE_NAME = N'" + escSqlLit(&sn.name) + "' ORDER BY ORDINAL_POSITION"
+            }])
+        }
+    } else {
+        // Oracle
+        if cmd == "l" {
+            return Ok([MetaQuery{title: "Database information", sql: "SELECT SYS_CONTEXT('USERENV','DB_NAME') AS \"Name\", SYS_CONTEXT('USERENV','CON_NAME') AS \"Container\", USER AS \"Current User\" FROM DUAL"}])
+        }
+        if cmd == "dn" { return Ok([MetaQuery{title: "List of schemas", sql: "SELECT username AS \"Name\", account_status AS \"Status\" FROM all_users ORDER BY username"}]) }
+        if cmd == "du" || cmd == "dg" { return Ok([MetaQuery{title: "List of users", sql: "SELECT username AS \"User name\", account_status AS \"Status\", created AS \"Created\" FROM all_users ORDER BY username"}]) }
+        if cmd == "df" { return Ok([MetaQuery{title: "List of functions and procedures", sql: "SELECT object_name AS \"Name\", object_type AS \"Type\", status AS \"Status\" FROM user_objects WHERE object_type IN ('FUNCTION','PROCEDURE','PACKAGE') ORDER BY 1"}]) }
+        if cmd == "dt" { return Ok([MetaQuery{title: "List of relations", sql: oracleRelationsSql("'TABLE'", &pat, plus)}]) }
+        if cmd == "dv" { return Ok([MetaQuery{title: "List of relations", sql: oracleRelationsSql("'VIEW'", &pat, plus)}]) }
+        if cmd == "di" { return Ok([MetaQuery{title: "List of indexes", sql: oracleRelationsSql("'INDEX'", &pat, plus)}]) }
+        if cmd == "ds" { return Ok([MetaQuery{title: "List of sequences", sql: oracleRelationsSql("'SEQUENCE'", &pat, plus)}]) }
+        if cmd == "d" {
+            if len(pat) == 0 || hasWildcards(&pat) {
+                return Ok([MetaQuery{title: "List of relations", sql: oracleRelationsSql("'TABLE','VIEW','SEQUENCE'", &pat, plus)}])
+            }
+            let sn = splitSchemaName(&pat)
+            let upNm = strings.toUpperAscii(&sn.name)
+            if len(sn.schema) > 0 {
+                let upSch = strings.toUpperAscii(&sn.schema)
+                return Ok([MetaQuery{title: "Table \"" + upSch + "." + upNm + "\"", sql: "SELECT column_name AS \"Column\", data_type || CASE WHEN data_type IN ('VARCHAR2','CHAR','NVARCHAR2','NCHAR','RAW') THEN '(' || TO_CHAR(data_length) || ')' WHEN data_type = 'NUMBER' AND data_precision IS NOT NULL THEN '(' || TO_CHAR(data_precision) || CASE WHEN NVL(data_scale,0) <> 0 THEN ',' || TO_CHAR(data_scale) ELSE '' END || ')' ELSE '' END AS \"Type\", CASE WHEN nullable = 'N' THEN 'not null' ELSE '' END AS \"Nullable\" FROM all_tab_columns WHERE owner = '" + escSqlLit(&upSch) + "' AND table_name = '" + escSqlLit(&upNm) + "' ORDER BY column_id"}])
+            }
+            return Ok([MetaQuery{title: "Table \"" + upNm + "\"", sql: "SELECT column_name AS \"Column\", data_type || CASE WHEN data_type IN ('VARCHAR2','CHAR','NVARCHAR2','NCHAR','RAW') THEN '(' || TO_CHAR(data_length) || ')' WHEN data_type = 'NUMBER' AND data_precision IS NOT NULL THEN '(' || TO_CHAR(data_precision) || CASE WHEN NVL(data_scale,0) <> 0 THEN ',' || TO_CHAR(data_scale) ELSE '' END || ')' ELSE '' END AS \"Type\", CASE WHEN nullable = 'N' THEN 'not null' ELSE '' END AS \"Nullable\" FROM user_tab_columns WHERE table_name = '" + escSqlLit(&upNm) + "' ORDER BY column_id"}])
+        }
+    }
+    return Err("\\" + baseCmd + " is not supported")
+}
+
+pub fn wrapDescribeSql(dialect: &str, sql: &str): str {
+    var s = strings.trim(sql)
+    if len(s) > 0 && s[len(s) - 1] == ';' { s = strings.trim(&s[0..len(s) - 1]) }
+    if dialect == "oracle" {
+        return "SELECT * FROM (" + s + ") WHERE 1 = 0"
+    }
+    return "SELECT * FROM (" + s + ") _studio_desc WHERE 1 = 0"
+}
+
+// ---- Horizontal bar rendering for \gbar
+
+fn barBlocks(eighths: int): str {
+    let full = eighths / 8
+    let rem = eighths % 8
+    var out = ""
+    for _k in 0..full { out += "█" }
+    match rem {
+        1 { out += "▏" }
+        2 { out += "▎" }
+        3 { out += "▍" }
+        4 { out += "▌" }
+        5 { out += "▋" }
+        6 { out += "▊" }
+        7 { out += "▉" }
+        else {}
+    }
+    return out
+}
+
+pub fn appendBarColumn(rs: mut &st.ResultSet, barCol: &str, width: int) {
+    let ncols = len(rs.columns)
+    if ncols == 0 { return }
+    var targetCol = -1
+    if len(barCol) > 0 {
+        for c in 0..ncols {
+            if strings.equalFoldAscii(&rs.columns[c].label, barCol) { targetCol = c; break }
+        }
+    }
+    if targetCol < 0 {
+        for c in 0..ncols {
+            let k = &rs.columns[c].kind
+            if k == "int" || k == "decimal" || k == "float" { targetCol = c; break }
+        }
+    }
+    if targetCol < 0 { targetCol = ncols - 1 }
+
+    var vals: []Option[float] = []
+    var minV = 0.0f
+    var maxV = 0.0f
+    var hasV = false
+    for r in 0..len(rs.rows) {
+        var fv: Option[float] = None
+        match &rs.rows[r][targetCol] {
+            Some(s) {
+                match Decimal.parse(&(strings.trim(s))) {
+                    Ok(d) {
+                        let x = d.toFloat()
+                        if x == x && !x.isInf() {
+                            fv = Some(x)
+                            if !hasV { minV = x; maxV = x; hasV = true }
+                            else { if x < minV { minV = x }; if x > maxV { maxV = x } }
+                        }
+                    }
+                    Err(_) {}
+                }
+            }
+            None {}
+        }
+        append(mut &vals, fv)
+    }
+    let lo = if hasV && minV < 0.0f { minV } else { 0.0f }
+    let hi = if hasV && maxV > lo { maxV } else { lo }
+    let span = hi - lo
+    let w = max(width, 1)
+
+    append(mut &rs.columns, st.ColumnMeta{
+        field: "c" + ncols.toStr(), label: "bar", kind: "text", sqlType: "text", nullable: true, scale: 0
+    })
+    for r in 0..len(rs.rows) {
+        match vals[r] {
+            Some(x) {
+                if span <= 0.0f {
+                    append(mut &rs.rows[r], Some(""))
+                } else {
+                    var ratio = (x - lo) / span
+                    if ratio < 0.0f { ratio = 0.0f }
+                    if ratio > 1.0f { ratio = 1.0f }
+                    let eighths = int((ratio * float(w) * 8.0f).round())
+                    append(mut &rs.rows[r], Some(barBlocks(eighths)))
+                }
+            }
+            None { append(mut &rs.rows[r], None) }
+        }
+    }
+}
+
+pub fn describeResultSet(rs: &st.ResultSet): st.ResultSet {
+    let cols = [
+        st.ColumnMeta{field: "c0", label: "Column", kind: "text", sqlType: "text", nullable: false, scale: 0},
+        st.ColumnMeta{field: "c1", label: "Type", kind: "text", sqlType: "text", nullable: false, scale: 0},
+        st.ColumnMeta{field: "c2", label: "Nullable", kind: "text", sqlType: "text", nullable: false, scale: 0},
+    ]
+    var rows: [][]Option[str] = []
+    for c in rs.columns {
+        let ty = if len(c.sqlType) > 0 { c.sqlType.clone() } else { c.kind.clone() }
+        let nl = if c.nullable { "true" } else { "false" }
+        append(mut &rows, [Some(c.label.clone()), Some(ty), Some(nl)])
+    }
+    let n = len(rows)
+    return st.ResultSet{columns: cols, rows: rows, totalRows: n, truncated: false, affected: -1}
+}
+
+// ---- Script execution with psql meta-language support
+
+pub type WatchSpec = value record {
+    pub active: bool
+    pub sql: str
+    pub intervalMs: int
+    pub count: int
+}
+
+pub type MetaExecOutcome = record {
+    pub batch: st.BatchResult
+    pub watch: WatchSpec
+}
+
+type ExecMode = closed {
+    Normal
+    Gdesc
+    Gset(str)
+    Gexec
+    Gbar { col: str; width: int }
+}
+
+type RunnerCtx = record {
+    pub conn: mut &eng.EngineConn
+    pub req: &st.ConnectReq
+    pub meta: mut &MetaState
+    pub maxRows: int
+    pub sets: []st.ResultSet
+    pub msgs: []st.MessageItem
+    pub allOk: bool
+    pub watch: WatchSpec
+    pub stop: bool
+}
+
+fn appendMessages(dst: mut &[]st.MessageItem, src: mut &[]st.MessageItem) {
+    for i in 0..len(src) {
+        let m = replace(mut &src[i], st.MessageItem{
+            kind: "", code: 0, state: "", severity: 0, line: 0, text: "", detail: "", hint: "",
+        })
+        append(dst, m)
+    }
+}
+
+fn appendResultSets(dst: mut &[]st.ResultSet, src: mut &[]st.ResultSet) {
+    for i in 0..len(src) {
+        let r = replace(mut &src[i], st.ResultSet{
+            columns: [], rows: [], totalRows: 0, truncated: false, affected: 0,
+        })
+        append(dst, r)
+    }
+}
+
+fn appendBatchOutput(ctx: mut &RunnerCtx, res: st.BatchResult) {
+    var mres = res
+    if !mres.ok { ctx.allOk = false }
+    appendResultSets(mut &ctx.sets, mut &mres.resultSets)
+    appendMessages(mut &ctx.msgs, mut &mres.messages)
+}
+
+fn runSqlBuffer(ctx: mut &RunnerCtx, rawSql: &str, mode: ExecMode, line: int, w: Where) {
+    let sql = strings.trim(rawSql)
+    if len(sql) == 0 { return }
+    ctx.meta.lastQuery = sql.clone()
+
+    match mode {
+        ExecMode.Gdesc {
+            let wrapped = wrapDescribeSql(&ctx.conn.dialect, &sql)
+            let r1 = eng.executeSql(ctx.conn, &wrapped, 0, w)
+            if r1.ok && len(r1.resultSets) > 0 {
+                append(mut &ctx.sets, describeResultSet(&r1.resultSets[0]))
+                pushInfo(mut &ctx.msgs, line, "Described query columns.")
+                return
+            }
+            let r2 = eng.executeSql(ctx.conn, &sql, 1, w)
+            if r2.ok && len(r2.resultSets) > 0 {
+                append(mut &ctx.sets, describeResultSet(&r2.resultSets[0]))
+                pushInfo(mut &ctx.msgs, line, "Described query columns.")
+                return
+            }
+            appendBatchOutput(ctx, r1)
+            return
+        }
+        else {}
+    }
+
+    var res = eng.executeSql(ctx.conn, &sql, ctx.maxRows, w)
+    if !res.ok {
+        ctx.meta.vars.put("ERROR", "true")
+        if len(res.messages) > 0 {
+            let stCode = if len(res.messages[0].state) > 0 { res.messages[0].state.clone() } else { res.messages[0].code.toStr() }
+            ctx.meta.vars.put("SQLSTATE", stCode)
+        }
+        appendBatchOutput(ctx, res)
+        if varTrue(&ctx.meta.vars, "ON_ERROR_STOP") { ctx.stop = true }
+        return
+    }
+    ctx.meta.vars.put("ERROR", "false")
+    ctx.meta.vars.put("SQLSTATE", "00000")
+    if len(res.resultSets) > 0 {
+        ctx.meta.vars.put("ROW_COUNT", res.resultSets[len(res.resultSets) - 1].totalRows.toStr())
+    } else if len(res.resultSets) == 0 {
+        ctx.meta.vars.put("ROW_COUNT", "0")
+    }
+
+    let elapsed = res.elapsedMs
+    var mres = res
+    match mode {
+        ExecMode.Gset(prefix) {
+            if len(mres.resultSets) == 0 {
+                pushErr(mut &ctx.msgs, line, "\\gset: query returned no result set")
+                ctx.allOk = false
+            } else {
+                let rs = &mres.resultSets[0]
+                if len(rs.rows) == 0 {
+                    pushErr(mut &ctx.msgs, line, "no rows returned for \\gset")
+                    ctx.allOk = false
+                } else if len(rs.rows) > 1 {
+                    pushErr(mut &ctx.msgs, line, "more than one row returned for \\gset")
+                    ctx.allOk = false
+                } else {
+                    for ci in 0..len(rs.columns) {
+                        let vname = prefix.clone() + rs.columns[ci].label
+                        match &rs.rows[0][ci] {
+                            None { let _rm = ctx.meta.vars.remove(&vname) }
+                            Some(val) { ctx.meta.vars.put(vname, val.clone()) }
+                        }
+                    }
+                    pushInfo(mut &ctx.msgs, line, &("\\gset stored " + len(rs.columns).toStr() + " variable(s)."))
+                }
+            }
+            appendMessages(mut &ctx.msgs, mut &mres.messages)
+        }
+        ExecMode.Gexec {
+            appendMessages(mut &ctx.msgs, mut &mres.messages)
+            for si in 0..len(mres.resultSets) {
+                for ri in 0..len(mres.resultSets[si].rows) {
+                    for ci in 0..len(mres.resultSets[si].rows[ri]) {
+                        if ctx.stop { break }
+                        match &mres.resultSets[si].rows[ri][ci] {
+                            None {}
+                            Some(stmt) {
+                                if len(strings.trim(stmt)) > 0 {
+                                    processScriptInto(ctx, stmt, w)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ExecMode.Gbar(col, width) {
+            for si in 0..len(mres.resultSets) {
+                appendBarColumn(mut &mres.resultSets[si], &col, width)
+            }
+            appendBatchOutput(ctx, move(mres))
+        }
+        else {
+            appendBatchOutput(ctx, move(mres))
+        }
+    }
+    if ctx.meta.timing {
+        pushInfo(mut &ctx.msgs, line, &("Time: " + elapsed.toStr() + " ms"))
+    }
+}
+
+fn runBackslashCmd(ctx: mut &RunnerCtx, rawCmd: &str, sqlBuf: mut &str, lineNo: int, w: Where) {
+    let trimmed = strings.trim(rawCmd)
+    if len(trimmed) == 0 { return }
+
+    // Conditionals must run even inside inactive branches
+    if strings.startsWith(&trimmed, "if") || strings.startsWith(&trimmed, "elif") ||
+       strings.startsWith(&trimmed, "else") || strings.startsWith(&trimmed, "endif") {
+        var sp = 0
+        while sp < len(trimmed) && trimmed[sp] != ' ' && trimmed[sp] != '\t' { sp += 1 }
+        let kw = trimmed[0..sp]
+        let rest = if sp < len(trimmed) { strings.trim(&trimmed[sp..]) } else { "" }
+        if kw == "if" || kw == "elif" || kw == "else" || kw == "endif" {
+            let _h = handleConditionalCmd(ctx.meta, &ctx.conn.dialect, &kw, &rest, lineNo, mut &ctx.msgs)
+            return
+        }
+    }
+    if !isBranchActive(ctx.meta) { return }
+
+    // Block host-OS escapes in web server mode
+    if strings.startsWith(&trimmed, "!") {
+        pushErr(mut &ctx.msgs, lineNo, "\\!: shell commands are disabled in SQL Studio web mode")
+        ctx.allOk = false
+        return
+    }
+
+    var toks: []str = []
+    match parseMetaTokens(&trimmed) {
+        Ok(t) { toks = t }
+        Err(m) {
+            pushErr(mut &ctx.msgs, lineNo, &("psql meta syntax error: " + m))
+            ctx.allOk = false
+            return
+        }
+    }
+    if len(toks) == 0 { return }
+    let cmd = toks[0].clone()
+    let skipIdx1 = (cmd == "set" || cmd == "unset" || cmd == "gset" || cmd == "getenv")
+    for idx in 1..len(toks) {
+        if !(skipIdx1 && idx == 1) {
+            toks[idx] = expandVarsInToken(ctx.meta, &ctx.conn.dialect, &toks[idx])
+        }
+    }
+    let arg1 = if len(toks) >= 2 { toks[1].clone() } else { "" }
+
+    match cmd {
+        "i", "ir", "w", "o", "cd", "getenv", "q", "quit" {
+            pushErr(mut &ctx.msgs, lineNo, &("\\" + cmd + ": host OS/file/exit commands are disabled in SQL Studio web mode"))
+            ctx.allOk = false
+            return
+        }
+        "?" , "h", "help" {
+            pushInfo(mut &ctx.msgs, lineNo, "psql meta-commands: \\d[+] \\dt[+] \\dv[+] \\di[+] \\ds[+] \\df[+] \\dn[+] \\du[+] \\l[+] \\g \\gdesc \\gset \\gexec \\gbar \\watch \\set \\unset \\if/\\elif/\\else/\\endif \\echo \\timing \\conninfo \\c")
+            return
+        }
+        "copyright" {
+            pushInfo(mut &ctx.msgs, lineNo, "Lexell SQL Studio psql meta-language (PostgreSQL / SQL Server / Oracle)")
+            return
+        }
+        "encoding" {
+            pushInfo(mut &ctx.msgs, lineNo, "UTF8")
+            return
+        }
+        "conninfo" {
+            let info = eng.connInfo(ctx.conn)
+            let db = if len(info.database) > 0 { info.database.clone() } else { ctx.meta.vars.find("DBNAME").map(fn(s: &str): str { return s.clone() }).unwrapOr("") }
+            pushInfo(mut &ctx.msgs, lineNo, &("Connected (" + info.dialect + ", " + info.serverVersion + ", database \"" + db + "\", session \"" + info.spid + "\")."))
+            return
+        }
+        "c", "connect" {
+            if len(toks) <= 1 {
+                pushInfo(mut &ctx.msgs, lineNo, &("Current database: \"" + eng.connDatabase(ctx.conn) + "\"."))
+                return
+            }
+            match eng.switchDatabase(ctx.conn, ctx.req, &arg1, w) {
+                Ok(newDb) {
+                    ctx.meta.vars.put("DBNAME", newDb.clone())
+                    pushInfo(mut &ctx.msgs, lineNo, &("You are now connected to database \"" + newDb + "\"."))
+                }
+                Err(e) {
+                    pushErr(mut &ctx.msgs, lineNo, &(e.toStr()))
+                    ctx.allOk = false
+                }
+            }
+            return
+        }
+        "r" {
+            replace(sqlBuf, "")
+            pushInfo(mut &ctx.msgs, lineNo, "Query buffer reset.")
+            return
+        }
+        "echo", "qecho" {
+            pushInfo(mut &ctx.msgs, lineNo, &(joinTail(&toks)))
+            return
+        }
+        "warn" {
+            pushErr(mut &ctx.msgs, lineNo, &(joinTail(&toks)))
+            return
+        }
+        "timing" {
+            if len(toks) >= 2 {
+                let low = strings.toLowerAscii(&arg1)
+                ctx.meta.timing = (low == "on" || low == "true" || low == "1")
+            } else {
+                ctx.meta.timing = !ctx.meta.timing
+            }
+            pushInfo(mut &ctx.msgs, lineNo, if ctx.meta.timing { "Timing is on." } else { "Timing is off." })
+            return
+        }
+        "set" {
+            if len(toks) < 2 {
+                for i in 0..ctx.meta.vars.size() {
+                    pushInfo(mut &ctx.msgs, lineNo, &(ctx.meta.vars.keyAt(i).clone() + " = '" + ctx.meta.vars.valAt(i).clone() + "'"))
+                }
+                return
+            }
+            var v = ""
+            if len(toks) >= 3 {
+                var parts: []str = []
+                for idx in 2..len(toks) { append(mut &parts, toks[idx].clone()) }
+                v = strings.join(&parts, "")
+            }
+            ctx.meta.vars.put(arg1, v)
+            return
+        }
+        "unset" {
+            if len(toks) < 2 {
+                pushErr(mut &ctx.msgs, lineNo, "\\unset: missing variable name")
+                ctx.allOk = false
+                return
+            }
+            let _rm = ctx.meta.vars.remove(&arg1)
+            return
+        }
+        "g", "gx" {
+            let q = if len(strings.trim(sqlBuf)) > 0 { sqlBuf.clone() } else { ctx.meta.lastQuery.clone() }
+            replace(sqlBuf, "")
+            runSqlBuffer(ctx, &q, ExecMode.Normal, lineNo, w)
+            return
+        }
+        "gdesc" {
+            let q = if len(strings.trim(sqlBuf)) > 0 { sqlBuf.clone() } else { ctx.meta.lastQuery.clone() }
+            replace(sqlBuf, "")
+            runSqlBuffer(ctx, &q, ExecMode.Gdesc, lineNo, w)
+            return
+        }
+        "gset" {
+            let q = if len(strings.trim(sqlBuf)) > 0 { sqlBuf.clone() } else { ctx.meta.lastQuery.clone() }
+            replace(sqlBuf, "")
+            runSqlBuffer(ctx, &q, ExecMode.Gset(arg1), lineNo, w)
+            return
+        }
+        "gexec" {
+            let q = if len(strings.trim(sqlBuf)) > 0 { sqlBuf.clone() } else { ctx.meta.lastQuery.clone() }
+            replace(sqlBuf, "")
+            runSqlBuffer(ctx, &q, ExecMode.Gexec, lineNo, w)
+            return
+        }
+        "gbar" {
+            let q = if len(strings.trim(sqlBuf)) > 0 { sqlBuf.clone() } else { ctx.meta.lastQuery.clone() }
+            replace(sqlBuf, "")
+            var width = 40
+            var col = ""
+            if len(toks) >= 2 {
+                match strings.parseIntOpt(&arg1) {
+                    Some(n) { if n > 0 { width = n } else { col = arg1 } }
+                    None { col = arg1 }
+                }
+            }
+            if len(toks) >= 3 {
+                let n2 = strings.parseIntOpt(&toks[2]).unwrapOr(-1)
+                if n2 > 0 { width = n2 } else { pushErr(mut &ctx.msgs, lineNo, &("\\gbar: invalid width '" + toks[2] + "'")); ctx.allOk = false; return }
+            }
+            runSqlBuffer(ctx, &q, ExecMode.Gbar{col: col, width: width}, lineNo, w)
+            return
+        }
+        "watch" {
+            let q = if len(strings.trim(sqlBuf)) > 0 { sqlBuf.clone() } else { ctx.meta.lastQuery.clone() }
+            replace(sqlBuf, "")
+            if len(strings.trim(&q)) == 0 {
+                pushErr(mut &ctx.msgs, lineNo, "\\watch: no query to execute")
+                ctx.allOk = false
+                return
+            }
+            var intervalMs = 2000
+            if len(toks) >= 2 {
+                match Decimal.parse(&arg1) {
+                    Ok(d) {
+                        let ms = int((d.toFloat() * 1000.0f).round())
+                        intervalMs = max(ms, 50)
+                    }
+                    Err(_) {
+                        pushErr(mut &ctx.msgs, lineNo, &("\\watch: invalid interval '" + arg1 + "'"))
+                        ctx.allOk = false
+                        return
+                    }
+                }
+            }
+            let count = if len(toks) >= 3 { strings.parseIntOpt(&toks[2]).unwrapOr(0) } else { 0 }
+            ctx.meta.lastQuery = q.clone()
+            ctx.watch = WatchSpec{active: true, sql: q, intervalMs: intervalMs, count: count}
+            ctx.stop = true
+            return
+        }
+        else {}
+    }
+
+    var base = cmd.clone()
+    var plus = false
+    if len(base) > 1 && base[len(base) - 1] == '+' {
+        plus = true
+        base = base[0..len(base) - 1].clone()
+    }
+    match base {
+        "d", "dt", "dv", "di", "ds", "df", "dn", "du", "dg", "l" {
+            match introspectQueries(&ctx.conn.dialect, &base, &arg1, plus) {
+                Err(msg) {
+                    pushErr(mut &ctx.msgs, lineNo, &msg)
+                    ctx.allOk = false
+                }
+                Ok(qs) {
+                    for q in qs {
+                        pushInfo(mut &ctx.msgs, lineNo, &q.title)
+                        let r = eng.executeSql(ctx.conn, &q.sql, ctx.maxRows, w)
+                        appendBatchOutput(ctx, r)
+                    }
+                }
+            }
+            return
+        }
+        else {}
+    }
+    pushErr(mut &ctx.msgs, lineNo, &("Invalid command \\" + cmd + ". Try \\? for help."))
+    ctx.allOk = false
+}
+
+fn parseGoRepeat(line: &str): Option[int] {
+    let t = strings.trim(line)
+    if len(t) < 2 || !strings.equalFoldAscii(&t[0..2], "go") { return None }
+    if len(t) == 2 { return Some(1) }
+    if t[2] != ' ' && t[2] != '\t' { return None }
+    let rest = strings.trim(&t[2..])
+    if len(rest) == 0 { return Some(1) }
+    match strings.parseIntOpt(&rest) {
+        Some(n) { if n >= 1 && n <= 1000 { return Some(n) }; return None }
+        None { return None }
+    }
+}
+
+fn isOraclePlsqlStartLocal(sql: &str): bool {
+    var i = 0
+    while i < len(sql) {
+        let c = sql[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' { i += 1; continue }
+        if c == '-' && i + 1 < len(sql) && sql[i + 1] == '-' {
+            i += 2; while i < len(sql) && sql[i] != '\n' { i += 1 }; continue
+        }
+        if c == '/' && i + 1 < len(sql) && sql[i + 1] == '*' {
+            i += 2; while i + 1 < len(sql) && !(sql[i] == '*' && sql[i + 1] == '/') { i += 1 }
+            if i + 1 < len(sql) { i += 2 } else { i = len(sql) }; continue
+        }
+        break
+    }
+    let clean = sql[i..]
+    if len(clean) >= 5 && strings.equalFoldAscii(&clean[0..5], "begin") { return true }
+    if len(clean) >= 7 && strings.equalFoldAscii(&clean[0..7], "declare") { return true }
+    if len(clean) >= 6 && strings.equalFoldAscii(&clean[0..6], "create") {
+        let low = strings.toLowerAscii(clean)
+        return strings.contains(&low, "procedure") || strings.contains(&low, "function") ||
+               strings.contains(&low, "package") || strings.contains(&low, "trigger")
+    }
+    return false
+}
+
+fn processScriptInto(ctx: mut &RunnerCtx, script: &str, w: Where) {
+    var buf = ""
+    var inSingle = false
+    var inDouble = false
+    var inBracket = false
+    var commentDepth = 0
+    var dollarTag = ""
+    var oraclePlsql = false
+    var lineNo = 1
+
+    let lines = strings.split(script, "\n")
+    for li in 0..len(lines) {
+        if ctx.stop { break }
+        var line = lines[li]
+        if len(line) > 0 && line[len(line) - 1] == '\r' { line = line[0..len(line) - 1] }
+
+        if !isBranchActive(ctx.meta) {
+            let t = strings.trim(&line)
+            if len(t) > 0 && t[0] == '\\' {
+                let metaCmd = t[1..]
+                runBackslashCmd(ctx, &metaCmd, mut &buf, lineNo, w)
+            }
+            lineNo += 1
+            continue
+        }
+
+        if ctx.conn.dialect == "oracle" && !inSingle && !inDouble && len(dollarTag) == 0 && commentDepth == 0 {
+            if strings.trim(&line) == "/" && len(strings.trim(&buf)) > 0 {
+                let q = buf.clone()
+                buf = ""
+                oraclePlsql = false
+                runSqlBuffer(ctx, &q, ExecMode.Normal, lineNo, w)
+                lineNo += 1
+                continue
+            }
+        }
+
+        if ctx.conn.dialect == "sqlserver" && !inSingle && !inDouble && !inBracket && commentDepth == 0 {
+            match parseGoRepeat(&line) {
+                Some(rep) {
+                    if len(strings.trim(&buf)) > 0 {
+                        let q = buf.clone()
+                        buf = ""
+                        for _r in 0..rep {
+                            if ctx.stop { break }
+                            runSqlBuffer(ctx, &q, ExecMode.Normal, lineNo, w)
+                        }
+                    }
+                    lineNo += 1
+                    continue
+                }
+                None {}
+            }
+        }
+
+        var i = 0
+        let n = len(line)
+        var consumedLine = false
+        while i < n && !ctx.stop {
+            let c = line[i]
+            if commentDepth > 0 {
+                if c == '/' && i + 1 < n && line[i + 1] == '*' && ctx.conn.dialect == "postgres" {
+                    commentDepth += 1; buf += "/*"; i += 2
+                } else if c == '*' && i + 1 < n && line[i + 1] == '/' {
+                    commentDepth -= 1; buf += "*/"; i += 2
+                } else {
+                    buf.addByte(c); i += 1
+                }
+                continue
+            }
+            if inSingle {
+                buf.addByte(c)
+                if c == '\'' {
+                    if i + 1 < n && line[i + 1] == '\'' { buf.addByte('\''); i += 2; continue }
+                    inSingle = false
+                }
+                i += 1
+                continue
+            }
+            if inDouble {
+                buf.addByte(c)
+                if c == '"' {
+                    if i + 1 < n && line[i + 1] == '"' { buf.addByte('"'); i += 2; continue }
+                    inDouble = false
+                }
+                i += 1
+                continue
+            }
+            if inBracket {
+                buf.addByte(c)
+                if c == ']' {
+                    if i + 1 < n && line[i + 1] == ']' { buf.addByte(']'); i += 2; continue }
+                    inBracket = false
+                }
+                i += 1
+                continue
+            }
+            if len(dollarTag) > 0 {
+                if c == '$' && strings.startsWith(&line[i..], &dollarTag) {
+                    buf += &dollarTag; i += len(dollarTag); dollarTag = ""
+                } else {
+                    buf.addByte(c); i += 1
+                }
+                continue
+            }
+
+            if c == '-' && i + 1 < n && line[i + 1] == '-' {
+                buf += &line[i..]
+                break
+            }
+            if c == '/' && i + 1 < n && line[i + 1] == '*' {
+                commentDepth = 1; buf += "/*"; i += 2; continue
+            }
+            if c == '\'' { inSingle = true; buf.addByte(c); i += 1; continue }
+            if c == '"' { inDouble = true; buf.addByte(c); i += 1; continue }
+            if c == '[' && ctx.conn.dialect == "sqlserver" { inBracket = true; buf.addByte(c); i += 1; continue }
+            if c == '$' && ctx.conn.dialect == "postgres" {
+                match matchDollarTag(&line, i) {
+                    Some(tag) { dollarTag = tag.clone(); buf += &tag; i += len(tag); continue }
+                    None {}
+                }
+            }
+            if c == ':' {
+                match tryInterpolateVar(ctx.meta, &ctx.conn.dialect, &line, i) {
+                    Some(sub) { buf += &sub.text; i = sub.next; continue }
+                    None {}
+                }
+            }
+            if c == '\\' {
+                let start = i + 1
+                var end = n
+                var q = byte(0)
+                var k = start
+                while k < n {
+                    let ch = line[k]
+                    if q != 0 {
+                        if ch == q { q = 0 }
+                        else if ch == '\\' && q == '"' && k + 1 < n { k += 1 }
+                    } else if ch == '\'' || ch == '"' { q = ch }
+                    else if ch == '\\' && k + 1 < n && line[k + 1] == '\\' { end = k; break }
+                    k += 1
+                }
+                let metaCmd = line[start..end]
+                runBackslashCmd(ctx, &metaCmd, mut &buf, lineNo, w)
+                if end < n {
+                    i = end + 2
+                    continue
+                }
+                consumedLine = true
+                break
+            }
+            if c == ';' {
+                if ctx.conn.dialect == "oracle" && !oraclePlsql {
+                    if isOraclePlsqlStartLocal(&buf) { oraclePlsql = true }
+                }
+                if oraclePlsql {
+                    buf.addByte(';')
+                    i += 1
+                } else {
+                    // Preserve multi-statement SQL Server batch when no backslash command follows
+                    if ctx.conn.dialect == "sqlserver" {
+                        buf.addByte(';')
+                        i += 1
+                    } else {
+                        let q = buf.clone()
+                        buf = ""
+                        runSqlBuffer(ctx, &q, ExecMode.Normal, lineNo, w)
+                        i += 1
+                    }
+                }
+                continue
+            }
+            buf.addByte(c)
+            i += 1
+        }
+        if !consumedLine && len(buf) > 0 {
+            buf.addByte('\n')
+        }
+        lineNo += 1
+    }
+
+    if !ctx.stop && len(strings.trim(&buf)) > 0 {
+        runSqlBuffer(ctx, &buf, ExecMode.Normal, lineNo, w)
+    }
+}
+
+pub fn hasMetaSyntax(script: &str, m: &MetaState): bool {
+    if len(m.ifStack) > 0 { return true }
+    if strings.contains(script, "\\") { return true }
+    // Check if script contains :ident / :'ident' / :"ident" / :{?ident} that could interpolate a variable
+    if m.vars.size() > 0 && strings.contains(script, ":") { return true }
+    return false
+}
+
+pub fn executeMetaScript(conn: mut &eng.EngineConn, req: &st.ConnectReq, meta: mut &MetaState, script: &str, maxRows: int, w: Where): MetaExecOutcome {
+    let t0 = time.monotonicNs()
+    if !hasMetaSyntax(script, meta) {
+        let res = eng.executeSql(conn, script, maxRows, w)
+        if len(strings.trim(script)) > 0 { meta.lastQuery = strings.trim(script) }
+        meta.vars.put("ERROR", if res.ok { "false" } else { "true" })
+        if len(res.resultSets) > 0 {
+            meta.vars.put("ROW_COUNT", res.resultSets[len(res.resultSets) - 1].totalRows.toStr())
+        }
+        return MetaExecOutcome{
+            batch: res,
+            watch: WatchSpec{active: false, sql: "", intervalMs: 0, count: 0},
+        }
+    }
+
+    var ctx = RunnerCtx{
+        conn: conn,
+        req: req,
+        meta: meta,
+        maxRows: if maxRows <= 0 { 5000 } else { min(maxRows, 50000) },
+        sets: [],
+        msgs: [],
+        allOk: true,
+        watch: WatchSpec{active: false, sql: "", intervalMs: 0, count: 0},
+        stop: false,
+    }
+    processScriptInto(mut &ctx, script, w)
+    let elapsedMs = (time.monotonicNs() - t0) / 1000000
+    if len(ctx.msgs) == 0 && ctx.allOk && !ctx.watch.active {
+        pushInfo(mut &ctx.msgs, 1, "Commands completed successfully.")
+    }
+    let inTx = eng.connInTransaction(ctx.conn)
+    let dbName = eng.connDatabase(ctx.conn)
+    let sets = replace(mut &ctx.sets, [])
+    let msgs = replace(mut &ctx.msgs, [])
+    let batch = st.BatchResult{
+        ok: ctx.allOk,
+        elapsedMs: elapsedMs,
+        inTransaction: inTx,
+        database: dbName,
+        resultSets: sets,
+        messages: msgs,
+    }
+    let wspec = replace(mut &ctx.watch, WatchSpec{active: false, sql: "", intervalMs: 0, count: 0})
+    return MetaExecOutcome{batch: batch, watch: wspec}
+}
