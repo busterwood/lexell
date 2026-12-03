@@ -440,12 +440,30 @@ async function main() {
     assert.equal(resultEvents.length, 2, 'expected 2 SSE result events from \\watch 0.1 2, got: ' + sseText);
     assert.match(sseText, /event: done/);
 
-    // Verify Object Explorer tree expansion on PostgreSQL
+    // Verify Object Explorer tree expansion on PostgreSQL & SQL Server (Database -> Schema -> Object types -> Objects)
     const pgTreeDbs = await (await fetch(`${baseUrl}/api/servers/${boot.servers?.[0]?.id || 'srv_1'}/tree?node=dbs`, {
       headers: { 'X-Studio-Token': boot.token },
     })).json();
     assert.equal(pgTreeDbs.ok, true);
     assert.ok(pgTreeDbs.nodes.length >= 1);
+
+    const msSchemas = await (await fetch(`${baseUrl}/api/servers/${msSrv.server.id}/tree?node=${encodeURIComponent('db:master')}`, {
+      headers: { 'X-Studio-Token': boot.token },
+    })).json();
+    assert.equal(msSchemas.ok, true);
+    assert.ok(msSchemas.nodes.some((n) => n.kind === 'schema' && n.label === 'dbo'), 'MSSQL db expands to schemas (including dbo)');
+
+    const msCats = await (await fetch(`${baseUrl}/api/servers/${msSrv.server.id}/tree?node=${encodeURIComponent('sch:master:dbo')}`, {
+      headers: { 'X-Studio-Token': boot.token },
+    })).json();
+    assert.equal(msCats.ok, true);
+    assert.ok(msCats.nodes.some((n) => n.id === 'cat:master:dbo:tables' && n.label === 'Tables'));
+
+    const msTables = await (await fetch(`${baseUrl}/api/servers/${msSrv.server.id}/tree?node=${encodeURIComponent('cat:master:dbo:tables')}`, {
+      headers: { 'X-Studio-Token': boot.token },
+    })).json();
+    assert.equal(msTables.ok, true);
+    assert.ok(msTables.nodes.some((n) => n.kind === 'table' && n.label === 'orders' && n.schema === 'dbo'));
 
     const browserErrors = cdp.events.filter((e) => e.sessionId === sessionId && (
       e.method === 'Runtime.exceptionThrown' ||
