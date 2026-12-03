@@ -12,6 +12,22 @@ const DEFAULT_PORTS = {
   oracle: '1521',
 };
 
+const DEFAULT_ENV_COLORS = {
+  local: '#0f766e',
+  localhost: '#0f766e',
+  dev: '#15803d',
+  development: '#15803d',
+  qa: '#0284c7',
+  test: '#0284c7',
+  testing: '#0284c7',
+  staging: '#d97706',
+  stage: '#d97706',
+  uat: '#d97706',
+  prod: '#c62828',
+  production: '#c62828',
+  live: '#c62828',
+};
+
 const api = new StudioApi();
 
 const state = {
@@ -36,8 +52,14 @@ const el = {
   btnActPlan: document.getElementById('btn-act-plan'),
   selMaxRows: document.getElementById('sel-max-rows'),
   btnExportCsv: document.getElementById('btn-export-csv'),
+  envBadge: document.getElementById('env-badge'),
+  btnRoLock: document.getElementById('btn-ro-lock'),
   tranBadge: document.getElementById('tran-badge'),
   btnTheme: document.getElementById('btn-theme'),
+  editorResultsWrap: document.getElementById('editor-results-wrap'),
+  envBanner: document.getElementById('env-banner'),
+  envBannerLabel: document.getElementById('env-banner-label'),
+  envBannerLock: document.getElementById('env-banner-lock'),
   tabBar: document.getElementById('tab-bar'),
   editorContainer: document.getElementById('editor-container'),
   gridsStack: document.getElementById('grids-stack'),
@@ -63,6 +85,10 @@ const el = {
   connectForm: document.getElementById('connect-form'),
   cfDialect: document.getElementById('cf-dialect'),
   cfPort: document.getElementById('cf-port'),
+  cfEnv: document.getElementById('cf-env'),
+  cfEnvColor: document.getElementById('cf-env-color'),
+  cfEnvSwatch: document.getElementById('cf-env-swatch'),
+  btnClearEnvColor: document.getElementById('btn-clear-env-color'),
   selSavedProfile: document.getElementById('sel-saved-profile'),
   btnDeleteProfile: document.getElementById('btn-delete-profile'),
   chkSaveProfile: document.getElementById('chk-save-profile'),
@@ -125,7 +151,8 @@ function renderProfilesDropdown() {
   list.forEach((p, idx) => {
     const opt = document.createElement('option');
     opt.value = String(idx);
-    opt.textContent = `${p.label || p.host} [${p.dialect}]`;
+    const meta = [p.dialect, p.env || '', p.readOnly ? 'RO' : ''].filter(Boolean).join(' · ');
+    opt.textContent = `${p.label || p.host} [${meta}]`;
     el.selSavedProfile.appendChild(opt);
   });
   el.btnDeleteProfile.disabled = el.selSavedProfile.value === '';
@@ -274,9 +301,22 @@ async function refreshDatabaseOptions(serverId, selectedDb = '') {
 function renderTabs() {
   el.tabBar.innerHTML = '';
   for (const tab of state.tabs) {
+    const srv = state.servers.get(tab.serverId);
     const btn = document.createElement('div');
     btn.className = 'q-tab' + (tab.tabId === state.activeTabId ? ' active' : '');
     btn.setAttribute('role', 'tab');
+    if (srv?.envColor) {
+      btn.classList.add('has-env');
+      btn.style.setProperty('--tab-env-color', srv.envColor);
+    }
+
+    if (srv?.env) {
+      const envTag = document.createElement('span');
+      envTag.className = 'q-tab-env';
+      envTag.textContent = srv.env;
+      envTag.style.background = srv.envColor || '#475569';
+      btn.appendChild(envTag);
+    }
 
     const title = document.createElement('span');
     title.textContent = (tab.busy ? '⟳ ' : '') + tab.title;
@@ -600,8 +640,52 @@ function updateToolbarAndStatus() {
   el.btnExportCsv.disabled = !tab || tab.busy || !tab.lastResult || (tab.lastResult.resultSets || []).length === 0;
   el.tranBadge.classList.toggle('hidden', !(tab && tab.inTransaction));
 
+  const envName = srv?.env || '';
+  const envColor = srv?.envColor || '';
+  const hasReadOnly = Boolean(srv?.readOnly);
+  const unlocked = Boolean(srv?.unlocked);
+
+  if (envColor) {
+    el.editorResultsWrap.classList.add('has-env');
+    el.editorResultsWrap.style.setProperty('--studio-env-color', envColor);
+  } else {
+    el.editorResultsWrap.classList.remove('has-env');
+    el.editorResultsWrap.style.removeProperty('--studio-env-color');
+  }
+
+  if (srv && (envName || envColor || hasReadOnly)) {
+    el.envBanner.classList.remove('hidden');
+    el.envBanner.style.background = envColor || '#475569';
+    el.envBannerLabel.textContent = [envName ? envName.toUpperCase() : '', srv.label || ''].filter(Boolean).join(' · ');
+    el.envBannerLock.textContent = hasReadOnly
+      ? (unlocked ? '🔓 WRITES UNLOCKED' : '🔒 READ-ONLY LOCKED')
+      : '';
+  } else {
+    el.envBanner.classList.add('hidden');
+  }
+
+  if (envName) {
+    el.envBadge.classList.remove('hidden');
+    el.envBadge.textContent = envName;
+    el.envBadge.style.background = envColor || '';
+    el.envBadge.style.borderColor = envColor || '';
+    el.envBadge.style.color = envColor ? '#ffffff' : '';
+  } else {
+    el.envBadge.classList.add('hidden');
+  }
+
+  if (hasReadOnly) {
+    el.btnRoLock.classList.remove('hidden');
+    el.btnRoLock.classList.toggle('unlocked', unlocked);
+    el.btnRoLock.textContent = unlocked ? '🔓 Writes Unlocked (Lock)' : '🔒 Read-Only (Unlock Writes)';
+    el.btnRoLock.disabled = tab?.busy || false;
+  } else {
+    el.btnRoLock.classList.add('hidden');
+  }
+
   if (!tab) {
     el.statusbar.className = 'statusbar status-idle';
+    el.statusbar.style.background = '';
     el.sbStatus.textContent = hasServer ? 'Ready' : 'Disconnected';
     el.sbServer.textContent = '—';
     el.sbUser.textContent = '—';
@@ -612,10 +696,11 @@ function updateToolbarAndStatus() {
 
   el.sbServer.textContent = `${tab.dialect.toUpperCase()} · ${srv?.serverVersion || srv?.host || ''}`;
   el.sbUser.textContent = [srv?.user || 'user', tab.spid ? `(${tab.spid})` : ''].filter(Boolean).join(' ');
-  el.sbDb.textContent = tab.database || 'default';
+  el.sbDb.textContent = [envName ? `[${envName}]` : '', tab.database || 'default'].filter(Boolean).join(' ');
 
   if (tab.busy) {
     el.statusbar.className = 'statusbar status-running';
+    el.statusbar.style.background = '';
     el.sbStatus.textContent = 'Executing query...';
   } else if (tab.lastResult) {
     const res = tab.lastResult;
@@ -624,13 +709,16 @@ function updateToolbarAndStatus() {
     el.sbRows.textContent = `${totRows.toLocaleString()} row${totRows === 1 ? '' : 's'}`;
     if (res.ok) {
       el.statusbar.className = 'statusbar status-ok';
+      el.statusbar.style.background = envColor || '';
       el.sbStatus.textContent = 'Query executed successfully';
     } else {
       el.statusbar.className = 'statusbar status-error';
+      el.statusbar.style.background = '';
       el.sbStatus.textContent = 'Query completed with errors';
     }
   } else {
     el.statusbar.className = 'statusbar status-ok';
+    el.statusbar.style.background = envColor || '';
     el.sbStatus.textContent = 'Connected';
     el.sbRows.textContent = '0 rows';
   }
@@ -673,6 +761,23 @@ el.btnTheme.addEventListener('click', () => {
   applyTheme(dark ? 'light' : 'dark');
 });
 
+el.btnRoLock.addEventListener('click', async () => {
+  const tab = activeTab();
+  const srv = tab ? state.servers.get(tab.serverId) : null;
+  if (!srv || !srv.readOnly) return;
+  try {
+    const resp = await api.setServerReadOnly(srv.id, !srv.unlocked);
+    if (resp.server) {
+      state.servers.set(resp.server.id, resp.server);
+      explorer.updateServer(resp.server);
+      renderTabs();
+      updateToolbarAndStatus();
+    }
+  } catch (err) {
+    alert(`Failed to update read-only lock: ${err.message}`);
+  }
+});
+
 el.dbPicker.addEventListener('field-change', async (e) => {
   const tab = activeTab();
   const nextDb = e.detail?.value;
@@ -702,6 +807,32 @@ el.cfDialect.addEventListener('field-change', (e) => {
   }
 });
 
+let customEnvColorTouched = false;
+el.cfEnv.addEventListener('input', () => {
+  const preset = DEFAULT_ENV_COLORS[el.cfEnv.value.trim().toLowerCase()];
+  if (preset && (!customEnvColorTouched || !el.cfEnvColor.value.trim())) {
+    el.cfEnvColor.value = preset;
+    el.cfEnvSwatch.value = preset;
+    el.connectForm.rowElement.setField('envColor', preset);
+  }
+});
+el.cfEnvSwatch.addEventListener('input', () => {
+  customEnvColorTouched = true;
+  el.cfEnvColor.value = el.cfEnvSwatch.value;
+  el.connectForm.rowElement.setField('envColor', el.cfEnvSwatch.value);
+});
+el.cfEnvColor.addEventListener('input', () => {
+  customEnvColorTouched = Boolean(el.cfEnvColor.value.trim());
+  const val = el.cfEnvColor.value.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(val)) el.cfEnvSwatch.value = val;
+});
+el.btnClearEnvColor.addEventListener('click', () => {
+  customEnvColorTouched = false;
+  el.cfEnvColor.value = '';
+  el.cfEnvSwatch.value = '#64748b';
+  el.connectForm.rowElement.setField('envColor', '');
+});
+
 el.selSavedProfile.addEventListener('change', () => {
   const idx = el.selSavedProfile.value;
   el.btnDeleteProfile.disabled = idx === '';
@@ -709,7 +840,13 @@ el.selSavedProfile.addEventListener('change', () => {
   const list = loadProfiles();
   const p = list[Number(idx)];
   if (!p) return;
-  el.connectForm.rowElement.setData({ ...p, password: '' }, { markClean: false });
+  customEnvColorTouched = Boolean(p.envColor);
+  if (/^#[0-9a-fA-F]{6}$/.test(p.envColor || '')) {
+    el.cfEnvSwatch.value = p.envColor;
+  } else {
+    el.cfEnvSwatch.value = '#64748b';
+  }
+  el.connectForm.rowElement.setData({ env: '', envColor: '', readOnly: false, ...p, password: '' }, { markClean: false });
 });
 
 el.btnDeleteProfile.addEventListener('click', () => {
@@ -732,6 +869,9 @@ function buildConnectPayload() {
     password: v.password || '',
     database: v.database || '',
     encrypt: v.encrypt || 'optional',
+    env: (v.env || '').trim(),
+    envColor: (v.envColor || '').trim(),
+    readOnly: Boolean(v.readOnly),
   };
 }
 
@@ -760,7 +900,13 @@ el.connectForm.addEventListener('form-submit', async (e) => {
     if (el.chkSaveProfile.checked) {
       const list = loadProfiles();
       const withoutPwd = { ...payload, password: '' };
-      const dupIdx = list.findIndex((x) => x.dialect === withoutPwd.dialect && x.host === withoutPwd.host && x.port === withoutPwd.port && x.user === withoutPwd.user && x.database === withoutPwd.database);
+      const dupIdx = list.findIndex((x) =>
+        x.dialect === withoutPwd.dialect &&
+        x.host === withoutPwd.host &&
+        x.port === withoutPwd.port &&
+        x.user === withoutPwd.user &&
+        x.database === withoutPwd.database &&
+        (x.env || '') === (withoutPwd.env || ''));
       if (dupIdx >= 0) list[dupIdx] = withoutPwd;
       else list.push(withoutPwd);
       saveProfiles(list);

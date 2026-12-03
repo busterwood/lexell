@@ -183,6 +183,20 @@ async function main() {
       cfDialect.dispatchEvent(new CustomEvent('field-change', { bubbles: true, detail: { field: 'dialect', value: 'oracle', valid: true } }));
       const portOra = cfPort.value;
 
+      // Test environment preset color auto-fill & read-only checkbox
+      const cfEnv = document.getElementById('cf-env');
+      const cfEnvColor = document.getElementById('cf-env-color');
+      const cfRo = document.getElementById('cf-read-only');
+      cfEnv.value = 'production';
+      cfEnv.dispatchEvent(new Event('input', { bubbles: true }));
+      const prodColor = cfEnvColor.value;
+      cfRo.checked = true;
+      cfRo.dispatchEvent(new Event('change', { bubbles: true }));
+      const formRo = document.getElementById('connect-form').values().readOnly;
+      document.getElementById('btn-clear-env-color').click();
+      cfEnv.value = '';
+      cfRo.checked = false;
+
       // Toggle dark theme
       document.getElementById('btn-theme').click();
       const darkAttr = document.documentElement.getAttribute('data-theme');
@@ -190,7 +204,7 @@ async function main() {
       const lightAttr = document.documentElement.getAttribute('data-theme');
 
       document.getElementById('btn-close-connect').click();
-      return { status, splitDefined, gridDefined, formDefined, planDefined, planCards, dialogOpen, portMs, portPg, portOra, darkAttr, lightAttr };
+      return { status, splitDefined, gridDefined, formDefined, planDefined, planCards, dialogOpen, portMs, portPg, portOra, prodColor, formRo, darkAttr, lightAttr };
     })()`);
 
     assert.equal(uiCheck.status, 'Disconnected');
@@ -203,6 +217,8 @@ async function main() {
     assert.equal(uiCheck.portMs, '1433');
     assert.equal(uiCheck.portPg, '5432');
     assert.equal(uiCheck.portOra, '1521');
+    assert.equal(uiCheck.prodColor, '#c62828');
+    assert.equal(uiCheck.formRo, true);
     assert.equal(uiCheck.darkAttr, 'dark');
     assert.equal(uiCheck.lightAttr, null);
 

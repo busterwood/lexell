@@ -76,6 +76,14 @@ export class ObjectExplorer {
     this.render();
   }
 
+  updateServer(summary) {
+    const entry = this.servers.find((s) => s.summary.id === summary.id);
+    if (entry) {
+      entry.summary = summary;
+      this.render();
+    }
+  }
+
   removeServer(serverId) {
     this.servers = this.servers.filter((s) => s.summary.id !== serverId);
     if (this.selectedKey.startsWith(`${serverId}::`)) {
@@ -165,6 +173,10 @@ export class ObjectExplorer {
         key: `${sum.id}::`,
         label: `${sum.label} (${sum.serverVersion || sum.dialect})`,
         dialect: sum.dialect,
+        env: sum.env || '',
+        envColor: sum.envColor || '',
+        readOnly: Boolean(sum.readOnly),
+        unlocked: Boolean(sum.unlocked),
         kind: 'server',
         hasChildren: true,
         expanded: entry.expanded,
@@ -239,7 +251,7 @@ export class ObjectExplorer {
     }
   }
 
-  _buildRow({ depth, key, label, dialect, kind, hasChildren, expanded, onToggle, onSelect, onDblClick, onContextMenu }) {
+  _buildRow({ depth, key, label, dialect, env = '', envColor = '', readOnly = false, unlocked = false, kind, hasChildren, expanded, onToggle, onSelect, onDblClick, onContextMenu }) {
     const row = document.createElement('div');
     row.className = 'oe-row' + (this.selectedKey === key ? ' selected' : '');
     row.style.paddingLeft = `${depth * 14 + 6}px`;
@@ -264,6 +276,24 @@ export class ObjectExplorer {
       icon.className = 'oe-icon';
       icon.textContent = KIND_ICON[kind] || '•';
       row.appendChild(icon);
+    }
+
+    if (env) {
+      const eb = document.createElement('span');
+      eb.className = 'oe-env-pill';
+      eb.textContent = env;
+      if (envColor) {
+        eb.style.background = envColor;
+        eb.style.color = '#ffffff';
+      }
+      row.appendChild(eb);
+    }
+    if (readOnly) {
+      const ro = document.createElement('span');
+      ro.className = 'oe-ro-icon';
+      ro.textContent = unlocked ? '🔓' : '🔒';
+      ro.title = unlocked ? 'Read-Only (writes unlocked)' : 'Read-Only locked';
+      row.appendChild(ro);
     }
 
     const lbl = document.createElement('span');

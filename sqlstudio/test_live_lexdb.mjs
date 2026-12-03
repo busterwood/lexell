@@ -467,6 +467,83 @@ async function main() {
     assert.ok(livePlanCheck.badge === 'POSTGRESQL JSON' || livePlanCheck.badge === 'POSTGRESQL TEXT', `unexpected plan badge: ${livePlanCheck.badge}`);
     assert.ok(livePlanCheck.cards >= 1, 'expected graphical plan cards from live PG EXPLAIN');
 
+    console.log('5. Testing environment assignment/color (production red) & read-only lock/unlock enforcement...');
+    const prodRoCheck = await evalJs(cdp, sessionId, `(async () => {
+      document.getElementById('btn-connect').click();
+      const form = document.getElementById('connect-form');
+      form.rowElement.setData({
+        dialect: 'postgres',
+        label: 'Prod PG',
+        host: '127.0.0.1',
+        port: '${pgPort}',
+        user: 'postgres',
+        password: '',
+        database: 'postgres',
+        encrypt: 'disable',
+        dsn: '',
+        env: 'production',
+        envColor: '',
+        readOnly: true,
+      });
+      await form.submit();
+      await new Promise((r) => setTimeout(r, 300));
+
+      const bannerBg = getComputedStyle(document.getElementById('env-banner')).backgroundColor;
+      const bannerTxt = document.getElementById('env-banner-label').textContent;
+      const lockBtnTxt = document.getElementById('btn-ro-lock').textContent;
+      const sbBg = getComputedStyle(document.getElementById('statusbar')).backgroundColor;
+      const hasEnvClass = document.getElementById('editor-results-wrap').classList.contains('has-env');
+
+      // SELECT works while Read-Only is locked
+      const ta = document.querySelector('.sql-textarea');
+      ta.value = "SELECT COUNT(*) AS c FROM orders;";
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('btn-execute').click();
+      await new Promise((r) => setTimeout(r, 300));
+      const selectOk = document.getElementById('sb-status').textContent;
+
+      // INSERT / DELETE must be blocked while Read-Only is locked
+      ta.value = "DELETE FROM orders WHERE id = 1;";
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('btn-execute').click();
+      await new Promise((r) => setTimeout(r, 300));
+      const blockedMsg = document.getElementById('messages-log').textContent;
+
+      // Unlock writes via button, run INSERT, then lock again and verify DELETE blocked again
+      document.getElementById('btn-ro-lock').click();
+      await new Promise((r) => setTimeout(r, 200));
+      const unlockedBtnTxt = document.getElementById('btn-ro-lock').textContent;
+
+      ta.value = "INSERT INTO orders VALUES (99, 'ProdTest', 5.00, NULL); SELECT COUNT(*) AS c FROM orders;";
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('btn-execute').click();
+      await new Promise((r) => setTimeout(r, 300));
+      const insertCsv = document.querySelector('data-grid')?.toCSV() || '';
+
+      // Re-lock writes and verify DELETE is blocked again
+      document.getElementById('btn-ro-lock').click();
+      await new Promise((r) => setTimeout(r, 200));
+      const relockedBtnTxt = document.getElementById('btn-ro-lock').textContent;
+      ta.value = "DELETE FROM orders WHERE id = 99;";
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('btn-execute').click();
+      await new Promise((r) => setTimeout(r, 300));
+      const reblockedMsg = document.getElementById('messages-log').textContent;
+
+      return { bannerBg, bannerTxt, lockBtnTxt, sbBg, hasEnvClass, selectOk, blockedMsg, unlockedBtnTxt, insertCsv, relockedBtnTxt, reblockedMsg };
+    })()`);
+    assert.equal(prodRoCheck.hasEnvClass, true);
+    assert.equal(prodRoCheck.bannerBg, 'rgb(198, 40, 40)');
+    assert.equal(prodRoCheck.sbBg, 'rgb(198, 40, 40)');
+    assert.match(prodRoCheck.bannerTxt, /PRODUCTION/);
+    assert.match(prodRoCheck.lockBtnTxt, /Read-Only/);
+    assert.equal(prodRoCheck.selectOk, 'Query executed successfully');
+    assert.match(prodRoCheck.blockedMsg, /Connection is Read-Only.*blocked DELETE/);
+    assert.match(prodRoCheck.unlockedBtnTxt, /Writes Unlocked/);
+    assert.match(prodRoCheck.insertCsv, /c\n3/);
+    assert.match(prodRoCheck.relockedBtnTxt, /Read-Only/);
+    assert.match(prodRoCheck.reblockedMsg, /Connection is Read-Only.*blocked DELETE/);
+
     const msSchemas = await (await fetch(`${baseUrl}/api/servers/${msSrv.server.id}/tree?node=${encodeURIComponent('db:master')}`, {
       headers: { 'X-Studio-Token': boot.token },
     })).json();

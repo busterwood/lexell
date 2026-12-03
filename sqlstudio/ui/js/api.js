@@ -54,6 +54,13 @@ export class StudioApi {
     return this._json(`/api/servers/${encodeURIComponent(serverId)}`, { method: 'DELETE' });
   }
 
+  setServerReadOnly(serverId, unlocked) {
+    return this._json(`/api/servers/${encodeURIComponent(serverId)}/readonly`, {
+      method: 'POST',
+      body: { unlocked: Boolean(unlocked) },
+    });
+  }
+
   listTree(serverId, node = '') {
     const q = node ? `?node=${encodeURIComponent(node)}` : '';
     return this._json(`/api/servers/${encodeURIComponent(serverId)}/tree${q}`);
