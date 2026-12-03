@@ -614,6 +614,9 @@ fn keepCommon(keys: mut &[]str, cnts: mut &[]int, key: &str, c: int) {
 // 300 * default_statistics_target = 30,000 rows). Tables at or below this
 // size are scanned exactly.
 const SAMPLE_TARGET: int = 30000
+// Maximum leaves read/decompressed by leaf-level B+tree sampling on large
+// tables (at most 12 MiB of 4 KiB pages on disk regardless of table size).
+const SAMPLE_LEAVES: int = 3000
 
 fn scaleDist(d: int, s: int, n: int, f1: int): int {
     if s <= 0 || n <= s || d <= 0 { return d }
@@ -644,31 +647,41 @@ fn scaleSamp(sp: mut &Samp, scale: float, tot: int) {
     }
 }
 
-// Table t's statistics counted from its rows on snap, written in txn; its
-// rows. deadline: the statement's timeout (0 none). It takes turns (9.15)
-// as a statement does: after lexdb_base.TURN_NS of reading, the other
-// sessions run (an ANALYZE of a million rows held every session for over a
-// second; the automatic one runs beside them: optimizer 44).
-fn analyzeTable(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, snap: mut &lexdb_store.Txn, t: &Table,
-                deadline: int, up: &Up): Result[int, DbErr] {
-    let rel = lexdb_catalog.relOf(t)
-    let exactRows = try lexdb_access.rowCount(st, snap, &rel)
-    let sampling = exactRows > SAMPLE_TARGET
-    let stride = if sampling { max(2, exactRows / SAMPLE_TARGET) } else { 1 }
-    var skip = 0
-    var rows = 0
-    var turnEnd = time.monotonicNs() + lexdb_base.TURN_NS
+type AnalyzeAcc = record {
+    rows: int
+    entries: []int
+    seen: [][]SecureMap[str, int]
+    mins: []float
+    maxs: []float
+    nums: []int
+    keyNums: []SecureMap[str, float]
+    others: []int
+    sketches: []Kmv
+    pkn: int
+    pkMin: float
+    pkMax: float
+    pkNums: int
+    pkPrev: []str
+    pkDist: []int
+    run: int
+    runKey: str
+    runLt: int
+    runNum: float
+    pkSamp: Sampler
+    pkKeys: []str
+    pkCnts: []int
+}
+
+fn newAnalyzeAcc(t: &Table): AnalyzeAcc {
     var entries: []int = []
     var seen: [][]SecureMap[str, int] = []
-    // the leading column's least and greatest values as numbers, when they
-    // are numbers (dates and times too), for range estimates (optimizer 29)
     var mins: []float = []
     var maxs: []float = []
-    var nums: []int = []                // per index: values counted as numbers; -1 one was not a number
-    var keyNums: []SecureMap[str, float] = [] // per index: its leading keys' numbers, for the samples (optimizer 37)
+    var nums: []int = []
+    var keyNums: []SecureMap[str, float] = []
     for ix in t.indexes {
         var ms: []SecureMap[str, int] = []
-        for j in 0..len(ix.cols) { append(mut &ms, newSecureMap()) }
+        for _ in 0..len(ix.cols) { append(mut &ms, newSecureMap()) }
         append(mut &seen, ms)
         append(mut &entries, 0)
         append(mut &mins, 0.0f)
@@ -676,8 +689,6 @@ fn analyzeTable(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, snap: mut &le
         append(mut &nums, 0)
         append(mut &keyNums, newSecureMap())
     }
-    // the columns no key or index leads with: their distinct values
-    // (optimizer 39)
     var others: []int = []
     var sketches: []Kmv = []
     for ci in 0..len(t.cols) {
@@ -687,165 +698,196 @@ fn analyzeTable(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, snap: mut &le
         append(mut &others, ci)
         append(mut &sketches, Kmv{hs: []})
     }
-    var pkMin = 0.0f
-    var pkMax = 0.0f
-    var pkNums = 0
-    let all: []bool = []
-    let sc = lexdb_access.wholeScan()
-    // the primary key (optimizer 24; of one column too, optimizer 29): rows
-    // come in its order, so each prefix's distinct values are counted where
-    // it changes, its leading column's values by their runs (of several
-    // columns), and its least and greatest are the first row's and the last's
     let pkn = len(t.pk)
-    var pkPrev: []str = array(pkn, "")
-    var pkDist: []int = array(pkn, 0)
-    var run = 0
-    var runKey = ""
-    var runLt = 0                       // the rows before the run (optimizer 37)
-    var runNum = 0.0f                   // its leading value as a number
-    var pkSamp = newSampler()
-    var pkKeys: []str = []
-    var pkCnts: []int = []
-    var cur = lexdb_access.newCursor()
-    while !cur.done {
-        let now = time.monotonicNs()
-        if deadline != 0 && now > deadline { return Err(e("57014", "canceling statement due to statement timeout")) }
-        if now > turnEnd {
+    return AnalyzeAcc{
+        rows: 0, entries: entries, seen: seen, mins: mins, maxs: maxs, nums: nums, keyNums: keyNums,
+        others: others, sketches: sketches, pkn: pkn, pkMin: 0.0f, pkMax: 0.0f, pkNums: 0,
+        pkPrev: array(pkn, ""), pkDist: array(pkn, 0), run: 0, runKey: "", runLt: 0, runNum: 0.0f,
+        pkSamp: newSampler(), pkKeys: [], pkCnts: []
+    }
+}
+
+fn (acc: mut &AnalyzeAcc) addBatch(batch: &[][]Val, t: &Table, up: &Up, turnEnd: mut &int): Result[Unit, DbErr] {
+    for r in batch {
+        acc.rows += 1
+        // (a batch's rows counted take milliseconds with several indexes)
+        if acc.rows % 128 == 0 && time.monotonicNs() > turnEnd {
             match task.yield() {
                 Ok(_) {}
                 Err(_) { return Err(e("57014", "canceling statement: its session has ended")) }
             }
             turnEnd = time.monotonicNs() + lexdb_base.TURN_NS
         }
-        var batch: [][]Val = []
-        if sampling {
-            try lexdb_access.sampleFetch(st, snap, &rel, stride, mut &cur, mut &skip, mut &batch)
-        } else {
-            try lexdb_access.fetch(st, snap, &rel, -1, false, &sc, &all, mut &cur, mut &batch)
+        for x in 0..len(acc.others) {
+            if lexdb_ops.isNull(&r[acc.others[x]]) { continue }
+            var ob = ""
+            lexdb_access.encIdxPart(mut &ob, &r[acc.others[x]])
+            acc.sketches[x].add(&ob)
         }
-        for r in batch {
-            rows += 1
-            // (a batch's rows counted take milliseconds with several indexes)
-            if rows % 128 == 0 && time.monotonicNs() > turnEnd {
+        if acc.pkn > 0 {
+            var b = ""
+            var changed = acc.rows == 1
+            for j in 0..acc.pkn {
+                lexdb_access.encIdxPart(mut &b, &r[t.pk[j]])
+                let k = b.clone()
+                if changed || k != acc.pkPrev[j] {
+                    if j == 0 && acc.rows > 1 {
+                        if acc.pkn >= 2 { keepCommon(mut &acc.pkKeys, mut &acc.pkCnts, &acc.runKey, acc.run) }
+                        acc.pkSamp.add(&acc.runKey, acc.runLt, acc.run, acc.runNum)
+                        acc.runLt = acc.rows - 1
+                        acc.run = 0
+                    }
+                    if j == 0 { acc.runNum = spanNum(&r[t.pk[0]]).unwrapOr(0.0f) }
+                    if j == 0 { acc.runKey = k.toStr() }
+                    changed = true
+                    acc.pkDist[j] += 1
+                    acc.pkPrev[j] = k
+                }
+            }
+            acc.run += 1
+            if acc.pkNums >= 0 {
+                match spanNum(&r[t.pk[0]]) {
+                    Some(x) {
+                        if acc.pkNums == 0 { acc.pkMin = x }
+                        acc.pkMax = x
+                        acc.pkNums += 1
+                    }
+                    None { if !lexdb_ops.isNull(&r[t.pk[0]]) { acc.pkNums = -1 } }
+                }
+            }
+        }
+        for i in 0..len(t.indexes) {
+            if !(try up.inIndex(t, &t.indexes[i], &r)) { continue }
+            acc.entries[i] += 1
+            var lnum = 0.0f
+            var lhas = false
+            if acc.nums[i] >= 0 && len(t.indexes[i].cols) > 0 {
+                let lv0 = try up.idxVal(t, &t.indexes[i], 0, &r)
+                match spanNum(&lv0) {
+                    Some(x) {
+                        if acc.nums[i] == 0 || x < acc.mins[i] { acc.mins[i] = x }
+                        if acc.nums[i] == 0 || x > acc.maxs[i] { acc.maxs[i] = x }
+                        acc.nums[i] += 1
+                        lnum = x
+                        lhas = true
+                    }
+                    None { if !lexdb_ops.isNull(&lv0) { acc.nums[i] = -1 } }
+                }
+            }
+            var b = ""
+            for j in 0..len(t.indexes[i].cols) {
+                lexdb_access.encIdxPart(mut &b, &(try up.idxVal(t, &t.indexes[i], j, &r)))
+                let k = b.toStr()
+                // the leading column's values are counted (its common values, optimizer 23)
+                let n = if j == 0 { acc.seen[i][j].getOr(&k, 0) } else { 0 }
+                if n > 0 || acc.seen[i][j].size() < ANALYZE_DISTINCT_MAX {
+                    if j == 0 && n == 0 && lhas { acc.keyNums[i].put(k.toStr(), lnum) }
+                    acc.seen[i][j].put(k, n + 1)
+                }
+            }
+        }
+    }
+    return Ok(Unit{})
+}
+
+// Table t's statistics counted from its rows on snap, written in txn; its
+// rows. deadline: the statement's timeout (0 none). It takes turns (9.15)
+// as a statement does: after lexdb_base.TURN_NS of reading, the other
+// sessions run (an ANALYZE of a million rows held every session for over a
+// second; the automatic one runs beside them: optimizer 44).
+fn analyzeTable(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, snap: mut &lexdb_store.Txn, t: &Table,
+                deadline: int, up: &Up): Result[int, DbErr] {
+    let rel = lexdb_catalog.relOf(t)
+    var acc = newAnalyzeAcc(t)
+    var turnEnd = time.monotonicNs() + lexdb_base.TURN_NS
+    var exactRows = 0
+    var sampling = false
+    var cbErr: []DbErr = []
+    let fastOk = try lexdb_access.sampleTable(st, snap, &rel, SAMPLE_LEAVES, SAMPLE_TARGET, deadline,
+        fn(batch: &[][]Val, estRows: int, isSampling: bool): bool {
+            exactRows = estRows
+            sampling = isSampling
+            match acc.addBatch(batch, t, up, mut &turnEnd) {
+                Ok(_) { return true }
+                Err(x) {
+                    append(mut &cbErr, x)
+                    return false
+                }
+            }
+        })
+    if len(cbErr) > 0 { return Err(cbErr[0].clone()) }
+    if !fastOk {
+        exactRows = try lexdb_access.rowCount(st, snap, &rel)
+        sampling = exactRows > SAMPLE_TARGET
+        let stride = if sampling { max(2, exactRows / SAMPLE_TARGET) } else { 1 }
+        var skip = 0
+        let all: []bool = []
+        let sc = lexdb_access.wholeScan()
+        var cur = lexdb_access.newCursor()
+        while !cur.done {
+            let now = time.monotonicNs()
+            if deadline != 0 && now > deadline { return Err(e("57014", "canceling statement due to statement timeout")) }
+            if now > turnEnd {
                 match task.yield() {
                     Ok(_) {}
                     Err(_) { return Err(e("57014", "canceling statement: its session has ended")) }
                 }
                 turnEnd = time.monotonicNs() + lexdb_base.TURN_NS
             }
-            for x in 0..len(others) {
-                if lexdb_ops.isNull(&r[others[x]]) { continue }
-                var ob = ""
-                lexdb_access.encIdxPart(mut &ob, &r[others[x]])
-                sketches[x].add(&ob)
+            var batch: [][]Val = []
+            if sampling {
+                try lexdb_access.sampleFetch(st, snap, &rel, stride, mut &cur, mut &skip, mut &batch)
+            } else {
+                try lexdb_access.fetch(st, snap, &rel, -1, false, &sc, &all, mut &cur, mut &batch)
             }
-            if pkn > 0 {
-                var b = ""
-                var changed = rows == 1
-                for j in 0..pkn {
-                    lexdb_access.encIdxPart(mut &b, &r[t.pk[j]])
-                    let k = b.clone()
-                    if changed || k != pkPrev[j] {
-                        if j == 0 && rows > 1 {
-                            if pkn >= 2 { keepCommon(mut &pkKeys, mut &pkCnts, &runKey, run) }
-                            pkSamp.add(&runKey, runLt, run, runNum)
-                            runLt = rows - 1
-                            run = 0
-                        }
-                        if j == 0 { runNum = spanNum(&r[t.pk[0]]).unwrapOr(0.0f) }
-                        if j == 0 { runKey = k.toStr() }
-                        changed = true
-                        pkDist[j] += 1
-                        pkPrev[j] = k
-                    }
-                }
-                run += 1
-                if pkNums >= 0 {
-                    match spanNum(&r[t.pk[0]]) {
-                        Some(x) {
-                            if pkNums == 0 { pkMin = x }
-                            pkMax = x
-                            pkNums += 1
-                        }
-                        None { if !lexdb_ops.isNull(&r[t.pk[0]]) { pkNums = -1 } }
-                    }
-                }
-            }
-            for i in 0..len(t.indexes) {
-                if !(try up.inIndex(t, &t.indexes[i], &r)) { continue }
-                entries[i] += 1
-                var lnum = 0.0f
-                var lhas = false
-                if nums[i] >= 0 && len(t.indexes[i].cols) > 0 {
-                    let lv0 = try up.idxVal(t, &t.indexes[i], 0, &r)
-                    match spanNum(&lv0) {
-                        Some(x) {
-                            if nums[i] == 0 || x < mins[i] { mins[i] = x }
-                            if nums[i] == 0 || x > maxs[i] { maxs[i] = x }
-                            nums[i] += 1
-                            lnum = x
-                            lhas = true
-                        }
-                        None { if !lexdb_ops.isNull(&lv0) { nums[i] = -1 } }
-                    }
-                }
-                var b = ""
-                for j in 0..len(t.indexes[i].cols) {
-                    lexdb_access.encIdxPart(mut &b, &(try up.idxVal(t, &t.indexes[i], j, &r)))
-                    let k = b.toStr()
-                    // the leading column's values are counted (its common values, optimizer 23)
-                    let n = if j == 0 { seen[i][j].getOr(&k, 0) } else { 0 }
-                    if n > 0 || seen[i][j].size() < ANALYZE_DISTINCT_MAX {
-                        if j == 0 && n == 0 && lhas { keyNums[i].put(k.toStr(), lnum) }
-                        seen[i][j].put(k, n + 1)
-                    }
-                }
-            }
+            try acc.addBatch(&batch, t, up, mut &turnEnd)
         }
     }
+    let rows = acc.rows
+    let pkn = acc.pkn
     let finalRows = if sampling { exactRows } else { rows }
     let scale = if sampling && rows > 0 { float(exactRows) / float(rows) } else { 1.0f }
     var out = ""
     out += &(t.tree.toStr() + ";" + finalRows.toStr())
     if pkn > 0 {
         // the primary key's, under the table's tree
-        if rows > 0 && pkn >= 2 { keepCommon(mut &pkKeys, mut &pkCnts, &runKey, run) }
-        if rows > 0 { pkSamp.add(&runKey, runLt, run, runNum) }
+        if rows > 0 && pkn >= 2 { keepCommon(mut &acc.pkKeys, mut &acc.pkCnts, &acc.runKey, acc.run) }
+        if rows > 0 { acc.pkSamp.add(&acc.runKey, acc.runLt, acc.run, acc.runNum) }
         if sampling {
-            for j in 0..pkn - 1 { pkDist[j] = scaleDist(pkDist[j], rows, finalRows, -1) }
-            pkDist[pkn - 1] = finalRows
-            for x in 0..len(pkCnts) { pkCnts[x] = int(float(pkCnts[x]) * scale + 0.5f) }
+            for j in 0..pkn - 1 { acc.pkDist[j] = scaleDist(acc.pkDist[j], rows, finalRows, -1) }
+            acc.pkDist[pkn - 1] = finalRows
+            for x in 0..len(acc.pkCnts) { acc.pkCnts[x] = int(float(acc.pkCnts[x]) * scale + 0.5f) }
         }
         var ds: []str = []
-        for d in pkDist { append(mut &ds, d.toStr()) }
+        for d in acc.pkDist { append(mut &ds, d.toStr()) }
         out += &(";" + t.tree.toStr() + ":" + finalRows.toStr() + ":" + strings.join(&ds, ","))
-        let avg = if pkDist[0] > 0 { finalRows / pkDist[0] } else { 0 }
+        let avg = if acc.pkDist[0] > 0 { finalRows / acc.pkDist[0] } else { 0 }
         var parts: []str = []
-        for x in 0..len(pkKeys) { if pkCnts[x] > avg { append(mut &parts, toHex(&pkKeys[x]) + "=" + pkCnts[x].toStr()) } }
-        var sp = pkSamp.done(rows, pkNums > 0)
+        for x in 0..len(acc.pkKeys) { if acc.pkCnts[x] > avg { append(mut &parts, toHex(&acc.pkKeys[x]) + "=" + acc.pkCnts[x].toStr()) } }
+        var sp = acc.pkSamp.done(rows, acc.pkNums > 0)
         if sampling { scaleSamp(mut &sp, scale, finalRows) }
-        out += &(":" + strings.join(&parts, ",") + spanText(pkNums, pkMin, pkMax) + ":" + sampText(&sp))
+        out += &(":" + strings.join(&parts, ",") + spanText(acc.pkNums, acc.pkMin, acc.pkMax) + ":" + sampText(&sp))
     }
     for i in 0..len(t.indexes) {
-        let finalEnt = if !sampling { entries[i] } else if t.indexes[i].pred.isNone() { exactRows } else { min(exactRows, int(float(entries[i]) * scale + 0.5f)) }
-        let iScale = if sampling && entries[i] > 0 { float(finalEnt) / float(entries[i]) } else { 1.0f }
+        let finalEnt = if !sampling { acc.entries[i] } else if t.indexes[i].pred.isNone() { exactRows } else { min(exactRows, int(float(acc.entries[i]) * scale + 0.5f)) }
+        let iScale = if sampling && acc.entries[i] > 0 { float(finalEnt) / float(acc.entries[i]) } else { 1.0f }
         var f1 = -1
-        if sampling && len(seen[i]) > 0 {
+        if sampling && len(acc.seen[i]) > 0 {
             f1 = 0
-            let m0 = &seen[i][0]
+            let m0 = &acc.seen[i][0]
             for x in 0..m0.size() { if m0.getOr(m0.keyAt(x), 0) == 1 { f1 += 1 } }
         }
         var ds: []str = []
-        for j in 0..len(seen[i]) {
-            let d = if sampling { scaleDist(seen[i][j].size(), entries[i], finalEnt, if j == 0 { f1 } else { -1 }) } else { seen[i][j].size() }
+        for j in 0..len(acc.seen[i]) {
+            let d = if sampling { scaleDist(acc.seen[i][j].size(), acc.entries[i], finalEnt, if j == 0 { f1 } else { -1 }) } else { acc.seen[i][j].size() }
             append(mut &ds, d.toStr())
         }
         out += &(";" + t.indexes[i].tree.toStr() + ":" + finalEnt.toStr() + ":" + strings.join(&ds, ","))
         // the most common values of its leading column: above the average,
         // at most COMMON_MAX, as hex=count (optimizer 23)
-        if len(seen[i]) > 0 && seen[i][0].size() > 0 {
-            let m = &seen[i][0]
-            let avg = entries[i] / m.size()
+        if len(acc.seen[i]) > 0 && acc.seen[i][0].size() > 0 {
+            let m = &acc.seen[i][0]
+            let avg = acc.entries[i] / m.size()
             var keys: []str = []
             var cnts: []int = []
             for x in 0..m.size() {
@@ -858,19 +900,19 @@ fn analyzeTable(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, snap: mut &le
                 let scCnt = if sampling { int(float(cnts[x]) * iScale + 0.5f) } else { cnts[x] }
                 append(mut &parts, toHex(&keys[x]) + "=" + scCnt.toStr())
             }
-            var sp = try mapSamples(m, &keyNums[i], nums[i] > 0)
+            var sp = try mapSamples(m, &acc.keyNums[i], acc.nums[i] > 0)
             if sampling { scaleSamp(mut &sp, iScale, finalEnt) }
-            out += &(":" + strings.join(&parts, ",") + spanText(nums[i], mins[i], maxs[i]) + ":" + sampText(&sp))
+            out += &(":" + strings.join(&parts, ",") + spanText(acc.nums[i], acc.mins[i], acc.maxs[i]) + ":" + sampText(&sp))
         } else {
             out += &(":" + spanText(0, 0.0f, 0.0f) + ":")
         }
     }
-    if len(others) > 0 {
+    if len(acc.others) > 0 {
         // the other columns' distinct values, hexname=count
         var parts: []str = []
-        for x in 0..len(others) {
-            let d = if sampling { scaleDist(sketches[x].count(), rows, finalRows, -1) } else { sketches[x].count() }
-            append(mut &parts, toHex(&t.cols[others[x]].name) + "=" + d.toStr())
+        for x in 0..len(acc.others) {
+            let d = if sampling { scaleDist(acc.sketches[x].count(), rows, finalRows, -1) } else { acc.sketches[x].count() }
+            append(mut &parts, toHex(&t.cols[acc.others[x]].name) + "=" + d.toStr())
         }
         out += &(";d:" + strings.join(&parts, ","))
     }

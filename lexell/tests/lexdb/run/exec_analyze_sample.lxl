@@ -1,0 +1,155 @@
+// lexdb: leaf-level B+tree sampling for ANALYZE on compressed and large tables.
+// Verifies:
+// - Cold ANALYZE on a compressed (T_ZLEAF) table does not load table leaves into
+//   the buffer pool, produces accurate row/index/range estimates, and chooses
+//   the selective index.
+// - Store.sampleTree with a small maxLeaves cap samples evenly across leaves
+//   off-cache (0 buffer pool loads), preserves key order including exact first
+//   and last keys (pkMin/pkMax), and estimates total rows accurately.
+// - Uncommitted/in-memory writes after checkpoint are reflected on re-ANALYZE.
+// expect: created: compressed leaves true
+// expect: cold analyze: ok true, no leaf cache pollution true, picks uid index true, range est ok true
+// expect: direct sampleTree: ok true, sampling true, zero loads true, ordered true, exact bounds true, est ok true
+// expect: after writes: est ok true
+import "strings"
+import "binary"
+import "../../../cmd/lexdb_store"
+import "../../../cmd/lexdb_disk"
+import "../../../cmd/lexdb_exec"
+import "../../../cmd/lexdb_sql"
+import "../../../cmd/lexdb_catalog"
+import "../../../cmd/lexdb_access"
+
+fn opts(): lexdb_store.Options {
+    return lexdb_store.Options{cacheBytes: 4 * 1024 * 1024, segBytes: 8 * 1024 * 1024, ckptBytes: 2 * 1024 * 1024, snapNodes: 100000}
+}
+
+fn q(s: mut &lexdb_exec.Session, sql: &str): str {
+    match s.exec(sql) {
+        Ok(rs) {
+            var out: []str = []
+            for r in rs {
+                if !r.hasRows { append(mut &out, r.tag.clone()) }
+                for row in r.rows {
+                    var vs: []str = []
+                    for v in row { append(mut &vs, lexdb_sql.text(&v)) }
+                    append(mut &out, strings.join(&vs, "|"))
+                }
+            }
+            return strings.join(&out, " ")
+        }
+        Err(e) { return "ERROR " + e.state + " " + e.msg }
+    }
+}
+
+fn parseEstRows(plan: &str): int {
+    let tag = "(estimated "
+    let p = strings.indexOf(plan, tag, 0)
+    if p < 0 { return -1 }
+    let s = p + len(tag)
+    let e = strings.indexOf(plan, " rows)", s)
+    if e < 0 { return -1 }
+    return strings.parseIntOpt(&(plan[s..e].toStr())).unwrapOr(-1)
+}
+
+fn main() {
+    let f = lexdb_disk.sim(71)
+    var tableTree = -1
+
+    let _r1 = lexdb_store.run(f.share(), opts(), fn(st: lexdb_store.Store): int {
+        lexdb_exec.bootstrap(&st).unwrap()
+        var s = lexdb_exec.newSession(st.share())
+        let _1 = q(mut &s, &"create table z (id int primary key, kind int, uid int, note text) using compressed")
+        let _2 = q(mut &s, &"insert into z select g, case when g % 100 = 0 then 2 else 1 end, g % 100, 'payload-row-' || (g % 250) || '-' || repeat('ab', 20) from generate_series(1, 80000) g")
+        let _3 = q(mut &s, &"create index z_kind on z (kind)")
+        let _4 = q(mut &s, &"create index z_uid on z (uid)")
+        st.checkpointAll().unwrap()
+        let zl = lexdb_store.testHooks().colCounts(st.share())[3]
+        println("created: compressed leaves " + (zl > 0).toStr())
+        var tx = lexdb_store.begin()
+        let ck = lexdb_sql.qual(&"public", &"z")
+        match st.get(mut &tx, lexdb_catalog.CATALOG, &ck).unwrap() {
+            Some(raw) { tableTree = binary.readU32LEStr(&raw, 0) }
+            None {
+                match st.get(mut &tx, lexdb_catalog.CATALOG, &"z").unwrap() {
+                    Some(raw) { tableTree = binary.readU32LEStr(&raw, 0) }
+                    None {}
+                }
+            }
+        }
+        st.abort(tx)
+        return 0
+    })
+
+    // Cold reopen: table leaves are all on disk, none in buffer pool.
+    let _r2 = lexdb_store.run(f.share(), opts(), fn(st: lexdb_store.Store): int {
+        lexdb_exec.bootstrap(&st).unwrap()
+        var s = lexdb_exec.newSession(st.share())
+        // Warm catalog lookup first so we measure only ANALYZE's own buffer pool loads.
+        let _warm = q(mut &s, &"explain select id from z where kind = 1 and uid = 5")
+        let loadsBefore = st.stats().loads
+        let anRes = q(mut &s, &"analyze z")
+        let loadsAfter = st.stats().loads
+        // ANALYZE reads leaves off-cache (may only touch catalog/stats tree, never table leaves).
+        let noLeafPollution = (loadsAfter - loadsBefore) < 20
+        let plan1 = q(mut &s, &"explain select id from z where kind = 1 and uid = 5")
+        let picksUid = strings.indexOf(&plan1, "index z_uid lookup", 0) >= 0
+        let estUid = parseEstRows(&plan1)
+        let planRange = q(mut &s, &"explain select id from z where id between 1 and 8000")
+        let estRange = parseEstRows(&planRange)
+        let rangeOk = estRange >= 6000 && estRange <= 10500 && estUid >= 400 && estUid <= 1600
+        println("cold analyze: ok " + (anRes == "ANALYZE").toStr() +
+                ", no leaf cache pollution " + noLeafPollution.toStr() +
+                ", picks uid index " + picksUid.toStr() +
+                ", range est ok " + rangeOk.toStr())
+
+        // Direct Store.sampleTree with a tight maxLeaves cap (forces leaf subsampling off-cache).
+        var snap = st.beginSnapshot().unwrap()
+        let loadsS0 = st.stats().loads
+        var gotEst = 0
+        var gotSampling = false
+        var gotRows = 0
+        var ordered = true
+        var prevKey = ""
+        var firstKey = ""
+        var lastKey = ""
+        let ok = st.sampleTree(mut &snap, tableTree, 16, 2000, 0,
+            fn(_tx: mut &lexdb_store.Txn, keys: &[]str, _vals: &[]str, estRows: int, sampling: bool): bool {
+                gotEst = estRows
+                gotSampling = sampling
+                for k in keys {
+                    if gotRows == 0 {
+                        firstKey = k.toStr()
+                    } else if k <= prevKey {
+                        ordered = false
+                    }
+                    prevKey = k.toStr()
+                    lastKey = k.toStr()
+                    gotRows += 1
+                }
+                return true
+            }).unwrap()
+        let loadsS1 = st.stats().loads
+        st.endSnapshot(&snap)
+        var wantFirst = ""
+        lexdb_access.encKeyPart(mut &wantFirst, &lexdb_sql.Val.Int(1))
+        var wantLast = ""
+        lexdb_access.encKeyPart(mut &wantLast, &lexdb_sql.Val.Int(80000))
+        let exactBounds = firstKey == wantFirst && lastKey == wantLast
+        let estOk = gotEst >= 70000 && gotEst <= 90000
+        println("direct sampleTree: ok " + ok.toStr() +
+                ", sampling " + gotSampling.toStr() +
+                ", zero loads " + (loadsS1 == loadsS0).toStr() +
+                ", ordered " + ordered.toStr() +
+                ", exact bounds " + exactBounds.toStr() +
+                ", est ok " + estOk.toStr())
+
+        // Add more rows in memory (uncheckpointed) and re-ANALYZE.
+        let _ins = q(mut &s, &"insert into z select g, 1, g % 100, 'new-' || g from generate_series(80001, 100000) g")
+        let _an2 = q(mut &s, &"analyze z")
+        let planAfter = q(mut &s, &"explain select id from z where id between 80001 and 100000")
+        let estAfter = parseEstRows(&planAfter)
+        println("after writes: est ok " + (estAfter >= 15000 && estAfter <= 25000).toStr())
+        return 0
+    })
+}
