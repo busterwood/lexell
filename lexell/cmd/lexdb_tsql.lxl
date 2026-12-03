@@ -282,6 +282,8 @@ pub type State = record {
     temps: []str                // the #temporary tables made (dropped when the connection ends or is reset)
     tableVars: []str            // the batch's table variables (#@name), dropped after it
     pub fmtOnly: bool           // SET FMTONLY ON: a SELECT's columns only, nothing else run
+    pub showplanXml: bool       // SET SHOWPLAN_XML ON: return XML query plan without executing
+    pub statsXml: bool          // SET STATISTICS XML ON: execute query and append runtime XML plan
     pub bulk: []BulkReq         // an INSERT BULK accepted: its rows come next (lexdb_tds), one at most
     roTables: []str             // the table-valued parameters' temporary tables while their call runs (bindTable)
     roParams: []str             // ... their parameters' names, parallel
@@ -313,7 +315,7 @@ pub fn newState(spid: int): State {
     return State{nocount: false, xactAbort: false, implicitTx: false, quotedIdent: true, postgres: false, trancount: 0,
                  rowcount: 0, rowLimit: 0, lockTimeout: -1, error: 0, spid: spid, kill: false, saves: [], committed: false, tryDepth: 0, jump: false,
                  pending: Caught{number: 0, message: "", severity: 0, state: 0}, caught: [], doomed: false, temps: [], tableVars: [],
-                 fmtOnly: false, bulk: [], roTables: [], roParams: [], nest: 0, procId: 0, procs: [], retVal: 0, scopeEnd: false, tryNest: 0, uncatchable: false, pendingProc: "", caughtProc: [],
+                 fmtOnly: false, showplanXml: false, statsXml: false, bulk: [], roTables: [], roParams: [], nest: 0, procId: 0, procs: [], retVal: 0, scopeEnd: false, tryNest: 0, uncatchable: false, pendingProc: "", caughtProc: [],
                  line: 1, pendingLine: 1, caughtLine: [], text: ""}
 }
 
@@ -466,7 +468,36 @@ fn noPull(): lexdb_exec.CopyPart { return lexdb_exec.CopyPart{rows: [], data: ""
 // Runs one statement of lexdb's parser; false when the batch ends.
 fn (st: mut &State) sqlStmt(sess: mut &lexdb_exec.Session, s: &lexdb_sql.Stmt, f: mut &Frame, ev: mut &[]Event, quiet: bool): bool {
     if st.fmtOnly && !txStmt(s.kind) { return st.fmtStmt(sess, s, ev) }
+    if st.showplanXml && !txStmt(s.kind) { return st.showplanStmt(sess, s, f, ev) }
     return st.sqlStmtWith(sess, s, f, ev, quiet, noPull)
+}
+
+fn appendXmlPlanEvents(ev: mut &[]Event, nocount: bool, xml: str) {
+    var x = ev0(EV_ROWS)
+    x.cols = [lexdb_bind.OutCol{name: "Microsoft SQL Server 2005 XML Showplan", oid: lexdb_sql.OID_TEXT, spell: "", coll: "", scale: -1}]
+    x.rows = [[Val.Text(xml)]]
+    append(ev, x)
+    doneEv(ev, if nocount { -1 } else { 1 }, CMD_SELECT, false)
+}
+
+// SET SHOWPLAN_XML ON: plans s without executing and returns its Showplan XML.
+fn (st: mut &State) showplanStmt(sess: mut &lexdb_exec.Session, s: &lexdb_sql.Stmt, f: &Frame, ev: mut &[]Event): bool {
+    if s.kind == lexdb_sql.S_EMPTY {
+        doneEv(ev, -1, 0, false)
+        return true
+    }
+    let oids = f.oids()
+    match runShowplanIn(sess, s, f, &oids, &st.text) {
+        Ok(xml) {
+            appendXmlPlanEvents(ev, st.nocount, xml)
+            return true
+        }
+        Err(e0) {
+            let e = lexdb_tsqlerr.translate(sess, s, &e0)
+            st.failErr(ev, &e, cmdOf(s.kind))
+            return st.tryDepth > 0 || !endsBatch(&e)
+        }
+    }
 }
 
 // SET FMTONLY ON: a SELECT gives its columns as SQL Server describes them,
@@ -555,7 +586,23 @@ fn (st: mut &State) sqlStmtWith(sess: mut &lexdb_exec.Session, s: &lexdb_sql.Stm
             spid: st.spid, tryDepth: st.tryDepth, events: [], errProc: "", errLine: 1,
         })
     }
-    var r = if bulk { sess.copyInFrom(s, pull) } else { runIn(sess, s, f, &oids) }
+    var xmlCaptured = ""
+    let wantStatsXml = st.statsXml && !quiet && !bulk && !txStmt(s.kind) && s.kind != lexdb_sql.S_EMPTY && s.kind != lexdb_sql.S_COPY && len(s.outInto) == 0
+    var r: Result[lexdb_exec.Res, DbErr] = Err(lexdb_base.err("XX000", ""))
+    if bulk {
+        r = sess.copyInFrom(s, pull)
+    } else if wantStatsXml {
+        match runStatsXmlIn(sess, s, f, &oids, &st.text) {
+            Ok(xr) {
+                let lexdb_exec.XmlRun{res: xrRes, xml: xrXml} = move(xr)
+                xmlCaptured = xrXml
+                r = Ok(xrRes)
+            }
+            Err(x) { r = Err(x) }
+        }
+    } else {
+        r = runIn(sess, s, f, &oids)
+    }
     var br = TrgBridge{nocount: false, xactAbort: false, quotedIdent: true, nest: 0, trancount: 0, spid: 0, tryDepth: 0, events: [], errProc: "", errLine: 1}
     if isDml {
         br = popTrgBridge(sid)
@@ -665,6 +712,7 @@ fn (st: mut &State) sqlStmtWith(sess: mut &lexdb_exec.Session, s: &lexdb_sql.Stm
     if res.tag == "COMMIT" { st.committed = true }
     if res.tag == "ROLLBACK" && !txStmt(s.kind) { st.committed = false }
     doneEv(ev, if st.nocount && !bulk { -1 } else { n }, cmd, false)
+    if len(xmlCaptured) > 0 { appendXmlPlanEvents(ev, st.nocount, xmlCaptured) }
     // a #temporary table made: dropped with the connection
     if s.kind == lexdb_sql.S_CREATE && strings.startsWith(&s.table, "#") && !strings.startsWith(&s.table, "#@") { append(mut &st.temps, s.table.clone()) }
     return true
@@ -862,6 +910,15 @@ fn (st: mut &State) exec(sess: mut &lexdb_exec.Session, t: &lexdb_tsqlparse.TStm
             else if n == "implicit_transactions" { st.implicitTx = on }
             else if n == "quoted_identifier" { st.quotedIdent = on }
             else if n == "fmtonly" { st.fmtOnly = on }
+            else if n == "showplan_xml" {
+                let lv = strings.toLowerAscii(&t.value)
+                if lv != "on" && lv != "off" {
+                    st.fail(ev, Caught{number: 102, message: "Incorrect syntax near '" + t.value + "'.", severity: 15, state: 1}, 0)
+                    return false
+                }
+                st.showplanXml = lv == "on"
+            }
+            else if n == "statistics xml" { st.statsXml = on }
             else if n == "rowcount" { st.rowLimit = max(strings.parseIntOpt(&t.value).unwrapOr(0), 0) }
             else if n == "lock_timeout" {
                 var parsed: Option[int] = None
@@ -1395,12 +1452,11 @@ fn (st: mut &State) block(sess: mut &lexdb_exec.Session, ts: &[]lexdb_tsqlparse.
 // A statement run with the frame's values. A decimal variable is read as its declared type, so that its arithmetic has SQL Server's
 // scale and does not take the other operand's (1 + @p / 100 of a decimal(5,2) @p: 1.100000, not an integer's 1): each such
 // @variable in the statement as CAST(@p AS decimal(p, s)).
-fn runIn(sess: mut &lexdb_exec.Session, s: &lexdb_sql.Stmt, f: &Frame, oids: &[]int): Result[lexdb_exec.Res, DbErr] {
-    if len(s.seqNames) > 0 { try dbNamed(sess, s) }
+fn wrapParamCasts(s: &lexdb_sql.Stmt, f: &Frame): Option[lexdb_sql.Stmt] {
     var any = false
     for k in len(SYSVARS)..len(f.types) { if f.types[k].kind == lexdb_sql.K_NUM && f.types[k].prec > 0 { any = true } }
-    if !any { return sess.run(s, &f.vals, oids) }
-    let w = lexdb_routine.mapStmt(s, fn(x: &lexdb_sql.Expr): Option[lexdb_sql.Expr] {
+    if !any { return None }
+    return Some(lexdb_routine.mapStmt(s, fn(x: &lexdb_sql.Expr): Option[lexdb_sql.Expr] {
         match x {
             lexdb_sql.Expr.Param(k) {
                 if k > len(SYSVARS) && k <= len(f.types) && f.types[k - 1].kind == lexdb_sql.K_NUM && f.types[k - 1].prec > 0 {
@@ -1410,8 +1466,31 @@ fn runIn(sess: mut &lexdb_exec.Session, s: &lexdb_sql.Stmt, f: &Frame, oids: &[]
             }
             else { return None }
         }
-    })
-    return sess.run(&w, &f.vals, oids)
+    }))
+}
+
+fn runIn(sess: mut &lexdb_exec.Session, s: &lexdb_sql.Stmt, f: &Frame, oids: &[]int): Result[lexdb_exec.Res, DbErr] {
+    if len(s.seqNames) > 0 { try dbNamed(sess, s) }
+    match wrapParamCasts(s, f) {
+        Some(w) { return sess.run(&w, &f.vals, oids) }
+        None { return sess.run(s, &f.vals, oids) }
+    }
+}
+
+fn runShowplanIn(sess: mut &lexdb_exec.Session, s: &lexdb_sql.Stmt, f: &Frame, oids: &[]int, sqlText: &str): Result[str, DbErr] {
+    if len(s.seqNames) > 0 { try dbNamed(sess, s) }
+    match wrapParamCasts(s, f) {
+        Some(w) { return sess.showplanXml(&w, &f.vals, oids, sqlText) }
+        None { return sess.showplanXml(s, &f.vals, oids, sqlText) }
+    }
+}
+
+fn runStatsXmlIn(sess: mut &lexdb_exec.Session, s: &lexdb_sql.Stmt, f: &Frame, oids: &[]int, sqlText: &str): Result[lexdb_exec.XmlRun, DbErr] {
+    if len(s.seqNames) > 0 { try dbNamed(sess, s) }
+    match wrapParamCasts(s, f) {
+        Some(w) { return sess.runStatsXml(&w, &f.vals, oids, sqlText) }
+        None { return sess.runStatsXml(s, &f.vals, oids, sqlText) }
+    }
 }
 
 // IF's and WHILE's condition: 1 true, 0 not, -1 an error (its flow in fl).
@@ -2764,11 +2843,11 @@ fn litOf(v: &Val): str {
 // sp_executesql) gives back when it ends, as SQL Server's: a SET in it
 // lasts to its end (mssql-jdbc's "sp_executesql N'SET FMTONLY ON SELECT
 // ...'" before a bulk copy leaves FMTONLY off).
-type Opts = record { nocount: bool; xactAbort: bool; implicitTx: bool; quotedIdent: bool; rowLimit: int; lockTimeout: int; fmtOnly: bool; ident: str }
+type Opts = record { nocount: bool; xactAbort: bool; implicitTx: bool; quotedIdent: bool; rowLimit: int; lockTimeout: int; fmtOnly: bool; showplanXml: bool; statsXml: bool; ident: str }
 
 fn (st: &State) opts(sess: &lexdb_exec.Session): Opts {
     return Opts{nocount: st.nocount, xactAbort: st.xactAbort, implicitTx: st.implicitTx, quotedIdent: st.quotedIdent, rowLimit: st.rowLimit,
-                lockTimeout: st.lockTimeout, fmtOnly: st.fmtOnly, ident: sess.identityInsert()}
+                lockTimeout: st.lockTimeout, fmtOnly: st.fmtOnly, showplanXml: st.showplanXml, statsXml: st.statsXml, ident: sess.identityInsert()}
 }
 
 fn (st: mut &State) restoreOpts(sess: mut &lexdb_exec.Session, o: &Opts) {
@@ -2780,6 +2859,8 @@ fn (st: mut &State) restoreOpts(sess: mut &lexdb_exec.Session, o: &Opts) {
     st.lockTimeout = o.lockTimeout
     sess.setLockTimeout(o.lockTimeout)
     st.fmtOnly = o.fmtOnly
+    st.showplanXml = o.showplanXml
+    st.statsXml = o.statsXml
     if sess.identityInsert() != o.ident { sess.setIdentityInsert(&o.ident) }
 }
 

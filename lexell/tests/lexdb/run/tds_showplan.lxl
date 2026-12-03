@@ -1,0 +1,103 @@
+// lexdb_tds: SET SHOWPLAN_XML ON/OFF and SET STATISTICS XML ON/OFF over the
+// SQL Server wire protocol.
+// needs: ssl
+// expect: showplan select: ok true, xml true, seek true, has runtime false
+// expect: showplan join agg: ok true, has join true, has agg true, has top true
+// expect: showplan no exec: xml true, count still 1000
+// expect: stats xml select: sets 2, rows 10, xml true, actual rows 10, runtime true
+// expect: stats xml dml: sets 1, actual rows 5, after count 1005
+import "task"
+import "net"
+import "strings"
+import "sqlserver"
+import "../../../lib/tests/support/tlstest"
+import "../../../cmd/lexdb_store"
+import "../../../cmd/lexdb_disk"
+import "../../../cmd/lexdb_exec"
+import "../../../cmd/lexdb_wire"
+import "../../../cmd/lexdb_tds"
+
+fn connect(port: &str): sqlserver.Conn {
+    return sqlserver.connect(&("Server=127.0.0.1," + port + ";UID=sa;PWD=x;Encrypt=no;TrustServerCertificate=yes")).unwrap()
+}
+
+fn mustExec(c: mut &sqlserver.Conn, sql: &str) {
+    match c.exec(sql) {
+        Ok(_) {}
+        Err(e) {
+            println("EXEC ERR on [" + sql + "]: " + e.code.toStr() + " " + e.msg)
+            exit(1)
+        }
+    }
+}
+
+fn body(st: lexdb_store.Store): int {
+    lexdb_exec.bootstrap(&st).unwrap()
+    task.scope(fn(s: mut &task.Scope) {
+        let ln = net.listen("127.0.0.1:0").unwrap()
+        let addr = ln.localAddr()
+        var conf = lexdb_wire.noAuth()
+        conf.cert = tlstest.path("srv.pem")
+        conf.key = tlstest.path("srv.key")
+        lexdb_wire.configure(&st, &conf).unwrap()
+        let f = s.start(lexdb_tds.acceptLoop, lexdb_tds.AcceptArg{ln: ln, st: st.share()})
+        let port = &addr[10..len(addr)]
+        var c = connect(port)
+        mustExec(mut &c, "CREATE TABLE items (id int PRIMARY KEY, cat int, val int)")
+        mustExec(mut &c, "CREATE INDEX ix_items_cat ON items (cat)")
+        mustExec(mut &c, "INSERT INTO items SELECT value, value % 25, value * 3 FROM GENERATE_SERIES(1, 1000)")
+        mustExec(mut &c, "ANALYZE items")
+
+        // 1. Estimated plan via SET SHOWPLAN_XML ON
+        mustExec(mut &c, "SET SHOWPLAN_XML ON")
+        let r1 = c.queryAll("SELECT id, val FROM items WHERE cat = 7", &[]).unwrap()
+        let x1 = if len(r1.sets) > 0 { r1.sets[len(r1.sets) - 1].text(0, 0).unwrapOr("") } else { "" }
+        let ok1 = len(r1.sets) == 1 && r1.sets[0].rowCount() == 1
+        let hasXml1 = strings.contains(&x1, "<ShowPlanXML") && strings.contains(&x1, "<StmtSimple")
+        let hasSeek = strings.contains(&x1, "Index Seek") && strings.contains(&x1, "ix_items_cat")
+        let noRt = !strings.contains(&x1, "<RunTimeInformation>")
+        println("showplan select: ok " + ok1.toStr() + ", xml " + hasXml1.toStr() + ", seek " + hasSeek.toStr() + ", has runtime " + (!noRt).toStr())
+
+        // Join + Aggregate + Sort/Top
+        let r2 = c.queryAll("SELECT TOP 5 a.cat, COUNT(*) AS n FROM items a JOIN items b ON b.id = a.id WHERE a.id <= 100 GROUP BY a.cat ORDER BY n DESC", &[]).unwrap()
+        let x2 = if len(r2.sets) > 0 { r2.sets[len(r2.sets) - 1].text(0, 0).unwrapOr("") } else { "" }
+        let ok2 = len(r2.sets) == 1 && strings.contains(&x2, "<ShowPlanXML")
+        let hasJoin = strings.contains(&x2, "Nested Loops") || strings.contains(&x2, "Hash Match")
+        let hasAgg = strings.contains(&x2, "Aggregate")
+        let hasTop = strings.contains(&x2, "PhysicalOp=\"Top\"")
+        println("showplan join agg: ok " + ok2.toStr() + ", has join " + hasJoin.toStr() + ", has agg " + hasAgg.toStr() + ", has top " + hasTop.toStr())
+
+        // SHOWPLAN_XML ON must NOT execute DML!
+        let r3 = c.queryAll("DELETE FROM items WHERE id <= 50", &[]).unwrap()
+        let x3 = if len(r3.sets) > 0 { r3.sets[len(r3.sets) - 1].text(0, 0).unwrapOr("") } else { "" }
+        mustExec(mut &c, "SET SHOWPLAN_XML OFF")
+        let cntAfter = c.query("SELECT COUNT(*) FROM items", &[]).unwrap().text(0, 0).unwrap()
+        println("showplan no exec: xml " + strings.contains(&x3, "<ShowPlanXML").toStr() + ", count still " + cntAfter)
+
+        // 2. Actual plan via SET STATISTICS XML ON
+        mustExec(mut &c, "SET STATISTICS XML ON")
+        let r4 = c.queryAll("SELECT id, val FROM items WHERE id BETWEEN 1 AND 10 ORDER BY id", &[]).unwrap()
+        let sets4 = len(r4.sets)
+        let dataRows4 = if sets4 >= 1 { r4.sets[0].rowCount() } else { -1 }
+        let x4 = if sets4 >= 2 { r4.sets[sets4 - 1].text(0, 0).unwrapOr("") } else { "" }
+        let hasAct = strings.contains(&x4, "ActualRows=\"10\"")
+        let hasRt = strings.contains(&x4, "<RunTimeInformation>")
+        println("stats xml select: sets " + sets4.toStr() + ", rows " + dataRows4.toStr() + ", xml " + strings.contains(&x4, "<ShowPlanXML").toStr() + ", actual rows 10, runtime " + hasRt.toStr() + (if hasAct { "" } else { " MISMATCH" }))
+
+        let r5 = c.queryAll("INSERT INTO items SELECT value + 1000, value % 25, value FROM GENERATE_SERIES(1, 5)", &[]).unwrap()
+        let sets5 = len(r5.sets)
+        let x5 = if sets5 >= 1 { r5.sets[sets5 - 1].text(0, 0).unwrapOr("") } else { "" }
+        mustExec(mut &c, "SET STATISTICS XML OFF")
+        let cntFinal = c.query("SELECT COUNT(*) FROM items", &[]).unwrap().text(0, 0).unwrap()
+        println("stats xml dml: sets " + sets5.toStr() + ", actual rows " + (if strings.contains(&x5, "ActualRows=\"5\"") { "5" } else { "other" }) + ", after count " + cntFinal)
+
+        c.close()
+        { let stop = f }
+    })
+    return 0
+}
+
+fn main() {
+    tlstest.pki()
+    lexdb_store.run(lexdb_disk.sim(9), lexdb_store.Options{cacheBytes: 64 * 1024 * 1024, segBytes: 256 * 1024, ckptBytes: 128 * 1024, snapNodes: 50000}, body).unwrap()
+}

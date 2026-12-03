@@ -10552,7 +10552,18 @@ fn select(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt,
     bindSel(mut &sel)
     pipeSel(mut &sel)
     let looks = replace(mut &sc.looks, [])
-    if !pc.keep || len(pc.sels) >= PLAN_VARIANTS { return runSelTo(st, txn, &sel, params, lim, sink) }
+    if !pc.keep || len(pc.sels) >= PLAN_VARIANTS {
+        if pc.captureXml {
+            let t0 = time.monotonicNs()
+            var rs = newRun(&sel.q)
+            rs.limit(&lim)
+            let res = try execSel(st, txn, &sel, params, -1, mut &rs)
+            let us = (time.monotonicNs() - t0) / 1000
+            pc.xmlOut = formatSelShowplanXml(&sel, &rs.cnt, &rs.stats, us, &pc.xmlText, true, len(res.rows))
+            return Ok(res)
+        }
+        return runSelTo(st, txn, &sel, params, lim, sink)
+    }
     if len(pc.sels) == 0 && len(looks) == 0 {
         match tryBuildFastSel(s, &sel) {
             Some(fs) { pc.fastSel = [fs] }
@@ -11823,17 +11834,25 @@ pub type PlanCache = record {
     fastRules: bool
     fastMem: int
     fastNoting: bool
+    captureXml: bool
+    xmlText: str
+    xmlOut: str
 }
 
 // Whether the cache's fast check is armed (a test's look: a database's kept plans skip the catalog's version reads).
 pub fn (pc: &PlanCache) fastArmed(): bool { return pc.fastGen > 0 }
 
 pub fn newPlanCache(): PlanCache {
-    return PlanCache{sels: [], looks: [], dml: [], fastSel: [], ver: "", keep: true, plans: 0, fastGen: -1, fastRole: -1, fastRules: false, fastMem: 0, fastNoting: false}
+    return PlanCache{sels: [], looks: [], dml: [], fastSel: [], ver: "", keep: true, plans: 0, fastGen: -1, fastRole: -1, fastRules: false, fastMem: 0, fastNoting: false, captureXml: false, xmlText: "", xmlOut: ""}
 }
 
 pub fn oneShot(): PlanCache {
-    return PlanCache{sels: [], looks: [], dml: [], fastSel: [], ver: "", keep: false, plans: 0, fastGen: -1, fastRole: -1, fastRules: false, fastMem: 0, fastNoting: false}
+    return PlanCache{sels: [], looks: [], dml: [], fastSel: [], ver: "", keep: false, plans: 0, fastGen: -1, fastRole: -1, fastRules: false, fastMem: 0, fastNoting: false, captureXml: false, xmlText: "", xmlOut: ""}
+}
+
+pub type XmlRun = record {
+    pub res: Res
+    pub xml: str
 }
 
 fn tryBuildFastSel(s: &lexdb_sql.Stmt, sel: &Sel): Option[FastSelPlan] {
@@ -13988,6 +14007,594 @@ fn setLines(sel: &Sel, p: &lexdb_plan.PPlan, stats: &[]SubStat): []str {
     return lines
 }
 
+// ---- SQL Server Showplan XML builder (SET SHOWPLAN_XML / SET STATISTICS XML)
+
+type XmlRel = record {
+    id: int
+    physicalOp: str
+    logicalOp: str
+    payloadTag: str
+    estRows: float
+    estCpu: float
+    estIo: float
+    totalCost: float
+    avgRowSize: int
+    schema: str
+    table: str
+    index: str
+    ordered: bool
+    lookup: bool
+    distinct: bool
+    pred: str
+    seekPred: str
+    hashKeys: str
+    outCols: []str
+    hasActual: bool
+    actRows: int
+    actExecs: int
+    actMs: float
+    actReads: int
+    children: []XmlRel
+}
+
+fn xmlEsc(s: &str): str {
+    var b = ""
+    for i in 0..len(s) {
+        let c = s[i]
+        if c == '&' { b += "&amp;" }
+        else if c == '<' { b += "&lt;" }
+        else if c == '>' { b += "&gt;" }
+        else if c == '"' { b += "&quot;" }
+        else if c == '\'' { b += "&apos;" }
+        else { b.addByte(c) }
+    }
+    return b
+}
+
+fn xmlFmtF(x: float): str {
+    if x <= 0.0f { return "0" }
+    let s = lexdb_float.fmt8(x)
+    if !strings.contains(&s, ".") { return s }
+    var end = len(s)
+    while end > 0 && s[end - 1] == '0' { end -= 1 }
+    if end > 0 && s[end - 1] == '.' { end -= 1 }
+    return if end > 0 { s[0..end].toStr() } else { "0" }
+}
+
+fn xmlSchemaOf(name: &str): str {
+    let dot = strings.indexOf(name, ".", 0)
+    if dot > 0 {
+        let sc = name[0..dot].toStr()
+        return if sc == "public" { "dbo" } else { sc }
+    }
+    return "dbo"
+}
+
+fn xmlTableOf(name: &str): str { return lexdb_sql.baseName(name) }
+
+fn xmlJoinLogical(j: int): str {
+    return match j {
+        lexdb_sql.J_LEFT { "Left Outer Join" }
+        lexdb_sql.J_RIGHT { "Right Outer Join" }
+        lexdb_sql.J_FULL { "Full Outer Join" }
+        lexdb_sql.J_CROSS { "Cross Join" }
+        else { "Inner Join" }
+    }
+}
+
+fn xmlEstRows(lv: &Level): float {
+    if lv.estRows >= 0 { return if lv.estRows > 0 { float(lv.estRows) } else { 1.0f } }
+    let p = &lv.path
+    if p.index < 0 && len(p.eqs) == len(lv.t.pk) && len(lv.t.pk) > 0 { return 1.0f }
+    if p.index >= 0 && lv.t.indexes[p.index].unique && len(p.eqs) == len(lv.t.indexes[p.index].cols) { return 1.0f }
+    if lv.est.rows > 0 { return float(lv.est.rows) }
+    return 100.0f
+}
+
+fn xmlChildrenCostSum(ch: &[]XmlRel): float {
+    var tot = 0.0f
+    for c in ch { tot += c.totalCost }
+    return tot
+}
+
+fn xmlChildrenOutCols(q: &Query, lv: &Level): []str {
+    var cols: []str = []
+    let tbl = xmlTableOf(&lv.t.name)
+    for ci in 0..len(lv.t.cols) {
+        if len(lv.need) == 0 || (ci < len(lv.need) && lv.need[ci]) {
+            let cn = &lv.t.cols[ci].name
+            if !strings.startsWith(cn, "\x00") {
+                append(mut &cols, "[" + tbl + "].[" + cn + "]")
+            }
+        }
+        if len(cols) >= 16 { break }
+    }
+    if len(cols) == 0 && len(q.cols) > 0 {
+        for c in q.cols {
+            if !strings.startsWith(&c.name, "\x00") { append(mut &cols, "[" + c.name + "]") }
+            if len(cols) >= 12 { break }
+        }
+    }
+    return cols
+}
+
+fn xmlExprListText(xs: &[]Expr): str {
+    if len(xs) == 0 { return "" }
+    var parts: []str = []
+    for x in xs {
+        append(mut &parts, lexdb_sql.exprText(&x))
+        if len(parts) >= 8 { break }
+    }
+    return strings.join(&parts, " AND ")
+}
+
+fn xmlSeekText(lv: &Level): str {
+    var parts: []str = []
+    let p = &lv.path
+    let kcols = lexdb_plan.keyCols(&lv.t, p.index)
+    for i in 0..len(p.eqs) {
+        let cn = if i < len(kcols) && kcols[i] >= 0 && kcols[i] < len(lv.t.cols) { lv.t.cols[kcols[i]].name.toStr() } else { "expr" + i.toStr() }
+        append(mut &parts, "[" + cn + "] = " + lexdb_sql.exprText(&p.eqs[i]))
+    }
+    let nextCol = if len(p.eqs) < len(kcols) && kcols[len(p.eqs)] >= 0 && kcols[len(p.eqs)] < len(lv.t.cols) { lv.t.cols[kcols[len(p.eqs)]].name.toStr() } else { "key" }
+    for b in p.rng {
+        append(mut &parts, "[" + nextCol + "] " + b.op + " " + lexdb_sql.exprText(&b.val))
+    }
+    if len(p.ins) > 0 {
+        append(mut &parts, "[" + nextCol + "] IN (" + len(p.ins).toStr() + " values)")
+    } else if p.inSub >= 0 {
+        append(mut &parts, "[" + nextCol + "] IN (subquery " + (p.inSub + 1).toStr() + ")")
+    } else if len(p.inArr) > 0 {
+        append(mut &parts, "[" + nextCol + "] = ANY(array)")
+    }
+    return strings.join(&parts, " AND ")
+}
+
+fn xmlLevelScanNode(q: &Query, k: int, cnt: &[]lexdb_pipe.Counts, actual: bool, actMs: float, idGen: mut &int): XmlRel {
+    let lv = &q.levels[k]
+    idGen += 1
+    let nid = idGen + 0
+    let hasCnt = actual && k < len(cnt)
+    let er = xmlEstRows(lv)
+    let p = &lv.path
+    let ordered = lexdb_plan.keyOrdered(q, k) || p.sorted || p.desc
+    var phys = "Clustered Index Scan"
+    var logi = "Clustered Index Scan"
+    var ptag = "IndexScan"
+    var ixName = ""
+    var cpu = er * 0.000157f
+    var io = if er <= 1.0f { 0.003125f } else { 0.003125f + er * 0.00074f }
+    if lv.virt() {
+        phys = if lv.work >= 0 { "Table Spool" } else { "Table Scan" }
+        logi = phys.toStr()
+        ptag = "TableScan"
+        io = 0.0f
+    } else if p.index < 0 {
+        let isLookup = len(p.eqs) == len(lv.t.pk) && len(lv.t.pk) > 0 && len(p.rng) == 0 && len(p.ins) == 0 && p.inSub < 0 && len(p.inArr) == 0
+        let isRange = isLookup || len(p.eqs) > 0 || len(p.rng) > 0 || len(p.ins) > 0 || p.inSub >= 0 || len(p.inArr) > 0
+        if len(lv.t.pk) == 0 || lexdb_catalog.hiddenKeyed(&lv.t) {
+            if isRange {
+                phys = "Index Seek"
+                logi = "Index Seek"
+                ixName = "PK_" + xmlTableOf(&lv.t.name)
+            } else {
+                phys = "Table Scan"
+                logi = "Table Scan"
+                ptag = "TableScan"
+            }
+        } else if isRange {
+            phys = "Clustered Index Seek"
+            logi = "Clustered Index Seek"
+            ixName = "PK_" + xmlTableOf(&lv.t.name)
+        } else {
+            phys = "Clustered Index Scan"
+            logi = "Clustered Index Scan"
+            ixName = "PK_" + xmlTableOf(&lv.t.name)
+        }
+        if isLookup { io = 0.003125f; cpu = 0.0001581f }
+    } else {
+        ixName = lexdb_sql.baseName(&lv.t.indexes[p.index].name)
+        let isSeek = len(p.eqs) > 0 || len(p.rng) > 0 || len(p.ins) > 0 || p.inSub >= 0 || len(p.inArr) > 0
+        phys = if isSeek { "Index Seek" } else { "Index Scan" }
+        logi = phys.toStr()
+        if isSeek { io = 0.003125f + er * 0.0003f }
+    }
+    var preds: []str = []
+    let locT = xmlExprListText(&lv.local)
+    let condT = xmlExprListText(&lv.cond)
+    if len(locT) > 0 { append(mut &preds, locT) }
+    if len(condT) > 0 { append(mut &preds, condT) }
+    let seekT = xmlSeekText(lv)
+    var children: []XmlRel = []
+    if lv.src >= 0 && lv.src < len(q.subs) {
+        let none: []lexdb_pipe.Counts = []
+        let noSt: []SubStat = []
+        append(mut &children, selToXmlRel(&q.subs[lv.src].sel, &none, &noSt, false, 0.0f, 0, idGen))
+        phys = "Compute Scalar"
+        logi = "Compute Scalar"
+        ptag = "ComputeScalar"
+    }
+    let cost = cpu + io + xmlChildrenCostSum(&children)
+    return XmlRel{
+        id: nid, physicalOp: phys, logicalOp: logi, payloadTag: ptag,
+        estRows: er, estCpu: cpu, estIo: io, totalCost: cost, avgRowSize: 64,
+        schema: if lv.virt() { "" } else { xmlSchemaOf(&lv.t.name) },
+        table: if lv.virt() { lv.alias.toStr() } else { xmlTableOf(&lv.t.name) },
+        index: ixName, ordered: ordered, lookup: false, distinct: false,
+        pred: strings.join(&preds, " AND "), seekPred: seekT, hashKeys: "",
+        outCols: xmlChildrenOutCols(q, lv),
+        hasActual: hasCnt,
+        actRows: if hasCnt { cnt[k].joined } else { 0 },
+        actExecs: if hasCnt { max(1, cnt[k].starts) } else { 0 },
+        actMs: actMs,
+        actReads: if hasCnt { cnt[k].read } else { 0 },
+        children: children,
+    }
+}
+
+fn xmlJoinLevels(q: &Query, cnt: &[]lexdb_pipe.Counts, stats: &[]SubStat, actual: bool, actMs: float, idGen: mut &int): XmlRel {
+    if len(q.levels) == 0 {
+        idGen += 1
+        return XmlRel{
+            id: idGen, physicalOp: "Constant Scan", logicalOp: "Constant Scan", payloadTag: "ConstantScan",
+            estRows: 1.0f, estCpu: 0.000001f, estIo: 0.0f, totalCost: 0.000001f, avgRowSize: 16,
+            schema: "", table: "", index: "", ordered: false, lookup: false, distinct: false,
+            pred: xmlExprListText(&q.top), seekPred: "", hashKeys: "", outCols: [],
+            hasActual: actual, actRows: 1, actExecs: 1, actMs: actMs, actReads: 0, children: [],
+        }
+    }
+    var cur = xmlLevelScanNode(q, 0, cnt, actual, actMs, idGen)
+    var k = 1
+    while k < len(q.levels) {
+        let lv = &q.levels[k]
+        let right = xmlLevelScanNode(q, k, cnt, actual, actMs, idGen)
+        idGen += 1
+        let nid = idGen
+        let hasCnt = actual && k < len(cnt)
+        var phys = "Nested Loops"
+        var logi = xmlJoinLogical(lv.join)
+        var ptag = "NestedLoops"
+        var hkeys = ""
+        if lv.semi || lv.semiSub >= 0 {
+            logi = if lv.anti { "Left Anti Semi Join" } else { "Left Semi Join" }
+            if lv.semi {
+                phys = "Hash Match"
+                ptag = "Hash"
+            }
+        } else if !lv.perRow && len(lv.hashCols) > 0 {
+            phys = "Hash Match"
+            ptag = "Hash"
+            var hkParts: []str = []
+            for hc in lv.hashCols {
+                if hc >= 0 && hc < len(lv.t.cols) { append(mut &hkParts, lv.t.cols[hc].name.toStr()) }
+            }
+            hkeys = strings.join(&hkParts, ", ")
+        }
+        let er = max(1.0f, cur.estRows)
+        let ch = [cur, right]
+        let cpu = 0.000418f + er * 0.00002f
+        let tot = cpu + xmlChildrenCostSum(&ch)
+        let postPred = xmlExprListText(&lv.post)
+        cur = XmlRel{
+            id: nid, physicalOp: phys, logicalOp: logi, payloadTag: ptag,
+            estRows: er, estCpu: cpu, estIo: 0.0f, totalCost: tot, avgRowSize: 64,
+            schema: "", table: "", index: "", ordered: false, lookup: false, distinct: false,
+            pred: postPred, seekPred: "", hashKeys: hkeys, outCols: [],
+            hasActual: hasCnt,
+            actRows: if hasCnt { cnt[k].joined } else { 0 },
+            actExecs: 1, actMs: actMs,
+            actReads: if hasCnt { cnt[k].read } else { 0 },
+            children: ch,
+        }
+        k += 1
+    }
+    return cur
+}
+
+fn wrapXmlOp(phys: &str, logi: &str, ptag: &str, child: XmlRel, er: float, cpu: float, pred: &str, distinct: bool, actual: bool, actRows: int, actMs: float, idGen: mut &int): XmlRel {
+    idGen += 1
+    let ch = [child]
+    let tot = cpu + xmlChildrenCostSum(&ch)
+    return XmlRel{
+        id: idGen, physicalOp: phys.toStr(), logicalOp: logi.toStr(), payloadTag: ptag.toStr(),
+        estRows: er, estCpu: cpu, estIo: 0.0f, totalCost: tot, avgRowSize: 64,
+        schema: "", table: "", index: "", ordered: false, lookup: false, distinct: distinct,
+        pred: pred.toStr(), seekPred: "", hashKeys: "", outCols: [],
+        hasActual: actual, actRows: actRows, actExecs: if actual { 1 } else { 0 }, actMs: actMs, actReads: 0,
+        children: ch,
+    }
+}
+
+fn pplanToXmlRel(sel: &Sel, p: &lexdb_plan.PPlan, cnt: &[]lexdb_pipe.Counts, stats: &[]SubStat, actual: bool, actMs: float, resRows: int, idGen: mut &int): XmlRel {
+    match p {
+        lexdb_plan.PPlan.Levels(_, _) { return xmlJoinLevels(&sel.q, cnt, stats, actual, actMs, idGen) }
+        lexdb_plan.PPlan.Scan(_, _) { return xmlJoinLevels(&sel.q, cnt, stats, actual, actMs, idGen) }
+        lexdb_plan.PPlan.Result(_) { return xmlJoinLevels(&sel.q, cnt, stats, actual, actMs, idGen) }
+        lexdb_plan.PPlan.Join(i, _) { return pplanToXmlRel(sel, &i, cnt, stats, actual, actMs, resRows, idGen) }
+        lexdb_plan.PPlan.Apply(i, _) { return pplanToXmlRel(sel, &i, cnt, stats, actual, actMs, resRows, idGen) }
+        lexdb_plan.PPlan.ProjectSet(i, _) { return pplanToXmlRel(sel, &i, cnt, stats, actual, actMs, resRows, idGen) }
+        lexdb_plan.PPlan.Filter(i, _) {
+            let ch = pplanToXmlRel(sel, &i, cnt, stats, actual, actMs, resRows, idGen)
+            if lexdb_plan.onGroups(&i) {
+                let er = max(1.0f, ch.estRows * 0.2f)
+                return wrapXmlOp(&"Filter", &"Filter", &"Filter", ch, er, 0.0001f, &"", false, actual, resRows, actMs, idGen)
+            }
+            return ch
+        }
+        lexdb_plan.PPlan.Func(n, _, _) {
+            idGen += 1
+            return XmlRel{
+                id: idGen, physicalOp: "Table-valued Function", logicalOp: "Table-valued Function", payloadTag: "TableValuedFunction",
+                estRows: 100.0f, estCpu: 0.0001f, estIo: 0.0f, totalCost: 0.0001f, avgRowSize: 32,
+                schema: "dbo", table: n.toStr(), index: "", ordered: false, lookup: false, distinct: false,
+                pred: "", seekPred: "", hashKeys: "", outCols: [],
+                hasActual: actual, actRows: resRows, actExecs: if actual { 1 } else { 0 }, actMs: actMs, actReads: 0, children: [],
+            }
+        }
+        lexdb_plan.PPlan.SetOp(op, setAll, _, parts, _) {
+            var ch: []XmlRel = []
+            for idx in 0..len(parts) {
+                if idx < len(sel.parts) {
+                    let cCnt = if idx < len(stats) { &stats[idx].cnt } else { cnt }
+                    append(mut &ch, pplanToXmlRel(&sel.parts[idx], &parts[idx], cCnt, &[], actual, actMs, resRows, idGen))
+                }
+            }
+            idGen += 1
+            let lbl = if op == lexdb_sql.SET_UNION { (if setAll { "Concatenation" } else { "Merge Join" }) } else { "Merge Join" }
+            let er = if len(ch) > 0 { ch[0].estRows } else { 1.0f }
+            let cpu = 0.0002f
+            return XmlRel{
+                id: idGen, physicalOp: lbl, logicalOp: if setAll { "Union" } else { "Union" }, payloadTag: "Concatenation",
+                estRows: er, estCpu: cpu, estIo: 0.0f, totalCost: cpu + xmlChildrenCostSum(&ch), avgRowSize: 64,
+                schema: "", table: "", index: "", ordered: false, lookup: false, distinct: false,
+                pred: "", seekPred: "", hashKeys: "", outCols: [],
+                hasActual: actual, actRows: resRows, actExecs: if actual { 1 } else { 0 }, actMs: actMs, actReads: 0, children: ch,
+            }
+        }
+        lexdb_plan.PPlan.MinMax(i) {
+            let ch = pplanToXmlRel(sel, &i, cnt, stats, actual, actMs, resRows, idGen)
+            return wrapXmlOp(&"Stream Aggregate", &"Aggregate", &"StreamAggregate", ch, 1.0f, 0.0001f, &"", false, actual, 1, actMs, idGen)
+        }
+        lexdb_plan.PPlan.Agg(i, _, _) {
+            let ch = pplanToXmlRel(sel, &i, cnt, stats, actual, actMs, resRows, idGen)
+            match i {
+                lexdb_plan.PPlan.MinMax(_) { return ch }
+                else {}
+            }
+            let grouped = len(sel.groupBy) > 0
+            let er = if grouped { max(1.0f, ch.estRows * 0.1f) } else { 1.0f }
+            let cpu = ch.estRows * 0.00001f + 0.0001f
+            return wrapXmlOp(&(if grouped { "Hash Match" } else { "Stream Aggregate" }), &"Aggregate",
+                             &(if grouped { "Hash" } else { "StreamAggregate" }), ch, er, cpu, &"", false, actual, resRows, actMs, idGen)
+        }
+        lexdb_plan.PPlan.Having(i) {
+            let ch = pplanToXmlRel(sel, &i, cnt, stats, actual, actMs, resRows, idGen)
+            return wrapXmlOp(&"Filter", &"Filter", &"Filter", ch, max(1.0f, ch.estRows * 0.5f), 0.00005f, &"", false, actual, resRows, actMs, idGen)
+        }
+        lexdb_plan.PPlan.Window(i, _) {
+            let ch = pplanToXmlRel(sel, &i, cnt, stats, actual, actMs, resRows, idGen)
+            let er = ch.estRows
+            return wrapXmlOp(&"Compute Scalar", &"Window Spool", &"ComputeScalar", ch, er, 0.0001f, &"", false, actual, resRows, actMs, idGen)
+        }
+        lexdb_plan.PPlan.Project(i, _) { return pplanToXmlRel(sel, &i, cnt, stats, actual, actMs, resRows, idGen) }
+        lexdb_plan.PPlan.Distinct(i, _, _) {
+            let ch = pplanToXmlRel(sel, &i, cnt, stats, actual, actMs, resRows, idGen)
+            let er = max(1.0f, ch.estRows * 0.5f)
+            let cpu = ch.estRows * 0.00001f + 0.0001f
+            return wrapXmlOp(&"Sort", &"Distinct Sort", &"Sort", ch, er, cpu, &"", true, actual, resRows, actMs, idGen)
+        }
+        lexdb_plan.PPlan.Sort(i, sorted, _) {
+            let ch = pplanToXmlRel(sel, &i, cnt, stats, actual, actMs, resRows, idGen)
+            if !sorted { return ch }
+            let er = ch.estRows
+            let cpu = er * 0.00002f + 0.0002f
+            return wrapXmlOp(&"Sort", &"Sort", &"Sort", ch, er, cpu, &"", false, actual, resRows, actMs, idGen)
+        }
+        lexdb_plan.PPlan.Lock(i) { return pplanToXmlRel(sel, &i, cnt, stats, actual, actMs, resRows, idGen) }
+        lexdb_plan.PPlan.Limit(i, _, lim, _) {
+            let ch = pplanToXmlRel(sel, &i, cnt, stats, actual, actMs, resRows, idGen)
+            let er = if lim >= 0 { min(ch.estRows, float(lim)) } else { ch.estRows }
+            return wrapXmlOp(&"Top", &"Top", &"Top", ch, max(1.0f, er), 0.00001f, &"", false, actual, resRows, actMs, idGen)
+        }
+        lexdb_plan.PPlan.Match(i) {
+            let ch = pplanToXmlRel(sel, &i, cnt, stats, actual, actMs, resRows, idGen)
+            let er = ch.estRows
+            return wrapXmlOp(&"Compute Scalar", &"MATCH_RECOGNIZE", &"ComputeScalar", ch, er, 0.0002f, &"", false, actual, resRows, actMs, idGen)
+        }
+    }
+}
+
+fn selToXmlRel(sel: &Sel, cnt: &[]lexdb_pipe.Counts, stats: &[]SubStat, actual: bool, actMs: float, resRows: int, idGen: mut &int): XmlRel {
+    match sel.pipe {
+        Some(pg) { if len(sel.locks) == 0 { return pplanToXmlRel(sel, &pg.plan, cnt, stats, actual, actMs, resRows, idGen) } }
+        None {}
+    }
+    let p = lexdb_plan.physOf(sel)
+    return pplanToXmlRel(sel, &p, cnt, stats, actual, actMs, resRows, idGen)
+}
+
+fn renderXmlRel(n: &XmlRel, indent: int, out: mut &str) {
+    let pad = strings.repeat(" ", indent)
+    let cpad = strings.repeat(" ", indent + 2)
+    out += &(pad + "<RelOp NodeId=\"" + n.id.toStr() + "\" PhysicalOp=\"" + xmlEsc(&n.physicalOp) +
+             "\" LogicalOp=\"" + xmlEsc(&n.logicalOp) + "\" EstimateRows=\"" + xmlFmtF(n.estRows) +
+             "\" EstimateIO=\"" + xmlFmtF(n.estIo) + "\" EstimateCPU=\"" + xmlFmtF(n.estCpu) +
+             "\" AvgRowSize=\"" + n.avgRowSize.toStr() + "\" EstimatedTotalSubtreeCost=\"" + xmlFmtF(n.totalCost) +
+             "\" Parallel=\"false\" EstimateRebinds=\"0\" EstimateRewinds=\"0\">\n")
+    if len(n.outCols) > 0 {
+        out += &(cpad + "<OutputList>\n")
+        for c in n.outCols {
+            let dot = strings.indexOf(&c, ".", 0)
+            if dot > 0 {
+                let tn = c[1..dot - 1].toStr()
+                let cn = c[dot + 2..len(c) - 1].toStr()
+                out += &(cpad + "  <ColumnReference Table=\"" + xmlEsc(&tn) + "\" Column=\"" + xmlEsc(&cn) + "\" />\n")
+            } else {
+                out += &(cpad + "  <ColumnReference Column=\"" + xmlEsc(&c) + "\" />\n")
+            }
+        }
+        out += &(cpad + "</OutputList>\n")
+    }
+    if n.hasActual {
+        out += &(cpad + "<RunTimeInformation>\n")
+        out += &(cpad + "  <RunTimeCountersPerThread Thread=\"0\" ActualRows=\"" + n.actRows.toStr() +
+                 "\" ActualExecutions=\"" + n.actExecs.toStr() + "\" ActualElapsedms=\"" + xmlFmtF(n.actMs) +
+                 "\" ActualCPUms=\"" + xmlFmtF(n.actMs) + "\" ActualLogicalReads=\"" + n.actReads.toStr() + "\" />\n")
+        out += &(cpad + "</RunTimeInformation>\n")
+    }
+    var pAttrs = ""
+    if n.payloadTag == "IndexScan" {
+        pAttrs = " Ordered=\"" + (if n.ordered { "true" } else { "false" }) + "\" Lookup=\"" + (if n.lookup { "true" } else { "false" }) + "\""
+    } else if n.payloadTag == "Sort" {
+        pAttrs = " Distinct=\"" + (if n.distinct { "true" } else { "false" }) + "\""
+    }
+    out += &(cpad + "<" + n.payloadTag + pAttrs + ">\n")
+    if len(n.table) > 0 {
+        let ixAttr = if len(n.index) > 0 { " Index=\"[" + xmlEsc(&n.index) + "]\"" } else { "" }
+        let scAttr = if len(n.schema) > 0 { "Schema=\"[" + xmlEsc(&n.schema) + "]\" " } else { "" }
+        out += &(cpad + "  <Object " + scAttr + "Table=\"[" + xmlEsc(&n.table) + "]\"" + ixAttr + " />\n")
+    }
+    if len(n.hashKeys) > 0 {
+        out += &(cpad + "  <HashKeysProbe><ScalarOperator ScalarString=\"" + xmlEsc(&n.hashKeys) + "\" /></HashKeysProbe>\n")
+    }
+    if len(n.seekPred) > 0 {
+        out += &(cpad + "  <SeekPredicates><SeekPredicateNew><ScalarOperator ScalarString=\"" + xmlEsc(&n.seekPred) + "\" /></SeekPredicateNew></SeekPredicates>\n")
+    }
+    if len(n.pred) > 0 {
+        out += &(cpad + "  <Predicate><ScalarOperator ScalarString=\"" + xmlEsc(&n.pred) + "\" /></Predicate>\n")
+    }
+    for ch in n.children { renderXmlRel(&ch, indent + 4, out) }
+    out += &(cpad + "</" + n.payloadTag + ">\n")
+    out += &(pad + "</RelOp>\n")
+}
+
+fn wrapShowplanXml(stmtText: &str, stmtType: &str, root: &Option[XmlRel]): str {
+    let cost = match root { Some(rn) { rn.totalCost } None { 0.0f } }
+    let estRows = match root { Some(rn) { rn.estRows } None { 0.0f } }
+    var out = "<ShowPlanXML xmlns=\"http://schemas.microsoft.com/sqlserver/2004/07/showplan\" Version=\"1.539\" Build=\"16.0.4315.2\">\n"
+    out += "  <BatchSequence>\n    <Batch>\n      <Statements>\n"
+    out += &("        <StmtSimple StatementText=\"" + xmlEsc(stmtText) + "\" StatementId=\"1\" StatementType=\"" + xmlEsc(stmtType) +
+             "\" StatementSubTreeCost=\"" + xmlFmtF(cost) + "\" StatementEstRows=\"" + xmlFmtF(estRows) + "\" StatementOptmLevel=\"FULL\">\n")
+    match root {
+        Some(rn) {
+            out += "          <QueryPlan NonParallelPlanReason=\"MaxDOPSetToOne\">\n"
+            renderXmlRel(rn, 12, mut &out)
+            out += "          </QueryPlan>\n"
+        }
+        None {}
+    }
+    out += "        </StmtSimple>\n      </Statements>\n    </Batch>\n  </BatchSequence>\n</ShowPlanXML>"
+    return out
+}
+
+fn formatSelShowplanXml(sel: &Sel, cnt: &[]lexdb_pipe.Counts, stats: &[]SubStat, us: int, stmtText: &str, actual: bool, resRows: int): str {
+    var idGen = 0
+    let actMs = float(us) / 1000.0f
+    let rn = selToXmlRel(sel, cnt, stats, actual, actMs, resRows, mut &idGen)
+    return wrapShowplanXml(stmtText, &"SELECT", &Some(rn))
+}
+
+fn xmlStmtType(kind: int): str {
+    return match kind {
+        lexdb_sql.S_SELECT { "SELECT" }
+        lexdb_sql.S_INSERT { "INSERT" }
+        lexdb_sql.S_UPDATE { "UPDATE" }
+        lexdb_sql.S_DELETE { "DELETE" }
+        lexdb_sql.S_MERGE { "MERGE" }
+        else { stmtName(kind) }
+    }
+}
+
+fn resTagCount(tag: &str): int {
+    let sp = strings.lastIndexOf(tag, " ")
+    if sp < 0 || sp + 1 >= len(tag) { return 0 }
+    return strings.parseIntOpt(&(tag[sp + 1..len(tag)].toStr())).unwrapOr(0)
+}
+
+fn buildStmtShowplanXml(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]int,
+                        stmtText: &str, actual: bool, res: &Res, us: int): Result[str, DbErr] {
+    let none: []lexdb_pipe.Counts = []
+    let noStats: []SubStat = []
+    let actMs = float(us) / 1000.0f
+    let stType = xmlStmtType(s.kind)
+    let actRows = if s.kind == lexdb_sql.S_SELECT { len(res.rows) } else { max(resTagCount(&res.tag), 0) }
+    if s.kind == lexdb_sql.S_SELECT && len(s.wctes) == 0 {
+        var sc = newScopeIn(st, txn, params, ptypes)
+        var sel = try planSelect(st, txn, s, params, mut &sc)
+        bindSel(mut &sel)
+        pipeSel(mut &sel)
+        return Ok(formatSelShowplanXml(&sel, &none, &noStats, us, stmtText, actual, actRows))
+    }
+    if s.kind == lexdb_sql.S_SELECT || s.kind == lexdb_sql.S_INSERT || s.kind == lexdb_sql.S_UPDATE ||
+       s.kind == lexdb_sql.S_DELETE || s.kind == lexdb_sql.S_MERGE {
+        var works: []Work = []
+        for w in s.wctes {
+            let cols = if w.stmt.kind == lexdb_sql.S_SELECT {
+                try describeSelectWith(st, txn, &w.stmt, ptypes, &works)
+            } else {
+                try describeDmlWith(st, txn, &w.stmt, ptypes, &works)
+            }
+            let aliased = try lexdb_wcte.applyAliases(&w, &cols)
+            append(mut &works, Work{id: lexdb_wcte.workId(w.id), cols: lexdb_wcte.colsToDefs(&aliased)})
+        }
+        var idGen = 0
+        if s.kind == lexdb_sql.S_SELECT {
+            var sc = newScopeIn(st, txn, params, ptypes)
+            for w in works { append(mut &sc.works, w.clone()) }
+            var sel = try planSelect(st, txn, s, params, mut &sc)
+            bindSel(mut &sel)
+            pipeSel(mut &sel)
+            return Ok(formatSelShowplanXml(&sel, &none, &noStats, us, stmtText, actual, actRows))
+        }
+        if s.kind == lexdb_sql.S_INSERT {
+            var ch: []XmlRel = []
+            if len(s.inner) > 0 {
+                var sc = newScopeIn(st, txn, params, ptypes)
+                for w in works { append(mut &sc.works, w.clone()) }
+                var sel = try planSelect(st, txn, &s.inner[0], params, mut &sc)
+                bindSel(mut &sel)
+                pipeSel(mut &sel)
+                append(mut &ch, selToXmlRel(&sel, &none, &noStats, actual, actMs, actRows, mut &idGen))
+            }
+            let er = if len(ch) > 0 { ch[0].estRows } else { float(max(len(s.rows), 1)) }
+            let cpu = er * 0.0001f + 0.0001f
+            idGen += 1
+            let rn = XmlRel{
+                id: idGen, physicalOp: "Table Insert", logicalOp: "Insert", payloadTag: "Update",
+                estRows: er, estCpu: cpu, estIo: 0.001f, totalCost: cpu + 0.001f + xmlChildrenCostSum(&ch), avgRowSize: 64,
+                schema: xmlSchemaOf(&s.table), table: xmlTableOf(&s.table), index: "", ordered: false, lookup: false, distinct: false,
+                pred: "", seekPred: "", hashKeys: "", outCols: [],
+                hasActual: actual, actRows: actRows, actExecs: if actual { 1 } else { 0 }, actMs: actMs, actReads: 0, children: ch,
+            }
+            return Ok(wrapShowplanXml(stmtText, stType, &Some(rn)))
+        }
+        var sc = newScopeIn(st, txn, params, ptypes)
+        for w in works { append(mut &sc.works, w.clone()) }
+        let noOn: Option[Expr] = None
+        var q = if s.kind == lexdb_sql.S_MERGE { try buildQuery(st, txn, &mergeFrom(s), &noOn, params, &s.subs, &newSecureMap(), true, mut &sc, false) }
+                else { try buildQuery(st, txn, &(try dmlFrom(s)), &s.where, params, &s.subs, &newSecureMap(), true, mut &sc, false) }
+        endScope(mut &sc, mut &q)
+        let scanNode = xmlJoinLevels(&q, &none, &noStats, actual, actMs, mut &idGen)
+        let scanEst = scanNode.estRows
+        let scanCost = scanNode.totalCost
+        let opNm = if s.kind == lexdb_sql.S_UPDATE { "Table Update" } else if s.kind == lexdb_sql.S_DELETE { "Table Delete" } else { "Table Merge" }
+        let lgNm = if s.kind == lexdb_sql.S_UPDATE { "Update" } else if s.kind == lexdb_sql.S_DELETE { "Delete" } else { "Merge" }
+        let cpu = scanEst * 0.0001f + 0.0001f
+        let ch = [scanNode]
+        idGen += 1
+        let rn = XmlRel{
+            id: idGen, physicalOp: opNm, logicalOp: lgNm, payloadTag: "Update",
+            estRows: scanEst, estCpu: cpu, estIo: 0.001f, totalCost: cpu + 0.001f + scanCost, avgRowSize: 64,
+            schema: xmlSchemaOf(&s.table), table: xmlTableOf(&s.table), index: "", ordered: false, lookup: false, distinct: false,
+            pred: "", seekPred: "", hashKeys: "", outCols: [],
+            hasActual: actual, actRows: actRows, actExecs: if actual { 1 } else { 0 }, actMs: actMs, actReads: 0, children: ch,
+        }
+        return Ok(wrapShowplanXml(stmtText, stType, &Some(rn)))
+    }
+    let noNode: Option[XmlRel] = None
+    return Ok(wrapShowplanXml(stmtText, stType, &noNode))
+}
+
 // A SELECT; with analyze, plan gets EXPLAIN ANALYZE's lines (a line per
 // table, with what it did). The counts are kept for every query: an add each.
 fn selectWith(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]int,
@@ -16133,6 +16740,7 @@ fn execIn(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt,
     let subs = hasSubs(s)
     let want = if s.params > len(ptypes) { s.params } else { len(ptypes) }
     var r: Result[Res, DbErr] = Err(e("XX000", "unreachable"))
+    let t0Xml = if pc.captureXml { time.monotonicNs() } else { 0 }
     if subs && len(params) < want {
         var ps: []Val = []
         for v in params { append(mut &ps, v.clone()) }
@@ -16142,7 +16750,13 @@ fn execIn(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt,
         r = execStmt(st, txn, s, params, ptypes, lim, pc, input, out, pull, sink)
     }
     match move(r) {
-        Ok(res) { return Ok(res) }
+        Ok(res) {
+            if pc.captureXml && len(pc.xmlOut) == 0 {
+                let us = (time.monotonicNs() - t0Xml) / 1000
+                pc.xmlOut = try buildStmtShowplanXml(st, txn, s, params, ptypes, &pc.xmlText, true, &res, us)
+            }
+            return Ok(res)
+        }
         Err(x) {
             // Rows that do not read in the table as the statement found it
             // (a row's layout number past its table's): a statement reading
@@ -16508,6 +17122,50 @@ fn paramValsIn(texts: &[]Option[str], ptypes: &[]int, z: &lexdb_time.Zone): Resu
 pub fn (s: mut &Session) run(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]int): Result[Res, DbErr] {
     var pc = oneShot()
     return s.runCached(stmt, params, ptypes, mut &pc)
+}
+
+// Runs one statement with SET STATISTICS XML ON semantics, capturing the
+// executed Showplan XML (including actual row counts and elapsed timing).
+pub fn (s: mut &Session) runStatsXml(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]int, sqlText: &str): Result[XmlRun, DbErr] {
+    var pc = oneShot()
+    pc.captureXml = true
+    pc.xmlText = sqlText.toStr()
+    let r = try s.runCached(stmt, params, ptypes, mut &pc)
+    return Ok(XmlRun{res: r, xml: pc.xmlOut})
+}
+
+fn (s: mut &Session) showplanOnStmt(cur: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]int, sqlText: &str): Result[str, DbErr] {
+    if s.dbId != lexdb_catalog.DEFAULT_DB_ID { try s.dbCheck() }
+    if len(s.txn) > 0 {
+        if s.failed { return Err(e("25P02", "current transaction is aborted, commands ignored until end of transaction block")) }
+        let noRes = tagOnly("")
+        return buildStmtShowplanXml(&s.st, mut &s.txn[0], cur, params, ptypes, sqlText, false, &noRes, 0)
+    }
+    var tx = try s.st.beginSnapshot()
+    s.setUp(mut &tx)
+    let noRes = tagOnly("")
+    let xmlRes = buildStmtShowplanXml(&s.st, mut &tx, cur, params, ptypes, sqlText, false, &noRes, 0)
+    s.st.endSnapshot(&tx)
+    return xmlRes
+}
+
+// Plans one statement without executing it (SET SHOWPLAN_XML ON) and returns
+// its Microsoft SQL Server Showplan XML document.
+pub fn (s: mut &Session) showplanXml(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]int, sqlText: &str): Result[str, DbErr] {
+    let cur: &lexdb_sql.Stmt = if stmt.kind == lexdb_sql.S_EXPLAIN && len(stmt.inner) > 0 { &stmt.inner[0] } else { stmt }
+    if cur.kind == lexdb_sql.S_SELECT && cur.udf && lexdb_graph.hasGraph(cur) {
+        match try s.graphFlat(cur) {
+            Some(gt) { return s.showplanOnStmt(&gt, params, ptypes, sqlText) }
+            None {}
+        }
+    } else if cur.kind == lexdb_sql.S_SELECT || cur.kind == lexdb_sql.S_INSERT || cur.kind == lexdb_sql.S_UPDATE ||
+              cur.kind == lexdb_sql.S_DELETE || cur.kind == lexdb_sql.S_MERGE {
+        match try s.inlineFunctions(cur) {
+            Some(it) { return s.showplanOnStmt(&it, params, ptypes, sqlText) }
+            None {}
+        }
+    }
+    return s.showplanOnStmt(cur, params, ptypes, sqlText)
 }
 
 // run, keeping a SELECT's plan in pc for the next run of the same statement.

@@ -307,6 +307,44 @@ async function main() {
     const csvBody = await csvRes.text();
     assert.match(csvBody, /^a\n10\n/);
 
+    // Explain Estimated & Actual Plans over SQL Server TDS door
+    const msEstPlan = await (await fetch(`${baseUrl}/api/tabs/${msTab.tab.tabId}/explain`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({
+        sql: "SELECT id, customer, amount FROM orders WHERE id = 1;",
+        actual: false,
+      }),
+    })).json();
+    assert.equal(msEstPlan.ok, true, 'msEstPlan failed: ' + JSON.stringify(msEstPlan));
+    assert.equal(msEstPlan.format, 'xml');
+    assert.match(msEstPlan.plan, /<ShowPlanXML/);
+    assert.match(msEstPlan.plan, /PhysicalOp="Clustered Index Seek"/);
+
+    const msActPlan = await (await fetch(`${baseUrl}/api/tabs/${msTab.tab.tabId}/explain`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({
+        sql: "SELECT id, customer, amount FROM orders ORDER BY id;\nGO",
+        actual: true,
+      }),
+    })).json();
+    assert.equal(msActPlan.ok, true, 'msActPlan failed: ' + JSON.stringify(msActPlan));
+    assert.equal(msActPlan.format, 'xml');
+    assert.match(msActPlan.plan, /<ShowPlanXML/);
+    assert.match(msActPlan.plan, /<RunTimeInformation>/);
+    assert.match(msActPlan.plan, /ActualRows="2"/);
+
+    // Ensure SHOWPLAN/STATISTICS were cleanly reset after explain calls
+    const msAfterExplain = await (await fetch(`${baseUrl}/api/tabs/${msTab.tab.tabId}/execute`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ sql: "SELECT COUNT(*) AS c FROM orders;", maxRows: 100 }),
+    })).json();
+    assert.equal(msAfterExplain.ok, true);
+    assert.equal(msAfterExplain.resultSets.length, 1);
+    assert.equal(msAfterExplain.resultSets[0].rows[0][0], '2');
+
     // Verify psql meta-language features in PostgreSQL UI tab (vars, conditionals, \g*, \d*, SSE \watch, cancel, blocked \!)
     console.log('4. Testing psql meta-language features across UI + SSE \\watch + PostgreSQL/MSSQL/Oracle...');
     const pgMetaUi = await evalJs(cdp, sessionId, `(async () => {
@@ -467,6 +505,44 @@ async function main() {
     assert.equal(livePlanCheck.planTabActive, true);
     assert.ok(livePlanCheck.badge === 'POSTGRESQL JSON' || livePlanCheck.badge === 'POSTGRESQL TEXT', `unexpected plan badge: ${livePlanCheck.badge}`);
     assert.ok(livePlanCheck.cards >= 1, 'expected graphical plan cards from live PG EXPLAIN');
+
+    // Verify Est. Plan & Act. Plan buttons on SQL Server (TDS) tab render Showplan XML in <execution-plan>
+    const msUiPlanCheck = await evalJs(cdp, sessionId, `(async () => {
+      document.getElementById('btn-connect').click();
+      const form = document.getElementById('connect-form');
+      form.rowElement.setData({
+        dialect: 'sqlserver',
+        label: 'UI MSSQL',
+        host: '127.0.0.1',
+        port: '${msPort}',
+        user: 'sa',
+        password: 'pw',
+        database: 'master',
+        encrypt: 'disable',
+        dsn: ''
+      });
+      await form.submit();
+      await new Promise((r) => setTimeout(r, 300));
+      const ta = document.querySelector('.sql-textarea');
+      ta.value = "SELECT id, customer, amount FROM orders WHERE id = 1;";
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('btn-est-plan').click();
+      await new Promise((r) => setTimeout(r, 400));
+      const pv = document.getElementById('plan-viewer');
+      const estBadge = pv.shadowRoot.getElementById('badge-fmt')?.textContent || '';
+      const estCards = pv.shadowRoot.querySelectorAll('.ep-card').length;
+      document.getElementById('btn-act-plan').click();
+      await new Promise((r) => setTimeout(r, 400));
+      const actBadge = pv.shadowRoot.getElementById('badge-fmt')?.textContent || '';
+      const actCards = pv.shadowRoot.querySelectorAll('.ep-card').length;
+      const hasActualRows = (pv.shadowRoot.textContent || '').includes('Act');
+      return { estBadge, estCards, actBadge, actCards, hasActualRows };
+    })()`);
+    assert.equal(msUiPlanCheck.estBadge, 'SQL SERVER XML', `unexpected estBadge: ${msUiPlanCheck.estBadge}`);
+    assert.ok(msUiPlanCheck.estCards >= 2, `expected >= 2 Showplan cards for TDS Est. Plan, got ${msUiPlanCheck.estCards}`);
+    assert.equal(msUiPlanCheck.actBadge, 'SQL SERVER XML', `unexpected actBadge: ${msUiPlanCheck.actBadge}`);
+    assert.ok(msUiPlanCheck.actCards >= 2, `expected >= 2 Showplan cards for TDS Act. Plan, got ${msUiPlanCheck.actCards}`);
+    assert.equal(msUiPlanCheck.hasActualRows, true);
 
     console.log('5. Testing environment assignment/color (production red) & read-only lock/unlock enforcement...');
     const prodRoCheck = await evalJs(cdp, sessionId, `(async () => {
