@@ -1,0 +1,943 @@
+// psql_db: connection setup, target selection, URI/DSN building, and
+// dialect-specific catalog introspection for cmd/psql.
+//
+// Only this module imports postgres, sqlserver, oracle, pgwire, and tns;
+// the rest of psql works exclusively through sqldialect.Db and sqldialect.Rows.
+
+import "os"
+import "strings"
+import "url"
+import "sqldialect"
+import "postgres"
+import "sqlserver"
+import "oracle"
+import "pgwire"
+
+pub type Target = value closed {
+    Auto
+    Postgres
+    SqlServer
+    Oracle
+}
+
+pub type ConnectParams = record {
+    pub target: Target
+    pub dsn: str
+    pub host: str
+    pub port: int
+    pub user: str
+    pub password: str
+    pub dbname: str
+    pub hasHost: bool
+    pub hasPort: bool
+    pub hasUser: bool
+    pub hasPassword: bool
+    pub hasDbname: bool
+}
+
+pub type ConnHandle = record {
+    pub db: box sqldialect.Db
+    pub dialect: sqldialect.Dialect
+    pub dsn: str
+    pub host: str
+    pub port: int
+    pub user: str
+    pub dbname: str
+}
+
+pub type MetaQuery = value record {
+    pub title: str
+    pub sql: str
+}
+
+pub fn emptyConnectParams(): ConnectParams {
+    return ConnectParams{
+        target: Target.Auto,
+        dsn: "",
+        host: "",
+        port: 0,
+        user: "",
+        password: "",
+        dbname: "",
+        hasHost: false,
+        hasPort: false,
+        hasUser: false,
+        hasPassword: false,
+        hasDbname: false
+    }
+}
+
+pub fn parseTarget(s: &str): Result[Target, str] {
+    let low = strings.toLowerAscii(&(strings.trim(s)))
+    match low {
+        "auto", "" { return Ok(Target.Auto) }
+        "postgres", "pg", "postgresql" { return Ok(Target.Postgres) }
+        "sqlserver", "mssql", "tds", "tsql" { return Ok(Target.SqlServer) }
+        "oracle", "ora", "tns", "plsql" { return Ok(Target.Oracle) }
+        else { return Err("unknown target database \"" + s + "\" (expected postgres, sqlserver, or oracle)") }
+    }
+}
+
+pub fn dialectLabel(d: sqldialect.Dialect): str {
+    match d {
+        sqldialect.Dialect.Postgres { return "postgres" }
+        sqldialect.Dialect.SqlServer, sqldialect.Dialect.SqlServerOdbc { return "sqlserver" }
+        sqldialect.Dialect.Oracle { return "oracle" }
+        sqldialect.Dialect.Sqlite { return "sqlite" }
+    }
+}
+
+pub fn dialectDisplayName(d: sqldialect.Dialect): str {
+    match d {
+        sqldialect.Dialect.Postgres { return "PostgreSQL" }
+        sqldialect.Dialect.SqlServer, sqldialect.Dialect.SqlServerOdbc { return "SQL Server" }
+        sqldialect.Dialect.Oracle { return "Oracle" }
+        sqldialect.Dialect.Sqlite { return "SQLite" }
+    }
+}
+
+fn containsKeyCi(s: &str, key: &str): bool {
+    let low = strings.toLowerAscii(s)
+    return strings.indexOf(&low, key, 0) >= 0
+}
+
+fn looksLikeConnInfo(s: &str): bool {
+    if strings.indexOf(s, "://", 0) >= 0 { return true }
+    if strings.indexOf(s, "=", 0) >= 0 { return true }
+    if strings.indexOf(s, ";", 0) >= 0 { return true }
+    return false
+}
+
+pub fn detectTarget(p: &ConnectParams): Target {
+    if p.target != Target.Auto { return p.target }
+    let candidate = if len(p.dsn) > 0 { p.dsn.clone() } else if p.hasDbname { p.dbname.clone() } else { "" }
+    let low = strings.toLowerAscii(&(strings.trim(&candidate)))
+    if strings.startsWith(&low, "postgres://") || strings.startsWith(&low, "postgresql://") {
+        return Target.Postgres
+    }
+    if strings.startsWith(&low, "sqlserver://") || strings.startsWith(&low, "mssql://") {
+        return Target.SqlServer
+    }
+    if strings.startsWith(&low, "oracle://") || strings.startsWith(&low, "tcps://") {
+        return Target.Oracle
+    }
+    if len(candidate) > 0 && looksLikeConnInfo(&candidate) {
+        if containsKeyCi(&low, "initial catalog=") || containsKeyCi(&low, "database=") ||
+           containsKeyCi(&low, "packet size=") || containsKeyCi(&low, "applicationintent=") ||
+           containsKeyCi(&low, "multisubnetfailover=") {
+            return Target.SqlServer
+        }
+        if containsKeyCi(&low, "fetch size=") || containsKeyCi(&low, "ca file=") ||
+           containsKeyCi(&low, "server certificate name=") || containsKeyCi(&low, "(description=") {
+            return Target.Oracle
+        }
+        if containsKeyCi(&low, "data source=") {
+            if strings.indexOf(&low, "/", 0) >= 0 { return Target.Oracle }
+            return Target.SqlServer
+        }
+        if containsKeyCi(&low, "server=") {
+            return Target.SqlServer
+        }
+        if containsKeyCi(&low, "host=") || containsKeyCi(&low, "dbname=") || containsKeyCi(&low, "sslmode=") {
+            return Target.Postgres
+        }
+    }
+    if p.hasPort {
+        if p.port == 1433 { return Target.SqlServer }
+        if p.port == 1521 { return Target.Oracle }
+    }
+    return Target.Postgres
+}
+
+// ---------------------------------------------------------------- URI parsing
+
+type ParsedUri = value record {
+    scheme: str
+    user: str
+    password: str
+    host: str
+    port: int
+    path: str
+    query: str
+    hasUser: bool
+    hasPassword: bool
+    hasHost: bool
+    hasPort: bool
+}
+
+fn decodePct(s: &str): str {
+    return match url.decode(s) {
+        Ok(x) { x }
+        Err(_) { s.clone() }
+    }
+}
+
+// Parses scheme://[user[:pass]@]host[:port][/path][?query] for sqlserver:// and oracle://.
+fn parseDbUri(raw: &str): Option[ParsedUri] {
+    let idx = strings.indexOf(raw, "://", 0)
+    if idx <= 0 { return None }
+    let scheme = strings.toLowerAscii(&raw[0..idx])
+    var rest = raw[idx + 3..]
+    var query = ""
+    let qPos = strings.indexOfByte(&rest, '?', 0)
+    if qPos >= 0 {
+        query = rest[qPos + 1..].clone()
+        rest = rest[0..qPos]
+    }
+    var path = ""
+    let sPos = strings.indexOfByte(&rest, '/', 0)
+    if sPos >= 0 {
+        path = decodePct(&rest[sPos + 1..])
+        rest = rest[0..sPos]
+    }
+    var user = ""
+    var password = ""
+    var hasUser = false
+    var hasPassword = false
+    let atPos = strings.lastIndexOfByte(&rest, '@')
+    if atPos >= 0 {
+        let auth = rest[0..atPos]
+        rest = rest[atPos + 1..]
+        let cPos = strings.indexOfByte(&auth, ':', 0)
+        if cPos >= 0 {
+            user = decodePct(&auth[0..cPos])
+            password = decodePct(&auth[cPos + 1..])
+            hasUser = true
+            hasPassword = true
+        } else {
+            user = decodePct(&auth)
+            hasUser = true
+        }
+    }
+    var host = ""
+    var port = 0
+    var hasHost = false
+    var hasPort = false
+    if len(rest) > 0 {
+        if rest[0] == '[' {
+            let close = strings.indexOfByte(&rest, ']', 1)
+            if close > 0 {
+                host = rest[0..close + 1].clone()
+                hasHost = true
+                if close + 1 < len(rest) && rest[close + 1] == ':' {
+                    match strings.parseIntOpt(&rest[close + 2..]) {
+                        Some(n) { port = n; hasPort = true }
+                        None {}
+                    }
+                }
+            } else {
+                host = rest.clone()
+                hasHost = true
+            }
+        } else {
+            let cPos = strings.lastIndexOfByte(&rest, ':')
+            if cPos >= 0 {
+                host = rest[0..cPos].clone()
+                hasHost = len(host) > 0
+                match strings.parseIntOpt(&rest[cPos + 1..]) {
+                    Some(n) { port = n; hasPort = true }
+                    None {}
+                }
+            } else {
+                host = rest.clone()
+                hasHost = len(host) > 0
+            }
+        }
+    }
+    return Some(ParsedUri{
+        scheme: scheme, user: user, password: password, host: host, port: port,
+        path: path, query: query, hasUser: hasUser, hasPassword: hasPassword,
+        hasHost: hasHost, hasPort: hasPort
+    })
+}
+
+fn quoteLibpq(v: &str): str {
+    var b = "'"
+    for i in 0..len(v) {
+        let c = v[i]
+        if c == '\'' || c == '\\' { b.addByte('\\') }
+        b.addByte(c)
+    }
+    b.addByte('\'')
+    return b
+}
+
+fn quoteSemiVal(v: &str): str {
+    if strings.indexOfByte(v, ';', 0) < 0 && strings.indexOfByte(v, '{', 0) < 0 &&
+       strings.indexOfByte(v, '}', 0) < 0 && strings.indexOfByte(v, ' ', 0) < 0 {
+        return v.clone()
+    }
+    var b = "{"
+    for i in 0..len(v) {
+        let c = v[i]
+        if c == '}' { b += "}}" } else { b.addByte(c) }
+    }
+    b += "}"
+    return b
+}
+
+fn appendSemiKv(dst: mut &str, key: &str, val: &str) {
+    if len(val) == 0 { return }
+    if len(dst) > 0 && dst[len(dst) - 1] != ';' { dst += ";" }
+    dst += key
+    dst += "="
+    dst += &(quoteSemiVal(val))
+}
+
+fn appendLibpqKv(dst: mut &str, key: &str, val: &str) {
+    if len(val) == 0 { return }
+    if len(dst) > 0 { dst += " " }
+    dst += key
+    dst += "="
+    dst += &(quoteLibpq(val))
+}
+
+fn buildPostgresDsn(p: &ConnectParams): str {
+    let base = if len(p.dsn) > 0 {
+        p.dsn.clone()
+    } else if p.hasDbname && looksLikeConnInfo(&p.dbname) {
+        p.dbname.clone()
+    } else {
+        os.envOr("LXL_PG_DSN", "")
+    }
+    var out = base
+    if len(out) > 0 && strings.indexOf(&out, "://", 0) >= 0 {
+        return out
+    }
+    if p.hasHost { appendLibpqKv(mut &out, "host", &p.host) }
+    if p.hasPort { appendLibpqKv(mut &out, "port", &(p.port.toStr())) }
+    if p.hasUser { appendLibpqKv(mut &out, "user", &p.user) }
+    if p.hasPassword { appendLibpqKv(mut &out, "password", &p.password) }
+    if p.hasDbname && !looksLikeConnInfo(&p.dbname) { appendLibpqKv(mut &out, "dbname", &p.dbname) }
+    return out
+}
+
+fn buildSqlServerDsn(p: &ConnectParams): str {
+    let base = if len(p.dsn) > 0 {
+        p.dsn.clone()
+    } else if p.hasDbname && looksLikeConnInfo(&p.dbname) {
+        p.dbname.clone()
+    } else {
+        ""
+    }
+    if len(base) > 0 {
+        match parseDbUri(&base) {
+            Some(u) {
+                var out = ""
+                let host = if p.hasHost { p.host.clone() } else if u.hasHost { u.host.clone() } else { "127.0.0.1" }
+                let port = if p.hasPort { p.port } else if u.hasPort { u.port } else { 1433 }
+                appendSemiKv(mut &out, "Server", &(host + "," + port.toStr()))
+                let db = if p.hasDbname && !looksLikeConnInfo(&p.dbname) { p.dbname.clone() } else { u.path.clone() }
+                if len(db) > 0 { appendSemiKv(mut &out, "Database", &db) }
+                let user = if p.hasUser { p.user.clone() } else if u.hasUser { u.user.clone() } else { os.envOr("MSSQL_USER", os.userName()) }
+                appendSemiKv(mut &out, "UID", &user)
+                let pwd = if p.hasPassword { p.password.clone() } else if u.hasPassword { u.password.clone() } else { os.envOr("MSSQL_PASSWORD", "") }
+                if len(pwd) > 0 { appendSemiKv(mut &out, "PWD", &pwd) }
+                var hasEncrypt = false
+                if len(u.query) > 0 {
+                    for part in strings.split(&u.query, "&") {
+                        match strings.cut(&part, "=") {
+                            Some(c) {
+                                let k = decodePct(c.before)
+                                let v = decodePct(c.after)
+                                if strings.equalFoldAscii(&k, "encrypt") { hasEncrypt = true }
+                                appendSemiKv(mut &out, &k, &v)
+                            }
+                            None {}
+                        }
+                    }
+                }
+                if !hasEncrypt { appendSemiKv(mut &out, "Encrypt", "optional") }
+                return out
+            }
+            None {
+                var out = base
+                if p.hasHost {
+                    let srv = if p.hasPort { p.host + "," + p.port.toStr() } else { p.host.clone() }
+                    appendSemiKv(mut &out, "Server", &srv)
+                }
+                if p.hasDbname && !looksLikeConnInfo(&p.dbname) { appendSemiKv(mut &out, "Database", &p.dbname) }
+                if p.hasUser { appendSemiKv(mut &out, "UID", &p.user) }
+                if p.hasPassword { appendSemiKv(mut &out, "PWD", &p.password) }
+                return out
+            }
+        }
+    }
+    let envDsn = os.envOr("LXL_MSSQL_DSN", "")
+    if len(envDsn) > 0 && !p.hasHost && !p.hasPort && !p.hasUser && !p.hasDbname && !p.hasPassword {
+        return envDsn
+    }
+    var out = ""
+    let host = if p.hasHost { p.host.clone() } else { os.envOr("PGHOST", "127.0.0.1") }
+    let port = if p.hasPort { p.port } else { 1433 }
+    appendSemiKv(mut &out, "Server", &(host + "," + port.toStr()))
+    if p.hasDbname && !looksLikeConnInfo(&p.dbname) { appendSemiKv(mut &out, "Database", &p.dbname) }
+    let user = if p.hasUser { p.user.clone() } else { os.envOr("MSSQL_USER", os.envOr("PGUSER", os.userName())) }
+    appendSemiKv(mut &out, "UID", &user)
+    let pwd = if p.hasPassword { p.password.clone() } else { os.envOr("MSSQL_PASSWORD", os.envOr("PGPASSWORD", "")) }
+    if len(pwd) > 0 { appendSemiKv(mut &out, "PWD", &pwd) }
+    appendSemiKv(mut &out, "Encrypt", "optional")
+    appendSemiKv(mut &out, "TrustServerCertificate", "yes")
+    return out
+}
+
+fn buildOracleDsn(p: &ConnectParams): str {
+    let base = if len(p.dsn) > 0 {
+        p.dsn.clone()
+    } else if p.hasDbname && looksLikeConnInfo(&p.dbname) {
+        p.dbname.clone()
+    } else {
+        ""
+    }
+    if len(base) > 0 {
+        match parseDbUri(&base) {
+            Some(u) {
+                var out = ""
+                let host = if p.hasHost { p.host.clone() } else if u.hasHost { u.host.clone() } else { "127.0.0.1" }
+                let port = if p.hasPort { p.port } else if u.hasPort { u.port } else { 1521 }
+                let svc = if len(u.path) > 0 { u.path.clone() } else if p.hasDbname && !looksLikeConnInfo(&p.dbname) { p.dbname.clone() } else { "FREEPDB1" }
+                let ds = (if u.scheme == "tcps" { "tcps://" } else { "" }) + host + ":" + port.toStr() + "/" + svc
+                appendSemiKv(mut &out, "Data Source", &ds)
+                let user = if p.hasUser { p.user.clone() } else if u.hasUser { u.user.clone() } else { os.envOr("ORACLE_USER", os.userName()) }
+                appendSemiKv(mut &out, "User Id", &user)
+                let pwd = if p.hasPassword { p.password.clone() } else if u.hasPassword { u.password.clone() } else { os.envOr("ORACLE_PASSWORD", "") }
+                if len(pwd) > 0 { appendSemiKv(mut &out, "Password", &pwd) }
+                if len(u.query) > 0 {
+                    for part in strings.split(&u.query, "&") {
+                        match strings.cut(&part, "=") {
+                            Some(c) {
+                                let k = decodePct(c.before)
+                                let v = decodePct(c.after)
+                                appendSemiKv(mut &out, &k, &v)
+                            }
+                            None {}
+                        }
+                    }
+                }
+                return out
+            }
+            None {
+                var out = base
+                if p.hasHost || p.hasPort {
+                    let host = if p.hasHost { p.host.clone() } else { "127.0.0.1" }
+                    let port = if p.hasPort { p.port } else { 1521 }
+                    let svc = if p.hasDbname && !looksLikeConnInfo(&p.dbname) { p.dbname.clone() } else { "FREEPDB1" }
+                    appendSemiKv(mut &out, "Data Source", &(host + ":" + port.toStr() + "/" + svc))
+                }
+                if p.hasUser { appendSemiKv(mut &out, "User Id", &p.user) }
+                if p.hasPassword { appendSemiKv(mut &out, "Password", &p.password) }
+                return out
+            }
+        }
+    }
+    let envDsn = os.envOr("LXL_ORACLE_DSN", os.envOr("ORACLE_TEST_DSN", ""))
+    if len(envDsn) > 0 && !p.hasHost && !p.hasPort && !p.hasUser && !p.hasDbname && !p.hasPassword {
+        return envDsn
+    }
+    var out = ""
+    let host = if p.hasHost { p.host.clone() } else { os.envOr("PGHOST", "127.0.0.1") }
+    let port = if p.hasPort { p.port } else { 1521 }
+    let svc = if p.hasDbname && !looksLikeConnInfo(&p.dbname) { p.dbname.clone() } else { "FREEPDB1" }
+    appendSemiKv(mut &out, "Data Source", &(host + ":" + port.toStr() + "/" + svc))
+    let user = if p.hasUser { p.user.clone() } else { os.envOr("ORACLE_USER", os.envOr("PGUSER", os.userName())) }
+    appendSemiKv(mut &out, "User Id", &user)
+    let pwd = if p.hasPassword { p.password.clone() } else { os.envOr("ORACLE_PASSWORD", os.envOr("PGPASSWORD", "")) }
+    if len(pwd) > 0 { appendSemiKv(mut &out, "Password", &pwd) }
+    return out
+}
+
+pub fn connect(p: &ConnectParams, w: Where): Result[ConnHandle, sqldialect.DbError] {
+    let t = detectTarget(p)
+    match t {
+        Target.Postgres, Target.Auto {
+            let dsn = buildPostgresDsn(p)
+            let cfg = try pgwire.parseConfig(&dsn)
+            let host = if len(cfg.endpoints) > 0 { cfg.endpoints[0].host.clone() } else { "" }
+            let port = if len(cfg.endpoints) > 0 { cfg.endpoints[0].port } else { 5432 }
+            let user = cfg.user.clone()
+            let dbname = cfg.dbname.clone()
+            let conn = try postgres.connect(&dsn, w)
+            return Ok(ConnHandle{
+                db: conn, dialect: sqldialect.Dialect.Postgres, dsn: dsn,
+                host: host, port: port, user: user, dbname: dbname
+            })
+        }
+        Target.SqlServer {
+            let dsn = buildSqlServerDsn(p)
+            let st = try sqlserver.parseConnString(&dsn)
+            let host = st.config.host.clone()
+            let port = st.config.port
+            let user = st.config.user.clone()
+            let dbname = if len(st.config.database) > 0 { st.config.database.clone() } else { "master" }
+            let conn = try sqlserver.connectWith(&st, w)
+            let actualDb = conn.database()
+            return Ok(ConnHandle{
+                db: conn, dialect: sqldialect.Dialect.SqlServer, dsn: dsn,
+                host: host, port: port, user: user,
+                dbname: if len(actualDb) > 0 { actualDb } else { dbname }
+            })
+        }
+        Target.Oracle {
+            let dsn = buildOracleDsn(p)
+            let st = try oracle.parseConnString(&dsn)
+            let host = st.config.host.clone()
+            let port = st.config.port
+            let user = st.config.user.clone()
+            let dbname = st.config.service.clone()
+            let conn = try oracle.connectWith(&st, w)
+            return Ok(ConnHandle{
+                db: conn, dialect: sqldialect.Dialect.Oracle, dsn: dsn,
+                host: host, port: port, user: user, dbname: dbname
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------- dialect helpers
+
+pub fn beginSql(d: sqldialect.Dialect): str {
+    match d {
+        sqldialect.Dialect.Postgres, sqldialect.Dialect.Sqlite { return "BEGIN" }
+        sqldialect.Dialect.SqlServer, sqldialect.Dialect.SqlServerOdbc { return "BEGIN TRANSACTION" }
+        sqldialect.Dialect.Oracle { return "SET TRANSACTION READ WRITE" }
+    }
+}
+
+pub fn commitSql(d: sqldialect.Dialect): str { return "COMMIT" }
+
+pub fn rollbackSql(d: sqldialect.Dialect): str { return "ROLLBACK" }
+
+// Whether sql starts a PL/SQL block in Oracle that must keep its trailing ';'
+// and wait for '/' (or an unmatched END;).
+pub fn isOraclePlsqlStart(sql: &str): bool {
+    let trimmed = skipWsAndComments(sql)
+    let up = strings.toUpperAscii(&trimmed)
+    if startsWord(&up, "BEGIN") || startsWord(&up, "DECLARE") { return true }
+    if startsWord(&up, "CREATE") {
+        let rest = skipWsAndComments(&up[6..])
+        var after = rest
+        if startsWord(&after, "OR") {
+            let r1 = skipWsAndComments(&after[2..])
+            if startsWord(&r1, "REPLACE") {
+                after = skipWsAndComments(&r1[7..])
+            }
+        }
+        if startsWord(&after, "PROCEDURE") || startsWord(&after, "FUNCTION") ||
+           startsWord(&after, "TRIGGER") || startsWord(&after, "PACKAGE") {
+            return true
+        }
+    }
+    return false
+}
+
+fn isIdentByte(c: byte): bool {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '$'
+}
+
+fn startsWord(s: &str, word: &str): bool {
+    if !strings.startsWith(s, word) { return false }
+    if len(s) == len(word) { return true }
+    return !isIdentByte(s[len(word)])
+}
+
+pub fn skipWsAndComments(s: &str): str {
+    var i = 0
+    let n = len(s)
+    while i < n {
+        let c = s[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            i += 1
+        } else if c == '-' && i + 1 < n && s[i + 1] == '-' {
+            i += 2
+            while i < n && s[i] != '\n' { i += 1 }
+        } else if c == '/' && i + 1 < n && s[i + 1] == '*' {
+            i += 2
+            while i + 1 < n && !(s[i] == '*' && s[i + 1] == '/') { i += 1 }
+            if i + 1 < n { i += 2 } else { i = n }
+        } else {
+            break
+        }
+    }
+    return s[i..].clone()
+}
+
+// ---------------------------------------------------------------- catalog introspection (\d, \l, \dn, \du, \df)
+
+fn escSqlLit(s: &str): str {
+    var out = ""
+    for i in 0..len(s) {
+        let c = s[i]
+        if c == '\'' { out += "''" } else { out.addByte(c) }
+    }
+    return out
+}
+
+type SchemaName = value record {
+    schema: str
+    name: str
+}
+
+// Splits optional "schema.name" into SchemaName.
+fn splitSchemaName(pattern: &str): SchemaName {
+    let t = strings.trim(pattern)
+    match strings.cut(&t, ".") {
+        Some(c) { return SchemaName{schema: unquoteIdent(c.before), name: unquoteIdent(c.after)} }
+        None { return SchemaName{schema: "", name: unquoteIdent(&t)} }
+    }
+}
+
+fn unquoteIdent(s: &str): str {
+    let t = strings.trim(s)
+    if len(t) >= 2 && ((t[0] == '"' && t[len(t) - 1] == '"') || (t[0] == '[' && t[len(t) - 1] == ']')) {
+        return t[1..len(t) - 1].clone()
+    }
+    return t
+}
+
+fn hasWildcards(s: &str): bool {
+    return strings.indexOfAny(s, "*?", 0) >= 0
+}
+
+fn toSqlLike(s: &str): str {
+    var out = ""
+    for i in 0..len(s) {
+        let c = s[i]
+        if c == '*' { out.addByte('%') }
+        else if c == '?' { out.addByte('_') }
+        else if c == '%' || c == '_' || c == '\\' {
+            out.addByte('\\')
+            out.addByte(c)
+        } else {
+            out.addByte(c)
+        }
+    }
+    return out
+}
+
+fn patternPred(col: &str, val: &str, prefix: &str): str {
+    if hasWildcards(val) {
+        let lk = toSqlLike(val)
+        return col + " LIKE " + prefix + "'" + escSqlLit(&lk) + "' ESCAPE '\\'"
+    }
+    return col + " = " + prefix + "'" + escSqlLit(val) + "'"
+}
+
+fn pgRelationsSql(kinds: &str, pattern: &str, plus: bool): str {
+    var cond = "n.nspname NOT IN ('pg_catalog', 'information_schema') AND c.relkind IN (" + kinds + ")"
+    if len(pattern) > 0 {
+        let sn = splitSchemaName(pattern)
+        if len(sn.schema) > 0 {
+            cond += " AND " + patternPred("n.nspname", &sn.schema, "") + " AND " + patternPred("c.relname", &sn.name, "")
+        } else {
+            cond += " AND " + patternPred("c.relname", &sn.name, "")
+        }
+    }
+    let extra = if plus {
+        ", pg_catalog.pg_size_pretty(pg_catalog.pg_table_size(c.oid)) AS \"Size\", " +
+        "COALESCE(pg_catalog.obj_description(c.oid, 'pg_class'), '') AS \"Description\""
+    } else {
+        ""
+    }
+    return "SELECT n.nspname AS \"Schema\", c.relname AS \"Name\", " +
+           "CASE c.relkind WHEN 'r' THEN 'table' WHEN 'p' THEN 'partitioned table' " +
+           "WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' " +
+           "WHEN 'S' THEN 'sequence' WHEN 'f' THEN 'foreign table' ELSE c.relkind::text END AS \"Type\", " +
+           "pg_catalog.pg_get_userbyid(c.relowner) AS \"Owner\"" + extra + " " +
+           "FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace " +
+           "WHERE " + cond + " ORDER BY 1, 2"
+}
+
+fn mssqlRelationsSql(typeList: &str, pattern: &str, plus: bool): str {
+    var cond = "o.is_ms_shipped = 0 AND o.type IN (" + typeList + ")"
+    if len(pattern) > 0 {
+        let sn = splitSchemaName(pattern)
+        if len(sn.schema) > 0 {
+            cond += " AND " + patternPred("s.name", &sn.schema, "N") + " AND " + patternPred("o.name", &sn.name, "N")
+        } else {
+            cond += " AND " + patternPred("o.name", &sn.name, "N")
+        }
+    }
+    let extra = if plus {
+        ", o.create_date AS [Created], o.modify_date AS [Modified]"
+    } else {
+        ""
+    }
+    return "SELECT s.name AS [Schema], o.name AS [Name], " +
+           "CASE o.type WHEN 'U' THEN 'table' WHEN 'V' THEN 'view' WHEN 'SO' THEN 'sequence' ELSE o.type_desc END AS [Type], " +
+           "COALESCE(dp.name, '') AS [Owner]" + extra + " " +
+           "FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id " +
+           "LEFT JOIN sys.database_principals dp ON dp.principal_id = COALESCE(o.principal_id, s.principal_id) " +
+           "WHERE " + cond + " ORDER BY 1, 2"
+}
+
+fn oracleRelationsSql(types: &str, pattern: &str, plus: bool): str {
+    var cond = "object_type IN (" + types + ")"
+    let extra = if plus { ", status AS \"Status\", created AS \"Created\"" } else { "" }
+    if len(pattern) > 0 {
+        let sn = splitSchemaName(pattern)
+        let upNm = strings.toUpperAscii(&sn.name)
+        if len(sn.schema) > 0 {
+            let upSch = strings.toUpperAscii(&sn.schema)
+            return "SELECT owner AS \"Schema\", object_name AS \"Name\", LOWER(object_type) AS \"Type\", owner AS \"Owner\"" + extra + " " +
+                   "FROM all_objects WHERE " + cond + " AND " + patternPred("owner", &upSch, "") +
+                   " AND " + patternPred("object_name", &upNm, "") + " ORDER BY 1, 2"
+        }
+        return "SELECT USER AS \"Schema\", object_name AS \"Name\", LOWER(object_type) AS \"Type\", USER AS \"Owner\"" + extra + " " +
+               "FROM user_objects WHERE " + cond + " AND " + patternPred("object_name", &upNm, "") + " ORDER BY 1, 2"
+    }
+    return "SELECT USER AS \"Schema\", object_name AS \"Name\", LOWER(object_type) AS \"Type\", USER AS \"Owner\"" + extra + " " +
+           "FROM user_objects WHERE " + cond + " ORDER BY 2"
+}
+
+pub fn introspectQueries(d: sqldialect.Dialect, baseCmd: &str, arg: &str, plus: bool): Result[[]MetaQuery, str] {
+    let cmd = strings.toLowerAscii(baseCmd)
+    let pat = strings.trim(arg)
+    match d {
+        sqldialect.Dialect.Postgres {
+            if cmd == "l" {
+                let extra = if plus {
+                    ", CASE WHEN d.datallowconn AND NOT d.datistemplate THEN pg_catalog.pg_size_pretty(pg_catalog.pg_database_size(d.datname)) ELSE '' END AS \"Size\", " +
+                    "COALESCE(pg_catalog.shobj_description(d.oid, 'pg_database'), '') AS \"Description\""
+                } else {
+                    ""
+                }
+                return Ok([MetaQuery{
+                    title: "List of databases",
+                    sql: "SELECT d.datname AS \"Name\", pg_catalog.pg_get_userbyid(d.datdba) AS \"Owner\", " +
+                         "pg_catalog.pg_encoding_to_char(d.encoding) AS \"Encoding\"" + extra + " " +
+                         "FROM pg_catalog.pg_database d ORDER BY 1"
+                }])
+            }
+            if cmd == "dn" {
+                let extra = if plus { ", COALESCE(pg_catalog.obj_description(n.oid, 'pg_namespace'), '') AS \"Description\"" } else { "" }
+                return Ok([MetaQuery{
+                    title: "List of schemas",
+                    sql: "SELECT n.nspname AS \"Name\", pg_catalog.pg_get_userbyid(n.nspowner) AS \"Owner\"" + extra + " " +
+                         "FROM pg_catalog.pg_namespace n WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' ORDER BY 1"
+                }])
+            }
+            if cmd == "du" || cmd == "dg" {
+                let extra = if plus { ", COALESCE(pg_catalog.shobj_description(r.oid, 'pg_authid'), '') AS \"Description\"" } else { "" }
+                return Ok([MetaQuery{
+                    title: "List of roles",
+                    sql: "SELECT r.rolname AS \"Role name\", r.rolsuper AS \"Superuser\", r.rolcreaterole AS \"Create role\", " +
+                         "r.rolcreatedb AS \"Create DB\", r.rolcanlogin AS \"Login\"" + extra + " " +
+                         "FROM pg_catalog.pg_roles r ORDER BY 1"
+                }])
+            }
+            if cmd == "df" {
+                let extra = if plus { ", COALESCE(pg_catalog.obj_description(p.oid, 'pg_proc'), '') AS \"Description\"" } else { "" }
+                return Ok([MetaQuery{
+                    title: "List of functions",
+                    sql: "SELECT n.nspname AS \"Schema\", p.proname AS \"Name\", " +
+                         "pg_catalog.pg_get_function_result(p.oid) AS \"Result data type\", " +
+                         "pg_catalog.pg_get_function_arguments(p.oid) AS \"Argument data types\"" + extra + " " +
+                         "FROM pg_catalog.pg_proc p LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace " +
+                         "WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') ORDER BY 1, 2"
+                }])
+            }
+            if cmd == "dt" {
+                return Ok([MetaQuery{title: "List of relations", sql: pgRelationsSql("'r', 'p'", &pat, plus)}])
+            }
+            if cmd == "dv" {
+                return Ok([MetaQuery{title: "List of relations", sql: pgRelationsSql("'v', 'm'", &pat, plus)}])
+            }
+            if cmd == "di" {
+                return Ok([MetaQuery{title: "List of relations", sql: pgRelationsSql("'i'", &pat, plus)}])
+            }
+            if cmd == "ds" {
+                return Ok([MetaQuery{title: "List of relations", sql: pgRelationsSql("'S'", &pat, plus)}])
+            }
+            if cmd == "d" {
+                if len(pat) == 0 || hasWildcards(&pat) {
+                    return Ok([MetaQuery{title: "List of relations", sql: pgRelationsSql("'r', 'p', 'v', 'm', 'S', 'f'", &pat, plus)}])
+                }
+                let sn = splitSchemaName(&pat)
+                var schCond = "n.nspname NOT IN ('pg_catalog', 'information_schema')"
+                if len(sn.schema) > 0 { schCond = "n.nspname = '" + escSqlLit(&sn.schema) + "'" }
+                let extra = if plus {
+                    ", CASE a.attstorage WHEN 'p' THEN 'plain' WHEN 'e' THEN 'external' WHEN 'm' THEN 'main' WHEN 'x' THEN 'extended' ELSE '' END AS \"Storage\", " +
+                    "COALESCE(pg_catalog.col_description(a.attrelid, a.attnum), '') AS \"Description\""
+                } else {
+                    ""
+                }
+                let colsSql = "SELECT a.attname AS \"Column\", pg_catalog.format_type(a.atttypid, a.atttypmod) AS \"Type\", " +
+                              "CASE WHEN a.attnotnull THEN 'not null' ELSE '' END AS \"Nullable\", " +
+                              "COALESCE(pg_catalog.pg_get_expr(ad.adbin, ad.adrelid), '') AS \"Default\"" + extra + " " +
+                              "FROM pg_catalog.pg_attribute a " +
+                              "JOIN pg_catalog.pg_class c ON c.oid = a.attrelid " +
+                              "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace " +
+                              "LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum " +
+                              "WHERE a.attnum > 0 AND NOT a.attisdropped AND " + schCond +
+                              " AND c.relname = '" + escSqlLit(&sn.name) + "' ORDER BY a.attnum"
+                return Ok([MetaQuery{title: "Table \"" + pat + "\"", sql: colsSql}])
+            }
+        }
+        sqldialect.Dialect.SqlServer, sqldialect.Dialect.SqlServerOdbc {
+            if cmd == "l" {
+                let extra = if plus { ", compatibility_level AS [Compatibility], recovery_model_desc AS [Recovery]" } else { "" }
+                return Ok([MetaQuery{
+                    title: "List of databases",
+                    sql: "SELECT name AS [Name], SUSER_SNAME(owner_sid) AS [Owner], collation_name AS [Collation], state_desc AS [State]" + extra + " " +
+                         "FROM sys.databases ORDER BY name"
+                }])
+            }
+            if cmd == "dn" {
+                return Ok([MetaQuery{
+                    title: "List of schemas",
+                    sql: "SELECT s.name AS [Name], COALESCE(dp.name, '') AS [Owner] FROM sys.schemas s " +
+                         "LEFT JOIN sys.database_principals dp ON dp.principal_id = s.principal_id " +
+                         "WHERE s.schema_id < 16384 AND s.name NOT IN ('sys', 'INFORMATION_SCHEMA', 'guest') ORDER BY s.name"
+                }])
+            }
+            if cmd == "du" || cmd == "dg" {
+                return Ok([MetaQuery{
+                    title: "List of database principals",
+                    sql: "SELECT name AS [Role name], type_desc AS [Type], default_schema_name AS [Default Schema] " +
+                         "FROM sys.database_principals WHERE type IN ('S', 'U', 'G', 'R') ORDER BY name"
+                }])
+            }
+            if cmd == "df" {
+                let extra = if plus { ", o.create_date AS [Created], o.modify_date AS [Modified]" } else { "" }
+                return Ok([MetaQuery{
+                    title: "List of functions and procedures",
+                    sql: "SELECT s.name AS [Schema], o.name AS [Name], o.type_desc AS [Type]" + extra + " " +
+                         "FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id " +
+                         "WHERE o.is_ms_shipped = 0 AND o.type IN ('P', 'FN', 'IF', 'TF') ORDER BY 1, 2"
+                }])
+            }
+            if cmd == "dt" {
+                return Ok([MetaQuery{title: "List of relations", sql: mssqlRelationsSql("'U'", &pat, plus)}])
+            }
+            if cmd == "dv" {
+                return Ok([MetaQuery{title: "List of relations", sql: mssqlRelationsSql("'V'", &pat, plus)}])
+            }
+            if cmd == "di" {
+                let extra = if plus { ", i.is_primary_key AS [PK], i.filter_definition AS [Filter]" } else { "" }
+                return Ok([MetaQuery{
+                    title: "List of indexes",
+                    sql: "SELECT s.name AS [Schema], t.name AS [Table], i.name AS [Index], i.type_desc AS [Type], " +
+                         "CASE WHEN i.is_unique = 1 THEN 'yes' ELSE 'no' END AS [Unique]" + extra + " " +
+                         "FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id " +
+                         "JOIN sys.schemas s ON s.schema_id = t.schema_id " +
+                         "WHERE i.name IS NOT NULL AND t.is_ms_shipped = 0 ORDER BY 1, 2, 3"
+                }])
+            }
+            if cmd == "ds" {
+                return Ok([MetaQuery{title: "List of sequences", sql: mssqlRelationsSql("'SO'", &pat, plus)}])
+            }
+            if cmd == "d" {
+                if len(pat) == 0 || hasWildcards(&pat) {
+                    return Ok([MetaQuery{title: "List of relations", sql: mssqlRelationsSql("'U', 'V', 'SO'", &pat, plus)}])
+                }
+                let sn = splitSchemaName(&pat)
+                let schName = if len(sn.schema) > 0 { sn.schema.clone() } else { "dbo" }
+                let extra = if plus { ", COALESCE(COLLATION_NAME, '') AS [Collation]" } else { "" }
+                let colsSql = "SELECT COLUMN_NAME AS [Column], " +
+                              "DATA_TYPE + CASE " +
+                              "WHEN CHARACTER_MAXIMUM_LENGTH = -1 THEN '(max)' " +
+                              "WHEN CHARACTER_MAXIMUM_LENGTH IS NOT NULL THEN '(' + CAST(CHARACTER_MAXIMUM_LENGTH AS varchar(16)) + ')' " +
+                              "WHEN DATA_TYPE IN ('decimal', 'numeric') THEN '(' + CAST(NUMERIC_PRECISION AS varchar(8)) + ',' + CAST(NUMERIC_SCALE AS varchar(8)) + ')' " +
+                              "ELSE '' END AS [Type], " +
+                              "CASE WHEN IS_NULLABLE = 'NO' THEN 'not null' ELSE '' END AS [Nullable], " +
+                              "COALESCE(COLUMN_DEFAULT, '') AS [Default]" + extra + " " +
+                              "FROM INFORMATION_SCHEMA.COLUMNS " +
+                              "WHERE TABLE_SCHEMA = N'" + escSqlLit(&schName) + "' AND TABLE_NAME = N'" + escSqlLit(&sn.name) + "' " +
+                              "ORDER BY ORDINAL_POSITION"
+                return Ok([MetaQuery{title: "Table \"" + schName + "." + sn.name + "\"", sql: colsSql}])
+            }
+        }
+        sqldialect.Dialect.Oracle {
+            if cmd == "l" {
+                return Ok([MetaQuery{
+                    title: "Database information",
+                    sql: "SELECT SYS_CONTEXT('USERENV', 'DB_NAME') AS \"Name\", " +
+                         "SYS_CONTEXT('USERENV', 'CON_NAME') AS \"Container\", " +
+                         "USER AS \"Current User\" FROM DUAL"
+                }])
+            }
+            if cmd == "dn" {
+                return Ok([MetaQuery{
+                    title: "List of schemas",
+                    sql: "SELECT username AS \"Name\", account_status AS \"Status\" FROM all_users ORDER BY username"
+                }])
+            }
+            if cmd == "du" || cmd == "dg" {
+                return Ok([MetaQuery{
+                    title: "List of users",
+                    sql: "SELECT username AS \"User name\", account_status AS \"Status\", created AS \"Created\" FROM all_users ORDER BY username"
+                }])
+            }
+            if cmd == "df" {
+                let extra = if plus { ", created AS \"Created\"" } else { "" }
+                return Ok([MetaQuery{
+                    title: "List of functions and procedures",
+                    sql: "SELECT object_name AS \"Name\", object_type AS \"Type\", status AS \"Status\"" + extra + " " +
+                         "FROM user_objects WHERE object_type IN ('FUNCTION', 'PROCEDURE', 'PACKAGE') ORDER BY 1"
+                }])
+            }
+            if cmd == "dt" {
+                return Ok([MetaQuery{title: "List of relations", sql: oracleRelationsSql("'TABLE'", &pat, plus)}])
+            }
+            if cmd == "dv" {
+                return Ok([MetaQuery{title: "List of relations", sql: oracleRelationsSql("'VIEW'", &pat, plus)}])
+            }
+            if cmd == "di" {
+                return Ok([MetaQuery{title: "List of indexes", sql: oracleRelationsSql("'INDEX'", &pat, plus)}])
+            }
+            if cmd == "ds" {
+                return Ok([MetaQuery{title: "List of sequences", sql: oracleRelationsSql("'SEQUENCE'", &pat, plus)}])
+            }
+            if cmd == "d" {
+                if len(pat) == 0 || hasWildcards(&pat) {
+                    return Ok([MetaQuery{title: "List of relations", sql: oracleRelationsSql("'TABLE', 'VIEW', 'SEQUENCE'", &pat, plus)}])
+                }
+                let sn = splitSchemaName(&pat)
+                let upNm = strings.toUpperAscii(&sn.name)
+                let extra = if plus { ", data_length AS \"Bytes\"" } else { "" }
+                if len(sn.schema) > 0 {
+                    let upSch = strings.toUpperAscii(&sn.schema)
+                    return Ok([MetaQuery{
+                        title: "Table \"" + upSch + "." + upNm + "\"",
+                        sql: "SELECT column_name AS \"Column\", " +
+                             "data_type || CASE WHEN data_type IN ('VARCHAR2', 'CHAR', 'NVARCHAR2', 'NCHAR', 'RAW') " +
+                             "THEN '(' || TO_CHAR(data_length) || ')' " +
+                             "WHEN data_type = 'NUMBER' AND data_precision IS NOT NULL " +
+                             "THEN '(' || TO_CHAR(data_precision) || CASE WHEN NVL(data_scale, 0) <> 0 THEN ',' || TO_CHAR(data_scale) ELSE '' END || ')' " +
+                             "ELSE '' END AS \"Type\", " +
+                             "CASE WHEN nullable = 'N' THEN 'not null' ELSE '' END AS \"Nullable\", " +
+                             "'' AS \"Default\"" + extra + " " +
+                             "FROM all_tab_columns WHERE owner = '" + escSqlLit(&upSch) + "' AND table_name = '" + escSqlLit(&upNm) + "' " +
+                             "ORDER BY column_id"
+                    }])
+                }
+                return Ok([MetaQuery{
+                    title: "Table \"" + upNm + "\"",
+                    sql: "SELECT column_name AS \"Column\", " +
+                         "data_type || CASE WHEN data_type IN ('VARCHAR2', 'CHAR', 'NVARCHAR2', 'NCHAR', 'RAW') " +
+                         "THEN '(' || TO_CHAR(data_length) || ')' " +
+                         "WHEN data_type = 'NUMBER' AND data_precision IS NOT NULL " +
+                         "THEN '(' || TO_CHAR(data_precision) || CASE WHEN NVL(data_scale, 0) <> 0 THEN ',' || TO_CHAR(data_scale) ELSE '' END || ')' " +
+                         "ELSE '' END AS \"Type\", " +
+                         "CASE WHEN nullable = 'N' THEN 'not null' ELSE '' END AS \"Nullable\", " +
+                         "'' AS \"Default\"" + extra + " " +
+                         "FROM user_tab_columns WHERE table_name = '" + escSqlLit(&upNm) + "' " +
+                         "ORDER BY column_id"
+                }])
+            }
+        }
+        else {}
+    }
+    return Err("\\" + baseCmd + " is not supported")
+}
+
+pub fn wrapDescribeSql(d: sqldialect.Dialect, sql: &str): str {
+    match d {
+        sqldialect.Dialect.Oracle {
+            return "SELECT * FROM (" + sql + ") WHERE 1 = 0"
+        }
+        else {
+            return "SELECT * FROM (" + sql + ") _psql_desc WHERE 1 = 0"
+        }
+    }
+}

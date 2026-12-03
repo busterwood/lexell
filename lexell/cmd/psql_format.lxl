@@ -1,0 +1,811 @@
+// psql_format: database-agnostic result and message formatting for cmd/psql.
+//
+// Operates exclusively on sqldialect.Rows and sqldialect.DbError, supporting
+// aligned (ASCII, Unicode, old-ascii), unaligned, CSV, HTML, and expanded (\x)
+// display modes, Unicode display widths, multi-line cells, and command tags.
+
+import "io"
+import "proc"
+import "strings"
+import "sqldialect"
+import "unicode_width"
+
+pub type FormatMode = value closed {
+    Aligned
+    Unaligned
+    Csv
+    Html
+}
+
+pub type LineStyle = value closed {
+    Ascii
+    Unicode
+    OldAscii
+}
+
+pub type ExpandedMode = value closed {
+    Off
+    On
+    Auto
+}
+
+pub type PrintOpts = record {
+    pub mode: FormatMode
+    pub expanded: ExpandedMode
+    pub tuplesOnly: bool
+    pub border: int
+    pub linestyle: LineStyle
+    pub fieldsep: str
+    pub recordsep: str
+    pub csvFieldsep: str
+    pub nullStr: str
+    pub footer: bool
+    pub title: str
+    pub termWidth: int
+}
+
+pub fn defaultPrintOpts(): PrintOpts {
+    return PrintOpts{
+        mode: FormatMode.Aligned,
+        expanded: ExpandedMode.Off,
+        tuplesOnly: false,
+        border: 1,
+        linestyle: LineStyle.Ascii,
+        fieldsep: "|",
+        recordsep: "\n",
+        csvFieldsep: ",",
+        nullStr: "",
+        footer: true,
+        title: "",
+        termWidth: 0
+    }
+}
+
+pub type OutputSink = record {
+    w: io.Writer
+    isFile: bool
+    pipe: Option[proc.Child]
+    isPipe: bool
+}
+
+pub fn stdoutSink(): OutputSink { return OutputSink{w: io.stdout(), isFile: false, pipe: None, isPipe: false} }
+
+pub fn fileSink(path: &str): Result[OutputSink, io.IoError] {
+    let w = try io.create(path)
+    return Ok(OutputSink{w: w, isFile: true, pipe: None, isPipe: false})
+}
+
+pub fn pipeSink(cmdStr: &str): Result[OutputSink, proc.ProcError] {
+    var cmd = proc.command("/bin/sh", ["-c", cmdStr.clone()])
+    cmd.stdin = proc.Stdio.Pipe
+    let child = try proc.start(&cmd)
+    return Ok(OutputSink{w: io.stdout(), isFile: false, pipe: Some(child), isPipe: true})
+}
+
+pub fn openTargetSink(target: &str): Result[OutputSink, str] {
+    let trimmed = strings.trim(target)
+    if len(trimmed) > 0 && trimmed[0] == '|' {
+        let cmdStr = strings.trim(&trimmed[1..])
+        if len(cmdStr) == 0 { return Err("missing command after '|'") }
+        return pipeSink(&cmdStr).mapErr(fn(e: proc.ProcError): str { return e.toStr() })
+    }
+    return fileSink(target).mapErr(fn(e: io.IoError): str { return e.toStr() })
+}
+
+pub fn (s: mut &OutputSink) writeStr(text: &str) {
+    if s.isPipe {
+        match &s.pipe {
+            Some(ch) { let _w = ch.stdin.writeStr(text, here()) }
+            None {}
+        }
+        return
+    }
+    s.w.write(text)
+}
+
+pub fn (s: mut &OutputSink) writeLine(text: &str) {
+    if s.isPipe {
+        s.writeStr(&(text + "\n"))
+        return
+    }
+    s.w.writeln(text)
+}
+
+pub fn (s: mut &OutputSink) flush() {
+    if !s.isPipe {
+        let _f = s.w.flush()
+    }
+}
+
+pub fn (s: mut &OutputSink) close() {
+    if s.isPipe {
+        match replace(mut &s.pipe, None) {
+            Some(c) {
+                var child = c
+                child.stdin.close()
+                let _w = child.wait(here())
+            }
+            None {}
+        }
+        s.isPipe = false
+        return
+    }
+    let _f = s.w.flush()
+    if s.isFile {
+        let _c = s.w.close()
+    }
+    s.w = io.stdout()
+    s.isFile = false
+}
+
+// ---------------------------------------------------------------- cell extraction
+
+type CellLines = record {
+    lines: []str
+}
+
+type TableData = record {
+    headers: []str
+    rows: [][]CellLines
+    numeric: []bool
+}
+
+fn splitCellLines(s: &str): []str {
+    if len(s) == 0 { return [""] }
+    var out: []str = []
+    var start = 0
+    for i in 0..len(s) {
+        if s[i] == '\n' {
+            var end = i
+            if end > start && s[end - 1] == '\r' { end -= 1 }
+            append(mut &out, s[start..end].clone())
+            start = i + 1
+        }
+    }
+    var end = len(s)
+    if end > start && s[end - 1] == '\r' { end -= 1 }
+    append(mut &out, s[start..end].clone())
+    return out
+}
+
+fn isNumericValue(v: &sqldialect.Value): bool {
+    match v {
+        sqldialect.Value.Int(_) { return true }
+        sqldialect.Value.Float(_) { return true }
+        sqldialect.Value.Dec(_) { return true }
+        else { return false }
+    }
+}
+
+type CellVal = value record {
+    text: str
+    isNull: bool
+}
+
+fn cellText(rows: &sqldialect.Rows, r: int, c: int, nullStr: &str): Result[CellVal, sqldialect.DbError] {
+    if try rows.isNull(r, c) {
+        return Ok(CellVal{text: nullStr.clone(), isNull: true})
+    }
+    match rows.text(r, c) {
+        Ok(s) { return Ok(CellVal{text: s, isNull: false}) }
+        Err(e) {
+            if e.code == sqldialect.E_TYPE {
+                let b = try rows.bytes(r, c)
+                return Ok(CellVal{text: "\\x" + sqldialect.hex(&b), isNull: false})
+            }
+            return Err(e)
+        }
+    }
+}
+
+fn extractTable(rows: &sqldialect.Rows, opts: &PrintOpts): Result[TableData, sqldialect.DbError] {
+    let nc = rows.columnCount()
+    let nr = rows.rowCount()
+    var headers: []str = []
+    var sawNonNull = array(nc, false)
+    var allNumeric = array(nc, true)
+    for c in 0..nc {
+        append(mut &headers, try rows.columnName(c))
+    }
+    var data: [][]CellLines = []
+    for r in 0..nr {
+        var rowCells: []CellLines = []
+        for c in 0..nc {
+            let cv = try cellText(rows, r, c, &opts.nullStr)
+            if !cv.isNull {
+                sawNonNull[c] = true
+                if allNumeric[c] {
+                    match rows.value(r, c) {
+                        Ok(v) {
+                            if !isNumericValue(&v) { allNumeric[c] = false }
+                        }
+                        Err(_) { allNumeric[c] = false }
+                    }
+                }
+            }
+            append(mut &rowCells, CellLines{lines: splitCellLines(&cv.text)})
+        }
+        append(mut &data, rowCells)
+    }
+    var numeric: []bool = []
+    for c in 0..nc {
+        append(mut &numeric, sawNonNull[c] && allNumeric[c])
+    }
+    return Ok(TableData{headers: headers, rows: data, numeric: numeric})
+}
+
+// ---------------------------------------------------------------- formatting helpers
+
+fn repeatStr(s: &str, n: int): str {
+    var out = ""
+    for _ in 0..n { out += s }
+    return out
+}
+
+fn padRightSpaces(s: &str, width: int): str {
+    let w = unicode_width.displayWidth(s)
+    if w >= width { return s.clone() }
+    return s + repeatStr(" ", width - w)
+}
+
+fn padLeftSpaces(s: &str, width: int): str {
+    let w = unicode_width.displayWidth(s)
+    if w >= width { return s.clone() }
+    return repeatStr(" ", width - w) + s
+}
+
+fn footerText(n: int): str {
+    if n == 1 { return "(1 row)" }
+    return "(" + n.toStr() + " rows)"
+}
+
+fn alignedWidths(t: &TableData, tuplesOnly: bool): []int {
+    let nc = len(t.headers)
+    var widths = array(nc, 0)
+    if !tuplesOnly {
+        for c in 0..nc {
+            widths[c] = unicode_width.displayWidth(&t.headers[c])
+        }
+    }
+    for r in 0..len(t.rows) {
+        for c in 0..nc {
+            for ln in t.rows[r][c].lines {
+                let w = unicode_width.displayWidth(&ln)
+                if w > widths[c] { widths[c] = w }
+            }
+        }
+    }
+    return widths
+}
+
+fn totalAlignedWidth(widths: &[int], border: int): int {
+    if len(widths) == 0 { return 0 }
+    var total = 0
+    for w in widths { total += w }
+    if border == 0 {
+        total += len(widths) - 1
+    } else if border == 1 {
+        total += len(widths) * 2 + (len(widths) - 1)
+    } else {
+        total += len(widths) * 2 + len(widths) + 1
+    }
+    return total
+}
+
+// ---------------------------------------------------------------- aligned normal
+
+type BorderChars = value record {
+    h: str
+    v: str
+    cross: str
+    topLeft: str
+    topCross: str
+    topRight: str
+    midLeft: str
+    midRight: str
+    botLeft: str
+    botCross: str
+    botRight: str
+}
+
+fn borderCharsOf(ls: LineStyle): BorderChars {
+    match ls {
+        LineStyle.Unicode {
+            return BorderChars{
+                h: "─", v: "│", cross: "┼",
+                topLeft: "┌", topCross: "┬", topRight: "┐",
+                midLeft: "├", midRight: "┤",
+                botLeft: "└", botCross: "┴", botRight: "┘"
+            }
+        }
+        LineStyle.OldAscii {
+            return BorderChars{
+                h: "-", v: "|", cross: "+",
+                topLeft: "+", topCross: "+", topRight: "+",
+                midLeft: "+", midRight: "+",
+                botLeft: "+", botCross: "+", botRight: "+"
+            }
+        }
+        LineStyle.Ascii {
+            return BorderChars{
+                h: "-", v: "|", cross: "+",
+                topLeft: "+", topCross: "+", topRight: "+",
+                midLeft: "+", midRight: "+",
+                botLeft: "+", botCross: "+", botRight: "+"
+            }
+        }
+    }
+}
+
+fn writeRule(sink: mut &OutputSink, widths: &[int], border: int, bc: &BorderChars, left: &str, mid: &str, right: &str) {
+    var line = ""
+    if border == 2 { line += left }
+    for c in 0..len(widths) {
+        if c > 0 {
+            if border == 0 { line += " " } else { line += mid }
+        }
+        let seg = widths[c] + (if border == 0 { 0 } else { 2 })
+        line += &(repeatStr(&bc.h, seg))
+    }
+    if border == 2 { line += right }
+    sink.writeLine(&line)
+}
+
+fn writeAlignedNormal(sink: mut &OutputSink, t: &TableData, opts: &PrintOpts, widths: &[int]) {
+    let nc = len(t.headers)
+    let nr = len(t.rows)
+    let bc = borderCharsOf(opts.linestyle)
+    let b = opts.border
+
+    if len(opts.title) > 0 && !opts.tuplesOnly {
+        let tw = totalAlignedWidth(widths, b)
+        let titleW = unicode_width.displayWidth(&opts.title)
+        let pad = if tw > titleW { (tw - titleW) / 2 } else { 0 }
+        sink.writeLine(&(repeatStr(" ", pad) + opts.title))
+    }
+
+    if b == 2 && !(opts.tuplesOnly && nr == 0) {
+        writeRule(sink, widths, b, &bc, &bc.topLeft, &bc.topCross, &bc.topRight)
+    }
+
+    if !opts.tuplesOnly {
+        var hdr = ""
+        if b == 2 { hdr += bc.v + " " } else if b == 1 { hdr += " " }
+        for c in 0..nc {
+            if c > 0 {
+                if b == 0 { hdr += " " } else { hdr += " " + bc.v + " " }
+            }
+            let h = &t.headers[c]
+            let hw = unicode_width.displayWidth(h)
+            let padTotal = widths[c] - hw
+            let leftPad = padTotal / 2
+            let rightPad = padTotal - leftPad
+            if b == 0 && c == nc - 1 {
+                hdr += &(repeatStr(" ", leftPad) + h)
+            } else {
+                hdr += &(repeatStr(" ", leftPad) + h + repeatStr(" ", rightPad))
+            }
+        }
+        if b == 2 { hdr += " " + bc.v }
+        sink.writeLine(&hdr)
+        let midCross: &str = if b == 1 && opts.linestyle == LineStyle.Ascii { "+" } else { &bc.cross }
+        writeRule(sink, widths, b, &bc, &bc.midLeft, midCross, &bc.midRight)
+    }
+
+    for r in 0..nr {
+        var maxLines = 1
+        for c in 0..nc {
+            let nl = len(t.rows[r][c].lines)
+            if nl > maxLines { maxLines = nl }
+        }
+        for lnIdx in 0..maxLines {
+            let line = formatRowLine(&t.rows[r], widths, &t.numeric, lnIdx, b, &bc)
+            sink.writeLine(&line)
+        }
+    }
+
+    if b == 2 && !(opts.tuplesOnly && nr == 0) {
+        writeRule(sink, widths, b, &bc, &bc.botLeft, &bc.botCross, &bc.botRight)
+    }
+
+    if opts.footer && !opts.tuplesOnly {
+        sink.writeLine(&(footerText(nr)))
+    }
+    if !opts.tuplesOnly {
+        sink.writeLine("")
+    }
+}
+
+fn formatRowLine(row: &[CellLines], widths: &[int], numeric: &[bool], lnIdx: int, b: int, bc: &BorderChars): str {
+    let nc = len(row)
+    var line = ""
+    if b == 2 { line += bc.v + " " } else if b == 1 { line += " " }
+    for c in 0..nc {
+        if c > 0 {
+            if b == 0 {
+                line += " "
+            } else {
+                let prevMore = lnIdx + 1 < len(row[c - 1].lines)
+                line += if prevMore { "+" } else { " " }
+                line += &bc.v
+                line += " "
+            }
+        }
+        let cellLines = &row[c].lines
+        let val = if lnIdx < len(cellLines) { cellLines[lnIdx].clone() } else { "" }
+        let hasMore = lnIdx + 1 < len(cellLines)
+        if numeric[c] {
+            line += &(padLeftSpaces(&val, widths[c]))
+        } else if b == 0 && c == nc - 1 && !hasMore {
+            line += &val
+        } else if b == 1 && c == nc - 1 && !hasMore {
+            line += &val
+        } else {
+            line += &(padRightSpaces(&val, widths[c]))
+        }
+        if b == 1 && c == nc - 1 && hasMore {
+            line += "+"
+        }
+    }
+    if b == 2 {
+        let lastMore = lnIdx + 1 < len(row[nc - 1].lines)
+        line += if lastMore { "+" + bc.v } else { " " + bc.v }
+    }
+    return line
+}
+
+// ---------------------------------------------------------------- aligned expanded (\x)
+
+fn writeAlignedExpanded(sink: mut &OutputSink, t: &TableData, opts: &PrintOpts) {
+    let nc = len(t.headers)
+    let nr = len(t.rows)
+    let bc = borderCharsOf(opts.linestyle)
+    let b = opts.border
+
+    if len(opts.title) > 0 && !opts.tuplesOnly {
+        sink.writeLine(&opts.title)
+    }
+
+    if nr == 0 {
+        if !opts.tuplesOnly {
+            sink.writeLine("(0 rows)")
+            sink.writeLine("")
+        }
+        return
+    }
+
+    var keyW = 0
+    for c in 0..nc {
+        let w = unicode_width.displayWidth(&t.headers[c])
+        if w > keyW { keyW = w }
+    }
+    var valW = 0
+    for r in 0..nr {
+        for c in 0..nc {
+            for ln in t.rows[r][c].lines {
+                let w = unicode_width.displayWidth(&ln)
+                if w > valW { valW = w }
+            }
+        }
+    }
+
+    for r in 0..nr {
+        if !opts.tuplesOnly {
+            let label = "[ RECORD " + (r + 1).toStr() + " ]"
+            let labelW = unicode_width.displayWidth(&label)
+            let leftMin = if b == 2 { keyW + 2 } else { keyW + 1 }
+            let leftWidth = if leftMin > labelW + 1 { leftMin } else { labelW + 1 }
+            var hdr = ""
+            if b == 2 {
+                hdr += bc.topLeft + bc.h + label
+                let fill = (leftWidth - labelW - 1)
+                hdr += &(repeatStr(&bc.h, if fill > 0 { fill } else { 0 }))
+                hdr += bc.topCross
+                hdr += &(repeatStr(&bc.h, valW + 2))
+                hdr += bc.topRight
+            } else if b == 1 {
+                hdr += bc.h + label
+                let fill = (leftWidth - labelW - 1)
+                hdr += &(repeatStr(&bc.h, if fill > 0 { fill } else { 0 }))
+                hdr += bc.cross
+                hdr += &(repeatStr(&bc.h, valW + 1))
+            } else {
+                hdr += bc.h + label
+                let fill = (leftWidth - labelW)
+                hdr += &(repeatStr(&bc.h, if fill > 0 { fill } else { 0 }))
+            }
+            sink.writeLine(&hdr)
+        } else if r > 0 {
+            sink.writeLine("")
+        }
+
+        for c in 0..nc {
+            let cellLines = &t.rows[r][c].lines
+            for lnIdx in 0..len(cellLines) {
+                let k = if lnIdx == 0 { padRightSpaces(&t.headers[c], keyW) } else { repeatStr(" ", keyW) }
+                let v = &cellLines[lnIdx]
+                var line = ""
+                if b == 2 {
+                    line = bc.v + " " + k + " " + bc.v + " " + padRightSpaces(v, valW) + " " + bc.v
+                } else if b == 1 {
+                    line = " " + k + " " + bc.v + " " + v
+                } else {
+                    line = k + " " + v
+                }
+                sink.writeLine(&line)
+            }
+        }
+    }
+    if b == 2 && !opts.tuplesOnly {
+        var bot = bc.botLeft + repeatStr(&bc.h, keyW + 2) + bc.botCross + repeatStr(&bc.h, valW + 2) + bc.botRight
+        sink.writeLine(&bot)
+    }
+    if !opts.tuplesOnly {
+        sink.writeLine("")
+    }
+}
+
+// ---------------------------------------------------------------- unaligned / CSV / HTML
+
+fn writeUnaligned(sink: mut &OutputSink, t: &TableData, opts: &PrintOpts, expanded: bool) {
+    let nc = len(t.headers)
+    let nr = len(t.rows)
+    if len(opts.title) > 0 && !opts.tuplesOnly {
+        sink.writeStr(&(opts.title + opts.recordsep))
+    }
+    if expanded {
+        for r in 0..nr {
+            if r > 0 { sink.writeStr(&opts.recordsep) }
+            for c in 0..nc {
+                let val = strings.join(&t.rows[r][c].lines, "\n")
+                sink.writeStr(&(t.headers[c] + opts.fieldsep + val + opts.recordsep))
+            }
+        }
+        return
+    }
+    if !opts.tuplesOnly {
+        sink.writeStr(&(strings.join(&t.headers, &opts.fieldsep) + opts.recordsep))
+    }
+    for r in 0..nr {
+        var vals: []str = []
+        for c in 0..nc {
+            append(mut &vals, strings.join(&t.rows[r][c].lines, "\n"))
+        }
+        sink.writeStr(&(strings.join(&vals, &opts.fieldsep) + opts.recordsep))
+    }
+    if opts.footer && !opts.tuplesOnly {
+        sink.writeStr(&(footerText(nr) + opts.recordsep))
+    }
+}
+
+fn csvQuote(s: &str, sep: &str): str {
+    var need = false
+    if len(sep) > 0 && strings.indexOf(s, sep, 0) >= 0 { need = true }
+    if !need && strings.indexOfAny(s, "\"\r\n", 0) >= 0 { need = true }
+    if !need { return s.clone() }
+    var out = "\""
+    for i in 0..len(s) {
+        let ch = s[i]
+        if ch == '"' { out += "\"\"" } else { out.addByte(ch) }
+    }
+    out += "\""
+    return out
+}
+
+fn writeCsv(sink: mut &OutputSink, t: &TableData, opts: &PrintOpts, expanded: bool) {
+    let nc = len(t.headers)
+    let nr = len(t.rows)
+    if expanded {
+        for r in 0..nr {
+            if r > 0 { sink.writeLine("") }
+            for c in 0..nc {
+                let val = strings.join(&t.rows[r][c].lines, "\n")
+                sink.writeLine(&(csvQuote(&t.headers[c], &opts.csvFieldsep) + opts.csvFieldsep +
+                                 csvQuote(&val, &opts.csvFieldsep)))
+            }
+        }
+        return
+    }
+    if !opts.tuplesOnly {
+        var hdrs: []str = []
+        for h in t.headers { append(mut &hdrs, csvQuote(&h, &opts.csvFieldsep)) }
+        sink.writeLine(&(strings.join(&hdrs, &opts.csvFieldsep)))
+    }
+    for r in 0..nr {
+        var vals: []str = []
+        for c in 0..nc {
+            let val = strings.join(&t.rows[r][c].lines, "\n")
+            append(mut &vals, csvQuote(&val, &opts.csvFieldsep))
+        }
+        sink.writeLine(&(strings.join(&vals, &opts.csvFieldsep)))
+    }
+}
+
+fn htmlEscape(s: &str): str {
+    var out = ""
+    for i in 0..len(s) {
+        let ch = s[i]
+        if ch == '&' { out += "&amp;" }
+        else if ch == '<' { out += "&lt;" }
+        else if ch == '>' { out += "&gt;" }
+        else if ch == '"' { out += "&quot;" }
+        else if ch == '\n' { out += "<br />\n" }
+        else { out.addByte(ch) }
+    }
+    return out
+}
+
+fn writeHtml(sink: mut &OutputSink, t: &TableData, opts: &PrintOpts, expanded: bool) {
+    let nc = len(t.headers)
+    let nr = len(t.rows)
+    sink.writeLine("<table border=\"1\">")
+    if len(opts.title) > 0 && !opts.tuplesOnly {
+        sink.writeLine(&("  <caption>" + htmlEscape(&opts.title) + "</caption>"))
+    }
+    if expanded {
+        for r in 0..nr {
+            if !opts.tuplesOnly {
+                sink.writeLine(&("  <tr><th colspan=\"2\">Record " + (r + 1).toStr() + "</th></tr>"))
+            }
+            for c in 0..nc {
+                let val = strings.join(&t.rows[r][c].lines, "\n")
+                sink.writeLine(&("  <tr><th>" + htmlEscape(&t.headers[c]) + "</th><td>" + htmlEscape(&val) + "</td></tr>"))
+            }
+        }
+        sink.writeLine("</table>")
+        return
+    }
+    if !opts.tuplesOnly {
+        sink.writeLine("  <tr>")
+        for c in 0..nc {
+            sink.writeLine(&("    <th align=\"center\">" + htmlEscape(&t.headers[c]) + "</th>"))
+        }
+        sink.writeLine("  </tr>")
+    }
+    for r in 0..nr {
+        sink.writeLine("  <tr valign=\"top\">")
+        for c in 0..nc {
+            let align = if t.numeric[c] { "right" } else { "left" }
+            let val = strings.join(&t.rows[r][c].lines, "\n")
+            sink.writeLine(&("    <td align=\"" + align + "\">" + htmlEscape(&val) + "</td>"))
+        }
+        sink.writeLine("  </tr>")
+    }
+    sink.writeLine("</table>")
+    if opts.footer && !opts.tuplesOnly {
+        sink.writeLine(&("<p>" + footerText(nr) + "<br /></p>"))
+    }
+    sink.writeLine("")
+}
+
+// ---------------------------------------------------------------- public entry points
+
+fn renderTable(sink: mut &OutputSink, t: &TableData, opts: &PrintOpts, expandedOverride: bool) {
+    let widths = alignedWidths(t, opts.tuplesOnly)
+    var useExpanded = expandedOverride
+    if !useExpanded {
+        match opts.expanded {
+            ExpandedMode.On { useExpanded = true }
+            ExpandedMode.Off { useExpanded = false }
+            ExpandedMode.Auto {
+                if opts.termWidth > 0 && totalAlignedWidth(&widths, opts.border) > opts.termWidth {
+                    useExpanded = true
+                }
+            }
+        }
+    }
+    match opts.mode {
+        FormatMode.Aligned {
+            if useExpanded {
+                writeAlignedExpanded(sink, t, opts)
+            } else {
+                writeAlignedNormal(sink, t, opts, &widths)
+            }
+        }
+        FormatMode.Unaligned { writeUnaligned(sink, t, opts, useExpanded) }
+        FormatMode.Csv { writeCsv(sink, t, opts, useExpanded) }
+        FormatMode.Html { writeHtml(sink, t, opts, useExpanded) }
+    }
+    sink.flush()
+}
+
+pub fn printResult(sink: mut &OutputSink, rows: &sqldialect.Rows, opts: &PrintOpts, expandedOverride: bool): Result[Unit, sqldialect.DbError] {
+    let t = try extractTable(rows, opts)
+    renderTable(sink, &t, opts, expandedOverride)
+    return Ok(Unit{})
+}
+
+pub fn printDescribeResult(sink: mut &OutputSink, rows: &sqldialect.Rows, opts: &PrintOpts): Result[Unit, sqldialect.DbError] {
+    let nc = rows.columnCount()
+    if nc == 0 {
+        sink.writeLine("The query has no result columns.")
+        sink.flush()
+        return Ok(Unit{})
+    }
+    var rowData: [][]CellLines = []
+    for c in 0..nc {
+        let name = try rows.columnName(c)
+        append(mut &rowData, [CellLines{lines: [name]}])
+    }
+    let t = TableData{headers: ["Column"], rows: rowData, numeric: [false]}
+    renderTable(sink, &t, opts, false)
+    return Ok(Unit{})
+}
+
+type WordRest = value record {
+    word: str
+    rest: str
+}
+
+fn leadingWord(s: &str): WordRest {
+    var i = 0
+    let n = len(s)
+    while i < n {
+        let c = s[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            i += 1
+        } else if c == '-' && i + 1 < n && s[i + 1] == '-' {
+            i += 2
+            while i < n && s[i] != '\n' { i += 1 }
+        } else if c == '/' && i + 1 < n && s[i + 1] == '*' {
+            i += 2
+            while i + 1 < n && !(s[i] == '*' && s[i + 1] == '/') { i += 1 }
+            if i + 1 < n { i += 2 } else { i = n }
+        } else {
+            break
+        }
+    }
+    let start = i
+    while i < n {
+        let c = s[i]
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    return WordRest{word: strings.toUpperAscii(&s[start..i]), rest: s[i..].clone()}
+}
+
+// Formats a psql-style command tag for statements that return no columns
+// using the leading SQL verb(s) and sqldialect.Rows.affected().
+pub fn formatCommandTag(sql: &str, affected: int): str {
+    let wr1 = leadingWord(sql)
+    let wr2 = leadingWord(&wr1.rest)
+    let w1 = wr1.word
+    let w2 = wr2.word
+    if len(w1) == 0 { return "OK" }
+    match w1 {
+        "INSERT" { return "INSERT 0 " + (if affected >= 0 { affected } else { 0 }).toStr() }
+        "UPDATE", "DELETE", "MERGE" {
+            if affected >= 0 { return w1 + " " + affected.toStr() }
+            return w1
+        }
+        "CREATE", "DROP", "ALTER", "TRUNCATE", "GRANT", "REVOKE", "COMMENT" {
+            if len(w2) > 0 { return w1 + " " + w2 }
+            return w1
+        }
+        "BEGIN", "START" { return "BEGIN" }
+        "COMMIT", "END" { return "COMMIT" }
+        "ROLLBACK" { return "ROLLBACK" }
+        "SAVEPOINT" { return "SAVEPOINT" }
+        "RELEASE" { return "RELEASE" }
+        "SET" { return "SET" }
+        "USE" { return "USE" }
+        "EXPLAIN" { return "EXPLAIN" }
+        "DECLARE" { return "DO" }
+        else {
+            if affected >= 0 { return w1 + " " + affected.toStr() }
+            return w1
+        }
+    }
+}
+
+pub fn formatTimingMs(ns: int): str {
+    let usTotal = ns / 1000
+    let ms = usTotal / 1000
+    let frac = usTotal % 1000
+    var fStr = frac.toStr()
+    while len(fStr) < 3 { fStr = "0" + fStr }
+    return "Time: " + ms.toStr() + "." + fStr + " ms"
+}

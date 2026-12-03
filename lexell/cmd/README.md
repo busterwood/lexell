@@ -118,6 +118,7 @@ runtime report on the large-input cases (four for the coreutils, four for `grep`
 | `jq` | 1,163,592 (libc, libm) | 875,280 |
 | `cmark` | 342,272 | 453,872 |
 | `redis-cli` | 335,776 (libssl, libc) | 292,768 |
+| `psql` | 1,450,032 (libssl, libc) | 1,357,328 |
 
 (obo's static binaries were 90 to 119 KB. `grep` is large because it carries
 the regex library. `jq` carries the regex and JSON libraries and jq's
@@ -411,6 +412,44 @@ with password and ACL-user AUTH. Not automated: the interactive prompt
 (a terminal/pty) and the full option matrix. The limits listed for the
 library apply to the CLI too: no cluster redirection, streamed RESP3
 replies, or pipe/scan/eval modes.
+
+## psql
+
+`psql.lxl` is a `psql` command-line client that supports PostgreSQL, SQL Server,
+and Oracle through the database-agnostic [`sqldialect.Db`](../lib/sqldialect.lxl)
+and [`sqldialect.Rows`](../lib/sqldialect.lxl) interfaces:
+
+- `cmd/psql_db.lxl` is the thin driver/dialect layer (URI/DSN building,
+  target selection via `--target=postgres|sqlserver|oracle` or URI/DSN
+  auto-detection, `postgres.connect` / `sqlserver.connect` / `oracle.connect`
+  returning `box sqldialect.Db`, transaction control SQL, and catalog
+  introspection queries for `\d`, `\dt`, `\dv`, `\di`, `\ds`, `\df`, `\dn`,
+  `\du`, `\l`, including `+` details and `*`/`?` wildcards);
+- `cmd/psql_format.lxl` formats any `sqldialect.Rows` result into aligned
+  (ASCII, `old-ascii`, Unicode box-drawing with `unicode_width` display
+  widths and multi-line wrapping), unaligned (`-A`/`\a`), CSV (`--csv`), HTML
+  (`-H`/`\H`), and expanded (`-x`/`\x`, including `\x auto`) output, `\gdesc`
+  column descriptions, `|CMD` pipe sinks, and command status tags;
+- `cmd/psql.lxl` implements the CLI options (`-h`, `-p`, `-U`, `-d`, `-c`,
+  `-f`, `-l`, `-1`, `-X`, `-v`, `-q`, `-a`, `-e`, `-E`, `-S`, `-A`, `-H`,
+  `--csv`, `-x`, `-t`, `-F`, `-R`, `-P`, `-o`, `-L`, `-W`, `-w`, `--target`),
+  the SQL/metacommand scanner (`'...'`, `"..."`, `$$...$$`, `--`, `/* ... */`,
+  Oracle `/` PL/SQL terminator), `:var` / `:'var'` / `:"var"` / `:{?var}`
+  interpolation, status variables (`ERROR`, `SQLSTATE`, `ROW_COUNT`),
+  conditionals (`\if`, `\elif`, `\else`, `\endif`), `\c`, `\conninfo`, `\pset`,
+  `\timing`, `\echo`, `\qecho`, `\i`, `\ir`, `\o [FILE | |CMD]`,
+  `\g [FILE | |CMD]`, `\gx`, `\gset`, `\gexec`, `\gdesc`, `\watch`, `\set`,
+  `\unset`, `\getenv`, `\p`, `\r`, `\w`, `\cd`, `\?`, and `\!`.
+
+    compiler/out/lxlc cmd/psql.lxl -o psql          # native (default)
+    compiler/out/lxlc cmd/psql.lxl --c -o psql      # through C
+
+`cmd/psql_gate.py` builds `lexdb` and `psql` (native or `--c`) and runs checks
+under `LXL_CHECK=1` against live PostgreSQL, SQL Server (TDS), and Oracle
+(TNS) endpoints, including `\c` cross-dialect switching in a single session:
+
+    python3 cmd/psql_gate.py
+    python3 cmd/psql_gate.py --c
 
 ## httpd and httpload
 

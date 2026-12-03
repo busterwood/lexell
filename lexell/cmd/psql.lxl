@@ -1,0 +1,1883 @@
+// psql: a PostgreSQL psql port supporting PostgreSQL, SQL Server, and Oracle
+// through the database-agnostic sqldialect.Db / sqldialect.Rows interfaces.
+//
+//     psql [OPTION]... [DBNAME [USERNAME]]
+//
+// Supports interactive REPL, piped/file input (-f), one-shot commands (-c),
+// single-transaction mode (-1), variable interpolation (:var, :'var', :"var"),
+// aligned / unaligned / CSV / HTML / expanded (\x) formatting, \pset options,
+// \timing, \echo, \i / \ir, \o, \g / \gx / \gset, \watch, \c, \conninfo, and
+// dialect-aware \d / \dt / \dv / \di / \ds / \df / \dn / \du / \l introspection.
+
+import "io"
+import "os"
+import "fs"
+import "paths"
+import "proc"
+import "strings"
+import "time"
+import "task"
+import "sqldialect"
+import "./psql_db"
+import "./psql_format"
+
+const VERSION = "0.1.0"
+
+const EXIT_OK = 0
+const EXIT_FAIL = 1
+const EXIT_BADCONN = 2
+const EXIT_USER = 3
+
+type Action = value closed {
+    Command(str)
+    File(str)
+}
+
+type Opts = record {
+    conn: psql_db.ConnectParams
+    actions: []Action
+    listDbs: bool
+    singleTx: bool
+    noPsqlrc: bool
+    singleLine: bool
+    quiet: bool
+    echoAll: bool
+    echoQueries: bool
+    echoHidden: bool
+    passwordPrompt: bool
+    noPasswordPrompt: bool
+    outputFile: str
+    logFile: str
+    printOpts: psql_format.PrintOpts
+    initVars: []KeyVal
+    help: bool
+    version: bool
+}
+
+type KeyVal = value record {
+    key: str
+    val: str
+}
+
+const IF_ACTIVE = 0
+const IF_SKIP_CAN_ELIF = 1
+const IF_DONE = 2
+const IF_NESTED_INACTIVE = 3
+
+type ExecMode = value closed {
+    Normal
+    Expanded
+    Gset(str)
+    Gexec
+    Gdesc
+}
+
+type State = record {
+    conn: psql_db.ConnHandle
+    opts: psql_format.PrintOpts
+    sink: psql_format.OutputSink
+    hasLog: bool
+    logWriter: io.Writer
+    vars: FastMap[str, str]
+    ifStack: []int
+    timing: bool
+    quiet: bool
+    echoAll: bool
+    echoQueries: bool
+    echoHidden: bool
+    singleLine: bool
+    lastQuery: str
+    curDir: str
+    quit: bool
+    hadError: bool
+    exitCode: int
+}
+
+fn usage(): str {
+    return "psql (Lexell) " + VERSION + "\n\n" +
+           "Usage:\n" +
+           "  psql [OPTION]... [DBNAME [USERNAME]]\n\n" +
+           "General options:\n" +
+           "  -c, --command=COMMAND    run only single command (SQL or internal) and exit\n" +
+           "  -d, --dbname=DBNAME      database name or connection string/URI\n" +
+           "  -f, --file=FILENAME      execute commands from file, then exit ('-' for stdin)\n" +
+           "  -l, --list               list available databases, then exit\n" +
+           "  -v, --set, --variable=NAME=VALUE  set psql variable NAME to VALUE\n" +
+           "  -V, --version            output version information, then exit\n" +
+           "  -X, --no-psqlrc          do not read startup file (~/.psqlrc)\n" +
+           "  -1, --single-transaction execute as a single transaction (if non-interactive)\n" +
+           "  -?, --help               show this help, then exit\n\n" +
+           "Target database options:\n" +
+           "  --target=TARGET          target DB: postgres (default), sqlserver, or oracle\n" +
+           "  --db=TARGET              alias for --target\n\n" +
+           "Input and output options:\n" +
+           "  -a, --echo-all           echo all input from script\n" +
+           "  -e, --echo-queries       echo commands sent to server\n" +
+           "  -E, --echo-hidden        display queries that internal commands generate\n" +
+           "  -L, --log-file=FILENAME  send session log to file\n" +
+           "  -n, --no-readline        disable enhanced command line editing\n" +
+           "  -o, --output=FILENAME    send query results to file\n" +
+           "  -q, --quiet              run quietly (no messages, only query output)\n" +
+           "  -S, --single-line        single-line mode (end of line terminates SQL command)\n\n" +
+           "Output format options:\n" +
+           "  -A, --no-align           unaligned table output mode\n" +
+           "  --csv                    CSV (Comma-Separated Values) table output mode\n" +
+           "  -F, --field-separator=STRING  field separator for unaligned output (default: \"|\")\n" +
+           "  -H, --html               HTML table output mode\n" +
+           "  -P, --pset=VAR[=ARG]     set printing option VAR to ARG (see \\pset command)\n" +
+           "  -R, --record-separator=STRING record separator for unaligned output (default: newline)\n" +
+           "  -t, --tuples-only        print rows only\n" +
+           "  -x, --expanded           turn on expanded table output\n\n" +
+           "Connection options:\n" +
+           "  -h, --host=HOSTNAME      database server host or socket directory\n" +
+           "  -p, --port=PORT          database server port\n" +
+           "  -U, --username=USERNAME  database user name\n" +
+           "  -w, --no-password        never prompt for password\n" +
+           "  -W, --password           force password prompt\n"
+}
+
+fn failExit(code: int, msg: &str): never {
+    eprintln(msg)
+    exit(code)
+}
+
+fn badArg(msg: &str): never {
+    eprintln("psql: error: " + msg)
+    eprintln("Try \"psql --help\" for more information.")
+    exit(EXIT_FAIL)
+}
+
+fn needVal(args: &[]str, i: int, opt: &str): str {
+    if i + 1 >= len(args) { badArg(&("option '" + opt + "' requires an argument")) }
+    return args[i + 1].clone()
+}
+
+fn takeLongVal(args: &[]str, i: mut &int, hasEq: bool, eqVal: str, opt: &str): str {
+    if hasEq {
+        i += 1
+        return eqVal
+    }
+    let v = needVal(args, i, opt)
+    i += 2
+    return v
+}
+
+fn parseIntArg(s: &str, opt: &str): int {
+    match strings.parseIntOpt(s) {
+        Some(n) { return n }
+        None { badArg(&("invalid value \"" + s + "\" for " + opt)) }
+    }
+}
+
+fn applyPset(po: mut &psql_format.PrintOpts, key: &str, hasVal: bool, val: &str): Result[str, str] {
+    let k = strings.toLowerAscii(key)
+    let vLow = strings.toLowerAscii(val)
+    match k {
+        "format" {
+            if !hasVal { return Err("\\pset format requires an argument") }
+            match vLow {
+                "aligned" { po.mode = psql_format.FormatMode.Aligned; return Ok("Output format is aligned.") }
+                "unaligned" { po.mode = psql_format.FormatMode.Unaligned; return Ok("Output format is unaligned.") }
+                "csv" { po.mode = psql_format.FormatMode.Csv; return Ok("Output format is csv.") }
+                "html" { po.mode = psql_format.FormatMode.Html; return Ok("Output format is html.") }
+                else { return Err("allowed formats are aligned, unaligned, csv, html") }
+            }
+        }
+        "expanded", "x" {
+            if !hasVal {
+                po.expanded = match po.expanded {
+                    psql_format.ExpandedMode.Off { psql_format.ExpandedMode.On }
+                    else { psql_format.ExpandedMode.Off }
+                }
+            } else if vLow == "auto" {
+                po.expanded = psql_format.ExpandedMode.Auto
+            } else if vLow == "on" || vLow == "true" || vLow == "1" {
+                po.expanded = psql_format.ExpandedMode.On
+            } else if vLow == "off" || vLow == "false" || vLow == "0" {
+                po.expanded = psql_format.ExpandedMode.Off
+            } else {
+                return Err("allowed values for expanded are on, off, auto")
+            }
+            return Ok(match po.expanded {
+                psql_format.ExpandedMode.On { "Expanded display is on." }
+                psql_format.ExpandedMode.Off { "Expanded display is off." }
+                psql_format.ExpandedMode.Auto { "Expanded display is used automatically." }
+            })
+        }
+        "tuples_only", "t" {
+            if !hasVal {
+                po.tuplesOnly = !po.tuplesOnly
+            } else if vLow == "on" || vLow == "true" || vLow == "1" {
+                po.tuplesOnly = true
+            } else if vLow == "off" || vLow == "false" || vLow == "0" {
+                po.tuplesOnly = false
+            } else {
+                return Err("tuples_only must be on or off")
+            }
+            return Ok(if po.tuplesOnly { "Tuples only is on." } else { "Tuples only is off." })
+        }
+        "border" {
+            if !hasVal { return Err("\\pset border requires a value (0, 1, or 2)") }
+            let n = strings.parseIntOpt(val).unwrapOr(-1)
+            if n < 0 || n > 2 { return Err("border style must be 0, 1, or 2") }
+            po.border = n
+            return Ok("Border style is " + n.toStr() + ".")
+        }
+        "linestyle" {
+            if !hasVal { return Err("\\pset linestyle requires ascii, old-ascii, or unicode") }
+            match vLow {
+                "ascii" { po.linestyle = psql_format.LineStyle.Ascii; return Ok("Line style is ascii.") }
+                "unicode" { po.linestyle = psql_format.LineStyle.Unicode; return Ok("Line style is unicode.") }
+                "old-ascii" { po.linestyle = psql_format.LineStyle.OldAscii; return Ok("Line style is old-ascii.") }
+                else { return Err("allowed line styles are ascii, old-ascii, unicode") }
+            }
+        }
+        "fieldsep" {
+            if !hasVal { return Err("\\pset fieldsep requires an argument") }
+            po.fieldsep = val.clone()
+            return Ok("Field separator is \"" + po.fieldsep + "\".")
+        }
+        "recordsep" {
+            if !hasVal { return Err("\\pset recordsep requires an argument") }
+            po.recordsep = val.clone()
+            return Ok("Record separator is \"" + po.recordsep + "\".")
+        }
+        "csv_fieldsep" {
+            if !hasVal { return Err("\\pset csv_fieldsep requires an argument") }
+            po.csvFieldsep = val.clone()
+            return Ok("CSV field separator is \"" + po.csvFieldsep + "\".")
+        }
+        "null" {
+            if !hasVal { po.nullStr = "" } else { po.nullStr = val.clone() }
+            return Ok("Null display is \"" + po.nullStr + "\".")
+        }
+        "footer" {
+            if !hasVal {
+                po.footer = !po.footer
+            } else if vLow == "on" || vLow == "true" || vLow == "1" {
+                po.footer = true
+            } else if vLow == "off" || vLow == "false" || vLow == "0" {
+                po.footer = false
+            } else {
+                return Err("footer must be on or off")
+            }
+            return Ok(if po.footer { "Default footer is on." } else { "Default footer is off." })
+        }
+        "title" {
+            po.title = if hasVal { val.clone() } else { "" }
+            return Ok(if len(po.title) > 0 { "Title is \"" + po.title + "\"." } else { "Title is unset." })
+        }
+        else { return Err("unknown \\pset option: " + key) }
+    }
+}
+
+fn parsePsetSpec(po: mut &psql_format.PrintOpts, spec: &str): Result[str, str] {
+    match strings.cut(spec, "=") {
+        Some(c) { return applyPset(po, c.before, true, c.after) }
+        None { return applyPset(po, spec, false, "") }
+    }
+}
+
+fn parseArgs(args: []str): Opts {
+    var o = Opts{
+        conn: psql_db.emptyConnectParams(),
+        actions: [],
+        listDbs: false,
+        singleTx: false,
+        noPsqlrc: false,
+        singleLine: false,
+        quiet: false,
+        echoAll: false,
+        echoQueries: false,
+        echoHidden: false,
+        passwordPrompt: false,
+        noPasswordPrompt: false,
+        outputFile: "",
+        logFile: "",
+        printOpts: psql_format.defaultPrintOpts(),
+        initVars: [],
+        help: false,
+        version: false
+    }
+    var operands: []str = []
+    var endOpts = false
+    var i = 0
+    while i < len(args) {
+        let a = args[i].clone()
+        if !endOpts && a == "--" {
+            endOpts = true
+            i += 1
+            continue
+        }
+        if endOpts || len(a) == 0 || a[0] != '-' || a == "-" {
+            append(mut &operands, a)
+            i += 1
+            continue
+        }
+        if strings.startsWith(&a, "--") {
+            var name = a.clone()
+            var eqVal = ""
+            var hasEq = false
+            match strings.cut(&a, "=") {
+                Some(c) {
+                    name = c.before.clone()
+                    eqVal = c.after.clone()
+                    hasEq = true
+                }
+                None {}
+            }
+            match name {
+                "--help" { o.help = true; i += 1 }
+                "--version" { o.version = true; i += 1 }
+                "--list" { o.listDbs = true; i += 1 }
+                "--single-transaction" { o.singleTx = true; i += 1 }
+                "--no-psqlrc" { o.noPsqlrc = true; i += 1 }
+                "--single-line" { o.singleLine = true; i += 1 }
+                "--quiet" { o.quiet = true; i += 1 }
+                "--echo-all" { o.echoAll = true; i += 1 }
+                "--echo-queries" { o.echoQueries = true; i += 1 }
+                "--echo-hidden" { o.echoHidden = true; i += 1 }
+                "--no-readline" { i += 1 }
+                "--password" { o.passwordPrompt = true; i += 1 }
+                "--no-password" { o.noPasswordPrompt = true; i += 1 }
+                "--no-align" { o.printOpts.mode = psql_format.FormatMode.Unaligned; i += 1 }
+                "--html" { o.printOpts.mode = psql_format.FormatMode.Html; i += 1 }
+                "--csv" { o.printOpts.mode = psql_format.FormatMode.Csv; i += 1 }
+                "--expanded" { o.printOpts.expanded = psql_format.ExpandedMode.On; i += 1 }
+                "--tuples-only" { o.printOpts.tuplesOnly = true; i += 1 }
+                "--host" {
+                    o.conn.host = takeLongVal(&args, mut &i, hasEq, eqVal, &name)
+                    o.conn.hasHost = true
+                }
+                "--port" {
+                    let v = takeLongVal(&args, mut &i, hasEq, eqVal, &name)
+                    o.conn.port = parseIntArg(&v, &name)
+                    o.conn.hasPort = true
+                }
+                "--username" {
+                    o.conn.user = takeLongVal(&args, mut &i, hasEq, eqVal, &name)
+                    o.conn.hasUser = true
+                }
+                "--dbname" {
+                    o.conn.dbname = takeLongVal(&args, mut &i, hasEq, eqVal, &name)
+                    o.conn.hasDbname = true
+                }
+                "--target", "--db" {
+                    let v = takeLongVal(&args, mut &i, hasEq, eqVal, &name)
+                    match psql_db.parseTarget(&v) {
+                        Ok(t) { o.conn.target = t }
+                        Err(e) { badArg(&e) }
+                    }
+                }
+                "--command" {
+                    append(mut &o.actions, Action.Command(takeLongVal(&args, mut &i, hasEq, eqVal, &name)))
+                }
+                "--file" {
+                    append(mut &o.actions, Action.File(takeLongVal(&args, mut &i, hasEq, eqVal, &name)))
+                }
+                "--output" {
+                    o.outputFile = takeLongVal(&args, mut &i, hasEq, eqVal, &name)
+                }
+                "--log-file" {
+                    o.logFile = takeLongVal(&args, mut &i, hasEq, eqVal, &name)
+                }
+                "--field-separator" {
+                    o.printOpts.fieldsep = takeLongVal(&args, mut &i, hasEq, eqVal, &name)
+                }
+                "--record-separator" {
+                    o.printOpts.recordsep = takeLongVal(&args, mut &i, hasEq, eqVal, &name)
+                }
+                "--pset" {
+                    let v = takeLongVal(&args, mut &i, hasEq, eqVal, &name)
+                    match parsePsetSpec(mut &o.printOpts, &v) {
+                        Ok(_) {}
+                        Err(e) { badArg(&e) }
+                    }
+                }
+                "--set", "--variable" {
+                    let v = takeLongVal(&args, mut &i, hasEq, eqVal, &name)
+                    match strings.cut(&v, "=") {
+                        Some(c) { append(mut &o.initVars, KeyVal{key: c.before.clone(), val: c.after.clone()}) }
+                        None { append(mut &o.initVars, KeyVal{key: v, val: ""}) }
+                    }
+                }
+                else { badArg(&("unrecognized option '" + a + "'")) }
+            }
+            continue
+        }
+        // Short option cluster
+        var j = 1
+        while j < len(a) {
+            let ch = a[j]
+            match ch {
+                '?' { o.help = true; j += 1 }
+                'V' { o.version = true; j += 1 }
+                'l' { o.listDbs = true; j += 1 }
+                '1' { o.singleTx = true; j += 1 }
+                'X' { o.noPsqlrc = true; j += 1 }
+                'S' { o.singleLine = true; j += 1 }
+                'q' { o.quiet = true; j += 1 }
+                'a' { o.echoAll = true; j += 1 }
+                'e' { o.echoQueries = true; j += 1 }
+                'E' { o.echoHidden = true; j += 1 }
+                'n' { j += 1 }
+                'W' { o.passwordPrompt = true; j += 1 }
+                'w' { o.noPasswordPrompt = true; j += 1 }
+                'A' { o.printOpts.mode = psql_format.FormatMode.Unaligned; j += 1 }
+                'H' { o.printOpts.mode = psql_format.FormatMode.Html; j += 1 }
+                'x' { o.printOpts.expanded = psql_format.ExpandedMode.On; j += 1 }
+                't' { o.printOpts.tuplesOnly = true; j += 1 }
+                'h', 'p', 'U', 'd', 'c', 'f', 'o', 'L', 'F', 'R', 'P', 'v' {
+                    var v = ""
+                    if j + 1 < len(a) {
+                        v = a[j + 1..].clone()
+                    } else {
+                        i += 1
+                        if i >= len(args) { badArg(&("option requires an argument -- '" + strFromBytes(&[ch]) + "'")) }
+                        v = args[i].clone()
+                    }
+                    match ch {
+                        'h' { o.conn.host = v; o.conn.hasHost = true }
+                        'p' { o.conn.port = parseIntArg(&v, "-p"); o.conn.hasPort = true }
+                        'U' { o.conn.user = v; o.conn.hasUser = true }
+                        'd' { o.conn.dbname = v; o.conn.hasDbname = true }
+                        'c' { append(mut &o.actions, Action.Command(v)) }
+                        'f' { append(mut &o.actions, Action.File(v)) }
+                        'o' { o.outputFile = v }
+                        'L' { o.logFile = v }
+                        'F' { o.printOpts.fieldsep = v }
+                        'R' { o.printOpts.recordsep = v }
+                        'P' {
+                            match parsePsetSpec(mut &o.printOpts, &v) {
+                                Ok(_) {}
+                                Err(e) { badArg(&e) }
+                            }
+                        }
+                        'v' {
+                            match strings.cut(&v, "=") {
+                                Some(c) { append(mut &o.initVars, KeyVal{key: c.before.clone(), val: c.after.clone()}) }
+                                None { append(mut &o.initVars, KeyVal{key: v, val: ""}) }
+                            }
+                        }
+                        else {}
+                    }
+                    break
+                }
+                else { badArg(&("invalid option -- '" + strFromBytes(&[ch]) + "'")) }
+            }
+        }
+        i += 1
+    }
+    if len(operands) >= 1 && !o.conn.hasDbname {
+        o.conn.dbname = operands[0].clone()
+        o.conn.hasDbname = true
+    }
+    if len(operands) >= 2 && !o.conn.hasUser {
+        o.conn.user = operands[1].clone()
+        o.conn.hasUser = true
+    }
+    if len(operands) > 2 {
+        eprintln("psql: warning: extra command-line argument \"" + operands[2] + "\" ignored")
+    }
+    match io.terminalWidth(1) {
+        Some(w) { o.printOpts.termWidth = w }
+        None {}
+    }
+    return o
+}
+
+// ---------------------------------------------------------------- variables & helpers
+
+fn varTrue(vars: &FastMap[str, str], name: &str): bool {
+    match vars.find(name) {
+        Some(v) {
+            let low = strings.toLowerAscii(v)
+            return low == "1" || low == "on" || low == "true" || low == "yes"
+        }
+        None { return false }
+    }
+}
+
+fn syncVarsFromState(st: mut &State) {
+    st.vars.put("USER", st.conn.user.clone())
+    st.vars.put("DBNAME", st.conn.dbname.clone())
+    st.vars.put("HOST", st.conn.host.clone())
+    st.vars.put("PORT", st.conn.port.toStr())
+    st.vars.put("TARGET", psql_db.dialectLabel(st.conn.dialect))
+    if !st.vars.has("ERROR") { st.vars.put("ERROR", "false") }
+    if !st.vars.has("SQLSTATE") { st.vars.put("SQLSTATE", "") }
+    if !st.vars.has("ROW_COUNT") { st.vars.put("ROW_COUNT", "0") }
+}
+
+fn applySpecialVar(st: mut &State, name: &str, val: &str) {
+    let low = strings.toLowerAscii(val)
+    let on = low == "1" || low == "on" || low == "true" || low == "yes"
+    match name {
+        "QUIET" { st.quiet = on }
+        "ECHO_HIDDEN" { st.echoHidden = on }
+        "SINGLELINE" { st.singleLine = on }
+        "ECHO" {
+            st.echoAll = (low == "all")
+            st.echoQueries = (low == "queries")
+        }
+        else {}
+    }
+}
+
+fn logText(st: mut &State, text: &str) {
+    if st.hasLog {
+        st.logWriter.write(text)
+    }
+}
+
+fn reportSqlError(st: mut &State, msg: &str, stateCode: &str) {
+    eprintln("ERROR:  " + msg)
+    st.hadError = true
+    st.vars.put("ERROR", "true")
+    st.vars.put("SQLSTATE", stateCode.clone())
+    st.vars.put("ROW_COUNT", "0")
+    if varTrue(&st.vars, "ON_ERROR_STOP") {
+        st.exitCode = EXIT_USER
+        st.quit = true
+    }
+}
+
+fn quoteSqlString(s: &str): str {
+    var b = "'"
+    for i in 0..len(s) {
+        if s[i] == '\'' { b += "''" } else { b.addByte(s[i]) }
+    }
+    b += "'"
+    return b
+}
+
+fn quoteSqlIdent(s: &str): str {
+    var b = "\""
+    for i in 0..len(s) {
+        if s[i] == '"' { b += "\"\"" } else { b.addByte(s[i]) }
+    }
+    b += "\""
+    return b
+}
+
+// ---------------------------------------------------------------- SQL execution
+
+fn stripTrailingSemi(d: sqldialect.Dialect, rawSql: &str): str {
+    var sql = strings.trim(rawSql)
+    if len(sql) > 0 && sql[len(sql) - 1] == ';' {
+        if d != sqldialect.Dialect.Oracle || !psql_db.isOraclePlsqlStart(&sql) {
+            sql = strings.trim(&sql[0..len(sql) - 1])
+        }
+    }
+    return sql
+}
+
+fn executeGexec(st: mut &State, rows: &sqldialect.Rows) {
+    let nr = rows.rowCount()
+    let nc = rows.columnCount()
+    for r in 0..nr {
+        if st.quit { break }
+        for c in 0..nc {
+            if st.quit { break }
+            match rows.isNull(r, c) {
+                Ok(isN) {
+                    if !isN {
+                        match rows.text(r, c) {
+                            Ok(stmt) {
+                                if len(strings.trim(&stmt)) > 0 {
+                                    processText(st, &stmt)
+                                }
+                            }
+                            Err(e) { reportSqlError(st, &e.msg, &e.state) }
+                        }
+                    }
+                }
+                Err(e) { reportSqlError(st, &e.msg, &e.state) }
+            }
+        }
+    }
+}
+
+fn runQueryForExec(st: mut &State, sql: &str, isDesc: bool, w: Where): Result[box sqldialect.Rows, sqldialect.DbError] {
+    if isDesc {
+        let wrapped = psql_db.wrapDescribeSql(st.conn.dialect, sql)
+        let r1 = st.conn.db.queryRows(&wrapped, &[], w)
+        if r1.isOk() { return r1 }
+    }
+    return st.conn.db.queryRows(sql, &[], w)
+}
+
+fn executeSql(st: mut &State, rawSql: &str, mode: ExecMode, gTarget: &str) {
+    let sql = stripTrailingSemi(st.conn.dialect, rawSql)
+    let clean = psql_db.skipWsAndComments(&sql)
+    if len(strings.trim(&clean)) == 0 { return }
+
+    st.lastQuery = sql.clone()
+    if st.echoQueries {
+        println(sql)
+    }
+    logText(st, &(sql + "\n"))
+
+    let isDesc = match mode { ExecMode.Gdesc { true } else { false } }
+    let t0 = if st.timing { time.monotonicNs() } else { 0 }
+    let res = runQueryForExec(st, &sql, isDesc, here())
+    let dt = if st.timing { time.monotonicNs() - t0 } else { 0 }
+
+    match res {
+        Err(e) {
+            let msg = if len(e.state) > 0 { e.state + ": " + e.msg } else { e.msg.clone() }
+            let stCode = if len(e.state) > 0 { e.state.clone() } else { e.code.toStr() }
+            reportSqlError(st, &msg, &stCode)
+        }
+        Ok(rows) {
+            st.vars.put("ERROR", "false")
+            st.vars.put("SQLSTATE", "00000")
+            let rc = if rows.columnCount() > 0 { rows.rowCount() } else { max(rows.affected(), 0) }
+            st.vars.put("ROW_COUNT", rc.toStr())
+
+            match mode {
+                ExecMode.Gdesc {
+                    match psql_format.printDescribeResult(mut &st.sink, &rows, &st.opts) {
+                        Ok(_) {}
+                        Err(e) { reportSqlError(st, &e.msg, &e.state) }
+                    }
+                }
+                ExecMode.Gexec {
+                    if rows.columnCount() > 0 {
+                        executeGexec(st, &rows)
+                    }
+                }
+                ExecMode.Gset(gsetPrefix) {
+                    if rows.columnCount() > 0 {
+                        if rows.rowCount() == 0 {
+                            eprintln("no rows returned for \\gset")
+                        } else if rows.rowCount() > 1 {
+                            reportSqlError(st, "more than one row returned for \\gset", "")
+                        } else {
+                            for c in 0..rows.columnCount() {
+                                let colName = match rows.columnName(c) {
+                                    Ok(n) { n }
+                                    Err(_) { "col" + c.toStr() }
+                                }
+                                let varName = gsetPrefix + colName
+                                match rows.isNull(0, c) {
+                                    Ok(isNull) {
+                                        if isNull {
+                                            let _r = st.vars.remove(&varName)
+                                        } else {
+                                            let val = match rows.text(0, c) {
+                                                Ok(s) { s }
+                                                Err(_) {
+                                                    match rows.bytes(0, c) {
+                                                        Ok(b) { "\\x" + sqldialect.hex(&b) }
+                                                        Err(_) { "" }
+                                                    }
+                                                }
+                                            }
+                                            st.vars.put(varName, val)
+                                        }
+                                    }
+                                    Err(_) {}
+                                }
+                            }
+                        }
+                    }
+                }
+                ExecMode.Normal, ExecMode.Expanded {
+                    let expandedOverride = match mode { ExecMode.Expanded { true } else { false } }
+                    if rows.columnCount() > 0 {
+                        if len(gTarget) > 0 {
+                            match psql_format.openTargetSink(gTarget) {
+                                Ok(s) {
+                                    var tmpSink = s
+                                    match psql_format.printResult(mut &tmpSink, &rows, &st.opts, expandedOverride) {
+                                        Ok(_) {}
+                                        Err(e) { reportSqlError(st, &e.msg, &e.state) }
+                                    }
+                                    tmpSink.close()
+                                }
+                                Err(errMsg) { reportSqlError(st, &errMsg, "") }
+                            }
+                        } else {
+                            match psql_format.printResult(mut &st.sink, &rows, &st.opts, expandedOverride) {
+                                Ok(_) {}
+                                Err(e) { reportSqlError(st, &e.msg, &e.state) }
+                            }
+                        }
+                    } else {
+                        let tag = psql_format.formatCommandTag(&sql, rows.affected())
+                        if !st.quiet {
+                            st.sink.writeLine(&tag)
+                            st.sink.flush()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if st.timing {
+        println(psql_format.formatTimingMs(dt))
+    }
+}
+
+// ---------------------------------------------------------------- backslash commands
+
+// Splits a backslash command line into tokens, supporting '...' and "..." quotes.
+fn parseMetaTokens(line: &str): Result[[]str, str] {
+    var out: []str = []
+    var cur = ""
+    var have = false
+    var quote = byte(0)
+    var i = 0
+    while i < len(line) {
+        let c = line[i]
+        if quote != 0 {
+            if c == quote {
+                if quote == '\'' && i + 1 < len(line) && line[i + 1] == '\'' {
+                    cur.addByte('\'')
+                    i += 2
+                    continue
+                }
+                quote = 0
+            } else if c == '\\' && quote == '"' && i + 1 < len(line) {
+                i += 1
+                let n = line[i]
+                if n == 'n' { cur.addByte('\n') }
+                else if n == 't' { cur.addByte('\t') }
+                else if n == 'r' { cur.addByte('\r') }
+                else { cur.addByte(n) }
+            } else {
+                cur.addByte(c)
+            }
+        } else if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            if have {
+                append(mut &out, cur)
+                cur = ""
+                have = false
+            }
+        } else if c == '\'' || c == '"' {
+            quote = c
+            have = true
+        } else if c == '\\' && i + 1 < len(line) && line[i + 1] != '\\' {
+            i += 1
+            cur.addByte(line[i])
+            have = true
+        } else {
+            cur.addByte(c)
+            have = true
+        }
+        i += 1
+    }
+    if quote != 0 { return Err("unterminated quoted string") }
+    if have { append(mut &out, cur) }
+    return Ok(out)
+}
+
+fn printBackslashHelp() {
+    println("General")
+    println("  \\copyright             show usage and distribution terms")
+    println("  \\g [FILE | |CMD]       execute query (and send results to file or pipe)")
+    println("  \\gdesc                 describe result columns for query, without executing")
+    println("  \\gexec                 execute query, then execute each value in its result")
+    println("  \\gset [PREFIX]         execute query and store results in psql variables")
+    println("  \\gx [FILE | |CMD]      as \\g, but forces expanded output mode")
+    println("  \\q                     quit psql")
+    println("  \\watch [SEC]           execute query every SEC seconds")
+    println("")
+    println("Conditionals")
+    println("  \\if EXPR               begin conditional block")
+    println("  \\elif EXPR             alternative branch in conditional block")
+    println("  \\else                  final branch in conditional block")
+    println("  \\endif                 end conditional block")
+    println("")
+    println("Query Buffer")
+    println("  \\p                     show the contents of the query buffer")
+    println("  \\r                     reset (clear) the query buffer")
+    println("  \\w FILE                write query buffer to file")
+    println("")
+    println("Input/Output")
+    println("  \\echo [STRING]         write string to standard output")
+    println("  \\i FILE                execute commands from file")
+    println("  \\ir FILE               as \\i, but relative to location of current script")
+    println("  \\o [FILE | |CMD]       send all query results to file or pipe (or stdout)")
+    println("  \\qecho [STRING]        write string to query output stream")
+    println("")
+    println("Informational (PostgreSQL, SQL Server, and Oracle)")
+    println("  \\d[+] [NAME]           describe table, view, sequence, or index")
+    println("  \\dt[+] [PATTERN]       list tables")
+    println("  \\dv[+] [PATTERN]       list views")
+    println("  \\di[+] [PATTERN]       list indexes")
+    println("  \\ds[+] [PATTERN]       list sequences")
+    println("  \\df[+] [PATTERN]       list functions / procedures")
+    println("  \\dn[+] [PATTERN]       list schemas")
+    println("  \\du[+] [PATTERN]       list roles / users")
+    println("  \\l[+]                  list databases")
+    println("")
+    println("Formatting")
+    println("  \\a                     toggle between unaligned and aligned output mode")
+    println("  \\C [STRING]            set table title, or unset if none")
+    println("  \\f [STRING]            show or set field separator for unaligned query output")
+    println("  \\H                     toggle HTML output mode (currently on/off)")
+    println("  \\pset [NAME [VALUE]]   set table output option")
+    println("  \\t [on|off]            show only rows")
+    println("  \\x [on|off|auto]       toggle expanded output")
+    println("")
+    println("Connection & Variables & OS")
+    println("  \\c [DBNAME [USER [HOST [PORT]]]]  connect to new database")
+    println("  \\conninfo              display information about current connection")
+    println("  \\cd [DIR]              change the current working directory")
+    println("  \\encoding              show client encoding")
+    println("  \\getenv VAR ENVVAR     fetch environment variable into psql variable")
+    println("  \\set [NAME [VALUE]]    set internal variable, or list all if no parameters")
+    println("  \\unset NAME            unset (delete) internal variable")
+    println("  \\timing [on|off]       toggle timing of commands")
+    println("  \\! [COMMAND]           execute command in shell")
+}
+
+fn runIntrospect(st: mut &State, baseCmd: &str, arg: &str, plus: bool) {
+    match psql_db.introspectQueries(st.conn.dialect, baseCmd, arg, plus) {
+        Err(msg) { eprintln(msg) }
+        Ok(qs) {
+            for q in qs {
+                if st.echoHidden {
+                    println("/********** QUERY **********/")
+                    println(q.sql)
+                    println("/***************************/")
+                }
+                let savedTitle = st.opts.title.clone()
+                if len(st.opts.title) == 0 && len(q.title) > 0 {
+                    st.opts.title = q.title.clone()
+                }
+                match st.conn.db.queryRows(&q.sql, &[], here()) {
+                    Ok(rows) {
+                        if rows.columnCount() > 0 {
+                            match psql_format.printResult(mut &st.sink, &rows, &st.opts, false) {
+                                Ok(_) {}
+                                Err(e) { reportSqlError(st, &e.msg, &e.state) }
+                            }
+                        }
+                    }
+                    Err(e) { reportSqlError(st, &e.msg, &e.state) }
+                }
+                st.opts.title = savedTitle
+            }
+        }
+    }
+}
+
+fn isBranchActive(st: &State): bool {
+    let n = len(st.ifStack)
+    if n == 0 { return true }
+    return st.ifStack[n - 1] == IF_ACTIVE
+}
+
+fn unquoteSimple(s: &str): str {
+    let t = strings.trim(s)
+    if len(t) >= 2 && ((t[0] == '\'' && t[len(t) - 1] == '\'') || (t[0] == '"' && t[len(t) - 1] == '"')) {
+        return t[1..len(t) - 1].clone()
+    }
+    return t
+}
+
+fn evalIfExpr(st: &State, rawExpr: &str): Result[bool, str] {
+    let expanded = expandVarsInToken(st, &(strings.trim(rawExpr)))
+    var expr = strings.trim(&expanded)
+    if len(expr) == 0 { return Err("missing expression") }
+    var negate = false
+    while len(expr) > 0 && expr[0] == '!' && !(len(expr) > 1 && expr[1] == '=') {
+        negate = !negate
+        expr = strings.trim(&expr[1..])
+    }
+    var val = false
+    let ne1 = strings.indexOf(&expr, "!=", 0)
+    let ne2 = strings.indexOf(&expr, "<>", 0)
+    let eq2 = strings.indexOf(&expr, "==", 0)
+    let eq1 = strings.indexOfByte(&expr, '=', 0)
+    if ne1 >= 0 {
+        let lhs = unquoteSimple(&expr[0..ne1])
+        let rhs = unquoteSimple(&expr[ne1 + 2..])
+        val = (lhs != rhs)
+    } else if ne2 >= 0 {
+        let lhs = unquoteSimple(&expr[0..ne2])
+        let rhs = unquoteSimple(&expr[ne2 + 2..])
+        val = (lhs != rhs)
+    } else if eq2 >= 0 {
+        let lhs = unquoteSimple(&expr[0..eq2])
+        let rhs = unquoteSimple(&expr[eq2 + 2..])
+        val = (lhs == rhs)
+    } else if eq1 >= 0 {
+        let lhs = unquoteSimple(&expr[0..eq1])
+        let rhs = unquoteSimple(&expr[eq1 + 1..])
+        val = (lhs == rhs)
+    } else {
+        let low = strings.toLowerAscii(&(unquoteSimple(&expr)))
+        match low {
+            "1", "t", "true", "y", "yes", "on" { val = true }
+            "0", "f", "false", "n", "no", "off", "" { val = false }
+            else { return Err("invalid boolean expression: " + expr) }
+        }
+    }
+    return Ok(if negate { !val } else { val })
+}
+
+fn handleConditionalCmd(st: mut &State, cmd: &str, expr: &str): bool {
+    if cmd == "if" {
+        if !isBranchActive(st) {
+            append(mut &st.ifStack, IF_NESTED_INACTIVE)
+            return true
+        }
+        match evalIfExpr(st, expr) {
+            Ok(b) { append(mut &st.ifStack, if b { IF_ACTIVE } else { IF_SKIP_CAN_ELIF }) }
+            Err(m) {
+                eprintln("\\if: " + m)
+                append(mut &st.ifStack, IF_SKIP_CAN_ELIF)
+            }
+        }
+        return true
+    }
+    if cmd == "elif" {
+        let n = len(st.ifStack)
+        if n == 0 { eprintln("\\elif: no matching \\if"); return true }
+        let top = st.ifStack[n - 1]
+        if top == IF_NESTED_INACTIVE || top == IF_DONE { return true }
+        if top == IF_ACTIVE {
+            st.ifStack[n - 1] = IF_DONE
+            return true
+        }
+        match evalIfExpr(st, expr) {
+            Ok(b) { if b { st.ifStack[n - 1] = IF_ACTIVE } }
+            Err(m) { eprintln("\\elif: " + m) }
+        }
+        return true
+    }
+    if cmd == "else" {
+        let n = len(st.ifStack)
+        if n == 0 { eprintln("\\else: no matching \\if"); return true }
+        let top = st.ifStack[n - 1]
+        if top == IF_NESTED_INACTIVE { return true }
+        if top == IF_ACTIVE || top == IF_DONE {
+            st.ifStack[n - 1] = IF_DONE
+        } else {
+            st.ifStack[n - 1] = IF_ACTIVE
+        }
+        return true
+    }
+    if cmd == "endif" {
+        let n = len(st.ifStack)
+        if n == 0 { eprintln("\\endif: no matching \\if"); return true }
+        let _pop = pop(mut &st.ifStack)
+        return true
+    }
+    return false
+}
+
+fn runConnectCmd(st: mut &State, toks: &[]str) {
+    var cp = psql_db.emptyConnectParams()
+    // Preserve current dialect target unless the new target explicitly changes via URI/DSN
+    if len(toks) <= 1 {
+        println("You are now connected to database \"" + st.conn.dbname + "\" as user \"" + st.conn.user + "\".")
+        return
+    }
+    let a1 = &toks[1]
+    if strings.indexOf(a1, "://", 0) >= 0 || strings.indexOf(a1, "=", 0) >= 0 || strings.indexOf(a1, ";", 0) >= 0 {
+        cp.dsn = a1.clone()
+    } else {
+        match st.conn.dialect {
+            sqldialect.Dialect.Postgres { cp.target = psql_db.Target.Postgres }
+            sqldialect.Dialect.SqlServer, sqldialect.Dialect.SqlServerOdbc { cp.target = psql_db.Target.SqlServer }
+            sqldialect.Dialect.Oracle { cp.target = psql_db.Target.Oracle }
+            else {}
+        }
+        if len(a1) > 0 && a1 != "-" { cp.dbname = a1.clone(); cp.hasDbname = true } else { cp.dbname = st.conn.dbname.clone(); cp.hasDbname = true }
+        if len(toks) >= 3 && toks[2] != "-" { cp.user = toks[2].clone(); cp.hasUser = true } else if len(st.conn.user) > 0 { cp.user = st.conn.user.clone(); cp.hasUser = true }
+        if len(toks) >= 4 && toks[3] != "-" { cp.host = toks[3].clone(); cp.hasHost = true } else if len(st.conn.host) > 0 { cp.host = st.conn.host.clone(); cp.hasHost = true }
+        if len(toks) >= 5 && toks[4] != "-" {
+            match strings.parseIntOpt(&toks[4]) {
+                Some(p) { cp.port = p; cp.hasPort = true }
+                None { eprintln("\\connect: invalid port \"" + toks[4] + "\""); return }
+            }
+        } else if st.conn.port > 0 {
+            cp.port = st.conn.port; cp.hasPort = true
+        }
+    }
+    match psql_db.connect(&cp, here()) {
+        Ok(newConn) {
+            st.conn = newConn
+            syncVarsFromState(st)
+            if !st.quiet {
+                println("You are now connected to database \"" + st.conn.dbname + "\" as user \"" + st.conn.user + "\" (" + psql_db.dialectDisplayName(st.conn.dialect) + ").")
+            }
+        }
+        Err(e) {
+            eprintln("connection to server failed: " + e.toStr())
+            st.hadError = true
+            if varTrue(&st.vars, "ON_ERROR_STOP") {
+                st.exitCode = EXIT_USER
+                st.quit = true
+            }
+        }
+    }
+}
+
+fn expandVarsInToken(st: &State, tok: &str): str {
+    var out = ""
+    var i = 0
+    let n = len(tok)
+    while i < n {
+        if tok[i] == ':' {
+            match tryInterpolateVar(st, tok, i) {
+                Some(sub) {
+                    out += &sub.text
+                    i = sub.next
+                    continue
+                }
+                None {}
+            }
+        }
+        out.addByte(tok[i])
+        i += 1
+    }
+    return out
+}
+
+fn joinTail(toks: &[]str): str {
+    var parts: []str = []
+    for idx in 1..len(toks) { append(mut &parts, toks[idx].clone()) }
+    return strings.join(&parts, " ")
+}
+
+fn handleBackslash(st: mut &State, rawCmd: &str, sqlBuf: mut &str) {
+    let trimmed = strings.trim(rawCmd)
+    if len(trimmed) == 0 { return }
+
+    // Conditionals must be processed even while inside an inactive \if branch
+    if strings.startsWith(&trimmed, "if") || strings.startsWith(&trimmed, "elif") ||
+       strings.startsWith(&trimmed, "else") || strings.startsWith(&trimmed, "endif") {
+        var sp = 0
+        while sp < len(trimmed) && trimmed[sp] != ' ' && trimmed[sp] != '\t' { sp += 1 }
+        let kw = trimmed[0..sp]
+        let restExpr = if sp < len(trimmed) { strings.trim(&trimmed[sp..]) } else { "" }
+        if kw == "if" || kw == "elif" || kw == "else" || kw == "endif" {
+            let _handled = handleConditionalCmd(st, &kw, &restExpr)
+            return
+        }
+    }
+    if !isBranchActive(st) { return }
+
+    // Shell escape \! takes the rest of the line verbatim
+    if strings.startsWith(&trimmed, "!") {
+        let shellCmd = strings.trim(&trimmed[1..])
+        let cmd = if len(shellCmd) == 0 {
+            proc.command(&(os.envOr("SHELL", "/bin/sh")), [])
+        } else {
+            proc.command("/bin/sh", ["-c", shellCmd])
+        }
+        match proc.run(&cmd, here()) {
+            Ok(_) {}
+            Err(e) { eprintln("\\!: " + e.toStr()) }
+        }
+        return
+    }
+
+    var toks: []str = []
+    match parseMetaTokens(&trimmed) {
+        Ok(t) { toks = t }
+        Err(m) { eprintln("psql: " + m); return }
+    }
+    if len(toks) == 0 { return }
+    let cmd = toks[0].clone()
+    let skipIdx1 = (cmd == "set" || cmd == "unset" || cmd == "gset" || cmd == "getenv")
+    for idx in 1..len(toks) {
+        if !(skipIdx1 && idx == 1) {
+            toks[idx] = expandVarsInToken(st, &toks[idx])
+        }
+    }
+    let arg1 = if len(toks) >= 2 { toks[1].clone() } else { "" }
+
+    if cmd == "q" || cmd == "quit" {
+        st.quit = true
+        return
+    }
+    if cmd == "?" {
+        printBackslashHelp()
+        return
+    }
+    if cmd == "h" || cmd == "help" {
+        println("Available help: SQL commands depend on target database (" + psql_db.dialectDisplayName(st.conn.dialect) + ").")
+        println("Use \\? for psql backslash commands.")
+        return
+    }
+    if cmd == "copyright" {
+        println("Lexell psql port " + VERSION + " (PostgreSQL / SQL Server / Oracle via sqldialect)")
+        return
+    }
+    if cmd == "encoding" {
+        println("UTF8")
+        return
+    }
+    if cmd == "conninfo" {
+        let hostPart: &str = if len(st.conn.host) > 0 { &st.conn.host } else { "local" }
+        println("You are connected to database \"" + st.conn.dbname + "\" as user \"" + st.conn.user +
+                "\" on host \"" + hostPart + "\" at port \"" + st.conn.port.toStr() +
+                "\" (" + psql_db.dialectDisplayName(st.conn.dialect) + ").")
+        return
+    }
+    if cmd == "c" || cmd == "connect" {
+        runConnectCmd(st, &toks)
+        return
+    }
+    if cmd == "p" {
+        if len(sqlBuf) == 0 { println("Query buffer is empty.") } else { println(sqlBuf) }
+        return
+    }
+    if cmd == "r" {
+        sqlBuf.clear()
+        if !st.quiet { println("Query buffer reset (cleared).") }
+        return
+    }
+    if cmd == "w" {
+        if len(arg1) == 0 { eprintln("\\w: missing required argument"); return }
+        match io.write(&arg1, sqlBuf) {
+            Ok(_) {}
+            Err(e) { eprintln("\\w: " + e.toStr()) }
+        }
+        return
+    }
+    if cmd == "echo" {
+        println(joinTail(&toks))
+        return
+    }
+    if cmd == "qecho" {
+        st.sink.writeLine(&(joinTail(&toks)))
+        st.sink.flush()
+        return
+    }
+    if cmd == "warn" {
+        eprintln(joinTail(&toks))
+        return
+    }
+    if cmd == "timing" {
+        if len(toks) >= 2 {
+            let low = strings.toLowerAscii(&arg1)
+            st.timing = (low == "on" || low == "true" || low == "1")
+        } else {
+            st.timing = !st.timing
+        }
+        if !st.quiet { println(if st.timing { "Timing is on." } else { "Timing is off." }) }
+        return
+    }
+    if cmd == "x" {
+        match applyPset(mut &st.opts, "expanded", len(toks) >= 2, &arg1) {
+            Ok(msg) { if !st.quiet { println(msg) } }
+            Err(m) { eprintln(m) }
+        }
+        return
+    }
+    if cmd == "t" {
+        match applyPset(mut &st.opts, "tuples_only", len(toks) >= 2, &arg1) {
+            Ok(msg) { if !st.quiet { println(msg) } }
+            Err(m) { eprintln(m) }
+        }
+        return
+    }
+    if cmd == "a" {
+        st.opts.mode = match st.opts.mode {
+            psql_format.FormatMode.Unaligned { psql_format.FormatMode.Aligned }
+            else { psql_format.FormatMode.Unaligned }
+        }
+        if !st.quiet {
+            println(match st.opts.mode {
+                psql_format.FormatMode.Unaligned { "Output format is unaligned." }
+                else { "Output format is aligned." }
+            })
+        }
+        return
+    }
+    if cmd == "H" {
+        st.opts.mode = match st.opts.mode {
+            psql_format.FormatMode.Html { psql_format.FormatMode.Aligned }
+            else { psql_format.FormatMode.Html }
+        }
+        if !st.quiet {
+            println(match st.opts.mode {
+                psql_format.FormatMode.Html { "Output format is html." }
+                else { "Output format is aligned." }
+            })
+        }
+        return
+    }
+    if cmd == "C" {
+        match applyPset(mut &st.opts, "title", len(toks) >= 2, &arg1) {
+            Ok(msg) { if !st.quiet { println(msg) } }
+            Err(m) { eprintln(m) }
+        }
+        return
+    }
+    if cmd == "f" {
+        if len(toks) < 2 {
+            println("Field separator is \"" + st.opts.fieldsep + "\".")
+        } else {
+            st.opts.fieldsep = arg1
+            if !st.quiet { println("Field separator is \"" + st.opts.fieldsep + "\".") }
+        }
+        return
+    }
+    if cmd == "pset" {
+        if len(toks) < 2 {
+            println("border\t" + st.opts.border.toStr())
+            println("expanded\t" + (match st.opts.expanded {
+                psql_format.ExpandedMode.On { "on" }
+                psql_format.ExpandedMode.Off { "off" }
+                psql_format.ExpandedMode.Auto { "auto" }
+            }))
+            println("fieldsep\t\"" + st.opts.fieldsep + "\"")
+            println("footer\t" + (if st.opts.footer { "on" } else { "off" }))
+            println("format\t" + (match st.opts.mode {
+                psql_format.FormatMode.Aligned { "aligned" }
+                psql_format.FormatMode.Unaligned { "unaligned" }
+                psql_format.FormatMode.Csv { "csv" }
+                psql_format.FormatMode.Html { "html" }
+            }))
+            println("null\t\"" + st.opts.nullStr + "\"")
+            println("tuples_only\t" + (if st.opts.tuplesOnly { "on" } else { "off" }))
+            return
+        }
+        let val = if len(toks) >= 3 { toks[2].clone() } else { "" }
+        match applyPset(mut &st.opts, &arg1, len(toks) >= 3, &val) {
+            Ok(msg) { if !st.quiet { println(msg) } }
+            Err(m) { eprintln(m) }
+        }
+        return
+    }
+    if cmd == "set" {
+        if len(toks) < 2 {
+            for entry in st.vars.iter() {
+                println(entry.key + " = '" + entry.value + "'")
+            }
+            return
+        }
+        var v = ""
+        if len(toks) >= 3 {
+            var parts: []str = []
+            for idx in 2..len(toks) { append(mut &parts, toks[idx].clone()) }
+            v = strings.join(&parts, "")
+        }
+        st.vars.put(arg1.clone(), v.clone())
+        applySpecialVar(st, &arg1, &v)
+        return
+    }
+    if cmd == "unset" {
+        if len(toks) < 2 { eprintln("\\unset: missing required argument"); return }
+        let _ = st.vars.remove(&arg1)
+        applySpecialVar(st, &arg1, "")
+        return
+    }
+    if cmd == "getenv" {
+        if len(toks) < 3 { eprintln("\\getenv: missing required argument"); return }
+        match os.env(&toks[2]) {
+            Some(v) {
+                st.vars.put(arg1.clone(), v.clone())
+                applySpecialVar(st, &arg1, &v)
+            }
+            None {
+                let _rm = st.vars.remove(&arg1)
+                applySpecialVar(st, &arg1, "")
+            }
+        }
+        return
+    }
+    if cmd == "o" {
+        st.sink.close()
+        let target = joinTail(&toks)
+        if len(strings.trim(&target)) > 0 {
+            let openTarget = if len(arg1) > 0 && arg1[0] == '|' { target } else { arg1.clone() }
+            match psql_format.openTargetSink(&openTarget) {
+                Ok(s) { st.sink = s }
+                Err(e) { eprintln("\\o: " + e); st.sink = psql_format.stdoutSink() }
+            }
+        } else {
+            st.sink = psql_format.stdoutSink()
+        }
+        return
+    }
+    if cmd == "cd" {
+        let dir = if len(toks) >= 2 { arg1 } else { os.homeDir() }
+        match os.setCwd(&dir) {
+            Ok(_) {}
+            Err(errNo) { eprintln("\\cd: could not change directory to \"" + dir + "\": " + io.errorText(errNo)) }
+        }
+        return
+    }
+    if cmd == "g" || cmd == "gx" {
+        let q = if len(strings.trim(sqlBuf)) > 0 { sqlBuf.clone() } else { st.lastQuery.clone() }
+        sqlBuf.clear()
+        let target = joinTail(&toks)
+        let gTarget = if len(arg1) > 0 && arg1[0] == '|' { target } else { arg1.clone() }
+        let mode = if cmd == "gx" { ExecMode.Expanded } else { ExecMode.Normal }
+        executeSql(st, &q, mode, &gTarget)
+        return
+    }
+    if cmd == "gset" {
+        let q = if len(strings.trim(sqlBuf)) > 0 { sqlBuf.clone() } else { st.lastQuery.clone() }
+        sqlBuf.clear()
+        executeSql(st, &q, ExecMode.Gset(arg1.clone()), "")
+        return
+    }
+    if cmd == "gexec" {
+        let q = if len(strings.trim(sqlBuf)) > 0 { sqlBuf.clone() } else { st.lastQuery.clone() }
+        sqlBuf.clear()
+        executeSql(st, &q, ExecMode.Gexec, "")
+        return
+    }
+    if cmd == "gdesc" {
+        let q = if len(strings.trim(sqlBuf)) > 0 { sqlBuf.clone() } else { st.lastQuery.clone() }
+        sqlBuf.clear()
+        executeSql(st, &q, ExecMode.Gdesc, "")
+        return
+    }
+    if cmd == "watch" {
+        let q = if len(strings.trim(sqlBuf)) > 0 { sqlBuf.clone() } else { st.lastQuery.clone() }
+        sqlBuf.clear()
+        if len(strings.trim(&q)) == 0 {
+            eprintln("\\watch: no query to execute")
+            return
+        }
+        let sec = if len(toks) >= 2 { strings.parseIntOpt(&arg1).unwrapOr(2) } else { 2 }
+        let intervalMs = max(sec, 1) * 1000
+        let count = if len(toks) >= 3 { strings.parseIntOpt(&toks[2]).unwrapOr(0) } else { 0 }
+        var iter = 0
+        while !st.quit {
+            if count > 0 && iter >= count { break }
+            executeSql(st, &q, ExecMode.Normal, "")
+            iter += 1
+            if count > 0 && iter >= count { break }
+            let _ = task.sleep(intervalMs)
+        }
+        return
+    }
+    if cmd == "i" || cmd == "ir" {
+        if len(toks) < 2 { eprintln("\\" + cmd + ": missing required argument"); return }
+        let path = if cmd == "ir" && !paths.isAbsolute(&arg1) && len(st.curDir) > 0 {
+            paths.join(&st.curDir, &arg1)
+        } else {
+            arg1.clone()
+        }
+        runFile(st, &path)
+        return
+    }
+
+    // Introspection commands: \d, \dt, \dv, \di, \ds, \df, \dn, \du, \dg, \l (with optional '+')
+    var base = cmd.clone()
+    var plus = false
+    if len(base) > 1 && base[len(base) - 1] == '+' {
+        plus = true
+        base = base[0..len(base) - 1].clone()
+    }
+    match base {
+        "d", "dt", "dv", "di", "ds", "df", "dn", "du", "dg", "l" {
+            runIntrospect(st, &base, &arg1, plus)
+            return
+        }
+        else {}
+    }
+    eprintln("Invalid command \\" + cmd + ". Try \\? for help.")
+}
+
+// ---------------------------------------------------------------- SQL/metacommand scanner
+
+type ScanState = record {
+    buf: str
+    inSingle: bool
+    inDouble: bool
+    dollarTag: str
+    commentDepth: int
+    oraclePlsql: bool
+}
+
+fn newScanState(): ScanState {
+    return ScanState{buf: "", inSingle: false, inDouble: false, dollarTag: "", commentDepth: 0, oraclePlsql: false}
+}
+
+fn isIdentStart(c: byte): bool {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+}
+
+fn isIdentChar(c: byte): bool {
+    return isIdentStart(c) || (c >= '0' && c <= '9')
+}
+
+// Reads an optional $tag$ delimiter at s[pos..]. Returns Some(tagWithDollars) if valid.
+fn matchDollarTag(s: &str, pos: int): Option[str] {
+    if pos >= len(s) || s[pos] != '$' { return None }
+    var j = pos + 1
+    if j < len(s) && s[j] == '$' { return Some("$$") }
+    if j >= len(s) || !isIdentStart(s[j]) { return None }
+    j += 1
+    while j < len(s) && isIdentChar(s[j]) { j += 1 }
+    if j < len(s) && s[j] == '$' { return Some(s[pos..j + 1].clone()) }
+    return None
+}
+
+type VarSubst = value record {
+    text: str
+    next: int
+}
+
+fn tryInterpolateVar(st: &State, line: &str, pos: int): Option[VarSubst] {
+    let n = len(line)
+    if pos + 1 >= n || line[pos] != ':' { return None }
+    if pos > 0 && line[pos - 1] == ':' { return None }
+    if line[pos + 1] == ':' { return None }
+    if pos + 3 < n && line[pos + 1] == '{' && line[pos + 2] == '?' {
+        var j = pos + 3
+        while j < n && line[j] != '}' { j += 1 }
+        if j >= n { return None }
+        let name = line[pos + 3..j]
+        let def = if st.vars.has(&name) { "true" } else { "false" }
+        return Some(VarSubst{text: def, next: j + 1})
+    }
+    if line[pos + 1] == '\'' {
+        var j = pos + 2
+        while j < n && line[j] != '\'' { j += 1 }
+        if j >= n { return None }
+        let name = line[pos + 2..j]
+        match st.vars.find(&name) {
+            Some(val) { return Some(VarSubst{text: quoteSqlString(val), next: j + 1}) }
+            None { return None }
+        }
+    }
+    if line[pos + 1] == '"' {
+        var j = pos + 2
+        while j < n && line[j] != '"' { j += 1 }
+        if j >= n { return None }
+        let name = line[pos + 2..j]
+        match st.vars.find(&name) {
+            Some(val) { return Some(VarSubst{text: quoteSqlIdent(val), next: j + 1}) }
+            None { return None }
+        }
+    }
+    if isIdentStart(line[pos + 1]) {
+        var j = pos + 2
+        while j < n && isIdentChar(line[j]) { j += 1 }
+        let name = line[pos + 1..j]
+        match st.vars.find(&name) {
+            Some(val) { return Some(VarSubst{text: val.clone(), next: j}) }
+            None { return None }
+        }
+    }
+    return None
+}
+
+fn flushSql(st: mut &State, sc: mut &ScanState) {
+    let sql = sc.buf.clone()
+    sc.buf.clear()
+    sc.oraclePlsql = false
+    executeSql(st, &sql, ExecMode.Normal, "")
+}
+
+fn processLine(st: mut &State, sc: mut &ScanState, line: &str) {
+    if st.echoAll { println(line) }
+
+    if !isBranchActive(st) {
+        let t = strings.trim(line)
+        if len(t) > 0 && t[0] == '\\' {
+            let meta = t[1..]
+            handleBackslash(st, &meta, mut &sc.buf)
+        }
+        return
+    }
+
+    // Oracle SQL*Plus style '/' on its own line executes PL/SQL (or current buffer)
+    if st.conn.dialect == sqldialect.Dialect.Oracle && !sc.inSingle && !sc.inDouble &&
+       len(sc.dollarTag) == 0 && sc.commentDepth == 0 {
+        if strings.trim(line) == "/" && len(strings.trim(&sc.buf)) > 0 {
+            flushSql(st, sc)
+            return
+        }
+    }
+
+    var i = 0
+    let n = len(line)
+    while i < n && !st.quit {
+        let c = line[i]
+        if sc.commentDepth > 0 {
+            if c == '/' && i + 1 < n && line[i + 1] == '*' && st.conn.dialect == sqldialect.Dialect.Postgres {
+                sc.commentDepth += 1
+                sc.buf += "/*"
+                i += 2
+            } else if c == '*' && i + 1 < n && line[i + 1] == '/' {
+                sc.commentDepth -= 1
+                sc.buf += "*/"
+                i += 2
+            } else {
+                sc.buf.addByte(c)
+                i += 1
+            }
+            continue
+        }
+        if sc.inSingle {
+            sc.buf.addByte(c)
+            if c == '\'' {
+                if i + 1 < n && line[i + 1] == '\'' {
+                    sc.buf.addByte('\'')
+                    i += 2
+                    continue
+                }
+                sc.inSingle = false
+            }
+            i += 1
+            continue
+        }
+        if sc.inDouble {
+            sc.buf.addByte(c)
+            if c == '"' {
+                if i + 1 < n && line[i + 1] == '"' {
+                    sc.buf.addByte('"')
+                    i += 2
+                    continue
+                }
+                sc.inDouble = false
+            }
+            i += 1
+            continue
+        }
+        if len(sc.dollarTag) > 0 {
+            if c == '$' && strings.startsWith(&line[i..], &sc.dollarTag) {
+                sc.buf += &sc.dollarTag
+                i += len(sc.dollarTag)
+                sc.dollarTag = ""
+            } else {
+                sc.buf.addByte(c)
+                i += 1
+            }
+            continue
+        }
+
+        // Outside quotes/comments
+        if c == '-' && i + 1 < n && line[i + 1] == '-' {
+            sc.buf += &line[i..]
+            break
+        }
+        if c == '/' && i + 1 < n && line[i + 1] == '*' {
+            sc.commentDepth = 1
+            sc.buf += "/*"
+            i += 2
+            continue
+        }
+        if c == '\'' {
+            sc.inSingle = true
+            sc.buf.addByte(c)
+            i += 1
+            continue
+        }
+        if c == '"' {
+            sc.inDouble = true
+            sc.buf.addByte(c)
+            i += 1
+            continue
+        }
+        if c == '$' && st.conn.dialect == sqldialect.Dialect.Postgres {
+            match matchDollarTag(line, i) {
+                Some(tag) {
+                    sc.dollarTag = tag.clone()
+                    sc.buf += &tag
+                    i += len(tag)
+                    continue
+                }
+                None {}
+            }
+        }
+        if c == ':' {
+            match tryInterpolateVar(st, line, i) {
+                Some(sub) {
+                    sc.buf += &sub.text
+                    i = sub.next
+                    continue
+                }
+                None {}
+            }
+        }
+        if c == '\\' {
+            // Backslash metacommand: consume up to '\\' separator (outside \! and quotes) or end of line
+            let start = i + 1
+            var end = n
+            if !(start < n && line[start] == '!') {
+                var q = byte(0)
+                var k = start
+                while k < n {
+                    let ch = line[k]
+                    if q != 0 {
+                        if ch == q { q = 0 }
+                        else if ch == '\\' && q == '"' && k + 1 < n { k += 1 }
+                    } else if ch == '\'' || ch == '"' {
+                        q = ch
+                    } else if ch == '\\' && k + 1 < n && line[k + 1] == '\\' {
+                        end = k
+                        break
+                    }
+                    k += 1
+                }
+            }
+            let meta = line[start..end]
+            handleBackslash(st, &meta, mut &sc.buf)
+            if end < n {
+                i = end + 2
+                continue
+            }
+            return
+        }
+        if c == ';' {
+            if st.conn.dialect == sqldialect.Dialect.Oracle && !sc.oraclePlsql {
+                if psql_db.isOraclePlsqlStart(&sc.buf) { sc.oraclePlsql = true }
+            }
+            if sc.oraclePlsql {
+                sc.buf.addByte(';')
+                i += 1
+            } else {
+                flushSql(st, sc)
+                i += 1
+            }
+            continue
+        }
+        sc.buf.addByte(c)
+        i += 1
+    }
+
+    if len(sc.buf) > 0 {
+        if st.singleLine && !sc.inSingle && !sc.inDouble && len(sc.dollarTag) == 0 && sc.commentDepth == 0 {
+            flushSql(st, sc)
+        } else {
+            sc.buf.addByte('\n')
+        }
+    }
+}
+
+fn processText(st: mut &State, text: &str) {
+    var sc = newScanState()
+    var lines = strings.lines(text)
+    while !st.quit {
+        match lines.next() {
+            Some(ln) { processLine(st, mut &sc, &ln) }
+            None { break }
+        }
+    }
+    if !st.quit && len(strings.trim(&sc.buf)) > 0 {
+        flushSql(st, mut &sc)
+    }
+}
+
+fn runFile(st: mut &State, path: &str) {
+    if path == "-" {
+        runStream(st, mut &(io.stdin()), false)
+        return
+    }
+    var text = ""
+    match io.read(path) {
+        Ok(s) { text = s }
+        Err(e) {
+            eprintln(path + ": " + e.toStr())
+            st.hadError = true
+            if varTrue(&st.vars, "ON_ERROR_STOP") {
+                st.exitCode = EXIT_USER
+                st.quit = true
+            }
+            return
+        }
+    }
+    let prevDir = st.curDir.clone()
+    let parent = paths.parentOf(path)
+    st.curDir = if len(parent) > 0 { parent } else { "." }
+    processText(st, &text)
+    st.curDir = prevDir
+}
+
+fn promptStr(st: &State, sc: &ScanState): str {
+    let base = &st.conn.dbname
+    var stateChar = '='
+    if sc.inSingle { stateChar = '\'' }
+    else if sc.inDouble { stateChar = '"' }
+    else if len(sc.dollarTag) > 0 { stateChar = '$' }
+    else if sc.commentDepth > 0 { stateChar = '*' }
+    else if len(strings.trim(&sc.buf)) > 0 { stateChar = '-' }
+    let tag = if st.conn.dialect == sqldialect.Dialect.Postgres { "" } else { "(" + psql_db.dialectLabel(st.conn.dialect) + ")" }
+    return base + tag + strFromBytes(&[stateChar]) + "> "
+}
+
+fn runStream(st: mut &State, reader: mut &io.Reader, interactive: bool) {
+    var sc = newScanState()
+    if interactive && !st.quiet {
+        println("psql (" + VERSION + ", " + psql_db.dialectDisplayName(st.conn.dialect) + ")")
+        println("Type \"\\?\" for help, \"\\q\" to quit.\n")
+    }
+    while !st.quit {
+        if interactive {
+            print(promptStr(st, &sc))
+            match io.flushStdout() {
+                Ok(_) {}
+                Err(_) { break }
+            }
+        }
+        var optLine: Option[str] = None
+        match reader.readLine() {
+            Ok(x) { optLine = x }
+            Err(e) {
+                eprintln("psql: " + e.toStr())
+                st.hadError = true
+                break
+            }
+        }
+        match optLine {
+            Some(ln) { processLine(st, mut &sc, &ln) }
+            None { break }
+        }
+    }
+    if !st.quit && len(strings.trim(&sc.buf)) > 0 {
+        flushSql(st, mut &sc)
+    }
+}
+
+// ---------------------------------------------------------------- main
+
+fn main() {
+    var o = parseArgs(os.arguments())
+    if o.help {
+        print(usage())
+        return
+    }
+    if o.version {
+        println("psql (Lexell) " + VERSION)
+        return
+    }
+
+    if o.passwordPrompt && !o.conn.hasPassword {
+        if io.isTerminal(0) {
+            print("Password: ")
+            let _ = io.flushStdout()
+            var stdin = io.stdin()
+            match stdin.readLine() {
+                Ok(optPw) {
+                    match optPw {
+                        Some(pw) { o.conn.password = pw; o.conn.hasPassword = true }
+                        None {}
+                    }
+                }
+                Err(_) {}
+            }
+        }
+    }
+
+    let conn = match psql_db.connect(&o.conn, here()) {
+        Ok(c) { c }
+        Err(e) { failExit(EXIT_BADCONN, &("psql: error: " + e.toStr())) }
+    }
+
+    var sink = psql_format.stdoutSink()
+    if len(o.outputFile) > 0 {
+        sink = match psql_format.openTargetSink(&o.outputFile) {
+            Ok(s) { s }
+            Err(e) { failExit(EXIT_FAIL, &("psql: " + o.outputFile + ": " + e)) }
+        }
+    }
+
+    var hasLog = false
+    var logWriter = io.stdout()
+    if len(o.logFile) > 0 {
+        match io.openAppend(&o.logFile) {
+            Ok(w) { logWriter = w; hasLog = true }
+            Err(e) { failExit(EXIT_FAIL, &("psql: " + o.logFile + ": " + e.toStr())) }
+        }
+    }
+
+    var st = State{
+        conn: conn,
+        opts: replace(mut &o.printOpts, psql_format.defaultPrintOpts()),
+        sink: sink,
+        hasLog: hasLog,
+        logWriter: logWriter,
+        vars: newFastMap[str, str](),
+        ifStack: [],
+        timing: false,
+        quiet: o.quiet,
+        echoAll: o.echoAll,
+        echoQueries: o.echoQueries,
+        echoHidden: o.echoHidden,
+        singleLine: o.singleLine,
+        lastQuery: "",
+        curDir: os.cwd(),
+        quit: false,
+        hadError: false,
+        exitCode: EXIT_OK
+    }
+    syncVarsFromState(mut &st)
+    for kv in o.initVars {
+        st.vars.put(kv.key.clone(), kv.val.clone())
+        applySpecialVar(mut &st, &kv.key, &kv.val)
+    }
+
+    if o.listDbs {
+        runIntrospect(mut &st, "l", "", false)
+        st.sink.close()
+        if st.hasLog { let _c1 = st.logWriter.close() }
+        exit(if st.exitCode != 0 { st.exitCode } else { EXIT_OK })
+    }
+
+    // Load ~/.psqlrc for interactive or file runs when -X and -c are not given
+    if !o.noPsqlrc && len(o.actions) == 0 {
+        let home = os.homeDir()
+        if len(home) > 0 {
+            let rcPath = paths.join(&home, ".psqlrc")
+            if fs.isFile(&rcPath) {
+                runFile(mut &st, &rcPath)
+            }
+        }
+    }
+
+    let interactive = len(o.actions) == 0 && io.isTerminal(0) && io.isTerminal(1)
+    if o.singleTx && !interactive {
+        let beginQ = psql_db.beginSql(st.conn.dialect)
+        if !(st.conn.dialect == sqldialect.Dialect.Oracle) {
+            let _bg = st.conn.db.exec(&beginQ, here())
+        }
+    }
+
+    if len(o.actions) > 0 {
+        for act in o.actions {
+            if st.quit { break }
+            match act {
+                Action.Command(cmdText) {
+                    let trimmed = strings.trim(&cmdText)
+                    if len(trimmed) > 0 && trimmed[0] == '\\' {
+                        processText(mut &st, &trimmed)
+                    } else {
+                        processText(mut &st, &cmdText)
+                    }
+                }
+                Action.File(path) {
+                    runFile(mut &st, &path)
+                }
+            }
+        }
+    } else {
+        var stdin = io.stdin()
+        runStream(mut &st, mut &stdin, interactive)
+    }
+
+    if o.singleTx && !interactive {
+        if !st.hadError && !st.quit {
+            let commitQ = psql_db.commitSql(st.conn.dialect)
+            match st.conn.db.exec(&commitQ, here()) {
+                Ok(_) {}
+                Err(e) { reportSqlError(mut &st, &e.msg, &e.state) }
+            }
+        } else {
+            let rbQ = psql_db.rollbackSql(st.conn.dialect)
+            let _rb = st.conn.db.exec(&rbQ, here())
+        }
+    }
+
+    st.sink.close()
+    if st.hasLog { let _c2 = st.logWriter.close() }
+    if st.exitCode != 0 {
+        exit(st.exitCode)
+    }
+}
