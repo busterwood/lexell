@@ -299,12 +299,13 @@ def main():
             return rss
 
         def idle(timeout=120):
-            # Idle: the hints are on the status line and the screen is still.
+            # Idle: the idle hints (ctrl+p commands; the busy ones say "alt+enter
+            # send now", so not "enter send") and the screen is still.
             end = time.time() + timeout
             last = None
             while time.time() < end:
                 s = tm.screen()
-                if s and "enter send" in s[-1] and s == last:
+                if s and "ctrl+p commands" in s[-1] and s == last:
                     return
                 last = s
                 time.sleep(0.15)
@@ -362,7 +363,7 @@ def main():
                     while time.time() < end:
                         sample("fan-out")
                         s_ = tm.screen()
-                        if s_ and "enter send" in s_[-1]:
+                        if s_ and "ctrl+p commands" in s_[-1]:
                             break
                         if k % 2 == 0:
                             snap("p%d-fanout" % (i + 1))
@@ -389,7 +390,7 @@ def main():
         while time.time() < end:
             sample("fan-out")
             s = tm.screen()
-            if s and "enter send" in s[-1] and any("subagents are done" in l for l in s):
+            if s and "ctrl+p commands" in s[-1] and any("subagents are done" in l for l in s):
                 break
             time.sleep(0.5)
         idle()

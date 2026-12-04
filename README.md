@@ -45,6 +45,7 @@ Measured on an AMD Ryzen 7 8745HS running Linux 7.2 at a fixed 3.8 GHz clock (`c
 | CLI tools & parsers | Faster than Go's `regexp`, `jq`, `eza`, GNU `grep`, multi-threaded GNU `sort`, `cmark` on spec examples, and Python JSON | [PERFORMANCE.md](PERFORMANCE.md) |
 | 38-digit `Decimal` | Faster than .NET `Decimal` on every operation and Java `BigDecimal` on 9 of 10 | [PERFORMANCE.md](PERFORMANCE.md) |
 | LexDB vs. PostgreSQL 18 | **2.71–2.96× faster** than 4-core PostgreSQL on ClickBench and TPC-H warm (**1.15–3.19×** disk-cold), **43/43** ClickBench warm faster, **2.32×** JSONBench (1M) on one core warm, **6.10–7.60×** disk-cold, **1.92×** building JSON from tables (geomean; 9/10 faster), 2.48–2.69× durable updates (`pgbench`), 1.48–1.49× 4-core OLTP reads via 3 replicas | [LEXDB.md](LEXDB.md) · [full report](lexell/docs/lexdb/performance.md) |
+| lxa coding agent | **25 MB** peak over a real DeepSeek session with 5 subagents at once; **94.5 MB** with 20 subagents each making 60 tool calls (OpenCode 2.4.4: about 410 MB idle) | [LXA.md](LXA.md) |
 
 Where others are ahead: Rust leads on floating-point (`nbody`), sorting with closures (`closures`), byte tokenizing (`tokens`), and `matmul_vec`; Java leads on allocation-heavy microbenchmarks (`lists`, `trees`, `strings`), scalar `matmul`, `btree`, `enum_eval`, and `array_vec`/`matmul_vec`/`dot_vec`; PostgreSQL leads on single-process multi-threaded reads and high-concurrency multi-statement read-write transactions. See the linked reports for the full breakdown.
 
@@ -210,6 +211,10 @@ This also prints `24.49`. The repository includes [other command-line tools, a R
 
 [LEXDB.md](LEXDB.md) introduces it, with its features and benchmarks against PostgreSQL 18. The [LexDB documentation](lexell/docs/lexdb/README.md) has the SQL references for all three dialects.
 
+## lxa
+
+[lxa](LXA.md) is a terminal coding agent in the style of OpenCode, written in Lexell as one 3 MB executable. It has subagents you can watch and walk into, a summary view of the work, sessions that resume with their subagents where they were, and history search beyond compaction. It stays under 50 MB in normal use and under 100 MB with twenty subagents at once. [LXA.md](LXA.md) describes it, with its memory measurements.
+
 ## Why I built Lexell
 
 I’ve been writing software professionally since the 1990s. I remember how fast Turbo Pascal felt. I followed Niklaus Wirth’s work from Pascal to Oberon because I admired his insistence on simplicity. Years later, Rust got me interested in checked ownership, though on my laptop the toolchain felt larger and slower than I wanted. Then I came across [group borrowing](https://verdagon.dev/blog/valen-group-borrowing) on Hacker News. I wondered whether I could get that quick edit–compile–run loop back in a language with braces, a small compiler and borrow checking without lifetime annotations.
@@ -243,6 +248,7 @@ See the [database streaming design](lexell/design/db-streaming.md) for an exampl
 | [Database streaming](lexell/design/db-streaming.md) | How typed row mapping and bounded batches work. |
 | [Concurrency](lexell/design/concurrency.md) | Tasks, the event loop and worker processes. |
 | [LexDB](LEXDB.md), [documentation](lexell/docs/lexdb/README.md), and [performance](lexell/docs/lexdb/performance.md) | Introduction, shared-nothing design, benchmarks, materialized views, skipping indexes, and SQL references for all three doors. |
+| [lxa](LXA.md) and its [design](lexell/design/lxa.md) | The terminal coding agent: features, memory measurements, and how it is built and tested. |
 | [Lexell performance](PERFORMANCE.md) and [native versus C](lexell/design/native-vs-c.md) | Language, library, HTTP server, and CLI measurements, caveats, and the two backends. |
 | [Repository guide](lexell/README.md) and [project history](HISTORY.md) | The source tree, test suites and how the project evolved. |
 
