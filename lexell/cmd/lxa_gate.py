@@ -278,7 +278,7 @@ def case_clean_bash(c):
     check(code == 143, "exit %d, want 143: %s" % (code, err[-300:]))
     check(not alive(pgid), "the command's group is still alive")
     res = c.texts("build", "tool_result")
-    check(len(res) == 1 and "lxa quit while this ran" in res[0], "the call's result: %r" % res)
+    check(len(res) == 1 and "lxa stopped this session while this ran" in res[0], "the call's result: %r" % res)
     check(c.agent("build")[1] == "running", "the agent should stay running to resume")
     code, out, err = c.run(["run", "-c"])
     check(code == 0 and c.texts("build", "text")[-1] == "carried on", "the agent did not carry on: " + err)
