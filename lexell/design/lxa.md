@@ -25,6 +25,9 @@ An OpenCode-style terminal agent: one process, written in Lexell, built as
 10. **small memory:** an active session, subagents included, stays under 50 MB resident,
     and never reaches 100 MB (section 11). OpenCode, Antigravity and Claude Code
     typically use 400 to 600 MB.
+11. **live reload, no restarts:** a change to the config, agents, skills, themes, keys or
+    AGENTS.md is picked up while lxa runs, as OpenCode does (section 3.4). Claude Code
+    only sees such changes after a restart.
 
 Single process: no daemon, no server. Quitting stops everything, and starting again
 picks everything up from the database (section 5).
@@ -209,6 +212,46 @@ earlier thinking is sent back.
   (that API carries its own encrypted reasoning items).
 - The cost is context: preserved thinking fills the window faster. Compaction's pruning
   step (section 9.2) also drops the thinking of turns outside the verbatim tail.
+
+### 3.4 Live reload
+
+lxa notices changes to its files while it runs; nothing needs a restart. OpenCode does the
+same (`packages/core/src/config.ts` and `config/watch.ts`). It watches each config root and
+the parent of each config file, so that a file deleted and created again is seen, debounces
+for 100 ms, reloads, and tells the rest of the app only when the result differs.
+
+**What is watched:**
+- `~/.config/lxa/` and the project's `.lxa/`: `config.yaml`, `agents/`, `skills/`, `themes/`
+- `AGENTS.md` (and `CLAUDE.md`) in the project
+
+**How:** a new library module, `lib/fswatch.lxl`.
+- It uses inotify on Linux, waited on as a task like any other file descriptor.
+- It watches directories, not files, so the save styles editors use (write a temporary
+  file, then rename it over the old one) are seen.
+- Events are debounced for 150 ms per root.
+- Content is hashed, so a touch, or lxa's own write from the settings dialog, does not
+  reload twice.
+- Where inotify fails (a network file system, or too many watches), it falls back to
+  polling `stat` every 2 s.
+
+**What happens on a change:**
+
+| Changed | Takes effect |
+|---|---|
+| providers, models, params, thinking, compaction | from the next request. A request in flight keeps what it started with. The model picker updates at once. |
+| a model the session uses is removed | the session keeps its model ref. The next request stops with a notice, and the model picker opens. |
+| `ui:` (theme, view defaults), themes, `keys:` | at once, on the next frame |
+| agent definitions | new and changed agents appear in the pickers and the Tab cycle at once. A running agent keeps the definition it started with, because its system prompt is part of its cached prompt and of its resume record. `/agent reload` applies the new one to the current agent. |
+| skills | the `/skills` dialog and `@` completion update at once. Running agents are told at their next user turn, by an appended note ("new skills: x, y"), not by rewriting their system prompt, so the prompt cache holds (section 3.3). |
+| `AGENTS.md` | the same: an appended note at the next user turn ("AGENTS.md changed:" and the new text, or a diff when it is short) |
+| API key sources | re-read when they change, and after any 401 |
+
+**A bad edit** keeps the last good config. A toast shows the error with its file and line,
+and `/config` shows the full `lxa config check` report. Once the file is fixed, the next
+save reloads it.
+
+**Every reload is visible:** a short toast says "config reloaded", "agent reviewer added" or
+"2 new skills", and the session's log records it.
 
 ### 3.2 API keys
 
