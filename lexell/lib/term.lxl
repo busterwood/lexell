@@ -1,27 +1,35 @@
 // term: the terminal for full-screen programs, for tasks: raw mode (restored
-// when its value is dropped), the window's size, and keyboard input read
-// as a task and decoded into keys and pastes.
+// when its value is dropped), the window's size and its changes (SIGWINCH),
+// keyboard and mouse input read as a task and decoded, the terminal's own
+// colours (for a theme that follows it), the clipboard (OSC 52), and the
+// escape sequences a renderer needs (cursor, synchronized output).
 //
 //     var raw = try term.enterRaw()            // restored at the end of the scope
-//     term.write(term.PASTE_ON + term.KEYS_ON)
+//     term.write(term.ALT_ON + term.PASTE_ON + term.KEYS_ON + term.MOUSE_ON)
 //     var rd = term.newReader()
+//     let colors = term.queryColors(mut &rd, 100)   // at most ~100 ms
 //     while true {
 //         match try rd.next() {
 //             term.Input.Press(k) { if k.isCtrl('c') { break } }
 //             term.Input.Paste(text) { ... }
+//             term.Input.Mouse(m) { ... }
 //             else {}
 //         }
 //     }
-//     term.write(term.KEYS_OFF + term.PASTE_OFF)
+//     term.write(term.RESET_MODES)
 //
 // Decoder is the pure part: bytes in, inputs out, with no terminal, so it is
 // tested by byte sequences. It knows the legacy encodings (control bytes,
 // ESC for Alt, CSI and SS3 cursor and editing keys with xterm modifiers),
 // the kitty keyboard protocol's CSI code;mods u (which tells Shift+Enter
-// from Enter), and bracketed paste. A lone ESC is told from the start of a
-// sequence by time: the Reader flushes it as Escape after ESC_MS of quiet.
+// from Enter), bracketed paste, SGR mouse reports, focus in and out, and the
+// terminal's replies: OSC 10/11/4 colours and other replies (DA1) as Reply.
+// A lone ESC is told from the start of a sequence by time: the Reader
+// flushes it as Escape after ESC_MS of quiet.
 import "task"
 import "strings"
+import "base64"
+import "time"
 
 extern "c" fn tcgetattr(fd: i32, t: mut &[]byte): i32
 extern "c" fn tcsetattr(fd: i32, how: i32, t: &[]byte): i32
@@ -49,6 +57,70 @@ pub const KEYS_OFF = "\x1b[<u"
 // The alternate screen (with the cursor saved) and back.
 pub const ALT_ON = "\x1b[?1049h"
 pub const ALT_OFF = "\x1b[?1049l"
+// Mouse reports on and off: presses, releases, drags and the wheel, in the
+// SGR encoding (any column, and releases tell which button).
+pub const MOUSE_ON = "\x1b[?1000h\x1b[?1002h\x1b[?1006h"
+pub const MOUSE_OFF = "\x1b[?1006l\x1b[?1002l\x1b[?1000l"
+// Motion without a button held is reported too (hover); MOUSE_OFF ends it.
+pub const MOUSE_MOTION_ON = "\x1b[?1003h"
+pub const MOUSE_MOTION_OFF = "\x1b[?1003l"
+// Focus in and out reported as Input.Focus.
+pub const FOCUS_ON = "\x1b[?1004h"
+pub const FOCUS_OFF = "\x1b[?1004l"
+// Synchronized output (DEC mode 2026): the terminal shows what is written
+// between the two at once, so a frame never shows half drawn.
+pub const SYNC_BEGIN = "\x1b[?2026h"
+pub const SYNC_END = "\x1b[?2026l"
+pub const CURSOR_SHOW = "\x1b[?25h"
+pub const CURSOR_HIDE = "\x1b[?25l"
+// Line wrap at the right margin off and on (a renderer that places every
+// cell itself turns it off, so the last column never scrolls).
+pub const WRAP_OFF = "\x1b[?7l"
+pub const WRAP_ON = "\x1b[?7h"
+pub const CLEAR = "\x1b[H\x1b[2J"
+pub const SGR_RESET = "\x1b[0m"
+// Everything the constants above turn on, turned off, in the order that
+// undoes them: for the end of a program and its failure paths.
+pub const RESET_MODES = "\x1b[?2026l\x1b[0m\x1b[?1003l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1004l\x1b[?2004l\x1b[<u\x1b[?7h\x1b[0 q\x1b[?1049l\x1b[?25h"
+
+// The cursor's shape (DECSCUSR); Default is the terminal's own.
+pub type CursorShape = value closed { Default; Block; BlinkBlock; Underline; BlinkUnderline; Bar; BlinkBar }
+
+// The sequence that sets the cursor's shape.
+pub fn cursorShape(c: CursorShape): str {
+    let n = match c {
+        CursorShape.Default { 0 }
+        CursorShape.BlinkBlock { 1 }
+        CursorShape.Block { 2 }
+        CursorShape.BlinkUnderline { 3 }
+        CursorShape.Underline { 4 }
+        CursorShape.BlinkBar { 5 }
+        CursorShape.Bar { 6 }
+    }
+    return "\x1b[" + n.toStr() + " q"
+}
+
+// Appends the sequence that moves the cursor to column x, row y (both from 0).
+pub fn addMoveTo(out: mut &str, x: int, y: int) {
+    out += "\x1b["
+    out.addInt(y + 1)
+    out.addByte(';')
+    out.addInt(x + 1)
+    out.addByte('H')
+}
+
+// The sequence that moves the cursor to column x, row y (both from 0).
+pub fn moveTo(x: int, y: int): str {
+    var s = ""
+    addMoveTo(mut &s, x, y)
+    return s
+}
+
+// The OSC 52 sequence that puts text on the system clipboard (the terminal
+// must allow it; most do for writing, few for reading).
+pub fn copyToClipboard(text: &str): str {
+    return "\x1b]52;c;" + base64.encode(text) + "\x1b\\"
+}
 
 // A failed terminal call: what was called and the errno.
 pub type TermError = value record {
@@ -101,6 +173,31 @@ pub fn size(): Option[Size] {
     return Some(Size{cols: cols, rows: rows})
 }
 
+// The signal a terminal sends when its window changes size.
+pub const SIGWINCH = 28
+
+// Starts watching for window changes now, so one that comes before the
+// first waitResize is not lost (and does not reach its default action).
+pub fn watchResize() {
+    let sigs = [SIGWINCH]
+    task.watchSignals(&sigs)
+}
+
+// Parks until the window changes size, then gives the new size (several
+// changes that came meanwhile are one). Err when the task is cancelled or
+// the deadline of an enclosing within passes.
+pub fn waitResize(w: Where): Result[Size, task.Cancelled] {
+    let sigs = [SIGWINCH]
+    while true {
+        try task.waitSignal(&sigs, w)
+        match size() {
+            Some(z) { return Ok(z) }
+            None {}
+        }
+    }
+    return Err(task.Cancelled.Cancelled)
+}
+
 // Writes s to standard output at once (not through print's buffer).
 pub fn write(s: &str) {
     var off = 0
@@ -150,6 +247,75 @@ pub fn (k: Key) toStr(): str {
     return s + codeName(k.code)
 }
 
+// The key as a person reads it in a hint or a message: "Ctrl+C",
+// "Shift+Enter", "Alt+B", "PageUp", "Esc", "Ctrl+-".
+pub fn (k: Key) label(): str {
+    var s = ""
+    if k.mods & CTRL != 0 { s += "Ctrl+" }
+    if k.mods & ALT != 0 { s += "Alt+" }
+    if k.mods & SUPER != 0 { s += "Super+" }
+    if k.mods & SHIFT != 0 { s += "Shift+" }
+    if k.code == Code.Char {
+        if k.ch == 32 { return s + "Space" }
+        var c = ""
+        addRune(mut &c, if k.mods & (CTRL | ALT) != 0 && k.ch >= int('a') && k.ch <= int('z') { k.ch - 32 } else { k.ch })
+        return s + c
+    }
+    let names = ["Enter", "Tab", "Backspace", "Esc", "Up", "Down", "Left", "Right", "Home", "End", "PageUp", "PageDown",
+        "Insert", "Delete"]
+    let codes = [Code.Enter, Code.Tab, Code.Backspace, Code.Escape, Code.Up, Code.Down, Code.Left, Code.Right,
+        Code.Home, Code.End, Code.PageUp, Code.PageDown, Code.Insert, Code.Delete]
+    for i in 0..len(codes) {
+        if codes[i] == k.code { return s + names[i] }
+    }
+    return s + strings.toUpperAscii(&codeName(k.code))
+}
+
+// The key a name like Key.toStr's means: modifiers ("ctrl+", "alt+",
+// "shift+", "super+", in any order) and a key name ("enter", "pageup", "f5",
+// "space", "plus" for "+", or one character). None for a name it does not
+// know. Letters with Ctrl or Alt are lower case, as the decoder gives them.
+pub fn parseKey(name: &str): Option[Key] {
+    var mods = 0
+    var rest = name
+    while true {
+        let plus = strings.indexOf(rest, "+", 0)
+        if plus <= 0 || plus == len(rest) - 1 { break }
+        let m = rest[0..plus]
+        if m == "ctrl" || m == "c" {
+            mods = mods | CTRL
+        } else if m == "alt" || m == "meta" || m == "m" {
+            mods = mods | ALT
+        } else if m == "shift" || m == "s" {
+            mods = mods | SHIFT
+        } else if m == "super" || m == "cmd" {
+            mods = mods | SUPER
+        } else {
+            return None
+        }
+        rest = rest[plus + 1..]
+    }
+    if rest == "space" { return Some(Key{code: Code.Char, ch: 32, mods: mods}) }
+    if rest == "plus" { return Some(Key{code: Code.Char, ch: int('+'), mods: mods}) }
+    let codes = [Code.Enter, Code.Tab, Code.Backspace, Code.Escape, Code.Up, Code.Down, Code.Left, Code.Right,
+        Code.Home, Code.End, Code.PageUp, Code.PageDown, Code.Insert, Code.Delete, Code.F1, Code.F2, Code.F3,
+        Code.F4, Code.F5, Code.F6, Code.F7, Code.F8, Code.F9, Code.F10, Code.F11, Code.F12]
+    for c in codes {
+        if codeName(c) == rest { return Some(Key{code: c, ch: 0, mods: mods}) }
+    }
+    if rest == "esc" { return Some(Key{code: Code.Escape, ch: 0, mods: mods}) }
+    if rest == "return" { return Some(Key{code: Code.Enter, ch: 0, mods: mods}) }
+    if rest == "pgup" { return Some(Key{code: Code.PageUp, ch: 0, mods: mods}) }
+    if rest == "pgdown" { return Some(Key{code: Code.PageDown, ch: 0, mods: mods}) }
+    if rest == "del" { return Some(Key{code: Code.Delete, ch: 0, mods: mods}) }
+    if len(rest) == 0 { return None }
+    let d = strings.decodeAt(rest, 0)
+    if !d.ok || d.size != len(rest) { return None }
+    var ch = d.rune
+    if mods & (CTRL | ALT) != 0 && ch >= int('A') && ch <= int('Z') { ch += 32 }
+    return Some(Key{code: Code.Char, ch: ch, mods: mods})
+}
+
 fn codeName(c: Code): str {
     return match c {
         Code.Char { "char" }
@@ -186,15 +352,91 @@ fn codeName(c: Code): str {
 pub type Input = closed {
     Press(Key)
     Paste(str)          // the text of a bracketed paste
+    Mouse(Mouse)
+    Color { slot: int; rgb: int }   // a colour reply: slot COLOR_FG, COLOR_BG or 0..255, rgb 0xRRGGBB
+    Focus(bool)         // the window gained (true) or lost focus
+    Reply(str)          // another reply of the terminal (DA1 "ESC[?62;22c", ...), as received
     Unknown(str)        // a sequence the decoder does not know, as received
 }
+
+// The slots of Input.Color for OSC 10 (foreground) and OSC 11 (background);
+// palette colours have their index.
+pub const COLOR_FG = -1
+pub const COLOR_BG = -2
 
 pub fn (i: &Input) toStr(): str {
     return match i {
         Input.Press(k) { k.toStr() }
         Input.Paste(t) { "paste " + len(t).toStr() + " bytes" }
+        Input.Mouse(m) { m.toStr() }
+        Input.Color(slot, rgb) { "color " + slotName(slot) + " " + hexRgb(rgb) }
+        Input.Focus(f) { if f { "focus in" } else { "focus out" } }
+        Input.Reply(s) { "reply " + strings.replaceAll(s, "\x1b", "ESC") }
         Input.Unknown(s) { "unknown " + strings.replaceAll(s, "\x1b", "ESC") }
     }
+}
+
+fn slotName(slot: int): str {
+    if slot == COLOR_FG { return "fg" }
+    if slot == COLOR_BG { return "bg" }
+    return slot.toStr()
+}
+
+// "#1e1e2e" for 0x1e1e2e.
+pub fn hexRgb(rgb: int): str {
+    var s = "#"
+    let digits = "0123456789abcdef"
+    var shift = 20
+    while shift >= 0 {
+        s.addByte(digits[(rgb >> shift) & 15])
+        shift -= 4
+    }
+    return s
+}
+
+// What a mouse report says happened. Move is motion with no button held
+// (only with MOUSE_MOTION_ON); Drag is motion with one held.
+pub type MouseKind = value closed { Press; Release; Drag; Move; WheelUp; WheelDown; WheelLeft; WheelRight }
+
+// A mouse report: what, which button (0 left, 1 middle, 2 right, 3 none,
+// 7.. the extra buttons), the cell (x, y from 0) and the modifier bits.
+pub type Mouse = value record {
+    pub kind: MouseKind
+    pub button: int
+    pub x: int
+    pub y: int
+    pub mods: int
+}
+
+// "press left 3,4", "wheelup 0,0 ctrl"
+pub fn (m: Mouse) toStr(): str {
+    var s = match m.kind {
+        MouseKind.Press { "press" }
+        MouseKind.Release { "release" }
+        MouseKind.Drag { "drag" }
+        MouseKind.Move { "move" }
+        MouseKind.WheelUp { "wheelup" }
+        MouseKind.WheelDown { "wheeldown" }
+        MouseKind.WheelLeft { "wheelleft" }
+        MouseKind.WheelRight { "wheelright" }
+    }
+    if m.kind == MouseKind.Press || m.kind == MouseKind.Release || m.kind == MouseKind.Drag {
+        s += match m.button {
+            0 { " left" }
+            1 { " middle" }
+            2 { " right" }
+            3 { "" }
+            else { " button" + m.button.toStr() }
+        }
+    }
+    s += " "
+    s.addInt(m.x)
+    s.addByte(',')
+    s.addInt(m.y)
+    if m.mods & CTRL != 0 { s += " ctrl" }
+    if m.mods & ALT != 0 { s += " alt" }
+    if m.mods & SHIFT != 0 { s += " shift" }
+    return s
 }
 
 fn press(code: Code, ch: int, mods: int): Input { return Input.Press(Key{code: code, ch: ch, mods: mods}) }
@@ -264,6 +506,12 @@ pub fn (d: mut &Decoder) flush(): Option[Input] {
             d.pos += 1
             return Some(press(Code.Escape, 0, 0))
         }
+        // ESC ] , ESC P and ESC _ that never ended were Alt+] , Alt+P and
+        // Alt+_ typed by hand, not the start of a reply.
+        if isStringIntro(rest[1]) {
+            d.pos += 2
+            return Some(press(Code.Char, int(rest[1]), ALT))
+        }
         // An ESC that started nothing complete: Alt plus the next byte, or the ESC alone.
         d.pos += 1
         return Some(press(Code.Escape, 0, 0))
@@ -295,6 +543,22 @@ fn scan(s: &str): int {
             if len(s) < 3 { return 0 }
             return 3
         }
+        if isStringIntro(c1) {
+            // OSC, DCS, APC: up to BEL or ST (ESC \).
+            var i = 2
+            while i < len(s) {
+                let b = s[i]
+                if b == 0x07 { return i + 1 }
+                if b == 0x1b {
+                    if i + 1 >= len(s) { return 0 }
+                    if s[i + 1] == '\\' { return i + 2 }
+                    return i                                // broken: end before the ESC
+                }
+                i += 1
+            }
+            if len(s) > MAX_REPLY { return len(s) }         // never ended: give it up as unknown
+            return 0
+        }
         if c1 == 0x1b { return 1 }                         // ESC ESC: the first is Escape
         // Alt plus a character (UTF-8 too).
         let w = utf8Len(c1)
@@ -306,6 +570,13 @@ fn scan(s: &str): int {
     if len(s) < w { return 0 }
     return w
 }
+
+// The longest terminal reply the decoder waits for the end of.
+const MAX_REPLY = 4096
+
+// The second byte of ESC ] (OSC), ESC P (DCS) and ESC _ (APC), which start a
+// string that ends with BEL or ST.
+fn isStringIntro(c: byte): bool { return c == ']' || c == 'P' || c == '_' }
 
 fn utf8Len(c: byte): int {
     if c < 0x80 { return 1 }
@@ -321,6 +592,8 @@ fn decode(seq: &str): Input {
         if len(seq) == 1 { return press(Code.Escape, 0, 0) }
         if seq[1] == '[' { return csi(seq) }
         if seq[1] == 'O' { return ss3(seq[2], 0, seq) }
+        if seq[1] == ']' { return osc(seq) }
+        if isStringIntro(seq[1]) { return Input.Reply(seq.clone()) }
         // ESC + key: Alt.
         let inner = decode(seq[1..])
         return match inner {
@@ -328,11 +601,13 @@ fn decode(seq: &str): Input {
             else { Input.Unknown(seq.clone()) }
         }
     }
-    if c == 0x0d || c == 0x0a { return press(Code.Enter, 0, 0) }
+    if c == 0x0d { return press(Code.Enter, 0, 0) }
     if c == 0x09 { return press(Code.Tab, 0, 0) }
-    if c == 0x7f || c == 0x08 { return press(Code.Backspace, 0, 0) }
+    if c == 0x7f { return press(Code.Backspace, 0, 0) }
+    if c == 0x08 { return press(Code.Backspace, 0, 0) }           // ^H: Backspace on terminals that send it (design/lxa-tests D1)
     if c == 0x00 { return press(Code.Char, 32, CTRL) }
-    if c < 0x20 { return press(Code.Char, int(c) + 96, CTRL) }    // ctrl+a .. ctrl+z, ctrl+[ etc.
+    if c < 0x1b { return press(Code.Char, int(c) + 96, CTRL) }    // ctrl+a .. ctrl+z (0x0a is ctrl+j)
+    if c < 0x20 { return press(Code.Char, int(c) + 64, CTRL) }    // ctrl+\ ctrl+] ctrl+^ ctrl+_
     return press(Code.Char, runeOf(seq), 0)
 }
 
@@ -394,9 +669,15 @@ fn params(s: &str): []int {
 fn csi(seq: &str): Input {
     let fin = seq[len(seq) - 1]
     let body = seq[2..len(seq) - 1]
-    if len(body) > 0 && (body[0] == '<' || body[0] == '>' || body[0] == '?' || body[0] == '=') {
-        return Input.Unknown(seq.clone())                          // mouse and replies: not yet
+    if len(body) > 0 && body[0] == '<' {
+        if fin == 'M' || fin == 'm' { return mouse(body[1..], fin, seq) }
+        return Input.Unknown(seq.clone())
     }
+    if len(body) > 0 && (body[0] == '>' || body[0] == '?' || body[0] == '=') {
+        return Input.Reply(seq.clone())                            // DA1, kitty flags, ...
+    }
+    if len(body) == 0 && fin == 'I' { return Input.Focus(true) }
+    if len(body) == 0 && fin == 'O' { return Input.Focus(false) }
     let ps = params(body)
     let mods = if len(ps) > 1 { modsOf(ps[1]) } else { 0 }
     if fin == 'u' {
@@ -440,6 +721,106 @@ fn csi(seq: &str): Input {
     return ss3(fin, mods, seq)
 }
 
+// An SGR mouse report: CSI < b ; x ; y M (press, motion, wheel) or m
+// (release). b holds the button in its low bits, then Shift 4, Alt 8, Ctrl
+// 16, motion 32, wheel 64 and the extra buttons 128.
+fn mouse(body: &str, fin: byte, seq: &str): Input {
+    let ps = params(body)
+    if len(ps) != 3 || ps[1] < 1 || ps[2] < 1 { return Input.Unknown(seq.clone()) }
+    let b = ps[0]
+    var mods = 0
+    if b & 4 != 0 { mods = mods | SHIFT }
+    if b & 8 != 0 { mods = mods | ALT }
+    if b & 16 != 0 { mods = mods | CTRL }
+    var button = b & 3
+    if b & 128 != 0 { button += 8 }
+    var kind = MouseKind.Press
+    if b & 64 != 0 {
+        kind = match b & 3 {
+            0 { MouseKind.WheelUp }
+            1 { MouseKind.WheelDown }
+            2 { MouseKind.WheelLeft }
+            else { MouseKind.WheelRight }
+        }
+        button = 3
+    } else if b & 32 != 0 {
+        kind = if button == 3 { MouseKind.Move } else { MouseKind.Drag }
+    } else if fin == 'm' {
+        kind = MouseKind.Release
+    }
+    return Input.Mouse(Mouse{kind: kind, button: button, x: ps[1] - 1, y: ps[2] - 1, mods: mods})
+}
+
+// An OSC reply: ESC ] Ps ; text, ended by BEL or ST. The colour replies are
+// 10 (foreground), 11 (background) and 4;N (palette); others are Reply.
+fn osc(seq: &str): Input {
+    var end = len(seq) - 1
+    if seq[end] != 0x07 { end -= 1 }                               // ESC \
+    let body = seq[2..end]
+    if strings.startsWith(body, "10;") || strings.startsWith(body, "11;") {
+        let rgb = parseColorSpec(body[3..])
+        if rgb >= 0 { return Input.Color{slot: if body[1] == '0' { COLOR_FG } else { COLOR_BG }, rgb: rgb} }
+    } else if strings.startsWith(body, "4;") {
+        match strings.cut(body[2..], ";") {
+            Some(c) {
+                let n = strings.parseIntOpt(c.before)
+                let rgb = parseColorSpec(c.after)
+                if n.isSome() && rgb >= 0 {
+                    let slot = n.unwrap()
+                    if slot >= 0 && slot < 256 { return Input.Color{slot: slot, rgb: rgb} }
+                }
+            }
+            None {}
+        }
+    }
+    return Input.Reply(seq.clone())
+}
+
+// A colour as X11 writes it: rgb:R/G/B with 1 to 4 hex digits each (scaled
+// to 8 bits), rgba:R/G/B/A (alpha dropped), or #RGB, #RRGGBB, #RRRRGGGGBBBB.
+// 0xRRGGBB, or -1 when it is none of these.
+pub fn parseColorSpec(spec: &str): int {
+    if strings.startsWith(spec, "rgb:") || strings.startsWith(spec, "rgba:") {
+        let parts = strings.split(spec[strings.indexOf(spec, ":", 0) + 1..], "/")
+        if len(parts) < 3 { return -1 }
+        var rgb = 0
+        for i in 0..3 {
+            let c = scaleHex(parts[i])
+            if c < 0 { return -1 }
+            rgb = (rgb << 8) | c
+        }
+        return rgb
+    }
+    if len(spec) > 1 && spec[0] == '#' {
+        let h = spec[1..]
+        if len(h) % 3 != 0 || len(h) == 0 || len(h) > 12 { return -1 }
+        let n = len(h) / 3
+        var rgb = 0
+        for i in 0..3 {
+            let c = scaleHex(h[i * n..(i + 1) * n])
+            if c < 0 { return -1 }
+            rgb = (rgb << 8) | c
+        }
+        return rgb
+    }
+    return -1
+}
+
+// 1 to 4 hex digits scaled to 0..255 ("f" is 255, "8080" is 128); -1 if not hex.
+fn scaleHex(h: &str): int {
+    if len(h) == 0 || len(h) > 4 { return -1 }
+    var v = 0
+    for i in 0..len(h) {
+        let c = h[i]
+        let d = if c >= '0' && c <= '9' { int(c - '0') } else if c >= 'a' && c <= 'f' { int(c - 'a') + 10 }
+            else if c >= 'A' && c <= 'F' { int(c - 'A') + 10 } else { -1 }
+        if d < 0 { return -1 }
+        v = v * 16 + d
+    }
+    let max = (1 << (4 * len(h))) - 1
+    return (v * 255 + max / 2) / max
+}
+
 // The final byte of CSI 1;m X or SS3 X: cursor keys, Home, End, F1-F4.
 fn ss3(fin: byte, mods: int, seq: &str): Input {
     let code = match fin {
@@ -464,9 +845,11 @@ fn ss3(fin: byte, mods: int, seq: &str): Input {
 pub type Reader = record {
     dec: Decoder
     buf: []byte
+    held: []Input       // inputs read early (while waiting for replies), given first
+    heldPos: int
 }
 
-pub fn newReader(): Reader { return Reader{dec: newDecoder(), buf: array(4096, byte(0))} }
+pub fn newReader(): Reader { return Reader{dec: newDecoder(), buf: array(4096, byte(0)), held: [], heldPos: 0} }
 
 // Why next stopped: the task was cancelled, its deadline passed, standard
 // input ended, or a read failed (with the errno).
@@ -482,16 +865,38 @@ pub fn (s: ReadStop) toStr(): str {
 }
 
 // The next input, parking the task until one comes.
-pub fn (r: mut &Reader) next(w: Where): Result[Input, ReadStop] {
+pub fn (r: mut &Reader) next(w: Where): Result[Input, ReadStop] { return r.nextWithin(-1, w) }
+
+// The next input, or Err(Timeout) when none comes within ms milliseconds
+// (ms < 0 waits for ever).
+pub fn (r: mut &Reader) nextWithin(ms: int, w: Where): Result[Input, ReadStop] {
+    if r.heldPos < len(r.held) {
+        let i = replace(mut &r.held[r.heldPos], Input.Focus(false))
+        r.heldPos += 1
+        if r.heldPos == len(r.held) {
+            r.held = []
+            r.heldPos = 0
+        }
+        return Ok(i)
+    }
+    let deadline = if ms >= 0 { time.monotonicNs() + ms * 1000000 } else { 0 }
     while true {
         match r.dec.next() {
             Some(i) { return Ok(i) }
             None {}
         }
+        var left = -1
+        if ms >= 0 {
+            left = (deadline - time.monotonicNs() + 999999) / 1000000
+            if left <= 0 && !r.dec.pending() { return Err(ReadStop.Timeout) }
+            if left < 0 { left = 0 }
+        }
         // Bytes held may be a lone ESC: wait ESC_MS for more, then flush them.
-        let ms = if r.dec.pending() { ESC_MS } else { -1 }
-        let got = rtFdWait(0, 0, ms, true, w.cstr())
-        if got == 3 && ms > 0 {
+        let escWait = r.dec.pending()
+        var wait = left
+        if escWait && (wait < 0 || wait > ESC_MS) { wait = ESC_MS }
+        let got = rtFdWait(0, 0, wait, true, w.cstr())
+        if got == 3 && escWait {
             match r.dec.flush() {
                 Some(i) { return Ok(i) }
                 None {}
@@ -499,7 +904,10 @@ pub fn (r: mut &Reader) next(w: Where): Result[Input, ReadStop] {
             continue
         }
         if got == 1 { return Err(ReadStop.Cancelled) }
-        if got == 3 { return Err(ReadStop.Timeout) }
+        if got == 3 {
+            if ms >= 0 { continue }                                    // our own deadline: checked above
+            return Err(ReadStop.Timeout)
+        }
         if got < 0 { return Err(ReadStop.Failed(-got)) }
         let n = sysRead(0, mut &r.buf, len(r.buf))
         if n == 0 { return Err(ReadStop.Eof) }
@@ -511,4 +919,73 @@ pub fn (r: mut &Reader) next(w: Where): Result[Input, ReadStop] {
         r.dec.push(strFromBytes(&r.buf[0..n]))
     }
     return Err(ReadStop.Eof)
+}
+
+// The terminal's colours as it answered queryColors: 0xRRGGBB, or -1 for a
+// colour it did not give.
+pub type Colors = record {
+    pub fg: int
+    pub bg: int
+    pub palette: []int      // the 16 ANSI colours
+}
+
+// Whether the terminal gave both its foreground and background.
+pub fn (c: &Colors) answered(): bool { return c.fg >= 0 && c.bg >= 0 }
+
+// The queries queryColors writes: foreground, background, the 16 palette
+// colours, then DA1, which every terminal answers, last: its reply means
+// the colour replies that will come have come.
+pub fn colorQuery(): str {
+    var q = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\"
+    for i in 0..16 {
+        q += "\x1b]4;"
+        q.addInt(i)
+        q += ";?\x1b\\"
+    }
+    return q + "\x1b[c"
+}
+
+// Asks the terminal for its colours and waits for the answers, at most ms
+// milliseconds (a terminal that ignores the queries but answers DA1 costs a
+// round trip, one that answers nothing costs ms). Input that comes
+// meanwhile (keys typed) is kept for r.next.
+pub fn queryColors(r: mut &Reader, ms: int, w: Where): Colors {
+    write(&colorQuery())
+    return r.collectColors(ms, w)
+}
+
+// The waiting half of queryColors, for a caller that wrote the queries itself.
+pub fn (r: mut &Reader) collectColors(ms: int, w: Where): Colors {
+    var c = Colors{fg: -1, bg: -1, palette: array(16, -1)}
+    var kept: []Input = []
+    let deadline = time.monotonicNs() + ms * 1000000
+    while true {
+        let left = (deadline - time.monotonicNs()) / 1000000
+        if left <= 0 { break }
+        match r.nextWithin(left, w) {
+            Ok(i) {
+                match i {
+                    Input.Color(slot, rgb) {
+                        if slot == COLOR_FG {
+                            c.fg = rgb
+                        } else if slot == COLOR_BG {
+                            c.bg = rgb
+                        } else if slot >= 0 && slot < 16 {
+                            c.palette[slot] = rgb
+                        }
+                    }
+                    Input.Reply(s) {
+                        if strings.startsWith(&s, "\x1b[?") && strings.endsWith(&s, "c") { break }
+                    }
+                    else { append(mut &kept, i) }
+                }
+            }
+            Err(_) { break }
+        }
+    }
+    // What was typed goes before anything held already.
+    for i in r.heldPos..len(r.held) { append(mut &kept, replace(mut &r.held[i], Input.Focus(false))) }
+    r.held = kept
+    r.heldPos = 0
+    return c
 }
