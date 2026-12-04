@@ -1,23 +1,129 @@
 // lxa_provider: lxa's Provider for OpenAI-compatible Chat Completions
 // servers (Shifter, DeepSeek, llama.cpp, vLLM), over lib/openai. It turns
-// lxa's turns into Chat Completions messages, the stream's deltas into
-// StreamEvents, and collects the whole reply: text, reasoning and tool calls
-// assembled from their pieces.
+// lxa's turns into Chat Completions messages, written into the request body
+// one turn at a time; passes each delta on as a StreamEvent the moment it
+// arrives; and collects the whole reply: text, reasoning and tool calls
+// assembled from their pieces by index.
+//
+// The provider's rules (design/lxa.md section 3):
+// - Reasoning sent back on earlier assistant messages: never, always, or
+//   only within the tool loop, that is on the assistant messages after the
+//   last user message (what DeepSeek's thinking mode asks for).
+// - A tool call's arguments must be a JSON object. A call whose arguments
+//   are not still comes back as a Part.ToolCall with the text the model
+//   wrote; argsProblem says what is wrong with it, so the runtime answers
+//   it with an error result instead of running it. When it is sent back,
+//   its arguments go as {} so the server does not reject the request.
+// - Errors: retries of 429, 5xx and dropped connections happen in
+//   lib/openai; a ProviderError's retryAfterMs tells the runtime whether,
+//   and after how long, sending again may still work.
+// - Keys come from the environment, a command or a file (keyFrom), and an
+//   environment variable named for the provider overrides them.
 import "openai"
+import "json"
 import "proc"
 import "os"
+import "io"
 import "strings"
 import "./lxa_core"
 
-pub type ChatProvider = record {
-    client: openai.Client
-    // Whether reasoning is sent back on earlier assistant messages. DeepSeek
-    // wants it within a tool loop; the caller clears it across user turns.
-    sendReasoning: bool
+// When reasoning goes back to the server on earlier assistant messages.
+pub type Reasoning = value closed {
+    Never       // never (OpenAI-style servers ignore or reject it)
+    ToolLoop    // on the assistant messages after the last user message (DeepSeek's thinking mode)
+    Always      // on every assistant message
 }
 
+// "never", "tool_loop" or "always", as the config writes it.
+pub fn parseReasoning(s: &str): Option[Reasoning] {
+    if s == "never" { return Some(Reasoning.Never) }
+    if s == "tool_loop" { return Some(Reasoning.ToolLoop) }
+    if s == "always" { return Some(Reasoning.Always) }
+    return None
+}
+
+pub fn (r: Reasoning) toStr(): str {
+    return match r {
+        Reasoning.Never { "never" }
+        Reasoning.ToolLoop { "tool_loop" }
+        Reasoning.Always { "always" }
+    }
+}
+
+pub type ChatProvider = record {
+    client: openai.Client
+    reasoning: Reasoning
+}
+
+// A provider for the server cfg describes (base URL, key, reasoning field,
+// timeouts, retries, stream_options), sending reasoning back as r says.
+pub fn newChatProvider(cfg: openai.Config, r: Reasoning): ChatProvider {
+    return ChatProvider{client: openai.newClient(cfg), reasoning: r}
+}
+
+// newChatProvider with openai's defaults: sendReasoning true is ToolLoop, false Never.
 pub fn chatProvider(baseUrl: &str, apiKey: &str, sendReasoning: bool): ChatProvider {
-    return ChatProvider{client: openai.newClient(openai.config(baseUrl, apiKey)), sendReasoning: sendReasoning}
+    return newChatProvider(openai.config(baseUrl, apiKey), if sendReasoning { Reasoning.ToolLoop } else { Reasoning.Never })
+}
+
+// The ids of the models the server offers.
+pub fn (p: &ChatProvider) models(): Result[[]str, lxa_core.ProviderError] {
+    return match p.client.models() {
+        Ok(ids) { Ok(ids) }
+        Err(e) { Err(fromOpenai(&e)) }
+    }
+}
+
+// ---------------------------------------------------------------- keys
+
+// Where a provider's key comes from (the config's api_key, design/lxa.md 3.2).
+pub type KeySource = closed {
+    Nothing             // the server needs no key
+    Value(str)          // a placeholder a local server ignores (never a real key: the config is not secret)
+    Env(str)            // {env: NAME}
+    Command([]str)      // {command: [argv...]}: the first line of its output
+    File(str)           // {file: path}: the first line of the file; "~/" is the home directory
+}
+
+// The key from src, unless the environment variable override (the
+// provider's, as DEEPSEEK_API_KEY; "" for none) is set and not empty. The
+// key is read once and kept in memory only; errors never contain it.
+pub fn keyFrom(src: &KeySource, override: &str): Result[str, lxa_core.ProviderError] {
+    if len(override) > 0 {
+        match os.env(override) {
+            Some(v) {
+                let k = strings.trim(&v)
+                if len(k) > 0 { return Ok(k) }
+            }
+            None {}
+        }
+    }
+    match src {
+        KeySource.Nothing { return Ok("") }
+        KeySource.Value(v) { return Ok(v.clone()) }
+        KeySource.Env(name) {
+            match os.env(name) {
+                Some(v) {
+                    let k = strings.trim(&v)
+                    if len(k) > 0 { return Ok(k) }
+                    return Err(perr(&("the environment variable " + name + " for the API key is empty"), 0))
+                }
+                None { return Err(perr(&("the environment variable " + name + " for the API key is not set"), 0)) }
+            }
+        }
+        KeySource.Command(argv) { return keyFromCommand(argv) }
+        KeySource.File(path) {
+            var full = path.clone()
+            if strings.startsWith(path, "~/") { full = os.homeDir() + path[1..] }
+            let text = match io.read(&full) {
+                Ok(t) { t }
+                Err(e) { return Err(perr(&("cannot read the API key file: " + e.toStr()), 0)) }
+            }
+            let key = firstLine(&text)
+            if len(key) == 0 { return Err(perr(&("the API key file " + full + " is empty"), 0)) }
+            return Ok(key)
+        }
+    }
 }
 
 // A key from a command's output (the first line, trimmed), e.g. secret-tool lookup ...
@@ -28,47 +134,60 @@ pub fn keyFromCommand(argv: &[]str): Result[str, lxa_core.ProviderError] {
     let cmd = proc.command(&argv[0], rest)
     let out = match proc.output(&cmd) {
         Ok(o) { o }
-        Err(e) { return Err(perr("key command " + argv[0] + ": " + e.toStr(), 0)) }
+        Err(e) { return Err(perr(&("key command " + argv[0] + ": " + e.toStr()), 0)) }
     }
-    if !out.exit.ok() { return Err(perr("key command " + argv[0] + " failed: " + out.exit.toStr(), 0)) }
-    let text = out.stdoutStr()
-    var end = 0
-    while end < len(text) && text[end] != '\n' && text[end] != '\r' { end += 1 }
-    let key = strings.trim(text[0..end])
-    if len(key) == 0 { return Err(perr("key command " + argv[0] + " gave no key", 0)) }
+    if !out.exit.ok() { return Err(perr(&("key command " + argv[0] + " failed: " + out.exit.toStr()), 0)) }
+    let key = firstLine(&(out.stdoutStr()))
+    if len(key) == 0 { return Err(perr(&("key command " + argv[0] + " gave no key"), 0)) }
     return Ok(key)
 }
 
 // The key from the environment variable name when it is set, else from argv.
 pub fn keyFromEnvOr(name: &str, argv: &[]str): Result[str, lxa_core.ProviderError] {
-    match os.env(name) {
-        Some(v) { if len(v) > 0 { return Ok(v) } }
-        None {}
-    }
-    return keyFromCommand(argv)
+    let src = KeySource.Command(argv.clone())
+    return keyFrom(&src, name)
+}
+
+fn firstLine(text: &str): str {
+    var end = 0
+    while end < len(text) && text[end] != '\n' && text[end] != '\r' { end += 1 }
+    return strings.trim(text[0..end])
 }
 
 fn perr(msg: &str, status: int): lxa_core.ProviderError {
     return lxa_core.ProviderError{msg: msg.clone(), status: status, retryAfterMs: -1}
 }
 
+// ---------------------------------------------------------------- tool calls
+
+// What is wrong with a tool call's arguments, or "" when they are a JSON
+// object (the runtime then checks them against the tool's schema).
+pub fn argsProblem(args: &str): str {
+    match json.parse(args) {
+        Ok(j) {
+            if j.isObject() { return "" }
+            return "the arguments are JSON but not an object: " + cut(args, 200)
+        }
+        Err(e) { return "the arguments are not valid JSON (" + e.toStr() + "): " + cut(args, 200) }
+    }
+}
+
+fn cut(s: &str, n: int): str {
+    if len(s) <= n { return s.clone() }
+    var k = n
+    while k > 0 && (s[k] & 0xC0) == 0x80 { k -= 1 }      // not inside a UTF-8 sequence
+    return s[0..k] + "..."
+}
+
 // A tool call being assembled from its pieces.
 type Pending = record { id: str; name: str; args: str }
+
+// ---------------------------------------------------------------- streaming
 
 pub fn (p: &ChatProvider) stream(model: &str, system: &str, turns: &[lxa_core.Turn],
         tools: &[lxa_core.ToolSpec], params: &[lxa_core.Param],
         onEvent: &fn(&lxa_core.StreamEvent)): Result[lxa_core.Reply, lxa_core.ProviderError] {
-    var msgs: []openai.Message = []
-    if len(system) > 0 { append(mut &msgs, openai.system(system)) }
-    for t in turns { appendTurn(mut &msgs, t, p.sendReasoning) }
-    var ts: []openai.Tool = []
-    for t in tools {
-        append(mut &ts, openai.Tool{name: t.name.clone(), description: t.description.clone(), parameters: t.schema.clone()})
-    }
-    var ps: []openai.Param = []
-    for q in params { append(mut &ps, openai.Param{name: q.name.clone(), json: q.json.clone()}) }
-
-    var st = match p.client.stream(model, &msgs, &ts, &ps, 0) {
+    var st = match p.client.streamBody(requestBody(p, model, system, turns, tools, params)) {
         Ok(s) { s }
         Err(e) { return Err(fromOpenai(&e)) }
     }
@@ -101,6 +220,9 @@ pub fn (p: &ChatProvider) stream(model: &str, system: &str, turns: &[lxa_core.Tu
                 reasoning += t
             }
             openai.Delta.ToolCall(index, id, name, args) {
+                if index < 0 || index > 1000 {
+                    return Err(perr(&("the server sent tool call index " + index.toStr()), 0))
+                }
                 while len(calls) <= index { append(mut &calls, Pending{id: "", name: "", args: ""}) }
                 if len(id) > 0 { calls[index].id = id.clone() }
                 if len(name) > 0 { calls[index].name = name.clone() }
@@ -119,29 +241,76 @@ pub fn (p: &ChatProvider) stream(model: &str, system: &str, turns: &[lxa_core.Tu
     }
     if len(reasoning) > 0 { append(mut &parts, lxa_core.Part.Reasoning(reasoning)) }
     if len(text) > 0 { append(mut &parts, lxa_core.Part.Text(text)) }
-    for c in calls {
-        append(mut &parts, lxa_core.Part.ToolCall{id: c.id.clone(), name: c.name.clone(), args: c.args.clone()})
+    for i in 0..len(calls) {
+        let c = &calls[i]
+        // A slot no piece named (an index skipped) is no call.
+        if len(c.id) == 0 && len(c.name) == 0 && len(c.args) == 0 { continue }
+        let id = if len(c.id) > 0 { c.id.clone() } else { "call_" + i.toStr() }
+        // No arguments at all is an empty object (a tool without parameters).
+        let args = if len(strings.trim(&c.args)) == 0 { "{}" } else { c.args.clone() }
+        append(mut &parts, lxa_core.Part.ToolCall{id: id, name: c.name.clone(), args: args})
     }
     return Ok(lxa_core.Reply{parts: parts, usage: usage, finish: finish})
 }
 
+// The request body, written one turn at a time: only one turn's messages
+// are copied at once.
+fn requestBody(p: &ChatProvider, model: &str, system: &str, turns: &[lxa_core.Turn],
+        tools: &[lxa_core.ToolSpec], params: &[lxa_core.Param]): str {
+    var b = openai.newBody(p.client.cfg(), model)
+    if len(system) > 0 { b.add(&(openai.system(system))) }
+    // Reasoning goes back from this turn on (len(turns): never).
+    var from = len(turns)
+    if p.reasoning == Reasoning.Always { from = 0 }
+    if p.reasoning == Reasoning.ToolLoop {
+        from = 0
+        for i in 0..len(turns) { if userText(&turns[i]) { from = i + 1 } }
+    }
+    for i in 0..len(turns) { addTurn(mut &b, &turns[i], i >= from) }
+    var ts: []openai.Tool = []
+    for t in tools {
+        append(mut &ts, openai.Tool{name: t.name.clone(), description: t.description.clone(), parameters: t.schema.clone()})
+    }
+    var ps: []openai.Param = []
+    for q in params { append(mut &ps, openai.Param{name: q.name.clone(), json: q.json.clone()}) }
+    return b.end(&ts, &ps, 0)
+}
+
+// Whether the turn becomes a user message on the wire (the start of a new
+// exchange for ToolLoop): any turn but the assistant's and system's with
+// text, a delivered message or a summary.
+fn userText(t: &lxa_core.Turn): bool {
+    if t.role == lxa_core.Role.Assistant || t.role == lxa_core.Role.System { return false }
+    for p in &t.parts {
+        match p {
+            lxa_core.Part.Text(_) { return true }
+            lxa_core.Part.Message(_, _) { return true }
+            lxa_core.Part.Summary(_) { return true }
+            else {}
+        }
+    }
+    return false
+}
+
 // Adds the Chat Completions messages of one turn: an assistant turn is one
-// message (text, reasoning and its tool calls); each tool result is a tool
-// message; user, note and system parts become user or system messages.
-fn appendTurn(msgs: mut &[]openai.Message, t: &lxa_core.Turn, sendReasoning: bool) {
+// message (text, reasoning when withReasoning, and its tool calls); each
+// tool result is a tool message; user, note and system parts become one
+// user or system message.
+fn addTurn(b: mut &openai.Body, t: &lxa_core.Turn, withReasoning: bool) {
     if t.role == lxa_core.Role.Assistant {
         var m = openai.assistant("")
         for p in &t.parts {
             match p {
                 lxa_core.Part.Text(s) { m.content += s }
-                lxa_core.Part.Reasoning(s) { if sendReasoning { m.reasoning += s } }
+                lxa_core.Part.Reasoning(s) { if withReasoning { m.reasoning += s } }
                 lxa_core.Part.ToolCall(id, name, args) {
-                    append(mut &m.toolCalls, openai.ToolCall{id: id.clone(), name: name.clone(), arguments: args.clone()})
+                    let sent = if len(argsProblem(args)) == 0 { args.clone() } else { "{}" }
+                    append(mut &m.toolCalls, openai.ToolCall{id: id.clone(), name: name.clone(), arguments: sent})
                 }
                 else {}
             }
         }
-        append(msgs, m)
+        b.add(&m)
         return
     }
     var text = ""
@@ -149,7 +318,7 @@ fn appendTurn(msgs: mut &[]openai.Message, t: &lxa_core.Turn, sendReasoning: boo
         match p {
             lxa_core.Part.ToolResult(id, output, isError) {
                 let body = if isError { "error: " + output } else { output.clone() }
-                append(msgs, openai.toolResult(id, &body))
+                b.add(&(openai.toolResult(id, &body)))
             }
             lxa_core.Part.Text(s) { addPara(mut &text, s) }
             lxa_core.Part.Message(from, s) { addPara(mut &text, &("[message from " + from + "]\n" + s)) }
@@ -158,7 +327,7 @@ fn appendTurn(msgs: mut &[]openai.Message, t: &lxa_core.Turn, sendReasoning: boo
         }
     }
     if len(text) > 0 {
-        if t.role == lxa_core.Role.System { append(msgs, openai.system(&text)) } else { append(msgs, openai.user(&text)) }
+        if t.role == lxa_core.Role.System { b.add(&(openai.system(&text))) } else { b.add(&(openai.user(&text))) }
     }
 }
 
@@ -167,9 +336,11 @@ fn addPara(out: mut &str, s: &str) {
     out += s
 }
 
+// The provider's error for e. retryAfterMs: the server's Retry-After when
+// it sent one, else 2 s for anything that may work later (lib/openai has
+// already tried maxAttempts times), else -1.
 fn fromOpenai(e: &openai.Error): lxa_core.ProviderError {
     var retry = -1
-    if e.kind == openai.Kind.Status && (e.status == 429 || e.status >= 500) { retry = 2000 }
-    if e.kind == openai.Kind.Idle || e.kind == openai.Kind.Http { retry = 2000 }
+    if e.retryable { retry = if e.retryAfterMs >= 0 { e.retryAfterMs } else { 2000 } }
     return lxa_core.ProviderError{msg: e.toStr(), status: e.status, retryAfterMs: retry}
 }

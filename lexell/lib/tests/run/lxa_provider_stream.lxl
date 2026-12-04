@@ -1,0 +1,130 @@
+// lxa_provider.ChatProvider against the fake server: StreamEvents are
+// passed on as each delta arrives (the first comes before the server's
+// pause ends), and the Reply has reasoning, text and the tool calls
+// assembled by index from interleaved pieces. A call whose arguments do not
+// parse still comes back, and argsProblem says why; a call with no
+// arguments gets {}. ProviderError.retryAfterMs: the server's Retry-After
+// when it is longer than lib/openai waits, 2000 for a 503 that outlasted
+// the retries and for a stall, -1 for a 401.
+// expect: events:
+// expect:   reasoning "Think"
+// expect:   text "Calling "
+// expect:   text "tools."
+// expect:   call 0 id=call_r name=read args=""
+// expect:   call 1 id=call_g name=grep args=""
+// expect:   call 2 id=call_x name=list args=""
+// expect:   call 0 id= name= args="{\"path\":"
+// expect:   call 1 id= name= args="{\"q\":\"a\"}"
+// expect:   call 0 id= name= args="\"a.txt\"}"
+// expect:   call 2 id= name= args=""
+// expect:   finish tool_calls
+// expect:   usage 50/20 cached 10 reasoning 3
+// expect: first event before the pause ended: true
+// expect: reply: finish tool_calls, usage 50/20
+// expect:   reasoning "Think"
+// expect:   text "Calling tools."
+// expect:   call call_r read {"path":"a.txt"} ok
+// expect:   call call_g grep {"q":"a"} ok
+// expect:   call call_x list {} ok
+// expect: bad call:
+// expect:   call call_b edit {"path": "x", "old":  bad: the arguments are not valid JSON
+// expect:   call call_n read [1,2] bad: the arguments are JSON but not an object: [1,2]
+// expect: 429: retryAfterMs 5000, status 429
+// expect:   HTTP 429 Too Many Requests (rate limited): slow down
+// expect: 503: retryAfterMs 2000, status 503
+// expect:   HTTP 503 Service Unavailable (the server is overloaded): busy (after 2 attempts)
+// expect: 401: retryAfterMs -1, status 401
+// expect:   HTTP 401 Unauthorized (check the API key): bad key
+// expect: stall: retryAfterMs 2000, status 0
+// expect: requests 7
+import "task"
+import "time"
+import "strings"
+import "openai"
+import "openai_fake" as fake
+import "../../../cmd/lxa_core" as core
+import "../../../cmd/lxa_provider" as p
+
+fn showEvent(ev: &core.StreamEvent): str {
+    return match ev {
+        core.StreamEvent.TextDelta(t) { "text \"" + t + "\"" }
+        core.StreamEvent.ReasoningDelta(t) { "reasoning \"" + t + "\"" }
+        core.StreamEvent.ToolCallDelta(i, id, name, args) { "call " + i.toStr() + " id=" + id + " name=" + name + " args=\"" + strings.replaceAll(args, "\"", "\\\"") + "\"" }
+        core.StreamEvent.GotUsage(u) { "usage " + u.input.toStr() + "/" + u.output.toStr() + " cached " + u.cached.toStr() + " reasoning " + u.reasoning.toStr() }
+        core.StreamEvent.Finished(r) { "finish " + r }
+    }
+}
+
+fn showPart(part: &core.Part): str {
+    return match part {
+        core.Part.Text(t) { "text \"" + t + "\"" }
+        core.Part.Reasoning(t) { "reasoning \"" + t + "\"" }
+        core.Part.ToolCall(id, name, args) { "call " + id + " " + name + " " + args + " " + verdict(args) }
+        else { "other" }
+    }
+}
+
+fn verdict(args: &str): str {
+    let pr = p.argsProblem(args)
+    if len(pr) == 0 { return "ok" }
+    // the parser's own words after "valid JSON" vary; keep the start
+    let cut = strings.indexOf(&pr, " (", 0)
+    return "bad: " + (if cut > 0 { pr[0..cut].clone() } else { pr })
+}
+
+fn user(text: &str): []core.Turn { return [core.Turn{role: core.Role.User, parts: [core.Part.Text(text.clone())]}] }
+
+fn failure(name: &str, prov: &p.ChatProvider) {
+    match prov.stream("m", "", &(user("hi")), &[], &[], fn(ev: &core.StreamEvent) {}) {
+        Ok(_) { println(name + ": a reply?") }
+        Err(e) {
+            println(name + ": retryAfterMs " + e.retryAfterMs.toStr() + ", status " + e.status.toStr())
+            if e.status > 0 { println("  " + e.msg) }
+        }
+    }
+}
+
+fn main() {
+    task.scope(fn(s: mut &task.Scope) {
+        let f = fake.start(s, [
+            fake.events([fake.reasoning("Think"), fake.pause(300), fake.text("Calling "), fake.text("tools."),
+                fake.toolStart(0, "call_r", "read"), fake.toolStart(1, "call_g", "grep"), fake.toolStart(2, "call_x", "list"),
+                fake.toolArgs(0, "{\"path\":"), fake.toolArgs(1, "{\"q\":\"a\"}"), fake.toolArgs(0, "\"a.txt\"}"),
+                fake.toolArgs(2, ""), fake.finish("tool_calls"), fake.usage(50, 20, 10, 3), fake.done()]),
+            fake.events([fake.toolStart(0, "call_b", "edit"), fake.toolArgs(0, "{\"path\": \"x\", \"old\": "),
+                fake.toolStart(1, "call_n", "read"), fake.toolArgs(1, "[1,2]"), fake.finish("tool_calls"), fake.done()]),
+            fake.status(429, &(fake.errorBody("slow down", "rate_limit_exceeded"))).withHeader("Retry-After", "5"),
+            fake.status(503, &(fake.errorBody("busy", "overloaded"))), fake.status(503, &(fake.errorBody("busy", "overloaded"))),
+            fake.status(401, &(fake.errorBody("bad key", "invalid_api_key"))),
+            fake.events([fake.pause(2000)]),
+        ])
+        var cfg = openai.config(&f.baseUrl, "sk-test")
+        cfg.retryBaseMs = 20
+        cfg.maxAttempts = 2
+        cfg.maxRetryAfterMs = 1000
+        cfg.idleTimeoutMs = 600
+        let prov = p.newChatProvider(cfg, p.Reasoning.ToolLoop)
+
+        let start = time.monotonicNs()
+        var firstMs = -1
+        var events = ""
+        let r = prov.stream("m", "be brief", &(user("go")), &[], &[], fn(ev: &core.StreamEvent) {
+            if firstMs < 0 { firstMs = (time.monotonicNs() - start) / 1000000 }
+            events += "  " + showEvent(ev) + "\n"
+        }).unwrap()
+        print("events:\n" + events)
+        println("first event before the pause ended: " + (firstMs >= 0 && firstMs < 250).toStr())
+        println("reply: finish " + r.finish + ", usage " + r.usage.input.toStr() + "/" + r.usage.output.toStr())
+        for part in &r.parts { println("  " + showPart(part)) }
+
+        let bad = prov.stream("m", "", &(user("edit")), &[], &[], fn(ev: &core.StreamEvent) {}).unwrap()
+        println("bad call:")
+        for part in &bad.parts { println("  " + showPart(part)) }
+
+        failure("429", &prov)
+        failure("503", &prov)
+        failure("401", &prov)
+        failure("stall", &prov)
+        println("requests " + f.count().toStr())
+    })
+}
