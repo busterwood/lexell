@@ -1,0 +1,1216 @@
+// tui_textarea: the prompt editor of lib/tui. A plain state machine over
+// term.Input with a draw method onto a Screen region; time comes in from
+// the caller (setNow, in milliseconds), so every rule is tested with key
+// sequences and screen dumps. The rules are design/lxa.md 7.9 with the
+// decisions of design/lxa-tests/tui.triage.md (D1-D13, D24):
+//
+//   - keys come from a table the app can change (Keymap, setKeys)
+//   - text is grapheme clusters: one key moves over or deletes a whole
+//     emoji, flag or accented letter, and wide characters never split
+//   - Enter sends; a single "\" before the cursor turns Enter into a new
+//     line; whitespace-only text counts as empty everywhere
+//   - Up/Down move by displayed row with a goal column, and at the first or
+//     last row walk the history (kept here; a draft comes back below the
+//     newest entry); Ctrl+R searches it
+//   - Ctrl+W deletes back to whitespace, Alt+B/F/D and Ctrl+Left/Right use
+//     words (letters and digits, punctuation runs, CJK runs, each emoji)
+//   - kills in a row join in the kill ring; typing undoes a word at a time
+//   - pastes over 5 lines or 1,000 characters become one "[pasted N lines]"
+//     block, sent in full; over 4 MiB they are refused
+//   - Ctrl+C clears (into history, undoable); on an empty editor it arms
+//     exit and a second Ctrl+C or Ctrl+D within exitWindow exits
+//
+//     var ed = tui_textarea.newTextArea()
+//     ed.setNow(nowMs)
+//     match ed.update(&input) {
+//         tui_textarea.Edit.Submit(text) { send(text) }
+//         tui_textarea.Edit.Ignored { routeElsewhere(input) }
+//         else {}
+//     }
+//     ed.draw(mut &scr, rect, &theme, theme.backgroundPanel)
+import "tui"
+import "tui_text"
+import "term"
+import "strings"
+import "unicode"
+
+// ---------------------------------------------------------------- key tables
+
+// What a key does in a TextArea.
+pub type Action = value closed {
+    Submit; SubmitNow; Newline; Left; Right; WordLeft; WordRight; Home; End; LineStart; LineEnd; Up; Down;
+    Backspace; Delete; DeleteWordBack; DeleteWordForward; KillToStart; KillToEnd; Yank; Undo; Redo;
+    HistorySearch; Interrupt; Eof
+}
+
+// The names of the actions, for a config file's keys section.
+const ACTION_NAMES: []str = ["submit", "submit_now", "newline", "left", "right", "word_left", "word_right", "home",
+    "end", "line_start", "line_end", "up", "down", "backspace", "delete", "delete_word_back", "delete_word_forward",
+    "kill_to_start", "kill_to_end", "yank", "undo", "redo", "history_search", "interrupt", "eof"]
+
+const ACTIONS: []Action = [Action.Submit, Action.SubmitNow, Action.Newline, Action.Left, Action.Right,
+    Action.WordLeft, Action.WordRight, Action.Home, Action.End, Action.LineStart, Action.LineEnd, Action.Up,
+    Action.Down, Action.Backspace, Action.Delete, Action.DeleteWordBack, Action.DeleteWordForward,
+    Action.KillToStart, Action.KillToEnd, Action.Yank, Action.Undo, Action.Redo, Action.HistorySearch,
+    Action.Interrupt, Action.Eof]
+
+// The action named name ("word_left"), as a config file writes it.
+pub fn actionNamed(name: &str): Option[Action] {
+    for i in 0..len(ACTION_NAMES) {
+        if ACTION_NAMES[i] == name { return Some(ACTIONS[i]) }
+    }
+    return None
+}
+
+pub fn (a: Action) toStr(): str {
+    for i in 0..len(ACTIONS) {
+        if ACTIONS[i] == a { return ACTION_NAMES[i].clone() }
+    }
+    return "?"
+}
+
+// One binding of a key table.
+pub type Bind = value record {
+    pub key: term.Key
+    pub action: Action
+}
+
+// The keys of a TextArea: a list of bindings, one action per key. The
+// defaults follow readline and OpenCode (design/lxa.md 7.9).
+pub type Keymap = record {
+    pub binds: []Bind
+}
+
+fn k(name: &str): term.Key { return term.parseKey(name).unwrap() }
+
+pub fn defaultKeymap(): Keymap {
+    var m = Keymap{binds: []}
+    let table = [
+        "enter", "submit", "alt+enter", "submit_now", "shift+enter", "newline", "ctrl+j", "newline",
+        "left", "left", "ctrl+b", "left", "right", "right", "ctrl+f", "right",
+        "ctrl+left", "word_left", "alt+b", "word_left", "ctrl+right", "word_right", "alt+f", "word_right",
+        "home", "home", "end", "end", "ctrl+a", "line_start", "ctrl+e", "line_end", "up", "up", "down", "down",
+        "backspace", "backspace", "shift+backspace", "backspace", "delete", "delete",
+        "ctrl+w", "delete_word_back", "alt+backspace", "delete_word_back", "ctrl+backspace", "delete_word_back",
+        "alt+d", "delete_word_forward", "ctrl+delete", "delete_word_forward",
+        "ctrl+u", "kill_to_start", "ctrl+k", "kill_to_end", "ctrl+y", "yank",
+        "ctrl+z", "undo", "ctrl+-", "undo", "ctrl+_", "undo", "ctrl+shift+z", "redo", "ctrl+.", "redo",
+        "ctrl+r", "history_search", "ctrl+c", "interrupt", "ctrl+d", "eof"]
+    var i = 0
+    while i < len(table) {
+        append(mut &m.binds, Bind{key: k(table[i]), action: actionNamed(table[i + 1]).unwrap()})
+        i += 2
+    }
+    return m
+}
+
+// The action of key, if it has one.
+pub fn (m: &Keymap) lookup(key: term.Key): Option[Action] {
+    for b in m.binds {
+        if b.key == key { return Some(b.action) }
+    }
+    return None
+}
+
+// The first key bound to a, if any.
+pub fn (m: &Keymap) keyFor(a: Action): Option[term.Key] {
+    for b in m.binds {
+        if b.action == a { return Some(b.key) }
+    }
+    return None
+}
+
+// The first key of a as a person reads it ("Ctrl+C"), or "" when none is bound.
+pub fn (m: &Keymap) labelFor(a: Action): str {
+    return match m.keyFor(a) {
+        Some(key) { key.label() }
+        None { "" }
+    }
+}
+
+// Binds the key named keyName to the action named actionName (config
+// text: "ctrl+s", "submit"), taking it from any other action; "none" as
+// the action unbinds the key. False when either name is unknown.
+pub fn (m: mut &Keymap) bind(keyName: &str, actionName: &str): bool {
+    let key = match term.parseKey(keyName) {
+        Some(x) { x }
+        None { return false }
+    }
+    if actionName == "none" {
+        m.unbindKey(key)
+        return true
+    }
+    let a = match actionNamed(actionName) {
+        Some(x) { x }
+        None { return false }
+    }
+    m.unbindKey(key)
+    append(mut &m.binds, Bind{key: key, action: a})
+    return true
+}
+
+fn (m: mut &Keymap) unbindKey(key: term.Key) {
+    var kept: []Bind = []
+    for b in m.binds {
+        if b.key != key { append(mut &kept, b) }
+    }
+    m.binds = kept
+}
+
+// What setKeys did wrong, for the app's notice.
+pub type KeyError = closed {
+    BadAction(str)          // no action has this name
+    BadKey(str)             // a key name it cannot read: the action keeps its keys
+}
+
+pub fn (e: &KeyError) toStr(): str {
+    return match e {
+        KeyError.BadAction(n) { "unknown action " + n }
+        KeyError.BadKey(n) { "unknown key " + n }
+    }
+}
+
+// Gives the action named actionName exactly the keys named (a config
+// line "submit = ctrl+s"): its old keys no longer do it, and a key that is
+// now unbound does nothing (unless it types a character). A key another
+// action had moves here, the later setting winning: the warnings name
+// each one ("ctrl+l was undo"). A bad name changes nothing (design/lxa-tests D13).
+pub fn (m: mut &Keymap) setKeys(actionName: &str, keyNames: &[]str): Result[[]str, KeyError] {
+    let a = match actionNamed(actionName) {
+        Some(x) { x }
+        None { return Err(KeyError.BadAction(actionName.clone())) }
+    }
+    var keys: []term.Key = []
+    for n in keyNames {
+        match term.parseKey(n) {
+            Some(key) { append(mut &keys, key) }
+            None { return Err(KeyError.BadKey(n.clone())) }
+        }
+    }
+    var warnings: []str = []
+    var kept: []Bind = []
+    for b in m.binds {
+        if b.action == a { continue }
+        var taken = false
+        for key in keys {
+            if key == b.key { taken = true }
+        }
+        if taken {
+            append(mut &warnings, b.key.toStr() + " was " + b.action.toStr())
+            continue
+        }
+        append(mut &kept, b)
+    }
+    for key in keys { append(mut &kept, Bind{key: key, action: a}) }
+    m.binds = kept
+    return Ok(warnings)
+}
+
+// ---------------------------------------------------------------- history
+
+// A part of an entry's text that was a paste block.
+pub type Block = value record {
+    pub start: int
+    pub end: int
+}
+
+// A history entry: the text as sent (blocks expanded) and where its paste
+// blocks were, so a recalled entry has them as blocks again.
+pub type Entry = record {
+    pub text: str
+    pub blocks: []Block
+}
+
+pub fn entry(text: &str): Entry { return Entry{text: text.clone(), blocks: []} }
+
+// ---------------------------------------------------------------- the editor
+
+// What an input did to a TextArea.
+pub type Edit = closed {
+    Ignored             // not for the editor (Enter on empty text too): the app may use it
+    Changed             // the text changed
+    Moved               // only the cursor (or the view) moved
+    Submit(str)         // Enter: the text (blocks expanded); the editor is now empty
+    SubmitNow(str)      // Alt+Enter: the same, to send at once
+    Cleared(str)        // Ctrl+C on text: the text cleared (it went into history)
+    ExitArmed           // Ctrl+C or Ctrl+D on an empty editor
+    Exit                // the second one within exitWindow
+    ScrollTop           // Home on an empty editor
+    ScrollBottom        // End on an empty editor
+    Refused(str)        // a paste too large: the notice to show
+}
+
+pub fn (e: &Edit) toStr(): str {
+    return match e {
+        Edit.Ignored { "ignored" }
+        Edit.Changed { "changed" }
+        Edit.Moved { "moved" }
+        Edit.Submit(t) { "submit " + visible(t) }
+        Edit.SubmitNow(t) { "submit-now " + visible(t) }
+        Edit.Cleared(t) { "cleared " + visible(t) }
+        Edit.ExitArmed { "exit-armed" }
+        Edit.Exit { "exit" }
+        Edit.ScrollTop { "scroll-top" }
+        Edit.ScrollBottom { "scroll-bottom" }
+        Edit.Refused(m) { "refused " + m }
+    }
+}
+
+fn visible(t: &str): str {
+    if len(t) > 200 { return len(t).toStr() + " bytes" }
+    return strings.replaceAll(&strings.replaceAll(t, "\n", "\\n"), "\t", "\\t")
+}
+
+// A paste of more lines than this, or more characters than PASTE_CHARS, is a block.
+pub const PASTE_LINES = 5
+pub const PASTE_CHARS = 1000
+// A paste larger than this is refused.
+pub const PASTE_MAX = 4 << 20
+
+// A paste block is one code point in the text, from ATOM_BASE up (in a
+// private use plane), standing for atoms[n].
+const ATOM_BASE = 0xF0000
+
+type Snapshot = record { text: str; cursor: int }
+
+// One row of the editor as drawn: bytes start..end of the text.
+type Row = value record { start: int; end: int }
+
+// The prompt editor.
+pub type TextArea = record {
+    text: str
+    cursor: int                 // a byte offset, always at a grapheme's start
+    atoms: []str                // paste blocks
+    pub placeholder: str
+    pub maxHeight: int          // rows it grows to, then it scrolls (maxRows gives D12's)
+    pub singleLine: bool        // no newlines, blocks or history (a filter): pasted newlines become spaces
+    pub keys: Keymap
+    pub exitWindow: int         // ms within which a second Ctrl+C exits
+    pub history: []Entry        // oldest first
+    pub historyMax: int
+    now: int                    // the caller's clock in ms (setNow)
+    armedAt: int                // when exit was armed, or -1
+    scroll: int                 // the first row shown
+    held: bool                  // the wheel moved the view: keep it until the next key
+    width: int                  // the width of the last draw (0 before one)
+    area: tui.Rect              // where the last draw was
+    goal: int                   // the column Up/Down keeps, or -1
+    kills: []str                // the kill ring, newest last
+    killing: bool               // the last action killed: the next kill joins it
+    undos: []Snapshot
+    redos: []Snapshot
+    typing: bool                // the last edit was typing: more typing joins its undo step
+    typedAt: int                // when, and whether the last typed character was a space
+    typedSpace: bool
+    browse: int                 // the history entry shown, or -1 for the draft
+    draft: Entry
+    draftCursor: int
+    searching: bool             // Ctrl+R
+    query: str
+    found: int                  // the matching entry, or -1
+}
+
+pub fn newTextArea(): TextArea {
+    return TextArea{text: "", cursor: 0, atoms: [], placeholder: "", maxHeight: 8, singleLine: false,
+        keys: defaultKeymap(), exitWindow: 2000, history: [], historyMax: 1000, now: 0, armedAt: -1, scroll: 0,
+        held: false, width: 0, area: tui.Rect{x: 0, y: 0, w: 0, h: 0}, goal: -1, kills: [], killing: false,
+        undos: [], redos: [], typing: false, typedAt: 0, typedSpace: false, browse: -1, draft: entry(""),
+        draftCursor: 0, searching: false, query: "", found: -1}
+}
+
+// The tallest an editor gets on a screen of rows rows: 40% of them, at
+// least 3 (design/lxa-tests D12).
+pub fn maxRows(rows: int): int {
+    let m = rows * 2 / 5
+    return if m < 3 { 3 } else { m }
+}
+
+// The caller's clock in milliseconds: for the exit window and for undo
+// grouping (a pause of a second ends a group).
+pub fn (t: mut &TextArea) setNow(now: int) { t.now = now }
+
+// The text with paste blocks expanded.
+pub fn (t: &TextArea) value(): str { return t.expand(&t.text) }
+
+// The text as shown, with each paste block as its label.
+pub fn (t: &TextArea) shown(): str {
+    var out = ""
+    var i = 0
+    while i < len(t.text) {
+        let a = atomAt(&t.text, i)
+        if a >= 0 {
+            out += t.label(a)
+            i += 4
+            continue
+        }
+        out.addByte(t.text[i])
+        i += 1
+    }
+    return out
+}
+
+// The cursor as a byte offset into shown().
+pub fn (t: &TextArea) shownCursor(): int {
+    var n = 0
+    var i = 0
+    while i < t.cursor {
+        let a = atomAt(&t.text, i)
+        if a >= 0 {
+            n += len(t.label(a))
+            i += 4
+            continue
+        }
+        n += 1
+        i += 1
+    }
+    return n
+}
+
+// No text at all.
+pub fn (t: &TextArea) isEmpty(): bool { return len(t.text) == 0 }
+
+// No text but whitespace: empty for Enter, Ctrl+C, Ctrl+D, Home and End (D3).
+pub fn (t: &TextArea) isBlank(): bool {
+    for i in 0..len(t.text) {
+        let c = t.text[i]
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' { return false }
+    }
+    return true
+}
+
+// Whether Ctrl+R search is on, its text, and the entry it found (-1 none).
+pub fn (t: &TextArea) isSearching(): bool { return t.searching }
+pub fn (t: &TextArea) searchQuery(): &str { return &t.query }
+pub fn (t: &TextArea) searchFound(): int { return t.found }
+
+// The newest history entry (after a Submit, the one just sent).
+pub fn (t: &TextArea) lastEntry(): Option[&Entry] {
+    if len(t.history) == 0 { return None }
+    return Some(&t.history[len(t.history) - 1])
+}
+
+// "Ctrl+C again to exit", naming the key bound to interrupt (D13).
+pub fn (t: &TextArea) exitMessage(): str {
+    let key = t.keys.labelFor(Action.Interrupt)
+    return (if len(key) > 0 { key } else { t.keys.labelFor(Action.Eof) }) + " again to exit"
+}
+
+// Replaces the text (a queued prompt taken back) with the cursor at its end.
+pub fn (t: mut &TextArea) setText(s: &str) {
+    t.pushUndo()
+    t.load(&entry(s))
+}
+
+// Replaces the text with a history entry, blocks and all, the cursor at its end.
+pub fn (t: mut &TextArea) setEntry(e: &Entry) {
+    t.pushUndo()
+    t.load(e)
+}
+
+// Puts the cursor at byte i of the text (moved back to a grapheme's start).
+pub fn (t: mut &TextArea) setCursor(i: int) {
+    var j = if i < 0 { 0 } else if i > len(t.text) { len(t.text) } else { i }
+    let s = t.lineStart(j)
+    var k = s
+    while k < j {
+        let e = t.next(k)
+        if e > j { break }
+        k = e
+    }
+    t.cursor = k
+    t.goal = -1
+    t.typing = false
+}
+
+// The cursor as a byte offset into the text (each block is 4 bytes there).
+pub fn (t: &TextArea) cursorAt(): int { return t.cursor }
+
+// Empties the editor (undoably).
+pub fn (t: mut &TextArea) clear() {
+    t.pushUndo()
+    t.load(&entry(""))
+}
+
+fn (t: mut &TextArea) load(e: &Entry) {
+    var s = ""
+    var at = 0
+    for b in e.blocks {
+        if b.start < at || b.end > len(e.text) || b.start >= b.end { continue }
+        s += e.text[at..b.start]
+        s += t.atom(e.text[b.start..b.end])
+        at = b.end
+    }
+    s += e.text[at..]
+    t.text = if t.singleLine { strings.replaceAll(&s, "\n", " ") } else { s }
+    t.cursor = len(t.text)
+    t.scroll = 0
+    t.goal = -1
+    t.typing = false
+    t.killing = false
+}
+
+// The marker of a new paste block holding s.
+fn (t: mut &TextArea) atom(s: &str): str {
+    var mark = ""
+    strings.addRune(mut &mark, ATOM_BASE + len(t.atoms))
+    append(mut &t.atoms, s.clone())
+    return mark
+}
+
+fn (t: &TextArea) expand(s: &str): str {
+    if len(t.atoms) == 0 { return s.clone() }
+    var out = ""
+    var i = 0
+    while i < len(s) {
+        let a = atomAt(s, i)
+        if a >= 0 && a < len(t.atoms) {
+            out += t.atoms[a]
+            i += 4
+            continue
+        }
+        out.addByte(s[i])
+        i += 1
+    }
+    return out
+}
+
+// The text as a history entry.
+fn (t: &TextArea) toEntry(): Entry {
+    var e = entry("")
+    var i = 0
+    while i < len(t.text) {
+        let a = atomAt(&t.text, i)
+        if a >= 0 && a < len(t.atoms) {
+            let s = len(e.text)
+            e.text += t.atoms[a]
+            append(mut &e.blocks, Block{start: s, end: len(e.text)})
+            i += 4
+            continue
+        }
+        e.text.addByte(t.text[i])
+        i += 1
+    }
+    return e
+}
+
+// The atom whose code point starts at byte i of s, or -1.
+fn atomAt(s: &str, i: int): int {
+    if s[i] != 0xf3 || i + 4 > len(s) { return -1 }
+    let d = strings.decodeAt(s, i)
+    if !d.ok || d.rune < ATOM_BASE || d.rune >= ATOM_BASE + 0x10000 { return -1 }
+    return d.rune - ATOM_BASE
+}
+
+// "[pasted 40 lines]": lines without a trailing newline.
+fn (t: &TextArea) label(a: int): str {
+    let n = lineCount(&t.atoms[a])
+    return "[pasted " + n.toStr() + (if n == 1 { " line]" } else { " lines]" })
+}
+
+fn lineCount(s: &str): int {
+    if len(s) == 0 { return 0 }
+    var n = strings.count(s, "\n") + 1
+    if s[len(s) - 1] == '\n' { n -= 1 }
+    return n
+}
+
+// The columns of the grapheme text[i..e] at column col of its row: a
+// block as its label, a tab to the next multiple of 4.
+fn (t: &TextArea) cw(i: int, e: int, col: int): int {
+    let c = t.text[i]
+    if c == '\t' { return 4 - col % 4 }
+    if c < 0x80 { return 1 }
+    let a = atomAt(&t.text, i)
+    if a >= 0 { return tui.width(&t.label(a)) }
+    return tui.graphemeWidth(t.text[i..e])
+}
+
+fn (t: mut &TextArea) pushUndo() {
+    append(mut &t.undos, Snapshot{text: t.text.clone(), cursor: t.cursor})
+    if len(t.undos) > 200 {
+        // Keep the newest 100 steps.
+        var kept: []Snapshot = []
+        for i in 100..len(t.undos) { append(mut &kept, replace(mut &t.undos[i], Snapshot{text: "", cursor: 0})) }
+        t.undos = kept
+    }
+    t.redos = []
+}
+
+// Handles one input.
+pub fn (t: mut &TextArea) update(input: &term.Input): Edit {
+    if t.searching { return t.searchInput(input) }
+    match input {
+        term.Input.Paste(p) { return t.paste(p) }
+        term.Input.Mouse(m) { return t.mouse(m) }
+        term.Input.Press(key) {
+            t.held = false
+            match t.keys.lookup(key) {
+                Some(a) {
+                    if a != Action.Interrupt && a != Action.Eof { t.armedAt = -1 }
+                    let e = t.act(a)
+                    if !isKill(a) { t.killing = false }
+                    if a != Action.Up && a != Action.Down { t.goal = -1 }
+                    return e
+                }
+                None {}
+            }
+            // A character without Ctrl or Alt is typed.
+            if key.code == term.Code.Char && key.mods & (term.CTRL | term.ALT | term.SUPER) == 0 {
+                t.typeChar(key.ch)
+                return Edit.Changed
+            }
+            return Edit.Ignored
+        }
+        else { return Edit.Ignored }
+    }
+}
+
+fn isKill(a: Action): bool {
+    return a == Action.DeleteWordBack || a == Action.DeleteWordForward || a == Action.KillToStart ||
+        a == Action.KillToEnd
+}
+
+// Types one character: a new undo step at the start of a word, after a
+// cursor move or other edit, or after a pause of a second (D8).
+fn (t: mut &TextArea) typeChar(ch: int) {
+    t.armedAt = -1
+    t.killing = false
+    t.goal = -1
+    let space = ch == 32 || ch == 9
+    if !t.typing || t.now - t.typedAt >= 1000 || (t.typedSpace && !space) { t.pushUndo() }
+    var s = ""
+    strings.addRune(mut &s, ch)
+    t.insert(&s)
+    t.typing = true
+    t.typedAt = t.now
+    t.typedSpace = space
+}
+
+fn (t: mut &TextArea) insert(s: &str) {
+    var text = t.text[0..t.cursor].clone()
+    text += s
+    text += t.text[t.cursor..]
+    t.text = text
+    t.cursor += len(s)
+}
+
+// A paste: line breaks as the terminal sends them (CR, CR LF) become
+// newlines; a long one becomes a block; a huge one is refused (D10).
+fn (t: mut &TextArea) paste(p: &str): Edit {
+    t.armedAt = -1
+    t.killing = false
+    t.typing = false
+    t.held = false
+    if len(p) > PASTE_MAX {
+        return Edit.Refused("paste of " + (len(p) >> 20).toStr() + " MiB is too large: save it to a file and use @file")
+    }
+    var s = strings.replaceAll(p, "\r\n", "\n")
+    s = strings.replaceAll(&s, "\r", "\n")
+    if t.singleLine { s = strings.replaceAll(&s, "\n", " ") }
+    t.pushUndo()
+    if !t.singleLine && (lineCount(&s) > PASTE_LINES || strings.runeCount(&s) > PASTE_CHARS) && len(t.atoms) < 0x10000 {
+        let mark = t.atom(&s)
+        t.insert(&mark)
+    } else {
+        t.insert(&s)
+    }
+    return Edit.Changed
+}
+
+// The wheel over the editor scrolls it when its text is taller than it (D20).
+fn (t: mut &TextArea) mouse(m: term.Mouse): Edit {
+    if !t.area.contains(m.x, m.y) { return Edit.Ignored }
+    if m.kind != term.MouseKind.WheelUp && m.kind != term.MouseKind.WheelDown { return Edit.Ignored }
+    let n = len(t.rows(t.width))
+    if n <= t.area.h { return Edit.Ignored }
+    t.scroll += if m.kind == term.MouseKind.WheelUp { -3 } else { 3 }
+    if t.scroll > n - t.area.h { t.scroll = n - t.area.h }
+    if t.scroll < 0 { t.scroll = 0 }
+    t.held = true
+    return Edit.Moved
+}
+
+// Whether the text is taller than the editor (the wheel scrolls it then).
+pub fn (t: &TextArea) overflows(): bool { return t.width > 0 && len(t.rows(t.width)) > t.area.h }
+
+// ---------------------------------------------------------------- moving
+
+// The start of the grapheme before byte i (0 at the start).
+fn (t: &TextArea) prev(i: int): int {
+    if i <= 0 { return 0 }
+    // Walk the line forward to the last grapheme start before i.
+    var j = t.lineStart(i)
+    if j == i { return i - 1 }                          // before a newline
+    var last = j
+    while j < i {
+        last = j
+        j = t.next(j)
+    }
+    return last
+}
+
+fn (t: &TextArea) next(i: int): int {
+    if i >= len(t.text) { return len(t.text) }
+    if t.text[i] == '\n' { return i + 1 }
+    if atomAt(&t.text, i) >= 0 { return i + 4 }
+    return tui.nextGrapheme(&t.text, i)
+}
+
+fn (t: &TextArea) lineStart(i: int): int {
+    var j = i
+    while j > 0 && t.text[j - 1] != '\n' { j -= 1 }
+    return j
+}
+
+fn (t: &TextArea) lineEnd(i: int): int {
+    let e = strings.indexOfByte(&t.text, '\n', i)
+    return if e < 0 { len(t.text) } else { e }
+}
+
+// Word classes (D4): space, a word (letters, digits, _), punctuation, a
+// CJK run, and things that are a word each (an emoji, a paste block).
+const SPACE = 0
+const WORD = 1
+const PUNCT = 2
+const CJK = 3
+const ALONE = 4
+
+fn (t: &TextArea) classAt(i: int, e: int): int {
+    let c = t.text[i]
+    if c < 0x80 {
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { return SPACE }
+        if strings.isAlnum(c) || c == '_' { return WORD }
+        return PUNCT
+    }
+    if atomAt(&t.text, i) >= 0 { return ALONE }
+    let d = strings.decodeAt(&t.text, i)
+    let r = d.rune
+    if isCjk(r) { return CJK }
+    if isEmoji(r) || (e - i > d.size && strings.indexOf(t.text[i..e], "\xe2\x80\x8d", 0) >= 0) { return ALONE }
+    if unicode.isSpace(r) { return SPACE }
+    if unicode.isLetter(r) || unicode.isDigit(r) { return WORD }
+    return PUNCT
+}
+
+fn isCjk(r: int): bool {
+    return (r >= 0x4e00 && r <= 0x9fff) || (r >= 0x3400 && r <= 0x4dbf) || (r >= 0x20000 && r <= 0x2ffff) ||
+        (r >= 0x3040 && r <= 0x30ff) || (r >= 0xac00 && r <= 0xd7af) || (r >= 0x1100 && r <= 0x11ff) ||
+        (r >= 0xf900 && r <= 0xfaff)
+}
+
+fn isEmoji(r: int): bool {
+    return (r >= 0x1f000 && r <= 0x1faff) || (r >= 0x2600 && r <= 0x27bf) || (r >= 0x2b00 && r <= 0x2bff)
+}
+
+// Back over spaces, then over one word (D4).
+fn (t: &TextArea) wordLeft(i: int): int {
+    var j = i
+    while j > 0 {
+        let p = t.prev(j)
+        if t.classAt(p, j) != SPACE { break }
+        j = p
+    }
+    if j == 0 { return 0 }
+    let p0 = t.prev(j)
+    let cls = t.classAt(p0, j)
+    j = p0
+    if cls == ALONE { return j }
+    while j > 0 {
+        let p = t.prev(j)
+        if t.classAt(p, j) != cls { break }
+        j = p
+    }
+    return j
+}
+
+// Forward over spaces, then to the end of one word (D4).
+fn (t: &TextArea) wordRight(i: int): int {
+    let n = len(t.text)
+    var j = i
+    while j < n {
+        let e = t.next(j)
+        if t.classAt(j, e) != SPACE { break }
+        j = e
+    }
+    if j >= n { return n }
+    let e0 = t.next(j)
+    let cls = t.classAt(j, e0)
+    j = e0
+    if cls == ALONE { return j }
+    while j < n {
+        let e = t.next(j)
+        if t.classAt(j, e) != cls { break }
+        j = e
+    }
+    return j
+}
+
+// Ctrl+W: back to whitespace as a shell does, trailing spaces with the
+// word; at the start of a line only the line break (D4, D5).
+fn (t: &TextArea) shellWordLeft(i: int): int {
+    if i > 0 && t.text[i - 1] == '\n' { return i - 1 }
+    var j = i
+    while j > 0 && (t.text[j - 1] == ' ' || t.text[j - 1] == '\t') { j -= 1 }
+    while j > 0 && t.text[j - 1] != ' ' && t.text[j - 1] != '\t' && t.text[j - 1] != '\n' { j -= 1 }
+    return j
+}
+
+fn (t: mut &TextArea) moveTo(i: int): Edit {
+    t.typing = false
+    t.cursor = i
+    return Edit.Moved
+}
+
+fn (t: mut &TextArea) act(a: Action): Edit {
+    let c = t.cursor
+    return match a {
+        Action.Submit { t.submit(false) }
+        Action.SubmitNow { t.submit(true) }
+        Action.Newline { t.newline() }
+        Action.Left { t.moveTo(t.prev(c)) }
+        Action.Right { t.moveTo(t.next(c)) }
+        Action.WordLeft { t.moveTo(t.wordLeft(c)) }
+        Action.WordRight { t.moveTo(t.wordRight(c)) }
+        Action.Home { if t.isBlank() { Edit.ScrollTop } else { t.moveTo(t.lineStart(c)) } }
+        Action.End { if t.isBlank() { Edit.ScrollBottom } else { t.moveTo(t.lineEnd(c)) } }
+        Action.LineStart { t.moveTo(t.lineStart(c)) }
+        Action.LineEnd { t.moveTo(t.lineEnd(c)) }
+        Action.Up { t.vertical(-1) }
+        Action.Down { t.vertical(1) }
+        Action.Backspace { t.change(t.prev(c), c) }
+        Action.Delete { t.change(c, t.next(c)) }
+        Action.DeleteWordBack { t.kill(t.shellWordLeft(c), c, true) }
+        Action.DeleteWordForward { t.kill(c, t.wordRight(c), false) }
+        Action.KillToStart { t.kill(t.lineStart(c), c, true) }
+        Action.KillToEnd { t.killToEnd() }
+        Action.Yank { t.yank() }
+        Action.Undo { t.undoRedo(true) }
+        Action.Redo { t.undoRedo(false) }
+        Action.HistorySearch { t.startSearch() }
+        Action.Interrupt { t.interrupt() }
+        Action.Eof { if t.isBlank() { t.interrupt() } else { t.change(c, t.next(c)) } }
+    }
+}
+
+// Enter: a single "\" before the cursor becomes a new line (D2); blank
+// text sends nothing (D3); otherwise the text is sent and goes into history.
+fn (t: mut &TextArea) submit(now: bool): Edit {
+    let c = t.cursor
+    if !t.singleLine && c > 0 && t.text[c - 1] == '\\' && !(c > 1 && t.text[c - 2] == '\\') {
+        t.pushUndo()
+        t.typing = false
+        var text = t.text[0..c - 1].clone()
+        text += "\n"
+        text += t.text[c..]
+        t.text = text
+        return Edit.Changed
+    }
+    if t.isBlank() { return Edit.Ignored }
+    let v = t.value()
+    t.remember()
+    t.load(&entry(""))
+    t.atoms = []
+    t.undos = []
+    t.redos = []
+    t.browse = -1
+    return if now { Edit.SubmitNow(v) } else { Edit.Submit(v) }
+}
+
+// Puts the text into history as the newest entry (not twice in a row).
+fn (t: mut &TextArea) remember() {
+    if t.singleLine || t.isBlank() { return }
+    let e = t.toEntry()
+    let n = len(t.history)
+    if n > 0 && t.history[n - 1].text == e.text { return }
+    append(mut &t.history, e)
+    if len(t.history) > t.historyMax {
+        var kept: []Entry = []
+        for i in len(t.history) - t.historyMax..len(t.history) { append(mut &kept, replace(mut &t.history[i], entry(""))) }
+        t.history = kept
+    }
+}
+
+fn (t: mut &TextArea) newline(): Edit {
+    if t.singleLine { return Edit.Ignored }
+    t.pushUndo()
+    t.typing = false
+    t.insert("\n")
+    return Edit.Changed
+}
+
+// Ctrl+K: to the end of the line; at its end, joins the next line (D5).
+fn (t: mut &TextArea) killToEnd(): Edit {
+    let c = t.cursor
+    let e = t.lineEnd(c)
+    return t.kill(c, if e == c && e < len(t.text) { e + 1 } else { e }, false)
+}
+
+fn (t: mut &TextArea) yank(): Edit {
+    t.typing = false
+    if len(t.kills) == 0 { return Edit.Moved }
+    t.pushUndo()
+    let s = t.kills[len(t.kills) - 1].clone()
+    t.insert(&s)
+    return Edit.Changed
+}
+
+// Backspace and Delete: not into the kill ring (D7).
+fn (t: mut &TextArea) change(a: int, b: int): Edit {
+    t.typing = false
+    if a >= b { return Edit.Moved }
+    t.pushUndo()
+    t.cut(a, b)
+    return Edit.Changed
+}
+
+// Deletes text[a..b] into the kill ring; a kill right after a kill joins
+// it, in reading order (D7).
+fn (t: mut &TextArea) kill(a: int, b: int, backward: bool): Edit {
+    t.typing = false
+    if a >= b { return Edit.Moved }
+    t.pushUndo()
+    let s = t.expand(t.text[a..b])
+    let n = len(t.kills)
+    if t.killing && n > 0 {
+        let old = replace(mut &t.kills[n - 1], "")
+        t.kills[n - 1] = if backward { s + old } else { old + s }
+    } else {
+        append(mut &t.kills, s)
+        if len(t.kills) > 20 {
+            var kept: []str = []
+            for i in 1..len(t.kills) { append(mut &kept, replace(mut &t.kills[i], "")) }
+            t.kills = kept
+        }
+    }
+    t.killing = true
+    t.cut(a, b)
+    return Edit.Changed
+}
+
+fn (t: mut &TextArea) cut(a: int, b: int) {
+    var text = t.text[0..a].clone()
+    text += t.text[b..]
+    t.text = text
+    t.cursor = a
+}
+
+// Ctrl+C: clears text into history (undoably; whitespace only clears and
+// counts as empty); on an empty editor arms exit, and exits when it was
+// armed less than exitWindow ago (D3, D24).
+fn (t: mut &TextArea) interrupt(): Edit {
+    t.typing = false
+    if !t.isBlank() {
+        let v = t.value()
+        t.remember()
+        t.clear()
+        t.browse = -1
+        t.armedAt = -1
+        return Edit.Cleared(v)
+    }
+    if !t.isEmpty() { t.clear() }
+    t.browse = -1
+    if t.armedAt >= 0 && t.now - t.armedAt < t.exitWindow {
+        t.armedAt = -1
+        return Edit.Exit
+    }
+    t.armedAt = t.now
+    return Edit.ExitArmed
+}
+
+// Whether a first Ctrl+C has armed exit and the window is still open (the
+// app shows exitMessage while it is).
+pub fn (t: &TextArea) exitArmed(): bool { return t.armedAt >= 0 && t.now - t.armedAt < t.exitWindow }
+
+fn (t: mut &TextArea) undoRedo(undo: bool): Edit {
+    t.typing = false
+    let from = if undo { len(t.undos) } else { len(t.redos) }
+    if from == 0 { return Edit.Moved }
+    var s = if undo { pop(mut &t.undos) } else { pop(mut &t.redos) }
+    let at = s.cursor
+    let cur = Snapshot{text: replace(mut &t.text, replace(mut &s.text, "")), cursor: t.cursor}
+    if undo { append(mut &t.redos, cur) } else { append(mut &t.undos, cur) }
+    t.cursor = if at > len(t.text) { len(t.text) } else { at }
+    return Edit.Changed
+}
+
+// ---------------------------------------------------------------- rows and history
+
+// The rows of the text at width w: logical lines broken at the last space
+// that fits (or anywhere in a long word; a wide character moves whole).
+fn (t: &TextArea) rows(w: int): []Row {
+    var out: []Row = []
+    let width = if w < 1 { 1 << 30 } else { w }
+    var ls = 0
+    while true {
+        let le = t.lineEnd(ls)
+        var start = ls
+        var col = 0
+        var lastSpace = -1
+        var i = ls
+        while i < le {
+            let e = t.next(i)
+            let gw = t.cw(i, e, col)
+            if col + gw > width && i > start {
+                // Break after the last space in this row, if there is one.
+                let cut = if lastSpace > start { lastSpace } else { i }
+                append(mut &out, Row{start: start, end: cut})
+                start = cut
+                col = 0
+                lastSpace = -1
+                i = cut
+                continue
+            }
+            col += gw
+            if t.text[i] == ' ' { lastSpace = e }
+            i = e
+        }
+        append(mut &out, Row{start: start, end: le})
+        if le >= len(t.text) { break }
+        ls = le + 1
+    }
+    return out
+}
+
+// The row of the cursor among rows.
+fn (t: &TextArea) cursorRow(rows: &[]Row): int {
+    for r in 0..len(rows) {
+        let row = rows[r]
+        let last = r + 1 == len(rows) || rows[r + 1].start != row.end
+        if t.cursor >= row.start && (t.cursor < row.end || (t.cursor == row.end && last)) { return r }
+    }
+    return len(rows) - 1
+}
+
+fn (t: &TextArea) colOf(row: Row, at: int): int {
+    var col = 0
+    var i = row.start
+    while i < at && i < row.end {
+        let e = t.next(i)
+        col += t.cw(i, e, col)
+        i = e
+    }
+    return col
+}
+
+// Up or Down a displayed row, keeping the goal column; past the first or
+// last row, the history (D5, D6).
+fn (t: mut &TextArea) vertical(dir: int): Edit {
+    t.typing = false
+    let rows = t.rows(t.width)
+    let r = t.cursorRow(&rows)
+    let to = r + dir
+    if to < 0 { return t.older() }
+    if to >= len(rows) { return t.newer() }
+    let col = if t.goal >= 0 { t.goal } else { t.colOf(rows[r], t.cursor) }
+    let row = rows[to]
+    var i = row.start
+    var c = 0
+    while i < row.end {
+        let e = t.next(i)
+        let gw = t.cw(i, e, c)
+        if c + gw > col { break }
+        c += gw
+        i = e
+    }
+    // A row that ends at a wrap: the cursor may not sit past its end.
+    if i == row.end && to + 1 < len(rows) && rows[to + 1].start == row.end && i > row.start { i = t.prev(i) }
+    t.cursor = i
+    t.goal = col
+    return Edit.Moved
+}
+
+// The next older history entry, keeping the draft when leaving it.
+fn (t: mut &TextArea) older(): Edit {
+    if t.singleLine || t.browse + 1 >= len(t.history) { return Edit.Moved }
+    if t.browse < 0 {
+        t.draft = t.toEntry()
+        t.draftCursor = t.cursor
+    }
+    t.browse += 1
+    let e = t.history[len(t.history) - 1 - t.browse].clone()
+    t.load(&e)
+    return Edit.Changed
+}
+
+// The next newer entry, or the draft after the newest.
+fn (t: mut &TextArea) newer(): Edit {
+    if t.browse < 0 { return Edit.Moved }
+    t.browse -= 1
+    if t.browse < 0 {
+        let d = replace(mut &t.draft, entry(""))
+        t.load(&d)
+        t.cursor = if t.draftCursor <= len(t.text) { t.draftCursor } else { len(t.text) }
+        return Edit.Changed
+    }
+    let e = t.history[len(t.history) - 1 - t.browse].clone()
+    t.load(&e)
+    return Edit.Changed
+}
+
+// ---------------------------------------------------------------- Ctrl+R
+
+// Ctrl+R: incremental search of the history, newest first. The match is
+// shown in the editor; Ctrl+R again goes to an older match, Enter keeps it
+// (without sending), Esc, Ctrl+G and Ctrl+C put the draft back (D9).
+fn (t: mut &TextArea) startSearch(): Edit {
+    if t.singleLine { return Edit.Ignored }
+    t.typing = false
+    t.draft = t.toEntry()
+    t.draftCursor = t.cursor
+    t.searching = true
+    t.query = ""
+    t.found = -1
+    return Edit.Changed
+}
+
+fn (t: mut &TextArea) searchInput(input: &term.Input): Edit {
+    match input {
+        term.Input.Paste(p) {
+            t.query += strings.replaceAll(p, "\n", " ")
+            t.search(len(t.history) - 1)
+            return Edit.Changed
+        }
+        term.Input.Press(key) {
+            let a = t.keys.lookup(key)
+            if key.code == term.Code.Escape || key.isCtrl('g') || a == Some(Action.Interrupt) {
+                t.endSearch(false)
+                return Edit.Changed
+            }
+            if a == Some(Action.HistorySearch) {
+                if t.found > 0 { t.search(t.found - 1) }
+                return Edit.Changed
+            }
+            if a == Some(Action.Submit) || a == Some(Action.SubmitNow) {
+                t.endSearch(true)
+                return Edit.Changed
+            }
+            if a == Some(Action.Backspace) {
+                if len(t.query) > 0 {
+                    var j = 0
+                    var last = 0
+                    while j < len(t.query) {
+                        last = j
+                        j = tui.nextGrapheme(&t.query, j)
+                    }
+                    t.query = t.query[0..last].clone()
+                    t.search(len(t.history) - 1)
+                }
+                return Edit.Changed
+            }
+            if key.code == term.Code.Char && key.mods & (term.CTRL | term.ALT | term.SUPER) == 0 {
+                strings.addRune(mut &t.query, key.ch)
+                t.search(len(t.history) - 1)
+                return Edit.Changed
+            }
+            // Any other key keeps the match and then does what it does.
+            t.endSearch(true)
+            return t.update(input)
+        }
+        else { return Edit.Ignored }
+    }
+}
+
+// Finds the newest entry at or before from containing the query (ASCII
+// letters in either case), and shows it.
+fn (t: mut &TextArea) search(from: int) {
+    let q = strings.toLowerAscii(&t.query)
+    var i = from
+    while i >= 0 {
+        if strings.contains(&strings.toLowerAscii(&t.history[i].text), &q) {
+            t.found = i
+            let e = t.history[i].clone()
+            t.load(&e)
+            return
+        }
+        i -= 1
+    }
+    t.found = -1
+    let d = t.draft.clone()
+    t.load(&d)
+    t.cursor = if t.draftCursor <= len(t.text) { t.draftCursor } else { len(t.text) }
+}
+
+fn (t: mut &TextArea) endSearch(keep: bool) {
+    t.searching = false
+    if keep && t.found >= 0 {
+        t.pushUndo()
+        return
+    }
+    let d = replace(mut &t.draft, entry(""))
+    t.load(&d)
+    t.cursor = if t.draftCursor <= len(t.text) { t.draftCursor } else { len(t.text) }
+}
+
+// ---------------------------------------------------------------- drawing
+
+// The rows the editor wants at width w: its text's rows (one more for the
+// search line while searching), at least 1 and at most maxHeight.
+pub fn (t: &TextArea) height(w: int): int {
+    var n = len(t.rows(w))
+    if t.searching { n += 1 }
+    return if n > t.maxHeight { t.maxHeight } else { n }
+}
+
+// Draws the editor into r on background bg, and places the terminal's
+// cursor at the caret. Paste blocks show as chips; an empty editor shows
+// the placeholder, muted; while searching the first row is the search.
+pub fn (t: mut &TextArea) draw(scr: mut &tui.Screen, r: tui.Rect, th: &tui.Theme, bg: tui.Rgb) {
+    if r.isEmpty() { return }
+    t.width = r.w
+    t.area = r
+    scr.fill(r, tui.Style.bg(bg))
+    var box = r
+    if t.searching {
+        let muted = tui.Style.of(th.textMuted, bg)
+        var x = scr.put(r.x, r.y, "search history: ", muted)
+        x = scr.put(x, r.y, &t.query, tui.Style.of(th.text, bg).bold())
+        let cx = x
+        if t.found < 0 && len(t.query) > 0 { scr.put(x + 2, r.y, "no match", tui.Style.of(th.warning, bg)) }
+        scr.setCursor(if cx >= r.right() { r.right() - 1 } else { cx }, r.y)
+        if r.h == 1 { return }
+        box = tui.Rect{x: r.x, y: r.y + 1, w: r.w, h: r.h - 1}
+    }
+    let text = tui.Style.of(th.text, bg)
+    if t.isEmpty() {
+        if !t.searching {
+            scr.put(box.x, box.y, &tui_text.truncate(&t.placeholder, box.w, tui_text.Side.Right), tui.Style.of(th.textMuted, bg))
+            scr.setCursor(box.x, box.y)
+        }
+        return
+    }
+    let rows = t.rows(box.w)
+    let cr = t.cursorRow(&rows)
+    if !t.held {
+        if cr < t.scroll { t.scroll = cr }
+        if cr >= t.scroll + box.h { t.scroll = cr - box.h + 1 }
+    }
+    if t.scroll > len(rows) - box.h { t.scroll = if len(rows) > box.h { len(rows) - box.h } else { 0 } }
+    let chip = tui.Style.of(th.text, th.backgroundElement)
+    for y in 0..box.h {
+        let ri = t.scroll + y
+        if ri >= len(rows) { break }
+        let row = rows[ri]
+        var x = box.x
+        var i = row.start
+        while i < row.end {
+            let e = t.next(i)
+            let a = atomAt(&t.text, i)
+            if a >= 0 {
+                x = scr.put(x, box.y + y, &tui_text.truncate(&t.label(a), box.right() - x, tui_text.Side.Right), chip)
+            } else if t.text[i] == '\t' {
+                x += t.cw(i, e, x - box.x)
+            } else {
+                x = scr.put(x, box.y + y, t.text[i..e], text)
+            }
+            i = e
+        }
+    }
+    if t.searching { return }
+    let cy = cr - t.scroll
+    if cy < 0 || cy >= box.h {
+        scr.hideCursor()
+        return
+    }
+    let cx = box.x + t.colOf(rows[cr], t.cursor)
+    scr.setCursor(if cx >= box.right() { box.right() - 1 } else { cx }, box.y + cy)
+}

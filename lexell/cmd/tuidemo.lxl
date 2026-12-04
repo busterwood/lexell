@@ -1,0 +1,675 @@
+// tuidemo: a full-screen showcase of lib/tui, tui_text, tui_widgets and
+// tui_scroll, laid out like OpenCode's session screen: a scrolling
+// transcript of Markdown, a prompt with a coloured rail at the bottom, a
+// status line with the spinner and the pulse bar while busy, the command
+// palette (Ctrl+P) and the theme picker with live preview (Ctrl+T).
+//
+//     tuidemo [--themes DIR]
+//
+// Enter sends the prompt and a canned reply streams in (the view follows
+// it, or counts new lines when scrolled up). F2 toggles busy without a
+// reply; Esc stops it. PageUp/PageDown, Ctrl+Home/End and the mouse wheel
+// scroll; Home/End on an empty prompt go to the top and the bottom. Ctrl+C
+// clears the prompt, and twice on an empty prompt quits. Ctrl+L redraws.
+//
+// The theme is "system" (built from the terminal's colours) when the
+// terminal answers the colour queries, else a built-in dark one. --themes
+// (default ~/.config/opencode/themes) adds OpenCode theme JSON files.
+//
+// LXA_FRAME_DUMP=PATH writes the text of every frame drawn to PATH, so a
+// test can compare what the program meant to show with what a terminal
+// emulator shows (tools/tuidrive.py, cmd/tuidemo_gate.py).
+import "term"
+import "tui"
+import "tui_text"
+import "tui_widgets" as w
+import "tui_textarea" as ta
+import "tui_scroll" as ts
+import "task"
+import "time"
+import "os"
+import "io"
+import "fs"
+import "strings"
+
+// ---------------------------------------------------------------- events
+
+// What the UI task waits for: an input, a new window size, or the reader ending.
+type Ev = closed { In(term.Input); Resize(term.Size); Stop }
+
+// Events posted by the reader and resize tasks; waiter wakes the UI task.
+type Inbox = record {
+    events: []Ev
+    waiter: Option[task.Promise[int]]
+}
+
+fn post(sh: &task.Shared[Inbox], e: Ev) {
+    var slot = Some(e)
+    sh.with(fn(b: mut &Inbox) {
+        match replace(mut &slot, None) {
+            Some(x) { append(mut &b.events, x) }
+            None {}
+        }
+        match replace(mut &b.waiter, None) {
+            Some(p) { p.complete(0) }
+            None {}
+        }
+    })
+}
+
+type ReaderJob = record { rd: term.Reader; sh: task.Shared[Inbox] }
+
+fn readLoop(var job: ReaderJob): int {
+    while true {
+        match job.rd.next() {
+            Ok(i) { post(&job.sh, Ev.In(i)) }
+            Err(_) {
+                post(&job.sh, Ev.Stop)
+                return 0
+            }
+        }
+    }
+    return 0
+}
+
+fn resizeLoop(sh: task.Shared[Inbox]): int {
+    while true {
+        match term.waitResize() {
+            Ok(z) { post(&sh, Ev.Resize(z)) }
+            Err(_) { return 0 }
+        }
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------- transcript
+
+type Kind = value closed { User; Assistant; Diff }
+
+type Msg = record {
+    id: int
+    kind: Kind
+    text: str
+    version: int
+}
+
+// The transcript as a tui_scroll source.
+type Transcript = record {
+    msgs: []Msg
+    theme: tui.Theme
+    nextId: int
+}
+
+fn (t: &Transcript) count(): int { return len(t.msgs) }
+fn (t: &Transcript) id(i: int): int { return t.msgs[i].id }
+fn (t: &Transcript) version(i: int): int { return t.msgs[i].version }
+fn (t: &Transcript) isPrompt(i: int): bool { return t.msgs[i].kind == Kind.User }
+// A message is a prompt or a reply; a diff belongs to the reply before it.
+fn (t: &Transcript) messageOf(i: int): int {
+    var n = 0
+    for k in 0..i + 1 {
+        if t.msgs[k].kind != Kind.Diff || k == 0 { n += 1 }
+    }
+    return n
+}
+fn (t: &Transcript) messageCount(): int { return if len(t.msgs) == 0 { 0 } else { t.messageOf(len(t.msgs) - 1) } }
+
+// A user prompt sits on the panel behind a rail; a reply is Markdown two
+// columns in; a diff is drawn as one. Each item ends with a blank line.
+fn (t: &Transcript) render(i: int, width: int, view: int): []tui_text.Line {
+    let m = &t.msgs[i]
+    let th = &t.theme
+    var out: []tui_text.Line = []
+    if m.kind == Kind.User {
+        let bg = th.solidBg(th.backgroundPanel)
+        var rail = tui_text.plain("▌ ", tui.Style.of(th.primary, bg))
+        rail.fill = bg
+        var pad = tui_text.plain("▌", tui.Style.of(th.primary, bg))
+        pad.fill = bg
+        var body = tui_text.plain(&m.text, tui.Style.of(th.text, bg))
+        body.fill = bg
+        append(mut &out, pad.clone())
+        for l in tui_text.wrapWith(&body, width, &rail, &rail) { append(mut &out, l) }
+        append(mut &out, pad)
+    } else if m.kind == Kind.Assistant {
+        let ind = tui_text.plain("  ", tui.PLAIN)
+        for l in tui_text.markdown(&m.text, width - 2, th) {
+            var x = ind.clone()
+            x.addLine(&l)
+            x.fill = l.fill
+            append(mut &out, x)
+        }
+    } else {
+        let ind = tui_text.plain("  ", tui.PLAIN)
+        for l in tui_text.diff(&m.text, width - 2, th, tui_text.diffDefaults()) {
+            var x = ind.clone()
+            x.addLine(&l)
+            x.fill = l.fill
+            append(mut &out, x)
+        }
+    }
+    append(mut &out, tui_text.newLine())
+    return out
+}
+
+fn (t: mut &Transcript) add(kind: Kind, text: &str) {
+    append(mut &t.msgs, Msg{id: t.nextId, kind: kind, text: text.clone(), version: 0})
+    t.nextId += 1
+}
+
+const WELCOME = `# lib/tui demo
+
+This is the **transcript**: Markdown wrapped to the window, with *emphasis*, ` + "`inline code`" + `
+and [links](https://example.com). Resize the window and it reflows; the item at the top stays there.
+
+- a list item that is long enough to wrap onto a second line when the window is narrow
+- nested lists:
+  1. one
+  2. two
+
+> A block quote, with a bar down its side.
+
+` + "```" + `lexell
+fn main() {
+    let s = tui.newScreen(80, 24)   // a cell grid
+    println("hello")
+}
+` + "```" + `
+
+| key | does |
+|:----|:-----|
+| Ctrl+P | commands |
+| Ctrl+T | themes |
+| F2 | busy on and off |
+`
+
+const DIFF = `--- a/lib/term.lxl
++++ b/lib/term.lxl
+@@ -10,6 +10,7 @@ pub fn size(): Option[Size] {
+     var ws = array(8, byte(0))
+     if ioctlWinsize(i32(1), TIOCGWINSZ, mut &ws) != i32(0) { return None }
+-    let rows = int(ws[0])
++    let rows = int(ws[0]) | (int(ws[1]) << 8)
++    let cols = int(ws[2]) | (int(ws[3]) << 8)
+     if rows == 0 || cols == 0 { return None }
+`
+
+const REPLY = `Here is what I would do, step by step:
+
+1. Read the **decoder** and its tests.
+2. Add the new sequences to ` + "`scan`" + ` and ` + "`decode`" + `.
+3. Run ` + "`python3 lexell/lib/run_tests.py term_`" + `.
+
+` + "```" + `python
+def check(frame):
+    return all(line.rstrip() for line in frame)  # nothing blank
+` + "```" + `
+
+That should be all. The view followed this reply while it streamed, unless you scrolled up.`
+
+// ---------------------------------------------------------------- the app
+
+type Theme = record { name: str; theme: tui.Theme }
+
+type Mode = value closed { Normal; Palette; Themes }
+
+type App = record {
+    th: tui.Theme
+    themes: []Theme
+    themeIndex: int
+    savedTheme: int             // to put back when the theme picker is closed with Esc
+    tr: Transcript
+    view: ts.ScrollView
+    prompt: ta.TextArea
+    esc: w.DoublePress
+    mode: Mode
+    select: w.Select
+    dialog: w.Dialog
+    busy: bool
+    tick: int
+    busySince: int
+    streaming: int              // bytes of REPLY shown so far, -1 when none streams
+    toast: Option[w.Toast]
+    status: str
+    quit: bool
+    now: int
+    cols: int
+    rows: int
+}
+
+fn nowMs(): int { return time.monotonicNs() / 1000000 }
+
+fn newApp(themes: []Theme, start: int): App {
+    var p = ta.newTextArea()
+    p.placeholder = "Ask anything... (Enter sends, Shift+Enter or \\ Enter for a new line)"
+    let th = themes[start].theme.clone()
+    var tr = Transcript{msgs: [], theme: th.clone(), nextId: 1}
+    tr.add(Kind.Assistant, WELCOME)
+    for i in 1..13 {
+        tr.add(Kind.User, &("Question number " + i.toStr() + ": how does the renderer decide what to write?"))
+        tr.add(Kind.Assistant, &("Answer " + i.toStr() + ". It compares each cell of the new frame with the last one and " +
+            "writes only the cells that changed, moving the cursor as little as it can and changing the style only " +
+            "when it changes."))
+    }
+    tr.add(Kind.Diff, DIFF)
+    return App{th: th, themes: themes, themeIndex: start, savedTheme: start, tr: tr, view: ts.newScrollView(), prompt: p, esc: w.newDoublePress(500),
+        mode: Mode.Normal, select: w.newSelect("", []), dialog: w.newDialog("", w.DialogSize.Small), busy: false,
+        tick: 0, busySince: 0, streaming: -1, toast: None, status: "", quit: false, now: 0, cols: 80, rows: 24}
+}
+
+fn (a: mut &App) setTheme(i: int) {
+    a.themeIndex = i
+    a.th = a.themes[i].theme.clone()
+    a.tr.theme = a.th.clone()
+    a.view.invalidate()
+}
+
+fn (a: mut &App) showToast(msg: &str, kind: w.ToastKind) {
+    a.toast = Some(w.Toast{message: msg.clone(), kind: kind, until: a.now + 2500})
+}
+
+fn (a: mut &App) openPalette() {
+    var opts: []w.SelectOption = []
+    let items = [["Toggle busy", "Session", "busy", "f2"], ["Send a sample prompt", "Session", "sample", ""],
+        ["Add a diff", "Session", "diff", ""], ["Clear transcript", "Session", "clear", ""],
+        ["Switch theme", "Appearance", "themes", "ctrl+t"], ["Show a toast", "Appearance", "toast", ""],
+        ["Redraw the screen", "Appearance", "redraw", "ctrl+l"], ["Quit", "System", "quit", "ctrl+c ctrl+c"]]
+    for it in items {
+        var o = w.option(&it[0], &it[2])
+        o.category = it[1].clone()
+        o.footer = it[3].clone()
+        append(mut &opts, o)
+    }
+    a.select = w.newSelect("Commands", opts)
+    a.dialog = w.newDialog("Commands", w.DialogSize.Small)
+    a.dialog.hints = [w.hint("↑↓", "move"), w.hint("enter", "run"), w.hint("esc", "close")]
+    a.mode = Mode.Palette
+}
+
+fn (a: mut &App) openThemes() {
+    var opts: []w.SelectOption = []
+    for i in 0..len(a.themes) {
+        var o = w.option(&a.themes[i].name, &i.toStr())
+        o.current = i == a.themeIndex
+        o.category = if i < 3 { "Built in" } else { "OpenCode themes" }
+        o.footer = if a.themes[i].theme.dark { "dark" } else { "light" }
+        o.color = Some(a.themes[i].theme.primary)
+        append(mut &opts, o)
+    }
+    a.select = w.newSelect("Themes", opts)
+    a.dialog = w.newDialog("Themes", w.DialogSize.Small)
+    a.dialog.hints = [w.hint("↑↓", "preview"), w.hint("enter", "keep"), w.hint("esc", "put back")]
+    a.savedTheme = a.themeIndex
+    a.mode = Mode.Themes
+}
+
+fn (a: mut &App) setBusy(on: bool) {
+    if on && !a.busy { a.busySince = a.tick }
+    a.busy = on
+    if !on { a.streaming = -1 }
+}
+
+fn (a: mut &App) command(c: &str) {
+    a.mode = Mode.Normal
+    if c == "busy" {
+        a.setBusy(!a.busy)
+    } else if c == "sample" {
+        a.send("Show me a sample reply, please.")
+    } else if c == "diff" {
+        a.tr.add(Kind.Diff, DIFF)
+    } else if c == "clear" {
+        a.tr.msgs = []
+        a.view = ts.newScrollView()
+    } else if c == "themes" {
+        a.openThemes()
+    } else if c == "toast" {
+        a.showToast("This is a toast. It goes away by itself.", w.ToastKind.Info)
+    } else if c == "quit" {
+        a.quit = true
+    }
+}
+
+fn (a: mut &App) send(text: &str) {
+    a.tr.add(Kind.User, text)
+    a.tr.add(Kind.Assistant, "")
+    a.streaming = 0
+    a.setBusy(true)
+    a.view.toBottom(&a.tr)
+}
+
+// One animation tick (~12 a second while busy): the spinner moves and the
+// reply streams a few words.
+fn (a: mut &App) onTick() {
+    a.tick += 1
+    if a.streaming < 0 { return }
+    var n = a.streaming + 9
+    if n >= len(REPLY) { n = len(REPLY) }
+    while n < len(REPLY) && REPLY[n] & 0xc0 == 0x80 { n += 1 }
+    let last = len(a.tr.msgs) - 1
+    a.tr.msgs[last].text = REPLY[0..n].clone()
+    a.tr.msgs[last].version += 1
+    a.streaming = n
+    if n >= len(REPLY) { a.setBusy(false) }
+}
+
+fn (a: mut &App) onInput(input: &term.Input) {
+    a.prompt.setNow(a.now)
+    a.view.setNow(a.now)
+    if a.mode != Mode.Normal {
+        a.dialogInput(input)
+        return
+    }
+    match input {
+        term.Input.Press(k) {
+            if k.isCtrl('p') {
+                a.openPalette()
+                return
+            }
+            if k.isCtrl('t') {
+                a.openThemes()
+                return
+            }
+            if k.code == term.Code.F2 && k.mods == 0 {
+                a.setBusy(!a.busy)
+                return
+            }
+            if k.code == term.Code.Escape && k.mods == 0 && a.busy && !a.prompt.isSearching() {
+                // Esc Esc within 500 ms interrupts (design/lxa-tests D26).
+                if a.esc.press(a.now) {
+                    a.setBusy(false)
+                    a.status = "interrupted"
+                }
+                return
+            }
+            a.esc.reset()
+        }
+        term.Input.Focus(_) { return }
+        term.Input.Mouse(m) {
+            // The wheel goes to the pane under the pointer: the editor when it overflows (D20).
+            if a.prompt.update(input) != ta.Edit.Ignored { return }
+        }
+        else {}
+    }
+    if a.view.update(input, &a.tr) == ts.Scroll.Scrolled { return }
+    let e = a.prompt.update(input)
+    a.status = ""
+    match e {
+        ta.Edit.Submit(t) { a.send(&t) }
+        ta.Edit.SubmitNow(t) { a.send(&t) }
+        ta.Edit.Cleared(_) { a.status = "prompt cleared (Up brings it back)" }
+        ta.Edit.Exit { a.quit = true }
+        ta.Edit.ScrollTop { a.view.toTop(&a.tr) }
+        ta.Edit.ScrollBottom { a.view.toBottom(&a.tr) }
+        ta.Edit.Refused(msg) { a.showToast(&msg, w.ToastKind.Warning) }
+        else {}
+    }
+}
+
+fn (a: mut &App) dialogInput(input: &term.Input) {
+    match input {
+        term.Input.Mouse(m) {
+            if m.kind == term.MouseKind.Press {
+                let bodyH = a.select.height(12)
+                let hit = a.dialog.hit(a.area(), bodyH, m.x, m.y)
+                if hit == w.Hit.Backdrop || hit == w.Hit.Close {
+                    a.closeDialog()
+                    return
+                }
+            }
+        }
+        else {}
+    }
+    let e = a.select.update(input)
+    match e {
+        w.SelectEvent.Closed { a.closeDialog() }
+        w.SelectEvent.Moved(v) {
+            if a.mode == Mode.Themes { a.setTheme(strings.parseIntOpt(&v).unwrapOr(0)) }
+        }
+        w.SelectEvent.Chosen(v) {
+            if a.mode == Mode.Themes {
+                a.setTheme(strings.parseIntOpt(&v).unwrapOr(0))
+                a.mode = Mode.Normal
+                let msg = "Theme: " + a.themes[a.themeIndex].name
+                a.showToast(&msg, w.ToastKind.Success)
+            } else {
+                a.command(&v)
+            }
+        }
+        else {}
+    }
+}
+
+fn (a: mut &App) closeDialog() {
+    if a.mode == Mode.Themes && a.themeIndex != a.savedTheme { a.setTheme(a.savedTheme) }
+    a.mode = Mode.Normal
+}
+
+// The screen's area, as of the last frame.
+fn (a: &App) area(): tui.Rect { return tui.Rect{x: 0, y: 0, w: a.cols, h: a.rows} }
+
+// Draws the whole UI into scr.
+fn (a: mut &App) draw(scr: mut &tui.Screen) {
+    let th = a.th.clone()
+    let area = scr.area()
+    a.prompt.setNow(a.now)
+    a.view.setNow(a.now)
+    if scr.tooSmall() {
+        scr.drawTooSmall(tui.Style.of(th.text, th.background))
+        return
+    }
+    a.prompt.maxHeight = ta.maxRows(area.h)
+    scr.clear(tui.Style.of(th.text, th.background))
+    // From the bottom: the status line, the prompt box, then the transcript.
+    let s1 = area.splitBottom(1)
+    let status = s1.taken
+    let taW = area.w - 4
+    let taH = a.prompt.height(if taW > 0 { taW } else { 1 })
+    let s2 = s1.rest.splitBottom(taH + 2)
+    let box = s2.taken
+    let s3 = s2.rest.splitBottom(1)
+    let transcript = s3.rest.insetXY(1, 0)
+
+    a.view.draw(scr, transcript, &a.tr, &th)
+
+    // The prompt: a panel with the rail in the primary colour.
+    let panel = th.solidBg(th.backgroundPanel)
+    scr.fill(box, tui.Style.bg(panel))
+    scr.box(tui.Rect{x: box.x, y: box.y, w: 1, h: box.h}, tui.Border.Rail, tui.Style.of(th.primary, panel))
+    a.prompt.draw(scr, tui.Rect{x: box.x + 3, y: box.y + 1, w: taW, h: taH}, &th, panel)
+    if a.busy {
+        w.drawPulse(scr, box.x + 1, box.bottom() - 1, box.w - 1, a.tick, th.primary, panel)
+    }
+
+    // The status line.
+    let muted = tui.Style.fg(th.textMuted)
+    var x = status.x + 1
+    if a.busy {
+        x = scr.put(x, status.y, w.spinner(a.tick), tui.Style.fg(th.primary))
+        let secs = (a.tick - a.busySince) / 12
+        let what = if a.streaming >= 0 { "Writing the reply" } else { "Thinking" }
+        x = scr.put(x + 1, status.y, what, tui.Style.fg(th.text))
+        x = scr.put(x + 1, status.y, &(secs.toStr() + "s"), muted)
+        if a.esc.armed(a.now) {
+            x = scr.put(x + 2, status.y, "esc again to interrupt", tui.Style.fg(th.warning))
+        } else {
+            x = scr.put(x + 2, status.y, "esc esc to interrupt", muted)
+        }
+    } else if a.prompt.exitArmed() {
+        x = scr.put(x, status.y, &a.prompt.exitMessage(), tui.Style.fg(th.warning))
+    } else if len(a.status) > 0 {
+        x = scr.put(x, status.y, &a.status, tui.Style.fg(th.warning))
+    } else {
+        let hints = [w.hint("ctrl+p", "commands"), w.hint("ctrl+t", "themes"), w.hint("f2", "busy"), w.hint("ctrl+c", "quit")]
+        let room = status.w - 4 - tui.width(&a.themes[a.themeIndex].name)
+        w.drawHints(scr, x, status.y, room, &hints, &th, th.background)
+        x += room
+    }
+    let name = a.themes[a.themeIndex].name.clone()
+    if x + tui.width(&name) + 2 <= status.right() { scr.putRight(status.right() - 1, status.y, &name, muted) }
+
+    if a.mode != Mode.Normal {
+        let bodyH = a.select.height(12)
+        let body = a.dialog.draw(scr, &th, bodyH)
+        a.select.draw(scr, body, &th, th.solidBg(th.backgroundPanel))
+    }
+    match a.toast {
+        Some(t) { if t.visible(a.now) { t.draw(scr, area, &th) } }
+        None {}
+    }
+}
+
+// ---------------------------------------------------------------- main
+
+fn loadThemes(dir: &str, colors: &term.Colors, system: bool): []Theme {
+    var out: []Theme = []
+    if system {
+        append(mut &out, Theme{name: "system", theme: tui.systemTheme(colors)})
+    } else {
+        append(mut &out, Theme{name: "system (no answer)", theme: tui.defaultTheme(true)})
+    }
+    append(mut &out, Theme{name: "dark", theme: tui.defaultTheme(true)})
+    append(mut &out, Theme{name: "light", theme: tui.defaultTheme(false)})
+    let entries = match fs.list(dir) {
+        Ok(es) { es }
+        Err(_) { return out }
+    }
+    var names: []str = []
+    for e in entries {
+        if strings.endsWith(&e.name, ".json") { append(mut &names, e.name.clone()) }
+    }
+    sort(mut &names)
+    let dark = out[0].theme.dark
+    for n in names {
+        match io.read(&(dir + "/" + n)) {
+            Ok(text) {
+                match tui.loadTheme(&text, &n, dark, colors) {
+                    Ok(t) { append(mut &out, Theme{name: strings.trimSuffix(&n, ".json"), theme: t}) }
+                    Err(_) {}
+                }
+            }
+            Err(_) {}
+        }
+    }
+    return out
+}
+
+// Ctrl+L: write every cell again (something else may have written to the terminal).
+fn isRedraw(i: &term.Input): bool {
+    return match i {
+        term.Input.Press(k) { k.isCtrl('l') }
+        else { false }
+    }
+}
+
+fn die(msg: &str): never {
+    eprintln("tuidemo: " + msg)
+    os.quit(1)
+}
+
+fn main() {
+    let args = os.arguments()
+    var themeDir = os.homeDir() + "/.config/opencode/themes"
+    var i = 0
+    while i < len(args) {
+        if args[i] == "--themes" && i + 1 < len(args) {
+            themeDir = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        die(&("usage: tuidemo [--themes DIR]; unknown " + args[i]))
+    }
+    let dumpPath = os.envOr("LXA_FRAME_DUMP", "")
+    var raw = match term.enterRaw() {
+        Ok(r) { r }
+        Err(e) { die(&e.toStr()) }
+    }
+    term.watchResize()
+    term.write(term.ALT_ON + term.CURSOR_HIDE + term.WRAP_OFF + term.PASTE_ON + term.KEYS_ON + term.MOUSE_ON)
+    var rd = term.newReader()
+    let colors = term.queryColors(mut &rd, 100)
+    let themes = loadThemes(&themeDir, &colors, colors.answered())
+    let size = term.size().unwrapOr(term.Size{cols: 80, rows: 24})
+    var app = newApp(themes, 0)
+    app.cols = size.cols
+    app.rows = size.rows
+    var scr = tui.newScreen(size.cols, size.rows)
+    let sh = task.shared(Inbox{events: [], waiter: None})
+    task.scope(fn(s: mut &task.Scope) {
+        let reader = s.start(readLoop, ReaderJob{rd: replace(mut &rd, term.newReader()), sh: sh.share()})
+        let resizer = s.start(resizeLoop, sh.share())
+        var dirty = true
+        var nextTick = 0
+        while !app.quit {
+            app.now = nowMs()
+            if dirty {
+                app.draw(mut &scr)
+                if len(dumpPath) > 0 { io.write(&dumpPath, &scr.dumpText()) }
+                term.write(scr.render())
+                dirty = false
+            }
+            // Wait for events: with a tick while busy, until a toast ends, or for ever.
+            var events: []Ev = []
+            var pending: Option[task.Future[int]] = None
+            sh.with(fn(b: mut &Inbox) {
+                events = replace(mut &b.events, [])
+                if len(events) == 0 {
+                    let task.Handoff{promise: p, future: f} = task.promise[int]()
+                    b.waiter = Some(p)
+                    pending = Some(f)
+                }
+            })
+            match replace(mut &pending, None) {
+                Some(f) {
+                    // Wake for the next animation tick (12 a second, only
+                    // while busy), the end of a toast or of an armed key's
+                    // window; idle, wait for input alone.
+                    let now = nowMs()
+                    var wait = -1
+                    if app.busy { wait = if nextTick > now { nextTick - now } else { 0 } }
+                    match app.toast {
+                        Some(t) {
+                            let left = t.until - now
+                            if left > 0 && (wait < 0 || left + 5 < wait) { wait = left + 5 }
+                        }
+                        None {}
+                    }
+                    if (app.prompt.exitArmed() || app.esc.armed(now)) && (wait < 0 || wait > 100) { wait = 100 }
+                    let pos = app.view.positionUntil() - now
+                    if pos > 0 && (wait < 0 || pos + 5 < wait) { wait = pos + 5 }
+                    if wait < 0 {
+                        f.wait()
+                    } else {
+                        f.waitFor(wait)
+                    }
+                    dirty = true
+                    if app.busy && nowMs() >= nextTick {
+                        app.onTick()
+                        nextTick = nowMs() + 83
+                    }
+                    continue
+                }
+                None {}
+            }
+            app.now = nowMs()
+            for e in events {
+                match e {
+                    Ev.In(input) {
+                        if isRedraw(&input) { scr.redrawAll() }
+                        app.onInput(&input)
+                    }
+                    Ev.Resize(z) {
+                        app.cols = z.cols
+                        app.rows = z.rows
+                        scr.resize(z.cols, z.rows)
+                    }
+                    Ev.Stop { app.quit = true }
+                }
+            }
+            dirty = true
+        }
+        // Dropping the futures cancels the two tasks; the scope waits for them.
+        let stop = [reader, resizer]
+    })
+    term.write(term.RESET_MODES)
+    raw.restore()
+}
