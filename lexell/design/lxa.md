@@ -776,6 +776,40 @@ The user's request (2026-12-04), after Antigravity and OpenCode:
   subagent picker, Left and Right go to the next and previous child session, Up to the
   parent.
 
+### 7.13 Configuring lxa from inside lxa
+
+The user's request (2026-12-04): lxa should know how to configure itself, as OpenCode
+does, and have a screen for adding a model. There are two routes, and both are built.
+
+- **The built-in `lxa` skill.** It is compiled into the program and always listed, with
+  user and project skills. Its body says where everything lives and what it looks like:
+  - the config files (`~/.config/lxa/config.yaml`, then `.lxa/config.yaml` merged over
+    it) and every section (`providers`, `model`, `small_model`, `agents`, `permissions`,
+    `compaction`, `title`, `keys`)
+  - a provider and its models (api, base_url, context, output, price, thinking styles)
+  - keys: `env`, `command` (the keyring through `secret-tool`) or `file`, and never the key
+    itself in a file
+  - agent files (`agents/*.md`: front matter and a prompt), skills (`skills/NAME/SKILL.md`)
+    and commands (`commands/*.md` with `$ARGUMENTS`)
+  - `lxa config check` to validate; changes are picked up live (3.4)
+
+  So "add Kimi from OpenRouter", "make a read-only reviewer agent" or "write a skill for
+  our release steps" work by asking, with the usual tools and permission prompts.
+- **`/connect`**, a dialog in the OpenCode style:
+  1. pick a provider: DeepSeek, OpenAI, OpenRouter, Anthropic, or an OpenAI-compatible
+     server (llama.cpp, Shifter, Ollama, vLLM) with its URL
+  2. the key, typed or pasted into a masked field, is piped to `secret-tool store` and
+     never written anywhere else; the config gets the matching `command` source. Without
+     a keyring, the dialog asks for the name of an environment variable instead.
+  3. lxa lists the provider's models from its `/models` endpoint; the user ticks the ones
+     wanted, and known models get their context, output, prices and thinking style from
+     a built-in table
+  4. lxa appends the provider to `~/.config/lxa/config.yaml` (or the project's, if
+     chosen), leaving the rest of the file and its comments alone. Live reload picks it
+     up, and the model picker shows the new models.
+- **Prerequisites** (7.11, not built until now): agent files, skills (the `skill` tool and
+  the list in the system prompt) and commands.
+
 ### 7.8 The transcript view: scrolling, reflow, jumping
 
 The transcript view is its own module, `lib/tui_scroll.lxl`. It knows nothing of agents,
@@ -969,6 +1003,27 @@ lands with its golden files (layer 1) and at least one tuidrive script (layer 2)
   - `history_search`, `history_read`
   Arguments are checked against the schema before a tool runs; a bad call gets an error
   result.
+- **Background commands** (the user's request, 2026-12-04, after Claude Code and OpenCode):
+  - Every `bash` command runs as a **job**. A long-lived task owns the process (its own
+    group, as before), writes all its output to `jobs/<id>.log` in lxa's data directory,
+    and keeps the head and tail for the model. The `job` table records the session,
+    agent, call, command, group id, log path, start and end, and exit status.
+  - A foreground call waits for its job, as before: a timeout or Esc Esc kills it.
+  - `bash` with `background: true` returns at once: "started job 3 in the background;
+    you will get a message when it ends". Meant for dev servers, watchers, long builds
+    and test runs.
+  - **Ctrl+B** while the agent in view waits on a command moves that command to the
+    background. Its call returns "moved to the background as job 3", with the output so
+    far, and the agent carries on.
+  - When a job ends, its agent gets a message (`[job 3 ended: exit 0 after 2:10]` and the
+    last lines of output), delivered at its next step. An idle agent wakes up for it.
+  - `bash_output(job, lines)` reads a job's output so far, or its tail. `bash_stop(job)`
+    ends one (SIGTERM, then SIGKILL).
+  - The tasks area (7.12) lists running jobs beside subagents: a spinner, the command,
+    the time. Enter shows the log; Delete stops the job.
+  - Quitting kills jobs with their process groups, as it does for foreground commands. On
+    resume, each one's agent gets a message that the job was stopped when lxa quit.
+    lxa does not restart jobs: a dev server is the agent's to start again.
 - **Mailboxes** are rows in `inbox`, so they survive a restart. `send` inserts a row and
   wakes the receiving agent's task.
   - At its next turn boundary, an agent takes its undelivered rows and adds them as
