@@ -1003,27 +1003,39 @@ lands with its golden files (layer 1) and at least one tuidrive script (layer 2)
   - `history_search`, `history_read`
   Arguments are checked against the schema before a tool runs; a bad call gets an error
   result.
-- **Background commands** (the user's request, 2026-12-04, after Claude Code and OpenCode):
-  - Every `bash` command runs as a **job**. A long-lived task owns the process (its own
-    group, as before), writes all its output to `jobs/<id>.log` in lxa's data directory,
-    and keeps the head and tail for the model. The `job` table records the session,
-    agent, call, command, group id, log path, start and end, and exit status.
-  - A foreground call waits for its job, as before: a timeout or Esc Esc kills it.
-  - `bash` with `background: true` returns at once: "started job 3 in the background;
-    you will get a message when it ends". Meant for dev servers, watchers, long builds
-    and test runs.
+- **Background commands** (the user's request, 2026-12-04, after Claude Code and OpenCode;
+  built in cmd/lxa_jobs.lxl and the runtime):
+  - Every `bash` command runs as a **job**. A task of the runtime's supervisor owns the
+    process (its own group, as before), writes all its output to `jobs/job-<id>.log`
+    beside the database (the directory is mode 0700), and keeps the head and tail for the
+    model. The `job` table records the session, agent, call, command, group id and start
+    time, log path, start and end, and status.
+  - A foreground call waits for its job, as before: a timeout or Esc Esc stops it
+    (SIGTERM, 2 s, SIGKILL).
+  - `bash` with `background: true` returns at once ("[job 3 started in the background
+    ...]"). Meant for dev servers, watchers, long builds and test runs. The system prompt
+    says so, and not to poll a job with sleep.
   - **Ctrl+B** while the agent in view waits on a command moves that command to the
-    background. Its call returns "moved to the background as job 3", with the output so
-    far, and the agent carries on.
-  - When a job ends, its agent gets a message (`[job 3 ended: exit 0 after 2:10]` and the
-    last lines of output), delivered at its next step. An idle agent wakes up for it.
-  - `bash_output(job, lines)` reads a job's output so far, or its tail. `bash_stop(job)`
-    ends one (SIGTERM, then SIGKILL).
-  - The tasks area (7.12) lists running jobs beside subagents: a spinner, the command,
-    the time. Enter shows the log; Delete stops the job.
-  - Quitting kills jobs with their process groups, as it does for foreground commands. On
-    resume, each one's agent gets a message that the job was stopped when lxa quit.
-    lxa does not restart jobs: a dev server is the agent's to start again.
+    background (the bottom line shows `ctrl+b background` then; otherwise Ctrl+B is the
+    prompt's cursor-left, as before). The call returns "the user moved this command to
+    the background ... job 3", with the output so far, and the agent carries on.
+  - When a job ends, its agent gets a message from `lxa` (`[job 3 ended: exit 0 after
+    2:10]` and the last 40 lines), delivered at its next step; an idle agent wakes up for
+    it. A job ended with `bash_stop` sends none (the caller knows); one the user stops
+    does. The summary view shows the message as one dim line.
+  - `bash_output(job, lines)` reads a job's newest lines (from its log) and whether it
+    still runs. `bash_stop(job)` ends one of the agent's jobs or its subagents'.
+  - Only main agents run background jobs: a subagent's report would come before its job
+    ended. A subagent's `background: true` is refused, and Ctrl+B does nothing in its view.
+  - The tasks area (7.12) lists background jobs after the subagents: a spinner (✓, ✗ or ⊘
+    once ended, for 10 s), `job N`, the command, the time. Enter shows its newest 500 lines
+    in a dialog (typing filters them); Delete stops it.
+  - Quitting stops the jobs with their process groups (status `quit`), as for foreground
+    commands; `lxa run` does too once every agent is idle. A crash leaves them running;
+    the next run kills them (the same process only, by start time). Either way, on resume
+    each background job's agent gets a message that it was stopped, at its next step if it
+    was busy, else with the user's next prompt. lxa does not restart jobs: a dev server is
+    the agent's to start again.
 - **Mailboxes** are rows in `inbox`, so they survive a restart. `send` inserts a row and
   wakes the receiving agent's task.
   - At its next turn boundary, an agent takes its undelivered rows and adds them as

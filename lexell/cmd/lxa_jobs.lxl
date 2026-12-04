@@ -1,0 +1,363 @@
+// lxa_jobs: commands as jobs (design/lxa.md 8, background commands).
+//
+// Every bash command runs as a job: a task of the runtime's supervisor owns
+// the process (in its own process group), writes all its output to a log
+// file, and keeps the head and tail for the model. The step that ran the
+// command either waits for the job (a foreground command), returns at once
+// (background: true), or stops waiting when the user moves the command to
+// the background (Ctrl+B). A job that ends with nobody waiting for it is
+// reported to its agent as a message; the runtime does that (lxa_agent).
+//
+// This module holds the shared table of jobs and the job task's body; it
+// knows nothing of agents' steps.
+import "proc"
+import "task"
+import "io"
+import "fs"
+import "os"
+import "strings"
+import "time"
+import "sqlite"
+import "./lxa_store"
+import "./lxa_tools"
+
+// What a waiter is told: the job ended, or it was moved to the background.
+pub const ENDED = 1
+pub const DETACHED = 2
+
+// The status of a job stopped because lxa quit (told to its agent on resume).
+pub const QUIT = "quit"
+
+const SOFAR_KEEP = 8192      // bytes of the newest output kept for "so far" and bash_output
+
+// A job as the table knows it.
+pub type Info = record {
+    pub id: int
+    pub agent: int
+    pub entry: int            // the bash call's entry
+    pub command: str
+    pub started: int          // ms, time.unixMillis
+    pub ended: bool
+    pub endedAt: int          // ms, once ended
+    pub status: str           // "exit 0", "exit 2", "killed by signal 9", "stopped"
+    pub ok: bool
+    pub mail: bool            // reported to the agent when it ends (background or moved there)
+    pub log: str
+    pub soFar: str            // the newest output, at most SOFAR_KEEP bytes
+    pub total: int            // bytes of output so far
+}
+
+type Rec = record {
+    info: Info
+    stopWhy: str              // set when lxa stops it (bash_stop, a timeout, Esc Esc); "" when quitting
+    result: lxa_tools.Out     // the output for the model, once ended
+    waiters: []task.Promise[int]
+}
+
+type Table = record { recs: []Rec }
+
+// The table of a runtime's jobs: a handle that tasks share.
+pub type Jobs = record { t: task.Shared[Table] }
+
+pub fn newJobs(): Jobs { return Jobs{t: task.shared(Table{recs: []})} }
+
+pub fn (j: &Jobs) share(): Jobs { return Jobs{t: j.t.share()} }
+
+// A job started and not yet run: the process and its output pipe, for the
+// supervisor to hand to a job task.
+pub type Run = record {
+    pub id: int
+    child: proc.Child
+    pipe: proc.PipeReader
+    log: str
+    store: lxa_store.Store
+    jobs: Jobs
+}
+
+// Starts command (bash -c) in root as job: records it in the store and the
+// table, and gives the Run for the supervisor. dir is where logs go.
+pub fn start(j: &Jobs, st: &lxa_store.Store, session: int, agent: int, entry: int, command: &str, root: &str, dir: &str,
+        background: bool): Result[Run, str] {
+    var cmd = proc.command("bash", ["-c", command.clone()])
+    cmd.newGroup = true
+    cmd.cwd = root.clone()
+    cmd.stdin = proc.Stdio.Null
+    cmd.stdout = proc.Stdio.Pipe
+    cmd.stderr = proc.Stdio.Stdout
+    var child = match proc.start(&cmd) {
+        Ok(c) { c }
+        Err(e) { return Err(e.toStr()) }
+    }
+    let pgid = child.pgid()
+    let started = time.unixMillis()
+    let id = match st.use(fn(db: &sqlite.Db): Result[int, lxa_store.Error] {
+        try db.run("INSERT INTO job(session_id, agent_id, entry_id, command, pgid, start_time, started, background, log) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, '')",
+            &[sqlite.Value.Int(session), sqlite.Value.Int(agent), sqlite.Value.Int(entry), sqlite.Value.Text(command.clone()),
+              sqlite.Value.Int(pgid), sqlite.Value.Int(lxa_tools.startTime(pgid)), sqlite.Value.Int(started / 1000),
+              sqlite.Value.Int(if background { 1 } else { 0 })])
+        return Ok(db.lastInsertId())
+    }) {
+        Ok(n) { n }
+        Err(e) { return Err("store: " + e.toStr()) }
+    }
+    if entry > 0 && !background { let _r = st.addCommand(entry, pgid, lxa_tools.startTime(pgid)) }
+    let d = if len(dir) > 0 { dir.clone() } else { fs.join(&os.tempDir(), "lxa-jobs") }
+    if !fs.isDir(&d) {
+        let _m = fs.mkdirAll(&d)
+        let _c = fs.chmod(&d, 448)       // the output can hold anything
+    }
+    let log = fs.join(&d, &$"job-{id}.log")
+    let _l = st.use(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
+        try db.run("UPDATE job SET log = ? WHERE id = ?", &[sqlite.Value.Text(log.clone()), sqlite.Value.Int(id)])
+        return Ok(Unit{})
+    })
+    let pipe = child.takeStdout()
+    j.t.with(fn(t: mut &Table) {
+        append(mut &t.recs, Rec{info: Info{id: id, agent: agent, entry: entry, command: command.clone(), started: started,
+            ended: false, endedAt: 0, status: "", ok: false, mail: background, log: log.clone(), soFar: "", total: 0},
+            stopWhy: "", result: lxa_tools.ok(""), waiters: []})
+    })
+    return Ok(Run{id: id, child: child, pipe: pipe, log: log, store: st.share(), jobs: j.share()})
+}
+
+// The job task: copies the output to the log and the table until the
+// process ends, then records how it ended and tells the waiters. Cancelled
+// (bash_stop, a timeout, Esc Esc, quitting), the process gets SIGTERM, 2 s,
+// then SIGKILL (proc). Gives the job's id.
+pub fn run(r: Run): int {
+    let Run{id: id, child: child, pipe: pipe, log: log, store: st, jobs: jobs} = move(r)
+    var c = child
+    var w: []io.Writer = []
+    match io.create(&log) {
+        Ok(x) { append(mut &w, x) }
+        Err(_) {}
+    }
+    var cap = lxa_tools.newCapture()
+    var stopped = false
+    var buf = array(65536, byte(0))
+    while true {
+        match pipe.read(mut &buf) {
+            Ok(n) {
+                if n == 0 { break }
+                let chunk = strFromBytes(&buf[0..n])
+                // Flushed at once: bash_output reads the log while the job runs.
+                if len(w) > 0 {
+                    w[0].write(&chunk)
+                    let _f = w[0].flush()
+                }
+                cap.add(&chunk)
+                jobs.t.with(fn(t: mut &Table) {
+                    for k in 0..len(t.recs) {
+                        if t.recs[k].info.id == id {
+                            t.recs[k].info.total += n
+                            t.recs[k].info.soFar += chunk
+                            if len(t.recs[k].info.soFar) > 2 * SOFAR_KEEP {
+                                t.recs[k].info.soFar = lastBytes(&t.recs[k].info.soFar, SOFAR_KEEP)
+                            }
+                        }
+                    }
+                })
+            }
+            Err(e) {
+                if e.isCancelled() || e.isTimeout() { stopped = true }
+                break
+            }
+        }
+    }
+    // Cancelled, wait stops the process (SIGTERM, grace, SIGKILL) and collects it.
+    let res = c.wait()
+    if len(w) > 0 {
+        let _f = w[0].flush()
+        let _c = w[0].close()
+    }
+    var out = cap.finish()
+    // Stopped by lxa: why, as the stopper said; with nobody saying, lxa quit.
+    var why = ""
+    jobs.t.with(fn(t: mut &Table) { for rec in &t.recs { if rec.info.id == id { why = rec.stopWhy.clone() } } })
+    if stopped && len(why) == 0 { why = QUIT }
+    var status = ""
+    var good = false
+    match res {
+        Ok(ex) {
+            good = ex.ok() && !stopped
+            status = if stopped { why.clone() } else { ex.toStr() }
+        }
+        Err(_) { status = if len(why) > 0 { why.clone() } else { QUIT } }
+    }
+    if len(out.output) > 0 && !strings.endsWith(&out.output, "\n") { out.output += "\n" }
+    if !good { out.output += "[" + status + "]" }
+    if len(out.output) == 0 { out.output = "(no output)" }
+    out.isError = !good
+    let _u = st.use(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
+        try db.run("UPDATE job SET ended = ?, status = ? WHERE id = ?",
+            &[sqlite.Value.Int(time.unixMillis() / 1000), sqlite.Value.Text(status.clone()), sqlite.Value.Int(id)])
+        return Ok(Unit{})
+    })
+    var wake: []task.Promise[int] = []
+    jobs.t.with(fn(t: mut &Table) {
+        for k in 0..len(t.recs) {
+            if t.recs[k].info.id == id {
+                t.recs[k].info.ended = true
+                t.recs[k].info.endedAt = time.unixMillis()
+                t.recs[k].info.status = status.clone()
+                t.recs[k].info.ok = good
+                t.recs[k].result = out.clone()
+                while len(t.recs[k].waiters) > 0 { append(mut &wake, pop(mut &t.recs[k].waiters)) }
+            }
+        }
+    })
+    for p in wake { p.complete(ENDED) }
+    return id
+}
+
+// A future that completes when job id ends (ENDED) or is moved to the
+// background (DETACHED); at once when it has ended already.
+pub fn (j: &Jobs) waiter(id: int): task.Future[int] {
+    let task.Handoff{promise: p, future: f} = task.promise[int]()
+    var done = false
+    var pp = Some(p)
+    j.t.with(fn(t: mut &Table) {
+        for k in 0..len(t.recs) {
+            if t.recs[k].info.id == id {
+                if t.recs[k].info.ended {
+                    done = true
+                } else {
+                    match replace(mut &pp, None) {
+                        Some(x) { append(mut &t.recs[k].waiters, x) }
+                        None {}
+                    }
+                }
+            }
+        }
+    })
+    // Not stored as a waiter: it has ended already.
+    match replace(mut &pp, None) { Some(x) { x.complete(ENDED) } None {} }
+    return f
+}
+
+// Moves agent's foreground jobs to the background: their waiters return
+// DETACHED, and each job will be reported when it ends. The jobs moved.
+pub fn (j: &Jobs) detach(agent: int): []int {
+    var moved: []int = []
+    var wake: []task.Promise[int] = []
+    j.t.with(fn(t: mut &Table) {
+        for k in 0..len(t.recs) {
+            if t.recs[k].info.agent == agent && !t.recs[k].info.ended && !t.recs[k].info.mail && len(t.recs[k].waiters) > 0 {
+                t.recs[k].info.mail = true
+                append(mut &moved, t.recs[k].info.id)
+                while len(t.recs[k].waiters) > 0 { append(mut &wake, pop(mut &t.recs[k].waiters)) }
+            }
+        }
+    })
+    for p in wake { p.complete(DETACHED) }
+    return moved
+}
+
+// Says why job id is being stopped; the caller then cancels its task.
+// False when it has ended already.
+pub fn (j: &Jobs) markStop(id: int, why: &str): bool {
+    var live = false
+    j.t.with(fn(t: mut &Table) {
+        for k in 0..len(t.recs) {
+            if t.recs[k].info.id == id && !t.recs[k].info.ended {
+                live = true
+                if len(t.recs[k].stopWhy) == 0 { t.recs[k].stopWhy = why.clone() }
+            }
+        }
+    })
+    return live
+}
+
+// Whether agent has a foreground job running (Ctrl+B has something to move).
+pub fn (j: &Jobs) hasForeground(agent: int): bool {
+    var yes = false
+    j.t.with(fn(t: mut &Table) {
+        for rec in &t.recs { if rec.info.agent == agent && !rec.info.ended && !rec.info.mail && len(rec.waiters) > 0 { yes = true } }
+    })
+    return yes
+}
+
+// Marks job id as reported when it ends (it was started in the background).
+pub fn (j: &Jobs) setMail(id: int, mail: bool) {
+    j.t.with(fn(t: mut &Table) { for k in 0..len(t.recs) { if t.recs[k].info.id == id { t.recs[k].info.mail = mail } } })
+}
+
+pub fn (j: &Jobs) info(id: int): Option[Info] {
+    var out: Option[Info] = None
+    j.t.with(fn(t: mut &Table) { for rec in &t.recs { if rec.info.id == id { out = Some(rec.info.clone()) } } })
+    return out
+}
+
+// The output for the model once job id has ended.
+pub fn (j: &Jobs) result(id: int): Option[lxa_tools.Out] {
+    var out: Option[lxa_tools.Out] = None
+    j.t.with(fn(t: mut &Table) { for rec in &t.recs { if rec.info.id == id && rec.info.ended { out = Some(rec.result.clone()) } } })
+    return out
+}
+
+// Every job of the table, oldest first.
+pub fn (j: &Jobs) list(): []Info {
+    var out: []Info = []
+    j.t.with(fn(t: mut &Table) { for rec in &t.recs { append(mut &out, rec.info.clone()) } })
+    return out
+}
+
+// Drops ended jobs that nobody can ask about any more, keeping the last
+// keep of them (bash_output reads the log file for older ones).
+pub fn (j: &Jobs) prune(keep: int) {
+    j.t.with(fn(t: mut &Table) {
+        var ended = 0
+        for rec in &t.recs { if rec.info.ended && len(rec.waiters) == 0 { ended += 1 } }
+        if ended <= keep { return }
+        var drop = ended - keep
+        var kept: []Rec = []
+        for rec in replace(mut &t.recs, []) {
+            if drop > 0 && rec.info.ended && len(rec.waiters) == 0 {
+                drop -= 1
+                continue
+            }
+            append(mut &kept, rec)
+        }
+        t.recs = kept
+    })
+}
+
+// The last n lines of a log file ("" when it cannot be read).
+pub fn tail(path: &str, n: int): str {
+    if len(path) == 0 { return "" }
+    return match io.read(path) {
+        Ok(t) { lastLines(&t, n) }
+        Err(_) { "" }
+    }
+}
+
+// The last n lines of text, each ending in a newline ("" for none).
+pub fn lastLines(text: &str, n: int): str {
+    var lines = strings.split(text, "\n")
+    if len(lines) > 0 && len(lines[len(lines) - 1]) == 0 { pop(mut &lines) }
+    let from = if len(lines) > n { len(lines) - n } else { 0 }
+    var out = ""
+    for i in from..len(lines) {
+        out += lines[i]
+        out += "\n"
+    }
+    return strings.lossy(&out)
+}
+
+// The last n bytes of s or fewer, starting at a character.
+fn lastBytes(s: &str, n: int): str {
+    if len(s) <= n { return s.clone() }
+    var k = len(s) - n
+    while k < len(s) && (s[k] & 0xC0) == 0x80 { k += 1 }
+    return s[k..].clone()
+}
+
+// "0.4s", "12s", "2:10" for a duration in ms.
+pub fn took(ms: int): str {
+    let s = ms / 1000
+    if s < 10 { return $"{s}.{(ms % 1000) / 100}s" }
+    if s < 60 { return $"{s}s" }
+    let r = s % 60
+    return $"{s / 60}:{if r < 10 { "0" } else { "" }}{r}"
+}

@@ -311,6 +311,43 @@ expect-modes-reset
 """])
 
 
+# Background commands (design 8): Ctrl+B on a running command moves it to
+# the background; the tasks area lists the job, Enter shows its output; when
+# it ends the agent hears and answers.
+CASES["background-jobs"] = ({"agents": {"build": [
+    {"text": "Running the build.", "calls": [{"name": "bash", "args": {"command": "echo building; sleep 4; echo built"}}]},
+    {"text": "The build runs on in the background."},
+    {"text": "The build finished: built."}]}, "titles": {"build": [{"text": "Build in the background"}]}},
+    [START + """
+run $DIR/run.sh
+wait-idle
+type build it
+key enter
+expect-text ctrl+b background
+snap foreground
+key ctrl+b
+expect-text The build runs on in the background.
+expect-text job 1
+expect-text echo building
+snap background
+key down
+key enter
+expect-text job 1 (running)
+expect-text building
+snap log
+key esc
+expect-no-text job 1 (running)
+sleep 3000
+expect-text The build finished: built.
+expect-text exit 0
+wait-idle
+snap ended
+key ctrl+c
+key ctrl+c
+expect-exit 0
+"""])
+
+
 def build(work):
     exe = os.path.join(work, "lxa")
     r = subprocess.run([LXLC, os.path.join(HERE, "lxa.lxl"), "-O", "-o", exe], capture_output=True, text=True)

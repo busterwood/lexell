@@ -37,6 +37,8 @@ import "./lxa_bus"
 import "./lxa_defs"
 import "./lxa_provider"
 import "./lxa_script"
+import "./lxa_jobs"
+import "fs"
 
 // Limits (decision R12).
 pub const MAX_DEPTH = 4
@@ -86,22 +88,28 @@ type Reg = record {
     keys: []Key
     hb: []task.Promise[int]
     stopped: []int           // agents an interrupt reached while they had no step
+    jobStarts: []lxa_jobs.Run   // commands started, for the supervisor to run as jobs
+    jobStops: []int             // jobs to stop: the supervisor cancels their tasks
+    jobDone: []int              // jobs whose task has finished
 }
 
 pub type Runtime = record {
     pub store: lxa_store.Store
     pub bus: lxa_bus.Bus
     reg: task.Shared[Reg]
+    jobs: lxa_jobs.Jobs
 }
 
 pub fn new(st: &lxa_store.Store, bus: &lxa_bus.Bus, cfg: lxa_config.Config, opts: Options): Runtime {
     let paused = opts.paused
     return Runtime{store: st.share(), bus: bus.share(), reg: task.shared(Reg{opts: opts, cfg: cfg, active: [], waiting: [],
         deadlocked: [], stops: [], pokes: [], wake: [], waiters: [], asks: [], nextAsk: 1, stopping: false, paused: paused,
-        keys: [], hb: [], stopped: []})}
+        keys: [], hb: [], stopped: [], jobStarts: [], jobStops: [], jobDone: []}), jobs: lxa_jobs.newJobs()}
 }
 
-pub fn (rt: &Runtime) share(): Runtime { return Runtime{store: rt.store.share(), bus: rt.bus.share(), reg: rt.reg.share()} }
+pub fn (rt: &Runtime) share(): Runtime {
+    return Runtime{store: rt.store.share(), bus: rt.bus.share(), reg: rt.reg.share(), jobs: rt.jobs.share()}
+}
 
 // ---- the config: read at each request, swapped by a reload
 
@@ -373,16 +381,26 @@ pub fn run(rt: Runtime): Result[str, str] {
     // Commands a crashed lxa left running.
     let killed = lxa_tools.killOrphans(&rt.store, o.session)
     if killed > 0 { rt.bus.publish(lxa_core.Event.Notice{agent: 0, text: $"stopped {killed} commands left from the last run"}) }
+    rt.settleJobs(o.session)
     var first = true
     task.scope(fn(s: mut &task.Scope) {
         s.spawn(heartbeat, rt.share())
+        // The tasks of running jobs: dropping one's future cancels it, which
+        // stops its command (SIGTERM, 2 s, SIGKILL).
+        var jobFs: []JobF = []
         while true {
             let todo = rt.candidates(first)
             first = false
             var exit = false
             var wait: Option[task.Future[int]] = None
             var start: []int = []
+            var starts: []lxa_jobs.Run = []
+            var stops: []int = []
+            var done: []int = []
             rt.reg.with(fn(r: mut &Reg) {
+                starts = replace(mut &r.jobStarts, [])
+                stops = replace(mut &r.jobStops, [])
+                done = replace(mut &r.jobDone, [])
                 if r.stopping {
                     if len(r.active) == 0 { exit = true }
                 } else if !r.paused {
@@ -410,6 +428,20 @@ pub fn run(rt: Runtime): Result[str, str] {
                     wait = Some(f)
                 }
             })
+            for jr in starts {
+                let id = jr.id
+                append(mut &jobFs, JobF{id: id, f: s.start(jobTask, JobRun{rt: rt.share(), run: jr})})
+            }
+            if len(stops) > 0 || len(done) > 0 {
+                var keep: []JobF = []
+                for jf in replace(mut &jobFs, []) {
+                    var gone = false
+                    for x in &stops { if x == jf.id { gone = true } }
+                    for x in &done { if x == jf.id { gone = true } }
+                    if !gone { append(mut &keep, jf) }
+                }
+                jobFs = keep
+            }
             if exit { break }
             for a in start {
                 rt.bus.publish(lxa_core.Event.StateChanged{agent: a, state: lxa_core.AgentState.Running})
@@ -425,6 +457,8 @@ pub fn run(rt: Runtime): Result[str, str] {
             }
         }
         rt.reg.with(fn(r: mut &Reg) { while len(r.hb) > 0 { pop(mut &r.hb).complete(0) } })
+        // Quitting, or lxa run with every agent idle: the jobs stop.
+        jobFs = []
     })
     let _r5 = rt.store.releaseSession(o.session, pid)
     return Ok(rt.summary())
@@ -1332,21 +1366,294 @@ fn toolTask(t: ToolJob): int {
     let o = lxa_tools.run(job)
     // Stopped: the agent answers the call (interrupted, or as the resume table says).
     if task.cancelled() { return 0 }
+    return commitTool(&st, &bus, agent, &c, &o)
+}
+
+// A worker call's output, committed with its status; the entry's id.
+fn commitTool(st: &lxa_store.Store, bus: &lxa_bus.Bus, agent: int, c: &Call, o: &lxa_tools.Out): int {
     let ir = st.indexReasoning
     var id = 0
     match st.tx(fn(db: &sqlite.Db): Result[int, lxa_store.Error] {
-        return commitOut(db, agent, &c, &o, if o.isError { "error" } else { "done" }, ir)
+        return commitOut(db, agent, c, o, if o.isError { "error" } else { "done" }, ir)
     }) {
         Ok(n) { id = n }
         Err(e) {
             // The output could not be saved: the call is answered with why.
             let fail = lxa_tools.fail("lxa could not save this call's output: " + e.toStr())
-            id = st.tx(fn(db: &sqlite.Db): Result[int, lxa_store.Error] { return commitOut(db, agent, &c, &fail, "error", ir) }).unwrapOr(0)
+            id = st.tx(fn(db: &sqlite.Db): Result[int, lxa_store.Error] { return commitOut(db, agent, c, &fail, "error", ir) }).unwrapOr(0)
         }
     }
     bus.publish(lxa_core.Event.ToolFinished{agent: agent, call: c.id.clone(), ok: !o.isError, summary: firstLine(&o.output)})
     if id > 0 { bus.publish(lxa_core.Event.EntryAdded{agent: agent, entry: id}) }
     return id
+}
+
+// ---- jobs: commands the supervisor runs (lxa_jobs; design 8, background commands)
+
+type JobF = record { id: int; f: task.Future[int] }
+type JobRun = record { rt: Runtime; run: lxa_jobs.Run }
+type BashJob = record { rt: Runtime; agent: int; call: Call; args: json.Json }
+type JobRow = record { id: int; agent: int; command: str; pgid: int; start: int; background: bool; log: str; status: str }
+
+const JOB_STOP_WAIT_MS = 5000      // a stopped command's grace (2 s), and some
+const JOB_MAIL_LINES = 40          // lines of output in the message that a job ended
+const JOB_LINES = 50               // bash_output's default
+const JOB_MAX_LINES = 2000
+
+// Where job logs go: jobs/ beside the database (mode 0700).
+fn (rt: &Runtime) jobsDir(): str {
+    let p = &rt.store.path
+    if len(p) == 0 || p == ":memory:" { return fs.join(&os.tempDir(), &$"lxa-jobs-{os.pid()}") }
+    return fs.join(&fs.dirName(p), "jobs")
+}
+
+// Hands a started command to the supervisor, which runs its job task.
+fn (rt: &Runtime) startJob(r: lxa_jobs.Run) {
+    var rr = [r]
+    rt.reg.with(fn(g: mut &Reg) { append(mut &g.jobStarts, pop(mut &rr)) })
+    rt.wakeSupervisor()
+}
+
+// Stops job id (SIGTERM, 2 s, SIGKILL); why becomes its status.
+fn (rt: &Runtime) stopJob(id: int, why: &str) {
+    if !rt.jobs.markStop(id, why) { return }
+    rt.reg.with(fn(g: mut &Reg) { append(mut &g.jobStops, id) })
+    rt.wakeSupervisor()
+}
+
+// Ctrl+B: agent's foreground commands go on as background jobs; the step
+// that waited for them goes on. The number moved.
+pub fn (rt: &Runtime) background(agent: int): int {
+    if !rt.isMain(agent) { return 0 }
+    let moved = rt.jobs.detach(agent)
+    for k in 0..len(moved) {
+        let id = moved[k]
+        let _r = rt.store.use(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
+            try db.run("UPDATE job SET background = 1 WHERE id = ?", &[sqlite.Value.Int(id)])
+            return Ok(Unit{})
+        })
+        rt.bus.publish(lxa_core.Event.JobMoved{agent: agent, job: id})
+    }
+    return len(moved)
+}
+
+// Whether agent has a foreground command that Ctrl+B can move.
+pub fn (rt: &Runtime) canBackground(agent: int): bool { return rt.jobs.hasForeground(agent) && rt.isMain(agent) }
+
+fn (rt: &Runtime) isMain(agent: int): bool {
+    return rt.store.use(fn(db: &sqlite.Db): Result[bool, lxa_store.Error] {
+        return Ok((try lxa_store.agentRow(db, agent)).parent == 0)
+    }).unwrapOr(false)
+}
+
+// The jobs of this run, oldest first.
+pub fn (rt: &Runtime) jobList(): []lxa_jobs.Info { return rt.jobs.list() }
+
+// The user stops a job (the tasks area).
+pub fn (rt: &Runtime) stopJobByUser(id: int) {
+    rt.jobs.setMail(id, true)
+    rt.stopJob(id, "stopped by the user")
+}
+
+// A job's task: runs it, then tells its agent when it was to hear.
+fn jobTask(j: JobRun): int {
+    let JobRun{rt: rt, run: run} = move(j)
+    let id = lxa_jobs.run(run)
+    match rt.jobs.info(id) {
+        Some(i) {
+            rt.bus.publish(lxa_core.Event.JobEnded{agent: i.agent, job: id, status: i.status.clone(), ok: i.ok})
+            if i.mail && i.status != lxa_jobs.QUIT {
+                let out = match rt.jobs.result(id) {
+                    Some(r) { r.output }
+                    None { "" }
+                }
+                var body = $"[job {id} ended: {i.status} after {lxa_jobs.took(time.unixMillis() - i.started)}] {firstLine(&i.command)}\n"
+                body += lxa_jobs.lastLines(&out, JOB_MAIL_LINES)
+                body += $"(bash_output with job {id} reads more of its output)"
+                match rt.store.queue(i.agent, "lxa", &body, "next_step") {
+                    Ok(_) { rt.poke(i.agent) }
+                    Err(_) {}
+                }
+            }
+        }
+        None {}
+    }
+    rt.reg.with(fn(g: mut &Reg) { append(mut &g.jobDone, id) })
+    rt.wakeSupervisor()
+    return id
+}
+
+fn bashTask(b: BashJob): int {
+    let BashJob{rt: rt, agent: agent, call: c, args: args} = move(b)
+    let o = if c.name == "bash_output" { rt.jobOutput(&args) } else if c.name == "bash_stop" { rt.jobStop(agent, &args) }
+        else { rt.bash(agent, &c, &args) }
+    if task.cancelled() { return 0 }
+    return commitTool(&rt.store, &rt.bus, agent, &c, &o)
+}
+
+// bash: the command runs as a job; a foreground call waits for it.
+fn (rt: &Runtime) bash(agent: int, c: &Call, args: &json.Json): lxa_tools.Out {
+    let o = rt.options()
+    let command = lxa_tools.argStr(args, "command")
+    let background = lxa_tools.argBool(args, "background")
+    var ms = lxa_tools.argInt(args, "timeout_ms", lxa_tools.BASH_TIMEOUT_MS)
+    if ms <= 0 { ms = lxa_tools.BASH_TIMEOUT_MS }
+    if ms > lxa_tools.BASH_MAX_TIMEOUT_MS { ms = lxa_tools.BASH_MAX_TIMEOUT_MS }
+    // Jobs outlive the step, so only a main agent runs them in the background:
+    // a subagent's report would come before its job ended.
+    if background && !rt.isMain(agent) {
+        return lxa_tools.fail("a subagent cannot run background jobs; run the command in the foreground")
+    }
+    let r = match lxa_jobs.start(&rt.jobs, &rt.store, o.session, agent, c.entry, &command, &o.root, &rt.jobsDir(), background) {
+        Ok(r) { r }
+        Err(e) { return lxa_tools.fail(e) }
+    }
+    let id = r.id
+    lxa_tools.testPause("bash")
+    rt.startJob(r)
+    rt.bus.publish(lxa_core.Event.JobStarted{agent: agent, job: id, command: command.clone(), background: background})
+    if background {
+        return lxa_tools.ok($"[job {id} started in the background. You get a message when it ends; bash_output reads its output, bash_stop ends it.]")
+    }
+    let f = rt.jobs.waiter(id)
+    match f.waitFor(ms) {
+        Ok(how) {
+            if how == lxa_jobs.DETACHED {
+                let i = match rt.jobs.info(id) {
+                    Some(i) { i }
+                    None { return lxa_tools.fail($"job {id} is lost") }
+                }
+                var text = $"[the user moved this command to the background after {lxa_jobs.took(time.unixMillis() - i.started)}: it runs on as job {id}. "
+                text += "You get a message when it ends; bash_output reads its output, bash_stop ends it. Its output so far:]\n"
+                let so = lxa_jobs.lastLines(&i.soFar, 20)
+                text += if len(so) > 0 { so } else { "(none yet)\n" }
+                return lxa_tools.ok(text)
+            }
+            return match rt.jobs.result(id) {
+                Some(out) { out }
+                None { lxa_tools.fail($"job {id}'s output is lost") }
+            }
+        }
+        Err(why) {
+            if why == task.Cancelled.Timeout {
+                rt.stopJob(id, &$"stopped after {lxa_tools.secs(ms)}: the command timed out")
+                let g = rt.jobs.waiter(id)
+                let _w = g.waitFor(JOB_STOP_WAIT_MS)
+                return match rt.jobs.result(id) {
+                    Some(out) { out }
+                    None { lxa_tools.fail($"[stopped after {lxa_tools.secs(ms)}: the command timed out]") }
+                }
+            }
+            // Interrupted, or lxa quits: a foreground command stops with its
+            // step; one moved to the background runs on.
+            match rt.jobs.info(id) {
+                Some(i) { if !i.mail { rt.stopJob(id, "interrupted") } }
+                None {}
+            }
+            return lxa_tools.fail("[interrupted]")
+        }
+    }
+}
+
+// A job's row in this session.
+fn (rt: &Runtime) jobRow(id: int): Option[JobRow] {
+    let session = rt.options().session
+    return match rt.store.use(fn(db: &sqlite.Db): Result[[]JobRow, lxa_store.Error] {
+        return jobRows(db, "id = ? AND session_id = ?", &[sqlite.Value.Int(id), sqlite.Value.Int(session)])
+    }) {
+        Ok(rs) { if len(rs) > 0 { Some(rs[0].clone()) } else { None } }
+        Err(_) { None }
+    }
+}
+
+fn jobRows(db: &sqlite.Db, where: &str, args: &[]sqlite.Value): Result[[]JobRow, lxa_store.Error] {
+    var st = try db.query("SELECT id, agent_id, command, pgid, start_time, background, log, status, ended IS NULL FROM job WHERE " + where, args)
+    var out: []JobRow = []
+    while try st.step() {
+        let running = (try st.int(8)) != 0
+        append(mut &out, JobRow{id: try st.int(0), agent: try st.int(1), command: try st.text(2), pgid: try st.int(3),
+            start: try st.int(4), background: (try st.int(5)) != 0, log: try st.text(6),
+            status: if running { "" } else { try st.text(7) }})
+    }
+    return Ok(out)
+}
+
+// bash_output: a job's newest lines and whether it runs.
+fn (rt: &Runtime) jobOutput(args: &json.Json): lxa_tools.Out {
+    let id = lxa_tools.argInt(args, "job", 0)
+    var n = lxa_tools.argInt(args, "lines", JOB_LINES)
+    if n <= 0 { n = JOB_LINES }
+    if n > JOB_MAX_LINES { n = JOB_MAX_LINES }
+    let j = match rt.jobRow(id) {
+        Some(j) { j }
+        None { return lxa_tools.fail($"there is no job {id} in this session") }
+    }
+    var head = ""
+    match rt.jobs.info(id) {
+        Some(i) {
+            head = if i.ended { $"[job {id} ended: {i.status}] {firstLine(&j.command)}\n" }
+                else { $"[job {id} is running ({lxa_jobs.took(time.unixMillis() - i.started)} so far)] {firstLine(&j.command)}\n" }
+        }
+        None { head = $"[job {id} ended: {if len(j.status) > 0 { j.status.clone() } else { "with an earlier lxa" }}] {firstLine(&j.command)}\n" }
+    }
+    let text = lxa_jobs.tail(&j.log, n)
+    return lxa_tools.ok(head + (if len(text) > 0 { text } else { "(no output yet)\n" }))
+}
+
+// bash_stop: stops one of the agent's jobs, or one of its subagents'.
+fn (rt: &Runtime) jobStop(agent: int, args: &json.Json): lxa_tools.Out {
+    let id = lxa_tools.argInt(args, "job", 0)
+    let j = match rt.jobRow(id) {
+        Some(j) { j }
+        None { return lxa_tools.fail($"there is no job {id} in this session") }
+    }
+    if j.agent != agent {
+        let mine = rt.store.use(fn(db: &sqlite.Db): Result[bool, lxa_store.Error] { return descendsFrom(db, j.agent, agent) }).unwrapOr(false)
+        if !mine { return lxa_tools.fail($"job {id} belongs to another agent") }
+    }
+    let live = match rt.jobs.info(id) {
+        Some(i) { !i.ended }
+        None { false }
+    }
+    if !live { return lxa_tools.ok($"[job {id} had already ended: {if len(j.status) > 0 { j.status.clone() } else { "with an earlier lxa" }}]") }
+    // The caller knows: no message when it ends.
+    rt.jobs.setMail(id, false)
+    rt.stopJob(id, "stopped by bash_stop")
+    let g = rt.jobs.waiter(id)
+    let _w = g.waitFor(JOB_STOP_WAIT_MS)
+    let out = match rt.jobs.result(id) {
+        Some(r) { r.output }
+        None { "" }
+    }
+    return lxa_tools.ok($"[job {id} stopped] {firstLine(&j.command)}\n" + lxa_jobs.lastLines(&out, 20))
+}
+
+// At the start of a run: jobs a crashed or quit lxa left. One still running
+// is killed (the same process only, as for commands); an agent that was to
+// hear about its job is told now: at its next step when it was busy, else
+// with the user's next prompt.
+fn (rt: &Runtime) settleJobs(session: int) {
+    let rows = match rt.store.use(fn(db: &sqlite.Db): Result[[]JobRow, lxa_store.Error] {
+        return jobRows(db, "session_id = ? AND (ended IS NULL OR status = ?)", &[sqlite.Value.Int(session), sqlite.Value.Text(lxa_jobs.QUIT)])
+    }) {
+        Ok(r) { r }
+        Err(_) { [] }
+    }
+    for j in &rows {
+        if j.pgid > 1 && j.start != 0 && lxa_tools.startTime(j.pgid) == j.start { lxa_tools.killGroup(j.pgid) }
+        let how = if j.status == lxa_jobs.QUIT { "quit" } else { "ended" }
+        let _r = rt.store.tx(fn(db: &sqlite.Db): Result[int, lxa_store.Error] {
+            try db.run("UPDATE job SET ended = coalesce(ended, ?), status = ? WHERE id = ?",
+                &[sqlite.Value.Int(time.unixSeconds()), sqlite.Value.Text($"stopped when lxa {how}"), sqlite.Value.Int(j.id)])
+            if j.background {
+                let a = try lxa_store.agentRow(db, j.agent)
+                let busy = a.state == lxa_core.AgentState.Running || a.state == lxa_core.AgentState.Waiting
+                let body = $"[job {j.id} was stopped when lxa {how}: {firstLine(&j.command)}. Start it again if it is still needed; its output is in {j.log}]"
+                let _q = try lxa_store.queueMail(db, j.agent, "lxa", &body, if busy { "next_step" } else { "user_turn" })
+            }
+            return Ok(1)
+        })
+    }
 }
 
 fn firstLine(s: &str): str {
@@ -1482,6 +1789,8 @@ fn (rt: &Runtime) calls(agent: int, ids: &[]int): bool {
             let c = &workers[i]
             if c.name == "wait" {
                 append(mut &fs, s.start(waitTask, WaitJob{rt: rt.share(), agent: agent, call: c.clone(), args: argsOf[i].clone()}))
+            } else if c.name == "bash" || c.name == "bash_output" || c.name == "bash_stop" {
+                append(mut &fs, s.start(bashTask, BashJob{rt: rt.share(), agent: agent, call: c.clone(), args: argsOf[i].clone()}))
             } else {
                 let job = lxa_tools.Job{root: o.root.clone(), store: rt.store.share(), session: o.session, project: o.project,
                     entry: c.entry, name: c.name.clone(), args: argsOf[i].clone()}
