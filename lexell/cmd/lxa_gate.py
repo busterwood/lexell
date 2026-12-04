@@ -199,7 +199,7 @@ def call(name, **args):
 
 
 def case_mid_stream(c):
-    """T-RES-19, T-RES-20, T-RES-21: SIGKILL while a reply streams; the draft is kept, the
+    """T-RES-15, T-RES-19: SIGKILL while a reply streams; the draft is kept, the
     reply is not in the transcript, and the resume sends the request again and gets it once."""
     full = "word " * 200
     c.__init__(os.path.dirname(c.dir), os.path.basename(c.dir), {"agents": {"build": [slow(full)]}}, lxa=c.lxa)
@@ -217,11 +217,12 @@ def case_mid_stream(c):
 
 
 def case_clean_stream(c):
-    """T-RES-15, T-RES-16: SIGINT and SIGTERM mid-stream go through the clean shutdown:
-    the summary says what resumes, nothing half-done is committed, -c finishes it."""
+    """T-RES-16: SIGINT, SIGTERM and SIGHUP (terminal closed) mid-stream go through the
+    clean shutdown: the summary says what resumes, nothing half-done is committed, -c
+    finishes it."""
     full = "word " * 200
     c.__init__(os.path.dirname(c.dir), os.path.basename(c.dir), {"agents": {"build": [slow(full)]}}, lxa=c.lxa)
-    for sig, want in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
+    for sig, want in ((signal.SIGINT, 130), (signal.SIGTERM, 143), (signal.SIGHUP, 129)):
         if sig == signal.SIGINT:
             p = c.start(["run", "tell me"])
         else:
@@ -379,7 +380,7 @@ def case_mail_queued(c):
 
 
 def case_compaction(c):
-    """T-COMP-43, T-COMP-44, T-COMP-45, T-SEARCH-12: SIGKILL while a summary streams:
+    """T-COMP-43, T-SEARCH-02, T-SEARCH-12: SIGKILL while a summary streams:
     the compact_start entry is there with no summary, resume runs the compaction again,
     one summary opens the next segment, and search still finds text from before it."""
     big = {"text_kb": 120}
@@ -406,10 +407,12 @@ def case_compaction(c):
 
 
 def case_paused(c):
-    """T-RES-39, T-RES-40, T-RES-41: --paused shows what would resume and sends nothing;
-    the pause is not stored, so the next -c runs."""
+    """T-RES-39, T-RES-40, T-RES-41, T-RES-42: --paused shows what would resume and sends
+    nothing; the pause is not stored, so the next -c runs; a prompt given with --paused
+    unpauses and is delivered."""
     full = "word " * 100
-    c.__init__(os.path.dirname(c.dir), os.path.basename(c.dir), {"agents": {"build": [slow(full)]}}, lxa=c.lxa)
+    c.__init__(os.path.dirname(c.dir), os.path.basename(c.dir), {"agents": {"build": [slow(full), {"text": "more done"}]}},
+               lxa=c.lxa)
     p = c.start(["run", "tell me"])
     c.wait_for("a draft", lambda: c.q("SELECT draft FROM agent WHERE label = 'build'")[0][0] != "", p)
     p.send_signal(signal.SIGKILL)
@@ -420,11 +423,13 @@ def case_paused(c):
     check(len(open(c.log).read().splitlines()) == before, "--paused sent a request")
     code, out, err = c.run(["run", "-c"])
     check(code == 0 and c.texts("build", "text") == [full], "-c after --paused did not finish: " + err)
+    code, out, err = c.run(["run", "-c", "--paused", "more"])
+    check(code == 0 and c.texts("build", "text") == [full, "more done"], "a prompt with --paused was not run: " + err)
     c.check_store()
 
 
 def case_one_driver(c):
-    """T-STORE-16, T-STORE-17: a second lxa on a session another drives refuses, naming
+    """T-STORE-16, T-STORE-18: a second lxa on a session another drives refuses, naming
     the driver; once the first is gone the session can be taken."""
     c.__init__(os.path.dirname(c.dir), os.path.basename(c.dir), {"agents": {"build": [slow("x " * 100, 30, 100)]}}, lxa=c.lxa)
     p = c.start(["run", "tell me"])
