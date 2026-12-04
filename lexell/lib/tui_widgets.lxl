@@ -1,0 +1,1257 @@
+// tui_widgets: the widgets of lib/tui, each a plain state machine over
+// term.Input with a draw method onto a Screen region. Nothing here reads a
+// clock or the terminal: time comes in as numbers the caller sets (setNow,
+// ticks), so every widget is tested with key sequences and screen dumps.
+//
+//   TextArea   the prompt editor: multi-line, grapheme-aware, readline keys
+//              from a key table the app can change, kill ring, undo and
+//              redo, large pastes collapsed to "[pasted N lines]"
+//   Select     the picker of OpenCode's dialogs: a filter with fuzzy
+//              matching, category headers, a ▌ bar on the selected row and
+//              a ● on the current one, actions with their own keys
+//   Dialog     the frame: dimmed backdrop, a centred box a quarter of the way
+//              down, a header with the title and "esc", key hints at the foot
+//   spinner, drawPulse, Toast
+//
+//     var ta = tui_widgets.newTextArea()
+//     match ta.update(&input) {
+//         tui_widgets.Edit.Submit(text) { send(text) }
+//         tui_widgets.Edit.Ignored { routeElsewhere(input) }
+//         else {}
+//     }
+//     ta.draw(mut &scr, rect, &theme, theme.backgroundPanel)
+import "tui"
+import "tui_text"
+import "term"
+import "strings"
+import "unicode"
+
+// ---------------------------------------------------------------- key tables
+
+// What a key does in a TextArea.
+pub type Action = value closed {
+    Submit; SubmitNow; Newline; Left; Right; WordLeft; WordRight; Home; End; LineStart; LineEnd; Up; Down;
+    Backspace; Delete; DeleteWordBack; DeleteWordForward; KillToStart; KillToEnd; Yank; Undo; Redo;
+    HistorySearch; Interrupt; Eof
+}
+
+// The names of the actions, for a config file's keys section.
+const ACTION_NAMES: []str = ["submit", "submit_now", "newline", "left", "right", "word_left", "word_right", "home",
+    "end", "line_start", "line_end", "up", "down", "backspace", "delete", "delete_word_back", "delete_word_forward",
+    "kill_to_start", "kill_to_end", "yank", "undo", "redo", "history_search", "interrupt", "eof"]
+
+const ACTIONS: []Action = [Action.Submit, Action.SubmitNow, Action.Newline, Action.Left, Action.Right,
+    Action.WordLeft, Action.WordRight, Action.Home, Action.End, Action.LineStart, Action.LineEnd, Action.Up,
+    Action.Down, Action.Backspace, Action.Delete, Action.DeleteWordBack, Action.DeleteWordForward,
+    Action.KillToStart, Action.KillToEnd, Action.Yank, Action.Undo, Action.Redo, Action.HistorySearch,
+    Action.Interrupt, Action.Eof]
+
+// The action named name ("word_left"), as a config file writes it.
+pub fn actionNamed(name: &str): Option[Action] {
+    for i in 0..len(ACTION_NAMES) {
+        if ACTION_NAMES[i] == name { return Some(ACTIONS[i]) }
+    }
+    return None
+}
+
+pub fn (a: Action) toStr(): str {
+    for i in 0..len(ACTIONS) {
+        if ACTIONS[i] == a { return ACTION_NAMES[i].clone() }
+    }
+    return "?"
+}
+
+// One binding of a key table.
+pub type Bind = value record {
+    pub key: term.Key
+    pub action: Action
+}
+
+// The keys of a TextArea: a list of bindings, the first match wins. The
+// defaults follow readline and OpenCode (design/lxa.md 7.9).
+pub type Keymap = record {
+    pub binds: []Bind
+}
+
+fn k(name: &str): term.Key { return term.parseKey(name).unwrap() }
+
+pub fn defaultKeymap(): Keymap {
+    var m = Keymap{binds: []}
+    let table = [
+        "enter", "submit", "alt+enter", "submit_now", "shift+enter", "newline", "ctrl+j", "newline",
+        "left", "left", "ctrl+b", "left", "right", "right", "ctrl+f", "right",
+        "ctrl+left", "word_left", "alt+b", "word_left", "ctrl+right", "word_right", "alt+f", "word_right",
+        "home", "home", "end", "end", "ctrl+a", "line_start", "ctrl+e", "line_end", "up", "up", "down", "down",
+        "backspace", "backspace", "shift+backspace", "backspace", "delete", "delete",
+        "ctrl+w", "delete_word_back", "alt+backspace", "delete_word_back", "ctrl+backspace", "delete_word_back",
+        "alt+d", "delete_word_forward", "ctrl+delete", "delete_word_forward",
+        "ctrl+u", "kill_to_start", "ctrl+k", "kill_to_end", "ctrl+y", "yank",
+        "ctrl+z", "undo", "ctrl+-", "undo", "ctrl+_", "undo", "ctrl+shift+z", "redo", "ctrl+.", "redo",
+        "ctrl+r", "history_search", "ctrl+c", "interrupt", "ctrl+d", "eof"]
+    var i = 0
+    while i < len(table) {
+        append(mut &m.binds, Bind{key: k(table[i]), action: actionNamed(table[i + 1]).unwrap()})
+        i += 2
+    }
+    return m
+}
+
+// The action of key, if it has one.
+pub fn (m: &Keymap) lookup(key: term.Key): Option[Action] {
+    for b in m.binds {
+        if b.key == key { return Some(b.action) }
+    }
+    return None
+}
+
+// Binds the key named keyName to the action named actionName (config
+// text: "ctrl+s", "submit"), in front of the bindings there are; "none"
+// as the action unbinds the key. False when either name is unknown.
+pub fn (m: mut &Keymap) bind(keyName: &str, actionName: &str): bool {
+    let key = match term.parseKey(keyName) {
+        Some(x) { x }
+        None { return false }
+    }
+    if actionName == "none" {
+        var kept: []Bind = []
+        for b in m.binds {
+            if b.key != key { append(mut &kept, b) }
+        }
+        m.binds = kept
+        return true
+    }
+    let a = match actionNamed(actionName) {
+        Some(x) { x }
+        None { return false }
+    }
+    var out: []Bind = [Bind{key: key, action: a}]
+    for b in m.binds {
+        if b.key != key { append(mut &out, b) }
+    }
+    m.binds = out
+    return true
+}
+
+// ---------------------------------------------------------------- TextArea
+
+// What an input did to a TextArea.
+pub type Edit = closed {
+    Ignored             // not a key for the editor: the app may use it
+    Changed             // the text changed
+    Moved               // only the cursor moved
+    Submit(str)         // Enter: the text (pastes expanded); the editor is now empty
+    SubmitNow(str)      // Alt+Enter: the same, to send at once
+    HistoryPrev         // Up on the first row
+    HistoryNext         // Down on the last row
+    HistorySearch       // Ctrl+R
+    Cleared(str)        // Ctrl+C on text: the text that was cleared (keep it in history)
+    ExitArmed           // Ctrl+C or Ctrl+D on an empty editor
+    Exit                // the second one within the exit window
+    ScrollTop           // Home on an empty editor
+    ScrollBottom        // End on an empty editor
+}
+
+pub fn (e: &Edit) toStr(): str {
+    return match e {
+        Edit.Ignored { "ignored" }
+        Edit.Changed { "changed" }
+        Edit.Moved { "moved" }
+        Edit.Submit(t) { "submit " + strings.replaceAll(t, "\n", "\\n") }
+        Edit.SubmitNow(t) { "submit-now " + strings.replaceAll(t, "\n", "\\n") }
+        Edit.HistoryPrev { "history-prev" }
+        Edit.HistoryNext { "history-next" }
+        Edit.HistorySearch { "history-search" }
+        Edit.Cleared(t) { "cleared " + strings.replaceAll(t, "\n", "\\n") }
+        Edit.ExitArmed { "exit-armed" }
+        Edit.Exit { "exit" }
+        Edit.ScrollTop { "scroll-top" }
+        Edit.ScrollBottom { "scroll-bottom" }
+    }
+}
+
+// A collapsed paste is one code point in the text, from ATOM_BASE up (in
+// a private use plane), standing for atoms[n].
+const ATOM_BASE = 0xF0000
+
+type Snapshot = record { text: str; cursor: int }
+
+// One row of the editor as drawn: bytes start..end of the text.
+type Row = value record { start: int; end: int }
+
+// The prompt editor.
+pub type TextArea = record {
+    text: str
+    cursor: int                 // a byte offset, always at a grapheme's start
+    atoms: []str                // collapsed pastes
+    pub placeholder: str
+    pub maxHeight: int          // rows it grows to, then it scrolls
+    pub pasteLines: int         // a paste of at least this many lines collapses
+    pub pasteBytes: int         // and one of more bytes than this
+    pub singleLine: bool        // no newlines (a filter): pasted ones become spaces
+    pub keys: Keymap
+    pub exitWindow: int         // how long, in the caller's clock, a second Ctrl+C exits
+    now: int                    // the caller's clock (setNow)
+    armedAt: int                // when exit was armed, or -1
+    scroll: int                 // the first row shown
+    width: int                  // the width of the last draw (0 before one)
+    goal: int                   // the column Up/Down keeps, or -1
+    kills: []str                // the kill ring, newest last
+    undos: []Snapshot
+    redos: []Snapshot
+    typing: bool                // the last edit was typing: more typing joins its undo step
+}
+
+pub fn newTextArea(): TextArea {
+    return TextArea{text: "", cursor: 0, atoms: [], placeholder: "", maxHeight: 8, pasteLines: 3, pasteBytes: 1000,
+        singleLine: false, keys: defaultKeymap(), exitWindow: 2000, now: 0, armedAt: -1, scroll: 0, width: 0, goal: -1,
+        kills: [], undos: [], redos: [], typing: false}
+}
+
+// The caller's clock in its own unit (milliseconds, ticks): it decides
+// whether a second Ctrl+C is within exitWindow of the first.
+pub fn (t: mut &TextArea) setNow(now: int) { t.now = now }
+
+// The text with collapsed pastes expanded.
+pub fn (t: &TextArea) value(): str { return t.expand(&t.text) }
+
+// The text as shown, with each collapsed paste as its label.
+pub fn (t: &TextArea) shown(): str {
+    var out = ""
+    var i = 0
+    while i < len(t.text) {
+        let a = atomAt(&t.text, i)
+        if a >= 0 {
+            out += t.label(a)
+            i += 4
+            continue
+        }
+        out.addByte(t.text[i])
+        i += 1
+    }
+    return out
+}
+
+pub fn (t: &TextArea) isEmpty(): bool { return len(t.text) == 0 }
+
+// The cursor as a byte offset into shown().
+pub fn (t: &TextArea) shownCursor(): int {
+    var n = 0
+    var i = 0
+    while i < t.cursor {
+        let a = atomAt(&t.text, i)
+        if a >= 0 {
+            n += len(t.label(a))
+            i += 4
+            continue
+        }
+        n += 1
+        i += 1
+    }
+    return n
+}
+
+// Replaces the text (history, a queued prompt taken back) with the cursor at its end.
+pub fn (t: mut &TextArea) setText(s: &str) {
+    t.pushUndo()
+    t.text = if t.singleLine { strings.replaceAll(s, "\n", " ") } else { s.clone() }
+    t.atoms = []
+    t.cursor = len(t.text)
+    t.goal = -1
+    t.typing = false
+}
+
+// Empties the editor (its undo history stays).
+pub fn (t: mut &TextArea) clear() {
+    t.pushUndo()
+    t.text = ""
+    t.atoms = []
+    t.cursor = 0
+    t.scroll = 0
+    t.goal = -1
+}
+
+fn (t: &TextArea) expand(s: &str): str {
+    if len(t.atoms) == 0 { return s.clone() }
+    var out = ""
+    var i = 0
+    while i < len(s) {
+        let a = atomAt(s, i)
+        if a >= 0 && a < len(t.atoms) {
+            out += t.atoms[a]
+            i += 4
+            continue
+        }
+        out.addByte(s[i])
+        i += 1
+    }
+    return out
+}
+
+// The atom whose code point starts at byte i of s, or -1.
+fn atomAt(s: &str, i: int): int {
+    if s[i] != 0xf3 || i + 4 > len(s) { return -1 }
+    let d = strings.decodeAt(s, i)
+    if !d.ok || d.rune < ATOM_BASE || d.rune >= ATOM_BASE + 0x10000 { return -1 }
+    return d.rune - ATOM_BASE
+}
+
+fn (t: &TextArea) label(a: int): str {
+    let n = strings.count(&t.atoms[a], "\n") + 1
+    return "[pasted " + n.toStr() + " lines]"
+}
+
+// The width of the grapheme text[i..e], a collapsed paste as its label.
+fn (t: &TextArea) gw(i: int, e: int): int {
+    let a = atomAt(&t.text, i)
+    if a >= 0 { return tui.width(&t.label(a)) }
+    return tui.graphemeWidth(t.text[i..e])
+}
+
+fn (t: mut &TextArea) pushUndo() {
+    append(mut &t.undos, Snapshot{text: t.text.clone(), cursor: t.cursor})
+    if len(t.undos) > 200 {
+        // Keep the newest 100 steps.
+        var kept: []Snapshot = []
+        for i in 100..len(t.undos) { append(mut &kept, replace(mut &t.undos[i], Snapshot{text: "", cursor: 0})) }
+        t.undos = kept
+    }
+    t.redos = []
+}
+
+// Handles one input.
+pub fn (t: mut &TextArea) update(input: &term.Input): Edit {
+    match input {
+        term.Input.Paste(p) { return t.paste(p) }
+        term.Input.Press(key) {
+            match t.keys.lookup(key) {
+                Some(a) {
+                    if a != Action.Interrupt && a != Action.Eof { t.armedAt = -1 }
+                    return t.act(a)
+                }
+                None {}
+            }
+            // A character without Ctrl or Alt is typed.
+            if key.code == term.Code.Char && key.mods & (term.CTRL | term.ALT | term.SUPER) == 0 {
+                t.armedAt = -1
+                var s = ""
+                strings.addRune(mut &s, key.ch)
+                if !t.typing || key.ch == 32 { t.pushUndo() }
+                t.insert(&s)
+                t.typing = key.ch != 32
+                return Edit.Changed
+            }
+            return Edit.Ignored
+        }
+        else { return Edit.Ignored }
+    }
+}
+
+fn (t: mut &TextArea) insert(s: &str) {
+    var text = t.text[0..t.cursor].clone()
+    text += s
+    text += t.text[t.cursor..]
+    t.text = text
+    t.cursor += len(s)
+    t.goal = -1
+}
+
+fn (t: mut &TextArea) paste(p: &str): Edit {
+    t.armedAt = -1
+    var s = strings.replaceAll(p, "\r\n", "\n")
+    s = strings.replaceAll(&s, "\r", "\n")
+    if t.singleLine { s = strings.replaceAll(&s, "\n", " ") }
+    t.pushUndo()
+    t.typing = false
+    let lines = strings.count(&s, "\n") + 1
+    if !t.singleLine && (lines >= t.pasteLines || len(s) > t.pasteBytes) && len(t.atoms) < 0x10000 {
+        var mark = ""
+        strings.addRune(mut &mark, ATOM_BASE + len(t.atoms))
+        append(mut &t.atoms, s)
+        t.insert(&mark)
+    } else {
+        t.insert(&s)
+    }
+    return Edit.Changed
+}
+
+// The start of the grapheme before byte i (0 at the start).
+fn (t: &TextArea) prev(i: int): int {
+    if i <= 0 { return 0 }
+    // Walk the line forward to the last grapheme start before i.
+    var j = t.lineStart(i)
+    if j == i { return i - 1 }                          // before a newline
+    var last = j
+    while j < i {
+        last = j
+        j = t.next(j)
+    }
+    return last
+}
+
+fn (t: &TextArea) next(i: int): int {
+    if i >= len(t.text) { return len(t.text) }
+    if atomAt(&t.text, i) >= 0 { return i + 4 }
+    return tui.nextGrapheme(&t.text, i)
+}
+
+fn (t: &TextArea) lineStart(i: int): int {
+    var j = i
+    while j > 0 && t.text[j - 1] != '\n' { j -= 1 }
+    return j
+}
+
+fn (t: &TextArea) lineEnd(i: int): int {
+    let e = strings.indexOfByte(&t.text, '\n', i)
+    return if e < 0 { len(t.text) } else { e }
+}
+
+fn isWord(c: byte): bool { return c >= 0x80 || strings.isAlnum(c) || c == '_' }
+
+fn (t: &TextArea) wordLeft(i: int): int {
+    var j = i
+    while j > 0 && !isWord(t.text[j - 1]) { j -= 1 }
+    while j > 0 && isWord(t.text[j - 1]) { j -= 1 }
+    // Land on a grapheme start (a multi-byte character's first byte).
+    while j > 0 && j < len(t.text) && t.text[j] & 0xc0 == 0x80 { j -= 1 }
+    return j
+}
+
+fn (t: &TextArea) wordRight(i: int): int {
+    var j = i
+    let n = len(t.text)
+    while j < n && !isWord(t.text[j]) { j += 1 }
+    while j < n && isWord(t.text[j]) { j += 1 }
+    while j < n && t.text[j] & 0xc0 == 0x80 { j += 1 }
+    return j
+}
+
+// Deletes text[a..b] (pushing an undo step; kill adds it to the kill ring).
+fn (t: mut &TextArea) cut(a: int, b: int, kill: bool) {
+    if a >= b { return }
+    t.pushUndo()
+    t.typing = false
+    if kill {
+        append(mut &t.kills, t.text[a..b].clone())
+        if len(t.kills) > 20 {
+            var kept: []str = []
+            for i in 1..len(t.kills) { append(mut &kept, replace(mut &t.kills[i], "")) }
+            t.kills = kept
+        }
+    }
+    var text = t.text[0..a].clone()
+    text += t.text[b..]
+    t.text = text
+    t.cursor = a
+    t.goal = -1
+}
+
+fn (t: mut &TextArea) moveTo(i: int): Edit {
+    t.typing = false
+    t.goal = -1
+    if i == t.cursor { return Edit.Moved }
+    t.cursor = i
+    return Edit.Moved
+}
+
+fn (t: mut &TextArea) act(a: Action): Edit {
+    let c = t.cursor
+    return match a {
+        Action.Submit { t.submit() }
+        Action.SubmitNow { Edit.SubmitNow(t.take()) }
+        Action.Newline { t.newline() }
+        Action.Left { t.moveTo(t.prev(c)) }
+        Action.Right { t.moveTo(t.next(c)) }
+        Action.WordLeft { t.moveTo(t.wordLeft(c)) }
+        Action.WordRight { t.moveTo(t.wordRight(c)) }
+        Action.Home { if t.isEmpty() { Edit.ScrollTop } else { t.moveTo(t.lineStart(c)) } }
+        Action.End { if t.isEmpty() { Edit.ScrollBottom } else { t.moveTo(t.lineEnd(c)) } }
+        Action.LineStart { t.moveTo(t.lineStart(c)) }
+        Action.LineEnd { t.moveTo(t.lineEnd(c)) }
+        Action.Up { t.vertical(-1) }
+        Action.Down { t.vertical(1) }
+        Action.Backspace { t.change(t.prev(c), c) }
+        Action.Delete { t.change(c, t.next(c)) }
+        Action.DeleteWordBack { t.killRange(t.wordLeft(c), c) }
+        Action.DeleteWordForward { t.killRange(c, t.wordRight(c)) }
+        Action.KillToStart { t.killToStart() }
+        Action.KillToEnd { t.killToEnd() }
+        Action.Yank { t.yank() }
+        Action.Undo { t.undoRedo(true) }
+        Action.Redo { t.undoRedo(false) }
+        Action.HistorySearch { Edit.HistorySearch }
+        Action.Interrupt { t.interrupt() }
+        Action.Eof { if t.isEmpty() { t.interrupt() } else { t.change(c, t.next(c)) } }
+    }
+}
+
+// Enter: sends, unless a backslash is before the cursor: then a new line
+// replaces the backslash.
+fn (t: mut &TextArea) submit(): Edit {
+    let c = t.cursor
+    if c > 0 && t.text[c - 1] == '\\' && !t.singleLine {
+        t.cut(c - 1, c, false)
+        t.insert("\n")
+        return Edit.Changed
+    }
+    return Edit.Submit(t.take())
+}
+
+fn (t: mut &TextArea) newline(): Edit {
+    if t.singleLine { return Edit.Ignored }
+    t.pushUndo()
+    t.typing = false
+    t.insert("\n")
+    return Edit.Changed
+}
+
+// Ctrl+U: to the start of the line (at its start, the newline before it).
+fn (t: mut &TextArea) killToStart(): Edit {
+    let c = t.cursor
+    let s = t.lineStart(c)
+    return t.killRange(if s == c && c > 0 { c - 1 } else { s }, c)
+}
+
+// Ctrl+K: to the end of the line (at its end, the newline after it).
+fn (t: mut &TextArea) killToEnd(): Edit {
+    let c = t.cursor
+    let e = t.lineEnd(c)
+    return t.killRange(c, if e == c && e < len(t.text) { e + 1 } else { e })
+}
+
+fn (t: mut &TextArea) yank(): Edit {
+    if len(t.kills) == 0 { return Edit.Moved }
+    t.pushUndo()
+    t.typing = false
+    let s = t.kills[len(t.kills) - 1].clone()
+    t.insert(&s)
+    return Edit.Changed
+}
+
+fn (t: mut &TextArea) change(a: int, b: int): Edit {
+    if a >= b { return Edit.Moved }
+    t.cut(a, b, false)
+    return Edit.Changed
+}
+
+fn (t: mut &TextArea) killRange(a: int, b: int): Edit {
+    if a >= b { return Edit.Moved }
+    t.cut(a, b, true)
+    return Edit.Changed
+}
+
+// Ctrl+C: clears a text (reporting it); on an empty editor arms exit, and
+// exits when it was armed within the window.
+fn (t: mut &TextArea) interrupt(): Edit {
+    if !t.isEmpty() {
+        let v = t.value()
+        t.clear()
+        t.armedAt = -1
+        return Edit.Cleared(v)
+    }
+    if t.armedAt >= 0 && t.now - t.armedAt <= t.exitWindow {
+        t.armedAt = -1
+        return Edit.Exit
+    }
+    t.armedAt = t.now
+    return Edit.ExitArmed
+}
+
+// Whether a first Ctrl+C has armed exit and the window is still open at now.
+pub fn (t: &TextArea) exitArmed(): bool { return t.armedAt >= 0 && t.now - t.armedAt <= t.exitWindow }
+
+fn (t: mut &TextArea) take(): str {
+    let v = t.value()
+    t.clear()
+    t.undos = []
+    t.redos = []
+    t.typing = false
+    return v
+}
+
+fn (t: mut &TextArea) undoRedo(undo: bool): Edit {
+    t.typing = false
+    let from = if undo { len(t.undos) } else { len(t.redos) }
+    if from == 0 { return Edit.Moved }
+    var s = if undo { pop(mut &t.undos) } else { pop(mut &t.redos) }
+    let at = s.cursor
+    let cur = Snapshot{text: replace(mut &t.text, replace(mut &s.text, "")), cursor: t.cursor}
+    if undo { append(mut &t.redos, cur) } else { append(mut &t.undos, cur) }
+    t.cursor = if at > len(t.text) { len(t.text) } else { at }
+    t.goal = -1
+    return Edit.Changed
+}
+
+// The rows of the text at width w: logical lines broken at the last space
+// that fits (or anywhere in a long word).
+fn (t: &TextArea) rows(w: int): []Row {
+    var out: []Row = []
+    let width = if w < 1 { 1 << 30 } else { w }
+    var ls = 0
+    while true {
+        let le = t.lineEnd(ls)
+        var start = ls
+        var col = 0
+        var lastSpace = -1
+        var i = ls
+        while i < le {
+            let e = t.next(i)
+            let gw = t.gw(i, e)
+            if col + gw > width && i > start {
+                // Break after the last space in this row, if there is one.
+                let cut = if lastSpace > start { lastSpace } else { i }
+                append(mut &out, Row{start: start, end: cut})
+                start = cut
+                col = 0
+                lastSpace = -1
+                i = cut
+                continue
+            }
+            col += gw
+            if t.text[i] == ' ' { lastSpace = e }
+            i = e
+        }
+        append(mut &out, Row{start: start, end: le})
+        if le >= len(t.text) { break }
+        ls = le + 1
+    }
+    return out
+}
+
+// The row of the cursor among rows.
+fn (t: &TextArea) cursorRow(rows: &[]Row): int {
+    for r in 0..len(rows) {
+        let row = rows[r]
+        let last = r + 1 == len(rows) || rows[r + 1].start != row.end
+        if t.cursor >= row.start && (t.cursor < row.end || (t.cursor == row.end && last)) { return r }
+    }
+    return len(rows) - 1
+}
+
+fn (t: &TextArea) colOf(row: Row, at: int): int {
+    var col = 0
+    var i = row.start
+    while i < at && i < row.end {
+        let e = t.next(i)
+        col += t.gw(i, e)
+        i = e
+    }
+    return col
+}
+
+// Up or Down a row, keeping the column; history at the edges.
+fn (t: mut &TextArea) vertical(dir: int): Edit {
+    t.typing = false
+    let rows = t.rows(t.width)
+    let r = t.cursorRow(&rows)
+    let to = r + dir
+    if to < 0 { return Edit.HistoryPrev }
+    if to >= len(rows) { return Edit.HistoryNext }
+    let col = if t.goal >= 0 { t.goal } else { t.colOf(rows[r], t.cursor) }
+    let row = rows[to]
+    var i = row.start
+    var c = 0
+    while i < row.end {
+        let e = t.next(i)
+        let gw = t.gw(i, e)
+        if c + gw > col { break }
+        c += gw
+        i = e
+    }
+    // A row that ends at a wrap: the cursor may not sit past its end.
+    if i == row.end && to + 1 < len(rows) && rows[to + 1].start == row.end && i > row.start { i = t.prev(i) }
+    t.cursor = i
+    t.goal = col
+    return Edit.Moved
+}
+
+// The rows the editor wants at width w: its text's rows, at least 1 and at most maxHeight.
+pub fn (t: &TextArea) height(w: int): int {
+    let n = len(t.rows(w))
+    return if n > t.maxHeight { t.maxHeight } else { n }
+}
+
+// Draws the editor into r on background bg, and places the terminal's
+// cursor at the caret. Collapsed pastes show as chips; an empty editor
+// shows the placeholder, muted.
+pub fn (t: mut &TextArea) draw(scr: mut &tui.Screen, r: tui.Rect, th: &tui.Theme, bg: tui.Rgb) {
+    if r.isEmpty() { return }
+    t.width = r.w
+    let text = tui.Style.of(th.text, bg)
+    scr.fill(r, tui.Style.bg(bg))
+    if t.isEmpty() {
+        scr.put(r.x, r.y, &tui_text.truncate(&t.placeholder, r.w, tui_text.Side.Right), tui.Style.of(th.textMuted, bg))
+        scr.setCursor(r.x, r.y)
+        return
+    }
+    let rows = t.rows(r.w)
+    let cr = t.cursorRow(&rows)
+    if cr < t.scroll { t.scroll = cr }
+    if cr >= t.scroll + r.h { t.scroll = cr - r.h + 1 }
+    if t.scroll > len(rows) - r.h { t.scroll = if len(rows) > r.h { len(rows) - r.h } else { 0 } }
+    let chip = tui.Style.of(th.text, th.backgroundElement)
+    for y in 0..r.h {
+        let ri = t.scroll + y
+        if ri >= len(rows) { break }
+        let row = rows[ri]
+        var x = r.x
+        var i = row.start
+        while i < row.end {
+            let e = t.next(i)
+            let a = atomAt(&t.text, i)
+            if a >= 0 {
+                x = scr.put(x, r.y + y, &t.label(a), chip)
+            } else {
+                x = scr.put(x, r.y + y, t.text[i..e], text)
+            }
+            i = e
+        }
+    }
+    let cx = r.x + t.colOf(rows[cr], t.cursor)
+    scr.setCursor(if cx >= r.right() { r.right() - 1 } else { cx }, r.y + cr - t.scroll)
+}
+
+// ---------------------------------------------------------------- fuzzy
+
+fn lowerRune(r: int): int { return if r < 128 { if r >= 65 && r <= 90 { r + 32 } else { r } } else { unicode.lower(r) } }
+
+fn isSep(r: int): bool {
+    return r < 128 && strings.indexOfByte(" /-_.:([,", byte(r), 0) >= 0
+}
+
+// How well pattern matches text, fzf-style: 0 when its characters do not
+// all appear in order (case ignored); otherwise higher for matches at word
+// starts (after a separator or a lower-to-upper change, or at the start)
+// and in runs, lower for gaps. The shortest window that matches is scored.
+pub fn fuzzyScore(pattern: &str, text: &str): int {
+    var p = strings.runes(pattern)
+    if len(p) == 0 { return 1 }
+    let t = strings.runes(text)
+    for i in 0..len(p) { p[i] = lowerRune(p[i]) }
+    // Forward: where the match can end.
+    var pi = 0
+    var end = -1
+    for i in 0..len(t) {
+        if lowerRune(t[i]) == p[pi] {
+            pi += 1
+            if pi == len(p) {
+                end = i
+                break
+            }
+        }
+    }
+    if end < 0 { return 0 }
+    // Backward from there: the latest start, for the shortest window.
+    pi = len(p) - 1
+    var start = end
+    var i = end
+    while i >= 0 {
+        if lowerRune(t[i]) == p[pi] {
+            start = i
+            if pi == 0 { break }
+            pi -= 1
+        }
+        i -= 1
+    }
+    // Score the window, matching greedily from its start.
+    var score = 0
+    pi = 0
+    var run = 0
+    var gap = false
+    for j in start..end + 1 {
+        if pi < len(p) && lowerRune(t[j]) == p[pi] {
+            var bonus = 0
+            if j == 0 || isSep(t[j - 1]) {
+                bonus = 8
+            } else if unicode.isLower(t[j - 1]) && unicode.isUpper(t[j]) {
+                bonus = 7
+            }
+            if pi == 0 { bonus *= 2 }
+            if run > 0 { bonus += 4 + (if run > 2 { 2 } else { run }) }
+            score += 16 + bonus
+            run += 1
+            gap = false
+            pi += 1
+        } else {
+            score -= if gap { 1 } else { 3 }
+            gap = true
+            run = 0
+        }
+    }
+    // A match nearer the start of the text is a little better.
+    score -= if start > 10 { 10 } else { start }
+    return if score < 1 { 1 } else { score }
+}
+
+// ---------------------------------------------------------------- Select
+
+// One choice of a Select.
+pub type SelectOption = record {
+    pub title: str
+    pub description: str
+    pub category: str
+    pub footer: str             // right-aligned on its row
+    pub value: str
+    pub current: bool           // the value in use now: marked ●
+    pub disabled: bool          // not listed
+    pub color: Option[tui.Rgb]  // the title's colour (an agent's)
+}
+
+// An option with a title and value only.
+pub fn option(title: &str, value: &str): SelectOption {
+    return SelectOption{title: title.clone(), description: "", category: "", footer: "", value: value.clone(),
+        current: false, disabled: false, color: None}
+}
+
+// An extra key of a Select ("f" favourite, "ctrl+d" delete), listed in its footer.
+pub type SelectAction = record {
+    pub key: term.Key
+    pub label: str
+    pub command: str
+    pub needsSelection: bool
+}
+
+// What an input did to a Select; the dialog that owns it decides what each means.
+pub type SelectEvent = closed {
+    None                                // nothing for the owner (typing, nothing listed)
+    Moved(str)                          // the selection moved to this value: live preview
+    Chosen(str)                         // Enter or a click
+    Action { command: str; value: str } // an action's key ("" for value when nothing is selected)
+    Adjust { value: str; delta: int }   // ← (-1) or → (+1) on a setting, when adjustable
+    Closed                              // Esc
+}
+
+pub fn (e: &SelectEvent) toStr(): str {
+    return match e {
+        SelectEvent.None { "none" }
+        SelectEvent.Moved(v) { "moved " + v }
+        SelectEvent.Chosen(v) { "chosen " + v }
+        SelectEvent.Action(c, v) { "action " + c + " " + v }
+        SelectEvent.Adjust(v, d) { "adjust " + v + " " + d.toStr() }
+        SelectEvent.Closed { "closed" }
+    }
+}
+
+// One row of the list: a category header (option -1) or an option.
+type ListRow = record { header: str; option: int }
+
+// A list of options with a filter, as OpenCode's dialog-select.
+pub type Select = record {
+    pub title: str
+    pub options: []SelectOption
+    pub actions: []SelectAction
+    pub filter: TextArea
+    pub flat: bool              // while filtering, one list sorted by score, no headers
+    pub adjustable: bool        // ← and → give Adjust (settings)
+    rows: []ListRow
+    selected: int               // index into rows of the selected option, or -1
+    scroll: int
+    listTop: int                // the screen row of the list's first row at the last draw
+    listX: int
+    listW: int
+    listH: int
+}
+
+pub fn newSelect(title: &str, options: []SelectOption): Select {
+    var f = newTextArea()
+    f.singleLine = true
+    f.maxHeight = 1
+    f.placeholder = "Search"
+    var s = Select{title: title.clone(), options: options, actions: [], filter: f, flat: false, adjustable: false,
+        rows: [], selected: -1, scroll: 0, listTop: -1, listX: 0, listW: 0, listH: 0}
+    s.refilter(true)
+    return s
+}
+
+// Rebuilds the rows after the options or the filter changed. Without a
+// filter the options keep their order, grouped by category in order of
+// first appearance; with one, only matches show, best first (a title
+// match counts twice a category match).
+pub fn (s: mut &Select) refilter(toCurrent: bool) {
+    let pattern = s.filter.value()
+    var picked: []int = []
+    var scores: []int = []
+    for i in 0..len(s.options) {
+        let o = &s.options[i]
+        if o.disabled { continue }
+        if len(pattern) == 0 {
+            append(mut &picked, i)
+            append(mut &scores, 0)
+            continue
+        }
+        let sc = fuzzyScore(&pattern, &o.title) * 2 + fuzzyScore(&pattern, &o.category)
+        if fuzzyScore(&pattern, &o.title) > 0 || fuzzyScore(&pattern, &o.category) > 0 {
+            append(mut &picked, i)
+            append(mut &scores, sc)
+        }
+    }
+    if len(pattern) > 0 {
+        // Best first; equal scores keep the options' order.
+        var order: []int = []
+        for i in 0..len(picked) { append(mut &order, i) }
+        sortByScore(mut &order, &scores)
+        var sorted: []int = []
+        for i in order { append(mut &sorted, picked[i]) }
+        picked = sorted
+    }
+    s.rows = []
+    if len(pattern) > 0 && s.flat {
+        for i in picked { append(mut &s.rows, ListRow{header: "", option: i}) }
+    } else {
+        // Group by category, categories in order of first appearance.
+        var cats: []str = []
+        for i in picked {
+            if !hasStr(&cats, &s.options[i].category) { append(mut &cats, s.options[i].category.clone()) }
+        }
+        for c in cats {
+            if len(c) > 0 { append(mut &s.rows, ListRow{header: c.clone(), option: -1}) }
+            for i in picked {
+                if s.options[i].category == c { append(mut &s.rows, ListRow{header: "", option: i}) }
+            }
+        }
+    }
+    s.selected = -1
+    if toCurrent {
+        for r in 0..len(s.rows) {
+            if s.rows[r].option >= 0 && s.options[s.rows[r].option].current { s.selected = r }
+        }
+    }
+    if s.selected < 0 { s.selected = s.nextOption(-1, 1) }
+    s.scroll = 0
+}
+
+fn hasStr(xs: &[]str, x: &str): bool {
+    for y in xs {
+        if y == x { return true }
+    }
+    return false
+}
+
+// A stable insertion sort of order by scores, highest first.
+fn sortByScore(order: mut &[]int, scores: &[]int) {
+    for i in 1..len(order) {
+        var j = i
+        while j > 0 && scores[order[j]] > scores[order[j - 1]] {
+            swap(order, j, j - 1)
+            j -= 1
+        }
+    }
+}
+
+// The next option row from r in direction dir, or r when there is none.
+fn (s: &Select) nextOption(r: int, dir: int): int {
+    var i = r + dir
+    while i >= 0 && i < len(s.rows) {
+        if s.rows[i].option >= 0 { return i }
+        i += dir
+    }
+    return r
+}
+
+// The value of the selected option ("" when nothing is listed).
+pub fn (s: &Select) value(): str {
+    if s.selected < 0 || s.selected >= len(s.rows) { return "" }
+    return s.options[s.rows[s.selected].option].value.clone()
+}
+
+// Selects the option with value v (when it is listed).
+pub fn (s: mut &Select) selectValue(v: &str) {
+    for r in 0..len(s.rows) {
+        if s.rows[r].option >= 0 && s.options[s.rows[r].option].value == v { s.selected = r }
+    }
+}
+
+fn (s: mut &Select) moveBy(n: int): SelectEvent {
+    if s.selected < 0 { return SelectEvent.None }
+    let before = s.selected
+    var steps = if n < 0 { -n } else { n }
+    let dir = if n < 0 { -1 } else { 1 }
+    while steps > 0 {
+        let nx = s.nextOption(s.selected, dir)
+        if nx == s.selected { break }
+        s.selected = nx
+        steps -= 1
+    }
+    // At an end, Up wraps to the last and Down to the first (one step only).
+    if s.selected == before && (n == 1 || n == -1) {
+        s.selected = if dir > 0 { s.nextOption(-1, 1) } else { s.nextOption(len(s.rows), -1) }
+    }
+    if s.selected == before { return SelectEvent.None }
+    return SelectEvent.Moved(s.value())
+}
+
+// Handles one input.
+pub fn (s: mut &Select) update(input: &term.Input): SelectEvent {
+    match input {
+        term.Input.Press(key) {
+            for a in s.actions {
+                if a.key == key {
+                    if a.needsSelection && s.selected < 0 { return SelectEvent.None }
+                    return SelectEvent.Action{command: a.command.clone(), value: s.value()}
+                }
+            }
+            let plain = key.mods == 0
+            if key.code == term.Code.Escape && plain { return SelectEvent.Closed }
+            if key.code == term.Code.Enter && plain {
+                if s.selected < 0 { return SelectEvent.None }
+                return SelectEvent.Chosen(s.value())
+            }
+            if (key.code == term.Code.Up && plain) || key.isCtrl('p') { return s.moveBy(-1) }
+            if (key.code == term.Code.Down && plain) || key.isCtrl('n') { return s.moveBy(1) }
+            let page = if s.listH > 1 { s.listH - 1 } else { 10 }
+            if key.code == term.Code.PageUp && plain { return s.moveBy(-page) }
+            if key.code == term.Code.PageDown && plain { return s.moveBy(page) }
+            if s.adjustable && plain && (key.code == term.Code.Left || key.code == term.Code.Right) {
+                if s.selected < 0 { return SelectEvent.None }
+                return SelectEvent.Adjust{value: s.value(), delta: if key.code == term.Code.Left { -1 } else { 1 }}
+            }
+        }
+        term.Input.Mouse(m) { return s.mouse(m) }
+        else {}
+    }
+    let before = s.value()
+    match s.filter.update(input) {
+        Edit.Changed {
+            s.refilter(false)
+            let after = s.value()
+            if after != before && len(after) > 0 { return SelectEvent.Moved(after) }
+        }
+        else {}
+    }
+    return SelectEvent.None
+}
+
+fn (s: mut &Select) mouse(m: term.Mouse): SelectEvent {
+    if m.kind == term.MouseKind.WheelUp { return s.moveBy(-1) }
+    if m.kind == term.MouseKind.WheelDown { return s.moveBy(1) }
+    if m.kind != term.MouseKind.Press || m.button != 0 { return SelectEvent.None }
+    if s.listTop < 0 || m.y < s.listTop || m.y >= s.listTop + s.listH || m.x < s.listX || m.x >= s.listX + s.listW {
+        return SelectEvent.None
+    }
+    let r = s.scroll + m.y - s.listTop
+    if r >= len(s.rows) || s.rows[r].option < 0 { return SelectEvent.None }
+    s.selected = r
+    return SelectEvent.Chosen(s.value())
+}
+
+// The rows the Select wants for its body when it may have maxList rows of
+// list: the filter, a blank row, the list, and the actions' footer.
+pub fn (s: &Select) height(maxList: int): int {
+    var n = len(s.rows)
+    if n > maxList { n = maxList }
+    if n < 1 { n = 1 }
+    return 2 + n + (if len(s.actions) > 0 { 2 } else { 0 })
+}
+
+// Draws the Select into r (a dialog's body) on background bg.
+pub fn (s: mut &Select) draw(scr: mut &tui.Screen, r: tui.Rect, th: &tui.Theme, bg: tui.Rgb) {
+    if r.h < 3 { return }
+    s.filter.draw(scr, tui.Rect{x: r.x, y: r.y, w: r.w, h: 1}, th, bg)
+    var listH = r.h - 2
+    if len(s.actions) > 0 { listH -= 2 }
+    if listH < 1 { listH = 1 }
+    s.listTop = r.y + 2
+    s.listX = r.x
+    s.listW = r.w
+    s.listH = listH
+    // Keep the selection in view (with its header, when it is the first of a group).
+    if s.selected >= 0 {
+        if s.selected < s.scroll { s.scroll = s.selected }
+        if s.selected - 1 >= 0 && s.selected - 1 < s.scroll && s.rows[s.selected - 1].option < 0 { s.scroll = s.selected - 1 }
+        if s.selected >= s.scroll + listH { s.scroll = s.selected - listH + 1 }
+    }
+    if len(s.rows) == 0 {
+        scr.put(r.x + 2, s.listTop, "No results", tui.Style.of(th.textMuted, bg))
+    }
+    for y in 0..listH {
+        let ri = s.scroll + y
+        if ri >= len(s.rows) { break }
+        let row = &s.rows[ri]
+        let sy = s.listTop + y
+        if row.option < 0 {
+            scr.put(r.x + 2, sy, &tui_text.truncate(&row.header, r.w - 2, tui_text.Side.Right),
+                tui.Style.of(th.accent, bg).bold())
+            continue
+        }
+        let o = &s.options[row.option]
+        let sel = ri == s.selected
+        let rowBg = if sel { th.backgroundElement } else { bg }
+        scr.fill(tui.Rect{x: r.x, y: sy, w: r.w, h: 1}, tui.Style.bg(rowBg))
+        if sel { scr.put(r.x, sy, "▌", tui.Style.of(th.primary, rowBg)) }
+        if o.current { scr.put(r.x + 1, sy, "●", tui.Style.of(th.primary, rowBg)) }
+        let footerW = tui.width(&o.footer)
+        let room = r.w - 3 - (if footerW > 0 { footerW + 2 } else { 0 })
+        var tst = tui.Style.of(o.color.unwrapOr(th.text), rowBg)
+        if sel { tst = tst.bold() }
+        let title = tui_text.truncate(&o.title, room, tui_text.Side.Right)
+        var x = scr.put(r.x + 3, sy, &title, tst)
+        if len(o.description) > 0 && o.description != o.category && x + 2 < r.x + 3 + room {
+            let left = r.x + 3 + room - x - 1
+            x = scr.put(x + 1, sy, &tui_text.truncate(&o.description, left, tui_text.Side.Right),
+                tui.Style.of(th.textMuted, rowBg))
+        }
+        if footerW > 0 { scr.putRight(r.right() - 1, sy, &o.footer, tui.Style.of(th.textMuted, rowBg)) }
+    }
+    if len(s.actions) > 0 {
+        var hints: []Hint = []
+        for a in s.actions { append(mut &hints, Hint{key: a.key.toStr(), label: a.label.clone()}) }
+        drawHints(scr, r.x, r.bottom() - 1, r.w, &hints, th, bg)
+    }
+}
+
+// ---------------------------------------------------------------- Dialog
+
+// A key and what it does, for a footer: "enter select".
+pub type Hint = record {
+    pub key: str
+    pub label: str
+}
+
+pub fn hint(key: &str, label: &str): Hint { return Hint{key: key.clone(), label: label.clone()} }
+
+// Draws hints "key label  key label" from x along row y, cut to w columns.
+pub fn drawHints(scr: mut &tui.Screen, x: int, y: int, w: int, hints: &[]Hint, th: &tui.Theme, bg: tui.Rgb) {
+    let old = scr.getClip()
+    scr.setClip(old.intersect(tui.Rect{x: x, y: y, w: w, h: 1}))
+    var cx = x
+    for i in 0..len(hints) {
+        if i > 0 { cx += 2 }
+        cx = scr.put(cx, y, &hints[i].key, tui.Style.of(th.text, bg).bold())
+        cx = scr.put(cx + 1, y, &hints[i].label, tui.Style.of(th.textMuted, bg))
+    }
+    scr.setClip(old)
+}
+
+// A dialog's width: 60, 88 or 116 columns (never wider than the screen less 2).
+pub type DialogSize = value closed { Small; Medium; Large }
+
+// The frame of a modal dialog: OpenCode's dialog host.
+pub type Dialog = record {
+    pub title: str
+    pub size: DialogSize
+    pub hints: []Hint
+}
+
+pub fn newDialog(title: &str, size: DialogSize): Dialog { return Dialog{title: title.clone(), size: size, hints: []} }
+
+// Where a dialog whose body is bodyH rows sits on a screen of area: the
+// box, a quarter of the way down (higher when it would not fit).
+pub fn (d: &Dialog) frame(area: tui.Rect, bodyH: int): tui.Rect {
+    let want = match d.size {
+        DialogSize.Small { 60 }
+        DialogSize.Medium { 88 }
+        DialogSize.Large { 116 }
+    }
+    let w = if want > area.w - 2 { area.w - 2 } else { want }
+    var h = 3 + bodyH + 1 + (if len(d.hints) > 0 { 2 } else { 0 })
+    if h > area.h { h = area.h }
+    var y = area.y + area.h / 4
+    if y + h > area.bottom() { y = area.bottom() - h }
+    if y < area.y { y = area.y }
+    return tui.Rect{x: area.x + (area.w - w) / 2, y: y, w: if w < 0 { 0 } else { w }, h: h}
+}
+
+// The body's rectangle inside a frame.
+pub fn (d: &Dialog) body(frame: tui.Rect): tui.Rect {
+    var h = frame.h - 4 - (if len(d.hints) > 0 { 2 } else { 0 })
+    if h < 0 { h = 0 }
+    return tui.Rect{x: frame.x + 2, y: frame.y + 3, w: frame.w - 4, h: h}
+}
+
+// Dims the whole screen (black at alpha 150), draws the box with the
+// title, "esc" and the hints, and gives the body's rectangle.
+pub fn (d: &Dialog) draw(scr: mut &tui.Screen, th: &tui.Theme, bodyH: int): tui.Rect {
+    let area = scr.area()
+    scr.clearClip()
+    scr.blend(area, tui.rgb(0, 0, 0), 150, th.screenFg, th.screenBg)
+    let f = d.frame(area, bodyH)
+    let bg = th.solidBg(th.backgroundPanel)
+    scr.fill(f, tui.Style.bg(bg))
+    let room = f.w - 4 - 4
+    scr.put(f.x + 2, f.y + 1, &tui_text.truncate(&d.title, room, tui_text.Side.Right), tui.Style.of(th.text, bg).bold())
+    scr.putRight(f.right() - 2, f.y + 1, "esc", tui.Style.of(th.textMuted, bg))
+    if len(d.hints) > 0 { drawHints(scr, f.x + 2, f.bottom() - 2, f.w - 4, &d.hints, th, bg) }
+    return d.body(f)
+}
+
+// Where a mouse press landed: on the backdrop (the dialog closes, as
+// OpenCode's does), on "esc", or inside the box.
+pub type Hit = value closed { Backdrop; Close; Inside }
+
+pub fn (d: &Dialog) hit(area: tui.Rect, bodyH: int, x: int, y: int): Hit {
+    let f = d.frame(area, bodyH)
+    if !f.contains(x, y) { return Hit.Backdrop }
+    if y == f.y + 1 && x >= f.right() - 5 && x < f.right() - 2 { return Hit.Close }
+    return Hit.Inside
+}
+
+// ---------------------------------------------------------------- busy feedback
+
+const SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+// The Braille spinner's frame for tick (OpenCode's frames; one per tick at ~12 fps).
+pub fn spinner(tick: int): &str {
+    let i = (if tick < 0 { -tick } else { tick }) % 10
+    return SPINNER[i * 3..i * 3 + 3]
+}
+
+// The pulse bar: a short bright segment sweeping left and right across
+// w cells of row y, fading at its ends from color into base (the colour
+// under it), one cell per tick. It draws "━" over what is there.
+pub fn drawPulse(scr: mut &tui.Screen, x: int, y: int, w: int, tick: int, color: tui.Rgb, base: tui.Rgb) {
+    if w <= 0 { return }
+    var seg = w / 6
+    if seg < 4 { seg = 4 }
+    if seg > w { seg = w }
+    let span = w - seg
+    var pos = 0
+    if span > 0 {
+        let p = (if tick < 0 { -tick } else { tick }) % (2 * span)
+        pos = if p <= span { p } else { 2 * span - p }
+    }
+    let half = seg / 2
+    for i in 0..seg {
+        // Full colour in the middle (one cell, or two for an even length), fading towards both ends.
+        let d = if seg % 2 == 1 { if i < half { half - i } else { i - half } } else { if i < half { half - 1 - i } else { i - half } }
+        let alpha = 255 - d * 180 / half
+        scr.put(x + pos + i, y, "━", tui.Style.fg(tui.mix(base, color, alpha)))
+    }
+}
+
+// ---------------------------------------------------------------- toasts
+
+pub type ToastKind = value closed { Info; Success; Warning; Error }
+
+// A short message in the top right corner until the caller's clock passes until.
+pub type Toast = record {
+    pub message: str
+    pub kind: ToastKind
+    pub until: int
+}
+
+pub fn (t: &Toast) visible(now: int): bool { return now < t.until }
+
+// Draws the toast at the top right of area: a panel with a rail in the
+// kind's colour and the message wrapped to at most 3 lines.
+pub fn (t: &Toast) draw(scr: mut &tui.Screen, area: tui.Rect, th: &tui.Theme) {
+    var w = tui.width(&t.message) + 4
+    if w > 50 { w = 50 }
+    if w > area.w - 2 { w = area.w - 2 }
+    if w < 6 { return }
+    var lines = tui_text.wrapText(&t.message, w - 4, tui.Style.fg(th.text))
+    while len(lines) > 3 { pop(mut &lines) }
+    let color = match t.kind {
+        ToastKind.Info { th.info }
+        ToastKind.Success { th.success }
+        ToastKind.Warning { th.warning }
+        ToastKind.Error { th.error }
+    }
+    let bg = th.solidBg(th.backgroundPanel)
+    let box = tui.Rect{x: area.right() - w - 1, y: area.y + 1, w: w, h: len(lines) + 2}
+    scr.fill(box, tui.Style.bg(bg))
+    scr.box(box, tui.Border.Rail, tui.Style.of(color, bg))
+    for i in 0..len(lines) {
+        var l = lines[i].clone()
+        l.fill = bg
+        tui_text.draw(scr, box.x + 2, box.y + 1 + i, w - 3, &l)
+    }
+}
