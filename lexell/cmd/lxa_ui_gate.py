@@ -77,7 +77,9 @@ snap busy
 expect-text The command printed hello and world.
 wait-idle 8000
 snap done
-expect-text ✓ bash: echo hello; echo world
+# The summary view folds the work into one line (design 7.7).
+expect-text ✓ ran 1 command
+expect-no-text I'll list the files.
 expect-no-text queued 1
 # T-UI-21: once the first turn ends, the session is named by a model (cleaned of quotes and Markdown).
 expect-line 0 List the project files
@@ -92,6 +94,7 @@ expect-line 0 my listing
 key ctrl+o
 wait-idle
 expect-text The user wants the files listed.
+expect-text ✓ bash: echo hello; echo world
 expect-text world
 snap detailed
 expect-frame-dump $OUT/frame.txt
@@ -109,7 +112,7 @@ CASES["queue-interrupt-ask"] = ({"agents": {"build": [
     {"text": "Working on the first prompt. This reply streams slowly so that the test can queue a prompt "
              "and then interrupt it.", "chunks": 24, "delay_ms": 150},
     {"text": "I will push now.", "calls": [{"name": "bash", "args": {"command": "git push origin main"}}]},
-    {"text": "The push was refused, so I stopped there."}]}},
+    {"text": "The push was refused, so I stopped there."}]}, "titles": {"build": [{"text": "Queue and push"}]}},
     [START + """
 run $DIR/run.sh
 wait-idle
@@ -141,7 +144,7 @@ snap ask
 type n
 expect-text The push was refused
 wait-idle
-expect-text ✗ bash: git push origin main
+expect-text ✗ ran 1 command, 1 failed
 snap answered
 resize 70 22
 wait-idle

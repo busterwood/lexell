@@ -648,7 +648,8 @@ Keys follow OpenCode's defaults where it has one, and all of them can be changed
 
 While anything runs, the screen shows that it is working and what it is doing.
 
-- **The activity line** sits directly under the prompt box. In order:
+- **The activity line** is the bottom line of the screen, under the prompt box and the
+  tasks area (section 7.12). In order:
   - a Braille spinner (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`, the same frames as OpenCode's), in the agent's
     colour
   - what is happening now, in a few words: "Thinking", "Reading lexell/lib/term.lxl",
@@ -656,9 +657,9 @@ While anything runs, the screen shows that it is working and what it is doing.
   - the time this turn has run
   - output tokens so far
   - the stop hint: `esc to interrupt`, which becomes `esc again to interrupt` once armed
-- **The pulse bar:** a thin bar along the bottom edge of the prompt box sweeps left and
-  right, as a second cue that is visible from the corner of your eye. A setting chooses
-  spinner, bar, or both (the default).
+- **No pulse bar** (the user, 2026-12-04): a bar sweeping along the prompt box's edge
+  read as part of the input area. The spinner at the bottom left, as in OpenCode, is the
+  only animation.
 - **Animation costs nothing when idle.** The UI task runs a ~12 fps tick only while an
   agent is busy. Because only changed cells are written, a tick sends a few bytes. When
   everything is idle there is no timer and no wake-up.
@@ -733,7 +734,10 @@ instant, and works on resumed and old sessions.
 - **Subagents** show as one line each under the stage that started them: their colour,
   spinner and current activity. Enter opens the subagent's own view.
 - **Text the model writes for you** (questions, the final answer) always shows in full,
-  in both views.
+  in both views. A reply followed by more tool calls in the same exchange ("I'll run the
+  tests first.") is part of the work: the summary view hides it with the calls.
+- **The tally line's mark** is ✓, ◐ while a call runs, ⊘ when one was interrupted, and ✗
+  when the last call failed (a turn that ends on a failure should not show a tick).
 - **Reasoning is hidden in this view,** except that while the model is thinking, the
   status line shows the latest line of its reasoning, dimmed and cut to one line, so you
   can see it moving.
@@ -747,6 +751,26 @@ tokens per round.
 
 A setting chooses the default view; another chooses whether reasoning streams in the
 detailed view or shows as a collapsed "thought for 12 s" line.
+
+### 7.12 The tasks area and agent views
+
+The user's request (2026-12-04), after Antigravity and OpenCode:
+- **The tasks area** sits between the prompt box and the activity line. It lists the
+  session's subagents that are working, and for 10 s those that just stopped: a spinner
+  (or ✓ ✗ ⊘) in the agent's colour, its label, what it is doing now, and its time. At
+  most four rows, then "+N more". With nothing running it takes no space.
+- **Down on an empty prompt** moves into the tasks area (Up takes back the newest queued
+  prompt, so Down is free). Up and Down move, **Enter opens** the agent's view, Delete
+  stops it, Esc returns to the prompt.
+- **An agent's view** is its own transcript, queue and prompt: what you type goes to that
+  agent (section 8: "the user can type into any agent from its view"). The header reads
+  `build › explore-1 · esc back`.
+- **Esc on an empty prompt in a subagent's view goes back** to its parent (the user's
+  choice: Esc means back, as in OpenCode's child sessions). So in a subagent's view `Esc
+  Esc` does not interrupt; `/stop` or Delete in the tasks area stops it.
+- OpenCode's keys, for reference (`packages/tui/src/config/keybind.ts`): Down toggles a
+  subagent picker, Left and Right go to the next and previous child session, Up to the
+  parent.
 
 ### 7.8 The transcript view: scrolling, reflow, jumping
 
