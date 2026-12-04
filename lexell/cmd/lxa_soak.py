@@ -15,9 +15,12 @@ its peak (VmHWM) from /proc through these phases:
 
     python3 -I lexell/cmd/lxa_soak.py [--turns N] [--subagents N] [--calls N]
                                       [--csv FILE] [--keep DIR] [--live] [--again]
-                                      [--lxa PATH] [--env NAME=VALUE]...
+                                      [--lxa PATH] [--env NAME=VALUE]... [--png DIR]
 
 --env sets a variable for lxa (LXL_THP=0, say).
+--png DIR writes screenshots (tools/ansi2png.py): with --live, one a few
+seconds into each prompt, one when it is answered, and one every 2 s of the
+fan-out; otherwise one per phase.
 --lxa runs that binary instead of building lxa from this tree (to compare
 two versions on the same workload).
 
@@ -132,6 +135,8 @@ LIVE_PROMPTS = [
     "Add a median function to calc.py with a test for it in test_calc.py, and run the tests.",
     "Use five subagents at once, one for each of calc.py, test_calc.py, README.md, notes.txt and big.txt: "
     "each reads its file and reports its line count and a one-sentence summary. Then give me a table of the five.",
+    "Start a background subagent whose only job is to run the bash command `sleep 120` and then report. Once it is running, "
+    "check on it with the agents tool, then stop it cleanly with the stop tool. Tell me what agents showed and what stop said.",
     "Show me the final calc.py.",
     "In two sentences: what would you do next in this project?",
 ]
@@ -200,6 +205,9 @@ class Tmux:
             raise RuntimeError("tmux %s: %s" % (" ".join(a), r.stderr.strip()))
         return r.stdout
 
+    def ansi(self):
+        return self("capture-pane", "-e", "-p", "-t", "t")
+
     def screen(self):
         return self("capture-pane", "-p", "-t", "t").splitlines()
 
@@ -218,6 +226,7 @@ def mem(pid):
 def main():
     args = sys.argv[1:]
     turns, subagents, calls, csv, keep, live, again, given = 200, 20, 60, None, None, False, False, None
+    png = None
     extra = {}
     while args:
         a = args.pop(0)
@@ -231,6 +240,9 @@ def main():
             csv = os.path.abspath(args.pop(0))
         elif a == "--keep":
             keep = os.path.abspath(args.pop(0))
+        elif a == "--png":
+            png = os.path.abspath(args.pop(0))
+            os.makedirs(png, exist_ok=True)
         elif a == "--live":
             live = True
         elif a == "--again":
@@ -318,6 +330,19 @@ def main():
                         raise RuntimeError("the prompt %r was not taken in 60 s" % text)
                     time.sleep(0.05)
 
+        shots = [0]
+
+        def snap(name):
+            if not png:
+                return
+            shots[0] += 1
+            base = os.path.join(png, "%02d-%s" % (shots[0], name))
+            with open(base + ".ans", "w") as f:
+                f.write(tm.ansi())
+            subprocess.run([sys.executable, "-I", os.path.join(LEXELL, "tools", "ansi2png.py"), base + ".ans", base + ".png"],
+                           capture_output=True)
+            os.remove(base + ".ans")
+
         idle(30)
         sample("start")
         if live:
@@ -328,14 +353,22 @@ def main():
                 time.sleep(1)
                 if "subagents" in p:
                     end = time.time() + 600
+                    k = 0
                     while time.time() < end:
                         sample("fan-out")
                         s_ = tm.screen()
                         if s_ and "enter send" in s_[-1]:
                             break
+                        if k % 2 == 0:
+                            snap("p%d-fanout" % (i + 1))
+                        k += 1
                         time.sleep(1)
+                else:
+                    time.sleep(2)
+                    snap("p%d-busy" % (i + 1))
                 idle(600)
                 sample("turns", "prompt %d" % (i + 1))
+                snap("p%d-done" % (i + 1))
             turns = len(LIVE_PROMPTS)
         for n in range(0 if live else turns):
             send("check part %d of the project" % n)

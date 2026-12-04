@@ -72,7 +72,8 @@ expect-text Type a prompt and press Enter.
 snap welcome
 type list the files please
 key enter
-expect-text esc esc to interrupt
+# Busy: the keys on the bottom line, the activity after the output.
+expect-text esc esc interrupt  enter queue
 snap busy
 expect-text The command printed hello and world.
 wait-idle 8000
