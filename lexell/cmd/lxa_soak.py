@@ -15,6 +15,11 @@ its peak (VmHWM) from /proc through these phases:
 
     python3 -I lexell/cmd/lxa_soak.py [--turns N] [--subagents N] [--calls N]
                                       [--csv FILE] [--keep DIR] [--live] [--again]
+                                      [--lxa PATH] [--env NAME=VALUE]...
+
+--env sets a variable for lxa (LXL_THP=0, say).
+--lxa runs that binary instead of building lxa from this tree (to compare
+two versions on the same workload).
 
 --again runs TURNS more prompts in the new session after /new: memory that
 stays level there was freed and reused, memory that climbs again was not
@@ -171,7 +176,10 @@ def script(turns, subagents, calls):
     build.append({"calls": [call("task", description=n, prompt="work on part " + n, agent="general") for n in names]})
     build.append({"text": "All %d subagents are done." % subagents})
     sub = [{"calls": [call("read", path="big.txt"), call("grep", pattern="line 2[0-9]"),
-                      call("bash", command="seq 1 500")], "repeat": calls // 3},
+                      call("bash", command="seq 1 500")], "repeat": calls // 3,
+            # Each reply streams over about 0.4 s, as a model's would, so the
+            # agents are waiting on replies at the same time.
+            "text": "Checking the next piece.", "chunks": 4, "delay_ms": 100},
            {"text": "Part done: everything checked."}]
     summaries = [{"text": "The session so far (summary %d): many turns of checks, all fine." % i} for i in range(500)]
     s = {"agents": {"build": build}, "summaries": {"build": summaries},
@@ -209,7 +217,8 @@ def mem(pid):
 
 def main():
     args = sys.argv[1:]
-    turns, subagents, calls, csv, keep, live, again = 200, 20, 60, None, None, False, False
+    turns, subagents, calls, csv, keep, live, again, given = 200, 20, 60, None, None, False, False, None
+    extra = {}
     while args:
         a = args.pop(0)
         if a == "--turns":
@@ -226,6 +235,11 @@ def main():
             live = True
         elif a == "--again":
             again = True
+        elif a == "--lxa":
+            given = os.path.abspath(args.pop(0))
+        elif a == "--env":
+            k, _, v = args.pop(0).partition("=")
+            extra[k] = v
         else:
             sys.exit(__doc__)
     work = tempfile.mkdtemp(prefix="lxa_soak_")
@@ -233,10 +247,11 @@ def main():
     tm = Tmux(sock)
     samples = []
     try:
-        exe = os.path.join(work, "lxa")
-        r = subprocess.run([LXLC, os.path.join(HERE, "lxa.lxl"), "-O", "-o", exe], capture_output=True, text=True)
-        if r.returncode != 0:
-            sys.exit("build failed:\n" + r.stdout + r.stderr)
+        exe = given or os.path.join(work, "lxa")
+        if not given:
+            r = subprocess.run([LXLC, os.path.join(HERE, "lxa.lxl"), "-O", "-o", exe], capture_output=True, text=True)
+            if r.returncode != 0:
+                sys.exit("build failed:\n" + r.stdout + r.stderr)
         proj = os.path.join(work, "proj")
         os.makedirs(proj)
         with open(os.path.join(proj, "big.txt"), "w") as f:
@@ -246,6 +261,7 @@ def main():
             f.write(LIVE_CONFIG if live else CONFIG)
         env = {"HOME": work, "XDG_CONFIG_HOME": work, "XDG_DATA_HOME": work, "LXA_CONFIG": work + "/config.yaml",
                "LXA_DB": work + "/lxa.db", "TERM": "xterm-256color", "PATH": "/usr/bin:/bin"}
+        env.update(extra)
         if live:
             for name, text in LIVE_FILES.items():
                 with open(os.path.join(proj, name), "w") as f:
@@ -280,9 +296,27 @@ def main():
                 time.sleep(0.15)
             raise RuntimeError("not idle after %d s:\n%s" % (timeout, "\n".join(tm.screen())))
 
+        def prompts():
+            r = subprocess.run(["sqlite3", work + "/lxa.db", "SELECT count(*) FROM entry WHERE role = 'user' AND kind = 'text'"],
+                               capture_output=True, text=True)
+            try:
+                return int(r.stdout.strip() or "0")
+            except ValueError:
+                return -1
+
         def send(text):
+            # A prompt counts as taken once the store has it: waiting for the
+            # screen alone raced (a still screen before lxa showed it busy
+            # looked idle, so prompts were sent while it worked, and queued).
+            before = prompts() if not text.startswith("/") else None
             tm("send-keys", "-t", "t", "-l", text)
             tm("send-keys", "-t", "t", "Enter")
+            if before is not None:
+                end = time.time() + 60
+                while prompts() <= before:
+                    if time.time() > end:
+                        raise RuntimeError("the prompt %r was not taken in 60 s" % text)
+                    time.sleep(0.05)
 
         idle(30)
         sample("start")
