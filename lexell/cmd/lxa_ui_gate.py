@@ -36,6 +36,7 @@ CONFIG = """providers:
     api_key: dummy
     models:
       m: {context: 200000}
+      m2: {name: Model Two, context: 64000, thinking: {style: effort}}
 model: test/m
 permissions:
   bash:
@@ -204,6 +205,63 @@ wait-idle 8000
 expect-line 0 Session one
 snap resumed
 expect-frame-dump $OUT/frame.txt
+key ctrl+c
+key ctrl+c
+expect-exit 0
+expect-modes-reset
+"""])
+
+
+# T-UI-26..30: / completion (filter, Tab completes, Enter runs), the model
+# picker, the thinking picker, Tab cycles the main agent and a new session
+# starts with the one chosen.
+CASES["pickers"] = ({"agents": {"plan": [{"text": "Planning only."}], "build": [{"text": "Building."}]},
+                     "titles": {"plan": [{"text": "Plan the work"}]}}, [START + """
+run $DIR/run.sh
+wait-idle
+type /mo
+expect-text /model [REF]
+expect-text choose the model
+expect-no-text /quit
+snap completion
+key tab
+expect-no-text choose the model
+key enter
+expect-text Models
+expect-text Model Two
+snap models
+key down
+key enter
+expect-text build · m2
+type /thi
+key enter
+expect-text Thinking
+snap thinking
+key esc
+expect-no-text xhigh
+type /thinking low
+key enter
+expect-text build · m2 · low
+key ctrl+t
+expect-text build · m2 · medium
+key tab
+expect-text plan · m2 · medium
+type plan the work
+key enter
+expect-text Planning only.
+wait-idle 8000
+expect-line 0 Plan the work
+expect-text plan · m2 · medium
+key tab
+expect-text build · m2 · medium
+# /help lists the commands; Enter on one that takes words puts it in the prompt.
+type /he
+key enter
+expect-text /resume [ID]
+expect-text set the session's title
+snap help
+key esc
+expect-no-text set the session's title
 key ctrl+c
 key ctrl+c
 expect-exit 0
