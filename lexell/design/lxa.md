@@ -326,7 +326,15 @@ ChatGPT plan can stand in for an OpenAI API key: `lxa login chatgpt` (`cmd/lxa_s
 
 **Google:** OpenCode's "Sign in with Google (AI Ultra)" uses OpenCode's own
 Google-allowlisted OAuth client. lxa has no such client and does not borrow OpenCode's,
-so Gemini is used with an API key.
+so Gemini is used with an API key, through Google's OpenAI-compatible endpoint
+(`https://generativelanguage.googleapis.com/v1beta/openai`, `api: chat`, thinking style
+`effort`). Gemini 3 and later put a thought signature on tool calls
+(`extra_content.google.thought_signature`) and answer 400 when a call comes back without
+it. So a tool call part keeps the provider's `extra_content` as given (`Part.ToolCall.extra`,
+stored with the call), and lib/openai writes it back on the call. Google's dummy signature
+(`skip_thought_signature_validator`) is not used: Google calls it a last resort that
+lowers the model's quality. Gemini streams each tool call whole and without `index`; a
+piece without an index that has an id is the next call (lib/openai's ChatParser).
 
 ## 4. Storage: one SQLite database
 

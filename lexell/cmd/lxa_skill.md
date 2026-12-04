@@ -122,6 +122,23 @@ Ask the user to run that themselves. Do not ask them to paste a key into the cha
 terminal (it opens the browser; they allow lxa to use their plan). lxa then has a
 provider `chatgpt` with the models their plan allows: `/model chatgpt/MODEL`. It needs no
 config; `lxa logout chatgpt` signs out. The tokens stay in the keyring.
+
+**Gemini** takes an API key (from Google AI Studio), through Google's OpenAI-compatible
+endpoint. The user stores the key with `secret-tool store --label "lxa gemini" service lxa
+provider gemini`, then the config has:
+
+```yaml
+providers:
+  gemini:
+    api: chat
+    base_url: https://generativelanguage.googleapis.com/v1beta/openai
+    api_key: { command: [secret-tool, lookup, service, lxa, provider, gemini] }
+    models:
+      gemini-3.5-flash-lite: { context: 1048576, thinking: { style: effort } }
+```
+
+Take the model ids and context sizes from Google's model list. lxa keeps the thought
+signatures Gemini puts on tool calls and sends them back, as Gemini requires.
 The `/connect` dialog does all of this too: provider, key, models.
 
 ## Agents
