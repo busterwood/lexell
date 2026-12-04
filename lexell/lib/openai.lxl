@@ -13,58 +13,128 @@
 //     }
 //
 // The request body is written straight from the borrowed messages, with no
-// JSON tree. Deltas come as they are parsed: text, reasoning (the field the
-// server uses for it, reasoning_content by default), pieces of tool calls,
-// usage and the finish reason. Options.timeoutMs of http does not apply:
-// connectTimeoutMs bounds the time to the reply's head, and idleTimeoutMs
-// the longest silence between bytes of the stream, however long it runs.
+// JSON tree; a caller with messages of its own writes them one at a time
+// into a Body (newBody, add, end) and sends that with streamBody. Deltas
+// come as they are parsed: text, reasoning (the field the server uses for
+// it, reasoning_content by default), pieces of tool calls, usage and the
+// finish reason. Each event is parsed and dropped, so nothing grows with
+// the length of the stream.
+//
+// Timeouts: Options.timeoutMs of http does not apply. connectTimeoutMs
+// bounds the time to the reply's head, and idleTimeoutMs the longest silence
+// between bytes of the stream, however long it runs.
+//
+// Retries: a 429, a 5xx, or a connection that fails before the reply has
+// given the caller anything is sent again, up to maxAttempts tries in all.
+// The wait honours the server's Retry-After (or retry-after-ms); without
+// one it starts at retryBaseMs and doubles. A Retry-After longer than
+// maxRetryAfterMs ends the retries at once: the error carries it, for the
+// caller to decide. Once next has given a delta nothing is sent again, and
+// the request body is dropped then.
+//
+// Cancelling the task stops the stream: the call parked in it gives an
+// error of kind Cancelled, and dropping the Stream closes its connection.
 import "http"
 import "json"
 import "sse"
+import "strings"
 import "task"
+import "time"
 
-// Where to send requests and how long to wait.
+// Where to send requests, how long to wait, and how often to try.
 pub type Config = record {
     pub baseUrl: str           // up to the API root: "https://api.deepseek.com", "http://127.0.0.1:8000/v1"
     pub apiKey: str            // sent as a bearer token; "" sends none
     pub reasoningField: str    // the delta and message field for reasoning text
     pub connectTimeoutMs: int  // until the reply head has arrived
     pub idleTimeoutMs: int     // the longest gap between bytes of a streamed reply
+    pub maxAttempts: int       // tries of one request, the first included (1: no retries)
+    pub retryBaseMs: int       // the first wait between tries without a Retry-After; it doubles
+    pub retryMaxMs: int        // the longest such wait
+    pub maxRetryAfterMs: int   // the longest Retry-After honoured; a longer one ends the retries
+    pub streamOptions: bool    // send stream_options {include_usage: true} (some servers reject it)
 }
 
-// baseUrl and apiKey with reasoning_content, 60 s to the head and 120 s of silence.
+// baseUrl and apiKey with reasoning_content, 60 s to the head, 120 s of
+// silence, 4 tries waiting 1 s, 2 s, 4 s (at most 20 s each, or a
+// Retry-After up to 60 s), and stream_options sent.
 pub fn config(baseUrl: &str, apiKey: &str): Config {
     var b = baseUrl.clone()
     while len(b) > 0 && b[len(b) - 1] == '/' { b = b[0..len(b) - 1].clone() }
     return Config{baseUrl: b, apiKey: apiKey.clone(), reasoningField: "reasoning_content",
-        connectTimeoutMs: 60000, idleTimeoutMs: 120000}
+        connectTimeoutMs: 60000, idleTimeoutMs: 120000, maxAttempts: 4, retryBaseMs: 1000, retryMaxMs: 20000,
+        maxRetryAfterMs: 60000, streamOptions: true}
 }
 
-// What went wrong.
-pub type Kind = value closed { Http; Status; Protocol; Idle; Cancelled }
+// What went wrong: the server could not be reached or the connection
+// failed (Http), it answered with an error status (Status), its reply made
+// no sense (Protocol), it reported an error inside the stream (Server), it
+// went silent for longer than idleTimeoutMs (Idle), or the task was
+// cancelled or its deadline passed (Cancelled).
+pub type Kind = value closed { Http; Status; Protocol; Server; Idle; Cancelled }
 
 pub fn (k: Kind) toStr(): str {
     return match k {
         Kind.Http { "http" }
         Kind.Status { "status" }
         Kind.Protocol { "protocol" }
+        Kind.Server { "server" }
         Kind.Idle { "idle" }
         Kind.Cancelled { "cancelled" }
     }
 }
 
 // An error: its kind, the HTTP status for Status (else 0), and a message
-// (for Status, the server's own message when it sent one).
+// (for Status, the server's own message when it sent one). retryable says
+// whether waiting and sending again may work (a rate limit, an overloaded
+// server, a dropped connection, a stall); retryAfterMs is the wait the
+// server asked for, or -1. attempts counts the tries made.
 pub type Error = record {
     pub kind: Kind
     pub status: int
     pub msg: str
+    pub retryable: bool
+    pub retryAfterMs: int
+    pub attempts: int
 }
 
-// "openai: status 401: Authentication Fails"
+fn newError(kind: Kind, msg: &str, retryable: bool): Error {
+    return Error{kind: kind, status: 0, msg: msg.clone(), retryable: retryable, retryAfterMs: -1, attempts: 1}
+}
+
+// A sentence for the user: "HTTP 401 Unauthorized (check the API key):
+// Authentication Fails", "the server sent nothing for 120 s", ... with
+// "(after 4 attempts)" when it was tried more than once.
 pub fn (e: &Error) toStr(): str {
-    if e.kind == Kind.Status { return "openai: status " + e.status.toStr() + ": " + e.msg }
-    return "openai: " + e.kind.toStr() + ": " + e.msg
+    var s = match e.kind {
+        Kind.Status { "HTTP " + e.status.toStr() + statusHint(e.status) }
+        Kind.Http { "network error" }
+        Kind.Protocol { "the server's reply makes no sense" }
+        Kind.Server { "the server failed the reply" }
+        Kind.Idle { "the server went silent" }
+        Kind.Cancelled { "cancelled" }
+    }
+    if len(e.msg) > 0 { s += ": " + e.msg }
+    if e.attempts > 1 { s += " (after " + e.attempts.toStr() + " attempts)" }
+    return s
+}
+
+// The reason phrase of a status, with what the user can do about it.
+fn statusHint(code: int): str {
+    if code == 400 { return " Bad Request" }
+    if code == 401 { return " Unauthorized (check the API key)" }
+    if code == 402 { return " Payment Required (check the account's balance)" }
+    if code == 403 { return " Forbidden (the key may not use this model)" }
+    if code == 404 { return " Not Found (check base_url and the model name)" }
+    if code == 408 { return " Request Timeout" }
+    if code == 413 { return " Payload Too Large (the conversation is too long)" }
+    if code == 422 { return " Unprocessable Entity" }
+    if code == 429 { return " Too Many Requests (rate limited)" }
+    if code == 500 { return " Internal Server Error" }
+    if code == 502 { return " Bad Gateway" }
+    if code == 503 { return " Service Unavailable (the server is overloaded)" }
+    if code == 504 { return " Gateway Timeout" }
+    return ""
 }
 
 // One call of a tool the model asked for, or one before it, sent back.
@@ -141,8 +211,327 @@ pub fn newClient(cfg: Config): Client {
 
 pub fn (c: &Client) cfg(): &Config { return &c.cfg }
 
+// ---------------------------------------------------------------- sending, with retries
+
+// A request with its headers, for the base URL's path.
+fn (c: &Client) request(method: &str, path: &str, body: str): http.Request {
+    var rq = http.request(method, c.cfg.baseUrl + path)
+    if len(body) > 0 { rq.header("Content-Type", "application/json") }
+    rq.header("Accept", if method == "POST" { "text/event-stream" } else { "application/json" })
+    if len(c.cfg.apiKey) > 0 { rq.header("Authorization", "Bearer " + c.cfg.apiKey) }
+    rq.body = body
+    return rq
+}
+
+// What a retry loop needs of the Config.
+type Policy = value record {
+    connectMs: int
+    maxAttempts: int
+    baseMs: int
+    maxMs: int
+    maxAfterMs: int
+}
+
+fn (c: &Client) policy(): Policy {
+    return Policy{connectMs: c.cfg.connectTimeoutMs, maxAttempts: c.cfg.maxAttempts, baseMs: c.cfg.retryBaseMs,
+        maxMs: c.cfg.retryMaxMs, maxAfterMs: c.cfg.maxRetryAfterMs}
+}
+
+// Sends rq until its reply head says 200, waiting between tries as the
+// policy says; attempts counts the tries (it may already hold earlier ones).
+fn open(hc: &http.Client, rq: &http.Request, p: Policy, attempts: mut &int): Result[http.Response, Error] {
+    while true {
+        attempts += 1
+        var e = match tryOnce(hc, rq, p.connectMs) {
+            Ok(r) { return Ok(r) }
+            Err(e) { e }
+        }
+        e.attempts = attempts
+        let wait = waitBefore(&e, p, attempts)
+        if wait < 0 { return Err(e) }
+        try pause(wait, &e)
+    }
+    return Err(newError(Kind.Http, "unreachable", false))
+}
+
+// One try: the reply when its status is 200, else the error it makes.
+fn tryOnce(hc: &http.Client, rq: &http.Request, connectMs: int): Result[http.Response, Error] {
+    let start = time.monotonicNs()
+    let sent = task.within(connectMs, fn(): Result[http.Response, http.Error] { return hc.send(rq) })
+    if sent.isErr() {
+        let e = sent.unwrapErr()
+        let waited = (time.monotonicNs() - start) / 1000000
+        if e.kind == http.Kind.Timeout && waited < connectMs - 10 {
+            return Err(newError(Kind.Cancelled, "the caller's deadline passed", false))
+        }
+        return Err(fromHttp(&e, true))
+    }
+    var resp = sent.unwrap()
+    if resp.status == 200 { return Ok(resp) }
+    let status = resp.status
+    let after = retryAfter(&resp)
+    let text = readBody(mut &resp, 65536, connectMs).unwrapOr("")
+    var e = newError(Kind.Status, &(serverMessage(&text)), status == 408 || status == 429 || (status >= 500 && status != 501))
+    e.status = status
+    e.retryAfterMs = after
+    return Err(e)
+}
+
+// The body of r, at most limit bytes (the rest is left unread), within ms.
+fn readBody(r: mut &http.Response, limit: int, ms: int): Result[str, http.Error] {
+    return task.within(ms, fn(): Result[str, http.Error] {
+        var out = ""
+        var buf = array(8192, byte(0))
+        while len(out) < limit {
+            let n = try r.read(mut &buf)
+            if n == 0 { break }
+            out += strFromBytes(&buf[0..n])
+        }
+        return Ok(out)
+    })
+}
+
+// How long to wait before trying again after e, the attempts-th try; -1: do not.
+fn waitBefore(e: &Error, p: Policy, attempts: int): int {
+    if !e.retryable || e.kind == Kind.Idle || attempts >= p.maxAttempts { return -1 }
+    if e.retryAfterMs >= 0 { return if e.retryAfterMs > p.maxAfterMs { -1 } else { e.retryAfterMs } }
+    var w = p.baseMs
+    for i in 1..attempts {
+        if w >= p.maxMs { break }
+        w *= 2
+    }
+    return if w > p.maxMs { p.maxMs } else { w }
+}
+
+// Sleeps ms before a retry; a cancellation (or a deadline) on the way ends it with an error.
+fn pause(ms: int, after: &Error): Result[Unit, Error] {
+    match task.sleep(ms) {
+        Ok(_) { return Ok(Unit{}) }
+        Err(c) {
+            var e = newError(Kind.Cancelled, &(c.toStr() + " while waiting to retry after: " + after.toStr()), false)
+            e.attempts = after.attempts
+            return Err(e)
+        }
+    }
+}
+
+// The wait a reply asks for: retry-after-ms (OpenAI's), else Retry-After
+// as seconds or an HTTP date; -1 when there is none or it does not parse.
+fn retryAfter(r: &http.Response): int {
+    match r.header("retry-after-ms") {
+        Some(v) {
+            match strings.parseInt(&(strings.trim(v))) {
+                Ok(n) { if n >= 0 { return n } }
+                Err(_) {}
+            }
+        }
+        None {}
+    }
+    match r.header("Retry-After") {
+        Some(v) { return parseRetryAfter(v, time.unixSeconds()) }
+        None {}
+    }
+    return -1
+}
+
+// Retry-After's value in milliseconds: delay-seconds, or an IMF-fixdate
+// ("Wed, 21 Oct 2026 07:28:00 GMT") taken against now (Unix seconds).
+pub fn parseRetryAfter(v: &str, now: int): int {
+    let t = strings.trim(v)
+    match strings.parseInt(&t) {
+        Ok(n) { return if n >= 0 { n * 1000 } else { -1 } }
+        Err(_) {}
+    }
+    // "Www, DD Mon YYYY HH:MM:SS GMT"
+    if len(t) != 29 || t[3] != ',' || !strings.endsWith(&t, " GMT") { return -1 }
+    let day = digits(&t, 5, 2)
+    let mon = strings.indexOf("JanFebMarAprMayJunJulAugSepOctNovDec", t[8..11], 0)
+    let year = digits(&t, 12, 4)
+    let hh = digits(&t, 17, 2)
+    let mm = digits(&t, 20, 2)
+    let ss = digits(&t, 23, 2)
+    if day < 1 || mon < 0 || mon % 3 != 0 || year < 1970 || hh < 0 || mm < 0 || ss < 0 { return -1 }
+    let at = daysFromCivil(year, mon / 3 + 1, day) * 86400 + hh * 3600 + mm * 60 + ss
+    return if at <= now { 0 } else { (at - now) * 1000 }
+}
+
+// The n decimal digits of s at i as a number, or -1.
+fn digits(s: &str, i: int, n: int): int {
+    var v = 0
+    for k in i..i + n {
+        if s[k] < '0' || s[k] > '9' { return -1 }
+        v = v * 10 + int(s[k] - '0')
+    }
+    return v
+}
+
+// Days from 1970-01-01 to y-m-d (proleptic Gregorian).
+fn daysFromCivil(y0: int, m: int, d: int): int {
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = y / 400
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146097 + doe - 719468
+}
+
+// An http error as ours. Before the head (connecting, sending, waiting)
+// and while reading the body, a refused or dropped connection may go
+// better on another try; a bad URL or a TLS failure will not.
+fn fromHttp(e: &http.Error, beforeHead: bool): Error {
+    let k = e.kind
+    if k == http.Kind.Cancelled { return newError(Kind.Cancelled, &(e.toStr()), false) }
+    if k == http.Kind.Timeout && beforeHead {
+        return newError(Kind.Http, &("no reply head in time: " + e.toStr()), true)
+    }
+    let transient = k == http.Kind.Connect || k == http.Kind.Dns || k == http.Kind.Io || (k == http.Kind.Protocol && !beforeHead)
+    let what = if beforeHead { "cannot reach the server: " } else { "the connection broke during the reply: " }
+    return newError(Kind.Http, &(what + e.toStr()), transient)
+}
+
+// ---------------------------------------------------------------- the request body
+
+// A request body being written message by message, for callers whose
+// messages are not []Message: newBody, add each, then end. Each message is
+// written as it is added, so only the body's text is kept.
+pub type Body = record {
+    w: json.ByteWriter
+    n: int
+    reasoningField: str
+}
+
+// Starts the body: model, stream (with usage when Config.streamOptions), and the messages array.
+pub fn newBody(cfg: &Config, model: &str): Body {
+    var w = json.newByteWriter(4096)
+    w.writeRaw("{\"model\":")
+    w.writeQuoted(model)
+    w.writeRaw(",\"stream\":true")
+    if cfg.streamOptions { w.writeRaw(",\"stream_options\":{\"include_usage\":true}") }
+    w.writeRaw(",\"messages\":[")
+    return Body{w: w, n: 0, reasoningField: cfg.reasoningField.clone()}
+}
+
+// Adds one message.
+pub fn (b: mut &Body) add(m: &Message) {
+    if b.n > 0 { b.w.writeByte(',') }
+    b.n += 1
+    writeMessage(mut &b.w, &b.reasoningField, m)
+}
+
+// Ends the body: tools, max_tokens when maxTokens > 0, then params as given.
+pub fn (var b: Body) end(tools: &[Tool], params: &[Param], maxTokens: int): str {
+    b.w.writeByte(']')
+    if len(tools) > 0 {
+        b.w.writeRaw(",\"tools\":[")
+        for i in 0..len(tools) {
+            if i > 0 { b.w.writeByte(',') }
+            b.w.writeRaw("{\"type\":\"function\",\"function\":{\"name\":")
+            b.w.writeQuoted(&tools[i].name)
+            b.w.writeRaw(",\"description\":")
+            b.w.writeQuoted(&tools[i].description)
+            b.w.writeRaw(",\"parameters\":")
+            b.w.writeRaw(&tools[i].parameters)
+            b.w.writeRaw("}}")
+        }
+        b.w.writeByte(']')
+    }
+    if maxTokens > 0 {
+        b.w.writeRaw(",\"max_tokens\":")
+        b.w.writeInt(maxTokens)
+    }
+    for p in params {
+        b.w.writeByte(',')
+        b.w.writeQuoted(&p.name)
+        b.w.writeByte(':')
+        b.w.writeRaw(&p.json)
+    }
+    b.w.writeByte('}')
+    return b.w.toStr()
+}
+
+// The request body: model, stream with usage, messages, tools, max_tokens, then params.
+pub fn requestBody(cfg: &Config, model: &str, messages: &[Message], tools: &[Tool], params: &[Param],
+        maxTokens: int): str {
+    var b = newBody(cfg, model)
+    for m in messages { b.add(m) }
+    return b.end(tools, params, maxTokens)
+}
+
+fn writeMessage(w: mut &json.ByteWriter, reasoningField: &str, m: &Message) {
+    w.writeRaw("{\"role\":")
+    w.writeQuoted(&m.role)
+    w.writeRaw(",\"content\":")
+    if len(m.content) == 0 && len(m.toolCalls) > 0 {
+        w.writeRaw("null")
+    } else {
+        w.writeQuoted(&m.content)
+    }
+    if len(m.reasoning) > 0 {
+        w.writeByte(',')
+        w.writeQuoted(reasoningField)
+        w.writeByte(':')
+        w.writeQuoted(&m.reasoning)
+    }
+    if len(m.toolCalls) > 0 {
+        w.writeRaw(",\"tool_calls\":[")
+        for i in 0..len(m.toolCalls) {
+            if i > 0 { w.writeByte(',') }
+            let tc = &m.toolCalls[i]
+            w.writeRaw("{\"id\":")
+            w.writeQuoted(&tc.id)
+            w.writeRaw(",\"type\":\"function\",\"function\":{\"name\":")
+            w.writeQuoted(&tc.name)
+            w.writeRaw(",\"arguments\":")
+            w.writeQuoted(&tc.arguments)
+            w.writeRaw("}}")
+        }
+        w.writeByte(']')
+    }
+    if len(m.toolCallId) > 0 {
+        w.writeRaw(",\"tool_call_id\":")
+        w.writeQuoted(&m.toolCallId)
+    }
+    w.writeByte('}')
+}
+
+// ---------------------------------------------------------------- models
+
+// The ids of the models the server offers (GET /models), in its order.
+pub fn (c: &Client) models(): Result[[]str, Error] {
+    let rq = c.request("GET", "/models", "")
+    var attempts = 0
+    var resp = try open(&c.hc, &rq, c.policy(), mut &attempts)
+    let text = match readBody(mut &resp, 16 << 20, c.cfg.connectTimeoutMs) {
+        Ok(t) { t }
+        Err(e) { return Err(fromHttp(&e, false)) }
+    }
+    let j = match json.parse(&text) {
+        Ok(v) { v }
+        Err(e) { return Err(newError(Kind.Protocol, &("the model list is not JSON: " + e.toStr()), false)) }
+    }
+    var ids: []str = []
+    match j.get("data") {
+        Some(d) {
+            for i in 0..d.size() {
+                let id = strField(&(d.item(i)), "id")
+                if len(id) > 0 { append(mut &ids, id) }
+            }
+        }
+        None { return Err(newError(Kind.Protocol, "the model list has no data array", false)) }
+    }
+    return Ok(ids)
+}
+
+// ---------------------------------------------------------------- streaming
+
 // A reply being streamed: call next until it gives None.
 pub type Stream = record {
+    hc: http.Client
+    rq: http.Request        // its body is kept for a retry until the first delta is given
+    p: Policy
+    attempts: int
+    given: bool             // a delta has been given: no more retries
     resp: http.Response
     dec: sse.Decoder
     buf: []byte
@@ -158,26 +547,21 @@ pub type Stream = record {
 // stream once the reply's head has arrived with status 200.
 pub fn (c: &Client) stream(model: &str, messages: &[Message], tools: &[Tool], params: &[Param],
         maxTokens: int): Result[Stream, Error] {
-    var rq = http.request("POST", c.cfg.baseUrl + "/chat/completions")
-    rq.header("Content-Type", "application/json")
-    rq.header("Accept", "text/event-stream")
-    if len(c.cfg.apiKey) > 0 { rq.header("Authorization", "Bearer " + c.cfg.apiKey) }
-    rq.body = requestBody(&c.cfg, model, messages, tools, params, maxTokens)
-    let sent = task.within(c.cfg.connectTimeoutMs, fn(): Result[http.Response, http.Error] {
-        return c.hc.send(&rq)
-    })
-    var resp = match sent {
-        Ok(r) { r }
-        Err(e) { return Err(fromHttp(&e)) }
-    }
-    if resp.status != 200 {
-        let status = resp.status
-        let text = resp.text().unwrapOr("")
-        return Err(Error{kind: Kind.Status, status: status, msg: serverMessage(&text)})
-    }
-    return Ok(Stream{resp: resp, dec: sse.newDecoder(), buf: array(16384, byte(0)), pending: [], pi: 0,
-        done: false, idleMs: c.cfg.idleTimeoutMs, reasoningField: c.cfg.reasoningField.clone()})
+    return c.streamBody(requestBody(&c.cfg, model, messages, tools, params, maxTokens))
 }
+
+// stream for a body written with newBody (or requestBody).
+pub fn (c: &Client) streamBody(body: str): Result[Stream, Error] {
+    let rq = c.request("POST", "/chat/completions", body)
+    var attempts = 0
+    let resp = try open(&c.hc, &rq, c.policy(), mut &attempts)
+    return Ok(Stream{hc: c.hc.share(), rq: rq, p: c.policy(), attempts: attempts, given: false, resp: resp,
+        dec: sse.newDecoder(), buf: array(16384, byte(0)), pending: [], pi: 0, done: false,
+        idleMs: c.cfg.idleTimeoutMs, reasoningField: c.cfg.reasoningField.clone()})
+}
+
+// The tries made so far (1 when the first one worked).
+pub fn (s: &Stream) attempts(): int { return s.attempts }
 
 // The next piece of the reply, or None at its end.
 pub fn (s: mut &Stream) next(): Result[Option[Delta], Error] {
@@ -185,6 +569,10 @@ pub fn (s: mut &Stream) next(): Result[Option[Delta], Error] {
         if s.pi < len(s.pending) {
             let d = replace(mut &s.pending[s.pi], Delta.Text(""))
             s.pi += 1
+            if !s.given {
+                s.given = true
+                s.rq.body = ""
+            }
             return Ok(Some(d))
         }
         if s.pi > 0 {
@@ -199,17 +587,36 @@ pub fn (s: mut &Stream) next(): Result[Option[Delta], Error] {
             }
             None {}
         }
-        let n = try s.fill()
-        if n == 0 {
-            // The body ended without [DONE]: whatever was complete has been given.
-            s.done = true
+        match s.fill() {
+            Ok(n) {
+                // The body ended without [DONE]: whatever was complete has been given.
+                if n == 0 { s.done = true }
+            }
+            Err(e) { try s.retry(e) }
         }
     }
     return Ok(None)
 }
 
+// After e while reading the body: when nothing has been given yet and e may
+// go better on another try, waits and sends the request again; else e.
+fn (s: mut &Stream) retry(var e: Error): Result[Unit, Error] {
+    e.attempts = s.attempts
+    if s.given { return Err(e) }
+    let wait = waitBefore(&e, s.p, s.attempts)
+    if wait < 0 { return Err(e) }
+    try pause(wait, &e)
+    s.resp = try open(&s.hc, &s.rq, s.p, mut &s.attempts)
+    s.dec = sse.newDecoder()
+    s.pending = []
+    s.pi = 0
+    s.done = false
+    return Ok(Unit{})
+}
+
 // Reads the next bytes of the body into the decoder, waiting at most idleMs.
 fn (s: mut &Stream) fill(): Result[int, Error] {
+    let start = time.monotonicNs()
     let got = task.within(s.idleMs, fn(): Result[int, http.Error] { return s.resp.read(mut &s.buf) })
     match got {
         Ok(n) {
@@ -218,11 +625,20 @@ fn (s: mut &Stream) fill(): Result[int, Error] {
         }
         Err(e) {
             if e.kind == http.Kind.Timeout {
-                return Err(Error{kind: Kind.Idle, status: 0, msg: "no bytes for " + s.idleMs.toStr() + " ms"})
+                // Ours, or an earlier deadline of the caller's (the earlier one wins).
+                if (time.monotonicNs() - start) / 1000000 >= s.idleMs - 10 {
+                    return Err(newError(Kind.Idle, &("the server sent nothing for " + seconds(s.idleMs)), true))
+                }
+                return Err(newError(Kind.Cancelled, "the caller's deadline passed", false))
             }
-            return Err(fromHttp(&e))
+            return Err(fromHttp(&e, false))
         }
     }
+}
+
+fn seconds(ms: int): str {
+    if ms % 1000 == 0 { return (ms / 1000).toStr() + " s" }
+    return ms.toStr() + " ms"
 }
 
 // Turns one event's data into deltas on s.pending.
@@ -233,16 +649,20 @@ fn (s: mut &Stream) event(data: &str): Result[Unit, Error] {
     }
     let j = match json.parse(data) {
         Ok(v) { v }
-        Err(e) { return Err(Error{kind: Kind.Protocol, status: 0, msg: "bad event: " + e.toStr()}) }
+        Err(e) { return Err(newError(Kind.Protocol, &("an event is not JSON: " + e.toStr()), false)) }
     }
     match j.get("error") {
-        Some(e) { return Err(Error{kind: Kind.Protocol, status: 0, msg: errorText(e)}) }
+        Some(e) {
+            var err = newError(Kind.Server, &(if e.isObject() { errorText(e) } else { e.asStr().unwrapOr(e.toStr()) }), false)
+            err.attempts = s.attempts
+            return Err(err)
+        }
         None {}
     }
     match j.get("choices") {
         Some(cs) {
             if cs.size() > 0 {
-                let c0 = cs.at(0).unwrap()
+                let c0 = cs.item(0)
                 match c0.get("delta") {
                     Some(d) { s.delta(d) }
                     None {}
@@ -275,8 +695,12 @@ fn (s: mut &Stream) delta(d: &json.Json) {
     match d.get("tool_calls") {
         Some(tcs) {
             for i in 0..tcs.size() {
-                let tc = tcs.at(i).unwrap()
-                let index = intField(&tc, "index")
+                let tc = tcs.item(i)
+                // A server that leaves index out numbers its calls by position.
+                let index = match tc.get("index") {
+                    Some(v) { v.asInt().unwrapOr(i) }
+                    None { i }
+                }
                 var name = ""
                 var args = ""
                 match tc.get("function") {
@@ -329,7 +753,8 @@ fn errorText(e: &json.Json): str {
     return if len(m) > 0 { m } else { e.toStr() }
 }
 
-// The message in an error reply's body ({"error": {"message": ...}}), else the body itself, cut short.
+// The message in an error reply's body ({"error": {"message": ...}},
+// {"error": "..."} or {"message": ...}), else the body itself, cut short.
 fn serverMessage(body: &str): str {
     match json.parse(body) {
         Ok(j) {
@@ -337,90 +762,11 @@ fn serverMessage(body: &str): str {
                 Some(e) { return if e.isObject() { errorText(e) } else { e.asStr().unwrapOr(e.toStr()) } }
                 None {}
             }
+            let m = strField(&j, "message")
+            if len(m) > 0 { return m }
         }
         Err(_) {}
     }
-    return if len(body) > 500 { body[0..500].clone() } else { body.clone() }
-}
-
-fn fromHttp(e: &http.Error): Error {
-    let k = if e.kind == http.Kind.Cancelled { Kind.Cancelled } else { Kind.Http }
-    return Error{kind: k, status: 0, msg: e.toStr()}
-}
-
-// The request body: model, stream with usage, messages, tools, max_tokens, then params.
-pub fn requestBody(cfg: &Config, model: &str, messages: &[Message], tools: &[Tool], params: &[Param],
-        maxTokens: int): str {
-    var w = json.newByteWriter(4096)
-    w.writeRaw("{\"model\":")
-    w.writeQuoted(model)
-    w.writeRaw(",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[")
-    for i in 0..len(messages) {
-        if i > 0 { w.writeByte(',') }
-        writeMessage(mut &w, cfg, &messages[i])
-    }
-    w.writeByte(']')
-    if len(tools) > 0 {
-        w.writeRaw(",\"tools\":[")
-        for i in 0..len(tools) {
-            if i > 0 { w.writeByte(',') }
-            w.writeRaw("{\"type\":\"function\",\"function\":{\"name\":")
-            w.writeQuoted(&tools[i].name)
-            w.writeRaw(",\"description\":")
-            w.writeQuoted(&tools[i].description)
-            w.writeRaw(",\"parameters\":")
-            w.writeRaw(&tools[i].parameters)
-            w.writeRaw("}}")
-        }
-        w.writeByte(']')
-    }
-    if maxTokens > 0 {
-        w.writeRaw(",\"max_tokens\":")
-        w.writeInt(maxTokens)
-    }
-    for p in params {
-        w.writeByte(',')
-        w.writeQuoted(&p.name)
-        w.writeByte(':')
-        w.writeRaw(&p.json)
-    }
-    w.writeByte('}')
-    return w.toStr()
-}
-
-fn writeMessage(w: mut &json.ByteWriter, cfg: &Config, m: &Message) {
-    w.writeRaw("{\"role\":")
-    w.writeQuoted(&m.role)
-    w.writeRaw(",\"content\":")
-    if len(m.content) == 0 && len(m.toolCalls) > 0 {
-        w.writeRaw("null")
-    } else {
-        w.writeQuoted(&m.content)
-    }
-    if len(m.reasoning) > 0 {
-        w.writeByte(',')
-        w.writeQuoted(&cfg.reasoningField)
-        w.writeByte(':')
-        w.writeQuoted(&m.reasoning)
-    }
-    if len(m.toolCalls) > 0 {
-        w.writeRaw(",\"tool_calls\":[")
-        for i in 0..len(m.toolCalls) {
-            if i > 0 { w.writeByte(',') }
-            let tc = &m.toolCalls[i]
-            w.writeRaw("{\"id\":")
-            w.writeQuoted(&tc.id)
-            w.writeRaw(",\"type\":\"function\",\"function\":{\"name\":")
-            w.writeQuoted(&tc.name)
-            w.writeRaw(",\"arguments\":")
-            w.writeQuoted(&tc.arguments)
-            w.writeRaw("}}")
-        }
-        w.writeByte(']')
-    }
-    if len(m.toolCallId) > 0 {
-        w.writeRaw(",\"tool_call_id\":")
-        w.writeQuoted(&m.toolCallId)
-    }
-    w.writeByte('}')
+    let t = strings.trim(body)
+    return if len(t) > 300 { t[0..300] + "..." } else { t }
 }

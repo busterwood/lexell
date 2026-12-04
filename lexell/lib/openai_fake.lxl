@@ -1,0 +1,339 @@
+// openai_fake: an OpenAI-compatible server for tests. It runs in the test's
+// own process, as a task on lib/httpserver bound to 127.0.0.1 on a free
+// port, and answers each request with the next scripted reply, whatever
+// the path: a streamed Chat Completions reply, a JSON body (GET /models),
+// or an error status. It records every request it got, so a test can check
+// the bodies a client sent.
+//
+//     task.scope(fn(s: mut &task.Scope) {
+//         let f = openai_fake.start(s, [
+//             openai_fake.status(429, &openai_fake.errorBody("slow down", "rate_limit_exceeded"))
+//                 .withHeader("Retry-After", "1"),
+//             openai_fake.events([openai_fake.text("Hel"), openai_fake.text("lo"),
+//                 openai_fake.finish("stop"), openai_fake.usage(9, 2, 0, 0), openai_fake.done()]),
+//         ])
+//         let c = openai.newClient(openai.config(&f.baseUrl, "sk-test"))
+//         ...
+//         println(f.requests()[0].body)
+//     })                          // the server stops when f is dropped
+//
+// A streamed reply is a list of steps: an event (one chunk's JSON, or
+// [DONE]), raw bytes (to split an event across writes), a pause (no bytes
+// for a while: a stall), or a drop (the connection closed mid-body). The
+// chunk builders write what OpenAI and DeepSeek send: a chat.completion.chunk
+// whose one choice carries a delta, the finish reason, and usage in a last
+// chunk with no choices.
+import "task"
+import "net"
+import "json"
+import "sse"
+import "httpserver" as hs
+
+// One step of a streamed reply body.
+pub type Step = closed {
+    Event(str)      // "data: <text>\n\n", flushed at once
+    Raw(str)        // bytes as given, flushed at once
+    Pause(int)      // milliseconds with no bytes
+    Drop            // the connection closes here, before the body ends
+}
+
+pub type Header = record {
+    pub name: str
+    pub value: str
+}
+
+// A scripted reply: a status, headers, and either a whole body or the steps
+// of an event stream (when steps is not empty the body is text/event-stream).
+pub type Reply = record {
+    pub status: int
+    pub headers: []Header
+    pub body: str
+    pub steps: []Step
+}
+
+// A streamed 200 reply of steps.
+pub fn events(steps: []Step): Reply {
+    return Reply{status: 200, headers: [], body: "", steps: steps}
+}
+
+// A 200 reply with the JSON text body.
+pub fn ok(body: &str): Reply { return status(200, body) }
+
+// A reply with status code and the JSON text body (errorBody for an error).
+pub fn status(code: int, body: &str): Reply {
+    return Reply{status: code, headers: [], body: body.clone(), steps: []}
+}
+
+// The reply with a header added: .withHeader("Retry-After", "1").
+pub fn (var r: Reply) withHeader(name: &str, value: &str): Reply {
+    append(mut &r.headers, Header{name: name.clone(), value: value.clone()})
+    return r
+}
+
+// An OpenAI-style error body: {"error":{"message":..,"type":..,"param":null,"code":..}}.
+pub fn errorBody(message: &str, code: &str): str {
+    var w = json.newByteWriter(128)
+    w.writeRaw("{\"error\":{\"message\":")
+    w.writeQuoted(message)
+    w.writeRaw(",\"type\":\"invalid_request_error\",\"param\":null,\"code\":")
+    w.writeQuoted(code)
+    w.writeRaw("}}")
+    return w.toStr()
+}
+
+// A GET /models body listing ids.
+pub fn modelList(ids: &[]str): str {
+    var w = json.newByteWriter(128)
+    w.writeRaw("{\"object\":\"list\",\"data\":[")
+    for i in 0..len(ids) {
+        if i > 0 { w.writeByte(',') }
+        w.writeRaw("{\"id\":")
+        w.writeQuoted(&ids[i])
+        w.writeRaw(",\"object\":\"model\",\"owned_by\":\"fake\"}")
+    }
+    w.writeRaw("]}")
+    return w.toStr()
+}
+
+// ---------------------------------------------------------------- chunks
+
+// A chunk whose one choice has the delta (JSON text of an object) and the
+// finish reason (JSON text: null or a quoted reason).
+pub fn chunk(delta: &str, finishReason: &str): Step {
+    var b = "{\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"fake\",\"choices\":[{\"index\":0,\"delta\":"
+    b += delta
+    b += ",\"logprobs\":null,\"finish_reason\":"
+    b += finishReason
+    b += "}]}"
+    return Step.Event(b)
+}
+
+// The first chunk OpenAI sends: the role, with empty content.
+pub fn role(): Step { return chunk("{\"role\":\"assistant\",\"content\":\"\"}", "null") }
+
+// A piece of the reply's text.
+pub fn text(s: &str): Step { return chunk(&(field("content", s)), "null") }
+
+// A piece of reasoning, in reasoning_content as DeepSeek and Shifter send it.
+pub fn reasoning(s: &str): Step { return chunk(&(field("reasoning_content", s)), "null") }
+
+// The first piece of tool call index: its id and name, empty arguments.
+pub fn toolStart(index: int, id: &str, name: &str): Step {
+    var w = json.newByteWriter(128)
+    w.writeRaw("{\"tool_calls\":[{\"index\":")
+    w.writeInt(index)
+    w.writeRaw(",\"id\":")
+    w.writeQuoted(id)
+    w.writeRaw(",\"type\":\"function\",\"function\":{\"name\":")
+    w.writeQuoted(name)
+    w.writeRaw(",\"arguments\":\"\"}}]}")
+    return chunk(&(w.toStr()), "null")
+}
+
+// A further piece of tool call index's arguments.
+pub fn toolArgs(index: int, piece: &str): Step {
+    var w = json.newByteWriter(64)
+    w.writeRaw("{\"tool_calls\":[{\"index\":")
+    w.writeInt(index)
+    w.writeRaw(",\"function\":{\"arguments\":")
+    w.writeQuoted(piece)
+    w.writeRaw("}}]}")
+    return chunk(&(w.toStr()), "null")
+}
+
+// The chunk that ends the choice with reason (stop, length, tool_calls, ...).
+pub fn finish(reason: &str): Step {
+    var r = ""
+    json.appendQuotedStr(mut &r, reason)
+    return chunk("{}", &r)
+}
+
+// The last chunk: no choices, the usage (DeepSeek's cache field and OpenAI's details both).
+pub fn usage(prompt: int, completion: int, cached: int, reasoningTokens: int): Step {
+    return Step.Event("{\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"fake\"," +
+        "\"choices\":[],\"usage\":{\"prompt_tokens\":" + prompt.toStr() + ",\"completion_tokens\":" + completion.toStr() +
+        ",\"total_tokens\":" + (prompt + completion).toStr() + ",\"prompt_cache_hit_tokens\":" + cached.toStr() +
+        ",\"prompt_tokens_details\":{\"cached_tokens\":" + cached.toStr() + "},\"completion_tokens_details\":{\"reasoning_tokens\":" +
+        reasoningTokens.toStr() + "}}}")
+}
+
+// The stream's end marker.
+pub fn done(): Step { return Step.Event("[DONE]") }
+
+// An error event in the stream, as OpenAI sends one when a reply fails after it started.
+pub fn errorEvent(message: &str): Step {
+    var w = json.newByteWriter(64)
+    w.writeRaw("{\"error\":{\"message\":")
+    w.writeQuoted(message)
+    w.writeRaw(",\"type\":\"server_error\",\"param\":null,\"code\":null}}")
+    return Step.Event(w.toStr())
+}
+
+pub fn raw(bytes: &str): Step { return Step.Raw(bytes.clone()) }
+pub fn pause(ms: int): Step { return Step.Pause(ms) }
+pub fn drop(): Step { return Step.Drop }
+
+// A recorded text/event-stream body, replayed event by event.
+pub fn replay(recorded: &str): Reply {
+    var d = sse.newDecoder()
+    d.push(recorded)
+    var steps: []Step = []
+    while true {
+        match d.next() {
+            Some(ev) { append(mut &steps, Step.Event(ev.data)) }
+            None { break }
+        }
+    }
+    return events(steps)
+}
+
+fn field(name: &str, value: &str): str {
+    var w = json.newByteWriter(32 + len(value))
+    w.writeByte('{')
+    w.writeQuoted(name)
+    w.writeByte(':')
+    w.writeQuoted(value)
+    w.writeByte('}')
+    return w.toStr()
+}
+
+// ---------------------------------------------------------------- the server
+
+// A request the server got.
+pub type Request = record {
+    pub method: str
+    pub path: str
+    pub auth: str       // the Authorization header, "" when none came
+    pub body: str
+}
+
+type State = record {
+    replies: []Reply
+    next: int
+    got: []Request
+    hangups: int        // streamed replies cut short because the client went away
+}
+
+type App = value record { st: task.Shared[State] }
+
+type Job = record {
+    ln: net.Listener
+    app: App
+    r: hs.Router[App]
+}
+
+// A running fake server. Dropping it stops the server (its task is
+// cancelled, and the scope that started it waits for it).
+pub type Fake = record {
+    st: task.Shared[State]
+    srv: task.Future[int]
+    pub baseUrl: str    // "http://127.0.0.1:PORT/v1"
+}
+
+// Starts a fake server as a task of s, answering with replies in order;
+// once they are used up, each request gets a 500.
+pub fn start(s: mut &task.Scope, replies: []Reply): Fake {
+    let ln = net.listen("127.0.0.1:0").unwrap()
+    let base = "http://" + ln.localAddr() + "/v1"
+    let st = task.shared(State{replies: replies, next: 0, got: [], hangups: 0})
+    var r = hs.router[App]()
+    var o = hs.routeOpts()
+    o.deadlineMs = 0
+    r.handleWith("/{rest...}", answer, o)
+    let srv = s.start(serve, Job{ln: ln, app: App{st: st.share()}, r: r})
+    return Fake{st: st, srv: srv, baseUrl: base}
+}
+
+fn serve(j: Job): int {
+    let Job{ln: ln, app: app, r: r} = move(j)
+    var c = hs.defaults()
+    c.signals = false
+    c.logFd = -1
+    c.drainMs = 100
+    match hs.serve(ln, app, r, c) {
+        Ok(_) { return 0 }
+        Err(e) { return 1 }
+    }
+}
+
+// Adds a reply after the scripted ones.
+pub fn (f: &Fake) add(r: Reply) {
+    var one: Option[Reply] = Some(r)
+    f.st.with(fn(x: mut &State) { append(mut &x.replies, replace(mut &one, None).unwrap()) })
+}
+
+// The requests the server got, in order.
+pub fn (f: &Fake) requests(): []Request {
+    var out: []Request = []
+    f.st.with(fn(x: mut &State) {
+        for q in &x.got {
+            append(mut &out, Request{method: q.method.clone(), path: q.path.clone(), auth: q.auth.clone(), body: q.body.clone()})
+        }
+    })
+    return out
+}
+
+// How many requests the server got.
+pub fn (f: &Fake) count(): int {
+    var n = 0
+    f.st.with(fn(x: mut &State) { n = len(x.got) })
+    return n
+}
+
+// How many streamed replies were cut short because the client went away.
+pub fn (f: &Fake) hangups(): int {
+    var n = 0
+    f.st.with(fn(x: mut &State) { n = x.hangups })
+    return n
+}
+
+fn answer(app: &App, rq: mut &hs.Request, w: mut &hs.Response): Result[Unit, hs.Error] {
+    let body = try rq.text(64 << 20)
+    let auth = rq.header("Authorization").unwrapOr("").clone()
+    var next: Option[Reply] = None
+    var seen = Request{method: rq.method.clone(), path: rq.path.clone(), auth: auth, body: body}
+    var holder: Option[Request] = Some(seen)
+    app.st.with(fn(x: mut &State) {
+        append(mut &x.got, replace(mut &holder, None).unwrap())
+        if x.next < len(x.replies) {
+            next = Some(replace(mut &x.replies[x.next], Reply{status: 0, headers: [], body: "", steps: []}))
+            x.next += 1
+        }
+    })
+    if next.isNone() {
+        w.status(500)
+        return w.json(&(errorBody("the fake server has no scripted reply left", "fake_exhausted")))
+    }
+    let r = next.unwrap()
+    w.status(r.status)
+    for h in &r.headers { w.header(&h.name, &h.value) }
+    if len(r.steps) == 0 { return w.json(&r.body) }
+    try w.startEvents()
+    for st in &r.steps {
+        let res = step(w, st)
+        if res.isErr() {
+            // A scripted drop is not the client's doing.
+            match st {
+                Step.Drop {}
+                else { app.st.with(fn(x: mut &State) { x.hangups += 1 }) }
+            }
+            return res
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn step(w: mut &hs.Response, st: &Step): Result[Unit, hs.Error] {
+    match st {
+        Step.Event(data) { return w.event("", data) }
+        Step.Raw(b) {
+            try w.writeStr(b)
+            return w.flush()
+        }
+        Step.Pause(ms) {
+            if task.sleep(ms).isErr() { return Err(hs.error(499, "cancelled")) }
+            return Ok(Unit{})
+        }
+        Step.Drop { return Err(hs.error(500, "scripted drop")) }
+    }
+}
