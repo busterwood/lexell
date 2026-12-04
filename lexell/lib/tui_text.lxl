@@ -1,0 +1,1197 @@
+// tui_text: styled text for the screen of lib/tui. Spans (text in one style)
+// make Lines; lines wrap to a width by display columns (CJK and emoji take
+// two, graphemes are never split), cut with an ellipsis, and draw onto a
+// Screen. Markdown (lib/markdown's tree), unified diffs and code are turned
+// into lines styled from a Theme.
+//
+//     let lines = tui_text.markdown(src, 80, &theme)
+//     for i in 0..len(lines) { tui_text.draw(mut &scr, 0, i, 80, &lines[i]) }
+//
+// Wrapping breaks at spaces, between wide characters (CJK text has no
+// spaces), and inside a word only when the word is longer than the line.
+// A "\n" in a span is a hard break. Spaces where a line wraps are dropped;
+// spaces at the start of a hard line are kept (indentation).
+//
+// The highlighter is a small lexer per language (Lexell, Python, JS/TS,
+// Go, Rust, shell, JSON): keywords, strings, numbers, comments, types and
+// calls, with no grammar files. It knows block comments and multi-line
+// strings across lines.
+import "tui"
+import "strings"
+import "markdown" as md
+
+// Text in one style.
+pub type Span = record {
+    pub text: str
+    pub style: tui.Style
+}
+
+// A line of spans. fill colours the rest of the row when it is drawn
+// (code blocks, diff lines); DEFAULT leaves it alone.
+pub type Line = record {
+    pub spans: []Span
+    pub fill: tui.Rgb
+}
+
+pub fn span(text: &str, st: tui.Style): Span { return Span{text: text.clone(), style: st} }
+
+pub fn newLine(): Line { return Line{spans: [], fill: tui.DEFAULT} }
+
+// A line of one span.
+pub fn plain(text: &str, st: tui.Style): Line {
+    var l = newLine()
+    l.add(text, st)
+    return l
+}
+
+// Adds text in style st (joined to the last span when the style is the same).
+pub fn (l: mut &Line) add(text: &str, st: tui.Style) {
+    if len(text) == 0 { return }
+    let n = len(l.spans)
+    if n > 0 && l.spans[n - 1].style == st {
+        l.spans[n - 1].text += text
+        return
+    }
+    append(mut &l.spans, Span{text: text.clone(), style: st})
+}
+
+// Adds the spans of other.
+pub fn (l: mut &Line) addLine(other: &Line) {
+    for sp in other.spans { l.add(&sp.text, sp.style) }
+}
+
+// The display width of the line.
+pub fn (l: &Line) width(): int {
+    var w = 0
+    for sp in l.spans { w += tui.width(&sp.text) }
+    return w
+}
+
+// The text of the line without styles.
+pub fn (l: &Line) text(): str {
+    var out = ""
+    for sp in l.spans { out += sp.text }
+    return out
+}
+
+// A copy of the line.
+pub fn (l: &Line) clone(): Line {
+    var c = Line{spans: [], fill: l.fill}
+    for sp in l.spans { append(mut &c.spans, Span{text: sp.text.clone(), style: sp.style}) }
+    return c
+}
+
+// Draws the line at x, y, at most w columns (what is past them is cut);
+// with a fill colour the rest of the w columns get that background, and so
+// do spans with the DEFAULT background. Gives the column after the text.
+pub fn draw(scr: mut &tui.Screen, x: int, y: int, w: int, l: &Line): int {
+    let old = scr.getClip()
+    scr.setClip(old.intersect(tui.Rect{x: x, y: y, w: w, h: 1}))
+    if !l.fill.isDefault() { scr.fill(tui.Rect{x: x, y: y, w: w, h: 1}, tui.Style.bg(l.fill)) }
+    var cx = x
+    for sp in l.spans {
+        if cx >= x + w { break }
+        let st = if !l.fill.isDefault() && sp.style.bg.isDefault() { sp.style.withBg(l.fill) } else { sp.style }
+        cx = scr.put(cx, y, &sp.text, st)
+    }
+    scr.setClip(old)
+    return cx
+}
+
+// ---------------------------------------------------------------- wrapping
+
+// What a grapheme is for wrapping.
+const K_WORD = 0       // part of a word
+const K_SPACE = 1
+const K_BREAK = 2      // "\n"
+const K_WIDE = 3       // a wide character: a word by itself
+
+// One grapheme of a line: which span, its bytes there, width and kind.
+type Atom = value record { sp: int; a: int; b: int; w: int; kind: int }
+
+fn atoms(l: &Line): []Atom {
+    var out: []Atom = []
+    for k in 0..len(l.spans) {
+        let t = &l.spans[k].text
+        var i = 0
+        while i < len(t) {
+            let c = t[i]
+            if c == '\n' {
+                append(mut &out, Atom{sp: k, a: i, b: i + 1, w: 0, kind: K_BREAK})
+                i += 1
+                continue
+            }
+            if c == ' ' || c == '\t' {
+                append(mut &out, Atom{sp: k, a: i, b: i + 1, w: 1, kind: K_SPACE})
+                i += 1
+                continue
+            }
+            let e = tui.nextGrapheme(t, i)
+            let w = tui.graphemeWidth(t[i..e])
+            append(mut &out, Atom{sp: k, a: i, b: e, w: w, kind: if w == 2 { K_WIDE } else { K_WORD }})
+            i = e
+        }
+    }
+    return out
+}
+
+// Builds wrapped lines: the prefix of the first line and of the others
+// (a list marker and its indent, a quote bar), and the fill.
+type Wrapper = record {
+    out: []Line
+    cur: Line
+    curW: int
+    width: int
+    first: Line
+    rest: Line
+    lines: int          // lines started so far
+    fill: tui.Rgb
+}
+
+fn newWrapper(width: int, first: &Line, rest: &Line, fill: tui.Rgb): Wrapper {
+    var w = Wrapper{out: [], cur: newLine(), curW: 0, width: width, first: first.clone(), rest: rest.clone(),
+        lines: 0, fill: fill}
+    w.start()
+    return w
+}
+
+fn (w: mut &Wrapper) start() {
+    var l = if w.lines == 0 { w.first.clone() } else { w.rest.clone() }
+    l.fill = w.fill
+    w.curW = l.width()
+    w.cur = l
+    w.lines += 1
+}
+
+// The width of the current line's prefix.
+fn (w: &Wrapper) prefixW(): int { return if w.lines <= 1 { w.first.width() } else { w.rest.width() } }
+
+// Whether nothing but the prefix is on the current line.
+fn (w: &Wrapper) empty(): bool { return w.curW == w.prefixW() }
+
+// Ends the current line (dropping the spaces at its end) and starts another.
+fn (w: mut &Wrapper) emit() {
+    var l = replace(mut &w.cur, newLine())
+    trimEnd(mut &l)
+    append(mut &w.out, l)
+    w.start()
+}
+
+fn trimEnd(l: mut &Line) {
+    while len(l.spans) > 0 {
+        let n = len(l.spans) - 1
+        let t = strings.trimRight(&l.spans[n].text)
+        if len(t) > 0 {
+            l.spans[n].text = t
+            return
+        }
+        pop(mut &l.spans)
+    }
+}
+
+fn (w: mut &Wrapper) finish(): []Line {
+    trimEnd(mut &w.cur)
+    let l = replace(mut &w.cur, newLine())
+    append(mut &w.out, l)
+    return replace(mut &w.out, [])
+}
+
+// Wraps line to width columns.
+pub fn wrap(l: &Line, width: int): []Line {
+    let none = newLine()
+    return wrapWith(l, width, &none, &none)
+}
+
+// Wraps line to width columns with a prefix on its first line and another
+// on the lines after (a list item's "• " and "  ").
+pub fn wrapWith(l: &Line, width: int, first: &Line, rest: &Line): []Line {
+    var w = newWrapper(width, first, rest, l.fill)
+    let at = atoms(l)
+    var i = 0
+    var hardStart = true          // at the start of a hard line: spaces are indentation
+    while i < len(at) {
+        let a = at[i]
+        if a.kind == K_BREAK {
+            w.emit()
+            hardStart = true
+            i += 1
+            continue
+        }
+        if a.kind == K_SPACE {
+            var j = i
+            while j < len(at) && at[j].kind == K_SPACE { j += 1 }
+            let n = j - i
+            if hardStart || !w.empty() {
+                if w.curW + n <= w.width {
+                    addAtoms(mut &w, l, &at, i, j)
+                } else if !hardStart {
+                    w.emit()                // the spaces fall at the break
+                }
+            }
+            i = j
+            continue
+        }
+        hardStart = false
+        // A word: atoms up to a space, a break, or a wide character (alone).
+        var j = i + 1
+        var ww = a.w
+        if a.kind == K_WORD {
+            while j < len(at) && at[j].kind == K_WORD {
+                ww += at[j].w
+                j += 1
+            }
+        }
+        if w.curW + ww <= w.width {
+            addAtoms(mut &w, l, &at, i, j)
+        } else if ww <= w.width - w.prefixW() && !w.empty() {
+            w.emit()
+            addAtoms(mut &w, l, &at, i, j)
+        } else {
+            // Longer than a line: cut it where the line ends.
+            for k in i..j {
+                if w.curW + at[k].w > w.width && !w.empty() { w.emit() }
+                addAtoms(mut &w, l, &at, k, k + 1)
+            }
+        }
+        i = j
+    }
+    return w.finish()
+}
+
+fn addAtoms(w: mut &Wrapper, l: &Line, at: &[]Atom, i: int, j: int) {
+    var k = i
+    while k < j {
+        // Atoms in a row from one span are added as one piece.
+        var e = k + 1
+        while e < j && at[e].sp == at[k].sp && at[e].a == at[e - 1].b { e += 1 }
+        let sp = &l.spans[at[k].sp]
+        w.cur.add(sp.text[at[k].a..at[e - 1].b], sp.style)
+        for m in k..e { w.curW += at[m].w }
+        k = e
+    }
+}
+
+// Wraps text in one style to width columns.
+pub fn wrapText(text: &str, width: int, st: tui.Style): []Line { return wrap(&plain(text, st), width) }
+
+// Which end of the text an ellipsis replaces.
+pub type Side = value closed { Right; Left }
+
+// s cut to width columns, with "…" in place of what is cut: at the end
+// (Right) or at the start (Left, for paths). Unchanged when it fits.
+pub fn truncate(s: &str, width: int, side: Side): str {
+    if tui.width(s) <= width { return s.clone() }
+    if width <= 0 { return "" }
+    if width == 1 { return "…" }
+    let keep = width - 1
+    var cuts: []int = []          // where the graphemes start, then the end
+    var i = 0
+    while i < len(s) {
+        append(mut &cuts, i)
+        i = tui.nextGrapheme(s, i)
+    }
+    append(mut &cuts, len(s))
+    if side == Side.Right {
+        var k = 0
+        var w = 0
+        while k + 1 < len(cuts) {
+            let gw = tui.graphemeWidth(s[cuts[k]..cuts[k + 1]])
+            if w + gw > keep { break }
+            w += gw
+            k += 1
+        }
+        return s[0..cuts[k]].clone() + "…"
+    }
+    var k = len(cuts) - 1
+    var w = 0
+    while k > 0 {
+        let gw = tui.graphemeWidth(s[cuts[k - 1]..cuts[k]])
+        if w + gw > keep { break }
+        w += gw
+        k -= 1
+    }
+    return "…" + s[cuts[k]..]
+}
+
+// The line cut to width columns with an ellipsis at the end, in the style
+// of the span it cuts.
+pub fn truncateLine(l: &Line, width: int): Line {
+    if l.width() <= width { return l.clone() }
+    var out = Line{spans: [], fill: l.fill}
+    var left = width
+    for sp in l.spans {
+        let w = tui.width(&sp.text)
+        if w < left {
+            out.add(&sp.text, sp.style)
+            left -= w
+            continue
+        }
+        out.add(&truncate(&sp.text, left, Side.Right), sp.style)
+        break
+    }
+    return out
+}
+
+// s with each tab replaced by spaces up to the next multiple of tab columns.
+pub fn expandTabs(s: &str, tab: int): str {
+    if strings.indexOfByte(s, '\t', 0) < 0 { return s.clone() }
+    var out = ""
+    var col = 0
+    var i = 0
+    while i < len(s) {
+        let c = s[i]
+        if c == '\t' {
+            let n = tab - col % tab
+            for _k in 0..n { out.addByte(' ') }
+            col += n
+            i += 1
+            continue
+        }
+        if c == '\n' {
+            out.addByte(c)
+            col = 0
+            i += 1
+            continue
+        }
+        let e = tui.nextGrapheme(s, i)
+        out += s[i..e]
+        col += tui.graphemeWidth(s[i..e])
+        i = e
+    }
+    return out
+}
+
+// ---------------------------------------------------------------- markdown
+
+// How markdown draws: codeLabel puts a code block's language above it.
+pub type MdOptions = value record {
+    pub codeLabel: bool
+}
+
+pub fn mdDefaults(): MdOptions { return MdOptions{codeLabel: true} }
+
+// Markdown turned into lines of width columns: headings, emphasis, inline
+// code, code blocks on a background (highlighted when their language is
+// known, with the language above), lists (nested, numbered), block quotes
+// behind a bar, links as their text plus the URL muted, rules, and pipe
+// tables drawn simply. Blocks are separated by a blank line.
+pub fn markdown(src: &str, width: int, th: &tui.Theme): []Line { return markdownWith(src, width, th, mdDefaults()) }
+
+pub fn markdownWith(src: &str, width: int, th: &tui.Theme, o: MdOptions): []Line {
+    let doc = md.parse(src, md.defaults())
+    var r = Md{doc: doc, src: strings.split(src, "\n"), th: th, width: if width < 4 { 4 } else { width }, o: o,
+        out: []}
+    let none = newLine()
+    r.blocks(0, &none, &none)
+    return replace(mut &r.out, [])
+}
+
+type Md = record {
+    doc: md.Doc
+    src: []&str
+    th: &tui.Theme
+    width: int
+    o: MdOptions
+    out: []Line
+}
+
+fn (r: mut &Md) blank(prefix: &Line) {
+    var b = prefix.clone()
+    trimEnd(mut &b)
+    append(mut &r.out, b)
+}
+
+// The children of a container block, one after another, with a blank line
+// (prefixed, inside a quote) between them unless the list is tight.
+fn (r: mut &Md) blocks(id: int, first: &Line, rest: &Line) {
+    var c = r.doc.firstChild(id)
+    var n = 0
+    let tight = r.doc.kind(id) == md.Kind.Item && r.doc.at(r.doc.parent(id)).tight
+    while c >= 0 {
+        if n > 0 && !tight { r.blank(rest) }
+        if n == 0 { r.block(c, first, rest) } else { r.block(c, rest, rest) }
+        n += 1
+        c = r.doc.next(c)
+    }
+}
+
+fn (r: mut &Md) block(id: int, first: &Line, rest: &Line) {
+    let k = r.doc.kind(id)
+    let th = r.th
+    if k == md.Kind.Paragraph {
+        match r.table(id) {
+            Some(lines) {
+                var n = 0
+                for l in lines {
+                    var p = if n == 0 { first.clone() } else { rest.clone() }
+                    p.addLine(&l)
+                    append(mut &r.out, p)
+                    n += 1
+                }
+                return
+            }
+            None {}
+        }
+        let l = r.inlines(id, tui.Style.fg(th.markdownText))
+        r.emit(&l, first, rest)
+    } else if k == md.Kind.Heading {
+        let st = tui.Style.fg(th.markdownHeading).bold()
+        var l = newLine()
+        if r.doc.level(id) > 2 { l.add(&(strings.repeat("#", r.doc.level(id)) + " "), tui.Style.fg(th.textMuted)) }
+        l.addLine(&r.inlines(id, st))
+        r.emit(&l, first, rest)
+    } else if k == md.Kind.ThematicBreak {
+        var l = first.clone()
+        let w = r.width - l.width()
+        l.add(&strings.repeat("─", if w > 0 { w } else { 0 }), tui.Style.fg(th.markdownHorizontalRule))
+        append(mut &r.out, l)
+    } else if k == md.Kind.BlockQuote {
+        let bar = tui.Style.fg(th.markdownBlockQuote)
+        var f = first.clone()
+        f.add("┃ ", bar)
+        var q = rest.clone()
+        q.add("┃ ", bar)
+        r.blocks(id, &f, &q)
+    } else if k == md.Kind.List {
+        r.list(id, first, rest)
+    } else if k == md.Kind.CodeBlock {
+        r.code(id, first, rest)
+    } else if k == md.Kind.HtmlBlock {
+        let text = strings.trimRight(&r.doc.at(id).text)
+        for ln in strings.split(&text, "\n") { r.emit(&plain(ln, tui.Style.fg(th.textMuted)), first, rest) }
+    } else {
+        r.blocks(id, first, rest)
+    }
+}
+
+// A list: "• " or a number right-aligned to the widest, the item's blocks
+// indented under its text.
+fn (r: mut &Md) list(id: int, first: &Line, rest: &Line) {
+    let th = r.th
+    let ordered = r.doc.at(id).ordered
+    let tight = r.doc.at(id).tight
+    let delim = r.doc.at(id).delim
+    var num = r.doc.at(id).start
+    var count = 0
+    var it = r.doc.firstChild(id)
+    while it >= 0 {
+        count += 1
+        it = r.doc.next(it)
+    }
+    let numW = len((num + count - 1).toStr())
+    var item = r.doc.firstChild(id)
+    var n = 0
+    while item >= 0 {
+        if n > 0 && !tight { r.blank(rest) }
+        var marker = "• "
+        var mst = tui.Style.fg(th.markdownListItem)
+        if ordered {
+            marker = strings.padLeft(&num.toStr(), numW, ' ')
+            marker.addByte(delim)
+            marker += " "
+            mst = tui.Style.fg(th.markdownListEnumeration)
+        }
+        var f = if n == 0 { first.clone() } else { rest.clone() }
+        f.add(&marker, mst)
+        var q = rest.clone()
+        q.add(&strings.repeat(" ", tui.width(&marker)), mst)
+        if r.doc.firstChild(item) < 0 {
+            trimEnd(mut &f)
+            append(mut &r.out, f)
+        } else {
+            r.blocks(item, &f, &q)
+        }
+        num += 1
+        n += 1
+        item = r.doc.next(item)
+    }
+}
+
+fn (r: mut &Md) emit(l: &Line, first: &Line, rest: &Line) {
+    for w in wrapWith(l, r.width, first, rest) { append(mut &r.out, w) }
+}
+
+// A code block: its lines on the element background, one column in,
+// highlighted for its language, with the language above when asked; long
+// lines are cut into more rows, not wrapped at words.
+fn (r: mut &Md) code(id: int, first: &Line, rest: &Line) {
+    let th = r.th
+    let bg = th.backgroundElement
+    let info = r.doc.info(id)
+    let lang = strings.fields(&info)
+    let name = if len(lang) > 0 { lang[0].clone() } else { "" }
+    var text = r.doc.at(id).text.clone()
+    if strings.endsWith(&text, "\n") { text = text[0..len(text) - 1].clone() }
+    let lines = highlight(&text, &name, th, bg)
+    var firstLine = true
+    if r.o.codeLabel && len(name) > 0 {
+        var l = first.clone()
+        l.add(&(" " + name), tui.Style.of(th.textMuted, bg))
+        l.fill = bg
+        append(mut &r.out, l)
+        firstLine = false
+    }
+    let inner = r.width - rest.width() - 2
+    for src in lines {
+        for p in wrapCode(&src, if inner < 2 { 2 } else { inner }, tui.Style.of(th.textMuted, bg).dim()) {
+            var l = if firstLine { first.clone() } else { rest.clone() }
+            firstLine = false
+            l.add(" ", tui.Style.bg(bg))
+            l.addLine(&p)
+            l.fill = bg
+            append(mut &r.out, l)
+        }
+    }
+}
+
+// A line cut into rows of width columns at any grapheme; each row after
+// the first starts with a dim "↪" (design/lxa-tests D19).
+fn wrapCode(l: &Line, width: int, mark: tui.Style): []Line {
+    var out: []Line = []
+    var cur = newLine()
+    var w = 0
+    for sp in l.spans {
+        var i = 0
+        while i < len(sp.text) {
+            let e = tui.nextGrapheme(&sp.text, i)
+            let gw = tui.graphemeWidth(sp.text[i..e])
+            if w + gw > width && w > 1 {
+                append(mut &out, replace(mut &cur, newLine()))
+                cur.add("↪", mark)
+                w = 1
+            }
+            cur.add(sp.text[i..e], sp.style)
+            w += gw
+            i = e
+        }
+    }
+    append(mut &out, cur)
+    return out
+}
+
+// The inline content of a paragraph or heading as one line ("\n" for hard
+// breaks), styled from base.
+fn (r: &Md) inlines(id: int, base: tui.Style): Line {
+    var l = newLine()
+    var stack: []tui.Style = [base]
+    let th = r.th
+    var w = r.doc.walker(id)
+    var starts: []int = []                 // where each open link's text starts in l
+    var textLen = 0
+    while w.next(&r.doc) {
+        let n = w.node
+        if n == id { continue }
+        let k = r.doc.kind(n)
+        let top = stack[len(stack) - 1]
+        var add = ""
+        var st = top
+        if k == md.Kind.Text {
+            if w.entering { add = r.doc.at(n).text.clone() }
+        } else if k == md.Kind.SoftBreak {
+            if w.entering { add = " " }
+        } else if k == md.Kind.LineBreak {
+            if w.entering { add = "\n" }
+        } else if k == md.Kind.Code {
+            if w.entering {
+                add = r.doc.at(n).text.clone()
+                st = tui.Style{fg: th.markdownCode, bg: top.bg, attrs: top.attrs}
+            }
+        } else if k == md.Kind.HtmlInline {
+            if w.entering {
+                add = r.doc.at(n).text.clone()
+                st = tui.Style.fg(th.textMuted)
+            }
+        } else if k == md.Kind.Emph {
+            if w.entering { append(mut &stack, top.withFg(th.markdownEmph).italic()) } else { pop(mut &stack) }
+        } else if k == md.Kind.Strong {
+            if w.entering { append(mut &stack, top.withFg(th.markdownStrong).bold()) } else { pop(mut &stack) }
+        } else if k == md.Kind.Link || k == md.Kind.Image {
+            let img = k == md.Kind.Image
+            if w.entering {
+                if img {
+                    l.add("[image: ", tui.Style.fg(th.markdownImage))
+                    textLen += 8
+                }
+                append(mut &stack, top.withFg(if img { th.markdownImageText } else { th.markdownLinkText }).underline())
+                append(mut &starts, textLen)
+            } else {
+                pop(mut &stack)
+                let from = pop(mut &starts)
+                let label = l.text()[from..].clone()
+                if img {
+                    l.add("]", tui.Style.fg(th.markdownImage))
+                    textLen += 1
+                }
+                let dest = &r.doc.at(n).dest
+                // The URL, muted, unless the text already is the URL.
+                if len(dest) > 0 && label != dest && label != strings.trimPrefix(dest, "mailto:") {
+                    l.add(" (", tui.Style.fg(th.textMuted))
+                    l.add(dest, tui.Style.fg(th.markdownLink))
+                    l.add(")", tui.Style.fg(th.textMuted))
+                    textLen += len(dest) + 3
+                }
+            }
+        }
+        if len(add) > 0 {
+            l.add(&add, st)
+            textLen += len(add)
+        }
+    }
+    return l
+}
+
+// A paragraph that is a pipe table (a header row, a delimiter row of
+// dashes, then rows) as lines; None for any other paragraph.
+fn (r: &Md) table(id: int): Option[[]Line] {
+    let node = r.doc.at(id)
+    let a = node.startLine - 1
+    let b = node.endLine
+    if a < 0 || b > len(r.src) || b - a < 2 { return None }
+    if strings.indexOfByte(r.src[a], '|', 0) < 0 { return None }
+    let col = if node.startCol > 0 { node.startCol - 1 } else { 0 }
+    var rows: [][]str = []
+    var aligns: []int = []
+    for i in a..b {
+        let cells = if col <= len(r.src[i]) { splitRow(r.src[i][col..]) } else { splitRow("") }
+        if i == a + 1 {
+            match delimRow(&cells) {
+                Some(al) { aligns = al }
+                None { return None }
+            }
+            continue
+        }
+        append(mut &rows, cells)
+    }
+    if len(aligns) != len(rows[0]) { return None }
+    return Some(drawTable(&rows, &aligns, r.width, r.th))
+}
+
+// The cells of a table row: split at | (not \|), outer pipes dropped, trimmed.
+fn splitRow(line: &str): []str {
+    var t = strings.trim(line)
+    if strings.startsWith(&t, "|") { t = t[1..].clone() }
+    if strings.endsWith(&t, "|") && !strings.endsWith(&t, "\\|") { t = t[0..len(t) - 1].clone() }
+    var out: []str = []
+    var cur = ""
+    var i = 0
+    while i < len(t) {
+        let c = t[i]
+        if c == '\\' && i + 1 < len(t) && t[i + 1] == '|' {
+            cur.addByte('|')
+            i += 2
+            continue
+        }
+        if c == '|' {
+            append(mut &out, strings.trim(&cur))
+            cur.clear()
+        } else {
+            cur.addByte(c)
+        }
+        i += 1
+    }
+    append(mut &out, strings.trim(&cur))
+    return out
+}
+
+// The alignments of a delimiter row (0 left, 1 centre, 2 right), or None
+// when the row is not one (every cell :?-+:?).
+fn delimRow(cells: &[]str): Option[[]int] {
+    var out: []int = []
+    for c in cells {
+        if len(c) == 0 { return None }
+        var a = 0
+        var b = len(c)
+        let left = c[0] == ':'
+        let right = c[b - 1] == ':'
+        if left { a += 1 }
+        if right && b > a { b -= 1 }
+        if b <= a { return None }
+        for i in a..b {
+            if c[i] != '-' { return None }
+        }
+        append(mut &out, if left && right { 1 } else if right { 2 } else { 0 })
+    }
+    return Some(out)
+}
+
+fn drawTable(rows: &[][]str, aligns: &[]int, width: int, th: &tui.Theme): []Line {
+    let ncol = len(aligns)
+    var widths = array(ncol, 1)
+    for row in rows {
+        for c in 0..ncol {
+            if c < len(row) {
+                let w = tui.width(&row[c])
+                if w > widths[c] { widths[c] = w }
+            }
+        }
+    }
+    // A table wider than the view becomes one "column: value" block per
+    // row (design/lxa-tests D19).
+    var total = 3 * (ncol - 1)
+    for w in widths { total += w }
+    if total > width { return tableBlocks(rows, ncol, width, th) }
+    while total > width {
+        var widest = 0
+        for c in 0..ncol {
+            if widths[c] > widths[widest] { widest = c }
+        }
+        if widths[widest] <= 3 { break }
+        widths[widest] -= 1
+        total -= 1
+    }
+    let sep = tui.Style.fg(th.border)
+    var out: []Line = []
+    for ri in 0..len(rows) {
+        let row = &rows[ri]
+        var l = newLine()
+        let st = if ri == 0 { tui.Style.fg(th.markdownHeading).bold() } else { tui.Style.fg(th.markdownText) }
+        for c in 0..ncol {
+            if c > 0 { l.add(" │ ", sep) }
+            let cell = if c < len(row) { truncate(&row[c], widths[c], Side.Right) } else { "" }
+            let pad = widths[c] - tui.width(&cell)
+            let before = if aligns[c] == 2 { pad } else if aligns[c] == 1 { pad / 2 } else { 0 }
+            l.add(&strings.repeat(" ", before), st)
+            l.add(&cell, st)
+            l.add(&strings.repeat(" ", pad - before), st)
+        }
+        trimEnd(mut &l)
+        append(mut &out, l)
+        if ri == 0 {
+            var d = newLine()
+            for c in 0..ncol {
+                if c > 0 { d.add("─┼─", sep) }
+                d.add(&strings.repeat("─", widths[c]), sep)
+            }
+            append(mut &out, d)
+        }
+    }
+    return out
+}
+
+// Each data row of a table as lines "header: value", wrapped, with a
+// blank line between rows.
+fn tableBlocks(rows: &[][]str, ncol: int, width: int, th: &tui.Theme): []Line {
+    var out: []Line = []
+    let key = tui.Style.fg(th.markdownHeading).bold()
+    let val = tui.Style.fg(th.markdownText)
+    for ri in 1..len(rows) {
+        if ri > 1 { append(mut &out, newLine()) }
+        for c in 0..ncol {
+            var l = newLine()
+            l.add(&(if c < len(rows[0]) { rows[0][c].clone() } else { "" }), key)
+            l.add(": ", tui.Style.fg(th.textMuted))
+            l.add(&(if c < len(rows[ri]) { rows[ri][c].clone() } else { "" }), val)
+            for w in wrapWith(&l, width, &newLine(), &plain("  ", val)) { append(mut &out, w) }
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------- diffs
+
+// How a diff draws: the context lines kept around each change, and
+// whether the old and new line numbers show.
+pub type DiffOptions = value record {
+    pub context: int
+    pub lineNumbers: bool
+}
+
+pub fn diffDefaults(): DiffOptions { return DiffOptions{context: 3, lineNumbers: true} }
+
+// A unified diff as lines of width columns: file names bold, hunk headers
+// muted, added and removed lines on the theme's diff backgrounds with
+// their signs coloured, line numbers (old, new) in a gutter, and runs of
+// context more than o.context lines away from a change cut to
+// "⋯ N lines". Long lines continue on the next row.
+pub fn diff(text: &str, width: int, th: &tui.Theme, o: DiffOptions): []Line {
+    let lines = strings.split(text, "\n")
+    var n = len(lines)
+    if n > 0 && len(lines[n - 1]) == 0 { n -= 1 }
+    // The widest line number, for the gutter.
+    var maxNum = 0
+    for i in 0..n {
+        if strings.startsWith(lines[i], "@@") {
+            let h = hunkStart(lines[i])
+            let end = (if h.old > h.new { h.old } else { h.new }) + h.len
+            if end > maxNum { maxNum = end }
+        }
+    }
+    var d = DiffDraw{out: [], th: th, width: width, numW: len(maxNum.toStr()), o: o, oldN: 0, newN: 0}
+    var i = 0
+    while i < n {
+        let ln = lines[i]
+        if strings.startsWith(ln, "--- ") && i + 1 < n && strings.startsWith(lines[i + 1], "+++ ") {
+            append(mut &d.out, plain(&fileName(lines[i + 1][4..], ln[4..]), tui.Style.fg(th.text).bold()))
+            i += 2
+            continue
+        }
+        if strings.startsWith(ln, "@@") {
+            let h = hunkStart(ln)
+            d.oldN = h.old
+            d.newN = h.new
+            var hl = plain(&truncate(ln, width, Side.Right), tui.Style.fg(th.diffHunkHeader))
+            hl.fill = th.diffContextBg
+            append(mut &d.out, hl)
+            // The hunk's body: up to the next header.
+            var j = i + 1
+            while j < n && !strings.startsWith(lines[j], "@@") && !strings.startsWith(lines[j], "--- ") &&
+                !strings.startsWith(lines[j], "diff ") {
+                j += 1
+            }
+            d.hunk(&lines[i + 1..j])
+            i = j
+            continue
+        }
+        // "diff --git", "index", mode lines and anything else outside a hunk: not shown.
+        i += 1
+    }
+    return replace(mut &d.out, [])
+}
+
+fn fileName(plus: &str, minus: &str): str {
+    let p = strings.trimPrefix(plus, "b/")
+    if p == "/dev/null" { return strings.trimPrefix(minus, "a/") + " (deleted)" }
+    return p
+}
+
+type HunkStart = value record { old: int; new: int; len: int }
+
+// "@@ -12,5 +12,7 @@": the first old and new line numbers, and the longer length.
+fn hunkStart(h: &str): HunkStart {
+    var out = HunkStart{old: 0, new: 0, len: 0}
+    let end = strings.indexOf(h, "@@", 2)
+    let stop = if end > 0 { end } else { len(h) }
+    for f in strings.fields(h[2..stop]) {
+        if len(f) < 2 || (f[0] != '-' && f[0] != '+') { continue }
+        let parts = strings.split(f[1..], ",")
+        let start = strings.parseIntOpt(parts[0]).unwrapOr(0)
+        let count = if len(parts) > 1 { strings.parseIntOpt(parts[1]).unwrapOr(1) } else { 1 }
+        if f[0] == '-' { out.old = start } else { out.new = start }
+        if count > out.len { out.len = count }
+    }
+    return out
+}
+
+type DiffDraw = record {
+    out: []Line
+    th: &tui.Theme
+    width: int
+    numW: int
+    o: DiffOptions
+    oldN: int
+    newN: int
+}
+
+fn (d: mut &DiffDraw) hunk(body: &[&str]) {
+    // Which lines are changes, to keep o.context lines of context around them.
+    let n = len(body)
+    var keep = array(n, false)
+    for i in 0..n {
+        let b = body[i]
+        if len(b) > 0 && (b[0] == '+' || b[0] == '-') {
+            var a = i - d.o.context
+            var z = i + d.o.context
+            if a < 0 { a = 0 }
+            if z >= n { z = n - 1 }
+            for k in a..z + 1 { keep[k] = true }
+        }
+    }
+    var i = 0
+    while i < n {
+        let b = body[i]
+        let sign = if len(b) > 0 { b[0] } else { byte(' ') }
+        if sign == '\\' {
+            i += 1
+            continue
+        }
+        if !keep[i] {
+            var j = i
+            var skipped = 0
+            while j < n && !keep[j] {
+                if len(body[j]) == 0 || body[j][0] != '\\' {
+                    d.oldN += 1
+                    d.newN += 1
+                    skipped += 1
+                }
+                j += 1
+            }
+            var l = newLine()
+            l.add(&strings.repeat(" ", d.gutterW()), tui.Style.fg(d.th.diffLineNumber))
+            l.add(&("⋯ " + skipped.toStr() + if skipped == 1 { " line" } else { " lines" }), tui.Style.fg(d.th.textMuted))
+            append(mut &d.out, l)
+            i = j
+            continue
+        }
+        let text = if len(b) > 0 { expandTabs(b[1..], 4) } else { "" }
+        let th = d.th
+        if sign == '+' {
+            d.row(-1, d.newN, "+", &text, th.diffAdded, th.diffAddedBg, th.diffAddedLineNumberBg)
+            d.newN += 1
+        } else if sign == '-' {
+            d.row(d.oldN, -1, "-", &text, th.diffRemoved, th.diffRemovedBg, th.diffRemovedLineNumberBg)
+            d.oldN += 1
+        } else {
+            d.row(d.oldN, d.newN, " ", &text, th.diffContext, tui.DEFAULT, tui.DEFAULT)
+            d.oldN += 1
+            d.newN += 1
+        }
+        i += 1
+    }
+}
+
+fn (d: &DiffDraw) gutterW(): int { return if d.o.lineNumbers { 2 * d.numW + 2 } else { 0 } }
+
+fn (d: mut &DiffDraw) row(old: int, new: int, sign: &str, text: &str, fg: tui.Rgb, bg: tui.Rgb, numBg: tui.Rgb) {
+    let numSt = tui.Style.of(d.th.diffLineNumber, numBg)
+    let gw = d.gutterW()
+    let inner = d.width - gw - 2
+    let body = plain(text, tui.Style.of(d.th.text, bg))
+    let pieces = wrapCode(&body, if inner < 2 { 2 } else { inner }, tui.Style.of(d.th.textMuted, bg).dim())
+    for k in 0..len(pieces) {
+        var l = newLine()
+        if d.o.lineNumbers {
+            var g = ""
+            if k == 0 {
+                g += if old >= 0 { strings.padLeft(&old.toStr(), d.numW, ' ') } else { strings.repeat(" ", d.numW) }
+                g += " "
+                g += if new >= 0 { strings.padLeft(&new.toStr(), d.numW, ' ') } else { strings.repeat(" ", d.numW) }
+                g += " "
+            } else {
+                g = strings.repeat(" ", gw)
+            }
+            l.add(&g, numSt)
+        }
+        l.add(if k == 0 { sign } else { " " }, tui.Style.of(fg, bg).bold())
+        l.add(" ", tui.Style.bg(bg))
+        l.addLine(&pieces[k])
+        l.fill = bg
+        append(mut &d.out, l)
+    }
+}
+
+// ---------------------------------------------------------------- highlighting
+
+// A language for the highlighter: its keywords and built-in types, how
+// comments start, and which quotes make strings.
+type Lang = record {
+    keywords: []str
+    types: []str
+    line: []str            // line comment starts
+    blockOpen: str         // "" for none
+    blockClose: str
+    quotes: str            // the quote bytes
+    triple: bool           // triple-quoted strings (Python)
+    multiline: str         // quotes whose strings may span lines (the backtick in JS and Go)
+    dollarVars: bool       // $name and ${...} (shell)
+    json: bool             // strings before a colon are keys
+}
+
+fn lang(kw: &str, ty: &str, line: &str, block: bool, quotes: &str, multiline: &str): Lang {
+    return Lang{keywords: words(kw), types: words(ty), line: words(line), blockOpen: if block { "/*" } else { "" },
+        blockClose: if block { "*/" } else { "" }, quotes: quotes.clone(), triple: false, multiline: multiline.clone(),
+        dollarVars: false, json: false}
+}
+
+fn langOf(name: &str): Option[Lang] {
+    let n = strings.toLowerAscii(name)
+    if n == "lexell" || n == "lxl" {
+        return Some(lang("fn let var if else match for in while return type record value closed interface pub import extern try break continue as const once box mut rc never move replace true false Some None Ok Err",
+            "int str bool byte float i32 u32 u64 i128 u128 Decimal Option Result Unit Where", "//", false, "\"'`", "`"))
+    }
+    if n == "python" || n == "py" || n == "python3" {
+        var l = lang("def class if elif else for while return import from as with try except finally raise yield lambda pass break continue and or not in is None True False async await global nonlocal assert del match case self",
+            "int str float bool list dict set tuple bytes object type Exception", "#", false, "\"'", "")
+        l.triple = true
+        return Some(l)
+    }
+    if n == "js" || n == "javascript" || n == "ts" || n == "typescript" || n == "jsx" || n == "tsx" || n == "mjs" {
+        return Some(lang("function const let var if else for while do return import export from default class extends new this super try catch finally throw typeof instanceof in of async await yield switch case break continue null undefined true false interface type enum implements public private protected readonly static as void declare keyof namespace",
+            "string number boolean any unknown never object Array Promise Map Set Record", "//", true, "\"'`", "`"))
+    }
+    if n == "go" || n == "golang" {
+        return Some(lang("func package import var const type struct interface map chan go defer if else for range return switch case default break continue select fallthrough goto nil true false iota",
+            "int int8 int16 int32 int64 uint uint8 uint16 uint32 uint64 uintptr float32 float64 string bool byte rune error any", "//", true, "\"'`", "`"))
+    }
+    if n == "rust" || n == "rs" {
+        return Some(lang("fn let mut const static if else match for in while loop return use mod pub crate self Self super struct enum trait impl where as ref move async await dyn unsafe extern type true false break continue Some None Ok Err",
+            "i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64 bool char str String Vec Option Result Box", "//", true, "\"", ""))
+    }
+    if n == "sh" || n == "bash" || n == "shell" || n == "zsh" || n == "console" {
+        var l = lang("if then else elif fi for while until do done case esac in function return local export readonly declare echo exit set unset source alias cd shift trap eval exec",
+            "", "#", false, "\"'", "")
+        l.dollarVars = true
+        return Some(l)
+    }
+    if n == "json" || n == "jsonc" {
+        var l = lang("true false null", "", "//", true, "\"", "")
+        l.json = true
+        return Some(l)
+    }
+    return None
+}
+
+fn words(s: &str): []str { return strings.owned(&strings.fields(s)) }
+
+fn isIdentStart(c: byte): bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80 }
+
+fn isIdent(c: byte): bool { return isIdentStart(c) || (c >= '0' && c <= '9') }
+
+type HlStyles = value record {
+    base: tui.Style
+    kw: tui.Style
+    ty: tui.Style
+    str: tui.Style
+    num: tui.Style
+    com: tui.Style
+    fun: tui.Style
+    op: tui.Style
+}
+
+// Whether the language highlighter knows the language named name.
+pub fn knowsLanguage(name: &str): bool { return langOf(name).isSome() }
+
+// The lines of code, highlighted for the language named lang (plain text
+// for one it does not know), on background bg. Tabs become 4 spaces.
+pub fn highlight(code: &str, lang: &str, th: &tui.Theme, bg: tui.Rgb): []Line {
+    let text = expandTabs(code, 4)
+    let base = tui.Style.of(th.markdownCodeBlock, bg)
+    var out: []Line = []
+    let found = langOf(lang)
+    if found.isNone() {
+        for ln in strings.split(&text, "\n") { append(mut &out, plain(ln, base)) }
+        return out
+    }
+    let l = found.unwrap()
+    let st = HlStyles{base: base, kw: tui.Style.of(th.syntaxKeyword, bg), ty: tui.Style.of(th.syntaxType, bg),
+        str: tui.Style.of(th.syntaxString, bg), num: tui.Style.of(th.syntaxNumber, bg),
+        com: tui.Style.of(th.syntaxComment, bg).italic(), fun: tui.Style.of(th.syntaxFunction, bg),
+        op: tui.Style.of(th.syntaxOperator, bg)}
+    // Carried from line to line: inside a block comment, or a string that spans lines.
+    var inBlock = false
+    var openQuote = ""
+    for ln in strings.split(&text, "\n") {
+        var line = newLine()
+        var i = 0
+        let n = len(ln)
+        if inBlock || len(openQuote) > 0 {
+            let close = if inBlock { l.blockClose.clone() } else { openQuote.clone() }
+            let sty = if inBlock { st.com } else { st.str }
+            let e = strings.indexOf(ln, &close, 0)
+            if e < 0 {
+                line.add(ln, sty)
+                append(mut &out, line)
+                continue
+            }
+            line.add(ln[0..e + len(close)], sty)
+            i = e + len(close)
+            inBlock = false
+            openQuote = ""
+        }
+        while i < n {
+            let c = ln[i]
+            var com = false
+            for lc in l.line {
+                // "#" starts a comment only at a word's start ("a#b" in shell is a word).
+                if strings.startsWith(ln[i..], lc) && (lc != "#" || i == 0 || ln[i - 1] == ' ') { com = true }
+            }
+            if com {
+                line.add(ln[i..], st.com)
+                break
+            }
+            if len(l.blockOpen) > 0 && strings.startsWith(ln[i..], &l.blockOpen) {
+                let e = strings.indexOf(ln, &l.blockClose, i + len(l.blockOpen))
+                if e < 0 {
+                    line.add(ln[i..], st.com)
+                    inBlock = true
+                    break
+                }
+                line.add(ln[i..e + len(l.blockClose)], st.com)
+                i = e + len(l.blockClose)
+                continue
+            }
+            if strings.indexOfByte(&l.quotes, c, 0) >= 0 {
+                if l.triple && i + 2 < n && ln[i + 1] == c && ln[i + 2] == c {
+                    let q = ln[i..i + 3]
+                    let e = strings.indexOf(ln, q, i + 3)
+                    if e < 0 {
+                        line.add(ln[i..], st.str)
+                        openQuote = q.clone()
+                        break
+                    }
+                    line.add(ln[i..e + 3], st.str)
+                    i = e + 3
+                    continue
+                }
+                var j = i + 1
+                while j < n && ln[j] != c {
+                    if ln[j] == '\\' && c != '`' { j += 1 }
+                    j += 1
+                }
+                if j >= n && strings.indexOfByte(&l.multiline, c, 0) >= 0 {
+                    line.add(ln[i..], st.str)
+                    openQuote = ln[i..i + 1].clone()
+                    break
+                }
+                let e = if j < n { j + 1 } else { n }
+                // A JSON key: a string followed by a colon.
+                var k = e
+                while k < n && ln[k] == ' ' { k += 1 }
+                line.add(ln[i..e], if l.json && k < n && ln[k] == ':' { st.fun } else { st.str })
+                i = e
+                continue
+            }
+            if l.dollarVars && c == '$' && i + 1 < n {
+                var j = i + 1
+                if ln[j] == '{' {
+                    while j < n && ln[j] != '}' { j += 1 }
+                    if j < n { j += 1 }
+                } else {
+                    while j < n && (isIdent(ln[j]) || ln[j] == '?' || ln[j] == '@' || ln[j] == '#') { j += 1 }
+                }
+                line.add(ln[i..j], st.ty)
+                i = j
+                continue
+            }
+            if c >= '0' && c <= '9' {
+                var j = i + 1
+                while j < n && (isIdent(ln[j]) || ln[j] == '.') { j += 1 }
+                line.add(ln[i..j], st.num)
+                i = j
+                continue
+            }
+            if isIdentStart(c) {
+                var j = i + 1
+                while j < n && isIdent(ln[j]) { j += 1 }
+                let w = ln[i..j]
+                var sty = st.base
+                if has(&l.keywords, w) {
+                    sty = st.kw
+                } else if j < n && ln[j] == '(' && !has(&l.types, w) {
+                    sty = st.fun
+                } else if has(&l.types, w) || (w[0] >= 'A' && w[0] <= 'Z' && !l.dollarVars) {
+                    sty = st.ty
+                }
+                line.add(w, sty)
+                i = j
+                continue
+            }
+            if strings.indexOfByte("+-*/%=<>!&|^~?:", c, 0) >= 0 {
+                line.add(ln[i..i + 1], st.op)
+                i += 1
+                continue
+            }
+            let e = tui.nextGrapheme(ln, i)
+            line.add(ln[i..e], st.base)
+            i = e
+        }
+        append(mut &out, line)
+    }
+    return out
+}
+
+fn has(xs: &[]str, w: &str): bool {
+    for x in xs {
+        if x == w { return true }
+    }
+    return false
+}

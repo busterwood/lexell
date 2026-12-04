@@ -1,0 +1,603 @@
+// tui_widgets: the widgets of lib/tui, each a plain state machine over
+// term.Input with a draw method onto a Screen region. Nothing here reads a
+// clock or the terminal: time comes in as numbers the caller sets (setNow,
+// ticks), so every widget is tested with key sequences and screen dumps.
+//
+//   (the prompt editor, TextArea, is lib/tui_textarea)
+//   Select     the picker of OpenCode's dialogs: a filter with fuzzy
+//              matching, category headers, a ▌ bar on the selected row and
+//              a ● on the current one, actions with their own keys
+//   Dialog     the frame: dimmed backdrop, a centred box a quarter of the way
+//              down, a header with the title and "esc", key hints at the foot
+//   spinner, drawPulse, Toast
+//   DoublePress  a key that acts when pressed twice within a window (Esc Esc)
+//
+//     var sel = tui_widgets.newSelect("Commands", options)
+//     match sel.update(&input) {
+//         tui_widgets.SelectEvent.Chosen(v) { run(v) }
+//         else {}
+//     }
+//     let body = dialog.draw(mut &scr, &theme, sel.height(12))
+//     sel.draw(mut &scr, body, &theme, theme.backgroundPanel)
+import "tui"
+import "tui_textarea" as ta
+import "tui_text"
+import "term"
+import "strings"
+import "unicode"
+
+// ---------------------------------------------------------------- fuzzy
+
+fn lowerRune(r: int): int { return if r < 128 { if r >= 65 && r <= 90 { r + 32 } else { r } } else { unicode.lower(r) } }
+
+fn isSep(r: int): bool {
+    return r < 128 && strings.indexOfByte(" /-_.:([,", byte(r), 0) >= 0
+}
+
+// How well pattern matches text, fzf-style: 0 when its characters do not
+// all appear in order (case ignored); otherwise higher for matches at word
+// starts (after a separator or a lower-to-upper change, or at the start)
+// and in runs, lower for gaps. The shortest window that matches is scored.
+pub fn fuzzyScore(pattern: &str, text: &str): int {
+    var p = strings.runes(pattern)
+    if len(p) == 0 { return 1 }
+    let t = strings.runes(text)
+    for i in 0..len(p) { p[i] = lowerRune(p[i]) }
+    // Forward: where the match can end.
+    var pi = 0
+    var end = -1
+    for i in 0..len(t) {
+        if lowerRune(t[i]) == p[pi] {
+            pi += 1
+            if pi == len(p) {
+                end = i
+                break
+            }
+        }
+    }
+    if end < 0 { return 0 }
+    // Backward from there: the latest start, for the shortest window.
+    pi = len(p) - 1
+    var start = end
+    var i = end
+    while i >= 0 {
+        if lowerRune(t[i]) == p[pi] {
+            start = i
+            if pi == 0 { break }
+            pi -= 1
+        }
+        i -= 1
+    }
+    // Score the window, matching greedily from its start.
+    var score = 0
+    pi = 0
+    var run = 0
+    var gap = false
+    for j in start..end + 1 {
+        if pi < len(p) && lowerRune(t[j]) == p[pi] {
+            var bonus = 0
+            if j == 0 || isSep(t[j - 1]) {
+                bonus = 8
+            } else if unicode.isLower(t[j - 1]) && unicode.isUpper(t[j]) {
+                bonus = 7
+            }
+            if pi == 0 { bonus *= 2 }
+            if run > 0 { bonus += 4 + (if run > 2 { 2 } else { run }) }
+            score += 16 + bonus
+            run += 1
+            gap = false
+            pi += 1
+        } else {
+            score -= if gap { 1 } else { 3 }
+            gap = true
+            run = 0
+        }
+    }
+    // A match nearer the start of the text is a little better.
+    score -= if start > 10 { 10 } else { start }
+    return if score < 1 { 1 } else { score }
+}
+
+// ---------------------------------------------------------------- Select
+
+// One choice of a Select.
+pub type SelectOption = record {
+    pub title: str
+    pub description: str
+    pub category: str
+    pub footer: str             // right-aligned on its row
+    pub value: str
+    pub current: bool           // the value in use now: marked ●
+    pub disabled: bool          // not listed
+    pub color: Option[tui.Rgb]  // the title's colour (an agent's)
+}
+
+// An option with a title and value only.
+pub fn option(title: &str, value: &str): SelectOption {
+    return SelectOption{title: title.clone(), description: "", category: "", footer: "", value: value.clone(),
+        current: false, disabled: false, color: None}
+}
+
+// An extra key of a Select ("f" favourite, "ctrl+d" delete), listed in its footer.
+pub type SelectAction = record {
+    pub key: term.Key
+    pub label: str
+    pub command: str
+    pub needsSelection: bool
+}
+
+// What an input did to a Select; the dialog that owns it decides what each means.
+pub type SelectEvent = closed {
+    None                                // nothing for the owner (typing, nothing listed)
+    Moved(str)                          // the selection moved to this value: live preview
+    Chosen(str)                         // Enter or a click
+    Action { command: str; value: str } // an action's key ("" for value when nothing is selected)
+    Adjust { value: str; delta: int }   // ← (-1) or → (+1) on a setting, when adjustable
+    Closed                              // Esc
+}
+
+pub fn (e: &SelectEvent) toStr(): str {
+    return match e {
+        SelectEvent.None { "none" }
+        SelectEvent.Moved(v) { "moved " + v }
+        SelectEvent.Chosen(v) { "chosen " + v }
+        SelectEvent.Action(c, v) { "action " + c + " " + v }
+        SelectEvent.Adjust(v, d) { "adjust " + v + " " + d.toStr() }
+        SelectEvent.Closed { "closed" }
+    }
+}
+
+// One row of the list: a category header (option -1) or an option.
+type ListRow = record { header: str; option: int }
+
+// A list of options with a filter, as OpenCode's dialog-select.
+pub type Select = record {
+    pub title: str
+    pub options: []SelectOption
+    pub actions: []SelectAction
+    pub filter: ta.TextArea
+    pub flat: bool              // while filtering, one list sorted by score, no headers
+    pub adjustable: bool        // ← and → give Adjust (settings)
+    rows: []ListRow
+    selected: int               // index into rows of the selected option, or -1
+    scroll: int
+    listTop: int                // the screen row of the list's first row at the last draw
+    listX: int
+    listW: int
+    listH: int
+}
+
+pub fn newSelect(title: &str, options: []SelectOption): Select {
+    var f = ta.newTextArea()
+    f.singleLine = true
+    f.maxHeight = 1
+    f.placeholder = "Search"
+    var s = Select{title: title.clone(), options: options, actions: [], filter: f, flat: false, adjustable: false,
+        rows: [], selected: -1, scroll: 0, listTop: -1, listX: 0, listW: 0, listH: 0}
+    s.refilter(true)
+    return s
+}
+
+// Rebuilds the rows after the options or the filter changed. Without a
+// filter the options keep their order, grouped by category in order of
+// first appearance; with one, only matches show, best first (a title
+// match counts twice a category match).
+pub fn (s: mut &Select) refilter(toCurrent: bool) {
+    let pattern = s.filter.value()
+    var picked: []int = []
+    var scores: []int = []
+    for i in 0..len(s.options) {
+        let o = &s.options[i]
+        if o.disabled { continue }
+        if len(pattern) == 0 {
+            append(mut &picked, i)
+            append(mut &scores, 0)
+            continue
+        }
+        let sc = fuzzyScore(&pattern, &o.title) * 2 + fuzzyScore(&pattern, &o.category)
+        if fuzzyScore(&pattern, &o.title) > 0 || fuzzyScore(&pattern, &o.category) > 0 {
+            append(mut &picked, i)
+            append(mut &scores, sc)
+        }
+    }
+    if len(pattern) > 0 {
+        // Best first; equal scores keep the options' order.
+        var order: []int = []
+        for i in 0..len(picked) { append(mut &order, i) }
+        sortByScore(mut &order, &scores)
+        var sorted: []int = []
+        for i in order { append(mut &sorted, picked[i]) }
+        picked = sorted
+    }
+    s.rows = []
+    if len(pattern) > 0 && s.flat {
+        for i in picked { append(mut &s.rows, ListRow{header: "", option: i}) }
+    } else {
+        // Group by category, categories in order of first appearance.
+        var cats: []str = []
+        for i in picked {
+            if !hasStr(&cats, &s.options[i].category) { append(mut &cats, s.options[i].category.clone()) }
+        }
+        for c in cats {
+            if len(c) > 0 { append(mut &s.rows, ListRow{header: c.clone(), option: -1}) }
+            for i in picked {
+                if s.options[i].category == c { append(mut &s.rows, ListRow{header: "", option: i}) }
+            }
+        }
+    }
+    s.selected = -1
+    if toCurrent {
+        for r in 0..len(s.rows) {
+            if s.rows[r].option >= 0 && s.options[s.rows[r].option].current { s.selected = r }
+        }
+    }
+    if s.selected < 0 { s.selected = s.nextOption(-1, 1) }
+    s.scroll = 0
+}
+
+fn hasStr(xs: &[]str, x: &str): bool {
+    for y in xs {
+        if y == x { return true }
+    }
+    return false
+}
+
+// A stable insertion sort of order by scores, highest first.
+fn sortByScore(order: mut &[]int, scores: &[]int) {
+    for i in 1..len(order) {
+        var j = i
+        while j > 0 && scores[order[j]] > scores[order[j - 1]] {
+            swap(order, j, j - 1)
+            j -= 1
+        }
+    }
+}
+
+// The next option row from r in direction dir, or r when there is none.
+fn (s: &Select) nextOption(r: int, dir: int): int {
+    var i = r + dir
+    while i >= 0 && i < len(s.rows) {
+        if s.rows[i].option >= 0 { return i }
+        i += dir
+    }
+    return r
+}
+
+// The value of the selected option ("" when nothing is listed).
+pub fn (s: &Select) value(): str {
+    if s.selected < 0 || s.selected >= len(s.rows) { return "" }
+    return s.options[s.rows[s.selected].option].value.clone()
+}
+
+// Selects the option with value v (when it is listed).
+pub fn (s: mut &Select) selectValue(v: &str) {
+    for r in 0..len(s.rows) {
+        if s.rows[r].option >= 0 && s.options[s.rows[r].option].value == v { s.selected = r }
+    }
+}
+
+fn (s: mut &Select) moveBy(n: int): SelectEvent {
+    if s.selected < 0 { return SelectEvent.None }
+    let before = s.selected
+    var steps = if n < 0 { -n } else { n }
+    let dir = if n < 0 { -1 } else { 1 }
+    while steps > 0 {
+        let nx = s.nextOption(s.selected, dir)
+        if nx == s.selected { break }
+        s.selected = nx
+        steps -= 1
+    }
+    // At an end, Up wraps to the last and Down to the first (one step only).
+    if s.selected == before && (n == 1 || n == -1) {
+        s.selected = if dir > 0 { s.nextOption(-1, 1) } else { s.nextOption(len(s.rows), -1) }
+    }
+    if s.selected == before { return SelectEvent.None }
+    return SelectEvent.Moved(s.value())
+}
+
+// Handles one input.
+pub fn (s: mut &Select) update(input: &term.Input): SelectEvent {
+    match input {
+        term.Input.Press(key) {
+            for a in s.actions {
+                if a.key == key {
+                    if a.needsSelection && s.selected < 0 { return SelectEvent.None }
+                    return SelectEvent.Action{command: a.command.clone(), value: s.value()}
+                }
+            }
+            let plain = key.mods == 0
+            if key.code == term.Code.Escape && plain { return SelectEvent.Closed }
+            if key.code == term.Code.Enter && plain {
+                if s.selected < 0 { return SelectEvent.None }
+                return SelectEvent.Chosen(s.value())
+            }
+            if (key.code == term.Code.Up && plain) || key.isCtrl('p') { return s.moveBy(-1) }
+            if (key.code == term.Code.Down && plain) || key.isCtrl('n') { return s.moveBy(1) }
+            let page = if s.listH > 1 { s.listH - 1 } else { 10 }
+            if key.code == term.Code.PageUp && plain { return s.moveBy(-page) }
+            if key.code == term.Code.PageDown && plain { return s.moveBy(page) }
+            if s.adjustable && plain && (key.code == term.Code.Left || key.code == term.Code.Right) {
+                if s.selected < 0 { return SelectEvent.None }
+                return SelectEvent.Adjust{value: s.value(), delta: if key.code == term.Code.Left { -1 } else { 1 }}
+            }
+        }
+        term.Input.Mouse(m) { return s.mouse(m) }
+        else {}
+    }
+    let before = s.value()
+    match s.filter.update(input) {
+        ta.Edit.Changed {
+            s.refilter(false)
+            let after = s.value()
+            if after != before && len(after) > 0 { return SelectEvent.Moved(after) }
+        }
+        else {}
+    }
+    return SelectEvent.None
+}
+
+fn (s: mut &Select) mouse(m: term.Mouse): SelectEvent {
+    if m.kind == term.MouseKind.WheelUp { return s.moveBy(-1) }
+    if m.kind == term.MouseKind.WheelDown { return s.moveBy(1) }
+    if m.kind != term.MouseKind.Press || m.button != 0 { return SelectEvent.None }
+    if s.listTop < 0 || m.y < s.listTop || m.y >= s.listTop + s.listH || m.x < s.listX || m.x >= s.listX + s.listW {
+        return SelectEvent.None
+    }
+    let r = s.scroll + m.y - s.listTop
+    if r >= len(s.rows) || s.rows[r].option < 0 { return SelectEvent.None }
+    s.selected = r
+    return SelectEvent.Chosen(s.value())
+}
+
+// The rows the Select wants for its body when it may have maxList rows of
+// list: the filter, a blank row, the list, and the actions' footer.
+pub fn (s: &Select) height(maxList: int): int {
+    var n = len(s.rows)
+    if n > maxList { n = maxList }
+    if n < 1 { n = 1 }
+    return 2 + n + (if len(s.actions) > 0 { 2 } else { 0 })
+}
+
+// Draws the Select into r (a dialog's body) on background bg.
+pub fn (s: mut &Select) draw(scr: mut &tui.Screen, r: tui.Rect, th: &tui.Theme, bg: tui.Rgb) {
+    if r.h < 3 { return }
+    s.filter.draw(scr, tui.Rect{x: r.x, y: r.y, w: r.w, h: 1}, th, bg)
+    var listH = r.h - 2
+    if len(s.actions) > 0 { listH -= 2 }
+    if listH < 1 { listH = 1 }
+    s.listTop = r.y + 2
+    s.listX = r.x
+    s.listW = r.w
+    s.listH = listH
+    // Keep the selection in view (with its header, when it is the first of a group).
+    if s.selected >= 0 {
+        if s.selected < s.scroll { s.scroll = s.selected }
+        if s.selected - 1 >= 0 && s.selected - 1 < s.scroll && s.rows[s.selected - 1].option < 0 { s.scroll = s.selected - 1 }
+        if s.selected >= s.scroll + listH { s.scroll = s.selected - listH + 1 }
+    }
+    if len(s.rows) == 0 {
+        scr.put(r.x + 2, s.listTop, "No results", tui.Style.of(th.textMuted, bg))
+    }
+    for y in 0..listH {
+        let ri = s.scroll + y
+        if ri >= len(s.rows) { break }
+        let row = &s.rows[ri]
+        let sy = s.listTop + y
+        if row.option < 0 {
+            scr.put(r.x + 2, sy, &tui_text.truncate(&row.header, r.w - 2, tui_text.Side.Right),
+                tui.Style.of(th.accent, bg).bold())
+            continue
+        }
+        let o = &s.options[row.option]
+        let sel = ri == s.selected
+        let rowBg = if sel { th.backgroundElement } else { bg }
+        scr.fill(tui.Rect{x: r.x, y: sy, w: r.w, h: 1}, tui.Style.bg(rowBg))
+        if sel { scr.put(r.x, sy, "▌", tui.Style.of(th.primary, rowBg)) }
+        if o.current { scr.put(r.x + 1, sy, "●", tui.Style.of(th.primary, rowBg)) }
+        let footerW = tui.width(&o.footer)
+        let room = r.w - 3 - (if footerW > 0 { footerW + 2 } else { 0 })
+        var tst = tui.Style.of(o.color.unwrapOr(th.text), rowBg)
+        if sel { tst = tst.bold() }
+        let title = tui_text.truncate(&o.title, room, tui_text.Side.Right)
+        var x = scr.put(r.x + 3, sy, &title, tst)
+        if len(o.description) > 0 && o.description != o.category && x + 2 < r.x + 3 + room {
+            let left = r.x + 3 + room - x - 1
+            x = scr.put(x + 1, sy, &tui_text.truncate(&o.description, left, tui_text.Side.Right),
+                tui.Style.of(th.textMuted, rowBg))
+        }
+        if footerW > 0 { scr.putRight(r.right() - 1, sy, &o.footer, tui.Style.of(th.textMuted, rowBg)) }
+    }
+    if len(s.actions) > 0 {
+        var hints: []Hint = []
+        for a in s.actions { append(mut &hints, Hint{key: a.key.toStr(), label: a.label.clone()}) }
+        drawHints(scr, r.x, r.bottom() - 1, r.w, &hints, th, bg)
+    }
+}
+
+// ---------------------------------------------------------------- Dialog
+
+// A key and what it does, for a footer: "enter select".
+pub type Hint = record {
+    pub key: str
+    pub label: str
+}
+
+pub fn hint(key: &str, label: &str): Hint { return Hint{key: key.clone(), label: label.clone()} }
+
+// Draws hints "key label  key label" from x along row y, cut to w columns.
+// (Hints that do not fit whole in w columns are left out.)
+pub fn drawHints(scr: mut &tui.Screen, x: int, y: int, w: int, hints: &[]Hint, th: &tui.Theme, bg: tui.Rgb) {
+    let old = scr.getClip()
+    scr.setClip(old.intersect(tui.Rect{x: x, y: y, w: w, h: 1}))
+    var cx = x
+    for i in 0..len(hints) {
+        if i > 0 { cx += 2 }
+        // Only whole hints: the ones that do not fit are left out.
+        if cx + tui.width(&hints[i].key) + 1 + tui.width(&hints[i].label) > x + w { break }
+        cx = scr.put(cx, y, &hints[i].key, tui.Style.of(th.text, bg).bold())
+        cx = scr.put(cx + 1, y, &hints[i].label, tui.Style.of(th.textMuted, bg))
+    }
+    scr.setClip(old)
+}
+
+// A dialog's width: 60, 88 or 116 columns (never wider than the screen less 2).
+pub type DialogSize = value closed { Small; Medium; Large }
+
+// The frame of a modal dialog: OpenCode's dialog host.
+pub type Dialog = record {
+    pub title: str
+    pub size: DialogSize
+    pub hints: []Hint
+}
+
+pub fn newDialog(title: &str, size: DialogSize): Dialog { return Dialog{title: title.clone(), size: size, hints: []} }
+
+// Where a dialog whose body is bodyH rows sits on a screen of area: the
+// box, a quarter of the way down (higher when it would not fit).
+pub fn (d: &Dialog) frame(area: tui.Rect, bodyH: int): tui.Rect {
+    let want = match d.size {
+        DialogSize.Small { 60 }
+        DialogSize.Medium { 88 }
+        DialogSize.Large { 116 }
+    }
+    let w = if want > area.w - 2 { area.w - 2 } else { want }
+    var h = 3 + bodyH + 1 + (if len(d.hints) > 0 { 2 } else { 0 })
+    if h > area.h { h = area.h }
+    var y = area.y + area.h / 4
+    if y + h > area.bottom() { y = area.bottom() - h }
+    if y < area.y { y = area.y }
+    return tui.Rect{x: area.x + (area.w - w) / 2, y: y, w: if w < 0 { 0 } else { w }, h: h}
+}
+
+// The body's rectangle inside a frame.
+pub fn (d: &Dialog) body(frame: tui.Rect): tui.Rect {
+    var h = frame.h - 4 - (if len(d.hints) > 0 { 2 } else { 0 })
+    if h < 0 { h = 0 }
+    return tui.Rect{x: frame.x + 2, y: frame.y + 3, w: frame.w - 4, h: h}
+}
+
+// Dims the whole screen (black at alpha 150), draws the box with the
+// title, "esc" and the hints, and gives the body's rectangle.
+pub fn (d: &Dialog) draw(scr: mut &tui.Screen, th: &tui.Theme, bodyH: int): tui.Rect {
+    let area = scr.area()
+    scr.clearClip()
+    scr.blend(area, tui.rgb(0, 0, 0), 150, th.screenFg, th.screenBg)
+    let f = d.frame(area, bodyH)
+    let bg = th.solidBg(th.backgroundPanel)
+    scr.fill(f, tui.Style.bg(bg))
+    let room = f.w - 4 - 4
+    scr.put(f.x + 2, f.y + 1, &tui_text.truncate(&d.title, room, tui_text.Side.Right), tui.Style.of(th.text, bg).bold())
+    scr.putRight(f.right() - 2, f.y + 1, "esc", tui.Style.of(th.textMuted, bg))
+    if len(d.hints) > 0 { drawHints(scr, f.x + 2, f.bottom() - 2, f.w - 4, &d.hints, th, bg) }
+    return d.body(f)
+}
+
+// Where a mouse press landed: on the backdrop (the dialog closes, as
+// OpenCode's does), on "esc", or inside the box.
+pub type Hit = value closed { Backdrop; Close; Inside }
+
+pub fn (d: &Dialog) hit(area: tui.Rect, bodyH: int, x: int, y: int): Hit {
+    let f = d.frame(area, bodyH)
+    if !f.contains(x, y) { return Hit.Backdrop }
+    if y == f.y + 1 && x >= f.right() - 5 && x < f.right() - 2 { return Hit.Close }
+    return Hit.Inside
+}
+
+// ---------------------------------------------------------------- busy feedback
+
+const SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+// The Braille spinner's frame for tick (OpenCode's frames; one per tick at ~12 fps).
+pub fn spinner(tick: int): &str {
+    let i = (if tick < 0 { -tick } else { tick }) % 10
+    return SPINNER[i * 3..i * 3 + 3]
+}
+
+// The pulse bar: a short bright segment sweeping left and right across
+// w cells of row y, fading at its ends from color into base (the colour
+// under it), one cell per tick. It draws "━" over what is there.
+pub fn drawPulse(scr: mut &tui.Screen, x: int, y: int, w: int, tick: int, color: tui.Rgb, base: tui.Rgb) {
+    if w <= 0 { return }
+    var seg = w / 6
+    if seg < 4 { seg = 4 }
+    if seg > w { seg = w }
+    let span = w - seg
+    var pos = 0
+    if span > 0 {
+        let p = (if tick < 0 { -tick } else { tick }) % (2 * span)
+        pos = if p <= span { p } else { 2 * span - p }
+    }
+    let half = seg / 2
+    for i in 0..seg {
+        // Full colour in the middle (one cell, or two for an even length), fading towards both ends.
+        let d = if seg % 2 == 1 { if i < half { half - i } else { i - half } } else { if i < half { half - 1 - i } else { i - half } }
+        let alpha = 255 - d * 180 / half
+        scr.put(x + pos + i, y, "━", tui.Style.fg(tui.mix(base, color, alpha)))
+    }
+}
+
+// ---------------------------------------------------------------- toasts
+
+pub type ToastKind = value closed { Info; Success; Warning; Error }
+
+// A short message in the top right corner until the caller's clock passes until.
+pub type Toast = record {
+    pub message: str
+    pub kind: ToastKind
+    pub until: int
+}
+
+pub fn (t: &Toast) visible(now: int): bool { return now < t.until }
+
+// Draws the toast at the top right of area: a panel with a rail in the
+// kind's colour and the message wrapped to at most 3 lines.
+pub fn (t: &Toast) draw(scr: mut &tui.Screen, area: tui.Rect, th: &tui.Theme) {
+    var w = tui.width(&t.message) + 4
+    if w > 50 { w = 50 }
+    if w > area.w - 2 { w = area.w - 2 }
+    if w < 6 { return }
+    var lines = tui_text.wrapText(&t.message, w - 4, tui.Style.fg(th.text))
+    while len(lines) > 3 { pop(mut &lines) }
+    let color = match t.kind {
+        ToastKind.Info { th.info }
+        ToastKind.Success { th.success }
+        ToastKind.Warning { th.warning }
+        ToastKind.Error { th.error }
+    }
+    let bg = th.solidBg(th.backgroundPanel)
+    let box = tui.Rect{x: area.right() - w - 1, y: area.y + 1, w: w, h: len(lines) + 2}
+    scr.fill(box, tui.Style.bg(bg))
+    scr.box(box, tui.Border.Rail, tui.Style.of(color, bg))
+    for i in 0..len(lines) {
+        var l = lines[i].clone()
+        l.fill = bg
+        tui_text.draw(scr, box.x + 2, box.y + 1 + i, w - 3, &l)
+    }
+}
+
+// ---------------------------------------------------------------- double press
+
+// A key that acts only when pressed twice within window (Esc Esc to
+// interrupt: 500 ms, design/lxa-tests D26). The first press arms it; the
+// app shows a hint while armed(now).
+pub type DoublePress = record {
+    pub window: int
+    at: int
+}
+
+pub fn newDoublePress(window: int): DoublePress { return DoublePress{window: window, at: -1} }
+
+// A press at now: true when it is the second within the window (and disarms).
+pub fn (d: mut &DoublePress) press(now: int): bool {
+    if d.at >= 0 && now - d.at < d.window {
+        d.at = -1
+        return true
+    }
+    d.at = now
+    return false
+}
+
+pub fn (d: &DoublePress) armed(now: int): bool { return d.at >= 0 && now - d.at < d.window }
+
+// Forgets a first press (another key came between).
+pub fn (d: mut &DoublePress) reset() { d.at = -1 }

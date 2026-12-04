@@ -1,0 +1,322 @@
+// fswatch: notices changes to a few small trees of files, such as a
+// program's config directory, while the program runs (lxa's live reload,
+// design/lxa.md 3.4).
+//
+// The watcher is told roots: directories (watched to a depth), files, or
+// paths that do not exist yet. next() waits as a task until something under
+// them changes, waits for the changes to settle, and gives the files that
+// were added, changed or removed.
+//
+// inotify only wakes it: what changed is found by scanning the roots again
+// and comparing each file's size, mtime, inode and content hash with the
+// last scan. So the ways editors save (write a temporary file, then rename
+// it over the old one), a directory deleted and made again, or a root that
+// appears later are all seen, and a touch that leaves the content as it was
+// is not a change. Directories are watched, never files. A root that does
+// not exist is watched through its nearest existing ancestor.
+//
+// When inotify is not there, or it runs out of watches, the watcher polls
+// instead: it scans every pollMs. That is cheap, because the trees are
+// meant to be small (maxFiles and maxDepth bound them).
+import "fs"
+import "io"
+import "hash"
+import "task"
+
+extern "c" fn inotifyInit(flags: i32): i32 as "inotify_init1"
+extern "c" fn inotifyAdd(fd: i32, path: &str, mask: u32): i32 as "inotify_add_watch"
+extern "c" fn cClose(fd: i32): i32 as "close"
+extern "c" fn errno(): int as "lxl_errno"
+extern "c" fn sysRead(fd: int, buf: mut &[byte], n: int): int as "lxl_read"
+extern "c" fn rtFdWait(fd: int, dir: int, ms: int, cancellable: bool, w: ptr): int as "lxllib_fd_wait"
+
+const IN_NONBLOCK = 2048
+const IN_CLOEXEC = 524288
+// IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO |
+// IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF
+const MASK = 4046
+
+// What happened to one file between two scans.
+pub type Kind = value closed { Added; Modified; Removed }
+
+pub fn (k: Kind) toStr(): str {
+    return match k {
+        Kind.Added { "added" }
+        Kind.Modified { "modified" }
+        Kind.Removed { "removed" }
+    }
+}
+
+pub type Change = record {
+    pub path: str
+    pub kind: Kind
+}
+
+pub fn (c: &Change) toStr(): str { return c.kind.toStr() + " " + c.path }
+
+// Why next() gave no changes.
+pub type Stop = value closed { Cancelled; Timeout }
+
+pub type Options = record {
+    pub debounceMs: int      // quiet time after the last event before scanning
+    pub pollMs: int          // scan interval when polling
+    pub maxDepth: int        // directory levels below a root that are scanned
+    pub maxFiles: int        // files kept per scan; the rest are not watched
+    pub maxHashBytes: int    // larger files are compared by size, mtime and inode only
+    pub poll: bool           // poll even when inotify is there (tests, network file systems)
+}
+
+pub fn options(): Options {
+    return Options{debounceMs: 150, pollMs: 2000, maxDepth: 4, maxFiles: 2000, maxHashBytes: 4194304, poll: false}
+}
+
+// One file as the last scan saw it.
+type Seen = record {
+    path: str
+    size: int
+    mtimeNs: int
+    ino: int
+    sum: u64
+}
+
+pub type Watcher = record {
+    roots: []str
+    opt: Options
+    fd: int                  // the inotify descriptor, or -1 when polling
+    watched: FastMap[str, int]
+    files: []Seen
+    buf: []byte
+}
+
+// A watcher over roots. It scans them once now, so the first next() reports
+// only what changes after this call.
+pub fn watch(roots: &[]str, opt: Options): Watcher {
+    var rs: []str = []
+    for r in roots { append(mut &rs, trimSlash(r)) }
+    let fd = if opt.poll { -1 } else { int(inotifyInit(i32(IN_NONBLOCK + IN_CLOEXEC))) }
+    var w = Watcher{roots: rs, opt: opt, fd: fd, watched: newFastMap(),
+        files: [], buf: array(4096, byte(0))}
+    w.files = w.scan()
+    if w.fd >= 0 { w.addWatches() }
+    return w
+}
+
+pub fn (w: mut &Watcher) drop() { w.closeFd() }
+
+// Closes the inotify descriptor: the watcher polls from then on.
+fn (w: mut &Watcher) closeFd() {
+    if w.fd >= 0 {
+        cClose(i32(w.fd))
+        w.fd = -1
+    }
+}
+
+// Whether the watcher fell back to polling.
+pub fn (w: &Watcher) polling(): bool { return w.fd < 0 }
+
+// The number of files the last scan saw.
+pub fn (w: &Watcher) fileCount(): int { return len(w.files) }
+
+// Waits until files under the roots change, then gives the changes, with
+// paths in the order the scan found them: Removed after the others. Waits at
+// most ms milliseconds (-1: no limit), giving Err(Timeout) when nothing
+// changed in that time. Err(Cancelled) when the task is cancelled.
+pub fn (w: mut &Watcher) next(ms: int, wh: Where): Result[[]Change, Stop] {
+    var left = ms
+    while true {
+        if w.fd < 0 {
+            var nap = w.opt.pollMs
+            if left >= 0 && left < nap { nap = left }
+            if task.sleep(nap).isErr() { return Err(Stop.Cancelled) }
+            if left >= 0 { left -= nap }
+        } else {
+            let got = rtFdWait(w.fd, 0, left, true, wh.cstr())
+            if got == 1 { return Err(Stop.Cancelled) }
+            if got == 3 { return Err(Stop.Timeout) }
+            if got < 0 {
+                w.closeFd()                                       // the descriptor failed: poll from now on
+                continue
+            }
+            w.drain()
+            // Wait for the events to stop for debounceMs: an editor's save,
+            // or a checkout, is many events.
+            while true {
+                let more = rtFdWait(w.fd, 0, w.opt.debounceMs, true, wh.cstr())
+                if more == 1 { return Err(Stop.Cancelled) }
+                if more != 0 { break }
+                w.drain()
+            }
+        }
+        let now = w.scan()
+        let changes = diff(&w.files, &now)
+        w.files = now
+        if w.fd >= 0 { w.addWatches() }                           // new directories, or a root that appeared
+        if len(changes) > 0 { return Ok(changes) }
+        if left == 0 { return Err(Stop.Timeout) }
+    }
+    return Err(Stop.Timeout)
+}
+
+// Takes the file at path as it is now into the last scan, so that a change
+// the program made itself (the settings dialog writing the config) is not
+// reported back to it.
+pub fn (w: mut &Watcher) accept(path: &str) {
+    let p = trimSlash(path)
+    var kept: []Seen = []
+    for s in &w.files { if s.path != p { append(mut &kept, s.clone()) } }
+    match seen(&p, w.opt.maxHashBytes) {
+        Some(s) { append(mut &kept, s) }
+        None {}
+    }
+    w.files = kept
+}
+
+// Reads and discards the pending events: the scan finds what they were about.
+fn (w: mut &Watcher) drain() {
+    while true {
+        let n = sysRead(w.fd, mut &w.buf, len(w.buf))
+        if n <= 0 { return }
+    }
+}
+
+fn (w: &Watcher) scan(): []Seen {
+    var out: []Seen = []
+    for r in &w.roots {
+        match fs.stat(r) {
+            Ok(st) {
+                if st.isDir() {
+                    walk(r, 0, &w.opt, mut &out)
+                } else if len(out) < w.opt.maxFiles {
+                    match seen(r, w.opt.maxHashBytes) {
+                        Some(s) { append(mut &out, s) }
+                        None {}
+                    }
+                }
+            }
+            Err(_) {}
+        }
+    }
+    return out
+}
+
+fn walk(dir: &str, depth: int, opt: &Options, out: mut &[]Seen) {
+    let entries = match fs.list(dir) {
+        Ok(es) { es }
+        Err(_) { return }
+    }
+    for e in &entries {
+        if len(out) >= opt.maxFiles { return }
+        let p = fs.join(dir, &e.name)
+        if e.kind == fs.Kind.Dir {
+            if depth < opt.maxDepth { walk(&p, depth + 1, opt, out) }
+        } else {
+            // A link is followed by stat: a config kept elsewhere and linked in is watched by content.
+            match seen(&p, opt.maxHashBytes) {
+                Some(s) { append(out, s) }
+                None {}
+            }
+        }
+    }
+}
+
+fn seen(path: &str, maxHash: int): Option[Seen] {
+    let st = match fs.stat(path) {
+        Ok(s) { s }
+        Err(_) { return None }
+    }
+    if st.isDir() { return None }
+    var sum: u64 = 0
+    if st.size <= maxHash {
+        match io.read(path) {
+            Ok(text) { sum = hash.sipStr(&text) }
+            Err(_) {}
+        }
+    }
+    return Some(Seen{path: path.clone(), size: st.size, mtimeNs: st.mtimeNs, ino: st.ino, sum: sum})
+}
+
+// The changes from old to now. A file whose content hash is the same is
+// unchanged, whatever its mtime; one too large to hash is changed when its
+// size, mtime or inode is.
+fn diff(old: &[]Seen, now: &[]Seen): []Change {
+    var at: FastMap[str, int] = newFastMap()
+    for i in 0..len(old) { at.put(old[i].path.clone(), i) }
+    var matched: []bool = array(len(old), false)
+    var out: []Change = []
+    for s in now {
+        if !at.has(&s.path) {
+            append(mut &out, Change{path: s.path.clone(), kind: Kind.Added})
+            continue
+        }
+        let i = at.at(s.path.clone())
+        matched[i] = true
+        let o = &old[i]
+        let changed = if o.sum != 0 || s.sum != 0 { o.sum != s.sum || o.size != s.size }
+            else { o.size != s.size || o.mtimeNs != s.mtimeNs || o.ino != s.ino }
+        if changed { append(mut &out, Change{path: s.path.clone(), kind: Kind.Modified}) }
+    }
+    for i in 0..len(old) {
+        if !matched[i] { append(mut &out, Change{path: old[i].path.clone(), kind: Kind.Removed}) }
+    }
+    return out
+}
+
+// Watches every directory the roots need: each scanned directory, a file
+// root's directory, and the nearest existing ancestor of a root that is not
+// there yet. Falls back to polling when inotify refuses (out of watches).
+fn (w: mut &Watcher) addWatches() {
+    var dirs: []str = []
+    for r in &w.roots {
+        match fs.stat(r) {
+            Ok(st) {
+                if st.isDir() { dirsUnder(r, 0, w.opt.maxDepth, mut &dirs) } else { append(mut &dirs, parentOf(r)) }
+            }
+            Err(_) { append(mut &dirs, existingAncestor(r)) }
+        }
+    }
+    for d in &dirs {
+        if w.watched.has(d) { continue }
+        let wd = inotifyAdd(i32(w.fd), d, u32(MASK))
+        if wd < i32(0) {
+            let e = errno()
+            if e == 28 || e == 12 {                               // ENOSPC (the watch limit), ENOMEM
+                w.closeFd()
+                return
+            }
+            continue                                              // gone already, or not readable: the scan copes
+        }
+        w.watched.put(d.clone(), int(wd))
+    }
+}
+
+fn dirsUnder(dir: &str, depth: int, maxDepth: int, out: mut &[]str) {
+    append(out, dir.clone())
+    if depth >= maxDepth { return }
+    match fs.list(dir) {
+        Ok(es) {
+            for e in &es {
+                if e.kind == fs.Kind.Dir { dirsUnder(&fs.join(dir, &e.name), depth + 1, maxDepth, out) }
+            }
+        }
+        Err(_) {}
+    }
+}
+
+fn parentOf(path: &str): str {
+    var i = len(path) - 1
+    while i > 0 && path[i] != '/' { i -= 1 }
+    if i <= 0 { return if len(path) > 0 && path[0] == '/' { "/" } else { "." } }
+    return path[0..i].clone()
+}
+
+fn existingAncestor(path: &str): str {
+    var p = parentOf(path)
+    while p != "/" && p != "." && !fs.exists(&p) { p = parentOf(&p) }
+    return p
+}
+
+fn trimSlash(p: &str): str {
+    var s = p.clone()
+    while len(s) > 1 && s[len(s) - 1] == '/' { s = s[0..len(s) - 1].clone() }
+    return s
+}

@@ -1,0 +1,600 @@
+// tui_scroll: a transcript view. A virtual list of items of any height,
+// scrolled by an anchor (the item at the top of the viewport and how many
+// lines into it), never by a total line count, so a list of any length
+// scrolls at the same cost and only the items on screen are rendered.
+//
+// The items come from a Source: their count, a stable id per item, a
+// version that changes when an item's content changes (a reply still
+// streaming), and the styled lines of one item at a width and a "view"
+// (the caller's own number: summary or detailed). Wrapped lines are cached
+// per item, keyed by width, view and version, and the cache is bounded
+// (MAX_LINES lines, least recently used first: design/lxa.md section 11).
+//
+// When the window is resized every item is wrapped again at the new width
+// and the anchor item stays at the top, so the text does not jump. At the
+// bottom the view follows new output; scrolled up, it stays put and counts
+// the new lines, shown in a pill "↓ 37 new lines · Ctrl+End". Another pill
+// "↑ top · Ctrl+Home" shows when not at the top. Both are clickable.
+//
+//     var v = tui_scroll.newScrollView()
+//     match v.update(&input, &src) { tui_scroll.Scroll.Ignored { ... } else {} }
+//     v.draw(mut &scr, rect, &src, &theme)
+import "tui"
+import "tui_text"
+import "term"
+
+// The items of a ScrollView. i counts from 0 (the oldest) to count() - 1.
+pub type Source = interface {
+    fn (&Self) count(): int
+    // An id that stays with the item when items are added before it.
+    fn (&Self) id(i: int): int
+    // Changes whenever the item's content changes.
+    fn (&Self) version(i: int): int
+    // Whether the item is a prompt of the user (Alt+Up and Alt+Down jump between them).
+    fn (&Self) isPrompt(i: int): bool
+    // The number (from 1) of the message item i is part of, for "message
+    // 12 of 48": a message is a prompt or a reply, and tool lines are part of
+    // their reply (design/lxa-tests D15). 0 for none.
+    fn (&Self) messageOf(i: int): int
+    // How many messages there are.
+    fn (&Self) messageCount(): int
+    // The item's lines at width columns in view number view.
+    fn (&Self) render(i: int, width: int, view: int): []tui_text.Line
+}
+
+// The lines the wrap cache holds before it drops the least recently used items.
+pub const MAX_LINES = 2000
+
+// One cached item: its lines and what they were made for.
+type Entry = record {
+    width: int
+    view: int
+    version: int
+    lines: []tui_text.Line
+    used: int
+}
+
+// What a key or mouse event did to the view.
+pub type Scroll = value closed { Ignored; Scrolled }
+
+// What a key does in the view.
+pub type ScrollAction = value closed { PageUp; PageDown; HalfUp; HalfDown; LinesUp; LinesDown; Top; Bottom; PrevPrompt; NextPrompt }
+
+pub type ScrollBind = value record {
+    pub key: term.Key
+    pub action: ScrollAction
+}
+
+// The keys of design/lxa.md 7.8: PageUp/PageDown, Ctrl+Alt+U/D half a
+// page, Ctrl+Up/Down three lines, Ctrl+Home or Ctrl+G to the top, Ctrl+End
+// or Ctrl+Alt+G to the bottom, Alt+Up/Down to the previous/next prompt.
+pub fn defaultScrollKeys(): []ScrollBind {
+    let table = ["pageup", "pagedown", "ctrl+alt+u", "ctrl+alt+d", "ctrl+up", "ctrl+down", "ctrl+home", "ctrl+g",
+        "ctrl+end", "ctrl+alt+g", "alt+up", "alt+down"]
+    let acts = [ScrollAction.PageUp, ScrollAction.PageDown, ScrollAction.HalfUp, ScrollAction.HalfDown,
+        ScrollAction.LinesUp, ScrollAction.LinesDown, ScrollAction.Top, ScrollAction.Top, ScrollAction.Bottom,
+        ScrollAction.Bottom, ScrollAction.PrevPrompt, ScrollAction.NextPrompt]
+    var out: []ScrollBind = []
+    for i in 0..len(table) { append(mut &out, ScrollBind{key: term.parseKey(table[i]).unwrap(), action: acts[i]}) }
+    return out
+}
+
+// A position: an item and a line in it.
+type Pos = value record { item: int; line: int }
+
+fn before(a: Pos, b: Pos): bool { return a.item < b.item || (a.item == b.item && a.line < b.line) }
+
+pub type ScrollView = record {
+    pub view: int                   // the caller's view number, passed to render
+    pub positionLabel: str          // "message" in "message 12 of 48"
+    pub keys: []ScrollBind
+    pub showPositionFor: int        // how long after a scroll the position shows (caller's clock)
+    anchor: Pos
+    anchorId: int
+    follow: bool
+    newLines: int
+    seenId: int                     // the last item when the view was last at the bottom
+    seenChars: int                  // and how much of it there was then (characters, not spaces)
+    seenLines: int                  // its lines then, at seenWidth
+    seenWidth: int
+    seenTrail: int                  // blank lines it ended with then
+    width: int
+    height: int
+    cache: FastMap[int, Entry]
+    cached: int                     // lines in the cache
+    stamp: int
+    renders: int                    // items rendered so far (for tests and tuning)
+    now: int
+    scrolledAt: int
+    topPill: tui.Rect
+    bottomPill: tui.Rect
+}
+
+pub fn newScrollView(): ScrollView {
+    let none = tui.Rect{x: 0, y: 0, w: 0, h: 0}
+    return ScrollView{view: 0, positionLabel: "message", keys: defaultScrollKeys(), showPositionFor: 1500,
+        anchor: Pos{item: 0, line: 0}, anchorId: -1, follow: true, newLines: 0, seenId: -1, seenChars: 0, seenLines: 0, seenWidth: 0, seenTrail: 0, width: 0,
+        height: 0, cache: newFastMap(), cached: 0, stamp: 0, renders: 0, now: 0, scrolledAt: -1000000000, topPill: none,
+        bottomPill: none}
+}
+
+// The caller's clock (for how long the position shows after scrolling).
+pub fn (v: mut &ScrollView) setNow(now: int) { v.now = now }
+
+// Whether the view follows new output (it is at the bottom).
+pub fn (v: &ScrollView) following(): bool { return v.follow }
+
+// Lines added below while scrolled up.
+pub fn (v: &ScrollView) newLineCount(): int { return v.newLines }
+
+// Until when (the caller's clock) the position shows after the last
+// scroll: a program that draws only on input wakes then to hide it.
+pub fn (v: &ScrollView) positionUntil(): int { return v.scrolledAt + v.showPositionFor }
+
+// The item at the top of the viewport and the line in it.
+pub fn (v: &ScrollView) top(): int { return v.anchor.item }
+pub fn (v: &ScrollView) topLine(): int { return v.anchor.line }
+
+// Lines in the wrap cache, and how many items have been rendered so far.
+pub fn (v: &ScrollView) cachedLines(): int { return v.cached }
+pub fn (v: &ScrollView) renderCount(): int { return v.renders }
+
+// Forgets every wrapped item (after a theme change: the styles are in the lines).
+pub fn (v: mut &ScrollView) invalidate() {
+    v.cache = newFastMap()
+    v.cached = 0
+}
+
+// The lines of item i, rendered when the cache has none for this width,
+// view and version.
+fn (v: mut &ScrollView) itemLines[S: Source](src: &S, i: int): int {
+    let id = src.id(i)
+    let ver = src.version(i)
+    var fresh = -1
+    match v.cache.find(&id) {
+        Some(e) {
+            if e.width == v.width && e.view == v.view && e.version == ver { fresh = len(e.lines) }
+        }
+        None {}
+    }
+    if fresh >= 0 {
+        v.cache.atMut(&id).used = v.stamp
+        return fresh
+    }
+    var lines = src.render(i, v.width, v.view)
+    if len(lines) == 0 { append(mut &lines, tui_text.newLine()) }     // every item takes a line
+    v.renders += 1
+    let n = len(lines)
+    match v.cache.remove(&id) {
+        Some(old) { v.cached -= len(old.lines) }
+        None {}
+    }
+    v.cache.put(id, Entry{width: v.width, view: v.view, version: ver, lines: lines, used: v.stamp})
+    v.cached += n
+    return n
+}
+
+// Drops the least recently used items until the cache is a quarter under
+// its bound; items used in the current draw stay.
+fn (v: mut &ScrollView) evict() {
+    if v.cached <= MAX_LINES { return }
+    var ids: []int = []
+    var uses: []int = []
+    for i in 0..v.cache.size() {
+        let u = v.cache.valAt(i).used
+        if u < v.stamp {
+            append(mut &ids, v.cache.keyAt(i).clone())
+            append(mut &uses, u)
+        }
+    }
+    // Oldest first.
+    var idx: []int = []
+    for i in 0..len(ids) { append(mut &idx, i) }
+    sortBy(mut &idx, &uses)
+    let target = MAX_LINES * 3 / 4
+    for k in idx {
+        if v.cached <= target { break }
+        match v.cache.remove(&ids[k]) {
+            Some(e) { v.cached -= len(e.lines) }
+            None {}
+        }
+    }
+}
+
+// Sorts idx by keys[idx] ascending: a shell sort, enough for the few
+// thousand entries an eviction sees (and evictions are rare).
+fn sortBy(idx: mut &[]int, keys: &[]int) {
+    var gap = len(idx) / 2
+    while gap > 0 {
+        for i in gap..len(idx) {
+            var j = i
+            while j >= gap && keys[idx[j - gap]] > keys[idx[j]] {
+                swap(idx, j, j - gap)
+                j -= gap
+            }
+        }
+        gap = gap / 2
+    }
+}
+
+// Finds the anchor item again when items came or went before it.
+fn (v: mut &ScrollView) sync[S: Source](src: &S) {
+    let n = src.count()
+    if n == 0 {
+        v.anchor = Pos{item: 0, line: 0}
+        v.anchorId = -1
+        return
+    }
+    if v.anchor.item < n && src.id(v.anchor.item) == v.anchorId { return }
+    if v.anchorId >= 0 {
+        for i in 0..n {
+            if src.id(i) == v.anchorId {
+                v.anchor.item = i
+                return
+            }
+        }
+    }
+    if v.anchor.item >= n { v.anchor = Pos{item: n - 1, line: 0} }
+    v.anchorId = src.id(v.anchor.item)
+}
+
+fn (v: mut &ScrollView) setAnchor[S: Source](src: &S, p: Pos) {
+    v.anchor = p
+    v.anchorId = if p.item < src.count() { src.id(p.item) } else { -1 }
+}
+
+// The highest anchor: the last line of the last item at the bottom of the
+// viewport (or the first item at the top when everything fits).
+fn (v: mut &ScrollView) bottom[S: Source](src: &S): Pos {
+    var left = v.height
+    var i = src.count() - 1
+    while i >= 0 {
+        let h = v.itemLines(src, i)
+        if h >= left { return Pos{item: i, line: h - left} }
+        left -= h
+        i -= 1
+    }
+    return Pos{item: 0, line: 0}
+}
+
+// Moves the anchor n lines down (n < 0: up), stopping at the top and at the bottom.
+pub fn (v: mut &ScrollView) scrollBy[S: Source](src: &S, n: int) {
+    if v.width <= 0 || src.count() == 0 { return }
+    v.sync(src)
+    v.scrolledAt = v.now
+    var p = v.anchor
+    if n > 0 {
+        let b = v.bottom(src)
+        var left = n
+        while left > 0 && before(p, b) {
+            let h = v.itemLines(src, p.item)
+            // Whole steps inside the item at once.
+            var step = h - p.line
+            if step > left { step = left }
+            p.line += step
+            left -= step
+            if p.line >= h {
+                p.item += 1
+                p.line = 0
+            }
+        }
+        if !before(p, b) {
+            p = b
+            v.follow = true
+            v.newLines = 0
+        }
+    } else if n < 0 {
+        var left = -n
+        while left > 0 {
+            if p.line >= left {
+                p.line -= left
+                left = 0
+            } else {
+                left -= p.line
+                if p.item == 0 {
+                    p.line = 0
+                    break
+                }
+                p.item -= 1
+                p.line = v.itemLines(src, p.item)
+            }
+        }
+        let b = v.bottom(src)
+        if before(p, b) { v.follow = false }
+    }
+    v.setAnchor(src, p)
+}
+
+// To the first item.
+pub fn (v: mut &ScrollView) toTop[S: Source](src: &S) {
+    v.scrolledAt = v.now
+    v.setAnchor(src, Pos{item: 0, line: 0})
+    if v.width > 0 && src.count() > 0 {
+        let b = v.bottom(src)
+        v.follow = !before(v.anchor, b)
+    }
+}
+
+// To the bottom, following new output from now on.
+pub fn (v: mut &ScrollView) toBottom[S: Source](src: &S) {
+    v.scrolledAt = v.now
+    v.follow = true
+    v.newLines = 0
+    if v.width > 0 && src.count() > 0 { v.setAnchor(src, v.bottom(src)) }
+}
+
+// To the start of the user prompt before the top of the viewport.
+pub fn (v: mut &ScrollView) prevPrompt[S: Source](src: &S) {
+    v.sync(src)
+    var j = if v.anchor.line > 0 { v.anchor.item } else { v.anchor.item - 1 }
+    while j >= 0 {
+        if src.isPrompt(j) {
+            v.scrolledAt = v.now
+            v.setAnchor(src, Pos{item: j, line: 0})
+            if v.width > 0 { v.follow = !before(v.anchor, v.bottom(src)) }
+            return
+        }
+        j -= 1
+    }
+}
+
+// To the start of the user prompt after the top of the viewport (the
+// bottom when it is in the last screenful).
+pub fn (v: mut &ScrollView) nextPrompt[S: Source](src: &S) {
+    v.sync(src)
+    for j in v.anchor.item + 1..src.count() {
+        if src.isPrompt(j) {
+            v.scrolledAt = v.now
+            var p = Pos{item: j, line: 0}
+            if v.width > 0 {
+                let b = v.bottom(src)
+                if !before(p, b) {
+                    p = b
+                    v.follow = true
+                    v.newLines = 0
+                }
+            }
+            v.setAnchor(src, p)
+            return
+        }
+    }
+    // After the last prompt: the bottom, following.
+    v.toBottom(src)
+}
+
+// Handles a key of the view's table, the mouse wheel (three lines a
+// notch) and clicks on the jump pills.
+pub fn (v: mut &ScrollView) update[S: Source](input: &term.Input, src: &S): Scroll {
+    match input {
+        term.Input.Press(key) {
+            for i in 0..len(v.keys) {
+                if v.keys[i].key == key {
+                    let a = v.keys[i].action
+                    v.act(a, src)
+                    return Scroll.Scrolled
+                }
+            }
+        }
+        term.Input.Mouse(m) {
+            if m.kind == term.MouseKind.WheelUp {
+                v.scrollBy(src, -3)
+                return Scroll.Scrolled
+            }
+            if m.kind == term.MouseKind.WheelDown {
+                v.scrollBy(src, 3)
+                return Scroll.Scrolled
+            }
+            if m.kind == term.MouseKind.Press && m.button == 0 {
+                if v.bottomPill.contains(m.x, m.y) {
+                    v.toBottom(src)
+                    return Scroll.Scrolled
+                }
+                if v.topPill.contains(m.x, m.y) {
+                    v.toTop(src)
+                    return Scroll.Scrolled
+                }
+            }
+        }
+        else {}
+    }
+    return Scroll.Ignored
+}
+
+fn (v: mut &ScrollView) act[S: Source](a: ScrollAction, src: &S) {
+    let page = if v.height > 2 { v.height - 2 } else { 1 }
+    let half = if v.height > 1 { v.height / 2 } else { 1 }
+    match a {
+        ScrollAction.PageUp { v.scrollBy(src, -page) }
+        ScrollAction.PageDown { v.scrollBy(src, page) }
+        ScrollAction.HalfUp { v.scrollBy(src, -half) }
+        ScrollAction.HalfDown { v.scrollBy(src, half) }
+        ScrollAction.LinesUp { v.scrollBy(src, -3) }
+        ScrollAction.LinesDown { v.scrollBy(src, 3) }
+        ScrollAction.Top { v.toTop(src) }
+        ScrollAction.Bottom { v.toBottom(src) }
+        ScrollAction.PrevPrompt { v.prevPrompt(src) }
+        ScrollAction.NextPrompt { v.nextPrompt(src) }
+    }
+}
+
+// Lays the view out at the size of r (wrapping again at a new width, with
+// the anchor item kept at the top), counts new lines while scrolled up,
+// and draws the visible lines, a scrollbar and the jump pills.
+pub fn (v: mut &ScrollView) draw[S: Source](scr: mut &tui.Screen, r: tui.Rect, src: &S, th: &tui.Theme) {
+    v.stamp += 1
+    v.topPill = tui.Rect{x: 0, y: 0, w: 0, h: 0}
+    v.bottomPill = v.topPill
+    // One column for the scrollbar.
+    let textW = if r.w > 1 { r.w - 1 } else { r.w }
+    // A new width with the view scrolled up: the character at the top-left
+    // stays on the top row (design/lxa-tests D17); following, the bottom wins.
+    if v.width > 0 && v.width != textW && !v.follow && v.anchor.line > 0 && v.anchor.item < src.count() {
+        v.sync(src)
+        let at = v.charsBefore(src.id(v.anchor.item), v.anchor.line)
+        v.width = textW
+        if at >= 0 {
+            let h = v.itemLines(src, v.anchor.item)
+            v.anchor.line = v.lineAtChars(src.id(v.anchor.item), at, h)
+        }
+    }
+    v.width = textW
+    v.height = r.h
+    if r.isEmpty() { return }
+    let n = src.count()
+    if n == 0 {
+        v.seenId = -1
+        return
+    }
+    v.sync(src)
+    if v.anchor.line > 0 {
+        let h = v.itemLines(src, v.anchor.item)
+        if v.anchor.line >= h { v.anchor.line = h - 1 }
+    }
+    let b = v.bottom(src)
+    if v.follow || !before(v.anchor, b) {
+        v.setAnchor(src, b)
+        v.follow = true
+        v.newLines = 0
+        v.markSeen(src)
+    } else if v.seenId < 0 {
+        v.markSeen(src)
+    } else {
+        v.countNew(src)
+    }
+    // The lines.
+    var y = 0
+    var i = v.anchor.item
+    var off = v.anchor.line
+    while y < r.h && i < n {
+        let h = v.itemLines(src, i)
+        let id = src.id(i)
+        let lines = &v.cache.at(&id).lines
+        var k = off
+        while k < h && y < r.h {
+            tui_text.draw(scr, r.x, r.y + y, textW, &lines[k])
+            k += 1
+            y += 1
+        }
+        i += 1
+        off = 0
+    }
+    let atTop = v.anchor.item == 0 && v.anchor.line == 0
+    let atBottom = !before(v.anchor, b)
+    // The scrollbar: its thumb placed by the anchor's index among the items.
+    if !(atTop && atBottom) && r.w > 1 {
+        let x = r.right() - 1
+        let thumbH = if r.h >= 8 { r.h / 8 } else { 1 }
+        var ty = r.y + (r.h - thumbH) * v.anchor.item / (if n > 1 { n - 1 } else { 1 })
+        if atBottom { ty = r.bottom() - thumbH }
+        for yy in r.y..r.bottom() { scr.put(x, yy, "│", tui.Style.fg(th.borderSubtle)) }
+        for yy in ty..ty + thumbH { scr.put(x, yy, "┃", tui.Style.fg(th.border)) }
+    }
+    // The pills.
+    let pillBg = th.solidBg(th.backgroundElement)
+    if !atTop {
+        v.topPill = v.pill(scr, r, r.y, "↑ top", "Ctrl+Home", th, pillBg)
+    }
+    if !atBottom {
+        let text = if v.newLines > 0 { "↓ " + v.newLines.toStr() + (if v.newLines == 1 { " new line" } else { " new lines" }) } else { "↓ bottom" }
+        // With the position while scrolling, when it fits.
+        if v.now - v.scrolledAt < v.showPositionFor {
+            let long = v.positionLabel + " " + src.messageOf(v.anchor.item).toStr() + " of " + src.messageCount().toStr() + " · " + text
+            v.bottomPill = v.pill(scr, r, r.bottom() - 1, &long, "Ctrl+End", th, pillBg)
+        }
+        if v.bottomPill.w == 0 { v.bottomPill = v.pill(scr, r, r.bottom() - 1, &text, "Ctrl+End", th, pillBg) }
+    }
+    v.evict()
+}
+
+// The characters (not counting spaces) in the cached lines of item id
+// before line, or -1 when the item is not cached at the current width.
+fn (v: &ScrollView) charsBefore(id: int, line: int): int {
+    match v.cache.find(&id) {
+        Some(e) {
+            if e.width != v.width || line > len(e.lines) { return -1 }
+            var n = 0
+            for k in 0..line { n += solid(&e.lines[k]) }
+            return n
+        }
+        None { return -1 }
+    }
+}
+
+// The line of cached item id (h lines) holding character at.
+fn (v: &ScrollView) lineAtChars(id: int, at: int, h: int): int {
+    match v.cache.find(&id) {
+        Some(e) {
+            var n = 0
+            for k in 0..h {
+                let c = solid(&e.lines[k])
+                if n + c > at { return k }
+                n += c
+            }
+            return h - 1
+        }
+        None { return 0 }
+    }
+}
+
+// The bytes of l that are not spaces.
+fn solid(l: &tui_text.Line): int {
+    var n = 0
+    for sp in l.spans {
+        for i in 0..len(sp.text) {
+            if sp.text[i] != ' ' { n += 1 }
+        }
+    }
+    return n
+}
+
+// Draws " text · key " at the right of row y, and gives its rectangle.
+fn (v: &ScrollView) pill(scr: mut &tui.Screen, r: tui.Rect, y: int, text: &str, key: &str, th: &tui.Theme, bg: tui.Rgb): tui.Rect {
+    let w = tui.width(text) + tui.width(key) + 5
+    if w > r.w - 2 { return tui.Rect{x: 0, y: 0, w: 0, h: 0} }
+    let x = r.right() - 2 - w
+    let rect = tui.Rect{x: x, y: y, w: w, h: 1}
+    scr.fill(rect, tui.Style.bg(bg))
+    var cx = scr.put(x + 1, y, text, tui.Style.of(th.text, bg))
+    cx = scr.put(cx, y, " · ", tui.Style.of(th.textMuted, bg))
+    scr.put(cx, y, key, tui.Style.of(th.textMuted, bg))
+    return rect
+}
+
+// Remembers the end of the source as seen (the view is at the bottom).
+fn (v: mut &ScrollView) markSeen[S: Source](src: &S) {
+    let n = src.count()
+    if n == 0 {
+        v.seenId = -1
+        return
+    }
+    let h = v.itemLines(src, n - 1)
+    v.seenId = src.id(n - 1)
+    v.seenChars = v.charsBefore(v.seenId, h)
+    v.seenLines = h
+    v.seenWidth = v.width
+    v.seenTrail = if v.seenChars <= 0 { 0 } else { h - 1 - v.lineAtChars(v.seenId, v.seenChars - 1, h) }
+}
+
+// While scrolled up: the rows below what was seen at the bottom, at the
+// current width (design/lxa-tests D14), counted up to 10,000.
+fn (v: mut &ScrollView) countNew[S: Source](src: &S) {
+    let n = src.count()
+    var at = n - 1
+    while at >= 0 && src.id(at) != v.seenId { at -= 1 }
+    if at < 0 { return }
+    let h = v.itemLines(src, at)
+    // At the same width, the lines it grew by; at another, the lines after
+    // the one holding the last character seen.
+    var c = h - v.seenLines
+    if v.seenWidth != v.width {
+        let seenLine = if v.seenChars <= 0 { 0 } else { v.lineAtChars(v.seenId, v.seenChars - 1, h) }
+        c = h - 1 - seenLine - v.seenTrail
+    }
+    if c < 0 { c = 0 }
+    var i = at + 1
+    while i < n && c < 10000 {
+        c += v.itemLines(src, i)
+        i += 1
+    }
+    v.newLines = c
+}

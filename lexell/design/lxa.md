@@ -90,7 +90,7 @@ the database) on top.
 
 ```yaml
 model: shifter/qwen3.6-35b-a3b-sq4:coding   # default: provider/model[:variant]
-small_model: deepseek/deepseek-flash         # session titles, compaction summaries
+small_model: deepseek/deepseek-flash         # session titles (4.3), if no title.model
 
 providers:
   shifter:
@@ -306,7 +306,8 @@ Checked today on this machine: SQLite 3.54.0 through `lib/sqlite`, with FTS5 and
 
 ```sql
 project  (id, path UNIQUE, name)
-session  (id, project_id, title, created, updated, status,      -- active | archived
+session  (id, project_id, title, title_source, created, updated, -- title_source: prompt | auto | user
+          status,                                               -- active | archived
           owner_pid, owner_heartbeat,                           -- who is driving it now
           forked_from NULL)                                     -- (session, entry) it was forked at
 agent    (id, session_id, parent_id NULL, label,                -- 'build', 'explore-2'
@@ -359,6 +360,52 @@ index.
   first and last few KiB for the model, plus the blob hash.
 - The database holds everything the agent saw, secrets included. The file is 0600.
   `lxa gc --older 90d` archives or deletes old sessions.
+
+### 4.3 Session titles
+
+Every session gets a short title, as in OpenCode (`packages/core/src/session/title.ts`).
+The title shows in the header, the `/resume` list, `lxa sessions`, and the terminal's
+window title (OSC 2). `/resume <words>` matches on it.
+
+1. **At once:** when the first prompt is stored, the title is its first line, cut to 60
+   characters (`title_source = prompt`). A session is never untitled on screen.
+2. **Named by a model, after the first turn:** when the main agent's first turn ends, one
+   small request names the session (`title_source = auto`).
+   - It waits for the turn so that, on a local server that serves one request at a time,
+     it never delays the work.
+   - Like OpenCode's prompt, it frames the prompt as text to be named, not answered:
+     "Here is the first message of the conversation: <message>…</message> Reply with only
+     the title."
+   - It sends at most 2,000 characters of the prompt, and asks for no more than 100.
+   - The title is the first non-empty line of the reply, with quotes and Markdown
+     stripped.
+   - If the request fails, the prompt title stays. Nothing retries, and there is no error
+     on screen (only a log line).
+3. **`/title`** names the session again from the conversation so far: the first prompt and
+   the recent exchanges, at most 8,000 characters, asking for "a different title" (as
+   OpenCode does). **`/rename TEXT`** sets a title by hand (`title_source = user`).
+4. **A title set by hand is never replaced automatically.** A model title that arrives
+   after the user renamed the session is dropped. The write is
+   `UPDATE … WHERE title_source <> 'user'`.
+5. **Subagents** are labelled by the description passed to `task`, with no model call.
+   A fork is titled after its parent, with "(fork)" added (section 10).
+
+**Which model:**
+
+```yaml
+title:
+  auto: true          # name sessions after their first turn
+  model: ""           # empty: small_model if set, else the session's model
+  thinking: off       # the level for the naming request
+```
+
+The default is the cheapest choice that keeps text where it is: `small_model` when it is
+set, otherwise the session's own model with thinking off. A local session is not named by
+a cloud model unless the config says so; `lxa config check` gives the same notice as for
+compaction (9.2).
+
+**Resume:** a session whose first turn ended but has no model title gets one at its next
+idle moment.
 
 ## 5. Quit and resume, subagents included
 

@@ -134,161 +134,161 @@ next revised.
 
 | id | decision | where / why |
 |---|---|---|
-| T-EDIT-01 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*); grapheme cases via unicode_width |
-| T-EDIT-02 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*); grapheme cases via unicode_width |
-| T-EDIT-03 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*); grapheme cases via unicode_width |
-| T-EDIT-04 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*); grapheme cases via unicode_width |
-| T-EDIT-05 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*); grapheme cases via unicode_width |
-| T-EDIT-06 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*); grapheme cases via unicode_width |
-| T-EDIT-07 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*); grapheme cases via unicode_width |
-| T-EDIT-08 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D3) |
-| T-EDIT-09 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D3) |
-| T-EDIT-10 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) |
-| T-EDIT-11 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) |
-| T-EDIT-12 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D2) |
-| T-EDIT-13 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D2) |
-| T-EDIT-14 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D2) |
-| T-EDIT-15 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D2) |
-| T-EDIT-16 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D2) |
-| T-EDIT-17 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) |
-| T-EDIT-18 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) |
-| T-EDIT-19 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) |
-| T-EDIT-20 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) |
-| T-EDIT-21 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) |
-| T-EDIT-22 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D5) |
-| T-EDIT-23 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D5) |
-| T-EDIT-24 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D4) |
-| T-EDIT-25 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D4) |
-| T-EDIT-26 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D5) |
-| T-EDIT-27 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D5) |
-| T-EDIT-28 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D5) |
-| T-EDIT-29 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D5) |
-| T-EDIT-30 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) with a history fake; persistence in I · L2 (D6) |
-| T-EDIT-31 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) with a history fake; persistence in I · L2 (D6) |
-| T-EDIT-32 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) with a history fake; persistence in I · L2 (D6) |
-| T-EDIT-33 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) with a history fake; persistence in I · L2 (D6) |
-| T-EDIT-34 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) with a history fake; persistence in I · L2 (D6) |
-| T-EDIT-35 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) with a history fake; persistence in I · L2 (D6) |
-| T-EDIT-36 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) with a history fake; persistence in I · L2 (D6) |
-| T-EDIT-37 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) with a history fake; persistence in I · L2 (D6) |
-| T-EDIT-38 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D4) |
-| T-EDIT-39 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) with kitty-protocol input; legacy bytes in A · L1 term_decoder (D1, D4) |
-| T-EDIT-40 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D4, D5) |
-| T-EDIT-41 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D4, D5) |
-| T-EDIT-42 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D4, D5) |
-| T-EDIT-43 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D4, D5) |
-| T-EDIT-44 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D4, D5) |
-| T-EDIT-45 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D4, D5) |
-| T-EDIT-46 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D4, D5) |
-| T-EDIT-47 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D7) |
-| T-EDIT-48 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D7) |
-| T-EDIT-49 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D7) |
-| T-EDIT-50 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D7) |
-| T-EDIT-51 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D7) |
-| T-EDIT-52 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D7) |
-| T-EDIT-53 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D1, D8) |
-| T-EDIT-54 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D1, D8) |
-| T-EDIT-55 | planned | A · L2 tuidemo_gate: Ctrl+Z in raw mode does not stop the process |
-| T-EDIT-56 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D8) |
-| T-EDIT-57 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D8) |
-| T-EDIT-58 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D8) |
-| T-EDIT-59 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D8) |
-| T-EDIT-60 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D8) |
-| T-EDIT-61 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) history search mode (D9) |
-| T-EDIT-62 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) history search mode (D9) |
-| T-EDIT-63 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) history search mode (D9) |
-| T-EDIT-64 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) history search mode (D9) |
-| T-EDIT-65 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) history search mode (D9) |
-| T-EDIT-66 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) + A · L2 bracketed paste through tmux (D10) |
-| T-EDIT-67 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D10) |
-| T-EDIT-68 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D10) |
-| T-EDIT-69 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D10) |
-| T-EDIT-70 | planned | A · L2 tuidemo_gate: pasted newlines never send |
-| T-EDIT-71 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) + A · L2: the screen survives the paste (D11) |
-| T-EDIT-72 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D10) |
-| T-EDIT-73 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D10) |
-| T-EDIT-74 | planned | A · L1 refuse over 4 MiB + I · L2 memory check (D10; the 20 MB case expects the refusal) |
-| T-EDIT-75 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D10) |
-| T-EDIT-76 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) golden frames (D12) |
-| T-EDIT-77 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) golden frames (D12) |
-| T-EDIT-78 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) golden frames (D12) |
-| T-EDIT-79 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) golden frames (D12) |
-| T-EDIT-80 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) golden frames (D12) |
-| T-EDIT-81 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D11) |
-| T-EDIT-82 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D6) |
-| T-EDIT-83 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D6) |
-| T-EDIT-84 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D6) |
-| T-EDIT-85 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D3) |
-| T-EDIT-86 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D24) |
-| T-EDIT-87 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D24) |
-| T-EDIT-88 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D24) |
-| T-EDIT-89 | planned | A · L1 keymap table + I · L1 config loading (D13) |
-| T-EDIT-90 | planned | A · L1 keymap table + I · L1 config loading (D13) |
-| T-EDIT-91 | planned | A · L1 keymap table + I · L1 config loading (D13) |
-| T-EDIT-92 | planned | A · L1 keymap table + I · L1 config loading (D13) |
-| T-EDIT-93 | planned | A · L2 tuidrive with the kitty protocol off (tmux extended-keys off); config check warning in I (D1) |
-| T-EDIT-94 | planned | A · L2 tuidrive with the kitty protocol off (tmux extended-keys off); config check warning in I (D1) |
-| T-EDIT-95 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) golden at two widths |
-| T-EDIT-96 | planned | A · L2 latency probe in tuidemo_gate (timestamped send-keys vs capture) |
-| T-EDIT-97 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) golden frames |
+| T-EDIT-01 | adopted | tui_textarea_edit, tuidemo_gate.py |
+| T-EDIT-02 | adopted | tui_textarea_edit |
+| T-EDIT-03 | adopted | tui_textarea_edit |
+| T-EDIT-04 | adopted | tui_textarea_edit |
+| T-EDIT-05 | adopted | tui_textarea_edit |
+| T-EDIT-06 | adopted | tui_textarea_edit |
+| T-EDIT-07 | adopted | tui_textarea_edit, tuidemo_gate.py |
+| T-EDIT-08 | adopted | tui_textarea_edit |
+| T-EDIT-09 | adopted | tui_textarea_edit |
+| T-EDIT-10 | adopted | tui_textarea_edit, tuidemo_gate.py |
+| T-EDIT-11 | adopted | tui_textarea_edit, tuidemo_gate.py |
+| T-EDIT-12 | adopted | tui_textarea_edit, tuidemo_gate.py |
+| T-EDIT-13 | adopted | tui_textarea_edit |
+| T-EDIT-14 | adopted | tui_textarea_edit |
+| T-EDIT-15 | adopted | tui_textarea_edit |
+| T-EDIT-16 | adopted | tui_textarea_edit |
+| T-EDIT-17 | adopted | tui_textarea_edit |
+| T-EDIT-18 | adopted | tui_textarea_edit |
+| T-EDIT-19 | adopted | tui_textarea_edit |
+| T-EDIT-20 | adopted | tui_textarea_edit |
+| T-EDIT-21 | adopted | tui_textarea_edit |
+| T-EDIT-22 | adopted | tui_textarea_edit |
+| T-EDIT-23 | adopted | tui_textarea_edit |
+| T-EDIT-24 | adopted | tui_textarea_edit |
+| T-EDIT-25 | adopted | tui_textarea_edit |
+| T-EDIT-26 | adopted | tui_textarea_edit |
+| T-EDIT-27 | adopted | tui_textarea_edit |
+| T-EDIT-28 | adopted | tui_textarea_edit |
+| T-EDIT-29 | adopted | tui_textarea_edit |
+| T-EDIT-30 | adopted | tui_textarea_history; still planned: I · L2 (D6) |
+| T-EDIT-31 | adopted | tui_textarea_history; still planned: I · L2 (D6) |
+| T-EDIT-32 | adopted | tui_textarea_history; still planned: I · L2 (D6) |
+| T-EDIT-33 | adopted | tui_textarea_history; still planned: I · L2 (D6) |
+| T-EDIT-34 | adopted | tui_textarea_history; still planned: I · L2 (D6) |
+| T-EDIT-35 | adopted | tui_textarea_history; still planned: I · L2 (D6) |
+| T-EDIT-36 | adopted | tui_textarea_history; still planned: I · L2 (D6) |
+| T-EDIT-37 | adopted | tui_textarea_history; still planned: I · L2 (D6) |
+| T-EDIT-38 | adopted | tui_textarea_edit, tuidemo_gate.py |
+| T-EDIT-39 | adopted | term_keys, tui_textarea_edit |
+| T-EDIT-40 | adopted | tui_textarea_edit |
+| T-EDIT-41 | adopted | tui_textarea_edit |
+| T-EDIT-42 | adopted | tui_textarea_edit |
+| T-EDIT-43 | adopted | tui_textarea_edit |
+| T-EDIT-44 | adopted | tui_textarea_edit |
+| T-EDIT-45 | adopted | tui_textarea_edit |
+| T-EDIT-46 | adopted | tui_textarea_edit |
+| T-EDIT-47 | adopted | tui_textarea_kill |
+| T-EDIT-48 | adopted | tui_textarea_kill |
+| T-EDIT-49 | adopted | tui_textarea_kill |
+| T-EDIT-50 | adopted | tui_textarea_kill |
+| T-EDIT-51 | adopted | tui_textarea_kill |
+| T-EDIT-52 | adopted | tui_textarea_kill |
+| T-EDIT-53 | adopted | tui_textarea_kill, tuidemo_gate.py |
+| T-EDIT-54 | adopted | tui_textarea_kill |
+| T-EDIT-55 | adopted | tuidemo_gate.py |
+| T-EDIT-56 | adopted | tui_textarea_kill |
+| T-EDIT-57 | adopted | tui_textarea_kill |
+| T-EDIT-58 | adopted | tui_textarea_kill |
+| T-EDIT-59 | adopted | tui_textarea_kill |
+| T-EDIT-60 | adopted | tui_textarea_kill |
+| T-EDIT-61 | adopted | tui_textarea_history |
+| T-EDIT-62 | adopted | tui_textarea_history |
+| T-EDIT-63 | adopted | tui_textarea_history |
+| T-EDIT-64 | adopted | tui_textarea_history |
+| T-EDIT-65 | adopted | tui_textarea_history |
+| T-EDIT-66 | adopted | tui_textarea_paste, tuidemo_gate.py |
+| T-EDIT-67 | adopted | tui_textarea_paste |
+| T-EDIT-68 | adopted | tui_textarea_paste |
+| T-EDIT-69 | adopted | tui_textarea_paste |
+| T-EDIT-70 | adopted | tui_textarea_paste, tuidemo_gate.py |
+| T-EDIT-71 | adopted | tui_textarea_paste, tuidemo_gate.py |
+| T-EDIT-72 | adopted | tui_textarea_paste |
+| T-EDIT-73 | adopted | tui_textarea_paste |
+| T-EDIT-74 | adopted | tui_textarea_paste; still planned: I · L2 memory check (D10; the 20 MB case expects the refusal) |
+| T-EDIT-75 | adopted | tui_textarea_history |
+| T-EDIT-76 | adopted | tui_textarea_draw |
+| T-EDIT-77 | adopted | tui_textarea_draw |
+| T-EDIT-78 | adopted | tui_textarea_draw |
+| T-EDIT-79 | adopted | tui_textarea_draw |
+| T-EDIT-80 | adopted | tui_textarea_draw |
+| T-EDIT-81 | adopted | tui_textarea_paste |
+| T-EDIT-82 | adopted | tui_textarea_history, tuidemo_gate.py |
+| T-EDIT-83 | adopted | tui_textarea_history |
+| T-EDIT-84 | adopted | tui_textarea_history |
+| T-EDIT-85 | adopted | tui_textarea_history |
+| T-EDIT-86 | adopted | tui_textarea_edit |
+| T-EDIT-87 | adopted | tui_textarea_edit |
+| T-EDIT-88 | adopted | tui_textarea_keys |
+| T-EDIT-89 | adopted | tui_textarea_keys; still planned: I · L1 config loading (D13) |
+| T-EDIT-90 | adopted | tui_textarea_keys; still planned: I · L1 config loading (D13) |
+| T-EDIT-91 | adopted | tui_textarea_keys; still planned: I · L1 config loading (D13) |
+| T-EDIT-92 | adopted | tui_textarea_keys; still planned: I · L1 config loading (D13) |
+| T-EDIT-93 | adopted | tuidemo_gate.py |
+| T-EDIT-94 | adopted | tuidemo_gate.py |
+| T-EDIT-95 | adopted | tui_textarea_draw, tuidemo_gate.py |
+| T-EDIT-96 | adopted | tuidemo_gate.py |
+| T-EDIT-97 | adopted | tui_textarea_draw |
 | T-VIEW-01 | planned | I · L1 session-screen golden with a scripted transcript |
 | T-VIEW-02 | planned | I · L1 tool-line golden |
-| T-VIEW-03 | planned | A · L1 tui_text markdown wrap goldens (D19) |
-| T-VIEW-04 | planned | A · L1 tui_text sanitising + I · L2 tmux shows no side effects (D11) |
+| T-VIEW-03 | adopted | tui_text_wide |
+| T-VIEW-04 | adopted | tui_text_wide; still planned: I · L2 tmux shows no side effects (D11) |
 | T-VIEW-05 | planned | I · L1 footer goldens at 120 and 30 columns |
 | T-VIEW-06 | planned | I · L1 footer goldens at 120 and 30 columns |
-| T-VIEW-07 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) (D18) |
-| T-VIEW-08 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) (D18) |
-| T-VIEW-09 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) (D18) |
-| T-VIEW-10 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) (D18) |
-| T-VIEW-11 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) (D18) |
-| T-VIEW-12 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) (D18) |
-| T-VIEW-13 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) |
-| T-VIEW-14 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) |
-| T-VIEW-15 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) |
-| T-VIEW-16 | planned | A · L1 mouse routing by region (D20) |
-| T-VIEW-17 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) |
-| T-VIEW-18 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) |
+| T-VIEW-07 | adopted | tui_scroll, tuidemo_gate.py |
+| T-VIEW-08 | adopted | tui_scroll |
+| T-VIEW-09 | adopted | tui_scroll |
+| T-VIEW-10 | adopted | tui_scroll |
+| T-VIEW-11 | adopted | tui_scroll |
+| T-VIEW-12 | adopted | tui_scroll |
+| T-VIEW-13 | adopted | tui_scroll |
+| T-VIEW-14 | adopted | tui_scroll |
+| T-VIEW-15 | adopted | tui_scroll, tuidemo_gate.py |
+| T-VIEW-16 | adopted | tui_textarea_draw |
+| T-VIEW-17 | adopted | tui_scroll, tuidemo_gate.py |
+| T-VIEW-18 | adopted | tui_scroll |
 | T-VIEW-19 | planned | I · L1 key routing between editor and view (D3) |
 | T-VIEW-20 | planned | I · L1 key routing between editor and view (D3) |
 | T-VIEW-21 | planned | I · L1 key routing between editor and view (D3) |
-| T-VIEW-22 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) prompt marks; routing in I |
-| T-VIEW-23 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) prompt marks; routing in I |
-| T-VIEW-24 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) prompt marks; routing in I |
+| T-VIEW-22 | adopted | tui_scroll |
+| T-VIEW-23 | adopted | tui_scroll |
+| T-VIEW-24 | adopted | tui_scroll |
 | T-VIEW-25 | planned | I · L1 with a store-backed source; queued prompts are skipped (they are not in the transcript yet) |
-| T-VIEW-26 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) (D14, D16) |
-| T-VIEW-27 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) (D14, D16) |
-| T-VIEW-28 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) (D14, D16) |
-| T-VIEW-29 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) (D14, D16) |
-| T-VIEW-30 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) (D14, D16) |
-| T-VIEW-31 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) (D14, D16) |
-| T-VIEW-32 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) (D14, D16) |
-| T-VIEW-33 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) (D16) |
-| T-VIEW-34 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) (D16) |
-| T-VIEW-35 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) (D16) |
-| T-VIEW-36 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) (D15) |
-| T-VIEW-37 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) (D15) |
-| T-VIEW-38 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) (D15) |
+| T-VIEW-26 | adopted | tui_scroll |
+| T-VIEW-27 | adopted | tui_scroll, tuidemo_gate.py |
+| T-VIEW-28 | adopted | tui_scroll |
+| T-VIEW-29 | adopted | tui_scroll |
+| T-VIEW-30 | adopted | tui_scroll, tuidemo_gate.py |
+| T-VIEW-31 | adopted | tui_scroll |
+| T-VIEW-32 | adopted | tui_scroll |
+| T-VIEW-33 | adopted | tui_scroll, tuidemo_gate.py |
+| T-VIEW-34 | adopted | tui_scroll |
+| T-VIEW-35 | adopted | tui_scroll, tuidemo_gate.py |
+| T-VIEW-36 | adopted | tui_scroll |
+| T-VIEW-37 | adopted | tui_scroll |
+| T-VIEW-38 | adopted | tui_scroll |
 | T-VIEW-39 | planned | I · L1 store-backed source over compacted segments |
 | T-VIEW-40 | planned | I · L1 store-backed source over compacted segments |
 | T-VIEW-41 | planned | I · L1 divider golden (D21) |
-| T-VIEW-42 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) 2M-row fake source, timed in -O + I · L2 on a generated session |
+| T-VIEW-42 | adopted | tui_scroll; still planned: I · L2 on a generated session |
 | T-VIEW-43 | planned | I · L2 VmHWM while scrolling a 20,000-message session; the cache bound is in A · L1 |
-| T-VIEW-44 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) anchor across widths (D17) |
-| T-VIEW-45 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) anchor across widths (D17) |
-| T-VIEW-46 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) anchor across widths (D17) |
-| T-VIEW-47 | planned | A · L2 tuidrive resize storm; final capture equals LXA_FRAME_DUMP |
-| T-VIEW-48 | planned | A · L1 layout at tiny sizes + L2 (D18) |
+| T-VIEW-44 | adopted | tui_scroll |
+| T-VIEW-45 | adopted | tui_scroll, tuidemo_gate.py |
+| T-VIEW-46 | adopted | tui_scroll |
+| T-VIEW-47 | adopted | tuidemo_gate.py |
+| T-VIEW-48 | adopted | tui_scroll, tuidemo_gate.py |
 | T-VIEW-49 | planned | I · L1 view switch keeps the message (D22) |
-| T-VIEW-50 | planned | A · L1 scroll view tests (lib/tests/run/tui_scroll*) empty source |
+| T-VIEW-50 | adopted | tui_scroll |
 | T-VIEW-51 | planned | I · L2 drag-select; OSC 52 payload checked from tmux (D20) |
 | T-VIEW-52 | planned | I · L2 resume a 300-message session; it opens at the bottom |
-| T-QUIT-01 | planned | A · L1 TextArea exit arming with injected ticks + I · L2 timing check |
-| T-QUIT-02 | planned | A · L1 TextArea exit arming with injected ticks + I · L2 timing check |
-| T-QUIT-03 | planned | A · L1 TextArea exit arming with injected ticks + I · L2 timing check |
-| T-QUIT-04 | planned | A · L1 TextArea exit arming with injected ticks + I · L2 timing check |
-| T-QUIT-05 | planned | A · L1 TextArea exit arming with injected ticks |
-| T-QUIT-06 | planned | A · L1 TextArea exit arming with injected ticks (D24) |
+| T-QUIT-01 | adopted | tui_textarea_keys, tuidemo_gate.py; still planned: I · L2 timing check |
+| T-QUIT-02 | adopted | tui_textarea_keys, tuidemo_gate.py; still planned: I · L2 timing check |
+| T-QUIT-03 | adopted | tui_textarea_keys; still planned: I · L2 timing check |
+| T-QUIT-04 | adopted | tui_textarea_keys; still planned: I · L2 timing check |
+| T-QUIT-05 | adopted | tui_textarea_keys |
+| T-QUIT-06 | adopted | tui_textarea_keys |
 | T-QUIT-07 | planned | I · L2 lxa_gate with the scripted provider (D23) |
 | T-QUIT-08 | planned | I · L2 lxa_gate with the scripted provider (D23) |
 | T-QUIT-09 | planned | I · L2 lxa_gate with the scripted provider (D23) |
@@ -306,17 +306,17 @@ next revised.
 | T-QUIT-21 | planned | C · process-group test: the command is gone after exit (D23) |
 | T-QUIT-22 | planned | C · one-driver test + I · L2 (D25) |
 | T-QUIT-23 | planned | C · one-driver test + I · L2 (D25) |
-| T-QUIT-24 | planned | A · L1 messages from the keymap (D13) |
-| T-QUIT-25 | planned | A · L1 TextArea tests (lib/tests/run/tui_textarea*) (D9) |
+| T-QUIT-24 | adopted | tui_textarea_keys |
+| T-QUIT-25 | adopted | tui_textarea_history |
 | T-BUSY-01 | planned | I · L1 status-line goldens + L3 screenshot |
 | T-BUSY-02 | planned | I · L1 status-line goldens + L3 screenshot |
 | T-BUSY-03 | planned | I · L1 status-line goldens + L3 screenshot |
 | T-BUSY-04 | planned | I · L2 CPU time over 60 s of waiting (D28) |
 | T-BUSY-05 | planned | I · L2 with a stalling scripted provider |
 | T-BUSY-06 | planned | I · L2 + C cancellation test |
-| T-BUSY-07 | planned | A · L1 Esc arming with ticks (D26) |
-| T-BUSY-08 | planned | A · L1 Esc arming with ticks (D26) |
-| T-BUSY-09 | planned | A · L1 term_decoder: ESC b within 25 ms is Alt+B (exists for one key; extend to the pair) |
+| T-BUSY-07 | adopted | tui_busy, tuidemo_gate.py |
+| T-BUSY-08 | adopted | tui_busy, tuidemo_gate.py |
+| T-BUSY-09 | adopted | term_keys |
 | T-BUSY-10 | planned | I · L1 key routing |
 | T-BUSY-11 | planned | I · L2 with two agents (D26) |
 | T-BUSY-12 | planned | I · L2 typing while streaming |
@@ -342,7 +342,7 @@ next revised.
 | T-BUSY-32 | planned | I · L1 (D22) |
 | T-BUSY-33 | planned | I · L2 |
 | T-BUSY-34 | planned | I · L2 |
-| T-BUSY-35 | planned | A · L1 pulse bar at two widths + L2 |
+| T-BUSY-35 | adopted | tui_busy, tuidemo_gate.py |
 | T-BUSY-36 | planned | C · retry tests + I · L2 status line with a dropping fake server |
 | T-BUSY-37 | planned | I · L2 long soak with the scripted provider (2 h nightly, 5 min in the gate) |
 | T-BUSY-38 | planned | I · L2 + C blob storage (D28) |
