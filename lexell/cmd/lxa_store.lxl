@@ -1,0 +1,1167 @@
+// lxa_store: lxa's one SQLite database (design/lxa.md section 4): projects,
+// sessions, agents, the append-only transcript, the inbox, large outputs in
+// blobs, settings, and the entry_fts full-text index behind history search
+// (section 6).
+//
+// One connection per process (cache_size 4 MiB, no mmap, WAL, a busy
+// timeout), held in a pool of one so that the tasks of the runtime take
+// turns: Store.use and Store.tx lease it for one call, and nothing else can
+// slip into a transaction meanwhile. lib/sqlite sends the blocking calls to
+// the helper pool, so a write never stalls the UI task.
+//
+// The rules of section 4.2 are enforced by triggers: an entry is never
+// updated (except its status) or deleted, and a delivered inbox row never
+// changes.
+import "sqlite"
+import "pool"
+import "task"
+import "json"
+import "fs"
+import "os"
+import "time"
+import "zstd"
+import "crypto"
+import "strings"
+import "./lxa_core"
+
+pub type Error = sqlite.Error
+type V = sqlite.Value
+
+// The schema version this lxa writes (PRAGMA user_version).
+pub const SCHEMA_VERSION = 1
+
+// Tool output over this many bytes goes to a blob; the entry keeps the head
+// and tail.
+pub const BLOB_OVER = 16384
+// Bytes of a tool result that go into the search index.
+const INDEX_RESULT = 4096
+
+const SCHEMA_V1 = `
+CREATE TABLE project (
+    id INTEGER PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL);
+CREATE TABLE session (
+    id INTEGER PRIMARY KEY,
+    project_id INTEGER NOT NULL REFERENCES project(id),
+    title TEXT NOT NULL DEFAULT '',
+    created INTEGER NOT NULL,
+    updated INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    owner_pid INTEGER NOT NULL DEFAULT 0,
+    owner_heartbeat INTEGER NOT NULL DEFAULT 0,
+    forked_session INTEGER,
+    forked_entry INTEGER);
+CREATE INDEX session_project ON session(project_id, updated);
+CREATE TABLE agent (
+    id INTEGER PRIMARY KEY,
+    session_id INTEGER NOT NULL REFERENCES session(id),
+    parent_id INTEGER NOT NULL DEFAULT 0,
+    label TEXT NOT NULL,
+    base_agent INTEGER,
+    base_seq INTEGER,
+    superseded_by INTEGER,
+    def_name TEXT NOT NULL,
+    model TEXT NOT NULL,
+    variant TEXT NOT NULL DEFAULT '',
+    color TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'idle',
+    segment INTEGER NOT NULL DEFAULT 0,
+    draft TEXT NOT NULL DEFAULT '',
+    parent_call TEXT NOT NULL DEFAULT '',
+    background INTEGER NOT NULL DEFAULT 0,
+    context_tokens INTEGER NOT NULL DEFAULT 0,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    prompt_seq INTEGER NOT NULL DEFAULT 0,
+    tokens_in INTEGER NOT NULL DEFAULT 0,
+    tokens_out INTEGER NOT NULL DEFAULT 0,
+    cost TEXT NOT NULL DEFAULT '0',
+    created INTEGER NOT NULL,
+    updated INTEGER NOT NULL);
+CREATE INDEX agent_session ON agent(session_id);
+CREATE TABLE entry (
+    id INTEGER PRIMARY KEY,
+    agent_id INTEGER NOT NULL REFERENCES agent(id),
+    segment INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    created INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    call_id TEXT NOT NULL DEFAULT '',
+    tool TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    data TEXT NOT NULL,
+    snapshot TEXT,
+    search_text TEXT NOT NULL DEFAULT '',
+    UNIQUE (agent_id, seq));
+CREATE TABLE inbox (
+    id INTEGER PRIMARY KEY,
+    to_agent INTEGER NOT NULL REFERENCES agent(id),
+    from_agent TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created INTEGER NOT NULL,
+    delivery TEXT NOT NULL DEFAULT 'turn_end',
+    delivered_entry INTEGER,
+    position INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX inbox_waiting ON inbox(to_agent) WHERE delivered_entry IS NULL;
+CREATE TABLE blob (
+    hash TEXT PRIMARY KEY,
+    size INTEGER NOT NULL,
+    zstd BLOB NOT NULL);
+CREATE TABLE setting (
+    scope TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (scope, key));
+CREATE TABLE command (
+    entry_id INTEGER PRIMARY KEY,
+    pgid INTEGER NOT NULL,
+    start_time INTEGER NOT NULL);
+CREATE VIRTUAL TABLE entry_fts USING fts5(search_text, content='entry', content_rowid='id',
+    tokenize='porter unicode61 remove_diacritics 2');
+CREATE TRIGGER entry_index AFTER INSERT ON entry BEGIN
+    INSERT INTO entry_fts(rowid, search_text) VALUES (new.id, new.search_text);
+END;
+CREATE TRIGGER entry_append_only BEFORE UPDATE OF agent_id, segment, seq, created, role, kind, call_id,
+        tool, data, snapshot, search_text ON entry BEGIN
+    SELECT RAISE(ABORT, 'entries are append-only');
+END;
+CREATE TRIGGER entry_no_delete BEFORE DELETE ON entry BEGIN
+    SELECT RAISE(ABORT, 'entries are append-only');
+END;
+CREATE TRIGGER inbox_delivered_fixed BEFORE UPDATE OF body, delivery, to_agent ON inbox
+        WHEN old.delivered_entry IS NOT NULL BEGIN
+    SELECT RAISE(ABORT, 'a delivered message cannot change');
+END;
+CREATE TRIGGER inbox_delivered_kept BEFORE DELETE ON inbox WHEN old.delivered_entry IS NOT NULL BEGIN
+    SELECT RAISE(ABORT, 'a delivered message cannot change');
+END;
+`
+
+// ---- the connection
+
+type Cfg = record { path: str }
+
+type Conn = record { db: sqlite.Db }
+
+fn (Conn) open(cfg: &Cfg, w: Where): Result[Conn, Error] {
+    let db = try sqlite.open(&cfg.path)
+    try db.exec("PRAGMA busy_timeout = 10000")
+    try db.exec("PRAGMA cache_size = -4096")
+    try db.exec("PRAGMA mmap_size = 0")
+    try db.exec("PRAGMA foreign_keys = ON")
+    if cfg.path != ":memory:" {
+        try db.exec("PRAGMA journal_mode = WAL")
+        try db.exec("PRAGMA synchronous = NORMAL")
+    }
+    return Ok(Conn{db: db})
+}
+
+fn (Conn) waitFailed(why: task.Cancelled): Error {
+    return sqlite.Error{code: 9, state: "", msg: "store: " + why.toStr()}
+}
+
+// A connection given back inside a transaction (its task was cancelled
+// part-way) is closed, which rolls it back.
+fn (c: mut &Conn) release(): bool { return !c.db.inTransaction() }
+
+fn (c: mut &Conn) reuse(w: Where): Result[Unit, Error] { return Ok(Unit{}) }
+
+// The database: a handle that tasks share (share() gives another).
+pub type Store = value record {
+    p: pool.Pool[Conn, Cfg, Error]
+    pub indexReasoning: bool
+}
+
+// $LXA_DB, else $XDG_DATA_HOME/lxa/lxa.db, else ~/.local/share/lxa/lxa.db.
+pub fn defaultPath(): str {
+    let p = os.envOr("LXA_DB", "")
+    if len(p) > 0 { return p }
+    let x = os.envOr("XDG_DATA_HOME", "")
+    if len(x) > 0 { return fs.join(&x, "lxa/lxa.db") }
+    return fs.join(&os.homeDir(), ".local/share/lxa/lxa.db")
+}
+
+// Opens (creating, mode 0600) the database at path and brings its schema up
+// to date. ":memory:" gives a private one, for tests.
+pub fn open(path: &str): Result[Store, Error] {
+    if path != ":memory:" {
+        let dir = fs.dirName(path)
+        if len(dir) > 0 && !fs.isDir(&dir) { fs.mkdirAll(&dir) }
+        if !fs.exists(path) {
+            // Created empty with mode 0600 before SQLite sees it: the -wal and -shm
+            // files take the database file's mode.
+            match fs.createTemp(&(if len(dir) > 0 { dir.clone() } else { "." }), ".lxa-new-") {
+                Ok(w) {}
+                Err(e) {}
+            }
+        }
+    }
+    let s = Store{p: pool.newPool[Conn, Cfg, Error](Cfg{path: path.clone()}, 1), indexReasoning: false}
+    if path != ":memory:" { fs.chmod(path, 0x180) }
+    try s.migrate()
+    if path != ":memory:" {
+        fs.chmod(path, 0x180)
+        fs.chmod(&(path + "-wal"), 0x180)
+        fs.chmod(&(path + "-shm"), 0x180)
+    }
+    return Ok(s)
+}
+
+pub fn (s: &Store) share(): Store { return Store{p: s.p.share(), indexReasoning: s.indexReasoning} }
+
+// Runs body with the connection (one statement or several, no transaction).
+pub fn (s: &Store) use[T](body: &fn(&sqlite.Db): Result[T, Error]): Result[T, Error] {
+    var l = try s.p.acquire()
+    return body(&l.conn().db)
+}
+
+// Runs body in a write transaction (BEGIN IMMEDIATE: the write lock is taken
+// first, so two processes cannot deadlock upgrading), committed when it
+// returns Ok and rolled back when it returns Err.
+pub fn (s: &Store) tx[T](body: &fn(&sqlite.Db): Result[T, Error]): Result[T, Error] {
+    var l = try s.p.acquire()
+    let db = &l.conn().db
+    try db.exec("BEGIN IMMEDIATE")
+    match body(db) {
+        Ok(v) {
+            match db.exec("COMMIT") {
+                Ok(_) { return Ok(v) }
+                Err(e) {
+                    db.exec("ROLLBACK")
+                    return Err(e)
+                }
+            }
+        }
+        Err(e) {
+            db.exec("ROLLBACK")
+            return Err(e)
+        }
+    }
+}
+
+fn (s: &Store) migrate(): Result[Unit, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[Unit, Error] {
+        let v = try queryInt(db, "PRAGMA user_version", &[])
+        if v == SCHEMA_VERSION { return Ok(Unit{}) }
+        if v > SCHEMA_VERSION {
+            return Err(sqlite.Error{code: 1, state: "", msg: $"the database has schema version {v}; this lxa knows {SCHEMA_VERSION}"})
+        }
+        // Each step moves one version up, in its own transaction.
+        try db.exec("BEGIN IMMEDIATE")
+        let again = try queryInt(db, "PRAGMA user_version", &[])
+        if again == 0 {
+            match db.exec(SCHEMA_V1) {
+                Ok(_) {}
+                Err(e) {
+                    db.exec("ROLLBACK")
+                    return Err(e)
+                }
+            }
+            try db.exec("PRAGMA user_version = 1")
+        }
+        try db.exec("COMMIT")
+        return Ok(Unit{})
+    })
+}
+
+// The schema version of the open database.
+pub fn (s: &Store) version(): Result[int, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[int, Error] { return queryInt(db, "PRAGMA user_version", &[]) })
+}
+
+// ---- small helpers
+
+fn now(): int { return time.unixSeconds() }
+
+// The first column of the first row as an int (0 for no row or NULL).
+pub fn queryInt(db: &sqlite.Db, sql: &str, args: &[V]): Result[int, Error] {
+    var st = try db.query(sql, args)
+    if !(try st.step()) { return Ok(0) }
+    if try st.isNull(0) { return Ok(0) }
+    return st.int(0)
+}
+
+fn queryText(db: &sqlite.Db, sql: &str, args: &[V]): Result[str, Error] {
+    var st = try db.query(sql, args)
+    if !(try st.step()) { return Ok("") }
+    if try st.isNull(0) { return Ok("") }
+    return st.text(0)
+}
+
+fn intOr0(st: &sqlite.Stmt, col: int): Result[int, Error] {
+    if try st.isNull(col) { return Ok(0) }
+    return st.int(col)
+}
+
+fn txt(s: &str): V { return V.Text(s.clone()) }
+
+// ---- projects and sessions
+
+// The project at path (created on first use); its name is the last part.
+pub fn (s: &Store) project(path: &str): Result[int, Error] {
+    return s.tx(fn(db: &sqlite.Db): Result[int, Error] {
+        let id = try queryInt(db, "SELECT id FROM project WHERE path = ?", &[txt(path)])
+        if id > 0 { return Ok(id) }
+        try db.run("INSERT INTO project(path, name) VALUES (?, ?)", &[txt(path), txt(&fs.baseName(path))])
+        return Ok(db.lastInsertId())
+    })
+}
+
+pub fn (s: &Store) newSession(project: int, title: &str): Result[int, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[int, Error] {
+        let t = now()
+        try db.run("INSERT INTO session(project_id, title, created, updated) VALUES (?, ?, ?, ?)",
+            &[V.Int(project), txt(title), V.Int(t), V.Int(t)])
+        return Ok(db.lastInsertId())
+    })
+}
+
+pub fn (s: &Store) setTitle(session: int, title: &str): Result[Unit, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[Unit, Error] {
+        try db.run("UPDATE session SET title = ? WHERE id = ?", &[txt(title), V.Int(session)])
+        return Ok(Unit{})
+    })
+}
+
+const SESSION_COLS = "s.id, p.path, s.title, s.created, s.updated, s.status, s.owner_pid FROM session s JOIN project p ON p.id = s.project_id"
+
+fn sessionOf(st: &sqlite.Stmt): Result[lxa_core.SessionInfo, Error] {
+    return Ok(lxa_core.SessionInfo{id: try st.int(0), project: try st.text(1), title: try st.text(2),
+        created: try st.int(3), updated: try st.int(4), status: try st.text(5), ownerPid: try st.int(6)})
+}
+
+pub fn (s: &Store) session(id: int): Result[Option[lxa_core.SessionInfo], Error] {
+    return s.use(fn(db: &sqlite.Db): Result[Option[lxa_core.SessionInfo], Error] {
+        var st = try db.query("SELECT " + SESSION_COLS + " WHERE s.id = ?", &[V.Int(id)])
+        if !(try st.step()) { return Ok(None) }
+        return Ok(Some(try sessionOf(&st)))
+    })
+}
+
+// The sessions of a project (0: of every project), most recently updated first.
+pub fn (s: &Store) sessions(project: int, limit: int): Result[[]lxa_core.SessionInfo, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[[]lxa_core.SessionInfo, Error] {
+        var st = try db.query("SELECT " + SESSION_COLS + " WHERE (? = 0 OR s.project_id = ?) " +
+            "ORDER BY s.updated DESC, s.id DESC LIMIT ?", &[V.Int(project), V.Int(project), V.Int(limit)])
+        var out: []lxa_core.SessionInfo = []
+        while try st.step() { append(mut &out, try sessionOf(&st)) }
+        return Ok(out)
+    })
+}
+
+// The latest active session of a project; 0 when it has none.
+pub fn (s: &Store) latestSession(project: int): Result[int, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[int, Error] {
+        return queryInt(db, "SELECT id FROM session WHERE project_id = ? AND status = 'active' " +
+            "ORDER BY updated DESC, id DESC LIMIT 1", &[V.Int(project)])
+    })
+}
+
+fn touch(db: &sqlite.Db, agent: int): Result[Unit, Error] {
+    let t = now()
+    try db.run("UPDATE agent SET updated = ? WHERE id = ?", &[V.Int(t), V.Int(agent)])
+    try db.run("UPDATE session SET updated = ? WHERE id = (SELECT session_id FROM agent WHERE id = ?)",
+        &[V.Int(t), V.Int(agent)])
+    return Ok(Unit{})
+}
+
+// ---- one driver per session (design 5)
+
+// Takes the session for pid: Ok(0) when it is now pid's, or the pid of the
+// live process that drives it. An owner whose process is gone, or whose
+// heartbeat is older than staleSecs, is replaced.
+pub fn (s: &Store) claim(session: int, pid: int, staleSecs: int): Result[int, Error] {
+    return s.tx(fn(db: &sqlite.Db): Result[int, Error] {
+        var st = try db.query("SELECT owner_pid, owner_heartbeat FROM session WHERE id = ?", &[V.Int(session)])
+        if !(try st.step()) { return Err(sqlite.Error{code: 12, state: "", msg: $"no session {session}"}) }
+        let owner = try st.int(0)
+        let beat = try st.int(1)
+        st.close()
+        if owner != 0 && owner != pid && processAlive(owner) && now() - beat <= staleSecs { return Ok(owner) }
+        try db.run("UPDATE session SET owner_pid = ?, owner_heartbeat = ? WHERE id = ?",
+            &[V.Int(pid), V.Int(now()), V.Int(session)])
+        return Ok(0)
+    })
+}
+
+pub fn (s: &Store) heartbeat(session: int, pid: int): Result[Unit, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[Unit, Error] {
+        try db.run("UPDATE session SET owner_heartbeat = ? WHERE id = ? AND owner_pid = ?",
+            &[V.Int(now()), V.Int(session), V.Int(pid)])
+        return Ok(Unit{})
+    })
+}
+
+pub fn (s: &Store) releaseSession(session: int, pid: int): Result[Unit, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[Unit, Error] {
+        try db.run("UPDATE session SET owner_pid = 0 WHERE id = ? AND owner_pid = ?", &[V.Int(session), V.Int(pid)])
+        return Ok(Unit{})
+    })
+}
+
+// Whether a process with this pid exists.
+pub fn processAlive(pid: int): bool { return pid > 0 && fs.exists(&("/proc/" + pid.toStr())) }
+
+// ---- agents
+
+// What the runtime knows of an agent row.
+pub type Agent = record {
+    pub id: int
+    pub session: int
+    pub parent: int
+    pub label: str
+    pub def: str
+    pub model: str
+    pub variant: str
+    pub color: str
+    pub state: lxa_core.AgentState
+    pub segment: int
+    pub parentCall: str      // the task call that started it ("" for the main agent)
+    pub background: bool
+    pub baseAgent: int       // a branch: inherits baseAgent's entries up to baseSeq
+    pub baseSeq: int
+    pub contextTokens: int
+    pub tokensIn: int
+    pub tokensOut: int
+    pub cost: Decimal
+    pub draft: str
+}
+
+// A new agent: label must be unique in the session.
+pub type NewAgent = record {
+    pub session: int
+    pub parent: int
+    pub label: str
+    pub def: str
+    pub model: str
+    pub color: str
+    pub parentCall: str
+    pub background: bool
+    pub state: lxa_core.AgentState
+}
+
+pub fn newAgent(db: &sqlite.Db, a: &NewAgent): Result[int, Error] {
+    let t = now()
+    try db.run("INSERT INTO agent(session_id, parent_id, label, def_name, model, color, parent_call, background, " +
+        "state, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        &[V.Int(a.session), V.Int(a.parent), txt(&a.label), txt(&a.def), txt(&a.model), txt(&a.color),
+          txt(&a.parentCall), V.Int(if a.background { 1 } else { 0 }), txt(&a.state.toStr()), V.Int(t), V.Int(t)])
+    return Ok(db.lastInsertId())
+}
+
+pub fn (s: &Store) addAgent(a: &NewAgent): Result[int, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[int, Error] { return newAgent(db, a) })
+}
+
+const AGENT_COLS = "id, session_id, parent_id, label, def_name, model, variant, color, state, segment, parent_call, " +
+    "background, base_agent, base_seq, context_tokens, tokens_in, tokens_out, cost, draft FROM agent"
+
+fn agentOf(st: &sqlite.Stmt): Result[Agent, Error] {
+    let cost = match Decimal.parse(&(try st.text(17))) {
+        Ok(d) { d }
+        Err(_) { 0m }
+    }
+    return Ok(Agent{id: try st.int(0), session: try st.int(1), parent: try st.int(2), label: try st.text(3),
+        def: try st.text(4), model: try st.text(5), variant: try st.text(6), color: try st.text(7),
+        state: lxa_core.parseAgentState(&(try st.text(8))), segment: try st.int(9), parentCall: try st.text(10),
+        background: (try st.int(11)) != 0, baseAgent: try intOr0(st, 12), baseSeq: try intOr0(st, 13),
+        contextTokens: try st.int(14), tokensIn: try st.int(15), tokensOut: try st.int(16), cost: cost,
+        draft: try st.text(18)})
+}
+
+pub fn agentRow(db: &sqlite.Db, id: int): Result[Agent, Error] {
+    var st = try db.query("SELECT " + AGENT_COLS + " WHERE id = ?", &[V.Int(id)])
+    if !(try st.step()) { return Err(sqlite.Error{code: 12, state: "", msg: $"no agent {id}"}) }
+    return agentOf(&st)
+}
+
+pub fn (s: &Store) agent(id: int): Result[Agent, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[Agent, Error] { return agentRow(db, id) })
+}
+
+// The agents of a session, oldest first (the main agent is the first).
+pub fn sessionAgents(db: &sqlite.Db, session: int): Result[[]Agent, Error] {
+    var st = try db.query("SELECT " + AGENT_COLS + " WHERE session_id = ? AND superseded_by IS NULL ORDER BY id",
+        &[V.Int(session)])
+    var out: []Agent = []
+    while try st.step() { append(mut &out, try agentOf(&st)) }
+    return Ok(out)
+}
+
+pub fn (s: &Store) agentsOf(session: int): Result[[]Agent, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[[]Agent, Error] { return sessionAgents(db, session) })
+}
+
+// A session's agents, as the UI shows them.
+pub fn (s: &Store) agents(session: int): Result[[]lxa_core.AgentInfo, Error] {
+    let rows = try s.agentsOf(session)
+    var out: []lxa_core.AgentInfo = []
+    for a in rows {
+        var m = a.model.clone()
+        if len(a.variant) > 0 { m += ":" + a.variant }
+        append(mut &out, lxa_core.AgentInfo{id: a.id, session: a.session, parent: a.parent, label: a.label.clone(),
+            def: a.def.clone(), model: m, color: a.color.clone(), state: a.state, segment: a.segment,
+            contextTokens: a.contextTokens, draft: a.draft.clone()})
+    }
+    return Ok(out)
+}
+
+pub fn setState(db: &sqlite.Db, agent: int, st: lxa_core.AgentState): Result[Unit, Error] {
+    try db.run("UPDATE agent SET state = ?, updated = ? WHERE id = ?", &[txt(&st.toStr()), V.Int(now()), V.Int(agent)])
+    return Ok(Unit{})
+}
+
+pub fn (s: &Store) setState(agent: int, st: lxa_core.AgentState): Result[Unit, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[Unit, Error] { return setState(db, agent, st) })
+}
+
+// The text of a reply still streaming (display only; not the transcript).
+pub fn (s: &Store) setDraft(agent: int, text: &str): Result[Unit, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[Unit, Error] {
+        try db.run("UPDATE agent SET draft = ? WHERE id = ?", &[txt(text), V.Int(agent)])
+        return Ok(Unit{})
+    })
+}
+
+pub fn setModel(db: &sqlite.Db, agent: int, model: &str): Result[Unit, Error] {
+    try db.run("UPDATE agent SET model = ? WHERE id = ?", &[txt(model), V.Int(agent)])
+    return Ok(Unit{})
+}
+
+// Adds a request's tokens and cost; contextTokens is what the request and
+// its reply filled of the context.
+pub fn addUsage(db: &sqlite.Db, agent: int, u: lxa_core.Usage, cost: Decimal): Result[Unit, Error] {
+    let old = try queryText(db, "SELECT cost FROM agent WHERE id = ?", &[V.Int(agent)])
+    let prev = match Decimal.parse(&old) {
+        Ok(d) { d }
+        Err(_) { 0m }
+    }
+    try db.run("UPDATE agent SET context_tokens = ?, tokens_in = tokens_in + ?, tokens_out = tokens_out + ?, " +
+        "cost = ?, draft = '' WHERE id = ?",
+        &[V.Int(u.input + u.output), V.Int(u.input), V.Int(u.output), txt(&(prev + cost).toStr()), V.Int(agent)])
+    return Ok(Unit{})
+}
+
+// Starts compaction segment seg (design 9).
+pub fn setSegment(db: &sqlite.Db, agent: int, seg: int): Result[Unit, Error] {
+    try db.run("UPDATE agent SET segment = ?, context_tokens = 0 WHERE id = ?", &[V.Int(seg), V.Int(agent)])
+    return Ok(Unit{})
+}
+
+// The agent of a session with this label; 0 when there is none.
+pub fn agentByLabel(db: &sqlite.Db, session: int, label: &str): Result[int, Error] {
+    return queryInt(db, "SELECT id FROM agent WHERE session_id = ? AND label = ? AND superseded_by IS NULL",
+        &[V.Int(session), txt(label)])
+}
+
+// The next free label for a definition in a session: explore-1, explore-2, ...
+pub fn nextLabel(db: &sqlite.Db, session: int, def: &str): Result[str, Error] {
+    var n = 1
+    while true {
+        let l = def + "-" + n.toStr()
+        if (try agentByLabel(db, session, &l)) == 0 { return Ok(l) }
+        n += 1
+    }
+    return Ok("")
+}
+
+// ---- entries
+
+// An entry to append. tool names the tool of a call or result; blob is the
+// hash of the whole output when a result was cut.
+pub type NewEntry = record {
+    pub role: lxa_core.Role
+    pub part: lxa_core.Part
+    pub status: str
+    pub tool: str
+    pub blob: str
+    pub snapshot: str
+    pub extra: json.Json     // more fields for the data column (an object, or null)
+}
+
+pub fn entryOf(role: lxa_core.Role, part: lxa_core.Part): NewEntry {
+    return NewEntry{role: role, part: part, status: "", tool: "", blob: "", snapshot: "", extra: json.null()}
+}
+
+pub fn kindOf(p: &lxa_core.Part): str {
+    return match p {
+        lxa_core.Part.Text(_) { "text" }
+        lxa_core.Part.Reasoning(_) { "reasoning" }
+        lxa_core.Part.ToolCall(_, _, _) { "tool_call" }
+        lxa_core.Part.ToolResult(_, _, _) { "tool_result" }
+        lxa_core.Part.Message(_, _) { "message" }
+        lxa_core.Part.Summary(_) { "summary" }
+        lxa_core.Part.Compaction(kind, _) { kind.clone() }
+    }
+}
+
+// The part as the JSON of the data column.
+pub fn encodePart(p: &lxa_core.Part, blob: &str): str { return encodeWith(p, blob, &json.null()) }
+
+fn encodeWith(p: &lxa_core.Part, blob: &str, extra: &json.Json): str {
+    var j = json.object().with("type", json.string(&kindOf(p)))
+    if extra.isObject() {
+        for k in extra.keys() { j.set(&k, extra.field(&k)) }
+    }
+    match p {
+        lxa_core.Part.Text(t) { j.set("text", json.string(t)) }
+        lxa_core.Part.Reasoning(t) { j.set("text", json.string(t)) }
+        lxa_core.Part.ToolCall(id, name, args) {
+            j.set("id", json.string(id))
+            j.set("name", json.string(name))
+            j.set("args", json.string(args))
+        }
+        lxa_core.Part.ToolResult(id, output, isError) {
+            j.set("id", json.string(id))
+            j.set("output", json.string(output))
+            j.set("error", json.boolean(isError))
+            if len(blob) > 0 { j.set("blob", json.string(blob)) }
+        }
+        lxa_core.Part.Message(from, text) {
+            j.set("from", json.string(from))
+            j.set("text", json.string(text))
+        }
+        lxa_core.Part.Summary(t) { j.set("text", json.string(t)) }
+        lxa_core.Part.Compaction(_, t) { j.set("text", json.string(t)) }
+    }
+    return j.toStr()
+}
+
+fn field(j: &json.Json, k: &str): str {
+    return match j.get(k) {
+        Some(v) { v.asStr().unwrapOr("") }
+        None { "" }
+    }
+}
+
+pub fn decodePart(data: &str): lxa_core.Part {
+    let j = match json.parse(data) {
+        Ok(j) { j }
+        Err(e) { return lxa_core.Part.Text("(unreadable entry: " + e.toStr() + ")") }
+    }
+    let k = field(&j, "type")
+    if k == "reasoning" { return lxa_core.Part.Reasoning(field(&j, "text")) }
+    if k == "tool_call" { return lxa_core.Part.ToolCall{id: field(&j, "id"), name: field(&j, "name"), args: field(&j, "args")} }
+    if k == "tool_result" {
+        let isErr = match j.get("error") {
+            Some(v) { v.asBool().unwrapOr(false) }
+            None { false }
+        }
+        return lxa_core.Part.ToolResult{id: field(&j, "id"), output: field(&j, "output"), isError: isErr}
+    }
+    if k == "message" { return lxa_core.Part.Message{from: field(&j, "from"), text: field(&j, "text")} }
+    if k == "summary" { return lxa_core.Part.Summary(field(&j, "text")) }
+    if k == "compact_start" || k == "pruned" || k == "compact_cancelled" {
+        return lxa_core.Part.Compaction{kind: k, text: field(&j, "text")}
+    }
+    return lxa_core.Part.Text(field(&j, "text"))
+}
+
+// One line for a tool call: "bash: git log -5", "edit lib/term.lxl".
+pub fn callLine(name: &str, args: &str): str {
+    let j = match json.parse(args) {
+        Ok(j) { j }
+        Err(_) { return name.clone() }
+    }
+    for k in ["command", "path", "pattern", "query", "description", "to", "agents", "entry"] {
+        match j.get(k) {
+            Some(v) {
+                var s = match v.asStr() {
+                    Some(t) { t }
+                    None { v.toStr() }
+                }
+                let nl = strings.indexOfByte(&s, '\n', 0)
+                if nl >= 0 { s = s[0..nl].clone() + " ..." }
+                if len(s) > 200 { s = cutUtf8(&s, 200) + "..." }
+                if name == "bash" { return name + ": " + s }
+                return name + " " + s
+            }
+            None {}
+        }
+    }
+    return name.clone()
+}
+
+// s cut to at most n bytes, at a character boundary.
+pub fn cutUtf8(s: &str, n: int): str {
+    if len(s) <= n { return s.clone() }
+    var k = n
+    while k > 0 && (s[k] & 0xC0) == 0x80 { k -= 1 }
+    return s[0..k].clone()
+}
+
+// The text an entry gives the search index (design 6).
+fn searchText(p: &lxa_core.Part, indexReasoning: bool): str {
+    return match p {
+        lxa_core.Part.Text(t) { t.clone() }
+        lxa_core.Part.Reasoning(t) { if indexReasoning { t.clone() } else { "" } }
+        lxa_core.Part.ToolCall(_, name, args) { callLine(name, args) }
+        lxa_core.Part.ToolResult(_, output, _) { cutUtf8(output, INDEX_RESULT) }
+        lxa_core.Part.Message(from, text) { from + ": " + text }
+        lxa_core.Part.Summary(t) { t.clone() }
+        lxa_core.Part.Compaction(_, _) { "" }
+    }
+}
+
+// The last seq of an agent's transcript (its base's when it has none of its own).
+pub fn lastSeq(db: &sqlite.Db, agent: int): Result[int, Error] {
+    let own = try queryInt(db, "SELECT coalesce(max(seq), 0) FROM entry WHERE agent_id = ?", &[V.Int(agent)])
+    if own > 0 { return Ok(own) }
+    return queryInt(db, "SELECT coalesce(base_seq, 0) FROM agent WHERE id = ?", &[V.Int(agent)])
+}
+
+// Appends an entry to the agent's current segment; its id.
+pub fn appendEntry(db: &sqlite.Db, agent: int, e: &NewEntry, indexReasoning: bool): Result[int, Error] {
+    let seg = try queryInt(db, "SELECT segment FROM agent WHERE id = ?", &[V.Int(agent)])
+    let seq = (try lastSeq(db, agent)) + 1
+    var callId = ""
+    var tool = e.tool.clone()
+    match &e.part {
+        lxa_core.Part.ToolCall(id, name, _) {
+            callId = id.clone()
+            tool = name.clone()
+        }
+        lxa_core.Part.ToolResult(id, _, _) { callId = id.clone() }
+        else {}
+    }
+    let snap = if len(e.snapshot) > 0 { txt(&e.snapshot) } else { V.Null }
+    try db.run("INSERT INTO entry(agent_id, segment, seq, created, role, kind, call_id, tool, status, data, snapshot, " +
+        "search_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        &[V.Int(agent), V.Int(seg), V.Int(seq), V.Int(now()), txt(&e.role.toStr()), txt(&kindOf(&e.part)),
+          txt(&callId), txt(&tool), txt(&e.status), txt(&encodeWith(&e.part, &e.blob, &e.extra)), snap,
+          txt(&searchText(&e.part, indexReasoning))])
+    let id = db.lastInsertId()
+    try touch(db, agent)
+    return Ok(id)
+}
+
+pub fn (s: &Store) append(agent: int, e: &NewEntry): Result[int, Error] {
+    let ir = s.indexReasoning
+    return s.tx(fn(db: &sqlite.Db): Result[int, Error] { return appendEntry(db, agent, e, ir) })
+}
+
+// Sets the status of a tool call (or of a reply cut short): the one field of
+// an entry that changes.
+pub fn setStatus(db: &sqlite.Db, entry: int, status: &str): Result[Unit, Error] {
+    try db.run("UPDATE entry SET status = ? WHERE id = ?", &[txt(status), V.Int(entry)])
+    return Ok(Unit{})
+}
+
+// The status of an agent's call (on its own entries or its base's).
+pub fn setCallStatus(db: &sqlite.Db, agent: int, callId: &str, status: &str): Result[Unit, Error] {
+    let id = try callEntry(db, agent, callId)
+    if id > 0 { try setStatus(db, id, status) }
+    return Ok(Unit{})
+}
+
+// The entry id of an agent's tool call; 0 when there is none.
+pub fn callEntry(db: &sqlite.Db, agent: int, callId: &str): Result[int, Error] {
+    return queryInt(db, "SELECT id FROM entry WHERE agent_id = ? AND call_id = ? AND kind = 'tool_call' " +
+        "ORDER BY id DESC LIMIT 1", &[V.Int(agent), txt(callId)])
+}
+
+const ENTRY_COLS = "id, agent_id, segment, seq, created, role, status, data FROM entry"
+
+fn readEntry(st: &sqlite.Stmt): Result[lxa_core.Entry, Error] {
+    return Ok(lxa_core.Entry{id: try st.int(0), agent: try st.int(1), segment: try st.int(2), seq: try st.int(3),
+        created: try st.int(4), role: lxa_core.parseRole(&(try st.text(5))), status: try st.text(6),
+        part: decodePart(&(try st.text(7)))})
+}
+
+// The pieces of an agent's transcript: (agent, first seq, last seq), its
+// bases first. A branch holds its base's entries up to baseSeq.
+type Piece = value record { agent: int; lo: int; hi: int }
+
+fn chain(db: &sqlite.Db, agent: int): Result[[]Piece, Error] {
+    var rev: []Piece = []
+    var a = agent
+    var hi = 9223372036854775807
+    var depth = 0
+    while a > 0 && depth < 100 {
+        var st = try db.query("SELECT coalesce(base_agent, 0), coalesce(base_seq, 0) FROM agent WHERE id = ?", &[V.Int(a)])
+        if !(try st.step()) { break }
+        let base = try st.int(0)
+        let baseSeq = try st.int(1)
+        append(mut &rev, Piece{agent: a, lo: if base > 0 { baseSeq + 1 } else { 0 }, hi: hi})
+        a = base
+        hi = baseSeq
+        depth += 1
+    }
+    var out: []Piece = []
+    var i = len(rev) - 1
+    while i >= 0 {
+        append(mut &out, rev[i])
+        i -= 1
+    }
+    return Ok(out)
+}
+
+// The entries of the agent's current segment, in order: what the next
+// request is built from.
+pub fn segmentEntries(db: &sqlite.Db, agent: int): Result[[]lxa_core.Entry, Error] {
+    let seg = try queryInt(db, "SELECT segment FROM agent WHERE id = ?", &[V.Int(agent)])
+    var out: []lxa_core.Entry = []
+    for p in try chain(db, agent) {
+        var st = try db.query("SELECT " + ENTRY_COLS + " WHERE agent_id = ? AND seq >= ? AND seq <= ? AND segment = ? ORDER BY seq",
+            &[V.Int(p.agent), V.Int(p.lo), V.Int(p.hi), V.Int(seg)])
+        while try st.step() { append(mut &out, try readEntry(&st)) }
+    }
+    return Ok(out)
+}
+
+pub fn (s: &Store) transcript(agent: int): Result[[]lxa_core.Entry, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[[]lxa_core.Entry, Error] { return segmentEntries(db, agent) })
+}
+
+// A window of the agent's whole transcript (every segment): up to before
+// entries with seq < at, then up to after + 1 entries from at on. at past the
+// end gives the last entries.
+pub fn (s: &Store) window(agent: int, at: int, before: int, after: int): Result[[]lxa_core.Entry, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[[]lxa_core.Entry, Error] {
+        let ps = try chain(db, agent)
+        var head: []lxa_core.Entry = []           // newest first
+        var i = len(ps) - 1
+        while i >= 0 && len(head) < before {
+            let p = ps[i]
+            var st = try db.query("SELECT " + ENTRY_COLS + " WHERE agent_id = ? AND seq >= ? AND seq <= ? AND seq < ? " +
+                "ORDER BY seq DESC LIMIT ?", &[V.Int(p.agent), V.Int(p.lo), V.Int(p.hi), V.Int(at), V.Int(before - len(head))])
+            while try st.step() { append(mut &head, try readEntry(&st)) }
+            i -= 1
+        }
+        var out: []lxa_core.Entry = []
+        var k = len(head) - 1
+        while k >= 0 {
+            append(mut &out, pop(mut &head))
+            k -= 1
+        }
+        var tail = 0
+        for p in &ps {
+            if tail > after { break }
+            var st = try db.query("SELECT " + ENTRY_COLS + " WHERE agent_id = ? AND seq >= ? AND seq <= ? AND seq >= ? " +
+                "ORDER BY seq LIMIT ?", &[V.Int(p.agent), V.Int(p.lo), V.Int(p.hi), V.Int(at), V.Int(after + 1 - tail)])
+            while try st.step() {
+                append(mut &out, try readEntry(&st))
+                tail += 1
+            }
+        }
+        return Ok(out)
+    })
+}
+
+// The first and last seq of the agent's whole transcript ((0, 0) when empty).
+pub fn (s: &Store) seqRange(agent: int): Result[[]int, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[[]int, Error] {
+        let ps = try chain(db, agent)
+        var lo = 0
+        var hi = 0
+        for p in &ps {
+            let a = try queryInt(db, "SELECT coalesce(min(seq), 0) FROM entry WHERE agent_id = ? AND seq >= ? AND seq <= ?",
+                &[V.Int(p.agent), V.Int(p.lo), V.Int(p.hi)])
+            let b = try queryInt(db, "SELECT coalesce(max(seq), 0) FROM entry WHERE agent_id = ? AND seq >= ? AND seq <= ?",
+                &[V.Int(p.agent), V.Int(p.lo), V.Int(p.hi)])
+            if a > 0 && lo == 0 { lo = a }
+            if b > 0 { hi = b }
+        }
+        return Ok([lo, hi])
+    })
+}
+
+// The data column of an entry, as JSON (null when there is no such entry).
+pub fn entryData(db: &sqlite.Db, id: int): Result[json.Json, Error] {
+    let t = try queryText(db, "SELECT data FROM entry WHERE id = ?", &[V.Int(id)])
+    return Ok(json.parse(&t).unwrapOr(json.null()))
+}
+
+pub fn (s: &Store) entry(id: int): Result[Option[lxa_core.Entry], Error] {
+    return s.use(fn(db: &sqlite.Db): Result[Option[lxa_core.Entry], Error] {
+        var st = try db.query("SELECT " + ENTRY_COLS + " WHERE id = ?", &[V.Int(id)])
+        if !(try st.step()) { return Ok(None) }
+        return Ok(Some(try readEntry(&st)))
+    })
+}
+
+// The tool name of an agent's call ("" when unknown).
+pub fn callTool(db: &sqlite.Db, agent: int, callId: &str): Result[str, Error] {
+    return queryText(db, "SELECT tool FROM entry WHERE agent_id = ? AND call_id = ? AND kind = 'tool_call' LIMIT 1",
+        &[V.Int(agent), txt(callId)])
+}
+
+// ---- the inbox (design 7.6 and 8)
+
+fn queuedOf(st: &sqlite.Stmt): Result[lxa_core.Queued, Error] {
+    return Ok(lxa_core.Queued{id: try st.int(0), to: try st.int(1), from: try st.text(2), body: try st.text(3),
+        delivery: try st.text(4), created: try st.int(5)})
+}
+
+// Queues body for agent to (from "user" or an agent's label); delivery is
+// turn_end or next_step. Its id.
+pub fn queueMail(db: &sqlite.Db, to: int, from: &str, body: &str, delivery: &str): Result[int, Error] {
+    let pos = (try queryInt(db, "SELECT coalesce(max(position), 0) FROM inbox WHERE to_agent = ?", &[V.Int(to)])) + 1
+    try db.run("INSERT INTO inbox(to_agent, from_agent, body, created, delivery, position) VALUES (?, ?, ?, ?, ?, ?)",
+        &[V.Int(to), txt(from), txt(body), V.Int(now()), txt(delivery), V.Int(pos)])
+    return Ok(db.lastInsertId())
+}
+
+pub fn (s: &Store) queue(to: int, from: &str, body: &str, delivery: &str): Result[int, Error] {
+    return s.tx(fn(db: &sqlite.Db): Result[int, Error] { return queueMail(db, to, from, body, delivery) })
+}
+
+// The agent's undelivered rows, in delivery order.
+pub fn waitingMail(db: &sqlite.Db, agent: int): Result[[]lxa_core.Queued, Error] {
+    var st = try db.query("SELECT id, to_agent, from_agent, body, delivery, created FROM inbox " +
+        "WHERE to_agent = ? AND delivered_entry IS NULL ORDER BY position, id", &[V.Int(agent)])
+    var out: []lxa_core.Queued = []
+    while try st.step() { append(mut &out, try queuedOf(&st)) }
+    return Ok(out)
+}
+
+pub fn (s: &Store) queued(agent: int): Result[[]lxa_core.Queued, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[[]lxa_core.Queued, Error] { return waitingMail(db, agent) })
+}
+
+// Changes an undelivered row's text: false when it was delivered (or is gone).
+pub fn (s: &Store) editQueued(id: int, body: &str): Result[bool, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[bool, Error] {
+        let n = try db.run("UPDATE inbox SET body = ? WHERE id = ? AND delivered_entry IS NULL", &[txt(body), V.Int(id)])
+        return Ok(n > 0)
+    })
+}
+
+pub fn (s: &Store) deleteQueued(id: int): Result[bool, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[bool, Error] {
+        let n = try db.run("DELETE FROM inbox WHERE id = ? AND delivered_entry IS NULL", &[V.Int(id)])
+        return Ok(n > 0)
+    })
+}
+
+// "Send now": the row goes in at the next step boundary instead of the turn's end.
+pub fn (s: &Store) sendNow(id: int): Result[bool, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[bool, Error] {
+        let n = try db.run("UPDATE inbox SET delivery = 'next_step' WHERE id = ? AND delivered_entry IS NULL", &[V.Int(id)])
+        return Ok(n > 0)
+    })
+}
+
+// Moves an undelivered row to just before another (reordering the queue).
+pub fn (s: &Store) moveQueued(id: int, before: int): Result[bool, Error] {
+    return s.tx(fn(db: &sqlite.Db): Result[bool, Error] {
+        let pos = try queryInt(db, "SELECT position FROM inbox WHERE id = ? AND delivered_entry IS NULL", &[V.Int(before)])
+        if pos == 0 { return Ok(false) }
+        let to = try queryInt(db, "SELECT to_agent FROM inbox WHERE id = ?", &[V.Int(before)])
+        try db.run("UPDATE inbox SET position = position + 1 WHERE to_agent = ? AND position >= ? AND delivered_entry IS NULL",
+            &[V.Int(to), V.Int(pos)])
+        let n = try db.run("UPDATE inbox SET position = ? WHERE id = ? AND to_agent = ? AND delivered_entry IS NULL",
+            &[V.Int(pos), V.Int(id), V.Int(to)])
+        return Ok(n > 0)
+    })
+}
+
+// Delivers rows to the agent: each becomes an entry (a user prompt as the
+// user's text, an agent's mail as a message), and delivered_entry is set in
+// the same transaction. onlyNow delivers only next_step rows. The ids of
+// the new entries.
+pub fn deliver(db: &sqlite.Db, agent: int, onlyNow: bool, indexReasoning: bool): Result[[]int, Error] {
+    var out: []int = []
+    for q in try waitingMail(db, agent) {
+        if onlyNow && q.delivery != "next_step" { continue }
+        let part = if q.from == "user" { lxa_core.Part.Text(q.body.clone()) }
+            else { lxa_core.Part.Message{from: q.from.clone(), text: q.body.clone()} }
+        let id = try appendEntry(db, agent, &entryOf(lxa_core.Role.User, part), indexReasoning)
+        try db.run("UPDATE inbox SET delivered_entry = ? WHERE id = ?", &[V.Int(id), V.Int(q.id)])
+        append(mut &out, id)
+    }
+    return Ok(out)
+}
+
+// ---- blobs
+
+// Stores a large output, compressed; its hash (hex SHA-256 of the bytes).
+pub fn (s: &Store) putBlob(data: &str): Result[str, Error] {
+    let hash = hashOf(data)
+    let z = match zstd.compress(data) {
+        Ok(z) { z }
+        Err(e) { return Err(sqlite.Error{code: 1, state: "", msg: "zstd: " + e.toStr()}) }
+    }
+    try s.use(fn(db: &sqlite.Db): Result[Unit, Error] { return putCompressed(db, &hash, len(data), &z) })
+    return Ok(hash)
+}
+
+pub fn hashOf(data: &str): str {
+    return match crypto.sha256(data) {
+        Ok(h) { crypto.hex(&h) }
+        Err(_) { "" }
+    }
+}
+
+// Stores an output compressed already (by a streaming compressor).
+pub fn putCompressed(db: &sqlite.Db, hash: &str, size: int, z: &str): Result[Unit, Error] {
+    try db.run("INSERT OR IGNORE INTO blob(hash, size, zstd) VALUES (?, ?, ?)", &[txt(hash), V.Int(size), V.Bytes(z.clone())])
+    return Ok(Unit{})
+}
+
+// The whole output of a blob, decompressed; None when there is none.
+pub fn (s: &Store) blob(hash: &str): Result[Option[str], Error] {
+    let z = try s.use(fn(db: &sqlite.Db): Result[Option[str], Error] {
+        var st = try db.query("SELECT zstd FROM blob WHERE hash = ?", &[txt(hash)])
+        if !(try st.step()) { return Ok(None) }
+        return Ok(Some(try st.bytes(0)))
+    })
+    return match z {
+        Some(b) {
+            match zstd.decompressMax(&b, 1 << 30) {
+                Ok(t) { Ok(Some(t)) }
+                Err(e) { Err(sqlite.Error{code: 1, state: "", msg: "zstd: " + e.toStr()}) }
+            }
+        }
+        None { Ok(None) }
+    }
+}
+
+// ---- running commands' process groups (design 5: a command can outlive a crashed lxa)
+
+pub fn (s: &Store) addCommand(entry: int, pgid: int, startTime: int): Result[Unit, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[Unit, Error] {
+        try db.run("INSERT OR REPLACE INTO command(entry_id, pgid, start_time) VALUES (?, ?, ?)",
+            &[V.Int(entry), V.Int(pgid), V.Int(startTime)])
+        return Ok(Unit{})
+    })
+}
+
+pub fn removeCommand(db: &sqlite.Db, entry: int): Result[Unit, Error] {
+    try db.run("DELETE FROM command WHERE entry_id = ?", &[V.Int(entry)])
+    return Ok(Unit{})
+}
+
+// The process groups recorded for a session's commands: pairs of
+// (entry, pgid, start time), flattened.
+pub fn (s: &Store) commands(session: int): Result[[]int, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[[]int, Error] {
+        var st = try db.query("SELECT c.entry_id, c.pgid, c.start_time FROM command c JOIN entry e ON e.id = c.entry_id " +
+            "JOIN agent a ON a.id = e.agent_id WHERE a.session_id = ?", &[V.Int(session)])
+        var out: []int = []
+        while try st.step() {
+            append(mut &out, try st.int(0))
+            append(mut &out, try st.int(1))
+            append(mut &out, try st.int(2))
+        }
+        return Ok(out)
+    })
+}
+
+pub fn (s: &Store) removeCommand(entry: int): Result[Unit, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[Unit, Error] { return removeCommand(db, entry) })
+}
+
+// ---- settings (UI state: favourites, recent models, theme)
+
+pub fn (s: &Store) setting(scope: &str, key: &str): Result[Option[str], Error] {
+    return s.use(fn(db: &sqlite.Db): Result[Option[str], Error] {
+        var st = try db.query("SELECT value FROM setting WHERE scope = ? AND key = ?", &[txt(scope), txt(key)])
+        if !(try st.step()) { return Ok(None) }
+        return Ok(Some(try st.text(0)))
+    })
+}
+
+pub fn (s: &Store) setSetting(scope: &str, key: &str, value: &str): Result[Unit, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[Unit, Error] {
+        try db.run("INSERT INTO setting(scope, key, value) VALUES (?, ?, ?) " +
+            "ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value", &[txt(scope), txt(key), txt(value)])
+        return Ok(Unit{})
+    })
+}
+
+// ---- history search (design 6)
+
+// Where a search looks.
+pub type Scope = value closed { InSession; InProject; Everywhere }
+
+pub fn parseScope(s: &str): Option[Scope] {
+    if s == "session" { return Some(Scope.InSession) }
+    if s == "project" { return Some(Scope.InProject) }
+    if s == "all" { return Some(Scope.Everywhere) }
+    return None
+}
+
+pub type Query = record {
+    pub text: str
+    pub scope: Scope
+    pub session: int     // for InSession
+    pub project: int     // for InProject
+    pub agent: str       // only this agent's entries ("" for any)
+    pub since: int       // unix seconds; 0 for any time
+    pub limit: int
+}
+
+// The words of text as an FTS5 query: each word quoted (so punctuation in
+// "lib/term.lxl" is not syntax), all of them required; a trailing * keeps a
+// prefix search.
+pub fn ftsQuery(text: &str): str {
+    var out = ""
+    var w = ""
+    var i = 0
+    while i <= len(text) {
+        let b = if i < len(text) { text[i] } else { byte(' ') }
+        let word = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80
+        if word {
+            w.addByte(b)
+        } else if len(w) > 0 {
+            if len(out) > 0 { out += " " }
+            out += "\"" + w + "\""
+            if b == '*' { out += "*" }
+            w.clear()
+        }
+        i += 1
+    }
+    return out
+}
+
+// Hits ranked by bm25, weighted towards recent entries, with snippets that
+// mark the matched words in [brackets].
+pub fn (s: &Store) search(q: &Query): Result[[]lxa_core.Hit, Error] {
+    let m = ftsQuery(&q.text)
+    if len(m) == 0 { return Ok([]) }
+    return s.use(fn(db: &sqlite.Db): Result[[]lxa_core.Hit, Error] {
+        var sql = "SELECT e.id, s.id, s.title, e.created, a.label, e.kind, " +
+            "snippet(entry_fts, 0, '[', ']', '...', 16) FROM entry_fts " +
+            "JOIN entry e ON e.id = entry_fts.rowid JOIN agent a ON a.id = e.agent_id " +
+            "JOIN session s ON s.id = a.session_id WHERE entry_fts MATCH ?"
+        var args: []V = [txt(&m)]
+        match q.scope {
+            Scope.InSession {
+                sql += " AND s.id = ?"
+                append(mut &args, V.Int(q.session))
+            }
+            Scope.InProject {
+                sql += " AND s.project_id = ?"
+                append(mut &args, V.Int(q.project))
+            }
+            Scope.Everywhere {}
+        }
+        if len(q.agent) > 0 {
+            sql += " AND a.label = ?"
+            append(mut &args, txt(&q.agent))
+        }
+        if q.since > 0 {
+            sql += " AND e.created >= ?"
+            append(mut &args, V.Int(q.since))
+        }
+        sql += " ORDER BY bm25(entry_fts) / (1.0 + (? - e.created) / 2592000.0) LIMIT ?"
+        append(mut &args, V.Int(now()))
+        append(mut &args, V.Int(if q.limit > 0 { q.limit } else { 20 }))
+        var st = try db.query(&sql, &args)
+        var out: []lxa_core.Hit = []
+        while try st.step() {
+            append(mut &out, lxa_core.Hit{entry: try st.int(0), session: try st.int(1), title: try st.text(2),
+                created: try st.int(3), agent: try st.text(4), kind: try st.text(5), snippet: try st.text(6)})
+        }
+        return Ok(out)
+    })
+}
+
+// The project of a session (0 when unknown).
+pub fn (s: &Store) projectOf(session: int): Result[int, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[int, Error] {
+        return queryInt(db, "SELECT project_id FROM session WHERE id = ?", &[V.Int(session)])
+    })
+}
