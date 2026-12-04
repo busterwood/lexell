@@ -1,0 +1,824 @@
+// lxa_connect: the work behind /connect (design 7.13), apart from the screen.
+// - the providers it offers (presets), ChatGPT's sign-in among them
+// - a provider's models, listed live from its own API, with what the list
+//   says of each (context, output, thinking, price) and lxa's advice
+// - the key, piped to the keyring (secret-tool), never written to a file
+// - the provider written into the user's config.yaml as text: the rest of
+//   the file, its comments and layout, stay as they were
+// The dialog's state (Flow) is here too; lxa_ui draws it and feeds it keys.
+import "json"
+import "collections"
+import "http"
+import "proc"
+import "strings"
+import "fs"
+import "io"
+import "./lxa_config"
+import "./lxa_signin"
+
+pub const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
+
+// ---------------------------------------------------------------- presets
+
+// A provider /connect offers.
+pub type Preset = record {
+    pub id: str             // the provider id it gets in the config (unless taken)
+    pub name: str
+    pub description: str
+    pub api: str            // chat | responses
+    pub baseUrl: str        // "" for a server: the user gives it
+    pub list: str           // how its models are listed: openai, gemini or openrouter
+    pub keyed: bool         // it needs an API key (a server may not)
+    pub signIn: bool        // ChatGPT: a browser sign-in instead of a key
+    pub keyHelp: str        // where the user gets a key
+}
+
+fn preset(id: &str, name: &str, description: &str, api: &str, baseUrl: &str, list: &str, keyHelp: &str): Preset {
+    return Preset{id: id.clone(), name: name.clone(), description: description.clone(), api: api.clone(),
+        baseUrl: baseUrl.clone(), list: list.clone(), keyed: true, signIn: false, keyHelp: keyHelp.clone()}
+}
+
+pub fn presets(): []Preset {
+    var chatgpt = preset("chatgpt", "ChatGPT plan", "sign in with your ChatGPT account: your plan, no API key", "responses",
+        lxa_signin.CHATGPT_BASE, "", "")
+    chatgpt.keyed = false
+    chatgpt.signIn = true
+    var server = preset("local", "OpenAI-compatible server", "llama.cpp, Ollama, vLLM, Shifter: give its address", "chat", "",
+        "openai", "")
+    server.keyed = false
+    return [chatgpt,
+        preset("gemini", "Google Gemini", "an API key from Google AI Studio", "chat", GEMINI_BASE, "gemini",
+            "Get a key at https://aistudio.google.com/apikey"),
+        preset("openai", "OpenAI", "an API key from the OpenAI platform", "responses", "https://api.openai.com/v1", "openai",
+            "Get a key at https://platform.openai.com/api-keys"),
+        preset("deepseek", "DeepSeek", "an API key from the DeepSeek platform", "chat", "https://api.deepseek.com", "openai",
+            "Get a key at https://platform.deepseek.com/api_keys"),
+        preset("openrouter", "OpenRouter", "one key for many companies' models", "chat", "https://openrouter.ai/api/v1",
+            "openrouter", "Get a key at https://openrouter.ai/settings/keys"),
+        server]
+}
+
+pub fn presetOf(id: &str): Option[Preset] {
+    for p in presets() { if p.id == id { return Some(p) } }
+    return None
+}
+
+fn sameUrl(a: &str, b: &str): bool { return strings.trimSuffix(a, "/") == strings.trimSuffix(b, "/") }
+
+// The configured provider at baseUrl, if there is one.
+pub fn configured(cfg: &lxa_config.Config, baseUrl: &str): Option[lxa_config.Provider] {
+    if len(baseUrl) == 0 { return None }
+    for p in &cfg.providers { if sameUrl(&p.baseUrl, baseUrl) { return Some(p.clone()) } }
+    return None
+}
+
+// The id the provider gets: the configured one at the same address, else
+// the preset's, else the preset's with a number (the id is taken by another).
+pub fn providerId(cfg: &lxa_config.Config, p: &Preset, baseUrl: &str): str {
+    match configured(cfg, baseUrl) {
+        Some(c) { return c.id.clone() }
+        None {}
+    }
+    var id = p.id.clone()
+    var n = 2
+    while cfg.provider(&id).isSome() {
+        id = p.id + n.toStr()
+        n += 1
+    }
+    return id
+}
+
+// ---------------------------------------------------------------- the models
+
+// A model in a provider's list.
+pub type Found = record {
+    pub id: str
+    pub name: str
+    pub context: int        // 0 when the list does not say
+    pub output: int
+    pub thinking: str       // the thinking style to write ("" none)
+    pub price: []str        // input, cached, output: USD per million tokens, as text ([] unknown)
+    pub group: str          // its heading in the list
+    pub note: str           // lxa's advice, shown beside it
+    pub recommended: bool   // ticked to start with
+}
+
+fn found(id: &str, name: &str): Found {
+    return Found{id: id.clone(), name: if len(name) > 0 { name.clone() } else { id.clone() }, context: 0, output: 0,
+        thinking: "", price: [], group: "", note: "", recommended: false}
+}
+
+fn strOf(j: &json.Json, k: &str): str {
+    return match j.get(k) {
+        Some(v) { v.asStr().unwrapOr("") }
+        None { "" }
+    }
+}
+
+fn num(j: &json.Json, k: &str): int {
+    return match j.get(k) {
+        Some(v) { v.asInt().unwrapOr(0) }
+        None { 0 }
+    }
+}
+
+// Models that do not chat: embeddings, speech, images, music, video,
+// robotics, research agents. lxa offers only the rest.
+fn chatModel(id: &str): bool {
+    let l = strings.toLowerAscii(id)
+    for w in ["embed", "tts", "whisper", "dall-e", "image", "imagen", "audio", "realtime", "live", "moderation", "transcribe",
+        "search", "davinci", "babbage", "sora", "veo", "lyria", "banana", "robotics", "research", "computer-use", "antigravity",
+        "aqa"] {
+        if strings.contains(&l, w) { return false }
+    }
+    return true
+}
+
+// A price per token ("0.000003") as one per million tokens ("3"); "" when
+// it is not a plain non-negative decimal.
+pub fn perMillion(s: &str): str {
+    if len(s) == 0 { return "" }
+    var dots = 0
+    for i in 0..len(s) {
+        if s[i] == '.' { dots += 1 } else if s[i] < '0' || s[i] > '9' { return "" }
+    }
+    if dots > 1 { return "" }
+    let dot = strings.indexOfByte(s, '.', 0)
+    let whole = if dot < 0 { s.clone() } else { s[0..dot].clone() }
+    var frac = if dot < 0 { "" } else { s[dot + 1..len(s)].clone() }
+    while len(frac) < 6 { frac += "0" }
+    var digits = whole + frac[0..6]
+    var rest = frac[6..len(frac)].clone()
+    while len(digits) > 1 && digits[0] == '0' { digits = digits[1..len(digits)].clone() }
+    while len(rest) > 0 && rest[len(rest) - 1] == '0' { rest = rest[0..len(rest) - 1].clone() }
+    if len(digits) == 0 { digits = "0" }
+    return if len(rest) > 0 { digits + "." + rest } else { digits }
+}
+
+fn geminiModels(j: &json.Json): []Found {
+    var out: []Found = []
+    let ms = match j.get("models") {
+        Some(m) { m.clone() }
+        None { return out }
+    }
+    for m in ms.items() {
+        var chats = false
+        match m.get("supportedGenerationMethods") {
+            Some(gs) { for g in gs.items() { if g.asStr().unwrapOr("") == "generateContent" { chats = true } } }
+            None {}
+        }
+        if !chats { continue }
+        let id = strings.trimPrefix(&strOf(&m, "name"), "models/")
+        if len(id) == 0 || !chatModel(&id) { continue }
+        var f = found(&id, &strOf(&m, "displayName"))
+        f.context = num(&m, "inputTokenLimit")
+        f.output = num(&m, "outputTokenLimit")
+        match m.get("thinking") {
+            Some(t) { if t.asBool().unwrapOr(false) { f.thinking = "effort" } }
+            None {}
+        }
+        append(mut &out, f)
+    }
+    return out
+}
+
+fn openaiModels(j: &json.Json): []Found {
+    var out: []Found = []
+    let ds = match j.get("data") {
+        Some(d) { d.clone() }
+        None { return out }
+    }
+    for d in ds.items() {
+        let id = strOf(&d, "id")
+        if len(id) == 0 || !chatModel(&id) { continue }
+        var f = found(&id, &strOf(&d, "name"))
+        // Some servers (llama.cpp, vLLM) say the context they run with.
+        f.context = num(&d, "max_model_len")
+        if f.context == 0 {
+            match d.path(&["meta", "n_ctx_train"]) {
+                Some(v) { f.context = v.asInt().unwrapOr(0) }
+                None {}
+            }
+        }
+        append(mut &out, f)
+    }
+    return out
+}
+
+// OpenRouter's list: only models that take tools (an agent needs them).
+fn openrouterModels(j: &json.Json): []Found {
+    var out: []Found = []
+    let ds = match j.get("data") {
+        Some(d) { d.clone() }
+        None { return out }
+    }
+    for d in ds.items() {
+        let id = strOf(&d, "id")
+        if len(id) == 0 || !chatModel(&id) { continue }
+        var tools = false
+        match d.get("supported_parameters") {
+            Some(ps) { for p in ps.items() { if p.asStr().unwrapOr("") == "tools" { tools = true } } }
+            None {}
+        }
+        if !tools { continue }
+        var f = found(&id, &strOf(&d, "name"))
+        f.context = num(&d, "context_length")
+        match d.path(&["top_provider", "max_completion_tokens"]) {
+            Some(v) { f.output = v.asInt().unwrapOr(0) }
+            None {}
+        }
+        match d.get("pricing") {
+            Some(p) {
+                let input = perMillion(&strOf(&p, "prompt"))
+                let output = perMillion(&strOf(&p, "completion"))
+                if len(input) > 0 && len(output) > 0 { f.price = [input, perMillion(&strOf(&p, "input_cache_read")), output] }
+            }
+            None {}
+        }
+        let slash = strings.indexOfByte(&id, '/', 0)
+        f.group = if slash > 0 { id[0..slash].clone() } else { "" }
+        append(mut &out, f)
+    }
+    return out
+}
+
+// The models in a list of kind openai, gemini or openrouter (the JSON
+// text the provider sent), with lxa's advice, in the order to offer them.
+pub fn parseModels(kind: &str, body: &str): Result[[]Found, str] {
+    let j = match json.parse(body) {
+        Ok(j) { j }
+        Err(e) { return Err("the model list is not JSON: " + e.toStr()) }
+    }
+    var ms: []Found = []
+    if kind == "gemini" { ms = geminiModels(&j) }
+    else if kind == "openrouter" { ms = openrouterModels(&j) }
+    else { ms = openaiModels(&j) }
+    advise(kind, mut &ms)
+    return Ok(ms)
+}
+
+// lxa's advice on Gemini models (design 7.13): the Gemini 4 family over
+// Gemini 3 and older. Names Google retires are marked, not ticked.
+fn geminiNote(id: &str): str {
+    if id == "gemini-4-neon" { return "everyday coding and agent work: start here" }
+    if id == "gemini-4-carbon" { return "the flagship: the hardest, longest tasks" }
+    if id == "gemini-4-hydrogen" { return "fast and cheap; the one Gemini 4 with a free tier" }
+    if id == "gemini-4-argon" { return "retiring: Google sends it to Carbon from 15 December 2026" }
+    return ""
+}
+
+fn retired(id: &str): bool { return id == "gemini-4-argon" }
+
+// The family number of a Gemini id: 4 for gemini-4-neon, 3 for
+// gemini-3.8-flash; 0 for anything else.
+fn geminiFamily(id: &str): int {
+    if !strings.startsWith(id, "gemini-") { return 0 }
+    var n = 0
+    var i = 7
+    while i < len(id) && id[i] >= '0' && id[i] <= '9' {
+        n = n * 10 + int(id[i] - '0')
+        i += 1
+    }
+    return n
+}
+
+// Order rank for Gemini: the recommended family first (Neon, Carbon,
+// Hydrogen, then the rest), then the always-newest aliases, then the others.
+fn geminiRank(f: &Found): int {
+    if f.recommended {
+        if f.id == "gemini-4-neon" { return 0 }
+        if f.id == "gemini-4-carbon" { return 1 }
+        if f.id == "gemini-4-hydrogen" { return 2 }
+        return 3
+    }
+    if strings.endsWith(&f.id, "-latest") { return 4 }
+    if retired(&f.id) { return 6 }
+    return 5
+}
+
+fn advise(kind: &str, ms: mut &[]Found) {
+    if kind == "gemini" {
+        var newest = 0
+        for m in ms {
+            let n = geminiFamily(&m.id)
+            if n > newest { newest = n }
+        }
+        for i in 0..len(ms) {
+            let fam = geminiFamily(&ms[i].id)
+            ms[i].note = geminiNote(&ms[i].id)
+            if fam == newest && fam > 0 && !retired(&ms[i].id) {
+                ms[i].recommended = true
+                ms[i].group = $"Recommended: Gemini {newest}"
+            } else if strings.endsWith(&ms[i].id, "-latest") {
+                ms[i].group = "Always Google's newest (aliases)"
+            } else {
+                ms[i].group = "Other models"
+            }
+        }
+        collections.sortBy(ms, fn(a: &Found, b: &Found): int {
+            let ra = geminiRank(a)
+            let rb = geminiRank(b)
+            if ra != rb { return ra - rb }
+            // Within a group, newer versions first.
+            return b.id.cmp(&a.id)
+        })
+        return
+    }
+    collections.sortBy(ms, fn(a: &Found, b: &Found): int { return a.id.cmp(&b.id) })
+}
+
+// Asks the provider for its models. baseUrl: the provider's API address
+// (Gemini's OpenAI-compatible one; its own list is beside it). key: ""
+// sends none.
+pub fn listModels(p: &Preset, baseUrl: &str, key: &str): Result[[]Found, str] {
+    let base = strings.trimSuffix(baseUrl, "/")
+    var u = base + "/models"
+    if p.list == "gemini" { u = strings.trimSuffix(&base, "/openai") + "/models?pageSize=1000" }
+    var rq = http.request("GET", &u)
+    if len(key) > 0 {
+        if p.list == "gemini" { rq.header("x-goog-api-key", key) } else { rq.header("Authorization", "Bearer " + key) }
+    }
+    rq.header("Accept", "application/json")
+    let r = match lxa_signin.send(&rq) {
+        Ok(r) { r }
+        Err(e) { return Err($"cannot reach {p.name} at {base}: " + strings.trimPrefix(&e, "http: ")) }
+    }
+    if r.status != 200 {
+        var why = ""
+        match json.parse(&r.body) {
+            Ok(j) {
+                match j.path(&["error", "message"]) {
+                    Some(m) { why = m.asStr().unwrapOr("") }
+                    None {}
+                }
+            }
+            Err(_) {}
+        }
+        if len(why) > 200 { why = why[0..200] + "..." }
+        let what = if r.status == 401 || r.status == 403 { $"{p.name} refused the key (HTTP {r.status})" }
+            else { $"{p.name} answered HTTP {r.status}" }
+        return Err(if len(why) > 0 { what + ": " + why } else { what })
+    }
+    let ms = try parseModels(&p.list, &r.body)
+    if len(ms) == 0 { return Err($"{p.name} lists no models lxa can chat with") }
+    return Ok(ms)
+}
+
+// ---------------------------------------------------------------- the key
+
+// Where /connect keeps a provider's key: the keyring item lxa's config
+// names in its api_key command.
+fn keyringArgs(id: &str): []str { return ["service", "lxa", "provider", id.clone()] }
+
+// The api_key value that reads the key back from the keyring.
+pub fn keyCommand(id: &str): str {
+    return "{ command: [secret-tool, lookup, service, lxa, provider, " + yamlStr(id) + "] }"
+}
+
+// Stores key in the keyring (through secret-tool's stdin: never in argv).
+pub fn storeKey(id: &str, key: &str): Result[Unit, str] {
+    var args = ["store", "--label=lxa " + id]
+    for a in keyringArgs(id) { append(mut &args, a) }
+    var cmd = proc.command("secret-tool", args)
+    cmd.stdin = proc.Stdio.Pipe
+    cmd.stdout = proc.Stdio.Null
+    cmd.stderr = proc.Stdio.Null
+    var child = match proc.start(&cmd) {
+        Ok(c) { c }
+        Err(e) { return Err("there is no keyring to keep the key in (secret-tool: " + e.toStr() + ")") }
+    }
+    var inp = child.takeStdin()
+    let wrote = inp.writeStr(key)
+    inp.close()
+    let ex = match child.wait() {
+        Ok(x) { x }
+        Err(e) { return Err("secret-tool: " + e.toStr()) }
+    }
+    if wrote.isErr() || !ex.ok() { return Err("the keyring did not take the key (secret-tool " + ex.toStr() + ")") }
+    return Ok(Unit{})
+}
+
+// ---------------------------------------------------------------- config.yaml
+
+// What /connect writes for a provider.
+pub type Plan = record {
+    pub id: str
+    pub name: str
+    pub api: str
+    pub baseUrl: str
+    pub keyLine: str        // the api_key value to set; "" keeps the provider's (a new one gets none)
+    pub models: []Found     // the ticked models, in order
+}
+
+fn safeChar(c: byte): bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+        c == '-' || c == '/' || c == ' ' || c == '(' || c == ')' || c == '+'
+}
+
+// s as a YAML scalar: plain when that reads back the same, else quoted.
+pub fn yamlStr(s: &str): str {
+    var plain = len(s) > 0 && s[0] != ' ' && s[len(s) - 1] != ' ' && s[0] != '-'
+    for i in 0..len(s) {
+        // A colon is plain text unless a space or the end follows it.
+        let colon = s[i] == ':' && i + 1 < len(s) && s[i + 1] != ' '
+        if !safeChar(s[i]) && !colon { plain = false }
+    }
+    let l = strings.toLowerAscii(s)
+    if l == "true" || l == "false" || l == "null" || l == "yes" || l == "no" || l == "on" || l == "off" || l == "~" { plain = false }
+    if len(s) > 0 && s[0] >= '0' && s[0] <= '9' {
+        var numeric = true
+        for i in 0..len(s) { if !((s[i] >= '0' && s[i] <= '9') || s[i] == '.') { numeric = false } }
+        if numeric { plain = false }
+    }
+    return if plain { s.clone() } else { json.string(s).toStr() }
+}
+
+fn modelText(f: &Found, ind: int): str {
+    let pad = strings.repeat(" ", ind)
+    let pad2 = strings.repeat(" ", ind + 2)
+    var t = pad + yamlStr(&f.id) + ":\n"
+    t += pad2 + "name: " + yamlStr(&f.name) + "\n"
+    if f.context > 0 { t += pad2 + "context: " + f.context.toStr() + "\n" }
+    if f.output > 0 { t += pad2 + "output: " + f.output.toStr() + "\n" }
+    if len(f.thinking) > 0 { t += pad2 + "thinking: { style: " + f.thinking + " }\n" }
+    if len(f.price) == 3 {
+        var p = "price: { input: " + f.price[0]
+        if len(f.price[1]) > 0 { p += ", cached: " + f.price[1] }
+        t += pad2 + p + ", output: " + f.price[2] + " }\n"
+    }
+    return t
+}
+
+fn providerText(plan: &Plan, ind: int): str {
+    let pad = strings.repeat(" ", ind + 2)
+    var t = strings.repeat(" ", ind) + yamlStr(&plan.id) + ":\n"
+    t += pad + "name: " + yamlStr(&plan.name) + "\n"
+    t += pad + "api: " + plan.api + "\n"
+    t += pad + "base_url: " + yamlStr(&plan.baseUrl) + "\n"
+    if len(plan.keyLine) > 0 { t += pad + "api_key: " + plan.keyLine + "\n" }
+    t += pad + "models:\n"
+    for m in &plan.models { t += modelText(m, ind + 4) }
+    return t
+}
+
+fn indentOf(l: &str): int {
+    var n = 0
+    while n < len(l) && l[n] == ' ' { n += 1 }
+    return n
+}
+
+// A line with something on it besides a comment.
+fn content(l: &str): bool {
+    let t = strings.trim(l)
+    return len(t) > 0 && t[0] != '#'
+}
+
+// The key of a "key: ..." line (quotes taken off), "" for other lines.
+fn keyOfLine(l: &str): str {
+    let t = strings.trim(l)
+    if len(t) == 0 { return "" }
+    if t[0] == '"' || t[0] == '\'' {
+        let q = t[0]
+        var i = 1
+        while i < len(t) && t[i] != q {
+            if t[i] == '\\' { i += 1 }
+            i += 1
+        }
+        if i + 1 < len(t) && t[i + 1] == ':' {
+            return match json.parse(&("\"" + t[1..i] + "\"")) {
+                Ok(v) { v.asStr().unwrapOr("") }
+                Err(_) { t[1..i].clone() }
+            }
+        }
+        return ""
+    }
+    let c = strings.indexOf(&t, ":", 0)
+    if c <= 0 { return "" }
+    if c + 1 < len(t) && t[c + 1] != ' ' { return "" }
+    return t[0..c].clone()
+}
+
+// What follows "key:" on a line, comment left out ("" for none).
+fn afterKey(l: &str): str {
+    let c = strings.indexOf(l, ":", 0)
+    if c < 0 { return "" }
+    var rest = strings.trim(&l[c + 1..len(l)])
+    if len(rest) > 0 && rest[0] == '#' { rest = "" }
+    return rest
+}
+
+// The end of the block that starts at line i (indent ind): the next
+// content line at ind or less, or stop. Comments and blank lines just
+// before that line go with what follows.
+fn blockEnd(ls: &[]str, i: int, ind: int, stop: int): int {
+    var j = i + 1
+    var last = i
+    while j < stop {
+        if content(&ls[j]) {
+            if indentOf(&ls[j]) <= ind { break }
+            last = j
+        }
+        j += 1
+    }
+    return last + 1
+}
+
+// The config text with plan's provider in it: added at the end of
+// `providers:`, or, when the provider is there, its models replaced by the
+// ticked ones (a model already there keeps its own lines, so settings the
+// user gave it stay) and api_key set when plan has one. Every other line is
+// kept as it was. Checked: the result must load, with the provider and its
+// models, and with no problem the original did not have.
+pub fn putProvider(text: &str, plan: &Plan): Result[str, str] {
+    var ls: []str = []
+    for l in strings.split(text, "\n") { append(mut &ls, l.clone()) }
+    if len(ls) > 0 && len(ls[len(ls) - 1]) == 0 { let _x = pop(mut &ls) }
+    var at = -1
+    for i in 0..len(ls) {
+        if indentOf(&ls[i]) == 0 && keyOfLine(&ls[i]) == "providers" { at = i }
+    }
+    var out: []str = []
+    if at < 0 {
+        for l in &ls { append(mut &out, l.clone()) }
+        if len(out) > 0 { append(mut &out, "") }
+        append(mut &out, "providers:")
+        for l in strings.split(&strings.trimSuffix(&providerText(plan, 2), "\n"), "\n") { append(mut &out, l.clone()) }
+    } else {
+        if len(afterKey(&ls[at])) > 0 { return Err("providers: in config.yaml is not in block style; add the provider by hand") }
+        // The section: to the next top-level key.
+        var stop = len(ls)
+        for i in at + 1..len(ls) {
+            if content(&ls[i]) && indentOf(&ls[i]) == 0 {
+                stop = i
+                break
+            }
+        }
+        var pind = -1
+        var found = -1
+        var lastContent = at
+        for i in at + 1..stop {
+            if !content(&ls[i]) { continue }
+            lastContent = i
+            if pind < 0 { pind = indentOf(&ls[i]) }
+            if indentOf(&ls[i]) == pind && keyOfLine(&ls[i]) == plan.id { found = i }
+        }
+        if pind < 0 { pind = 2 }
+        for i in 0..at + 1 { append(mut &out, ls[i].clone()) }
+        if found < 0 {
+            for i in at + 1..lastContent + 1 { append(mut &out, ls[i].clone()) }
+            if lastContent > at { append(mut &out, "") }
+            for l in strings.split(&strings.trimSuffix(&providerText(plan, pind), "\n"), "\n") { append(mut &out, l.clone()) }
+            for i in lastContent + 1..len(ls) { append(mut &out, ls[i].clone()) }
+        } else {
+            if len(afterKey(&ls[found])) > 0 {
+                return Err($"the provider {plan.id} in config.yaml is not in block style; edit it by hand")
+            }
+            let end = blockEnd(&ls, found, pind, stop)
+            for i in at + 1..found + 1 { append(mut &out, ls[i].clone()) }
+            for l in try mergeProvider(&ls, found, end, pind, plan) { append(mut &out, l) }
+            for i in end..len(ls) { append(mut &out, ls[i].clone()) }
+        }
+    }
+    let result = strings.join(&out, "\n") + "\n"
+    try check(text, &result, plan)
+    return Ok(result)
+}
+
+// The lines of the provider block ls[from+1..end) with plan applied.
+fn mergeProvider(ls: &[]str, from: int, end: int, pind: int, plan: &Plan): Result[[]str, str] {
+    var kind = -1
+    for i in from + 1..end {
+        if content(&ls[i]) {
+            kind = indentOf(&ls[i])
+            break
+        }
+    }
+    if kind < 0 { kind = pind + 2 }
+    let pad = strings.repeat(" ", kind)
+    var out: []str = []
+    var sawModels = false
+    var sawKey = false
+    var i = from + 1
+    while i < end {
+        let l = &ls[i]
+        if !content(l) || indentOf(l) != kind {
+            append(mut &out, l.clone())
+            i += 1
+            continue
+        }
+        let k = keyOfLine(l)
+        let e = blockEnd(ls, i, kind, end)
+        if k == "models" {
+            sawModels = true
+            if len(afterKey(l)) > 0 { return Err($"the models of {plan.id} in config.yaml are not in block style; edit them by hand") }
+            append(mut &out, l.clone())
+            for m in mergeModels(ls, i, e, kind, plan) { append(mut &out, m) }
+        } else if k == "api_key" && len(plan.keyLine) > 0 {
+            sawKey = true
+            append(mut &out, pad + "api_key: " + plan.keyLine)
+        } else {
+            if k == "api_key" { sawKey = true }
+            for j in i..e { append(mut &out, ls[j].clone()) }
+        }
+        i = e
+    }
+    // Trailing blank lines stay after what is added.
+    var tail: []str = []
+    while len(out) > 0 && !content(&out[len(out) - 1]) { append(mut &tail, pop(mut &out)) }
+    if !sawKey && len(plan.keyLine) > 0 { append(mut &out, pad + "api_key: " + plan.keyLine) }
+    if !sawModels {
+        append(mut &out, pad + "models:")
+        for m in &plan.models {
+            for t in strings.split(&strings.trimSuffix(&modelText(m, kind + 2), "\n"), "\n") { append(mut &out, t.clone()) }
+        }
+    }
+    var k = len(tail) - 1
+    while k >= 0 {
+        append(mut &out, tail[k].clone())
+        k -= 1
+    }
+    return Ok(out)
+}
+
+// The models section's lines (after "models:", ls[at+1..end)) holding the
+// ticked models: each one already there with its own lines, the new ones
+// after them as lxa writes them.
+fn mergeModels(ls: &[]str, at: int, end: int, kind: int, plan: &Plan): []str {
+    var mind = -1
+    for i in at + 1..end {
+        if content(&ls[i]) {
+            mind = indentOf(&ls[i])
+            break
+        }
+    }
+    if mind < 0 { mind = kind + 2 }
+    var out: []str = []
+    var kept: []str = []
+    var i = at + 1
+    while i < end {
+        let l = &ls[i]
+        if !content(l) || indentOf(l) != mind {
+            if !content(l) && len(out) > 0 { append(mut &out, l.clone()) }
+            i += 1
+            continue
+        }
+        let id = keyOfLine(l)
+        let e = blockEnd(ls, i, mind, end)
+        var want = false
+        for m in &plan.models { if m.id == id { want = true } }
+        if want {
+            append(mut &kept, id.clone())
+            for j in i..e { append(mut &out, ls[j].clone()) }
+        }
+        i = e
+    }
+    while len(out) > 0 && !content(&out[len(out) - 1]) { let _x = pop(mut &out) }
+    for m in &plan.models {
+        var have = false
+        for k in &kept { if k == &m.id { have = true } }
+        if have { continue }
+        for t in strings.split(&strings.trimSuffix(&modelText(m, mind), "\n"), "\n") { append(mut &out, t.clone()) }
+    }
+    return out
+}
+
+// The edited config must load, have the provider with every ticked model,
+// and have no problem the original did not.
+fn check(before: &str, after: &str, plan: &Plan): Result[Unit, str] {
+    let c = match lxa_config.parseText(after) {
+        Ok(c) { c }
+        Err(e) { return Err("the edited config.yaml would not load (" + e + "); nothing was written") }
+    }
+    let p = match c.provider(&plan.id) {
+        Some(p) { p.clone() }
+        None { return Err("the edited config.yaml has no provider " + plan.id + "; nothing was written") }
+    }
+    for m in &plan.models {
+        var have = false
+        for pm in &p.models { if pm.id == m.id { have = true } }
+        if !have { return Err($"the edited config.yaml lacks the model {m.id}; nothing was written") }
+    }
+    var old: []str = []
+    match lxa_config.parseText(before) {
+        Ok(b) { old = b.problems.clone() }
+        Err(_) {}
+    }
+    for pr in &c.problems {
+        var known = false
+        for o in &old { if o == pr { known = true } }
+        if !known { return Err("the edited config.yaml would have a problem (" + pr + "); nothing was written") }
+    }
+    return Ok(Unit{})
+}
+
+// Writes plan into the config file at path (made when missing).
+pub fn writeProvider(path: &str, plan: &Plan): Result[Unit, str] {
+    let before = if fs.exists(path) {
+        match io.read(path) {
+            Ok(t) { t }
+            Err(e) { return Err("cannot read " + path + ": " + e.toStr()) }
+        }
+    } else { "" }
+    let after = try putProvider(&before, plan)
+    match fs.mkdirAll(&fs.dirName(path)) {
+        Ok(_) {}
+        Err(e) { return Err("cannot make " + fs.dirName(path) + ": " + e.toStr()) }
+    }
+    match fs.writeAtomic(path, &after) {
+        Ok(_) {}
+        Err(e) { return Err("cannot write " + path + ": " + e.toStr()) }
+    }
+    return Ok(Unit{})
+}
+
+// ---------------------------------------------------------------- the dialog's state
+
+pub type Step = value closed { Provider; Url; Key; Wait; Models }
+
+pub type Flow = record {
+    pub step: Step
+    pub preset: Preset
+    pub id: str                 // the provider id it writes
+    pub url: str                // the provider's address (typed for a server)
+    pub key: str                // the key typed (never drawn, never kept after)
+    pub keySource: lxa_config.KeySource  // the configured provider's key: used when none is typed
+    pub models: []Found
+    pub ticked: []str
+    pub error: str
+    pub waiting: str            // what the Wait step says
+    pub gen: int                // the job the dialog waits for; an older one's outcome is dropped
+}
+
+pub fn newFlow(gen: int): Flow {
+    return Flow{step: Step.Provider, preset: presets()[0].clone(), id: "", url: "", key: "",
+        keySource: lxa_config.KeySource.NoKey, models: [], ticked: [], error: "", waiting: "", gen: gen}
+}
+
+pub fn (f: &Flow) isTicked(id: &str): bool {
+    for t in &f.ticked { if t == id { return true } }
+    return false
+}
+
+pub fn (f: mut &Flow) toggle(id: &str) {
+    var out: []str = []
+    var had = false
+    for t in &f.ticked { if t == id { had = true } else { append(mut &out, t.clone()) } }
+    if !had { append(mut &out, id.clone()) }
+    f.ticked = out
+}
+
+// Work the dialog hands to a task.
+pub type Job = closed {
+    List { gen: int; preset: Preset; url: str; key: str; source: lxa_config.KeySource; provider: str }
+    SignIn { gen: int; start: lxa_signin.Start }
+}
+
+pub type Outcome = closed {
+    Listed { gen: int; models: []Found }
+    SignedIn { gen: int; text: str }
+    Failed { gen: int; error: str }
+}
+
+pub fn (o: &Outcome) gen(): int {
+    return match o {
+        Outcome.Listed(g, _) { g }
+        Outcome.SignedIn(g, _) { g }
+        Outcome.Failed(g, _) { g }
+    }
+}
+
+// Does a job (in a task: it waits on the network, the sign-in up to 10 minutes).
+pub fn perform(job: Job): Outcome {
+    match job {
+        Job.List(gen, p, u, k, source, provider) {
+            var key = k.clone()
+            if len(key) == 0 {
+                match source {
+                    lxa_config.KeySource.NoKey {}
+                    else {
+                        match lxa_config.readKey(&provider, &source) {
+                            Ok(v) { key = v }
+                            Err(e) { return Outcome.Failed{gen: gen, error: "cannot read the key lxa has: " + e} }
+                        }
+                    }
+                }
+            }
+            return match listModels(&p, &u, &key) {
+                Ok(ms) { Outcome.Listed{gen: gen, models: ms} }
+                Err(e) { Outcome.Failed{gen: gen, error: e} }
+            }
+        }
+        Job.SignIn(gen, st) {
+            return match lxa_signin.completeSignIn(lxa_signin.CHATGPT, &st, 600000) {
+                Ok(a) { Outcome.SignedIn{gen: gen, text: signedInText(&a)} }
+                Err(e) { Outcome.Failed{gen: gen, error: e} }
+            }
+        }
+    }
+}
+
+fn signedInText(a: &lxa_signin.Account): str {
+    var t = "Signed in to ChatGPT" + (if len(a.email) > 0 { " as " + a.email } else { "" })
+    if len(a.models) == 0 { return t + "; the account lists no models lxa can use" }
+    return t + $": {len(a.models)} models, /model to choose (chatgpt/{a.models[0].id})"
+}

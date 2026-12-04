@@ -846,7 +846,8 @@ does, and have a screen for adding a model. There are two routes, and both are b
 
   So "add Kimi from OpenRouter", "make a read-only reviewer agent" or "write a skill for
   our release steps" work by asking, with the usual tools and permission prompts.
-- **`/connect`**, a dialog in the OpenCode style:
+- **`/connect`**, a dialog in the OpenCode style (built 2026-12-04: `cmd/lxa_connect.lxl`
+  does the work, `lxa_ui` the screen; test `lxa_connect`):
   1. pick a provider: DeepSeek, OpenAI, OpenRouter, Anthropic, or an OpenAI-compatible
      server (llama.cpp, Shifter, Ollama, vLLM) with its URL
   2. the key, typed or pasted into a masked field, is piped to `secret-tool store` and
@@ -858,6 +859,29 @@ does, and have a screen for adding a model. There are two routes, and both are b
   4. lxa appends the provider to `~/.config/lxa/config.yaml` (or the project's, if
      chosen), leaving the rest of the file and its comments alone. Live reload picks it
      up, and the model picker shows the new models.
+
+  As built:
+  - Providers: ChatGPT plan (the sign-in of 3.2a, run from the dialog; Esc cancels the
+    wait), Google Gemini, OpenAI (`api: responses`), DeepSeek, OpenRouter, and an
+    OpenAI-compatible server (its address asked first; a key is optional). Anthropic is
+    left out until lxa has an Anthropic client.
+  - Model lists are live. Gemini's own list (`/v1beta/models`, beside the OpenAI-compatible
+    endpoint) gives context, output and thinking; OpenRouter's gives context, output and
+    prices, and only models that take tools are offered; OpenAI-style lists give ids (and
+    llama.cpp's or vLLM's context). Models that do not chat (embeddings, speech, images,
+    music, video, robotics, research agents) are left out. There is no built-in table of
+    model sizes: a model whose list gives no context gets none (no automatic compaction)
+    until the user sets one.
+  - Advice: for Gemini, the newest family (today Gemini 4: Neon, Carbon, Hydrogen) is
+    ticked and listed first, then the `*-latest` aliases, then the rest; Argon is marked
+    as retiring. A provider's models already in the config are ticked too.
+  - A provider already configured at the same address keeps its id; running `/connect`
+    for it again replaces its model list, keeping the lines of every model still ticked
+    (the user's settings survive) and dropping the unticked. A typed key replaces
+    `api_key`; with nothing typed, the configured key is used.
+  - The edit is text, not a YAML round trip (which loses alignment). The result must
+    load, hold the provider and the ticked models, and add no config problem, or nothing
+    is written. A config in flow style (`providers: { ... }`) is refused with a message.
 - **Prerequisites** (7.11, not built until now): agent files, skills (the `skill` tool and
   the list in the system prompt) and commands.
 

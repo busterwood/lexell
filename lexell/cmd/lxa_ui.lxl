@@ -37,6 +37,8 @@ import "./lxa_view"
 import "./lxa_title"
 import "./lxa_defs"
 import "./lxa_jobs"
+import "./lxa_connect"
+import "./lxa_signin"
 import "fswatch"
 import "fs"
 import "proc"
@@ -48,7 +50,7 @@ const ESC_WINDOW = 500
 
 // ---------------------------------------------------------------- state
 
-pub type Mode = value closed { Normal; Ask; Palette; Sessions; Pick }
+pub type Mode = value closed { Normal; Ask; Palette; Sessions; Pick; Connect }
 
 type Ask = record { id: int; agent: int; tool: str; detail: str }
 
@@ -114,6 +116,10 @@ pub type App = record {
     doneAt: FastMap[int, int]        // agent -> when it stopped working, ms
     taskSel: int                     // the selected row of the tasks area; -1 when the prompt has the keys
     undone: str                      // the prompt the last /undo put in the editor (cleared by /redo)
+    conn: lxa_connect.Flow           // the /connect dialog (Mode.Connect)
+    connGen: int                     // the newest /connect dialog's number: an older one's job is dropped
+    pub wantConnect: Option[lxa_connect.Job]  // work for the loop to start in a task
+    pub dropConnect: bool            // the loop drops (cancels) the /connect job running
 }
 
 // A finished subagent stays in the tasks area this long.
@@ -127,7 +133,7 @@ const COUNT_MS = 250             // the activity line's word and token counts ch
 // The commands, for / completion and /help: name, arguments, what it does.
 fn commands(): [][]str {
     return [["new", "", "start a new session"], ["resume", "[ID]", "open another session"],
-    ["model", "[REF]", "choose the model"], ["thinking", "[LEVEL]", "choose the thinking level"],
+    ["model", "[REF]", "choose the model"], ["connect", "", "add a provider: its key or sign-in, then its models"], ["thinking", "[LEVEL]", "choose the thinking level"],
     ["agent", "[NAME|reload]", "choose the agent (Tab cycles); reload: give it the current instructions and tools"],
     ["prompt", "", "the system prompt and tools of the agent in view"],
     ["copy", "", "copy the last answer as Markdown"], ["save", "[FILE]", "save the last answer as Markdown"], ["compact", "[notes]", "compact the conversation"],
@@ -196,7 +202,7 @@ pub fn newApp(rt: &lxa_agent.Runtime, session: int, main: int, th: &tui.Theme, c
         cost: Decimal.zero(), root: o.root.clone(), agentDef: "build", newModel: "", titleSource: "", wantTitle: "",
         titleAs: "auto", titleAsked: false, windowTitle: "", clip: "", switchTo: -1, pick: "", newThinking: "", mainDef: "build",
         compSel: 0, compShut: "", parents: newFastMap(), activities: newFastMap(), startedAt: newFastMap(), doneAt: newFastMap(),
-        taskSel: -1, undone: ""}
+        taskSel: -1, undone: "", conn: lxa_connect.newFlow(0), connGen: 0, wantConnect: None, dropConnect: false}
     a.loadHistory()
     if session != 0 { a.load() }
     a.refreshModel()
@@ -788,6 +794,8 @@ fn (a: mut &App) command(text: &str): bool {
             return true
         }
         a.openSessions()
+    } else if name == "/connect" {
+        a.openConnect()
     } else if name == "/details" || name == "/view" {
         a.toggleView()
     } else if name == "/compact" {
@@ -1705,6 +1713,10 @@ fn (a: mut &App) openSessions() {
 }
 
 fn (a: mut &App) dialogInput(input: &term.Input) {
+    if a.mode == Mode.Connect {
+        a.connectInput(input)
+        return
+    }
     if a.mode == Mode.Ask {
         match input {
             term.Input.Press(k) {
@@ -1752,6 +1764,388 @@ fn (a: mut &App) dialogInput(input: &term.Input) {
             }
         }
         else {}
+    }
+}
+
+// ---------------------------------------------------------------- /connect (design 7.13)
+
+// The dialog: a provider; its address (a server); its key, masked; a wait
+// while lxa asks it for its models (or for the browser, signing in to
+// ChatGPT); the models to tick. Saving puts the key in the keyring and the
+// provider in the user's config.yaml (lxa_connect does both).
+fn (a: mut &App) openConnect() {
+    a.connGen += 1
+    a.conn = lxa_connect.newFlow(a.connGen)
+    a.dropConnect = true
+    let cfg = a.rt.config()
+    var opts: []w.SelectOption = []
+    for p in lxa_connect.presets() {
+        var o = w.option(&p.name, &p.id)
+        o.description = p.description.clone()
+        let have = if p.signIn { lxa_signin.loadAccount(&p.id).isSome() } else { lxa_connect.configured(&cfg, &p.baseUrl).isSome() }
+        if have { o.footer = "connected" }
+        append(mut &opts, o)
+    }
+    a.select = w.newSelect("Connect a provider", opts)
+    a.select.noFilter = true
+    a.toStep(lxa_connect.Step.Provider)
+    a.mode = Mode.Connect
+}
+
+fn (a: mut &App) toStep(step: lxa_connect.Step) {
+    a.conn.step = step
+    let name = a.conn.preset.name.clone()
+    let title = match step {
+        lxa_connect.Step.Provider { "Connect a provider" }
+        lxa_connect.Step.Url { name + ": its address" }
+        lxa_connect.Step.Key { name + ": API key" }
+        lxa_connect.Step.Wait { name.clone() }
+        lxa_connect.Step.Models { name + ": models" }
+    }
+    a.dialog = w.newDialog(&title, w.DialogSize.Medium)
+    a.dialog.hints = match step {
+        lxa_connect.Step.Provider { [w.hint("↑↓", "move"), w.hint("enter", "choose"), w.hint("esc", "close")] }
+        lxa_connect.Step.Wait { [w.hint("esc", "cancel")] }
+        lxa_connect.Step.Models { [w.hint("enter", "save"), w.hint("esc", "close")] }
+        else { [w.hint("enter", "next"), w.hint("esc", "close")] }
+    }
+}
+
+fn (a: mut &App) closeConnect() {
+    a.mode = Mode.Normal
+    a.conn.key = ""
+    a.dropConnect = true
+}
+
+pub fn (a: &App) connectWaiting(): bool { return a.mode == Mode.Connect && a.conn.step == lxa_connect.Step.Wait }
+
+fn (a: mut &App) connectInput(input: &term.Input) {
+    let step = a.conn.step
+    match input {
+        term.Input.Mouse(m) {
+            if m.kind == term.MouseKind.Press {
+                let hit = a.dialog.hit(a.area(), a.connectBodyH(), m.x, m.y)
+                if hit == w.Hit.Backdrop || hit == w.Hit.Close {
+                    a.closeConnect()
+                    return
+                }
+            }
+        }
+        else {}
+    }
+    if step == lxa_connect.Step.Provider || step == lxa_connect.Step.Models {
+        match a.select.update(input) {
+            w.SelectEvent.Closed { a.closeConnect() }
+            w.SelectEvent.Chosen(v) {
+                if step == lxa_connect.Step.Provider { a.connectChose(&v) } else { a.connectSave() }
+            }
+            w.SelectEvent.Action(cmd, v) { if cmd == "tick" && len(v) > 0 { a.connectTick(&v) } }
+            else {}
+        }
+        return
+    }
+    match input {
+        term.Input.Press(k) {
+            if k.code == term.Code.Escape && k.mods == 0 {
+                a.closeConnect()
+                return
+            }
+            if step == lxa_connect.Step.Wait { return }
+            if k.code == term.Code.Enter && k.mods == 0 {
+                a.connectNext()
+                return
+            }
+        }
+        else {}
+    }
+    if step == lxa_connect.Step.Wait { return }
+    if step == lxa_connect.Step.Url { a.conn.url = edited(&a.conn.url, input) } else { a.conn.key = edited(&a.conn.key, input) }
+}
+
+// A one-line field's text after an input: typing, a paste (its newlines
+// dropped), Backspace, Ctrl+U to clear.
+fn edited(s: &str, input: &term.Input): str {
+    match input {
+        term.Input.Press(k) {
+            if k.code == term.Code.Backspace {
+                if len(s) == 0 { return "" }
+                var i = len(s) - 1
+                while i > 0 && (s[i] & byte(0xC0)) == byte(0x80) { i -= 1 }
+                return s[0..i].clone()
+            }
+            if k.isCtrl('u') { return "" }
+            if k.code == term.Code.Char && (k.mods == 0 || k.mods == term.SHIFT) { return s + strings.fromRune(k.ch) }
+        }
+        term.Input.Paste(t) {
+            var out = s.clone()
+            for i in 0..len(t) { if t[i] != '\n' && t[i] != '\r' { out.addByte(t[i]) } }
+            return out
+        }
+        else {}
+    }
+    return s.clone()
+}
+
+fn (a: mut &App) connectChose(id: &str) {
+    let p = match lxa_connect.presetOf(id) {
+        Some(p) { p }
+        None { return }
+    }
+    a.conn.preset = p.clone()
+    a.conn.error = ""
+    if p.signIn {
+        match lxa_signin.startSignIn(lxa_signin.loadAccount(&p.id)) {
+            Ok(st) {
+                let _o = lxa_signin.openBrowser(&st.url)
+                a.conn.waiting = "Sign in to ChatGPT in the browser, and allow lxa to use your plan. If no browser opened, " +
+                    "open this address on this machine:\n\n" + st.url
+                a.toStep(lxa_connect.Step.Wait)
+                a.wantConnect = Some(lxa_connect.Job.SignIn{gen: a.conn.gen, start: st})
+            }
+            Err(e) {
+                a.closeConnect()
+                a.toastFor(&("ChatGPT sign-in: " + e), w.ToastKind.Error, 8000)
+            }
+        }
+        return
+    }
+    if len(p.baseUrl) == 0 {
+        a.conn.url = "http://127.0.0.1:8080/v1"
+        a.toStep(lxa_connect.Step.Url)
+        return
+    }
+    a.conn.url = p.baseUrl.clone()
+    a.connectKeyStep()
+}
+
+fn (a: mut &App) connectKeyStep() {
+    let cfg = a.rt.config()
+    a.conn.id = lxa_connect.providerId(&cfg, &a.conn.preset, &a.conn.url)
+    a.conn.keySource = match lxa_connect.configured(&cfg, &a.conn.url) {
+        Some(c) { c.key.clone() }
+        None { lxa_config.KeySource.NoKey }
+    }
+    a.conn.key = ""
+    a.toStep(lxa_connect.Step.Key)
+}
+
+fn (a: &App) connectHasKey(): bool {
+    return match &a.conn.keySource {
+        lxa_config.KeySource.NoKey { false }
+        else { true }
+    }
+}
+
+// Enter on the address or the key.
+fn (a: mut &App) connectNext() {
+    a.conn.error = ""
+    if a.conn.step == lxa_connect.Step.Url {
+        var u = strings.trimSuffix(&strings.trim(&a.conn.url), "/")
+        if !strings.startsWith(&u, "http://") && !strings.startsWith(&u, "https://") { u = "http://" + u }
+        if len(u) <= len("https://") {
+            a.conn.error = "Type the server's address."
+            return
+        }
+        a.conn.url = u
+        a.connectKeyStep()
+        return
+    }
+    let key = strings.trim(&a.conn.key)
+    if len(key) == 0 && a.conn.preset.keyed && !a.connectHasKey() {
+        a.conn.error = "Paste the key first."
+        return
+    }
+    a.conn.key = key.clone()
+    a.conn.waiting = $"Asking {a.conn.preset.name} which models it has..."
+    a.toStep(lxa_connect.Step.Wait)
+    a.wantConnect = Some(lxa_connect.Job.List{gen: a.conn.gen, preset: a.conn.preset.clone(), url: a.conn.url.clone(), key: key,
+        source: a.conn.keySource.clone(), provider: a.conn.id.clone()})
+}
+
+pub fn (a: mut &App) onConnect(o: &lxa_connect.Outcome) {
+    if a.mode != Mode.Connect || o.gen() != a.conn.gen { return }
+    match o {
+        lxa_connect.Outcome.Listed(_, ms) { a.connectModels(ms) }
+        lxa_connect.Outcome.SignedIn(_, text) {
+            a.closeConnect()
+            a.reloadConfig()
+            a.toastFor(text, w.ToastKind.Success, 10000)
+        }
+        lxa_connect.Outcome.Failed(_, e) {
+            if a.conn.preset.signIn {
+                a.closeConnect()
+                a.toastFor(&("ChatGPT sign-in: " + e), w.ToastKind.Error, 10000)
+                return
+            }
+            a.conn.error = e.clone()
+            a.conn.key = ""
+            // A server that did not answer: its address may be wrong.
+            if len(a.conn.preset.baseUrl) == 0 && !a.conn.preset.keyed && !strings.contains(e, "refused the key") {
+                a.conn.step = lxa_connect.Step.Url
+                a.toStep(lxa_connect.Step.Url)
+            } else {
+                a.toStep(lxa_connect.Step.Key)
+            }
+        }
+    }
+}
+
+fn tickBox(on: bool): str { return if on { "[x] " } else { "[ ] " } }
+
+// The models step: the provider's list, lxa's recommendations and the
+// models already configured for it ticked.
+fn (a: mut &App) connectModels(ms: &[]lxa_connect.Found) {
+    a.conn.models = ms.clone()
+    a.conn.ticked = []
+    var have: []str = []
+    match lxa_connect.configured(&a.rt.config(), &a.conn.url) {
+        Some(p) { for m in &p.models { append(mut &have, m.id.clone()) } }
+        None {}
+    }
+    for m in ms {
+        var mine = false
+        for h in &have { if h == &m.id { mine = true } }
+        if m.recommended || mine { append(mut &a.conn.ticked, m.id.clone()) }
+    }
+    if len(a.conn.ticked) == 0 && len(ms) == 1 { append(mut &a.conn.ticked, ms[0].id.clone()) }
+    var opts: []w.SelectOption = []
+    for m in ms {
+        var o = w.option(&(tickBox(a.conn.isTicked(&m.id)) + m.name), &m.id)
+        o.category = m.group.clone()
+        var d = if m.name != m.id { m.id.clone() } else { "" }
+        var mine = false
+        for h in &have { if h == &m.id { mine = true } }
+        let note = if len(m.note) > 0 { m.note.clone() } else if mine { "in your config" } else { "" }
+        if len(note) > 0 { d = if len(d) > 0 { d + " · " + note } else { note } }
+        o.description = d
+        if m.context > 0 { o.footer = $"{(m.context + 500) / 1000}k" }
+        append(mut &opts, o)
+    }
+    a.select = w.newSelect("Models", opts)
+    a.select.actions = [w.SelectAction{key: term.Key{code: term.Code.Char, ch: int(' '), mods: 0}, label: "tick", command: "tick",
+        needsSelection: true}]
+    a.toStep(lxa_connect.Step.Models)
+}
+
+fn (a: mut &App) connectTick(id: &str) {
+    a.conn.toggle(id)
+    let on = a.conn.isTicked(id)
+    for i in 0..len(a.select.options) {
+        if a.select.options[i].value == id {
+            var name = id.clone()
+            for m in &a.conn.models { if m.id == id { name = m.name.clone() } }
+            a.select.options[i].title = tickBox(on) + name
+        }
+    }
+}
+
+// Enter on the models: the key to the keyring, the provider to config.yaml.
+fn (a: mut &App) connectSave() {
+    if len(a.conn.ticked) == 0 {
+        a.toastMsg("Space ticks a model; tick at least one", w.ToastKind.Info)
+        return
+    }
+    var models: []lxa_connect.Found = []
+    for m in &a.conn.models { if a.conn.isTicked(&m.id) { append(mut &models, m.clone()) } }
+    var keyLine = ""
+    if len(a.conn.key) > 0 {
+        match lxa_connect.storeKey(&a.conn.id, &a.conn.key) {
+            Ok(_) { keyLine = lxa_connect.keyCommand(&a.conn.id) }
+            Err(e) {
+                a.toastFor(&(e + ": set api_key in config.yaml by hand"), w.ToastKind.Error, 10000)
+                return
+            }
+        }
+    }
+    a.conn.key = ""
+    // A server is named after its address: "Server at 127.0.0.1:8080".
+    var name = a.conn.preset.name.clone()
+    if len(a.conn.preset.baseUrl) == 0 {
+        let host = strings.trimPrefix(&strings.trimPrefix(&a.conn.url, "http://"), "https://")
+        let slash = strings.indexOfByte(&host, '/', 0)
+        name = "Server at " + (if slash > 0 { host[0..slash].clone() } else { host.clone() })
+    }
+    let plan = lxa_connect.Plan{id: a.conn.id.clone(), name: name, api: a.conn.preset.api.clone(),
+        baseUrl: a.conn.url.clone(), keyLine: keyLine, models: models}
+    let path = lxa_config.userPath()
+    match lxa_connect.writeProvider(&path, &plan) {
+        Ok(_) {
+            a.closeConnect()
+            a.reloadConfig()
+            a.toastFor(&($"{a.conn.preset.name}: {len(plan.models)} models in {lxa_config.shortPath(&path, &a.root)} · /model to choose"),
+                w.ToastKind.Success, 8000)
+        }
+        Err(e) { a.toastFor(&e, w.ToastKind.Error, 10000) }
+    }
+}
+
+// The body of the address, key and wait steps: (text, kind) with kind
+// 0 text, 1 muted, 2 the field, 3 an error.
+type CLine = record { text: str; kind: int }
+
+fn (a: &App) connectLines(width: int): []CLine {
+    var out: []CLine = []
+    let wd = if width > 10 { width } else { 10 }
+    let add = fn(into: mut &[]CLine, text: &str, kind: int) {
+        for l in wrapPlain(text, wd) { append(into, CLine{text: l, kind: kind}) }
+    }
+    let step = a.conn.step
+    if step == lxa_connect.Step.Wait {
+        var first = true
+        for para in strings.split(&a.conn.waiting, "\n") {
+            if first {
+                add(mut &out, &(w.spinner(a.tick) + " " + para), 0)
+                first = false
+            } else {
+                add(mut &out, para, 1)
+            }
+        }
+        return out
+    }
+    if step == lxa_connect.Step.Url {
+        add(mut &out, "The address of the server's OpenAI-compatible API, usually ending in /v1.", 1)
+        append(mut &out, CLine{text: "", kind: 0})
+        append(mut &out, CLine{text: "› " + a.conn.url + "▏", kind: 2})
+    } else {
+        if len(a.conn.preset.keyHelp) > 0 { add(mut &out, &(a.conn.preset.keyHelp + "."), 1) }
+        add(mut &out, "lxa keeps the key in your keyring (secret-tool), never in a file.", 1)
+        if a.connectHasKey() { add(mut &out, "Enter with nothing typed uses the key lxa has for it.", 1) }
+        else if !a.conn.preset.keyed { add(mut &out, "Enter with nothing typed: no key.", 1) }
+        append(mut &out, CLine{text: "", kind: 0})
+        let n = strings.runeCount(&a.conn.key)
+        let dots = strings.repeat("•", if n > 48 { 48 } else { n })
+        append(mut &out, CLine{text: "› " + dots + "▏" + (if n > 48 { $" ({n} characters)" } else { "" }), kind: 2})
+    }
+    if len(a.conn.error) > 0 {
+        append(mut &out, CLine{text: "", kind: 0})
+        add(mut &out, &a.conn.error, 3)
+    }
+    return out
+}
+
+fn (a: &App) connectBodyH(): int {
+    if a.conn.step == lxa_connect.Step.Provider || a.conn.step == lxa_connect.Step.Models { return a.select.height(12) }
+    return len(a.connectLines(a.dialog.frame(a.area(), 1).w - 4))
+}
+
+fn (a: mut &App) drawConnect(scr: mut &tui.Screen) {
+    let th = a.th.clone()
+    let bg = th.solidBg(th.backgroundPanel)
+    if a.conn.step == lxa_connect.Step.Provider || a.conn.step == lxa_connect.Step.Models {
+        let body = a.dialog.draw(scr, &th, a.select.height(12))
+        a.select.draw(scr, body, &th, bg)
+        return
+    }
+    let lines = a.connectLines(a.dialog.frame(scr.area(), 1).w - 4)
+    let body = a.dialog.draw(scr, &th, len(lines))
+    for i in 0..len(lines) {
+        if i >= body.h { break }
+        let l = &lines[i]
+        var st = tui.Style.of(th.text, bg)
+        if l.kind == 1 { st = tui.Style.of(th.textMuted, bg) }
+        if l.kind == 2 { st = tui.Style.of(th.text, bg).bold() }
+        if l.kind == 3 { st = tui.Style.of(th.error, bg) }
+        scr.put(body.x, body.y + i, &tui_text.truncate(&l.text, body.w, tui_text.Side.Right), st)
     }
 }
 
@@ -1846,7 +2240,9 @@ pub fn (a: mut &App) draw(scr: mut &tui.Screen) {
     a.drawStatus(scr, status, color)
     a.drawCompletion(scr, box)
 
-    if a.mode != Mode.Normal {
+    if a.mode == Mode.Connect {
+        a.drawConnect(scr)
+    } else if a.mode != Mode.Normal {
         let bodyH = a.select.height(12)
         let body = a.dialog.draw(scr, &th, bodyH)
         a.select.draw(scr, body, &th, th.solidBg(th.backgroundPanel))
@@ -2105,7 +2501,7 @@ pub fn exitLine(summary: &str, session: int): str {
 // ---------------------------------------------------------------- the frame loop
 
 type Ev = closed { In(term.Input); Resize(term.Size); Bus([]lxa_core.Event); Ended(str); Titled { reply: str; source: str };
-    Files([]str); Stop }
+    Files([]str); Connect(lxa_connect.Outcome); Stop }
 
 type Inbox = record {
     events: []Ev
@@ -2186,6 +2582,15 @@ fn titleLoop(j: TitleJob): int {
     return 0
 }
 
+type ConnectJob = record { job: lxa_connect.Job; sh: task.Shared[Inbox] }
+
+// A /connect job: a model list, or the rest of a ChatGPT sign-in.
+fn connectLoop(j: ConnectJob): int {
+    let ConnectJob{job, sh} = move(j)
+    post(&sh, Ev.Connect(lxa_connect.perform(job)))
+    return 0
+}
+
 // SIGTERM or SIGHUP (the terminal closed): quit the same clean way as Ctrl+C twice.
 type WatchJob = record { roots: []str; sh: task.Shared[Inbox] }
 
@@ -2255,6 +2660,7 @@ pub fn run(rt: lxa_agent.Runtime, session: int, main: int, model: &str, agentDef
         var nextTick = 0
         var stopping = false
         var naming: Option[task.Future[int]] = None
+        var connecting: Option[task.Future[int]] = None
         var switching = false
         var shownTitle = ""
         while true {
@@ -2264,6 +2670,15 @@ pub fn run(rt: lxa_agent.Runtime, session: int, main: int, model: &str, agentDef
                 naming = Some(s.start(titleLoop, TitleJob{rt: app.rt.share(), agent: app.main, model: app.titleModel(),
                     thinking: cfg.title.thinking.clone(), prompt: replace(mut &app.wantTitle, ""), source: app.titleAs.clone(),
                     sh: sh.share()}))
+            }
+            // /connect: a closed dialog's job is dropped (cancelled); a new one starts.
+            if app.dropConnect {
+                app.dropConnect = false
+                connecting = None
+            }
+            match replace(mut &app.wantConnect, None) {
+                Some(j) { connecting = Some(s.start(connectLoop, ConnectJob{job: j, sh: sh.share()})) }
+                None {}
             }
             if app.windowTitle != shownTitle {
                 shownTitle = app.windowTitle.clone()
@@ -2313,7 +2728,7 @@ pub fn run(rt: lxa_agent.Runtime, session: int, main: int, model: &str, agentDef
                     // end of a toast, an armed key's window, the position pill.
                     let now = nowMs()
                     var wait = -1
-                    let spin = app.busy() || app.jobRunning()
+                    let spin = app.busy() || app.jobRunning() || app.connectWaiting()
                     if spin { wait = if nextTick > now { nextTick - now } else { 0 } }
                     match app.toast {
                         Some(t) {
@@ -2353,6 +2768,7 @@ pub fn run(rt: lxa_agent.Runtime, session: int, main: int, model: &str, agentDef
                     }
                     Ev.Bus(es) { app.onEvents(&es) }
                     Ev.Files(ps) { app.onFiles(ps) }
+                    Ev.Connect(o) { app.onConnect(&o) }
                     Ev.Titled(reply, source) {
                         app.onTitled(reply, source)
                         naming = None
@@ -2390,6 +2806,7 @@ pub fn run(rt: lxa_agent.Runtime, session: int, main: int, model: &str, agentDef
         }
         // A naming request still out is dropped (cancelled) with the scope.
         let _n = replace(mut &naming, None)
+        let _c = replace(mut &connecting, None)
         app.rt.bus.close()
         let stop = [reader, resizer, busReader, signals, watcher]
     })

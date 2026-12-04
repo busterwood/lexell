@@ -100,6 +100,19 @@ Rules:
   path for file tools. The last matching rule wins; an agent's rules come after the
   config's.
 
+## Adding a provider: /connect
+
+The easiest way, and the one to suggest first: the user types `/connect` in lxa. It
+offers a ChatGPT plan (browser sign-in), Google Gemini, OpenAI, DeepSeek, OpenRouter and
+any OpenAI-compatible server (llama.cpp, Ollama, vLLM, Shifter). The user pastes the key
+into a masked field (it goes to the keyring), lxa asks the provider for its current models,
+the user ticks the ones they want, and lxa adds the provider to `~/.config/lxa/config.yaml`
+without touching the rest of the file. Running `/connect` again for a provider updates its
+model list; models already in the config keep their settings.
+
+Edit the config by hand (below) only when the user asks for something `/connect` does not
+do: variants, params, prices for a server, another file.
+
 ## API keys
 
 Never write a key into any file, and never show one in a reply. `api_key` says where lxa
@@ -137,8 +150,15 @@ providers:
       MODEL-ID: { name: NAME, context: N, output: N, thinking: { style: effort } }
 ```
 
-Never write Gemini model ids from memory: Google renames and retires them often. Ask
-Google which models the user's key can use, without the key appearing anywhere:
+Recommend the **Gemini 4** models, not Gemini 3 or older:
+- `gemini-4-neon`: everyday coding and agent work; the one to start with
+- `gemini-4-carbon`: the flagship, for the hardest and longest tasks
+- `gemini-4-hydrogen`: fast and cheap, and the only Gemini 4 with a free API tier
+
+Leave out `gemini-4-argon`: Google retires it (it routes to Carbon from 15 December 2026).
+`/connect` ticks the newest Gemini family by itself. When writing the config by hand,
+still check the names against Google's list, which the user's key can read without the
+key appearing anywhere:
 
 ```sh
 secret-tool lookup service lxa provider gemini \
@@ -147,10 +167,11 @@ secret-tool lookup service lxa provider gemini \
 ```
 
 Each model has `name` (`models/ID`), `displayName`, `inputTokenLimit` (context),
-`outputTokenLimit` (output), `thinking` and `supportedGenerationMethods`. Offer the user
-the text models that list `generateContent`: not text-to-speech, image, audio, music,
-robotics or deep-research models. Point out the `*-latest` aliases (they follow Google's
-newest release), and show the user the list before writing it.
+`outputTokenLimit` (output), `thinking` and `supportedGenerationMethods`. If the list has
+a family newer than Gemini 4, recommend that one instead. Offer only text models that
+list `generateContent`: not text-to-speech, image, audio, music, robotics or
+deep-research models. The `*-latest` aliases follow Google's newest release. Show the
+user the list before writing it.
 
 lxa keeps the thought signatures Gemini puts on tool calls and sends them back, as
 Gemini requires.
