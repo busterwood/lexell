@@ -1,49 +1,499 @@
-// lxa: a terminal coding agent (design/lxa.md). Stage 0: `lxa run` streams
-// one reply from a model to stdout. The providers are built in until the
-// config file arrives (section 3.1).
+// lxa: a terminal coding agent (design/lxa.md). The commands without the
+// TUI:
 //
-//     lxa run [-m provider/model[:variant]] [--reasoning] PROMPT...
+//     lxa run [-m REF] [--agent NAME] [--thinking LEVEL] [--yes] [--reasoning] PROMPT...
+//     lxa run -c [--paused] [...] [PROMPT...]     continue this directory's latest session
+//     lxa run -s ID [--paused] [...] [PROMPT...]  continue session ID
+//     lxa sessions [--all]
+//     lxa search [--project | --all] QUERY...
+//     lxa config check | lxa config import-opencode [PATH]
 //     lxa keys       (prints each key and paste in raw mode; Ctrl+C or q ends)
 //
-// The reply's text goes to stdout as it streams. With --reasoning the
-// model's reasoning goes to stderr as it streams (dim on a terminal). A
-// line of usage and timing ends on stderr.
+// `lxa run` drives the session until every agent waits for the user,
+// printing a readable log: the reply text as it streams, each tool call on
+// one line with its result summarised, subagents as they start and end.
+// Everything is committed as it happens, so SIGINT or SIGTERM stops it
+// cleanly (running commands get SIGTERM, then SIGKILL) and lxa run -c
+// carries on; so does a SIGKILL, by the resume table (design 5).
+//
+// The environment: LXA_CONFIG (the config file), LXA_DB (the database),
+// LXA_SCRIPT (a scripted provider, for tests), LXA_REPORT_MEM=1 (print
+// the peak memory at the end).
 import "os"
 import "io"
+import "fs"
 import "time"
+import "task"
 import "term"
+import "strings"
 import "./lxa_core"
-import "./lxa_provider"
+import "./lxa_config"
+import "./lxa_store"
+import "./lxa_agent"
+import "./lxa_bus"
+import "./lxa_compact"
+import "sqlite"
 
-const USAGE = "usage: lxa run [-m provider/model[:variant]] [--reasoning] PROMPT...\n" +
-    "       lxa keys\n" +
-    "  providers: deepseek (deepseek-flash, deepseek-v4-pro), shifter (local, http://127.0.0.1:8000/v1)\n" +
-    "  default model: deepseek/deepseek-flash\n"
+const USAGE = `usage: lxa run [-m provider/model[:variant]] [--agent NAME] [--thinking LEVEL] [--yes] [--reasoning] PROMPT...
+       lxa run (-c | -s ID) [--paused] [options] [PROMPT...]
+       lxa sessions [--all]
+       lxa search [--project | --all] QUERY...
+       lxa config check
+       lxa config import-opencode [PATH]
+       lxa keys
+`
 
-// A provider as stage 0 knows it.
-type Known = record {
-    provider: lxa_provider.ChatProvider
-    params: []lxa_core.Param
+fn die(code: int, msg: &str): never {
+    eprintln("lxa: " + msg)
+    os.quit(code)
 }
 
-fn param(name: &str, json: &str): lxa_core.Param { return lxa_core.Param{name: name.clone(), json: json.clone()} }
+fn openStore(): lxa_store.Store {
+    return match lxa_store.open(&lxa_store.defaultPath()) {
+        Ok(s) { s }
+        Err(e) { die(1, &("cannot open the database: " + e.toStr())) }
+    }
+}
 
-fn known(m: &lxa_core.ModelRef): Result[Known, str] {
-    if m.provider == "deepseek" {
-        let argv: []str = ["secret-tool", "lookup", "service", "lxa", "provider", "deepseek"]
-        let key = match lxa_provider.keyFromEnvOr("DEEPSEEK_API_KEY", &argv) {
-            Ok(k) { k }
-            Err(e) { return Err(e.msg) }
+fn cwdReal(): str {
+    let c = os.cwd()
+    return fs.realpath(&c).unwrapOr(c)
+}
+
+fn loadConfig(dir: &str): lxa_config.Config {
+    return match lxa_config.load(dir) {
+        Ok(c) { c }
+        Err(e) { die(2, &("config: " + e)) }
+    }
+}
+
+// ---- lxa run
+
+type RunArgs = record {
+    model: str
+    agent: str
+    thinking: str
+    yes: bool
+    reasoning: bool
+    cont: bool
+    session: str
+    paused: bool
+    prompt: str
+}
+
+fn parseRun(args: &[]str): RunArgs {
+    var r = RunArgs{model: "", agent: "build", thinking: "", yes: false, reasoning: false, cont: false, session: "",
+        paused: false, prompt: ""}
+    var i = 1
+    while i < len(args) {
+        let a = &args[i]
+        let more = i + 1 < len(args)
+        if (a == "-m" || a == "--model") && more {
+            r.model = args[i + 1].clone()
+            i += 2
+            continue
         }
-        return Ok(Known{provider: lxa_provider.chatProvider("https://api.deepseek.com", &key, true), params: []})
+        if a == "--agent" && more {
+            r.agent = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if a == "--thinking" && more {
+            r.thinking = args[i + 1].clone()
+            if !lxa_config.isLevel(&r.thinking) { die(2, "--thinking takes off, low, medium, high or xhigh") }
+            i += 2
+            continue
+        }
+        if (a == "-s" || a == "--session") && more {
+            r.session = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if a == "-c" || a == "--continue" { r.cont = true }
+        else if a == "--yes" || a == "-y" { r.yes = true }
+        else if a == "--reasoning" { r.reasoning = true }
+        else if a == "--paused" { r.paused = true }
+        else {
+            if len(r.prompt) > 0 { r.prompt += " " }
+            r.prompt += a
+        }
+        i += 1
     }
-    if m.provider == "shifter" {
-        var ps: []lxa_core.Param = [param("temperature", "0.6"), param("top_p", "0.95"), param("top_k", "20"),
-            param("min_p", "0.0")]
-        if m.variant == "no-thinking" { append(mut &ps, param("enable_thinking", "false")) }
-        return Ok(Known{provider: lxa_provider.chatProvider("http://127.0.0.1:8000/v1", "", false), params: ps})
+    return r
+}
+
+fn sessionId(text: &str): int {
+    if len(text) == 0 { return 0 }
+    for i in 0..len(text) { if text[i] < '0' || text[i] > '9' { die(2, &("bad session id " + text + " (want a number)")) } }
+    return strings.parseInt(text).unwrapOr(0)
+}
+
+fn runCmd(args: &[]str) {
+    let r = parseRun(args)
+    let st = openStore()
+    var root = cwdReal()
+    var session = 0
+    var main = 0
+    if len(r.session) > 0 {
+        session = sessionId(&r.session)
+        let info = match st.session(session) {
+            Ok(i) { i }
+            Err(e) { die(1, &e.toStr()) }
+        }
+        if info.isNone() { die(1, &$"no session {session}") }
+        root = info.unwrap().project
+        if !fs.isDir(&root) { die(2, &$"session {session} belongs to {root}, which is gone") }
+        if root != cwdReal() { eprintln($"lxa: session {session} (in {root})") }
+    } else if r.cont {
+        let proj = st.project(&root).unwrap()
+        session = st.latestSession(proj).unwrap()
+        if session == 0 { eprintln("lxa: no session here yet; starting a new one") }
     }
-    return Err("unknown provider " + m.provider + " (stage 0 knows deepseek and shifter)")
+    let cfg = loadConfig(&root)
+    for p in &cfg.problems { eprintln("lxa: config: " + p) }
+    if session != 0 {
+        for a in st.agentsOf(session).unwrap() { if a.parent == 0 && main == 0 { main = a.id } }
+    }
+    if session == 0 || main == 0 {
+        if len(r.prompt) == 0 { die(2, "no prompt") }
+        let model = if len(r.model) > 0 { r.model.clone() } else { cfg.model.clone() }
+        if len(model) == 0 { die(2, "no model: give -m provider/model, or set model: in the config") }
+        match cfg.resolve(&model, &[], &r.thinking) {
+            Ok(_) {}
+            Err(e) { die(2, &e) }
+        }
+        let proj = st.project(&root).unwrap()
+        if session == 0 { session = st.newSession(proj, &title(&r.prompt)).unwrap() }
+        main = lxa_agent.startMain(&st, &cfg, session, &root, &r.agent, &model, &r.prompt).unwrap()
+    } else {
+        if len(r.model) > 0 {
+            match cfg.resolve(&r.model, &[], &r.thinking) {
+                Ok(_) {}
+                Err(e) { die(2, &e) }
+            }
+            let m = r.model.clone()
+            let _m = st.use(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] { return lxa_store.setModel(db, main, &m) })
+        }
+    }
+    if len(r.thinking) > 0 { let _t = st.setThinking(session, &r.thinking) }
+    let script = os.envOr("LXA_SCRIPT", "")
+    let opts = lxa_agent.Options{root: root.clone(), session: session, project: st.projectOf(session).unwrap(), yes: r.yes,
+        interactive: false, script: script, thinking: "", paused: r.paused, untilIdle: true}
+    let bus = lxa_bus.newBus()
+    let rt = lxa_agent.new(&st, &bus, cfg, opts)
+    if session != 0 && (r.cont || len(r.session) > 0) {
+        eprintln("lxa: " + banner(&st, session, r.paused))
+        if r.paused && len(r.prompt) == 0 { return }
+    }
+    if (r.cont || len(r.session) > 0) && len(r.prompt) > 0 {
+        let _q = rt.submit(main, &r.prompt, "turn_end")
+    }
+    var result: Result[str, str] = Ok("")
+    let got = task.shared(0)
+    task.watchSignals(&[task.SIGINT, task.SIGTERM])
+    task.scope(fn(s: mut &task.Scope) {
+        let printer = s.start(logTask, Log{bus: bus.share(), st: st.share(), reasoning: r.reasoning, main: main})
+        let task.Handoff{promise: ended, future: endedF} = task.promise[int]()
+        let signals = s.start(signalTask, SigJob{rt: rt.share(), got: got.share(), ended: endedF})
+        let runner = s.start(lxa_agent.run, rt.share())
+        result = match runner.wait() {
+            Ok(x) { x }
+            Err(_) { Err("stopped") }
+        }
+        ended.complete(0)
+        let _s = signals.wait()
+        bus.close()
+        let _p = printer.wait()
+    })
+    match result {
+        Ok(summary) { if len(summary) > 0 { eprintln("lxa: " + summary) } }
+        Err(e) { die(1, &e) }
+    }
+    report(&st, session)
+    var sig = 0
+    got.with(fn(g: mut &int) { sig = g })
+    if sig != 0 { os.quit(128 + sig) }
+    let a = st.agent(main).unwrap()
+    if a.state == lxa_core.AgentState.Failed { os.quit(1) }
+}
+
+type SigJob = record { rt: lxa_agent.Runtime; got: task.Shared[int]; ended: task.Future[int] }
+
+fn waitSig(u: int): int {
+    return task.waitSignal(&[task.SIGINT, task.SIGTERM]).unwrapOr(0)
+}
+
+fn waitEnd(f: task.Future[int]): int {
+    let _w = f.wait()
+    return 0
+}
+
+// SIGINT or SIGTERM: the same clean shutdown as quitting the TUI.
+fn signalTask(var j: SigJob): int {
+    var ended = [replace(mut &j.ended, task.promise[int]().future)]
+    let n = task.scoped(fn(s: mut &task.Scope): int {
+        let a = s.start(waitSig, 0)
+        let b = s.start(waitEnd, pop(mut &ended))
+        return task.any([a, b]).unwrapOr(0)
+    })
+    if n == 0 { return 0 }
+    eprintln("\nlxa: stopping")
+    j.got.with(fn(g: mut &int) { g = n })
+    j.rt.shutdown()
+    return n
+}
+
+fn title(prompt: &str): str {
+    var nl = strings.indexOfByte(prompt, '\n', 0)
+    if nl < 0 { nl = len(prompt) }
+    return lxa_store.cutUtf8(&strings.trim(prompt[0..nl]), 60)
+}
+
+// "resumed: build running; explore-2 running; 1 queued prompt"
+fn banner(st: &lxa_store.Store, session: int, paused: bool): str {
+    var parts: []str = []
+    var queued = 0
+    for a in st.agentsOf(session).unwrap() {
+        if a.parent == 0 || a.state == lxa_core.AgentState.Running || a.state == lxa_core.AgentState.Waiting {
+            append(mut &parts, a.label + " " + a.state.toStr())
+        }
+        for q in st.queued(a.id).unwrap() { if q.from == "user" { queued += 1 } }
+    }
+    if queued == 1 { append(mut &parts, "1 queued prompt") } else if queued > 1 { append(mut &parts, $"{queued} queued prompts") }
+    var out = if paused { "paused: " } else { "resumed: " }
+    for i in 0..len(parts) {
+        if i > 0 { out += "; " }
+        out += parts[i]
+    }
+    return out
+}
+
+// The tokens and cost of the session, and with LXA_REPORT_MEM=1 the peak memory.
+fn report(st: &lxa_store.Store, session: int) {
+    var tin = 0
+    var tout = 0
+    var cost = Decimal.zero()
+    for a in st.agentsOf(session).unwrap() {
+        tin += a.tokensIn
+        tout += a.tokensOut
+        cost = cost.add(a.cost)
+    }
+    let c = cost.round(4).unwrapOr(cost)
+    eprintln($"lxa: session {session} · in {tin} · out {tout} · ${c.toStr()}")
+    if os.envOr("LXA_REPORT_MEM", "") == "1" {
+        let status = io.read("/proc/self/status").unwrapOr("")
+        for l in strings.lines(&status) { if strings.startsWith(l, "VmHWM:") { eprintln("lxa: " + strings.trim(l)) } }
+    }
+}
+
+// ---- the log of lxa run
+
+type Log = record { bus: lxa_bus.Bus; st: lxa_store.Store; reasoning: bool; main: int }
+
+type Printer = record {
+    ids: []int
+    labels: []str
+    speaker: int
+    lineStart: bool
+    thinking: bool
+}
+
+fn (p: mut &Printer) label(st: &lxa_store.Store, agent: int): str {
+    for i in 0..len(p.ids) { if p.ids[i] == agent { return p.labels[i].clone() } }
+    let l = match st.agent(agent) {
+        Ok(a) { a.label }
+        Err(_) { $"agent {agent}" }
+    }
+    append(mut &p.ids, agent)
+    append(mut &p.labels, l.clone())
+    return l
+}
+
+fn (p: mut &Printer) endLine() {
+    if p.thinking {
+        if io.isTerminal(2) { eprint("\x1b[0m") }
+        eprint("\n")
+        p.thinking = false
+    }
+    if !p.lineStart {
+        print("\n")
+        p.lineStart = true
+    }
+}
+
+fn logTask(l: Log): int {
+    var p = Printer{ids: [], labels: [], speaker: l.main, lineStart: true, thinking: false}
+    let tty = io.isTerminal(2)
+    while true {
+        let evs = match l.bus.next() {
+            Some(e) { e }
+            None { break }
+        }
+        for ev in &evs { printEvent(mut &p, &l, ev, tty) }
+        io.flushStdout()
+    }
+    p.endLine()
+    io.flushStdout()
+    return 0
+}
+
+fn printEvent(p: mut &Printer, l: &Log, ev: &lxa_core.Event, tty: bool) {
+    match ev {
+        lxa_core.Event.Text(agent, text) {
+            if p.thinking { p.endLine() }
+            if agent != p.speaker {
+                p.endLine()
+                p.speaker = agent
+                if agent != l.main { print("[" + p.label(&l.st, agent) + "] ") }
+            }
+            print(text)
+            if len(text) > 0 { p.lineStart = text[len(text) - 1] == '\n' }
+        }
+        lxa_core.Event.Reasoning(agent, text) {
+            if l.reasoning && agent == l.main {
+                if !p.thinking {
+                    p.endLine()
+                    if tty { eprint("\x1b[2m") }
+                    p.thinking = true
+                }
+                eprint(text)
+            }
+        }
+        lxa_core.Event.ToolStarted(agent, call, tool, summary) {
+            p.endLine()
+            let who = if agent != l.main { " [" + p.label(&l.st, agent) + "]" } else { "" }
+            println("  > " + summary + who)
+            p.speaker = -1
+        }
+        lxa_core.Event.ToolFinished(agent, call, ok, summary) {
+            p.endLine()
+            println("    " + (if ok { "" } else { "error: " }) + summary)
+            p.speaker = -1
+        }
+        lxa_core.Event.AgentStarted(agent, parent, label) {
+            p.endLine()
+            println("  + " + label + " started")
+            p.speaker = -1
+        }
+        lxa_core.Event.StateChanged(agent, state) {
+            if agent != l.main && (state == lxa_core.AgentState.Done || state == lxa_core.AgentState.Failed ||
+                    state == lxa_core.AgentState.Stopped) {
+                p.endLine()
+                println("  - " + p.label(&l.st, agent) + " " + state.toStr())
+                p.speaker = -1
+            }
+        }
+        lxa_core.Event.Activity(agent, text) {
+            if strings.startsWith(text, "retrying") {
+                p.endLine()
+                eprintln("lxa: " + p.label(&l.st, agent) + " " + text)
+            }
+        }
+        lxa_core.Event.Notice(agent, text) {
+            if len(text) > 0 {
+                p.endLine()
+                eprintln("lxa: " + text)
+            }
+        }
+        lxa_core.Event.Failed(agent, text) {
+            p.endLine()
+            eprintln("lxa: " + p.label(&l.st, agent) + " failed: " + text)
+        }
+        lxa_core.Event.CompactStarted(agent) {
+            p.endLine()
+            println("  ── compacting ──")
+        }
+        lxa_core.Event.Compacted(agent, before, after, summary, tail, pruned) {
+            p.endLine()
+            if pruned {
+                println("  ── pruned " + lxa_compact.kTokens(before) + " → " + lxa_compact.kTokens(after) + " ──")
+            } else {
+                println("  ── compacted " + lxa_compact.kTokens(before) + " → " + lxa_compact.kTokens(after) + " (summary " +
+                    lxa_compact.kTokens(summary) + ", kept " + lxa_compact.kTokens(tail) + ") ──")
+            }
+            p.speaker = -1
+        }
+        else {}
+    }
+}
+
+// ---- lxa sessions, lxa search
+
+fn sessionsCmd(args: &[]str) {
+    let st = openStore()
+    var all = false
+    for a in args { if a == "--all" { all = true } }
+    let proj = if all { 0 } else { st.project(&cwdReal()).unwrap() }
+    let list = st.sessions(proj, 50).unwrap()
+    if len(list) == 0 {
+        println(if all { "no sessions" } else { "no sessions in this directory (lxa sessions --all lists every one)" })
+        return
+    }
+    for s in &list {
+        let agents = st.agentsOf(s.id).unwrap()
+        var running = 0
+        for a in &agents { if a.state == lxa_core.AgentState.Running || a.state == lxa_core.AgentState.Waiting { running += 1 } }
+        let state = if s.ownerPid != 0 && lxa_store.processAlive(s.ownerPid) { $"driven by pid {s.ownerPid}" }
+            else if running > 0 { $"{running} to resume" } else { "idle" }
+        let where = if all { "  " + s.project } else { "" }
+        println($"{s.id}  {time.isoDate(s.updated)}  {s.title}  ({state}){where}")
+    }
+}
+
+fn searchCmd(args: &[]str) {
+    let st = openStore()
+    var scope = lxa_store.Scope.InProject
+    var words: []str = []
+    for i in 1..len(args) {
+        let a = &args[i]
+        if a == "--all" { scope = lxa_store.Scope.Everywhere }
+        else if a == "--project" { scope = lxa_store.Scope.InProject }
+        else { append(mut &words, a.clone()) }
+    }
+    if len(words) == 0 { die(2, "search needs a query") }
+    var text = ""
+    for w in &words {
+        if len(text) > 0 { text += " " }
+        text += w
+    }
+    let q = lxa_store.Query{text: text, scope: scope, session: 0, project: st.project(&cwdReal()).unwrap(),
+        agent: "", since: 0, limit: 20}
+    let hits = match st.search(&q) {
+        Ok(h) { h }
+        Err(e) { die(1, &e.toStr()) }
+    }
+    if len(hits) == 0 {
+        println("no hits")
+        return
+    }
+    for h in &hits {
+        println($"e:{h.entry}  session {h.session} {h.title}  {time.isoDate(h.created)}  {h.agent} {h.kind}: {h.snippet}")
+    }
+}
+
+fn configCmd(args: &[]str) {
+    if len(args) >= 2 && args[1] == "check" {
+        let c = loadConfig(&cwdReal())
+        for f in &c.files { println("read " + f) }
+        let probs = c.check()
+        for p in &probs { println(p) }
+        if len(probs) == 0 { println("no problems") }
+        return
+    }
+    if len(args) >= 2 && args[1] == "import-opencode" {
+        let path = if len(args) >= 3 { args[2].clone() } else { lxa_config.opencodePath() }
+        let text = match io.read(&path) {
+            Ok(t) { t }
+            Err(e) { die(1, &(path + ": " + e.toStr())) }
+        }
+        match lxa_config.importOpencode(&text) {
+            Ok(y) { print(y) }
+            Err(e) { die(1, &e) }
+        }
+        return
+    }
+    eprint(USAGE)
+    os.quit(2)
 }
 
 // Raw mode, bracketed paste and the kitty protocol on; each input printed until Ctrl+C or q.
@@ -80,91 +530,21 @@ fn keys() {
     raw.restore()
 }
 
+
 fn main() {
     let args = os.arguments()
-    if len(args) > 0 && args[0] == "keys" {
-        keys()
-        return
-    }
-    if len(args) == 0 || args[0] != "run" {
+    if len(args) == 0 {
         eprint(USAGE)
         os.quit(2)
     }
-    var modelText = "deepseek/deepseek-flash"
-    var showReasoning = false
-    var prompt = ""
-    var i = 1
-    while i < len(args) {
-        let a = &args[i]
-        if a == "-m" && i + 1 < len(args) {
-            modelText = args[i + 1].clone()
-            i += 2
-            continue
-        }
-        if a == "--reasoning" {
-            showReasoning = true
-            i += 1
-            continue
-        }
-        if len(prompt) > 0 { prompt += " " }
-        prompt += a
-        i += 1
-    }
-    if len(prompt) == 0 {
+    let cmd = args[0].clone()
+    if cmd == "keys" { keys() }
+    else if cmd == "run" { runCmd(&args) }
+    else if cmd == "sessions" { sessionsCmd(&args) }
+    else if cmd == "search" { searchCmd(&args) }
+    else if cmd == "config" { configCmd(&args) }
+    else {
         eprint(USAGE)
         os.quit(2)
-    }
-    let parsed = lxa_core.parseModelRef(&modelText)
-    if parsed.isNone() {
-        eprintln("lxa: bad model " + modelText + " (want provider/model[:variant])")
-        os.quit(2)
-    }
-    let m = parsed.unwrap()
-    let found = known(&m)
-    if found.isErr() {
-        eprintln("lxa: " + found.unwrapErr())
-        os.quit(2)
-    }
-    let k = found.unwrap()
-    let tty = io.isTerminal(2)
-    let turns: []lxa_core.Turn = [lxa_core.Turn{role: lxa_core.Role.User, parts: [lxa_core.Part.Text(prompt)]}]
-    let start = time.monotonicNs()
-    var first = 0
-    var inReasoning = false
-    let r = k.provider.stream(&m.model, "", &turns, &[], &k.params, fn(ev: &lxa_core.StreamEvent) {
-        if first == 0 { first = time.monotonicNs() }
-        match ev {
-            lxa_core.StreamEvent.TextDelta(t) {
-                if inReasoning {
-                    if tty { eprint("\x1b[0m") }
-                    eprint("\n")
-                    inReasoning = false
-                }
-                print(t)
-                io.flushStdout()
-            }
-            lxa_core.StreamEvent.ReasoningDelta(t) {
-                if showReasoning {
-                    if !inReasoning && tty { eprint("\x1b[2m") }
-                    inReasoning = true
-                    eprint(t)
-                }
-            }
-            else {}
-        }
-    })
-    if inReasoning && tty { eprint("\x1b[0m") }
-    match r {
-        Ok(reply) {
-            println("")
-            let total = (time.monotonicNs() - start) / 1000000
-            let ttfb = if first > 0 { (first - start) / 1000000 } else { 0 }
-            let u = reply.usage
-            eprintln($"[{m.toStr()}] in {u.input} (cached {u.cached}) out {u.output} (reasoning {u.reasoning}) · first byte {ttfb} ms · {total} ms · {reply.finish}")
-        }
-        Err(e) {
-            eprintln("\nlxa: " + e.msg)
-            os.quit(1)
-        }
     }
 }
