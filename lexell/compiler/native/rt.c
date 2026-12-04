@@ -2700,6 +2700,41 @@ int64_t lxllib_readlink(const char* path) {
     return n;
 }
 void* lxllib_readlink_text(void) { return lxllib_link; }
+/* The file-system calls of fs and io (lib/fs.lxl, lib/io.lxl), declared blocking (SPEC 12): in a
+   dynamically linked program they run on a helper thread while the task parks; a static program
+   has no helpers and runs them inline (rt_pool_start), and calling one does not make a program
+   dynamic (x64gen.dynNames). So each one only makes system calls, writes only into the caller's
+   buffers, and returns -errno (never through errno). */
+int64_t lxllib_dir_open(const char* path) {
+    return SYS(S_OPEN, path, 0x10000 | 0x800 | 0x80000, 0);     /* O_DIRECTORY|O_NONBLOCK|O_CLOEXEC */
+}
+int64_t lxllib_dir_read(int64_t fd, void* buf, int64_t n) { return SYS(S_GETDENTS64, fd, buf, n); }
+/* stat (follow != 0) or lstat: out[0..11] are size, mode, mtime, mtime_ns, nlink, uid, gid, ino,
+   dev, atime, ctime, blocks (lxl_stat_field's order); 0 or -errno */
+int64_t lxllib_stat_into(const char* path, int64_t follow, int64_t* out) {
+    struct kstat st;
+    i64 r = SYS4(S_NEWFSTATAT, -100, path, &st, follow ? 0 : 0x100);
+    if (r < 0) return r;
+    out[0] = st.size; out[1] = st.mode; out[2] = st.mtime; out[3] = st.mtime_ns; out[4] = (i64)st.nlink;
+    out[5] = st.uid; out[6] = st.gid; out[7] = (i64)st.ino; out[8] = (i64)st.dev; out[9] = st.atime;
+    out[10] = st.ctime; out[11] = st.blocks;
+    return 0;
+}
+int64_t lxllib_readlink_into(const char* path, void* buf, int64_t n) { return SYS(S_READLINK, path, buf, n); }
+/* op: 0 mkdir a (mode), 1 rmdir a, 2 unlink a, 3 rename a to b, 4 symlink: b becomes a link to a,
+   5 chmod a (mode); 0 or -errno */
+int64_t lxllib_path_op(int64_t op, const char* a, const char* b, int64_t mode) {
+    switch (op) {
+    case 0: return SYS(S_MKDIR, a, mode, 0);
+    case 1: return SYS(S_RMDIR, a, 0, 0);
+    case 2: return SYS(S_UNLINK, a, 0, 0);
+    case 3: return SYS(S_RENAME, a, b, 0);
+    case 4: return SYS(S_SYMLINK, a, b, 0);
+    case 5: return SYS(S_CHMOD, a, mode, 0);
+    default: return -22;
+    }
+}
+int64_t lxllib_write(int64_t fd, const void* buf, int64_t n) { return SYS(S_WRITE, fd, buf, n); }
 int64_t lxllib_isatty(int64_t fd) {
     char t[64];                                     /* struct termios */
     return SYS(S_IOCTL, fd, 0x5401, t) == 0;        /* TCGETS */

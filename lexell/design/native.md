@@ -925,7 +925,12 @@ the runtime's relocations) in 2,460M cycles against 2,502M; eza `-T
 ## 5a. Dynamic linking
 
 A program whose C functions are all in the runtime (section 2), or that has
-none, is a static executable as above. A program that calls any other C
+none, is a static executable as above. A blocking call (SPEC 12) of a C
+library's function makes a program dynamic, as the helper pool's threads are
+libc's; a blocking call of the runtime's own helpers (`fs`'s and `io`'s
+`lxllib_` file-system calls) does not: a static program has no helpers
+(`rt_pool_start` finds no `pthread_create`) and runs the call inline
+(2026-12-04). A program that calls any other C
 function (libm's `pow`, `hypot`, ..., any function of another library) is
 dynamically linked, and then imports every C function it calls from the
 libraries, also those the runtime has (`strlen`, `getenv`, `mkdir`, ...):

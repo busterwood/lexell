@@ -1589,6 +1589,17 @@ loop for sockets (`net`) and timers. The rules the language relies on:
   its task through the event loop. A task parked in a blocking call is not a
   deadlock: the program waits for the call. The helper threads end with the
   program; a call still running then is abandoned with them.
+- The library's calls that reach the file system are blocking calls of the
+  runtime's own helpers: `fs`'s `list`, `stat`, `lstat`, `exists`, `isDir`,
+  `isFile`, `readlink`, `mkdir`, `remove`, `rename`, `symlink` and `chmod`
+  (and what is built on them: `walk`, `mkdirAll`, `removeAll`, `realpath`),
+  and `io`'s `read`, `write`, `appendTo`, opening a `Reader` or a `Writer`,
+  and a `Reader`'s reads. So a slow disk or a network mount parks the one
+  task, and each of these is a call that can park (not inside `with`). A
+  `Writer`'s flush is not: a `Writer` flushes when it is dropped, which may
+  be inside `with`. A blocking call of the runtime's helpers does not make a
+  native program dynamically linked; a static program has no helper threads
+  and runs them on the program's thread.
 - Two switches of the native backend's event loop (design/lexdb.md 9.57 to
   9.65). io_uring, by default: socket reads (`net`'s `read`) and `fs`'s
   positioned file I/O go through a ring: each parked read queues a receive

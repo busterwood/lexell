@@ -7,22 +7,19 @@ import "io"
 import "os"
 import "time"
 
-extern "c" fn opendir(path: &str): ptr
-extern "c" fn readdir(d: ptr): ptr
-extern "c" fn closedir(d: ptr): i32
-extern "c" fn cMkdir(path: &str, mode: u32): i32 as "mkdir"
-extern "c" fn rmdir(path: &str): i32
-extern "c" fn unlink(path: &str): i32
-extern "c" fn cRename(from: &str, to: &str): i32 as "rename"
-extern "c" fn cSymlink(target: &str, path: &str): i32 as "symlink"
-extern "c" fn cChmod(path: &str, mode: u32): i32 as "chmod"
+// Every call that reaches the file system is a blocking call of one of the
+// runtime's helpers (SPEC 12): in a program with other tasks to run (and
+// dynamically linked, so that it has helper threads) it runs on a helper
+// thread while its task parks, so a slow disk or a network mount does not
+// stop the screen or the server; in a static program it runs inline. The
+// helpers write into the caller's buffers and return -errno.
+extern "c" fn dirOpen(path: &str): int as "lxllib_dir_open" blocking
+extern "c" fn dirRead(fd: int, buf: mut &[byte], n: int): int as "lxllib_dir_read" blocking
+extern "c" fn closeFd(fd: i32): i32 as "close"
+extern "c" fn statOut(path: &str, follow: int, out: mut &[int]): int as "lxllib_stat_into" blocking
+extern "c" fn readlinkInto(path: &str, buf: mut &[byte], n: int): int as "lxllib_readlink_into" blocking
+extern "c" fn pathOp(op: int, a: &str, b: &str, mode: int): int as "lxllib_path_op" blocking
 extern "c" fn errno(): int as "lxl_errno"
-extern "c" fn direntName(d: ptr): str as "lxl_dirent_name"
-extern "c" fn direntType(d: ptr): int as "lxl_dirent_type"
-extern "c" fn statInto(path: &str, follow: int): int as "lxl_stat"
-extern "c" fn statField(i: int): int as "lxl_stat_field"
-extern "c" fn cReadlink(path: &str): int as "lxllib_readlink"
-extern "c" fn readlinkText(): str as "lxllib_readlink_text"
 extern "c" fn rtFileOp(op: int, fd: int, buf: ptr, n: int, off: int, w: ptr): int as "lxllib_file_op"
 extern "c" fn cPread(fd: i32, buf: ptr, n: int, off: int): int as "pread" blocking
 extern "c" fn cPwrite(fd: i32, buf: ptr, n: int, off: int): int as "pwrite" blocking
@@ -87,16 +84,15 @@ pub fn stat(path: &str): Result[Stat, io.IoError] { return statHow(path, 1, "sta
 pub fn lstat(path: &str): Result[Stat, io.IoError] { return statHow(path, 0, "lstat") }
 
 fn statHow(path: &str, follow: int, op: &str): Result[Stat, io.IoError] {
-    let e = statInto(path, follow)
-    if e != 0 { return Err(io.ioError(e, op, path)) }
-    return Ok(Stat{
-        size: statField(0), mode: statField(1),
-        mtime: statField(2), mtimeNs: statField(3),
-        nlink: statField(4), uid: statField(5), gid: statField(6),
-        ino: statField(7), dev: statField(8), blocks: statField(11)})
+    // size, mode, mtime, mtime_ns, nlink, uid, gid, ino, dev, atime, ctime, blocks
+    var f = array(12, 0)
+    let r = statOut(path, follow, mut &f)
+    if r != 0 { return Err(io.ioError(-r, op, path)) }
+    return Ok(Stat{size: f[0], mode: f[1], mtime: f[2], mtimeNs: f[3], nlink: f[4], uid: f[5], gid: f[6],
+        ino: f[7], dev: f[8], blocks: f[11]})
 }
 
-pub fn exists(path: &str): bool { return statInto(path, 1) == 0 }
+pub fn exists(path: &str): bool { return stat(path).isOk() }
 
 pub fn isDir(path: &str): bool {
     match stat(path) {
@@ -122,22 +118,38 @@ pub type Entry = record {
 // The entries of the directory at path, without "." and "..", in the order
 // the file system gives them (sort them for a stable order).
 pub fn list(path: &str): Result[[]Entry, io.IoError] {
-    let d = opendir(path)
-    if isNull(d) { return Err(io.ioError(errno(), "opendir", path)) }
+    let fd = dirOpen(path)
+    if fd < 0 { return Err(io.ioError(-fd, "opendir", path)) }
     var out: []Entry = []
+    // getdents64(2) fills buf with many entries a call (one helper trip for
+    // most directories): struct linux_dirent64 { u64 ino; i64 off; u16
+    // reclen; u8 type; char name[] }.
+    var buf = array(32768, byte(0))
     while true {
-        let e = readdir(d)
-        if isNull(e) { break }
-        let name = direntName(e)
-        if name != "." && name != ".." {
-            var kind = kindOfDirent(direntType(e))
+        let n = dirRead(fd, mut &buf, len(buf))
+        if n == -4 { continue }
+        if n < 0 {
+            closeFd(i32(fd))
+            return Err(io.ioError(-n, "readdir", path))
+        }
+        if n == 0 { break }
+        var at = 0
+        while at < n {
+            let reclen = int(buf[at + 16]) | (int(buf[at + 17]) << 8)
+            let t = int(buf[at + 18])
+            var end = at + 19
+            while end < at + reclen && buf[end] != 0 { end += 1 }
+            let name = strFromBytes(&buf[at + 19..end])
+            at += reclen
+            if name == "." || name == ".." { continue }
+            var kind = kindOfDirent(t)
             if kind == Kind.Other {
                 match lstat(&(join(path, &name))) { Ok(st) { kind = st.kind() } Err(_) {} }
             }
             append(mut &out, Entry{name: name, kind: kind})
         }
     }
-    closedir(d)
+    closeFd(i32(fd))
     return Ok(out)
 }
 
@@ -219,7 +231,8 @@ fn dirKey(s: &Stat): str { return s.dev.toStr() + ":" + s.ino.toStr() }
 
 // Creates the directory path (mode 0777 less umask).
 pub fn mkdir(path: &str): Result[Unit, io.IoError] {
-    if cMkdir(path, u32(0x1FF)) != 0 { return Err(io.ioError(errno(), "mkdir", &path)) }
+    let r = pathOp(0, path, "", 0x1FF)
+    if r != 0 { return Err(io.ioError(-r, "mkdir", &path)) }
     return Ok(Unit{})
 }
 
@@ -228,8 +241,9 @@ pub fn mkdirAll(path: &str): Result[Unit, io.IoError] {
     if isDir(path) { return Ok(Unit{}) }
     let parent = dirName(path)
     if parent != path && parent != "." && parent != "/" { try mkdirAll(&parent) }
-    if cMkdir(path, u32(0x1FF)) != 0 {
-        let e = errno()
+    let r = pathOp(0, path, "", 0x1FF)
+    if r != 0 {
+        let e = -r
         if e == 17 && isDir(path) { return Ok(Unit{}) }   // EEXIST: made meanwhile
         return Err(io.ioError(e, "mkdir", path))
     }
@@ -241,13 +255,15 @@ pub fn remove(path: &str): Result[Unit, io.IoError] {
     match lstat(path) {
         Ok(s) {
             if s.isDir() {
-                if rmdir(path) != 0 { return Err(io.ioError(errno(), "rmdir", path)) }
+                let r = pathOp(1, path, "", 0)
+                if r != 0 { return Err(io.ioError(-r, "rmdir", path)) }
                 return Ok(Unit{})
             }
         }
         Err(e) { return Err(e) }
     }
-    if unlink(path) != 0 { return Err(io.ioError(errno(), "unlink", path)) }
+    let r = pathOp(2, path, "", 0)
+    if r != 0 { return Err(io.ioError(-r, "unlink", path)) }
     return Ok(Unit{})
 }
 
@@ -264,7 +280,8 @@ pub fn removeAll(path: &str): Result[Unit, io.IoError] {
 
 // Renames (moves) from to to.
 pub fn rename(from: &str, to: &str): Result[Unit, io.IoError] {
-    if cRename(from, to) != 0 { return Err(io.ioError(errno(), "rename", from)) }
+    let r = pathOp(3, from, to, 0)
+    if r != 0 { return Err(io.ioError(-r, "rename", from)) }
     return Ok(Unit{})
 }
 
@@ -341,20 +358,23 @@ pub fn writeAtomic(path: &str, data: &str): Result[Unit, io.IoError] {
 
 // The target of the symbolic link path, as stored in the link.
 pub fn readlink(path: &str): Result[str, io.IoError] {
-    let n = cReadlink(path)
+    var buf = array(4096, byte(0))
+    let n = readlinkInto(path, mut &buf, len(buf))
     if n < 0 { return Err(io.ioError(-n, "readlink", path)) }
-    return Ok(readlinkText())
+    return Ok(strFromBytes(&buf[0..n]))
 }
 
 // Makes path a symbolic link to target.
 pub fn symlink(target: &str, path: &str): Result[Unit, io.IoError] {
-    if cSymlink(target, path) != 0 { return Err(io.ioError(errno(), "symlink", path)) }
+    let r = pathOp(4, target, path, 0)
+    if r != 0 { return Err(io.ioError(-r, "symlink", path)) }
     return Ok(Unit{})
 }
 
 // Sets the permission bits of path.
 pub fn chmod(path: &str, perm: int): Result[Unit, io.IoError] {
-    if cChmod(path, u32(perm)) != 0 { return Err(io.ioError(errno(), "chmod", path)) }
+    let r = pathOp(5, path, "", perm)
+    if r != 0 { return Err(io.ioError(-r, "chmod", path)) }
     return Ok(Unit{})
 }
 
