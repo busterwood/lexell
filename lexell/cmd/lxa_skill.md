@@ -134,12 +134,26 @@ providers:
     base_url: https://generativelanguage.googleapis.com/v1beta/openai
     api_key: { command: [secret-tool, lookup, service, lxa, provider, gemini] }
     models:
-      gemini-3.5-flash-lite: { context: 1048576, thinking: { style: effort } }
+      MODEL-ID: { name: NAME, context: N, output: N, thinking: { style: effort } }
 ```
 
-Take the model ids and context sizes from Google's model list. lxa keeps the thought
-signatures Gemini puts on tool calls and sends them back, as Gemini requires.
-The `/connect` dialog does all of this too: provider, key, models.
+Never write Gemini model ids from memory: Google renames and retires them often. Ask
+Google which models the user's key can use, without the key appearing anywhere:
+
+```sh
+secret-tool lookup service lxa provider gemini \
+  | sed 's/^/header = "x-goog-api-key: /; s/$/"/' \
+  | curl -sS -K - 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000'
+```
+
+Each model has `name` (`models/ID`), `displayName`, `inputTokenLimit` (context),
+`outputTokenLimit` (output), `thinking` and `supportedGenerationMethods`. Offer the user
+the text models that list `generateContent`: not text-to-speech, image, audio, music,
+robotics or deep-research models. Point out the `*-latest` aliases (they follow Google's
+newest release), and show the user the list before writing it.
+
+lxa keeps the thought signatures Gemini puts on tool calls and sends them back, as
+Gemini requires.
 
 ## Agents
 
