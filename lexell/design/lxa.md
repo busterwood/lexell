@@ -946,23 +946,41 @@ lands with its golden files (layer 1) and at least one tuidrive script (layer 2)
 ### 7.11 Agents, skills and commands
 
 - **Agents** are Markdown files with YAML front matter. They are read from
-  `~/.config/lxa/agents/*.md` and `.lxa/agents/*.md`. The fields match OpenCode's, so a
-  file can move between the two:
-  - `mode: primary | subagent | all`
-  - `hidden`, `color`, `model`, `variant`, `steps`, `permissions`, `description`
-  - the file body is the system prompt
+  `~/.config/lxa/agents/*.md` and the project's `.lxa/agents/*.md` (the nearest `.lxa`
+  directory from the working directory up); a project file wins over a user file of the
+  same name. The file name is the agent's name. The fields match OpenCode's, so a file can
+  move between the two:
+  - `description`, `mode: primary | subagent | all` (default all), `tools` (words or a
+    list; OpenCode's map of tool to true/false also works, applied to the default set),
+    `model`, `thinking`, `steps`, `permissions`, `color`, `hidden`
+  - the body is the agent's instructions, in the system prompt after lxa's own lines
+  - without `tools`, a primary agent gets every tool, a subagent every tool but task, wait,
+    agents, stop, bash_output and bash_stop
+  - a file named after a built-in replaces its instructions and keeps its tools unless it
+    gives `tools`
+  - the config's `agents:` entry of the same name (model, thinking, steps, params,
+    permissions, prompt) applies on top
   Built-ins:
   - `build`: primary, all tools
   - `plan`: primary, read-only
   - `general` and `explore`: subagent-only; explore is read-only and may use a cheap or
     local model
-- **Skills:** directories with a `SKILL.md` in `~/.config/lxa/skills/` and `.lxa/skills/`.
-  Names and descriptions go into the prompt; the `skill` tool loads the body and lists its
-  files.
-- **Commands:** Markdown files in `commands/` whose body is a prompt template with
-  `$ARGUMENTS`. They appear in `/` completion and the command palette.
-- `AGENTS.md` files from the project root down to the working directory go into the
-  system prompt.
+  The task tool's `agent` takes any subagent's name; the system prompt of an agent with
+  the task tool lists them with their descriptions. Primary agents show in the agent
+  picker and Tab's cycle (not hidden ones).
+- **Skills:** directories with a `SKILL.md` (front matter `name`, `description`) in
+  `~/.config/lxa/skills/` and `.lxa/skills/`. Every agent with the `skill` tool sees the
+  names and descriptions in its system prompt; the tool gives the body and lists the
+  skill's other files (paths the agent can read). The built-in `lxa` skill (7.13) is
+  always there; a user or project skill named `lxa` replaces it.
+- **Commands:** `commands/NAME.md` (front matter `description`, `agent`) whose body is a
+  prompt template: `$ARGUMENTS` is what follows the name, `$1`, `$2` ... its words. They
+  appear in `/` completion, `/help` and the command palette, and run as a prompt to the
+  agent in view. `agent:` naming a primary agent switches to it first; naming a subagent
+  asks the agent in view to hand the work to it with the task tool.
+- All three are read with the config, so live reload (3.4) watches their directories and
+  a new file is there at the next prompt.
+- `AGENTS.md` (or `CLAUDE.md`) at the project root goes into the system prompt.
 
 ## 8. Agents, tools and messages
 
@@ -1181,6 +1199,26 @@ repository.
 - Restoring means comparing two trees (`diff-tree --name-status`), checking out the
   changed and deleted files from the old tree, and removing the files added since.
 - All of this runs in child processes, so it costs lxa no memory.
+
+**Built first (2026-12-04, the user's request): `/undo`, `/redo` and `/timeline`, for the
+conversation only.** Files are not restored (the user often does not care about them;
+snapshots below come later).
+- `/undo` (the main agent's view, the agent not working: Esc Esc first) makes a branch
+  row of the main agent before its last user prompt, supersedes the old row, and puts
+  the prompt's text back in the editor. No entry moves or is deleted (the append-only
+  triggers stay): the branch reads its base's entries up to the cut (`chain()`), and the
+  old turns stay readable and searchable on the superseded row. Subagents whose task
+  call came before the prompt, queued mail, and jobs started before it move to the
+  branch; subagents and jobs from the undone turns are stopped. A stopped agent stays
+  stopped (its held prompts stay held). `agent.first_id` keeps the branch in its
+  agent's place in the session's list.
+- `/redo`, while the branch has nothing of its own, makes the base the live row again
+  (again and again, back through a run of undos) and clears the editor if it still
+  holds the undone prompt. After a new prompt there is nothing to redo.
+- `/timeline` lists the user's prompts, newest first, with how long ago; Enter goes back
+  to before the chosen one, as `/undo` does.
+
+The full design, still to build:
 
 **Revert** (Message actions, then Revert, or `/undo` for the last prompt). As in OpenCode,
 it is staged first and committed later:

@@ -64,6 +64,7 @@ CREATE TABLE agent (
     base_agent INTEGER,
     base_seq INTEGER,
     superseded_by INTEGER,
+    first_id INTEGER NOT NULL DEFAULT 0,
     def_name TEXT NOT NULL,
     model TEXT NOT NULL,
     variant TEXT NOT NULL DEFAULT '',
@@ -269,6 +270,10 @@ fn (s: &Store) migrate(): Result[Unit, Error] {
             // title_source joined version 1 late; a database made before has no such column.
             if (try queryInt(db, "SELECT count(*) FROM pragma_table_info('session') WHERE name = 'title_source'", &[])) == 0 {
                 try db.exec("ALTER TABLE session ADD COLUMN title_source TEXT NOT NULL DEFAULT ''")
+            }
+            // And first_id (undo's branches keep their agent's place).
+            if (try queryInt(db, "SELECT count(*) FROM pragma_table_info('agent') WHERE name = 'first_id'", &[])) == 0 {
+                try db.exec("ALTER TABLE agent ADD COLUMN first_id INTEGER NOT NULL DEFAULT 0")
             }
             // So did the job table (background commands).
             try db.exec("CREATE TABLE IF NOT EXISTS job (id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL, " +
@@ -577,7 +582,9 @@ pub fn (s: &Store) agent(id: int): Result[Agent, Error] {
 
 // The agents of a session, oldest first (the main agent is the first).
 pub fn sessionAgents(db: &sqlite.Db, session: int): Result[[]Agent, Error] {
-    var st = try db.query("SELECT " + AGENT_COLS + " WHERE session_id = ? AND superseded_by IS NULL ORDER BY id",
+    // A branch (undo) sorts where its agent's first row did.
+    var st = try db.query("SELECT " + AGENT_COLS + " WHERE session_id = ? AND superseded_by IS NULL " +
+        "ORDER BY CASE WHEN first_id = 0 THEN id ELSE first_id END",
         &[V.Int(session)])
     var out: []Agent = []
     while try st.step() { append(mut &out, try agentOf(&st)) }
@@ -948,6 +955,8 @@ fn readEntry(st: &sqlite.Stmt): Result[lxa_core.Entry, Error] {
 type Piece = value record { agent: int; lo: int; hi: int }
 
 fn chain(db: &sqlite.Db, agent: int): Result[[]Piece, Error] {
+    // Each base holds entries up to the lowest cut below it (two undos in a
+    // row cut a branch of a branch).
     var rev: []Piece = []
     var a = agent
     var hi = 9223372036854775807
@@ -959,7 +968,7 @@ fn chain(db: &sqlite.Db, agent: int): Result[[]Piece, Error] {
         let baseSeq = try st.int(1)
         append(mut &rev, Piece{agent: a, lo: if base > 0 { baseSeq + 1 } else { 0 }, hi: hi})
         a = base
-        hi = baseSeq
+        if baseSeq < hi { hi = baseSeq }
         depth += 1
     }
     var out: []Piece = []
@@ -1444,4 +1453,55 @@ pub fn (s: &Store) projectOf(session: int): Result[int, Error] {
     return s.use(fn(db: &sqlite.Db): Result[int, Error] {
         return queryInt(db, "SELECT project_id FROM session WHERE id = ?", &[V.Int(session)])
     })
+}
+
+// ---- undo and the timeline (design 10)
+
+// A branch of agent that holds its transcript before entry `prompt` (a user
+// prompt), and takes the agent's place: the old row is superseded and stays
+// readable and searchable. Entries are never moved or deleted. The
+// agent's subagents started before the prompt, its queued mail and its
+// jobs started before the prompt move to the branch. The new row's id.
+pub fn branchBefore(db: &sqlite.Db, agent: int, prompt: int): Result[int, Error] {
+    var st = try db.query("SELECT seq, segment FROM entry WHERE id = ?", &[V.Int(prompt)])
+    if !(try st.step()) { return Err(sqlite.Error{code: 1, state: "", msg: $"no entry {prompt}"}) }
+    let seq = try st.int(0)
+    let seg = try st.int(1)
+    let a = try agentRow(db, agent)
+    let state = if a.state == lxa_core.AgentState.Stopped { "stopped" } else { "idle" }
+    try db.run("INSERT INTO agent(session_id, parent_id, label, base_agent, base_seq, superseded_by, first_id, def_name, model, " +
+        "variant, color, state, segment, draft, parent_call, background, context_tokens, prompt_tokens, prompt_seq, replies, " +
+        "definition, tokens_in, tokens_out, cost, created, updated) " +
+        "SELECT session_id, parent_id, label, id, ?, NULL, CASE WHEN first_id = 0 THEN id ELSE first_id END, def_name, model, " +
+        "variant, color, ?, ?, '', parent_call, background, 0, 0, 0, replies, definition, tokens_in, tokens_out, cost, created, ? " +
+        "FROM agent WHERE id = ?", &[V.Int(seq - 1), txt(state), V.Int(seg), V.Int(now()), V.Int(agent)])
+    let b = db.lastInsertId()
+    try db.run("UPDATE agent SET superseded_by = ? WHERE id = ?", &[V.Int(b), V.Int(agent)])
+    // Subagents whose task call came before the prompt (entry ids grow with time).
+    try db.run("UPDATE agent SET parent_id = ? WHERE parent_id = ? AND superseded_by IS NULL AND parent_call != '' AND EXISTS " +
+        "(SELECT 1 FROM entry e WHERE e.call_id = agent.parent_call AND e.kind = 'tool_call' AND e.id < ? AND e.agent_id IN " +
+        "(SELECT id FROM agent x WHERE x.session_id = ? AND x.label = ? AND x.parent_id = ?))",
+        &[V.Int(b), V.Int(agent), V.Int(prompt), V.Int(a.session), txt(&a.label), V.Int(a.parent)])
+    try db.run("UPDATE inbox SET to_agent = ? WHERE to_agent = ? AND delivered_entry IS NULL", &[V.Int(b), V.Int(agent)])
+    try db.run("UPDATE job SET agent_id = ? WHERE agent_id = ? AND entry_id < ?", &[V.Int(b), V.Int(agent), V.Int(prompt)])
+    return Ok(b)
+}
+
+// Redo: when agent is a branch with nothing of its own yet, its base takes
+// its place again (with the subagents, mail and jobs). The base's id, or 0
+// when there is nothing to redo.
+pub fn unbranch(db: &sqlite.Db, agent: int): Result[int, Error] {
+    var st = try db.query("SELECT coalesce(base_agent, 0) FROM agent WHERE id = ?", &[V.Int(agent)])
+    if !(try st.step()) { return Ok(0) }
+    let base = try st.int(0)
+    if base == 0 { return Ok(0) }
+    let own = try queryInt(db, "SELECT count(*) FROM entry WHERE agent_id = ?", &[V.Int(agent)])
+    let sup = try queryInt(db, "SELECT coalesce(superseded_by, 0) FROM agent WHERE id = ?", &[V.Int(base)])
+    if own > 0 || sup != agent { return Ok(0) }
+    try db.run("UPDATE agent SET superseded_by = NULL WHERE id = ?", &[V.Int(base)])
+    try db.run("UPDATE agent SET superseded_by = ? WHERE id = ?", &[V.Int(base), V.Int(agent)])
+    try db.run("UPDATE agent SET parent_id = ? WHERE parent_id = ?", &[V.Int(base), V.Int(agent)])
+    try db.run("UPDATE inbox SET to_agent = ? WHERE to_agent = ? AND delivered_entry IS NULL", &[V.Int(base), V.Int(agent)])
+    try db.run("UPDATE job SET agent_id = ? WHERE agent_id = ?", &[V.Int(base), V.Int(agent)])
+    return Ok(base)
 }

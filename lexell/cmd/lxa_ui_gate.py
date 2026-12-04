@@ -348,6 +348,68 @@ expect-exit 0
 """])
 
 
+# /undo, /redo and /timeline (design 10): a prompt is interrupted with Esc
+# Esc, /undo takes it back into the editor, /redo puts it back, and the
+# timeline goes back to the first prompt.
+CASES["undo-timeline"] = ({"agents": {"build": [
+    {"text": "The first answer."},
+    {"text": "A long reply to a rubbish prompt, streaming slowly so that the test can interrupt it.",
+     "chunks": 30, "delay_ms": 150}]}, "titles": {"build": [{"text": "Undo and timeline"}]}},
+    [START + """
+run $DIR/run.sh
+wait-idle
+type first prompt
+key enter
+expect-text The first answer.
+wait-idle
+type rubbish prompt
+key enter
+expect-text A long reply
+key esc
+key esc
+expect-text ⊘ interrupted
+wait-idle
+type /undo
+key enter
+expect-text rubbish prompt
+expect-no-text A long reply
+expect-text Files are unchanged
+snap undone
+key ctrl+u
+type /redo
+key enter
+expect-text A long reply
+expect-text Put back.
+snap redone
+type /timeline
+key enter
+expect-text Timeline
+expect-text rubbish prompt
+expect-text first prompt
+expect-no-text /redo
+snap timeline
+key down
+key enter
+expect-no-text The first answer.
+expect-text first prompt
+snap timeline-back
+key ctrl+u
+type second try
+key enter
+# The interrupted request was not counted, so the slow reply comes again, in full.
+expect-text second try
+sleep 5000
+expect-text so that the test can interrupt it.
+expect-no-text first prompt
+wait-idle
+snap second
+key ctrl+c
+key ctrl+c
+key ctrl+c
+expect-exit 0
+"""])
+
+
 def build(work):
     exe = os.path.join(work, "lxa")
     r = subprocess.run([LXLC, os.path.join(HERE, "lxa.lxl"), "-O", "-o", exe], capture_output=True, text=True)
