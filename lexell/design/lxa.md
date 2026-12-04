@@ -94,7 +94,6 @@ providers:
     name: Shifter (780M)
     api: chat                     # chat (Chat Completions) | responses | anthropic
     base_url: http://127.0.0.1:8000/v1
-    reasoning_field: reasoning_content
     models:
       qwen3.6-35b-a3b-sq4:
         name: Qwen3.6-35B-A3B SQ4
@@ -105,10 +104,20 @@ providers:
           top_p: 0.95
           top_k: 20
           min_p: 0.0
+        thinking:                 # section 3.3
+          style: qwen             # on or off only: enable_thinking
+          default: high
+          preserve: true          # earlier thinking sent back and kept (preserve_thinking)
+          levels:                 # extra params at a level, merged last
+            off: { temperature: 0.7, top_p: 0.8, presence_penalty: 1.5 }
         variants:                 # each overrides params; Ctrl+X V picks one
           coding: {}
           general: { temperature: 1.0, presence_penalty: 1.5 }
-          no-thinking: { enable_thinking: false, temperature: 0.7, top_p: 0.8 }
+      qwen4-35b-a3b-shi4:
+        name: Qwen 4 35B-A3B SHI4
+        context: 204800
+        output: 16384
+        thinking: { style: effort, default: high, preserve: true }
 
   deepseek:
     name: DeepSeek
@@ -121,6 +130,7 @@ providers:
         context: 1048576
         output: 393216
         price: { input: 0.15, cached: 0.003, output: 0.60 }   # USD per million tokens
+        thinking: { style: deepseek, default: high, preserve: true }
       deepseek-v4-pro:
         name: DeepSeek V4 Pro
         context: 1048576
@@ -133,6 +143,7 @@ providers:
 2. the model's `params`
 3. the chosen variant
 4. the agent definition's `params`
+5. the thinking level's translation and its `levels:` extras (section 3.3)
 
 `temperature`, `top_p`, `top_k` and `max_tokens` are checked: they must be numbers in
 range. Every other key (`min_p`, `presence_penalty`, `repetition_penalty`,
@@ -147,6 +158,57 @@ file under `ui:`, `session:` and `keys:`. The settings dialog writes them back w
 - `lxa config import-opencode` writes the `provider` block of `opencode.json` out as
   YAML.
 - `lxa config check` reports unknown keys, bad values and keys that cannot be found.
+
+### 3.3 Thinking levels, and preserved thinking
+
+**One scale for every model.** lxa has five thinking levels: `off`, `low`, `medium`,
+`high`, `xhigh`. A model's `thinking.style` says how a level becomes request parameters.
+The translations live in `lxa_provider`:
+
+| style | off | low | medium | high | xhigh | for |
+|---|---|---|---|---|---|---|
+| `effort` | `reasoning_effort: none` | `low` | `medium` | `high` | `xhigh` | OpenAI Chat; Shifter's Qwen 4 and Inkling (Shifter maps these names onto each model's own) |
+| `deepseek` | `thinking: {type: disabled}` | enabled, `reasoning_effort: low` | enabled, `high` | enabled, `high` | enabled, `max` | DeepSeek V4 |
+| `qwen` | `chat_template_kwargs: {enable_thinking: false}` | on | on | on | on | Qwen 3.6 (thinking is on or off) |
+| `responses` | `reasoning: {effort: none}` | `low` | `medium` | `high` | `xhigh` | the Responses API (with `summary: auto`) |
+| `none` | | | | | | a model with no thinking control |
+
+- A style that has fewer distinct levels shows only those. `qwen` shows `off` and `high`;
+  asking for `medium` gives the nearest level that exists.
+- `levels:` adds parameters at any level, merged after the translation. Qwen's
+  recommended sampling without thinking is an example (temperature 0.7, top_p 0.8,
+  presence_penalty 1.5). `levels:` can also replace a level's translation outright with
+  `{replace: {...}}`, for a server that spells things its own way.
+- `default:` is the model's starting level. An agent definition can set `thinking: low`
+  (an explore subagent, say). The session's choice wins over both.
+- **Ctrl+T** cycles the levels the model has. The footer shows the level next to the
+  model ("qwen3.6 · high"), and the command palette has a "Thinking level" `Select`.
+- Variants stay for everything else (sampler presets such as `coding` and `general`).
+  OpenCode's `no-thinking` variant becomes the level `off`, and
+  `lxa config import-opencode` translates such variants into `thinking:` blocks.
+
+**Preserved thinking.** Thinking models reason better, and serve faster, when their
+earlier thinking is sent back.
+- With `thinking.preserve: true`, every earlier assistant message carries its thinking in
+  `thinking.field` (default `reasoning_content`). A message with none carries `""`, since
+  DeepSeek wants the field on every assistant message.
+- For `qwen` and `effort` styles it also sends `chat_template_kwargs: {preserve_thinking:
+  true}`, so the template keeps the earlier `<think>` blocks instead of stripping them.
+  Shifter keeps them by default anyway (`--no-preserve-thinking` turns that off), and
+  vLLM and llama.cpp serve Qwen 3.6's template the same way.
+- The prompt is then exactly the last request plus what came after, so the server's
+  prefix cache (KV cache) is reused on every turn. Without it, the template rewrites the
+  previous turn each time the user speaks, and the whole tail is processed again.
+- This is what the user's OpenCode setup does: `compatibility.reasoningField:
+  reasoning_content` makes OpenCode send reasoning on every assistant message, and Shifter
+  preserves it.
+- With `preserve: false`, thinking is sent back only within the current tool loop (the
+  assistant messages after the last user message). DeepSeek and Qwen need at least that
+  while they call tools.
+- The default is `true` for `deepseek`, `qwen` and `effort`, and `false` for `responses`
+  (that API carries its own encrypted reasoning items).
+- The cost is context: preserved thinking fills the window faster. Compaction's pruning
+  step (section 9.2) also drops the thinking of turns outside the verbatim tail.
 
 ### 3.2 API keys
 
@@ -870,16 +932,16 @@ compaction:
   keep: 15000         # tokens of recent conversation kept verbatim
   prune: true         # first try leaving old tool outputs out of the request
   model: ""           # a model ref to summarize with; empty = the agent's own model (uses its cache)
-  variant: ""         # the agent's own model with this variant, e.g. a lower thinking level
+  variant: ""         # the agent's own model with this variant
+  thinking: ""        # the thinking level for summaries (section 3.3), e.g. off or low
 ```
 
-`variant` is the usual choice: the same model, so the same prompt cache, with a different
-thinking level for the summary. For example, Qwen's `no-thinking` or `low`, or DeepSeek or
-an OpenAI model at a lower `reasoning_effort`. A variant only changes request parameters,
-not the messages. With Qwen, `enable_thinking: false` changes only the end of the rendered
-prompt, so the cached prefix still matches. If both are set, `model` wins and `variant`
-applies to it. `/compact` takes the same as options: `/compact --variant no-thinking
-[instructions]`.
+`thinking` is the usual choice: the same model at a lower thinking level for the summary
+(`compaction: {thinking: off}`). A level only changes request parameters, not the
+messages. With Qwen, `enable_thinking: false` changes only the end of the rendered prompt,
+so the cached prefix still matches. `variant` can change other parameters as well. If
+`model` is set, `variant` and `thinking` apply to that model. `/compact` takes the same as
+options: `/compact --thinking off [instructions]`, or `--variant NAME`, or `--model REF`.
 
 Setting `model` to a cloud model would send a local session's text to that provider, so
 `lxa config check` warns when a local provider's agents compact with a remote model.
