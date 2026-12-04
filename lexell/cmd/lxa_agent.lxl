@@ -1428,7 +1428,7 @@ fn (rt: &Runtime) calls(agent: int, ids: &[]int): bool {
             continue
         }
         // The tools of the runtime itself run here, each in one transaction.
-        if c.name == "plan" || c.name == "send" || c.name == "task" {
+        if c.name == "plan" || c.name == "send" || c.name == "task" || c.name == "agents" || c.name == "stop" {
             if !rt.special(agent, &su, &c, &args) { return false }
             continue
         }
@@ -1498,7 +1498,47 @@ fn (rt: &Runtime) special(agent: int, su: &Setup, c: &Call, args: &json.Json): b
     let ir = rt.store.indexReasoning
     var started = 0
     var mailTo = 0
+    var stopNow = 0
     let r = rt.store.tx(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
+        if c.name == "agents" {
+            let text = try agentsList(db, agent, su.a.session, lxa_tools.argBool(args, "all"))
+            let _ra = try commitOut(db, agent, c, &lxa_tools.ok(text), "done", ir)
+            return Ok(Unit{})
+        }
+        if c.name == "stop" {
+            let label = lxa_tools.argStr(args, "agent")
+            let mode = lxa_tools.argStr(args, "mode")
+            let reason = lxa_tools.argStr(args, "reason")
+            let target = try lxa_store.agentByLabel(db, su.a.session, &label)
+            var problem = ""
+            if target == 0 { problem = "there is no agent " + label }
+            else if !(try descendsFrom(db, target, agent)) { problem = label + " is not one of your subagents" }
+            if len(problem) > 0 {
+                let _rb = try commitOut(db, agent, c, &lxa_tools.fail(problem), "error", ir)
+                return Ok(Unit{})
+            }
+            let ta = try lxa_store.agentRow(db, target)
+            if ta.state != lxa_core.AgentState.Running && ta.state != lxa_core.AgentState.Waiting {
+                let _rc = try commitOut(db, agent, c, &lxa_tools.ok(label + " is not running (it is " + ta.state.toStr() +
+                    "); nothing to stop"), "done", ir)
+                return Ok(Unit{})
+            }
+            let why = if len(reason) > 0 { " (" + reason + ")" } else { "" }
+            if mode == "wrap_up" {
+                let _rd = try lxa_store.queueMail(db, target, &su.a.label, &("[stop" + why + "] Finish the step you are on, " +
+                    "start nothing new, and end now with your report: what you did, what you found, and what is left."), "next_step")
+                let _re = try commitOut(db, agent, c, &lxa_tools.ok("asked " + label + " to wrap up; its report will come to you " +
+                    (if ta.background { "as a message" } else { "as its task's result" })), "done", ir)
+                mailTo = target
+                return Ok(Unit{})
+            }
+            let sofar = try lastText(db, target)
+            let _rf = try commitOut(db, agent, c, &lxa_tools.ok("stopped " + label + why + ": its stream is cancelled and its commands " +
+                "are ended; its transcript keeps what it did (history_read)." + (if len(sofar) > 0 { " Its last words: " + sofar } else { "" })),
+                "done", ir)
+            stopNow = target
+            return Ok(Unit{})
+        }
         if c.name == "plan" {
             var n = 0
             match args.get("stages") { Some(s) { n = len(s.items()) } None {} }
@@ -1573,6 +1613,7 @@ fn (rt: &Runtime) special(agent: int, su: &Setup, c: &Call, args: &json.Json): b
         rt.bus.publish(lxa_core.Event.InboxChanged{agent: mailTo})
         rt.poke(mailTo)
     }
+    if stopNow != 0 { rt.interrupt(stopNow) }
     if started != 0 {
         let a = rt.store.agent(started)
         match a {
@@ -1582,6 +1623,88 @@ fn (rt: &Runtime) special(agent: int, su: &Setup, c: &Call, args: &json.Json): b
         rt.poke(started)
     }
     return true
+}
+
+// ---- agents and stop: what the subagents are doing, and stopping one
+
+// Whether agent is a subagent (at any depth) of ancestor.
+fn descendsFrom(db: &sqlite.Db, agent: int, ancestor: int): Result[bool, lxa_store.Error] {
+    var up = (try lxa_store.agentRow(db, agent)).parent
+    var depth = 0
+    while up != 0 && depth < 64 {
+        if up == ancestor { return Ok(true) }
+        up = (try lxa_store.agentRow(db, up)).parent
+        depth += 1
+    }
+    return Ok(false)
+}
+
+// An agent's last reply text, cut to 300 bytes ("" when it has none).
+fn lastText(db: &sqlite.Db, agent: int): Result[str, lxa_store.Error] {
+    let id = try lxa_store.queryInt(db, "SELECT coalesce(max(id), 0) FROM entry WHERE agent_id = ? AND role = 'assistant' AND kind = 'text'",
+        &[sqlite.Value.Int(agent)])
+    if id == 0 { return Ok("") }
+    return Ok(match lxa_store.decodePart(&(try lxa_store.queryText(db, "SELECT data FROM entry WHERE id = ?", &[sqlite.Value.Int(id)]))) {
+        lxa_core.Part.Text(t) { lxa_store.cutUtf8(&strings.trim(&t), 300) }
+        else { "" }
+    })
+}
+
+// What an agent is doing now, from its newest entry.
+fn doingNow(db: &sqlite.Db, agent: int, state: lxa_core.AgentState): Result[str, lxa_store.Error] {
+    if state != lxa_core.AgentState.Running && state != lxa_core.AgentState.Waiting { return Ok("") }
+    if state == lxa_core.AgentState.Waiting { return Ok("waiting for the user's answer") }
+    let id = try lxa_store.queryInt(db, "SELECT coalesce(max(id), 0) FROM entry WHERE agent_id = ? AND kind = 'tool_call' AND status = 'running'",
+        &[sqlite.Value.Int(agent)])
+    if id > 0 {
+        return Ok(match lxa_store.decodePart(&(try lxa_store.queryText(db, "SELECT data FROM entry WHERE id = ?", &[sqlite.Value.Int(id)]))) {
+            lxa_core.Part.ToolCall(_, name, cargs) { "running " + lxa_store.callLine(&name, &cargs) }
+            else { "working" }
+        })
+    }
+    return Ok("waiting for the model")
+}
+
+// The agents tool's text: one block per subagent of agent (or of the session).
+fn agentsList(db: &sqlite.Db, agent: int, session: int, all: bool): Result[str, lxa_store.Error] {
+    var ids: []int = []
+    var st = if all { try db.query("SELECT id FROM agent WHERE session_id = ? AND parent_id != 0 AND superseded_by IS NULL ORDER BY id",
+        &[sqlite.Value.Int(session)]) } else {
+        try db.query("SELECT id FROM agent WHERE parent_id = ? AND superseded_by IS NULL ORDER BY id", &[sqlite.Value.Int(agent)]) }
+    while try st.step() { append(mut &ids, try st.int(0)) }
+    if len(ids) == 0 { return Ok(if all { "this session has no subagents" } else { "you have no subagents" }) }
+    let now = time.unixSeconds()
+    var out = ""
+    for id in ids {
+        let a = try lxa_store.agentRow(db, id)
+        var what = ""
+        let ce = try lxa_store.callEntry(db, a.parent, &a.parentCall)
+        if ce > 0 {
+            match lxa_store.decodePart(&(try lxa_store.queryText(db, "SELECT data FROM entry WHERE id = ?", &[sqlite.Value.Int(ce)]))) {
+                lxa_core.Part.ToolCall(_, _, cargs) {
+                    what = lxa_tools.argStr(&json.parse(&cargs).unwrapOr(json.null()), "description")
+                }
+                else {}
+            }
+        }
+        let first = try lxa_store.queryInt(db, "SELECT coalesce(min(created), 0) FROM entry WHERE agent_id = ?", &[sqlite.Value.Int(id)])
+        let last = try lxa_store.queryInt(db, "SELECT coalesce(max(created), 0) FROM entry WHERE agent_id = ?", &[sqlite.Value.Int(id)])
+        let running = a.state == lxa_core.AgentState.Running || a.state == lxa_core.AgentState.Waiting
+        let secs = if first == 0 { 0 } else if running { now - first } else { last - first }
+        let queued = len(try lxa_store.waitingMail(db, id))
+        if len(out) > 0 { out += "\n\n" }
+        out += $"{a.label} ({a.def}, {if a.background { "background" } else { "foreground" }}): {a.state.toStr()}, " + (if secs < 60 { "under a minute" } else { $"{secs / 60} min" }) + ", " +
+            $"{a.replies} step{if a.replies == 1 { "" } else { "s" }}" + (if queued > 0 { $", {queued} message(s) waiting for it" } else { "" })
+        if all && a.parent != agent { out += $"; started by {(try lxa_store.agentRow(db, a.parent)).label}" }
+        if len(what) > 0 { out += "\n  task: " + what }
+        let doing = try doingNow(db, id, a.state)
+        if len(doing) > 0 { out += "\n  now: " + doing }
+        if !running {
+            let rep = try lastText(db, id)
+            if len(rep) > 0 { out += "\n  report: " + rep }
+        }
+    }
+    return Ok(out)
 }
 
 // ---- wait (decision R9)

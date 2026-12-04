@@ -937,6 +937,21 @@ lands with its golden files (layer 1) and at least one tuidrive script (layer 2)
   - `bash`, in its own process group
   - `plan` (the stages behind the summary view, section 7.7), `skill`
   - `task` (start a subagent; foreground or `background: true`), `send`, `wait`
+  - `agents` and `stop`, so the agent sees and manages what it started (the user's
+    request, 2026-12-04):
+    - `agents` lists the caller's subagents (`all: true` for the whole session). Each one
+      shows its label, kind, foreground or background, state, time running ("under a
+      minute", "N min"), steps, messages waiting for it, its task, what it is doing now
+      (the running call, waiting for the model, or waiting for the user), and its report
+      once it has ended.
+    - `stop(agent, mode, reason)` works on any subagent below the caller. `now` (the
+      default) is the user's Esc Esc: the stream is cancelled, commands get SIGTERM then
+      SIGKILL, finished work is kept, the subagent's own subagents stop too, and the
+      result quotes its last words. `wrap_up` sends `[stop (reason)] Finish the step you
+      are on, start nothing new, and end now with your report`; the report then arrives
+      the usual way (the task's result, or a message for a background one). Stopping an
+      agent that has ended is a no-op that says so.
+    - `send` is how the caller redirects a subagent without stopping it.
   - `history_search`, `history_read`
   Arguments are checked against the schema before a tool runs; a bad call gets an error
   result.
