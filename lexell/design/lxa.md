@@ -990,6 +990,15 @@ lands with its golden files (layer 1) and at least one tuidrive script (layer 2)
 - **Tools:**
   - files and search: `read`, `write`, `edit` (exact, unique replace), `glob`, `grep`,
     `list`
+  - The file tools walk the tree on the agent's task, which lets the screen and other
+    agents run at each directory and stops when interrupted. A walk that never parked
+    froze the screen for 20 s when a model globbed `**/*shifter*` from the home directory
+    (2026-12-04). Like OpenCode's glob (`rg --files`), `glob`:
+    - starts at the pattern's leading directories (`src/lib` for `src/lib/**/*.c`)
+    - skips hidden files unless `hidden: true` is given or the pattern names one
+      (`.github/**`)
+    - gives 100 matches by default (`limit`, at most 2000) and says when there were more
+    - gives up after looking at 200,000 paths and says how to narrow the search
   - `bash`, in its own process group
   - `plan` (the stages behind the summary view, section 7.7), `skill`
   - `task` (start a subagent; foreground or `background: true`), `send`, `wait`
