@@ -1,0 +1,275 @@
+// openai_responses: OpenAI's Responses API (POST /responses), streamed,
+// over lib/openai's client: the same Config, Message, Tool, Param, retries,
+// timeouts and cancellation, and the same Delta output as Chat Completions.
+// OpenAI's own models (gpt-6.x) are served this way.
+//
+//     let c = openai.newClient(openai.config("https://api.openai.com/v1", &key))
+//     let msgs: []openai.Message = [openai.user("Say hi")]
+//     var st = try openai_responses.stream(&c, "gpt-6.2-sol", "Be brief.", &msgs, &[], &[], 0)
+//     ... st.next() as for openai.Client.stream
+//
+// The request: instructions (the system prompt), then input items written
+// straight from the borrowed messages: a message for each system, user and
+// assistant text; a function_call for each tool call of an assistant
+// message; a function_call_output for each tool message. Reasoning is not
+// sent back (OpenAI keeps it on its side, or drops it with store false).
+// Extra params go in as given ("store": false, "reasoning": {"effort": "high"}).
+//
+// The events, by their type field: output_text deltas are Text, reasoning
+// summary and reasoning text deltas are Reasoning (summary parts separated
+// by a blank line), a function_call item gives a ToolCall with its call_id
+// and name, numbered from 0 in the order the calls come, and its arguments
+// deltas follow. response.completed gives Usage and Finish: tool_calls when
+// the reply called a tool, else stop; response.incomplete gives length (or
+// its other reason); response.failed and error are errors of kind Server.
+import "json"
+import "openai"
+
+// The request body for model: instructions ("" for none), the messages as
+// input items, tools, max_output_tokens when maxTokens > 0, then params.
+pub fn requestBody(model: &str, instructions: &str, messages: &[openai.Message], tools: &[openai.Tool],
+        params: &[openai.Param], maxTokens: int): str {
+    var b = newBody(model, instructions)
+    for m in messages { b.add(m) }
+    return b.end(tools, params, maxTokens)
+}
+
+// A request body written message by message, as openai.Body.
+pub type Body = record {
+    w: json.ByteWriter
+    n: int
+}
+
+pub fn newBody(model: &str, instructions: &str): Body {
+    var w = json.newByteWriter(4096)
+    w.writeRaw("{\"model\":")
+    w.writeQuoted(model)
+    w.writeRaw(",\"stream\":true")
+    if len(instructions) > 0 {
+        w.writeRaw(",\"instructions\":")
+        w.writeQuoted(instructions)
+    }
+    w.writeRaw(",\"input\":[")
+    return Body{w: w, n: 0}
+}
+
+// Adds the input items of one message.
+pub fn (b: mut &Body) add(m: &openai.Message) {
+    if m.role == "tool" {
+        b.item()
+        b.w.writeRaw("{\"type\":\"function_call_output\",\"call_id\":")
+        b.w.writeQuoted(&m.toolCallId)
+        b.w.writeRaw(",\"output\":")
+        b.w.writeQuoted(&m.content)
+        b.w.writeByte('}')
+        return
+    }
+    if len(m.content) > 0 || len(m.toolCalls) == 0 {
+        b.item()
+        b.w.writeRaw("{\"role\":")
+        b.w.writeQuoted(&m.role)
+        b.w.writeRaw(",\"content\":")
+        b.w.writeQuoted(&m.content)
+        b.w.writeByte('}')
+    }
+    for tc in &m.toolCalls {
+        b.item()
+        b.w.writeRaw("{\"type\":\"function_call\",\"call_id\":")
+        b.w.writeQuoted(&tc.id)
+        b.w.writeRaw(",\"name\":")
+        b.w.writeQuoted(&tc.name)
+        b.w.writeRaw(",\"arguments\":")
+        b.w.writeQuoted(&tc.arguments)
+        b.w.writeByte('}')
+    }
+}
+
+fn (b: mut &Body) item() {
+    if b.n > 0 { b.w.writeByte(',') }
+    b.n += 1
+}
+
+// Ends the body: tools, max_output_tokens when maxTokens > 0, then params as given.
+pub fn (var b: Body) end(tools: &[openai.Tool], params: &[openai.Param], maxTokens: int): str {
+    b.w.writeByte(']')
+    if len(tools) > 0 {
+        b.w.writeRaw(",\"tools\":[")
+        for i in 0..len(tools) {
+            if i > 0 { b.w.writeByte(',') }
+            b.w.writeRaw("{\"type\":\"function\",\"name\":")
+            b.w.writeQuoted(&tools[i].name)
+            b.w.writeRaw(",\"description\":")
+            b.w.writeQuoted(&tools[i].description)
+            b.w.writeRaw(",\"parameters\":")
+            b.w.writeRaw(&tools[i].parameters)
+            b.w.writeByte('}')
+        }
+        b.w.writeByte(']')
+    }
+    if maxTokens > 0 {
+        b.w.writeRaw(",\"max_output_tokens\":")
+        b.w.writeInt(maxTokens)
+    }
+    for p in params {
+        b.w.writeByte(',')
+        b.w.writeQuoted(&p.name)
+        b.w.writeByte(':')
+        b.w.writeRaw(&p.json)
+    }
+    b.w.writeByte('}')
+    return b.w.toStr()
+}
+
+// Starts a streamed response of model to the messages, with instructions
+// as the system prompt, offering tools.
+pub fn stream(c: &openai.Client, model: &str, instructions: &str, messages: &[openai.Message],
+        tools: &[openai.Tool], params: &[openai.Param], maxTokens: int): Result[openai.Stream, openai.Error] {
+    return streamBody(c, requestBody(model, instructions, messages, tools, params, maxTokens))
+}
+
+// stream for a body written with newBody.
+pub fn streamBody(c: &openai.Client, body: str): Result[openai.Stream, openai.Error] {
+    return c.streamWith("/responses", body, Parser{calls: [], summaries: 0})
+}
+
+// ---------------------------------------------------------------- events
+
+// A function_call item: where it is in the output, and its number among the calls.
+type Call = value record {
+    output: int
+    gotArgs: bool
+}
+
+// The Responses API's events as deltas. calls holds the function_call
+// items seen, in order; a reply has few.
+type Parser = record {
+    calls: []Call
+    summaries: int     // reasoning summary parts begun
+}
+
+pub fn (p: mut &Parser) event(name: &str, data: &str, out: mut &[]openai.Delta): Result[bool, openai.Error] {
+    if data == "[DONE]" { return Ok(true) }
+    let j = match json.parse(data) {
+        Ok(v) { v }
+        Err(e) { return Err(openai.protocolError(&("an event is not JSON: " + e.toStr()))) }
+    }
+    var t = strOf(&j, "type")
+    if len(t) == 0 { t = name.clone() }
+    if t == "response.output_text.delta" || t == "response.refusal.delta" {
+        let d = strOf(&j, "delta")
+        if len(d) > 0 { append(out, openai.Delta.Text(d)) }
+    } else if t == "response.reasoning_summary_text.delta" || t == "response.reasoning_text.delta" {
+        let d = strOf(&j, "delta")
+        if len(d) > 0 { append(out, openai.Delta.Reasoning(d)) }
+    } else if t == "response.reasoning_summary_part.added" {
+        if p.summaries > 0 { append(out, openai.Delta.Reasoning("\n\n")) }
+        p.summaries += 1
+    } else if t == "response.output_item.added" {
+        match j.get("item") {
+            Some(item) {
+                if strOf(item, "type") == "function_call" {
+                    let index = len(p.calls)
+                    let args = strOf(item, "arguments")
+                    append(mut &p.calls, Call{output: intOf(&j, "output_index"), gotArgs: len(args) > 0})
+                    append(out, openai.Delta.ToolCall{index: index, id: strOf(item, "call_id"), name: strOf(item, "name"), arguments: args})
+                }
+            }
+            None {}
+        }
+    } else if t == "response.function_call_arguments.delta" {
+        let i = p.call(intOf(&j, "output_index"))
+        if i < 0 { return Err(openai.protocolError("arguments for a function call that never began")) }
+        let d = strOf(&j, "delta")
+        if len(d) > 0 {
+            p.calls[i].gotArgs = true
+            append(out, openai.Delta.ToolCall{index: i, id: "", name: "", arguments: d})
+        }
+    } else if t == "response.function_call_arguments.done" {
+        // A server that sends the arguments only whole, here.
+        let i = p.call(intOf(&j, "output_index"))
+        if i >= 0 && !p.calls[i].gotArgs {
+            p.calls[i].gotArgs = true
+            append(out, openai.Delta.ToolCall{index: i, id: "", name: "", arguments: strOf(&j, "arguments")})
+        }
+    } else if t == "response.completed" || t == "response.incomplete" {
+        match j.get("response") {
+            Some(r) {
+                match r.get("usage") {
+                    Some(u) { if u.isObject() { append(out, usageOf(u)) } }
+                    None {}
+                }
+                var why = if len(p.calls) > 0 { "tool_calls" } else { "stop" }
+                if t == "response.incomplete" {
+                    why = "length"
+                    match r.get("incomplete_details") {
+                        Some(d) {
+                            let reason = strOf(d, "reason")
+                            if len(reason) > 0 && reason != "max_output_tokens" { why = reason }
+                        }
+                        None {}
+                    }
+                }
+                append(out, openai.Delta.Finish(why))
+            }
+            None { append(out, openai.Delta.Finish(if len(p.calls) > 0 { "tool_calls" } else { "stop" })) }
+        }
+        return Ok(true)
+    } else if t == "response.failed" {
+        var msg = "the response failed"
+        match j.get("response") {
+            Some(r) {
+                match r.get("error") {
+                    Some(e) { msg = errorText(e) }
+                    None {}
+                }
+            }
+            None {}
+        }
+        return Err(openai.serverError(&msg))
+    } else if t == "error" {
+        return Err(openai.serverError(&(errorText(&j))))
+    }
+    return Ok(false)
+}
+
+// The number of the call at output index output, or -1.
+fn (p: &Parser) call(output: int): int {
+    for i in 0..len(p.calls) { if p.calls[i].output == output { return i } }
+    return -1
+}
+
+fn usageOf(u: &json.Json): openai.Delta {
+    var cached = 0
+    match u.get("input_tokens_details") {
+        Some(d) { cached = intOf(d, "cached_tokens") }
+        None {}
+    }
+    var reasoning = 0
+    match u.get("output_tokens_details") {
+        Some(d) { reasoning = intOf(d, "reasoning_tokens") }
+        None {}
+    }
+    return openai.Delta.Usage{input: intOf(u, "input_tokens"), output: intOf(u, "output_tokens"), cached: cached, reasoning: reasoning}
+}
+
+// "message (code)" of an error object, or its JSON text.
+fn errorText(e: &json.Json): str {
+    let m = strOf(e, "message")
+    if len(m) == 0 { return e.toStr() }
+    let code = strOf(e, "code")
+    return if len(code) > 0 { m + " (" + code + ")" } else { m }
+}
+
+fn strOf(j: &json.Json, k: &str): str {
+    return match j.get(k) {
+        Some(v) { v.asStr().unwrapOr("") }
+        None { "" }
+    }
+}
+
+fn intOf(j: &json.Json, k: &str): int {
+    return match j.get(k) {
+        Some(v) { v.asInt().unwrapOr(0) }
+        None { 0 }
+    }
+}

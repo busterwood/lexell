@@ -539,8 +539,23 @@ pub type Stream = record {
     pi: int
     done: bool
     idleMs: int
-    reasoningField: str
+    parser: box Parser
 }
+
+// Turns a reply's events into deltas. The Chat Completions one is built
+// in; lib/openai_responses has the Responses API's, and streamWith takes
+// any other.
+pub type Parser = interface {
+    // Adds the deltas of one event (its name, "" for none, and its data) to
+    // out. true when the event ends the reply.
+    fn (mut &Self) event(name: &str, data: &str, out: mut &[]Delta): Result[bool, Error]
+}
+
+// An error of kind Protocol (the reply makes no sense), for a Parser.
+pub fn protocolError(msg: &str): Error { return newError(Kind.Protocol, msg, false) }
+
+// An error of kind Server (the server reported a failure in the stream), for a Parser.
+pub fn serverError(msg: &str): Error { return newError(Kind.Server, msg, false) }
 
 // Starts a streamed completion of messages by model, offering tools, with
 // params added to the body and max_tokens when maxTokens > 0. Gives the
@@ -552,12 +567,18 @@ pub fn (c: &Client) stream(model: &str, messages: &[Message], tools: &[Tool], pa
 
 // stream for a body written with newBody (or requestBody).
 pub fn (c: &Client) streamBody(body: str): Result[Stream, Error] {
-    let rq = c.request("POST", "/chat/completions", body)
+    return c.streamWith("/chat/completions", body, ChatParser{reasoningField: c.cfg.reasoningField.clone()})
+}
+
+// Posts body to path (under baseUrl) and streams the reply's events
+// through parser, with this client's timeouts and retries.
+pub fn (c: &Client) streamWith(path: &str, body: str, parser: box Parser): Result[Stream, Error] {
+    let rq = c.request("POST", path, body)
     var attempts = 0
     let resp = try open(&c.hc, &rq, c.policy(), mut &attempts)
     return Ok(Stream{hc: c.hc.share(), rq: rq, p: c.policy(), attempts: attempts, given: false, resp: resp,
         dec: sse.newDecoder(), buf: array(16384, byte(0)), pending: [], pi: 0, done: false,
-        idleMs: c.cfg.idleTimeoutMs, reasoningField: c.cfg.reasoningField.clone()})
+        idleMs: c.cfg.idleTimeoutMs, parser: parser})
 }
 
 // The tries made so far (1 when the first one worked).
@@ -582,7 +603,14 @@ pub fn (s: mut &Stream) next(): Result[Option[Delta], Error] {
         if s.done { return Ok(None) }
         match s.dec.next() {
             Some(ev) {
-                try s.event(&ev.data)
+                match s.parser.event(&ev.name, &ev.data, mut &s.pending) {
+                    Ok(end) { if end { s.done = true } }
+                    Err(e) {
+                        var err = e
+                        err.attempts = s.attempts
+                        return Err(err)
+                    }
+                }
                 continue
             }
             None {}
@@ -641,22 +669,17 @@ fn seconds(ms: int): str {
     return ms.toStr() + " ms"
 }
 
-// Turns one event's data into deltas on s.pending.
-fn (s: mut &Stream) event(data: &str): Result[Unit, Error] {
-    if data == "[DONE]" {
-        s.done = true
-        return Ok(Unit{})
-    }
+// The Chat Completions events: each a chat.completion.chunk, or [DONE].
+type ChatParser = record { reasoningField: str }
+
+pub fn (p: mut &ChatParser) event(name: &str, data: &str, out: mut &[]Delta): Result[bool, Error] {
+    if data == "[DONE]" { return Ok(true) }
     let j = match json.parse(data) {
         Ok(v) { v }
-        Err(e) { return Err(newError(Kind.Protocol, &("an event is not JSON: " + e.toStr()), false)) }
+        Err(e) { return Err(protocolError(&("an event is not JSON: " + e.toStr()))) }
     }
     match j.get("error") {
-        Some(e) {
-            var err = newError(Kind.Server, &(if e.isObject() { errorText(e) } else { e.asStr().unwrapOr(e.toStr()) }), false)
-            err.attempts = s.attempts
-            return Err(err)
-        }
+        Some(e) { return Err(serverError(&(if e.isObject() { errorText(e) } else { e.asStr().unwrapOr(e.toStr()) }))) }
         None {}
     }
     match j.get("choices") {
@@ -664,13 +687,13 @@ fn (s: mut &Stream) event(data: &str): Result[Unit, Error] {
             if cs.size() > 0 {
                 let c0 = cs.item(0)
                 match c0.get("delta") {
-                    Some(d) { s.delta(d) }
+                    Some(d) { p.delta(d, out) }
                     None {}
                 }
                 match c0.get("finish_reason") {
                     Some(f) {
                         match f.asStr() {
-                            Some(r) { append(mut &s.pending, Delta.Finish(r)) }
+                            Some(r) { append(out, Delta.Finish(r)) }
                             None {}
                         }
                     }
@@ -681,17 +704,17 @@ fn (s: mut &Stream) event(data: &str): Result[Unit, Error] {
         None {}
     }
     match j.get("usage") {
-        Some(u) { if u.isObject() { append(mut &s.pending, usageOf(u)) } }
+        Some(u) { if u.isObject() { append(out, usageOf(u)) } }
         None {}
     }
-    return Ok(Unit{})
+    return Ok(false)
 }
 
-fn (s: mut &Stream) delta(d: &json.Json) {
-    let r = strField(d, &s.reasoningField)
-    if len(r) > 0 { append(mut &s.pending, Delta.Reasoning(r)) }
+fn (p: &ChatParser) delta(d: &json.Json, out: mut &[]Delta) {
+    let r = strField(d, &p.reasoningField)
+    if len(r) > 0 { append(out, Delta.Reasoning(r)) }
     let t = strField(d, "content")
-    if len(t) > 0 { append(mut &s.pending, Delta.Text(t)) }
+    if len(t) > 0 { append(out, Delta.Text(t)) }
     match d.get("tool_calls") {
         Some(tcs) {
             for i in 0..tcs.size() {
@@ -710,7 +733,7 @@ fn (s: mut &Stream) delta(d: &json.Json) {
                     }
                     None {}
                 }
-                append(mut &s.pending, Delta.ToolCall{index: index, id: strField(&tc, "id"), name: name, arguments: args})
+                append(out, Delta.ToolCall{index: index, id: strField(&tc, "id"), name: name, arguments: args})
             }
         }
         None {}
