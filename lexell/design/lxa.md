@@ -294,6 +294,40 @@ secret-tool lookup service lxa provider deepseek | wc -c
 
 Shifter needs no real key; its config keeps its placeholder.
 
+### 3.2a Signing in with a subscription (built 2026-12-04)
+
+As OpenCode does (`packages/core/src/plugin/provider/chatgpt.ts`, read 2026-12-04), a
+ChatGPT plan can stand in for an OpenAI API key: `lxa login chatgpt` (`cmd/lxa_signin.lxl`).
+- **The sign-in** is OpenAI's for third-party agents. The first one asks OpenAI to
+  register a client for the user under lxa's own name (`client_id=dynamic_agent_client`,
+  `agent_name_hint=lxa`); the callback on a loopback port (`127.0.0.1:PORT/auth/callback`)
+  says its id. PKCE (S256), state and nonce as usual; the scope includes
+  `chatgpt.tokens.use.direct` ("token sharing"), which the user must allow. Signing in
+  again reuses the account's client, with its email as the hint.
+- **The tokens** (access, refresh, expiry) are one keyring item, `service lxa signin
+  chatgpt`. Each request reads it; one with under 5 minutes left is refreshed first, and
+  a 401 refreshes it at once. One task refreshes at a time (a refresh token may be good
+  once). `lxa logout chatgpt` revokes the refresh token and removes the item.
+- **The ID token** gives the account's email; its issuer, audience, nonce and expiry are
+  checked. It came from the token endpoint over TLS, so its signature is not
+  (OpenID Connect Core 3.1.3.7).
+- **The account** (email, client id, and the models `GET /v1/models` lists for it:
+  visibility `list` and `supported_in_api`) is kept in `signin/chatgpt.json` in lxa's data
+  directory. Loading the config adds a provider `chatgpt` from it: the Responses API at
+  `https://api.openai.com/v1`, key `{signin: chatgpt}`, no prices (the plan pays). A
+  `chatgpt` provider in the config wins. `lxa login` never edits `config.yaml` (the YAML
+  writer keeps comments but not the user's alignment).
+- **Requests** carry `session-id`, `thread-id` and `x-client-request-id` (one per lxa
+  agent), which ChatGPT keys its prompt cache to. Errors whose code starts with
+  `subscription_sharing_` or `chatpass_` (the plan's limits) are not retried.
+- **Not done yet:** zstd request bodies (OpenCode sends them: ChatGPT refuses
+  uncompressed bodies over about 1 MiB), and sending reasoning back (`store: false` with
+  encrypted reasoning items).
+
+**Google:** OpenCode's "Sign in with Google (AI Ultra)" uses OpenCode's own
+Google-allowlisted OAuth client. lxa has no such client and does not borrow OpenCode's,
+so Gemini is used with an API key.
+
 ## 4. Storage: one SQLite database
 
 `~/.local/share/lxa/lxa.db`, opened in WAL mode with a busy timeout. There is one database

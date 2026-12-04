@@ -117,6 +117,11 @@ secret-tool store --label "lxa NAME" service lxa provider NAME
 ```
 
 Ask the user to run that themselves. Do not ask them to paste a key into the chat.
+
+**A ChatGPT plan instead of an OpenAI key:** the user runs `lxa login chatgpt` in a
+terminal (it opens the browser; they allow lxa to use their plan). lxa then has a
+provider `chatgpt` with the models their plan allows: `/model chatgpt/MODEL`. It needs no
+config; `lxa logout chatgpt` signs out. The tokens stay in the keyring.
 The `/connect` dialog does all of this too: provider, key, models.
 
 ## Agents

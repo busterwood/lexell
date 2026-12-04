@@ -1,0 +1,629 @@
+// lxa_signin: signing in with a subscription instead of an API key (design
+// 3.2a), as OpenCode does it (packages/core/src/plugin/provider/chatgpt.ts).
+//
+// ChatGPT: OpenAI's sign-in for third-party agents. The first sign-in asks
+// OpenAI to register a client for this user, under lxa's own name
+// (agent_name_hint), and the callback says its id; the user allows "token
+// sharing" in the browser. The tokens are for api.openai.com/v1 (the
+// Responses API), used within the ChatGPT plan's limits.
+//
+//     lxa login chatgpt     (startSignIn, then awaitCallback, finishSignIn)
+//
+// Where things are kept:
+// - the tokens (access, refresh, expiry): one keyring item, secret-tool's
+//   "service lxa signin chatgpt", never in a file, the database or a log
+// - the rest (the account's email, the client id, the account's models):
+//   signin/chatgpt.json in lxa's data directory, read with the config, which
+//   then has a provider chatgpt (lxa_config.load; the config's own wins)
+//
+// Access tokens are refreshed when they have under 5 minutes left
+// (accessToken), and at once after a 401 (force).
+import "json"
+import "http"
+import "url"
+import "net"
+import "crypto"
+import "proc"
+import "os"
+import "fs"
+import "io"
+import "time"
+import "task"
+import "strings"
+
+pub const CHATGPT = "chatgpt"
+// Where the ChatGPT tokens are good: the Responses API.
+pub const CHATGPT_BASE = "https://api.openai.com/v1"
+
+const ISSUER = "https://auth.openai.com"
+const AUTHORIZE_URL = "https://auth.openai.com/api/accounts/authorize"
+const TOKEN_URL = "https://auth.openai.com/api/accounts/oauth/token"
+const REVOKE_URL = "https://auth.openai.com/api/accounts/oauth/revoke"
+const SHARING_SCOPE = "chatgpt.tokens.use.direct"
+// The first sign-in registers a client for the user; OpenAI gives its id on the callback.
+const REGISTRATION_CLIENT = "dynamic_agent_client"
+const AGENT_NAME = "lxa"
+const USER_AGENT = "lxa"
+const REFRESH_MARGIN_MS = 300000
+
+// A sign-in's tokens (secret: the keyring only).
+pub type Tokens = record {
+    pub access: str
+    pub refresh: str
+    pub expires: int          // Unix ms; 0: no lifetime given
+}
+
+// What lxa keeps of a sign-in besides its tokens (signin/NAME.json).
+pub type Account = record {
+    pub clientId: str
+    pub email: str
+    pub models: []RemoteModel
+}
+
+// A model the account may use, from its /models list.
+pub type RemoteModel = record {
+    pub id: str
+    pub name: str
+    pub context: int
+    pub efforts: []str        // the reasoning efforts it takes ("low", "medium", ...)
+}
+
+// ---------------------------------------------------------------- files
+
+// lxa's data directory: beside $LXA_DB, else $XDG_DATA_HOME/lxa, else ~/.local/share/lxa.
+pub fn dataDir(): str {
+    let db = os.envOr("LXA_DB", "")
+    if len(db) > 0 { return fs.dirName(&db) }
+    let x = os.envOr("XDG_DATA_HOME", "")
+    if len(x) > 0 { return fs.join(&x, "lxa") }
+    return fs.join(&os.homeDir(), ".local/share/lxa")
+}
+
+// The account file of sign-in name.
+pub fn accountPath(name: &str): str { return fs.join(&fs.join(&dataDir(), "signin"), &(name + ".json")) }
+
+pub fn loadAccount(name: &str): Option[Account] {
+    let text = match io.read(&accountPath(name)) {
+        Ok(t) { t }
+        Err(_) { return None }
+    }
+    let j = match json.parse(&text) {
+        Ok(v) { v }
+        Err(_) { return None }
+    }
+    var models: []RemoteModel = []
+    match j.get("models") {
+        Some(ms) {
+            for m in ms.items() {
+                var efforts: []str = []
+                match m.get("efforts") {
+                    Some(es) { for e in es.items() { append(mut &efforts, e.asStr().unwrapOr("")) } }
+                    None {}
+                }
+                append(mut &models, RemoteModel{id: strOf(&m, "id"), name: strOf(&m, "name"), context: num(&m, "context"),
+                    efforts: efforts})
+            }
+        }
+        None {}
+    }
+    return Some(Account{clientId: strOf(&j, "client_id"), email: strOf(&j, "email"), models: models})
+}
+
+pub fn saveAccount(name: &str, a: &Account): Result[Unit, str] {
+    var j = json.object()
+    j.set("client_id", json.string(&a.clientId))
+    j.set("email", json.string(&a.email))
+    var ms = json.emptyArray()
+    for m in &a.models {
+        var o = json.object()
+        o.set("id", json.string(&m.id))
+        o.set("name", json.string(&m.name))
+        o.set("context", json.integer(m.context))
+        var es = json.emptyArray()
+        for e in &m.efforts { es.push(json.string(e)) }
+        o.set("efforts", es)
+        ms.push(o)
+    }
+    j.set("models", ms)
+    let p = accountPath(name)
+    match fs.mkdirAll(&fs.dirName(&p)) {
+        Ok(_) {}
+        Err(e) { return Err(e.toStr()) }
+    }
+    return match io.write(&p, &(j.toStr() + "\n")) {
+        Ok(_) { Ok(Unit{}) }
+        Err(e) { Err(e.toStr()) }
+    }
+}
+
+// This machine's id for OpenAI's sign-in (ext_agent_host_id), made once.
+fn hostId(): str {
+    let p = fs.join(&fs.join(&dataDir(), "signin"), "host-id")
+    match io.read(&p) {
+        Ok(t) { if len(strings.trim(&t)) > 0 { return strings.trim(&t) } }
+        Err(_) {}
+    }
+    let r = crypto.hex(&crypto.randomBytes(16).unwrapOr("0123456789abcdef"))
+    let id = "urn:uuid:" + r[0..8] + "-" + r[8..12] + "-4" + r[13..16] + "-a" + r[17..20] + "-" + r[20..32]
+    let _m = fs.mkdirAll(&fs.dirName(&p))
+    let _w = io.write(&p, &(id + "\n"))
+    return id
+}
+
+// ---------------------------------------------------------------- the keyring
+
+fn keyringArgs(name: &str): []str { return ["service", "lxa", "signin", name.clone()] }
+
+// The tokens of sign-in name; None when there are none.
+pub fn loadTokens(name: &str): Result[Option[Tokens], str] {
+    var args = ["lookup"]
+    for a in keyringArgs(name) { append(mut &args, a) }
+    var cmd = proc.command("secret-tool", args)
+    cmd.stderr = proc.Stdio.Null
+    cmd.stdin = proc.Stdio.Null
+    let out = match proc.output(&cmd) {
+        Ok(o) { o }
+        Err(e) { return Err("secret-tool: " + e.toStr()) }
+    }
+    // secret-tool exits 1, saying nothing, when there is no such item.
+    if !out.exit.ok() { return Ok(None) }
+    let text = strings.trim(&out.stdoutStr())
+    if len(text) == 0 { return Ok(None) }
+    let j = match json.parse(&text) {
+        Ok(v) { v }
+        Err(_) { return Err("the keyring's " + name + " sign-in is damaged: lxa login " + name + " again") }
+    }
+    return Ok(Some(Tokens{access: strOf(&j, "access"), refresh: strOf(&j, "refresh"), expires: num(&j, "expires")}))
+}
+
+pub fn saveTokens(name: &str, t: &Tokens): Result[Unit, str] {
+    var j = json.object()
+    j.set("access", json.string(&t.access))
+    j.set("refresh", json.string(&t.refresh))
+    j.set("expires", json.integer(t.expires))
+    var args = ["store", "--label=lxa " + name + " sign-in"]
+    for a in keyringArgs(name) { append(mut &args, a) }
+    var cmd = proc.command("secret-tool", args)
+    cmd.stdin = proc.Stdio.Pipe
+    cmd.stdout = proc.Stdio.Null
+    cmd.stderr = proc.Stdio.Null
+    var child = match proc.start(&cmd) {
+        Ok(c) { c }
+        Err(e) { return Err("secret-tool: " + e.toStr()) }
+    }
+    var inp = child.takeStdin()
+    let wrote = inp.writeStr(&j.toStr())
+    inp.close()
+    let ex = match child.wait() {
+        Ok(x) { x }
+        Err(e) { return Err("secret-tool: " + e.toStr()) }
+    }
+    if wrote.isErr() || !ex.ok() { return Err("secret-tool could not store the " + name + " sign-in (" + ex.toStr() + ")") }
+    return Ok(Unit{})
+}
+
+pub fn clearTokens(name: &str) {
+    var args = ["clear"]
+    for a in keyringArgs(name) { append(mut &args, a) }
+    var cmd = proc.command("secret-tool", args)
+    cmd.stdout = proc.Stdio.Null
+    cmd.stderr = proc.Stdio.Null
+    let _r = proc.run(&cmd)
+}
+
+// ---------------------------------------------------------------- tokens
+
+// The access token of sign-in name, refreshed (and the keyring updated)
+// when it has under 5 minutes left, or at once with force.
+pub fn accessToken(name: &str, force: bool): Result[str, str] {
+    let t = match try loadTokens(name) {
+        Some(t) { t }
+        None { return Err("not signed in to " + name + ": run lxa login " + name) }
+    }
+    let now = time.unixMillis()
+    if !force && (t.expires == 0 || t.expires > now + REFRESH_MARGIN_MS) { return Ok(t.access.clone()) }
+    let acct = match loadAccount(name) {
+        Some(a) { a }
+        None { return Err("the " + name + " sign-in has no account file: lxa login " + name + " again") }
+    }
+    let fresh = try refresh(&acct.clientId, &t)
+    try saveTokens(name, &fresh)
+    return Ok(fresh.access)
+}
+
+fn refresh(clientId: &str, t: &Tokens): Result[Tokens, str] {
+    var q = url.newQuery()
+    q.add("grant_type", "refresh_token")
+    q.add("client_id", clientId)
+    q.add("refresh_token", &t.refresh)
+    q.add("resource", CHATGPT_BASE)
+    let r = try postForm(TOKEN_URL, &q)
+    if r.status != 200 {
+        if strings.contains(&r.body, "invalid_grant") {
+            return Err("the ChatGPT sign-in has expired or was revoked: run lxa login chatgpt")
+        }
+        return Err($"refreshing the ChatGPT sign-in failed: HTTP {r.status}")
+    }
+    let j = try parseJson(&r.body)
+    let access = strOf(&j, "access_token")
+    if len(access) == 0 { return Err("refreshing the ChatGPT sign-in gave no access token") }
+    // A refresh token is given again when it changes; else the old one stays good.
+    let rt = strOf(&j, "refresh_token")
+    return Ok(Tokens{access: access, refresh: if len(rt) > 0 { rt } else { t.refresh.clone() }, expires: expiry(&j)})
+}
+
+fn expiry(j: &json.Json): int {
+    let s = num(j, "expires_in")
+    return time.unixMillis() + (if s > 0 { s } else { 3600 }) * 1000
+}
+
+// Signs out: the refresh token is revoked (a short wait; one that is not
+// revoked just expires), the keyring item and the account file go.
+pub fn signOut(name: &str): str {
+    var said = "signed out of " + name
+    let toks = loadTokens(name).unwrapOr(None)
+    let acct = loadAccount(name)
+    if toks.isNone() {
+        said = "not signed in to " + name
+    } else if acct.isSome() {
+        let t = toks.unwrap()
+        let a = acct.unwrap()
+        var q = url.newQuery()
+        q.add("token", &t.refresh)
+        q.add("token_type_hint", "refresh_token")
+        q.add("client_id", &a.clientId)
+        let r = task.within(5000, fn(): Result[Reply, str] { return postForm(REVOKE_URL, &q) })
+        match r {
+            Ok(x) { if x.status != 200 { said += $" (OpenAI did not revoke the sign-in: HTTP {x.status}; it expires unused)" } }
+            Err(e) { said += " (the sign-in was not revoked: " + e + "; it expires unused)" }
+        }
+    }
+    clearTokens(name)
+    let _r = fs.remove(&accountPath(name))
+    return said
+}
+
+// ---------------------------------------------------------------- signing in
+
+// A sign-in under way: the URL to open, and the loopback listener the
+// browser comes back to.
+pub type Start = record {
+    pub url: str
+    listener: net.Listener
+    redirect: str
+    state: str
+    nonce: str
+    verifier: str
+    savedClient: str          // the client of the account being signed in again ("" a new one)
+}
+
+// Starts a ChatGPT sign-in. again: the account signed in before, whose
+// client is reused (each client takes only its own account).
+pub fn startSignIn(again: Option[Account]): Result[Start, str] {
+    let l = match net.listen("127.0.0.1:0") {
+        Ok(x) { x }
+        Err(e) { return Err("cannot listen for the sign-in's callback: " + e.toStr()) }
+    }
+    let addr = l.localAddr()
+    let redirect = "http://" + addr + "/auth/callback"
+    let verifier = try randomText(43)
+    let challenge = base64url(&(try sha(&verifier)))
+    let state = base64url(&(try randomBytes(32)))
+    let nonce = base64url(&(try randomBytes(32)))
+    var saved = ""
+    var hint = ""
+    match &again {
+        Some(a) {
+            saved = a.clientId.clone()
+            hint = a.email.clone()
+        }
+        None {}
+    }
+    var q = url.newQuery()
+    q.add("client_id", if len(saved) > 0 { &saved } else { REGISTRATION_CLIENT })
+    if len(saved) == 0 { q.add("agent_name_hint", AGENT_NAME) }
+    q.add("ext_agent_host_id", &hostId())
+    if len(hint) > 0 { q.add("login_hint", &hint) }
+    q.add("response_type", "code")
+    q.add("redirect_uri", &redirect)
+    q.add("scope", "openid profile email offline_access resource.invoke " + SHARING_SCOPE)
+    q.add("resource", CHATGPT_BASE)
+    q.add("state", &state)
+    q.add("nonce", &nonce)
+    q.add("code_challenge_method", "S256")
+    q.add("code_challenge", &challenge)
+    return Ok(Start{url: AUTHORIZE_URL + "?" + q.encode(), listener: l, redirect: redirect, state: state, nonce: nonce,
+        verifier: verifier, savedClient: saved})
+}
+
+// What the browser brought back.
+pub type Callback = record {
+    pub code: str
+    pub clientId: str
+}
+
+// Waits up to ms for the browser to come back with the sign-in's code (other
+// requests, a favicon say, get a 404 and the wait goes on).
+pub fn awaitCallback(s: &Start, ms: int): Result[Callback, str] {
+    let until = time.unixMillis() + ms
+    while true {
+        let left = until - time.unixMillis()
+        if left <= 0 { return Err("no answer from the browser in time; run lxa login again") }
+        let got = task.within(left, fn(): Result[net.Conn, io.IoError] { return s.listener.accept() })
+        if got.isErr() {
+            if time.unixMillis() >= until - 50 { return Err("no answer from the browser in time; run lxa login again") }
+            return Err("waiting for the browser: " + got.unwrapErr().toStr())
+        }
+        let c = got.unwrap()
+        let head = readHead(&c)
+        // "GET /auth/callback?code=...&state=... HTTP/1.1"
+        let sp1 = strings.indexOfByte(&head, ' ', 0)
+        let sp2 = if sp1 < 0 { -1 } else { strings.indexOfByte(&head, ' ', sp1 + 1) }
+        let target = if sp1 < 0 || sp2 < 0 { "" } else { head[sp1 + 1..sp2].clone() }
+        let qm = strings.indexOfByte(&target, '?', 0)
+        let path = if qm < 0 { target.clone() } else { target[0..qm].clone() }
+        if path != "/auth/callback" {
+            respond(&c, 404, "Not found")
+            continue
+        }
+        let q = url.parseQuery(&(if qm < 0 { "" } else { target[qm + 1..len(target)].clone() })).unwrapOr(url.newQuery())
+        let err = q.get("error_description").unwrapOr(q.get("error").unwrapOr(""))
+        if len(err) > 0 {
+            respond(&c, 400, &("Sign-in failed: " + err + ". You can close this tab."))
+            return Err("the sign-in failed: " + err)
+        }
+        let code = q.get("code").unwrapOr("")
+        if len(code) == 0 || q.get("state").unwrapOr("") != s.state {
+            respond(&c, 400, "This is not the sign-in lxa started. You can close this tab.")
+            continue
+        }
+        respond(&c, 200, "Signed in to ChatGPT. You can close this tab and go back to lxa.")
+        return Ok(Callback{code: code, clientId: q.get("client_id").unwrapOr("")})
+    }
+    return Err("unreachable")
+}
+
+// The request's head (up to 16 KiB or the blank line), read within 5 s.
+fn readHead(c: &net.Conn): str {
+    var head = ""
+    var buf = array(4096, byte(0))
+    while len(head) < 16384 && !strings.contains(&head, "\r\n\r\n") {
+        let n = match c.readFor(mut &buf, 5000) {
+            Ok(n) { n }
+            Err(_) { 0 }
+        }
+        if n == 0 { break }
+        head += strFromBytes(&buf[0..n])
+    }
+    return head
+}
+
+fn respond(c: &net.Conn, status: int, text: &str) {
+    let page = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>lxa</title></head>" +
+        "<body style=\"font-family: sans-serif; margin: 3em\"><p>" + htmlEscape(text) + "</p></body></html>"
+    let reason = if status == 200 { "OK" } else if status == 404 { "Not Found" } else { "Bad Request" }
+    let _w = c.writeFor(&(($"HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\n" +
+        $"Content-Length: {len(page)}\r\nConnection: close\r\n\r\n" + page).bytes()), 5000)
+}
+
+fn htmlEscape(s: &str): str {
+    var out = ""
+    for i in 0..len(s) {
+        let b = s[i]
+        if b == '<' { out += "&lt;" } else if b == '>' { out += "&gt;" } else if b == '&' { out += "&amp;" } else { out.addByte(b) }
+    }
+    return out
+}
+
+// Ends a sign-in: the code becomes tokens (which must allow token
+// sharing), the ID token gives the account's email, and the account's
+// models are listed. The tokens are not saved here (saveTokens).
+pub fn finishSignIn(s: &Start, cb: &Callback): Result[SignedIn, str] {
+    if len(s.savedClient) > 0 && len(cb.clientId) > 0 && cb.clientId != s.savedClient {
+        return Err("ChatGPT came back with another client than this sign-in's; run lxa login chatgpt again")
+    }
+    let clientId = if len(s.savedClient) > 0 { s.savedClient.clone() } else { cb.clientId.clone() }
+    if len(clientId) == 0 { return Err("the ChatGPT sign-in gave no client id; run lxa login chatgpt again") }
+    var q = url.newQuery()
+    q.add("grant_type", "authorization_code")
+    q.add("client_id", &clientId)
+    q.add("code", &cb.code)
+    q.add("code_verifier", &s.verifier)
+    q.add("redirect_uri", &s.redirect)
+    q.add("resource", CHATGPT_BASE)
+    let r = try postForm(TOKEN_URL, &q)
+    if r.status != 200 { return Err($"ChatGPT would not give the tokens: HTTP {r.status} {cutText(&r.body, 200)}") }
+    let j = try parseJson(&r.body)
+    let scopes = " " + strOf(&j, "scope") + " "
+    if !strings.contains(&scopes, " " + SHARING_SCOPE + " ") {
+        return Err("the sign-in finished without token sharing: sign in again and allow it, or use an OpenAI API key")
+    }
+    let email = try idTokenEmail(&strOf(&j, "id_token"), &clientId, &s.nonce)
+    let t = Tokens{access: strOf(&j, "access_token"), refresh: strOf(&j, "refresh_token"), expires: expiry(&j)}
+    if len(t.access) == 0 || len(t.refresh) == 0 { return Err("the ChatGPT sign-in gave no access or refresh token") }
+    return Ok(SignedIn{tokens: t, account: Account{clientId: clientId, email: email, models: []}})
+}
+
+pub type SignedIn = record {
+    pub tokens: Tokens
+    pub account: Account
+}
+
+// The email in an ID token, after checking its issuer, audience, nonce and
+// expiry. The token came straight from OpenAI's token endpoint over TLS,
+// so its signature is not checked (OpenID Connect Core 3.1.3.7).
+pub fn idTokenEmail(token: &str, clientId: &str, nonce: &str): Result[str, str] {
+    let parts = strings.split(token, ".")
+    if len(parts) != 3 { return Err("the ChatGPT sign-in gave no ID token") }
+    let payload = match unbase64url(&parts[1]) {
+        Some(p) { p }
+        None { return Err("the ChatGPT ID token is not base64url") }
+    }
+    let c = try parseJson(&payload)
+    if strOf(&c, "iss") != ISSUER { return Err("the ChatGPT ID token is from " + strOf(&c, "iss")) }
+    var audOk = strOf(&c, "aud") == clientId
+    match c.get("aud") {
+        Some(a) { if a.isArray() { for x in a.items() { if x.asStr().unwrapOr("") == clientId { audOk = true } } } }
+        None {}
+    }
+    if !audOk { return Err("the ChatGPT ID token is for another client") }
+    if strOf(&c, "nonce") != nonce { return Err("the ChatGPT ID token is not this sign-in's") }
+    if num(&c, "exp") * 1000 < time.unixMillis() { return Err("the ChatGPT ID token has expired") }
+    return Ok(strOf(&c, "email"))
+}
+
+// The models the signed-in account may use (GET /models with its token):
+// listed ones the API serves, in the list's order.
+pub fn accountModels(access: &str): Result[[]RemoteModel, str] {
+    var rq = http.request("GET", CHATGPT_BASE + "/models")
+    rq.header("Authorization", "Bearer " + access)
+    rq.header("User-Agent", USER_AGENT)
+    rq.header("Accept", "application/json")
+    let r = try send(&rq)
+    if r.status != 200 { return Err($"listing the account's models failed: HTTP {r.status} {cutText(&r.body, 200)}") }
+    let j = try parseJson(&r.body)
+    var out: []RemoteModel = []
+    match j.get("models") {
+        Some(ms) {
+            for m in ms.items() {
+                if strOf(&m, "visibility") != "list" { continue }
+                match m.get("supported_in_api") {
+                    Some(b) { if !b.asBool().unwrapOr(false) { continue } }
+                    None { continue }
+                }
+                var efforts: []str = []
+                match m.get("supported_reasoning_levels") {
+                    Some(ls) { for l in ls.items() { append(mut &efforts, strOf(&l, "effort")) } }
+                    None {}
+                }
+                append(mut &out, RemoteModel{id: strOf(&m, "slug"), name: strOf(&m, "display_name"), context: num(&m, "context_window"),
+                    efforts: efforts})
+            }
+        }
+        None {
+            // A plain OpenAI list ({"data": [{"id": ...}]}).
+            match j.get("data") {
+                Some(ds) { for d in ds.items() { append(mut &out, RemoteModel{id: strOf(&d, "id"), name: strOf(&d, "id"), context: 0, efforts: []}) } }
+                None { return Err("the account's model list has neither models nor data") }
+            }
+        }
+    }
+    return Ok(out)
+}
+
+// Opens url in the user's browser (xdg-open); false when it cannot.
+pub fn openBrowser(u: &str): bool {
+    var cmd = proc.command("xdg-open", [u.clone()])
+    cmd.stdin = proc.Stdio.Null
+    cmd.stdout = proc.Stdio.Null
+    cmd.stderr = proc.Stdio.Null
+    return match proc.start(&cmd) {
+        Ok(_) { true }
+        Err(_) { false }
+    }
+}
+
+// ---------------------------------------------------------------- HTTP and helpers
+
+type Reply = record { status: int; body: str }
+
+fn postForm(u: &str, q: &url.Query): Result[Reply, str] {
+    var rq = http.request("POST", u)
+    rq.header("Content-Type", "application/x-www-form-urlencoded")
+    rq.header("Accept", "application/json")
+    rq.header("User-Agent", USER_AGENT)
+    rq.body = q.encode()
+    return send(&rq)
+}
+
+fn send(rq: &http.Request): Result[Reply, str] {
+    return task.within(30000, fn(): Result[Reply, str] {
+        var r = match http.send(rq) {
+            Ok(r) { r }
+            Err(e) { return Err(e.toStr()) }
+        }
+        var body = ""
+        var buf = array(8192, byte(0))
+        while len(body) < (4 << 20) {
+            let n = match r.read(mut &buf) {
+                Ok(n) { n }
+                Err(e) { return Err(e.toStr()) }
+            }
+            if n == 0 { break }
+            body += strFromBytes(&buf[0..n])
+        }
+        return Ok(Reply{status: r.status, body: body})
+    })
+}
+
+fn parseJson(s: &str): Result[json.Json, str] {
+    return match json.parse(s) {
+        Ok(v) { Ok(v) }
+        Err(e) { Err("not JSON: " + e.toStr()) }
+    }
+}
+
+fn strOf(j: &json.Json, k: &str): str {
+    return match j.get(k) {
+        Some(v) { v.asStr().unwrapOr("") }
+        None { "" }
+    }
+}
+
+fn num(j: &json.Json, k: &str): int {
+    return match j.get(k) {
+        Some(v) { v.asInt().unwrapOr(0) }
+        None { 0 }
+    }
+}
+
+fn cutText(s: &str, n: int): str {
+    let t = strings.trim(s)
+    if len(t) <= n { return t }
+    var k = n
+    while k > 0 && (t[k] & byte(0xC0)) == byte(0x80) { k -= 1 }
+    return t[0..k] + "..."
+}
+
+fn randomBytes(n: int): Result[str, str] {
+    return match crypto.randomBytes(n) {
+        Ok(b) { Ok(b) }
+        Err(e) { Err(e.toStr()) }
+    }
+}
+
+fn sha(s: &str): Result[str, str] {
+    return match crypto.sha256(s) {
+        Ok(d) { Ok(d) }
+        Err(e) { Err(e.toStr()) }
+    }
+}
+
+// n characters from PKCE's unreserved set.
+fn randomText(n: int): Result[str, str] {
+    let chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    let b = try randomBytes(n)
+    var out = ""
+    for i in 0..n { out.addByte(chars[int(b[i]) % len(chars)]) }
+    return Ok(out)
+}
+
+pub fn base64url(data: &str): str {
+    let s = crypto.base64(data)
+    var out = ""
+    for i in 0..len(s) {
+        let b = s[i]
+        if b == '+' { out.addByte('-') } else if b == '/' { out.addByte('_') } else if b != '=' { out.addByte(b) }
+    }
+    return out
+}
+
+pub fn unbase64url(text: &str): Option[str] {
+    var s = ""
+    for i in 0..len(text) {
+        let b = text[i]
+        if b == '-' { s.addByte('+') } else if b == '_' { s.addByte('/') } else { s.addByte(b) }
+    }
+    while len(s) % 4 != 0 { s.addByte('=') }
+    return crypto.unbase64(&s)
+}
