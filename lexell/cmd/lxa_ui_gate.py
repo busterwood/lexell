@@ -262,10 +262,10 @@ expect-text build · m2 · medium
 type /he
 key enter
 expect-text /resume [ID]
-expect-text set the session's title
+expect-text add a provider
 snap help
 key esc
-expect-no-text set the session's title
+expect-no-text add a provider
 key ctrl+c
 key ctrl+c
 expect-exit 0
