@@ -274,8 +274,10 @@ entries:
 This is why a `task` call is completed from the database, not from a stack frame: a
 parent can wait across a restart while its children resume.
 
-**Quitting.** `/quit`, or Ctrl+C twice, while agents are running asks:
-"Stop N agents? They resume next time." Running commands get SIGTERM, then SIGKILL, as
+**Quitting.** `Ctrl+C` on an empty prompt shows "Ctrl+C again to exit" for 2 s; a
+second press (or `/quit`) exits at once, with no question. Since everything resumes, the
+exit line says what will carry on next time ("2 agents will resume with lxa -c").
+Running commands get SIGTERM, then SIGKILL, as
 `proc` already does for cancellation, and their calls are marked `interrupted`. A crash
 or `kill -9` leaves calls `running`, and the table above handles them the same way. One
 gap: a command started by a crashed lxa can outlive it, so we start commands in their own
@@ -431,7 +433,8 @@ lxa has a handful of fixed screens, so `Rect` with `splitTop/Bottom/Left/Right(n
 | `lxa_screen` | `Cell{grapheme, fg, bg, attrs}`, the double buffer, the diff-to-ANSI writer, alpha blending for the dialog backdrop |
 | `lxa_text` | styled spans, wrapping with `unicode_width`, Markdown (`lib/markdown` tree) to spans, diff rendering, simple per-language highlighting |
 | `lxa_theme` | OpenCode's theme JSON format (`defs` plus dark/light tokens), our built-in themes, `system` derived from the terminal's colours as OpenCode does |
-| `lxa_widgets` | `TextArea` (the prompt), `ScrollView` (transcript, with wrapped lines cached per entry and width), `Select` (section 7.3), spinner, toast |
+| `lxa_widgets` | `TextArea` (the prompt), `Select` (section 7.3), spinner, toast |
+| `lib/tui_scroll` | the transcript view: a virtual list scrolled by anchor, reflow on resize, jump pills (section 7.8) |
 | `lxa_dialogs` | the dialog stack and every dialog in section 7.4 |
 | `lxa_ui` | the session screen, sidebar, footer, key routing, the frame loop |
 
@@ -522,7 +525,8 @@ arms it, so a stray key cannot stop a long run):
 - Subagents: `Esc Esc` stops the agent whose view you are in. Stopping the main agent
   also stops its foreground subagents. The Agents dialog has "stop" per agent and
   "stop all".
-- `Ctrl+C` clears the prompt; pressed twice on an empty prompt it quits (section 5).
+- `Ctrl+C` clears the prompt; on an empty prompt, pressed twice, it quits (section 5,
+  section 7.9).
 
 ### 7.6 Prompts while busy: queue, send now, edit
 
@@ -592,7 +596,134 @@ tokens per round.
 A setting chooses the default view; another chooses whether reasoning streams in the
 detailed view or shows as a collapsed "thought for 12 s" line.
 
-### 7.8 Agents, skills and commands
+### 7.8 The transcript view: scrolling, reflow, jumping
+
+The transcript view is its own module, `lib/tui_scroll.lxl`. It knows nothing of agents,
+so it can change without touching anything else.
+
+**A virtual list.** The view shows items: one per entry, or a collapsed group in the
+summary view.
+- An item source gives it the list of item ids, and on request the styled content of
+  one item.
+- lxa's source reads entries from SQLite, so the view can scroll back to the first entry
+  of the session, older segments included. Only the visible items and a bounded cache of
+  wrapped lines are in memory (section 11).
+
+**Position is an anchor, not a line number.** The view remembers the item at the top of
+the viewport and how many lines into it. Wrapping happens per item, at the current width.
+- When the window is resized, every item is reflowed (the wrap cache is keyed by item,
+  width and view). The anchor item stays at the top, so the text does not jump.
+- Total height is never needed, so a session of any length scrolls at the same cost.
+- The scrollbar's position is estimated from the anchor's index among all items.
+
+**Following.** At the bottom, the view follows new output. Once the user scrolls up, it
+stays where it is, and new output only adds to a count.
+
+**Jump pills.** Drawn over the transcript's right edge:
+- When scrolled up from the bottom, a pill at the bottom says
+  `↓ 37 new lines · Ctrl+End`. A click or `Ctrl+End` jumps to the bottom and follows
+  again.
+- When not at the top, a pill at the top says `↑ top · Ctrl+Home`. A click or
+  `Ctrl+Home` jumps to the first entry of the session (paged in from the store).
+- While the user scrolls, the bottom pill also shows the position: "message 12 of 48".
+
+**Keys and mouse:**
+
+| Key | Does |
+|---|---|
+| PageUp / PageDown | a page up or down (the viewport less two lines) |
+| Ctrl+Alt+U / Ctrl+Alt+D | half a page |
+| Ctrl+Up / Ctrl+Down | three lines |
+| Ctrl+Home, Ctrl+G | to the top of the session |
+| Ctrl+End, Ctrl+Alt+G | to the bottom, and follow |
+| Home / End **on an empty prompt** | to the top / the bottom (with text in the prompt they move the cursor) |
+| Alt+Up / Alt+Down | to the previous / next user prompt |
+| mouse wheel | three lines per notch |
+
+### 7.9 Keys in the prompt editor
+
+The prompt editor follows readline and OpenCode, which follows readline too. Every key
+can be rebound in the config (`keys:`).
+
+| Key | Does |
+|---|---|
+| Enter | send, or queue while busy (7.6) |
+| Alt+Enter | send now (7.6) |
+| Shift+Enter, Ctrl+J, `\` then Enter | new line |
+| Backspace / Delete | delete the character before / at the cursor |
+| Left / Right, Ctrl+B / Ctrl+F | a character |
+| Ctrl+Left / Ctrl+Right, Alt+B / Alt+F | a word |
+| Home / End, Ctrl+A / Ctrl+E | start / end of the line (on an empty prompt, Home/End scroll the transcript: 7.8) |
+| Up / Down | a line; at the first / last line, the previous / next prompt from history |
+| Ctrl+W, Alt+Backspace, Ctrl+Backspace | delete the word before the cursor |
+| Alt+D, Ctrl+Delete | delete the word after the cursor |
+| Ctrl+U / Ctrl+K | delete to the start / end of the line |
+| Ctrl+Y | paste back the last deleted text (the kill ring) |
+| Ctrl+Z, Ctrl+- / Ctrl+Shift+Z, Ctrl+. | undo / redo |
+| Ctrl+R | search prompt history |
+| Ctrl+X E, Ctrl+G when the prompt has text | edit in `$EDITOR` |
+| Tab / Shift+Tab | complete in a pop-up / next primary agent |
+| Ctrl+V | paste (bracketed paste works without it) |
+| Ctrl+C | clear the prompt (kept as the newest history item, so Up brings it back); on an empty prompt, arm exit, and a second Ctrl+C within 2 s exits |
+| Ctrl+D | on an empty prompt, the same as Ctrl+C; otherwise delete the character at the cursor |
+| Esc | close a pop-up; otherwise arm the interrupt (7.5) |
+| Ctrl+L | redraw the screen |
+
+### 7.10 Testing the TUI without a person
+
+Agents working on lxa must be able to see what they built and check it, without asking
+the user. Three layers, from fast to real:
+
+**1. Pure state and frames.** Each part of the UI (the editor, `Select`, the scroll view,
+the whole session screen) is a state machine.
+- `update(input)` changes the state; `view(mut &screen)` draws it into a `Screen`.
+- Time, size, theme, provider and store are all injected: ticks instead of clocks, a
+  fixed test theme, the scripted provider, a temporary database.
+- A test sends inputs and compares the screen with a **golden file**: the text grid,
+  plus a compact map of styles (`F1` = theme.text, `B3` = theme.backgroundPanel, ...).
+- `LXA_UPDATE_GOLDEN=1` rewrites the golden files. Reviewing the change in a git diff
+  shows the screen as text, before and after.
+These tests run in milliseconds inside the normal library and lxa suites.
+
+**2. The real binary in a real terminal: tmux.** `lexell/tools/tuidrive.py` runs a
+program in a private tmux server (`tmux -L <name>`) at a fixed size, from a small script:
+
+```
+size 120x40
+run lxa --test-provider scripted:long-session --db $TMP/t.db
+wait-idle
+type fix the parser
+key ctrl+w
+key ctrl+c
+expect-line -1 "▌ "                  # the prompt is empty again
+key pageup
+expect-text "↓ "                     # the jump pill shows
+resize 80x24
+wait-idle
+snap after-resize                    # writes after-resize.txt, .ans and .png
+key ctrl+c
+key ctrl+c
+expect-exit 0
+expect-modes-reset                   # no raw mode, alt screen, mouse or paste left on
+```
+
+- `snap` saves `capture-pane -p` as text and `capture-pane -e` with its colours.
+- `wait-idle` waits until the screen has not changed for 100 ms.
+- The run fails on any `expect` that does not match, and leaves its snaps behind.
+- A check compares tmux's screen with the frame the program meant to draw
+  (`LXA_FRAME_DUMP` makes lxa write its last frame as text). This proves the diff
+  renderer's bytes against a real terminal emulator.
+
+**3. Seeing it: screenshots.** `lexell/tools/ansi2png.py` turns a `.ans` snap into HTML
+(cells as spans, the theme's colours, JetBrains Mono) and has headless Chromium screenshot
+it to a PNG. An agent opens the PNG and looks at the layout, colours, the spinner, dialogs
+over the dimmed backdrop, and wrapping after a resize. Nothing needs installing: tmux,
+Chromium and the font are already on this machine (checked 2026-12-04).
+
+`lexell/cmd/lxa_gate.py` and `tuidemo_gate.py` run layer-2 scripts. Every visual change
+lands with its golden files (layer 1) and at least one tuidrive script (layer 2).
+
+### 7.11 Agents, skills and commands
 
 - **Agents** are Markdown files with YAML front matter. They are read from
   `~/.config/lxa/agents/*.md` and `.lxa/agents/*.md`. The fields match OpenCode's, so a
