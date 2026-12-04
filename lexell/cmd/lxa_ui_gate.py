@@ -62,7 +62,8 @@ CASES = {}
 CASES["first-prompt"] = ({"agents": {"build": [
     {"reasoning": "The user wants the files listed. I will run ls.", "text": "I'll list the files.",
      "calls": [{"name": "bash", "args": {"command": "echo hello; echo world"}}], "chunks": 6, "delay_ms": 150},
-    {"text": "Done. The command printed **hello** and **world**.\n\n- one\n- two", "chunks": 8, "delay_ms": 120}]}},
+    {"text": "Done. The command printed **hello** and **world**.\n\n- one\n- two", "chunks": 8, "delay_ms": 120}]},
+    "titles": {"build": [{"text": "**Title:** \"List the project files\""}, {"text": "Files listed with ls"}]}},
     [START + """
 run $DIR/run.sh
 wait-idle
@@ -77,8 +78,16 @@ wait-idle 8000
 snap done
 expect-text ✓ bash: echo hello; echo world
 expect-no-text queued 1
-expect-line 0 list the files please
+# T-UI-21: once the first turn ends, the session is named by a model (cleaned of quotes and Markdown).
+expect-line 0 List the project files
 expect-frame-dump $OUT/frame.txt
+# /title names it again from the conversation; /rename sets it by hand.
+type /title
+key enter
+expect-line 0 Files listed with ls
+type /rename my listing
+key enter
+expect-line 0 my listing
 key ctrl+o
 wait-idle
 expect-text The user wants the files listed.
@@ -151,6 +160,52 @@ snap continued
 expect-frame-dump $OUT/frame.txt
 key ctrl+d
 key ctrl+d
+expect-exit 0
+expect-modes-reset
+"""])
+
+
+# T-UI-22..25, T-RES-13, T-RES-60 (R4): /new while the agent works pauses the
+# session (the toast says what will resume); the new session works; /resume
+# lists both, newest first; the first session opens and its agent carries on.
+CASES["switch-sessions"] = ({"agents": {"build": [
+    {"text": "A long answer that streams for a while, so that the session can be left while it works.",
+     "chunks": 20, "delay_ms": 150},
+    {"text": "Second answer."}]}, "titles": {"build": [{"text": "Session two"}, {"text": "Session one"}]}},
+    [START + """
+run $DIR/run.sh
+wait-idle
+type first session task
+key enter
+expect-text A long answer
+type /new
+key enter
+# The toast wraps at 46 columns.
+expect-text paused session 1: 1 agent will resume when
+snap toast
+expect-text Type a prompt and press Enter.
+snap new
+type second session task
+key enter
+expect-text so that the session can be left while it works.
+wait-idle 8000
+# Session 2 finished its first turn first, so the first title is its.
+expect-line 0 Session two
+type /resume
+key enter
+expect-text Sessions
+snap picker
+key down
+key enter
+expect-text left session 2
+expect-text first session task
+expect-text so that the session can be left while it works.
+wait-idle 8000
+expect-line 0 Session one
+snap resumed
+expect-frame-dump $OUT/frame.txt
+key ctrl+c
+key ctrl+c
 expect-exit 0
 expect-modes-reset
 """])
