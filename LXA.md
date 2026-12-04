@@ -129,6 +129,25 @@ A key you type goes into the GNOME keyring, never into the config.
 
 ![The /connect dialog for Google Gemini, listing live models with their context sizes: the three Gemini 4 models ticked under "Recommended", then the always-newest aliases and other models](lexell/docs/lxa/lxa-connect.png)
 
+### Show it a screenshot
+
+Models that see images get them. Press **Ctrl+V** with an image on the clipboard, or
+drag an image file into the terminal, and it goes into the prompt as a chip,
+`[Image 1]`, that Backspace deletes whole. When the agent reads an image file itself,
+the model sees the picture too, not "binary file".
+
+PNG, JPEG, GIF and WebP work, up to 5 MB each. The images are stored once, in the
+session's database, and sent as data again with each request. When a session's images
+pass 12 MB of request, the oldest are left out (down to 8 MB) and the model is told
+which ones it can no longer see. A model that takes no images is told an image was not
+shown, so it can say so, rather than guess.
+
+Whether a model takes images comes from the config (`images: true`), or else from what
+the server says about the model. When neither says, or the model takes none, lxa
+says so when you send.
+
+![A prompt with a pasted screenshot, "[Image 1] pasted image · 900×220 PNG, 6 KB" under it; the agent reads docs/latency.png, which is attached as an image, and describes the chart](lexell/docs/lxa/lxa-images.png)
+
 ### Kind to local models
 
 On a local model, the wait before the first token can be long. lxa is built to make it
@@ -319,6 +338,7 @@ In the session, the most-used keys are:
 | Ctrl+O | summary or detailed view |
 | Ctrl+P | the command palette |
 | Ctrl+B | move the command the agent waits on to the background |
+| Ctrl+V | paste: an image on the clipboard is attached, text is pasted |
 | Down, then Enter | open a running subagent's view or a job's output; Esc on an empty prompt goes back |
 | Tab | the next primary agent (build, plan) |
 | Ctrl+C twice | quit; everything resumes with `lxa -c` |

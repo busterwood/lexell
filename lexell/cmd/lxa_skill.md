@@ -56,6 +56,8 @@ providers:
         output: 16384
         params: { temperature: 0.6, top_p: 0.95, top_k: 20 }
         thinking: { style: qwen, default: high, preserve: true }
+        images: true                    # it takes images (Ctrl+V, read of a .png). Left
+                                        # out, lxa takes what the server advertises
         variants:                       # parameter presets, picked as model:variant
           coding: {}
           general: { temperature: 1.0, presence_penalty: 1.5 }
@@ -151,7 +153,7 @@ providers:
     base_url: https://generativelanguage.googleapis.com/v1beta/openai
     api_key: { command: [secret-tool, lookup, service, lxa, provider, gemini] }
     models:
-      MODEL-ID: { name: NAME, context: N, output: N, thinking: { style: effort } }
+      MODEL-ID: { name: NAME, context: N, output: N, thinking: { style: effort }, images: true }
 ```
 
 Recommend the **Gemini 4** models, not Gemini 3 or older:

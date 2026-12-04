@@ -108,7 +108,8 @@ CREATE TABLE inbox (
     created INTEGER NOT NULL,
     delivery TEXT NOT NULL DEFAULT 'turn_end',
     delivered_entry INTEGER,
-    position INTEGER NOT NULL DEFAULT 0);
+    position INTEGER NOT NULL DEFAULT 0,
+    attachments TEXT NOT NULL DEFAULT '');
 CREATE INDEX inbox_waiting ON inbox(to_agent) WHERE delivered_entry IS NULL;
 CREATE TABLE blob (
     hash TEXT PRIMARY KEY,
@@ -274,6 +275,10 @@ fn (s: &Store) migrate(): Result[Unit, Error] {
             // And first_id (undo's branches keep their agent's place).
             if (try queryInt(db, "SELECT count(*) FROM pragma_table_info('agent') WHERE name = 'first_id'", &[])) == 0 {
                 try db.exec("ALTER TABLE agent ADD COLUMN first_id INTEGER NOT NULL DEFAULT 0")
+            }
+            // And the inbox's attachments (a prompt's images).
+            if (try queryInt(db, "SELECT count(*) FROM pragma_table_info('inbox') WHERE name = 'attachments'", &[])) == 0 {
+                try db.exec("ALTER TABLE inbox ADD COLUMN attachments TEXT NOT NULL DEFAULT ''")
             }
             // So did the job table (background commands).
             try db.exec("CREATE TABLE IF NOT EXISTS job (id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL, " +
@@ -767,6 +772,7 @@ pub fn kindOf(p: &lxa_core.Part): str {
         lxa_core.Part.Message(_, _) { "message" }
         lxa_core.Part.Summary(_) { "summary" }
         lxa_core.Part.Compaction(kind, _) { kind.clone() }
+        lxa_core.Part.Image(_, _, _, _, _) { "image" }
     }
 }
 
@@ -799,6 +805,13 @@ fn encodeWith(p: &lxa_core.Part, blob: &str, extra: &json.Json): str {
         }
         lxa_core.Part.Summary(t) { j.set("text", json.string(t)) }
         lxa_core.Part.Compaction(_, t) { j.set("text", json.string(t)) }
+        lxa_core.Part.Image(hash, mime, name, note, _) {
+            // The bytes stay in the blob table; data is never stored.
+            j.set("blob", json.string(hash))
+            j.set("mime", json.string(mime))
+            j.set("name", json.string(name))
+            j.set("note", json.string(note))
+        }
     }
     return j.toStr()
 }
@@ -829,6 +842,10 @@ pub fn decodePart(data: &str): lxa_core.Part {
     if k == "summary" { return lxa_core.Part.Summary(field(&j, "text")) }
     if k == "compact_start" || k == "pruned" || k == "compact_cancelled" {
         return lxa_core.Part.Compaction{kind: k, text: field(&j, "text")}
+    }
+    if k == "image" {
+        return lxa_core.Part.Image{blob: field(&j, "blob"), mime: field(&j, "mime"), name: field(&j, "name"),
+            note: field(&j, "note"), data: ""}
     }
     return lxa_core.Part.Text(field(&j, "text"))
 }
@@ -886,6 +903,7 @@ fn searchText1(p: &lxa_core.Part, indexReasoning: bool): str {
         lxa_core.Part.Message(from, text) { from + ": " + text }
         lxa_core.Part.Summary(t) { t.clone() }
         lxa_core.Part.Compaction(_, _) { "" }
+        lxa_core.Part.Image(_, _, name, note, _) { "image " + name + " " + note }
     }
 }
 
@@ -1161,16 +1179,53 @@ pub fn callTool(db: &sqlite.Db, agent: int, callId: &str): Result[str, Error] {
 
 fn queuedOf(st: &sqlite.Stmt): Result[lxa_core.Queued, Error] {
     return Ok(lxa_core.Queued{id: try st.int(0), to: try st.int(1), from: try st.text(2), body: try st.text(3),
-        delivery: try st.text(4), created: try st.int(5)})
+        delivery: try st.text(4), created: try st.int(5), images: decodeImages(&(try st.text(6)))})
+}
+
+// A prompt's attachments as the inbox keeps them: a JSON array of image
+// parts as entries store them ("" for none).
+pub fn encodeImages(images: &[]lxa_core.Part): str {
+    if len(images) == 0 { return "" }
+    var a = json.emptyArray()
+    for p in images {
+        match json.parse(&encodePart(p, "")) {
+            Ok(j) { a.push(j) }
+            Err(_) {}
+        }
+    }
+    return a.toStr()
+}
+
+pub fn decodeImages(text: &str): []lxa_core.Part {
+    var out: []lxa_core.Part = []
+    if len(text) == 0 { return out }
+    let a = match json.parse(text) {
+        Ok(a) { a }
+        Err(_) { return out }
+    }
+    for i in 0..a.size() {
+        let p = decodePart(&a.item(i).toStr())
+        match &p {
+            lxa_core.Part.Image(_, _, _, _, _) { append(mut &out, p) }
+            else {}
+        }
+    }
+    return out
 }
 
 // Queues body for agent to (from "user", an agent's label, or "lxa" for
 // lxa's own notes); delivery is turn_end, next_step, or user_turn (with the
 // user's next prompt). Its id.
 pub fn queueMail(db: &sqlite.Db, to: int, from: &str, body: &str, delivery: &str): Result[int, Error] {
+    return queueWith(db, to, from, body, delivery, &[])
+}
+
+// As queueMail, with a prompt's attachments (image parts whose bytes are
+// in the blob table already).
+pub fn queueWith(db: &sqlite.Db, to: int, from: &str, body: &str, delivery: &str, images: &[]lxa_core.Part): Result[int, Error] {
     let pos = (try queryInt(db, "SELECT coalesce(max(position), 0) FROM inbox WHERE to_agent = ?", &[V.Int(to)])) + 1
-    try db.run("INSERT INTO inbox(to_agent, from_agent, body, created, delivery, position) VALUES (?, ?, ?, ?, ?, ?)",
-        &[V.Int(to), txt(from), txt(body), V.Int(now()), txt(delivery), V.Int(pos)])
+    try db.run("INSERT INTO inbox(to_agent, from_agent, body, created, delivery, position, attachments) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        &[V.Int(to), txt(from), txt(body), V.Int(now()), txt(delivery), V.Int(pos), txt(&encodeImages(images))])
     return Ok(db.lastInsertId())
 }
 
@@ -1180,7 +1235,7 @@ pub fn (s: &Store) queue(to: int, from: &str, body: &str, delivery: &str): Resul
 
 // The agent's undelivered rows, in delivery order.
 pub fn waitingMail(db: &sqlite.Db, agent: int): Result[[]lxa_core.Queued, Error] {
-    var st = try db.query("SELECT id, to_agent, from_agent, body, delivery, created FROM inbox " +
+    var st = try db.query("SELECT id, to_agent, from_agent, body, delivery, created, attachments FROM inbox " +
         "WHERE to_agent = ? AND delivered_entry IS NULL ORDER BY position, id", &[V.Int(agent)])
     var out: []lxa_core.Queued = []
     while try st.step() { append(mut &out, try queuedOf(&st)) }
@@ -1254,6 +1309,10 @@ pub fn deliver(db: &sqlite.Db, agent: int, onlyNow: bool, indexReasoning: bool):
         let id = try appendEntry(db, agent, &entryOf(lxa_core.Role.User, part), indexReasoning)
         try db.run("UPDATE inbox SET delivered_entry = ? WHERE id = ?", &[V.Int(id), V.Int(q.id)])
         append(mut &out, id)
+        // Its images follow the text, in the same user turn.
+        for im in &q.images {
+            append(mut &out, try appendEntry(db, agent, &entryOf(lxa_core.Role.User, im.clone()), indexReasoning))
+        }
     }
     return Ok(out)
 }
@@ -1282,6 +1341,13 @@ pub fn hashOf(data: &str): str {
 pub fn putCompressed(db: &sqlite.Db, hash: &str, size: int, z: &str): Result[Unit, Error] {
     try db.run("INSERT OR IGNORE INTO blob(hash, size, zstd) VALUES (?, ?, ?)", &[txt(hash), V.Int(size), V.Bytes(z.clone())])
     return Ok(Unit{})
+}
+
+// The size in bytes of a blob's data (0 when there is none).
+pub fn (s: &Store) blobSize(hash: &str): int {
+    return s.use(fn(db: &sqlite.Db): Result[int, Error] {
+        return queryInt(db, "SELECT coalesce(max(size), 0) FROM blob WHERE hash = ?", &[txt(hash)])
+    }).unwrapOr(0)
 }
 
 // The whole output of a blob, decompressed; None when there is none.

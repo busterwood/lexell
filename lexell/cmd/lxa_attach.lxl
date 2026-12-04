@@ -1,0 +1,345 @@
+// Images for lxa: what an image file is (its type and size, from its
+// header), attaching one from a file or the clipboard, and the images of a
+// request: loaded from the blob table as the request is written, left out
+// (with a note to the model) when the model takes none or the request
+// would carry too many bytes of them.
+import "strings"
+import "fs"
+import "io"
+import "os"
+import "proc"
+import "url"
+import "base64"
+import "./lxa_core"
+import "./lxa_store"
+
+// The largest image file lxa attaches: most providers refuse larger ones
+// (Anthropic's limit; OpenAI and Gemini take more), and every request
+// carries the image again.
+pub const MAX_BYTES = 5 << 20
+
+// A request's images are bounded as OpenCode bounds them: when their base64
+// passes TRIGGER, the oldest are left out until what is left is under
+// TARGET (so the cut moves only every few images, and a prompt cache is
+// kept between moves).
+pub const TRIGGER = 12 << 20
+pub const TARGET = 8 << 20
+
+// What an image file is: its MIME type and size in pixels.
+pub type Info = record {
+    pub mime: str
+    pub width: int
+    pub height: int
+}
+
+// The type and size of an image (PNG, JPEG, GIF or WebP) from its first
+// bytes; None for anything else.
+pub fn sniff(b: &str): Option[Info] {
+    let n = len(b)
+    if n >= 24 && b[0..8] == "\x89PNG\r\n\x1a\n" {
+        return Some(Info{mime: "image/png", width: be32(b, 16), height: be32(b, 20)})
+    }
+    if n >= 10 && (b[0..6] == "GIF87a" || b[0..6] == "GIF89a") {
+        return Some(Info{mime: "image/gif", width: le16(b, 6), height: le16(b, 8)})
+    }
+    if n >= 30 && b[0..4] == "RIFF" && b[8..12] == "WEBP" {
+        let kind = b[12..16]
+        if kind == "VP8 " {
+            return Some(Info{mime: "image/webp", width: le16(b, 26) & 0x3fff, height: le16(b, 28) & 0x3fff})
+        }
+        if kind == "VP8L" && n >= 25 {
+            let b1 = int(b[22])
+            let b2 = int(b[23])
+            let b3 = int(b[24])
+            return Some(Info{mime: "image/webp", width: 1 + (int(b[21]) | ((b1 & 0x3f) << 8)),
+                height: 1 + ((b1 >> 6) | (b2 << 2) | ((b3 & 0xf) << 10))})
+        }
+        if kind == "VP8X" {
+            return Some(Info{mime: "image/webp", width: 1 + le24(b, 24), height: 1 + le24(b, 27)})
+        }
+        return Some(Info{mime: "image/webp", width: 0, height: 0})
+    }
+    if n >= 4 && int(b[0]) == 0xff && int(b[1]) == 0xd8 {
+        return Some(jpegInfo(b))
+    }
+    return None
+}
+
+// A JPEG's size, from its first start-of-frame segment (0×0 when none is found).
+fn jpegInfo(b: &str): Info {
+    var i = 2
+    while i + 9 < len(b) {
+        if int(b[i]) != 0xff {
+            i += 1
+            continue
+        }
+        let m = int(b[i + 1])
+        if m == 0xff {
+            i += 1
+            continue
+        }
+        if m == 0x01 || (m >= 0xd0 && m <= 0xd9) {
+            i += 2
+            continue
+        }
+        let isFrame = m >= 0xc0 && m <= 0xcf && m != 0xc4 && m != 0xc8 && m != 0xcc
+        if isFrame { return Info{mime: "image/jpeg", width: be16(b, i + 7), height: be16(b, i + 5)} }
+        i += 2 + be16(b, i + 2)
+    }
+    return Info{mime: "image/jpeg", width: 0, height: 0}
+}
+
+fn be16(b: &str, i: int): int { return (int(b[i]) << 8) | int(b[i + 1]) }
+fn be32(b: &str, i: int): int { return (be16(b, i) << 16) | be16(b, i + 2) }
+fn le16(b: &str, i: int): int { return int(b[i]) | (int(b[i + 1]) << 8) }
+fn le24(b: &str, i: int): int { return le16(b, i) | (int(b[i + 2]) << 16) }
+
+// "1280×720 PNG, 84 KB": what the transcript and the model are told.
+pub fn note(info: &Info, size: int): str {
+    let kind = strings.toUpperAscii(&info.mime[6..])
+    let dims = if info.width > 0 && info.height > 0 { $"{info.width}×{info.height} " } else { "" }
+    return dims + kind + ", " + bytesText(size)
+}
+
+pub fn bytesText(n: int): str {
+    if n < 1024 { return $"{n} bytes" }
+    if n < 1 << 20 { return $"{(n + 512) / 1024} KB" }
+    return $"{n / (1 << 20)}.{n % (1 << 20) * 10 / (1 << 20)} MB"
+}
+
+// The bytes of an image file, checked: it exists, it is an image lxa can
+// send, and it is not too large.
+pub fn load(path: &str): Result[str, str] {
+    let st = match fs.stat(path) {
+        Ok(s) { s }
+        Err(e) { return Err(path + ": " + e.toStr()) }
+    }
+    if st.isDir() { return Err(path + " is a directory") }
+    if st.size > MAX_BYTES {
+        return Err($"{path} is {bytesText(st.size)}: lxa attaches images up to {bytesText(MAX_BYTES)}")
+    }
+    let b = match io.read(path) {
+        Ok(b) { b }
+        Err(e) { return Err(path + ": " + e.toStr()) }
+    }
+    if sniff(&b).isNone() { return Err(path + " is not a PNG, JPEG, GIF or WebP image") }
+    return Ok(b)
+}
+
+// An image part for bytes b (an image sniff knows), stored in the blob
+// table: name is what the conversation calls it.
+pub fn part(store: &lxa_store.Store, name: &str, b: &str): Result[lxa_core.Part, str] {
+    let info = match sniff(b) {
+        Some(i) { i }
+        None { return Err(name + " is not a PNG, JPEG, GIF or WebP image") }
+    }
+    if len(b) > MAX_BYTES { return Err($"{name} is {bytesText(len(b))}: lxa attaches images up to {bytesText(MAX_BYTES)}") }
+    let hash = match store.putBlob(b) {
+        Ok(h) { h }
+        Err(e) { return Err("store: " + e.toStr()) }
+    }
+    return Ok(lxa_core.Part.Image{blob: hash, mime: info.mime.clone(), name: name.clone(), note: note(&info, len(b)), data: ""})
+}
+
+// ---- pasting
+
+// The image files a paste names, when it is nothing but paths to images
+// (a file manager's drag and drop pastes paths, or file:// URLs, one per
+// line or quoted); empty when it is anything else, so the paste is text.
+pub fn pastedPaths(text: &str, cwd: &str): []str {
+    var out: []str = []
+    let t = strings.trim(text)
+    if len(t) == 0 || len(t) > 8192 { return out }
+    for raw in strings.split(&t, "\n") {
+        let line = strings.trim(raw)
+        if len(line) == 0 { continue }
+        let p = unquote(&line)
+        if len(p) == 0 { return [] }
+        let abs = if strings.startsWith(&p, "/") { p } else { cwd + "/" + p }
+        if !looksLikeImage(&abs) { return [] }
+        append(mut &out, abs)
+    }
+    return out
+}
+
+// A pasted path as a file name: quotes taken off, a file:// URL decoded,
+// shell backslash escapes undone. "" when it is a URL of another kind.
+fn unquote(s: &str): str {
+    var p = s.clone()
+    if len(p) >= 2 && (p[0] == '\'' || p[0] == '"') && p[len(p) - 1] == p[0] { p = p[1..len(p) - 1].clone() }
+    if strings.startsWith(&p, "file://") {
+        var rest = p[7..].clone()
+        if strings.startsWith(&rest, "localhost/") { rest = rest[9..].clone() }
+        if !strings.startsWith(&rest, "/") { return "" }
+        return url.decode(&rest).unwrapOr("")
+    }
+    if strings.contains(&p, "://") { return "" }
+    if !strings.contains(&p, "\\") { return p }
+    var out = ""
+    var i = 0
+    while i < len(p) {
+        if p[i] == '\\' && i + 1 < len(p) {
+            out.addByte(p[i + 1])
+            i += 2
+            continue
+        }
+        out.addByte(p[i])
+        i += 1
+    }
+    return out
+}
+
+// Whether path is a file whose first bytes are an image's.
+fn looksLikeImage(path: &str): bool {
+    let st = match fs.stat(path) {
+        Ok(s) { s }
+        Err(_) { return false }
+    }
+    if st.isDir() || st.size > MAX_BYTES { return false }
+    let b = match io.read(path) {
+        Ok(h) { h }
+        Err(_) { return false }
+    }
+    return sniff(&b).isSome()
+}
+
+// ---- the clipboard
+
+// What the clipboard holds, as lxa reads it for Ctrl+V.
+pub type Clip = closed {
+    Image(str)     // an image's bytes
+    Text(str)
+    Nothing(str)   // why there is nothing to paste
+}
+
+// Reads the clipboard: an image when it holds one (wl-paste on Wayland,
+// else xclip on X11), else its text. Call it within a deadline (it runs a
+// program).
+pub fn readClipboard(): Clip {
+    let wayland = len(os.envOr("WAYLAND_DISPLAY", "")) > 0
+    let types = if wayland { run("wl-paste", ["--list-types"]) } else { run("xclip", ["-selection", "clipboard", "-t", "TARGETS", "-o"]) }
+    let list = match types {
+        Ok(t) { t }
+        Err(e) { return Clip.Nothing(e) }
+    }
+    var image = ""
+    for want in ["image/png", "image/jpeg", "image/webp", "image/gif"] {
+        if len(image) == 0 {
+            for l in strings.split(&list, "\n") { if strings.trim(l) == want { image = want.clone() } }
+        }
+    }
+    if len(image) > 0 {
+        let got = if wayland { run("wl-paste", ["--no-newline", "--type", image.clone()]) }
+            else { run("xclip", ["-selection", "clipboard", "-t", image.clone(), "-o"]) }
+        return match got {
+            Ok(b) { Clip.Image(b) }
+            Err(e) { Clip.Nothing(e) }
+        }
+    }
+    let text = if wayland { run("wl-paste", ["--no-newline"]) } else { run("xclip", ["-selection", "clipboard", "-o"]) }
+    return match text {
+        Ok(t) { if len(t) > 0 { Clip.Text(t) } else { Clip.Nothing("the clipboard is empty") } }
+        Err(e) { Clip.Nothing(e) }
+    }
+}
+
+fn run(program: &str, args: []str): Result[str, str] {
+    var cmd = proc.command(program, args)
+    cmd.stderr = proc.Stdio.Null
+    let r = proc.output(&cmd)
+    if r.isErr() {
+        let e = r.unwrapErr()
+        if e.isNotFound() { return Err(program + " is not installed (lxa reads the clipboard with wl-paste or xclip)") }
+        return Err(program + ": " + e.toStr())
+    }
+    let out = r.unwrap()
+    if !out.exit.ok() { return Err("the clipboard is empty") }
+    return Ok(out.stdoutStr())
+}
+
+// ---- requests
+
+// The number of image parts in turns, from turn from on.
+pub fn count(turns: &[]lxa_core.Turn, from: int): int {
+    var n = 0
+    for i in from..len(turns) {
+        for p in &turns[i].parts {
+            match p {
+                lxa_core.Part.Image(_, _, _, _, _) { n += 1 }
+                else {}
+            }
+        }
+    }
+    return n
+}
+
+// Readies the images in turns for a request to model: each gets its data
+// from the blob table, or becomes a note to the model when the model takes
+// no images (takes false), when it is among the oldest left out to bound the
+// request, or when its bytes are gone.
+pub fn prepare(store: &lxa_store.Store, turns: mut &[]lxa_core.Turn, takes: bool, model: &str) {
+    prepareWithin(store, turns, takes, model, TRIGGER, TARGET)
+}
+
+// prepare with the bound's sizes given (in bytes of base64).
+pub fn prepareWithin(store: &lxa_store.Store, turns: mut &[]lxa_core.Turn, takes: bool, model: &str, trigger: int, target: int) {
+    // The images, oldest first, with their base64 sizes.
+    var at: []int = []      // turn << 16 | part
+    var sizes: []int = []
+    for i in 0..len(turns) {
+        for j in 0..len(turns[i].parts) {
+            match &turns[i].parts[j] {
+                lxa_core.Part.Image(blob, _, _, _, _) {
+                    append(mut &at, (i << 16) | j)
+                    append(mut &sizes, (store.blobSize(blob) + 2) / 3 * 4)
+                }
+                else {}
+            }
+        }
+    }
+    if len(at) == 0 { return }
+    // Replay them in order: past TRIGGER, the oldest go until under TARGET.
+    var cut = 0
+    var kept = 0
+    for k in 0..len(sizes) {
+        kept += sizes[k]
+        if kept <= trigger { continue }
+        while kept > target && cut <= k {
+            kept -= sizes[cut]
+            cut += 1
+        }
+    }
+    for k in 0..len(at) {
+        let i = at[k] >> 16
+        let j = at[k] & 0xffff
+        let p = replace(mut &turns[i].parts[j], lxa_core.Part.Text(""))
+        turns[i].parts[j] = ready(store, p, takes, k < cut, model)
+    }
+}
+
+// One image of a request: with its data, or the note that says why not.
+fn ready(store: &lxa_store.Store, p: lxa_core.Part, takes: bool, leftOut: bool, model: &str): lxa_core.Part {
+    return match p {
+        lxa_core.Part.Image(blob, mime, name, note, _) { readyImage(store, blob.clone(), mime.clone(), name.clone(), note.clone(), takes, leftOut, model) }
+        else { p }
+    }
+}
+
+fn readyImage(store: &lxa_store.Store, blob: str, mime: str, name: str, note: str, takes: bool, leftOut: bool,
+        model: &str): lxa_core.Part {
+    let what = if len(note) > 0 { name + " (" + note + ")" } else { name.clone() }
+    if !takes {
+        return lxa_core.Part.Text("[" + what + " is not shown: " + model + " does not take images. Say so if the user " +
+            "expects you to see it.]")
+    }
+    if leftOut {
+        return lxa_core.Part.Text("[" + what + " was left out to keep the request small and is no longer visible. " +
+            "Do not describe it from memory: read the file again, or ask the user to attach it again.]")
+    }
+    let got = store.blob(&blob)
+    if got.isErr() { return lxa_core.Part.Text("[" + what + " could not be read from lxa's store.]") }
+    return match got.unwrap() {
+        Some(b) { lxa_core.Part.Image{blob: blob, mime: mime, name: name, note: note, data: base64.encode(&b)} }
+        None { lxa_core.Part.Text("[" + what + " is missing from lxa's store.]") }
+    }
+}

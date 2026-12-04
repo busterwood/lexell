@@ -256,6 +256,45 @@ save reloads it.
 **Every reload is visible:** a short toast says "config reloaded", "agent reviewer added" or
 "2 new skills", and the session's log records it.
 
+### 3.5 Images (built 2026-12-04)
+
+OpenCode's way, read in `~/Work/ref/opencode`: Ctrl+V reads the clipboard (an image first,
+text otherwise); a pasted path or `file://` URL of an image becomes an attachment, a virtual
+`[Image N]` chip in the prompt; it is sent as a data URI; a model whose models.dev entry
+lacks image input gets the text "Cannot read ... (this model does not support image input)"
+instead; and once a request's inline images pass 25 MiB the oldest are dropped down to
+15 MiB, each replaced by a note. Its read tool returns PNG, JPEG, GIF, WebP and PDF as media.
+
+lxa does the same, smaller (`cmd/lxa_attach.lxl`):
+- **Attaching.** Ctrl+V runs `wl-paste` (Wayland) or `xclip` (X11) on a task, within 3 s.
+  A paste that is nothing but paths of image files (quoted, `file://`, backslash-escaped,
+  one per line) attaches them; anything else is pasted as text. A chip is a text-area block
+  (`TextArea.insertBlock`): Backspace deletes it whole, and a deleted chip's image is not
+  sent. PNG, JPEG, GIF and WebP only, known by their first bytes, up to 5 MiB each.
+- **Storing.** The bytes go to the blob table once. An entry holds `Part.Image{blob, mime,
+  name, note}`; the prompt's images are entries after its text, in the same user turn. A
+  queued prompt keeps its images in the inbox's `attachments` column, and Up gives them back
+  with its text.
+- **The read tool.** An image file is not "binary": the result says what it is, and an
+  image entry follows the result. The request puts it in a user message after the step's
+  tool messages (a tool message carries only text).
+- **Requests.** Only while a request is written does an image get its data (base64, from the
+  blob table): Chat Completions `image_url` parts, Responses `input_image` items, each after a
+  text part naming it. Past 12 MiB of base64, the oldest are left out down to 8 MiB (lower
+  than OpenCode's, for lxa's memory budget), each replaced by a note telling the model not
+  to describe it from memory. The cut moves only every few images, so a prompt cache keeps
+  working between moves. An image counts as 1,500 tokens in the context estimate.
+- **Which models.** `images: true|false` on a model in the config; without it, the server's
+  model list is asked once a request carries an image (OpenRouter's
+  `architecture.input_modalities`, or `modalities.input`), as for the context size: the
+  config wins (the user's rule). ChatGPT plan models take images; the OpenCode importer
+  carries `modalities.input` or `attachment` across. A model that takes none, or that
+  nobody has said takes images, gets a note in each image's place, and the user a notice
+  when the newest prompt brings one.
+
+Not done: PDFs, images in `lxa run`'s arguments, and showing the image itself in the
+terminal (kitty or sixel).
+
 ### 3.2 API keys
 
 Keys never appear in the conversation, in the lxa database, in logs or in the repository.

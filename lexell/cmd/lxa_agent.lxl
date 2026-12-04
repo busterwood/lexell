@@ -34,6 +34,7 @@ import "./lxa_config"
 import "./lxa_signin"
 import "./lxa_tools"
 import "./lxa_compact"
+import "./lxa_attach"
 import "./lxa_bus"
 import "./lxa_defs"
 import "./lxa_provider"
@@ -96,12 +97,14 @@ type Reg = record {
     sizes: []Advertised         // context sizes servers gave, asked once each
 }
 
-// The context size a model's server advertised in its model list (0: it
-// gave none, or could not be asked).
+// What a model's server advertised in its model list: the context size
+// (0: it gave none, or could not be asked) and whether the model takes
+// images (1, 0, or -1 when it did not say).
 type Advertised = record {
     baseUrl: str
     model: str
     context: int
+    images: int
 }
 
 pub type Runtime = record {
@@ -293,8 +296,14 @@ pub fn (rt: &Runtime) unpause() {
 // (decision R13). delivery is turn_end (Enter) or next_step (Alt+Enter);
 // a stopped or failed agent takes it, and its held prompts, at once.
 pub fn (rt: &Runtime) submit(agent: int, text: &str, delivery: &str): Result[int, lxa_store.Error] {
+    return rt.submitWith(agent, text, delivery, &[])
+}
+
+// As submit, with the prompt's images (parts whose bytes are in the blob
+// table already): they go in after its text, in the same turn.
+pub fn (rt: &Runtime) submitWith(agent: int, text: &str, delivery: &str, images: &[]lxa_core.Part): Result[int, lxa_store.Error] {
     let id = try rt.store.tx(fn(db: &sqlite.Db): Result[int, lxa_store.Error] {
-        let q = try lxa_store.queueMail(db, agent, "user", text, delivery)
+        let q = try lxa_store.queueWith(db, agent, "user", text, delivery, images)
         let a = try lxa_store.agentRow(db, agent)
         if a.state == lxa_core.AgentState.Stopped || a.state == lxa_core.AgentState.Failed {
             try lxa_store.setState(db, agent, lxa_core.AgentState.Idle)
@@ -365,12 +374,18 @@ pub fn (rt: &Runtime) answer(ask: int, allow: bool) {
 // definition recorded, and the prompt queued, in one transaction.
 pub fn startMain(st: &lxa_store.Store, cfg: &lxa_config.Config, session: int, root: &str, def: &str, model: &str,
         prompt: &str): Result[int, lxa_store.Error] {
+    return startMainWith(st, cfg, session, root, def, model, prompt, &[])
+}
+
+// As startMain, with the first prompt's images.
+pub fn startMainWith(st: &lxa_store.Store, cfg: &lxa_config.Config, session: int, root: &str, def: &str, model: &str,
+        prompt: &str, images: &[]lxa_core.Part): Result[int, lxa_store.Error] {
     let rec = lxa_defs.current(cfg, def, root, false)
     return st.tx(fn(db: &sqlite.Db): Result[int, lxa_store.Error] {
         let id = try lxa_store.newAgent(db, &lxa_store.NewAgent{session: session, parent: 0, label: def.clone(),
             def: def.clone(), model: model.clone(), color: "", parentCall: "", background: false,
             state: lxa_core.AgentState.Idle, definition: lxa_defs.encode(&rec)})
-        if len(prompt) > 0 { let _r3 = try lxa_store.queueMail(db, id, "user", prompt, "turn_end") }
+        if len(prompt) > 0 { let _r3 = try lxa_store.queueWith(db, id, "user", prompt, "turn_end", images) }
         return Ok(id)
     })
 }
@@ -649,6 +664,13 @@ fn commitOut(db: &sqlite.Db, agent: int, c: &Call, o: &lxa_tools.Out, status: &s
     e.tool = c.name.clone()
     e.blob = o.blob.clone()
     let id = try lxa_store.appendEntry(db, agent, &e, ir)
+    // Images the tool showed (read of an image file) follow the result; the
+    // request puts them in a user message after this step's results.
+    for im in &o.images {
+        var ie = lxa_store.entryOf(lxa_core.Role.Tool, im.clone())
+        ie.tool = c.name.clone()
+        let _ii = try lxa_store.appendEntry(db, agent, &ie, ir)
+    }
     try lxa_store.setStatus(db, c.entry, status)
     try lxa_store.removeCommand(db, c.entry)
     return Ok(id)
@@ -923,15 +945,19 @@ fn (rt: &Runtime) setup(agent: int): Result[Setup, str] {
     var res = try cfg.resolve(&a.model, &rec.params, &lv)
     // A context the config sets wins; without one, the server's own size.
     // (A scripted test run has no server to ask.)
-    if res.context <= 0 && len(rt.options().script) == 0 { res.context = rt.advertised(&res) }
+    if res.context <= 0 && len(rt.options().script) == 0 { res.context = rt.advertised(&res).context }
     let comp = cfg.compactionFor(&a.model, &rec.name)
     return Ok(Setup{a: a, rec: rec, res: res, comp: comp, cfg: cfg})
 }
 
-fn (rt: &Runtime) sizeOf(baseUrl: &str, model: &str): Option[int] {
-    var found: Option[int] = None
+fn (rt: &Runtime) sizeOf(baseUrl: &str, model: &str): Option[Advertised] {
+    var found: Option[Advertised] = None
     rt.reg.with(fn(r: mut &Reg) {
-        for x in &r.sizes { if x.baseUrl == baseUrl && x.model == model { found = Some(x.context) } }
+        for x in &r.sizes {
+            if x.baseUrl == baseUrl && x.model == model {
+                found = Some(Advertised{baseUrl: x.baseUrl.clone(), model: x.model.clone(), context: x.context, images: x.images})
+            }
+        }
     })
     return found
 }
@@ -940,18 +966,33 @@ fn (rt: &Runtime) sizeOf(baseUrl: &str, model: &str): Option[int] {
 // already (0 if not, or if it gave none): for the status line, which must
 // not wait on a server.
 pub fn (rt: &Runtime) knownContext(baseUrl: &str, model: &str): int {
-    return rt.sizeOf(baseUrl, model).unwrapOr(0)
+    return match rt.sizeOf(baseUrl, model) {
+        Some(a) { a.context }
+        None { 0 }
+    }
 }
 
-// The context size the model's server advertises in its model list (vLLM's
-// and Shifter's max_model_len, or context_length), asked once a process;
-// 0 when it gives none or does not answer within seconds.
-fn (rt: &Runtime) advertised(res: &lxa_config.Resolved): int {
+// Whether the model takes images, as the config or (when asked already)
+// its server says: 1, 0, or -1 when neither has said.
+pub fn (rt: &Runtime) takesImages(res: &lxa_config.Resolved): int {
+    if res.images >= 0 { return res.images }
+    return match rt.sizeOf(&res.baseUrl, &res.model) {
+        Some(a) { a.images }
+        None { -1 }
+    }
+}
+
+// What the model's server advertises in its model list, asked once a
+// process: the context size (vLLM's and Shifter's max_model_len, or
+// context_length; 0 when it gives none or does not answer within seconds)
+// and whether the model takes images (OpenRouter's input_modalities).
+fn (rt: &Runtime) advertised(res: &lxa_config.Resolved): Advertised {
     match rt.sizeOf(&res.baseUrl, &res.model) {
-        Some(n) { return n }
+        Some(a) { return a }
         None {}
     }
     var n = 0
+    var img = -1
     let cfg = rt.config()
     let po = cfg.provider(&res.provider)
     if po.isSome() {
@@ -963,7 +1004,14 @@ fn (rt: &Runtime) advertised(res: &lxa_config.Resolved): int {
                 oc.idleTimeoutMs = 10000
                 let c = openai.newClient(oc)
                 match c.modelInfos() {
-                    Ok(ms) { for m in &ms { if m.id == res.model { n = m.context } } }
+                    Ok(ms) {
+                        for m in &ms {
+                            if m.id == res.model {
+                                n = m.context
+                                img = m.images
+                            }
+                        }
+                    }
                     Err(_) {}
                 }
             }
@@ -971,9 +1019,9 @@ fn (rt: &Runtime) advertised(res: &lxa_config.Resolved): int {
         }
     }
     rt.reg.with(fn(r: mut &Reg) {
-        append(mut &r.sizes, Advertised{baseUrl: res.baseUrl.clone(), model: res.model.clone(), context: n})
+        append(mut &r.sizes, Advertised{baseUrl: res.baseUrl.clone(), model: res.model.clone(), context: n, images: img})
     })
-    return n
+    return Advertised{baseUrl: res.baseUrl.clone(), model: res.model.clone(), context: n, images: img}
 }
 
 fn (rt: &Runtime) key(provider: &str, src: &lxa_config.KeySource, fresh: bool): Result[str, str] {
@@ -1260,6 +1308,21 @@ fn (rt: &Runtime) request(agent: int, ctx: mut &Ctx): bool {
         return true
     }
     let tools = lxa_tools.specs(&toolNames)
+    // Images get their bytes now, for this request only (or a note, when the
+    // model takes none or the request would carry too many).
+    if lxa_attach.count(&v.turns, 0) > 0 {
+        // Whether the model takes images: the config's word, else (asked only
+        // now there are images) its server's.
+        var takes = su.res.images
+        if takes < 0 && len(rt.options().script) == 0 { takes = rt.advertised(&su.res).images }
+        // Said once, when the newest prompt brings an image the model will not see.
+        if takes != 1 && lxa_attach.count(&v.turns, len(v.turns) - 1) > 0 {
+            let why = if takes == 0 { " does not take images" } else { " is not known to take images" }
+            rt.bus.publish(lxa_core.Event.Notice{agent: agent, text: su.a.model + why +
+                ": it is told the image is not shown (if it does take them, set images: true for it in the config)"})
+        }
+        lxa_attach.prepare(&rt.store, mut &v.turns, takes == 1, &su.a.model)
+    }
     var attempt = 0
     while true {
         let prov = match rt.provider(&su.res, &su.a, ctx.reread) {
