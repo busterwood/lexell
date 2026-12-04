@@ -1,0 +1,1054 @@
+// lxa_tools: the tools lxa offers a model (design/lxa.md section 8), their
+// schemas and argument checks, permissions, and the tools that run as tasks
+// of their own: read, write, edit, glob, grep, list, bash, history_search
+// and history_read. The tools that change the runtime's state (plan, task,
+// send, wait) are run by lxa_agent; their specs are here.
+//
+// Paths are relative to the project root unless absolute. Walks skip .git
+// and what .gitignore files ignore (the root's and those below it; patterns
+// with *, ?, **, a leading /, a trailing / and ! for an exception).
+//
+// bash runs `bash -c` in its own process group, whose id is recorded in the
+// store before the command can do anything that matters, so a resume after
+// a crash can kill a command that outlived lxa. Its output streams through:
+// the first and last 8 KiB are kept for the model, and output over 16 KiB
+// also goes through a zstd compressor into a blob.
+import "json"
+import "fs"
+import "io"
+import "os"
+import "glob"
+import "regex"
+import "proc"
+import "task"
+import "time"
+import "zstd"
+import "crypto"
+import "strings"
+import "./lxa_core"
+import "./lxa_store"
+import "./lxa_config"
+
+// The longest a command may run unless it asks for more, and the most it may ask.
+pub const BASH_TIMEOUT_MS = 120000
+pub const BASH_MAX_TIMEOUT_MS = 600000
+// What the model sees of a large output: this much of its start and of its end.
+const KEEP_HEAD = 8192
+const KEEP_TAIL = 8192
+// read: lines per call by default, longest line, and the most output.
+const READ_LINES = 2000
+const READ_LINE_MAX = 2000
+const READ_OUT_MAX = 51200
+const READ_FILE_MAX = 16777216
+const LIST_MAX = 300
+const GLOB_MAX = 500
+const GREP_MAX = 200
+
+// ---- specs and argument checks
+
+// One argument of a tool. kind is string, integer, boolean, array (of
+// strings, or of objects for plan's stages) or object.
+type Arg = record {
+    name: str
+    kind: str
+    desc: str
+    required: bool
+    choices: []str
+}
+
+pub type Tool = record {
+    pub name: str
+    pub description: str
+    args: []Arg
+    // read, grep, glob, list, history_*: safe to run again after a crash.
+    pub readOnly: bool
+}
+
+fn arg(name: &str, kind: &str, required: bool, desc: &str): Arg {
+    return Arg{name: name.clone(), kind: kind.clone(), desc: desc.clone(), required: required, choices: []}
+}
+
+fn choice(name: &str, choices: []str, required: bool, desc: &str): Arg {
+    return Arg{name: name.clone(), kind: "string", desc: desc.clone(), required: required, choices: choices}
+}
+
+fn tool(name: &str, desc: &str, readOnly: bool, args: []Arg): Tool {
+    return Tool{name: name.clone(), description: desc.clone(), args: args, readOnly: readOnly}
+}
+
+// Every tool, in the order they are offered.
+pub fn all(): []Tool {
+    return [
+        tool("read", "Read a text file, with line numbers. Long files come in pages: give offset (the first line, from 1) and limit to read on.", true,
+            [arg("path", "string", true, "the file"), arg("offset", "integer", false, "the first line to read, from 1"),
+             arg("limit", "integer", false, "how many lines (default 2000)")]),
+        tool("write", "Write a whole file, creating it and its directories. Prefer edit for changes to an existing file.", false,
+            [arg("path", "string", true, "the file"), arg("content", "string", true, "the file's new contents")]),
+        tool("edit", "Replace exact text in a file. old must occur exactly once (give more surrounding text to make it unique), unless replace_all is true.", false,
+            [arg("path", "string", true, "the file"), arg("old", "string", true, "the exact text to replace"),
+             arg("new", "string", true, "the text to put in its place"),
+             arg("replace_all", "boolean", false, "replace every occurrence")]),
+        tool("glob", "Find files whose path matches a glob pattern (** for any depth), ignoring what .gitignore ignores.", true,
+            [arg("pattern", "string", true, "e.g. **/*.lxl or src/*.c"), arg("path", "string", false, "the directory to search (default: the project)")]),
+        tool("grep", "Search file contents with a regular expression (RE2 syntax), ignoring what .gitignore ignores. Gives path:line: text.", true,
+            [arg("pattern", "string", true, "the regular expression"), arg("path", "string", false, "a directory or file (default: the project)"),
+             arg("include", "string", false, "only files matching this glob, e.g. *.lxl")]),
+        tool("list", "List a directory as a tree (three levels), ignoring what .gitignore ignores.", true,
+            [arg("path", "string", false, "the directory (default: the project)")]),
+        tool("bash", "Run a shell command (bash -c) in the project directory. Output and errors are combined; long output keeps its start and end.", false,
+            [arg("command", "string", true, "the command"), arg("timeout_ms", "integer", false, "how long it may run (default 120000, at most 600000)"),
+             arg("description", "string", false, "what it does, in a few words")]),
+        tool("plan", "Set the plan of the task in hand: a short list of stages, each waiting, active, done or failed, and what you are doing now. Call it at the start of any task with more than a couple of steps, and again as stages finish.", false,
+            [arg("stages", "array", true, "the stages, in order: objects {title, status}"),
+             arg("activity", "string", false, "what you are doing now, in a few words")]),
+        tool("task", "Start a subagent on a task. It works on its own and its final answer is its report. In the foreground (the default) you get the report as this call's result; with background true it reports by message, and you can go on (use wait).", false,
+            [arg("description", "string", true, "the task in a few words"), arg("prompt", "string", true, "everything the subagent needs to know"),
+             choice("agent", ["general", "explore"], false, "general (all tools) or explore (read-only); default general"),
+             arg("background", "boolean", false, "run in the background")]),
+        tool("send", "Send a message to another agent of this session: your parent (to: parent) or a subagent by its label. It arrives at their next step.", false,
+            [arg("to", "string", true, "parent, or an agent's label"), arg("text", "string", true, "the message")]),
+        tool("wait", "Wait until a message arrives or a background subagent finishes.", true,
+            [arg("agents", "array", false, "labels of the subagents to wait for (default: all of yours)"),
+             arg("timeout_ms", "integer", false, "the longest to wait (default 600000)")]),
+        tool("history_search", "Search earlier conversations, including the parts of this one that were compacted away. Gives entry ids for history_read.", true,
+            [arg("query", "string", true, "words to find"),
+             choice("scope", ["session", "project", "all"], false, "this session (default), this project, or everything"),
+             arg("agent", "string", false, "only this agent's entries"), arg("since", "string", false, "only entries since this date, YYYY-MM-DD"),
+             arg("limit", "integer", false, "how many hits (default 20)")]),
+        tool("history_read", "Read the entries around one from history_search.", true,
+            [arg("entry", "integer", true, "the entry id"), arg("before", "integer", false, "entries before it (default 5)"),
+             arg("after", "integer", false, "entries after it (default 5)")]),
+    ]
+}
+
+// The tools by name; None for an unknown one.
+pub fn find(name: &str): Option[Tool] {
+    for t in all() { if t.name == name { return Some(t) } }
+    return None
+}
+
+pub fn isReadOnly(name: &str): bool {
+    return match find(name) {
+        Some(t) { t.readOnly }
+        None { false }
+    }
+}
+
+// A tool's JSON Schema, as text.
+pub fn schema(t: &Tool): str {
+    var props = json.object()
+    var req: []json.Json = []
+    for a in &t.args {
+        var p = json.object().with("description", json.string(&a.desc))
+        if a.kind == "array" {
+            p.set("type", json.string("array"))
+            if a.name == "stages" {
+                let status = json.object().with("type", json.string("string")).with("enum",
+                    json.arrayOfStrings(&["waiting", "active", "done", "failed"]))
+                let itemProps = json.object().with("title", json.object().with("type", json.string("string"))).with("status", status)
+                let item = json.object().with("type", json.string("object")).with("properties", itemProps).with("required",
+                    json.arrayOfStrings(&["title", "status"]))
+                p.set("items", item)
+            } else {
+                p.set("items", json.object().with("type", json.string("string")))
+            }
+        } else {
+            p.set("type", json.string(&a.kind))
+        }
+        if len(a.choices) > 0 { p.set("enum", json.arrayOfStrings(&a.choices)) }
+        props.set(&a.name, p)
+        if a.required { append(mut &req, json.string(&a.name)) }
+    }
+    let s = json.object().with("type", json.string("object")).with("properties", props).with("required",
+        json.arrayOf(req)).with("additionalProperties", json.boolean(false))
+    return s.toStr()
+}
+
+// The specs offered to a model: the named tools.
+pub fn specs(names: &[]str): []lxa_core.ToolSpec {
+    var out: []lxa_core.ToolSpec = []
+    for t in all() {
+        var on = false
+        for n in names { if n == t.name { on = true } }
+        if on { append(mut &out, lxa_core.ToolSpec{name: t.name.clone(), description: t.description.clone(), schema: schema(&t)}) }
+    }
+    return out
+}
+
+// Checks a call's arguments (JSON text) against the tool's schema: the
+// arguments as an object, or what is wrong, said so the model can fix it.
+pub fn check(name: &str, args: &str): Result[json.Json, str] {
+    let t = match find(name) {
+        Some(t) { t }
+        None { return Err("there is no tool " + name) }
+    }
+    let text = strings.trim(args)
+    let j = if len(text) == 0 { json.object() } else {
+        match json.parse(&text) {
+            Ok(j) { j }
+            Err(e) { return Err("the arguments are not JSON: " + e.toStr()) }
+        }
+    }
+    if !j.isObject() { return Err("the arguments must be a JSON object") }
+    for a in &t.args {
+        if !j.has(&a.name) {
+            if a.required { return Err("missing argument " + a.name) }
+            continue
+        }
+        let v = j.field(&a.name)
+        if v.isNull() && !a.required { continue }
+        let ok = if a.kind == "string" { v.asStr().isSome() }
+            else if a.kind == "integer" { v.asInt().isSome() }
+            else if a.kind == "boolean" { v.asBool().isSome() }
+            else if a.kind == "array" { v.isArray() }
+            else { v.isObject() }
+        if !ok { return Err("argument " + a.name + " must be " + (if a.kind == "integer" { "an integer" } else { "a " + a.kind })) }
+        if len(a.choices) > 0 {
+            let s = v.asStr().unwrapOr("")
+            var found = false
+            for c in &a.choices { if c == s { found = true } }
+            if !found { return Err("argument " + a.name + " must be one of " + strings.join(&viewsOf(&a.choices), ", ")) }
+        }
+    }
+    for k in j.keys() {
+        var known = false
+        for a in &t.args { if a.name == k { known = true } }
+        if !known { return Err("unknown argument " + k) }
+    }
+    return Ok(j)
+}
+
+fn viewsOf(xs: &[]str): []&str {
+    var out: []&str = []
+    for x in xs { append(mut &out, x) }
+    return out
+}
+
+pub fn argStr(j: &json.Json, k: &str): str {
+    return match j.get(k) {
+        Some(v) { v.asStr().unwrapOr("") }
+        None { "" }
+    }
+}
+
+pub fn argInt(j: &json.Json, k: &str, def: int): int {
+    return match j.get(k) {
+        Some(v) { v.asInt().unwrapOr(def) }
+        None { def }
+    }
+}
+
+pub fn argBool(j: &json.Json, k: &str): bool {
+    return match j.get(k) {
+        Some(v) { v.asBool().unwrapOr(false) }
+        None { false }
+    }
+}
+
+// ---- permissions
+
+// What a call's permission rules see: the command for bash, the path for
+// file tools, the query for history.
+pub fn subject(name: &str, args: &json.Json): str {
+    if name == "bash" { return argStr(args, "command") }
+    for k in ["path", "pattern", "query", "to", "agent"] {
+        let s = argStr(args, k)
+        if len(s) > 0 { return s }
+    }
+    return ""
+}
+
+// Matches text against a rule pattern: * is any run of characters (slashes
+// too), ? is one.
+pub fn wildcard(pat: &str, text: &str): bool {
+    var p = 0
+    var t = 0
+    var star = -1
+    var mark = 0
+    while t < len(text) {
+        if p < len(pat) && (pat[p] == '?' || pat[p] == text[t]) {
+            p += 1
+            t += 1
+        } else if p < len(pat) && pat[p] == '*' {
+            star = p
+            mark = t
+            p += 1
+        } else if star >= 0 {
+            p = star + 1
+            mark += 1
+            t = mark
+        } else {
+            return false
+        }
+    }
+    while p < len(pat) && pat[p] == '*' { p += 1 }
+    return p == len(pat)
+}
+
+// The effect of the rules on a call: the last rule that matches the tool
+// (or "*") and the subject wins; with none, allow. A file tool's path
+// outside root is checked against the rules of external_directory first
+// (ask by default).
+pub fn decide(rules: &[]lxa_config.Rule, name: &str, args: &json.Json, root: &str): lxa_config.Effect {
+    var eff = lxa_config.Effect.Allow
+    let subj = subject(name, args)
+    if name == "read" || name == "write" || name == "edit" || name == "glob" || name == "grep" || name == "list" {
+        let p = argStr(args, "path")
+        if len(p) > 0 && outside(&resolve(root, &p), root) {
+            eff = lxa_config.Effect.Ask
+            for r in rules { if r.tool == "external_directory" && wildcard(&r.pattern, &p) { eff = r.effect } }
+            if eff == lxa_config.Effect.Deny { return eff }
+        }
+    }
+    let outsideEff = eff
+    var matched = false
+    for r in rules {
+        if (r.tool == name || r.tool == "*") && wildcard(&r.pattern, &subj) {
+            eff = r.effect
+            matched = true
+        }
+    }
+    // An external path asks unless a rule of its own allowed it.
+    if outsideEff == lxa_config.Effect.Ask && eff == lxa_config.Effect.Allow && !matched { return outsideEff }
+    if outsideEff == lxa_config.Effect.Ask && eff == lxa_config.Effect.Allow { return outsideEff }
+    return eff
+}
+
+// ---- paths
+
+// p resolved against root ("." and ".." folded).
+pub fn resolve(root: &str, p: &str): str {
+    let full = if len(p) > 0 && p[0] == '/' { p.clone() } else { fs.join(root, p) }
+    var parts: []&str = []
+    for seg in strings.split(&full, "/") {
+        if len(seg) == 0 || seg == "." { continue }
+        if seg == ".." {
+            if len(parts) > 0 { pop(mut &parts) }
+            continue
+        }
+        append(mut &parts, seg)
+    }
+    return "/" + strings.join(&parts, "/")
+}
+
+fn outside(path: &str, root: &str): bool {
+    if path == root { return false }
+    let r = if strings.endsWith(root, "/") { root.clone() } else { root + "/" }
+    return !strings.startsWith(path, &r)
+}
+
+// path relative to root when it is inside it.
+fn rel(path: &str, root: &str): str {
+    if path == root { return "." }
+    let r = root + "/"
+    if strings.startsWith(path, &r) { return path[len(r)..].clone() }
+    return path.clone()
+}
+
+// ---- .gitignore
+
+type IgnoreRule = record {
+    base: str        // the directory of the .gitignore, relative to the root ("" for the root)
+    pat: str
+    neg: bool
+    dirOnly: bool
+    anchored: bool
+}
+
+pub type Ignore = record { rules: []IgnoreRule }
+
+pub fn newIgnore(): Ignore { return Ignore{rules: []} }
+
+// Adds the rules of the .gitignore in dir (relative to root; "" for root).
+pub fn (ig: mut &Ignore) load(root: &str, dir: &str) {
+    let p = if len(dir) == 0 { fs.join(root, ".gitignore") } else { fs.join(root, &(dir + "/.gitignore")) }
+    let text = match io.read(&p) {
+        Ok(t) { t }
+        Err(_) { return }
+    }
+    for line in strings.lines(&text) {
+        var l = strings.trimRight(line)
+        if len(l) == 0 || l[0] == '#' { continue }
+        var neg = false
+        if l[0] == '!' {
+            neg = true
+            l = l[1..].clone()
+        }
+        var dirOnly = false
+        if strings.endsWith(&l, "/") {
+            dirOnly = true
+            l = l[0..len(l) - 1].clone()
+        }
+        let anchored = strings.contains(&l, "/")
+        if len(l) > 0 && l[0] == '/' { l = l[1..].clone() }
+        if len(l) == 0 { continue }
+        append(mut &ig.rules, IgnoreRule{base: dir.clone(), pat: l, neg: neg, dirOnly: dirOnly, anchored: anchored})
+    }
+}
+
+// Whether the path (relative to the root) is ignored. The caller does not
+// enter ignored directories, so a parent's match needs no check here.
+pub fn (ig: &Ignore) ignored(path: &str, isDir: bool): bool {
+    var out = false
+    for r in &ig.rules {
+        if r.dirOnly && !isDir { continue }
+        var from = 0
+        if len(r.base) > 0 {
+            let b = r.base + "/"
+            if !strings.startsWith(path, &b) { continue }
+            from = len(b)
+        }
+        let slash = strings.lastIndexOfByte(path, '/')
+        if !r.anchored && slash >= from { from = slash + 1 }
+        let name = path[from..]
+        let hit = glob.matchPathWith(&r.pat, name, globOpts()).unwrapOr(false)
+        if hit { out = !r.neg }
+    }
+    return out
+}
+
+fn globOpts(): glob.Options {
+    var o = glob.defaults()
+    o.globstar = true
+    o.dot = true
+    return o
+}
+
+// Walks dir (relative to root; "" for root) depth first in name order,
+// skipping .git and ignored paths. visit gets the relative path and whether
+// it is a directory; it returns false to stop the whole walk. depth limits
+// how far down it goes (-1 for no limit).
+fn walk(root: &str, dir: &str, ig: mut &Ignore, depth: int, visit: &fn(&str, bool): bool): bool {
+    let before = len(ig.rules)
+    ig.load(root, dir)
+    let full = if len(dir) == 0 { root.clone() } else { fs.join(root, dir) }
+    var names: []str = []
+    var dirs: []bool = []
+    match fs.list(&full) {
+        Ok(es) {
+            var ns: []str = []
+            for e in &es { append(mut &ns, e.name.clone()) }
+            sort(mut &ns)
+            for n in ns {
+                var isDir = false
+                for e in &es {
+                    if e.name == n { isDir = e.kind == fs.Kind.Dir }
+                }
+                append(mut &names, n)
+                append(mut &dirs, isDir)
+            }
+        }
+        Err(_) {}
+    }
+    var go = true
+    for i in 0..len(names) {
+        if !go { break }
+        let n = &names[i]
+        if n == ".git" { continue }
+        let p = if len(dir) == 0 { n.clone() } else { dir + "/" + n }
+        if ig.ignored(&p, dirs[i]) { continue }
+        if !visit(&p, dirs[i]) {
+            go = false
+            break
+        }
+        if dirs[i] && depth != 0 {
+            if !walk(root, &p, ig, depth - 1, visit) { go = false }
+        }
+    }
+    while len(ig.rules) > before { pop(mut &ig.rules) }
+    return go
+}
+
+// ---- running a tool
+
+// A call for a tool task: everything it needs, owned.
+pub type Job = record {
+    pub root: str
+    pub store: lxa_store.Store
+    pub session: int
+    pub project: int
+    pub entry: int           // the call's entry (bash records its process group under it)
+    pub name: str
+    pub args: json.Json
+}
+
+// A tool's result. A cut output's whole text is a blob: its hash, its
+// compressed bytes and its size, for the caller to store with the result.
+pub type Out = record {
+    pub output: str
+    pub isError: bool
+    pub blob: str
+    pub blobZ: str
+    pub blobSize: int
+}
+
+pub fn ok(s: str): Out { return Out{output: s, isError: false, blob: "", blobZ: "", blobSize: 0} }
+
+pub fn fail(s: str): Out { return Out{output: s, isError: true, blob: "", blobZ: "", blobSize: 0} }
+
+// Runs a worker tool (a task function: the job is moved in).
+pub fn run(j: Job): Out {
+    var o = runTool(&j)
+    // Paths in messages are relative to the project, as the model gave them.
+    if o.isError { o.output = strings.replaceAll(&o.output, &(j.root + "/"), "") }
+    return o
+}
+
+fn runTool(j: &Job): Out {
+    let n = j.name.clone()
+    if n == "read" { return readTool(j) }
+    if n == "write" { return writeTool(j) }
+    if n == "edit" { return editTool(j) }
+    if n == "glob" { return globTool(j) }
+    if n == "grep" { return grepTool(j) }
+    if n == "list" { return listTool(j) }
+    if n == "bash" { return bashTool(j) }
+    if n == "history_search" { return searchTool(j) }
+    if n == "history_read" { return historyRead(j) }
+    return fail("there is no tool " + n)
+}
+
+// The test hook of the kill tests: LXA_TEST_PAUSE=edit (or write, bash)
+// stops that tool for 30 s after its call is marked running and before it
+// acts, saying so on stderr.
+fn testPause(name: &str) {
+    if os.envOr("LXA_TEST_PAUSE", "") == name {
+        eprintln("lxa-test: paused in " + name)
+        task.sleep(30000)
+    }
+}
+
+fn readTool(j: &Job): Out {
+    let path = resolve(&j.root, &argStr(&j.args, "path"))
+    let st = match fs.stat(&path) {
+        Ok(s) { s }
+        Err(e) { return fail(e.toStr()) }
+    }
+    if st.isDir() { return fail(path + " is a directory: use list") }
+    if st.size > READ_FILE_MAX { return fail($"{path} has {st.size} bytes: too large to read; use grep or bash (head, sed -n)") }
+    let text = match io.read(&path) {
+        Ok(t) { t }
+        Err(e) { return fail(e.toStr()) }
+    }
+    let probe = text[0..min(len(text), 8192)]
+    if strings.indexOfByte(probe, 0, 0) >= 0 { return ok($"{rel(&path, &j.root)} is a binary file of {len(text)} bytes") }
+    let offset = argInt(&j.args, "offset", 1)
+    let first = if offset < 1 { 1 } else { offset }
+    let limit = argInt(&j.args, "limit", READ_LINES)
+    var out = ""
+    var n = 0
+    var shown = 0
+    var cutAt = 0
+    for line in strings.lines(&text) {
+        n += 1
+        if n < first { continue }
+        if shown >= limit || len(out) > READ_OUT_MAX {
+            if cutAt == 0 { cutAt = n }
+            continue
+        }
+        out += strings.padLeft(&n.toStr(), 6, ' ')
+        out.addByte('\t')
+        if len(line) > READ_LINE_MAX {
+            out += lxa_store.cutUtf8(line, READ_LINE_MAX)
+            out += " ... (line cut)"
+        } else {
+            out += line
+        }
+        out.addByte('\n')
+        shown += 1
+    }
+    if n == 0 { return ok(rel(&path, &j.root) + " is empty") }
+    if first > n { return fail($"{rel(&path, &j.root)} has {n} lines; offset {first} is past the end") }
+    if cutAt > 0 { out += $"(the file has {n} lines; read on with offset {cutAt})\n" }
+    return ok(out)
+}
+
+// The mode bits to keep when a file is replaced (0 for a new file).
+fn modeOf(path: &str): int {
+    return match fs.stat(path) {
+        Ok(s) { s.perm() }
+        Err(_) { 0 }
+    }
+}
+
+fn writeFile(path: &str, data: &str): Result[Unit, str] {
+    let dir = fs.dirName(path)
+    if len(dir) > 0 && !fs.isDir(&dir) {
+        match fs.mkdirAll(&dir) {
+            Ok(_) {}
+            Err(e) { return Err(e.toStr()) }
+        }
+    }
+    let mode = modeOf(path)
+    match fs.writeAtomic(path, data) {
+        Ok(_) {}
+        Err(e) { return Err(e.toStr()) }
+    }
+    if mode != 0 { fs.chmod(path, mode) }
+    return Ok(Unit{})
+}
+
+fn writeTool(j: &Job): Out {
+    let path = resolve(&j.root, &argStr(&j.args, "path"))
+    let content = argStr(&j.args, "content")
+    testPause("write")
+    let existed = fs.exists(&path)
+    match writeFile(&path, &content) {
+        Ok(_) {}
+        Err(e) { return fail(e) }
+    }
+    let lines = strings.count(&content, "\n")
+    let verb = if existed { "wrote" } else { "created" }
+    return ok($"{verb} {rel(&path, &j.root)} ({len(content)} bytes, {lines} lines)")
+}
+
+fn editTool(j: &Job): Out {
+    let path = resolve(&j.root, &argStr(&j.args, "path"))
+    let old = argStr(&j.args, "old")
+    let new = argStr(&j.args, "new")
+    if len(old) == 0 { return fail("old is empty: use write to create a file") }
+    if old == new { return fail("old and new are the same") }
+    let text = match io.read(&path) {
+        Ok(t) { t }
+        Err(e) { return fail(e.toStr()) }
+    }
+    let n = strings.count(&text, &old)
+    if n == 0 { return fail("old was not found in " + rel(&path, &j.root) + " (it must match exactly, spaces and line breaks included)") }
+    let all = argBool(&j.args, "replace_all")
+    if n > 1 && !all { return fail($"old occurs {n} times in {rel(&path, &j.root)}: give more of the surrounding text, or set replace_all") }
+    testPause("edit")
+    let out = if all { strings.replaceAll(&text, &old, &new) } else { strings.replaceN(&text, &old, &new, 1) }
+    match writeFile(&path, &out) {
+        Ok(_) {}
+        Err(e) { return fail(e) }
+    }
+    let minus = strings.count(&old, "\n") + 1
+    let plus = strings.count(&new, "\n") + 1
+    let times = if all && n > 1 { $" ({n} places)" } else { "" }
+    return ok($"edited {rel(&path, &j.root)}: -{minus} +{plus} lines{times}")
+}
+
+fn min(a: int, b: int): int { return if a < b { a } else { b } }
+
+fn base(j: &Job): str {
+    let p = argStr(&j.args, "path")
+    return if len(p) == 0 { j.root.clone() } else { resolve(&j.root, &p) }
+}
+
+fn globTool(j: &Job): Out {
+    let dir = base(j)
+    if !fs.isDir(&dir) { return fail(dir + " is not a directory") }
+    let pat = match glob.compileWith(&argStr(&j.args, "pattern"), globOpts()) {
+        Ok(p) { p }
+        Err(e) { return fail("bad pattern: " + e.toStr()) }
+    }
+    var ig = newIgnore()
+    // Rules of .gitignore files above dir, from the root down.
+    if dir != j.root && !outside(&dir, &j.root) { loadAbove(&j.root, &rel(&dir, &j.root), mut &ig) }
+    var found: []str = []
+    var more = false
+    walk(&dir, "", mut &ig, -1, fn(p: &str, isDir: bool): bool {
+        if !isDir && pat.matches(p) {
+            if len(found) >= GLOB_MAX {
+                more = true
+                return false
+            }
+            append(mut &found, p.clone())
+        }
+        return true
+    })
+    if len(found) == 0 { return ok("no files match") }
+    var out = ""
+    let prefix = if dir == j.root { "" } else { rel(&dir, &j.root) + "/" }
+    for f in &found { out.addLine(prefix + f) }
+    if more { out += $"(stopped at {GLOB_MAX} files; narrow the pattern)\n" }
+    return ok(out)
+}
+
+fn loadAbove(root: &str, relDir: &str, ig: mut &Ignore) {
+    ig.load(root, "")
+    var acc = ""
+    for seg in strings.split(relDir, "/") {
+        if len(acc) > 0 { acc += "/" }
+        acc += seg
+        if acc != relDir { ig.load(root, &acc) }
+    }
+}
+
+fn grepTool(j: &Job): Out {
+    let re = match regex.compile(&argStr(&j.args, "pattern")) {
+        Ok(r) { r }
+        Err(e) { return fail("bad pattern: " + e.toStr()) }
+    }
+    let inc = argStr(&j.args, "include")
+    let incPat = if len(inc) > 0 {
+        match glob.compileWith(&inc, globOpts()) {
+            Ok(p) { Some(p) }
+            Err(e) { return fail("bad include: " + e.toStr()) }
+        }
+    } else { None }
+    let target = base(j)
+    var hits = ""
+    var count = 0
+    var more = false
+    var files: []str = []
+    if fs.isFile(&target) {
+        append(mut &files, target.clone())
+    } else if fs.isDir(&target) {
+        var ig = newIgnore()
+        if target != j.root && !outside(&target, &j.root) { loadAbove(&j.root, &rel(&target, &j.root), mut &ig) }
+        walk(&target, "", mut &ig, -1, fn(p: &str, isDir: bool): bool {
+            if isDir { return true }
+            match &incPat {
+                Some(ip) {
+                    let slash = strings.lastIndexOfByte(p, '/')
+                    let name = p[slash + 1..]
+                    if !ip.matches(name) && !ip.matches(p) { return true }
+                }
+                None {}
+            }
+            append(mut &files, fs.join(&target, p))
+            return len(files) < 100000
+        })
+    } else {
+        return fail(target + " does not exist")
+    }
+    for f in &files {
+        if more { break }
+        let st = match fs.stat(f) {
+            Ok(s) { s }
+            Err(_) { continue }
+        }
+        if st.size > 4194304 { continue }
+        let text = match io.read(f) {
+            Ok(t) { t }
+            Err(_) { continue }
+        }
+        let probe = text[0..min(len(text), 8192)]
+        if strings.indexOfByte(probe, 0, 0) >= 0 { continue }
+        var n = 0
+        for line in strings.lines(&text) {
+            n += 1
+            if !re.isMatch(line) { continue }
+            if count >= GREP_MAX {
+                more = true
+                break
+            }
+            hits += rel(f, &j.root)
+            hits += ":"
+            hits.addInt(n)
+            hits += ": "
+            if len(line) > 300 {
+                hits += lxa_store.cutUtf8(line, 300)
+                hits.addLine(" ...")
+            } else {
+                hits.addLine(line)
+            }
+            count += 1
+        }
+        task.yield()
+    }
+    if count == 0 { return ok("no matches") }
+    if more { hits += $"(stopped at {GREP_MAX} matches; narrow the pattern or the path)\n" }
+    return ok(hits)
+}
+
+fn listTool(j: &Job): Out {
+    let dir = base(j)
+    if !fs.isDir(&dir) { return fail(dir + " is not a directory") }
+    var ig = newIgnore()
+    if dir != j.root && !outside(&dir, &j.root) { loadAbove(&j.root, &rel(&dir, &j.root), mut &ig) }
+    var out = rel(&dir, &j.root) + "/\n"
+    var n = 0
+    var more = false
+    walk(&dir, "", mut &ig, 2, fn(p: &str, isDir: bool): bool {
+        if n >= LIST_MAX {
+            more = true
+            return false
+        }
+        let depth = strings.count(p, "/")
+        let slash = strings.lastIndexOfByte(p, '/')
+        out += strings.repeat("  ", depth + 1)
+        out += p[slash + 1..]
+        if isDir { out.addByte('/') }
+        out.addByte('\n')
+        n += 1
+        return true
+    })
+    if more { out += $"(stopped at {LIST_MAX} entries; list a subdirectory)\n" }
+    return ok(out)
+}
+
+// ---- bash
+
+// What a command printed: all of it while short, then its head, its tail,
+// and the whole compressed.
+type Capture = record {
+    head: str
+    tail: str
+    total: int
+    z: str
+    comp: []zstd.Compressor     // one once the output passed BLOB_OVER
+    hasher: []crypto.Hasher
+    lost: bool                  // compression failed: the blob is incomplete
+}
+
+fn newCapture(): Capture { return Capture{head: "", tail: "", total: 0, z: "", comp: [], hasher: [], lost: false} }
+
+fn (c: mut &Capture) add(chunk: &str) {
+    c.total += len(chunk)
+    if c.total <= lxa_store.BLOB_OVER && len(c.comp) == 0 {
+        c.head += chunk
+        return
+    }
+    if len(c.comp) == 0 && !c.lost {
+        // From here on the whole output also goes to the compressor.
+        match zstd.newCompressor(3) {
+            Ok(z) { append(mut &c.comp, z) }
+            Err(_) { c.lost = true }
+        }
+        match crypto.newHasher(crypto.HashAlg.Sha256) {
+            Ok(h) { append(mut &c.hasher, h) }
+            Err(_) { c.lost = true }
+        }
+        let first = replace(mut &c.head, "")
+        c.feed(&first)
+        c.head = lxa_store.cutUtf8(&first, KEEP_HEAD)
+        c.tail = first[len(c.head)..].clone()
+    }
+    c.feed(chunk)
+    c.tail += chunk
+    if len(c.tail) > 2 * KEEP_TAIL {
+        c.tail = c.tail[len(c.tail) - KEEP_TAIL..].clone()
+    }
+}
+
+fn (c: mut &Capture) feed(s: &str) {
+    if c.lost || len(c.comp) == 0 || len(c.hasher) == 0 { return }
+    match c.comp[0].write(s) {
+        Ok(b) { c.z += b }
+        Err(_) { c.lost = true }
+    }
+    if c.hasher[0].update(s).isErr() { c.lost = true }
+}
+
+// The text for the model, and the blob when the output was cut.
+fn (c: mut &Capture) finish(): Out {
+    if len(c.comp) == 0 && !c.lost { return ok(replace(mut &c.head, "")) }
+    var hash = ""
+    if len(c.comp) > 0 {
+        var z = pop(mut &c.comp)
+        match z.finish() {
+            Ok(b) { c.z += b }
+            Err(_) { c.lost = true }
+        }
+    }
+    if len(c.hasher) > 0 {
+        let h = pop(mut &c.hasher)
+        hash = crypto.hex(&h.finish().unwrapOr(""))
+    }
+    var tail = c.tail.clone()
+    if len(tail) > KEEP_TAIL { tail = tail[len(tail) - KEEP_TAIL..].clone() }
+    // Start the tail at a character and, if one is near, a line.
+    var k = 0
+    while k < len(tail) && (tail[k] & 0xC0) == 0x80 { k += 1 }
+    let nl = strings.indexOfByte(&tail, '\n', k)
+    if nl >= 0 && nl < 512 { k = nl + 1 }
+    let omitted = c.total - len(c.head) - (len(tail) - k)
+    var text = c.head.clone()
+    if c.lost || len(hash) < 12 {
+        text += $"\n[... {omitted} bytes omitted ...]\n"
+        return Out{output: text + tail[k..], isError: false, blob: "", blobZ: "", blobSize: 0}
+    }
+    text += $"\n[... {omitted} bytes omitted; the whole output ({c.total} bytes) is stored as blob {hash[0..12]} ...]\n"
+    text += tail[k..]
+    return Out{output: text, isError: false, blob: hash, blobZ: replace(mut &c.z, ""), blobSize: c.total}
+}
+
+// The start time of a process (field 22 of /proc/PID/stat, in clock ticks
+// since boot): with the pid it names a process even after pids are reused.
+pub fn startTime(pid: int): int {
+    let t = match io.read(&("/proc/" + pid.toStr() + "/stat")) {
+        Ok(t) { t }
+        Err(_) { return 0 }
+    }
+    let close = strings.lastIndexOfByte(&t, ')')
+    if close < 0 { return 0 }
+    let fields = strings.fields(t[close + 1..])
+    if len(fields) < 20 { return 0 }
+    return strings.parseIntOpt(fields[19]).unwrapOr(0)
+}
+
+extern "c" fn kill(pid: i32, sig: i32): i32
+
+// Kills the process groups of commands that outlived a crashed lxa (design 5):
+// each recorded group whose leader is still the same process gets SIGKILL.
+// The records go. The number killed.
+pub fn killOrphans(st: &lxa_store.Store, session: int): int {
+    let cs = match st.commands(session) {
+        Ok(c) { c }
+        Err(_) { return 0 }
+    }
+    var n = 0
+    var i = 0
+    while i + 2 < len(cs) + 0 && i + 2 <= len(cs) - 1 {
+        let entry = cs[i]
+        let pgid = cs[i + 1]
+        let start = cs[i + 2]
+        if pgid > 1 && startTime(pgid) == start && start != 0 {
+            kill(i32(0 - pgid), 9)
+            n += 1
+        }
+        st.removeCommand(entry)
+        i += 3
+    }
+    return n
+}
+
+fn secs(ms: int): str { return if ms < 1000 { $"{ms} ms" } else { $"{ms / 1000} s" } }
+
+fn bashTool(j: &Job): Out {
+    let command = argStr(&j.args, "command")
+    var ms = argInt(&j.args, "timeout_ms", BASH_TIMEOUT_MS)
+    if ms <= 0 { ms = BASH_TIMEOUT_MS }
+    if ms > BASH_MAX_TIMEOUT_MS { ms = BASH_MAX_TIMEOUT_MS }
+    var cmd = proc.command("bash", ["-c", command.clone()])
+    cmd.newGroup = true
+    cmd.cwd = j.root.clone()
+    cmd.stdin = proc.Stdio.Null
+    cmd.stdout = proc.Stdio.Pipe
+    cmd.stderr = proc.Stdio.Stdout
+    var child = match proc.start(&cmd) {
+        Ok(c) { c }
+        Err(e) { return fail(e.toStr()) }
+    }
+    let pgid = child.pgid()
+    if j.entry > 0 { j.store.addCommand(j.entry, pgid, startTime(pgid)) }
+    testPause("bash")
+    var cap = newCapture()
+    let pipe = child.takeStdout()
+    var stop = ""
+    let res = task.within(ms, fn(): Result[proc.Exit, proc.ProcError] {
+        var buf = array(65536, byte(0))
+        while true {
+            match pipe.read(mut &buf) {
+                Ok(n) {
+                    if n == 0 { break }
+                    cap.add(&strFromBytes(&buf[0..n]))
+                }
+                Err(e) {
+                    if e.isTimeout() { stop = "timeout" } else if e.isCancelled() { stop = "cancelled" }
+                    break
+                }
+            }
+        }
+        return child.wait()
+    })
+    var out = cap.finish()
+    if len(out.output) > 0 && !strings.endsWith(&out.output, "\n") { out.output += "\n" }
+    match res {
+        Ok(ex) {
+            if stop == "timeout" {
+                out.output += "[stopped after " + secs(ms) + ": the command timed out]"
+                out.isError = true
+            } else if !ex.ok() {
+                out.output += "[" + ex.toStr() + "]"
+                out.isError = true
+            }
+        }
+        Err(e) {
+            if e.isTimeout() || stop == "timeout" {
+                out.output += "[stopped after " + secs(ms) + ": the command timed out]"
+            } else if e.isCancelled() || stop == "cancelled" {
+                out.output += "[interrupted]"
+            } else {
+                out.output += "[" + e.toStr() + "]"
+            }
+            out.isError = true
+        }
+    }
+    if len(out.output) == 0 { out.output = "(no output)" }
+    return out
+}
+
+// ---- history (design 6)
+
+fn searchTool(j: &Job): Out {
+    let scope = match lxa_store.parseScope(&(if len(argStr(&j.args, "scope")) > 0 { argStr(&j.args, "scope") } else { "session" })) {
+        Some(s) { s }
+        None { lxa_store.Scope.InSession }
+    }
+    var since = 0
+    let sinceText = argStr(&j.args, "since")
+    if len(sinceText) > 0 {
+        match time.parseDate(&sinceText) {
+            Some(d) { since = time.daysOfDate(d) * 86400 }
+            None { return fail("since must be a date, YYYY-MM-DD") }
+        }
+    }
+    let q = lxa_store.Query{text: argStr(&j.args, "query"), scope: scope, session: j.session, project: j.project,
+        agent: argStr(&j.args, "agent"), since: since, limit: argInt(&j.args, "limit", 20)}
+    let hits = match j.store.search(&q) {
+        Ok(h) { h }
+        Err(e) { return fail("search: " + e.toStr()) }
+    }
+    if len(hits) == 0 { return ok("no hits") }
+    var out = ""
+    for h in &hits {
+        out += $"e:{h.entry} · {time.isoDate(h.created)} · \"{h.title}\" · {h.agent} · {h.kind}: "
+        out.addLine(strings.replaceAll(&h.snippet, "\n", " "))
+    }
+    out += "(history_read with an entry id shows the entries around it)\n"
+    return ok(out)
+}
+
+// An entry as a few lines of text, long ones trimmed.
+pub fn entryText(e: &lxa_core.Entry, max: int): str {
+    var head = $"e:{e.id} {e.role.toStr()}"
+    var body = ""
+    match &e.part {
+        lxa_core.Part.Text(t) { body = t.clone() }
+        lxa_core.Part.Reasoning(t) {
+            head += " (reasoning)"
+            body = t.clone()
+        }
+        lxa_core.Part.ToolCall(id, name, args) { body = "call " + lxa_store.callLine(name, args) }
+        lxa_core.Part.ToolResult(id, out, isErr) {
+            head += if isErr { " (error result)" } else { " (result)" }
+            body = out.clone()
+        }
+        lxa_core.Part.Message(from, t) { body = "[message from " + from + "] " + t }
+        lxa_core.Part.Summary(t) {
+            head += " (summary)"
+            body = t.clone()
+        }
+        lxa_core.Part.Compaction(kind, t) { body = "[" + kind + "] " + t }
+    }
+    if len(body) > max { body = lxa_store.cutUtf8(&body, max) + $" ... ({len(body)} bytes)" }
+    return head + ": " + body
+}
+
+fn historyRead(j: &Job): Out {
+    let id = argInt(&j.args, "entry", 0)
+    let e = match j.store.entry(id) {
+        Ok(v) {
+            match v {
+                Some(e) { e }
+                None { return fail($"there is no entry {id}") }
+            }
+        }
+        Err(err) { return fail(err.toStr()) }
+    }
+    let before = argInt(&j.args, "before", 5)
+    let after = argInt(&j.args, "after", 5)
+    let es = match j.store.window(e.agent, e.seq, if before < 0 { 0 } else { before }, if after < 0 { 0 } else { after }) {
+        Ok(es) { es }
+        Err(err) { return fail(err.toStr()) }
+    }
+    var out = ""
+    for x in &es {
+        if x.id == id { out += "> " }
+        out.addLine(entryText(x, 2000))
+    }
+    return ok(out)
+}
