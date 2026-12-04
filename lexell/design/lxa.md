@@ -222,7 +222,10 @@ for 100 ms, reloads, and tells the rest of the app only when the result differs.
 
 **What is watched:**
 - `~/.config/lxa/` and the project's `.lxa/`: `config.yaml`, `agents/`, `skills/`, `themes/`
-- `AGENTS.md` (and `CLAUDE.md`) in the project
+- `~/.config/lxa/` and the project's `.lxa/`: `agents/`, `skills/`, `commands/`
+- the instruction files the system prompt has (7.11): the user's `AGENTS.md` (or
+  `~/.claude/CLAUDE.md`), and `AGENTS.md` and `CLAUDE.md` from the repository's top down to
+  the working directory
 
 **How:** a new library module, `lib/fswatch.lxl`.
 - It uses inotify on Linux, waited on as a task like any other file descriptor.
@@ -242,8 +245,8 @@ for 100 ms, reloads, and tells the rest of the app only when the result differs.
 | a model the session uses is removed | the session keeps its model ref. The next request stops with a notice, and the model picker opens. |
 | `ui:` (theme, view defaults), themes, `keys:` | at once, on the next frame |
 | agent definitions | new and changed agents appear in the pickers and the Tab cycle at once. A running agent keeps the definition it started with, because its system prompt is part of its cached prompt and of its resume record. `/agent reload` applies the new one to the current agent. |
-| skills | the `/skills` dialog and `@` completion update at once. Running agents are told at their next user turn, by an appended note ("new skills: x, y"), not by rewriting their system prompt, so the prompt cache holds (section 3.3). |
-| `AGENTS.md` | the same: an appended note at the next user turn ("AGENTS.md changed:" and the new text, or a diff when it is short) |
+| skills, subagents | the `skill` and `task` tools use the new ones at once. The main agent is told with its next prompt, by a note listing the new, changed and removed skills and subagents its tools can reach, not by rewriting its system prompt, so the prompt cache holds (section 3.3). Built 2026-12-04. |
+| `AGENTS.md`, `CLAUDE.md` | the same: a note with the next prompt ("sub/AGENTS.md changed. Its text now:" and the text) |
 | API key sources | re-read when they change, and after any 401 |
 
 **A bad edit** keeps the last good config. A toast shows the error with its file and line,
@@ -756,6 +759,12 @@ tokens per round.
 A setting chooses the default view; another chooses whether reasoning streams in the
 detailed view or shows as a collapsed "thought for 12 s" line.
 
+**The last answer as written** (built 2026-12-04, the user's request): `/copy` puts the
+newest answer of the agent in view on the clipboard as the model wrote it (its Markdown,
+not the screen's rendering), through `wl-copy` on Wayland, else the terminal (OSC 52).
+`/save [FILE]` writes it to FILE (relative to the working directory), or to a new
+`lxa-answer-SESSION-N.md` there; an existing file is not replaced.
+
 ### 7.12 The tasks area and agent views
 
 The user's request (2026-12-04), after Antigravity and OpenCode:
@@ -983,7 +992,19 @@ lands with its golden files (layer 1) and at least one tuidrive script (layer 2)
 - A file with a problem is reported with the config's problems (`lxa config check`): an
   agent file whose front matter does not parse, and a skill without a description (agents
   choose skills by it), are left out; a bad field is ignored and the rest kept.
-- `AGENTS.md` (or `CLAUDE.md`) at the project root goes into the system prompt.
+- **Instruction files** (built 2026-12-04, as OpenCode's `instruction-discovery.ts` and
+  its read tool do it):
+  - The system prompt has, outermost first: the user's own (`AGENTS.md` beside the user's
+    `config.yaml`, else `~/.claude/CLAUDE.md`), then each directory's from the repository's
+    top (the nearest directory up with a `.git`, not above the home directory) down to the
+    working directory. Outside a repository it is the working directory's alone. A directory
+    without `AGENTS.md` gives its `CLAUDE.md`; each file is cut at 16 KiB.
+  - A directory below the working directory comes with the first file `read` there: the
+    file's text follows "Instructions from sub/AGENTS.md, for the files under sub/:". It is
+    given once per conversation; after a compaction the next read there gives it again.
+  - `/prompt` shows the system prompt and tools of the agent in view as its next request
+    sends them; `/agent reload` rebuilds them from the files and config as they are now
+    (the provider's prompt cache starts again).
 
 ## 8. Agents, tools and messages
 

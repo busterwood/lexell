@@ -39,6 +39,7 @@ import "./lxa_defs"
 import "./lxa_jobs"
 import "fswatch"
 import "fs"
+import "proc"
 
 // No bytes from the model for this long: the status line says so (7.5).
 const STALL_MS = 20000
@@ -100,6 +101,7 @@ pub type App = record {
     pub titleAs: str                 // the source the title it brings gets: auto, or user for /title
     titleAsked: bool                 // the first naming request went out (once per process and session)
     pub windowTitle: str             // the terminal's title, set by the loop when it changes
+    pub clip: str                    // text for the loop to put on the clipboard (OSC 52; "" none)
     pub switchTo: int                // /new (0) or /resume (an id): the loop pauses this session and opens that; -1 none
     pick: str                        // the picker open in Mode.Pick: model, thinking or agent
     newThinking: str                 // the thinking level chosen for a new session ("" the model's default)
@@ -126,7 +128,9 @@ const COUNT_MS = 250             // the activity line's word and token counts ch
 fn commands(): [][]str {
     return [["new", "", "start a new session"], ["resume", "[ID]", "open another session"],
     ["model", "[REF]", "choose the model"], ["thinking", "[LEVEL]", "choose the thinking level"],
-    ["agent", "[NAME]", "choose the agent (Tab cycles)"], ["compact", "[notes]", "compact the conversation"],
+    ["agent", "[NAME|reload]", "choose the agent (Tab cycles); reload: give it the current instructions and tools"],
+    ["prompt", "", "the system prompt and tools of the agent in view"],
+    ["copy", "", "copy the last answer as Markdown"], ["save", "[FILE]", "save the last answer as Markdown"], ["compact", "[notes]", "compact the conversation"],
     ["stop", "", "stop the agent in view"], ["title", "", "name the session again"], ["rename", "TITLE", "set the session's title"],
     ["undo", "", "go back to before your last prompt; it returns to the editor"],
     ["redo", "", "put back what /undo took away"], ["timeline", "", "your prompts: go back to before any of them"],
@@ -190,7 +194,7 @@ pub fn newApp(rt: &lxa_agent.Runtime, session: int, main: int, th: &tui.Theme, c
         dialog: w.newDialog("", w.DialogSize.Small), toast: None, status: "", quit: false, wantStart: false, now: 0,
         tick: 0, cols: cols, rows: rows, title: "", model: "", thinking: "", contextTokens: 0, contextMax: 0,
         cost: Decimal.zero(), root: o.root.clone(), agentDef: "build", newModel: "", titleSource: "", wantTitle: "",
-        titleAs: "auto", titleAsked: false, windowTitle: "", switchTo: -1, pick: "", newThinking: "", mainDef: "build",
+        titleAs: "auto", titleAsked: false, windowTitle: "", clip: "", switchTo: -1, pick: "", newThinking: "", mainDef: "build",
         compSel: 0, compShut: "", parents: newFastMap(), activities: newFastMap(), startedAt: newFastMap(), doneAt: newFastMap(),
         taskSel: -1, undone: ""}
     a.loadHistory()
@@ -842,7 +846,13 @@ fn (a: mut &App) command(text: &str): bool {
             a.toastMsg("nothing is running here", w.ToastKind.Info)
         }
     } else if name == "/agent" {
-        if len(rest) == 0 { a.openAgents() } else { a.setAgent(&rest) }
+        if len(rest) == 0 { a.openAgents() } else if rest == "reload" { a.reloadAgent() } else { a.setAgent(&rest) }
+    } else if name == "/prompt" {
+        a.openPrompt()
+    } else if name == "/copy" {
+        a.copyAnswer()
+    } else if name == "/save" {
+        a.saveAnswer(&rest)
     } else if name == "/undo" {
         a.undoTo(0)
     } else if name == "/redo" {
@@ -1301,14 +1311,170 @@ fn (a: mut &App) backgroundCommand(): bool {
     return true
 }
 
+// ---------------------------------------------------------------- /agent reload, /prompt, /copy, /save
+
+// The agent in view: the subagent opened, else the main agent (0 before the first prompt).
+fn (a: &App) viewedAgent(): int { return if a.focus != 0 { a.focus } else { a.main } }
+
+// /agent reload: the agent in view gets its definition as the config and the
+// instruction files give it now. Its system prompt changes, so the
+// provider's cached prefix starts again.
+fn (a: mut &App) reloadAgent() {
+    let agent = a.viewedAgent()
+    if agent == 0 {
+        a.toastMsg("nothing to reload: a new session starts with the current definition", w.ToastKind.Info)
+        return
+    }
+    match a.rt.applyDefinition(agent) {
+        Ok(_) { a.toastMsg("agent reloaded: its next request has the current instructions, skills and tools", w.ToastKind.Success) }
+        Err(e) { a.toastMsg(&("/agent reload: " + e.toStr()), w.ToastKind.Error) }
+    }
+}
+
+// /prompt: the system prompt and tools the agent in view runs with (as
+// stored: what its next request sends).
+fn (a: mut &App) openPrompt() {
+    let agent = a.viewedAgent()
+    let cfg = a.rt.config()
+    var rec = lxa_defs.current(&cfg, &a.currentDef(), &a.root, false)
+    if agent != 0 {
+        match a.st.agent(agent) {
+            Ok(ag) { rec = lxa_defs.decode(&ag.definition, &cfg, &ag.def, &a.root, ag.parent != 0) }
+            Err(e) {
+                a.toastMsg(&e.toStr(), w.ToastKind.Error)
+                return
+            }
+        }
+    }
+    var opts: []w.SelectOption = []
+    for l in wrapPlain(&("Tools: " + strings.join(&viewsOfStr(&rec.tools), " ")), 100) { append(mut &opts, w.option(&l, &len(opts).toStr())) }
+    append(mut &opts, w.option("", &len(opts).toStr()))
+    for line in strings.split(&rec.system, "\n") {
+        for l in wrapPlain(&strings.replaceAll(&line, "\t", "    "), 100) { append(mut &opts, w.option(&l, &len(opts).toStr())) }
+    }
+    a.openPick("prompt", &$"{rec.name}: system prompt, about {len(rec.system) / 4} tokens", opts, w.DialogSize.Large)
+    a.dialog.hints = [w.hint("↑↓", "scroll"), w.hint("type", "filter"), w.hint("esc", "close")]
+}
+
+fn viewsOfStr(xs: &[]str): []&str {
+    var out: []&str = []
+    for x in xs { append(mut &out, x) }
+    return out
+}
+
+// line cut into pieces of at most width bytes, at spaces where it can be.
+fn wrapPlain(line: &str, width: int): []str {
+    var out: []str = []
+    var rest = line.clone()
+    while len(rest) > width {
+        var cut = width
+        while cut > width / 2 && rest[cut] != ' ' { cut -= 1 }
+        if rest[cut] != ' ' { cut = width }
+        while cut > 0 && (rest[cut] & byte(0xC0)) == byte(0x80) { cut -= 1 }
+        append(mut &out, rest[0..cut].clone())
+        let from = if rest[cut] == ' ' { cut + 1 } else { cut }
+        rest = rest[from..len(rest)].clone()
+    }
+    append(mut &out, rest)
+    return out
+}
+
+// The newest answer of the agent in view, as the model wrote it (its
+// Markdown, not the screen's rendering); "" when there is none.
+fn (a: &App) lastAnswer(): str {
+    let agent = a.viewedAgent()
+    if agent == 0 { return "" }
+    let es = a.st.use(fn(db: &sqlite.Db): Result[[]lxa_core.Entry, lxa_store.Error] {
+        return lxa_store.rangeEntries(db, agent, 0, 1 << 60)
+    }).unwrapOr([])
+    var i = len(es) - 1
+    while i >= 0 {
+        if es[i].role == lxa_core.Role.Assistant {
+            match &es[i].part {
+                lxa_core.Part.Text(t) { if len(strings.trim(t)) > 0 { return t.clone() } }
+                else {}
+            }
+        }
+        i -= 1
+    }
+    return ""
+}
+
+// /copy: the last answer's Markdown on the clipboard: through wl-copy on
+// Wayland, else the terminal (OSC 52).
+fn (a: mut &App) copyAnswer() {
+    let t = a.lastAnswer()
+    if len(t) == 0 {
+        a.toastMsg("no answer to copy yet", w.ToastKind.Info)
+        return
+    }
+    let wayland = len(os.env("WAYLAND_DISPLAY").unwrapOr("")) > 0
+    if !(wayland && wlCopy(&t)) { a.clip = t.clone() }
+    let n = len(strings.split(&strings.trimRight(&t), "\n"))
+    a.toastMsg(&$"copied the last answer: {n} lines of Markdown", w.ToastKind.Success)
+}
+
+// text on the Wayland clipboard; false when wl-copy is missing or fails.
+fn wlCopy(text: &str): bool {
+    var cmd = proc.command("wl-copy", [])
+    cmd.stdin = proc.Stdio.Pipe
+    cmd.stdout = proc.Stdio.Null
+    cmd.stderr = proc.Stdio.Null
+    var child = match proc.start(&cmd) {
+        Ok(c) { c }
+        Err(_) { return false }
+    }
+    var inp = child.takeStdin()
+    let wrote = inp.writeStr(text).isOk()
+    inp.close()
+    return match child.wait() {
+        Ok(ex) { wrote && ex.ok() }
+        Err(_) { false }
+    }
+}
+
+// /save [FILE]: the last answer's Markdown in FILE (relative to the working
+// directory), or in a new lxa-answer-SESSION-N.md there. An existing file
+// is not replaced.
+fn (a: mut &App) saveAnswer(name: &str) {
+    let t = a.lastAnswer()
+    if len(t) == 0 {
+        a.toastMsg("no answer to save yet", w.ToastKind.Info)
+        return
+    }
+    var path = ""
+    if len(name) == 0 {
+        var n = 1
+        while true {
+            path = fs.join(&a.root, &$"lxa-answer-{a.session}-{n}.md")
+            if !fs.exists(&path) { break }
+            n += 1
+        }
+    } else if strings.startsWith(name, "~/") {
+        path = fs.join(&os.homeDir(), &name[2..len(name)])
+    } else {
+        path = fs.join(&a.root, name)
+    }
+    if fs.exists(&path) {
+        a.toastMsg(&$"{lxa_config.shortPath(&path, &a.root)} exists: give another name", w.ToastKind.Warning)
+        return
+    }
+    match io.write(&path, &t) {
+        Ok(_) { a.toastMsg(&$"saved the last answer to {lxa_config.shortPath(&path, &a.root)}", w.ToastKind.Success) }
+        Err(e) { a.toastMsg(&("/save: " + e.toStr()), w.ToastKind.Error) }
+    }
+}
+
 // ---------------------------------------------------------------- live reload (design 3.4)
 
 // The files whose changes lxa applies while it runs: the user's config,
-// the project's (where it is, or where it would be), AGENTS.md, CLAUDE.md.
+// the project's (where it is, or where it would be), the instruction files
+// (AGENTS.md, CLAUDE.md: the user's and the repository's down to here).
 pub fn watchRoots(root: &str): []str {
     var proj = lxa_config.projectPath(root)
     if len(proj) == 0 { proj = fs.join(root, ".lxa/config.yaml") }
-    var out = [lxa_config.userPath(), proj, fs.join(root, "AGENTS.md"), fs.join(root, "CLAUDE.md")]
+    var out = [lxa_config.userPath(), proj]
+    for p in lxa_config.instructionWatch(root) { append(mut &out, p) }
     // Agents, skills and commands (7.11), the user's and the project's.
     var pd = lxa_config.lxaDir(root)
     if len(pd) == 0 { pd = fs.join(root, ".lxa") }
@@ -1333,8 +1499,8 @@ pub fn (a: mut &App) onFiles(paths: &[]str) {
         for p in &notes {
             let base = fs.baseName(p)
             let text = match io.read(p) {
-                Ok(t) { base + " changed. Its text now:\n\n" + lxa_store.cutUtf8(&t, 16000) }
-                Err(_) { base + " was removed." }
+                Ok(t) { lxa_config.shortPath(p, &a.root) + " changed. Its text now:\n\n" + lxa_store.cutUtf8(&t, 16000) }
+                Err(_) { lxa_config.shortPath(p, &a.root) + " was removed." }
             }
             let _n = a.rt.note(a.main, &text)
         }
@@ -1359,9 +1525,19 @@ pub fn (a: mut &App) reloadConfig() {
                 a.toastFor(&("config not reloaded: " + c.problems[0]), w.ToastKind.Error, 8000)
                 return
             }
+            let old = a.rt.config()
             if a.rt.setConfig(c) {
                 a.refreshModel()
                 a.toastMsg("config reloaded", w.ToastKind.Success)
+                // New or changed skills and subagents: the main agent is told
+                // with its next prompt (its system prompt stays as it is).
+                if a.session != 0 && a.main != 0 {
+                    let note = lxa_defs.listsNote(&old, &a.rt.config(), &a.mainDef)
+                    if len(note) > 0 {
+                        let _n = a.rt.note(a.main, &note)
+                        a.refreshQueue()
+                    }
+                }
             }
         }
     }
@@ -2089,6 +2265,7 @@ pub fn run(rt: lxa_agent.Runtime, session: int, main: int, model: &str, agentDef
                 shownTitle = app.windowTitle.clone()
                 term.write(term.windowTitle(&shownTitle))
             }
+            if len(app.clip) > 0 { term.write(term.copyToClipboard(&replace(mut &app.clip, ""))) }
             if app.wantStart && runner.isNone() {
                 app.wantStart = false
                 runner = Some(s.start(runLoop, RunJob{rt: app.rt.share(), sh: sh.share()}))
