@@ -710,6 +710,13 @@ While anything runs, the screen shows that it is working and what it is doing.
   everything is idle there is no timer and no wake-up.
 - **Stall warning:** if no bytes arrive from the model for 20 s, the activity line says
   so ("no response for 20 s"), so a hung local server is not mistaken for thinking.
+- **Reading the prompt.** A local server can take minutes to read a long prompt before
+  its first token. Shifter reports its progress as it goes: chunks with an empty delta
+  and a top-level `prefill` object (`done`, `total`, `cached_tokens`, `tok_s`, `eta_s`;
+  shifter-780m/README.md). The activity line then reads "Reading the prompt 33% · 4.0k
+  of 12.2k tokens · 12.2k cached · 910 tok/s · 9 s left", then "Prompt read · 12.2k
+  tokens in 14 s" until the first token. Each progress chunk counts as hearing from the
+  server, so the stall warning stays away.
 
 **Interrupting** (`Esc`, then `Esc` again within 5 s, as OpenCode does; one `Esc` only
 arms it, so a stray key cannot stop a long run):
