@@ -6,9 +6,12 @@
 // assembled from their pieces by index.
 //
 // The provider's rules (design/lxa.md section 3):
-// - Reasoning sent back on earlier assistant messages: never, always, or
-//   only within the tool loop, that is on the assistant messages after the
-//   last user message (what DeepSeek's thinking mode asks for).
+// - Thinking levels (off, low, medium, high, xhigh) become request params
+//   by the model's style (thinkingParams). With preserved thinking every
+//   earlier assistant message carries its reasoning, so each request is
+//   the last one plus what came after and the server's prefix cache holds;
+//   without it, reasoning goes back only within the tool loop (after the
+//   last user message), which DeepSeek and Qwen need while calling tools.
 // - A tool call's arguments must be a JSON object. A call whose arguments
 //   are not still comes back as a Part.ToolCall with the text the model
 //   wrote; argsProblem says what is wrong with it, so the runtime answers
@@ -27,43 +30,218 @@ import "io"
 import "strings"
 import "./lxa_core"
 
-// When reasoning goes back to the server on earlier assistant messages.
-pub type Reasoning = value closed {
-    Never       // never (OpenAI-style servers ignore or reject it)
-    ToolLoop    // on the assistant messages after the last user message (DeepSeek's thinking mode)
-    Always      // on every assistant message
-}
+// ---------------------------------------------------------------- thinking
 
-// "never", "tool_loop" or "always", as the config writes it.
-pub fn parseReasoning(s: &str): Option[Reasoning] {
-    if s == "never" { return Some(Reasoning.Never) }
-    if s == "tool_loop" { return Some(Reasoning.ToolLoop) }
-    if s == "always" { return Some(Reasoning.Always) }
+// lxa's thinking levels, one scale for every model (design/lxa.md 3.3).
+pub type Level = value closed { Off; Low; Medium; High; XHigh }
+
+// "off", "low", "medium", "high" or "xhigh".
+pub fn parseLevel(s: &str): Option[Level] {
+    for l in allLevels() { if l.toStr() == s { return Some(l) } }
     return None
 }
 
-pub fn (r: Reasoning) toStr(): str {
-    return match r {
-        Reasoning.Never { "never" }
-        Reasoning.ToolLoop { "tool_loop" }
-        Reasoning.Always { "always" }
+pub fn (l: Level) toStr(): str {
+    return match l {
+        Level.Off { "off" }
+        Level.Low { "low" }
+        Level.Medium { "medium" }
+        Level.High { "high" }
+        Level.XHigh { "xhigh" }
     }
 }
 
+fn allLevels(): []Level { return [Level.Off, Level.Low, Level.Medium, Level.High, Level.XHigh] }
+
+fn rank(l: Level): int {
+    return match l {
+        Level.Off { 0 }
+        Level.Low { 1 }
+        Level.Medium { 2 }
+        Level.High { 3 }
+        Level.XHigh { 4 }
+    }
+}
+
+// How a model's server takes a thinking level (the config's thinking.style).
+pub type ThinkingStyle = value closed {
+    Effort      // reasoning_effort: none, low, medium, high, xhigh (OpenAI Chat; Shifter's Qwen 4 and Inkling)
+    DeepSeek    // thinking {type: enabled|disabled} with reasoning_effort low, high or max (DeepSeek V4)
+    Qwen        // chat_template_kwargs {enable_thinking}: on or off (Qwen 3.6)
+    Responses   // reasoning {effort, summary: auto} (the Responses API)
+    NoControl   // no thinking control ("none" in the config)
+}
+
+// "effort", "deepseek", "qwen", "responses" or "none".
+pub fn parseThinkingStyle(s: &str): Option[ThinkingStyle] {
+    if s == "effort" { return Some(ThinkingStyle.Effort) }
+    if s == "deepseek" { return Some(ThinkingStyle.DeepSeek) }
+    if s == "qwen" { return Some(ThinkingStyle.Qwen) }
+    if s == "responses" { return Some(ThinkingStyle.Responses) }
+    if s == "none" { return Some(ThinkingStyle.NoControl) }
+    return None
+}
+
+pub fn (t: ThinkingStyle) toStr(): str {
+    return match t {
+        ThinkingStyle.Effort { "effort" }
+        ThinkingStyle.DeepSeek { "deepseek" }
+        ThinkingStyle.Qwen { "qwen" }
+        ThinkingStyle.Responses { "responses" }
+        ThinkingStyle.NoControl { "none" }
+    }
+}
+
+// The levels a style tells apart, lowest first: DeepSeek's medium is its
+// high, so it has no medium; Qwen is off or on (high); none has no levels.
+pub fn levelsOf(style: ThinkingStyle): []Level {
+    return match style {
+        ThinkingStyle.Effort { allLevels() }
+        ThinkingStyle.Responses { allLevels() }
+        ThinkingStyle.DeepSeek { [Level.Off, Level.Low, Level.High, Level.XHigh] }
+        ThinkingStyle.Qwen { [Level.Off, Level.High] }
+        ThinkingStyle.NoControl { [] }
+    }
+}
+
+// The level of style nearest to l: off stays off; any other level goes to
+// the nearest level of style that thinks, the higher one on a tie. Off for
+// a style with no levels.
+pub fn nearestLevel(style: ThinkingStyle, l: Level): Level {
+    let ls = levelsOf(style)
+    if len(ls) == 0 { return Level.Off }
+    var best = ls[0]
+    var bestDist = 1000
+    for c in ls {
+        if c == l { return l }
+        if l == Level.Off || c == Level.Off { continue }
+        var d = rank(c) - rank(l)
+        if d < 0 { d = -d }
+        if d < bestDist || (d == bestDist && rank(c) > rank(best)) {
+            best = c
+            bestDist = d
+        }
+    }
+    return best
+}
+
+// The request params for level l (taken to the nearest level style has),
+// then extras merged in: a param of the same name replaces the
+// translation's, except that two JSON objects merge, the extra's keys
+// winning. With replace, extras alone are the level's params (the config's
+// {replace: {...}}).
+pub fn thinkingParams(style: ThinkingStyle, l: Level, extras: &[lxa_core.Param], replace: bool): []lxa_core.Param {
+    var out: []lxa_core.Param = []
+    if !replace { out = translate(style, nearestLevel(style, l)) }
+    for e in extras { mergeParam(mut &out, e) }
+    return out
+}
+
+fn translate(style: ThinkingStyle, l: Level): []lxa_core.Param {
+    let name = l.toStr()
+    return match style {
+        ThinkingStyle.Effort { [param("reasoning_effort", &(quoted(if l == Level.Off { "none" } else { &name })))] }
+        ThinkingStyle.DeepSeek { deepseek(l) }
+        ThinkingStyle.Qwen {
+            [param("chat_template_kwargs", if l == Level.Off { "{\"enable_thinking\":false}" } else { "{\"enable_thinking\":true}" })]
+        }
+        ThinkingStyle.Responses {
+            [param("reasoning", &(if l == Level.Off { "{\"effort\":\"none\"}" } else { "{\"effort\":" + quoted(&name) + ",\"summary\":\"auto\"}" }))]
+        }
+        ThinkingStyle.NoControl { [] }
+    }
+}
+
+fn deepseek(l: Level): []lxa_core.Param {
+    if l == Level.Off { return [param("thinking", "{\"type\":\"disabled\"}")] }
+    let effort = if l == Level.Low { "low" } else if l == Level.XHigh { "max" } else { "high" }
+    return [param("thinking", "{\"type\":\"enabled\"}"), param("reasoning_effort", &(quoted(effort)))]
+}
+
+fn param(name: &str, json: &str): lxa_core.Param { return lxa_core.Param{name: name.clone(), json: json.clone()} }
+
+fn quoted(s: &str): str {
+    var q = ""
+    json.appendQuotedStr(mut &q, s)
+    return q
+}
+
+// Adds p to ps: it replaces a param of the same name, or merges into it
+// when both are JSON objects (one level deep, p's keys winning, in place).
+fn mergeParam(ps: mut &[]lxa_core.Param, p: &lxa_core.Param) {
+    for i in 0..len(ps) {
+        if ps[i].name != p.name { continue }
+        match json.parse(&ps[i].json) {
+            Ok(old) {
+                match json.parse(&p.json) {
+                    Ok(add) {
+                        if old.isObject() && add.isObject() {
+                            var merged = old
+                            for k in add.keys() { merged.set(&k, add.field(&k)) }
+                            ps[i].json = merged.toStr()
+                            return
+                        }
+                    }
+                    Err(_) {}
+                }
+            }
+            Err(_) {}
+        }
+        ps[i].json = p.json.clone()
+        return
+    }
+    append(ps, p.clone())
+}
+
+// How a model thinks: its style, and whether earlier thinking is sent back
+// on every assistant message (preserve) or only within the tool loop.
+pub type Thinking = value record {
+    pub style: ThinkingStyle
+    pub preserve: bool
+}
+
+// style with its default preserve: on for deepseek, qwen and effort; off
+// for responses (that API keeps its own reasoning items) and none.
+pub fn thinking(style: ThinkingStyle): Thinking {
+    return Thinking{style: style, preserve: style == ThinkingStyle.DeepSeek || style == ThinkingStyle.Qwen || style == ThinkingStyle.Effort}
+}
+
+type ModelThinking = record { model: str; t: Thinking }
+
 pub type ChatProvider = record {
     client: openai.Client
-    reasoning: Reasoning
+    thinking: Thinking          // for models without their own
+    models: []ModelThinking
 }
 
 // A provider for the server cfg describes (base URL, key, reasoning field,
-// timeouts, retries, stream_options), sending reasoning back as r says.
-pub fn newChatProvider(cfg: openai.Config, r: Reasoning): ChatProvider {
-    return ChatProvider{client: openai.newClient(cfg), reasoning: r}
+// timeouts, retries, stream_options), its models thinking as t says.
+pub fn newChatProvider(cfg: openai.Config, t: Thinking): ChatProvider {
+    return ChatProvider{client: openai.newClient(cfg), thinking: t, models: []}
 }
 
-// newChatProvider with openai's defaults: sendReasoning true is ToolLoop, false Never.
+// newChatProvider with openai's defaults: deepseek thinking (preserved) for
+// sendReasoning, else no thinking control.
 pub fn chatProvider(baseUrl: &str, apiKey: &str, sendReasoning: bool): ChatProvider {
-    return newChatProvider(openai.config(baseUrl, apiKey), if sendReasoning { Reasoning.ToolLoop } else { Reasoning.Never })
+    return newChatProvider(openai.config(baseUrl, apiKey),
+        thinking(if sendReasoning { ThinkingStyle.DeepSeek } else { ThinkingStyle.NoControl }))
+}
+
+// Sets how model thinks, for the requests that name it.
+pub fn (p: mut &ChatProvider) setThinking(model: &str, t: Thinking) {
+    for i in 0..len(p.models) {
+        if p.models[i].model == model {
+            p.models[i].t = t
+            return
+        }
+    }
+    append(mut &p.models, ModelThinking{model: model.clone(), t: t})
+}
+
+// How model thinks.
+pub fn (p: &ChatProvider) thinkingOf(model: &str): Thinking {
+    for m in &p.models { if m.model == model { return m.t } }
+    return p.thinking
 }
 
 // The ids of the models the server offers.
@@ -254,25 +432,32 @@ pub fn (p: &ChatProvider) stream(model: &str, system: &str, turns: &[lxa_core.Tu
 }
 
 // The request body, written one turn at a time: only one turn's messages
-// are copied at once.
+// are copied at once. Earlier reasoning goes back on every assistant
+// message when the model's thinking is preserved (with preserve_thinking
+// for the qwen and effort styles), else only on those after the last user
+// message. Params of the same name are merged (merge), so the
+// chat_template_kwargs of a level and of preserve become one object.
 fn requestBody(p: &ChatProvider, model: &str, system: &str, turns: &[lxa_core.Turn],
         tools: &[lxa_core.ToolSpec], params: &[lxa_core.Param]): str {
+    let th = p.thinkingOf(model)
     var b = openai.newBody(p.client.cfg(), model)
     if len(system) > 0 { b.add(&(openai.system(system))) }
-    // Reasoning goes back from this turn on (len(turns): never).
-    var from = len(turns)
-    if p.reasoning == Reasoning.Always { from = 0 }
-    if p.reasoning == Reasoning.ToolLoop {
-        from = 0
+    var from = 0
+    if !th.preserve {
         for i in 0..len(turns) { if userText(&turns[i]) { from = i + 1 } }
     }
-    for i in 0..len(turns) { addTurn(mut &b, &turns[i], i >= from) }
+    for i in 0..len(turns) { addTurn(mut &b, &turns[i], i >= from, th.preserve) }
     var ts: []openai.Tool = []
     for t in tools {
         append(mut &ts, openai.Tool{name: t.name.clone(), description: t.description.clone(), parameters: t.schema.clone()})
     }
+    var merged: []lxa_core.Param = []
+    for q in params { mergeParam(mut &merged, q) }
+    if th.preserve && (th.style == ThinkingStyle.Qwen || th.style == ThinkingStyle.Effort) {
+        mergeParam(mut &merged, &(param("chat_template_kwargs", "{\"preserve_thinking\":true}")))
+    }
     var ps: []openai.Param = []
-    for q in params { append(mut &ps, openai.Param{name: q.name.clone(), json: q.json.clone()}) }
+    for q in merged { append(mut &ps, openai.Param{name: q.name.clone(), json: q.json.clone()}) }
     return b.end(&ts, &ps, 0)
 }
 
@@ -293,10 +478,11 @@ fn userText(t: &lxa_core.Turn): bool {
 }
 
 // Adds the Chat Completions messages of one turn: an assistant turn is one
-// message (text, reasoning when withReasoning, and its tool calls); each
-// tool result is a tool message; user, note and system parts become one
-// user or system message.
-fn addTurn(b: mut &openai.Body, t: &lxa_core.Turn, withReasoning: bool) {
+// message (text, reasoning when withReasoning, and its tool calls; with
+// always, the reasoning field even when it is ""); each tool result is a
+// tool message; user, note and system parts become one user or system
+// message.
+fn addTurn(b: mut &openai.Body, t: &lxa_core.Turn, withReasoning: bool, always: bool) {
     if t.role == lxa_core.Role.Assistant {
         var m = openai.assistant("")
         for p in &t.parts {
@@ -310,7 +496,7 @@ fn addTurn(b: mut &openai.Body, t: &lxa_core.Turn, withReasoning: bool) {
                 else {}
             }
         }
-        b.add(&m)
+        if always { b.addWithReasoning(&m) } else { b.add(&m) }
         return
     }
     var text = ""
