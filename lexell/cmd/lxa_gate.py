@@ -81,11 +81,11 @@ class Case:
         e.update(extra or {})
         return e
 
-    def start(self, args, extra=None, lxa=None):
+    def start(self, args, extra=None, lxa=None, cwd=None):
         self.n += 1
         out = open(os.path.join(self.dir, "out%d.txt" % self.n), "w")
         err = open(os.path.join(self.dir, "err%d.txt" % self.n), "w")
-        p = subprocess.Popen([lxa or self.lxa] + args, cwd=self.proj, env=self.env(extra), stdout=out, stderr=err,
+        p = subprocess.Popen([lxa or self.lxa] + args, cwd=cwd or self.proj, env=self.env(extra), stdout=out, stderr=err,
                              stdin=subprocess.DEVNULL)
         p.outPath, p.errPath = out.name, err.name
         out.close()
@@ -101,8 +101,8 @@ class Case:
             raise Fail("lxa did not finish in %d s" % timeout)
         return code, open(p.outPath).read(), open(p.errPath).read()
 
-    def run(self, args, extra=None, timeout=60, lxa=None):
-        return self.finish(self.start(args, extra, lxa), timeout)
+    def run(self, args, extra=None, timeout=60, lxa=None, cwd=None):
+        return self.finish(self.start(args, extra, lxa, cwd), timeout)
 
     def q(self, sql, args=()):
         for _ in range(50):
@@ -501,6 +501,55 @@ def case_memory(c, lxa_opt):
     c.check_store()
 
 
+def case_sessions(c):
+    """T-RES-01, T-RES-02, T-RES-03, T-RES-06, T-RES-07, T-RES-08, T-RES-09, T-RES-14,
+    T-RES-61, T-RES-62, T-STORE-25: -c continues this directory's session with the newest
+    entry, not a newer one elsewhere; with none it starts one and says so; -s ID resumes
+    a session from any directory, in its own directory; an unknown ID exits 1 and a
+    malformed one 2, changing nothing; a gone directory exits 2; a symlinked path is the
+    same project; resuming an idle session sends no request."""
+    script = {"agents": {"build": [{"text": "one"}, {"text": "two"}, {"text": "three"}, {"text": "four"}, {"text": "five"}]}}
+    c.__init__(os.path.dirname(c.dir), os.path.basename(c.dir), script, lxa=c.lxa)
+    other = os.path.join(c.dir, "other")
+    os.makedirs(other, exist_ok=True)
+    link = os.path.join(c.dir, "link")
+    os.symlink(c.proj, link)
+    def requests():
+        return len(open(c.log).read().splitlines()) if os.path.exists(c.log) else 0
+    code, out, err = c.run(["run", "-c", "first here"])
+    check(code == 0 and "no session here yet; starting a new one" in err, "-c with none: %d %r" % (code, err))
+    code, out, err = c.run(["run", "elsewhere"], cwd=other)
+    check(code == 0, "run elsewhere: %s" % err)
+    check(c.q("SELECT count(*) FROM project")[0][0] == 2, "not two projects")
+    n = requests()
+    code, out, err = c.run(["run", "-c"])
+    check(code == 0 and requests() == n, "resuming an idle session sent a request")
+    code, out, err = c.run(["run", "-c", "second here"], cwd=link)
+    check(code == 0, "-c through the symlink: %s" % err)
+    here = c.q("SELECT s.id FROM session s JOIN project p ON p.id = s.project_id WHERE p.path = ?", (c.proj,))
+    check(len(here) == 1, "-c did not continue this directory's session: %r" % (c.q("SELECT id, project_id FROM session"),))
+    sid = here[0][0]
+    msgs = c.q("SELECT count(*) FROM entry e JOIN agent a ON a.id = e.agent_id WHERE a.session_id = ? AND e.kind = 'text' "
+               "AND e.role = 'user'", (sid,))[0][0]
+    check(msgs == 2, "this directory's session has %d prompts, want 2" % msgs)
+    code, out, err = c.run(["run", "-s", str(sid), "from afar"], cwd=other)
+    check(code == 0 and ("session %d (in %s)" % (sid, c.proj)) in err, "-s from another directory: %d %r" % (code, err))
+    before = c.q("SELECT count(*) FROM entry")[0][0]
+    code, out, err = c.run(["run", "-s", "999", "x"])
+    check(code == 1 and "no session 999" in err, "unknown id: %d %r" % (code, err))
+    code, out, err = c.run(["run", "-s", "abc", "x"])
+    check(code == 2, "malformed id: %d %r" % (code, err))
+    check(c.q("SELECT count(*) FROM entry")[0][0] == before, "a refused -s changed the store")
+    gone = os.path.join(c.dir, "gone")
+    os.makedirs(gone)
+    code, out, err = c.run(["run", "in gone"], cwd=gone)
+    gsid = c.q("SELECT s.id FROM session s JOIN project p ON p.id = s.project_id WHERE p.path = ?", (gone,))[0][0]
+    os.rmdir(gone)
+    code, out, err = c.run(["run", "-s", str(gsid)])
+    check(code == 2 and "which is gone" in err, "gone directory: %d %r" % (code, err))
+    c.check_store()
+
+
 CASES = [
     ("mid-stream", case_mid_stream),
     ("clean-stream", case_clean_stream),
@@ -513,6 +562,7 @@ CASES = [
     ("paused", case_paused),
     ("one-driver", case_one_driver),
     ("repeated-kills", case_repeated_kills),
+    ("sessions", case_sessions),
     ("memory", case_memory),
 ]
 
