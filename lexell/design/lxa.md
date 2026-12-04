@@ -980,6 +980,9 @@ lands with its golden files (layer 1) and at least one tuidrive script (layer 2)
   asks the agent in view to hand the work to it with the task tool.
 - All three are read with the config, so live reload (3.4) watches their directories and
   a new file is there at the next prompt.
+- A file with a problem is reported with the config's problems (`lxa config check`): an
+  agent file whose front matter does not parse, and a skill without a description (agents
+  choose skills by it), are left out; a bad field is ignored and the rest kept.
 - `AGENTS.md` (or `CLAUDE.md`) at the project root goes into the system prompt.
 
 ## 8. Agents, tools and messages

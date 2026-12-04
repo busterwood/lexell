@@ -1,0 +1,192 @@
+---
+name: lxa
+description: How to configure lxa itself - add a provider or model, set up an API key, write an agent, a skill or a command, change permissions. Load it before changing any lxa config file.
+---
+
+# Configuring lxa
+
+lxa reads its settings from YAML files and Markdown files. It picks up changes while it
+runs: a saved config file is loaded again, and a bad edit keeps the last good config and
+says why. After a change, run `lxa config check` with bash to see any problems.
+
+## Where things live
+
+| What | User (all projects) | Project (wins over the user's) |
+|---|---|---|
+| config | `~/.config/lxa/config.yaml` | `.lxa/config.yaml` |
+| agents | `~/.config/lxa/agents/NAME.md` | `.lxa/agents/NAME.md` |
+| skills | `~/.config/lxa/skills/NAME/SKILL.md` | `.lxa/skills/NAME/SKILL.md` |
+| commands | `~/.config/lxa/commands/NAME.md` | `.lxa/commands/NAME.md` |
+
+`$LXA_CONFIG` names a different user config file; `$XDG_CONFIG_HOME` moves `~/.config`.
+The project's `.lxa/` is the nearest one from the working directory upwards. A project
+config is merged over the user's, key by key. Project instructions go in `AGENTS.md` (or
+`CLAUDE.md`) at the project root, not in the config.
+
+When the user asks for a change "for this project", use the project's files; otherwise
+the user's. Edit YAML in place with the edit tool, keeping the user's comments and order.
+
+## The config file
+
+```yaml
+model: deepseek/deepseek-flash          # the default: provider/model[:variant]
+small_model: deepseek/deepseek-flash    # session titles, when title.model is not set
+
+providers:
+  deepseek:                             # the provider's id, used in provider/model
+    name: DeepSeek                      # shown in the model picker
+    api: chat                           # Chat Completions (the only API so far)
+    base_url: https://api.deepseek.com
+    api_key: { command: [secret-tool, lookup, service, lxa, provider, deepseek] }
+    models:
+      deepseek-flash:                   # the model id the server knows
+        name: DeepSeek V4.1 Flash
+        context: 1048576                # tokens; compaction works from this
+        output: 393216                  # the most output tokens
+        price: { input: 0.15, cached: 0.003, output: 0.60 }   # USD per million tokens
+        thinking: { style: deepseek, default: high, preserve: true }
+
+  local:                                # an OpenAI-compatible server on this machine
+    name: Local
+    base_url: http://127.0.0.1:8000/v1  # no api_key: none is sent
+    models:
+      qwen3.6-35b-a3b:
+        context: 204800
+        output: 16384
+        params: { temperature: 0.6, top_p: 0.95, top_k: 20 }
+        thinking: { style: qwen, default: high, preserve: true }
+        variants:                       # parameter presets, picked as model:variant
+          coding: {}
+          general: { temperature: 1.0, presence_penalty: 1.5 }
+
+permissions:                            # per tool: allow, ask or deny; or by pattern
+  bash:
+    "*": allow
+    "git push*": ask
+    "rm -rf *": deny
+  edit: allow
+  external_directory: ask               # paths outside the project
+
+agents:                                 # settings for an agent (built-in or a file)
+  build:
+    model: deepseek/deepseek-flash
+    thinking: high
+  explore:
+    model: local/qwen3.6-35b-a3b
+    thinking: low
+    steps: 60
+
+compaction:
+  auto: true                            # compact when the context fills
+  reserve: 15%                          # room kept free: a share or a token count
+  model: deepseek/deepseek-flash        # the model that writes summaries
+
+title:
+  auto: true                            # name sessions from the first prompt
+  model: deepseek/deepseek-flash
+```
+
+Rules:
+- Only what is configured exists: the model picker lists exactly the models here.
+- A model needs `context`; give `output` and `price` when known.
+- `params` (provider, model, variant, agent) are merged in that order and passed to the
+  request as they are; `temperature`, `top_p`, `top_k` and `max_tokens` are checked.
+- `thinking.style` says how lxa's levels (off, low, medium, high, xhigh) become request
+  parameters: `effort` (reasoning_effort: OpenAI and most servers), `deepseek`, `qwen`
+  (on or off through chat_template_kwargs), `responses`, or `none`. `default` is the
+  starting level. `preserve: true` sends earlier thinking back, which keeps the server's
+  prefix cache warm; use it for DeepSeek and Qwen.
+- Permission patterns are wildcards (`*`, `?`) over the command for bash and over the
+  path for file tools. The last matching rule wins; an agent's rules come after the
+  config's.
+
+## API keys
+
+Never write a key into any file, and never show one in a reply. `api_key` says where lxa
+finds the key when it needs it:
+- `{ command: [secret-tool, lookup, service, lxa, provider, NAME] }`: the desktop keyring
+  (GNOME Keyring, KWallet). This is the best choice on a desktop.
+- `{ env: DEEPSEEK_API_KEY }`: an environment variable.
+- `{ file: ~/.config/lxa/keys/NAME }`: a file holding only the key, mode 0600.
+
+To store a key in the keyring, the user runs (it asks for the key, so it never passes
+through the conversation):
+
+```
+secret-tool store --label "lxa NAME" service lxa provider NAME
+```
+
+Ask the user to run that themselves. Do not ask them to paste a key into the chat.
+The `/connect` dialog does all of this too: provider, key, models.
+
+## Agents
+
+An agent file is Markdown with YAML front matter; the body is the agent's instructions,
+added to lxa's own system prompt. The file name is the agent's name.
+
+```markdown
+---
+description: Reviews a change for bugs; reads only.    # shown to other agents and in pickers
+mode: subagent             # primary (the user talks to it), subagent (the task tool starts it), or all
+tools: read glob grep list bash history_search history_read
+model: deepseek/deepseek-flash       # optional; else the session's model
+thinking: high             # optional: off, low, medium, high, xhigh
+steps: 80                  # optional: the most model requests in one turn
+color: "#e5c07b"           # optional
+permissions:               # optional, as in the config
+  bash: { "*": deny, "git diff*": allow, "git log*": allow }
+---
+You review changes. Run git diff, read the changed files and their callers, and report
+each bug you find with the file, the line, and why it is wrong. Change nothing.
+```
+
+- `tools` lists the tools the agent may use (words, or a list). Without it, a primary
+  agent gets every tool and a subagent every tool but task, wait, agents, stop,
+  bash_output and bash_stop. The tools are: read write edit glob grep list bash bash_output
+  bash_stop plan task send wait agents stop history_search history_read skill.
+- A file named after a built-in agent (build, plan, general, explore) replaces its
+  instructions and keeps its tools unless `tools` is given.
+- Primary agents show in the agent picker (Tab cycles them); subagents are offered to
+  the task tool by name, with their description.
+- A running agent keeps the definition it started with; `/agent reload` gives it the
+  current one.
+
+## Skills
+
+A skill is a directory with a `SKILL.md`; other files in it (scripts, templates,
+references) go with it.
+
+```markdown
+---
+name: release
+description: How to cut a release of this project - version bump, changelog, tag, publish. Use when asked to release or publish.
+---
+1. Run the full test suite: `make test`.
+2. ...
+```
+
+- Every agent sees each skill's name and description; the `skill` tool loads the body
+  and lists the skill's files. So the description must say when to use the skill.
+- Keep the body to what an agent would not know: the project's own steps, names and
+  traps.
+
+## Commands
+
+A command is a prompt template: `commands/NAME.md` becomes `/NAME` in the prompt's
+completion and the command palette.
+
+```markdown
+---
+description: Explain a file in plain words
+agent: plan                # optional: the agent that gets it
+---
+Explain $ARGUMENTS: what it is for, its main parts, and how the rest of the code uses it.
+```
+
+`$ARGUMENTS` is everything typed after the command; `$1`, `$2` ... are its words.
+
+## Checking
+
+- `lxa config check` reports unknown keys, bad values and keys it cannot find.
+- After adding a provider, the model picker (`/model`) lists its models.
+- A new agent, skill or command is there at the next prompt; no restart is needed.
