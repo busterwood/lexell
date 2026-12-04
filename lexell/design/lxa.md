@@ -853,6 +853,21 @@ not the screen's rendering), through `wl-copy` on Wayland, else the terminal (OS
 `/save [FILE]` writes it to FILE (relative to the working directory), or to a new
 `lxa-answer-SESSION-N.md` there; an existing file is not replaced.
 
+**Selecting with the mouse** (built 2026-12-04, the user's request; OpenCode's
+`terminal.copy: select` default): dragging selects, a double click a word, a triple click a
+line, and the text goes on the clipboard when the button comes up (`wl-copy`, else OSC 52),
+with a "copied N characters" toast. The selection stays lit until a key, a click or Esc.
+`lib/tui_select.lxl` does it for any screen: rows are named by keys in content order (the
+scroll view's item and line, `ScrollView.shownKeys`), so a selection stays on its text while
+output streams, and dragging past the transcript's edge scrolls it. The text comes from the
+cells as drawn, each selected row read again every frame, so rows scrolled through while
+dragging are copied too. `tui_text` marks each wrapped line (`Line.soft`: at a space, or
+inside a word) and the columns of decoration before its content (`Line.lead`: a rail, an
+indent; a Markdown list's marker is content); `tui_text.draw` notes both per screen row, so
+a copied paragraph is one line again and rails are left out. The indentation all lines share
+is taken off. In the transcript, selection works within the transcript; elsewhere it covers
+the whole screen.
+
 ### 7.12 The tasks area and agent views
 
 The user's request (2026-12-04), after Antigravity and OpenCode:

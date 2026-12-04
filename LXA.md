@@ -200,6 +200,9 @@ shorter, and to show you where it stands:
   for you, and `lxa -c` carries on from there.
 - Sessions are named by a model after the first turn. The status line shows the model,
   the thinking level, how full the context is and what the session has cost so far.
+- **Select to copy.** Drag over any text, or double-click a word, triple-click a line,
+  and it is on the clipboard when you let go: wrapped lines come back as one paragraph,
+  and the rails and indents lxa draws are left out. Esc clears the selection.
 - The mouse scrolls and clicks. Colours follow your terminal's palette when the terminal
   reports it.
 
@@ -339,6 +342,7 @@ In the session, the most-used keys are:
 | Ctrl+P | the command palette |
 | Ctrl+B | move the command the agent waits on to the background |
 | Ctrl+V | paste: an image on the clipboard is attached, text is pasted |
+| drag, double-click, triple-click | select text, a word or a line; it is copied when you let go |
 | Down, then Enter | open a running subagent's view or a job's output; Esc on an empty prompt goes back |
 | Tab | the next primary agent (build, plan) |
 | Ctrl+C twice | quit; everything resumes with `lxa -c` |
@@ -398,5 +402,5 @@ nothing. The design, with every decision and its reasons, is in
 
 Putting files back when `/undo` or `/timeline` goes back (they rewind the conversation
 only), forking a session, a search dialog in the screen, settings and theme pickers,
-`@file` completion, editing the prompt in `$EDITOR`, and selecting text by dragging. The
+`@file` completion, and editing the prompt in `$EDITOR`. The
 design describes each.
