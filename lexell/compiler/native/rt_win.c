@@ -1,0 +1,2133 @@
+/* The Windows x64 native runtime: freestanding C over KERNEL32.dll, compiled by
+   gen_rtx_win.py with x86_64-w64-mingw32-gcc into COFF objects and embedded in the
+   compiler as rtx_win.lxl. Implements the lxlrt.h contract for pure-language
+   programs and conformance tests (Milestone 1). */
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include "lxlrt.h"
+
+#define DLLIMP __declspec(dllimport)
+#define WINAPI __stdcall
+
+DLLIMP void* WINAPI GetStdHandle(uint32_t nStdHandle);
+DLLIMP int WINAPI WriteFile(void* hFile, const void* lpBuffer, uint32_t nNumberOfBytesToWrite, uint32_t* lpNumberOfBytesWritten, void* lpOverlapped);
+DLLIMP int WINAPI ReadFile(void* hFile, void* lpBuffer, uint32_t nNumberOfBytesToRead, uint32_t* lpNumberOfBytesRead, void* lpOverlapped);
+DLLIMP void* WINAPI CreateFileW(const uint16_t* lpFileName, uint32_t dwDesiredAccess, uint32_t dwShareMode, void* lpSecurityAttributes, uint32_t dwCreationDisposition, uint32_t dwFlagsAndAttributes, void* hTemplateFile);
+DLLIMP int WINAPI CloseHandle(void* hObject);
+DLLIMP void* WINAPI VirtualAlloc(void* lpAddress, size_t dwSize, uint32_t flAllocationType, uint32_t flProtect);
+DLLIMP int WINAPI VirtualFree(void* lpAddress, size_t dwSize, uint32_t dwFreeType);
+DLLIMP __attribute__((noreturn)) void WINAPI ExitProcess(uint32_t uExitCode);
+DLLIMP const uint16_t* WINAPI GetCommandLineW(void);
+DLLIMP uint32_t WINAPI GetEnvironmentVariableW(const uint16_t* lpName, uint16_t* lpBuffer, uint32_t nSize);
+DLLIMP uint32_t WINAPI GetLastError(void);
+DLLIMP void* WINAPI AddVectoredExceptionHandler(uint32_t First, void* Handler);
+DLLIMP int WINAPI TerminateProcess(void* hProcess, uint32_t uExitCode);
+DLLIMP int WINAPI MultiByteToWideChar(uint32_t CodePage, uint32_t dwFlags, const char* lpMultiByteStr, int cbMultiByte, uint16_t* lpWideCharStr, int cchWideChar);
+DLLIMP int WINAPI WideCharToMultiByte(uint32_t CodePage, uint32_t dwFlags, const uint16_t* lpWideCharStr, int cchWideChar, char* lpMultiByteStr, int cbMultiByte, const char* lpDefaultChar, int* lpUsedDefaultChar);
+
+#define STD_INPUT_HANDLE  ((uint32_t)-10)
+#define STD_OUTPUT_HANDLE ((uint32_t)-11)
+#define STD_ERROR_HANDLE  ((uint32_t)-12)
+#define INVALID_HANDLE    ((void*)(intptr_t)-1)
+#define MEM_COMMIT        0x1000
+#define MEM_RESERVE       0x2000
+#define MEM_RELEASE       0x8000
+#define PAGE_READWRITE    0x04
+#define GENERIC_READ      0x80000000u
+#define FILE_SHARE_READ   0x01
+#define FILE_SHARE_WRITE  0x02
+#define FILE_SHARE_DELETE 0x04
+#define OPEN_EXISTING     3
+#define FILE_ATTR_NORMAL  0x80
+#define CP_UTF8           65001
+
+static int rt_ended;
+static void rt_cflush(void);            /* C's stdio buffer, flushed after the runtime's own */
+static void rt_run_exit_hooks(void);    /* on_exit/atexit callbacks, then both buffers */
+static void (*rt_rc_report)(void);
+static void rt_rc_done(void) {
+    static int done;
+    if (rt_rc_report && !done) { done = 1; rt_rc_report(); }
+}
+
+__attribute__((noreturn, noinline)) static void rt_quit(int code) {
+    rt_rc_done();
+    rt_run_exit_hooks();
+    rt_ended = 1;
+    ExitProcess((uint32_t)code);
+}
+
+/* ---- freestanding memory/string basics */
+
+void ___chkstk_ms(void) {}
+void __chkstk_ms(void) {}
+
+void* memcpy(void* d, const void* s, size_t n) {
+    unsigned char* p = d;
+    const unsigned char* q = s;
+    while (n >= 8) { __builtin_memcpy(p, q, 8); p += 8; q += 8; n -= 8; }
+    while (n--) *p++ = *q++;
+    return d;
+}
+void* memmove(void* d, const void* s, size_t n) {
+    unsigned char* p = d;
+    const unsigned char* q = s;
+    if (p <= q || p >= q + n) return memcpy(d, s, n);
+    p += n; q += n; while (n--) *--p = *--q;
+    return d;
+}
+void* memset(void* d, int c, size_t n) {
+    unsigned char* p = d;
+    unsigned char b = (unsigned char)c;
+    if (n >= 8) {
+        uint64_t w = (uint64_t)b * 0x0101010101010101ULL;
+        while (n >= 8) { __builtin_memcpy(p, &w, 8); p += 8; n -= 8; }
+    }
+    while (n--) *p++ = b;
+    return d;
+}
+#if defined(__SSE2__)
+typedef char rt_v16 __attribute__((vector_size(16)));
+static inline rt_v16 rt_v16_at(const void* p) { rt_v16 v; __builtin_memcpy(&v, p, 16); return v; }
+static inline rt_v16 rt_v16_of(uint8_t c) { rt_v16 v = {0}; return v + (char)c; }
+static inline unsigned rt_v16_mask(rt_v16 v) { return (unsigned)__builtin_ia32_pmovmskb128(v); }
+#endif
+#if defined(__AVX2__)
+typedef char rt_v32 __attribute__((vector_size(32)));
+static inline rt_v32 rt_v32_at(const void* p) { rt_v32 v; __builtin_memcpy(&v, p, 32); return v; }
+static inline rt_v32 rt_v32_of(uint8_t c) { rt_v32 v = {0}; return v + (char)c; }
+static inline unsigned rt_v32_mask(rt_v32 v) { return (unsigned)__builtin_ia32_pmovmskb256(v); }
+#endif
+int memcmp(const void* a, const void* b, size_t n) {
+    const unsigned char* p = a;
+    const unsigned char* q = b;
+    for (; n >= 8; n -= 8, p += 8, q += 8) {
+        uint64_t x, y;
+        __builtin_memcpy(&x, p, 8);
+        __builtin_memcpy(&y, q, 8);
+        if (x != y) return __builtin_bswap64(x) < __builtin_bswap64(y) ? -1 : 1;
+    }
+    for (; n; n--, p++, q++)
+        if (*p != *q) return *p < *q ? -1 : 1;
+    return 0;
+}
+void* memchr(const void* s, int c, size_t n) {
+    const unsigned char* p = s;
+    const unsigned char* e = p + n;
+    uint8_t b = (uint8_t)c;
+    for (; p < e; p++)
+        if (*p == b) return (void*)p;
+    return 0;
+}
+int strcmp(const char* a, const char* b) {
+    while (*a && *a == *b) { a++; b++; }
+    return (unsigned char)*a - (unsigned char)*b;
+}
+size_t strlen(const char* s) {
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+__attribute__((noreturn)) void abort(void) { ExitProcess(127); }
+
+/* ---- slab allocator (same rt_mheap layout as rt.c) */
+
+#define NCLASS 40
+#define LARGE_MARK 0xff
+static size_t class_size[NCLASS];
+#define CHUNK ((size_t)2 << 20)
+#define LARGE (1 << 16)
+static uint8_t class_tab[(LARGE >> 4) + 1];
+#define KEEP ((size_t)32 << 20)
+#define POOL 8
+#define POOL_MAIN ((size_t)64 << 20)
+
+typedef struct rt_chunk rt_chunk;
+typedef struct rt_hp {
+    uint64_t inline_ok;
+    rt_chunk* cur;
+    uint64_t cur_live;
+    void* cur_free[NCLASS];
+    rt_chunk* class_head[NCLASS];
+    rt_chunk* queue;
+    int64_t queued;
+    void* legacy[NCLASS];
+    size_t* pool[POOL];
+    int npool;
+    size_t pool_bytes;
+    uint64_t tag;
+    void* remote_free;
+} rt_hp;
+
+struct rt_chunk {
+    rt_chunk* qnext;
+    rt_chunk* class_next[NCLASS];
+    rt_chunk* class_prev[NCLASS];
+    void* free_list[NCLASS];
+    char* at;
+    size_t left;
+    uint64_t live;
+    uint32_t queued;
+    struct rt_hp* owner;
+    void* map_base;
+};
+
+#define CHUNK_HDR ((sizeof(rt_chunk) + 15) & ~(size_t)15)
+
+rt_hp rt_mheap;
+_Static_assert(__builtin_offsetof(rt_hp, inline_ok) == 0, "x64gen RT_HP_OK");
+_Static_assert(__builtin_offsetof(rt_hp, cur) == 8, "x64gen RT_HP_CUR");
+_Static_assert(__builtin_offsetof(rt_hp, cur_live) == 16, "x64gen RT_HP_LIVE");
+_Static_assert(__builtin_offsetof(rt_hp, cur_free) == 24, "x64gen RT_HP_FREE");
+_Static_assert(NCLASS == 40 && CHUNK == ((size_t)1 << 21), "x64gen RT_NCLASS, RT_CHUNK_BITS");
+
+static void* win_valloc(size_t n) {
+    return VirtualAlloc(0, n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+}
+static void win_vfree(void* p) {
+    if (p) VirtualFree(p, 0, MEM_RELEASE);
+}
+
+static void class_link(rt_hp* h, rt_chunk* ch, int c) {
+    rt_chunk* old = h->class_head[c];
+    ch->class_next[c] = old;
+    ch->class_prev[c] = 0;
+    if (old) old->class_prev[c] = ch;
+    h->class_head[c] = ch;
+}
+static void class_unlink(rt_hp* h, rt_chunk* ch, int c) {
+    rt_chunk* nx = ch->class_next[c], * pv = ch->class_prev[c];
+    if (pv) pv->class_next[c] = nx; else h->class_head[c] = nx;
+    if (nx) nx->class_prev[c] = pv;
+    ch->class_next[c] = 0;
+    ch->class_prev[c] = 0;
+}
+
+static rt_chunk* heap_take_queued(rt_hp* h) {
+    while (h->queue) {
+        rt_chunk* ch = h->queue;
+        h->queue = ch->qnext;
+        h->queued--;
+        ch->qnext = 0;
+        if (ch->live != 0 || ch == h->cur) { ch->queued = 0; continue; }
+        for (int c = 0; c < NCLASS; c++)
+            if (ch->free_list[c]) class_unlink(h, ch, c);
+        return ch;
+    }
+    return 0;
+}
+
+__attribute__((noinline)) static void cur_flush(rt_hp* h) {
+    rt_chunk* ch = h->cur;
+    if (!ch) return;
+    for (int c = 0; c < NCLASS; c++) {
+        if (!h->cur_free[c]) continue;
+        ch->free_list[c] = h->cur_free[c];
+        h->cur_free[c] = 0;
+        class_link(h, ch, c);
+    }
+}
+
+static inline void chunk_queue(rt_hp* h, rt_chunk* ch) {
+    if (!ch->queued && ch != h->cur) {
+        ch->queued = 1;
+        ch->qnext = h->queue;
+        h->queue = ch;
+        h->queued++;
+    }
+}
+
+__attribute__((noinline)) static bool heap_chunk(rt_hp* h) {
+    char* p = 0;
+    void* map_base = 0;
+    rt_chunk* qch = heap_take_queued(h);
+    if (qch) {
+        p = (char*)qch;
+        map_base = qch->map_base;
+    } else {
+        /* Over-allocate by CHUNK so we get a 2 MiB-aligned slice for free_h's pointer mask. */
+        map_base = win_valloc(CHUNK * 2);
+        if (!map_base) return false;
+        uintptr_t a = ((uintptr_t)map_base + CHUNK - 1) & ~(CHUNK - 1);
+        p = (char*)a;
+    }
+    rt_chunk* old = h->cur;
+    if (old) {
+        old->live = h->cur_live;
+        h->cur_live = 0;
+        cur_flush(h);
+        h->cur = 0;
+        if (old->live == 0) chunk_queue(h, old);
+    }
+    rt_chunk* ch = (rt_chunk*)p;
+    memset(ch, 0, sizeof *ch);
+    ch->owner = h;
+    ch->map_base = map_base;
+    ch->at = p + CHUNK_HDR;
+    ch->left = CHUNK - CHUNK_HDR;
+    h->cur = ch;
+    return true;
+}
+
+static void heap_init(void) {
+    size_t s = 8;
+    for (int i = 0; i < NCLASS; i++) {
+        class_size[i] = s;
+        s = s < 120 ? s + 16 : s + s / 4;
+        s = ((s + 7) & ~(size_t)15) + 8;
+    }
+    for (int c = 0, k = 0; c < NCLASS; c++) {
+        size_t end = (class_size[c] - 8) / 16 + 1;
+        if (end > sizeof class_tab) end = sizeof class_tab;
+        if (end > k) { memset(class_tab + k, c, end - k); k = end; }
+    }
+}
+static int class_of(size_t n) { return n <= 120 ? (int)((n + 7) >> 4) : class_tab[(n + 7) >> 4]; }
+
+__attribute__((noinline, cold)) static size_t* pool_take(rt_hp* h, size_t m) {
+    int b = -1;
+    for (int i = 0; i < h->npool; i++) {
+        size_t s = h->pool[i][0];
+        if (s >= m && s / 2 <= m && (b < 0 || s < h->pool[b][0])) b = i;
+    }
+    if (b < 0) return 0;
+    size_t* k = h->pool[b];
+    h->pool_bytes -= k[0];
+    h->npool--;
+    for (int i = b; i < h->npool; i++) h->pool[i] = h->pool[i + 1];
+    return k;
+}
+
+__attribute__((noinline)) static void* malloc_large(rt_hp* h, size_t need) {
+    size_t m = (need + 16 + 4095) & ~(size_t)4095;
+    if (m < need) return 0;
+    size_t* k = pool_take(h, m);
+    if (k) {
+        k[1] = LARGE_MARK;
+        return (char*)k + 16;
+    }
+    char* p = win_valloc(m);
+    if (!p) return 0;
+    ((size_t*)p)[0] = m;
+    ((size_t*)p)[1] = LARGE_MARK;
+    return p + 16;
+}
+
+__attribute__((noinline, cold)) static void pool_put(rt_hp* h, size_t* k) {
+    while (h->npool == POOL || (h->npool && h->pool_bytes + k[0] > POOL_MAIN)) {
+        size_t* o = h->pool[0];
+        h->pool_bytes -= o[0];
+        h->npool--;
+        for (int i = 0; i < h->npool; i++) h->pool[i] = h->pool[i + 1];
+        win_vfree(o);
+    }
+    h->pool[h->npool++] = k;
+    h->pool_bytes += k[0];
+}
+
+__attribute__((noinline)) static void free_large(rt_hp* h, size_t* k) {
+    if (k[0] <= KEEP) pool_put(h, k);
+    else win_vfree(k);
+}
+
+static bool rt_heap_slow = true;
+static bool rt_check;
+
+static void* malloc_h(rt_hp* h, size_t n) {
+    size_t need = n ? n : 1;
+    if (__builtin_expect(need > LARGE, 0)) return malloc_large(h, need);
+    int c = class_of(need);
+    void* f = h->cur_free[c];
+    if (f) {
+        h->cur_free[c] = *(void**)f;
+        h->cur_live++;
+        return f;
+    }
+    rt_chunk* ch = h->class_head[c];
+    if (ch) {
+        f = ch->free_list[c];
+        ch->free_list[c] = *(void**)f;
+        if (!ch->free_list[c]) class_unlink(h, ch, c);
+        ch->live++;
+        return f;
+    }
+    size_t bs = class_size[c] + 8;
+    if ((!h->cur || h->cur->left < bs) && !heap_chunk(h)) return 0;
+    rt_chunk* cur = h->cur;
+    char* b = cur->at;
+    cur->at += bs;
+    cur->left -= bs;
+    ((size_t*)b)[0] = (size_t)c;
+    h->cur_live++;
+    return b + 8;
+}
+
+void* malloc(size_t n);
+__attribute__((noinline)) static void* malloc_slow(size_t n) {
+    heap_init();
+    rt_heap_slow = false;
+    rt_mheap.inline_ok = !rt_check;
+    return malloc(n);
+}
+void* malloc(size_t n) {
+    if (__builtin_expect(rt_heap_slow, 0)) return malloc_slow(n);
+    return malloc_h(&rt_mheap, n);
+}
+
+static size_t block_size(void* p) {
+    size_t h = ((size_t*)p)[-1] & 0xff;
+    return h < NCLASS ? class_size[h] : ((size_t*)p)[-2] - 16;
+}
+
+void free(void* p) {
+    if (!p) return;
+    size_t h = ((size_t*)p)[-1];
+    int c = (int)(h & 0xff);
+    if (__builtin_expect(c >= NCLASS, 0)) {
+        free_large(&rt_mheap, (size_t*)((char*)p - 16));
+        return;
+    }
+    rt_chunk* ch = (rt_chunk*)((uintptr_t)p & ~(CHUNK - 1));
+    if (__builtin_expect(ch == rt_mheap.cur, 1)) {
+        *(void**)p = rt_mheap.cur_free[c];
+        rt_mheap.cur_free[c] = p;
+        rt_mheap.cur_live--;
+        return;
+    }
+    bool was_empty = ch->free_list[c] == 0;
+    *(void**)p = ch->free_list[c];
+    ch->free_list[c] = p;
+    if (was_empty) class_link(&rt_mheap, ch, c);
+    ch->live--;
+    if (ch->live == 0) chunk_queue(&rt_mheap, ch);
+}
+
+void* realloc(void* p, size_t n) {
+    if (!p) return malloc(n);
+    size_t have = block_size(p);
+    if (n <= have) return p;
+    void* q = malloc(n);
+    if (!q) return 0;
+    memcpy(q, p, have);
+    free(p);
+    return q;
+}
+
+int64_t lxllib_heaptrim(void) {
+    rt_chunk* ch = rt_mheap.queue;
+    if (!ch) return 0;
+    rt_mheap.queue = ch->qnext;
+    rt_mheap.queued--;
+    ch->qnext = 0;
+    if (ch->live != 0 || ch == rt_mheap.cur) { ch->queued = 0; return 1; }
+    for (int c = 0; c < NCLASS; c++)
+        if (ch->free_list[c]) class_unlink(&rt_mheap, ch, c);
+    win_vfree(ch->map_base);
+    return 1;
+}
+
+/* ---- process, stdio, traps */
+
+static int64_t rt_live;
+static int rt_argc;
+static char** rt_argv;
+static char rt_obuf[1 << 16];
+static size_t rt_olen;
+static int rt_oerr;
+
+static void write_handle(void* h, const char* p, size_t n) {
+    if (!h || h == INVALID_HANDLE) return;
+    while (n > 0) {
+        uint32_t chunk = n > 0x7fffffffu ? 0x7fffffffu : (uint32_t)n;
+        uint32_t w = 0;
+        if (!WriteFile(h, p, chunk, &w, 0) || w == 0) return;
+        p += w;
+        n -= w;
+    }
+}
+
+void rt_flush(void) {
+    void* h = GetStdHandle(STD_OUTPUT_HANDLE);
+    size_t off = 0;
+    while (off < rt_olen) {
+        uint32_t w = 0;
+        if (!WriteFile(h, rt_obuf + off, (uint32_t)(rt_olen - off), &w, 0) || w == 0) {
+            if (!rt_oerr) rt_oerr = 5;
+            break;
+        }
+        off += w;
+    }
+    rt_olen = 0;
+}
+
+static char ebuf[4096];
+static size_t elen;
+static void eput(const char* s, size_t n) {
+    for (size_t i = 0; i < n && elen < sizeof ebuf; i++) ebuf[elen++] = s[i];
+}
+static void eputs(const char* s) { eput(s, strlen(s)); }
+static void eputd(int64_t v) {
+    char b[24];
+    int i = 24;
+    uint64_t u = v < 0 ? 0 - (uint64_t)v : (uint64_t)v;
+    do b[--i] = (char)('0' + u % 10); while (u /= 10);
+    if (v < 0) b[--i] = '-';
+    eput(b + i, (size_t)(24 - i));
+}
+static void eflush(void) {
+    write_handle(GetStdHandle(STD_ERROR_HANDLE), ebuf, elen);
+    elen = 0;
+}
+
+__attribute__((noreturn)) void rt_trap(int code, const char* msg, const char* where) {
+    rt_flush();
+    eputs("Lexell: "); eputs(msg); eputs(" at "); eputs(where); eputs("\n");
+    eflush();
+    rt_quit(code);
+}
+
+void* rt_alloc(size_t n) {
+    void* p = malloc(n ? n : 1);
+    if (!p) rt_trap(2, "out of memory", "runtime");
+    if (rt_check) rt_live++;
+    return p;
+}
+__attribute__((noinline)) void* rt_alloc_miss(size_t n) {
+    size_t need = n ? n : 1;
+    void* p = __builtin_expect(rt_heap_slow, 0) ? malloc_slow(need) : malloc_h(&rt_mheap, need);
+    if (!p) rt_trap(2, "out of memory", "runtime");
+    if (rt_check) rt_live++;
+    return p;
+}
+static inline __attribute__((always_inline)) void* rt_alloc_c(int c) {
+    if (__builtin_expect(rt_mheap.inline_ok, 1)) {
+        void* f = rt_mheap.cur_free[c];
+        if (__builtin_expect(f != 0, 1)) {
+            rt_mheap.cur_free[c] = *(void**)f;
+            rt_mheap.cur_live++;
+            return f;
+        }
+    }
+    return rt_alloc_miss((size_t)c * 16 + 8);
+}
+void* rt_alloc_c0(void) { return rt_alloc_c(0); }
+void* rt_alloc_c1(void) { return rt_alloc_c(1); }
+void* rt_alloc_c2(void) { return rt_alloc_c(2); }
+void* rt_alloc_c3(void) { return rt_alloc_c(3); }
+void* rt_alloc_c4(void) { return rt_alloc_c(4); }
+void* rt_alloc_c5(void) { return rt_alloc_c(5); }
+void* rt_alloc_c6(void) { return rt_alloc_c(6); }
+void* rt_alloc_c7(void) { return rt_alloc_c(7); }
+
+void rt_free(void* p) { free(p); if (rt_check) rt_live--; }
+
+typedef struct { rt_dfn f; void* p; } rt_dact;
+static rt_dact* rt_ds;
+static int64_t rt_dn, rt_dcap;
+static void rt_dgrow(void) {
+    rt_dcap = rt_dcap ? rt_dcap * 2 : 256;
+    rt_ds = realloc(rt_ds, (size_t)rt_dcap * sizeof *rt_ds);
+    if (!rt_ds) rt_trap(2, "out of memory", "runtime");
+}
+void rt_dpush(rt_dfn f, void* p) {
+    if (rt_dn == rt_dcap) rt_dgrow();
+    rt_ds[rt_dn].f = f; rt_ds[rt_dn++].p = p;
+}
+void rt_drun(rt_dfn f, void* p) {
+    int64_t base = rt_dn;
+    f(p);
+    while (rt_dn > base) { rt_dact a = rt_ds[--rt_dn]; a.f(a.p); }
+}
+void rt_free_act(void* p) { rt_free(p); }
+void rt_ddefer(rt_dfn f, void* p, size_t n) {
+    void* q = rt_alloc(n);
+    memcpy(q, p, n);
+    rt_dpush(rt_free_act, q);
+    rt_dpush(f, q);
+}
+
+void rt_sh_dup(void* p) { (void)p; }
+void rt_sh_drop(void* p) { (void)p; }
+void rt_blocking(rt_dfn fn, void* a, const char* w) { (void)w; fn(a); }
+
+/* ---- UTF-8 / UTF-16 helpers, command line & env */
+
+static char* w_to_utf8(const uint16_t* w, int wlen, int* out_len) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, wlen, 0, 0, 0, 0);
+    if (n <= 0) {
+        char* p = malloc(1);
+        if (p) p[0] = 0;
+        if (out_len) *out_len = 0;
+        return p;
+    }
+    char* p = malloc((size_t)n + 1);
+    if (!p) rt_trap(2, "out of memory", "runtime");
+    WideCharToMultiByte(CP_UTF8, 0, w, wlen, p, n, 0, 0);
+    p[n] = 0;
+    if (out_len) *out_len = n;
+    return p;
+}
+
+static uint16_t* utf8_to_w(const char* s, int slen) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, slen, 0, 0);
+    if (n <= 0) return 0;
+    uint16_t* w = malloc((size_t)(n + 1) * sizeof(uint16_t));
+    if (!w) rt_trap(2, "out of memory", "runtime");
+    MultiByteToWideChar(CP_UTF8, 0, s, slen, w, n);
+    w[n] = 0;
+    return w;
+}
+
+/* Windows CommandLineToArgvW-compatible parser in C (avoids SHELL32.dll dependency). */
+static void parse_cmdline(const uint16_t* cmd) {
+    int cap = 16, argc = 0;
+    char** argv = malloc((size_t)cap * sizeof(char*));
+    uint16_t* buf = malloc(4096 * sizeof(uint16_t));
+    size_t bcap = 4096;
+    if (!argv || !buf) rt_trap(2, "out of memory", "runtime");
+
+    const uint16_t* p = cmd;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        size_t blen = 0;
+        int in_q = 0;
+        while (*p) {
+            if (!in_q && (*p == ' ' || *p == '\t')) break;
+            if (*p == '\\') {
+                size_t bs = 0;
+                while (*p == '\\') { bs++; p++; }
+                if (*p == '"') {
+                    for (size_t i = 0; i < bs / 2; i++) {
+                        if (blen + 1 >= bcap) { bcap *= 2; buf = realloc(buf, bcap * 2); }
+                        buf[blen++] = '\\';
+                    }
+                    if (bs & 1) {
+                        if (blen + 1 >= bcap) { bcap *= 2; buf = realloc(buf, bcap * 2); }
+                        buf[blen++] = '"';
+                        p++;
+                    } else {
+                        in_q = !in_q;
+                        p++;
+                    }
+                } else {
+                    for (size_t i = 0; i < bs; i++) {
+                        if (blen + 1 >= bcap) { bcap *= 2; buf = realloc(buf, bcap * 2); }
+                        buf[blen++] = '\\';
+                    }
+                }
+            } else if (*p == '"') {
+                in_q = !in_q;
+                p++;
+                if (in_q && *p == '"') {
+                    /* "" inside quotes -> literal " in modern MSVCRT */
+                    if (blen + 1 >= bcap) { bcap *= 2; buf = realloc(buf, bcap * 2); }
+                    buf[blen++] = '"';
+                    in_q = 0;
+                    p++;
+                }
+            } else {
+                if (blen + 1 >= bcap) { bcap *= 2; buf = realloc(buf, bcap * 2); }
+                buf[blen++] = *p++;
+            }
+        }
+        if (argc == cap) { cap *= 2; argv = realloc(argv, (size_t)cap * sizeof(char*)); }
+        argv[argc++] = w_to_utf8(buf, (int)blen, 0);
+    }
+    free(buf);
+    rt_argc = argc;
+    rt_argv = argv;
+}
+
+/* The stack is 8 MiB (the PE header): overflow raises 0xC00000FD, and SPEC 14 says exit 4, as
+   on Linux (rt.c's SIGSEGV handler). The handler writes with WriteFile, not the buffered path. */
+static long WINAPI rt_stack_veh(void* info) {
+    if (info) {
+        void** p = info;
+        uint32_t* rec = p[0];
+        if (rec && rec[0] == 0xC00000FDu) {
+            static const char msg[] = "Lexell: stack overflow\n";
+            rt_flush();                 /* what the program wrote before the overflow */
+            rt_cflush();
+            void* h = GetStdHandle(STD_ERROR_HANDLE);
+            uint32_t w = 0;
+            if (h && h != INVALID_HANDLE) WriteFile(h, msg, sizeof msg - 1, &w, 0);
+            TerminateProcess((void*)(intptr_t)-1, 4);     /* not ExitProcess: its teardown needs stack */
+        }
+    }
+    return 0;
+}
+
+/* Called from main()'s prologue with the entry's (argc, argv), and by rt_n_start_win
+   before it: whichever comes first does the work, so main's own call is a no-op. */
+void rt_init(int argc, char** argv) {
+    static int inited;
+    if (inited) return;
+    inited = 1;
+    uint16_t buf[8];
+    uint32_t n = GetEnvironmentVariableW(L"LXL_CHECK", buf, 8);
+    rt_check = n > 0 && buf[0] == '1';
+    if (!rt_heap_slow) rt_mheap.inline_ok = !rt_check;
+    AddVectoredExceptionHandler(1, (void*)rt_stack_veh);
+    if (argc > 0 && argv) {
+        rt_argc = argc;
+        rt_argv = argv;
+    } else {
+        parse_cmdline(GetCommandLineW());
+    }
+}
+
+void rt_n_start_win(void* mainf) {
+    rt_init(0, 0);
+    int r = ((int (*)(int, char**))mainf)(rt_argc, rt_argv);
+    rt_quit(r);
+}
+
+void rt_n_start(int64_t* sp, void* mainf) {
+    (void)sp;
+    rt_n_start_win(mainf);
+}
+
+static rt_dfn rt_end_fn;
+void rt_on_end(rt_dfn f) { rt_end_fn = f; }
+void rt_finish(void) {
+    rt_flush();
+    rt_cflush();
+    rt_rc_done();
+    rt_ended = 1;
+    if (rt_check && rt_live != 0) {
+        eputs("Lexell: leak: "); eputd(rt_live); eputs(" live objects at exit at runtime\n");
+        eflush();
+        rt_quit(5);
+    }
+}
+__attribute__((noreturn)) void rt_exit(int64_t code) {
+    rt_flush();
+    rt_quit((int)code);
+}
+
+/* ---- strings */
+
+#define RT_SP(s) ((const char*)(s).p)
+#define RT_STR_MAX UINT32_MAX
+static char rt_empty[1] = "";
+
+static inline __attribute__((always_inline)) lxl_str rt_str_mk(int64_t len) {
+    if (len == 0) return (lxl_str){.p = rt_empty, .cap = 0, .len = 0};
+    if (len < 0 || len > (int64_t)RT_STR_MAX) rt_trap(2, "string too long (4 GiB or more)", "runtime");
+    char* p = rt_alloc((size_t)len + 1);
+    p[len] = 0;
+    return (lxl_str){.p = p, .cap = (uint32_t)len, .len = (uint32_t)len};
+}
+lxl_str rt_str_new(int64_t len) { return rt_str_mk(len); }
+lxl_str rt_str_of(const char* p, int64_t len) {
+    lxl_str s = rt_str_mk(len);
+    if (len) memcpy(s.p, p, (size_t)len);
+    return s;
+}
+lxl_str rt_str_dup(lxl_str s) { return s.cap == 0 ? s : rt_str_of(RT_SP(s), s.len); }
+void rt_str_drop(lxl_str s) { if (s.cap) rt_free(s.p); }
+lxl_str rt_str_dup_k(lxl_str s, int64_t k) { (void)k; return rt_str_dup(s); }
+void rt_str_drop_k(lxl_str s, int64_t k) { (void)k; rt_str_drop(s); }
+lxl_str rt_str_static(lxl_str s) {
+    if (s.cap == 0) return s;
+    lxl_str r = rt_str_of(RT_SP(s), s.len);
+    if (r.cap && rt_check) rt_live--;
+    r.cap = 0;
+    return r;
+}
+bool rt_str_eq(lxl_str a, lxl_str b) {
+    if (a.len != b.len) return false;
+    const unsigned char *p = (const unsigned char*)RT_SP(a), *q = (const unsigned char*)RT_SP(b);
+    if (p == q) return true;
+    return memcmp(p, q, a.len) == 0;
+}
+int rt_str_cmp(lxl_str a, lxl_str b) {
+    int64_t n = a.len < b.len ? a.len : b.len;
+    int c = memcmp(RT_SP(a), RT_SP(b), (size_t)n);
+    if (c) return c < 0 ? -1 : 1;
+    return a.len < b.len ? -1 : a.len > b.len;
+}
+
+static int rt_ndig64(uint64_t w);
+static char* rt_digits64(char* end, uint64_t w);
+
+#define RT_IPART ((uint64_t)1 << 32 | 2)
+static inline bool rt_ipart(lxl_str x) {
+    uint64_t w;
+    __builtin_memcpy(&w, (const char*)&x + 8, 8);
+    return w == RT_IPART;
+}
+static inline uint64_t rt_ipart_mag(lxl_str x) {
+    int64_t v = (int64_t)(intptr_t)x.p;
+    return v < 0 ? 0 - (uint64_t)v : (uint64_t)v;
+}
+static int64_t rt_ipart_len(lxl_str x) {
+    return rt_ndig64(rt_ipart_mag(x)) + ((intptr_t)x.p < 0);
+}
+static inline int64_t rt_part_len(lxl_str x) {
+    return rt_ipart(x) ? rt_ipart_len(x) : (int64_t)x.len;
+}
+static char* rt_cat_put(char* q, lxl_str x, int64_t len) {
+    if (rt_ipart(x)) {
+        rt_digits64(q + len, rt_ipart_mag(x));
+        if ((intptr_t)x.p < 0) q[0] = '-';
+        return q + len;
+    }
+    memcpy(q, RT_SP(x), x.len);
+    return q + x.len;
+}
+static __attribute__((noinline, cold)) lxl_str rt_cat_lone(lxl_str x) {
+    return rt_ipart(x) ? rt_int_to_str((int64_t)(intptr_t)x.p) : rt_str_dup(x);
+}
+lxl_str rt_str_concat(lxl_str a, lxl_str b) {
+    if (b.len == 0) return rt_cat_lone(a);
+    if (a.len == 0) return rt_cat_lone(b);
+    int64_t la = rt_part_len(a), lb = rt_part_len(b);
+    lxl_str s = rt_str_new(la + lb);
+    rt_cat_put(rt_cat_put(s.p, a, la), b, lb);
+    return s;
+}
+lxl_str rt_str_concat3(lxl_str a, lxl_str b, lxl_str c) {
+    if ((a.len != 0) + (b.len != 0) + (c.len != 0) <= 1) { if (a.len) return rt_cat_lone(a); if (b.len) return rt_cat_lone(b); return rt_cat_lone(c); }
+    int64_t la = rt_part_len(a), lb = rt_part_len(b), lc = rt_part_len(c);
+    lxl_str s = rt_str_new(la + lb + lc);
+    char* q = s.p;
+    q = rt_cat_put(q, a, la); q = rt_cat_put(q, b, lb); q = rt_cat_put(q, c, lc);
+    return s;
+}
+lxl_str rt_str_concat4(lxl_str a, lxl_str b, lxl_str c, lxl_str d) {
+    if ((a.len != 0) + (b.len != 0) + (c.len != 0) + (d.len != 0) <= 1) { if (a.len) return rt_cat_lone(a); if (b.len) return rt_cat_lone(b); if (c.len) return rt_cat_lone(c); return rt_cat_lone(d); }
+    int64_t la = rt_part_len(a), lb = rt_part_len(b), lc = rt_part_len(c), ld = rt_part_len(d);
+    lxl_str s = rt_str_new(la + lb + lc + ld);
+    char* q = s.p;
+    q = rt_cat_put(q, a, la); q = rt_cat_put(q, b, lb); q = rt_cat_put(q, c, lc); q = rt_cat_put(q, d, ld);
+    return s;
+}
+lxl_str rt_str_concat5(lxl_str a, lxl_str b, lxl_str c, lxl_str d, lxl_str e) {
+    if ((a.len != 0) + (b.len != 0) + (c.len != 0) + (d.len != 0) + (e.len != 0) <= 1) { if (a.len) return rt_cat_lone(a); if (b.len) return rt_cat_lone(b); if (c.len) return rt_cat_lone(c); if (d.len) return rt_cat_lone(d); return rt_cat_lone(e); }
+    int64_t la = rt_part_len(a), lb = rt_part_len(b), lc = rt_part_len(c), ld = rt_part_len(d), le = rt_part_len(e);
+    lxl_str s = rt_str_new(la + lb + lc + ld + le);
+    char* q = s.p;
+    q = rt_cat_put(q, a, la); q = rt_cat_put(q, b, lb); q = rt_cat_put(q, c, lc); q = rt_cat_put(q, d, ld); q = rt_cat_put(q, e, le);
+    return s;
+}
+lxl_str rt_str_concat6(lxl_str a, lxl_str b, lxl_str c, lxl_str d, lxl_str e, lxl_str f) {
+    if ((a.len != 0) + (b.len != 0) + (c.len != 0) + (d.len != 0) + (e.len != 0) + (f.len != 0) <= 1) { if (a.len) return rt_cat_lone(a); if (b.len) return rt_cat_lone(b); if (c.len) return rt_cat_lone(c); if (d.len) return rt_cat_lone(d); if (e.len) return rt_cat_lone(e); return rt_cat_lone(f); }
+    int64_t la = rt_part_len(a), lb = rt_part_len(b), lc = rt_part_len(c), ld = rt_part_len(d), le = rt_part_len(e), lf = rt_part_len(f);
+    lxl_str s = rt_str_new(la + lb + lc + ld + le + lf);
+    char* q = s.p;
+    q = rt_cat_put(q, a, la); q = rt_cat_put(q, b, lb); q = rt_cat_put(q, c, lc); q = rt_cat_put(q, d, ld); q = rt_cat_put(q, e, le); q = rt_cat_put(q, f, lf);
+    return s;
+}
+lxl_str rt_str_concat7(lxl_str a, lxl_str b, lxl_str c, lxl_str d, lxl_str e, lxl_str f, lxl_str g) {
+    if ((a.len != 0) + (b.len != 0) + (c.len != 0) + (d.len != 0) + (e.len != 0) + (f.len != 0) + (g.len != 0) <= 1) { if (a.len) return rt_cat_lone(a); if (b.len) return rt_cat_lone(b); if (c.len) return rt_cat_lone(c); if (d.len) return rt_cat_lone(d); if (e.len) return rt_cat_lone(e); if (f.len) return rt_cat_lone(f); return rt_cat_lone(g); }
+    int64_t la = rt_part_len(a), lb = rt_part_len(b), lc = rt_part_len(c), ld = rt_part_len(d), le = rt_part_len(e), lf = rt_part_len(f), lg = rt_part_len(g);
+    lxl_str s = rt_str_new(la + lb + lc + ld + le + lf + lg);
+    char* q = s.p;
+    q = rt_cat_put(q, a, la); q = rt_cat_put(q, b, lb); q = rt_cat_put(q, c, lc); q = rt_cat_put(q, d, ld); q = rt_cat_put(q, e, le); q = rt_cat_put(q, f, lf); q = rt_cat_put(q, g, lg);
+    return s;
+}
+lxl_str rt_str_concat8(lxl_str a, lxl_str b, lxl_str c, lxl_str d, lxl_str e, lxl_str f, lxl_str g, lxl_str h) {
+    if ((a.len != 0) + (b.len != 0) + (c.len != 0) + (d.len != 0) + (e.len != 0) + (f.len != 0) + (g.len != 0) + (h.len != 0) <= 1) { if (a.len) return rt_cat_lone(a); if (b.len) return rt_cat_lone(b); if (c.len) return rt_cat_lone(c); if (d.len) return rt_cat_lone(d); if (e.len) return rt_cat_lone(e); if (f.len) return rt_cat_lone(f); if (g.len) return rt_cat_lone(g); return rt_cat_lone(h); }
+    int64_t la = rt_part_len(a), lb = rt_part_len(b), lc = rt_part_len(c), ld = rt_part_len(d), le = rt_part_len(e), lf = rt_part_len(f), lg = rt_part_len(g), lh = rt_part_len(h);
+    lxl_str s = rt_str_new(la + lb + lc + ld + le + lf + lg + lh);
+    char* q = s.p;
+    q = rt_cat_put(q, a, la); q = rt_cat_put(q, b, lb); q = rt_cat_put(q, c, lc); q = rt_cat_put(q, d, ld); q = rt_cat_put(q, e, le); q = rt_cat_put(q, f, lf); q = rt_cat_put(q, g, lg); q = rt_cat_put(q, h, lh);
+    return s;
+}
+
+void rt_str_append_to(lxl_str* s, lxl_str b) {
+    if (b.len == 0) return;
+    int64_t n = (int64_t)s->len + b.len;
+    if (n > (int64_t)RT_STR_MAX) rt_trap(2, "string too long (4 GiB or more)", "runtime");
+    const char* bp = RT_SP(b);
+    if (s->cap && bp >= s->p && bp <= s->p + s->cap) {
+        lxl_str t = rt_str_concat(*s, b);
+        rt_str_drop(*s);
+        *s = t;
+        return;
+    }
+    if (s->cap >= n) {
+        memcpy(s->p + s->len, bp, (size_t)b.len);
+        s->len = (uint32_t)n;
+        s->p[n] = 0;
+        return;
+    }
+    int64_t nc = (int64_t)s->cap * 2;
+    if (nc < n) nc = n;
+    if (nc < 16) nc = 16;
+    if (nc > (int64_t)RT_STR_MAX) nc = n;
+    char* q = rt_alloc((size_t)nc + 1);
+    memcpy(q, RT_SP(*s), (size_t)s->len);
+    memcpy(q + s->len, bp, (size_t)b.len);
+    q[n] = 0;
+    if (s->cap) rt_free(s->p);
+    s->p = q;
+    s->cap = (uint32_t)nc;
+    s->len = (uint32_t)n;
+}
+void rt_str_append_byte(lxl_str* s, uint8_t c) {
+    if (s->cap > s->len) {
+        s->p[s->len++] = (char)c;
+        s->p[s->len] = 0;
+        return;
+    }
+    char b[2] = {(char)c, 0};
+    rt_str_append_to(s, (lxl_str){.p = b, .cap = 0, .len = 1});
+}
+void rt_str_clear(lxl_str* s) {
+    if (s->cap) { s->len = 0; s->p[0] = 0; return; }
+    *s = (lxl_str){.p = rt_empty, .cap = 0, .len = 0};
+}
+lxl_slice rt_str_bytes(lxl_str s) { return (lxl_slice){s.p, (int64_t)s.len}; }
+uint8_t rt_str_byte(lxl_str s, int64_t i, const char* w) {
+    if (i < 0 || i >= s.len) rt_trap(3, "string index out of range", w);
+    return (uint8_t)RT_SP(s)[i];
+}
+uint64_t rt_str_word(lxl_str s, int64_t i, const char* w) {
+    if (i < 0 || i > (int64_t)s.len - 8) rt_trap(3, "string index out of range", w);
+    uint64_t v; __builtin_memcpy(&v, RT_SP(s) + i, 8); return v;
+}
+lxl_str rt_str_sub(lxl_str s, int64_t a, int64_t b, const char* w) {
+    if (a < 0 || b < a || b > s.len) rt_trap(3, "string slice out of range", w);
+    if (s.cap == 0) return (lxl_str){.p = s.p + a, .cap = 0, .len = (uint32_t)(b - a)};
+    return rt_str_of(RT_SP(s) + a, b - a);
+}
+lxl_str rt_str_view(lxl_str s, int64_t a, int64_t b, const char* w) {
+    if (a < 0 || b < a || b > s.len) rt_trap(3, "string slice out of range", w);
+    return (lxl_str){.p = s.p + a, .cap = s.cap, .len = (uint32_t)(b - a)};
+}
+int64_t rt_str_find_byte(lxl_str s, int64_t from, uint8_t c) {
+    if (from < 0) from = 0;
+    if (from >= s.len) return -1;
+    const char* p = memchr(RT_SP(s) + from, c, (size_t)(s.len - from));
+    return p ? p - RT_SP(s) : -1;
+}
+int64_t rt_str_find_any(lxl_str s, int64_t from, lxl_str set) {
+    if (from < 0) from = 0;
+    if (set.len == 0 || from >= s.len) return -1;
+    uint8_t t[256];
+    memset(t, 0, sizeof t);
+    for (uint32_t i = 0; i < set.len; i++) t[(uint8_t)RT_SP(set)[i]] = 1;
+    for (int64_t i = from; i < s.len; i++) if (t[(uint8_t)RT_SP(s)[i]]) return i;
+    return -1;
+}
+int64_t rt_str_find(lxl_str s, int64_t from, lxl_str t) {
+    if (from < 0) from = 0;
+    if (t.len == 0) return from <= s.len ? from : -1;
+    if (from > (int64_t)s.len - (int64_t)t.len) return -1;
+    const char* sp = RT_SP(s);
+    const char* tp = RT_SP(t);
+    for (int64_t i = from; i <= (int64_t)s.len - (int64_t)t.len; i++) {
+        if (sp[i] == tp[0] && memcmp(sp + i, tp, t.len) == 0) return i;
+    }
+    return -1;
+}
+static inline int rt_in_set(const char* set, int64_t k, char c) {
+    for (int64_t i = 0; i < k; i++) if (set[i] == c) return 1;
+    return 0;
+}
+int64_t rt_str_find_pair(lxl_str s, int64_t from, int64_t i1, lxl_str set1, int64_t i2, lxl_str set2) {
+    if (from < 0) from = 0;
+    if (set1.len == 0 || set2.len == 0 || i1 < 0 || i2 < 0) return -1;
+    int64_t hi = i1 > i2 ? i1 : i2;
+    if (from + hi >= s.len) return -1;
+    const char* p = RT_SP(s) + from;
+    const char* last = RT_SP(s) + s.len - 1 - hi;
+    for (; p <= last; p++)
+        if (rt_in_set(RT_SP(set1), set1.len, p[i1]) && rt_in_set(RT_SP(set2), set2.len, p[i2])) return p - RT_SP(s);
+    return -1;
+}
+lxl_str rt_str_from_bytes(lxl_slice b) { return rt_str_of(b.data, b.len); }
+lxl_str rt_str_from_c(void* p) { return p ? rt_str_of(p, (int64_t)strlen(p)) : rt_str_new(0); }
+
+static char* rt_cdup(lxl_str s) {
+    if (memchr(RT_SP(s), 0, (size_t)s.len)) return 0;
+    char* c = malloc((size_t)s.len + 1);
+    if (!c) rt_trap(2, "out of memory", "runtime");
+    memcpy(c, RT_SP(s), (size_t)s.len);
+    c[s.len] = 0;
+    return c;
+}
+static char** rt_ctmp;
+static int64_t rt_nctmp, rt_cctmp;
+const char* rt_cstr(lxl_str s, const char* w) {
+    if (memchr(RT_SP(s), 0, (size_t)s.len)) rt_trap(12, "a string passed to C contains a NUL byte", w);
+    if (RT_SP(s)[s.len] == 0) return RT_SP(s);
+    if (rt_nctmp == rt_cctmp) {
+        rt_cctmp = rt_cctmp ? rt_cctmp * 2 : 8;
+        rt_ctmp = realloc(rt_ctmp, (size_t)rt_cctmp * sizeof *rt_ctmp);
+        if (!rt_ctmp) rt_trap(2, "out of memory", "runtime");
+    }
+    return rt_ctmp[rt_nctmp++] = rt_cdup(s);
+}
+int64_t rt_cmark(void) { return rt_nctmp; }
+static char rt_cempty;
+void* rt_cdata(void* p) { return p ? p : &rt_cempty; }
+void rt_cfree(int64_t m) { while (rt_nctmp > m) free(rt_ctmp[--rt_nctmp]); }
+
+/* ---- integer and float formatting / parsing */
+
+static uint64_t rt_div1e19(u128* v) {
+    const uint64_t d = 10000000000000000000ULL;
+    uint64_t hi = (uint64_t)(*v >> 64), lo = (uint64_t)*v, q, r;
+    __asm__("divq %4" : "=a"(q), "=d"(r) : "a"(lo), "d"(hi % d), "rm"(d));
+    *v = ((u128)(hi / d) << 64) | q;
+    return r;
+}
+static const char rt_dig2[201] =
+    "0001020304050607080910111213141516171819"
+    "2021222324252627282930313233343536373839"
+    "4041424344454647484950515253545556575859"
+    "6061626364656667686970717273747576777879"
+    "8081828384858687888990919293949596979899";
+static __attribute__((noinline)) char* rt_digits64(char* end, uint64_t w) {
+    for (; w >= 100; w /= 100) {
+        const char* p = rt_dig2 + 2 * (w % 100);
+        *--end = p[1]; *--end = p[0];
+    }
+    if (w >= 10) {
+        *--end = rt_dig2[2 * w + 1]; *--end = rt_dig2[2 * w];
+    } else {
+        *--end = (char)('0' + (int)w);
+    }
+    return end;
+}
+static char* rt_digits(char* end, u128 v) {
+    while (v > UINT64_MAX) {
+        uint64_t r = rt_div1e19(&v);
+        for (int i = 0; i < 9; i++, r /= 100) {
+            const char* p = rt_dig2 + 2 * (r % 100);
+            *--end = p[1]; *--end = p[0];
+        }
+        *--end = (char)('0' + (int)r);
+    }
+    return rt_digits64(end, (uint64_t)v);
+}
+static int rt_ndig64(uint64_t w) {
+    static const uint64_t p10[20] = {1ULL, 10ULL, 100ULL, 1000ULL, 10000ULL, 100000ULL, 1000000ULL,
+        10000000ULL, 100000000ULL, 1000000000ULL, 10000000000ULL, 100000000000ULL,
+        1000000000000ULL, 10000000000000ULL, 100000000000000ULL, 1000000000000000ULL,
+        10000000000000000ULL, 100000000000000000ULL, 1000000000000000000ULL,
+        10000000000000000000ULL};
+    int t = ((64 - __builtin_clzll(w | 1)) * 1233) >> 12;
+    int n = t + (w >= p10[t]);
+    return n ? n : 1;
+}
+static lxl_str rt_mag_to_str(u128 v, bool neg) {
+    if (v > UINT64_MAX) {
+        char buf[48], *p = rt_digits(buf + 48, v);
+        if (neg) *--p = '-';
+        return rt_str_of(p, buf + 48 - p);
+    }
+    int n = rt_ndig64((uint64_t)v) + neg;
+    lxl_str s = rt_str_new(n);
+    rt_digits(s.p + n, v);
+    if (neg) s.p[0] = '-';
+    return s;
+}
+lxl_str rt_u128_to_str(u128 v) { return rt_mag_to_str(v, false); }
+lxl_str rt_i128_to_str(i128 v) { return rt_mag_to_str(v < 0 ? (u128)0 - (u128)v : (u128)v, v < 0); }
+lxl_str rt_int_to_str(int64_t v) {
+    uint64_t m = v < 0 ? 0 - (uint64_t)v : (uint64_t)v;
+    int n = rt_ndig64(m) + (v < 0);
+    lxl_str s = rt_str_new(n);
+    rt_digits64(s.p + n, m);
+    if (v < 0) s.p[0] = '-';
+    return s;
+}
+lxl_str rt_u64_to_str(uint64_t v) { return rt_u128_to_str(v); }
+
+typedef struct { int n; uint32_t w[240]; } rt_big;
+static void big_set(rt_big* a, uint64_t v) { a->n = 0; while (v) { a->w[a->n++] = (uint32_t)v; v >>= 32; } }
+static void big_trim(rt_big* a) { while (a->n > 0 && a->w[a->n - 1] == 0) a->n--; }
+static void big_mul_small(rt_big* a, uint32_t m) {
+    uint64_t c = 0;
+    for (int i = 0; i < a->n; i++) { uint64_t t = (uint64_t)a->w[i] * m + c; a->w[i] = (uint32_t)t; c = t >> 32; }
+    if (c) a->w[a->n++] = (uint32_t)c;
+}
+static void big_add_small(rt_big* a, uint32_t d) {
+    uint64_t c = d;
+    for (int i = 0; i < a->n && c; i++) { uint64_t t = (uint64_t)a->w[i] + c; a->w[i] = (uint32_t)t; c = t >> 32; }
+    if (c) a->w[a->n++] = (uint32_t)c;
+}
+static void big_pow5(rt_big* a, int k) {
+    for (; k >= 13; k -= 13) big_mul_small(a, 1220703125u);
+    uint32_t m = 1;
+    while (k-- > 0) m *= 5;
+    big_mul_small(a, m);
+}
+static int big_bits(const rt_big* a) { return a->n ? 32 * (a->n - 1) + 32 - __builtin_clz(a->w[a->n - 1]) : 0; }
+static int big_bit(const rt_big* a, int i) { return i / 32 < a->n ? (a->w[i / 32] >> (i % 32)) & 1 : 0; }
+static void big_shl(rt_big* out, const rt_big* a, int s) {
+    int ws = s / 32, bs = s % 32;
+    if (!a->n) { out->n = 0; return; }
+    out->n = a->n + ws + 1;
+    for (int i = 0; i < out->n; i++) out->w[i] = 0;
+    for (int i = 0; i < a->n; i++) {
+        uint64_t v = (uint64_t)a->w[i] << bs;
+        out->w[i + ws] |= (uint32_t)v;
+        out->w[i + ws + 1] |= (uint32_t)(v >> 32);
+    }
+    big_trim(out);
+}
+static int big_cmp(const rt_big* a, const rt_big* b) {
+    if (a->n != b->n) return a->n < b->n ? -1 : 1;
+    for (int i = a->n - 1; i >= 0; i--) if (a->w[i] != b->w[i]) return a->w[i] < b->w[i] ? -1 : 1;
+    return 0;
+}
+static void big_sub(rt_big* a, const rt_big* b) {
+    int64_t br = 0;
+    for (int i = 0; i < a->n; i++) {
+        int64_t t = (int64_t)a->w[i] - (i < b->n ? b->w[i] : 0) - br;
+        br = t < 0;
+        a->w[i] = (uint32_t)(t + (br ? ((int64_t)1 << 32) : 0));
+    }
+    big_trim(a);
+}
+static uint32_t big_div_small(rt_big* a, uint32_t d) {
+    uint64_t r = 0;
+    for (int i = a->n - 1; i >= 0; i--) { uint64_t t = (r << 32) | a->w[i]; a->w[i] = (uint32_t)(t / d); r = t % d; }
+    big_trim(a);
+    return (uint32_t)r;
+}
+static uint64_t big_top(const rt_big* a, int* drop, int* sticky) {
+    int L = big_bits(a), lo = L > 64 ? L - 64 : 0;
+    uint64_t q = 0;
+    for (int i = L - 1; i >= lo; i--) q = q << 1 | (uint64_t)big_bit(a, i);
+    *sticky = 0;
+    for (int i = 0; i < lo / 32 && i < a->n; i++) if (a->w[i]) *sticky = 1;
+    for (int i = lo / 32 * 32; i < lo; i++) if (big_bit(a, i)) *sticky = 1;
+    *drop = lo;
+    return q;
+}
+static uint64_t flt_round(uint64_t q, int sticky, int e2, int neg) {
+    uint64_t sign = (uint64_t)neg << 63;
+    if (q == 0) return sign;
+    int L = 64 - __builtin_clzll(q);
+    int exp = L - 1 + e2;
+    int drop = exp >= -1022 ? L - 53 : -1074 - e2;
+    uint64_t m;
+    if (drop <= 0) m = q << -drop;
+    else if (drop > 64) m = 0;
+    else {
+        uint64_t rest = drop == 64 ? q : q & (((uint64_t)1 << drop) - 1);
+        uint64_t half = (uint64_t)1 << (drop - 1);
+        m = drop == 64 ? 0 : q >> drop;
+        if (rest > half || (rest == half && (sticky || (m & 1)))) m++;
+    }
+    int lsb = e2 + drop;
+    if (m >= ((uint64_t)1 << 53)) { m >>= 1; lsb++; }
+    if (m >= ((uint64_t)1 << 52)) {
+        int biased = lsb + 52 + 1023;
+        if (biased >= 2047) return sign | 0x7ff0000000000000ULL;
+        return sign | (uint64_t)biased << 52 | (m & 0xfffffffffffffULL);
+    }
+    return sign | m;
+}
+static double flt_of_bits(uint64_t b) { union { uint64_t b; double d; } u; u.b = b; return u.d; }
+static uint64_t flt_bits(double d) { union { uint64_t b; double d; } u; u.d = d; return u.b; }
+static int flt_lower(char c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+static int flt_word(const char* p, const char* e, const char* w) {
+    int n = 0;
+    for (; w[n]; n++) if (p + n >= e || flt_lower(p[n]) != w[n]) return 0;
+    return n;
+}
+static int flt_hex(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    c = (char)flt_lower(c);
+    return c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+}
+#include "pow5.inc"
+#define FLT_POW5_MIN (-342)
+#define FLT_POW5_MAX 308
+static const double flt_pow10[23] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+                                     1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+static int flt_fast(uint64_t w, int q, int neg, double* out) {
+    if (w < ((uint64_t)1 << 53) && q >= -22 && q <= 22) {
+        double d = (double)w;
+        d = q < 0 ? d / flt_pow10[-q] : d * flt_pow10[q];
+        *out = neg ? -d : d;
+        return 1;
+    }
+    if (q < FLT_POW5_MIN || q > FLT_POW5_MAX) return 0;
+    const uint64_t* t = flt_pow5[q - FLT_POW5_MIN];
+    int64_t exponent = ((((int64_t)152170 + 65536) * q) >> 16) + 1024 + 63;
+    int lz = __builtin_clzll(w);
+    w <<= lz;
+    unsigned __int128 p = (unsigned __int128)w * t[0];
+    uint64_t lower = (uint64_t)p, upper = (uint64_t)(p >> 64);
+    if ((upper & 0x1FF) == 0x1FF && lower + w < lower) {
+        unsigned __int128 p2 = (unsigned __int128)w * t[1];
+        uint64_t plow = (uint64_t)p2, mid = lower + (uint64_t)(p2 >> 64), high = upper;
+        if (mid < lower) high++;
+        if (mid + 1 == 0 && (high & 0x1FF) == 0x1FF && plow + w < plow) return 0;
+        upper = high;
+        lower = mid;
+    }
+    uint64_t upperbit = upper >> 63;
+    uint64_t m = upper >> (upperbit + 9);
+    lz += (int)(1 ^ upperbit);
+    if (lower == 0 && (upper & 0x1FF) == 0 && (m & 3) == 1) return 0;
+    m += m & 1;
+    m >>= 1;
+    if (m >= ((uint64_t)1 << 53)) { m = (uint64_t)1 << 52; lz--; }
+    m &= ~((uint64_t)1 << 52);
+    int64_t re = exponent - lz;
+    if (re < 1 || re > 2046) return 0;
+    *out = flt_of_bits(m | (uint64_t)re << 52 | (uint64_t)neg << 63);
+    return 1;
+}
+static const char* flt_parse(const char* p, const char* e, double* out) {
+    const char* s = p;
+    while (s < e && (*s == ' ' || (*s >= '\t' && *s <= '\r'))) s++;
+    int neg = 0;
+    if (s < e && (*s == '+' || *s == '-')) neg = *s++ == '-';
+    int n;
+    if ((n = flt_word(s, e, "infinity")) || (n = flt_word(s, e, "inf"))) {
+        *out = flt_of_bits((uint64_t)neg << 63 | 0x7ff0000000000000ULL);
+        return s + n;
+    }
+    if ((n = flt_word(s, e, "nan"))) {
+        s += n;
+        const char* t = s;
+        if (t < e && *t == '(') {
+            t++;
+            while (t < e && (flt_hex(*t) >= 0 || (*t >= 'g' && *t <= 'z') || (*t >= 'G' && *t <= 'Z') || *t == '_' ||
+                             (*t >= '0' && *t <= '9'))) t++;
+            if (t < e && *t == ')') s = t + 1;
+        }
+        *out = flt_of_bits((uint64_t)neg << 63 | 0x7ff8000000000000ULL);
+        return s;
+    }
+    rt_big m, d, r, t;
+    big_set(&m, 0);
+    int digits = 0, k = 0, any = 0;
+    if (e - s >= 3 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') &&
+        (flt_hex(s[2]) >= 0 || (s[2] == '.' && e - s >= 4 && flt_hex(s[3]) >= 0))) {
+        s += 2;
+        int frac = 0;
+        for (; s < e; s++) {
+            if (*s == '.' && !frac) { frac = 1; continue; }
+            int h = flt_hex(*s);
+            if (h < 0) break;
+            if (m.n || h) { big_mul_small(&m, 16); big_add_small(&m, (uint32_t)h); }
+            if (frac) k -= 4;
+        }
+        if (s < e && (*s == 'p' || *s == 'P')) {
+            const char* q = s + 1;
+            int en = 0;
+            if (q < e && (*q == '+' || *q == '-')) en = *q++ == '-';
+            if (q < e && *q >= '0' && *q <= '9') {
+                int x = 0;
+                for (; q < e && *q >= '0' && *q <= '9'; q++) if (x < 100000) x = x * 10 + (*q - '0');
+                k += en ? -x : x;
+                s = q;
+            }
+        }
+        int drop, sticky;
+        uint64_t q = big_top(&m, &drop, &sticky);
+        if (q && drop + k + big_bits(&m) - drop > 1100) { *out = flt_of_bits((uint64_t)neg << 63 | 0x7ff0000000000000ULL); return s; }
+        if (q && drop + k + 64 < -1200) { *out = flt_of_bits((uint64_t)neg << 63); return s; }
+        *out = flt_of_bits(flt_round(q, sticky, drop + k, neg));
+        return s;
+    }
+    const char* d0 = s;
+    uint64_t w = 0;
+    int nd = 0, dq = 0, frac = 0, cut = 0;
+    for (; s < e; s++) {
+        if (*s == '.' && !frac) { frac = 1; continue; }
+        if (*s < '0' || *s > '9') break;
+        any = 1;
+        if (nd < 19) {
+            if (nd || *s != '0') { w = w * 10 + (uint64_t)(*s - '0'); nd++; }
+            if (frac) dq--;
+        } else {
+            if (*s != '0') cut = 1;
+            if (!frac) dq++;
+        }
+    }
+    if (!any) return p;
+    int ex = 0;
+    if (s < e && (*s == 'e' || *s == 'E')) {
+        const char* q = s + 1;
+        int en = 0;
+        if (q < e && (*q == '+' || *q == '-')) en = *q++ == '-';
+        if (q < e && *q >= '0' && *q <= '9') {
+            int x = 0;
+            for (; q < e && *q >= '0' && *q <= '9'; q++) if (x < 100000) x = x * 10 + (*q - '0');
+            ex = en ? -x : x;
+            s = q;
+        }
+    }
+    if (w == 0) { *out = flt_of_bits((uint64_t)neg << 63); return s; }
+    if (!cut && flt_fast(w, dq + ex, neg, out)) return s;
+    const char* end = s;
+    frac = 0;
+    for (s = d0; s < end; s++) {
+        if (*s == '.' && !frac) { frac = 1; continue; }
+        if (*s < '0' || *s > '9') break;
+        if (m.n || *s != '0') { big_mul_small(&m, 10); big_add_small(&m, (uint32_t)(*s - '0')); digits++; }
+        if (frac) k--;
+    }
+    k += ex;
+    s = end;
+    if (digits + k > 310) { *out = flt_of_bits((uint64_t)neg << 63 | 0x7ff0000000000000ULL); return s; }
+    if (digits + k < -330) { *out = flt_of_bits((uint64_t)neg << 63); return s; }
+    int drop, sticky;
+    uint64_t q;
+    if (k >= 0) {
+        big_pow5(&m, k);
+        q = big_top(&m, &drop, &sticky);
+        *out = flt_of_bits(flt_round(q, sticky, drop + k, neg));
+        return s;
+    }
+    big_set(&d, 1);
+    big_pow5(&d, -k);
+    int sh = big_bits(&d) - big_bits(&m) + 63;
+    if (sh >= 0) { big_shl(&r, &m, sh); } else { r = m; t = d; big_shl(&d, &t, -sh); }
+    q = 0;
+    for (int i = 63; i >= 0; i--) {
+        big_shl(&t, &d, i);
+        if (big_cmp(&r, &t) >= 0) { big_sub(&r, &t); q |= (uint64_t)1 << i; }
+    }
+    *out = flt_of_bits(flt_round(q, r.n != 0, k - sh, neg));
+    return s;
+}
+bool rt_parse_float(lxl_str s, double* out) {
+    if (s.len == 0 || s.len > 400 || memchr(RT_SP(s), 0, (size_t)s.len)) return false;
+    double d;
+    if (flt_parse(RT_SP(s), RT_SP(s) + s.len, &d) != RT_SP(s) + s.len) return false;
+    *out = d;
+    return true;
+}
+static int flt_fmt(double d, int p, char* b) {
+    uint64_t bits = flt_bits(d);
+    int neg = (int)(bits >> 63), n = 0;
+    int ex = (int)(bits >> 52 & 0x7ff);
+    uint64_t mant = bits & 0xfffffffffffffULL;
+    if (neg) b[n++] = '-';
+    if (ex == 0x7ff) { const char* w = mant ? "nan" : "inf"; for (int i = 0; i < 3; i++) b[n++] = w[i]; return n; }
+    if (ex == 0 && mant == 0) { b[n++] = '0'; return n; }
+    uint64_t m = ex ? mant | (uint64_t)1 << 52 : mant;
+    int e2 = ex ? ex - 1075 : -1074;
+    rt_big a, t;
+    char dg[800];
+    big_set(&a, m);
+    int dexp = 0;
+    if (e2 >= 0) { t = a; big_shl(&a, &t, e2); } else { big_pow5(&a, -e2); dexp = e2; }
+    int nd = 0;
+    char rev[800];
+    while (a.n) {
+        uint32_t c = big_div_small(&a, 1000000000u);
+        for (int i = 0; i < 9; i++) { rev[nd++] = (char)('0' + c % 10); c /= 10; }
+    }
+    while (nd > 1 && rev[nd - 1] == '0') nd--;
+    for (int i = 0; i < nd; i++) dg[i] = rev[nd - 1 - i];
+    int X = nd - 1 + dexp;
+    if (nd > p) {
+        int up = 0;
+        if (dg[p] > '5') up = 1;
+        else if (dg[p] == '5') {
+            int rest = 0;
+            for (int i = p + 1; i < nd; i++) if (dg[i] != '0') rest = 1;
+            up = rest || ((dg[p - 1] - '0') & 1);
+        }
+        nd = p;
+        if (up) {
+            int i = p - 1;
+            while (i >= 0 && dg[i] == '9') dg[i--] = '0';
+            if (i >= 0) dg[i]++;
+            else { dg[0] = '1'; for (int j = 1; j < p; j++) dg[j] = '0'; X++; }
+        }
+    }
+    while (nd > 1 && dg[nd - 1] == '0') nd--;
+    if (X < -4 || X >= p) {
+        b[n++] = dg[0];
+        if (nd > 1) { b[n++] = '.'; for (int i = 1; i < nd; i++) b[n++] = dg[i]; }
+        b[n++] = 'e';
+        b[n++] = X < 0 ? '-' : '+';
+        int x = X < 0 ? -X : X;
+        if (x >= 100) b[n++] = (char)('0' + x / 100);
+        b[n++] = (char)('0' + x / 10 % 10);
+        b[n++] = (char)('0' + x % 10);
+    } else if (X >= 0) {
+        for (int i = 0; i <= X; i++) b[n++] = i < nd ? dg[i] : '0';
+        if (nd > X + 1) { b[n++] = '.'; for (int i = X + 1; i < nd; i++) b[n++] = dg[i]; }
+    } else {
+        b[n++] = '0'; b[n++] = '.';
+        for (int i = 0; i < -X - 1; i++) b[n++] = '0';
+        for (int i = 0; i < nd; i++) b[n++] = dg[i];
+    }
+    return n;
+}
+lxl_str rt_float_to_str(double d) {
+    char buf[64];
+    int n = 0;
+    for (int p = 15; p <= 17; p++) {
+        n = flt_fmt(d, p, buf);
+        double back = 0;
+        flt_parse(buf, buf + n, &back);
+        if (back == d || d != d) break;
+    }
+    return rt_str_of(buf, n);
+}
+
+/* ---- fd / file / env / panic */
+
+int64_t rt_write_fd(int64_t fd, lxl_str s) {
+    if (fd == 1 && !rt_ended) {
+        if (rt_olen + (size_t)s.len > sizeof rt_obuf) rt_flush();
+        if ((size_t)s.len <= sizeof rt_obuf) {
+            memcpy(rt_obuf + rt_olen, RT_SP(s), (size_t)s.len);
+            rt_olen += (size_t)s.len;
+            return s.len;
+        }
+    }
+    rt_flush();
+    void* h = fd == 1 ? GetStdHandle(STD_OUTPUT_HANDLE) :
+              fd == 2 ? GetStdHandle(STD_ERROR_HANDLE) : (void*)(intptr_t)fd;
+    if (!h || h == INVALID_HANDLE) return -1;
+    int64_t off = 0;
+    while (off < s.len) {
+        uint32_t w = 0;
+        if (!WriteFile(h, RT_SP(s) + off, (uint32_t)(s.len - off), &w, 0) || w == 0) return -1;
+        off += w;
+    }
+    return off;
+}
+
+int64_t rt_read_file(lxl_str path, lxl_str* out) {
+    char* cp = rt_cdup(path);
+    if (!cp) return 22;
+    uint16_t* wp = utf8_to_w(cp, (int)path.len);
+    free(cp);
+    if (!wp) return 22;
+    void* h = CreateFileW(wp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                          0, OPEN_EXISTING, FILE_ATTR_NORMAL, 0);
+    free(wp);
+    if (h == INVALID_HANDLE) return (int64_t)GetLastError();
+    size_t cap = 4096, len = 0;
+    char* buf = malloc(cap);
+    for (;;) {
+        if (len == cap) { cap *= 2; buf = realloc(buf, cap); }
+        if (!buf) rt_trap(2, "out of memory", "runtime");
+        uint32_t n = 0;
+        if (!ReadFile(h, buf + len, (uint32_t)(cap - len), &n, 0)) {
+            int64_t e = (int64_t)GetLastError();
+            free(buf);
+            CloseHandle(h);
+            return e;
+        }
+        if (n == 0) break;
+        len += n;
+    }
+    CloseHandle(h);
+    lxl_str s = rt_str_of(buf, (int64_t)len);
+    free(buf);
+    rt_str_drop(*out);
+    *out = s;
+    return 0;
+}
+
+bool rt_getenv(lxl_str name, lxl_str* out) {
+    char* cn = rt_cdup(name);
+    if (!cn) return false;
+    uint16_t* wn = utf8_to_w(cn, (int)name.len);
+    free(cn);
+    if (!wn) return false;
+    uint32_t need = GetEnvironmentVariableW(wn, 0, 0);
+    if (need == 0) { free(wn); return false; }
+    uint16_t* wv = malloc((size_t)need * sizeof(uint16_t));
+    if (!wv) rt_trap(2, "out of memory", "runtime");
+    uint32_t got = GetEnvironmentVariableW(wn, wv, need);
+    free(wn);
+    if (got == 0 || got >= need) { free(wv); return false; }
+    int ulen = 0;
+    char* uv = w_to_utf8(wv, (int)got, &ulen);
+    free(wv);
+    lxl_str s = rt_str_of(uv, ulen);
+    free(uv);
+    rt_str_drop(*out);
+    *out = s;
+    return true;
+}
+
+__attribute__((noreturn)) void rt_panic(lxl_str msg, const char* w) {
+    rt_flush();
+    eputs("Lexell: panic: "); eput(RT_SP(msg), msg.len); eputs(" at "); eputs(w); eputs("\n");
+    eflush();
+    rt_quit(12);
+}
+
+/* ---- arrays */
+
+int64_t rt_idx(int64_t i, int64_t len, const char* w) {
+    if (i < 0 || i >= len) rt_trap(3, "index out of range", w);
+    return i;
+}
+int64_t rt_sidx(int64_t i, int64_t len, const char* w) {
+    if (i < 0 || i >= len) rt_trap(3, "string index out of range", w);
+    return i;
+}
+lxl_arr rt_arr_new(int64_t n, size_t size) {
+    lxl_arr a = {0, n, n};
+    if (n > 0) a.data = rt_alloc((size_t)n * size);
+    return a;
+}
+lxl_arr rt_arr_fill(int64_t n, size_t size, const char* w) {
+    if (n < 0) rt_trap(2, "negative array length", w);
+    if (n > (int64_t)1 << 40) rt_trap(2, "out of memory", w);
+    return rt_arr_new(n, size);
+}
+lxl_arr rt_arr_cap(int64_t n, size_t size, const char* w) {
+    if (n < 0) rt_trap(2, "negative array capacity", w);
+    if (n > (int64_t)1 << 40) rt_trap(2, "out of memory", w);
+    lxl_arr a = {0, 0, 0};
+    if (n == 0) return a;
+    int64_t c = 1;
+    while (c < n) c *= 2;
+    a.data = rt_alloc((size_t)c * size);
+    a.cap = c;
+    return a;
+}
+void rt_arr_free(lxl_arr a) { if (a.data) rt_free(a.data); }
+void* rt_arr_push(lxl_arr* a, size_t size) {
+    if (a->len == a->cap) {
+        int64_t nc = a->cap ? a->cap * 2 : 4;
+        void* d = realloc(a->data, (size_t)nc * size);
+        if (!d) rt_trap(2, "out of memory", "runtime");
+        if (!a->data && rt_check) rt_live++;
+        a->data = d; a->cap = nc;
+    }
+    return (char*)a->data + (size_t)(a->len++) * size;
+}
+void* rt_arr_pop(lxl_arr* a, size_t size, const char* w) {
+    if (a->len == 0) rt_trap(3, "pop on an empty array", w);
+    return (char*)a->data + (size_t)(--a->len) * size;
+}
+void rt_swap(lxl_slice a, int64_t i, int64_t j, size_t size, const char* w) {
+    rt_idx(i, a.len, w); rt_idx(j, a.len, w);
+    char* p = (char*)a.data + (size_t)i * size;
+    char* q = (char*)a.data + (size_t)j * size;
+    size_t k = 0;
+    for (; k + 8 <= size; k += 8) {
+        uint64_t x, y;
+        __builtin_memcpy(&x, p + k, 8);
+        __builtin_memcpy(&y, q + k, 8);
+        __builtin_memcpy(p + k, &y, 8);
+        __builtin_memcpy(q + k, &x, 8);
+    }
+    for (; k < size; k++) { char t = p[k]; p[k] = q[k]; q[k] = t; }
+}
+lxl_slice rt_as_slice(lxl_arr* a) { return (lxl_slice){a->data, a->len}; }
+lxl_slice rt_sub(lxl_slice s, int64_t lo, int64_t hi, size_t size, const char* w) {
+    if (lo < 0 || hi < lo || hi > s.len) rt_trap(3, "slice range out of bounds", w);
+    return (lxl_slice){(char*)s.data + (size_t)lo * size, hi - lo};
+}
+void rt_str_append(lxl_arr* a, lxl_str s) {
+    if (s.len == 0) return;
+    int64_t n = a->len + (int64_t)s.len;
+    if (n > a->cap) {
+        int64_t nc = a->cap ? a->cap * 2 : 16;
+        while (nc < n) nc *= 2;
+        void* d = realloc(a->data, (size_t)nc);
+        if (!d) rt_trap(2, "out of memory", "runtime");
+        if (!a->data && rt_check) rt_live++;
+        a->data = d; a->cap = nc;
+    }
+    memcpy((char*)a->data + a->len, RT_SP(s), (size_t)s.len);
+    a->len = n;
+}
+int64_t rt_bytes_grow(lxl_arr* a, int64_t n, const char* w) {
+    if (n < 0) rt_trap(2, "bytesGrow: negative length", w);
+    int64_t at = a->len, m = at + n;
+    if (m > a->cap) {
+        int64_t nc = a->cap ? a->cap * 2 : 16;
+        while (nc < m) nc *= 2;
+        void* d = realloc(a->data, (size_t)nc);
+        if (!d) rt_trap(2, "out of memory", "runtime");
+        if (!a->data && rt_check) rt_live++;
+        a->data = d; a->cap = nc;
+    }
+    memset((char*)a->data + at, 0, (size_t)n);
+    a->len = m;
+    return at;
+}
+lxl_str rt_str_view_bytes(lxl_arr* a) {
+    if (a->len > (int64_t)RT_STR_MAX) rt_trap(2, "string too long (4 GiB or more)", "runtime");
+    if (a->len + 1 > a->cap) {
+        int64_t nc = a->cap ? a->cap * 2 : 16;
+        while (nc < a->len + 1) nc *= 2;
+        void* d = realloc(a->data, (size_t)nc);
+        if (!d) rt_trap(2, "out of memory", "runtime");
+        if (!a->data && rt_check) rt_live++;
+        a->data = d; a->cap = nc;
+    }
+    ((char*)a->data)[a->len] = 0;
+    return (lxl_str){.p = (char*)a->data, .cap = 1, .len = (uint32_t)a->len};
+}
+lxl_arr rt_str_to_bytes(lxl_str s) {
+    lxl_arr a = rt_arr_new(s.len, 1);
+    if (s.len) memcpy(a.data, RT_SP(s), (size_t)s.len);
+    return a;
+}
+lxl_arr rt_args(void) {
+    lxl_arr a = rt_arr_new(rt_argc, sizeof(lxl_str));
+    for (int i = 0; i < rt_argc; i++)
+        ((lxl_str*)a.data)[i] = rt_str_of(rt_argv[i], (int64_t)strlen(rt_argv[i]));
+    return a;
+}
+
+/* ---- checked integers & conversions */
+
+#define RT_OVF(w) rt_trap(10, "integer overflow", w)
+#define RT_INT(N, T, MIN, BITS, SIGNED)                                                     \
+T rt_add_##N(T a, T b, const char* w) { T r; if (__builtin_add_overflow(a, b, &r)) RT_OVF(w); return r; } \
+T rt_sub_##N(T a, T b, const char* w) { T r; if (__builtin_sub_overflow(a, b, &r)) RT_OVF(w); return r; } \
+T rt_mul_##N(T a, T b, const char* w) { T r; if (__builtin_mul_overflow(a, b, &r)) RT_OVF(w); return r; } \
+T rt_wadd_##N(T a, T b) { T r; __builtin_add_overflow(a, b, &r); return r; }               \
+T rt_wsub_##N(T a, T b) { T r; __builtin_sub_overflow(a, b, &r); return r; }               \
+T rt_wmul_##N(T a, T b) { T r; __builtin_mul_overflow(a, b, &r); return r; }               \
+T rt_div_##N(T a, T b, const char* w) {                                                     \
+    if (b == 0) rt_trap(10, "division by zero", w);                                         \
+    if (SIGNED && a == MIN && b == (T)-1) RT_OVF(w);                                        \
+    return a / b; }                                                                         \
+T rt_rem_##N(T a, T b, const char* w) {                                                     \
+    if (b == 0) rt_trap(10, "division by zero", w);                                         \
+    if (SIGNED && a == MIN && b == (T)-1) RT_OVF(w);                                        \
+    return a % b; }                                                                         \
+T rt_neg_##N(T a, const char* w) { T r; if (__builtin_sub_overflow((T)0, a, &r)) RT_OVF(w); return r; } \
+T rt_shl_##N(T a, int64_t n, const char* w) {                                               \
+    if (n < 0 || n >= BITS) rt_trap(10, "shift count out of range", w);                     \
+    return (T)((u128)a << n); }                                                             \
+T rt_shr_##N(T a, int64_t n, const char* w) {                                               \
+    if (n < 0 || n >= BITS) rt_trap(10, "shift count out of range", w);                     \
+    return a >> n; }
+
+#define I128_MIN ((i128)((u128)1 << 127))
+RT_INT(int, int64_t, INT64_MIN, 64, 1)
+RT_INT(i32, int32_t, INT32_MIN, 32, 1)
+RT_INT(u32, uint32_t, 0, 32, 0)
+RT_INT(u64, uint64_t, 0, 64, 0)
+RT_INT(byte, uint8_t, 0, 8, 0)
+RT_INT(i128, i128, I128_MIN, 128, 1)
+RT_INT(u128, u128, 0, 128, 0)
+
+#define RT_CV(N, T, LO, HI)                                                                 \
+T rt_cvs_##N(i128 v, const char* w) {                                                       \
+    if (v < (i128)(LO) || ((HI) >= 0 && (u128)v > (u128)(HI) && v >= 0))                   \
+        rt_trap(10, "conversion out of range", w);                                         \
+    return (T)v; }                                                                          \
+T rt_cvu_##N(u128 v, const char* w) {                                                       \
+    if (v > (u128)(HI)) rt_trap(10, "conversion out of range", w);                          \
+    return (T)v; }                                                                          \
+T rt_cvf_##N(double d, const char* w) {                                                     \
+    if (!((d >= (double)(LO) || d > (double)(LO) - 1.0) && d < (double)(HI) + 1.0))         \
+        rt_trap(10, "conversion out of range", w);                                         \
+    return (T)d; }
+
+#define U128_MAX (~(u128)0)
+#define I128_MAX ((i128)(U128_MAX >> 1))
+RT_CV(int, int64_t, INT64_MIN, INT64_MAX)
+RT_CV(i32, int32_t, INT32_MIN, INT32_MAX)
+RT_CV(u32, uint32_t, 0, UINT32_MAX)
+RT_CV(u64, uint64_t, 0, UINT64_MAX)
+RT_CV(byte, uint8_t, 0, 255)
+RT_CV(i128, i128, I128_MIN, I128_MAX)
+RT_CV(u128, u128, 0, U128_MAX)
+
+/* ---- native 128-bit & float helpers */
+
+u128 rt_n_udiv128(u128 a, u128 b) { return a / b; }
+u128 rt_n_umod128(u128 a, u128 b) { return a % b; }
+i128 rt_n_sdiv128(i128 a, i128 b) { return a / b; }
+i128 rt_n_smod128(i128 a, i128 b) { return a % b; }
+u128 rt_n_mul128(u128 a, u128 b) { return a * b; }
+double rt_n_u64_to_double(uint64_t v) { return (double)v; }
+double rt_n_i128_to_double(i128 v) { return (double)v; }
+double rt_n_u128_to_double(u128 v) { return (double)v; }
+i128 rt_n_double_to_i128(double d) { return (i128)d; }
+u128 rt_n_double_to_u128(double d) { return (u128)d; }
+uint64_t rt_n_double_to_u64(double d) { return (uint64_t)d; }
+
+/* ---- lib helpers of std, math, hash and ffi
+   The pure-C lxllib_* functions of rt.c that need no system interface of their own. */
+
+DLLIMP uint64_t WINAPI GetTickCount64(void);
+DLLIMP uint32_t WINAPI GetEnvironmentVariableA(const char* lpName, char* lpBuffer, uint32_t nSize);
+
+static unsigned char rt_key[16];
+static int rt_key_got;
+/* lib std's hash key (std.lxl, "keyed hashing"): 16 bytes, a fixed key from LXL_HASH_SEED=n when
+   that is set, else a per-process one from the clock and the cycle counter. Word i, 0 or 1. */
+uint64_t lxllib_hash_key(int64_t i) {
+    if (!rt_key_got) {
+        char buf[32];
+        uint32_t n = GetEnvironmentVariableA("LXL_HASH_SEED", buf, sizeof buf);
+        uint64_t w0, w1;
+        if (n > 0 && buf[0] >= '0' && buf[0] <= '9') {
+            w0 = 0;
+            for (uint32_t j = 0; j < n && buf[j] >= '0' && buf[j] <= '9'; j++) w0 = w0 * 10 + (uint64_t)(buf[j] - '0');
+        } else {
+            w0 = GetTickCount64() ^ (uint64_t)__builtin_ia32_rdtsc() ^ (uint64_t)(uintptr_t)rt_key;
+            w0 = (w0 ^ (w0 >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        }
+        w1 = w0 + 0x9e3779b97f4a7c15ULL;
+        w1 = (w1 ^ (w1 >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        w1 = (w1 ^ (w1 >> 27)) * 0x94d049bb133111ebULL;
+        w1 ^= w1 >> 31;
+        for (int j = 0; j < 8; j++) { rt_key[j] = (unsigned char)(w0 >> (8 * j)); rt_key[8 + j] = (unsigned char)(w1 >> (8 * j)); }
+        rt_key_got = 1;
+    }
+    uint64_t w = 0;
+    for (int j = 7; j >= 0; j--) w = w << 8 | rt_key[(i & 1) * 8 + j];
+    return w;
+}
+/* lib math's bitsOf and fromBits (math.lxl): a double's IEEE 754 bits as an int and back. */
+int64_t lxllib_float_bits(double x) { union { double d; int64_t b; } u; u.d = x; return u.b; }
+double lxllib_float_from_bits(int64_t b) { union { double d; int64_t b; } u; u.b = b; return u.d; }
+/* lib hash's crc32c (hash.lxl): SSE4.2's crc32 instruction, 8 bytes a step. */
+uint32_t lxllib_hash_crc32c(const void* p, int64_t n, uint32_t crc) {
+    const unsigned char* b = (const unsigned char*)p;
+    uint64_t c = (uint32_t)~crc;
+    for (; n >= 8; b += 8, n -= 8) {
+        uint64_t w;
+        __builtin_memcpy(&w, b, 8);
+        c = __builtin_ia32_crc32di(c, w);
+    }
+    uint32_t c32 = (uint32_t)c;
+    for (; n > 0; b++, n--) c32 = __builtin_ia32_crc32qi(c32, *b);
+    return ~c32;
+}
+/* C memory for lib/ffi (and through it the database adapters): a zeroed buffer from the runtime's
+   allocator (counted by LXL_CHECK), byte, int32 and pointer access by index, and copies between
+   lxl byte arrays and C memory. */
+void* lxllib_alloc(int64_t n) {
+    size_t k = n > 0 ? (size_t)n : 1;
+    void* p = rt_alloc(k);
+    memset(p, 0, k);
+    return p;
+}
+void lxllib_free(void* p) { if (p) rt_free(p); }
+int64_t lxllib_peek(const void* p, int64_t i) { return ((const uint8_t*)p)[i]; }
+void lxllib_poke(void* p, int64_t i, int64_t v) { ((uint8_t*)p)[i] = (uint8_t)v; }
+int64_t lxllib_peek_i32(const void* p, int64_t i) { return ((const int32_t*)p)[i]; }
+void lxllib_poke_i32(void* p, int64_t i, int64_t v) { ((int32_t*)p)[i] = (int32_t)v; }
+void* lxllib_peek_ptr(const void* p, int64_t i) { return ((void* const*)p)[i]; }
+void lxllib_poke_ptr(void* p, int64_t i, void* q) { ((void**)p)[i] = q; }
+void lxllib_copy_in(void* dst, int64_t at, const void* src, int64_t n) { memcpy((char*)dst + at, src, (size_t)n); }
+void lxllib_copy_out(void* dst, const void* src, int64_t at, int64_t n) { memcpy(dst, (const char*)src + at, (size_t)n); }
+int64_t lxllib_flush_out(void) {
+    rt_flush();
+    int e = rt_oerr;
+    rt_oerr = 0;
+    return e;
+}
+
+/* ---- C library functions that programs declare with `extern "c"` and that need no dynamic
+   linking (SPEC 12). printf writes to a buffer of its own, as C's stdio buffers separately from
+   the runtime's: fflush writes it out, and at exit it follows the runtime's own buffered output. */
+
+DLLIMP uint32_t WINAPI GetCurrentProcessId(void);
+DLLIMP int WINAPI SetEnvironmentVariableA(const char* lpName, const char* lpValue);
+DLLIMP void WINAPI GetSystemTimeAsFileTime(void* lpSystemTimeAsFileTime);
+
+static int rt_errno;
+int lxl_errno(void) { return rt_errno; }
+
+int abs(int v) { return v < 0 ? -v : v; }
+long labs(long v) { return v < 0 ? -v : v; }
+int toupper(int c) { return c >= 'a' && c <= 'z' ? c - 32 : c; }
+int tolower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+int isdigit(int c) { return c >= '0' && c <= '9'; }
+int isspace(int c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
+
+static int rt_hexval(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+int64_t strtoll(const char* s, char** end, int base) {
+    const char* p = s;
+    int neg = 0;
+    while (isspace((unsigned char)*p)) p++;
+    if (*p == '+' || *p == '-') { neg = *p == '-'; p++; }
+    if ((base == 0 || base == 16) && p[0] == '0' && (p[1] == 'x' || p[1] == 'X') && rt_hexval((unsigned char)p[2]) >= 0) {
+        p += 2; base = 16;
+    } else if (base == 0 && p[0] == '0') {
+        base = 8;
+    } else if (base == 0) {
+        base = 10;
+    }
+    uint64_t v = 0;
+    int any = 0, d;
+    while ((d = rt_hexval((unsigned char)*p)) >= 0 && d < base) { v = v * (uint64_t)base + (uint64_t)d; p++; any = 1; }
+    if (end) *end = (char*)(any ? p : s);
+    return neg ? -(int64_t)v : (int64_t)v;
+}
+int64_t strtol(const char* s, char** end, int base) { return strtoll(s, end, base); }
+uint64_t strtoull(const char* s, char** end, int base) { return (uint64_t)strtoll(s, end, base); }
+uint64_t strtoul(const char* s, char** end, int base) { return (uint64_t)strtoll(s, end, base); }
+int atoi(const char* s) { return (int)strtoll(s, 0, 10); }
+long atol(const char* s) { return (long)strtoll(s, 0, 10); }
+
+char* strdup(const char* s) {
+    size_t n = strlen(s);
+    char* p = malloc(n + 1);
+    if (p) memcpy(p, s, n + 1);
+    return p;
+}
+char* strerror(int e) {
+    switch (e) {
+    case 2: return (char*)"No such file or directory";
+    case 13: return (char*)"Permission denied";
+    case 22: return (char*)"Invalid argument";
+    case 0: return (char*)"Success";
+    default: return (char*)"Unknown error";
+    }
+}
+double ldexp(double x, int e) {
+    union { double d; uint64_t b; } u;
+    u.d = x;
+    int ex = (int)((u.b >> 52) & 0x7ff);
+    if (ex == 0 || ex == 0x7ff) return x;
+    ex += e;
+    if (ex >= 0x7ff) return x < 0 ? -__builtin_inf() : __builtin_inf();
+    if (ex > 0) { u.b = (u.b & ~(0x7ffULL << 52)) | (uint64_t)ex << 52; return u.d; }
+    while (ex <= 0) { x *= 0.5; ex++; }
+    return x;
+}
+int64_t time(int64_t* t) {
+    uint64_t ft = 0;
+    GetSystemTimeAsFileTime(&ft);
+    int64_t s = (int64_t)((ft - 116444736000000000ULL) / 10000000ULL);
+    if (t) *t = s;
+    return s;
+}
+int getpid(void) { return (int)GetCurrentProcessId(); }
+int setenv(const char* name, const char* value, int overwrite) {
+    (void)overwrite;
+    return SetEnvironmentVariableA(name, value) ? 0 : -1;
+}
+int unsetenv(const char* name) { return SetEnvironmentVariableA(name, 0) ? 0 : -1; }
+static char rt_genvbuf[4096];
+char* getenv(const char* name) {
+    uint32_t n = GetEnvironmentVariableA(name, rt_genvbuf, sizeof rt_genvbuf);
+    if (n == 0 || n >= sizeof rt_genvbuf) {
+        /* POSIX names Windows keeps under others (a program asking for HOME means the
+           user's profile directory, and so on) */
+        const char* alt = !strcmp(name, "HOME") ? "USERPROFILE" :
+                          !strcmp(name, "TMPDIR") ? "TEMP" :
+                          !strcmp(name, "USER") ? "USERNAME" : 0;
+        if (!alt) return 0;
+        n = GetEnvironmentVariableA(alt, rt_genvbuf, sizeof rt_genvbuf);
+        if (n == 0 || n >= sizeof rt_genvbuf) return 0;
+    }
+    return rt_genvbuf;
+}
+/* open: only the failure path is faithful (any real file is opened and its handle closed at once);
+   the descriptor number of a success is -7 so that it never aliases 0, 1 or 2. */
+int open(const char* path, int flags, ...) {
+    uint16_t* wp = utf8_to_w(path, (int)strlen(path));
+    if (!wp) { rt_errno = 22; return -1; }
+    void* h = CreateFileW(wp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                          0, OPEN_EXISTING, FILE_ATTR_NORMAL, 0);
+    free(wp);
+    if (h == INVALID_HANDLE) {
+        uint32_t e = GetLastError();
+        rt_errno = (e == 2 || e == 3) ? 2 : (int)e;
+        return -1;
+    }
+    CloseHandle(h);
+    (void)flags;
+    return -7;
+}
+
+/* ---- sorting */
+
+void qsort_r(void* base, size_t n, size_t size, int (*cmp)(const void*, const void*, void*), void* ud) {
+    char* b = base;
+    char tmp[256];
+    for (size_t i = 1; i < n; i++) {
+        size_t j = i;
+        while (j > 0 && cmp(b + (j - 1) * size, b + j * size, ud) > 0) {
+            memcpy(tmp, b + (j - 1) * size, size);
+            memcpy(b + (j - 1) * size, b + j * size, size);
+            memcpy(b + j * size, tmp, size);
+            j--;
+        }
+    }
+}
+static int (*rt_qcmp)(const void*, const void*);
+static int rt_qwrap(const void* a, const void* b, void* ud) { (void)ud; return rt_qcmp(a, b); }
+void qsort(void* base, size_t n, size_t size, int (*cmp)(const void*, const void*)) {
+    rt_qcmp = cmp;
+    qsort_r(base, n, size, rt_qwrap, 0);
+}
+void* bsearch(const void* key, const void* base, size_t n, size_t size, int (*cmp)(const void*, const void*)) {
+    const char* b = base;
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int c = cmp(key, b + mid * size);
+        if (c == 0) return (void*)(b + mid * size);
+        if (c < 0) hi = mid; else lo = mid + 1;
+    }
+    return 0;
+}
+
+/* ---- signals: no preemption, only what raise delivers (the tests' use) */
+
+static void (*rt_sig[32])(int);
+void* signal(int sig, void* h) {
+    if (sig < 0 || sig >= 32) return (void*)0;
+    void* old = (void*)rt_sig[sig];
+    rt_sig[sig] = (void (*)(int))h;
+    return old;
+}
+int raise(int sig) {
+    if (sig > 0 && sig < 32 && rt_sig[sig] && (void*)rt_sig[sig] != (void*)1) rt_sig[sig](sig);
+    return 0;
+}
+
+/* ---- exit hooks: on_exit and atexit */
+
+#define RT_HOOKS 8
+static void (*rt_atexit_fns[RT_HOOKS])(void);
+static void (*rt_onexit_fns[RT_HOOKS])(int, void*);
+static void* rt_onexit_args[RT_HOOKS];
+static int rt_natexit, rt_nonexit, rt_exiting;
+
+static void rt_cflush(void);
+
+static void rt_run_exit_hooks(void) {
+    if (rt_exiting) return;
+    rt_exiting = 1;
+    while (rt_nonexit > 0) { rt_nonexit--; rt_onexit_fns[rt_nonexit](0, rt_onexit_args[rt_nonexit]); }
+    while (rt_natexit > 0) { rt_natexit--; rt_atexit_fns[rt_natexit](); }
+    rt_flush();
+    rt_cflush();
+}
+int atexit(void (*f)(void)) {
+    if (rt_natexit >= RT_HOOKS) return -1;
+    rt_atexit_fns[rt_natexit++] = f;
+    return 0;
+}
+int on_exit(void (*f)(int, void*), void* arg) {
+    if (rt_nonexit >= RT_HOOKS) return -1;
+    rt_onexit_fns[rt_nonexit] = f;
+    rt_onexit_args[rt_nonexit] = arg;
+    rt_nonexit++;
+    return 0;
+}
+__attribute__((noreturn)) void exit(int code) {
+    rt_run_exit_hooks();
+    ExitProcess((uint32_t)code);
+}
+__attribute__((noreturn)) void _exit(int code) { rt_run_exit_hooks(); ExitProcess((uint32_t)code); }
+
+/* ---- printf and snprintf */
+
+static char rt_cbuf[8192];
+static size_t rt_clen;
+
+static void rt_craw(const char* p, size_t n) {
+    void* h = GetStdHandle(STD_OUTPUT_HANDLE);
+    uint32_t w = 0;
+    while (n) {
+        uint32_t k = n > 0x40000000u ? 0x40000000u : (uint32_t)n;
+        if (!h || h == INVALID_HANDLE || !WriteFile(h, p, k, &w, 0) || w == 0) return;
+        p += w; n -= w;
+    }
+}
+static void rt_cflush(void) {
+    if (rt_clen) { rt_craw(rt_cbuf, rt_clen); rt_clen = 0; }
+}
+static void rt_cput(const char* p, size_t n) {
+    if (n > sizeof rt_cbuf) { rt_cflush(); rt_craw(p, n); return; }
+    if (rt_clen + n > sizeof rt_cbuf) rt_cflush();
+    memcpy(rt_cbuf + rt_clen, p, n);
+    rt_clen += n;
+}
+int fflush(void* f) { (void)f; rt_cflush(); return 0; }
+
+typedef __builtin_va_list rt_va;
+
+typedef struct { char* o; size_t cap; size_t n; } rt_out;
+static void oc(rt_out* s, char c) { if (s->o && s->n < s->cap) s->o[s->n] = c; s->n++; }
+static void os(rt_out* s, const char* p, size_t n) { for (size_t i = 0; i < n; i++) oc(s, p[i]); }
+
+static int rt_ffmt(char* b, double d, int prec) {          /* %f: fixed, prec digits */
+    int n = 0;
+    if (d != d) { memcpy(b, "nan", 3); return 3; }
+    if (d > 1.7976931348623157e308) { memcpy(b, "inf", 3); return 3; }
+    if (d < -1.7976931348623157e308) { memcpy(b, "-inf", 4); return 4; }
+    if (d < 0 || (d == 0 && 1 / d < 0)) { b[n++] = '-'; d = -d; }
+    int neg = n;
+    uint64_t ip;
+    if (d >= 18446744073709551615.0) {                     /* too large for the integer path */
+        int k = flt_fmt(d, 17, b + n);
+        if (k < 0) k = 0;
+        n += k;
+        if (neg && n == 1) b[n++] = '0';
+        return n;
+    }
+    ip = (uint64_t)d;
+    double frac = d - (double)ip;
+    uint64_t scale = 1, fv = 0;
+    for (int i = 0; i < prec; i++) scale *= 10;
+    if (prec > 0) {
+        fv = (uint64_t)(frac * (double)scale + 0.5);
+        if (fv >= scale) { ip++; fv -= scale; }
+    } else if (frac >= 0.5) {
+        ip++;
+    }
+    char rev[24];
+    int rn = 0;
+    if (ip == 0) rev[rn++] = '0';
+    while (ip) { rev[rn++] = (char)('0' + ip % 10); ip /= 10; }
+    for (int i = rn - 1; i >= 0; i--) b[n++] = rev[i];
+    if (prec > 0) {
+        b[n++] = '.';
+        for (int i = prec - 1; i >= 0; i--) { b[n + i] = (char)('0' + fv % 10); fv /= 10; }
+        n += prec;
+    }
+    return n;
+}
+
+static int rt_vfmt(rt_out* s, const char* f, rt_va ap) {
+    char tmp[576];
+    for (; *f; f++) {
+        if (*f != '%') { oc(s, *f); continue; }
+        f++;
+        int left = 0, zero = 0, plus = 0, space = 0, alt = 0, width = 0, prec = -1, lng = 0;
+        for (;; f++) {
+            if (*f == '-') left = 1;
+            else if (*f == '0') zero = 1;
+            else if (*f == '+') plus = 1;
+            else if (*f == ' ') space = 1;
+            else if (*f == '#') alt = 1;
+            else break;
+        }
+        if (*f == '*') { width = __builtin_va_arg(ap, int); if (width < 0) { left = 1; width = -width; } f++; }
+        else while (*f >= '0' && *f <= '9') { width = width * 10 + (*f++ - '0'); }
+        if (*f == '.') {
+            f++;
+            prec = 0;
+            if (*f == '*') { prec = __builtin_va_arg(ap, int); f++; }
+            else while (*f >= '0' && *f <= '9') { prec = prec * 10 + (*f++ - '0'); }
+        }
+        for (;;) {
+            if (*f == 'l') { lng = lng == 0 ? 1 : 2; f++; }
+            else if (*f == 'h') { lng = -1; f++; }
+            else if (*f == 'z' || *f == 't') { lng = 1; f++; }
+            else break;
+        }
+        char conv = *f;
+        if (!conv) break;
+        int n = 0;
+        if (conv == '%') { oc(s, '%'); continue; }
+        if (conv == 'c') {
+            tmp[n++] = (char)__builtin_va_arg(ap, int);
+        } else if (conv == 's') {
+            const char* p = __builtin_va_arg(ap, const char*);
+            if (!p) p = "(null)";
+            size_t k = strlen(p);
+            if (prec >= 0 && (size_t)prec < k) k = (size_t)prec;
+            memcpy(tmp, p, k);
+            n = (int)k;
+        } else if (conv == 'p') {
+            uint64_t v = (uint64_t)(uintptr_t)__builtin_va_arg(ap, void*);
+            if (!v) { memcpy(tmp, "(nil)", 5); n = 5; }
+            else {
+                tmp[n++] = '0'; tmp[n++] = 'x';
+                char rev[20];
+                int rn = 0;
+                while (v) { rev[rn++] = "0123456789abcdef"[v & 15]; v >>= 4; }
+                while (rn) tmp[n++] = rev[--rn];
+            }
+        } else if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G') {
+            double d = __builtin_va_arg(ap, double);
+            if (conv == 'f' || conv == 'F') n = rt_ffmt(tmp, d, prec < 0 ? 6 : prec);
+            else {
+                int p = prec < 0 ? 17 : prec < 1 ? 1 : prec;
+                n = flt_fmt(d, p, tmp);
+            }
+        } else {
+            int64_t sv = 0;
+            uint64_t uv = 0;
+            if (conv == 'd' || conv == 'i') {
+                /* Windows' long is 32 bits, but Lexell's int (and the slot) is 64: read 64 */
+                sv = lng >= 1 ? __builtin_va_arg(ap, long long) : __builtin_va_arg(ap, int);
+                uv = sv < 0 ? (uint64_t)0 - (uint64_t)sv : (uint64_t)sv;
+            } else {
+                uv = lng >= 1 ? __builtin_va_arg(ap, unsigned long long) : __builtin_va_arg(ap, unsigned);
+                sv = (int64_t)uv;
+            }
+            int base = conv == 'x' || conv == 'X' ? 16 : conv == 'o' ? 8 : 10;
+            char rev[24];
+            int rn = 0;
+            if (uv == 0) rev[rn++] = '0';
+            while (uv) { rev[rn++] = (base == 16 ? "0123456789abcdef" : "0123456789")[uv % (unsigned)base]; uv /= (unsigned)base; }
+            if (conv == 'X') for (int i = 0; i < rn; i++) rev[i] = (char)toupper(rev[i]);
+            if ((conv == 'd' || conv == 'i') && sv < 0) tmp[n++] = '-';
+            else if ((conv == 'd' || conv == 'i') && plus) tmp[n++] = '+';
+            else if ((conv == 'd' || conv == 'i') && space) tmp[n++] = ' ';
+            else if (alt && base == 16) { tmp[n++] = '0'; tmp[n++] = conv == 'X' ? 'X' : 'x'; }
+            while (rn < (prec < 0 ? 0 : prec)) rev[rn++] = '0';
+            while (rn) tmp[n++] = rev[--rn];
+        }
+        int pad = width > n ? width - n : 0;
+        if (!left) for (int i = 0; i < pad; i++) oc(s, zero && !left && prec < 0 ? '0' : ' ');
+        os(s, tmp, (size_t)n);
+        if (left) for (int i = 0; i < pad; i++) oc(s, ' ');
+    }
+    return (int)s->n;
+}
+int vsnprintf(char* buf, size_t cap, const char* f, rt_va ap) {
+    rt_out s = {buf, cap, 0};
+    int n = rt_vfmt(&s, f, ap);
+    if (cap) buf[s.n < cap ? s.n : cap - 1] = 0;
+    return n;
+}
+int snprintf(char* buf, size_t cap, const char* f, ...) {
+    rt_va ap;
+    __builtin_va_start(ap, f);
+    int n = vsnprintf(buf, cap, f, ap);
+    __builtin_va_end(ap);
+    return n;
+}
+int vsprintf(char* buf, const char* f, rt_va ap) { return vsnprintf(buf, (size_t)-1, f, ap); }
+int sprintf(char* buf, const char* f, ...) {
+    rt_va ap;
+    __builtin_va_start(ap, f);
+    int n = vsprintf(buf, f, ap);
+    __builtin_va_end(ap);
+    return n;
+}
+int printf(const char* f, ...) {
+    char buf[1024];
+    rt_va ap;
+    __builtin_va_start(ap, f);
+    rt_out s = {buf, sizeof buf, 0};
+    rt_vfmt(&s, f, ap);
+    __builtin_va_end(ap);
+    if (s.n <= sizeof buf) rt_cput(buf, s.n);
+    else {
+        char* big = malloc(s.n + 1);
+        if (big) {
+            rt_out s2 = {big, s.n, 0};
+            __builtin_va_start(ap, f);
+            rt_vfmt(&s2, f, ap);
+            __builtin_va_end(ap);
+            rt_cput(big, s2.n);
+            free(big);
+        }
+    }
+    return (int)s.n;
+}

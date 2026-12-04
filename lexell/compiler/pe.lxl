@@ -1,0 +1,254 @@
+// pe: writes an x86-64 Windows PE32+ console executable (.exe).
+//
+// Sections are laid out at page-aligned RVAs above IMAGE_BASE (0x400000) with
+// DllCharacteristics = 0 (fixed base, no .reloc needed) so all 32-bit PC-relative
+// and 32-bit low-address relocations remain valid.
+
+import "strings"
+
+pub const IMAGE_BASE = 0x400000
+pub const TEXT_BASE = 0x401000
+pub const SEC_ALIGN = 4096
+pub const FILE_ALIGN = 512
+
+// Section characteristics
+pub const SCN_CODE = 0x00000020
+pub const SCN_INIT_DATA = 0x00000040
+pub const SCN_UNINIT_DATA = 0x00000080
+pub const SCN_MEM_EXECUTE = 0x20000000
+pub const SCN_MEM_READ = 0x40000000
+pub const SCN_MEM_WRITE = 0x80000000
+
+pub type Sec = record {
+    pub name: str
+    pub rva: int
+    pub flags: int
+    pub data: []byte
+    pub memsz: int          // >= len(data); trailing bytes are BSS/zero
+}
+
+pub type DllImport = record {
+    pub dll: str
+    pub syms: []str
+}
+
+pub type Idata = record {
+    pub bytes: []byte
+    pub dirRva: int
+    pub dirSize: int
+    pub iatRva: int
+    pub iatSize: int
+    pub slots: []int        // VA of each IAT entry, matching flattened syms order
+}
+
+fn put(out: mut &[]byte, v: int, n: int) {
+    var x = v
+    for i in 0..n {
+        append(out, byte(x & 255))
+        x = x >> 8
+    }
+}
+
+fn putStr8(out: mut &[]byte, s: &str) {
+    for i in 0..8 {
+        if i < len(s) { append(out, strByte(s, i)) } else { append(out, 0) }
+    }
+}
+
+fn pad(out: mut &[]byte, to: int) {
+    while len(out) < to { append(out, 0) }
+}
+
+pub fn alignUp(v: int, a: int): int { return (v + a - 1) / a * a }
+
+// Builds the .idata section contents (Import Directory, ILT, IAT, Hint/Name table, DLL names)
+// placed at `rva` (relative to IMAGE_BASE). Returns empty bytes if libs is empty.
+pub fn buildIdata(rva: int, libs: &[]DllImport): Idata {
+    if len(libs) == 0 {
+        return Idata{bytes: [], dirRva: 0, dirSize: 0, iatRva: 0, iatSize: 0, slots: []}
+    }
+    var nSyms = 0
+    for l in libs { nSyms += len(l.syms) }
+    let ndll = len(libs)
+    let dirSize = (ndll + 1) * 20
+    let ltCount = nSyms + ndll      // each DLL's ILT/IAT is NUL-terminated (8 bytes)
+    let ltSize = ltCount * 8
+    let iltOff = alignUp(dirSize, 8)
+    let iatOff = iltOff + ltSize
+    let strOff = iatOff + ltSize
+
+    var buf: []byte = []
+    pad(mut &buf, strOff)
+
+    var dllRvas: []int = []
+    for l in libs {
+        append(mut &dllRvas, rva + len(buf))
+        for j in 0..len(l.dll) { append(mut &buf, strByte(&l.dll, j)) }
+        append(mut &buf, 0)
+    }
+
+    var hintRvas: []int = []
+    for l in libs {
+        for s in l.syms {
+            if (len(buf) & 1) != 0 { append(mut &buf, 0) }
+            append(mut &hintRvas, rva + len(buf))
+            put(mut &buf, 0, 2)     // Hint = 0
+            for j in 0..len(s) { append(mut &buf, strByte(&s, j)) }
+            append(mut &buf, 0)
+        }
+    }
+
+    // Fill Import Directory, ILT, and IAT
+    var slots: []int = []
+    var symIdx = 0
+    var ltIdx = 0
+    for di in 0..ndll {
+        let dOff = di * 20
+        let thisIltRva = rva + iltOff + ltIdx * 8
+        let thisIatRva = rva + iatOff + ltIdx * 8
+        putAt(mut &buf, dOff + 0, thisIltRva, 4)    // OriginalFirstThunk (ILT)
+        putAt(mut &buf, dOff + 4, 0, 4)             // TimeDateStamp
+        putAt(mut &buf, dOff + 8, 0, 4)             // ForwarderChain
+        putAt(mut &buf, dOff + 12, dllRvas[di], 4)  // Name
+        putAt(mut &buf, dOff + 16, thisIatRva, 4)   // FirstThunk (IAT)
+        for _ in 0..len(libs[di].syms) {
+            let hr = hintRvas[symIdx]
+            putAt(mut &buf, iltOff + ltIdx * 8, hr, 8)
+            putAt(mut &buf, iatOff + ltIdx * 8, hr, 8)
+            append(mut &slots, IMAGE_BASE + rva + iatOff + ltIdx * 8)
+            symIdx += 1
+            ltIdx += 1
+        }
+        // NUL terminator entry for ILT and IAT (already 0)
+        ltIdx += 1
+    }
+
+    return Idata{
+        bytes: buf,
+        dirRva: rva,
+        dirSize: dirSize,
+        iatRva: rva + iatOff,
+        iatSize: ltSize,
+        slots: slots,
+    }
+}
+
+fn putAt(out: mut &[]byte, off: int, v: int, n: int) {
+    var x = v
+    for i in 0..n {
+        out[off + i] = byte(x & 255)
+        x = x >> 8
+    }
+}
+
+// Emits a PE32+ console executable from ordered sections (increasing RVA, page-aligned).
+pub fn image(entryRva: int, secs: &[]Sec, id: &Idata): []byte {
+    let nsec = len(secs)
+    let hdrRaw = 64 + 4 + 20 + 240 + 40 * nsec
+    let sizeOfHeaders = alignUp(hdrRaw, FILE_ALIGN)
+
+    var fileOffs: []int = []
+    var rawSizes: []int = []
+    var curOff = sizeOfHeaders
+    var sizeOfCode = 0
+    var sizeOfInit = 0
+    var sizeOfUninit = 0
+    var maxRva = SEC_ALIGN
+    for s in secs {
+        let vsize = if s.memsz > len(s.data) { s.memsz } else { len(s.data) }
+        let endRva = alignUp(s.rva + (if vsize > 0 { vsize } else { 1 }), SEC_ALIGN)
+        if endRva > maxRva { maxRva = endRva }
+        let rsz = if len(s.data) > 0 { alignUp(len(s.data), FILE_ALIGN) } else { 0 }
+        append(mut &fileOffs, if rsz > 0 { curOff } else { 0 })
+        append(mut &rawSizes, rsz)
+        curOff += rsz
+        if (s.flags & SCN_CODE) != 0 { sizeOfCode += rsz }
+        if (s.flags & SCN_INIT_DATA) != 0 { sizeOfInit += rsz }
+        if (s.flags & SCN_UNINIT_DATA) != 0 { sizeOfUninit += alignUp(vsize, FILE_ALIGN) }
+    }
+
+    var out: []byte = []
+    // DOS header (64 bytes)
+    put(mut &out, 0x5A4D, 2)        // "MZ"
+    pad(mut &out, 60)
+    put(mut &out, 64, 4)            // e_lfanew
+
+    // PE signature + COFF header (4 + 20 bytes)
+    put(mut &out, 0x00004550, 4)    // "PE\0\0"
+    put(mut &out, 0x8664, 2)        // Machine: AMD64
+    put(mut &out, nsec, 2)          // NumberOfSections
+    put(mut &out, 0, 4)             // TimeDateStamp
+    put(mut &out, 0, 4)             // PointerToSymbolTable
+    put(mut &out, 0, 4)             // NumberOfSymbols
+    put(mut &out, 240, 2)           // SizeOfOptionalHeader
+    put(mut &out, 0x0022, 2)        // Characteristics: EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+    // Optional Header PE32+ (240 bytes)
+    put(mut &out, 0x020B, 2)        // Magic: PE32+
+    put(mut &out, 1, 1)             // MajorLinkerVersion
+    put(mut &out, 0, 1)             // MinorLinkerVersion
+    put(mut &out, sizeOfCode, 4)
+    put(mut &out, sizeOfInit, 4)
+    put(mut &out, sizeOfUninit, 4)
+    put(mut &out, entryRva, 4)
+    put(mut &out, SEC_ALIGN, 4)     // BaseOfCode
+    put(mut &out, IMAGE_BASE, 8)
+    put(mut &out, SEC_ALIGN, 4)     // SectionAlignment
+    put(mut &out, FILE_ALIGN, 4)    // FileAlignment
+    put(mut &out, 6, 2)             // MajorOperatingSystemVersion
+    put(mut &out, 0, 2)             // MinorOperatingSystemVersion
+    put(mut &out, 0, 2)             // MajorImageVersion
+    put(mut &out, 0, 2)             // MinorImageVersion
+    put(mut &out, 6, 2)             // MajorSubsystemVersion
+    put(mut &out, 0, 2)             // MinorSubsystemVersion
+    put(mut &out, 0, 4)             // Win32VersionValue
+    put(mut &out, maxRva, 4)        // SizeOfImage
+    put(mut &out, sizeOfHeaders, 4)
+    put(mut &out, 0, 4)             // CheckSum
+    put(mut &out, 3, 2)             // Subsystem: CONSOLE
+    put(mut &out, 0, 2)             // DllCharacteristics (fixed base)
+    put(mut &out, 0x800000, 8)      // SizeOfStackReserve (8 MiB, as on Linux)
+    put(mut &out, 0x10000, 8)       // SizeOfStackCommit (64 KiB)
+    put(mut &out, 0x100000, 8)      // SizeOfHeapReserve
+    put(mut &out, 0x1000, 8)        // SizeOfHeapCommit
+    put(mut &out, 0, 4)             // LoaderFlags
+    put(mut &out, 16, 4)            // NumberOfRvaAndSizes
+
+    // Data Directories (16 * 8 = 128 bytes)
+    for di in 0..16 {
+        if di == 1 {
+            put(mut &out, id.dirRva, 4)
+            put(mut &out, id.dirSize, 4)
+        } else if di == 12 {
+            put(mut &out, id.iatRva, 4)
+            put(mut &out, id.iatSize, 4)
+        } else {
+            put(mut &out, 0, 8)
+        }
+    }
+
+    // Section headers
+    for i in 0..nsec {
+        let s = &secs[i]
+        let vsize = if s.memsz > len(s.data) { s.memsz } else { len(s.data) }
+        putStr8(mut &out, &s.name)
+        put(mut &out, vsize, 4)
+        put(mut &out, s.rva, 4)
+        put(mut &out, rawSizes[i], 4)
+        put(mut &out, fileOffs[i], 4)
+        put(mut &out, 0, 4)         // PointerToRelocations
+        put(mut &out, 0, 4)         // PointerToLinenumbers
+        put(mut &out, 0, 2)         // NumberOfRelocations
+        put(mut &out, 0, 2)         // NumberOfLinenumbers
+        put(mut &out, s.flags, 4)
+    }
+
+    pad(mut &out, sizeOfHeaders)
+    for i in 0..nsec {
+        if rawSizes[i] == 0 { continue }
+        pad(mut &out, fileOffs[i])
+        for b in secs[i].data { append(mut &out, b) }
+        pad(mut &out, fileOffs[i] + rawSizes[i])
+    }
+    return out
+}
