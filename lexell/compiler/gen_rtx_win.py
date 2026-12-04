@@ -29,6 +29,22 @@ CFLAGS = [
 TEXT_ADDR = 0x401000
 DATA_ADDR = 0x40000000  # placeholder; win64 link lays out data right after .idata
 
+# The DLL each imported function comes from: Winsock's socket calls, and everything else
+# KERNEL32 (the runtime is freestanding and uses no other library).
+WS2 = {'WSAStartup', 'WSACleanup', 'WSAGetLastError', 'socket', 'connect', 'bind', 'listen',
+       'accept', 'send', 'recv', 'shutdown', 'closesocket', 'setsockopt', 'getsockopt',
+       'getpeername', 'getsockname', 'ioctlsocket', 'getaddrinfo', 'freeaddrinfo'}
+DLL_NAMES = ['KERNEL32.dll', 'WS2_32.dll', 'advapi32.dll']
+
+ADVAPI32 = {'SystemFunction036'}
+
+def dll_index(name):
+    if name in WS2:
+        return 1
+    if name in ADVAPI32:
+        return 2
+    return 0
+
 K_CODE, K_RODATA, K_DATA, K_BSS = 0, 1, 2, 3
 R_64, R_PC32, R_32, R_32S = 1, 2, 10, 11
 
@@ -390,6 +406,8 @@ def main():
     o += ints("SYM_SECS", [s for n, s, v in syms])
     o += ints("SYM_OFFS", [v for n, s, v in syms])
     o += strs("EXT_NAMES", ext_names)
+    o += ints("EXT_DLL", [dll_index(n) for n in ext_names])
+    o += strs("DLL_NAMES", DLL_NAMES)
     o += strs("FP_KEEP", fp_keep)
     o += ["pub const BYTES: []str = ["]
     o += [f"    {lit(c)}," for c in chunks(bytes(blob))]

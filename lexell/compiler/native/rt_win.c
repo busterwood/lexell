@@ -121,6 +121,16 @@ void* memchr(const void* s, int c, size_t n) {
         if (*p == b) return (void*)p;
     return 0;
 }
+int strncmp(const char* a, const char* b, size_t n) {
+    for (; n; n--, a++, b++) if (*a != *b || !*a) return (unsigned char)*a - (unsigned char)*b;
+    return 0;
+}
+char* strchr(const char* s, int c) {
+    for (;; s++) {
+        if (*s == (char)c) return (char*)s;
+        if (!*s) return 0;
+    }
+}
 int strcmp(const char* a, const char* b) {
     while (*a && *a == *b) { a++; b++; }
     return (unsigned char)*a - (unsigned char)*b;
@@ -1740,6 +1750,7 @@ int64_t lxllib_flush_out(void) {
 DLLIMP uint32_t WINAPI GetCurrentProcessId(void);
 DLLIMP uint32_t WINAPI GetCurrentDirectoryW(uint32_t nBufferLength, uint16_t* lpBuffer);
 DLLIMP uint32_t WINAPI GetFileAttributesW(const uint16_t* lpFileName);
+DLLIMP int WINAPI GetComputerNameExW(int fmt, uint16_t* buf, uint32_t* n);
 #define GENERIC_WRITE     0x40000000u
 #define FILE_APPEND_DATA  0x00000004u
 #define CREATE_NEW        1
@@ -2668,6 +2679,8 @@ DLLIMP int WINAPI SetEndOfFile(void* h);
 DLLIMP int WINAPI GetFileAttributesExW(const uint16_t* p, int level, void* data);
 DLLIMP int WINAPI GetConsoleMode(void* h, uint32_t* mode);
 DLLIMP int WINAPI GetFileInformationByHandleEx(void* h, int cls, void* info, uint32_t n);
+DLLIMP int WINAPI SetCurrentDirectoryW(const uint16_t* p);
+DLLIMP int WINAPI SetConsoleMode(void* h, uint32_t mode);
 #define FILE_FLAG_BACKUP_SEMANTICS  0x02000000u
 #define FILE_FLAG_OPEN_REPARSE_POINT 0x00200000u
 #define IO_REPARSE_TAG_SYMLINK      0xA000000Cu
@@ -2749,6 +2762,7 @@ int64_t lxllib_write(int64_t fd, const void* buf, int64_t n) {
         return (int64_t)w;
     }
     void* h = rt_fdh(fd);
+    if (!h && fd >= 0 && fd < RT_MAXFD && (rt_fds[fd].kind == 4 || rt_fds[fd].kind == 3)) h = rt_fds[fd].h;
     if (!h) { rt_errno = 9; return -9; }
     uint32_t w = 0;
     if (!WriteFile(h, buf, (uint32_t)n, &w, 0)) { rt_errno = rt_errno_of(GetLastError()); return -(int64_t)rt_errno; }
@@ -2949,3 +2963,1077 @@ int64_t lxl_clock_ns(int64_t which) {
     GetSystemTimeAsFileTime(&ft);
     return (int64_t)(ft - 116444736000000000ULL) * 100;
 }
+
+/* ------------------------------------------------------------ sockets (lib/net.lxl)
+   Winsock, with blocking sockets: accept, connect and recv park the whole program rather
+   than one task (the Linux runtime's epoll loop is not here yet). Results are counts or
+   descriptors, or -errno, as rt.h says. */
+
+#define WS2 __declspec(dllimport)
+#define SOCKET uintptr_t
+#define WSA_SOCKET_ERROR (-1)
+WS2 int WINAPI WSAStartup(uint32_t wVersionRequested, void* lpWSAData);
+WS2 int WINAPI WSACleanup(void);
+WS2 int WINAPI WSAGetLastError(void);
+WS2 SOCKET WINAPI socket(int af, int type, int protocol);
+WS2 int WINAPI connect(SOCKET s, const void* name, int namelen);
+WS2 int WINAPI bind(SOCKET s, const void* name, int namelen);
+WS2 int WINAPI listen(SOCKET s, int backlog);
+WS2 SOCKET WINAPI accept(SOCKET s, void* addr, int* addrlen);
+WS2 int WINAPI send(SOCKET s, const char* buf, int len, int flags);
+WS2 int WINAPI recv(SOCKET s, char* buf, int len, int flags);
+WS2 int WINAPI shutdown(SOCKET s, int how);
+WS2 int WINAPI closesocket(SOCKET s);
+WS2 int WINAPI setsockopt(SOCKET s, int level, int optname, const char* optval, int optlen);
+WS2 int WINAPI getsockopt(SOCKET s, int level, int optname, char* optval, int* optlen);
+WS2 int WINAPI getpeername(SOCKET s, void* name, int* namelen);
+WS2 int WINAPI getsockname(SOCKET s, void* name, int* namelen);
+
+#define RT_FD_SOCK 3
+#define AF_INET_W 2
+#define AF_INET6_W 23
+#define SOCK_STREAM_W 1
+#define SOL_SOCKET_W 0xffff
+#define SO_REUSEADDR_W 0x0004
+#define SO_ERROR_W 0x1007
+#define SO_KEEPALIVE_W 0x0008
+#define IPPROTO_TCP_W 6
+#define TCP_NODELAY_W 1
+#define SD_RECEIVE 0
+#define SD_SEND 1
+#define SD_BOTH 2
+
+static int rt_wsa_started;
+static int rt_net_init(void) {
+    if (rt_wsa_started) return 0;
+    uint8_t data[408];
+    if (WSAStartup(0x0202, data) != 0) return -22;
+    rt_wsa_started = 1;
+    return 0;
+}
+/* Winsock's errors as errno's */
+static int rt_wsa(int e) {
+    switch (e) {
+    case 10004: return 4;        /* WSAEINTR */
+    case 10013: return 13;       /* WSAEACCES */
+    case 10014: return 14;       /* WSAEFAULT */
+    case 10022: return 22;       /* WSAEINVAL */
+    case 10024: return 24;       /* WSAEMFILE */
+    case 10035: return 11;       /* WSAEWOULDBLOCK: EAGAIN */
+    case 10036: return 115;      /* WSAEINPROGRESS */
+    case 10047: return 97;       /* WSAEAFNOSUPPORT */
+    case 10048: return 98;       /* WSAEADDRINUSE */
+    case 10049: return 99;       /* WSAEADDRNOTAVAIL */
+    case 10051: return 101;      /* WSAENETUNREACH */
+    case 10053: return 125;      /* WSAECONNABORTED: ECANCELED */
+    case 10054: return 104;      /* WSAECONNRESET: ECONNRESET */
+    case 10060: return 110;      /* WSAETIMEDOUT */
+    case 10061: return 111;      /* WSAECONNREFUSED */
+    case 10065: return 113;      /* WSAEHOSTUNREACH */
+    default: return 5;           /* EIO */
+    }
+}
+static SOCKET rt_net_h(int64_t fd) {
+    if (fd < 0 || fd >= RT_MAXFD || rt_fds[fd].kind != RT_FD_SOCK) return 0;
+    return (SOCKET)rt_fds[fd].h;
+}
+static int64_t rt_net_adopt(SOCKET s) {
+    if (s == (SOCKET)WSA_SOCKET_ERROR) { rt_errno = rt_wsa(WSAGetLastError()); return -(int64_t)rt_errno; }
+    int fd = rt_fd_new((void*)s, RT_FD_SOCK);
+    if (fd < 0) { closesocket(s); return -24; }
+    return fd;
+}
+/* struct sockaddr_in or sockaddr_in6 in ss; its length (as rt.c's rt_net_sa) */
+static int rt_net_sa(int64_t fam, const uint8_t* a, int64_t port, unsigned char* ss) {
+    memset(ss, 0, 28);
+    ss[0] = (unsigned char)(fam == 6 ? AF_INET6_W : AF_INET_W);
+    ss[1] = 0;
+    ss[2] = (unsigned char)(port >> 8);
+    ss[3] = (unsigned char)port;
+    if (fam == 6) { memcpy(ss + 8, a, 16); return 28; }
+    memcpy(ss + 4, a, 4);
+    return 16;
+}
+int64_t lxllib_net_listen(int64_t fam, const uint8_t* a, int64_t port, int64_t backlog, int64_t reuseport) {
+    int e = rt_net_init();
+    if (e < 0) return e;
+    unsigned char ss[28];
+    int n = rt_net_sa(fam, a, port, ss);
+    SOCKET s = socket((int)ss[0], SOCK_STREAM_W, 0);
+    if (s == (SOCKET)WSA_SOCKET_ERROR) { rt_errno = rt_wsa(WSAGetLastError()); return -(int64_t)rt_errno; }
+    int one = 1;
+    setsockopt(s, SOL_SOCKET_W, SO_REUSEADDR_W, (const char*)&one, sizeof one);
+    (void)reuseport;
+    if (bind(s, ss, n) != 0 || listen(s, (int)backlog) != 0) {
+        int err = rt_wsa(WSAGetLastError());
+        closesocket(s);
+        return -(int64_t)err;
+    }
+    return rt_net_adopt(s);
+}
+int64_t lxllib_net_connect(int64_t fam, const uint8_t* a, int64_t port, int64_t* pending) {
+    int e = rt_net_init();
+    if (e < 0) return e;
+    unsigned char ss[28];
+    int n = rt_net_sa(fam, a, port, ss);
+    SOCKET s = socket((int)ss[0], SOCK_STREAM_W, 0);
+    if (s == (SOCKET)WSA_SOCKET_ERROR) { rt_errno = rt_wsa(WSAGetLastError()); return -(int64_t)rt_errno; }
+    *pending = 0;
+    if (connect(s, ss, n) != 0) {
+        int err = rt_wsa(WSAGetLastError());
+        closesocket(s);
+        return -(int64_t)err;
+    }
+    return rt_net_adopt(s);
+}
+int64_t lxllib_net_accept(int64_t fd) {
+    SOCKET s = rt_net_h(fd);
+    if (!s) return -9;
+    SOCKET c = accept(s, 0, 0);
+    if (c == (SOCKET)WSA_SOCKET_ERROR) { rt_errno = rt_wsa(WSAGetLastError()); return -(int64_t)rt_errno; }
+    return rt_net_adopt(c);
+}
+int64_t lxllib_net_read(int64_t fd, void* b, int64_t n) {
+    if (fd >= 0 && fd < RT_MAXFD && rt_fds[fd].kind == 4) {        /* a child's pipe */
+        uint32_t got = 0;
+        if (!ReadFile(rt_fds[fd].h, b, (uint32_t)(n > 0x40000000 ? 0x40000000 : n), &got, 0)) {
+            rt_errno = rt_errno_of(GetLastError());
+            return -(int64_t)rt_errno;
+        }
+        return (int64_t)got;
+    }
+    SOCKET s = rt_net_h(fd);
+    if (!s) return -9;
+    int r = recv(s, b, (int)(n > 0x40000000 ? 0x40000000 : n), 0);
+    if (r == WSA_SOCKET_ERROR) { rt_errno = rt_wsa(WSAGetLastError()); return -(int64_t)rt_errno; }
+    return r;
+}
+int64_t lxllib_net_write(int64_t fd, const void* b, int64_t n) {
+    SOCKET s = rt_net_h(fd);
+    if (!s) return -9;
+    int64_t off = 0;
+    while (off < n) {
+        int r = send(s, (const char*)b + off, (int)(n - off > 0x40000000 ? 0x40000000 : n - off), 0);
+        if (r == WSA_SOCKET_ERROR) { rt_errno = rt_wsa(WSAGetLastError()); return -(int64_t)rt_errno; }
+        if (r == 0) break;
+        off += r;
+    }
+    return off;
+}
+int64_t lxllib_net_addr(int64_t fd, int64_t peer, uint8_t* out) {
+    SOCKET s = rt_net_h(fd);
+    if (!s) return -9;
+    unsigned char ss[128];
+    int n = sizeof ss;
+    int r = peer ? getpeername(s, ss, &n) : getsockname(s, ss, &n);
+    if (r != 0) { rt_errno = rt_wsa(WSAGetLastError()); return -(int64_t)rt_errno; }
+    memset(out, 0, 19);
+    int fam = *(uint16_t*)ss;
+    out[1] = ss[2];
+    out[2] = ss[3];
+    if (fam == AF_INET6_W) { out[0] = 6; memcpy(out + 3, ss + 8, 16); }
+    else { out[0] = 4; memcpy(out + 3, ss + 4, 4); }
+    return 0;
+}
+int64_t lxllib_net_nodelay(int64_t fd, int64_t on) {
+    SOCKET s = rt_net_h(fd);
+    if (!s) return -9;
+    int v = on != 0;
+    if (setsockopt(s, IPPROTO_TCP_W, TCP_NODELAY_W, (const char*)&v, sizeof v) != 0) return -(int64_t)rt_wsa(WSAGetLastError());
+    return 0;
+}
+int64_t lxllib_net_soerror(int64_t fd) {
+    SOCKET s = rt_net_h(fd);
+    if (!s) return 9;
+    int v = 0, n = sizeof v;
+    if (getsockopt(s, SOL_SOCKET_W, SO_ERROR_W, (char*)&v, &n) != 0) return rt_wsa(WSAGetLastError());
+    return rt_wsa(v);
+}
+int64_t lxllib_net_keepalive(int64_t fd, int64_t on, int64_t idle, int64_t intvl, int64_t cnt) {
+    (void)idle; (void)intvl; (void)cnt;
+    SOCKET s = rt_net_h(fd);
+    if (!s) return -9;
+    int v = on != 0;
+    if (setsockopt(s, SOL_SOCKET_W, SO_KEEPALIVE_W, (const char*)&v, sizeof v) != 0) return -(int64_t)rt_wsa(WSAGetLastError());
+    return 0;
+}
+int64_t lxllib_net_shutdown(int64_t fd, int64_t how) {
+    SOCKET s = rt_net_h(fd);
+    if (!s) return -9;
+    if (shutdown(s, how == 0 ? SD_RECEIVE : how == 1 ? SD_SEND : SD_BOTH) != 0) return -(int64_t)rt_wsa(WSAGetLastError());
+    return 0;
+}
+void lxllib_net_close(int64_t fd) {
+    SOCKET s = rt_net_h(fd);
+    if (!s) return;
+    closesocket(s);
+    rt_fds[fd].h = 0;
+    rt_fds[fd].kind = 0;
+}
+/* The blocking sockets are ready when the call is made: no task parks on a socket yet. */
+int64_t lxllib_net_wait(int64_t fd, int64_t dir, const char* w) {
+    (void)dir; (void)w;
+    if (!rt_net_h(fd)) return -9;
+    return 0;
+}
+int64_t lxllib_net_wait_for(int64_t fd, int64_t dir, int64_t ms, bool cancellable, const char* w) {
+    (void)dir;
+    if (fd < 0) {                                        /* no descriptor: just the time */
+        if (ms > 0) lxllib_task_sleep(ms, w);
+        return cancellable && rt_cur->cancelled ? 1 : 0;
+    }
+    if (!rt_net_h(fd)) return -9;
+    return 0;
+}
+int64_t lxllib_net_recv(int64_t fd, void* b, int64_t n, const char* w, int64_t* stop) {
+    (void)w;
+    *stop = 0;
+    SOCKET s = rt_net_h(fd);
+    if (!s) return -9;
+    int r = recv(s, b, (int)(n > 0x40000000 ? 0x40000000 : n), 0);
+    if (r == WSA_SOCKET_ERROR) {
+        int e = WSAGetLastError();
+        if (e == 10054) return 0;                        /* the peer reset: end of stream */
+        if (e == 10053) return -4;                       /* aborted: EINTR, read again */
+        return -(int64_t)rt_wsa(e);
+    }
+    return r;
+}
+int64_t lxllib_net_split(int64_t fd) { (void)fd; return 0; }
+void lxllib_net_release(int64_t fd) { (void)fd; }
+int64_t lxllib_net_hangup(int64_t fd, int64_t mode) { (void)fd; (void)mode; return 0; }
+int64_t lxllib_net_connect_unix(const uint8_t* p, int64_t n, int64_t* pending) {
+    (void)p; (void)n;
+    *pending = 0;
+    return -97;                                          /* AF_UNIX: not on Windows yet */
+}
+int64_t lxllib_net_listen_unix(const uint8_t* p, int64_t n, int64_t backlog) {
+    (void)p; (void)n; (void)backlog;
+    return -97;
+}
+
+/* ------------------------------------------------------------ OpenSSL
+   lib/tls.lxl declares these from libssl/libcrypto. The Windows runtime has no TLS yet, so
+   each one fails as OpenSSL does with no context: a program that needs HTTPS reports an error,
+   while the same program over plain HTTP runs. The signatures are lib/tls.lxl's own. */
+
+void* TLS_client_method(void) { return 0; }
+void* TLS_server_method(void) { return 0; }
+void* SSL_CTX_new(void* m) { (void)m; return 0; }
+void SSL_CTX_free(void* c) { (void)c; }
+int32_t SSL_CTX_up_ref(void* c) { (void)c; return 0; }
+int64_t SSL_CTX_ctrl(void* c, int32_t cmd, int64_t larg, void* parg) { (void)c; (void)cmd; (void)larg; (void)parg; return 0; }
+uint64_t SSL_CTX_set_options(void* c, uint64_t op) { (void)c; return op; }
+void SSL_CTX_set_verify(void* c, int32_t mode, void* cb) { (void)c; (void)mode; (void)cb; }
+int32_t SSL_CTX_set_default_verify_paths(void* c) { (void)c; return 0; }
+int32_t SSL_CTX_load_verify_file(void* c, const char* f) { (void)c; (void)f; return 0; }
+int32_t SSL_CTX_load_verify_dir(void* c, const char* d) { (void)c; (void)d; return 0; }
+int32_t SSL_CTX_use_certificate_chain_file(void* c, const char* f) { (void)c; (void)f; return 0; }
+int32_t SSL_CTX_use_PrivateKey_file(void* c, const char* f, int32_t kind) { (void)c; (void)f; (void)kind; return 0; }
+int32_t SSL_CTX_check_private_key(void* c) { (void)c; return 0; }
+int32_t SSL_CTX_set_alpn_protos(void* c, const uint8_t* p, uint32_t n) { (void)c; (void)p; (void)n; return 0; }
+void SSL_CTX_set_alpn_select_cb(void* c, void* cb, void* arg) { (void)c; (void)cb; (void)arg; }
+int32_t SSL_select_next_proto(void* out, void* outlen, void* srv, uint32_t srvlen, void* cli, uint32_t clilen) {
+    (void)out; (void)outlen; (void)srv; (void)srvlen; (void)cli; (void)clilen;
+    return 0;
+}
+int32_t SSL_set_ex_data(void* s, int32_t idx, void* p) { (void)s; (void)idx; (void)p; return 0; }
+int32_t SSL_set_alpn_protos(void* s, const uint8_t* p, uint32_t n) { (void)s; (void)p; (void)n; return 0; }
+void* SSL_get_ex_data(void* s, int32_t idx) { (void)s; (void)idx; return 0; }
+void* SSL_new(void* c) { (void)c; return 0; }
+void SSL_free(void* s) { (void)s; }
+void SSL_set_bio(void* s, void* r, void* w) { (void)s; (void)r; (void)w; }
+void SSL_set_connect_state(void* s) { (void)s; }
+void SSL_set_accept_state(void* s) { (void)s; }
+int64_t SSL_ctrl(void* s, int32_t cmd, int64_t larg, const char* parg) { (void)s; (void)cmd; (void)larg; (void)parg; return 0; }
+int32_t SSL_set1_host(void* s, const char* h) { (void)s; (void)h; return 0; }
+int32_t SSL_do_handshake(void* s) { (void)s; return 0; }
+int32_t SSL_read(void* s, void* b, int32_t n) { (void)s; (void)b; (void)n; return 0; }
+int32_t SSL_write(void* s, void* b, int32_t n) { (void)s; (void)b; (void)n; return 0; }
+int32_t SSL_shutdown(void* s) { (void)s; return 0; }
+int32_t SSL_get_shutdown(void* s) { (void)s; return 0; }
+int32_t SSL_get_error(void* s, int32_t r) { (void)s; (void)r; return 0; }
+int64_t SSL_get_verify_result(void* s) { (void)s; return 0; }
+void* SSL_get_version(void* s) { (void)s; return 0; }
+void* SSL_get_current_cipher(void* s) { (void)s; return 0; }
+void* SSL_CIPHER_get_name(void* c) { (void)c; return 0; }
+void* SSL_get1_peer_certificate(void* s) { (void)s; return 0; }
+void* SSL_get_certificate(void* s) { (void)s; return 0; }
+void SSL_get0_alpn_selected(void* s, void* d, void* n) { (void)s; (void)d; (void)n; }
+int32_t SSL_session_reused(void* s) { (void)s; return 0; }
+int32_t SSL_has_pending(void* s) { (void)s; return 0; }
+void* BIO_s_mem(void) { return 0; }
+void* BIO_new(void* m) { (void)m; return 0; }
+int32_t BIO_read(void* b, void* d, int32_t n) { (void)b; (void)d; (void)n; return 0; }
+int32_t BIO_write(void* b, void* d, int32_t n) { (void)b; (void)d; (void)n; return 0; }
+int64_t BIO_ctrl(void* b, int32_t cmd, int64_t larg, void* parg) { (void)b; (void)cmd; (void)larg; (void)parg; return 0; }
+uint64_t ERR_get_error(void) { return 0; }
+void ERR_clear_error(void) {}
+void ERR_error_string_n(uint64_t e, void* buf, int64_t n) {
+    (void)e;
+    if (buf && n > 0) ((char*)buf)[0] = 0;
+}
+void* ERR_reason_error_string(uint64_t e) { (void)e; return 0; }
+void* X509_verify_cert_error_string(int64_t n) { (void)n; return 0; }
+void X509_free(void* x) { (void)x; }
+void* X509_get_subject_name(void* x) { (void)x; return 0; }
+void* X509_get_issuer_name(void* x) { (void)x; return 0; }
+void* X509_NAME_oneline(void* n, void* buf, int32_t size) { (void)n; (void)buf; (void)size; return 0; }
+void* X509_get0_notBefore(void* x) { (void)x; return 0; }
+void* X509_get0_notAfter(void* x) { (void)x; return 0; }
+int32_t ASN1_TIME_to_tm(void* t, void* tm) { (void)t; (void)tm; return 0; }
+int32_t X509_digest(void* x, void* md, void* out, void* n) { (void)x; (void)md; (void)out; (void)n; return 0; }
+void* EVP_sha256(void) { return 0; }
+void* EVP_get_digestbyname(const char* name) { (void)name; return 0; }
+void* OBJ_nid2sn(int32_t n) { (void)n; return 0; }
+int32_t OBJ_find_sigid_algs(int32_t sig, void* dig, void* pk) { (void)sig; (void)dig; (void)pk; return 0; }
+int32_t X509_get_signature_nid(void* x) { (void)x; return 0; }
+void* OpenSSL_version(int32_t t) { (void)t; return 0; }
+
+/* getaddrinfo, in the layout lib/net.lxl reads: the Linux addrinfo (ai_addr before ai_canonname)
+   for a Windows one (ai_canonname before ai_addr), copied so the Winsock list can be freed. */
+typedef struct rt_aiw { int32_t flags, family, socktype, protocol; uint64_t addrlen; char* canonname; void* addr; struct rt_aiw* next; } rt_aiw;
+typedef struct rt_ail { int32_t flags, family, socktype, protocol; uint32_t addrlen; void* addr; char* canonname; void* next; } rt_ail;
+
+WS2 int WINAPI rt_wsa_getaddrinfo(const char* node, const char* service, const void* hints, void** res) __asm__("getaddrinfo");
+WS2 void WINAPI rt_wsa_freeaddrinfo(void* res) __asm__("freeaddrinfo");
+
+int32_t getaddrinfo(const char* node, const char* service, const void* hints, void** res) {
+    int e = rt_net_init();
+    if (e < 0) return 10022;
+    void* ws = 0;
+    int r = rt_wsa_getaddrinfo(node, service, hints, &ws);
+    if (r != 0 || !ws) return r;
+    rt_ail* head = 0;
+    rt_ail* tail = 0;
+    for (rt_aiw* w = ws; w; w = w->next) {
+        rt_ail* n = malloc(sizeof *n);
+        if (!n) break;
+        memset(n, 0, sizeof *n);
+        n->flags = w->flags; n->family = w->family; n->socktype = w->socktype; n->protocol = w->protocol;
+        n->addrlen = (uint32_t)w->addrlen;
+        if (w->addr && w->addrlen) {
+            void* a = malloc((size_t)w->addrlen);
+            if (a) { memcpy(a, w->addr, (size_t)w->addrlen); n->addr = a; }
+        }
+        if (w->canonname) {
+            size_t k = strlen(w->canonname);
+            char* c = malloc(k + 1);
+            if (c) { memcpy(c, w->canonname, k + 1); n->canonname = c; }
+        }
+        if (tail) tail->next = n; else head = n;
+        tail = n;
+    }
+    rt_wsa_freeaddrinfo(ws);
+    *res = head;
+    return 0;
+}
+void freeaddrinfo(void* res) {
+    rt_ail* n = res;
+    while (n) {
+        rt_ail* next = n->next;
+        free(n->addr);
+        free(n->canonname);
+        free(n);
+        n = next;
+    }
+}
+
+/* ---- a few POSIX calls that programs ask for and Windows does not have */
+uint32_t geteuid(void) { return 1000; }     /* no users or ownership: a plain user */
+uint32_t getuid(void) { return 1000; }
+int chmod(const char* p, int mode) { (void)p; (void)mode; return 0; }
+int fchmod(int fd, int mode) { (void)fd; (void)mode; return 0; }
+int flock(int fd, int op) { (void)fd; (void)op; return 0; }
+char* getlogin(void) { static char n[1] = ""; return n; }
+
+/* the user and group lookups of lib/proc and lxa's config directory */
+struct rt_passwd { char* pw_name; char* pw_passwd; uint32_t pw_uid; uint32_t pw_gid; char* pw_gecos; char* pw_dir; char* pw_shell; };
+struct rt_group { char* gr_name; char* gr_passwd; uint32_t gr_gid; char** gr_mem; };
+static struct rt_passwd rt_pw;
+static struct rt_group rt_gr;
+static char rt_uname[64] = "user";
+static char rt_home[1024] = ".";
+static int rt_pw_done;
+static void rt_pw_fill(void) {
+    if (rt_pw_done) return;
+    rt_pw_done = 1;
+    char* u = getenv("USERNAME");
+    if (!u) u = getenv("USER");
+    if (u) { size_t k = strlen(u); if (k >= sizeof rt_uname) k = sizeof rt_uname - 1; memcpy(rt_uname, u, k); rt_uname[k] = 0; }
+    char* h = getenv("USERPROFILE");
+    if (!h) h = getenv("HOME");
+    if (h) { size_t k = strlen(h); if (k >= sizeof rt_home) k = sizeof rt_home - 1; memcpy(rt_home, h, k); rt_home[k] = 0; }
+    rt_pw.pw_name = rt_uname; rt_pw.pw_passwd = (char*)"x"; rt_pw.pw_uid = 1000; rt_pw.pw_gid = 1000;
+    rt_pw.pw_gecos = rt_uname; rt_pw.pw_dir = rt_home; rt_pw.pw_shell = (char*)"cmd.exe";
+    rt_gr.gr_name = (char*)"users"; rt_gr.gr_passwd = (char*)"x"; rt_gr.gr_gid = 1000; rt_gr.gr_mem = 0;
+}
+struct rt_passwd* getpwuid(uint32_t uid) { (void)uid; rt_pw_fill(); return &rt_pw; }
+struct rt_passwd* getpwnam(const char* n) { (void)n; rt_pw_fill(); return &rt_pw; }
+struct rt_group* getgrgid(uint32_t gid) { (void)gid; rt_pw_fill(); return &rt_gr; }
+struct rt_group* getgrnam(const char* n) { (void)n; rt_pw_fill(); return &rt_gr; }
+int gethostname(char* name, size_t n) {
+    uint8_t buf[16];
+    uint32_t k = sizeof buf;
+    if (!GetComputerNameExW(0, (uint16_t*)buf, &k)) { if (n) name[0] = 0; return -1; }
+    return 0;
+}
+
+/* ------------------------------------------------------------ child processes (lib/proc.lxl)
+   lib/proc.lxl hands over one blob of NUL-terminated strings — the program, its cwd, the three
+   stream paths, the arguments and the environment — and three 4-bit stream modes; the runtime
+   starts it with CreateProcess, pipes included, and reaps it. */
+
+DLLIMP int WINAPI CreateProcessA(const char* app, char* cmdline, void* pa, void* ta, int inherit,
+                                 uint32_t flags, void* env, const char* cwd, void* si, void* pi);
+DLLIMP int WINAPI CreatePipe(void** rd, void** wr, void* sa, uint32_t size);
+DLLIMP int WINAPI SetHandleInformation(void* h, uint32_t mask, uint32_t flags);
+DLLIMP int WINAPI WaitForSingleObject(void* h, uint32_t ms);
+DLLIMP int WINAPI GetExitCodeProcess(void* h, uint32_t* code);
+DLLIMP int WINAPI TerminateProcess(void* h, uint32_t code);
+DLLIMP char* WINAPI GetEnvironmentStringsA(void);
+
+#define RT_FD_PIPE 4
+#define CREATE_NEW_PROCESS_GROUP_W 0x00000200u
+#define STARTF_USESTDHANDLES_W 0x00000100u
+#define HANDLE_FLAG_INHERIT_W 0x00000001u
+#define INFINITE_W 0xFFFFFFFFu
+
+typedef struct { uint32_t cb; char* reserved; char* desktop; char* title;
+                 uint32_t x, y, xs, ys, xc, yc, fill, flags;
+                 uint16_t show, res2; uint8_t* res2p;
+                 void* hin, *hout, *herr; } rt_startupinfo;
+typedef struct { void* proc; void* thread; uint32_t pid; uint32_t tid; } rt_procinfo;
+typedef struct { uint32_t n; void* sd; int inherit; } rt_secattr;
+
+#define RT_MAXPROC 64
+typedef struct { void* h; int64_t pid; } rt_child;
+static rt_child rt_children[RT_MAXPROC];
+
+static int rt_child_slot(int64_t pid) {
+    for (int i = 0; i < RT_MAXPROC; i++) if (rt_children[i].h && rt_children[i].pid == pid) return i;
+    return -1;
+}
+/* the next string of the blob */
+static const char* rt_blob_str(const uint8_t** pp) {
+    const char* s = (const char*)*pp;
+    size_t n = strlen(s);
+    *pp += n + 1;
+    return s;
+}
+static void rt_cmd_quote(char** out, size_t* n, size_t* cap, const char* a) {
+    int need = a[0] == 0;
+    for (const char* p = a; *p; p++) if (*p == ' ' || *p == '\t' || *p == '"') need = 1;
+    if (!need) {
+        size_t k = strlen(a);
+        while (*n + k + 2 > *cap) { *cap *= 2; *out = realloc(*out, *cap); }
+        memcpy(*out + *n, a, k);
+        *n += k;
+        (*out)[(*n)++] = 0;
+        return;
+    }
+    while (*n + 2 * strlen(a) + 4 > *cap) { *cap *= 2; *out = realloc(*out, *cap); }
+    (*out)[(*n)++] = '"';
+    for (const char* p = a; *p; p++) {
+        int bs = 0;
+        while (*p == '\\') { bs++; p++; }
+        if (*p == '"') { for (int i = 0; i < 2 * bs + 1; i++) (*out)[(*n)++] = '\\'; (*out)[(*n)++] = '"'; }
+        else { for (int i = 0; i < bs; i++) (*out)[(*n)++] = '\\'; if (*p) (*out)[(*n)++] = *p; else break; }
+    }
+    (*out)[(*n)++] = '"';
+    (*out)[(*n)++] = 0;
+}
+/* an environment block: the current one with the blob's variables replacing same-named ones */
+static char* rt_env_block(int64_t envc, const uint8_t** pp) {
+    const char** adds = 0;
+    if (envc > 0) adds = malloc((size_t)envc * sizeof(char*));
+    for (int64_t i = 0; i < envc; i++) {
+        const char* s = rt_blob_str(pp);
+        if (adds) adds[i] = s;
+    }
+    char* cur = GetEnvironmentStringsA();
+    size_t cap = 1024, n = 0;
+    char* out = malloc(cap);
+    if (!out) { free(adds); return 0; }
+    for (char* p = cur; p && *p; ) {
+        size_t k = strlen(p);
+        int over = 0;
+        for (int64_t i = 0; i < envc; i++) {
+            const char* eq = strchr(adds[i], '=');
+            size_t kn = eq ? (size_t)(eq - adds[i]) : strlen(adds[i]);
+            if (kn == k && k > 0) {
+                size_t j = 0;
+                while (j < k && p[j] == adds[i][j] && p[j] != '=') j++;
+                if (j == k || (j > 0 && p[j] == '=')) over = 1;
+            }
+            if (!over && eq && strncmp(p, adds[i], kn) == 0 && p[kn] == '=') over = 1;
+        }
+        if (!over) {
+            while (n + k + 1 > cap) { cap *= 2; out = realloc(out, cap); }
+            memcpy(out + n, p, k + 1);
+            n += k + 1;
+        }
+        p += k + 1;
+    }
+    for (int64_t i = 0; i < envc; i++) {
+        size_t k = strlen(adds[i]);
+        while (n + k + 2 > cap) { cap *= 2; out = realloc(out, cap); }
+        memcpy(out + n, adds[i], k + 1);
+        n += k + 1;
+    }
+    out[n++] = 0;                                   /* the block's second terminator */
+    free(adds);
+    return out;
+}
+int64_t lxllib_proc_spawn(const uint8_t* blob, int64_t argc, int64_t envc, int64_t modes, int64_t* out) {
+    const uint8_t* p = blob;
+    const char* prog = rt_blob_str(&p);
+    const char* cwd = rt_blob_str(&p);
+    const char* paths[3];
+    for (int i = 0; i < 3; i++) paths[i] = rt_blob_str(&p);
+    const char** args = argc > 0 ? malloc((size_t)argc * sizeof(char*)) : 0;
+    for (int64_t i = 0; i < argc; i++) args[i] = rt_blob_str(&p);
+    char* envb = (envc > 0) ? rt_env_block(envc, &p) : 0;
+    int clean = (int)((modes >> 12) & 1);
+
+    rt_secattr sa = {sizeof sa, 0, 1};
+    void* hin = 0, *hout = 0, *herr = 0, *closeIn = 0, *closeOut = 0, *closeErr = 0;
+    int mk = (int)(modes & 15), mo = (int)((modes >> 4) & 15), me = (int)((modes >> 8) & 15);
+    void** handles[3] = {&hin, &hout, &herr};
+    int mkinds[3] = {mk, mo, me};
+    for (int i = 0; i < 3; i++) {
+        int m = mkinds[i];
+        if (m == 1) {                                       /* a pipe */
+            void *rd = 0, *wr = 0;
+            if (!CreatePipe(&rd, &wr, &sa, 0)) goto fail;
+            void *parent = i == 0 ? wr : rd, *child = i == 0 ? rd : wr;
+            SetHandleInformation(parent, HANDLE_FLAG_INHERIT_W, 0);
+            *handles[i] = child;
+            if (i == 0) closeIn = parent; else if (i == 1) closeOut = parent; else closeErr = parent;
+        } else if (m == 2) {                                /* a file */
+            uint16_t* wp = rt_wpath(paths[i]);
+            void* h = wp ? CreateFileW(wp, i == 0 ? GENERIC_READ : GENERIC_WRITE, 7, &sa, i == 0 ? OPEN_EXISTING : CREATE_ALWAYS, FILE_ATTR_NORMAL, 0) : 0;
+            free(wp);
+            if (!h || h == INVALID_HANDLE) goto fail;
+            *handles[i] = h;
+            if (i == 0) closeIn = h; else if (i == 1) closeOut = h; else closeErr = h;
+        } else {                                            /* inherit */
+            *handles[i] = GetStdHandle(i == 0 ? STD_INPUT_HANDLE : i == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE);
+        }
+    }
+    char* cmd;
+    size_t cn = 0, ccap = 256;
+    cmd = malloc(ccap);
+    if (!cmd) goto fail;
+    if (argc > 0) rt_cmd_quote(&cmd, &cn, &ccap, args[0]); else rt_cmd_quote(&cmd, &cn, &ccap, prog);
+    if (cn > 0) cn--;                                       /* the last NUL, for more appends */
+    for (int64_t i = 1; i < argc; i++) {
+        while (cn + 1 > ccap) { ccap *= 2; cmd = realloc(cmd, ccap); }
+        cmd[cn++] = ' ';
+        cmd[cn] = 0;
+        rt_cmd_quote(&cmd, &cn, &ccap, args[i]);
+        cn--;
+    }
+    rt_startupinfo si;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    si.flags = STARTF_USESTDHANDLES_W;
+    si.hin = hin; si.hout = hout; si.herr = herr;
+    rt_procinfo pi;
+    memset(&pi, 0, sizeof pi);
+    uint32_t flags = ((modes >> 13) & 1) ? CREATE_NEW_PROCESS_GROUP_W : 0;
+    int ok = CreateProcessA(0, cmd, 0, 0, 1, flags, clean ? envb : envb, cwd[0] ? cwd : 0, &si, &pi);
+    free(cmd);
+    free(envb);
+    free(args);
+    if (!ok) goto fail;
+    if (closeIn) CloseHandle(closeIn);
+    if (closeOut) CloseHandle(closeOut);
+    if (closeErr) CloseHandle(closeErr);
+    CloseHandle(pi.thread);
+    out[0] = 0;                                            /* no pidfd: the wait polls */
+    int64_t fds[3] = {-1, -1, -1};
+    for (int i = 0; i < 3; i++) {
+        if (mkinds[i] == 1 && *handles[i]) fds[i] = rt_fd_new(*handles[i], RT_FD_PIPE);
+    }
+    out[1] = fds[0]; out[2] = fds[1]; out[3] = fds[2];
+    for (int i = 0; i < RT_MAXPROC; i++) {
+        if (!rt_children[i].h) { rt_children[i].h = pi.proc; rt_children[i].pid = (int64_t)pi.pid; break; }
+    }
+    return (int64_t)pi.pid;
+fail:
+    if (closeIn) CloseHandle(closeIn);
+    if (closeOut) CloseHandle(closeOut);
+    if (closeErr) CloseHandle(closeErr);
+    free(args);
+    if (envb) free(envb);
+    rt_errno = rt_errno_of(GetLastError());
+    return -(int64_t)(rt_errno ? rt_errno : 5);
+}
+/* pid when it has ended (status is wait(2)'s), 0 when it is still running and block is 0 */
+int64_t lxllib_proc_reap(int64_t pid, int64_t block, int64_t* status) {
+    int i = rt_child_slot(pid);
+    if (i < 0) { *status = 0; return pid; }
+    uint32_t ms = block ? INFINITE_W : 0;
+    if (WaitForSingleObject(rt_children[i].h, ms) != 0) return 0;
+    uint32_t code = 0;
+    GetExitCodeProcess(rt_children[i].h, &code);
+    CloseHandle(rt_children[i].h);
+    rt_children[i].h = 0;
+    *status = (int64_t)(code & 0xff) << 8;
+    return pid;
+}
+int64_t lxllib_proc_kill(int64_t pid, int64_t sig) {
+    (void)sig;
+    int i = rt_child_slot(pid);
+    if (i < 0) return -3;                                   /* ESRCH */
+    TerminateProcess(rt_children[i].h, 137);
+    return 0;
+}
+void lxllib_proc_nap(int64_t ms) { Sleep(ms > 0 ? (uint32_t)ms : 0); }
+int64_t lxllib_fd_wait(int64_t fd, int64_t dir, int64_t ms, bool cancellable, const char* w) {
+    (void)dir;
+    if (cancellable && rt_cur->cancelled) return 1;
+    if (ms > 0) lxllib_task_sleep(ms, w);
+    return fd < 0 ? 0 : 0;
+}
+
+int64_t lxllib_proc_write(int64_t fd, const void* b, int64_t n) { return lxllib_write(fd, b, n); }
+
+/* OpenSSL's RAND_bytes (lib/tls.lxl): Win32's RtlGenRandom through advapi32's SystemFunction036 */
+DLLIMP int WINAPI SystemFunction036(void* buf, uint32_t len);
+int RAND_bytes(void* buf, int32_t n) { return SystemFunction036(buf, (uint32_t)n); }
+/* ---- the rest of libssl/libcrypto's surface lib/ names: no TLS or crypto on Windows yet,
+   so each fails as OpenSSL does with no context (0) instead of failing the link. */
+int32_t CRYPTO_memcmp(void* a, void* b, int64_t n) { return 0;}
+int32_t EVP_CIPHER_CTX_ctrl(void* c, int32_t kind, int32_t arg, void* p) { return 0;}
+int32_t EVP_CIPHER_CTX_set_padding(void* c, int32_t pad) { return 0;}
+int32_t EVP_CipherFinal_ex(void* c, void* out, void* outl) { return 0;}
+int32_t EVP_CipherInit_ex(void* c, void* t, void* impl, void* key, void* iv, int32_t enc) { return 0;}
+int32_t EVP_CipherUpdate(void* c, void* out, void* outl, void* inp, int32_t inl) { return 0;}
+int32_t EVP_DecryptFinal_ex(void* c, void* out, void* outl) { return 0;}
+int32_t EVP_DecryptInit_ex(void* c, void* t, void* impl, void* key, void* iv) { return 0;}
+int32_t EVP_DecryptUpdate(void* c, void* out, void* outl, void* inp, int32_t inl) { return 0;}
+int32_t EVP_Digest(void* data, int64_t n, void* md, void* size, void* t, void* impl) { return 0;}
+int32_t EVP_DigestFinal_ex(void* c, void* md, void* size) { return 0;}
+int32_t EVP_DigestInit_ex(void* c, void* t, void* impl) { return 0;}
+int32_t EVP_DigestSign(void* ctx, void* sig, void* siglen, void* tbs, int64_t tbslen) { return 0;}
+int32_t EVP_DigestSignInit(void* ctx, void* pctx, void* md, void* e, void* pkey) { return 0;}
+int32_t EVP_DigestUpdate(void* c, void* data, int64_t n) { return 0;}
+int32_t EVP_DigestVerify(void* ctx, void* sig, int64_t siglen, void* tbs, int64_t tbslen) { return 0;}
+int32_t EVP_DigestVerifyInit(void* ctx, void* pctx, void* md, void* e, void* pkey) { return 0;}
+int32_t EVP_EncryptFinal_ex(void* c, void* out, void* outl) { return 0;}
+int32_t EVP_EncryptInit_ex(void* c, void* t, void* impl, void* key, void* iv) { return 0;}
+int32_t EVP_EncryptUpdate(void* c, void* out, void* outl, void* inp, int32_t inl) { return 0;}
+int32_t EVP_PKEY_derive(void* ctx, void* key, void* keylen) { return 0;}
+int32_t EVP_PKEY_derive_init(void* ctx) { return 0;}
+int32_t EVP_PKEY_derive_set_peer(void* ctx, void* peer) { return 0;}
+int32_t EVP_PKEY_get_raw_public_key(void* pkey, void* pubk, void* len) { return 0;}
+int32_t PKCS5_PBKDF2_HMAC(void* pass, int32_t passlen, void* salt, int32_t saltlen, int32_t iter, void* md, int32_t keylen, void* out) { return 0;}
+int32_t SSL_read_ex(void* s, void* b, int64_t n, void* got) { return 0;}
+int32_t SSL_set_num_tickets(void* s, int64_t n) { return 0;}
+int32_t i2d_PUBKEY(void* pkey, void* pp) { return 0;}
+int32_t i2d_PrivateKey(void* pkey, void* pp) { return 0;}
+void EVP_CIPHER_CTX_free(void* c) { }
+void EVP_MD_CTX_free(void* c) { }
+void EVP_PKEY_CTX_free(void* ctx) { }
+void EVP_PKEY_free(void* pkey) { }
+void* EVP_CIPHER_CTX_new(void) { return 0;}
+void* EVP_MD_CTX_new(void) { return 0;}
+void* EVP_PKEY_CTX_new(void* pkey, void* e) { return 0;}
+void* EVP_PKEY_Q_keygen(void* libctx, void* propq, const char* typeName, void* a3) { return 0;}
+void* EVP_PKEY_new_raw_private_key(int32_t kind, void* e, void* priv, int64_t len) { return 0;}
+void* EVP_PKEY_new_raw_public_key(int32_t kind, void* e, void* pubk, int64_t len) { return 0;}
+void* EVP_aes_128_cbc(void) { return 0;}
+void* EVP_aes_128_ecb(void) { return 0;}
+void* EVP_aes_128_gcm(void) { return 0;}
+void* EVP_aes_192_cbc(void) { return 0;}
+void* EVP_aes_256_cbc(void) { return 0;}
+void* EVP_aes_256_ecb(void) { return 0;}
+void* EVP_aes_256_gcm(void) { return 0;}
+void* EVP_chacha20(void) { return 0;}
+void* EVP_chacha20_poly1305(void) { return 0;}
+void* EVP_md5(void) { return 0;}
+void* EVP_sha1(void) { return 0;}
+void* EVP_sha384(void) { return 0;}
+void* EVP_sha512(void) { return 0;}
+void* HMAC(void* md, void* key, int32_t keylen, void* d, int64_t n, void* out, void* outl) { return 0;}
+void* d2i_PUBKEY(void* a, void* pp, int64_t length) { return 0;}
+void* d2i_PrivateKey(int32_t kind, void* a, void* pp, int64_t length) { return 0;}
+
+/* the working directory as a C string (rt.h's lxl_getcwd): a buffer of the runtime's own */
+void* lxl_getcwd(void) {
+    static char buf[4096];
+    return getcwd(buf, sizeof buf);
+}
+
+/* ------------------------------------------------------------ SQLite (lib/sqlite.lxl and lxa)
+   Windows ships winsqlite3.dll (sqlite3.dll for older installs): the calls are resolved from it
+   when first made, so a program that never opens a database never needs it, and one that does
+   gets SQLITE_CANTOPEN when neither DLL is there. Signatures are lib's own. */
+
+DLLIMP void* WINAPI LoadLibraryA(const char* name);
+DLLIMP void* WINAPI GetProcAddress(void* mod, const char* name);
+
+static void* rt_sql3_mod;
+static int rt_sql3_tried;
+static void* rt_sql3(const char* name) {
+    if (!rt_sql3_tried) {
+        rt_sql3_tried = 1;
+        rt_sql3_mod = LoadLibraryA("winsqlite3.dll");
+        if (!rt_sql3_mod) rt_sql3_mod = LoadLibraryA("sqlite3.dll");
+        if (!rt_sql3_mod) rt_sql3_mod = LoadLibraryA("sqlite3");
+    }
+    if (!rt_sql3_mod) return 0;
+    return (void*)GetProcAddress(rt_sql3_mod, name);
+}
+
+#define SQL3(ret, name, params, args, fail) \
+    ret name params {                       \
+        typedef ret (*rt_sql3_t) params;    \
+        rt_sql3_t f = (rt_sql3_t)rt_sql3(#name); \
+        if (!f) return fail;                \
+        return f args;                      \
+    }
+#define SQL3V(name, params, args) \
+    void name params {                        \
+        typedef void (*rt_sql3v_t) params;    \
+        rt_sql3v_t f = (rt_sql3v_t)rt_sql3(#name); \
+        if (f) f args;                        \
+    }
+
+SQL3(int32_t, sqlite3_bind_blob64, (void* st, int32_t i, const void* p, uint64_t n, void* d), (st, i, p, n, d), 1)
+SQL3(int32_t, sqlite3_bind_double, (void* st, int32_t i, double v), (st, i, v), 1)
+SQL3(int32_t, sqlite3_bind_int64, (void* st, int32_t i, int64_t v), (st, i, v), 1)
+SQL3(int32_t, sqlite3_bind_null, (void* st, int32_t i), (st, i), 1)
+SQL3(int32_t, sqlite3_bind_parameter_count, (void* st), (st), 0)
+SQL3(int32_t, sqlite3_bind_text, (void* st, int32_t i, const char* s, int32_t n, void* d), (st, i, s, n, d), 1)
+SQL3(int32_t, sqlite3_changes, (void* db), (db), 0)
+SQL3(int32_t, sqlite3_close_v2, (void* db), (db), 0)
+SQL3(int32_t, sqlite3_column_bytes, (void* st, int32_t i), (st, i), 0)
+SQL3(int32_t, sqlite3_column_count, (void* st), (st), 0)
+SQL3(double, sqlite3_column_double, (void* st, int32_t i), (st, i), 0.0)
+SQL3(int64_t, sqlite3_column_int64, (void* st, int32_t i), (st, i), 0)
+SQL3(const char*, sqlite3_column_name, (void* st, int32_t i), (st, i), 0)
+SQL3(const unsigned char*, sqlite3_column_text, (void* st, int32_t i), (st, i), 0)
+SQL3(int32_t, sqlite3_column_type, (void* st, int32_t i), (st, i), 5)
+SQL3(const char*, sqlite3_errmsg, (void* db), (db), "out of memory")
+SQL3(const char*, sqlite3_errstr, (int32_t rc), (rc), "unknown error")
+SQL3(int32_t, sqlite3_exec, (void* db, const char* sql, void* cb, void* arg, char** err), (db, sql, cb, arg, err), 1)
+SQL3(int32_t, sqlite3_finalize, (void* st), (st), 0)
+SQL3V(sqlite3_free, (void* p), (p))
+SQL3(int32_t, sqlite3_get_autocommit, (void* db), (db), 1)
+SQL3V(sqlite3_interrupt, (void* db), (db))
+SQL3(int64_t, sqlite3_last_insert_rowid, (void* db), (db), 0)
+SQL3(const char*, sqlite3_libversion, (void), (), "unknown")
+SQL3(int32_t, sqlite3_open_v2, (const char* path, void** db, int32_t flags, const char* vfs), (path, db, flags, vfs), 14)
+SQL3(int32_t, sqlite3_prepare_v2, (void* db, const char* sql, int32_t n, void** st, const char** tail), (db, sql, n, st, tail), 14)
+SQL3(int32_t, sqlite3_reset, (void* st), (st), 0)
+SQL3(int32_t, sqlite3_step, (void* st), (st), 21)
+
+/* signals of lib/task.lxl: Windows has no SIGWINCH or SIGTERM delivery to a console program, so
+   watching one parks until the task's deadline (the TUI redraws on its own timer instead). */
+int64_t lxllib_sig_watch(int64_t mask) { (void)mask; return 0; }
+int64_t lxllib_sig_wait(int64_t mask, const char* w) {
+    (void)mask;
+    return lxllib_task_sleep(250, w);
+}
+
+/* ------------------------------------------------------------ the rest of libc and libm that lib/ names
+   The runtime is freestanding, so these are the programs' libm and libc. The easy ones are exact;
+   the Bessel functions (j0, j1, y0, y1, jn, yn) have no Windows implementation yet and give NaN. */
+
+double sqrt(double), fabs(double), floor(double), ceil(double), rint(double), exp(double), log(double), pow(double, double);
+double copysign(double, double), fmod(double, double), sin(double);
+
+double fmax(double a, double b) { if (a != a) return b; if (b != b) return a; return a > b ? a : b; }
+double fmin(double a, double b) { if (a != a) return b; if (b != b) return a; return a < b ? a : b; }
+double fdim(double a, double b) { return a > b ? a - b : 0.0; }
+double nearbyint(double x) { return rint(x); }
+double modf(double x, double* ip) {
+    double i = x < 0 ? -floor(-x) : floor(x);
+    *ip = i;
+    return x - i;
+}
+double frexp(double x, int* e) {
+    union { double d; uint64_t b; } u;
+    u.d = x;
+    int ex = (int)((u.b >> 52) & 0x7ff);
+    if (ex == 0) {                                   /* zero or subnormal */
+        *e = 0;
+        if (x == 0 || x != x) return x;
+        double y = x * 18014398509481984.0;          /* 2^54 */
+        double r = frexp(y, e);
+        *e -= 54;
+        return r;
+    }
+    if (ex == 0x7ff) { *e = 0; return x; }
+    *e = ex - 1022;
+    u.b = (u.b & ~(0x7ffULL << 52)) | (0x3feULL << 52);
+    return u.d;
+}
+double scalbn(double x, int n) {
+    while (n > 1023) { x *= 8.9884656743115795e307; n -= 1023; }
+    while (n < -1022) { x *= 2.2250738585072014e-308; n += 1022; }
+    union { double d; uint64_t b; } u;
+    u.d = 1.0;
+    u.b += (uint64_t)(n + 1023) << 52;               /* 2^n, n in -1022..1023 */
+    return x * u.d;
+}
+double nextafter(double x, double y) {
+    union { double d; uint64_t b; } u, v;
+    if (x != x || y != y) return x + y;
+    if (x == y) return y;
+    u.d = x;
+    int up = (y > x) == (x >= 0);
+    if (x == 0) { v.d = 0; v.b = 1; return y > 0 ? v.d : -v.d; }
+    u.b += up ? 1 : (uint64_t)-1;
+    return u.d;
+}
+double logb(double x) {
+    int e = 0;
+    double m = frexp(x, &e);
+    if (x == 0 || x != x) return x == 0 ? -__builtin_inf() : x;
+    if (m == 0) return 0;
+    return (double)(e - 1);
+}
+double remainder(double x, double y) {
+    if (y == 0 || x != x || y != y || x * 0 != 0) return (x * 0) / (y * 0);
+    double q = rint(x / y);
+    double r = x - q * y;
+    return r;
+}
+double acosh(double x) { return x < 1 ? (x - x) / (x - x) : log(x + sqrt(x * x - 1)); }
+double asinh(double x) { double a = fabs(x); double r = log(a + sqrt(a * a + 1)); return x < 0 ? -r : r; }
+double atanh(double x) { double a = fabs(x); if (a >= 1) return a == 1 ? (x > 0 ? __builtin_inf() : -__builtin_inf()) : (x - x) / (x - x); return x < 0 ? -0.5 * log((1 + a) / (1 - a)) : 0.5 * log((1 + a) / (1 - a)); }
+/* erf and erfc: the series for small |x|, the continued fraction for large */
+double erf(double x) {
+    double a = fabs(x);
+    if (a > 6) return x > 0 ? 1.0 : -1.0;
+    double t = 2.0 / 1.7724538509055160273 * x * exp(-x * x);
+    if (a > 3) {                                     /* erfc's continued fraction */
+        double f = 0;
+        for (int k = 60; k >= 1; k--) f = (double)k / 2 / (a + f);
+        double erfc = exp(-a * a) / 1.7724538509055160273 / (a + f);
+        return x > 0 ? 1 - erfc : erfc - 1;
+    }
+    double sum = x, term = x;
+    for (int n = 1; n < 200; n++) {
+        term *= x * x / n;
+        sum += term / (2 * n + 1);
+        if (fabs(term) < 1e-18 * fabs(sum)) break;
+    }
+    (void)t;
+    return 1.1283791670955126 * sum;
+}
+double erfc(double x) { return 1.0 - erf(x); }
+/* lgamma and tgamma: the Lanczos approximation, as in Numerical Recipes */
+static double rt_lg(double x) {
+    static const double c[6] = {76.18009172947146, -86.50532032941677, 24.01409824083091,
+                                -1.231739572450155, 0.1208650973866179e-2, -0.5395239384953e-5};
+    double y = x, tmp = x + 5.5, ser = 1.000000000190015;
+    tmp -= (x + 0.5) * log(tmp);
+    for (int j = 0; j < 6; j++) ser += c[j] / ++y;
+    return -tmp + log(2.5066282746310005 * ser / x);
+}
+double lgamma(double x) { return rt_lg(x); }
+double lgamma_r(double x, int* sign) { if (sign) *sign = 1; return rt_lg(x); }
+double tgamma(double x) {
+    if (x <= 0 && x == floor(x)) return (x - x) / (x - x);
+    if (x < 0) {                                     /* reflection: G(x) = pi / (sin(pi x) G(1-x)) */
+        return 3.14159265358979323846 / (sin(3.14159265358979323846 * x) * exp(rt_lg(1 - x)));
+    }
+    return exp(rt_lg(x));
+}
+
+/* the Bessel functions: none yet */
+double j0(double x) { (void)x; return __builtin_nan(""); }
+double j1(double x) { (void)x; return __builtin_nan(""); }
+double jn(int n, double x) { (void)n; (void)x; return __builtin_nan(""); }
+double y0(double x) { (void)x; return __builtin_nan(""); }
+double y1(double x) { (void)x; return __builtin_nan(""); }
+double yn(int n, double x) { (void)n; (void)x; return __builtin_nan(""); }
+
+/* ---- the libc calls of the same list */
+void usleep(uint32_t us) { Sleep((us + 999) / 1000); }
+int chdir(const char* p) {
+    uint16_t* wp = rt_wpath(p);
+    if (!wp) { rt_errno = 22; return -1; }
+    int ok = SetCurrentDirectoryW(wp);
+    free(wp);
+    if (!ok) { rt_errno = rt_errno_of(GetLastError()); return -1; }
+    return 0;
+}
+int64_t lseek(int fd, int64_t off, int whence) { return lxl_seek(fd, off, whence); }
+int posix_memalign(void** out, size_t align, size_t n) {
+    (void)align;
+    void* p = malloc(n ? n : 1);
+    if (!p) return 12;
+    *out = p;
+    return 0;
+}
+uint32_t getgid(void) { return 1000; }
+uint32_t getegid(void) { return 1000; }
+int getrandom(void* buf, size_t n, uint32_t flags) { (void)flags; return SystemFunction036(buf, (uint32_t)n) ? (int)n : -1; }
+int getrlimit(int res, int64_t* lim) { (void)res; if (lim) { lim[0] = -1; lim[1] = -1; } return 0; }
+int setrlimit(int res, const int64_t* lim) { (void)res; (void)lim; return 0; }
+int kill(int pid, int sig) { (void)sig; return (int)lxllib_proc_kill(pid, 15); }
+void* getpwent(void) { return 0; }
+void setpwent(void) {}
+void endpwent(void) {}
+
+/* ---- the terminal in raw mode (lib/term.lxl): a termios is laid out as glibc's, its flags
+   applied to the console's input mode */
+#define RT_TTY_LFLAG 12
+#define RT_ICANON 0x0002
+#define RT_ECHO 0x0008
+#define RT_ENABLE_VIRTUAL_TERMINAL_INPUT_W 0x0200
+#define RT_ENABLE_PROCESSED_INPUT_W 0x0001
+#define RT_ENABLE_LINE_INPUT_W 0x0002
+#define RT_ENABLE_ECHO_INPUT_W 0x0004
+static int rt_tty_saved;
+static uint32_t rt_tty_mode;
+int tcgetattr(int fd, uint8_t* t) {
+    (void)fd;
+    if (!t) return -1;
+    memset(t, 0, 64);
+    uint32_t lflag = RT_ICANON | RT_ECHO;
+    memcpy(t + RT_TTY_LFLAG, &lflag, 4);
+    return 0;
+}
+int tcsetattr(int fd, int how, const uint8_t* t) {
+    (void)fd; (void)how;
+    if (!t) return -1;
+    void* h = GetStdHandle(STD_INPUT_HANDLE);
+    uint32_t lflag = 0;
+    memcpy(&lflag, t + RT_TTY_LFLAG, 4);
+    if (!rt_tty_saved) { GetConsoleMode(h, &rt_tty_mode); rt_tty_saved = 1; }
+    uint32_t mode = rt_tty_mode;
+    if ((lflag & RT_ICANON) == 0) {
+        mode &= ~(RT_ENABLE_LINE_INPUT_W | RT_ENABLE_ECHO_INPUT_W | RT_ENABLE_PROCESSED_INPUT_W);
+        mode |= RT_ENABLE_VIRTUAL_TERMINAL_INPUT_W;
+    } else {
+        mode = rt_tty_mode;
+    }
+    if (h && h != INVALID_HANDLE) SetConsoleMode(h, mode);
+    return 0;
+}
+void cfmakeraw(uint8_t* t) {
+    if (!t) return;
+    uint32_t lflag = 0;
+    memcpy(&lflag, t + RT_TTY_LFLAG, 4);
+    lflag &= ~(RT_ICANON | RT_ECHO);
+    memcpy(t + RT_TTY_LFLAG, &lflag, 4);
+}
+
+/* ------------------------------------------------------------ zlib and zstd (lib/zlib.lxl, lib/zstd.lxl)
+   Not part of Windows: the calls are resolved from zlib1.dll or zstd.dll when the system has one,
+   and fail (a zlib error, or an error code) when it does not. */
+
+static void* rt_zlib_mod;
+static int rt_zlib_tried;
+static void* rt_zlib(const char* name) {
+    if (!rt_zlib_tried) {
+        rt_zlib_tried = 1;
+        rt_zlib_mod = LoadLibraryA("zlib1.dll");
+        if (!rt_zlib_mod) rt_zlib_mod = LoadLibraryA("zlib.dll");
+    }
+    return rt_zlib_mod ? (void*)GetProcAddress(rt_zlib_mod, name) : 0;
+}
+static void* rt_zstd_mod;
+static int rt_zstd_tried;
+static void* rt_zstd(const char* name) {
+    if (!rt_zstd_tried) {
+        rt_zstd_tried = 1;
+        rt_zstd_mod = LoadLibraryA("zstd.dll");
+        if (!rt_zstd_mod) rt_zstd_mod = LoadLibraryA("libzstd.dll");
+    }
+    return rt_zstd_mod ? (void*)GetProcAddress(rt_zstd_mod, name) : 0;
+}
+
+#define ZFN(ret, name, params, args, fail) \
+    ret name params {                      \
+        typedef ret (*fn_t) params;        \
+        fn_t f = (fn_t)rt_zlib(#name);     \
+        if (!f) return fail;               \
+        return f args;                     \
+    }
+#define ZSTDFN(ret, name, params, args, fail) \
+    ret name params {                         \
+        typedef ret (*fn_t) params;           \
+        fn_t f = (fn_t)rt_zstd(#name);        \
+        if (!f) return fail;                  \
+        return f args;                        \
+    }
+
+ZFN(const char*, zlibVersion, (void), (), "unavailable")
+ZFN(int32_t, deflateInit2_, (void* s, int32_t lvl, int32_t method, int32_t wb, int32_t ml, int32_t st, const char* v, int32_t ss), (s, lvl, method, wb, ml, st, v, ss), -3)
+ZFN(int32_t, deflate, (void* s, int32_t flush), (s, flush), -3)
+ZFN(int32_t, deflateEnd, (void* s), (s), -3)
+ZFN(int32_t, inflateInit2_, (void* s, int32_t wb, const char* v, int32_t ss), (s, wb, v, ss), -3)
+ZFN(int32_t, inflate, (void* s, int32_t flush), (s, flush), -3)
+ZFN(int32_t, inflateReset, (void* s), (s), -3)
+ZFN(int32_t, inflateEnd, (void* s), (s), -3)
+ZFN(uint64_t, crc32, (uint64_t crc, const uint8_t* b, uint32_t n), (crc, b, n), 0)
+ZFN(uint64_t, adler32, (uint64_t a, const uint8_t* b, uint32_t n), (a, b, n), 0)
+
+ZSTDFN(uint32_t, ZSTD_versionNumber, (void), (), 0)
+ZSTDFN(uint32_t, ZSTD_isError, (uint64_t c), (c), 1)
+ZSTDFN(const char*, ZSTD_getErrorName, (uint64_t c), (c), "zstd: unavailable")
+ZSTDFN(uint64_t, ZSTD_compressBound, (int64_t n), (n), 0)
+ZSTDFN(int32_t, ZSTD_minCLevel, (void), (), 0)
+ZSTDFN(int32_t, ZSTD_maxCLevel, (void), (), 0)
+ZSTDFN(int32_t, ZSTD_defaultCLevel, (void), (), 0)
+ZSTDFN(void*, ZSTD_createCCtx, (void), (), 0)
+ZSTDFN(uint64_t, ZSTD_freeCCtx, (void* c), (c), 0)
+ZSTDFN(uint64_t, ZSTD_CCtx_reset, (void* c, int32_t what), (c, what), 0)
+ZSTDFN(uint64_t, ZSTD_CCtx_setParameter, (void* c, int32_t p, int32_t v), (c, p, v), 0)
+ZSTDFN(uint64_t, ZSTD_compressCCtx, (void* c, void* dst, int64_t cap, const void* src, int64_t n, int32_t lvl), (c, dst, cap, src, n, lvl), 1)
+ZSTDFN(uint64_t, ZSTD_compress, (void* dst, int64_t cap, const void* src, int64_t n, int32_t lvl), (dst, cap, src, n, lvl), 1)
+ZSTDFN(uint64_t, ZSTD_compressStream2, (void* c, void* out, void* in, int32_t end), (c, out, in, end), 1)
+ZSTDFN(uint64_t, ZSTD_CStreamOutSize, (void), (), 0)
+ZSTDFN(void*, ZSTD_createDCtx, (void), (), 0)
+ZSTDFN(uint64_t, ZSTD_freeDCtx, (void* d), (d), 0)
+ZSTDFN(uint64_t, ZSTD_DCtx_reset, (void* d, int32_t what), (d, what), 0)
+ZSTDFN(uint64_t, ZSTD_decompressStream, (void* d, void* out, void* in), (d, out, in), 1)
+ZSTDFN(uint64_t, ZSTD_DStreamOutSize, (void), (), 0)
+ZSTDFN(void*, ZSTD_createCDict, (const void* d, int64_t n, int32_t lvl), (d, n, lvl), 0)
+ZSTDFN(void*, ZSTD_createDDict, (const void* d, int64_t n), (d, n), 0)
+ZSTDFN(uint64_t, ZSTD_compress_usingCDict, (void* c, void* dst, int64_t cap, const void* src, int64_t n, void* cd), (c, dst, cap, src, n, cd), 1)
+ZSTDFN(uint64_t, ZSTD_decompress_usingDDict, (void* d, void* dst, int64_t cap, const void* src, int64_t n, void* dd), (d, dst, cap, src, n, dd), 1)
+ZSTDFN(uint64_t, ZSTD_decompress, (void* dst, int64_t cap, const void* src, int64_t n), (dst, cap, src, n), 1)
+ZSTDFN(uint64_t, ZSTD_getDictID_fromFrame, (const void* src, int64_t n), (src, n), 0)
+ZSTDFN(uint32_t, ZDICT_getDictID, (const void* d, int64_t n), (d, n), 0)
+ZSTDFN(uint32_t, ZDICT_isError, (uint64_t c), (c), 1)
+
+/* ioctl: the terminal size only (lib/term.lxl), as rt.h's lxllib_term_cols gives it */
+int ioctl(int fd, uint64_t req, void* arg) {
+    (void)fd;
+    if (req == 0x5413 && arg) {                      /* TIOCGWINSZ */
+        uint16_t w[4] = {0, 0, 0, 0};
+        int64_t cols = lxllib_term_cols(1);
+        if (cols <= 0) cols = 80;
+        w[0] = 24; w[1] = (uint16_t)cols;
+        memcpy(arg, w, sizeof w);
+        return 0;
+    }
+    rt_errno = 25;                                    /* ENOTTY */
+    return -1;
+}
+
+/* raw read/write on a descriptor (lib/term.lxl's escapes): the runtime's own descriptor table */
+int64_t write(int fd, const void* b, int64_t n) { return lxllib_write(fd, b, n); }
+int64_t read(int fd, void* b, int64_t n) {
+    if (fd == 0) {
+        void* h = GetStdHandle(STD_INPUT_HANDLE);
+        uint32_t got = 0;
+        if (!h || h == INVALID_HANDLE || !ReadFile(h, b, (uint32_t)n, &got, 0)) return -1;
+        return (int64_t)got;
+    }
+    return lxl_read(fd, b, n);
+}
+
+/* inotify (lib/fs.lxl's watch): no directory notifications yet, so a watch cannot be made */
+int inotify_init1(int flags) { (void)flags; rt_errno = 38; return -1; }      /* ENOSYS */
+int inotify_add_watch(int fd, const char* path, uint32_t mask) { (void)fd; (void)path; (void)mask; rt_errno = 38; return -1; }
+int inotify_rm_watch(int fd, int wd) { (void)fd; (void)wd; rt_errno = 38; return -1; }
