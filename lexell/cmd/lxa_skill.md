@@ -41,7 +41,8 @@ providers:
     models:
       deepseek-flash:                   # the model id the server knows
         name: DeepSeek V4.1 Flash
-        context: 1048576                # tokens; compaction works from this
+        context: 1048576                # tokens; compaction works from this. Left
+                                        # out, lxa takes what the server advertises
         output: 393216                  # the most output tokens
         price: { input: 0.15, cached: 0.003, output: 0.60 }   # USD per million tokens
         thinking: { style: deepseek, default: high, preserve: true }
@@ -88,7 +89,10 @@ title:
 
 Rules:
 - Only what is configured exists: the model picker lists exactly the models here.
-- A model needs `context`; give `output` and `price` when known.
+- A model needs `context`, unless its server advertises one in its model list
+  (`max_model_len`, as vLLM and Shifter give it): leave it out then, and lxa asks the
+  server. A `context` larger than the server takes makes long sessions fail. Give
+  `output` and `price` when known.
 - `params` (provider, model, variant, agent) are merged in that order and passed to the
   request as they are; `temperature`, `top_p`, `top_k` and `max_tokens` are checked.
 - `thinking.style` says how lxa's levels (off, low, medium, high, xhigh) become request

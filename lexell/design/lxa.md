@@ -97,10 +97,11 @@ providers:
     name: Shifter (780M)
     api: chat                     # chat (Chat Completions) | responses | anthropic
     base_url: http://127.0.0.1:8000/v1
+    # No context below: lxa asks the server, which advertises its --capacity
+    # (max_model_len in its model list). One set here wins over the server's.
     models:
       qwen3.6-35b-a3b-sq4:
         name: Qwen3.6-35B-A3B SQ4
-        context: 204800
         output: 16384
         params:                   # the model's defaults
           temperature: 0.6
@@ -118,7 +119,6 @@ providers:
           general: { temperature: 1.0, presence_penalty: 1.5 }
       qwen4-35b-a3b-shi4:
         name: Qwen 4 35B-A3B SHI4
-        context: 204800
         output: 16384
         thinking: { style: effort, default: high, preserve: true }
 
@@ -1206,9 +1206,12 @@ request, and writes the result; the runtime only calls it before each request.
 runtime asks `lxa_compact.due`. It estimates the request as the prompt tokens the provider
 measured for the last reply, plus about chars/4 for everything added since.
 - When the request would leave less than `reserve` of the model's `context` free, the
-  agent compacts first, then sends the request.
+  agent compacts first, then sends the request. The `context` is the config's; without
+  one, the size the model's server advertises in its model list (`max_model_len`, as vLLM
+  and Shifter give it, or `context_length`), asked once a process. Without either, there
+  is no automatic compaction.
 - When the provider rejects a request as too long, the agent compacts and retries, with
-  OpenCode's shrinking targets.
+  OpenCode's shrinking targets. Shifter's "exceeds capacity" counts as too long.
 - Nothing ever runs in the background, and no summary is written that is not used.
 
 **Cheapest step first: pruning.** Generating a summary is the slow part on a local model
