@@ -25,9 +25,10 @@ owners are as in `tui.triage.md`:
     `lxa -s ID --dir NEW` moves the session.
   - IDs are checked (base32, 8 characters or more): a malformed ID exits 2 and an unknown
     one exits 1, changing nothing.
-- **R4 Switching away** (`/resume`, `/new`): the old session's agents keep running in this
-  process. The sidebar shows "1 other session working", and coming back shows where they
-  got to. Quitting stops them all, and they resume as usual.
+- **R4 Switching away** (`/resume`, `/new`) **pauses** the session being left (the user's
+  choice, 2026-12-04). Its agents stop as on quit: requests and commands are cancelled,
+  calls are marked interrupted, and queued prompts stay queued. Coming back resumes them
+  as `lxa -c` would, carrying on. Only the session on screen ever runs.
 - **R5 `--paused`:**
   - A banner says "paused". Sending any prompt unpauses and delivers it, and `/continue`
     unpauses without one.
