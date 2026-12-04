@@ -1,90 +1,188 @@
 # lxa
 
-lxa is a terminal coding agent written in [Lexell](README.md). It looks and works like
-[OpenCode](https://opencode.ai): a full-screen session with a prompt editor, subagents,
-pop-up pickers for models and agents, and sessions you can leave and resume. It is one
-3 MB native executable, and it is built to be small.
+**OpenCode's way of working, in a 3.6 MB executable that runs in about 25 MB.**
 
-![lxa at work on a four-step plan with DeepSeek V4.1 Flash: finished steps ticked in grey, the active step in yellow, the steps to come in white, and "Step 1 of 4" on the activity line](lexell/docs/lxa/lxa-plan.png)
+lxa is a terminal coding agent written in [Lexell](README.md). If you have used
+[OpenCode](https://opencode.ai), you already know how to use it: a full-screen session,
+a prompt editor, subagents, pop-up pickers, sessions you can leave and come back to.
+lxa is built for running several agents at once: you can see what each one is doing and
+step into it, a `kill -9` loses nothing, and twenty subagents fit in under 100 MB.
 
-People who run many coding agents at once often say they need more RAM. Agents built on
-Node.js or Electron start at a few hundred megabytes before doing any work. lxa sets
-itself two limits: under **50 MB** for normal use, and never more than **100 MB**, even
-with twenty subagents running at once. The [measurements](#memory-measured) below show
-it stays within both.
+![lxa working through a four-step plan with DeepSeek V4.1 Flash: the first step has started three subagents, one per file, listed under the step and again under the prompt box, each with its own colour, what it is doing and for how long; the activity line reads "Step 1 of 4 · Waiting for 3 subagents"](lexell/docs/lxa/lxa-subagents.png)
+
+Agents built on Node.js or Electron use a few hundred megabytes before doing any work.
+People who run many of them at once end up buying RAM. lxa sets itself two limits:
+under **50 MB** for normal use, and never more than **100 MB**, even with twenty subagents
+running at once. The [measurements](#memory-measured) show it stays within both.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lxa-summary-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lxa-summary-light.svg">
-  <img alt="lxa against OpenCode 2.4.4: a 3.1 MB executable against 266.8 MB (532.4 MB installed); 13.0 MB at start, 25.2 MB over a real DeepSeek session and 94.5 MB with 20 subagents, against OpenCode's 410 MB idle" src="lexell/docs/charts/lxa-summary-light.svg">
+  <img alt="lxa against OpenCode 2.4.4: a 3.6 MB executable against 266.8 MB (532.4 MB installed); 13.0 MB at start, 25.2 MB over a real DeepSeek session and 94.5 MB with 20 subagents, against OpenCode's 410 MB idle" src="lexell/docs/charts/lxa-summary-light.svg">
 </picture>
 
-| | lxa |
-|---|---|
-| At start | 12.9 MB |
-| A real session with DeepSeek V4.1 Flash (10 prompts, 5 subagents at once) | 25.2 MB peak |
-| 200 scripted turns, with compaction | levels off at 28–30 MB |
-| 20 subagents at once, each making 60 tool calls | 94.5 MB peak |
-| OpenCode 2.4.4, for comparison: idle a minute after start, no prompt yet | about 410 MB |
+| | lxa | OpenCode 2.4.4 |
+|---|---|---|
+| On disk | 3.6 MB, one executable | 266.8 MB executable, 532.4 MB installed |
+| At start | 12.9 MB | about 410 MB, idle, before any prompt |
+| A real session with DeepSeek V4.1 Flash (10 prompts, 5 subagents at once) | 25.2 MB peak | |
+| 200 scripted turns, with compaction | levels off at 28–30 MB | |
+| 20 subagents at once, each making 60 tool calls | 94.5 MB peak | |
 
-On disk, lxa is a 3.1 MB executable. OpenCode 2.4.4's executable is 266.8 MB, and its
-install is 532.4 MB. lxa uses the system's OpenSSL, SQLite and zstd, which aren't
-counted here.
+lxa uses the system's OpenSSL, SQLite and zstd, which aren't counted here.
 
 ---
 
-## What it does
+## A tour
 
-- **A summary of the work, not a stream of it.** By default, each exchange shows your
-  prompt, one block for the work, and the reply that ends it. You don't see each
-  thinking turn, tool call and file edit. When the model makes a plan, the block lists
-  its steps: ✓ done in grey, ● the active step in bold yellow, ○ the steps to come in
-  bold white. A finished step folds into one line ("read 4 files · edited 2 files +84
-  −6 · ran 3 commands"), the active one says what it is doing now, and the activity
-  line reads "Step 2 of 4". Models don't always plan unprompted (DeepSeek didn't). So
-  in the middle of a turn, lxa reminds the model to make a plan, or to update one that
-  has gone stale. The reminder ends that one request and is never stored.
-  Subagents appear under the step that started them. Ctrl+O switches to the detailed
-  view, with every call, diff, output and thought. While the model thinks, the activity
-  line counts the words of its thinking instead of showing them.
-- **Subagents you can see and walk into.** Running subagents are listed under the prompt
-  box, each with a spinner in its own colour, what it is doing now, and for how long.
-  Press Down to select one and Enter to open its view: its own history, its own queue,
-  and a prompt whose messages go to that subagent. Esc takes you back. Delete or `/stop`
-  stops it.
-- **An agent that manages its own subagents.** Subagents run in the foreground (the
-  parent waits for the report) or in the background (the report arrives later as a
-  message). The model has tools to delegate (`task`), message (`send`), wait (`wait`),
-  see what is running (`agents`), and stop a subagent (`stop`). `stop` either cancels
-  the subagent at once, ending its commands and keeping its work, or asks it to finish
-  its step and report what is done and what is left.
-- **Resume means resume.** Quit at any point, even with a reply streaming or three
-  subagents working. `lxa -c` picks up every agent where it was: a request in flight is
-  sent again, and a read-only tool that was running runs again. A command that might
-  have partly run is reported to the model rather than repeated. No daemon is needed;
-  lxa's whole state is in one SQLite database.
+Every screenshot here is lxa at work on a small Python project, driven by DeepSeek V4.1
+Flash. The cost of each session is in the bottom right corner; the most expensive one
+was two cents.
+
+### See what it did, not every token of it
+
+By default, each exchange shows your prompt, one block for the work, and the reply that
+ends it. When the model makes a plan, the block lists its steps: ✓ done in grey, ● the
+active step in bold yellow, ○ the steps to come in bold white. A finished step folds
+into one line of what it did ("read 2 files · edited 1 file +2 −2 · ran 1 command"),
+and the activity line reads "Step 2 of 4". While the model thinks, the activity line
+counts the words of its thinking instead of scrolling them past you.
+
+![The summary view: the prompt, three finished steps each folded to a tally of what it did, and the model's reply](lexell/docs/lxa/lxa-edit-summary.png)
+
+Ctrl+O switches to the detailed view, with every call, thought, diff and output. An edit
+shows as a line diff with the file's line numbers:
+
+![The detailed view of the same session: the model's thinking in italics, the plan call, and the edit to ledger/report.py as a two-hunk line diff numbered from line 10, then the test run](lexell/docs/lxa/lxa-edit-detailed.png)
+
+Models don't always plan unprompted (DeepSeek didn't). So in the middle of a turn, lxa
+reminds the model to make a plan, or to update one that has gone stale.
+
+### Subagents you can watch and walk into
+
+The agent hands work to subagents with the `task` tool. Running subagents are listed
+under the prompt box, each with a spinner in its own colour, what it is doing now, and
+for how long. Press Down to select one and Enter to open its view: its own history, its
+own queue, and a prompt whose messages go to that subagent. Esc takes you back. Delete
+or `/stop` stops it.
+
+![The view of one subagent, review-ledger-store-py: the task it was given, a tally of the 8 files it has read, and "Thinking 12s · 502 words"; the tasks area still lists all three](lexell/docs/lxa/lxa-subagent-view.png)
+
+The agent manages its subagents too. Subagents run in the foreground (the parent waits
+for the report) or in the background (the report arrives later as a message). The model
+has tools to delegate (`task`), message (`send`), wait (`wait`), see what is running
+(`agents`), and stop a subagent (`stop`). `stop` either cancels the subagent at once,
+ending its commands and keeping its work, or asks it to finish its step and report what
+is done and what is left.
+
+### Quit any time, even with `kill -9`
+
+Quit at any point, even with a reply streaming or three subagents working, and
+`lxa -c` picks up every agent where it was. A request in flight is sent again, and a
+read-only tool that was running runs again. A command that might have partly run is
+reported to the model rather than repeated. No daemon is needed: lxa's whole state is in
+one SQLite database, written as things happen, so a crash or a `kill -9` loses nothing.
+
+![The same session straight after a kill -9 and lxa -c: the plan, the three subagents back at work under the prompt box, and "Step 1 of 4 · Working"](lexell/docs/lxa/lxa-resumed.png)
+
+### Long commands go to the background
+
+A dev server, a watcher or a long build runs as a background job, and the agent carries
+on. The model can start one itself, or you press Ctrl+B while it waits on a command.
+Jobs are listed under the prompt box: Enter shows a job's newest output, Delete stops it.
+When a job ends, its agent gets a message with the exit status and the last lines, and an
+idle agent wakes up for it.
+
+![The agent started python3 -m http.server as job 5 and is checking it with curl; the tasks area lists "job 5 python3 -m http.server 8765" and the bottom line offers "ctrl+b background"](lexell/docs/lxa/lxa-job.png)
+
+### You decide what runs
+
+Permission rules say, per tool and per agent, what runs, what asks first and what is
+refused. They use OpenCode's model of allow, ask and deny, with patterns such as
+`"git push*": ask`. A subagent's request shows in the main view, labelled in its colour.
+y allows, n denies, and the agent is told either way.
+
+![A permission dialog: "build asks to run bash", Allow "git add ledger/cli.py ledger/report.py ledger/store.py tests/…" with y, Deny with n](lexell/docs/lxa/lxa-ask.png)
+
+### Go back to any prompt
+
+`/undo` and `/redo` step the conversation back and forward one prompt at a time, and
+`/timeline` goes back to before any prompt. They rewind the conversation; putting
+changed files back is [not done yet](#not-done-yet).
+
+![The timeline dialog over the session: the three prompts, newest first, and "enter go back to before it"](lexell/docs/lxa/lxa-timeline.png)
+
+### Any model, connected from inside a session
+
+lxa speaks Chat Completions and Responses, with thinking levels and preserved thinking.
+`/connect` adds a provider without leaving the session. It takes a key or a sign-in,
+then lists the models the provider offers today, with the recommended ones ticked:
+
+- **A ChatGPT plan:** `lxa login chatgpt` is the same sign-in as OpenAI's own agent, so
+  use counts against the plan, not an API bill.
+- **Gemini 4,** with an API key. Gemini needs its thought signatures sent back on tool
+  calls, and lxa keeps them.
+- **DeepSeek, OpenAI, OpenRouter** with an API key, and **a server on your machine**
+  (Shifter, vLLM, llama.cpp, Ollama) by its address.
+
+A key you type goes into the GNOME keyring, never into the config.
+
+![The /connect dialog for Google Gemini, listing live models with their context sizes: the three Gemini 4 models ticked under "Recommended", then the always-newest aliases and other models](lexell/docs/lxa/lxa-connect.png)
+
+### Kind to local models
+
+On a local model, the wait before the first token can be long. lxa is built to make it
+shorter, and to show you where it stands:
+
+- **Prompt progress.** While a local server reads a long prompt, the activity line shows
+  how far it has got: "Reading the prompt 33% · 4.0k of 12.2k tokens · 910 tok/s ·
+  9 s left", then "Prompt read · 12.2k tokens in 13 s" until the first token. (Shifter sends this progress; other servers just show "Waiting for the model".)
+- **Between compactions, each request only adds to the end of the one before.**
+  Reminders and messages are stored in the conversation, never spliced in for one
+  request, and a session title's request says what it is, so a server that caches by
+  conversation (Shifter does) keeps it apart. The prompt cache keeps working, and each
+  turn reads only what is new.
+- **The context size comes from the server.** When the config doesn't give one, lxa asks
+  the server (`max_model_len` or `context_length` in `/v1/models`). A size in the config
+  still wins.
+
+### Make it yours
+
+- **Agents** are Markdown files with YAML front matter, the same fields as OpenCode's, so
+  a file can move between the two. `build` and `plan` are the primary agents (Tab
+  switches between them); `general` and `explore` are subagents.
+- **Skills** are directories with a `SKILL.md`, offered to every agent by name and
+  description. **Commands** are prompt templates that appear in `/` completion.
+- **`AGENTS.md`** (or `CLAUDE.md`) files are read from the repository's top down to where
+  you are, and a subdirectory's file comes in with the first file read there.
+- **Live reload.** Changes to the config, agents, skills, commands, `AGENTS.md` or keys
+  take effect while lxa runs.
+- **lxa knows how to configure itself.** A built-in skill tells the agent where every
+  file lives and what it looks like, so "add Kimi from OpenRouter" or "make a read-only
+  reviewer agent" works by asking.
+- **Ctrl+P** opens the command palette, with every command, grouped, and a search:
+
+![The command palette over the session: Session (New session, Sessions, Compact the conversation, Name the session again, Undo, Redo, Timeline), View and Agent groups, with a search field](lexell/docs/lxa/lxa-palette.png)
+
+### And also
+
 - **Type while it works.** Enter queues a prompt while the agent is busy, and Alt+Enter
-  sends it at the next step. Esc Esc interrupts. The prompt editor follows readline: it
-  has history with Ctrl+R search, a kill ring, undo and redo, and completion for
-  `/commands`.
+  sends it at the next step. Esc Esc interrupts.
+- **A real prompt editor.** It follows readline: history with Ctrl+R search, a kill
+  ring, undo and redo, and completion for `/commands`.
 - **Compaction that tries the cheap step first.** Before summarising, lxa leaves old tool
   outputs out of the request, replacing each with a one-line stub that says where to
   find it. That takes no model call. Only when it is not enough does a model write a
   summary.
 - **History that outlives compaction.** Every entry is indexed with SQLite FTS5, so the
-  agent can search and reread parts of the conversation that were compacted away
-  (`history_search`, `history_read`). You can search them too, with `lxa search`.
-- **Live reload.** Changes to the config, agent definitions, `AGENTS.md` or keys take
-  effect while lxa runs, without a restart.
-- **Your providers, your plans.** lxa speaks Chat Completions and Responses, with
-  thinking levels and preserved thinking. It has been used with DeepSeek V4.1 Flash,
-  OpenAI's models through a ChatGPT plan (`lxa login chatgpt`, the same sign-in as
-  OpenAI's own agent, so use counts against the plan, not an API bill), Gemini 4 with an
-  API key (the thought signatures Gemini needs on tool calls are kept), and a model
-  served locally by Shifter. `/connect` adds a provider from inside a session: it takes
-  the key or the sign-in, then lists the models the provider offers today. A local
-  server's context size is read from the server. Sessions are named by a model after
-  the first turn, and the cost of each session is shown as it runs.
+  agent can search and reread what was compacted away (`history_search`,
+  `history_read`), and so can you (`lxa search`).
+- **Headless runs.** `lxa run PROMPT` works without the screen, until every agent waits
+  for you, and `lxa -c` carries on from there.
+- Sessions are named by a model after the first turn. The status line shows the model,
+  the thinking level, how full the context is and what the session has cost so far.
+- The mouse scrolls and clicks. Colours follow your terminal's palette when the terminal
+  reports it.
 
 ## Memory, measured
 
@@ -118,7 +216,7 @@ started a new one.
 The whole run cost **$0.0105**. Earlier live runs of the same prompts peaked between
 22.4 and 25.0 MB.
 
-![The same session a moment later: every step done, each folded to a tally of what it did, then the reply](lexell/docs/lxa/lxa-summary.png)
+![A session from the soak: a four-step plan, every step done and folded to a tally of what it did, then the reply](lexell/docs/lxa/lxa-summary.png)
 
 **With a scripted model** (`lxa_soak.py`, which costs nothing). A scripted provider
 stands in for the model, so long sessions and big fan-outs can be repeated exactly.
@@ -165,9 +263,9 @@ request needs.
 - **Requests are written, not built.** The request body is written straight to the
   connection from the stored entries, and is freed as soon as it is sent. Stream events
   are parsed one at a time and dropped.
-- **Old outputs drop out of requests.** Once the model has answered them, old tool
-  results are replaced in later requests by stubs. They stay in the database, and
-  `history_read` brings them back.
+- **Old outputs drop out of requests first.** When the context fills, old tool results
+  are replaced in the request by stubs before anything is summarised. They stay in the
+  database, and `history_read` brings them back.
 
 ## Using it
 
@@ -178,9 +276,10 @@ lexell/compiler/out/lxlc lexell/cmd/lxa.lxl -O -o lexell/cmd/out/lxa
 ```
 
 Copy [`lexell/cmd/lxa_config.sample.yaml`](lexell/cmd/lxa_config.sample.yaml) to
-`~/.config/lxa/config.yaml` and set your providers and models. A project's
-`.lxa/config.yaml` is merged over it. API keys are never stored in the config. Each one
-is read from an environment variable, or from a command such as the GNOME keyring:
+`~/.config/lxa/config.yaml` and set your providers and models, or start lxa and use
+`/connect`. A project's `.lxa/config.yaml` is merged over the user's. API keys are never
+stored in the config. Each one is read from an environment variable, or from a command
+such as the GNOME keyring:
 
 ```yaml
 model: deepseek/deepseek-flash
@@ -197,20 +296,9 @@ providers:
         thinking: { style: deepseek, default: high, preserve: true }
 ```
 
-Or add providers from inside a session with `/connect`, which writes the config for you:
-
-- **ChatGPT plan:** pick ChatGPT and sign in in the browser, or run `lxa login chatgpt`
-  first. The tokens are kept in the keyring; `lxa logout chatgpt` removes them.
-- **Gemini:** an API key from Google AI Studio. It is billed by Google Cloud, apart from a
-  Google AI subscription (the plans include some monthly Cloud credit). Google lets no
-  third-party agent sign in with a Gemini plan, so lxa does not offer that.
-- **OpenAI, DeepSeek, OpenRouter:** an API key.
-- **A server on this machine** (Shifter, vLLM, llama.cpp): its address.
-
-`/connect` stores a key you type in the GNOME keyring, never in the config, and ticks
-the models it recommends, Gemini 4 for Gemini.
-
-Then:
+Gemini keys come from Google AI Studio and are billed by Google Cloud, apart from a
+Google AI subscription (the plans include some monthly Cloud credit). Google lets no
+third-party agent sign in with a Gemini plan, so lxa does not offer that.
 
 | Command | Does |
 |---|---|
@@ -230,7 +318,8 @@ In the session, the most-used keys are:
 | Esc Esc | interrupt the agent |
 | Ctrl+O | summary or detailed view |
 | Ctrl+P | the command palette |
-| Down, then Enter | open a running subagent's view; Esc on an empty prompt goes back |
+| Ctrl+B | move the command the agent waits on to the background |
+| Down, then Enter | open a running subagent's view or a job's output; Esc on an empty prompt goes back |
 | Tab | the next primary agent (build, plan) |
 | Ctrl+C twice | quit; everything resumes with `lxa -c` |
 
@@ -259,9 +348,9 @@ flowchart LR
 
 | Part | Where | Lines |
 |---|---|---|
-| The session screen, transcript views, agent runtime, store, compaction, tools, config | `lexell/cmd/lxa*.lxl` | 11,300 |
+| The session screen, transcript views, agent runtime, store, compaction, tools, config, `/connect` | `lexell/cmd/lxa*.lxl` | 16,300 |
 | The terminal UI library: cell screen and diff writer, text wrapping, Markdown, diffs, text area, scroll view, widgets | `lexell/lib/tui*.lxl`, `lexell/lib/term.lxl` | 6,200 |
-| The model client: Chat Completions and Responses, streaming, retries, thinking | `lexell/lib/openai*.lxl`, `lexell/lib/sse.lxl` | 2,200 |
+| The model client: Chat Completions and Responses, streaming, retries, thinking | `lexell/lib/openai*.lxl`, `lexell/lib/sse.lxl` | 1,900 |
 
 The agent loop is a state machine driven from the database. Each agent's next step is
 decided from its last entries, which is why a restart, a crash or `kill -9` loses
@@ -275,7 +364,8 @@ nothing. The design, with every decision and its reasons, is in
   subagent view, pickers, narrow terminals) and compare them with stored text.
 - **The real program in tmux.** `lexell/cmd/lxa_ui_gate.py` starts the real program
   against a scripted model and types into it. It checks the first prompt, queueing and
-  interrupts, switching sessions, the pickers and live reload, and can save screenshots.
+  interrupts, permission asks, switching sessions, the pickers, live reload, background
+  jobs, undo and the timeline, and can save screenshots.
 - **Kill and resume.** `lexell/cmd/lxa_gate.py` has 13 cases. Each kills lxa at a
   chosen moment (during a stream, a command or a subagent), resumes it, and checks the
   outcome and peak memory.
@@ -287,6 +377,6 @@ nothing. The design, with every decision and its reasons, is in
 ## Not done yet
 
 Putting files back when `/undo` or `/timeline` goes back (they rewind the conversation
-only), forking a session, a search dialog in the screen, settings and theme pickers, `@file` completion, editing the prompt in
-`$EDITOR`, and selecting text by dragging. The design
-describes each.
+only), forking a session, a search dialog in the screen, settings and theme pickers,
+`@file` completion, editing the prompt in `$EDITOR`, and selecting text by dragging. The
+design describes each.
