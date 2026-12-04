@@ -14,7 +14,11 @@ its peak (VmHWM) from /proc through these phases:
   new         /new (the session is paused and left), then 10 s idle
 
     python3 -I lexell/cmd/lxa_soak.py [--turns N] [--subagents N] [--calls N]
-                                      [--csv FILE] [--keep DIR] [--live]
+                                      [--csv FILE] [--keep DIR] [--live] [--again]
+
+--again runs TURNS more prompts in the new session after /new: memory that
+stays level there was freed and reused, memory that climbs again was not
+freed.
 
 Prints a table of the samples; --csv writes them all. Needs tmux.
 
@@ -49,7 +53,7 @@ permissions:
   bash:
     "*": allow
 compaction:
-  auto: false
+  auto: true
 """
 
 LIVE_CONFIG = """providers:
@@ -169,10 +173,12 @@ def script(turns, subagents, calls):
     sub = [{"calls": [call("read", path="big.txt"), call("grep", pattern="line 2[0-9]"),
                       call("bash", command="seq 1 500")], "repeat": calls // 3},
            {"text": "Part done: everything checked."}]
-    s = {"agents": {"build": build}, "summaries": {"build": [{"text": "The session so far: many turns of checks, all fine."}]},
+    summaries = [{"text": "The session so far (summary %d): many turns of checks, all fine." % i} for i in range(500)]
+    s = {"agents": {"build": build}, "summaries": {"build": summaries},
          "titles": {"build": [{"text": "Memory soak"}]}}
     for n in names:
         s["agents"][n] = sub
+        s["summaries"][n] = summaries
     return s
 
 
@@ -203,7 +209,7 @@ def mem(pid):
 
 def main():
     args = sys.argv[1:]
-    turns, subagents, calls, csv, keep, live = 200, 20, 60, None, None, False
+    turns, subagents, calls, csv, keep, live, again = 200, 20, 60, None, None, False, False
     while args:
         a = args.pop(0)
         if a == "--turns":
@@ -218,6 +224,8 @@ def main():
             keep = os.path.abspath(args.pop(0))
         elif a == "--live":
             live = True
+        elif a == "--again":
+            again = True
         else:
             sys.exit(__doc__)
     work = tempfile.mkdtemp(prefix="lxa_soak_")
@@ -335,6 +343,15 @@ def main():
         sample("new")
         time.sleep(10)
         sample("new", "10 s idle")
+        if again and not live:
+            for n in range(turns):
+                send("check part %d of the project, again" % n)
+                time.sleep(0.1)
+                idle()
+                if n % 20 == 19 or n == turns - 1:
+                    sample("again", "turn %d" % (n + 1))
+        compactions = subprocess.run(["sqlite3", work + "/lxa.db", "SELECT count(*) FROM entry WHERE kind = 'summary'"],
+                                     capture_output=True, text=True).stdout.strip()
         entries = subprocess.run(["sqlite3", work + "/lxa.db", "SELECT count(*) FROM entry"],
                                  capture_output=True, text=True).stdout.strip()
         agents = subprocess.run(["sqlite3", work + "/lxa.db", "SELECT count(*) FROM agent"],
@@ -353,8 +370,8 @@ def main():
     if live:
         print("live: %d prompts to DeepSeek V4.1 Flash: %s entries, %s agents, cost $%.4f" % (turns, entries, agents, cost))
     else:
-        print("%d turns, %d subagents x %d calls: %s entries, %s agents in the store" % (turns, subagents, calls,
-                                                                                          entries, agents))
+        print("%d turns, %d subagents x %d calls: %s entries, %s agents, %s compactions" % (turns, subagents, calls,
+                                                                                            entries, agents, compactions))
     print("%7s  %-8s %-12s %9s %9s" % ("time s", "phase", "", "RSS MB", "peak MB"))
     shown = [s for s in samples if s[1] != "fan-out" or s[2]]
     fan = [s for s in samples if s[1] == "fan-out"]
