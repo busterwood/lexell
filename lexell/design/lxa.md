@@ -738,9 +738,13 @@ instant, and works on resumed and old sessions.
   tests first.") is part of the work: the summary view hides it with the calls.
 - **The tally line's mark** is ✓, ◐ while a call runs, ⊘ when one was interrupted, and ✗
   when the last call failed (a turn that ends on a failure should not show a tick).
-- **Reasoning is hidden in this view,** except that while the model is thinking, the
-  status line shows the latest line of its reasoning, dimmed and cut to one line, so you
-  can see it moving.
+- **Reasoning is hidden in this view.** While the model thinks, the activity line says
+  only "Thinking". It used to show the newest line of the reasoning, but that changed too
+  fast to read and distracted (the user, 2026-12-04).
+- **The plan's stages** (the user's choice, after Antigravity): ✓ done in grey, ● active
+  in bold yellow, ○ to come in bold white, ✗ failed in red, with no numbers. While a
+  plan has a stage active or to come, the activity line starts "Step k of n". The model
+  is told the user follows its work through the plan, so it keeps the stages current.
 - **Short tasks have no plan.** A task of one or two steps gets no stage list: the
   turn shows its status line and the collapsed tally of what it did. There is no fallback
   for models that cannot plan (section 3).
