@@ -76,10 +76,15 @@ counted here.
   (`history_search`, `history_read`). You can search them too, with `lxa search`.
 - **Live reload.** Changes to the config, agent definitions, `AGENTS.md` or keys take
   effect while lxa runs, without a restart.
-- **Any OpenAI-compatible model.** lxa speaks Chat Completions and Responses, with
-  thinking levels and preserved thinking. It has been used with DeepSeek V4.1 Flash and
-  with a model served locally. Sessions are named by a model
-  after the first turn, and the cost of each session is shown as it runs.
+- **Your providers, your plans.** lxa speaks Chat Completions and Responses, with
+  thinking levels and preserved thinking. It has been used with DeepSeek V4.1 Flash,
+  OpenAI's models through a ChatGPT plan (`lxa login chatgpt`, the same sign-in as
+  OpenAI's own agent, so use counts against the plan, not an API bill), Gemini 4 with an
+  API key (the thought signatures Gemini needs on tool calls are kept), and a model
+  served locally by Shifter. `/connect` adds a provider from inside a session: it takes
+  the key or the sign-in, then lists the models the provider offers today. A local
+  server's context size is read from the server. Sessions are named by a model after
+  the first turn, and the cost of each session is shown as it runs.
 
 ## Memory, measured
 
@@ -192,6 +197,19 @@ providers:
         thinking: { style: deepseek, default: high, preserve: true }
 ```
 
+Or add providers from inside a session with `/connect`, which writes the config for you:
+
+- **ChatGPT plan:** pick ChatGPT and sign in in the browser, or run `lxa login chatgpt`
+  first. The tokens are kept in the keyring; `lxa logout chatgpt` removes them.
+- **Gemini:** an API key from Google AI Studio. It is billed by Google Cloud, apart from a
+  Google AI subscription (the plans include some monthly Cloud credit). Google lets no
+  third-party agent sign in with a Gemini plan, so lxa does not offer that.
+- **OpenAI, DeepSeek, OpenRouter:** an API key.
+- **A server on this machine** (Shifter, vLLM, llama.cpp): its address.
+
+`/connect` stores a key you type in the GNOME keyring, never in the config, and ticks
+the models it recommends, Gemini 4 for Gemini.
+
 Then:
 
 | Command | Does |
@@ -201,6 +219,7 @@ Then:
 | `lxa -s ID` | open session ID |
 | `lxa run PROMPT…` | run a prompt without the screen, until every agent waits for you |
 | `lxa sessions`, `lxa search QUERY…` | list sessions; search all their history |
+| `lxa login chatgpt`, `lxa logout chatgpt` | sign in with a ChatGPT plan, or forget it |
 | `lxa config check` | report unknown keys, bad values and missing API keys |
 
 In the session, the most-used keys are:
@@ -215,8 +234,9 @@ In the session, the most-used keys are:
 | Tab | the next primary agent (build, plan) |
 | Ctrl+C twice | quit; everything resumes with `lxa -c` |
 
-Type `/` for the commands: `/new`, `/resume`, `/model`, `/thinking`, `/agent`,
-`/compact`, `/stop`, `/title`, `/rename`, `/details`, `/help` and `/quit`.
+Type `/` for the commands: `/new`, `/resume`, `/model`, `/connect`, `/thinking`,
+`/agent`, `/prompt`, `/copy`, `/save`, `/compact`, `/stop`, `/title`, `/rename`, `/undo`,
+`/redo`, `/timeline`, `/details`, `/help` and `/quit`.
 
 ## How it is built
 
@@ -232,7 +252,7 @@ flowchart LR
         rt -- events --> bus --> ui
         ui -- "submit, interrupt" --> rt
     end
-    rt -->|"HTTPS + SSE"| model["Model<br/>DeepSeek, local server"]
+    rt -->|"HTTPS + SSE"| model["Model<br/>DeepSeek, ChatGPT, Gemini,<br/>local server"]
     rt --> db[("SQLite<br/>entries, FTS5, inbox")]
     ui -->|reads history| db
 ```
@@ -266,7 +286,7 @@ nothing. The design, with every decision and its reasons, is in
 
 ## Not done yet
 
-The timeline (walk back, revert files and messages, fork a session), a search dialog in
-the screen, settings and theme pickers, `@file` completion, editing the prompt in
+Putting files back when `/undo` or `/timeline` goes back (they rewind the conversation
+only), forking a session, a search dialog in the screen, settings and theme pickers, `@file` completion, editing the prompt in
 `$EDITOR`, and selecting text by dragging. The design
 describes each.
