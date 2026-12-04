@@ -870,7 +870,16 @@ compaction:
   keep: 15000         # tokens of recent conversation kept verbatim
   prune: true         # first try leaving old tool outputs out of the request
   model: ""           # a model ref to summarize with; empty = the agent's own model (uses its cache)
+  variant: ""         # the agent's own model with this variant, e.g. a lower thinking level
 ```
+
+`variant` is the usual choice: the same model, so the same prompt cache, with a different
+thinking level for the summary. For example, Qwen's `no-thinking` or `low`, or DeepSeek or
+an OpenAI model at a lower `reasoning_effort`. A variant only changes request parameters,
+not the messages. With Qwen, `enable_thinking: false` changes only the end of the rendered
+prompt, so the cached prefix still matches. If both are set, `model` wins and `variant`
+applies to it. `/compact` takes the same as options: `/compact --variant no-thinking
+[instructions]`.
 
 Setting `model` to a cloud model would send a local session's text to that provider, so
 `lxa config check` warns when a local provider's agents compact with a remote model.
