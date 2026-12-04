@@ -13,6 +13,12 @@ itself two limits: under **50 MB** for normal use, and never more than **100 MB*
 with twenty subagents running at once. The [measurements](#memory-measured) below show
 it stays within both.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lxa-summary-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lxa-summary-light.svg">
+  <img alt="lxa against OpenCode 2.4.4: a 3.1 MB executable against 266.8 MB (532.4 MB installed); 13.0 MB at start, 25.2 MB over a real DeepSeek session and 94.5 MB with 20 subagents, against OpenCode's 410 MB idle" src="lexell/docs/charts/lxa-summary-light.svg">
+</picture>
+
 | | lxa |
 |---|---|
 | At start | 12.9 MB |
@@ -20,6 +26,10 @@ it stays within both.
 | 200 scripted turns, with compaction | levels off at 28–30 MB |
 | 20 subagents at once, each making 60 tool calls | 94.5 MB peak |
 | OpenCode 2.4.4, for comparison: idle a minute after start, no prompt yet | about 410 MB |
+
+On disk, lxa is a 3.1 MB executable. OpenCode 2.4.4's executable is 266.8 MB, and its
+install is 532.4 MB. lxa uses the system's OpenSSL, SQLite and zstd, which aren't
+counted here.
 
 ---
 
