@@ -37,13 +37,18 @@ fn sections(): []str {
 
 // ---- the request view
 
-// One entry as the view sees it.
+// One entry as the view sees it. Its part moves into the request's turns
+// when the view is built; its size stays for the estimates.
 type Item = record {
     seq: int
     entry: int
     role: lxa_core.Role
     part: lxa_core.Part
+    chars: int
     prompt: bool       // a user's prompt or a delivered message: where an exchange starts
+    interrupted: bool  // an assistant part cut off by an interrupt or a dropped stream
+    result: bool
+    summary: bool
 }
 
 pub type View = record {
@@ -51,9 +56,10 @@ pub type View = record {
     pub tokens: int          // about chars/4 of the request, system prompt included
     pub segment: int
     pub summarized: bool     // the segment opens with a summary
-    items: []Item
-    callLines: []str         // "id\tread src/x.lxl" for the stubs of pruned outputs
+    items: []Item            // parts moved out: sizes only
 }
+
+pub const INTERRUPTED_NOTE = "(your previous reply was interrupted)"
 
 fn bookkeeping(p: &lxa_core.Part): bool {
     return match p {
@@ -74,50 +80,67 @@ fn charsOf(p: &lxa_core.Part): int {
     }
 }
 
-fn item(e: &lxa_core.Entry): Item {
+fn item(var e: lxa_core.Entry): Item {
     let prompt = e.role == lxa_core.Role.User && match &e.part {
         lxa_core.Part.Text(_) { true }
         lxa_core.Part.Message(_, _) { true }
         else { false }
     }
-    return Item{seq: e.seq, entry: e.id, role: e.role, part: e.part.clone(), prompt: prompt}
+    let part = replace(mut &e.part, lxa_core.Part.Text(""))
+    let n = charsOf(&part)
+    let res = isResult(&part)
+    let sum = match &part {
+        lxa_core.Part.Summary(_) { true }
+        else { false }
+    }
+    return Item{seq: e.seq, entry: e.id, role: e.role, part: part, chars: n, prompt: prompt,
+        interrupted: e.role == lxa_core.Role.Assistant && e.status == "interrupted", result: res, summary: sum}
 }
 
 // The items of the agent's current request, before pruning: the summary,
 // the tail, the note, then the segment's own entries.
 fn items(db: &sqlite.Db, agent: int, prunedBefore: mut &int): Result[[]Item, lxa_store.Error] {
-    let es = try lxa_store.segmentEntries(db, agent)
+    var es = try lxa_store.segmentEntries(db, agent)
     var out: []Item = []
     var start = 0
+    var summary = false
     if len(es) > 0 {
         match &es[0].part {
-            lxa_core.Part.Summary(_) {
-                let data = try lxa_store.entryData(db, es[0].id)
-                let tail = match data.get("tail_seq") { Some(v) { v.asInt().unwrapOr(0) } None { 0 } }
-                let note = match data.get("note") { Some(v) { v.asStr().unwrapOr("") } None { "" } }
-                append(mut &out, item(&es[0]))
-                if tail > 0 && tail < es[0].seq {
-                    for e in try lxa_store.rangeEntries(db, agent, tail, es[0].seq - 1) {
-                        if bookkeeping(&e.part) { continue }
-                        match &e.part {
-                            lxa_core.Part.Summary(_) { continue }
-                            else {}
-                        }
-                        if e.role == lxa_core.Role.Note { continue }
-                        append(mut &out, item(&e))
-                    }
-                }
-                if len(note) > 0 {
-                    append(mut &out, Item{seq: es[0].seq, entry: es[0].id, role: lxa_core.Role.User,
-                        part: lxa_core.Part.Message{from: "lxa", text: note}, prompt: false})
-                }
-                start = 1
-            }
+            lxa_core.Part.Summary(_) { summary = true }
             else {}
         }
     }
-    for i in start..len(es) {
-        let e = &es[i]
+    if summary {
+        let sid = es[0].id
+        let sseq = es[0].seq
+        let data = try lxa_store.entryData(db, sid)
+        let tail = match data.get("tail_seq") { Some(v) { v.asInt().unwrapOr(0) } None { 0 } }
+        let note = match data.get("note") { Some(v) { v.asStr().unwrapOr("") } None { "" } }
+        let first = replace(mut &es[0], lxa_core.Entry{id: 0, agent: 0, segment: 0, seq: 0, created: 0,
+            role: lxa_core.Role.Note, status: "", part: lxa_core.Part.Text("")})
+        append(mut &out, item(first))
+        if tail > 0 && tail < sseq {
+            for e in try lxa_store.rangeEntries(db, agent, tail, sseq - 1) {
+                if bookkeeping(&e.part) || e.role == lxa_core.Role.Note { continue }
+                match &e.part {
+                    lxa_core.Part.Summary(_) { continue }
+                    else {}
+                }
+                append(mut &out, item(e))
+            }
+        }
+        if len(note) > 0 {
+            let part = lxa_core.Part.Message{from: "lxa", text: note}
+            let n = charsOf(&part)
+            append(mut &out, Item{seq: sseq, entry: sid, role: lxa_core.Role.User, part: part, chars: n, prompt: false,
+                interrupted: false, result: false, summary: false})
+        }
+        start = 1
+    }
+    var i = 0
+    for e in es {
+        i += 1
+        if i <= start { continue }
         match &e.part {
             lxa_core.Part.Compaction(kind, _) {
                 if kind == "pruned" {
@@ -146,9 +169,17 @@ pub fn view(db: &sqlite.Db, agent: int, system: &str, preserve: bool, pruneBefor
     return Ok(build(its, system, preserve, pb, seg))
 }
 
-fn build(its: []Item, system: &str, preserve: bool, pruneBefore: int, seg: int): View {
+fn take(its: mut &[]Item, i: int): lxa_core.Part { return replace(mut &its[i].part, lxa_core.Part.Text("")) }
+
+fn build(var its: []Item, system: &str, preserve: bool, pruneBefore: int, seg: int): View {
     var lastPrompt = -1
-    for i in 0..len(its) { if its[i].prompt { lastPrompt = i } }
+    var lastAsst = -1
+    for i in 0..len(its) {
+        if its[i].prompt { lastPrompt = i }
+        if its[i].role == lxa_core.Role.Assistant { lastAsst = its[i].seq }
+    }
+    // Results the model has not answered yet are never pruned (K27).
+    let pb = if pruneBefore > lastAsst { lastAsst } else { pruneBefore }
     var lines: []str = []
     for it in &its {
         match &it.part {
@@ -156,32 +187,32 @@ fn build(its: []Item, system: &str, preserve: bool, pruneBefore: int, seg: int):
             else {}
         }
     }
-    var v = View{turns: [], tokens: len(system) / 4, segment: seg, summarized: false, items: [], callLines: []}
-    // Results by call, so each assistant turn is followed by its results.
+    var v = View{turns: [], tokens: len(system) / 4, segment: seg, summarized: false, items: []}
     var used = array(len(its), false)
+    var afterInterrupt = false
     var i = 0
     while i < len(its) {
         if used[i] {
             i += 1
             continue
         }
-        let it = &its[i]
-        let old = pruneBefore > 0 && it.seq < pruneBefore
-        if it.role == lxa_core.Role.Assistant {
+        if its[i].role == lxa_core.Role.Assistant {
             var parts: []lxa_core.Part = []
             var calls: []str = []
             var j = i
             while j < len(its) && its[j].role == lxa_core.Role.Assistant {
-                let jold = pruneBefore > 0 && its[j].seq < pruneBefore
-                match &its[j].part {
+                let jold = pb > 0 && its[j].seq < pb
+                if its[j].interrupted { afterInterrupt = true }
+                let p = take(mut &its, j)
+                match p {
                     lxa_core.Part.Reasoning(t) {
-                        if (preserve || j > lastPrompt) && !jold { append(mut &parts, lxa_core.Part.Reasoning(t.clone())) }
+                        if (preserve || j > lastPrompt) && !jold { append(mut &parts, lxa_core.Part.Reasoning(t)) }
                     }
                     lxa_core.Part.ToolCall(id, name, args) {
                         append(mut &calls, id.clone())
-                        append(mut &parts, lxa_core.Part.ToolCall{id: id.clone(), name: name.clone(), args: args.clone()})
+                        append(mut &parts, lxa_core.Part.ToolCall{id: id, name: name, args: args})
                     }
-                    lxa_core.Part.Text(t) { append(mut &parts, lxa_core.Part.Text(t.clone())) }
+                    lxa_core.Part.Text(t) { append(mut &parts, lxa_core.Part.Text(t)) }
                     else {}
                 }
                 used[j] = true
@@ -191,25 +222,29 @@ fn build(its: []Item, system: &str, preserve: bool, pruneBefore: int, seg: int):
             if len(calls) > 0 {
                 var results: []lxa_core.Part = []
                 for c in &calls {
-                    var found = false
+                    var found = -1
                     for k in j..len(its) {
                         if used[k] { continue }
                         match &its[k].part {
-                            lxa_core.Part.ToolResult(id, out, isErr) {
-                                if id == c {
-                                    let kold = pruneBefore > 0 && its[k].seq < pruneBefore
-                                    let text = if kold { stub(&lines, id, out, its[k].entry) } else { out.clone() }
-                                    append(mut &results, lxa_core.Part.ToolResult{id: id.clone(), output: text, isError: isErr})
-                                    used[k] = true
-                                    found = true
-                                }
-                            }
+                            lxa_core.Part.ToolResult(id, _, _) { if id == c { found = k } }
                             else {}
                         }
-                        if found { break }
+                        if found >= 0 { break }
                     }
-                    if !found {
+                    if found < 0 {
                         append(mut &results, lxa_core.Part.ToolResult{id: c.clone(), output: "(no result: the call did not finish)", isError: true})
+                        continue
+                    }
+                    let kold = pb > 0 && its[found].seq < pb
+                    let entry = its[found].entry
+                    let p = take(mut &its, found)
+                    used[found] = true
+                    match p {
+                        lxa_core.Part.ToolResult(id, out, isErr) {
+                            let text = if kold { stub(&lines, &id, &out, entry) } else { out }
+                            append(mut &results, lxa_core.Part.ToolResult{id: id, output: text, isError: isErr})
+                        }
+                        else {}
                     }
                 }
                 addTurn(mut &v, lxa_core.Role.Tool, results)
@@ -218,18 +253,27 @@ fn build(its: []Item, system: &str, preserve: bool, pruneBefore: int, seg: int):
             continue
         }
         // A result whose call is not in the view (cut off by a tail): leave it out.
-        match &it.part {
-            lxa_core.Part.ToolResult(_, _, _) {
-                i += 1
-                continue
-            }
-            lxa_core.Part.Summary(t) { v.summarized = true }
-            else {}
+        if its[i].result {
+            used[i] = true
+            i += 1
+            continue
         }
         var parts: []lxa_core.Part = []
         var j = i
-        while j < len(its) && its[j].role != lxa_core.Role.Assistant && !isResult(&its[j].part) {
-            if !used[j] { append(mut &parts, its[j].part.clone()) }
+        while j < len(its) && its[j].role != lxa_core.Role.Assistant && !its[j].result {
+            if !used[j] {
+                if its[j].prompt && afterInterrupt {
+                    // The reply before was cut off; it goes back as it was (K23).
+                    append(mut &parts, lxa_core.Part.Text(INTERRUPTED_NOTE))
+                    afterInterrupt = false
+                }
+                let p = take(mut &its, j)
+                match &p {
+                    lxa_core.Part.Summary(_) { v.summarized = true }
+                    else {}
+                }
+                append(mut &parts, p)
+            }
             used[j] = true
             j += 1
         }
@@ -237,7 +281,6 @@ fn build(its: []Item, system: &str, preserve: bool, pruneBefore: int, seg: int):
         i = j
     }
     v.items = its
-    v.callLines = lines
     return v
 }
 
@@ -271,7 +314,7 @@ fn stub(lines: &[]str, id: &str, out: &str, entry: int): str {
 pub fn estimate(a: &lxa_store.Agent, v: &View): int {
     if a.promptTokens <= 0 { return v.tokens }
     var add = 0
-    for it in &v.items { if it.seq > a.promptSeq { add += charsOf(&it.part) / 4 } }
+    for it in &v.items { if it.seq > a.promptSeq { add += it.chars / 4 } }
     return a.promptTokens + add
 }
 
@@ -338,13 +381,10 @@ pub fn start(st: &lxa_store.Store, agent: int, r: &Request): Result[int, lxa_sto
 // The compaction a crash left unfinished: a compact_start in the current
 // segment with no end after it.
 pub fn unfinished(db: &sqlite.Db, agent: int): Result[Option[Request], lxa_store.Error] {
-    let es = try lxa_store.segmentEntries(db, agent)
     var open = 0
-    for e in &es {
-        match &e.part {
-            lxa_core.Part.Compaction(kind, _) { if kind == "compact_start" { open = e.id } else { open = 0 } }
-            else {}
-        }
+    for e in try lxa_store.segmentMeta(db, agent) {
+        if e.kind == "compact_start" { open = e.id }
+        else if e.kind == "pruned" || e.kind == "compact_cancelled" || e.kind == "summary" { open = 0 }
     }
     if open == 0 { return Ok(None) }
     let d = try lxa_store.entryData(db, open)
@@ -382,22 +422,23 @@ fn cuts(v: &View, keep: int): []int {
     var acc = 0
     var pruneAt = 0
     var tailAt = 0
+    var stepAt = 0
     var last = 0
     for it in &v.items { if it.seq > last { last = it.seq } }
     var i = len(v.items) - 1
     while i >= 0 {
         let it = &v.items[i]
-        match &it.part {
-            lxa_core.Part.Summary(_) { break }
-            else {}
-        }
-        acc += charsOf(&it.part) / 4
+        if it.summary { break }
+        acc += it.chars / 4
         if acc <= keep {
             pruneAt = it.seq
             if it.prompt { tailAt = it.seq }
+            // An assistant step (a reply and its results) that starts here (K8).
+            if it.role == lxa_core.Role.Assistant && (i == 0 || v.items[i - 1].role != lxa_core.Role.Assistant) { stepAt = it.seq }
         }
         i -= 1
     }
+    if tailAt == 0 { tailAt = stepAt }
     if tailAt == 0 { tailAt = last + 1 }
     return [pruneAt, tailAt]
 }
@@ -415,7 +456,7 @@ pub fn run(st: &lxa_store.Store, j: &Job, p: &lxa_core.Provider, onTokens: &fn(i
     let fullTokens = full.tokens
     let summarized = full.summarized
     var tailTokens = 0
-    for it in &full.items { if it.seq >= c[1] { tailTokens += charsOf(&it.part) / 4 } }
+    for it in &full.items { if it.seq >= c[1] { tailTokens += it.chars / 4 } }
     var cur = full
     if j.prune && c[0] > 0 {
         let pruned = match st.use(fn(db: &sqlite.Db): Result[View, lxa_store.Error] { return view(db, j.agent, &j.system, j.preserve, c[0]) }) {

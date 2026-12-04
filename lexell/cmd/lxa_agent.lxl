@@ -573,8 +573,7 @@ type Call = record {
 
 fn outstanding(db: &sqlite.Db, agent: int): Result[[]Call, lxa_store.Error] {
     var out: []Call = []
-    for e in try lxa_store.segmentEntries(db, agent) {
-        if e.status != "pending" && e.status != "running" { continue }
+    for e in try lxa_store.openCalls(db, agent) {
         match &e.part {
             lxa_core.Part.ToolCall(id, name, args) {
                 append(mut &out, Call{entry: e.id, id: id.clone(), name: name.clone(), args: args.clone(), status: e.status.clone()})
@@ -598,21 +597,12 @@ fn commitOut(db: &sqlite.Db, agent: int, c: &Call, o: &lxa_tools.Out, status: &s
     return Ok(id)
 }
 
-fn isPrompt(e: &lxa_core.Entry): bool {
-    if e.role != lxa_core.Role.User { return false }
-    return match &e.part {
-        lxa_core.Part.Text(_) { true }
-        lxa_core.Part.Message(_, _) { true }
-        else { false }
-    }
+fn isPrompt(e: &lxa_store.Meta): bool {
+    return e.role == lxa_core.Role.User && (e.kind == "text" || e.kind == "message")
 }
 
-fn bookkeeping(e: &lxa_core.Entry): bool {
-    if e.role == lxa_core.Role.Note { return true }
-    return match &e.part {
-        lxa_core.Part.Compaction(_, _) { true }
-        else { false }
-    }
+fn bookkeeping(e: &lxa_store.Meta): bool {
+    return e.role == lxa_core.Role.Note || e.kind == "compact_start" || e.kind == "pruned" || e.kind == "compact_cancelled"
 }
 
 // The agent's next step, from the store (the resume table, design 5).
@@ -686,7 +676,7 @@ fn (rt: &Runtime) decide(agent: int): Result[Step, lxa_store.Error] {
             return Ok(Step.Nothing)
         }
         if a.state == lxa_core.AgentState.Waiting { try lxa_store.setState(db, agent, lxa_core.AgentState.Running) }
-        let es = try lxa_store.segmentEntries(db, agent)
+        let es = try lxa_store.segmentMeta(db, agent)
         var last = -1
         for i in 0..len(es) { if !bookkeeping(&es[i]) { last = i } }
         if last < 0 {
@@ -698,13 +688,10 @@ fn (rt: &Runtime) decide(agent: int): Result[Step, lxa_store.Error] {
         }
         // A summary opens the segment: what came before it decides.
         var lastRole = es[last].role
-        match &es[last].part {
-            lxa_core.Part.Summary(_) {
-                let r = try lxa_store.queryText(db, "SELECT role FROM entry WHERE agent_id = ? AND seq < ? AND role != 'note' " +
-                    "AND kind != 'summary' ORDER BY seq DESC LIMIT 1", &[sqlite.Value.Int(agent), sqlite.Value.Int(es[last].seq)])
-                lastRole = lxa_core.parseRole(&r)
-            }
-            else {}
+        if es[last].kind == "summary" {
+            let r = try lxa_store.queryText(db, "SELECT role FROM entry WHERE agent_id = ? AND seq < ? AND role != 'note' " +
+                "AND kind != 'summary' ORDER BY seq DESC LIMIT 1", &[sqlite.Value.Int(agent), sqlite.Value.Int(es[last].seq)])
+            lastRole = lxa_core.parseRole(&r)
         }
         if lastRole == lxa_core.Role.Assistant {
             // The turn ended with a final answer: the prompts queued for its end.
@@ -729,22 +716,17 @@ fn (rt: &Runtime) decide(agent: int): Result[Step, lxa_store.Error] {
 // A subagent's report: its last answer's text, or why it stopped.
 fn report(db: &sqlite.Db, agent: int): Result[str, lxa_store.Error] {
     let a = try lxa_store.agentRow(db, agent)
-    let es = try lxa_store.segmentEntries(db, agent)
+    // The last answer's text, if it came after the last prompt.
+    let lastPrompt = try lxa_store.queryInt(db, "SELECT coalesce(max(seq), 0) FROM entry WHERE agent_id = ? AND role = 'user' " +
+        "AND kind IN ('text', 'message')", &[sqlite.Value.Int(agent)])
+    let id = try lxa_store.queryInt(db, "SELECT coalesce(max(id), 0) FROM entry WHERE agent_id = ? AND role = 'assistant' " +
+        "AND kind = 'text' AND seq > ? AND data != '{\"type\":\"text\",\"text\":\"\"}'", &[sqlite.Value.Int(agent), sqlite.Value.Int(lastPrompt)])
     var text = ""
-    var i = len(es) - 1
-    while i >= 0 {
-        if es[i].role == lxa_core.Role.Assistant {
-            match &es[i].part {
-                lxa_core.Part.Text(t) {
-                    text = t.clone()
-                    break
-                }
-                else {}
-            }
-        } else if isPrompt(&es[i]) {
-            break
+    if id > 0 {
+        match lxa_store.decodePart(&(try lxa_store.queryText(db, "SELECT data FROM entry WHERE id = ?", &[sqlite.Value.Int(id)]))) {
+            lxa_core.Part.Text(t) { text = t }
+            else {}
         }
-        i -= 1
     }
     if a.state == lxa_core.AgentState.Failed { return Ok(a.label + " failed" + if len(a.draft) > 0 { ": " + a.draft } else { "" }) }
     if a.state == lxa_core.AgentState.Stopped { return Ok(a.label + " was " + INTERRUPTED) }
@@ -977,7 +959,7 @@ fn streamTask(j: StreamJob): Done {
 }
 
 // Steps taken in this turn: the replies since the last prompt.
-fn stepsTaken(es: &[]lxa_core.Entry): int {
+fn stepsTaken(es: &[]lxa_store.Meta): int {
     var n = 0
     var prev = false
     for e in es {
@@ -996,7 +978,7 @@ fn (rt: &Runtime) request(agent: int, ctx: mut &Ctx): bool {
         Err(e) { return rt.failed(agent, &e) }
     }
     let ir = rt.store.indexReasoning
-    let es = match rt.store.use(fn(db: &sqlite.Db): Result[[]lxa_core.Entry, lxa_store.Error] { return lxa_store.segmentEntries(db, agent) }) {
+    let es = match rt.store.use(fn(db: &sqlite.Db): Result[[]lxa_store.Meta, lxa_store.Error] { return lxa_store.segmentMeta(db, agent) }) {
         Ok(e) { e }
         Err(e) { return rt.failed(agent, &("store: " + e.toStr())) }
     }
@@ -1007,10 +989,21 @@ fn (rt: &Runtime) request(agent: int, ctx: mut &Ctx): bool {
     if taken >= su.rec.steps {
         toolNames = []
         var noted = false
-        if len(es) > 0 {
-            match &es[len(es) - 1].part {
-                lxa_core.Part.Message(f, _) { noted = f == "lxa" }
-                else {}
+        if len(es) > 0 && es[len(es) - 1].kind == "message" {
+            let lastId = es[len(es) - 1].id
+            match rt.store.entry(lastId) {
+                Ok(o) {
+                    match o {
+                        Some(en) {
+                            match &en.part {
+                                lxa_core.Part.Message(f, _) { noted = f == "lxa" }
+                                else {}
+                            }
+                        }
+                        None {}
+                    }
+                }
+                Err(_) {}
             }
         }
         if !noted {
@@ -1019,7 +1012,7 @@ fn (rt: &Runtime) request(agent: int, ctx: mut &Ctx): bool {
             return true
         }
     }
-    let v = match rt.store.use(fn(db: &sqlite.Db): Result[lxa_compact.View, lxa_store.Error] {
+    var v = match rt.store.use(fn(db: &sqlite.Db): Result[lxa_compact.View, lxa_store.Error] {
         return lxa_compact.view(db, agent, &su.rec.system, su.res.preserve, 0)
     }) {
         Ok(v) { v }
@@ -1045,7 +1038,7 @@ fn (rt: &Runtime) request(agent: int, ctx: mut &Ctx): bool {
         }
         let partial = task.shared(Partial{text: "", reasoning: ""})
         rt.bus.publish(lxa_core.Event.Activity{agent: agent, text: "Waiting for the model"})
-        let job = StreamJob{prov: prov, model: su.res.model.clone(), system: su.rec.system.clone(), turns: v.turns.clone(),
+        let job = StreamJob{prov: prov, model: su.res.model.clone(), system: su.rec.system.clone(), turns: replace(mut &v.turns, []),
             tools: tools.clone(), params: su.res.params.clone(), partial: partial.share(), store: rt.store.share(),
             bus: rt.bus.share(), agent: agent}
         var jobs = [job]
@@ -1087,6 +1080,7 @@ fn (rt: &Runtime) request(agent: int, ctx: mut &Ctx): bool {
                         }
                         if e.status == 401 && !ctx.reread && len(rt.options().script) == 0 {
                             ctx.reread = true
+                            if !rt.reload(agent, &su, mut &v) { return false }
                             continue
                         }
                         if e.retryAfterMs >= 0 && attempt < RETRIES {
@@ -1099,6 +1093,7 @@ fn (rt: &Runtime) request(agent: int, ctx: mut &Ctx): bool {
                             let why = if e.status > 0 { $" ({e.status})" } else { "" }
                             rt.bus.publish(lxa_core.Event.Activity{agent: agent, text: $"retrying ({attempt}/{RETRIES}) in {secs} s{why}"})
                             if !rt.pause(agent, wait) { return false }
+                            if !rt.reload(agent, &su, mut &v) { return false }
                             continue
                         }
                         rt.fail(agent, &e.msg)
@@ -1118,6 +1113,19 @@ fn (rt: &Runtime) request(agent: int, ctx: mut &Ctx): bool {
         }
     }
     return false
+}
+
+// The request's turns again, for a retry (they moved into the last attempt).
+fn (rt: &Runtime) reload(agent: int, su: &Setup, v: mut &lxa_compact.View): bool {
+    match rt.store.use(fn(db: &sqlite.Db): Result[lxa_compact.View, lxa_store.Error] {
+        return lxa_compact.view(db, agent, &su.rec.system, su.res.preserve, 0)
+    }) {
+        Ok(nv) {
+            v = nv
+            return true
+        }
+        Err(e) { return rt.failed(agent, &("store: " + e.toStr())) }
+    }
 }
 
 // Sleeps ms unless agent is stopped first; false when it was.
