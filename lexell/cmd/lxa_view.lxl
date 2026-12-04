@@ -1,0 +1,515 @@
+// lxa_view: one agent's transcript as the TUI shows it (design/lxa.md 7.7,
+// 7.8). It turns the store's entries into items for lib/tui_scroll and
+// draws each one: prompts behind a rail in the agent's colour, replies as
+// Markdown, a tool call as one line with its status, and in the detailed
+// view the reasoning (dim) and each call's output (head and tail).
+//
+// Two views of the same items (Ctrl+O): SUMMARY hides reasoning and tool
+// output, DETAILED shows everything. A reply still streaming is a live item
+// at the end, changed by the bus's Text and Reasoning events and dropped
+// when the reply is committed. The store stays the truth: an item keeps at
+// most OUTPUT_KEEP bytes of a tool's output (head and tail).
+import "tui"
+import "tui_text"
+import "json"
+import "strings"
+import "./lxa_core"
+import "./lxa_store"
+
+pub const SUMMARY = 0
+pub const DETAILED = 1
+
+// Bytes of a tool's output an item keeps: the head and the tail halves.
+const OUTPUT_KEEP = 16384
+// Output lines the detailed view shows: the first HEAD_LINES and the last TAIL_LINES.
+const HEAD_LINES = 8
+const TAIL_LINES = 4
+// A prompt longer than this many lines shows its first PROMPT_HEAD in the summary view.
+const PROMPT_LINES = 12
+const PROMPT_HEAD = 8
+
+pub type Kind = value closed { Prompt; Text; Reasoning; Call; Message; Note; Divider; Mark }
+
+pub type Item = record {
+    pub id: int          // the entry's id; the live reply is -1 (reasoning) and -2 (text)
+    pub kind: Kind
+    pub text: str        // a prompt, reply, reasoning, message or note; a summary
+    pub from: str        // a message's sender
+    pub tool: str        // a call's tool
+    pub call: str        // a call's id
+    pub line: str        // a call's one line ("bash: git status")
+    pub args: str        // a call's arguments as JSON
+    pub output: str      // a call's output (cut to OUTPUT_KEEP)
+    pub status: str      // the entry's status: a call's pending, running, done, failed, interrupted
+    pub isError: bool
+    pub hasResult: bool
+    pub version: int
+}
+
+pub type Transcript = record {
+    pub theme: tui.Theme
+    pub color: tui.Rgb               // the agent's colour: the prompt rail
+    pub view: int
+    items: []Item
+    calls: FastMap[str, int]         // call id -> item
+    seen: FastMap[int, int]          // entry id -> item (results are folded into their call)
+    shown: []int                     // the items the view shows
+    msgNo: []int                     // per shown item: its message number
+    messages: int
+    liveText: str
+    liveReasoning: str
+    liveVersion: int
+    pub lastSeq: int                 // the highest seq added: sync reads the entries after it
+    // Streamed text is taken only between a request's start and its reply
+    // being committed: the store can be read ahead of the bus, and text
+    // events that arrive after their reply was read are dropped.
+    pub liveOpen: bool
+    lastReply: int                   // the seq of the last assistant entry added
+}
+
+pub fn newTranscript(th: &tui.Theme, color: tui.Rgb, view: int): Transcript {
+    return Transcript{theme: th.clone(), color: color, view: view, items: [], calls: newFastMap(), seen: newFastMap(),
+        shown: [], msgNo: [], messages: 0, liveText: "", liveReasoning: "", liveVersion: 0, lastSeq: 0, liveOpen: false, lastReply: 0}
+}
+
+// ---- building from entries
+
+// Adds a committed entry (in order). A tool result is folded into its call.
+// An entry already added is changed in place (its status may have moved).
+pub fn (t: mut &Transcript) add(e: &lxa_core.Entry) {
+    if e.seq > t.lastSeq { t.lastSeq = e.seq }
+    if t.seen.has(&e.id) {
+        let i = t.seen.getOr(&e.id, 0)
+        if t.items[i].status != e.status {
+            t.items[i].status = e.status.clone()
+            t.items[i].version += 1
+        }
+        return
+    }
+    match e.part {
+        lxa_core.Part.ToolResult(id, output, isError) {
+            if t.calls.has(id) {
+                let i = t.calls.getOr(id, 0)
+                t.items[i].output = keep(output)
+                t.items[i].isError = isError
+                t.items[i].hasResult = true
+                if e.status == "interrupted" { t.items[i].status = e.status.clone() }
+                t.items[i].version += 1
+                t.seen.put(e.id, i)
+            }
+            return
+        }
+        else {}
+    }
+    var it = Item{id: e.id, kind: Kind.Note, text: "", from: "", tool: "", call: "", line: "", args: "", output: "",
+        status: e.status.clone(), isError: false, hasResult: false, version: 0}
+    match e.part {
+        lxa_core.Part.Text(s) {
+            if e.role == lxa_core.Role.User {
+                it.kind = Kind.Prompt
+            } else if e.role == lxa_core.Role.Assistant {
+                it.kind = Kind.Text
+            }
+            it.text = s.clone()
+        }
+        lxa_core.Part.Reasoning(s) {
+            it.kind = Kind.Reasoning
+            it.text = s.clone()
+        }
+        lxa_core.Part.ToolCall(id, name, args) {
+            it.kind = Kind.Call
+            it.call = id.clone()
+            it.tool = name.clone()
+            it.args = args.clone()
+            it.line = lxa_store.callLine(name, args)
+        }
+        lxa_core.Part.Message(from, text) {
+            it.kind = if from == "user" { Kind.Prompt } else { Kind.Message }
+            it.from = from.clone()
+            it.text = text.clone()
+        }
+        lxa_core.Part.Summary(s) {
+            it.kind = Kind.Divider
+            it.text = s.clone()
+        }
+        lxa_core.Part.Compaction(k, s) {
+            it.kind = Kind.Mark
+            it.text = if len(s) > 0 { k + ": " + s } else { k.clone() }
+        }
+        else {}
+    }
+    if (it.kind == Kind.Text || it.kind == Kind.Reasoning) && len(strings.trim(&it.text)) == 0 && e.status != "interrupted" {
+        return
+    }
+    let idx = len(t.items)
+    if it.kind == Kind.Call { t.calls.put(it.call.clone(), idx) }
+    t.seen.put(e.id, idx)
+    // A committed reply replaces what streamed.
+    if e.role == lxa_core.Role.Assistant {
+        t.clearLive()
+        t.liveOpen = false
+        if e.seq > t.lastReply { t.lastReply = e.seq }
+    }
+    append(mut &t.items, it)
+    if visible(t.items[idx].kind, t.view) { t.show(idx) }
+}
+
+fn keep(s: &str): str {
+    if len(s) <= OUTPUT_KEEP { return s.clone() }
+    let half = OUTPUT_KEEP / 2
+    return lxa_store.cutUtf8(s, half) + "\n[…]\n" + tailUtf8(s, half)
+}
+
+fn tailUtf8(s: &str, n: int): str {
+    var k = len(s) - n
+    if k < 0 { k = 0 }
+    while k < len(s) && (s[k] & 0xC0) == 0x80 { k += 1 }
+    return s[k..len(s)].clone()
+}
+
+fn visible(k: Kind, view: int): bool {
+    if view == DETAILED { return true }
+    return k != Kind.Reasoning && k != Kind.Mark
+}
+
+fn (t: mut &Transcript) show(idx: int) {
+    let k = t.items[idx].kind
+    // A message is a prompt, or the reply that follows one (D15).
+    let prev = if len(t.shown) > 0 { t.items[t.shown[len(t.shown) - 1]].kind } else { Kind.Prompt }
+    if k == Kind.Prompt || len(t.shown) == 0 || prev == Kind.Prompt { t.messages += 1 }
+    append(mut &t.shown, idx)
+    append(mut &t.msgNo, t.messages)
+}
+
+// Switches between the summary and the detailed view.
+pub fn (t: mut &Transcript) setView(view: int) {
+    t.view = view
+    t.shown = []
+    t.msgNo = []
+    t.messages = 0
+    for i in 0..len(t.items) { if visible(t.items[i].kind, view) { t.show(i) } }
+}
+
+// The index (among shown items) of the item for entry id, or of the
+// nearest shown item before it; -1 when there is none.
+pub fn (t: &Transcript) shownIndexOf(id: int): int {
+    var best = -1
+    for i in 0..len(t.shown) {
+        if t.items[t.shown[i]].id <= id { best = i }
+    }
+    return best
+}
+
+// The entry id of the shown item i (live items: -1, -2).
+pub fn (t: &Transcript) entryId(i: int): int {
+    if i < len(t.shown) { return t.items[t.shown[i]].id }
+    return if i == len(t.shown) && len(t.liveReasoning) > 0 && t.view == DETAILED { -1 } else { -2 }
+}
+
+// A call's status as the bus reports it (ToolStarted, ToolFinished).
+pub fn (t: mut &Transcript) setCallStatus(call: &str, status: &str) {
+    if !t.calls.has(call) { return }
+    let i = t.calls.getOr(call, 0)
+    if t.items[i].status == status { return }
+    t.items[i].status = status.clone()
+    t.items[i].version += 1
+}
+
+pub fn (t: &Transcript) itemCount(): int { return len(t.items) }
+
+// The prompts of the user, newest last, for the timeline: (entry id, text).
+pub fn (t: &Transcript) prompts(): []Item {
+    var out: []Item = []
+    for it in &t.items { if it.kind == Kind.Prompt { append(mut &out, it.clone()) } }
+    return out
+}
+
+// ---- the live reply
+
+// A request starts (or starts again after a retry): its text streams in,
+// unless its reply, committed after seq after, has been read already.
+pub fn (t: mut &Transcript) openLive(after: int) {
+    t.clearLive()
+    t.liveOpen = t.lastReply <= after
+}
+
+pub fn (t: mut &Transcript) addText(s: &str) {
+    if !t.liveOpen { return }
+    t.liveText += s
+    t.liveVersion += 1
+}
+
+pub fn (t: mut &Transcript) addReasoning(s: &str) {
+    if !t.liveOpen { return }
+    t.liveReasoning += s
+    t.liveVersion += 1
+}
+
+pub fn (t: mut &Transcript) clearLive() {
+    if len(t.liveText) == 0 && len(t.liveReasoning) == 0 { return }
+    t.liveText = ""
+    t.liveReasoning = ""
+    t.liveVersion += 1
+}
+
+// The last line of the reasoning streaming now ("" when none): the summary
+// view's status line shows it.
+pub fn (t: &Transcript) reasoningLine(): str {
+    var s = strings.trim(&t.liveReasoning)
+    let nl = strings.lastIndexOf(&s, "\n")
+    if nl >= 0 { return strings.trim(&s[nl + 1..len(s)]) }
+    return s
+}
+
+pub fn (t: &Transcript) streaming(): bool { return len(t.liveText) > 0 || len(t.liveReasoning) > 0 }
+
+fn (t: &Transcript) liveCount(): int {
+    var n = 0
+    if len(t.liveReasoning) > 0 && t.view == DETAILED { n += 1 }
+    if len(t.liveText) > 0 { n += 1 }
+    return n
+}
+
+// ---- tui_scroll.Source
+
+pub fn (t: &Transcript) count(): int { return len(t.shown) + t.liveCount() }
+
+pub fn (t: &Transcript) id(i: int): int { return t.entryId(i) }
+
+pub fn (t: &Transcript) version(i: int): int {
+    if i < len(t.shown) { return t.items[t.shown[i]].version }
+    return t.liveVersion
+}
+
+pub fn (t: &Transcript) isPrompt(i: int): bool {
+    return i < len(t.shown) && t.items[t.shown[i]].kind == Kind.Prompt
+}
+
+pub fn (t: &Transcript) messageOf(i: int): int {
+    if i < len(t.shown) { return t.msgNo[i] }
+    return t.messageCount()
+}
+
+pub fn (t: &Transcript) messageCount(): int {
+    if t.liveCount() > 0 && (len(t.shown) == 0 || t.items[t.shown[len(t.shown) - 1]].kind == Kind.Prompt) {
+        return t.messages + 1
+    }
+    return t.messages
+}
+
+pub fn (t: &Transcript) render(i: int, width: int, view: int): []tui_text.Line {
+    var out: []tui_text.Line = []
+    if i >= len(t.shown) {
+        let k = i - len(t.shown)
+        let reasoningFirst = len(t.liveReasoning) > 0 && t.view == DETAILED
+        if reasoningFirst && k == 0 {
+            t.reasoning(&t.liveReasoning, width, mut &out)
+        } else {
+            t.reply(&t.liveText, width, mut &out)
+        }
+        append(mut &out, tui_text.newLine())
+        return out
+    }
+    let it = &t.items[t.shown[i]]
+    match it.kind {
+        Kind.Prompt { t.prompt(it, width, mut &out) }
+        Kind.Text {
+            t.reply(&it.text, width, mut &out)
+            if it.status == "interrupted" { append(mut &out, t.dimLine("  ⊘ interrupted")) }
+        }
+        Kind.Reasoning { t.reasoning(&it.text, width, mut &out) }
+        Kind.Call { t.call(it, width, mut &out) }
+        Kind.Message {
+            let th = &t.theme
+            var head = tui_text.plain("  ✉ ", tui.Style.fg(th.accent))
+            head.add(&(it.from + ": "), tui.Style.fg(th.accent).bold())
+            let body = tui_text.plain(&it.text, tui.Style.fg(th.text))
+            for l in tui_text.wrapWith(&body, width, &head, &tui_text.plain("    ", tui.PLAIN)) { append(mut &out, l) }
+        }
+        Kind.Note {
+            let body = tui_text.plain(&it.text, tui.Style.fg(t.theme.textMuted))
+            for l in tui_text.wrapWith(&body, width, &tui_text.plain("  · ", tui.Style.fg(t.theme.textMuted)),
+                &tui_text.plain("    ", tui.PLAIN)) { append(mut &out, l) }
+        }
+        Kind.Divider {
+            let label = " compacted: the conversation above is summarised "
+            let side = (width - tui.width(label)) / 2
+            let rule = if side > 1 { strings.repeat("─", side) } else { "" }
+            append(mut &out, tui_text.plain(&(rule + label + rule), tui.Style.fg(t.theme.textMuted)))
+            if t.view == DETAILED { t.reply(&it.text, width, mut &out) }
+        }
+        Kind.Mark { append(mut &out, t.dimLine(&("  · " + it.text))) }
+    }
+    // A call line sits close to the next one; everything else ends with a blank line.
+    if it.kind != Kind.Call || t.view == DETAILED || !t.nextIsCall(i) { append(mut &out, tui_text.newLine()) }
+    return out
+}
+
+fn (t: &Transcript) nextIsCall(i: int): bool {
+    return i + 1 < len(t.shown) && t.items[t.shown[i + 1]].kind == Kind.Call
+}
+
+fn (t: &Transcript) dimLine(s: &str): tui_text.Line { return tui_text.plain(s, tui.Style.fg(t.theme.textMuted)) }
+
+// A prompt: on the panel behind a rail in the agent's colour.
+fn (t: &Transcript) prompt(it: &Item, width: int, out: mut &[]tui_text.Line) {
+    let th = &t.theme
+    let bg = th.solidBg(th.backgroundPanel)
+    var rail = tui_text.plain("▌ ", tui.Style.of(t.color, bg))
+    rail.fill = bg
+    var pad = tui_text.plain("▌", tui.Style.of(t.color, bg))
+    pad.fill = bg
+    var text = it.text.clone()
+    var more = 0
+    if t.view == SUMMARY {
+        let lines = strings.split(&it.text, "\n")
+        if len(lines) > PROMPT_LINES {
+            more = len(lines) - PROMPT_HEAD
+            text = strings.join(&lines[0..PROMPT_HEAD], "\n")
+        }
+    }
+    var body = tui_text.plain(&tui_text.expandTabs(&text, 4), tui.Style.of(th.text, bg))
+    body.fill = bg
+    append(out, pad.clone())
+    for l in tui_text.wrapWith(&body, width, &rail, &rail) { append(out, l) }
+    if more > 0 {
+        var m = tui_text.plain(&$"… {more} more lines (ctrl+o)", tui.Style.of(th.textMuted, bg))
+        m.fill = bg
+        for l in tui_text.wrapWith(&m, width, &rail, &rail) { append(out, l) }
+    }
+    append(out, pad)
+}
+
+// A reply: Markdown two columns in.
+fn (t: &Transcript) reply(text: &str, width: int, out: mut &[]tui_text.Line) {
+    let ind = tui_text.plain("  ", tui.PLAIN)
+    for l in tui_text.markdown(text, width - 2, &t.theme) {
+        var x = ind.clone()
+        x.addLine(&l)
+        x.fill = l.fill
+        append(out, x)
+    }
+}
+
+fn (t: &Transcript) reasoning(text: &str, width: int, out: mut &[]tui_text.Line) {
+    let st = tui.Style.fg(t.theme.textMuted).italic()
+    let body = tui_text.plain(&strings.trim(text), st)
+    for l in tui_text.wrapWith(&body, width, &tui_text.plain("  ┊ ", tui.Style.fg(t.theme.textMuted)),
+        &tui_text.plain("  ┊ ", tui.Style.fg(t.theme.textMuted))) { append(out, l) }
+}
+
+// The mark of a call's status: ✓ done, ✗ failed, ⊘ interrupted, ◐ running, ○ waiting.
+pub fn (t: &Transcript) callMark(it: &Item): tui_text.Span {
+    let th = &t.theme
+    if it.hasResult {
+        if it.status == "interrupted" { return tui_text.span("⊘", tui.Style.fg(th.warning)) }
+        if it.isError { return tui_text.span("✗", tui.Style.fg(th.error)) }
+        return tui_text.span("✓", tui.Style.fg(th.success))
+    }
+    if it.status == "interrupted" { return tui_text.span("⊘", tui.Style.fg(th.warning)) }
+    if it.status == "running" { return tui_text.span("◐", tui.Style.fg(t.color)) }
+    return tui_text.span("○", tui.Style.fg(th.textMuted))
+}
+
+fn (t: &Transcript) call(it: &Item, width: int, out: mut &[]tui_text.Line) {
+    let th = &t.theme
+    let mark = t.callMark(it)
+    var l = tui_text.plain("  ", tui.PLAIN)
+    l.add(&mark.text, mark.style)
+    l.add(" ", tui.PLAIN)
+    l.add(&it.line, tui.Style.fg(th.text))
+    let tally = editTally(it)
+    if len(tally) > 0 { l.add(&("  " + tally), tui.Style.fg(th.textMuted)) }
+    append(out, tui_text.truncateLine(&l, width))
+    if t.view != DETAILED { return }
+    if it.tool == "edit" {
+        let d = editDiff(it)
+        if len(d) > 0 {
+            for x in tui_text.diff(&d, width - 4, th, tui_text.diffDefaults()) {
+                var y = tui_text.plain("    ", tui.PLAIN)
+                y.addLine(&x)
+                y.fill = x.fill
+                append(out, y)
+            }
+        }
+    }
+    if !it.hasResult { return }
+    let st = tui.Style.fg(if it.isError { th.error } else { th.textMuted })
+    let shown = strings.trimRight(&tui_text.expandTabs(&it.output, 4))
+    let lines = strings.split(&shown, "\n")
+    let n = len(lines)
+    for i in 0..n {
+        if n > HEAD_LINES + TAIL_LINES + 1 && i == HEAD_LINES {
+            append(out, t.dimLine(&$"    [{n - HEAD_LINES - TAIL_LINES} lines hidden]"))
+        }
+        if n > HEAD_LINES + TAIL_LINES + 1 && i >= HEAD_LINES && i < n - TAIL_LINES { continue }
+        let x = tui_text.plain(&controlPictures(lines[i]), st)
+        append(out, tui_text.truncateLine(&tui_text.wrapWith(&x, width, &tui_text.plain("    ", tui.PLAIN),
+            &tui_text.plain("    ", tui.PLAIN))[0], width))
+    }
+}
+
+// "+3 −1" for an edit; "" otherwise.
+fn editTally(it: &Item): str {
+    if it.tool != "edit" && it.tool != "write" { return "" }
+    let j = match json.parse(&it.args) {
+        Ok(j) { j }
+        Err(_) { return "" }
+    }
+    if it.tool == "write" {
+        let c = argText(&j, "content")
+        return $"{lineCount(&c)} lines"
+    }
+    let a = lineCount(&argText(&j, "new"))
+    let r = lineCount(&argText(&j, "old"))
+    return $"+{a} −{r}"
+}
+
+fn lineCount(s: &str): int {
+    var n = 1
+    for i in 0..len(s) { if s[i] == '\n' { n += 1 } }
+    return n
+}
+
+fn argText(j: &json.Json, k: &str): str {
+    return match j.get(k) {
+        Some(v) { v.asStr().unwrapOr("") }
+        None { "" }
+    }
+}
+
+// An edit's old and new text as a unified diff, for the detailed view.
+fn editDiff(it: &Item): str {
+    let j = match json.parse(&it.args) {
+        Ok(j) { j }
+        Err(_) { return "" }
+    }
+    let oldText = argText(&j, "old")
+    let newText = argText(&j, "new")
+    let old = strings.split(&oldText, "\n")
+    let new = strings.split(&newText, "\n")
+    var d = $"@@ -1,{len(old)} +1,{len(new)} @@\n"
+    for l in &old { d += "-" + l + "\n" }
+    for l in &new { d += "+" + l + "\n" }
+    return d
+}
+
+// Control characters as Unicode control pictures (D11), so a command's
+// output never writes raw escapes to the terminal.
+pub fn controlPictures(s: &str): str {
+    var plain = true
+    for i in 0..len(s) { if s[i] < byte(32) || s[i] == byte(127) { plain = false } }
+    if plain { return s.clone() }
+    var out = ""
+    for i in 0..len(s) {
+        let b = s[i]
+        if b == byte(127) {
+            out += "␡"
+        } else if b < byte(32) {
+            strings.addRune(mut &out, 0x2400 + int(b))
+        } else {
+            out.addByte(b)
+        }
+    }
+    return out
+}

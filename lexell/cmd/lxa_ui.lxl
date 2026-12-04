@@ -1,0 +1,1083 @@
+// lxa_ui: lxa's full-screen session screen (design/lxa.md 7). From the top:
+// a header with the session's title, the transcript (lib/tui_scroll over
+// lxa_view), the queued prompts, the prompt box with a rail in the agent's
+// colour (and the pulse bar while busy), and the status line: the spinner
+// and what the agent does while busy, else key hints, with the agent,
+// model, thinking level, context and cost on the right.
+//
+// App is a state machine: onInput and onEvents change it, draw paints a
+// tui.Screen. Nothing in it reads a clock or the terminal, so the tests
+// drive it with inputs and bus events and compare the screen's text
+// (design 7.10, layer 1). run() is the frame loop around it: the terminal,
+// the runtime's task, the bus reader, resizes and the spinner tick.
+//
+// The runtime does the work: Enter queues the prompt with rt.submit (it is
+// delivered at the end of the turn), Alt+Enter sends it at the next step,
+// Esc Esc interrupts the agent in focus, Ctrl+C twice quits (the runtime
+// stops every agent so that lxa -c resumes them).
+import "term"
+import "tui"
+import "tui_text"
+import "tui_widgets" as w
+import "tui_textarea" as ta
+import "tui_scroll" as ts
+import "task"
+import "time"
+import "os"
+import "io"
+import "strings"
+import "sqlite"
+import "./lxa_core"
+import "./lxa_store"
+import "./lxa_bus"
+import "./lxa_agent"
+import "./lxa_config"
+import "./lxa_view"
+
+// No bytes from the model for this long: the status line says so (7.5).
+const STALL_MS = 20000
+// Esc Esc within this window interrupts (D26).
+const ESC_WINDOW = 500
+
+// ---------------------------------------------------------------- state
+
+pub type Mode = value closed { Normal; Ask; Palette }
+
+type Ask = record { id: int; agent: int; tool: str; detail: str }
+
+pub type App = record {
+    pub th: tui.Theme
+    pub rt: lxa_agent.Runtime
+    pub st: lxa_store.Store
+    pub session: int
+    pub main: int                    // 0 until the first prompt makes the session
+    pub focus: int
+    pub tr: lxa_view.Transcript
+    pub view: ts.ScrollView
+    pub prompt: ta.TextArea
+    esc: w.DoublePress
+    states: FastMap[int, int]        // agent -> its AgentState as an int (see stateOf)
+    labels: FastMap[int, str]
+    pub activity: str
+    turnStart: int                   // ms the focus agent started running; -1 when idle
+    lastByte: int                    // ms of the last token streamed
+    outChars: int                    // reply characters this turn (tokens are about a quarter)
+    queue: []lxa_core.Queued
+    asks: []Ask
+    pub mode: Mode
+    select: w.Select
+    dialog: w.Dialog
+    toast: Option[w.Toast]
+    pub status: str
+    pub quit: bool
+    pub wantStart: bool              // the session was just made: the loop starts the runtime
+    pub now: int
+    pub tick: int
+    pub cols: int
+    pub rows: int
+    title: str
+    model: str
+    thinking: str
+    contextTokens: int
+    contextMax: int
+    cost: Decimal
+    root: str
+    pub agentDef: str
+    pub newModel: str                // the model for a new session ("" for the config's)
+}
+
+fn stateNo(s: lxa_core.AgentState): int {
+    return match s {
+        lxa_core.AgentState.Idle { 0 }
+        lxa_core.AgentState.Running { 1 }
+        lxa_core.AgentState.Waiting { 2 }
+        lxa_core.AgentState.Done { 3 }
+        lxa_core.AgentState.Failed { 4 }
+        lxa_core.AgentState.Stopped { 5 }
+    }
+}
+
+// Opens the screen on session (0: a new session, made by the first prompt).
+pub fn newApp(rt: &lxa_agent.Runtime, session: int, main: int, th: &tui.Theme, cols: int, rows: int): App {
+    var p = ta.newTextArea()
+    p.placeholder = "Ask anything... (Enter sends, Shift+Enter for a new line)"
+    p.exitWindow = 2000
+    let o = rt.options()
+    var a = App{th: th.clone(), rt: rt.share(), st: rt.store.share(), session: session, main: main, focus: main,
+        tr: lxa_view.newTranscript(th, th.primary, lxa_view.SUMMARY), view: ts.newScrollView(), prompt: p,
+        esc: w.newDoublePress(ESC_WINDOW), states: newFastMap(), labels: newFastMap(), activity: "", turnStart: -1,
+        lastByte: 0, outChars: 0, queue: [], asks: [], mode: Mode.Normal, select: w.newSelect("", []),
+        dialog: w.newDialog("", w.DialogSize.Small), toast: None, status: "", quit: false, wantStart: false, now: 0,
+        tick: 0, cols: cols, rows: rows, title: "", model: "", thinking: "", contextTokens: 0, contextMax: 0,
+        cost: Decimal.zero(), root: o.root.clone(), agentDef: "build", newModel: ""}
+    a.loadHistory()
+    if session != 0 { a.load() }
+    a.refreshModel()
+    return a
+}
+
+// Reads the session from the store: its agents, the focus agent's
+// transcript and queue, the title, the view saved for it (D22).
+pub fn (a: mut &App) load() {
+    for ag in a.st.agentsOf(a.session).unwrapOr([]) {
+        a.states.put(ag.id, stateNo(ag.state))
+        a.labels.put(ag.id, ag.label.clone())
+        if ag.parent == 0 && a.main == 0 { a.main = ag.id }
+    }
+    if a.focus == 0 { a.focus = a.main }
+    let saved = a.st.setting(&$"session:{a.session}", "view").unwrapOr(None).unwrapOr("")
+    let view = if saved == "detailed" { lxa_view.DETAILED } else { lxa_view.SUMMARY }
+    a.tr = lxa_view.newTranscript(&a.th, a.agentColor(a.focus), view)
+    let agent = a.focus
+    let es = a.st.use(fn(db: &sqlite.Db): Result[[]lxa_core.Entry, lxa_store.Error] {
+        return lxa_store.rangeEntries(db, agent, 0, 1 << 60)
+    }).unwrapOr([])
+    for e in &es { a.tr.add(e) }
+    a.view = ts.newScrollView()
+    a.view.toBottom(&a.tr)
+    a.refreshQueue()
+    a.refreshTitle()
+    if a.stateOf(a.focus) == 1 || a.stateOf(a.focus) == 2 { a.turnStart = a.now }
+}
+
+// The prompt history of this project (D6), oldest first.
+fn (a: mut &App) loadHistory() {
+    let raw = a.st.setting(&("history:" + a.root), "prompts").unwrapOr(None).unwrapOr("")
+    if len(raw) == 0 { return }
+    for line in strings.split(&raw, "\x1e") {
+        if len(line) > 0 { append(mut &a.prompt.history, ta.entry(line)) }
+    }
+}
+
+fn (a: &App) saveHistory() {
+    var parts: []&str = []
+    let h = &a.prompt.history
+    var start = len(h) - 1000
+    if start < 0 { start = 0 }
+    for i in start..len(h) { append(mut &parts, &h[i].text) }
+    let _s = a.st.setSetting(&("history:" + a.root), "prompts", &strings.join(&parts, "\x1e"))
+}
+
+pub fn (a: &App) stateOf(agent: int): int { return a.states.getOr(&agent, 0) }
+
+// Whether any agent of the session is working.
+pub fn (a: &App) busy(): bool {
+    for i in 0..a.states.size() {
+        let s = a.states.valAt(i)
+        if s == 1 || s == 2 { return true }
+    }
+    return false
+}
+
+fn (a: &App) focusBusy(): bool {
+    let s = a.stateOf(a.focus)
+    return s == 1 || s == 2
+}
+
+// An agent's colour: its definition's, else the theme's palette by its place.
+fn (a: &App) agentColor(agent: int): tui.Rgb {
+    if agent == a.main || agent == 0 { return a.th.primary }
+    var n = 1
+    for i in 0..a.labels.size() { if a.labels.keyAt(i) < agent { n += 1 } }
+    return a.th.pick(n)
+}
+
+fn (a: mut &App) refreshQueue() {
+    if a.focus == 0 {
+        a.queue = []
+        return
+    }
+    var q: []lxa_core.Queued = []
+    for x in a.st.queued(a.focus).unwrapOr([]) { if x.from == "user" { append(mut &q, x) } }
+    a.queue = q
+}
+
+fn (a: mut &App) refreshTitle() {
+    match a.st.session(a.session).unwrapOr(None) {
+        Some(s) { a.title = s.title.clone() }
+        None {}
+    }
+}
+
+// The model, thinking level, context and cost for the status line.
+fn (a: mut &App) refreshModel() {
+    let cfg = a.rt.config()
+    var model = if len(a.newModel) > 0 { a.newModel.clone() } else { cfg.model.clone() }
+    a.cost = Decimal.zero()
+    if a.session != 0 {
+        for ag in a.st.agentsOf(a.session).unwrapOr([]) {
+            a.cost = a.cost.add(ag.cost)
+            if ag.id == a.focus {
+                model = ag.model.clone()
+                a.contextTokens = ag.contextTokens
+            }
+        }
+        a.thinking = a.st.thinking(a.session).unwrapOr("")
+    }
+    a.model = model.clone()
+    a.contextMax = 0
+    match cfg.resolve(&model, &[], &a.thinking) {
+        Ok(r) {
+            a.contextMax = r.context
+            if len(a.thinking) == 0 { a.thinking = r.thinking.clone() }
+        }
+        Err(_) {}
+    }
+}
+
+pub fn (a: mut &App) toastMsg(msg: &str, kind: w.ToastKind) {
+    a.toast = Some(w.Toast{message: msg.clone(), kind: kind, until: a.now + 3000})
+}
+
+// ---------------------------------------------------------------- bus events
+
+pub fn (a: mut &App) onEvents(es: &[]lxa_core.Event) {
+    var sync = false
+    for e in es {
+        a.onEvent(e)
+        if touches(e, a.focus) { sync = true }
+    }
+    if sync { a.sync() }
+}
+
+// Whether e may mean new entries for agent: then the screen reads them.
+fn touches(e: &lxa_core.Event, agent: int): bool {
+    return match e {
+        lxa_core.Event.StateChanged(a, _) { a == agent }
+        lxa_core.Event.ToolFinished(a, _, _, _) { a == agent }
+        lxa_core.Event.EntryAdded(a, _) { a == agent }
+        lxa_core.Event.InboxChanged(a) { a == agent }
+        lxa_core.Event.Compacted(a, _, _, _, _, _) { a == agent }
+        lxa_core.Event.Failed(a, _) { a == agent }
+        lxa_core.Event.Notice(a, _) { a == agent }
+        else { false }
+    }
+}
+
+// Adds the focus agent's entries after the last one shown. The store is
+// the truth: this catches every write, whatever was published about it.
+pub fn (a: mut &App) sync() {
+    if a.focus == 0 { return }
+    let agent = a.focus
+    let from = a.tr.lastSeq + 1
+    let es = a.st.use(fn(db: &sqlite.Db): Result[[]lxa_core.Entry, lxa_store.Error] {
+        return lxa_store.rangeEntries(db, agent, from, 1 << 60)
+    }).unwrapOr([])
+    for e in &es { a.tr.add(e) }
+    if len(es) > 0 { a.lastByte = a.now }
+}
+
+fn (a: mut &App) onEvent(e: &lxa_core.Event) {
+    match e {
+        lxa_core.Event.StateChanged(agent, state) {
+            let was = a.stateOf(agent)
+            let now = stateNo(state)
+            a.states.put(agent, now)
+            if agent == a.focus {
+                let running = now == 1 || now == 2
+                if running && a.turnStart < 0 {
+                    a.turnStart = a.now
+                    a.lastByte = a.now
+                    a.outChars = 0
+                    a.activity = "Waiting for the model"
+                }
+                if !running {
+                    a.turnStart = -1
+                    a.activity = ""
+                    a.tr.clearLive()
+                    a.tr.liveOpen = false
+                    a.esc.reset()
+                    if now == 5 && was != 5 { a.status = "stopped · Enter on an empty prompt carries on" }
+                }
+                a.refreshModel()
+            }
+        }
+        lxa_core.Event.Activity(agent, text) {
+            if agent == a.focus {
+                a.activity = text.clone()
+            }
+        }
+        lxa_core.Event.RequestStarted(agent, after) { if agent == a.focus { a.tr.openLive(after) } }
+        lxa_core.Event.Text(agent, text) {
+            if agent == a.focus {
+                a.tr.addText(text)
+                a.lastByte = a.now
+                a.outChars += len(text)
+                a.activity = "Writing the reply"
+            }
+        }
+        lxa_core.Event.Reasoning(agent, text) {
+            if agent == a.focus {
+                a.tr.addReasoning(text)
+                a.lastByte = a.now
+                a.outChars += len(text)
+                a.activity = "Thinking"
+            }
+        }
+        lxa_core.Event.ToolStarted(agent, call, _, summary) {
+            if agent == a.focus {
+                a.tr.setCallStatus(call, "running")
+                a.activity = summary.clone()
+            }
+        }
+        lxa_core.Event.ToolFinished(agent, call, ok, _) {
+            if agent == a.focus { a.tr.setCallStatus(call, if ok { "done" } else { "failed" }) }
+        }
+        lxa_core.Event.UsageAdded(agent, _) { a.refreshModel() }
+        lxa_core.Event.AskPermission(agent, ask, tool, detail) {
+            append(mut &a.asks, Ask{id: ask, agent: agent, tool: tool.clone(), detail: detail.clone()})
+            if agent == a.focus { a.activity = "Waiting for your answer" }
+            if a.mode == Mode.Normal { a.openAsk() }
+        }
+        lxa_core.Event.AgentStarted(agent, _, label) {
+            a.labels.put(agent, label.clone())
+            a.states.put(agent, 1)
+        }
+        lxa_core.Event.Notice(_, text) { a.toastMsg(text, w.ToastKind.Info) }
+        lxa_core.Event.Failed(agent, text) {
+            a.toastMsg(text, w.ToastKind.Error)
+            if agent == a.focus { a.status = "failed: " + text + " · Enter on an empty prompt tries again" }
+        }
+        lxa_core.Event.InboxChanged(agent) {
+            if agent == a.focus {
+                a.refreshQueue()
+                a.refreshTitle()
+            }
+        }
+        lxa_core.Event.CompactStarted(agent) { if agent == a.focus { a.activity = "Compacting" } }
+        lxa_core.Event.CompactProgress(agent, tokens) {
+            if agent == a.focus { a.activity = $"Compacting · {tokens} tokens of summary" }
+        }
+        lxa_core.Event.Compacted(agent, before, after, _, _, pruned) {
+            if agent == a.focus {
+                let how = if pruned { "pruned" } else { "compacted" }
+                a.toastMsg(&$"{how}: {kTokens(before)} → {kTokens(after)} tokens", w.ToastKind.Success)
+            }
+        }
+        else {}
+    }
+}
+
+fn kTokens(n: int): str { return if n >= 1000 { $"{n / 1000}k" } else { n.toStr() } }
+
+// ---------------------------------------------------------------- input
+
+pub fn (a: mut &App) onInput(input: &term.Input) {
+    a.prompt.setNow(a.now)
+    a.view.setNow(a.now)
+    if a.mode != Mode.Normal {
+        a.dialogInput(input)
+        return
+    }
+    match input {
+        term.Input.Press(k) {
+            if k.code == term.Code.Escape && k.mods == 0 && !a.prompt.isSearching() {
+                // Esc Esc within 500 ms interrupts the agent in focus (D26).
+                if a.focusBusy() && a.esc.press(a.now) {
+                    a.rt.interrupt(a.focus)
+                    a.status = "interrupted"
+                }
+                return
+            }
+            a.esc.reset()
+            if k.isCtrl('o') {
+                a.toggleView()
+                return
+            }
+            if k.isCtrl('p') {
+                a.openPalette()
+                return
+            }
+            // Up on an empty prompt takes back the newest queued prompt first (D27).
+            if k.code == term.Code.Up && k.mods == 0 && a.prompt.isBlank() && len(a.queue) > 0 {
+                a.takeBackQueued()
+                return
+            }
+        }
+        term.Input.Focus(_) { return }
+        term.Input.Mouse(_) { if a.prompt.update(input) != ta.Edit.Ignored { return } }
+        else {}
+    }
+    if a.view.update(input, &a.tr) == ts.Scroll.Scrolled { return }
+    let e = a.prompt.update(input)
+    match e {
+        ta.Edit.Submit(t) { a.send(&t, "turn_end") }
+        ta.Edit.SubmitNow(t) { a.send(&t, "next_step") }
+        ta.Edit.Cleared(_) { a.status = "prompt cleared (Up brings it back)" }
+        ta.Edit.Exit { a.quit = true }
+        ta.Edit.ScrollTop { a.view.toTop(&a.tr) }
+        ta.Edit.ScrollBottom { a.view.toBottom(&a.tr) }
+        ta.Edit.Refused(msg) { a.toastMsg(&msg, w.ToastKind.Warning) }
+        ta.Edit.Ignored {
+            // Enter on an empty prompt: a stopped or failed agent carries on (D26).
+            if isEnter(input) && a.focus != 0 && (a.stateOf(a.focus) == 5 || a.stateOf(a.focus) == 4) {
+                a.status = ""
+                a.rt.resumeAgent(a.focus)
+            }
+        }
+        ta.Edit.Changed { a.status = "" }
+        else {}
+    }
+}
+
+fn isEnter(i: &term.Input): bool {
+    return match i {
+        term.Input.Press(k) { k.code == term.Code.Enter && k.mods == 0 }
+        else { false }
+    }
+}
+
+fn (a: mut &App) toggleView() {
+    // The same message stays at the top (D22).
+    let top = a.tr.entryId(a.view.top())
+    let following = a.view.following()
+    let v = if a.tr.view == lxa_view.SUMMARY { lxa_view.DETAILED } else { lxa_view.SUMMARY }
+    a.tr.setView(v)
+    a.view.invalidate()
+    if following {
+        a.view.toBottom(&a.tr)
+    } else {
+        let i = a.tr.shownIndexOf(top)
+        a.view.toItem(&a.tr, if i < 0 { 0 } else { i })
+    }
+    if a.session != 0 {
+        let _s = a.st.setSetting(&$"session:{a.session}", "view", if v == lxa_view.DETAILED { "detailed" } else { "summary" })
+    }
+    a.status = if v == lxa_view.DETAILED { "detailed view (ctrl+o for the summary)" } else { "summary view (ctrl+o for details)" }
+}
+
+fn (a: mut &App) takeBackQueued() {
+    let q = pop(mut &a.queue)
+    if a.st.deleteQueued(q.id).unwrapOr(false) {
+        a.prompt.setText(&q.body)
+        a.status = "taken out of the queue: Enter queues it again"
+    } else {
+        // Delivered meanwhile.
+        a.refreshQueue()
+    }
+}
+
+// Enter (turn_end) or Alt+Enter (next_step): a /command, or a prompt for the agent in focus.
+fn (a: mut &App) send(text: &str, delivery: &str) {
+    a.status = ""
+    a.saveHistory()
+    let t = strings.trim(text)
+    if strings.startsWith(&t, "/") && a.command(&t) { return }
+    if a.session == 0 {
+        if !a.startSession(text) { return }
+        a.view.toBottom(&a.tr)
+        return
+    }
+    match a.rt.submit(a.focus, text, delivery) {
+        Ok(_) {}
+        Err(e) { a.toastMsg(&("could not queue the prompt: " + e.toStr()), w.ToastKind.Error) }
+    }
+    a.refreshQueue()
+    a.view.toBottom(&a.tr)
+}
+
+// The first prompt makes the session and its main agent; the loop then starts the runtime.
+fn (a: mut &App) startSession(prompt: &str): bool {
+    let cfg = a.rt.config()
+    let model = if len(a.newModel) > 0 { a.newModel.clone() } else { cfg.model.clone() }
+    if len(model) == 0 {
+        a.toastMsg("no model: set model: in the config (lxa config check)", w.ToastKind.Error)
+        return false
+    }
+    let rr = cfg.resolve(&model, &[], "")
+    if rr.isErr() {
+        a.toastMsg(&rr.unwrapErr(), w.ToastKind.Error)
+        return false
+    }
+    let pr = a.st.project(&a.root)
+    if pr.isErr() {
+        a.toastMsg(&pr.unwrapErr().toStr(), w.ToastKind.Error)
+        return false
+    }
+    let proj = pr.unwrap()
+    let sr = a.st.newSession(proj, "")
+    if sr.isErr() {
+        a.toastMsg(&sr.unwrapErr().toStr(), w.ToastKind.Error)
+        return false
+    }
+    let session = sr.unwrap()
+    let mr = lxa_agent.startMain(&a.st, &cfg, session, &a.root, &a.agentDef, &model, prompt)
+    if mr.isErr() {
+        a.toastMsg(&mr.unwrapErr().toStr(), w.ToastKind.Error)
+        return false
+    }
+    let main = mr.unwrap()
+    a.session = session
+    a.main = main
+    a.focus = main
+    var o = a.rt.options()
+    o.session = session
+    o.project = proj
+    a.rt = lxa_agent.new(&a.st, &a.rt.bus, cfg, o)
+    a.load()
+    a.refreshModel()
+    a.wantStart = true
+    return true
+}
+
+// A /command: true when text was one (it is then not sent to the agent).
+fn (a: mut &App) command(text: &str): bool {
+    let sp = strings.indexOfByte(text, ' ', 0)
+    let name = if sp < 0 { text.clone() } else { text[0..sp].clone() }
+    let rest = if sp < 0 { "" } else { strings.trim(&text[sp + 1..len(text)]) }
+    if name == "/quit" || name == "/exit" {
+        a.quit = true
+    } else if name == "/details" || name == "/view" {
+        a.toggleView()
+    } else if name == "/compact" {
+        if a.session == 0 {
+            a.toastMsg("nothing to compact yet", w.ToastKind.Info)
+            return true
+        }
+        match lxa_agent.parseCompact(&rest) {
+            Ok(r) {
+                match a.rt.compactNow(a.focus, &r) {
+                    Ok(_) { a.status = "compacting" }
+                    Err(e) { a.toastMsg(&e.toStr(), w.ToastKind.Error) }
+                }
+            }
+            Err(e) { a.toastMsg(&("/compact: " + e), w.ToastKind.Error) }
+        }
+    } else if name == "/rename" {
+        if len(rest) == 0 || a.session == 0 {
+            a.toastMsg("/rename TITLE names this session", w.ToastKind.Info)
+            return true
+        }
+        let _t = a.st.setTitle(a.session, &rest, "user")
+        a.refreshTitle()
+    } else if name == "/thinking" {
+        if !lxa_config.isLevel(&rest) {
+            a.toastMsg("/thinking takes off, low, medium, high or xhigh", w.ToastKind.Info)
+            return true
+        }
+        if a.session != 0 { let _t = a.st.setThinking(a.session, &rest) }
+        a.thinking = rest.clone()
+        a.refreshModel()
+        a.toastMsg(&("thinking: " + rest), w.ToastKind.Success)
+    } else if name == "/model" {
+        a.setModel(&rest)
+    } else if name == "/help" {
+        a.toastMsg("/compact [--thinking L] [notes] · /model REF · /thinking LEVEL · /rename TITLE · /details · /quit",
+            w.ToastKind.Info)
+    } else {
+        return false
+    }
+    return true
+}
+
+fn (a: mut &App) setModel(m: &str) {
+    if len(m) == 0 {
+        a.toastMsg(&("model: " + a.model + " (/model provider/model to change it)"), w.ToastKind.Info)
+        return
+    }
+    let cfg = a.rt.config()
+    let rr = cfg.resolve(m, &[], "")
+    if rr.isErr() {
+        a.toastMsg(&rr.unwrapErr(), w.ToastKind.Error)
+        return
+    }
+    if a.session == 0 {
+        a.newModel = m.clone()
+    } else {
+        let agent = a.focus
+        let mm = m.clone()
+        let _m = a.st.use(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] { return lxa_store.setModel(db, agent, &mm) })
+    }
+    a.refreshModel()
+    a.toastMsg(&("model: " + m), w.ToastKind.Success)
+}
+
+// ---------------------------------------------------------------- dialogs
+
+fn (a: mut &App) openAsk() {
+    if len(a.asks) == 0 { return }
+    let q = &a.asks[0]
+    let who = a.labels.getOr(&q.agent, "agent".clone())
+    var allow = w.option("Allow", "allow")
+    allow.description = q.detail.clone()
+    allow.footer = "y"
+    var deny = w.option("Deny", "deny")
+    deny.description = "the agent is told it may not"
+    deny.footer = "n"
+    a.select = w.newSelect("", [allow, deny])
+    a.select.noFilter = true
+    a.dialog = w.newDialog(&(who + " asks to run " + q.tool), w.DialogSize.Medium)
+    a.dialog.hints = [w.hint("y", "allow"), w.hint("n", "deny"), w.hint("esc", "deny")]
+    a.mode = Mode.Ask
+}
+
+fn (a: mut &App) answerAsk(allow: bool) {
+    if len(a.asks) == 0 { return }
+    let q = a.asks[0].clone()
+    var rest: []Ask = []
+    for i in 1..len(a.asks) { append(mut &rest, a.asks[i].clone()) }
+    a.asks = rest
+    a.rt.answer(q.id, allow)
+    a.mode = Mode.Normal
+    a.status = ""
+    if len(a.asks) > 0 { a.openAsk() }
+}
+
+fn (a: mut &App) openPalette() {
+    var opts: []w.SelectOption = []
+    let items = [["Switch the summary and detailed view", "View", "/details", "ctrl+o"],
+        ["Compact the conversation", "Session", "/compact", ""], ["Help", "System", "/help", ""],
+        ["Quit", "System", "/quit", "ctrl+c ctrl+c"]]
+    for it in items {
+        var o = w.option(&it[0], &it[2])
+        o.category = it[1].clone()
+        o.footer = it[3].clone()
+        append(mut &opts, o)
+    }
+    a.select = w.newSelect("Commands", opts)
+    a.dialog = w.newDialog("Commands", w.DialogSize.Small)
+    a.dialog.hints = [w.hint("↑↓", "move"), w.hint("enter", "run"), w.hint("esc", "close")]
+    a.mode = Mode.Palette
+}
+
+fn (a: mut &App) dialogInput(input: &term.Input) {
+    if a.mode == Mode.Ask {
+        match input {
+            term.Input.Press(k) {
+                if k.code == term.Code.Char && k.mods == 0 && (k.ch == int('y') || k.ch == int('a')) {
+                    a.answerAsk(true)
+                    return
+                }
+                if k.code == term.Code.Char && k.mods == 0 && (k.ch == int('n') || k.ch == int('d')) {
+                    a.answerAsk(false)
+                    return
+                }
+            }
+            else {}
+        }
+    }
+    match input {
+        term.Input.Mouse(m) {
+            if m.kind == term.MouseKind.Press && a.mode == Mode.Palette {
+                let hit = a.dialog.hit(a.area(), a.select.height(12), m.x, m.y)
+                if hit == w.Hit.Backdrop || hit == w.Hit.Close {
+                    a.mode = Mode.Normal
+                    return
+                }
+            }
+        }
+        else {}
+    }
+    match a.select.update(input) {
+        w.SelectEvent.Closed {
+            if a.mode == Mode.Ask { a.answerAsk(false) } else { a.mode = Mode.Normal }
+        }
+        w.SelectEvent.Chosen(v) {
+            if a.mode == Mode.Ask {
+                a.answerAsk(v == "allow")
+            } else {
+                a.mode = Mode.Normal
+                let _c = a.command(&v)
+            }
+        }
+        else {}
+    }
+}
+
+// ---------------------------------------------------------------- drawing
+
+pub fn (a: &App) area(): tui.Rect { return tui.Rect{x: 0, y: 0, w: a.cols, h: a.rows} }
+
+pub fn (a: mut &App) draw(scr: mut &tui.Screen) {
+    let th = a.th.clone()
+    let area = scr.area()
+    a.prompt.setNow(a.now)
+    a.view.setNow(a.now)
+    if scr.tooSmall() {
+        scr.drawTooSmall(tui.Style.of(th.text, th.background))
+        return
+    }
+    a.prompt.maxHeight = ta.maxRows(area.h)
+    scr.clear(tui.Style.of(th.text, th.background))
+    let color = a.agentColor(a.focus)
+
+    // The header.
+    let h1 = area.splitTop(1)
+    let header = h1.taken
+    let title = if len(a.title) > 0 { a.title.clone() } else if a.session == 0 { "New session" } else { $"Session {a.session}" }
+    let right = if a.session != 0 { $"lxa · session {a.session}" } else { "lxa" }
+    let tw = header.w - tui.width(&right) - 4
+    scr.put(header.x + 1, header.y, &tui_text.truncate(&title, if tw > 0 { tw } else { 0 }, tui_text.Side.Right),
+        tui.Style.fg(th.text).bold())
+    scr.putRight(header.right() - 1, header.y, &right, tui.Style.fg(th.textMuted))
+
+    // From the bottom: the status line, the prompt box, the queue, the transcript.
+    let s1 = h1.rest.splitBottom(1)
+    let status = s1.taken
+    let taW = area.w - 4
+    let taH = a.prompt.height(if taW > 0 { taW } else { 1 })
+    let s2 = s1.rest.splitBottom(taH + 2)
+    let box = s2.taken
+    var queueRows = len(a.queue)
+    if queueRows > 3 { queueRows = 4 }
+    let s3 = s2.rest.splitBottom(queueRows + 1)
+    let queueArea = s3.taken
+    let transcript = s3.rest.insetXY(1, 0)
+
+    if a.session == 0 && a.tr.count() == 0 {
+        a.drawWelcome(scr, transcript)
+    } else {
+        a.view.draw(scr, transcript, &a.tr, &th)
+    }
+
+    // The queue (D27): up to three, then "+N more".
+    for i in 0..queueRows {
+        let y = queueArea.y + i
+        if i == 3 {
+            scr.put(queueArea.x + 2, y, &$"+{len(a.queue) - 3} more (Up takes the newest back)", tui.Style.fg(th.textMuted))
+            continue
+        }
+        let q = &a.queue[i]
+        let tag = if q.delivery == "next_step" { $"next {i + 1} · " } else { $"queued {i + 1} · " }
+        let first = firstLine(&q.body)
+        scr.put(queueArea.x + 2, y, &tui_text.truncate(&(tag + first), queueArea.w - 4, tui_text.Side.Right),
+            tui.Style.fg(th.textMuted))
+    }
+
+    // The prompt: a panel with the rail in the agent's colour.
+    let panel = th.solidBg(th.backgroundPanel)
+    scr.fill(box, tui.Style.bg(panel))
+    scr.box(tui.Rect{x: box.x, y: box.y, w: 1, h: box.h}, tui.Border.Rail, tui.Style.of(color, panel))
+    a.prompt.draw(scr, tui.Rect{x: box.x + 3, y: box.y + 1, w: taW, h: taH}, &th, panel)
+    if a.focusBusy() { w.drawPulse(scr, box.x + 1, box.bottom() - 1, box.w - 1, a.tick, color, panel) }
+
+    a.drawStatus(scr, status, color)
+
+    if a.mode != Mode.Normal {
+        let bodyH = a.select.height(12)
+        let body = a.dialog.draw(scr, &th, bodyH)
+        a.select.draw(scr, body, &th, th.solidBg(th.backgroundPanel))
+    }
+    match a.toast {
+        Some(t) { if t.visible(a.now) { t.draw(scr, area, &th) } }
+        None {}
+    }
+}
+
+fn firstLine(s: &str): str {
+    let nl = strings.indexOfByte(s, '\n', 0)
+    return if nl < 0 { s.clone() } else { s[0..nl].clone() + " …" }
+}
+
+fn (a: &App) drawWelcome(scr: mut &tui.Screen, r: tui.Rect) {
+    let th = &a.th
+    let lines = ["lxa", "", "Type a prompt and press Enter.", "Ctrl+O: summary or details · Ctrl+P: commands · /help",
+        "Ctrl+C clears the prompt; twice on an empty one quits"]
+    var y = r.y + r.h / 3
+    for i in 0..len(lines) {
+        if y >= r.bottom() { break }
+        let st = if i == 0 { tui.Style.fg(th.primary).bold() } else { tui.Style.fg(th.textMuted) }
+        let x = r.x + (r.w - tui.width(lines[i])) / 2
+        scr.put(if x > r.x { x } else { r.x }, y, lines[i], st)
+        y += 1
+    }
+}
+
+// The status line: what the agent does while it works (7.5), else hints;
+// the agent, model, thinking level, context and cost on the right.
+fn (a: &App) drawStatus(scr: mut &tui.Screen, status: tui.Rect, color: tui.Rgb) {
+    let th = &a.th
+    let muted = tui.Style.fg(th.textMuted)
+    var x = status.x + 1
+    let rightText = a.rightStatus()
+    let room = status.w - tui.width(&rightText) - 3
+    if a.focusBusy() {
+        x = scr.put(x, status.y, w.spinner(a.tick), tui.Style.fg(color))
+        var what = if len(a.activity) > 0 { a.activity.clone() } else { "Working" }
+        let reasoning = a.tr.reasoningLine()
+        if a.tr.view == lxa_view.SUMMARY && what == "Thinking" && len(reasoning) > 0 { what = "Thinking: " + reasoning }
+        let secs = if a.turnStart >= 0 { (a.now - a.turnStart) / 1000 } else { 0 }
+        var tail = " " + clock(secs)
+        if a.outChars > 0 { tail += $" · ↓{(a.outChars + 3) / 4}" }
+        if a.now - a.lastByte >= STALL_MS && a.activity != "Compacting" && !strings.startsWith(&a.activity, "Running") {
+            tail += $" · no response for {(a.now - a.lastByte) / 1000} s"
+        }
+        let hint = if a.esc.armed(a.now) { "  esc again to interrupt" } else { "  esc esc to interrupt" }
+        let fixed = tui.width(&tail) + tui.width(hint) + 2
+        var whatRoom = room - (x - status.x) - fixed
+        if whatRoom < 4 { whatRoom = 4 }
+        x = scr.put(x + 1, status.y, &tui_text.truncate(&what, whatRoom, tui_text.Side.Right), tui.Style.fg(th.text))
+        x = scr.put(x, status.y, &tail, muted)
+        let others = a.othersWorking()
+        if others > 0 { x = scr.put(x, status.y, &$" · +{others} working", muted) }
+        scr.put(x, status.y, hint, if a.esc.armed(a.now) { tui.Style.fg(th.warning) } else { muted })
+    } else if a.prompt.exitArmed() {
+        scr.put(x, status.y, &a.prompt.exitMessage(), tui.Style.fg(th.warning))
+    } else if len(a.status) > 0 {
+        scr.put(x, status.y, &tui_text.truncate(&a.status, room, tui_text.Side.Right), tui.Style.fg(th.warning))
+    } else {
+        let hints = [w.hint("enter", "send"), w.hint("ctrl+o", "details"), w.hint("ctrl+p", "commands"),
+            w.hint("ctrl+c", "quit")]
+        w.drawHints(scr, x, status.y, room, &hints, th, th.background)
+    }
+    scr.putRight(status.right() - 1, status.y, &rightText, muted)
+}
+
+fn (a: &App) othersWorking(): int {
+    var n = 0
+    for i in 0..a.states.size() {
+        let s = a.states.valAt(i)
+        if a.states.keyAt(i) != a.focus && (s == 1 || s == 2) { n += 1 }
+    }
+    return n
+}
+
+fn clock(secs: int): str {
+    if secs < 60 { return $"{secs}s" }
+    let s = secs % 60
+    return $"{secs / 60}:{if s < 10 { "0" } else { "" }}{s}"
+}
+
+// "build · deepseek-flash · high · 12% · $0.0123"
+fn (a: &App) rightStatus(): str {
+    var parts: []str = []
+    let label = a.labels.getOr(&a.focus, a.agentDef.clone())
+    append(mut &parts, label)
+    var m = a.model.clone()
+    let slash = strings.indexOfByte(&m, '/', 0)
+    if slash >= 0 { m = m[slash + 1..len(m)].clone() }
+    if len(m) > 0 { append(mut &parts, m) }
+    if len(a.thinking) > 0 { append(mut &parts, a.thinking.clone()) }
+    if a.contextMax > 0 && a.contextTokens * 100 >= a.contextMax { append(mut &parts, $"{a.contextTokens * 100 / a.contextMax}%") }
+    if !a.cost.isZero() { append(mut &parts, "$" + a.cost.round(4).unwrapOr(a.cost).toStr()) }
+    var out = ""
+    for i in 0..len(parts) {
+        if i > 0 { out += " · " }
+        out += parts[i]
+    }
+    return out
+}
+
+// The line printed after the screen closes (D23).
+pub fn exitLine(summary: &str, session: int): str {
+    if len(summary) > 0 { return summary.clone() }
+    if session == 0 { return "" }
+    return $"resume with lxa -c (session {session})"
+}
+
+// ---------------------------------------------------------------- the frame loop
+
+type Ev = closed { In(term.Input); Resize(term.Size); Bus([]lxa_core.Event); Ended(str); Stop }
+
+type Inbox = record {
+    events: []Ev
+    waiter: Option[task.Promise[int]]
+}
+
+fn post(sh: &task.Shared[Inbox], e: Ev) {
+    var slot = Some(e)
+    sh.with(fn(b: mut &Inbox) {
+        match replace(mut &slot, None) {
+            Some(x) { append(mut &b.events, x) }
+            None {}
+        }
+        match replace(mut &b.waiter, None) {
+            Some(p) { p.complete(0) }
+            None {}
+        }
+    })
+}
+
+type ReaderJob = record { rd: term.Reader; sh: task.Shared[Inbox] }
+
+fn readLoop(var job: ReaderJob): int {
+    while true {
+        match job.rd.next() {
+            Ok(i) { post(&job.sh, Ev.In(i)) }
+            Err(_) {
+                post(&job.sh, Ev.Stop)
+                return 0
+            }
+        }
+    }
+    return 0
+}
+
+fn resizeLoop(sh: task.Shared[Inbox]): int {
+    while true {
+        match term.waitResize() {
+            Ok(z) { post(&sh, Ev.Resize(z)) }
+            Err(_) { return 0 }
+        }
+    }
+    return 0
+}
+
+type BusJob = record { bus: lxa_bus.Bus; sh: task.Shared[Inbox] }
+
+fn busLoop(job: BusJob): int {
+    while true {
+        match job.bus.next() {
+            Some(es) { post(&job.sh, Ev.Bus(es)) }
+            None { return 0 }
+        }
+    }
+    return 0
+}
+
+type RunJob = record { rt: lxa_agent.Runtime; sh: task.Shared[Inbox] }
+
+// The runtime, until it is shut down; then the screen is told what will resume.
+fn runLoop(job: RunJob): int {
+    let r = lxa_agent.run(job.rt.share())
+    match r {
+        Ok(s) { post(&job.sh, Ev.Ended(s)) }
+        Err(e) { post(&job.sh, Ev.Ended("error: " + e)) }
+    }
+    return 0
+}
+
+// SIGTERM or SIGHUP (the terminal closed): quit the same clean way as Ctrl+C twice.
+fn sigLoop(sh: task.Shared[Inbox]): int {
+    let n = task.waitSignal(&[task.SIGTERM, task.SIGHUP]).unwrapOr(0)
+    if n != 0 { post(&sh, Ev.Stop) }
+    return n
+}
+
+fn nowMs(): int { return time.monotonicNs() / 1000000 }
+
+fn isRedraw(i: &term.Input): bool {
+    return match i {
+        term.Input.Press(k) { k.isCtrl('l') }
+        else { false }
+    }
+}
+
+// The full-screen session: until the user quits. rt is the runtime for
+// session (0: none yet; the first prompt makes it). Returns the exit line.
+pub fn run(rt: lxa_agent.Runtime, session: int, main: int, model: &str, agentDef: &str): str {
+    let dumpPath = os.envOr("LXA_FRAME_DUMP", "")
+    var raw = match term.enterRaw() {
+        Ok(r) { r }
+        Err(e) { return "lxa: " + e.toStr() }
+    }
+    term.watchResize()
+    term.write(term.ALT_ON + term.CURSOR_HIDE + term.WRAP_OFF + term.PASTE_ON + term.KEYS_ON + term.MOUSE_ON)
+    var rd = term.newReader()
+    let colors = term.queryColors(mut &rd, 100)
+    let th = if colors.answered() { tui.systemTheme(&colors) } else { tui.defaultTheme(true) }
+    let size = term.size().unwrapOr(term.Size{cols: 80, rows: 24})
+    var app = newApp(&rt, session, main, &th, size.cols, size.rows)
+    app.now = nowMs()
+    app.newModel = model.clone()
+    if len(agentDef) > 0 { app.agentDef = agentDef.clone() }
+    app.refreshModel()
+    task.watchSignals(&[task.SIGTERM, task.SIGHUP])
+    var scr = tui.newScreen(size.cols, size.rows)
+    let sh = task.shared(Inbox{events: [], waiter: None})
+    var summary = ""
+    task.scope(fn(s: mut &task.Scope) {
+        let reader = s.start(readLoop, ReaderJob{rd: replace(mut &rd, term.newReader()), sh: sh.share()})
+        let resizer = s.start(resizeLoop, sh.share())
+        let busReader = s.start(busLoop, BusJob{bus: app.rt.bus.share(), sh: sh.share()})
+        let signals = s.start(sigLoop, sh.share())
+        var runner: Option[task.Future[int]] = None
+        if session != 0 { runner = Some(s.start(runLoop, RunJob{rt: app.rt.share(), sh: sh.share()})) }
+        var dirty = true
+        var nextTick = 0
+        var stopping = false
+        while true {
+            app.now = nowMs()
+            if app.wantStart && runner.isNone() {
+                app.wantStart = false
+                runner = Some(s.start(runLoop, RunJob{rt: app.rt.share(), sh: sh.share()}))
+            }
+            if app.quit && !stopping {
+                stopping = true
+                if runner.isNone() { break }
+                app.rt.shutdown()
+            }
+            if dirty {
+                app.draw(mut &scr)
+                if len(dumpPath) > 0 { io.write(&dumpPath, &scr.dumpText()) }
+                term.write(scr.render())
+                dirty = false
+            }
+            var events: []Ev = []
+            var pending: Option[task.Future[int]] = None
+            sh.with(fn(b: mut &Inbox) {
+                events = replace(mut &b.events, [])
+                if len(events) == 0 {
+                    let task.Handoff{promise: p, future: f} = task.promise[int]()
+                    b.waiter = Some(p)
+                    pending = Some(f)
+                }
+            })
+            match replace(mut &pending, None) {
+                Some(f) {
+                    // Wake for the spinner (12 a second, only while busy), the
+                    // end of a toast, an armed key's window, the position pill.
+                    let now = nowMs()
+                    var wait = -1
+                    if app.busy() { wait = if nextTick > now { nextTick - now } else { 0 } }
+                    match app.toast {
+                        Some(t) {
+                            let left = t.until - now
+                            if left > 0 && (wait < 0 || left + 5 < wait) { wait = left + 5 }
+                        }
+                        None {}
+                    }
+                    if (app.prompt.exitArmed() || app.esc.armed(now)) && (wait < 0 || wait > 100) { wait = 100 }
+                    let pos = app.view.positionUntil() - now
+                    if pos > 0 && (wait < 0 || pos + 5 < wait) { wait = pos + 5 }
+                    if wait < 0 { f.wait() } else { f.waitFor(wait) }
+                    dirty = true
+                    if app.busy() && nowMs() >= nextTick {
+                        app.tick += 1
+                        nextTick = nowMs() + 83
+                    }
+                    continue
+                }
+                None {}
+            }
+            app.now = nowMs()
+            var ended = false
+            for e in events {
+                match e {
+                    Ev.In(input) {
+                        if isRedraw(&input) { scr.redrawAll() }
+                        if !stopping { app.onInput(&input) }
+                    }
+                    Ev.Resize(z) {
+                        app.cols = z.cols
+                        app.rows = z.rows
+                        scr.resize(z.cols, z.rows)
+                    }
+                    Ev.Bus(es) { app.onEvents(&es) }
+                    Ev.Ended(sm) {
+                        summary = sm.clone()
+                        ended = true
+                    }
+                    Ev.Stop { app.quit = true }
+                }
+            }
+            if ended {
+                if stopping { break }
+                // The runtime ended by itself (an error): show it and stay.
+                runner = None
+                if strings.startsWith(&summary, "error: ") { app.toastMsg(&summary, w.ToastKind.Error) }
+            }
+            dirty = true
+        }
+        match replace(mut &runner, None) {
+            Some(f) { let _w = f.wait() }
+            None {}
+        }
+        app.rt.bus.close()
+        let stop = [reader, resizer, busReader, signals]
+    })
+    term.write(term.RESET_MODES)
+    raw.restore()
+    if strings.startsWith(&summary, "error: ") { return "lxa: " + summary }
+    return exitLine(&summary, app.session)
+}

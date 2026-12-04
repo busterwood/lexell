@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+r"""Gate test for lxa's full-screen session (cmd/lxa_ui.lxl): the real lxa in
+a private tmux server, driven by tools/tuidrive.py scripts (design/lxa.md
+7.10, layer 2), with the scripted provider (LXA_SCRIPT) in place of a model.
+
+    python3 -I lexell/cmd/lxa_ui_gate.py [-k NAME] [--png DIR] [--keep DIR]
+
+Builds lxa with -O and runs each case in a scratch directory of its own (a
+project, a config, a script and a database): a first prompt that streams
+reasoning, text and a command, the summary and the detailed view; a prompt
+queued while busy, Esc Esc, Enter to carry on, a permission request
+denied, a resize, quitting with the resume line and the terminal's modes
+reset; lxa -c showing the same session again. Every case compares the
+frame lxa says it drew (LXA_FRAME_DUMP) with what tmux shows.
+
+--png DIR also writes PNG screenshots (tools/ansi2png.py) of the snaps;
+--keep DIR keeps every case's directory.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+LEXELL = os.path.dirname(HERE)
+LXLC = os.path.join(LEXELL, "compiler", "out", "lxlc")
+DRIVE = os.path.join(LEXELL, "tools", "tuidrive.py")
+PNG = os.path.join(LEXELL, "tools", "ansi2png.py")
+
+CONFIG = """providers:
+  test:
+    api: chat
+    base_url: http://127.0.0.1:9/v1
+    api_key: dummy
+    models:
+      m: {context: 200000}
+model: test/m
+permissions:
+  bash:
+    "*": allow
+    "git push*": ask
+"""
+
+START = """
+size 100 30
+env HOME $DIR
+env XDG_CONFIG_HOME $DIR
+env XDG_DATA_HOME $DIR
+env LXA_CONFIG $DIR/config.yaml
+env LXA_DB $DIR/lxa.db
+env LXA_SCRIPT $DIR/script.json
+env LXA_FRAME_DUMP $OUT/frame.txt
+env LXL_CHECK 1
+"""
+
+CASES = {}
+
+# T-UI-10..13: a first prompt makes the session; reasoning, text and a
+# command stream; the summary and the detailed view; Ctrl+C twice quits.
+CASES["first-prompt"] = ({"agents": {"build": [
+    {"reasoning": "The user wants the files listed. I will run ls.", "text": "I'll list the files.",
+     "calls": [{"name": "bash", "args": {"command": "echo hello; echo world"}}], "chunks": 6, "delay_ms": 150},
+    {"text": "Done. The command printed **hello** and **world**.\n\n- one\n- two", "chunks": 8, "delay_ms": 120}]}},
+    [START + """
+run $DIR/run.sh
+wait-idle
+expect-text Type a prompt and press Enter.
+snap welcome
+type list the files please
+key enter
+expect-text esc esc to interrupt
+snap busy
+expect-text The command printed hello and world.
+wait-idle 8000
+snap done
+expect-text ✓ bash: echo hello; echo world
+expect-no-text queued 1
+expect-line 0 list the files please
+expect-frame-dump $OUT/frame.txt
+key ctrl+o
+wait-idle
+expect-text The user wants the files listed.
+expect-text world
+snap detailed
+expect-frame-dump $OUT/frame.txt
+key ctrl+c
+key ctrl+c
+expect-exit 0
+expect-text resume with lxa -c (session 1)
+expect-modes-reset
+"""])
+
+# T-UI-14..20: queue while busy, Esc Esc, Enter carries on (the held
+# prompt goes in), a permission request denied with n, a resize, quit; then
+# lxa -c shows the same session.
+CASES["queue-interrupt-ask"] = ({"agents": {"build": [
+    {"text": "Working on the first prompt. This reply streams slowly so that the test can queue a prompt "
+             "and then interrupt it.", "chunks": 24, "delay_ms": 150},
+    {"text": "I will push now.", "calls": [{"name": "bash", "args": {"command": "git push origin main"}}]},
+    {"text": "The push was refused, so I stopped there."}]}},
+    [START + """
+run $DIR/run.sh
+wait-idle
+type first prompt
+key enter
+expect-text Working on
+type second prompt
+key enter
+expect-text queued 1 · second prompt
+snap queued
+key esc
+expect-text esc again to interrupt
+key esc
+expect-text ⊘ interrupted
+wait-idle
+snap interrupted
+expect-text queued 1 · second prompt
+# The interrupted reply is not counted by the script, so it comes again.
+key enter
+expect-no-text queued 1
+expect-text then interrupt it.
+wait-idle 8000
+type push it
+key enter
+expect-text asks to run bash
+expect-text git push origin main
+expect-text Waiting for your answer
+snap ask
+type n
+expect-text The push was refused
+wait-idle
+expect-text ✗ bash: git push origin main
+snap answered
+resize 70 22
+wait-idle
+snap resized
+expect-frame-dump $OUT/frame.txt
+key ctrl+c
+key ctrl+c
+expect-exit 0
+expect-text resume with lxa -c (session 1)
+expect-modes-reset
+""", START + """
+run $DIR/run.sh -c
+wait-idle
+expect-text The push was refused
+expect-text ⊘ interrupted
+snap continued
+expect-frame-dump $OUT/frame.txt
+key ctrl+d
+key ctrl+d
+expect-exit 0
+expect-modes-reset
+"""])
+
+
+def build(work):
+    exe = os.path.join(work, "lxa")
+    r = subprocess.run([LXLC, os.path.join(HERE, "lxa.lxl"), "-O", "-o", exe], capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit("lxa_ui_gate: build failed:\n" + r.stdout + r.stderr)
+    return exe
+
+
+def case(work, exe, name, script, drives, png):
+    d = os.path.join(work, name)
+    os.makedirs(os.path.join(d, "proj"))
+    with open(os.path.join(d, "config.yaml"), "w") as f:
+        f.write(CONFIG)
+    with open(os.path.join(d, "script.json"), "w") as f:
+        json.dump(script, f)
+    with open(os.path.join(d, "proj", "README.md"), "w") as f:
+        f.write("notes\n")
+    run = os.path.join(d, "run.sh")
+    with open(run, "w") as f:
+        f.write('#!/bin/sh\ncd "%s/proj" && exec "%s" "$@"\n' % (d, exe))
+    os.chmod(run, 0o755)
+    ok = True
+    for i, text in enumerate(drives):
+        sp = os.path.join(d, "drive%d.txt" % i)
+        with open(sp, "w") as f:
+            f.write(text)
+        out = os.path.join(d, "out%d" % i)
+        os.makedirs(out, exist_ok=True)       # lxa writes its frame dump there before the first snap
+        r = subprocess.run([sys.executable, "-I", DRIVE, sp, "--out", out, "--var", "DIR=" + d],
+                           capture_output=True, text=True)
+        fails = [l for l in r.stdout.splitlines() if l.startswith("FAIL")]
+        if r.returncode != 0:
+            ok = False
+            print("%s/%d: FAILED" % (name, i))
+            for l in fails or r.stdout.splitlines()[-8:] + r.stderr.splitlines()[-8:]:
+                print("    " + l)
+        if png:
+            for fn in sorted(os.listdir(out)) if os.path.isdir(out) else []:
+                if fn.endswith(".ans") and fn != "frame.ans":
+                    dst = os.path.join(png, "%s-%d-%s.png" % (name, i, fn[:-4]))
+                    subprocess.run([sys.executable, "-I", PNG, os.path.join(out, fn), dst], capture_output=True)
+    return ok
+
+
+def main():
+    args = sys.argv[1:]
+    only, png, keep = None, None, None
+    while args:
+        a = args.pop(0)
+        if a == "-k":
+            only = args.pop(0)
+        elif a == "--png":
+            png = os.path.abspath(args.pop(0))
+            os.makedirs(png, exist_ok=True)
+        elif a == "--keep":
+            keep = os.path.abspath(args.pop(0))
+        else:
+            sys.exit(__doc__)
+    work = tempfile.mkdtemp(prefix="lxa_ui_gate_")
+    try:
+        exe = build(work)
+        failed = 0
+        names = [n for n in CASES if only is None or only in n]
+        for n in names:
+            script, drives = CASES[n]
+            good = case(work, exe, n, script, drives, png)
+            print("%-22s %s" % (n, "ok" if good else "FAILED"))
+            failed += 0 if good else 1
+        print("%d cases, %d failed" % (len(names), failed))
+        if keep:
+            shutil.copytree(work, keep, dirs_exist_ok=True)
+        return 1 if failed else 0
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

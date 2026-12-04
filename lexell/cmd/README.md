@@ -674,3 +674,25 @@ holds.
 tests/lexdb.py -j N` runs the suite with `compiler/out/lxlc` (`--compiler
 PATH` for another), and `python3 tests/lexdb/replica.py` tests the
 replicas.
+
+## lxa
+
+`lxa.lxl` is a terminal coding agent; the design is
+[../design/lxa.md](../design/lxa.md). `lxa` alone opens the full-screen session
+in this directory, `lxa -c` continues the latest one, and `lxa run PROMPT`
+drives a session without the screen (for scripts and tests).
+
+| Module | Does |
+|---|---|
+| `lxa_ui` | the session screen: header, transcript, queue, prompt box, status line, dialogs; the frame loop |
+| `lxa_view` | one agent's transcript as the screen shows it: summary and detailed view, the live reply |
+| `lxa_agent` | the runtime: agents, subagents, the inbox, interrupt, quit and resume |
+| `lxa_store` | the SQLite store with full-text search |
+| `lxa_compact` | compaction (design 9) |
+| `lxa_tools`, `lxa_defs` | the tools, and the agent definitions |
+| `lxa_config`, `lxa_provider` | the YAML config, thinking levels, and the model providers |
+| `lxa_core`, `lxa_bus`, `lxa_script` | shared types, the event bus, the scripted provider for tests |
+
+Tests: `lib/tests/run/lxa_*.lxl` (the library runner), `cmd/lxa_gate.py`
+(killing and resuming), `cmd/lxa_ui_gate.py` (the screen in tmux, with
+`--png DIR` for screenshots).
