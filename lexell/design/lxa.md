@@ -25,6 +25,9 @@ An OpenCode-style terminal agent: one process, written in Lexell, built as
 10. **small memory:** an active session, subagents included, stays under 50 MB resident,
     and never reaches 100 MB (section 11). OpenCode, Antigravity and Claude Code
     typically use 400 to 600 MB.
+11. **live reload, no restarts:** a change to the config, agents, skills, themes, keys or
+    AGENTS.md is picked up while lxa runs, as OpenCode does (section 3.4). Claude Code
+    only sees such changes after a restart.
 
 Single process: no daemon, no server. Quitting stops everything, and starting again
 picks everything up from the database (section 5).
@@ -94,7 +97,6 @@ providers:
     name: Shifter (780M)
     api: chat                     # chat (Chat Completions) | responses | anthropic
     base_url: http://127.0.0.1:8000/v1
-    reasoning_field: reasoning_content
     models:
       qwen3.6-35b-a3b-sq4:
         name: Qwen3.6-35B-A3B SQ4
@@ -105,10 +107,20 @@ providers:
           top_p: 0.95
           top_k: 20
           min_p: 0.0
+        thinking:                 # section 3.3
+          style: qwen             # on or off only: enable_thinking
+          default: high
+          preserve: true          # earlier thinking sent back and kept (preserve_thinking)
+          levels:                 # extra params at a level, merged last
+            off: { temperature: 0.7, top_p: 0.8, presence_penalty: 1.5 }
         variants:                 # each overrides params; Ctrl+X V picks one
           coding: {}
           general: { temperature: 1.0, presence_penalty: 1.5 }
-          no-thinking: { enable_thinking: false, temperature: 0.7, top_p: 0.8 }
+      qwen4-35b-a3b-shi4:
+        name: Qwen 4 35B-A3B SHI4
+        context: 204800
+        output: 16384
+        thinking: { style: effort, default: high, preserve: true }
 
   deepseek:
     name: DeepSeek
@@ -121,6 +133,7 @@ providers:
         context: 1048576
         output: 393216
         price: { input: 0.15, cached: 0.003, output: 0.60 }   # USD per million tokens
+        thinking: { style: deepseek, default: high, preserve: true }
       deepseek-v4-pro:
         name: DeepSeek V4 Pro
         context: 1048576
@@ -133,6 +146,7 @@ providers:
 2. the model's `params`
 3. the chosen variant
 4. the agent definition's `params`
+5. the thinking level's translation and its `levels:` extras (section 3.3)
 
 `temperature`, `top_p`, `top_k` and `max_tokens` are checked: they must be numbers in
 range. Every other key (`min_p`, `presence_penalty`, `repetition_penalty`,
@@ -147,6 +161,97 @@ file under `ui:`, `session:` and `keys:`. The settings dialog writes them back w
 - `lxa config import-opencode` writes the `provider` block of `opencode.json` out as
   YAML.
 - `lxa config check` reports unknown keys, bad values and keys that cannot be found.
+
+### 3.3 Thinking levels, and preserved thinking
+
+**One scale for every model.** lxa has five thinking levels: `off`, `low`, `medium`,
+`high`, `xhigh`. A model's `thinking.style` says how a level becomes request parameters.
+The translations live in `lxa_provider`:
+
+| style | off | low | medium | high | xhigh | for |
+|---|---|---|---|---|---|---|
+| `effort` | `reasoning_effort: none` | `low` | `medium` | `high` | `xhigh` | OpenAI Chat; Shifter's Qwen 4 and Inkling (Shifter maps these names onto each model's own) |
+| `deepseek` | `thinking: {type: disabled}` | enabled, `reasoning_effort: low` | enabled, `high` | enabled, `high` | enabled, `max` | DeepSeek V4 |
+| `qwen` | `chat_template_kwargs: {enable_thinking: false}` | on | on | on | on | Qwen 3.6 (thinking is on or off) |
+| `responses` | `reasoning: {effort: none}` | `low` | `medium` | `high` | `xhigh` | the Responses API (with `summary: auto`) |
+| `none` | | | | | | a model with no thinking control |
+
+- A style that has fewer distinct levels shows only those. `qwen` shows `off` and `high`;
+  asking for `medium` gives the nearest level that exists.
+- `levels:` adds parameters at any level, merged after the translation. Qwen's
+  recommended sampling without thinking is an example (temperature 0.7, top_p 0.8,
+  presence_penalty 1.5). `levels:` can also replace a level's translation outright with
+  `{replace: {...}}`, for a server that spells things its own way.
+- `default:` is the model's starting level. An agent definition can set `thinking: low`
+  (an explore subagent, say). The session's choice wins over both.
+- **Ctrl+T** cycles the levels the model has. The footer shows the level next to the
+  model ("qwen3.6 · high"), and the command palette has a "Thinking level" `Select`.
+- Variants stay for everything else (sampler presets such as `coding` and `general`).
+  OpenCode's `no-thinking` variant becomes the level `off`, and
+  `lxa config import-opencode` translates such variants into `thinking:` blocks.
+
+**Preserved thinking.** Thinking models reason better, and serve faster, when their
+earlier thinking is sent back.
+- With `thinking.preserve: true`, every earlier assistant message carries its thinking in
+  `thinking.field` (default `reasoning_content`). A message with none carries `""`, since
+  DeepSeek wants the field on every assistant message.
+- For `qwen` and `effort` styles it also sends `chat_template_kwargs: {preserve_thinking:
+  true}`, so the template keeps the earlier `<think>` blocks instead of stripping them.
+  Shifter keeps them by default anyway (`--no-preserve-thinking` turns that off), and
+  vLLM and llama.cpp serve Qwen 3.6's template the same way.
+- The prompt is then exactly the last request plus what came after, so the server's
+  prefix cache (KV cache) is reused on every turn. Without it, the template rewrites the
+  previous turn each time the user speaks, and the whole tail is processed again.
+- This is what the user's OpenCode setup does: `compatibility.reasoningField:
+  reasoning_content` makes OpenCode send reasoning on every assistant message, and Shifter
+  preserves it.
+- With `preserve: false`, thinking is sent back only within the current tool loop (the
+  assistant messages after the last user message). DeepSeek and Qwen need at least that
+  while they call tools.
+- The default is `true` for `deepseek`, `qwen` and `effort`, and `false` for `responses`
+  (that API carries its own encrypted reasoning items).
+- The cost is context: preserved thinking fills the window faster. Compaction's pruning
+  step (section 9.2) also drops the thinking of turns outside the verbatim tail.
+
+### 3.4 Live reload
+
+lxa notices changes to its files while it runs; nothing needs a restart. OpenCode does the
+same (`packages/core/src/config.ts` and `config/watch.ts`). It watches each config root and
+the parent of each config file, so that a file deleted and created again is seen, debounces
+for 100 ms, reloads, and tells the rest of the app only when the result differs.
+
+**What is watched:**
+- `~/.config/lxa/` and the project's `.lxa/`: `config.yaml`, `agents/`, `skills/`, `themes/`
+- `AGENTS.md` (and `CLAUDE.md`) in the project
+
+**How:** a new library module, `lib/fswatch.lxl`.
+- It uses inotify on Linux, waited on as a task like any other file descriptor.
+- It watches directories, not files, so the save styles editors use (write a temporary
+  file, then rename it over the old one) are seen.
+- Events are debounced for 150 ms per root.
+- Content is hashed, so a touch, or lxa's own write from the settings dialog, does not
+  reload twice.
+- Where inotify fails (a network file system, or too many watches), it falls back to
+  polling `stat` every 2 s.
+
+**What happens on a change:**
+
+| Changed | Takes effect |
+|---|---|
+| providers, models, params, thinking, compaction | from the next request. A request in flight keeps what it started with. The model picker updates at once. |
+| a model the session uses is removed | the session keeps its model ref. The next request stops with a notice, and the model picker opens. |
+| `ui:` (theme, view defaults), themes, `keys:` | at once, on the next frame |
+| agent definitions | new and changed agents appear in the pickers and the Tab cycle at once. A running agent keeps the definition it started with, because its system prompt is part of its cached prompt and of its resume record. `/agent reload` applies the new one to the current agent. |
+| skills | the `/skills` dialog and `@` completion update at once. Running agents are told at their next user turn, by an appended note ("new skills: x, y"), not by rewriting their system prompt, so the prompt cache holds (section 3.3). |
+| `AGENTS.md` | the same: an appended note at the next user turn ("AGENTS.md changed:" and the new text, or a diff when it is short) |
+| API key sources | re-read when they change, and after any 401 |
+
+**A bad edit** keeps the last good config. A toast shows the error with its file and line,
+and `/config` shows the full `lxa config check` report. Once the file is fixed, the next
+save reloads it.
+
+**Every reload is visible:** a short toast says "config reloaded", "agent reviewer added" or
+"2 new skills", and the session's log records it.
 
 ### 3.2 API keys
 
@@ -274,8 +379,10 @@ entries:
 This is why a `task` call is completed from the database, not from a stack frame: a
 parent can wait across a restart while its children resume.
 
-**Quitting.** `/quit`, or Ctrl+C twice, while agents are running asks:
-"Stop N agents? They resume next time." Running commands get SIGTERM, then SIGKILL, as
+**Quitting.** `Ctrl+C` on an empty prompt shows "Ctrl+C again to exit" for 2 s; a
+second press (or `/quit`) exits at once, with no question. Since everything resumes, the
+exit line says what will carry on next time ("2 agents will resume with lxa -c").
+Running commands get SIGTERM, then SIGKILL, as
 `proc` already does for cancellation, and their calls are marked `interrupted`. A crash
 or `kill -9` leaves calls `running`, and the table above handles them the same way. One
 gap: a command started by a crashed lxa can outlive it, so we start commands in their own
@@ -431,7 +538,8 @@ lxa has a handful of fixed screens, so `Rect` with `splitTop/Bottom/Left/Right(n
 | `lxa_screen` | `Cell{grapheme, fg, bg, attrs}`, the double buffer, the diff-to-ANSI writer, alpha blending for the dialog backdrop |
 | `lxa_text` | styled spans, wrapping with `unicode_width`, Markdown (`lib/markdown` tree) to spans, diff rendering, simple per-language highlighting |
 | `lxa_theme` | OpenCode's theme JSON format (`defs` plus dark/light tokens), our built-in themes, `system` derived from the terminal's colours as OpenCode does |
-| `lxa_widgets` | `TextArea` (the prompt), `ScrollView` (transcript, with wrapped lines cached per entry and width), `Select` (section 7.3), spinner, toast |
+| `lxa_widgets` | `TextArea` (the prompt), `Select` (section 7.3), spinner, toast |
+| `lib/tui_scroll` | the transcript view: a virtual list scrolled by anchor, reflow on resize, jump pills (section 7.8) |
 | `lxa_dialogs` | the dialog stack and every dialog in section 7.4 |
 | `lxa_ui` | the session screen, sidebar, footer, key routing, the frame loop |
 
@@ -522,7 +630,8 @@ arms it, so a stray key cannot stop a long run):
 - Subagents: `Esc Esc` stops the agent whose view you are in. Stopping the main agent
   also stops its foreground subagents. The Agents dialog has "stop" per agent and
   "stop all".
-- `Ctrl+C` clears the prompt; pressed twice on an empty prompt it quits (section 5).
+- `Ctrl+C` clears the prompt; on an empty prompt, pressed twice, it quits (section 5,
+  section 7.9).
 
 ### 7.6 Prompts while busy: queue, send now, edit
 
@@ -592,7 +701,134 @@ tokens per round.
 A setting chooses the default view; another chooses whether reasoning streams in the
 detailed view or shows as a collapsed "thought for 12 s" line.
 
-### 7.8 Agents, skills and commands
+### 7.8 The transcript view: scrolling, reflow, jumping
+
+The transcript view is its own module, `lib/tui_scroll.lxl`. It knows nothing of agents,
+so it can change without touching anything else.
+
+**A virtual list.** The view shows items: one per entry, or a collapsed group in the
+summary view.
+- An item source gives it the list of item ids, and on request the styled content of
+  one item.
+- lxa's source reads entries from SQLite, so the view can scroll back to the first entry
+  of the session, older segments included. Only the visible items and a bounded cache of
+  wrapped lines are in memory (section 11).
+
+**Position is an anchor, not a line number.** The view remembers the item at the top of
+the viewport and how many lines into it. Wrapping happens per item, at the current width.
+- When the window is resized, every item is reflowed (the wrap cache is keyed by item,
+  width and view). The anchor item stays at the top, so the text does not jump.
+- Total height is never needed, so a session of any length scrolls at the same cost.
+- The scrollbar's position is estimated from the anchor's index among all items.
+
+**Following.** At the bottom, the view follows new output. Once the user scrolls up, it
+stays where it is, and new output only adds to a count.
+
+**Jump pills.** Drawn over the transcript's right edge:
+- When scrolled up from the bottom, a pill at the bottom says
+  `↓ 37 new lines · Ctrl+End`. A click or `Ctrl+End` jumps to the bottom and follows
+  again.
+- When not at the top, a pill at the top says `↑ top · Ctrl+Home`. A click or
+  `Ctrl+Home` jumps to the first entry of the session (paged in from the store).
+- While the user scrolls, the bottom pill also shows the position: "message 12 of 48".
+
+**Keys and mouse:**
+
+| Key | Does |
+|---|---|
+| PageUp / PageDown | a page up or down (the viewport less two lines) |
+| Ctrl+Alt+U / Ctrl+Alt+D | half a page |
+| Ctrl+Up / Ctrl+Down | three lines |
+| Ctrl+Home, Ctrl+G | to the top of the session |
+| Ctrl+End, Ctrl+Alt+G | to the bottom, and follow |
+| Home / End **on an empty prompt** | to the top / the bottom (with text in the prompt they move the cursor) |
+| Alt+Up / Alt+Down | to the previous / next user prompt |
+| mouse wheel | three lines per notch |
+
+### 7.9 Keys in the prompt editor
+
+The prompt editor follows readline and OpenCode, which follows readline too. Every key
+can be rebound in the config (`keys:`).
+
+| Key | Does |
+|---|---|
+| Enter | send, or queue while busy (7.6) |
+| Alt+Enter | send now (7.6) |
+| Shift+Enter, Ctrl+J, `\` then Enter | new line |
+| Backspace / Delete | delete the character before / at the cursor |
+| Left / Right, Ctrl+B / Ctrl+F | a character |
+| Ctrl+Left / Ctrl+Right, Alt+B / Alt+F | a word |
+| Home / End, Ctrl+A / Ctrl+E | start / end of the line (on an empty prompt, Home/End scroll the transcript: 7.8) |
+| Up / Down | a line; at the first / last line, the previous / next prompt from history |
+| Ctrl+W, Alt+Backspace, Ctrl+Backspace | delete the word before the cursor |
+| Alt+D, Ctrl+Delete | delete the word after the cursor |
+| Ctrl+U / Ctrl+K | delete to the start / end of the line |
+| Ctrl+Y | paste back the last deleted text (the kill ring) |
+| Ctrl+Z, Ctrl+- / Ctrl+Shift+Z, Ctrl+. | undo / redo |
+| Ctrl+R | search prompt history |
+| Ctrl+X E, Ctrl+G when the prompt has text | edit in `$EDITOR` |
+| Tab / Shift+Tab | complete in a pop-up / next primary agent |
+| Ctrl+V | paste (bracketed paste works without it) |
+| Ctrl+C | clear the prompt (kept as the newest history item, so Up brings it back); on an empty prompt, arm exit, and a second Ctrl+C within 2 s exits |
+| Ctrl+D | on an empty prompt, the same as Ctrl+C; otherwise delete the character at the cursor |
+| Esc | close a pop-up; otherwise arm the interrupt (7.5) |
+| Ctrl+L | redraw the screen |
+
+### 7.10 Testing the TUI without a person
+
+Agents working on lxa must be able to see what they built and check it, without asking
+the user. Three layers, from fast to real:
+
+**1. Pure state and frames.** Each part of the UI (the editor, `Select`, the scroll view,
+the whole session screen) is a state machine.
+- `update(input)` changes the state; `view(mut &screen)` draws it into a `Screen`.
+- Time, size, theme, provider and store are all injected: ticks instead of clocks, a
+  fixed test theme, the scripted provider, a temporary database.
+- A test sends inputs and compares the screen with a **golden file**: the text grid,
+  plus a compact map of styles (`F1` = theme.text, `B3` = theme.backgroundPanel, ...).
+- `LXA_UPDATE_GOLDEN=1` rewrites the golden files. Reviewing the change in a git diff
+  shows the screen as text, before and after.
+These tests run in milliseconds inside the normal library and lxa suites.
+
+**2. The real binary in a real terminal: tmux.** `lexell/tools/tuidrive.py` runs a
+program in a private tmux server (`tmux -L <name>`) at a fixed size, from a small script:
+
+```
+size 120x40
+run lxa --test-provider scripted:long-session --db $TMP/t.db
+wait-idle
+type fix the parser
+key ctrl+w
+key ctrl+c
+expect-line -1 "▌ "                  # the prompt is empty again
+key pageup
+expect-text "↓ "                     # the jump pill shows
+resize 80x24
+wait-idle
+snap after-resize                    # writes after-resize.txt, .ans and .png
+key ctrl+c
+key ctrl+c
+expect-exit 0
+expect-modes-reset                   # no raw mode, alt screen, mouse or paste left on
+```
+
+- `snap` saves `capture-pane -p` as text and `capture-pane -e` with its colours.
+- `wait-idle` waits until the screen has not changed for 100 ms.
+- The run fails on any `expect` that does not match, and leaves its snaps behind.
+- A check compares tmux's screen with the frame the program meant to draw
+  (`LXA_FRAME_DUMP` makes lxa write its last frame as text). This proves the diff
+  renderer's bytes against a real terminal emulator.
+
+**3. Seeing it: screenshots.** `lexell/tools/ansi2png.py` turns a `.ans` snap into HTML
+(cells as spans, the theme's colours, JetBrains Mono) and has headless Chromium screenshot
+it to a PNG. An agent opens the PNG and looks at the layout, colours, the spinner, dialogs
+over the dimmed backdrop, and wrapping after a resize. Nothing needs installing: tmux,
+Chromium and the font are already on this machine (checked 2026-12-04).
+
+`lexell/cmd/lxa_gate.py` and `tuidemo_gate.py` run layer-2 scripts. Every visual change
+lands with its golden files (layer 1) and at least one tuidrive script (layer 2).
+
+### 7.11 Agents, skills and commands
 
 - **Agents** are Markdown files with YAML front matter. They are read from
   `~/.config/lxa/agents/*.md` and `.lxa/agents/*.md`. The fields match OpenCode's, so a
@@ -640,14 +876,122 @@ detailed view or shows as a collapsed "thought for 12 s" line.
 
 ## 9. Compaction and clearing
 
-- `/compact` asks the current model for a structured summary: goal, decisions, files
-  touched, open tasks, the plan. It then starts segment n+1, whose transcript is the system
-  prompt plus that summary. Old segments stay in the database: searchable, and shown
-  greyed in the scrollback.
-- Automatic compaction is off by default, as in the user's OpenCode config. When it is
-  on, it runs before a request that would pass a set share of the model's context.
-- The footer and sidebar always show context used against the model's limit.
-- `/new` starts a new session; the old one stays resumable.
+Compaction is its own module, `cmd/lxa_compact.lxl`. It decides when to compact, builds the
+request, and writes the result; the runtime only calls it before each request.
+
+### 9.1 What OpenCode and Antigravity do (read 2026-12-04)
+
+- **OpenCode** (`packages/core/src/session/compaction.ts`):
+  - It compacts when the next request would leave less than a reserve free: 15% of the
+    window, at least 16k tokens, or a `buffer` the user sets.
+  - It also compacts after a provider rejects a request as too long, aiming lower on each
+    retry (85%, 70%, 50%, 35%).
+  - The summary request is the normal request plus one more user message, the summary
+    prompt, so it reuses the prompt cache. The summary uses a fixed template: Objective,
+    Requirements, Decisions, Work State, Next Move, Relevant Files, Important Context.
+  - A second compaction updates the last summary rather than starting over.
+  - The newest ~15k tokens of conversation are kept verbatim beside the summary.
+  - The summary lists running subagents and background jobs, so the agent still expects
+    their results.
+  - With **background** on (its default), it starts writing a summary 60k tokens before
+    the threshold and swaps it in when compaction is due. That costs a summary that may
+    never be used. **lxa does not do this** (the user: too expensive on local models).
+- **Antigravity** (its docs for `/compact`, and its forum):
+  - `/compact` takes optional instructions to steer the summary.
+  - Stop cancels a compaction and leaves the context untouched.
+  - A divider shows the size before and after ("182.4k → 31.2k, summary 5.1k").
+  - Earlier messages stay in the scrollback; only what is sent to the model shrinks.
+  - Automatic compaction is reported to trigger at 250k tokens, and its users complain that
+    it is fixed and loses detail. Hence lxa makes it configurable, keeps a verbatim tail,
+    and keeps everything searchable.
+
+### 9.2 How lxa compacts
+
+**Manual.** `/compact [instructions]` compacts now, whatever the size.
+
+**Automatic, in the foreground only.** It is on by default. Before each request, the
+runtime asks `lxa_compact.due`. It estimates the request as the prompt tokens the provider
+measured for the last reply, plus about chars/4 for everything added since.
+- When the request would leave less than `reserve` of the model's `context` free, the
+  agent compacts first, then sends the request.
+- When the provider rejects a request as too long, the agent compacts and retries, with
+  OpenCode's shrinking targets.
+- Nothing ever runs in the background, and no summary is written that is not used.
+
+**Cheapest step first: pruning.** Generating a summary is the slow part on a local model
+(5k tokens at 40 tokens/s is two minutes). So with `prune: true` (the default), the agent
+first tries pruning, with no model call:
+- Old tool outputs are replaced in the request by a one-line stub,
+  `[output of read src/x.lxl, 412 lines; history_read e:1832]`.
+- "Old" means outside the newest `keep` tokens.
+- The entries themselves are not changed; only the request is built without them.
+- If that leaves the request under half the window, pruning is the whole compaction.
+- Otherwise the agent summarizes.
+
+Pruning and summarizing both change the request's prefix, so the next request's prompt is
+processed again either way (no cache to keep).
+
+**Summarizing:**
+- The request is the current conversation plus a summary prompt as the last user message.
+  It changes no earlier message, so a server with a prefix cache (Shifter, llama.cpp,
+  DeepSeek) only has to process the prompt.
+- The template is our own, with OpenCode's sections. It has the same rules: preserve exact
+  paths, symbols, commands and errors; keep the user's unanswered requests in their own
+  words; record whether work is committed or pushed; no tools; no preamble.
+- After the first compaction, the prompt asks for the existing summary to be updated.
+- The new segment's transcript is the system prompt, then the summary, then the verbatim
+  tail (the newest `keep` tokens, from a whole exchange), then a fixed note:
+  - the running subagents and background commands, with their ids
+  - "Earlier history is in this session's store: history_search / history_read."
+- `/compact` instructions are appended to the summary prompt.
+- If the reply misses the template, one nudge is sent, as OpenCode does.
+
+**Per agent.** Each subagent has its own window and compacts on its own, with the same
+rules. A parent's summary lists its subagents and their states.
+
+**Storage and resume:**
+- A compaction is entries like any other: a `compact_start` entry (written first: section 5,
+  write before acting), then the summary entry, which opens segment n+1 and records the
+  seq where the tail starts.
+- The tail is referenced, not copied.
+- If lxa is killed mid-summary, resume finds the `compact_start` with no summary and runs
+  the compaction again.
+- The old segments stay in the database, searchable, and shown greyed in the scrollback.
+
+**In the TUI:**
+- The status line says "compacting · 1.2k tokens" while the summary streams.
+- Esc Esc cancels it and changes nothing.
+- When it ends, a divider shows `── compacted 182k → 31k (summary 5.1k, kept 14k) ──`,
+  or `── pruned 182k → 88k ──`.
+- The footer and sidebar always show the context used against the model's limit, and the
+  footer turns warning-coloured near the reserve.
+
+**Config** (globally, and per model or agent; the model wins over global):
+
+```yaml
+compaction:
+  auto: true          # compact before a request that would leave less than `reserve` free
+  reserve: 15%        # a share of the model's context, or a token count; at least 16k
+  keep: 15000         # tokens of recent conversation kept verbatim
+  prune: true         # first try leaving old tool outputs out of the request
+  model: ""           # a model ref to summarize with; empty = the agent's own model (uses its cache)
+  variant: ""         # the agent's own model with this variant
+  thinking: ""        # the thinking level for summaries (section 3.3), e.g. off or low
+```
+
+`thinking` is the usual choice: the same model at a lower thinking level for the summary
+(`compaction: {thinking: off}`). A level only changes request parameters, not the
+messages. With Qwen, `enable_thinking: false` changes only the end of the rendered prompt,
+so the cached prefix still matches. `variant` can change other parameters as well. If
+`model` is set, `variant` and `thinking` apply to that model. `/compact` takes the same as
+options: `/compact --thinking off [instructions]`, or `--variant NAME`, or `--model REF`.
+
+Setting `model` to a cloud model would send a local session's text to that provider, so
+`lxa config check` warns when a local provider's agents compact with a remote model.
+
+### 9.3 Clearing
+
+`/new` starts a new session; the old one stays resumable.
 
 ## 10. Timeline, revert and fork
 

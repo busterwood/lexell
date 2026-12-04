@@ -1,0 +1,124 @@
+// openai: retries against the fake server. A 429 with Retry-After: 1 is
+// sent again after a second; a 500 and a 503 after the backoff; a
+// connection dropped before the first byte of the body is sent again
+// (the body sent twice is the same). A 503 every time gives up after
+// maxAttempts with the count in the message; a Retry-After longer than
+// maxRetryAfterMs ends the retries at once and carries the wait; a 400 is
+// not retried; a reply that gave a delta and then broke is not sent again.
+// A refused connection is tried maxAttempts times. retry-after-ms wins over
+// Retry-After, and Retry-After may be an HTTP date.
+// expect: 429 then ok: attempts 2, waited about 1 s true
+// expect:   text "after the limit"
+// expect:   finish stop
+// expect:   end
+// expect: 500, 503 then ok: attempts 3
+// expect:   text "third time"
+// expect:   finish stop
+// expect:   end
+// expect: drop before the body: attempts 2, same body true
+// expect:   text "again"
+// expect:   finish stop
+// expect:   end
+// expect: always 503: HTTP 503 Service Unavailable (the server is overloaded): busy (after 3 attempts), retryable true
+// expect: long Retry-After: attempts 1, retryAfterMs 120000
+// expect: 400: attempts 1, retryable false
+// expect: drop after a delta:
+// expect:   text "half"
+// expect:   error http: network error: the connection broke during the reply: http: protocol: the connection closed inside the chunked body (URL)
+// expect: retry-after-ms: attempts 2, waited under 1 s true
+// expect: requests 15
+// expect: refused: kind http, attempts 3, retryable true
+// expect: dates: 5000 0 7000 -1 -1 -1
+import "task"
+import "time"
+import "strings"
+import "net"
+import "openai"
+import "openai_fake" as fake
+import "../support/openaitest" as t
+
+fn ok(text: &str): fake.Reply { return fake.events([fake.text(text), fake.finish("stop"), fake.done()]) }
+
+fn busy(): fake.Reply { return fake.status(503, &(fake.errorBody("busy", "overloaded"))) }
+
+fn ms(start: int): int { return (time.monotonicNs() - start) / 1000000 }
+
+// An address whose listener is closed again: connecting is refused.
+fn freePort(): str {
+    let ln = net.listen("127.0.0.1:0").unwrap()
+    return ln.localAddr()
+}
+
+fn main() {
+    let msgs: []openai.Message = [openai.user("hi")]
+    task.scope(fn(s: mut &task.Scope) {
+        let f = fake.start(s, [
+            fake.status(429, &(fake.errorBody("Rate limit reached", "rate_limit_exceeded"))).withHeader("Retry-After", "1"),
+            ok("after the limit"),
+            fake.status(500, "oops"), busy(), ok("third time"),
+            fake.events([fake.drop()]), ok("again"),
+            busy(), busy(), busy(),
+            fake.status(429, "slow down").withHeader("Retry-After", "120"),
+            fake.status(400, &(fake.errorBody("bad", "invalid_request_error"))),
+            fake.events([fake.text("half"), fake.drop()]),
+            fake.status(429, "slow down").withHeader("Retry-After", "30").withHeader("retry-after-ms", "40"),
+            ok("quick"),
+        ])
+        var cfg = openai.config(&f.baseUrl, "sk-test")
+        cfg.retryBaseMs = 20
+        cfg.maxAttempts = 3
+        let c = openai.newClient(cfg)
+
+        var start = time.monotonicNs()
+        var st = c.stream("m", &msgs, &[], &[], 0).unwrap()
+        let waited = ms(start)
+        println($"429 then ok: attempts {st.attempts()}, waited about 1 s {waited >= 950 && waited < 3000}")
+        println(t.drain(mut &st))
+
+        var st2 = c.stream("m", &msgs, &[], &[], 0).unwrap()
+        println($"500, 503 then ok: attempts {st2.attempts()}")
+        println(t.drain(mut &st2))
+
+        let before = f.count()
+        var st3 = c.stream("m", &msgs, &[], &[], 0).unwrap()
+        let text = t.drain(mut &st3)
+        let got = f.requests()
+        let same = got[before].body == got[before + 1].body && len(got[before].body) > 0
+        println($"drop before the body: attempts {st3.attempts()}, same body {same}")
+        println(text)
+
+        match c.stream("m", &msgs, &[], &[], 0) {
+            Ok(_) { println("always 503: a stream?") }
+            Err(e) { println($"always 503: {e.toStr()}, retryable {e.retryable}") }
+        }
+        match c.stream("m", &msgs, &[], &[], 0) {
+            Ok(_) { println("long Retry-After: a stream?") }
+            Err(e) { println($"long Retry-After: attempts {e.attempts}, retryAfterMs {e.retryAfterMs}") }
+        }
+        match c.stream("m", &msgs, &[], &[], 0) {
+            Ok(_) { println("400: a stream?") }
+            Err(e) { println($"400: attempts {e.attempts}, retryable {e.retryable}") }
+        }
+        var st4 = c.stream("m", &msgs, &[], &[], 0).unwrap()
+        println("drop after a delta:\n" + strings.replaceAll(&(t.drain(mut &st4)), f.baseUrl + "/chat/completions", "URL"))
+
+        start = time.monotonicNs()
+        var st5 = c.stream("m", &msgs, &[], &[], 0).unwrap()
+        println($"retry-after-ms: attempts {st5.attempts()}, waited under 1 s {ms(start) < 1000}")
+        t.drain(mut &st5)
+        println("requests " + f.count().toStr())
+    })
+
+    // a port nobody listens on
+    let addr = freePort()
+    var cfg = openai.config(&("http://" + addr + "/v1"), "")
+    cfg.retryBaseMs = 10
+    cfg.maxAttempts = 3
+    match openai.newClient(cfg).stream("m", &msgs, &[], &[], 0) {
+        Ok(_) { println("refused: a stream?") }
+        Err(e) { println($"refused: kind {e.kind.toStr()}, attempts {e.attempts}, retryable {e.retryable}") }
+    }
+
+    let now = 1792567680    // Wed, 21 Oct 2026 07:28:00 GMT
+    println($"dates: {openai.parseRetryAfter(" 5 ", now)} {openai.parseRetryAfter("Wed, 21 Oct 2026 07:27:00 GMT", now)} {openai.parseRetryAfter("Wed, 21 Oct 2026 07:28:07 GMT", now)} {openai.parseRetryAfter("Wed, 21 Foo 2026 07:28:07 GMT", now)} {openai.parseRetryAfter("-3", now)} {openai.parseRetryAfter("soon", now)}")
+}
