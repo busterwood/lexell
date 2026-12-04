@@ -825,6 +825,12 @@ it to a PNG. An agent opens the PNG and looks at the layout, colours, the spinne
 over the dimmed backdrop, and wrapping after a resize. Nothing needs installing: tmux,
 Chromium and the font are already on this machine (checked 2026-12-04).
 
+**Black-box scenarios.** `design/lxa-tests/` holds scenarios written by a tool-less agent
+from behaviour-only descriptions (`<area>.prompt.md` → `<area>.scenarios.md`, unedited),
+and the triage (`<area>.triage.md`): the decisions that settle their open questions, and
+one row per scenario saying who tests it and at which layer. `tools/scenario_check.py`
+fails if any scenario has no row. The decisions there are part of this design.
+
 `lexell/cmd/lxa_gate.py` and `tuidemo_gate.py` run layer-2 scripts. Every visual change
 lands with its golden files (layer 1) and at least one tuidrive script (layer 2).
 
