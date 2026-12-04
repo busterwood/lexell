@@ -47,7 +47,10 @@ const LIST_MAX = 300
 const GLOB_LIMIT = 100
 const GLOB_MAX = 2000
 const GLOB_LOOK_MAX = 200000
-const GREP_MAX = 200
+// grep: matches given by default and at most, and how much it looks at.
+const GREP_LIMIT = 100
+const GREP_MAX = 2000
+const GREP_BYTES_MAX = 268435456
 
 // ---- specs and argument checks
 
@@ -99,7 +102,8 @@ pub fn all(): []Tool {
              arg("limit", "integer", false, "the most files to give (default 100, at most 2000)")]),
         tool("grep", "Search file contents with a regular expression (RE2 syntax), ignoring what .gitignore ignores. Gives path:line: text.", true,
             [arg("pattern", "string", true, "the regular expression"), arg("path", "string", false, "a directory or file (default: the project)"),
-             arg("include", "string", false, "only files matching this glob, e.g. *.lxl")]),
+             arg("include", "string", false, "only files matching this glob, e.g. *.lxl"),
+             arg("limit", "integer", false, "the most matching lines to give (default 100, at most 2000)")]),
         tool("list", "List a directory as a tree (three levels), ignoring what .gitignore ignores.", true,
             [arg("path", "string", false, "the directory (default: the project)")]),
         tool("bash", "Run a shell command (bash -c) in the project directory. Output and errors are combined; long output keeps its start and end. With background true it runs as a job and returns at once: use it for dev servers, watchers and long builds or test runs; you get a message when the job ends, bash_output reads its output, bash_stop ends it.", false,
@@ -771,17 +775,25 @@ fn grepTool(j: &Job): Out {
             Err(e) { return fail("bad include: " + e.toStr()) }
         }
     } else { None }
+    var limit = argInt(&j.args, "limit", GREP_LIMIT)
+    if limit < 1 { limit = GREP_LIMIT }
+    if limit > GREP_MAX { limit = GREP_MAX }
     let target = base(j)
-    var hits = ""
-    var count = 0
-    var more = false
-    var files: []str = []
+    var g = Grep{hits: "", count: 0, limit: limit, more: false, bytes: 0}
     if fs.isFile(&target) {
-        append(mut &files, target.clone())
+        grepFile(&target, &j.root, &re, mut &g)
     } else if fs.isDir(&target) {
+        // Files are searched as the walk finds them, so it stops at the limit.
         var ig = newIgnore()
         if target != j.root && !outside(&target, &j.root) { loadAbove(&j.root, &rel(&target, &j.root), mut &ig) }
+        var looked = 0
+        var tooMuch = ""
         walk(&target, "", mut &ig, -1, true, fn(p: &str, isDir: bool): bool {
+            looked += 1
+            if looked > GLOB_LOOK_MAX {
+                tooMuch = $"looking at {GLOB_LOOK_MAX} paths"
+                return false
+            }
             if isDir { return true }
             match &incPat {
                 Some(ip) {
@@ -791,54 +803,70 @@ fn grepTool(j: &Job): Out {
                 }
                 None {}
             }
-            append(mut &files, fs.join(&target, p))
-            return len(files) < 100000
+            if !grepFile(&fs.join(&target, p), &j.root, &re, mut &g) { return false }
+            if g.bytes > GREP_BYTES_MAX {
+                tooMuch = $"reading {GREP_BYTES_MAX / 1048576} MB"
+                return false
+            }
+            // Let the screen and the other agents run; stop when interrupted.
+            return task.yield().isOk()
         })
+        if len(tooMuch) > 0 {
+            return ok((if g.count == 0 { "no matches so far\n" } else { g.hits.clone() }) +
+                $"(stopped after {tooMuch}: give path, or include, to narrow the search)\n")
+        }
     } else {
         return fail(target + " does not exist")
     }
-    var read = 0
-    for f in &files {
-        if more { break }
-        // Let the screen and the other agents run now and then; stop when interrupted.
-        read += 1
-        if read % 64 == 0 && task.yield().isErr() { break }
-        let st = match fs.stat(f) {
-            Ok(s) { s }
-            Err(_) { continue }
-        }
-        if st.size > 4194304 { continue }
-        let text = match io.read(f) {
-            Ok(t) { t }
-            Err(_) { continue }
-        }
-        let probe = text[0..min(len(text), 8192)]
-        if strings.indexOfByte(probe, 0, 0) >= 0 { continue }
-        var n = 0
-        for line in strings.lines(&text) {
-            n += 1
-            if !re.isMatch(line) { continue }
-            if count >= GREP_MAX {
-                more = true
-                break
-            }
-            hits += rel(f, &j.root)
-            hits += ":"
-            hits.addInt(n)
-            hits += ": "
-            if len(line) > 300 {
-                hits += lxa_store.cutUtf8(line, 300)
-                hits.addLine(" ...")
-            } else {
-                hits.addLine(line)
-            }
-            count += 1
-        }
-        task.yield()
+    if g.count == 0 { return ok("no matches") }
+    if g.more { g.hits += $"(showing the first {limit} matches: narrow the pattern or the path, or raise limit)\n" }
+    return ok(g.hits)
+}
+
+type Grep = record {
+    hits: str
+    count: int
+    limit: int
+    more: bool       // a match past the limit was found
+    bytes: int       // read so far
+}
+
+// Adds f's matching lines to g; false once the limit is passed. Files over
+// 4 MiB and binary files (a NUL in the first 8 KiB) are skipped.
+fn grepFile(f: &str, root: &str, re: &regex.Regex, g: mut &Grep): bool {
+    let st = match fs.stat(f) {
+        Ok(s) { s }
+        Err(_) { return true }
     }
-    if count == 0 { return ok("no matches") }
-    if more { hits += $"(stopped at {GREP_MAX} matches; narrow the pattern or the path)\n" }
-    return ok(hits)
+    if st.size > 4194304 { return true }
+    let text = match io.read(f) {
+        Ok(t) { t }
+        Err(_) { return true }
+    }
+    g.bytes += len(text)
+    let probe = text[0..min(len(text), 8192)]
+    if strings.indexOfByte(probe, 0, 0) >= 0 { return true }
+    var n = 0
+    for line in strings.lines(&text) {
+        n += 1
+        if !re.isMatch(line) { continue }
+        if g.count >= g.limit {
+            g.more = true
+            return false
+        }
+        g.hits += rel(f, root)
+        g.hits += ":"
+        g.hits.addInt(n)
+        g.hits += ": "
+        if len(line) > 300 {
+            g.hits += lxa_store.cutUtf8(line, 300)
+            g.hits.addLine(" ...")
+        } else {
+            g.hits.addLine(line)
+        }
+        g.count += 1
+    }
+    return true
 }
 
 fn listTool(j: &Job): Out {

@@ -999,6 +999,9 @@ lands with its golden files (layer 1) and at least one tuidrive script (layer 2)
       (`.github/**`)
     - gives 100 matches by default (`limit`, at most 2000) and says when there were more
     - gives up after looking at 200,000 paths and says how to narrow the search
+  - `grep` likewise gives 100 matching lines by default (`limit`, at most 2000). It searches
+    each file as the walk finds it, so it stops at the limit, and it gives up after
+    200,000 paths or 256 MB read. Like OpenCode's, it searches hidden files (not `.git`).
   - `bash`, in its own process group
   - `plan` (the stages behind the summary view, section 7.7), `skill`
   - `task` (start a subagent; foreground or `background: true`), `send`, `wait`
