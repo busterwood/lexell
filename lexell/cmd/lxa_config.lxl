@@ -1,0 +1,818 @@
+// lxa_config: lxa's configuration (design/lxa.md sections 3.1 and 3.2).
+//
+// The user's file is ~/.config/lxa/config.yaml (LXA_CONFIG names another);
+// a project's .lxa/config.yaml, found from the working directory upwards,
+// is merged over it key by key, so its keys win. Only what is configured
+// exists: the providers, models and variants of these files are all lxa
+// offers.
+//
+//     model: shifter/qwen3.6-35b-a3b-sq4:coding
+//     small_model: deepseek/deepseek-flash
+//     providers:
+//       deepseek:
+//         api: chat
+//         base_url: https://api.deepseek.com
+//         api_key: { command: [secret-tool, lookup, service, lxa, provider, deepseek] }
+//         models:
+//           deepseek-flash: { context: 1048576, output: 393216, price: { input: 0.15, cached: 0.003, output: 0.60 } }
+//
+// A request's parameters merge provider, then model, then variant, then the
+// agent definition, the later winning. temperature, top_p, top_k and
+// max_tokens are checked; any other key goes to the request body as given.
+// Problems (unknown keys, bad values) do not stop loading: they are listed
+// in Config.problems, and `lxa config check` prints them.
+import "yaml"
+import "json"
+import "io"
+import "os"
+import "fs"
+import "strings"
+import "proc"
+import "./lxa_core"
+
+// Where a provider's API key comes from. Literal is for placeholders such
+// as a local server's; real keys belong in the keyring or the environment.
+pub type KeySource = closed {
+    NoKey
+    Literal(str)
+    Env(str)
+    Command([]str)
+    File(str)
+}
+
+// USD per million tokens.
+pub type Price = value record {
+    pub input: Decimal
+    pub cached: Decimal
+    pub output: Decimal
+}
+
+pub type Variant = record {
+    pub name: str
+    pub params: []lxa_core.Param
+}
+
+pub type Model = record {
+    pub id: str
+    pub name: str
+    pub context: int
+    pub output: int
+    pub price: Option[Price]
+    pub params: []lxa_core.Param
+    pub variants: []Variant
+}
+
+pub type Provider = record {
+    pub id: str
+    pub name: str
+    pub api: str              // chat | responses | anthropic
+    pub baseUrl: str
+    pub key: KeySource
+    pub reasoningField: str
+    pub sendReasoning: bool   // send reasoning back on earlier assistant messages
+    pub params: []lxa_core.Param
+    pub models: []Model
+}
+
+// What a permission rule does.
+pub type Effect = value closed { Allow; Ask; Deny }
+
+pub fn (e: Effect) toStr(): str {
+    return match e {
+        Effect.Allow { "allow" }
+        Effect.Ask { "ask" }
+        Effect.Deny { "deny" }
+    }
+}
+
+// A permission rule: for tool (or "*"), a call whose subject (a command, a
+// path) matches pattern gets effect. The last matching rule wins.
+pub type Rule = record {
+    pub tool: str
+    pub pattern: str
+    pub effect: Effect
+}
+
+// An agent definition's settings from the config (`agents:`).
+pub type AgentConf = record {
+    pub name: str
+    pub model: str
+    pub steps: int            // 0: the definition's default
+    pub params: []lxa_core.Param
+    pub rules: []Rule
+    pub prompt: str           // added to the definition's system prompt
+}
+
+pub type Config = record {
+    pub model: str
+    pub smallModel: str
+    pub providers: []Provider
+    pub agents: []AgentConf
+    pub rules: []Rule
+    pub autoCompact: bool
+    pub compactAt: float      // the share of the context that triggers it
+    pub files: []str          // the files read, user first
+    pub problems: []str
+}
+
+// A model reference resolved against the config: everything a request needs.
+pub type Resolved = record {
+    pub ref: lxa_core.ModelRef
+    pub provider: str
+    pub api: str
+    pub baseUrl: str
+    pub key: KeySource
+    pub reasoningField: str
+    pub sendReasoning: bool
+    pub model: str
+    pub name: str
+    pub context: int
+    pub output: int
+    pub price: Option[Price]
+    pub params: []lxa_core.Param
+}
+
+// ---- finding and loading the files
+
+// The user's config file: $LXA_CONFIG, else $XDG_CONFIG_HOME/lxa/config.yaml,
+// else ~/.config/lxa/config.yaml.
+pub fn userPath(): str {
+    match os.env("LXA_CONFIG") {
+        Some(p) { if len(p) > 0 { return p } }
+        None {}
+    }
+    match os.env("XDG_CONFIG_HOME") {
+        Some(x) { if len(x) > 0 { return fs.join(&x, "lxa/config.yaml") } }
+        None {}
+    }
+    return fs.join(&os.homeDir(), ".config/lxa/config.yaml")
+}
+
+// The project's .lxa/config.yaml: the nearest one from dir upwards, stopping
+// at the home directory. "" when there is none.
+pub fn projectPath(dir: &str): str {
+    let home = os.homeDir()
+    var d = dir.clone()
+    while len(d) > 0 {
+        let p = fs.join(&d, ".lxa/config.yaml")
+        if fs.isFile(&p) { return p }
+        if d == home || d == "/" { break }
+        let up = fs.dirName(&d)
+        if up == d { break }
+        d = up
+    }
+    return ""
+}
+
+// Loads the user's file and the project's from dir. A missing file is no
+// problem (an empty config); a file that is not YAML is an error.
+pub fn load(dir: &str): Result[Config, str] {
+    return loadFiles(&userPath(), &projectPath(dir))
+}
+
+// Loads user (if it exists) with project ("" for none) merged over it.
+pub fn loadFiles(user: &str, project: &str): Result[Config, str] {
+    var root = yaml.mapping()
+    var files: []str = []
+    for p in [user.clone(), project.clone()] {
+        if len(p) == 0 || !fs.isFile(&p) { continue }
+        let text = match io.read(&p) {
+            Ok(t) { t }
+            Err(e) { return Err(p + ": " + e.toStr()) }
+        }
+        let n = match yaml.parse(&text) {
+            Ok(n) { n }
+            Err(e) { return Err(p + ": " + e.toStr()) }
+        }
+        if n.isNull() { continue }
+        if !n.isMap() { return Err(p + ": the config must be a mapping") }
+        root = merge(root, &n)
+        append(mut &files, p)
+    }
+    var c = decode(&root)
+    c.files = files
+    return Ok(c)
+}
+
+// Parses one config text (for tests and `config check` of a single file).
+pub fn parseText(text: &str): Result[Config, str] {
+    let n = match yaml.parse(text) {
+        Ok(n) { n }
+        Err(e) { return Err(e.toStr()) }
+    }
+    if n.isNull() { return Ok(decode(&yaml.mapping())) }
+    if !n.isMap() { return Err("the config must be a mapping") }
+    return Ok(decode(&n))
+}
+
+// over's keys win; mappings present in both are merged key by key.
+fn merge(var base: yaml.Node, over: &yaml.Node): yaml.Node {
+    for e in over.entries() {
+        if e.key.strView().isNone() { continue }
+        let k = keyOf(&e.key)
+        var merged = false
+        var next = yaml.null()
+        match base.get(&k) {
+            Some(b) {
+                if b.isMap() && e.value.isMap() {
+                    next = merge(b.clone(), &e.value)
+                    merged = true
+                }
+            }
+            None {}
+        }
+        if merged { base.set(&k, next) } else { base.set(&k, e.value.clone()) }
+    }
+    return base
+}
+
+// ---- decoding
+
+fn decode(root: &yaml.Node): Config {
+    var c = Config{model: "", smallModel: "", providers: [], agents: [], rules: [], autoCompact: false,
+        compactAt: 0.8f, files: [], problems: []}
+    var probs: []str = []
+    for e in root.entries() {
+        let k = keyOf(&e.key)
+        if k == "model" { c.model = strAt(&e.value, "model", mut &probs) }
+        else if k == "small_model" { c.smallModel = strAt(&e.value, "small_model", mut &probs) }
+        else if k == "providers" {
+            if !e.value.isMap() { append(mut &probs, "providers: want a mapping") } else {
+                for pe in e.value.entries() {
+                    append(mut &c.providers, decodeProvider(&keyOf(&pe.key), &pe.value, mut &probs))
+                }
+            }
+        }
+        else if k == "agents" {
+            if !e.value.isMap() { append(mut &probs, "agents: want a mapping") } else {
+                for ae in e.value.entries() {
+                    append(mut &c.agents, decodeAgent(&keyOf(&ae.key), &ae.value, mut &probs))
+                }
+            }
+        }
+        else if k == "permissions" { decodeRules(&e.value, "permissions", mut &c.rules, mut &probs) }
+        else if k == "session" {
+            if !e.value.isMap() { append(mut &probs, "session: want a mapping") } else {
+                for se in e.value.entries() {
+                    let sk = keyOf(&se.key)
+                    if sk == "auto_compact" {
+                        match se.value.asBool() {
+                            Some(b) { c.autoCompact = b }
+                            None { append(mut &probs, "session.auto_compact: want true or false") }
+                        }
+                    } else if sk == "compact_at" {
+                        match se.value.asFloat() {
+                            Some(f) {
+                                if f > 0.0f && f < 1.0f { c.compactAt = f }
+                                else { append(mut &probs, "session.compact_at: want a share between 0 and 1") }
+                            }
+                            None { append(mut &probs, "session.compact_at: want a number") }
+                        }
+                    } else if sk != "resume" && sk != "busy_prompt" {
+                        append(mut &probs, "session." + sk + ": unknown key")
+                    }
+                }
+            }
+        }
+        else if k == "ui" || k == "keys" || k == "prompt" {}   // read by the UI
+        else { append(mut &probs, k + ": unknown key") }
+    }
+    c.problems = probs
+    return c
+}
+
+fn keyOf(n: &yaml.Node): str {
+    return match n.strView() {
+        Some(s) { s.clone() }
+        None { n.toStr() }
+    }
+}
+
+fn strAt(n: &yaml.Node, path: &str, probs: mut &[]str): str {
+    match n.strView() {
+        Some(s) { return s.clone() }
+        None {}
+    }
+    if !n.isNull() { append(probs, path + ": want a string") }
+    return ""
+}
+
+fn intAt(n: &yaml.Node, path: &str, probs: mut &[]str): int {
+    match n.asInt() {
+        Some(i) {
+            if i < 0 { append(probs, path + ": want a number >= 0") }
+            return i
+        }
+        None {}
+    }
+    append(probs, path + ": want a whole number")
+    return 0
+}
+
+fn decodeProvider(id: &str, n: &yaml.Node, probs: mut &[]str): Provider {
+    var p = Provider{id: id.clone(), name: id.clone(), api: "chat", baseUrl: "", key: KeySource.NoKey,
+        reasoningField: "reasoning_content", sendReasoning: false, params: [], models: []}
+    let at = "providers." + id
+    if !n.isMap() {
+        append(probs, at + ": want a mapping")
+        return p
+    }
+    for e in n.entries() {
+        let k = keyOf(&e.key)
+        let here = at + "." + k
+        if k == "name" { p.name = strAt(&e.value, &here, probs) }
+        else if k == "api" {
+            p.api = strAt(&e.value, &here, probs)
+            if p.api != "chat" && p.api != "responses" && p.api != "anthropic" {
+                append(probs, here + ": want chat, responses or anthropic")
+            } else if p.api != "chat" {
+                append(probs, here + ": only chat is supported so far")
+            }
+        }
+        else if k == "base_url" { p.baseUrl = strAt(&e.value, &here, probs) }
+        else if k == "api_key" { p.key = decodeKey(&e.value, &here, probs) }
+        else if k == "reasoning_field" { p.reasoningField = strAt(&e.value, &here, probs) }
+        else if k == "send_reasoning" {
+            match e.value.asBool() {
+                Some(b) { p.sendReasoning = b }
+                None { append(probs, here + ": want true or false") }
+            }
+        }
+        else if k == "params" { p.params = decodeParams(&e.value, &here, probs) }
+        else if k == "models" {
+            if !e.value.isMap() { append(probs, here + ": want a mapping") } else {
+                for me in e.value.entries() {
+                    append(mut &p.models, decodeModel(&keyOf(&me.key), &me.value, &at, probs))
+                }
+            }
+        }
+        else { append(probs, here + ": unknown key") }
+    }
+    if len(p.baseUrl) == 0 { append(probs, at + ": no base_url") }
+    return p
+}
+
+fn decodeKey(n: &yaml.Node, at: &str, probs: mut &[]str): KeySource {
+    match n.strView() {
+        Some(s) { return KeySource.Literal(s.clone()) }
+        None {}
+    }
+    if !n.isMap() || n.size() != 1 {
+        append(probs, at + ": want { env: NAME }, { command: [...] }, { file: PATH } or a string")
+        return KeySource.NoKey
+    }
+    for e in n.entries() {
+        let k = keyOf(&e.key)
+        if k == "env" { return KeySource.Env(strAt(&e.value, &(at + ".env"), probs)) }
+        if k == "file" { return KeySource.File(strAt(&e.value, &(at + ".file"), probs)) }
+        if k == "command" {
+            var argv: []str = []
+            if e.value.isSeq() {
+                for item in e.value.items() { append(mut &argv, strAt(&item, &(at + ".command"), probs)) }
+            } else {
+                append(probs, at + ".command: want a list of words")
+            }
+            if len(argv) == 0 { append(probs, at + ".command: empty") }
+            return KeySource.Command(argv)
+        }
+        append(probs, at + "." + k + ": unknown key source")
+    }
+    return KeySource.NoKey
+}
+
+fn decodeModel(id: &str, n: &yaml.Node, under: &str, probs: mut &[]str): Model {
+    var m = Model{id: id.clone(), name: id.clone(), context: 0, output: 0, price: None, params: [], variants: []}
+    let at = under + ".models." + id
+    if n.isNull() { return m }
+    if !n.isMap() {
+        append(probs, at + ": want a mapping")
+        return m
+    }
+    for e in n.entries() {
+        let k = keyOf(&e.key)
+        let here = at + "." + k
+        if k == "name" { m.name = strAt(&e.value, &here, probs) }
+        else if k == "context" { m.context = intAt(&e.value, &here, probs) }
+        else if k == "output" { m.output = intAt(&e.value, &here, probs) }
+        else if k == "params" { m.params = decodeParams(&e.value, &here, probs) }
+        else if k == "price" { m.price = decodePrice(&e.value, &here, probs) }
+        else if k == "variants" {
+            if !e.value.isMap() { append(probs, here + ": want a mapping") } else {
+                for ve in e.value.entries() {
+                    let vn = keyOf(&ve.key)
+                    append(mut &m.variants, Variant{name: vn.clone(),
+                        params: decodeParams(&ve.value, &(here + "." + vn), probs)})
+                }
+            }
+        }
+        else { append(probs, here + ": unknown key") }
+    }
+    return m
+}
+
+fn decodePrice(n: &yaml.Node, at: &str, probs: mut &[]str): Option[Price] {
+    if !n.isMap() {
+        append(probs, at + ": want { input, cached, output }")
+        return None
+    }
+    var p = Price{input: 0m, cached: 0m, output: 0m}
+    for e in n.entries() {
+        let k = keyOf(&e.key)
+        if e.value.asDecimal().isNone() {
+            append(probs, at + "." + k + ": want a number")
+            continue
+        }
+        let d = e.value.asDecimal().unwrap()
+        if k == "input" { p.input = d }
+        else if k == "cached" { p.cached = d }
+        else if k == "output" { p.output = d }
+        else { append(probs, at + "." + k + ": unknown key") }
+    }
+    return Some(p)
+}
+
+// A params mapping (or a variant's: the same shape). The checked keys must
+// be numbers in range; a bad one is reported and left out.
+fn decodeParams(n: &yaml.Node, at: &str, probs: mut &[]str): []lxa_core.Param {
+    var out: []lxa_core.Param = []
+    if n.isNull() { return out }
+    if !n.isMap() {
+        append(probs, at + ": want a mapping of parameters")
+        return out
+    }
+    for e in n.entries() {
+        let k = keyOf(&e.key)
+        let msg = checkParam(&k, &e.value)
+        if len(msg) > 0 {
+            append(probs, at + "." + k + ": " + msg)
+            continue
+        }
+        match yaml.toJson(&e.value) {
+            Ok(j) { append(mut &out, lxa_core.Param{name: k, json: json.write(&j, &json.compact())}) }
+            Err(err) { append(probs, at + "." + k + ": " + err.toStr()) }
+        }
+    }
+    return out
+}
+
+// "" when the parameter's value is acceptable, else what is wrong.
+pub fn checkParam(name: &str, v: &yaml.Node): str {
+    if name == "temperature" { return inRange(v, 0.0f, 2.0f, false) }
+    if name == "top_p" { return inRange(v, 0.0f, 1.0f, false) }
+    if name == "top_k" { return inRange(v, 0.0f, 1000000.0f, true) }
+    if name == "max_tokens" { return inRange(v, 1.0f, 100000000.0f, true) }
+    return ""
+}
+
+fn inRange(v: &yaml.Node, lo: float, hi: float, whole: bool): str {
+    if whole {
+        match v.asInt() {
+            Some(i) {
+                if float(i) < lo || float(i) > hi { return $"want a whole number from {lo:.0f} to {hi:.0f}" }
+                return ""
+            }
+            None { return "want a whole number" }
+        }
+    }
+    match v.asFloat() {
+        Some(f) {
+            if f < lo || f > hi { return $"want a number from {lo:.1f} to {hi:.1f}" }
+            return ""
+        }
+        None { return "want a number" }
+    }
+}
+
+fn decodeAgent(name: &str, n: &yaml.Node, probs: mut &[]str): AgentConf {
+    var a = AgentConf{name: name.clone(), model: "", steps: 0, params: [], rules: [], prompt: ""}
+    let at = "agents." + name
+    if !n.isMap() {
+        append(probs, at + ": want a mapping")
+        return a
+    }
+    for e in n.entries() {
+        let k = keyOf(&e.key)
+        let here = at + "." + k
+        if k == "model" { a.model = strAt(&e.value, &here, probs) }
+        else if k == "steps" { a.steps = intAt(&e.value, &here, probs) }
+        else if k == "params" { a.params = decodeParams(&e.value, &here, probs) }
+        else if k == "permissions" { decodeRules(&e.value, &here, mut &a.rules, probs) }
+        else if k == "prompt" { a.prompt = strAt(&e.value, &here, probs) }
+        else if k == "description" || k == "color" || k == "mode" || k == "hidden" {}
+        else { append(probs, here + ": unknown key") }
+    }
+    return a
+}
+
+// permissions: { bash: ask, edit: { "*.lock": deny, "*": allow } }
+fn decodeRules(n: &yaml.Node, at: &str, out: mut &[]Rule, probs: mut &[]str) {
+    if !n.isMap() {
+        append(probs, at + ": want a mapping of tool to allow, ask or deny")
+        return
+    }
+    for e in n.entries() {
+        let tool = keyOf(&e.key)
+        if e.value.isMap() {
+            for pe in e.value.entries() {
+                let pat = keyOf(&pe.key)
+                match effectOf(&pe.value) {
+                    Some(ef) { append(out, Rule{tool: tool.clone(), pattern: pat, effect: ef}) }
+                    None { append(probs, at + "." + tool + "." + pat + ": want allow, ask or deny") }
+                }
+            }
+        } else {
+            match effectOf(&e.value) {
+                Some(ef) { append(out, Rule{tool: tool, pattern: "*", effect: ef}) }
+                None { append(probs, at + "." + tool + ": want allow, ask or deny") }
+            }
+        }
+    }
+}
+
+fn effectOf(n: &yaml.Node): Option[Effect] {
+    return match n.strView() {
+        Some(s) {
+            if s == "allow" { Some(Effect.Allow) } else if s == "ask" { Some(Effect.Ask) }
+            else if s == "deny" { Some(Effect.Deny) } else { None }
+        }
+        None { None }
+    }
+}
+
+// ---- lookups
+
+pub fn (c: &Config) provider(id: &str): Option[&Provider] {
+    for i in 0..len(c.providers) { if c.providers[i].id == id { return Some(&c.providers[i]) } }
+    return None
+}
+
+pub fn (c: &Config) agent(name: &str): Option[&AgentConf] {
+    for i in 0..len(c.agents) { if c.agents[i].name == name { return Some(&c.agents[i]) } }
+    return None
+}
+
+// Merges params into out: a later value of the same name replaces the earlier.
+pub fn mergeParams(out: mut &[]lxa_core.Param, ps: &[]lxa_core.Param) {
+    for p in ps {
+        var found = false
+        for i in 0..len(out) {
+            if out[i].name == p.name {
+                out[i].json = p.json.clone()
+                found = true
+                break
+            }
+        }
+        if !found { append(out, lxa_core.Param{name: p.name.clone(), json: p.json.clone()}) }
+    }
+}
+
+// Resolves "provider/model[:variant]", with the agent's params merged last.
+pub fn (c: &Config) resolve(ref: &str, agentParams: &[]lxa_core.Param): Result[Resolved, str] {
+    let r = match lxa_core.parseModelRef(ref) {
+        Some(r) { r }
+        None { return Err("bad model " + ref + " (want provider/model[:variant])") }
+    }
+    var pi = -1
+    for i in 0..len(c.providers) { if c.providers[i].id == r.provider { pi = i } }
+    if pi < 0 { return Err("no provider " + r.provider + " in the config") }
+    let p = &c.providers[pi]
+    for m in &p.models {
+        if m.id != r.model { continue }
+        var ps: []lxa_core.Param = []
+        mergeParams(mut &ps, &p.params)
+        mergeParams(mut &ps, &m.params)
+        if len(r.variant) > 0 {
+            var found = false
+            for v in &m.variants {
+                if v.name == r.variant {
+                    mergeParams(mut &ps, &v.params)
+                    found = true
+                }
+            }
+            if !found { return Err("model " + r.provider + "/" + r.model + " has no variant " + r.variant) }
+        }
+        mergeParams(mut &ps, agentParams)
+        return Ok(Resolved{ref: lxa_core.ModelRef{provider: r.provider.clone(), model: r.model.clone(),
+                variant: r.variant.clone()}, provider: p.id.clone(), api: p.api.clone(), baseUrl: p.baseUrl.clone(),
+            key: cloneKey(&p.key), reasoningField: p.reasoningField.clone(), sendReasoning: p.sendReasoning,
+            model: m.id.clone(), name: m.name.clone(), context: m.context, output: m.output, price: m.price,
+            params: ps})
+    }
+    return Err("provider " + r.provider + " has no model " + r.model)
+}
+
+fn cloneKey(k: &KeySource): KeySource {
+    return match k {
+        KeySource.NoKey { KeySource.NoKey }
+        KeySource.Literal(s) { KeySource.Literal(s.clone()) }
+        KeySource.Env(s) { KeySource.Env(s.clone()) }
+        KeySource.Command(a) { KeySource.Command(strings.owned(a)) }
+        KeySource.File(s) { KeySource.File(s.clone()) }
+    }
+}
+
+// The environment variable that overrides a provider's key for one run:
+// DEEPSEEK_API_KEY for deepseek.
+pub fn keyEnvName(provider: &str): str {
+    var s = ""
+    for i in 0..len(provider) {
+        let b = provider[i]
+        if b >= 'a' && b <= 'z' { s.addByte(b - 32) }
+        else if (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { s.addByte(b) }
+        else { s.addByte('_') }
+    }
+    return s + "_API_KEY"
+}
+
+// Reads a provider's key: the override variable when set, else its source.
+// The key is never printed or stored; errors name the source, not the key.
+pub fn readKey(provider: &str, k: &KeySource): Result[str, str] {
+    match os.env(&keyEnvName(provider)) {
+        Some(v) { if len(v) > 0 { return Ok(v) } }
+        None {}
+    }
+    match k {
+        KeySource.NoKey { return Ok("") }
+        KeySource.Literal(s) { return Ok(s.clone()) }
+        KeySource.Env(name) {
+            let v = os.envOr(name, "")
+            if len(v) == 0 { return Err("environment variable " + name + " is not set") }
+            return Ok(v)
+        }
+        KeySource.File(path) {
+            let p = expandHome(path)
+            let text = match io.read(&p) {
+                Ok(t) { t }
+                Err(e) { return Err("key file " + p + ": " + e.toStr()) }
+            }
+            let key = strings.trim(firstLine(&text))
+            if len(key) == 0 { return Err("key file " + p + " is empty") }
+            return Ok(key)
+        }
+        KeySource.Command(argv) {
+            if len(argv) == 0 { return Err("empty key command") }
+            var rest: []str = []
+            for i in 1..len(argv) { append(mut &rest, argv[i].clone()) }
+            var cmd = proc.command(&argv[0], rest)
+            cmd.stderr = proc.Stdio.Null
+            let out = match proc.output(&cmd) {
+                Ok(o) { o }
+                Err(e) { return Err("key command " + argv[0] + ": " + e.toStr()) }
+            }
+            if !out.exit.ok() { return Err("key command " + argv[0] + " failed: " + out.exit.toStr()) }
+            let key = strings.trim(firstLine(&out.stdoutStr()))
+            if len(key) == 0 { return Err("key command " + argv[0] + " gave no key") }
+            return Ok(key)
+        }
+    }
+}
+
+fn firstLine(s: &str): &str {
+    var end = 0
+    while end < len(s) && s[end] != '\n' && s[end] != '\r' { end += 1 }
+    return s[0..end]
+}
+
+fn expandHome(p: &str): str {
+    if strings.startsWith(p, "~/") { return fs.join(&os.homeDir(), p[2..]) }
+    return p.clone()
+}
+
+// ---- lxa config check
+
+// Everything wrong with the config: its problems, model references that do
+// not resolve, and keys that cannot be found (the key sources are tried,
+// the keys never shown).
+pub fn (c: &Config) check(): []str {
+    var out: []str = []
+    for p in &c.problems { append(mut &out, p.clone()) }
+    if len(c.model) == 0 { append(mut &out, "model: no default model") }
+    var refs: []str = []
+    if len(c.model) > 0 { append(mut &refs, c.model.clone()) }
+    if len(c.smallModel) > 0 { append(mut &refs, c.smallModel.clone()) }
+    for a in &c.agents { if len(a.model) > 0 { append(mut &refs, a.model.clone()) } }
+    for r in &refs {
+        match c.resolve(r, &[]) {
+            Ok(_) {}
+            Err(e) { append(mut &out, e) }
+        }
+    }
+    for p in &c.providers {
+        if len(p.models) == 0 { append(mut &out, "providers." + p.id + ": no models") }
+        match readKey(&p.id, &p.key) {
+            Ok(_) {}
+            Err(e) { append(mut &out, "providers." + p.id + ".api_key: " + e) }
+        }
+    }
+    return out
+}
+
+// ---- lxa config import-opencode
+
+// The provider block of an opencode.json, as lxa YAML (a `providers:`
+// mapping). Literal keys longer than a placeholder are not copied: the
+// provider gets { env: NAME_API_KEY } and a comment instead.
+pub fn importOpencode(text: &str): Result[str, str] {
+    let j = match json.parse(text) {
+        Ok(j) { j }
+        Err(e) { return Err("opencode.json: " + e.toStr()) }
+    }
+    // OpenCode's schema calls it provider; some files say providers.
+    let block = match j.get("provider") {
+        Some(b) { b.clone() }
+        None {
+            match j.get("providers") {
+                Some(b) { b.clone() }
+                None { return Err("opencode.json has no provider block") }
+            }
+        }
+    }
+    if !block.isObject() { return Err("opencode.json: provider is not an object") }
+    var provs = yaml.mapping()
+    for id in block.keys() {
+        let p = block.field(&id)
+        var y = yaml.mapping()
+        match p.get("name") {
+            Some(n) { match n.asStr() { Some(s) { y.set("name", yaml.string(&s)) } None {} } }
+            None {}
+        }
+        y.set("api", yaml.string("chat"))
+        // options (OpenCode) or settings: baseURL and apiKey.
+        var opts = json.object()
+        match p.get("options") { Some(o) { opts = o.clone() } None {} }
+        match p.get("settings") { Some(o) { opts = o.clone() } None {} }
+        var base = ""
+        match opts.get("baseURL") { Some(b) { base = b.asStr().unwrapOr("") } None {} }
+        if len(base) == 0 && id == "deepseek" { base = "https://api.deepseek.com" }
+        if len(base) > 0 { y.set("base_url", yaml.string(&base)) }
+        match opts.get("apiKey") {
+            Some(k) { y.set("api_key", importKey(&id, &k.asStr().unwrapOr(""))) }
+            None {}
+        }
+        var models = yaml.mapping()
+        var reasoningField = ""
+        match p.get("models") {
+            Some(ms) {
+                for mid in ms.keys() {
+                    let m = ms.field(&mid)
+                    var ym = yaml.mapping()
+                    match m.get("name") { Some(n) { match n.asStr() { Some(s) { ym.set("name", yaml.string(&s)) } None {} } } None {} }
+                    match m.path(&["limit", "context"]) { Some(v) { ym.set("context", yaml.fromJson(&v)) } None {} }
+                    match m.path(&["limit", "output"]) { Some(v) { ym.set("output", yaml.fromJson(&v)) } None {} }
+                    match m.path(&["compatibility", "reasoningField"]) {
+                        Some(v) { reasoningField = v.asStr().unwrapOr("") }
+                        None {}
+                    }
+                    match m.get("body") { Some(b) { ym.set("params", yaml.fromJson(b)) } None {} }
+                    match m.get("options") { Some(b) { if b.size() > 0 { ym.set("params", yaml.fromJson(b)) } } None {} }
+                    match m.get("variants") {
+                        Some(vs) {
+                            var yv = yaml.mapping()
+                            if vs.isArray() {
+                                for v in vs.items() {
+                                    let vid = v.field("id").asStr().unwrapOr("")
+                                    if len(vid) == 0 { continue }
+                                    let body = match v.get("body") { Some(b) { yaml.fromJson(b) } None { yaml.flowMapping() } }
+                                    yv.set(&vid, body)
+                                }
+                            } else if vs.isObject() {
+                                for vid in vs.keys() { yv.set(&vid, yaml.fromJson(&vs.field(&vid))) }
+                            }
+                            if yv.size() > 0 { ym.set("variants", yv) }
+                        }
+                        None {}
+                    }
+                    models.set(&mid, ym)
+                }
+            }
+            None {}
+        }
+        if len(reasoningField) > 0 { y.set("reasoning_field", yaml.string(&reasoningField)) }
+        y.set("models", models)
+        provs.set(&id, y)
+    }
+    let out = yaml.mapping().with("providers", provs)
+    return Ok(yaml.write(&out, &yaml.writeDefaults()))
+}
+
+fn importKey(id: &str, k: &str): yaml.Node {
+    // OpenCode's {env:NAME} and {file:PATH} substitutions.
+    if strings.startsWith(k, "{env:") && strings.endsWith(k, "}") {
+        return yaml.flowMapping().with("env", yaml.string(k[5..len(k) - 1]))
+    }
+    if strings.startsWith(k, "{file:") && strings.endsWith(k, "}") {
+        return yaml.flowMapping().with("file", yaml.string(k[6..len(k) - 1]))
+    }
+    if len(k) <= 16 { return yaml.string(k) }
+    return yaml.flowMapping().with("env", yaml.string(&keyEnvName(id))).withLineComment(
+        "the key itself was not copied: put it in the keyring or this variable")
+}
+
+// The default opencode.json: $OPENCODE_CONFIG, else ~/.config/opencode/opencode.json.
+pub fn opencodePath(): str {
+    match os.env("OPENCODE_CONFIG") {
+        Some(p) { if len(p) > 0 { return p } }
+        None {}
+    }
+    return fs.join(&os.homeDir(), ".config/opencode/opencode.json")
+}
