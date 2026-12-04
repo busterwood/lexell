@@ -771,14 +771,113 @@ lands with its golden files (layer 1) and at least one tuidrive script (layer 2)
 
 ## 9. Compaction and clearing
 
-- `/compact` asks the current model for a structured summary: goal, decisions, files
-  touched, open tasks, the plan. It then starts segment n+1, whose transcript is the system
-  prompt plus that summary. Old segments stay in the database: searchable, and shown
-  greyed in the scrollback.
-- Automatic compaction is off by default, as in the user's OpenCode config. When it is
-  on, it runs before a request that would pass a set share of the model's context.
-- The footer and sidebar always show context used against the model's limit.
-- `/new` starts a new session; the old one stays resumable.
+Compaction is its own module, `cmd/lxa_compact.lxl`. It decides when to compact, builds the
+request, and writes the result; the runtime only calls it before each request.
+
+### 9.1 What OpenCode and Antigravity do (read 2026-12-04)
+
+- **OpenCode** (`packages/core/src/session/compaction.ts`):
+  - It compacts when the next request would leave less than a reserve free: 15% of the
+    window, at least 16k tokens, or a `buffer` the user sets.
+  - It also compacts after a provider rejects a request as too long, aiming lower on each
+    retry (85%, 70%, 50%, 35%).
+  - The summary request is the normal request plus one more user message, the summary
+    prompt, so it reuses the prompt cache. The summary uses a fixed template: Objective,
+    Requirements, Decisions, Work State, Next Move, Relevant Files, Important Context.
+  - A second compaction updates the last summary rather than starting over.
+  - The newest ~15k tokens of conversation are kept verbatim beside the summary.
+  - The summary lists running subagents and background jobs, so the agent still expects
+    their results.
+  - With **background** on (its default), it starts writing a summary 60k tokens before
+    the threshold and swaps it in when compaction is due. That costs a summary that may
+    never be used. **lxa does not do this** (the user: too expensive on local models).
+- **Antigravity** (its docs for `/compact`, and its forum):
+  - `/compact` takes optional instructions to steer the summary.
+  - Stop cancels a compaction and leaves the context untouched.
+  - A divider shows the size before and after ("182.4k → 31.2k, summary 5.1k").
+  - Earlier messages stay in the scrollback; only what is sent to the model shrinks.
+  - Automatic compaction is reported to trigger at 250k tokens, and its users complain that
+    it is fixed and loses detail. Hence lxa makes it configurable, keeps a verbatim tail,
+    and keeps everything searchable.
+
+### 9.2 How lxa compacts
+
+**Manual.** `/compact [instructions]` compacts now, whatever the size.
+
+**Automatic, in the foreground only.** It is on by default. Before each request, the
+runtime asks `lxa_compact.due`. It estimates the request as the prompt tokens the provider
+measured for the last reply, plus about chars/4 for everything added since.
+- When the request would leave less than `reserve` of the model's `context` free, the
+  agent compacts first, then sends the request.
+- When the provider rejects a request as too long, the agent compacts and retries, with
+  OpenCode's shrinking targets.
+- Nothing ever runs in the background, and no summary is written that is not used.
+
+**Cheapest step first: pruning.** Generating a summary is the slow part on a local model
+(5k tokens at 40 tokens/s is two minutes). So with `prune: true` (the default), the agent
+first tries pruning, with no model call:
+- Old tool outputs are replaced in the request by a one-line stub,
+  `[output of read src/x.lxl, 412 lines; history_read e:1832]`.
+- "Old" means outside the newest `keep` tokens.
+- The entries themselves are not changed; only the request is built without them.
+- If that leaves the request under half the window, pruning is the whole compaction.
+- Otherwise the agent summarizes.
+
+Pruning and summarizing both change the request's prefix, so the next request's prompt is
+processed again either way (no cache to keep).
+
+**Summarizing:**
+- The request is the current conversation plus a summary prompt as the last user message.
+  It changes no earlier message, so a server with a prefix cache (Shifter, llama.cpp,
+  DeepSeek) only has to process the prompt.
+- The template is our own, with OpenCode's sections. It has the same rules: preserve exact
+  paths, symbols, commands and errors; keep the user's unanswered requests in their own
+  words; record whether work is committed or pushed; no tools; no preamble.
+- After the first compaction, the prompt asks for the existing summary to be updated.
+- The new segment's transcript is the system prompt, then the summary, then the verbatim
+  tail (the newest `keep` tokens, from a whole exchange), then a fixed note:
+  - the running subagents and background commands, with their ids
+  - "Earlier history is in this session's store: history_search / history_read."
+- `/compact` instructions are appended to the summary prompt.
+- If the reply misses the template, one nudge is sent, as OpenCode does.
+
+**Per agent.** Each subagent has its own window and compacts on its own, with the same
+rules. A parent's summary lists its subagents and their states.
+
+**Storage and resume:**
+- A compaction is entries like any other: a `compact_start` entry (written first: section 5,
+  write before acting), then the summary entry, which opens segment n+1 and records the
+  seq where the tail starts.
+- The tail is referenced, not copied.
+- If lxa is killed mid-summary, resume finds the `compact_start` with no summary and runs
+  the compaction again.
+- The old segments stay in the database, searchable, and shown greyed in the scrollback.
+
+**In the TUI:**
+- The status line says "compacting · 1.2k tokens" while the summary streams.
+- Esc Esc cancels it and changes nothing.
+- When it ends, a divider shows `── compacted 182k → 31k (summary 5.1k, kept 14k) ──`,
+  or `── pruned 182k → 88k ──`.
+- The footer and sidebar always show the context used against the model's limit, and the
+  footer turns warning-coloured near the reserve.
+
+**Config** (globally, and per model or agent; the model wins over global):
+
+```yaml
+compaction:
+  auto: true          # compact before a request that would leave less than `reserve` free
+  reserve: 15%        # a share of the model's context, or a token count; at least 16k
+  keep: 15000         # tokens of recent conversation kept verbatim
+  prune: true         # first try leaving old tool outputs out of the request
+  model: ""           # a model ref to summarize with; empty = the agent's own model (uses its cache)
+```
+
+Setting `model` to a cloud model would send a local session's text to that provider, so
+`lxa config check` warns when a local provider's agents compact with a remote model.
+
+### 9.3 Clearing
+
+`/new` starts a new session; the old one stays resumable.
 
 ## 10. Timeline, revert and fork
 
