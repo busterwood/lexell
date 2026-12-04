@@ -548,8 +548,6 @@ void rt_ddefer(rt_dfn f, void* p, size_t n) {
     rt_dpush(f, q);
 }
 
-void rt_sh_dup(void* p) { (void)p; }
-void rt_sh_drop(void* p) { (void)p; }
 void rt_blocking(rt_dfn fn, void* a, const char* w) { (void)w; fn(a); }
 
 /* ---- UTF-8 / UTF-16 helpers, command line & env */
@@ -1456,6 +1454,13 @@ bool rt_getenv(lxl_str name, lxl_str* out) {
     return true;
 }
 
+__attribute__((noreturn)) static void rt_trap_with(int code, const char* msg, const char* with, const char* where) {
+    rt_flush();
+    eputs("Lexell: "); eputs(msg); eputs(" (the with at "); eputs(with); eputs(") at "); eputs(where); eputs("\n");
+    eflush();
+    rt_quit(code);
+}
+
 __attribute__((noreturn)) void rt_panic(lxl_str msg, const char* w) {
     rt_flush();
     eputs("Lexell: panic: "); eput(RT_SP(msg), msg.len); eputs(" at "); eputs(w); eputs("\n");
@@ -1733,6 +1738,13 @@ int64_t lxllib_flush_out(void) {
    the runtime's: fflush writes it out, and at exit it follows the runtime's own buffered output. */
 
 DLLIMP uint32_t WINAPI GetCurrentProcessId(void);
+DLLIMP uint32_t WINAPI GetCurrentDirectoryW(uint32_t nBufferLength, uint16_t* lpBuffer);
+DLLIMP uint32_t WINAPI GetFileAttributesW(const uint16_t* lpFileName);
+#define GENERIC_WRITE     0x40000000u
+#define FILE_APPEND_DATA  0x00000004u
+#define CREATE_NEW        1
+#define CREATE_ALWAYS     2
+#define OPEN_ALWAYS       4
 DLLIMP int WINAPI SetEnvironmentVariableA(const char* lpName, const char* lpValue);
 DLLIMP void WINAPI GetSystemTimeAsFileTime(void* lpSystemTimeAsFileTime);
 
@@ -2130,4 +2142,801 @@ int printf(const char* f, ...) {
         }
     }
     return (int)s.n;
+}
+
+/* ------------------------------------------------------------ tasks
+   rt.h's tasks (lib/task.lxl; design/concurrency.md): stackful coroutines on one thread, a FIFO
+   run queue, every suspension through rt_park, the drop-action stack per task, a deadlock when
+   nothing is runnable (exit 14), and a park inside Shared.with (exit 13). Timers are a heap of
+   parked tasks by deadline; the wait sleeps with Sleep. Sockets, the helper pool and par's worker
+   threads are not here yet: par.map runs its items on this thread (rt_npar stays -1). */
+
+#define RT_STACK (256 * 1024)
+#define RT_GUARD 4096
+typedef struct rt_task rt_task;
+typedef struct rt_scope rt_scope;
+struct rt_scope { rt_task* owner; rt_scope* outer; rt_task *tasks, *last; int64_t live; bool closing; };
+enum { RT_RUN, RT_PARKED, RT_DONE };
+struct rt_task {
+    void* sp;
+    char* stk;
+    void* (*run)(void*);
+    void* job;
+    void* res;
+    void (*resdrop)(void*);
+    rt_task* waiter;
+    rt_task* next;
+    rt_scope* scope;
+    rt_task *snext, *sprev;
+    rt_scope* scopes;
+    int state, refs;
+    bool cancelled, cancellable, promise, abandoned, forgotten;
+    const char* pw;
+    int why;
+    int64_t deadline;
+    int64_t wake_at, hidx;
+    uint64_t tseq;
+    int shdrop;
+    rt_dact* ds;
+    int64_t dn, dcap;
+    char** ctmp;
+    int64_t nctmp, cctmp;
+};
+#define RT_NEVER INT64_MAX
+static rt_task rt_root = {.refs = 1, .deadline = RT_NEVER};
+static rt_task* rt_cur = &rt_root;
+
+void rt_ctx_swap(void** save, void* to);
+__asm__(".section .text.rt_ctx_swap,\"x\"\n.p2align 4\n.globl rt_ctx_swap\nrt_ctx_swap:\n"
+        "\tpushq %rbp\n\tpushq %rbx\n\tpushq %r12\n\tpushq %r13\n\tpushq %r14\n\tpushq %r15\n"
+        "\tsubq $8, %rsp\n\tstmxcsr (%rsp)\n\tfnstcw 4(%rsp)\n\tmovq %rsp, (%rcx)\n\tmovq %rdx, %rsp\n"
+        "\tldmxcsr (%rsp)\n\tfldcw 4(%rsp)\n\taddq $8, %rsp\n"
+        "\tpopq %r15\n\tpopq %r14\n\tpopq %r13\n\tpopq %r12\n\tpopq %rbx\n\tpopq %rbp\n\tret\n");
+
+static rt_task *rt_rq_head, *rt_rq_tail;
+static rt_task* rt_dead;
+typedef struct rt_shared rt_shared;
+static rt_shared* rt_with_top;
+static char* rt_stk_free;
+static int rt_nstk_free;
+static int64_t rt_ntasks;
+static char** rt_ctmp;
+static int64_t rt_nctmp, rt_cctmp;
+static int64_t rt_njobs;                    /* tasks parked in a par.map (none: it runs inline) */
+static uint64_t rt_tseq;
+static unsigned rt_ticks;
+
+static void rt_enqueue(rt_task* t) {
+    t->next = 0;
+    if (rt_rq_tail) rt_rq_tail->next = t; else rt_rq_head = t;
+    rt_rq_tail = t;
+}
+static rt_task* rt_dequeue(void) {
+    rt_task* t = rt_rq_head;
+    if (t) { rt_rq_head = t->next; if (!rt_rq_head) rt_rq_tail = 0; }
+    return t;
+}
+static char* rt_stack_get(void) {
+    char* s = rt_stk_free;
+    if (s) {
+        rt_stk_free = *(char**)(s + RT_GUARD);
+        rt_nstk_free--;
+        return s;
+    }
+    char* p = VirtualAlloc(0, RT_STACK + RT_GUARD, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!p) rt_trap(2, "out of memory (a task's stack)", "runtime");
+    return p;
+}
+static void rt_stack_put(char* s) {
+    if (rt_nstk_free >= 64) { VirtualFree(s, 0, MEM_RELEASE); return; }
+    *(char**)(s + RT_GUARD) = rt_stk_free;
+    rt_stk_free = s;
+    rt_nstk_free++;
+}
+static void rt_release(rt_task* t) { if (--t->refs == 0) rt_free(t); }
+static void rt_reap(rt_task* t) {
+    rt_stack_put(t->stk);
+    free(t->ds);
+    free(t->ctmp);
+    rt_release(t);
+}
+static void rt_resumed(void) {
+    if (rt_dead) { rt_task* d = rt_dead; rt_dead = 0; rt_reap(d); }
+}
+static void rt_switch(rt_task* to) {
+    rt_task* me = rt_cur;
+    me->ds = rt_ds; me->dn = rt_dn; me->dcap = rt_dcap;
+    me->ctmp = rt_ctmp; me->nctmp = rt_nctmp; me->cctmp = rt_cctmp;
+    rt_ds = to->ds; rt_dn = to->dn; rt_dcap = to->dcap;
+    rt_ctmp = to->ctmp; rt_nctmp = to->nctmp; rt_cctmp = to->cctmp;
+    rt_cur = to;
+    rt_ctx_swap(&me->sp, to->sp);
+    rt_resumed();
+}
+static void rt_wake(rt_task* t) {
+    if (t->state == RT_PARKED) { t->state = RT_RUN; rt_enqueue(t); }
+}
+
+/* ---- the clock and the timers */
+
+DLLIMP int WINAPI QueryPerformanceCounter(int64_t* c);
+DLLIMP int WINAPI QueryPerformanceFrequency(int64_t* f);
+DLLIMP void WINAPI Sleep(uint32_t ms);
+
+static int64_t rt_qpf;
+static int64_t rt_mono(void) {
+    int64_t c = 0;
+    if (!rt_qpf) QueryPerformanceFrequency(&rt_qpf);
+    QueryPerformanceCounter(&c);
+    if (rt_qpf <= 0) return (int64_t)GetTickCount64() * 1000000;
+    return c / rt_qpf * 1000000000 + (c % rt_qpf) * 1000000000 / rt_qpf;
+}
+static int64_t rt_after(int64_t ms) {
+    int64_t now = rt_mono();
+    if (ms <= 0) return now;
+    return ms >= (RT_NEVER - 1 - now) / 1000000 ? RT_NEVER - 1 : now + ms * 1000000;
+}
+static inline bool rt_expired(void) { return rt_cur->deadline != RT_NEVER && rt_mono() >= rt_cur->deadline; }
+
+static rt_task** rt_heap;
+static int64_t rt_nheap, rt_cheap;
+static bool rt_tless(rt_task* a, rt_task* b) {
+    return a->wake_at < b->wake_at || (a->wake_at == b->wake_at && a->tseq < b->tseq);
+}
+static void rt_hset(int64_t i, rt_task* t) { rt_heap[i] = t; t->hidx = i + 1; }
+static void rt_hup(int64_t i) {
+    rt_task* t = rt_heap[i];
+    while (i > 0 && rt_tless(t, rt_heap[(i - 1) / 2])) { rt_hset(i, rt_heap[(i - 1) / 2]); i = (i - 1) / 2; }
+    rt_hset(i, t);
+}
+static void rt_hdown(int64_t i) {
+    rt_task* t = rt_heap[i];
+    for (;;) {
+        int64_t c = 2 * i + 1;
+        if (c >= rt_nheap) break;
+        if (c + 1 < rt_nheap && rt_tless(rt_heap[c + 1], rt_heap[c])) c++;
+        if (!rt_tless(rt_heap[c], t)) break;
+        rt_hset(i, rt_heap[c]);
+        i = c;
+    }
+    rt_hset(i, t);
+}
+static void rt_timer_add(rt_task* t, int64_t at) {
+    if (rt_nheap == rt_cheap) {
+        rt_cheap = rt_cheap ? 2 * rt_cheap : 64;
+        rt_heap = realloc(rt_heap, (size_t)rt_cheap * sizeof *rt_heap);
+        if (!rt_heap) rt_trap(2, "out of memory", "runtime");
+    }
+    t->wake_at = at;
+    t->tseq = rt_tseq++;
+    rt_heap[rt_nheap++] = t;
+    rt_hup(rt_nheap - 1);
+}
+static void rt_timer_del(rt_task* t) {
+    int64_t i = t->hidx - 1;
+    rt_task* last = rt_heap[--rt_nheap];
+    t->hidx = 0;
+    if (i < rt_nheap) { rt_hset(i, last); rt_hup(i); rt_hdown(last->hidx - 1); }
+}
+
+/* The wait: expire the timers due, and sleep until the next one when nothing is runnable. */
+static void rt_poll(bool block, const char* w) {
+    for (;;) {
+        if (rt_nheap) {
+            int64_t now = rt_mono();
+            while (rt_nheap && rt_heap[0]->wake_at <= now) {
+                rt_task* t = rt_heap[0];
+                rt_timer_del(t);
+                if (t->state == RT_PARKED) t->why = 3;          /* RT_WTIMEOUT */
+                rt_wake(t);
+            }
+        }
+        if (rt_rq_head || !block) return;
+        if (!rt_nheap) rt_trap(14, "deadlock: every task is parked", w);
+        int64_t wait = rt_heap[0]->wake_at - rt_mono();
+        int64_t ms = wait <= 0 ? 0 : (wait + 999999) / 1000000;
+        Sleep(ms > 0 ? (uint32_t)ms : 0);
+    }
+}
+static rt_task* rt_next(const char* w) {
+    if ((rt_nheap || rt_njobs) && (++rt_ticks & 63) == 0) rt_poll(false, w);
+    rt_task* t = rt_dequeue();
+    if (!t) { rt_poll(true, w); t = rt_dequeue(); }
+    return t;
+}
+static void rt_nopark(const char* w);
+static int rt_park_until(bool cancellable, int64_t at, const char* w) {
+    rt_task* me = rt_cur;
+    me->pw = w;
+    me->state = RT_PARKED;
+    me->cancellable = cancellable;
+    me->why = 0;
+    if (at != RT_NEVER) rt_timer_add(me, at);
+    rt_task* nx = rt_next(w);
+    if (nx != me) rt_switch(nx);
+    if (me->hidx) rt_timer_del(me);
+    me->cancellable = false;
+    return cancellable && me->cancelled ? 1 : me->why;
+}
+static void rt_park(bool cancellable, const char* w) { rt_park_until(cancellable, RT_NEVER, w); }
+static void rt_cancel(rt_task* t) {
+    if (t->promise || t->state == RT_DONE || t->cancelled) return;
+    t->cancelled = true;
+    for (rt_scope* s = t->scopes; s; s = s->outer)
+        for (rt_task* u = s->tasks; u; u = u->snext) rt_cancel(u);
+    if (t->state == RT_PARKED && t->cancellable) rt_wake(t);
+}
+__attribute__((noreturn)) static void rt_task_boot(void) {
+    rt_resumed();
+    rt_task* t = rt_cur;
+    void* r = t->run(t->job);
+    t->job = 0;
+    while (t->forgotten && r) { void* x = r; r = 0; t->resdrop(x); }
+    t->res = r;
+    t->state = RT_DONE;
+    rt_ntasks--;
+    rt_scope* s = t->scope;
+    if (t->sprev) t->sprev->snext = t->snext; else s->tasks = t->snext;
+    if (t->snext) t->snext->sprev = t->sprev; else s->last = t->sprev;
+    t->scope = 0;
+    if (--s->live == 0 && s->closing) rt_wake(s->owner);
+    if (t->waiter) rt_wake(t->waiter);
+    rt_task* nx = rt_next(s->owner->pw ? s->owner->pw : "runtime");
+    rt_dead = t;
+    rt_switch(nx);
+    __builtin_unreachable();
+}
+
+void* lxllib_task_scope_open(void) {
+    rt_scope* s = rt_alloc(sizeof *s);
+    s->owner = rt_cur; s->outer = rt_cur->scopes; s->tasks = s->last = 0; s->live = 0; s->closing = false;
+    rt_cur->scopes = s;
+    return s;
+}
+void lxllib_task_scope_close(void* p, const char* w) {
+    rt_scope* s = p;
+    rt_nopark(w);
+    while (s->live > 0) { s->closing = true; rt_park(false, w); }
+    s->closing = false;
+    rt_cur->scopes = s->outer;
+    rt_free(s);
+}
+void* lxllib_task_start(void* sp, void* run, void* job, void* resdrop) {
+    rt_scope* s = sp;
+    rt_task* t = rt_alloc(sizeof *t);
+    memset(t, 0, sizeof *t);
+    t->stk = rt_stack_get();
+    t->run = (void* (*)(void*))run; t->job = job; t->resdrop = (void (*)(void*))resdrop;
+    t->refs = 2;
+    t->cancelled = rt_cur->cancelled;
+    t->deadline = rt_cur->deadline;
+    t->scope = s;
+    t->sprev = s->last;
+    if (s->last) s->last->snext = t; else s->tasks = t;
+    s->last = t;
+    s->live++;
+    rt_ntasks++;
+    uint64_t* top = (uint64_t*)(t->stk + RT_GUARD + RT_STACK);
+    uint32_t mx;
+    uint16_t cw;
+    __asm__ volatile("stmxcsr %0" : "=m"(mx));
+    __asm__ volatile("fnstcw %0" : "=m"(cw));
+    *--top = 0;
+    *--top = (uint64_t)(uintptr_t)rt_task_boot;
+    for (int i = 0; i < 6; i++) *--top = 0;
+    *--top = (uint64_t)mx | (uint64_t)cw << 32;
+    t->sp = top;
+    rt_enqueue(t);
+    return t;
+}
+int64_t lxllib_task_wait(void* p, const char* w) {
+    rt_task* t = p;
+    rt_nopark(w);
+    while (t->state != RT_DONE) {
+        if (rt_cur->cancelled) return 1;
+        if (rt_expired()) return 3;
+        t->waiter = rt_cur;
+        rt_park_until(true, rt_cur->deadline, w);
+        t->waiter = 0;
+    }
+    return t->abandoned ? 2 : 0;
+}
+int64_t lxllib_task_wait_any(void** ts, int64_t n, const char* w) {
+    rt_nopark(w);
+    for (;;) {
+        for (int64_t i = 0; i < n; i++)
+            if (((rt_task*)ts[i])->state == RT_DONE) return i;
+        if (rt_cur->cancelled) return -1;
+        if (rt_expired()) return -2;
+        for (int64_t i = 0; i < n; i++) ((rt_task*)ts[i])->waiter = rt_cur;
+        rt_park_until(true, rt_cur->deadline, w);
+        for (int64_t i = 0; i < n; i++) ((rt_task*)ts[i])->waiter = 0;
+    }
+}
+void lxllib_task_forget(void* p) {
+    rt_task* t = p;
+    if (t->state == RT_DONE) {
+        if (t->res) { void* x = t->res; t->res = 0; t->resdrop(x); }
+    } else {
+        t->forgotten = true;
+        rt_cancel(t);
+    }
+    rt_release(t);
+}
+void lxllib_task_detach(void* p) {
+    rt_task* t = p;
+    if (t->state == RT_DONE) {
+        if (t->res) { void* x = t->res; t->res = 0; t->resdrop(x); }
+    } else {
+        t->forgotten = true;
+    }
+    rt_release(t);
+}
+void lxllib_task_join(void* p, const char* w) {
+    rt_task* t = p;
+    rt_cancel(t);
+    while (t->state != RT_DONE && !t->promise) {
+        t->waiter = rt_cur;
+        rt_park(false, w);
+        t->waiter = 0;
+    }
+    lxllib_task_forget(t);
+}
+void* lxllib_task_take(void* p) {
+    rt_task* t = p;
+    void* r = t->res;
+    t->res = 0;
+    rt_release(t);
+    return r;
+}
+int64_t lxllib_task_yield(const char* w) {
+    rt_nopark(w);
+    if (rt_nheap || rt_njobs) rt_poll(false, w);
+    if (rt_rq_head) {
+        rt_enqueue(rt_cur);
+        rt_switch(rt_dequeue());
+    }
+    return rt_cur->cancelled ? 1 : rt_expired() ? 3 : 0;
+}
+int64_t lxllib_task_cancelled(void) { return rt_cur->cancelled; }
+int64_t lxllib_task_stack_left(void) {
+    char* sp = (char*)__builtin_frame_address(0);
+    if (rt_cur->stk) return (int64_t)(sp - (rt_cur->stk + RT_GUARD));
+    return RT_STACK / 4;                    /* the root task: main's own stack, unknown here */
+}
+int64_t lxllib_task_check(const char* w) {
+    rt_nopark(w);
+    return rt_cur->cancelled ? 1 : rt_expired() ? 3 : 0;
+}
+int64_t lxllib_task_sleep(int64_t ms, const char* w) {
+    int64_t c = lxllib_task_check(w);
+    if (c || ms <= 0) return c;
+    int64_t at = rt_after(ms), dl = rt_cur->deadline;
+    int r = rt_park_until(true, at < dl ? at : dl, w);
+    return r == 3 && at <= dl ? 0 : r;
+}
+int64_t lxllib_task_within(int64_t ms) {
+    int64_t old = rt_cur->deadline, at = rt_after(ms);
+    if (at < old) rt_cur->deadline = at;
+    return old;
+}
+void lxllib_task_restore(int64_t old) { rt_cur->deadline = old; }
+void* lxllib_task_promise(void* resdrop) {
+    rt_task* t = rt_alloc(sizeof *t);
+    memset(t, 0, sizeof *t);
+    t->promise = true;
+    t->resdrop = (void (*)(void*))resdrop;
+    t->refs = 2;
+    return t;
+}
+void lxllib_task_complete(void* p, void* res) {
+    rt_task* t = p;
+    t->state = RT_DONE;
+    if (t->forgotten) t->resdrop(res); else t->res = res;
+    if (t->waiter) rt_wake(t->waiter);
+    rt_release(t);
+}
+void lxllib_task_abandon(void* p) {
+    rt_task* t = p;
+    t->state = RT_DONE;
+    t->abandoned = true;
+    if (t->waiter) rt_wake(t->waiter);
+    rt_release(t);
+}
+
+/* ---- Shared (lib/task.lxl): one box lent to one task at a time */
+
+struct rt_shared {
+    int64_t rc;
+    int64_t wk;
+    bool busy;
+    const char* w;
+    rt_shared* up;
+    void* box;
+    void (*drop)(void*);
+};
+static void rt_nopark(const char* w) {
+    if (rt_with_top) rt_trap_with(13, "a task parked inside Shared.with", rt_with_top->w, w);
+}
+void* lxllib_sh_new(void* box, void* drop) {
+    rt_shared* s = rt_alloc(sizeof *s);
+    s->rc = 1; s->wk = 0; s->busy = false; s->box = box; s->drop = (void (*)(void*))drop;
+    return s;
+}
+void rt_sh_dup(void* p) { if (p) ((rt_shared*)p)->rc++; }
+static void rt_sh_free(rt_shared* s) {
+    void* b = s->box;
+    void (*d)(void*) = s->drop;
+    s->box = 0;
+    if (s->wk == 0) rt_free(s);
+    if (rt_cur->shdrop) { rt_dpush(d, b); return; }
+    rt_cur->shdrop++;
+    rt_drun(d, b);
+    rt_cur->shdrop--;
+}
+void rt_sh_drop(void* p) {
+    rt_shared* s = p;
+    if (s && --s->rc == 0 && !s->busy) rt_sh_free(s);
+}
+void* lxllib_sh_enter(void* p, const char* w) {
+    rt_shared* s = p;
+    if (s->busy) rt_trap_with(13, "Shared.with on a value whose with is already open", s->w, w);
+    s->busy = true;
+    s->w = w;
+    s->up = rt_with_top;
+    rt_with_top = s;
+    return s->box;
+}
+void lxllib_sh_leave(void* p, void* box) {
+    rt_shared* s = p;
+    s->box = box;
+    s->busy = false;
+    rt_with_top = s->up;
+    if (s->rc == 0) rt_sh_free(s);
+}
+void* lxllib_sh_weak(void* p) { ((rt_shared*)p)->wk++; return p; }
+void lxllib_weak_drop(void* p) {
+    rt_shared* s = p;
+    if (--s->wk == 0 && s->rc == 0 && !s->busy) rt_free(s);
+}
+void* lxllib_weak_upgrade(void* p) {
+    rt_shared* s = p;
+    if (s->rc == 0) return 0;
+    s->rc++;
+    return p;
+}
+
+/* ---- par.map without worker threads: the items run here, one after another */
+
+void* lxllib_par_run(int64_t n, void* (*item)(void*, void*, int64_t), void* f, void* xs, const char* w) {
+    rt_nopark(w);
+    void** r = (void**)rt_alloc((size_t)n * sizeof(void*));
+    for (int64_t i = 0; i < n; i++) r[i] = item(f, xs, i);
+    return r;
+}
+void* lxllib_par_get(void* r, int64_t i) { return ((void**)r)[i]; }
+void lxllib_par_free(void* r) { rt_free(r); }
+
+/* ---- the worker API, unused while par runs inline */
+int64_t lxllib_worker_ready(void) { return 0; }
+void lxllib_worker_self(int64_t i) { (void)i; }
+int64_t lxllib_worker_stop(void) { return 0; }
+void lxllib_worker_exit(int64_t code) { rt_quit((int)code); }
+int64_t lxllib_worker_marks(int64_t n) { (void)n; return 0; }
+void lxllib_worker_marks_free(void) {}
+int64_t lxllib_worker_mark(int64_t i, int64_t v) { (void)v; return i; }
+void* lxllib_task_cancel_call(void* fn, void* arg) { (void)fn; (void)arg; return 0; }
+void lxllib_task_cancel_call_end(void* h) { (void)h; }
+
+/* two more of libc that lib/ and the tests declare */
+size_t strnlen(const char* s, size_t n) {
+    size_t k = 0;
+    while (k < n && s[k]) k++;
+    return k;
+}
+char* getcwd(char* buf, size_t n) {
+    /* the Windows current directory as UTF-8; the drive root is the failure */
+    uint16_t* w = (uint16_t*)rt_alloc(4096 * 2);
+    uint32_t k = GetCurrentDirectoryW(4096, w);
+    if (k == 0 || k > 4096) { rt_free(w); rt_errno = 2; return 0; }
+    int len = 0;
+    char* u = w_to_utf8(w, (int)k, &len);
+    rt_free(w);
+    if (!u || (size_t)len + 1 > n) { free(u); rt_errno = 34; return 0; }
+    memcpy(buf, u, (size_t)len);
+    buf[len] = 0;
+    free(u);
+    return buf;
+}
+
+/* ------------------------------------------------------------ files and directories
+   rt.h's fs and io over Win32: a small descriptor table of open objects (files and directory
+   searches), CreateFileW for paths, FindFirstFileW for directory entries (written out in
+   getdents64's layout, which lib/fs.lxl parses), and Win32's error codes mapped to errno. */
+
+DLLIMP void* WINAPI FindFirstFileW(const uint16_t* lpFileName, void* lpFindFileData);
+DLLIMP int WINAPI FindNextFileW(void* hFindFile, void* lpFindFileData);
+DLLIMP int WINAPI FindClose(void* hFindFile);
+DLLIMP int WINAPI DeleteFileW(const uint16_t* p);
+DLLIMP int WINAPI RemoveDirectoryW(const uint16_t* p);
+DLLIMP int WINAPI CreateDirectoryW(const uint16_t* p, void* sa);
+DLLIMP int WINAPI MoveFileExW(const uint16_t* a, const uint16_t* b, uint32_t flags);
+DLLIMP int WINAPI FlushFileBuffers(void* h);
+DLLIMP int WINAPI SetFilePointerEx(void* h, int64_t dist, int64_t* pos, uint32_t method);
+DLLIMP int WINAPI SetEndOfFile(void* h);
+DLLIMP int WINAPI GetFileAttributesExW(const uint16_t* p, int level, void* data);
+DLLIMP int WINAPI GetConsoleMode(void* h, uint32_t* mode);
+DLLIMP int WINAPI GetFileInformationByHandleEx(void* h, int cls, void* info, uint32_t n);
+#define FILE_FLAG_BACKUP_SEMANTICS  0x02000000u
+#define FILE_FLAG_OPEN_REPARSE_POINT 0x00200000u
+#define IO_REPARSE_TAG_SYMLINK      0xA000000Cu
+DLLIMP int WINAPI GetConsoleScreenBufferInfo(void* h, void* info);
+
+#define RT_MAXFD 128
+#define RT_FD_FILE 1
+#define RT_FD_DIR 2
+typedef struct { void* h; int kind; uint8_t buf[620]; int first; } rt_fdobj;   /* buf: a WIN32_FIND_DATAW */
+static rt_fdobj rt_fds[RT_MAXFD];
+static int rt_fd_new(void* h, int kind) {
+    for (int i = 3; i < RT_MAXFD; i++) {
+        if (!rt_fds[i].h) { rt_fds[i].h = h; rt_fds[i].kind = kind; rt_fds[i].first = 1; return i; }
+    }
+    return -1;
+}
+static int rt_errno_of(uint32_t e) {
+    switch (e) {
+    case 2: case 3: return 2;           /* not found, path not found */
+    case 5: return 13;                  /* access denied */
+    case 32: return 11;                 /* sharing violation: busy */
+    case 80: case 183: return 17;       /* exists */
+    case 145: return 20;                /* not a directory: a directory entry is not empty? */
+    case 267: return 20;                /* not a directory */
+    default: return (int)(e < 200 ? e : 5);
+    }
+}
+/* A path as UTF-16, with POSIX separators turned into Windows ones: a leading / is the current
+   drive's root, as a leading \ is (a program written for POSIX passes "/" and "/tmp/x"). */
+static uint16_t* rt_wpath(const char* p) {
+    int n = (int)strlen(p);
+    char* q = malloc((size_t)n + 1);
+    if (!q) return 0;
+    for (int i = 0; i < n; i++) q[i] = p[i] == '/' ? '\\' : p[i];
+    q[n] = 0;
+    uint16_t* w = utf8_to_w(q, n);
+    free(q);
+    return w;
+}
+static void rt_ftime2(uint64_t ft, int64_t* s, int64_t* ns) {
+    uint64_t t = ft >= 116444736000000000ULL ? ft - 116444736000000000ULL : 0;
+    *s = (int64_t)(t / 10000000ULL);
+    *ns = (int64_t)((t % 10000000ULL) * 100);
+}
+
+int64_t lxl_open(const char* path, int64_t how) {
+    uint16_t* wp = rt_wpath(path);
+    if (!wp) { rt_errno = 22; return -22; }
+    uint32_t acc = GENERIC_READ, disp = OPEN_EXISTING;
+    if (how == 1) { acc = GENERIC_WRITE; disp = CREATE_ALWAYS; }
+    else if (how == 2) { acc = FILE_APPEND_DATA | GENERIC_WRITE; disp = OPEN_ALWAYS; }
+    else if (how == 3) { acc = GENERIC_WRITE; disp = CREATE_NEW; }
+    void* h = CreateFileW(wp, acc, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0, disp, FILE_ATTR_NORMAL, 0);
+    free(wp);
+    if (h == INVALID_HANDLE) { rt_errno = rt_errno_of(GetLastError()); return -(int64_t)rt_errno; }
+    int fd = rt_fd_new(h, RT_FD_FILE);
+    if (fd < 0) { CloseHandle(h); rt_errno = 24; return -24; }
+    if (how == 2) SetFilePointerEx(h, 0, 0, 2);            /* append: at the end */
+    return fd;
+}
+static void* rt_fdh(int64_t fd) {
+    if (fd >= 0 && fd < RT_MAXFD && rt_fds[fd].h && rt_fds[fd].kind == RT_FD_FILE) return rt_fds[fd].h;
+    return 0;
+}
+int64_t lxl_read(int64_t fd, void* b, int64_t n) {
+    void* h = rt_fdh(fd);
+    if (!h) { rt_errno = 9; return -9; }
+    uint32_t got = 0;
+    if (!ReadFile(h, b, (uint32_t)(n > 0x40000000 ? 0x40000000 : n), &got, 0)) { rt_errno = rt_errno_of(GetLastError()); return -(int64_t)rt_errno; }
+    return (int64_t)got;
+}
+int64_t lxllib_write(int64_t fd, const void* buf, int64_t n) {
+    if (fd == 1 || fd == 2) {
+        rt_flush();
+        rt_cflush();
+        void* h = GetStdHandle(fd == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE);
+        uint32_t w = 0;
+        if (!h || h == INVALID_HANDLE || !WriteFile(h, buf, (uint32_t)n, &w, 0)) { rt_errno = 5; return -5; }
+        return (int64_t)w;
+    }
+    void* h = rt_fdh(fd);
+    if (!h) { rt_errno = 9; return -9; }
+    uint32_t w = 0;
+    if (!WriteFile(h, buf, (uint32_t)n, &w, 0)) { rt_errno = rt_errno_of(GetLastError()); return -(int64_t)rt_errno; }
+    return (int64_t)w;
+}
+int64_t lxl_seek(int64_t fd, int64_t off, int64_t whence) {
+    void* h = rt_fdh(fd);
+    if (!h) { rt_errno = 9; return -9; }
+    int64_t pos = 0;
+    if (!SetFilePointerEx(h, off, &pos, (uint32_t)whence)) { rt_errno = rt_errno_of(GetLastError()); return -(int64_t)rt_errno; }
+    return pos;
+}
+int close(int fd) {
+    if (fd < 0 || fd >= RT_MAXFD || !rt_fds[fd].h) { rt_errno = 9; return -1; }
+    if (rt_fds[fd].kind == RT_FD_DIR) FindClose(rt_fds[fd].h); else CloseHandle(rt_fds[fd].h);
+    rt_fds[fd].h = 0;
+    rt_fds[fd].kind = 0;
+    return 0;
+}
+int64_t pread(int fd, void* b, int64_t n, int64_t off) {
+    void* h = rt_fdh(fd);
+    if (!h) { rt_errno = 9; return -9; }
+    uint32_t got = 0;
+    uint64_t ov[2] = {(uint64_t)off, 0};
+    if (!ReadFile(h, b, (uint32_t)n, &got, ov)) { rt_errno = rt_errno_of(GetLastError()); return -(int64_t)rt_errno; }
+    return (int64_t)got;
+}
+int64_t pwrite(int fd, const void* b, int64_t n, int64_t off) {
+    void* h = rt_fdh(fd);
+    if (!h) { rt_errno = 9; return -9; }
+    uint32_t w = 0;
+    uint64_t ov[2] = {(uint64_t)off, 0};
+    if (!WriteFile(h, b, (uint32_t)n, &w, ov)) { rt_errno = rt_errno_of(GetLastError()); return -(int64_t)rt_errno; }
+    return (int64_t)w;
+}
+int fsync(int fd) {
+    void* h = rt_fdh(fd);
+    if (!h) { rt_errno = 9; return -1; }
+    if (!FlushFileBuffers(h)) { rt_errno = rt_errno_of(GetLastError()); return -1; }
+    return 0;
+}
+int fdatasync(int fd) { return fsync(fd); }
+int posix_fallocate(int fd, int64_t off, int64_t n) {
+    void* h = rt_fdh(fd);
+    if (!h) { rt_errno = 9; return 9; }
+    if (!SetFilePointerEx(h, off + n, 0, 0) || !SetEndOfFile(h)) { rt_errno = rt_errno_of(GetLastError()); return rt_errno; }
+    return 0;
+}
+/* stat (follow != 0) or the entry itself: out[0..11] are size, mode, mtime, mtime_ns, nlink, uid,
+   gid, ino, dev, atime, ctime, blocks (lxl_stat_field's order); 0 or -errno */
+int64_t lxllib_stat_into(const char* path, int64_t follow, int64_t* out) {
+    uint16_t* wp = rt_wpath(path);
+    if (!wp) return -22;
+    uint32_t attr = GetFileAttributesW(wp);
+    if (attr == 0xFFFFFFFFu) { free(wp); return -(int64_t)(rt_errno_of(GetLastError())); }
+    uint8_t data[36];
+    if (!GetFileAttributesExW(wp, 0, data)) { free(wp); return -(int64_t)rt_errno_of(GetLastError()); }
+    free(wp);
+    (void)attr;
+    uint32_t a = *(uint32_t*)data;
+    uint64_t ct = *(uint64_t*)(data + 4), at = *(uint64_t*)(data + 12), wt = *(uint64_t*)(data + 20);
+    uint64_t size = ((uint64_t)*(uint32_t*)(data + 28) << 32) | *(uint32_t*)(data + 32);
+    int dir = (a & 0x10) != 0;
+    int lnk = 0;
+    if ((a & 0x400) && !follow) {                       /* a reparse point: a link only if tagged so */
+        uint16_t* wq = rt_wpath(path);
+        if (wq) {
+            void* h = CreateFileW(wq, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
+                                  OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, 0);
+            free(wq);
+            if (h != INVALID_HANDLE) {
+                uint8_t ti[8];
+                if (GetFileInformationByHandleEx(h, 9, ti, sizeof ti)) lnk = *(uint32_t*)(ti + 4) == IO_REPARSE_TAG_SYMLINK;
+                CloseHandle(h);
+            }
+        }
+    }
+    int64_t ms, mns, as, ans, cs, cns;
+    rt_ftime2(wt, &ms, &mns);
+    rt_ftime2(at, &as, &ans);
+    rt_ftime2(ct, &cs, &cns);
+    out[0] = (int64_t)size;
+    out[1] = lnk ? 0120000 | 0777 : dir ? 0040000 | 0755 : 0100000 | 0644;
+    out[2] = ms; out[3] = mns;
+    out[4] = 1;
+    out[5] = 0; out[6] = 0;
+    out[7] = (int64_t)((uintptr_t)out & 0xffffff);          /* no inode numbers on Windows */
+    out[8] = 0;
+    out[9] = as;
+    out[10] = cs;
+    out[11] = (int64_t)((size + 511) / 512);
+    return 0;
+}
+int64_t lxllib_readlink_into(const char* path, void* buf, int64_t n) {
+    (void)path; (void)buf; (void)n;
+    return -22;                                             /* reparse points: not yet */
+}
+int64_t lxllib_readlink(const char* path) { (void)path; return -22; }
+char* lxllib_readlink_text(void) { static char e[1]; return e; }
+/* op: 0 mkdir a (mode), 1 rmdir a, 2 unlink a, 3 rename a to b, 4 symlink, 5 chmod */
+int64_t lxllib_path_op(int64_t op, const char* a, const char* b, int64_t mode) {
+    (void)mode;
+    uint16_t* wa = rt_wpath(a);
+    if (!wa) return -22;
+    int64_t r = 0;
+    if (op == 0) { if (!CreateDirectoryW(wa, 0)) r = -(int64_t)rt_errno_of(GetLastError()); }
+    else if (op == 1) { if (!RemoveDirectoryW(wa)) r = -(int64_t)rt_errno_of(GetLastError()); }
+    else if (op == 2) { if (!DeleteFileW(wa)) r = -(int64_t)rt_errno_of(GetLastError()); }
+    else if (op == 3) {
+        uint16_t* wb = rt_wpath(b);
+        if (!wb) r = -22;
+        else { if (!MoveFileExW(wa, wb, 1)) r = -(int64_t)rt_errno_of(GetLastError()); free(wb); }
+    } else if (op == 5) {
+        r = 0;                                              /* the mode is not a Windows notion */
+    } else {
+        r = -22;
+    }
+    free(wa);
+    return r;
+}
+/* a directory search as getdents64 hands it over: { u64 ino; i64 off; u16 reclen; u8 type; name } */
+int64_t lxllib_dir_open(const char* path) {
+    size_t n = strlen(path);
+    char* pat = malloc(n + 3);
+    if (!pat) return -12;
+    memcpy(pat, path, n);
+    if (n == 0 || (path[n - 1] != '\\' && path[n - 1] != '/')) { pat[n] = '\\'; n++; }
+    pat[n] = '*'; pat[n + 1] = 0;
+    uint16_t* wp = rt_wpath(pat);
+    free(pat);
+    if (!wp) return -22;
+    uint8_t* fd = 0;
+    for (int i = 3; i < RT_MAXFD; i++) if (!rt_fds[i].h) { fd = &rt_fds[i].buf[0]; break; }
+    if (!fd) { free(wp); return -24; }
+    void* h = FindFirstFileW(wp, fd);
+    free(wp);
+    if (h == INVALID_HANDLE) return -(int64_t)rt_errno_of(GetLastError());
+    rt_fdobj* o = 0;
+    for (int i = 3; i < RT_MAXFD; i++) if (&rt_fds[i].buf[0] == fd) { o = &rt_fds[i]; break; }
+    o->h = h; o->kind = RT_FD_DIR; o->first = 1;
+    return o - rt_fds;
+}
+int64_t lxllib_dir_read(int64_t fdn, void* buf, int64_t n) {
+    if (fdn < 0 || fdn >= RT_MAXFD || !rt_fds[fdn].h || rt_fds[fdn].kind != RT_FD_DIR) return -9;
+    rt_fdobj* o = &rt_fds[fdn];
+    char* out = buf;
+    int64_t at = 0;
+    for (;;) {
+        if (at + 300 > n) break;                            /* a name is at most 255 bytes */
+        if (!o->first) {
+            if (!FindNextFileW(o->h, o->buf)) return at;
+        }
+        o->first = 0;
+        uint32_t attr = *(uint32_t*)o->buf;
+        uint64_t size = ((uint64_t)*(uint32_t*)(o->buf + 32) << 32) | *(uint32_t*)(o->buf + 28);
+        const uint16_t* wn = (const uint16_t*)(o->buf + 44);
+        int len = 0;
+        char* nm = w_to_utf8(wn, -1, &len);
+        if (!nm) return at;
+        int64_t reclen = (19 + len + 1 + 7) & ~(int64_t)7;
+        *(uint64_t*)(out + at) = (uint64_t)(uintptr_t)o->buf;          /* ino: the search's data */
+        *(int64_t*)(out + at + 8) = 0;
+        *(uint16_t*)(out + at + 16) = (uint16_t)reclen;
+        out[at + 18] = (char)((attr & 0x10) ? 4 : (attr & 0x400) ? 10 : 8);
+        memcpy(out + at + 19, nm, (size_t)len);
+        out[at + 19 + len] = 0;
+        free(nm);
+        (void)size;
+        at += reclen;
+    }
+    return at;
+}
+int64_t lxllib_isatty(int64_t fd) {
+    void* h = fd == 0 ? GetStdHandle(STD_INPUT_HANDLE) : fd == 1 ? GetStdHandle(STD_OUTPUT_HANDLE) :
+               fd == 2 ? GetStdHandle(STD_ERROR_HANDLE) : rt_fdh(fd);
+    uint32_t m = 0;
+    return h && h != INVALID_HANDLE && GetConsoleMode(h, &m) ? 1 : 0;
+}
+int64_t lxllib_term_cols(int64_t fd) {
+    void* h = fd == 2 ? GetStdHandle(STD_ERROR_HANDLE) : fd == 0 ? GetStdHandle(STD_INPUT_HANDLE) : GetStdHandle(STD_OUTPUT_HANDLE);
+    uint8_t info[22];
+    if (!h || h == INVALID_HANDLE || !GetConsoleScreenBufferInfo(h, info)) return 0;
+    int cols = *(uint16_t*)(info + 14);                     /* srWindow.Right - Left + 1 */
+    int left = *(uint16_t*)(info + 10);
+    return cols > left ? cols - left + 1 : 0;
+}
+int64_t lxllib_file_op(int64_t op, int64_t fd, void* buf, int64_t n, int64_t off, void* w) {
+    (void)w;
+    if (op == 0) return pread((int)fd, buf, n, off);
+    if (op == 1) return pwrite((int)fd, buf, n, off);
+    return -22;
 }
