@@ -74,6 +74,8 @@ CREATE TABLE agent (
     context_tokens INTEGER NOT NULL DEFAULT 0,
     prompt_tokens INTEGER NOT NULL DEFAULT 0,
     prompt_seq INTEGER NOT NULL DEFAULT 0,
+    replies INTEGER NOT NULL DEFAULT 0,
+    definition TEXT NOT NULL DEFAULT '{}',
     tokens_in INTEGER NOT NULL DEFAULT 0,
     tokens_out INTEGER NOT NULL DEFAULT 0,
     cost TEXT NOT NULL DEFAULT '0',
@@ -442,6 +444,10 @@ pub type Agent = record {
     pub tokensOut: int
     pub cost: Decimal
     pub draft: str
+    pub promptTokens: int    // the last request's measured prompt and reply tokens
+    pub promptSeq: int       // the last seq that request and reply covered
+    pub replies: int         // replies committed so far
+    pub definition: str      // the definition it started with, as JSON (design 3.4)
 }
 
 // A new agent: label must be unique in the session.
@@ -455,14 +461,16 @@ pub type NewAgent = record {
     pub parentCall: str
     pub background: bool
     pub state: lxa_core.AgentState
+    pub definition: str
 }
 
 pub fn newAgent(db: &sqlite.Db, a: &NewAgent): Result[int, Error] {
     let t = now()
     try db.run("INSERT INTO agent(session_id, parent_id, label, def_name, model, color, parent_call, background, " +
-        "state, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "state, definition, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         &[V.Int(a.session), V.Int(a.parent), txt(&a.label), txt(&a.def), txt(&a.model), txt(&a.color),
-          txt(&a.parentCall), V.Int(if a.background { 1 } else { 0 }), txt(&a.state.toStr()), V.Int(t), V.Int(t)])
+          txt(&a.parentCall), V.Int(if a.background { 1 } else { 0 }), txt(&a.state.toStr()),
+          txt(&(if len(a.definition) > 0 { a.definition.clone() } else { "{}" })), V.Int(t), V.Int(t)])
     return Ok(db.lastInsertId())
 }
 
@@ -471,7 +479,8 @@ pub fn (s: &Store) addAgent(a: &NewAgent): Result[int, Error] {
 }
 
 const AGENT_COLS = "id, session_id, parent_id, label, def_name, model, variant, color, state, segment, parent_call, " +
-    "background, base_agent, base_seq, context_tokens, tokens_in, tokens_out, cost, draft FROM agent"
+    "background, base_agent, base_seq, context_tokens, tokens_in, tokens_out, cost, draft, prompt_tokens, prompt_seq, " +
+    "replies, definition FROM agent"
 
 fn agentOf(st: &sqlite.Stmt): Result[Agent, Error] {
     let cost = match Decimal.parse(&(try st.text(17))) {
@@ -483,7 +492,8 @@ fn agentOf(st: &sqlite.Stmt): Result[Agent, Error] {
         state: lxa_core.parseAgentState(&(try st.text(8))), segment: try st.int(9), parentCall: try st.text(10),
         background: (try st.int(11)) != 0, baseAgent: try intOr0(st, 12), baseSeq: try intOr0(st, 13),
         contextTokens: try st.int(14), tokensIn: try st.int(15), tokensOut: try st.int(16), cost: cost,
-        draft: try st.text(18)})
+        draft: try st.text(18), promptTokens: try st.int(19), promptSeq: try st.int(20), replies: try st.int(21),
+        definition: try st.text(22)})
 }
 
 pub fn agentRow(db: &sqlite.Db, id: int): Result[Agent, Error] {
@@ -559,10 +569,38 @@ pub fn addUsage(db: &sqlite.Db, agent: int, u: lxa_core.Usage, cost: Decimal): R
     return Ok(Unit{})
 }
 
-// Starts compaction segment seg (design 9).
+// Starts compaction segment seg (design 9): the measured prompt no longer applies.
 pub fn setSegment(db: &sqlite.Db, agent: int, seg: int): Result[Unit, Error] {
-    try db.run("UPDATE agent SET segment = ?, context_tokens = 0 WHERE id = ?", &[V.Int(seg), V.Int(agent)])
+    try db.run("UPDATE agent SET segment = ?, prompt_tokens = 0, prompt_seq = 0 WHERE id = ?", &[V.Int(seg), V.Int(agent)])
     return Ok(Unit{})
+}
+
+// After pruning, the measured prompt no longer applies either.
+pub fn forgetPrompt(db: &sqlite.Db, agent: int): Result[Unit, Error] {
+    try db.run("UPDATE agent SET prompt_tokens = 0, prompt_seq = 0 WHERE id = ?", &[V.Int(agent)])
+    return Ok(Unit{})
+}
+
+// Counts a committed reply and what its request measured: the prompt and
+// reply tokens, which cover the transcript up to seq.
+pub fn recordReply(db: &sqlite.Db, agent: int, u: lxa_core.Usage, cost: Decimal, seq: int): Result[Unit, Error] {
+    try addUsage(db, agent, u, cost)
+    try db.run("UPDATE agent SET replies = replies + 1, prompt_tokens = ?, prompt_seq = ? WHERE id = ?",
+        &[V.Int(u.input + u.output), V.Int(seq), V.Int(agent)])
+    return Ok(Unit{})
+}
+
+// Replaces the definition an agent runs with (`/agent reload`, design 3.4).
+pub fn (s: &Store) setDefinition(agent: int, def: &str): Result[Unit, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[Unit, Error] {
+        try db.run("UPDATE agent SET definition = ? WHERE id = ?", &[txt(def), V.Int(agent)])
+        return Ok(Unit{})
+    })
+}
+
+// The number of an agent's own entries of a kind.
+pub fn countKind(db: &sqlite.Db, agent: int, kind: &str): Result[int, Error] {
+    return queryInt(db, "SELECT count(*) FROM entry WHERE agent_id = ? AND kind = ?", &[V.Int(agent), txt(kind)])
 }
 
 // The agent of a session with this label; 0 when there is none.
@@ -826,6 +864,17 @@ pub fn segmentEntries(db: &sqlite.Db, agent: int): Result[[]lxa_core.Entry, Erro
     return Ok(out)
 }
 
+// The agent's entries with seq from lo to hi, of every segment, in order.
+pub fn rangeEntries(db: &sqlite.Db, agent: int, lo: int, hi: int): Result[[]lxa_core.Entry, Error] {
+    var out: []lxa_core.Entry = []
+    for p in try chain(db, agent) {
+        var st = try db.query("SELECT " + ENTRY_COLS + " WHERE agent_id = ? AND seq >= ? AND seq <= ? AND seq >= ? AND seq <= ? ORDER BY seq",
+            &[V.Int(p.agent), V.Int(p.lo), V.Int(p.hi), V.Int(lo), V.Int(hi)])
+        while try st.step() { append(mut &out, try readEntry(&st)) }
+    }
+    return Ok(out)
+}
+
 pub fn (s: &Store) transcript(agent: int): Result[[]lxa_core.Entry, Error] {
     return s.use(fn(db: &sqlite.Db): Result[[]lxa_core.Entry, Error] { return segmentEntries(db, agent) })
 }
@@ -910,8 +959,9 @@ fn queuedOf(st: &sqlite.Stmt): Result[lxa_core.Queued, Error] {
         delivery: try st.text(4), created: try st.int(5)})
 }
 
-// Queues body for agent to (from "user" or an agent's label); delivery is
-// turn_end or next_step. Its id.
+// Queues body for agent to (from "user", an agent's label, or "lxa" for
+// lxa's own notes); delivery is turn_end, next_step, or user_turn (with the
+// user's next prompt). Its id.
 pub fn queueMail(db: &sqlite.Db, to: int, from: &str, body: &str, delivery: &str): Result[int, Error] {
     let pos = (try queryInt(db, "SELECT coalesce(max(position), 0) FROM inbox WHERE to_agent = ?", &[V.Int(to)])) + 1
     try db.run("INSERT INTO inbox(to_agent, from_agent, body, created, delivery, position) VALUES (?, ?, ?, ?, ?, ?)",
@@ -979,8 +1029,21 @@ pub fn (s: &Store) moveQueued(id: int, before: int): Result[bool, Error] {
 // the new entries.
 pub fn deliver(db: &sqlite.Db, agent: int, onlyNow: bool, indexReasoning: bool): Result[[]int, Error] {
     var out: []int = []
-    for q in try waitingMail(db, agent) {
-        if onlyNow && q.delivery != "next_step" { continue }
+    let rows = try waitingMail(db, agent)
+    // lxa's own notes (delivery user_turn) go in just before the user's next prompt.
+    var userTurn = false
+    for q in &rows {
+        if q.from == "user" && (!onlyNow || q.delivery == "next_step") { userTurn = true }
+    }
+    var ordered: []lxa_core.Queued = []
+    var later: []lxa_core.Queued = []
+    for q in rows {
+        if q.delivery == "user_turn" { append(mut &ordered, q) } else { append(mut &later, q) }
+    }
+    for q in later { append(mut &ordered, q) }
+    for q in ordered {
+        if q.delivery == "user_turn" && !userTurn { continue }
+        if onlyNow && q.delivery == "turn_end" { continue }
         let part = if q.from == "user" { lxa_core.Part.Text(q.body.clone()) }
             else { lxa_core.Part.Message{from: q.from.clone(), text: q.body.clone()} }
         let id = try appendEntry(db, agent, &entryOf(lxa_core.Role.User, part), indexReasoning)
