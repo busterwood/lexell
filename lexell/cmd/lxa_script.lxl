@@ -1,0 +1,275 @@
+// lxa_script: a scripted Provider for tests (design/lxa.md section 5's kill
+// tests, and every runtime test). It never touches the network: it replies
+// from a JSON script, the same way after a restart, so a test can kill lxa
+// at any point and check that a resume carries on.
+//
+// lxa uses it when LXA_SCRIPT names a script file. The script gives each
+// agent (by label, else by definition name) its replies in order, and the
+// summaries of its compactions:
+//
+//     {"agents": {"build": [reply, ...], "explore": [...]},
+//      "summaries": {"build": [reply, ...]}}
+//
+// A reply is {"text", "reasoning", "calls": [{"name", "args"} or {"name",
+// "raw": "arguments as the model wrote them"}], "chunks": N
+// (the text in N pieces), "delay_ms" (between pieces), "repeat": N, "error":
+// {"status", "message", "retry_ms", "times"} (fail the first times
+// attempts, counted in the file SCRIPT.attempts), "params": {name: JSON or null} (check the request's params:
+// null means absent), "text_kb": N (that much filler text), "nudge": reply
+// (the answer to a summary nudge)}. The reply an agent gets is its next one
+// by the count of replies it has committed (or summaries it has made), read
+// from the store, so a resumed agent continues where it stopped.
+//
+// LXA_SCRIPT_LOG (or the script's "log") names a file that gets one JSON
+// line per request.
+import "json"
+import "io"
+import "os"
+import "task"
+import "strings"
+import "sqlite"
+import "./lxa_core"
+import "./lxa_store"
+import "./lxa_compact"
+
+pub type ScriptProvider = record {
+    script: json.Json
+    label: str
+    def: str
+    agent: int
+    store: lxa_store.Store
+    path: str
+    log: str
+}
+
+// The provider for one agent, or an error when the script cannot be read.
+pub fn open(path: &str, st: &lxa_store.Store, agent: int, label: &str, def: &str): Result[ScriptProvider, str] {
+    let text = match io.read(path) {
+        Ok(t) { t }
+        Err(e) { return Err("script " + path + ": " + e.toStr()) }
+    }
+    let j = match json.parse(&text) {
+        Ok(j) { j }
+        Err(e) { return Err("script " + path + ": " + e.toStr()) }
+    }
+    var log = os.envOr("LXA_SCRIPT_LOG", "")
+    match j.get("log") {
+        Some(l) { log = l.asStr().unwrapOr("") }
+        None {}
+    }
+    return Ok(ScriptProvider{script: j, label: label.clone(), def: def.clone(), agent: agent, store: st.share(),
+        path: path.clone(), log: log})
+}
+
+// The list of replies for this agent under key, with repeats expanded.
+fn replies(p: &ScriptProvider, key: &str): []json.Json {
+    var out: []json.Json = []
+    let m = match p.script.get(key) {
+        Some(m) { m.clone() }
+        None { return out }
+    }
+    var list = json.null()
+    match m.get(&p.label) {
+        Some(l) { list = l.clone() }
+        None {
+            match m.get(&p.def) {
+                Some(l) { list = l.clone() }
+                None {}
+            }
+        }
+    }
+    for r in list.items() {
+        let n = match r.get("repeat") {
+            Some(v) { v.asInt().unwrapOr(1) }
+            None { 1 }
+        }
+        for i in 0..n { append(mut &out, r.clone()) }
+    }
+    return out
+}
+
+fn perr(msg: &str, status: int, retry: int): lxa_core.ProviderError {
+    return lxa_core.ProviderError{msg: msg.clone(), status: status, retryAfterMs: retry}
+}
+
+fn lastUserText(turns: &[lxa_core.Turn]): str {
+    var i = len(turns) - 1
+    while i >= 0 {
+        if turns[i].role == lxa_core.Role.User {
+            var s = ""
+            for part in &turns[i].parts {
+                match part {
+                    lxa_core.Part.Text(t) { s += t }
+                    lxa_core.Part.Message(f, t) { s += "[" + f + "] " + t }
+                    lxa_core.Part.Summary(t) { s += "[summary] " + t }
+                    else {}
+                }
+            }
+            return s
+        }
+        i -= 1
+    }
+    return ""
+}
+
+fn chars(system: &str, turns: &[lxa_core.Turn]): int {
+    var n = len(system)
+    for t in turns {
+        for part in &t.parts {
+            n += match part {
+                lxa_core.Part.Text(s) { len(s) }
+                lxa_core.Part.Reasoning(s) { len(s) }
+                lxa_core.Part.ToolCall(_, name, args) { len(name) + len(args) }
+                lxa_core.Part.ToolResult(_, out, _) { len(out) }
+                lxa_core.Part.Message(f, s) { len(f) + len(s) }
+                lxa_core.Part.Summary(s) { len(s) }
+                else { 0 }
+            }
+        }
+    }
+    return n
+}
+
+pub fn (p: &ScriptProvider) stream(model: &str, system: &str, turns: &[lxa_core.Turn], tools: &[lxa_core.ToolSpec],
+        params: &[lxa_core.Param], onEvent: &fn(&lxa_core.StreamEvent)): Result[lxa_core.Reply, lxa_core.ProviderError] {
+    let last = lastUserText(turns)
+    var kind = "request"
+    if strings.startsWith(&last, lxa_compact.SUMMARY_HEAD) { kind = "summary" }
+    if strings.startsWith(&last, lxa_compact.NUDGE_HEAD) { kind = "nudge" }
+    let ag = p.agent
+    let index = match p.store.use(fn(db: &sqlite.Db): Result[int, lxa_store.Error] {
+        if kind == "request" { return Ok((try lxa_store.agentRow(db, ag)).replies) }
+        return lxa_store.countKind(db, ag, "summary")
+    }) {
+        Ok(n) { n }
+        Err(e) { return Err(perr(&("script: " + e.toStr()), 0, -1)) }
+    }
+    let list = replies(p, if kind == "request" { "agents" } else { "summaries" })
+    var item = if index < len(list) { list[index].clone() } else {
+        json.object().with("text", json.string(&$"(the script has no {kind} {index} for {p.label})"))
+    }
+    if kind == "nudge" {
+        item = match item.get("nudge") {
+            Some(n) { n.clone() }
+            None { json.object().with("text", json.string("(the script has no nudge reply)")) }
+        }
+    }
+    if len(p.log) > 0 {
+        var ps = json.object()
+        for q in params { ps.set(&q.name, json.parse(&q.json).unwrapOr(json.null())) }
+        let line = json.object().with("label", json.string(&p.label)).with("kind", json.string(&kind)).with("index",
+            json.integer(index)).with("turns", json.integer(len(turns))).with("params", ps).with("last",
+            json.string(&lxa_store.cutUtf8(&last, 300)))
+        match io.openAppend(&p.log) {
+            Ok(w) {
+                var wr = w
+                wr.writeln(&line.toStr())
+                let _ = wr.flush()
+            }
+            Err(_) {}
+        }
+    }
+    // The request's params, as the script expects them.
+    match item.get("params") {
+        Some(want) {
+            for k in want.keys() {
+                var got = ""
+                for q in params { if q.name == k { got = q.json.clone() } }
+                let w = want.field(&k)
+                if w.isNull() {
+                    if len(got) > 0 { return Err(perr(&$"script: param {k} is {got}, want it absent", 400, -1)) }
+                } else {
+                    let gj = json.parse(&got).unwrapOr(json.null())
+                    if !gj.eq(&w) { return Err(perr(&$"script: param {k} is {got}, want {w.toStr()}", 400, -1)) }
+                }
+            }
+        }
+        None {}
+    }
+    match item.get("error") {
+        Some(e) {
+            // Attempts are counted in a file beside the script, so they add up
+            // over the providers of one run (one per request) and over restarts.
+            let key = p.label + "#" + kind + "#" + index.toStr()
+            let counts = p.path + ".attempts"
+            var n = 1
+            for l in strings.lines(&io.read(&counts).unwrapOr("")) { if l == key { n += 1 } }
+            match io.openAppend(&counts) {
+                Ok(w) {
+                    var wr = w
+                    wr.writeln(&key)
+                    let _f = wr.flush()
+                }
+                Err(_) {}
+            }
+            let times = match e.get("times") { Some(v) { v.asInt().unwrapOr(1) } None { 1 } }
+            if n <= times {
+                let status = match e.get("status") { Some(v) { v.asInt().unwrapOr(500) } None { 500 } }
+                let retry = match e.get("retry_ms") { Some(v) { v.asInt().unwrapOr(-1) } None { -1 } }
+                let msg = match e.get("message") { Some(v) { v.asStr().unwrapOr("") } None { "" } }
+                return Err(perr(&("script: " + msg), status, retry))
+            }
+        }
+        None {}
+    }
+    let delay = match item.get("delay_ms") { Some(v) { v.asInt().unwrapOr(0) } None { 0 } }
+    var parts: []lxa_core.Part = []
+    var outChars = 0
+    let reasoning = match item.get("reasoning") { Some(v) { v.asStr().unwrapOr("") } None { "" } }
+    let reasoningLen = len(reasoning)
+    if len(reasoning) > 0 {
+        onEvent(&lxa_core.StreamEvent.ReasoningDelta(reasoning.clone()))
+        outChars += len(reasoning)
+        append(mut &parts, lxa_core.Part.Reasoning(reasoning))
+    }
+    var text = match item.get("text") { Some(v) { v.asStr().unwrapOr("") } None { "" } }
+    match item.get("text_kb") {
+        Some(v) {
+            let kb = v.asInt().unwrapOr(0)
+            for i in 0..kb * 32 { text += "filler line of a scripted reply\n" }
+        }
+        None {}
+    }
+    if len(text) > 0 {
+        let chunks = match item.get("chunks") { Some(v) { v.asInt().unwrapOr(1) } None { 1 } }
+        let n = if chunks < 1 { 1 } else { chunks }
+        let size = (len(text) + n - 1) / n
+        var at = 0
+        while at < len(text) {
+            let end = if at + size > len(text) { len(text) } else { at + size }
+            onEvent(&lxa_core.StreamEvent.TextDelta(text[at..end].clone()))
+            at = end
+            if delay > 0 && at < len(text) {
+                if task.sleep(delay).isErr() { return Err(perr("cancelled", 0, -1)) }
+            }
+        }
+        outChars += len(text)
+        append(mut &parts, lxa_core.Part.Text(text))
+    } else if delay > 0 {
+        if task.sleep(delay).isErr() { return Err(perr("cancelled", 0, -1)) }
+    }
+    match item.get("calls") {
+        Some(cs) {
+            var j = 0
+            for c in cs.items() {
+                let name = c.field("name").asStr().unwrapOr("")
+                var args = match c.get("args") { Some(a) { a.toStr() } None { "{}" } }
+                match c.get("raw") {
+                    Some(r) { args = r.asStr().unwrapOr("") }
+                    None {}
+                }
+                let id = $"call_{p.label}_{index}_{j}"
+                onEvent(&lxa_core.StreamEvent.ToolCallDelta{index: j, id: id.clone(), name: name.clone(), args: args.clone()})
+                outChars += len(args)
+                append(mut &parts, lxa_core.Part.ToolCall{id: id, name: name, args: args})
+                j += 1
+            }
+        }
+        None {}
+    }
+    let usage = lxa_core.Usage{input: chars(system, turns) / 4, output: outChars / 4 + 1, cached: 0, reasoning: reasoningLen / 4}
+    onEvent(&lxa_core.StreamEvent.GotUsage(usage))
+    let finish = if item.has("calls") { "tool_calls" } else { "stop" }
+    onEvent(&lxa_core.StreamEvent.Finished(finish.clone()))
+    return Ok(lxa_core.Reply{parts: parts, usage: usage, finish: finish})
+}

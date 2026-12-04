@@ -1,0 +1,614 @@
+// lxa_compact: compaction (design/lxa.md section 9), and the request view of
+// an agent's transcript that it shapes.
+//
+// The runtime asks due() before each request, and compacts on a provider's
+// "context too long" error too. A compaction is:
+//   start()   writes a compact_start entry (write before acting: a resume
+//             finds a compact_start with no end and runs it again)
+//   run()     decides, reading only: pruning old tool outputs out of the
+//             request may be enough; otherwise it asks the model for a
+//             summary, the current conversation plus the summary prompt
+//             as the last user message, so a prefix cache is reused
+//   commit()  writes the result: a `pruned` marker, or the summary that
+//             opens the next segment and names where the verbatim tail
+//             starts (referenced by seq, never copied)
+//   cancel()  ends it with nothing changed (Esc, or a failed summary)
+//
+// view() builds what a request sends: the summary, the tail, the note, then
+// the segment's own entries, with pruned outputs replaced by one-line stubs
+// and old thinking left out. The entries themselves never change.
+import "json"
+import "strings"
+import "sqlite"
+import "./lxa_core"
+import "./lxa_store"
+import "./lxa_config"
+
+pub const SUMMARY_HEAD = "Summarize the conversation so far"
+pub const NUDGE_HEAD = "Your summary does not follow the template"
+pub const HISTORY_LINE = "Earlier history is in this session's store: history_search / history_read."
+
+// Overflow retries aim at these shares of the window (design 9.2).
+pub fn overflowTargets(): []float { return [0.85f, 0.70f, 0.50f, 0.35f] }
+
+fn sections(): []str {
+    return ["Objective", "Requirements", "Decisions", "Work State", "Next Move", "Relevant Files", "Important Context"]
+}
+
+// ---- the request view
+
+// One entry as the view sees it. Its part moves into the request's turns
+// when the view is built; its size stays for the estimates.
+type Item = record {
+    seq: int
+    entry: int
+    role: lxa_core.Role
+    part: lxa_core.Part
+    chars: int
+    prompt: bool       // a user's prompt or a delivered message: where an exchange starts
+    interrupted: bool  // an assistant part cut off by an interrupt or a dropped stream
+    result: bool
+    summary: bool
+}
+
+pub type View = record {
+    pub turns: []lxa_core.Turn
+    pub tokens: int          // about chars/4 of the request, system prompt included
+    pub segment: int
+    pub summarized: bool     // the segment opens with a summary
+    items: []Item            // parts moved out: sizes only
+}
+
+pub const INTERRUPTED_NOTE = "(your previous reply was interrupted)"
+
+fn bookkeeping(p: &lxa_core.Part): bool {
+    return match p {
+        lxa_core.Part.Compaction(_, _) { true }
+        else { false }
+    }
+}
+
+fn charsOf(p: &lxa_core.Part): int {
+    return match p {
+        lxa_core.Part.Text(s) { len(s) }
+        lxa_core.Part.Reasoning(s) { len(s) }
+        lxa_core.Part.ToolCall(_, n, a) { len(n) + len(a) + 16 }
+        lxa_core.Part.ToolResult(_, o, _) { len(o) + 16 }
+        lxa_core.Part.Message(f, s) { len(f) + len(s) + 20 }
+        lxa_core.Part.Summary(s) { len(s) + 30 }
+        lxa_core.Part.Compaction(_, _) { 0 }
+    }
+}
+
+fn item(var e: lxa_core.Entry): Item {
+    let prompt = e.role == lxa_core.Role.User && match &e.part {
+        lxa_core.Part.Text(_) { true }
+        lxa_core.Part.Message(_, _) { true }
+        else { false }
+    }
+    let part = replace(mut &e.part, lxa_core.Part.Text(""))
+    let n = charsOf(&part)
+    let res = isResult(&part)
+    let sum = match &part {
+        lxa_core.Part.Summary(_) { true }
+        else { false }
+    }
+    return Item{seq: e.seq, entry: e.id, role: e.role, part: part, chars: n, prompt: prompt,
+        interrupted: e.role == lxa_core.Role.Assistant && e.status == "interrupted", result: res, summary: sum}
+}
+
+// The items of the agent's current request, before pruning: the summary,
+// the tail, the note, then the segment's own entries.
+fn items(db: &sqlite.Db, agent: int, prunedBefore: mut &int): Result[[]Item, lxa_store.Error] {
+    var es = try lxa_store.segmentEntries(db, agent)
+    var out: []Item = []
+    var start = 0
+    var summary = false
+    if len(es) > 0 {
+        match &es[0].part {
+            lxa_core.Part.Summary(_) { summary = true }
+            else {}
+        }
+    }
+    if summary {
+        let sid = es[0].id
+        let sseq = es[0].seq
+        let data = try lxa_store.entryData(db, sid)
+        let tail = match data.get("tail_seq") { Some(v) { v.asInt().unwrapOr(0) } None { 0 } }
+        let note = match data.get("note") { Some(v) { v.asStr().unwrapOr("") } None { "" } }
+        let first = replace(mut &es[0], lxa_core.Entry{id: 0, agent: 0, segment: 0, seq: 0, created: 0,
+            role: lxa_core.Role.Note, status: "", part: lxa_core.Part.Text("")})
+        append(mut &out, item(first))
+        if tail > 0 && tail < sseq {
+            for e in try lxa_store.rangeEntries(db, agent, tail, sseq - 1) {
+                if bookkeeping(&e.part) || e.role == lxa_core.Role.Note { continue }
+                match &e.part {
+                    lxa_core.Part.Summary(_) { continue }
+                    else {}
+                }
+                append(mut &out, item(e))
+            }
+        }
+        if len(note) > 0 {
+            let part = lxa_core.Part.Message{from: "lxa", text: note}
+            let n = charsOf(&part)
+            append(mut &out, Item{seq: sseq, entry: sid, role: lxa_core.Role.User, part: part, chars: n, prompt: false,
+                interrupted: false, result: false, summary: false})
+        }
+        start = 1
+    }
+    var i = 0
+    for e in es {
+        i += 1
+        if i <= start { continue }
+        match &e.part {
+            lxa_core.Part.Compaction(kind, _) {
+                if kind == "pruned" {
+                    let data = try lxa_store.entryData(db, e.id)
+                    prunedBefore = match data.get("before_seq") { Some(v) { v.asInt().unwrapOr(0) } None { 0 } }
+                }
+                continue
+            }
+            else {}
+        }
+        if e.role == lxa_core.Role.Note { continue }
+        append(mut &out, item(e))
+    }
+    return Ok(out)
+}
+
+// The request view of an agent's transcript. preserve keeps every earlier
+// thinking part (design 3.3); without it only the current tool loop's.
+// pruneBefore (> 0) stubs tool outputs and drops thinking older than that
+// seq; 0 uses the agent's own pruned marker.
+pub fn view(db: &sqlite.Db, agent: int, system: &str, preserve: bool, pruneBefore: int): Result[View, lxa_store.Error] {
+    var marker = 0
+    let its = try items(db, agent, mut &marker)
+    let pb = if pruneBefore > 0 { pruneBefore } else { marker }
+    let seg = try lxa_store.queryInt(db, "SELECT segment FROM agent WHERE id = ?", &[sqlite.Value.Int(agent)])
+    return Ok(build(its, system, preserve, pb, seg))
+}
+
+fn take(its: mut &[]Item, i: int): lxa_core.Part { return replace(mut &its[i].part, lxa_core.Part.Text("")) }
+
+fn build(var its: []Item, system: &str, preserve: bool, pruneBefore: int, seg: int): View {
+    var lastPrompt = -1
+    var lastAsst = -1
+    for i in 0..len(its) {
+        if its[i].prompt { lastPrompt = i }
+        if its[i].role == lxa_core.Role.Assistant { lastAsst = its[i].seq }
+    }
+    // Results the model has not answered yet are never pruned (K27).
+    let pb = if pruneBefore > lastAsst { lastAsst } else { pruneBefore }
+    var lines: []str = []
+    for it in &its {
+        match &it.part {
+            lxa_core.Part.ToolCall(id, name, args) { append(mut &lines, id + "\t" + lxa_store.callLine(name, args)) }
+            else {}
+        }
+    }
+    var v = View{turns: [], tokens: len(system) / 4, segment: seg, summarized: false, items: []}
+    var used = array(len(its), false)
+    var afterInterrupt = false
+    var i = 0
+    while i < len(its) {
+        if used[i] {
+            i += 1
+            continue
+        }
+        if its[i].role == lxa_core.Role.Assistant {
+            var parts: []lxa_core.Part = []
+            var calls: []str = []
+            var j = i
+            while j < len(its) && its[j].role == lxa_core.Role.Assistant {
+                let jold = pb > 0 && its[j].seq < pb
+                if its[j].interrupted { afterInterrupt = true }
+                let p = take(mut &its, j)
+                match p {
+                    lxa_core.Part.Reasoning(t) {
+                        if (preserve || j > lastPrompt) && !jold { append(mut &parts, lxa_core.Part.Reasoning(t)) }
+                    }
+                    lxa_core.Part.ToolCall(id, name, args) {
+                        append(mut &calls, id.clone())
+                        append(mut &parts, lxa_core.Part.ToolCall{id: id, name: name, args: args})
+                    }
+                    lxa_core.Part.Text(t) { append(mut &parts, lxa_core.Part.Text(t)) }
+                    else {}
+                }
+                used[j] = true
+                j += 1
+            }
+            addTurn(mut &v, lxa_core.Role.Assistant, parts)
+            if len(calls) > 0 {
+                var results: []lxa_core.Part = []
+                for c in &calls {
+                    var found = -1
+                    for k in j..len(its) {
+                        if used[k] { continue }
+                        match &its[k].part {
+                            lxa_core.Part.ToolResult(id, _, _) { if id == c { found = k } }
+                            else {}
+                        }
+                        if found >= 0 { break }
+                    }
+                    if found < 0 {
+                        append(mut &results, lxa_core.Part.ToolResult{id: c.clone(), output: "(no result: the call did not finish)", isError: true})
+                        continue
+                    }
+                    let kold = pb > 0 && its[found].seq < pb
+                    let entry = its[found].entry
+                    let p = take(mut &its, found)
+                    used[found] = true
+                    match p {
+                        lxa_core.Part.ToolResult(id, out, isErr) {
+                            let text = if kold { stub(&lines, &id, &out, entry) } else { out }
+                            append(mut &results, lxa_core.Part.ToolResult{id: id, output: text, isError: isErr})
+                        }
+                        else {}
+                    }
+                }
+                addTurn(mut &v, lxa_core.Role.Tool, results)
+            }
+            i = j
+            continue
+        }
+        // A result whose call is not in the view (cut off by a tail): leave it out.
+        if its[i].result {
+            used[i] = true
+            i += 1
+            continue
+        }
+        var parts: []lxa_core.Part = []
+        var j = i
+        while j < len(its) && its[j].role != lxa_core.Role.Assistant && !its[j].result {
+            if !used[j] {
+                if its[j].prompt && afterInterrupt {
+                    // The reply before was cut off; it goes back as it was (K23).
+                    append(mut &parts, lxa_core.Part.Text(INTERRUPTED_NOTE + "\n\n"))
+                    afterInterrupt = false
+                }
+                let p = take(mut &its, j)
+                match &p {
+                    lxa_core.Part.Summary(_) { v.summarized = true }
+                    else {}
+                }
+                append(mut &parts, p)
+            }
+            used[j] = true
+            j += 1
+        }
+        addTurn(mut &v, lxa_core.Role.User, parts)
+        i = j
+    }
+    v.items = its
+    return v
+}
+
+fn isResult(p: &lxa_core.Part): bool {
+    return match p {
+        lxa_core.Part.ToolResult(_, _, _) { true }
+        else { false }
+    }
+}
+
+fn addTurn(v: mut &View, role: lxa_core.Role, parts: []lxa_core.Part) {
+    if len(parts) == 0 { return }
+    for p in &parts { v.tokens += charsOf(p) / 4 }
+    append(mut &v.turns, lxa_core.Turn{role: role, parts: parts})
+}
+
+// The stub of a pruned output: `[output of read src/x.lxl, 412 lines; history_read e:1832]`.
+fn stub(lines: &[]str, id: &str, out: &str, entry: int): str {
+    var what = "a tool"
+    for l in lines {
+        let tab = strings.indexOfByte(l, '\t', 0)
+        if tab >= 0 && l[0..tab] == id { what = l[tab + 1..].clone() }
+    }
+    let n = strings.count(out, "\n") + 1
+    return $"[output of {what}, {n} lines; history_read e:{entry}]"
+}
+
+// The estimate of the next request (design 9.2): the prompt tokens the
+// provider measured last, plus about chars/4 of what came after it; with no
+// measurement, the view's own estimate.
+pub fn estimate(a: &lxa_store.Agent, v: &View): int {
+    if a.promptTokens <= 0 { return v.tokens }
+    var add = 0
+    for it in &v.items { if it.seq > a.promptSeq { add += it.chars / 4 } }
+    return a.promptTokens + add
+}
+
+// The free space a request must leave (decision K7): a configured reserve
+// as given; by default 15% of the window, at least MIN_RESERVE, at most half
+// the window. A configured one that cannot work (<= 0, or the whole window)
+// falls back to the default.
+pub fn reserve(context: int, s: &lxa_config.Compaction): int {
+    if s.reserveSet {
+        let r = if s.reserveTokens >= 0 { s.reserveTokens } else { int(float(context) * s.reserveShare) }
+        if r > 0 && r < context { return r }
+    }
+    var r = int(float(context) * 0.15f)
+    if r < lxa_config.MIN_RESERVE { r = lxa_config.MIN_RESERVE }
+    if r > context / 2 { r = context / 2 }
+    return r
+}
+
+// Whether a request of est tokens should be compacted first.
+pub fn due(est: int, context: int, s: &lxa_config.Compaction): bool {
+    if !s.auto || context <= 0 { return false }
+    return context - est < reserve(context, s)
+}
+
+// Whether a provider's error says the request was too long for the model.
+pub fn isOverflow(e: &lxa_core.ProviderError): bool {
+    let m = strings.toLowerAscii(&e.msg)
+    if e.status != 400 && e.status != 413 && e.status != 0 { return false }
+    return (strings.contains(&m, "context") && (strings.contains(&m, "length") || strings.contains(&m, "too long") ||
+        strings.contains(&m, "exceed") || strings.contains(&m, "maximum"))) || strings.contains(&m, "too many tokens") ||
+        strings.contains(&m, "prompt is too long")
+}
+
+// ---- a compaction
+
+// What a compaction was asked to do. target is the share of the window to
+// aim at (1 normally; less on overflow retries).
+pub type Request = record {
+    pub reason: str          // auto | manual | overflow
+    pub instructions: str
+    pub model: str           // overrides, from /compact --model, --variant, --thinking
+    pub variant: str
+    pub thinking: str
+    pub target: float
+}
+
+pub fn request(reason: &str): Request {
+    return Request{reason: reason.clone(), instructions: "", model: "", variant: "", thinking: "", target: 1.0f}
+}
+
+fn encodeRequest(r: &Request): json.Json {
+    return json.object().with("reason", json.string(&r.reason)).with("instructions", json.string(&r.instructions)).with(
+        "model", json.string(&r.model)).with("variant", json.string(&r.variant)).with("thinking",
+        json.string(&r.thinking)).with("target", json.number(r.target))
+}
+
+// Writes compact_start before anything is done.
+pub fn start(st: &lxa_store.Store, agent: int, r: &Request): Result[int, lxa_store.Error] {
+    var e = lxa_store.entryOf(lxa_core.Role.Note, lxa_core.Part.Compaction{kind: "compact_start", text: r.reason.clone()})
+    e.extra = encodeRequest(r)
+    return st.append(agent, &e)
+}
+
+// The compaction a crash left unfinished: a compact_start in the current
+// segment with no end after it.
+pub fn unfinished(db: &sqlite.Db, agent: int): Result[Option[Request], lxa_store.Error] {
+    var open = 0
+    for e in try lxa_store.segmentMeta(db, agent) {
+        if e.kind == "compact_start" { open = e.id }
+        else if e.kind == "pruned" || e.kind == "compact_cancelled" || e.kind == "summary" { open = 0 }
+    }
+    if open == 0 { return Ok(None) }
+    let d = try lxa_store.entryData(db, open)
+    let f = fn(k: &str): str { return match d.get(k) { Some(v) { v.asStr().unwrapOr("") } None { "" } } }
+    let target = match d.get("target") { Some(v) { v.asFloat().unwrapOr(1.0f) } None { 1.0f } }
+    return Ok(Some(Request{reason: f("reason"), instructions: f("instructions"), model: f("model"), variant: f("variant"),
+        thinking: f("thinking"), target: target}))
+}
+
+// The result of run().
+pub type Outcome = closed {
+    Pruned { before: int; from: int; to: int }
+    Summarized { text: str; tailSeq: int; from: int; to: int; summary: int; tail: int }
+}
+
+// What run() needs, all read before it starts.
+pub type Job = record {
+    pub agent: int
+    pub system: str
+    pub preserve: bool
+    pub window: int          // the model's context
+    pub keep: int
+    pub prune: bool
+    pub note: str            // running subagents, for the new segment's note
+    pub req: Request
+    pub model: str           // the model id and params to summarize with
+    pub params: []lxa_core.Param
+    pub tools: []lxa_core.ToolSpec
+}
+
+// The seq from which the newest keep tokens of the view start (any item),
+// and the seq of the earliest prompt whose exchange, to the end, fits in
+// keep (the summary's verbatim tail; past the end when none fits).
+fn cuts(v: &View, keep: int): []int {
+    var acc = 0
+    var pruneAt = 0
+    var tailAt = 0
+    var stepAt = 0
+    var last = 0
+    for it in &v.items { if it.seq > last { last = it.seq } }
+    var i = len(v.items) - 1
+    while i >= 0 {
+        let it = &v.items[i]
+        if it.summary { break }
+        let before = acc
+        acc += it.chars / 4
+        // The pruning line: an output that straddles it is kept whole (K27).
+        if before <= keep { pruneAt = it.seq }
+        if acc <= keep {
+            if it.prompt { tailAt = it.seq }
+            // An assistant step (a reply and its results) that starts here (K8).
+            if it.role == lxa_core.Role.Assistant && (i == 0 || v.items[i - 1].role != lxa_core.Role.Assistant) { stepAt = it.seq }
+        }
+        i -= 1
+    }
+    if tailAt == 0 { tailAt = stepAt }
+    if tailAt == 0 { tailAt = last + 1 }
+    return [pruneAt, tailAt]
+}
+
+// Decides and, when pruning is not enough, writes the summary with the
+// provider. Reads only; onTokens gets the summary's tokens as it streams.
+pub fn run(st: &lxa_store.Store, j: &Job, p: &lxa_core.Provider, onTokens: &fn(int)): Result[Outcome, lxa_core.ProviderError] {
+    let full = match st.use(fn(db: &sqlite.Db): Result[View, lxa_store.Error] { return view(db, j.agent, &j.system, j.preserve, 0) }) {
+        Ok(v) { v }
+        Err(e) { return Err(lxa_core.ProviderError{msg: "store: " + e.toStr(), status: 0, retryAfterMs: -1}) }
+    }
+    let window = int(float(j.window) * j.req.target)
+    let keep = if j.keep > window / 4 && window > 0 { window / 4 } else { j.keep }
+    let c = cuts(&full, keep)
+    let fullTokens = full.tokens
+    let summarized = full.summarized
+    var tailTokens = 0
+    for it in &full.items { if it.seq >= c[1] { tailTokens += it.chars / 4 } }
+    var cur = full
+    if j.prune && c[0] > 0 {
+        let pruned = match st.use(fn(db: &sqlite.Db): Result[View, lxa_store.Error] { return view(db, j.agent, &j.system, j.preserve, c[0]) }) {
+            Ok(v) { v }
+            Err(e) { return Err(lxa_core.ProviderError{msg: "store: " + e.toStr(), status: 0, retryAfterMs: -1}) }
+        }
+        // Pruning is the whole compaction when it leaves the request under
+        // half the window (K2), or when /compact --prune asked for it alone.
+        if pruned.tokens < cur.tokens && (pruned.tokens * 2 < window || j.req.reason == "prune") {
+            return Ok(Outcome.Pruned{before: c[0], from: cur.tokens, to: pruned.tokens})
+        }
+        // The summariser sees the unpruned conversation, so the server's cache
+        // is used, except on the overflow path (K10).
+        if pruned.tokens < cur.tokens && j.req.reason == "overflow" { cur = pruned }
+    }
+    if j.req.reason == "prune" { return Ok(Outcome.Pruned{before: c[0], from: fullTokens, to: fullTokens}) }
+    // Summarize: the conversation as it stands, then the prompt.
+    var turns = replace(mut &cur.turns, [])
+    append(mut &turns, lxa_core.Turn{role: lxa_core.Role.User, parts: [lxa_core.Part.Text(prompt(summarized, &j.req.instructions))]})
+    var got = 0
+    let r1 = try p.stream(&j.model, &j.system, &turns, &j.tools, &j.params, fn(ev: &lxa_core.StreamEvent) {
+        match ev {
+            lxa_core.StreamEvent.TextDelta(t) {
+                got += len(t)
+                onTokens(got / 4)
+            }
+            else {}
+        }
+    })
+    var text = textOf(&r1.parts)
+    let missing = missingSections(&text)
+    if len(missing) > 0 {
+        append(mut &turns, lxa_core.Turn{role: lxa_core.Role.Assistant, parts: [lxa_core.Part.Text(text.clone())]})
+        append(mut &turns, lxa_core.Turn{role: lxa_core.Role.User, parts: [lxa_core.Part.Text(NUDGE_HEAD +
+            ": it lacks " + strings.join(&viewsOf(&missing), ", ") + ". Write the whole summary again with every section " +
+            "of the template, as Markdown headings, and nothing before the first.")]})
+        got = 0
+        let r2 = try p.stream(&j.model, &j.system, &turns, &j.tools, &j.params, fn(ev: &lxa_core.StreamEvent) {
+            match ev {
+                lxa_core.StreamEvent.TextDelta(t) {
+                    got += len(t)
+                    onTokens(got / 4)
+                }
+                else {}
+            }
+        })
+        let t2 = textOf(&r2.parts)
+        if len(t2) > 0 { text = t2 }
+    }
+    if len(strings.trim(&text)) == 0 {
+        return Err(lxa_core.ProviderError{msg: "the model wrote no summary", status: 0, retryAfterMs: -1})
+    }
+    // The new view's size: system, summary, tail and note.
+    let summaryTokens = len(text) / 4
+    let to = len(j.system) / 4 + summaryTokens + tailTokens + (len(j.note) + len(HISTORY_LINE)) / 4
+    return Ok(Outcome.Summarized{text: text, tailSeq: c[1], from: fullTokens, to: to, summary: summaryTokens, tail: tailTokens})
+}
+
+fn viewsOf(xs: &[]str): []&str {
+    var out: []&str = []
+    for x in xs { append(mut &out, x) }
+    return out
+}
+
+fn textOf(ps: &[]lxa_core.Part): str {
+    var s = ""
+    for p in ps {
+        match p {
+            lxa_core.Part.Text(t) { s += t }
+            else {}
+        }
+    }
+    return strings.trim(&s)
+}
+
+// The template's sections a summary lacks.
+pub fn missingSections(text: &str): []str {
+    var out: []str = []
+    for s in sections() {
+        if !strings.contains(text, &("## " + s)) { append(mut &out, s) }
+    }
+    return out
+}
+
+// The summary prompt (our own words for OpenCode's template and rules).
+pub fn prompt(update: bool, instructions: &str): str {
+    var s = SUMMARY_HEAD + ", for yourself: the conversation above is about to be replaced by this summary, and " +
+        "you will continue the work from it alone.\n\n"
+    if update {
+        s += "It starts with a summary of earlier work. Update that summary with what happened since: keep what " +
+            "still holds, change what changed, and drop what no longer matters. Do not start over.\n\n"
+    }
+    s += "Use exactly these sections, as Markdown headings, in this order:\n\n"
+    s += "## Objective\nWhat the user wants, in one or two sentences.\n\n"
+    s += "## Requirements\nThe user's constraints and preferences. Quote requests not yet done in the user's own words.\n\n"
+    s += "## Decisions\nWhat was decided and why, including what was tried and rejected.\n\n"
+    s += "## Work State\nWhat is done, what is in progress, and whether changes are committed or pushed.\n\n"
+    s += "## Next Move\nThe very next step.\n\n"
+    s += "## Relevant Files\nPaths, with what each holds or what changed in it.\n\n"
+    s += "## Important Context\nAnything else needed: exact commands, error messages, symbols, numbers.\n\n"
+    s += "Rules: keep paths, symbols, commands and error messages exact. Do not call tools. No preamble: begin with " +
+        "the first heading."
+    if len(instructions) > 0 { s += "\n\nAlso: " + instructions }
+    return s
+}
+
+// Writes a compaction's result: the pruned marker, or the summary that
+// opens the next segment (with the tail's seq and the note).
+pub fn commit(st: &lxa_store.Store, agent: int, o: &Outcome, note: &str): Result[int, lxa_store.Error] {
+    let ir = st.indexReasoning
+    return st.tx(fn(db: &sqlite.Db): Result[int, lxa_store.Error] {
+        match o {
+            Outcome.Pruned(before, from, to) {
+                var e = lxa_store.entryOf(lxa_core.Role.Note, lxa_core.Part.Compaction{kind: "pruned",
+                    text: $"pruned {kTokens(from)} -> {kTokens(to)}"})
+                e.extra = json.object().with("before_seq", json.integer(before)).with("from", json.integer(from)).with("to",
+                    json.integer(to))
+                let id = try lxa_store.appendEntry(db, agent, &e, ir)
+                try lxa_store.forgetPrompt(db, agent)
+                return Ok(id)
+            }
+            Outcome.Summarized(text, tailSeq, from, to, summary, tail) {
+                let seg = try lxa_store.queryInt(db, "SELECT segment FROM agent WHERE id = ?", &[sqlite.Value.Int(agent)])
+                try lxa_store.setSegment(db, agent, seg + 1)
+                var n = note.clone()
+                if len(n) > 0 { n += "\n" }
+                n += HISTORY_LINE
+                var e = lxa_store.entryOf(lxa_core.Role.System, lxa_core.Part.Summary(text.clone()))
+                e.extra = json.object().with("tail_seq", json.integer(tailSeq)).with("note", json.string(&n)).with("from",
+                    json.integer(from)).with("to", json.integer(to)).with("summary_tokens", json.integer(summary)).with(
+                    "tail_tokens", json.integer(tail))
+                return lxa_store.appendEntry(db, agent, &e, ir)
+            }
+        }
+    })
+}
+
+// Ends an unfinished compaction with nothing changed.
+pub fn cancel(st: &lxa_store.Store, agent: int, why: &str): Result[int, lxa_store.Error] {
+    return st.append(agent, &lxa_store.entryOf(lxa_core.Role.Note, lxa_core.Part.Compaction{kind: "compact_cancelled",
+        text: why.clone()}))
+}
+
+// 182400 -> "182.4k"
+// (decision K3: the nearest 0.1k below 10k, the nearest 1k from there).
+pub fn kTokens(n: int): str {
+    if n < 1000 { return n.toStr() }
+    if n < 9950 {
+        let t = (n + 50) / 100
+        return $"{t / 10}.{t % 10}k"
+    }
+    return $"{(n + 500) / 1000}k"
+}

@@ -120,173 +120,186 @@ owners are as in `tui.triage.md`:
 
 | id | decision | where / why |
 |---|---|---|
-| T-RES-01 | planned | C · session selection test + I · L2 |
-| T-RES-02 | planned | C · session selection test + I · L2 |
-| T-RES-03 | planned | C · (R2; TUI D25) |
+| T-RES-01 | adopted | lxa_gate.py (C); still planned: I · L2 |
+| T-RES-02 | adopted | lxa_gate.py (C); still planned: I · L2 |
+| T-RES-03 | adopted | lxa_gate.py (C) |
 | T-RES-04 | planned | C · session selection (R2) |
 | T-RES-05 | planned | C · session selection (R2) |
-| T-RES-06 | planned | C · + I · L2 |
-| T-RES-07 | planned | C · argument checks (R3) |
-| T-RES-08 | planned | C · argument checks (R3) |
-| T-RES-09 | planned | C · (R3) |
+| T-RES-06 | adopted | lxa_gate.py (C); still planned: I · L2 |
+| T-RES-07 | adopted | lxa_gate.py (C) |
+| T-RES-08 | adopted | lxa_gate.py (C) |
+| T-RES-09 | adopted | lxa_gate.py (C) |
 | T-RES-10 | planned | I · L1 /resume dialog over a store fixture |
 | T-RES-11 | planned | I · L1 /resume dialog over a store fixture |
 | T-RES-12 | planned | I · L1 /resume dialog over a store fixture |
-| T-RES-13 | planned | I · L2 + C (R4) |
-| T-RES-14 | planned | C · kill/resume test in lxa_gate.py with the scripted provider; the fake server counts zero requests |
-| T-RES-15 | planned | C · kill/resume test in lxa_gate.py with the scripted provider (SIGKILL and SIGHUP) |
-| T-RES-16 | planned | C · kill/resume test in lxa_gate.py with the scripted provider (SIGKILL and SIGHUP) |
+| T-RES-13 | adopted | lxa_agent_switch (C); still planned: I · L2 |
+| T-RES-14 | adopted | lxa_gate.py (C) |
+| T-RES-15 | adopted | lxa_gate.py (C) |
+| T-RES-16 | adopted | lxa_gate.py (C) |
 | T-RES-17 | planned | I · L2 (R1) |
 | T-RES-18 | planned | I · L2 (R1) |
-| T-RES-19 | planned | C · kill/resume test in lxa_gate.py with the scripted provider; resume table rows for streaming replies |
+| T-RES-19 | adopted | lxa_gate.py, lxa_agent_control (C) |
 | T-RES-20 | planned | C · kill/resume test in lxa_gate.py with the scripted provider; resume table rows for streaming replies |
 | T-RES-21 | planned | C · kill/resume test in lxa_gate.py with the scripted provider; resume table rows for streaming replies |
-| T-RES-22 | planned | C · kill/resume test in lxa_gate.py with the scripted provider at fixed kill points (R6) |
-| T-RES-23 | planned | C · kill/resume test in lxa_gate.py with the scripted provider at fixed kill points (R6) |
-| T-RES-24 | planned | C · kill/resume test in lxa_gate.py with the scripted provider at fixed kill points (R6) |
-| T-RES-25 | planned | C · kill/resume test in lxa_gate.py with the scripted provider at fixed kill points (R6) |
-| T-RES-26 | planned | C · kill/resume test in lxa_gate.py with the scripted provider (resume table: running commands) |
-| T-RES-27 | planned | C · kill/resume test in lxa_gate.py with the scripted provider (resume table: running commands) |
-| T-RES-28 | planned | C · kill/resume test in lxa_gate.py with the scripted provider (resume table: running commands) |
-| T-RES-29 | planned | C · process start-time check (R8) |
+| T-RES-22 | adopted | lxa_gate.py (C) |
+| T-RES-23 | adopted | lxa_gate.py (C) |
+| T-RES-24 | adopted | lxa_gate.py (C) |
+| T-RES-25 | adopted | lxa_gate.py (C) |
+| T-RES-26 | adopted | lxa_gate.py, lxa_agent_control (C) |
+| T-RES-27 | adopted | lxa_gate.py (C) |
+| T-RES-28 | adopted | lxa_gate.py (C) |
+| T-RES-29 | adopted | lxa_gate.py (C) |
 | T-RES-30 | planned | C · documented limit; the result still says interrupted (R7) |
-| T-RES-31 | planned | C · lxa_tools bash timeout tests |
+| T-RES-31 | adopted | lxa_tools_bash (C) |
 | T-RES-32 | planned | C · lxa_tools bash timeout tests |
-| T-RES-33 | planned | C · + I · L2: Esc Esc kills the command and the agent stops; it does not carry on by itself (R21) |
+| T-RES-33 | adopted | lxa_agent_control (C); still planned: I · L2: Esc Esc kills the command and the agent stops |
 | T-RES-34 | planned | C · kill/resume test in lxa_gate.py with the scripted provider |
-| T-RES-35 | planned | C · SIGTERM then SIGKILL escalation |
+| T-RES-35 | adopted | lxa_gate.py (C) |
 | T-RES-36 | planned | C · kill/resume test in lxa_gate.py with the scripted provider + blob storage (R16) |
-| T-RES-37 | planned | C · kill/resume test in lxa_gate.py with the scripted provider, repeated kills |
-| T-RES-38 | planned | C · kill/resume test in lxa_gate.py with the scripted provider, repeated kills |
-| T-RES-39 | planned | C · paused resume (R5) |
-| T-RES-40 | planned | C · paused resume (R5) |
-| T-RES-41 | planned | C · paused resume (R5) |
-| T-RES-42 | planned | C · paused resume (R5) |
+| T-RES-37 | adopted | lxa_gate.py (C) |
+| T-RES-38 | adopted | lxa_gate.py (C) |
+| T-RES-39 | adopted | lxa_gate.py (C) |
+| T-RES-40 | adopted | lxa_gate.py (C) |
+| T-RES-41 | adopted | lxa_gate.py (C) |
+| T-RES-42 | adopted | lxa_gate.py (C) |
 | T-RES-43 | planned | C · paused resume (R5) |
 | T-RES-44 | planned | C · kill/resume test in lxa_gate.py with the scripted provider |
 | T-RES-45 | planned | I · L1 resume screen golden |
 | T-RES-46 | planned | C · failed agents stay failed on resume (resume table) |
-| T-RES-47 | planned | C · retry tests through lib/openai_fake (R15) |
+| T-RES-47 | adopted | lxa_agent_control (scripted provider, not openai_fake) (C) |
 | T-RES-48 | planned | C · retry tests through lib/openai_fake (R15) |
 | T-RES-49 | planned | C · retry tests through lib/openai_fake (R15) |
 | T-RES-50 | planned | C · retry tests through lib/openai_fake (R15) |
-| T-RES-51 | planned | C · retry tests through lib/openai_fake (R15) |
+| T-RES-51 | adopted | lxa_agent_control (scripted provider, not openai_fake) (C) |
 | T-RES-52 | planned | C · with openai_fake drop, stall and slow steps (R15) |
 | T-RES-53 | planned | C · with openai_fake drop, stall and slow steps (R15) |
 | T-RES-54 | planned | C · with openai_fake drop, stall and slow steps (R15) |
-| T-RES-55 | planned | C · + I · L2 message |
+| T-RES-55 | adopted | lxa_agent_control (C); still planned: I · L2 message |
 | T-RES-56 | planned | C · kill/resume test in lxa_gate.py with the scripted provider (R15) |
 | T-RES-57 | planned | C · kill/resume test in lxa_gate.py with the scripted provider (R15) |
 | T-RES-58 | planned | C · per-agent retry independence |
 | T-RES-59 | planned | C · + I · L2 (R4) |
-| T-RES-60 | planned | C · + I · L2 (R4) |
-| T-RES-61 | planned | C · (R3) |
-| T-RES-62 | planned | C · (R3) |
-| T-RES-63 | planned | C · edit against current content (R6) |
+| T-RES-60 | adopted | lxa_agent_switch (C); still planned: I · L2 (R4) |
+| T-RES-61 | adopted | lxa_gate.py (C) |
+| T-RES-62 | adopted | lxa_gate.py (C) |
+| T-RES-63 | adopted | lxa_gate.py (C) |
 | T-RES-64 | planned | C · resume of a generated 5,000-entry session; target under 1 s to a usable screen (only the visible window is loaded) |
-| T-SUB-01 | planned | C · subagent tests |
-| T-SUB-02 | planned | C · subagent tests |
+| T-SUB-01 | adopted | lxa_agent_subagents (C) |
+| T-SUB-02 | adopted | lxa_agent_subagents (C) |
 | T-SUB-03 | planned | C · subagent tests |
 | T-SUB-04 | planned | C · limits (R12) |
 | T-SUB-05 | planned | C · limits (R12) |
-| T-SUB-06 | planned | C · kill/resume test in lxa_gate.py with the scripted provider |
-| T-SUB-07 | planned | C · kill/resume test in lxa_gate.py with the scripted provider |
-| T-SUB-08 | planned | C · kill/resume test in lxa_gate.py with the scripted provider |
-| T-SUB-09 | planned | C · wait tests (R9) |
-| T-SUB-10 | planned | C · wait tests (R9) |
-| T-SUB-11 | planned | C · wait tests (R9) |
-| T-SUB-12 | planned | C · wait tests (R9) |
-| T-SUB-13 | planned | C · wait tests (R9) |
-| T-SUB-14 | planned | C · wait tests (R9) |
-| T-SUB-15 | planned | C · wait tests (R9) |
+| T-SUB-06 | adopted | lxa_gate.py (C) |
+| T-SUB-07 | adopted | lxa_gate.py (C) |
+| T-SUB-08 | adopted | lxa_gate.py (C) |
+| T-SUB-09 | adopted | lxa_agent_subagents (C) |
+| T-SUB-10 | adopted | lxa_agent_subagents (C) |
+| T-SUB-11 | adopted | lxa_agent_subagents (C) |
+| T-SUB-12 | adopted | lxa_agent_subagents (C) |
+| T-SUB-13 | adopted | lxa_agent_subagents (C) |
+| T-SUB-14 | adopted | lxa_agent_subagents (C) |
+| T-SUB-15 | adopted | lxa_agent_subagents (C) |
 | T-SUB-16 | planned | C · wait tests (R9) |
 | T-SUB-17 | planned | C · deadlock detection (R10) |
-| T-SUB-18 | planned | C · a failing child's result reaches the parent |
-| T-SUB-19 | planned | C · (R11) |
+| T-SUB-18 | adopted | lxa_agent_subagents (C) |
+| T-SUB-19 | adopted | lxa_agent_subagents (C) |
 | T-SUB-20 | planned | C · (R5) |
 | T-SUB-21 | planned | C · two edits of one file in one process: both apply when both old texts are found, else a clear error (R6) |
 | T-SUB-22 | planned | I · L1 sidebar golden + L2 opening a subagent (R21) |
 | T-SUB-23 | planned | C · kill/resume test in lxa_gate.py with the scripted provider |
-| T-MAIL-01 | planned | C · mailbox tests; the crash cases in lxa_gate.py |
-| T-MAIL-02 | planned | C · mailbox tests; the crash cases in lxa_gate.py |
+| T-MAIL-01 | adopted | lxa_gate.py (C) |
+| T-MAIL-02 | adopted | lxa_agent_subagents (C) |
 | T-MAIL-03 | planned | C · mailbox tests; the crash cases in lxa_gate.py |
 | T-MAIL-04 | planned | C · mailbox tests; the crash cases in lxa_gate.py |
 | T-MAIL-05 | planned | C · mailbox tests; the crash cases in lxa_gate.py |
 | T-MAIL-06 | planned | C · mailbox tests; the crash cases in lxa_gate.py |
 | T-MAIL-07 | planned | C · mailbox tests; the crash cases in lxa_gate.py |
 | T-MAIL-08 | planned | C · mailbox rules (R9, R12) |
-| T-MAIL-09 | planned | C · mailbox rules (R9, R12) |
-| T-MAIL-10 | planned | C · mailbox rules (R9, R12) |
-| T-MAIL-11 | planned | C · mailbox rules (R9, R12) |
-| T-MAIL-12 | planned | C · mailbox rules (R9, R12) |
+| T-MAIL-09 | adopted | lxa_agent_subagents (C) |
+| T-MAIL-10 | adopted | lxa_agent_subagents (C) |
+| T-MAIL-11 | adopted | lxa_agent_subagents (C) |
+| T-MAIL-12 | adopted | lxa_agent_subagents (C) |
 | T-MAIL-13 | planned | C · (R5) |
 | T-MAIL-14 | planned | C · messages are entries and searchable |
-| T-MAIL-15 | planned | C · a message ends a wait (R9) |
+| T-MAIL-15 | adopted | lxa_agent_subagents (C) |
 | T-MAIL-16 | planned | C · a child finishing ends a message wait with 'child finished, no message' (R9, R10) |
 | T-QUEUE-01 | planned | C · inbox delivery tests + I · L2 (R13) |
 | T-QUEUE-02 | planned | C · inbox delivery tests + I · L2 (R13) |
-| T-QUEUE-03 | planned | C · inbox delivery tests + I · L2 (R13) |
-| T-QUEUE-04 | planned | C · inbox delivery tests + I · L2 (R13) |
+| T-QUEUE-03 | adopted | lxa_store_basic (C); still planned: I · L2 (R13) |
+| T-QUEUE-04 | adopted | lxa_store_scenarios (C); still planned: I · L2 (R13) |
 | T-QUEUE-05 | planned | C · inbox delivery tests + I · L2 (R13) |
-| T-QUEUE-06 | planned | C · inbox edit and delete (R13) |
+| T-QUEUE-06 | adopted | lxa_store_basic (C) |
 | T-QUEUE-07 | planned | C · inbox edit and delete (R13) |
 | T-QUEUE-08 | planned | C · inbox edit and delete (R13) |
-| T-QUEUE-09 | planned | C · inbox edit and delete (R13) |
-| T-QUEUE-10 | planned | C · kill/resume test in lxa_gate.py with the scripted provider (R13) |
-| T-QUEUE-11 | planned | C · kill/resume test in lxa_gate.py with the scripted provider (R13) |
-| T-QUEUE-12 | planned | C · kill/resume test in lxa_gate.py with the scripted provider (R13) |
-| T-QUEUE-13 | planned | C · kill/resume test in lxa_gate.py with the scripted provider (R13) |
+| T-QUEUE-09 | adopted | lxa_store_basic (C) |
+| T-QUEUE-10 | adopted | lxa_gate.py (C) |
+| T-QUEUE-11 | adopted | lxa_gate.py (C) |
+| T-QUEUE-12 | adopted | lxa_gate.py (C) |
+| T-QUEUE-13 | adopted | lxa_gate.py (C) |
 | T-QUEUE-14 | planned | C · (R5) |
 | T-QUEUE-15 | planned | I · L1 (TUI D3) |
 | T-QUEUE-16 | planned | I · L1 + C: a 1 MB prompt is delivered intact (TUI D10 allows up to 4 MiB) |
-| T-QUEUE-17 | planned | C · byte-exact round trip |
+| T-QUEUE-17 | adopted | lxa_store_scenarios (C) |
 | T-QUEUE-18 | planned | C · an Alt+Enter prompt joins the retried request |
-| T-QUEUE-19 | planned | C · (R14) |
+| T-QUEUE-19 | adopted | lxa_agent_control (C) |
 | T-QUEUE-20 | planned | C · + I · L1 recipient shown (R13) |
 | T-QUEUE-21 | planned | C · (R14) |
 | T-QUEUE-22 | planned | I · L1 queue widget golden |
-| T-SEARCH-01 | planned | C · search tests |
-| T-SEARCH-02 | planned | C · search tests |
+| T-SEARCH-01 | adopted | lxa_store_basic (C) |
+| T-SEARCH-02 | adopted | lxa_gate.py, lxa_compact_run (C) |
 | T-SEARCH-03 | planned | C · search tests |
 | T-SEARCH-04 | planned | C · (R17) |
 | T-SEARCH-05 | planned | C · the FTS index gets the full text of compressed outputs |
-| T-SEARCH-06 | planned | C · query escaping (R17) |
-| T-SEARCH-07 | planned | C · query escaping (R17) |
-| T-SEARCH-08 | planned | C · query escaping (R17) |
-| T-SEARCH-09 | planned | C · documented folding (R17) |
-| T-SEARCH-10 | planned | C · (R17) |
-| T-SEARCH-11 | planned | C · (R17) |
-| T-SEARCH-12 | planned | C · kill/resume test in lxa_gate.py with the scripted provider |
-| T-SEARCH-13 | planned | C · default scope is the session (R17; open question 1) |
+| T-SEARCH-06 | adopted | lxa_store_scenarios (C) |
+| T-SEARCH-07 | adopted | lxa_store_scenarios (C) |
+| T-SEARCH-08 | adopted | lxa_store_scenarios (C) |
+| T-SEARCH-09 | adopted | lxa_store_scenarios (C) |
+| T-SEARCH-10 | adopted | lxa_tools_bash (C) |
+| T-SEARCH-11 | adopted | lxa_store_scenarios (C) |
+| T-SEARCH-12 | adopted | lxa_gate.py (C) |
+| T-SEARCH-13 | adopted | lxa_store_scenarios (C) |
 | T-SEARCH-14 | planned | C · search tests |
-| T-SEARCH-15 | planned | C · search tests |
+| T-SEARCH-15 | adopted | lxa_store_basic (C) |
 | T-SEARCH-16 | planned | C · concurrent agents and search in one process; WAL readers |
 | T-SEARCH-17 | planned | C · timed on a generated 50,000-entry database (R17) |
 | T-SEARCH-18 | planned | I · L1 /search dialog golden |
 | T-STORE-01 | planned | C · kill/resume test in lxa_gate.py with the scripted provider, killing at the action's start |
 | T-STORE-02 | planned | C · kill/resume test in lxa_gate.py with the scripted provider, killing at the action's start |
-| T-STORE-03 | planned | C · blob storage tests (R16) |
-| T-STORE-04 | planned | C · blob storage tests (R16) |
-| T-STORE-05 | planned | C · blob storage tests (R16) |
-| T-STORE-06 | planned | C · blob storage tests (R16) |
-| T-STORE-07 | planned | C · blob storage tests (R16) |
-| T-STORE-08 | planned | C · blob storage tests (R16) |
+| T-STORE-03 | adopted | lxa_store_scenarios (C) |
+| T-STORE-04 | adopted | lxa_store_scenarios (C) |
+| T-STORE-05 | adopted | lxa_store_scenarios (C) |
+| T-STORE-06 | adopted | lxa_store_scenarios (C) |
+| T-STORE-07 | adopted | lxa_store_scenarios (C) |
+| T-STORE-08 | adopted | lxa_store_scenarios (C) |
 | T-STORE-09 | planned | C · blob storage tests (R16) |
-| T-STORE-10 | planned | C · kill/resume test in lxa_gate.py with the scripted provider, 20 random kill points with integrity_check |
+| T-STORE-10 | adopted | lxa_gate.py (C) |
 | T-STORE-11 | planned | manual, once before a release: power cut in a VM. synchronous=FULL (R18) is what makes it hold; not automatable in the gate |
 | T-STORE-12 | planned | C · disk full simulated with PRAGMA max_page_count |
 | T-STORE-13 | planned | C · read-only and corrupt database files |
 | T-STORE-14 | planned | C · read-only and corrupt database files |
-| T-STORE-15 | planned | C · user_version newer than known: refuse |
-| T-STORE-16 | planned | C · one-driver tests (R19), SIGSTOP case included |
+| T-STORE-15 | adopted | lxa_store_scenarios (C) |
+| T-STORE-16 | adopted | lxa_gate.py (C) |
 | T-STORE-17 | planned | C · one-driver tests (R19), SIGSTOP case included |
-| T-STORE-18 | planned | C · one-driver tests (R19), SIGSTOP case included |
+| T-STORE-18 | adopted | lxa_gate.py (C) |
 | T-STORE-19 | planned | C · one-driver tests (R19), SIGSTOP case included |
-| T-STORE-20 | planned | C · memory soak in lxa_gate.py (R20); 2-hour runs nightly, short ones in the gate |
+| T-STORE-20 | adopted | lxa_gate.py (C) |
 | T-STORE-21 | planned | C · memory soak in lxa_gate.py (R20); 2-hour runs nightly, short ones in the gate |
 | T-STORE-22 | planned | C · memory soak in lxa_gate.py (R20); 2-hour runs nightly, short ones in the gate |
 | T-STORE-23 | planned | C · memory soak in lxa_gate.py (R20); 2-hour runs nightly, short ones in the gate |
 | T-STORE-24 | planned | C · per-agent order and cause before effect (seq) |
-| T-STORE-25 | planned | C · two processes on one database, two projects (R18) |
+| T-STORE-25 | adopted | lxa_gate.py (C) |
 | T-STORE-26 | planned | C · ordering by seq, not time |
 | T-STORE-27 | planned | C · database size after 100 MB of compressible output |
+
+## Open after workstream C (merged 2026-12-04)
+
+Decisions not built yet. The rows stay `planned` until they are.
+- R3: session ids are integers, not base32 of 8 or more characters; `--dir` is missing.
+- R12: no queue past 16 running subagents.
+- R16: no 64 MiB cap on a command's full output.
+- R17: search gives up to 20 hits, with no offset for paging.
+- R19: claiming a session is a plain UPDATE, not `BEGIN IMMEDIATE`; the frozen-driver
+  (SIGSTOP) case is untested.
+- K5 (compact.triage.md): the size estimate has no per-model calibration.
+- T-RES-47, 51 and T-COMP-10 use the scripted provider; the triage asked for
+  `openai_fake`. They are to be redone with it, with the other retry and stream ids.

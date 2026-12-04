@@ -1,0 +1,1862 @@
+// lxa_agent: the agent runtime (design/lxa.md sections 5 and 8).
+//
+// Each agent is a state machine driven from the store: decide() reads its
+// last entries and gives the next step, following the resume table of
+// section 5, so a restart carries on exactly where the last process
+// stopped. A step is:
+//   Request   send the transcript to the model, commit the reply (its tool
+//             calls pending)
+//   Calls     check and mark the pending calls running, run them together,
+//             commit each result as it comes
+//   Compact   run a compaction (lxa_compact) before the next request
+// Every step is committed before the next starts (write before acting).
+//
+// One supervisor task starts an agent task for every agent with something
+// to do, at most 16 subagents at once; an agent task runs steps until its
+// agent waits for the user, for its subagents or for mail. The step's work
+// runs in a child task raced against the agent's stop promise, so Esc Esc
+// (interrupt) and quitting (shutdown) end it at once; the agent task then
+// commits what is left: a partial reply, "interrupted by the user".
+//
+// The runtime reads the current Config at each request (setConfig swaps
+// it; design 3.4). An agent keeps the definition it started with, stored in
+// its row (lxa_defs.Record); applyDefinition puts the current one on it.
+import "task"
+import "json"
+import "os"
+import "time"
+import "strings"
+import "sqlite"
+import "openai"
+import "./lxa_core"
+import "./lxa_store"
+import "./lxa_config"
+import "./lxa_tools"
+import "./lxa_compact"
+import "./lxa_bus"
+import "./lxa_defs"
+import "./lxa_provider"
+import "./lxa_script"
+
+// Limits (decision R12).
+pub const MAX_DEPTH = 4
+pub const MAX_RUNNING_SUBAGENTS = 16
+pub const MAX_MESSAGE = 65536
+// Runtime retries of a step after lib/openai's own (decision R15).
+pub const RETRIES = 5
+const STALE_SECS = 30
+const HEARTBEAT_MS = 10000
+const STOP_INTERRUPT = 1
+const STOP_SHUTDOWN = 2
+
+pub const STOPPED_RUNNING = "lxa stopped while this ran; it may have partly run, so check before repeating it"
+pub const INTERRUPTED = "interrupted by the user"
+
+pub type Options = record {
+    pub root: str            // the project directory the tools work in
+    pub session: int
+    pub project: int
+    pub yes: bool            // ask rules allow (lxa run --yes)
+    pub interactive: bool    // ask rules ask the UI; without it they deny
+    pub script: str          // a scripted provider's script (LXA_SCRIPT), for tests
+    pub thinking: str        // the session's level for this run (--thinking), "" for the stored one
+    pub paused: bool         // hold every agent (--paused)
+    pub untilIdle: bool      // run() returns once every agent waits for the user (lxa run)
+}
+
+type Stop = record { agent: int; p: task.Promise[int] }
+type Waiter = record { agent: int; p: task.Promise[int] }
+type Ask = record { id: int; agent: int; p: task.Promise[int] }
+type Key = record { provider: str; key: str }
+
+type Reg = record {
+    opts: Options
+    cfg: lxa_config.Config
+    active: []int            // agents with a running task
+    waiting: []int           // agents parked in a wait tool (deadlock detection)
+    deadlocked: []int
+    stops: []Stop
+    pokes: []int
+    wake: []task.Promise[int]
+    waiters: []Waiter
+    asks: []Ask
+    nextAsk: int
+    stopping: bool
+    paused: bool
+    keys: []Key
+    hb: []task.Promise[int]
+    stopped: []int           // agents an interrupt reached while they had no step
+}
+
+pub type Runtime = record {
+    pub store: lxa_store.Store
+    pub bus: lxa_bus.Bus
+    reg: task.Shared[Reg]
+}
+
+pub fn new(st: &lxa_store.Store, bus: &lxa_bus.Bus, cfg: lxa_config.Config, opts: Options): Runtime {
+    let paused = opts.paused
+    return Runtime{store: st.share(), bus: bus.share(), reg: task.shared(Reg{opts: opts, cfg: cfg, active: [], waiting: [],
+        deadlocked: [], stops: [], pokes: [], wake: [], waiters: [], asks: [], nextAsk: 1, stopping: false, paused: paused,
+        keys: [], hb: [], stopped: []})}
+}
+
+pub fn (rt: &Runtime) share(): Runtime { return Runtime{store: rt.store.share(), bus: rt.bus.share(), reg: rt.reg.share()} }
+
+// ---- the config: read at each request, swapped by a reload
+
+pub fn (rt: &Runtime) config(): lxa_config.Config {
+    var out = lxa_config.noConfig()
+    rt.reg.with(fn(r: mut &Reg) { out = r.cfg.clone() })
+    return out
+}
+
+// Swaps the config; false when it equals the current one (nothing to do).
+// Requests in flight keep the one they started with.
+pub fn (rt: &Runtime) setConfig(c: lxa_config.Config): bool {
+    var changed = false
+    var nc = c
+    rt.reg.with(fn(r: mut &Reg) {
+        if !r.cfg.same(&nc) {
+            r.cfg = replace(mut &nc, lxa_config.noConfig())
+            r.keys = []
+            changed = true
+        }
+    })
+    return changed
+}
+
+pub fn (rt: &Runtime) options(): Options {
+    var out = Options{root: "", session: 0, project: 0, yes: false, interactive: false, script: "", thinking: "",
+        paused: false, untilIdle: false}
+    rt.reg.with(fn(r: mut &Reg) { out = r.opts.clone() })
+    return out
+}
+
+fn (rt: &Runtime) stopping(): bool {
+    var s = false
+    rt.reg.with(fn(r: mut &Reg) { s = r.stopping })
+    return s
+}
+
+// ---- waking
+
+// Asks the supervisor to look at agent again (mail came, a child ended).
+pub fn (rt: &Runtime) poke(agent: int) {
+    var wake: []task.Promise[int] = []
+    rt.reg.with(fn(r: mut &Reg) {
+        append(mut &r.pokes, agent)
+        while len(r.wake) > 0 { append(mut &wake, pop(mut &r.wake)) }
+        var keep: []Waiter = []
+        while len(r.waiters) > 0 {
+            let w = pop(mut &r.waiters)
+            if w.agent == agent { append(mut &wake, w.p) } else { append(mut &keep, w) }
+        }
+        r.waiters = keep
+    })
+    for p in wake { p.complete(0) }
+}
+
+fn (rt: &Runtime) wakeSupervisor() {
+    var wake: []task.Promise[int] = []
+    rt.reg.with(fn(r: mut &Reg) { while len(r.wake) > 0 { append(mut &wake, pop(mut &r.wake)) } })
+    for p in wake { p.complete(0) }
+}
+
+// ---- interrupting and quitting
+
+// Esc Esc: stops agent's step and its foreground subagents (design 7.5,
+// decision D26). A partial reply is kept as interrupted; each unfinished
+// call gets "interrupted by the user"; the agent stops and its queued
+// prompts are held until the user sends something.
+pub fn (rt: &Runtime) interrupt(agent: int) {
+    let kids = match rt.store.use(fn(db: &sqlite.Db): Result[[]int, lxa_store.Error] {
+        var out: []int = []
+        var st = try db.query("SELECT id FROM agent WHERE parent_id = ? AND background = 0 AND state IN ('running', 'waiting')",
+            &[sqlite.Value.Int(agent)])
+        while try st.step() { append(mut &out, try st.int(0)) }
+        return Ok(out)
+    }) {
+        Ok(k) { k }
+        Err(_) { [] }
+    }
+    for k in kids { rt.interrupt(k) }
+    var hit = false
+    var p: []task.Promise[int] = []
+    rt.reg.with(fn(r: mut &Reg) {
+        var keep: []Stop = []
+        while len(r.stops) > 0 {
+            let s = pop(mut &r.stops)
+            if s.agent == agent { append(mut &p, s.p) } else { append(mut &keep, s) }
+        }
+        r.stops = keep
+        hit = len(p) > 0
+        // Between two steps: the next one stops at once.
+        if !hit { for x in &r.active { if x == agent { append(mut &r.stopped, agent) } } }
+    })
+    for x in p { x.complete(STOP_INTERRUPT) }
+    if !hit {
+        // No step running: settle it here.
+        let ir = rt.store.indexReasoning
+        let _r1 = rt.store.tx(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
+            let a = try lxa_store.agentRow(db, agent)
+            if a.state != lxa_core.AgentState.Running && a.state != lxa_core.AgentState.Waiting { return Ok(Unit{}) }
+            for c in try outstanding(db, agent) {
+                try commitOut(db, agent, &c, &lxa_tools.fail(INTERRUPTED), "interrupted", ir)
+            }
+            try lxa_store.setState(db, agent, lxa_core.AgentState.Stopped)
+            return Ok(Unit{})
+        })
+        rt.bus.publish(lxa_core.Event.StateChanged{agent: agent, state: lxa_core.AgentState.Stopped})
+        rt.reportUp(agent)
+    }
+}
+
+// Quitting (design 5): every agent's step is stopped, running commands get
+// SIGTERM then SIGKILL, calls with side effects are settled as the resume
+// table would settle them, and everything is committed. run() then returns
+// with the summary to print. Agents keep their states, so lxa -c resumes
+// them.
+//
+// It is also how a session is left for another (/resume, /new; decision R4):
+// the process goes on, the session's claim is released when run() returns,
+// and a new Runtime for it (new, then run) resumes it by the resume table.
+pub fn (rt: &Runtime) shutdown() {
+    var p: []task.Promise[int] = []
+    var w: []task.Promise[int] = []
+    rt.reg.with(fn(r: mut &Reg) {
+        r.stopping = true
+        while len(r.stops) > 0 { append(mut &p, pop(mut &r.stops).p) }
+        while len(r.waiters) > 0 { append(mut &w, pop(mut &r.waiters).p) }
+        while len(r.wake) > 0 { append(mut &w, pop(mut &r.wake)) }
+        while len(r.hb) > 0 { append(mut &w, pop(mut &r.hb)) }
+        while len(r.asks) > 0 { append(mut &w, pop(mut &r.asks).p) }
+    })
+    for x in p { x.complete(STOP_SHUTDOWN) }
+    for x in w { x.complete(0) }
+}
+
+// What will carry on next time: "2 agents will resume with lxa -c".
+pub fn (rt: &Runtime) summary(): str {
+    let session = rt.options().session
+    let n = match rt.store.use(fn(db: &sqlite.Db): Result[[]int, lxa_store.Error] {
+        let a = try lxa_store.queryInt(db, "SELECT count(*) FROM agent WHERE session_id = ? AND state IN ('running', 'waiting')",
+            &[sqlite.Value.Int(session)])
+        let q = try lxa_store.queryInt(db, "SELECT count(*) FROM inbox i JOIN agent a ON a.id = i.to_agent " +
+            "WHERE a.session_id = ? AND i.delivered_entry IS NULL AND i.from_agent = 'user'", &[sqlite.Value.Int(session)])
+        return Ok([a, q])
+    }) {
+        Ok(v) { v }
+        Err(_) { [0, 0] }
+    }
+    var parts: []str = []
+    if n[0] == 1 { append(mut &parts, "1 agent") } else if n[0] > 1 { append(mut &parts, $"{n[0]} agents") }
+    if n[1] == 1 { append(mut &parts, "1 queued prompt") } else if n[1] > 1 { append(mut &parts, $"{n[1]} queued prompts") }
+    if len(parts) == 0 { return "" }
+    return strings.join(&views(&parts), " and ") + " will resume with lxa -c"
+}
+
+fn views(xs: &[]str): []&str {
+    var out: []&str = []
+    for x in xs { append(mut &out, x) }
+    return out
+}
+
+// Starts held agents (--paused): `r` on the banner, /continue, or a prompt.
+pub fn (rt: &Runtime) unpause() {
+    rt.reg.with(fn(r: mut &Reg) { r.paused = false })
+    rt.wakeSupervisor()
+}
+
+// ---- prompts, mail and notes
+
+// Queues a prompt from the user for agent: stored before it is shown
+// (decision R13). delivery is turn_end (Enter) or next_step (Alt+Enter);
+// a stopped or failed agent takes it, and its held prompts, at once.
+pub fn (rt: &Runtime) submit(agent: int, text: &str, delivery: &str): Result[int, lxa_store.Error] {
+    let id = try rt.store.tx(fn(db: &sqlite.Db): Result[int, lxa_store.Error] {
+        let q = try lxa_store.queueMail(db, agent, "user", text, delivery)
+        let a = try lxa_store.agentRow(db, agent)
+        if a.state == lxa_core.AgentState.Stopped || a.state == lxa_core.AgentState.Failed {
+            try lxa_store.setState(db, agent, lxa_core.AgentState.Idle)
+        }
+        return Ok(q)
+    })
+    rt.unpause()
+    rt.bus.publish(lxa_core.Event.InboxChanged{agent: agent})
+    rt.poke(agent)
+    return Ok(id)
+}
+
+// Enter on an empty editor, or /retry: a stopped or failed agent carries on
+// (its held prompts are delivered, or its last request is sent again).
+pub fn (rt: &Runtime) resumeAgent(agent: int) {
+    let _r2 = rt.store.tx(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
+        let a = try lxa_store.agentRow(db, agent)
+        if a.state == lxa_core.AgentState.Stopped || a.state == lxa_core.AgentState.Failed {
+            try lxa_store.setState(db, agent, lxa_core.AgentState.Running)
+        }
+        return Ok(Unit{})
+    })
+    rt.unpause()
+    rt.poke(agent)
+}
+
+// Queues a note from lxa itself ("new skills: ...", "AGENTS.md changed"),
+// delivered with the agent's next user prompt (design 3.4).
+pub fn (rt: &Runtime) note(agent: int, text: &str): Result[int, lxa_store.Error] {
+    return rt.store.queue(agent, "lxa", text, "user_turn")
+}
+
+// Puts the current definition on agent (`/agent reload`, design 3.4).
+pub fn (rt: &Runtime) applyDefinition(agent: int): Result[Unit, lxa_store.Error] {
+    let a = try rt.store.agent(agent)
+    let cfg = rt.config()
+    let rec = lxa_defs.current(&cfg, &a.def, &rt.options().root, a.parent != 0)
+    return rt.store.setDefinition(agent, &lxa_defs.encode(&rec))
+}
+
+// ---- permissions asked of the user
+
+// Answers an AskPermission event.
+pub fn (rt: &Runtime) answer(ask: int, allow: bool) {
+    var p: []task.Promise[int] = []
+    rt.reg.with(fn(r: mut &Reg) {
+        var keep: []Ask = []
+        while len(r.asks) > 0 {
+            let a = pop(mut &r.asks)
+            if a.id == ask { append(mut &p, a.p) } else { append(mut &keep, a) }
+        }
+        r.asks = keep
+    })
+    for x in p { x.complete(if allow { 1 } else { 2 }) }
+}
+
+// ---- sessions
+
+// Starts a session's main agent with its first prompt: the agent, its
+// definition recorded, and the prompt queued, in one transaction.
+pub fn startMain(st: &lxa_store.Store, cfg: &lxa_config.Config, session: int, root: &str, def: &str, model: &str,
+        prompt: &str): Result[int, lxa_store.Error] {
+    let rec = lxa_defs.current(cfg, def, root, false)
+    return st.tx(fn(db: &sqlite.Db): Result[int, lxa_store.Error] {
+        let id = try lxa_store.newAgent(db, &lxa_store.NewAgent{session: session, parent: 0, label: def.clone(),
+            def: def.clone(), model: model.clone(), color: "", parentCall: "", background: false,
+            state: lxa_core.AgentState.Idle, definition: lxa_defs.encode(&rec)})
+        if len(prompt) > 0 { let _r3 = try lxa_store.queueMail(db, id, "user", prompt, "turn_end") }
+        return Ok(id)
+    })
+}
+
+// ---- the supervisor
+
+type AgentJob = record { rt: Runtime; agent: int }
+
+// Drives the session until shutdown (or, with untilIdle, until every
+// agent waits for the user). Takes the session first: Err names the
+// process that drives it. Gives the summary of what will resume.
+pub fn run(rt: Runtime): Result[str, str] {
+    let o = rt.options()
+    let pid = os.pid()
+    match rt.store.claim(o.session, pid, STALE_SECS) {
+        Ok(owner) { if owner != 0 { return Err($"session {o.session} is driven by pid {owner}") } }
+        Err(e) { return Err(e.toStr()) }
+    }
+    // Commands a crashed lxa left running.
+    let killed = lxa_tools.killOrphans(&rt.store, o.session)
+    if killed > 0 { rt.bus.publish(lxa_core.Event.Notice{agent: 0, text: $"stopped {killed} commands left from the last run"}) }
+    var first = true
+    task.scope(fn(s: mut &task.Scope) {
+        s.spawn(heartbeat, rt.share())
+        while true {
+            let todo = rt.candidates(first)
+            first = false
+            var exit = false
+            var wait: Option[task.Future[int]] = None
+            var start: []int = []
+            rt.reg.with(fn(r: mut &Reg) {
+                if r.stopping {
+                    if len(r.active) == 0 { exit = true }
+                } else if !r.paused {
+                    for a in &todo {
+                        var on = false
+                        for x in &r.active { if x == a { on = true } }
+                        if !on {
+                            append(mut &r.active, a)
+                            append(mut &start, a)
+                        }
+                    }
+                }
+                if !exit && len(start) == 0 && len(r.active) == 0 && len(r.pokes) == 0 && r.opts.untilIdle && !r.stopping {
+                    exit = true
+                }
+                if !exit && len(start) == 0 && len(r.pokes) > 0 {
+                    // Poked since the look: look again.
+                } else if !exit && len(start) == 0 {
+                    // Deadlock (decision R10): every running agent waits in a wait tool.
+                    if len(r.active) > 0 && len(r.waiting) == len(r.active) && len(r.deadlocked) == 0 {
+                        for w in &r.waiting { append(mut &r.deadlocked, w) }
+                    }
+                    let task.Handoff{promise: p, future: f} = task.promise[int]()
+                    append(mut &r.wake, p)
+                    wait = Some(f)
+                }
+            })
+            if exit { break }
+            for a in start {
+                rt.bus.publish(lxa_core.Event.StateChanged{agent: a, state: lxa_core.AgentState.Running})
+                s.spawn(agentTask, AgentJob{rt: rt.share(), agent: a})
+            }
+            // Wake waits in deadlock.
+            var dl: []int = []
+            rt.reg.with(fn(r: mut &Reg) { for d in &r.deadlocked { append(mut &dl, d) } })
+            if len(dl) > 0 { for d in dl { rt.pokeWaiter(d) } }
+            match replace(mut &wait, None) {
+                Some(f) { let _r4 = f.wait() }
+                None {}
+            }
+        }
+        rt.reg.with(fn(r: mut &Reg) { while len(r.hb) > 0 { pop(mut &r.hb).complete(0) } })
+    })
+    let _r5 = rt.store.releaseSession(o.session, pid)
+    return Ok(rt.summary())
+}
+
+fn (rt: &Runtime) pokeWaiter(agent: int) {
+    var wake: []task.Promise[int] = []
+    rt.reg.with(fn(r: mut &Reg) {
+        var keep: []Waiter = []
+        while len(r.waiters) > 0 {
+            let w = pop(mut &r.waiters)
+            if w.agent == agent { append(mut &wake, w.p) } else { append(mut &keep, w) }
+        }
+        r.waiters = keep
+    })
+    for p in wake { p.complete(0) }
+}
+
+fn heartbeat(rt: Runtime): int {
+    let o = rt.options()
+    let pid = os.pid()
+    while !rt.stopping() {
+        let task.Handoff{promise: p, future: f} = task.promise[int]()
+        var pp = [p]
+        rt.reg.with(fn(r: mut &Reg) { append(mut &r.hb, pop(mut &pp)) })
+        if rt.stopping() { break }
+        match f.waitFor(HEARTBEAT_MS) {
+            Ok(_) { break }
+            Err(c) {
+                if c != task.Cancelled.Timeout { break }
+                let _r6 = rt.store.heartbeat(o.session, pid)
+            }
+        }
+        rt.reg.with(fn(r: mut &Reg) { r.hb = [] })
+    }
+    return 0
+}
+
+// The agents to start: at the first look, every agent with work (running,
+// waiting, or idle with mail); later, the agents poked since. At most
+// MAX_RUNNING_SUBAGENTS subagents run at once (decision R12).
+fn (rt: &Runtime) candidates(all: bool): []int {
+    var pokes: []int = []
+    var running = 0
+    rt.reg.with(fn(r: mut &Reg) {
+        pokes = replace(mut &r.pokes, [])
+        running = len(r.active)
+    })
+    let session = rt.options().session
+    let rows = match rt.store.use(fn(db: &sqlite.Db): Result[[]lxa_store.Agent, lxa_store.Error] {
+        return lxa_store.sessionAgents(db, session)
+    }) {
+        Ok(r) { r }
+        Err(_) { [] }
+    }
+    let mail = match rt.store.use(fn(db: &sqlite.Db): Result[[]int, lxa_store.Error] {
+        var out: []int = []
+        var st = try db.query("SELECT DISTINCT i.to_agent FROM inbox i JOIN agent a ON a.id = i.to_agent " +
+            "WHERE a.session_id = ? AND i.delivered_entry IS NULL AND i.delivery != 'user_turn'", &[sqlite.Value.Int(session)])
+        while try st.step() { append(mut &out, try st.int(0)) }
+        return Ok(out)
+    }) {
+        Ok(m) { m }
+        Err(_) { [] }
+    }
+    var out: []int = []
+    var subs = 0
+    for a in &rows {
+        var poked = false
+        for p in &pokes { if p == a.id { poked = true } }
+        var hasMail = false
+        for m in &mail { if m == a.id { hasMail = true } }
+        let st = a.state
+        var want = false
+        if st == lxa_core.AgentState.Running { want = all || poked }
+        if st == lxa_core.AgentState.Waiting { want = all || poked }
+        if (st == lxa_core.AgentState.Idle || st == lxa_core.AgentState.Done) && hasMail { want = true }
+        if !want { continue }
+        if a.parent != 0 {
+            subs += 1
+            if subs > MAX_RUNNING_SUBAGENTS { continue }
+        }
+        append(mut &out, a.id)
+    }
+    return out
+}
+
+// ---- one agent
+
+// The work of a step, raced against the agent's stop.
+type Done = closed {
+    Replied(Result[lxa_core.Reply, lxa_core.ProviderError])
+    Ran(int)                                       // tool calls finished
+    Compacted(Result[lxa_compact.Outcome, lxa_core.ProviderError])
+    Answered(int)                                  // a permission answer: 1 allow, 2 deny
+    Stopped(int)                                   // STOP_INTERRUPT or STOP_SHUTDOWN
+}
+
+fn stopTask(f: task.Future[int]): Done {
+    return match f.wait() {
+        Ok(code) { Done.Stopped(code) }
+        Err(_) { Done.Stopped(STOP_SHUTDOWN) }
+    }
+}
+
+// Runs work against agent's stop promise.
+fn (rt: &Runtime) race(agent: int, s: mut &task.Scope, work: task.Future[Done]): Done {
+    let task.Handoff{promise: p, future: f} = task.promise[int]()
+    var now = 0
+    var pp: []task.Promise[int] = [p]
+    rt.reg.with(fn(r: mut &Reg) {
+        if r.stopping { now = STOP_SHUTDOWN }
+        var i = 0
+        while i < len(r.stopped) {
+            if r.stopped[i] == agent {
+                now = STOP_INTERRUPT
+                r.stopped[i] = r.stopped[len(r.stopped) - 1]
+                pop(mut &r.stopped)
+            } else {
+                i += 1
+            }
+        }
+        if now == 0 { append(mut &r.stops, Stop{agent: agent, p: pop(mut &pp)}) }
+    })
+    if now != 0 { for x in pp { x.complete(now) } }
+    let watcher = s.start(stopTask, f)
+    let d = match task.any([work, watcher]) {
+        Ok(d) { d }
+        Err(_) { Done.Stopped(STOP_SHUTDOWN) }
+    }
+    rt.reg.with(fn(r: mut &Reg) {
+        var keep: []Stop = []
+        while len(r.stops) > 0 {
+            let x = pop(mut &r.stops)
+            if x.agent != agent { append(mut &keep, x) }
+        }
+        r.stops = keep
+    })
+    return d
+}
+
+// What decide() found.
+type Step = closed {
+    Nothing
+    Request
+    Calls([]int)                    // the call entries to run
+    Compact(lxa_compact.Request)
+}
+
+// A tool call not yet answered.
+type Call = record {
+    entry: int
+    id: str
+    name: str
+    args: str
+    status: str
+}
+
+fn outstanding(db: &sqlite.Db, agent: int): Result[[]Call, lxa_store.Error] {
+    var out: []Call = []
+    for e in try lxa_store.openCalls(db, agent) {
+        match &e.part {
+            lxa_core.Part.ToolCall(id, name, args) {
+                append(mut &out, Call{entry: e.id, id: id.clone(), name: name.clone(), args: args.clone(), status: e.status.clone()})
+            }
+            else {}
+        }
+    }
+    return Ok(out)
+}
+
+// A call's result, written with the call's new status in one go.
+fn commitOut(db: &sqlite.Db, agent: int, c: &Call, o: &lxa_tools.Out, status: &str, ir: bool): Result[int, lxa_store.Error] {
+    if len(o.blob) > 0 && len(o.blobZ) > 0 { try lxa_store.putCompressed(db, &o.blob, o.blobSize, &o.blobZ) }
+    var e = lxa_store.entryOf(lxa_core.Role.Tool, lxa_core.Part.ToolResult{id: c.id.clone(), output: o.output.clone(),
+        isError: o.isError})
+    e.tool = c.name.clone()
+    e.blob = o.blob.clone()
+    let id = try lxa_store.appendEntry(db, agent, &e, ir)
+    try lxa_store.setStatus(db, c.entry, status)
+    try lxa_store.removeCommand(db, c.entry)
+    return Ok(id)
+}
+
+fn isPrompt(e: &lxa_store.Meta): bool {
+    return e.role == lxa_core.Role.User && (e.kind == "text" || e.kind == "message")
+}
+
+fn bookkeeping(e: &lxa_store.Meta): bool {
+    return e.role == lxa_core.Role.Note || e.kind == "compact_start" || e.kind == "pruned" || e.kind == "compact_cancelled"
+}
+
+// The agent's next step, from the store (the resume table, design 5).
+// Settles what the table settles on the way: side-effect calls left
+// running, finished subagents' results, turn ends and mail delivery.
+fn (rt: &Runtime) decide(agent: int): Result[Step, lxa_store.Error] {
+    let o = rt.options()
+    let ir = rt.store.indexReasoning
+    var settled: []int = []
+    var ended = false
+    let step = try rt.store.tx(fn(db: &sqlite.Db): Result[Step, lxa_store.Error] {
+        let a = try lxa_store.agentRow(db, agent)
+        let st = a.state
+        if st == lxa_core.AgentState.Stopped || st == lxa_core.AgentState.Failed { return Ok(Step.Nothing) }
+        if st == lxa_core.AgentState.Idle || st == lxa_core.AgentState.Done {
+            let got = try lxa_store.deliver(db, agent, false, ir)
+            if len(got) == 0 { return Ok(Step.Nothing) }
+            try lxa_store.setState(db, agent, lxa_core.AgentState.Running)
+            return Ok(Step.Request)
+        }
+        match try lxa_compact.unfinished(db, agent) {
+            Some(r) { return Ok(Step.Compact(r)) }
+            None {}
+        }
+        var run: []int = []
+        var waitingKids = false
+        for c in try outstanding(db, agent) {
+            if c.status == "pending" {
+                append(mut &run, c.entry)
+                continue
+            }
+            // running when the last process stopped
+            if c.name == "task" {
+                let child = try lxa_store.queryInt(db, "SELECT coalesce(max(id), 0) FROM agent WHERE parent_id = ? AND parent_call = ?",
+                    &[sqlite.Value.Int(agent), sqlite.Value.Text(c.id.clone())])
+                if child == 0 {
+                    let _r7 = try commitOut(db, agent, &c, &lxa_tools.fail("the subagent was not started"), "error", ir)
+                    continue
+                }
+                let ca = try lxa_store.agentRow(db, child)
+                if ca.state == lxa_core.AgentState.Running || ca.state == lxa_core.AgentState.Waiting {
+                    waitingKids = true
+                } else {
+                    let rep = try report(db, child)
+                    let ok = ca.state == lxa_core.AgentState.Done
+                    let _r8 = try commitOut(db, agent, &c, &(if ok { lxa_tools.ok(rep) } else { lxa_tools.fail(rep) }),
+                        if ok { "done" } else { "error" }, ir)
+                }
+                continue
+            }
+            if c.name == "bash" || c.name == "send" {
+                let _r9 = try commitOut(db, agent, &c, &lxa_tools.fail(STOPPED_RUNNING), "interrupted", ir)
+                append(mut &settled, c.entry)
+                continue
+            }
+            if c.name == "write" || c.name == "edit" {
+                let out = match try lxa_store.effectOf(db, c.entry) {
+                    Some(f) { lxa_tools.settleEffect(&f[0], &f[1], &f[2], &o.root) }
+                    None { lxa_tools.fail("lxa stopped while this ran; the change was not applied (interrupted)") }
+                }
+                let _r10 = try commitOut(db, agent, &c, &out, if out.isError { "interrupted" } else { "done" }, ir)
+                append(mut &settled, c.entry)
+                continue
+            }
+            // read-only tools, plan and wait: run again
+            append(mut &run, c.entry)
+        }
+        if len(run) > 0 { return Ok(Step.Calls(run)) }
+        if waitingKids {
+            try lxa_store.setState(db, agent, lxa_core.AgentState.Waiting)
+            return Ok(Step.Nothing)
+        }
+        if a.state == lxa_core.AgentState.Waiting { try lxa_store.setState(db, agent, lxa_core.AgentState.Running) }
+        let es = try lxa_store.segmentMeta(db, agent)
+        var last = -1
+        for i in 0..len(es) { if !bookkeeping(&es[i]) { last = i } }
+        if last < 0 {
+            let got = try lxa_store.deliver(db, agent, false, ir)
+            if len(got) > 0 { return Ok(Step.Request) }
+            try lxa_store.setState(db, agent, if a.parent == 0 { lxa_core.AgentState.Idle } else { lxa_core.AgentState.Done })
+            ended = true
+            return Ok(Step.Nothing)
+        }
+        // A summary opens the segment: what came before it decides.
+        var lastRole = es[last].role
+        if es[last].kind == "summary" {
+            let r = try lxa_store.queryText(db, "SELECT role FROM entry WHERE agent_id = ? AND seq < ? AND role != 'note' " +
+                "AND kind != 'summary' ORDER BY seq DESC LIMIT 1", &[sqlite.Value.Int(agent), sqlite.Value.Int(es[last].seq)])
+            lastRole = lxa_core.parseRole(&r)
+        }
+        if lastRole == lxa_core.Role.Assistant {
+            // The turn ended with a final answer: the prompts queued for its end.
+            let got = try lxa_store.deliver(db, agent, false, ir)
+            if len(got) > 0 { return Ok(Step.Request) }
+            try lxa_store.setState(db, agent, if a.parent == 0 { lxa_core.AgentState.Idle } else { lxa_core.AgentState.Done })
+            ended = true
+            return Ok(Step.Nothing)
+        }
+        // A prompt, results, a message or a summary: mail for the next step, then the request.
+        let _r11 = try lxa_store.deliver(db, agent, true, ir)
+        return Ok(Step.Request)
+    })
+    if ended {
+        let a = try rt.store.agent(agent)
+        rt.bus.publish(lxa_core.Event.StateChanged{agent: agent, state: a.state})
+        if a.parent != 0 { rt.reportUp(agent) }
+    }
+    return Ok(step)
+}
+
+// A subagent's report: its last answer's text, or why it stopped.
+fn report(db: &sqlite.Db, agent: int): Result[str, lxa_store.Error] {
+    let a = try lxa_store.agentRow(db, agent)
+    // The last answer's text, if it came after the last prompt.
+    let lastPrompt = try lxa_store.queryInt(db, "SELECT coalesce(max(seq), 0) FROM entry WHERE agent_id = ? AND role = 'user' " +
+        "AND kind IN ('text', 'message')", &[sqlite.Value.Int(agent)])
+    let id = try lxa_store.queryInt(db, "SELECT coalesce(max(id), 0) FROM entry WHERE agent_id = ? AND role = 'assistant' " +
+        "AND kind = 'text' AND seq > ? AND data != '{\"type\":\"text\",\"text\":\"\"}'", &[sqlite.Value.Int(agent), sqlite.Value.Int(lastPrompt)])
+    var text = ""
+    if id > 0 {
+        match lxa_store.decodePart(&(try lxa_store.queryText(db, "SELECT data FROM entry WHERE id = ?", &[sqlite.Value.Int(id)]))) {
+            lxa_core.Part.Text(t) { text = t }
+            else {}
+        }
+    }
+    if a.state == lxa_core.AgentState.Failed { return Ok(a.label + " failed" + if len(a.draft) > 0 { ": " + a.draft } else { "" }) }
+    if a.state == lxa_core.AgentState.Stopped { return Ok(a.label + " was " + INTERRUPTED) }
+    if len(text) == 0 { return Ok(a.label + " finished without a report") }
+    return Ok(text)
+}
+
+// A subagent that ended (done, failed or stopped) answers its parent: the
+// result of the parent's task call, or (in the background) a message.
+fn (rt: &Runtime) reportUp(agent: int) {
+    let ir = rt.store.indexReasoning
+    let parent = match rt.store.tx(fn(db: &sqlite.Db): Result[int, lxa_store.Error] {
+        let a = try lxa_store.agentRow(db, agent)
+        if a.parent == 0 || len(a.parentCall) == 0 { return Ok(0) }
+        let rep = try report(db, agent)
+        let ok = a.state == lxa_core.AgentState.Done
+        if !a.background {
+            let ce = try lxa_store.callEntry(db, a.parent, &a.parentCall)
+            if ce == 0 { return Ok(0) }
+            let status = try lxa_store.queryText(db, "SELECT status FROM entry WHERE id = ?", &[sqlite.Value.Int(ce)])
+            if status != "running" { return Ok(0) }
+            let c = Call{entry: ce, id: a.parentCall.clone(), name: "task", args: "", status: status}
+            let res = if a.state == lxa_core.AgentState.Stopped { lxa_tools.fail(INTERRUPTED) }
+                else if ok { lxa_tools.ok(rep) } else { lxa_tools.fail(rep) }
+            let _r12 = try commitOut(db, a.parent, &c, &res, if a.state == lxa_core.AgentState.Stopped { "interrupted" }
+                else if ok { "done" } else { "error" }, ir)
+            return Ok(a.parent)
+        }
+        if a.state == lxa_core.AgentState.Stopped { return Ok(0) }
+        // In the background: a message, delivered at the parent's next step or turn (decision R11).
+        let _r13 = try lxa_store.queueMail(db, a.parent, &a.label, &(if ok { "[report] " + rep } else { "[failed] " + rep }), "next_step")
+        return Ok(a.parent)
+    }) {
+        Ok(p) { p }
+        Err(_) { 0 }
+    }
+    if parent != 0 {
+        rt.bus.publish(lxa_core.Event.InboxChanged{agent: parent})
+        rt.poke(parent)
+    }
+}
+
+fn agentTask(j: AgentJob): int {
+    let AgentJob{rt: rt, agent: agent} = move(j)
+    var ctx = Ctx{skipCompactSeq: -1, compactedSeq: -1, overflow: 0, reread: false}
+    while !rt.stopping() {
+        let got = rt.decide(agent)
+        if got.isErr() {
+            rt.fail(agent, "store: cannot read the agent's state")
+            break
+        }
+        let step = got.unwrap()
+        var go = true
+        match step {
+            Step.Nothing { go = false }
+            Step.Request { go = rt.request(agent, mut &ctx) }
+            Step.Calls(ids) { go = rt.calls(agent, &ids) }
+            Step.Compact(r) { go = rt.compact(agent, &r, mut &ctx) }
+        }
+        if !go { break }
+    }
+    rt.reg.with(fn(r: mut &Reg) {
+        var keep: []int = []
+        for x in &r.active { if x != agent { append(mut &keep, x) } }
+        r.active = keep
+        var st: []int = []
+        for x in &r.stopped { if x != agent { append(mut &st, x) } }
+        r.stopped = st
+    })
+    rt.wakeSupervisor()
+    return 0
+}
+
+// What an agent task remembers between steps.
+type Ctx = record {
+    skipCompactSeq: int      // a cancelled compaction: send this request as it is (K12)
+    compactedSeq: int        // the request after a compaction: never compact it again (K28)
+    overflow: int            // overflow retries so far (K1)
+    reread: bool             // the key was read again after a 401
+}
+
+// Ends agent with an error (decision R14: its queued prompts are held).
+fn (rt: &Runtime) fail(agent: int, msg: &str) {
+    let _r14 = rt.store.tx(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
+        try lxa_store.setState(db, agent, lxa_core.AgentState.Failed)
+        try db.run("UPDATE agent SET draft = ? WHERE id = ?", &[sqlite.Value.Text(msg.clone()), sqlite.Value.Int(agent)])
+        return Ok(Unit{})
+    })
+    rt.bus.publish(lxa_core.Event.Failed{agent: agent, text: msg.clone()})
+    rt.bus.publish(lxa_core.Event.StateChanged{agent: agent, state: lxa_core.AgentState.Failed})
+    rt.reportUp(agent)
+}
+
+fn (rt: &Runtime) failed(agent: int, msg: &str): bool {
+    rt.fail(agent, msg)
+    return false
+}
+
+// ---- what a request needs
+
+type Setup = record {
+    a: lxa_store.Agent
+    rec: lxa_defs.Record
+    res: lxa_config.Resolved
+    comp: lxa_config.Compaction
+    cfg: lxa_config.Config
+}
+
+// The thinking level for agent (decision K21): the session's for the main
+// agent (this run's --thinking first), the definition's for a subagent.
+fn (rt: &Runtime) level(a: &lxa_store.Agent, rec: &lxa_defs.Record): str {
+    if a.parent != 0 { return rec.thinking.clone() }
+    let o = rt.options()
+    if len(o.thinking) > 0 { return o.thinking.clone() }
+    let s = rt.store.thinking(a.session).unwrapOr("")
+    return if len(s) > 0 { s } else { rec.thinking.clone() }
+}
+
+fn (rt: &Runtime) setup(agent: int): Result[Setup, str] {
+    let a = match rt.store.agent(agent) {
+        Ok(a) { a }
+        Err(e) { return Err("store: " + e.toStr()) }
+    }
+    let cfg = rt.config()
+    let o = rt.options()
+    let rec = lxa_defs.decode(&a.definition, &cfg, &a.def, &o.root, a.parent != 0)
+    let lv = rt.level(&a, &rec)
+    let res = try cfg.resolve(&a.model, &rec.params, &lv)
+    let comp = cfg.compactionFor(&a.model, &rec.name)
+    return Ok(Setup{a: a, rec: rec, res: res, comp: comp, cfg: cfg})
+}
+
+fn (rt: &Runtime) key(provider: &str, src: &lxa_config.KeySource, fresh: bool): Result[str, str] {
+    var found: Option[str] = None
+    rt.reg.with(fn(r: mut &Reg) {
+        if fresh {
+            var keep: []Key = []
+            while len(r.keys) > 0 {
+                let k = pop(mut &r.keys)
+                if k.provider != provider { append(mut &keep, k) }
+            }
+            r.keys = keep
+        }
+        for k in &r.keys { if k.provider == provider { found = Some(k.key.clone()) } }
+    })
+    match found {
+        Some(k) { return Ok(k) }
+        None {}
+    }
+    let k = try lxa_config.readKey(provider, src)
+    rt.reg.with(fn(r: mut &Reg) { append(mut &r.keys, Key{provider: provider.clone(), key: k.clone()}) })
+    return Ok(k)
+}
+
+// The provider for one request: the scripted one in tests, else the
+// server the resolved model names.
+fn (rt: &Runtime) provider(res: &lxa_config.Resolved, a: &lxa_store.Agent, fresh: bool): Result[box lxa_core.Provider, str] {
+    let o = rt.options()
+    if len(o.script) > 0 {
+        let sp = try lxa_script.open(&o.script, &rt.store, a.id, &a.label, &a.def)
+        let b: box lxa_core.Provider = sp
+        return Ok(b)
+    }
+    let cfg = rt.config()
+    let po = cfg.provider(&res.provider)
+    if po.isNone() { return Err("no provider " + res.provider) }
+    let k = try rt.key(&res.provider, &po.unwrap().key, fresh)
+    var oc = openai.config(&res.baseUrl, &k)
+    oc.reasoningField = res.reasoningField.clone()
+    // The runtime retries (with a notice for each try, R15), not the client.
+    oc.maxAttempts = 1
+    // A local server may take minutes to read a long prompt, or to think
+    // between tokens on a busy machine (decision R15).
+    if lxa_config.isLocal(&res.baseUrl) {
+        oc.connectTimeoutMs = 600000
+        oc.idleTimeoutMs = 600000
+    }
+    var cp = lxa_provider.newChatProvider(oc, res.thinkingOf())
+    cp.setThinking(&res.model, res.thinkingOf())
+    let b: box lxa_core.Provider = cp
+    return Ok(b)
+}
+
+fn costOf(res: &lxa_config.Resolved, u: &lxa_core.Usage): Decimal {
+    if res.price.isNone() { return Decimal.zero() }
+    let p = res.price.unwrap()
+    let fresh = Decimal.fromInt(u.input - u.cached).mul(p.input)
+    let cached = Decimal.fromInt(u.cached).mul(p.cached)
+    let out = Decimal.fromInt(u.output).mul(p.output)
+    return fresh.add(cached).add(out).mul(Decimal.fromUnits(1, 6))
+}
+
+// ---- Request
+
+type Partial = record { text: str; reasoning: str }
+
+type StreamJob = record {
+    prov: box lxa_core.Provider
+    model: str
+    system: str
+    turns: []lxa_core.Turn
+    tools: []lxa_core.ToolSpec
+    params: []lxa_core.Param
+    partial: task.Shared[Partial]
+    store: lxa_store.Store
+    bus: lxa_bus.Bus
+    agent: int
+}
+
+fn streamTask(j: StreamJob): Done {
+    var lastDraft = time.unixMillis()
+    let agent = j.agent
+    let r = j.prov.stream(&j.model, &j.system, &j.turns, &j.tools, &j.params, fn(ev: &lxa_core.StreamEvent) {
+        match ev {
+            lxa_core.StreamEvent.TextDelta(t) {
+                var draft = ""
+                j.partial.with(fn(p: mut &Partial) {
+                    p.text += t
+                    draft = p.text.clone()
+                })
+                j.bus.publish(lxa_core.Event.Text{agent: agent, text: t.clone()})
+                let now = time.unixMillis()
+                if now - lastDraft >= 1000 {
+                    lastDraft = now
+                    let _r15 = j.store.setDraft(agent, &draft)
+                }
+            }
+            lxa_core.StreamEvent.ReasoningDelta(t) {
+                j.partial.with(fn(p: mut &Partial) { p.reasoning += t })
+                j.bus.publish(lxa_core.Event.Reasoning{agent: agent, text: t.clone()})
+            }
+            else {}
+        }
+    })
+    return Done.Replied(r)
+}
+
+// Steps taken in this turn: the replies since the last prompt.
+fn stepsTaken(es: &[]lxa_store.Meta): int {
+    var n = 0
+    var prev = false
+    for e in es {
+        if bookkeeping(e) { continue }
+        if isPrompt(e) { n = 0 }
+        let asst = e.role == lxa_core.Role.Assistant
+        if asst && !prev { n += 1 }
+        prev = asst
+    }
+    return n
+}
+
+fn (rt: &Runtime) request(agent: int, ctx: mut &Ctx): bool {
+    let su = match rt.setup(agent) {
+        Ok(s) { s }
+        Err(e) { return rt.failed(agent, &e) }
+    }
+    let ir = rt.store.indexReasoning
+    let es = match rt.store.use(fn(db: &sqlite.Db): Result[[]lxa_store.Meta, lxa_store.Error] { return lxa_store.segmentMeta(db, agent) }) {
+        Ok(e) { e }
+        Err(e) { return rt.failed(agent, &("store: " + e.toStr())) }
+    }
+    let lastSeq = if len(es) > 0 { es[len(es) - 1].seq } else { 0 }
+    // The step limit: one last request without tools.
+    let taken = stepsTaken(&es)
+    var toolNames = su.rec.tools.clone()
+    if taken >= su.rec.steps {
+        toolNames = []
+        var noted = false
+        if len(es) > 0 && es[len(es) - 1].kind == "message" {
+            let lastId = es[len(es) - 1].id
+            match rt.store.entry(lastId) {
+                Ok(o) {
+                    match o {
+                        Some(en) {
+                            match &en.part {
+                                lxa_core.Part.Message(f, _) { noted = f == "lxa" }
+                                else {}
+                            }
+                        }
+                        None {}
+                    }
+                }
+                Err(_) {}
+            }
+        }
+        if !noted {
+            let _r16 = rt.store.append(agent, &lxa_store.entryOf(lxa_core.Role.User, lxa_core.Part.Message{from: "lxa",
+                text: $"You have used this turn's {su.rec.steps} steps. Answer now with what you have, without tools."}))
+            return true
+        }
+    }
+    var v = match rt.store.use(fn(db: &sqlite.Db): Result[lxa_compact.View, lxa_store.Error] {
+        return lxa_compact.view(db, agent, &su.rec.system, su.res.preserve, 0)
+    }) {
+        Ok(v) { v }
+        Err(e) { return rt.failed(agent, &("store: " + e.toStr())) }
+    }
+    // Compact first when the request would leave less than the reserve free.
+    let est = lxa_compact.estimate(&su.a, &v)
+    if ctx.skipCompactSeq != lastSeq && lxa_compact.due(est, su.res.context, &su.comp) {
+        if ctx.compactedSeq == lastSeq {
+            rt.fail(agent, &$"this conversation no longer fits {su.a.model}'s window; /new or a larger model")
+            return false
+        }
+        let r = lxa_compact.request("auto")
+        if lxa_compact.start(&rt.store, agent, &r).isErr() { return false }
+        return true
+    }
+    let tools = lxa_tools.specs(&toolNames)
+    var attempt = 0
+    while true {
+        let prov = match rt.provider(&su.res, &su.a, ctx.reread) {
+            Ok(p) { p }
+            Err(e) { return rt.failed(agent, &e) }
+        }
+        let partial = task.shared(Partial{text: "", reasoning: ""})
+        rt.bus.publish(lxa_core.Event.Activity{agent: agent, text: "Waiting for the model"})
+        let job = StreamJob{prov: prov, model: su.res.model.clone(), system: su.rec.system.clone(), turns: replace(mut &v.turns, []),
+            tools: tools.clone(), params: su.res.params.clone(), partial: partial.share(), store: rt.store.share(),
+            bus: rt.bus.share(), agent: agent}
+        var jobs = [job]
+        let d = task.scoped(fn(s: mut &task.Scope): Done {
+            let w = s.start(streamTask, pop(mut &jobs))
+            return rt.race(agent, s, w)
+        })
+        match d {
+            Done.Replied(r) {
+                match r {
+                    Ok(reply) {
+                        ctx.overflow = 0
+                        ctx.reread = false
+                        rt.commitReply(agent, &su, &reply, lastSeq)
+                        return true
+                    }
+                    Err(e) {
+                        // Whatever streamed before a cut is kept (decision R15).
+                        rt.keepPartial(agent, &partial, "interrupted")
+                        if lxa_compact.isOverflow(&e) {
+                            if !su.comp.auto {
+                                rt.fail(agent, "the request is too long for the model; /compact")
+                                return false
+                            }
+                            if ctx.skipCompactSeq == lastSeq {
+                                rt.fail(agent, "the request is too long for the model; /compact or /new")
+                                return false
+                            }
+                            let ts = lxa_compact.overflowTargets()
+                            if ctx.overflow >= len(ts) {
+                                rt.fail(agent, &("the model rejected the request as too long even at 35% of its window: " + e.msg))
+                                return false
+                            }
+                            var cr = lxa_compact.request("overflow")
+                            cr.target = ts[ctx.overflow]
+                            ctx.overflow += 1
+                            if lxa_compact.start(&rt.store, agent, &cr).isErr() { return false }
+                            return true
+                        }
+                        if e.status == 401 && !ctx.reread && len(rt.options().script) == 0 {
+                            ctx.reread = true
+                            if !rt.reload(agent, &su, mut &v) { return false }
+                            continue
+                        }
+                        if e.retryAfterMs >= 0 && attempt < RETRIES {
+                            attempt += 1
+                            var wait = 1000
+                            for i in 1..attempt { wait *= 2 }
+                            if wait > 60000 { wait = 60000 }
+                            if e.retryAfterMs > 0 { wait = e.retryAfterMs }
+                            let secs = (wait + 999) / 1000
+                            let why = if e.status > 0 { $" ({e.status})" } else { "" }
+                            rt.bus.publish(lxa_core.Event.Activity{agent: agent, text: $"retrying ({attempt}/{RETRIES}) in {secs} s{why}"})
+                            if !rt.pause(agent, wait) { return false }
+                            if !rt.reload(agent, &su, mut &v) { return false }
+                            continue
+                        }
+                        rt.fail(agent, &e.msg)
+                        return false
+                    }
+                }
+            }
+            Done.Stopped(code) {
+                if code == STOP_INTERRUPT {
+                    rt.keepPartial(agent, &partial, "interrupted")
+                    rt.stopped(agent)
+                }
+                // Quitting: the draft stays; resume sends the request again.
+                return false
+            }
+            else { return false }
+        }
+    }
+    return false
+}
+
+// The request's turns again, for a retry (they moved into the last attempt).
+fn (rt: &Runtime) reload(agent: int, su: &Setup, v: mut &lxa_compact.View): bool {
+    match rt.store.use(fn(db: &sqlite.Db): Result[lxa_compact.View, lxa_store.Error] {
+        return lxa_compact.view(db, agent, &su.rec.system, su.res.preserve, 0)
+    }) {
+        Ok(nv) {
+            v = nv
+            return true
+        }
+        Err(e) { return rt.failed(agent, &("store: " + e.toStr())) }
+    }
+}
+
+// Sleeps ms unless agent is stopped first; false when it was.
+fn (rt: &Runtime) pause(agent: int, ms: int): bool {
+    let d = task.scoped(fn(s: mut &task.Scope): Done {
+        let w = s.start(sleepTask, ms)
+        return rt.race(agent, s, w)
+    })
+    match d {
+        Done.Stopped(code) {
+            if code == STOP_INTERRUPT { rt.stopped(agent) }
+            return false
+        }
+        else { return true }
+    }
+}
+
+fn sleepTask(ms: int): Done {
+    let _r17 = task.sleep(ms)
+    return Done.Ran(0)
+}
+
+// Commits what streamed before a cut or an interrupt (decision K23: it is
+// sent back as it was).
+fn (rt: &Runtime) keepPartial(agent: int, partial: &task.Shared[Partial], status: &str) {
+    var text = ""
+    var reasoning = ""
+    partial.with(fn(p: mut &Partial) {
+        text = replace(mut &p.text, "")
+        reasoning = replace(mut &p.reasoning, "")
+    })
+    if len(text) == 0 && len(reasoning) == 0 { return }
+    let ir = rt.store.indexReasoning
+    let _r18 = rt.store.tx(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
+        if len(reasoning) > 0 {
+            var e = lxa_store.entryOf(lxa_core.Role.Assistant, lxa_core.Part.Reasoning(reasoning.clone()))
+            e.status = status.clone()
+            let _r19 = try lxa_store.appendEntry(db, agent, &e, ir)
+        }
+        if len(text) > 0 {
+            var e = lxa_store.entryOf(lxa_core.Role.Assistant, lxa_core.Part.Text(text.clone()))
+            e.status = status.clone()
+            let _r20 = try lxa_store.appendEntry(db, agent, &e, ir)
+        }
+        try db.run("UPDATE agent SET draft = '' WHERE id = ?", &[sqlite.Value.Int(agent)])
+        return Ok(Unit{})
+    })
+}
+
+// The agent stopped by an interrupt: unfinished calls answered, and it waits for the user.
+fn (rt: &Runtime) stopped(agent: int) {
+    let ir = rt.store.indexReasoning
+    let _r21 = rt.store.tx(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
+        for c in try outstanding(db, agent) {
+            if c.name == "write" || c.name == "edit" {
+                match try lxa_store.effectOf(db, c.entry) {
+                    Some(f) {
+                        let o = lxa_tools.settleEffect(&f[0], &f[1], &f[2], &rt.options().root)
+                        if !o.isError {
+                            let _r22 = try commitOut(db, agent, &c, &o, "done", ir)
+                            continue
+                        }
+                    }
+                    None {}
+                }
+            }
+            let _r23 = try commitOut(db, agent, &c, &lxa_tools.fail(INTERRUPTED), "interrupted", ir)
+        }
+        try lxa_store.setState(db, agent, lxa_core.AgentState.Stopped)
+        return Ok(Unit{})
+    })
+    rt.bus.publish(lxa_core.Event.StateChanged{agent: agent, state: lxa_core.AgentState.Stopped})
+    rt.reportUp(agent)
+}
+
+fn (rt: &Runtime) commitReply(agent: int, su: &Setup, reply: &lxa_core.Reply, lastSeq: int) {
+    let ir = rt.store.indexReasoning
+    let cost = costOf(&su.res, &reply.usage)
+    let u = reply.usage
+    var ids: []int = []
+    let r = rt.store.tx(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
+        var any = false
+        for p in &reply.parts {
+            var e = lxa_store.entryOf(lxa_core.Role.Assistant, p.clone())
+            match p {
+                lxa_core.Part.ToolCall(_, name, _) {
+                    e.status = "pending"
+                    e.tool = name.clone()
+                }
+                else {}
+            }
+            append(mut &ids, try lxa_store.appendEntry(db, agent, &e, ir))
+            any = true
+        }
+        if !any {
+            append(mut &ids, try lxa_store.appendEntry(db, agent, &lxa_store.entryOf(lxa_core.Role.Assistant, lxa_core.Part.Text("")), ir))
+        }
+        let seq = try lxa_store.lastSeq(db, agent)
+        try lxa_store.recordReply(db, agent, u, cost, seq)
+        return Ok(Unit{})
+    })
+    match r {
+        Ok(_) {
+            for id in ids { rt.bus.publish(lxa_core.Event.EntryAdded{agent: agent, entry: id}) }
+            rt.bus.publish(lxa_core.Event.UsageAdded{agent: agent, usage: u})
+        }
+        Err(e) { rt.fail(agent, &("store: " + e.toStr())) }
+    }
+}
+
+// ---- Calls
+
+type ToolJob = record {
+    job: lxa_tools.Job
+    call: Call
+    agent: int
+    bus: lxa_bus.Bus
+}
+
+// Runs one worker tool and commits its result (a tool task only reads
+// until then).
+fn toolTask(t: ToolJob): int {
+    let ToolJob{job: job, call: c, agent: agent, bus: bus} = move(t)
+    let st = job.store.share()
+    let o = lxa_tools.run(job)
+    // Stopped: the agent answers the call (interrupted, or as the resume table says).
+    if task.cancelled() { return 0 }
+    let ir = st.indexReasoning
+    var id = 0
+    match st.tx(fn(db: &sqlite.Db): Result[int, lxa_store.Error] {
+        return commitOut(db, agent, &c, &o, if o.isError { "error" } else { "done" }, ir)
+    }) {
+        Ok(n) { id = n }
+        Err(e) {
+            // The output could not be saved: the call is answered with why.
+            let fail = lxa_tools.fail("lxa could not save this call's output: " + e.toStr())
+            id = st.tx(fn(db: &sqlite.Db): Result[int, lxa_store.Error] { return commitOut(db, agent, &c, &fail, "error", ir) }).unwrapOr(0)
+        }
+    }
+    bus.publish(lxa_core.Event.ToolFinished{agent: agent, call: c.id.clone(), ok: !o.isError, summary: firstLine(&o.output)})
+    if id > 0 { bus.publish(lxa_core.Event.EntryAdded{agent: agent, entry: id}) }
+    return id
+}
+
+fn firstLine(s: &str): str {
+    let nl = strings.indexOfByte(s, '\n', 0)
+    let l = if nl >= 0 { nl } else { len(s) }
+    return lxa_store.cutUtf8(s[0..l], 120)
+}
+
+fn allTask(fs: []task.Future[int]): Done {
+    return match task.all(fs) {
+        Ok(xs) { Done.Ran(len(xs)) }
+        Err(_) { Done.Ran(0) }
+    }
+}
+
+fn answerTask(f: task.Future[int]): Done {
+    return match f.wait() {
+        Ok(v) { Done.Answered(v) }
+        Err(_) { Done.Answered(2) }
+    }
+}
+
+// Asks the user whether agent may run a call; true to allow.
+fn (rt: &Runtime) askUser(agent: int, tool: &str, detail: &str): Option[bool] {
+    let task.Handoff{promise: p, future: f} = task.promise[int]()
+    var id = 0
+    var pp = [p]
+    rt.reg.with(fn(r: mut &Reg) {
+        id = r.nextAsk
+        r.nextAsk += 1
+        append(mut &r.asks, Ask{id: id, agent: agent, p: pop(mut &pp)})
+    })
+    rt.bus.publish(lxa_core.Event.AskPermission{agent: agent, ask: id, tool: tool.clone(), detail: detail.clone()})
+    var ff = [f]
+    let d = task.scoped(fn(s: mut &task.Scope): Done {
+        let w = s.start(answerTask, pop(mut &ff))
+        return rt.race(agent, s, w)
+    })
+    match d {
+        Done.Answered(v) { return Some(v == 1) }
+        Done.Stopped(code) {
+            if code == STOP_INTERRUPT { rt.stopped(agent) }
+            return None
+        }
+        else { return Some(false) }
+    }
+}
+
+fn (rt: &Runtime) calls(agent: int, ids: &[]int): bool {
+    let su = match rt.setup(agent) {
+        Ok(s) { s }
+        Err(e) { return rt.failed(agent, &e) }
+    }
+    let o = rt.options()
+    let ir = rt.store.indexReasoning
+    let all = match rt.store.use(fn(db: &sqlite.Db): Result[[]Call, lxa_store.Error] { return outstanding(db, agent) }) {
+        Ok(c) { c }
+        Err(e) { return rt.failed(agent, &("store: " + e.toStr())) }
+    }
+    var cs: []Call = []
+    for c in all { for i in ids { if i == c.entry { append(mut &cs, c.clone()) } } }
+    // Check each call: its arguments, the agent's tools, the permission rules.
+    var workers: []Call = []
+    var argsOf: []json.Json = []
+    for c in cs {
+        var problem = lxa_provider.argsProblem(&c.args)
+        var args = json.object()
+        if len(problem) == 0 {
+            match lxa_tools.check(&c.name, &c.args) {
+                Ok(j) { args = j }
+                Err(e) { problem = e }
+            }
+        }
+        if len(problem) == 0 {
+            var has = false
+            for t in &su.rec.tools { if t == c.name { has = true } }
+            if !has { problem = $"this agent has no tool {c.name}" }
+        }
+        if len(problem) == 0 && c.status == "pending" {
+            match lxa_tools.decide(&su.rec.rules, &c.name, &args, &o.root) {
+                lxa_config.Effect.Allow {}
+                lxa_config.Effect.Deny { problem = "the permission rules deny this call" }
+                lxa_config.Effect.Ask {
+                    if o.yes {
+                    } else if o.interactive {
+                        match rt.askUser(agent, &c.name, &lxa_store.callLine(&c.name, &c.args)) {
+                            Some(yes) { if !yes { problem = "the user denied this call" } }
+                            None { return false }
+                        }
+                    } else {
+                        problem = "this call needs the user's permission, and lxa run was not given --yes"
+                    }
+                }
+            }
+        }
+        if len(problem) > 0 {
+            let cc = c.clone()
+            let _r24 = rt.store.tx(fn(db: &sqlite.Db): Result[int, lxa_store.Error] {
+                return commitOut(db, agent, &cc, &lxa_tools.fail(problem.clone()), "error", ir)
+            })
+            continue
+        }
+        // The tools of the runtime itself run here, each in one transaction.
+        if c.name == "plan" || c.name == "send" || c.name == "task" {
+            if !rt.special(agent, &su, &c, &args) { return false }
+            continue
+        }
+        append(mut &workers, c)
+        append(mut &argsOf, args)
+    }
+    if len(workers) == 0 { return true }
+    // Mark them running (write before acting), then run them together.
+    let mark = rt.store.tx(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
+        for c in &workers { try lxa_store.setStatus(db, c.entry, "running") }
+        return Ok(Unit{})
+    })
+    if mark.isErr() {
+        rt.fail(agent, "store: cannot mark the calls running")
+        return false
+    }
+    for c in &workers {
+        rt.bus.publish(lxa_core.Event.ToolStarted{agent: agent, call: c.id.clone(), tool: c.name.clone(),
+            summary: lxa_store.callLine(&c.name, &c.args)})
+    }
+    let d = task.scoped(fn(s: mut &task.Scope): Done {
+        var fs: []task.Future[int] = []
+        for i in 0..len(workers) {
+            let c = &workers[i]
+            if c.name == "wait" {
+                append(mut &fs, s.start(waitTask, WaitJob{rt: rt.share(), agent: agent, call: c.clone(), args: argsOf[i].clone()}))
+            } else {
+                let job = lxa_tools.Job{root: o.root.clone(), store: rt.store.share(), session: o.session, project: o.project,
+                    entry: c.entry, name: c.name.clone(), args: argsOf[i].clone()}
+                append(mut &fs, s.start(toolTask, ToolJob{job: job, call: c.clone(), agent: agent, bus: rt.bus.share()}))
+            }
+        }
+        let w = s.start(allTask, fs)
+        return rt.race(agent, s, w)
+    })
+    match d {
+        Done.Stopped(code) {
+            if code == STOP_INTERRUPT {
+                rt.stopped(agent)
+            } else {
+                // Quitting: side effects are settled now, read-only calls run again on resume.
+                let _r25 = rt.store.tx(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
+                    for c in try outstanding(db, agent) {
+                        if c.status != "running" { continue }
+                        if c.name == "bash" {
+                            let _r26 = try commitOut(db, agent, &c, &lxa_tools.fail("lxa stopped this session while this ran: the command was stopped (SIGTERM, then SIGKILL); it may have partly run, so check before repeating it"), "interrupted", ir)
+                        } else if c.name == "write" || c.name == "edit" {
+                            let out = match try lxa_store.effectOf(db, c.entry) {
+                                Some(f) { lxa_tools.settleEffect(&f[0], &f[1], &f[2], &o.root) }
+                                None { lxa_tools.fail("lxa stopped this session while this ran; the change was not applied (interrupted)") }
+                            }
+                            let _r27 = try commitOut(db, agent, &c, &out, if out.isError { "interrupted" } else { "done" }, ir)
+                        }
+                    }
+                    return Ok(Unit{})
+                })
+            }
+            return false
+        }
+        else { return true }
+    }
+}
+
+// plan, send and task.
+fn (rt: &Runtime) special(agent: int, su: &Setup, c: &Call, args: &json.Json): bool {
+    let o = rt.options()
+    let ir = rt.store.indexReasoning
+    var started = 0
+    var mailTo = 0
+    let r = rt.store.tx(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
+        if c.name == "plan" {
+            var n = 0
+            match args.get("stages") { Some(s) { n = len(s.items()) } None {} }
+            let _r28 = try commitOut(db, agent, c, &lxa_tools.ok($"plan updated: {n} stages"), "done", ir)
+            return Ok(Unit{})
+        }
+        if c.name == "send" {
+            let to = lxa_tools.argStr(args, "to")
+            let text = lxa_tools.argStr(args, "text")
+            var problem = ""
+            let target = try lxa_store.agentByLabel(db, su.a.session, &to)
+            if len(text) == 0 { problem = "the message is empty" }
+            else if len(text) > MAX_MESSAGE { problem = "the message is over 64 KiB: write it to a file and send the path" }
+            else if target == 0 { problem = "there is no agent " + to }
+            else {
+                // Only between a parent and its direct children (decision R9).
+                let ta = try lxa_store.agentRow(db, target)
+                if ta.parent != agent && su.a.parent != target {
+                    problem = "messages go only between an agent and its parent or its own subagents"
+                }
+            }
+            if len(problem) > 0 {
+                let _r29 = try commitOut(db, agent, c, &lxa_tools.fail(problem), "error", ir)
+                return Ok(Unit{})
+            }
+            let _r30 = try lxa_store.queueMail(db, target, &su.a.label, &text, "next_step")
+            let _r31 = try commitOut(db, agent, c, &lxa_tools.ok("sent to " + to), "done", ir)
+            mailTo = target
+            return Ok(Unit{})
+        }
+        // task: a subagent, with its prompt, in the same transaction as the call's running mark.
+        var depth = 1
+        var up = su.a.parent
+        while up != 0 {
+            depth += 1
+            up = (try lxa_store.agentRow(db, up)).parent
+        }
+        if depth > MAX_DEPTH {
+            let _r32 = try commitOut(db, agent, c, &lxa_tools.fail($"subagents nest at most {MAX_DEPTH} levels deep"), "error", ir)
+            return Ok(Unit{})
+        }
+        var def = lxa_tools.argStr(args, "agent")
+        if len(def) == 0 { def = "general" }
+        let bg = lxa_tools.argBool(args, "background")
+        let cfg = rt.config()
+        let rec = lxa_defs.current(&cfg, &def, &o.root, true)
+        var model = su.a.model.clone()
+        match cfg.agent(&def) {
+            Some(ac) { if len(ac.model) > 0 { model = ac.model.clone() } }
+            None {}
+        }
+        let label = try lxa_store.nextLabel(db, su.a.session, &def, &lxa_tools.argStr(args, "description"))
+        let child = try lxa_store.newAgent(db, &lxa_store.NewAgent{session: su.a.session, parent: agent, label: label.clone(),
+            def: def.clone(), model: model, color: "", parentCall: c.id.clone(), background: bg,
+            state: lxa_core.AgentState.Running, definition: lxa_defs.encode(&rec)})
+        let _r33 = try lxa_store.appendEntry(db, child, &lxa_store.entryOf(lxa_core.Role.User,
+            lxa_core.Part.Text(lxa_tools.argStr(args, "prompt"))), ir)
+        if bg {
+            let _r34 = try commitOut(db, agent, c, &lxa_tools.ok($"started {label} in the background; its report will come to you as a message"), "done", ir)
+        } else {
+            try lxa_store.setStatus(db, c.entry, "running")
+        }
+        started = child
+        return Ok(Unit{})
+    })
+    if r.isErr() {
+        rt.fail(agent, "store: cannot record the call")
+        return false
+    }
+    if c.name == "plan" { rt.bus.publish(lxa_core.Event.PlanChanged{agent: agent}) }
+    if mailTo != 0 {
+        rt.bus.publish(lxa_core.Event.InboxChanged{agent: mailTo})
+        rt.poke(mailTo)
+    }
+    if started != 0 {
+        let a = rt.store.agent(started)
+        match a {
+            Ok(x) { rt.bus.publish(lxa_core.Event.AgentStarted{agent: started, parent: agent, label: x.label.clone()}) }
+            Err(_) {}
+        }
+        rt.poke(started)
+    }
+    return true
+}
+
+// ---- wait (decision R9)
+
+type WaitJob = record { rt: Runtime; agent: int; call: Call; args: json.Json }
+
+fn finished(s: lxa_core.AgentState): bool {
+    return s == lxa_core.AgentState.Done || s == lxa_core.AgentState.Failed || s == lxa_core.AgentState.Stopped ||
+        s == lxa_core.AgentState.Idle
+}
+
+fn waitTask(j: WaitJob): int {
+    let WaitJob{rt: rt, agent: agent, call: c, args: args} = move(j)
+    let ir = rt.store.indexReasoning
+    var labels: []str = []
+    match args.get("agents") {
+        Some(a) { for x in a.items() { append(mut &labels, x.asStr().unwrapOr("")) } }
+        None {}
+    }
+    if len(labels) == 0 {
+        // All of one's own subagents.
+        match rt.store.use(fn(db: &sqlite.Db): Result[[]str, lxa_store.Error] {
+            var out: []str = []
+            var st = try db.query("SELECT label FROM agent WHERE parent_id = ? ORDER BY id", &[sqlite.Value.Int(agent)])
+            while try st.step() { append(mut &out, try st.text(0)) }
+            return Ok(out)
+        }) {
+            Ok(ls) { labels = ls }
+            Err(_) {}
+        }
+    }
+    let mode = lxa_tools.argStr(&args, "mode")
+    let any = mode == "any"
+    let timeout = lxa_tools.argInt(&args, "timeout_ms", 600000)
+    let deadline = if timeout > 0 { time.unixMillis() + timeout } else { 0 }
+    var out = lxa_tools.ok("")
+    while true {
+        // What has finished, and whether mail waits.
+        let look = rt.store.use(fn(db: &sqlite.Db): Result[[]str, lxa_store.Error] {
+            let me = try lxa_store.agentRow(db, agent)
+            var lines: []str = []
+            var done = 0
+            var problem = ""
+            for l in &labels {
+                let id = try lxa_store.agentByLabel(db, me.session, l)
+                if id == 0 {
+                    problem = "there is no agent " + l
+                    break
+                }
+                let a = try lxa_store.agentRow(db, id)
+                if a.parent != agent {
+                    problem = l + " is not your subagent: an agent waits only for its own subagents"
+                    break
+                }
+                if finished(a.state) {
+                    done += 1
+                    append(mut &lines, $"{l} ({a.state.toStr()}): {try report(db, id)}")
+                } else {
+                    append(mut &lines, $"{l}: still {a.state.toStr()}")
+                }
+            }
+            if len(problem) > 0 { return Ok(["error", problem]) }
+            let mail = try lxa_store.waitingMail(db, agent)
+            var from = ""
+            for m in &mail { if m.delivery != "user_turn" { from = m.from.clone() } }
+            // With no subagents, a subagent waits for a message from its parent;
+            // the main agent has nothing to wait for.
+            let all = if len(labels) == 0 { me.parent == 0 } else { done == len(labels) }
+            let state = if all || (any && done > 0) { "done" } else if len(from) > 0 { "mail:" + from } else { "wait" }
+            var res = [state]
+            for l in lines { append(mut &res, l) }
+            return Ok(res)
+        })
+        if look.isErr() {
+            out = lxa_tools.fail("store: cannot read the agents")
+            break
+        }
+        let res = look.unwrap()
+        if res[0] == "error" {
+            out = lxa_tools.fail(res[1].clone())
+            break
+        }
+        var body = ""
+        for i in 1..len(res) { body.addLine(res[i].clone()) }
+        if res[0] == "done" {
+            out = lxa_tools.ok(if len(labels) == 0 { "you have no subagents, and no message is waiting".clone() } else { body })
+            break
+        }
+        if strings.startsWith(&res[0], "mail:") {
+            out = lxa_tools.ok($"a message from {res[0][5..]} is waiting (it comes next)\n{body}")
+            break
+        }
+        var dead = false
+        rt.reg.with(fn(r: mut &Reg) {
+            for d in &r.deadlocked { if d == agent { dead = true } }
+        })
+        if dead {
+            out = lxa_tools.fail("deadlock: nothing left that can answer this wait\n" + body)
+            rt.bus.publish(lxa_core.Event.Notice{agent: agent, text: "deadlock: every running agent is waiting"})
+            break
+        }
+        let left = if deadline > 0 { deadline - time.unixMillis() } else { 0 }
+        if deadline > 0 && left <= 0 {
+            out = lxa_tools.ok("timed out\n" + body)
+            break
+        }
+        let task.Handoff{promise: p, future: f} = task.promise[int]()
+        var pp = [p]
+        rt.reg.with(fn(r: mut &Reg) {
+            append(mut &r.waiters, Waiter{agent: agent, p: pop(mut &pp)})
+            append(mut &r.waiting, agent)
+        })
+        rt.wakeSupervisor()
+        let w = if deadline > 0 { f.waitFor(left) } else { f.wait() }
+        rt.reg.with(fn(r: mut &Reg) {
+            var keep: []int = []
+            for x in &r.waiting { if x != agent { append(mut &keep, x) } }
+            r.waiting = keep
+            var waiters: []Waiter = []
+            while len(r.waiters) > 0 {
+                let x = pop(mut &r.waiters)
+                if x.agent != agent { append(mut &waiters, x) }
+            }
+            r.waiters = waiters
+        })
+        match w {
+            Ok(_) {}
+            Err(why) { if why != task.Cancelled.Timeout { return 0 } }
+        }
+        if rt.stopping() { return 0 }
+    }
+    rt.reg.with(fn(r: mut &Reg) {
+        var keep: []int = []
+        for x in &r.deadlocked { if x != agent { append(mut &keep, x) } }
+        r.deadlocked = keep
+    })
+    let id = rt.store.tx(fn(db: &sqlite.Db): Result[int, lxa_store.Error] {
+        return commitOut(db, agent, &c, &out, if out.isError { "error" } else { "done" }, ir)
+    }).unwrapOr(0)
+    rt.bus.publish(lxa_core.Event.ToolFinished{agent: agent, call: c.id.clone(), ok: !out.isError, summary: firstLine(&out.output)})
+    return id
+}
+
+// ---- Compact
+
+type CompactJob = record {
+    store: lxa_store.Store
+    job: lxa_compact.Job
+    prov: box lxa_core.Provider
+    bus: lxa_bus.Bus
+}
+
+fn compactTask(j: CompactJob): Done {
+    let agent = j.job.agent
+    let r = lxa_compact.run(&j.store, &j.job, &j.prov, fn(n: int) {
+        j.bus.publish(lxa_core.Event.CompactProgress{agent: agent, tokens: n})
+    })
+    return Done.Compacted(r)
+}
+
+// The note that ends a compacted segment's opening: the agent's running
+// subagents (decision K29: as they are when it is written).
+fn (rt: &Runtime) runningNote(agent: int): str {
+    let kids = match rt.store.use(fn(db: &sqlite.Db): Result[[]str, lxa_store.Error] {
+        var out: []str = []
+        var st = try db.query("SELECT label, state FROM agent WHERE parent_id = ? AND state IN ('running', 'waiting') ORDER BY id",
+            &[sqlite.Value.Int(agent)])
+        while try st.step() { append(mut &out, (try st.text(0)) + " (" + (try st.text(1)) + ")") }
+        return Ok(out)
+    }) {
+        Ok(k) { k }
+        Err(_) { [] }
+    }
+    if len(kids) == 0 { return "" }
+    return "Running subagents: " + strings.join(&views(&kids), ", ") + "."
+}
+
+// A compaction that could not run: it ends with nothing changed, and this
+// request goes as it is.
+fn (rt: &Runtime) compactFailed(agent: int, e: &str, seq: int, ctx: mut &Ctx): bool {
+    let _r35 = lxa_compact.cancel(&rt.store, agent, e)
+    rt.bus.publish(lxa_core.Event.Notice{agent: agent, text: "compaction failed: " + e})
+    ctx.skipCompactSeq = seq
+    return true
+}
+
+fn (rt: &Runtime) compact(agent: int, req: &lxa_compact.Request, ctx: mut &Ctx): bool {
+    let su = match rt.setup(agent) {
+        Ok(s) { s }
+        Err(e) { return rt.failed(agent, &e) }
+    }
+    // The model to summarize with (design 9.2): compaction.model, or the
+    // agent's own with compaction.variant; /compact's options first.
+    var comp = su.comp.clone()
+    if len(req.model) > 0 { comp.model = req.model.clone() }
+    if len(req.variant) > 0 { comp.variant = req.variant.clone() }
+    if len(req.thinking) > 0 { comp.thinking = req.thinking.clone() }
+    let ref = lxa_config.compactRef(&su.a.model, &comp)
+    let lv = if len(comp.thinking) > 0 { comp.thinking.clone() } else { rt.level(&su.a, &su.rec) }
+    let lastSeq = match rt.store.use(fn(db: &sqlite.Db): Result[int, lxa_store.Error] { return lxa_store.lastSeq(db, agent) }) {
+        Ok(n) { n }
+        Err(_) { 0 }
+    }
+    let res = match su.cfg.resolve(&ref, &su.rec.params, &lv) {
+        Ok(r) { r }
+        Err(e) { return rt.compactFailed(agent, &e, lastSeq + 1, ctx) }
+    }
+    let prov = match rt.provider(&res, &su.a, false) {
+        Ok(p) { p }
+        Err(e) { return rt.compactFailed(agent, &e, lastSeq + 1, ctx) }
+    }
+    let note = rt.runningNote(agent)
+    rt.bus.publish(lxa_core.Event.CompactStarted{agent: agent})
+    rt.bus.publish(lxa_core.Event.Activity{agent: agent, text: "Compacting"})
+    let job = lxa_compact.Job{agent: agent, system: su.rec.system.clone(), preserve: su.res.preserve, window: su.res.context,
+        keep: comp.keep, prune: comp.prune && req.reason != "manual", note: note.clone(), req: req.clone(), model: res.model.clone(),
+        params: res.params.clone(), tools: lxa_tools.specs(&su.rec.tools)}
+    let cj = CompactJob{store: rt.store.share(), job: job, prov: prov, bus: rt.bus.share()}
+    var jobs = [cj]
+    let d = task.scoped(fn(s: mut &task.Scope): Done {
+        let w = s.start(compactTask, pop(mut &jobs))
+        return rt.race(agent, s, w)
+    })
+    match d {
+        Done.Compacted(r) {
+            match r {
+                Ok(outcome) {
+                    match lxa_compact.commit(&rt.store, agent, &outcome, &note) {
+                        Ok(id) { rt.bus.publish(lxa_core.Event.EntryAdded{agent: agent, entry: id}) }
+                        Err(e) { return rt.failed(agent, &("store: " + e.toStr())) }
+                    }
+                    match &outcome {
+                        lxa_compact.Outcome.Pruned(_, from, to) {
+                            rt.bus.publish(lxa_core.Event.Compacted{agent: agent, before: from, after: to, summary: 0, tail: 0, pruned: true})
+                        }
+                        lxa_compact.Outcome.Summarized(_, _, from, to, summary, tail) {
+                            rt.bus.publish(lxa_core.Event.Compacted{agent: agent, before: from, after: to, summary: summary, tail: tail,
+                                pruned: false})
+                        }
+                    }
+                    ctx.compactedSeq = match rt.store.use(fn(db: &sqlite.Db): Result[int, lxa_store.Error] { return lxa_store.lastSeq(db, agent) }) {
+                        Ok(n) { n }
+                        Err(_) { -1 }
+                    }
+                    return true
+                }
+                Err(e) {
+                    let _r36 = lxa_compact.cancel(&rt.store, agent, &e.msg)
+                    rt.bus.publish(lxa_core.Event.Notice{agent: agent, text: "compaction failed: " + e.msg})
+                    ctx.skipCompactSeq = lastSeq + 1
+                    if req.reason == "overflow" {
+                        rt.fail(agent, &("the request is too long, and compaction failed: " + e.msg))
+                        return false
+                    }
+                    return true
+                }
+            }
+        }
+        Done.Stopped(code) {
+            if code == STOP_INTERRUPT {
+                // Esc Esc: nothing changes, and this request is sent as it is (K12).
+                let _r37 = lxa_compact.cancel(&rt.store, agent, "cancelled by the user")
+                ctx.skipCompactSeq = lastSeq + 1
+                rt.bus.publish(lxa_core.Event.Notice{agent: agent, text: "compaction cancelled"})
+                rt.stopped(agent)
+            }
+            return false
+        }
+        else { return false }
+    }
+}
+
+// /compact [--model REF] [--variant NAME] [--thinking LEVEL] [--prune] [instructions]
+// (decision K16: options only before the first word that is not one).
+pub fn parseCompact(line: &str): Result[lxa_compact.Request, str] {
+    var r = lxa_compact.request("manual")
+    let words = strings.fields(line)
+    var i = 0
+    while i < len(words) {
+        let w = words[i]
+        if w == "--prune" {
+            r.reason = "prune"
+            i += 1
+            continue
+        }
+        if w == "--model" || w == "--variant" || w == "--thinking" {
+            if i + 1 >= len(words) { return Err(w + " needs a value") }
+            let v = words[i + 1].clone()
+            if w == "--model" { r.model = v }
+            else if w == "--variant" { r.variant = v }
+            else {
+                if !lxa_config.isLevel(&v) { return Err("--thinking takes off, low, medium, high or xhigh") }
+                r.thinking = v
+            }
+            i += 2
+            continue
+        }
+        break
+    }
+    var rest: []&str = []
+    for k in i..len(words) { append(mut &rest, words[k]) }
+    r.instructions = strings.join(&rest, " ")
+    return Ok(r)
+}
+
+// /compact for agent: written now, run by its task.
+pub fn (rt: &Runtime) compactNow(agent: int, r: &lxa_compact.Request): Result[Unit, lxa_store.Error] {
+    let n = try rt.store.use(fn(db: &sqlite.Db): Result[int, lxa_store.Error] {
+        return lxa_store.queryInt(db, "SELECT count(*) FROM entry WHERE agent_id = ? AND role IN ('user', 'assistant')",
+            &[sqlite.Value.Int(agent)])
+    })
+    if n == 0 {
+        rt.bus.publish(lxa_core.Event.Notice{agent: agent, text: "nothing to compact"})
+        return Ok(Unit{})
+    }
+    let _r38 = try lxa_compact.start(&rt.store, agent, r)
+    let _r39 = try rt.store.tx(fn(db: &sqlite.Db): Result[Unit, lxa_store.Error] {
+        let a = try lxa_store.agentRow(db, agent)
+        if a.state != lxa_core.AgentState.Waiting { try lxa_store.setState(db, agent, lxa_core.AgentState.Running) }
+        return Ok(Unit{})
+    })
+    rt.unpause()
+    rt.poke(agent)
+    return Ok(Unit{})
+}

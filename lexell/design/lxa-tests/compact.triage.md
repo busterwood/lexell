@@ -99,49 +99,49 @@ owners are as in `tui.triage.md`:
 
 | id | decision | where / why |
 |---|---|---|
-| T-COMP-01 | planned | C · lxa_compact tests (scripted provider), threshold arithmetic |
+| T-COMP-01 | adopted | lxa_compact_units (C) |
 | T-COMP-02 | planned | C · lxa_compact tests (scripted provider), threshold arithmetic |
-| T-COMP-03 | planned | C · lxa_compact tests (scripted provider), threshold arithmetic |
-| T-COMP-04 | planned | C · lxa_compact tests (scripted provider), threshold arithmetic |
-| T-COMP-05 | planned | C · lxa_compact tests (scripted provider) (K7) |
-| T-COMP-06 | planned | C · lxa_compact tests (scripted provider) (K7) |
-| T-COMP-07 | planned | C · lxa_compact tests (scripted provider) (K7) |
+| T-COMP-03 | adopted | lxa_compact_units (C) |
+| T-COMP-04 | adopted | lxa_compact_units (C) |
+| T-COMP-05 | adopted | lxa_compact_units (C) |
+| T-COMP-06 | adopted | lxa_compact_units (C) |
+| T-COMP-07 | adopted | lxa_compact_units (C) |
 | T-COMP-08 | planned | C · with lib/openai_fake capturing request bodies: no summary request while idle or under the threshold |
-| T-COMP-09 | planned | C · lxa_compact tests (scripted provider) + I · L2 ordering on screen |
-| T-COMP-10 | planned | C · with lib/openai_fake capturing request bodies: 'too long' rejections (K1) |
+| T-COMP-09 | adopted | lxa_compact_run (C); still planned: I · L2 ordering on screen |
+| T-COMP-10 | adopted | lxa_compact_run (scripted provider, not openai_fake) (C) |
 | T-COMP-11 | planned | C · with lib/openai_fake capturing request bodies: 'too long' rejections (K1) |
 | T-COMP-12 | planned | C · with lib/openai_fake capturing request bodies: 'too long' rejections (K1) |
 | T-COMP-13 | planned | C · with lib/openai_fake capturing request bodies |
-| T-COMP-14 | planned | C · lxa_compact tests (scripted provider) |
-| T-COMP-15 | planned | C · lxa_compact tests (scripted provider): the summary prompt carries the template; a live DeepSeek check of the sections, opt-in |
+| T-COMP-14 | adopted | lxa_compact_run (C) |
+| T-COMP-15 | adopted | lxa_compact_units (C) |
 | T-COMP-16 | planned | C · live, opt-in (LXA_DEEPSEEK_LIVE): a model's summary keeps exact strings. With the scripted provider only the prompt's rules can be checked |
 | T-COMP-17 | planned | C · live, opt-in (LXA_DEEPSEEK_LIVE): a model's summary keeps exact strings. With the scripted provider only the prompt's rules can be checked |
 | T-COMP-18 | planned | C · with lib/openai_fake capturing request bodies (K8) |
-| T-COMP-19 | planned | C · with lib/openai_fake capturing request bodies (K8) |
+| T-COMP-19 | adopted | lxa_compact_run (C) |
 | T-COMP-20 | planned | C · lxa_compact tests (scripted provider) (K8) |
 | T-COMP-21 | planned | C · lxa_compact tests (scripted provider) (K29) |
 | T-COMP-22 | planned | C · lxa_compact tests (scripted provider) (K29) |
 | T-COMP-23 | planned | C · lxa_compact tests (scripted provider): history_read returns the original |
-| T-COMP-24 | planned | C · with lib/openai_fake capturing request bodies: the second summary request carries S1 and the update prompt |
+| T-COMP-24 | adopted | lxa_compact_run (C) |
 | T-COMP-25 | planned | C · with lib/openai_fake capturing request bodies: the second summary request carries S1 and the update prompt |
 | T-COMP-26 | planned | C · 20 scripted compactions; the summary size stays bounded (the scripted summariser grows unless told to update; the test checks the prompt and the cap on summary output) |
 | T-COMP-27 | planned | C · lxa_compact tests (scripted provider) |
 | T-COMP-28 | planned | C · lxa_compact tests (scripted provider) (K28) |
-| T-COMP-29 | planned | C · lxa_compact tests (scripted provider) (K15) |
-| T-COMP-30 | planned | C · with lib/openai_fake capturing request bodies: instructions in the summary request; their effect on the summary is live-only |
-| T-COMP-31 | planned | C · lxa_compact tests (scripted provider) (K15) |
-| T-COMP-32 | planned | C · lxa_compact tests (scripted provider) /compact argument parsing (K16) |
-| T-COMP-33 | planned | C · lxa_compact tests (scripted provider) /compact argument parsing (K16) |
-| T-COMP-34 | planned | C · lxa_compact tests (scripted provider) /compact argument parsing (K16) |
+| T-COMP-29 | adopted | lxa_compact_run (C) |
+| T-COMP-30 | adopted | lxa_compact_units (C) |
+| T-COMP-31 | adopted | lxa_compact_run (C) |
+| T-COMP-32 | adopted | lxa_compact_units, lxa_compact_run (C) |
+| T-COMP-33 | adopted | lxa_compact_units (C) |
+| T-COMP-34 | adopted | lxa_compact_units (C) |
 | T-COMP-35 | planned | C · lxa_compact tests (scripted provider) /compact argument parsing (K16) |
-| T-COMP-36 | planned | C · lxa_compact tests (scripted provider) /compact argument parsing (K16) |
-| T-COMP-37 | planned | C · lxa_compact tests (scripted provider) /compact argument parsing (K16) |
+| T-COMP-36 | adopted | lxa_compact_units, lxa_compact_run (C) |
+| T-COMP-37 | adopted | lxa_compact_units (C) |
 | T-COMP-38 | planned | C · compaction events + I · L1 status line |
-| T-COMP-39 | planned | C · lxa_compact tests (scripted provider) cancellation (K12) |
+| T-COMP-39 | adopted | lxa_compact_run (C) |
 | T-COMP-40 | planned | C · lxa_compact tests (scripted provider) cancellation (K12) |
 | T-COMP-41 | planned | C · lxa_compact tests (scripted provider) cancellation (K12) |
 | T-COMP-42 | planned | C · lxa_compact tests (scripted provider) cancellation (K12) |
-| T-COMP-43 | planned | C · kill/resume in lxa_gate.py (K14) |
+| T-COMP-43 | adopted | lxa_gate.py (C) |
 | T-COMP-44 | planned | C · kill/resume in lxa_gate.py (K14) |
 | T-COMP-45 | planned | C · kill/resume in lxa_gate.py (K14) |
 | T-COMP-46 | planned | I · L1 divider golden (K3) |
@@ -161,19 +161,19 @@ owners are as in `tui.triage.md`:
 | T-COMP-60 | planned | C · lxa_compact tests (scripted provider) (K5) |
 | T-COMP-61 | planned | C · lxa_compact tests (scripted provider) (K6) |
 | T-COMP-62 | planned | C · lxa_compact tests (scripted provider) (K6) |
-| T-COMP-63 | planned | C · lxa_compact tests (scripted provider) (K17) |
-| T-COMP-64 | planned | C · lxa_config notice (K18) |
+| T-COMP-63 | adopted | lxa_compact_units (C) |
+| T-COMP-64 | adopted | lxa_config_load (C) |
 | T-COMP-65 | planned | C · lxa_config notice (K18) |
 | T-COMP-66 | planned | C · lxa_config notice (K18) |
 | T-COMP-67 | planned | C · lxa_config notice (K18) |
-| T-PRUNE-01 | planned | C · with lib/openai_fake capturing request bodies: stub text and read-back |
-| T-PRUNE-02 | planned | C · with lib/openai_fake capturing request bodies: stub text and read-back |
+| T-PRUNE-01 | adopted | lxa_compact_run (C) |
+| T-PRUNE-02 | adopted | lxa_compact_run (C) |
 | T-PRUNE-03 | planned | C · with lib/openai_fake capturing request bodies: stub text and read-back |
 | T-PRUNE-04 | planned | C · with lib/openai_fake capturing request bodies: old reasoning left out |
-| T-PRUNE-05 | planned | C · lxa_compact tests (scripted provider) (K27) |
+| T-PRUNE-05 | adopted | lxa_compact_run (C) |
 | T-PRUNE-06 | planned | C · lxa_compact tests (scripted provider) (K27) |
-| T-PRUNE-07 | planned | C · lxa_compact tests (scripted provider) |
-| T-PRUNE-08 | planned | C · lxa_compact tests (scripted provider) |
+| T-PRUNE-07 | adopted | lxa_compact_run (C) |
+| T-PRUNE-08 | adopted | lxa_compact_run (C) |
 | T-PRUNE-09 | planned | C · lxa_compact tests (scripted provider) (K2) |
 | T-PRUNE-10 | planned | C · lxa_compact tests (scripted provider) (K2) |
 | T-PRUNE-11 | planned | C · with lib/openai_fake capturing request bodies: the summary request is unpruned (K10) |
@@ -196,7 +196,7 @@ owners are as in `tui.triage.md`:
 | T-THINK-10 | planned | I · L1 Ctrl+T cycling (K26) |
 | T-THINK-11 | planned | C · level resolution in lxa_config (K21) |
 | T-THINK-12 | planned | C · level resolution in lxa_config (K21) |
-| T-THINK-13 | planned | C · level resolution in lxa_config (K21) |
+| T-THINK-13 | adopted | lxa_agent_control (C) |
 | T-THINK-14 | planned | C · level resolution in lxa_config (K21) |
 | T-THINK-15 | planned | C · the level is stored per session |
 | T-THINK-16 | planned | C · the level is stored per session |
@@ -220,19 +220,19 @@ owners are as in `tui.triage.md`:
 | T-PRES-10 | planned | C · with lib/openai_fake capturing request bodies: after compaction, and across a resume |
 | T-PRES-11 | planned | C · lxa_compact tests (scripted provider) |
 | T-PRES-12 | planned | B-side check in lxa_provider_body.lxl: add non-ASCII and escape bytes (lead adds to the existing test) |
-| T-PRES-13 | planned | C · lxa_compact tests (scripted provider) (K23) |
-| T-CFG-01 | planned | C · lxa_config reserve parsing (K7) |
-| T-CFG-02 | planned | C · lxa_config reserve parsing (K7) |
-| T-CFG-03 | planned | C · lxa_config reserve parsing (K7) |
+| T-PRES-13 | adopted | lxa_agent_control (C) |
+| T-CFG-01 | adopted | lxa_compact_units (C) |
+| T-CFG-02 | adopted | lxa_compact_units (C) |
+| T-CFG-03 | adopted | lxa_compact_units (C) |
 | T-CFG-04 | planned | C · lxa_config reserve parsing (K7) |
-| T-CFG-05 | planned | C · lxa_config reserve parsing (K7) |
-| T-CFG-06 | planned | C · compaction settings resolution |
+| T-CFG-05 | adopted | lxa_compact_units (C) |
+| T-CFG-06 | adopted | lxa_config_load (C) |
 | T-CFG-07 | planned | C · compaction settings resolution |
-| T-CFG-08 | planned | C · compaction settings resolution |
-| T-CFG-09 | planned | C · compaction settings resolution |
+| T-CFG-08 | adopted | lxa_config_load (C) |
+| T-CFG-09 | adopted | lxa_config_load (C) |
 | T-CFG-10 | planned | C · compaction settings resolution |
 | T-CFG-11 | planned | C · lxa_config errors (K25) |
 | T-CFG-12 | planned | C · lxa_config errors (K25) |
-| T-CFG-13 | planned | C · config is read per request (live reload, design 3.4) |
+| T-CFG-13 | adopted | lxa_agent_control (C) |
 | T-CFG-14 | planned | C · per-model thinking blocks |
 | T-CFG-15 | planned | C · explicit preserve wins over the style default |

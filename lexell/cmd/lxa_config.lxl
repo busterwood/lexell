@@ -1,0 +1,1221 @@
+// lxa_config: lxa's configuration (design/lxa.md sections 3.1 and 3.2).
+//
+// The user's file is ~/.config/lxa/config.yaml (LXA_CONFIG names another);
+// a project's .lxa/config.yaml, found from the working directory upwards,
+// is merged over it key by key, so its keys win. Only what is configured
+// exists: the providers, models and variants of these files are all lxa
+// offers.
+//
+//     model: shifter/qwen3.6-35b-a3b-sq4:coding
+//     small_model: deepseek/deepseek-flash
+//     providers:
+//       deepseek:
+//         api: chat
+//         base_url: https://api.deepseek.com
+//         api_key: { command: [secret-tool, lookup, service, lxa, provider, deepseek] }
+//         models:
+//           deepseek-flash: { context: 1048576, output: 393216, price: { input: 0.15, cached: 0.003, output: 0.60 } }
+//
+// A request's parameters merge provider, then model, then variant, then the
+// agent definition, the later winning. temperature, top_p, top_k and
+// max_tokens are checked; any other key goes to the request body as given.
+// Problems (unknown keys, bad values) do not stop loading: they are listed
+// in Config.problems, and `lxa config check` prints them.
+import "yaml"
+import "json"
+import "io"
+import "os"
+import "fs"
+import "strings"
+import "proc"
+import "crypto"
+import "./lxa_core"
+import "./lxa_provider"
+
+// Where a provider's API key comes from. Literal is for placeholders such
+// as a local server's; real keys belong in the keyring or the environment.
+pub type KeySource = closed {
+    NoKey
+    Literal(str)
+    Env(str)
+    Command([]str)
+    File(str)
+}
+
+// USD per million tokens.
+pub type Price = value record {
+    pub input: Decimal
+    pub cached: Decimal
+    pub output: Decimal
+}
+
+pub type Variant = record {
+    pub name: str
+    pub params: []lxa_core.Param
+}
+
+// A level's extra parameters (design 3.3): merged after the style's
+// translation, or, with replace, instead of it.
+pub type ThinkLevel = record {
+    pub name: str
+    pub params: []lxa_core.Param
+    pub replace: bool
+}
+
+// A model's thinking block: how a level becomes parameters (style), the
+// starting level, whether earlier thinking is sent back (preserve), the
+// field it goes in, and extras per level.
+pub type Thinking = record {
+    pub style: str            // effort | deepseek | qwen | responses | none
+    pub default: str
+    pub preserve: int         // 1, 0, or -1 for the style's default
+    pub field: str
+    pub levels: []ThinkLevel
+}
+
+pub fn noThinking(): Thinking { return Thinking{style: "none", default: "", preserve: -1, field: "", levels: []} }
+
+pub type Model = record {
+    pub id: str
+    pub name: str
+    pub context: int
+    pub output: int
+    pub price: Option[Price]
+    pub params: []lxa_core.Param
+    pub variants: []Variant
+    pub compaction: CompactConf
+    pub thinking: Thinking
+}
+
+pub type Provider = record {
+    pub id: str
+    pub name: str
+    pub api: str              // chat | responses | anthropic
+    pub baseUrl: str
+    pub key: KeySource
+    pub reasoningField: str
+    pub sendReasoning: bool   // send reasoning back on earlier assistant messages
+    pub params: []lxa_core.Param
+    pub models: []Model
+}
+
+// What a permission rule does.
+pub type Effect = value closed { Allow; Ask; Deny }
+
+pub fn (e: Effect) toStr(): str {
+    return match e {
+        Effect.Allow { "allow" }
+        Effect.Ask { "ask" }
+        Effect.Deny { "deny" }
+    }
+}
+
+// A permission rule: for tool (or "*"), a call whose subject (a command, a
+// path) matches pattern gets effect. The last matching rule wins.
+pub type Rule = record {
+    pub tool: str
+    pub pattern: str
+    pub effect: Effect
+}
+
+// An agent definition's settings from the config (`agents:`).
+pub type AgentConf = record {
+    pub name: str
+    pub model: str
+    pub steps: int            // 0: the definition's default
+    pub params: []lxa_core.Param
+    pub rules: []Rule
+    pub prompt: str           // added to the definition's system prompt
+    pub compaction: CompactConf
+    pub thinking: str         // the definition's thinking level ("" for the model's default)
+}
+
+pub type Config = record {
+    pub model: str
+    pub smallModel: str
+    pub providers: []Provider
+    pub agents: []AgentConf
+    pub rules: []Rule
+    pub compaction: CompactConf
+    pub files: []str          // the files read, user first
+    pub problems: []str
+    pub digest: str           // a hash of the merged settings: equal digests, equal configs (reload skips no-ops)
+}
+
+// An empty config: no providers, nothing to resolve.
+pub fn noConfig(): Config {
+    return Config{model: "", smallModel: "", providers: [], agents: [], rules: [], compaction: noCompactConf(), files: [],
+        problems: [], digest: ""}
+}
+
+// The compaction settings of one level (global, model or agent); unset
+// fields are -1 or None and take the level below's.
+pub type CompactConf = record {
+    pub auto: int             // 1 on, 0 off
+    pub reserveShare: float   // a share of the context ("15%"); -1 unset
+    pub reserveTokens: int    // or a token count
+    pub keep: int             // tokens of recent conversation kept verbatim
+    pub prune: int
+    pub model: Option[str]    // a model ref to summarize with; "" is the agent's own
+    pub variant: Option[str]  // the variant of that model (or of the agent's own)
+    pub thinking: Option[str] // the thinking level of summaries
+}
+
+pub fn noCompactConf(): CompactConf {
+    return CompactConf{auto: -1, reserveShare: -1.0f, reserveTokens: -1, keep: -1, prune: -1, model: None, variant: None,
+        thinking: None}
+}
+
+// The settings in force: defaults, then global, then the model's, then the agent's.
+pub type Compaction = record {
+    pub auto: bool
+    pub reserveShare: float
+    pub reserveTokens: int
+    pub keep: int
+    pub prune: bool
+    pub model: str            // "" for the agent's own model
+    pub variant: str
+    pub thinking: str         // "" for the agent's own level
+    pub reserveSet: bool      // the reserve was configured (the 16k floor binds only the default, K7)
+}
+
+// At least this much of the context is kept free (design 9.2).
+pub const MIN_RESERVE = 16000
+
+fn overlay(c: mut &Compaction, o: &CompactConf) {
+    if o.auto >= 0 { c.auto = o.auto == 1 }
+    if o.reserveShare >= 0.0f {
+        c.reserveShare = o.reserveShare
+        c.reserveTokens = -1
+        c.reserveSet = true
+    }
+    if o.reserveTokens >= 0 {
+        c.reserveTokens = o.reserveTokens
+        c.reserveShare = -1.0f
+        c.reserveSet = true
+    }
+    if o.keep >= 0 { c.keep = o.keep }
+    if o.prune >= 0 { c.prune = o.prune == 1 }
+    match &o.model { Some(m) { c.model = m.clone() } None {} }
+    match &o.variant { Some(v) { c.variant = v.clone() } None {} }
+    match &o.thinking { Some(v) { c.thinking = v.clone() } None {} }
+}
+
+// The compaction settings for an agent definition running model ref.
+pub fn (c: &Config) compactionFor(ref: &str, agent: &str): Compaction {
+    var out = Compaction{auto: true, reserveShare: 0.15f, reserveTokens: -1, keep: 15000, prune: true, model: "", variant: "",
+        thinking: "", reserveSet: false}
+    overlay(mut &out, &c.compaction)
+    match lxa_core.parseModelRef(ref) {
+        Some(r) {
+            for p in &c.providers {
+                if p.id != r.provider { continue }
+                for m in &p.models { if m.id == r.model { overlay(mut &out, &m.compaction) } }
+            }
+        }
+        None {}
+    }
+    for a in &c.agents { if a.name == agent { overlay(mut &out, &a.compaction) } }
+    return out
+}
+
+// The model ref a compaction of an agent on ref summarizes with: the
+// configured model, else the agent's own; the variant replaces the ref's.
+pub fn compactRef(ref: &str, s: &Compaction): str {
+    let base = if len(s.model) > 0 { s.model.clone() } else { ref.clone() }
+    if len(s.variant) == 0 { return base }
+    return match lxa_core.parseModelRef(&base) {
+        Some(r) { r.provider + "/" + r.model + ":" + s.variant }
+        None { base }
+    }
+}
+
+fn decodeCompact(n: &yaml.Node, at: &str, probs: mut &[]str): CompactConf {
+    var c = noCompactConf()
+    if !n.isMap() {
+        append(probs, at + ": want a mapping")
+        return c
+    }
+    for e in n.entries() {
+        let k = keyOf(&e.key)
+        let here = at + "." + k
+        if k == "auto" || k == "prune" {
+            match e.value.asBool() {
+                Some(b) { if k == "auto" { c.auto = if b { 1 } else { 0 } } else { c.prune = if b { 1 } else { 0 } } }
+                None { append(probs, here + ": want true or false") }
+            }
+        } else if k == "reserve" {
+            match e.value.strView() {
+                Some(s) {
+                    let t = strings.trim(s)
+                    let pct = if strings.endsWith(&t, "%") { strings.parseIntOpt(t[0..len(t) - 1]) } else { None }
+                    match pct {
+                        Some(p) {
+                            if p > 0 && p < 100 { c.reserveShare = float(p) / 100.0f }
+                            else { append(probs, here + ": want a share from 1% to 99%") }
+                        }
+                        None { append(probs, here + ": want a share (15%) or a token count") }
+                    }
+                }
+                None { c.reserveTokens = intAt(&e.value, &here, probs) }
+            }
+        } else if k == "keep" { c.keep = intAt(&e.value, &here, probs) }
+        else if k == "model" { c.model = Some(strAt(&e.value, &here, probs)) }
+        else if k == "variant" { c.variant = Some(strAt(&e.value, &here, probs)) }
+        else if k == "thinking" { c.thinking = Some(levelAt(&e.value, &here, probs)) }
+        else { append(probs, here + ": unknown key") }
+    }
+    return c
+}
+
+// Whether a provider's base URL is this machine.
+pub fn isLocal(baseUrl: &str): bool {
+    return strings.contains(baseUrl, "://127.") || strings.contains(baseUrl, "://localhost") ||
+        strings.contains(baseUrl, "://[::1]")
+}
+
+// A model reference resolved against the config: everything a request needs.
+pub type Resolved = record {
+    pub ref: lxa_core.ModelRef
+    pub provider: str
+    pub api: str
+    pub baseUrl: str
+    pub key: KeySource
+    pub reasoningField: str
+    pub sendReasoning: bool
+    pub model: str
+    pub name: str
+    pub context: int
+    pub output: int
+    pub price: Option[Price]
+    pub params: []lxa_core.Param
+    pub thinkingStyle: str
+    pub thinking: str         // the level in force ("" when the model has no control)
+    pub levels: []str         // the levels the model has
+    pub preserve: bool        // earlier thinking is sent back on every turn
+}
+
+// ---- finding and loading the files
+
+// The user's config file: $LXA_CONFIG, else $XDG_CONFIG_HOME/lxa/config.yaml,
+// else ~/.config/lxa/config.yaml.
+pub fn userPath(): str {
+    match os.env("LXA_CONFIG") {
+        Some(p) { if len(p) > 0 { return p } }
+        None {}
+    }
+    match os.env("XDG_CONFIG_HOME") {
+        Some(x) { if len(x) > 0 { return fs.join(&x, "lxa/config.yaml") } }
+        None {}
+    }
+    return fs.join(&os.homeDir(), ".config/lxa/config.yaml")
+}
+
+// The project's .lxa/config.yaml: the nearest one from dir upwards, stopping
+// at the home directory. "" when there is none.
+pub fn projectPath(dir: &str): str {
+    let home = os.homeDir()
+    var d = dir.clone()
+    while len(d) > 0 {
+        let p = fs.join(&d, ".lxa/config.yaml")
+        if fs.isFile(&p) { return p }
+        if d == home || d == "/" { break }
+        let up = fs.dirName(&d)
+        if up == d { break }
+        d = up
+    }
+    return ""
+}
+
+// Loads the user's file and the project's from dir. A missing file is no
+// problem (an empty config); a file that is not YAML is an error.
+pub fn load(dir: &str): Result[Config, str] {
+    return loadFiles(&userPath(), &projectPath(dir))
+}
+
+// Loads user (if it exists) with project ("" for none) merged over it.
+pub fn loadFiles(user: &str, project: &str): Result[Config, str] {
+    var root = yaml.mapping()
+    var files: []str = []
+    for p in [user.clone(), project.clone()] {
+        if len(p) == 0 || !fs.isFile(&p) { continue }
+        let text = match io.read(&p) {
+            Ok(t) { t }
+            Err(e) { return Err(p + ": " + e.toStr()) }
+        }
+        let n = match yaml.parse(&text) {
+            Ok(n) { n }
+            Err(e) { return Err(p + ": " + e.toStr()) }
+        }
+        if n.isNull() { continue }
+        if !n.isMap() { return Err(p + ": the config must be a mapping") }
+        root = merge(root, &n)
+        append(mut &files, p)
+    }
+    var c = decode(&root)
+    c.files = files
+    return Ok(c)
+}
+
+// Parses one config text (for tests and `config check` of a single file).
+pub fn parseText(text: &str): Result[Config, str] {
+    let n = match yaml.parse(text) {
+        Ok(n) { n }
+        Err(e) { return Err(e.toStr()) }
+    }
+    if n.isNull() { return Ok(decode(&yaml.mapping())) }
+    if !n.isMap() { return Err("the config must be a mapping") }
+    return Ok(decode(&n))
+}
+
+// over's keys win; mappings present in both are merged key by key.
+fn merge(var base: yaml.Node, over: &yaml.Node): yaml.Node {
+    for e in over.entries() {
+        if e.key.strView().isNone() { continue }
+        let k = keyOf(&e.key)
+        var merged = false
+        var next = yaml.null()
+        match base.get(&k) {
+            Some(b) {
+                if b.isMap() && e.value.isMap() {
+                    next = merge(b.clone(), &e.value)
+                    merged = true
+                }
+            }
+            None {}
+        }
+        if merged { base.set(&k, next) } else { base.set(&k, e.value.clone()) }
+    }
+    return base
+}
+
+// ---- decoding
+
+fn digestOf(root: &yaml.Node): str {
+    let text = match yaml.toJson(root) {
+        Ok(j) { j.toStr() }
+        Err(_) { yaml.write(root, &yaml.writeDefaults()) }
+    }
+    return match crypto.sha256(&text) {
+        Ok(h) { crypto.hex(&h) }
+        Err(_) { text }
+    }
+}
+
+// Whether two configs say the same (their merged settings are equal).
+pub fn (c: &Config) same(o: &Config): bool { return c.digest == o.digest }
+
+fn decode(root: &yaml.Node): Config {
+    var c = Config{model: "", smallModel: "", providers: [], agents: [], rules: [],
+        compaction: noCompactConf(), files: [], problems: [], digest: digestOf(root)}
+    var probs: []str = []
+    for e in root.entries() {
+        let k = keyOf(&e.key)
+        if k == "model" { c.model = strAt(&e.value, "model", mut &probs) }
+        else if k == "small_model" { c.smallModel = strAt(&e.value, "small_model", mut &probs) }
+        else if k == "providers" {
+            if !e.value.isMap() { append(mut &probs, "providers: want a mapping") } else {
+                for pe in e.value.entries() {
+                    append(mut &c.providers, decodeProvider(&keyOf(&pe.key), &pe.value, mut &probs))
+                }
+            }
+        }
+        else if k == "agents" {
+            if !e.value.isMap() { append(mut &probs, "agents: want a mapping") } else {
+                for ae in e.value.entries() {
+                    append(mut &c.agents, decodeAgent(&keyOf(&ae.key), &ae.value, mut &probs))
+                }
+            }
+        }
+        else if k == "permissions" { decodeRules(&e.value, "permissions", mut &c.rules, mut &probs) }
+        else if k == "compaction" { c.compaction = decodeCompact(&e.value, "compaction", mut &probs) }
+        else if k == "session" {
+            if !e.value.isMap() { append(mut &probs, "session: want a mapping") } else {
+                for se in e.value.entries() {
+                    let sk = keyOf(&se.key)
+                    if sk != "resume" && sk != "busy_prompt" { append(mut &probs, "session." + sk + ": unknown key") }
+                }
+            }
+        }
+        else if k == "ui" || k == "keys" || k == "prompt" {}   // read by the UI
+        else { append(mut &probs, k + ": unknown key") }
+    }
+    c.problems = probs
+    return c
+}
+
+fn keyOf(n: &yaml.Node): str {
+    return match n.strView() {
+        Some(s) { s.clone() }
+        None { n.toStr() }
+    }
+}
+
+fn strAt(n: &yaml.Node, path: &str, probs: mut &[]str): str {
+    match n.strView() {
+        Some(s) { return s.clone() }
+        None {}
+    }
+    if !n.isNull() { append(probs, path + ": want a string") }
+    return ""
+}
+
+fn intAt(n: &yaml.Node, path: &str, probs: mut &[]str): int {
+    match n.asInt() {
+        Some(i) {
+            if i < 0 { append(probs, path + ": want a number >= 0") }
+            return i
+        }
+        None {}
+    }
+    append(probs, path + ": want a whole number")
+    return 0
+}
+
+fn decodeProvider(id: &str, n: &yaml.Node, probs: mut &[]str): Provider {
+    var p = Provider{id: id.clone(), name: id.clone(), api: "chat", baseUrl: "", key: KeySource.NoKey,
+        reasoningField: "reasoning_content", sendReasoning: false, params: [], models: []}
+    let at = "providers." + id
+    if !n.isMap() {
+        append(probs, at + ": want a mapping")
+        return p
+    }
+    for e in n.entries() {
+        let k = keyOf(&e.key)
+        let here = at + "." + k
+        if k == "name" { p.name = strAt(&e.value, &here, probs) }
+        else if k == "api" {
+            p.api = strAt(&e.value, &here, probs)
+            if p.api != "chat" && p.api != "responses" && p.api != "anthropic" {
+                append(probs, here + ": want chat, responses or anthropic")
+            } else if p.api != "chat" {
+                append(probs, here + ": only chat is supported so far")
+            }
+        }
+        else if k == "base_url" { p.baseUrl = strAt(&e.value, &here, probs) }
+        else if k == "api_key" { p.key = decodeKey(&e.value, &here, probs) }
+        else if k == "reasoning_field" { p.reasoningField = strAt(&e.value, &here, probs) }
+        else if k == "send_reasoning" {
+            match e.value.asBool() {
+                Some(b) { p.sendReasoning = b }
+                None { append(probs, here + ": want true or false") }
+            }
+        }
+        else if k == "params" { p.params = decodeParams(&e.value, &here, probs) }
+        else if k == "models" {
+            if !e.value.isMap() { append(probs, here + ": want a mapping") } else {
+                for me in e.value.entries() {
+                    append(mut &p.models, decodeModel(&keyOf(&me.key), &me.value, &at, probs))
+                }
+            }
+        }
+        else { append(probs, here + ": unknown key") }
+    }
+    if len(p.baseUrl) == 0 { append(probs, at + ": no base_url") }
+    return p
+}
+
+fn decodeKey(n: &yaml.Node, at: &str, probs: mut &[]str): KeySource {
+    match n.strView() {
+        Some(s) { return KeySource.Literal(s.clone()) }
+        None {}
+    }
+    if !n.isMap() || n.size() != 1 {
+        append(probs, at + ": want { env: NAME }, { command: [...] }, { file: PATH } or a string")
+        return KeySource.NoKey
+    }
+    for e in n.entries() {
+        let k = keyOf(&e.key)
+        if k == "env" { return KeySource.Env(strAt(&e.value, &(at + ".env"), probs)) }
+        if k == "file" { return KeySource.File(strAt(&e.value, &(at + ".file"), probs)) }
+        if k == "command" {
+            var argv: []str = []
+            if e.value.isSeq() {
+                for item in e.value.items() { append(mut &argv, strAt(&item, &(at + ".command"), probs)) }
+            } else {
+                append(probs, at + ".command: want a list of words")
+            }
+            if len(argv) == 0 { append(probs, at + ".command: empty") }
+            return KeySource.Command(argv)
+        }
+        append(probs, at + "." + k + ": unknown key source")
+    }
+    return KeySource.NoKey
+}
+
+fn decodeModel(id: &str, n: &yaml.Node, under: &str, probs: mut &[]str): Model {
+    var m = Model{id: id.clone(), name: id.clone(), context: 0, output: 0, price: None, params: [], variants: [],
+        compaction: noCompactConf(), thinking: noThinking()}
+    let at = under + ".models." + id
+    if n.isNull() { return m }
+    if !n.isMap() {
+        append(probs, at + ": want a mapping")
+        return m
+    }
+    for e in n.entries() {
+        let k = keyOf(&e.key)
+        let here = at + "." + k
+        if k == "name" { m.name = strAt(&e.value, &here, probs) }
+        else if k == "context" { m.context = intAt(&e.value, &here, probs) }
+        else if k == "output" { m.output = intAt(&e.value, &here, probs) }
+        else if k == "params" { m.params = decodeParams(&e.value, &here, probs) }
+        else if k == "price" { m.price = decodePrice(&e.value, &here, probs) }
+        else if k == "compaction" { m.compaction = decodeCompact(&e.value, &here, probs) }
+        else if k == "thinking" { m.thinking = decodeThinking(&e.value, &here, probs) }
+        else if k == "variants" {
+            if !e.value.isMap() { append(probs, here + ": want a mapping") } else {
+                for ve in e.value.entries() {
+                    let vn = keyOf(&ve.key)
+                    append(mut &m.variants, Variant{name: vn.clone(),
+                        params: decodeParams(&ve.value, &(here + "." + vn), probs)})
+                }
+            }
+        }
+        else { append(probs, here + ": unknown key") }
+    }
+    return m
+}
+
+fn decodePrice(n: &yaml.Node, at: &str, probs: mut &[]str): Option[Price] {
+    if !n.isMap() {
+        append(probs, at + ": want { input, cached, output }")
+        return None
+    }
+    var p = Price{input: 0m, cached: 0m, output: 0m}
+    for e in n.entries() {
+        let k = keyOf(&e.key)
+        if e.value.asDecimal().isNone() {
+            append(probs, at + "." + k + ": want a number")
+            continue
+        }
+        let d = e.value.asDecimal().unwrap()
+        if k == "input" { p.input = d }
+        else if k == "cached" { p.cached = d }
+        else if k == "output" { p.output = d }
+        else { append(probs, at + "." + k + ": unknown key") }
+    }
+    return Some(p)
+}
+
+// A params mapping (or a variant's: the same shape). The checked keys must
+// be numbers in range; a bad one is reported and left out.
+fn decodeParams(n: &yaml.Node, at: &str, probs: mut &[]str): []lxa_core.Param {
+    var out: []lxa_core.Param = []
+    if n.isNull() { return out }
+    if !n.isMap() {
+        append(probs, at + ": want a mapping of parameters")
+        return out
+    }
+    for e in n.entries() {
+        let k = keyOf(&e.key)
+        let msg = checkParam(&k, &e.value)
+        if len(msg) > 0 {
+            append(probs, at + "." + k + ": " + msg)
+            continue
+        }
+        match yaml.toJson(&e.value) {
+            Ok(j) { append(mut &out, lxa_core.Param{name: k, json: json.write(&j, &json.compact())}) }
+            Err(err) { append(probs, at + "." + k + ": " + err.toStr()) }
+        }
+    }
+    return out
+}
+
+// "" when the parameter's value is acceptable, else what is wrong.
+pub fn checkParam(name: &str, v: &yaml.Node): str {
+    if name == "temperature" { return inRange(v, 0.0f, 2.0f, false) }
+    if name == "top_p" { return inRange(v, 0.0f, 1.0f, false) }
+    if name == "top_k" { return inRange(v, 0.0f, 1000000.0f, true) }
+    if name == "max_tokens" { return inRange(v, 1.0f, 100000000.0f, true) }
+    return ""
+}
+
+fn inRange(v: &yaml.Node, lo: float, hi: float, whole: bool): str {
+    if whole {
+        match v.asInt() {
+            Some(i) {
+                if float(i) < lo || float(i) > hi { return $"want a whole number from {lo:.0f} to {hi:.0f}" }
+                return ""
+            }
+            None { return "want a whole number" }
+        }
+    }
+    match v.asFloat() {
+        Some(f) {
+            if f < lo || f > hi { return $"want a number from {lo:.1f} to {hi:.1f}" }
+            return ""
+        }
+        None { return "want a number" }
+    }
+}
+
+fn decodeAgent(name: &str, n: &yaml.Node, probs: mut &[]str): AgentConf {
+    var a = AgentConf{name: name.clone(), model: "", steps: 0, params: [], rules: [], prompt: "",
+        compaction: noCompactConf(), thinking: ""}
+    let at = "agents." + name
+    if !n.isMap() {
+        append(probs, at + ": want a mapping")
+        return a
+    }
+    for e in n.entries() {
+        let k = keyOf(&e.key)
+        let here = at + "." + k
+        if k == "model" { a.model = strAt(&e.value, &here, probs) }
+        else if k == "steps" { a.steps = intAt(&e.value, &here, probs) }
+        else if k == "params" { a.params = decodeParams(&e.value, &here, probs) }
+        else if k == "permissions" { decodeRules(&e.value, &here, mut &a.rules, probs) }
+        else if k == "prompt" { a.prompt = strAt(&e.value, &here, probs) }
+        else if k == "compaction" { a.compaction = decodeCompact(&e.value, &here, probs) }
+        else if k == "thinking" { a.thinking = levelAt(&e.value, &here, probs) }
+        else if k == "description" || k == "color" || k == "mode" || k == "hidden" {}
+        else { append(probs, here + ": unknown key") }
+    }
+    return a
+}
+
+// A thinking level's name; "" is allowed (no level).
+fn levelAt(n: &yaml.Node, at: &str, probs: mut &[]str): str {
+    let l = strAt(n, at, probs)
+    if len(l) > 0 && !isLevel(&l) { append(probs, at + ": want off, low, medium, high or xhigh") }
+    return l
+}
+
+pub fn isLevel(l: &str): bool {
+    return lxa_provider.parseLevel(l).isSome()
+}
+
+fn decodeThinking(n: &yaml.Node, at: &str, probs: mut &[]str): Thinking {
+    var t = noThinking()
+    if !n.isMap() {
+        append(probs, at + ": want a mapping")
+        return t
+    }
+    for e in n.entries() {
+        let k = keyOf(&e.key)
+        let here = at + "." + k
+        if k == "style" {
+            t.style = strAt(&e.value, &here, probs)
+            if t.style != "effort" && t.style != "deepseek" && t.style != "qwen" && t.style != "responses" && t.style != "none" {
+                append(probs, here + ": want effort, deepseek, qwen, responses or none")
+            }
+        }
+        else if k == "default" { t.default = levelAt(&e.value, &here, probs) }
+        else if k == "preserve" {
+            match e.value.asBool() {
+                Some(b) { t.preserve = if b { 1 } else { 0 } }
+                None { append(probs, here + ": want true or false") }
+            }
+        }
+        else if k == "field" { t.field = strAt(&e.value, &here, probs) }
+        else if k == "levels" {
+            if !e.value.isMap() { append(probs, here + ": want a mapping of level to parameters") } else {
+                for le in e.value.entries() {
+                    let ln = keyOf(&le.key)
+                    let lat = here + "." + ln
+                    if !isLevel(&ln) { append(probs, lat + ": not a level (off, low, medium, high, xhigh)") }
+                    var lv = ThinkLevel{name: ln.clone(), params: [], replace: false}
+                    if le.value.isMap() && le.value.size() == 1 && le.value.has("replace") {
+                        lv.replace = true
+                        lv.params = decodeParams(&le.value.field("replace"), &(lat + ".replace"), probs)
+                    } else {
+                        lv.params = decodeParams(&le.value, &lat, probs)
+                    }
+                    append(mut &t.levels, lv)
+                }
+            }
+        }
+        else { append(probs, here + ": unknown key") }
+    }
+    return t
+}
+
+// permissions: { bash: ask, edit: { "*.lock": deny, "*": allow } }
+fn decodeRules(n: &yaml.Node, at: &str, out: mut &[]Rule, probs: mut &[]str) {
+    if !n.isMap() {
+        append(probs, at + ": want a mapping of tool to allow, ask or deny")
+        return
+    }
+    for e in n.entries() {
+        let tool = keyOf(&e.key)
+        if e.value.isMap() {
+            for pe in e.value.entries() {
+                let pat = keyOf(&pe.key)
+                match effectOf(&pe.value) {
+                    Some(ef) { append(out, Rule{tool: tool.clone(), pattern: pat, effect: ef}) }
+                    None { append(probs, at + "." + tool + "." + pat + ": want allow, ask or deny") }
+                }
+            }
+        } else {
+            match effectOf(&e.value) {
+                Some(ef) { append(out, Rule{tool: tool, pattern: "*", effect: ef}) }
+                None { append(probs, at + "." + tool + ": want allow, ask or deny") }
+            }
+        }
+    }
+}
+
+fn effectOf(n: &yaml.Node): Option[Effect] {
+    return match n.strView() {
+        Some(s) {
+            if s == "allow" { Some(Effect.Allow) } else if s == "ask" { Some(Effect.Ask) }
+            else if s == "deny" { Some(Effect.Deny) } else { None }
+        }
+        None { None }
+    }
+}
+
+// ---- lookups
+
+pub fn (c: &Config) provider(id: &str): Option[&Provider] {
+    for i in 0..len(c.providers) { if c.providers[i].id == id { return Some(&c.providers[i]) } }
+    return None
+}
+
+pub fn (c: &Config) agent(name: &str): Option[&AgentConf] {
+    for i in 0..len(c.agents) { if c.agents[i].name == name { return Some(&c.agents[i]) } }
+    return None
+}
+
+// Merges params into out: a later value of the same name replaces the earlier.
+pub fn mergeParams(out: mut &[]lxa_core.Param, ps: &[]lxa_core.Param) {
+    for p in ps {
+        var found = false
+        for i in 0..len(out) {
+            if out[i].name == p.name {
+                out[i].json = mergeJson(&out[i].json, &p.json)
+                found = true
+                break
+            }
+        }
+        if !found { append(out, lxa_core.Param{name: p.name.clone(), json: p.json.clone()}) }
+    }
+}
+
+// Two JSON values of a parameter: objects merge key by key (so
+// chat_template_kwargs from a thinking level and from preserve combine);
+// anything else, the later wins.
+fn mergeJson(a: &str, b: &str): str {
+    let ja = json.parse(a).unwrapOr(json.null())
+    let jb = json.parse(b).unwrapOr(json.null())
+    if !ja.isObject() || !jb.isObject() { return b.clone() }
+    var out = ja.clone()
+    for k in jb.keys() { out.set(&k, jb.field(&k)) }
+    return out.toStr()
+}
+
+// The style a config names; unknown ones (reported by the checks) as none.
+pub fn styleOf(s: &str): lxa_provider.ThinkingStyle {
+    return lxa_provider.parseThinkingStyle(s).unwrapOr(lxa_provider.ThinkingStyle.NoControl)
+}
+
+// How the provider should treat a resolved model's thinking.
+pub fn (r: &Resolved) thinkingOf(): lxa_provider.Thinking {
+    return lxa_provider.Thinking{style: styleOf(&r.thinkingStyle), preserve: r.preserve}
+}
+
+// Resolves "provider/model[:variant]": params merged provider, model,
+// variant, agent, then the thinking level's (design 3.1). level is the
+// session's or the agent definition's choice; "" takes the model's default.
+pub fn (c: &Config) resolve(ref: &str, agentParams: &[]lxa_core.Param, level: &str): Result[Resolved, str] {
+    let r = match lxa_core.parseModelRef(ref) {
+        Some(r) { r }
+        None { return Err("bad model " + ref + " (want provider/model[:variant])") }
+    }
+    var pi = -1
+    for i in 0..len(c.providers) { if c.providers[i].id == r.provider { pi = i } }
+    if pi < 0 { return Err("no provider " + r.provider + " in the config") }
+    let p = &c.providers[pi]
+    for m in &p.models {
+        if m.id != r.model { continue }
+        var ps: []lxa_core.Param = []
+        mergeParams(mut &ps, &p.params)
+        mergeParams(mut &ps, &m.params)
+        if len(r.variant) > 0 {
+            var found = false
+            for v in &m.variants {
+                if v.name == r.variant {
+                    mergeParams(mut &ps, &v.params)
+                    found = true
+                }
+            }
+            if !found { return Err("model " + r.provider + "/" + r.model + " has no variant " + r.variant) }
+        }
+        mergeParams(mut &ps, agentParams)
+        let th = &m.thinking
+        let style = styleOf(&th.style)
+        var levels: []str = []
+        for l in lxa_provider.levelsOf(style) { append(mut &levels, l.toStr()) }
+        let want = if len(level) > 0 { level.clone() } else if len(th.default) > 0 { th.default.clone() } else { "high" }
+        let lv = if len(levels) == 0 { "" } else {
+            lxa_provider.nearestLevel(style, lxa_provider.parseLevel(&want).unwrapOr(lxa_provider.Level.High)).toStr()
+        }
+        let preserve = if th.preserve >= 0 { th.preserve == 1 } else { lxa_provider.thinking(style).preserve }
+        if len(lv) > 0 {
+            var extras: []lxa_core.Param = []
+            var replaced = false
+            for x in &th.levels {
+                if x.name == lv {
+                    mergeParams(mut &extras, &x.params)
+                    replaced = x.replace
+                }
+            }
+            let tp = lxa_provider.thinkingParams(style, lxa_provider.parseLevel(&lv).unwrapOr(lxa_provider.Level.High),
+                &extras, replaced)
+            mergeParams(mut &ps, &tp)
+        }
+        // preserve_thinking for qwen and effort is lxa_provider's (setThinking).
+        let field = if len(th.field) > 0 { th.field.clone() } else { p.reasoningField.clone() }
+        return Ok(Resolved{ref: lxa_core.ModelRef{provider: r.provider.clone(), model: r.model.clone(),
+                variant: r.variant.clone()}, provider: p.id.clone(), api: p.api.clone(), baseUrl: p.baseUrl.clone(),
+            key: cloneKey(&p.key), reasoningField: field, sendReasoning: p.sendReasoning || preserve,
+            model: m.id.clone(), name: m.name.clone(), context: m.context, output: m.output, price: m.price,
+            params: ps, thinkingStyle: th.style.clone(), thinking: lv, levels: levels, preserve: preserve})
+    }
+    return Err("provider " + r.provider + " has no model " + r.model)
+}
+
+fn cloneKey(k: &KeySource): KeySource {
+    return match k {
+        KeySource.NoKey { KeySource.NoKey }
+        KeySource.Literal(s) { KeySource.Literal(s.clone()) }
+        KeySource.Env(s) { KeySource.Env(s.clone()) }
+        KeySource.Command(a) { KeySource.Command(strings.owned(a)) }
+        KeySource.File(s) { KeySource.File(s.clone()) }
+    }
+}
+
+// The environment variable that overrides a provider's key for one run:
+// DEEPSEEK_API_KEY for deepseek.
+pub fn keyEnvName(provider: &str): str {
+    var s = ""
+    for i in 0..len(provider) {
+        let b = provider[i]
+        if b >= 'a' && b <= 'z' { s.addByte(b - 32) }
+        else if (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { s.addByte(b) }
+        else { s.addByte('_') }
+    }
+    return s + "_API_KEY"
+}
+
+// Reads a provider's key: the override variable when set, else its source.
+// The key is never printed or stored; errors name the source, not the key.
+pub fn readKey(provider: &str, k: &KeySource): Result[str, str] {
+    match k {
+        KeySource.Command(argv) {
+            match os.env(&keyEnvName(provider)) {
+                Some(v) { if len(strings.trim(&v)) > 0 { return Ok(strings.trim(&v)) } }
+                None {}
+            }
+            if len(argv) == 0 { return Err("empty key command") }
+            var rest: []str = []
+            for i in 1..len(argv) { append(mut &rest, argv[i].clone()) }
+            var cmd = proc.command(&argv[0], rest)
+            cmd.stderr = proc.Stdio.Null
+            let out = match proc.output(&cmd) {
+                Ok(o) { o }
+                Err(e) { return Err("key command " + argv[0] + ": " + e.toStr()) }
+            }
+            if !out.exit.ok() { return Err("key command " + argv[0] + " failed: " + out.exit.toStr()) }
+            let key = strings.trim(firstLine(&out.stdoutStr()))
+            if len(key) == 0 { return Err("key command " + argv[0] + " gave no key") }
+            return Ok(key)
+        }
+        else {
+            return match lxa_provider.keyFrom(&providerKey(k), &keyEnvName(provider)) {
+                Ok(key) { Ok(key) }
+                Err(e) { Err(e.msg) }
+            }
+        }
+    }
+}
+
+// The key source in lxa_provider's terms.
+pub fn providerKey(k: &KeySource): lxa_provider.KeySource {
+    return match k {
+        KeySource.NoKey { lxa_provider.KeySource.Nothing }
+        KeySource.Literal(s) { lxa_provider.KeySource.Value(s.clone()) }
+        KeySource.Env(s) { lxa_provider.KeySource.Env(s.clone()) }
+        KeySource.Command(a) { lxa_provider.KeySource.Command(strings.owned(a)) }
+        KeySource.File(s) { lxa_provider.KeySource.File(s.clone()) }
+    }
+}
+
+fn contains(xs: &[]str, s: &str): bool {
+    for x in xs { if x == s { return true } }
+    return false
+}
+
+fn firstLine(s: &str): &str {
+    var end = 0
+    while end < len(s) && s[end] != '\n' && s[end] != '\r' { end += 1 }
+    return s[0..end]
+}
+
+fn expandHome(p: &str): str {
+    if strings.startsWith(p, "~/") { return fs.join(&os.homeDir(), p[2..]) }
+    return p.clone()
+}
+
+// ---- lxa config check
+
+// Everything wrong with the config: its problems, model references that do
+// not resolve, and keys that cannot be found (the key sources are tried,
+// the keys never shown).
+pub fn (c: &Config) check(): []str {
+    var out: []str = []
+    for p in &c.problems { append(mut &out, p.clone()) }
+    if len(c.model) == 0 { append(mut &out, "model: no default model") }
+    var refs: []str = []
+    if len(c.model) > 0 { append(mut &refs, c.model.clone()) }
+    if len(c.smallModel) > 0 { append(mut &refs, c.smallModel.clone()) }
+    for a in &c.agents { if len(a.model) > 0 { append(mut &refs, a.model.clone()) } }
+    for r in &refs {
+        match c.resolve(r, &[], "") {
+            Ok(_) {}
+            Err(e) { append(mut &out, e) }
+        }
+    }
+    // Compaction: a variant the model lacks, and a local model compacting with a remote one.
+    var agentRefs: []str = []
+    if len(c.model) > 0 { append(mut &agentRefs, c.model.clone()) }
+    for a in &c.agents { if len(a.model) > 0 { append(mut &agentRefs, a.model.clone()) } }
+    var seen: []str = []
+    for i in 0..len(agentRefs) {
+        let ref = &agentRefs[i]
+        var agentName = ""
+        if i > 0 || len(c.model) == 0 {
+            for a in &c.agents { if a.model == ref { agentName = a.name.clone() } }
+        }
+        let s = c.compactionFor(ref, &agentName)
+        let cref = compactRef(ref, &s)
+        match c.resolve(&cref, &[], "") {
+            Ok(r) {
+                match c.resolve(ref, &[], "") {
+                    Ok(own) {
+                        if isLocal(&own.baseUrl) && !isLocal(&r.baseUrl) {
+                            let w = "compaction: " + ref + " is local but compacts with remote " + cref +
+                                ", which sends the session's text to " + r.provider
+                            if !contains(&seen, &w) { append(mut &seen, w) }
+                        }
+                    }
+                    Err(_) {}
+                }
+            }
+            Err(e) {
+                let w = "compaction of " + ref + ": " + e
+                if !contains(&seen, &w) { append(mut &seen, w) }
+            }
+        }
+    }
+    for w in seen { append(mut &out, w) }
+    for p in &c.providers {
+        if len(p.models) == 0 { append(mut &out, "providers." + p.id + ": no models") }
+        match readKey(&p.id, &p.key) {
+            Ok(_) {}
+            Err(e) { append(mut &out, "providers." + p.id + ".api_key: " + e) }
+        }
+    }
+    return out
+}
+
+// ---- lxa config import-opencode
+
+// The provider block of an opencode.json, as lxa YAML (a `providers:`
+// mapping). Literal keys longer than a placeholder are not copied: the
+// provider gets { env: NAME_API_KEY } and a comment instead.
+pub fn importOpencode(text: &str): Result[str, str] {
+    let j = match json.parse(text) {
+        Ok(j) { j }
+        Err(e) { return Err("opencode.json: " + e.toStr()) }
+    }
+    // OpenCode's schema calls it provider; some files say providers.
+    let block = match j.get("provider") {
+        Some(b) { b.clone() }
+        None {
+            match j.get("providers") {
+                Some(b) { b.clone() }
+                None { return Err("opencode.json has no provider block") }
+            }
+        }
+    }
+    if !block.isObject() { return Err("opencode.json: provider is not an object") }
+    var provs = yaml.mapping()
+    for id in block.keys() {
+        let p = block.field(&id)
+        var y = yaml.mapping()
+        match p.get("name") {
+            Some(n) { match n.asStr() { Some(s) { y.set("name", yaml.string(&s)) } None {} } }
+            None {}
+        }
+        y.set("api", yaml.string("chat"))
+        // options (OpenCode) or settings: baseURL and apiKey.
+        var opts = json.object()
+        match p.get("options") { Some(o) { opts = o.clone() } None {} }
+        match p.get("settings") { Some(o) { opts = o.clone() } None {} }
+        var base = ""
+        match opts.get("baseURL") { Some(b) { base = b.asStr().unwrapOr("") } None {} }
+        if len(base) == 0 && id == "deepseek" { base = "https://api.deepseek.com" }
+        if len(base) > 0 { y.set("base_url", yaml.string(&base)) }
+        match opts.get("apiKey") {
+            Some(k) { y.set("api_key", importKey(&id, &k.asStr().unwrapOr(""))) }
+            None {}
+        }
+        var models = yaml.mapping()
+        var reasoningField = ""
+        match p.get("models") {
+            Some(ms) {
+                for mid in ms.keys() {
+                    let m = ms.field(&mid)
+                    var ym = yaml.mapping()
+                    match m.get("name") { Some(n) { match n.asStr() { Some(s) { ym.set("name", yaml.string(&s)) } None {} } } None {} }
+                    match m.path(&["limit", "context"]) { Some(v) { ym.set("context", yaml.fromJson(&v)) } None {} }
+                    match m.path(&["limit", "output"]) { Some(v) { ym.set("output", yaml.fromJson(&v)) } None {} }
+                    match m.path(&["compatibility", "reasoningField"]) {
+                        Some(v) { reasoningField = v.asStr().unwrapOr("") }
+                        None {}
+                    }
+                    var body = json.object()
+                    match m.get("body") { Some(b) { if b.isObject() { body = b.clone() } } None {} }
+                    match m.get("options") { Some(b) { if b.isObject() && b.size() > 0 { body = b.clone() } } None {} }
+                    var vlist: []VariantIn = []
+                    match m.get("variants") {
+                        Some(vs) {
+                            if vs.isArray() {
+                                for v in vs.items() {
+                                    let vid = v.field("id").asStr().unwrapOr("")
+                                    if len(vid) == 0 { continue }
+                                    let vb = match v.get("body") { Some(b) { b.clone() } None { json.object() } }
+                                    append(mut &vlist, VariantIn{id: vid, body: vb})
+                                }
+                            } else if vs.isObject() {
+                                for vid in vs.keys() { append(mut &vlist, VariantIn{id: vid.clone(), body: vs.field(&vid)}) }
+                            }
+                        }
+                        None {}
+                    }
+                    importModel(mut &ym, &body, &vlist)
+                    models.set(&mid, ym)
+                }
+            }
+            None {}
+        }
+        if len(reasoningField) > 0 { y.set("reasoning_field", yaml.string(&reasoningField)) }
+        y.set("models", models)
+        provs.set(&id, y)
+    }
+    let out = yaml.mapping().with("providers", provs)
+    return Ok(yaml.write(&out, &yaml.writeDefaults()))
+}
+
+type VariantIn = record { id: str; body: json.Json }
+
+// The thinking-related keys of a request body.
+fn thinkingKey(k: &str): bool {
+    return k == "enable_thinking" || k == "reasoning_effort" || k == "thinking" || k == "chat_template_kwargs"
+}
+
+// OpenCode's reasoning_effort names on lxa's scale ("" for none of them).
+fn effortLevel(e: &str): str {
+    if e == "none" { return "off" }
+    if e == "minimal" || e == "low" { return "low" }
+    if e == "medium" { return "medium" }
+    if e == "high" { return "high" }
+    if e == "max" || e == "xhigh" { return "xhigh" }
+    return ""
+}
+
+// The keys of v whose values differ from base's (thinking keys left out).
+fn diffOf(v: &json.Json, base: &json.Json): json.Json {
+    var out = json.object()
+    for k in v.keys() {
+        if thinkingKey(&k) { continue }
+        let same = match base.get(&k) {
+            Some(b) { b.eq(&v.field(&k)) }
+            None { false }
+        }
+        if !same { out.set(&k, v.field(&k)) }
+    }
+    return out
+}
+
+// A model's params, thinking block and variants from OpenCode's body and
+// variants (design 3.3): a variant that only turns enable_thinking off
+// becomes the level off (its other differences its extras, style qwen);
+// reasoning_effort variants become style effort; the rest stay variants,
+// written as their differences from the model's params.
+fn importModel(ym: mut &yaml.Node, body: &json.Json, vs: &[]VariantIn) {
+    var style = ""
+    var dflt = ""
+    var off = json.object()
+    var keep: []int = []
+    for i in 0..len(vs) {
+        let v = &vs[i].body
+        var thinkingKeys = 0
+        for k in v.keys() { if thinkingKey(&k) { thinkingKeys += 1 } }
+        let et = match v.get("enable_thinking") { Some(x) { x.asBool() } None { None } }
+        let re = match v.get("reasoning_effort") { Some(x) { x.asStr().unwrapOr("") } None { "" } }
+        if thinkingKeys == 1 && et.isSome() && !et.unwrap() {
+            style = "qwen"
+            off = diffOf(v, body)
+        } else if thinkingKeys == 1 && len(effortLevel(&re)) > 0 && diffOf(v, body).size() == 0 {
+            style = "effort"
+        } else {
+            append(mut &keep, i)
+        }
+    }
+    match body.get("reasoning_effort") {
+        Some(x) {
+            let l = effortLevel(&x.asStr().unwrapOr(""))
+            if len(l) > 0 {
+                style = "effort"
+                dflt = l
+            }
+        }
+        None {}
+    }
+    if style == "qwen" && len(dflt) == 0 {
+        let on = match body.get("enable_thinking") { Some(x) { x.asBool().unwrapOr(true) } None { true } }
+        dflt = if on { "high" } else { "off" }
+    }
+    var params = json.object()
+    for k in body.keys() {
+        if len(style) > 0 && thinkingKey(&k) { continue }
+        params.set(&k, body.field(&k))
+    }
+    if params.size() > 0 { ym.set("params", yaml.fromJson(&params)) }
+    if len(style) > 0 {
+        var t = yaml.mapping().with("style", yaml.string(&style))
+        if len(dflt) > 0 { t.set("default", yaml.string(&dflt)) }
+        t.set("preserve", yaml.boolean(true))
+        if off.size() > 0 { t.set("levels", yaml.mapping().with("off", yaml.fromJson(&off).withStyle(yaml.Style.Flow))) }
+        ym.set("thinking", t)
+    }
+    var yv = yaml.mapping()
+    for i in keep {
+        let d = if len(style) > 0 { diffOf(&vs[i].body, body) } else { vs[i].body.clone() }
+        yv.set(&vs[i].id, yaml.fromJson(&d).withStyle(yaml.Style.Flow))
+    }
+    if yv.size() > 0 { ym.set("variants", yv) }
+}
+
+fn importKey(id: &str, k: &str): yaml.Node {
+    // OpenCode's {env:NAME} and {file:PATH} substitutions.
+    if strings.startsWith(k, "{env:") && strings.endsWith(k, "}") {
+        return yaml.flowMapping().with("env", yaml.string(k[5..len(k) - 1]))
+    }
+    if strings.startsWith(k, "{file:") && strings.endsWith(k, "}") {
+        return yaml.flowMapping().with("file", yaml.string(k[6..len(k) - 1]))
+    }
+    if len(k) <= 16 { return yaml.string(k) }
+    return yaml.flowMapping().with("env", yaml.string(&keyEnvName(id))).withLineComment(
+        "the key itself was not copied: put it in the keyring or this variable")
+}
+
+// The default opencode.json: $OPENCODE_CONFIG, else ~/.config/opencode/opencode.json.
+pub fn opencodePath(): str {
+    match os.env("OPENCODE_CONFIG") {
+        Some(p) { if len(p) > 0 { return p } }
+        None {}
+    }
+    return fs.join(&os.homeDir(), ".config/opencode/opencode.json")
+}
