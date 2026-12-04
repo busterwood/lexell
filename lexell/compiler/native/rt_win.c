@@ -2263,6 +2263,7 @@ DLLIMP int WINAPI QueryPerformanceCounter(int64_t* c);
 DLLIMP int WINAPI QueryPerformanceFrequency(int64_t* f);
 DLLIMP void WINAPI Sleep(uint32_t ms);
 
+static int64_t rt_mono(void);
 static int64_t rt_qpf;
 static int64_t rt_mono(void) {
     int64_t c = 0;
@@ -2939,4 +2940,12 @@ int64_t lxllib_file_op(int64_t op, int64_t fd, void* buf, int64_t n, int64_t off
     if (op == 0) return pread((int)fd, buf, n, off);
     if (op == 1) return pwrite((int)fd, buf, n, off);
     return -22;
+}
+
+/* the clock of lib/std (clock.monotonic and clock.realtime, nanoseconds) */
+int64_t lxl_clock_ns(int64_t which) {
+    if (which) return rt_mono();                  /* monotonic: the performance counter */
+    uint64_t ft = 0;
+    GetSystemTimeAsFileTime(&ft);
+    return (int64_t)(ft - 116444736000000000ULL) * 100;
 }
