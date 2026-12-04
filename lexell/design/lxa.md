@@ -956,6 +956,16 @@ lands with its golden files (layer 1) and at least one tuidrive script (layer 2)
       the usual way (the task's result, or a message for a background one). Stopping an
       agent that has ended is a no-op that says so.
     - `send` is how the caller redirects a subagent without stopping it.
+  - **Changes to one file run in turn.** A reply's tool calls run together, except that
+    `edit` and `write` calls on the same path run one after another in the model's order.
+    Run together, two edits both read the old file and the last write won; DeepSeek hit
+    this in a live run on 2026-12-04 and noticed itself.
+  - **The plan reminder.** The user follows a main agent's work through its plan, so
+    before a request in the middle of a turn the runtime may end the request with one
+    reminder: after two replies with tool calls and no plan, once, to make one; when a
+    plan with unfinished stages has not changed for three replies, every three, to update
+    it. The reminder is not stored, so the cached prefix stays the same and the history
+    does not fill with it.
   - `history_search`, `history_read`
   Arguments are checked against the schema before a tool runs; a bad call gets an error
   result.

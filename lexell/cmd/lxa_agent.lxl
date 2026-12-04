@@ -1073,6 +1073,12 @@ fn (rt: &Runtime) request(agent: int, ctx: mut &Ctx): bool {
         Ok(v) { v }
         Err(e) { return rt.failed(agent, &("store: " + e.toStr())) }
     }
+    // The plan reminder, at the end of this request only (never stored, so
+    // the cached prefix is unchanged).
+    if su.a.parent == 0 && strings.contains(&(" " + strings.join(&toolNames, " ") + " "), " plan ") {
+        let nudge = rt.store.use(fn(db: &sqlite.Db): Result[str, lxa_store.Error] { return planNudge(db, agent) }).unwrapOr("")
+        if len(nudge) > 0 { append(mut &v.turns, lxa_core.Turn{role: lxa_core.Role.User, parts: [lxa_core.Part.Text(nudge)]}) }
+    }
     // Compact first when the request would leave less than the reserve free.
     let est = lxa_compact.estimate(&su.a, &v)
     if ctx.skipCompactSeq != lastSeq && lxa_compact.due(est, su.res.context, &su.comp) {
@@ -1302,6 +1308,22 @@ type ToolJob = record {
     bus: lxa_bus.Bus
 }
 
+// The file an edit or write changes, as an absolute path ("" when none).
+fn changedPath(root: &str, args: &json.Json): str {
+    let p = lxa_tools.argStr(args, "path")
+    if len(p) == 0 { return "" }
+    return lxa_tools.resolve(root, &p)
+}
+
+// Runs tool calls one after another (the changes to one file).
+fn chainTask(var jobs: []ToolJob): int {
+    for j in replace(mut &jobs, []) {
+        if task.cancelled() { return 0 }
+        let _r = toolTask(j)
+    }
+    return 0
+}
+
 // Runs one worker tool and commits its result (a tool task only reads
 // until then).
 fn toolTask(t: ToolJob): int {
@@ -1451,6 +1473,11 @@ fn (rt: &Runtime) calls(agent: int, ids: &[]int): bool {
     }
     let d = task.scoped(fn(s: mut &task.Scope): Done {
         var fs: []task.Future[int] = []
+        // Changes to one file run in turn, in the model's order: run
+        // together, two edits both read the old file and the last write
+        // won (seen with DeepSeek, 2026-12-04). Other calls run together.
+        var chains: [][]ToolJob = []
+        var chainOf: FastMap[str, int] = newFastMap()
         for i in 0..len(workers) {
             let c = &workers[i]
             if c.name == "wait" {
@@ -1458,9 +1485,17 @@ fn (rt: &Runtime) calls(agent: int, ids: &[]int): bool {
             } else {
                 let job = lxa_tools.Job{root: o.root.clone(), store: rt.store.share(), session: o.session, project: o.project,
                     entry: c.entry, name: c.name.clone(), args: argsOf[i].clone()}
-                append(mut &fs, s.start(toolTask, ToolJob{job: job, call: c.clone(), agent: agent, bus: rt.bus.share()}))
+                let tj = ToolJob{job: job, call: c.clone(), agent: agent, bus: rt.bus.share()}
+                let path = if c.name == "edit" || c.name == "write" { changedPath(&o.root, &argsOf[i]) } else { "" }
+                if len(path) > 0 && chainOf.has(&path) {
+                    append(mut &chains[chainOf.getOr(&path, 0)], tj)
+                } else {
+                    if len(path) > 0 { chainOf.put(path, len(chains)) }
+                    append(mut &chains, [tj])
+                }
             }
         }
+        for ch in chains { append(mut &fs, s.start(chainTask, ch)) }
         let w = s.start(allTask, fs)
         return rt.race(agent, s, w)
     })
@@ -1630,6 +1665,76 @@ fn (rt: &Runtime) special(agent: int, su: &Setup, c: &Call, args: &json.Json): b
         rt.poke(started)
     }
     return true
+}
+
+// ---- the plan reminder
+
+const PLAN_AFTER = 2          // tool-call replies with no plan before the one reminder
+const PLAN_STALE = 3          // tool-call replies with the plan unchanged before each reminder
+
+// What to remind the model of about its plan before this request, or "".
+// Only in the middle of a turn (the last entry a tool result), counting the
+// replies with tool calls since the user's last prompt.
+fn planNudge(db: &sqlite.Db, agent: int): Result[str, lxa_store.Error] {
+    let lastPrompt = try lxa_store.queryInt(db, "SELECT coalesce(max(seq), 0) FROM entry WHERE agent_id = ? AND role = 'user' AND kind = 'text'",
+        &[sqlite.Value.Int(agent)])
+    var st = try db.query("SELECT kind, data FROM entry WHERE agent_id = ? AND seq > ? ORDER BY seq",
+        &[sqlite.Value.Int(agent), sqlite.Value.Int(lastPrompt)])
+    var replies = 0
+    var sincePlan = 0
+    var planned = false
+    var plan = ""
+    var prev = ""
+    while try st.step() {
+        let kind = try st.text(0)
+        if kind == "tool_call" {
+            var name = ""
+            match lxa_store.decodePart(&(try st.text(1))) {
+                lxa_core.Part.ToolCall(_, n, args) {
+                    if n == "plan" { plan = args }
+                    name = n
+                }
+                else {}
+            }
+            if prev != "tool_call" {
+                replies += 1
+                sincePlan += 1
+            }
+            if name == "plan" {
+                planned = true
+                sincePlan = 0
+            }
+        }
+        prev = kind
+    }
+    if prev != "tool_result" { return Ok("") }
+    if !planned {
+        if replies != PLAN_AFTER { return Ok("") }
+        return Ok("[lxa] This task is taking several steps. Call plan now with 3 to 7 short stages and their statuses, alongside " +
+            "your next tool calls: the user follows your work through the plan, not your tool calls.")
+    }
+    if sincePlan == 0 || sincePlan % PLAN_STALE != 0 { return Ok("") }
+    var active = ""
+    var open = false
+    match json.parse(&plan) {
+        Ok(j) {
+            match j.get("stages") {
+                Some(arr) {
+                    for x in arr.items() {
+                        let status = lxa_tools.argStr(&x, "status")
+                        if status != "done" && status != "failed" { open = true }
+                        if status == "active" && len(active) == 0 { active = lxa_tools.argStr(&x, "title") }
+                    }
+                }
+                None {}
+            }
+        }
+        Err(_) {}
+    }
+    if !open { return Ok("") }
+    let which = if len(active) > 0 { $" and \"{active}\" is still active" } else { "" }
+    return Ok($"[lxa] Your plan has not changed for {sincePlan} steps{which}. If a stage has finished or started, call plan " +
+        "with the new statuses alongside your next tool calls, and mark every finished stage done before your final answer.")
 }
 
 // ---- agents and stop: what the subagents are doing, and stopping one

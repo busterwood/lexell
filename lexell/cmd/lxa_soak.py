@@ -133,6 +133,8 @@ LIVE_PROMPTS = [
     "Fix the bug that makes the test fail, then run the tests again.",
     "How many lines does big.txt have, and what is on line 1234? Use the tools, do not guess.",
     "Add a median function to calc.py with a test for it in test_calc.py, and run the tests.",
+    "Add stddev and variance functions to calc.py, each with a test in test_calc.py, list every function of calc.py "
+    "in README.md, and run the tests.",
     "Use five subagents at once, one for each of calc.py, test_calc.py, README.md, notes.txt and big.txt: "
     "each reads its file and reports its line count and a one-sentence summary. Then give me a table of the five.",
     "Start a background subagent whose only job is to run the bash command `sleep 120` and then report. Once it is running, "
@@ -350,6 +352,9 @@ def main():
             # every second while the fan-out runs.
             for i, p in enumerate(LIVE_PROMPTS):
                 send(p)
+                if "subagents" in p:
+                    time.sleep(0.5)
+                    snap("p%d-fanout" % (i + 1))
                 time.sleep(1)
                 if "subagents" in p:
                     end = time.time() + 600
@@ -364,8 +369,9 @@ def main():
                         k += 1
                         time.sleep(1)
                 else:
-                    time.sleep(2)
-                    snap("p%d-busy" % (i + 1))
+                    for t in range(3):
+                        time.sleep(2)
+                        snap("p%d-busy%d" % (i + 1, t))
                 idle(600)
                 sample("turns", "prompt %d" % (i + 1))
                 snap("p%d-done" % (i + 1))
