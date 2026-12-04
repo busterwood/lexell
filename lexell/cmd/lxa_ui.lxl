@@ -35,6 +35,8 @@ import "./lxa_config"
 import "./lxa_view"
 import "./lxa_title"
 import "./lxa_defs"
+import "fswatch"
+import "fs"
 
 // No bytes from the model for this long: the status line says so (7.5).
 const STALL_MS = 20000
@@ -928,6 +930,65 @@ fn (a: mut &App) picked(v: &str) {
     else if kind == "agent" { a.setAgent(v) }
 }
 
+// ---------------------------------------------------------------- live reload (design 3.4)
+
+// The files whose changes lxa applies while it runs: the user's config,
+// the project's (where it is, or where it would be), AGENTS.md, CLAUDE.md.
+pub fn watchRoots(root: &str): []str {
+    var proj = lxa_config.projectPath(root)
+    if len(proj) == 0 { proj = fs.join(root, ".lxa/config.yaml") }
+    return [lxa_config.userPath(), proj, fs.join(root, "AGENTS.md"), fs.join(root, "CLAUDE.md")]
+}
+
+// Files changed: a config is loaded again (a bad edit keeps the last good
+// one, and says why); AGENTS.md or CLAUDE.md is told to the main agent with
+// its next prompt, so its cached system prompt stays as it is.
+pub fn (a: mut &App) onFiles(paths: &[]str) {
+    var config = false
+    var notes: []str = []
+    for p in paths {
+        let base = fs.baseName(p)
+        if base == "AGENTS.md" || base == "CLAUDE.md" { append(mut &notes, p.clone()) } else { config = true }
+    }
+    if config { a.reloadConfig() }
+    if len(notes) > 0 && a.session != 0 && a.main != 0 {
+        for p in &notes {
+            let base = fs.baseName(p)
+            let text = match io.read(p) {
+                Ok(t) { base + " changed. Its text now:\n\n" + lxa_store.cutUtf8(&t, 16000) }
+                Err(_) { base + " was removed." }
+            }
+            let _n = a.rt.note(a.main, &text)
+        }
+        a.refreshQueue()
+        var names: []str = []
+        for p in &notes { append(mut &names, fs.baseName(p)) }
+        a.toastMsg(&(strings.join(&names, " and ") + " changed: the agent is told with your next prompt"), w.ToastKind.Info)
+    }
+}
+
+pub fn (a: mut &App) reloadConfig() {
+    match lxa_config.load(&a.root) {
+        Err(e) {
+            // "/long/path/config.yaml: ..." reads better as "config.yaml: ...".
+            var msg = e.clone()
+            let colon = strings.indexOf(&msg, ": ", 0)
+            if colon > 0 && msg[0] == '/' { msg = fs.baseName(&msg[0..colon]) + msg[colon..len(msg)] }
+            a.toastFor(&("config not reloaded: " + msg), w.ToastKind.Error, 8000)
+        }
+        Ok(c) {
+            if len(c.problems) > 0 {
+                a.toastFor(&("config not reloaded: " + c.problems[0]), w.ToastKind.Error, 8000)
+                return
+            }
+            if a.rt.setConfig(c) {
+                a.refreshModel()
+                a.toastMsg("config reloaded", w.ToastKind.Success)
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------- / completion
 
 // The commands the prompt's text starts, while it is a lone "/word".
@@ -1324,7 +1385,8 @@ pub fn exitLine(summary: &str, session: int): str {
 
 // ---------------------------------------------------------------- the frame loop
 
-type Ev = closed { In(term.Input); Resize(term.Size); Bus([]lxa_core.Event); Ended(str); Titled { reply: str; source: str }; Stop }
+type Ev = closed { In(term.Input); Resize(term.Size); Bus([]lxa_core.Event); Ended(str); Titled { reply: str; source: str };
+    Files([]str); Stop }
 
 type Inbox = record {
     events: []Ev
@@ -1406,6 +1468,24 @@ fn titleLoop(j: TitleJob): int {
 }
 
 // SIGTERM or SIGHUP (the terminal closed): quit the same clean way as Ctrl+C twice.
+type WatchJob = record { roots: []str; sh: task.Shared[Inbox] }
+
+// Live reload: each settled batch of changes under the roots.
+fn watchLoop(j: WatchJob): int {
+    var wt = fswatch.watch(&j.roots, fswatch.options())
+    while true {
+        match wt.next(-1) {
+            Ok(cs) {
+                var ps: []str = []
+                for c in &cs { append(mut &ps, c.path.clone()) }
+                if len(ps) > 0 { post(&j.sh, Ev.Files(ps)) }
+            }
+            Err(_) { return 0 }
+        }
+    }
+    return 0
+}
+
 fn sigLoop(sh: task.Shared[Inbox]): int {
     let n = task.waitSignal(&[task.SIGTERM, task.SIGHUP]).unwrapOr(0)
     if n != 0 { post(&sh, Ev.Stop) }
@@ -1449,6 +1529,7 @@ pub fn run(rt: lxa_agent.Runtime, session: int, main: int, model: &str, agentDef
         let resizer = s.start(resizeLoop, sh.share())
         let busReader = s.start(busLoop, BusJob{bus: app.rt.bus.share(), sh: sh.share()})
         let signals = s.start(sigLoop, sh.share())
+        let watcher = s.start(watchLoop, WatchJob{roots: watchRoots(&app.root), sh: sh.share()})
         var runner: Option[task.Future[int]] = None
         if session != 0 { runner = Some(s.start(runLoop, RunJob{rt: app.rt.share(), sh: sh.share()})) }
         var dirty = true
@@ -1547,6 +1628,7 @@ pub fn run(rt: lxa_agent.Runtime, session: int, main: int, model: &str, agentDef
                         scr.resize(z.cols, z.rows)
                     }
                     Ev.Bus(es) { app.onEvents(&es) }
+                    Ev.Files(ps) { app.onFiles(ps) }
                     Ev.Titled(reply, source) {
                         app.onTitled(reply, source)
                         naming = None
@@ -1585,7 +1667,7 @@ pub fn run(rt: lxa_agent.Runtime, session: int, main: int, model: &str, agentDef
         // A naming request still out is dropped (cancelled) with the scope.
         let _n = replace(mut &naming, None)
         app.rt.bus.close()
-        let stop = [reader, resizer, busReader, signals]
+        let stop = [reader, resizer, busReader, signals, watcher]
     })
     term.write(term.RESET_MODES)
     raw.restore()

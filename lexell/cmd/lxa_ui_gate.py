@@ -269,6 +269,44 @@ expect-modes-reset
 """])
 
 
+# T-UI-31..34 (design 3.4): a config edit is applied at once (the model
+# picker lists the new model); a bad edit keeps the last good config and
+# says why; AGENTS.md changing is told to the agent with the next prompt.
+CASES["reload"] = ({"agents": {"build": [{"text": "First."}, {"text": "Second, having read the note."}]},
+                    "titles": {"build": [{"text": "Reload"}]}}, [START + """
+run $DIR/run.sh
+wait-idle
+type hello
+key enter
+expect-text First.
+wait-idle 8000
+shell sed -i 's/      m: {context: 200000}/      m: {context: 200000}\\n      m3: {name: Model Three, context: 32000}/' $DIR/config.yaml
+expect-text config reloaded
+type /model
+key enter
+expect-text Model Three
+snap picker
+key esc
+expect-no-text Model Three
+shell printf 'model: [unclosed\\n' >> $DIR/config.yaml
+expect-text config not reloaded: config.yaml: yaml:
+snap bad
+shell printf 'Always answer in English.\\n' > $DIR/proj/AGENTS.md
+expect-text AGENTS.md changed: the agent is told
+type go on
+key enter
+expect-text Second, having read the note.
+wait-idle 8000
+key ctrl+o
+expect-text Always answer in English.
+snap note
+key ctrl+c
+key ctrl+c
+expect-exit 0
+expect-modes-reset
+"""])
+
+
 def build(work):
     exe = os.path.join(work, "lxa")
     r = subprocess.run([LXLC, os.path.join(HERE, "lxa.lxl"), "-O", "-o", exe], capture_output=True, text=True)

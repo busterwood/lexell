@@ -46,6 +46,8 @@ rest of the line as written. $NAME is replaced by a --var value or by $OUT
     latency N MAXMS       type N characters one at a time; each must show
                           within MAXMS (prints the worst and the median)
     print TEXT            echo TEXT to the report
+    shell CMD             run CMD with /bin/sh (not in the pane) and fail if it
+                          fails: to change files the program watches
 
 It prints one line per failed expectation and a summary, and exits 1 when
 anything failed. The tmux server is always killed at the end.
@@ -387,13 +389,17 @@ class Driver:
             self.expect(worst <= limit, "line %d: a key took %.1f ms to show (limit %s)" % (lineno, worst, limit))
         elif c == "print":
             self.report.append(" ".join(a))
+        elif c == "shell":
+            r = subprocess.run(["/bin/sh", "-c", a[0]], capture_output=True, text=True)
+            if r.returncode != 0:
+                raise Fail("shell: %r exited %d: %s" % (a[0], r.returncode, r.stderr.strip()[-300:]))
         else:
             raise Fail("unknown command " + c)
 
 
 # Commands whose last argument is text, taken as written (spaces, quotes and
 # backslashes included): the words before it split on spaces.
-TEXT_ARGS = {"type": 0, "paste": 0, "expect-text": 0, "expect-no-text": 0, "print": 0, "click-text": 0,
+TEXT_ARGS = {"type": 0, "paste": 0, "expect-text": 0, "expect-no-text": 0, "print": 0, "click-text": 0, "shell": 0,
              "expect-line": 1}
 
 
