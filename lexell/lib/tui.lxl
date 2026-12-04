@@ -1,0 +1,1505 @@
+// tui: the screen of a full-screen terminal program, drawn in immediate
+// mode. Each frame draws the whole UI into a grid of cells; render then
+// compares it with the frame before and writes only what changed, inside
+// synchronized output so the terminal never shows half a frame.
+//
+//     var scr = tui.newScreen(size.cols, size.rows)
+//     let theme = tui.systemTheme(&colors)                // or loadTheme(json)
+//     scr.clear(tui.Style.of(theme.text, theme.background))
+//     scr.put(1, 0, "hello", tui.Style.fg(theme.primary).bold())
+//     scr.box(tui.Rect{x: 0, y: 1, w: 20, h: 5}, tui.Border.Rounded, tui.Style.fg(theme.border))
+//     term.write(scr.render())                            // the changed cells only
+//
+// A cell holds one grapheme cluster (a base character and the marks,
+// variation selectors and ZWJ parts that join it), its display width and
+// its style. A wide character takes two cells: the second is a
+// continuation that render skips. Graphemes of up to 7 UTF-8 bytes are
+// packed into the cell itself and longer ones (flags, ZWJ emoji) go in a
+// small pool per buffer, so drawing allocates nothing per cell.
+//
+// Also here: Rgb colours with a "default" (the terminal's own), Style, Rect
+// for layout (split, inset, centre: no flexbox), alpha blending for the
+// dimmed backdrop behind a dialog, the Theme of named colour tokens, the
+// "system" theme derived from the terminal's colours as OpenCode derives
+// it, and a loader for OpenCode's theme JSON (defs plus dark/light tokens).
+import "term"
+import "strings"
+import "unicode_width" as uw
+import "json"
+
+// ---------------------------------------------------------------- colours
+
+// A 24-bit colour 0xRRGGBB, or the terminal's default colour (v = -1).
+pub type Rgb = value record {
+    pub v: int
+}
+
+// The terminal's own foreground or background, whichever place it is used in.
+pub const DEFAULT: Rgb = Rgb{v: -1}
+
+pub fn rgb(r: int, g: int, b: int): Rgb { return Rgb{v: (clamp8(r) << 16) | (clamp8(g) << 8) | clamp8(b)} }
+
+fn clamp8(x: int): int { return if x < 0 { 0 } else if x > 255 { 255 } else { x } }
+
+// "#rrggbb" or "#rgb" (an alpha part "#rrggbbaa" is dropped); None for
+// anything else.
+pub fn hex(s: &str): Option[Rgb] {
+    let a = hexAlpha(s)
+    if a.alpha < 0 { return None }
+    return Some(a.color)
+}
+
+// A colour with its alpha (255 opaque), as theme files write them; alpha
+// is -1 when the text is not a colour.
+type Alpha = value record { color: Rgb; alpha: int }
+
+fn hexAlpha(s: &str): Alpha {
+    let bad = Alpha{color: DEFAULT, alpha: -1}
+    if len(s) < 2 || s[0] != '#' { return bad }
+    var digits: []int = []
+    for i in 1..len(s) {
+        let d = hexDigit(s[i])
+        if d < 0 { return bad }
+        append(mut &digits, d)
+    }
+    let n = len(digits)
+    if n == 3 || n == 4 {
+        let c = rgb(digits[0] * 17, digits[1] * 17, digits[2] * 17)
+        return Alpha{color: c, alpha: if n == 4 { digits[3] * 17 } else { 255 }}
+    }
+    if n == 6 || n == 8 {
+        let c = rgb(digits[0] * 16 + digits[1], digits[2] * 16 + digits[3], digits[4] * 16 + digits[5])
+        return Alpha{color: c, alpha: if n == 8 { digits[6] * 16 + digits[7] } else { 255 }}
+    }
+    return bad
+}
+
+fn hexDigit(c: byte): int {
+    if c >= '0' && c <= '9' { return int(c - '0') }
+    if c >= 'a' && c <= 'f' { return int(c - 'a') + 10 }
+    if c >= 'A' && c <= 'F' { return int(c - 'A') + 10 }
+    return -1
+}
+
+pub fn (c: Rgb) isDefault(): bool { return c.v < 0 }
+pub fn (c: Rgb) r(): int { return (c.v >> 16) & 255 }
+pub fn (c: Rgb) g(): int { return (c.v >> 8) & 255 }
+pub fn (c: Rgb) b(): int { return c.v & 255 }
+
+// "#1e1e2e", or "default".
+pub fn (c: Rgb) toStr(): str { return if c.v < 0 { "default" } else { term.hexRgb(c.v) } }
+
+// over laid on base with alpha 0 (only base) to 255 (only over). Both must
+// be real colours: resolve DEFAULT first (Theme.screenFg and screenBg).
+pub fn mix(base: Rgb, over: Rgb, alpha: int): Rgb {
+    let a = clamp8(alpha)
+    let r = (base.r() * (255 - a) + over.r() * a + 127) / 255
+    let g = (base.g() * (255 - a) + over.g() * a + 127) / 255
+    let b = (base.b() * (255 - a) + over.b() * a + 127) / 255
+    return rgb(r, g, b)
+}
+
+// base moved towards over by pct percent, rounded (OpenCode's tint).
+pub fn tint(base: Rgb, over: Rgb, pct: int): Rgb {
+    let r = (100 * base.r() + (over.r() - base.r()) * pct + 50) / 100
+    let g = (100 * base.g() + (over.g() - base.g()) * pct + 50) / 100
+    let b = (100 * base.b() + (over.b() - base.b()) * pct + 50) / 100
+    return rgb(r, g, b)
+}
+
+// Perceived luminance times 1000, 0 to 255000 (0.299 R + 0.587 G + 0.114 B).
+pub fn (c: Rgb) luma(): int { return 299 * c.r() + 587 * c.g() + 114 * c.b() }
+
+// The xterm colour of an ANSI index: 0-15 the classic palette, 16-231 the
+// 6x6x6 cube, 232-255 the grey ramp.
+pub fn ansiColor(n: int): Rgb {
+    if n < 0 || n > 255 { return rgb(0, 0, 0) }
+    if n < 16 { return Rgb{v: ANSI16[n]} }
+    if n < 232 {
+        let i = n - 16
+        return rgb(cube(i / 36), cube((i / 6) % 6), cube(i % 6))
+    }
+    let g = (n - 232) * 10 + 8
+    return rgb(g, g, g)
+}
+
+fn cube(x: int): int { return if x == 0 { 0 } else { x * 40 + 55 } }
+
+const ANSI16: []int = [0x000000, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xc0c0c0,
+    0x808080, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff]
+
+// ---------------------------------------------------------------- styles
+
+// Attribute bits of a Style.
+pub const BOLD = 1
+pub const DIM = 2
+pub const ITALIC = 4
+pub const UNDERLINE = 8
+pub const REVERSE = 16
+
+// How a cell looks: its colours and attribute bits.
+pub type Style = value record {
+    pub fg: Rgb
+    pub bg: Rgb
+    pub attrs: int
+}
+
+// The terminal's own colours, no attributes.
+pub const PLAIN: Style = Style{fg: Rgb{v: -1}, bg: Rgb{v: -1}, attrs: 0}
+
+pub fn (Style) of(fg: Rgb, bg: Rgb): Style { return Style{fg: fg, bg: bg, attrs: 0} }
+pub fn (Style) fg(c: Rgb): Style { return Style{fg: c, bg: DEFAULT, attrs: 0} }
+pub fn (Style) bg(c: Rgb): Style { return Style{fg: DEFAULT, bg: c, attrs: 0} }
+pub fn (s: Style) withFg(c: Rgb): Style { return Style{fg: c, bg: s.bg, attrs: s.attrs} }
+pub fn (s: Style) withBg(c: Rgb): Style { return Style{fg: s.fg, bg: c, attrs: s.attrs} }
+pub fn (s: Style) with(attrs: int): Style { return Style{fg: s.fg, bg: s.bg, attrs: s.attrs | attrs} }
+pub fn (s: Style) without(attrs: int): Style { return Style{fg: s.fg, bg: s.bg, attrs: s.attrs & ~attrs} }
+pub fn (s: Style) bold(): Style { return s.with(BOLD) }
+pub fn (s: Style) dim(): Style { return s.with(DIM) }
+pub fn (s: Style) italic(): Style { return s.with(ITALIC) }
+pub fn (s: Style) underline(): Style { return s.with(UNDERLINE) }
+pub fn (s: Style) reverse(): Style { return s.with(REVERSE) }
+
+// "fg=#ffffff bg=default bold"
+pub fn (s: Style) toStr(): str {
+    var out = "fg=" + s.fg.toStr() + " bg=" + s.bg.toStr()
+    out += attrNames(s.attrs)
+    return out
+}
+
+fn attrNames(a: int): str {
+    var out = ""
+    if a & BOLD != 0 { out += " bold" }
+    if a & DIM != 0 { out += " dim" }
+    if a & ITALIC != 0 { out += " italic" }
+    if a & UNDERLINE != 0 { out += " underline" }
+    if a & REVERSE != 0 { out += " reverse" }
+    return out
+}
+
+// ---------------------------------------------------------------- graphemes
+
+// The end of the grapheme cluster that starts at byte i of s: a base code
+// point with what joins it (combining marks and other zero-width code
+// points, variation selectors, emoji skin tones, ZWJ and the code point
+// after it, a pair of regional indicators, CR LF). A simplification of
+// UAX #29 that is right for what terminals show.
+pub fn nextGrapheme(s: &str, i: int): int {
+    if i >= len(s) { return len(s) }
+    let c0 = s[i]
+    if c0 < 0x80 {
+        // ASCII is a cluster alone unless a mark follows it (rare): look at the next byte only.
+        if c0 == 0x0d && i + 1 < len(s) && s[i + 1] == 0x0a { return i + 2 }
+        if i + 1 >= len(s) || s[i + 1] < 0x80 { return i + 1 }
+    }
+    let first = strings.decodeAt(s, i)
+    var j = i + first.size
+    if !first.ok { return j }
+    if c0 < 0x20 || c0 == 0x7f { return j }
+    let ri = isRegional(first.rune)
+    var joined = false
+    var count = 1
+    while j < len(s) {
+        let d = strings.decodeAt(s, j)
+        if !d.ok { break }
+        let r = d.rune
+        if joined {
+            joined = false
+            j += d.size
+            count += 1
+            continue
+        }
+        if r == 0x200d {
+            joined = true
+        } else if ri && count == 1 && isRegional(r) {
+            // a flag: two regional indicators
+        } else if !extends(r) {
+            break
+        }
+        j += d.size
+        count += 1
+    }
+    return j
+}
+
+fn isRegional(r: int): bool { return r >= 0x1f1e6 && r <= 0x1f1ff }
+
+// Code points that join the cluster before them.
+fn extends(r: int): bool {
+    if r < 0x300 { return false }
+    if r >= 0x1f3fb && r <= 0x1f3ff { return true }                 // skin tones
+    if r >= 0xfe00 && r <= 0xfe0f { return true }                   // variation selectors
+    if r >= 0xe0020 && r <= 0xe007f { return true }                 // emoji tag sequences
+    return uw.runeWidth(r) == 0 && r != 0xad
+}
+
+// The columns a grapheme cluster takes: 1 or 2 (a zero-width one alone
+// counts 1, so every cluster has a cell). A variation selector 16 makes an
+// emoji presentation, 2 columns; a flag is 2.
+pub fn graphemeWidth(g: &str): int {
+    if len(g) == 0 { return 0 }
+    if g[0] < 0x80 { return 1 }
+    let d = strings.decodeAt(g, 0)
+    if !d.ok { return 1 }
+    var w = uw.runeWidth(d.rune)
+    if w == 0 { w = 1 }
+    if w == 1 && len(g) > d.size {
+        if isRegional(d.rune) { return 2 }
+        if strings.indexOf(g, "\xef\xb8\x8f", d.size) >= 0 { return 2 }
+    }
+    return w
+}
+
+// The display width of s, by grapheme clusters (as the screen lays it out).
+pub fn width(s: &str): int {
+    var w = 0
+    var i = 0
+    while i < len(s) {
+        let c = s[i]
+        if c >= 0x20 && c < 0x7f && (i + 1 >= len(s) || s[i + 1] < 0x80) {
+            w += 1
+            i += 1
+            continue
+        }
+        let e = nextGrapheme(s, i)
+        w += graphemeWidth(s[i..e])
+        i = e
+    }
+    return w
+}
+
+// ---------------------------------------------------------------- cells
+
+// One cell. g packs the grapheme: its UTF-8 bytes in bits 0-55 (up to 7,
+// first byte lowest), its width (1 or 2) in bits 56-57, CONT for the
+// second cell of a wide character, LONG when bits 0-31 index the buffer's
+// pool instead.
+pub type Cell = value record {
+    pub g: int
+    pub style: Style
+}
+
+const W_SHIFT = 56
+const CONT = 1 << 58
+const LONG = 1 << 59
+const BYTES = (1 << 56) - 1
+const BLANK_G = 32 | (1 << 56)
+
+// The columns a cell's grapheme takes (0 for a continuation).
+pub fn (c: Cell) width(): int { return if c.g & CONT != 0 { 0 } else { (c.g >> W_SHIFT) & 3 } }
+pub fn (c: Cell) isCont(): bool { return c.g & CONT != 0 }
+
+fn blank(st: Style): Cell { return Cell{g: BLANK_G, style: st} }
+
+// ---------------------------------------------------------------- rects
+
+// A rectangle of cells: the column and row of its top left, its width and height.
+pub type Rect = value record {
+    pub x: int
+    pub y: int
+    pub w: int
+    pub h: int
+}
+
+// A rectangle cut in two: taken is the part asked for, rest what is left.
+pub type Split = value record {
+    pub taken: Rect
+    pub rest: Rect
+}
+
+pub fn (r: Rect) right(): int { return r.x + r.w }
+pub fn (r: Rect) bottom(): int { return r.y + r.h }
+pub fn (r: Rect) isEmpty(): bool { return r.w <= 0 || r.h <= 0 }
+pub fn (r: Rect) contains(x: int, y: int): bool { return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+fn clampN(n: int, max: int): int { return if n < 0 { 0 } else if n > max { max } else { n } }
+
+// The top n rows (at most all of them), and the rows under them.
+pub fn (r: Rect) splitTop(n: int): Split {
+    let k = clampN(n, r.h)
+    return Split{taken: Rect{x: r.x, y: r.y, w: r.w, h: k}, rest: Rect{x: r.x, y: r.y + k, w: r.w, h: r.h - k}}
+}
+
+pub fn (r: Rect) splitBottom(n: int): Split {
+    let k = clampN(n, r.h)
+    return Split{taken: Rect{x: r.x, y: r.y + r.h - k, w: r.w, h: k}, rest: Rect{x: r.x, y: r.y, w: r.w, h: r.h - k}}
+}
+
+pub fn (r: Rect) splitLeft(n: int): Split {
+    let k = clampN(n, r.w)
+    return Split{taken: Rect{x: r.x, y: r.y, w: k, h: r.h}, rest: Rect{x: r.x + k, y: r.y, w: r.w - k, h: r.h}}
+}
+
+pub fn (r: Rect) splitRight(n: int): Split {
+    let k = clampN(n, r.w)
+    return Split{taken: Rect{x: r.x + r.w - k, y: r.y, w: k, h: r.h}, rest: Rect{x: r.x, y: r.y, w: r.w - k, h: r.h}}
+}
+
+// The rectangle n cells in from every side (never negative in size).
+pub fn (r: Rect) inset(n: int): Rect { return r.insetXY(n, n) }
+
+// dx columns in from the left and right, dy rows from the top and bottom.
+pub fn (r: Rect) insetXY(dx: int, dy: int): Rect {
+    let w = r.w - 2 * dx
+    let h = r.h - 2 * dy
+    return Rect{x: r.x + dx, y: r.y + dy, w: if w < 0 { 0 } else { w }, h: if h < 0 { 0 } else { h }}
+}
+
+// A w by h rectangle centred in r (cut to r's size).
+pub fn (r: Rect) centre(w: int, h: int): Rect {
+    let cw = clampN(w, r.w)
+    let ch = clampN(h, r.h)
+    return Rect{x: r.x + (r.w - cw) / 2, y: r.y + (r.h - ch) / 2, w: cw, h: ch}
+}
+
+// The part of r inside o (empty when they do not meet).
+pub fn (r: Rect) intersect(o: Rect): Rect {
+    let x0 = if r.x > o.x { r.x } else { o.x }
+    let y0 = if r.y > o.y { r.y } else { o.y }
+    let x1 = if r.right() < o.right() { r.right() } else { o.right() }
+    let y1 = if r.bottom() < o.bottom() { r.bottom() } else { o.bottom() }
+    return Rect{x: x0, y: y0, w: if x1 > x0 { x1 - x0 } else { 0 }, h: if y1 > y0 { y1 - y0 } else { 0 }}
+}
+
+// The row y of r as a rectangle one row high.
+pub fn (r: Rect) row(y: int): Rect { return Rect{x: r.x, y: r.y + y, w: r.w, h: if y >= 0 && y < r.h { 1 } else { 0 }} }
+
+// ---------------------------------------------------------------- borders
+
+// Box styles: Thin ┌─┐, Rounded ╭─╮ (OpenCode's dialogs and panels), Thick
+// ┏━┓, Double ╔═╗, Rail (only a ▌ down the left side: OpenCode's prompt and
+// messages) and Line (only a ┃ down the left side).
+pub type Border = value closed { Thin; Rounded; Thick; Double; Rail; Line }
+
+// ---------------------------------------------------------------- screen
+
+// The cell grid, double buffered: cells is the frame being drawn, front
+// what the terminal shows. render writes the difference.
+pub type Screen = record {
+    pub cols: int
+    pub rows: int
+    cells: []Cell
+    front: []Cell
+    pool: []str             // graphemes too long for a cell, of cells
+    frontPool: []str
+    out: str                // render's bytes, kept to reuse the buffer
+    full: bool              // the next render rewrites every cell
+    clip: Rect              // drawing outside it does nothing
+    cursorX: int            // -1: hidden
+    cursorY: int
+    cursorShown: bool       // what the terminal has now
+    shownX: int
+    shownY: int
+}
+
+// A screen of cols by rows cells; the first render writes every cell.
+pub fn newScreen(cols: int, rows: int): Screen {
+    let n = cols * rows
+    return Screen{cols: cols, rows: rows, cells: array(n, blank(PLAIN)), front: array(n, blank(PLAIN)), pool: [],
+        frontPool: [], out: "", full: true, clip: Rect{x: 0, y: 0, w: cols, h: rows}, cursorX: -1, cursorY: -1,
+        cursorShown: true, shownX: -1, shownY: -1}
+}
+
+// The whole screen as a rectangle.
+pub fn (s: &Screen) area(): Rect { return Rect{x: 0, y: 0, w: s.cols, h: s.rows} }
+
+// A new size: both buffers are blank, and the next render rewrites every cell.
+pub fn (s: mut &Screen) resize(cols: int, rows: int) {
+    s.cols = cols
+    s.rows = rows
+    s.cells = array(cols * rows, blank(PLAIN))
+    s.front = array(cols * rows, blank(PLAIN))
+    s.pool = []
+    s.frontPool = []
+    s.full = true
+    s.clip = s.area()
+}
+
+// The next render rewrites every cell (after a resize, or Ctrl+L when
+// something else wrote to the terminal).
+pub fn (s: mut &Screen) redrawAll() { s.full = true }
+
+// Drawing is cut to r (and the screen) until the next setClip or clearClip.
+pub fn (s: mut &Screen) setClip(r: Rect) { s.clip = r.intersect(s.area()) }
+
+pub fn (s: mut &Screen) clearClip() { s.clip = s.area() }
+
+pub fn (s: &Screen) getClip(): Rect { return s.clip }
+
+// Shows the terminal's cursor at x, y after the next render (an editor's caret).
+pub fn (s: mut &Screen) setCursor(x: int, y: int) {
+    s.cursorX = x
+    s.cursorY = y
+}
+
+pub fn (s: mut &Screen) hideCursor() { s.cursorX = -1 }
+
+// The cell at x, y (a blank one outside the screen).
+pub fn (s: &Screen) at(x: int, y: int): Cell {
+    if x < 0 || y < 0 || x >= s.cols || y >= s.rows { return blank(PLAIN) }
+    return s.cells[y * s.cols + x]
+}
+
+// The grapheme of the cell at x, y ("" for a continuation).
+pub fn (s: &Screen) text(x: int, y: int): str {
+    let c = s.at(x, y)
+    var out = ""
+    addGrapheme(mut &out, c.g, &s.pool)
+    return out
+}
+
+fn addGrapheme(out: mut &str, g: int, pool: &[]str) {
+    if g & CONT != 0 { return }
+    if g & LONG != 0 {
+        out += pool[g & 0xffffffff]
+        return
+    }
+    var b = g & BYTES
+    while b != 0 {
+        out.addByte(byte(b & 255))
+        b = b >> 8
+    }
+}
+
+// Blanks every cell with style st (spaces), the usual start of a frame.
+pub fn (s: mut &Screen) clear(st: Style) {
+    let c = blank(st)
+    for i in 0..len(s.cells) { s.cells[i] = c }
+    s.pool = []
+    s.cursorX = -1
+}
+
+// Fills r (cut to the clip) with spaces in style st.
+pub fn (s: mut &Screen) fill(r: Rect, st: Style) {
+    let k = r.intersect(s.clip)
+    if k.isEmpty() { return }
+    let c = blank(st)
+    for y in k.y..k.bottom() {
+        s.fixWideEdges(k.x, k.right(), y)
+        let row = y * s.cols
+        for x in k.x..k.right() { s.cells[row + x] = c }
+    }
+}
+
+// Fills r with the grapheme g (one column wide) in style st.
+pub fn (s: mut &Screen) fillWith(r: Rect, g: &str, st: Style) {
+    let k = r.intersect(s.clip)
+    for y in k.y..k.bottom() {
+        for x in k.x..k.right() { s.put(x, y, g, st) }
+    }
+}
+
+// Changes the colours of the cells in r, keeping their text and attributes:
+// fg and bg that are not given (None) stay.
+pub fn (s: mut &Screen) paint(r: Rect, fg: Option[Rgb], bg: Option[Rgb]) {
+    let k = r.intersect(s.clip)
+    for y in k.y..k.bottom() {
+        let row = y * s.cols
+        for x in k.x..k.right() {
+            match fg {
+                Some(c) { s.cells[row + x].style.fg = c }
+                None {}
+            }
+            match bg {
+                Some(c) { s.cells[row + x].style.bg = c }
+                None {}
+            }
+        }
+    }
+}
+
+// Adds attribute bits to the cells in r (REVERSE for a selection, say).
+pub fn (s: mut &Screen) addAttrs(r: Rect, attrs: int) {
+    let k = r.intersect(s.clip)
+    for y in k.y..k.bottom() {
+        let row = y * s.cols
+        for x in k.x..k.right() { s.cells[row + x].style.attrs = s.cells[row + x].style.attrs | attrs }
+    }
+}
+
+// Lays over with alpha (0-255) over every colour in r: OpenCode's dialog
+// backdrop is black at 150. A default colour is first replaced by defFg or
+// defBg, the colours the terminal really shows for it.
+pub fn (s: mut &Screen) blend(r: Rect, over: Rgb, alpha: int, defFg: Rgb, defBg: Rgb) {
+    let k = r.intersect(s.clip)
+    // Most cells share a few colours: remember the last mix of each.
+    var lastFg = -2
+    var lastFgOut = DEFAULT
+    var lastBg = -2
+    var lastBgOut = DEFAULT
+    for y in k.y..k.bottom() {
+        let row = y * s.cols
+        for x in k.x..k.right() {
+            let st = s.cells[row + x].style
+            if st.fg.v != lastFg {
+                lastFg = st.fg.v
+                lastFgOut = mix(if st.fg.isDefault() { defFg } else { st.fg }, over, alpha)
+            }
+            if st.bg.v != lastBg {
+                lastBg = st.bg.v
+                lastBgOut = mix(if st.bg.isDefault() { defBg } else { st.bg }, over, alpha)
+            }
+            s.cells[row + x].style = Style{fg: lastFgOut, bg: lastBgOut, attrs: st.attrs}
+        }
+    }
+}
+
+// Writing over half of a wide character blanks its other half, so no
+// half character is left on the screen. Called for the span x0..x1 of row y.
+fn (s: mut &Screen) fixWideEdges(x0: int, x1: int, y: int) {
+    let row = y * s.cols
+    if x0 > 0 && x0 < s.cols && s.cells[row + x0].g & CONT != 0 {
+        s.cells[row + x0 - 1].g = BLANK_G
+    }
+    if x1 > 0 && x1 < s.cols && s.cells[row + x1].g & CONT != 0 {
+        s.cells[row + x1].g = BLANK_G
+    }
+}
+
+// Writes s at column x of row y in style st, cut to the clip, and gives the
+// column after it (as if nothing were cut). A wide character that does not
+// fit at the clip's edge becomes a space; tabs and other control
+// characters become spaces.
+pub fn (s: mut &Screen) put(x: int, y: int, text: &str, st: Style): int {
+    var cx = x
+    if y < s.clip.y || y >= s.clip.bottom() {
+        return x + width(text)
+    }
+    let left = s.clip.x
+    let right = s.clip.right()
+    let row = y * s.cols
+    var i = 0
+    let n = len(text)
+    while i < n {
+        let c = text[i]
+        // The common case: printable ASCII not followed by a mark.
+        if c >= 0x20 && c < 0x7f && (i + 1 >= n || text[i + 1] < 0x80) {
+            if cx >= left && cx < right {
+                s.cellAt(row, cx)
+                s.cells[row + cx] = Cell{g: int(c) | (1 << W_SHIFT), style: st}
+            }
+            cx += 1
+            i += 1
+            if cx >= right && x < right { i = skipRest(text, i, mut &cx) }
+            continue
+        }
+        let e = nextGrapheme(text, i)
+        let g = text[i..e]
+        i = e
+        if c < 0x20 || c == 0x7f {
+            if cx >= left && cx < right {
+                s.cellAt(row, cx)
+                s.cells[row + cx] = Cell{g: BLANK_G, style: st}
+            }
+            cx += 1
+            continue
+        }
+        let w = graphemeWidth(g)
+        if cx >= left && cx + w <= right {
+            s.cellAt(row, cx)
+            if w == 2 { s.cellAt(row, cx + 1) }
+            s.cells[row + cx] = Cell{g: s.pack(g, w), style: st}
+            if w == 2 { s.cells[row + cx + 1] = Cell{g: CONT, style: st} }
+        } else if cx < right && cx + w > left {
+            // Half outside the clip: spaces for the part inside.
+            for k in cx..cx + w {
+                if k >= left && k < right {
+                    s.cellAt(row, k)
+                    s.cells[row + k] = Cell{g: BLANK_G, style: st}
+                }
+            }
+        }
+        cx += w
+    }
+    return cx
+}
+
+// The columns of what follows i, without drawing it (past the clip).
+fn skipRest(text: &str, i: int, cx: mut &int): int {
+    cx += width(text[i..])
+    return len(text)
+}
+
+// Before cell x of a row is overwritten: if it is one half of a wide
+// character, blank the other half.
+fn (s: mut &Screen) cellAt(row: int, x: int) {
+    let g = s.cells[row + x].g
+    if g & CONT != 0 {
+        if x > 0 { s.cells[row + x - 1].g = BLANK_G }
+    } else if (g >> W_SHIFT) & 3 == 2 && x + 1 < s.cols {
+        s.cells[row + x + 1].g = BLANK_G
+    }
+}
+
+// The packed form of grapheme g of width w.
+fn (s: mut &Screen) pack(g: &str, w: int): int {
+    if len(g) <= 7 {
+        var v = 0
+        var k = len(g) - 1
+        while k >= 0 {
+            v = (v << 8) | int(g[k])
+            k -= 1
+        }
+        return v | (w << W_SHIFT)
+    }
+    append(mut &s.pool, g.clone())
+    return (len(s.pool) - 1) | LONG | (w << W_SHIFT)
+}
+
+// Writes text right-aligned so that it ends at column xEnd; gives the
+// column it starts at.
+pub fn (s: mut &Screen) putRight(xEnd: int, y: int, text: &str, st: Style): int {
+    let x = xEnd - width(text)
+    s.put(x, y, text, st)
+    return x
+}
+
+// Draws a border around r in style st. Rail and Line draw only the left side.
+pub fn (s: mut &Screen) box(r: Rect, b: Border, st: Style) {
+    if r.isEmpty() { return }
+    let parts = match b {
+        Border.Thin { "┌─┐│└┘" }
+        Border.Rounded { "╭─╮│╰╯" }
+        Border.Thick { "┏━┓┃┗┛" }
+        Border.Double { "╔═╗║╚╝" }
+        Border.Rail { "▌" }
+        Border.Line { "┃" }
+    }
+    if b == Border.Rail || b == Border.Line {
+        for y in r.y..r.bottom() { s.put(r.x, y, parts, st) }
+        return
+    }
+    // Every box character here is 3 bytes of UTF-8.
+    let tl = parts[0..3]
+    let hz = parts[3..6]
+    let tr = parts[6..9]
+    let vt = parts[9..12]
+    let bl = parts[12..15]
+    let br = parts[15..18]
+    let x1 = r.right() - 1
+    let y1 = r.bottom() - 1
+    for x in r.x + 1..x1 {
+        s.put(x, r.y, hz, st)
+        if y1 > r.y { s.put(x, y1, hz, st) }
+    }
+    for y in r.y + 1..y1 {
+        s.put(r.x, y, vt, st)
+        if x1 > r.x { s.put(x1, y, vt, st) }
+    }
+    s.put(r.x, r.y, tl, st)
+    if x1 > r.x { s.put(x1, r.y, tr, st) }
+    if y1 > r.y {
+        s.put(r.x, y1, bl, st)
+        if x1 > r.x { s.put(x1, y1, br, st) }
+    }
+}
+
+// A horizontal line of the border's character across row y from x for w cells.
+pub fn (s: mut &Screen) hline(x: int, y: int, w: int, b: Border, st: Style) {
+    let ch = match b {
+        Border.Thick { "━" }
+        Border.Double { "═" }
+        else { "─" }
+    }
+    for k in x..x + w { s.put(k, y, ch, st) }
+}
+
+// ---------------------------------------------------------------- render
+
+// The bytes that bring the terminal from the last frame to this one: cursor
+// moves, style changes only where the style changes (24-bit colour), the
+// changed cells, and the cursor, all inside synchronized output. Empty when
+// nothing changed. Then this frame becomes the last, and the next is
+// started blank (style PLAIN).
+pub fn (s: mut &Screen) render(): &str {
+    s.out.clear()
+    s.out += term.SYNC_BEGIN
+    if s.cursorShown {
+        s.out += term.CURSOR_HIDE
+    }
+    // Each frame ends with the pen reset, so only the first (or a full redraw) starts unknown.
+    var pen = PLAIN
+    var penKnown = !s.full
+    var curX = -1
+    var curY = -1
+    var wrote = false
+    let cols = s.cols
+    for y in 0..s.rows {
+        let row = y * cols
+        var x = 0
+        while x < cols {
+            let i = row + x
+            let c = s.cells[i]
+            if !s.full && c == s.front[i] && (c.g & LONG == 0 || s.pool[c.g & 0xffffffff] == s.frontPool[s.front[i].g & 0xffffffff]) {
+                x += 1
+                continue
+            }
+            var at = x
+            var cell = c
+            if c.g & CONT != 0 {
+                // The second half of a wide character changed alone: write the character again.
+                if x == 0 || s.cells[i - 1].g & CONT != 0 || (s.cells[i - 1].g >> W_SHIFT) & 3 != 2 {
+                    cell = blank(c.style)
+                } else {
+                    at = x - 1
+                    cell = s.cells[i - 1]
+                }
+            }
+            if curY != y || curX != at {
+                if curY == y && at > curX && at - curX <= 3 && s.sameRun(row, curX, at, pen) {
+                    // A short gap in the pen's style: writing the cells again is shorter than a move.
+                    for k in curX..at { addGrapheme(mut &s.out, s.cells[row + k].g, &s.pool) }
+                } else if curY == y && at > curX {
+                    s.out += "\x1b["
+                    s.out.addInt(at - curX)
+                    s.out.addByte('C')
+                } else {
+                    term.addMoveTo(mut &s.out, at, y)
+                }
+            }
+            if !penKnown || cell.style != pen {
+                addSgr(mut &s.out, pen, cell.style, penKnown)
+                pen = cell.style
+                penKnown = true
+            }
+            addGrapheme(mut &s.out, cell.g, &s.pool)
+            let w = if cell.g & CONT != 0 { 1 } else { (cell.g >> W_SHIFT) & 3 }
+            curX = at + w
+            curY = y
+            if curX >= cols { curY = -1 }                    // pending wrap: the position is unknown
+            wrote = true
+            x = at + w
+        }
+    }
+    let show = s.cursorX >= 0 && s.cursorX < s.cols && s.cursorY >= 0 && s.cursorY < s.rows
+    let moved = show != s.cursorShown || (show && (s.shownX != s.cursorX || s.shownY != s.cursorY))
+    if !wrote && !moved {
+        s.out.clear()
+    } else {
+        if penKnown && pen != PLAIN { s.out += term.SGR_RESET }
+        if show {
+            term.addMoveTo(mut &s.out, s.cursorX, s.cursorY)
+            s.out += term.CURSOR_SHOW
+        }
+        s.out += term.SYNC_END
+    }
+    s.cursorShown = show
+    s.shownX = s.cursorX
+    s.shownY = s.cursorY
+    s.full = false
+    s.cursorX = -1
+    // This frame is now the terminal's; start the next one blank (and with no cursor).
+    let old = replace(mut &s.front, [])
+    s.front = replace(mut &s.cells, old)
+    let oldPool = replace(mut &s.frontPool, [])
+    s.frontPool = replace(mut &s.pool, oldPool)
+    s.pool = []
+    let b = blank(PLAIN)
+    for i in 0..len(s.cells) { s.cells[i] = b }
+    return &s.out
+}
+
+// Whether cells from..to of a row are plain one-column cells of style pen,
+// so the renderer may write them again instead of moving over them.
+fn (s: &Screen) sameRun(row: int, from: int, to: int, pen: Style): bool {
+    for k in from..to {
+        let c = s.cells[row + k]
+        if c.style != pen || c.g & (CONT | LONG) != 0 || (c.g >> W_SHIFT) & 3 != 1 { return false }
+        if c != s.front[row + k] { return false }
+    }
+    return true
+}
+
+// The SGR sequence from style pen to st. Turning an attribute off resets
+// everything first (bold and dim share their "off").
+fn addSgr(out: mut &str, pen: Style, st: Style, known: bool) {
+    var p = pen
+    out += "\x1b["
+    var first = true
+    if !known || p.attrs & ~st.attrs != 0 {
+        out.addByte('0')
+        first = false
+        p = PLAIN
+    }
+    let add = st.attrs & ~p.attrs
+    if add & BOLD != 0 { sgrPart(out, mut &first, "1") }
+    if add & DIM != 0 { sgrPart(out, mut &first, "2") }
+    if add & ITALIC != 0 { sgrPart(out, mut &first, "3") }
+    if add & UNDERLINE != 0 { sgrPart(out, mut &first, "4") }
+    if add & REVERSE != 0 { sgrPart(out, mut &first, "7") }
+    if st.fg != p.fg { sgrColor(out, mut &first, st.fg, "39", "38;2;") }
+    if st.bg != p.bg { sgrColor(out, mut &first, st.bg, "49", "48;2;") }
+    out.addByte('m')
+}
+
+fn sgrPart(out: mut &str, first: mut &bool, code: &str) {
+    if !first { out.addByte(';') }
+    first = false
+    out += code
+}
+
+fn sgrColor(out: mut &str, first: mut &bool, c: Rgb, def: &str, lead: &str) {
+    if c.isDefault() {
+        sgrPart(out, first, def)
+        return
+    }
+    sgrPart(out, first, lead)
+    out.addInt(c.r())
+    out.addByte(';')
+    out.addInt(c.g())
+    out.addByte(';')
+    out.addInt(c.b())
+}
+
+// ---------------------------------------------------------------- dumps
+
+// A colour's name for a dump: a token of the theme with that colour, or its hex.
+pub type ColorName = record {
+    pub color: Rgb
+    pub name: str
+}
+
+// The frame being drawn as text, one line per row with trailing spaces
+// cut, for tests: what the screen would show.
+pub fn (s: &Screen) dumpText(): str {
+    var out = ""
+    for y in 0..s.rows {
+        var line = ""
+        for x in 0..s.cols { addGrapheme(mut &line, s.cells[y * s.cols + x].g, &s.pool) }
+        out += strings.trimRight(&line)
+        out.addByte('\n')
+    }
+    return out
+}
+
+// The text of the frame (dumpText), then a map of its styles: one
+// character per cell naming its style ('.' for the most common one), and a
+// legend that names the colours by the theme's tokens when one has that
+// colour ("a fg=primary bg=backgroundPanel bold"). Golden files of a
+// widget's frame are this text.
+pub fn (s: &Screen) dump(names: &[]ColorName): str {
+    var styles: []Style = []
+    var counts: []int = []
+    for c in s.cells {
+        let k = styleIndex(&styles, c.style)
+        if k < 0 {
+            append(mut &styles, c.style)
+            append(mut &counts, 1)
+        } else {
+            counts[k] += 1
+        }
+    }
+    // The most common style is '.', the others letters in order of appearance.
+    var common = 0
+    for k in 0..len(counts) {
+        if counts[k] > counts[common] { common = k }
+    }
+    let keys = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    var keyOf: []byte = []
+    var next = 0
+    for k in 0..len(styles) {
+        if k == common {
+            append(mut &keyOf, byte('.'))
+        } else {
+            append(mut &keyOf, if next < len(keys) { keys[next] } else { byte('?') })
+            next += 1
+        }
+    }
+    var out = s.dumpText()
+    out += "--\n"
+    for y in 0..s.rows {
+        var line = ""
+        for x in 0..s.cols { line.addByte(keyOf[styleIndex(&styles, s.cells[y * s.cols + x].style)]) }
+        out += strings.trimRight(&strings.replaceAll(&line, ".", " "))
+        out.addByte('\n')
+    }
+    out += "--\n"
+    for k in 0..len(styles) {
+        out.addByte(keyOf[k])
+        out += " fg=" + colorName(names, styles[k].fg) + " bg=" + colorName(names, styles[k].bg)
+        out += attrNames(styles[k].attrs)
+        out.addByte('\n')
+    }
+    return out
+}
+
+fn styleIndex(styles: &[]Style, st: Style): int {
+    for k in 0..len(styles) {
+        if styles[k] == st { return k }
+    }
+    return -1
+}
+
+fn colorName(names: &[]ColorName, c: Rgb): str {
+    if c.isDefault() { return "default" }
+    for n in names {
+        if n.color == c { return n.name.clone() }
+    }
+    return c.toStr()
+}
+
+// ---------------------------------------------------------------- themes
+
+// Named colours for a UI, the tokens of OpenCode's themes. background may
+// be DEFAULT (the terminal's own, as the system theme has it); screenFg and
+// screenBg are always the real colours the terminal shows for DEFAULT, for
+// blending. palette holds at least 8 distinct colours for things that need
+// a colour each (agents).
+pub type Theme = record {
+    pub name: str
+    pub dark: bool
+    pub screenFg: Rgb
+    pub screenBg: Rgb
+    pub palette: []Rgb
+    pub text: Rgb
+    pub textMuted: Rgb
+    pub background: Rgb
+    pub backgroundPanel: Rgb
+    pub backgroundElement: Rgb
+    pub backgroundMenu: Rgb
+    pub border: Rgb
+    pub borderSubtle: Rgb
+    pub borderActive: Rgb
+    pub primary: Rgb
+    pub secondary: Rgb
+    pub accent: Rgb
+    pub error: Rgb
+    pub warning: Rgb
+    pub success: Rgb
+    pub info: Rgb
+    pub selectedListItemText: Rgb
+    pub diffAdded: Rgb
+    pub diffRemoved: Rgb
+    pub diffContext: Rgb
+    pub diffHunkHeader: Rgb
+    pub diffHighlightAdded: Rgb
+    pub diffHighlightRemoved: Rgb
+    pub diffAddedBg: Rgb
+    pub diffRemovedBg: Rgb
+    pub diffContextBg: Rgb
+    pub diffLineNumber: Rgb
+    pub diffAddedLineNumberBg: Rgb
+    pub diffRemovedLineNumberBg: Rgb
+    pub markdownText: Rgb
+    pub markdownHeading: Rgb
+    pub markdownLink: Rgb
+    pub markdownLinkText: Rgb
+    pub markdownCode: Rgb
+    pub markdownBlockQuote: Rgb
+    pub markdownEmph: Rgb
+    pub markdownStrong: Rgb
+    pub markdownHorizontalRule: Rgb
+    pub markdownListItem: Rgb
+    pub markdownListEnumeration: Rgb
+    pub markdownImage: Rgb
+    pub markdownImageText: Rgb
+    pub markdownCodeBlock: Rgb
+    pub syntaxComment: Rgb
+    pub syntaxKeyword: Rgb
+    pub syntaxFunction: Rgb
+    pub syntaxVariable: Rgb
+    pub syntaxString: Rgb
+    pub syntaxNumber: Rgb
+    pub syntaxType: Rgb
+    pub syntaxOperator: Rgb
+    pub syntaxPunctuation: Rgb
+}
+
+// The token names of a Theme, in the order of its fields: OpenCode's names.
+pub const TOKENS: []str = ["text", "textMuted", "background", "backgroundPanel", "backgroundElement",
+    "backgroundMenu", "border", "borderSubtle", "borderActive", "primary", "secondary", "accent", "error",
+    "warning", "success", "info", "selectedListItemText", "diffAdded", "diffRemoved", "diffContext",
+    "diffHunkHeader", "diffHighlightAdded", "diffHighlightRemoved", "diffAddedBg", "diffRemovedBg",
+    "diffContextBg", "diffLineNumber", "diffAddedLineNumberBg", "diffRemovedLineNumberBg", "markdownText",
+    "markdownHeading", "markdownLink", "markdownLinkText", "markdownCode", "markdownBlockQuote", "markdownEmph",
+    "markdownStrong", "markdownHorizontalRule", "markdownListItem", "markdownListEnumeration", "markdownImage",
+    "markdownImageText", "markdownCodeBlock", "syntaxComment", "syntaxKeyword", "syntaxFunction",
+    "syntaxVariable", "syntaxString", "syntaxNumber", "syntaxType", "syntaxOperator", "syntaxPunctuation"]
+
+// The colour of the token named name; None for a name that is not one.
+pub fn (t: &Theme) token(name: &str): Option[Rgb] {
+    return match name {
+        "text" { Some(t.text) }
+        "textMuted" { Some(t.textMuted) }
+        "background" { Some(t.background) }
+        "backgroundPanel" { Some(t.backgroundPanel) }
+        "backgroundElement" { Some(t.backgroundElement) }
+        "backgroundMenu" { Some(t.backgroundMenu) }
+        "border" { Some(t.border) }
+        "borderSubtle" { Some(t.borderSubtle) }
+        "borderActive" { Some(t.borderActive) }
+        "primary" { Some(t.primary) }
+        "secondary" { Some(t.secondary) }
+        "accent" { Some(t.accent) }
+        "error" { Some(t.error) }
+        "warning" { Some(t.warning) }
+        "success" { Some(t.success) }
+        "info" { Some(t.info) }
+        "selectedListItemText" { Some(t.selectedListItemText) }
+        "diffAdded" { Some(t.diffAdded) }
+        "diffRemoved" { Some(t.diffRemoved) }
+        "diffContext" { Some(t.diffContext) }
+        "diffHunkHeader" { Some(t.diffHunkHeader) }
+        "diffHighlightAdded" { Some(t.diffHighlightAdded) }
+        "diffHighlightRemoved" { Some(t.diffHighlightRemoved) }
+        "diffAddedBg" { Some(t.diffAddedBg) }
+        "diffRemovedBg" { Some(t.diffRemovedBg) }
+        "diffContextBg" { Some(t.diffContextBg) }
+        "diffLineNumber" { Some(t.diffLineNumber) }
+        "diffAddedLineNumberBg" { Some(t.diffAddedLineNumberBg) }
+        "diffRemovedLineNumberBg" { Some(t.diffRemovedLineNumberBg) }
+        "markdownText" { Some(t.markdownText) }
+        "markdownHeading" { Some(t.markdownHeading) }
+        "markdownLink" { Some(t.markdownLink) }
+        "markdownLinkText" { Some(t.markdownLinkText) }
+        "markdownCode" { Some(t.markdownCode) }
+        "markdownBlockQuote" { Some(t.markdownBlockQuote) }
+        "markdownEmph" { Some(t.markdownEmph) }
+        "markdownStrong" { Some(t.markdownStrong) }
+        "markdownHorizontalRule" { Some(t.markdownHorizontalRule) }
+        "markdownListItem" { Some(t.markdownListItem) }
+        "markdownListEnumeration" { Some(t.markdownListEnumeration) }
+        "markdownImage" { Some(t.markdownImage) }
+        "markdownImageText" { Some(t.markdownImageText) }
+        "markdownCodeBlock" { Some(t.markdownCodeBlock) }
+        "syntaxComment" { Some(t.syntaxComment) }
+        "syntaxKeyword" { Some(t.syntaxKeyword) }
+        "syntaxFunction" { Some(t.syntaxFunction) }
+        "syntaxVariable" { Some(t.syntaxVariable) }
+        "syntaxString" { Some(t.syntaxString) }
+        "syntaxNumber" { Some(t.syntaxNumber) }
+        "syntaxType" { Some(t.syntaxType) }
+        "syntaxOperator" { Some(t.syntaxOperator) }
+        "syntaxPunctuation" { Some(t.syntaxPunctuation) }
+        else { None }
+    }
+}
+
+// Sets the token named name; false for a name that is not one.
+pub fn (t: mut &Theme) setToken(name: &str, c: Rgb): bool {
+    match name {
+        "text" { t.text = c }
+        "textMuted" { t.textMuted = c }
+        "background" { t.background = c }
+        "backgroundPanel" { t.backgroundPanel = c }
+        "backgroundElement" { t.backgroundElement = c }
+        "backgroundMenu" { t.backgroundMenu = c }
+        "border" { t.border = c }
+        "borderSubtle" { t.borderSubtle = c }
+        "borderActive" { t.borderActive = c }
+        "primary" { t.primary = c }
+        "secondary" { t.secondary = c }
+        "accent" { t.accent = c }
+        "error" { t.error = c }
+        "warning" { t.warning = c }
+        "success" { t.success = c }
+        "info" { t.info = c }
+        "selectedListItemText" { t.selectedListItemText = c }
+        "diffAdded" { t.diffAdded = c }
+        "diffRemoved" { t.diffRemoved = c }
+        "diffContext" { t.diffContext = c }
+        "diffHunkHeader" { t.diffHunkHeader = c }
+        "diffHighlightAdded" { t.diffHighlightAdded = c }
+        "diffHighlightRemoved" { t.diffHighlightRemoved = c }
+        "diffAddedBg" { t.diffAddedBg = c }
+        "diffRemovedBg" { t.diffRemovedBg = c }
+        "diffContextBg" { t.diffContextBg = c }
+        "diffLineNumber" { t.diffLineNumber = c }
+        "diffAddedLineNumberBg" { t.diffAddedLineNumberBg = c }
+        "diffRemovedLineNumberBg" { t.diffRemovedLineNumberBg = c }
+        "markdownText" { t.markdownText = c }
+        "markdownHeading" { t.markdownHeading = c }
+        "markdownLink" { t.markdownLink = c }
+        "markdownLinkText" { t.markdownLinkText = c }
+        "markdownCode" { t.markdownCode = c }
+        "markdownBlockQuote" { t.markdownBlockQuote = c }
+        "markdownEmph" { t.markdownEmph = c }
+        "markdownStrong" { t.markdownStrong = c }
+        "markdownHorizontalRule" { t.markdownHorizontalRule = c }
+        "markdownListItem" { t.markdownListItem = c }
+        "markdownListEnumeration" { t.markdownListEnumeration = c }
+        "markdownImage" { t.markdownImage = c }
+        "markdownImageText" { t.markdownImageText = c }
+        "markdownCodeBlock" { t.markdownCodeBlock = c }
+        "syntaxComment" { t.syntaxComment = c }
+        "syntaxKeyword" { t.syntaxKeyword = c }
+        "syntaxFunction" { t.syntaxFunction = c }
+        "syntaxVariable" { t.syntaxVariable = c }
+        "syntaxString" { t.syntaxString = c }
+        "syntaxNumber" { t.syntaxNumber = c }
+        "syntaxType" { t.syntaxType = c }
+        "syntaxOperator" { t.syntaxOperator = c }
+        "syntaxPunctuation" { t.syntaxPunctuation = c }
+        else { return false }
+    }
+    return true
+}
+
+// A theme with every token d: the start that systemTheme and loadTheme fill in.
+fn blankTheme(name: &str, dark: bool, d: Rgb): Theme {
+    return Theme{name: name.clone(), dark: dark, screenFg: d, screenBg: d, palette: [],
+        text: d, textMuted: d, background: d, backgroundPanel: d, backgroundElement: d, backgroundMenu: d,
+        border: d, borderSubtle: d, borderActive: d, primary: d, secondary: d, accent: d, error: d, warning: d,
+        success: d, info: d, selectedListItemText: d, diffAdded: d, diffRemoved: d, diffContext: d,
+        diffHunkHeader: d, diffHighlightAdded: d, diffHighlightRemoved: d, diffAddedBg: d, diffRemovedBg: d,
+        diffContextBg: d, diffLineNumber: d, diffAddedLineNumberBg: d, diffRemovedLineNumberBg: d,
+        markdownText: d, markdownHeading: d, markdownLink: d, markdownLinkText: d, markdownCode: d,
+        markdownBlockQuote: d, markdownEmph: d, markdownStrong: d, markdownHorizontalRule: d,
+        markdownListItem: d, markdownListEnumeration: d, markdownImage: d, markdownImageText: d,
+        markdownCodeBlock: d, syntaxComment: d, syntaxKeyword: d, syntaxFunction: d, syntaxVariable: d,
+        syntaxString: d, syntaxNumber: d, syntaxType: d, syntaxOperator: d, syntaxPunctuation: d}
+}
+
+// The theme's tokens as names for Screen.dump, in TOKENS order (the first
+// token with a colour names it), then the palette as "palette0", ...
+pub fn (t: &Theme) names(): []ColorName {
+    var out: []ColorName = [ColorName{color: t.screenFg, name: "screenFg"}, ColorName{color: t.screenBg, name: "screenBg"}]
+    var tail: []ColorName = []
+    for name in TOKENS {
+        let c = t.token(name).unwrap()
+        if !c.isDefault() { append(mut &tail, ColorName{color: c, name: name.clone()}) }
+    }
+    for i in 0..len(t.palette) { append(mut &tail, ColorName{color: t.palette[i], name: "palette" + i.toStr()}) }
+    // Tokens name colours before the screen's own (screenBg often equals a token).
+    for n in out { append(mut &tail, n) }
+    return tail
+}
+
+// The colour for thing number i (an agent's place in a list): the
+// palette's colours in turn.
+pub fn (t: &Theme) pick(i: int): Rgb {
+    if len(t.palette) == 0 { return t.primary }
+    let k = i % len(t.palette)
+    return t.palette[if k < 0 { k + len(t.palette) } else { k }]
+}
+
+// A real colour for c: the screen's foreground for DEFAULT.
+pub fn (t: &Theme) solidFg(c: Rgb): Rgb { return if c.isDefault() { t.screenFg } else { c } }
+
+// A real colour for c: the screen's background for DEFAULT.
+pub fn (t: &Theme) solidBg(c: Rgb): Rgb { return if c.isDefault() { t.screenBg } else { c } }
+
+// Whether a background colour reads as light (OpenCode's terminalMode).
+pub fn isLight(bg: Rgb): bool { return bg.luma() > 127500 }
+
+// A theme from the terminal's own colours, as OpenCode's "system" theme
+// builds it: the background stays the terminal's (DEFAULT), panels and
+// borders are greys stepped from the background towards the foreground's
+// side, muted text is a grey chosen by the background's luminance, the
+// accents are the ANSI palette's, and the diff backgrounds are the
+// background tinted 22% (14% on a light one) towards green and red.
+pub fn systemTheme(c: &term.Colors): Theme {
+    let bg = if c.bg >= 0 { Rgb{v: c.bg} } else if c.palette[0] >= 0 { Rgb{v: c.palette[0]} } else { rgb(0, 0, 0) }
+    let fg = if c.fg >= 0 { Rgb{v: c.fg} } else if c.palette[7] >= 0 { Rgb{v: c.palette[7]} } else { ansiColor(7) }
+    let dark = !isLight(bg)
+    var t = blankTheme("system", dark, fg)
+    t.screenFg = fg
+    t.screenBg = bg
+    let grays = grayScale(bg, dark)
+    let muted = mutedText(bg, dark)
+    let red = paletteColor(c, 1)
+    let green = paletteColor(c, 2)
+    let yellow = paletteColor(c, 3)
+    let blue = paletteColor(c, 4)
+    let magenta = paletteColor(c, 5)
+    let cyan = paletteColor(c, 6)
+    let pct = if dark { 22 } else { 14 }
+    t.primary = cyan
+    t.secondary = magenta
+    t.accent = cyan
+    t.error = red
+    t.warning = yellow
+    t.success = green
+    t.info = cyan
+    t.text = fg
+    t.textMuted = muted
+    t.selectedListItemText = bg
+    t.background = DEFAULT
+    t.backgroundPanel = grays[2]
+    t.backgroundElement = grays[3]
+    t.backgroundMenu = grays[3]
+    t.borderSubtle = grays[6]
+    t.border = grays[7]
+    t.borderActive = grays[8]
+    t.diffAdded = green
+    t.diffRemoved = red
+    t.diffContext = grays[7]
+    t.diffHunkHeader = grays[7]
+    t.diffHighlightAdded = paletteColor(c, 10)
+    t.diffHighlightRemoved = paletteColor(c, 9)
+    t.diffAddedBg = tint(bg, green, pct)
+    t.diffRemovedBg = tint(bg, red, pct)
+    t.diffContextBg = grays[2]
+    t.diffLineNumber = muted
+    t.diffAddedLineNumberBg = tint(grays[2], green, pct)
+    t.diffRemovedLineNumberBg = tint(grays[2], red, pct)
+    t.markdownText = fg
+    t.markdownHeading = fg
+    t.markdownLink = blue
+    t.markdownLinkText = cyan
+    t.markdownCode = green
+    t.markdownBlockQuote = yellow
+    t.markdownEmph = yellow
+    t.markdownStrong = fg
+    t.markdownHorizontalRule = grays[7]
+    t.markdownListItem = blue
+    t.markdownListEnumeration = cyan
+    t.markdownImage = blue
+    t.markdownImageText = cyan
+    t.markdownCodeBlock = fg
+    t.syntaxComment = muted
+    t.syntaxKeyword = magenta
+    t.syntaxFunction = blue
+    t.syntaxVariable = fg
+    t.syntaxString = green
+    t.syntaxNumber = yellow
+    t.syntaxType = cyan
+    t.syntaxOperator = cyan
+    t.syntaxPunctuation = fg
+    var pal: []Rgb = []
+    for i in [6, 5, 2, 3, 4, 1, 14, 13, 10, 11, 12, 9] { addDistinct(mut &pal, paletteColor(c, i)) }
+    t.palette = fillPalette(pal, fg, bg)
+    return t
+}
+
+fn paletteColor(c: &term.Colors, i: int): Rgb {
+    if i < len(c.palette) && c.palette[i] >= 0 { return Rgb{v: c.palette[i]} }
+    return ansiColor(i)
+}
+
+fn addDistinct(pal: mut &[]Rgb, c: Rgb) {
+    if c.isDefault() { return }
+    for p in pal {
+        if p == c { return }
+    }
+    append(pal, c)
+}
+
+// At least 8 colours: more are made by mixing the first ones with the
+// foreground, then the background.
+fn fillPalette(var pal: []Rgb, fg: Rgb, bg: Rgb): []Rgb {
+    if len(pal) == 0 { append(mut &pal, fg) }
+    var i = 0
+    let n = len(pal)
+    while len(pal) < 8 && i < 4 * n {
+        let base = pal[i % n]
+        let c = if i < n { mix(base, fg, 90) } else if i < 2 * n { mix(base, bg, 90) } else { mix(base, fg, 160) }
+        addDistinct(mut &pal, c)
+        i += 1
+    }
+    return pal
+}
+
+// OpenCode's grey steps 1 to 12 (index 0 is unused) from the background:
+// up to 40% of the way towards white on a dark one, towards black on a
+// light one, keeping the background's hue; plain greys for a black or
+// white background.
+fn grayScale(bg: Rgb, dark: bool): []Rgb {
+    let lum = bg.luma()                                 // luminance times 1000
+    var out: []Rgb = [bg]
+    for i in 1..13 {
+        if dark && lum < 10000 {
+            let g = i * 17 / 2                          // i / 12 * 0.4 * 255
+            append(mut &out, rgb(g, g, g))
+            continue
+        }
+        if !dark && lum > 245000 {
+            let g = (510 - 17 * i) / 2
+            append(mut &out, rgb(g, g, g))
+            continue
+        }
+        // next / lum, with next the luminance i/30 of the way to the end.
+        let num = if dark { 30 * lum + (255000 - lum) * i } else { lum * (30 - i) }
+        let den = 30 * lum
+        append(mut &out, rgb(bg.r() * num / den, bg.g() * num / den, bg.b() * num / den))
+    }
+    return out
+}
+
+// OpenCode's muted text grey for a background.
+fn mutedText(bg: Rgb, dark: bool): Rgb {
+    let lum = bg.luma()
+    if dark {
+        var g = if lum < 10000 { 180 } else { 160 + lum * 3 / 10000 }
+        if g > 200 { g = 200 }
+        return rgb(g, g, g)
+    }
+    var g = if lum > 245000 { 75 } else { (1000000 - (255000 - lum) * 2) / 10000 }
+    if g < 60 { g = 60 }
+    return rgb(g, g, g)
+}
+
+// The theme used when the terminal does not tell its colours: the system
+// theme of a plain dark or light terminal.
+pub fn defaultTheme(dark: bool): Theme {
+    var c = term.Colors{fg: 0xd4d4d4, bg: 0x1b1b1f, palette: [0x1b1b1f, 0xe5676b, 0x86c46a, 0xd9b45b, 0x5d9be0,
+        0xc27ad6, 0x4fb5c0, 0xc6c6c6, 0x5a5a60, 0xff8287, 0xa2dc85, 0xf0cc75, 0x7fb4f2, 0xd996ea, 0x6dd0da, 0xffffff]}
+    if !dark {
+        c = term.Colors{fg: 0x24292f, bg: 0xfbfbfa, palette: [0x24292f, 0xc4313b, 0x2f8a3e, 0x9a6b00, 0x2a62c9,
+            0x8a3fb8, 0x1b7f8c, 0x6e7781, 0x8c959f, 0xe0454f, 0x3fa452, 0xb98300, 0x3d7bea, 0xa456d2, 0x2496a5, 0xfbfbfa]}
+    }
+    var t = systemTheme(&c)
+    t.name = if dark { "dark" } else { "light" }
+    return t
+}
+
+// Why a theme file could not be used.
+pub type ThemeError = closed {
+    Parse(str)          // not JSON, or no "theme" object
+    Missing(str)        // a colour refers to a name that is in neither defs nor theme
+    Cycle(str)          // names that refer to each other
+    BadColor(str)       // a value that is not a colour
+}
+
+pub fn (e: &ThemeError) toStr(): str {
+    return match e {
+        ThemeError.Parse(m) { "theme: " + m }
+        ThemeError.Missing(n) { "theme: no colour named " + n }
+        ThemeError.Cycle(n) { "theme: colours refer to each other at " + n }
+        ThemeError.BadColor(v) { "theme: not a colour: " + v }
+    }
+}
+
+// A theme from OpenCode's theme JSON: "defs" (named colours) and "theme"
+// (each token a colour, a def's or another token's name, an ANSI index, or
+// {"dark": ..., "light": ...}). dark picks the side; c is the terminal's
+// colours, for ANSI indexes and the background behind "transparent" and
+// colours with alpha (#rrggbbaa, laid over the theme's background). Tokens
+// the file leaves out are derived from the others as OpenCode does
+// (backgroundMenu from backgroundElement, selectedListItemText from
+// background) or from the nearest base token.
+pub fn loadTheme(text: &str, name: &str, dark: bool, c: &term.Colors): Result[Theme, ThemeError] {
+    let root = match json.parse(text) {
+        Ok(j) { j }
+        Err(e) { return Err(ThemeError.Parse(e.toStr())) }
+    }
+    let th = match root.get("theme") {
+        Some(j) { j.clone() }
+        None { return Err(ThemeError.Parse("no \"theme\" object")) }
+    }
+    if !th.isObject() { return Err(ThemeError.Parse("no \"theme\" object")) }
+    let defs = match root.get("defs") {
+        Some(j) { j.clone() }
+        None { json.object() }
+    }
+    let r = Resolver{defs: defs, theme: th, dark: dark, palette: c.palette.clone()}
+    let termBg = if c.bg >= 0 { Rgb{v: c.bg} } else if dark { rgb(0, 0, 0) } else { rgb(255, 255, 255) }
+    let termFg = if c.fg >= 0 { Rgb{v: c.fg} } else if dark { rgb(255, 255, 255) } else { rgb(0, 0, 0) }
+    var t = blankTheme(name, dark, DEFAULT)
+    t.screenBg = termBg
+    t.screenFg = termFg
+    var have: []bool = array(len(TOKENS), false)
+    // The background first: colours with alpha are laid over it.
+    var base = termBg
+    if r.theme.has("background") {
+        let a = try r.resolve("background", 0)
+        t.background = a.color
+        if !a.color.isDefault() {
+            base = if a.alpha < 255 { mix(termBg, a.color, a.alpha) } else { a.color }
+            t.background = base
+            t.screenBg = base
+        }
+        have[2] = true
+    }
+    for k in 0..len(TOKENS) {
+        if k == 2 || !r.theme.has(TOKENS[k]) { continue }
+        let a = try r.resolve(TOKENS[k], 0)
+        var col = a.color
+        if !col.isDefault() && a.alpha < 255 { col = mix(base, col, a.alpha) }
+        t.setToken(TOKENS[k], col)
+        have[k] = true
+    }
+    if !have[0] { return Err(ThemeError.Missing("text")) }
+    if !t.text.isDefault() { t.screenFg = t.text }
+    // Derive what is missing, each from a token that comes before it here.
+    var f = 0
+    while f < len(FALLBACKS) {
+        let k = tokenIndex(FALLBACKS[f])
+        if !have[k] {
+            let from = t.token(FALLBACKS[f + 1]).unwrap()
+            t.setToken(FALLBACKS[f], from)
+            have[k] = true
+        }
+        f += 2
+    }
+    var pal: []Rgb = []
+    for n in ["secondary", "accent", "success", "warning", "primary", "error", "info", "syntaxFunction",
+        "syntaxType", "markdownLink", "syntaxKeyword", "syntaxString", "syntaxNumber"] {
+        addDistinct(mut &pal, t.token(n).unwrap())
+    }
+    t.palette = fillPalette(pal, t.screenFg, t.screenBg)
+    return Ok(t)
+}
+
+fn tokenIndex(name: &str): int {
+    for k in 0..len(TOKENS) {
+        if TOKENS[k] == name { return k }
+    }
+    return -1
+}
+
+// Missing tokens and the tokens they copy, in pairs: each copies one set before it.
+const FALLBACKS: []str = ["textMuted", "text", "primary", "text", "secondary", "primary", "accent", "primary", "error", "primary",
+    "warning", "primary", "success", "primary", "info", "primary", "backgroundPanel", "background",
+    "backgroundElement", "backgroundPanel", "backgroundMenu", "backgroundElement", "selectedListItemText",
+    "background", "border", "textMuted", "borderSubtle", "border", "borderActive", "primary", "diffAdded",
+    "success", "diffRemoved", "error", "diffContext", "textMuted", "diffHunkHeader", "textMuted",
+    "diffHighlightAdded", "diffAdded", "diffHighlightRemoved", "diffRemoved", "diffAddedBg", "backgroundPanel",
+    "diffRemovedBg", "backgroundPanel", "diffContextBg", "backgroundPanel", "diffLineNumber", "textMuted",
+    "diffAddedLineNumberBg", "diffAddedBg", "diffRemovedLineNumberBg", "diffRemovedBg", "markdownText", "text",
+    "markdownHeading", "primary", "markdownLink", "primary", "markdownLinkText", "info", "markdownCode",
+    "success", "markdownBlockQuote", "warning", "markdownEmph", "warning", "markdownStrong", "text",
+    "markdownHorizontalRule", "textMuted", "markdownListItem", "primary", "markdownListEnumeration", "info",
+    "markdownImage", "markdownLink", "markdownImageText", "markdownLinkText", "markdownCodeBlock", "text",
+    "syntaxComment", "textMuted", "syntaxKeyword", "secondary", "syntaxFunction", "primary", "syntaxVariable",
+    "text", "syntaxString", "success", "syntaxNumber", "warning", "syntaxType", "info", "syntaxOperator", "info",
+    "syntaxPunctuation", "text"]
+
+// Resolves theme values: names through defs and the theme, numbers as ANSI
+// colours, {dark, light} by side.
+type Resolver = record {
+    defs: json.Json
+    theme: json.Json
+    dark: bool
+    palette: []int
+}
+
+fn (r: &Resolver) resolve(token: &str, depth: int): Result[Alpha, ThemeError] {
+    let v = r.theme.field(token)
+    return r.value(&v, token, depth)
+}
+
+fn (r: &Resolver) value(v: &json.Json, at: &str, depth: int): Result[Alpha, ThemeError] {
+    if depth > 16 { return Err(ThemeError.Cycle(at.clone())) }
+    if v.isObject() {
+        let side = v.field(if r.dark { "dark" } else { "light" })
+        if side.isNull() { return Err(ThemeError.BadColor(at.clone())) }
+        return r.value(&side, at, depth + 1)
+    }
+    match v.asInt() {
+        Some(n) {
+            if n >= 0 && n < len(r.palette) && r.palette[n] >= 0 { return Ok(Alpha{color: Rgb{v: r.palette[n]}, alpha: 255}) }
+            return Ok(Alpha{color: ansiColor(n), alpha: 255})
+        }
+        None {}
+    }
+    let s = match v.asStr() {
+        Some(x) { x }
+        None { return Err(ThemeError.BadColor(at.clone())) }
+    }
+    if s == "transparent" || s == "none" { return Ok(Alpha{color: DEFAULT, alpha: 255}) }
+    if len(s) > 0 && s[0] == '#' {
+        let a = hexAlpha(&s)
+        if a.alpha < 0 { return Err(ThemeError.BadColor(s)) }
+        return Ok(a)
+    }
+    if r.defs.has(&s) {
+        let d = r.defs.field(&s)
+        return r.value(&d, &s, depth + 1)
+    }
+    if r.theme.has(&s) {
+        let d = r.theme.field(&s)
+        return r.value(&d, &s, depth + 1)
+    }
+    return Err(ThemeError.Missing(s))
+}
