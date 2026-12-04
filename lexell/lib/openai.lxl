@@ -1,0 +1,426 @@
+// openai: a client for OpenAI-compatible Chat Completions, for tasks: one
+// streamed reply at a time, as server-sent events, from any server that
+// speaks the protocol (OpenAI, DeepSeek, llama.cpp, vLLM, Shifter).
+//
+//     let c = openai.newClient(openai.config("https://api.deepseek.com", &key))
+//     let msgs: []openai.Message = [openai.user("Say hi")]
+//     var st = try c.stream("deepseek-flash", &msgs, &[], &[], 0)
+//     while true {
+//         match try st.next() {
+//             Some(d) { match d { openai.Delta.Text(t) { print(t) } else {} } }
+//             None { break }
+//         }
+//     }
+//
+// The request body is written straight from the borrowed messages, with no
+// JSON tree. Deltas come as they are parsed: text, reasoning (the field the
+// server uses for it, reasoning_content by default), pieces of tool calls,
+// usage and the finish reason. Options.timeoutMs of http does not apply:
+// connectTimeoutMs bounds the time to the reply's head, and idleTimeoutMs
+// the longest silence between bytes of the stream, however long it runs.
+import "http"
+import "json"
+import "sse"
+import "task"
+
+// Where to send requests and how long to wait.
+pub type Config = record {
+    pub baseUrl: str           // up to the API root: "https://api.deepseek.com", "http://127.0.0.1:8000/v1"
+    pub apiKey: str            // sent as a bearer token; "" sends none
+    pub reasoningField: str    // the delta and message field for reasoning text
+    pub connectTimeoutMs: int  // until the reply head has arrived
+    pub idleTimeoutMs: int     // the longest gap between bytes of a streamed reply
+}
+
+// baseUrl and apiKey with reasoning_content, 60 s to the head and 120 s of silence.
+pub fn config(baseUrl: &str, apiKey: &str): Config {
+    var b = baseUrl.clone()
+    while len(b) > 0 && b[len(b) - 1] == '/' { b = b[0..len(b) - 1].clone() }
+    return Config{baseUrl: b, apiKey: apiKey.clone(), reasoningField: "reasoning_content",
+        connectTimeoutMs: 60000, idleTimeoutMs: 120000}
+}
+
+// What went wrong.
+pub type Kind = value closed { Http; Status; Protocol; Idle; Cancelled }
+
+pub fn (k: Kind) toStr(): str {
+    return match k {
+        Kind.Http { "http" }
+        Kind.Status { "status" }
+        Kind.Protocol { "protocol" }
+        Kind.Idle { "idle" }
+        Kind.Cancelled { "cancelled" }
+    }
+}
+
+// An error: its kind, the HTTP status for Status (else 0), and a message
+// (for Status, the server's own message when it sent one).
+pub type Error = record {
+    pub kind: Kind
+    pub status: int
+    pub msg: str
+}
+
+// "openai: status 401: Authentication Fails"
+pub fn (e: &Error) toStr(): str {
+    if e.kind == Kind.Status { return "openai: status " + e.status.toStr() + ": " + e.msg }
+    return "openai: " + e.kind.toStr() + ": " + e.msg
+}
+
+// One call of a tool the model asked for, or one before it, sent back.
+pub type ToolCall = record {
+    pub id: str
+    pub name: str
+    pub arguments: str     // JSON text, as the model wrote it
+}
+
+// One message of the conversation. role is system, user, assistant or tool;
+// a tool message answers the call toolCallId. reasoning is sent back on an
+// assistant message only when it is not "" (servers differ on whether they
+// want it).
+pub type Message = record {
+    pub role: str
+    pub content: str
+    pub reasoning: str
+    pub toolCalls: []ToolCall
+    pub toolCallId: str
+}
+
+pub fn system(text: &str): Message { return msg("system", text) }
+pub fn user(text: &str): Message { return msg("user", text) }
+pub fn assistant(text: &str): Message { return msg("assistant", text) }
+
+// The result of the tool call id.
+pub fn toolResult(id: &str, text: &str): Message {
+    var m = msg("tool", text)
+    m.toolCallId = id.clone()
+    return m
+}
+
+fn msg(role: &str, text: &str): Message {
+    return Message{role: role.clone(), content: text.clone(), reasoning: "", toolCalls: [], toolCallId: ""}
+}
+
+// A tool the model may call: parameters is its JSON Schema, as text.
+pub type Tool = record {
+    pub name: str
+    pub description: str
+    pub parameters: str
+}
+
+// An extra field of the request body: its name and its value as JSON text
+// ("0.6", "true", "\"high\""), written as given (temperature, top_p,
+// top_k, min_p, enable_thinking, reasoning_effort, ...).
+pub type Param = record {
+    pub name: str
+    pub json: str
+}
+
+// What a streamed reply gives, piece by piece.
+pub type Delta = closed {
+    Text(str)
+    Reasoning(str)
+    // A piece of tool call number index: id and name come with its first piece, arguments in pieces.
+    ToolCall { index: int; id: str; name: str; arguments: str }
+    // Tokens of the request and the reply (cached: of the input; reasoning: of the output).
+    Usage { input: int; output: int; cached: int; reasoning: int }
+    Finish(str)            // the finish reason: stop, length, tool_calls, ...
+}
+
+pub type Client = record {
+    cfg: Config
+    hc: http.Client
+}
+
+pub fn newClient(cfg: Config): Client {
+    var o = http.defaults()
+    o.timeoutMs = 0
+    o.maxBody = 64 << 20
+    return Client{cfg: cfg, hc: http.newClient(o)}
+}
+
+pub fn (c: &Client) cfg(): &Config { return &c.cfg }
+
+// A reply being streamed: call next until it gives None.
+pub type Stream = record {
+    resp: http.Response
+    dec: sse.Decoder
+    buf: []byte
+    pending: []Delta
+    pi: int
+    done: bool
+    idleMs: int
+    reasoningField: str
+}
+
+// Starts a streamed completion of messages by model, offering tools, with
+// params added to the body and max_tokens when maxTokens > 0. Gives the
+// stream once the reply's head has arrived with status 200.
+pub fn (c: &Client) stream(model: &str, messages: &[Message], tools: &[Tool], params: &[Param],
+        maxTokens: int): Result[Stream, Error] {
+    var rq = http.request("POST", c.cfg.baseUrl + "/chat/completions")
+    rq.header("Content-Type", "application/json")
+    rq.header("Accept", "text/event-stream")
+    if len(c.cfg.apiKey) > 0 { rq.header("Authorization", "Bearer " + c.cfg.apiKey) }
+    rq.body = requestBody(&c.cfg, model, messages, tools, params, maxTokens)
+    let sent = task.within(c.cfg.connectTimeoutMs, fn(): Result[http.Response, http.Error] {
+        return c.hc.send(&rq)
+    })
+    var resp = match sent {
+        Ok(r) { r }
+        Err(e) { return Err(fromHttp(&e)) }
+    }
+    if resp.status != 200 {
+        let status = resp.status
+        let text = resp.text().unwrapOr("")
+        return Err(Error{kind: Kind.Status, status: status, msg: serverMessage(&text)})
+    }
+    return Ok(Stream{resp: resp, dec: sse.newDecoder(), buf: array(16384, byte(0)), pending: [], pi: 0,
+        done: false, idleMs: c.cfg.idleTimeoutMs, reasoningField: c.cfg.reasoningField.clone()})
+}
+
+// The next piece of the reply, or None at its end.
+pub fn (s: mut &Stream) next(): Result[Option[Delta], Error] {
+    while true {
+        if s.pi < len(s.pending) {
+            let d = replace(mut &s.pending[s.pi], Delta.Text(""))
+            s.pi += 1
+            return Ok(Some(d))
+        }
+        if s.pi > 0 {
+            s.pending = []
+            s.pi = 0
+        }
+        if s.done { return Ok(None) }
+        match s.dec.next() {
+            Some(ev) {
+                try s.event(&ev.data)
+                continue
+            }
+            None {}
+        }
+        let n = try s.fill()
+        if n == 0 {
+            // The body ended without [DONE]: whatever was complete has been given.
+            s.done = true
+        }
+    }
+    return Ok(None)
+}
+
+// Reads the next bytes of the body into the decoder, waiting at most idleMs.
+fn (s: mut &Stream) fill(): Result[int, Error] {
+    let got = task.within(s.idleMs, fn(): Result[int, http.Error] { return s.resp.read(mut &s.buf) })
+    match got {
+        Ok(n) {
+            if n > 0 { s.dec.push(strFromBytes(&s.buf[0..n])) }
+            return Ok(n)
+        }
+        Err(e) {
+            if e.kind == http.Kind.Timeout {
+                return Err(Error{kind: Kind.Idle, status: 0, msg: "no bytes for " + s.idleMs.toStr() + " ms"})
+            }
+            return Err(fromHttp(&e))
+        }
+    }
+}
+
+// Turns one event's data into deltas on s.pending.
+fn (s: mut &Stream) event(data: &str): Result[Unit, Error] {
+    if data == "[DONE]" {
+        s.done = true
+        return Ok(Unit{})
+    }
+    let j = match json.parse(data) {
+        Ok(v) { v }
+        Err(e) { return Err(Error{kind: Kind.Protocol, status: 0, msg: "bad event: " + e.toStr()}) }
+    }
+    match j.get("error") {
+        Some(e) { return Err(Error{kind: Kind.Protocol, status: 0, msg: errorText(e)}) }
+        None {}
+    }
+    match j.get("choices") {
+        Some(cs) {
+            if cs.size() > 0 {
+                let c0 = cs.at(0).unwrap()
+                match c0.get("delta") {
+                    Some(d) { s.delta(d) }
+                    None {}
+                }
+                match c0.get("finish_reason") {
+                    Some(f) {
+                        match f.asStr() {
+                            Some(r) { append(mut &s.pending, Delta.Finish(r)) }
+                            None {}
+                        }
+                    }
+                    None {}
+                }
+            }
+        }
+        None {}
+    }
+    match j.get("usage") {
+        Some(u) { if u.isObject() { append(mut &s.pending, usageOf(u)) } }
+        None {}
+    }
+    return Ok(Unit{})
+}
+
+fn (s: mut &Stream) delta(d: &json.Json) {
+    let r = strField(d, &s.reasoningField)
+    if len(r) > 0 { append(mut &s.pending, Delta.Reasoning(r)) }
+    let t = strField(d, "content")
+    if len(t) > 0 { append(mut &s.pending, Delta.Text(t)) }
+    match d.get("tool_calls") {
+        Some(tcs) {
+            for i in 0..tcs.size() {
+                let tc = tcs.at(i).unwrap()
+                let index = intField(&tc, "index")
+                var name = ""
+                var args = ""
+                match tc.get("function") {
+                    Some(f) {
+                        name = strField(f, "name")
+                        args = strField(f, "arguments")
+                    }
+                    None {}
+                }
+                append(mut &s.pending, Delta.ToolCall{index: index, id: strField(&tc, "id"), name: name, arguments: args})
+            }
+        }
+        None {}
+    }
+}
+
+fn usageOf(u: &json.Json): Delta {
+    var cached = 0
+    match u.get("prompt_tokens_details") {
+        Some(p) { cached = intField(p, "cached_tokens") }
+        None {}
+    }
+    if cached == 0 { cached = intField(u, "prompt_cache_hit_tokens") }    // DeepSeek
+    var reasoning = 0
+    match u.get("completion_tokens_details") {
+        Some(c) { reasoning = intField(c, "reasoning_tokens") }
+        None {}
+    }
+    return Delta.Usage{input: intField(u, "prompt_tokens"), output: intField(u, "completion_tokens"),
+        cached: cached, reasoning: reasoning}
+}
+
+fn strField(j: &json.Json, k: &str): str {
+    return match j.get(k) {
+        Some(v) { v.asStr().unwrapOr("") }
+        None { "" }
+    }
+}
+
+fn intField(j: &json.Json, k: &str): int {
+    return match j.get(k) {
+        Some(v) { v.asInt().unwrapOr(0) }
+        None { 0 }
+    }
+}
+
+// The message of an error object, {"message": ...}, or its JSON text.
+fn errorText(e: &json.Json): str {
+    let m = strField(e, "message")
+    return if len(m) > 0 { m } else { e.toStr() }
+}
+
+// The message in an error reply's body ({"error": {"message": ...}}), else the body itself, cut short.
+fn serverMessage(body: &str): str {
+    match json.parse(body) {
+        Ok(j) {
+            match j.get("error") {
+                Some(e) { return if e.isObject() { errorText(e) } else { e.asStr().unwrapOr(e.toStr()) } }
+                None {}
+            }
+        }
+        Err(_) {}
+    }
+    return if len(body) > 500 { body[0..500].clone() } else { body.clone() }
+}
+
+fn fromHttp(e: &http.Error): Error {
+    let k = if e.kind == http.Kind.Cancelled { Kind.Cancelled } else { Kind.Http }
+    return Error{kind: k, status: 0, msg: e.toStr()}
+}
+
+// The request body: model, stream with usage, messages, tools, max_tokens, then params.
+pub fn requestBody(cfg: &Config, model: &str, messages: &[Message], tools: &[Tool], params: &[Param],
+        maxTokens: int): str {
+    var w = json.newByteWriter(4096)
+    w.writeRaw("{\"model\":")
+    w.writeQuoted(model)
+    w.writeRaw(",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[")
+    for i in 0..len(messages) {
+        if i > 0 { w.writeByte(',') }
+        writeMessage(mut &w, cfg, &messages[i])
+    }
+    w.writeByte(']')
+    if len(tools) > 0 {
+        w.writeRaw(",\"tools\":[")
+        for i in 0..len(tools) {
+            if i > 0 { w.writeByte(',') }
+            w.writeRaw("{\"type\":\"function\",\"function\":{\"name\":")
+            w.writeQuoted(&tools[i].name)
+            w.writeRaw(",\"description\":")
+            w.writeQuoted(&tools[i].description)
+            w.writeRaw(",\"parameters\":")
+            w.writeRaw(&tools[i].parameters)
+            w.writeRaw("}}")
+        }
+        w.writeByte(']')
+    }
+    if maxTokens > 0 {
+        w.writeRaw(",\"max_tokens\":")
+        w.writeInt(maxTokens)
+    }
+    for p in params {
+        w.writeByte(',')
+        w.writeQuoted(&p.name)
+        w.writeByte(':')
+        w.writeRaw(&p.json)
+    }
+    w.writeByte('}')
+    return w.toStr()
+}
+
+fn writeMessage(w: mut &json.ByteWriter, cfg: &Config, m: &Message) {
+    w.writeRaw("{\"role\":")
+    w.writeQuoted(&m.role)
+    w.writeRaw(",\"content\":")
+    if len(m.content) == 0 && len(m.toolCalls) > 0 {
+        w.writeRaw("null")
+    } else {
+        w.writeQuoted(&m.content)
+    }
+    if len(m.reasoning) > 0 {
+        w.writeByte(',')
+        w.writeQuoted(&cfg.reasoningField)
+        w.writeByte(':')
+        w.writeQuoted(&m.reasoning)
+    }
+    if len(m.toolCalls) > 0 {
+        w.writeRaw(",\"tool_calls\":[")
+        for i in 0..len(m.toolCalls) {
+            if i > 0 { w.writeByte(',') }
+            let tc = &m.toolCalls[i]
+            w.writeRaw("{\"id\":")
+            w.writeQuoted(&tc.id)
+            w.writeRaw(",\"type\":\"function\",\"function\":{\"name\":")
+            w.writeQuoted(&tc.name)
+            w.writeRaw(",\"arguments\":")
+            w.writeQuoted(&tc.arguments)
+            w.writeRaw("}}")
+        }
+        w.writeByte(']')
+    }
+    if len(m.toolCallId) > 0 {
+        w.writeRaw(",\"tool_call_id\":")
+        w.writeQuoted(&m.toolCallId)
+    }
+    w.writeByte('}')
+}

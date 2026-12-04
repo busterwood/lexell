@@ -1,0 +1,175 @@
+// lxa_provider: lxa's Provider for OpenAI-compatible Chat Completions
+// servers (Shifter, DeepSeek, llama.cpp, vLLM), over lib/openai. It turns
+// lxa's turns into Chat Completions messages, the stream's deltas into
+// StreamEvents, and collects the whole reply: text, reasoning and tool calls
+// assembled from their pieces.
+import "openai"
+import "proc"
+import "os"
+import "strings"
+import "./lxa_core"
+
+pub type ChatProvider = record {
+    client: openai.Client
+    // Whether reasoning is sent back on earlier assistant messages. DeepSeek
+    // wants it within a tool loop; the caller clears it across user turns.
+    sendReasoning: bool
+}
+
+pub fn chatProvider(baseUrl: &str, apiKey: &str, sendReasoning: bool): ChatProvider {
+    return ChatProvider{client: openai.newClient(openai.config(baseUrl, apiKey)), sendReasoning: sendReasoning}
+}
+
+// A key from a command's output (the first line, trimmed), e.g. secret-tool lookup ...
+pub fn keyFromCommand(argv: &[]str): Result[str, lxa_core.ProviderError] {
+    if len(argv) == 0 { return Err(perr("no key command", 0)) }
+    var rest: []str = []
+    for i in 1..len(argv) { append(mut &rest, argv[i].clone()) }
+    let cmd = proc.command(&argv[0], rest)
+    let out = match proc.output(&cmd) {
+        Ok(o) { o }
+        Err(e) { return Err(perr("key command " + argv[0] + ": " + e.toStr(), 0)) }
+    }
+    if !out.exit.ok() { return Err(perr("key command " + argv[0] + " failed: " + out.exit.toStr(), 0)) }
+    let text = out.stdoutStr()
+    var end = 0
+    while end < len(text) && text[end] != '\n' && text[end] != '\r' { end += 1 }
+    let key = strings.trim(text[0..end])
+    if len(key) == 0 { return Err(perr("key command " + argv[0] + " gave no key", 0)) }
+    return Ok(key)
+}
+
+// The key from the environment variable name when it is set, else from argv.
+pub fn keyFromEnvOr(name: &str, argv: &[]str): Result[str, lxa_core.ProviderError] {
+    match os.env(name) {
+        Some(v) { if len(v) > 0 { return Ok(v) } }
+        None {}
+    }
+    return keyFromCommand(argv)
+}
+
+fn perr(msg: &str, status: int): lxa_core.ProviderError {
+    return lxa_core.ProviderError{msg: msg.clone(), status: status, retryAfterMs: -1}
+}
+
+// A tool call being assembled from its pieces.
+type Pending = record { id: str; name: str; args: str }
+
+pub fn (p: &ChatProvider) stream(model: &str, system: &str, turns: &[lxa_core.Turn],
+        tools: &[lxa_core.ToolSpec], params: &[lxa_core.Param],
+        onEvent: &fn(&lxa_core.StreamEvent)): Result[lxa_core.Reply, lxa_core.ProviderError] {
+    var msgs: []openai.Message = []
+    if len(system) > 0 { append(mut &msgs, openai.system(system)) }
+    for t in turns { appendTurn(mut &msgs, t, p.sendReasoning) }
+    var ts: []openai.Tool = []
+    for t in tools {
+        append(mut &ts, openai.Tool{name: t.name.clone(), description: t.description.clone(), parameters: t.schema.clone()})
+    }
+    var ps: []openai.Param = []
+    for q in params { append(mut &ps, openai.Param{name: q.name.clone(), json: q.json.clone()}) }
+
+    var st = match p.client.stream(model, &msgs, &ts, &ps, 0) {
+        Ok(s) { s }
+        Err(e) { return Err(fromOpenai(&e)) }
+    }
+    var text = ""
+    var reasoning = ""
+    var calls: []Pending = []
+    var usage = lxa_core.Usage{input: 0, output: 0, cached: 0, reasoning: 0}
+    var finish = ""
+    var parts: []lxa_core.Part = []
+    while true {
+        let d = match st.next() {
+            Ok(v) {
+                match v {
+                    Some(x) { x }
+                    None { break }
+                }
+            }
+            Err(e) { return Err(fromOpenai(&e)) }
+        }
+        match d {
+            openai.Delta.Text(t) {
+                // Reasoning that came before this text is a part of its own.
+                if len(reasoning) > 0 { append(mut &parts, lxa_core.Part.Reasoning(replace(mut &reasoning, ""))) }
+                onEvent(&lxa_core.StreamEvent.TextDelta(t.clone()))
+                text += t
+            }
+            openai.Delta.Reasoning(t) {
+                if len(text) > 0 { append(mut &parts, lxa_core.Part.Text(replace(mut &text, ""))) }
+                onEvent(&lxa_core.StreamEvent.ReasoningDelta(t.clone()))
+                reasoning += t
+            }
+            openai.Delta.ToolCall(index, id, name, args) {
+                while len(calls) <= index { append(mut &calls, Pending{id: "", name: "", args: ""}) }
+                if len(id) > 0 { calls[index].id = id.clone() }
+                if len(name) > 0 { calls[index].name = name.clone() }
+                calls[index].args += args
+                onEvent(&lxa_core.StreamEvent.ToolCallDelta{index: index, id: id, name: name, args: args})
+            }
+            openai.Delta.Usage(input, output, cached, reas) {
+                usage = lxa_core.Usage{input: input, output: output, cached: cached, reasoning: reas}
+                onEvent(&lxa_core.StreamEvent.GotUsage(usage))
+            }
+            openai.Delta.Finish(r) {
+                finish = r.clone()
+                onEvent(&lxa_core.StreamEvent.Finished(r))
+            }
+        }
+    }
+    if len(reasoning) > 0 { append(mut &parts, lxa_core.Part.Reasoning(reasoning)) }
+    if len(text) > 0 { append(mut &parts, lxa_core.Part.Text(text)) }
+    for c in calls {
+        append(mut &parts, lxa_core.Part.ToolCall{id: c.id.clone(), name: c.name.clone(), args: c.args.clone()})
+    }
+    return Ok(lxa_core.Reply{parts: parts, usage: usage, finish: finish})
+}
+
+// Adds the Chat Completions messages of one turn: an assistant turn is one
+// message (text, reasoning and its tool calls); each tool result is a tool
+// message; user, note and system parts become user or system messages.
+fn appendTurn(msgs: mut &[]openai.Message, t: &lxa_core.Turn, sendReasoning: bool) {
+    if t.role == lxa_core.Role.Assistant {
+        var m = openai.assistant("")
+        for p in &t.parts {
+            match p {
+                lxa_core.Part.Text(s) { m.content += s }
+                lxa_core.Part.Reasoning(s) { if sendReasoning { m.reasoning += s } }
+                lxa_core.Part.ToolCall(id, name, args) {
+                    append(mut &m.toolCalls, openai.ToolCall{id: id.clone(), name: name.clone(), arguments: args.clone()})
+                }
+                else {}
+            }
+        }
+        append(msgs, m)
+        return
+    }
+    var text = ""
+    for p in &t.parts {
+        match p {
+            lxa_core.Part.ToolResult(id, output, isError) {
+                let body = if isError { "error: " + output } else { output.clone() }
+                append(msgs, openai.toolResult(id, &body))
+            }
+            lxa_core.Part.Text(s) { addPara(mut &text, s) }
+            lxa_core.Part.Message(from, s) { addPara(mut &text, &("[message from " + from + "]\n" + s)) }
+            lxa_core.Part.Summary(s) { addPara(mut &text, &("[summary of earlier work]\n" + s)) }
+            else {}
+        }
+    }
+    if len(text) > 0 {
+        if t.role == lxa_core.Role.System { append(msgs, openai.system(&text)) } else { append(msgs, openai.user(&text)) }
+    }
+}
+
+fn addPara(out: mut &str, s: &str) {
+    if len(out) > 0 { out += "\n\n" }
+    out += s
+}
+
+fn fromOpenai(e: &openai.Error): lxa_core.ProviderError {
+    var retry = -1
+    if e.kind == openai.Kind.Status && (e.status == 429 || e.status >= 500) { retry = 2000 }
+    if e.kind == openai.Kind.Idle || e.kind == openai.Kind.Http { retry = 2000 }
+    return lxa_core.ProviderError{msg: e.toStr(), status: e.status, retryAfterMs: retry}
+}

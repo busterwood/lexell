@@ -1,0 +1,514 @@
+// term: the terminal for full-screen programs, for tasks: raw mode (restored
+// when its value is dropped), the window's size, and keyboard input read
+// as a task and decoded into keys and pastes.
+//
+//     var raw = try term.enterRaw()            // restored at the end of the scope
+//     term.write(term.PASTE_ON + term.KEYS_ON)
+//     var rd = term.newReader()
+//     while true {
+//         match try rd.next() {
+//             term.Input.Press(k) { if k.isCtrl('c') { break } }
+//             term.Input.Paste(text) { ... }
+//             else {}
+//         }
+//     }
+//     term.write(term.KEYS_OFF + term.PASTE_OFF)
+//
+// Decoder is the pure part: bytes in, inputs out, with no terminal, so it is
+// tested by byte sequences. It knows the legacy encodings (control bytes,
+// ESC for Alt, CSI and SS3 cursor and editing keys with xterm modifiers),
+// the kitty keyboard protocol's CSI code;mods u (which tells Shift+Enter
+// from Enter), and bracketed paste. A lone ESC is told from the start of a
+// sequence by time: the Reader flushes it as Escape after ESC_MS of quiet.
+import "task"
+import "strings"
+
+extern "c" fn tcgetattr(fd: i32, t: mut &[]byte): i32
+extern "c" fn tcsetattr(fd: i32, how: i32, t: &[]byte): i32
+extern "c" fn cfmakeraw(t: mut &[]byte)
+extern "c" fn ioctlWinsize(fd: i32, req: int, ws: mut &[]byte): i32 as "ioctl"
+extern "c" fn errno(): int as "lxl_errno"
+extern "c" fn sysRead(fd: int, buf: mut &[byte], n: int): int as "lxl_read"
+extern "c" fn sysWrite(fd: i32, s: &str, n: int): int as "write"
+extern "c" fn rtFdWait(fd: int, dir: int, ms: int, cancellable: bool, w: ptr): int as "lxllib_fd_wait"
+
+const TERMIOS_SIZE = 64      // struct termios is 60 bytes on x86-64 glibc
+const TCSAFLUSH = 2
+const TIOCGWINSZ = 0x5413
+
+// How long a lone ESC waits for the rest of a sequence before it is the Escape key.
+pub const ESC_MS = 25
+
+// Bracketed paste on and off (pastes arrive as Input.Paste, not as keys).
+pub const PASTE_ON = "\x1b[?2004h"
+pub const PASTE_OFF = "\x1b[?2004l"
+// The kitty keyboard protocol's "disambiguate" level pushed and popped:
+// Shift+Enter, Ctrl+I and Tab, Escape and Alt keys become distinct.
+pub const KEYS_ON = "\x1b[>1u"
+pub const KEYS_OFF = "\x1b[<u"
+// The alternate screen (with the cursor saved) and back.
+pub const ALT_ON = "\x1b[?1049h"
+pub const ALT_OFF = "\x1b[?1049l"
+
+// A failed terminal call: what was called and the errno.
+pub type TermError = value record {
+    pub op: str
+    pub errno: int
+}
+
+pub fn (e: &TermError) toStr(): str { return "term: " + e.op + ": errno " + e.errno.toStr() }
+
+// The terminal in raw mode; dropping it puts back the settings it found.
+pub type Raw = record {
+    fd: int
+    saved: []byte
+    active: bool
+}
+
+pub fn (r: mut &Raw) drop() { r.restore() }
+
+// Puts the settings back now (dropping later does nothing more).
+pub fn (r: mut &Raw) restore() {
+    if !r.active { return }
+    r.active = false
+    tcsetattr(i32(r.fd), i32(TCSAFLUSH), &r.saved)
+}
+
+// Raw mode on standard input: no echo, no line editing, no signals from
+// keys (Ctrl+C arrives as a key), no output processing (write "\r\n").
+pub fn enterRaw(): Result[Raw, TermError] {
+    var saved = array(TERMIOS_SIZE, byte(0))
+    if tcgetattr(i32(0), mut &saved) != i32(0) { return Err(TermError{op: "tcgetattr", errno: errno()}) }
+    var raw = saved.clone()
+    cfmakeraw(mut &raw)
+    if tcsetattr(i32(0), i32(TCSAFLUSH), &raw) != i32(0) { return Err(TermError{op: "tcsetattr", errno: errno()}) }
+    return Ok(Raw{fd: 0, saved: saved, active: true})
+}
+
+// The window's size in cells.
+pub type Size = value record {
+    pub cols: int
+    pub rows: int
+}
+
+// The size of the terminal on standard output (or None when it is not one).
+pub fn size(): Option[Size] {
+    var ws = array(8, byte(0))
+    if ioctlWinsize(i32(1), TIOCGWINSZ, mut &ws) != i32(0) { return None }
+    let rows = int(ws[0]) | (int(ws[1]) << 8)
+    let cols = int(ws[2]) | (int(ws[3]) << 8)
+    if rows == 0 || cols == 0 { return None }
+    return Some(Size{cols: cols, rows: rows})
+}
+
+// Writes s to standard output at once (not through print's buffer).
+pub fn write(s: &str) {
+    var off = 0
+    while off < len(s) {
+        let n = sysWrite(i32(1), s[off..], len(s) - off)
+        if n <= 0 { return }
+        off += n
+    }
+}
+
+// Modifier bits of a key.
+pub const SHIFT = 1
+pub const ALT = 2
+pub const CTRL = 4
+pub const SUPER = 8
+
+// Which key: a character (Key.ch) or a named key.
+pub type Code = value closed {
+    Char; Enter; Tab; Backspace; Escape; Up; Down; Left; Right; Home; End; PageUp; PageDown; Insert;
+    Delete; F1; F2; F3; F4; F5; F6; F7; F8; F9; F10; F11; F12
+}
+
+// A key press: the key, its character for Code.Char (a Unicode code point,
+// lower case for Ctrl and Alt letters), and the modifier bits.
+pub type Key = value record {
+    pub code: Code
+    pub ch: int
+    pub mods: int
+}
+
+// Whether k is Ctrl plus the letter c (and nothing else).
+pub fn (k: Key) isCtrl(c: byte): bool { return k.code == Code.Char && k.ch == int(c) && k.mods == CTRL }
+
+// "ctrl+a", "shift+enter", "alt+x", "up", "x", "é"
+pub fn (k: Key) toStr(): str {
+    var s = ""
+    if k.mods & CTRL != 0 { s += "ctrl+" }
+    if k.mods & ALT != 0 { s += "alt+" }
+    if k.mods & SUPER != 0 { s += "super+" }
+    if k.mods & SHIFT != 0 { s += "shift+" }
+    if k.code == Code.Char {
+        if k.ch == 32 { return s + "space" }
+        var c = ""
+        addRune(mut &c, k.ch)
+        return s + c
+    }
+    return s + codeName(k.code)
+}
+
+fn codeName(c: Code): str {
+    return match c {
+        Code.Char { "char" }
+        Code.Enter { "enter" }
+        Code.Tab { "tab" }
+        Code.Backspace { "backspace" }
+        Code.Escape { "escape" }
+        Code.Up { "up" }
+        Code.Down { "down" }
+        Code.Left { "left" }
+        Code.Right { "right" }
+        Code.Home { "home" }
+        Code.End { "end" }
+        Code.PageUp { "pageup" }
+        Code.PageDown { "pagedown" }
+        Code.Insert { "insert" }
+        Code.Delete { "delete" }
+        Code.F1 { "f1" }
+        Code.F2 { "f2" }
+        Code.F3 { "f3" }
+        Code.F4 { "f4" }
+        Code.F5 { "f5" }
+        Code.F6 { "f6" }
+        Code.F7 { "f7" }
+        Code.F8 { "f8" }
+        Code.F9 { "f9" }
+        Code.F10 { "f10" }
+        Code.F11 { "f11" }
+        Code.F12 { "f12" }
+    }
+}
+
+// What the keyboard sent.
+pub type Input = closed {
+    Press(Key)
+    Paste(str)          // the text of a bracketed paste
+    Unknown(str)        // a sequence the decoder does not know, as received
+}
+
+pub fn (i: &Input) toStr(): str {
+    return match i {
+        Input.Press(k) { k.toStr() }
+        Input.Paste(t) { "paste " + len(t).toStr() + " bytes" }
+        Input.Unknown(s) { "unknown " + strings.replaceAll(s, "\x1b", "ESC") }
+    }
+}
+
+fn press(code: Code, ch: int, mods: int): Input { return Input.Press(Key{code: code, ch: ch, mods: mods}) }
+
+// Bytes in, inputs out.
+pub type Decoder = record {
+    buf: str
+    pos: int
+    pasting: bool
+    paste: str
+}
+
+pub fn newDecoder(): Decoder { return Decoder{buf: "", pos: 0, pasting: false, paste: ""} }
+
+// Adds bytes read from the terminal.
+pub fn (d: mut &Decoder) push(bytes: &str) {
+    if d.pos > 0 && d.pos * 2 >= len(d.buf) {
+        d.buf = d.buf[d.pos..].clone()
+        d.pos = 0
+    }
+    d.buf += bytes
+}
+
+// Whether bytes are held that may be the start of a sequence (a lone ESC
+// is one): the reader flushes them after ESC_MS without more input.
+pub fn (d: &Decoder) pending(): bool { return d.pos < len(d.buf) }
+
+// The next whole input, or None until more bytes come.
+pub fn (d: mut &Decoder) next(): Option[Input] {
+    while d.pos < len(d.buf) {
+        if d.pasting {
+            let end = strings.indexOf(&d.buf, "\x1b[201~", d.pos)
+            if end < 0 {
+                // Keep a tail that may be the start of the end marker.
+                var keep = len(d.buf) - 5
+                if keep < d.pos { keep = d.pos }
+                d.paste += d.buf[d.pos..keep]
+                d.pos = keep
+                return None
+            }
+            d.paste += d.buf[d.pos..end]
+            d.pos = end + 6
+            d.pasting = false
+            return Some(Input.Paste(replace(mut &d.paste, "")))
+        }
+        let rest = d.buf[d.pos..]
+        let n = scan(rest)
+        if n == 0 { return None }
+        let seq = rest[0..n].clone()
+        d.pos += n
+        if seq == "\x1b[200~" {
+            d.pasting = true
+            continue
+        }
+        return Some(decode(&seq))
+    }
+    return None
+}
+
+// Gives what is held as if no more bytes will come: a lone ESC is Escape,
+// ESC followed by part of a sequence is Alt plus its first byte, and so on.
+pub fn (d: mut &Decoder) flush(): Option[Input] {
+    if d.pasting || d.pos >= len(d.buf) { return None }
+    let rest = d.buf[d.pos..]
+    if rest[0] == 0x1b {
+        if len(rest) == 1 {
+            d.pos += 1
+            return Some(press(Code.Escape, 0, 0))
+        }
+        // An ESC that started nothing complete: Alt plus the next byte, or the ESC alone.
+        d.pos += 1
+        return Some(press(Code.Escape, 0, 0))
+    }
+    // A cut UTF-8 sequence: give its bytes as unknown.
+    let s = rest.clone()
+    d.pos = len(d.buf)
+    return Some(Input.Unknown(s))
+}
+
+// The length of the first whole input in s, or 0 when it is not complete.
+fn scan(s: &str): int {
+    let c = s[0]
+    if c == 0x1b {
+        if len(s) == 1 { return 0 }
+        let c1 = s[1]
+        if c1 == '[' {
+            // CSI: parameter and intermediate bytes, then a final byte 0x40..0x7e.
+            var i = 2
+            while i < len(s) {
+                let b = s[i]
+                if b >= 0x40 && b <= 0x7e { return i + 1 }
+                if b < 0x20 || b > 0x3f { return i }      // broken: end before the odd byte
+                i += 1
+            }
+            return 0
+        }
+        if c1 == 'O' {
+            if len(s) < 3 { return 0 }
+            return 3
+        }
+        if c1 == 0x1b { return 1 }                         // ESC ESC: the first is Escape
+        // Alt plus a character (UTF-8 too).
+        let w = utf8Len(c1)
+        if len(s) < 1 + w { return 0 }
+        return 1 + w
+    }
+    if c < 0x80 { return 1 }
+    let w = utf8Len(c)
+    if len(s) < w { return 0 }
+    return w
+}
+
+fn utf8Len(c: byte): int {
+    if c < 0x80 { return 1 }
+    if c >= 0xf0 { return 4 }
+    if c >= 0xe0 { return 3 }
+    if c >= 0xc0 { return 2 }
+    return 1
+}
+
+fn decode(seq: &str): Input {
+    let c = seq[0]
+    if c == 0x1b {
+        if len(seq) == 1 { return press(Code.Escape, 0, 0) }
+        if seq[1] == '[' { return csi(seq) }
+        if seq[1] == 'O' { return ss3(seq[2], 0, seq) }
+        // ESC + key: Alt.
+        let inner = decode(seq[1..])
+        return match inner {
+            Input.Press(k) { press(k.code, k.ch, k.mods | ALT) }
+            else { Input.Unknown(seq.clone()) }
+        }
+    }
+    if c == 0x0d || c == 0x0a { return press(Code.Enter, 0, 0) }
+    if c == 0x09 { return press(Code.Tab, 0, 0) }
+    if c == 0x7f || c == 0x08 { return press(Code.Backspace, 0, 0) }
+    if c == 0x00 { return press(Code.Char, 32, CTRL) }
+    if c < 0x20 { return press(Code.Char, int(c) + 96, CTRL) }    // ctrl+a .. ctrl+z, ctrl+[ etc.
+    return press(Code.Char, runeOf(seq), 0)
+}
+
+fn runeOf(s: &str): int {
+    let c = int(s[0])
+    if c < 0x80 || len(s) == 1 { return c }
+    if c >= 0xf0 && len(s) >= 4 {
+        return ((c & 0x07) << 18) | ((int(s[1]) & 0x3f) << 12) | ((int(s[2]) & 0x3f) << 6) | (int(s[3]) & 0x3f)
+    }
+    if c >= 0xe0 && len(s) >= 3 { return ((c & 0x0f) << 12) | ((int(s[1]) & 0x3f) << 6) | (int(s[2]) & 0x3f) }
+    return ((c & 0x1f) << 6) | (int(s[1]) & 0x3f)
+}
+
+fn addRune(out: mut &str, r: int) {
+    if r < 0x80 {
+        out.addByte(byte(r))
+    } else if r < 0x800 {
+        out.addByte(byte(0xc0 | (r >> 6)))
+        out.addByte(byte(0x80 | (r & 0x3f)))
+    } else if r < 0x10000 {
+        out.addByte(byte(0xe0 | (r >> 12)))
+        out.addByte(byte(0x80 | ((r >> 6) & 0x3f)))
+        out.addByte(byte(0x80 | (r & 0x3f)))
+    } else {
+        out.addByte(byte(0xf0 | (r >> 18)))
+        out.addByte(byte(0x80 | ((r >> 12) & 0x3f)))
+        out.addByte(byte(0x80 | ((r >> 6) & 0x3f)))
+        out.addByte(byte(0x80 | (r & 0x3f)))
+    }
+}
+
+// The modifier bits of an xterm or kitty modifier parameter (1 + bits).
+fn modsOf(p: int): int {
+    if p <= 1 { return 0 }
+    return (p - 1) & 0x0f
+}
+
+// "1;5" -> [1, 5]; an empty parameter is 0; sub-parameters after ':' are dropped.
+fn params(s: &str): []int {
+    var out: []int = []
+    var cur = 0
+    var skip = false
+    for i in 0..len(s) {
+        let b = s[i]
+        if b == ';' {
+            append(mut &out, cur)
+            cur = 0
+            skip = false
+        } else if b == ':' {
+            skip = true
+        } else if b >= '0' && b <= '9' && !skip {
+            cur = cur * 10 + int(b - '0')
+        }
+    }
+    append(mut &out, cur)
+    return out
+}
+
+fn csi(seq: &str): Input {
+    let fin = seq[len(seq) - 1]
+    let body = seq[2..len(seq) - 1]
+    if len(body) > 0 && (body[0] == '<' || body[0] == '>' || body[0] == '?' || body[0] == '=') {
+        return Input.Unknown(seq.clone())                          // mouse and replies: not yet
+    }
+    let ps = params(body)
+    let mods = if len(ps) > 1 { modsOf(ps[1]) } else { 0 }
+    if fin == 'u' {
+        // kitty: CSI code ; mods u
+        let code = ps[0]
+        if code == 13 { return press(Code.Enter, 0, mods) }
+        if code == 9 { return press(Code.Tab, 0, mods) }
+        if code == 127 || code == 8 { return press(Code.Backspace, 0, mods) }
+        if code == 27 { return press(Code.Escape, 0, mods) }
+        if code >= 57344 && code <= 63743 { return Input.Unknown(seq.clone()) }   // keypad and lone modifiers
+        // Shift is in the code point already for a printable key without other modifiers.
+        return press(Code.Char, code, mods)
+    }
+    if fin == '~' {
+        let n = ps[0]
+        let code = match n {
+            1, 7 { Code.Home }
+            2 { Code.Insert }
+            3 { Code.Delete }
+            4, 8 { Code.End }
+            5 { Code.PageUp }
+            6 { Code.PageDown }
+            11 { Code.F1 }
+            12 { Code.F2 }
+            13 { Code.F3 }
+            14 { Code.F4 }
+            15 { Code.F5 }
+            17 { Code.F6 }
+            18 { Code.F7 }
+            19 { Code.F8 }
+            20 { Code.F9 }
+            21 { Code.F10 }
+            23 { Code.F11 }
+            24 { Code.F12 }
+            else { Code.Char }
+        }
+        if code == Code.Char { return Input.Unknown(seq.clone()) }
+        return press(code, 0, mods)
+    }
+    if fin == 'Z' { return press(Code.Tab, 0, SHIFT) }
+    return ss3(fin, mods, seq)
+}
+
+// The final byte of CSI 1;m X or SS3 X: cursor keys, Home, End, F1-F4.
+fn ss3(fin: byte, mods: int, seq: &str): Input {
+    let code = match fin {
+        'A' { Code.Up }
+        'B' { Code.Down }
+        'C' { Code.Right }
+        'D' { Code.Left }
+        'H' { Code.Home }
+        'F' { Code.End }
+        'P' { Code.F1 }
+        'Q' { Code.F2 }
+        'R' { Code.F3 }
+        'S' { Code.F4 }
+        'M' { Code.Enter }
+        else { Code.Char }
+    }
+    if code == Code.Char { return Input.Unknown(seq.clone()) }
+    return press(code, 0, mods)
+}
+
+// Reads standard input as a task and decodes it.
+pub type Reader = record {
+    dec: Decoder
+    buf: []byte
+}
+
+pub fn newReader(): Reader { return Reader{dec: newDecoder(), buf: array(4096, byte(0))} }
+
+// Why next stopped: the task was cancelled, its deadline passed, standard
+// input ended, or a read failed (with the errno).
+pub type ReadStop = value closed { Cancelled; Timeout; Eof; Failed(int) }
+
+pub fn (s: ReadStop) toStr(): str {
+    return match s {
+        ReadStop.Cancelled { "cancelled" }
+        ReadStop.Timeout { "timeout" }
+        ReadStop.Eof { "end of input" }
+        ReadStop.Failed(e) { "read failed: errno " + e.toStr() }
+    }
+}
+
+// The next input, parking the task until one comes.
+pub fn (r: mut &Reader) next(w: Where): Result[Input, ReadStop] {
+    while true {
+        match r.dec.next() {
+            Some(i) { return Ok(i) }
+            None {}
+        }
+        // Bytes held may be a lone ESC: wait ESC_MS for more, then flush them.
+        let ms = if r.dec.pending() { ESC_MS } else { -1 }
+        let got = rtFdWait(0, 0, ms, true, w.cstr())
+        if got == 3 && ms > 0 {
+            match r.dec.flush() {
+                Some(i) { return Ok(i) }
+                None {}
+            }
+            continue
+        }
+        if got == 1 { return Err(ReadStop.Cancelled) }
+        if got == 3 { return Err(ReadStop.Timeout) }
+        if got < 0 { return Err(ReadStop.Failed(-got)) }
+        let n = sysRead(0, mut &r.buf, len(r.buf))
+        if n == 0 { return Err(ReadStop.Eof) }
+        if n < 0 {
+            let e = errno()
+            if e != 4 && e != 11 { return Err(ReadStop.Failed(e)) }    // EINTR, EAGAIN: wait again
+            continue
+        }
+        r.dec.push(strFromBytes(&r.buf[0..n]))
+    }
+    return Err(ReadStop.Eof)
+}

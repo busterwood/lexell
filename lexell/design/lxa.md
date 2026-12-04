@@ -1,6 +1,9 @@
 # lxa: a terminal coding agent written in Lexell
 
-Status: proposal, revision 3 (2026-12-04). Nothing built yet. The name is `lxa` (settled).
+Status: revision 3 (2026-12-04). The name is `lxa` (settled). **Stage 0 is done:** `lib/term`
+(raw mode, key decoder, reader), the `sse.Decoder`, `lib/openai` (streaming Chat Completions),
+`cmd/lxa_core.lxl`, `cmd/lxa_provider.lxl`, and `lxa run` / `lxa keys`. `lxa run` streamed
+from DeepSeek V4.1 Flash with no leaks, peaking at 13.6 MB resident; the binary is 745 KB.
 
 ## 1. What we want
 
@@ -62,8 +65,7 @@ the provider's rules:
 - how `body` extras and variants merge into the request
 - how usage and cached tokens are reported
 
-Config lives in `~/.config/lxa/config.json`, in OpenCode's provider, model and variant
-shape. lxa can import the `provider` block of `opencode.json` as it is.
+Config lives in `~/.config/lxa/config.yaml` (section 3.1).
 
 **DeepSeek V4.1 Flash, the test model.** The details below are from OpenCode's cached
 models.dev catalog (`kv` table, key `models-dev:v4:catalog`):
@@ -75,7 +77,78 @@ models.dev catalog (`kv` table, key `models-dev:v4:catalog`):
 Checked on 2026-12-04: `GET https://api.deepseek.com/models` with the keyring key gave HTTP
 200 and the ids `deepseek-flash` and `deepseek-v4-pro`. A stage-0 or stage-1 test run costs a fraction of a cent.
 
-### 3.1 API keys
+### 3.1 The config file
+
+The config is YAML: `~/.config/lxa/config.yaml`, plus an optional `.lxa/config.yaml` in a
+project, whose keys win. The provider/model/variant shape follows `opencode.json`. Only
+what is configured exists: **the model picker lists exactly the providers, models and
+variants in this file.** It is grouped by provider, with favourites and recents (kept in
+the database) on top.
+
+```yaml
+model: shifter/qwen3.6-35b-a3b-sq4:coding   # default: provider/model[:variant]
+small_model: deepseek/deepseek-flash         # session titles, compaction summaries
+
+providers:
+  shifter:
+    name: Shifter (780M)
+    api: chat                     # chat (Chat Completions) | responses | anthropic
+    base_url: http://127.0.0.1:8000/v1
+    reasoning_field: reasoning_content
+    models:
+      qwen3.6-35b-a3b-sq4:
+        name: Qwen3.6-35B-A3B SQ4
+        context: 204800
+        output: 16384
+        params:                   # the model's defaults
+          temperature: 0.6
+          top_p: 0.95
+          top_k: 20
+          min_p: 0.0
+        variants:                 # each overrides params; Ctrl+X V picks one
+          coding: {}
+          general: { temperature: 1.0, presence_penalty: 1.5 }
+          no-thinking: { enable_thinking: false, temperature: 0.7, top_p: 0.8 }
+
+  deepseek:
+    name: DeepSeek
+    api: chat
+    base_url: https://api.deepseek.com
+    api_key: { command: [secret-tool, lookup, service, lxa, provider, deepseek] }
+    models:
+      deepseek-flash:
+        name: DeepSeek V4.1 Flash
+        context: 1048576
+        output: 393216
+        price: { input: 0.15, cached: 0.003, output: 0.60 }   # USD per million tokens
+      deepseek-v4-pro:
+        name: DeepSeek V4 Pro
+        context: 1048576
+        output: 393216
+        price: { input: 0.66, cached: 0.022, output: 1.98 }
+```
+
+**Parameters.** A request's parameters are merged in this order, each later level winning:
+1. the provider's `params`
+2. the model's `params`
+3. the chosen variant
+4. the agent definition's `params`
+
+`temperature`, `top_p`, `top_k` and `max_tokens` are checked: they must be numbers in
+range. Every other key (`min_p`, `presence_penalty`, `repetition_penalty`,
+`enable_thinking`, `reasoning_effort`, ...) is passed through to the request body
+unchanged, so a server's own options need no code.
+
+**Other settings** (theme, default view, busy-prompt mode, resume, keys) live in the same
+file under `ui:`, `session:` and `keys:`. The settings dialog writes them back with
+`lib/yaml`, which keeps the user's comments and layout.
+
+**Other commands:**
+- `lxa config import-opencode` writes the `provider` block of `opencode.json` out as
+  YAML.
+- `lxa config check` reports unknown keys, bad values and keys that cannot be found.
+
+### 3.2 API keys
 
 Keys never appear in the conversation, in the lxa database, in logs or in the repository.
 - Each provider names where its key comes from: `apiKey: {"env": "NAME"}`,
@@ -720,7 +793,8 @@ start.
 2. Should `bash` run in a sandbox (bubblewrap), or not at all, as OpenCode does?
 
 Settled:
+- Config: YAML, providers with models, per-model params and variants; the model picker reads only the config (section 3.1).
 - The name: `lxa`. No known tool uses it; `lx` is taken several times over.
 - DeepSeek: V4.1 Flash (`deepseek-flash`) over Chat Completions, with its key in the
-  GNOME keyring (section 3.1).
+  GNOME keyring (section 3.2).
 - Resume: everything carries on, main agent and subagents (section 5).
