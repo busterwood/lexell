@@ -326,11 +326,11 @@ def case_two_subagents(c):
     carry on after the resume, their reports complete the parent's calls, and the parent
     goes on."""
     script = {"agents": {
-        "build": [{"calls": [call("task", description="a", prompt="do a", agent="explore"),
-                             call("task", description="b", prompt="do b", agent="explore")]},
+        "build": [{"calls": [call("task", description="look at a", prompt="do a", agent="explore"),
+                             call("task", description="look at b", prompt="do b", agent="explore")]},
                   {"text": "both back"}],
-        "explore-1": [{"calls": [call("glob", pattern="*")]}, slow("report A " * 20, 30, 150)],
-        "explore-2": [{"calls": [call("list")]}, slow("report B " * 20, 30, 150)]}}
+        "look-at-a": [{"calls": [call("glob", pattern="*")]}, slow("report A " * 20, 30, 150)],
+        "look-at-b": [{"calls": [call("list")]}, slow("report B " * 20, 30, 150)]}}
     c.__init__(os.path.dirname(c.dir), os.path.basename(c.dir), script, lxa=c.lxa)
     p = c.start(["run", "split it"])
     c.wait_for("both subagents streaming", lambda: c.q(
@@ -343,7 +343,7 @@ def case_two_subagents(c):
     res = sorted(c.texts("build", "tool_result"))
     check(res == ["report A " * 20, "report B " * 20], "the parent's results: %r" % res)
     check(c.texts("build", "text")[-1] == "both back", "the parent did not go on")
-    check(c.agent("explore-1")[1] == "done" and c.agent("explore-2")[1] == "done", "the subagents are not done")
+    check(c.agent("look-at-a")[1] == "done" and c.agent("look-at-b")[1] == "done", "the subagents are not done")
     c.check_store()
 
 
@@ -480,7 +480,7 @@ def case_memory(c, lxa_opt):
         "build": [{"calls": [call("task", description=n, prompt="work " + n, agent="general") for n in "abc"]},
                   {"calls": [call("bash", command="seq 1 3000")], "repeat": 40},
                   {"text": "finished"}],
-        "general-1": sub, "general-2": sub, "general-3": sub}}
+        "a": sub, "b": sub, "c": sub}}
     c.__init__(os.path.dirname(c.dir), os.path.basename(c.dir), script, lxa=c.lxa)
     with open(os.path.join(c.proj, "big.txt"), "w") as f:
         for i in range(3000):

@@ -46,6 +46,7 @@ CREATE TABLE session (
     id INTEGER PRIMARY KEY,
     project_id INTEGER NOT NULL REFERENCES project(id),
     title TEXT NOT NULL DEFAULT '',
+    title_source TEXT NOT NULL DEFAULT '',
     created INTEGER NOT NULL,
     updated INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'active',
@@ -250,7 +251,13 @@ pub fn (s: &Store) tx[T](body: &fn(&sqlite.Db): Result[T, Error]): Result[T, Err
 fn (s: &Store) migrate(): Result[Unit, Error] {
     return s.use(fn(db: &sqlite.Db): Result[Unit, Error] {
         let v = try queryInt(db, "PRAGMA user_version", &[])
-        if v == SCHEMA_VERSION { return Ok(Unit{}) }
+        if v == SCHEMA_VERSION {
+            // title_source joined version 1 late; a database made before has no such column.
+            if (try queryInt(db, "SELECT count(*) FROM pragma_table_info('session') WHERE name = 'title_source'", &[])) == 0 {
+                try db.exec("ALTER TABLE session ADD COLUMN title_source TEXT NOT NULL DEFAULT ''")
+            }
+            return Ok(Unit{})
+        }
         if v > SCHEMA_VERSION {
             return Err(sqlite.Error{code: 1, state: "", msg: $"the database has schema version {v}; this lxa knows {SCHEMA_VERSION}"})
         }
@@ -318,24 +325,62 @@ pub fn (s: &Store) project(path: &str): Result[int, Error] {
 pub fn (s: &Store) newSession(project: int, title: &str): Result[int, Error] {
     return s.use(fn(db: &sqlite.Db): Result[int, Error] {
         let t = now()
-        try db.run("INSERT INTO session(project_id, title, created, updated) VALUES (?, ?, ?, ?)",
-            &[V.Int(project), txt(title), V.Int(t), V.Int(t)])
+        // A title given here stands for the prompt's (design 4.3): the first prompt keeps it.
+        try db.run("INSERT INTO session(project_id, title, title_source, created, updated) VALUES (?, ?, ?, ?, ?)",
+            &[V.Int(project), txt(title), txt(if len(title) > 0 { "prompt" } else { "" }), V.Int(t), V.Int(t)])
         return Ok(db.lastInsertId())
     })
 }
 
-pub fn (s: &Store) setTitle(session: int, title: &str): Result[Unit, Error] {
-    return s.use(fn(db: &sqlite.Db): Result[Unit, Error] {
-        try db.run("UPDATE session SET title = ? WHERE id = ?", &[txt(title), V.Int(session)])
-        return Ok(Unit{})
+// Sets a session's title (design 4.3); source is prompt, auto or user. A
+// title the user set is never replaced by a prompt or auto one. True when
+// the title changed.
+pub fn (s: &Store) setTitle(session: int, title: &str, source: &str): Result[bool, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[bool, Error] {
+        let guard = if source == "user" { "" } else { " AND title_source <> 'user'" }
+        let n = try db.run("UPDATE session SET title = ?, title_source = ? WHERE id = ?" + guard,
+            &[txt(title), txt(source), V.Int(session)])
+        return Ok(n > 0)
     })
 }
 
-const SESSION_COLS = "s.id, p.path, s.title, s.created, s.updated, s.status, s.owner_pid FROM session s JOIN project p ON p.id = s.project_id"
+// A prompt's title: its first line, cut to 60 characters.
+pub fn promptTitle(prompt: &str): str {
+    var nl = strings.indexOfByte(prompt, '\n', 0)
+    if nl < 0 { nl = len(prompt) }
+    let line = strings.trim(prompt[0..nl])
+    var n = 0
+    var i = 0
+    while i < len(line) && n < 60 {
+        i += 1
+        while i < len(line) && (line[i] & 0xC0) == 0x80 { i += 1 }
+        n += 1
+    }
+    return line[0..i].clone()
+}
+
+// Sessions (of project, or of every project for 0) whose main agent has
+// answered but that have no auto or user title yet: they are named at the
+// next idle moment (design 4.3, resume).
+pub fn (s: &Store) untitled(project: int): Result[[]int, Error] {
+    return s.use(fn(db: &sqlite.Db): Result[[]int, Error] {
+        var st = try db.query("SELECT s.id FROM session s WHERE s.title_source NOT IN ('auto', 'user') " +
+            "AND (? = 0 OR s.project_id = ?) AND EXISTS (SELECT 1 FROM entry e JOIN agent a ON a.id = e.agent_id " +
+            "WHERE a.session_id = s.id AND a.parent_id = 0 AND e.role = 'assistant' AND e.kind = 'text') ORDER BY s.id",
+            &[V.Int(project), V.Int(project)])
+        var out: []int = []
+        while try st.step() { append(mut &out, try st.int(0)) }
+        return Ok(out)
+    })
+}
+
+const SESSION_COLS = "s.id, p.path, s.title, s.created, s.updated, s.status, s.owner_pid, s.title_source FROM session s " +
+    "JOIN project p ON p.id = s.project_id"
 
 fn sessionOf(st: &sqlite.Stmt): Result[lxa_core.SessionInfo, Error] {
     return Ok(lxa_core.SessionInfo{id: try st.int(0), project: try st.text(1), title: try st.text(2),
-        created: try st.int(3), updated: try st.int(4), status: try st.text(5), ownerPid: try st.int(6)})
+        created: try st.int(3), updated: try st.int(4), status: try st.text(5), ownerPid: try st.int(6),
+        titleSource: try st.text(7)})
 }
 
 pub fn (s: &Store) session(id: int): Result[Option[lxa_core.SessionInfo], Error] {
@@ -615,10 +660,32 @@ pub fn agentByLabel(db: &sqlite.Db, session: int, label: &str): Result[int, Erro
 }
 
 // The next free label for a definition in a session: explore-1, explore-2, ...
-pub fn nextLabel(db: &sqlite.Db, session: int, def: &str): Result[str, Error] {
-    var n = 1
+// A subagent's label, from the description given to task (design 4.3):
+// lower-case words joined by '-', at most 24 characters; the definition's
+// name when the description has no letters or digits; -2, -3 ... when the
+// session has it already.
+pub fn nextLabel(db: &sqlite.Db, session: int, def: &str, description: &str): Result[str, Error] {
+    var base = ""
+    var dash = false
+    for i in 0..len(description) {
+        var b = description[i]
+        if b >= 'A' && b <= 'Z' { b = b + 32 }
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            if dash && len(base) > 0 { base.addByte(byte('-')) }
+            dash = false
+            base.addByte(b)
+        } else {
+            dash = true
+        }
+        if len(base) >= 24 { break }
+    }
+    if len(base) > 24 { base = base[0..24].clone() }
+    while len(base) > 0 && base[len(base) - 1] == '-' { base = base[0..len(base) - 1].clone() }
+    if len(base) == 0 { base = def.clone() }
+    if (try agentByLabel(db, session, &base)) == 0 { return Ok(base) }
+    var n = 2
     while true {
-        let l = def + "-" + n.toStr()
+        let l = base + "-" + n.toStr()
         if (try agentByLabel(db, session, &l)) == 0 { return Ok(l) }
         n += 1
     }
@@ -801,6 +868,16 @@ pub fn appendEntry(db: &sqlite.Db, agent: int, e: &NewEntry, indexReasoning: boo
           txt(&callId), txt(&tool), txt(&e.status), txt(&encodeWith(&e.part, &e.blob, &e.extra)), snap,
           txt(&searchText(&e.part, indexReasoning))])
     let id = db.lastInsertId()
+    // The main agent's first prompt titles the session (design 4.3).
+    if e.role == lxa_core.Role.User {
+        match &e.part {
+            lxa_core.Part.Text(t) {
+                try db.run("UPDATE session SET title = ?, title_source = 'prompt' WHERE title_source = '' AND id = " +
+                    "(SELECT session_id FROM agent WHERE id = ? AND parent_id = 0)", &[txt(&promptTitle(t)), V.Int(agent)])
+            }
+            else {}
+        }
+    }
     try touch(db, agent)
     return Ok(id)
 }
