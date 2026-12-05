@@ -13,6 +13,7 @@
 | install | coreutils/install.c | n/a | 48/48 |  |
 | link | coreutils/link.c | n/a | 10/10 |  |
 | ln | coreutils/ln.c | 6/6 | 36/36 | n/a |
+| ls | coreutils/ls.c | 9/9 | 235/235 | 18/18 |
 | mkdir | coreutils/mkdir.c | 2/2 | 33/33 |  |
 | mkfifo | coreutils/mkfifo.c | n/a | 16/16 |  |
 | mknod | coreutils/mknod.c | n/a | 18/18 |  |
