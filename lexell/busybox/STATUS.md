@@ -3,6 +3,7 @@
 |---|---|---|---|---|
 | Applet | Source | testsuite | difftest | tmux |
 | cat | coreutils/cat.c | 6/6 | 17/17 | 1/1 |
+| cut | coreutils/cut.c | 46/46 | 61/61 |  |
 | echo | coreutils/echo.c | 11/11 | 25/26 |  |
 | false | coreutils/false.c | 2/2 | 1/1 | |
 | head | coreutils/head.c | 3/3 | 42/42 | 4/4 |
