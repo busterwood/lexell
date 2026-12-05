@@ -54,7 +54,7 @@ bb chpst -e env true; echo "rc=$?"
 ## chpst -e -v directory inside
 mkdir -p env/sub
 bb chpst -v -e env true; echo "rc=$?"
-## chpst -e value with NUL byte [skip: the reference segfaults on a NUL in the file]
+## chpst -e value with NUL byte (the reference segfaults on it) [skip]
 mkdir env; printf 'ab\0cd\n' > env/N
 bb chpst -e env sh -c 'echo "[$N]"'; echo "rc=$?"
 ## chpst -e value longer than the buffer

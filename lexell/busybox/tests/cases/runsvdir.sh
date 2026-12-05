@@ -96,11 +96,11 @@ nm() { sed -E 's/[0-9]+s\b/Ns/g; s/\(pid [0-9]+\)/(pid P)/g; s/pid [0-9]+/pid P/
 mksvc() { mkdir -p "$1"; printf '#!/bin/sh\n%s\n' "$2" > "$1/run"; chmod +x "$1/run"; }
 clean() { rm -rf */supervise */log/supervise *.err; }
 mkdir d; mksvc d/a 'ps -o sid= -p $$ | tr -d " " > ../../sid; exec sleep 30'
-runsvdir -P d 2>err & RP=$!
+runsvdir -P d >/dev/null 2>err </dev/null & RP=$!
 wf "[ -s sid ]"; sleep 0.3
 s=$(cat sid); [ "$s" != "$$" ] && echo "own session"; ps -o sid= -p $RP | tr -d ' ' | { read x; [ "$x" != "$s" ] && echo "differs from runsvdir"; }
 kill -TERM $RP; wait $RP; echo "rc=$?"
-sleep 0.5; rm -rf d/*/supervise err sid
+SVDIR=$PWD/d sv x a; sleep 0.8; rm -rf d/*/supervise err sid
 
 ## runsvdir restarts a runsv that died [timeout=40]
 export PATH="$PATH:$BB_LINKS" SVDIR="$PWD"

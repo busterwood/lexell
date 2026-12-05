@@ -199,3 +199,16 @@
 | xzcat | archival/bbunzip.c | no upstream tests | in unxz cases |  |
 | yes | coreutils/yes.c |  | 12/12 | 2/2 |
 | zcat | archival/bbunzip.c | in gunzip | in gunzip cases |  |
+| chpst | runit/chpst.c | no upstream tests | 84/84 (also covers envdir, envuidgid, setuidgid, softlimit) |  |
+| envdir | runit/chpst.c | no upstream tests | in chpst cases |  |
+| envuidgid | runit/chpst.c | no upstream tests | in chpst cases |  |
+| setuidgid | runit/chpst.c | no upstream tests | in chpst cases |  |
+| softlimit | runit/chpst.c | no upstream tests | in chpst cases |  |
+| runsv | runit/runsv.c | no upstream tests | 29/29 |  |
+| runsvdir | runit/runsvdir.c | no upstream tests | 13/13 |  |
+| sv | runit/sv.c | no upstream tests | 22/22 |  |
+| svc | runit/sv.c | no upstream tests | 9/9 |  |
+| svok | runit/sv.c | no upstream tests | 9/9 |  |
+| svlogd | runit/svlogd.c | no upstream tests | 51/51 |  |
+| mkswap | util-linux/mkswap.c | no upstream tests | 30/30 (UUID zeroed in the image before comparing) |  |
+| mkfs.minix | util-linux/mkfs_minix.c | 1/1 | 45/45 + 1 skipped (the reference crashes) |  |

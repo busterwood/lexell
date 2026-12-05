@@ -99,10 +99,10 @@ bb mkfs.minix -l bad img; echo "rc=$?"; md5sum < img
 truncate -s 1M img; seq 20 700 > bad
 bb mkfs.minix -l bad img; echo "rc=$?"; md5sum < img
 ## mkfs.minix -v -l bad blocks
-truncate -s 1M img; seq 20 40 > bad
+truncate -s 1M img; seq 50 70 > bad
 bb mkfs.minix -v -l bad img; echo "rc=$?"; md5sum < img
-## mkfs.minix -v -l double indirect
-truncate -s 2M img; seq 30 400 > bad
+## mkfs.minix -v -l
+truncate -s 2M img; seq 50 400 > bad
 bb mkfs.minix -v -l bad img; echo "rc=$?"; md5sum < img
 ## mkfs.minix -l too many bad blocks
 truncate -s 1M img; seq 20 900 > bad
@@ -110,6 +110,9 @@ bb mkfs.minix -l bad img; echo "rc=$?"
 ## mkfs.minix -l missing list
 truncate -s 1M img
 bb mkfs.minix -l nolist img; echo "rc=$?"
+## mkfs.minix -v -l bad blocks below the first data zone (the reference segfaults on it) [skip]
+truncate -s 1M img; seq 20 22 > bad
+bb mkfs.minix -v -l bad img; echo "rc=$?"
 ## mkfs.minix -n 14 -l bad blocks
 truncate -s 1M img; printf '20\n' > bad
 bb mkfs.minix -n 14 -l bad img; echo "rc=$?"; md5sum < img
