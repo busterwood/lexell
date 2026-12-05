@@ -52,6 +52,8 @@
 | join | coreutils/join.c | 11/11 | 48/48 |  |
 | linux32 | util-linux/setarch.c | - | in setarch cases |  |
 | linux64 | util-linux/setarch.c | - | in setarch cases |  |
+| lspci | util-linux/lspci.c | - | 14/14 |  |
+| lsusb | util-linux/lsusb.c | - | 8/8 |  |
 | lzcat | archival/bbunzip.c | in unlzma | in unlzma cases |  |
 | lzma | archival/bbunzip.c | in unlzma | in unlzma cases |  |
 | lzop | archival/lzop.c | 3/3 | 99/99 | |
