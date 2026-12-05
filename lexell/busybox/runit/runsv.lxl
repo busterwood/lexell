@@ -1,8 +1,9 @@
 // runsv: start and monitor a service and optionally an appendant log service (runit/runsv.c).
 // applet: runsv
 // Copyright (c) 2001-2006, Gerrit Pape. BSD-style licence (see runit/runsv.c). Busyboxed by Denys Vlasenko.
-// The SIGCHLD/SIGTERM handler writes to a self-pipe, as in C; the signals are blocked except
-// over poll().
+// The C writes to a self-pipe from a SIGCHLD/SIGTERM handler; here the service processes are
+// adopted (a pidfd each, polled with the control fifos) and SIGTERM is an inbox read by the
+// poll, so no handler exists and nothing is reentrant.
 
 import "../libbb/bb"
 import "../libbb/single_argv"
@@ -11,8 +12,9 @@ import "../libbb/sys_util"
 import "../libbb/vfork_daemon_rexec"
 import "../libbb/xfuncs_j"
 import "../libbb/xio"
-
-extern "c" fn cRsvSignal(sig: i32, h: extern fn(i32)): ptr as "signal"
+import "io"
+import "proc"
+import "task"
 
 // state
 const S_DOWN: int = 0
@@ -39,18 +41,17 @@ type Svdir = record {
     fdcontrol: int
     fdcontrolwrite: int
     wstat: int
+    fresh: int              // a process was just started: main adopts it (pidfd) before the next poll
 }
 
 fn newSvdir(): Svdir {
     return Svdir{pid: 0, state: 0, ctrl: 0, sdWant: 0, islog: 0, startSec: 0, startNsec: 0,
-        fdlock: 0, fdcontrol: 0, fdcontrolwrite: 0, wstat: 0}
+        fdlock: 0, fdcontrol: 0, fdcontrolwrite: 0, wstat: 0, fresh: 0}
 }
 
 var HASLOG: int = 0
 var SIGTERM_SEEN: int = 0
 var PIDCHANGED: int = 1
-var SELFPIPE_RD: int = -1
-var SELFPIPE_WR: int = -1
 var LOGPIPE_RD: int = -1
 var LOGPIPE_WR: int = -1
 var DIR: str = ""
@@ -71,13 +72,55 @@ fn warn2Cannot(m1: &str, m2: &str) { bb.perrorMsg(DIR + ": warning: can't " + m1
 
 fn warnCannot(m: &str) { warn2Cannot(m, "") }
 
-// SIGCHLD/TERM handler is reentrancy-safe because they are unmasked
-// only over poll() call, not over memory allocations or printouts.
-// SIGNALS: the C installs this handler for SIGCHLD and SIGTERM (both blocked except over poll()):
-// SIGTERM sets sigterm, both write a byte to the self-pipe.
-fn onSignal(sigNo: i32) {
-    if int(sigNo) == sys.SIGTERM { SIGTERM_SEEN = 1 }
-    sys.writeStr(SELFPIPE_WR, "\x00")
+// The C handler for SIGCHLD and SIGTERM (s_chld_term) sets sigterm for TERM and wakes the
+// poll; here SIGTERM arrives in an inbox and a child's end is its pidfd turning readable.
+fn onSignal(sigNo: int) {
+    if sigNo == sys.SIGTERM { SIGTERM_SEEN = 1 }
+}
+
+type Reaped = value record {
+    pid: int
+    status: int
+}
+
+// The adopted service processes (a Child each, so a pidfd to poll): kept in main, since a global
+// cannot lend its elements to methods. A fresh process (startservice) is adopted by syncKids.
+type Kids = record {
+    k: [][]proc.Child
+}
+
+fn syncKids(kids: mut &Kids) {
+    for i in 0..2 {
+        if SVD[i].fresh != 0 {
+            SVD[i].fresh = 0
+            if len(kids.k[i]) > 0 { kids.k[i][0].release() }
+            kids.k[i] = [proc.adopt(SVD[i].pid)]
+        }
+    }
+}
+
+// waitpid(-1, WNOHANG), the service processes first: their Child collects them. A stray child
+// (one reparented to us) is collected too, as the C waitpid(-1) does.
+fn reapNext(kids: mut &Kids): Reaped {
+    for i in 0..2 {
+        if len(kids.k[i]) > 0 {
+            match kids.k[i][0].tryWait() {
+                Ok(r) {
+                    match r {
+                        Some(e) {
+                            let st = if e.signal() != 0 { e.signal() } else { e.code() << 8 }
+                            kids.k[i] = []
+                            return Reaped{pid: SVD[i].pid, status: st}
+                        }
+                        None {}
+                    }
+                }
+                Err(_) {}
+            }
+        }
+    }
+    let w = vfork_daemon_rexec.waitAnyNohang()
+    return Reaped{pid: w.pid, status: w.status}
 }
 
 fn openTruncOrWarn(name: &str): int {
@@ -177,7 +220,12 @@ fn custom(i: int, c: byte): int {
                 }
                 if pid == 0 {
                     // child
+                    proc.afterFork()
                     if HASLOG != 0 && sys.dup2(LOGPIPE_WR, 1) == -1 { warn2Cannot("setup stdout for ", &a) }
+                    // The C child keeps SIGCHLD and SIGTERM blocked over the exec.
+                    proc.prepareExec()
+                    sigBlock(sys.SIGCHLD)
+                    sigBlock(sys.SIGTERM)
                     sys.execv(&a, &[a.clone()])
                     fatal2Cannot("run ", &a)
                 }
@@ -244,6 +292,7 @@ fn startservice(i: int) {
     }
     if p == 0 {
         // child
+        proc.afterFork()
         if HASLOG != 0 {
             // NB: bug alert! right order is close, then dup2
             if SVD[i].islog != 0 {
@@ -255,13 +304,9 @@ fn startservice(i: int) {
                 xio.xdup2(LOGPIPE_WR, 1)
             }
         }
-        // Non-ignored signals revert to SIG_DFL on exec.
-        // But we can get signals BEFORE execl(), unlikely as that may be.
-        // SIGCHLD is safe (would merely write to selfpipe),
-        // but SIGTERM would set sigterm = 1. Avoid that.
-        sys.signalDisp(sys.SIGTERM, sys.SIG_DFL)
-        sys_util.sigprocmask(sys_util.SIG_UNBLOCK, &[sys.SIGCHLD])
-        sys_util.sigprocmask(sys_util.SIG_UNBLOCK, &[sys.SIGTERM])
+        // SIGTERM back to its default action, nothing blocked: a signal that arrives before
+        // the exec must not reach the inbox of the parent's copy.
+        proc.prepareExec()
         sys.execv(&arg[0], &arg)
         fatal2Cannot(if SVD[i].islog != 0 { "start log/" } else { "start " }, &arg[0])
     }
@@ -271,6 +316,7 @@ fn startservice(i: int) {
         SVD[i].state = S_RUN
     }
     SVD[i].pid = p
+    SVD[i].fresh = 1
     PIDCHANGED = 1
     SVD[i].ctrl = C_NOOP
     updateStatus(i)
@@ -350,27 +396,12 @@ fn openControl(f: &str, i: int) {
 }
 
 fn sigBlock(s: int) { sys_util.sigprocmask(sys_util.SIG_BLOCK, &[s]) }
-fn sigUnblock(s: int) { sys_util.sigprocmask(sys_util.SIG_UNBLOCK, &[s]) }
 
 pub fn main(argv: []str): int {
     DIR = single_argv.singleArgv(&argv).clone()
-    let sp = xfuncs_j.xpipe()
-    SELFPIPE_RD = sp.r
-    SELFPIPE_WR = sp.w
-    xfuncs_j.closeOnExec(SELFPIPE_RD)
-    xfuncs_j.closeOnExec(SELFPIPE_WR)
-    xfuncs_j.ndelayOn(SELFPIPE_RD)
-    xfuncs_j.ndelayOn(SELFPIPE_WR)
-    sigBlock(sys.SIGCHLD)
-    sigBlock(sys.SIGTERM)
-    // No particular reason why we don't set SA_RESTART
-    // (poll() wouldn't restart regardless of that flag),
-    // we just follow what runit-2.1.2 does:
-    // SIGNALS: bb_signals_norestart(SIGCHLD | SIGTERM, s_chld_term)
-    cRsvSignal(i32(sys.SIGCHLD), onSignal)
-    xfuncs_j.sigNorestart(sys.SIGCHLD)
-    cRsvSignal(i32(sys.SIGTERM), onSignal)
-    xfuncs_j.sigNorestart(sys.SIGTERM)
+    // bb_signals_norestart(SIGCHLD | SIGTERM, s_chld_term): TERM is read from the inbox by
+    // the poll below; a child's end needs no signal (its pidfd is polled).
+    let inbox = task.signals(&[sys.SIGTERM])
 
     xfuncs_j.xchdir(&DIR.clone())
     nowNs(0)
@@ -448,6 +479,7 @@ pub fn main(argv: []str): int {
         xfuncs_j.closeOnExec(fd)
     }
     var ch: []byte = [byte(0)]
+    var kids = Kids{k: [[], []]}
     while true {
         if HASLOG != 0 {
             if SVD[1].pid == 0 && SVD[1].sdWant == W_UP { startservice(1) }
@@ -455,25 +487,28 @@ pub fn main(argv: []str): int {
         if SVD[0].pid == 0 {
             if SVD[0].sdWant == W_UP || SVD[0].state == S_FINISH { startservice(0) }
         }
-        var fds: []int = [SELFPIPE_RD, SVD[0].fdcontrol]
-        var evs: []int = [sys_util.POLLIN, sys_util.POLLIN]
-        if HASLOG != 0 {
-            append(mut &fds, SVD[1].fdcontrol)
-            append(mut &evs, sys_util.POLLIN)
+        syncKids(mut &kids)
+        var fds: []io.PollFd = [io.pollFd(SVD[0].fdcontrol, io.POLLIN)]
+        if HASLOG != 0 { append(mut &fds, io.pollFd(SVD[1].fdcontrol, io.POLLIN)) }
+        for k in 0..2 {
+            if len(kids.k[k]) > 0 { append(mut &fds, io.pollFd(kids.k[k][0].pidfd(), io.POLLIN)) }
         }
-        var rev: []int = array(len(fds), 0)
-        sigUnblock(sys.SIGTERM)
-        sigUnblock(sys.SIGCHLD)
-        sys_util.pollMany(&fds, &evs, 3600 * 1000, mut &rev)
-        // NB: signal handlers can trash errno of poll()
-        sigBlock(sys.SIGTERM)
-        sigBlock(sys.SIGCHLD)
-        while sys.read(SELFPIPE_RD, mut &ch, 1) == 1 {}
+        match io.poll(mut &fds, 3600 * 1000, inbox.mask()) {
+            Ok(pr) { if pr.sig != 0 { onSignal(pr.sig) } }
+            Err(_) {}
+        }
+        // a TERM that arrived while we were not polling is still pending
         while true {
-            let w = vfork_daemon_rexec.waitAnyNohang()
+            match inbox.tryRecv() {
+                Some(sg) { onSignal(sg) }
+                None { break }
+            }
+        }
+        while true {
+            let w = reapNext(mut &kids)
             let child = w.pid
             if child == 0 { break }
-            if child == -1 && sys.errno() != sys.EINTR { break }
+            if child == -1 { break }
             if child == SVD[0].pid {
                 SVD[0].wstat = w.status
                 SVD[0].pid = 0
@@ -509,12 +544,15 @@ pub fn main(argv: []str): int {
             }
         }
         if sys.read(SVD[0].fdcontrol, mut &ch, 1) == 1 { ctrl(0, ch[0]) }
+        syncKids(mut &kids)
         if HASLOG != 0 {
             if sys.read(SVD[1].fdcontrol, mut &ch, 1) == 1 { ctrl(1, ch[0]) }
+            syncKids(mut &kids)
         }
         if SIGTERM_SEEN != 0 {
             ctrl(0, byte('x'))
             SIGTERM_SEEN = 0
+            syncKids(mut &kids)
         }
         if SVD[0].sdWant == W_EXIT && SVD[0].state == S_DOWN {
             if SVD[1].pid == 0 { sys.exitNow(0) }
