@@ -15,6 +15,7 @@
 | chgrp | coreutils/chgrp.c | n/a | 16/16 |  |
 | chmod | coreutils/chmod.c | n/a | 40/40 |  |
 | chown | coreutils/chown.c | n/a | 26/26 |  |
+| chroot | coreutils/chroot.c | n/a | 27/27 |  |
 | cksum | coreutils/cksum.c |  | 16/16 |  |
 | cmp | editors/cmp.c | 8/8 | 47/47 | |
 | comm | coreutils/comm.c | 8/8 | 28/28 |  |
@@ -43,14 +44,17 @@
 | fold | coreutils/fold.c | 4/4 | 32/32 |  |
 | fsync | coreutils/sync.c | n/a | 21/21 |  |
 | grep | findutils/grep.c | 48/48 (3 skipped as in the reference) | 156/156 | 3/3 |
+| groups | coreutils/id.c | n/a | 14/14 |  |
 | gunzip | archival/bbunzip.c | 6/6 | 56/56 (with zcat) |  |
 | gzip | archival/gzip.c | 3/3, 1 untested (levels off) | 55/55 | 4/4 |
 | head | coreutils/head.c | 3/3 | 42/42 | 4/4 |
 | hostid | coreutils/hostid.c | 1/1 | 7/7 |  |
+| id | coreutils/id.c | 4/4 | 53/53 |  |
 | install | coreutils/install.c | n/a | 48/48 |  |
 | join | coreutils/join.c | 11/11 | 48/48 |  |
 | link | coreutils/link.c | n/a | 10/10 |  |
 | ln | coreutils/ln.c | 6/6 | 36/36 | n/a |
+| logname | coreutils/logname.c | n/a | 8/8 |  |
 | ls | coreutils/ls.c | 9/9 | 235/235 | 18/18 |
 | lzcat | archival/bbunzip.c | in unlzma | in unlzma cases |  |
 | lzma | archival/bbunzip.c | in unlzma | in unlzma cases |  |
@@ -102,6 +106,7 @@
 | timeout | coreutils/timeout.c |  | 48/48 | 6/6 |
 | touch | coreutils/touch.c | 3/3 | 84/84 |  |
 | tr | coreutils/tr.c | 11/11 | 60/60 |  |
+| tree | miscutils/tree.c | 4/4 | 45/45 |  |
 | true | coreutils/true.c | 2/2 | 1/1 | |
 | truncate | coreutils/truncate.c | n/a | 66/66 |  |
 | tsort | coreutils/tsort.c | 20/20 | 28/28 |  |
@@ -118,6 +123,8 @@
 | uudecode | coreutils/uudecode.c |  | 39/39 |  |
 | uuencode | coreutils/uuencode.c | 19/19 | 18/18 |  |
 | wc | coreutils/wc.c | 5/5 | 40/40 |  |
+| which | debianutils/which.c | 1/1 | 43/43 |  |
+| whoami | coreutils/whoami.c | n/a | 8/8 |  |
 | xargs | findutils/xargs.c | 12/12 | 97/97 | 6/6 |
 | xz | archival/bbunzip.c | no upstream tests | in unxz cases |  |
 | xzcat | archival/bbunzip.c | no upstream tests | in unxz cases |  |
