@@ -12,6 +12,7 @@
 | bzip2 | archival/bzip2.c | no upstream tests | 61/61 | 4/4 |
 | cal | util-linux/cal.c | 1/1 | 33/33 |  |
 | cat | coreutils/cat.c | 6/6 | 17/17 | 1/1 |
+| chrt | util-linux/chrt.c | - | 35/35 (RT policies fail with EPERM in the user namespace on both sides) |  |
 | cksum | coreutils/cksum.c |  | 16/16 |  |
 | cmp | editors/cmp.c | 8/8 | 47/47 | |
 | comm | coreutils/comm.c | 8/8 | 28/28 |  |
@@ -58,6 +59,7 @@
 | nohup | coreutils/nohup.c |  | 21/21 | 7/7 |
 | nologin | util-linux/nologin.c (applets_sh/nologin) | - | 3/3 |  |
 | nproc | coreutils/nproc.c |  | 20/20 |  |
+| nsenter | util-linux/nsenter.c | - | 22/22 |  |
 | od | coreutils/od.c | 22/22 | 65/65 |  |
 | paste | coreutils/paste.c | 7/7 | 32/32 |  |
 | patch | editors/patch.c | 14/14 | 87/87 (1 skipped: the reference segfaults on -p-1) | 1/1 |
@@ -84,6 +86,7 @@
 | tac | coreutils/tac.c |  | 19/19 |  |
 | tail | coreutils/tail.c | 4/4 | 62/62 | 4/4 |
 | tar | archival/tar.c | 31/33 with the uudecode shim (read-only dir fails on the reference too; "Symlink attack" differs only by GNU ls vs BusyBox ls error text) | 147/147 | |
+| taskset | util-linux/taskset.c | - | 41/41 |  |
 | test | coreutils/test.c | 19/19 | 44/44 | 3/3 |
 | timeout | coreutils/timeout.c |  | 48/48 | 6/6 |
 | touch | coreutils/touch.c | 3/3 | 84/84 |  |
@@ -96,6 +99,7 @@
 | uniq | coreutils/uniq.c | 14/14 | 38/38 |  |
 | unix2dos | coreutils/dos2unix.c |  | 30/30 |  |
 | unlzma | archival/bbunzip.c | 3/3 | 34/34 (with lzcat, lzma) |  |
+| unshare | util-linux/unshare.c | - | 37/37 |  |
 | unxz | archival/bbunzip.c | no upstream tests | 55/55 (with xzcat, xz) |  |
 | unzip | archival/unzip.c | 2/4 (the 2 lzma tests fail the same way on the reference) | 132/132 | 7/7 |
 | usleep | coreutils/usleep.c |  | 15/15 | 2/2 |
