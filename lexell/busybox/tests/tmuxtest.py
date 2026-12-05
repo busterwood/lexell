@@ -16,12 +16,13 @@ directives, run in order:
     sleep 0.3                wait (seconds)
     snap                     capture the screen; compared between the sides
     wait                     wait (up to 5 s) for the command to end
+    signal TERM top          send SIGTERM to the side's running applet (argv[0] is its link)
 
 After the block the exit code, the final screen and the directory tree are
 compared too. Every `keys`/`type` is followed by a short settle (0.15 s), and
 a snap waits until the screen has stopped changing.
 """
-import argparse, os, re, shlex, shutil, subprocess, sys, tempfile, time
+import argparse, os, re, shlex, shutil, signal, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CASES = os.path.join(HERE, 'tmux')
@@ -67,6 +68,24 @@ class Pane:
             time.sleep(0.12)
         return last
 
+def signal_applet(links, applet, sig):
+    """Sends signal sig (a name such as TERM) to the processes running links/applet."""
+    want = os.path.join(links, applet).encode()
+    num = getattr(signal, 'SIG' + sig)
+    for d in os.listdir('/proc'):
+        if not d.isdigit():
+            continue
+        try:
+            with open('/proc/%s/cmdline' % d, 'rb') as f:
+                argv0 = f.read().split(b'\0', 1)[0]
+        except OSError:
+            continue
+        if argv0 == want:
+            try:
+                os.kill(int(d), num)
+            except OSError:
+                pass
+
 def run_side(case, links, work, side):
     d = os.path.join(work, side)
     os.makedirs(d)
@@ -107,6 +126,10 @@ def run_side(case, links, work, side):
                 time.sleep(float(arg))
             elif cmd == 'snap':
                 snaps.append(p.stable())
+            elif cmd == 'signal':
+                sig, _, applet = arg.partition(' ')
+                signal_applet(links, applet.strip(), sig)
+                time.sleep(0.15)
             elif cmd == 'wait':
                 t0 = time.time()
                 while not os.path.exists(rcfile) and time.time() - t0 < 5:
