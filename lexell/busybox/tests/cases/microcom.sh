@@ -337,7 +337,7 @@ elif mode == 'flood':
     pump(1.5)
 EOF_S
 python3 ptyd.py quiet & waitfor ready
-time bb microcom -t 700 $(cat slave) < /dev/null 2>&1 | grep -v '^$\|user\|sys\|real'; echo rc=$?
+{ time bb microcom -t 700 $(cat slave) < /dev/null; } 2>&1 | grep -v '^$\|user\|sys\|real'; echo rc=$?
 kill %1; wait 2>/dev/null
 EOF_INNER
 unshare -rn bash t_inner.sh

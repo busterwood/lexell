@@ -1,9 +1,8 @@
 // tcpsvd, udpsvd: TCP/UDP service daemons (networking/tcpudp.c).
 //
-// The C code blocks SIGCHLD except over accept()/recvfrom() and reaps in the handler. Here SIGCHLD
-// is a message in an inbox (task.signals) and the terminating signals cancel the program
-// (task.cancelOn); the main loop waits with io.poll for the socket and the inbox, and does the reaping
-// and the messages. The listening loop is otherwise the C one. Not implemented: SO_ORIGINAL_DST (TCPORIGDSTADDR), which needs netfilter.
+// The C code blocks SIGCHLD except over accept()/recvfrom() and reaps in the handler. Here every
+// child is a proc.Child (adopt) whose pidfd the main loop polls together with the socket, and the
+// terminating signals cancel the program (task.cancelOn). The listening loop is otherwise the C one. Not implemented: SO_ORIGINAL_DST (TCPORIGDSTADDR), which needs netfilter.
 // applet: tcpsvd=tcpsvdMain udpsvd=udpsvdMain
 
 import "../libbb/bb"
@@ -20,6 +19,7 @@ import "../libbb/uidgid_get"
 import "../libbb/xconnect"
 import "../libbb/xio"
 import "./tcpudp_perhost"
+import "collections"
 import "proc"
 import "task"
 
@@ -37,18 +37,18 @@ type G = record {
     cnum: int
     cmax: int
     ph: tcpudp_perhost.Perhost
-    sigMask: int
+    children: []proc.Child
 }
 
-fn printWaitstat(pid: int, wstat: int) {
+fn printWaitstat(pid: int, ex: proc.Exit) {
     var e = 0
-    var cause = "?exit"
-    if sys.wifexited(wstat) {
-        cause = "exit"
-        e = sys.wexitstatus(wstat)
-    } else if sys.wifsignaled(wstat) {
-        cause = "signal"
-        e = sys.wtermsig(wstat)
+    var cause = "exit"
+    match ex {
+        proc.Exit.Code(c) { e = c }
+        proc.Exit.Signaled(sg) {
+            cause = "signal"
+            e = sg
+        }
     }
     bb.errorMsg("end " + pid.toStr() + " " + cause + " " + e.toStr())
 }
@@ -62,12 +62,25 @@ fn ifVerbosePrintConnectionStatus(g: &G) {
 
 // The SIGCHLD handler of the C code: reap every finished child.
 fn reapChildren(g: mut &G) {
-    while true {
-        let w = sys.waitpid(-1, sys.WNOHANG)
-        if w.pid <= 0 { break }
-        if g.maxPerHost != 0 { tcpudp_perhost.perhostRemove(mut &g.ph, w.pid) }
-        if g.cnum != 0 { g.cnum -= 1 }
-        if g.verbose != 0 { printWaitstat(w.pid, w.status) }
+    var i = 0
+    while i < len(g.children) {
+        let pid = g.children[i].pid()
+        match g.children[i].tryWait() {
+            Ok(r) {
+                match r {
+                    Some(ex) {
+                        collections.swapRemove(mut &g.children, i)
+                        if g.maxPerHost != 0 { tcpudp_perhost.perhostRemove(mut &g.ph, pid) }
+                        if g.cnum != 0 { g.cnum -= 1 }
+                        if g.verbose != 0 { printWaitstat(pid, ex) }
+                        continue
+                    }
+                    None {}
+                }
+            }
+            Err(e) {}
+        }
+        i += 1
     }
     ifVerbosePrintConnectionStatus(&g)
 }
@@ -80,8 +93,8 @@ fn dieOfSignal(g: &G): never {
     bb.killMyselfWithSig(sig)
 }
 
-// Waits until the listening socket is readable (sock >= 0) or, with sock < 0, until a signal
-// arrives; true when the socket is ready. SIGCHLD reaps the children.
+// Waits until the listening socket is readable (sock >= 0) or, with sock < 0, until a child ends;
+// true when the socket is ready. Finished children are reaped.
 fn waitEvent(g: mut &G, sock: int): bool {
     var fds: []int = []
     var ev: []int = []
@@ -89,10 +102,16 @@ fn waitEvent(g: mut &G, sock: int): bool {
         fds = [sock]
         ev = [sys.POLLIN]
     }
+    for c in &g.children {
+        append(mut &fds, c.pidfd())
+        append(mut &ev, sys.POLLIN)
+    }
     var rv: []int = array(len(fds), 0)
-    let pr = poll_wait.pollWait(&fds, &ev, -1, g.sigMask, mut &rv)
+    let pr = poll_wait.pollWait(&fds, &ev, -1, 0, mut &rv)
     if pr.cancelled { dieOfSignal(&g) }
-    if pr.sig == task.SIGCHLD { reapChildren(mut &g) }
+    var child = false
+    for k in (if sock >= 0 { 1 } else { 0 })..len(fds) { if rv[k] != 0 { child = true } }
+    if child { reapChildren(mut &g) }
     return pr.rc > 0 && sock >= 0 && rv[0] != 0
 }
 
@@ -101,7 +120,7 @@ pub fn udpsvdMain(argv: []str): int { return tcpudpsvdMain(false, argv) }
 
 fn tcpudpsvdMain(tcp: bool, argvIn: []str): int {
     var args = argvIn
-    var g = G{verbose: 0, maxPerHost: 0, curPerHost: 0, cnum: 0, cmax: 30, ph: tcpudp_perhost.perhostInit(0), sigMask: 0}
+    var g = G{verbose: 0, maxPerHost: 0, curPerHost: 0, cnum: 0, cmax: 30, ph: tcpudp_perhost.perhostInit(0), children: []}
     // "+": stop on first non-option
     let o = getopt.getopt32(&args, "^+c:+C:i:x:u:l:Eb:+hpt:v\0-3:i--i:ph:vv")
     let opts = o.flags
@@ -135,10 +154,8 @@ fn tcpudpsvdMain(tcp: bool, argvIn: []str): int {
 
     vfork_daemon_rexec.sanitizeStdio()
 
-    // SIGCHLD: an inbox; the terminating signals end the program (the handler of the C code dies of them)
-    let inbox = task.signals(&[task.SIGCHLD])
-    g.sigMask = inbox.mask()
-    task.cancelOn(&[1, 2, 3, 6, 10, 12, 14, 15, 24, 25, 26])
+    // the terminating signals end the program (the handler of the C code dies of them)
+    task.cancelOn(&bb.fatalSigs())
     task.ignore(task.SIGPIPE)
 
     if g.maxPerHost != 0 { g.ph = tcpudp_perhost.perhostInit(g.cmax) }
@@ -265,8 +282,10 @@ fn tcpudpsvdMain(tcp: bool, argvIn: []str): int {
                 g.cnum += 1
                 ifVerbosePrintConnectionStatus(&g)
                 if hccpSlot >= 0 { g.ph.cc[hccpSlot].pid = pid }
+                append(mut &g.children, proc.adopt(pid))
                 break
             }
+            proc.afterFork()
             var lname = ""
             if o.on('l') { lname = o.arg('l').clone() }
             childRun(&g, tcp, opts, o.on('l'), &lname, &remote, &local, &remoteAddr, &prog)
@@ -343,6 +362,6 @@ fn childRun(g: &G, tcp: bool, opts: int, haveLocalName: bool, presetLocalHostnam
     xio.xdup2(0, 1)
     // Restore signal handling for the to-be-execed process
     proc.prepareExec()
-    for sg in [1, 2, 3, 6, 10, 12, 14, 15, 24, 25, 26, task.SIGCHLD, task.SIGPIPE] { task.defaultAction(sg) }
+    task.defaultAction(task.SIGPIPE)               // signal(SIGPIPE, SIG_DFL): this one was SIG_IGNed
     executable.execvpOrDie(prog)
 }

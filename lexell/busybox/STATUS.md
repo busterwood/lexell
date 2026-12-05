@@ -5,6 +5,7 @@
 | [ | coreutils/test.c | (as test) | (as test: every case runs `[`) | (as test) |
 | [[ | coreutils/test.c | (as test) | (as test: every case runs `[[`) | (as test) |
 | arch | coreutils/uname.c | - | (as uname: cases run `arch`) |  |
+| arp | networking/arp.c | - | 56/56 | - |
 | ascii | miscutils/ascii.c | - | 6/6 |  |
 | ash | shell/ash.c | 366/375 (the 9 failures fail in the reference too, with the same output) | 246/246 + 1 skipped (Lexell stack overflow exits 4, C dies of SIGSEGV) | 44/44 |
 | base32 | coreutils/uudecode.c |  | 35/35 |  |
@@ -16,6 +17,7 @@
 | bzip2 | archival/bzip2.c | no upstream tests | 61/61 | 4/4 |
 | cal | util-linux/cal.c | 1/1 | 33/33 |  |
 | cat | coreutils/cat.c | 6/6 | 17/17 | 1/1 |
+| chat | miscutils/chat.c | - | 56/56 | - |
 | chgrp | coreutils/chgrp.c | n/a | 16/16 |  |
 | chmod | coreutils/chmod.c | n/a | 40/40 |  |
 | chown | coreutils/chown.c | n/a | 26/26 |  |
@@ -37,16 +39,20 @@
 | diff | editors/diff.c | 18/18 | 146/146 | 1/1 |
 | dirname | coreutils/dirname.c | 7/7 | 13/13 |  |
 | dmesg | util-linux/dmesg.c | - | 18/18 (klogctl is not permitted for the harness user: only the error path is exercised) |  |
+| dnsd | networking/dnsd.c | - | 51/51 | - |
 | dos2unix | coreutils/dos2unix.c |  | 30/30 |  |
 | dpkg-deb | archival/dpkg_deb.c | 2/2 | 55/55 | |
 | du | coreutils/du.c | 6/6 | 94/94 |  |
+| dumpleases | networking/udhcp/dumpleases.c | - | 29/29 | - |
 | echo | coreutils/echo.c | 11/11 | 25/26 |  |
 | ed | editors/ed.c | 2/2 | 153/153 | 26/26 |
 | egrep | findutils/grep.c | | (see grep) | |
 | env | coreutils/env.c |  | 38/38 | 3/3 |
+| ether-wake | networking/ether-wake.c | - | 20/20 | - |
 | expand | coreutils/expand.c | 2/2 | 41/41 |  |
 | expr | coreutils/expr.c | 2/2 | 52/52 |  |
 | factor | coreutils/factor.c | 13/13 | 27/27 |  |
+| fakeidentd | networking/isrv_identd.c | - | 25/25 | - |
 | fallocate | util-linux/fallocate.c | - | 22/22 |  |
 | false | coreutils/false.c | 2/2 | 1/1 | |
 | fgrep | findutils/grep.c | | (see grep) | |
@@ -69,8 +75,10 @@
 | hexdump | util-linux/hexdump.c | 10/10 (3 big-endian skipped by the test itself) | 107/107 |  |
 | hexedit | miscutils/hexedit.c | - | 16/16 | 10/10 |
 | hostid | coreutils/hostid.c | 1/1 | 7/7 |  |
-| httpd | networking/httpd.c | - | 209/209 | - |
+| hostname | networking/hostname.c | - | 30/30 | - |
+| httpd | networking/httpd.c | - | 225/225 | - |
 | id | coreutils/id.c | 4/4 | 53/53 |  |
+| ifconfig | networking/ifconfig.c | - | 77/77 | - |
 | inetd | networking/inetd.c | - | 86/86 | - |
 | install | coreutils/install.c | n/a | 48/48 |  |
 | ionice | util-linux/ionice.c | - | 23/23 |  |
@@ -88,6 +96,9 @@
 | linux64 | util-linux/setarch.c | - | in setarch cases |  |
 | ln | coreutils/ln.c | 6/6 | 36/36 | n/a |
 | logname | coreutils/logname.c | n/a | 8/8 |  |
+| lpd | printutils/lpd.c | - | in lp cases | - |
+| lpq | printutils/lpr.c | - | 10/10 | - |
+| lpr | printutils/lpr.c | - | 23/23 | - |
 | ls | coreutils/ls.c | 9/9 | 235/235 | 18/18 |
 | lsblk | util-linux/lsblk.c | - | 19/19 |  |
 | lsof | procps/lsof.c |  | 11/11 |  |
@@ -99,6 +110,7 @@
 | man | miscutils/man.c | - | 34/34, tmux 6/6 |  |
 | md5sum | coreutils/md5_sha1_sum.c | 3/3 | 28/28 |  |
 | mesg | util-linux/mesg.c | - | 7/7 | 4/4 |
+| microcom | miscutils/microcom.c | - | 28/28 | - |
 | mkdir | coreutils/mkdir.c | 2/2 | 33/33 |  |
 | mkfifo | coreutils/mkfifo.c | n/a | 16/16 |  |
 | mknod | coreutils/mknod.c | n/a | 18/18 |  |
@@ -106,7 +118,9 @@
 | mountpoint | util-linux/mountpoint.c | - | 24/24 |  |
 | mpstat | procps/mpstat.c |  | 36/36 |  |
 | mv | coreutils/mv.c | 14/14 | 67/67 | 5/5 |
+| nameif | networking/nameif.c | - | 44/44 | - |
 | nc | networking/nc.c (nc_bloaty) | n/a | 57/57 |  |
+| netstat | networking/netstat.c | - | 72/72 | - |
 | nice | coreutils/nice.c |  | 35/35 | 3/3 |
 | nl | coreutils/nl.c | 3/3 | 30/30 |  |
 | nmeter | procps/nmeter.c |  | 48/48 |  |
@@ -128,15 +142,18 @@
 | printenv | coreutils/printenv.c |  | 17/17 |  |
 | printf | coreutils/printf.c | 25/25 | 70/70 |  |
 | ps | procps/ps.c |  | 49/49 | 4/4 |
+| pscan | networking/pscan.c | - | 23/23 | - |
 | pstree | procps/pstree.c |  | 24/24 | 3/3 |
 | pwd | coreutils/pwd.c | 1/1 | 16/16 |  |
 | pwdx | procps/pwdx.c |  | 14/14 |  |
+| rdate | util-linux/rdate.c | - | 26/26 | - |
 | readlink | coreutils/readlink.c | 6/6 | 26/26 |  |
 | realpath | coreutils/realpath.c | 10/10 | 19/19 |  |
 | renice | util-linux/renice.c | - | 25/25 |  |
 | rev | util-linux/rev.c | 4/4 | 23/23 | |
 | rm | coreutils/rm.c | 1/1 | 39/39 | 4/4 |
 | rmdir | coreutils/rmdir.c | 1/1 | 24/24 |  |
+| route | networking/route.c | - | 66/66 | - |
 | rpm | archival/rpm.c | none upstream | 45/45 | |
 | rpm2cpio | archival/rpm.c | none upstream | 16/16 | |
 | run-parts | debianutils/run_parts.c | - | 33/33 |  |
@@ -169,9 +186,9 @@
 | tail | coreutils/tail.c | 4/4 | 62/62 | 4/4 |
 | tar | archival/tar.c | 31/33 with the uudecode shim (read-only dir fails on the reference too; "Symlink attack" differs only by GNU ls vs BusyBox ls error text) | 147/147 | |
 | taskset | util-linux/taskset.c | - | 41/41 |  |
-| tcpsvd | networking/tcpsvd.c | no upstream tests | 85/85 |  |
+| tcpsvd | networking/tcpsvd.c | no upstream tests | 101/101 | - |
 | tee | coreutils/tee.c | 2/2 | 54/54 |  |
-| telnet | networking/telnet.c | n/a | 39/39 | 7/7 |
+| telnet | networking/telnet.c | n/a | 39/39 | 11/11 |
 | telnetd | networking/telnetd.c | - | 78/78 | - |
 | test | coreutils/test.c | 19/19 | 44/44 | 3/3 |
 | tftp | networking/tftp.c | n/a | 37/37 | 3/3 |
@@ -188,6 +205,7 @@
 | tsort | coreutils/tsort.c | 20/20 | 28/28 |  |
 | tty | coreutils/tty.c |  | 13/13 | 3/3 |
 | ttysize | miscutils/ttysize.c | - | 13/13, tmux 5/5 |  |
+| tunctl | networking/tunctl.c | - | 21/21 | - |
 | udpsvd | networking/tcpsvd.c | no upstream tests | in tcpsvd cases |  |
 | uname | coreutils/uname.c |  | 27/27 |  |
 | unexpand | coreutils/expand.c | 24/24 |  |  |
@@ -204,6 +222,7 @@
 | uudecode | coreutils/uudecode.c |  | 39/39 |  |
 | uuencode | coreutils/uuencode.c | 19/19 | 18/18 |  |
 | uuidgen | util-linux/uuidgen.c | - | 8/8 (random output checked by pattern) |  |
+| vconfig | networking/vconfig.c | - | 31/31 | - |
 | vmstat | procps/vmstat.c |  | 27/27 |  |
 | w | coreutils/who.c | - | 8/8 |  |
 | wall | util-linux/wall.c | - | 10/10 (the [root] cases run in a mount namespace with a tmpfs /dev) |  |

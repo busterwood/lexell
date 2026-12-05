@@ -2,7 +2,7 @@
 // the built-in echo, discard, chargen, time and daytime services, no RPC, IPv6 on.
 //
 // The C code runs its signal handlers asynchronously and blocks the signals while it edits
-// the service table. Here SIGHUP and SIGCHLD are messages in an inbox (task.signals), SIGTERM
+// the service table. Here SIGHUP is a message in an inbox (task.signals), the children are polled by pidfd, SIGTERM
 // and SIGINT cancel the program (task.cancelOn) and the alarm that retries the network setup
 // is a deadline of the poll; the main loop waits with io.poll for the listening sockets and
 // the inbox and does the work of the handlers itself, so nothing needs blocking. The log goes to syslog in the C
@@ -22,6 +22,7 @@ import "../libbb/time"
 import "../libbb/vfork_daemon_rexec"
 import "../libbb/xconnect"
 import "../libbb/xio"
+import "collections"
 import "proc"
 import "task"
 
@@ -76,6 +77,7 @@ type G = record {
     configFilename: str
     defaultLocalHostname: str
     sigMask: int
+    children: []proc.Child
     ringPos: int
     ringInit: bool
 }
@@ -428,16 +430,36 @@ fn rereadConfig(g: mut &G) {
 }
 
 fn reapChild(g: mut &G) {
-    while true {
-        let w = sys.waitpid(-1, sys.WNOHANG)
-        if w.pid <= 0 { break }
+    var c = 0
+    while c < len(g.children) {
+        let pid = g.children[c].pid()
+        var ended = false
+        var ex = proc.Exit.Code(0)
+        match g.children[c].tryWait() {
+            Ok(r) {
+                match r {
+                    Some(e) {
+                        ended = true
+                        ex = e
+                    }
+                    None {}
+                }
+            }
+            Err(e) {}
+        }
+        if !ended {
+            c += 1
+            continue
+        }
+        collections.swapRemove(mut &g.children, c)
         for i in 0..len(g.servs) {
-            if g.servs[i].wait != w.pid { continue }
+            if g.servs[i].wait != pid { continue }
             // One of our "wait" services
-            if sys.wifexited(w.status) && sys.wexitstatus(w.status) != 0 {
-                bb.errorMsg(g.servs[i].program + ": exit status " + sys.wexitstatus(w.status).toStr())
-            } else if sys.wifsignaled(w.status) {
-                bb.errorMsg(g.servs[i].program + ": exit signal " + sys.wtermsig(w.status).toStr())
+            match ex {
+                proc.Exit.Code(code) {
+                    if code != 0 { bb.errorMsg(g.servs[i].program + ": exit status " + code.toStr()) }
+                }
+                proc.Exit.Signaled(sg) { bb.errorMsg(g.servs[i].program + ": exit signal " + sg.toStr()) }
             }
             g.servs[i].wait = 1
             addFdToSet(mut &g, i)
@@ -478,7 +500,6 @@ fn cleanUpAndExit(g: &G): never {
 // The work of the handlers of the C code, for a signal of the inbox.
 fn onSignal(g: mut &G, sig: int) {
     if sig == task.SIGHUP { rereadConfig(mut &g) }
-    if sig == task.SIGCHLD { reapChild(mut &g) }
 }
 
 // ------------------------------------------------------------------------------ the built-in services
@@ -638,7 +659,7 @@ fn childExec(g: &G, i: int, ctrl: int, newUdpFd: int): never {
         if g.servs[k].fd != ctrl { maybeClose(g.servs[k].fd) }
     }
     proc.prepareExec()
-    for sg in [task.SIGHUP, task.SIGINT, task.SIGTERM, task.SIGCHLD, task.SIGPIPE] { task.defaultAction(sg) }
+    task.defaultAction(task.SIGPIPE)           // sigaction_set(SIGPIPE, &saved_pipe_handler): the disposition it had at start
     sys.execvp(sep.program, &sep.argv)
     bb.perrorMsg("can't execute '" + sep.program + "'")
     doExit1(sep.socktype)
@@ -649,7 +670,7 @@ fn childExec(g: &G, i: int, ctrl: int, newUdpFd: int): never {
 pub fn main(argvIn: []str): int {
     var args = argvIn
     var g = G{servs: [], queuelen: 128, maxConcurrency: 0, alarmArmed: false, alarmAtMs: 0, realUid: 0, configFilename: "/etc/inetd.conf",
-        defaultLocalHostname: "*", sigMask: 0, ringPos: 0, ringInit: false}
+        defaultLocalHostname: "*", sigMask: 0, children: [], ringPos: 0, ringInit: false}
     g.realUid = sys.getuid()
     var haveConfig = true
     if g.realUid != 0 { haveConfig = false }       // run by non-root user
@@ -683,8 +704,9 @@ pub fn main(argvIn: []str): int {
 
     writePidfile()
 
-    // SIGHUP rereads the config, SIGCHLD reaps (an inbox); SIGTERM and SIGINT clean up and exit (cancellation)
-    let inbox = task.signals(&[task.SIGHUP, task.SIGCHLD])
+    // SIGHUP rereads the config (an inbox); the children are Child values whose pidfds are polled (they reap);
+    // SIGTERM and SIGINT clean up and exit (cancellation)
+    let inbox = task.signals(&[task.SIGHUP])
     g.sigMask = inbox.mask()
     task.cancelOn(&[task.SIGTERM, task.SIGINT])
     task.ignore(task.SIGPIPE)
@@ -706,9 +728,14 @@ pub fn main(argvIn: []str): int {
             ms = g.alarmAtMs - time.monotonicMs()
             if ms < 0 { ms = 0 }
         }
+        for c in &g.children {
+            append(mut &fds, c.pidfd())
+            append(mut &ev, sys.POLLIN)
+        }
         var rv: []int = array(len(fds), 0)
         let pr = poll_wait.pollWait(&fds, &ev, ms, g.sigMask, mut &rv)
         if pr.cancelled { cleanUpAndExit(&g) }
+        if pr.rc > 0 { reapChild(mut &g) }
         if pr.sig != 0 {
             // a signal: handle it first, the sockets stay readable
             onSignal(mut &g, pr.sig)
@@ -801,11 +828,15 @@ pub fn main(argvIn: []str): int {
                     maybeClose(acceptedFd)
                     continue
                 }
-                if pid == 0 { pid = -1 }       // -1: "we did fork and we are child"
+                if pid == 0 {
+                    pid = -1                   // -1: "we did fork and we are child"
+                    proc.afterFork()
+                }
             }
             // if pid == 0 here, we didn't fork
 
             if pid > 0 {            // parent
+                append(mut &g.children, proc.adopt(pid))
                 if g.servs[i].wait != 0 {
                     // wait: we passed socket to child, will wait for child to terminate
                     g.servs[i].wait = pid

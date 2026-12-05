@@ -2396,7 +2396,7 @@ kill -ALRM $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?
 wait %2; en < err.txt; rm -f err.txt; left
 EOF_INNER
 unshare -rn bash t_inner.sh
-## tcpsvd CONT while a child runs and one waits [timeout=20]
+## tcpsvd CONT while a child runs and one waits (it goes on) [timeout=20]
 cat > t_inner.sh <<'EOF_INNER'
 export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
@@ -2415,12 +2415,11 @@ cli() { exec 3<>/dev/tcp/127.0.0.1/${1:-5000}; [ -n "$2" ] && printf "$2" >&3; c
 waitend() { for i in $(seq 200); do [ "$(grep -c ' end ' err.txt)" -ge "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT end $1"; }
 ENVS="env | grep '^TCP\\|^UDP\\|^PROTO' | sort"
 left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
-ulimit -c 0
 srv tcpsvd -v 127.0.0.1 5000 sh -c 'sleep 0.5'
 (cli 5000 >/dev/null) &
 sleep 0.2
-kill -CONT $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?
-wait %2; en < err.txt; rm -f err.txt; left
+kill -CONT $SP
+wait %2; waitend 1; stop; left
 EOF_INNER
 unshare -rn bash t_inner.sh
 ## tcpsvd the program gets default SIGPIPE [timeout=20]
