@@ -12,6 +12,7 @@
 | base64 | coreutils/uudecode.c |  | 33/33 |  |
 | basename | coreutils/basename.c | 2/2 | 20/20 |  |
 | bc | miscutils/bc.c | 69/69 | 274/274 | 21/21 |
+| brctl | networking/brctl.c | - | 73/73 | - |
 | bunzip2 | archival/bbunzip.c | 12/12 (+5 bzcat) | 44/44 (with bzcat) |  |
 | bzcat | archival/bbunzip.c | 5/5 | in bunzip2 cases |  |
 | bzip2 | archival/bzip2.c | no upstream tests | 61/61 | 4/4 |
