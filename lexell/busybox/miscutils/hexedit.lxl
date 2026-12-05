@@ -1,0 +1,440 @@
+// hexedit: edit a file in hexadecimal. A port of miscutils/hexedit.c. The file is not
+// mmap()ed: a 64 KiB window is read with read(2) and every edit is written through
+// with write(2), which a MAP_SHARED mapping shows the same way. Fatal signals are
+// taken through a signalfd instead of handlers.
+// applet: hexedit
+
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/lineedit"
+import "../libbb/num"
+import "../libbb/read_key_f" as rk
+import "../libbb/run_shell"
+import "../libbb/sys"
+import "../libbb/sys_util"
+import "../libbb/xio"
+
+const MAPSIZE: int = 64 * 1024
+const PAGESIZE: int = 4096
+
+const ESC: str = "\x1b"
+
+type G = record {
+    half: int
+    fd: int
+    height: int
+    row: int
+    win: []byte            // the window: bytes [offset, offset + MAPSIZE) of the file
+    cur: int               // index in the window of the current byte
+    eof: int               // index in the window of the first byte past the end of the file
+    size: int
+    offset: int
+    orig: []byte           // the termios to restore
+    kb: rk.KeyBuf
+}
+
+fn pad(s: &str, w: int, c: str): str {
+    var t = s.clone()
+    while len(t) < w { t = c + t }
+    return t
+}
+
+fn hex(v: int, w: int): str {
+    var s = ""
+    var x = v
+    if x == 0 { s = "0" }
+    while x > 0 {
+        s = "0123456789abcdef"[(x & 15)..(x & 15) + 1] + s
+        x = x >> 4
+    }
+    return pad(&s, w, "0")
+}
+
+fn hexUp(c: int): str {
+    let d = "0123456789ABCDEF"
+    return d[(c >> 4)..(c >> 4) + 1] + d[(c & 15)..(c & 15) + 1]
+}
+
+fn restoreTerm(g: &G) {
+    sys.tcsetattr(0, 0, &g.orig)
+    bb.out(ESC + "[?1049l")
+    bb.flushAll()
+}
+
+// The window byte at index i (zero outside the window).
+fn byteAt(g: &G, i: int): int {
+    if i >= 0 && i < len(g.win) { return int(g.win[i]) }
+    return 0
+}
+
+// format_line: the line for the 16 bytes at window index data (file offset offset); also
+// the position of the text start. Returns the line without NUL.
+fn formatLine(g: &G, data0: int, offset: int): str {
+    var data = data0
+    var hexs = ""
+    var text = ""
+    let ofs = hex(offset, 8) + " "
+    let end1 = data + 15
+    if g.size - offset > 0 {
+        var end = end1
+        if g.size - offset <= 15 { end = data + (g.size - offset) - 1 }
+        while data <= end {
+            let c = byteAt(g, data)
+            data += 1
+            hexs += hexUp(c) + " "
+            var t = c
+            if c < 32 || c > 0x7e { t = int('.') }
+            text.addByte(byte(t))
+        }
+    }
+    while data <= end1 {
+        hexs += "   "
+        text += " "
+        data += 1
+    }
+    return ofs + hexs + text
+}
+
+fn ofsPos(): int { return 9 }       // "%08x " is nine characters
+
+fn redraw(g: mut &G, cursor0: int) {
+    var cursor = cursor0
+    bb.out(ESC + "[H" + ESC + "[J")
+    // if cursor is past end of screen, how many lines to move down?
+    var i = cursor / 16 - g.height + 1
+    if i < 0 { i = 0 }
+    var data = i * 16
+    var offset = g.offset + i * 16
+    cursor -= i * 16
+    var pos = 0
+    var n = 0
+    while n < g.height {
+        let line = formatLine(g, data, offset)
+        pos = ofsPos()
+        if n == 0 { bb.out(&line) } else { bb.out("\r\n" + line) }
+        data += 16
+        offset += 16
+        n += 1
+    }
+    g.row = cursor / 16
+    bb.out(ESC + "[" + (1 + g.row).toStr() + ";" + (1 + pos + (cursor & 15) * 3).toStr() + "H")
+}
+
+fn redrawCurLine(g: &G) {
+    var column = g.cur & 15
+    let data = g.cur - column
+    let offset = g.offset + data
+    column = column * 3 + g.half
+    let line = formatLine(g, data, offset)
+    column += ofsPos()
+    bb.out(line[column..] + "\r" + line[0..column])
+}
+
+// remap: reload the window at g.offset; the current byte moves to curPos.
+fn remap(g: mut &G, curPos: int) {
+    var win: []byte = array(MAPSIZE, byte(0))
+    xio.xlseek(g.fd, g.offset, 0)
+    var got = 0
+    while got < MAPSIZE {
+        let r = sys.safeRead(g.fd, mut &win[got..], MAPSIZE - got)
+        if r <= 0 { break }
+        got += r
+    }
+    g.win = win
+    g.cur = curPos
+    g.eof = MAPSIZE
+    if g.size - g.offset < MAPSIZE {
+        // mapping covers tail of the file; we do have a mapped byte which is past eof
+        g.eof = g.size - g.offset
+    }
+}
+
+fn moveMappingFurther(g: mut &G): bool {
+    if g.size - g.offset < MAPSIZE { return false }       // can't move mapping even further
+    var pos = g.cur
+    if pos >= PAGESIZE {
+        // move offset up until current position is in 1st page
+        while true {
+            g.offset += PAGESIZE
+            pos -= PAGESIZE
+            if pos < PAGESIZE { break }
+        }
+        remap(g, pos)
+        return true
+    }
+    return false
+}
+
+fn moveMappingLower(g: mut &G): bool {
+    if g.offset == 0 { return false }        // we are at 0 already
+    var pos = g.cur
+    // move offset down until current position is in last page
+    pos += PAGESIZE
+    while pos < MAPSIZE {
+        pos += PAGESIZE
+        g.offset -= PAGESIZE
+        if g.offset == 0 { break }
+    }
+    pos -= PAGESIZE
+    remap(g, pos)
+    return true
+}
+
+// bb_strtoull(s, NULL, 0) as an off_t: ULLONG_MAX (-1) on any error.
+fn strtoullOff(s: &str): int {
+    if len(s) == 0 { return -1 }
+    let c = int(s[0])
+    if !((c >= int('0') && c <= int('9')) || (c >= int('a') && c <= int('z')) || (c >= int('A') && c <= int('Z'))) { return -1 }
+    let sc = num.cStrtoull(s, 0)
+    if sc.err != 0 { return -1 }
+    if sc.end < len(s) {
+        let n = int(s[sc.end])
+        if (n >= int('0') && n <= int('9')) || (n >= int('a') && n <= int('z')) || (n >= int('A') && n <= int('Z')) { return -1 }
+    }
+    if sc.value > u64(0x7fffffffffffffff) { return -1 - int(0xffffffffffffffff - sc.value) }
+    return int(sc.value)
+}
+
+fn terminalHeight(): int {
+    var fd = -1
+    var closeMe = -1
+    if sys.isatty(1) { fd = 1 }
+    else if sys.isatty(2) { fd = 2 }
+    else if sys.isatty(0) { fd = 0 }
+    else {
+        fd = sys.open("/dev/tty", sys.O_RDONLY)
+        closeMe = fd
+    }
+    var v = 0
+    var win: []byte = array(8, byte(0))
+    if fd >= 0 && sys.ioctl(fd, sys_util.TIOCGWINSZ, mut &win) == 0 { v = int(win[0]) | (int(win[1]) << 8) }
+    match sys.getenv("LINES") {
+        Some(s) {
+            let sc = num.cStrtoull(&s, 10)
+            v = if sc.end > 0 && sc.value < 100000 { int(sc.value) } else { 0 }
+        }
+        None {}
+    }
+    if closeMe >= 0 { sys.close(closeMe) }
+    if v <= 1 || v >= 30000 { v = 24 }
+    return v
+}
+
+pub fn main(argv: []str): int {
+    let o = getopt.getopt32(&argv, "^\0=1")        // one arg
+    var g = G{half: 0, fd: -1, height: terminalHeight(), row: 0, win: [], cur: 0, eof: 0, size: 0, offset: 0,
+              orig: array(60, byte(0)), kb: rk.newKeyBuf()}
+    g.fd = xio.xopen(&o.argv[0], sys.O_RDWR)
+    g.size = xio.xlseek(g.fd, 0, 2)
+    // TERMIOS_RAW_CRNL suppresses \n -> \r\n translation, helps with down-arrow
+    bb.out(ESC + "[?1049h")
+    var raw: []byte = array(60, byte(0))
+    sys.tcgetattr(0, mut &g.orig)
+    for q in 0..60 { raw[q] = g.orig[q] }
+    // c_iflag &= ~(IXON | ICRNL); c_oflag &= ~ONLCR; c_lflag &= ~(ICANON | ECHO | ECHONL); VMIN = 1; VTIME = 0
+    raw[1] = raw[1] & byte(0xfa)          // IXON (0x400) and ICRNL (0x100) are in the second byte
+    raw[4] = raw[4] & byte(0xfb)
+    raw[12] = raw[12] & byte(0xff ^ (2 | 8 | 0x40))
+    raw[17 + 6] = byte(1)
+    raw[17 + 5] = byte(0)
+    sys.tcsetattr(0, 0, &raw)
+    let fatal: []int = [1, 2, 15, 13, 3, 6, 14, 26, 24, 25, 10, 12]
+    sys_util.sigprocmask(sys_util.SIG_BLOCK, &fatal)
+    let sfd = sys_util.signalfd(&fatal)
+    remap(mut &g, 0)
+    redraw(mut &g, 0)
+    while true {
+        bb.flushAll()
+        var key = -1
+        if len(g.kb.pend) == 0 {
+            // wait for a key or a signal
+            let fds: []int = [0, sfd]
+            let evs: []int = [1, 1]
+            var rev: []int = [0, 0]
+            while true {
+                let r = sys_util.pollMany(&fds, &evs, -1, mut &rev)
+                if r >= 0 || sys.errno() != sys.EINTR { break }
+            }
+            if rev[1] != 0 {
+                let sig = sys_util.readSignalfd(sfd)
+                restoreTerm(&g)
+                sys_util.sigprocmask(sys_util.SIG_UNBLOCK, &fatal)
+                run_shell.killMyselfWithSig(sig)
+            }
+        }
+        key = rk.readKey(mut &g.kb, 0, -1)
+        var cnt = 1
+        if key >= int('A') && key <= int('Z') { key = key | 0x20 }       // convert A-Z to a-z
+        var act = 0        // 0: nothing special, 1: the digit entry, 2: right, 3: down, 4: left, 5: up
+        if (key >= int('a') && key <= int('f')) || (key >= int('0') && key <= int('9')) { act = 1 }
+        else if key == lineedit.KEYCODE_RIGHT { act = 2 }
+        else if key == lineedit.KEYCODE_PAGEDOWN { cnt = g.height; act = 3 }
+        else if key == lineedit.KEYCODE_DOWN { act = 3 }
+        else if key == lineedit.KEYCODE_LEFT { act = 4 }
+        else if key == lineedit.KEYCODE_PAGEUP { cnt = g.height; act = 5 }
+        else if key == lineedit.KEYCODE_UP { act = 5 }
+        else if key == int('\n') || key == int('\r') { act = 6 }
+        else if key == 24 { act = 7 }
+        if act == 1 {
+            var k = key
+            if k >= int('a') { k = k - (int('a') - int('0') - 10) }
+            var skip = false
+            if g.cur == g.eof {
+                if !moveMappingFurther(mut &g) {
+                    // already at EOF; extend the file
+                    g.size += 1
+                    if g.size <= 0 || sys.ftruncate(g.fd, g.size) != 0 {
+                        g.size -= 1
+                        skip = true
+                    } else {
+                        g.eof += 1
+                    }
+                }
+            }
+            if !skip {
+                k -= int('0')
+                var b = byteAt(&g, g.cur) & 0xf0
+                if g.half == 0 {
+                    b = byteAt(&g, g.cur) & 0x0f
+                    k = k << 4
+                }
+                g.win[g.cur] = byte(b + k)
+                // write it through
+                sys.lseek(g.fd, g.offset + g.cur, 0)
+                var one: []byte = [byte(b + k)]
+                sys.fullWrite(g.fd, &one, 1)
+                // can't just print one updated hex char: need to update right-hand ASCII too
+                redrawCurLine(&g)
+                act = 2
+            } else {
+                act = 0
+            }
+        }
+        if act == 2 {
+            if g.cur != g.eof {         // eof - don't allow going past it
+                let b = byteAt(&g, g.cur)
+                if g.half == 0 {
+                    g.half = 1
+                    bb.out(hexUp(b)[0..1])
+                } else {
+                    g.half = 0
+                    g.cur += 1
+                    if g.cur & 15 == 0 {
+                        // rightmost pos, wrap to next line
+                        if g.cur == g.eof { moveMappingFurther(mut &g) }
+                        bb.out(ESC + "[46D")        // cursor left 3*15 + 1 chars
+                        act = 3
+                        cnt = 1
+                    } else {
+                        bb.out(hexUp(b)[1..2] + " ")
+                    }
+                }
+            }
+            if act == 2 { act = 0 }
+        }
+        if act == 3 {
+            var first = true
+            while true {
+                // k_down (not for the wrap from the right edge: that enters at "down")
+                var doDown = true
+                if !(first && g.half == 0 && (g.cur & 15) == 0 && key != lineedit.KEYCODE_DOWN && key != lineedit.KEYCODE_PAGEDOWN) {
+                    g.cur += 16
+                    if g.cur >= g.eof {
+                        moveMappingFurther(mut &g)
+                        if g.cur > g.eof {
+                            // _after_ eof - don't allow this
+                            g.cur -= 16
+                            if g.cur < 0 { moveMappingLower(mut &g) }
+                            doDown = false
+                        }
+                    }
+                }
+                if !doDown { break }
+                first = false
+                bb.out("\n")      // down one line, possibly scroll screen
+                g.row += 1
+                if g.row >= g.height {
+                    g.row -= 1
+                    redrawCurLine(&g)
+                }
+                cnt -= 1
+                if cnt == 0 { break }
+            }
+        } else if act == 4 {
+            if g.half != 0 {
+                g.half = 0
+                bb.out(ESC + "[D")
+            } else if g.cur & 15 == 0 {
+                // leftmost pos, wrap to prev line
+                var go = true
+                if g.cur == 0 {
+                    if !moveMappingLower(mut &g) { go = false }       // first line, don't do anything
+                }
+                if go {
+                    g.half = 1
+                    g.cur -= 1
+                    bb.out(ESC + "[46C")        // cursor right 3*15 + 1 chars
+                    // goto up
+                    if g.row != 0 {
+                        g.row -= 1
+                        bb.out(ESC + "[A")      // up (won't scroll)
+                    } else {
+                        bb.out(ESC + "M")       // scroll up
+                        redrawCurLine(&g)
+                    }
+                }
+            } else {
+                g.half = 1
+                g.cur -= 1
+                bb.out(ESC + "[2D")
+            }
+        } else if act == 5 {
+            while true {
+                if g.cur < 16 {
+                    if !moveMappingLower(mut &g) { break }        // already at 0, stop
+                }
+                g.cur -= 16
+                if g.row != 0 {
+                    g.row -= 1
+                    bb.out(ESC + "[A")          // up (won't scroll)
+                } else {
+                    bb.out(ESC + "M")           // scroll up
+                    redrawCurLine(&g)
+                }
+                cnt -= 1
+                if cnt == 0 { break }
+            }
+        } else if act == 6 {
+            // [Enter]: goto specified position
+            bb.out(ESC + "[999;1H" + ESC + "[K")          // go to last line
+            var inp = xio.stdinFile()
+            let r = lineedit.readLineInput(mut &inp, "Go to (dec,0Xhex,0oct): ", 28)
+            if r.len > 0 {
+                var t = strtoullOff(&r.line)
+                if t >= g.size { t = g.size - 1 }
+                var cursor = t & (PAGESIZE - 1)
+                t -= cursor
+                if t < 0 {
+                    cursor = 0
+                    t = 0
+                }
+                if t != 0 && cursor < 0x1ff {
+                    // very close to end of page, possibly to EOF: move one page lower
+                    t -= PAGESIZE
+                    cursor += PAGESIZE
+                }
+                g.offset = t
+                remap(mut &g, cursor)
+                redraw(mut &g, cursor)
+            } else {
+                // ^C/EOF/error: exit
+                restoreTerm(&g)
+                return 0
+            }
+        } else if act == 7 {
+            restoreTerm(&g)
+            return 0
+        }
+    }
+    return 0
+}

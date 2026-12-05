@@ -37,7 +37,15 @@ tmux screens). Applets: cat, true, false.
 
 ## Wave 3: shells and networking clients (about 30)
 Networking: agent H (worktree ~/Work/lexell-bb-h, branch bb/h), started
-2026-12-05. Shells (ash/sh, hush, cttyhack) not started.
+2026-12-05. ash/sh and cttyhack: agent I (~/Work/lexell-bb-i, bb/i),
+started 2026-12-05. hush not started.
+
+## Wave 4: testable without root (agent J, ~/Work/lexell-bb-j, bb/j)
+runit (chpst envdir envuidgid setuidgid softlimit svlogd runsv runsvdir sv
+svc svok), file-system tools on image files (mkswap mkfs.minix fsck.minix
+mke2fs mkfs.ext2 mkfs.vfat mkdosfs blkid findfs fdisk chattr lsattr
+fatattr), logging (logger syslogd klogd logread), crond, mail (makemime
+reformime sendmail popmaildir).
 
 ash/sh, hush, cttyhack; wget, nc, nslookup, telnet, ftpget, ftpput, tftp,
 whois, ipcalc, ping, ping6 (user namespace), httpd, ftpd, telnetd, tcpsvd,
