@@ -98,6 +98,7 @@
 | sort | coreutils/sort.c | 26/26 | 80/80 |  |
 | start-stop-daemon | debianutils/start_stop_daemon.c | - | 52/52 |  |
 | strings | miscutils/strings.c | 1/1 | 36/36 | |
+| stty | coreutils/stty.c | - | 189/189 |  |
 | sum | coreutils/sum.c | 3/3 | 18/18 |  |
 | tac | coreutils/tac.c |  | 19/19 |  |
 | tail | coreutils/tail.c | 4/4 | 62/62 | 4/4 |
