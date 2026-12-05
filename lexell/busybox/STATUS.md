@@ -9,6 +9,9 @@
 | link | coreutils/link.c | n/a | 10/10 |  |
 | ln | coreutils/ln.c | 6/6 | 36/36 | n/a |
 | mkdir | coreutils/mkdir.c | 2/2 | 33/33 |  |
+| mkfifo | coreutils/mkfifo.c | n/a | 16/16 |  |
+| mknod | coreutils/mknod.c | n/a | 18/18 |  |
+| mktemp | coreutils/mktemp.c | n/a | 32/32 |  |
 | pwd | coreutils/pwd.c | 1/1 | 16/16 |  |
 | readlink | coreutils/readlink.c | 6/6 | 26/26 |  |
 | realpath | coreutils/realpath.c | 10/10 | 19/19 |  |
