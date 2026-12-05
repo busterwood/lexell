@@ -1,0 +1,406 @@
+// libarchive/bz/compress.c: the bzip2 block compressor: run-length output, the
+// move-to-front transform, the Huffman table selection and the bit output.
+// BZIP2_SPEED is 1.
+
+import "./bzlib_private" as bp
+import "./blocksort"
+import "./huffman"
+
+// BZ2_bsInitWrite
+pub fn bsInitWrite(s: mut &bp.EState) {
+    s.bsLive = 0
+    s.bsBuff = 0
+}
+
+// bsFinishWrite
+fn bsFinishWrite(s: mut &bp.EState) {
+    while s.bsLive > 0 {
+        s.zbits[s.posZ] = byte(s.bsBuff >> 24)
+        s.posZ += 1
+        s.bsBuff = (s.bsBuff << 8) & 0xffffffff
+        s.bsLive -= 8
+    }
+}
+
+// bsW: The back end proper: writes n bits of v
+fn bsW(s: mut &bp.EState, n: int, v: int) {
+    while s.bsLive >= 8 {
+        s.zbits[s.posZ] = byte(s.bsBuff >> 24)
+        s.posZ += 1
+        s.bsBuff = (s.bsBuff << 8) & 0xffffffff
+        s.bsLive -= 8
+    }
+    s.bsBuff = s.bsBuff | ((v << (32 - s.bsLive - n)) & 0xffffffff)
+    s.bsLive += n
+}
+
+fn bsW16(s: mut &bp.EState, v: int) {
+    while s.bsLive >= 8 {
+        s.zbits[s.posZ] = byte(s.bsBuff >> 24)
+        s.posZ += 1
+        s.bsBuff = (s.bsBuff << 8) & 0xffffffff
+        s.bsLive -= 8
+    }
+    s.bsBuff = s.bsBuff | ((v << (16 - s.bsLive)) & 0xffffffff)
+    s.bsLive += 16
+}
+
+// bsW1_1: write the bit 1
+fn bsW11(s: mut &bp.EState) {
+    if s.bsLive >= 8 {
+        s.zbits[s.posZ] = byte(s.bsBuff >> 24)
+        s.posZ += 1
+        s.bsBuff = (s.bsBuff << 8) & 0xffffffff
+        s.bsLive -= 8
+    }
+    s.bsBuff = s.bsBuff | (1 << (31 - s.bsLive))
+    s.bsLive += 1
+}
+
+// bsW1_0: write the bit 0
+fn bsW10(s: mut &bp.EState) {
+    if s.bsLive >= 8 {
+        s.zbits[s.posZ] = byte(s.bsBuff >> 24)
+        s.posZ += 1
+        s.bsBuff = (s.bsBuff << 8) & 0xffffffff
+        s.bsLive -= 8
+    }
+    s.bsLive += 1
+}
+
+fn bsPutU16(s: mut &bp.EState, u: int) { bsW16(s, u) }
+
+fn bsPutU32(s: mut &bp.EState, u: int) {
+    bsW16(s, (u >> 16) & 0xffff)
+    bsW16(s, u & 0xffff)
+}
+
+// makeMaps_e
+fn makeMapsE(s: mut &bp.EState) {
+    var cnt = 0
+    for i in 0..256 {
+        if s.inUse[i] != 0 {
+            s.unseqToSeq[i] = cnt
+            cnt += 1
+        }
+    }
+    s.nInUse = cnt
+}
+
+// inner_loop: the move-to-front step, returns the position of ll_i in yy
+fn innerLoop(yy: mut &[]int, llI: int): int {
+    var rtmp = yy[1]
+    yy[1] = yy[0]
+    var ryyJ = 1
+    while llI != rtmp {
+        ryyJ += 1
+        let rtmp2 = rtmp
+        rtmp = yy[ryyJ]
+        yy[ryyJ] = rtmp2
+    }
+    yy[0] = rtmp
+    return ryyJ
+}
+
+// generateMTFValues
+fn generateMTFValues(s: mut &bp.EState) {
+    var yy: []int = array(256, 0)
+    var wr = 0
+    var zPend = 0
+
+    makeMapsE(s)
+
+    for i in 0..s.nInUse + 2 { s.mtfFreq[i] = 0 }
+    for i in 0..s.nInUse { yy[i] = i }
+
+    for i in 0..s.nblock {
+        var j = s.ptr[i] - 1
+        if j < 0 { j += s.nblock }
+        let llI = s.unseqToSeq[int(s.block[j])]
+
+        if yy[0] == llI {
+            zPend += 1
+            continue
+        }
+        if zPend > 0 {
+            // process_zPend
+            zPend -= 1
+            while true {
+                let run = zPend & 1
+                s.mtfv[wr] = run
+                wr += 1
+                s.mtfFreq[run] += 1
+                zPend -= 2
+                if zPend < 0 { break }
+                zPend = zPend / 2
+            }
+            zPend = 0
+        }
+        j = innerLoop(mut &yy, llI)
+        s.mtfv[wr] = j + 1
+        wr += 1
+        s.mtfFreq[j + 1] += 1
+    }
+
+    if zPend > 0 {
+        zPend -= 1
+        while true {
+            let run = zPend & 1
+            s.mtfv[wr] = run
+            wr += 1
+            s.mtfFreq[run] += 1
+            zPend -= 2
+            if zPend < 0 { break }
+            zPend = zPend / 2
+        }
+    }
+
+    s.mtfv[wr] = s.nInUse + 1
+    wr += 1
+    s.mtfFreq[s.nInUse + 1] += 1
+
+    s.nMTF = wr
+}
+
+const BZ_LESSER_ICOST: int = 0
+const BZ_GREATER_ICOST: int = 15
+
+const A: int = bp.BZ_MAX_ALPHA_SIZE
+
+// sendMTFValues
+fn sendMTFValues(s: mut &bp.EState) {
+    var cost: []int = array(bp.BZ_N_GROUPS, 0)
+    let alphaSize = s.nInUse + 2
+
+    for t in 0..bp.BZ_N_GROUPS {
+        for v in 0..alphaSize { s.len[t * A + v] = BZ_GREATER_ICOST }
+    }
+
+    // Decide how many coding tables to use
+    var nGroups = 2
+    if s.nMTF >= 200 { nGroups += 1 }
+    if s.nMTF >= 600 { nGroups += 1 }
+    if s.nMTF >= 1200 { nGroups += 1 }
+    if s.nMTF >= 2400 { nGroups += 1 }
+
+    // Generate an initial set of coding tables
+    var gs = 0
+    {
+        var nPart = nGroups
+        var remF = s.nMTF
+        while nPart > 0 {
+            let tFreq = remF / nPart
+            var ge = gs
+            var aFreq = 0
+            while aFreq < tFreq && ge < alphaSize {
+                aFreq += s.mtfFreq[ge]
+                ge += 1
+            }
+            ge -= 1
+
+            if ge > gs && nPart != nGroups && nPart != 1 && ((nGroups - nPart) % 2 == 1) {
+                aFreq -= s.mtfFreq[ge]
+                ge -= 1
+            }
+
+            for v in 0..alphaSize {
+                if v >= gs && v <= ge {
+                    s.len[(nPart - 1) * A + v] = BZ_LESSER_ICOST
+                } else {
+                    s.len[(nPart - 1) * A + v] = BZ_GREATER_ICOST
+                }
+            }
+
+            nPart -= 1
+            gs = ge + 1
+            remF -= aFreq
+        }
+    }
+
+    // Iterate up to BZ_N_ITERS times to improve the tables.
+    var nSelectors = 0
+    for _ in 0..bp.BZ_N_ITERS {
+        for t in 0..nGroups {
+            for v in 0..alphaSize { s.rfreq[t * A + v] = 0 }
+        }
+
+        nSelectors = 0
+        gs = 0
+        while true {
+            // Set group start & end marks.
+            if gs >= s.nMTF { break }
+            var ge = gs + bp.BZ_G_SIZE - 1
+            if ge >= s.nMTF { ge = s.nMTF - 1 }
+
+            // Calculate the cost of this group as coded by each of the coding
+            // tables.
+            for t in 0..nGroups { cost[t] = 0 }
+            for i in gs..ge + 1 {
+                let icv = s.mtfv[i]
+                for t in 0..nGroups { cost[t] += s.len[t * A + icv] }
+            }
+
+            // Find the coding table which is best for this group, and record
+            // its identity in the selector table.
+            var bc = cost[0]
+            var bt = 0
+            for t in 1..nGroups {
+                if cost[t] < bc {
+                    bc = cost[t]
+                    bt = t
+                }
+            }
+            s.selector[nSelectors] = bt
+            nSelectors += 1
+
+            // Increment the symbol frequencies for the selected table.
+            while gs <= ge {
+                s.rfreq[bt * A + s.mtfv[gs]] += 1
+                gs += 1
+            }
+        }
+
+        // Recompute the tables based on the accumulated frequencies.
+        for t in 0..nGroups {
+            huffman.hbMakeCodeLengths(s, t * A, t * A, alphaSize, 17)
+        }
+    }
+
+    // Compute MTF values for the selectors.
+    {
+        var pos: []int = array(bp.BZ_N_GROUPS, 0)
+        for i in 0..nGroups { pos[i] = i }
+        for i in 0..nSelectors {
+            let llI = s.selector[i]
+            var j = 0
+            var tmp = pos[j]
+            while llI != tmp {
+                j += 1
+                let tmp2 = tmp
+                tmp = pos[j]
+                pos[j] = tmp2
+            }
+            pos[0] = tmp
+            s.selectorMtf[i] = j
+        }
+    }
+
+    // Assign actual codes for the tables.
+    for t in 0..nGroups {
+        var minLen = 32
+        var maxLen = 0
+        for i in 0..alphaSize {
+            if s.len[t * A + i] > maxLen { maxLen = s.len[t * A + i] }
+            if s.len[t * A + i] < minLen { minLen = s.len[t * A + i] }
+        }
+        huffman.hbAssignCodes(s, t * A, minLen, maxLen, alphaSize)
+    }
+
+    // Transmit the mapping table.
+    {
+        var inUse16 = 0
+        for i in 0..16 {
+            var any = 0
+            for k in 0..16 {
+                if s.inUse[i * 16 + k] != 0 { any = 1 }
+            }
+            inUse16 = inUse16 * 2 + any
+        }
+        bsW16(s, inUse16)
+        for i in 0..16 {
+            if (inUse16 >> (15 - i)) & 1 != 0 {
+                var v16 = 0
+                for j in 0..16 { v16 = v16 * 2 + s.inUse[i * 16 + j] }
+                bsW16(s, v16)
+            }
+        }
+    }
+
+    // Now the selectors.
+    bsW(s, 3, nGroups)
+    bsW(s, 15, nSelectors)
+    for i in 0..nSelectors {
+        for _ in 0..s.selectorMtf[i] { bsW11(s) }
+        bsW10(s)
+    }
+
+    // Now the coding tables.
+    for t in 0..nGroups {
+        var curr = s.len[t * A]
+        bsW(s, 5, curr)
+        for i in 0..alphaSize {
+            while curr < s.len[t * A + i] {
+                bsW(s, 2, 2)
+                curr += 1           // 10
+            }
+            while curr > s.len[t * A + i] {
+                bsW(s, 2, 3)
+                curr -= 1           // 11
+            }
+            bsW10(s)
+        }
+    }
+
+    // And finally, the block data proper
+    var selCtr = 0
+    gs = 0
+    while true {
+        if gs >= s.nMTF { break }
+        var ge = gs + bp.BZ_G_SIZE - 1
+        if ge >= s.nMTF { ge = s.nMTF - 1 }
+        let sel = s.selector[selCtr]
+        while gs <= ge {
+            let sym = s.mtfv[gs]
+            bsW(s, s.len[sel * A + sym], s.code[sel * A + sym])
+            gs += 1
+        }
+        selCtr += 1
+    }
+}
+
+// BZ2_compressBlock
+pub fn compressBlock(s: mut &bp.EState, isLastBlock: bool) {
+    var origPtr = 0
+
+    if s.nblock > 0 {
+        // BZ_FINALISE_CRC
+        s.blockCRC = (~s.blockCRC) & 0xffffffff
+        s.combinedCRC = ((s.combinedCRC << 1) | (s.combinedCRC >> 31)) & 0xffffffff
+        s.combinedCRC = s.combinedCRC ^ s.blockCRC
+        origPtr = blocksort.blockSort(s)
+    }
+
+    // the output goes to zbits from the start (the C code puts it behind the
+    // block in the same buffer)
+    s.posZ = 0
+    s.stateOutPos = 0
+
+    // If this is the first block, create the stream header.
+    if s.blockNo == 1 {
+        bsInitWrite(s)
+        bsPutU32(s, bp.BZ_HDR_BZH0 + s.blockSize100k)
+    }
+
+    if s.nblock > 0 {
+        bsPutU32(s, 0x31415926)
+        bsPutU16(s, 0x5359)
+
+        // Now the block's CRC, so it is in a known place.
+        bsPutU32(s, s.blockCRC)
+
+        // Now a single bit indicating no randomisation.
+        bsW10(s)
+
+        bsW(s, 24, origPtr)
+        generateMTFValues(s)
+        sendMTFValues(s)
+    }
+
+    // If this is the last block, add the stream trailer.
+    if isLastBlock {
+        bsPutU32(s, 0x17724538)
+        bsPutU16(s, 0x5090)
+        bsPutU32(s, s.combinedCRC)
+        bsFinishWrite(s)
+    }
+}

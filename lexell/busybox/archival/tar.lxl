@@ -1,0 +1,632 @@
+// archival/tar.c: Mini tar implementation for busybox, based on code taken
+// from the GNU tar and the previous busybox tar. With FEATURE_TAR_CREATE,
+// FEATURE_TAR_FROM, AUTODETECT, GNU extensions, TO_COMMAND, UNAME_GNAME,
+// NOPRESERVE_TIME and LONG_OPTIONS; SEAMLESS gz, bz2, xz and lzma.
+// applet: tar
+
+import "../libbb/bb"
+import "../libbb/bb_pwd"
+import "../libbb/getopt"
+import "../libbb/printable_string"
+import "../libbb/recursive_action"
+import "../libbb/sys"
+import "../libbb/xio"
+import "../usage_data"
+import "./chksum_and_xwrite_tar_header"
+import "./libarchive/bb_archive" as ar
+import "./libarchive/data_extract_all"
+import "./libarchive/data_extract_to_command"
+import "./libarchive/data_extract_to_stdout"
+import "./libarchive/decompress_bunzip2"
+import "./libarchive/decompress_gunzip"
+import "./libarchive/decompress_unlzma"
+import "./libarchive/decompress_unxz"
+import "./libarchive/filter_accept_reject_list"
+import "./libarchive/find_list_entry"
+import "./libarchive/get_header_tar"
+import "./libarchive/header_list"
+import "./libarchive/header_verbose_list"
+import "./libarchive/init_handle"
+import "./libarchive/open_transformer"
+import "./libarchive/seek_by_read"
+import "./libarchive/unsafe_prefix"
+import "./libarchive/unsafe_symlink_target"
+
+// ---------------------------------------------------------------- create
+
+type HardLinkInfo = record {
+    dev: int
+    ino: int
+    name: str
+}
+
+// struct TarBallInfo, kept in module variables (the recursive_action callbacks have no user data)
+var TB_FD: int = 0
+var TB_VERBOSE: int = 0
+var TB_EXCLUDE: []str = []
+var TB_HLINFOS: []HardLinkInfo = []
+var TB_HLINFO: int = -1                 // index in TB_HLINFOS or -1 (NULL)
+var TB_STAT_DEV: int = 0
+var TB_STAT_INO: int = 0
+
+const REGTYPE: int = 48         // '0'
+const LNKTYPE: int = 49
+const SYMTYPE: int = 50
+const CHRTYPE: int = 51
+const BLKTYPE: int = 52
+const DIRTYPE: int = 53
+const FIFOTYPE: int = 54
+const GNULONGLINK: int = 75     // 'K'
+const GNULONGNAME: int = 76     // 'L'
+
+const H_NAME: int = 0
+const H_MODE: int = 100
+const H_UID: int = 108
+const H_GID: int = 116
+const H_SIZE: int = 124
+const H_MTIME: int = 136
+const H_CHKSUM: int = 148
+const H_TYPEFLAG: int = 156
+const H_LINKNAME: int = 157
+const H_UNAME: int = 265
+const H_GNAME: int = 297
+const H_DEVMAJOR: int = 329
+const H_DEVMINOR: int = 337
+
+// Put an octal string into the specified buffer. The number is zero padded
+// and possibly null terminated, or truncated to the length.
+fn putOctal(hdr: mut &[byte], at: int, width0: int, value: int) {
+    var digits = ""
+    var x = value
+    if x == 0 { digits = "0" }
+    while x != 0 {
+        digits.addByte(byte(48 + (x & 7)))
+        x = (x >> 3) & 0x1fffffffffffffff
+    }
+    var s = ""
+    var i = len(digits)
+    while i > 0 {
+        i -= 1
+        s.addByte(digits[i])
+    }
+    // sprintf("%0*llo", len, value)
+    while len(s) < width0 { s = "0" + s }
+    let width = len(s)
+    var t = s[width - width0..].clone()
+    // Drop a leading zero (the NUL goes to its place)
+    var out: []byte = array(width0, byte(0))
+    if t[0] == '0' {
+        for k in 1..width0 { out[k - 1] = t[k] }
+        out[width0 - 1] = 0
+    } else {
+        for k in 0..width0 { out[k] = t[k] }
+    }
+    for k in 0..width0 { hdr[at + k] = out[k] }
+}
+
+// strncpy(dst, src, n): zero padded; no NUL when src is n or more bytes
+fn strncpyInto(hdr: mut &[byte], at: int, n: int, src: &str) {
+    for k in 0..n {
+        hdr[at + k] = if k < len(src) { src[k] } else { 0 }
+    }
+}
+
+// GNU long names and link names
+fn writeLongname(fd: int, kind: int, name: &str, dirIn: bool) {
+    var header: []byte = array(512, byte(0))
+    header[H_TYPEFLAG] = byte(kind)
+    let ll = "././@LongLink"
+    for k in 0..len(ll) { header[H_NAME + k] = ll[k] }
+    // mode, uid, gid, size, mtime: '0'
+    for k in H_MODE..H_MTIME + 12 { header[k] = '0' }
+    header[H_MODE + 7] = 0
+    header[H_UID + 7] = 0
+    header[H_GID + 7] = 0
+    header[H_MTIME + 11] = 0
+    var dir = if dirIn { 1 } else { 0 }
+    var size = len(name) + 1 + dir
+    putOctal(mut &header, H_SIZE, 12, size)
+    chksum_and_xwrite_tar_header.chksumAndXwriteTarHeader(fd, mut &header)
+    dir = dir * 2
+    // Write the name (the last byte of the name is NUL, or "/" and NUL for a dir)
+    var body: []byte = array(size, byte(0))
+    for k in 0..len(name) { body[k] = name[k] }
+    if dir != 0 { body[len(name)] = '/' }
+    xio.xwrite(fd, &body[0..size])
+    // the padding to a block
+    let pad = (-size) & (ar.TAR_BLOCK_SIZE - 1)
+    var zeros: []byte = array(pad, byte(0))
+    xio.xwrite(fd, &zeros)
+}
+
+// Write out a tar header for the specified file/directory/whatever
+fn writeTarHeader(headerName: &str, fileName: &str, st: &sys.Stat): bool {
+    var header: []byte = array(512, byte(0))
+    strncpyInto(mut &header, H_NAME, 100, headerName)
+    putOctal(mut &header, H_MODE, 8, st.mode & 4095)
+    putOctal(mut &header, H_UID, 8, st.uid)
+    putOctal(mut &header, H_GID, 8, st.gid)
+    for k in 0..11 { header[H_SIZE + k] = '0' }
+    putOctal(mut &header, H_MTIME, 12, if st.mtime >= 0 { st.mtime } else { 0 })
+    // safe_strncpy: at most 31 bytes and a NUL
+    let un = bb_pwd.uid2unameUtoa(st.uid)
+    let gn = bb_pwd.gid2groupUtoa(st.gid)
+    for k in 0..31 { if k < len(un) { header[H_UNAME + k] = un[k] } }
+    for k in 0..31 { if k < len(gn) { header[H_GNAME + k] = gn[k] } }
+
+    var longLinkName = ""
+    var needLongLink = false
+    if TB_HLINFO >= 0 {
+        // hardlink
+        header[H_TYPEFLAG] = byte(LNKTYPE)
+        let hn = TB_HLINFOS[TB_HLINFO].name.clone()
+        strncpyInto(mut &header, H_LINKNAME, 100, &hn)
+        if header[H_LINKNAME + 99] != 0 { writeLongname(TB_FD, GNULONGLINK, &hn, false) }
+    } else if st.isLnk() {
+        let lp = sys.readlink(fileName)
+        if lp.isNone() {
+            bb.perrorMsg("can't read link '" + fileName + "'")
+            return false
+        }
+        let lpath = lp.unwrapOr("")
+        header[H_TYPEFLAG] = byte(SYMTYPE)
+        strncpyInto(mut &header, H_LINKNAME, 100, &lpath)
+        if header[H_LINKNAME + 99] != 0 { writeLongname(TB_FD, GNULONGLINK, &lpath, false) }
+    } else if st.isDir() {
+        header[H_TYPEFLAG] = byte(DIRTYPE)
+        // Append '/' only if there is a space for it
+        if header[H_NAME + 99] == 0 {
+            var l = 0
+            while header[H_NAME + l] != 0 { l += 1 }
+            header[H_NAME + l] = '/'
+        }
+    } else if st.isChr() {
+        header[H_TYPEFLAG] = byte(CHRTYPE)
+        putOctal(mut &header, H_DEVMAJOR, 8, sys.major(st.rdev))
+        putOctal(mut &header, H_DEVMINOR, 8, sys.minor(st.rdev))
+    } else if st.isBlk() {
+        header[H_TYPEFLAG] = byte(BLKTYPE)
+        putOctal(mut &header, H_DEVMAJOR, 8, sys.major(st.rdev))
+        putOctal(mut &header, H_DEVMINOR, 8, sys.minor(st.rdev))
+    } else if st.isFifo() {
+        header[H_TYPEFLAG] = byte(FIFOTYPE)
+    } else if st.isReg() {
+        let filesize = st.size
+        if filesize <= 68719476735 {
+            putOctal(mut &header, H_SIZE, 12, filesize)
+        } else {
+            // Does it fit into 95 bits of a base-256 number? (GNU extension)
+            var p8 = H_SIZE + 12
+            var fs = filesize
+            while true {
+                p8 -= 1
+                header[p8] = byte(fs & 0xff)
+                fs = fs >> 8
+                if p8 == H_SIZE { break }
+            }
+            header[p8] = header[p8] | 0x80
+        }
+        header[H_TYPEFLAG] = byte(REGTYPE)
+    } else {
+        bb.errorMsg(fileName + ": unknown file type")
+        return false
+    }
+
+    if header[H_NAME + 99] != 0 {
+        writeLongname(TB_FD, GNULONGNAME, headerName, st.isDir())
+    }
+
+    // Now write the header
+    chksum_and_xwrite_tar_header.chksumAndXwriteTarHeader(TB_FD, mut &header)
+
+    // Now do the verbose thing
+    if TB_VERBOSE != 0 {
+        let line = printable_string.printableString(headerName) + (if st.isDir() { "/" } else { "" }) + "\n"
+        if TB_FD == 1 {
+            sys.writeStr(2, &line)
+        } else {
+            bb.out(&line)
+        }
+    }
+    return true
+}
+
+// exclude_file
+fn excludeFile(excluded: &[]str, file: &str): bool {
+    for i in 0..len(excluded) {
+        let pat: &str = &excluded[i]
+        if len(pat) > 0 && pat[0] == '/' {
+            if find_list_entry.fnmatch(pat, file, find_list_entry.FNM_PATHNAME | find_list_entry.FNM_LEADING_DIR) {
+                return true
+            }
+        } else {
+            // Check every path component of file
+            for p in 0..len(file) {
+                if (p == 0 || file[p - 1] == '/') && file[p] != '/' {
+                    if find_list_entry.fnmatch(pat, &file[p..].clone(), find_list_entry.FNM_PATHNAME | find_list_entry.FNM_LEADING_DIR) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    return false
+}
+
+fn writeFileToTarball(state: &recursive_action.RState, fileName: &str, st: &sys.Stat): int {
+    var inputFileFd = -1
+
+    // Strip leading '/' (must be before memorizing hardlink's name)
+    let headerName = fileName[unsafe_prefix.skipUnsafePrefix(fileName)..].clone()
+    if len(headerName) == 0 {
+        // The whole name was "/" or "../"
+        return recursive_action.TRUE
+    }
+
+    let excl = TB_EXCLUDE.clone()
+    if excludeFile(&excl, &headerName) { return recursive_action.SKIP }
+
+    // It is against the rules to archive a socket
+    if st.isSock() {
+        bb.errorMsg(fileName + ": socket ignored")
+        return recursive_action.TRUE
+    }
+
+    // It is a bad idea to store the archive we are in the process of creating,
+    // so check the device and inode to be sure that this particular file isn't
+    // the new tarball
+    TB_HLINFO = -1
+    if !st.isDir() && st.nlink > 1 {
+        for k in 0..len(TB_HLINFOS) {
+            // findHardLinkInfo: most recently added first
+            let idx = len(TB_HLINFOS) - 1 - k
+            if TB_HLINFOS[idx].ino == st.ino && TB_HLINFOS[idx].dev == st.dev {
+                TB_HLINFO = idx
+                break
+            }
+        }
+        if TB_HLINFO < 0 {
+            var more = TB_HLINFOS.clone()
+            append(mut &more, HardLinkInfo{dev: st.dev, ino: st.ino, name: headerName.clone()})
+            TB_HLINFOS = more
+        }
+    }
+
+    if TB_STAT_DEV == st.dev && TB_STAT_INO == st.ino {
+        bb.errorMsg(fileName + ": file is the archive; skipping")
+        return recursive_action.TRUE
+    }
+
+    if TB_HLINFO < 0 && st.isReg() {
+        inputFileFd = xio.openOrWarn(fileName, sys.O_RDONLY)
+        if inputFileFd < 0 {
+            // Problem opening the input file: warning already printed
+            return recursive_action.FALSE
+        }
+    }
+
+    if !writeTarHeader(&headerName, fileName, st) { return recursive_action.FALSE }
+
+    if inputFileFd >= 0 {
+        xio.copyfdExactSize(inputFileFd, TB_FD, st.size)
+        sys.close(inputFileFd)
+        // Pad the file up to the tar block size
+        let readSize = (-st.size) & (ar.TAR_BLOCK_SIZE - 1)
+        var zeros: []byte = array(readSize, byte(0))
+        xio.xwrite(TB_FD, &zeros)
+    }
+    return recursive_action.TRUE
+}
+
+// vfork_compressor: runs "gzip -f" (or bzip2, lzma, xz) on the tar stream
+fn vforkCompressor(tarFd: int, gzip: &str) {
+    sys.signalDisp(sys.SIGPIPE, sys.SIG_IGN)
+    let data = match sys.pipe() {
+        Some(p) { p }
+        None { bb.perrorMsgAndDie("can't create pipe") }
+    }
+    // the status of exec travels in a close-on-exec pipe
+    let status = match sys.pipe() {
+        Some(p) { p }
+        None { bb.perrorMsgAndDie("can't create pipe") }
+    }
+    sys.fcntl(status.w, 2, 1)         // F_SETFD, FD_CLOEXEC
+    bb.flushAll()
+    let pid = sys.fork()
+    if pid < 0 { bb.perrorMsgAndDie("vfork") }
+    if pid == 0 {
+        sys.close(data.w)
+        sys.close(status.r)
+        var tfd = tarFd
+        // The child's stdin is the data pipe, its stdout the tar file
+        if tfd == 0 { tfd = sys.dup(tfd) }
+        xio.xmoveFd(data.r, 0)
+        xio.xmoveFd(tfd, 1)
+        sys.execvp(gzip, &[gzip.clone(), "-f".clone()])
+        // exec failed
+        var eb: []byte = array(4, byte(0))
+        let e = sys.errno()
+        for k in 0..4 { eb[k] = byte((e >> (8 * k)) & 0xff) }
+        sys.safeWrite(status.w, &eb, 4)
+        sys.exitNow(1)
+    }
+    xio.xmoveFd(data.w, tarFd)
+    sys.close(data.r)
+    sys.close(status.w)
+    var eb: []byte = array(4, byte(0))
+    let n = sys.fullRead(status.r, mut &eb, 4)
+    sys.close(status.r)
+    if n == 4 {
+        let e = int(eb[0]) | (int(eb[1]) << 8) | (int(eb[2]) << 16) | (int(eb[3]) << 24)
+        bb.errorMsgErrnoAndDie("can't execute '" + gzip + "'", e)
+    }
+}
+
+// writeTarFile: 1 on errors
+fn writeTarFile(recurseFlags: int, filelist: &[]str, gzip: Option[str]): int {
+    var errorFlag = false
+    match sys.fstat(TB_FD) {
+        Some(st) {
+            TB_STAT_DEV = st.dev
+            TB_STAT_INO = st.ino
+        }
+        None { bb.perrorMsgAndDie("can't stat tar file") }
+    }
+    match gzip {
+        Some(g) { vforkCompressor(TB_FD, &g) }
+        None {}
+    }
+    for i in 0..len(filelist) {
+        if recursive_action.recursiveAction(&filelist[i], recurseFlags, writeFileToTarball, writeFileToTarball) == 0 {
+            errorFlag = true
+        }
+    }
+    // Write two empty blocks to the end
+    var zeros: []byte = array(2 * ar.TAR_BLOCK_SIZE, byte(0))
+    xio.xwrite(TB_FD, &zeros)
+    sys.close(TB_FD)        // ensure compressor gets EOF
+    if errorFlag { bb.errorMsg("error exit delayed from previous errors") }
+    match gzip {
+        Some(g) {
+            // Wait for the compressor to finish
+            let w = sys.waitpid(-1, 0)
+            if w.pid == -1 {
+                bb.perrorMsg("waitpid")
+            } else if !sys.wifexited(w.status) || sys.wexitstatus(w.status) != 0 {
+                // gzip was killed or has exited with nonzero!
+                errorFlag = true
+            }
+        }
+        None {}
+    }
+    return if errorFlag { 1 } else { 0 }
+}
+
+// append_file_list_to_list: the lines of every file of list
+fn appendFileListToList(list: &[]str): []str {
+    var newlist: []str = []
+    for i in 0..len(list) {
+        var src = xio.xfopenStdin(&list[i])
+        while true {
+            match src.getline() {
+                Some(line) {
+                    var l = line.clone()
+                    // last_char_is(line, '/') and cp > line: a lone "/" stays
+                    if len(l) > 1 && l[len(l) - 1] == '/' { l = l[0..len(l) - 1].clone() }
+                    append(mut &newlist, l)
+                }
+                None { break }
+            }
+        }
+        src.close()
+    }
+    return newlist
+}
+
+// ---------------------------------------------------------------- options
+
+const OPT_TEST: int = 1 << 0
+const OPT_EXTRACT: int = 1 << 1
+const OPT_BASEDIR: int = 1 << 2
+const OPT_TARNAME: int = 1 << 3
+const OPT_2STDOUT: int = 1 << 4
+const OPT_NOPRESERVE_OWNER: int = 1 << 5
+const OPT_P: int = 1 << 6
+const OPT_VERBOSE: int = 1 << 7
+const OPT_KEEP_OLD: int = 1 << 8
+const OPT_CREATE: int = 1 << 9
+const OPT_DEREFERENCE: int = 1 << 10
+const OPT_BZIP2: int = 1 << 11
+const OPT_INCLUDE_FROM: int = 1 << 12
+const OPT_EXCLUDE_FROM: int = 1 << 13
+const OPT_GZIP: int = 1 << 14
+const OPT_XZ: int = 1 << 15
+const OPT_AUTOCOMPRESS_BY_EXT: int = 1 << 16
+const OPT_NOPRESERVE_TIME: int = 1 << 17
+const OPT_STRIP_COMPONENTS: int = 1 << 18
+const OPT_LZMA: int = 1 << 19
+const OPT_NORECURSION: int = 1 << 20
+const OPT_2COMMAND: int = 1 << 21
+const OPT_NUMERIC_OWNER: int = 1 << 22
+const OPT_NOPRESERVE_PERM: int = 1 << 23
+const OPT_OVERWRITE: int = 1 << 24
+const OPT_ANY_COMPRESS: int = OPT_BZIP2 | OPT_LZMA | OPT_GZIP | OPT_XZ
+
+const TAR_LONGOPTS: str = "list\x00\x00t" + "extract\x00\x00x" + "directory\x00\x01C" + "file\x00\x01f" +
+    "to-stdout\x00\x00O" + "no-same-owner\x00\x00o" + "same-permissions\x00\x00p" + "verbose\x00\x00v" +
+    "keep-old\x00\x00k" + "create\x00\x00c" + "dereference\x00\x00h" + "bzip2\x00\x00j" +
+    "files-from\x00\x01T" + "exclude-from\x00\x01X" + "gzip\x00\x00z" + "xz\x00\x00J" +
+    "auto-compress\x00\x00a" + "touch\x00\x00m" + "strip-components\x00\x01\xf8" + "lzma\x00\x00\xf9" +
+    "no-recursion\x00\x00\xfa" + "to-command\x00\x01\xfb" + "numeric-owner\x00\x00\xfc" +
+    "no-same-permissions\x00\x00\xfd" + "overwrite\x00\x00\xfe" + "exclude\x00\x01\xff"
+
+// xchdir
+// TODO dedupe: libbb/xfuncs_printf.c
+fn xchdir(path: &str) {
+    if sys.chdir(path) != 0 { bb.perrorMsgAndDie("can't change directory to '" + path + "'") }
+}
+
+fn isSuffixedWith(s: &str, suffix: &str): bool {
+    return len(s) >= len(suffix) && s[len(s) - len(suffix)..] == suffix
+}
+
+// get_shell_name
+fn getShellName(): str {
+    match sys.getenv("SHELL") {
+        Some(s) { if len(s) > 0 { return s } }
+        None {}
+    }
+    match bb_pwd.getpwuid(sys.getuid()) {
+        Some(pw) { if len(pw.shell) > 0 { return pw.shell } }
+        None {}
+    }
+    return "/bin/sh"
+}
+
+pub fn main(argvIn: []str): int {
+    var argv = argvIn.clone()
+    var th = init_handle.initHandle()
+    th.ahFlags = ar.ARCHIVE_CREATE_LEADING_DIRS | ar.ARCHIVE_RESTORE_DATE | ar.ARCHIVE_UNLINK_OLD
+    if sys.getuid() != 0 { th.ahFlags = th.ahFlags | ar.ARCHIVE_DONT_RESTORE_PERM }
+
+    if len(argv) > 1 && argv[1] == "--version" {
+        bb.outLine("tar (busybox) " + usage_data.VERSION[1..])
+        return 0
+    }
+
+    // Prepend '-' to the first argument if required: options of the form
+    // "tar xvf file" are rewritten as "-xvf" with the f moved to the end
+    if len(argv) > 1 && len(argv[1]) > 0 && argv[1][0] != '-' {
+        var a = argv[1].clone()
+        var f = -1
+        for i in 0..len(a) { if a[i] == 'f' { f = i; break } }
+        if f >= 0 {
+            // move the 'f' to the end
+            a = a[0..f].clone() + a[f + 1..] + "f"
+        }
+        argv[1] = "-" + a
+    }
+
+    let o = getopt.getopt32long(&argv, "^txC:f:Oopvk" + "ch" + "j" + "T:*X:*" + "z" + "J" + "a" + "m" + "\xf8:" +
+        "\x00" + "tt:vv:" + "\xff::" + "c:" + "t:x:" + "c--tx:t--cx:x--ct" + ":\xf8+", TAR_LONGOPTS)
+    let opt0 = o.flags
+    var opt = opt0
+    let verboseFlag = o.count('t') + o.count('v')
+    var tarFilename = "-"
+    if o.on('f') { tarFilename = o.arg('f').clone() }
+    let baseDir = if o.on('C') { Some(o.arg('C').clone()) } else { None }
+    th.tarStripComponents = if o.on(byte(0xf8)) { o.num(byte(0xf8)) } else { 0 }
+    if o.on(byte(0xfb)) { th.tarToCommand = o.arg(byte(0xfb)).clone() }
+    var rejectList: []str = []
+    for x in o.list('X') { append(mut &rejectList, x.clone()) }
+    var acceptList: []str = []
+    for x in o.list('T') { append(mut &acceptList, x.clone()) }
+    var excludes: []str = []
+    for x in o.list(byte(0xff)) { append(mut &excludes, x.clone()) }
+
+    if verboseFlag != 0 { th.actionHeader = header_verbose_list.headerVerboseList }
+    if verboseFlag == 1 { th.actionHeader = header_list.headerList }
+    if opt & OPT_EXTRACT != 0 { th.actionData = data_extract_all.dataExtractAll }
+    if opt & OPT_2STDOUT != 0 {
+        th.actionData = data_extract_to_stdout.dataExtractToStdout
+        th.dataToStdout = true
+    }
+    if opt & OPT_2COMMAND != 0 {
+        sys.setenv("TAR_FILETYPE", "f")
+        sys.signalDisp(sys.SIGPIPE, sys.SIG_IGN)
+        th.actionData = data_extract_to_command.dataExtractToCommand
+        th.dataToStdout = false
+        th.tarToCommandShell = getShellName()
+    }
+    if opt & OPT_KEEP_OLD != 0 { th.ahFlags = th.ahFlags & ~ar.ARCHIVE_UNLINK_OLD }
+    if opt & OPT_NUMERIC_OWNER != 0 { th.ahFlags = th.ahFlags | ar.ARCHIVE_NUMERIC_OWNER }
+    if opt & OPT_NOPRESERVE_OWNER != 0 { th.ahFlags = th.ahFlags | ar.ARCHIVE_DONT_RESTORE_OWNER }
+    if opt & OPT_NOPRESERVE_PERM != 0 { th.ahFlags = th.ahFlags | ar.ARCHIVE_DONT_RESTORE_PERM }
+    if opt & OPT_OVERWRITE != 0 {
+        th.ahFlags = th.ahFlags & ~ar.ARCHIVE_UNLINK_OLD
+        th.ahFlags = th.ahFlags | ar.ARCHIVE_O_TRUNC
+    }
+    if opt & OPT_NOPRESERVE_TIME != 0 { th.ahFlags = th.ahFlags & ~ar.ARCHIVE_RESTORE_DATE }
+
+    th.reject = appendFileListToList(&rejectList)
+    for x in &excludes { append(mut &th.reject, x.clone()) }
+    th.accept = appendFileListToList(&acceptList)
+
+    for a in &o.argv {
+        var s = a.clone()
+        // last_char_is(*argv, '/'): cp > *argv, strip it
+        if len(s) > 1 && s[len(s) - 1] == '/' { s = s[0..len(s) - 1].clone() }
+        append(mut &th.accept, s)
+    }
+
+    if len(th.accept) > 0 || len(th.reject) > 0 { th.filter = filter_accept_reject_list.filterAcceptRejectList }
+
+    // Open the tar file
+    var tarFd = 0
+    var flags = sys.O_RDONLY
+    if opt & OPT_CREATE != 0 {
+        // Make sure there is at least one file to tar up
+        if len(th.accept) == 0 { bb.errorMsgAndDie("empty archive") }
+        tarFd = 1
+        flags = sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC
+    }
+    if tarFilename == "-" {
+        th.srcFd = tarFd
+        th.seek = seek_by_read.seekByRead
+    } else if flags == sys.O_RDONLY && (opt & OPT_ANY_COMPRESS) == 0 && isSuffixedWith(&tarFilename, ".lzma") {
+        th.srcFd = open_transformer.openZipped(&tarFilename, false)
+        if th.srcFd < 0 { bb.perrorMsgAndDie("can't open '" + tarFilename + "'") }
+    } else {
+        th.srcFd = xio.xopen(&tarFilename, flags)
+        if (opt & OPT_AUTOCOMPRESS_BY_EXT) != 0 && flags != sys.O_RDONLY {
+            if isSuffixedWith(&tarFilename, "gz") { opt = opt | OPT_GZIP }
+            if isSuffixedWith(&tarFilename, "bz2") { opt = opt | OPT_BZIP2 }
+            if isSuffixedWith(&tarFilename, "xz") { opt = opt | OPT_XZ }
+            if isSuffixedWith(&tarFilename, "lzma") { opt = opt | OPT_LZMA }
+        }
+    }
+
+    if baseDir.isSome() { xchdir(&baseDir.unwrapOr("")) }
+
+    if opt & OPT_CREATE != 0 {
+        var zipMode: Option[str] = None
+        if opt & OPT_GZIP != 0 { zipMode = Some("gzip") }
+        if opt & OPT_BZIP2 != 0 { zipMode = Some("bzip2") }
+        if opt & OPT_LZMA != 0 { zipMode = Some("lzma") }
+        if opt & OPT_XZ != 0 { zipMode = Some("xz") }
+        TB_FD = th.srcFd
+        TB_VERBOSE = verboseFlag
+        TB_EXCLUDE = th.reject.clone()
+        return writeTarFile((if opt & OPT_DEREFERENCE != 0 { recursive_action.ACTION_FOLLOWLINKS } else { 0 }) |
+                            (if opt & OPT_NORECURSION != 0 { 0 } else { recursive_action.ACTION_RECURSE }),
+                            &th.accept, zipMode)
+    }
+
+    if opt & OPT_ANY_COMPRESS != 0 {
+        var xformer: fn(mut &ar.XState): int = decompress_gunzip.unpackGzStream
+        if opt & OPT_GZIP != 0 { xformer = decompress_gunzip.unpackGzStream }
+        if opt & OPT_BZIP2 != 0 { xformer = decompress_bunzip2.unpackBz2Stream }
+        if opt & OPT_LZMA != 0 { xformer = decompress_unlzma.unpackLzmaStream }
+        if opt & OPT_XZ != 0 { xformer = decompress_unxz.unpackXzStream }
+        open_transformer.forkTransformer(th.srcFd, 0, xformer)
+        // can't lseek over pipes
+        th.seek = seek_by_read.seekByRead
+    }
+
+    // Zero the exit status; a failure is bb_got_signal = EXIT_FAILURE
+    var gotSignal = 1
+    while get_header_tar.getHeaderTar(mut &th) == 0 { gotSignal = 0 }
+
+    // Check that every file that should have been extracted was
+    unsafe_symlink_target.createLinksFromList(&th.linkPlaceholders)
+
+    for i in 0..len(th.accept) {
+        if find_list_entry.findListEntry(&th.reject, &th.accept[i]) < 0 &&
+           find_list_entry.findListEntry(&th.passed, &th.accept[i]) < 0 {
+            bb.errorMsgAndDie(th.accept[i] + ": not found in archive")
+        }
+    }
+
+    if open_transformer.checkErrorsInChildren(0) { gotSignal = 1 }
+    return gotSignal
+}
