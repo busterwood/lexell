@@ -1,0 +1,403 @@
+// archival/cpio.c: mini cpio, based on the old busybox cpio and the GNU cpio
+// manual. Newc and crc formats only; -o needs "-H newc". With FEATURE_CPIO_O,
+// FEATURE_CPIO_P, FEATURE_CPIO_IGNORE_DEVNO and FEATURE_CPIO_RENUMBER_INODES.
+// applet: cpio
+
+import "../libbb/bb"
+import "../libbb/bb_pwd"
+import "../libbb/getopt"
+import "../libbb/num"
+import "../libbb/sys"
+import "../libbb/xio"
+import "./libarchive/bb_archive" as ar
+import "./libarchive/common"
+import "./libarchive/data_extract_all"
+import "./libarchive/data_extract_to_stdout"
+import "./libarchive/filter_accept_list"
+import "./libarchive/get_header_cpio"
+import "./libarchive/header_list"
+import "./libarchive/header_verbose_list"
+import "./libarchive/init_handle"
+import "./libarchive/unsafe_symlink_target"
+
+const OPT_EXTRACT: int = 1 << 0
+const OPT_TEST: int = 1 << 1
+const OPT_NUL_TERMINATED: int = 1 << 2
+const OPT_UNCONDITIONAL: int = 1 << 3
+const OPT_VERBOSE: int = 1 << 4
+const OPT_CREATE_LEADING_DIR: int = 1 << 5
+const OPT_PRESERVE_MTIME: int = 1 << 6
+const OPT_DEREF: int = 1 << 7
+const OPT_FILE: int = 1 << 8
+const OPT_OWNER: int = 1 << 9
+const OPT_CREATE: int = 1 << 10
+const OPT_FORMAT: int = 1 << 11
+const OPT_PASSTHROUGH: int = 1 << 12
+const OPT_QUIET: int = 1 << 13
+const OPT_2STDOUT: int = 1 << 14
+const OPT_IGNORE_DEVNO: int = 1 << 15
+const OPT_RENUMBER_INODES: int = 1 << 16
+
+const CPIO_LONGOPTS: str = "extract\x00\x00i" + "list\x00\x00t" + "create\x00\x00o" + "format\x00\x01H" +
+    "pass-through\x00\x00p" + "owner\x00\x01R" + "file\x00\x01F" + "verbose\x00\x00v" + "null\x00\x000" +
+    "quiet\x00\x00\xff" + "to-stdout\x00\x00\xfe" + "ignore-devno\x00\x00\xfd" + "renumber-inodes\x00\x00\xfc"
+
+// G: the owner given by -R (struct bb_uidgid_t, -1 when not set) and next_inode
+var OWNER_UID: int = -1
+var OWNER_GID: int = -1
+var NEXT_INODE: int = 0
+
+// xchdir
+// TODO dedupe: libbb/xfuncs_printf.c
+fn xchdir(path: &str) {
+    if sys.chdir(path) != 0 { bb.perrorMsgAndDie("can't change directory to '" + path + "'") }
+}
+
+// get_uidgid / xget_uidgid / parse_chown_usergroup_or_die
+// TODO dedupe: libpwdgrp/uidgid_get.c
+fn getUidgid(ug: &str): Option[[]int] {
+    var user = ug.clone()
+    var group: Option[str] = None
+    var colon = -1
+    for i in 0..len(ug) { if ug[i] == ':' { colon = i; break } }
+    if colon >= 0 {
+        user = ug[0..colon].clone()
+        group = Some(ug[colon + 1..].clone())
+    }
+    var uid = 0
+    var gid = 0
+    let n = num.strtou(&user, 10)
+    if n.err == 0 {
+        uid = n.value
+        match bb_pwd.getpwuid(n.value) {
+            Some(pw) { gid = pw.gid }
+            None { gid = n.value }
+        }
+    } else {
+        match bb_pwd.getpwnam(&user) {
+            Some(pw) {
+                uid = pw.uid
+                gid = pw.gid
+            }
+            None { return None }
+        }
+    }
+    match group {
+        Some(g) {
+            let m = num.strtou(&g, 10)
+            if m.err == 0 {
+                gid = m.value
+            } else {
+                match bb_pwd.getgrnam(&g) {
+                    Some(gr) { gid = gr.gid }
+                    None { return None }
+                }
+            }
+        }
+        None {}
+    }
+    return Some([uid, gid])
+}
+
+fn parseChownUsergroupOrDie(userGroup: &str) {
+    OWNER_UID = -1
+    OWNER_GID = -1
+    var group = -1
+    for i in 0..len(userGroup) { if userGroup[i] == ':' { group = i; break } }
+    if group < 0 {
+        OWNER_UID = bb_pwd.getUgId(userGroup, bb_pwd.xuname2uid)
+    } else if group == 0 {
+        OWNER_GID = bb_pwd.getUgId(&userGroup[1..].clone(), bb_pwd.xgroup2gid)
+    } else {
+        var ug = userGroup.clone()
+        if group + 1 == len(userGroup) { ug = userGroup[0..group].clone() }
+        match getUidgid(&ug) {
+            Some(r) {
+                OWNER_UID = r[0]
+                OWNER_GID = r[1]
+            }
+            None { bb.errorMsgAndDie("unknown user/group " + ug) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- cpio -o
+
+fn hex8(v: int): str {
+    let digits = "0123456789ABCDEF"
+    var s = ""
+    var sh = 28
+    while sh >= 0 {
+        s.addByte(digits[(v >> sh) & 15])
+        sh -= 4
+    }
+    return s
+}
+
+fn cpioPad4(size: int): int {
+    var i = (-size) & 3
+    let r = size + i
+    while i > 0 {
+        bb.outByte(0)
+        i -= 1
+    }
+    return r
+}
+
+type CpioStat = record {
+    ino: int
+    mode: int
+    uid: int
+    gid: int
+    nlink: int
+    mtime: int
+    size: int
+    dev: int
+    rdev: int
+}
+
+fn fromStat(st: &sys.Stat): CpioStat {
+    return CpioStat{ino: st.ino, mode: st.mode, uid: st.uid, gid: st.gid, nlink: st.nlink,
+                    mtime: st.mtime, size: st.size, dev: st.dev, rdev: st.rdev}
+}
+
+// struct inodes_s: the names are a stack, the last is the head of the C list
+type Inodes = record {
+    st: CpioStat
+    names: []str
+    mappedInode: int
+}
+
+// xmalloc_readlink_or_warn
+fn readlinkOrWarn(path: &str): Option[str] {
+    let r = sys.readlink(path)
+    if r.isNone() {
+        let err = sys.errno()
+        var msg = "not a symlink"
+        if err != sys.EINVAL { msg = sys.strerror(err) }
+        bb.errorMsg(path + ": cannot read link: " + msg)
+    }
+    return r
+}
+
+fn cpioO(opt: int): int {
+    var links: []Inodes = []
+    var bytes = 0
+    var inp = xio.stdinFile()
+    var eof = false
+    var name = ""
+    var st = CpioStat{ino: 0, mode: 0, uid: 0, gid: 0, nlink: 0, mtime: 0, size: 0, dev: 0, rdev: 0}
+    while true {
+        var isTrailer = false
+        var haveLine = false
+        if !eof {
+            let line = if (opt & OPT_NUL_TERMINATED) != 0 { inp.readUntil(0, false) } else { inp.getline() }
+            match line {
+                Some(l) {
+                    haveLine = true
+                    // a C string ends at the first NUL
+                    var ln = l.clone()
+                    for k in 0..len(l) { if l[k] == 0 { ln = l[0..k].clone(); break } }
+                    var p = 0
+                    while p + 1 < len(ln) && ln[p] == '.' && ln[p + 1] == '/' {
+                        p += 1
+                        while p < len(ln) && ln[p] == '/' { p += 1 }
+                    }
+                    name = ln[p..].clone()
+                }
+                None { eof = true }
+            }
+        }
+        if haveLine {
+            if len(name) == 0 { continue }
+            var rst: Option[sys.Stat] = None
+            if (opt & OPT_DEREF) != 0 { rst = sys.stat(&name) } else { rst = sys.lstat(&name) }
+            if rst.isNone() { bb.perrorMsgAndDie(name) }
+            st = fromStat(&rst.unwrapOr(sys.Stat{dev: 0, ino: 0, nlink: 0, mode: 0, uid: 0, gid: 0, rdev: 0,
+                size: 0, blksize: 0, blocks: 0, atime: 0, atimeNs: 0, mtime: 0, mtimeNs: 0, ctime: 0, ctimeNs: 0}))
+            if OWNER_UID != -1 { st.uid = OWNER_UID }
+            if OWNER_GID != -1 { st.gid = OWNER_GID }
+            let fmt = st.mode & sys.S_IFMT
+            if !(fmt == sys.S_IFLNK || fmt == sys.S_IFREG) { st.size = 0 }
+            if fmt != sys.S_IFDIR && st.nlink > 1 {
+                // Hard link: remember the name, output the file at the end
+                var li = -1
+                var k = len(links)
+                while k > 0 {
+                    k -= 1
+                    if links[k].st.ino == st.ino { li = k; break }
+                }
+                if li < 0 {
+                    var mapped = 0
+                    if (opt & OPT_RENUMBER_INODES) != 0 {
+                        NEXT_INODE += 1
+                        mapped = NEXT_INODE
+                    }
+                    append(mut &links, Inodes{st: st.clone(), names: [], mappedInode: mapped})
+                    li = len(links) - 1
+                }
+                var nm = links[li].names.clone()
+                append(mut &nm, name.clone())
+                links[li].names = nm
+                continue
+            } else if (opt & OPT_RENUMBER_INODES) != 0 {
+                NEXT_INODE += 1
+                st.ino = NEXT_INODE
+            }
+        } else {
+            // next_link
+            if len(links) > 0 {
+                let hd = len(links) - 1
+                st = links[hd].st.clone()
+                var nm = links[hd].names.clone()
+                name = nm[len(nm) - 1].clone()
+                var rest: []str = []
+                for k in 0..len(nm) - 1 { append(mut &rest, nm[k].clone()) }
+                let restLen = len(rest)
+                links[hd].names = rest
+                if links[hd].mappedInode != 0 { st.ino = links[hd].mappedInode }
+                if restLen == 0 {
+                    var nl: []Inodes = []
+                    for k in 0..hd { append(mut &nl, links[k].clone()) }
+                    links = nl
+                } else {
+                    st.size = 0
+                }
+            } else {
+                name = common.CPIO_TRAILER
+                isTrailer = true
+                st = CpioStat{ino: 0, mode: 0, uid: 0, gid: 0, nlink: 0, mtime: 0, size: 0, dev: 0, rdev: 0}
+            }
+        }
+
+        if (opt & OPT_IGNORE_DEVNO) != 0 {
+            st.dev = 0
+            st.rdev = 0
+        }
+        if st.size > 0xffffffff {
+            bb.errorMsgAndDie("error: file '" + name + "' is larger than 4GB")
+        }
+        var hdr = "070701"
+        hdr += hex8(st.ino) + hex8(st.mode) + hex8(st.uid) + hex8(st.gid) + hex8(st.nlink) + hex8(st.mtime) + hex8(st.size)
+        hdr += hex8(sys.major(st.dev)) + hex8(sys.minor(st.dev)) + hex8(sys.major(st.rdev)) + hex8(sys.minor(st.rdev))
+        hdr += hex8(len(name) + 1) + "00000000"
+        hdr += name
+        hdr.addByte(0)
+        bb.out(&hdr)
+        bytes += len(hdr)
+        bytes = cpioPad4(bytes)
+
+        if st.size != 0 {
+            if (st.mode & sys.S_IFMT) == sys.S_IFLNK {
+                let lp = readlinkOrWarn(&name)
+                if lp.isNone() { bb.perrorMsgAndDie(name) }
+                let lpath = lp.unwrapOr("")
+                bb.out(&lpath)
+                bytes += len(lpath)
+            } else {
+                let fd = xio.xopen(&name, sys.O_RDONLY)
+                bb.flushAll()
+                xio.copyfdExactSize(fd, 1, st.size)
+                bytes += st.size
+                sys.close(fd)
+            }
+            bytes = cpioPad4(bytes)
+        }
+
+        if !haveLine {
+            if !isTrailer { continue }      // goto next_link
+            return 0
+        }
+    }
+    return 0
+}
+
+pub fn main(argv: []str): int {
+    var h = init_handle.initHandle()
+    h.ahFlags = ar.ARCHIVE_EXTRACT_NEWER
+    let o = getopt.getopt32long(&argv, "it0uvdmLF:R:" + "oH:" + "p", CPIO_LONGOPTS)
+    var opt = o.flags
+    let args = o.argv.clone()
+    var ai = 0
+    var cpioFmt = ""
+    if o.on('H') { cpioFmt = o.arg('H').clone() }
+    if (opt & OPT_OWNER) != 0 {
+        parseChownUsergroupOrDie(o.arg('R'))
+        h.cpioOwnerUid = OWNER_UID
+        h.cpioOwnerGid = OWNER_GID
+    }
+    if (opt & (OPT_FILE | OPT_CREATE)) == OPT_FILE {
+        xio.xmoveFd(xio.xopen(o.arg('F'), sys.O_RDONLY), 0)
+    }
+    var skipToList = false
+    if (opt & OPT_PASSTHROUGH) != 0 {
+        if len(args) == 0 { bb.showUsage() }
+        if (opt & OPT_CREATE_LEADING_DIR) != 0 { data_extract_all.makeDirectoryRecur(&args[0]) }
+        let pp = sys.pipe()
+        if pp.isNone() { bb.perrorMsgAndDie("can't create pipe") }
+        let p = pp.unwrapOr(sys.Pipe{r: -1, w: -1})
+        bb.flushAll()
+        let pid = sys.fork()
+        if pid < 0 { bb.perrorMsgAndDie("vfork") }
+        if pid == 0 {
+            sys.close(p.r)
+            xio.xmoveFd(p.w, 1)
+            return cpioO(opt)
+        }
+        xchdir(&args[ai])
+        ai += 1
+        sys.close(p.w)
+        xio.xmoveFd(p.r, 0)
+        opt = opt | OPT_EXTRACT
+        skipToList = true
+    }
+    if !skipToList && (opt & OPT_CREATE) != 0 {
+        if len(cpioFmt) == 0 || cpioFmt[0] != 'n' { bb.showUsage() }
+        if (opt & OPT_FILE) != 0 {
+            xio.xmoveFd(xio.xopen3(o.arg('F'), sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC, 0x1b6), 1)
+        }
+        return cpioO(opt)
+    }
+
+    if (opt & (OPT_TEST | OPT_EXTRACT)) == 0 { bb.showUsage() }
+    var listing = false
+    if (opt & OPT_TEST) != 0 {
+        // if both extract and test are specified, assume test only
+        opt = opt & ~OPT_EXTRACT
+        h.actionHeader = header_list.headerList
+        listing = true
+    }
+    if (opt & OPT_EXTRACT) != 0 {
+        h.actionData = data_extract_all.dataExtractAll
+        if (opt & OPT_2STDOUT) != 0 {
+            h.actionData = data_extract_to_stdout.dataExtractToStdout
+            h.dataToStdout = true
+        }
+    }
+    if (opt & OPT_UNCONDITIONAL) != 0 {
+        h.ahFlags = h.ahFlags | ar.ARCHIVE_UNLINK_OLD
+        h.ahFlags = h.ahFlags & ~ar.ARCHIVE_EXTRACT_NEWER
+    }
+    if (opt & OPT_VERBOSE) != 0 {
+        if listing {
+            h.actionHeader = header_verbose_list.headerVerboseList
+        } else {
+            h.actionHeader = header_list.headerList
+        }
+    }
+    if (opt & OPT_CREATE_LEADING_DIR) != 0 { h.ahFlags = h.ahFlags | ar.ARCHIVE_CREATE_LEADING_DIRS }
+    if (opt & OPT_PRESERVE_MTIME) != 0 { h.ahFlags = h.ahFlags | ar.ARCHIVE_RESTORE_DATE }
+    while ai < len(args) {
+        h.filter = filter_accept_list.filterAcceptList
+        append(mut &h.accept, args[ai].clone())
+        ai += 1
+    }
+    h.cpioBlocks = -1
+    while get_header_cpio.getHeaderCpio(mut &h) == 0 {}
+    unsafe_symlink_target.createLinksFromList(&h.linkPlaceholders)
+    if h.cpioBlocks != -1 && (opt & OPT_QUIET) == 0 {
+        bb.flushAll()
+        sys.writeStr(2, &(h.cpioBlocks.toStr() + " blocks\n"))
+    }
+    return 0
+}
