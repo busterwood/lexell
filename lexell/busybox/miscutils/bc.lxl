@@ -17,6 +17,7 @@ import "../libbb/num" as bnum
 import "../libbb/sys"
 import "../libbb/sys_util"
 import "../libbb/xio"
+import "task"
 
 // ---------------------------------------------------------------- numbers
 
@@ -26,6 +27,25 @@ type Res = Result[int, Fail]
 type NumRes = Result[Num, Fail]
 
 fn fail(msg: str): Fail { return Fail{msg: msg} }
+
+// ^C (FEATURE_BC_INTERACTIVE). When stdin is a terminal the C catches SIGINT (record_signo sets
+// G_interrupt), the long loops and the interpreter test the flag and fail without a message, and
+// the next read of a line says "interrupted execution". Here SIGINT cancels the execution
+// (task.cancellable in progExecTty), whose loops look at task.checkpoint(); outside it (parsing,
+// reading) an inbox keeps a SIGINT (G.intBox), and G.intr is G_interrupt.
+fn gotInterrupt(): bool { return task.checkpoint().isErr() }
+
+// G_interrupt, taking a SIGINT that came outside an execution
+fn intPending(g: mut &G): bool {
+    match &g.intBox {
+        Some(b) { if b.tryRecv().isSome() { g.intr = true } }
+        None {}
+    }
+    return g.intr
+}
+
+// The failure of an interrupted calculation: no message (already "reported").
+fn interrupted(): Fail { return Fail{msg: "\0done"} }
 
 const BC_NUM_DEF_SIZE: int = 16
 const BC_NUM_PRINT_WIDTH: int = 70
@@ -360,10 +380,10 @@ fn numSub(a: &Num, b: &Num): Num {
 
 // zbc_num_k: the product of the digit arrays. BusyBox multiplies digit by digit (with a
 // Karatsuba split for long numbers, which gives the same digits); here nine digits at a time.
-fn numK(a: &Num, b: &Num): Num {
-    if a.len == 0 || b.len == 0 { return numZero() }
+fn numK(a: &Num, b: &Num): NumRes {
+    if a.len == 0 || b.len == 0 { return Ok(numZero()) }
     let aone = numIsOne(a)
-    if aone || numIsOne(b) { return numCopy(if aone { b } else { a }) }
+    if aone || numIsOne(b) { return Ok(numCopy(if aone { b } else { a })) }
     let base = 1000000000
     let la = (a.len + 8) / 9
     let lb = (b.len + 8) / 9
@@ -391,6 +411,8 @@ fn numK(a: &Num, b: &Num): Num {
             j += 1
         }
         cl[i + la] += carry
+        // a=2^1000000; a*a <- without check below, this will not be interruptible
+        if gotInterrupt() { return Err(interrupted()) }
     }
     var c = Num{num: array(a.len + b.len + 1, 0), rdx: 0, len: 0, neg: false}
     var m = 0
@@ -409,7 +431,7 @@ fn numK(a: &Num, b: &Num): Num {
         m += 1
     }
     c.len = a.len + b.len - 1 + (if c.num[a.len + b.len - 1] != 0 { 1 } else { 0 })
-    return c
+    return Ok(c)
 }
 
 // zbc_num_m
@@ -426,7 +448,7 @@ fn numM(a: &Num, b: &Num, scale0: int): NumRes {
     cpb.neg = false
     try numShift(mut &cpa, maxrdx)
     try numShift(mut &cpb, maxrdx)
-    var c = numK(&cpa, &cpb)
+    var c = try numK(&cpa, &cpb)
     maxrdx += scale
     numGrow(mut &c, c.len + maxrdx)
     if c.len < maxrdx { c.len += maxrdx }
@@ -471,6 +493,8 @@ fn numD(a: &Num, b: &Num, scale: int): NumRes {
             q += 1
         }
         c.num[i] = q
+        // a=2^100000; scale=40000; 1/a <- without check below, this will not be interruptible
+        if gotInterrupt() { return Err(interrupted()) }
         i -= 1
     }
     numRetireMul(mut &c, scale, a.neg, b.neg)
@@ -822,6 +846,9 @@ type G = record {
     flags: int
     isBc: bool
     ttyin: bool
+    intr: bool                    // G_interrupt: the next read says "interrupted execution"
+    execIntr: bool                // the interpreter loop saw the interrupt
+    intBox: Option[task.Signals]  // SIGINT between two processings (a terminal session only)
     exiting: bool
     files: []str
     stdinF: xio.File
@@ -835,7 +862,7 @@ fn newG(isBc: bool): G {
         exits: [], conds: [], ops: [], errLine: 0,
         progLen: 70, nchars: 0, scale: 0, ibT: 10, obT: 10, results: [], exestack: [], fns: [], fnMap: [],
         vars: [], varMap: [], arrs: [], arrMap: [], strs: [], progConsts: [], last: numNew(), one: numOne(),
-        flags: 0, isBc: isBc, ttyin: false, exiting: false, files: [], stdinF: xio.stdinFile(),
+        flags: 0, isBc: isBc, ttyin: false, intr: false, execIntr: false, intBox: None, exiting: false, files: [], stdinF: xio.stdinFile(),
         fp: xio.stdinFile(), hist: lineedit.newHistory()}
 }
 
@@ -3531,6 +3558,12 @@ fn progExec(g: mut &G): Res {
             progReset(mut &g)
             return s
         }
+        if gotInterrupt() {
+            // the C returns its status (success) here: the parser stops at its next statement
+            progReset(mut &g)
+            g.execIntr = true
+            return Ok(0)
+        }
         fflushAndCheck()
     }
     return Ok(0)
@@ -3600,6 +3633,15 @@ fn badInputByte(g: &G, c: int): bool {
 fn readLineStr(g: mut &G, srcId: int): str {
     while true {
         fflushAndCheck()
+        if intPending(mut &g) {    // ^C was pressed
+            // ^C while running a script (bc SCRIPT): die. We do not return to interactive prompt:
+            // user might be running us from a shell, and SCRIPT might be intended to terminate.
+            if srcId != 0 { bb.xexit(1) }
+            // There was ^C while running calculations. GNU bc says "interrupted execution."
+            // (to stdout, not stderr), GNU dc says "Interrupt!"
+            g.intr = false
+            bb.out("\ninterrupted execution\n")
+        }
         if g.ttyin && srcId == 0 {
             let r = lineedit.readLineInputH(mut &g.stdinF, "", 1024, mut &g.hist)
             if r.len <= 0 { return "" }
@@ -3637,6 +3679,22 @@ fn xcReadLine(g: mut &G, srcId: int) {
 
 // ---------------------------------------------------------------- the machine
 
+// zxc_program_exec in a terminal session: SIGINT ends it (G_interrupt)
+fn progExecTty(g: mut &G): Res {
+    if !g.ttyin { return progExec(mut &g) }
+    g.execIntr = false
+    let r = task.cancellable(&[task.SIGINT], fn(): Res { return progExec(mut &g) })
+    match r {
+        Ok(v) { return v }
+        Err(_) {
+            g.intr = true
+            // the interpreter's own check returned success, a number loop's a failure
+            if g.execIntr { return Ok(0) }
+            return Err(interrupted())
+        }
+    }
+}
+
 fn vmProcess(g: mut &G, text: &str): Res {
     let r = vmProcessInner(mut &g, text)
     match r {
@@ -3658,6 +3716,10 @@ fn vmProcessInner(g: mut &G, text: &str): Res {
         } else {
             s = dcParseExpr(mut &g)
         }
+        if !s.isErr() && intPending(mut &g) {    // ^C: stop parsing
+            parseReset(mut &g)
+            return Err(interrupted())
+        }
         match s {
             Err(e) {
                 // xc_parse_reset: the message first (the C code printed it where it arose)
@@ -3667,7 +3729,7 @@ fn vmProcessInner(g: mut &G, text: &str): Res {
             }
             Ok(_) {}
         }
-        let r = progExec(mut &g)
+        let r = progExecTty(mut &g)
         match r {
             Err(e) {
                 let d = report(&g, &e)
@@ -3822,7 +3884,11 @@ fn vmInit(g: mut &G, lenVar: &str) {
     progInit(mut &g)
     if g.isBc { bcEnvArgs(mut &g) }
     parseCreate(mut &g, BC_PROG_MAIN)
-    if sys.isatty(0) { g.ttyin = true }
+    if sys.isatty(0) {
+        g.ttyin = true
+        // signal_SA_RESTART_empty_mask(SIGINT, record_signo)
+        g.intBox = Some(task.signals(&[task.SIGINT]))
+    }
 }
 
 pub fn main(argv: []str): int {

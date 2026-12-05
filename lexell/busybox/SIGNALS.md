@@ -57,7 +57,7 @@ if sig != 0 { resetTerm(&g); bb.killMyselfWithSig(sig) }   // sig_catcher
 | tar, data_extract_to_command, reformime | busybox / J | PIPE SIG_IGN/DFL around a child | **done**: `task.ignore`/`defaultAction`; children `afterFork` + `prepareExec` | `task.ignore`; child `prepareExec` |
 | dd | busybox | USR1 prints stats (handler) | **done**: USR1 inbox; reads and writes wait in `io.poll` with its mask and print the stats on arrival (not made when fd 0 or 1 is closed: see the note) | inbox, `tryRecv` per block |
 | top | busybox | BB_FATAL_SIGS: restore tty, kill_myself_with_sig | **done**: cancelOn + killMyselfWithSig | (pilot) |
-| bc, dc | busybox | INT record_signo: "interrupted execution" | none | `cancellable([INT])` + `checkpoint` |
+| bc, dc | busybox | INT record_signo: "interrupted execution" | **done**: in a terminal, execution in `cancellable([INT])`, `checkpoint` in mul/div and the interpreter loop, an INT inbox between runs; "interrupted execution" at the next read, exit 1 in a script | `cancellable([INT])` + `checkpoint` |
 | mpstat | busybox | ALRM interval | timed sleep | already a completion (`task.sleep`) |
 | hexedit | busybox | INT/TERM/HUP restore tty, kill_myself | **done**: `cancelOn(fatalSigs)`, a `Tty` guard restores the terminal, `killMyselfWithSig` | `cancelOn` + tty guard |
 | script | busybox | CHLD, WINCH record_signo | **done**: `adopt(child)`, its pidfd in `io.poll`; no WINCH (the C has none, a TODO) | `adopt(child)`, inbox WINCH, `io.poll` |

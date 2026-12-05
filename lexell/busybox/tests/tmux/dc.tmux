@@ -123,3 +123,18 @@ sleep 0.2
 snap
 keys C-d
 wait
+## dc ctrl-c interrupts a calculation and returns to the prompt
+run bb dc; echo "rc=$?"
+sleep 0.4
+type [lax]salax
+keys Enter
+sleep 0.5
+keys C-c
+sleep 0.3
+type 6 7*p
+keys Enter
+sleep 0.2
+snap
+keys C-d
+wait
+snap

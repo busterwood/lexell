@@ -288,3 +288,50 @@ sleep 0.2
 snap
 keys C-d
 wait
+## bc ctrl-c interrupts a calculation and returns to the prompt
+run bb bc -q; echo "rc=$?"
+sleep 0.4
+type while(1){}
+keys Enter
+sleep 0.5
+keys C-c
+sleep 0.3
+type 6*7
+keys Enter
+sleep 0.2
+snap
+keys C-d
+wait
+snap
+# Not tested: SIGINT sent to bc waiting at its prompt (not typed). The reference spins at 100% CPU
+# without output from then on (read_line_input keeps failing); the port says "interrupted execution"
+# at the next line.
+## bc ctrl-c in a script given on the command line ends bc
+$ printf 'print "start\\n"\nwhile(1){}\nprint "after\\n"\n' > s.bc
+run bb bc -q s.bc; echo "rc=$?"
+sleep 0.5
+keys C-c
+sleep 0.3
+snap
+keys C-d
+wait
+snap
+## bc ctrl-c at the prompt ends bc as end of input
+run bb bc -q; echo "rc=$?"
+sleep 0.4
+type 3+3
+keys C-c
+wait
+snap
+## bc SIGTERM kills it as in C
+run bb bc -q; echo "rc=$?"
+sleep 0.4
+signal TERM bc
+wait
+snap
+## bc SIGHUP kills it as in C
+run { bb bc -q; } 2>/dev/null; echo "rc=$?"
+sleep 0.4
+signal HUP bc
+wait
+snap
