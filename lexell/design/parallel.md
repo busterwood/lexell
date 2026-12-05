@@ -465,3 +465,34 @@ return, so their jumps leave the pushes alone.
 `par_map_library` now prints what Linux prints, and all 12 `par_*` run
 tests pass as Windows x64 programs under Wine, with the pool and with
 `LXL_PAR=0`.
+
+### 6.5 The library suite on Windows (2026-12-05)
+
+The conformance suite (502 programs) passes on win64; the library has its own
+run tests, and `lexell/tests/run_win.py` runs all 398 of them as Windows
+programs under Wine, comparing output and status as `win64check.py` does for
+the conformance suite. Today: **244 pass, 40 fail, 114 skipped** (a skip is a
+test that needs a C library as a DLL, a live service, or says `// posix: why`).
+
+The tests found bugs the conformance suite could not reach: `writeFd` took its
+fd for a handle (every writer but stdout), the directory read never advanced
+(`fs.list`, `fs.walk`), standard input was not in the fd table, `fs.symlink`
+and `fs.readlink` were stubs, and `strerror` knew four errnos.
+
+**What is left, largest first.**
+
+1. A refused `net.connect` parks for ever (net_connect_refused, udp_socket and
+   the ten http_* programs): the wait for writability, `rt_sock_poll`'s wake,
+   or the `rtAddr`/`rtSoError` loop in `lib/net.lxl` does not end. This is one
+   root cause and the biggest.
+2. `proc.start` and the pipes around it (six proc_* tests): `lxllib_proc_spawn`
+   exists; the failures are in its args, environment and status.
+3. `task.workers` (five tests): fork has no Windows equivalent. The design for
+   a Windows backend is re-exec under `CreateProcess` and a quiet replay of the
+   program up to the same `workers` call; the POSIX-only parts of the current
+   tests (SIGTERM drains, and the refusals that exist because fork copies
+   threads, the event loop or tasks) have no Windows counterpart and say
+   `// posix:`.
+4. The remainder: `heap_trim_returns`, `os_paths_stdin`, `pgwire_codec`,
+   `pgwire_config`, `redis_basic`, `sqlserver_fake_bulk`, `openai_*`,
+   `lxa_provider_keys`, `lxa_signin`. `task_postgres_*` need a database.

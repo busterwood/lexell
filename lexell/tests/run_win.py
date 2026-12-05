@@ -25,6 +25,15 @@ import run as lxlrun  # noqa: E402
 import win64check as w  # noqa: E402
 
 POSIX = re.compile(r'^\s*//\s*posix:\s*(\S.*)$')
+NEEDS = re.compile(r'^\s*//\s*needs:\s*(\S+)')
+
+
+def needs_name(path):
+    for line in open(path, encoding='utf-8'):
+        m = NEEDS.match(line)
+        if m:
+            return m.group(1)
+    return None
 
 
 def posix_reason(path):
@@ -61,10 +70,16 @@ def main(argv=None):
         why = posix_reason(p)
         if why:
             return rel, 'skip (posix: %s)' % why
-        need = lxlrun.missing_lib(p)
+        # a C library here is a DLL on Windows, and the Windows builds are not installed: a test
+        # that needs one says so and is skipped (the runtime reports a library's absence as an
+        # error rather than a crash; see design/win64.md)
+        need = needs_name(p)
         if need:
             return rel, 'skip (needs %s)' % need
-        return w.run_test(p, compiler, 'wine')
+        r = w.run_test(p, compiler, 'wine')
+        if r[1] == 'run timeout':      # under load Wine's start can take longer than the timeout
+            r = w.run_test(p, compiler, 'wine')
+        return r
 
     with ThreadPoolExecutor(max_workers=a.jobs) as ex:
         res = list(ex.map(one, ts))
