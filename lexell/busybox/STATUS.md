@@ -39,7 +39,9 @@
 | grep | findutils/grep.c | 48/48 (3 skipped as in the reference) | 156/156 | 3/3 |
 | gunzip | archival/bbunzip.c | 6/6 | 56/56 (with zcat) |  |
 | gzip | archival/gzip.c | 3/3, 1 untested (levels off) | 55/55 | 4/4 |
+| hd | util-linux/hexdump.c | in hexdump | in hexdump cases |  |
 | head | coreutils/head.c | 3/3 | 42/42 | 4/4 |
+| hexdump | util-linux/hexdump.c | 10/10 (3 big-endian skipped by the test itself) | 107/107 |  |
 | hostid | coreutils/hostid.c | 1/1 | 7/7 |  |
 | ionice | util-linux/ionice.c | - | 23/23 |  |
 | join | coreutils/join.c | 11/11 | 48/48 |  |
@@ -102,6 +104,7 @@
 | uuidgen | util-linux/uuidgen.c | - | 8/8 (random output checked by pattern) |  |
 | wc | coreutils/wc.c | 5/5 | 40/40 |  |
 | xargs | findutils/xargs.c | 12/12 | 97/97 | 6/6 |
+| xxd | util-linux/hexdump_xxd.c | 10/10 | 90/90 |  |
 | xz | archival/bbunzip.c | no upstream tests | in unxz cases |  |
 | xzcat | archival/bbunzip.c | no upstream tests | in unxz cases |  |
 | yes | coreutils/yes.c |  | 12/12 | 2/2 |
