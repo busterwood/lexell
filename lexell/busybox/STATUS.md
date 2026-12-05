@@ -215,3 +215,5 @@
 | fsck.minix | util-linux/fsck_minix.c | no upstream tests | 174/174 | 30/30 |
 | mkfs.ext2 | util-linux/mkfs_ext2.c | no upstream tests | 81/81 (time, UUID, hash seed masked) |  |
 | mke2fs | util-linux/mkfs_ext2.c | no upstream tests | in mkfs.ext2 cases |  |
+| mkfs.vfat | util-linux/mkfs_vfat.c | 6/10 pass with the host blkid (4 need the port's blkid) | 220/220 (volume ID masked) |  |
+| mkdosfs | util-linux/mkfs_vfat.c | in mkfs.vfat | in mkfs.vfat cases |  |
