@@ -528,7 +528,7 @@ sleep 2
 snap
 wait
 ## ash MAIL notice
-$ echo mail > mbox
+$ echo mail > mbox; touch -d 2001-01-01 mbox
 run PS1='$ ' MAIL=mbox MAILCHECK=0 bb ash
 sleep 0.3
 snap
