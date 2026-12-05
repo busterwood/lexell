@@ -73,15 +73,22 @@ def tree(root, mtime):
         for n in sorted(dns + fns):
             p = os.path.join(dp, n)
             rel = os.path.relpath(p, root)
-            st = os.lstat(p)
+            try:
+                st = os.lstat(p)
+            except PermissionError:
+                out.append('%s unsearchable' % rel)
+                continue
             m = stat.S_IMODE(st.st_mode)
             if stat.S_ISLNK(st.st_mode):
                 out.append('%s -> %s' % (rel, os.readlink(p)))
             elif stat.S_ISDIR(st.st_mode):
                 out.append('%s/ %o' % (rel, m) + (' t=%d' % st.st_mtime if mtime else ''))
             elif stat.S_ISREG(st.st_mode):
-                with open(p, 'rb') as f:
-                    h = hashlib.sha1(f.read()).hexdigest()[:12]
+                try:
+                    with open(p, 'rb') as f:
+                        h = hashlib.sha1(f.read()).hexdigest()[:12]
+                except PermissionError:
+                    h = 'unreadable'
                 out.append('%s %o %d %s' % (rel, m, st.st_size, h) + (' t=%d' % st.st_mtime if mtime else '') +
                            (' nlink=%d' % st.st_nlink if st.st_nlink > 1 else ''))
             else:

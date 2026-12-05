@@ -4,6 +4,9 @@
 |---|---|---|---|---|
 | basename | coreutils/basename.c | 2/2 | 20/20 |  |
 | cat | coreutils/cat.c | 6/6 | 17/17 | 1/1 |
+| chgrp | coreutils/chgrp.c | n/a | 16/16 |  |
+| chmod | coreutils/chmod.c | n/a | 40/40 |  |
+| chown | coreutils/chown.c | n/a | 26/26 |  |
 | dirname | coreutils/dirname.c | 7/7 | 13/13 |  |
 | false | coreutils/false.c | 2/2 | 1/1 | |
 | link | coreutils/link.c | n/a | 10/10 |  |
