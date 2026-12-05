@@ -10,6 +10,7 @@
 | false | coreutils/false.c | 2/2 | 1/1 | |
 | fold | coreutils/fold.c | 4/4 | 32/32 |  |
 | head | coreutils/head.c | 3/3 | 42/42 | 4/4 |
+| join | coreutils/join.c | 11/11 | 48/48 |  |
 | nl | coreutils/nl.c | 3/3 | 30/30 |  |
 | paste | coreutils/paste.c | 7/7 | 32/32 |  |
 | printf | coreutils/printf.c | 25/25 | 70/70 |  |
