@@ -39,6 +39,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -90,6 +92,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -141,6 +145,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -192,6 +198,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -243,6 +251,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -294,6 +304,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -345,6 +357,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -396,6 +410,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -447,6 +463,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -498,6 +516,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -549,6 +569,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -600,6 +622,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -651,6 +675,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -702,6 +728,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -753,6 +781,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -804,6 +834,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -855,6 +887,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -906,6 +940,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -957,6 +993,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -1008,6 +1046,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -1059,6 +1099,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -1110,6 +1152,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -1161,6 +1205,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -1212,6 +1258,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -1263,6 +1311,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -1314,6 +1364,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -1365,6 +1417,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -1416,6 +1470,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -1467,6 +1523,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -1518,6 +1576,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -1569,6 +1629,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -1620,13 +1682,15 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
 EOF_M
 python3 - <<'EOF_P'
 exec(open('m.py').read())
-run(['-x', 'a', 'OK', 'b'], [('send', b'OK'), ('wait', 0.5)])
+run(['--', '-x', 'a', 'OK', 'b'], [('send', b'OK'), ('wait', 0.5)])
 EOF_P
 EOF_INNER
 unshare -rn bash t_inner.sh
@@ -1671,13 +1735,15 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
 EOF_M
 python3 - <<'EOF_P'
 exec(open('m.py').read())
-run(['-OK', 'resend', 'OK', 'done'], [('send', b'OK'), ('wait', 0.5)])
+run(['--', '-OK', 'resend', 'OK', 'done'], [('send', b'OK'), ('wait', 0.5)])
 EOF_P
 EOF_INNER
 unshare -rn bash t_inner.sh
@@ -1722,13 +1788,15 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
 EOF_M
 python3 - <<'EOF_P'
 exec(open('m.py').read())
-run(['TIMEOUT', '1', '-never', 'poke', 'OK', 'done'], [('wait', 1.5), ('send', b'OK'), ('wait', 0.5)])
+run(['--', 'TIMEOUT', '1', '-never', 'poke', 'OK', 'done'], [('wait', 1.5), ('send', b'OK'), ('wait', 0.5)])
 EOF_P
 EOF_INNER
 unshare -rn bash t_inner.sh
@@ -1773,6 +1841,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -1824,6 +1894,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -1875,6 +1947,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -1926,6 +2000,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -1977,6 +2053,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -2028,6 +2106,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -2079,6 +2159,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -2130,6 +2212,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -2181,6 +2265,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -2232,6 +2318,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -2283,6 +2371,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -2335,6 +2425,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -2387,6 +2479,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -2439,6 +2533,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -2491,6 +2587,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -2543,6 +2641,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -2595,6 +2695,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -2647,6 +2749,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -2699,6 +2803,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -2751,6 +2857,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -2803,6 +2911,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)
@@ -2855,6 +2965,8 @@ def run(args, steps, timeout=6, sig=None, stdin_close=False):
     except Exception:
         p.kill(); p.wait(); got += b'<<killed>>'
     err = p.stderr.read()
+    import re
+    err = re.sub(rb'BusyBox v[^\n]*multi-call binary', b'BANNER multi-call binary', err)
     print('rc=%s' % p.returncode)
     print('out=%r' % got)
     print('err=%r' % err)

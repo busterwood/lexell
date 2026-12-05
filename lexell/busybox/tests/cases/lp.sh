@@ -18,7 +18,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -89,7 +94,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -159,7 +169,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -230,7 +245,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -301,7 +321,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -372,7 +397,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -443,7 +473,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -514,7 +549,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -585,7 +625,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -656,7 +701,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -726,7 +776,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -797,7 +852,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -869,7 +929,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -940,7 +1005,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -1011,7 +1081,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -1082,7 +1157,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -1152,7 +1232,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -1222,7 +1307,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -1291,7 +1381,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -1360,7 +1455,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -1428,7 +1528,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -1499,7 +1604,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -1570,7 +1680,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -1641,7 +1756,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -1711,7 +1831,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -1781,7 +1906,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -1851,7 +1981,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -1921,7 +2056,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -1991,7 +2131,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -2061,7 +2206,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -2131,7 +2281,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -2201,7 +2356,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -2269,7 +2429,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -2337,7 +2502,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -2421,7 +2591,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -2505,7 +2680,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -2589,7 +2769,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -2668,7 +2853,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -2747,7 +2937,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -2826,7 +3021,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -2905,7 +3105,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -2984,7 +3189,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -3064,7 +3274,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -3144,7 +3359,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -3223,7 +3443,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -3302,7 +3527,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -3381,7 +3611,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -3460,7 +3695,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -3539,7 +3779,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -3618,7 +3863,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -3697,7 +3947,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -3776,7 +4031,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -3855,7 +4115,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -3934,7 +4199,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -4013,7 +4283,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -4092,7 +4367,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -4172,7 +4452,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -4251,7 +4536,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -4330,7 +4620,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -4409,7 +4704,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
@@ -4488,7 +4788,12 @@ mode = sys.argv[1]
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(os.environ.get('LPPORT', '515')))); s.listen(4)
 open('ready', 'w').close()
 c, _ = s.accept()
-log = open('srv.log', 'wb')
+import re
+class NL:
+    def __init__(s): s.f = open('srv.log', 'wb')
+    def write(s, b): s.f.write(re.sub(rb'fA\d{3}', b'fANNN', b))
+    def close(s): s.f.close()
+log = NL()
 def rd_line():
     b = b''
     while not b.endswith(b'\n'):
