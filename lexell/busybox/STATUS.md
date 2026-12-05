@@ -223,3 +223,7 @@
 | chattr | e2fsprogs/chattr.c | no upstream tests | 41/41 | n/a |
 | lsattr | e2fsprogs/lsattr.c | no upstream tests | 21/21 | n/a |
 | fatattr | util-linux/fatattr.c | no upstream tests | 15/15 (error paths only: the FAT ioctls need a mounted FAT) | n/a |
+| logger | sysklogd/logger.c | no upstream tests | 22/22 | n/a |
+| syslogd | sysklogd/syslogd.c | no upstream tests | 33/33 | n/a |
+| klogd | sysklogd/klogd.c | no upstream tests | 5/5 (error path only: reading the kernel log needs CAP_SYSLOG) | n/a |
+| logread | sysklogd/logread.c | no upstream tests | 9/9 | n/a |

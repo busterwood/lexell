@@ -1,0 +1,153 @@
+// klogd: log kernel messages to syslog (sysklogd/klogd.c). FEATURE_KLOGD_KLOGCTL is on.
+// applet: klogd
+// Mini klogd implementation for busybox. Copyright (C) 2001 by Gennady Feldman,
+// (C) 1999-2004 Erik Andersen, (C) 2000 Karl M. Hegbloom.
+
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/num"
+import "../libbb/run_shell"
+import "../libbb/sys"
+import "../libbb/sys_util"
+import "../libbb/syslog_j"
+import "../libbb/xfuncs_j"
+
+const KLOGD_LOGBUF_SIZE: int = 1024      // COMMON_BUFSIZE
+const OPT_LEVEL: int = 1
+const OPT_FOREGROUND: int = 2
+
+// klogctl(type, bufp, len)
+fn klogctlNull(typ: int, len: int): int {
+    var nb: []byte = []
+    return sys_util.klogctl(typ, mut &nb, len)
+}
+
+// SIGNALS: bb_signals_norestart(BB_FATAL_SIGS, record_signo) so that klogctl(2) fails with EINTR
+// and the loop ends; signal(SIGHUP, SIG_IGN) before it is overridden by that. Here the fatal signals
+// are blocked and taken through a signalfd; klogctl(2) would block in the kernel, so it is only called
+// when klogctl(9) says that there is something to read, and between checks the signalfd is polled.
+// onSignal is the one place that reacts.
+fn onSignal(sig: int): int { return sig }
+
+// bb_error_msg to syslog (logmode = LOGMODE_SYSLOG): the message with its strerror.
+fn syslogPerror(msg: &str) {
+    let e = sys.errno()
+    var m = msg.clone()
+    if e != 0 { m += ": " + sys.strerror(e) }
+    m += "\n"            // msg_eol is part of what bb_verror_msg passes to syslog
+    syslog_j.syslog(syslog_j.LOG_ERR, &m)
+}
+
+pub fn main(argv: []str): int {
+    var i = 0
+    var a = argv.clone()
+    let o = getopt.getopt32(&a, "c:n")
+    if o.on('c') {
+        // Valid levels are between 1 and 8
+        i = num.xatouRange(o.arg('c'), 1, 8)
+    }
+    if !o.on('n') { xfuncs_j.daemonize(xfuncs_j.DAEMON_CHDIR_ROOT) }
+    // logmode = LOGMODE_SYSLOG
+    // klogd_open(): "Open the log. Currently a NOP"
+    klogctlNull(1, 0)
+    syslog_j.openlog("kernel", 0, syslog_j.LOG_KERN)
+    if i != 0 {
+        // "printk() prints a message on the console only if it has a loglevel less than
+        // console_loglevel". Here we set console_loglevel = lvl.
+        klogctlNull(8, i)
+    }
+    // SIGNALS: signal(SIGHUP, SIG_IGN); bb_signals_norestart(BB_FATAL_SIGS, record_signo)
+    let fatal = [sys.SIGHUP, sys.SIGINT, sys.SIGTERM, 13, 3, 6, 14, 26, 24, 25, 10, 12]
+    sys_util.sigprocmask(sys_util.SIG_BLOCK, &fatal)
+    let sfd = sys_util.signalfd(&fatal)
+    syslog_j.syslog(syslog_j.LOG_NOTICE, "klogd started: " + bb.BANNER)
+    xfuncs_j.writePidfileStdPathAndExt("klogd")
+    var used = 0
+    var logBuffer: []byte = array(KLOGD_LOGBUF_SIZE, byte(0))
+    var gotSignal = 0
+    while gotSignal == 0 {
+        // klogd_read(start, KLOGD_LOGBUF_SIZE - 1 - used): "2 -- Read from the log."
+        var n = 0
+        while true {
+            let unread = klogctlNull(9, 0)
+            if unread != 0 {       // data, or an error that klogctl(2) reports
+                var tmp: []byte = array(KLOGD_LOGBUF_SIZE, byte(0))
+                n = sys_util.klogctl(2, mut &tmp, KLOGD_LOGBUF_SIZE - 1 - used)
+                if n > 0 { for k in 0..n { logBuffer[used + k] = tmp[k] } }
+                break
+            }
+            let fds = [sfd]
+            let evs = [sys_util.POLLIN]
+            var rev = [0]
+            sys_util.pollMany(&fds, &evs, 200, mut &rev)
+            if rev[0] != 0 {
+                gotSignal = onSignal(sys_util.readSignalfd(sfd))
+                break
+            }
+        }
+        if gotSignal != 0 { break }
+        if n < 0 {
+            if sys.errno() == sys.EINTR { continue }
+            syslogPerror("klogctl(2) error")
+            break
+        }
+        // Process each newline-terminated line in the buffer
+        var total = used + n
+        var start = 0
+        while true {
+            var nl = start
+            while nl < total && logBuffer[nl] != '\n' { nl += 1 }
+            var newline = -1
+            if nl >= total {
+                // This line is incomplete: move it to the front of the buffer
+                let rest = total - start
+                for k in 0..rest { logBuffer[k] = logBuffer[start + k] }
+                used = rest
+                if used < KLOGD_LOGBUF_SIZE - 1 { break }       // buffer isn't full
+                // buffer is full, log it anyway
+                used = 0
+                nl = total
+            } else {
+                newline = nl + 1
+            }
+            // Extract the priority
+            var priority = syslog_j.LOG_INFO
+            var s = start
+            if s < nl && logBuffer[s] == '<' {
+                s += 1
+                if s < nl {
+                    // strtoul(start, &end, 10)
+                    var e = s
+                    var v = 0
+                    while e < nl && (logBuffer[e] == ' ' || (logBuffer[e] >= 9 && logBuffer[e] <= 13)) { e += 1 }
+                    var neg = false
+                    if e < nl && (logBuffer[e] == '+' || logBuffer[e] == '-') {
+                        neg = logBuffer[e] == '-'
+                        e += 1
+                    }
+                    var digits = false
+                    while e < nl && logBuffer[e] >= '0' && logBuffer[e] <= '9' {
+                        v = (v * 10 + int(logBuffer[e]) - 48) & 0xffffffff
+                        e += 1
+                        digits = true
+                    }
+                    if !digits { e = s } else if neg { v = (0 - v) & 0xffffffff }
+                    priority = v
+                    if e < nl && logBuffer[e] == '>' { e += 1 }
+                    s = e
+                }
+            }
+            // Log (only non-empty lines)
+            if s < nl { syslog_j.syslog(priority, &strFromBytes(&logBuffer[s..nl])) }
+            if newline < 0 { break }
+            start = newline
+        }
+    }
+    // klogd_close(): cmd 7 is equivalent to setting console_loglevel to 7
+    klogctlNull(7, 0)      // "7 -- Enable printk's to console"
+    klogctlNull(0, 0)      // "0 -- Close the log. Currently a NOP"
+    syslog_j.syslog(syslog_j.LOG_NOTICE, "klogd: exiting")
+    xfuncs_j.removePidfileStdPathAndExt("klogd")
+    if gotSignal != 0 { run_shell.killMyselfWithSig(gotSignal) }
+    return 1
+}
