@@ -5,6 +5,7 @@
 | [ | coreutils/test.c | (as test) | (as test: every case runs `[`) | (as test) |
 | [[ | coreutils/test.c | (as test) | (as test: every case runs `[[`) | (as test) |
 | arch | coreutils/uname.c | - | (as uname: cases run `arch`) |  |
+| ascii | miscutils/ascii.c | - | 6/6 |  |
 | base32 | coreutils/uudecode.c |  | 35/35 |  |
 | base64 | coreutils/uudecode.c |  | 33/33 |  |
 | bunzip2 | archival/bbunzip.c | 12/12 (+5 bzcat) | 44/44 (with bzcat) |  |
@@ -72,6 +73,7 @@
 | rev | util-linux/rev.c | 4/4 | 23/23 | |
 | rpm | archival/rpm.c | none upstream | 45/45 | |
 | rpm2cpio | archival/rpm.c | none upstream | 16/16 | |
+| scriptreplay | util-linux/scriptreplay.c | - | 21/21 |  |
 | sed | editors/sed.c | 93/96 (the 3 failures are known bugs and fail in the reference too) | 250/250 | 4/4 |
 | seq | coreutils/seq.c | 25/25 | 44/44 |  |
 | setarch | util-linux/setarch.c | - | 19/19 (with linux32, linux64) |  |
@@ -95,8 +97,10 @@
 | touch | coreutils/touch.c | 3/3 | 84/84 |  |
 | tr | coreutils/tr.c | 11/11 | 60/60 |  |
 | true | coreutils/true.c | 2/2 | 1/1 | |
+| ts | miscutils/ts.c | - | 22/22 |  |
 | tsort | coreutils/tsort.c | 20/20 | 28/28 |  |
 | tty | coreutils/tty.c |  | 13/13 | 3/3 |
+| ttysize | miscutils/ttysize.c | - | 13/13, tmux 5/5 |  |
 | uname | coreutils/uname.c |  | 27/27 |  |
 | unexpand | coreutils/expand.c | 24/24 |  |  |
 | uniq | coreutils/uniq.c | 14/14 | 38/38 |  |
