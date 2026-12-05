@@ -1,9 +1,9 @@
 # Status
 
-| Applet | Source | testsuite | difftest | tmux |
-|---|---|---|---|---|
 | [ | coreutils/test.c | (as test) | (as test: every case runs `[`) | (as test) |
 | [[ | coreutils/test.c | (as test) | (as test: every case runs `[[`) | (as test) |
+|---|---|---|---|---|
+| Applet | Source | testsuite | difftest | tmux |
 | arch | coreutils/uname.c | - | (as uname: cases run `arch`) |  |
 | base32 | coreutils/uudecode.c |  | 35/35 |  |
 | base64 | coreutils/uudecode.c |  | 33/33 |  |
@@ -31,6 +31,9 @@
 | head | coreutils/head.c | 3/3 | 42/42 | 4/4 |
 | hostid | coreutils/hostid.c | 1/1 | 7/7 |  |
 | join | coreutils/join.c | 11/11 | 48/48 |  |
+| kill | procps/kill.c |  | 54/54 |  |
+| killall | procps/kill.c |  | 38/38 |  |
+| killall5 | procps/kill.c |  | 23/23 |  |
 | md5sum | coreutils/md5_sha1_sum.c | 3/3 | 28/28 |  |
 | nice | coreutils/nice.c |  | 35/35 | 3/3 |
 | nl | coreutils/nl.c | 3/3 | 30/30 |  |
@@ -39,8 +42,12 @@
 | od | coreutils/od.c | 22/22 | 65/65 |  |
 | paste | coreutils/paste.c | 7/7 | 32/32 |  |
 | patch | editors/patch.c | 14/14 | 87/87 (1 skipped: the reference segfaults on -p-1) | 1/1 |
+| pgrep | procps/pgrep.c |  | 51/51 |  |
+| pidof | procps/pidof.c | 4/4 | 25/25 |  |
+| pkill | procps/pgrep.c |  | 37/37 |  |
 | printenv | coreutils/printenv.c |  | 17/17 |  |
 | printf | coreutils/printf.c | 25/25 | 70/70 |  |
+| pwdx | procps/pwdx.c |  | 14/14 |  |
 | rev | util-linux/rev.c | 4/4 | 23/23 | |
 | sed | editors/sed.c | 93/96 (the 3 failures are known bugs and fail in the reference too) | 250/250 | 4/4 |
 | seq | coreutils/seq.c | 25/25 | 44/44 |  |
