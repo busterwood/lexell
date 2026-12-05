@@ -1,2 +1,1419 @@
+// libarchive/decompress_unxz.c with unxz/xz_dec_stream.c and
+// unxz/xz_dec_lzma2.c: the XZ Embedded decoder by Lasse Collin and Igor
+// Pavlov (public domain), as BusyBox configures it: multi-call mode with a
+// dynamically allocated dictionary (XZ_DYNALLOC), no BCJ filters, unsupported
+// checks skipped (XZ_DEC_ANY_CHECK), CRC32 through the libbb table.
+//
+// The LZMA probabilities are one flat array with the offsets of the C
+// struct lzma_dec.
+
+import "../../libbb/bb"
+import "../../libbb/sys"
+import "../../libbb/crc32"
 import "./bb_archive" as ar
-pub fn unpackXzStream(xstate: mut &ar.XState): int { return -1 }
+
+const BUFSIZ: int = 8192
+
+// enum xz_ret
+const XZ_OK: int = 0
+const XZ_STREAM_END: int = 1
+const XZ_UNSUPPORTED_CHECK: int = 2
+const XZ_MEM_ERROR: int = 3
+const XZ_MEMLIMIT_ERROR: int = 4
+const XZ_FORMAT_ERROR: int = 5
+const XZ_OPTIONS_ERROR: int = 6
+const XZ_DATA_ERROR: int = 7
+const XZ_BUF_ERROR: int = 8
+
+// struct xz_buf. The input array has a little room past inSize: the C code
+// may look at one byte past the end (the output buffer lies there).
+type XzBuf = record {
+    inb: []byte
+    inPos: int
+    inSize: int
+    outb: []byte
+    outPos: int
+    outSize: int
+}
+
+// xz_lzma2.h
+const RC_SHIFT_BITS: int = 8
+const RC_TOP_BITS: int = 24
+const RC_TOP_VALUE: int = 1 << 24
+const RC_BIT_MODEL_TOTAL_BITS: int = 11
+const RC_BIT_MODEL_TOTAL: int = 1 << 11
+const RC_MOVE_BITS: int = 5
+const POS_STATES_MAX: int = 16
+
+const STATE_LIT_LIT: int = 0
+const STATE_SHORTREP_LIT_LIT: int = 3
+const STATE_LIT_MATCH: int = 7
+const STATE_LIT_LONGREP: int = 8
+const STATE_LIT_SHORTREP: int = 9
+const STATE_NONLIT_MATCH: int = 10
+const STATE_NONLIT_REP: int = 11
+const LIT_STATES: int = 7
+
+const LITERAL_CODER_SIZE: int = 0x300
+const LITERAL_CODERS_MAX: int = 16
+const MATCH_LEN_MIN: int = 2
+const LEN_LOW_SYMBOLS: int = 8
+const LEN_MID_SYMBOLS: int = 8
+const LEN_HIGH_SYMBOLS: int = 256
+const DIST_STATES: int = 4
+const DIST_SLOT_BITS: int = 6
+const DIST_SLOTS: int = 64
+const DIST_MODEL_START: int = 4
+const DIST_MODEL_END: int = 14
+const FULL_DISTANCES: int = 128
+const ALIGN_BITS: int = 4
+const ALIGN_SIZE: int = 16
+const PROBS_TOTAL: int = 1846 + 16 * 0x300
+
+// offsets in the probability array (struct lzma_dec)
+const P_IS_MATCH: int = 0                       // [STATES][POS_STATES_MAX]
+const P_IS_REP: int = 192                       // [STATES]
+const P_IS_REP0: int = 204
+const P_IS_REP1: int = 216
+const P_IS_REP2: int = 228
+const P_IS_REP0_LONG: int = 240                 // [STATES][POS_STATES_MAX]
+const P_DIST_SLOT: int = 432                    // [DIST_STATES][DIST_SLOTS]
+const P_DIST_SPECIAL: int = 688                 // [FULL_DISTANCES - DIST_MODEL_END]
+const P_DIST_ALIGN: int = 802                   // [ALIGN_SIZE]
+const P_MATCH_LEN: int = 818                    // struct lzma_len_dec (514 entries)
+const P_REP_LEN: int = 1332
+const P_LITERAL: int = 1846                     // [LITERAL_CODERS_MAX][LITERAL_CODER_SIZE]
+// inside a lzma_len_dec
+const L_CHOICE: int = 0
+const L_CHOICE2: int = 1
+const L_LOW: int = 2                            // [POS_STATES_MAX][LEN_LOW_SYMBOLS]
+const L_MID: int = 130                          // [POS_STATES_MAX][LEN_MID_SYMBOLS]
+const L_HIGH: int = 258                         // [LEN_HIGH_SYMBOLS]
+
+const RC_INIT_BYTES: int = 5
+const LZMA_IN_REQUIRED: int = 21
+
+// enum lzma2_seq
+const SEQ2_CONTROL: int = 0
+const SEQ2_UNCOMPRESSED_1: int = 1
+const SEQ2_UNCOMPRESSED_2: int = 2
+const SEQ2_COMPRESSED_0: int = 3
+const SEQ2_COMPRESSED_1: int = 4
+const SEQ2_PROPERTIES: int = 5
+const SEQ2_LZMA_PREPARE: int = 6
+const SEQ2_LZMA_RUN: int = 7
+const SEQ2_COPY: int = 8
+
+// struct xz_dec_lzma2: the range decoder (rc), dictionary (dict), LZMA2
+// state (lzma2), LZMA state (lzma) and the temp buffer.
+type Lzma2 = record {
+    // struct dictionary
+    dbuf: []byte
+    dstart: int
+    dpos: int
+    dfull: int
+    dlimit: int
+    dend: int
+    dsize: int
+    dsizeMax: int
+
+    // struct rc_dec
+    rcRange: int
+    rcCode: int
+    rcInitBytesLeft: int
+    rcInPos: int
+    rcInLimit: int
+
+    // struct lzma_dec
+    rep0: int
+    rep1: int
+    rep2: int
+    rep3: int
+    state: int
+    len: int
+    lc: int
+    literalPosMask: int
+    posMask: int
+    probs: []int
+
+    // struct lzma2_dec
+    sequence: int
+    nextSequence: int
+    uncompressed: int
+    compressed: int
+    needDictReset: bool
+    needProps: bool
+
+    tempSize: int
+    tempBuf: []byte
+}
+
+fn dictReset(s: mut &Lzma2) {
+    s.dstart = 0
+    s.dpos = 0
+    s.dlimit = 0
+    s.dfull = 0
+}
+
+fn dictLimit(s: mut &Lzma2, outMax: int) {
+    if s.dend - s.dpos <= outMax {
+        s.dlimit = s.dend
+    } else {
+        s.dlimit = s.dpos + outMax
+    }
+}
+
+fn dictHasSpace(s: &Lzma2): bool { return s.dpos < s.dlimit }
+
+fn dictGet(s: &Lzma2, dist: int): int {
+    var offset = s.dpos - dist - 1
+    if dist >= s.dpos { offset += s.dend }
+    return if s.dfull > 0 { int(s.dbuf[offset]) } else { 0 }
+}
+
+fn dictPut(s: mut &Lzma2, byt: int) {
+    s.dbuf[s.dpos] = byte(byt)
+    s.dpos += 1
+    if s.dfull < s.dpos { s.dfull = s.dpos }
+}
+
+// dict_repeat: Repeat given number of bytes from the given distance. If the
+// distance is invalid, false is returned. On success, true is returned and
+// *len is updated to indicate how many bytes were left to be repeated.
+fn dictRepeat(s: mut &Lzma2, dist: int): bool {
+    if dist >= s.dfull || dist >= s.dsize { return false }
+
+    var left = s.dlimit - s.dpos
+    if s.len < left { left = s.len }
+    s.len -= left
+
+    var back = s.dpos - dist - 1
+    if dist >= s.dpos { back += s.dend }
+
+    while true {
+        s.dbuf[s.dpos] = s.dbuf[back]
+        s.dpos += 1
+        back += 1
+        if back == s.dend { back = 0 }
+        left -= 1
+        if left <= 0 { break }
+    }
+
+    if s.dfull < s.dpos { s.dfull = s.dpos }
+    return true
+}
+
+// dict_uncompressed: Copy uncompressed data as is from input to dictionary and
+// output buffers. left is the lzma2.compressed counter.
+fn dictUncompressed(s: mut &Lzma2, b: mut &XzBuf) {
+    while s.compressed > 0 && b.inPos < b.inSize && b.outPos < b.outSize {
+        var copySize = b.inSize - b.inPos
+        if b.outSize - b.outPos < copySize { copySize = b.outSize - b.outPos }
+        if copySize > s.dend - s.dpos { copySize = s.dend - s.dpos }
+        if copySize > s.compressed { copySize = s.compressed }
+
+        s.compressed -= copySize
+
+        for i in 0..copySize { s.dbuf[s.dpos + i] = b.inb[b.inPos + i] }
+        s.dpos += copySize
+
+        if s.dfull < s.dpos { s.dfull = s.dpos }
+
+        if s.dpos == s.dend { s.dpos = 0 }
+        for i in 0..copySize { b.outb[b.outPos + i] = b.inb[b.inPos + i] }
+
+        s.dstart = s.dpos
+        b.outPos += copySize
+        b.inPos += copySize
+    }
+}
+
+// dict_flush: Flush pending data from dictionary to b->out. Returns the
+// number of bytes flushed.
+fn dictFlush(s: mut &Lzma2, b: mut &XzBuf): int {
+    let copySize = s.dpos - s.dstart
+
+    if s.dpos == s.dend { s.dpos = 0 }
+    for i in 0..copySize { b.outb[b.outPos + i] = s.dbuf[s.dstart + i] }
+
+    s.dstart = s.dpos
+    b.outPos += copySize
+    return copySize
+}
+
+fn rcReset(s: mut &Lzma2) {
+    s.rcRange = 0xffffffff
+    s.rcCode = 0
+    s.rcInitBytesLeft = RC_INIT_BYTES
+}
+
+// rc_read_init: Read the first five initial bytes into rc->code if they
+// haven't been read already.
+fn rcReadInit(s: mut &Lzma2, b: mut &XzBuf): bool {
+    while s.rcInitBytesLeft > 0 {
+        if b.inPos == b.inSize { return false }
+        s.rcCode = ((s.rcCode << 8) + int(b.inb[b.inPos])) & 0xffffffff
+        b.inPos += 1
+        s.rcInitBytesLeft -= 1
+    }
+    return true
+}
+
+fn rcLimitExceeded(s: &Lzma2): bool { return s.rcInPos > s.rcInLimit }
+fn rcIsFinished(s: &Lzma2): bool { return s.rcCode == 0 }
+
+fn rcNormalize(s: mut &Lzma2, inb: &[byte]) {
+    if s.rcRange < RC_TOP_VALUE {
+        s.rcRange = (s.rcRange << RC_SHIFT_BITS) & 0xffffffff
+        s.rcCode = ((s.rcCode << RC_SHIFT_BITS) + int(inb[s.rcInPos])) & 0xffffffff
+        s.rcInPos += 1
+    }
+}
+
+// rc_bit: Decode one bit. The probability is index pi in s.probs.
+fn rcBit(s: mut &Lzma2, inb: &[byte], pi: int): int {
+    if s.rcRange < RC_TOP_VALUE {
+        s.rcRange = (s.rcRange << RC_SHIFT_BITS) & 0xffffffff
+        s.rcCode = ((s.rcCode << RC_SHIFT_BITS) + int(inb[s.rcInPos])) & 0xffffffff
+        s.rcInPos += 1
+    }
+    let prob = s.probs[pi]
+    let bound = (s.rcRange >> RC_BIT_MODEL_TOTAL_BITS) * prob
+    if s.rcCode < bound {
+        s.rcRange = bound
+        s.probs[pi] = prob + ((RC_BIT_MODEL_TOTAL - prob) >> RC_MOVE_BITS)
+        return 0
+    }
+    s.rcRange -= bound
+    s.rcCode -= bound
+    s.probs[pi] = prob - (prob >> RC_MOVE_BITS)
+    return 1
+}
+
+// rc_bittree: Decode a bittree starting from the most significant bit.
+fn rcBittree(s: mut &Lzma2, inb: &[byte], probs: int, limit: int): int {
+    var symbol = 1
+    while true {
+        if rcBit(s, inb, probs + symbol) != 0 {
+            symbol = (symbol << 1) + 1
+        } else {
+            symbol = symbol << 1
+        }
+        if symbol >= limit { break }
+    }
+    return symbol
+}
+
+// rc_bittree_reverse: Decode a bittree starting from the least significant
+// bit; adds to rep0.
+fn rcBittreeReverse(s: mut &Lzma2, inb: &[byte], probs: int, limit: int) {
+    var symbol = 1
+    var i = 0
+    while true {
+        if rcBit(s, inb, probs + symbol) != 0 {
+            symbol = (symbol << 1) + 1
+            s.rep0 = (s.rep0 + (1 << i)) & 0xffffffff
+        } else {
+            symbol = symbol << 1
+        }
+        i += 1
+        if i >= limit { break }
+    }
+}
+
+// rc_direct: Decode direct bits (fixed fifty-fifty probability), into rep0.
+fn rcDirect(s: mut &Lzma2, inb: &[byte], limitIn: int) {
+    var limit = limitIn
+    while true {
+        rcNormalize(s, inb)
+        s.rcRange = s.rcRange >> 1
+        s.rcCode = (s.rcCode - s.rcRange) & 0xffffffff
+        let mask = (0 - (s.rcCode >> 31)) & 0xffffffff
+        s.rcCode = (s.rcCode + (s.rcRange & mask)) & 0xffffffff
+        s.rep0 = ((s.rep0 << 1) + ((mask + 1) & 0xffffffff)) & 0xffffffff
+        limit -= 1
+        if limit <= 0 { break }
+    }
+}
+
+// lzma_literal_probs: Get pointer to literal coder probability array.
+fn lzmaLiteralProbs(s: &Lzma2): int {
+    let prevByte = dictGet(s, 0)
+    let low = prevByte >> (8 - s.lc)
+    let high = (s.dpos & s.literalPosMask) << s.lc
+    return P_LITERAL + (low + high) * LITERAL_CODER_SIZE
+}
+
+// lzma_literal: Decode a literal (one 8-bit byte)
+fn lzmaLiteral(s: mut &Lzma2, inb: &[byte]) {
+    let probs = lzmaLiteralProbs(s)
+    var symbol = 0
+    if s.state < LIT_STATES {
+        symbol = rcBittree(s, inb, probs, 0x100)
+    } else {
+        symbol = 1
+        var matchByte = dictGet(s, s.rep0) << 1
+        var offset = 0x100
+        while true {
+            let matchBit = matchByte & offset
+            matchByte = matchByte << 1
+            let i = offset + matchBit + symbol
+            if rcBit(s, inb, probs + i) != 0 {
+                symbol = (symbol << 1) + 1
+                offset = offset & matchBit
+            } else {
+                symbol = symbol << 1
+                offset = offset & ~matchBit
+            }
+            if symbol >= 0x100 { break }
+        }
+    }
+    dictPut(s, symbol & 0xff)
+    // lzma_state_literal
+    if s.state <= STATE_SHORTREP_LIT_LIT {
+        s.state = STATE_LIT_LIT
+    } else if s.state <= STATE_LIT_SHORTREP {
+        s.state -= 3
+    } else {
+        s.state -= 6
+    }
+}
+
+// lzma_len: Decode the length of the match into s->lzma.len. base is the
+// offset of the lzma_len_dec (P_MATCH_LEN or P_REP_LEN).
+fn lzmaLen(s: mut &Lzma2, inb: &[byte], base: int, posState: int) {
+    var probs = 0
+    var limit = 0
+    if rcBit(s, inb, base + L_CHOICE) == 0 {
+        probs = base + L_LOW + posState * LEN_LOW_SYMBOLS
+        limit = LEN_LOW_SYMBOLS
+        s.len = MATCH_LEN_MIN
+    } else {
+        if rcBit(s, inb, base + L_CHOICE2) == 0 {
+            probs = base + L_MID + posState * LEN_MID_SYMBOLS
+            limit = LEN_MID_SYMBOLS
+            s.len = MATCH_LEN_MIN + LEN_LOW_SYMBOLS
+        } else {
+            probs = base + L_HIGH
+            limit = LEN_HIGH_SYMBOLS
+            s.len = MATCH_LEN_MIN + LEN_LOW_SYMBOLS + LEN_MID_SYMBOLS
+        }
+    }
+    s.len += rcBittree(s, inb, probs, limit) - limit
+}
+
+// lzma_match: Decode a match. The distance will be stored in s->lzma.rep0.
+fn lzmaMatch(s: mut &Lzma2, inb: &[byte], posState: int) {
+    // lzma_state_match
+    s.state = if s.state < LIT_STATES { STATE_LIT_MATCH } else { STATE_NONLIT_MATCH }
+
+    s.rep3 = s.rep2
+    s.rep2 = s.rep1
+    s.rep1 = s.rep0
+    lzmaLen(s, inb, P_MATCH_LEN, posState)
+
+    // lzma_get_dist_state
+    let ds = if s.len < DIST_STATES + MATCH_LEN_MIN { s.len - MATCH_LEN_MIN } else { DIST_STATES - 1 }
+    var probs = P_DIST_SLOT + ds * DIST_SLOTS
+    let distSlot = rcBittree(s, inb, probs, DIST_SLOTS) - DIST_SLOTS
+
+    if distSlot < DIST_MODEL_START {
+        s.rep0 = distSlot
+    } else {
+        let limit = (distSlot >> 1) - 1
+        s.rep0 = 2 + (distSlot & 1)
+
+        if distSlot < DIST_MODEL_END {
+            s.rep0 = s.rep0 << limit
+            probs = P_DIST_SPECIAL + s.rep0 - distSlot - 1
+            rcBittreeReverse(s, inb, probs, limit)
+        } else {
+            rcDirect(s, inb, limit - ALIGN_BITS)
+            s.rep0 = (s.rep0 << ALIGN_BITS) & 0xffffffff
+            rcBittreeReverse(s, inb, P_DIST_ALIGN, ALIGN_BITS)
+        }
+    }
+}
+
+// lzma_rep_match: Decode a repeated match. The distance is one of the four
+// most recently seen matches.
+fn lzmaRepMatch(s: mut &Lzma2, inb: &[byte], posState: int) {
+    if rcBit(s, inb, P_IS_REP0 + s.state) == 0 {
+        if rcBit(s, inb, P_IS_REP0_LONG + s.state * POS_STATES_MAX + posState) == 0 {
+            // lzma_state_short_rep
+            s.state = if s.state < LIT_STATES { STATE_LIT_SHORTREP } else { STATE_NONLIT_REP }
+            s.len = 1
+            return
+        }
+    } else {
+        var tmp = 0
+        if rcBit(s, inb, P_IS_REP1 + s.state) == 0 {
+            tmp = s.rep1
+        } else {
+            if rcBit(s, inb, P_IS_REP2 + s.state) == 0 {
+                tmp = s.rep2
+            } else {
+                tmp = s.rep3
+                s.rep3 = s.rep2
+            }
+            s.rep2 = s.rep1
+        }
+        s.rep1 = s.rep0
+        s.rep0 = tmp
+    }
+
+    // lzma_state_long_rep
+    s.state = if s.state < LIT_STATES { STATE_LIT_LONGREP } else { STATE_NONLIT_REP }
+    lzmaLen(s, inb, P_REP_LEN, posState)
+}
+
+// lzma_main: LZMA decoder core. false on a bad distance.
+fn lzmaMain(s: mut &Lzma2, inb: &[byte]): bool {
+    // If the dictionary was reached during the previous call, try to finish
+    // the possibly pending repeat in the dictionary.
+    if dictHasSpace(s) && s.len > 0 { dictRepeat(s, s.rep0) }
+
+    // Decode more LZMA symbols. One iteration may consume up to
+    // LZMA_IN_REQUIRED - 1 bytes.
+    while dictHasSpace(s) && !rcLimitExceeded(s) {
+        let posState = s.dpos & s.posMask
+
+        if rcBit(s, inb, P_IS_MATCH + s.state * POS_STATES_MAX + posState) == 0 {
+            lzmaLiteral(s, inb)
+        } else {
+            if rcBit(s, inb, P_IS_REP + s.state) != 0 {
+                lzmaRepMatch(s, inb, posState)
+            } else {
+                lzmaMatch(s, inb, posState)
+            }
+            if !dictRepeat(s, s.rep0) { return false }
+        }
+    }
+
+    // Having the range decoder always normalized when we are outside this
+    // function makes it easier to correctly handle end of the input buffer in
+    // lzma_main().
+    rcNormalize(s, inb)
+    return true
+}
+
+// lzma_reset: Reset the LZMA decoder and range decoder state. Dictionary is
+// not reset here, because LZMA state may be reset without resetting the
+// dictionary.
+fn lzmaReset(s: mut &Lzma2) {
+    s.state = STATE_LIT_LIT
+    s.rep0 = 0
+    s.rep1 = 0
+    s.rep2 = 0
+    s.rep3 = 0
+
+    // All probabilities are initialized to the same value.
+    for i in 0..PROBS_TOTAL { s.probs[i] = RC_BIT_MODEL_TOTAL / 2 }
+
+    rcReset(s)
+}
+
+// lzma_props: Decode and validate LZMA properties (lc/lp/pb) and calculate
+// the bit masks from the decoded values.
+fn lzmaProps(s: mut &Lzma2, propsIn: int): bool {
+    var props = propsIn
+    if props > (4 * 5 + 4) * 9 + 8 { return false }
+
+    s.posMask = 0
+    while props >= 9 * 5 {
+        props -= 9 * 5
+        s.posMask += 1
+    }
+    s.posMask = (1 << s.posMask) - 1
+
+    s.literalPosMask = 0
+    while props >= 9 {
+        props -= 9
+        s.literalPosMask += 1
+    }
+
+    s.lc = props
+
+    if s.lc + s.literalPosMask > 4 { return false }
+
+    s.literalPosMask = (1 << s.literalPosMask) - 1
+
+    lzmaReset(s)
+    return true
+}
+
+// lzma2_lzma: The LZMA decoder assumes that if the input limit (s->rc.in_limit)
+// hasn't been exceeded, it is safe to read up to LZMA_IN_REQUIRED bytes. This
+// wrapper function takes care of making the LZMA decoder's assumption safe.
+fn lzma2Lzma(s: mut &Lzma2, b: mut &XzBuf): bool {
+    var inAvail = b.inSize - b.inPos
+    if s.tempSize > 0 || s.compressed == 0 {
+        var tmp = 2 * LZMA_IN_REQUIRED - s.tempSize
+        if tmp > s.compressed - s.tempSize { tmp = s.compressed - s.tempSize }
+        if tmp > inAvail { tmp = inAvail }
+
+        for i in 0..tmp { s.tempBuf[s.tempSize + i] = b.inb[b.inPos + i] }
+
+        if s.tempSize + tmp == s.compressed {
+            for i in s.tempSize + tmp..len(s.tempBuf) { s.tempBuf[i] = 0 }
+            s.rcInLimit = s.tempSize + tmp
+        } else if s.tempSize + tmp < LZMA_IN_REQUIRED {
+            s.tempSize += tmp
+            b.inPos += tmp
+            return true
+        } else {
+            s.rcInLimit = s.tempSize + tmp - LZMA_IN_REQUIRED
+        }
+
+        let tb = s.tempBuf.clone()
+        s.rcInPos = 0
+
+        if !lzmaMain(s, &tb) || s.rcInPos > s.tempSize + tmp { return false }
+
+        s.compressed -= s.rcInPos
+
+        if s.rcInPos < s.tempSize {
+            s.tempSize -= s.rcInPos
+            for i in 0..s.tempSize { s.tempBuf[i] = s.tempBuf[s.rcInPos + i] }
+            return true
+        }
+
+        b.inPos += s.rcInPos - s.tempSize
+        s.tempSize = 0
+    }
+
+    inAvail = b.inSize - b.inPos
+    if inAvail >= LZMA_IN_REQUIRED {
+        s.rcInPos = b.inPos
+
+        if inAvail >= s.compressed + LZMA_IN_REQUIRED {
+            s.rcInLimit = b.inPos + s.compressed
+        } else {
+            s.rcInLimit = b.inSize - LZMA_IN_REQUIRED
+        }
+
+        if !lzmaMain(s, &b.inb) { return false }
+
+        inAvail = s.rcInPos - b.inPos
+        if inAvail > s.compressed { return false }
+
+        s.compressed -= inAvail
+        b.inPos = s.rcInPos
+    }
+
+    inAvail = b.inSize - b.inPos
+    if inAvail < LZMA_IN_REQUIRED {
+        if inAvail > s.compressed { inAvail = s.compressed }
+
+        for i in 0..inAvail { s.tempBuf[i] = b.inb[b.inPos + i] }
+        s.tempSize = inAvail
+        b.inPos += inAvail
+    }
+
+    return true
+}
+
+// xz_dec_lzma2_run: take care of the LZMA2 control layer, and forward the
+// job of actual LZMA decoding or copying of uncompressed chunks to other
+// functions.
+fn xzDecLzma2Run(s: mut &Lzma2, b: mut &XzBuf): int {
+    while b.inPos < b.inSize || s.sequence == SEQ2_LZMA_RUN {
+        let seq = s.sequence
+        if seq == SEQ2_CONTROL {
+            // LZMA2 control byte
+            //
+            // Exact values:
+            //   0x00   End marker
+            //   0x01   Dictionary reset followed by an uncompressed chunk
+            //   0x02   Uncompressed chunk (no dictionary reset)
+            //
+            // Highest three bits (s->control & 0xE0):
+            //   0xE0   Dictionary reset, new properties and state reset, followed by LZMA compressed chunk
+            //   0xC0   New properties and state reset, followed by LZMA compressed chunk (no dictionary reset)
+            //   0xA0   State reset using old properties, followed by LZMA compressed chunk (no dictionary reset)
+            //   0x80   LZMA chunk (no dictionary or state reset)
+            //
+            // For LZMA compressed chunks, the lowest five bits (s->control & 1F) are the highest bits of the
+            // uncompressed size (bits 16-20).
+            //
+            // A new LZMA2 stream must begin with a dictionary reset. The first LZMA chunk must set new
+            // properties and reset the LZMA state.
+            //
+            // Values that don't match anything described above are invalid and we return XZ_DATA_ERROR.
+            let tmp = int(b.inb[b.inPos])
+            b.inPos += 1
+
+            if tmp == 0x00 { return XZ_STREAM_END }
+
+            if tmp >= 0xE0 || tmp == 0x01 {
+                s.needProps = true
+                s.needDictReset = false
+                dictReset(s)
+            } else if s.needDictReset {
+                return XZ_DATA_ERROR
+            }
+
+            if tmp >= 0x80 {
+                s.uncompressed = (tmp & 0x1F) << 16
+                s.sequence = SEQ2_UNCOMPRESSED_1
+
+                if tmp >= 0xC0 {
+                    // When there are new properties, state reset is done at
+                    // SEQ_PROPERTIES.
+                    s.needProps = false
+                    s.nextSequence = SEQ2_PROPERTIES
+                } else if s.needProps {
+                    return XZ_DATA_ERROR
+                } else {
+                    s.nextSequence = SEQ2_LZMA_PREPARE
+                    if tmp >= 0xA0 { lzmaReset(s) }
+                }
+            } else {
+                if tmp > 0x02 { return XZ_DATA_ERROR }
+
+                s.sequence = SEQ2_COMPRESSED_0
+                s.nextSequence = SEQ2_COPY
+            }
+        } else if seq == SEQ2_UNCOMPRESSED_1 {
+            s.uncompressed += int(b.inb[b.inPos]) << 8
+            b.inPos += 1
+            s.sequence = SEQ2_UNCOMPRESSED_2
+        } else if seq == SEQ2_UNCOMPRESSED_2 {
+            s.uncompressed += int(b.inb[b.inPos]) + 1
+            b.inPos += 1
+            s.sequence = SEQ2_COMPRESSED_0
+        } else if seq == SEQ2_COMPRESSED_0 {
+            s.compressed = int(b.inb[b.inPos]) << 8
+            b.inPos += 1
+            s.sequence = SEQ2_COMPRESSED_1
+        } else if seq == SEQ2_COMPRESSED_1 {
+            s.compressed += int(b.inb[b.inPos]) + 1
+            b.inPos += 1
+            s.sequence = s.nextSequence
+        } else if seq == SEQ2_PROPERTIES || seq == SEQ2_LZMA_PREPARE || seq == SEQ2_LZMA_RUN {
+            if seq == SEQ2_PROPERTIES {
+                let pr = int(b.inb[b.inPos])
+                b.inPos += 1
+                if !lzmaProps(s, pr) { return XZ_DATA_ERROR }
+                s.sequence = SEQ2_LZMA_PREPARE
+            }
+            if s.sequence == SEQ2_LZMA_PREPARE {
+                // It looks like this check is needed to keep the decoder from
+                // reading beyond the input buffer in case of corrupt data
+                if s.compressed < RC_INIT_BYTES { return XZ_DATA_ERROR }
+
+                if !rcReadInit(s, b) { return XZ_OK }
+
+                s.compressed -= RC_INIT_BYTES
+                s.sequence = SEQ2_LZMA_RUN
+            }
+            // SEQ_LZMA_RUN:
+            // Set dictionary limit to indicate how much we want to be
+            // encoded at maximum. Decode new data into the dictionary.
+            // Flush the new data from dictionary to b->out. Check if we
+            // finished decoding this chunk. In case the dictionary got full
+            // but we didn't fill the output buffer yet, we may run this loop
+            // multiple times without changing s->lzma2.sequence.
+            var mx = b.outSize - b.outPos
+            if s.uncompressed < mx { mx = s.uncompressed }
+            dictLimit(s, mx)
+
+            if !lzma2Lzma(s, b) { return XZ_DATA_ERROR }
+
+            s.uncompressed -= dictFlush(s, b)
+
+            if s.uncompressed == 0 {
+                if s.compressed > 0 || s.len > 0 || !rcIsFinished(s) { return XZ_DATA_ERROR }
+
+                rcReset(s)
+                s.sequence = SEQ2_CONTROL
+            } else if b.outPos == b.outSize ||
+                      (b.inPos == b.inSize && s.tempSize < s.compressed) {
+                // We have more output to do (the dictionary got full) and no
+                // more input (or the output buffer is full)
+                return XZ_OK
+            }
+        } else {
+            // SEQ_COPY:
+            // Copy the uncompressed data to the output
+            dictUncompressed(s, b)
+            if s.compressed > 0 { return XZ_OK }
+
+            s.sequence = SEQ2_CONTROL
+        }
+    }
+    return XZ_OK
+}
+
+// xz_dec_lzma2_create (XZ_DYNALLOC): the dictionary is allocated at reset.
+fn xzDecLzma2Create(dictMax: int): Lzma2 {
+    return Lzma2{dbuf: [], dstart: 0, dpos: 0, dfull: 0, dlimit: 0, dend: 0, dsize: 0, dsizeMax: dictMax,
+                 rcRange: 0, rcCode: 0, rcInitBytesLeft: 0, rcInPos: 0, rcInLimit: 0,
+                 rep0: 0, rep1: 0, rep2: 0, rep3: 0, state: 0, len: 0, lc: 0, literalPosMask: 0,
+                 posMask: 0, probs: array(PROBS_TOTAL, 0),
+                 sequence: 0, nextSequence: 0, uncompressed: 0, compressed: 0,
+                 needDictReset: false, needProps: false,
+                 tempSize: 0, tempBuf: array(3 * LZMA_IN_REQUIRED, byte(0))}
+}
+
+// xz_dec_lzma2_reset: props is the dictionary size byte of the filter
+// properties.
+fn xzDecLzma2Reset(s: mut &Lzma2, props: int): int {
+    if props > 39 { return XZ_OPTIONS_ERROR }
+
+    s.dsize = 2 + (props & 1)
+    s.dsize = s.dsize << ((props >> 1) + 11)
+
+    if s.dsize > s.dsizeMax { return XZ_MEMLIMIT_ERROR }
+
+    s.dend = s.dsize
+    // XZ_DYNALLOC: allocated is never updated in C, so every reset allocates
+    s.dbuf = array(s.dsize, byte(0))
+
+    s.len = 0
+    s.sequence = SEQ2_CONTROL
+    s.needDictReset = true
+    s.tempSize = 0
+
+    return XZ_OK
+}
+
+// ---- xz_dec_stream.c
+
+const SEQ_STREAM_HEADER: int = 0
+const SEQ_BLOCK_START: int = 1
+const SEQ_BLOCK_HEADER: int = 2
+const SEQ_BLOCK_UNCOMPRESS: int = 3
+const SEQ_BLOCK_PADDING: int = 4
+const SEQ_BLOCK_CHECK: int = 5
+const SEQ_INDEX: int = 6
+const SEQ_INDEX_PADDING: int = 7
+const SEQ_INDEX_CRC32: int = 8
+const SEQ_STREAM_FOOTER: int = 9
+
+const SEQ_INDEX_COUNT: int = 0
+const SEQ_INDEX_UNPADDED: int = 1
+const SEQ_INDEX_UNCOMPRESSED: int = 2
+
+const STREAM_HEADER_SIZE: int = 12
+const VLI_UNKNOWN: int = -1
+const VLI_BYTES_MAX: int = 9
+
+const XZ_CHECK_CRC32: int = 1
+const XZ_CHECK_MAX: int = 15
+
+const CHECK_SIZES: []int = [0, 4, 4, 4, 8, 8, 8, 16, 16, 16, 32, 32, 32, 64, 64, 64]
+
+// struct xz_dec_hash. Sums wrap like the C uint64_t.
+type XzHash = value record { unpadded: int; uncompressed: int; crc32: u32 }
+
+type XzDec = record {
+    sequence: int
+    pos: int                    // Position in variable-length integers and Check fields
+    vli: int                    // Variable-length integer decoded by dec_vli()
+    inStart: int                // Saved in_pos and out_pos
+    outStart: int
+    crc32: u32                  // CRC32 value in Block or Index
+    checkType: int
+    allowBufError: bool
+
+    // Information stored in Block Header
+    bhCompressed: int           // VLI_UNKNOWN if Compressed Size is not present
+    bhUncompressed: int
+    bhSize: int
+
+    // Information collected when decoding Blocks
+    blCompressed: int
+    blUncompressed: int
+    blCount: int
+    blHash: XzHash
+
+    // Variables needed when verifying the Index field
+    ixSequence: int
+    ixSize: int
+    ixCount: int
+    ixHash: XzHash
+
+    // Temporary buffer needed to hold Stream Header, Block Header, and Stream Footer.
+    tempPos: int
+    tempSize: int
+    tempBuf: []byte
+
+    lzma2: Lzma2
+    crcTable: []u32
+}
+
+fn xzCrc32(tbl: &[]u32, buf: &[byte], from: int, size: int, crc: u32): u32 {
+    return ~crc32.blockEndian0(~crc, &buf[from..from + size], size, tbl)
+}
+
+fn getLe32(buf: &[byte], at: int): int {
+    return int(buf[at]) | (int(buf[at + 1]) << 8) | (int(buf[at + 2]) << 16) | (int(buf[at + 3]) << 24)
+}
+
+// the C code takes the CRC32 of the bytes of the hash struct (24 bytes with
+// 4 bytes of zero padding)
+fn hashBytes(h: XzHash): []byte {
+    var out: []byte = array(24, byte(0))
+    for i in 0..8 {
+        out[i] = byte((h.unpadded >> (8 * i)) & 0xff)
+        out[8 + i] = byte((h.uncompressed >> (8 * i)) & 0xff)
+    }
+    let c = int(h.crc32)
+    for i in 0..4 { out[16 + i] = byte((c >> (8 * i)) & 0xff) }
+    return out
+}
+
+fn hashUpdateCrc(s: &XzDec, h: XzHash): u32 {
+    let hb = hashBytes(h)
+    return xzCrc32(&s.crcTable, &hb, 0, 24, h.crc32)
+}
+
+// fill_temp: Fill s->temp by copying data starting from b->in[b->in_pos]. Caller
+// must have set s->temp.pos to indicate how much data we are supposed to copy
+// into s->temp.buf. Return true once s->temp.pos has reached s->temp.size.
+fn fillTemp(s: mut &XzDec, b: mut &XzBuf): bool {
+    var copySize = b.inSize - b.inPos
+    if s.tempSize - s.tempPos < copySize { copySize = s.tempSize - s.tempPos }
+
+    for i in 0..copySize { s.tempBuf[s.tempPos + i] = b.inb[b.inPos + i] }
+    b.inPos += copySize
+    s.tempPos += copySize
+
+    if s.tempPos == s.tempSize {
+        s.tempPos = 0
+        return true
+    }
+    return false
+}
+
+// dec_vli: Decode a variable-length integer (little-endian base-128 encoding)
+type VliRes = value record { ret: int; pos: int }
+
+fn decVli(s: mut &XzDec, inb: &[byte], inPosIn: int, inSize: int): VliRes {
+    var inPos = inPosIn
+    if s.pos == 0 { s.vli = 0 }
+
+    while inPos < inSize {
+        let byt = int(inb[inPos])
+        inPos += 1
+
+        s.vli = s.vli | ((byt & 0x7F) << s.pos)
+
+        if (byt & 0x80) == 0 {
+            // Don't allow non-minimal encodings.
+            if byt == 0 && s.pos != 0 { return VliRes{ret: XZ_DATA_ERROR, pos: inPos} }
+
+            s.pos = 0
+            return VliRes{ret: XZ_STREAM_END, pos: inPos}
+        }
+
+        s.pos += 7
+        if s.pos == 7 * VLI_BYTES_MAX { return VliRes{ret: XZ_DATA_ERROR, pos: inPos} }
+    }
+    return VliRes{ret: XZ_OK, pos: inPos}
+}
+
+// dec_block: Decode the Compressed Data field from a Block. Update and validate
+// the observed compressed and uncompressed sizes of the Block so that they
+// don't exceed the values possibly stored in the Block Header. Update the CRC32
+// if presence of the CRC32 field was indicated in Stream Header.
+//
+// Once the decoding is finished, validate that the observed sizes match the
+// sizes possibly stored in the Block Header. Update the hash and Block count,
+// which are later used to validate the Index field.
+fn decBlock(s: mut &XzDec, b: mut &XzBuf): int {
+    s.inStart = b.inPos
+    s.outStart = b.outPos
+
+    let ret = xzDecLzma2Run(mut &s.lzma2, b)
+
+    s.blCompressed += b.inPos - s.inStart
+    s.blUncompressed += b.outPos - s.outStart
+
+    // There is no need to separately check for VLI_UNKNOWN, since the
+    // observed sizes are always smaller than VLI_UNKNOWN (unsigned).
+    if (s.bhCompressed != VLI_UNKNOWN && s.blCompressed > s.bhCompressed) ||
+       (s.bhUncompressed != VLI_UNKNOWN && s.blUncompressed > s.bhUncompressed) {
+        return XZ_DATA_ERROR
+    }
+
+    if s.checkType == XZ_CHECK_CRC32 {
+        s.crc32 = xzCrc32(&s.crcTable, &b.outb, s.outStart, b.outPos - s.outStart, s.crc32)
+    }
+
+    if ret == XZ_STREAM_END {
+        if s.bhCompressed != VLI_UNKNOWN && s.bhCompressed != s.blCompressed { return XZ_DATA_ERROR }
+        if s.bhUncompressed != VLI_UNKNOWN && s.bhUncompressed != s.blUncompressed { return XZ_DATA_ERROR }
+
+        s.blHash.unpadded = s.blHash.unpadded +% (s.bhSize + s.blCompressed)
+        // XZ_DEC_ANY_CHECK
+        s.blHash.unpadded = s.blHash.unpadded +% CHECK_SIZES[s.checkType]
+
+        s.blHash.uncompressed = s.blHash.uncompressed +% s.blUncompressed
+        s.blHash.crc32 = hashUpdateCrc(s, s.blHash)
+
+        s.blCount += 1
+    }
+
+    return ret
+}
+
+// index_update: Update the Index size and the CRC32 value.
+fn indexUpdate(s: mut &XzDec, b: &XzBuf) {
+    let inUsed = b.inPos - s.inStart
+    s.ixSize += inUsed
+    s.crc32 = xzCrc32(&s.crcTable, &b.inb, s.inStart, inUsed, s.crc32)
+}
+
+// dec_index: Decode the Number of Records, Unpadded Size, and Uncompressed Size
+// fields from the Index field. That is, Index Padding and CRC32 are not decoded
+// by this function.
+//
+// This can return XZ_OK (more input needed), XZ_STREAM_END (everything
+// successfully decoded), or XZ_DATA_ERROR (input is corrupt).
+fn decIndex(s: mut &XzDec, b: mut &XzBuf): int {
+    while true {
+        let vr = decVli(s, &b.inb, b.inPos, b.inSize)
+        b.inPos = vr.pos
+        let ret = vr.ret
+        if ret != XZ_STREAM_END {
+            indexUpdate(s, b)
+            return ret
+        }
+
+        if s.ixSequence == SEQ_INDEX_COUNT {
+            s.ixCount = s.vli
+
+            // Validate that the Number of Records field indicates the same
+            // number of Records as there were Blocks in the Stream.
+            if s.ixCount != s.blCount { return XZ_DATA_ERROR }
+
+            s.ixSequence = SEQ_INDEX_UNPADDED
+        } else if s.ixSequence == SEQ_INDEX_UNPADDED {
+            s.ixHash.unpadded = s.ixHash.unpadded +% s.vli
+            s.ixSequence = SEQ_INDEX_UNCOMPRESSED
+        } else {
+            s.ixHash.uncompressed = s.ixHash.uncompressed +% s.vli
+            s.ixHash.crc32 = hashUpdateCrc(s, s.ixHash)
+            s.ixCount -= 1
+            s.ixSequence = SEQ_INDEX_UNPADDED
+        }
+        if s.ixCount <= 0 { break }
+    }
+    return XZ_STREAM_END
+}
+
+// crc32_validate: Validate that the next four input bytes match the value of
+// s->crc32. s->pos must be zero when starting to validate the first byte.
+fn crc32Validate(s: mut &XzDec, b: mut &XzBuf): int {
+    while true {
+        if b.inPos == b.inSize { return XZ_OK }
+
+        if ((int(s.crc32) >> s.pos) & 0xFF) != int(b.inb[b.inPos]) {
+            b.inPos += 1
+            return XZ_DATA_ERROR
+        }
+        b.inPos += 1
+
+        s.pos += 8
+        if s.pos >= 32 { break }
+    }
+    s.crc32 = 0
+    s.pos = 0
+    return XZ_STREAM_END
+}
+
+// check_skip: Skip over the Check field when the Check ID is not supported.
+// Returns true once the whole Check field has been skipped over.
+fn checkSkip(s: mut &XzDec, b: mut &XzBuf): bool {
+    while s.pos < CHECK_SIZES[s.checkType] {
+        if b.inPos == b.inSize { return false }
+
+        b.inPos += 1
+        s.pos += 1
+    }
+    s.pos = 0
+    return true
+}
+
+// dec_stream_header: Decode the Stream Header field (the first 12 bytes of the
+// .xz Stream).
+fn decStreamHeader(s: mut &XzDec): int {
+    // HEADER_MAGIC "\375" "7zXZ"
+    let magic: []byte = [0xfd, '7', 'z', 'X', 'Z', 0]
+    for i in 0..5 {
+        if s.tempBuf[i] != magic[i] { return XZ_FORMAT_ERROR }
+    }
+
+    if int(xzCrc32(&s.crcTable, &s.tempBuf, 6, 2, 0)) != getLe32(&s.tempBuf, 6 + 2) { return XZ_DATA_ERROR }
+
+    // Decode the Stream Flags field. Of integrity checks, we support only
+    // none (Check ID = 0) and CRC32 (Check ID = 1). With XZ_DEC_ANY_CHECK,
+    // other check types are accepted too, but then the check won't be
+    // verified and a warning (XZ_UNSUPPORTED_CHECK) will be given.
+    if s.tempBuf[6] != 0 { return XZ_OPTIONS_ERROR }
+
+    s.checkType = int(s.tempBuf[6 + 1])
+
+    if s.checkType > XZ_CHECK_MAX { return XZ_OPTIONS_ERROR }
+    if s.checkType > XZ_CHECK_CRC32 { return XZ_UNSUPPORTED_CHECK }
+
+    return XZ_OK
+}
+
+// dec_stream_footer: Decode the Stream Footer field (the last 12 bytes of the
+// .xz Stream)
+fn decStreamFooter(s: &XzDec): int {
+    if s.tempBuf[10] != 'Y' || s.tempBuf[11] != 'Z' { return XZ_DATA_ERROR }
+
+    if int(xzCrc32(&s.crcTable, &s.tempBuf, 4, 6, 0)) != getLe32(&s.tempBuf, 0) { return XZ_DATA_ERROR }
+
+    // Validate Backward Size. Note that we never added the size of the Index
+    // CRC32 field to s->index.size, thus we use s->index.size / 4 instead of
+    // s->index.size / 4 - 1.
+    if (s.ixSize >> 2) != getLe32(&s.tempBuf, 4) { return XZ_DATA_ERROR }
+
+    if s.tempBuf[8] != 0 || int(s.tempBuf[9]) != s.checkType { return XZ_DATA_ERROR }
+
+    // Use XZ_STREAM_END instead of XZ_OK to be more convenient for the caller.
+    return XZ_STREAM_END
+}
+
+// dec_block_header: Decode the Block Header and initialize the filter chain.
+fn decBlockHeader(s: mut &XzDec): int {
+    // Validate the CRC32. We know that the temp buffer is at least eight
+    // bytes so this is safe.
+    s.tempSize -= 4
+    if int(xzCrc32(&s.crcTable, &s.tempBuf, 0, s.tempSize, 0)) != getLe32(&s.tempBuf, s.tempSize) {
+        return XZ_DATA_ERROR
+    }
+
+    s.tempPos = 2
+
+    // Catch unsupported Block Flags (no BCJ: we support only one filter).
+    if s.tempBuf[1] & 0x3F != 0 { return XZ_OPTIONS_ERROR }
+
+    // Compressed Size
+    if s.tempBuf[1] & 0x40 != 0 {
+        let tb = s.tempBuf.clone()
+        let vr = decVli(s, &tb, s.tempPos, s.tempSize)
+        s.tempPos = vr.pos
+        if vr.ret != XZ_STREAM_END { return XZ_DATA_ERROR }
+        s.bhCompressed = s.vli
+    } else {
+        s.bhCompressed = VLI_UNKNOWN
+    }
+
+    // Uncompressed Size
+    if s.tempBuf[1] & 0x80 != 0 {
+        let tb = s.tempBuf.clone()
+        let vr = decVli(s, &tb, s.tempPos, s.tempSize)
+        s.tempPos = vr.pos
+        if vr.ret != XZ_STREAM_END { return XZ_DATA_ERROR }
+        s.bhUncompressed = s.vli
+    } else {
+        s.bhUncompressed = VLI_UNKNOWN
+    }
+
+    // Valid Filter Flags always take at least two bytes.
+    if s.tempSize - s.tempPos < 2 { return XZ_DATA_ERROR }
+
+    // Filter ID = LZMA2
+    if s.tempBuf[s.tempPos] != 0x21 { return XZ_OPTIONS_ERROR }
+    s.tempPos += 1
+
+    // Size of Properties = 1-byte Filter Properties
+    if s.tempBuf[s.tempPos] != 0x01 { return XZ_OPTIONS_ERROR }
+    s.tempPos += 1
+
+    // Filter Properties contains LZMA2 dictionary size.
+    if s.tempSize - s.tempPos < 1 { return XZ_DATA_ERROR }
+
+    let pr = int(s.tempBuf[s.tempPos])
+    s.tempPos += 1
+    let ret = xzDecLzma2Reset(mut &s.lzma2, pr)
+    if ret != XZ_OK { return ret }
+
+    // The rest must be Header Padding.
+    while s.tempPos < s.tempSize {
+        let pb = s.tempBuf[s.tempPos]
+        s.tempPos += 1
+        if pb != 0x00 { return XZ_OPTIONS_ERROR }
+    }
+
+    s.tempPos = 0
+    s.blCompressed = 0
+    s.blUncompressed = 0
+
+    return XZ_OK
+}
+
+fn decMain(s: mut &XzDec, b: mut &XzBuf): int {
+    var ret = 0
+
+    // Store the start position for the case when we are in the middle of the
+    // Index field.
+    s.inStart = b.inPos
+
+    while true {
+        if s.sequence == SEQ_STREAM_HEADER {
+            // Stream Header is copied to s->temp, and then decoded from there.
+            // This way if the caller gives us only little input at a time, we
+            // can still keep the Stream Header decoding code simple.
+            if !fillTemp(s, b) { return XZ_OK }
+
+            // If dec_stream_header() returns XZ_UNSUPPORTED_CHECK, it is still
+            // possible to continue decoding. Thus, update s->sequence before
+            // calling dec_stream_header().
+            s.sequence = SEQ_BLOCK_START
+
+            ret = decStreamHeader(s)
+            if ret != XZ_OK { return ret }
+        }
+        if s.sequence == SEQ_BLOCK_START {
+            // We need one byte of input to continue.
+            if b.inPos == b.inSize { return XZ_OK }
+
+            // See if this is the beginning of the Index field.
+            if b.inb[b.inPos] == 0 {
+                s.inStart = b.inPos
+                b.inPos += 1
+                s.sequence = SEQ_INDEX
+                continue
+            }
+
+            // Calculate the size of the Block Header and prepare to decode it.
+            s.bhSize = (int(b.inb[b.inPos]) + 1) * 4
+
+            s.tempSize = s.bhSize
+            s.tempPos = 0
+            s.sequence = SEQ_BLOCK_HEADER
+        }
+        if s.sequence == SEQ_BLOCK_HEADER {
+            if !fillTemp(s, b) { return XZ_OK }
+
+            ret = decBlockHeader(s)
+            if ret != XZ_OK { return ret }
+
+            s.sequence = SEQ_BLOCK_UNCOMPRESS
+        }
+        if s.sequence == SEQ_BLOCK_UNCOMPRESS {
+            ret = decBlock(s, b)
+            if ret != XZ_STREAM_END { return ret }
+
+            s.sequence = SEQ_BLOCK_PADDING
+        }
+        if s.sequence == SEQ_BLOCK_PADDING {
+            // Size of Compressed Data + Block Padding must be a multiple of
+            // four. We don't need s->block.compressed for anything else
+            // anymore, so we use it here to test the size of the Block Padding
+            // field.
+            while s.blCompressed & 3 != 0 {
+                if b.inPos == b.inSize { return XZ_OK }
+
+                let pb = b.inb[b.inPos]
+                b.inPos += 1
+                if pb != 0 { return XZ_DATA_ERROR }
+
+                s.blCompressed += 1
+            }
+
+            s.sequence = SEQ_BLOCK_CHECK
+        }
+        if s.sequence == SEQ_BLOCK_CHECK {
+            if s.checkType == XZ_CHECK_CRC32 {
+                ret = crc32Validate(s, b)
+                if ret != XZ_STREAM_END { return ret }
+            } else if !checkSkip(s, b) {
+                return XZ_OK
+            }
+
+            s.sequence = SEQ_BLOCK_START
+            continue
+        }
+        if s.sequence == SEQ_INDEX {
+            ret = decIndex(s, b)
+            if ret != XZ_STREAM_END { return ret }
+
+            s.sequence = SEQ_INDEX_PADDING
+        }
+        if s.sequence == SEQ_INDEX_PADDING {
+            while ((s.ixSize + (b.inPos - s.inStart)) & 3) != 0 {
+                if b.inPos == b.inSize {
+                    indexUpdate(s, b)
+                    return XZ_OK
+                }
+
+                let pb = b.inb[b.inPos]
+                b.inPos += 1
+                if pb != 0 { return XZ_DATA_ERROR }
+            }
+
+            // Finish the CRC32 value and Index size.
+            indexUpdate(s, b)
+
+            // Compare the hashes to validate the Index field.
+            if s.blHash.unpadded != s.ixHash.unpadded ||
+               s.blHash.uncompressed != s.ixHash.uncompressed ||
+               s.blHash.crc32 != s.ixHash.crc32 {
+                return XZ_DATA_ERROR
+            }
+
+            s.sequence = SEQ_INDEX_CRC32
+        }
+        if s.sequence == SEQ_INDEX_CRC32 {
+            ret = crc32Validate(s, b)
+            if ret != XZ_STREAM_END { return ret }
+
+            s.tempSize = STREAM_HEADER_SIZE
+            s.sequence = SEQ_STREAM_FOOTER
+        }
+        if s.sequence == SEQ_STREAM_FOOTER {
+            if !fillTemp(s, b) { return XZ_OK }
+
+            return decStreamFooter(s)
+        }
+    }
+    return XZ_OK
+}
+
+// xz_dec_reset
+fn xzDecReset(s: mut &XzDec) {
+    s.sequence = SEQ_STREAM_HEADER
+    s.allowBufError = false
+    s.pos = 0
+    s.crc32 = 0
+    s.blCompressed = 0
+    s.blUncompressed = 0
+    s.blCount = 0
+    s.blHash = XzHash{unpadded: 0, uncompressed: 0, crc32: 0}
+    s.ixSequence = SEQ_INDEX_COUNT
+    s.ixSize = 0
+    s.ixCount = 0
+    s.ixHash = XzHash{unpadded: 0, uncompressed: 0, crc32: 0}
+    s.tempPos = 0
+    s.tempSize = STREAM_HEADER_SIZE
+}
+
+// xz_dec_init (XZ_DYNALLOC)
+fn xzDecInit(dictMax: int): XzDec {
+    var s = XzDec{sequence: 0, pos: 0, vli: 0, inStart: 0, outStart: 0, crc32: 0, checkType: 0,
+                  allowBufError: false, bhCompressed: 0, bhUncompressed: 0, bhSize: 0,
+                  blCompressed: 0, blUncompressed: 0, blCount: 0,
+                  blHash: XzHash{unpadded: 0, uncompressed: 0, crc32: 0},
+                  ixSequence: 0, ixSize: 0, ixCount: 0,
+                  ixHash: XzHash{unpadded: 0, uncompressed: 0, crc32: 0},
+                  tempPos: 0, tempSize: 0, tempBuf: array(1024, byte(0)),
+                  lzma2: xzDecLzma2Create(dictMax), crcTable: crc32.newTableLe()}
+    xzDecReset(mut &s)
+    return s
+}
+
+// xz_dec_run: wrapper for dec_main() to handle some special cases in
+// multi-call decoding: XZ_BUF_ERROR is returned only after the second
+// consecutive call that makes no progress.
+fn xzDecRun(s: mut &XzDec, b: mut &XzBuf): int {
+    let inStart = b.inPos
+    let outStart = b.outPos
+
+    var ret = decMain(s, b)
+
+    if ret == XZ_OK && inStart == b.inPos && outStart == b.outPos {
+        if s.allowBufError { ret = XZ_BUF_ERROR }
+
+        s.allowBufError = true
+    } else {
+        s.allowBufError = false
+    }
+
+    return ret
+}
+
+// unpack_xz_stream
+pub fn unpackXzStream(xstate: mut &ar.XState): int {
+    var total = 0
+
+    var iobuf = XzBuf{inb: array(BUFSIZ + 32, byte(0)), inPos: 0, inSize: 0,
+                      outb: array(BUFSIZ, byte(0)), outPos: 0, outSize: BUFSIZ}
+
+    if xstate.signatureSkipped != 0 {
+        // Preload XZ file signature
+        let magic: []byte = [0xfd, '7', 'z', 'X', 'Z', 0]
+        for i in 0..6 { iobuf.inb[i] = magic[i] }
+        iobuf.inSize = 6
+    }   // else: let xz code read & check it
+
+    // Limit memory usage to about 64 MiB.
+    var state = xzDecInit(64 * 1024 * 1024)
+
+    // BusyBox says `xz_result = X_OK;`: X_OK is access(2)'s 1 from <unistd.h>,
+    // i.e. XZ_STREAM_END. Input that is not xz data (first byte neither 0 nor
+    // 0xfd) is silently accepted as empty. Keep it.
+    var xzResult = XZ_STREAM_END
+    while true {
+        if iobuf.inPos == iobuf.inSize {
+            let rd = sys.safeRead(xstate.srcFd, mut &iobuf.inb, BUFSIZ)
+            if rd < 0 {
+                bb.errorMsg(bb.MSG_READ_ERROR)
+                total = -1
+                break
+            }
+            if rd == 0 && xzResult == XZ_STREAM_END { break }
+            iobuf.inSize = rd
+            iobuf.inPos = 0
+        }
+        if xzResult == XZ_STREAM_END {
+            // Try to start decoding next concatenated stream. Stream padding
+            // must always be a multiple of four bytes to preserve four-byte
+            // alignment. To keep the code slightly smaller, we aren't as
+            // strict here as the .xz spec requires. We just skip all
+            // zero-bytes without checking the alignment and thus can accept
+            // files that aren't valid, e.g. the XZ utils test files
+            // bad-0pad-empty.xz and bad-0catpad-empty.xz.
+            var finished = false
+            while true {
+                if iobuf.inb[iobuf.inPos] != 0 {
+                    // There is more data, but is it XZ data? Example: dpkg-deb
+                    // -f busybox_1.30.1-4_amd64.deb reads control.tar.xz
+                    // "control" file inside the ar archive, but tar.xz
+                    // extraction code reaches end of xz data, reached this
+                    // code and reads the beginning of data.tar.xz's ar header,
+                    // which isn't xz data, and prints "corrupted data". The
+                    // correct solution is to not read past nested archive (to
+                    // simulate EOF). This is a workaround:
+                    if iobuf.inb[iobuf.inPos] != 0xfd {
+                        // It's definitely not a xz signature (which is
+                        // 0xfd,"7zXZ",0x00).
+                        finished = true
+                        break
+                    }
+                    xzDecReset(mut &state)
+                    break
+                }
+                iobuf.inPos += 1
+                if iobuf.inPos >= iobuf.inSize { break }
+            }
+            if finished { break }
+        }
+        // do_run:
+        xzResult = xzDecRun(mut &state, mut &iobuf)
+        if iobuf.outPos != 0 {
+            ar.xtransformerWrite(xstate, &iobuf.outb, iobuf.outPos)
+            total += iobuf.outPos
+            iobuf.outPos = 0
+        }
+        if xzResult == XZ_STREAM_END {
+            // Can just "break;" here, if not for concatenated .xz streams.
+            // Checking for padding may require buffer replenishment. Can't
+            // do it here.
+            continue
+        }
+        if xzResult != XZ_OK && xzResult != XZ_UNSUPPORTED_CHECK {
+            bb.errorMsg("corrupted data")
+            total = -1
+            break
+        }
+    }
+    return total
+}
