@@ -33,7 +33,9 @@ DATA_ADDR = 0x40000000  # placeholder; win64 link lays out data right after .ida
 # KERNEL32 (the runtime is freestanding and uses no other library).
 WS2 = {'WSAStartup', 'WSACleanup', 'WSAGetLastError', 'socket', 'connect', 'bind', 'listen',
        'accept', 'send', 'recv', 'shutdown', 'closesocket', 'setsockopt', 'getsockopt',
-       'getpeername', 'getsockname', 'ioctlsocket', 'getaddrinfo', 'freeaddrinfo'}
+       'getpeername', 'getsockname', 'ioctlsocket', 'getaddrinfo', 'freeaddrinfo',
+       'select', 'setsockopt', 'getsockopt', 'bind', 'listen', 'accept', 'connect', 'send',
+       'recv', 'sendto', 'recvfrom', 'shutdown', 'closesocket', 'WSAGetLastError'}
 DLL_NAMES = ['KERNEL32.dll', 'WS2_32.dll', 'advapi32.dll']
 
 ADVAPI32 = {'SystemFunction036'}

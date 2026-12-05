@@ -2332,6 +2332,11 @@ static void rt_timer_del(rt_task* t) {
 }
 
 /* The wait: expire the timers due, and sleep until the next one when nothing is runnable. */
+/* The sockets section's wait: 1 when a parked task was woken, its timeout in ns (-1: none). */
+static int rt_sock_poll(int64_t wait_ns);
+/* Whether any task is parked on a socket. */
+static int rt_sock_busy(void);
+
 static void rt_poll(bool block, const char* w) {
     for (;;) {
         if (rt_nheap) {
@@ -2344,8 +2349,12 @@ static void rt_poll(bool block, const char* w) {
             }
         }
         if (rt_rq_head || !block) return;
-        if (!rt_nheap) rt_trap(14, "deadlock: every task is parked", w);
-        int64_t wait = rt_heap[0]->wake_at - rt_mono();
+        if (!rt_nheap && !rt_sock_busy()) rt_trap(14, "deadlock: every task is parked", w);
+        int64_t wait = rt_nheap ? rt_heap[0]->wake_at - rt_mono() : -1;
+        if (rt_sock_busy()) {
+            if (rt_sock_poll(wait) || rt_rq_head) return;
+            continue;                                           /* a timer or a socket ended */
+        }
         int64_t ms = wait <= 0 ? 0 : (wait + 999999) / 1000000;
         Sleep(ms > 0 ? (uint32_t)ms : 0);
     }
@@ -2681,21 +2690,29 @@ DLLIMP int WINAPI GetConsoleMode(void* h, uint32_t* mode);
 DLLIMP int WINAPI GetFileInformationByHandleEx(void* h, int cls, void* info, uint32_t n);
 DLLIMP int WINAPI SetCurrentDirectoryW(const uint16_t* p);
 DLLIMP int WINAPI SetConsoleMode(void* h, uint32_t mode);
+DLLIMP int WINAPI SetConsoleCtrlHandler(void* handler, int add);
 #define FILE_FLAG_BACKUP_SEMANTICS  0x02000000u
 #define FILE_FLAG_OPEN_REPARSE_POINT 0x00200000u
 #define IO_REPARSE_TAG_SYMLINK      0xA000000Cu
 DLLIMP int WINAPI GetConsoleScreenBufferInfo(void* h, void* info);
 
-#define RT_MAXFD 128
+/* A server keeps thousands of connections open, so the table is large and its entries small:
+   extra is a directory search's WIN32_FIND_DATAW (allocated for it), rdt/wrt are the tasks
+   parked until they can read or write (the sockets section), as rt_task*. */
+#define RT_MAXFD 32768
 #define RT_FD_FILE 1
 #define RT_FD_DIR 2
-typedef struct { void* h; int kind; uint8_t buf[620]; int first; } rt_fdobj;   /* buf: a WIN32_FIND_DATAW */
+typedef struct { void* h; int kind; void* extra; void* rdt; void* wrt; } rt_fdobj;
 static rt_fdobj rt_fds[RT_MAXFD];
+static int rt_fd_high = 3;                       /* one past the last descriptor handed out */
 static int rt_fd_new(void* h, int kind) {
-    for (int i = 3; i < RT_MAXFD; i++) {
-        if (!rt_fds[i].h) { rt_fds[i].h = h; rt_fds[i].kind = kind; rt_fds[i].first = 1; return i; }
+    for (int i = 3; i < rt_fd_high; i++) {
+        if (!rt_fds[i].h) { rt_fds[i].h = h; rt_fds[i].kind = kind; rt_fds[i].extra = 0; rt_fds[i].rdt = rt_fds[i].wrt = 0; return i; }
     }
-    return -1;
+    if (rt_fd_high >= RT_MAXFD) return -1;
+    int fd = rt_fd_high++;
+    rt_fds[fd].h = h; rt_fds[fd].kind = kind; rt_fds[fd].extra = 0; rt_fds[fd].rdt = rt_fds[fd].wrt = 0;
+    return fd;
 }
 static int rt_errno_of(uint32_t e) {
     switch (e) {
@@ -2777,9 +2794,12 @@ int64_t lxl_seek(int64_t fd, int64_t off, int64_t whence) {
 }
 int close(int fd) {
     if (fd < 0 || fd >= RT_MAXFD || !rt_fds[fd].h) { rt_errno = 9; return -1; }
-    if (rt_fds[fd].kind == RT_FD_DIR) FindClose(rt_fds[fd].h); else CloseHandle(rt_fds[fd].h);
+    if (rt_fds[fd].kind == RT_FD_DIR) { FindClose(rt_fds[fd].h); free(rt_fds[fd].extra); }
+    else CloseHandle(rt_fds[fd].h);
     rt_fds[fd].h = 0;
     rt_fds[fd].kind = 0;
+    rt_fds[fd].extra = 0;
+    rt_fds[fd].rdt = rt_fds[fd].wrt = 0;
     return 0;
 }
 int64_t pread(int fd, void* b, int64_t n, int64_t off) {
@@ -2894,36 +2914,38 @@ int64_t lxllib_dir_open(const char* path) {
     uint16_t* wp = rt_wpath(pat);
     free(pat);
     if (!wp) return -22;
-    uint8_t* fd = 0;
-    for (int i = 3; i < RT_MAXFD; i++) if (!rt_fds[i].h) { fd = &rt_fds[i].buf[0]; break; }
-    if (!fd) { free(wp); return -24; }
-    void* h = FindFirstFileW(wp, fd);
+    uint8_t* data = malloc(620);                        /* a WIN32_FIND_DATAW */
+    if (!data) { free(wp); return -24; }
+    void* h = FindFirstFileW(wp, data);
     free(wp);
-    if (h == INVALID_HANDLE) return -(int64_t)rt_errno_of(GetLastError());
-    rt_fdobj* o = 0;
-    for (int i = 3; i < RT_MAXFD; i++) if (&rt_fds[i].buf[0] == fd) { o = &rt_fds[i]; break; }
-    o->h = h; o->kind = RT_FD_DIR; o->first = 1;
-    return o - rt_fds;
+    if (h == INVALID_HANDLE) { free(data); return -(int64_t)rt_errno_of(GetLastError()); }
+    int fd = rt_fd_new(h, RT_FD_DIR);
+    if (fd < 0) { FindClose(h); free(data); return -24; }
+    rt_fds[fd].extra = data;
+    rt_fds[fd].wrt = (void*)1;                          /* the first row is already read */
+    return fd;
 }
 int64_t lxllib_dir_read(int64_t fdn, void* buf, int64_t n) {
     if (fdn < 0 || fdn >= RT_MAXFD || !rt_fds[fdn].h || rt_fds[fdn].kind != RT_FD_DIR) return -9;
     rt_fdobj* o = &rt_fds[fdn];
+    uint8_t* d = o->extra;
+    if (!d) return -9;
     char* out = buf;
     int64_t at = 0;
     for (;;) {
         if (at + 300 > n) break;                            /* a name is at most 255 bytes */
-        if (!o->first) {
-            if (!FindNextFileW(o->h, o->buf)) return at;
+        if (o->wrt) {
+            if (!FindNextFileW(o->h, d)) return at;
         }
-        o->first = 0;
-        uint32_t attr = *(uint32_t*)o->buf;
-        uint64_t size = ((uint64_t)*(uint32_t*)(o->buf + 32) << 32) | *(uint32_t*)(o->buf + 28);
-        const uint16_t* wn = (const uint16_t*)(o->buf + 44);
+        o->wrt = 0;
+        uint32_t attr = *(uint32_t*)d;
+        uint64_t size = ((uint64_t)*(uint32_t*)(d + 28) << 32) | *(uint32_t*)(d + 32);
+        const uint16_t* wn = (const uint16_t*)(d + 44);
         int len = 0;
         char* nm = w_to_utf8(wn, -1, &len);
         if (!nm) return at;
         int64_t reclen = (19 + len + 1 + 7) & ~(int64_t)7;
-        *(uint64_t*)(out + at) = (uint64_t)(uintptr_t)o->buf;          /* ino: the search's data */
+        *(uint64_t*)(out + at) = (uint64_t)(uintptr_t)d;               /* ino: the search's data */
         *(int64_t*)(out + at + 8) = 0;
         *(uint16_t*)(out + at + 16) = (uint16_t)reclen;
         out[at + 18] = (char)((attr & 0x10) ? 4 : (attr & 0x400) ? 10 : 8);
@@ -2965,9 +2987,9 @@ int64_t lxl_clock_ns(int64_t which) {
 }
 
 /* ------------------------------------------------------------ sockets (lib/net.lxl)
-   Winsock, with blocking sockets: accept, connect and recv park the whole program rather
-   than one task (the Linux runtime's epoll loop is not here yet). Results are counts or
-   descriptors, or -errno, as rt.h says. */
+   Winsock with non-blocking sockets, as Linux's are: a task that would have waited parks
+   (rt_park_until) and the event loop's select wakes it, so one program serves many
+   connections. Results are counts or descriptors, or -errno, as rt.h says. */
 
 #define WS2 __declspec(dllimport)
 #define SOCKET uintptr_t
@@ -2975,19 +2997,21 @@ int64_t lxl_clock_ns(int64_t which) {
 WS2 int WINAPI WSAStartup(uint32_t wVersionRequested, void* lpWSAData);
 WS2 int WINAPI WSACleanup(void);
 WS2 int WINAPI WSAGetLastError(void);
-WS2 SOCKET WINAPI socket(int af, int type, int protocol);
+WS2 SOCKET WINAPI rt_wsa_socket(int af, int type, int protocol) __asm__("socket");
 WS2 int WINAPI connect(SOCKET s, const void* name, int namelen);
-WS2 int WINAPI bind(SOCKET s, const void* name, int namelen);
+WS2 int WINAPI rt_wsa_bind(SOCKET s, const void* name, int namelen) __asm__("bind");
 WS2 int WINAPI listen(SOCKET s, int backlog);
 WS2 SOCKET WINAPI accept(SOCKET s, void* addr, int* addrlen);
 WS2 int WINAPI send(SOCKET s, const char* buf, int len, int flags);
 WS2 int WINAPI recv(SOCKET s, char* buf, int len, int flags);
 WS2 int WINAPI shutdown(SOCKET s, int how);
 WS2 int WINAPI closesocket(SOCKET s);
-WS2 int WINAPI setsockopt(SOCKET s, int level, int optname, const char* optval, int optlen);
-WS2 int WINAPI getsockopt(SOCKET s, int level, int optname, char* optval, int* optlen);
+WS2 int WINAPI rt_wsa_setsockopt(SOCKET s, int level, int optname, const char* optval, int optlen) __asm__("setsockopt");
+WS2 int WINAPI rt_wsa_getsockopt(SOCKET s, int level, int optname, char* optval, int* optlen) __asm__("getsockopt");
+WS2 int WINAPI rt_wsa_getsockname(SOCKET s, void* name, int* namelen) __asm__("getsockname");
 WS2 int WINAPI getpeername(SOCKET s, void* name, int* namelen);
-WS2 int WINAPI getsockname(SOCKET s, void* name, int* namelen);
+WS2 int WINAPI ioctlsocket(SOCKET s, int32_t cmd, uint32_t* argp);
+WS2 int WINAPI select(int nfds, void* rd, void* wr, void* ex, const void* timeout);
 
 #define RT_FD_SOCK 3
 #define AF_INET_W 2
@@ -3039,9 +3063,72 @@ static SOCKET rt_net_h(int64_t fd) {
 }
 static int64_t rt_net_adopt(SOCKET s) {
     if (s == (SOCKET)WSA_SOCKET_ERROR) { rt_errno = rt_wsa(WSAGetLastError()); return -(int64_t)rt_errno; }
+    uint32_t one = 1;
+    ioctlsocket(s, (int32_t)0x8004667E, &one);           /* FIONBIO: no call blocks the program */
     int fd = rt_fd_new((void*)s, RT_FD_SOCK);
     if (fd < 0) { closesocket(s); return -24; }
     return fd;
+}
+
+/* ---- the tasks parked on sockets, and the select that wakes them */
+
+typedef struct { uint32_t count; SOCKET fds[256]; } rt_fdset;
+typedef struct { int64_t sec, usec; } rt_timeval;
+#define RT_FDSET_MAX 256
+
+static int rt_sock_busy(void) {
+    for (int i = 0; i < rt_fd_high; i++)
+        if (rt_fds[i].h && rt_fds[i].kind == RT_FD_SOCK && (rt_fds[i].rdt || rt_fds[i].wrt)) return 1;
+    return 0;
+}
+static int64_t rt_sock_wait(int64_t fd, int dir, int64_t at, bool cancellable, const char* w) {
+    if (fd < 0 || fd >= RT_MAXFD || rt_fds[fd].kind != RT_FD_SOCK) return -9;
+    void** slot = dir ? &rt_fds[fd].wrt : &rt_fds[fd].rdt;
+    *slot = rt_cur;
+    int r = rt_park_until(cancellable, at, w);
+    *slot = 0;
+    return r;                                            /* 0 ready, 1 cancelled, 3 deadline */
+}
+/* select over the sockets tasks wait on; 1 when one was woken, 0 on the timeout */
+static int rt_sock_poll(int64_t wait_ns) {
+    rt_fdset rd, wr;
+    memset(&rd, 0, sizeof rd);
+    memset(&wr, 0, sizeof wr);
+    int n = 0;
+    for (int i = 0; i < rt_fd_high; i++) {
+        if (!rt_fds[i].h || rt_fds[i].kind != RT_FD_SOCK) continue;
+        int want = 0;
+        if (rt_fds[i].rdt && rd.count < RT_FDSET_MAX) { rd.fds[rd.count++] = (SOCKET)rt_fds[i].h; want = 1; }
+        if (rt_fds[i].wrt && wr.count < RT_FDSET_MAX) { wr.fds[wr.count++] = (SOCKET)rt_fds[i].h; want = 1; }
+        if (want) n++;
+    }
+    if (n == 0) return 0;
+    rt_timeval tv;
+    int64_t us = wait_ns < 0 ? -1 : (wait_ns + 999) / 1000;
+    if (us > 1000000) us = 1000000;                      /* at most a second a call: timers stay fresh */
+    if (us >= 0) { tv.sec = us / 1000000; tv.usec = us % 1000000; }
+    int r = select(0, &rd, &wr, 0, us < 0 ? 0 : &tv);
+    if (r <= 0) return 0;
+    int woke = 0;
+    for (int i = 0; i < (int)rd.count; i++) {
+        for (int k = 0; k < rt_fd_high; k++) {
+            if (rt_fds[k].kind == RT_FD_SOCK && rt_fds[k].h == (void*)rd.fds[i] && rt_fds[k].rdt) {
+                rt_wake((rt_task*)rt_fds[k].rdt);
+                woke = 1;
+                break;
+            }
+        }
+    }
+    for (int i = 0; i < (int)wr.count; i++) {
+        for (int k = 0; k < rt_fd_high; k++) {
+            if (rt_fds[k].kind == RT_FD_SOCK && rt_fds[k].h == (void*)wr.fds[i] && rt_fds[k].wrt) {
+                rt_wake((rt_task*)rt_fds[k].wrt);
+                woke = 1;
+                break;
+            }
+        }
+    }
+    return woke;
 }
 /* struct sockaddr_in or sockaddr_in6 in ss; its length (as rt.c's rt_net_sa) */
 static int rt_net_sa(int64_t fam, const uint8_t* a, int64_t port, unsigned char* ss) {
@@ -3059,12 +3146,12 @@ int64_t lxllib_net_listen(int64_t fam, const uint8_t* a, int64_t port, int64_t b
     if (e < 0) return e;
     unsigned char ss[28];
     int n = rt_net_sa(fam, a, port, ss);
-    SOCKET s = socket((int)ss[0], SOCK_STREAM_W, 0);
+    SOCKET s = rt_wsa_socket((int)ss[0], SOCK_STREAM_W, 0);
     if (s == (SOCKET)WSA_SOCKET_ERROR) { rt_errno = rt_wsa(WSAGetLastError()); return -(int64_t)rt_errno; }
     int one = 1;
-    setsockopt(s, SOL_SOCKET_W, SO_REUSEADDR_W, (const char*)&one, sizeof one);
+    rt_wsa_setsockopt(s, SOL_SOCKET_W, SO_REUSEADDR_W, (const char*)&one, sizeof one);
     (void)reuseport;
-    if (bind(s, ss, n) != 0 || listen(s, (int)backlog) != 0) {
+    if (rt_wsa_bind(s, ss, n) != 0 || listen(s, (int)backlog) != 0) {
         int err = rt_wsa(WSAGetLastError());
         closesocket(s);
         return -(int64_t)err;
@@ -3076,13 +3163,19 @@ int64_t lxllib_net_connect(int64_t fam, const uint8_t* a, int64_t port, int64_t*
     if (e < 0) return e;
     unsigned char ss[28];
     int n = rt_net_sa(fam, a, port, ss);
-    SOCKET s = socket((int)ss[0], SOCK_STREAM_W, 0);
+    SOCKET s = rt_wsa_socket((int)ss[0], SOCK_STREAM_W, 0);
     if (s == (SOCKET)WSA_SOCKET_ERROR) { rt_errno = rt_wsa(WSAGetLastError()); return -(int64_t)rt_errno; }
     *pending = 0;
+    uint32_t one = 1;
+    ioctlsocket(s, (int32_t)0x8004667E, &one);           /* FIONBIO: the connect does not block */
     if (connect(s, ss, n) != 0) {
-        int err = rt_wsa(WSAGetLastError());
-        closesocket(s);
-        return -(int64_t)err;
+        int e = WSAGetLastError();
+        if (e == 10035 || e == 10036) {
+            *pending = 1;                                /* in progress: wait for writable */
+        } else {
+            closesocket(s);
+            return -(int64_t)rt_wsa(e);
+        }
     }
     return rt_net_adopt(s);
 }
@@ -3090,7 +3183,12 @@ int64_t lxllib_net_accept(int64_t fd) {
     SOCKET s = rt_net_h(fd);
     if (!s) return -9;
     SOCKET c = accept(s, 0, 0);
-    if (c == (SOCKET)WSA_SOCKET_ERROR) { rt_errno = rt_wsa(WSAGetLastError()); return -(int64_t)rt_errno; }
+    if (c == (SOCKET)WSA_SOCKET_ERROR) {
+        int e = WSAGetLastError();
+        if (e == 10035) return -11;                      /* EAGAIN: none waiting */
+        rt_errno = rt_wsa(e);
+        return -(int64_t)rt_errno;
+    }
     return rt_net_adopt(c);
 }
 int64_t lxllib_net_read(int64_t fd, void* b, int64_t n) {
@@ -3104,9 +3202,19 @@ int64_t lxllib_net_read(int64_t fd, void* b, int64_t n) {
     }
     SOCKET s = rt_net_h(fd);
     if (!s) return -9;
-    int r = recv(s, b, (int)(n > 0x40000000 ? 0x40000000 : n), 0);
-    if (r == WSA_SOCKET_ERROR) { rt_errno = rt_wsa(WSAGetLastError()); return -(int64_t)rt_errno; }
-    return r;
+    for (;;) {
+        int r = recv(s, b, (int)(n > 0x40000000 ? 0x40000000 : n), 0);
+        if (r != WSA_SOCKET_ERROR) return r;
+        int e = WSAGetLastError();
+        if (e == 10035) {                                  /* would block: the task waits */
+            int64_t p = rt_sock_wait(fd, 0, rt_cur->deadline, true, "runtime");
+            if (p == 3) return -110;                       /* ETIMEDOUT */
+            if (p == 1) return -4;                         /* EINTR: the task was cancelled */
+            continue;
+        }
+        rt_errno = rt_wsa(e);
+        return -(int64_t)rt_errno;
+    }
 }
 int64_t lxllib_net_write(int64_t fd, const void* b, int64_t n) {
     SOCKET s = rt_net_h(fd);
@@ -3114,7 +3222,17 @@ int64_t lxllib_net_write(int64_t fd, const void* b, int64_t n) {
     int64_t off = 0;
     while (off < n) {
         int r = send(s, (const char*)b + off, (int)(n - off > 0x40000000 ? 0x40000000 : n - off), 0);
-        if (r == WSA_SOCKET_ERROR) { rt_errno = rt_wsa(WSAGetLastError()); return -(int64_t)rt_errno; }
+        if (r == WSA_SOCKET_ERROR) {
+            int e = WSAGetLastError();
+            if (e == 10035) {                            /* full: park until writable */
+                int64_t p = rt_sock_wait(fd, 1, rt_cur->deadline, true, "runtime");
+                if (p == 3) return -110;
+                if (p == 1) return -4;
+                continue;
+            }
+            rt_errno = rt_wsa(e);
+            return -(int64_t)rt_errno;
+        }
         if (r == 0) break;
         off += r;
     }
@@ -3125,7 +3243,7 @@ int64_t lxllib_net_addr(int64_t fd, int64_t peer, uint8_t* out) {
     if (!s) return -9;
     unsigned char ss[128];
     int n = sizeof ss;
-    int r = peer ? getpeername(s, ss, &n) : getsockname(s, ss, &n);
+    int r = peer ? getpeername(s, ss, &n) : rt_wsa_getsockname(s, ss, &n);
     if (r != 0) { rt_errno = rt_wsa(WSAGetLastError()); return -(int64_t)rt_errno; }
     memset(out, 0, 19);
     int fam = *(uint16_t*)ss;
@@ -3139,14 +3257,14 @@ int64_t lxllib_net_nodelay(int64_t fd, int64_t on) {
     SOCKET s = rt_net_h(fd);
     if (!s) return -9;
     int v = on != 0;
-    if (setsockopt(s, IPPROTO_TCP_W, TCP_NODELAY_W, (const char*)&v, sizeof v) != 0) return -(int64_t)rt_wsa(WSAGetLastError());
+    if (rt_wsa_setsockopt(s, IPPROTO_TCP_W, TCP_NODELAY_W, (const char*)&v, sizeof v) != 0) return -(int64_t)rt_wsa(WSAGetLastError());
     return 0;
 }
 int64_t lxllib_net_soerror(int64_t fd) {
     SOCKET s = rt_net_h(fd);
     if (!s) return 9;
     int v = 0, n = sizeof v;
-    if (getsockopt(s, SOL_SOCKET_W, SO_ERROR_W, (char*)&v, &n) != 0) return rt_wsa(WSAGetLastError());
+    if (rt_wsa_getsockopt(s, SOL_SOCKET_W, SO_ERROR_W, (char*)&v, &n) != 0) return rt_wsa(WSAGetLastError());
     return rt_wsa(v);
 }
 int64_t lxllib_net_keepalive(int64_t fd, int64_t on, int64_t idle, int64_t intvl, int64_t cnt) {
@@ -3154,7 +3272,7 @@ int64_t lxllib_net_keepalive(int64_t fd, int64_t on, int64_t idle, int64_t intvl
     SOCKET s = rt_net_h(fd);
     if (!s) return -9;
     int v = on != 0;
-    if (setsockopt(s, SOL_SOCKET_W, SO_KEEPALIVE_W, (const char*)&v, sizeof v) != 0) return -(int64_t)rt_wsa(WSAGetLastError());
+    if (rt_wsa_setsockopt(s, SOL_SOCKET_W, SO_KEEPALIVE_W, (const char*)&v, sizeof v) != 0) return -(int64_t)rt_wsa(WSAGetLastError());
     return 0;
 }
 int64_t lxllib_net_shutdown(int64_t fd, int64_t how) {
@@ -3169,35 +3287,44 @@ void lxllib_net_close(int64_t fd) {
     closesocket(s);
     rt_fds[fd].h = 0;
     rt_fds[fd].kind = 0;
+    rt_fds[fd].rdt = rt_fds[fd].wrt = 0;
 }
 /* The blocking sockets are ready when the call is made: no task parks on a socket yet. */
 int64_t lxllib_net_wait(int64_t fd, int64_t dir, const char* w) {
-    (void)dir; (void)w;
     if (!rt_net_h(fd)) return -9;
-    return 0;
+    return rt_sock_wait(fd, dir != 0, rt_cur->deadline, true, w);
 }
 int64_t lxllib_net_wait_for(int64_t fd, int64_t dir, int64_t ms, bool cancellable, const char* w) {
-    (void)dir;
     if (fd < 0) {                                        /* no descriptor: just the time */
         if (ms > 0) lxllib_task_sleep(ms, w);
         return cancellable && rt_cur->cancelled ? 1 : 0;
     }
     if (!rt_net_h(fd)) return -9;
-    return 0;
+    int64_t at = cancellable ? rt_cur->deadline : RT_NEVER;
+    if (ms > 0) {
+        int64_t t = rt_after(ms);
+        if (t < at) at = t;
+    }
+    return rt_sock_wait(fd, dir != 0, at, cancellable, w);
 }
 int64_t lxllib_net_recv(int64_t fd, void* b, int64_t n, const char* w, int64_t* stop) {
-    (void)w;
     *stop = 0;
     SOCKET s = rt_net_h(fd);
     if (!s) return -9;
-    int r = recv(s, b, (int)(n > 0x40000000 ? 0x40000000 : n), 0);
-    if (r == WSA_SOCKET_ERROR) {
+    for (;;) {
+        if (n <= 0) return 0;
+        int r = recv(s, b, (int)(n > 0x40000000 ? 0x40000000 : n), 0);
+        if (r != WSA_SOCKET_ERROR) return r;
         int e = WSAGetLastError();
         if (e == 10054) return 0;                        /* the peer reset: end of stream */
         if (e == 10053) return -4;                       /* aborted: EINTR, read again */
+        if (e == 10035) {                                /* would block: park until readable */
+            int64_t p = rt_sock_wait(fd, 0, rt_cur->deadline, true, w);
+            if (p) { *stop = p; return -4; }             /* 1 cancelled, 3 past the deadline */
+            continue;
+        }
         return -(int64_t)rt_wsa(e);
     }
-    return r;
 }
 int64_t lxllib_net_split(int64_t fd) { (void)fd; return 0; }
 void lxllib_net_release(int64_t fd) { (void)fd; }
@@ -3608,12 +3735,62 @@ SQL3(int32_t, sqlite3_prepare_v2, (void* db, const char* sql, int32_t n, void** 
 SQL3(int32_t, sqlite3_reset, (void* st), (st), 0)
 SQL3(int32_t, sqlite3_step, (void* st), (st), 21)
 
-/* signals of lib/task.lxl: Windows has no SIGWINCH or SIGTERM delivery to a console program, so
-   watching one parks until the task's deadline (the TUI redraws on its own timer instead). */
-int64_t lxllib_sig_watch(int64_t mask) { (void)mask; return 0; }
-int64_t lxllib_sig_wait(int64_t mask, const char* w) {
+/* ---- signals (lib/task.lxl): Ctrl+C and Ctrl+Break through a console handler, and SIGWINCH
+   (28) from the console's size, sampled while a task waits. A watched signal never ends the
+   program; the handler only records it, so the task's wait is what reacts. */
+static volatile int rt_sig_pending;                  /* bit (sig - 1) */
+static volatile int rt_sig_armed;
+static int rt_winch_w, rt_winch_h;
+
+static int WINAPI rt_sig_handler(uint32_t type) {
+    if (type == 0) { rt_sig_pending |= 1 << (2 - 1); return 1; }      /* CTRL_C_EVENT: SIGINT */
+    if (type == 1) { rt_sig_pending |= 1 << (15 - 1); return 1; }     /* CTRL_BREAK_EVENT: SIGTERM */
+    return 0;                                                        /* close, logoff, shutdown */
+}
+static void rt_winch_size(int* w, int* h) {
+    uint8_t info[22];
+    *w = 0; *h = 0;
+    void* o = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!o || o == INVALID_HANDLE || !GetConsoleScreenBufferInfo(o, info)) return;
+    int right = *(uint16_t*)(info + 14), left = *(uint16_t*)(info + 10);
+    int bottom = *(uint16_t*)(info + 16), top = *(uint16_t*)(info + 12);
+    *w = right - left + 1;
+    *h = bottom - top + 1;
+}
+int64_t lxllib_sig_watch(int64_t mask) {
     (void)mask;
-    return lxllib_task_sleep(250, w);
+    if (!rt_sig_armed) {
+        rt_sig_armed = 1;
+        SetConsoleCtrlHandler((void*)rt_sig_handler, 1);
+        rt_winch_size(&rt_winch_w, &rt_winch_h);
+    }
+    return 0;
+}
+int64_t lxllib_sig_wait(int64_t mask, const char* w) {
+    rt_nopark(w);
+    lxllib_sig_watch(mask);
+    for (;;) {
+        int hit = rt_sig_pending & (int)mask;
+        if (hit) {
+            int sg = __builtin_ctz((unsigned)hit) + 1;
+            rt_sig_pending &= ~(1 << (sg - 1));
+            return sg;
+        }
+        if (mask & (1 << (28 - 1))) {                /* SIGWINCH: the console was resized */
+            int cw = 0, ch = 0;
+            rt_winch_size(&cw, &ch);
+            if (cw != rt_winch_w || ch != rt_winch_h) {
+                rt_winch_w = cw;
+                rt_winch_h = ch;
+                return 28;
+            }
+        }
+        if (rt_cur->cancelled) return -1;
+        if (rt_expired()) return -3;
+        int64_t at = rt_after(50);                   /* a console event cannot wake a task */
+        if (rt_cur->deadline < at) at = rt_cur->deadline;
+        rt_park_until(true, at, w);
+    }
 }
 
 /* ------------------------------------------------------------ the rest of libc and libm that lib/ names
@@ -4095,3 +4272,146 @@ OSS(OBJ_nid2sn, void*, (int32_t n), (n), 0)
 OSS(OBJ_find_sigid_algs, int32_t, (int32_t sig, void* dig, void* pk), (sig, dig, pk), 0)
 OSS(X509_get_signature_nid, int32_t, (void* x), (x), 0)
 OSS(OpenSSL_version, void*, (int32_t t), (t), 0)
+
+/* the limit on open descriptors (lib/httpserver.lxl sizes its accept pool by it): Windows has no
+   RLIMIT_NOFILE, so a fixed generous count */
+int64_t lxllib_nofile(int64_t want) {
+    (void)want;
+    return RT_MAXFD - 64;                     /* the descriptor table is the limit, not the OS */
+}
+
+/* TCP_DEFER_ACCEPT (lib/net's listener pool): Windows has no equivalent, so a listener accepts
+   as soon as the connection is made — the behaviour with the option off */
+int64_t lxllib_net_defer(int64_t fd, int64_t secs) {
+    (void)fd; (void)secs;
+    return 0;
+}
+/* a spare descriptor (lib/net keeps one to test the limit): the null device */
+int64_t lxllib_net_spare(void) {
+    uint16_t* wp = rt_wpath("NUL");
+    if (!wp) return -22;
+    void* h = CreateFileW(wp, GENERIC_READ, 7, 0, OPEN_EXISTING, FILE_ATTR_NORMAL, 0);
+    free(wp);
+    if (h == INVALID_HANDLE) return -(int64_t)rt_errno_of(GetLastError());
+    return rt_fd_new(h, RT_FD_FILE);
+}
+/* random bytes (lib/net's per-connection ids) */
+int64_t lxllib_random(uint8_t* b, int64_t n) {
+    return SystemFunction036(b, (uint32_t)n) ? n : -5;
+}
+
+/* lib/udp.lxl calls these three by name with a descriptor, not a socket handle */
+int setsockopt(int fd, int level, int name, const void* v, int n) {
+    SOCKET s = rt_net_h(fd);
+    if (!s) { rt_errno = 9; return -1; }
+    if (rt_wsa_setsockopt(s, level, name, (const char*)v, n) != 0) { rt_errno = rt_wsa(WSAGetLastError()); return -1; }
+    return 0;
+}
+int getsockopt(int fd, int level, int name, void* v, int* n) {
+    SOCKET s = rt_net_h(fd);
+    if (!s) { rt_errno = 9; return -1; }
+    if (rt_wsa_getsockopt(s, level, name, (char*)v, n) != 0) { rt_errno = rt_wsa(WSAGetLastError()); return -1; }
+    return 0;
+}
+int getsockname(int fd, void* sa, int* n) {
+    SOCKET s = rt_net_h(fd);
+    if (!s) { rt_errno = 9; return -1; }
+    if (rt_wsa_getsockname(s, sa, n) != 0) { rt_errno = rt_wsa(WSAGetLastError()); return -1; }
+    return 0;
+}
+
+/* lib/udp.lxl's datagrams, by descriptor */
+WS2 int WINAPI rt_wsa_sendto(SOCKET s, const char* b, int n, int flags, const void* to, int tolen) __asm__("sendto");
+WS2 int WINAPI rt_wsa_recvfrom(SOCKET s, char* b, int n, int flags, void* from, int* fromlen) __asm__("recvfrom");
+int64_t sendto(int fd, const void* b, int64_t n, int flags, const void* to, int tolen) {
+    SOCKET s = rt_net_h(fd);
+    if (!s) { rt_errno = 9; return -1; }
+    int r = rt_wsa_sendto(s, (const char*)b, (int)n, flags, to, tolen);
+    if (r == WSA_SOCKET_ERROR) { rt_errno = rt_wsa(WSAGetLastError()); return -1; }
+    return r;
+}
+int64_t recvfrom(int fd, void* b, int64_t n, int flags, void* from, int* fromlen) {
+    SOCKET s = rt_net_h(fd);
+    if (!s) { rt_errno = 9; return -1; }
+    int r = rt_wsa_recvfrom(s, (char*)b, (int)n, flags, from, fromlen);
+    if (r == WSA_SOCKET_ERROR) { rt_errno = rt_wsa(WSAGetLastError()); return -1; }
+    return r;
+}
+
+/* mempcpy: memcpy that returns the end of the copy */
+void* mempcpy(void* d, const void* s, size_t n) { return (char*)memcpy(d, s, n) + n; }
+
+/* the string copies of the C library's surface */
+char* strncpy(char* d, const char* s, size_t n) {
+    size_t i = 0;
+    for (; i < n && s[i]; i++) d[i] = s[i];
+    for (; i < n; i++) d[i] = 0;
+    return d;
+}
+char* strcpy(char* d, const char* s) { return memcpy(d, s, strlen(s) + 1); }
+char* strcat(char* d, const char* s) { return strcpy(d + strlen(d), s); }
+char* stpncpy(char* d, const char* s, size_t n) {
+    size_t i = 0;
+    for (; i < n && s[i]; i++) d[i] = s[i];
+    char* end = d + i;
+    for (; i < n; i++) d[i] = 0;
+    return end;
+}
+char* strncat(char* d, const char* s, size_t n) {
+    char* p = d + strlen(d);
+    size_t i = 0;
+    for (; i < n && s[i]; i++) p[i] = s[i];
+    p[i] = 0;
+    return d;
+}
+
+
+/* lib/udp.lxl's datagram sockets, by descriptor */
+int socket(int af, int type, int protocol) {
+    int e = rt_net_init();
+    if (e < 0) { rt_errno = 22; return -1; }
+    SOCKET s = rt_wsa_socket(af, type, protocol);
+    if (s == (SOCKET)WSA_SOCKET_ERROR) { rt_errno = rt_wsa(WSAGetLastError()); return -1; }
+    int64_t fd = rt_net_adopt(s);
+    if (fd < 0) { rt_errno = (int)-fd; return -1; }
+    return (int)fd;
+}
+int bind(int fd, const void* sa, int n) {
+    SOCKET s = rt_net_h(fd);
+    if (!s) { rt_errno = 9; return -1; }
+    if (rt_wsa_bind(s, sa, n) != 0) { rt_errno = rt_wsa(WSAGetLastError()); return -1; }
+    return 0;
+}
+
+/* task.workers around a fork (lib/proc.lxl): Windows starts children with CreateProcess, so a
+   program may start one while other tasks and sockets exist; the window is just a check */
+void lxllib_workers_begin(const char* w) { rt_nopark(w); }
+void lxllib_workers_end(void) {}
+
+/* task.workers' fork-based children: there is no fork on Windows (the process layer above starts
+   children with CreateProcess), so forking reports ENOSYS, and waiting collects any child */
+int64_t lxllib_proc_fork(void) { rt_errno = 38; return -38; }
+int64_t lxllib_proc_wait(int64_t ms, int64_t* status) {
+    int64_t end = ms < 0 ? -1 : ms;
+    for (;;) {
+        for (int i = 0; i < RT_MAXPROC; i++) {
+            if (!rt_children[i].h) continue;
+            if (WaitForSingleObject(rt_children[i].h, 0) != 0) continue;
+            uint32_t code = 0;
+            GetExitCodeProcess(rt_children[i].h, &code);
+            CloseHandle(rt_children[i].h);
+            int64_t pid = rt_children[i].pid;
+            rt_children[i].h = 0;
+            *status = (int64_t)(code & 0xff) << 8;
+            return pid;
+        }
+        if (end == 0) return 0;
+        Sleep(5);
+        if (end > 0) { end -= 5; if (end < 0) end = 0; }
+        if (ms < 0) { if (rt_cur->deadline != RT_NEVER && rt_mono() >= rt_cur->deadline) return 3; }
+    }
+}
+
+/* a console control event, as sent to the handler above (a program may raise one) */
+DLLIMP int WINAPI rt_gen_ctrl_event(uint32_t ev, uint32_t group) __asm__("GenerateConsoleCtrlEvent");
+int GenerateConsoleCtrlEvent(uint32_t ev, uint32_t group) { return rt_gen_ctrl_event(ev, group); }
