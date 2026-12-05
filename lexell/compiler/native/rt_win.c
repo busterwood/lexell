@@ -26,6 +26,15 @@ DLLIMP void* WINAPI AddVectoredExceptionHandler(uint32_t First, void* Handler);
 DLLIMP int WINAPI TerminateProcess(void* hProcess, uint32_t uExitCode);
 DLLIMP int WINAPI MultiByteToWideChar(uint32_t CodePage, uint32_t dwFlags, const char* lpMultiByteStr, int cbMultiByte, uint16_t* lpWideCharStr, int cchWideChar);
 DLLIMP int WINAPI WideCharToMultiByte(uint32_t CodePage, uint32_t dwFlags, const uint16_t* lpWideCharStr, int cchWideChar, char* lpMultiByteStr, int cbMultiByte, const char* lpDefaultChar, int* lpUsedDefaultChar);
+DLLIMP uint32_t WINAPI TlsAlloc(void);
+DLLIMP void* WINAPI TlsGetValue(uint32_t dwTlsIndex);
+DLLIMP int WINAPI TlsSetValue(uint32_t dwTlsIndex, void* lpTlsValue);
+DLLIMP void* WINAPI CreateThread(void* lpThreadAttributes, size_t dwStackSize, uint32_t (WINAPI* lpStartAddress)(void*), void* lpParameter, uint32_t dwCreationFlags, uint32_t* lpThreadId);
+DLLIMP uint32_t WINAPI WaitForSingleObject(void* hHandle, uint32_t dwMilliseconds);
+DLLIMP void* WINAPI CreateSemaphoreW(void* lpSemaphoreAttributes, int32_t lInitialCount, int32_t lMaximumCount, const uint16_t* lpName);
+DLLIMP int WINAPI ReleaseSemaphore(void* hSemaphore, int32_t lReleaseCount, int32_t* lpPreviousCount);
+DLLIMP __attribute__((noreturn)) void WINAPI ExitThread(uint32_t dwExitCode);
+DLLIMP uint32_t WINAPI GetActiveProcessorCount(uint16_t GroupNumber);
 
 #define STD_INPUT_HANDLE  ((uint32_t)-10)
 #define STD_OUTPUT_HANDLE ((uint32_t)-11)
@@ -52,7 +61,10 @@ static void rt_rc_done(void) {
     if (rt_rc_report && !done) { done = 1; rt_rc_report(); }
 }
 
+static void rt_par_quit(int code);      /* the par pool's hook: a worker's rt_quit stops its job */
+
 __attribute__((noreturn, noinline)) static void rt_quit(int code) {
+    rt_par_quit(code);
     rt_rc_done();
     rt_run_exit_hooks();
     rt_ended = 1;
@@ -193,6 +205,33 @@ _Static_assert(__builtin_offsetof(rt_hp, cur_live) == 16, "x64gen RT_HP_LIVE");
 _Static_assert(__builtin_offsetof(rt_hp, cur_free) == 24, "x64gen RT_HP_FREE");
 _Static_assert(NCLASS == 40 && CHUNK == ((size_t)1 << 21), "x64gen RT_NCLASS, RT_CHUNK_BITS");
 
+/* The par pool (design/parallel.md): worker threads run pure kernels, each with its own heap and
+   drop-action stack. rt_wme() finds the calling thread's context in a TLS slot: a stack-range test
+   needs the base of the workers' stacks, and CreateThread chooses where they go. The main thread
+   has no context; its heap is rt_mheap. */
+typedef struct { rt_dfn f; void* p; } rt_dact;
+typedef struct rt_pjob rt_pjob;
+typedef struct rt_wctx {
+    rt_hp heap;
+    rt_dact* ds;                    /* the worker's drop-action stack (rt_dpush) */
+    int64_t dn, dcap;
+    int64_t live;                   /* LXL_CHECK's count of this worker's objects */
+    rt_pjob* job;                   /* the job being worked on */
+    int id;
+} rt_wctx;
+static bool rt_par_on;              /* the pool has started: malloc, free and traps take the slow paths */
+static uint32_t rt_par_tls;         /* the TLS slot's index + 1, 0 before the pool starts */
+static rt_wctx* rt_wme(void);
+static __attribute__((noreturn)) void rt_wtrap(rt_wctx* w, int code, const char* a, const char* b, size_t bn, const char* where);
+static void* rt_pmalloc(size_t n);
+static void rt_pfree(void* p);
+static void heap_drain_remote(rt_hp* h);
+static inline rt_hp* rt_hp_me(void) {
+    if (!rt_par_on) return &rt_mheap;
+    rt_wctx* w = rt_wme();
+    return w ? &w->heap : &rt_mheap;
+}
+
 static void* win_valloc(size_t n) {
     return VirtualAlloc(0, n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
 }
@@ -252,6 +291,7 @@ static inline void chunk_queue(rt_hp* h, rt_chunk* ch) {
 __attribute__((noinline)) static bool heap_chunk(rt_hp* h) {
     char* p = 0;
     void* map_base = 0;
+    if (__builtin_expect(*(void* volatile*)&h->remote_free != 0, 0)) heap_drain_remote(h);
     rt_chunk* qch = heap_take_queued(h);
     if (qch) {
         p = (char*)qch;
@@ -369,13 +409,14 @@ static void* malloc_h(rt_hp* h, size_t n) {
     char* b = cur->at;
     cur->at += bs;
     cur->left -= bs;
-    ((size_t*)b)[0] = (size_t)c;
+    ((size_t*)b)[0] = (size_t)c | h->tag << 8;      /* the owner's tag: the main thread's is 0 */
     h->cur_live++;
     return b + 8;
 }
 
 void* malloc(size_t n);
 __attribute__((noinline)) static void* malloc_slow(size_t n) {
+    if (rt_par_on) return rt_pmalloc(n);        /* the pool's: a worker's heap, or the main thread's */
     heap_init();
     rt_heap_slow = false;
     rt_mheap.inline_ok = !rt_check;
@@ -383,6 +424,7 @@ __attribute__((noinline)) static void* malloc_slow(size_t n) {
 }
 void* malloc(size_t n) {
     if (__builtin_expect(rt_heap_slow, 0)) return malloc_slow(n);
+    if (__builtin_expect(rt_par_on, 0)) return rt_pmalloc(n);
     return malloc_h(&rt_mheap, n);
 }
 
@@ -391,27 +433,47 @@ static size_t block_size(void* p) {
     return h < NCLASS ? class_size[h] : ((size_t*)p)[-2] - 16;
 }
 
-void free(void* p) {
-    if (!p) return;
-    size_t h = ((size_t*)p)[-1];
-    int c = (int)(h & 0xff);
-    if (__builtin_expect(c >= NCLASS, 0)) {
-        free_large(&rt_mheap, (size_t*)((char*)p - 16));
-        return;
-    }
-    rt_chunk* ch = (rt_chunk*)((uintptr_t)p & ~(CHUNK - 1));
-    if (__builtin_expect(ch == rt_mheap.cur, 1)) {
-        *(void**)p = rt_mheap.cur_free[c];
-        rt_mheap.cur_free[c] = p;
-        rt_mheap.cur_live--;
-        return;
-    }
+static void free_h_local(rt_hp* hp, void* p, int c, rt_chunk* ch) {
     bool was_empty = ch->free_list[c] == 0;
     *(void**)p = ch->free_list[c];
     ch->free_list[c] = p;
-    if (was_empty) class_link(&rt_mheap, ch, c);
+    if (was_empty) class_link(hp, ch, c);
     ch->live--;
-    if (ch->live == 0) chunk_queue(&rt_mheap, ch);
+    if (ch->live == 0) chunk_queue(hp, ch);
+}
+static inline __attribute__((always_inline)) void free_h(rt_hp* hp, void* p) {
+    size_t h = ((size_t*)p)[-1];
+    int c = (int)(h & 0xff);
+    if (__builtin_expect(c >= NCLASS, 0)) { free_large(hp, (size_t*)((char*)p - 16)); return; }
+    rt_chunk* ch = (rt_chunk*)((uintptr_t)p & ~(CHUNK - 1));
+    if (__builtin_expect(ch == hp->cur, 1)) {           /* the common case: the chunk being carved */
+        *(void**)p = hp->cur_free[c];
+        hp->cur_free[c] = p;
+        hp->cur_live--;
+        return;
+    }
+    if (__builtin_expect(ch->owner != hp, 0)) {         /* another thread's chunk: hand it back lock-free */
+        rt_hp* ow = ch->owner;
+        void* old = __atomic_load_n(&ow->remote_free, __ATOMIC_RELAXED);
+        do { *(void**)p = old; }
+        while (!__atomic_compare_exchange_n(&ow->remote_free, &old, p, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        return;
+    }
+    free_h_local(hp, p, c, ch);
+}
+__attribute__((noinline)) static void heap_drain_remote(rt_hp* h) {
+    void* list = __atomic_exchange_n(&h->remote_free, 0, __ATOMIC_ACQUIRE);
+    while (list) {
+        void* nx = *(void**)list;
+        free_h(h, list);
+        list = nx;
+    }
+}
+
+void free(void* p) {
+    if (!p) return;
+    if (__builtin_expect(rt_par_on, 0)) { rt_pfree(p); return; }
+    free_h(&rt_mheap, p);
 }
 
 void* realloc(void* p, size_t n) {
@@ -441,6 +503,7 @@ int64_t lxllib_heaptrim(void) {
 /* ---- process, stdio, traps */
 
 static int64_t rt_live;
+static inline void rt_live_add(int64_t v) { if (rt_check) __atomic_add_fetch(&rt_live, v, __ATOMIC_RELAXED); }
 static int rt_argc;
 static char** rt_argv;
 static char rt_obuf[1 << 16];
@@ -492,6 +555,7 @@ static void eflush(void) {
 }
 
 __attribute__((noreturn)) void rt_trap(int code, const char* msg, const char* where) {
+    if (rt_par_on) { rt_wctx* w = rt_wme(); if (w) rt_wtrap(w, code, msg, "", 0, where); }
     rt_flush();
     eputs("Lexell: "); eputs(msg); eputs(" at "); eputs(where); eputs("\n");
     eflush();
@@ -501,14 +565,15 @@ __attribute__((noreturn)) void rt_trap(int code, const char* msg, const char* wh
 void* rt_alloc(size_t n) {
     void* p = malloc(n ? n : 1);
     if (!p) rt_trap(2, "out of memory", "runtime");
-    if (rt_check) rt_live++;
+    rt_live_add(1);
     return p;
 }
 __attribute__((noinline)) void* rt_alloc_miss(size_t n) {
     size_t need = n ? n : 1;
-    void* p = __builtin_expect(rt_heap_slow, 0) ? malloc_slow(need) : malloc_h(&rt_mheap, need);
+    void* p = __builtin_expect(rt_heap_slow, 0) ? malloc_slow(need)
+            : (rt_par_on ? rt_pmalloc(need) : malloc_h(&rt_mheap, need));
     if (!p) rt_trap(2, "out of memory", "runtime");
-    if (rt_check) rt_live++;
+    rt_live_add(1);
     return p;
 }
 static inline __attribute__((always_inline)) void* rt_alloc_c(int c) {
@@ -531,24 +596,31 @@ void* rt_alloc_c5(void) { return rt_alloc_c(5); }
 void* rt_alloc_c6(void) { return rt_alloc_c(6); }
 void* rt_alloc_c7(void) { return rt_alloc_c(7); }
 
-void rt_free(void* p) { free(p); if (rt_check) rt_live--; }
+void rt_free(void* p) { free(p); rt_live_add(-1); }
 
-typedef struct { rt_dfn f; void* p; } rt_dact;
+/* The drop-action stack is the calling thread's: the main thread's is the static one, a par
+   worker's is in its context (design/parallel.md 2.4). */
 static rt_dact* rt_ds;
 static int64_t rt_dn, rt_dcap;
-static void rt_dgrow(void) {
-    rt_dcap = rt_dcap ? rt_dcap * 2 : 256;
-    rt_ds = realloc(rt_ds, (size_t)rt_dcap * sizeof *rt_ds);
-    if (!rt_ds) rt_trap(2, "out of memory", "runtime");
+static void rt_dgrow(rt_dact** ds, int64_t* dn, int64_t* dcap) {
+    *dcap = *dcap ? *dcap * 2 : 256;
+    *ds = realloc(*ds, (size_t)*dcap * sizeof **ds);
+    if (!*ds) rt_trap(2, "out of memory", "runtime");
 }
 void rt_dpush(rt_dfn f, void* p) {
-    if (rt_dn == rt_dcap) rt_dgrow();
-    rt_ds[rt_dn].f = f; rt_ds[rt_dn++].p = p;
+    rt_wctx* w = rt_par_on ? rt_wme() : 0;
+    rt_dact** ds = w ? &w->ds : &rt_ds;
+    int64_t* dn = w ? &w->dn : &rt_dn, * dcap = w ? &w->dcap : &rt_dcap;
+    if (*dn == *dcap) rt_dgrow(ds, dn, dcap);
+    (*ds)[*dn].f = f; (*ds)[(*dn)++].p = p;
 }
 void rt_drun(rt_dfn f, void* p) {
-    int64_t base = rt_dn;
+    rt_wctx* w = rt_par_on ? rt_wme() : 0;
+    rt_dact** ds = w ? &w->ds : &rt_ds;
+    int64_t* dn = w ? &w->dn : &rt_dn;
+    int64_t base = *dn;
     f(p);
-    while (rt_dn > base) { rt_dact a = rt_ds[--rt_dn]; a.f(a.p); }
+    while (*dn > base) { rt_dact a = (*ds)[--*dn]; a.f(a.p); }
 }
 void rt_free_act(void* p) { rt_free(p); }
 void rt_ddefer(rt_dfn f, void* p, size_t n) {
@@ -742,7 +814,7 @@ void rt_str_drop_k(lxl_str s, int64_t k) { (void)k; rt_str_drop(s); }
 lxl_str rt_str_static(lxl_str s) {
     if (s.cap == 0) return s;
     lxl_str r = rt_str_of(RT_SP(s), s.len);
-    if (r.cap && rt_check) rt_live--;
+    if (r.cap) rt_live_add(-1);
     r.cap = 0;
     return r;
 }
@@ -1515,7 +1587,7 @@ void* rt_arr_push(lxl_arr* a, size_t size) {
         int64_t nc = a->cap ? a->cap * 2 : 4;
         void* d = realloc(a->data, (size_t)nc * size);
         if (!d) rt_trap(2, "out of memory", "runtime");
-        if (!a->data && rt_check) rt_live++;
+        if (!a->data) rt_live_add(1);
         a->data = d; a->cap = nc;
     }
     return (char*)a->data + (size_t)(a->len++) * size;
@@ -1551,7 +1623,7 @@ void rt_str_append(lxl_arr* a, lxl_str s) {
         while (nc < n) nc *= 2;
         void* d = realloc(a->data, (size_t)nc);
         if (!d) rt_trap(2, "out of memory", "runtime");
-        if (!a->data && rt_check) rt_live++;
+        if (!a->data) rt_live_add(1);
         a->data = d; a->cap = nc;
     }
     memcpy((char*)a->data + a->len, RT_SP(s), (size_t)s.len);
@@ -1565,7 +1637,7 @@ int64_t rt_bytes_grow(lxl_arr* a, int64_t n, const char* w) {
         while (nc < m) nc *= 2;
         void* d = realloc(a->data, (size_t)nc);
         if (!d) rt_trap(2, "out of memory", "runtime");
-        if (!a->data && rt_check) rt_live++;
+        if (!a->data) rt_live_add(1);
         a->data = d; a->cap = nc;
     }
     memset((char*)a->data + at, 0, (size_t)n);
@@ -1579,7 +1651,7 @@ lxl_str rt_str_view_bytes(lxl_arr* a) {
         while (nc < a->len + 1) nc *= 2;
         void* d = realloc(a->data, (size_t)nc);
         if (!d) rt_trap(2, "out of memory", "runtime");
-        if (!a->data && rt_check) rt_live++;
+        if (!a->data) rt_live_add(1);
         a->data = d; a->cap = nc;
     }
     ((char*)a->data)[a->len] = 0;
@@ -2627,16 +2699,228 @@ void* lxllib_weak_upgrade(void* p) {
     return p;
 }
 
-/* ---- par.map without worker threads: the items run here, one after another */
+/* ---- par.map on a pool of worker threads (design/parallel.md)
+
+   A job is a range of indices; worker threads fetch chunks of it from one atomic counter, so a
+   cheap kernel is spread too. The caller parks with a 1 ms timer while the job runs, so other tasks
+   keep running and the caller rechecks the job's done flag; a worker's stop (a trap, a stack
+   overflow, an exit) lands in the job and the caller then ends the program with that code and
+   message. Each worker allocates on its own heap (rt_hp_me), and a block one thread frees that
+   belongs to another's chunk goes back to its owner through remote_free, lock-free. */
+
+struct rt_pjob {
+    void* (*item)(void*, void*, int64_t);
+    void* f;
+    void* xs;
+    void** res;
+    int64_t n, chunk;
+    int64_t next;                       /* the next index handed out (atomic) */
+    int users;                          /* threads working on it (under the lock) */
+    bool removed, finished;             /* out of the queue; finished (under the lock) */
+    bool done;                          /* the caller's test (atomic) */
+    int fail;                           /* a stop's exit code, 0 for none (under the lock) */
+    size_t msgn;
+    char msg[1024];                     /* its message */
+    rt_pjob* qnext;
+};
+static rt_pjob *rt_pq, *rt_pq_tail;     /* the jobs not yet handed out whole (under the lock) */
+static volatile int rt_par_lk;          /* the pool lock: a spinlock, held for a few instructions */
+static void* rt_par_sem;                /* woken once per range or worker, whichever is fewer */
+static int rt_npar;                     /* par workers started: 0 not yet, -1 none (LXL_PAR=0, one CPU) */
+static uint64_t rt_par_tags;            /* the last tag given to a worker (atomic) */
+
+static void rt_plock(void) {
+    while (__atomic_exchange_n(&rt_par_lk, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&rt_par_lk, __ATOMIC_RELAXED)) __asm__ __volatile__("pause");
+}
+static void rt_punlock(void) { __atomic_store_n(&rt_par_lk, 0, __ATOMIC_RELEASE); }
+
+static rt_wctx* rt_wme(void) { return rt_par_tls ? (rt_wctx*)TlsGetValue(rt_par_tls - 1) : 0; }
+static void* rt_pmalloc(size_t n) { return malloc_h(rt_hp_me(), n); }
+static void rt_pfree(void* p) { free_h(rt_hp_me(), p); }
+
+/* Under the lock: j out of the queue, once every index is handed out. */
+static void rt_par_unqueue(rt_pjob* j) {
+    if (j->removed || __atomic_load_n(&j->next, __ATOMIC_RELAXED) < j->n) return;
+    j->removed = true;
+    rt_pjob** pp = &rt_pq;
+    rt_pjob* prev = 0;
+    while (*pp && *pp != j) { prev = *pp; pp = &(*pp)->qnext; }
+    if (*pp) {
+        *pp = j->qnext;
+        if (rt_pq_tail == j) rt_pq_tail = prev;
+    }
+}
+/* Under the lock: whether this leave finishes j. A worker then sets j->done. */
+static bool rt_par_last(rt_pjob* j) {
+    if (j->users != 0 || !j->removed || j->finished) return false;
+    j->finished = true;
+    return true;
+}
+/* A worker stopped: keep the first stop's code and message, finish the job, and end the thread. */
+__attribute__((noreturn)) static void rt_wstop(rt_wctx* w, int code, const char* text, size_t n) {
+    rt_pjob* j = w->job;
+    if (!j) ExitThread((uint32_t)code);
+    rt_plock();
+    if (!j->fail) {
+        j->fail = code ? code : 1;
+        if (n > sizeof j->msg) n = sizeof j->msg;
+        memcpy(j->msg, text, n);
+        j->msgn = n;
+    }
+    __atomic_store_n(&j->next, j->n, __ATOMIC_RELAXED);    /* nothing more is handed out */
+    rt_par_unqueue(j);
+    j->users--;
+    bool fin = rt_par_last(j);
+    rt_punlock();
+    if (fin) __atomic_store_n(&j->done, true, __ATOMIC_RELEASE);
+    ExitThread(0);                                          /* the caller stops the program */
+}
+/* "Lexell: <a><b> at <where>\n" for a par worker's stop, in a buffer on its stack. */
+__attribute__((noreturn, noinline)) static void rt_wtrap(rt_wctx* w, int code, const char* a, const char* b, size_t bn,
+                                                          const char* where) {
+    char t[1024];
+    size_t n = 0;
+    const char* parts[2] = {a, b};
+    for (int i = 0; i < 2; i++) for (const char* q = parts[i]; q && *q && n < 900; q++) t[n++] = *q;
+    for (const char* q = " at "; *q; q++) t[n++] = *q;
+    for (const char* q = where; *q && n < 1020; q++) t[n++] = *q;
+    t[n++] = '\n';
+    rt_wstop(w, code, t, n);
+}
+static void rt_par_quit(int code) {         /* rt_quit on a worker: stop the job, the caller exits */
+    if (!rt_par_on) return;
+    rt_wctx* w = rt_wme();
+    if (w && w->job) rt_wstop(w, code, "", 0);
+}
+/* Items of j until none is left (or it failed), on any thread. */
+static void rt_par_items(rt_pjob* j) {
+    for (;;) {
+        int64_t i0 = __atomic_fetch_add(&j->next, j->chunk, __ATOMIC_RELAXED);
+        if (i0 >= j->n) return;
+        int64_t i1 = i0 + j->chunk < j->n ? i0 + j->chunk : j->n;
+        for (int64_t i = i0; i < i1; i++) {
+            if (__atomic_load_n(&j->fail, __ATOMIC_RELAXED)) return;
+            j->res[i] = j->item(j->f, j->xs, i);
+        }
+    }
+}
+static uint32_t WINAPI rt_par_worker(void* arg) {
+    rt_wctx* w = arg;
+    TlsSetValue(rt_par_tls - 1, w);
+    for (;;) {
+        WaitForSingleObject(rt_par_sem, 0xffffffff);
+        rt_plock();
+        rt_pjob* j = rt_pq;
+        if (!j) { rt_punlock(); continue; }
+        j->users++;
+        rt_punlock();
+        if (__atomic_load_n(&w->heap.remote_free, __ATOMIC_RELAXED)) heap_drain_remote(&w->heap);
+        w->heap.tag = __atomic_add_fetch(&rt_par_tags, 1, __ATOMIC_RELAXED);
+        w->job = j;
+        rt_par_items(j);
+        rt_plock();
+        rt_par_unqueue(j);
+        j->users--;
+        bool fin = rt_par_last(j);
+        rt_punlock();
+        w->job = 0;
+        if (fin) __atomic_store_n(&j->done, true, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+static int rt_ncpu(void) {
+    uint32_t n = GetActiveProcessorCount(0xffff);
+    if (n == 0) {
+        const char* e = getenv("NUMBER_OF_PROCESSORS");
+        int v = e ? atoi(e) : 0;
+        n = v > 0 ? (uint32_t)v : 1;
+    }
+    return n > 64 ? 64 : (int)n;
+}
+static int rt_par_want(void) {
+    const char* e = getenv("LXL_PAR");
+    int ncpu = rt_ncpu();
+    int n = e && *e ? atoi(e) : (ncpu > 1 ? ncpu : 0);
+    if (n > 64) n = 64;
+    return n > 0 ? n : 0;
+}
+static void rt_par_start(void) {
+    int n = rt_par_want();
+    rt_npar = -1;
+    if (n <= 0) return;
+    if (!class_size[0]) heap_init();
+    rt_par_tls = TlsAlloc() + 1;
+    if (rt_par_tls == 0) { rt_par_tls = 0; return; }
+    rt_par_sem = CreateSemaphoreW(0, 0, 0x7fffffff, 0);
+    if (!rt_par_sem) { rt_par_tls = 0; return; }
+    rt_par_on = true;
+    rt_heap_slow = true;                /* every malloc now goes through the pool's heaps */
+    rt_mheap.inline_ok = 0;
+    int k = 0;
+    for (; k < n; k++) {
+        rt_wctx* w = win_valloc(sizeof *w);
+        if (!w) break;
+        memset(w, 0, sizeof *w);
+        w->id = k + 1;
+        if (!CreateThread(0, 0, rt_par_worker, w, 0, 0)) { win_vfree(w); break; }
+    }
+    rt_npar = k > 0 ? k : -1;
+    if (k == 0) {
+        rt_par_on = false;
+        rt_heap_slow = false;
+        rt_mheap.inline_ok = !rt_check;
+    }
+}
 
 void* lxllib_par_run(int64_t n, void* (*item)(void*, void*, int64_t), void* f, void* xs, const char* w) {
     rt_nopark(w);
     void** r = (void**)rt_alloc((size_t)n * sizeof(void*));
-    for (int64_t i = 0; i < n; i++) r[i] = item(f, xs, i);
+    if (!rt_npar) rt_par_start();
+    if (rt_npar < 0 || n == 1) {
+        for (int64_t i = 0; i < n; i++) r[i] = item(f, xs, i);
+        return r;
+    }
+    bool alone = !rt_rq_head && !rt_nheap && !rt_sock_busy();
+    int64_t chunk = n / (8 * (int64_t)(rt_npar + 1));
+    if (chunk < 1) chunk = 1;
+    rt_pjob j;
+    memset(&j, 0, sizeof j);
+    j.item = item; j.f = f; j.xs = xs; j.res = r; j.n = n; j.chunk = chunk;
+    rt_njobs++;
+    rt_plock();
+    if (rt_pq_tail) rt_pq_tail->qnext = &j; else rt_pq = &j;
+    rt_pq_tail = &j;
+    if (alone) j.users++;
+    rt_punlock();
+    int64_t ranges = (n + chunk - 1) / chunk;
+    int maxw = (alone && rt_npar > 1) ? rt_npar - 1 : rt_npar;
+    ReleaseSemaphore(rt_par_sem, (int32_t)(ranges < maxw ? ranges : maxw), 0);
+    if (alone) {                                            /* nothing else to run: work too */
+        rt_par_items(&j);
+        rt_plock();
+        rt_par_unqueue(&j);
+        j.users--;
+        if (rt_par_last(&j)) __atomic_store_n(&j.done, true, __ATOMIC_RELEASE);
+        rt_punlock();
+    }
+    while (!__atomic_load_n(&j.done, __ATOMIC_ACQUIRE)) rt_park_until(false, rt_after(1), w);
+    rt_njobs--;
+    if (j.fail) {                                           /* a worker stopped: stop the program */
+        rt_flush();
+        if (j.msgn) write_handle(GetStdHandle(STD_ERROR_HANDLE), j.msg, j.msgn);
+        rt_quit(j.fail);
+    }
     return r;
 }
 void* lxllib_par_get(void* r, int64_t i) { return ((void**)r)[i]; }
 void lxllib_par_free(void* r) { rt_free(r); }
+int64_t lxllib_par_threads(void) {
+    if (rt_npar > 0) return rt_npar;
+    if (rt_npar < 0) return 1;
+    int n = rt_par_want();
+    return n > 0 ? n : 1;
+}
 
 /* ---- the worker API, unused while par runs inline */
 int64_t lxllib_worker_ready(void) { return 0; }
@@ -3438,7 +3722,6 @@ DLLIMP int WINAPI CreateProcessA(const char* app, char* cmdline, void* pa, void*
                                  uint32_t flags, void* env, const char* cwd, void* si, void* pi);
 DLLIMP int WINAPI CreatePipe(void** rd, void** wr, void* sa, uint32_t size);
 DLLIMP int WINAPI SetHandleInformation(void* h, uint32_t mask, uint32_t flags);
-DLLIMP int WINAPI WaitForSingleObject(void* h, uint32_t ms);
 DLLIMP int WINAPI GetExitCodeProcess(void* h, uint32_t* code);
 DLLIMP int WINAPI TerminateProcess(void* h, uint32_t code);
 DLLIMP char* WINAPI GetEnvironmentStringsA(void);
