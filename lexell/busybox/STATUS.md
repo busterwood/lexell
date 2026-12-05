@@ -77,6 +77,7 @@
 | sort | coreutils/sort.c | 26/26 | 80/80 |  |
 | strings | miscutils/strings.c | 1/1 | 36/36 | |
 | sum | coreutils/sum.c | 3/3 | 18/18 |  |
+| sysctl | procps/sysctl.c |  | 56/56 |  |
 | tac | coreutils/tac.c |  | 19/19 |  |
 | tail | coreutils/tail.c | 4/4 | 62/62 | 4/4 |
 | tar | archival/tar.c | 31/33 with the uudecode shim (read-only dir fails on the reference too; "Symlink attack" differs only by GNU ls vs BusyBox ls error text) | 147/147 | |
