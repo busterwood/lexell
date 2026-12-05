@@ -23,8 +23,8 @@ clean() { rm -rf */supervise */log/supervise *.err; }
 mkdir d; mksvc d/a 'echo a >> ../../out; exec sleep 30'; mksvc d/b 'echo b >> ../../out; exec sleep 30'
 mkdir d/.hidden; echo x > d/file
 runsvdir d 2>err & RP=$!
-wf "[ -s out ] && [ $(sort out | wc -l) -ge 2 ]"; sleep 0.3
-sort out; ls d; cat d/a/supervise/stat d/b/supervise/stat
+wf '[ "$(wc -l < out)" -ge 2 ]'; sleep 0.3
+sort out; sort out -o out; ls d; cat d/a/supervise/stat d/b/supervise/stat
 kill -TERM $RP; wait $RP; echo "rc=$?"
 sleep 0.5; cat err; rm -rf d/*/supervise err
 

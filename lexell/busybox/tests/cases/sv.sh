@@ -136,6 +136,7 @@ wf "[ -s s/out ]"; sleep 0.2
 sv stop s | nm; echo "rc=$?"
 sv start s | nm; echo "rc=$?"
 sv restart s | nm; echo "rc=$?"
+wf '[ "$(wc -l < s/out)" -ge 3 ]'; sleep 0.2
 sv status s | nm
 sv reload s | nm; echo "rc=$?"
 sv shutdown s | nm; echo "rc=$?"
