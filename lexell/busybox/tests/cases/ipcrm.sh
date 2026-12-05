@@ -62,3 +62,9 @@ bb ipcrm -z; echo "rc=$?"
 bb ipcrm -m; echo "rc=$?"
 ## ipcrm --help
 bb ipcrm --help; echo "rc=$?"
+## ipcrm remove shm by a key with bit 31 set (key_t is a 32-bit int)
+python3 -c "import ctypes; l=ctypes.CDLL(None); print(l.shmget(ctypes.c_int(0x9abcdef0 - (1<<32)), 4096, 0o1600) >= 0)"; bb ipcrm -M 0x9abcdef0; echo "rc=$?"; ipcs -m | grep -c '^0x9abcdef0 '
+## ipcrm key that truncates to zero is illegal
+bb ipcrm -M 0x100000000; echo "rc=$?"
+## ipcrm missing key above 31 bits
+bb ipcrm -S 0x80000001; echo "rc=$?"
