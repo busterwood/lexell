@@ -472,3 +472,35 @@ show() { for f in $(ls "$1"); do case $f in @*) n=@T.${f##*.};; *) n=$f;; esac; 
 gen() { local i=0; while [ $i -lt $1 ]; do i=$((i+1)); echo "line number $i of the test"; done; }
 wf() { local i=0; until eval "$1"; do i=$((i+1)); [ $i -gt 200 ] && { echo "wf timeout: $1"; return 1; }; sleep 0.05; done; }
 : > f; echo hi | svlogd f 2>&1; echo "rc=$?"
+
+## svlogd -v reports the signals it receives [timeout=20]
+export PATH="$PATH:$BB_LINKS"
+show() { for f in $(ls "$1"); do case $f in @*) n=@T.${f##*.};; *) n=$f;; esac; printf '== %s %s %s\n' "$n" "$(stat -c %a "$1/$f")" "$(stat -c %s "$1/$f")"; case $f in lock|state|newstate) ;; *) cat "$1/$f";; esac; done; }
+wf() { local i=0; until eval "$1"; do i=$((i+1)); [ $i -gt 200 ] && { echo "wf timeout: $1"; return 1; }; sleep 0.05; done; }
+mkdir l
+{ echo one; sleep 0.8; echo two; sleep 0.8; echo three; sleep 3; echo four; } | svlogd -v l 2>err & P=$!
+sleep 0.4; kill -HUP $(pgrep -P $$ -x svlogd -n)
+sleep 0.8; kill -ALRM $(pgrep -P $$ -x svlogd -n)
+sleep 0.8; kill -TERM $(pgrep -P $$ -x svlogd -n)
+wait $P; echo "rc=$?"; sed -E 's/@[0-9a-f]{24}/@T/' err; cat l/current; ls l | wc -l; rm -rf l err
+
+## svlogd dies of USR2 and USR1 like any C program [timeout=20]
+export PATH="$PATH:$BB_LINKS"
+show() { for f in $(ls "$1"); do case $f in @*) n=@T.${f##*.};; *) n=$f;; esac; printf '== %s %s %s\n' "$n" "$(stat -c %a "$1/$f")" "$(stat -c %s "$1/$f")"; case $f in lock|state|newstate) ;; *) cat "$1/$f";; esac; done; }
+wf() { local i=0; until eval "$1"; do i=$((i+1)); [ $i -gt 200 ] && { echo "wf timeout: $1"; return 1; }; sleep 0.05; done; }
+mkdir l; mkdir m
+{ echo one; sleep 3; } | svlogd l & P=$!
+sleep 0.4; kill -USR2 $(pgrep -P $$ -x svlogd -n)
+{ wait $P; } 2>/dev/null; echo "rc=$?"; cat l/current
+{ echo one; sleep 3; } | svlogd m & P=$!
+sleep 0.4; kill -USR1 $(pgrep -P $$ -x svlogd -n)
+{ wait $P; } 2>/dev/null; echo "rc=$?"; cat m/current; rm -rf l m
+
+## svlogd TERM while the processor runs [timeout=30]
+export PATH="$PATH:$BB_LINKS"
+show() { for f in $(ls "$1"); do case $f in @*) n=@T.${f##*.};; *) n=$f;; esac; printf '== %s %s %s\n' "$n" "$(stat -c %a "$1/$f")" "$(stat -c %s "$1/$f")"; case $f in lock|state|newstate) ;; *) cat "$1/$f";; esac; done; }
+wf() { local i=0; until eval "$1"; do i=$((i+1)); [ $i -gt 200 ] && { echo "wf timeout: $1"; return 1; }; sleep 0.05; done; }
+mkdir l; printf 's50\n!sleep 1; cat; echo done >> ../ran\n' > l/config
+{ gen() { local i=0; while [ $i -lt $1 ]; do i=$((i+1)); echo "line number $i of the test"; done; }; gen 8; sleep 3; echo late; } | svlogd -v l 2>err & P=$!
+sleep 0.6; kill -TERM $(pgrep -P $$ -x svlogd -n)
+wait $P; echo "rc=$?"; sleep 1.5; cat err | sed -E 's/@[0-9a-f]{24}/@T/g'; cat ran 2>/dev/null; ls l | sed -E 's/@[0-9a-f]{24}/@T/g'; rm -rf l err ran

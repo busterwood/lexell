@@ -162,3 +162,18 @@ wf "[ -s out ]"; sleep 0.3
 cat out; ls real/a/supervise | head -3
 kill -TERM $RP; wait $RP; echo "rc=$?"
 sleep 0.5; rm -rf real/*/supervise err
+
+## runsvdir dies of USR2 and USR1 like any C program, leaving its runsv [timeout=30]
+export PATH="$PATH:$BB_LINKS" SVDIR="$PWD"
+wf() { local i=0; until eval "$1"; do i=$((i+1)); [ $i -gt 200 ] && { echo "wf timeout: $1"; return 1; }; sleep 0.05; done; }
+mksvc() { mkdir -p "$1"; printf '#!/bin/sh\n%s\n' "$2" > "$1/run"; chmod +x "$1/run"; }
+mkdir d; mksvc d/a 'echo a >> ../../out; exec sleep 30'
+runsvdir d 2>err & RP=$!
+wf "[ -s out ]"; sleep 0.3
+kill -USR2 $RP; { wait $RP; } 2>/dev/null; echo "rc=$?"
+sleep 0.3; cat d/a/supervise/stat; sv x d/a; sleep 0.8; rm -rf d/*/supervise err
+mkdir e; mksvc e/b 'echo b >> ../../out2; exec sleep 30'
+runsvdir e 2>err & RP=$!
+wf "[ -s out2 ]"; sleep 0.3
+kill -USR1 $RP; { wait $RP; } 2>/dev/null; echo "rc=$?"
+sv x e/b; sleep 0.8; rm -rf e/*/supervise err

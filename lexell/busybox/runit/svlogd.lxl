@@ -16,8 +16,9 @@ import "../libbb/time"
 import "../libbb/vfork_daemon_rexec"
 import "../libbb/xfuncs_j"
 import "../libbb/xio"
-
-extern "c" fn cSldSignal(sig: i32, h: extern fn(i32)): ptr as "signal"
+import "io"
+import "proc"
+import "task"
 
 const COMMON_BUFSIZE: int = 1024
 
@@ -33,6 +34,7 @@ type Logdir = record {
     nmin: int
     rotatePeriod: int
     ppid: int
+    pfd: int              // a pidfd of the processor (polled for its end), -1 for none
     fddir: int
     fdcur: int
     fdlock: int
@@ -44,7 +46,7 @@ type Logdir = record {
 
 fn newLogdir(): Logdir {
     return Logdir{inst: [], hasInst: false, processor: "", hasProcessor: false, name: "", size: 0,
-        sizemax: 0, nmax: 0, nmin: 0, rotatePeriod: 0, ppid: 0, fddir: -1, fdcur: -1, fdlock: 0,
+        sizemax: 0, nmax: 0, nmin: 0, rotatePeriod: 0, ppid: 0, pfd: -1, fddir: -1, fdcur: -1, fdlock: 0,
         nextRotate: 0, fnsave: array(30, byte(0)), matchc: 0, matcherr: 0}
 }
 
@@ -202,8 +204,9 @@ fn processorstart(i: int) {
     }
     if pid == 0 {
         // child
-        // runit 2.1.2 does not unblock SIGCHLD, a bug? we do:
-        unblockAll()
+        // runit 2.1.2 does not unblock SIGCHLD, a bug? we do: nothing stays blocked.
+        proc.afterFork()
+        proc.prepareExec()
         if VERBOSE != 0 { bb.errorMsg("info: processing: " + DIR[i].name + "/" + fnsaveStr(i)) }
         var fd = xio.openOrWarn(&fnsaveStr(i), sys.O_RDONLY | sys.O_NONBLOCK)
         // Used to have xopen() above, but it causes infinite restarts of processor
@@ -229,15 +232,23 @@ fn processorstart(i: int) {
     }
     DIR[i].fnsave[26] = svCh      // ...restore
     DIR[i].ppid = pid
+    // SIGCHLD of the C: the processor's end is its pidfd turning readable. adopt opens it; the
+    // dup (close-on-exec) is ours to poll and close, the Child is let go (no kill, no reap).
+    var c = proc.adopt(pid)
+    closePfd(i)
+    if c.pidfd() >= 0 { DIR[i].pfd = sys.fcntl(c.pidfd(), 1030, 0) }    // F_DUPFD_CLOEXEC
+    c.release()
 }
 
-fn blockedSigs(): []int { return [sys.SIGTERM, sys.SIGCHLD, sys.SIGALRM, sys.SIGHUP] }
-fn unblockAll() { sys_util.sigprocmask(sys_util.SIG_UNBLOCK, &blockedSigs()) }
-fn blockAll() { sys_util.sigprocmask(sys_util.SIG_BLOCK, &blockedSigs()) }
+fn closePfd(i: int) {
+    if DIR[i].pfd >= 0 {
+        sys.close(DIR[i].pfd)
+        DIR[i].pfd = -1
+    }
+}
 
 fn processorstop(i: int): int {
     if DIR[i].ppid != 0 {
-        sys_util.sigprocmask(sys_util.SIG_UNBLOCK, &[sys.SIGHUP])
         while true {
             let w = vfork_daemon_rexec.safeWaitpid(DIR[i].ppid, 0)
             if w.pid != -1 {
@@ -246,8 +257,8 @@ fn processorstop(i: int): int {
             }
             pause2cannot("wait for processor", &DIR[i].name.clone())
         }
-        sys_util.sigprocmask(sys_util.SIG_BLOCK, &[sys.SIGHUP])
         DIR[i].ppid = 0
+        closePfd(i)
     }
     if DIR[i].fddir == -1 { return 1 }
     while sys.fchdir(DIR[i].fddir) == -1 { pause2cannot("change directory, want processor", &DIR[i].name.clone()) }
@@ -475,6 +486,7 @@ fn logdirOpen(i: int, fn0: &str): int {
     DIR[i].rotatePeriod = 0
     DIR[i].name = fn0.clone()
     DIR[i].ppid = 0
+    closePfd(i)
     DIR[i].matchc = byte('+')
     DIR[i].inst = []
     DIR[i].hasInst = false
@@ -615,7 +627,7 @@ fn ndelayRead(fd: int, buf: mut &[byte], count: int): int {
 }
 
 // Used for reading stdin: reads at most len bytes into LINE[s..]
-fn bufferPread(s: int, len0: int): int {
+fn bufferPread(s: int, len0: int, inbox: &task.Signals): int {
     var ln = len0
     var i = 0
     while true {
@@ -639,12 +651,10 @@ fn bufferPread(s: int, len0: int): int {
                 if xfuncs_j.lessU(DIR[k].nextRotate, NEAREST_ROTATE) { NEAREST_ROTATE = DIR[k].nextRotate }
             }
         }
-        unblockAll()
         i = NEAREST_ROTATE - now
         if i > 1000000 { i = 1000000 }
         if i <= 0 { i = 1 }
-        sys.poll1(0, sys_util.POLLIN, i * 1000)
-        blockAll()
+        waitInput(i * 1000, inbox)
         var tmp: []byte = array(ln, byte(0))
         i = ndelayRead(0, mut &tmp, ln)
         if i >= 0 {
@@ -684,28 +694,13 @@ fn bufferPread(s: int, len0: int): int {
     return i
 }
 
-// SIGNALS: the C has four handlers (SIGTERM: exitasap; SIGCHLD: reap the processors and run
-// processorstop; SIGALRM: rotateasap; SIGHUP: reopenasap), all blocked except over poll().
-// Here they are one function.
-fn onSignal(sigNo: i32) {
-    let sig = int(sigNo)
+// The C has four handlers (SIGTERM: exitasap; SIGCHLD: reap the processors and run
+// processorstop; SIGALRM: rotateasap; SIGHUP: reopenasap), unblocked only over poll(). Here
+// TERM, ALRM and HUP are an inbox read where the poll ends, and a processor's end is its pidfd.
+fn onSignal(sig: int) {
     if sig == sys.SIGTERM {
         if VERBOSE != 0 { bb.errorMsg("info: sigterm received") }
         EXITASAP = 1
-    } else if sig == sys.SIGCHLD {
-        if VERBOSE != 0 { bb.errorMsg("info: sigchild received") }
-        while true {
-            let w = vfork_daemon_rexec.waitAnyNohang()
-            if w.pid <= 0 { break }
-            WSTAT = w.status
-            for l in 0..DIRN {
-                if DIR[l].ppid == w.pid {
-                    DIR[l].ppid = 0
-                    processorstop(l)
-                    break
-                }
-            }
-        }
     } else if sig == sys.SIGALRM {
         if VERBOSE != 0 { bb.errorMsg("info: sigalarm received") }
         ROTATEASAP = 1
@@ -713,6 +708,54 @@ fn onSignal(sigNo: i32) {
         if VERBOSE != 0 { bb.errorMsg("info: sighangup received") }
         REOPENASAP = 1
     }
+}
+
+// The SIGCHLD handler: collect the processors that have ended, and run processorstop for each.
+fn onChild(ready: &[]int) {
+    if VERBOSE != 0 { bb.errorMsg("info: sigchild received") }
+    for l in ready {
+        if DIR[l].ppid == 0 { continue }
+        let w = vfork_daemon_rexec.safeWaitpid(DIR[l].ppid, sys.WNOHANG)
+        if w.pid <= 0 { continue }
+        WSTAT = w.status
+        DIR[l].ppid = 0
+        closePfd(l)
+        processorstop(l)
+    }
+}
+
+// poll() on stdin (and the processors' pidfds) for at most ms, with the signals unblocked.
+fn waitInput(ms: int, inbox: &task.Signals) {
+    var fds: []io.PollFd = [io.pollFd(0, io.POLLIN)]
+    var who: []int = [-1]
+    for l in 0..DIRN {
+        if DIR[l].ppid != 0 && DIR[l].pfd >= 0 {
+            append(mut &fds, io.pollFd(DIR[l].pfd, io.POLLIN))
+            append(mut &who, l)
+        }
+    }
+    var sigs: []int = []
+    match io.poll(mut &fds, ms, inbox.mask()) {
+        Ok(r) { if r.sig != 0 { append(mut &sigs, r.sig) } }
+        Err(_) {}
+    }
+    while true {
+        match inbox.tryRecv() {
+            Some(sg) { append(mut &sigs, sg) }
+            None { break }
+        }
+    }
+    var ready: []int = []
+    for k in 1..len(fds) {
+        if fds[k].revents != 0 { append(mut &ready, who[k]) }
+    }
+    // the kernel delivers the lowest number first: HUP, ALRM, TERM, then CHLD
+    for want in [sys.SIGHUP, sys.SIGALRM, sys.SIGTERM] {
+        for sg in &sigs {
+            if sg == want { onSignal(sg) }
+        }
+    }
+    if len(ready) > 0 { onChild(&ready) }
 }
 
 fn logmatch(i: int, lineptr: int, lineptrLen: int) {
@@ -791,16 +834,9 @@ pub fn main(argv: []str): int {
     // _isn't_ per-process! It is shared among all other processes
     // with the same stdin
     FL_FLAG_0 = sys.fcntl(0, xfuncs_j.F_GETFL, 0)
-    blockAll()
-    // SIGNALS: bb_signals_norestart(SIGTERM / SIGCHLD / SIGALRM / SIGHUP, ...)
-    cSldSignal(i32(sys.SIGTERM), onSignal)
-    xfuncs_j.sigNorestart(sys.SIGTERM)
-    cSldSignal(i32(sys.SIGCHLD), onSignal)
-    xfuncs_j.sigNorestart(sys.SIGCHLD)
-    cSldSignal(i32(sys.SIGALRM), onSignal)
-    xfuncs_j.sigNorestart(sys.SIGALRM)
-    cSldSignal(i32(sys.SIGHUP), onSignal)
-    xfuncs_j.sigNorestart(sys.SIGHUP)
+    // bb_signals_norestart(SIGTERM / SIGCHLD / SIGALRM / SIGHUP, ...): the three that are
+    // requests are an inbox, read when the poll over stdin ends; SIGCHLD is the pidfds.
+    let inbox = task.signals(&[sys.SIGTERM, sys.SIGALRM, sys.SIGHUP])
 
     // Without timestamps, we don't have to print each line
     // separately, so we can look for _last_ newline, not first,
@@ -820,7 +856,7 @@ pub fn main(argv: []str): int {
         if np < 0 && EXITASAP == 0 {
             var i = LINEMAX - stdinCnt        // avail. bytes at tail
             if i >= 128 {
-                i = bufferPread(lineptr + stdinCnt, i)
+                i = bufferPread(lineptr + stdinCnt, i, &inbox)
                 if i <= 0 {                   // EOF or error on stdin
                     EXITASAP = 1
                 } else {
@@ -867,7 +903,7 @@ pub fn main(argv: []str): int {
             // read/write repeatedly until we see it
             while ch != '\n' {
                 // lineptr is emptied now, safe to use as buffer
-                stdinCnt = if EXITASAP != 0 { -1 } else { bufferPread(lineptr, LINEMAX) }
+                stdinCnt = if EXITASAP != 0 { -1 } else { bufferPread(lineptr, LINEMAX, &inbox) }
                 if stdinCnt <= 0 {            // EOF or error on stdin
                     EXITASAP = 1
                     LINE[lineptr] = byte('\n')

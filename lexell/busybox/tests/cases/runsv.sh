@@ -424,3 +424,75 @@ printf 'p' > s/supervise/control; sleep 0.3; cat s/supervise/stat
 printf 'c' > s/supervise/control; sleep 0.3; cat s/supervise/stat
 printf 'd' > s/supervise/control; sleep 0.6; cat s/supervise/stat
 printf 'x' > s/supervise/control; wait $RP; echo "rc=$?"; clean
+
+## runsv TERM waits for a service that ignores TERM [timeout=30]
+export PATH="$PATH:$BB_LINKS" SVDIR="$PWD"
+wf() { local i=0; until eval "$1"; do i=$((i+1)); [ $i -gt 120 ] && { echo "wf timeout: $1"; return 1; }; sleep 0.05; done; }
+nm() { sed -E 's/[0-9]+s\b/Ns/g; s/\(pid [0-9]+\)/(pid P)/g; s/pid [0-9]+/pid P/g'; }
+mksvc() { mkdir -p "$1"; printf '#!/bin/sh\n%s\n' "$2" > "$1/run"; chmod +x "$1/run"; }
+start() { runsv "$1" 2>>"$1.err" & RP=$!; wf "[ -p $1/supervise/ok ]"; }
+fin() { kill $RP 2>/dev/null; wait $RP 2>/dev/null; }
+clean() { rm -rf */supervise */log/supervise *.err; }
+mksvc s 'trap "" TERM; echo start > out; exec sleep 30'
+start s
+wf "[ -s s/out ]"; sleep 0.2
+kill -TERM $RP; sleep 0.4
+kill -0 $RP && echo "runsv still up"
+cat s/supervise/stat; sv status s | nm
+sv k s; wait $RP; echo "rc=$?"; cat s/supervise/stat; clean
+
+## runsv TERM stops the service and the log service [timeout=30]
+export PATH="$PATH:$BB_LINKS" SVDIR="$PWD"
+wf() { local i=0; until eval "$1"; do i=$((i+1)); [ $i -gt 120 ] && { echo "wf timeout: $1"; return 1; }; sleep 0.05; done; }
+nm() { sed -E 's/[0-9]+s\b/Ns/g; s/\(pid [0-9]+\)/(pid P)/g; s/pid [0-9]+/pid P/g'; }
+mksvc() { mkdir -p "$1"; printf '#!/bin/sh\n%s\n' "$2" > "$1/run"; chmod +x "$1/run"; }
+start() { runsv "$1" 2>>"$1.err" & RP=$!; wf "[ -p $1/supervise/ok ]"; }
+fin() { kill $RP 2>/dev/null; wait $RP 2>/dev/null; }
+clean() { rm -rf */supervise */log/supervise *.err; }
+mkdir -p s/log; mksvc s 'echo hello; exec sleep 30'
+printf '#!/bin/sh\nexec cat > ../out\n' > s/log/run; chmod +x s/log/run
+start s
+wf "[ -s s/out ]"; sleep 0.3
+P=$(cat s/supervise/pid)
+kill -TERM $RP; wait $RP; echo "rc=$?"
+kill -0 $P 2>/dev/null && echo "service left running"
+cat s/supervise/stat s/log/supervise/stat; cat s/out; clean
+
+## runsv dies of HUP and USR1 like any C program, leaving the service [timeout=30]
+export PATH="$PATH:$BB_LINKS" SVDIR="$PWD"
+wf() { local i=0; until eval "$1"; do i=$((i+1)); [ $i -gt 120 ] && { echo "wf timeout: $1"; return 1; }; sleep 0.05; done; }
+nm() { sed -E 's/[0-9]+s\b/Ns/g; s/\(pid [0-9]+\)/(pid P)/g; s/pid [0-9]+/pid P/g'; }
+mksvc() { mkdir -p "$1"; printf '#!/bin/sh\n%s\n' "$2" > "$1/run"; chmod +x "$1/run"; }
+start() { runsv "$1" 2>>"$1.err" & RP=$!; wf "[ -p $1/supervise/ok ]"; }
+fin() { kill $RP 2>/dev/null; wait $RP 2>/dev/null; }
+clean() { rm -rf */supervise */log/supervise *.err; }
+mksvc s 'echo start > out; exec sleep 30'
+start s
+wf "[ -s s/out ]"; sleep 0.2
+P=$(cat s/supervise/pid)
+kill -HUP $RP; { wait $RP; } 2>/dev/null; echo "rc=$?"
+kill -0 $P 2>/dev/null && echo "service left running"
+cat s/supervise/stat; kill $P; clean
+mksvc t 'echo start > out; exec sleep 30'
+start t
+wf "[ -s t/out ]"; sleep 0.2
+P=$(cat t/supervise/pid)
+kill -USR1 $RP; { wait $RP; } 2>/dev/null; echo "rc=$?"
+kill $P; clean
+
+## runsv reaps its service when it dies and keeps no zombie [timeout=30]
+export PATH="$PATH:$BB_LINKS" SVDIR="$PWD"
+wf() { local i=0; until eval "$1"; do i=$((i+1)); [ $i -gt 120 ] && { echo "wf timeout: $1"; return 1; }; sleep 0.05; done; }
+nm() { sed -E 's/[0-9]+s\b/Ns/g; s/\(pid [0-9]+\)/(pid P)/g; s/pid [0-9]+/pid P/g'; }
+mksvc() { mkdir -p "$1"; printf '#!/bin/sh\n%s\n' "$2" > "$1/run"; chmod +x "$1/run"; }
+start() { runsv "$1" 2>>"$1.err" & RP=$!; wf "[ -p $1/supervise/ok ]"; }
+fin() { kill $RP 2>/dev/null; wait $RP 2>/dev/null; }
+clean() { rm -rf */supervise */log/supervise *.err; }
+mksvc s 'echo start >> out; sleep 0.3'
+start s
+wf '[ -s s/out ]'; sleep 0.2
+P=$(cat s/supervise/pid)
+wf '[ "$(wc -l < s/out)" -ge 2 ]'
+ps -o stat= -p $RP | cut -c1; ls /proc/$RP/task/*/children 2>/dev/null >/dev/null
+for c in $(cat /proc/$RP/task/$RP/children); do grep -q '^State:.*Z' /proc/$c/status && echo "zombie $c"; done
+sv x s; wait $RP; echo "rc=$?"; clean
