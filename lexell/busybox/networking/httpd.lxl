@@ -1,0 +1,1862 @@
+// httpd: a small HTTP server (networking/httpd.c with the reference .config: ranges, basic auth with
+// MD5 passwords, CGI, config script interpreters, error pages, proxy, gzip, ETag, Last-Modified,
+// Date, ACL by IP, setuid; PAM and nommu are off).
+//
+// The C code arms alarm() timers and handles SIGALRM/SIGHUP in signal handlers. Here the timers are
+// deadlines (alarmAt) that every blocking wait honours, and SIGHUP is a flag plus a self-pipe byte
+// that the accept loop reads. sendfile() is replaced by a read/write loop.
+// applet: httpd
+
+import "../libbb/bb"
+import "../libbb/change_identity"
+import "../libbb/executable"
+import "../libbb/getopt"
+import "../libbb/isdirectory"
+import "../libbb/num"
+import "../libbb/percent_decode"
+import "../libbb/pw_encrypt"
+import "../libbb/sys"
+import "../libbb/time"
+import "../libbb/uidgid_get"
+import "../libbb/uuencode"
+import "../libbb/vfork_daemon_rexec"
+import "../libbb/xconnect"
+import "../libbb/xio"
+import "../libbb/bb_pwd"
+
+extern "c" fn httpdSignal(sig: i32, h: extern fn(i32)): ptr as "signal"
+
+const HEADER_READ_TIMEOUT: int = 30
+const DATA_WRITE_TIMEOUT: int = 60
+const DATA_READ_TIMEOUT: int = 60
+const IOBUF_SIZE: int = 8192
+const MAX_HTTP_HEADERS_SIZE: int = 32 * 1024
+const SIZEOF_HDR_BUF: int = 1024
+const INT_MAX: int = 0x7fffffff
+const OFF_MAX: int = 0x7fffffffffffffff
+const BB_VER: str = "1.39.0.git"
+const HTTPD_CONF: str = "httpd.conf"
+const DEFAULT_PATH_HTTPD_CONF: str = "/etc"
+const HTTP_200: str = "HTTP/1.1 200 OK\r\n"
+
+const HTTP_OK: int = 200
+const HTTP_PARTIAL_CONTENT: int = 206
+const HTTP_MOVED_TEMPORARILY: int = 302
+const HTTP_NOT_MODIFIED: int = 304
+const HTTP_BAD_REQUEST: int = 400
+const HTTP_UNAUTHORIZED: int = 401
+const HTTP_NOT_FOUND: int = 404
+const HTTP_FORBIDDEN: int = 403
+const HTTP_REQUEST_TIMEOUT: int = 408
+const HTTP_NOT_IMPLEMENTED: int = 501
+const HTTP_INTERNAL_SERVER_ERROR: int = 500
+const HTTP_ENTITY_TOO_LARGE: int = 413
+const HTTP_CONTINUE: int = 100
+
+const SEND_HEADERS: int = 1
+const SEND_BODY: int = 2
+
+const FIRST_PARSE: int = 0
+const SIGNALED_PARSE: int = 1
+const SUBDIR_PARSE: int = 2
+const TRY_CURDIR_PARSE: int = 3
+
+const CGI_NONE: int = 0
+const CGI_NORMAL: int = 1
+const CGI_INDEX: int = 2
+const CGI_INTERPRETER: int = 3
+
+const OPT_CONFIG_FILE: int = 1
+const OPT_DECODE_URL: int = 1 << 1
+const OPT_HOME_HTTPD: int = 1 << 2
+const OPT_ENCODE_URL: int = 1 << 3
+const OPT_REALM: int = 1 << 4
+const OPT_MD5: int = 1 << 5
+const OPT_SETUID: int = 1 << 6
+const OPT_PORT: int = 1 << 7
+const OPT_INETD: int = 1 << 10
+const OPT_FOREGROUND: int = 1 << 11
+const OPT_VERBOSE: int = 1 << 12
+
+var HUP_FLAG: bool = false
+var HUP_PIPE_W: int = -1
+fn onHup(sig: i32) {
+    HUP_FLAG = true
+    sys.writeStr(HUP_PIPE_W, "x")
+}
+
+// A "name:value" line of the config (a mime type, a script interpreter, a password entry).
+type Ht = record { before: str; after: str }
+type HtIp = record { ip: int; mask: int; ad: int }
+type HtProxy = record { urlFrom: str; hostPort: str; urlTo: str }
+
+type G = record {
+    flgDenyAll: bool
+    acceptGzip: bool
+    contentGzip: bool
+    cgiOutput: bool
+    verbose: int
+    lastMod: int
+    ifNoneMatch: str
+    hasIfNoneMatch: bool
+    rmtIpStr: str
+    hasRmtIp: bool
+    bindAddrOrPort: str
+    gQuery: str
+    hasQuery: bool
+    optConfigFile: str
+    hasOptConfig: bool
+    homeHttpd: str
+    indexPage: str
+    foundMimeType: str
+    hasMime: bool
+    foundMoved: str
+    hasMoved: bool
+    ipAD: []HtIp
+    parentPid: int
+    childrenFd: int
+    connLimit: int
+    fileSize: int
+    rangeStart: int
+    rangeEnd: int
+    rangeLen: int
+    realm: str
+    remoteuser: str
+    hasRemoteuser: bool
+    auth: []Ht
+    mimeA: []Ht
+    scriptI: []Ht
+    scriptIdx: int
+    hdrBuf: []byte
+    hdrPtr: int
+    hdrCnt: int
+    postLen: int
+    cgiKillTimeout: int
+    cgiPid: int
+    errorPage: []str
+    proxy: []HtProxy
+    etag: str
+    alarmAt: int
+    hupR: int
+    method: str
+}
+
+// ------------------------------------------------------------------------------------ the status table
+
+fn respIndex(code: int): int {
+    if code == 200 { return 0 }
+    if code == 206 { return 1 }
+    if code == 302 { return 2 }
+    if code == 304 { return 3 }
+    if code == 408 { return 4 }
+    if code == 501 { return 5 }
+    if code == 401 { return 6 }
+    if code == 404 { return 7 }
+    if code == 400 { return 8 }
+    if code == 403 { return 9 }
+    if code == 500 { return 10 }
+    if code == 413 { return 11 }
+    return -1
+}
+
+fn respName(i: int): str {
+    let names: []str = ["OK", "Partial Content", "Found", "Not Modified", "Request Timeout", "Not Implemented", "Unauthorized",
+        "Not Found", "Bad Request", "Forbidden", "Internal Server Error", "Entity Too Large"]
+    return names[i].clone()
+}
+
+// The text of the error page for response i; hasInfo is false for the ones with a NULL info.
+fn respInfo(i: int): str {
+    let info: []str = ["", "", "", "", "No request appeared within 60 seconds", "The requested method is not recognized", "",
+        "The requested URL was not found", "Unsupported method", "", "Internal Server Error", "Entity Too Large"]
+    return info[i].clone()
+}
+fn respHasInfo(i: int): bool { return i >= 4 }
+
+// ------------------------------------------------------------------------------------ small helpers
+
+fn isDigitC(c: byte): bool { return c >= '0' && c <= '9' }
+fn isAlnumC(c: byte): bool { return isDigitC(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+fn lowerC(c: byte): byte { if c >= 'A' && c <= 'Z' { return byte(int(c) + 32) } return c }
+
+// strncasecmp(a, prefix, len(prefix)) == 0
+fn startsWithCI(a: &str, prefix: &str): bool {
+    if len(a) < len(prefix) { return false }
+    for i in 0..len(prefix) { if lowerC(a[i]) != lowerC(prefix[i]) { return false } }
+    return true
+}
+
+fn startsWith(a: &str, prefix: &str): bool {
+    if len(a) < len(prefix) { return false }
+    for i in 0..len(prefix) { if a[i] != prefix[i] { return false } }
+    return true
+}
+
+// The index of the first ch in s at or after from; -1 when there is none.
+fn indexOf(s: &str, ch: byte, from: int): int {
+    var i = from
+    while i < len(s) {
+        if s[i] == ch { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn lastIndexOf(s: &str, ch: byte): int {
+    var i = len(s) - 1
+    while i >= 0 {
+        if s[i] == ch { return i }
+        i -= 1
+    }
+    return -1
+}
+
+// strstr: the index of the first needle in s, -1 when absent.
+fn indexOfStr(s: &str, needle: &str): int {
+    if len(needle) == 0 { return 0 }
+    var i = 0
+    while i + len(needle) <= len(s) {
+        var ok = true
+        for j in 0..len(needle) { if s[i + j] != needle[j] { ok = false; break } }
+        if ok { return i }
+        i += 1
+    }
+    return -1
+}
+
+// skip_whitespace: isspace() skipping.
+fn skipWs(s: &str, from: int): int {
+    var i = from
+    while i < len(s) && (s[i] == ' ' || (s[i] >= '\t' && s[i] <= '\r')) { i += 1 }
+    return i
+}
+
+fn cutNul(s: &str): str {
+    for i in 0..len(s) { if s[i] == 0 { return s[0..i].clone() } }
+    return s.clone()
+}
+
+// bb_strtoull-style parse of a number at the start of s with its end: ERANGE for a bad first char,
+// an overflow or trailing alphanumerics, EINVAL for other trailing characters.
+type Off = value record { value: int; err: int; end: int }
+fn strtooff(s: &str): Off {
+    if len(s) == 0 || !isAlnumC(s[0]) { return Off{value: -1, err: 34, end: 0} }
+    var i = 0
+    var v: u64 = 0
+    var over = false
+    while i < len(s) && isDigitC(s[i]) {
+        let d = u64(s[i] - '0')
+        if v > (0xffffffffffffffff - d) / 10 { over = true }
+        if !over { v = v * 10 + d }
+        i += 1
+    }
+    if over { return Off{value: -1, err: 34, end: i} }
+    if i < len(s) {
+        if isAlnumC(s[i]) { return Off{value: -1, err: 34, end: i} }
+        return Off{value: if v > 0x7fffffffffffffff { -1 } else { int(v) }, err: 22, end: i}
+    }
+    return Off{value: if v > 0x7fffffffffffffff { -1 } else { int(v) }, err: 0, end: i}
+}
+
+fn hex64(v: int): str {
+    let digits = "0123456789abcdef"
+    var out = ""
+    var shift = 60
+    while shift >= 0 {
+        let d = (v >> shift) & 15            // arithmetic shift: the bits of a negative value come out as unsigned
+        if len(out) > 0 || d != 0 || shift == 0 { out.addByte(digits[d]) }
+        shift -= 4
+    }
+    return out
+}
+
+fn u64str(v: int): str { return u64(v).toStr() }
+
+// bb_simplify_abs_path_inplace
+fn simplifyAbsPath(startIn: &str): str {
+    var b: []byte = []
+    for i in 0..len(startIn) { append(mut &b, startIn[i]) }
+    append(mut &b, 0)
+    var p = 0
+    var s = 0
+    while true {
+        var skip = false
+        if b[p] == '/' {
+            if b[s] == '/' {
+                skip = true
+            } else if b[s] == '.' {
+                if b[s + 1] == '/' || b[s + 1] == 0 {
+                    skip = true
+                } else if b[s + 1] == '.' && (b[s + 2] == '/' || b[s + 2] == 0) {
+                    s += 1
+                    if p > 0 {
+                        p -= 1
+                        while b[p] != '/' { p -= 1 }
+                    }
+                    skip = true
+                }
+            }
+        }
+        if !skip {
+            p += 1
+            b[p] = b[s]
+        }
+        s += 1
+        if b[s] == 0 { break }
+    }
+    if p == 0 || b[p] != '/' { p += 1 }
+    return strFromBytes(&b[0..p])
+}
+
+fn strFromBytes(b: &[byte]): str {
+    var s = ""
+    for c in b { s.addByte(c) }
+    return s
+}
+
+fn errmsg(g: &G, m: &str) { bb.errorMsg(m) }
+
+// ------------------------------------------------------------------------------------ IP ACL parsing
+
+type ScanIp = value record { rc: int; ip: int; pos: int }
+
+// scan_ip: the presumed mask width in bits or < 0 on error, the IP and the position after it.
+fn scanIp(s: &str, startPos: int, endc: byte): ScanIp {
+    var p = startPos
+    var autoMask = 8
+    var ip = 0
+    let at = fn(i: int): int { if i < len(s) { return int(s[i]) } return 0 }
+    if at(p) == int('/') { return ScanIp{rc: -autoMask, ip: 0, pos: p} }   // Disallow "D:/24" (empty IP??)
+    for j in 0..4 {
+        let c = at(p)
+        if (c < int('0') || c > int('9')) && c != int('/') && c != 0 { return ScanIp{rc: -autoMask, ip: 0, pos: p} }
+        var octet = 0
+        while at(p) >= int('0') && at(p) <= int('9') {
+            octet = octet * 10
+            octet += at(p) - int('0')
+            if octet > 255 { return ScanIp{rc: -autoMask, ip: 0, pos: p} }
+            p += 1
+        }
+        if at(p) == int('.') { p += 1 }
+        if at(p) != 0 { autoMask += 8 }
+        ip = ((ip << 8) | octet) & 0xffffffff
+    }
+    if at(p) != 0 {
+        if at(p) != int(endc) { return ScanIp{rc: -autoMask, ip: 0, pos: p} }
+        p += 1
+        if at(p) == 0 { return ScanIp{rc: -autoMask, ip: 0, pos: p} }
+    }
+    return ScanIp{rc: autoMask, ip: ip, pos: p}
+}
+
+// scan_ip_mask: 0 on success, with the IP and the mask.
+type IpMask = value record { rc: int; ip: int; mask: int }
+
+// bb_strtou(s, &end, 10): the value (UINT_MAX on any error) and the end of the digits.
+type Strtou = value record { value: int; end: int }
+fn strtouEnd(s: &str): Strtou {
+    if len(s) == 0 || !isAlnumC(s[0]) { return Strtou{value: 0xffffffff, end: 0} }
+    var i = 0
+    var v = 0
+    var over = false
+    while i < len(s) && isDigitC(s[i]) {
+        v = v * 10 + int(s[i] - '0')
+        if v > 0xffffffff { over = true; v = 0xffffffff }
+        i += 1
+    }
+    if i == 0 { return Strtou{value: 0xffffffff, end: 0} }
+    if over { return Strtou{value: 0xffffffff, end: i} }
+    if i < len(s) && isAlnumC(s[i]) { return Strtou{value: 0xffffffff, end: i} }
+    return Strtou{value: v, end: i}
+}
+
+fn scanIpMask(s: &str): IpMask {
+    let a = scanIp(s, 0, '/')
+    if a.rc < 0 { return IpMask{rc: a.rc, ip: a.ip, mask: 0} }
+    var i = a.rc
+    let pos = a.pos
+    if pos < len(s) {
+        // there is /xxx after dotted-IP address
+        let rest = s[pos..len(s)].clone()
+        let n = strtouEnd(&rest)
+        i = n.value
+        if i >= 0x80000000 { i = i - 0x100000000 }          // int i = bb_strtou(...)
+        if n.end < len(rest) && rest[n.end] == '.' {
+            // 'xxx' itself is dotted-IP mask, parse it (return 0 (success) only if it has N.N.N.N form)
+            let m = scanIp(s, pos, 0)
+            return IpMask{rc: m.rc - 32, ip: a.ip, mask: m.ip}
+        }
+        if n.end < len(rest) { return IpMask{rc: -1, ip: a.ip, mask: 0} }       // 'xxx' had something apart from just digits
+    }
+    // else: i = "automask" (the count of explicit IP components: "10.0[.]" = 16)
+    if i > 32 { return IpMask{rc: -1, ip: a.ip, mask: 0} }
+    var mask = 0
+    if i == 32 {
+        mask = 0            // mask >>= 32 below may not work (according to C standard)
+    } else {
+        mask = 0xffffffff >> (i & 31)
+    }
+    return IpMask{rc: 0, ip: a.ip, mask: (~mask) & 0xffffffff}
+}
+
+// ------------------------------------------------------------------------------------ the config file
+
+// fgets(buf, 160) chunks of the file: up to 159 bytes, ending after a newline.
+fn fgetsChunks(text: &str): []str {
+    var out: []str = []
+    var i = 0
+    while i < len(text) {
+        var j = i
+        var chunk = ""
+        while j < len(text) && len(chunk) < 159 {
+            chunk.addByte(text[j])
+            j += 1
+            if text[j - 1] == '\n' { break }
+        }
+        append(mut &out, chunk)
+        i = j
+    }
+    return out
+}
+
+fn parseConf(g: mut &G, pathIn: &str, flagIn: int): int {
+    var flag = flagIn
+    var path = pathIn.clone()
+    // discard old rules
+    g.ipAD = []
+    g.flgDenyAll = false
+    // retain previous auth and mime config only for subdir parse
+    if flag != SUBDIR_PARSE {
+        g.mimeA = []
+        g.auth = []
+        g.scriptI = []
+    }
+    var filename = ""
+    if flag == SUBDIR_PARSE || !g.hasOptConfig {
+        filename = path + "/" + HTTPD_CONF
+    } else {
+        filename = g.optConfigFile.clone()
+    }
+    var text = ""
+    while true {
+        let fd = sys.open(filename, sys.O_RDONLY)
+        if fd >= 0 {
+            match xio.readAllFd(fd) { Some(t) { text = t } None {} }
+            sys.close(fd)
+            break
+        }
+        if flag >= SUBDIR_PARSE {          // SUBDIR or TRY_CURDIR
+            return -1                       // config file not found, no changes to config
+        }
+        if flag == FIRST_PARSE {
+            // -c CONFFILE given, but CONFFILE doesn't exist?
+            if g.hasOptConfig { bb.perrorMsgAndDie(g.optConfigFile) }
+            // else: no -c, thus we looked at /etc/httpd.conf, and it's not there. try ./httpd.conf:
+        }
+        flag = TRY_CURDIR_PARSE
+        filename = HTTPD_CONF
+    }
+    // in "/file:user:pass" lines, we prepend path in subdirs
+    if flag != SUBDIR_PARSE { path = "" }
+
+    for chunk in fgetsChunks(&text) {
+        // remove all whitespace, and # comments
+        var buf = ""
+        var k = 0
+        while k < len(chunk) {
+            let ch = chunk[k]
+            if ch == '\n' || ch == '#' { break }
+            if ch != ' ' && ch != '\t' { buf.addByte(ch) }
+            k += 1
+        }
+        let strlenBuf = len(buf)
+        if strlenBuf == 0 { continue }         // empty line
+
+        let colon = indexOf(&buf, ':', 0)
+        // strange line?
+        if colon < 0 || colon + 1 >= len(buf) {
+            bb.errorMsg("config error '" + buf + "' in '" + filename + "'")
+            continue
+        }
+        let afterColon = buf[colon + 1..len(buf)].clone()
+        let ch = int(buf[0]) & ~0x20             // toupper if it's a letter
+
+        if ch == int('I') {
+            g.indexPage = afterColon.clone()
+            continue
+        }
+        // do not allow jumping around using H in subdir's configs
+        if flag == FIRST_PARSE && ch == int('H') {
+            g.homeHttpd = afterColon.clone()
+            change_identity.xchdir(&g.homeHttpd)
+            continue
+        }
+        if ch == int('A') || ch == int('D') {
+            var adc = ch
+            if afterColon[0] == '*' {
+                if ch == int('D') {
+                    g.flgDenyAll = true         // memorize "deny all"
+                }
+                continue                        // skip assumed "A:*", it is a default anyway
+            }
+            // store "allow/deny IP/mask" line
+            var pip = HtIp{ip: 0, mask: 0, ad: 0}
+            let im = scanIpMask(&afterColon)
+            pip.ip = im.ip
+            pip.mask = im.mask
+            if im.rc != 0 {
+                // IP{/mask} syntax error detected, protect all
+                adc = int('D')
+                pip.ip = 0
+                pip.mask = 0
+            }
+            pip.ad = adc
+            if adc == int('D') {
+                // Deny:from_IP - prepend
+                var n: []HtIp = [pip]
+                for e in g.ipAD { append(mut &n, e.clone()) }
+                g.ipAD = n
+            } else {
+                // A:from_IP - append (thus all D's precede A's)
+                append(mut &g.ipAD, pip)
+            }
+            continue
+        }
+        if flag == FIRST_PARSE && ch == int('E') {
+            let status = num.atoi(&buf[1..len(buf)])        // error status code
+            if status < HTTP_CONTINUE {
+                bb.errorMsg("config error '" + buf + "' in '" + filename + "'")
+                continue
+            }
+            // then error page; find matching status
+            let idx = respIndex(status)
+            if idx >= 0 { g.errorPage[idx] = afterColon.clone() }
+            continue
+        }
+        if flag == FIRST_PARSE && ch == int('P') {
+            // P:/url:[http://]hostname[:port]/new/path
+            let urlFrom = afterColon.clone()
+            let hp = indexOf(&afterColon, ':', 0)
+            if hp < 0 {
+                bb.errorMsg("config error '" + buf + "' in '" + filename + "'")
+                continue
+            }
+            let urlFromStr = afterColon[0..hp].clone()
+            var hostPort = afterColon[hp + 1..len(afterColon)].clone()
+            if startsWith(&hostPort, "http://") { hostPort = hostPort[7..len(hostPort)].clone() }
+            if len(hostPort) == 0 {
+                bb.errorMsg("config error '" + buf[0..len(buf) - len(afterColon) + hp] + "' in '" + filename + "'")   // the C has put a NUL over the second colon
+                continue
+            }
+            let ut = indexOf(&hostPort, '/', 0)
+            if ut < 0 {
+                bb.errorMsg("config error '" + buf[0..len(buf) - len(afterColon) + hp] + "' in '" + filename + "'")   // the C has put a NUL over the second colon
+                continue
+            }
+            let pe = HtProxy{urlFrom: urlFromStr, hostPort: hostPort[0..ut].clone(), urlTo: hostPort[ut..len(hostPort)].clone()}
+            var n: []HtProxy = [pe]
+            for e in g.proxy { append(mut &n, e.clone()) }
+            g.proxy = n
+            continue
+        }
+        // the rest of directives are non-alphabetic, must avoid using "toupper'ed" ch
+        let c0 = buf[0]
+        if c0 == '.' || (c0 == '*' && len(buf) > 1 && buf[1] == '.') {
+            // ".ext:mime/type" and "*.php:/path/php"
+            let cur = Ht{before: buf[0..colon].clone(), after: afterColon.clone()}
+            if c0 == '.' {
+                var n: []Ht = [cur]
+                for e in g.mimeA { append(mut &n, e.clone()) }
+                g.mimeA = n
+            } else {
+                var n: []Ht = [cur]
+                for e in g.scriptI { append(mut &n, e.clone()) }
+                g.scriptI = n
+            }
+            continue
+        }
+        if c0 == '/' {
+            // "/file:user:pass". note: path is "" unless we are in SUBDIR parse, otherwise it does NOT start with "/"
+            let raw = "/" + path + buf[0..colon]
+            let before = simplifyAbsPath(&raw)
+            let fileLen = len(before)
+            let cur = Ht{before: before, after: afterColon.clone()}
+            // g_auth is sorted by decreased filename length
+            var n: []Ht = []
+            var inserted = false
+            for a in g.auth {
+                if !inserted && fileLen >= len(a.before) {
+                    append(mut &n, cur.clone())
+                    inserted = true
+                }
+                append(mut &n, a.clone())
+            }
+            if !inserted { append(mut &n, cur.clone()) }
+            g.auth = n
+            continue
+        }
+        // the line is not recognized
+        bb.errorMsg("config error '" + buf + "' in '" + filename + "'")
+    }
+    return 0
+}
+
+// ------------------------------------------------------------------------------------ -e: html encoding
+
+fn encodeString(s: &str): str {
+    var out = ""
+    for i in 0..len(s) {
+        let c = s[i]
+        if isAlnumC(c) {
+            out.addByte(c)
+        } else {
+            out += "&#" + int(c).toStr() + ";"
+        }
+    }
+    return out
+}
+
+// ------------------------------------------------------------------------------------ exiting
+
+fn exitNow(g: &G, code: int): never {
+    bb.flushAll()
+    sys.exitNow(code)
+}
+
+// log_and_exit
+fn logAndExit(g: &G): never {
+    if g.verbose > 2 { bb.errorMsg("closed") }
+    exitNow(g, 0)
+}
+
+// send_EOF_and_exit: makes sure on TCP level, the connection is closed with FIN, not RST
+fn sendEofAndExit(g: &G): never {
+    sys.shutdown(1, sys.SHUT_WR)
+    logAndExit(g)
+}
+
+fn writeOut(s: &str): int {
+    if len(s) == 0 { return 0 }
+    return sys.fullWrite(1, s.bytes(), len(s))
+}
+
+// ------------------------------------------------------------------------------------ headers
+
+fn sendHeaders(g: mut &G, responseNum: int) {
+    var responseString = ""
+    var infoString = ""
+    var hasInfo = false
+    var errorPage = ""
+    var hasErrorPage = false
+    let ri = respIndex(responseNum)
+    if ri >= 0 {
+        responseString = respName(ri)
+        hasInfo = respHasInfo(ri)
+        if hasInfo { infoString = respInfo(ri) }
+        if len(g.errorPage[ri]) > 0 {
+            errorPage = g.errorPage[ri].clone()
+            hasErrorPage = true
+        }
+    }
+    if g.verbose != 0 { bb.errorMsg("response:" + responseNum.toStr()) }
+
+    let dateStr = sys.strftimeUtc("%a, %d %b %Y %H:%M:%S GMT", sys.time())
+    var h = "HTTP/1.1 " + responseNum.toStr() + " " + responseString + "\r\nDate: " + dateStr + "\r\nConnection: close\r\n"
+    if responseNum != HTTP_OK || g.hasMime {
+        // if it's error message, then it's HTML
+        h += "Content-type: " + (if responseNum != HTTP_OK { "text/html" } else { g.foundMimeType.clone() }) + "\r\n"
+    }
+    if responseNum == HTTP_UNAUTHORIZED {
+        var realm = g.realm.clone()
+        if len(realm) > 999 { realm = realm[0..999].clone() }
+        h += "WWW-Authenticate: Basic realm=\"" + realm + "\"\r\n"
+    }
+    if responseNum == HTTP_MOVED_TEMPORARILY {
+        // Responding to "GET /dir" with "HTTP/1.1 302 Found" "Location: /dir/"
+        var loc = "Location: " + g.foundMoved + "/" + (if g.hasQuery { "?" + g.gQuery } else { "" }) + "\r\n"
+        let room = IOBUF_SIZE - 3 - len(h)
+        if len(loc) > room { loc = loc[0..(if room > 0 { room } else { 0 })].clone() }
+        h += loc
+    }
+    if hasErrorPage && sys.access(errorPage, 4) == 0 {
+        h += "\r\n"
+        writeOut(&h)
+        sendFileAndExit(mut &g, &errorPage, SEND_BODY)
+    }
+
+    if g.fileSize != -1 {            // file
+        let lastModStr = sys.strftimeUtc("%a, %d %b %Y %H:%M:%S GMT", g.lastMod)
+        if responseNum == HTTP_PARTIAL_CONTENT {
+            h += "Content-Range: bytes " + u64str(g.rangeStart) + "-" + u64str(g.rangeEnd) + "/" + u64str(g.fileSize) + "\r\n"
+            g.fileSize = g.rangeEnd - g.rangeStart + 1
+        }
+        h += "Accept-Ranges: bytes\r\nLast-Modified: " + lastModStr + "\r\nETag: " + g.etag + "\r\nContent-Length: " + u64str(g.fileSize) + "\r\n"
+    }
+    if g.contentGzip { h += "Content-Encoding: gzip\r\n" }
+    h += "\r\n"
+    if hasInfo {
+        h += "<HTML><HEAD><TITLE>" + responseNum.toStr() + " " + responseString + "</TITLE></HEAD>\n<BODY><H1>" + responseNum.toStr() + " " +
+            responseString + "</H1>\n" + infoString + "\n</BODY></HTML>\n"
+    }
+    if writeOut(&h) != len(h) {
+        if g.verbose != 0 { bb.perrorMsg("write error") }
+        logAndExit(&g)
+    }
+}
+
+fn sendHeadersAndExit(g: mut &G, responseNum: int): never {
+    g.contentGzip = false
+    g.fileSize = -1                  // no Last-Modified:, ETag:, Content-Length:
+    sendHeaders(mut &g, responseNum)
+    sendEofAndExit(&g)
+}
+
+// ------------------------------------------------------------------------------------ alarm()
+
+fn alarmSet(g: mut &G, secs: int) {
+    if secs <= 0 {
+        g.alarmAt = -1
+    } else {
+        g.alarmAt = time.monotonicMs() + secs * 1000
+    }
+}
+
+// The poll timeout in ms to honour the alarm (-1: none).
+fn alarmWaitMs(g: &G): int {
+    if g.alarmAt < 0 { return -1 }
+    let left = g.alarmAt - time.monotonicMs()
+    if left < 0 { return 0 }
+    return left
+}
+
+// sigalrm_handler: timed out reading headers, POSTDATA, or CGI runs too long
+fn sigalrmHandler(g: mut &G): never {
+    g.alarmAt = -1
+    var response = HTTP_REQUEST_TIMEOUT
+    if g.cgiPid > 0 {
+        if sys.kill(-g.cgiPid, sys.SIGTERM) == 0 {
+            bb.errorMsg("kill cgi:" + g.cgiPid.toStr())
+            bb.flushAll()
+            sys.nanosleep(1, 0)
+            sys.kill(-g.cgiPid, sys.SIGKILL)
+        }
+        // Browsers were seen retrying if got HTTP_REQUEST_TIMEOUT, we don't want that for the case of stuck CGI.
+        response = HTTP_INTERNAL_SERVER_ERROR
+    }
+    if !g.cgiOutput { sendHeadersAndExit(mut &g, response) }
+    // else: we already have some output, do not garble it with HTTP response
+    logAndExit(&g)
+}
+
+// A safe_read of stdin that honours the alarm.
+fn readStdin(g: mut &G): int {
+    while true {
+        if g.alarmAt >= 0 {
+            let pr = sys.pollN(&[0], &[sys.POLLIN], alarmWaitMs(&g))
+            if pr.rc == 0 { sigalrmHandler(mut &g) }
+            if pr.rc < 0 { continue }
+        }
+        return sys.safeRead(0, mut &g.hdrBuf, SIZEOF_HDR_BUF)
+    }
+    return -1
+}
+
+// ------------------------------------------------------------------------------------ reading the request
+
+// get_line: reads from the socket until '\n' or EOF. '\r' chars are removed. Control chars and 0x7f
+// cause HTTP_BAD_REQUEST abort; so does an overflow of the line buffer.
+fn getLine(g: mut &G): str {
+    var line = ""
+    while true {
+        if g.hdrCnt <= 0 {
+            g.hdrCnt = readStdin(mut &g)
+            if g.hdrCnt <= 0 { break }
+            g.hdrPtr = 0
+        }
+        g.hdrCnt -= 1
+        let c = g.hdrBuf[g.hdrPtr]
+        g.hdrPtr += 1
+        // We really should only accept \n (for people debugging via telnet) and \r\n, but... \r\n can split across read()
+        if c == '\r' { continue }
+        if c == '\n' { break }
+        // rfc7230 allows tabs for header line continuation and as whitespace in values
+        if c != '\t' {
+            // Control chars aren't allowed in headers
+            if c < ' ' || c == 0x7f { sendHeadersAndExit(mut &g, HTTP_BAD_REQUEST) }
+        }
+        line.addByte(c)
+        if len(line) >= IOBUF_SIZE { sendHeadersAndExit(mut &g, HTTP_BAD_REQUEST) }
+    }
+    return line
+}
+
+// ------------------------------------------------------------------------------------ CGI and proxy pumping
+
+fn logCgiStatus(pfx: &str, st: &str) {
+    var n = 0
+    while n < len(st) && st[n] >= ' ' && st[n] < 0x7f { n += 1 }
+    bb.errorMsg("cgi " + pfx + ":'" + st[0..n] + "'")
+}
+
+fn cgiIoLoopAndExit(g: mut &G, fromCgiRd: int, toCgiWrIn: int): never {
+    var toCgiWr = toCgiWrIn
+    var outBuf: []byte = []                  // the first bytes of CGI output being examined
+    var iobuf: []byte = array(IOBUF_SIZE, byte(0))
+    // hdr_buf is for network -> CGI data (POSTDATA)
+    g.postLen -= g.hdrCnt
+    // If it's really CGI, we buffer a bit of initial CGI output and handle "Status:" etc. If it's
+    // proxying, then no buffering/conversion is needed (out_cnt set to -1)
+    var outCnt = 0
+    if fromCgiRd == toCgiWr { outCnt = -1 }
+    while true {
+        var pfd0 = -1
+        if toCgiWr != 0 && g.hdrCnt <= 0 {
+            if g.postLen > 0 {
+                // Expect more POST data from network
+                pfd0 = 0
+                // Kill ourselves if no data arrives in N seconds
+                alarmSet(mut &g, DATA_READ_TIMEOUT)
+            } else {
+                // G.POST_len <= 0 && hdr_cnt <= 0: no more POST data to CGI, let CGI see EOF on CGI's stdin
+                if toCgiWr != fromCgiRd {
+                    sys.close(toCgiWr)
+                    alarmSet(mut &g, g.cgiKillTimeout)
+                } else {
+                    // proxying a socket, there is no CGI
+                    alarmSet(mut &g, 0)
+                }
+                toCgiWr = 0
+            }
+        }
+        // Now wait on the set of sockets. Poll whether TO_CGI is ready to accept writes *only* if we
+        // have some POSTDATA to give to it
+        var fds: []int = [pfd0, fromCgiRd, toCgiWr]
+        var ev: []int = [sys.POLLIN, sys.POLLIN, sys.POLLOUT]
+        if g.hdrCnt <= 0 {
+            fds = [pfd0, fromCgiRd]
+            ev = [sys.POLLIN, sys.POLLIN]
+        }
+        let pr = sys.pollN(&fds, &ev, alarmWaitMs(&g))
+        if pr.rc == 0 { sigalrmHandler(mut &g) }
+        if pr.rc < 0 {
+            if sys.errno() == sys.EINTR { continue }
+            sendEofAndExit(&g)
+        }
+        if len(fds) > 2 && pr.revents[2] != 0 {
+            // hdr_cnt > 0 here due to the way poll() called. Have data from peer and can write to CGI
+            let count = sys.safeWrite(toCgiWr, &g.hdrBuf[g.hdrPtr..g.hdrPtr + g.hdrCnt], g.hdrCnt)
+            if count > 0 {
+                g.hdrPtr += count
+                g.hdrCnt -= count
+            } else {
+                // EOF/broken pipe to CGI, stop piping POST data
+                g.hdrCnt = 0
+                g.postLen = 0
+            }
+        } else if pr.revents[0] != 0 {
+            // G.POST_len > 0 && hdr_cnt == 0 here. We expect data, prev data portion is eaten by CGI
+            // and there *is* POSTDATA to read from the peer
+            let count = sys.safeRead(0, mut &g.hdrBuf, SIZEOF_HDR_BUF)
+            if count > 0 {
+                g.hdrCnt = count
+                g.hdrPtr = 0
+                g.postLen -= count            // can go negative (peer wrote more than expected POSTDATA)
+            } else {
+                // no more POST data can be read
+                g.postLen = 0
+            }
+        }
+
+        if pr.revents[1] != 0 {
+            // There is something to read from CGI. Still buffering CGI output?
+            var count = 0
+            var toWrite: []byte = []
+            if outCnt >= 0 {
+                // Must use safe_read, not full_read, because CGI may output a few first bytes and
+                // then wait for POSTDATA without closing stdout.
+                var chunk: []byte = array(IOBUF_SIZE - 16, byte(0))
+                let rc = sys.safeRead(fromCgiRd, mut &chunk, IOBUF_SIZE - 16)
+                var eof = false
+                if rc <= 0 {
+                    // EOF (or error, and out_cnt=0..7: send "HTTP/1.1 200 OK\r\n", then send received 0..7 bytes)
+                    eof = true
+                } else {
+                    for i in 0..rc { append(mut &outBuf, chunk[i]) }
+                    outCnt += rc
+                }
+                var flush = eof
+                if !eof && outCnt >= 10 {
+                    let str8 = strFromBytes(&outBuf[0..8])
+                    if str8 == "Status: " {
+                        // Replace "Status: " with "HTTP/1.1 "
+                        var nb: []byte = []
+                        for c in HTTP_200.bytes()[0..9] { append(mut &nb, c) }
+                        for i in 8..len(outBuf) { append(mut &nb, outBuf[i]) }
+                        outBuf = nb
+                        outCnt += 1
+                        if g.verbose != 0 { logCgiStatus("response", &strFromBytes(&outBuf[9..outCnt])) }
+                        flush = true
+                    } else if str8 == "Location" && outBuf[8] == ':' && outBuf[9] == ' ' {
+                        let l302 = "HTTP/1.1 302 Found\r\n"
+                        if writeOut(l302) != len(l302) { logAndExit(&g) }
+                        if g.verbose != 0 { logCgiStatus("redirect", &strFromBytes(&outBuf[10..outCnt])) }
+                        flush = true
+                    } else if str8 != "HTTP/1.1" {
+                        // no, send "HTTP/1.1 200 OK\r\n" ourself
+                        if writeOut(HTTP_200) != len(HTTP_200) { logAndExit(&g) }
+                        if g.verbose != 0 { bb.errorMsg("cgi response:200") }
+                        flush = true
+                    } else {
+                        flush = true
+                    }
+                } else if eof {
+                    if writeOut(HTTP_200) != len(HTTP_200) { logAndExit(&g) }
+                    if g.verbose != 0 { bb.errorMsg("cgi response:200") }
+                }
+                if flush {
+                    count = outCnt
+                    toWrite = outBuf.clone()
+                    outBuf = []
+                    outCnt = -1               // buffering off
+                } else {
+                    continue
+                }
+            } else {
+                count = sys.safeRead(fromCgiRd, mut &iobuf, IOBUF_SIZE)
+                if count <= 0 { sendEofAndExit(&g) }              // EOF (or error)
+                toWrite = array(count, byte(0))
+                for i in 0..count { toWrite[i] = iobuf[i] }
+            }
+            g.cgiOutput = true
+            if count > 0 && sys.fullWrite(1, &toWrite, count) != count { break }
+        }
+    }
+    logAndExit(&g)
+}
+
+// ------------------------------------------------------------------------------------ CGI
+
+fn setenv1(name: &str, value: &str) { sys.setenv(name, value) }
+
+// send_cgi_and_exit: spawn the CGI script, forward its stdin/out <=> network.
+fn sendCgiAndExit(g: mut &G, urlIn: &str, origUri: &str, request: &str): never {
+    var url = urlIn.clone()
+    // Check for [dirs/]script.cgi/PATH_INFO
+    var lastSlash = 0
+    var script = 0
+    var scriptFound = false
+    var pos = 0
+    while true {
+        let nx = indexOf(&url, '/', pos + 1)
+        if nx < 0 { scriptFound = false; break }
+        script = nx
+        let sub = url[1..nx].clone()
+        let dir = isdirectory.isDirectory(&sub, true)
+        if !dir {
+            // not directory, found script.cgi/PATH_INFO
+            scriptFound = true
+            break
+        }
+        // is directory, find next '/'
+        lastSlash = nx
+        pos = nx
+    }
+    setenv1("PATH_INFO", if scriptFound { &url[script..len(url)] } else { "" })       // set to /PATH_INFO or ""
+    setenv1("REQUEST_METHOD", request)
+    if g.hasQuery {
+        sys.setenv("REQUEST_URI", origUri + "?" + g.gQuery)
+    } else {
+        setenv1("REQUEST_URI", origUri)
+    }
+    if scriptFound { url = url[0..script].clone() }              // cut off /PATH_INFO
+
+    // SCRIPT_FILENAME is required by PHP in CGI mode
+    if len(g.homeHttpd) > 0 && g.homeHttpd[0] == '/' {
+        setenv1("SCRIPT_FILENAME", &bb.concatPath(&g.homeHttpd, &url))
+    }
+    // set SCRIPT_NAME as full path: /cgi-bin/dirs/script.cgi
+    setenv1("SCRIPT_NAME", &url)
+    // QUERY_STRING: the information which follows the ? in the URL which referenced this script
+    setenv1("QUERY_STRING", if g.hasQuery { &g.gQuery } else { "" })
+    sys.setenv("SERVER_SOFTWARE", "busybox httpd/" + BB_VER)
+    sys.setenv("SERVER_PROTOCOL", "HTTP/1.1")
+    sys.setenv("GATEWAY_INTERFACE", "CGI/1.1")
+    {
+        var p = if g.hasRmtIp { g.rmtIpStr.clone() } else { "" }
+        var cp = lastIndexOf(&p, ':')
+        if cp >= 0 && indexOf(&p, ']', cp) >= 0 { cp = -1 }
+        var port = ""
+        var havePort = false
+        if cp >= 0 {
+            port = p[cp + 1..len(p)].clone()
+            havePort = true
+            p = p[0..cp].clone()
+        }
+        setenv1("REMOTE_ADDR", &p)
+        if havePort { setenv1("REMOTE_PORT", &port) }
+    }
+    if g.postLen > 0 { sys.setenv("CONTENT_LENGTH", g.postLen.toStr()) }
+    if g.hasRemoteuser {
+        setenv1("REMOTE_USER", &g.remoteuser)
+        sys.setenv("AUTH_TYPE", "Basic")
+    }
+
+    let fromCgi = sys.pipe().unwrap()      // CGI -> httpd pipe
+    let toCgi = sys.pipe().unwrap()        // httpd -> CGI pipe
+    bb.flushAll()
+    g.cgiPid = sys.fork()
+    if g.cgiPid < 0 {
+        if g.verbose != 0 { bb.perrorMsg("vfork") }
+        logAndExit(&g)
+    }
+    if g.cgiPid == 0 {
+        // Child process. -K SECS kills entire process group: set up one
+        sys.setpgid(0, 0)
+        // NB: close _first_, then move fds!
+        sys.close(toCgi.w)
+        sys.close(fromCgi.r)
+        xio.xmoveFd(toCgi.r, 0)          // replace stdin with the pipe
+        xio.xmoveFd(fromCgi.w, 1)        // replace stdout with the pipe
+        // Chdiring to script's dir
+        var failed = false
+        var name = ""
+        if lastSlash != 0 {             // paranoia
+            let dir = url[1..lastSlash].clone()
+            if g.verbose > 2 { bb.errorMsg("cd:" + dir) }
+            if sys.chdir(&dir) != 0 {
+                bb.perrorMsg("can't change directory to '" + dir + "'")
+                failed = true
+            }
+        }
+        if !failed {
+            name = url[lastSlash + 1..len(url)].clone()
+            // set argv[0] to name without path
+            var argv: []str = [name.clone()]
+            if g.scriptIdx >= 0 {
+                // found interpreter name
+                argv = [g.scriptI[g.scriptIdx].after.clone(), name.clone()]
+            }
+            if g.verbose > 1 {
+                if g.scriptIdx >= 0 { bb.errorMsg("exec:" + argv[0] + " " + argv[1]) } else { bb.errorMsg("exec:" + argv[0] + " (null)") }
+            }
+            // Restore default signal dispositions for CGI process
+            sys.signalDisp(sys.SIGCHLD, sys.SIG_DFL)   // SIGNALS: the C does default SIGCHLD in the CGI child
+            sys.signalDisp(sys.SIGPIPE, sys.SIG_DFL)   // SIGNALS: the C does default SIGPIPE in the CGI child
+            sys.execv(&argv[0], &argv)
+            if g.verbose != 0 { bb.perrorMsg("can't execute '" + argv[0] + "'") }
+        }
+        // send to stdout (we are CGI here, our stdout is pumped to the net)
+        sendHeaders(mut &g, HTTP_NOT_FOUND)
+        exitNow(&g, 1)
+    }
+    // Parent process. Pump data
+    sys.close(fromCgi.w)
+    sys.close(toCgi.r)
+    cgiIoLoopAndExit(mut &g, fromCgi.r, toCgi.w)
+}
+
+// ------------------------------------------------------------------------------------ files
+
+fn mimeTable(): []Ht {
+    return [Ht{before: ".txt.h.c.cc.cpp", after: "text/plain"}, Ht{before: ".htm.html", after: "text/html"},
+        Ht{before: ".jpg.jpeg", after: "image/jpeg"}, Ht{before: ".gif", after: "image/gif"}, Ht{before: ".png", after: "image/png"},
+        Ht{before: ".svg", after: "image/svg+xml"}, Ht{before: ".css", after: "text/css"}, Ht{before: ".js", after: "application/javascript"},
+        Ht{before: ".wav", after: "audio/wav"}, Ht{before: ".avi", after: "video/x-msvideo"}, Ht{before: ".qt.mov", after: "video/quicktime"},
+        Ht{before: ".mpe.mpeg", after: "video/mpeg"}, Ht{before: ".mid.midi", after: "audio/midi"}, Ht{before: ".mp3", after: "audio/mpeg"}]
+}
+
+// send_file_and_exit: send a file response to a HTTP request, and exit.
+fn sendFileAndExit(g: mut &G, url: &str, whatIn: int): never {
+    var what = whatIn
+    var fd = -1
+    if g.acceptGzip {
+        // does <url>.gz exist? Then use it instead
+        fd = sys.open(url + ".gz", sys.O_RDONLY)
+        if fd != -1 {
+            match sys.fstat(fd) {
+                Some(sb) {
+                    g.fileSize = sb.size
+                    g.lastMod = sb.mtime
+                }
+                None {}
+            }
+            g.contentGzip = true
+        } else {
+            fd = sys.open(url, sys.O_RDONLY)
+        }
+    } else {
+        fd = sys.open(url, sys.O_RDONLY)
+        // file_size and last_mod are already populated
+    }
+    if fd < 0 {
+        // Error pages are sent by using send_file_and_exit(SEND_BODY). IOW: it is unsafe to call
+        // send_headers_and_exit if "what" is SEND_BODY! Can recurse!
+        if what != SEND_BODY { sendHeadersAndExit(mut &g, HTTP_NOT_FOUND) }
+        sendEofAndExit(&g)
+    }
+    // ETag is "hex(last_mod)-hex(file_size)" e.g. "5e132e20-417"
+    g.etag = "\"" + hex64(g.lastMod) + "-" + hex64(g.fileSize) + "\""
+    if g.hasIfNoneMatch {
+        // Weak ETag comparision. If-None-Match may have many ETags but they are quoted so we can use simple substring search
+        if indexOfStr(&g.ifNoneMatch, &g.etag) >= 0 { sendHeadersAndExit(mut &g, HTTP_NOT_MODIFIED) }
+    }
+
+    // If not found, default is to not send "Content-type:"
+    let sfx = lastIndexOf(url, '.')
+    if sfx >= 0 {
+        let suffix = url[sfx..len(url)].clone()
+        // Examine built-in table
+        for ent in mimeTable() {
+            let at = indexOfStr(&ent.before, &suffix)
+            if at < 0 { continue }
+            let nextPos = at + len(suffix)
+            if nextPos >= len(ent.before) || ent.before[nextPos] == '.' {
+                g.foundMimeType = ent.after.clone()
+                g.hasMime = true
+                break
+            }
+            // The table is arranged so that in this case we know that it can't match anything in the following lines
+            break
+        }
+        // ...then user's table
+        for mi in 0..len(g.mimeA) {
+            let cur = g.mimeA[mi].clone()
+            if cur.before == suffix {
+                g.foundMimeType = cur.after.clone()
+                g.hasMime = true
+                break
+            }
+        }
+    }
+
+    if what == SEND_BODY || g.contentGzip {         // err pages and ranges don't mix; compressed page: can't do ranges
+        g.rangeStart = -1
+    }
+    g.rangeLen = OFF_MAX
+    if g.rangeStart >= 0 {
+        if g.rangeEnd == 0 || g.rangeEnd > g.fileSize - 1 { g.rangeEnd = g.fileSize - 1 }
+        if g.rangeEnd < g.rangeStart || sys.lseek(fd, g.rangeStart, 0) != g.rangeStart {
+            sys.lseek(fd, 0, 0)
+            g.rangeStart = -1
+        } else {
+            g.rangeLen = g.rangeEnd - g.rangeStart + 1
+            sendHeaders(mut &g, HTTP_PARTIAL_CONTENT)
+            what = SEND_BODY
+        }
+    }
+    if what & SEND_HEADERS != 0 { sendHeaders(mut &g, HTTP_OK) }
+
+    // Sending BODY
+    var buf: []byte = array(IOBUF_SIZE, byte(0))
+    var count = 0
+    while true {
+        count = sys.safeRead(fd, mut &buf, IOBUF_SIZE)
+        if count <= 0 { break }
+        if count > g.rangeLen { count = g.rangeLen }
+        let n = sys.fullWrite(1, &buf, count)
+        if count != n {
+            if g.verbose != 0 && n < 0 {
+                if sys.errno() == 11 { bb.errorMsgErrno("write error", 110) } else { bb.perrorMsg("write error") }
+                logAndExit(&g)
+            }
+            break
+        }
+        g.rangeLen -= count
+        if g.rangeLen == 0 { break }
+    }
+    if count < 0 {
+        if g.verbose != 0 { bb.perrorMsg("read error") }
+    }
+    sendEofAndExit(&g)
+}
+
+fn ifIpDeniedSendForbiddenAndExit(g: mut &G, remoteIp: int) {
+    for ci in 0..len(g.ipAD) {
+        let cur = g.ipAD[ci].clone()
+        if (remoteIp & cur.mask) == cur.ip {
+            if cur.ad == int('A') { return }
+            sendHeadersAndExit(mut &g, HTTP_FORBIDDEN)
+        }
+    }
+    if g.flgDenyAll {            // depends on whether we saw "D:*"
+        sendHeadersAndExit(mut &g, HTTP_FORBIDDEN)
+    }
+}
+
+// ------------------------------------------------------------------------------------ basic auth
+
+// The crypt(3) hash of user's entry in /etc/shadow, if it can be read.
+fn shadowHash(name: &str): Option[str] {
+    match xio.readFile("/etc/shadow") {
+        Some(t) {
+            var i = 0
+            while i < len(t) {
+                var j = i
+                while j < len(t) && t[j] != '\n' { j += 1 }
+                let line = t[i..j].clone()
+                let c1 = indexOf(&line, ':', 0)
+                if c1 >= 0 && line[0..c1] == name {
+                    let c2 = indexOf(&line, ':', c1 + 1)
+                    let e = if c2 < 0 { len(line) } else { c2 }
+                    return Some(line[c1 + 1..e].clone())
+                }
+                i = j + 1
+            }
+            return None
+        }
+        None { return None }
+    }
+}
+
+// check_user_passwd: config file entries are of the form "/<path>:<user>:<passwd>". If config file
+// has no prefix match for path, access is allowed. 1 if user_and_passwd is OK.
+fn checkUserPasswd(g: mut &G, path: &str, userAndPasswd: &str): bool {
+    var prev = ""
+    var havePrev = false
+    for ci in 0..len(g.auth) {
+        let cur = g.auth[ci].clone()
+        let dirPrefix = cur.before.clone()
+        // If already saw a match, don't accept other different matches
+        if havePrev && prev != dirPrefix { continue }
+        // If it's not a prefix match, continue searching
+        let plen = len(dirPrefix)
+        if plen != 1 {         // dir_prefix "/" matches all, don't need to check
+            if !startsWith(path, &dirPrefix) { continue }
+            if plen < len(path) && path[plen] != '/' { continue }
+        }
+        // Path match found
+        prev = dirPrefix.clone()
+        havePrev = true
+
+        var r = 1
+        var badInput = false
+        let colonAfterUser = indexOf(userAndPasswd, ':', 0)
+        if colonAfterUser < 0 { badInput = true }
+        if !badInput {
+            // compare "user:"
+            if len(cur.after) == 0 || cur.after[0] != '*' {
+                let n = colonAfterUser + 1
+                var same = len(cur.after) >= n || true
+                // strncmp(cur->after_colon, user_and_passwd, n): stops at the end of either string
+                var k = 0
+                var diff = false
+                while k < n {
+                    let a = if k < len(cur.after) { int(cur.after[k]) } else { 0 }
+                    let b = int(userAndPasswd[k])
+                    if a != b { diff = true; break }
+                    if a == 0 { break }
+                    k += 1
+                }
+                if diff { continue }
+            }
+            // this cfg entry is '*' or matches username from peer
+            let pc = indexOf(&cur.after, ':', 0)
+            if pc < 0 {
+                badInput = true
+            } else {
+                var passwd = cur.after[pc + 1..len(cur.after)].clone()
+                let peerPw = userAndPasswd[colonAfterUser + 1..len(userAndPasswd)].clone()
+                var encrypted = false
+                if len(passwd) > 0 && passwd[0] == '*' {
+                    let uname = userAndPasswd[0..colonAfterUser].clone()
+                    match bb_pwd.getpwnam(&uname) {
+                        Some(pw) {
+                            passwd = pw.passwd.clone()
+                            if (passwd == "x" || passwd == "*") {
+                                match shadowHash(&uname) {
+                                    Some(h) { passwd = h }
+                                    None { continue }          // no shadow, and passwd entry is bogus one-char string
+                                }
+                            }
+                            // In this case, passwd is ALWAYS encrypted: it came from /etc/passwd or /etc/shadow!
+                            encrypted = true
+                        }
+                        None { continue }
+                    }
+                } else if len(passwd) > 1 && passwd[0] == '$' && (isDigitC(passwd[1]) || passwd[1] == 'y') {
+                    encrypted = true
+                }
+                if encrypted {
+                    // encrypt pwd from peer and check match with local one
+                    let enc = pw_encrypt.pwEncrypt(&peerPw, &passwd)
+                    r = if enc == passwd { 0 } else { 1 }
+                } else {
+                    // local passwd is from httpd.conf and it's plaintext
+                    r = if peerPw == passwd { 0 } else { 1 }
+                }
+            }
+        }
+        if badInput {
+            // Comparing plaintext "user:pass" in one go
+            r = if cur.after == userAndPasswd { 0 } else { 1 }
+        }
+        if r == 0 {
+            let e = indexOf(userAndPasswd, ':', 0)
+            g.remoteuser = if e < 0 { userAndPasswd.clone() } else { userAndPasswd[0..e].clone() }
+            g.hasRemoteuser = true
+            return true            // Ok
+        }
+    }
+    // 0(bad) if prev is set: matches were found but passwd was wrong
+    return !havePrev
+}
+
+fn findProxyEntry(g: &G, url: &str): int {
+    for i in 0..len(g.proxy) {
+        if startsWith(url, &g.proxy[i].urlFrom) { return i }
+    }
+    return -1
+}
+
+fn prepareWriteTimeout(g: mut &G) {
+    // stop header read timeout
+    alarmSet(mut &g, 0)
+    // make write() calls exit with error after DATA_WRITE_TIMEOUT
+    var tv: []byte = array(16, byte(0))
+    tv[0] = byte(DATA_WRITE_TIMEOUT)
+    sys.setsockoptBytes(1, sys.SOL_SOCKET, 21, &tv)        // SO_SNDTIMEO
+}
+
+// ------------------------------------------------------------------------------------ one request
+
+fn handleIncomingAndExit(g: mut &G, fromAddr: &xconnect.Lsa): never {
+    var cgiType = CGI_NONE
+    var authorized = -1
+    var remoteIp = 0
+
+    match xconnect.sockaddr2dotted(fromAddr) {
+        Some(s) {
+            g.rmtIpStr = s
+            g.hasRmtIp = true
+        }
+        None {}
+    }
+    if g.verbose != 0 {
+        // this trick makes -v logging much simpler
+        if g.hasRmtIp { bb.setApplet(&g.rmtIpStr) }
+        if g.verbose > 2 { bb.errorMsg("connected") }
+    }
+    if fromAddr.family() == sys.AF_INET {
+        let a = fromAddr.sinAddr()
+        remoteIp = (int(a[0]) << 24) | (int(a[1]) << 16) | (int(a[2]) << 8) | int(a[3])
+    }
+    if fromAddr.family() == sys.AF_INET6 {
+        let a = fromAddr.sin6Addr()
+        var z = true
+        for i in 0..10 { if a[i] != 0 { z = false } }
+        if z && a[10] == 0xff && a[11] == 0xff {
+            remoteIp = (int(a[12]) << 24) | (int(a[13]) << 16) | (int(a[14]) << 8) | int(a[15])
+        }
+    }
+    ifIpDeniedSendForbiddenAndExit(mut &g, remoteIp)
+
+    // Limit how long we expect clients to be sending headers
+    alarmSet(mut &g, HEADER_READ_TIMEOUT)
+
+    let reqLine = getLine(mut &g)
+    if len(reqLine) == 0 {            // EOF or error or empty line
+        // Observed Firefox to "speculatively" open extra connections to a new site on first access,
+        // they are closed in ~5 seconds with nothing being sent at all.
+        if g.verbose > 2 { bb.errorMsg("eof on read, closing") }
+        // Don't bother generating error page in this case, just close the socket.
+        exitNow(&g, 0)
+    }
+
+    // Find URL. rfc2616: method and URI is separated by exactly one space
+    let sp1 = indexOf(&reqLine, ' ', 0)
+    if sp1 < 0 { sendHeadersAndExit(mut &g, HTTP_BAD_REQUEST) }
+    let method = reqLine[0..sp1].clone()
+    let rest = reqLine[sp1 + 1..len(reqLine)].clone()
+    // Find end of URL
+    let sp2 = indexOf(&rest, ' ', 0)
+    // Is it " HTTP/"?
+    if sp2 < 0 || !startsWith(&rest[sp2 + 1..len(rest)], "HTTP/") { sendHeadersAndExit(mut &g, HTTP_BAD_REQUEST) }
+    var urlp = rest[0..sp2].clone()
+    let httpSlash = rest[sp2 + 1..len(rest)].clone()
+
+    let pe = findProxyEntry(&g, &urlp)
+    if pe >= 0 {
+        let entry = g.proxy[pe].clone()
+        if g.verbose > 1 { bb.errorMsg("proxy:" + urlp) }
+        var proxyFd = -1
+        match xconnect.host2sockaddr(&entry.hostPort, 80) {
+            Some(lsa) {
+                proxyFd = sys.socket(lsa.family(), sys.SOCK_STREAM, 0)
+                if proxyFd < 0 { sendHeadersAndExit(mut &g, HTTP_INTERNAL_SERVER_ERROR) }
+                if sys.connect(proxyFd, &lsa.sa, lsa.len) < 0 { sendHeadersAndExit(mut &g, HTTP_INTERNAL_SERVER_ERROR) }
+            }
+            None { sendHeadersAndExit(mut &g, HTTP_INTERNAL_SERVER_ERROR) }
+        }
+        // Disable header reading timeout
+        prepareWriteTimeout(mut &g)
+        // Config directive was of the form: P:/url:[http://]hostname[:port]/new/path
+        // When /urlSFX is requested, reverse proxy it to http://hostname[:port]/new/pathSFX
+        sys.writeStr(proxyFd, method + " " + entry.urlTo + urlp[len(entry.urlFrom)..len(urlp)] + " " + httpSlash + "\r\n")
+        g.postLen = INT_MAX         // hack
+        cgiIoLoopAndExit(mut &g, proxyFd, proxyFd)
+    }
+    // We don't support http2 "*" URI, enforce "/URI" form
+    if len(urlp) == 0 || urlp[0] != '/' { sendHeadersAndExit(mut &g, HTTP_BAD_REQUEST) }
+
+    // Determine METHOD of request (GET/POST/...). Case-sensitive (rfc7230,rfc9110)
+    if method != "GET" && method != "HEAD" && method != "POST" {
+        // For CGI, allow DELETE, PUT, OPTIONS, etc too: safe_strncpy() returns its dst, so the length
+        // computed from it is 0 and the request is rejected
+        sendHeadersAndExit(mut &g, HTTP_BAD_REQUEST)
+    }
+    let prequest = method.clone()
+
+    // Extract url args if present
+    var urlcopy = urlp.clone()
+    g.hasQuery = false
+    g.gQuery = ""
+    let qm = indexOf(&urlcopy, '?', 0)
+    if qm >= 0 {
+        g.gQuery = urlcopy[qm + 1..len(urlcopy)].clone()
+        g.hasQuery = true
+        urlcopy = urlcopy[0..qm].clone()
+    }
+
+    // Decode URL escape sequences
+    let dec = percent_decode.percentDecode(&urlcopy, true)
+    if dec.status == -1 { sendHeadersAndExit(mut &g, HTTP_BAD_REQUEST) }
+    if dec.status == 1 {
+        // '/' or NUL is encoded
+        sendHeadersAndExit(mut &g, HTTP_NOT_FOUND)
+    }
+    // Canonicalize path. Algorithm stolen from libbb bb_simplify_path(), but don't strdup, retain trailing slash, protect root
+    var src: []byte = []
+    for i in 0..len(dec.text) { append(mut &src, dec.text[i]) }
+    append(mut &src, 0)
+    var dst: []byte = array(len(src) + 2, byte(0))
+    var up = 0                 // urlp
+    var tp = 0                 // tptr
+    dst[0] = src[0]            // the copy of the decoded url
+    // the C code works in place on one buffer: dst starts as the decoded text
+    for i in 0..len(src) { dst[i] = src[i] }
+    var t = 0
+    var u = 0
+    while true {
+        var skipChar = false
+        if dst[u] == '/' {
+            // skip duplicate (or initial) slash
+            if dst[t] == '/' {
+                skipChar = true
+            } else if dst[t] == '.' {
+                if dst[t + 1] == '.' && (dst[t + 2] == '/' || dst[t + 2] == 0) {
+                    // "..": be careful. protect root
+                    if u == 0 { sendHeadersAndExit(mut &g, HTTP_BAD_REQUEST) }
+                    // omit previous dir
+                    u -= 1
+                    while dst[u] != '/' { u -= 1 }
+                    // skip to "./" or ".<NUL>"
+                    t += 1
+                }
+                if dst[t + 1] == '/' || dst[t + 1] == 0 {
+                    // skip extra "/./"
+                    skipChar = true
+                }
+            }
+        }
+        if !skipChar {
+            u += 1
+            dst[u] = dst[t]
+            if dst[t] == 0 { break }
+        }
+        t += 1
+    }
+    var path = strFromBytes(&dst[0..u])          // urlcopy up to urlp
+    var pathEnd = u
+    let trailingSlash = u > 0 && dst[u - 1] == '/'
+
+    // Log it
+    if g.verbose > 1 { bb.errorMsg(prequest + " " + path) }
+
+    {
+        // subdir config
+        var tpos = 0
+        while true {
+            let nx = indexOf(&path, '/', tpos + 1)
+            if nx < 0 { break }
+            // have path1/path2. may have subdir config
+            let sub = path[1..nx].clone()
+            if parseConf(mut &g, &sub, SUBDIR_PARSE) == 0 { ifIpDeniedSendForbiddenAndExit(mut &g, remoteIp) }
+            tpos = nx
+        }
+    }
+
+    var tptr = path[1..len(path)].clone()       // skip first '/'
+    var fullUrl = path.clone()                  // urlcopy including an appended index page
+    var stOk = false
+    var sbMode = 0
+    var sbSize = 0
+    var sbMtime = 0
+    var haveFile = false
+
+    if startsWith(&tptr, "cgi-bin/") {
+        g.scriptI = g.scriptI.clone()
+        g.scriptIdx = -1                  // no interpreter
+        cgiType = CGI_NORMAL
+        match sys.stat(&tptr) {
+            Some(sb) {
+                // disallow anything but ordinary files in cgi-bin/
+                if sb.mode & sys.S_IFMT != sys.S_IFREG { sendHeadersAndExit(mut &g, HTTP_FORBIDDEN) }
+                // If non-executable, send it as a file: apache compat: not every /cgi-bin/XYZ must be a script, _can_ be just a data file
+                if sb.mode & 0x49 == 0 {         // S_IXUSR | S_IXGRP | S_IXOTH
+                    cgiType = CGI_NONE
+                    g.fileSize = sb.size
+                    g.lastMod = sb.mtime
+                }
+                // else: CGI_NORMAL, will attempt executing
+            }
+            None {}              // else: CGI_NORMAL, will attempt executing
+        }
+    } else {
+        if trailingSlash {
+            // When index_page string is appended to <dir>/ URL, it overwrites the query string.
+            fullUrl = path + g.indexPage
+            tptr = fullUrl[1..len(fullUrl)].clone()
+        }
+        match sys.stat(&tptr) {
+            Some(sb) {
+                // If URL is a directory with no slash, set up "HTTP/1.1 302 Found" "Location: /dir/" reply
+                if !trailingSlash && sb.mode & sys.S_IFMT == sys.S_IFDIR {
+                    g.foundMoved = path.clone()
+                    g.hasMoved = true
+                } else {
+                    let sfx = lastIndexOf(&tptr, '.')
+                    if sfx >= 0 {
+                        let suffix = tptr[sfx..len(tptr)].clone()
+                        // for (; script_i; script_i = script_i->next) if (!strcmp(script_i->before_colon + 1, suffix))
+                        var found = false
+                        var k = g.scriptIdx
+                        if k < 0 && len(g.scriptI) > 0 && g.scriptIdx == -2 { k = 0 }
+                        while k >= 0 && k < len(g.scriptI) {
+                            if g.scriptI[k].before[1..len(g.scriptI[k].before)] == suffix {
+                                found = true
+                                break
+                            }
+                            k += 1
+                        }
+                        if found {
+                            cgiType = CGI_INTERPRETER
+                            g.scriptIdx = k
+                        } else {
+                            g.scriptIdx = -1
+                        }
+                    } else {
+                        g.scriptIdx = -1
+                    }
+                    g.fileSize = sb.size
+                    g.lastMod = sb.mtime
+                }
+            }
+            None {
+                if trailingSlash {
+                    // It's a dir URL and there is no index.html. Is there cgi-bin/index.cgi?
+                    if sys.access("cgi-bin/index.cgi", 1) != 0 { sendHeadersAndExit(mut &g, HTTP_NOT_FOUND) }       // no
+                    cgiType = CGI_INDEX
+                }
+            }
+        }
+    }
+
+    var totalHeadersLen = 0
+    // Read until blank line
+    while true {
+        let line = getLine(mut &g)
+        if len(line) == 0 { break }                // EOF or error or empty line
+        // Prevent unlimited growth of HTTP_xyz envvars
+        totalHeadersLen += len(line)
+        if totalHeadersLen >= MAX_HTTP_HEADERS_SIZE { sendHeadersAndExit(mut &g, HTTP_ENTITY_TOO_LARGE) }
+        // Only POST needs to know POST_length
+        if prequest == "POST" && startsWithCI(&line, "Content-Length:") {
+            let p = skipWs(&line, 15)
+            if p >= len(line) { sendHeadersAndExit(mut &g, HTTP_BAD_REQUEST) }
+            // not using strtoul: it ignores leading minus!
+            let n = num.strtou(&line[p..len(line)], 10)
+            // bb_strtou(tptr, NULL, 10): errno set when trailing junk
+            g.postLen = n.value
+            if n.err != 0 || g.postLen < 0 || g.postLen > INT_MAX { sendHeadersAndExit(mut &g, HTTP_BAD_REQUEST) }
+            continue
+        }
+        if startsWithCI(&line, "Authorization:") {
+            // We only allow Basic credentials. It shows up as "Authorization: Basic <user>:<passwd>"
+            // where "<user>:<passwd>" is base64 encoded.
+            var tp2 = skipWs(&line, 14)
+            if startsWithCI(&line[tp2..len(line)], "Basic") {
+                tp2 += 5
+                // decodeBase64() skips whitespace itself
+                var bp = 0
+                let rawText = line[tp2..len(line)].clone()
+                let decoded = cutNul(&uuencode.decodeBase64(&rawText, mut &bp))
+                authorized = if checkUserPasswd(mut &g, &path, &decoded) { 1 } else { 0 }
+                continue
+            }
+        }
+        if startsWithCI(&line, "Range:") {
+            // We know only bytes=NNN-[MMM]
+            let s0 = skipWs(&line, 6)
+            let s = line[s0..len(line)].clone()
+            if startsWith(&s, "bytes=") {
+                let body = s[6..len(s)].clone()
+                let a = strtooff(&body)
+                g.rangeStart = a.value
+                if a.end >= len(body) || body[a.end] != '-' || g.rangeStart < 0 {
+                    g.rangeStart = -1
+                } else if a.end + 1 < len(body) {
+                    let bnum = body[a.end + 1..len(body)].clone()
+                    let b = strtooff(&bnum)
+                    g.rangeEnd = b.value
+                    if b.err != 0 || g.rangeEnd < g.rangeStart { g.rangeStart = -1 }
+                }
+            }
+            continue
+        }
+        if startsWithCI(&line, "Accept-Encoding:") {
+            // Note: we do not support "gzip;q=0" method of _disabling_ gzip delivery.
+            if indexOfStr(&line, "gzip") >= 0 { g.acceptGzip = true }
+            continue
+        }
+        if startsWithCI(&line, "If-None-Match:") {
+            let p = skipWs(&line, 14)
+            g.ifNoneMatch = line[p..len(line)].clone()
+            g.hasIfNoneMatch = true
+            continue
+        }
+        if cgiType != CGI_NONE {
+            let ct = startsWithCI(&line, "Content-Type:")
+            let colon = indexOf(&line, ':', 0)
+            if colon < 0 { continue }
+            var name = ""
+            for i in 0..colon {
+                // a-z => A-Z, not-alnum => _
+                let c = int(line[i]) & ~0x20          // toupper for A-Za-z, undef for others
+                if c >= int('A') && c <= int('Z') {
+                    name.addByte(byte(c))
+                    continue
+                }
+                if !isDigitC(line[i]) { name.addByte('_') } else { name.addByte(line[i]) }
+            }
+            // "Content-Type:" gets no HTTP_ prefix, all others do
+            let v = line[skipWs(&line, colon + 1)..len(line)].clone()
+            if ct { sys.setenv(name, v) } else { sys.setenv("HTTP_" + name, v) }
+        }
+    }
+
+    // We are done reading headers, disable header timeout
+    prepareWriteTimeout(mut &g)
+
+    if bb.basename(&path) == HTTPD_CONF {
+        // protect listing [/path]/httpd.conf or IP deny
+        sendHeadersAndExit(mut &g, HTTP_FORBIDDEN)
+    }
+
+    // Case: no "Authorization:" was seen, but page might require passwd. Check that with dummy user:pass
+    if authorized < 0 { authorized = if checkUserPasswd(mut &g, &path, "") { 1 } else { 0 } }
+    if authorized == 0 { sendHeadersAndExit(mut &g, HTTP_UNAUTHORIZED) }
+
+    if g.hasMoved { sendHeadersAndExit(mut &g, HTTP_MOVED_TEMPORARILY) }
+
+    if cgiType != CGI_NONE {
+        sendCgiAndExit(mut &g, if cgiType == CGI_INDEX { "/cgi-bin/index.cgi" } else { &path }, &path, &prequest)
+    }
+    if prequest != "GET" && prequest != "HEAD" {
+        // POST / DELETE / PUT / OPTIONS for files do not make sense
+        sendHeadersAndExit(mut &g, HTTP_NOT_IMPLEMENTED)
+    }
+    sendFileAndExit(mut &g, &fullUrl[1..len(fullUrl)], if prequest != "HEAD" { SEND_HEADERS + SEND_BODY } else { SEND_HEADERS })
+}
+
+// ------------------------------------------------------------------------------------ the server
+
+// count_children: the number of pids in /proc/self/task/PID/children; -1 if it can't be counted.
+fn countChildren(g: &G): int {
+    var buf: []byte = array(IOBUF_SIZE, byte(0))
+    let sz = sys.pread(g.childrenFd, mut &buf, IOBUF_SIZE - 1, 0)
+    if sz < 0 { return -1 }
+    // The actual format is "NUM NUM ", but future-proof for lack of last space, and for '\n'
+    var count = 0
+    if sz > 0 {
+        buf[sz] = '\n'
+        var p = 0
+        while true {
+            p += 1
+            if buf[p] == ' ' {
+                count += 1
+                p += 1
+            }
+            if buf[p] == '\n' { break }
+        }
+        if buf[p - 1] != ' ' { count += 1 }          // it was "NUM NUM\n" (not "NUM NUM \n")? there were (NUMSPACES + 1) pids
+    }
+    return count
+}
+
+fn throttleIfConnLimit(g: &G): int {
+    var usec = 0xffff                 // 0.065535 seconds
+    var countdown = 0
+    while true {
+        countdown = g.connLimit
+        let c = countChildren(g)
+        if c < 0 { break }            // can't count them
+        countdown -= c
+        if countdown <= 0 {           // we are at MAXCONN, pause until we are below
+            bb.errorMsg("pausing, children:" + c.toStr())
+            bb.flushAll()
+            sys.nanosleep(usec / 1000000, (usec % 1000000) * 1000)
+            usec = ((usec << 1) + 1) & 0x1fffff       // x2, up to 2.097151 seconds
+            continue                  // loop: count them again
+        }
+        if g.verbose > 2 {            // -vvv periodically shows # of children
+            bb.errorMsg("children:" + (if c != 0 { c - 1 } else { c }).toStr())
+        }
+        break
+    }
+    return countdown
+}
+
+// mini_httpd: given a socket, listen for new connections and farm out the processing to forked processes.
+fn miniHttpd(g: mut &G, serverSocket: int): never {
+    xio.xmoveFd(serverSocket, 0)
+    var countdown = g.connLimit
+    while true {
+        if g.childrenFd > 0 {
+            countdown -= 1
+            if countdown < 0 { countdown = throttleIfConnLimit(&g) }
+        }
+        // Wait for connections...
+        var ready = false
+        while !ready {
+            let pr = sys.pollN(&[0, g.hupR], &[sys.POLLIN, sys.POLLIN], -1)
+            if HUP_FLAG || (pr.rc > 0 && pr.revents[1] != 0) {
+                HUP_FLAG = false
+                var b: []byte = array(64, byte(0))
+                while sys.read(g.hupR, mut &b, 64) > 0 {}
+                if g.parentPid == sys.getpid() {
+                    let sv = sys.errno()
+                    parseConf(mut &g, DEFAULT_PATH_HTTPD_CONF, SIGNALED_PARSE)
+                }
+            }
+            if pr.rc > 0 && pr.revents[0] != 0 { ready = true }
+        }
+        let a = sys.accept(0, xconnect.LSA_SIZEOF_SA)
+        let n = a.rc
+        if n < 0 { continue }
+        let fromAddr = xconnect.lsaFrom(&a.sa, a.len)
+        // set the KEEPALIVE option to cull dead connections
+        xconnect.setsockoptKeepalive(n)
+        bb.flushAll()
+        if sys.fork() == 0 {
+            // child
+            xio.xmoveFd(n, 0)
+            xio.xdup2(0, 1)
+            sys.close(g.hupR)
+            handleIncomingAndExit(mut &g, &fromAddr)
+        }
+        // parent, or fork failed
+        sys.close(n)
+    }
+}
+
+// mini_httpd_inetd: process a HTTP connection on stdin/out.
+fn miniHttpdInetd(g: mut &G): never {
+    var fromAddr = xconnect.newLsa(xconnect.LSA_SIZEOF_SA)
+    // NB: can fail if user runs it by hand and types in http cmds
+    match xconnect.getPeerLsa(0) {
+        Some(l) { fromAddr = l }
+        None {}
+    }
+    handleIncomingAndExit(mut &g, &fromAddr)
+}
+
+// openServer: create a listen server socket on the designated port.
+fn openServer(g: &G): int {
+    let n = num.strtou(&g.bindAddrOrPort, 10)
+    var fd = 0
+    if n.err == 0 && n.value != 0 && n.value <= 0xffff {
+        fd = xconnect.createAndBindStreamOrDie("", n.value)
+    } else {
+        fd = xconnect.createAndBindStreamOrDie(&g.bindAddrOrPort, 80)
+    }
+    xconnect.xlisten(fd, 9)
+    return fd
+}
+
+pub fn main(argv: []str): int {
+    var args = argv
+    var g = G{flgDenyAll: false, acceptGzip: false, contentGzip: false, cgiOutput: false, verbose: 0, lastMod: 0, ifNoneMatch: "",
+        hasIfNoneMatch: false, rmtIpStr: "", hasRmtIp: false, bindAddrOrPort: "80", gQuery: "", hasQuery: false, optConfigFile: "",
+        hasOptConfig: false, homeHttpd: "", indexPage: "index.html", foundMimeType: "", hasMime: false, foundMoved: "", hasMoved: false,
+        ipAD: [], parentPid: 0, childrenFd: -1, connLimit: 256, fileSize: -1, rangeStart: -1, rangeEnd: 0, rangeLen: 0,
+        realm: "Web Server Authentication", remoteuser: "", hasRemoteuser: false, auth: [], mimeA: [], scriptI: [], scriptIdx: -2,
+        hdrBuf: array(SIZEOF_HDR_BUF, byte(0)), hdrPtr: 0, hdrCnt: 0, postLen: 0, cgiKillTimeout: 0, cgiPid: 0,
+        errorPage: array(12, ""), proxy: [], etag: "", alarmAt: -1, hupR: -1, method: ""}
+    g.homeHttpd = match sys.getcwd() { Some(s) { s } None { "" } }
+    // We do not "absolutize" path given by -h (home) opt.
+    let o = getopt.getopt32(&args, "^c:d:h:e:r:m:u:p:M:+K:+ifv\0vv:if")
+    let opt = o.flags
+    if o.on('c') {
+        g.optConfigFile = o.arg('c').clone()
+        g.hasOptConfig = true
+    }
+    if o.on('h') { g.homeHttpd = o.arg('h').clone() }
+    if o.on('r') { g.realm = o.arg('r').clone() }
+    if o.on('p') { g.bindAddrOrPort = o.arg('p').clone() }
+    if o.on('M') { g.connLimit = o.num('M') }
+    if o.on('K') { g.cgiKillTimeout = o.num('K') }
+    g.verbose = o.count('v')
+    if o.on('d') {
+        bb.out(percent_decode.percentDecode(o.arg('d'), false).text)
+        return 0
+    }
+    if o.on('e') {
+        bb.out(encodeString(o.arg('e')))
+        return 0
+    }
+    if o.on('m') {
+        let salt = "$1$" + pw_encrypt.makeRand64encoded(8)
+        bb.outLine(pw_encrypt.pwEncrypt(o.arg('m'), &salt))
+        return 0
+    }
+    var ugid = uidgid_get.UidGid{uid: 0, gid: 0}
+    if o.on('u') { ugid = uidgid_get.xgetUidgid(o.arg('u')) }
+
+    // Chdir to home
+    change_identity.xchdir(&g.homeHttpd)
+
+    var serverSocket = -1
+    if !o.on('i') {
+        g.parentPid = sys.getpid()
+        g.childrenFd = sys.open("/proc/self/task/" + g.parentPid.toStr() + "/children", sys.O_RDONLY | sys.O_CLOEXEC)
+        // Make it unnecessary to wait for children
+        sys.signalDisp(sys.SIGCHLD, sys.SIG_IGN)   // SIGNALS: the C does ignore SIGCHLD (no zombies)
+        serverSocket = openServer(&g)
+        // drop privileges
+        if o.on('u') {
+            if ugid.gid != 0xffffffff {
+                if sys.setgroups(&[ugid.gid]) == -1 { bb.perrorMsgAndDie("setgroups") }
+                change_identity.xsetgid(ugid.gid)
+            }
+            change_identity.xsetuid(ugid.uid)
+        }
+    }
+    parseConf(mut &g, DEFAULT_PATH_HTTPD_CONF, FIRST_PARSE)
+
+    // If CGI dies, we still want to correctly finish reading its output and send it to the peer. So please no SIGPIPEs!
+    sys.signalDisp(sys.SIGPIPE, sys.SIG_IGN)   // SIGNALS: the C does ignore SIGPIPE
+    bb.setRetval(0)         // xfunc_error_retval = 0
+    if o.on('i') {
+        sys.signalDisp(sys.SIGPIPE, sys.SIG_IGN)   // SIGNALS: the C does ignore SIGPIPE
+        miniHttpdInetd(mut &g)
+    }
+    let hp = sys.pipe().unwrap()
+    g.hupR = hp.r
+    HUP_PIPE_W = hp.w
+    xconnect.ndelayOn(hp.r)
+    xconnect.ndelayOn(hp.w)
+    httpdSignal(i32(sys.SIGHUP), onHup)   // SIGNALS: the C does handler for SIGHUP (reread the config)
+    if !o.on('f') { vfork_daemon_rexec.daemonize(0) }       // don't change current directory
+    miniHttpd(mut &g, serverSocket)
+}

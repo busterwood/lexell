@@ -51,6 +51,7 @@
 | gzip | archival/gzip.c | 3/3, 1 untested (levels off) | 55/55 | 4/4 |
 | head | coreutils/head.c | 3/3 | 42/42 | 4/4 |
 | hostid | coreutils/hostid.c | 1/1 | 7/7 |  |
+| httpd | networking/httpd.c | - | 209/209 | - |
 | id | coreutils/id.c | 4/4 | 53/53 |  |
 | install | coreutils/install.c | n/a | 48/48 |  |
 | ipcalc | networking/ipcalc.c | n/a | 39/39 |  |
