@@ -66,6 +66,7 @@
 | hexdump | util-linux/hexdump.c | 10/10 (3 big-endian skipped by the test itself) | 107/107 |  |
 | hexedit | miscutils/hexedit.c | - | 16/16 | 10/10 |
 | hostid | coreutils/hostid.c | 1/1 | 7/7 |  |
+| hush | shell/hush.c | 391/409 (the 18 failures fail in the reference too, with the same output) | 163/163 | 45/45 |
 | id | coreutils/id.c | 4/4 | 53/53 |  |
 | install | coreutils/install.c | n/a | 48/48 |  |
 | ionice | util-linux/ionice.c | - | 23/23 |  |
