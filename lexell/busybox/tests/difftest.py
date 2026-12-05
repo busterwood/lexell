@@ -85,18 +85,40 @@ def memcap_scope():
     if os.environ.get('BB_MEMCAP') in ('0', 'scoped') or not shutil.which('systemd-run'):
         return
     os.environ['BB_MEMCAP'] = 'scoped'
-    cmd = ['systemd-run', '--user', '--scope', '-q', '-p', 'MemoryMax=16G', '-p', 'MemorySwapMax=2G',
+    cmd = ['systemd-run', '--user', '--scope', '-q', '-p', 'MemoryMax=16G', '-p', 'MemorySwapMax=2G', '-p', 'CPUWeight=20',
            sys.executable] + sys.argv
     try:
         os.execvp(cmd[0], cmd)
     except OSError:
         pass
 
+def kill_group(pgid):
+    try:
+        os.killpg(pgid, 9)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+def sweep(prefix):
+    """Kill any process still running a binary from under prefix (the run's
+    links directories): one that left its group with setsid."""
+    me = os.getpid()
+    for d in os.listdir('/proc'):
+        if not d.isdigit() or int(d) == me:
+            continue
+        try:
+            with open('/proc/%s/cmdline' % d, 'rb') as f:
+                a0 = f.read().split(b'\0', 1)[0].decode('utf-8', 'replace')
+            if a0.startswith(prefix):
+                os.kill(int(d), 9)
+        except (OSError, ValueError):
+            pass
+
 def limit_case():
     """preexec_fn: cap a case's address space so a runaway fails instead of
     filling RAM and swap (systemd-oomd then kills the whole terminal scope)."""
     import resource
     resource.setrlimit(resource.RLIMIT_AS, (CASE_AS_LIMIT, CASE_AS_LIMIT))
+    os.nice(10)  # share the machine: tests yield to interactive work
 
 HASH_BLOCK = 1 << 16
 HASH_BUDGET = 256 << 20
@@ -181,12 +203,24 @@ def run_side(case, links, workroot, side):
     if case['opts'].get('root'):
         cmd = ['unshare', '-r'] + cmd
     t = int(case['opts'].get('timeout', 10))
+    # The case runs in its own process group; the whole group is killed when
+    # it ends or times out, so a looping or backgrounded command cannot
+    # outlive its case and spin on a CPU for hours.
+    p = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, preexec_fn=limit_case, start_new_session=True)
     try:
-        p = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=t,
-                           preexec_fn=limit_case)
-        rc, so, se = p.returncode, p.stdout, p.stderr
-    except subprocess.TimeoutExpired as e:
-        rc, so, se = 'TIMEOUT', e.stdout or b'', e.stderr or b''
+        so, se = p.communicate(timeout=t)
+        rc = p.returncode
+    except subprocess.TimeoutExpired:
+        kill_group(p.pid)
+        try:
+            so, se = p.communicate(timeout=5)
+        except subprocess.TimeoutExpired:  # a setsid'd child still holds the pipes
+            p.kill()
+            so, se = b'', b''
+        rc = 'TIMEOUT'
+    finally:
+        kill_group(p.pid)
     def norm(b):
         b = BANNER.sub(b'BusyBox BANNER multi-call binary.', b)
         b = b.replace(links.encode(), b'LINKS').replace(d.encode(), b'CASE')
@@ -257,6 +291,7 @@ def main():
                     jobs.append(ex.submit(run_case, args, a, c, refl, portl))
             res = [j.result() for j in jobs]
     finally:
+        sweep(root + "/")
         shutil.rmtree(root, ignore_errors=True)
     counts = {'pass': 0, 'FAIL': 0, 'skip': 0}
     for st, a, t, d in res:
