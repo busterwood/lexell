@@ -1,0 +1,419 @@
+// mkfs.vfat / mkdosfs: make a FAT filesystem (util-linux/mkfs_vfat.c).
+// applet: mkfs.vfat=main mkdosfs=main
+// mkfs_vfat: utility to create FAT32 filesystem, inspired by dosfstools.
+// Busybox'ed (2009) by Vladimir Dronnikov.
+
+import "../libbb/bb"
+import "../libbb/get_volsize"
+import "../libbb/getopt"
+import "../libbb/num"
+import "../libbb/sys"
+import "../libbb/xio"
+
+const MAX_CLUST_CNT12: int = 0xFF4
+const MAX_CLUST_CNT16: int = 0xFFF4
+const MAX_CLUST_CNT32: int = 0x0FFFFFF5
+const EOF_FAT32: int = 0x0FFFFFF8
+const ATTR_VOLUME: int = 8
+const NUM_FATS: int = 2
+const SECTOR_SIZE: int = 512
+const FAT_FSINFO_SIG1: int = 0x41615252
+const FAT_FSINFO_SIG2: int = 0x61417272
+const BOOT_SIGN: int = 0xAA55
+
+fn put16(b: mut &[byte], at: int, v: int) {
+    b[at] = byte(v & 255)
+    b[at + 1] = byte((v >> 8) & 255)
+}
+fn put32(b: mut &[byte], at: int, v: int) {
+    put16(b, at, v & 0xffff)
+    put16(b, at + 2, (v >> 16) & 0xffff)
+}
+
+// -S, -s accept hex too, require power-of-2
+fn parsePower2(str: &str, min: int, max: int): int {
+    let r = num.strtou(str, 0)
+    if r.err != 0 { return 0 }
+    let n = r.value
+    if n < min || n > max || (n & (n - 1)) != 0 { return 0 }
+    return n
+}
+
+fn hex(v: int, w: int): str {
+    let d = "0123456789abcdef"
+    var s = ""
+    var i = w - 1
+    while i >= 0 {
+        s.addByte(d[(v >> (4 * i)) & 15])
+        i -= 1
+    }
+    return s
+}
+
+fn putBytes(b: mut &[byte], at: int, s: &str) {
+    for i in 0..len(s) { b[at + i] = s[i] }
+}
+
+pub fn main(argv: []str): int {
+    var arg_volume_label = "NO NAME    "
+    var backupBootSct = 6        // match default of mkfs.fat 4.2
+    var reservedSct = 32         // match default of mkfs.fat 4.2
+    var a = argv.clone()
+    // opts: a b c C f F h I i l m n r R s S v
+    let o = getopt.getopt32(&a, "^ab:+cCf:F:h:Ii:l:m:n:r:R:+s:S:v\0-1")
+    if o.on('b') { backupBootSct = o.num('b') }
+    if o.on('R') { reservedSct = o.num('R') }
+    if o.on('n') { arg_volume_label = o.arg('n').clone() }
+    let optC = o.on('C')
+    var optF = o.on('F')
+    let optS = o.on('s')
+    let optSS = o.on('S')
+    let optV = o.on('v')
+    let args = o.argv.clone()
+    // default volume ID: somewhat random (not crypto-strong)
+    // (mix in pid to avoid same IDs when run in rapid succession)
+    let volumeId = (sys.time() ^ sys.getpid()) & 0xffffffff
+    // truncate to exactly 11 chars, pad with spaces
+    var volumeLabel11 = ""
+    for i in 0..11 {
+        if i < len(arg_volume_label) { volumeLabel11.addByte(arg_volume_label[i]) } else { volumeLabel11.addByte(' ') }
+    }
+    let dev = xio.xopen3(&args[0], if optC { sys.O_CREAT | sys.O_EXCL | sys.O_RDWR } else { sys.O_RDWR }, 0x1b6)
+    let st = sys.fstat(dev)
+    if st.isNone() { bb.perrorMsgAndDie("can't stat '" + args[0] + "'") }
+    let stMode = st.unwrap().mode
+
+    // Get image size and sector size
+    var bytesPerSect = SECTOR_SIZE
+    if (stMode & 0xF000) != 0x6000 {
+        if (stMode & 0xF000) != 0x8000 {
+            if len(args) < 2 { bb.errorMsgAndDie("size must be given") }
+        }
+    } else {
+        // get true sector size (parameter must be int*)
+        var ib: []byte = array(4, byte(0))
+        if sys.ioctl(dev, 0x1268, mut &ib) < 0 {
+            bb.perrorMsgAndDie("ioctl 0x1268 failed on '" + args[0] + "'")
+        }
+        let minBytesPerSect = int(ib[0]) | (int(ib[1]) << 8) | (int(ib[2]) << 16) | (int(ib[3]) << 24)
+        if minBytesPerSect > SECTOR_SIZE {
+            bytesPerSect = minBytesPerSect
+            bb.errorMsg("sector size: " + minBytesPerSect.toStr())
+        }
+    }
+    if optSS {
+        // -S must be from 512 to 0x8000
+        bytesPerSect = parsePower2(o.arg('S'), 0x200, 0x8000)
+        if bytesPerSect == 0 { bb.errorMsgAndDie("bad -S '" + o.arg('S') + "'") }
+    }
+    let override: Option[str] = if len(args) > 1 { Some(args[1].clone()) } else { None }
+    var volumeSizeBytes = get_volsize.getVolumeSizeInBytes(dev, &override, 1024, 4 * bytesPerSect | 1)
+    var volumeSizeSect = volumeSizeBytes / bytesPerSect
+
+    // Find out or guess media parameters
+    var mediaByte = 0xf8          // "hard disk"
+    var heads8 = 255
+    var sectPerTrack = 63
+    var sectPerClust = 1
+    var rootdirEnt = 0
+    var geometry: []byte = array(16, byte(0))
+    var setClusterSize = false
+    if sys.ioctl(dev, 0x0301, mut &geometry) == 0 && geometry[1] != byte(0) && geometry[0] != byte(0) {
+        // hard drive
+        sectPerTrack = int(geometry[1])
+        heads8 = int(geometry[0])
+        setClusterSize = true
+    } else {
+        // floppy, loop, or regular file
+        var floppy: []byte = array(32, byte(0))
+        let notFloppy = sys.ioctl(dev, 0x80200204, mut &floppy)
+        if notFloppy == 0 {
+            // floppy disk
+            sectPerTrack = int(floppy[4]) | (int(floppy[5]) << 8) | (int(floppy[6]) << 16) | (int(floppy[7]) << 24)
+            heads8 = int(floppy[8]) & 255
+            volumeSizeSect = int(floppy[0]) | (int(floppy[1]) << 8) | (int(floppy[2]) << 16) | (int(floppy[3]) << 24)
+            volumeSizeBytes = volumeSizeSect * SECTOR_SIZE
+        }
+        // setup media descriptor byte and floppy-specific params
+        if volumeSizeSect == 2 * 360 {            // 5.25", 2, 9, 40 - 360K
+            mediaByte = 0xfd
+            rootdirEnt = 112
+            sectPerClust = 2
+        } else if volumeSizeSect == 2 * 720 {     // 3.5", 2, 9, 80 - 720K
+            mediaByte = 0xf9
+            rootdirEnt = 112
+            sectPerClust = 2
+        } else if volumeSizeSect == 2 * 1200 {    // 5.25", 2, 15, 80 - 1200K
+            mediaByte = 0xf9
+            rootdirEnt = 224
+        } else if volumeSizeSect == 2 * 1440 {    // 3.5", 2, 18, 80 - 1440K
+            mediaByte = 0xf0
+            rootdirEnt = 224
+        } else if volumeSizeSect == 2 * 2880 {    // 3.5", 2, 36, 80 - 2880K
+            sectPerClust = 2      // necessary to make 2880k image use FAT12, not FAT16
+            mediaByte = 0xf0
+            rootdirEnt = 224
+        } else {
+            // anything else
+            if notFloppy != 0 {
+                setClusterSize = true
+            } else {
+                // non-standard sized floppy: use 2880k format's params
+                sectPerClust = 2
+                mediaByte = 0xf0
+                rootdirEnt = 224
+            }
+        }
+        if !setClusterSize {
+            // not floppy, but size matches floppy exactly. perhaps it is a floppy image.
+            // we already set media_byte as if it is a floppy, now set sect_per_track and heads.
+            heads8 = 2
+            sectPerTrack = volumeSizeSect / 160
+            if sectPerTrack < 9 { sectPerTrack = 9 }
+            if !o.on('R') { reservedSct = 1 }
+        }
+    }
+    if setClusterSize {
+        // For FAT32, try to do the same as M$'s format command:
+        // size <= 260M: 0.5k clusters; <= 8G: 4k; <= 16G: 8k; <= 32G: 16k; else: 32k clusters
+        if volumeSizeBytes >= 260 * 1024 * 1024 {
+            sectPerClust = 8
+            let t = volumeSizeBytes >> 32
+            if t >= 8 / 4 { sectPerClust = 16 }
+            if t >= 16 / 4 { sectPerClust = 32 }
+        }
+    }
+    if reservedSct < 1 || reservedSct > 0xffff {      // won't fit in header field
+        bb.errorMsgAndDie("bad -R " + reservedSct.toStr())
+    }
+    if volumeSizeSect > 0xFFFFFFFF {
+        // FAT32 can't store this (modulo sparsely supported DR-DOS extension).
+        bb.errorMsg("target too large, unused sectors: " + (volumeSizeSect - 0xFFFFFFFF).toStr())
+        volumeSizeSect = 0xFFFFFFFF
+    }
+    // From now on we know it fits 32 bits
+    if optS {
+        // -s must be from 1 to 0x80
+        sectPerClust = parsePower2(o.arg('s'), 1, 0x80)
+        if sectPerClust == 0 { bb.errorMsgAndDie("bad -s '" + o.arg('s') + "'") }
+    }
+
+    var fatEntryNibbles = 8        // 3, 4 or 8
+    var maxClustCnt = MAX_CLUST_CNT32
+    var rootdirSct = 0
+    // make_fat12 / make_fat16 / make_fat32
+    var phase = 32
+    if optF {
+        let farg = o.arg('F')
+        if farg == "12" {
+            phase = 12
+        } else if farg == "16" {
+            phase = 16
+        } else if farg == "32" {
+            phase = 32
+        } else {
+            bb.showUsage()
+        }
+    }
+    var totalClust = 0
+    var sectPerFat = 0
+    while true {
+        // make_fatNN
+        if phase == 32 {
+            fatEntryNibbles = 8
+            maxClustCnt = MAX_CLUST_CNT32
+            rootdirSct = 0
+        } else {
+            if phase == 12 {
+                fatEntryNibbles = 3
+                maxClustCnt = MAX_CLUST_CNT12
+            } else {
+                fatEntryNibbles = 4
+                maxClustCnt = MAX_CLUST_CNT16
+            }
+            // mkfs.fat 4.2 simply sets rootdir_ent = 512. For small images, we use rootdir size
+            // which is close to what "standard floppy" has.
+            if rootdirEnt == 0 {
+                rootdirEnt = volumeSizeSect / 8
+                if rootdirEnt == 0 { rootdirEnt = 1 }
+            }
+            if rootdirEnt > 512 { rootdirEnt = 512 }
+            // Round up rootdir_ent so that rootdir fills its last sector
+            while ((rootdirEnt * 32) & (bytesPerSect - 1)) != 0 { rootdirEnt += 1 }
+            rootdirSct = (rootdirEnt * 32) / bytesPerSect
+        }
+        // Calculate number of clusters, sectors/cluster, sectors/FAT
+        // (an initial guess for sect_per_clust should already be set)
+        var found = false
+        while true {
+            sectPerFat = 1
+            var goNext = false
+            while true {
+                totalClust = (volumeSizeSect - reservedSct - rootdirSct - NUM_FATS * sectPerFat) & 0xffffffff
+                if totalClust > volumeSizeSect {      // subtraction overflowed
+                    bb.errorMsgAndDie("image is too small: " + (volumeSizeSect * bytesPerSect).toStr() + " bytes")
+                }
+                totalClust = totalClust / sectPerClust
+                // Linux would not mount such FS
+                if totalClust == 0 {
+                    bb.errorMsgAndDie("image is too small: " + (volumeSizeSect * bytesPerSect).toStr() + " bytes")
+                }
+                // total_clust may be > max_clust_cnt here, but it may be because sect_per_fat is
+                // underestimated, and with increased sect_per_fat it still may become <= max_clust_cnt.
+                if totalClust >= maxClustCnt * 2 {
+                    goNext = true
+                    break
+                }
+                // +2 since FAT has space for non-existent clusters 0 and 1.
+                let spfAdj = ((totalClust + 2) * fatEntryNibbles + (bytesPerSect * 2) - 1) / (bytesPerSect * 2) - sectPerFat
+                if spfAdj <= 0 {
+                    // do not need to adjust sect_per_fat. so, was total_clust too big after all?
+                    if totalClust <= maxClustCnt {
+                        found = true
+                    } else {
+                        goNext = true
+                    }
+                    break
+                }
+                // adjust sect_per_fat, go back and recalc total_clust
+                sectPerFat += (spfAdj / 2) | 1
+            }
+            if found { break }
+            // next:
+            if fatEntryNibbles != 8 && !optF {
+                // retry as FAT16 or FAT32
+                if fatEntryNibbles == 3 {
+                    phase = 16
+                } else {
+                    optF = true       // do not try FAT16 anymore, we now know it does not fit
+                    phase = 32
+                }
+                break
+            }
+            if optS { bb.errorMsgAndDie("too small -s " + o.arg('s')) }
+            sectPerClust *= 2
+            if sectPerClust == 256 { bb.errorMsgAndDie("can't make FAT32 with >128 sectors/cluster") }   // uint8_t overflowed
+            // loop back and restart with initial 1-sector FAT size estimate
+        }
+        if !found { continue }
+        // found_total_clust:
+        if fatEntryNibbles == 8 && totalClust <= MAX_CLUST_CNT16 && !optF {
+            phase = 12                  // go try to fit into FAT12
+            continue
+        }
+        break
+    }
+    if fatEntryNibbles == 8 {
+        // Ok, we have to be FAT32. A few additional sanity checks...
+        if reservedSct < 2 { bb.errorMsgAndDie("-R " + reservedSct.toStr() + " is invalid") }
+        if backupBootSct >= reservedSct - 1 { bb.errorMsgAndDie("-b " + backupBootSct.toStr() + " is too large") }
+    }
+
+    // Print info
+    if optV {
+        bb.flushAll()
+        sys.writeStr(2, args[0] + " has " + heads8.toStr() + " heads and " + sectPerTrack.toStr() + " sectors/track, bytes/sector:"
+            + bytesPerSect.toStr() + "\nmedia descriptor:" + hex(mediaByte, 2) + "\ntotal sectors:" + volumeSizeSect.toStr()
+            + ", clusters:" + totalClust.toStr() + ", sectors/cluster:" + sectPerClust.toStr() + "\nFATs:2, sectors/FAT:"
+            + sectPerFat.toStr() + "\nvolumeID:" + hex(volumeId, 8) + ", label:'" + volumeLabel11 + "'\n")
+    }
+
+    // Write filesystem image sequentially (no seeking)
+    var bufsize = reservedSct
+    // (a | b) is poor man's max(a, b)
+    bufsize = bufsize | sectPerClust
+    bufsize = bufsize | rootdirSct
+    bufsize = bufsize | 2                   // FAT writing code uses 2 sectors
+    var buf: []byte = array(bufsize * bytesPerSect, byte(0))
+    // Common for all FATnn
+    buf[0] = byte(0xeb)
+    buf[1] = byte(0x58)
+    buf[2] = byte(0x90)
+    putBytes(mut &buf, 3, "mkdosfs")
+    put16(mut &buf, 0x0b, bytesPerSect)
+    buf[0x0d] = byte(sectPerClust)
+    put16(mut &buf, 0x0e, reservedSct & 0xffff)
+    buf[0x10] = byte(2)                     // fats
+    buf[0x15] = byte(mediaByte)
+    put16(mut &buf, 0x18, sectPerTrack)
+    buf[0x1a] = byte(heads8)
+    put32(mut &buf, 0x20, volumeSizeSect)   // field exists in FAT12/16 too
+    // we place boot code at the same offset for all types of FATnn
+    let bootCode: []int = [0x0e, 0x1f, 0xbe, 0x77, 0x7c, 0xac, 0x22, 0xc0, 0x74, 0x0b, 0x56, 0xb4, 0x0e, 0xbb, 0x07, 0x00,
+        0xcd, 0x10, 0x5e, 0xeb, 0xf0, 0x32, 0xe4, 0xcd, 0x16, 0xcd, 0x19, 0xeb, 0xfe]
+    for i in 0..len(bootCode) { buf[0x5a + i] = byte(bootCode[i]) }
+    putBytes(mut &buf, 0x5a + len(bootCode), "This is not a bootable disk\r\n")
+    put16(mut &buf, 0x1fe, BOOT_SIGN)
+    if fatEntryNibbles != 8 {
+        // FAT12/16
+        put16(mut &buf, 0x11, rootdirEnt)
+        if volumeSizeSect <= 0xffff { put16(mut &buf, 0x13, volumeSizeSect) }
+        put16(mut &buf, 0x16, sectPerFat)
+        buf[0x26] = byte(0x29)              // ext_boot_sign
+        put32(mut &buf, 0x27, volumeId)
+        putBytes(mut &buf, 0x36, "FAT16   ")
+        if fatEntryNibbles == 3 { buf[0x36 + 4] = byte('2') }
+        putBytes(mut &buf, 0x2b, volumeLabel11)
+    } else {
+        // FAT32: boot and fsinfo sectors, and their copies
+        put32(mut &buf, 0x24, sectPerFat)
+        buf[0x2c] = byte(2)                 // fat32_root_cluster
+        buf[0x30] = byte(1)                 // fat32_info_sector: we use fixed info_sector_number = 1
+        put16(mut &buf, 0x32, backupBootSct & 0xffff)
+        buf[0x42] = byte(0x29)              // fat32_ext_boot_sign
+        put32(mut &buf, 0x43, volumeId)
+        putBytes(mut &buf, 0x52, "FAT32   ")
+        putBytes(mut &buf, 0x47, volumeLabel11)
+        let info = bytesPerSect
+        put32(mut &buf, info, FAT_FSINFO_SIG1)
+        put32(mut &buf, info + 0x1e4, FAT_FSINFO_SIG2)
+        // we've allocated cluster 2 for the root dir
+        put32(mut &buf, info + 0x1e8, (totalClust - 1) & 0xffffffff)
+        buf[info + 0x1ec] = byte(2)         // next_cluster
+        put16(mut &buf, info + 0x1fe, BOOT_SIGN)
+        if backupBootSct > 1 {              // if backup should exist, create it
+            for i in 0..(bytesPerSect * 2) { buf[bytesPerSect * backupBootSct + i] = buf[i] }
+        }
+    }
+    // fill entire area up to start of FATs
+    xio.xwrite(dev, &buf[0..(bytesPerSect * reservedSct)])
+    {   // file allocation tables
+        for i in 0..(bytesPerSect * 2) { buf[i] = byte(0) }
+        // initial FAT entries
+        var value = 0x00ffff00 | mediaByte
+        if fatEntryNibbles != 3 { value = value | 0xff000000 }
+        put32(mut &buf, 0, value)
+        if fatEntryNibbles == 8 {
+            put32(mut &buf, 4, EOF_FAT32)
+            // mark cluster 2 as EOF (used for root dir)
+            put32(mut &buf, 8, EOF_FAT32)
+        }
+        for i in 0..NUM_FATS {
+            xio.xwrite(dev, &buf[0..bytesPerSect])
+            for j in 1..sectPerFat {
+                if optC {
+                    // If -C, file has been created and extended from zero size, no need to clear FAT tables.
+                    xio.xlseek(dev, bytesPerSect, sys.SEEK_CUR)
+                } else {
+                    xio.xwrite(dev, &buf[bytesPerSect..(bytesPerSect * 2)])
+                }
+            }
+        }
+    }
+    // root directory
+    if fatEntryNibbles == 8 { rootdirSct = sectPerClust }
+    // empty directory is just zero bytes
+    for i in 0..(rootdirSct * bytesPerSect) { buf[i] = byte(0) }
+    // We _will_ create a 'NO NAME' volume label in root directory when explicitly requested using -n option.
+    if o.on('n') {
+        // create dir entry for volume label
+        putBytes(mut &buf, 0, volumeLabel11)
+        buf[11] = byte(ATTR_VOLUME)
+        xio.xwrite(dev, &buf[0..(rootdirSct * bytesPerSect)])
+    } else if !optC {
+        // If -C, file has been created and extended from zero size, no need to clear rootdir. Else:
+        xio.xwrite(dev, &buf[0..(rootdirSct * bytesPerSect)])
+    }
+    sys.close(dev)
+    return 0
+}

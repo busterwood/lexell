@@ -1,0 +1,703 @@
+// syslogd: system logging utility (sysklogd/syslogd.c). FEATURE_REMOTE_LOG, FEATURE_IPC_SYSLOG
+// (16 KB default), FEATURE_KMSG_SYSLOG, FEATURE_SYSLOGD_DUP, FEATURE_SYSLOGD_CFG and
+// FEATURE_ROTATE_LOGFILE are on; SYSLOGD_MARK and SYSLOGD_WRLOCK are not (as in C).
+// applet: syslogd
+// Mini syslogd implementation for busybox. Copyright (C) 1999-2004 by Erik Andersen,
+// (C) 2000 Karl M. Hegbloom, "circular buffer" (C) 2001 Gennady Feldman.
+
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/num"
+import "../libbb/parse_config"
+import "../libbb/run_shell"
+import "../libbb/sys"
+import "../libbb/sys_util"
+import "../libbb/syslog_j"
+import "../libbb/xconnect_j"
+import "../libbb/xfuncs_j"
+import "../libbb/xio"
+import "../libbb/xreadlink"
+import "net"
+import "ffi"
+
+const MAX_READ: int = 256        // FEATURE_SYSLOGD_READ_BUFFER_SIZE
+const DNS_WAIT_SEC: int = 120
+const PATH_LOG: str = "/dev/log"
+
+const OPT_MARK: int = 1
+const OPT_NOFORK: int = 2
+const OPT_OUTFILE: int = 4
+const OPT_LOGLEVEL: int = 8
+const OPT_SMALL: int = 16
+const OPT_TIMESTAMP: int = 32
+const OPT_FILESIZE: int = 64
+const OPT_ROTATECNT: int = 128
+const OPT_REMOTELOG: int = 256
+const OPT_LOCALLOG: int = 512
+const OPT_CIRCULARLOG: int = 1024
+const OPT_DUP: int = 2048
+const OPT_CFG: int = 4096
+const OPT_KMSG: int = 8192
+
+type LogFile = record {
+    path: str
+    fd: int
+    lastLogTime: int
+    size: int
+    isRegular: bool
+}
+
+// A rule of the config file: for each facility the bit map of the priorities enabled, and the file.
+type Rule = record {
+    prio: []int
+    file: int          // index into G.files (0 is -O / the default log file)
+}
+
+type Remote = record {
+    host: str
+    fd: int
+    lastDns: int
+    addr: []byte       // empty until resolved
+    fam: int
+}
+
+type G = record {
+    files: []LogFile
+    logLevel: int
+    logFileSize: int
+    logFileRotate: int
+    shmid: int
+    semid: int
+    shmSize: int
+    shbuf: ptr
+    rules: []Rule
+    kmsgfd: int
+    primask: int
+    remotes: []Remote
+    hostname: str
+    opts: int
+}
+
+// ---------------------------------------------------------------- the config file
+
+fn cfgErr(g: &G, file: &str, lineno: int): never {
+    bb.errorMsgAndDie("error in '" + file + "' at line " + lineno.toStr())
+}
+
+fn parseSyslogdcfg(g: mut &G, file: &str, haveFile: bool) {
+    let name = if haveFile { file.clone() } else { "/etc/syslog.conf" }
+    var pq = parse_config.configOpen2(&name, haveFile)
+    if pq.isNone() { return }
+    var parser = pq.unwrap()
+    while true {
+        let r = parser.read(3, 2, "# \t", parse_config.PARSE_NORMAL | parse_config.PARSE_MIN_DIE)
+        if r.isNone() { break }
+        let tok = r.unwrap()
+        // unexpected trailing token?
+        if len(tok) > 2 { cfgErr(g, &name, parser.lineno) }
+        var rule = Rule{prio: array(24, 0), file: 0}
+        // iterate through selectors: "kern.info;kern.!err;..."
+        var selectors: []str = []
+        var curSel = tok[0].clone()
+        while true {
+            var semi = -1
+            for k in 0..len(curSel) {
+                if curSel[k] == ';' {
+                    semi = k
+                    break
+                }
+            }
+            if semi < 0 {
+                append(mut &selectors, curSel.clone())
+                break
+            }
+            append(mut &selectors, curSel[0..semi].clone())
+            curSel = curSel[semi + 1..len(curSel)].clone()
+        }
+        for sel in &selectors {
+            var dot = -1
+            for k in 0..len(sel) {
+                if sel[k] == '.' {
+                    dot = k
+                    break
+                }
+            }
+            if dot < 0 { cfgErr(g, &name, parser.lineno) }
+            let facPart = sel[0..dot].clone()
+            var t = sel[dot + 1..len(sel)].clone()       // separate facility from priority
+            var negated = false
+            var single = false
+            if len(t) > 0 && t[0] == '!' {
+                negated = true
+                t = t[1..len(t)].clone()
+            }
+            if len(t) > 0 && t[0] == '=' {
+                single = true
+                t = t[1..len(t)].clone()
+            }
+            // parse priority
+            var primap = 0
+            if len(t) > 0 && t[0] == '*' {
+                primap = 0xff       // all 8 log levels enabled
+            } else {
+                let code = syslog_j.findByName(&t, &syslog_j.priorityNames())
+                if code.isNone() { cfgErr(g, &name, parser.lineno) }
+                var priority = code.unwrap()
+                if priority == syslog_j.INTERNAL_NOPRI {
+                    // ensure we take the "&= 0" branch below
+                    negated = true
+                } else {
+                    priority = 1 << priority
+                    while true {
+                        primap = primap | priority
+                        if single { break }
+                        priority = priority >> 1
+                        if priority == 0 { break }
+                    }
+                    if negated { primap = (~primap) & 0xff }
+                }
+            }
+            // parse facility
+            var facmap = 0
+            if len(facPart) > 0 && facPart[0] == '*' {
+                facmap = (1 << 24) - 1
+            } else {
+                var rest = facPart.clone()
+                while true {
+                    var comma = -1
+                    for k in 0..len(rest) {
+                        if rest[k] == ',' {
+                            comma = k
+                            break
+                        }
+                    }
+                    let one = if comma < 0 { rest.clone() } else { rest[0..comma].clone() }
+                    let code = syslog_j.findByName(&one, &syslog_j.facilityNames())
+                    if code.isNone() { cfgErr(g, &name, parser.lineno) }
+                    // "mark" is not a real facility, skip it
+                    if code.unwrap() != syslog_j.INTERNAL_MARK { facmap = facmap | (1 << ((code.unwrap() & syslog_j.LOG_FACMASK) >> 3)) }
+                    if comma < 0 { break }
+                    rest = rest[comma + 1..len(rest)].clone()
+                }
+            }
+            // merge result with previous selectors
+            for i in 0..24 {
+                if facmap & (1 << i) == 0 { continue }
+                if negated {
+                    rule.prio[i] = rule.prio[i] & primap
+                } else {
+                    rule.prio[i] = rule.prio[i] | primap
+                }
+            }
+        }
+        // check whether current file name was mentioned in previous rules or as the global logfile
+        let fname = tok[1].clone()
+        var found = -1
+        if g.files[0].path == fname {
+            found = 0
+        } else {
+            for r2 in &g.rules {
+                if g.files[r2.file].path == fname {
+                    found = r2.file
+                    break
+                }
+            }
+        }
+        if found < 0 {
+            append(mut &g.files, LogFile{path: fname.clone(), fd: -1, lastLogTime: 0, size: 0, isRegular: false})
+            found = len(g.files) - 1
+        }
+        rule.file = found
+        append(mut &g.rules, rule)
+    }
+    parser.close()
+}
+
+// ---------------------------------------------------------------- circular buffer in shared memory
+
+fn ipcsyslogCleanup(g: mut &G) {
+    if g.shmid != -1 { syslog_j.shmdt(g.shbuf) }
+    if g.shmid != -1 {
+        var nb: []byte = []
+        sys_util.shmctl(g.shmid, syslog_j.IPC_RMID, mut &nb)
+    }
+    if g.semid != -1 {
+        var nb: []byte = array(8, byte(0))
+        sys_util.semctl(g.semid, 0, syslog_j.IPC_RMID, mut &nb)
+    }
+}
+
+fn ipcsyslogInit(g: mut &G) {
+    g.shmid = sys_util.shmget(syslog_j.KEY_ID, g.shmSize, syslog_j.IPC_CREAT | 0x1a4)     // 0644
+    if g.shmid == -1 { bb.perrorMsgAndDie("shmget") }
+    let at = syslog_j.shmat(g.shmid, 0)
+    if at.isNone() { bb.perrorMsgAndDie("shmat") }
+    g.shbuf = at.unwrap()
+    for i in 0..g.shmSize { ffi.poke(g.shbuf, i, byte(0)) }
+    // shbuf->size = shm_size - offsetof(struct shbuf_ds, data) - 1; tail = 0
+    ffi.pokeI32(g.shbuf, 0, i32(g.shmSize - 8 - 1))
+    // we'll trust the OS to set initial semval to 0 (let's hope)
+    g.semid = sys_util.semget(syslog_j.KEY_ID, 2, syslog_j.IPC_CREAT | syslog_j.IPC_EXCL | 1023)
+    if g.semid == -1 {
+        if sys.errno() == sys.EEXIST {
+            g.semid = sys_util.semget(syslog_j.KEY_ID, 2, 0)
+            if g.semid != -1 { return }
+        }
+        bb.perrorMsgAndDie("semget")
+    }
+}
+
+// Write message to shared mem buffer
+fn logToShmem(g: &G, msg: &str) {
+    // SMwdn: {0, 0}, {1, 0}, {1, +1}
+    let wdn = [syslog_j.Sembuf{num: 0, op: 0, flg: 0}, syslog_j.Sembuf{num: 1, op: 0, flg: 0}, syslog_j.Sembuf{num: 1, op: 1, flg: 0}]
+    if syslog_j.semop(g.semid, &wdn) == -1 { bb.perrorMsgAndDie("SMwdn") }
+    // Circular Buffer Algorithm: tail is where to store the next syslog message; its max value is
+    // size - 1. The last byte of the buffer is never used and remains NUL.
+    let size = int(ffi.peekI32(g.shbuf, 0))
+    var off = 0
+    var remaining = len(msg) + 1          // length with NUL included
+    while true {
+        let oldTail = int(ffi.peekI32(g.shbuf, 1))
+        let newTail = oldTail + remaining
+        if newTail < size {
+            // store message, set new tail
+            for i in 0..remaining {
+                ffi.poke(g.shbuf, 8 + oldTail + i, if off + i < len(msg) { msg[off + i] } else { byte(0) })
+            }
+            ffi.pokeI32(g.shbuf, 1, i32(newTail))
+            break
+        }
+        // k == available buffer space ahead of old tail: copy what fits to the end of buffer, and repeat
+        let k = size - oldTail
+        for i in 0..k { ffi.poke(g.shbuf, 8 + oldTail + i, if off + i < len(msg) { msg[off + i] } else { byte(0) }) }
+        off += k
+        remaining -= k
+        ffi.pokeI32(g.shbuf, 1, i32(0))
+    }
+    let wup = [syslog_j.Sembuf{num: 1, op: -1, flg: syslog_j.IPC_NOWAIT}]
+    if syslog_j.semop(g.semid, &wup) == -1 { bb.perrorMsgAndDie("SMwup") }
+}
+
+// ---------------------------------------------------------------- kmsg
+
+fn kmsgInit(g: mut &G) {
+    g.kmsgfd = xio.xopen("/dev/kmsg", sys.O_WRONLY)
+    // kernel < 3.5 expects a single char printk KERN_* priority prefix, from 3.5 onwards the full
+    // syslog facility/priority format is supported
+    let rel = sys.uname().release
+    var maj = 0
+    var min = 0
+    var part = 0
+    var cur = 0
+    var have = false
+    for i in 0..len(rel) {
+        let c = rel[i]
+        if num.isDigit(c) {
+            cur = cur * 10 + int(c) - 48
+            have = true
+        } else {
+            if have {
+                if part == 0 { maj = cur } else if part == 1 { min = cur }
+                part += 1
+            }
+            have = false
+            cur = 0
+            if c != '.' || part >= 2 { break }
+        }
+    }
+    if have && part < 2 {
+        if part == 0 { maj = cur } else { min = cur }
+    }
+    g.primask = if maj < 3 || (maj == 3 && min < 5) { syslog_j.LOG_PRIMASK } else { -1 }
+}
+
+fn logToKmsg(g: &G, pri0: int, msg: &str) {
+    var pri = pri0
+    pri = pri & g.primask
+    let line = "<" + pri.toStr() + ">" + msg + "\n"
+    sys.fullWrite(g.kmsgfd, line.bytes(), len(line))
+}
+
+// ---------------------------------------------------------------- writing to files
+
+// Print a message to the log file.
+fn logLocally(g: mut &G, now0: int, msg: &str, fi: int) {
+    var now = now0
+    let n = len(msg)
+    var reopen = false
+    // fd can't be 0 (we connect fd 0 to /dev/log socket); fd is 1 if "-O -" is in use
+    if g.files[fi].fd > 1 {
+        // Reopen log files every second. This allows admin to delete the files and not worry
+        // about restarting us.
+        if now == 0 { now = sys.time() }
+        if g.files[fi].lastLogTime != now {
+            g.files[fi].lastLogTime = now
+            sys.close(g.files[fi].fd)
+            reopen = true
+        }
+    } else if g.files[fi].fd == 1 {
+        // We are logging to stdout: do nothing
+    } else {
+        if g.files[fi].path == "-" {
+            g.files[fi].fd = 1
+        } else {
+            reopen = true
+        }
+    }
+    while true {
+        if reopen {
+            reopen = false
+            let fd = sys.open3(&g.files[fi].path, sys.O_WRONLY | sys.O_CREAT | sys.O_NOCTTY | sys.O_APPEND | sys.O_NONBLOCK, 0x1b6)
+            g.files[fi].fd = fd
+            if fd < 0 {
+                // cannot open logfile? - print to /dev/console then
+                var cfd = sys.open("/dev/console", sys.O_WRONLY | sys.O_NOCTTY | sys.O_NONBLOCK)
+                if cfd < 0 { cfd = 2 }        // then stderr, dammit
+                sys.fullWrite(cfd, msg.bytes(), n)
+                if cfd != 2 { sys.close(cfd) }
+                return
+            }
+            let st = sys.fstat(fd)
+            g.files[fi].isRegular = st.isSome() && st.unwrap().isReg()
+            g.files[fi].size = if st.isSome() { st.unwrap().size } else { 0 }
+        }
+        if g.logFileSize != 0 && g.files[fi].isRegular && g.files[fi].size > g.logFileSize {
+            let path = g.files[fi].path.clone()
+            if g.logFileRotate != 0 {     // always 0..99
+                var i = g.logFileRotate - 1
+                // rename: f.8 -> f.9; f.7 -> f.8; ...
+                while true {
+                    let newFile = path + "." + i.toStr()
+                    if i == 0 { break }
+                    i -= 1
+                    let oldFile = path + "." + i.toStr()
+                    // ignore errors - file might be missing
+                    sys.rename(&oldFile, &newFile)
+                }
+                // newFile == "f.0" now
+                sys.rename(&path, &(path + ".0"))
+            }
+            // We may or may not have just renamed the file away; if F and F.0 are hardlinks, POSIX
+            // demands that rename returns 0 but does not remove F. So ensure old file is gone in any case:
+            sys.unlink(&path)
+            sys.close(g.files[fi].fd)
+            reopen = true
+            continue
+        }
+        let w = sys.fullWrite(g.files[fi].fd, msg.bytes(), n)
+        if w > 0 { g.files[fi].size += w }
+        break
+    }
+}
+
+fn parseFacPrio20(pri: int): str {
+    let cFac = syslog_j.findByVal(syslog_j.logFac(pri) << 3, &syslog_j.facilityNames())
+    if cFac.isSome() {
+        let cPri = syslog_j.findByVal(syslog_j.logPri(pri), &syslog_j.priorityNames())
+        if cPri.isSome() {
+            let s = cFac.unwrap() + "." + cPri.unwrap()
+            return if len(s) > 19 { s[0..19].clone() } else { s }       // snprintf(res20, 20, ...)
+        }
+    }
+    return "<" + pri.toStr() + ">"
+}
+
+const MONTHS: []str = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+fn two(n: int): str { return if n < 10 { "0" + n.toStr() } else { n.toStr() } }
+
+// ctime(&now) + 4, cut to 15 characters: "Jan 18 00:11:22".
+fn ctimeStamp(now: int): str {
+    let tm = sys.localtime(now)
+    return MONTHS[tm.mon] + " " + (if tm.mday < 10 { " " + tm.mday.toStr() } else { tm.mday.toStr() }) + " " +
+        two(tm.hour) + ":" + two(tm.min) + ":" + two(tm.sec)
+}
+
+// len is used only for "is there a timestamp?" check. (Some callers cheat and supply 0 when they
+// know there is no timestamp.)
+fn timestampAndLog(g: mut &G, pri: int, msg0: &str, mlen: int) {
+    var msg = msg0.clone()
+    var timestamp = ""
+    var haveTs = false
+    var now = 0
+    // Jan 18 00:11:22 msg...
+    // 01234567890123456
+    if mlen >= 16 && msg[3] == ' ' && msg[6] == ' ' && msg[9] == ':' && msg[12] == ':' && msg[15] == ' ' {
+        if g.opts & OPT_TIMESTAMP == 0 {
+            // use message timestamp
+            timestamp = msg[0..15].clone()
+            haveTs = true
+            now = 0
+        }
+        msg = msg[16..len(msg)].clone()
+    }
+    if !haveTs {
+        now = sys.time()
+        timestamp = ctimeStamp(now)
+    }
+    if g.opts & OPT_KMSG != 0 {
+        logToKmsg(g, pri, &msg)
+        return
+    }
+    var line = ""
+    if g.opts & OPT_SMALL != 0 {
+        line = timestamp + " " + msg + "\n"
+    } else {
+        let res = parseFacPrio20(pri)
+        let host = if len(g.hostname) > 64 { g.hostname[0..64].clone() } else { g.hostname.clone() }
+        line = timestamp + " " + host + " " + res + " " + msg + "\n"
+    }
+    // Log message locally (to file or shared mem)
+    var matched = false
+    let facility = syslog_j.logFac(pri)
+    let prioBit = 1 << syslog_j.logPri(pri)
+    var ri = 0
+    while ri < len(g.rules) {
+        if g.rules[ri].prio[facility] & prioBit != 0 {
+            logLocally(g, now, &line, g.rules[ri].file)
+            matched = true
+        }
+        ri += 1
+    }
+    if matched { return }
+    if syslog_j.logPri(pri) < g.logLevel {
+        if g.opts & OPT_CIRCULARLOG != 0 && !isNull(g.shbuf) {
+            logToShmem(g, &line)
+            return
+        }
+        logLocally(g, now, &line, 0)
+    }
+}
+
+fn timestampAndLogInternal(g: mut &G, msg: &str) {
+    // -L, or no -R
+    if g.opts & OPT_LOCALLOG == 0 { return }
+    timestampAndLog(g, syslog_j.LOG_SYSLOG | syslog_j.LOG_INFO, msg, 0)
+}
+
+fn isAlnum(c: byte): bool { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+// bb_strtou(buf + at, &end, 10) for the "<N>" priority: (value, end index). UINT_MAX on any error.
+type UEnd = value record { v: int; end: int }
+
+fn strtouAt(b: &[byte], at: int, stop: int): UEnd {
+    let UMAX = 0xffffffff
+    if at >= stop || !isAlnum(b[at]) { return UEnd{v: UMAX, end: at} }
+    var i = at
+    var v = 0
+    var big = false
+    while i < stop && b[i] >= '0' && b[i] <= '9' {
+        if v > 0x7fffffffffffffff / 10 - 1 { big = true } else { v = v * 10 + int(b[i]) - 48 }
+        i += 1
+    }
+    if i == at { return UEnd{v: UMAX, end: at} }              // no digits: "abc"
+    if i < stop && isAlnum(b[i]) { return UEnd{v: UMAX, end: i} }       // "1234abcg"
+    if big || v > UMAX { return UEnd{v: UMAX, end: i} }
+    return UEnd{v: v, end: i}
+}
+
+// tmpbuf[0..len] is a message buffer; there can be embedded NULs. Split messages on each of these
+// NULs, parse prio, escape control chars and log each locally.
+fn splitEscapeAndLog(g: mut &G, tmp: &[byte], total: int) {
+    var p = 0
+    while p < total {
+        var pri = syslog_j.LOG_USER | syslog_j.LOG_NOTICE
+        if tmp[p] == '<' {
+            // Parse the magic priority number
+            let r = strtouAt(tmp, p + 1, total)
+            pri = r.v
+            p = r.end
+            if p < total && tmp[p] == '>' { p += 1 }
+            if pri & ~(syslog_j.LOG_FACMASK | syslog_j.LOG_PRIMASK) != 0 { pri = syslog_j.LOG_USER | syslog_j.LOG_NOTICE }
+        }
+        var q = ""
+        while p < total {
+            var c = tmp[p]
+            p += 1
+            if c == 0 { break }
+            if c == '\n' { c = ' ' }
+            if c & 0xe0 == 0 && c != '\t' {
+                q.addByte('^')
+                c = c + 64        // c += '@': ^@, ^A, ^B...
+            }
+            q.addByte(c)
+        }
+        // Now log it
+        timestampAndLog(g, pri, &q, len(q))
+    }
+}
+
+// ---------------------------------------------------------------- sockets
+
+fn createSocket(): int {
+    // Unlink old /dev/log or object it points to. (if it exists, bind will fail)
+    var path = PATH_LOG.clone()
+    let followed = xreadlink.followSymlinks(PATH_LOG)
+    if followed.isSome() { path = followed.unwrap() }
+    sys.unlink(&path)
+    let fd = xfuncs_j.xsocket(syslog_j.AF_UNIX, syslog_j.SOCK_DGRAM, 0)
+    let addr = syslog_j.sockaddrUn(&path)
+    if syslog_j.bind(fd, &addr) < 0 { bb.perrorMsgAndDie("bind") }
+    sys.chmod(PATH_LOG, 0x1b6)      // 0666
+    return fd
+}
+
+fn monotonicSec(): int { return sys.clockGettime(sys.CLOCK_MONOTONIC).sec }
+
+fn tryToResolveRemote(rh: mut &Remote): int {
+    if len(rh.addr) == 0 {
+        let now = monotonicSec()
+        // Don't resolve name too often - DNS timeouts can be big
+        if now - rh.lastDns < DNS_WAIT_SEC { return -1 }
+        rh.lastDns = now
+        let a = xconnect_j.host2sockaddr(&rh.host, 514)
+        if a.isNone() { return -1 }
+        rh.addr = a.unwrap()
+        rh.fam = int(rh.addr[0])
+    }
+    return xfuncs_j.xsocket(rh.fam, syslog_j.SOCK_DGRAM, 0)
+}
+
+// ---------------------------------------------------------------- the daemon
+
+// SIGNALS: C installs record_signo for TERM and INT without SA_RESTART (read() fails with EINTR and
+// the loop ends), and ignores HUP. Here TERM and INT are blocked and taken through a signalfd that
+// is polled together with the socket; the reaction to a signal is onSignal.
+fn onSignal(sig: int): int { return sig }
+
+fn syslogdInit(g: mut &G, argv: &[]str): int {
+    // No non-option params
+    var a = argv.clone()
+    let o = getopt.getopt32(&a, "^m:nO:l:Sts:b:R:*LC::Df:K\0=0")
+    var opts = o.flags
+    if o.on('O') { g.files[0].path = o.arg('O').clone() }
+    // llist_pop from the option list (last given first), llist_add_to the head: command-line order
+    var hosts: []str = []
+    for h in o.list('R') { append(mut &hosts, h.clone()) }
+    for h in &hosts {
+        append(mut &g.remotes, Remote{host: h.clone(), fd: -1, lastDns: monotonicSec() - DNS_WAIT_SEC - 1, addr: [], fam: 0})
+    }
+    if o.on('l') { g.logLevel = num.xatouRange(o.arg('l'), 1, 8) }
+    if o.on('s') { g.logFileSize = num.xatouRange(o.arg('s'), 0, 0x7fffffff / 1024) * 1024 }
+    if o.on('b') { g.logFileRotate = num.xatouRange(o.arg('b'), 0, 99) }
+    if o.on('C') && len(o.arg('C')) > 0 {      // -Cn
+        g.shmSize = num.xatouRange(o.arg('C'), 4, 0x7fffffff / 1024) * 1024
+    }
+    // If they have not specified remote logging, then log locally
+    if opts & OPT_REMOTELOG == 0 { opts = opts | OPT_LOCALLOG }
+    g.opts = opts
+    parseSyslogdcfg(g, o.arg('f'), o.on('f'))
+    // Store away localhost's name before the fork
+    var hn = sys.uname().nodename
+    for i in 0..len(hn) {
+        if hn[i] == '.' {
+            hn = hn[0..i].clone()
+            break
+        }
+    }
+    g.hostname = hn
+    let fd = createSocket()
+    if opts & OPT_CIRCULARLOG != 0 { ipcsyslogInit(g) }
+    if opts & OPT_KMSG != 0 { kmsgInit(g) }
+    if opts & OPT_NOFORK == 0 { xfuncs_j.daemonize(xfuncs_j.DAEMON_CHDIR_ROOT) }
+    xio.xmoveFd(fd, 0)
+    // SIGNALS: signal_no_SA_RESTART_empty_mask(SIGTERM/SIGINT, record_signo)
+    let blk = [sys.SIGINT, sys.SIGTERM]
+    sys_util.sigprocmask(sys_util.SIG_BLOCK, &blk)
+    // SIGNALS: signal(SIGHUP, SIG_IGN)
+    sys.signalDisp(sys.SIGHUP, sys.SIG_IGN)
+    return opts
+}
+
+pub fn main(argv: []str): int {
+    var g = G{files: [LogFile{path: "/var/log/messages", fd: -1, lastLogTime: 0, size: 0, isRegular: false}],
+        logLevel: 8, logFileSize: 200 * 1024, logFileRotate: 1, shmid: -1, semid: -1, shmSize: 16 * 1024,
+        shbuf: nullPtr(), rules: [], kmsgfd: -1, primask: -1, remotes: [], hostname: "", opts: 0}
+    let opts = syslogdInit(mut &g, &argv)
+    timestampAndLogInternal(mut &g, "syslogd started: BusyBox v1.39.0.git")
+    xfuncs_j.writePidfileStdPathAndExt("syslogd")
+    let sigs = [sys.SIGINT, sys.SIGTERM]
+    let sfd = sys_util.signalfd(&sigs)
+    var gotSignal = 0
+    var lastMsg = ""
+    var haveLast = false
+    var buf: []byte = array(MAX_READ, byte(0))
+    while gotSignal == 0 {
+        // read_again:
+        var sz = 0
+        var readAgain = true
+        while readAgain {
+            readAgain = false
+            let fds = [0, sfd]
+            let evs = [sys_util.POLLIN, sys_util.POLLIN]
+            var rev = [0, 0]
+            let pr = sys_util.pollMany(&fds, &evs, -1, mut &rev)
+            if pr < 0 && sys.errno() == sys.EINTR {
+                readAgain = true
+                continue
+            }
+            if rev[1] != 0 {
+                gotSignal = onSignal(sys_util.readSignalfd(sfd))
+                break
+            }
+            sz = sys.read(0, mut &buf, MAX_READ - 1)
+            if sz < 0 {
+                if sys.errno() == sys.EINTR {
+                    readAgain = true
+                    continue
+                }
+                bb.perrorMsg("read from " + PATH_LOG)
+                break
+            }
+            // Drop trailing '\n' and NULs (typically there is one NUL)
+            while true {
+                if sz == 0 {
+                    readAgain = true
+                    break
+                }
+                // man 3 syslog says: "A trailing newline is added when needed". However, neither
+                // glibc nor uclibc do this; newline is passed verbatim, so drop it here.
+                if buf[sz - 1] != 0 && buf[sz - 1] != '\n' { break }
+                sz -= 1
+            }
+        }
+        if gotSignal != 0 { break }
+        if sz < 0 { break }
+        let msg = strFromBytes(&buf[0..sz])
+        if opts & OPT_DUP != 0 && haveLast && msg == lastMsg { continue }
+        lastMsg = msg.clone()
+        haveLast = true
+        // Stock syslogd sends it '\n'-terminated over network, mimic that.
+        // We are not modifying log messages in any way before send.
+        let wire = msg + "\n"
+        var ri = 0
+        while ri < len(g.remotes) {
+            if g.remotes[ri].fd == -1 {
+                g.remotes[ri].fd = tryToResolveRemote(mut &g.remotes[ri])
+                if g.remotes[ri].fd == -1 {
+                    ri += 1
+                    continue
+                }
+            }
+            // Send message to remote logger. On some errors, close and set fd to -1 so that
+            // DNS resolution is retried.
+            if syslog_j.sendto(g.remotes[ri].fd, wire.bytes(), syslog_j.MSG_DONTWAIT | syslog_j.MSG_NOSIGNAL, &g.remotes[ri].addr) == -1 {
+                let e = sys.errno()
+                if e == 104 || e == 107 || e == sys.EPIPE {
+                    sys.close(g.remotes[ri].fd)
+                    g.remotes[ri].fd = -1
+                    g.remotes[ri].addr = []
+                }
+            }
+            ri += 1
+        }
+        if opts & OPT_LOCALLOG != 0 { splitEscapeAndLog(mut &g, &buf, sz) }
+    }
+    timestampAndLogInternal(mut &g, "syslogd exiting")
+    xfuncs_j.removePidfileStdPathAndExt("syslogd")
+    ipcsyslogCleanup(mut &g)
+    if opts & OPT_KMSG != 0 { sys.close(g.kmsgfd) }
+    if gotSignal != 0 { run_shell.killMyselfWithSig(gotSignal) }
+    sys.exitNow(128)       // kill_myself_with_sig(0): raise(0) does nothing, _exit(128 + 0)
+}

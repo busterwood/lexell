@@ -1,0 +1,485 @@
+// sv, svc, svok: control and check services monitored by runsv (runit/sv.c).
+// applet: sv=svMain svc=svcMain svok=svokMain
+// Copyright (c) 2001-2006, Gerrit Pape. BSD-style licence (see runit/sv.c). Busyboxed by Denys Vlasenko.
+
+import "../libbb/bb"
+import "../libbb/errnoset"
+import "../libbb/getopt"
+import "../libbb/last_char_is"
+import "../libbb/num"
+import "../libbb/sys"
+import "../libbb/vfork_daemon_rexec"
+import "../libbb/xfuncs_j"
+
+const SV_DEFAULT_SERVICE_DIR: str = "/var/service"
+
+// struct globals
+var ACTS: str = ""
+var SERVICES: []str = []
+var CUR: str = ""            // *service: the service being handled
+var RC: int = 0
+// "Bernstein" time format: unix + 0x400000000000000aULL
+var TSTART: int = 0
+var TNOW: int = 0
+// svstatus_t, as read from supervise/status
+var ST_TIME: u64 = 0
+var ST_PID: int = 0          // pid_le32
+var ST_PAUSED: int = 0
+var ST_WANT: int = 0
+var ST_GOT_TERM: int = 0
+var ST_RUN_OR_FINISH: int = 0
+var ISLOG: int = 0
+
+fn fatalCannot(m1: &str): never {
+    bb.perrorMsg("fatal: can't " + m1)
+    sys.exitNow(151)
+}
+
+fn out(p: &str, m1: &str) {
+    let e = errnoset.errnoNow()
+    var s = p + CUR + (if ISLOG != 0 { "/log" } else { "" }) + ": " + m1
+    if e != 0 { s += ": " + sys.strerror(e) }
+    s += "\n"
+    bb.out(&s)         // will also flush the output
+    bb.flushAll()
+}
+
+fn fail(m1: &str) {
+    RC += 1
+    out("fail: ", m1)
+}
+
+fn failx(m1: &str) {
+    errnoset.clearErrno()
+    fail(m1)
+}
+
+fn warn(m1: &str) {
+    RC += 1
+    // "warning: <service>: <m1>\n"
+    out("warning: ", m1)
+}
+
+fn ok(m1: &str) {
+    errnoset.clearErrno()
+    out("ok: ", m1)
+}
+
+fn svstatusGet(): int {
+    var fd = sys.open("supervise/ok", sys.O_WRONLY | sys.O_NONBLOCK)
+    if fd == -1 {
+        if sys.errno() == 19 {         // ENODEV
+            if ACTS[0] == 'x' { ok("runsv not running") } else { failx("runsv not running") }
+            return 0
+        }
+        warn("can't open supervise/ok")
+        return -1
+    }
+    sys.close(fd)
+    fd = sys.open("supervise/status", sys.O_RDONLY | sys.O_NONBLOCK)
+    if fd == -1 {
+        warn("can't open supervise/status")
+        return -1
+    }
+    var b: []byte = array(20, byte(0))
+    let r = sys.read(fd, mut &b, 20)
+    sys.close(fd)
+    if r == 20 {
+        var t: u64 = 0
+        for k in 0..8 { t = (t << 8) | u64(b[k]) }
+        ST_TIME = t
+        ST_PID = int(b[12]) | (int(b[13]) << 8) | (int(b[14]) << 16) | (int(b[15]) << 24)
+        ST_PAUSED = int(b[16])
+        ST_WANT = int(b[17])
+        ST_GOT_TERM = int(b[18])
+        ST_RUN_OR_FINISH = int(b[19])
+        return 1
+    }
+    if r == -1 {
+        warn("can't read supervise/status")
+        return -1
+    }
+    errnoset.clearErrno()
+    warn("can't read supervise/status: bad format")
+    return -1
+}
+
+// (int)(a - b) of unsigned 64-bit values
+fn diffInt(a: u64, b: u64): int {
+    let d = (a -% b) & u64(0xffffffff)
+    var v = int(d)
+    if v >= 0x80000000 { v -= 0x100000000 }
+    return v
+}
+
+fn svstatusPrint(m: &str): int {
+    var normallyup = false
+    if sys.stat("down").isNone() {
+        if sys.errno() != sys.ENOENT {
+            bb.perrorMsg("warning: can't stat " + CUR + "/down")
+            return 0
+        }
+        normallyup = true
+    }
+    var pid = ST_PID
+    if pid >= 0x80000000 { pid -= 0x100000000 }
+    let timestamp = ST_TIME
+    var s = ""
+    if ST_RUN_OR_FINISH == 0 { s += "down: " }
+    if ST_RUN_OR_FINISH == 1 { s += "run: " }
+    if ST_RUN_OR_FINISH == 2 { s += "finish: " }
+    s += m + ": "
+    if ST_RUN_OR_FINISH != 0 { s += "(pid " + pid.toStr() + ") " }
+    let diff = diffInt(u64(TNOW), timestamp)
+    s += (if diff < 0 { 0 } else { diff }).toStr() + "s"
+    if ST_PID != 0 {
+        if !normallyup { s += ", normally down" }
+        if ST_PAUSED != 0 { s += ", paused" }
+        if ST_WANT == int('d') { s += ", want down" }
+        if ST_GOT_TERM != 0 { s += ", got TERM" }
+    } else {
+        if normallyup { s += ", normally up" }
+        if ST_WANT == int('u') { s += ", want up" }
+    }
+    bb.out(&s)
+    return if ST_PID != 0 { 1 } else { 2 }
+}
+
+fn status(unused: &str): int {
+    if svstatusGet() <= 0 { return 0 }
+    var r = svstatusPrint(&CUR.clone())
+    ISLOG = 1
+    if sys.chdir("log") == -1 {
+        if sys.errno() != sys.ENOENT {
+            bb.out("; ")
+            warn("can't change directory")
+        } else {
+            bb.out("\n")
+            bb.flushAll()
+        }
+    } else {
+        bb.out("; ")
+        if svstatusGet() != 0 {
+            r = svstatusPrint("log")
+            bb.out("\n")
+            bb.flushAll()
+        }
+    }
+    ISLOG = 0
+    return r
+}
+
+fn checkscript(): int {
+    if sys.stat("check").isNone() {
+        if sys.errno() == sys.ENOENT { return 1 }
+        bb.perrorMsg("warning: can't stat " + CUR + "/check")
+        return 0
+    }
+    // if (!(s.st_mode & S_IXUSR)) return 1;
+    let pid = vfork_daemon_rexec.spawn(&["./check"])
+    if pid <= 0 {
+        errnoset.setErrno(vfork_daemon_rexec.spawnErrno())
+        bb.perrorMsg("warning: can't run child " + CUR + "/check")
+        return 0
+    }
+    let w = vfork_daemon_rexec.safeWaitpid(pid, 0)
+    if w.pid == -1 {
+        bb.perrorMsg("warning: can't wait for child " + CUR + "/check")
+        return 0
+    }
+    return if sys.wexitstatus(w.status) == 0 { 1 } else { 0 }
+}
+
+fn check(a: &str): int {
+    let r = svstatusGet()
+    if r == -1 { return -1 }
+    for k in 0..len(a) {
+        let c = a[k]
+        if r == 0 {
+            if c == 'x' { return 1 }
+            return -1
+        }
+        let pidLe32 = ST_PID
+        if c == 'x' {
+            return 0
+        } else if c == 'u' {
+            if pidLe32 == 0 || ST_RUN_OR_FINISH != 1 { return 0 }
+            if checkscript() == 0 { return 0 }
+        } else if c == 'd' {
+            if pidLe32 != 0 || ST_RUN_OR_FINISH != 0 { return 0 }
+        } else if c == 'C' {
+            if pidLe32 != 0 && checkscript() == 0 { return 0 }
+        } else if c == 't' || c == 'k' {
+            if pidLe32 == 0 && ST_WANT == int('d') { continue }
+            if u64(TSTART) > ST_TIME || pidLe32 == 0 || ST_GOT_TERM != 0 || checkscript() == 0 { return 0 }
+        } else if c == 'o' {
+            if (pidLe32 == 0 && u64(TSTART) > ST_TIME) || (pidLe32 != 0 && ST_WANT != int('d')) { return 0 }
+        } else if c == 'p' {
+            if pidLe32 != 0 && ST_PAUSED == 0 { return 0 }
+        } else if c == 'c' {
+            if pidLe32 != 0 && ST_PAUSED != 0 { return 0 }
+        }
+    }
+    bb.out("ok: ")
+    svstatusPrint(&CUR.clone())
+    bb.out("\n")
+    bb.flushAll()
+    return 1
+}
+
+fn control(a: &str): int {
+    if svstatusGet() <= 0 { return -1 }
+    if ST_WANT == int(a[0]) && (a[0] != 'd' || ST_GOT_TERM == 1) { return 0 }
+    let fd = sys.open("supervise/control", sys.O_WRONLY | sys.O_NONBLOCK)
+    if fd == -1 {
+        if sys.errno() != 19 {         // ENODEV
+            warn("can't open supervise/control")
+        } else {
+            if a[0] == 'x' { ok("runsv not running") } else { failx("runsv not running") }
+        }
+        return -1
+    }
+    let l = len(a)
+    let r = sys.safeWrite(fd, a.bytes(), l)
+    sys.close(fd)
+    if r != l {
+        warn("can't write to supervise/control")
+        return -1
+    }
+    return 1
+}
+
+// The argv of sv(): ["sv", ACTION, SERVICE...] after option parsing (argv0 and options skipped by the caller).
+fn sv(argv0: &[]str): int {
+    // need to zero out, svc calls sv() repeatedly
+    ACTS = ""
+    SERVICES = []
+    CUR = ""
+    RC = 0
+    TSTART = 0
+    TNOW = 0
+    ST_TIME = 0
+    ST_PID = 0
+    ST_PAUSED = 0
+    ST_WANT = 0
+    ST_GOT_TERM = 0
+    ST_RUN_OR_FINISH = 0
+    ISLOG = 0
+
+    var varservice = SV_DEFAULT_SERVICE_DIR
+    var waitsec = 7
+    var kll = false
+    bb.setRetval(100)
+    match sys.getenv("SVDIR") {
+        Some(x) { varservice = x }
+        None {}
+    }
+    match sys.getenv("SVWAIT") {
+        Some(x) { waitsec = num.xatou(&x) }
+        None {}
+    }
+    let o = getopt.getopt32(argv0, "^w:+v\0vv")
+    if o.on('w') { waitsec = o.num('w') }
+    let verbose = o.count('v')
+    var args = o.argv.clone()
+    if len(args) < 2 { bb.showUsage() }       // !action || !*argv
+    var action = args[0].clone()
+    // cbk: 0 none, 1 check; act: 0 none, 1 control, 2 status
+    var act = 1
+    var cbk = 1
+    var acts = "s"
+    let a0 = action[0]
+    var simple = false         // reached the "u d o p h a i k q 1 2" group
+    var matched = false
+    if a0 == 'x' || a0 == 'e' {
+        acts = "x"
+        if verbose == 0 { cbk = 0 }
+        matched = true
+    } else if a0 == 'X' || a0 == 'E' {
+        acts = "x"
+        kll = true
+        matched = true
+    } else if a0 == 'D' {
+        acts = "d"
+        kll = true
+        matched = true
+    } else if a0 == 'T' {
+        acts = "tc"
+        kll = true
+        matched = true
+    }
+    if !matched && a0 == 't' {
+        if action == "try-restart" {
+            acts = "tc"
+            matched = true
+        }
+    }
+    if !matched && (a0 == 't' || a0 == 'c') {
+        if action == "check" {
+            act = 0
+            acts = "C"
+            matched = true
+        }
+    }
+    if !matched && (a0 == 't' || a0 == 'c' || a0 == 'u' || a0 == 'd' || a0 == 'o' || a0 == 'p' || a0 == 'h' ||
+        a0 == 'a' || a0 == 'i' || a0 == 'k' || a0 == 'q' || a0 == '1' || a0 == '2') {
+        acts = strFromBytes(&[a0])
+        if verbose == 0 { cbk = 0 }
+        simple = true
+        matched = true
+    }
+    if !matched && a0 == 's' {
+        matched = true
+        if action == "shutdown" {
+            acts = "x"
+        } else if action == "start" {
+            acts = "u"
+        } else if action == "stop" {
+            acts = "d"
+        } else {
+            // "status"
+            act = 2
+            cbk = 0
+        }
+    }
+    if !matched && a0 == 'r' {
+        matched = true
+        if action == "restart" {
+            acts = "tcu"
+        } else if action == "reload" {
+            acts = "h"
+        } else {
+            bb.showUsage()
+        }
+    }
+    if !matched && a0 == 'f' {
+        if action == "force-reload" {
+            acts = "tc"
+            kll = true
+            matched = true
+        } else if action == "force-restart" {
+            acts = "tcu"
+            kll = true
+            matched = true
+        } else if action == "force-shutdown" {
+            acts = "x"
+            kll = true
+            matched = true
+        } else if action == "force-stop" {
+            acts = "d"
+            kll = true
+            matched = true
+        }
+    }
+    if !matched { bb.showUsage() }
+    ACTS = acts.clone()
+
+    TNOW = sys.time() + 0x400000000000000a
+    TSTART = TNOW
+    let curdir = sys.open(".", sys.O_RDONLY | sys.O_NONBLOCK)
+    if curdir == -1 { fatalCannot("open current directory") }
+
+    var service: []str = []
+    for i in 1..len(args) { append(mut &service, args[i].clone()) }
+    var dead: []bool = array(len(service), false)
+    for i in 0..len(service) {
+        let x = service[i].clone()
+        CUR = x.clone()
+        var failed = false
+        if x[0] != '/' && x[0] != '.' && last_char_is.lastCharIs(&x, byte('/')) < 0 {
+            if sys.chdir(&varservice) == -1 { failed = true }
+        }
+        if !failed && sys.chdir(&x) == -1 { failed = true }
+        if failed {
+            fail("can't change to service directory")
+            dead[i] = true
+        } else if act != 0 {
+            let r = if act == 1 { control(&acts) } else { status(&acts) }
+            if r == -1 { dead[i] = true }
+        }
+        if sys.fchdir(curdir) == -1 { fatalCannot("change to original directory") }
+    }
+    if cbk != 0 {
+        while true {
+            let diff = TNOW - TSTART
+            var wantExit = true
+            for i in 0..len(service) {
+                if dead[i] { continue }
+                let x = service[i].clone()
+                CUR = x.clone()
+                var failed = false
+                if x[0] != '/' && x[0] != '.' {
+                    if sys.chdir(&varservice) == -1 { failed = true }
+                }
+                if !failed && sys.chdir(&x) == -1 { failed = true }
+                if failed {
+                    fail("can't change to service directory")
+                    dead[i] = true
+                } else if check(&acts) != 0 {
+                    dead[i] = true
+                } else {
+                    wantExit = false
+                    if diff >= waitsec {
+                        bb.out(if kll { "kill: " } else { "timeout: " })
+                        if svstatusGet() > 0 {
+                            svstatusPrint(&x)
+                            RC += 1
+                        }
+                        bb.out("\n")
+                        bb.flushAll()
+                        if kll { control("k") }
+                        dead[i] = true
+                    }
+                }
+                if sys.fchdir(curdir) == -1 { fatalCannot("change to original directory") }
+            }
+            if wantExit { break }
+            sys.nanosleep(0, 420000000)
+            TNOW = sys.time() + 0x400000000000000a
+        }
+    }
+    return if RC > 99 { 99 } else { RC }
+}
+
+pub fn svMain(argv: []str): int {
+    return sv(&argv)
+}
+
+pub fn svcMain(argv: []str): int {
+    let optstring = "udopchaitkx"
+    let o = getopt.getopt32(&argv, "udopchaitkx")
+    if len(o.argv) == 0 || o.flags == 0 { bb.showUsage() }
+    var opts = o.flags
+    var i = 0
+    while true {
+        if opts & 1 != 0 {
+            // C builds argv = {"sv", command, ["--",] services...} in place
+            var a: []str = ["sv", strFromBytes(&[optstring[i]])]
+            if o.optind > 2 { append(mut &a, "--") }
+            for s in &o.argv { append(mut &a, s.clone()) }
+            let r = sv(&a)
+            if r != 0 { return 1 }
+        }
+        i += 1
+        opts = opts >> 1
+        if opts == 0 { break }
+    }
+    return 0
+}
+
+pub fn svokMain(argv: []str): int {
+    if len(argv) < 2 { bb.showUsage() }
+    let dir = argv[1].clone()
+    bb.setRetval(111)
+    // daemontools has no concept of "default service dir", runit does.
+    // Let's act as runit.
+    if dir[0] != '/' && dir[0] != '.' && last_char_is.lastCharIs(&dir, byte('/')) < 0 {
+        xfuncs_j.xchdir(SV_DEFAULT_SERVICE_DIR)
+    }
+    xfuncs_j.xchdir(&dir)
+    if sys.open("supervise/ok", sys.O_WRONLY) < 0 {
+        if sys.errno() == sys.ENOENT || sys.errno() == 6 { return 100 }      // ENXIO
+        bb.perrorMsgAndDie("can't open 'supervise/ok'")
+    }
+    return 0
+}

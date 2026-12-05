@@ -11,14 +11,17 @@
 | base64 | coreutils/uudecode.c |  | 33/33 |  |
 | basename | coreutils/basename.c | 2/2 | 20/20 |  |
 | bc | miscutils/bc.c | 69/69 | 274/274 | 21/21 |
+| blkid | util-linux/blkid.c, util-linux/volume_id/*.c | 3/3 | 68/68 (random ids masked; synthetic images, truncation sweeps, 1500 seeded mutations) |  |
 | bunzip2 | archival/bbunzip.c | 12/12 (+5 bzcat) | 44/44 (with bzcat) |  |
 | bzcat | archival/bbunzip.c | 5/5 | in bunzip2 cases |  |
 | bzip2 | archival/bzip2.c | no upstream tests | 61/61 | 4/4 |
 | cal | util-linux/cal.c | 1/1 | 33/33 |  |
 | cat | coreutils/cat.c | 6/6 | 17/17 | 1/1 |
+| chattr | e2fsprogs/chattr.c | no upstream tests | 41/41 | n/a |
 | chgrp | coreutils/chgrp.c | n/a | 16/16 |  |
 | chmod | coreutils/chmod.c | n/a | 40/40 |  |
 | chown | coreutils/chown.c | n/a | 26/26 |  |
+| chpst | runit/chpst.c | no upstream tests | 84/84 (also covers envdir, envuidgid, setuidgid, softlimit) |  |
 | chroot | coreutils/chroot.c | n/a | 27/27 |  |
 | chrt | util-linux/chrt.c | - | 35/35 (RT policies fail with EPERM in the user namespace on both sides) |  |
 | cksum | coreutils/cksum.c |  | 16/16 |  |
@@ -27,6 +30,7 @@
 | cp | coreutils/cp.c | 30/30 | 98/98 | 6/6 |
 | cpio | archival/cpio.c | 8/9 + 1 skipped (hardlinks listing fails on the reference too) | 115/115 | |
 | crc32 | coreutils/cksum.c |  | 16/16 |  |
+| crond | miscutils/crond.c | no upstream tests | 24/24 (jobs fire at a minute boundary; the hourly rescan and the time-jump branch are not reachable) | n/a |
 | crontab | miscutils/crontab.c | - | 30/30 (the -e editor path stops at initgroups: EPERM in the harness namespace, on both sides) |  |
 | cttyhack | shell/cttyhack.c | n/a | 11/11 |  |
 | cut | coreutils/cut.c | 46/46 | 61/61 |  |
@@ -44,16 +48,22 @@
 | ed | editors/ed.c | 2/2 | 153/153 | 26/26 |
 | egrep | findutils/grep.c | | (see grep) | |
 | env | coreutils/env.c |  | 38/38 | 3/3 |
+| envdir | runit/chpst.c | no upstream tests | in chpst cases |  |
+| envuidgid | runit/chpst.c | no upstream tests | in chpst cases |  |
 | expand | coreutils/expand.c | 2/2 | 41/41 |  |
 | expr | coreutils/expr.c | 2/2 | 52/52 |  |
 | factor | coreutils/factor.c | 13/13 | 27/27 |  |
 | fallocate | util-linux/fallocate.c | - | 22/22 |  |
 | false | coreutils/false.c | 2/2 | 1/1 | |
+| fatattr | util-linux/fatattr.c | no upstream tests | 15/15 (error paths only: the FAT ioctls need a mounted FAT) | n/a |
+| fdisk | util-linux/fdisk.c | 1/1 | 107/108 (+1 skip: the C crashes past ptes[60]) | 15/15 |
 | fgrep | findutils/grep.c | | (see grep) | |
 | find | findutils/find.c | 13/13 | 113/113 | 3/3 |
+| findfs | util-linux/findfs.c | no upstream tests | 6/6 (no block devices in a user namespace: only /dev pass-through, usage, failures) |  |
 | flock | util-linux/flock.c | - | 26/26 | 4/4 |
 | fold | coreutils/fold.c | 4/4 | 32/32 |  |
 | free | procps/free.c |  | 26/26 |  |
+| fsck.minix | util-linux/fsck_minix.c | no upstream tests | 174/174 | 30/30 |
 | fsync | coreutils/sync.c | n/a | 21/21 |  |
 | ftpd | networking/ftpd.c | - | 103/103 | - |
 | ftpget | networking/ftpgetput.c | n/a | 39/39 |  |
@@ -82,13 +92,17 @@
 | kill | procps/kill.c |  | 54/54 |  |
 | killall | procps/kill.c |  | 38/38 |  |
 | killall5 | procps/kill.c |  | 23/23 |  |
+| klogd | sysklogd/klogd.c | no upstream tests | 5/5 (error path only: reading the kernel log needs CAP_SYSLOG) | n/a |
 | last | util-linux/last_fancy.c | - | 20/20 |  |
 | link | coreutils/link.c | n/a | 10/10 |  |
 | linux32 | util-linux/setarch.c | - | in setarch cases |  |
 | linux64 | util-linux/setarch.c | - | in setarch cases |  |
 | ln | coreutils/ln.c | 6/6 | 36/36 | n/a |
+| logger | sysklogd/logger.c | no upstream tests | 22/22 | n/a |
 | logname | coreutils/logname.c | n/a | 8/8 |  |
+| logread | sysklogd/logread.c | no upstream tests | 9/9 | n/a |
 | ls | coreutils/ls.c | 9/9 | 235/235 | 18/18 |
+| lsattr | e2fsprogs/lsattr.c | no upstream tests | 21/21 | n/a |
 | lsblk | util-linux/lsblk.c | - | 19/19 |  |
 | lsof | procps/lsof.c |  | 11/11 |  |
 | lspci | util-linux/lspci.c | - | 14/14 |  |
@@ -96,12 +110,19 @@
 | lzcat | archival/bbunzip.c | in unlzma | in unlzma cases |  |
 | lzma | archival/bbunzip.c | in unlzma | in unlzma cases |  |
 | lzop | archival/lzop.c | 3/3 | 99/99 | |
+| makemime | mailutils/makemime.c | no upstream tests | 11/11 | n/a |
 | man | miscutils/man.c | - | 34/34, tmux 6/6 |  |
 | md5sum | coreutils/md5_sha1_sum.c | 3/3 | 28/28 |  |
 | mesg | util-linux/mesg.c | - | 7/7 | 4/4 |
 | mkdir | coreutils/mkdir.c | 2/2 | 33/33 |  |
+| mkdosfs | util-linux/mkfs_vfat.c | in mkfs.vfat | in mkfs.vfat cases |  |
+| mke2fs | util-linux/mkfs_ext2.c | no upstream tests | in mkfs.ext2 cases |  |
 | mkfifo | coreutils/mkfifo.c | n/a | 16/16 |  |
+| mkfs.ext2 | util-linux/mkfs_ext2.c | no upstream tests | 81/81 (time, UUID, hash seed masked) |  |
+| mkfs.minix | util-linux/mkfs_minix.c | 1/1 | 45/45 + 1 skipped (the reference crashes) |  |
+| mkfs.vfat | util-linux/mkfs_vfat.c | 10/10 (with the port's blkid) | 220/220 (volume ID masked) |  |
 | mknod | coreutils/mknod.c | n/a | 18/18 |  |
+| mkswap | util-linux/mkswap.c | no upstream tests | 30/30 (UUID zeroed in the image before comparing) |  |
 | mktemp | coreutils/mktemp.c | n/a | 32/32 |  |
 | mountpoint | util-linux/mountpoint.c | - | 24/24 |  |
 | mpstat | procps/mpstat.c |  | 36/36 |  |
@@ -125,6 +146,7 @@
 | pipe_progress | debianutils/pipe_progress.c | - | 10/10 |  |
 | pkill | procps/pgrep.c |  | 37/37 |  |
 | pmap | procps/pmap.c |  | 19/19 |  |
+| popmaildir | mailutils/popmaildir.c | no upstream tests | 14/14 | 4/4 (prompts, ctrl-c, end of file) |
 | printenv | coreutils/printenv.c |  | 17/17 |  |
 | printf | coreutils/printf.c | 25/25 | 70/70 |  |
 | ps | procps/ps.c |  | 49/49 | 4/4 |
@@ -133,6 +155,7 @@
 | pwdx | procps/pwdx.c |  | 14/14 |  |
 | readlink | coreutils/readlink.c | 6/6 | 26/26 |  |
 | realpath | coreutils/realpath.c | 10/10 | 19/19 |  |
+| reformime | mailutils/reformime.c | no upstream tests | 14/14 (a file name with a slash in a part aborts the C: not reproduced, not tested) | n/a |
 | renice | util-linux/renice.c | - | 25/25 |  |
 | rev | util-linux/rev.c | 4/4 | 23/23 | |
 | rm | coreutils/rm.c | 1/1 | 39/39 | 4/4 |
@@ -140,12 +163,16 @@
 | rpm | archival/rpm.c | none upstream | 45/45 | |
 | rpm2cpio | archival/rpm.c | none upstream | 16/16 | |
 | run-parts | debianutils/run_parts.c | - | 33/33 |  |
+| runsv | runit/runsv.c | no upstream tests | 29/29 |  |
+| runsvdir | runit/runsvdir.c | no upstream tests | 13/13 |  |
 | script | util-linux/script.c | - | 33/33, tmux 7/7 |  |
 | scriptreplay | util-linux/scriptreplay.c | - | 21/21 |  |
 | sed | editors/sed.c | 93/96 (the 3 failures are known bugs and fail in the reference too) | 250/250 | 4/4 |
+| sendmail | mailutils/sendmail.c | no upstream tests | 20/20 (a helper that dies is reported as "helper exited (N)"; the C races that against "NOOP failed") | n/a |
 | seq | coreutils/seq.c | 25/25 | 44/44 |  |
 | setarch | util-linux/setarch.c | - | 19/19 (with linux32, linux64) |  |
 | setsid | util-linux/setsid.c | - | 10/10 |  |
+| setuidgid | runit/chpst.c | no upstream tests | in chpst cases |  |
 | sh | shell/ash.c | (as ash) | 21/21 | (as ash) |
 | sha1sum | coreutils/md5_sha1_sum.c | 6/6 | 28/28 |  |
 | sha256sum | coreutils/md5_sha1_sum.c | 2/2 | 28/28 |  |
@@ -156,6 +183,7 @@
 | shuf | coreutils/shuf.c |  | 29/29 |  |
 | sleep | coreutils/sleep.c |  | 31/31 | 4/4 |
 | smemcap | procps/smemcap.c |  | 10/10 |  |
+| softlimit | runit/chpst.c | no upstream tests | in chpst cases |  |
 | sort | coreutils/sort.c | 26/26 | 80/80 |  |
 | split | coreutils/split.c | n/a | 80/80 |  |
 | start-stop-daemon | debianutils/start_stop_daemon.c | - | 52/52 |  |
@@ -163,8 +191,13 @@
 | strings | miscutils/strings.c | 1/1 | 36/36 | |
 | stty | coreutils/stty.c | - | 189/189 | 10/10 |
 | sum | coreutils/sum.c | 3/3 | 18/18 |  |
+| sv | runit/sv.c | no upstream tests | 22/22 |  |
+| svc | runit/sv.c | no upstream tests | 9/9 |  |
+| svlogd | runit/svlogd.c | no upstream tests | 51/51 |  |
+| svok | runit/sv.c | no upstream tests | 9/9 |  |
 | sync | coreutils/sync.c | n/a | 24/24 |  |
 | sysctl | procps/sysctl.c |  | 56/56 |  |
+| syslogd | sysklogd/syslogd.c | no upstream tests | 33/33 | n/a |
 | tac | coreutils/tac.c |  | 19/19 |  |
 | tail | coreutils/tail.c | 4/4 | 62/62 | 4/4 |
 | tar | archival/tar.c | 31/33 with the uudecode shim (read-only dir fails on the reference too; "Symlink attack" differs only by GNU ls vs BusyBox ls error text) | 147/147 | |

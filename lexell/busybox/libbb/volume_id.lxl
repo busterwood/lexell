@@ -1,0 +1,1175 @@
+// volume_id: util-linux/volume_id/*.c and get_devname.c (the filesystem probers of blkid, findfs).
+// TODO dedupe: util-linux/volume_id/volume_id.c (another branch may have the same file)
+// volume_id - reads filesystem label and uuid. Copyright (C) 2005 Kay Sievers (LGPL 2.1+).
+//
+// All of the C state (label, uuid, type) lives in the record V; a prober that fails after it set
+// the uuid leaves the uuid set (exfat does), as in the C.
+
+import "./bb"
+import "./hash_md5_sha"
+import "./recursive_action"
+import "./sys"
+import "./uuid"
+
+pub const VOLUME_ID_LABEL_SIZE: int = 64
+pub const VOLUME_ID_UUID_SIZE: int = 36
+const SB_BUFFER_SIZE: int = 0x11000
+const SEEK_BUFFER_SIZE: int = 0x10000
+const UNKNOWN_SIZE: int = 0xffffffff
+
+const UUID_DOS: int = 0
+const UUID_NTFS: int = 1
+const UUID_DCE: int = 2
+const UUID_DCE_STRING: int = 3
+const LE: int = 0
+const BE: int = 1
+
+pub type V = record {
+    fd: int
+    sbbuf: []byte
+    sbbufLen: int
+    seekbuf: []byte
+    seekOff: int
+    seekLen: int
+    knownSize: int
+    label: str
+    uuid: str
+    typ: str
+}
+
+pub type CacheEntry = record {
+    device: str
+    label: str
+    uuid: str
+    typ: str
+}
+
+pub type Cache = record {
+    ents: []CacheEntry
+}
+
+pub fn newCache(): Cache { return Cache{ents: []} }
+
+// ---------------------------------------------------------------- little helpers
+
+fn le16(b: &[byte], at: int): int { return int(b[at]) | (int(b[at + 1]) << 8) }
+fn le32(b: &[byte], at: int): int { return le16(b, at) | (le16(b, at + 2) << 16) }
+fn le64(b: &[byte], at: int): int { return le32(b, at) | (le32(b, at + 4) << 32) }
+fn be16(b: &[byte], at: int): int { return (int(b[at]) << 8) | int(b[at + 1]) }
+fn be32(b: &[byte], at: int): int { return (be16(b, at) << 16) | be16(b, at + 2) }
+
+// memcmp(b + at, s, len(s)) == 0
+fn eq(b: &[byte], at: int, s: &str): bool {
+    if at < 0 || at + len(s) > len(b) { return false }
+    for i in 0..len(s) { if b[at + i] != s[i] { return false } }
+    return true
+}
+
+fn sub(b: &[byte], at: int, n: int): []byte {
+    var r: []byte = array(n, byte(0))
+    for i in 0..n { if at + i < len(b) { r[i] = b[at + i] } }
+    return r
+}
+
+// ---------------------------------------------------------------- util.c
+
+fn popcnt32(v0: int): int {
+    var v = v0 & 0xffffffff
+    var n = 0
+    while v != 0 {
+        n += int(v & 1)
+        v = v >> 1
+    }
+    return n
+}
+
+fn goodBlocksize512(blksz: int): int {
+    if blksz < 512 { return 0 }
+    if (blksz & (blksz - 1)) != 0 { return 0 }
+    return popcnt32(blksz - 1)
+}
+
+fn goodBlocksize512To4k(blksz: int): int {
+    let bitshift = goodBlocksize512(blksz)
+    return if bitshift <= 12 { bitshift } else { 0 }
+}
+
+// volume_id_set_unicode16: UTF-16 to UTF-8 into a buffer of size len (a NUL included)
+fn unicode16(buf: &[byte], endianess: int, count: int, size: int): str {
+    var s = ""
+    var j = 0
+    var i = 0
+    while i + 2 <= count {
+        var c = if endianess == LE { (int(buf[i + 1]) << 8) | int(buf[i]) } else { (int(buf[i]) << 8) | int(buf[i + 1]) }
+        if c == 0 { break }
+        if j + 1 >= size { break }
+        if c < 0x80 {
+            // 0xxxxxxx
+        } else {
+            var topbits = 0xc0
+            if j + 2 >= size { break }
+            if c < 0x800 {
+                // 110yyyxx 10xxxxxx
+            } else {
+                if j + 3 >= size { break }
+                // 1110yyyy 10yyyyxx 10xxxxxx
+                s.addByte(byte((0xe0 | (c >> 12)) & 255))
+                j += 1
+                topbits = 0x80
+            }
+            s.addByte(byte((topbits | ((c >> 6) & 0x3f)) & 255))
+            j += 1
+            c = 0x80 | (c & 0x3f)
+        }
+        s.addByte(byte(c & 255))
+        j += 1
+        i += 2
+    }
+    return s
+}
+
+fn isSpaceC(c: int): bool { return c == 32 || (c >= 9 && c <= 13) }
+
+fn setLabelString(id: mut &V, buf: &[byte], count0: int) {
+    var count = count0
+    if count > VOLUME_ID_LABEL_SIZE { count = VOLUME_ID_LABEL_SIZE }
+    // the string up to the first NUL, trailing whitespace removed
+    var n = 0
+    while n < count && n < len(buf) && buf[n] != byte(0) { n += 1 }
+    while n > 0 && isSpaceC(int(buf[n - 1])) { n -= 1 }
+    id.label = strFromBytes(&buf[0..n])
+}
+
+fn setLabelUnicode16(id: mut &V, buf: &[byte], endianess: int, count: int) {
+    id.label = unicode16(buf, endianess, count, VOLUME_ID_LABEL_SIZE + 1)
+}
+
+fn hex2u(b: int): str {
+    let d = "0123456789ABCDEF"
+    var s = ""
+    s.addByte(d[(b >> 4) & 15])
+    s.addByte(d[b & 15])
+    return s
+}
+
+fn setUuid(id: mut &V, buf: &[byte], format: int) {
+    let count = if format == UUID_DCE_STRING { VOLUME_ID_UUID_SIZE } else { 4 << format }
+    var any = false
+    for i in 0..count { if buf[i] != byte(0) { any = true } }
+    if !any { return }       // all bytes are zero, leave it empty ("")
+    if format == UUID_DOS {
+        id.uuid = hex2u(int(buf[3])) + hex2u(int(buf[2])) + "-" + hex2u(int(buf[1])) + hex2u(int(buf[0]))
+    } else if format == UUID_NTFS {
+        var s = ""
+        var i = 7
+        while i >= 0 {
+            s = s + hex2u(int(buf[i]))
+            i -= 1
+        }
+        id.uuid = s
+    } else if format == UUID_DCE {
+        id.uuid = uuid.formatUuidDCE37Chars(&buf[0..16])
+    } else {
+        // memcpy(id->uuid, buf, count): up to the first NUL when read as a C string
+        var n = 0
+        while n < count && buf[n] != byte(0) { n += 1 }
+        id.uuid = strFromBytes(&buf[0..n])
+    }
+}
+
+// volume_id_get_buffer, with its caches and its quirks:
+//  - a request inside the first SB_BUFFER_SIZE bytes is served from sbbuf, which always holds the device
+//    from offset 0. When it must grow (off+len > sbbuf_len) the C reads [0, off+len) and then returns
+//    the START of sbbuf, not sbbuf+off: the prober sees the bytes at offset 0.
+//  - a short read records known_size and later requests past it fail at once.
+//  - the seek buffer holds one read of up to SEEK_BUFFER_SIZE at any offset.
+// extra: how many bytes past the requested length the caller may look at (the C reads past the end
+// of the struct it asked for in sysv's xenix probe); they are the neighbouring buffer bytes.
+fn gbx(id: mut &V, off: int, n: int, extra: int): Option[[]byte] {
+    if off < 0 || n < 0 { return None }
+    if id.knownSize != UNKNOWN_SIZE && id.knownSize < off + n { return None }
+    if off + n <= SB_BUFFER_SIZE {
+        if len(id.sbbuf) == 0 { id.sbbuf = array(SB_BUFFER_SIZE, byte(0)) }
+        let total = off + n
+        var start = off
+        if total > id.sbbufLen {
+            // read [0, total) into sbbuf
+            id.sbbufLen = total
+            var tmp: []byte = array(total, byte(0))
+            var got = 0
+            if sys.lseek(id.fd, 0, sys.SEEK_SET) == 0 { got = sys.fullRead(id.fd, mut &tmp, total) }
+            if got < 0 { got = 0 }
+            for i in 0..got { id.sbbuf[i] = tmp[i] }
+            if got != total {
+                // The image is definitely no more than got bytes large
+                if got < UNKNOWN_SIZE { id.knownSize = got }
+                id.sbbufLen = got
+                return None
+            }
+            start = 0           // the quirk: the pointer returned is sbbuf itself
+        }
+        var r: []byte = array(n + extra, byte(0))
+        for i in 0..(n + extra) { if start + i < SB_BUFFER_SIZE { r[i] = id.sbbuf[start + i] } }
+        return Some(r)
+    }
+    if n > SEEK_BUFFER_SIZE { return None }
+    if off >= id.seekOff && off + n <= id.seekOff + id.seekLen {
+        let so = off - id.seekOff
+        var r: []byte = array(n + extra, byte(0))
+        for i in 0..(n + extra) { if so + i < len(id.seekbuf) { r[i] = id.seekbuf[so + i] } }
+        return Some(r)
+    }
+    id.seekOff = off
+    id.seekLen = n
+    var tmp: []byte = array(n, byte(0))
+    var got = 0
+    if sys.lseek(id.fd, off, sys.SEEK_SET) == off { got = sys.fullRead(id.fd, mut &tmp, n) }
+    if got < 0 { got = 0 }
+    id.seekbuf = sub(&tmp, 0, n)
+    if got != n {
+        let e = off + got
+        if e < UNKNOWN_SIZE { id.knownSize = e }
+        id.seekLen = got
+        return None
+    }
+    var r: []byte = array(n + extra, byte(0))
+    for i in 0..n { r[i] = tmp[i] }
+    return Some(r)
+}
+
+fn gb(id: mut &V, off: int, n: int): Option[[]byte] { return gbx(mut &id, off, n, 0) }
+
+fn setType(id: mut &V, t: &str) { id.typ = t.clone() }
+
+// ---------------------------------------------------------------- probers
+
+fn probeLinuxRaid(id: mut &V, size: int): int {
+    if size < 0x10000 { return -1 }
+    let sboff = (size & ~(0x10000 - 1)) - 0x10000
+    let r = gb(mut &id, sboff, 0x800)
+    if r.isNone() { return -1 }
+    let mdp = r.unwrap()
+    if le32(&mdp, 0) != 0xa92b4efc { return -1 }
+    var u: []byte = array(16, byte(0))
+    for i in 0..4 { u[i] = mdp[20 + i] }              // set_uuid0
+    for i in 0..12 { u[4 + i] = mdp[52 + i] }         // set_uuid1..3
+    setUuid(mut &id, &u, UUID_DCE)
+    setType(mut &id, "linux_raid_member")
+    return 0
+}
+
+fn probeLuks(id: mut &V): int {
+    let r = gb(mut &id, 0, 592)
+    if r.isNone() { return -1 }
+    let h = r.unwrap()
+    let magic: []byte = [byte('L'), byte('U'), byte('K'), byte('S'), byte(0xba), byte(0xbe)]
+    for i in 0..6 { if h[i] != magic[i] { return -1 } }
+    setUuid(mut &id, &h[168..208], UUID_DCE_STRING)
+    setType(mut &id, "crypto_LUKS")
+    return 0
+}
+
+// FAT
+fn getAttrVolumeId(buf: &[byte], base: int, count0: int): Option[[]byte] {
+    var count = count0
+    var at = base
+    while count > 0 {
+        count -= 1
+        // end marker
+        if buf[at] == byte(0x00) { break }
+        // empty entry
+        if buf[at] != byte(0xe5) {
+            let attr = int(buf[at + 11])
+            // long name
+            if (attr & 0x3f) != 0x0f {
+                if (attr & (0x08 | 0x10)) == 0x08 {
+                    // labels do not have file data
+                    if le16(buf, at + 20) == 0 && le16(buf, at + 26) == 0 { return Some(sub(buf, at, 11)) }
+                }
+            }
+        }
+        at += 32
+    }
+    return None
+}
+
+fn probeVfat(id: mut &V): int {
+    let r = gb(mut &id, 0, 0x200)
+    if r.isNone() { return -1 }
+    let vs = r.unwrap()
+    // believe only that it is FAT, don't trust the version - the cluster count will tell us
+    if eq(&vs, 3, "NTFS") { return -1 }
+    var valid = false
+    if eq(&vs, 0x52, "MSWIN") { valid = true }
+    if eq(&vs, 0x52, "FAT32   ") { valid = true }
+    if eq(&vs, 0x36, "FAT16   ") { valid = true }
+    if eq(&vs, 0x36, "MSDOS") { valid = true }
+    if eq(&vs, 0x36, "FAT12   ") { valid = true }
+    if !valid {
+        // There are old floppies out there without a magic, so we check for well known values
+        // boot jump address check
+        if (vs[0] != byte(0xeb) || vs[2] != byte(0x90)) && vs[0] != byte(0xe9) { return -1 }
+        // media check
+        if int(vs[0x15]) < 0xf8 && vs[0x15] != byte(0xf0) { return -1 }
+    }
+    // fat count
+    let fats = int(vs[0x10])
+    if fats != 2 && fats != 1 { return -1 }
+    // sector size check
+    let sectorSizeBytes = le16(&vs, 0x0b)
+    if goodBlocksize512To4k(sectorSizeBytes) == 0 { return -1 }
+    // sectors_per_cluster check
+    let spc = int(vs[0x0d])
+    if spc == 0 || (spc & (spc - 1)) != 0 { return -1 }
+    let reservedSct = le16(&vs, 0x0e)
+    if reservedSct == 0 { return -1 }       // FAT start sector can't be 0
+    var fatSizeSct = le16(&vs, 0x16)
+    if fatSizeSct == 0 { fatSizeSct = le32(&vs, 0x24) }
+    // Zero here means it's not a FAT volume (FAT table can't have zero sectors).
+    if fatSizeSct == 0 || fatSizeSct > 0x02000000 { return -1 }
+    let rootdirEntries = le16(&vs, 0x11)
+    let rootdirSizeSct = (rootdirEntries * 32 + (sectorSizeBytes - 1)) / sectorSizeBytes
+    var sectCount = le16(&vs, 0x13)
+    if sectCount == 0 { sectCount = le32(&vs, 0x20) }
+    let afterFatSct = (reservedSct + fatSizeSct * fats) & 0xffffffff
+    var clusterCount = (sectCount - (afterFatSct + rootdirSizeSct)) & 0xffffffff
+    if clusterCount > sectCount { return -1 }     // subtraction underflowed? data area can't be missing
+    clusterCount = clusterCount / spc
+    if clusterCount == 0 { return -1 }            // data area can't be missing
+    // Linux kernel simply looks at vs->fat_sct16, and if it is zero, then it considers the fs to be FAT32.
+    var label: Option[[]byte] = None
+    if le16(&vs, 0x16) == 0 {
+        // fat32:
+        // FATs can be too small to address the entire data area - in this case decrease cluster_count
+        let maxClusterCountInFat = fatSizeSct * (sectorSizeBytes / 4) - 2
+        if clusterCount > maxClusterCountInFat { clusterCount = maxClusterCountInFat }
+        // String "NO NAME" has a special meaning (empty label) only for label stored in boot sector
+        if !eq(&vs, 0x47, "NO NAME    ") { setLabelString(mut &id, &vs[0x47..0x52], 11) }
+        setUuid(mut &id, &vs[0x43..0x47], UUID_DOS)
+        // FAT32 root dir is a cluster chain like any other directory
+        let bufSize = spc * sectorSizeBytes
+        var nextCluster = le32(&vs, 0x2c)
+        var maxloop = 100      // in case rootdir cluster chain is in fact a loop
+        while true {
+            maxloop -= 1
+            if maxloop == 0 { break }
+            if nextCluster < 2 || nextCluster > clusterCount + 1 { break }
+            let nextOffSct = (nextCluster - 2) * spc
+            let nextOff = (afterFatSct + nextOffSct) * sectorSizeBytes
+            // get cluster
+            let cb = gb(mut &id, nextOff, bufSize)
+            if cb.isNone() { break }
+            let cbuf = cb.unwrap()
+            label = getAttrVolumeId(&cbuf, 0, bufSize / 32)
+            if label.isSome() { break }
+            // get FAT entry
+            let fatEntryOff = (reservedSct * sectorSizeBytes) + (nextCluster * 4)
+            let fe = gb(mut &id, fatEntryOff, 4)
+            if fe.isNone() { break }
+            // set next cluster
+            nextCluster = le32(&fe.unwrap(), 0) & 0x0fffffff
+        }
+    } else {
+        if rootdirEntries == 0 { return -1 }     // can't be zero for FAT12/16
+        // String "NO NAME" has a special meaning (empty label) only for label stored in boot sector
+        if !eq(&vs, 0x2b, "NO NAME    ") { setLabelString(mut &id, &vs[0x2b..0x36], 11) }
+        setUuid(mut &id, &vs[0x27..0x2b], UUID_DOS)
+        // the label may be an attribute in the root directory
+        let rootStartOff = afterFatSct * sectorSizeBytes
+        let bufSize = rootdirEntries * 32
+        let rb = gb(mut &id, rootStartOff, bufSize)
+        if rb.isSome() { label = getAttrVolumeId(&rb.unwrap(), 0, rootdirEntries) }
+    }
+    if label.isSome() {
+        // do not reject "NO NAME" here! This string a valid volume label if specified in the root dir
+        setLabelString(mut &id, &label.unwrap(), 11)
+    }
+    setType(mut &id, "vfat")
+    return 0
+}
+
+fn probeExfat(id: mut &V): int {
+    let r = gb(mut &id, 0, 114)
+    if r.isNone() { return -1 }
+    let sb = r.unwrap()
+    if !eq(&sb, 3, "EXFAT   ") { return -1 }
+    let sectorSizeShift = int(sb[0x6c])
+    let clusterSctShift = int(sb[0x6d])
+    if sectorSizeShift < 9 || sectorSizeShift > 12 || clusterSctShift > (25 - sectorSizeShift) { return -1 }
+    setUuid(mut &id, &sb[0x64..0x68], UUID_DOS)
+    let rootDir = le32(&sb, 0x60)
+    if rootDir < 2 { return -1 }
+    let rootDirOff = (((rootDir - 2) << clusterSctShift) + le32(&sb, 0x58)) << sectorSizeShift
+    let clusterSz = (1 << sectorSizeShift) << clusterSctShift
+    var needLblGuid = 3
+    var dirpos = 0
+    while dirpos < clusterSz {
+        let d = gb(mut &id, rootDirOff + dirpos, 32)
+        if d.isNone() { break }
+        let de = d.unwrap()
+        let t = int(de[0])
+        if t == 0x00 { break }     // end of directory
+        if t == 0x83 {
+            var charCount = int(de[1])
+            if charCount > 11 { charCount = 11 }
+            setLabelUnicode16(mut &id, &de[2..24], LE, 2 * charCount)
+            needLblGuid = needLblGuid & ~1
+        }
+        if t == 0xA0 {
+            setUuid(mut &id, &de[6..22], UUID_DCE)
+            needLblGuid = needLblGuid & ~2
+        }
+        if needLblGuid == 0 { break }
+        dirpos += 32
+    }
+    setType(mut &id, "exfat")
+    return 0
+}
+
+fn probeLfs(id: mut &V): int {
+    let r = gb(mut &id, 0x10, 32)
+    if r.isNone() { return -1 }
+    let sb = r.unwrap()
+    if !eq(&sb, 24, "littlefs") { return -1 }
+    setType(mut &id, "littlefs")
+    return 0
+}
+
+fn probeSquashfs(id: mut &V): int {
+    let r = gb(mut &id, 0, 0x200)
+    if r.isNone() { return -1 }
+    let sb = r.unwrap()
+    if eq(&sb, 0, "sqsh") || eq(&sb, 0, "hsqs") || eq(&sb, 0, "shsq") || eq(&sb, 0, "qshs") {
+        setType(mut &id, "squashfs")
+        return 0
+    }
+    return -1
+}
+
+fn probeErofs(id: mut &V): int {
+    let r = gb(mut &id, 1024, 128)
+    if r.isNone() { return -1 }
+    let sb = r.unwrap()
+    if le32(&sb, 0) != 0xE0F5E1E2 { return -1 }
+    setType(mut &id, "erofs")
+    setLabelString(mut &id, &sb[64..80], 16)           // volume_name
+    setUuid(mut &id, &sb[48..64], UUID_DCE)
+    return 0
+}
+
+fn probeXfs(id: mut &V): int {
+    let r = gb(mut &id, 0, 0x200)
+    if r.isNone() { return -1 }
+    let xs = r.unwrap()
+    if !eq(&xs, 0, "XFSB") { return -1 }
+    setLabelString(mut &id, &xs[108..120], 12)
+    setUuid(mut &id, &xs[32..48], UUID_DCE)
+    setType(mut &id, "xfs")
+    return 0
+}
+
+fn probeBcache(id: mut &V): int {
+    let r = gb(mut &id, 0x1000, 2256)
+    if r.isNone() { return -1 }
+    let sb = r.unwrap()
+    let magic: []byte = [byte(0xc6), byte(0x85), byte(0x73), byte(0xf6), byte(0x4e), byte(0x1a), byte(0x45), byte(0xca),
+        byte(0x82), byte(0x65), byte(0xf5), byte(0x7f), byte(0x48), byte(0xba), byte(0x6d), byte(0x81)]
+    for i in 0..16 { if sb[24 + i] != magic[i] { return -1 } }
+    setLabelString(mut &id, &sb[72..104], 32)
+    setUuid(mut &id, &sb[40..56], UUID_DCE)
+    setType(mut &id, "bcache")
+    return 0
+}
+
+fn probeLinuxSwap(id: mut &V): int {
+    // the swap signature is at the end of the PAGE_SIZE
+    var page = 0x1000
+    while page <= 0x4000 {
+        let r = gb(mut &id, page - 10, 10)
+        if r.isNone() { return -1 }
+        let buf = r.unwrap()
+        if eq(&buf, 0, "SWAP-SPACE") {
+            setType(mut &id, "swap")
+            return 0
+        }
+        if eq(&buf, 0, "SWAPSPACE2") || eq(&buf, 0, "S1SUSPEND") || eq(&buf, 0, "S2SUSPEND") || eq(&buf, 0, "ULSUSPEND") {
+            let h = gb(mut &id, 0, 1068)
+            if h.isNone() { return -1 }
+            let sw = h.unwrap()
+            setLabelString(mut &id, &sw[1052..1068], 16)
+            setUuid(mut &id, &sw[1036..1052], UUID_DCE)
+            setType(mut &id, "swap")
+            return 0
+        }
+        page = page << 1
+    }
+    return -1
+}
+
+fn probeExt(id: mut &V): int {
+    let r = gb(mut &id, 0x400, 0x200)
+    if r.isNone() { return -1 }
+    let es = r.unwrap()
+    if le16(&es, 56) != 0xEF53 { return -1 }
+    setLabelString(mut &id, &es[120..136], 16)
+    setUuid(mut &id, &es[104..120], UUID_DCE)
+    let roCompat = le32(&es, 100)
+    let incompat = le32(&es, 96)
+    let compat = le32(&es, 92)
+    // EXT4_FEATURE_RO_COMPAT_HUGE_FILE 0x8 | DIR_NLINK 0x20; INCOMPAT_EXTENTS 0x40 | 64BIT 0x80
+    if (roCompat & (0x0008 | 0x0020)) != 0 || (incompat & (0x0040 | 0x0080)) != 0 {
+        setType(mut &id, "ext4")
+    } else if (compat & 0x0004) != 0 {       // EXT3_FEATURE_COMPAT_HAS_JOURNAL
+        setType(mut &id, "ext3")
+    } else {
+        setType(mut &id, "ext2")
+    }
+    return 0
+}
+
+fn probeBtrfs(id: mut &V): int {
+    var off = 64
+    var sb: []byte = []
+    while off < 64 * 1024 * 1024 {
+        off = (off * 1024) & 0xffffffff
+        let r = gb(mut &id, off, 555)
+        if r.isNone() { return -1 }
+        sb = r.unwrap()
+        if !eq(&sb, 64, "_BHRfS_M") { return -1 }
+    }
+    setLabelString(mut &id, &sb[299..555], VOLUME_ID_LABEL_SIZE)
+    setUuid(mut &id, &sb[32..48], UUID_DCE)
+    setType(mut &id, "btrfs")
+    return 0
+}
+
+fn probeReiserfs(id: mut &V): int {
+    let r = gb(mut &id, 0x10000, 0x200)
+    if r.isNone() { return -1 }
+    var rs = r.unwrap()
+    var label = false
+    var found = false
+    if eq(&rs, 52, "ReIsErFs") {
+        found = true
+    } else if eq(&rs, 52, "ReIsEr2Fs") || eq(&rs, 52, "ReIsEr3Fs") {
+        label = true
+        found = true
+    } else if eq(&rs, 0, "ReIsEr4") {
+        // reiser4: label at 32, uuid at 20
+        setLabelString(mut &id, &rs[36..52], 16)
+        setUuid(mut &id, &rs[20..36], UUID_DCE)
+        found = true
+    }
+    if !found {
+        let r1 = gb(mut &id, 0x2000, 0x200)
+        if r1.isNone() { return -1 }
+        rs = r1.unwrap()
+        if !eq(&rs, 52, "ReIsErFs") { return -1 }
+    }
+    if label {
+        setLabelString(mut &id, &rs[100..116], 16)
+        setUuid(mut &id, &rs[84..100], UUID_DCE)
+    }
+    setType(mut &id, "reiserfs")
+    return 0
+}
+
+fn probeJfs(id: mut &V): int {
+    let r = gb(mut &id, 0x8000, 0x200)
+    if r.isNone() { return -1 }
+    let js = r.unwrap()
+    if !eq(&js, 0, "JFS1") { return -1 }
+    setLabelString(mut &id, &js[152..168], 16)
+    setUuid(mut &id, &js[136..152], UUID_DCE)
+    setType(mut &id, "jfs")
+    return 0
+}
+
+// udf
+fn probeUdf(id: mut &V): int {
+    let r = gb(mut &id, 0x8000, 0x200)
+    if r.isNone() { return -1 }
+    var vsd = r.unwrap()
+    var ok = false
+    let sigs = ["NSR02", "NSR03", "BEA01", "BOOT2", "CD001", "CDW02", "TEA03"]
+    for s in sigs { if eq(&vsd, 1, s) { ok = true } }
+    if !ok { return -1 }
+    // search the next VSD to get the logical block size of the volume
+    var bs = 0x800
+    var gotBs = false
+    while bs < 0x8000 {
+        let v = gb(mut &id, 0x8000 + bs, 0x800)
+        if v.isNone() { return -1 }
+        vsd = v.unwrap()
+        if vsd[1] != byte(0) {
+            gotBs = true
+            break
+        }
+        bs += 0x800
+    }
+    if !gotBs { return -1 }
+    // search the list of VSDs for a NSR descriptor
+    var nsr = false
+    for b in 0..64 {
+        let v = gb(mut &id, 0x8000 + (b * bs), 0x800)
+        if v.isNone() { return -1 }
+        vsd = v.unwrap()
+        if vsd[1] == byte(0) { return -1 }
+        if eq(&vsd, 1, "NSR02") || eq(&vsd, 1, "NSR03") {
+            nsr = true
+            break
+        }
+    }
+    if !nsr { return -1 }
+    // read anchor volume descriptor
+    let a = gb(mut &id, 256 * bs, 0x200)
+    if a.isNone() { return -1 }
+    var vd = a.unwrap()
+    if le16(&vd, 0) != 2 {          // TAG_ID_AVDP
+        setType(mut &id, "udf")
+        return 0
+    }
+    // get descriptor list address and block count
+    let count = le32(&vd, 16) / bs
+    let loc = le32(&vd, 20)
+    // pick the primary descriptor from the list
+    var pvd = false
+    for b in 0..count {
+        let v = gb(mut &id, (loc + b) * bs, 0x200)
+        if v.isNone() { return -1 }
+        vd = v.unwrap()
+        let t = le16(&vd, 0)
+        // check validity
+        if t == 0 { break }
+        if le32(&vd, 12) != loc + b { break }
+        if t == 1 {            // TAG_ID_PVD
+            pvd = true
+            break
+        }
+    }
+    if pvd {
+        let clen = int(vd[24])
+        if clen == 8 {
+            setLabelString(mut &id, &vd[25..56], 31)
+        } else if clen == 16 {
+            setLabelUnicode16(mut &id, &vd[25..56], BE, 31)
+        }
+    }
+    setType(mut &id, "udf")
+    return 0
+}
+
+fn probeIso9660(id: mut &V): int {
+    let r = gb(mut &id, 0x8000, 0x200)
+    if r.isNone() { return -1 }
+    let buf = r.unwrap()
+    if eq(&buf, 1, "CD001") {
+        setLabelString(mut &id, &buf[40..72], 32)
+        var vdOffset = 0x8000 + 0x800
+        for i in 0..16 {
+            let v = gb(mut &id, vdOffset, 0x200)
+            if v.isNone() { break }
+            let isb = v.unwrap()
+            if isb[0] == byte(0xff) { break }
+            if isb[0] != byte(2) { continue }        // not ISO_VD_SUPPLEMENTARY: note vd_offset is not advanced
+            if eq(&isb, 88, "%/@") || eq(&isb, 88, "%/C") || eq(&isb, 88, "%/E") {
+                let svd = unicode16(&isb[40..72], BE, 32, 64)
+                // memcmp(id->label, svd_label, 16) == 0
+                var same = true
+                for k in 0..16 {
+                    let a = if k < len(id.label) { int(id.label[k]) } else { 0 }
+                    let c = if k < len(svd) { int(svd[k]) } else { 0 }
+                    if a != c { same = false }
+                }
+                if same { break }
+                var sb: []byte = array(32, byte(0))
+                for k in 0..32 { if k < len(svd) { sb[k] = svd[k] } }
+                setLabelString(mut &id, &sb, 32)
+                setType(mut &id, "iso9660")
+                return 0
+            }
+            vdOffset += 0x800
+        }
+        setType(mut &id, "iso9660")
+        return 0
+    }
+    if eq(&buf, 9, "CDROM") {      // high sierra: id at 9
+        setType(mut &id, "iso9660")
+        return 0
+    }
+    return -1
+}
+
+fn hfsSetUuid(id: mut &V, hfsId: &[byte]) {
+    var any = false
+    for i in 0..8 { if hfsId[i] != byte(0) { any = true } }
+    if !any { return }
+    var h = hash_md5_sha.begin(hash_md5_sha.HASH_MD5, 0)
+    let ns: []byte = [byte(0xb3), byte(0xe2), byte(0x0f), byte(0x39), byte(0xf2), byte(0x92), byte(0x11), byte(0xd6),
+        byte(0x97), byte(0xa4), byte(0x00), byte(0x30), byte(0x65), byte(0x43), byte(0xec), byte(0xac)]
+    h.update(&ns, 16)
+    h.update(hfsId, 8)
+    var u = h.end()
+    u[6] = byte(0x30 | (int(u[6]) & 0x0f))
+    u[8] = byte(0x80 | (int(u[8]) & 0x3f))
+    setUuid(mut &id, &u, UUID_DCE)
+}
+
+fn probeHfs(id: mut &V): int {
+    var off = 0
+    let r = gb(mut &id, off + 0x400, 0x200)
+    if r.isNone() { return -1 }
+    var buf = r.unwrap()
+    let firstBuf = buf.clone()
+    if buf[0] == byte('B') && buf[1] == byte('D') {
+        // it may be just a hfs wrapper for hfs+
+        if buf[0x7c] == byte('H') && buf[0x7d] == byte('+') {
+            let allocBlockSize = be32(&buf, 0x14)
+            let allocFirstBlock = be16(&buf, 0x1c)
+            let embedFirstBlock = be16(&buf, 0x7e)
+            off += (allocFirstBlock * 512) + (embedFirstBlock * allocBlockSize)
+            let r2 = gb(mut &id, off + 0x400, 0x200)
+            if r2.isNone() { return -1 }
+            buf = r2.unwrap()
+        } else {
+            let labelLen = int(buf[0x24])
+            if labelLen > 0 && labelLen < 28 { setLabelString(mut &id, &buf[0x25..0x40], labelLen) }
+            hfsSetUuid(mut &id, &buf[116..124])
+            setType(mut &id, "hfs")
+            return 0
+        }
+    }
+    // checkplus: the C tests hfs->signature, which still points at the first buffer (so a wrapped
+    // HFS+ volume, whose first buffer says 'BD', is rejected)
+    return probeHfsPlus(mut &id, off, &buf, &firstBuf)
+}
+
+fn probeHfsPlus(id: mut &V, off: int, buf0: &[byte], firstBuf: &[byte]): int {
+    // hfs (the struct pointer) points at the first buffer: its signature
+    if firstBuf[0] != byte('H') || (firstBuf[1] != byte('+') && firstBuf[1] != byte('X')) { return -1 }
+    var buf = sub(buf0, 0, len(buf0))
+    // hfsplus->finder_info.id: offset 32 (signature..write_count) + 8 (encodings_bmp) + 24 = at 80 + 24
+    // struct hfsplus_vol_header: 2+2+4*17 = 72; encodings_bmp 8 -> 80; finder_info (6*4 + 8 = 32) at 80; id at 80+24 = 104
+    hfsSetUuid(mut &id, &buf[104..112])
+    let blocksize = be32(&buf, 40)
+    let blocksizeShift = goodBlocksize512(blocksize)
+    if blocksizeShift == 0 || blocksizeShift > 20 { return -1 }      // invalid blocksize
+    // cat_file fork at 80 + 32 + 80 + 80 = 272; extents at +16
+    var extents: []int = array(16, 0)
+    for k in 0..16 { extents[k] = be32(&buf, 272 + 16 + 4 * k) }
+    let catBlock = extents[0]
+    if catBlock == 0 { return -1 }
+    let r = gb(mut &id, off + (catBlock << blocksizeShift), 0x2000)
+    if r.isNone() { return -1 }
+    buf = r.unwrap()
+    // bnode header record follows the 14 byte node descriptor
+    let leafCount = be32(&buf, 14 + 6)
+    if leafCount == 0 {
+        setType(mut &id, "hfsplus")
+        return 0
+    }
+    let leafNodeHead = be32(&buf, 14 + 10)
+    let leafNodeSize = be16(&buf, 14 + 18)
+    if goodBlocksize512(leafNodeSize) == 0 {
+        setType(mut &id, "hfsplus")
+        return 0
+    }
+    var leafOff = ((leafNodeHead * leafNodeSize) >> blocksizeShift)
+    if leafOff > 0xFFFFFFFF || leafOff == 0 {
+        setType(mut &id, "hfsplus")
+        return 0
+    }
+    var leafBlock = leafOff
+    // get physical location
+    var ext = 0
+    var extStart = 0
+    while true {
+        extStart = extents[2 * ext]
+        let extCount = extents[2 * ext + 1]
+        if extCount == 0 {
+            setType(mut &id, "hfsplus")
+            return 0
+        }
+        // this is our extent
+        if leafBlock < extCount { break }
+        leafBlock -= extCount
+        ext += 1
+        if ext == 8 {
+            setType(mut &id, "hfsplus")
+            return 0
+        }
+    }
+    leafOff = (extStart + leafBlock) << blocksizeShift
+    let lb = gb(mut &id, off + leafOff, leafNodeSize)
+    if lb.isNone() {
+        setType(mut &id, "hfsplus")
+        return 0
+    }
+    let lbuf = lb.unwrap()
+    // descr: next4 prev4 type1 height1 num_recs2 reserved2 (14 bytes)
+    if be16(&lbuf, 10) == 0 {
+        setType(mut &id, "hfsplus")
+        return 0
+    }
+    if lbuf[8] != byte(0xff) {
+        setType(mut &id, "hfsplus")
+        return 0
+    }
+    // key = descr + 1: key_len2 parent_id4 unicode_len2 unicode[510]
+    if be32(&lbuf, 14 + 2) != 1 {
+        setType(mut &id, "hfsplus")
+        return 0
+    }
+    var labelLen = be16(&lbuf, 14 + 6) * 2
+    let unicodeOff = 14 + 8
+    if labelLen > leafNodeSize - unicodeOff { labelLen = leafNodeSize - unicodeOff }
+    setLabelUnicode16(mut &id, &lbuf[unicodeOff..(unicodeOff + labelLen)], BE, labelLen)
+    setType(mut &id, "hfsplus")
+    return 0
+}
+
+fn probeF2fs(id: mut &V): int {
+    let r = gb(mut &id, 0x400, 1148)
+    if r.isNone() { return -1 }
+    let sb = r.unwrap()
+    if le32(&sb, 0) != 0xF2F52010 { return -1 }
+    setType(mut &id, "f2fs")
+    if le16(&sb, 4) == 1 && le16(&sb, 6) == 0 { return 0 }
+    setLabelUnicode16(mut &id, &sb[124..(124 + 64)], LE, 64)
+    setUuid(mut &id, &sb[108..124], UUID_DCE)
+    return 0
+}
+
+fn probeNilfs(id: mut &V): int {
+    let r = gb(mut &id, 0x400, 248)
+    if r.isNone() { return -1 }
+    let sb = r.unwrap()
+    if le16(&sb, 6) != 0x3434 { return -1 }
+    setLabelString(mut &id, &sb[0xA8..(0xA8 + 64)], 64)
+    setUuid(mut &id, &sb[0x98..0xA8], UUID_DCE)
+    if le32(&sb, 0) == 2 { setType(mut &id, "nilfs2") }
+    return 0
+}
+
+fn probeNtfs(id: mut &V): int {
+    let r = gb(mut &id, 0, 0x200)
+    if r.isNone() { return -1 }
+    let ns = r.unwrap()
+    if !eq(&ns, 3, "NTFS") { return -1 }
+    let sectorSize = le16(&ns, 0x0b)
+    if goodBlocksize512(sectorSize) == 0 { return -1 }       // too small, or not power-of-2
+    var n = int(ns[0x0d])
+    if n > 0x80 {        // (yes, >, not >=)
+        n = (-(n - 256)) & 0xffffffff
+        if n >= 16 { return -1 }      // sanity check
+        n = 1 << n
+    }
+    let clusterSize = n * sectorSize     // 0x8000 * 0x8000 maximum
+    n = goodBlocksize512(clusterSize)    // cluster_size_shift
+    if n == 0 { return -1 }              // < 512 or not power-of-2
+    if n > 21 { return -1 }              // > 2*1024*1024
+    let mftCluster = le64(&ns, 0x30)
+    var mftOff = (mftCluster << n)
+    if mftOff <= 0 { return -1 }         // if 0: mft_cluster == 0, or overflow in multiplication
+    if (mftOff >> n) != mftCluster { return -1 }     // overflow in multiplication
+    var cpm = int(ns[0x40])
+    if cpm >= 128 { cpm -= 256 }
+    var mftRecordSize = 0
+    if cpm < 0 {
+        n = -cpm
+        if n > 16 { return -1 }          // >64K???
+        mftRecordSize = 1 << n           // in bytes, not in clusters!
+    } else {
+        mftRecordSize = cpm * clusterSize        // 127 * 2MB maximum
+    }
+    if mftRecordSize < 512 || mftRecordSize > 64 * 1024 { return -1 }
+    setUuid(mut &id, &ns[0x48..0x50], UUID_NTFS)
+    mftOff += 3 * mftRecordSize           // MFT_RECORD_VOLUME
+    if mftOff + mftRecordSize < 0 {
+        setType(mut &id, "ntfs")
+        return 0
+    }
+    let mb = gb(mut &id, mftOff, mftRecordSize)
+    if mb.isNone() {
+        setType(mut &id, "ntfs")
+        return 0
+    }
+    let buf = mb.unwrap()
+    if !eq(&buf, 0, "FILE") {
+        setType(mut &id, "ntfs")
+        return 0
+    }
+    var attrOff = le16(&buf, 0x14)
+    while true {
+        if (attrOff & 3) != 0 { break }
+        if attrOff + 22 > mftRecordSize { break }
+        let atype = le32(&buf, attrOff)
+        if atype == 0xffffffff { break }
+        if atype == 0x60 {         // MFT_RECORD_ATTR_VOLUME_NAME
+            let valOff = le16(&buf, attrOff + 0x14)
+            var valLen = le32(&buf, attrOff + 0x10)
+            if valLen > VOLUME_ID_LABEL_SIZE { valLen = VOLUME_ID_LABEL_SIZE }
+            if attrOff + valOff + valLen > mftRecordSize { break }
+            setLabelUnicode16(mut &id, &buf[(attrOff + valOff)..(attrOff + valOff + valLen)], LE, valLen)
+            break
+        }
+        let attrLen = le32(&buf, attrOff + 4)
+        if attrLen == 0 || attrLen >= 0x10000 { break }
+        attrOff += attrLen        // can't overflow 32 bits due to above check
+    }
+    setType(mut &id, "ntfs")
+    return 0
+}
+
+fn probeCramfs(id: mut &V): int {
+    let r = gb(mut &id, 0, 0x200)
+    if r.isNone() { return -1 }
+    let cs = r.unwrap()
+    if be32(&cs, 0) == 0x453dcd28 {
+        setLabelString(mut &id, &cs[48..64], 16)
+        setType(mut &id, "cramfs")
+        return 0
+    }
+    return -1
+}
+
+fn probeRomfs(id: mut &V): int {
+    let r = gb(mut &id, 0, 0x200)
+    if r.isNone() { return -1 }
+    let rfs = r.unwrap()
+    if eq(&rfs, 0, "-rom1fs-") {
+        var n = 0
+        while n < VOLUME_ID_LABEL_SIZE && 16 + n < len(rfs) && rfs[16 + n] != byte(0) { n += 1 }
+        if n != 0 { setLabelString(mut &id, &rfs[16..(16 + n)], n) }
+        setType(mut &id, "romfs")
+        return 0
+    }
+    return -1
+}
+
+fn probeSysv(id: mut &V): int {
+    var boff = 0x200
+    while boff <= 0x800 {
+        let r = gb(mut &id, boff * 1, 0x200)
+        if r.isNone() { return -1 }
+        let vs = r.unwrap()
+        // sysv_super: s_magic at 0xf8 + ... compute: 2+2+4+2+2+200+2+2+200+4+8+4+2+2+6+6+48+4 = 0x1f8
+        let magicLe = le32(&vs, 0x1f8)
+        let magicBe = be32(&vs, 0x1f8)
+        if magicLe == 0xfd187e20 || magicBe == 0xfd187e20 {
+            setLabelString(mut &id, &vs[440..446], 6)          // s_fname
+            setType(mut &id, "sysv")
+            return 0
+        }
+        boff = boff << 1
+    }
+    boff = 0x200
+    while boff <= 0x800 {
+        // (sic: boff + XENIX_SUPERBLOCK_BLOCK) ; struct xenix_super is 1024 bytes: the C reads s_magic
+        // (at 1016) past the 0x200 it asked for, from the buffer around it
+        let r = gbx(mut &id, boff + 0x18, 0x200, 1024)
+        if r.isNone() { return -1 }
+        let xs = r.unwrap()
+        let magicLe = le32(&xs, 1016)
+        let magicBe = be32(&xs, 1016)
+        if magicLe == 0x2b5544 || magicBe == 0x2b5544 {
+            setLabelString(mut &id, &xs[632..638], 6)
+            setType(mut &id, "xenix")
+            return 0
+        }
+        boff = boff << 1
+    }
+    return -1
+}
+
+fn probeMinix(id: mut &V): int {
+    let r = gb(mut &id, 0x400, 0x200)
+    if r.isNone() { return -1 }
+    let ms = r.unwrap()
+    let m = le16(&ms, 16)
+    if m == 0x137F || m == 0x138F || m == 0x2468 || m == 0x2478 || le16(&ms, 24) == 0x4d5a {
+        setType(mut &id, "minix")
+        return 0
+    }
+    return -1
+}
+
+fn probeOcfs2(id: mut &V): int {
+    let r = gb(mut &id, 0x2000, 0x200)
+    if r.isNone() { return -1 }
+    let os = r.unwrap()
+    if !eq(&os, 0, "OCFSV2") { return -1 }
+    setLabelString(mut &id, &os[272..336], 64)       // s_label
+    setUuid(mut &id, &os[336..352], UUID_DCE)        // s_uuid
+    setType(mut &id, "ocfs2")
+    return 0
+}
+
+fn probeUbifs(id: mut &V): int {
+    let r = gb(mut &id, 0, 128)
+    if r.isNone() { return -1 }
+    let sb = r.unwrap()
+    if le32(&sb, 0) != 0x06101831 { return -1 }
+    setType(mut &id, "ubifs")
+    setUuid(mut &id, &sb[108..124], UUID_DCE)
+    return 0
+}
+
+// ---------------------------------------------------------------- volume_id_probe_all
+
+fn probeAll(id: mut &V, size: int): int {
+    // probe for raid first, cause fs probes may be successful on raid members
+    if size != 0 {
+        if probeLinuxRaid(mut &id, size) == 0 { return 0 }
+    }
+    if probeLuks(mut &id) == 0 { return 0 }
+    // signature in the first block, only small buffer needed
+    if probeVfat(mut &id) == 0 { return 0 }
+    if probeExfat(mut &id) == 0 { return 0 }
+    if probeLfs(mut &id) == 0 { return 0 }
+    if probeSquashfs(mut &id) == 0 { return 0 }
+    if probeErofs(mut &id) == 0 { return 0 }
+    if probeXfs(mut &id) == 0 { return 0 }
+    if probeBcache(mut &id) == 0 { return 0 }
+    // fill buffer with maximum
+    gb(mut &id, 0, SB_BUFFER_SIZE)
+    if probeLinuxSwap(mut &id) == 0 { return 0 }
+    if probeExt(mut &id) == 0 { return 0 }
+    if probeBtrfs(mut &id) == 0 { return 0 }
+    if probeReiserfs(mut &id) == 0 { return 0 }
+    if probeJfs(mut &id) == 0 { return 0 }
+    if probeUdf(mut &id) == 0 { return 0 }
+    if probeIso9660(mut &id) == 0 { return 0 }
+    if probeHfs(mut &id) == 0 { return 0 }
+    if probeF2fs(mut &id) == 0 { return 0 }
+    if probeNilfs(mut &id) == 0 { return 0 }
+    if probeNtfs(mut &id) == 0 { return 0 }
+    if probeCramfs(mut &id) == 0 { return 0 }
+    if probeRomfs(mut &id) == 0 { return 0 }
+    if probeSysv(mut &id) == 0 { return 0 }
+    if probeMinix(mut &id) == 0 { return 0 }
+    if probeOcfs2(mut &id) == 0 { return 0 }
+    if probeUbifs(mut &id) == 0 { return 0 }
+    return -1
+}
+
+// ---------------------------------------------------------------- get_devname.c
+
+const BLKGETSIZE64: int = 0x80081272      // _IOR(0x12, 114, size_t)
+
+// get_label_uuid: None on error (it closes fd)
+fn getLabelUuid(fd: int): Option[CacheEntry] {
+    var id = V{fd: fd, sbbuf: [], sbbufLen: 0, seekbuf: [], seekOff: 0, seekLen: 0, knownSize: UNKNOWN_SIZE, label: "", uuid: "", typ: ""}
+    var sz: []byte = array(8, byte(0))
+    var size = 0
+    if sys.ioctl(fd, BLKGETSIZE64, mut &sz) != 0 {
+        size = 0
+    } else {
+        size = le64(&sz, 0)
+    }
+    var res: Option[CacheEntry] = None
+    if probeAll(mut &id, size) == 0 {
+        if len(id.label) > 0 || len(id.uuid) > 0 || len(id.typ) > 0 {
+            res = Some(CacheEntry{device: "", label: id.label.clone(), uuid: id.uuid.clone(), typ: id.typ.clone()})
+        }
+    }
+    sys.close(fd)
+    return res
+}
+
+// add_to_uuid_cache
+pub fn addToUuidCache(cache: mut &Cache, device: &str): bool {
+    let fd = sys.open(device, sys.O_RDONLY)
+    if fd < 0 { return false }
+    let r = getLabelUuid(fd)
+    if r.isNone() { return false }
+    var e = r.unwrap()
+    e.device = device.clone()
+    append(mut &cache.ents, e)
+    return true
+}
+
+fn uuidcacheWanted(device: &str, statbuf: &sys.Stat): bool {
+    // note: this check rejects links to devices, among other nodes
+    let isBlk = (statbuf.mode & 0xF000) == 0x6000
+    let isChr = (statbuf.mode & 0xF000) == 0x2000
+    if !isBlk {
+        if !(isChr && hasPre(bb.basename(device), "ubi")) { return false }
+    }
+    // Users report that mucking with floppies is significant PITA: major 2
+    if ((statbuf.rdev >> 8) & 0xfff) == 2 { return false }
+    return true
+}
+
+// the walk callback cannot capture state, so the candidate paths go through this global (newline separated)
+var FOUND: str = ""
+
+fn walkDev(st: &recursive_action.RState, p: &str, sb: &sys.Stat): int {
+    if uuidcacheWanted(p, sb) { FOUND = FOUND.clone() + p + "\n" }
+    return recursive_action.TRUE
+}
+
+fn uuidcacheInit(cache: mut &Cache, scanDevices: bool) {
+    if len(cache.ents) > 0 { return }
+    // Let's just scan /dev. (the walk collects the candidates, the cache is filled afterwards in the same order)
+    if scanDevices {
+        FOUND = ""
+        recursive_action.recursiveAction("/dev", recursive_action.ACTION_RECURSE, walkDev, walkDev)
+        let all = FOUND.clone()
+        var cur = ""
+        for i in 0..len(all) {
+            if all[i] == '\n' {
+                addToUuidCache(mut &cache, &cur)
+                cur = ""
+            } else {
+                cur.addByte(all[i])
+            }
+        }
+    }
+}
+
+// display_uuid_cache: used by blkid
+pub fn displayUuidCache(cache: mut &Cache, scanDevices: bool) {
+    uuidcacheInit(mut &cache, scanDevices)
+    for i in 0..len(cache.ents) {
+        var s = cache.ents[i].device + ":"
+        if len(cache.ents[i].label) > 0 { s += " LABEL=\"" + cache.ents[i].label + "\"" }
+        if len(cache.ents[i].uuid) > 0 { s += " UUID=\"" + cache.ents[i].uuid + "\"" }
+        if len(cache.ents[i].typ) > 0 { s += " TYPE=\"" + cache.ents[i].typ + "\"" }
+        bb.out(s + "\n")
+    }
+}
+
+fn hasPre(s: &str, p: &str): bool { return len(s) >= len(p) && s[0..len(p)] == p }
+
+fn lower(s: &str): str {
+    var r = ""
+    for i in 0..len(s) {
+        var c = s[i]
+        if c >= 'A' && c <= 'Z' { c = c + 32 }
+        r.addByte(c)
+    }
+    return r
+}
+
+// resolve_mount_spec: Some(Some(dev)) resolved, Some(None) UUID=/LABEL= not found, None no prefix
+pub fn resolveMountSpec(cache: mut &Cache, spec: &str): Option[Option[str]] {
+    if hasPre(&spec, "UUID=") {
+        uuidcacheInit(mut &cache, true)
+        let want = lower(&spec[5..len(spec)])
+        for i in 0..len(cache.ents) {
+            // case of hex numbers doesn't matter
+            if want == lower(&cache.ents[i].uuid) { return Some(Some(cache.ents[i].device.clone())) }
+        }
+        return Some(None)
+    }
+    if hasPre(&spec, "LABEL=") {
+        uuidcacheInit(mut &cache, true)
+        let want = spec[6..len(spec)]
+        for i in 0..len(cache.ents) {
+            if len(cache.ents[i].label) > 0 && want == cache.ents[i].label { return Some(Some(cache.ents[i].device.clone())) }
+        }
+        return Some(None)
+    }
+    return None
+}

@@ -1,0 +1,420 @@
+// sendmail: bare bones sendmail (mailutils/sendmail.c). Copyright (C) 2008 by Vladimir Dronnikov.
+// applet: sendmail
+
+import "../libbb/bb"
+import "../libbb/bb_pwd"
+import "../libbb/getopt"
+import "../libbb/mail_j"
+import "../libbb/sys"
+import "../libbb/trim"
+import "../libbb/xconnect_j"
+import "../libbb/xio"
+
+// limit maximum allowed number of headers to prevent overflows.
+const MAX_HEADERS: int = 256
+
+const HDR_OTHER: int = 0
+const HDR_TOCC: int = 1
+const HDR_BCC: int = 2
+
+fn atoiStr(s: &str): int {
+    var i = 0
+    while i < len(s) && (s[i] == ' ' || (s[i] >= 9 && s[i] <= 13)) { i += 1 }
+    var neg = false
+    if i < len(s) && (s[i] == '+' || s[i] == '-') {
+        neg = s[i] == '-'
+        i += 1
+    }
+    var v = 0
+    while i < len(s) && s[i] >= '0' && s[i] <= '9' && v < 100000000000 {
+        v = v * 10 + int(s[i]) - 48
+        i += 1
+    }
+    return if neg { -v } else { v }
+}
+
+// read stdin: if the string has a form NNN- -- read next string. E.g. EHLO response.
+// Returns the number at the start of the answer; with code != -1 dies when it differs.
+fn smtpCheckp(c: mut &mail_j.Conn, fmt: &str, isNull: bool, param: &str, hasParam: bool, code: int): int {
+    var text = fmt.clone()
+    if hasParam { text = fmtSub(fmt, param) }
+    let sent = mail_j.sendMailCommand(&text, isNull)
+    var gotNum = 0
+    var got = false                 // false: end of file before an answer
+    while true {
+        let ans = c.fgetline()
+        if ans.isNone() { break }
+        let a = ans.unwrap()
+        if mail_j.verbose() > 0 {
+            var e = 0
+            while e < len(a) && a[e] != '\r' { e += 1 }
+            bb.errorMsg("recv:'" + a[0..e] + "'")
+        }
+        if len(a) <= 3 || a[3] != '-' {
+            gotNum = atoiStr(&a)
+            got = true
+            break
+        }
+    }
+    if got {
+        if mail_j.timeout() > 0 { mail_j.clearAlarm() }
+        if code == -1 || gotNum == code { return gotNum }
+    }
+    bb.errorMsgAndDie((if sent.isNull { "(null)" } else { sent.msg.clone() }) + " failed")
+}
+
+// xasprintf(fmt, param) for the one-%s formats used here.
+fn fmtSub(fmt: &str, param: &str): str {
+    for i in 0..len(fmt) - 1 {
+        if fmt[i] == '%' && fmt[i + 1] == 's' { return fmt[0..i] + param + fmt[i + 2..len(fmt)] }
+    }
+    return fmt.clone()
+}
+
+fn smtpCheck(c: mut &mail_j.Conn, fmt: &str, isNull: bool, code: int): int {
+    return smtpCheckp(mut &c, fmt, isNull, "", false, code)
+}
+
+fn isAlnum(c: byte): bool { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+// strip argument of bad chars
+fn saneAddress(str0: &str): str {
+    let str = trim.trim(str0)
+    for i in 0..len(str) {
+        let c = str[i]
+        // Standard allows these chars in username without quoting: /!#$%&'*+-=?^_`{|}~
+        // and allows dot (.) with some restrictions. I chose to only allow a saner subset.
+        if !isAlnum(c) && c != '=' && c != '+' && c != '_' && c != '-' && c != '.' && c != '@' {
+            bb.errorMsg("bad address '" + str + "'")
+            return ""
+        }
+    }
+    return str
+}
+
+// check for an address inside angle brackets, if not found fall back to normal
+fn angleAddress(str0: &str): str {
+    var str = trim.trim(str0)
+    if len(str) > 0 && str[len(str) - 1] == '>' {
+        var s = -1
+        for i in 0..len(str) { if str[i] == '<' { s = i } }
+        if s >= 0 { str = str[s + 1..len(str) - 1].clone() }
+    }
+    return saneAddress(&str)
+}
+
+fn rcptto(c: mut &mail_j.Conn, s: &str) {
+    if len(s) == 0 { return }
+    // N.B. we don't die if recipient is rejected, for the other recipients may be accepted
+    if 250 != smtpCheckp(mut &c, "RCPT TO:<%s>", false, s, true, -1) { bb.errorMsg("Bad recipient: <" + s + ">") }
+}
+
+// send to a list of comma separated addresses
+fn rcpttoList(c: mut &mail_j.Conn, list: &str) {
+    var start = 0
+    var prev = byte(0)
+    var inQuote = false
+    for i in 0..len(list) {
+        let ch = list[i]
+        if ch == '"' && prev != '\\' {
+            inQuote = !inQuote
+        } else if !inQuote && ch == ',' {
+            let piece = list[start..i].clone()
+            rcptto(mut &c, &angleAddress(&piece))
+            start = i + 1
+        }
+        prev = ch
+    }
+    if prev != ',' {
+        let piece = list[start..len(list)].clone()
+        rcptto(mut &c, &angleAddress(&piece))
+    }
+}
+
+fn startsWithNoCase(s: &str, p: &str): bool {
+    if len(s) < len(p) { return false }
+    for i in 0..len(p) {
+        var a = s[i]
+        var b = p[i]
+        if a >= 'A' && a <= 'Z' { a += 32 }
+        if b >= 'A' && b <= 'Z' { b += 32 }
+        if a != b { return false }
+    }
+    return true
+}
+
+fn hasColon(s: &str): bool {
+    for i in 0..len(s) { if s[i] == ':' { return true } }
+    return false
+}
+
+fn isSpaceFirst(s: &str): bool { return len(s) > 0 && (s[0] == ' ' || (s[0] >= 9 && s[0] <= 13)) }
+
+type St = record {
+    list: []str                // the headers collected so far
+    args: []str                // the recipients of the command line
+    hasTo: bool
+    code: int                  // 0: "analyze headers" mode
+    nheaders: int
+}
+
+// The "reenter" block: the recipients of the command line, DATA, the headers. False for "goto bail".
+fn reenter(c: mut &mail_j.Conn, st: mut &St): bool {
+    // put recipients specified on cmdline
+    var checkHdr = true
+    for ai in 0..len(st.args) {
+        let t = saneAddress(&st.args[ai])
+        rcptto(mut &c, &t)
+        if !st.hasTo {
+            let more = ai + 1 < len(st.args)
+            var hdr = ""
+            if checkHdr && more { hdr = "To: " + t + "," }
+            else if checkHdr { hdr = "To: " + t }
+            else if more { hdr = " " + t + "," }
+            else { hdr = " " + t }
+            append(mut &st.list, hdr)
+            checkHdr = false
+        }
+    }
+    // enter "put message" mode
+    // N.B. DATA fails iff no recipients were accepted (or even provided)
+    // in this case just bail out gracefully
+    if 354 != smtpCheck(mut &c, "DATA", false, -1) { return false }
+    // dump the headers
+    for h in &st.list { mail_j.sendRN(h) }
+    st.list = []
+    // stop analyzing headers
+    st.code += 1
+    return true
+}
+
+pub fn main(argv: []str): int {
+    var optConnect = "127.0.0.1"          // default HOST[:PORT] is $SMTPHOST, or localhost
+    match sys.getenv("SMTPHOST") {
+        Some(h) { optConnect = h.clone() }
+        None {}
+    }
+    let hostRaw = sys.uname().nodename
+    var hostArg = hostRaw.clone()
+    if len(hostRaw) == 0 { hostArg = "?" }
+    let host = saneAddress(&hostArg)
+
+    // save initial stdin since body is piped!
+    xio.xdup2(0, 3)
+    var fp0 = xio.fdopen(3)
+
+    // parse options
+    // -v is a counter, -H and -S are mutually exclusive, -a is a list
+    var a = argv.clone()
+    let o = getopt.getopt32(&a, "^tf:o:iw:+H:S:a:*:v\0vv:H--S:S--H")
+    let opts = o.flags
+    var optFrom = ""
+    var haveFrom = false
+    if o.count('f') > 0 {
+        optFrom = o.arg('f').clone()
+        haveFrom = true
+    }
+    if o.count('w') > 0 { mail_j.setTimeout(o.num('w')) }
+    if o.count('H') > 0 { optConnect = o.arg('H').clone() }
+    if o.count('S') > 0 && (o.count('H') == 0 || o.later('S', 'H')) { optConnect = o.arg('S').clone() }
+    mail_j.setVerbose(o.count('v'))
+    let optT = o.on('t')
+    let optH = o.on('H')
+    var amPlain = false
+    // process -a[upm]<token> options
+    if o.on('a') && len(o.list('a')) == 0 { bb.showUsage() }
+    for t in o.list('a') {
+        if len(t) == 0 { continue }
+        if t[0] == 'u' { mail_j.setUser(&t[1..len(t)]) }
+        if t[0] == 'p' { mail_j.setPass(&t[1..len(t)]) }
+        if t[0] == 'm' {
+            let m1 = if len(t) > 1 { int(t[1]) | 0x20 } else { 0x20 }
+            if m1 == int('p') { amPlain = true }                  // PLAIN
+            else if m1 == int('l') { }                             // LOGIN (this is the default)
+            else { bb.errorMsgAndDie("unsupported AUTH method " + t[1..len(t)]) }
+        }
+    }
+    var st = St{list: [], args: o.argv.clone(), hasTo: false, code: 0, nheaders: 0}
+    let hasAuth = o.on('a')
+
+    // connect to server
+    var c = mail_j.newConn(0)
+    // connection helper ordered? ->
+    if optH {
+        // plug it in
+        mail_j.launchHelper(&["sh", "-c", optConnect.clone()])
+        // Now: our stdout will go to helper's stdin, helper's stdout will be available on our stdin.
+        // Wait for initial server message. If helper (such as openssl) invokes STARTTLS, the initial 220
+        // is swallowed by helper (and not repeated after TLS is initiated).
+        // We will send NOOP cmd to server and check the response.
+        // We should get 220+250 on plain connection, 250 on STARTTLSed session.
+        match sys.getenv("SMTP_ANTISPAM_DELAY") {
+            Some(d) {
+                bb.flushAll()
+                sys.nanosleep(atoiStr(&d), 0)
+            }
+            None {}
+        }
+        let code = smtpCheck(mut &c, "NOOP", false, -1)
+        if code == 220 {
+            // we got 220 - this is not STARTTLSed connection, eat 250 response to our NOOP
+            smtpCheck(mut &c, "", true, 250)
+        } else if code != 250 {
+            bb.errorMsgAndDie("SMTP init failed")
+        }
+    } else {
+        // vanilla connection
+        let fd = xconnect_j.createAndConnectStreamOrDie(&optConnect, 25)
+        // and make ourselves a simple IO filter
+        xio.xmoveFd(fd, 0)
+        xio.xdup2(0, 1)
+        // Wait for initial server 220 message
+        smtpCheck(mut &c, "", true, 220)
+    }
+
+    // we should start with modern EHLO
+    if 250 != smtpCheckp(mut &c, "EHLO %s", false, &host, true, -1) { smtpCheckp(mut &c, "HELO %s", false, &host, true, 250) }
+
+    // perform authentication
+    if hasAuth {
+        // read credentials unless they are given via -a[up] options
+        if !mail_j.haveUser() || !mail_j.havePass() { mail_j.getCredOrDie(4) }
+        if amPlain {
+            // C: AUTH PLAIN
+            // S: 334
+            // C: base64encoded(auth<NUL>user<NUL>pass)
+            // S: 235 2.7.0 Authentication successful
+            smtpCheck(mut &c, "AUTH PLAIN", false, 334)
+            // the format is: "authorization identity<NUL>username<NUL>password"; authorization identity is empty.
+            let u = mail_j.user()
+            let p = mail_j.pass()
+            var plain: []byte = [byte(0)]
+            for b in u.bytes() { append(mut &plain, b) }
+            append(mut &plain, byte(0))
+            for b in p.bytes() { append(mut &plain, b) }
+            mail_j.printbufBase64(&plain, len(plain))
+        } else {
+            // C: AUTH LOGIN
+            // S: 334 VXNlcm5hbWU6      ("Username:")
+            // C: base64encoded(user)
+            // S: 334 UGFzc3dvcmQ6      ("Password:")
+            // C: base64encoded(pass)
+            // S: 235 2.7.0 Authentication successful
+            smtpCheck(mut &c, "AUTH LOGIN", false, 334)
+            mail_j.printstrBase64(&mail_j.user())
+            smtpCheck(mut &c, "", false, 334)
+            mail_j.printstrBase64(&mail_j.pass())
+        }
+        smtpCheck(mut &c, "", false, 235)
+    }
+
+    // set sender
+    // got no sender address? use auth name, then UID username as a last resort
+    if !haveFrom {
+        let un = if mail_j.haveUser() { mail_j.user() } else { bb_pwd.xuid2uname(sys.getuid()) }
+        optFrom = un + "@" + xconnect_j.xgethostbynameName(&host)
+    }
+    smtpCheckp(mut &c, "MAIL FROM:<%s>", false, &optFrom, true, 250)
+
+    // process message
+
+    // read recipients from message and add them to those given on cmdline.
+    // this means we scan stdin for To:, Cc:, Bcc: lines until an empty line
+    // and then use the rest of stdin as message body
+    var lastHdr = HDR_OTHER
+    var bail = false
+    var pending: Option[str] = None          // a line to put through "dump" without reading
+    while true {
+        var s = ""
+        if pending.isSome() {
+            s = pending.unwrap()
+            pending = None
+        } else {
+            match fp0.fgetline() {
+                Some(l) { s = l }
+                None { break }
+            }
+        }
+        // put message lines doubling leading dots
+        if st.code != 0 {
+            // escape leading dots
+            // N.B. we need to escape the leading dot regardless of whether it is single or not character on the line
+            if len(s) > 0 && s[0] == '.' { bb.out(".") }
+            // dump read line
+            mail_j.sendRN(&s)
+            continue
+        }
+
+        // analyze headers
+        // To: or Cc: headers add recipients
+        var checkHdr = startsWithNoCase(&s, "To:")
+        if checkHdr { st.hasTo = true }
+        var addHeader = false
+        if optT {
+            if checkHdr || startsWithNoCase(&s, "cc:") {
+                rcpttoList(mut &c, &s[3..len(s)])
+                lastHdr = HDR_TOCC
+                addHeader = true
+            } else if startsWithNoCase(&s, "Bcc:") {
+                // Bcc: header adds blind copy (hidden) recipient
+                rcpttoList(mut &c, &s[4..len(s)])
+                lastHdr = HDR_BCC
+                continue                      // N.B. Bcc: vanishes from headers!
+            }
+        }
+        if !addHeader {
+            checkHdr = len(st.list) > 0 && isSpaceFirst(&s)
+            if hasColon(&s) || checkHdr {
+                // other headers go verbatim
+                // N.B. RFC2822 2.2.3 "Long Header Fields" allows for headers to occupy several lines.
+                // Continuation is denoted by prefixing additional lines with whitespace(s).
+                if checkHdr && lastHdr != HDR_OTHER {
+                    rcpttoList(mut &c, &s[1..len(s)])
+                    if lastHdr == HDR_BCC { continue }       // N.B. Bcc: vanishes from headers!
+                } else {
+                    lastHdr = HDR_OTHER
+                }
+                addHeader = true
+            }
+        }
+        if addHeader {
+            // N.B. we allow MAX_HEADERS generic headers at most to prevent attacks
+            st.nheaders += 1
+            if st.nheaders >= MAX_HEADERS {
+                bail = true
+                break
+            }
+            append(mut &st.list, s)
+        } else {
+            // a line without ":" (an empty line too, by definition) doesn't look like a valid header
+            // so stop "analyze headers" mode
+            if !reenter(mut &c, mut &st) {
+                bail = true
+                break
+            }
+            // go dump message body
+            // N.B. "s" already contains the first non-header line, so pretend we read it from input
+            pending = Some(s)
+        }
+    }
+    if !bail {
+        // odd case: we didn't stop "analyze headers" mode -> message body is empty. Reenter the loop
+        // N.B. after reenter code will be > 0
+        if st.code == 0 {
+            if !reenter(mut &c, mut &st) {
+                bail = true
+            } else {
+                // !s means: we read nothing, and nothing to be read in the future.
+                // just dump empty line and break the loop
+                mail_j.sendRN("")
+            }
+        }
+    }
+    if !bail {
+        // finalize the message
+        smtpCheck(mut &c, ".", false, 250)
+    }
+    // ... and say goodbye
+    smtpCheck(mut &c, "QUIT", false, 221)
+    return 0
+}
