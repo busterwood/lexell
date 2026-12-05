@@ -7,9 +7,8 @@ import "../libbb/human_readable"
 import "../libbb/num"
 import "../libbb/sys"
 import "../libbb/xio"
-
-// SIGUSR1 prints the statistics: the one place a C-callable handler is needed.
-extern "c" fn ddSignal(sig: i32, h: extern fn(i32)): ptr as "signal"
+import "io"
+import "task"
 
 const IFD: int = 0
 const OFD: int = 1
@@ -34,6 +33,7 @@ const FLAG_STATUS_NONE: int = 1 << 14
 const FLAG_STATUS_NOXFER: int = 1 << 15
 
 const O_DIRECT: int = 0x4000
+const F_GETFD: int = 1
 const F_GETFL: int = 3
 const F_SETFL: int = 4
 
@@ -45,13 +45,17 @@ var IN_PART: int = 0
 var TOTAL_BYTES: int = 0
 var BEGIN_TIME_US: int = 0
 var FLAGS: int = 0
+// SIGUSR1 prints the statistics: signal_SA_RESTART_empty_mask(SIGUSR1, dd_output_status). Here it is
+// an inbox (this is its mask, 0 before it exists), looked at before every read and write and while
+// one of them waits, which is where the C handler can strike.
+var USR1: int = 0
 
 fn monotonicUs(): int {
     let t = sys.clockGettime(sys.CLOCK_MONOTONIC)
     return t.sec * 1000000 + t.nsec / 1000
 }
 
-fn ddOutputStatus(sig: i32) {
+fn ddOutputStatus() {
     let nowUs = monotonicUs()   // before fprintf
 
     // Deliberately using %u, not %d
@@ -92,13 +96,43 @@ fn clearODirect(fd: int): bool {
     return false
 }
 
+// Waits until fd is ready for ev (io.POLLIN, io.POLLOUT), printing the statistics for each SIGUSR1
+// that comes meanwhile (or came before): the SA_RESTART handler around a read or write.
+fn waitFd(fd: int, ev: int) {
+    if USR1 == 0 { return }
+    while true {
+        var fds = [io.pollFd(fd, ev)]
+        match io.poll(mut &fds, -1, USR1) {
+            Ok(p) {
+                if p.sig == 0 { return }
+                ddOutputStatus()
+            }
+            Err(_) { return }
+        }
+    }
+}
+
+// safe_read, after the wait
+fn readOnce(buf: mut &[byte], n: int): int {
+    waitFd(IFD, io.POLLIN)
+    return sys.safeRead(IFD, buf, n)
+}
+
 fn ddRead(ibuf: mut &[]byte, ibs: int): int {
     while true {
         var n = 0
         if FLAGS & FLAG_FULLBLOCK != 0 {
-            n = sys.fullRead(IFD, mut &ibuf, ibs)
+            // full_read: until ibs bytes or end of file; -1 only if the first read fails
+            var total = 0
+            var r = 0
+            while total < ibs {
+                r = readOnce(mut &ibuf[total..ibs], ibs - total)
+                if r <= 0 { break }
+                total += r
+            }
+            n = if r < 0 && total == 0 { -1 } else { total }
         } else {
-            n = sys.safeRead(IFD, mut &ibuf, ibs)
+            n = readOnce(mut &ibuf, ibs)
         }
         if n < 0 && FLAGS & FLAG_IDIRECT != 0 && clearODirect(IFD) { continue }
         return n
@@ -106,11 +140,23 @@ fn ddRead(ibuf: mut &[]byte, ibs: int): int {
     return -1
 }
 
+// full_write to OFD, each write after the wait
+fn fullWrite(buf: &[]byte, len: int): int {
+    var total = 0
+    while total < len {
+        waitFd(OFD, io.POLLOUT)
+        let r = sys.safeWrite(OFD, &buf[total..len], len - total)
+        if r < 0 { return if total > 0 { total } else { -1 } }
+        total += r
+    }
+    return total
+}
+
 // write_and_stats: true on failure.
 fn writeAndStats(buf: &[]byte, len: int, obs: int, filename: &str): bool {
     var n = 0
     while true {
-        n = sys.fullWrite(OFD, &buf[0..len], len)
+        n = fullWrite(&buf, len)
         if n < 0 && FLAGS & FLAG_ODIRECT != 0 && clearODirect(OFD) { continue }
         break
     }
@@ -268,7 +314,16 @@ pub fn main(argv: []str): int {
         obuf = allocBuf(obs)
     }
 
-    ddSignal(i32(sys.SIGUSR1), ddOutputStatus)
+    // signal_SA_RESTART_empty_mask(SIGUSR1, dd_output_status). The inbox's signalfd (and the event
+    // loop's epoll set, when a wait blocks) take the lowest free descriptors: with standard input or
+    // output closed they would become fd 0 or 1, where the C dd reads or writes (and sees EBADF). Then
+    // SIGUSR1 keeps its default action here (the C would print the statistics).
+    var usr1: Option[task.Signals] = None
+    if sys.fcntl(IFD, F_GETFD, 0) >= 0 && sys.fcntl(OFD, F_GETFD, 0) >= 0 {
+        let inbox = task.signals(&[task.SIGUSR1])
+        USR1 = inbox.mask()
+        usr1 = Some(inbox)
+    }
     BEGIN_TIME_US = monotonicUs()
 
     if haveInfile {
@@ -405,6 +460,6 @@ pub fn main(argv: []str): int {
         exitcode = 0
     }
     // out_status:
-    if FLAGS & FLAG_STATUS_NONE == 0 { ddOutputStatus(i32(0)) }
+    if FLAGS & FLAG_STATUS_NONE == 0 { ddOutputStatus() }
     return exitcode
 }

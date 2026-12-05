@@ -340,3 +340,27 @@ seq 1 3000 > in; bb dd if=in of=out bs=1G seek=9999999999999 2>err; echo "rc=$?"
 seq 1 3000 > in; bb dd if=in of=out bs=1 seek=9223372036854775807 2>err; echo "rc=$?"; sed -E 's/[0-9.]+ seconds, [0-9.]+ ?[A-Za-z]*B\/s$/T seconds, S B\/s/' err; rm -f err; ls
 ## dd skip too large
 seq 1 3000 > in; bb dd if=in of=out bs=1 skip=9223372036854775807 2>err; echo "rc=$?"; sed -E 's/[0-9.]+ seconds, [0-9.]+ ?[A-Za-z]*B\/s$/T seconds, S B\/s/' err; rm -f err; ls
+## dd prints the statistics on USR1 while it waits for input
+{ printf abc; sleep 1; printf de; } | "$BB_LINKS/dd" bs=2 2>err > out & p=$!
+sleep 0.5; kill -USR1 $p
+wait $p; echo "rc=$?"
+sed -E 's/copied, .*/copied, T/' err; cat out; echo; rm err
+## dd prints the statistics on USR1 with status=none and status=noxfer
+{ printf abc; sleep 1; } | "$BB_LINKS/dd" bs=1 status=none 2>err > out & p=$!
+sleep 0.5; kill -USR1 $p
+wait $p; echo "rc=$?"
+sed -E 's/copied, .*/copied, T/' err; cat out; echo
+{ printf abc; sleep 1; } | "$BB_LINKS/dd" bs=1 status=noxfer 2>err > out & p=$!
+sleep 0.5; kill -USR1 $p
+wait $p; echo "rc=$?"
+sed -E 's/copied, .*/copied, T/' err; rm err
+## dd prints the statistics on USR1 while a write waits
+"$BB_LINKS/dd" if=/dev/zero bs=65536 count=4 2>err | { sleep 1.5; wc -c; } &
+sleep 0.7; kill -USR1 $(pgrep -n -f "$BB_LINKS/dd")
+wait
+sed -E 's/copied, .*/copied, T/' err; rm err
+## dd dies of TERM and HUP
+{ printf abc; sleep 2; } | "$BB_LINKS/dd" 2>err > out & p=$!
+sleep 0.3; kill -TERM $p; { wait $p; } 2>/dev/null; echo "rc=$?"; cat err out
+{ printf abc; sleep 2; } | "$BB_LINKS/dd" 2>err > out & p=$!
+sleep 0.3; kill -HUP $p; { wait $p; } 2>/dev/null; echo "rc=$?"; cat err out
