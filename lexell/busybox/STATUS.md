@@ -99,6 +99,7 @@
 | usleep | coreutils/usleep.c |  | 15/15 | 2/2 |
 | uudecode | coreutils/uudecode.c |  | 39/39 |  |
 | uuencode | coreutils/uuencode.c | 19/19 | 18/18 |  |
+| watch | procps/watch.c |  | 29/29 + tmux 4 | tmux header-with-clock case skipped |
 | wc | coreutils/wc.c | 5/5 | 40/40 |  |
 | xargs | findutils/xargs.c | 12/12 | 97/97 | 6/6 |
 | xz | archival/bbunzip.c | no upstream tests | in unxz cases |  |
