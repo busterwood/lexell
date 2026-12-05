@@ -11,3 +11,4 @@
 | rev | util-linux/rev.c | 4/4 | 23/23 | |
 | strings | miscutils/strings.c | 1/1 | 36/36 | |
 | true | coreutils/true.c | 2/2 | 1/1 | |
+| xargs | findutils/xargs.c | 12/12 | 97/97 | 6/6 |

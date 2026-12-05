@@ -1,0 +1,488 @@
+// xargs: run PROG on every item given by stdin. A port of findutils/xargs.c
+// with every FEATURE_XARGS_SUPPORT_* of defconfig (confirmation, quotes, -x,
+// -0, -I/-i, -P, -a).
+// applet: xargs
+
+import "../libbb/ask_confirmation"
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/num"
+import "../libbb/replace"
+import "../libbb/sys"
+import "../libbb/vfork_daemon_rexec"
+import "../libbb/xio"
+
+const NORM: int = 0
+const QUOTE: int = 1
+const BACKSLASH: int = 2
+const SPACE: int = 4
+
+const OPT_VERBOSE: int = 1 << 0
+const OPT_NO_EMPTY: int = 1 << 1
+const OPT_UPTO_NUMBER: int = 1 << 2
+const OPT_UPTO_SIZE: int = 1 << 3
+const OPT_EOF_STRING: int = 1 << 4         // GNU: -e[<param>]
+const OPT_EOF_STRING1: int = 1 << 5        // SUS: -E<param>
+const OPT_STDIN_TTY: int = 1 << 6
+const OPT_INTERACTIVE: int = 1 << 7
+const OPT_TERMINATE: int = 1 << 8
+const OPT_ZEROTERM: int = 1 << 9
+const OPT_REPLSTR: int = 1 << 10
+const OPT_REPLSTR1: int = 1 << 11
+
+const CURRENT_TTY: str = "/dev/tty"
+
+// The globals of xargs.c.
+type G = record {
+    args: []str
+    argv: []str
+    replStr: str
+    eolCh: byte
+    eofStr: Option[str]
+    fdTty: int
+    fdStdin: int
+    runningProcs: int
+    maxProcs: int
+    xargsExitcode: int
+    state: int                // process_stdin__state
+    q: byte                   // process_stdin__q
+    inp: xio.File              // stdin
+    buf: []byte               // buf[n_max_chars+1]
+}
+
+// ISSPACE: in POSIX/C locale isspace is only "\t\n\v\f\r" and space.
+fn isSpace(c: int): bool { return c == 32 || (c >= 9 && c <= 13) }
+
+// Returns 0 if xargs should continue (but may set xargsExitcode to 123).
+// Else sets xargsExitcode to the error code and returns nonzero.
+//
+// If maxProcs == 0, performs final waitpid() loop for all children.
+fn xargsExec(g: mut &G, opt: int): int {
+    var status = 0
+    if opt & OPT_STDIN_TTY != 0 { xio.xdup2(g.fdTty, 0) }
+    var spawnErr = 0
+    // spawn() starts with fflush_all(), which for stdin lseeks back over unread
+    // buffered input (and fails with ESPIPE on a pipe)
+    bb.flushAll()
+    g.inp.syncInput()
+    if g.maxProcs == 1 {
+        status = vfork_daemon_rexec.spawnAndWait(&g.args)
+        spawnErr = vfork_daemon_rexec.spawnErrno()
+    } else {
+        while true {      // again
+            var w = sys.Wait{pid: 0, status: 0}
+            if g.runningProcs >= g.maxProcs {
+                w = vfork_daemon_rexec.safeWaitpid(-1, 0)
+            } else {
+                w = vfork_daemon_rexec.waitAnyNohang()
+            }
+            if w.pid > 0 {
+                // We may have children we don't know about:
+                // sh -c 'sleep 1 & exec xargs ...'
+                // Do not make runningProcs go negative.
+                if g.runningProcs != 0 { g.runningProcs -= 1 }
+                status = if sys.wifsignaled(w.status) { 0x180 + sys.wtermsig(w.status) } else { sys.wexitstatus(w.status) }
+                if status > 0 && status < 255 {
+                    // See below why 123 does not abort
+                    g.xargsExitcode = 123
+                    status = 0
+                }
+                if status == 0 { continue }       // maybe we have more children?
+                // else: "bad" status, will bail out
+            } else if g.maxProcs != 0 {
+                // Not in final waitpid() loop, and runningProcs < maxProcs: start more procs
+                status = vfork_daemon_rexec.spawn(&g.args)
+                spawnErr = vfork_daemon_rexec.spawnErrno()
+                // here "status" actually holds pid, or -1
+                if status > 0 {
+                    g.runningProcs += 1
+                    status = 0
+                }
+                // else: status == -1 (failed to fork or exec)
+            } else {
+                // final waitpid() loop: must be ECHILD "no more children"
+                status = 0
+            }
+            break
+        }
+    }
+    // Manpage:
+    // xargs exits with the following status:
+    // 0 if it succeeds
+    // 123 if any invocation of the command exited with status 1-125
+    // 124 if the command exited with status 255
+    // 125 if the command is killed by a signal
+    // 126 if the command cannot be run
+    // 127 if the command is not found
+    // 1 if some other error occurred.
+    var done = false
+    if status < 0 {
+        var e = if spawnErr != 0 { spawnErr } else { sys.errno() }
+        bb.errorMsgErrno(&g.args[0], e)
+        // the message's own fflush_all() syncs stdin again, clobbering errno when that fails
+        let se = g.inp.syncInput()
+        if se != 0 { e = se }
+        status = if e == sys.ENOENT { 127 } else { 126 }
+    } else if status >= 0x180 {
+        bb.errorMsg("'" + g.args[0] + "' terminated by signal " + (status - 0x180).toStr())
+        status = 125
+    } else if status != 0 {
+        if status == 255 {
+            bb.errorMsg(g.args[0] + ": exited with status 255; aborting")
+            status = 124
+            done = true
+        }
+        if !done {
+            // "123 if any invocation of the command exited with status 1-125"
+            // This implies that nonzero exit code is remembered,
+            // but does not cause xargs to stop: we return 0.
+            g.xargsExitcode = 123
+            status = 0
+        }
+    }
+    if status != 0 { g.xargsExitcode = status }
+    if opt & OPT_STDIN_TTY != 0 { xio.xdup2(g.fdStdin, 0) }
+    return status
+}
+
+// The string at buf[at..] up to its NUL.
+fn cstr(buf: &[byte], at: int): str {
+    var e = at
+    while e < len(buf) && buf[e] != 0 { e += 1 }
+    return strFromBytes(&buf[at..e])
+}
+
+// process_stdin: reads characters into buf[nMaxChars+1], and when a parameter
+// delimiter is seen, stores a new parameter in args. If reading discovers
+// that the last chars do not form the complete parameter, the offset of the
+// first such "tail character" is returned (buf has an extra byte at the end to
+// accommodate the terminating NUL of the tail). Otherwise the result points to a
+// NUL byte. On entry buf may contain some "seed chars" which are to become the
+// beginning of the first parameter.
+fn processStdin(g: mut &G, nMaxChars: int, nMaxArgIn: int): int {
+    var nMaxArg = nMaxArgIn
+    var s = 0                    // start of the word
+    var p = s + len(cstr(&g.buf, 0))    // end of the word
+    let end = nMaxChars          // past buffer's end
+    while true {
+        var c = g.inp.getc()
+        var closeWord = false
+        var set = false
+        if c < 0 {
+            if p != s { closeWord = true } else { break }
+        } else if g.state == BACKSLASH {
+            g.state = NORM
+            set = true
+        } else if g.state == QUOTE {
+            if c != int(g.q) {
+                set = true
+            } else {
+                g.q = 0
+                g.state = NORM
+            }
+        } else {                 // state == NORM
+            if isSpace(c) {
+                if p != s { closeWord = true }
+            } else {
+                if c == int('\\') {
+                    g.state = BACKSLASH
+                } else if c == int('\'') || c == int('"') {
+                    g.q = byte(c)
+                    g.state = QUOTE
+                } else {
+                    set = true
+                }
+            }
+        }
+        if closeWord {
+            g.state = SPACE
+            c = 0
+            set = true
+        }
+        if set {
+            g.buf[p] = byte(c)
+            p += 1
+        }
+        if g.state == SPACE {    // word's delimiter or EOF detected
+            g.state = NORM
+            if g.q != 0 {
+                bb.errorMsgAndDie("unmatched " + (if g.q == '\'' { "single" } else { "double" }) + " quote")
+            }
+            // A full word is loaded
+            let word = cstr(&g.buf, s)
+            var hitEof = false
+            match &g.eofStr {
+                Some(e) { hitEof = word == e }
+                None {}
+            }
+            if hitEof {
+                while g.inp.getc() >= 0 {}
+                p = s
+                break
+            }
+            append(mut &g.args, word)
+            s = p
+            nMaxArg -= 1
+            if nMaxArg == 0 { break }
+        }
+        if p == end { break }
+    }
+    g.buf[p] = 0
+    return s
+}
+
+// process0_stdin: -0, NUL-terminated items.
+fn process0Stdin(g: mut &G, nMaxChars: int, nMaxArgIn: int): int {
+    var nMaxArg = nMaxArgIn
+    var s = 0
+    var p = s + len(cstr(&g.buf, 0))
+    let end = nMaxChars
+    while true {
+        var c = g.inp.getc()
+        if c < 0 {
+            if p == s { break }
+            c = 0
+        }
+        g.buf[p] = byte(c)
+        p += 1
+        if c == 0 {              // NUL or EOF detected
+            // A full word is loaded
+            append(mut &g.args, cstr(&g.buf, s))
+            s = p
+            nMaxArg -= 1
+            if nMaxArg == 0 { break }
+        }
+        if p == end { break }
+    }
+    g.buf[p] = 0
+    return s
+}
+
+// process_stdin_with_replace: used if -I<repl> was specified. In this mode,
+// words aren't appended to PROG ARGS. Instead, the entire input line is read,
+// then the <repl> string in every PROG and ARG is replaced with the line:
+//  echo -e "ho ho\nhi" | xargs -I_ cmd __ _
+// results in "cmd 'ho hoho ho' 'ho ho'"; "cmd 'hihi' 'hi'".
+// -n MAX_ARGS seems to be ignored. Tested with GNU findutils 4.5.10.
+fn processStdinWithReplace(g: mut &G, nMaxChars: int): int {
+    let end = nMaxChars
+    var p = 0
+    while true {
+        var c = g.inp.getc()
+        if p == 0 {
+            if c < 0 { break }                    // last line is empty, return ""
+            if c == int(g.eolCh) { continue }     // empty line, ignore
+            // Skip leading whitespace of each line
+            if isSpace(c) { continue }
+        }
+        if c < 0 || c == int(g.eolCh) { c = 0 }
+        g.buf[p] = byte(c)
+        p += 1
+        if c == 0 {              // EOL or EOF detected
+            let line = cstr(&g.buf, 0)
+            for a in &g.argv {
+                var arg = a.clone()
+                if replace.countStrstr(a, &g.replStr) != 0 {
+                    arg = replace.substituteString(a, &g.replStr, &line)
+                }
+                append(mut &g.args, arg)
+            }
+            p = 0
+            break
+        }
+        if p == end { break }
+    }
+    g.buf[p] = 0
+    return 0
+}
+
+// xargs_ask_confirmation: prompts the user and reads the answer from /dev/tty, not stdin.
+fn xargsAskConfirmation(): bool {
+    var tty = xio.xfopenForRead(CURRENT_TTY)
+    sys.writeStr(2, " ?...")
+    let r = ask_confirmation.askYConfirmationFile(mut &tty)
+    tty.close()
+    return r
+}
+
+// What getopt32 stores for the options that share a variable (-e/-E into
+// eof_str, -I/-i into repl_str): the value of the last one on the command line.
+// Scans the options the way getopt does ("+" stops at the first operand).
+fn lastShared(argv: &[]str, a: byte, b: byte): Option[str] {
+    var last: Option[str] = None
+    var i = 1
+    while i < len(argv) {
+        let w: &str = &argv[i]
+        if len(w) < 2 || w[0] != '-' { break }
+        if w == "--" { break }
+        if w[1] == '-' {
+            i += 1
+            continue
+        }
+        var k = 1
+        var next = false
+        while k < len(w) && !next {
+            let ch = w[k]
+            if ch == a || ch == b {
+                // 'e' and 'i' take an attached argument only; 'E' and 'I' the rest or the next word
+                if ch == 'e' || ch == 'i' {
+                    if k + 1 < len(w) { last = Some(w[k + 1..].clone()) }
+                    next = true
+                } else if k + 1 < len(w) {
+                    last = Some(w[k + 1..].clone())
+                    next = true
+                } else {
+                    if i + 1 < len(argv) { last = Some(argv[i + 1].clone()) }
+                    i += 1
+                    next = true
+                }
+            } else if ch == 'n' || ch == 's' || ch == 'P' || ch == 'a' || ch == 'E' || ch == 'I' {
+                if k + 1 >= len(w) { i += 1 }
+                next = true
+            } else if ch == 'e' || ch == 'i' {
+                next = true
+            }
+            k += 1
+        }
+        i += 1
+    }
+    return last
+}
+
+pub fn main(argv: []str): int {
+    var g = G{args: [], argv: [], replStr: "{}", eolCh: '\n', eofStr: None, fdTty: 0, fdStdin: 0,
+              runningProcs: 0, maxProcs: 1, xargsExitcode: 0, state: NORM, q: 0,
+              inp: xio.stdinFile(), buf: []}
+    let o = getopt.getopt32long(&argv, "+trn:s:e::E:opx0I:i::P:+a:", "no-run-if-empty\0\x00r")
+    var opt = o.flags
+    if opt & OPT_EOF_STRING != 0 || opt & OPT_EOF_STRING1 != 0 {
+        match lastShared(&argv, 'e', 'E') {
+            Some(v) { if len(v) > 0 || opt & OPT_EOF_STRING1 != 0 { g.eofStr = Some(v) } }
+            None {}
+        }
+    }
+    if opt & (OPT_REPLSTR | OPT_REPLSTR1) != 0 {
+        match lastShared(&argv, 'i', 'I') {
+            Some(v) { if len(v) > 0 || o.on('I') { g.replStr = v } }
+            None {}
+        }
+    }
+    if o.on('P') { g.maxProcs = o.num('P') }
+    if g.maxProcs <= 0 { g.maxProcs = 100 }       // -P0 means "run lots of them"; let's not go crazy high
+
+    if o.on('a') {
+        let fd = xio.xopen(o.arg('a'), sys.O_RDONLY)
+        xio.xmoveFd(fd, 0)
+    }
+
+    // -E ""? You may wonder why not just omit -E?
+    // This is used for portability: old xargs was using "_" as default for -E / -e
+    if opt & OPT_EOF_STRING1 != 0 {
+        match &g.eofStr {
+            Some(v) { if len(v) == 0 { g.eofStr = None } }
+            None {}
+        }
+    }
+    var mode = 0                  // 0 process_stdin, 1 process0_stdin, 2 with replace
+    if opt & OPT_ZEROTERM != 0 {
+        mode = 1
+        g.eolCh = 0
+    }
+    var cmd = o.argv.clone()
+    if len(cmd) == 0 {
+        // default behavior is to echo all the filenames
+        append(mut &cmd, "echo")
+    }
+
+    // The Open Group Base Specifications Issue 6: "The xargs utility shall
+    // limit the command line length such that when the command line is
+    // invoked, the combined argument and environment lists shall not exceed
+    // {ARG_MAX}-2048 bytes".
+    var r = sys.sysconf(0)        // _SC_ARG_MAX
+    if r < 0 || r > 64 * 1024 * 1024 { r = 64 * 1024 * 1024 }
+    var nMaxChars = r
+    if nMaxChars > 32 * 1024 { nMaxChars = 32 * 1024 }
+    // POSIX suggests substracting 2048 bytes from sysconf(_SC_ARG_MAX)
+    // so that the process may safely modify its environment.
+    nMaxChars -= 2048
+
+    if opt & OPT_UPTO_SIZE != 0 { nMaxChars = num.xatouRange(o.arg('s'), 1, num.INT_MAX) }
+    // Account for prepended fixed arguments
+    var nChars = 0
+    for a in &cmd { nChars += len(a) + 1 }
+    nMaxChars -= nChars
+    // Sanity check
+    if nMaxChars <= 0 { bb.errorMsgAndDie("can't fit single argument within argument list size limit") }
+
+    g.buf = array(nMaxChars + 1, byte(0))
+
+    var nMaxArg = nMaxChars
+    if opt & OPT_UPTO_NUMBER != 0 { nMaxArg = num.xatouRange(o.arg('n'), 1, num.INT_MAX) }
+
+    if opt & (OPT_REPLSTR | OPT_REPLSTR1) != 0 {
+        // -I<str>: Unmodified args are kept in argv, args receives argv[i]
+        // with <str> replaced with input line.
+        g.argv = cmd.clone()
+        mode = 2
+        // Make -I imply -r. GNU findutils seems to do the same:
+        // (otherwise "echo -n | xargs -I% echo %" would SEGV)
+        opt = opt | OPT_NO_EMPTY
+    } else {
+        // Store the command to be executed, part 1.
+        for a in &cmd { append(mut &g.args, a.clone()) }
+    }
+
+    if opt & OPT_STDIN_TTY != 0 {
+        g.fdTty = xio.xopen(CURRENT_TTY, sys.O_RDONLY)
+        sys.fcntl(g.fdTty, 2, 1)
+        g.fdStdin = sys.dup(0)
+        sys.fcntl(g.fdStdin, 2, 1)
+    }
+
+    let initialIdx = len(g.args)
+    while true {
+        while len(g.args) > initialIdx { pop(mut &g.args) }
+        var rem = 0
+        if mode == 0 {
+            rem = processStdin(mut &g, nMaxChars, nMaxArg)
+        } else if mode == 1 {
+            rem = process0Stdin(mut &g, nMaxChars, nMaxArg)
+        } else {
+            rem = processStdinWithReplace(mut &g, nMaxChars)
+        }
+        if len(g.args) == initialIdx {       // not even one ARG was added?
+            if g.buf[rem] != 0 { bb.errorMsgAndDie("argument line too long") }
+            if opt & OPT_NO_EMPTY != 0 { break }
+        }
+        opt = opt | OPT_NO_EMPTY
+
+        if opt & (OPT_INTERACTIVE | OPT_VERBOSE) != 0 {
+            var line = ""
+            var first = true
+            for a in &g.args {
+                if !first { line.addByte(' ') }
+                line += a
+                first = false
+            }
+            if opt & OPT_INTERACTIVE == 0 { line.addByte('\n') }
+            sys.writeStr(2, &line)
+        }
+
+        if opt & OPT_INTERACTIVE == 0 || xargsAskConfirmation() {
+            if xargsExec(mut &g, opt) != 0 { break }     // xargsExitcode is set by xargsExec()
+        }
+
+        // overlapping_strcpy(buf, rem)
+        var k = 0
+        while g.buf[rem + k] != 0 {
+            g.buf[k] = g.buf[rem + k]
+            k += 1
+        }
+        g.buf[k] = 0
+    }
+
+    g.maxProcs = 0
+    xargsExec(mut &g, opt)       // final waitpid() loop
+    g.inp.syncInput()            // exit() flushes stdin too
+    return g.xargsExitcode
+}
