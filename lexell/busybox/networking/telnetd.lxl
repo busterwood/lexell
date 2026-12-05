@@ -1,0 +1,763 @@
+// telnetd: the telnet server (networking/telnetd.c): standalone and inetd modes, -w (inetd wait)
+// and -K, built with the reference .config (no selftest, no utmp).
+//
+// The C code keeps two structures per session (pty_to_net and net_to_pty) with ring buffers,
+// linked by a "sibling" pointer, on the ioloop list. Here a connection is an id in the IoState
+// and the per-connection state is in T.conns under the same id; a sibling is an id (-1: none).
+// The utmp records of FEATURE_UTMP are not written; the log goes to syslog in the C code unless
+// the server runs with -F and without -S, here it is dropped in that case.
+// applet: telnetd
+
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/getpty"
+import "../libbb/ioloop"
+import "../libbb/num"
+import "../libbb/sys"
+import "../libbb/time"
+import "../libbb/vfork_daemon_rexec"
+import "../libbb/xconnect"
+import "../libbb/xio"
+
+const IAC: int = 255
+const DONT: int = 254
+const DO: int = 253
+const WONT: int = 252
+const WILL: int = 251
+const SB: int = 250
+const SE: int = 240
+const NOP: int = 241
+const AYT: int = 246
+const TELOPT_ECHO: int = 1
+const TELOPT_SGA: int = 3
+const TELOPT_NAWS: int = 31
+
+const TO_NET_BUFSIZE: int = 2048
+const TO_NET_BUFMASK: int = 2047
+const TO_PTY_BUFSIZE: int = 2048
+const TO_PTY_BUFMASK: int = 2047
+
+const K_ACCEPT: int = 0
+const K_PTY2NET: int = 1
+const K_NET2PTY: int = 2
+
+const TIOCSWINSZ: int = 0x5414
+const TIOCSPGRP: int = 0x5410
+const UINT_MAX: int = 0xffffffff
+
+var WATCH_CHILD: bool = false          // -K
+
+type TConn = record {
+    kind: int
+    shellPid: int
+    sibling: int               // -1: none
+    rdidx: int
+    wridx: int
+    size: int
+    deadlineUs: int
+    eioCount: int
+    respondToAYT: bool
+    extraByte: int             // extra_byte_to_write
+    skipLfOrNul: bool
+    buf: []byte
+}
+
+type T = record {
+    conns: []TConn
+    verbose: int
+    loginpath: str
+    issuefile: str
+}
+
+fn log1(t: &T, msg: &str) { if t.verbose != 0 { bb.errorMsg(msg) } }
+
+fn nowUs(): int { return time.monotonicUs() & UINT_MAX }
+
+fn newTConn(kind: int, bufsize: int): TConn {
+    return TConn{kind: kind, shellPid: 0, sibling: -1, rdidx: 0, wridx: 0, size: 0, deadlineUs: 0, eioCount: 0, respondToAYT: false,
+        extraByte: 0, skipLfOrNul: false, buf: array(bufsize, byte(0))}
+}
+
+// The ioloop connection and its state, together.
+fn addConn(t: mut &T, io: mut &ioloop.IoState, kind: int, bufsize: int, rfd: int, wfd: int): int {
+    let id = ioloop.insertConn(mut &io, rfd, wfd)
+    append(mut &t.conns, newTConn(kind, bufsize))
+    return id
+}
+
+// conn_close_fds_remove_and_free, after "you have no sibling now"
+fn removeAndFree(t: mut &T, io: mut &ioloop.IoState, id: int) {
+    let sib = t.conns[id].sibling
+    if sib >= 0 { t.conns[sib].sibling = -1 }
+    ioloop.connCloseFds(mut &io, id)
+    ioloop.removeConn(mut &io, id)
+}
+
+fn fabricateCtrlDOnPty(fd: int) {
+    var tio: []byte = array(60, byte(0))
+    // Master pty can see slave's termios - abuse that
+    if sys.tcgetattr(fd, mut &tio) != 0 { return }
+    let lflag = int(tio[12]) | (int(tio[13]) << 8) | (int(tio[14]) << 16) | (int(tio[15]) << 24)
+    let veof = tio[17 + 4]
+    if lflag & 2 != 0 && veof != 0 {          // ICANON
+        // _Should_ look like EOF on input on the slave side...
+        let b: []byte = [veof]
+        sys.safeWrite(fd, &b, 1)       // usually ^D
+        // One ^D often won't do. If a program was blocked on read already, ^D makes _that_ read return,
+        // but the program will likely read more (it did not interpret above as EOF), block, and die.
+        sys.safeWrite(fd, &b, 1)       // here is another EOF for you
+    }
+}
+
+// ------------------------------------------------------------------------------ net to pty
+
+// read_byte_unescaping_IAC: the byte at *p, skipping the second IAC of an IAC IAC pair.
+type Rb = value record { c: int; p: int; iacCnt: int }
+fn readByteUnescapingIac(b: &[byte], p: int, iacCnt: int): Rb {
+    let c = int(b[p])
+    var np = p + 1
+    var cnt = iacCnt
+    if c == IAC && np < len(b) && int(b[np]) == IAC {
+        cnt += 1
+        np += 1
+    }
+    return Rb{c: c, p: np, iacCnt: cnt}
+}
+
+fn net2ptyShouldPollWrite(t: mut &T, io: mut &ioloop.IoState, id: int): int {
+    if io.conns[id].writeFd < 0 { return 0 }     // did slave close its pty?
+    while true {
+        let size = t.conns[id].size
+        if size == 0 { return 0 }
+        var wridx = t.conns[id].wridx
+        if t.conns[id].skipLfOrNul {
+            // last char we wrote was '\r'
+            t.conns[id].skipLfOrNul = false
+            // we have the next one: examine
+            let c0 = t.conns[id].buf[wridx]
+            if c0 == '\n' || c0 == 0 {
+                // drop it now
+                t.conns[id].wridx = (wridx + 1) & TO_PTY_BUFMASK
+                t.conns[id].size = size - 1
+                continue
+            }
+            // else: not '\r\n' or '\rNUL'
+        }
+        if int(t.conns[id].buf[wridx]) != IAC { return size }         // very likely
+        if size == 1 {                       // we only have one char: IAC
+            if io.conns[id].readFd < 0 { t.conns[id].size = 0 }       // EOF was seen: ignore incomplete IAC, prevent infinite loop
+            return 0                                                   // "can't write"
+        }
+        // size is >= 2 and buf[0] is IAC
+
+        // Cannot process IACs which wrap around buffer's end.
+        // Worst case: IAC SB NAWS with all bytes IAC-escaped = 13 bytes
+        while wridx > TO_PTY_BUFSIZE - 14 {
+            if wridx < t.conns[id].rdidx {
+                // |.......WRxRD.| Buffer is not wrapped
+                break
+            }
+            // Possible situations: |xRD.......WRx| wrapped, |xxxxxxxxRDWRx| wrapped and full! rdidx = wridx
+            // Rotate entire buffer 8 bytes back
+            var nb: []byte = array(TO_PTY_BUFSIZE, byte(0))
+            for k in 0..TO_PTY_BUFSIZE - 8 { nb[k] = t.conns[id].buf[k + 8] }
+            for k in 0..8 { nb[TO_PTY_BUFSIZE - 8 + k] = t.conns[id].buf[k] }
+            t.conns[id].buf = nb
+            wridx -= 8                       // can't underflow
+            t.conns[id].wridx = wridx
+            t.conns[id].rdidx = (t.conns[id].rdidx - 8) & TO_PTY_BUFMASK
+        }
+
+        let b1 = int(t.conns[id].buf[wridx + 1])
+        if b1 == IAC { return size }         // IAC-IAC: we have something to write
+
+        if b1 >= 240 && b1 <= 249 {
+            // 2-byte commands (240..250 and 255): IAC SE (240) End of subnegotiation. Treated as NOP.
+            // IAC NOP (241) NOP. IAC BRK (243) Break. IAC AYT (246) Are you there. Others are ignored too.
+            let sib = t.conns[id].sibling
+            if b1 == AYT && sib >= 0 { t.conns[sib].respondToAYT = true }     // notify other pipe that AYT was seen
+            // NOP (241). Ignore (putty keepalive, etc). All other 2-byte commands also treated as NOPs here
+            t.conns[id].wridx = (wridx + 2) & TO_PTY_BUFMASK
+            t.conns[id].size = size - 2
+            continue
+        }
+        if size <= 2 {
+            // only 2 bytes of the longer IAC is in the buffer: incomplete, can't process
+            if io.conns[id].readFd < 0 { t.conns[id].size = 0 }
+            return 0
+        }
+        var increment = 3
+        if b1 == SB {
+            if int(t.conns[id].buf[wridx + 2]) == TELOPT_NAWS {
+                // IAC,SB,TELOPT_NAWS,<4 bytes possibly IAC-escaped>,IAC,SE
+                if size < 9 {        // postpone parsing until have 9+ bytes
+                    if io.conns[id].readFd < 0 { t.conns[id].size = 0 }
+                    return 0
+                }
+                // The window of bytes the parser may look at: up to 11 bytes after the IAC,SB,NAWS
+                var win: []byte = []
+                var k = 0
+                while k < 12 && wridx + k < TO_PTY_BUFSIZE {
+                    append(mut &win, t.conns[id].buf[wridx + k])
+                    k += 1
+                }
+                var p = 3
+                var iacCnt = 0
+                let r45 = readByteUnescapingIac(&win, p, iacCnt)
+                p = r45.p
+                iacCnt = r45.iacCnt
+                let r67 = readByteUnescapingIac(&win, p, iacCnt)
+                p = r67.p
+                iacCnt = r67.iacCnt
+                let r89 = readByteUnescapingIac(&win, p, iacCnt)    // fetches at most byte#9 - allowed by size
+                p = r89.p
+                iacCnt = r89.iacCnt
+                // If any one of these is IAC, the NAWS seq must be at least 10 bytes.
+                if size < 9 + iacCnt {      // if IAC was seen: postpone parsing until have 10+ bytes
+                    if io.conns[id].readFd < 0 { t.conns[id].size = 0 }
+                    return 0                // if 2+ IACs seen: postpone parsing until have 11+ bytes
+                }
+                let wsCol = (r45.c << 8) | r67.c
+                let r10 = readByteUnescapingIac(&win, p, iacCnt)
+                p = r10.p
+                let wsRow = (r89.c << 8) | r10.c
+                if wsCol != 0 && wsRow != 0 {        // don't provoke bugs elsewhere with "zero-sized screen"
+                    var ws: []byte = array(8, byte(0))
+                    ws[0] = byte(wsRow & 255)
+                    ws[1] = byte((wsRow >> 8) & 255)
+                    ws[2] = byte(wsCol & 255)
+                    ws[3] = byte((wsCol >> 8) & 255)
+                    sys.ioctl(io.conns[id].writeFd, TIOCSWINSZ, mut &ws)
+                }
+                log1(&t, "pfd:" + io.conns[id].writeFd.toStr() + " window size:" + wsRow.toStr() + "x" + wsCol.toStr())
+                increment = p
+                // trailing IAC,SE will be eaten separately, as 2-byte NOP
+            }
+            // else: other subnegs not supported yet
+        }
+        // Assume it is a 3-byte WILL/WONT/DO/DONT 251..254 command and skip it
+        t.conns[id].wridx = (wridx + increment) & TO_PTY_BUFMASK
+        t.conns[id].size = size - increment
+    }
+    return 0
+}
+
+// Write some buf data to pty, processing IACs. Update wridx and size. Return < 0 on error.
+fn net2ptyWrite(t: mut &T, io: mut &ioloop.IoState, id: int): int {
+    let wfd = io.conns[id].writeFd
+    if wfd < 0 { return 0 }                  // did slave close its pty?
+    let wridx = t.conns[id].wridx
+    var wr = TO_PTY_BUFSIZE - wridx
+    if t.conns[id].size < wr { wr = t.conns[id].size }
+    // wr is at least 1 here
+
+    var found = -1
+    for k in 0..wr { if found < 0 && int(t.conns[id].buf[wridx + k]) == IAC { found = k } }
+    if found == 0 {
+        // The first char is IAC. should_poll_write_fd() ensures we are only called this way if there
+        // are two IACs. Write one IAC. If that works, skip both.
+        let one: []byte = [byte(IAC)]
+        let rc = sys.safeWrite(wfd, &one, 1)
+        if rc > 0 {
+            t.conns[id].wridx = wridx + 2           // this can't overflow
+            t.conns[id].size = t.conns[id].size - 2
+        }
+        // Leave it to pty2net side to deal with closing pty on errors (it'll see them when it tries to read pty).
+        return 0                                     // "didn't write anything"
+    }
+    // No leading IACs: there is a "prefix" of non-IAC chars. Write only them, and return.
+    if found > 0 { wr = found }
+
+    // We map \r\n ==> \r for pragmatic reasons: many client implementations send \r\n when the user
+    // hits the CarriageReturn key. See RFC 1123 3.3.1 Telnet End-of-Line Convention.
+    var cr = -1
+    for k in 0..wr { if cr < 0 && t.conns[id].buf[wridx + k] == '\r' { cr = k } }
+    if cr >= 0 { wr = cr + 1 }              // write up to and including \r
+    let rc = sys.safeWrite(wfd, &t.conns[id].buf[wridx..wridx + wr], wr)
+    if rc <= 0 { return 0 }                  // "didn't write anything"
+    // check is needed: imagine that write was _short_
+    if t.conns[id].buf[wridx + rc - 1] == '\r' { t.conns[id].skipLfOrNul = true }    // last written byte was CR?
+
+    t.conns[id].wridx = (wridx + rc) & TO_PTY_BUFMASK
+    t.conns[id].size = t.conns[id].size - rc
+    if t.conns[id].size == 0 {                // very typical
+        // Avoid buffer wrapping most of the time (-> have bigger writes)
+        t.conns[id].rdidx = 0
+        t.conns[id].wridx = 0
+    }
+    return rc
+}
+
+fn net2ptyShouldPollRead(t: mut &T, io: mut &ioloop.IoState, id: int): int {
+    // the sibling may have closed our ptyfd after getting 10 EIO's
+    if io.conns[id].writeFd < 0 || t.conns[id].shellPid < 0 {       // -K option, and our pty's pid has exited
+        if t.conns[id].sibling >= 0 {
+            // do not close our netfd, it's in use by sibling
+            io.conns[id].readFd = -1
+        }
+        removeAndFree(mut &t, mut &io, id)
+        return -1                          // "don't use me anymore, I'm gone"
+    }
+
+    if io.conns[id].readFd < 0 {           // we've seen EOF/error on netfd
+        if t.conns[id].size == 0 {         // we wrote everything
+            // close ptyfd, but after a 20 ms pause
+            // pty has a design problem: close(master_ptyfd) is defined as causing hangup on slave pty.
+            // Which discards all currently buffered unread data (in our case, all data we just wrote).
+            // A better solution than usleep(20000) (does not block other conns):
+            var rem = 0
+            if t.conns[id].deadlineUs == 0 {
+                fabricateCtrlDOnPty(io.conns[id].writeFd)
+                t.conns[id].deadlineUs = ((nowUs() + 20000) & UINT_MAX) | 1
+                rem = 20000
+            } else {
+                rem = (t.conns[id].deadlineUs - nowUs()) & UINT_MAX
+            }
+            if rem <= 20000 {
+                ioloop.decreaseCurrentTimeout(mut &io, rem)
+                return 0                   // "do not read"
+            }
+            // rem undeflowed (is "negative"): we waited at least 1000us
+            let sib = t.conns[id].sibling
+            if sib >= 0 { io.conns[sib].readFd = -1 }
+            removeAndFree(mut &t, mut &io, id)     // closes ts->write_fd (ptyfd)
+            return -1                      // "don't use me anymore, I'm gone"
+        }
+        return 0                           // "don't want to read"
+    }
+    return if t.conns[id].size < TO_PTY_BUFSIZE { 1 } else { 0 }
+}
+
+// Read from socket to buffer
+fn net2ptyRead(t: mut &T, io: mut &ioloop.IoState, id: int): int {
+    // Calculate available space and contiguous segment
+    let avail = TO_PTY_BUFSIZE - t.conns[id].size
+    // Read into contiguous segment from rdidx
+    var count = TO_PTY_BUFSIZE - t.conns[id].rdidx
+    if avail < count { count = avail }
+    let rdidx = t.conns[id].rdidx
+    count = sys.safeRead(io.conns[id].readFd, mut &t.conns[id].buf[rdidx..rdidx + count], count)
+    if count <= 0 {
+        // There is no way to signal to pty that input is in "error state", therefore treat both EOF and error the same.
+        if t.conns[id].sibling < 0 { sys.close(io.conns[id].readFd) }       // close netfd if not in use by sibling
+        io.conns[id].readFd = -1
+        return 0                           // "didn't read anything"
+    }
+    t.conns[id].size = t.conns[id].size + count
+    t.conns[id].rdidx = (rdidx + count) & TO_PTY_BUFMASK
+    return count
+}
+
+// ------------------------------------------------------------------------------ pty to net
+
+fn pty2netShouldPollRead(t: mut &T, io: mut &ioloop.IoState, id: int): int {
+    if io.conns[id].readFd < 0 || t.conns[id].shellPid < 0 {     // we saw fatal read error before / -K and pty's pid has exited
+        if t.conns[id].size == 0 {         // output flushed?
+            removeAndFree(mut &t, mut &io, id)
+            return -1                      // "don't use me anymore, I'm gone"
+        }
+        return 0                           // "don't read"
+    }
+    if t.conns[id].eioCount != 0 {
+        // last read was EIO. Still waiting before retry?
+        let rem = (t.conns[id].deadlineUs - nowUs()) & UINT_MAX
+        if rem <= 1000 {
+            // tell io loop that poll timeout should now be "rem" us, not infinity
+            ioloop.decreaseCurrentTimeout(mut &io, rem)
+            return 0                       // "do not read me (yet)"
+        }
+        // else: rem underflowed: 1000us passed, can try reading again
+    }
+    return if t.conns[id].size < TO_NET_BUFSIZE { 1 } else { 0 }
+}
+
+// Read from pty to buffer, handling vhangup() EIO retries
+fn pty2netRead(t: mut &T, io: mut &ioloop.IoState, id: int): int {
+    let avail = TO_NET_BUFSIZE - t.conns[id].size
+    var count = TO_NET_BUFSIZE - t.conns[id].rdidx
+    if avail < count { count = avail }
+    let rdidx = t.conns[id].rdidx
+    count = sys.safeRead(io.conns[id].readFd, mut &t.conns[id].buf[rdidx..rdidx + count], count)
+    let e = sys.errno()
+    if count <= 0 {
+        var closePty = true
+        if count < 0 {
+            if e == sys.EAGAIN { return 0 }
+            // login process might call vhangup(), which causes intermittent EIOs on read above.
+            // Try up to 10*1000 us.
+            if e == sys.EIO {
+                t.conns[id].eioCount += 1
+                if t.conns[id].eioCount >= 10 {
+                    closePty = true
+                } else {
+                    t.conns[id].deadlineUs = (nowUs() + 1000) & UINT_MAX
+                    return 0               // "read nothing"
+                }
+            } else {
+                // (what other read errors from pty are possible, apart from EIO?)
+                t.conns[id].eioCount = 10        // "fatally bad error"
+            }
+        } else {
+            // EOF. (Doesn't happen with master ptys on Linux when slave closes - always EIO instead?)
+            t.conns[id].eioCount = 0
+        }
+        if closePty {
+            sys.close(io.conns[id].readFd)
+            let sib = t.conns[id].sibling
+            if sib >= 0 {
+                // net2pty pipe needs to close (nowhere to write its data)
+                io.conns[sib].writeFd = -1
+            }
+            io.conns[id].readFd = -1
+        }
+        return 0        // EOF or error, but we do not prevent draining to net
+    }
+    t.conns[id].eioCount = 0
+    t.conns[id].size = t.conns[id].size + count
+    t.conns[id].rdidx = (rdidx + count) & TO_NET_BUFMASK
+    return count
+}
+
+fn pty2netShouldPollWrite(t: mut &T, io: mut &ioloop.IoState, id: int): int {
+    if t.conns[id].size == 0 {
+        // Wrote everything and pty is dead?
+        if io.conns[id].readFd < 0 {
+            if t.conns[id].sibling >= 0 { io.conns[id].writeFd = -1 }
+            removeAndFree(mut &t, mut &io, id)
+            return -1                      // "I'm gone"
+        }
+    }
+    return if t.conns[id].size > 0 || t.conns[id].respondToAYT || t.conns[id].extraByte != 0 { 1 } else { 0 }
+}
+
+// Write to socket from buffer, escaping IAC bytes
+fn pty2netWrite(t: mut &T, io: mut &ioloop.IoState, id: int): int {
+    let wfd = io.conns[id].writeFd
+    var count = 0
+    var done = false
+    // Did we fail to send a byte last time?
+    if t.conns[id].extraByte != 0 {
+        let b: []byte = [byte(t.conns[id].extraByte)]
+        count = sys.safeWrite(wfd, &b, 1)
+        if count == 1 { t.conns[id].extraByte = 0 }
+        done = true
+    } else if t.conns[id].size == 0 {
+        if t.conns[id].respondToAYT {            // other side pinged us?
+            // Send back evidence that AYT was seen: IAC NOP
+            let r: []byte = [byte(IAC), byte(NOP)]
+            count = sys.safeWrite(wfd, &r, 2)
+            if count >= 1 {
+                if count == 1 { t.conns[id].extraByte = NOP }       // goddamit
+                t.conns[id].respondToAYT = false
+            }
+            done = true
+        } else {
+            return 0
+        }
+    }
+    if !done {
+        let wridx = t.conns[id].wridx
+        var wr = TO_NET_BUFSIZE - wridx
+        if t.conns[id].size < wr { wr = t.conns[id].size }
+        if int(t.conns[id].buf[wridx]) == IAC {
+            let ii: []byte = [byte(IAC), byte(IAC)]
+            count = sys.safeWrite(wfd, &ii, 2)
+            if count <= 1 {
+                if count < 1 { done = true }       // wrote nothing?
+                else { t.conns[id].extraByte = IAC }    // Wrote only one byte of two. Amazing...
+            }
+            if !done { count = 1 }                // Consume one byte from buffer
+        } else {
+            // Find next IAC or write up to end of segment
+            for k in 0..wr { if int(t.conns[id].buf[wridx + k]) == IAC { wr = k; break } }
+            count = sys.safeWrite(wfd, &t.conns[id].buf[wridx..wridx + wr], wr)
+            if count <= 0 { done = true }
+        }
+        if !done {
+            t.conns[id].wridx = (wridx + count) & TO_NET_BUFMASK
+            t.conns[id].size = t.conns[id].size - count
+            if t.conns[id].size == 0 {             // very typical
+                // Avoid buffer wrapping most of the time (-> have bigger writes)
+                t.conns[id].rdidx = 0
+                t.conns[id].wridx = 0
+            }
+        }
+    }
+    // ret:
+    if count >= 0 { return count }               // "not error"
+    if sys.errno() == sys.EAGAIN { return 0 }    // "not error"
+
+    // Assuming fatal write error. If peer closes its read side with shutdown(SHUT_RD), we'll see
+    // EPIPE or ECONNRESET. (both were seen to occur in practice)
+    if t.conns[id].sibling >= 0 {
+        // Sibling exists, don't close yet
+        io.conns[id].readFd = -1
+        io.conns[id].writeFd = -1
+    }
+    removeAndFree(mut &t, mut &io, id)
+    return -1                                      // "I'm gone"
+}
+
+// ------------------------------------------------------------------------------ the Handler
+
+fn (t: mut &T) shouldPollRead(io: mut &ioloop.IoState, id: int): int {
+    let k = t.conns[id].kind
+    if k == K_ACCEPT { return 1 }
+    if k == K_PTY2NET { return pty2netShouldPollRead(mut &t, mut &io, id) }
+    return net2ptyShouldPollRead(mut &t, mut &io, id)
+}
+
+fn (t: mut &T) shouldPollWrite(io: mut &ioloop.IoState, id: int): int {
+    let k = t.conns[id].kind
+    if k == K_ACCEPT { return 0 }
+    if WATCH_CHILD {
+        // SIGNALS: the C installs handle_sigchld for -K (marks the sessions whose shell exited);
+        // here the children are polled for with waitpid(WNOHANG) every 100 ms instead
+        onSignal(mut &t, sys.SIGCHLD)
+        ioloop.decreaseCurrentTimeout(mut &io, 100000)
+    }
+    if k == K_PTY2NET { return pty2netShouldPollWrite(mut &t, mut &io, id) }
+    return net2ptyShouldPollWrite(mut &t, mut &io, id)
+}
+
+fn (t: mut &T) read(io: mut &ioloop.IoState, id: int): int {
+    let k = t.conns[id].kind
+    if k == K_ACCEPT {
+        let a = sys.accept(io.conns[id].readFd, 0)
+        if a.rc >= 0 {
+            xconnect.closeOnExecOn(a.rc)
+            // Create two new pipes and insert them into ioloop
+            makeNewSession(mut &t, mut &io, a.rc)
+        }
+        return 0
+    }
+    if k == K_PTY2NET { return pty2netRead(mut &t, mut &io, id) }
+    return net2ptyRead(mut &t, mut &io, id)
+}
+
+fn (t: mut &T) write(io: mut &ioloop.IoState, id: int): int {
+    let k = t.conns[id].kind
+    if k == K_PTY2NET { return pty2netWrite(mut &t, mut &io, id) }
+    if k == K_NET2PTY { return net2ptyWrite(mut &t, mut &io, id) }
+    return 0
+}
+
+// onSignal: the reaction to a signal (handle_sigchld): mark the sessions whose shell has exited
+fn onSignal(t: mut &T, sig: int) {
+    if sig != sys.SIGCHLD { return }
+    while true {
+        let w = sys.waitpid(-1, sys.WNOHANG)
+        if w.pid <= 0 { break }
+        for i in 0..len(t.conns) {
+            if t.conns[i].kind != K_ACCEPT && t.conns[i].shellPid == w.pid {
+                // mark the conn to close soon
+                t.conns[i].shellPid = -1
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------ new sessions
+
+// print_login_issue (libbb/login.c)  TODO dedupe: libbb/login.c
+fn printLoginIssue(issueFile: &str, tty: &str) {
+    let t = sys.time()
+    let uts = sys.uname()
+    let text = match xio.readFile(issueFile) { Some(s) { s } None { return } }
+    var out = ""
+    var i = 0
+    while i < len(text) {
+        var c = int(text[i])
+        i += 1
+        var piece = ""
+        piece.addByte(byte(c))
+        if c == int('\n') { piece.addByte(byte(13)) }
+        if c == int('\\') || c == int('%') {
+            if i >= len(text) { c = -1 } else {
+                c = int(text[i])
+                i += 1
+            }
+            if c == int('S') || c == int('s') { piece = uts.sysname.clone() }
+            else if c == int('n') || c == int('h') { piece = uts.nodename.clone() }
+            else if c == int('r') { piece = uts.release.clone() }
+            else if c == int('v') { piece = uts.version.clone() }
+            else if c == int('m') { piece = uts.machine.clone() }
+            else if c == int('D') || c == int('o') || c == int('O') { piece = uts.domainname.clone() }
+            else if c == int('d') { piece = sys.strftimeLocal("%A, %d %B %Y", t) }
+            else if c == int('t') { piece = time.strftimeHHMMSS(t) }
+            else if c == int('l') { piece = tty.clone() }
+            else if c < 0 { piece = ""; piece.addByte(byte(255)) }
+            else { piece = ""; piece.addByte(byte(c)) }
+        }
+        out += piece
+    }
+    bb.out(&out)
+    bb.flushAll()
+}
+
+fn makeNewSession(t: mut &T, io: mut &ioloop.IoState, sockrd: int) {
+    let sockwr = if sockrd != 0 { sockrd } else { 1 }
+    // Got a new connection, set up a pty
+    let pty = getpty.xgetpty()
+    let ptyfd = pty.fd
+    xconnect.ndelayOn(ptyfd)
+    xconnect.closeOnExecOn(ptyfd)
+
+    // SO_KEEPALIVE by popular demand
+    xconnect.setsockoptKeepalive(sockrd)
+    xconnect.ndelayOn(sockrd)
+    if sockrd == 0 { xconnect.ndelayOn(sockwr) }        // called with fd 0 (inetd mode?)
+
+    // Make the telnet client understand we will echo characters so it should not do it locally. We
+    // don't tell the client to run linemode, because we want to handle line editing and tab
+    // completion and other stuff that requires char-by-char support.
+    let iacs: []byte = [byte(IAC), byte(WILL), byte(TELOPT_ECHO),     // "I will echo your chars"
+        byte(IAC), byte(WILL), byte(TELOPT_SGA),                     // "I assume full-duplex, won't send GA's"
+        byte(IAC), byte(DO), byte(TELOPT_NAWS)]                      // "can you send me terminal size data?"
+    // Just stuff it into TCP stream! (no error check...)
+    sys.safeWrite(sockwr, &iacs, len(iacs))
+
+    bb.flushAll()
+    let pid = sys.fork()
+    if pid < 0 {
+        sys.close(ptyfd)
+        sys.close(sockrd)
+        bb.perrorMsg("fork")
+        return
+    }
+    if pid > 0 {
+        // Parent
+        let toNet = addConn(mut &t, mut &io, K_PTY2NET, TO_NET_BUFSIZE, ptyfd, sockwr)
+        let toPty = addConn(mut &t, mut &io, K_NET2PTY, TO_PTY_BUFSIZE, sockrd, ptyfd)
+        t.conns[toPty].sibling = toNet
+        t.conns[toNet].sibling = toPty
+        t.conns[toNet].shellPid = pid
+        t.conns[toPty].shellPid = pid
+        return
+    }
+
+    // Child
+    // Restore default signal handling ASAP
+    sys.signalDisp(sys.SIGCHLD, sys.SIG_DFL)
+    sys.signalDisp(sys.SIGPIPE, sys.SIG_DFL)
+
+    // Make new session and process group
+    let spid = sys.setsid()
+
+    // Open the child's side of the pty
+    // NB: setsid() disconnects from any previous ctty's. Therefore we must open child's side of
+    // the tty AFTER setsid!
+    sys.close(0)
+    xio.xopen(&pty.name, sys.O_RDWR)       // fd 0: becomes our ctty
+    xio.xdup2(0, 1)
+    xio.xdup2(0, 2)
+    var pg: []byte = [byte(spid & 255), byte((spid >> 8) & 255), byte((spid >> 16) & 255), byte((spid >> 24) & 255)]
+    sys.ioctl(0, TIOCSPGRP, mut &pg)      // switch this tty's process group to us
+
+    // The pseudo-terminal allocated to the client is configured to operate in cooked mode, and
+    // with XTABS CRMOD enabled (see tty(4))
+    var tio: []byte = array(60, byte(0))
+    sys.tcgetattr(0, mut &tio)
+    setFlag(mut &tio, 12, 8, true)              // c_lflag |= ECHO; if we use readline we dont want this
+    setFlag(mut &tio, 4, 4 | 0x1800, true)      // c_oflag |= ONLCR | XTABS
+    setFlag(mut &tio, 0, 0x100, true)           // c_iflag |= ICRNL
+    setFlag(mut &tio, 0, 0x1000, false)         // c_iflag &= ~IXOFF
+    sys.tcsetattr(0, 0, &tio)
+
+    printLoginIssue(&t.issuefile, &pty.name)
+
+    // Exec shell / login / whatever
+    let loginArgv: []str = [t.loginpath.clone()]
+    sys.execvp(&t.loginpath, &loginArgv)
+    // _exit is safer with vfork, and we shouldn't send message to remote clients anyway
+    sys.exitNow(1)
+}
+
+fn setFlag(tio: mut &[byte], off: int, mask: int, on: bool) {
+    var v = int(tio[off]) | (int(tio[off + 1]) << 8) | (int(tio[off + 2]) << 16) | (int(tio[off + 3]) << 24)
+    if on { v = v | mask } else { v = v & ~mask }
+    tio[off] = byte(v & 255)
+    tio[off + 1] = byte((v >> 8) & 255)
+    tio[off + 2] = byte((v >> 16) & 255)
+    tio[off + 3] = byte((v >> 24) & 255)
+}
+
+// ------------------------------------------------------------------------------ main
+
+pub fn main(argvIn: []str): int {
+    var args = argvIn
+    var t = T{conns: [], verbose: 0, loginpath: "/bin/login", issuefile: "/etc/issue.net"}
+
+    // Even if !STANDALONE, we accept (and ignore) -i, thus people don't need to guess whether it's ok to pass -i to us
+    let o = getopt.getopt32(&args, "^f:l:Kip:b:FSw:+v\0wF:i--w:w--i:vv")
+    if o.on('f') { t.issuefile = o.arg('f').clone() }
+    if o.on('l') { t.loginpath = o.arg('l').clone() }
+    t.verbose = o.count('v')
+    let isInetd = o.on('i')
+    let foreground = o.on('F')
+    let syslog = o.on('S')
+    let wait = o.on('w')
+
+    if !isInetd {
+        // inform that we start in standalone mode? May be useful when people forget to give -i
+        if !foreground {
+            // DAEMON_CHDIR_ROOT was giving inconsistent behavior with/without -F, -i
+            vfork_daemon_rexec.daemonizeOrRexec(0)
+        }
+    }
+    // Redirect log to syslog early, if needed
+    if isInetd || syslog || !foreground { bb.setLogmode(false) }
+
+    var io = ioloop.newIoState()
+    if isInetd {
+        makeNewSession(mut &t, mut &io, 0)
+    } else {
+        var masterFd = 0
+        // For -w SEC, listening socket is 0. Otherwise:
+        if !wait {
+            var portnbr = 23
+            if o.on('p') { portnbr = num.xatou16(o.arg('p')) }
+            // If someone would run "telnetd 0>&-", we can get terribly confused.
+            // Nake sure master_fd, or accept() result fd, etc, cant become 0 or 1:
+            vfork_daemon_rexec.sanitizeStdio()
+            var bindaddr = ""
+            if o.on('b') { bindaddr = o.arg('b').clone() }
+            masterFd = xconnect.createAndBindStreamOrDie(&bindaddr, portnbr)
+            xconnect.xlisten(masterFd, 1)
+        }
+        xconnect.closeOnExecOn(masterFd)
+        addConn(mut &t, mut &io, K_ACCEPT, 1, masterFd, -1)
+    }
+    // We don't want to die if just one session is broken
+    sys.signalDisp(sys.SIGPIPE, sys.SIG_IGN)
+
+    if o.on('K') {
+        // SIGNALS: the C installs handle_sigchld for -K; see shouldPollWrite
+        WATCH_CHILD = true
+        sys.signalDisp(sys.SIGCHLD, sys.SIG_DFL)
+    } else {
+        // prevent dead children from becoming zombies
+        sys.signalDisp(sys.SIGCHLD, sys.SIG_IGN)
+    }
+
+    if wait {
+        var tmo = o.num('w')
+        if tmo > UINT_MAX / 1000000 { tmo = UINT_MAX / 1000000 }       // -w TMOUT capped at 4294 sec
+        io.maxTimeout = tmo * 1000000
+    }
+    io.flags = io.flags | ioloop.FLAG_EXIT_IF_TIMEOUT
+    while true {
+        let rc = ioloop.run(mut &io, mut &t)
+        if rc == ioloop.NO_CONNS {
+            // inetd mode (not -w), and it's closed now
+            break
+        }
+        // else: timeout
+        // only accept conn exists?
+        var live = 0
+        for i in 0..len(io.conns) { if io.conns[i].live { live += 1 } }
+        if live <= 1 { break }
+        // timeout was due to temporary EIO: continue looping
+    }
+    return 0
+}

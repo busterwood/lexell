@@ -1,0 +1,1120 @@
+// wget: retrieve a file using HTTP, HTTPS or FTP (networking/wget.c with FEATURE_WGET_LONG_OPTIONS,
+// STATUSBAR, FTP, AUTHENTICATION, TIMEOUT and OPENSSL).
+//
+// HTTPS goes through "openssl s_client" as in the C code. The C code falls back to its own TLS
+// client (FEATURE_WGET_HTTPS, the ssl_client applet) when openssl cannot be run, and uses it for
+// ftps://; that TLS stack is not ported: those cases die with a message.
+//
+// Timeouts: the C code arms alarm() around connects and line reads. Here a deadline is checked in
+// the blocking reads of those lines (connects are not timed: they only block on lost packets).
+// applet: wget
+
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/num"
+import "../libbb/parse_pasv_epsv"
+import "../libbb/percent_decode"
+import "../libbb/progress"
+import "../libbb/sys"
+import "../libbb/time"
+import "../libbb/uuencode"
+import "../libbb/xconnect"
+import "../libbb/xio"
+import "../libbb/executable"
+import "strings"
+
+const WGET_OPT_CONTINUE: int = 1
+const WGET_OPT_QUIET: int = 1 << 1
+const WGET_OPT_SERVER_RESPONSE: int = 1 << 2
+const WGET_OPT_OUTNAME: int = 1 << 3
+const WGET_OPT_LOGNAME: int = 1 << 4
+const WGET_OPT_PREFIX: int = 1 << 5
+const WGET_OPT_PROXY: int = 1 << 6
+const WGET_OPT_USER_AGENT: int = 1 << 7
+const WGET_OPT_NETWORK_READ_TIMEOUT: int = 1 << 8
+const WGET_OPT_RETRIES: int = 1 << 9
+const WGET_OPT_HEADER: int = 1 << 11
+const WGET_OPT_POST_DATA: int = 1 << 12
+const WGET_OPT_SPIDER: int = 1 << 13
+const WGET_OPT_NO_CHECK_CERT: int = 1 << 14
+const WGET_OPT_POST_FILE: int = 1 << 15
+const WGET_OPT_POST: int = WGET_OPT_POST_DATA | WGET_OPT_POST_FILE
+
+const HDR_HOST: int = 1
+const HDR_USER_AGENT: int = 2
+const HDR_RANGE: int = 4
+const HDR_CONTENT_TYPE: int = 8
+const HDR_ACCEPT: int = 16
+const HDR_AUTH: int = 32
+const HDR_PROXY_AUTH: int = 64
+
+const PROGRESS_START: int = -1
+const PROGRESS_END: int = 0
+const PROGRESS_BUMP: int = 1
+
+const WGET_BUFSZ: int = 4096          // CONFIG_FEATURE_COPYBUF_KB * 1024
+
+// The alarm() emulation: a deadline for the blocking reads of a line or a connect.
+var DIE_IF_TIMED_OUT: bool = false
+var DEADLINE_MS: int = 0
+var TIMEOUT_SECONDS: int = 900
+
+fn setAlarm() {
+    if TIMEOUT_SECONDS != 0 {
+        DEADLINE_MS = time.monotonicMs() + TIMEOUT_SECONDS * 1000
+        DIE_IF_TIMED_OUT = true
+    }
+}
+fn clearAlarm() { DIE_IF_TIMED_OUT = false }
+
+// A FILE* on a socket: buffered reads (with C's sticky error and EOF flags), buffered writes that
+// go out at fflush.
+type Sock = record {
+    fd: int
+    buf: []byte
+    pos: int
+    end: int
+    eof: bool
+    err: bool
+    errno: int
+    out: str
+}
+
+fn newSock(fd: int): Sock {
+    return Sock{fd: fd, buf: array(4096, byte(0)), pos: 0, end: 0, eof: false, err: false, errno: 0, out: ""}
+}
+
+fn (s: mut &Sock) fill(): bool {
+    if s.eof || s.err { return false }
+    if DIE_IF_TIMED_OUT {
+        // the SIGALRM handler: "download timed out"
+        let left = DEADLINE_MS - time.monotonicMs()
+        var pr = sys.pollN(&[s.fd], &[sys.POLLIN], if left > 0 { left } else { 0 })
+        while pr.rc < 0 && sys.errno() == sys.EINTR {
+            pr = sys.pollN(&[s.fd], &[sys.POLLIN], if left > 0 { left } else { 0 })
+        }
+        if pr.rc == 0 { bb.errorMsgAndDie("download timed out") }
+    }
+    let r = sys.safeRead(s.fd, mut &s.buf, len(s.buf))
+    if r < 0 {
+        s.err = true
+        s.errno = sys.errno()
+        return false
+    }
+    if r == 0 {
+        s.eof = true
+        return false
+    }
+    s.pos = 0
+    s.end = r
+    return true
+}
+
+fn (s: mut &Sock) getc(): int {
+    if s.pos >= s.end && !s.fill() { return -1 }
+    let c = int(s.buf[s.pos])
+    s.pos += 1
+    return c
+}
+
+// fgets(buf, size, fp): up to size-1 bytes of a line with its newline; None when nothing was read.
+fn (s: mut &Sock) fgets(size: int): Option[[]byte] {
+    var out: []byte = []
+    while len(out) < size - 1 {
+        let c = s.getc()
+        if c < 0 { break }
+        append(mut &out, byte(c))
+        if c == 10 { break }
+    }
+    if len(out) == 0 { return None }
+    return Some(out)
+}
+
+// fread(dst, 1, n, fp).
+fn (s: mut &Sock) read(dst: mut &[byte], n: int): int {
+    var got = 0
+    while got < n {
+        if s.pos >= s.end && !s.fill() { break }
+        var k = s.end - s.pos
+        if k > n - got { k = n - got }
+        for i in 0..k { dst[got + i] = s.buf[s.pos + i] }
+        s.pos += k
+        got += k
+    }
+    return got
+}
+
+fn (s: mut &Sock) clearerr() {
+    s.eof = false
+    s.err = false
+}
+
+fn (s: mut &Sock) put(t: &str) { s.out += t }
+fn (s: mut &Sock) flush() {
+    if len(s.out) > 0 {
+        sys.fullWrite(s.fd, s.out.bytes(), len(s.out))
+        s.out = ""
+    }
+}
+fn (s: mut &Sock) close() {
+    s.flush()
+    sys.close(s.fd)
+}
+
+type HostInfo = record {
+    path: str
+    user: Option[str]
+    protocol: str
+    host: str
+    port: int
+}
+
+fn newHost(): HostInfo { return HostInfo{path: "", user: None, protocol: "http", host: "", port: 0} }
+
+type G = record {
+    contentLen: int
+    begRange: int
+    transferred: int
+    resetPos: int
+    curfile: str
+    pmt: progress.Progress
+    dirPrefix: Option[str]
+    postData: Option[str]
+    postFile: Option[str]
+    extraHeaders: str
+    hasExtraHeaders: bool
+    userHeaders: int
+    fnameOut: str
+    fnameLog: Option[str]
+    proxyFlag: str
+    userAgent: str
+    tries: int
+    outputFd: int
+    logFd: int
+    oFlags: int
+    opt: int                // option_mask32
+    chunked: bool
+    gotClen: bool
+    wgetBuf: str            // the last line read, sanitized
+}
+
+fn progressMeter(g: mut &G, flag: int) {
+    if g.opt & WGET_OPT_QUIET != 0 { return }
+    // Don't save progress to log file
+    if g.logFd >= 0 { return }
+    if flag == PROGRESS_START { progress.progressInit(mut &g.pmt, &g.curfile) }
+    if flag == PROGRESS_END { g.pmt.lastUpdateSec = 0 }       // force update (and correct "notty")
+    let total = if g.chunked || !g.gotClen { 0 } else { g.begRange + g.transferred + g.contentLen }
+    let notty = progress.progressUpdate(mut &g.pmt, g.begRange, g.transferred, total)
+    if flag == PROGRESS_END {
+        progress.progressFree(mut &g.pmt)
+        if notty == 0 { sys.writeStr(2, "\n") }       // it's tty
+    }
+}
+
+fn indexOfByte(s: &str, c: byte): int {
+    for i in 0..len(s) { if s[i] == c { return i } }
+    return -1
+}
+fn rindexOfByte(s: &str, c: byte): int {
+    var i = len(s) - 1
+    while i >= 0 {
+        if s[i] == c { return i }
+        i -= 1
+    }
+    return -1
+}
+
+// strip_ipv6_scope_id: "[fe80::1%eth0]:80" loses "%eth0".
+fn stripIpv6ScopeId(host: str): str {
+    if len(host) == 0 || host[0] != '[' { return host }       // not IPv6
+    let scope = indexOfByte(&host, '%')
+    if scope < 0 { return host }
+    let cp = indexOfByte(&host, ']')
+    if cp < 0 || !(cp + 1 >= len(host) || host[cp + 1] == ':') { return host }     // malformed address
+    return host[0..scope] + host[cp..]
+}
+
+fn base64enc(s: &str): str {
+    var n = len(s)
+    if n > WGET_BUFSZ / 4 * 3 - 10 { n = WGET_BUFSZ / 4 * 3 - 10 }     // paranoia
+    return uuencode.uuencode(s.bytes(), 0, n, uuencode.TBL_BASE64)
+}
+
+// is_ip_address: IPv4 or IPv6 text, not a name.
+fn isIpAddress(s: &str): bool {
+    return sys.inetPton(sys.AF_INET, s).isSome() || sys.inetPton(sys.AF_INET6, s).isSome()
+}
+
+fn openSocket(lsa: &xconnect.Lsa): Sock {
+    setAlarm()
+    let fd = xconnect.xconnectStream(lsa)
+    clearAlarm()
+    return newSock(fd)
+}
+
+// sanitize_string: control chars end the string, tabs become spaces.
+fn sanitize(b: &[byte]): str {
+    var out: []byte = []
+    for c in b {
+        if c < ' ' {
+            if c != 9 { break }
+            append(mut &out, ' ')
+        } else {
+            append(mut &out, c)
+        }
+    }
+    return strFromBytes(&out)
+}
+
+// fgets_trim_sanitize: reads a line into g.wgetBuf; 10 if the newline was seen, else 0.
+fn fgetsTrimSanitize(g: mut &G, fp: mut &Sock, fmt: Option[&str]): int {
+    setAlarm()
+    let l = fp.fgets(WGET_BUFSZ)
+    var line: []byte = []
+    match l {
+        Some(b) { line = b }
+        None {
+            if fp.errno == 0 { bb.errorMsg("error getting response") } else { bb.errorMsgErrno("error getting response", fp.errno) }
+            bb.die()
+        }
+    }
+    clearAlarm()
+    var c = 0
+    for b in &line { if b == 10 { c = 10; break } }
+    g.wgetBuf = sanitize(&line)
+    if g.opt & WGET_OPT_SERVER_RESPONSE != 0 {
+        match fmt {
+            Some(f) { sys.writeStr(2, strReplaceFirst(f, "%s", &g.wgetBuf)) }
+            None {}
+        }
+    }
+    return c
+}
+
+fn strReplaceFirst(f: &str, what: &str, with: &str): str {
+    for i in 0..len(f) - len(what) + 1 {
+        if f[i..i + len(what)] == what { return f[0..i] + with + f[i + len(what)..] }
+    }
+    return f.clone()
+}
+
+fn isDigit(c: byte): bool { return c >= '0' && c <= '9' }
+
+// ftpcmd of wget: send s1 s2 and read until a "Nxx something" line; the code.
+fn ftpcmd(g: mut &G, s1: Option[&str], s2: Option[&str], fp: mut &Sock): int {
+    match s1 {
+        Some(a) {
+            let b = match s2 { Some(x) { x.clone() } None { "" } }
+            fp.put(a + b + "\r\n")
+            // With --server-response, wget also shows its ftp commands
+            if g.opt & WGET_OPT_SERVER_RESPONSE != 0 { sys.writeStr(2, "--> " + a + b + "\n\n") }
+            fp.flush()
+        }
+        None {}
+    }
+    // Read until "Nxx something" is received
+    while true {
+        fgetsTrimSanitize(mut &g, mut &fp, Some("%s\n"))
+        if len(g.wgetBuf) > 3 && isDigit(g.wgetBuf[0]) && g.wgetBuf[3] == ' ' { break }
+    }
+    return num.xatoiPositive(g.wgetBuf[0..3])
+}
+
+fn lastPathComponent(path: &str): str {
+    let i = rindexOfByte(path, '/')
+    return if i >= 0 { path[i + 1..].clone() } else { path.clone() }
+}
+
+// parse_url: scheme, user, host and path of a URL.
+fn parseUrl(srcUrl: &str, h: mut &HostInfo, prevUser: Option[str]) {
+    var url = srcUrl.clone()
+    h.protocol = "http"
+    var host = ""
+    let p = indexOfStr(&url, "://")
+    var plainHttp = false
+    if p >= 0 {
+        let scheme = url[0..p].clone()
+        host = url[p + 3..].clone()
+        if scheme == "ftp" {
+            h.port = 21
+            h.protocol = "ftp"
+        } else if scheme == "ftps" {
+            h.port = 990
+            h.protocol = "ftps"
+        } else if scheme == "https" {
+            h.port = 443
+            h.protocol = "https"
+        } else if scheme == "http" {
+            plainHttp = true
+        } else {
+            bb.errorMsgAndDie("not an http or ftp url: " + url)
+        }
+    } else {
+        // GNU wget is user-friendly and falls back to http://
+        host = url.clone()
+        plainHttp = true
+    }
+    if plainHttp { h.port = 80 }
+    // 'http://busybox.net?var=a/b' sends 'GET /?var=a/b HTTP/1.0'; we save 'b'. Also '?' and '#'.
+    var sp = indexOfByte(&host, '/')
+    let q = indexOfByte(&host, '?')
+    if sp < 0 || (q >= 0 && sp > q) { sp = q }
+    let hs = indexOfByte(&host, '#')
+    if sp < 0 || (hs >= 0 && sp > hs) { sp = hs }
+    if sp < 0 {
+        h.path = ""
+    } else {
+        h.path = host[sp + 1..].clone()
+        host = host[0..sp].clone()
+    }
+    let at = rindexOfByte(&host, '@')
+    if at >= 0 {
+        // URL-decode "user:password" string before base64-encoding
+        h.user = Some(percent_decode.percentDecode(host[0..at], false).text)
+        host = host[at + 1..].clone()
+    } else {
+        h.user = prevUser
+    }
+    h.host = host
+}
+
+fn indexOfStr(s: &str, sub: &str): int {
+    if len(sub) == 0 { return 0 }
+    var i = 0
+    while i + len(sub) <= len(s) {
+        if s[i..i + len(sub)] == sub { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn isAlnum(c: byte): bool { return isDigit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+// get_sanitized_hdr: the next header as (lowercased name, value); None at the end of the headers.
+type Hdr = record { name: str; value: str }
+fn getSanitizedHdr(g: mut &G, fp: mut &Sock): Option[Hdr] {
+    // retrieve header line
+    let c = fgetsTrimSanitize(mut &g, mut &fp, Some("  %s\n"))
+    // end of the headers?
+    if len(g.wgetBuf) == 0 { return None }
+    // convert the header name to lower case
+    var b: []byte = []
+    for x in g.wgetBuf.bytes() { append(mut &b, x) }
+    var s = 0
+    while s < len(b) && (isAlnum(b[s]) || b[s] == '-' || b[s] == '.' || b[s] == '_') {
+        b[s] = b[s] | 0x20
+        s += 1
+    }
+    g.wgetBuf = strFromBytes(&b)
+    // verify we are at the end of the header name
+    if s >= len(b) || b[s] != ':' { bb.errorMsgAndDie("bad header line: " + g.wgetBuf) }
+    let name = strFromBytes(&b[0..s])
+    // locate the start of the header value
+    var v = s + 1
+    while v < len(b) && (b[v] == ' ' || (b[v] >= 9 && b[v] <= 13)) { v += 1 }
+    let value = strFromBytes(&b[v..])
+    if c != 10 {
+        // Rats! The buffer isn't big enough to hold the entire header value
+        while true {
+            let ch = fp.getc()
+            if ch < 0 || ch == 10 { break }
+        }
+    }
+    return Some(Hdr{name: name, value: value})
+}
+
+fn resetBegRangeToZero(g: mut &G) {
+    bb.errorMsg("restart failed")
+    g.begRange = 0
+    // g.resetPos is zero except for one corner case: "wget -O FILE URL1 URL2". If download of URL2
+    // was partial, and next retry fails to restart from last position, we must rewind FILE to
+    // where URL2 data starts, not to 0!
+    xio.xlseek(g.outputFd, g.resetPos, 0)
+    // Done at the end instead: ftruncate(g.outputFd, 0)
+}
+
+// spawn_https_helper_openssl: the fd of a socket to "openssl s_client", or -1 when it cannot be run.
+fn spawnHttpsHelperOpenssl(g: &G, hostIn: &str, port: int): int {
+    var pathv = "/usr/local/bin:/usr/bin:/bin"
+    match sys.getenv("PATH") {
+        Some(pv) { pathv = pv }
+        None {}
+    }
+    var pw = executable.pathWalk(&pathv)
+    if executable.findExecutable("openssl", mut &pw).isNone() { return -1 }
+    var host = hostIn.clone()
+    if indexOfByte(&host, ':') < 0 { host = host + ":" + port.toStr() }
+    var servername = host.clone()
+    servername = servername[0..rindexOfByte(&servername, ':')].clone()
+    let sp = match sys.socketpair(sys.AF_UNIX, sys.SOCK_STREAM, 0) {
+        Some(p) { p }
+        None { bb.perrorMsgAndDie("socketpair") }
+    }
+    bb.flushAll()
+    let pid = sys.fork()
+    if pid < 0 { bb.perrorMsgAndDie("vfork") }
+    if pid == 0 {
+        // Child
+        sys.close(sp.r)
+        xio.xmoveFd(sp.w, 0)
+        xio.xdup2(0, 1)
+        // openssl s_client prints some debug stuff on stderr: work around by dev-nulling stderr
+        xio.xmoveFd(2, 3)
+        xio.xopen("/dev/null", sys.O_RDWR)
+        var argv: []str = ["openssl", "s_client", "-quiet", "-connect", host.clone()]
+        let ip = isIpAddress(&servername)
+        if !ip {
+            append(mut &argv, "-servername")
+            append(mut &argv, servername.clone())
+        }
+        if g.opt & WGET_OPT_NO_CHECK_CERT == 0 {
+            // Abort on bad server certificate
+            append(mut &argv, "-verify")
+            append(mut &argv, "100")
+            append(mut &argv, "-verify_return_error")
+            if !ip {
+                append(mut &argv, "-verify_hostname")
+                append(mut &argv, servername.clone())
+            } else {
+                append(mut &argv, "-verify_ip")
+                append(mut &argv, host.clone())
+            }
+        }
+        sys.execvp("openssl", &argv)
+        sys.exitNow(1)
+    }
+    // Parent
+    sys.close(sp.w)
+    return sp.r
+}
+
+// prepare_ftp_session: the control connection (logged in, RETR sent) and the data connection.
+type FtpSession = record { sfp: Sock; dfp: Sock }
+
+fn prepareFtpSession(g: mut &G, target: &HostInfo, lsa: mut &xconnect.Lsa): FtpSession {
+    if target.protocol == "ftps" {
+        bb.errorMsgAndDie("ftps is not supported (no TLS client in this port)")
+    }
+    var sfp = openSocket(lsa)
+    if ftpcmd(mut &g, None, None, mut &sfp) != 220 { bb.errorMsgAndDie(g.wgetBuf) }
+    // Split username:password pair
+    var pass = "busybox"            // password for "anonymous"
+    var user = "anonymous"
+    match target.user {
+        Some(u) {
+            let c = indexOfByte(&u, ':')
+            if c >= 0 {
+                pass = u[c + 1..].clone()
+                user = u[0..c].clone()
+            } else {
+                user = u.clone()
+                pass = ""
+            }
+        }
+        None {}
+    }
+    // Log in
+    let r = ftpcmd(mut &g, Some("USER "), Some(&user), mut &sfp)
+    var ok = r == 230
+    if r == 331 {
+        if ftpcmd(mut &g, Some("PASS "), Some(&pass), mut &sfp) == 230 { ok = true }
+    }
+    if !ok { bb.errorMsgAndDie("ftp login: " + g.wgetBuf) }
+    ftpcmd(mut &g, Some("TYPE I"), None, mut &sfp)
+    // Query file size
+    if ftpcmd(mut &g, Some("SIZE "), Some(&target.path), mut &sfp) == 213 {
+        let n = bbStrtooff(g.wgetBuf[4..])
+        if n.value < 0 || n.err != 0 { bb.errorMsgAndDie("bad SIZE value '" + g.wgetBuf[4..] + "'") }
+        g.contentLen = n.value
+        g.gotClen = true
+    }
+    // Enter passive mode
+    if ftpcmd(mut &g, Some("EPSV"), None, mut &sfp) == 229 {
+        // good
+    } else if ftpcmd(mut &g, Some("PASV"), None, mut &sfp) != 227 {
+        bb.errorMsgAndDie("bad response to PASV: " + g.wgetBuf)
+    }
+    let port = parse_pasv_epsv.parsePasvEpsv(mut &g.wgetBuf)
+    if port < 0 { bb.errorMsgAndDie("bad response to PASV: " + g.wgetBuf) }
+    lsa.setPort(port)
+    let dfp = openSocket(lsa)
+    if g.begRange != 0 {
+        let cmd = "REST " + g.begRange.toStr()
+        if ftpcmd(mut &g, Some(&cmd), None, mut &sfp) == 350 {
+            g.contentLen -= g.begRange
+        } else {
+            resetBegRangeToZero(mut &g)
+        }
+    }
+    if ftpcmd(mut &g, Some("RETR "), Some(&target.path), mut &sfp) > 150 {
+        bb.errorMsgAndDie("bad response to RETR: " + g.wgetBuf)
+    }
+    return FtpSession{sfp: sfp, dfp: dfp}
+}
+
+type Ll = value record { pub value: int; pub err: int }
+
+// strtoll(s, NULL, base) with its errno: leading blanks, a sign, digits; 34 (ERANGE) on overflow.
+fn strtoll(s: &str, base: int): Ll {
+    var i = 0
+    while i < len(s) && (s[i] == ' ' || (s[i] >= 9 && s[i] <= 13)) { i += 1 }
+    var neg = false
+    if i < len(s) && (s[i] == '-' || s[i] == '+') {
+        neg = s[i] == '-'
+        i += 1
+    }
+    if base == 16 && i + 1 < len(s) && s[i] == '0' && (s[i + 1] == 'x' || s[i + 1] == 'X') && i + 2 < len(s) && hexVal(s[i + 2]) < 16 { i += 2 }
+    var v: u64 = 0
+    var over = false
+    while i < len(s) {
+        let d = hexVal(s[i])
+        if d >= base { break }
+        if v > (0x7fffffffffffffff - u64(d)) / u64(base) { over = true }
+        if !over { v = v * u64(base) + u64(d) }
+        i += 1
+    }
+    if over { return Ll{value: if neg { -0x7fffffffffffffff - 1 } else { 0x7fffffffffffffff }, err: 34} }
+    return Ll{value: if neg { -int(v) } else { int(v) }, err: 0}
+}
+fn hexVal(c: byte): int {
+    if c >= '0' && c <= '9' { return int(c) - 48 }
+    if c >= 'a' && c <= 'f' { return int(c) - 87 }
+    if c >= 'A' && c <= 'F' { return int(c) - 55 }
+    return 99
+}
+
+fn isAlnumC(c: byte): bool { return isDigit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+// BB_STRTOOFF = bb_strtoull(s, NULL, 10) as an off_t, with its errno: ERANGE for a bad first char, an
+// overflow or trailing alphanumerics, EINVAL for other trailing characters.
+fn bbStrtooff(s: &str): Ll {
+    if len(s) == 0 || !isAlnumC(s[0]) { return Ll{value: -1, err: 34} }
+    var i = 0
+    var v: u64 = 0
+    var over = false
+    while i < len(s) && isDigit(s[i]) {
+        let d = u64(s[i] - '0')
+        if v > (0xffffffffffffffff - d) / 10 { over = true }
+        if !over { v = v * 10 + d }
+        i += 1
+    }
+    if over { return Ll{value: -1, err: 34} }
+    if i < len(s) {
+        if isAlnumC(s[i]) { return Ll{value: -1, err: 34} }
+        return Ll{value: if v > 0x7fffffffffffffff { -1 } else { int(v) }, err: 22}
+    }
+    return Ll{value: if v > 0x7fffffffffffffff { -1 } else { int(v) }, err: 0}
+}
+
+// retrieve_file_data: 0 if successful, !0 if partial file gotten and then got EOF or error.
+fn retrieveFileData(g: mut &G, dfp: mut &Sock): int {
+    var secondCnt = TIMEOUT_SECONDS
+    if g.opt & WGET_OPT_QUIET == 0 {
+        if g.outputFd == 1 {
+            sys.writeStr(2, "writing to stdout\n")
+        } else {
+            sys.writeStr(2, "saving to '" + g.fnameOut + "'\n")
+        }
+    }
+    g.transferred = 0
+    progressMeter(mut &g, PROGRESS_START)
+    var buf: []byte = array(WGET_BUFSZ, byte(0))
+    var needClen = g.chunked        // goto get_clen
+    var eofErr = false
+    // Loops only if chunked
+    while true {
+        if !needClen {
+            // Must use nonblocking I/O, otherwise fread will loop and *block* until it reads full
+            // buffer, which messes up progress bar and/or timeout logic.
+            xconnect.ndelayOn(dfp.fd)
+            while true {
+                dfp.clearerr()
+                var rdsz = WGET_BUFSZ
+                if g.gotClen {
+                    if g.contentLen < WGET_BUFSZ {
+                        if g.contentLen <= 0 { break }
+                        rdsz = g.contentLen
+                    }
+                }
+                let n = dfp.read(mut &buf, rdsz)
+                var bump = false
+                if n > 0 {
+                    xio.xwrite(g.outputFd, &buf[0..n])
+                    g.transferred += n
+                    if g.gotClen {
+                        g.contentLen -= n
+                        if g.contentLen == 0 { break }
+                    }
+                    secondCnt = TIMEOUT_SECONDS
+                    bump = true
+                }
+                if !bump {
+                    // n <= 0
+                    if dfp.errno != sys.EAGAIN || !dfp.err {
+                        let err = dfp.err
+                        if !g.gotClen && !err {
+                            // No 'Content-length' and no error is OK
+                            break
+                        }
+                        progressMeter(mut &g, PROGRESS_END)
+                        if err { if dfp.errno == 0 { bb.errorMsg(bb.MSG_READ_ERROR) } else { bb.errorMsgErrno(bb.MSG_READ_ERROR, dfp.errno) } }
+                        g.contentLen = 1        // treat end as error, not EOF
+                        eofErr = true
+                        break
+                    }
+                    // It was EAGAIN. There is no data. Wait up to one second then abort if timed
+                    // out, or update the bar and try reading again.
+                    var pr = sys.pollN(&[dfp.fd], &[sys.POLLIN | sys.POLLPRI], 1000)
+                    while pr.rc < 0 && sys.errno() == sys.EINTR { pr = sys.pollN(&[dfp.fd], &[sys.POLLIN | sys.POLLPRI], 1000) }
+                    if pr.rc == 0 {
+                        if secondCnt != 0 {
+                            secondCnt -= 1
+                            if secondCnt == 0 {
+                                progressMeter(mut &g, PROGRESS_END)
+                                bb.errorMsg("download timed out")
+                                g.contentLen = 1        // treat end as error, not EOF
+                                eofErr = true
+                                break
+                            }
+                        }
+                    }
+                }
+                // Need to do it _every_ second for "stalled" indicator to be shown properly.
+                progressMeter(mut &g, PROGRESS_BUMP)
+            }
+            if eofErr { break }
+            dfp.clearerr()
+            xconnect.ndelayOff(dfp.fd)          // else fgets can get very unhappy
+            if !g.chunked { break }
+            // Each chunk ends with "\r\n" - eat it
+            fgetsTrimSanitize(mut &g, mut &dfp, None)
+        }
+        needClen = false
+        // get_clen: chunk size format is "HEXNUM[;name[=val]]\r\n"
+        fgetsTrimSanitize(mut &g, mut &dfp, None)
+        let cl = strtoll(&g.wgetBuf, 16)
+        g.contentLen = cl.value
+        // Had a bug with inputs like "ffffffff0001f400" smashing the heap later. Ensure >= 0.
+        if g.contentLen < 0 || cl.err != 0 { bb.errorMsgAndDie("bad chunk length '" + g.wgetBuf + "'") }
+        if g.contentLen == 0 { break }          // all done!
+        g.gotClen = true
+    }
+    if !eofErr {
+        // Draw full bar and free its resources
+        g.chunked = false       // makes it show 100% even for chunked download
+        g.gotClen = true        // makes it show 100% even for download of (formerly) unknown size
+        progressMeter(mut &g, PROGRESS_END)
+    }
+    // EOF_err:
+    if g.contentLen != 0 {
+        // GNU wget says "DATE TIME (NN MB/s) - Connection closed at byte NNN. Retrying."
+        bb.errorMsg("connection closed at byte " + g.transferred.toStr())
+        return 1          // "partial download"
+    }
+    // If partial restart failed, we restarted from the beginning, but we do not truncate file then,
+    // we do it only now, at the end.
+    let pos = sys.lseek(g.outputFd, 0, 1)
+    if pos != -1 {
+        // do not truncate if -O- >>FILE is in use
+        if sys.fcntl(g.outputFd, 3, 0) & sys.O_APPEND == 0 { sys.ftruncate(g.outputFd, pos) }
+    }
+    if g.opt & WGET_OPT_QUIET == 0 {
+        if g.outputFd == 1 {
+            sys.writeStr(2, "written to stdout\n")
+        } else {
+            sys.writeStr(2, "'" + g.fnameOut + "' saved\n")
+        }
+    }
+    return 0          // "full download"
+}
+
+fn concatPathFile(path: &str, filename: &str): str {
+    // TODO dedupe: libbb/concat_path_file.c
+    var f = 0
+    while f < len(filename) && filename[f] == '/' { f += 1 }
+    let lc = len(path) > 0 && path[len(path) - 1] == '/'
+    return path + (if lc { "" } else { "/" }) + filename[f..]
+}
+
+fn downloadOneUrl(g: mut &G, url: &str) {
+    var retryCnt = g.tries
+    var server = newHost()
+    var target = newHost()
+    parseUrl(url, mut &target, None)
+
+    // Use the proxy if necessary
+    var useProxy = g.proxyFlag != "off"
+    if useProxy {
+        let pv = sys.getenv(if target.protocol[0] == 'f' { "ftp_proxy" } else { "http_proxy" })
+        useProxy = false
+        match pv {
+            Some(proxy) {
+                if len(proxy) > 0 {
+                    useProxy = true
+                    parseUrl(&proxy, mut &server, None)
+                }
+            }
+            None {}
+        }
+    }
+    if !useProxy {
+        server.protocol = target.protocol.clone()
+        server.port = target.port
+        server.host = target.host.clone()
+    }
+    target.host = stripIpv6ScopeId(target.host.clone())
+
+    // If there was no -O FILE, guess output filename
+    if g.opt & WGET_OPT_OUTNAME == 0 {
+        var f = lastPathComponent(&target.path)
+        // handle "wget http://kernel.org//"
+        if len(f) == 0 || f[0] == '/' { f = "index.html" }
+        // -P DIR is considered only if there was no -O FILE
+        match g.dirPrefix {
+            Some(d) { g.fnameOut = concatPathFile(&d, &f) }
+            None { g.fnameOut = f }
+        }
+    }
+    g.curfile = lastPathComponent(&g.fnameOut)
+
+    // Determine where to start transfer
+    g.begRange = 0
+    if g.opt & WGET_OPT_CONTINUE != 0 {
+        g.outputFd = sys.open(&g.fnameOut, sys.O_WRONLY)
+        if g.outputFd >= 0 { g.begRange = xio.xlseek(g.outputFd, 0, 2) }
+        // File doesn't exist. We do not create file here yet. We are not sure it exists on remote side
+    }
+
+    var redirectedPath = false
+    while true {            // restart:
+        var redirLimit = 16
+        var lsa = xconnect.newLsa(0)
+        var needResolve = true
+        var sfp = newSock(-1)
+        var dfp = newSock(-1)
+        var isFtp = false
+        while true {        // resolve_lsa:
+            if needResolve {
+                lsa = xconnect.xhost2sockaddr(&server.host, server.port)
+                if g.opt & WGET_OPT_QUIET == 0 {
+                    let s = match xconnect.sockaddr2dotted(&lsa) { Some(x) { x } None { "" } }
+                    sys.writeStr(2, "Connecting to " + server.host + " (" + s + ")\n")
+                }
+            }
+            needResolve = false
+            var again = false           // goto establish_session
+            var resolveAgain = false    // goto resolve_lsa
+            // establish_session:
+            while true {
+                g.gotClen = false
+                g.chunked = false
+                again = false
+                if useProxy || target.protocol[0] != 'f' {
+                    // HTTP session
+                    // Open socket to http(s) server
+                    if server.protocol == "https" {
+                        // openssl-based helper. Inconvenient API since we can't give it an open fd
+                        let fd = spawnHttpsHelperOpenssl(g, &server.host, server.port)
+                        if fd < 0 {
+                            bb.errorMsgAndDie("https is not supported (openssl cannot be run; no built-in TLS client in this port)")
+                        }
+                        sfp = newSock(fd)
+                    } else {
+                        sfp = openSocket(&lsa)
+                    }
+                    // Send HTTP request
+                    if useProxy {
+                        sfp.put("GET " + target.protocol + "://" + target.host + "/" + target.path + " HTTP/1.1\r\n")
+                    } else {
+                        sfp.put((if g.opt & WGET_OPT_POST != 0 { "POST" } else { "GET" }) + " /" + target.path + " HTTP/1.1\r\n")
+                    }
+                    if g.userHeaders & HDR_HOST == 0 { sfp.put("Host: " + target.host + "\r\n") }
+                    if g.userHeaders & HDR_USER_AGENT == 0 { sfp.put("User-Agent: " + g.userAgent + "\r\n") }
+                    if g.userHeaders & HDR_ACCEPT == 0 { sfp.put("Accept: */*\r\n") }
+                    // Ask server to close the connection as soon as we are done
+                    sfp.put("Connection: close\r\n")
+                    match target.user {
+                        Some(u) {
+                            if g.userHeaders & HDR_AUTH == 0 { sfp.put("Authorization: Basic " + base64enc(&u) + "\r\n") }
+                        }
+                        None {}
+                    }
+                    if useProxy {
+                        match server.user {
+                            Some(u) {
+                                if g.userHeaders & HDR_PROXY_AUTH == 0 { sfp.put("Proxy-Authorization: Basic " + base64enc(&u) + "\r\n") }
+                            }
+                            None {}
+                        }
+                    }
+                    if g.begRange != 0 && g.userHeaders & HDR_RANGE == 0 {
+                        sfp.put("Range: bytes=" + g.begRange.toStr() + "-\r\n")
+                    }
+                    if g.hasExtraHeaders { sfp.put(g.extraHeaders) }
+                    if g.opt & WGET_OPT_POST_FILE != 0 {
+                        sfp.flush()          // (stdio sends what it holds when the open fails and wget exits)
+                        let fd = xio.xopenStdin(&g.postFile.clone().unwrap())
+                        g.postData = Some(match xio.readAllFd(fd) { Some(s) { s } None { "" } })
+                        sys.close(fd)
+                    }
+                    match g.postData {
+                        Some(pd) {
+                            // If user did not override it...
+                            if g.userHeaders & HDR_CONTENT_TYPE == 0 {
+                                sfp.put("Content-Type: application/x-www-form-urlencoded\r\n")
+                            }
+                            sfp.put("Content-Length: " + len(pd).toStr() + "\r\n\r\n" + pd)
+                        }
+                        None { sfp.put("\r\n") }
+                    }
+                    sfp.flush()
+                    if target.protocol == "https" {
+                        // If we use SSL helper, keeping our end of the socket open for writing makes our
+                        // end readable (EAGAIN instead of EOF) even after child closes its copy of the fd.
+                        sys.shutdown(sfp.fd, sys.SHUT_WR)
+                    }
+                    // Retrieve HTTP response line and check for "200" status code.
+                    var status = 0
+                    while true {        // read_response:
+                        fgetsTrimSanitize(mut &g, mut &sfp, Some("  %s\n"))
+                        var st = 0
+                        while st < len(g.wgetBuf) && !(g.wgetBuf[st] == ' ' || (g.wgetBuf[st] >= 9 && g.wgetBuf[st] <= 13)) { st += 1 }
+                        while st < len(g.wgetBuf) && (g.wgetBuf[st] == ' ' || (g.wgetBuf[st] >= 9 && g.wgetBuf[st] <= 13)) { st += 1 }
+                        status = atoi(g.wgetBuf[st..])
+                        if status == 0 || status == 100 {
+                            while getSanitizedHdr(mut &g, mut &sfp).isSome() {}       // eat all remaining headers
+                            continue
+                        }
+                        break
+                    }
+                    if status == 200 || status == 201 || status == 202 || status == 203 || status == 204 {
+                        if g.begRange != 0 {
+                            // "Range:..." was not honored by the server. Restart download from the beginning.
+                            resetBegRangeToZero(mut &g)
+                        }
+                    } else if status >= 300 && status <= 308 && (status <= 303 || status == 307 || status == 308) {
+                        // redirection
+                    } else if status == 206 && g.begRange != 0 {
+                        // "Range:..." worked. Good.
+                    } else {
+                        bb.errorMsgAndDie("server returned error: " + g.wgetBuf)
+                    }
+                    // Retrieve HTTP headers.
+                    var redirected = false
+                    while true {
+                        let hdr = match getSanitizedHdr(mut &g, mut &sfp) { Some(h) { h } None { break } }
+                        // strip trailing whitespace
+                        var str = hdr.value.clone()
+                        while len(str) > 0 && (str[len(str) - 1] == ' ' || str[len(str) - 1] == '\t') { str = str[0..len(str) - 1].clone() }
+                        if hdr.name == "content-length" {
+                            let cl = bbStrtooff(&str)
+                            g.contentLen = cl.value
+                            if g.contentLen < 0 || cl.err != 0 { bb.errorMsgAndDie("content-length " + str + " is garbage") }
+                            g.gotClen = true
+                            continue
+                        }
+                        if hdr.name == "transfer-encoding" {
+                            if strings.toLowerAscii(&str) != "chunked" {
+                                bb.errorMsgAndDie("transfer encoding '" + strings.toLowerAscii(&str) + "' is not supported")
+                            }
+                            g.chunked = true
+                        }
+                        if hdr.name == "location" && status >= 300 {
+                            redirLimit -= 1
+                            if redirLimit == 0 { bb.errorMsgAndDie("too many redirections") }
+                            sfp.close()
+                            if len(str) > 0 && str[0] == '/' {
+                                target.path = str[1..].clone()
+                                redirectedPath = true
+                                // lsa stays the same: it's on the same server
+                            } else {
+                                parseUrl(&str, mut &target, target.user.clone())
+                                if !useProxy {
+                                    // server.user remains untouched
+                                    server.protocol = target.protocol.clone()
+                                    server.host = target.host.clone()
+                                    server.port = target.port
+                                    resolveAgain = true
+                                }
+                                // else: lsa stays the same: we use proxy
+                            }
+                            redirected = true
+                            break
+                        }
+                    }
+                    if redirected {
+                        if resolveAgain { break }
+                        again = true
+                        continue
+                    }
+                    // For HTTP, data is pumped over the same connection
+                    isFtp = false
+                    break
+                } else {
+                    // FTP session
+                    let sess = prepareFtpSession(mut &g, &target, mut &lsa)
+                    sfp = sess.sfp.clone()
+                    dfp = sess.dfp.clone()
+                    isFtp = true
+                    break
+                }
+            }
+            if resolveAgain {
+                needResolve = true
+                continue
+            }
+            break
+        }
+        // The data connection: for HTTP it is the same as the control one
+        if g.opt & WGET_OPT_SPIDER == 0 {
+            if g.outputFd < 0 { g.outputFd = xio.xopen(&g.fnameOut, g.oFlags) }
+            var rc = 0
+            if isFtp { rc = retrieveFileData(mut &g, mut &dfp) } else { rc = retrieveFileData(mut &g, mut &sfp) }
+            if rc != 0 {
+                // Partial download
+                var again = false
+                if g.tries == 0 {
+                    again = true
+                } else {
+                    let c = retryCnt
+                    retryCnt -= 1
+                    if c != 0 { again = true }
+                }
+                if again {
+                    g.begRange += g.transferred
+                    continue            // goto restart
+                }
+                // else: -t TRIES exceeded
+            }
+            if g.opt & WGET_OPT_OUTNAME == 0 {
+                sys.close(g.outputFd)
+                g.outputFd = -1
+            } else {
+                // -O FILE receives _all_ URLs concatenated: remember where URL1 data ends in FILE
+                g.resetPos += g.begRange + g.transferred
+            }
+        } else {
+            if g.opt & WGET_OPT_QUIET == 0 { sys.writeStr(2, "remote file exists\n") }
+        }
+        if isFtp {
+            // It's ftp. Close data connection properly
+            dfp.close()
+            if ftpcmd(mut &g, None, None, mut &sfp) != 226 { bb.errorMsgAndDie("ftp error: " + g.wgetBuf) }
+        }
+        sfp.close()
+        break
+    }
+}
+
+// C's atoi.
+fn atoi(s: &str): int {
+    var i = 0
+    while i < len(s) && (s[i] == ' ' || (s[i] >= 9 && s[i] <= 13)) { i += 1 }
+    var neg = false
+    if i < len(s) && (s[i] == '-' || s[i] == '+') {
+        neg = s[i] == '-'
+        i += 1
+    }
+    var v = 0
+    while i < len(s) && s[i] >= '0' && s[i] <= '9' {
+        v = v * 10 + int(s[i] - '0')
+        if v > 0x7fffffff { v = v & 0xffffffff }
+        i += 1
+    }
+    v = if neg { -v } else { v }
+    v = v & 0xffffffff
+    return if v >= 0x80000000 { v - 0x100000000 } else { v }
+}
+
+pub fn main(argv: []str): int {
+    var args = argv
+    var g = G{contentLen: 0, begRange: 0, transferred: 0, resetPos: 0, curfile: "", pmt: progress.newProgress(),
+        dirPrefix: None, postData: None, postFile: None, extraHeaders: "", hasExtraHeaders: false, userHeaders: 0,
+        fnameOut: "", fnameLog: None, proxyFlag: "on", userAgent: "Wget", tries: 20, outputFd: -1, logFd: -1,
+        oFlags: 0, opt: 0, chunked: false, gotClen: false, wgetBuf: ""}
+    TIMEOUT_SECONDS = 900
+    let o = getopt.getopt32long(&args, "^cqSO:o:P:Y:U:T:+t:+n::\0-1:\xfe--\xfb:\xfe--\xfe:\xfb--\xfb:\xff::",
+        "continue\0\x00c" +
+        "quiet\0\x00q" +
+        "server-response\0\x00S" +
+        "output-document\0\x01O" +
+        "output-file\0\x01o" +
+        "directory-prefix\0\x01P" +
+        "proxy\0\x01Y" +
+        "user-agent\0\x01U" +
+        "timeout\0\x01T" +
+        "tries\0\x01t" +
+        "header\0\x01\xff" +
+        "post-data\0\x01\xfe" +
+        "spider\0\x00\xfd" +
+        "no-check-certificate\0\x00\xfc" +
+        "post-file\0\x01\xfb" +
+        "passive-ftp\0\x00\xf0" +
+        "no-cache\0\x00\xf0" +
+        "no-verbose\0\x00\xf0" +
+        "no-clobber\0\x00\xf0" +
+        "no-host-directories\0\x00\xf0" +
+        "no-parent\0\x00\xf0")
+    g.opt = o.flags
+    if o.on('O') { g.fnameOut = o.arg('O').clone() }
+    if o.on('o') { g.fnameLog = Some(o.arg('o').clone()) }
+    if o.on('P') { g.dirPrefix = Some(o.arg('P').clone()) }
+    if o.on('Y') { g.proxyFlag = o.arg('Y').clone() }
+    if o.on('U') { g.userAgent = o.arg('U').clone() }
+    if o.on('T') { TIMEOUT_SECONDS = o.num('T') }
+    if o.on('t') { g.tries = o.num('t') }
+    if o.on('\xfe') { g.postData = Some(o.arg('\xfe').clone()) }
+    if o.on('\xfb') { g.postFile = Some(o.arg('\xfb').clone()) }
+    let urls = &o.argv
+
+    if o.on('\xff') {
+        var hdrs = ""
+        for h in o.list('\xff') {
+            let line = h + "\r\n"
+            // a bit like index_in_substrings but don't match full key
+            let words: []str = ["Host:", "User-Agent:", "Range:", "Content-Type:", "Accept:", "Authorization:", "Proxy-Authorization:"]
+            var bit = 1
+            for w in &words {
+                if len(line) >= len(w) && strings.toLowerAscii(line[0..len(w)]) == strings.toLowerAscii(w) {
+                    g.userHeaders = g.userHeaders | bit
+                    break
+                }
+                bit = bit << 1
+            }
+            hdrs += line
+        }
+        g.extraHeaders = hdrs
+        g.hasExtraHeaders = true
+    }
+
+    g.outputFd = -1
+    g.oFlags = sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_EXCL
+    if o.on('O') {         // -O FILE ?
+        if g.fnameOut == "-" {      // -O - ?
+            g.outputFd = 1
+            g.opt = g.opt & ~WGET_OPT_CONTINUE
+        }
+        // compat with wget: -O FILE can overwrite
+        g.oFlags = sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC
+    }
+
+    g.logFd = -1
+    match g.fnameLog {
+        Some(lf) {         // -o FILE ?
+            if lf != "-" {        // not -o - ?
+                // compat with wget: -o FILE can overwrite
+                g.logFd = xio.xopen3(&lf, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC, 0x1b6)
+                // Redirect only stderr to log file, so -O - will work
+                xio.xdup2(g.logFd, 2)
+            }
+        }
+        None {}
+    }
+
+    for u in urls { downloadOneUrl(mut &g, u) }
+
+    if g.outputFd >= 0 { sys.close(g.outputFd) }
+    if g.logFd >= 0 { sys.close(g.logFd) }
+    return 0
+}
