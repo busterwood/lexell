@@ -76,6 +76,7 @@
 | killall | procps/kill.c |  | 38/38 |  |
 | killall5 | procps/kill.c |  | 23/23 |  |
 | last | util-linux/last_fancy.c | - | 20/20 |  |
+| less | miscutils/less.c | - | 27/27 | 263/263 |
 | link | coreutils/link.c | n/a | 10/10 |  |
 | linux32 | util-linux/setarch.c | - | in setarch cases |  |
 | linux64 | util-linux/setarch.c | - | in setarch cases |  |
@@ -96,6 +97,7 @@
 | mkfifo | coreutils/mkfifo.c | n/a | 16/16 |  |
 | mknod | coreutils/mknod.c | n/a | 18/18 |  |
 | mktemp | coreutils/mktemp.c | n/a | 32/32 |  |
+| more | util-linux/more.c | - | 21/21 | 69/69 |
 | mountpoint | util-linux/mountpoint.c | - | 24/24 |  |
 | mpstat | procps/mpstat.c |  | 36/36 |  |
 | mv | coreutils/mv.c | 14/14 | 67/67 | 5/5 |
@@ -186,6 +188,7 @@
 | uudecode | coreutils/uudecode.c |  | 39/39 |  |
 | uuencode | coreutils/uuencode.c | 19/19 | 18/18 |  |
 | uuidgen | util-linux/uuidgen.c | - | 8/8 (random output checked by pattern) |  |
+| vi | editors/vi.c | - | 87/87 | 386/386 |
 | vmstat | procps/vmstat.c |  | 27/27 |  |
 | w | coreutils/who.c | - | 8/8 |  |
 | wall | util-linux/wall.c | - | 10/10 (the [root] cases run in a mount namespace with a tmpfs /dev) |  |

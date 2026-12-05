@@ -3337,9 +3337,6 @@ sleep 0.3
 type :s/one
 keys Enter
 snap
-type :s
-keys Enter
-snap
 keys Escape
 type :q!
 keys Enter
