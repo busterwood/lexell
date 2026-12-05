@@ -43,6 +43,8 @@
 | find | findutils/find.c | 13/13 | 113/113 | 3/3 |
 | fold | coreutils/fold.c | 4/4 | 32/32 |  |
 | fsync | coreutils/sync.c | n/a | 21/21 |  |
+| ftpget | networking/ftpgetput.c | n/a | 39/39 |  |
+| ftpput | networking/ftpgetput.c | n/a | 14/14 |  |
 | grep | findutils/grep.c | 48/48 (3 skipped as in the reference) | 156/156 | 3/3 |
 | groups | coreutils/id.c | n/a | 14/14 |  |
 | gunzip | archival/bbunzip.c | 6/6 | 56/56 (with zcat) |  |
@@ -106,6 +108,8 @@
 | tar | archival/tar.c | 31/33 with the uudecode shim (read-only dir fails on the reference too; "Symlink attack" differs only by GNU ls vs BusyBox ls error text) | 147/147 | |
 | tee | coreutils/tee.c | 2/2 | 54/54 |  |
 | test | coreutils/test.c | 19/19 | 44/44 | 3/3 |
+| tftp | networking/tftp.c | n/a | 37/37 |  |
+| tftpd | networking/tftp.c | n/a | 22/22 |  |
 | timeout | coreutils/timeout.c |  | 48/48 | 6/6 |
 | touch | coreutils/touch.c | 3/3 | 84/84 |  |
 | tr | coreutils/tr.c | 11/11 | 60/60 |  |

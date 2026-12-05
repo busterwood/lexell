@@ -1,0 +1,187 @@
+// ftpget, ftpput: a mini FTP client (networking/ftpgetput.c, FEATURE_FTPGETPUT_LONG_OPTIONS).
+// applet: ftpget ftpput
+
+import "../libbb/bb"
+import "../libbb/bb_get_servport_by_name"
+import "../libbb/fgets_c"
+import "../libbb/getopt"
+import "../libbb/num"
+import "../libbb/parse_pasv_epsv"
+import "../libbb/sys"
+import "../libbb/xconnect"
+import "../libbb/xio"
+
+const BUFSZ: int = 8153        // COMMON_BUFSIZE (BUFSIZ + 1) - offsetof(struct globals, buf)
+
+type G = record {
+    user: str
+    password: str
+    lsa: xconnect.Lsa
+    control: xio.File
+    controlFd: int
+    verbose: int
+    doContinue: bool
+    buf: str                   // the peer's last response
+}
+
+// ftp_die: guard against garbage from remote server.
+fn ftpDie(g: &G, msg: Option[&str]) {
+    var n = 0
+    while n < len(g.buf) && g.buf[n] >= ' ' && g.buf[n] < 0x7f { n += 1 }
+    let shown = g.buf[0..n]
+    let m = match msg { Some(s) { " to " + s } None { "" } }
+    bb.errorMsgAndDie("unexpected server response" + m + ": " + shown)
+}
+
+fn ftpcmd(g: mut &G, s1: Option[&str], s2: Option[&str]): int {
+    if g.verbose != 0 {
+        var c1 = "(null)"
+        var c2 = "(null)"
+        match s1 { Some(a) { c1 = a.clone() } None {} }
+        match s2 { Some(a) { c2 = a.clone() } None {} }
+        bb.errorMsg("cmd " + c1 + " " + c2)
+    }
+    match s1 {
+        Some(a) {
+            let line = match s2 { Some(b) { a + " " + b + "\r\n" } None { a + "\r\n" } }
+            sys.fullWrite(g.controlFd, line.bytes(), len(line))
+        }
+        None {}
+    }
+    while true {
+        g.buf = "EOF"             // for ftp_die
+        match fgets_c.fgets(mut &g.control, BUFSZ - 2) {
+            Some(l) { g.buf = l }
+            None { ftpDie(&g, None) }
+        }
+        // C strings end at the first NUL
+        for i in 0..len(g.buf) { if g.buf[i] == 0 { g.buf = g.buf[0..i].clone(); break } }
+        if len(g.buf) > 3 && g.buf[0] >= '0' && g.buf[0] <= '9' && g.buf[3] == ' ' { break }
+    }
+    return num.xatou(g.buf[0..3])
+}
+
+fn ftpLogin(g: mut &G) {
+    // Connect to the command socket
+    g.controlFd = xconnect.xconnectStream(&g.lsa)
+    g.control = xio.fdopen(g.controlFd)
+    if ftpcmd(mut &g, None, None) != 220 { ftpDie(&g, None) }
+    // Login to the server
+    let user = g.user.clone()
+    let r = ftpcmd(mut &g, Some("USER"), Some(&user))
+    if r == 230 {
+    } else if r == 331 {
+        let pw = g.password.clone()
+        if ftpcmd(mut &g, Some("PASS"), Some(&pw)) != 230 { ftpDie(&g, Some("PASS")) }
+    } else {
+        ftpDie(&g, Some("USER"))
+    }
+    ftpcmd(mut &g, Some("TYPE I"), None)
+}
+
+fn xconnectFtpdata(g: mut &G): int {
+    if ftpcmd(mut &g, Some("EPSV"), None) == 229 {
+        // good
+    } else if ftpcmd(mut &g, Some("PASV"), None) != 227 {
+        ftpDie(&g, Some("PASV"))
+    }
+    let portNum = parse_pasv_epsv.parsePasvEpsv(mut &g.buf)
+    if portNum < 0 { ftpDie(&g, Some("PASV")) }
+    g.lsa.setPort(portNum)
+    return xconnect.xconnectStream(&g.lsa)
+}
+
+fn pumpDataAndQuit(g: mut &G, from: int, to: int): int {
+    // copy the file
+    if xio.copyfdEof(from, to) == -1 {
+        // error msg is already printed by bb_copyfd_eof
+        return 1
+    }
+    // close data connection
+    sys.close(from)      // don't know which one is that, so we close both
+    sys.close(to)
+    // does server confirm that transfer is finished?
+    if ftpcmd(mut &g, None, None) != 226 { ftpDie(&g, None) }
+    ftpcmd(mut &g, Some("QUIT"), None)
+    return 0
+}
+
+fn ftpReceive(g: mut &G, localPath: &str, serverPath: &str): int {
+    var fdLocal = -1
+    var begRange = 0
+    // connect to the data socket
+    let fdData = xconnectFtpdata(mut &g)
+    if ftpcmd(mut &g, Some("SIZE"), Some(serverPath)) != 213 { g.doContinue = false }
+    if localPath == "-" {
+        fdLocal = 1
+        g.doContinue = false
+    }
+    if g.doContinue {
+        // lstat would be wrong here!
+        match sys.stat(localPath) {
+            Some(st) {
+                if st.size > 0 { begRange = st.size } else { g.doContinue = false }
+            }
+            None { bb.perrorMsgAndDie("stat") }
+        }
+    }
+    if g.doContinue {
+        let cmd = "REST " + begRange.toStr()
+        if ftpcmd(mut &g, Some(&cmd), None) != 350 { g.doContinue = false }
+    }
+    if ftpcmd(mut &g, Some("RETR"), Some(serverPath)) > 150 { ftpDie(&g, Some("RETR")) }
+    // create local file _after_ we know that remote file exists
+    if fdLocal == -1 {
+        fdLocal = xio.xopen(localPath, if g.doContinue { sys.O_APPEND | sys.O_WRONLY } else { sys.O_CREAT | sys.O_TRUNC | sys.O_WRONLY })
+    }
+    return pumpDataAndQuit(mut &g, fdData, fdLocal)
+}
+
+fn ftpSend(g: mut &G, serverPath: &str, localPath: &str): int {
+    // connect to the data socket
+    let fdData = xconnectFtpdata(mut &g)
+    // get the local file
+    var fdLocal = 0
+    if localPath != "-" { fdLocal = xio.xopen(localPath, sys.O_RDONLY) }
+    let response = ftpcmd(mut &g, Some("STOR"), Some(serverPath))
+    if response != 125 && response != 150 { ftpDie(&g, Some("STOR")) }
+    return pumpDataAndQuit(mut &g, fdLocal, fdData)
+}
+
+fn dotted(l: &xconnect.Lsa): str {
+    match xconnect.sockaddr2dotted(l) {
+        Some(s) { return s }
+        None { return "" }
+    }
+}
+
+pub fn main(argv: []str): int {
+    var args = argv
+    let isGet = bb.applet()[3] == 'g'
+    var g = G{user: "anonymous", password: "busybox", lsa: xconnect.newLsa(0), control: xio.stdinFile(), controlFd: -1,
+        verbose: 0, doContinue: false, buf: ""}
+    // must have 2 to 3 params; -v and -c count
+    let o = getopt.getopt32long(&args, "^cvu:p:P:\0-2:?3:vv:cc",
+        "continue\0\x01c" +
+        "verbose\0\x00v" +
+        "username\0\x01u" +
+        "password\0\x01p" +
+        "port\0\x01P")
+    if o.on('u') { g.user = o.arg('u').clone() }
+    if o.on('p') { g.password = o.arg('p').clone() }
+    g.verbose = o.count('v')
+    g.doContinue = o.count('c') != 0
+    let port = if o.on('P') { Some(o.arg('P').clone()) } else { None }
+    let a = &o.argv
+    // We want to do exactly _one_ DNS lookup, since some sites (i.e. ftp.us.debian.org) use
+    // round-robin DNS and we want to connect to only one IP...
+    let portNo = match port { Some(p) { bb_get_servport_by_name.lookupPort(&p, "tcp") } None { 21 } }
+    g.lsa = xconnect.xhost2sockaddr(&a[0], portNo)
+    if g.verbose != 0 {
+        bb.outLine("Connecting to " + a[0] + " (" + dotted(&g.lsa) + ")")
+    }
+    ftpLogin(mut &g)
+    let second = if len(a) > 2 { a[2].clone() } else { a[1].clone() }
+    if isGet { return ftpReceive(mut &g, &a[1], &second) }
+    return ftpSend(mut &g, &a[1], &second)
+}
