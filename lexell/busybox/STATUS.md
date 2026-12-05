@@ -3,9 +3,11 @@
 |---|---|---|---|---|
 | Applet | Source | testsuite | difftest | tmux |
 | cat | coreutils/cat.c | 6/6 | 17/17 | 1/1 |
+| comm | coreutils/comm.c | 8/8 | 28/28 |  |
 | cut | coreutils/cut.c | 46/46 | 61/61 |  |
 | echo | coreutils/echo.c | 11/11 | 25/26 |  |
 | false | coreutils/false.c | 2/2 | 1/1 | |
+| fold | coreutils/fold.c | 4/4 | 32/32 |  |
 | head | coreutils/head.c | 3/3 | 42/42 | 4/4 |
 | paste | coreutils/paste.c | 7/7 | 32/32 |  |
 | printf | coreutils/printf.c | 25/25 | 70/70 |  |
@@ -13,5 +15,6 @@
 | tail | coreutils/tail.c | 4/4 | 62/62 | 4/4 |
 | tr | coreutils/tr.c | 11/11 | 60/60 |  |
 | true | coreutils/true.c | 2/2 | 1/1 | |
+| uniq | coreutils/uniq.c | 14/14 | 38/38 |  |
 | wc | coreutils/wc.c | 5/5 | 40/40 |  |
 | yes | coreutils/yes.c |  | 12/12 | 2/2 |
