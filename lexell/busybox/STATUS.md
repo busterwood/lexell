@@ -77,6 +77,8 @@
 | od | coreutils/od.c | 22/22 | 65/65 |  |
 | paste | coreutils/paste.c | 7/7 | 32/32 |  |
 | patch | editors/patch.c | 14/14 | 87/87 (1 skipped: the reference segfaults on -p-1) | 1/1 |
+| ping | networking/ping.c | n/a | 95/95 | n/a |
+| ping6 | networking/ping.c | n/a | (shared with ping) | n/a |
 | printenv | coreutils/printenv.c |  | 17/17 |  |
 | printf | coreutils/printf.c | 25/25 | 70/70 |  |
 | pwd | coreutils/pwd.c | 1/1 | 16/16 |  |
