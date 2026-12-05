@@ -46,7 +46,7 @@
 | hd | util-linux/hexdump.c | in hexdump | in hexdump cases |  |
 | head | coreutils/head.c | 3/3 | 42/42 | 4/4 |
 | hexdump | util-linux/hexdump.c | 10/10 (3 big-endian skipped by the test itself) | 107/107 |  |
-| hexedit | miscutils/hexedit.c | - | 16/16, tmux 10/10 |  |
+| hexedit | miscutils/hexedit.c | - | 16/16 | 10/10 |
 | hostid | coreutils/hostid.c | 1/1 | 7/7 |  |
 | ionice | util-linux/ionice.c | - | 23/23 |  |
 | ipcrm | util-linux/ipcrm.c | - | 32/32 |  |
@@ -96,6 +96,7 @@
 | shuf | coreutils/shuf.c |  | 29/29 |  |
 | sleep | coreutils/sleep.c |  | 31/31 | 4/4 |
 | sort | coreutils/sort.c | 26/26 | 80/80 |  |
+| start-stop-daemon | debianutils/start_stop_daemon.c | - | 52/52 |  |
 | strings | miscutils/strings.c | 1/1 | 36/36 | |
 | sum | coreutils/sum.c | 3/3 | 18/18 |  |
 | tac | coreutils/tac.c |  | 19/19 |  |

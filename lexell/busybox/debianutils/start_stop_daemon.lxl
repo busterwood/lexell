@@ -1,0 +1,380 @@
+// start-stop-daemon: start and stop system daemons. A port of debianutils/start_stop_daemon.c
+// (long options and the "fancy" options on).
+// applet: start-stop-daemon
+
+import "../libbb/bb"
+import "../libbb/bb_pwd"
+import "../libbb/getopt"
+import "../libbb/num"
+import "../libbb/sys"
+import "../libbb/sys_util"
+import "../libbb/u_signal_names"
+import "../libbb/xio"
+
+const CTX_STOP: int = 1
+const CTX_START: int = 2
+const OPT_BACKGROUND: int = 4
+const OPT_QUIET: int = 8
+const OPT_TEST: int = 16
+const OPT_MAKEPID: int = 32
+const OPT_s: int = 256
+const OPT_u: int = 512
+const OPT_c: int = 1024
+const OPT_d: int = 2048
+const OPT_OKNODO: int = 32768
+const OPT_NICELEVEL: int = 131072
+
+// The state the helpers share (callbacks cannot capture, so it is passed around).
+type G = record {
+    found: []int          // the matching pids, the latest first (as the C list)
+    userspec: Option[str]
+    cmdname: Option[str]
+    execname: Option[str]
+    pidfile: Option[str]
+    userId: int
+}
+
+fn os(o: &Option[str]): str {
+    return match o {
+        Some(x) { x.clone() }
+        None { "" }
+    }
+}
+
+fn isAlnum(c: byte): bool { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+fn readUpTo(path: &str, n: int): Option[str] {
+    let fd = sys.open(path, sys.O_RDONLY)
+    if fd < 0 { return None }
+    var buf: []byte = array(n, byte(0))
+    var got = 0
+    while got < n {
+        let r = sys.safeRead(fd, mut &buf[got..], n - got)
+        if r <= 0 { break }
+        got += r
+    }
+    sys.close(fd)
+    return Some(strFromBytes(&buf[0..got]))
+}
+
+fn cstr(s: &str): str {
+    for i in 0..len(s) { if s[i] == 0 { return s[0..i].clone() } }
+    return s.clone()
+}
+
+fn pidIsExec(g: &G, pid: int): bool {
+    let execname = os(&g.execname)
+    let link = "/proc/" + pid.toStr() + "/exe"
+    match sys.readlink(&link) {
+        Some(t) { if t == execname { return true } }
+        None {}
+    }
+    let cmdline = "/proc/" + pid.toStr() + "/cmdline"
+    match readUpTo(&cmdline, len(execname) + 1) {
+        Some(s) {
+            if len(s) > 0 { return cstr(&s) == execname }
+        }
+        None {}
+    }
+    return false
+}
+
+fn pidIsName(g: &G, pid: int): bool {
+    // /proc/PID/stat is "PID (comm_15_bytes_max) ..."
+    let path = "/proc/" + pid.toStr() + "/stat"
+    match readUpTo(&path, 31) {
+        None { return false }
+        Some(b) {
+            var p = -1
+            for i in 0..len(b) { if b[i] == '(' { p = i; break } }
+            if p < 0 { return false }
+            var pe = -1
+            for i in p + 1..len(b) { if b[i] == ')' { pe = i } }
+            if pe < 0 { return false }
+            let comm = b[p + 1..pe].clone()
+            // we require comm to match and to not be truncated
+            if len(comm) >= 15 { return false }
+            return comm == os(&g.cmdname)
+        }
+    }
+}
+
+fn pidIsUser(g: &G, pid: int): bool {
+    let path = "/proc/" + pid.toStr()
+    match sys.stat(&path) {
+        Some(st) { return st.uid == g.userId }
+        None { return false }
+    }
+}
+
+fn check(g: mut &G, pid: int) {
+    if g.execname.isSome() && !pidIsExec(g, pid) { return }
+    if g.cmdname.isSome() && !pidIsName(g, pid) { return }
+    if g.userspec.isSome() && !pidIsUser(g, pid) { return }
+    var nf: []int = [pid]
+    for p in &g.found { append(mut &nf, p) }
+    g.found = nf
+}
+
+fn doProcinit(g: mut &G) {
+    match &g.pidfile {
+        Some(pf) {
+            let path = pf.clone()
+            let fd = sys.open(&path, sys.O_RDONLY)
+            if fd < 0 {
+                if sys.errno() != 2 { bb.perrorMsgAndDie("open pidfile " + path) }
+                return
+            }
+            // fscanf(f, "%u", &pid) == 1
+            var buf: []byte = array(64, byte(0))
+            let n = sys.safeRead(fd, mut &buf, 64)
+            sys.close(fd)
+            var i = 0
+            while i < n && (buf[i] == ' ' || (buf[i] >= 9 && buf[i] <= 13)) { i += 1 }
+            var neg = false
+            if i < n && (buf[i] == '+' || buf[i] == '-') {
+                neg = buf[i] == '-'
+                i += 1
+            }
+            var v = 0
+            var digits = 0
+            while i < n && buf[i] >= '0' && buf[i] <= '9' {
+                v = v * 10 + int(buf[i] - '0')
+                if v > 0xffffffffff { v = 0xffffffffff }
+                digits += 1
+                i += 1
+            }
+            if digits > 0 {
+                if neg { v = (0x100000000 - v) & 0xffffffff }
+                check(g, v & 0xffffffff)
+            }
+            return
+        }
+        None {}
+    }
+    match sys.readdirAll("/proc") {
+        None { bb.perrorMsgAndDie("can't open '/proc'") }
+        Some(ents) {
+            if len(ents) == 0 { bb.errorMsgAndDie("nothing in /proc - not mounted?") }
+            for e in &ents {
+                // bb_strtou(name, NULL, 10): NaN when it is not a clean number
+                if len(e.name) == 0 || !isAlnum(e.name[0]) { continue }
+                let sc = num.cStrtoull(&e.name, 10)
+                if sc.err != 0 || sc.end != len(e.name) || sc.value > u64(0xffffffff) { continue }
+                check(g, int(sc.value))
+            }
+        }
+    }
+}
+
+fn doStop(g: &G, opts: int, signalNr: int): int {
+    var what = ""
+    if g.cmdname.isSome() { what = os(&g.cmdname) }
+    else if g.execname.isSome() { what = os(&g.execname) }
+    else if g.pidfile.isSome() { what = "process in pidfile '" + os(&g.pidfile) + "'" }
+    else if g.userspec.isSome() { what = "process(es) owned by '" + os(&g.userspec) + "'" }
+    else { bb.errorMsgAndDie("internal error, please report") }
+    var killed = 0
+    if len(g.found) == 0 {
+        if opts & OPT_QUIET == 0 { bb.out("no " + what + " found; none killed\n") }
+        return -1
+    }
+    var pids: []int = []
+    for p in &g.found { append(mut &pids, p) }
+    for i in 0..len(pids) {
+        if sys.kill(pids[i], if opts & OPT_TEST != 0 { 0 } else { signalNr }) == 0 {
+            killed += 1
+        } else {
+            bb.perrorMsg("warning: killing process " + pids[i].toStr())
+            pids[i] = 0
+            if opts & OPT_TEST != 0 {
+                // Example: -K --test --pidfile PIDFILE detected that PIDFILE's pid doesn't exist
+                return -1
+            }
+        }
+    }
+    if opts & OPT_QUIET == 0 && killed != 0 {
+        var s = "stopped " + what + " (pid"
+        for p in &pids { if p != 0 { s += " " + p.toStr() } }
+        bb.outLine(s + ")")
+    }
+    return killed
+}
+
+// TODO dedupe: libpwdgrp/uidgid_get.c (xget_uidgid / parse_chown_usergroup_or_die)
+fn parseChownUsergroup(ug0: &str): []int {
+    var uid = -1
+    var gid = -1
+    var group = -1
+    for i in 0..len(ug0) { if ug0[i] == ':' { group = i; break } }
+    if group < 0 {
+        uid = bb_pwd.getUgId(ug0, bb_pwd.xuname2uid)
+    } else if group == 0 {
+        gid = bb_pwd.getUgId(&ug0[1..].clone(), bb_pwd.xgroup2gid)
+    } else {
+        var user = ug0[0..group].clone()
+        let grp = ug0[group + 1..].clone()
+        var u = 0
+        var gg = 0
+        let n = num.strtou(&user, 10)
+        if n.err == 0 {
+            u = n.value
+            match bb_pwd.getpwuid(n.value) {
+                Some(pw) { gg = pw.gid }
+                None { gg = n.value }
+            }
+        } else {
+            match bb_pwd.getpwnam(&user) {
+                Some(pw) {
+                    u = pw.uid
+                    gg = pw.gid
+                }
+                None { bb.errorMsgAndDie("unknown user/group " + ug0) }
+            }
+        }
+        if len(grp) > 0 {
+            let m = num.strtou(&grp, 10)
+            if m.err == 0 { gg = m.value } else {
+                match bb_pwd.getgrnam(&grp) {
+                    Some(gr) { gg = gr.gid }
+                    None { bb.errorMsgAndDie("unknown user/group " + ug0) }
+                }
+            }
+        }
+        uid = u
+        gid = gg
+    }
+    return [uid, gid]
+}
+
+pub fn main(argv: []str): int {
+    let longopts = "stop\0\x00K" + "start\0\x00S" + "background\0\x00b" + "quiet\0\x00q" + "test\0\x00t" +
+        "make-pidfile\0\x00m" + "output\0\x01O" + "oknodo\0\x00o" + "verbose\0\x00v" + "nicelevel\0\x01N" +
+        "startas\0\x01a" + "name\0\x01n" + "signal\0\x01s" + "user\0\x01u" + "chuid\0\x01c" + "chdir\0\x01d" +
+        "exec\0\x01x" + "pidfile\0\x01p" + "retry\0\x01R"
+    let o = getopt.getopt32long(&argv, "^KSbqtma:n:s:u:c:d:x:p:O:ovN:R:\0K:S:K--S:S--K:m?p:K?xpun:q-v", longopts)
+    let opt = o.flags
+    var g = G{found: [], userspec: None, cmdname: None, execname: None, pidfile: None, userId: -1}
+    var signalNr = 15
+    var startas: Option[str] = None
+    if o.on('a') { startas = Some(o.arg('a').clone()) }
+    if o.on('n') { g.cmdname = Some(o.arg('n').clone()) }
+    if o.on('u') { g.userspec = Some(o.arg('u').clone()) }
+    if o.on('x') { g.execname = Some(o.arg('x').clone()) }
+    if o.on('p') { g.pidfile = Some(o.arg('p').clone()) }
+    var output: Option[str] = None
+    if o.on('O') { output = Some(o.arg('O').clone()) }
+    if opt & OPT_s != 0 {
+        signalNr = u_signal_names.getSignum(&o.arg('s'))
+        if signalNr < 0 { bb.showUsage() }
+    }
+    var args: []str = []
+    for a in &o.argv { append(mut &args, a.clone()) }
+    var ai = 0
+    var argv0 = ""            // what becomes argv[0] of the started program
+    if opt & CTX_START != 0 {
+        if g.execname.isNone() {           // -x is not given
+            g.execname = startas.clone()
+            if g.execname.isNone() {       // neither -x nor -a is given
+                if len(args) == 0 { bb.showUsage() }
+                g.execname = Some(args[0].clone())
+                ai = 1
+            }
+        }
+        if startas.isNone() { startas = g.execname.clone() }     // -a is not given: use -x EXECUTABLE or argv[0]
+        argv0 = startas.unwrap()
+    }
+    if g.userspec.isSome() {
+        let us = os(&g.userspec)
+        let n = num.strtou(&us, 10)
+        if n.err == 0 { g.userId = n.value } else { g.userId = bb_pwd.xuname2uid(&us) }
+    }
+    // Both start and stop need to know current processes
+    doProcinit(mut &g)
+    if opt & CTX_STOP != 0 {
+        let i = doStop(&g, opt, signalNr)
+        if opt & OPT_OKNODO != 0 { return 0 }
+        return if i <= 0 { 1 } else { 0 }
+    }
+    // else: CTX_START (-S). execname can't be NULL.
+    let execname = os(&g.execname)
+    if len(g.found) > 0 {
+        if opt & OPT_QUIET == 0 { bb.outLine(execname + " is already running") }
+        return if opt & OPT_OKNODO != 0 { 0 } else { 1 }
+    }
+    if opt & OPT_BACKGROUND != 0 {
+        // vfork(): the parent leaves with _exit (no stdio flush), the child goes on
+        var pid = sys.fork()
+        if pid < 0 { bb.perrorMsgAndDie("vfork") }
+        if pid != 0 { sys.exitNow(0) }
+        sys.setsid()          // detach from controlling tty
+        // bb_daemon_helper(DAEMON_DEVNULL_STDIN + DAEMON_CLOSE_EXTRA_FDS)
+        let nul = sys.open("/dev/null", sys.O_RDWR)
+        if nul >= 0 {
+            sys.dup2(nul, 0)
+            if nul > 2 { sys.close(nul) }
+        }
+        match sys.readdirAll("/proc/self/fd") {
+            Some(ents) {
+                for e in &ents {
+                    let fd = num.strtou(&e.name, 10)
+                    if fd.err == 0 && fd.value > 2 { sys.close(fd.value) }
+                }
+            }
+            None {}
+        }
+        if output.isNone() { output = Some("/dev/null") }      // redirect output just before execv
+        // stop being a session leader
+        pid = sys.fork()
+        if pid < 0 { bb.perrorMsgAndDie("vfork") }
+        if pid != 0 { sys.exitNow(0) }
+    }
+    if opt & OPT_MAKEPID != 0 {
+        // User wants _us_ to make the pidfile
+        let pf = os(&g.pidfile)
+        let fd = sys.open3(&pf, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC, 438)
+        if fd >= 0 {
+            match sys.fstat(fd) {
+                Some(st) { if st.isReg() { xio.xwriteStr(fd, sys.getpid().toStr() + "\n") } }
+                None {}
+            }
+            sys.close(fd)
+        }
+    }
+    if opt & OPT_NICELEVEL != 0 {
+        // Set process priority (must be before OPT_c)
+        let n = num.xatoiRange(&o.arg('N'), -1073741824, 1073741823)
+        let prio = sys.getpriority(0, 0) + n
+        if sys.setpriority(0, 0, prio) < 0 { bb.perrorMsgAndDie("setpriority(" + prio.toStr() + ")") }
+    }
+    if opt & OPT_c != 0 {
+        let ug = parseChownUsergroup(&o.arg('c'))
+        if ug[0] != -1 {
+            let pw = bb_pwd.xgetpwuid(ug[0])
+            var gid = pw.gid
+            if ug[1] != -1 { gid = ug[1] }
+            // initgroups, setgid, setuid:
+            sys_util.changeIdentity(&pw.name, pw.uid, gid)
+        } else if ug[1] != -1 {
+            if sys.setgid(ug[1]) != 0 { bb.perrorMsgAndDie("setgid") }
+            sys.setgroups(&[ug[1]])
+        }
+    }
+    if opt & OPT_d != 0 {
+        let d = o.arg('d').clone()
+        if sys.chdir(&d) != 0 { bb.perrorMsgAndDie("can't change directory to '" + d + "'") }
+    }
+    match &output {
+        Some(out) {
+            let outfd = xio.xopen(out, sys.O_WRONLY | sys.O_CREAT | sys.O_APPEND)
+            xio.xmoveFd(outfd, 1)
+            xio.xdup2(1, 2)
+            // on execv error, the message goes to -O file. This is intended
+        }
+        None {}
+    }
+    var cmd: []str = [argv0.clone()]
+    for i in ai..len(args) { append(mut &cmd, args[i].clone()) }
+    sys.execvp(&execname, &cmd)
+    bb.perrorMsgAndDie("can't execute '" + argv0 + "'")
+}
