@@ -124,6 +124,32 @@ def run_side(case, links, work, side):
         return BANNER.sub('BusyBox BANNER multi-call binary.', s).replace(links, 'LINKS').replace(d, 'CASE')
     return {'snaps': [norm(s) for s in snaps], 'final': norm(final or ''), 'rc': rc, 'tree': tree(d, False)}
 
+TMUX_DIR = os.path.join(os.environ.get('TMUX_TMPDIR', '/tmp'), 'tmux-%d' % os.getuid())
+
+def sweep_stale():
+    """Leftovers of runs that were killed: tmux keeps a server's socket file after kill-server,
+    and a killed run keeps its work directory. Sockets of runs whose process is gone go, and work
+    directories older than 6 hours."""
+    try:
+        for f in os.listdir(TMUX_DIR):
+            m = re.match(r'bbtt(\d+)(ref|port)$', f)
+            if m and not os.path.exists('/proc/' + m.group(1)):
+                try:
+                    os.unlink(os.path.join(TMUX_DIR, f))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    tmp = tempfile.gettempdir()
+    for f in os.listdir(tmp):
+        q = os.path.join(tmp, f)
+        if f.startswith('bbtt.') and os.path.isdir(q):
+            try:
+                if time.time() - os.stat(q).st_mtime > 6 * 3600:
+                    shutil.rmtree(q, ignore_errors=True)
+            except OSError:
+                pass
+
 def main():
     memcap_scope()
     ap = argparse.ArgumentParser()
@@ -139,6 +165,7 @@ def main():
     names = subprocess.run([port, '--list'], capture_output=True, check=True).stdout.decode().split()
     refnames = subprocess.run([ref, '--list'], capture_output=True, check=True).stdout.decode().split()
     files = sorted(f[:-5] for f in os.listdir(CASES) if f.endswith('.tmux')) if os.path.isdir(CASES) else []
+    sweep_stale()
     root = tempfile.mkdtemp(prefix='bbtt.')
     npass = nfail = nskip = 0
     try:
@@ -177,6 +204,11 @@ def main():
     finally:
         sweep(root + "/")
         shutil.rmtree(root, ignore_errors=True)
+        for side in ('ref', 'port'):
+            try:
+                os.unlink(os.path.join(TMUX_DIR, 'bbtt%d%s' % (os.getpid(), side)))
+            except OSError:
+                pass
     print('%d passed, %d failed, %d skipped' % (npass, nfail, nskip))
     sys.exit(1 if nfail else 0)
 
