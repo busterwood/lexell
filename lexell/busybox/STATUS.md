@@ -60,6 +60,7 @@
 | lzcat | archival/bbunzip.c | in unlzma | in unlzma cases |  |
 | lzma | archival/bbunzip.c | in unlzma | in unlzma cases |  |
 | lzop | archival/lzop.c | 3/3 | 99/99 | |
+| man | miscutils/man.c | - | 34/34, tmux 6/6 |  |
 | md5sum | coreutils/md5_sha1_sum.c | 3/3 | 28/28 |  |
 | mesg | util-linux/mesg.c | - | 7/7 | 4/4 |
 | mountpoint | util-linux/mountpoint.c | - | 24/24 |  |
