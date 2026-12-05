@@ -746,6 +746,8 @@ static char rt_seh_stack[16 * 1024] __attribute__((aligned(16), used));
 
 __attribute__((noreturn, used)) static void rt_seh_body(void) {
     static const char msg[] = "Lexell: stack overflow\n";
+    rt_flush();                       /* what the program wrote before the overflow, on our own stack */
+    rt_cflush();
     void* h = GetStdHandle(STD_ERROR_HANDLE);
     uint32_t w = 0;
     if (h && h != INVALID_HANDLE) WriteFile(h, msg, sizeof msg - 1, &w, 0);
