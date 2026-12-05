@@ -107,6 +107,7 @@
 | tail | coreutils/tail.c | 4/4 | 62/62 | 4/4 |
 | tar | archival/tar.c | 31/33 with the uudecode shim (read-only dir fails on the reference too; "Symlink attack" differs only by GNU ls vs BusyBox ls error text) | 147/147 | |
 | tee | coreutils/tee.c | 2/2 | 54/54 |  |
+| telnet | networking/telnet.c | n/a | 39/39 | 7/7 |
 | test | coreutils/test.c | 19/19 | 44/44 | 3/3 |
 | tftp | networking/tftp.c | n/a | 37/37 |  |
 | tftpd | networking/tftp.c | n/a | 22/22 |  |
