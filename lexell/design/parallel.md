@@ -509,4 +509,17 @@ handler runs to its end instead of being cancelled ("handler finished", not
 `http_server_log` and `http_server_pg_cancel` stop before their first
 expected line.
 
-The library suite when this was written: 248 pass, 27 fail, 125 skipped of 400.
+**The C libraries as DLLs.** `tools/win64_dlls.sh` cross-builds zlib, SQLite (FTS5, R-tree),
+zstd and OpenSSL 3.3.2 with `x86_64-w64-mingw32-gcc` and installs them into the Wine prefix's
+system32, with `openssl.exe` beside them because the tls tests make their certificates by
+running it. The runtime looks each up on first use, so installing one costs nothing until a
+program needs it. With all four in place the suite went from 248 pass / 27 fail / 125 skipped
+to **271 pass / 64 fail / 65 skipped**: the SQLite tests pass (the shim's call table works
+against a real amalgamation), and the sixty that started running are mostly the tls and lxa
+clusters below.
+
+What is left in the tls cluster is not OpenSSL: `tls_memory` and `tls_openssl` panic at the
+first `openssl req` their helper runs, and `proc.output(proc.command("openssl", ...))` in a
+three-line program fails the same way, so a spawn of a program found by name through PATH is
+what is broken - the same path the twenty lxa tests take when they start a subprocess. That is
+the next thing to fix, and it is one bug rather than six.

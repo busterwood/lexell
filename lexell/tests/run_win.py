@@ -5,7 +5,8 @@ with its directives, as win64check.py does for the conformance suite.
 
 usage: run_win.py [-j N] [filters...]
 
-A test that says `// needs: x` is skipped when the C library is not installed; one that says
+A test that says `// needs: x` runs when that library is installed as a DLL where Wine's loader
+looks for it (the prefix's system32, then `WINEPATH`) and is skipped when it is not; one that says
 `// posix: <why>` is skipped always: it tests what Windows has no equivalent of (signals,
 fork, POSIX mode strings, a POSIX path convention). Live tests (`_live` in the name, or `//
 needs: live`) need a service and are not run here.
@@ -24,8 +25,29 @@ sys.path.insert(0, HERE)
 import run as lxlrun  # noqa: E402
 import win64check as w  # noqa: E402
 
+# what the runtime loads by name, per `// needs:` tag (see native/rt_win.c)
+DLLS = {
+    'ssl': ('libssl-3-x64.dll', 'libssl-3.dll', 'libssl-1_1-x64.dll'),
+    'crypto': ('libcrypto-3-x64.dll', 'libcrypto-3.dll', 'libcrypto-1_1-x64.dll'),
+    'sqlite3': ('sqlite3.dll', 'winsqlite3.dll'),
+    'z': ('zlib1.dll', 'zlib.dll'),
+    'zstd': ('zstd.dll', 'libzstd.dll'),
+}
+# a tag that names a service rather than a library is skipped whatever is installed
+SERVICES = {'live': 'a service', 'pq': 'a PostgreSQL server', 'odbc': 'an ODBC driver'}
+
 POSIX = re.compile(r'^\s*//\s*posix:\s*(\S.*)$')
 NEEDS = re.compile(r'^\s*//\s*needs:\s*(\S+)')
+
+
+def wine_dirs():
+    dirs = [os.path.expanduser('~/.wine/drive_c/windows/system32')]
+    dirs += [d for d in os.environ.get('WINEPATH', '').split(';') if d]
+    return dirs
+
+
+def installed(names):
+    return any(os.path.exists(os.path.join(d, n)) for d in wine_dirs() for n in names)
 
 
 def needs_name(path):
@@ -70,12 +92,16 @@ def main(argv=None):
         why = posix_reason(p)
         if why:
             return rel, 'skip (posix: %s)' % why
-        # a C library here is a DLL on Windows, and the Windows builds are not installed: a test
-        # that needs one says so and is skipped (the runtime reports a library's absence as an
-        # error rather than a crash; see design/win64.md)
+        # a C library here is a DLL on Windows: the test runs when the DLL is where Wine's
+        # loader finds it, and says so and is skipped when it is not (the runtime reports a
+        # library's absence as an error rather than a crash; see design/win64.md)
         need = needs_name(p)
         if need:
-            return rel, 'skip (needs %s)' % need
+            if need in SERVICES:
+                return rel, 'skip (needs %s: %s)' % (need, SERVICES[need])
+            names = DLLS.get(need)
+            if names is None or not installed(names):
+                return rel, 'skip (needs %s: no %s for Wine)' % (need, (names or (need,))[0])
         r = w.run_test(p, compiler, 'wine')
         if r[1] == 'run timeout':      # under load Wine's start can take longer than the timeout
             r = w.run_test(p, compiler, 'wine')
