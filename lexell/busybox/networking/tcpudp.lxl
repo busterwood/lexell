@@ -1,0 +1,376 @@
+// tcpsvd, udpsvd: TCP/UDP service daemons (networking/tcpudp.c).
+//
+// The C code blocks SIGCHLD except over accept()/recvfrom() and reaps in the handler. Here every
+// signal handler only records the signal and writes a byte to a self-pipe; the main loop polls the
+// socket and the pipe and does the reaping and the messages. The listening loop is otherwise the C
+// one. Not implemented: SO_ORIGINAL_DST (TCPORIGDSTADDR), which needs netfilter.
+// applet: tcpsvd=tcpsvdMain udpsvd=udpsvdMain
+
+import "../libbb/bb"
+import "../libbb/bb_get_servport_by_name"
+import "../libbb/change_identity"
+import "../libbb/executable"
+import "../libbb/getopt"
+import "../libbb/num"
+import "../libbb/vfork_daemon_rexec"
+import "../libbb/sys"
+import "../libbb/udp_io"
+import "../libbb/uidgid_get"
+import "../libbb/xconnect"
+import "../libbb/xio"
+import "./tcpudp_perhost"
+
+extern "c" fn tcpSignal(sig: i32, h: extern fn(i32)): ptr as "signal"
+
+const OPT_C: int = 1 << 1
+const OPT_u: int = 1 << 4
+const OPT_E: int = 1 << 6
+const OPT_h: int = 1 << 8
+
+var TERM_SIG: int = 0
+var CHLD_FLAG: bool = false
+var PIPE_W: int = -1
+
+fn wake() { sys.writeStr(PIPE_W, "x") }
+fn onTerm(sig: i32) {
+    if TERM_SIG == 0 { TERM_SIG = int(sig) }
+    wake()
+}
+fn onChld(sig: i32) {
+    CHLD_FLAG = true
+    wake()
+}
+
+type G = record {
+    verbose: int
+    maxPerHost: int
+    curPerHost: int
+    cnum: int
+    cmax: int
+    ph: tcpudp_perhost.Perhost
+    pipeR: int
+}
+
+fn printWaitstat(pid: int, wstat: int) {
+    var e = 0
+    var cause = "?exit"
+    if sys.wifexited(wstat) {
+        cause = "exit"
+        e = sys.wexitstatus(wstat)
+    } else if sys.wifsignaled(wstat) {
+        cause = "signal"
+        e = sys.wtermsig(wstat)
+    }
+    bb.errorMsg("end " + pid.toStr() + " " + cause + " " + e.toStr())
+}
+
+fn ifVerbosePrintConnectionStatus(g: &G) {
+    if g.verbose != 0 {
+        // "only 1 client max" doesn't need this
+        if g.cmax > 1 { bb.errorMsg("status " + g.cnum.toStr() + "/" + g.cmax.toStr()) }
+    }
+}
+
+// The SIGCHLD handler of the C code: reap every finished child.
+fn reapChildren(g: mut &G) {
+    while true {
+        let w = sys.waitpid(-1, sys.WNOHANG)
+        if w.pid <= 0 { break }
+        if g.maxPerHost != 0 { tcpudp_perhost.perhostRemove(mut &g.ph, w.pid) }
+        if g.cnum != 0 { g.cnum -= 1 }
+        if g.verbose != 0 { printWaitstat(w.pid, w.status) }
+    }
+    ifVerbosePrintConnectionStatus(&g)
+}
+
+// sig_term_handler: report, then die of the same signal.
+fn dieOfSignal(g: &G): never {
+    let sig = TERM_SIG
+    if g.verbose != 0 { bb.errorMsg("got signal " + sig.toStr() + ", exit") }
+    bb.flushAll()
+    sys.signalDisp(sig, 0)
+    sys.kill(sys.getpid(), sig)
+    sys.exitNow(128 + sig)
+}
+
+// Handles what the signal handlers recorded.
+fn processSignals(g: mut &G) {
+    if TERM_SIG != 0 { dieOfSignal(&g) }
+    var b: []byte = array(64, byte(0))
+    while sys.read(g.pipeR, mut &b, 64) > 0 {}
+    if CHLD_FLAG {
+        CHLD_FLAG = false
+        reapChildren(mut &g)
+    }
+}
+
+// Waits until the listening socket is readable (sock >= 0) or, with sock < 0, until a signal
+// arrives; true when the socket is ready.
+fn waitEvent(g: mut &G, sock: int): bool {
+    processSignals(mut &g)
+    var fds: []int = [g.pipeR]
+    var ev: []int = [sys.POLLIN]
+    if sock >= 0 {
+        fds = [sock, g.pipeR]
+        ev = [sys.POLLIN, sys.POLLIN]
+    }
+    let pr = sys.pollN(&fds, &ev, -1)
+    if pr.rc > 0 && sock >= 0 && pr.revents[0] != 0 { return true }
+    processSignals(mut &g)
+    return false
+}
+
+pub fn tcpsvdMain(argv: []str): int { return tcpudpsvdMain(true, argv) }
+pub fn udpsvdMain(argv: []str): int { return tcpudpsvdMain(false, argv) }
+
+fn tcpudpsvdMain(tcp: bool, argvIn: []str): int {
+    var args = argvIn
+    var g = G{verbose: 0, maxPerHost: 0, curPerHost: 0, cnum: 0, cmax: 30, ph: tcpudp_perhost.perhostInit(0), pipeR: -1}
+    // "+": stop on first non-option
+    let o = getopt.getopt32(&args, "^+c:+C:i:x:u:l:Eb:+hpt:v\0-3:i--i:ph:vv")
+    let opts = o.flags
+    if o.on('c') { g.cmax = o.num('c') }
+    g.verbose = o.count('v')
+    var backlog = 20
+    if o.on('b') { backlog = o.num('b') }
+    var msgPerHost = ""
+    var haveMsg = false
+    if opts & OPT_C != 0 {                 // -C n[:message]
+        let s = o.arg('C').clone()
+        let n = num.strtoullEnd(&s, 10, true)
+        g.maxPerHost = n.value & 0xffffffff
+        if n.err != 0 && n.end == 0 { g.maxPerHost = 0xffffffff }
+        var rest = ""
+        if n.end < len(s) { rest = s[n.end..len(s)].clone() }
+        if len(rest) > 0 {
+            if rest[0] != ':' { bb.showUsage() }
+            msgPerHost = rest[1..len(rest)].clone()
+            haveMsg = true
+        }
+    }
+    if g.maxPerHost > g.cmax { g.maxPerHost = g.cmax }
+    var ugid = uidgid_get.UidGid{uid: 0, gid: 0}
+    if opts & OPT_u != 0 { ugid = uidgid_get.xgetUidgid(o.arg('u')) }
+    var rest = o.argv.clone()                  // HOST PORT PROG [ARGS]
+    var host = rest[0].clone()
+    if len(host) == 0 || host == "0" { host = "0.0.0.0" }
+    // Per-IP flood protection is not thought-out for UDP
+    if !tcp { g.maxPerHost = 0 }
+
+    vfork_daemon_rexec.sanitizeStdio()
+
+    let pp = sys.pipe().unwrap()
+    g.pipeR = pp.r
+    PIPE_W = pp.w
+    xconnect.ndelayOn(pp.r)
+    xconnect.ndelayOn(pp.w)
+    xconnect.closeOnExecOn(pp.r)
+    xconnect.closeOnExecOn(pp.w)
+    tcpSignal(i32(sys.SIGCHLD), onChld)   // SIGNALS: the C does handler for SIGCHLD (reaps children)
+    for s in [1, 2, 3, 6, 10, 12, 14, 15, 24, 25, 26] { tcpSignal(i32(s), onTerm) }   // SIGNALS: the C does handler for the terminating signals (onTerm: die of the signal)
+    sys.signalDisp(sys.SIGPIPE, sys.SIG_IGN)   // SIGNALS: the C does ignore SIGPIPE
+
+    if g.maxPerHost != 0 { g.ph = tcpudp_perhost.perhostInit(g.cmax) }
+
+    var protoName = "udp"
+    if tcp { protoName = "tcp" }
+    let localPort = bb_get_servport_by_name.lookupPort(&rest[1], &protoName)
+    let lsa = xconnect.xhost2sockaddr(&host, localPort)
+    let prog = rest[2..len(rest)]
+
+    var sock = xconnect.xsocket(lsa.family(), if tcp { sys.SOCK_STREAM } else { sys.SOCK_DGRAM }, 0)
+    xconnect.setsockoptReuseaddr(sock)
+    let saLen = lsa.len
+    xconnect.xbind(sock, &lsa)
+    if tcp {
+        xconnect.xlisten(sock, backlog)
+        xconnect.closeOnExecOn(sock)
+    } else {
+        // udp: needed for recv_from_to to work:
+        udp_io.socketWantPktinfo(sock)
+    }
+
+    if opts & OPT_u != 0 {
+        // drop permissions
+        change_identity.xsetgid(ugid.gid)
+        change_identity.xsetuid(ugid.uid)
+    }
+
+    if g.verbose != 0 {
+        let addr = match xconnect.sockaddr2dotted(&lsa) { Some(s) { s } None { "" } }
+        if opts & OPT_u != 0 {
+            bb.errorMsg("listening on " + addr + ", starting, uid " + ugid.uid.toStr() + ", gid " + ugid.gid.toStr())
+        } else {
+            bb.errorMsg("listening on " + addr + ", starting")
+        }
+    }
+
+    // Main accept() loop
+    while true {
+        var hccpSlot = -1
+        var again1 = true
+        while again1 {
+            again1 = false
+            sys.close(0)
+            // It's important to close(0) _before_ wait loop: fd#0 can be a shared connection fd.
+            // If kept open by us, peer can't detect PROG closing it.
+            while g.cnum >= g.cmax { waitEvent(mut &g, -1) }
+
+            var remote = xconnect.newLsa(saLen)
+            var local = xconnect.newLsa(saLen)
+            var conn = -1
+            while true {
+                if !waitEvent(mut &g, sock) { continue }
+                if tcp {
+                    // Accept a connection to fd #0
+                    let a = sys.accept(sock, saLen)
+                    conn = a.rc
+                    if conn >= 0 { remote = xconnect.lsaFrom(&a.sa, a.len) }
+                } else {
+                    // In case recv_from_to won't be able to recover local addr. Also sets port.
+                    local = lsa.copy()
+                    var nb: []byte = []
+                    let r = udp_io.recvFromTo(sock, mut &nb, 0, 2, mut &local, saLen)      // MSG_PEEK
+                    conn = r.rc
+                    if conn >= 0 { remote = xconnect.lsaFrom(&r.from.sa, r.fromLen) }
+                }
+                if conn < 0 {
+                    if sys.errno() != sys.EINTR { bb.perrorMsg(if tcp { "accept" } else { "recv" }) }
+                    continue
+                }
+                break
+            }
+            xio.xmoveFd(if tcp { conn } else { sock }, 0)
+
+            var remoteAddr = ""
+            if g.maxPerHost != 0 {
+                // Drop connection immediately if cur_per_host > max_per_host
+                // (minimizing load under SYN flood)
+                remoteAddr = match xconnect.sockaddr2dottedNoport(&remote) { Some(s) { s } None { "" } }
+                let ad = tcpudp_perhost.perhostAdd(mut &g.ph, &remoteAddr, g.maxPerHost)
+                g.curPerHost = ad.conn
+                hccpSlot = ad.slot
+                if g.curPerHost > g.maxPerHost {
+                    // ipsvd_perhost_add detected that max is exceeded (and did not store ip in connection table)
+                    if haveMsg {
+                        // don't block or test for errors
+                        sys.send(0, &msgPerHost.bytes(), len(msgPerHost), 0x40)     // MSG_DONTWAIT
+                    }
+                    again1 = true
+                    continue
+                }
+            }
+
+            if !tcp {
+                // Open new non-connected UDP socket for further clients...
+                sock = xconnect.xsocket(lsa.family(), sys.SOCK_DGRAM, 0)
+                xconnect.setsockoptReuseaddr(sock)
+                // Make plain write/send work for old socket by supplying default destination
+                // address. This also restricts incoming packets to ones coming from this remote IP.
+                xconnect.xconnect(0, &remote)
+                // ..."open new socket", continued
+                xconnect.xbind(sock, &lsa)
+                udp_io.socketWantPktinfo(sock)
+            }
+
+            // vfork() suspends the parent until the child execs; a pipe closed on exec does the same.
+            let sync = sys.pipe().unwrap()
+            xconnect.closeOnExecOn(sync.r)
+            xconnect.closeOnExecOn(sync.w)
+            bb.flushAll()
+            let pid = sys.fork()
+            if pid == -1 {
+                sys.close(sync.r)
+                sys.close(sync.w)
+                bb.perrorMsg("vfork")
+                break                      // goto again
+            }
+            if pid != 0 {
+                // Parent
+                sys.close(sync.w)
+                var sb: []byte = array(1, byte(0))
+                while sys.read(sync.r, mut &sb, 1) > 0 {}
+                sys.close(sync.r)
+                g.cnum += 1
+                ifVerbosePrintConnectionStatus(&g)
+                if hccpSlot >= 0 { g.ph.cc[hccpSlot].pid = pid }
+                break
+            }
+            var lname = ""
+            if o.on('l') { lname = o.arg('l').clone() }
+            childRun(&g, tcp, opts, o.on('l'), &lname, &remote, &local, &remoteAddr, &prog)
+        }
+    }
+    return 0
+}
+
+// The child: prepare env, log, and exec prog.
+fn childRun(g: &G, tcp: bool, opts: int, haveLocalName: bool, presetLocalHostname: &str, remote: &xconnect.Lsa, localIn: &xconnect.Lsa,
+        remoteAddrIn: &str, prog: &[str]): never {
+    var local = localIn.copy()
+    var remoteAddr = remoteAddrIn.clone()
+    var remoteHostname = ""
+    var localHostname = ""
+    var localAddr = ""
+    if g.verbose != 0 || opts & OPT_E == 0 {
+        if g.maxPerHost == 0 {         // remote_addr is not yet known
+            remoteAddr = match xconnect.sockaddr2dotted(remote) { Some(s) { s } None { "" } }
+        }
+        if opts & OPT_h != 0 {
+            match xconnect.sockaddr2hostNoport(remote) {
+                Some(s) { remoteHostname = s }
+                None {
+                    bb.errorMsg("can't look up hostname for " + remoteAddr)
+                    remoteHostname = remoteAddr.clone()
+                }
+            }
+        }
+        // Find out local IP peer connected to.
+        if tcp {
+            match xconnect.getSockLsa(0) { Some(l) { local = l } None {} }
+        }
+        // else: for UDP it is done earlier by parent
+        localAddr = match xconnect.sockaddr2dotted(&local) { Some(s) { s } None { "" } }
+        if opts & OPT_h != 0 {
+            if haveLocalName {
+                localHostname = presetLocalHostname.clone()
+            } else {
+                match xconnect.sockaddr2hostNoport(&local) {
+                    Some(s) { localHostname = s }
+                    None { bb.errorMsgAndDie("can't look up hostname for " + localAddr) }
+                }
+            }
+        }
+    }
+    if g.verbose != 0 {
+        let pid = sys.getpid()
+        if g.maxPerHost != 0 {
+            bb.errorMsg("concurrency " + remoteAddr + " " + g.curPerHost.toStr() + "/" + g.maxPerHost.toStr())
+        }
+        if opts & OPT_h != 0 {
+            bb.errorMsg("start " + pid.toStr() + " " + localAddr + "-" + remoteAddr + " (" + localHostname + "-" + remoteHostname + ")")
+        } else {
+            bb.errorMsg("start " + pid.toStr() + " " + localAddr + "-" + remoteAddr)
+        }
+    }
+
+    if opts & OPT_E == 0 {
+        // setup ucspi env
+        var proto = "UDP"
+        if tcp { proto = "TCP" }
+        sys.setenv("PROTO", proto)
+        sys.setenv(proto + "LOCALADDR", localAddr)
+        sys.setenv(proto + "REMOTEADDR", remoteAddr)
+        if opts & OPT_h != 0 {
+            sys.setenv(proto + "LOCALHOST", localHostname)
+            sys.setenv(proto + "REMOTEHOST", remoteHostname)
+        }
+        // additional
+        if g.curPerHost > 0 { sys.setenv("TCPCONCURRENCY", g.curPerHost.toStr()) }   // can not be true for udp
+    }
+
+    xio.xdup2(0, 1)
+    // Restore signal handling for the to-be-execed process
+    sys.signalDisp(sys.SIGPIPE, 0)   // SIGNALS: the C does default SIGPIPE in the child
+    executable.execvpOrDie(prog)
+}

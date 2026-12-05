@@ -1,0 +1,649 @@
+// tftp, tftpd: a simple tftp client and server (networking/tftp.c: FEATURE_TFTP_GET,
+// FEATURE_TFTP_PUT, FEATURE_TFTP_BLOCKSIZE, FEATURE_TFTP_PROGRESS_BAR,
+// FEATURE_TFTP_HPA_COMPAT, TFTPD).
+//
+// tftpd -l (syslog) is accepted; its messages are not written anywhere (no syslog daemon
+// is reachable from the port).
+// applet: tftp tftpd=tftpdMain
+
+import "../libbb/bb"
+import "../libbb/bb_get_servport_by_name"
+import "../libbb/bb_pwd"
+import "../libbb/change_identity"
+import "../libbb/getopt"
+import "../libbb/num"
+import "../libbb/printable_string"
+import "../libbb/progress"
+import "../libbb/sys"
+import "../libbb/udp_io"
+import "../libbb/xconnect"
+import "../libbb/xio"
+import "strings"
+
+const TFTP_BLKSIZE_DEFAULT: int = 512
+const TFTP_TIMEOUT_MS: int = 100
+const TFTP_MAXTIMEOUT_MS: int = 2000
+const TFTP_NUM_RETRIES: int = 12
+const MIN_BLKSIZE: int = 63         // 2 + sizeof("blksize\0NNNNN\0tsize\0") + sizeof(off_t)*3 + 16
+
+const TFTP_RRQ: int = 1
+const TFTP_WRQ: int = 2
+const TFTP_DATA: int = 3
+const TFTP_ACK: int = 4
+const TFTP_ERROR: int = 5
+const TFTP_OACK: int = 6
+
+const ERR_UNSPEC: int = 0
+const ERR_NOFILE: int = 1
+const ERR_WRITE: int = 3
+const ERR_BAD_OPT: int = 8
+
+const TFTP_OPT_GET: int = 1
+const TFTP_OPT_PUT: int = 2
+const TFTPD_OPT: int = 128
+const TFTPD_OPT_r: int = 256
+const TFTPD_OPT_c: int = 512
+const TFTPD_OPT_u: int = 1024
+const TFTPD_OPT_l: int = 2048
+
+type G = record {
+    opt: int                      // option_mask32
+    errReason: int                // error_pkt[3]
+    errStr: str                   // the text of the error packet
+    pw: Option[bb_pwd.Passwd]
+    pos: int
+    size: int
+    file: str
+    pmt: progress.Progress
+}
+
+fn progressUpdate(g: mut &G) { progress.progressUpdate(mut &g.pmt, 0, g.pos, g.size) }
+fn progressInit(g: mut &G) {
+    progress.progressInit(mut &g.pmt, &g.file)
+    progressUpdate(mut &g)
+}
+fn progressDone(g: mut &G) {
+    if g.pmt.inited {
+        progressUpdate(mut &g)
+        sys.writeStr(2, "\n")
+        progress.progressFree(mut &g.pmt)
+    }
+}
+
+// tftp_blksize_check: the block size, or -1 after "bad blocksize".
+fn blksizeCheck(s: &str, maxsize: int): int {
+    let n = num.strtou(s, 10)
+    if n.err != 0 || n.value < MIN_BLKSIZE || n.value > maxsize {
+        // Careful: the string is from remote machine
+        bb.errorMsg("bad blocksize '" + printable_string.printableString(s) + "'")
+        return -1
+    }
+    return n.value
+}
+
+// tftp_get_option: the value of option in "opt_name<NUL>opt_val<NUL>..." (buf[at..at+n]), None if absent.
+fn getOption(option: &str, buf: &[byte], at: int, nIn: int): Option[str] {
+    var p = at
+    var n = nIn
+    while true {
+        let curStart = p
+        var nul = -1
+        for i in p..p + n { if buf[i] == 0 { nul = i; break } }
+        if nul < 0 { return None }
+        n -= nul + 1 - p
+        p = nul + 1
+        var nul2 = -1
+        for i in p..p + n { if buf[i] == 0 { nul2 = i; break } }
+        if nul2 < 0 { return None }
+        if strings.toLowerAscii(&strFromBytes(&buf[curStart..nul])) == strings.toLowerAscii(option) {
+            return Some(strFromBytes(&buf[p..nul2]))
+        }
+        n -= nul2 + 1 - p
+        p = nul2 + 1
+    }
+    return None
+}
+
+fn setOpcode(xbuf: mut &[byte], opc: int) {
+    xbuf[0] = byte(opc >> 8)
+    xbuf[1] = byte(opc & 255)
+}
+fn put16(b: mut &[byte], at: int, v: int) {
+    b[at] = byte((v >> 8) & 255)
+    b[at + 1] = byte(v & 255)
+}
+fn get16(b: &[byte], at: int): int { return (int(b[at]) << 8) | int(b[at + 1]) }
+fn putStr(b: mut &[byte], at: int, s: &str): int {       // stpcpy(...) + 1: the next free offset
+    for i in 0..len(s) { b[at + i] = s[i] }
+    b[at + len(s)] = 0
+    return at + len(s) + 1
+}
+
+// xsendto.
+fn xsendto(fd: int, buf: &[byte], n: int, to: &xconnect.Lsa) {
+    if sys.sendto(fd, buf, n, 0, &to.sa, to.len) < 0 {
+        sys.close(fd)
+        bb.perrorMsgAndDie("sendto")
+    }
+}
+
+// Where the protocol ends: the result and the actions of the C labels.
+const END_RET: int = 0              // ret:
+const END_READ_ERR: int = 1         // send_read_err_pkt:
+const END_ERR_PKT: int = 2          // send_err_pkt:
+const END_ERR_PKT_NOMSG: int = 3    // send_err_pkt_nomsg:
+
+// tftp_protocol. isServer: tftpd (ourLsa is the address the peer sent to). localFile None: stdin/stdout.
+fn tftpProtocol(g: mut &G, isServer: bool, ourLsa: &xconnect.Lsa, peer: mut &xconnect.Lsa, localFile: Option[str],
+        remoteFile: str, wantTransferSizeIn: bool, blksizeIn: int): int {
+    var blksize = blksizeIn
+    var wantTransferSize = wantTransferSizeIn
+    var expectOack = false
+    var finished = false
+    var blockNr = 1
+    var localFd = -1
+    var ioBufsize = blksize + 4
+    var xbuf: []byte = array(ioBufsize, byte(0))
+    var rbuf: []byte = array(ioBufsize, byte(0))
+    var cp = 2
+    var end = END_RET
+    var sendFirst = false              // goto send_pkt with the packet built before the loop
+    var running = true                 // false: leave the protocol (end says how)
+
+    let socketFd = xconnect.xsocket(peer.family(), sys.SOCK_DGRAM, 0)
+    xconnect.setsockoptReuseaddr(socketFd)
+    var ourL = ourLsa.copy()
+    var haveConnected = isServer       // false: the first reply from tftp is received with recvfrom
+
+    if isServer {
+        // Create a socket which is bound to IP:port peer sent 1st datagram to, and connected to
+        // peer's IP:port.
+        xconnect.xbind(socketFd, &ourL)
+        xconnect.xconnect(socketFd, peer)
+        // Is there an error already? Send pkt and bail out
+        if g.errReason != 0 || len(g.errStr) > 0 {
+            running = false
+            end = END_ERR_PKT
+        } else {
+            match g.pw {
+                Some(pw) { change_identity.changeIdentity(&pw) }
+                None {}
+            }
+        }
+    }
+
+    if running {
+        if isServer {
+            // Open file (must be after changing user)
+            var openMode = sys.O_RDONLY
+            if g.opt & TFTP_OPT_GET != 0 {
+                openMode = sys.O_WRONLY | sys.O_TRUNC | sys.O_CREAT
+                if g.opt & (TFTPD_OPT + TFTPD_OPT_c) == TFTPD_OPT { openMode = sys.O_WRONLY | sys.O_TRUNC }     // tftpd without -c
+            }
+            let lfs = localFile.clone().unwrap()
+            localFd = sys.open3(&lfs, openMode, 0x1b6)
+            if localFd < 0 {
+                // sanitize name, it came from untrusted remote side
+                bb.perrorMsg("can't open '" + printable_string.printableString(&lfs) + "'")
+                g.errReason = ERR_NOFILE
+                g.errStr = "can't open file"
+                running = false
+                end = END_ERR_PKT_NOMSG
+            } else if blksize != TFTP_BLKSIZE_DEFAULT || wantTransferSize {
+                // Create and send OACK packet. For the download case, block_nr is still 1
+                setOpcode(mut &xbuf, TFTP_OACK)
+                cp = addBlksizeOpt(g, mut &xbuf, cp, blksize, wantTransferSize, localFd, false)
+                sendFirst = true
+            } else if g.opt & TFTP_OPT_GET != 0 {
+                // It's upload and we don't send OACK. We must ACK 1st packet (with filename)
+                // as if it is "block 0"
+                blockNr = 0
+            }
+        } else {
+            // tftp
+            if g.opt & TFTP_OPT_PUT != 0 {
+                localFd = 0
+                match localFile {
+                    Some(lf) { localFd = xio.xopen(&lf, sys.O_RDONLY) }
+                    None {}
+                }
+            }
+            // build opcode
+            setOpcode(mut &xbuf, if g.opt & TFTP_OPT_GET != 0 { TFTP_RRQ } else { TFTP_WRQ })
+            // add filename and mode
+            if len(remoteFile) + 3 + 6 >= ioBufsize {
+                bb.errorMsg("remote filename is too long")
+                running = false
+                end = END_RET
+            } else {
+                cp = putStr(mut &xbuf, cp, &remoteFile)
+                cp = putStr(mut &xbuf, cp, "octet")
+                if !(blksize == TFTP_BLKSIZE_DEFAULT && !wantTransferSize) {
+                    // Need to add option to pkt
+                    if (ioBufsize - 1) - cp < 20 + 8 * 3 {
+                        bb.errorMsg("remote filename is too long")
+                        running = false
+                        end = END_RET
+                    } else {
+                        expectOack = true
+                        cp = addBlksizeOpt(g, mut &xbuf, cp, blksize, wantTransferSize, localFd, true)
+                    }
+                }
+                sendFirst = running
+            }
+        }
+    }
+
+    // Using mostly goto's in C - continue/break will be less clear in where we actually jump to
+    while running {
+        if !sendFirst {
+            // Build ACK or DATA
+            cp = 2
+            put16(mut &xbuf, cp, blockNr)
+            cp += 2
+            blockNr = (blockNr + 1) & 0xffff
+            if g.opt & TFTP_OPT_PUT == 0 {
+                setOpcode(mut &xbuf, TFTP_ACK)
+            } else {
+                var rd = sys.fullRead(localFd, mut &xbuf[cp..cp + blksize], blksize)
+                if rd < 0 {
+                    running = false
+                    end = END_READ_ERR
+                    break
+                }
+                if rd != blksize { finished = true }
+                cp += rd
+                g.pos += rd
+                setOpcode(mut &xbuf, TFTP_DATA)
+            }
+        }
+        sendFirst = false
+        // send_pkt: Send packet
+        let sendLen = cp
+        var retries = TFTP_NUM_RETRIES
+        var waittimeMs = TFTP_TIMEOUT_MS
+        var next = false                 // continue the outer loop (send the next ACK/DATA)
+        while running && !next {         // send_again:
+            xsendto(socketFd, &xbuf, sendLen, peer)
+            if g.pmt.inited { progressUpdate(mut &g) }
+            // Was it final ACK? then exit
+            if finished && get16(&xbuf, 0) == TFTP_ACK {
+                running = false
+                end = END_RET
+                break
+            }
+            var again = false            // goto send_again
+            while running && !next && !again {       // recv_again:
+                let pr = sys.pollN(&[socketFd], &[sys.POLLIN], waittimeMs)
+                if pr.rc < 0 && sys.errno() == sys.EINTR { continue }
+                if pr.rc < 0 {
+                    bb.perrorMsg("poll")
+                    running = false
+                    end = END_RET
+                    break
+                }
+                if pr.rc == 0 {
+                    retries -= 1
+                    if retries == 0 {
+                        progressDone(mut &g)
+                        bb.errorMsg("timeout")
+                        running = false
+                        end = END_RET           // no err packet sent
+                        break
+                    }
+                    // exponential backoff with limit
+                    waittimeMs += waittimeMs / 2
+                    if waittimeMs > TFTP_MAXTIMEOUT_MS { waittimeMs = TFTP_MAXTIMEOUT_MS }
+                    again = true                // resend last sent pkt
+                    break
+                }
+                var length = 0
+                if !haveConnected {
+                    // tftp (not tftpd!) receiving 1st packet
+                    haveConnected = true
+                    let rf = sys.recvfrom(socketFd, mut &rbuf, ioBufsize, 0, xconnect.LSA_SIZEOF_SA)
+                    length = rf.rc
+                    // Our first dgram went to port 69 but reply may come from different one.
+                    // Remember and use this new port (and IP)
+                    if length >= 0 {
+                        peer.len = rf.len
+                        for i in 0..len(peer.sa) { peer.sa[i] = if i < len(rf.sa) { rf.sa[i] } else { 0 } }
+                        xconnect.xconnect(socketFd, peer)
+                    }
+                } else {
+                    // tftpd, or not the very first packet: socket is connect()ed, can just read from it.
+                    length = sys.safeRead(socketFd, mut &rbuf, ioBufsize)
+                }
+                if length < 0 {
+                    running = false
+                    end = END_READ_ERR
+                    break
+                }
+                if length < 4 { continue }          // too small?
+                // Process recv'ed packet
+                let opcode = get16(&rbuf, 0)
+                let recvBlk = get16(&rbuf, 2)
+                if opcode == TFTP_ERROR {
+                    var msg = ""
+                    if length > 4 && rbuf[4] != 0 {
+                        var e = 4
+                        while e < ioBufsize - 1 && rbuf[e] != 0 { e += 1 }
+                        msg = printable_string.printableString(&strFromBytes(&rbuf[4..e]))
+                    } else if recvBlk <= 8 {
+                        let names: []str = ["", "file not found", "access violation", "disk full", "bad operation",
+                            "unknown transfer id", "file already exists", "no such user", "bad option"]
+                        msg = names[recvBlk].clone()
+                    }
+                    bb.errorMsg("server error: (" + recvBlk.toStr() + ") " + msg)
+                    running = false
+                    end = END_RET
+                    break
+                }
+                if expectOack {
+                    expectOack = false
+                    if opcode == TFTP_OACK {
+                        // server seems to support options
+                        match getOption("blksize", &rbuf, 2, length - 2) {
+                            Some(res) {
+                                blksize = blksizeCheck(&res, blksize)
+                                if blksize < 0 {
+                                    g.errReason = ERR_BAD_OPT
+                                    running = false
+                                    end = END_ERR_PKT
+                                    break
+                                }
+                                ioBufsize = blksize + 4
+                                if len(xbuf) < ioBufsize { xbuf = grow(xbuf, ioBufsize) }
+                                if len(rbuf) < ioBufsize { rbuf = grow(rbuf, ioBufsize) }
+                            }
+                            None {}
+                        }
+                        if len(remoteFile) > 0 && g.size == 0 {          // if we don't know it yet
+                            match getOption("tsize", &rbuf, 2, length - 2) {
+                                Some(res) {
+                                    g.size = num.strtoull(&res, 10).value
+                                    if g.size != 0 { progressInit(mut &g) }
+                                }
+                                None {}
+                            }
+                        }
+                        if g.opt & TFTP_OPT_GET != 0 {
+                            // We'll send ACK for OACK, such ACK has "block no" of 0
+                            blockNr = 0
+                        }
+                        next = true
+                        break
+                    }
+                    // rfc2347: "An option not acknowledged by the server must be ignored by the
+                    // client and server as if it were never requested."
+                    if blksize != TFTP_BLKSIZE_DEFAULT { bb.errorMsg("falling back to blocksize 512") }
+                    blksize = TFTP_BLKSIZE_DEFAULT
+                    ioBufsize = TFTP_BLKSIZE_DEFAULT + 4
+                }
+                // block_nr is already advanced to next block# we expect to get / block# we are
+                // about to send next time
+                if g.opt & TFTP_OPT_GET != 0 && opcode == TFTP_DATA {
+                    if recvBlk == blockNr {
+                        if localFd == -1 {
+                            localFd = 1
+                            match localFile {
+                                Some(lf) { localFd = xio.xopen(&lf, sys.O_WRONLY | sys.O_TRUNC | sys.O_CREAT) }
+                                None {}
+                            }
+                        }
+                        let sz = sys.fullWrite(localFd, &rbuf[4..length], length - 4)
+                        if sz != length - 4 {
+                            g.errStr = bb.MSG_WRITE_ERROR
+                            g.errReason = ERR_WRITE
+                            running = false
+                            end = END_ERR_PKT
+                            break
+                        }
+                        if sz != blksize { finished = true }
+                        g.pos += sz
+                        next = true               // send ACK
+                        break
+                    }
+                }
+                if g.opt & TFTP_OPT_PUT != 0 && opcode == TFTP_ACK {
+                    // did peer ACK our last DATA pkt?
+                    if recvBlk == ((blockNr - 1) & 0xffff) {
+                        if finished {
+                            running = false
+                            end = END_RET
+                            break
+                        }
+                        next = true                // send next block
+                        break
+                    }
+                }
+                // Awww... recv'd packet is not recognized!  (recv_again: DATA pkts are resent ONLY on timeout)
+            }
+        }
+    }
+    // ret: / send_read_err_pkt: / send_err_pkt: / send_err_pkt_nomsg:
+    if end == END_RET {
+        sys.close(localFd)
+        sys.close(socketFd)
+        if finished { return 0 }
+    } else {
+        if end == END_READ_ERR { g.errStr = bb.MSG_READ_ERROR }
+        if end == END_READ_ERR || end == END_ERR_PKT {
+            if len(g.errStr) > 0 { bb.errorMsg(&g.errStr) }
+        }
+        var ep: []byte = array(4 + 32, byte(0))
+        ep[1] = byte(TFTP_ERROR)
+        ep[3] = byte(g.errReason)
+        for i in 0..len(g.errStr) { if i < 31 { ep[4 + i] = g.errStr[i] } }
+        var sl = len(g.errStr)
+        if sl > 31 { sl = 31 }
+        xsendto(socketFd, &ep, 4 + 1 + sl, peer)
+    }
+    // err:
+    if localFd >= 0 && g.opt & TFTP_OPT_GET != 0 {
+        match localFile {
+            Some(lf) { sys.unlink(&lf) }
+            None {}
+        }
+    }
+    return 1
+}
+
+fn grow(b: []byte, n: int): []byte {
+    var out: []byte = array(n, byte(0))
+    for i in 0..len(b) { out[i] = b[i] }
+    return out
+}
+
+// add_blksize_opt: "blksize" and "tsize" options after cp; the next free offset.
+fn addBlksizeOpt(g: mut &G, xbuf: mut &[byte], cpIn: int, blksize: int, wantTransferSize: bool, localFd: int,
+        isClient: bool): int {
+    var cp = cpIn
+    if blksize != TFTP_BLKSIZE_DEFAULT {
+        cp = putStr(mut &xbuf, cp, "blksize")
+        cp = putStr(mut &xbuf, cp, &blksize.toStr())
+    }
+    if wantTransferSize {
+        var sz = 0
+        if localFd >= 0 {
+            match sys.fstat(localFd) {
+                Some(st) { sz = st.size }
+                None {}
+            }
+        }
+        cp = putStr(mut &xbuf, cp, "tsize")
+        cp = putStr(mut &xbuf, cp, &sz.toStr())
+        // Save for progress bar. If 0 (tftp downloading), we look at server's reply later
+        g.size = sz
+        if isClient && sz != 0 { progressInit(mut &g) }
+    }
+    return cp
+}
+
+pub fn main(argv0: []str): int {
+    var argv = argv0
+    var g = G{opt: 0, errReason: 0, errStr: "", pw: None, pos: 0, size: 0, file: "", pmt: progress.newProgress()}
+    // As of 2019, common tftp client in Linux distros is one maintained by H. Peter Anvin: make
+    // "tftp HOST [PORT] -m binary -c get/put FILE" work by mangling it into "... -g/-p -r FILE".
+    var i = 1
+    while i < len(argv) {
+        // Accept not only -c, but also -lc, -cl, -llcclcllcc etc
+        var hasC = false
+        for b in argv[i].bytes() { if b == 'c' { hasC = true } }
+        if len(argv[i]) > 0 && argv[i][0] == '-' && hasC {
+            i += 1
+            if i >= len(argv) { break }
+            if argv[i] == "get" {
+                argv[i - 1] = "-g".clone()
+                argv[i] = "-r".clone()
+                break
+            }
+            if argv[i] == "put" {
+                argv[i - 1] = "-p".clone()
+                argv[i] = "-r".clone()
+                break
+            }
+        }
+        i += 1
+    }
+    let o = getopt.getopt32(&argv, "^gpl:r:b:m:\0g:p:g--p:p--g:")
+    g.opt = o.flags & 3
+    let rest = &o.argv
+    // Check if the blksize is valid: RFC2348 says between 8 and 65464
+    let blksizeStr = if o.on('b') { o.arg('b').clone() } else { "512" }
+    let blksize = blksizeCheck(&blksizeStr, 65464)
+    if blksize < 0 { return 1 }
+
+    var localFile = if o.on('l') { Some(o.arg('l').clone()) } else { None }
+    var remoteFile = if o.on('r') { Some(o.arg('r').clone()) } else { None }
+    match remoteFile {
+        Some(rf) {
+            if localFile.isNone() {
+                var s = -1
+                for k in 0..len(rf) { if rf[k] == '/' { s = k } }
+                localFile = Some(if s >= 0 { rf[s + 1..].clone() } else { rf.clone() })
+            }
+        }
+        None { remoteFile = localFile.clone() }
+    }
+    // Error if filename or host is not known
+    if remoteFile.isNone() || len(rest) == 0 { bb.showUsage() }
+    var port = 69
+    if len(rest) > 1 { port = bb_get_servport_by_name.lookupPort(&rest[1], "udp") }
+    var peer = xconnect.xhost2sockaddr(&rest[0], port)
+    g.file = remoteFile.clone().unwrap()
+    var lf = localFile.clone()
+    match localFile {
+        Some(l) { if l == "-" { lf = None } }
+        None {}
+    }
+    let result = tftpProtocol(mut &g, false, &xconnect.newLsa(0), mut &peer, lf, remoteFile.unwrap(), true, blksize)
+    progressDone(mut &g)
+    return result
+}
+
+pub fn tftpdMain(argv: []str): int {
+    var g = G{opt: 0, errReason: 0, errStr: "", pw: None, pos: 0, size: 0, file: "", pmt: progress.newProgress()}
+    let ourOpt = xconnect.getSockLsa(0)
+    if ourOpt.isNone() {
+        // This is confusing: "stdin is not a socket". Better: usage
+        bb.showUsage()
+    }
+    var our = ourOpt.unwrap()
+    var peer = xconnect.newLsa(our.len)
+    // Shifting to not collide with TFTP_OPTs
+    let o = getopt.getopt32(&argv, "rcu:l")
+    g.opt = TFTPD_OPT | (o.flags << 8)
+    let opt = g.opt
+    if opt & TFTPD_OPT_l != 0 { bb.setLogmode(false) }     // LOGMODE_SYSLOG: nowhere to write
+    if opt & TFTPD_OPT_u != 0 {
+        // Must be before xchroot
+        g.pw = Some(bb_pwd.xgetpwnam(o.arg('u')))
+    }
+    if len(o.argv) > 0 {
+        var dir = o.argv[0].clone()
+        if sys.chroot(&dir) == 0 { dir = "/" }
+        // If chroot failed, assume that we aren't root, and at least chdir to the specified DIR.
+        // If chroot worked, move current dir to new "/":
+        change_identity.xchdir(&dir)
+    }
+    var blockBuf: []byte = array(517, byte(0))
+    let rf = udp_io.recvFromTo(0, mut &blockBuf, 517, 0, mut &our, our.len)
+    let result = rf.rc
+    peer = rf.from.copy()
+    peer.len = rf.fromLen
+    var errorMsg = "malformed packet"
+    let opcode = if result >= 2 { get16(&blockBuf, 0) } else { 0 }
+    var doProto = false
+    var localFile = ""
+    var blksize = TFTP_BLKSIZE_DEFAULT
+    var wantTransferSize = false
+    var failed = false
+    if result < 4 || result > 516 || (opcode != TFTP_RRQ && opcode != TFTP_WRQ) {
+        failed = true
+    } else {
+        // Some HP PA-RISC firmware always sends fixed 516-byte requests, with trailing garbage.
+        // Support that by not requiring NUL to be the last byte.
+        blockBuf[result] = 0
+        var lfStart = 2
+        // If someone really wants to expose their entire filesystem, "tftpd /" is the way to do it.
+        // Prevent escape via absolute paths or /../:
+        while blockBuf[lfStart] == '/' { lfStart += 1 }
+        var lfEnd = lfStart
+        while blockBuf[lfEnd] != 0 { lfEnd += 1 }
+        localFile = strFromBytes(&blockBuf[lfStart..lfEnd])
+        var dotInside = false
+        for k in 0..len(localFile) {
+            if k + 1 < len(localFile) && localFile[k] == '/' && localFile[k + 1] == '.' { dotInside = true }
+        }
+        if len(localFile) > 0 && localFile[0] == '.' || dotInside {
+            errorMsg = "dot in file name"
+            failed = true
+        } else {
+            let modeStart = lfEnd + 1
+            var modeEnd = modeStart
+            while modeEnd < 517 && blockBuf[modeEnd] != 0 { modeEnd += 1 }
+            // RFC 1350 says mode string is case insensitive
+            if modeStart >= result || strings.toLowerAscii(&strFromBytes(&blockBuf[modeStart..modeEnd])) != "octet" {
+                errorMsg = "mode is not 'octet'"
+                failed = true
+            } else {
+                let optStart = modeStart + 6
+                let optLen = result - optStart
+                var badOpt = false
+                if optLen > 0 {
+                    match getOption("blksize", &blockBuf, optStart, optLen) {
+                        Some(res) {
+                            blksize = blksizeCheck(&res, 65464)
+                            if blksize < 0 {
+                                g.errReason = ERR_BAD_OPT
+                                badOpt = true            // will just send error pkt
+                            }
+                        }
+                        None {}
+                    }
+                    if !badOpt && opcode != TFTP_WRQ {           // download? did client ask us about file size?
+                        if getOption("tsize", &blockBuf, optStart, optLen).isSome() { wantTransferSize = true }
+                    }
+                }
+                if !badOpt {
+                    if opcode == TFTP_WRQ {
+                        if opt & TFTPD_OPT_r != 0 {
+                            errorMsg = bb.MSG_WRITE_ERROR
+                            failed = true
+                        } else {
+                            g.opt = g.opt | TFTP_OPT_GET        // will receive file's data
+                        }
+                    } else {
+                        g.opt = g.opt | TFTP_OPT_PUT            // will send file's data
+                    }
+                }
+            }
+        }
+    }
+    if failed { g.errStr = errorMsg }
+    // do_proto: close old, possibly wildcard socket; tftp_protocol() will create new one,
+    // bound to particular local IP
+    sys.close(0)
+    return tftpProtocol(mut &g, true, &our, mut &peer, Some(localFile), "", wantTransferSize, blksize)
+}

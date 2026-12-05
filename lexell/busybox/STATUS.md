@@ -55,6 +55,9 @@
 | fold | coreutils/fold.c | 4/4 | 32/32 |  |
 | free | procps/free.c |  | 26/26 |  |
 | fsync | coreutils/sync.c | n/a | 21/21 |  |
+| ftpd | networking/ftpd.c | - | 103/103 | - |
+| ftpget | networking/ftpgetput.c | n/a | 39/39 |  |
+| ftpput | networking/ftpgetput.c | n/a | 14/14 |  |
 | fuser | procps/fuser.c |  | 42/42 |  |
 | getopt | util-linux/getopt.c | - | 91/91 |  |
 | grep | findutils/grep.c | 48/48 (3 skipped as in the reference) | 156/156 | 3/3 |
@@ -66,11 +69,14 @@
 | hexdump | util-linux/hexdump.c | 10/10 (3 big-endian skipped by the test itself) | 107/107 |  |
 | hexedit | miscutils/hexedit.c | - | 16/16 | 10/10 |
 | hostid | coreutils/hostid.c | 1/1 | 7/7 |  |
+| httpd | networking/httpd.c | - | 209/209 | - |
 | hush | shell/hush.c | 391/409 (the 18 failures fail in the reference too, with the same output) | 163/163 | 45/45 |
 | id | coreutils/id.c | 4/4 | 53/53 |  |
+| inetd | networking/inetd.c | - | 86/86 | - |
 | install | coreutils/install.c | n/a | 48/48 |  |
 | ionice | util-linux/ionice.c | - | 23/23 |  |
 | iostat | procps/iostat.c |  | 32/32 |  |
+| ipcalc | networking/ipcalc.c | n/a | 39/39 |  |
 | ipcrm | util-linux/ipcrm.c | - | 32/32 |  |
 | ipcs | util-linux/ipcs.c | - | 28/28 |  |
 | join | coreutils/join.c | 11/11 | 48/48 |  |
@@ -101,6 +107,7 @@
 | mountpoint | util-linux/mountpoint.c | - | 24/24 |  |
 | mpstat | procps/mpstat.c |  | 36/36 |  |
 | mv | coreutils/mv.c | 14/14 | 67/67 | 5/5 |
+| nc | networking/nc.c (nc_bloaty) | n/a | 57/57 |  |
 | nice | coreutils/nice.c |  | 35/35 | 3/3 |
 | nl | coreutils/nl.c | 3/3 | 30/30 |  |
 | nmeter | procps/nmeter.c |  | 48/48 |  |
@@ -108,11 +115,14 @@
 | nologin | util-linux/nologin.c (applets_sh/nologin) | - | 3/3 |  |
 | nproc | coreutils/nproc.c |  | 20/20 |  |
 | nsenter | util-linux/nsenter.c | - | 22/22 |  |
+| nslookup | networking/nslookup.c | n/a | 82/82 |  |
 | od | coreutils/od.c | 22/22 | 65/65 |  |
 | paste | coreutils/paste.c | 7/7 | 32/32 |  |
 | patch | editors/patch.c | 14/14 | 87/87 (1 skipped: the reference segfaults on -p-1) | 1/1 |
 | pgrep | procps/pgrep.c |  | 51/51 |  |
 | pidof | procps/pidof.c | 4/4 | 25/25 |  |
+| ping | networking/ping.c | n/a | 95/95 | n/a |
+| ping6 | networking/ping.c | n/a | (shared with ping) | n/a |
 | pipe_progress | debianutils/pipe_progress.c | - | 10/10 |  |
 | pkill | procps/pgrep.c |  | 37/37 |  |
 | pmap | procps/pmap.c |  | 19/19 |  |
@@ -160,8 +170,13 @@
 | tail | coreutils/tail.c | 4/4 | 62/62 | 4/4 |
 | tar | archival/tar.c | 31/33 with the uudecode shim (read-only dir fails on the reference too; "Symlink attack" differs only by GNU ls vs BusyBox ls error text) | 147/147 | |
 | taskset | util-linux/taskset.c | - | 41/41 |  |
+| tcpsvd | networking/tcpsvd.c | no upstream tests | 85/85 |  |
 | tee | coreutils/tee.c | 2/2 | 54/54 |  |
+| telnet | networking/telnet.c | n/a | 39/39 | 7/7 |
+| telnetd | networking/telnetd.c | - | 78/78 | - |
 | test | coreutils/test.c | 19/19 | 44/44 | 3/3 |
+| tftp | networking/tftp.c | n/a | 37/37 | 3/3 |
+| tftpd | networking/tftp.c | n/a | 22/22 |  |
 | time | miscutils/time.c | 6/6 | 39/39 |  |
 | timeout | coreutils/timeout.c |  | 48/48 | 6/6 |
 | top | procps/top.c |  | 37/37 | tmux 12/12; no top testsuite in the reference; no signal handlers, so the terminal is restored at normal exit only |
@@ -174,6 +189,7 @@
 | tsort | coreutils/tsort.c | 20/20 | 28/28 |  |
 | tty | coreutils/tty.c |  | 13/13 | 3/3 |
 | ttysize | miscutils/ttysize.c | - | 13/13, tmux 5/5 |  |
+| udpsvd | networking/tcpsvd.c | no upstream tests | in tcpsvd cases |  |
 | uname | coreutils/uname.c |  | 27/27 |  |
 | unexpand | coreutils/expand.c | 24/24 |  |  |
 | uniq | coreutils/uniq.c | 14/14 | 38/38 |  |
@@ -194,9 +210,11 @@
 | wall | util-linux/wall.c | - | 10/10 (the [root] cases run in a mount namespace with a tmpfs /dev) |  |
 | watch | procps/watch.c |  | 29/29 + tmux 4 | tmux header-with-clock case skipped |
 | wc | coreutils/wc.c | 5/5 | 40/40 |  |
+| wget | networking/wget.c | n/a | 136/136 | 7/7 |
 | which | debianutils/which.c | 1/1 | 43/43 |  |
 | who | coreutils/who.c | - | 12/12 |  |
 | whoami | coreutils/whoami.c | n/a | 8/8 |  |
+| whois | networking/whois.c | n/a | 27/27 |  |
 | xargs | findutils/xargs.c | 12/12 | 97/97 | 6/6 |
 | xxd | util-linux/hexdump_xxd.c | 10/10 | 90/90 |  |
 | xz | archival/bbunzip.c | no upstream tests | in unxz cases |  |

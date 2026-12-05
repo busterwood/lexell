@@ -1,0 +1,623 @@
+// telnet: the telnet client (networking/telnet.c, rewritten around ioloop in 2026;
+// FEATURE_TELNET_TTYPE, FEATURE_TELNET_AUTOLOGIN, FEATURE_TELNET_WIDTH).
+// applet: telnet
+
+import "../libbb/bb"
+import "../libbb/bb_get_servport_by_name"
+import "../libbb/getopt"
+import "../libbb/ioloop"
+import "../libbb/sys"
+import "../libbb/xconnect"
+import "../libbb/xio"
+
+extern "c" fn telnetSignal(sig: i32, h: extern fn(i32)): ptr as "signal"
+extern "c" fn cCfmakeraw(t: mut &[byte]) as "cfmakeraw"
+
+const IAC: int = 255
+const DONT: int = 254
+const DO: int = 253
+const WONT: int = 252
+const WILL: int = 251
+const SB: int = 250
+const SE: int = 240
+const TELOPT_ECHO: int = 1
+const TELOPT_SGA: int = 3
+const TELOPT_TTYPE: int = 24
+const TELOPT_NAWS: int = 31
+const TELOPT_NEW_ENVIRON: int = 39
+const TELQUAL_IS: int = 0
+const NEW_ENV_VAR: int = 0
+const NEW_ENV_VALUE: int = 1
+
+const TS_NORMAL: int = 0
+const TS_IAC: int = 1
+const TS_OPT: int = 2
+const TS_SUB1: int = 3
+const TS_SUB2: int = 4
+const TS_CR: int = 5
+
+const MAX_NAWS_SIZE: int = 13
+const NETFD: int = 3
+
+const FLAGS_NAWS_ON: int = 1
+const FLAGS_SGA_SEEN: int = 2
+const INITIAL_SENT: int = 4
+const DO_TERMIOS: int = 8
+
+const CHANGED_ECHO: int = 1
+const CHANGED_NAWS: int = 2
+const CHANGED_SGA: int = 4
+const CHANGED_TTYPE: int = 8
+const CHANGED_NEW_ENVIRON: int = 16
+
+const OPT_ECHO_UNKNOWN: int = 0xff
+const OPT_ECHO_OFF: int = 0
+const OPT_ECHO_ON: int = 1
+
+const BUFSIZE: int = 1024
+const BUFMASK: int = 1023
+
+const TCSADRAIN: int = 1
+
+// The flags and the window-change flag are read by the SIGWINCH handler, so they are globals.
+var FLAGS: int = 0
+var GOT_SIGWINCH: int = 0
+var GOT_SIGNAL: int = 0
+
+fn handleSigwinch(sig: i32) {
+    // Only if server said DO NAWS and seen our WILL NAWS:
+    if FLAGS & (FLAGS_NAWS_ON | INITIAL_SENT) == (FLAGS_NAWS_ON | INITIAL_SENT) { GOT_SIGWINCH = 1 }
+}
+fn recordSigno(sig: i32) { GOT_SIGNAL = int(sig) }
+
+// stdin_to_net_t and net_to_stdout_t: a circular buffer each.
+type Pipe = record {
+    id: int
+    rdidx: int
+    wridx: int
+    size: int
+    inputState: int
+    negotiationVerb: int
+    buf: []byte
+}
+
+type G = record {
+    changesSeen: int
+    optstateEcho: int
+    echoSgaResponseSize: int
+    ttype: Option[str]
+    autologin: Option[str]
+    s2n: Pipe          // stdin to net
+    n2s: Pipe          // net to stdout
+    termiosDef: []byte
+    termiosRaw: []byte
+}
+
+fn newPipe(): Pipe {
+    return Pipe{id: -1, rdidx: 0, wridx: 0, size: 0, inputState: TS_NORMAL, negotiationVerb: 0, buf: array(BUFSIZE, byte(0))}
+}
+
+fn remainingFreeBytes(n: int): int { return BUFSIZE - n }
+
+fn rawmode(g: &G) { if FLAGS & DO_TERMIOS != 0 { sys.tcsetattr(0, TCSADRAIN, &g.termiosRaw) } }
+fn cookmode(g: &G) { if FLAGS & DO_TERMIOS != 0 { sys.tcsetattr(0, TCSADRAIN, &g.termiosDef) } }
+
+fn doexit(g: &G, ev: int) {
+    cookmode(g)
+    bb.xexit(ev)
+
+}
+
+// put_iac: write directly to the stdin2net buffer.
+fn putIac(g: mut &G, c: int) {
+    g.s2n.buf[g.s2n.rdidx] = byte(c & 0xff)
+    g.s2n.rdidx = (g.s2n.rdidx + 1) & BUFMASK
+    g.s2n.size += 1
+}
+fn putIac2(g: mut &G, x: int, y: int) {
+    putIac(mut &g, x)
+    putIac(mut &g, y)
+}
+fn putIac3(g: mut &G, x: int, y: int, z: int) {
+    putIac(mut &g, x)
+    putIac(mut &g, y)
+    putIac(mut &g, z)
+}
+// Send a byte in subnegotiation, escaping IAC (0xFF) as IAC IAC
+fn putIacByteEscaped(g: mut &G, cIn: int) {
+    let c = cIn & 0xff
+    putIac(mut &g, c)
+    if c == IAC { putIac(mut &g, IAC) }
+}
+
+fn putIacSubortTtype(g: mut &G, p: &str) {
+    putIac2(mut &g, IAC, SB)
+    putIac2(mut &g, TELOPT_TTYPE, 0)
+    for b in p.bytes() { putIacByteEscaped(mut &g, int(b)) }
+    putIac2(mut &g, IAC, SE)
+}
+
+fn putIacSuboptNewEnviron(g: mut &G, p: &str) {
+    putIac2(mut &g, IAC, SB)
+    putIac2(mut &g, TELOPT_NEW_ENVIRON, TELQUAL_IS)
+    putIac2(mut &g, NEW_ENV_VAR, int('U'))
+    putIac2(mut &g, int('S'), int('E'))     // "USER"
+    putIac2(mut &g, int('R'), NEW_ENV_VALUE)
+    for b in p.bytes() { putIacByteEscaped(mut &g, int(b)) }
+    putIac2(mut &g, IAC, SE)
+}
+
+fn putIacNaws(g: mut &G) {
+    putIac3(mut &g, IAC, SB, TELOPT_NAWS)
+    // Send width and height as 16-bit big-endian, escaping IAC bytes
+    let wh = terminalWidthHeight()
+    putIacByteEscaped(mut &g, wh.width >> 8)
+    putIacByteEscaped(mut &g, wh.width)
+    putIacByteEscaped(mut &g, wh.height >> 8)
+    putIacByteEscaped(mut &g, wh.height)
+    putIac2(mut &g, IAC, SE)
+}
+
+// TODO dedupe: libbb/bb.lxl (atoiC is private there)
+fn atoiC(s: &str): int {
+    var i = 0
+    while i < len(s) && (s[i] == ' ' || (s[i] >= 9 && s[i] <= 13)) { i += 1 }
+    var neg = false
+    if i < len(s) && (s[i] == '-' || s[i] == '+') {
+        neg = s[i] == '-'
+        i += 1
+    }
+    var v = 0
+    while i < len(s) && s[i] >= '0' && s[i] <= '9' {
+        v = v * 10 + int(s[i] - '0')
+        if v > 0x7fffffff { v = v & 0xffffffff }
+        i += 1
+    }
+    v = if neg { -v } else { v }
+    v = v & 0xffffffff
+    return if v >= 0x80000000 { v - 0x100000000 } else { v }
+}
+
+type WH = value record { width: int; height: int }
+
+// get_terminal_width_height(0, ...): $LINES and $COLUMNS override the ioctl; a size under 2
+// or over 29999 is 24 rows by 80 columns.
+fn terminalWidthHeight(): WH {
+    var win: []byte = array(8, byte(0))
+    sys.ioctl(0, 0x5413, mut &win)         // TIOCGWINSZ
+    var h = int(win[0]) | (int(win[1]) << 8)
+    var w = int(win[2]) | (int(win[3]) << 8)
+    match sys.getenv("LINES") { Some(c) { h = atoiC(&c) } None {} }
+    match sys.getenv("COLUMNS") { Some(c) { w = atoiC(&c) } None {} }
+    if h <= 1 || h >= 30000 { h = 24 }
+    if w <= 1 || w >= 30000 { w = 80 }
+    return WH{width: w, height: h}
+}
+
+fn handleChangesInOptions(g: mut &G) {
+    var count = remainingFreeBytes(g.s2n.size)
+    // As soon as we see any DO/DONT/WILL/WONT known to us, we assume it *is* a telnet server
+    // (we are not in "telnet www.kernel.org 80" scenario), and we respond to them, also expressing
+    // our own wishes: WILL NAWS etc. We send our WILLs once, all of them.
+    if g.changesSeen != 0 && count >= g.echoSgaResponseSize {
+        if g.changesSeen & CHANGED_ECHO != 0 {
+            // Server said WILL/WONT ECHO - confirm every time
+            putIac3(mut &g, IAC, if g.optstateEcho != 0 { DO } else { DONT }, TELOPT_ECHO)
+        }
+        if g.changesSeen & CHANGED_SGA != 0 {
+            // Server said WILL SGA - confirm once
+            putIac3(mut &g, IAC, DO, TELOPT_SGA)
+            FLAGS = FLAGS | FLAGS_SGA_SEEN       // remember we did it
+        }
+        g.changesSeen = g.changesSeen & ~(CHANGED_ECHO | CHANGED_SGA)
+
+        if FLAGS & INITIAL_SENT == 0 {
+            // From now on, we'll only do DO/DONT ECHO and maybe DO SGA in the "if (changes_seen)" block.
+            FLAGS = FLAGS | INITIAL_SENT
+            g.echoSgaResponseSize = if FLAGS & FLAGS_SGA_SEEN != 0 { 3 } else { 6 }
+            // Send initial IAC sequences for local options we want to advertise
+            // (there may be servers which send DO X only after we say WILL X)
+            putIac3(mut &g, IAC, WILL, TELOPT_NAWS)
+            if g.ttype.isSome() { putIac3(mut &g, IAC, WILL, TELOPT_TTYPE) }
+            if g.autologin.isSome() { putIac3(mut &g, IAC, WILL, TELOPT_NEW_ENVIRON) }
+        }
+    }
+    // If any of the checks below are true, then we know we went through INITIAL_SENT code path
+    // above. Therefore we always send WILL X before SB X...
+    if remainingFreeBytes(g.s2n.size) > MAX_NAWS_SIZE {
+        var gen = false
+        if g.changesSeen & CHANGED_NAWS != 0 {
+            FLAGS = FLAGS | FLAGS_NAWS_ON       // remember we did it
+            g.changesSeen -= CHANGED_NAWS
+            gen = true
+        } else if GOT_SIGWINCH != 0 {
+            // Handle window resize: send updated NAWS
+            gen = true
+        }
+        if gen {
+            // Clear the flag before put_iac_naws() to avoid race
+            GOT_SIGWINCH = 0
+            putIacNaws(mut &g)
+        }
+    }
+    match g.ttype.clone() {
+        Some(tt) {
+            if g.changesSeen & CHANGED_TTYPE != 0 && remainingFreeBytes(g.s2n.size) > 6 + 2 * len(tt) {
+                putIacSubortTtype(mut &g, &tt)
+                g.ttype = None                  // remember we did it
+                g.changesSeen -= CHANGED_TTYPE
+            }
+        }
+        None {}
+    }
+    match g.autologin.clone() {
+        Some(al) {
+            if g.changesSeen & CHANGED_NEW_ENVIRON != 0 && remainingFreeBytes(g.s2n.size) > 12 + 2 * len(al) {
+                putIacSuboptNewEnviron(mut &g, &al)
+                g.autologin = None              // remember we did it
+                g.changesSeen -= CHANGED_NEW_ENVIRON
+            }
+        }
+        None {}
+    }
+}
+
+fn announceRawmode(g: &G) {
+    bb.out("\r\nEntering character mode\r\nEscape character is '^]'.\r\n")
+    rawmode(g)
+}
+fn announceAndSwitchToRawmode(g: &G) {
+    announceRawmode(g)
+    rawmode(g)
+}
+fn announceAndSwitchToCookmode(g: &G) {
+    bb.out("\r\nEntering line mode\r\nEscape character is '^C'.\r\n")
+    cookmode(g)
+}
+
+fn fullWrite1Str(s: &str) {
+    sys.writeStr(1, s)
+}
+
+fn showMenu(g: mut &G) {
+    rawmode(&g)
+    fullWrite1Str("\r\nConsole escape. Commands are:\r\nl\tgo to line mode\r\nc\tgo to character mode\r\nz\tsuspend telnet\r\ne\texit\r\n")
+    var b: []byte = array(1, byte(0))
+    if sys.read(0, mut &b, 1) <= 0 || b[0] == 'e' { doexit(&g, 1) }
+    var done = false
+    if b[0] == 'l' {
+        if g.optstateEcho == OPT_ECHO_ON {         // are we in rawmode?
+            g.optstateEcho = OPT_ECHO_OFF
+            announceAndSwitchToCookmode(&g)
+            // echo_changed:
+            if FLAGS & INITIAL_SENT != 0 { g.changesSeen = g.changesSeen | CHANGED_ECHO }   // inform the server at next send
+            return
+        }
+    } else if b[0] == 'c' {
+        if g.optstateEcho != OPT_ECHO_ON {        // OFF or UNKNOWN? (both operate as linemode)
+            g.optstateEcho = OPT_ECHO_ON
+            announceRawmode(&g)     // no "_and_switch_": we are already in rawmode
+            if FLAGS & INITIAL_SENT != 0 { g.changesSeen = g.changesSeen | CHANGED_ECHO }
+            return
+        }
+    } else if b[0] == 'z' {
+        cookmode(&g)
+        sys.kill(0, sys.SIGTSTP)
+        rawmode(&g)
+    }
+    fullWrite1Str("continuing...\r\n")
+    if g.optstateEcho != OPT_ECHO_ON { cookmode(&g) }
+}
+
+type Conns = record { g: G }
+
+fn (c: mut &Conns) shouldPollRead(io: mut &ioloop.IoState, id: int): int {
+    if io.conns[id].readFd < 0 { return 0 }
+    if id == c.g.s2n.id { return if c.g.s2n.size < BUFSIZE { 1 } else { 0 } }
+    return if c.g.n2s.size < BUFSIZE { 1 } else { 0 }
+}
+
+fn (c: mut &Conns) shouldPollWrite(io: mut &ioloop.IoState, id: int): int {
+    if id == c.g.s2n.id {
+        if c.g.s2n.size == 0 && io.conns[id].readFd < 0 {
+            // buffer drained and stdin EOF - signal EOF to server
+            sys.shutdown(io.conns[id].writeFd, sys.SHUT_WR)
+            // Remove this pipe
+            ioloop.removeConn(mut &io, id)
+            return -1
+        }
+        return if c.g.s2n.size > 0 || c.g.changesSeen != 0 || GOT_SIGWINCH != 0 { 1 } else { 0 }
+    }
+    if c.g.n2s.size == 0 && io.conns[id].readFd < 0 {
+        // buffer drained and network read EOF
+        ioloop.removeConn(mut &io, id)
+        return -1
+    }
+    return if c.g.n2s.size > 0 { 1 } else { 0 }
+}
+
+fn (c: mut &Conns) read(io: mut &ioloop.IoState, id: int): int {
+    if id == c.g.s2n.id { return readFromStdin(mut &c.g, mut &io) }
+    return readFromNet(mut &c.g, mut &io)
+}
+
+fn (c: mut &Conns) write(io: mut &ioloop.IoState, id: int): int {
+    if id == c.g.s2n.id { return writeToNet(mut &c.g, mut &io) }
+    return writeToStdout(mut &c.g, mut &io)
+}
+
+fn readFromStdin(g: mut &G, io: mut &ioloop.IoState): int {
+    var count = BUFSIZE - g.s2n.size
+    count = min(BUFSIZE - g.s2n.rdidx, count)
+    count = count / 2           // Reserve room for worst-case expansion
+    if count == 0 { return 0 }
+    let start = g.s2n.rdidx
+    count = sys.safeRead(io.conns[g.s2n.id].readFd, mut &g.s2n.buf[start..start + count], count)
+    if count <= 0 {
+        io.conns[g.s2n.id].readFd = -1
+        return 0           // Error or EOF - didn't read anything
+    }
+    // First pass: scan forward counting characters that need expansion
+    var expandCount = 0
+    var rem = count        // Remaining bytes to scan
+    var foundEscape = false
+    var src = start
+    while true {
+        let c = int(g.s2n.buf[src])
+        src += 1
+        if c == 0x1d {
+            // Escape character - process bytes before it, then handle escape
+            count -= rem        // Drop the remaining tail
+            foundEscape = true
+            break
+        }
+        if c == IAC {
+            expandCount += 1          // IAC -> IAC IAC (one extra byte)
+        } else if c == 13 || c == 10 {
+            expandCount += 1          // \r or \n -> \r\n (one extra byte)
+        }
+        rem -= 1
+        if rem == 0 { break }
+    }
+    if expandCount != 0 {
+        // Slow path: expand in place working backwards
+        var s = start + count - 1       // Last read byte
+        var end = s + expandCount       // Last byte after expansion
+        // As soon as src == end, the remaining bytes do not need processing
+        while s < end {
+            var c = int(g.s2n.buf[s])
+            s -= 1
+            if c == IAC {
+                g.s2n.buf[end] = byte(IAC)
+                end -= 1
+            } else if c == 13 || c == 10 {
+                g.s2n.buf[end] = byte(10)
+                end -= 1
+                c = 13
+            }
+            g.s2n.buf[end] = byte(c)
+            end -= 1
+        }
+        count += expandCount
+    }
+    g.s2n.size += count
+    g.s2n.rdidx = (g.s2n.rdidx + count) & BUFMASK
+    if foundEscape { showMenu(mut &g) }
+    return count
+}
+
+fn writeToNet(g: mut &G, io: mut &ioloop.IoState): int {
+    // Do we have option or NAWS changes to handle?
+    if g.changesSeen != 0 || GOT_SIGWINCH != 0 { handleChangesInOptions(mut &g) }
+    var count = min(BUFSIZE - g.s2n.wridx, g.s2n.size)
+    // can be zero due to handle_changes_in_options()
+    if count == 0 { return 0 }
+    let w = g.s2n.wridx
+    count = sys.safeWrite(io.conns[g.s2n.id].writeFd, &g.s2n.buf[w..w + count], count)
+    if count <= 0 {
+        if count < 0 && sys.errno() == sys.EAGAIN { return 0 }
+        fullWrite1Str("Error writing to foreign host\r\n")
+        ioloop.removeConn(mut &io, g.s2n.id)
+        return -1             // "I'm gone"
+    }
+    g.s2n.wridx = (g.s2n.wridx + count) & BUFMASK
+    g.s2n.size -= count
+    if g.s2n.size == 0 {
+        g.s2n.rdidx = 0
+        g.s2n.wridx = 0
+    }
+    return count
+}
+
+fn readFromNet(g: mut &G, io: mut &ioloop.IoState): int {
+    var count = BUFSIZE - g.n2s.size
+    count = min(BUFSIZE - g.n2s.rdidx, count)       // can't be zero
+    // Read directly into circular buffer's linear fragment
+    var dst = g.n2s.rdidx
+    let base = dst
+    count = sys.safeRead(io.conns[g.n2s.id].readFd, mut &g.n2s.buf[dst..dst + count], count)
+    if count <= 0 {
+        if count < 0 && sys.errno() == sys.EAGAIN { return 0 }
+        fullWrite1Str("EOF on read from foreign host\r\n")
+        io.conns[g.n2s.id].readFd = -1
+        // Imagine scenario: "cat" is running in the server. We connect and press ^D. Byte 0x04
+        // is transmitted to "cat", it sees that as EOF and exits. We see EOF here (netfd read side
+        // is closed). Our stdin is still open, but we have no buffered data to write to net.
+        // This is a workaround: pretend that our stdin is also closed:
+        io.conns[g.s2n.id].readFd = -1
+        // Unlike just exiting, this will try to send any buffered data
+        return 0
+    }
+    // Copy option states - will be updated during processing, then compared after
+    let oldstateEcho = g.optstateEcho
+    // Optimization: do not load/store-in-place if unnecessary
+    if g.n2s.inputState == TS_NORMAL {
+        while count != 0 && int(g.n2s.buf[dst]) != IAC && g.n2s.buf[dst] != 13 {
+            count -= 1
+            dst += 1
+        }
+    }
+    // Process IAC sequences in place: src = read pointer, dst = write pointer (for compaction)
+    var src = dst
+    while true {
+        count -= 1
+        if count < 0 { break }
+        let c = int(g.n2s.buf[src])
+        src += 1
+        var st = g.n2s.inputState
+        if st == TS_CR {
+            g.n2s.inputState = TS_NORMAL
+            if c == 0 { continue }          // Skip NUL after CR (telnet EOL: CR NUL)
+            st = TS_NORMAL
+        }
+        if st == TS_NORMAL {
+            if c == IAC {
+                g.n2s.inputState = TS_IAC
+                continue
+            }
+            if c == 13 { g.n2s.inputState = TS_CR }
+            g.n2s.buf[dst] = byte(c)
+            dst += 1
+        } else if st == TS_IAC {
+            if c == IAC {
+                // IAC IAC -> single IAC
+                g.n2s.buf[dst] = byte(c)
+                dst += 1
+                g.n2s.inputState = TS_NORMAL
+            } else if c == SB {
+                g.n2s.negotiationVerb = 0xff         // reuse as counter
+                g.n2s.inputState = TS_SUB1
+            } else if c == WILL || c == WONT || c == DO || c == DONT {      // 251-254
+                g.n2s.negotiationVerb = c
+                g.n2s.inputState = TS_OPT
+            } else {
+                // Unknown IAC command, ignore
+                g.n2s.inputState = TS_NORMAL
+            }
+        } else if st == TS_OPT {
+            // Process option negotiation
+            let will = g.n2s.negotiationVerb == WILL
+            if will || g.n2s.negotiationVerb == WONT {
+                if c == TELOPT_ECHO {            // Remote option: server echoes our typing
+                    g.optstateEcho = if will { 1 } else { 0 }
+                } else if c == TELOPT_SGA {      // Remote option: "suppress go ahead"
+                    if will && FLAGS & FLAGS_SGA_SEEN == 0 { g.changesSeen = g.changesSeen | CHANGED_SGA }
+                }
+            } else if g.n2s.negotiationVerb == DO {
+                if c == TELOPT_TTYPE {           // Local option: we send terminal type
+                    if g.ttype.isSome() { g.changesSeen = g.changesSeen | CHANGED_TTYPE }
+                } else if c == TELOPT_NEW_ENVIRON {      // Local option: we send username
+                    if g.autologin.isSome() { g.changesSeen = g.changesSeen | CHANGED_NEW_ENVIRON }
+                } else if c == TELOPT_NAWS {     // Local option: we send window size
+                    if FLAGS & FLAGS_NAWS_ON == 0 { g.changesSeen = g.changesSeen | CHANGED_NAWS }
+                }
+            }
+            // else: "DONT <something>": ignore
+            g.n2s.inputState = TS_NORMAL
+        } else if st == TS_SUB1 {
+            // Avoid being stuck in TS_SUB1 forever (with detours into TS_SUB2) if IAC SE is never seen
+            g.n2s.negotiationVerb -= 1
+            if g.n2s.negotiationVerb == 0 {
+                g.n2s.inputState = TS_NORMAL
+            } else if c == IAC {
+                // Skip over subnegotiation bytes until we see IAC
+                g.n2s.inputState = TS_SUB2
+            }
+        } else if st == TS_SUB2 {
+            // After IAC in subnegotiation, check for SE
+            if c == SE {
+                g.n2s.inputState = TS_NORMAL      // End of subnegotiation
+            } else {
+                g.n2s.inputState = TS_SUB1        // IAC followed by something other than SE, back to SUB1
+            }
+        }
+    }
+    if oldstateEcho != g.optstateEcho {
+        // Tell net writer to generate a confirmation
+        g.changesSeen = g.changesSeen | CHANGED_ECHO
+        // Print the banner and set termios
+        if g.optstateEcho == OPT_ECHO_ON {
+            announceAndSwitchToRawmode(&g)
+        } else {
+            announceAndSwitchToCookmode(&g)
+        }
+    }
+    // Update circular buffer: only the compacted data
+    count = dst - base
+    g.n2s.size += count
+    g.n2s.rdidx = (g.n2s.rdidx + count) & BUFMASK
+    return count
+}
+
+fn writeToStdout(g: mut &G, io: mut &ioloop.IoState): int {
+    let wr = min(BUFSIZE - g.n2s.wridx, g.n2s.size)
+    let w = g.n2s.wridx
+    let count = sys.safeWrite(io.conns[g.n2s.id].writeFd, &g.n2s.buf[w..w + wr], wr)
+    if count <= 0 {
+        if count < 0 && sys.errno() == sys.EAGAIN { return 0 }
+        ioloop.removeConn(mut &io, g.n2s.id)
+        return -1             // "I'm gone"
+    }
+    g.n2s.wridx = (g.n2s.wridx + count) & BUFMASK
+    g.n2s.size -= count
+    if g.n2s.size == 0 {
+        g.n2s.rdidx = 0
+        g.n2s.wridx = 0
+    }
+    return count
+}
+
+pub fn main(argv: []str): int {
+    var args = argv
+    var g = G{changesSeen: 0, optstateEcho: 0, echoSgaResponseSize: 0, ttype: sys.getenv("TERM"), autologin: None,
+        s2n: newPipe(), n2s: newPipe(), termiosDef: array(60, byte(0)), termiosRaw: array(60, byte(0))}
+    let o = getopt.getopt32(&args, "al:")
+    if o.on('l') { g.autologin = Some(o.arg('l').clone()) }
+    if o.flags & 3 == 1 {
+        // -a without -l USER picks USER from envvar:
+        g.autologin = sys.getenv("USER")
+    }
+    let rest = &o.argv
+    if len(rest) == 0 { bb.showUsage() }
+    let host = rest[0].clone()
+    var port = 23
+    if len(rest) > 1 { port = bb_get_servport_by_name.lookupPort(&rest[1], "tcp") }
+    if len(rest) > 2 { bb.showUsage() }      // extra params??
+
+    // Save our termios
+    if sys.tcgetattr(0, mut &g.termiosDef) >= 0 {
+        FLAGS = FLAGS | DO_TERMIOS
+        for i in 0..60 { g.termiosRaw[i] = g.termiosDef[i] }
+        cCfmakeraw(mut &g.termiosRaw)
+    }
+    xio.xmoveFd(xconnect.createAndConnectStreamOrDie(&host, port), NETFD)
+    bb.out("Connected to " + host + "\n")
+    xconnect.setsockoptKeepalive(NETFD)
+    xconnect.ndelayOn(NETFD)
+
+    telnetSignal(i32(sys.SIGWINCH), handleSigwinch)   // SIGNALS: the C does handler for SIGWINCH (window size change)
+    telnetSignal(i32(sys.SIGINT), recordSigno)   // SIGNALS: the C does handler for SIGINT (^C opens the menu)
+    // Without this, SIGPIPE was seen on loopback connections:
+    sys.signalDisp(sys.SIGPIPE, sys.SIG_IGN)   // SIGNALS: the C does ignore SIGPIPE
+
+    // Initialize connections
+    var io = ioloop.newIoState()
+    g.s2n.id = ioloop.insertConn(mut &io, 0, NETFD)
+    g.n2s.id = ioloop.insertConn(mut &io, NETFD, 1)
+    g.echoSgaResponseSize = 3 * (2 + 1 + (if g.ttype.isSome() { 1 } else { 0 }) + (if g.autologin.isSome() { 1 } else { 0 }))
+    // Make *any* ECHO negotiation from server, positive or negative, trigger "we have a change" logic:
+    g.optstateEcho = OPT_ECHO_UNKNOWN
+    // EINTR flag and looping is only needed to handle ^C in line mode
+    io.flags = io.flags | ioloop.FLAG_EXIT_IF_EINTR
+    var conns = Conns{g: g}
+    while true {
+        let rc = ioloop.run(mut &io, mut &conns)
+        if rc == ioloop.NO_CONNS { break }
+        if GOT_SIGNAL != 0 {
+            GOT_SIGNAL = 0
+            showMenu(mut &conns.g)
+        }
+    }
+    doexit(&conns.g, 0)
+    return 0
+}

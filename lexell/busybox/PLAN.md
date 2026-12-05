@@ -38,7 +38,17 @@ tmux screens). Applets: cat, true, false.
 ## Wave 3: shells and networking clients (about 30)
 Networking: agent H (worktree ~/Work/lexell-bb-h, branch bb/h), started
 2026-12-05. ash/sh and cttyhack: agent I (~/Work/lexell-bb-i, bb/i),
-started 2026-12-05. hush not started.
+started 2026-12-05. Both merged 2026-12-05 (bb/i 80f8cf77, bb/h); hush given
+to agent I, and agent H then migrates its applets to the signal model
+(SIGNALS.md) and ports wave 5.
+
+## Wave 5: network configuration in a network namespace (agent H)
+ip (ipaddr iplink iproute iprule ipneigh iptunnel), ifconfig, route, arp,
+netstat, nameif, brctl, vconfig, tunctl, traceroute(6), arping, hostname,
+dnsdomainname, udhcpc(6), udhcpd, dumpleases, dhcprelay, ntpd, rdate, dnsd,
+fakeidentd, pscan, ether-wake, ifenslave, ifplugd, ifup/ifdown, zcip,
+slattach, nbd-client, microcom, chat, lpd/lpr/lpq; tested under unshare -rn
+with veth pairs.
 
 ## Wave 4: testable without root (agent J, ~/Work/lexell-bb-j, bb/j)
 runit (chpst envdir envuidgid setuidgid softlimit svlogd runsv runsvdir sv

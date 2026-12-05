@@ -22,11 +22,28 @@ are `task.ignore` / `task.defaultAction`; a forked child calls
 
 ## Pilot
 
-`top` (procps/top.lxl): `task.cancelOn([INT, TERM, HUP])`, the raw terminal
-as a guard whose drop restores it, an inbox with SIGWINCH and SIGTSTP
-(`task.stopSelf()`), `io.poll(stdin, delay, inbox)` per frame. Checked with
-the tmux harness against the reference, including `kill -TERM`,
-`kill -WINCH` and Ctrl-Z/`fg`. The other applets follow its pattern.
+`top` (procps/top.lxl, done 2026-12-05). The C top only catches BB_FATAL_SIGS
+(reset_term, then kill_myself_with_sig); it has no WINCH or TSTP handling (it
+reads the size each frame, and ISIG is off). So the pattern is:
+
+```lxl
+task.cancelOn(&bb.fatalSigs())        // bb_signals(BB_FATAL_SIGS, sig_catcher)
+...                                   // waits (readKey's poll, task.sleep) end with
+                                      // Cancelled; the loop checks task.cancelled()
+let sig = task.cancelledBy()          // at the end of main
+if sig != 0 { resetTerm(&g); bb.killMyselfWithSig(sig) }   // sig_catcher
+```
+
+- `read_key_f.readKey` waits with `io.poll` (the plain path), so a bound
+  signal ends it: it returns -1, and `task.cancelled()` says why.
+- Sleeps that a signal must end are `task.sleep`, not `sys.nanosleep`.
+- A compute stretch checks `task.checkpoint()` where the C handler could have
+  struck before visible output (top: before drawing a frame).
+- Applets that exit with their own code after a signal (ping's summary) do
+  not call `killMyselfWithSig`; they return their code.
+- Tests: the tmux directive `signal SIG APPLET` sends a signal to the side's
+  applet; top.tmux checks TERM, HUP and INT end top with the terminal restored
+  (`stty` after it) and the same status as the reference.
 
 ## Inventory (2026-12-05)
 
@@ -39,7 +56,7 @@ the tmux harness against the reference, including `kill -TERM`,
 | time | busybox | INT, QUIT SIG_IGN while waiting | signalDisp | `task.ignore`, then restore |
 | tar, data_extract_to_command, reformime | busybox / J | PIPE SIG_IGN/DFL around a child | signalDisp | `task.ignore`; child `prepareExec` |
 | dd | busybox | USR1 prints stats (handler) | **extern fn handler** | inbox, `tryRecv` per block |
-| top | busybox | INT/TERM/HUP: restore tty, kill_myself_with_sig | none | **pilot** (above) |
+| top | busybox | BB_FATAL_SIGS: restore tty, kill_myself_with_sig | **done**: cancelOn + killMyselfWithSig | (pilot) |
 | bc, dc | busybox | INT record_signo: "interrupted execution" | none | `cancellable([INT])` + `checkpoint` |
 | mpstat | busybox | ALRM interval | timed sleep | already a completion (`task.sleep`) |
 | hexedit | busybox | INT/TERM/HUP restore tty, kill_myself | own signalfd | `cancelOn` + tty guard |
