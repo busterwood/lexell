@@ -49,6 +49,7 @@
 | lzma | archival/bbunzip.c | in unlzma | in unlzma cases |  |
 | lzop | archival/lzop.c | 3/3 | 99/99 | |
 | md5sum | coreutils/md5_sha1_sum.c | 3/3 | 28/28 |  |
+| mpstat | procps/mpstat.c |  | 36/36 |  |
 | nice | coreutils/nice.c |  | 35/35 | 3/3 |
 | nl | coreutils/nl.c | 3/3 | 30/30 |  |
 | nohup | coreutils/nohup.c |  | 21/21 | 7/7 |
