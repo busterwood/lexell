@@ -65,6 +65,9 @@ What exists (read the files; every pub function has a comment):
 | `libbb/getopt.lxl` | `getopt32(&argv, "^opts\0complementary")` and `getopt32long(&argv, opts, longopts)` with BusyBox's exact option-string syntax; result `o.flags` (bit mask, same bits as C), `o.on('x')`, `o.arg('x')`, `o.list('x')`, `o.count('x')`, `o.num('x')`, `o.argv` (the operands) |
 | `libbb/num.lxl` | `xatoi`, `xatou`, `xatoiPositive`, `xatouRange`, `xatoulRange`..., `xatouSfx` with `BKM_SUFFIXES`, `CWBKMG_SUFFIXES`, `KMG_I_SUFFIXES`; `strtou`/`strtoi`/`strtoull`/`strtoll` (bb_strto*: value + err); `atoi`, `atol` |
 | `libbb/sys.lxl` | every libc call (open, read, write, stat/lstat/fstat → `sys.Stat` with all fields, chmod, chown, link, symlink, rename, mknod, utimens, fork, execvp, waitpid, kill, pipe, dup2, umask, getuid..., time, nanosleep, uname, ...) and the constants (`O_*`, `S_*`, `E*`, `SIG*`). Wrappers return what C returns (-1 with errno set). |
+| `libbb/bb_pwd.lxl` | `getpwnam`/`getpwuid` → `Passwd`, `getgrnam`/`getgrgid` → `Group`, `xuid2uname`, `uid2unameUtoa`, `gid2groupUtoa`, `xuname2uid`, `xgroup2gid`, `getUgId` |
+| `libbb/mode_string.lxl` | `modeString(mode)`: "drwxr-xr-x" (bb_mode_string) |
+| `libbb/xregcomp.lxl` | POSIX regex through libc: `xregcomp(pat, flags)`, `regcompOrErrmsg`, `r.exec(s, nmatch, eflags)` → offsets, `r.matches(s, eflags)`, `REG_*` |
 | `libbb/xio.lxl` | `openOrWarn`, `openOrWarnStdin` ("-" is fd 0), `xopen`, `xopen3`, `xwrite`, `copyfdEof`, `copyfdSize`, `readFile`, `xreadFile`; `File` (FILE* for reading: `getc`, `ungetc`, `read`, `getline` = xmalloc_fgetline, `getlineNl` = xmalloc_fgets, `readUntil`, `readAll`, `close`), `fopenOrWarnStdin`, `xfopenStdin`, `xfopenForRead`; `OutFile` (FILE* for writing) |
 
 Adding to libbb: put a port of `libbb/foo.c` in a **new** file
