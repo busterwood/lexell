@@ -23,6 +23,7 @@
 | crc32 | coreutils/cksum.c |  | 16/16 |  |
 | cut | coreutils/cut.c | 46/46 | 61/61 |  |
 | date | coreutils/date.c | 7/7 | 206/206 | - |
+| dd | coreutils/dd.c | 6/6 | 171/171 |  |
 | df | coreutils/df.c | n/a | 70/70 |  |
 | diff | editors/diff.c | 18/18 | 146/146 | 1/1 |
 | dirname | coreutils/dirname.c | 7/7 | 13/13 |  |

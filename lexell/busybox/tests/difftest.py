@@ -149,7 +149,10 @@ def tree(root, mtime):
             elif stat.S_ISDIR(st.st_mode):
                 out.append('%s/ %o' % (rel, m) + (' t=%d' % st.st_mtime if mtime else ''))
             elif stat.S_ISREG(st.st_mode):
-                h = file_hash(p, st.st_size)
+                try:
+                    h = file_hash(p, st.st_size)
+                except PermissionError:
+                    h = 'unreadable'
                 out.append('%s %o %d %s' % (rel, m, st.st_size, h) + (' t=%d' % st.st_mtime if mtime else '') +
                            (' nlink=%d' % st.st_nlink if st.st_nlink > 1 else ''))
             else:

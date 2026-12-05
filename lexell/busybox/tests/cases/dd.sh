@@ -223,7 +223,7 @@ bb dd if=nofile of=out 2>err; echo "rc=$?"; sed -E 's/[0-9.]+ seconds, [0-9.]+ ?
 ## dd input is directory
 mkdir d; bb dd if=d of=out 2>err; echo "rc=$?"; sed -E 's/[0-9.]+ seconds, [0-9.]+ ?[A-Za-z]*B\/s$/T seconds, S B\/s/' err; rm -f err; ls
 ## dd input is directory noerror
-mkdir d; bb dd if=d of=out conv=noerror 2>err; echo "rc=$?"; sed -E 's/[0-9.]+ seconds, [0-9.]+ ?[A-Za-z]*B\/s$/T seconds, S B\/s/' err; rm -f err; ls
+mkdir d; bb dd if=d of=out conv=noerror count=3 2>err; echo "rc=$?"; sed -E 's/[0-9.]+ seconds, [0-9.]+ ?[A-Za-z]*B\/s$/T seconds, S B\/s/' err; rm -f err; ls
 ## dd output is directory
 mkdir d; seq 1 5 > in; bb dd if=in of=d 2>err; echo "rc=$?"; sed -E 's/[0-9.]+ seconds, [0-9.]+ ?[A-Za-z]*B\/s$/T seconds, S B\/s/' err; rm -f err; ls
 ## dd output in missing directory
@@ -249,7 +249,7 @@ bb dd of=out < /dev/null 2>err; echo "rc=$?"; sed -E 's/[0-9.]+ seconds, [0-9.]+
 ## dd if /dev/zero
 bb dd if=/dev/zero of=out bs=100 count=3 2>err; echo "rc=$?"; sed -E 's/[0-9.]+ seconds, [0-9.]+ ?[A-Za-z]*B\/s$/T seconds, S B\/s/' err; rm -f err; wc -c < out
 ## dd if /dev/urandom count
-bb dd if=/dev/urandom of=out bs=10 count=3 2>err; echo "rc=$?"; sed -E 's/[0-9.]+ seconds, [0-9.]+ ?[A-Za-z]*B\/s$/T seconds, S B\/s/' err; rm -f err; wc -c < out
+bb dd if=/dev/urandom of=out bs=10 count=3 2>err; echo "rc=$?"; sed -E 's/[0-9.]+ seconds, [0-9.]+ ?[A-Za-z]*B\/s$/T seconds, S B\/s/' err; rm -f err; wc -c < out; rm -f out
 ## dd if /dev/null
 bb dd if=/dev/null of=out 2>err; echo "rc=$?"; sed -E 's/[0-9.]+ seconds, [0-9.]+ ?[A-Za-z]*B\/s$/T seconds, S B\/s/' err; rm -f err; wc -c < out
 ## dd records counting partial

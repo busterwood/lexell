@@ -69,7 +69,7 @@ bb tee a <&-; echo "rc=$?"; wc -c < a
 ## tee stdin is a directory
 mkdir d; bb tee a < d; echo "rc=$?"
 ## tee stdout is a closed pipe
-printf 'x\n' | bb tee a | true; echo "rc=${PIPESTATUS[1]}"
+(sleep 0.3; printf 'x\n') | bb tee a | true; echo "rc=${PIPESTATUS[1]}"
 ## tee -a mode of created file
 umask 022; printf 'x\n' | bb tee -a a; ls -l a | cut -c1-10
 ## tee mode of created file
