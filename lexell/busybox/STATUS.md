@@ -12,6 +12,7 @@
 | dirname | coreutils/dirname.c | 7/7 | 13/13 |  |
 | du | coreutils/du.c | 6/6 | 94/94 |  |
 | false | coreutils/false.c | 2/2 | 1/1 | |
+| fsync | coreutils/sync.c | n/a | 21/21 |  |
 | install | coreutils/install.c | n/a | 48/48 |  |
 | link | coreutils/link.c | n/a | 10/10 |  |
 | ln | coreutils/ln.c | 6/6 | 36/36 | n/a |
@@ -27,5 +28,7 @@
 | rm | coreutils/rm.c | 1/1 | 39/39 | 4/4 |
 | rmdir | coreutils/rmdir.c | 1/1 | 24/24 |  |
 | stat | coreutils/stat.c | n/a | 95/95 |  |
+| sync | coreutils/sync.c | n/a | 24/24 |  |
 | true | coreutils/true.c | 2/2 | 1/1 | |
+| truncate | coreutils/truncate.c | n/a | 66/66 |  |
 | unlink | coreutils/unlink.c | n/a | 10/10 |  |
