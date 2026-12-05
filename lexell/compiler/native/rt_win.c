@@ -647,7 +647,6 @@ void rt_ddefer(rt_dfn f, void* p, size_t n) {
     rt_dpush(f, q);
 }
 
-void rt_blocking(rt_dfn fn, void* a, const char* w) { (void)w; fn(a); }
 
 /* ---- UTF-8 / UTF-16 helpers, command line & env */
 
@@ -740,19 +739,39 @@ static void parse_cmdline(const uint16_t* cmd) {
 
 /* The stack is 8 MiB (the PE header): overflow raises 0xC00000FD, and SPEC 14 says exit 4, as
    on Linux (rt.c's SIGSEGV handler). The handler writes with WriteFile, not the buffered path. */
+/* The handler body runs on a stack of its own (rt_seh_trampoline switches to it): Windows leaves
+   the faulting thread one page to work with, which a call's prologue can use up, and then the
+   process dies of a second fault inside the first. */
+static char rt_seh_stack[16 * 1024] __attribute__((aligned(16), used));
+
+__attribute__((noreturn, used)) static void rt_seh_body(void) {
+    static const char msg[] = "Lexell: stack overflow\n";
+    void* h = GetStdHandle(STD_ERROR_HANDLE);
+    uint32_t w = 0;
+    if (h && h != INVALID_HANDLE) WriteFile(h, msg, sizeof msg - 1, &w, 0);
+    TerminateProcess((void*)(intptr_t)-1, 4);     /* not ExitProcess: its teardown needs stack */
+    for (;;) {}
+}
+
+void rt_seh_trampoline(void);
+__asm__(".section .text.rt_seh_trampoline,\"x\"\n.p2align 4\n.globl rt_seh_trampoline\nrt_seh_trampoline:\n"
+        "\tleaq rt_seh_stack+16384(%rip), %rsp\n\tandq $-16, %rsp\n\tsubq $32, %rsp\n"
+        "\tcall rt_seh_body\n\thlt\n");
+
+/* A stack overflow reaches a handler as one of three exceptions: the stack overflow itself, a
+   guard-page hit (a task's stack has its own guard page, and the kernel does not turn that one
+   into an overflow), or an access violation at or below the stack's limit. The test below is
+   small on purpose: it runs on whatever is left of the faulting stack. */
 static long WINAPI rt_stack_veh(void* info) {
-    if (info) {
-        void** p = info;
-        uint32_t* rec = p[0];
-        if (rec && rec[0] == 0xC00000FDu) {
-            static const char msg[] = "Lexell: stack overflow\n";
-            rt_flush();                 /* what the program wrote before the overflow */
-            rt_cflush();
-            void* h = GetStdHandle(STD_ERROR_HANDLE);
-            uint32_t w = 0;
-            if (h && h != INVALID_HANDLE) WriteFile(h, msg, sizeof msg - 1, &w, 0);
-            TerminateProcess((void*)(intptr_t)-1, 4);     /* not ExitProcess: its teardown needs stack */
-        }
+    if (!info) return 0;
+    uint32_t* rec = ((void**)info)[0];
+    if (!rec) return 0;
+    uint32_t code = rec[0];
+    if (code == 0xC00000FDu || code == 0x80000001u) rt_seh_trampoline();
+    if (code == 0xC0000005u && rec[6] >= 2) {
+        char* addr = (char*)(uintptr_t)((uint64_t*)rec)[5];
+        char* limit = rt_teb_limit();
+        if (limit && addr >= limit - 0x10000 && addr < limit) rt_seh_trampoline();
     }
     return 0;
 }
@@ -2336,6 +2355,10 @@ static rt_task* rt_dequeue(void) {
     if (t) { rt_rq_head = t->next; if (!rt_rq_head) rt_rq_tail = 0; }
     return t;
 }
+static uint32_t rt_oldprot;
+#define PAGE_GUARD 0x100u
+DLLIMP int WINAPI VirtualProtect(void* lpAddress, size_t dwSize, uint32_t flNewProtect, uint32_t* lpflOldProtect);
+
 static char* rt_stack_get(void) {
     char* s = rt_stk_free;
     if (s) {
@@ -2343,8 +2366,15 @@ static char* rt_stack_get(void) {
         rt_nstk_free--;
         return s;
     }
+    /* The whole stack is committed and the page below it is a guard page (PAGE_GUARD raises
+       EXCEPTION_STACK_OVERFLOW when it is touched), so a task that recurses too far is told, as on
+       Linux, rather than writing into memory that is not there. */
     char* p = VirtualAlloc(0, RT_STACK + RT_GUARD, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!p) rt_trap(2, "out of memory (a task's stack)", "runtime");
+    if (!VirtualProtect(p, RT_GUARD, PAGE_READWRITE | PAGE_GUARD, &rt_oldprot)) {
+        VirtualFree(p, 0, MEM_RELEASE);
+        rt_trap(2, "out of memory (a task's stack)", "runtime");
+    }
     return p;
 }
 static void rt_stack_put(char* s) {
@@ -2491,6 +2521,77 @@ static int rt_park_until(bool cancellable, int64_t at, const char* w) {
     return cancellable && me->cancelled ? 1 : me->why;
 }
 static void rt_park(bool cancellable, const char* w) { rt_park_until(cancellable, RT_NEVER, w); }
+
+/* A blocking C call (design/concurrency.md): when other tasks could run, it goes to a small pool
+   of helper threads, first in first out, and the calling task parks, checking the job's flag with
+   a 1 ms timer as par.map does; when nothing else could run, it runs here, where there is nothing
+   to keep waiting. A helper runs C only, so it needs no heap of its own; the errno the call left
+   is the runtime's, read back by the task that asked for it. */
+typedef struct rt_blkjob rt_blkjob;
+struct rt_blkjob {
+    rt_dfn fn;
+    void* a;
+    int err;
+    bool done;
+    rt_blkjob* next;
+};
+static rt_blkjob *rt_blkq, *rt_blkq_tail;   /* under the lock */
+static volatile int rt_blk_lk;
+static void* rt_blk_sem;
+static int rt_blk_n = 0;                    /* helpers started: 0 not yet, -1 none */
+
+static void rt_blk_lock(void) {
+    while (__atomic_exchange_n(&rt_blk_lk, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&rt_blk_lk, __ATOMIC_RELAXED)) __asm__ __volatile__("pause");
+}
+static void rt_blk_unlock(void) { __atomic_store_n(&rt_blk_lk, 0, __ATOMIC_RELEASE); }
+
+static uint32_t WINAPI rt_blk_worker(void* arg) {
+    (void)arg;
+    for (;;) {
+        WaitForSingleObject(rt_blk_sem, 0xffffffff);
+        rt_blk_lock();
+        rt_blkjob* j = rt_blkq;
+        if (j) {
+            rt_blkq = j->next;
+            if (!rt_blkq) rt_blkq_tail = 0;
+        }
+        rt_blk_unlock();
+        if (!j) continue;
+        j->fn(j->a);
+        j->err = rt_errno;
+        __atomic_store_n(&j->done, true, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+static void rt_blk_start(void) {
+    const char* e = getenv("LXL_HELPERS");
+    int n = e && *e ? atoi(e) : 4;
+    if (n < 1) n = 1;
+    if (n > 64) n = 64;
+    rt_blk_n = -1;
+    rt_blk_sem = CreateSemaphoreW(0, 0, 0x7fffffff, 0);
+    if (!rt_blk_sem) return;
+    int k = 0;
+    for (; k < n; k++) if (!CreateThread(0, 0, rt_blk_worker, 0, 0, 0)) break;
+    rt_blk_n = k > 0 ? k : -1;
+}
+void rt_blocking(rt_dfn fn, void* a, const char* w) {
+    rt_nopark(w);
+    if (!rt_rq_head && !rt_nheap && !rt_sock_busy()) { fn(a); return; }
+    if (!rt_blk_n) rt_blk_start();
+    if (rt_blk_n < 0) { fn(a); return; }
+    rt_blkjob j;
+    memset(&j, 0, sizeof j);
+    j.fn = fn; j.a = a;
+    rt_blk_lock();
+    if (rt_blkq_tail) rt_blkq_tail->next = &j; else rt_blkq = &j;
+    rt_blkq_tail = &j;
+    rt_blk_unlock();
+    ReleaseSemaphore(rt_blk_sem, 1, 0);
+    while (!__atomic_load_n(&j.done, __ATOMIC_ACQUIRE)) rt_park_until(false, rt_after(1), w);
+    rt_errno = j.err;
+}
 static void rt_cancel(rt_task* t) {
     if (t->promise || t->state == RT_DONE || t->cancelled) return;
     t->cancelled = true;
@@ -2636,8 +2737,10 @@ int64_t lxllib_task_yield(const char* w) {
 int64_t lxllib_task_cancelled(void) { return rt_cur->cancelled; }
 int64_t lxllib_task_stack_left(void) {
     char* sp = (char*)__builtin_frame_address(0);
+    char* limit = rt_teb_limit();           /* the running task's stack's low end, or main's */
+    if (limit) return (int64_t)(sp - limit);
     if (rt_cur->stk) return (int64_t)(sp - (rt_cur->stk + RT_GUARD));
-    return RT_STACK / 4;                    /* the root task: main's own stack, unknown here */
+    return RT_STACK / 4;
 }
 int64_t lxllib_task_check(const char* w) {
     rt_nopark(w);
