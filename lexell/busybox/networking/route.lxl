@@ -1,0 +1,547 @@
+// route: show or edit the kernel routing tables (networking/route.c, from net-tools).
+// FEATURE_IPV6 is on.
+// applet: route
+
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/inet_common"
+import "../libbb/num"
+import "../libbb/sys"
+import "../libbb/xconnect"
+import "../libbb/xio"
+import "ffi"
+import "strings"
+
+const RTF_UP: int = 0x0001
+const RTF_GATEWAY: int = 0x0002
+const RTF_HOST: int = 0x0004
+const RTF_REINSTATE: int = 0x0008
+const RTF_DYNAMIC: int = 0x0010
+const RTF_MODIFIED: int = 0x0020
+const RTF_MSS: int = 0x0040
+const RTF_WINDOW: int = 0x0080
+const RTF_IRTT: int = 0x0100
+const RTF_REJECT: int = 0x0200
+const RTF_DEFAULT: int = 0x00010000
+const RTF_ADDRCONF: int = 0x00040000
+const RTF_NONEXTHOP: int = 0x00200000
+const RTF_CACHE: int = 0x01000000
+
+const SIOCADDRT: int = 0x890b
+const SIOCDELRT: int = 0x890c
+const SIOCGIFINDEX: int = 0x8933
+
+const RTACTION_ADD: int = 1
+const RTACTION_DEL: int = 2
+
+const NET_FLAG: int = 1
+const HOST_FLAG: int = 2
+
+const KW_TAKES_ARG: int = 16
+const KW_IPVx_METRIC: int = 16
+const KW_IPVx_NETMASK: int = 17
+const KW_IPVx_GATEWAY: int = 18
+const KW_IPVx_MSS: int = 19
+const KW_IPVx_WINDOW: int = 20
+const KW_IPVx_IRTT: int = 21
+const KW_IPVx_DEVICE: int = 22
+const KW_IPVx_FLAG_ONLY: int = 32
+const KW_IPVx_MOD: int = 33
+const KW_IPVx_DYN: int = 34
+
+type Kw = record { code: int; name: str }
+
+fn tblHashNetHost(): []Kw { return [Kw{code: 1, name: "#net"}, Kw{code: 2, name: "#host"}] }
+fn tblVerb(): []Kw { return [Kw{code: 1, name: "add"}, Kw{code: 2, name: "del"}, Kw{code: 2, name: "delete"}] }
+fn tblIpvx(): []Kw {
+    return [Kw{code: 16, name: "metric"}, Kw{code: 17, name: "netmask"}, Kw{code: 18, name: "gw"},
+        Kw{code: 18, name: "gateway"}, Kw{code: 19, name: "mss"}, Kw{code: 20, name: "window"},
+        Kw{code: 21, name: "irtt"}, Kw{code: 22, name: "dev"}, Kw{code: 22, name: "device"},
+        Kw{code: 32, name: "reject"}, Kw{code: 33, name: "mod"}, Kw{code: 34, name: "dyn"},
+        Kw{code: 35, name: "reinstate"}]
+}
+fn flagsIpvx(): []int { return [RTF_REJECT, RTF_MODIFIED, RTF_DYNAMIC, RTF_REINSTATE] }
+
+// kw_lookup: the code of the keyword at args[pos] (0 if none); pos moves past it and its argument.
+fn kwLookup(tbl: &[]Kw, args: &[]str, pos: mut &int): int {
+    if pos < len(args) {
+        for k in tbl {
+            if k.name == args[pos] {                   // Found a match.
+                pos += 1
+                if k.code & KW_TAKES_ARG != 0 {
+                    if pos >= len(args) { bb.showUsage() }          // No more args!
+                    pos += 1                           // Calling routine will use args[-1].
+                }
+                return k.code
+            }
+        }
+    }
+    return 0
+}
+
+fn put(b: mut &[byte], at: int, v: int, n: int) {
+    for i in 0..n { b[at + i] = byte((v >> (8 * i)) & 255) }
+}
+
+fn get32(b: &[byte], at: int): int {
+    return int(b[at]) | (int(b[at + 1]) << 8) | (int(b[at + 2]) << 16) | (int(b[at + 3]) << 24)
+}
+
+fn strIndex(s: &str, c: byte): int {
+    for i in 0..len(s) { if s[i] == c { return i } }
+    return -1
+}
+
+// Add or delete a route, depending on action.
+fn inetSetroute(action: int, args: &[]str, startPos: int) {
+    var pos = startPos
+    var rt = ffi.alloc(120)                      // struct rtentry
+    var netmask = ""
+    var haveNetmask = false
+    var devName = ""
+    var haveDev = false
+
+    // Grab the -net or -host options.  Remember they were transformed.
+    let xflag = kwLookup(&tblHashNetHost(), args, mut &pos)
+
+    // If we did grab -net or -host, make sure we still have an arg left.
+    if pos >= len(args) { bb.showUsage() }
+
+    var dst = inet_common.newSockaddrIn()
+    var genmask: []byte = array(16, byte(0))
+    var gateway: []byte = array(16, byte(0))
+    var flags = 0
+    var isnet = 0
+    var metric = 0
+    var mss = 0
+    var window = 0
+    var irtt = 0
+    {
+        var target = args[pos].clone()
+        pos += 1
+        let prefix = strIndex(&target, '/')
+        if prefix >= 0 {
+            let prefixLen = num.xatoulRange(target[prefix + 1..len(target)], 0, 32)
+            let m = (~(0xffffffff >> prefixLen)) & 0xffffffff
+            genmask[4] = byte((m >> 24) & 255)           // htonl
+            genmask[5] = byte((m >> 16) & 255)
+            genmask[6] = byte((m >> 8) & 255)
+            genmask[7] = byte(m & 255)
+            genmask[0] = 2                               // AF_INET
+            target = target[0..prefix].clone()
+        } else {
+            // Default netmask.
+            netmask = "default"
+            haveNetmask = true
+        }
+        // Prefer hostname lookup if -host flag (xflag==1) was given.
+        let r = inet_common.inetResolve(&target, (xflag & HOST_FLAG) != 0)
+        isnet = r.rc
+        dst = r.sa.clone()
+        if isnet < 0 { bb.errorMsgAndDie("resolving " + target) }
+    }
+
+    if xflag != 0 { isnet = xflag & NET_FLAG }         // Reinit isnet if -net or -host was specified.
+
+    // Fill in the other fields.
+    flags = if isnet != 0 { RTF_UP } else { RTF_UP | RTF_HOST }
+
+    while pos < len(args) {
+        let k = kwLookup(&tblIpvx(), args, mut &pos)
+        let argsM1 = if pos > 0 { args[pos - 1].clone() } else { "" }
+
+        if k & KW_IPVx_FLAG_ONLY != 0 {
+            flags |= flagsIpvx()[k & 3]
+            continue
+        }
+
+        if k == KW_IPVx_METRIC {
+            metric = num.xatoul(&argsM1) + 1
+            continue
+        }
+
+        if k == KW_IPVx_NETMASK {
+            if get32(&genmask, 4) != 0 { bb.showUsage() }
+            netmask = argsM1.clone()
+            haveNetmask = true
+            let r = inet_common.inetResolve(&netmask, false)
+            if r.rc < 0 { bb.errorMsgAndDie("resolving " + netmask) }
+            genmask = r.sa.clone()
+            continue
+        }
+
+        if k == KW_IPVx_GATEWAY {
+            if flags & RTF_GATEWAY != 0 { bb.showUsage() }
+            let r = inet_common.inetResolve(&argsM1, true)
+            gateway = r.sa.clone()
+            flags |= RTF_GATEWAY
+            if r.rc != 0 {
+                if r.rc < 0 { bb.errorMsgAndDie("resolving " + argsM1) }
+                bb.errorMsgAndDie("gateway " + argsM1 + " is a NETWORK")
+            }
+            continue
+        }
+
+        if k == KW_IPVx_MSS {                          // Check valid MSS bounds.
+            flags |= RTF_MSS
+            mss = num.xatoulRange(&argsM1, 64, 32768)
+            continue
+        }
+
+        if k == KW_IPVx_WINDOW {                       // Check valid window bounds.
+            flags |= RTF_WINDOW
+            window = num.xatoulRange(&argsM1, 128, 0x7fffffff)
+            continue
+        }
+
+        if k == KW_IPVx_IRTT {
+            flags |= RTF_IRTT
+            irtt = num.xatoul(&argsM1)                 // * (bb_clk_tck() / 100) == 1
+            continue
+        }
+
+        // Device is special in that it can be the last arg specified
+        // and doesn't require the dev/device keyword in that case.
+        if !haveDev {
+            var take = k == KW_IPVx_DEVICE
+            if !take && k == 0 {
+                pos += 1
+                take = pos >= len(args)
+            }
+            if take {
+                // Don't use argsM1 here since args may have changed!
+                devName = args[pos - 1].clone()
+                haveDev = true
+                continue
+            }
+        }
+
+        // Nothing matched.
+        bb.showUsage()
+    }
+
+    if flags & RTF_REJECT != 0 && !haveDev {
+        devName = "lo"
+        haveDev = true
+    }
+
+    // sanity checks..
+    if get32(&genmask, 4) != 0 {
+        // mask_in_addr is the network order word as the host loads it
+        let wire = get32(&genmask, 4)
+        let hostOrder = ((wire & 0xff) << 24) | ((wire & 0xff00) << 8) | ((wire >> 8) & 0xff00) | ((wire >> 24) & 0xff)
+        var mask = (~hostOrder) & 0xffffffff
+        if flags & RTF_HOST != 0 && mask != 0xffffffff {
+            bb.errorMsgAndDie("netmask " + hex8(mask) + " and host route conflict")
+        }
+        if (mask & (mask + 1) & 0xffffffff) != 0 || (mask & (mask + 1)) != 0 {
+            bb.errorMsgAndDie("bogus netmask " + (if haveNetmask { netmask } else { "(null)" }))
+        }
+        mask = get32(&dst, 4)
+        if (mask & ~wire & 0xffffffff) != 0 { bb.errorMsgAndDie("netmask and route address conflict") }
+    }
+
+    // Fill out netmask if still unset
+    if action == RTACTION_ADD && flags & RTF_HOST != 0 {
+        genmask[4] = 0xff
+        genmask[5] = 0xff
+        genmask[6] = 0xff
+        genmask[7] = 0xff
+    }
+
+    // build the struct rtentry
+    for i in 0..16 {
+        rt.set(8 + i, dst[i])
+        rt.set(24 + i, gateway[i])
+        rt.set(40 + i, genmask[i])
+    }
+    var raw: []byte = array(120, byte(0))
+    put(mut &raw, 56, flags, 2)
+    put(mut &raw, 80, metric, 2)
+    put(mut &raw, 96, mss, 8)
+    put(mut &raw, 104, window, 8)
+    put(mut &raw, 112, irtt, 2)
+    for i in 0..120 {
+        if i < 8 || (i >= 8 && i < 56) { continue }
+        rt.set(i, raw[i])
+    }
+    var devMem = ffi.cstr(&devName)
+    if haveDev { rt.setPtr(11, devMem.ptr()) }           // rt_dev at 88
+
+    // Create a socket to the INET kernel.
+    let skfd = xconnect.xsocket(2, sys.SOCK_DGRAM, 0)
+    let req = if action == RTACTION_ADD { SIOCADDRT } else { SIOCDELRT }
+    if sys.ioctlMem(skfd, req, rt.ptr()) < 0 {
+        bb.perrorMsgAndDie(if action == RTACTION_ADD { "SIOCADDRT" } else { "SIOCDELRT" })
+    }
+    sys.close(skfd)
+}
+
+fn hex8(v: int): str {
+    let d = "0123456789abcdef"
+    var s = ""
+    var i = 28
+    while i >= 0 {
+        s.addByte(d.bytes()[(v >> i) & 15])
+        i -= 4
+    }
+    return s
+}
+
+fn inet6Setroute(action: int, args: &[]str, startPos: int) {
+    var pos = startPos
+    // We know args isn't NULL from the check in route_main.
+    var target = args[pos].clone()
+    pos += 1
+    var prefixLen = 0
+    var sa6: []byte = array(28, byte(0))
+
+    if target == "default" {
+        prefixLen = 0
+    } else {
+        let cp = strIndex(&target, '/')
+        if cp >= 0 {
+            prefixLen = num.xatoulRange(target[cp + 1..len(target)], 0, 128)
+            target = target[0..cp].clone()
+        } else {
+            prefixLen = 128
+        }
+        match inet_common.inet6Resolve(&target) {
+            Some(s) { sa6 = s }
+            None { bb.errorMsgAndDie("resolving " + target) }
+        }
+    }
+
+    // struct in6_rtmsg
+    var rt: []byte = array(80, byte(0))
+    for i in 0..16 { rt[i] = sa6[8 + i] }
+    put(mut &rt, 52, prefixLen, 2)                     // rtmsg_dst_len
+    var flags = if prefixLen == 128 { RTF_UP | RTF_HOST } else { RTF_UP }
+    var metric = 1
+    var devname = ""
+    var haveDev = false
+
+    while pos < len(args) {
+        let k = kwLookup(&tblIpvx(), args, mut &pos)
+        let argsM1 = if pos > 0 { args[pos - 1].clone() } else { "" }
+
+        if k == KW_IPVx_MOD || k == KW_IPVx_DYN {
+            flags |= flagsIpvx()[k & 3]
+            continue
+        }
+
+        if k == KW_IPVx_METRIC {
+            metric = num.xatoul(&argsM1)
+            continue
+        }
+
+        if k == KW_IPVx_GATEWAY {
+            if flags & RTF_GATEWAY != 0 { bb.showUsage() }
+            match inet_common.inet6Resolve(&argsM1) {
+                Some(s) { for i in 0..16 { rt[32 + i] = s[8 + i] } }
+                None { bb.errorMsgAndDie("resolving " + argsM1) }
+            }
+            flags |= RTF_GATEWAY
+            continue
+        }
+
+        // Device is special in that it can be the last arg specified
+        // and doesn't require the dev/device keyword in that case.
+        if !haveDev {
+            var take = k == KW_IPVx_DEVICE
+            if !take && k == 0 {
+                pos += 1
+                take = pos >= len(args)
+            }
+            if take {
+                devname = args[pos - 1].clone()
+                haveDev = true
+                continue
+            }
+        }
+
+        // Nothing matched.
+        bb.showUsage()
+    }
+    put(mut &rt, 56, metric, 4)
+    put(mut &rt, 72, flags, 4)
+
+    // Create a socket to the INET6 kernel.
+    let skfd = xconnect.xsocket(10, sys.SOCK_DGRAM, 0)
+
+    if haveDev {
+        var ifr = xio.ifreqNamed(&devname)
+        xio.xioctl(skfd, SIOCGIFINDEX, mut &ifr, "SIOCGIFINDEX")
+        for i in 0..4 { rt[76 + i] = ifr[16 + i] }
+    }
+
+    // Tell the kernel to accept this route.
+    let req = if action == RTACTION_ADD { SIOCADDRT } else { SIOCDELRT }
+    xio.xioctl(skfd, req, mut &rt, if action == RTACTION_ADD { "SIOCADDRT" } else { "SIOCDELRT" })
+    sys.close(skfd)
+}
+
+fn setFlags(flags: int): str {
+    let chars = "UGHRDMDAC!n"
+    let vals = [RTF_UP, RTF_GATEWAY, RTF_HOST, RTF_REINSTATE, RTF_DYNAMIC, RTF_MODIFIED, RTF_DEFAULT, RTF_ADDRCONF, RTF_CACHE, RTF_REJECT, RTF_NONEXTHOP]
+    var s = ""
+    for i in 0..len(vals) { if flags & vals[i] != 0 { s.addByte(chars.bytes()[i]) } }
+    return s
+}
+
+fn padRight(s: &str, w: int): str {
+    var r = s.clone()
+    while len(r) < w { r += " " }
+    return r
+}
+fn padLeft(s: &str, w: int): str {
+    var r = s.clone()
+    while len(r) < w { r = " " + r }
+    return r
+}
+fn trunc15(s: &str): str { return if len(s) > 15 { s[0..15].clone() } else { s.clone() } }
+
+fn parseHex(s: &str): int {
+    var v = 0
+    var p = 0
+    if len(s) > 1 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') { p = 2 }
+    while p < len(s) {
+        let c = s[p]
+        var d = -1
+        if c >= '0' && c <= '9' { d = int(c) - int('0') }
+        else if c >= 'a' && c <= 'f' { d = int(c) - int('a') + 10 }
+        else if c >= 'A' && c <= 'F' { d = int(c) - int('A') + 10 }
+        if d < 0 { break }
+        v = v * 16 + d
+        p += 1
+    }
+    return v
+}
+
+fn s32(v: int): int {
+    let x = v & 0xffffffff
+    return if x >= 0x80000000 { x - 0x100000000 } else { x }
+}
+
+fn sin4(nip: int): []byte {
+    var sa = inet_common.newSockaddrIn()
+    for i in 0..4 { sa[4 + i] = byte((nip >> (8 * i)) & 255) }
+    return sa
+}
+
+// also used in netstat
+pub fn displayRoutes(noresolve: int, netstatfmt: bool) {
+    var fp = xio.xfopenForRead("/proc/net/route")
+    var out = "Kernel IP routing table\nDestination     Gateway         Genmask         Flags " +
+        (if netstatfmt { "  MSS Window  irtt" } else { "Metric Ref    Use" }) + " Iface\n"
+    let text = fp.readAll()
+    bb.out(out)
+    if len(text) == 0 { return }
+    let lines = strings.split(&text, "\n")
+    // Skip the first line.
+    for li in 1..len(lines) {
+        let t = strings.fields(lines[li])
+        if len(t) == 0 && li == len(lines) - 1 { break }
+        if len(t) < 11 { bb.perrorMsgAndDie("read error") }
+        let devname = t[0]
+        let d = parseHex(t[1])
+        let g = parseHex(t[2])
+        let flgs = parseHex(t[3])
+        let refc = num.atol(t[4])
+        let use = num.atol(t[5])
+        let metric = num.atol(t[6])
+        let m = parseHex(t[7])
+        let mtu = num.atol(t[8])
+        let win = num.atol(t[9])
+        let ir = num.atol(t[10])
+        if flgs & RTF_UP == 0 { continue }           // Skip interfaces that are down.
+
+        var flags = setFlags(flgs & 0x3f)
+        if flgs & RTF_REJECT != 0 {
+            var f2 = "!"
+            if len(flags) > 1 { f2 += flags[1..len(flags)] }
+            flags = f2
+        }
+        let netm = m & 0xffffffff
+        let sdest = match inet_common.inetRresolve(&sin4(d), noresolve | 0x8000, netm) { Some(s) { s } None { "" } }
+        let sgw = match inet_common.inetRresolve(&sin4(g), noresolve | 0x4000, netm) { Some(s) { s } None { "" } }
+        let mask = sin4(m)
+        var line = padRight(&trunc15(&sdest), 15) + " " + padRight(&trunc15(&sgw), 15) + " " +
+            padRight(&(mask[4].toStr() + "." + mask[5].toStr() + "." + mask[6].toStr() + "." + mask[7].toStr()), 16) + padRight(&flags, 6)
+        if netstatfmt {
+            line += padLeft(&mtu.toStr(), 5) + " " + padRight(&win.toStr(), 5) + " " + padLeft(&ir.toStr(), 6) + " " + devname + "\n"
+        } else {
+            line += padRight(&metric.toStr(), 6) + " " + padRight(&refc.toStr(), 2) + " " + padLeft(&use.toStr(), 7) + " " + devname + "\n"
+        }
+        bb.out(line)
+    }
+}
+
+fn inet6Displayroutes() {
+    var fp = xio.xfopenForRead("/proc/net/ipv6_route")
+    bb.out("Kernel IPv6 routing table\n" + padRight("Destination", 44) + padRight("Next Hop", 40) + "Flags Metric Ref    Use Iface\n")
+    let text = fp.readAll()
+    for l in strings.split(&text, "\n") {
+        let t = strings.fields(l)
+        if len(t) == 0 { continue }
+        if len(t) < 10 || len(t[0]) != 32 || len(t[4]) != 32 { bb.perrorMsgAndDie("read error") }
+        let prefixLen = parseHex(t[1])
+        let metric = s32(parseHex(t[5]))
+        let refcnt = s32(parseHex(t[6]))
+        let use = s32(parseHex(t[7]))
+        let iflags = parseHex(t[8])
+        let iface = t[9]
+        let flags = setFlags(iflags & (RTF_UP | RTF_GATEWAY | RTF_HOST | RTF_DEFAULT | RTF_ADDRCONF | RTF_CACHE | RTF_REJECT | RTF_NONEXTHOP))
+        var names: []str = []
+        for which in 0..2 {
+            var h = t[0].clone()
+            if which == 1 { h = t[4].clone() }
+            var groups = ""
+            for i in 0..8 {
+                if i > 0 { groups += ":" }
+                groups += h[i * 4..i * 4 + 4]
+            }
+            var sa: []byte = array(28, byte(0))
+            sa[0] = 10
+            match sys.inetPton(10, &groups) { Some(a) { for i in 0..16 { sa[8 + i] = a[i] } } None {} }
+            append(mut &names, match inet_common.inet6Rresolve(&sa, 0x0fff) { Some(s) { s } None { "" } })
+        }
+        let addr6 = names[0] + "/" + prefixLen.toStr()
+        bb.out(padRight(&addr6, 43) + " " + padRight(&names[1], 39) + " " + padRight(&flags, 5) + " " + padRight(&metric.toStr(), 6) + " " +
+            padRight(&refcnt.toStr(), 2) + " " + padLeft(&use.toStr(), 7) + " " + padRight(&iface, 8) + "\n")
+    }
+}
+
+const ROUTE_OPT_n: int = 0x02
+const ROUTE_OPT_e: int = 0x04
+
+pub fn main(argvIn: []str): int {
+    var argv = argvIn
+    // First, remap '-net' and '-host' to avoid getopt problems.
+    for i in 1..len(argv) {
+        if argv[i] == "-net" || argv[i] == "-host" { argv[i] = "#" + argv[i][1..len(argv[i])] }
+    }
+
+    let o = getopt.getopt32(&argv, "A:ne")
+    var inet6 = false
+    if o.on('A') && o.arg('A') != "inet" {
+        if o.arg('A') == "inet6" { inet6 = true } else { bb.showUsage() }       // Set flag for ipv6.
+    }
+
+    let rest = o.argv.clone()
+    // No more args means display the routing table.
+    if len(rest) == 0 {
+        let noresolve = if o.flags & ROUTE_OPT_n != 0 { 0x0fff } else { 0 }
+        if inet6 { inet6Displayroutes() } else { displayRoutes(noresolve, o.flags & ROUTE_OPT_e != 0) }
+        bb.flushAll()
+        return 0
+    }
+
+    // Check verb.  At the moment, must be add, del, or delete.
+    var pos = 0
+    let what = kwLookup(&tblVerb(), &rest, mut &pos)
+    if what == 0 || pos >= len(rest) { bb.showUsage() }       // Unknown verb or no more args.
+
+    if inet6 { inet6Setroute(what, &rest, pos) } else { inetSetroute(what, &rest, pos) }
+    return 0
+}
