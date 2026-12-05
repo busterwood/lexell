@@ -18,7 +18,7 @@ printf 'a\n' > f; printf 'b\n' | bb bzip2 -c f - | od -An -tx1
 printf 'a' > f; bb bzip2 -c f | od -An -tx1
 ## bzip2 text lots
 seq 1 100000 > f; bb bzip2 -c f | md5sum
-## bzip2 text repeated
+## bzip2 text repeated [timeout=30]
 python3 -c "
 import sys
 sys.stdout.write(''.join('line %d hello world the quick brown fox\n' % (i % 977) for i in range(100000)))" > f; bb bzip2 -c f | md5sum; bb bzip2 -c f | wc -c

@@ -10,7 +10,7 @@
 # the port lists (busybox --list) are run unless APPLETs are named.
 # Run inside a memory-capped systemd scope (see memcap_scope in difftest.py).
 if [ "${BB_MEMCAP:-}" != 0 ] && [ "${BB_MEMCAP:-}" != scoped ] && command -v systemd-run >/dev/null; then
-    BB_MEMCAP=scoped exec systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=2G "$0" "$@"
+    BB_MEMCAP=scoped exec systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=2G -p CPUWeight=20 nice -n 10 "$0" "$@"
 fi
 set -u
 REF=${BB_REF:-$HOME/Work/ref/busybox-dl/busybox}

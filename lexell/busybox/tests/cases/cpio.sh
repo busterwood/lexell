@@ -65,13 +65,13 @@ printf 'a\n' > a; printf 'a\n' | bb cpio -o -H newc > /dev/full; echo "rc=$?"
 ## cpio -t lists
 mkdir d; printf 'hello\n' > d/a; touch -d '2001-02-03 04:05:06' d d/a; printf 'd\nd/a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; bb cpio -t < t.cpio 2>&1
 ## cpio -t prints the blocks count
-printf 'a\n' > a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; bb cpio -t < t.cpio
+printf 'a\n' > a; touch -d '2001-02-03 04:05:06' a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; bb cpio -t < t.cpio
 ## cpio -t --quiet
-printf 'a\n' > a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; bb cpio -t --quiet < t.cpio
+printf 'a\n' > a; touch -d '2001-02-03 04:05:06' a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; bb cpio -t --quiet < t.cpio
 ## cpio -tv long list
 mkdir d; printf 'hello\n' > d/a; ln -s a d/l; touch -d '2001-02-03 04:05:06' d d/a; touch -h -d '2001-02-03 04:05:06' d/l; printf 'd\nd/a\nd/l\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; bb cpio -tv < t.cpio 2>&1
 ## cpio -t -F archive
-printf 'a\n' > a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; bb cpio -t -F t.cpio; bb cpio -t --file t.cpio
+printf 'a\n' > a; touch -d '2001-02-03 04:05:06' a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; bb cpio -t -F t.cpio; bb cpio -t --file t.cpio
 ## cpio -t missing -F file
 bb cpio -t -F nofile.cpio; echo "rc=$?"
 ## cpio -t selected members
@@ -129,19 +129,19 @@ printf '07070100000000' > t.cpio; bb cpio -it < t.cpio; echo "rc=$?"
 ## cpio -i empty input
 : > t.cpio; bb cpio -it < t.cpio; echo "rc=$?"
 ## cpio -i damaged header
-printf 'a\n' > a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; printf 'G' | dd of=t.cpio bs=1 seek=10 conv=notrunc 2>/dev/null; bb cpio -it < t.cpio; echo "rc=$?"
+printf 'a\n' > a; touch -d '2001-02-03 04:05:06' a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; printf 'G' | dd of=t.cpio bs=1 seek=10 conv=notrunc 2>/dev/null; bb cpio -it < t.cpio; echo "rc=$?"
 ## cpio -i header with spaces in a field
-printf 'a\n' > a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; printf ' ' | dd of=t.cpio bs=1 seek=6 conv=notrunc 2>/dev/null; bb cpio -it < t.cpio; echo "rc=$?"
+printf 'a\n' > a; touch -d '2001-02-03 04:05:06' a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; printf ' ' | dd of=t.cpio bs=1 seek=6 conv=notrunc 2>/dev/null; bb cpio -it < t.cpio; echo "rc=$?"
 ## cpio -i header with a sign in a field
-printf 'a\n' > a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; printf '+' | dd of=t.cpio bs=1 seek=6 conv=notrunc 2>/dev/null; bb cpio -it < t.cpio; echo "rc=$?"
+printf 'a\n' > a; touch -d '2001-02-03 04:05:06' a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; printf '+' | dd of=t.cpio bs=1 seek=6 conv=notrunc 2>/dev/null; bb cpio -it < t.cpio; echo "rc=$?"
 ## cpio -i header with a 0x prefix
-printf 'a\n' > a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; printf '0x' | dd of=t.cpio bs=1 seek=6 conv=notrunc 2>/dev/null; bb cpio -it < t.cpio; echo "rc=$?"
+printf 'a\n' > a; touch -d '2001-02-03 04:05:06' a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; printf '0x' | dd of=t.cpio bs=1 seek=6 conv=notrunc 2>/dev/null; bb cpio -it < t.cpio; echo "rc=$?"
 ## cpio -i truncated in the data
 seq 1 1000 > a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; head -c 500 t.cpio > u.cpio; bb cpio -it < u.cpio; echo "rc=$?"; bb cpio -i < u.cpio; echo "rc=$?"
 ## cpio -i truncated in the name
-printf 'a\n' > a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; head -c 111 t.cpio > u.cpio; bb cpio -it < u.cpio; echo "rc=$?"
+printf 'a\n' > a; touch -d '2001-02-03 04:05:06' a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; head -c 111 t.cpio > u.cpio; bb cpio -it < u.cpio; echo "rc=$?"
 ## cpio -i trailing garbage after the trailer
-printf 'a\n' > a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; printf 'garbage' >> t.cpio; bb cpio -it < t.cpio; echo "rc=$?"
+printf 'a\n' > a; touch -d '2001-02-03 04:05:06' a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; printf 'garbage' >> t.cpio; bb cpio -it < t.cpio; echo "rc=$?"
 ## cpio -i without trailer
 printf 'a\n' > a; printf 'a\n' | bb cpio -o -H newc --renumber-inodes > full.cpio; head -c 116 full.cpio > t.cpio; bb cpio -t < t.cpio; echo "rc=$?"
 ## cpio -i leading slash is removed
@@ -192,7 +192,7 @@ open('t.cpio', 'wb').write(h + h2)
 PY
 bb cpio -itv < t.cpio; bb cpio -i < t.cpio; ls
 ## cpio -R on extract (non root only the mode)
-printf 'a\n' > a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; rm a; bb cpio -i -R 0 < t.cpio 2>&1; echo "rc=$?"; ls
+printf 'a\n' > a; touch -d '2001-02-03 04:05:06' a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; rm a; bb cpio -i -R 0 < t.cpio 2>&1; echo "rc=$?"; ls
 ## cpio -tv with -R shows the owner
 printf 'a\n' > a; touch -d '2001-02-03 04:05:06' a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; bb cpio -tv -R 1234:5678 < t.cpio
 ## cpio -tv with -R group only
@@ -246,11 +246,11 @@ bb cpio --nonexistent 2>&1 | head -3
 ## cpio no action
 bb cpio < /dev/null 2>&1 | head -3; echo "rc=$?"
 ## cpio -H with extract
-printf 'a\n' > a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; bb cpio -it -H newc < t.cpio
+printf 'a\n' > a; touch -d '2001-02-03 04:05:06' a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; bb cpio -it -H newc < t.cpio
 ## cpio abbreviated long options
-printf 'a\n' > a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; bb cpio --li < t.cpio; bb cpio --ver --li < t.cpio
+printf 'a\n' > a; touch -d '2001-02-03 04:05:06' a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; bb cpio --li < t.cpio; bb cpio --ver --li < t.cpio
 ## cpio -F twice
-printf 'a\n' > a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; cp t.cpio u.cpio; bb cpio -t -F nofile -F t.cpio
+printf 'a\n' > a; touch -d '2001-02-03 04:05:06' a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; cp t.cpio u.cpio; bb cpio -t -F nofile -F t.cpio
 ## cpio 4GB check can not be produced cheaply; sparse file
 truncate -s 5G big; touch -d '2001-02-03 04:05:06' big; printf 'big\n' | bb cpio -o -H newc --renumber-inodes --ignore-devno 2>&1 | head -c 200; echo "rc=$?"
 ## cpio -o a file that shrinks cannot be tested; a directory as a regular file name
@@ -258,11 +258,11 @@ mkdir d; touch -d '2001-02-03 04:05:06' d; printf 'd\n' | bb cpio -o -H newc --r
 ## cpio -o a socket
 python3 -c "import socket; s=socket.socket(socket.AF_UNIX); s.bind('sock')"; touch -d '2001-02-03 04:05:06' sock; printf 'sock\n' | bb cpio -o -H newc --renumber-inodes --ignore-devno | od -An -c | head -8
 ## cpio -i extracts files owned by the cpio uid as non root
-printf 'a\n' > a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; rm a; bb cpio -i < t.cpio; stat -c '%u:%g' a | awk -F: -v u=$(id -u) -v g=$(id -g) '{print ($1 == u && $2 == g) ? "me" : "other"}'
+printf 'a\n' > a; touch -d '2001-02-03 04:05:06' a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; rm a; bb cpio -i < t.cpio; stat -c '%u:%g' a | awk -F: -v u=$(id -u) -v g=$(id -g) '{print ($1 == u && $2 == g) ? "me" : "other"}'
 ## cpio -i as root restores owner [root]
 printf 'a\n' > a; chown 1234:5678 a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; rm a; bb cpio -i < t.cpio; stat -c '%u:%g' a
 ## cpio -i as root with -R [root]
-printf 'a\n' > a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; rm a; bb cpio -i -R 99:98 < t.cpio; stat -c '%u:%g' a
+printf 'a\n' > a; touch -d '2001-02-03 04:05:06' a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; rm a; bb cpio -i -R 99:98 < t.cpio; stat -c '%u:%g' a
 ## cpio -i setuid bits [root]
 printf 'a\n' > a; chmod 4755 a; printf 'a\n' | command cpio -o -H newc --reproducible 2>/dev/null > t.cpio; rm a; bb cpio -i < t.cpio; stat -c '%a' a
 ## cpio -i device nodes [root]

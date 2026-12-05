@@ -26,14 +26,19 @@ on the title line, in brackets:
     ## title [skip]       recorded but not run (say why in the title)
     ## title [timeout=N]  seconds before the block is killed (default 10)
     ## title [root]       run under `unshare -r` (uid 0 in a user namespace)
+    ## title [noretry]    do not retry a failure (see below)
 
 Normalised before comparing: the BusyBox banner line, the links directory
 (LINKS), the case directory (CASE).
 
+A failing case is run once more from the start of a fresh second: files a
+case makes carry the current time, so the sides differ when a second
+boundary falls between them.
+
 The reference is $BB_REF/busybox (default ~/Work/ref/busybox-dl/busybox).
 Exit status 0 when every case matches; failures print a diff.
 """
-import argparse, concurrent.futures as cf, difflib, hashlib, os, re, shutil, stat, subprocess, sys, tempfile
+import argparse, concurrent.futures as cf, difflib, hashlib, os, re, shutil, stat, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CASES = os.path.join(HERE, 'cases')
@@ -80,18 +85,40 @@ def memcap_scope():
     if os.environ.get('BB_MEMCAP') in ('0', 'scoped') or not shutil.which('systemd-run'):
         return
     os.environ['BB_MEMCAP'] = 'scoped'
-    cmd = ['systemd-run', '--user', '--scope', '-q', '-p', 'MemoryMax=16G', '-p', 'MemorySwapMax=2G',
+    cmd = ['systemd-run', '--user', '--scope', '-q', '-p', 'MemoryMax=16G', '-p', 'MemorySwapMax=2G', '-p', 'CPUWeight=20',
            sys.executable] + sys.argv
     try:
         os.execvp(cmd[0], cmd)
     except OSError:
         pass
 
+def kill_group(pgid):
+    try:
+        os.killpg(pgid, 9)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+def sweep(prefix):
+    """Kill any process still running a binary from under prefix (the run's
+    links directories): one that left its group with setsid."""
+    me = os.getpid()
+    for d in os.listdir('/proc'):
+        if not d.isdigit() or int(d) == me:
+            continue
+        try:
+            with open('/proc/%s/cmdline' % d, 'rb') as f:
+                a0 = f.read().split(b'\0', 1)[0].decode('utf-8', 'replace')
+            if a0.startswith(prefix):
+                os.kill(int(d), 9)
+        except (OSError, ValueError):
+            pass
+
 def limit_case():
     """preexec_fn: cap a case's address space so a runaway fails instead of
     filling RAM and swap (systemd-oomd then kills the whole terminal scope)."""
     import resource
     resource.setrlimit(resource.RLIMIT_AS, (CASE_AS_LIMIT, CASE_AS_LIMIT))
+    os.nice(10)  # share the machine: tests yield to interactive work
 
 HASH_BLOCK = 1 << 16
 HASH_BUDGET = 256 << 20
@@ -138,14 +165,21 @@ def tree(root, mtime):
         for n in sorted(dns + fns):
             p = os.path.join(dp, n)
             rel = os.path.relpath(p, root)
-            st = os.lstat(p)
+            try:
+                st = os.lstat(p)
+            except PermissionError:
+                out.append('%s unsearchable' % rel)
+                continue
             m = stat.S_IMODE(st.st_mode)
             if stat.S_ISLNK(st.st_mode):
                 out.append('%s -> %s' % (rel, os.readlink(p)))
             elif stat.S_ISDIR(st.st_mode):
                 out.append('%s/ %o' % (rel, m) + (' t=%d' % st.st_mtime if mtime else ''))
             elif stat.S_ISREG(st.st_mode):
-                h = file_hash(p, st.st_size)
+                try:
+                    h = file_hash(p, st.st_size)
+                except PermissionError:
+                    h = 'unreadable'
                 out.append('%s %o %d %s' % (rel, m, st.st_size, h) + (' t=%d' % st.st_mtime if mtime else '') +
                            (' nlink=%d' % st.st_nlink if st.st_nlink > 1 else ''))
             else:
@@ -169,12 +203,24 @@ def run_side(case, links, workroot, side):
     if case['opts'].get('root'):
         cmd = ['unshare', '-r'] + cmd
     t = int(case['opts'].get('timeout', 10))
+    # The case runs in its own process group; the whole group is killed when
+    # it ends or times out, so a looping or backgrounded command cannot
+    # outlive its case and spin on a CPU for hours.
+    p = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, preexec_fn=limit_case, start_new_session=True)
     try:
-        p = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=t,
-                           preexec_fn=limit_case)
-        rc, so, se = p.returncode, p.stdout, p.stderr
-    except subprocess.TimeoutExpired as e:
-        rc, so, se = 'TIMEOUT', e.stdout or b'', e.stderr or b''
+        so, se = p.communicate(timeout=t)
+        rc = p.returncode
+    except subprocess.TimeoutExpired:
+        kill_group(p.pid)
+        try:
+            so, se = p.communicate(timeout=5)
+        except subprocess.TimeoutExpired:  # a setsid'd child still holds the pipes
+            p.kill()
+            so, se = b'', b''
+        rc = 'TIMEOUT'
+    finally:
+        kill_group(p.pid)
     def norm(b):
         b = BANNER.sub(b'BusyBox BANNER multi-call binary.', b)
         b = b.replace(links.encode(), b'LINKS').replace(d.encode(), b'CASE')
@@ -188,10 +234,20 @@ def run_case(args, applet, case, refl, portl):
     with tempfile.TemporaryDirectory(prefix='bbdt.') as w:
         a = run_side(case, refl, w, 'ref')
         b = run_side(case, portl, w, 'port')
+    if a != b and not case['opts'].get('noretry'):
+        # Files a case creates carry the current time (an archive of them
+        # stores it), so the sides differ when a second boundary falls
+        # between them. Retry once from the start of a fresh second, so a
+        # fast case runs both sides within one second; a real difference
+        # still fails. [noretry] turns this off for a case.
+        time.sleep(1.0 - time.time() % 1.0 + 0.005)
+        with tempfile.TemporaryDirectory(prefix='bbdt.') as w:
+            a = run_side(case, refl, w, 'ref')
+            b = run_side(case, portl, w, 'port')
     diffs = []
     for k in ('rc', 'stdout', 'stderr', 'tree'):
         if a[k] != b[k]:
-            if isinstance(a[k], (bytes, str)):
+            if k != 'rc' and isinstance(a[k], (bytes, str)) and isinstance(b[k], (bytes, str)):
                 x = a[k].decode('utf-8', 'replace') if isinstance(a[k], bytes) else a[k]
                 y = b[k].decode('utf-8', 'replace') if isinstance(b[k], bytes) else b[k]
                 d = difflib.unified_diff(x.splitlines(), y.splitlines(), 'reference', 'port', lineterm='', n=2)
@@ -235,6 +291,7 @@ def main():
                     jobs.append(ex.submit(run_case, args, a, c, refl, portl))
             res = [j.result() for j in jobs]
     finally:
+        sweep(root + "/")
         shutil.rmtree(root, ignore_errors=True)
     counts = {'pass': 0, 'FAIL': 0, 'skip': 0}
     for st, a, t, d in res:
