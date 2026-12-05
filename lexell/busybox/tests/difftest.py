@@ -66,6 +66,71 @@ def make_links(binary, names, d):
         if not os.path.lexists(p):
             os.symlink(binary, p)
 
+# Address-space cap for every process a case runs: catches absurd allocations
+# only (the reference head -n -2147483647 reserves 16 GB it never touches);
+# gate.sh caps real memory with a cgroup (systemd-run MemoryMax).
+CASE_AS_LIMIT = 32 << 30
+
+def memcap_scope():
+    """Re-exec this script inside a transient systemd scope whose memory is
+    capped (MemoryMax 16G, swap 2G), so a runaway is killed by the kernel
+    inside the scope instead of filling RAM and swap until systemd-oomd kills
+    the whole terminal scope (and Claude Code with it). Set BB_MEMCAP=0 to
+    skip it."""
+    if os.environ.get('BB_MEMCAP') in ('0', 'scoped') or not shutil.which('systemd-run'):
+        return
+    os.environ['BB_MEMCAP'] = 'scoped'
+    cmd = ['systemd-run', '--user', '--scope', '-q', '-p', 'MemoryMax=16G', '-p', 'MemorySwapMax=2G',
+           sys.executable] + sys.argv
+    try:
+        os.execvp(cmd[0], cmd)
+    except OSError:
+        pass
+
+def limit_case():
+    """preexec_fn: cap a case's address space so a runaway fails instead of
+    filling RAM and swap (systemd-oomd then kills the whole terminal scope)."""
+    import resource
+    resource.setrlimit(resource.RLIMIT_AS, (CASE_AS_LIMIT, CASE_AS_LIMIT))
+
+HASH_BLOCK = 1 << 16
+HASH_BUDGET = 256 << 20
+
+def file_hash(p, size):
+    """Hash a regular file's content without reading it whole: only the
+    nonzero 64K blocks (by absolute offset) of its data extents, so a sparse
+    file of 9 EB apparent size (dd seek=) costs nothing, and a hole hashes the
+    same as written zeros. Reads at most HASH_BUDGET bytes; a '+' marks a
+    truncated hash."""
+    h = hashlib.sha1()
+    budget = HASH_BUDGET
+    with open(p, 'rb') as f:
+        fd = f.fileno()
+        off = 0
+        while off < size:
+            try:
+                data = os.lseek(fd, off, os.SEEK_DATA)
+                hole = os.lseek(fd, data, os.SEEK_HOLE)
+            except OSError:
+                break  # ENXIO: no data after off
+            except AttributeError:
+                data, hole = off, size
+            pos = max(data - data % HASH_BLOCK, off)
+            while pos < hole:
+                if budget <= 0:
+                    return h.hexdigest()[:12] + '+'
+                f.seek(pos)
+                b = f.read(HASH_BLOCK)  # pos is block-aligned
+                if not b:
+                    break
+                budget -= len(b)
+                if b.count(0) != len(b):
+                    h.update(b'@%d:' % pos)
+                    h.update(b)
+                pos += len(b)
+            off = max(pos, hole)
+    return h.hexdigest()[:12]
+
 def tree(root, mtime):
     out = []
     for dp, dns, fns in os.walk(root):
@@ -84,11 +149,7 @@ def tree(root, mtime):
             elif stat.S_ISDIR(st.st_mode):
                 out.append('%s/ %o' % (rel, m) + (' t=%d' % st.st_mtime if mtime else ''))
             elif stat.S_ISREG(st.st_mode):
-                try:
-                    with open(p, 'rb') as f:
-                        h = hashlib.sha1(f.read()).hexdigest()[:12]
-                except PermissionError:
-                    h = 'unreadable'
+                h = file_hash(p, st.st_size)
                 out.append('%s %o %d %s' % (rel, m, st.st_size, h) + (' t=%d' % st.st_mtime if mtime else '') +
                            (' nlink=%d' % st.st_nlink if st.st_nlink > 1 else ''))
             else:
@@ -113,7 +174,8 @@ def run_side(case, links, workroot, side):
         cmd = ['unshare', '-r'] + cmd
     t = int(case['opts'].get('timeout', 10))
     try:
-        p = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=t)
+        p = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=t,
+                           preexec_fn=limit_case)
         rc, so, se = p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired as e:
         rc, so, se = 'TIMEOUT', e.stdout or b'', e.stderr or b''
@@ -143,6 +205,8 @@ def run_case(args, applet, case, refl, portl):
     return ('pass' if not diffs else 'FAIL', applet, case['title'], '\n'.join(diffs))
 
 def main():
+    memcap_scope()
+    sys.stdout.reconfigure(errors="backslashreplace")
     ap = argparse.ArgumentParser()
     ap.add_argument('--bin', required=True, help='the port binary')
     ap.add_argument('-j', type=int, default=4)

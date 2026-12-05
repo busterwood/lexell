@@ -1,0 +1,223 @@
+// libarchive/get_header_cpio.c: newc and crc cpio headers. The hard link
+// lists are LIFO stacks in C (new entries are prepended): here the last
+// array element is the head of the list.
+
+import "../../libbb/bb"
+import "../../libbb/sys"
+import "./bb_archive" as ar
+import "./common"
+import "./data_align"
+import "./data_skip"
+
+// The sscanf of the 110 byte header. Only the pieces of C's scanf that the
+// header can reach: "%8x" (leading white space skipped, optional sign and
+// 0x prefix, at most 8 characters in all but the white space) and "%*16c".
+type Scan = record {
+    s: []byte
+    pos: int
+}
+
+fn isSpaceC(c: int): bool { return c == 32 || (c >= 9 && c <= 13) }
+
+fn hexVal(c: int): int {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    return -1
+}
+
+// "%8x": the 32 bit value, or None when no conversion could be made
+fn scanHex8(sc: mut &Scan): Option[int] {
+    let n = len(sc.s)
+    while sc.pos < n && isSpaceC(int(sc.s[sc.pos])) { sc.pos += 1 }
+    var width = 8
+    var neg = false
+    if sc.pos < n && width > 0 && (sc.s[sc.pos] == '-' || sc.s[sc.pos] == '+') {
+        neg = sc.s[sc.pos] == '-'
+        sc.pos += 1
+        width -= 1
+    }
+    // optional 0x: only taken when a hex digit follows (glibc)
+    if width >= 3 && sc.pos + 2 < n && sc.s[sc.pos] == '0' && (sc.s[sc.pos + 1] == 'x' || sc.s[sc.pos + 1] == 'X') && hexVal(int(sc.s[sc.pos + 2])) >= 0 {
+        sc.pos += 2
+        width -= 2
+    }
+    var v = 0
+    var digits = 0
+    while sc.pos < n && width > 0 && hexVal(int(sc.s[sc.pos])) >= 0 {
+        v = v * 16 + hexVal(int(sc.s[sc.pos]))
+        sc.pos += 1
+        width -= 1
+        digits += 1
+    }
+    if digits == 0 {
+        // "0x" alone: the 0 is a number
+        return None
+    }
+    if neg { v = -v }
+    return Some(v & 0xffffffff)
+}
+
+fn toInt32(v: int): int {
+    if v >= 0x80000000 { return v - 0x100000000 }
+    return v
+}
+
+fn stripLeadingSlashes(name: &str): str {
+    var p = 0
+    while p < len(name) && name[p] == '/' { p += 1 }
+    return name[p..].clone()
+}
+
+fn accepted(h: mut &ar.Handle): bool {
+    let f = h.filter
+    return f(h) == 0
+}
+
+pub fn getHeaderCpio(h: mut &ar.Handle): int {
+    data_align.dataAlign(h, 4)
+    var hdr: []byte = array(111, byte(0))
+    let got = sys.fullRead(h.srcFd, mut &hdr, 110)
+    if got == 0 { return createHardlinks(h) }
+    if got != 110 { bb.errorMsgAndDie("short read") }
+    h.offset += 110
+
+    let prefixOk = hdr[0] == '0' && hdr[1] == '7' && hdr[2] == '0' && hdr[3] == '7' && hdr[4] == '0'
+    if !prefixOk || (hdr[5] != '1' && hdr[5] != '2') {
+        bb.errorMsgAndDie("unsupported cpio format, use newc or crc")
+    }
+    hdr[110] = 0
+    var body: []byte = array(104, byte(0))
+    for k in 0..104 { body[k] = hdr[6 + k] }
+    var sc = Scan{s: body, pos: 0}
+    var vals: []int = []
+    var okCount = 0
+    for k in 0..10 {
+        if k == 7 {
+            // "%*16c": 16 characters, none of them may be missing
+            if sc.pos + 16 > len(sc.s) { break }
+            sc.pos += 16
+        }
+        match scanHex8(mut &sc) {
+            Some(v) {
+                append(mut &vals, v)
+                okCount += 1
+            }
+            None { break }
+        }
+    }
+    if okCount != 10 { bb.errorMsgAndDie("damaged cpio file") }
+    let inode = toInt32(vals[0])
+    let mode = toInt32(vals[1])
+    var uid = vals[2]
+    var gid = vals[3]
+    let nlink = toInt32(vals[4])
+    let mtime = vals[5]
+    var size = vals[6]
+    let major = toInt32(vals[7])
+    let minor = toInt32(vals[8])
+    var namesize = toInt32(vals[9])
+
+    h.fh.mode = mode
+    if h.cpioOwnerUid != -1 { uid = h.cpioOwnerUid }
+    if h.cpioOwnerGid != -1 { gid = h.cpioOwnerGid }
+    h.fh.uid = uid
+    h.fh.gid = gid
+    h.fh.mtime = mtime
+    h.fh.size = size
+
+    // Read filename
+    namesize = namesize & 0x1fff
+    let nb = ar.xread(h.srcFd, namesize)
+    var name = ar.cstr(&nb, 0, namesize)
+    if len(name) > 0 && name[0] == '/' { name = stripLeadingSlashes(&name) }
+    h.fh.name = Some(name.clone())
+    h.offset += namesize
+
+    // Skip padding before file contents
+    data_align.dataAlign(h, 4)
+
+    if name == common.CPIO_TRAILER {
+        // Why-oh-why do they put the trailer in the archive?
+        h.cpioBlocks = (h.offset + 511) >> 9
+        return createHardlinks(h)
+    }
+
+    h.fh.linkTarget = None
+    if (h.fh.mode & sys.S_IFMT) == sys.S_IFLNK {
+        h.fh.size = h.fh.size & 0x1fff
+        let lb = ar.xread(h.srcFd, h.fh.size)
+        h.fh.linkTarget = Some(ar.cstr(&lb, 0, h.fh.size))
+        h.offset += h.fh.size
+        h.fh.size = 0           // Seems to be needed
+    }
+
+    if nlink > 1 && (h.fh.mode & sys.S_IFMT) == sys.S_IFREG {
+        // Hard link: remember it
+        let nw = ar.Hardlink{inode: inode, mode: mode, mtime: mtime, uid: uid, gid: gid, name: name.clone()}
+        if size == 0 {
+            // A hard link to a file stored later: create it at the trailer
+            append(mut &h.cpioHardlinksToCreate, nw)
+            return 0
+        }
+        append(mut &h.cpioCreatedHardlinks, nw)
+    }
+
+    h.fh.device = sys.makedev(major, minor)
+    if accepted(h) {
+        let ad = h.actionData
+        ad(h)
+        let ah = h.actionHeader
+        ah(h)
+    } else {
+        // Skip past the data
+        data_skip.dataSkip(h)
+    }
+
+    h.offset += h.fh.size
+    h.fh.linkTarget = None
+    h.fh.name = None
+    return 0
+}
+
+// create_hardlinks
+fn createHardlinks(h: mut &ar.Handle): int {
+    h.fh.linkTarget = None
+    h.fh.name = None
+    while len(h.cpioHardlinksToCreate) > 0 {
+        let makeMe = h.cpioHardlinksToCreate[len(h.cpioHardlinksToCreate) - 1].clone()
+        var rest: []ar.Hardlink = []
+        for i in 0..len(h.cpioHardlinksToCreate) - 1 { append(mut &rest, h.cpioHardlinksToCreate[i].clone()) }
+        h.cpioHardlinksToCreate = rest
+        h.fh = ar.newFileHeader()
+        h.fh.mtime = makeMe.mtime
+        h.fh.name = Some(makeMe.name.clone())
+        h.fh.mode = makeMe.mode
+        h.fh.uid = makeMe.uid
+        h.fh.gid = makeMe.gid
+        // Try to find a file we can hardlink to
+        var found = false
+        var i = len(h.cpioCreatedHardlinks)
+        while i > 0 {
+            i -= 1
+            if h.cpioCreatedHardlinks[i].inode == makeMe.inode {
+                h.fh.linkTarget = Some(h.cpioCreatedHardlinks[i].name.clone())
+                if accepted(h) {
+                    let ad = h.actionData
+                    ad(h)
+                }
+                found = true
+                break
+            }
+        }
+        if found { continue }
+        // Nothing to link to: extract it (an empty file) and remember it
+        if accepted(h) {
+            let ad = h.actionData
+            ad(h)
+        }
+        append(mut &h.cpioCreatedHardlinks, makeMe)
+    }
+    h.cpioCreatedHardlinks = []
+    return 1
+}

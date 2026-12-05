@@ -1,0 +1,534 @@
+// archival/rpm.c: mini rpm applet for busybox (install, query) and rpm2cpio.
+// The package file is mapped in C; here its first mapsize bytes are read
+// into memory.
+// applet: rpm rpm2cpio=rpm2cpioMain
+
+import "../libbb/bb"
+import "../libbb/bb_pwd"
+import "../libbb/sys"
+import "../libbb/xio"
+import "./libarchive/bb_archive" as ar
+import "./libarchive/data_extract_all"
+import "./libarchive/get_header_cpio"
+import "./libarchive/init_handle"
+import "./libarchive/open_transformer"
+import "./libarchive/seek_by_read"
+
+const RPM_INT8_TYPE: int = 2
+const RPM_INT16_TYPE: int = 3
+const RPM_INT32_TYPE: int = 4
+const RPM_STRING_TYPE: int = 6
+const RPM_STRING_ARRAY_TYPE: int = 8
+const RPM_I18NSTRING_TYPE: int = 9
+
+const TAG_NAME: int = 1000
+const TAG_VERSION: int = 1001
+const TAG_RELEASE: int = 1002
+const TAG_SUMMARY: int = 1004
+const TAG_DESCRIPTION: int = 1005
+const TAG_BUILDTIME: int = 1006
+const TAG_BUILDHOST: int = 1007
+const TAG_SIZE: int = 1009
+const TAG_VENDOR: int = 1011
+const TAG_LICENSE: int = 1014
+const TAG_GROUP: int = 1016
+const TAG_URL: int = 1020
+const TAG_FILEFLAGS: int = 1037
+const TAG_FILEUSERNAME: int = 1039
+const TAG_FILEGROUPNAME: int = 1040
+const TAG_SOURCERPM: int = 1044
+const TAG_PREFIXS: int = 1098
+const TAG_DIRINDEXES: int = 1116
+const TAG_BASENAMES: int = 1117
+const TAG_DIRNAMES: int = 1118
+const TAG_PAYLOADCOMPRESSOR: int = 1125
+
+const RPMFILE_CONFIG: int = 1 << 0
+const RPMFILE_DOC: int = 1 << 1
+
+const RPM_QUERY: int = 1
+const RPM_INSTALL: int = 2
+const RPM_QUERY_INFO: int = 4
+const RPM_QUERY_PACKAGE: int = 8
+const RPM_QUERY_LIST: int = 16
+const RPM_QUERY_LIST_DOC: int = 32
+const RPM_QUERY_LIST_CONFIG: int = 64
+
+const RPM_HEADER_MAGIC_AND_VER: int = 0x8eade801
+
+// rpm_index
+type RpmIndex = record {
+    tag: int            // uint32
+    ty: int
+    offset: int
+    count: int
+}
+
+// struct globals: map, mytags, tagcount, mapsize
+type Rpm = record {
+    map: []byte
+    tags: []RpmIndex
+    mapsize: int
+    fd: int
+}
+
+fn be32(b: &[byte], at: int): int {
+    return (int(b[at]) << 24) | (int(b[at + 1]) << 16) | (int(b[at + 2]) << 8) | int(b[at + 3])
+}
+
+fn dieCorruptedData(): never { bb.errorMsgAndDie("corrupted data") }
+
+// rpm_gettags: the descriptor, positioned after the headers
+fn rpmGettags(filename: Option[str]): Rpm {
+    var fd = 0
+    var fname = bb.MSG_STANDARD_OUTPUT
+    match filename {
+        Some(f) {
+            fname = f.clone()
+            fd = xio.xopen(&f, sys.O_RDONLY)
+        }
+        None {}
+    }
+    var storepos = xio.xlseek(fd, 96, sys.SEEK_CUR)
+    var tags: []RpmIndex = []
+    var tagcount = 0
+    for pass in 0..2 {
+        let header = ar.xread(fd, 16)
+        if be32(&header, 0) != RPM_HEADER_MAGIC_AND_VER {
+            bb.errorMsgAndDie("invalid RPM header magic in '" + fname + "'")
+        }
+        var cnt = be32(&header, 8)
+        if cnt >= 0x00400000 { dieCorruptedData() }
+        storepos = (storepos + 16 + cnt * 16) & 0xffffffff
+        tagcount += cnt
+        let raw = ar.xread(fd, cnt * 16)
+        var k = 0
+        while k < cnt {
+            var tag = be32(&raw, k * 16)
+            let ty = be32(&raw, k * 16 + 4)
+            let off = (storepos + be32(&raw, k * 16 + 8)) & 0xffffffff
+            let count = be32(&raw, k * 16 + 12)
+            if pass == 0 { tag = (tag - 743) & 0xffffffff }
+            append(mut &tags, RpmIndex{tag: tag, ty: ty, offset: off, count: count})
+            k += 1
+        }
+        storepos = be32(&header, 12)
+        if pass == 0 {
+            while (storepos & 7) != 0 { storepos += 1 }
+        }
+        if storepos >= 0x04000000 { dieCorruptedData() }
+        storepos = xio.xlseek(fd, storepos, sys.SEEK_CUR) & 0xffffffff
+    }
+    // mmap_read(fd, storepos): the first storepos bytes of the file
+    var map: []byte = array(storepos, byte(0))
+    var got = 0
+    while got < storepos {
+        var chunk: []byte = array(65536, byte(0))
+        let want = if storepos - got < 65536 { storepos - got } else { 65536 }
+        let r = sys.pread(fd, mut &chunk, want, got)
+        if r <= 0 { break }
+        for i in 0..r { map[got + i] = chunk[i] }
+        got += r
+    }
+    return Rpm{map: map, tags: tags, mapsize: storepos, fd: fd}
+}
+
+// bsearch(&tag, mytags, tagcount, ...) of glibc over the (unsorted) array;
+// the comparison is the int difference (key - tag) of the C code
+fn bsearchTag(g: &Rpm, tag: int): int {
+    var l = 0
+    var u = len(g.tags)
+    while l < u {
+        let idx = (l + u) / 2
+        var d = (tag - g.tags[idx].tag) & 0xffffffff
+        if d >= 0x80000000 { d -= 0x100000000 }
+        if d < 0 {
+            u = idx
+        } else if d > 0 {
+            l = idx + 1
+        } else {
+            return idx
+        }
+    }
+    return -1
+}
+
+fn memchrNul(g: &Rpm, from: int, toEnd: int): int {
+    var i = from
+    let end = from + toEnd
+    while i < end && i < len(g.map) {
+        if g.map[i] == 0 { return i }
+        i += 1
+    }
+    // a map shorter than mapsize reads zeros
+    if end > len(g.map) && i < end { return i }
+    return -1
+}
+
+// rpm_getstr: None is NULL
+fn rpmGetstr(g: &Rpm, tag: int, itemindex: int): Option[str] {
+    let fi = bsearchTag(g, tag)
+    if fi < 0 { return None }
+    let found = g.tags[fi].clone()
+    if itemindex >= found.count { return None }
+    if found.ty == RPM_STRING_TYPE || found.ty == RPM_I18NSTRING_TYPE || found.ty == RPM_STRING_ARRAY_TYPE {
+        var toEnd = (g.mapsize - found.offset) & 0xffffffff
+        if toEnd > g.mapsize { dieCorruptedData() }
+        var tmp = found.offset
+        for n in 0..itemindex {
+            let nul = memchrNul(g, tmp, toEnd)
+            if nul < 0 { dieCorruptedData() }
+            toEnd -= nul + 1 - tmp
+            tmp = nul + 1
+        }
+        let nul = memchrNul(g, tmp, toEnd)
+        if nul < 0 { dieCorruptedData() }
+        return Some(ar.cstr(&g.map, tmp, nul))
+    }
+    return None
+}
+
+fn rpmGetstr0(g: &Rpm, tag: int): Option[str] { return rpmGetstr(g, tag, 0) }
+
+// printf("%s") of a possibly NULL string
+fn pstr(o: &Option[str]): str { return ar.orStr(o, "(null)") }
+
+fn mapAt(g: &Rpm, i: int): int { return if i < len(g.map) { int(g.map[i]) } else { 0 } }
+
+fn rpmGetint(g: &Rpm, tag: int, itemindexIn: int): int {
+    let fi = bsearchTag(g, tag)
+    if fi < 0 { return -1 }
+    let found = g.tags[fi].clone()
+    if itemindexIn >= found.count { return -1 }
+    let toEnd = (g.mapsize - found.offset) & 0xffffffff
+    if toEnd > g.mapsize { dieCorruptedData() }
+    var width = found.ty
+    if found.ty == RPM_INT8_TYPE || found.ty == RPM_INT16_TYPE {
+        width -= 1
+    } else if found.ty != RPM_INT32_TYPE {
+        return -1
+    }
+    let itemindex = itemindexIn * width
+    if itemindex + width > toEnd { dieCorruptedData() }
+    let at = found.offset + itemindex
+    if width == 4 {
+        var v = (mapAt(g, at) << 24) | (mapAt(g, at + 1) << 16) | (mapAt(g, at + 2) << 8) | mapAt(g, at + 3)
+        if v >= 0x80000000 { v -= 0x100000000 }
+        return v
+    }
+    if width == 2 {
+        var v = (mapAt(g, at) << 8) | mapAt(g, at + 1)
+        if v >= 0x8000 { v -= 0x10000 }
+        return v
+    }
+    var v = mapAt(g, at)
+    if v >= 0x80 { v -= 0x100 }
+    return v
+}
+
+fn rpmGetcount(g: &Rpm, tag: int): int {
+    let fi = bsearchTag(g, tag)
+    if fi < 0 { return 0 }
+    if g.tags[fi].count >= g.mapsize { dieCorruptedData() }
+    return g.tags[fi].count
+}
+
+// ---------------------------------------------------------------- install
+
+// The (dev, ino) -> first destination table of copy_file
+// (FEATURE_PRESERVE_HARDLINKS); it lives for the whole run.
+var CP_DEV: []int = []
+var CP_INO: []int = []
+var CP_NAME: []str = []
+
+// copy_file(filename, newname, FILEUTILS_RECUR | FILEUTILS_PRESERVE_STATUS) for
+// a regular file source (FEATURE_NON_POSIX_CP: no "can't create" prompt
+// before unlinking the destination).
+// TODO dedupe: libbb/copy_file.c
+fn copyFileRegular(source: &str, dest: &str) {
+    match sys.lstat(source) {
+        Some(sst) { copyFileWithStat(&sst, source, dest) }
+        None { bb.perrorMsg("can't stat '" + source + "'") }
+    }
+}
+
+fn copyFileWithStat(sst: &sys.Stat, source: &str, dest: &str) {
+    match sys.lstat(dest) {
+        Some(d) {
+            if sst.dev == d.dev && sst.ino == d.ino {
+                bb.errorMsg("'" + source + "' and '" + dest + "' are the same file")
+                return
+            }
+        }
+        None {
+            if sys.errno() != sys.ENOENT {
+                bb.perrorMsg("can't stat '" + dest + "'")
+                return
+            }
+        }
+    }
+    // is_in_ino_dev_hashtable / add_to_ino_dev_hashtable
+    var linkTarget: Option[str] = None
+    for i in 0..len(CP_INO) {
+        if CP_INO[i] == sst.ino && CP_DEV[i] == sst.dev { linkTarget = Some(CP_NAME[i].clone()) }
+    }
+    match linkTarget {
+        Some(lt) {
+            if sys.link(&lt, dest) < 0 {
+                if sys.unlink(dest) < 0 {
+                    bb.perrorMsg("can't create '" + dest + "'")
+                    return
+                }
+                if sys.link(&lt, dest) < 0 {
+                    bb.perrorMsg("can't create link '" + dest + "'")
+                    return
+                }
+            }
+            return
+        }
+        None {}
+    }
+    var dv = CP_DEV.clone()
+    var iv = CP_INO.clone()
+    var nv = CP_NAME.clone()
+    append(mut &dv, sst.dev)
+    append(mut &iv, sst.ino)
+    append(mut &nv, dest.clone())
+    CP_DEV = dv
+    CP_INO = iv
+    CP_NAME = nv
+    let srcFd = xio.openOrWarn(source, sys.O_RDONLY)
+    if srcFd < 0 { return }
+    var dstFd = sys.open3(dest, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL, sst.mode)
+    if dstFd == -1 {
+        if sys.unlink(dest) < 0 {
+            bb.perrorMsg("can't create '" + dest + "'")
+            sys.close(srcFd)
+            return
+        }
+        dstFd = xio.open3OrWarn(dest, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL, sst.mode)
+        if dstFd < 0 {
+            sys.close(srcFd)
+            return
+        }
+    }
+    xio.copyfdEof(srcFd, dstFd)
+    if sys.close(dstFd) < 0 { bb.perrorMsg("error writing to '" + dest + "'") }
+    sys.close(srcFd)
+    // preserve_mode_ugid_time
+    if sys.utimens(dest, sst.mtime, 0, sst.mtime, 0, true) < 0 {
+        bb.perrorMsg("can't preserve times of '" + dest + "'")
+    }
+    var mode = sst.mode
+    if sys.chown(dest, sst.uid, sst.gid) < 0 {
+        mode = mode & ~(sys.S_ISUID | sys.S_ISGID)
+        bb.perrorMsg("can't preserve ownership of '" + dest + "'")
+    }
+    if sys.chmod(dest, mode) < 0 { bb.perrorMsg("can't preserve permissions of '" + dest + "'") }
+}
+
+// remove_file(filename, FILEUTILS_RECUR | FILEUTILS_FORCE) for a regular file
+// TODO dedupe: libbb/remove_file.c
+fn removeFileForce(path: &str) {
+    match sys.lstat(path) {
+        Some(st) {
+            if !st.isDir() {
+                if sys.unlink(path) < 0 && sys.errno() != sys.ENOENT {
+                    bb.perrorMsg("can't remove '" + path + "'")
+                }
+            }
+        }
+        None {
+            if sys.errno() != sys.ENOENT { bb.perrorMsg("can't remove '" + path + "'") }
+        }
+    }
+}
+
+fn fileactionDobackup(g: &Rpm, filename: &str, fileref: int) {
+    if (rpmGetint(g, TAG_FILEFLAGS, fileref) & RPMFILE_CONFIG) != 0 {
+        match sys.lstat(filename) {
+            Some(st) {
+                if st.isReg() {
+                    let newname = filename + ".rpmorig"
+                    copyFileRegular(filename, &newname)
+                    removeFileForce(filename)
+                }
+            }
+            None {}
+        }
+    }
+}
+
+fn fileactionSetowngrp(g: &Rpm, filename: &str, fileref: int) {
+    // getpwnam(NULL) would crash; a missing tag is a corrupt package
+    var uid = sys.getuid()
+    match bb_pwd.getpwnam(&pstr(&rpmGetstr(g, TAG_FILEUSERNAME, fileref))) {
+        Some(pw) { uid = pw.uid }
+        None {}
+    }
+    var gid = sys.getgid()
+    match bb_pwd.getgrnam(&pstr(&rpmGetstr(g, TAG_FILEGROUPNAME, fileref))) {
+        Some(gr) { gid = gr.gid }
+        None {}
+    }
+    sys.chown(filename, uid, gid)
+}
+
+fn loopThroughFiles(g: &Rpm, filetag: int, action: fn(&Rpm, &str, int)) {
+    var count = 0
+    while rpmGetstr(g, filetag, count).isSome() {
+        let filename = pstr(&rpmGetstr(g, TAG_DIRNAMES, rpmGetint(g, TAG_DIRINDEXES, count))) +
+            pstr(&rpmGetstr(g, TAG_BASENAMES, count))
+        action(g, &filename, count)
+        count += 1
+    }
+}
+
+fn extractCpio(fd: int, sourceRpm: &Option[str]) {
+    if sourceRpm.isSome() {
+        if sys.chdir("/") != 0 { bb.perrorMsgAndDie("can't change directory to '/'") }
+    }
+    var h = init_handle.initHandle()
+    h.seek = seek_by_read.seekByRead
+    h.actionData = data_extract_all.dataExtractAll
+    h.ahFlags = ar.ARCHIVE_RESTORE_DATE | ar.ARCHIVE_CREATE_LEADING_DIRS | ar.ARCHIVE_REPLACE_VIA_RENAME
+    h.srcFd = fd
+    open_transformer.setupUnzipOnFd(h.srcFd, true)
+    while get_header_cpio.getHeaderCpio(mut &h) == 0 {}
+}
+
+// ---------------------------------------------------------------- main
+
+fn fmt12(label: &str, value: &str) { bb.out(&(padRight(label, 12) + ": " + value + "\n")) }
+
+fn padRight(s: &str, n: int): str {
+    var r = s.clone()
+    while len(r) < n { r.addByte(' ') }
+    return r
+}
+
+pub fn main(argv: []str): int {
+    // getopt(argc, argv, "iqpldc") with glibc's permutation
+    var func = 0
+    var operands: []str = []
+    let posix = sys.getenv("POSIXLY_CORRECT").isSome()
+    var i = 1
+    var done = false
+    while i < len(argv) {
+        let a = argv[i].clone()
+        i += 1
+        if done || len(a) < 2 || a[0] != '-' {
+            if posix { done = true }
+            append(mut &operands, a)
+            continue
+        }
+        if a == "--" {
+            done = true
+            continue
+        }
+        for k in 1..len(a) {
+            let c = a[k]
+            if c == 'i' {
+                if func == 0 { func = RPM_INSTALL } else { func = func | RPM_QUERY_INFO }
+            } else if c == 'q' {
+                if func != 0 { bb.showUsage() }
+                func = RPM_QUERY
+            } else if c == 'p' {
+                func = func | RPM_QUERY_PACKAGE
+            } else if c == 'l' {
+                func = func | RPM_QUERY_LIST
+            } else if c == 'd' {
+                func = func | RPM_QUERY_LIST | RPM_QUERY_LIST_DOC
+            } else if c == 'c' {
+                func = func | RPM_QUERY_LIST | RPM_QUERY_LIST_CONFIG
+            } else {
+                bb.flushAll()
+                eprint(argv[0] + ": invalid option -- '" + strFromBytes(&[c]) + "'\n")
+                bb.showUsage()
+            }
+        }
+    }
+    if len(operands) == 0 { bb.showUsage() }
+
+    var idx = 0
+    while true {
+        let g = rpmGettags(Some(operands[idx].clone()))
+        let rpmFd = g.fd
+        let sourceRpm = rpmGetstr0(&g, TAG_SOURCERPM)
+        if (func & RPM_INSTALL) != 0 {
+            loopThroughFiles(&g, TAG_BASENAMES, fileactionDobackup)
+            extractCpio(rpmFd, &sourceRpm)
+            loopThroughFiles(&g, TAG_BASENAMES, fileactionSetowngrp)
+        } else if (func & (RPM_QUERY | RPM_QUERY_PACKAGE)) == (RPM_QUERY | RPM_QUERY_PACKAGE) {
+            if (func & (RPM_QUERY_INFO | RPM_QUERY_LIST)) == 0 {
+                bb.out(&(pstr(&rpmGetstr0(&g, TAG_NAME)) + "-" + pstr(&rpmGetstr0(&g, TAG_VERSION)) + "-" +
+                    pstr(&rpmGetstr0(&g, TAG_RELEASE)) + "\n"))
+            }
+            if (func & RPM_QUERY_INFO) != 0 {
+                fmt12("Name", &pstr(&rpmGetstr0(&g, TAG_NAME)))
+                fmt12("Version", &pstr(&rpmGetstr0(&g, TAG_VERSION)))
+                fmt12("Release", &pstr(&rpmGetstr0(&g, TAG_RELEASE)))
+                fmt12("Group", &pstr(&rpmGetstr0(&g, TAG_GROUP)))
+                fmt12("Size", &rpmGetint(&g, TAG_SIZE, 0).toStr())
+                fmt12("License", &pstr(&rpmGetstr0(&g, TAG_LICENSE)))
+                fmt12("Source RPM", &(if sourceRpm.isSome() { ar.orStr(&sourceRpm, "") } else { "(none)" }))
+                let bdate = rpmGetint(&g, TAG_BUILDTIME, 0)
+                fmt12("Build Date", &sys.strftimeLocal("%a %d %b %Y %T %Z", bdate))
+                fmt12("Build Host", &pstr(&rpmGetstr0(&g, TAG_BUILDHOST)))
+                let pre = rpmGetstr0(&g, TAG_PREFIXS)
+                fmt12("Relocations", &(if pre.isSome() { ar.orStr(&pre, "") } else { "(not relocatable)" }))
+                let vendor = rpmGetstr0(&g, TAG_VENDOR)
+                if vendor.isSome() { fmt12("Vendor", &ar.orStr(&vendor, "")) }
+                let url = rpmGetstr0(&g, TAG_URL)
+                if url.isSome() { fmt12("URL", &ar.orStr(&url, "")) }
+                fmt12("Summary", &pstr(&rpmGetstr0(&g, TAG_SUMMARY)))
+                bb.out(&("Description :\n" + pstr(&rpmGetstr0(&g, TAG_DESCRIPTION)) + "\n"))
+            }
+            if (func & RPM_QUERY_LIST) != 0 {
+                let count = rpmGetcount(&g, TAG_BASENAMES)
+                for it in 0..count {
+                    let flags = rpmGetint(&g, TAG_FILEFLAGS, it)
+                    let which = func & (RPM_QUERY_LIST_DOC | RPM_QUERY_LIST_CONFIG)
+                    if which == RPM_QUERY_LIST_DOC {
+                        if (flags & RPMFILE_DOC) == 0 { continue }
+                    } else if which == RPM_QUERY_LIST_CONFIG {
+                        if (flags & RPMFILE_CONFIG) == 0 { continue }
+                    } else if which == (RPM_QUERY_LIST_DOC | RPM_QUERY_LIST_CONFIG) {
+                        if (flags & (RPMFILE_CONFIG | RPMFILE_DOC)) == 0 { continue }
+                    }
+                    bb.out(&(pstr(&rpmGetstr(&g, TAG_DIRNAMES, rpmGetint(&g, TAG_DIRINDEXES, it))) +
+                        pstr(&rpmGetstr(&g, TAG_BASENAMES, it)) + "\n"))
+                }
+            }
+        } else {
+            bb.showUsage()
+        }
+        idx += 1
+        if idx >= len(operands) { break }
+        sys.close(rpmFd)
+    }
+    return 0
+}
+
+pub fn rpm2cpioMain(argv: []str): int {
+    let g = rpmGettags(if len(argv) > 1 { Some(argv[1].clone()) } else { None })
+    let rpmFd = g.fd
+    let str0 = rpmGetstr0(&g, TAG_PAYLOADCOMPRESSOR)
+    var isLzma = false
+    match str0 {
+        Some(s) { if s == "lzma" { isLzma = true } }
+        None {}
+    }
+    if isLzma {
+        open_transformer.setupLzmaOnFd(rpmFd)
+    } else {
+        let signatureBytes = open_transformer.setupUnzipOnFd(rpmFd, false)
+        if signatureBytes != 0 {
+            xio.xlseek(rpmFd, -signatureBytes, sys.SEEK_CUR)
+            bb.errorMsg("warning, unknown compression '" + pstr(&str0) + "'")
+        }
+    }
+    if xio.copyfdEof(rpmFd, 1) < 0 { bb.errorMsgAndDie("error unpacking") }
+    if open_transformer.checkErrorsInChildren(0) { return 1 }
+    return 0
+}

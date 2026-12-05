@@ -27,7 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CASES = os.path.join(HERE, 'tmux')
 REF = os.environ.get('BB_REF', os.path.expanduser('~/Work/ref/busybox-dl/busybox'))
 sys.path.insert(0, HERE)
-from difftest import make_links, tree  # noqa: E402
+from difftest import make_links, tree, limit_case, CASE_AS_LIMIT, memcap_scope  # noqa: E402
 
 BANNER = re.compile(r'BusyBox v[^\n]* multi-call binary\.')
 
@@ -77,11 +77,13 @@ def run_side(case, links, work, side):
     env = dict(os.environ, BB_LINKS=links, LC_ALL='C', TZ='UTC', HOME=d, TERM='xterm')
     setup = [l[2:] for l in case['lines'] if l.startswith('$ ')]
     if setup:
-        subprocess.run(['bash', '-c', '\n'.join(setup)], cwd=d, env=env, capture_output=True)
+        subprocess.run(['bash', '-c', '\n'.join(setup)], cwd=d, env=env, capture_output=True,
+                       preexec_fn=limit_case)
     runl = [l[4:] for l in case['lines'] if l.startswith('run ')]
     rcfile = os.path.join(work, side + '.rc')
     script = os.path.join(work, side + '.sh')
     with open(script, 'w') as f:
+        f.write('ulimit -v %d\n' % (CASE_AS_LIMIT >> 10))
         f.write('bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }\ncd %s\n' % shlex.quote(d))
         f.write((runl[0] if runl else 'true') + '\necho $? > %s\n' % shlex.quote(rcfile))
     p = Pane(sock, cols, rows)
@@ -123,6 +125,7 @@ def run_side(case, links, work, side):
     return {'snaps': [norm(s) for s in snaps], 'final': norm(final or ''), 'rc': rc, 'tree': tree(d, False)}
 
 def main():
+    memcap_scope()
     ap = argparse.ArgumentParser()
     ap.add_argument('--bin', required=True)
     ap.add_argument('-k')

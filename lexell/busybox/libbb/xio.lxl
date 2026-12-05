@@ -6,6 +6,7 @@
 // (getlineNl). "-" means standard input wherever BusyBox's NOT_LONE_DASH does.
 
 import "./bb"
+import "./errnoset" as en
 import "./sys"
 
 pub const BUFSIZE: int = 65536
@@ -95,6 +96,8 @@ pub fn copyfdEof(src: int, dst: int): int { return copyfdSize(src, dst, 0) }
 
 // bb_copyfd_exact_size: dies "short read" when src ends early.
 pub fn copyfdExactSize(src: int, dst: int, size: int) {
+    // bb_copyfd_size(.., 0) copies nothing (only bb_copyfd_eof reads to the end)
+    if size == 0 { return }
     let r = copyfdSize(src, dst, size)
     if r < 0 { bb.die() }
     if r != size { bb.errorMsgAndDie("short read") }
@@ -140,12 +143,13 @@ pub type File = record {
     end: int
     pub eof: bool
     pub err: bool
+    pub errno: int          // errno of the failed read (what perror shows for ferror)
     pushback: int
 }
 
 // A File over descriptor fd.
 pub fn fdopen(fd: int): File {
-    return File{fd: fd, buf: array(BUFSIZE, byte(0)), pos: 0, end: 0, eof: false, err: false, pushback: -1}
+    return File{fd: fd, buf: array(BUFSIZE, byte(0)), pos: 0, end: 0, eof: false, err: false, errno: 0, pushback: -1}
 }
 
 // fopen_or_warn: "F: ERR" on failure (bb_simple_perror_msg(path)).
@@ -188,6 +192,7 @@ fn (f: mut &File) fill(): bool {
     let r = sys.safeRead(f.fd, mut &f.buf, len(f.buf))
     if r < 0 {
         f.err = true
+        f.errno = sys.errno()
         return false
     }
     if r == 0 {
@@ -198,6 +203,31 @@ fn (f: mut &File) fill(): bool {
     f.end = r
     return true
 }
+
+// Reads what is available (at most one read(2) when the buffer is empty), up
+// to len(dst) bytes; 0 at end of file or on error. Not in C: the chunked form
+// of a getc loop, which BusyBox's applets need to stay fast.
+pub fn (f: mut &File) readSome(dst: mut &[byte]): int {
+    var n = 0
+    if len(dst) == 0 { return 0 }
+    if f.pushback >= 0 {
+        dst[0] = byte(f.pushback)
+        f.pushback = -1
+        n = 1
+    }
+    if n < len(dst) && f.pos >= f.end && n == 0 && !f.fill() { return 0 }
+    if n < len(dst) && f.pos < f.end {
+        var k = f.end - f.pos
+        if k > len(dst) - n { k = len(dst) - n }
+        for i in 0..k { dst[n + i] = f.buf[f.pos + i] }
+        f.pos += k
+        n += k
+    }
+    return n
+}
+
+// Gives back the last n bytes a readSome returned (they are read again next).
+pub fn (f: mut &File) unread(n: int) { f.pos -= n }
 
 // getc: the next byte, or -1 at end of file or on error.
 pub fn (f: mut &File) getc(): int {
@@ -234,11 +264,46 @@ pub fn (f: mut &File) read(dst: mut &[byte]): int {
     return n
 }
 
-// The next line with its newline (xmalloc_fgets); None at end of file.
-pub fn (f: mut &File) getlineNl(): Option[str] { return f.readUntil('\n', true) }
+// The next line with its newline (xmalloc_fgets); None at end of file. As in
+// bb_get_chunk_from_file a chunk also ends at a NUL byte: the string is the
+// chunk's C string (up to, not including, the NUL), and the next call goes on after it.
+pub fn (f: mut &File) getlineNl(): Option[str] { return f.chunk(true) }
 
 // The next line without its newline (xmalloc_fgetline); None at end of file.
-pub fn (f: mut &File) getline(): Option[str] { return f.readUntil('\n', false) }
+// A line ends at a NUL byte too (see getlineNl).
+pub fn (f: mut &File) getline(): Option[str] { return f.chunk(false) }
+
+fn (f: mut &File) chunk(keepNl: bool): Option[str] {
+    var line = ""
+    var any = false
+    if f.pushback >= 0 {
+        let c = byte(f.pushback)
+        f.pushback = -1
+        any = true
+        if c == 0 { return Some(line) }
+        if c == '\n' {
+            if keepNl { line.addByte(c) }
+            return Some(line)
+        }
+        line.addByte(c)
+    }
+    while true {
+        if f.pos >= f.end && !f.fill() { break }
+        var i = f.pos
+        while i < f.end && f.buf[i] != '\n' && f.buf[i] != 0 { i += 1 }
+        if i < f.end {
+            line += strFromBytes(&f.buf[f.pos..i])
+            if f.buf[i] == '\n' && keepNl { line.addByte('\n') }
+            f.pos = i + 1
+            return Some(line)
+        }
+        line += strFromBytes(&f.buf[f.pos..f.end])
+        any = true
+        f.pos = f.end
+    }
+    if any { return Some(line) }
+    return None
+}
 
 // bb_get_chunk_from_file with any terminator (e.g. NUL for -z): None at end.
 pub fn (f: mut &File) readUntil(term: byte, keep: bool): Option[str] {
@@ -273,6 +338,79 @@ pub fn (f: mut &File) readUntil(term: byte, keep: bool): Option[str] {
     return None
 }
 
+// xmalloc_fgetline as bb_get_chunk_from_file really reads: a chunk ends at
+// '\n' or at NUL (the NUL ends the C string, so a line with a NUL in it is two
+// lines). The terminator is dropped. None at end of file.
+pub fn (f: mut &File) fgetline(): Option[str] {
+    var line = ""
+    var any = false
+    if f.pushback >= 0 {
+        let c = byte(f.pushback)
+        f.pushback = -1
+        any = true
+        if c == '\n' || c == 0 { return Some(line) }
+        line.addByte(c)
+    }
+    while true {
+        if f.pos >= f.end && !f.fill() { break }
+        var i = f.pos
+        while i < f.end && f.buf[i] != '\n' && f.buf[i] != 0 { i += 1 }
+        if i < f.end {
+            line += strFromBytes(&f.buf[f.pos..i])
+            f.pos = i + 1
+            return Some(line)
+        }
+        line += strFromBytes(&f.buf[f.pos..f.end])
+        any = true
+        f.pos = f.end
+    }
+    if any { return Some(line) }
+    return None
+}
+
+// fflush(stdin) as glibc does it before a fork or at exit: with unread
+// buffered input, the descriptor is moved back to the read position and the
+// buffer dropped. 0, or the errno of a failed seek (ESPIPE on a pipe, where the
+// buffer is kept).
+pub fn (f: mut &File) syncInput(): int {
+    if f.pushback < 0 && f.pos >= f.end { return 0 }
+    var unread = f.end - f.pos
+    if f.pushback >= 0 { unread += 1 }
+    if sys.lseek(f.fd, -unread, sys.SEEK_CUR) < 0 { return sys.errno() }
+    f.pos = f.end
+    f.pushback = -1
+    return 0
+}
+
+// bb_get_chunk_from_file: the next chunk with its terminator: up to and
+// including the first '\n' or NUL. None at end of file.
+pub fn (f: mut &File) getChunk(): Option[str] {
+    var line = ""
+    var any = false
+    if f.pushback >= 0 {
+        let c = byte(f.pushback)
+        f.pushback = -1
+        line.addByte(c)
+        if c == '\n' || c == 0 { return Some(line) }
+        any = true
+    }
+    while true {
+        if f.pos >= f.end && !f.fill() { break }
+        var i = f.pos
+        while i < f.end && f.buf[i] != '\n' && f.buf[i] != 0 { i += 1 }
+        if i < f.end {
+            line += strFromBytes(&f.buf[f.pos..i + 1])
+            f.pos = i + 1
+            return Some(line)
+        }
+        line += strFromBytes(&f.buf[f.pos..f.end])
+        any = true
+        f.pos = f.end
+    }
+    if any { return Some(line) }
+    return None
+}
+
 // Everything left (xmalloc_read on the FILE).
 pub fn (f: mut &File) readAll(): str {
     var out = ""
@@ -290,11 +428,23 @@ pub fn (f: mut &File) readAll(): str {
 
 // fclose: closes the descriptor unless it is standard input.
 pub fn (f: mut &File) close() {
+    // glibc gives the unread bytes of standard input back at exit (a seekable
+    // stdin is left at the logical position): `(head -n1; cat) < file`.
+    if f.fd == 0 && f.pos < f.end { sys.lseek(0, -(f.end - f.pos), sys.SEEK_CUR) }
     if f.fd > 0 { sys.close(f.fd) }
     f.fd = -1
 }
 
-// fclose_if_not_stdin.
+// fclose_if_not_stdin: true on error (errno = EIO when the stream had a read
+// error; the caller reports it with perrorMsg).
+pub fn (f: mut &File) fcloseIfNotStdin(): bool {
+    let r = f.err
+    if r { en.setErrno(sys.EIO) }
+    f.close()
+    return r
+}
+
+// fclose_if_not_stdin, ignoring the result.
 pub fn (f: mut &File) closeIfNotStdin() { f.close() }
 
 // ---------------------------------------------------------------- output files
