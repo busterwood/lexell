@@ -62,8 +62,8 @@ if sig != 0 { resetTerm(&g); bb.killMyselfWithSig(sig) }   // sig_catcher
 | hexedit | busybox | INT/TERM/HUP restore tty, kill_myself | **done**: `cancelOn(fatalSigs)`, a `Tty` guard restores the terminal, `killMyselfWithSig` | `cancelOn` + tty guard |
 | script | busybox | CHLD, WINCH record_signo | **done**: `adopt(child)`, its pidfd in `io.poll`; no WINCH (the C has none, a TODO) | `adopt(child)`, inbox WINCH, `io.poll` |
 | nsenter, unshare | busybox | kill_myself_with_sig after child | **done**: `adopt(pid).wait()`, `killMyselfWithSig` of the child's signal; child `afterFork` + `prepareExec` | re-raise via exit-status rule |
-| mkfs.minix | J | ALRM progress | ? | `task.sleep`/deadline |
-| crond | J | HUP SIG_IGN | ? | `task.ignore` |
+| mkfs.minix | J | ALRM progress | **done**: a deadline checked in the block loop (alarm_intr) | `task.sleep`/deadline |
+| crond | J | HUP SIG_IGN | **done**: nothing to do (the C ignores nothing: signal(SIGHUP, SIG_IGN) is commented out) | `task.ignore` |
 | syslogd, klogd, logread | J | INT/TERM/QUIT stop, HUP reopen, record_signo | **done**: `cancelOn` (syslogd TERM/INT, klogd and logread the fatal signals), `io.poll`/`task.sleep` waits, `killMyselfWithSig`; syslogd HUP `task.ignore` (no reopen in the C) | `cancelOn` + inbox HUP |
 | runsv, runsvdir, svlogd | J | CHLD, TERM, HUP, USR1/2, CONT, ALRM; sig_block | **done**: children adopted (pidfds in `io.poll`), TERM/HUP/ALRM an inbox read by the poll, `prepareExec` in children | (P) |
 | fsck | J | INT/TERM cancel, USR1 progress | ? | `cancellable` + inbox |

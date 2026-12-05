@@ -2,15 +2,16 @@
 # and uids 1..65536 are mapped too (so crond can setgroups/setuid to "daemon" and "bin"), with a private /dev,
 # empty /var/run (mode 1777), /root and /var/spool/cron/crontabs. Pids and syslog times are masked by m().
 # Cases that wait for a minute boundary say so in their title ([timeout=...]).
+# The case works in a scratch directory of its own (its files carry times and pids): what it shows is its output.
 ns() {
   local t; t=$(mktemp -d)
-  mkdir "$t/dev"; for n in null zero urandom tty; do : > "$t/dev/$n"; done
+  mkdir "$t/dev" "$t/w"; for n in null zero urandom tty; do : > "$t/dev/$n"; done
   NSCRIPT="$PRE
 $1" NSDIR="$t" BB_LINKS="$BB_LINKS" unshare --map-root-user --map-users=1:100000:65536 --map-groups=1:100000:65536 -m -i -p -f --mount-proc sh -c '
     for n in null zero urandom tty; do mount --bind /dev/$n $NSDIR/dev/$n; done
     mount --rbind $NSDIR/dev /dev; mount -t tmpfs none /var/run; chmod 1777 /var/run
     mount -t tmpfs none /root; mount -t tmpfs none /var/spool; mkdir -p /var/spool/cron/crontabs
-    eval "$NSCRIPT"' 2>&1
+    cd $NSDIR/w; eval "$NSCRIPT"; r=$?; cd /; rm -rf $NSDIR/w; exit $r' 2>&1
   local rc=$?; rm -rf "$t"; return $rc
 }
 PRE='
@@ -318,4 +319,14 @@ echo root > $CT/cron.update
 n=0; while ! grep -q second /var/run/out 2>/dev/null && [ $n -lt 900 ]; do sleep 0.1; n=$((n+1)); done
 sleep 1; kill $(cat /var/run/crond.pid); wait
 sort /var/run/out; ls $CT; grep -c "USER root" crond.log
+'
+## crond dies of HUP and TERM: it catches no signal and leaves its pid file
+ns '
+for s in HUP TERM USR1; do
+  $BB_LINKS/crond -f -d 8 2>err.$s & p=$!
+  waitfor /var/run/crond.pid 5
+  kill -$s $p; wait $p; echo "$s rc=$?"
+  ls /var/run; rm -f /var/run/crond.pid
+  m < err.$s
+done
 '
