@@ -213,3 +213,5 @@
 | mkswap | util-linux/mkswap.c | no upstream tests | 30/30 (UUID zeroed in the image before comparing) |  |
 | mkfs.minix | util-linux/mkfs_minix.c | 1/1 | 45/45 + 1 skipped (the reference crashes) |  |
 | fsck.minix | util-linux/fsck_minix.c | no upstream tests | 174/174 | 30/30 |
+| mkfs.ext2 | util-linux/mkfs_ext2.c | no upstream tests | 81/81 (time, UUID, hash seed masked) |  |
+| mke2fs | util-linux/mkfs_ext2.c | no upstream tests | in mkfs.ext2 cases |  |
