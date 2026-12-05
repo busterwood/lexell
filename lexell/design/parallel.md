@@ -518,6 +518,18 @@ to **271 pass / 64 fail / 65 skipped**: the SQLite tests pass (the shim's call t
 against a real amalgamation), and the sixty that started running are mostly the tls and lxa
 clusters below.
 
+**Spawning a child fails, for every program.** `proc.output(&proc.command("cmd", ["/c",
+"echo hi"]))` in a small program returns "start cmd: No such file or directory" with
+`isNotFound()` true, and an absolute `C:\windows\system32\openssl.exe` fails the same way, so
+nothing about PATH or the program is at fault: `lxllib_proc_spawn` reaches its `fail:` exit
+before `CreateProcessA`, since `WINEDEBUG=+process` shows no `CreateProcessInternalW` for the
+child at all. The pipe and file setup above the CreateProcess call (`CreatePipe`,
+`SetHandleInformation`, `rt_wpath(cwd)`, `CreateFileW` for a redirected path) is therefore
+where to look first; the error surfaces as ENOENT because `rt_errno_of` maps whatever
+`GetLastError` held there. Nothing in the suite covers this today (`proc_output`, `proc_pipes`,
+`proc_group` are all `// posix:`), so expect the twenty `lxa_*` tests, the six `tls_*`, and the
+`openai_*` and `pgwire_*` clusters to move together when it is fixed.
+
 What is left in the tls cluster is not OpenSSL: `tls_memory` and `tls_openssl` panic at the
 first `openssl req` their helper runs, and `proc.output(proc.command("openssl", ...))` in a
 three-line program fails the same way, so a spawn of a program found by name through PATH is
