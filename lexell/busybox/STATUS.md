@@ -19,6 +19,7 @@
 | true | coreutils/true.c | 2/2 | 1/1 | |
 | unlzma | archival/bbunzip.c | 3/3 | 34/34 (with lzcat, lzma) |  |
 | unxz | archival/bbunzip.c | no upstream tests | 55/55 (with xzcat, xz) |  |
+| unzip | archival/unzip.c | 2/4 (the 2 lzma tests fail the same way on the reference) | 132/132 | 7/7 |
 | xz | archival/bbunzip.c | no upstream tests | in unxz cases |  |
 | xzcat | archival/bbunzip.c | no upstream tests | in unxz cases |  |
 | zcat | archival/bbunzip.c | in gunzip | in gunzip cases |  |

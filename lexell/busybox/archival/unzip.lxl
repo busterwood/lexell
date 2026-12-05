@@ -1,0 +1,711 @@
+// archival/unzip.c: mini unzip for busybox. Based on the code of the
+// previous busybox unzip and of Info-ZIP's (limited) feature set: stored,
+// deflate, bzip2, lzma and xz members, the central directory (CDF), Unix
+// permissions and symlinks.
+// applet: unzip
+
+import "../libbb/bb"
+import "../libbb/printable_string"
+import "../libbb/sys"
+import "../libbb/xio"
+import "./libarchive/bb_archive" as ar
+import "./libarchive/decompress_bunzip2"
+import "./libarchive/decompress_gunzip"
+import "./libarchive/decompress_unlzma"
+import "./libarchive/decompress_unxz"
+import "./libarchive/find_list_entry"
+import "./libarchive/unsafe_prefix"
+import "./libarchive/unsafe_symlink_target"
+
+const ZIP_FILEHEADER_MAGIC: int = 0x04034b50
+const ZIP_CDF_MAGIC: int = 0x02014b50
+const ZIP_CDE_MAGIC: int = 0x06054b50
+const ZIP64_CDE_MAGIC: int = 0x06064b50
+const ZIP_DD_MAGIC: int = 0x08074b50
+
+const ZIP_HEADER_LEN: int = 26
+const CDF_HEADER_LEN: int = 42
+const CDE_LEN: int = 16
+const ZIP_FD: int = 3
+const BAD_CDF_OFFSET: int = 0xffffffff
+const PEEK_FROM_END: int = 64 * 1024
+
+const OPT_L: int = 1 << 0
+const OPT_X: int = 1 << 1
+const OPT_J: int = 1 << 2
+const OPT_K: int = 1 << 3
+
+const O_PROMPT: int = 0
+const O_NEVER: int = 1
+const O_ALWAYS: int = 2
+
+const FILEUTILS_RECUR: int = 1
+const FILEUTILS_IGNORE_CHMOD_ERR: int = 1 << 16     // any bit apart from RECUR
+
+// zip_header_t (the fields in file order)
+type ZipHeader = record {
+    version: int
+    zipFlags: int
+    method: int
+    modtime: int
+    moddate: int
+    crc32: int
+    cmpsize: int
+    ucmpsize: int
+    filenameLen: int
+    extraLen: int
+}
+
+fn le16(b: &[byte], at: int): int { return int(b[at]) | (int(b[at + 1]) << 8) }
+fn le32(b: &[byte], at: int): int {
+    return int(b[at]) | (int(b[at + 1]) << 8) | (int(b[at + 2]) << 16) | (int(b[at + 3]) << 24)
+}
+
+fn parseZipHeader(b: &[byte]): ZipHeader {
+    return ZipHeader{version: le16(b, 0), zipFlags: le16(b, 2), method: le16(b, 4), modtime: le16(b, 6),
+        moddate: le16(b, 8), crc32: le32(b, 10), cmpsize: le32(b, 14), ucmpsize: le32(b, 18),
+        filenameLen: le16(b, 22), extraLen: le16(b, 24)}
+}
+
+// xread of 4 bytes as a little-endian number
+fn xreadU32(fd: int): int {
+    let b = ar.xread(fd, 4)
+    return le32(&b, 0)
+}
+
+fn dieCorruptedData(): never { bb.errorMsgAndDie("corrupted data") }
+
+fn dieIfBadFnamesize(sz: int) {
+    if sz > 0xfff { dieCorruptedData() }
+}
+
+// errno as the C program would have it at the "can't read standard input"
+// failure: fgets() at end of input does not set it, so it is whatever the last
+// failed call left (the C process starts with ENOENT from its config lookup).
+var LAST_ERRNO: int = 2
+
+// unzip_skip
+fn unzipSkip(skip: int) {
+    if skip != 0 {
+        if sys.lseek(ZIP_FD, skip, sys.SEEK_CUR) == -1 {
+            LAST_ERRNO = sys.errno()
+            xio.copyfdExactSize(ZIP_FD, -1, skip)
+        }
+    }
+}
+
+// glibc's dirname (the POSIX one of libgen.h)
+// TODO dedupe: libbb
+fn dirname(path: &str): str {
+    var lastSlash = -1
+    var i = len(path)
+    while i > 0 {
+        i -= 1
+        if path[i] == '/' { lastSlash = i; break }
+    }
+    if lastSlash > 0 && lastSlash == len(path) - 1 {
+        // Determine whether all remaining characters are slashes
+        var runp = lastSlash
+        while runp != 0 {
+            if path[runp - 1] != '/' { break }
+            runp -= 1
+        }
+        // The '/' is the last character, we have to look further
+        if runp != 0 {
+            var j = runp
+            lastSlash = -1
+            while j > 0 {
+                j -= 1
+                if path[j] == '/' { lastSlash = j; break }
+            }
+        }
+    }
+    if lastSlash >= 0 {
+        var runp = lastSlash
+        while runp != 0 {
+            if path[runp - 1] != '/' { break }
+            runp -= 1
+        }
+        if runp == 0 {
+            // The last slash is the first character in the string: "/" (or "//")
+            if lastSlash == 1 { return path[0..2].clone() }
+            return path[0..1].clone()
+        }
+        return path[0..runp].clone()
+    }
+    return "."
+}
+
+// bb_make_directory
+// TODO dedupe: libbb/make_directory.c
+fn makeDirectory(pathIn: &str, mode: int, flagsIn: int): int {
+    var flags = flagsIn
+    if pathIn == "/" { return 0 }
+    if len(pathIn) >= 1 && pathIn[0] == '.' && len(pathIn) == 1 { return 0 }
+    var orgMask = -1
+    var curMask = -1
+    var failMsg = ""
+    var s = 0
+    let n = len(pathIn)
+    var result = 0
+    while true {
+        var c = 0
+        var path = pathIn.clone()
+        if (flags & FILEUTILS_RECUR) != 0 {
+            while s < n {
+                if pathIn[s] == '/' {
+                    s += 1
+                    while s < n && pathIn[s] == '/' { s += 1 }
+                    c = if s < n { int(pathIn[s]) } else { 0 }
+                    if c != 0 { path = pathIn[0..s].clone() }
+                    break
+                }
+                s += 1
+            }
+        }
+        if c != 0 {
+            if curMask == -1 {
+                orgMask = sys.umask(0)
+                curMask = 0
+                let newMask = orgMask & ~192
+                if newMask != curMask {
+                    curMask = newMask
+                    sys.umask(newMask)
+                }
+            }
+        } else {
+            if orgMask != curMask {
+                curMask = orgMask
+                sys.umask(orgMask)
+            }
+        }
+        var failed = false
+        if sys.mkdir(&path, 511) < 0 {
+            let e = sys.errno()
+            LAST_ERRNO = e
+            var bad = true
+            if (e == sys.EEXIST || e == sys.EISDIR) && (flags & FILEUTILS_RECUR) != 0 {
+                match sys.stat(&path) {
+                    Some(st) { if st.isDir() { bad = false } }
+                    None {}
+                }
+            }
+            if bad {
+                failMsg = "create"
+                failed = true
+            } else if c == 0 {
+                result = 0
+                break
+            }
+        }
+        if !failed {
+            if c == 0 {
+                if mode != -1 {
+                    if sys.chmod(&path, mode) < 0 {
+                        failMsg = "set permissions of"
+                        if (flags & FILEUTILS_IGNORE_CHMOD_ERR) != 0 {
+                            flags = 0
+                            bb.perrorMsg("can't " + failMsg + " directory '" + path + "'")
+                            result = flags
+                            break
+                        }
+                        failed = true
+                    }
+                }
+                if !failed {
+                    result = 0
+                    break
+                }
+            }
+        }
+        if failed {
+            bb.perrorMsg("can't " + failMsg + " directory '" + path + "'")
+            result = -1
+            break
+        }
+    }
+    if orgMask != curMask { sys.umask(orgMask) }
+    return result
+}
+
+fn unzipCreateLeadingDirs(fn0: &str) {
+    if makeDirectory(&dirname(fn0), -1, FILEUTILS_RECUR) != 0 { bb.die() }
+}
+
+// find_cdf_offset: the offset of the central directory, or BAD_CDF_OFFSET
+fn findCdfOffset(): int {
+    var end = sys.lseek(ZIP_FD, 0, sys.SEEK_END)
+    if end == -1 {
+        LAST_ERRNO = sys.errno()
+        return BAD_CDF_OFFSET
+    }
+    end -= PEEK_FROM_END
+    if end < 0 { end = 0 }
+    xio.xlseek(ZIP_FD, end, sys.SEEK_SET)
+    var buf: []byte = array(PEEK_FROM_END, byte(0))
+    sys.fullRead(ZIP_FD, mut &buf, PEEK_FROM_END)
+    var found = BAD_CDF_OFFSET
+    var p = 0
+    while p <= PEEK_FROM_END - CDE_LEN - 4 {
+        if buf[p] != 'P' {
+            p += 1
+            continue
+        }
+        p += 1
+        if buf[p] != 'K' { continue }
+        p += 1
+        if buf[p] != 5 { continue }
+        p += 1
+        if buf[p] != 6 { continue }
+        // cde: this_disk_no(2) disk_with_cdf_no(2) entries_on_disk(2) entries_total(2) cdf_size(4) cdf_offset(4)
+        let cdfOffset = le32(&buf, p + 1 + 12)
+        if cdfOffset < end + p {
+            found = cdfOffset
+        }
+    }
+    return found
+}
+
+// cdf_header_t
+type CdfHeader = record {
+    versionMadeBy: int
+    versionNeeded: int
+    cdfFlags: int
+    method: int
+    crc32: int
+    cmpsize: int
+    ucmpsize: int
+    filenameLen: int
+    extraLen: int
+    fileCommentLength: int
+    externalAttributes: int
+    relativeOffset: int
+}
+
+// read_next_cdf: the offset of the next entry, or 0 at the end; cdf filled
+fn readNextCdf(cdfOffset: int, cdf: mut &CdfHeader): int {
+    if cdfOffset == BAD_CDF_OFFSET { return cdfOffset }
+    xio.xlseek(ZIP_FD, cdfOffset, sys.SEEK_SET)
+    let magic = xreadU32(ZIP_FD)
+    if magic == ZIP_CDE_MAGIC { return 0 }
+    if magic == ZIP64_CDE_MAGIC { return 0 }
+    let r = ar.xread(ZIP_FD, CDF_HEADER_LEN)
+    cdf.versionMadeBy = le16(&r, 0)
+    cdf.versionNeeded = le16(&r, 2)
+    cdf.cdfFlags = le16(&r, 4)
+    cdf.method = le16(&r, 6)
+    cdf.crc32 = le32(&r, 12)
+    cdf.cmpsize = le32(&r, 16)
+    cdf.ucmpsize = le32(&r, 20)
+    cdf.filenameLen = le16(&r, 24)
+    cdf.extraLen = le16(&r, 26)
+    cdf.fileCommentLength = le16(&r, 28)
+    cdf.externalAttributes = le32(&r, 34)
+    cdf.relativeOffset = le32(&r, 38)
+    let inc = (4 + CDF_HEADER_LEN) + cdf.filenameLen + cdf.extraLen + cdf.fileCommentLength
+    let nextOffset = (cdfOffset + inc) & 0xffffffff
+    if nextOffset < cdfOffset { dieCorruptedData() }
+    return nextOffset
+}
+
+fn unzipExtractSymlink(placeholders: mut &[]str, zip: &ZipHeader, dstFn: &str) {
+    dieIfBadFnamesize(zip.ucmpsize)
+    if zip.method == 0 {
+        let tb = ar.xread(ZIP_FD, zip.ucmpsize)
+        let target = ar.cstr(&tb, 0, zip.ucmpsize)
+        unsafe_symlink_target.createOrRememberLink(placeholders, &target, dstFn, false)
+    } else {
+        bb.errorMsgAndDie("compressed symlink is not supported")
+    }
+}
+
+fn unzipExtract(zip: &ZipHeader, dstFd: int) {
+    if zip.method == 0 {
+        let size = zip.ucmpsize
+        if size != 0 { xio.copyfdExactSize(ZIP_FD, dstFd, size) }
+        return
+    }
+    var xstate = ar.newXState()
+    xstate.bytesIn = zip.cmpsize
+    xstate.srcFd = ZIP_FD
+    xstate.dstFd = dstFd
+    if zip.method == 8 {
+        if decompress_gunzip.inflateUnzip(mut &xstate) < 0 { bb.errorMsgAndDie("inflate error") }
+        // crc32 != (xstate.crc32 ^ 0xffffffff)
+        if zip.crc32 != ((int(xstate.crc32) ^ 0xffffffff) & 0xffffffff) { bb.errorMsgAndDie("crc error") }
+    } else if zip.method == 12 {
+        xstate.bytesOut = decompress_bunzip2.unpackBz2Stream(mut &xstate)
+        if xstate.bytesOut < 0 { bb.errorMsgAndDie("inflate error") }
+    } else if zip.method == 14 {
+        xstate.bytesOut = decompress_unlzma.unpackLzmaStream(mut &xstate)
+        if xstate.bytesOut < 0 { bb.errorMsgAndDie("inflate error") }
+    } else if zip.method == 95 {
+        xstate.bytesOut = decompress_unxz.unpackXzStream(mut &xstate)
+        if xstate.bytesOut < 0 { bb.errorMsgAndDie("inflate error") }
+    } else {
+        bb.errorMsgAndDie("unsupported method " + zip.method.toStr())
+    }
+    if zip.ucmpsize != 0xffffffff && zip.ucmpsize != xstate.bytesOut {
+        bb.errorMsg("bad length")
+    }
+}
+
+// my_fgets80: up to 79 characters or a line
+fn myFgets80(inp: mut &xio.File): str {
+    bb.flushAll()
+    var line = ""
+    while len(line) < 79 {
+        let c = inp.getc()
+        if c < 0 { break }
+        line.addByte(byte(c))
+        if c == 10 { break }
+    }
+    if len(line) == 0 { bb.errorMsgErrnoAndDie("can't read standard input", LAST_ERRNO) }
+    return line
+}
+
+// get_lstat_mode: -1 when the file does not exist
+fn getLstatMode(dstFn: &str): int {
+    match sys.lstat(dstFn) {
+        Some(st) { return st.mode }
+        None {
+            LAST_ERRNO = sys.errno()
+            if LAST_ERRNO != sys.ENOENT { bb.perrorMsgAndDie("can't stat '" + dstFn + "'") }
+            return -1
+        }
+    }
+}
+
+fn isFmt(mode: int, fmt: int): bool { return (mode & sys.S_IFMT) == fmt }
+
+fn padLeft(s: &str, n: int): str {
+    var r = s.clone()
+    while len(r) < n { r = " " + r }
+    return r
+}
+
+fn zeroPad(v: int, n: int): str {
+    var r = v.toStr()
+    while len(r) < n { r = "0" + r }
+    return r
+}
+
+fn spaces(n: int): str {
+    var r = ""
+    for i in 0..n { r.addByte(' ') }
+    return r
+}
+
+fn hex8(v: int, digits: &str): str {
+    var s = ""
+    var sh = 28
+    while sh >= 0 {
+        s.addByte(digits[(v >> sh) & 15])
+        sh -= 4
+    }
+    return s
+}
+
+pub fn main(argv: []str): int {
+    var opts = 0
+    var quiet = 0
+    var verbose = 0
+    var overwrite = O_PROMPT
+    var dstFd = -1
+    var srcFn: Option[str] = None
+    var zaccept: []str = []
+    var zreject: []str = []
+    var baseDir: Option[str] = None
+    var symlinkPlaceholders: []str = []
+
+    // getopt(argc, argv, "-d:lnotpqxjvK"): options and operands in order
+    var i = 1
+    while i < len(argv) {
+        let a = argv[i].clone()
+        if a == "--" { break }
+        if len(a) < 2 || a[0] != '-' {
+            if srcFn.isNone() {
+                srcFn = Some(a.clone())
+            } else if (opts & OPT_X) == 0 {
+                append(mut &zaccept, a.clone())
+            } else {
+                append(mut &zreject, a.clone())
+            }
+            i += 1
+            continue
+        }
+        var k = 1
+        while k < len(a) {
+            let c = a[k]
+            k += 1
+            if c == 'd' {
+                if k < len(a) {
+                    baseDir = Some(a[k..].clone())
+                } else if i + 1 < len(argv) {
+                    i += 1
+                    baseDir = Some(argv[i].clone())
+                } else {
+                    bb.flushAll()
+                    eprint(argv[0] + ": option requires an argument -- 'd'\n")
+                    bb.showUsage()
+                }
+                k = len(a)
+            } else if c == 'l' {
+                opts = opts | OPT_L
+            } else if c == 'n' {
+                overwrite = O_NEVER
+            } else if c == 'o' {
+                overwrite = O_ALWAYS
+            } else if c == 't' {
+                xio.xmoveFd(xio.xopen("/dev/null", sys.O_WRONLY), 1)
+                dstFd = 1
+                quiet += 1
+            } else if c == 'p' {
+                dstFd = 1
+                quiet += 1
+            } else if c == 'q' {
+                quiet += 1
+            } else if c == 'v' {
+                verbose += 1
+                opts = opts | OPT_L
+            } else if c == 'x' {
+                opts = opts | OPT_X
+            } else if c == 'j' {
+                opts = opts | OPT_J
+            } else if c == 'K' {
+                opts = opts | OPT_K
+            } else {
+                bb.flushAll()
+                eprint(argv[0] + ": invalid option -- '" + strFromBytes(&[c]) + "'\n")
+                bb.showUsage()
+            }
+        }
+        i += 1
+    }
+    if srcFn.isNone() { bb.showUsage() }
+    var srcName = ar.orStr(&srcFn, "")
+
+    if srcName == "-" {
+        xio.xdup2(0, ZIP_FD)
+        if overwrite == O_PROMPT { overwrite = O_NEVER }
+    } else {
+        let base = srcName.clone()
+        var tryNo = 0
+        var srcFd = -1
+        while true {
+            srcFd = sys.open(&srcName, sys.O_RDONLY)
+            if srcFd >= 0 { break }
+            LAST_ERRNO = sys.errno()
+            tryNo += 1
+            if tryNo > 2 { bb.errorMsgAndDie("can't open " + base + "[.zip]") }
+            srcName = base + (if tryNo == 1 { ".zip" } else { ".ZIP" })
+        }
+        xio.xmoveFd(srcFd, ZIP_FD)
+    }
+    match baseDir {
+        Some(d) {
+            if sys.mkdir(&d, 511) < 0 { LAST_ERRNO = sys.errno() }
+            if sys.chdir(&d) != 0 { bb.perrorMsgAndDie("can't change directory to '" + d + "'") }
+        }
+        None {}
+    }
+
+    if quiet <= 1 {
+        if quiet == 0 { bb.out(&("Archive:  " + printable_string.printableString(&srcName) + "\n")) }
+        if (opts & OPT_L) != 0 {
+            if verbose != 0 {
+                bb.out(" Length   Method    Size  Cmpr    Date    Time   CRC-32   Name\n--------  ------  ------- ---- ---------- ----- --------  ----\n")
+            } else {
+                bb.out("  Length      Date    Time    Name\n---------  ---------- -----   ----\n")
+            }
+        }
+    }
+
+    var totalUsize = 0
+    var totalSize = 0
+    var totalEntries = 0
+    var cdfOffset = findCdfOffset()
+    var inp = xio.stdinFile()
+    var dstFn = ""
+
+    while true {
+        var zip = ZipHeader{version: 0, zipFlags: 0, method: 0, modtime: 0, moddate: 0, crc32: 0, cmpsize: 0,
+            ucmpsize: 0, filenameLen: 0, extraLen: 0}
+        var dirMode = 511
+        var fileMode = 438          // 0666
+        if cdfOffset == BAD_CDF_OFFSET {
+            let magic = xreadU32(ZIP_FD)
+            if magic == ZIP_CDF_MAGIC { break }
+            if magic == ZIP_DD_MAGIC {
+                unzipSkip(3 * 4)
+                continue
+            }
+            if magic != ZIP_FILEHEADER_MAGIC {
+                bb.errorMsgAndDie("invalid zip magic " + hex8(magic, "0123456789ABCDEF"))
+            }
+            let raw = ar.xread(ZIP_FD, ZIP_HEADER_LEN)
+            zip = parseZipHeader(&raw)
+            if (zip.zipFlags & 0x0008) != 0 {
+                bb.errorMsgAndDie("zip flag 8 (streaming) is not supported")
+            }
+        } else {
+            var cdf = CdfHeader{versionMadeBy: 0, versionNeeded: 0, cdfFlags: 0, method: 0, crc32: 0, cmpsize: 0,
+                ucmpsize: 0, filenameLen: 0, extraLen: 0, fileCommentLength: 0, externalAttributes: 0,
+                relativeOffset: 0}
+            cdfOffset = readNextCdf(cdfOffset, mut &cdf)
+            if cdfOffset == 0 { break }
+            xio.xlseek(ZIP_FD, cdf.relativeOffset + 4, sys.SEEK_SET)
+            let raw = ar.xread(ZIP_FD, ZIP_HEADER_LEN)
+            zip = parseZipHeader(&raw)
+            if (zip.zipFlags & 0x0008) != 0 {
+                zip.crc32 = cdf.crc32
+                zip.cmpsize = cdf.cmpsize
+                zip.ucmpsize = cdf.ucmpsize
+            }
+            if (cdf.versionMadeBy >> 8) == 3 {
+                fileMode = cdf.externalAttributes >> 16
+                if (opts & OPT_K) == 0 { fileMode = fileMode & ~(sys.S_ISUID | sys.S_ISGID) }
+                dirMode = fileMode
+            }
+        }
+        if (zip.zipFlags & 0x0001) != 0 {
+            bb.errorMsgAndDie("zip flag 1 (encryption) is not supported")
+        }
+
+        dieIfBadFnamesize(zip.filenameLen)
+        let nb = ar.xread(ZIP_FD, zip.filenameLen)
+        dstFn = ar.cstr(&nb, 0, zip.filenameLen)
+        unzipSkip(zip.extraLen)
+        dstFn = unsafe_prefix.stripUnsafePrefix(&dstFn)
+
+        // 0: skip_cmpsize, 1: do_open_and_extract, 2: do_extract
+        var action = 0
+        if find_list_entry.findListEntry(&zreject, &dstFn) >= 0 ||
+           (len(zaccept) > 0 && find_list_entry.findListEntry(&zaccept, &dstFn) < 0) {
+            action = 0
+        } else if (opts & OPT_L) != 0 {
+            let dtbuf = zeroPad((zip.moddate >> 5) & 0xf, 2) + "-" + zeroPad(zip.moddate & 0x1f, 2) + "-" +
+                zeroPad((zip.moddate >> 9) + 1980, 4) + " " + zeroPad(zip.modtime >> 11, 2) + ":" +
+                zeroPad((zip.modtime >> 5) & 0x3f, 2)
+            let pname = printable_string.printableString(&dstFn)
+            if verbose == 0 {
+                bb.out(&(padLeft(&zip.ucmpsize.toStr(), 9) + "  " + dtbuf + "   " + pname + "\n"))
+            } else {
+                var method6 = padLeft(&zip.method.toStr(), 6)
+                if zip.method == 0 { method6 = "Stored" }
+                if zip.method == 8 {
+                    method6 = "Defl:N"
+                    method6 = method6[0..5] + strFromBytes(&["NXFS"[(zip.zipFlags >> 1) & 3]])
+                }
+                var percents = (zip.ucmpsize - zip.cmpsize) & 0xffffffff
+                if percents >= 0x80000000 { percents = 0 }
+                percents = percents * 100
+                if zip.ucmpsize != 0 { percents = percents / zip.ucmpsize }
+                bb.out(&(padLeft(&zip.ucmpsize.toStr(), 8) + "  " + method6 + padLeft(&zip.cmpsize.toStr(), 9) +
+                    padLeft(&((percents & 0xffffffff).toStr()), 4) + "% " + dtbuf + " " + hex8(zip.crc32, "0123456789abcdef") + "  " +
+                    pname + "\n"))
+                totalSize += zip.cmpsize
+            }
+            totalUsize += zip.ucmpsize
+            action = 0
+        } else if dstFd == 1 {
+            action = 2
+        } else {
+            if (opts & OPT_J) != 0 { dstFn = bb.basename(&dstFn).clone() }
+            if len(dstFn) == 0 {
+                action = 0
+            } else if dstFn[len(dstFn) - 1] == '/' {
+                let mode = getLstatMode(&dstFn)
+                if mode == -1 {
+                    if quiet == 0 { bb.out(&("   creating: " + printable_string.printableString(&dstFn) + "\n")) }
+                    unzipCreateLeadingDirs(&dstFn)
+                    if makeDirectory(&dstFn, dirMode, FILEUTILS_IGNORE_CHMOD_ERR) != 0 { bb.die() }
+                } else if !isFmt(mode, sys.S_IFDIR) {
+                    bb.errorMsgAndDie("'" + printable_string.printableString(&dstFn) + "' exists but is not a directory")
+                }
+                action = 0
+            } else {
+                // check_file
+                while true {
+                    var mode = getLstatMode(&dstFn)
+                    if mode == -1 { action = 1; break }
+                    if overwrite == O_NEVER { action = 0; break }
+                    if !isFmt(mode, sys.S_IFREG) {
+                        bb.errorMsgAndDie("'" + printable_string.printableString(&dstFn) + "' exists but is not a regular file")
+                    }
+                    if overwrite == O_ALWAYS { action = 1; break }
+                    bb.out(&("replace " + printable_string.printableString(&dstFn) +
+                        "? [y]es, [n]o, [A]ll, [N]one, [r]ename: "))
+                    var key = myFgets80(mut &inp)
+                    mode = getLstatMode(&dstFn)
+                    if !isFmt(mode, sys.S_IFREG) {
+                        bb.errorMsgAndDie("'" + printable_string.printableString(&dstFn) + "' exists but is not a regular file")
+                    }
+                    let k0 = key[0]
+                    if k0 == 'A' {
+                        overwrite = O_ALWAYS
+                        action = 1
+                        break
+                    } else if k0 == 'y' {
+                        action = 1
+                        break
+                    } else if k0 == 'N' {
+                        overwrite = O_NEVER
+                        action = 0
+                        break
+                    } else if k0 == 'n' {
+                        action = 0
+                        break
+                    } else if k0 == 'r' {
+                        bb.out("new name: ")
+                        key = myFgets80(mut &inp)
+                        // chomp
+                        if len(key) > 0 && key[len(key) - 1] == '\n' { key = key[0..len(key) - 1].clone() }
+                        // a C string: up to the first NUL
+                        for z in 0..len(key) { if key[z] == 0 { key = key[0..z].clone(); break } }
+                        dstFn = key.clone()
+                    } else {
+                        bb.out(&("error: invalid response [" + strFromBytes(&[k0]) + "]\n"))
+                    }
+                }
+            }
+        }
+
+        if action == 1 {
+            unzipCreateLeadingDirs(&dstFn)
+            dstFd = -1
+            if !isFmt(fileMode, sys.S_IFLNK) {
+                dstFd = xio.xopen3(&dstFn, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_NOFOLLOW, fileMode)
+            }
+            if quiet == 0 { bb.out(&("  inflating: " + printable_string.printableString(&dstFn) + "\n")) }
+        }
+        if action == 1 || action == 2 {
+            if isFmt(fileMode, sys.S_IFLNK) {
+                if dstFd != 1 { unzipExtractSymlink(mut &symlinkPlaceholders, &zip, &dstFn) }
+            } else {
+                unzipExtract(&zip, dstFd)
+                if dstFd != 1 { sys.close(dstFd) }
+            }
+        } else {
+            unzipSkip(zip.cmpsize)
+        }
+        totalEntries += 1
+    }
+    unsafe_symlink_target.createLinksFromList(&symlinkPlaceholders)
+
+    if (opts & OPT_L) != 0 && quiet <= 1 {
+        if verbose == 0 {
+            bb.out(&(" --------" + spaces(21) + "-------\n" + padLeft(&totalUsize.toStr(), 9) + spaces(21) +
+                totalEntries.toStr() + " files\n"))
+        } else {
+            var percents = totalUsize - totalSize
+            if percents < 0 { percents = 0 }
+            percents = percents * 100
+            if totalUsize != 0 { percents = percents / totalUsize }
+            bb.out(&("--------          ------- ----" + spaces(28) + "----\n" + padLeft(&totalUsize.toStr(), 8) +
+                padLeft(&totalSize.toStr(), 17) + padLeft(&percents.toStr(), 4) + "%" + spaces(28) +
+                totalEntries.toStr() + " files\n"))
+        }
+    }
+    return 0
+}
