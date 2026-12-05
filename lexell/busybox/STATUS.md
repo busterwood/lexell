@@ -27,6 +27,7 @@
 | fgrep | findutils/grep.c | | (see grep) | |
 | find | findutils/find.c | 13/13 | 113/113 | 3/3 |
 | fold | coreutils/fold.c | 4/4 | 32/32 |  |
+| free | procps/free.c |  | 26/26 |  |
 | grep | findutils/grep.c | 48/48 (3 skipped as in the reference) | 156/156 | 3/3 |
 | head | coreutils/head.c | 3/3 | 42/42 | 4/4 |
 | hostid | coreutils/hostid.c | 1/1 | 7/7 |  |
@@ -74,6 +75,7 @@
 | unexpand | coreutils/expand.c | 24/24 |  |  |
 | uniq | coreutils/uniq.c | 14/14 | 38/38 |  |
 | unix2dos | coreutils/dos2unix.c |  | 30/30 |  |
+| uptime | procps/uptime.c | 1/1 | 15/15 |  |
 | usleep | coreutils/usleep.c |  | 15/15 | 2/2 |
 | uudecode | coreutils/uudecode.c |  | 39/39 |  |
 | uuencode | coreutils/uuencode.c | 19/19 | 18/18 |  |
