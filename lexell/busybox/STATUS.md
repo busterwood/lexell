@@ -9,6 +9,7 @@
 | base32 | coreutils/uudecode.c |  | 35/35 |  |
 | base64 | coreutils/uudecode.c |  | 33/33 |  |
 | basename | coreutils/basename.c | 2/2 | 20/20 |  |
+| bc | miscutils/bc.c | 69/69 | 274/274 | 21/21 |
 | bunzip2 | archival/bbunzip.c | 12/12 (+5 bzcat) | 44/44 (with bzcat) |  |
 | bzcat | archival/bbunzip.c | 5/5 | in bunzip2 cases |  |
 | bzip2 | archival/bzip2.c | no upstream tests | 61/61 | 4/4 |
@@ -28,6 +29,7 @@
 | crontab | miscutils/crontab.c | - | 30/30 (the -e editor path stops at initgroups: EPERM in the harness namespace, on both sides) |  |
 | cut | coreutils/cut.c | 46/46 | 61/61 |  |
 | date | coreutils/date.c | 7/7 | 206/206 | - |
+| dc | miscutils/bc.c | 36/36 | 228/228 | 11/11 |
 | dd | coreutils/dd.c | 6/6 | 171/171 |  |
 | df | coreutils/df.c | n/a | 70/70 |  |
 | diff | editors/diff.c | 18/18 | 146/146 | 1/1 |
