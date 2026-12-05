@@ -18,6 +18,9 @@ import "../libbb/time"
 import "../libbb/vfork_daemon_rexec"
 import "../libbb/xconnect"
 import "../libbb/xio"
+import "collections"
+import "proc"
+import "task"
 
 const IAC: int = 255
 const DONT: int = 254
@@ -45,7 +48,6 @@ const TIOCSWINSZ: int = 0x5414
 const TIOCSPGRP: int = 0x5410
 const UINT_MAX: int = 0xffffffff
 
-var WATCH_CHILD: bool = false          // -K
 
 type TConn = record {
     kind: int
@@ -67,6 +69,8 @@ type T = record {
     verbose: int
     loginpath: str
     issuefile: str
+    trackKids: bool
+    kids: []proc.Child         // the shells, with -K (handle_sigchld), polled by pidfd
 }
 
 fn log1(t: &T, msg: &str) { if t.verbose != 0 { bb.errorMsg(msg) } }
@@ -510,12 +514,6 @@ fn (t: mut &T) shouldPollRead(io: mut &ioloop.IoState, id: int): int {
 fn (t: mut &T) shouldPollWrite(io: mut &ioloop.IoState, id: int): int {
     let k = t.conns[id].kind
     if k == K_ACCEPT { return 0 }
-    if WATCH_CHILD {
-        // SIGNALS: the C installs handle_sigchld for -K (marks the sessions whose shell exited);
-        // here the children are polled for with waitpid(WNOHANG) every 100 ms instead
-        onSignal(mut &t, sys.SIGCHLD)
-        ioloop.decreaseCurrentTimeout(mut &io, 100000)
-    }
     if k == K_PTY2NET { return pty2netShouldPollWrite(mut &t, mut &io, id) }
     return net2ptyShouldPollWrite(mut &t, mut &io, id)
 }
@@ -542,18 +540,41 @@ fn (t: mut &T) write(io: mut &ioloop.IoState, id: int): int {
     return 0
 }
 
-// onSignal: the reaction to a signal (handle_sigchld): mark the sessions whose shell has exited
-fn onSignal(t: mut &T, sig: int) {
-    if sig != sys.SIGCHLD { return }
-    while true {
-        let w = sys.waitpid(-1, sys.WNOHANG)
-        if w.pid <= 0 { break }
+// onChildren (handle_sigchld): mark the sessions whose shell has exited
+fn onChildren(t: mut &T, io: mut &ioloop.IoState) {
+    var k = 0
+    while k < len(t.kids) {
+        let pid = t.kids[k].pid()
+        var ended = false
+        match t.kids[k].tryWait() {
+            Ok(r) {
+                match r {
+                    Some(e) { ended = true }
+                    None {}
+                }
+            }
+            Err(e) {}
+        }
+        if !ended {
+            k += 1
+            continue
+        }
+        collections.swapRemove(mut &t.kids, k)
         for i in 0..len(t.conns) {
-            if t.conns[i].kind != K_ACCEPT && t.conns[i].shellPid == w.pid {
+            if t.conns[i].kind != K_ACCEPT && t.conns[i].shellPid == pid {
                 // mark the conn to close soon
                 t.conns[i].shellPid = -1
             }
         }
+    }
+    syncWatch(&t, mut &io)
+}
+
+fn syncWatch(t: &T, io: mut &ioloop.IoState) {
+    io.watchFds = []
+    for c in &t.kids {
+        let fd = c.pidfd()
+        if fd >= 0 { append(mut &io.watchFds, fd) }
     }
 }
 
@@ -633,13 +654,19 @@ fn makeNewSession(t: mut &T, io: mut &ioloop.IoState, sockrd: int) {
         t.conns[toNet].sibling = toPty
         t.conns[toNet].shellPid = pid
         t.conns[toPty].shellPid = pid
+        if t.trackKids {
+            append(mut &t.kids, proc.adopt(pid))
+            syncWatch(&t, mut &io)
+        }
         return
     }
 
     // Child
     // Restore default signal handling ASAP
-    sys.signalDisp(sys.SIGCHLD, sys.SIG_DFL)
-    sys.signalDisp(sys.SIGPIPE, sys.SIG_DFL)
+    proc.afterFork()
+    proc.prepareExec()
+    task.defaultAction(task.SIGCHLD)
+    task.defaultAction(task.SIGPIPE)
 
     // Make new session and process group
     let spid = sys.setsid()
@@ -686,7 +713,7 @@ fn setFlag(tio: mut &[byte], off: int, mask: int, on: bool) {
 
 pub fn main(argvIn: []str): int {
     var args = argvIn
-    var t = T{conns: [], verbose: 0, loginpath: "/bin/login", issuefile: "/etc/issue.net"}
+    var t = T{conns: [], verbose: 0, loginpath: "/bin/login", issuefile: "/etc/issue.net", kids: [], trackKids: false}
 
     // Even if !STANDALONE, we accept (and ignore) -i, thus people don't need to guess whether it's ok to pass -i to us
     let o = getopt.getopt32(&args, "^f:l:Kip:b:FSw:+v\0wF:i--w:w--i:vv")
@@ -729,15 +756,14 @@ pub fn main(argvIn: []str): int {
         addConn(mut &t, mut &io, K_ACCEPT, 1, masterFd, -1)
     }
     // We don't want to die if just one session is broken
-    sys.signalDisp(sys.SIGPIPE, sys.SIG_IGN)
+    task.ignore(task.SIGPIPE)
 
     if o.on('K') {
-        // SIGNALS: the C installs handle_sigchld for -K; see shouldPollWrite
-        WATCH_CHILD = true
-        sys.signalDisp(sys.SIGCHLD, sys.SIG_DFL)
+        // signal(SIGCHLD, handle_sigchld): the shells are Child values whose pidfds the loop watches
+        t.trackKids = true
     } else {
         // prevent dead children from becoming zombies
-        sys.signalDisp(sys.SIGCHLD, sys.SIG_IGN)
+        task.ignore(task.SIGCHLD)
     }
 
     if wait {
@@ -748,6 +774,8 @@ pub fn main(argvIn: []str): int {
     io.flags = io.flags | ioloop.FLAG_EXIT_IF_TIMEOUT
     while true {
         let rc = ioloop.run(mut &io, mut &t)
+        if rc == ioloop.WATCHED { onChildren(mut &t, mut &io) }
+        if rc == ioloop.CANCELLED { break }
         if rc == ioloop.NO_CONNS {
             // inetd mode (not -w), and it's closed now
             break

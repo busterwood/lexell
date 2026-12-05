@@ -1,0 +1,338 @@
+// brctl: manage ethernet bridges (networking/brctl.c), with FEATURE_BRCTL_FANCY and
+// FEATURE_BRCTL_SHOW. Works in /sys/class/net, and with ioctls for addbr/delbr/addif/delif.
+// applet: brctl
+
+import "../libbb/bb"
+import "../libbb/cfmt"
+import "../libbb/change_identity"
+import "../libbb/num"
+import "../libbb/sys"
+import "../libbb/xconnect"
+import "../libbb/xio"
+
+const SIOCBRADDBR: int = 0x89a0
+const SIOCBRDELBR: int = 0x89a1
+const SIOCBRADDIF: int = 0x89a2
+const SIOCBRDELIF: int = 0x89a3
+const COMMON_BUFSIZE: int = 4096
+
+fn keywords(): []str {
+    return ["addbr", "delbr", "addif", "delif", "stp", "showstp", "setageing", "setfd", "sethello", "setmaxage",
+    "setpathcost", "setportprio", "setbridgeprio", "showmacs", "show"]
+}
+const ARG_addbr: int = 0
+const ARG_delbr: int = 1
+const ARG_addif: int = 2
+const ARG_delif: int = 3
+const ARG_stp: int = 4
+const ARG_showstp: int = 5
+const ARG_setageing: int = 6
+const ARG_setpathcost: int = 10
+const ARG_setportprio: int = 11
+const ARG_setbridgeprio: int = 12
+const ARG_showmacs: int = 13
+const ARG_show: int = 14
+
+fn indexInStrings(list: &[]str, s: &str): int {
+    for i in 0..len(list) { if list[i] == s { return i } }
+    return -1
+}
+
+fn firstN(s: &str, n: int): str { return if len(s) > n { s[0..n].clone() } else { s.clone() } }
+
+fn padLeft(s: &str, w: int): str {
+    var r = s.clone()
+    while len(r) < w { r = " " + r }
+    return r
+}
+
+fn zpad(s: &str, w: int): str {
+    var r = s.clone()
+    while len(r) < w { r = "0" + r }
+    return r
+}
+
+fn hex(v: int): str {
+    if v == 0 { return "0" }
+    let d = "0123456789abcdef"
+    var s = ""
+    var x = v
+    while x > 0 {
+        s = d[x & 15..(x & 15) + 1] + s
+        x = x >> 4
+    }
+    return s
+}
+
+// str_to_jiffies
+fn strToJiffies(timeStr: &str): int {
+    let d = cfmt.strtod(timeStr)
+    if d.used == 0 || d.value < 0.0f { bb.errorMsgAndDie("invalid argument '" + timeStr + "' to 'timespec'") }
+    var dd = d.value * 100.0f
+    // For purposes of brctl, capping SECONDS by ~20 million seconds is quite enough:
+    if dd > 2147483647.0f { dd = 2147483647.0f }
+    if dd != dd { return 0 }               // NaN: the conversion gives 0 on x86
+    return int(dd)
+}
+
+// read_file: the text of the file without one trailing newline, "" when it cannot be read; ok says whether it could.
+type Rf = value record { text: str; ok: bool }
+
+fn readFile(name: &str): Rf {
+    match xio.readFile(name) {
+        None { return Rf{text: "", ok: false} }
+        Some(s0) {
+            var s = s0
+            if len(s) > COMMON_BUFSIZE - 1 { s = s[0..COMMON_BUFSIZE - 1].clone() }
+            // the C buffer is a string: it ends at a NUL
+            for i in 0..len(s) { if s[i] == 0 { s = s[0..i].clone(); break } }
+            if len(s) != 0 && s[len(s) - 1] == '\n' { s = s[0..len(s) - 1].clone() }
+            return Rf{text: s, ok: true}
+        }
+    }
+}
+
+fn rd(path: &str): str { return readFile(path).text }
+
+fn xstrtouText(s: &str): int { return num.xstrtou(s, 0) }
+
+// NB: we are in /sys/class/net
+fn showBridge(name: &str, needHdr: bool): bool {
+    let base = firstN(name, 16) + "/bridge/"
+    let id = readFile(base + "bridge_id")
+    if !id.ok { return false }           // this iface is not a bridge
+    if needHdr { bb.out("bridge name\tbridge id\t\tSTP enabled\tinterfaces\n") }
+    bb.out(name + "\t\t" + id.text + "\t")
+    var stp = rd(base + "stp_state")
+    if stp == "0" { stp = "no" } else if stp == "1" { stp = "yes" }
+    bb.out(stp)
+    // "BR/bridge/" -> "BR/brif"
+    let brif = firstN(name, 16) + "/brif"
+    var tabs = false
+    match sys.readdirAll(brif) {
+        Some(ents) {
+            for e in &ents {
+                if e.name == "." || e.name == ".." { continue }
+                if tabs { bb.out("\t\t\t\t\t") } else { tabs = true }
+                bb.out("\t\t" + e.name + "\n")
+            }
+        }
+        None {}
+    }
+    if !tabs { bb.out("\n") }       // bridge has no interfaces
+    return true
+}
+
+fn writeUint(name: &str, leaf: &str, val: int) {
+    let path = firstN(name, 16) + "/" + leaf
+    let fd = xio.xopen(&path, sys.O_WRONLY)
+    if !sys.writeStr(fd, val.toStr() + "\n") { bb.perrorMsgAndDie(name) }
+    sys.close(fd)
+}
+
+fn showBridgeMacs(name: &str) {
+    let path = firstN(name, 16) + "/brforward"
+    let fd = sys.open(&path, sys.O_RDONLY)
+    if fd < 0 { bb.errorMsgAndDie("bridge " + name + " does not exist") }
+    var macs: []str = []        // the sort key (the mac bytes) and the entry
+    var ents: []str = []
+    while true {
+        var b: []byte = array(16, byte(0))
+        let cc = sys.fullRead(fd, mut &b, 16)
+        if cc == 0 { break }
+        if cc != 16 { bb.perrorMsgAndDie("can't read bridge " + name + " forward db") }
+        var key = ""
+        for i in 0..6 { key += zpad(&hex(int(b[i])), 2) }
+        let age = int(b[8]) | (int(b[9]) << 8) | (int(b[10]) << 16) | (int(b[11]) << 24)
+        var mac = ""
+        for i in 0..6 {
+            if i > 0 { mac += ":" }
+            mac += zpad(&hex(int(b[i])), 2)
+        }
+        let line = padLeft(&int(b[6]).toStr(), 3) + "\t" + mac + "\t" + (if b[7] != 0 { "yes" } else { "no" }) + "\t\t" +
+            padLeft(&(age / 100).toStr(), 4) + "." + zpad(&(age % 100).toStr(), 2) + "\n"
+        append(mut &macs, key)
+        append(mut &ents, line)
+    }
+    sys.close(fd)
+    // qsort by memcmp of the mac
+    var order: []int = []
+    for i in 0..len(macs) { append(mut &order, i) }
+    for i in 1..len(order) {
+        var j = i
+        while j > 0 && macs[order[j - 1]] > macs[order[j]] {
+            let t = order[j]
+            order[j] = order[j - 1]
+            order[j - 1] = t
+            j -= 1
+        }
+    }
+    bb.out("port no\tmac addr\t\tis local?\tageing timer\n")
+    for i in &order { bb.out(ents[i]) }
+}
+
+fn showBridgeTimer(msg: &str, text: &str) {
+    let centisec = int(num.xstrtouRangeSfx(text, 0, 0, num.U64_MAX, &num.NO_SUFFIXES))
+    let sec = (centisec / 100) & 0xffffffff
+    let csec = centisec % 100
+    bb.out(msg + padLeft(&sec.toStr(), 4) + "." + zpad(&csec.toStr(), 2))
+}
+
+fn showBridgeState(state: int): str {
+    let names: []str = ["disabled", "listening", "learning", "forwarding", "blocking"]
+    if state >= 0 && state < 5 { return names[state].clone() }
+    return state.toStr()
+}
+
+fn showBridgePort(name: &str) {
+    let base = firstN(name, 16) + "/brport/"
+    bb.out(name + " (" + xstrtouText(&rd(base + "port_no")).toStr() + ")\n")
+    bb.out(" port id\t\t" + zpad(&hex(xstrtouText(&rd(base + "port_id"))), 4))
+    bb.out("\t\t\tstate\t\t" + padLeft(&showBridgeState(xstrtouText(&rd(base + "state"))), 15) + "\n")
+    bb.out(" designated root\t" + rd(base + "designated_root"))
+    bb.out("\tpath cost\t\t" + padLeft(&xstrtouText(&rd(base + "path_cost")).toStr(), 4) + "\n")
+    bb.out(" designated bridge\t" + rd(base + "designated_bridge"))
+    showBridgeTimer("\tmessage age timer\t", &rd(base + "message_age_timer"))
+    bb.out("\n designated port\t" + zpad(&hex(xstrtouText(&rd(base + "designated_port"))), 4))
+    showBridgeTimer("\t\t\tforward delay timer\t", &rd(base + "forward_delay_timer"))
+    bb.out("\n designated cost\t" + padLeft(&xstrtouText(&rd(base + "designated_cost")).toStr(), 4))
+    showBridgeTimer("\t\t\thold timer\t\t", &rd(base + "hold_timer"))
+    bb.out("\n flags\t\t\t")
+    if rd(base + "config_pending") != "0" { bb.out("CONFIG_PENDING ") }
+    if rd(base + "change_ack") != "0" { bb.out("TOPOLOGY_CHANGE_ACK ") }
+    if rd(base + "hairpin_mode") != "0" { bb.out("\n hairpin mode\t\t" + padLeft(&xstrtouText(&rd(base + "hairpin_mode")).toStr(), 4)) }
+    bb.out("\n\n")
+}
+
+fn showBridgeStp(name: &str) {
+    let base = firstN(name, 16) + "/bridge/"
+    let id = readFile(base + "bridge_id")
+    if !id.ok { bb.errorMsgAndDie("bridge " + name + " does not exist") }
+    bb.out(name + "\n bridge id\t\t" + id.text)
+    bb.out("\n designated root\t" + rd(base + "root_id"))
+    bb.out("\n root port\t\t" + padLeft(&xstrtouText(&rd(base + "root_port")).toStr(), 4) + "\t\t\t")
+    bb.out("path cost\t\t" + padLeft(&xstrtouText(&rd(base + "root_path_cost")).toStr(), 4) + "\n")
+    var t = rd(base + "max_age")
+    showBridgeTimer(" max age\t\t", &t)
+    showBridgeTimer("\t\t\tbridge max age\t\t", &t)
+    t = rd(base + "hello_time")
+    showBridgeTimer("\n hello time\t\t", &t)
+    showBridgeTimer("\t\t\tbridge hello time\t", &t)
+    t = rd(base + "forward_delay")
+    showBridgeTimer("\n forward delay\t\t", &t)
+    showBridgeTimer("\t\t\tbridge forward delay\t", &t)
+    showBridgeTimer("\n ageing time\t\t", &rd(base + "ageing_time"))
+    showBridgeTimer("\n hello timer\t\t", &rd(base + "hello_timer"))
+    showBridgeTimer("\t\t\ttcn timer\t\t", &rd(base + "tcn_timer"))
+    showBridgeTimer("\n topology change timer\t", &rd(base + "topology_change_timer"))
+    showBridgeTimer("\t\t\tgc timer\t\t", &rd(base + "gc_timer"))
+    bb.out("\n flags\t\t\t")
+    if rd(base + "topology_change") != "0" { bb.out("TOPOLOGY_CHANGE ") }
+    if rd(base + "topology_change_detected") != "0" { bb.out("TOPOLOGY_CHANGE_DETECTED ") }
+    bb.out("\n\n\n")
+    // Show bridge ports: "BR/bridge/" -> "BR/brif"
+    match sys.readdirAll(firstN(name, 16) + "/brif") {
+        Some(ents) {
+            for e in &ents {
+                if e.name == "." || e.name == ".." { continue }
+                showBridgePort(&e.name)
+            }
+        }
+        None {}
+    }
+}
+
+pub fn main(argv: []str): int {
+    var ai = 1
+    if ai >= len(argv) { bb.showUsage() }          // bare "brctl" shows --help
+    change_identity.xchdir("/sys/class/net")
+    let kw = keywords()
+    let key = indexInStrings(&kw, &argv[ai])
+    if key == -1 { bb.errorMsgAndDie("invalid argument '" + argv[ai] + "' to '" + bb.applet() + "'") }
+    ai += 1
+
+    if key == ARG_show {                        // show [BR]...
+        var needHdr = true
+        var exitcode = 0
+        if ai < len(argv) {
+            // "show BR1 BR2 BR3"
+            while ai < len(argv) {
+                if showBridge(&argv[ai], needHdr) {
+                    needHdr = false
+                } else {
+                    bb.errorMsg("bridge " + argv[ai] + " does not exist")
+                    exitcode = 1
+                }
+                ai += 1
+            }
+            return exitcode
+        }
+        // "show" (if no ifaces, shows nothing, not even header)
+        match sys.readdirAll(".") {
+            Some(ents) {
+                for e in &ents {
+                    if e.name == "." || e.name == ".." { continue }
+                    if showBridge(&e.name, needHdr) { needHdr = false }
+                }
+            }
+            None { bb.perrorMsgAndDie("can't open '.'") }
+        }
+        return exitcode
+    }
+
+    if ai >= len(argv) { bb.showUsage() }         // All of the below need at least one argument
+    let br = argv[ai].clone()
+    ai += 1
+
+    if key == ARG_addbr || key == ARG_delbr {
+        let fd = xconnect.xsocket(sys.AF_INET, sys.SOCK_STREAM, 0)
+        var nm: []byte = []
+        for c in br.bytes() { append(mut &nm, c) }
+        append(mut &nm, byte(0))
+        xio.ioctlOrPerrorAndDie(fd, if key == ARG_addbr { SIOCBRADDBR } else { SIOCBRDELBR }, mut &nm, "bridge " + br)
+        sys.close(fd)
+        return 0
+    }
+    if key == ARG_showmacs {
+        showBridgeMacs(&br)
+        return 0
+    }
+    if key == ARG_showstp {
+        showBridgeStp(&br)
+        return 0
+    }
+    if ai >= len(argv) { bb.showUsage() }         // All of the below need at least two arguments
+
+    if key == ARG_stp {
+        let noYes: []str = ["0", "off", "n", "no", "1", "on", "y", "yes"]
+        let onoff = indexInStrings(&noYes, &argv[ai])
+        if onoff < 0 { bb.errorMsgAndDie("invalid argument '" + argv[ai] + "' to '" + bb.applet() + "'") }
+        writeUint(&br, "bridge/stp_state", onoff / 4)
+        return 0
+    }
+    if key >= ARG_setageing && key < ARG_setageing + 4 {         // time related ops
+        let leaves: []str = ["bridge/ageing_time", "bridge/forward_delay", "bridge/hello_time", "bridge/max_age"]
+        writeUint(&br, &leaves[key - ARG_setageing], strToJiffies(&argv[ai]))
+        return 0
+    }
+    if key == ARG_setbridgeprio {
+        writeUint(&br, "bridge/priority", num.xatoiPositive(&argv[ai]))
+        return 0
+    }
+    if key == ARG_setpathcost || key == ARG_setportprio {
+        if ai + 1 >= len(argv) { bb.showUsage() }
+        // BR is not used (and ignored!) for these commands
+        let leaves: []str = ["brport/path_cost", "brport/priority"]
+        writeUint(&argv[ai], &leaves[key - ARG_setpathcost], num.xatoiPositive(&argv[ai + 1]))
+        return 0
+    }
+    // key == ARG_addif || key == ARG_delif
+    let fd = xconnect.xsocket(sys.AF_INET, sys.SOCK_STREAM, 0)
+    var ifr = xio.ifreqNamed(&br)
+    let idx = sys.ifNametoindex(&argv[ai])
+    if idx == 0 { bb.perrorMsgAndDie("iface " + argv[ai]) }
+    for i in 0..4 { ifr[16 + i] = byte((idx >> (8 * i)) & 255) }
+    xio.ioctlOrPerrorAndDie(fd, if key == ARG_addif { SIOCBRADDIF } else { SIOCBRDELIF }, mut &ifr, "bridge " + br)
+    sys.close(fd)
+    return 0
+}

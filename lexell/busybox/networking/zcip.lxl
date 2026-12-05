@@ -1,0 +1,332 @@
+// zcip: manage a ZeroConf IPv4 link-local address (networking/zcip.c, RFC 3927).
+// applet: zcip
+
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/poll_wait"
+import "../libbb/sys"
+import "../libbb/time"
+import "../libbb/vfork_daemon_rexec"
+import "../libbb/xconnect"
+import "../libbb/xio"
+
+const PROBE_WAIT: int = 1                // 0-1 seconds before sending 1st probe
+const PROBE_MIN: int = 1                 // 1-2 seconds between probes
+const PROBE_MAX: int = 2
+const PROBE_NUM: int = 3                 // total probes to send
+const ANNOUNCE_INTERVAL: int = 2         // 2 seconds between announces
+const ANNOUNCE_NUM: int = 3              // announces to send
+const CONFLICT_MULTIPLIER: int = 2       // if probe/announce sees a conflict, multiply RANDOM(NUM_CONFLICT) by...
+const DEFEND_INTERVAL: int = 10          // if we monitor and see a conflict, how long is defend state?
+
+// States during the configuration process.
+const PROBE: int = 0
+const ANNOUNCE: int = 1
+const MONITOR: int = 2
+const DEFEND: int = 3
+
+const SOCK_FD: int = 3
+const SOCK_PACKET: int = 10
+const AF_PACKET: int = 17
+const ETH_P_ARP: int = 0x0806
+const ETHERTYPE_IP: int = 0x0800
+const ARPHRD_ETHER: int = 1
+const ARPOP_REQUEST: int = 1
+const ARPOP_REPLY: int = 2
+const SIOCGIFHWADDR: int = 0x8927
+const IN_CLASSB_NET: int = 0xffff0000
+const IN_CLASSB_HOST: int = 0x0000ffff
+const U32: int = 0xffffffff
+
+type G = record {
+    ifaceName: str
+    ourEth: []byte       // 6 bytes
+    localnetIp: int      // host order
+    script: str
+}
+
+fn nowUs(): int { return time.monotonicUs() & U32 }
+
+// htonl of a host order value, as the four bytes in memory
+fn nipBytes(host: int): []byte {
+    return [byte((host >> 24) & 255), byte((host >> 16) & 255), byte((host >> 8) & 255), byte(host & 255)]
+}
+
+// Pick a random link local IP address on 169.254/16, except that the first and last 256 addresses are reserved.
+fn pickNip(g: &G): []byte {
+    var tmp = 0
+    while true {
+        tmp = sys.rand() & IN_CLASSB_HOST
+        if tmp <= IN_CLASSB_HOST - 0x0200 { break }
+    }
+    return nipBytes((g.localnetIp + 0x0100 + tmp) & U32)
+}
+
+fn nipToA(nip: &[byte]): str { return sys.inetNtoa(nip) }
+
+// Broadcast an ARP packet (always a request).
+fn sendArpRequest(g: &G, sourceNip: &[byte], targetEth: &[byte], targetNip: &[byte]) {
+    var p: []byte = array(42, byte(0))
+    // ether header
+    p[12] = byte(ETH_P_ARP >> 8)
+    p[13] = byte(ETH_P_ARP & 255)
+    for i in 0..6 { p[6 + i] = g.ourEth[i] }
+    for i in 0..6 { p[i] = byte(255) }
+    // arp request
+    p[14] = byte(ARPHRD_ETHER >> 8)
+    p[15] = byte(ARPHRD_ETHER & 255)
+    p[16] = byte(ETHERTYPE_IP >> 8)
+    p[17] = byte(ETHERTYPE_IP & 255)
+    p[18] = 6
+    p[19] = 4
+    p[20] = 0
+    p[21] = byte(ARPOP_REQUEST)
+    for i in 0..6 { p[22 + i] = g.ourEth[i] }
+    for i in 0..4 { p[28 + i] = sourceNip[i] }
+    for i in 0..6 { p[32 + i] = targetEth[i] }
+    for i in 0..4 { p[38 + i] = targetNip[i] }
+    // send it: sendto() to the interface sockaddr, plain send() would say "socket is not connected"
+    var sa: []byte = array(16, byte(0))
+    for i in 0..len(g.ifaceName) {
+        if i >= 13 { break }
+        sa[2 + i] = g.ifaceName[i]
+    }
+    xio.xsendto(SOCK_FD, &p, 42, &sa, 16)
+}
+
+// Run a script: the exit status, or a negative errno when it could not be started.
+fn run(g: &G, param: &str, nip: &[byte], haveNip: bool): int {
+    var addr = ""
+    if haveNip {
+        addr = nipToA(nip)
+        sys.setenv("ip", addr)
+    }
+    var msg = param + " " + g.ifaceName
+    if haveNip { msg += " " + addr }
+    bb.infoMsg(&msg)
+    let sargv: []str = [g.script.clone(), param.clone()]
+    let status = vfork_daemon_rexec.spawnAndWait(&sargv)
+    if haveNip { sys.unsetenv("ip") }
+    if status < 0 {
+        bb.errorMsgErrno(param + " " + g.ifaceName, vfork_daemon_rexec.spawnErrno())
+        return -vfork_daemon_rexec.spawnErrno()
+    }
+    if status != 0 { bb.errorMsg("script " + g.script + " " + param + " failed, exitcode=" + (status & 0xff).toStr()) }
+    return status
+}
+
+// Milliseconds of random delay, up to "secs" seconds.
+fn randomDelayMs(secs: int): int { return sys.rand() % (secs * 1000) }
+
+fn zeroNip(a: &[byte]): bool { return a[0] == 0 && a[1] == 0 && a[2] == 0 && a[3] == 0 }
+
+fn sameNip(a: &[byte], b: &[byte]): bool { return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] }
+
+pub fn main(argvIn: []str): int {
+    var args = argvIn
+    var g = G{ifaceName: "", ourEth: array(6, byte(0)), localnetIp: 0, script: ""}
+    var chosenNip: []byte = [0, 0, 0, 0]
+    var conflicts = 0
+    var timeoutMs = 0
+    let nullEth: []byte = array(6, byte(0))
+
+    // Parse commandline: prog [options] ifname script; exactly 2 args; -v accumulates and implies -f
+    let o = getopt.getopt32(&args, "^fqr:l:v\x00=2:vv:vf")
+    let opts = o.flags
+    let foreground = opts & 1 != 0
+    let quit = opts & 2 != 0
+    let rest = o.argv.clone()
+
+    // Open an ARP socket (need to do it before openlog to prevent openlog from taking fd 3 (sock_fd==3))
+    xio.xmoveFd(xconnect.xsocket(AF_PACKET, SOCK_PACKET, 0x0608), SOCK_FD)    // htons(ETH_P_ARP)
+    // bb_logenv_override
+    match bb.getenv("LOGGING") {
+        Some(m) { if m == "none" || m == "syslog" { bb.setLogmode(false) } }
+        None {}
+    }
+
+    {   // -l n.n.n.n
+        var lOpt = "169.254.0.0"
+        if o.on('l') { lOpt = o.arg('l').clone() }
+        match sys.inetAton(&lOpt) {
+            Some(net) {
+                let v = (int(net[0]) << 24) | (int(net[1]) << 16) | (int(net[2]) << 8) | int(net[3])
+                if v & IN_CLASSB_NET != v { bb.errorMsgAndDie("invalid network address") }
+                g.localnetIp = v
+            }
+            None { bb.errorMsgAndDie("invalid network address") }
+        }
+    }
+    if o.on('r') {          // -r n.n.n.n
+        match sys.inetAton(o.arg('r')) {
+            Some(ip) {
+                let v = (int(ip[0]) << 24) | (int(ip[1]) << 16) | (int(ip[2]) << 8) | int(ip[3])
+                if v & IN_CLASSB_NET != g.localnetIp { bb.errorMsgAndDie("invalid link address") }
+                chosenNip = ip
+            }
+            None { bb.errorMsgAndDie("invalid link address") }
+        }
+    }
+    g.ifaceName = rest[0].clone()
+    g.script = rest[1].clone()
+
+    sys.setenv("interface", g.ifaceName)
+
+    // Initialize the interface (modprobe, ifup, etc)
+    if run(&g, "init", &chosenNip, false) != 0 { return 1 }
+
+    // Bind to the interface's ARP socket: sockaddr { u16 sa_family; u8 sa_data[14] }
+    var sa: []byte = array(16, byte(0))
+    for i in 0..len(g.ifaceName) {
+        if i >= 13 { break }
+        sa[2 + i] = g.ifaceName[i]
+    }
+    if sys.bind(SOCK_FD, &sa, 16) != 0 { bb.perrorMsgAndDie("bind") }
+
+    // Get the interface's ethernet address
+    var ifr = xio.ifreqNamed(&g.ifaceName)
+    xio.xioctl(SOCK_FD, SIOCGIFHWADDR, mut &ifr, "SIOCGIFHWADDR")
+    for i in 0..6 { g.ourEth[i] = ifr[18 + i] }
+
+    // Start with some stable ip address, either a function of the hardware address or else the last address we used.
+    // We are taking low-order four bytes, as top-order ones aren't random enough.
+    sys.srand(int(g.ourEth[2]) | (int(g.ourEth[3]) << 8) | (int(g.ourEth[4]) << 16) | (int(g.ourEth[5]) << 24))
+
+    // Daemonize now; don't delay system startup
+    if !foreground {
+        vfork_daemon_rexec.daemonize(0)
+        bb.infoMsg("start, interface " + g.ifaceName)
+    }
+
+    // Run the dynamic address negotiation protocol, restarting after address conflicts
+    var newNip = zeroNip(&chosenNip)
+    var nsent = 0
+    var state = PROBE
+    while true {
+        if newNip {
+            chosenNip = pickNip(&g)
+            newNip = false
+        }
+        nsent = 0
+        state = PROBE
+        // the loop of one chosen address; ends with newNip set
+        while !newNip {
+            var deadlineUs = 0
+            // Poll, being ready to adjust current timeout
+            if timeoutMs == 0 { timeoutMs = randomDelayMs(PROBE_WAIT) }
+            if timeoutMs >= 0 { deadlineUs = (nowUs() + timeoutMs * 1000) & U32 }
+
+            var rv: []int = [0]
+            let pr = poll_wait.pollWait(&[SOCK_FD], &[sys.POLLIN], timeoutMs, 0, mut &rv)
+            if pr.rc < 0 { return 1 }
+            if pr.rc == 0 {                      // timed out?
+                if state == PROBE {
+                    // No conflicting ARP packets were seen: we can progress through the states
+                    if nsent < PROBE_NUM {
+                        nsent += 1
+                        timeoutMs = PROBE_MIN * 1000
+                        timeoutMs += randomDelayMs(PROBE_MAX - PROBE_MIN)
+                        sendArpRequest(&g, &nipBytes(0), &nullEth, &chosenNip)
+                        continue
+                    }
+                    // Switch to announce state
+                    nsent = 0
+                    state = ANNOUNCE
+                    // goto send_announce
+                    nsent += 1
+                    timeoutMs = ANNOUNCE_INTERVAL * 1000
+                    sendArpRequest(&g, &chosenNip, &g.ourEth, &chosenNip)
+                    continue
+                }
+                if state == ANNOUNCE {
+                    if nsent < ANNOUNCE_NUM {
+                        nsent += 1
+                        timeoutMs = ANNOUNCE_INTERVAL * 1000
+                        sendArpRequest(&g, &chosenNip, &g.ourEth, &chosenNip)
+                        continue
+                    }
+                    // Switch to monitor state
+                    run(&g, "config", &chosenNip, true)
+                    // NOTE: all other exit paths should deconfig...
+                    if quit { return 0 }
+                }
+                // default: DEFEND, MONITOR: defend period ended with no ARP replies - we won
+                timeoutMs = -1                  // never timeout in monitor state
+                state = MONITOR
+                continue
+            }
+
+            // Packet arrived, or link went down. We need to adjust the timeout in case we didn't receive a conflicting packet.
+            if timeoutMs > 0 {
+                var diff = (deadlineUs - nowUs()) & U32
+                if diff >= 0x80000000 { diff = 0 }       // (int)diff < 0: current time is greater than the expected timeout time
+                timeoutMs = (diff / 1000) | 1            // never 0
+            }
+
+            if rv[0] & sys.POLLIN == 0 {
+                if rv[0] & 8 != 0 {                      // POLLERR
+                    // links routinely go down; this shouldn't necessarily exit.
+                    bb.errorMsg("iface " + g.ifaceName + " is down")
+                    if state >= MONITOR {
+                        // Only if we are in MONITOR or DEFEND
+                        run(&g, "deconfig", &chosenNip, true)
+                    }
+                    return 1
+                }
+                continue
+            }
+
+            // Read ARP packet
+            var p: []byte = array(42, byte(0))
+            if sys.safeRead(SOCK_FD, mut &p, 42) < 0 { bb.perrorMsgAndDie("read error") }
+
+            if p[12] != byte(ETH_P_ARP >> 8) || p[13] != byte(ETH_P_ARP & 255) { continue }
+            if !(p[20] == 0 && (p[21] == byte(ARPOP_REQUEST) || p[21] == byte(ARPOP_REPLY))) { continue }
+            var ipConflict = 0
+            var sameSha = true
+            for i in 0..6 { if p[22 + i] != g.ourEth[i] { sameSha = false } }
+            if !sameSha {
+                let spa: []byte = [p[28], p[29], p[30], p[31]]
+                let tpa: []byte = [p[38], p[39], p[40], p[41]]
+                if sameNip(&spa, &chosenNip) {
+                    // A probe or reply with source_ip == chosen ip
+                    ipConflict = 1
+                }
+                if p[21] == byte(ARPOP_REQUEST) && zeroNip(&spa) && sameNip(&tpa, &chosenNip) {
+                    // A probe with source_ip == 0.0.0.0, target_ip == chosen ip: another host trying to claim this ip!
+                    ipConflict = ipConflict | 2
+                }
+            }
+            if ipConflict == 0 { continue }
+
+            // Either src or target IP conflict exists
+            if state <= ANNOUNCE {
+                // PROBE or ANNOUNCE
+                conflicts += 1
+                timeoutMs = PROBE_MIN * 1000 + CONFLICT_MULTIPLIER * randomDelayMs(conflicts)
+                newNip = true
+                continue
+            }
+
+            // MONITOR or DEFEND: only src IP conflict is a problem
+            if ipConflict & 1 != 0 {
+                if state == MONITOR {
+                    // Src IP conflict, defend with a single ARP probe
+                    timeoutMs = DEFEND_INTERVAL * 1000
+                    state = DEFEND
+                    sendArpRequest(&g, &chosenNip, &g.ourEth, &chosenNip)
+                    continue
+                }
+                // state == DEFEND: another src IP conflict, start over
+                run(&g, "deconfig", &chosenNip, true)
+                conflicts = 0
+                timeoutMs = 0
+                newNip = true
+                continue
+            }
+            // Note: if we only have a target IP conflict here (ip_conflict & 2), we expect the _kernel_ to respond to that,
+            // because chosen_nip is (expected to be) configured on this iface.
+        }
+    }
+    return 0
+}

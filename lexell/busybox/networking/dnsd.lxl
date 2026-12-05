@@ -1,0 +1,274 @@
+// dnsd: a small static DNS server (networking/dnsd.c). Answers A and PTR queries from a table
+// read from the config file (-c); the names are kept as the C code keeps them, with the length
+// of each label in place of the dots, so that a query's name can be compared as it came.
+// applet: dnsd
+
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/num"
+import "../libbb/parse_config"
+import "../libbb/sys"
+import "../libbb/udp_io"
+import "../libbb/vfork_daemon_rexec"
+import "../libbb/xconnect"
+
+const DEFAULT_TTL: int = 120
+const MAX_PACK_LEN: int = 512
+const REQ_A: int = 1
+const REQ_PTR: int = 12
+
+type Entry = record {
+    ip: []byte          // network order
+    rip: []byte         // the reversed address, undotted, no terminator
+    name: []byte        // the undotted name as a C string: it ends at the first NUL, which is not in it
+}
+
+// undot: the length of each label instead of its leading dot (the string starts with a dot).
+fn undot(b: mut &[]byte) {
+    var s = 0
+    var i = len(b) - 1
+    while i >= 0 {
+        if b[i] == '.' {
+            b[i] = byte(s & 255)
+            s = 0
+        } else {
+            s += 1
+        }
+        i -= 1
+    }
+}
+
+// The bytes up to the first NUL, as a C string would be seen.
+fn cstr(b: &[]byte): []byte {
+    var r: []byte = []
+    for c in b {
+        if c == 0 { break }
+        append(mut &r, c)
+    }
+    return r
+}
+
+fn parseConfFile(file: &str, verbose: bool): []Entry {
+    var out: []Entry = []
+    let po = parse_config.configOpen(file)
+    match po {
+        None { return out }
+        Some(p0) {
+            var p = p0
+            while true {
+                let r = p.read(2, 2, "# \t", parse_config.PARSE_NORMAL)
+                match r {
+                    None { break }
+                    Some(tok) {
+                        var ip: []byte = []
+                        match sys.inetAton(&tok[1]) {
+                            Some(b) { ip = b }
+                            None {
+                                bb.errorMsg("error at line " + p.lineno.toStr() + ", skipping")
+                                continue
+                            }
+                        }
+                        if verbose { bb.infoMsg("name:" + tok[0] + ", ip:" + tok[1]) }
+                        var nm: []byte = ['.']
+                        for c in tok[0].bytes() { append(mut &nm, c) }
+                        undot(mut &nm)
+                        // inverted order
+                        let rs = "." + int(ip[3]).toStr() + "." + int(ip[2]).toStr() + "." + int(ip[1]).toStr() + "." + int(ip[0]).toStr()
+                        var rip: []byte = []
+                        for c in rs.bytes() { append(mut &rip, c) }
+                        undot(mut &rip)
+                        append(mut &out, Entry{ip: ip, rip: rip, name: cstr(&nm)})
+                    }
+                }
+            }
+            p.close()
+        }
+    }
+    return out
+}
+
+fn lower(c: byte): int {
+    let v = int(c)
+    if v >= 65 && v <= 90 { return v + 32 }
+    return v
+}
+
+// strcasecmp(d->name, query) == 0, the query being a C string starting at qs.
+fn nameMatches(name: &[]byte, buf: &[byte], qs: int, buflen: int): bool {
+    var i = 0
+    while true {
+        let a = if i < len(name) { lower(name[i]) } else { 0 }
+        let b = if qs + i < buflen { lower(buf[qs + i]) } else { 0 }
+        if a != b { return false }
+        if a == 0 { return true }
+        i += 1
+    }
+    return true
+}
+
+// is_prefixed_with(query, rip)
+fn ripPrefix(rip: &[]byte, buf: &[byte], qs: int, buflen: int): bool {
+    for i in 0..len(rip) {
+        let b = if qs + i < buflen { buf[qs + i] } else { byte(0) }
+        if b != rip[i] { return false }
+    }
+    return true
+}
+
+fn be16(b: &[byte], at: int): int { return (int(b[at]) << 8) | int(b[at + 1]) }
+
+// table_lookup: the answer data (the address, or the name with its NUL) or None.
+fn tableLookup(d: &[]Entry, ty: int, buf: &[byte], qs: int, buflen: int): Option[[]byte] {
+    for e in d {
+        let isStar = len(e.name) >= 2 && e.name[0] == 1 && e.name[1] == '*'
+        if ty == REQ_A {
+            // search by host name
+            if !isStar {
+                if !nameMatches(&e.name, buf, qs, buflen) { continue }
+            }
+            return Some(e.ip.clone())
+        }
+        // search by IP-address; we assume (do not check) that the query ends in ".in-addr.arpa"
+        if !isStar && ripPrefix(&e.rip, buf, qs, buflen) {
+            var r = e.name.clone()
+            append(mut &r, byte(0))
+            return Some(r)
+        }
+    }
+    return None
+}
+
+// process_packet: the length of the reply in buf, or 0 for no reply.
+fn processPacket(conf: &[]Entry, ttl: int, buf: mut &[byte], buflen: int, verbose: bool, silent: bool): int {
+    if be16(buf, 4) == 0 {
+        bb.errorMsg("packet has 0 queries, ignored")
+        return 0
+    }
+    if be16(buf, 2) & 0x8000 != 0 {            // QR bit
+        bb.errorMsg("response packet, ignored")
+        return 0
+    }
+    // start of query string; the caller guarantees that the strlen is <= MAX_PACK_LEN
+    let qs = 12
+    var qlen = 0
+    while qs + qlen < buflen && buf[qs + qlen] != 0 { qlen += 1 }
+    var queryLen = qlen + 1
+    let tcAt = qs + queryLen
+    queryLen += 4
+    var answb = tcAt + 4
+    if buflen < answb {
+        bb.errorMsg("packet too short")
+        return 0
+    }
+    // QR = 1 "response", RCODE = 4 "Not Implemented"
+    var outrFlags = 0x8000 | 4
+    var errMsg = ""
+    var answered = false
+    if be16(buf, 2) & 0x7800 != 0 {
+        errMsg = "opcode != 0"
+    } else if be16(buf, tcAt + 2) != 1 {         // not class INET?
+        errMsg = "class != 1"
+    } else {
+        let ty = be16(buf, tcAt)
+        if ty != REQ_A && ty != REQ_PTR {
+            // we can't handle this query type
+            errMsg = "type is !REQ_A and !REQ_PTR"
+        } else {
+            // look up the name
+            let ans = tableLookup(conf, ty, buf, qs, buflen)
+            var outrRlen = 4
+            var data: []byte = []
+            var found = false
+            match ans {
+                Some(d) {
+                    found = true
+                    if ty == REQ_PTR { outrRlen = len(d) }
+                    data = d
+                }
+                None {}
+            }
+            if !found || answb + queryLen + 4 + 2 + outrRlen > MAX_PACK_LEN {
+                // QR = 1 "response", AA = 1 "Authoritative Answer", RCODE = 3 "Name Error"
+                errMsg = "name is not found"
+                outrFlags = 0x8000 | 0x0400 | 3
+            } else {
+                // Append answer Resource Record
+                for i in 0..queryLen { buf[answb + i] = buf[qs + i] }        // name, type, class
+                answb += queryLen
+                for i in 0..4 { buf[answb + i] = byte((ttl >> (8 * (3 - i))) & 255) }
+                answb += 4
+                buf[answb] = byte((outrRlen >> 8) & 255)
+                buf[answb + 1] = byte(outrRlen & 255)
+                answb += 2
+                for i in 0..outrRlen { buf[answb + i] = data[i] }
+                answb += outrRlen
+                if verbose { bb.infoMsg("returning positive reply") }
+                outrFlags = 0x8000 | 0x0400 | 0
+                // we have one answer
+                buf[6] = 0
+                buf[7] = 1
+                answered = true
+            }
+        }
+    }
+    if outrFlags & 0xf != 0 {                   // not a positive response
+        if verbose { bb.errorMsg(errMsg + ", " + (if silent { "dropping query" } else { "sending error reply" })) }
+        if silent { return 0 }
+    }
+    let fl = be16(buf, 2) | outrFlags
+    buf[2] = byte((fl >> 8) & 255)
+    buf[3] = byte(fl & 255)
+    buf[8] = 0
+    buf[9] = 0
+    buf[10] = 0
+    buf[11] = 0
+    buf[4] = 0
+    buf[5] = 1
+    return answb
+}
+
+pub fn main(argvIn: []str): int {
+    var args = argvIn
+    let o = getopt.getopt32(&args, "vsi:c:t:p:d")
+    var listenInterface = "0.0.0.0"
+    var fileconf = "/etc/dnsd.conf"
+    if o.on('i') { listenInterface = o.arg('i').clone() }
+    if o.on('c') { fileconf = o.arg('c').clone() }
+    var ttl = DEFAULT_TTL
+    var port = 53
+    if o.on('t') { ttl = num.xatouRange(o.arg('t'), 1, 0xffffffff) }
+    if o.on('p') { port = num.xatouRange(o.arg('p'), 1, 0xffff) }
+    if o.on('d') {
+        vfork_daemon_rexec.daemonizeOrRexec(vfork_daemon_rexec.DAEMON_CLOSE_EXTRA_FDS)
+        bb.setLogmode(false)
+    }
+    let verbose = o.on('v')
+    let silent = o.on('s')
+
+    let conf = parseConfFile(&fileconf, verbose)
+
+    let lsa = xconnect.xdotted2sockaddr(&listenInterface, port)
+    let udps = xconnect.xsocket(lsa.family(), sys.SOCK_DGRAM, 0)
+    xconnect.xbind(udps, &lsa)
+    udp_io.socketWantPktinfo(udps)             // needed for recv_from_to to work
+    bb.infoMsg("accepting UDP packets on " + xconnect.sockaddr2dotted(&lsa).unwrapOr(""))
+
+    var buf: []byte = array(MAX_PACK_LEN + 1, byte(0))
+    while true {
+        // Try to get the *DEST* address (to which of our addresses this query was directed), and reply from the same.
+        var to = lsa.copy()
+        let rr = udp_io.recvFromTo(udps, mut &buf, MAX_PACK_LEN + 1, 0, mut &to, lsa.len)
+        let r = rr.rc
+        if r < 12 || r > MAX_PACK_LEN {
+            bb.errorMsg("packet size " + r.toStr() + ", ignored")
+            continue
+        }
+        if verbose { bb.infoMsg("got UDP packet") }
+        buf[r] = byte(0)                        // paranoia
+        let n = processPacket(&conf, ttl, mut &buf, r, verbose, silent)
+        if n <= 0 { continue }
+        let from = xconnect.lsaFrom(&rr.from.sa, rr.fromLen)
+        udp_io.sendToFrom(udps, &buf, n, 0, &from, &to)
+    }
+    return 0
+}

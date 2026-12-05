@@ -9,14 +9,23 @@
 //
 // Instead of select() it uses poll() on one entry per distinct fd. The timeouts are in
 // microseconds as in C (0 means none; the loop waits forever when there is none).
+//
+// Signals: an applet that owns an inbox (task.signals) puts its mask in IoState.sigMask; the wait is
+// io.poll, which also ends when one of those signals arrives, and run then returns SIGNALLED with the
+// signal in IoState.sig. When the program is cancelled (task.cancelOn) run returns CANCELLED.
+// watchFds (child pidfds, say) are polled with the connections' fds; when one of them is readable
+// run returns WATCHED and the applet reacts (tryWait on its children).
 
 import "./sys"
+import "io" as stdio
+import "task"
 
 pub const FLAG_EXIT_IF_TIMEOUT: int = 1
-pub const FLAG_EXIT_IF_EINTR: int = 2
 pub const NO_CONNS: int = 0
 pub const TIMEOUT: int = 1
-pub const EINTR_EXIT: int = 2
+pub const SIGNALLED: int = 2
+pub const CANCELLED: int = 3
+pub const WATCHED: int = 4
 
 const UINT_MAX: int = 0xffffffff
 
@@ -30,10 +39,13 @@ pub type IoState = record {
     pub maxTimeout: int
     pub currentTimeout: int
     pub lastTimeout: int
+    pub sigMask: int          // task.Signals.mask() of the applet's inbox, 0 for none
+    pub watchFds: []int       // extra descriptors whose readability ends run with WATCHED
+    pub sig: int              // the signal that ended the last run with SIGNALLED
 }
 
 pub fn newIoState(): IoState {
-    return IoState{conns: [], order: [], flags: 0, maxTimeout: 0, currentTimeout: 0, lastTimeout: 0}
+    return IoState{conns: [], order: [], flags: 0, maxTimeout: 0, currentTimeout: 0, lastTimeout: 0, sigMask: 0, watchFds: [], sig: 0}
 }
 
 // ioloop_insert_conn: the new connection's id.
@@ -80,7 +92,8 @@ fn indexOf(xs: &[]int, v: int): int {
     return -1
 }
 
-// ioloop_run: NO_CONNS when no connection is left, TIMEOUT or EINTR_EXIT when the flags ask to.
+// ioloop_run: NO_CONNS when no connection is left, TIMEOUT when the flags ask to, SIGNALLED when a
+// signal of the inbox arrived (the C returns on EINTR for that), CANCELLED when the program was cancelled.
 pub fn run[T: Handler](io: mut &IoState, h: mut &T): int {
     io.currentTimeout = if io.maxTimeout != 0 { io.maxTimeout } else { UINT_MAX }
     while true {
@@ -122,12 +135,35 @@ pub fn run[T: Handler](io: mut &IoState, h: mut &T): int {
         io.lastTimeout = pollTimeoutUs      // may be useful to know after loop exit
         var ms = -1
         if pollTimeoutUs != UINT_MAX { ms = (pollTimeoutUs + 999) / 1000 }
-        let pr = sys.pollN(&fds, &events, ms)
+        var pfds: []stdio.PollFd = []
+        for i in 0..len(fds) { append(mut &pfds, stdio.pollFd(fds[i], events[i])) }
+        let nconn = len(fds)
+        for w in &io.watchFds { append(mut &pfds, stdio.pollFd(w, sys.POLLIN)) }
+        var nready = 0
+        match stdio.poll(mut &pfds, ms, io.sigMask) {
+            Ok(p) {
+                nready = p.ready
+                if p.sig != 0 {
+                    io.currentTimeout = if io.maxTimeout != 0 { io.maxTimeout } else { UINT_MAX }
+                    io.sig = p.sig
+                    return SIGNALLED
+                }
+                for k in nconn..len(pfds) {
+                    if pfds[k].revents != 0 {
+                        io.currentTimeout = if io.maxTimeout != 0 { io.maxTimeout } else { UINT_MAX }
+                        return WATCHED
+                    }
+                }
+            }
+            Err(e) {
+                if e.errno == stdio.ECANCELED && task.cancelled() { return CANCELLED }
+                nready = -1
+            }
+        }
         // Any function in the loop can change it, modifying next timeout
         io.currentTimeout = if io.maxTimeout != 0 { io.maxTimeout } else { UINT_MAX }
-        if pr.rc <= 0 {
-            if pr.rc == 0 && io.flags & FLAG_EXIT_IF_TIMEOUT != 0 { return TIMEOUT }
-            if pr.rc < 0 && io.flags & FLAG_EXIT_IF_EINTR != 0 && sys.errno() == sys.EINTR { return EINTR_EXIT }
+        if nready <= 0 {
+            if nready == 0 && io.flags & FLAG_EXIT_IF_TIMEOUT != 0 { return TIMEOUT }
             continue
         }
         let ids2 = io.order.clone()
@@ -136,7 +172,7 @@ pub fn run[T: Handler](io: mut &IoState, h: mut &T): int {
             var fd = io.conns[id].writeFd
             if fd >= 0 {
                 let k = indexOf(&fds, fd)
-                if k >= 0 && events[k] & sys.POLLOUT != 0 && pr.revents[k] & (sys.POLLOUT | sys.POLLERR | sys.POLLHUP) != 0 {
+                if k >= 0 && events[k] & sys.POLLOUT != 0 && pfds[k].revents & (sys.POLLOUT | sys.POLLERR | sys.POLLHUP) != 0 {
                     let rcw = h.write(mut &io, id)
                     if rcw < 0 { continue }
                 }
@@ -145,7 +181,7 @@ pub fn run[T: Handler](io: mut &IoState, h: mut &T): int {
             fd = io.conns[id].readFd
             if fd >= 0 {
                 let k = indexOf(&fds, fd)
-                if k >= 0 && events[k] & sys.POLLIN != 0 && pr.revents[k] & (sys.POLLIN | sys.POLLERR | sys.POLLHUP | sys.POLLNVAL) != 0 {
+                if k >= 0 && events[k] & sys.POLLIN != 0 && pfds[k].revents & (sys.POLLIN | sys.POLLERR | sys.POLLHUP | sys.POLLNVAL) != 0 {
                     h.read(mut &io, id)
                 }
             }

@@ -1,0 +1,230 @@
+// lpd: a small line printer daemon, run from tcpsvd or inetd (printutils/lpd.c).
+// applet: lpd
+
+import "../libbb/bb"
+import "../libbb/change_identity"
+import "../libbb/executable"
+import "../libbb/num"
+import "../libbb/sys"
+import "../libbb/vfork_daemon_rexec"
+import "../libbb/xio"
+
+// strip argument of bad chars
+fn sane(s: &str): str {
+    var r = ""
+    for c in s.bytes() {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' { r.addByte(c) }
+    }
+    return r
+}
+
+// xmalloc_reads(STDIN_FILENO, &max) with max = 4 KiB: one line without its newline, read byte by byte;
+// None at the end of the input.
+fn xmallocReadStdin(): Option[[]byte] {
+    var out: []byte = []
+    var one: []byte = array(1, byte(0))
+    while len(out) < 4 * 1024 {
+        if nonblockImmuneRead(0, mut &one) != 1 {
+            // EOF/error
+            if len(out) == 0 { return None }
+            break
+        }
+        if one[0] == '\n' { break }
+        append(mut &out, one[0])
+    }
+    return Some(out)
+}
+
+fn nonblockImmuneRead(fd: int, buf: mut &[byte]): int {
+    while true {
+        let n = sys.safeRead(fd, mut &buf, 1)
+        if n >= 0 || sys.errno() != 11 { return n }
+        var pf: []int = [fd]
+        var ev: []int = [1]
+        sys.pollN(&pf, &ev, -1)
+    }
+    return -1
+}
+
+fn sub(b: &[byte], from: int, to: int): str {
+    var s = ""
+    for i in from..to { s.addByte(b[i]) }
+    return s
+}
+
+fn hex2(v: int): str {
+    let d = "0123456789abcdef"
+    var s = ""
+    s.addByte(d[(v >> 4) & 15])
+    s.addByte(d[v & 15])
+    return s
+}
+
+fn okByte() { sys.safeWrite(1, &[byte(0)], 1) }
+
+// The err_exit: don't keep corrupted files.
+fn errExit(spooling: int, filenames: &[str]): int {
+    if spooling != 0 {
+        for i in 0..2 { if len(filenames[i]) > 0 { sys.unlink(&filenames[i]) } }
+    }
+    return 1
+}
+
+pub fn main(argvIn: []str): int {
+    var spooling = 0
+    var filenames: []str = ["", ""]
+    var ai = 1
+
+    // goto spool directory
+    if ai < len(argvIn) {
+        change_identity.xchdir(&argvIn[ai])
+        ai += 1
+    }
+
+    // error messages of xfuncs will be sent over network
+    xio.xdup2(1, 2)
+
+    // read command
+    var qline: []byte = []
+    match xmallocReadStdin() {
+        Some(b) { qline = b }
+        None { return 1 }          // eof?
+    }
+    // we understand only "receive job" command
+    if len(qline) == 0 || qline[0] != 2 {
+        bb.out("Command " + hex2(if len(qline) > 0 { int(qline[0]) } else { 0 }) + " is not supported\n")
+        return errExit(spooling, &filenames)
+    }
+
+    // parse command: "2 | QUEUE_NAME | '\n'"
+    // protect against "/../" attacks
+    let queue = sane(&sub(&qline, 1, len(qline)))
+    if len(queue) == 0 { return 1 }
+
+    // queue is a directory -> chdir to it and enter spooling mode
+    spooling = if sys.chdir(&queue) == 0 { 1 } else { 0 }
+
+    while true {
+        // signal OK
+        okByte()
+
+        // get subcommand
+        // valid s must be of form: "SUBCMD | LEN | space | FNAME"
+        // N.B. we bail out on any error
+        var sline: []byte = []
+        var eof = false
+        match xmallocReadStdin() {
+            Some(b) { sline = b }
+            None { eof = true }
+        }
+        if eof {      // (probably) EOF
+            // non-spooling mode or no spool helper specified
+            if spooling == 0 || ai >= len(argvIn) { return 0 }          // the only non-error exit
+            // spooling mode but we didn't see both ctrlfile & datafile
+            if spooling != 7 { return errExit(spooling, &filenames) }       // reject job
+
+            // spooling mode and spool helper specified -> exec spool helper
+            // read and delete ctrlfile
+            var q = xio.xreadFile(&filenames[0])
+            sys.unlink(&filenames[0])
+            // provide datafile name
+            sys.setenv("DATAFILE", filenames[1])
+            // parse control file by "\n"
+            var qp = 0
+            while true {
+                var nl = -1
+                for i in qp..len(q) { if nl < 0 && q[i] == '\n' { nl = i } }
+                if nl < 0 || qp >= len(q) { break }
+                let c0 = q[qp]
+                if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) { break }
+                // q is a line of <SYM><VALUE>, we are setting environment string <SYM>=<VALUE>.
+                // Ignoring "l<datafile>", exporting others:
+                if c0 != 'l' {
+                    var v = ""
+                    v.addByte(c0)
+                    sys.setenv(v, q[qp + 1..nl])
+                }
+                qp = nl + 1             // next line
+            }
+            // helper should not talk over network. this call reopens stdio fds to "/dev/null".
+            vfork_daemon_rexec.daemonizeOrRexec(vfork_daemon_rexec.DAEMON_DEVNULL_STDIO | vfork_daemon_rexec.DAEMON_ONLY_SANITIZE)
+            executable.execvpOrDie(&argvIn[ai..len(argvIn)])
+        }
+
+        // validate input. we understand only "control file" or "data file" subcmds
+        let cmd = if len(sline) > 0 { int(sline[0]) } else { 0 }
+        if cmd != 2 && cmd != 3 {
+            bb.out("Command " + hex2(cmd) + " is not supported\n")
+            return errExit(spooling, &filenames)
+        }
+        if spooling & (1 << (cmd - 1)) != 0 {
+            bb.out("Duplicated subcommand\n")
+            return errExit(spooling, &filenames)
+        }
+        // get filename: chomp(s), then the first space
+        var sl = len(sline)
+        if sl > 0 && sline[sl - 1] == '\n' { sl -= 1 }
+        var sp = -1
+        for i in 0..sl { if sp < 0 && sline[i] == ' ' { sp = i } }
+        if sp < 0 {
+            bb.out("No or bad filename\n")
+            return errExit(spooling, &filenames)
+        }
+        var fname = sub(&sline, sp + 1, sl)
+        // get length
+        let lenStr = sub(&sline, 1, sp)
+        let n = num.strtou(&lenStr, 10)
+        var expectedLen = n.value & 0xffffffff
+        if n.err != 0 { expectedLen = 0xffffffff }
+        if expectedLen >= 0x80000000 { expectedLen -= 0x100000000 }        // an int
+        if n.err != 0 || expectedLen < 0 {
+            bb.out("Bad length\n")
+            return errExit(spooling, &filenames)
+        }
+        if cmd == 2 && expectedLen > 16 * 1024 {
+            // SECURITY: ctrlfile can't be big (we want to read it back later!)
+            bb.out("File is too big\n")
+            return errExit(spooling, &filenames)
+        }
+
+        // open the file
+        var fd = -1
+        if spooling != 0 {
+            // spooling mode: dump both files
+            // job in flight has mode 0200 "only writable"
+            fname = sane(&fname)
+            fd = xio.open3OrWarn(&fname, sys.O_CREAT | sys.O_WRONLY | sys.O_TRUNC | sys.O_EXCL, 0x80)
+            if fd < 0 { return errExit(spooling, &filenames) }
+            filenames[cmd - 2] = fname.clone()
+        } else {
+            // non-spooling mode: 2: control file (ignoring), 3: data file
+            if cmd == 3 { fd = xio.xopen(&queue, sys.O_RDWR | sys.O_APPEND) }
+        }
+
+        // signal OK
+        okByte()
+
+        // copy the file
+        var realLen = 0
+        if expectedLen != 0 { realLen = xio.copyfdSize(0, fd, expectedLen) }
+        if realLen != expectedLen {
+            bb.out("Expected " + expectedLen.toStr() + " but got " + realLen.toStr() + " bytes\n")
+            return errExit(spooling, &filenames)
+        }
+        // get EOF indicator, see whether it is NUL (ok)
+        var eofb: []byte = array(1, byte(0))
+        if sys.safeRead(0, mut &eofb, 1) != 1 || eofb[0] != 0 {
+            // don't send error msg to peer - it obviously doesn't follow the protocol
+            return errExit(spooling, &filenames)
+        }
+
+        if spooling != 0 {
+            // chmod completely downloaded file as "readable+writable"
+            sys.fchmod(fd, 0x180)
+            // accumulate dump state. N.B. after all files are dumped spooling should be 1+2+4==7
+            spooling = spooling | (1 << (cmd - 1))
+        }
+        if fd >= 0 { sys.close(fd) }
+    }
+    return 1
+}

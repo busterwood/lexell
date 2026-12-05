@@ -11,6 +11,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -96,6 +97,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -181,6 +183,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -266,6 +269,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -351,6 +355,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -436,6 +441,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -521,6 +527,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -606,6 +613,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -691,6 +699,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -776,6 +785,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -861,6 +871,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -946,6 +957,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -1031,6 +1043,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -1116,6 +1129,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -1201,6 +1215,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -1287,6 +1302,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -1372,6 +1388,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -1457,6 +1474,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -1542,6 +1560,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -1627,6 +1646,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -1712,6 +1732,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -1798,6 +1819,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -1887,6 +1909,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -1974,6 +1997,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -2061,6 +2085,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -2146,6 +2171,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -2231,6 +2257,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -2317,6 +2344,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -2402,6 +2430,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -2487,6 +2516,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -2572,6 +2602,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -2657,6 +2688,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -2743,6 +2775,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -2828,6 +2861,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -2913,6 +2947,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -2998,6 +3033,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -3083,6 +3119,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -3168,6 +3205,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -3253,6 +3291,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -3338,6 +3377,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -3423,6 +3463,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -3508,6 +3549,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -3595,6 +3637,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -3680,6 +3723,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -3765,6 +3809,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -3850,6 +3895,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -3935,6 +3981,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -4020,6 +4067,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -4105,6 +4153,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -4190,6 +4239,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -4275,6 +4325,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -4360,6 +4411,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -4445,6 +4497,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -4530,6 +4583,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -4615,6 +4669,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -4700,6 +4755,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -4785,6 +4841,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -4870,6 +4927,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -4955,6 +5013,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -5040,6 +5099,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -5125,6 +5185,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -5210,6 +5271,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -5295,6 +5357,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -5380,6 +5443,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -5465,6 +5529,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -5550,6 +5615,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -5636,6 +5702,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -5721,6 +5788,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -5808,6 +5876,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -5894,6 +5963,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -5979,6 +6049,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -6069,6 +6140,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -6160,6 +6232,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -6249,6 +6322,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -6341,6 +6415,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -6436,6 +6511,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -6525,6 +6601,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -6614,6 +6691,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -6704,6 +6782,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -6792,6 +6871,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -6882,6 +6962,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -6972,6 +7053,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -7060,6 +7142,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -7143,6 +7226,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -7232,6 +7316,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -7324,6 +7409,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -7413,6 +7499,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -7501,6 +7588,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -7590,6 +7678,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -7678,6 +7767,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -7767,6 +7857,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -7856,6 +7947,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -7945,6 +8037,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -8034,6 +8127,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -8122,6 +8216,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -8210,6 +8305,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -8299,6 +8395,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -8387,6 +8484,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -8475,6 +8573,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -8563,6 +8662,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -8651,6 +8751,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -8739,6 +8840,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -8828,6 +8930,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -8917,6 +9020,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -9009,6 +9113,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -9098,6 +9203,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -9186,6 +9292,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -9275,6 +9382,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -9364,6 +9472,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -9453,6 +9562,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -9541,6 +9651,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -9629,6 +9740,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -9717,6 +9829,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -9807,6 +9920,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -9895,6 +10009,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -9983,6 +10098,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -10073,6 +10189,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -10162,6 +10279,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -10253,6 +10371,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -10342,6 +10461,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -10431,6 +10551,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -10515,6 +10636,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -10604,6 +10726,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -10692,6 +10815,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -10780,6 +10904,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -10868,6 +10993,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -10956,6 +11082,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -11044,6 +11171,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -11132,6 +11260,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -11220,6 +11349,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -11310,6 +11440,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -11399,6 +11530,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -11491,6 +11623,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -11580,6 +11713,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -11669,6 +11803,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -11759,6 +11894,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -11849,6 +11985,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -11938,6 +12075,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -12027,6 +12165,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -12117,6 +12256,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -12206,6 +12346,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -12296,6 +12437,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -12387,6 +12529,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -12487,6 +12630,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -12575,6 +12719,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -12663,6 +12808,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -12751,6 +12897,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -12839,6 +12986,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -12927,6 +13075,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -13015,6 +13164,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -13104,6 +13254,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -13190,6 +13341,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -13275,6 +13427,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -13361,6 +13514,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -13447,6 +13601,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -13537,6 +13692,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -13626,6 +13782,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -13715,6 +13872,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -13804,6 +13962,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -13893,6 +14052,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -13982,6 +14142,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -14072,6 +14233,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -14161,6 +14323,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -14251,6 +14414,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -14340,6 +14504,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -14429,6 +14594,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -14517,6 +14683,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -14618,6 +14785,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -14720,6 +14888,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -14818,6 +14987,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -14911,6 +15081,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -15002,6 +15173,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -15090,6 +15262,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -15181,6 +15354,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -15273,6 +15447,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -15355,6 +15530,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -15437,6 +15613,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -15519,6 +15696,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -15603,6 +15781,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -15686,6 +15865,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -15769,6 +15949,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -15852,6 +16033,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -15939,6 +16121,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -16022,6 +16205,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -16105,6 +16289,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -16187,6 +16372,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -16273,6 +16459,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -16360,6 +16547,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -16445,6 +16633,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -16532,6 +16721,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -16619,6 +16809,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -16706,6 +16897,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -16796,6 +16988,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -16888,6 +17081,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -16971,6 +17165,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -17054,6 +17249,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -17137,6 +17333,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -17219,6 +17416,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -17301,6 +17499,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -17384,6 +17583,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -17466,6 +17666,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -17552,6 +17753,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -17645,6 +17847,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -17738,6 +17941,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -17822,6 +18026,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -17918,6 +18123,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -18003,6 +18209,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -18095,6 +18302,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -18187,6 +18395,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
 req() { python3 - "$@" <<'EOF_P'
 import socket, sys, re, time
 port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
@@ -18264,5 +18473,1442 @@ EOF_P
 sleep 0.5
 get /hello.txt | head -1
 stop | grep -v 'response:' | head -5
+EOF_INNER
+unshare -rn bash t_inner.sh
+## httpd HUP rereads the config [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+req() { python3 - "$@" <<'EOF_P'
+import socket, sys, re, time
+port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
+delay = float(sys.argv[3]) if len(sys.argv) > 3 else 0
+s = socket.create_connection(('127.0.0.1', port)); s.settimeout(8)
+if delay:
+    for i in range(0, len(data), 7): s.sendall(data[i:i+7]); time.sleep(delay)
+else:
+    s.sendall(data)
+buf = b''
+try:
+    while True:
+        d = s.recv(65536)
+        if not d: break
+        buf += d
+except Exception as e: buf += b'<<%s>>' % type(e).__name__.encode()
+text = buf.decode('latin1')
+text = re.sub(r'Date: [^\r]*', 'Date: D', text)
+sys.stdout.write(text.replace('\r', '\\r'))
+sys.stdout.write('\n')
+EOF_P
+}
+get() { req $PORT "GET $1 HTTP/1.1\r\n$2\r\n"; }
+head() { req $PORT "HEAD $1 HTTP/1.1\r\n$2\r\n"; }
+en() { sed -E 's#[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]{4,5}#IP:PORT#g; s#:[0-9]{4,5}\b#:PORT#g; s#cgi:[0-9]+#cgi:N#g'; }
+srv() { bb httpd -f -p $PORT "$@" 2>err.txt & SP=$!; waitlisten $PORT; }
+stop() { kill $SP 2>/dev/null; wait $SP 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+site() {
+  mkdir -p www/dir www/cgi-bin www/sub www/priv www/empty
+  printf 'hello\n' > www/hello.txt
+  printf '<html>home</html>\n' > www/index.html
+  printf '<html>dir</html>\n' > www/dir/index.html
+  printf 'data\n' > www/dir/data.txt
+  seq 1 3000 > www/big.txt
+  printf 'body{}\n' > www/style.css
+  printf 'x=1;\n' > www/app.js
+  printf 'PNG\n' > www/pic.png
+  printf 'unknown\n' > www/file.xyz
+  printf 'noext\n' > www/noext
+  printf 'secret\n' > www/priv/secret.txt
+  printf 'sp ace\n' > 'www/sp ace.txt'
+  printf 'c\n' > www/a.c
+  printf 'h\n' > www/a.h
+  printf 'cc\n' > www/a.cc
+  printf 'cpp\n' > www/a.cpp
+  printf 'htm\n' > www/a.htm
+  printf 'jpg\n' > www/a.jpg
+  printf 'jpeg\n' > www/a.jpeg
+  printf 'gif\n' > www/a.gif
+  printf 'svg\n' > www/a.svg
+  printf 'wav\n' > www/a.wav
+  printf 'avi\n' > www/a.avi
+  printf 'mov\n' > www/a.mov
+  printf 'qt\n' > www/a.qt
+  printf 'mpe\n' > www/a.mpe
+  printf 'mpeg\n' > www/a.mpeg
+  printf 'mid\n' > www/a.mid
+  printf 'midi\n' > www/a.midi
+  printf 'mp3\n' > www/a.mp3
+  printf 'av\n' > www/a.av
+  printf 'cp\n' > www/a.cp
+  printf 'hh\n' > www/a.hh
+  find www -exec touch -d '2020-01-02 03:04:05 UTC' {} +
+}
+cgi() { printf '%s' "$2" > www/cgi-bin/$1; chmod 755 www/cgi-bin/$1; touch -d '2020-01-02 03:04:05 UTC' www/cgi-bin/$1; }
+ENVF="env | grep -E '^(REQUEST_|SCRIPT_|QUERY_|PATH_INFO|CONTENT_|REMOTE_|SERVER_|GATEWAY|HTTP_|AUTH_)' | sed -E 's#(REMOTE_PORT=)[0-9]+#\\\\1N#; s#$PWD#PWD#g' | sort"
+site
+cat > h.conf <<'EOF_CONF'
+.xyz:a/first
+EOF_CONF
+srv -h www -c $PWD/h.conf
+get /file.xyz | grep -i content-type
+cat > h.conf <<'EOF_CONF'
+.xyz:a/second
+EOF_CONF
+kill -HUP $SP; sleep 0.4
+get /file.xyz | grep -i content-type
+stop
+EOF_INNER
+unshare -rn bash t_inner.sh
+## httpd HUP twice and then serves [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+req() { python3 - "$@" <<'EOF_P'
+import socket, sys, re, time
+port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
+delay = float(sys.argv[3]) if len(sys.argv) > 3 else 0
+s = socket.create_connection(('127.0.0.1', port)); s.settimeout(8)
+if delay:
+    for i in range(0, len(data), 7): s.sendall(data[i:i+7]); time.sleep(delay)
+else:
+    s.sendall(data)
+buf = b''
+try:
+    while True:
+        d = s.recv(65536)
+        if not d: break
+        buf += d
+except Exception as e: buf += b'<<%s>>' % type(e).__name__.encode()
+text = buf.decode('latin1')
+text = re.sub(r'Date: [^\r]*', 'Date: D', text)
+sys.stdout.write(text.replace('\r', '\\r'))
+sys.stdout.write('\n')
+EOF_P
+}
+get() { req $PORT "GET $1 HTTP/1.1\r\n$2\r\n"; }
+head() { req $PORT "HEAD $1 HTTP/1.1\r\n$2\r\n"; }
+en() { sed -E 's#[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]{4,5}#IP:PORT#g; s#:[0-9]{4,5}\b#:PORT#g; s#cgi:[0-9]+#cgi:N#g'; }
+srv() { bb httpd -f -p $PORT "$@" 2>err.txt & SP=$!; waitlisten $PORT; }
+stop() { kill $SP 2>/dev/null; wait $SP 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+site() {
+  mkdir -p www/dir www/cgi-bin www/sub www/priv www/empty
+  printf 'hello\n' > www/hello.txt
+  printf '<html>home</html>\n' > www/index.html
+  printf '<html>dir</html>\n' > www/dir/index.html
+  printf 'data\n' > www/dir/data.txt
+  seq 1 3000 > www/big.txt
+  printf 'body{}\n' > www/style.css
+  printf 'x=1;\n' > www/app.js
+  printf 'PNG\n' > www/pic.png
+  printf 'unknown\n' > www/file.xyz
+  printf 'noext\n' > www/noext
+  printf 'secret\n' > www/priv/secret.txt
+  printf 'sp ace\n' > 'www/sp ace.txt'
+  printf 'c\n' > www/a.c
+  printf 'h\n' > www/a.h
+  printf 'cc\n' > www/a.cc
+  printf 'cpp\n' > www/a.cpp
+  printf 'htm\n' > www/a.htm
+  printf 'jpg\n' > www/a.jpg
+  printf 'jpeg\n' > www/a.jpeg
+  printf 'gif\n' > www/a.gif
+  printf 'svg\n' > www/a.svg
+  printf 'wav\n' > www/a.wav
+  printf 'avi\n' > www/a.avi
+  printf 'mov\n' > www/a.mov
+  printf 'qt\n' > www/a.qt
+  printf 'mpe\n' > www/a.mpe
+  printf 'mpeg\n' > www/a.mpeg
+  printf 'mid\n' > www/a.mid
+  printf 'midi\n' > www/a.midi
+  printf 'mp3\n' > www/a.mp3
+  printf 'av\n' > www/a.av
+  printf 'cp\n' > www/a.cp
+  printf 'hh\n' > www/a.hh
+  find www -exec touch -d '2020-01-02 03:04:05 UTC' {} +
+}
+cgi() { printf '%s' "$2" > www/cgi-bin/$1; chmod 755 www/cgi-bin/$1; touch -d '2020-01-02 03:04:05 UTC' www/cgi-bin/$1; }
+ENVF="env | grep -E '^(REQUEST_|SCRIPT_|QUERY_|PATH_INFO|CONTENT_|REMOTE_|SERVER_|GATEWAY|HTTP_|AUTH_)' | sed -E 's#(REMOTE_PORT=)[0-9]+#\\\\1N#; s#$PWD#PWD#g' | sort"
+site
+srv -h www
+kill -HUP $SP; kill -HUP $SP; sleep 0.3
+get /hello.txt | tail -1
+stop
+EOF_INNER
+unshare -rn bash t_inner.sh
+## httpd HUP with the config gone [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+req() { python3 - "$@" <<'EOF_P'
+import socket, sys, re, time
+port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
+delay = float(sys.argv[3]) if len(sys.argv) > 3 else 0
+s = socket.create_connection(('127.0.0.1', port)); s.settimeout(8)
+if delay:
+    for i in range(0, len(data), 7): s.sendall(data[i:i+7]); time.sleep(delay)
+else:
+    s.sendall(data)
+buf = b''
+try:
+    while True:
+        d = s.recv(65536)
+        if not d: break
+        buf += d
+except Exception as e: buf += b'<<%s>>' % type(e).__name__.encode()
+text = buf.decode('latin1')
+text = re.sub(r'Date: [^\r]*', 'Date: D', text)
+sys.stdout.write(text.replace('\r', '\\r'))
+sys.stdout.write('\n')
+EOF_P
+}
+get() { req $PORT "GET $1 HTTP/1.1\r\n$2\r\n"; }
+head() { req $PORT "HEAD $1 HTTP/1.1\r\n$2\r\n"; }
+en() { sed -E 's#[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]{4,5}#IP:PORT#g; s#:[0-9]{4,5}\b#:PORT#g; s#cgi:[0-9]+#cgi:N#g'; }
+srv() { bb httpd -f -p $PORT "$@" 2>err.txt & SP=$!; waitlisten $PORT; }
+stop() { kill $SP 2>/dev/null; wait $SP 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+site() {
+  mkdir -p www/dir www/cgi-bin www/sub www/priv www/empty
+  printf 'hello\n' > www/hello.txt
+  printf '<html>home</html>\n' > www/index.html
+  printf '<html>dir</html>\n' > www/dir/index.html
+  printf 'data\n' > www/dir/data.txt
+  seq 1 3000 > www/big.txt
+  printf 'body{}\n' > www/style.css
+  printf 'x=1;\n' > www/app.js
+  printf 'PNG\n' > www/pic.png
+  printf 'unknown\n' > www/file.xyz
+  printf 'noext\n' > www/noext
+  printf 'secret\n' > www/priv/secret.txt
+  printf 'sp ace\n' > 'www/sp ace.txt'
+  printf 'c\n' > www/a.c
+  printf 'h\n' > www/a.h
+  printf 'cc\n' > www/a.cc
+  printf 'cpp\n' > www/a.cpp
+  printf 'htm\n' > www/a.htm
+  printf 'jpg\n' > www/a.jpg
+  printf 'jpeg\n' > www/a.jpeg
+  printf 'gif\n' > www/a.gif
+  printf 'svg\n' > www/a.svg
+  printf 'wav\n' > www/a.wav
+  printf 'avi\n' > www/a.avi
+  printf 'mov\n' > www/a.mov
+  printf 'qt\n' > www/a.qt
+  printf 'mpe\n' > www/a.mpe
+  printf 'mpeg\n' > www/a.mpeg
+  printf 'mid\n' > www/a.mid
+  printf 'midi\n' > www/a.midi
+  printf 'mp3\n' > www/a.mp3
+  printf 'av\n' > www/a.av
+  printf 'cp\n' > www/a.cp
+  printf 'hh\n' > www/a.hh
+  find www -exec touch -d '2020-01-02 03:04:05 UTC' {} +
+}
+cgi() { printf '%s' "$2" > www/cgi-bin/$1; chmod 755 www/cgi-bin/$1; touch -d '2020-01-02 03:04:05 UTC' www/cgi-bin/$1; }
+ENVF="env | grep -E '^(REQUEST_|SCRIPT_|QUERY_|PATH_INFO|CONTENT_|REMOTE_|SERVER_|GATEWAY|HTTP_|AUTH_)' | sed -E 's#(REMOTE_PORT=)[0-9]+#\\\\1N#; s#$PWD#PWD#g' | sort"
+site
+cat > h.conf <<'EOF_CONF'
+.xyz:a/first
+EOF_CONF
+srv -h www -c $PWD/h.conf
+rm h.conf; kill -HUP $SP; sleep 0.4
+get /file.xyz | grep -i content-type
+get /hello.txt | tail -1
+stop
+EOF_INNER
+unshare -rn bash t_inner.sh
+## httpd HUP during a request [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+req() { python3 - "$@" <<'EOF_P'
+import socket, sys, re, time
+port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
+delay = float(sys.argv[3]) if len(sys.argv) > 3 else 0
+s = socket.create_connection(('127.0.0.1', port)); s.settimeout(8)
+if delay:
+    for i in range(0, len(data), 7): s.sendall(data[i:i+7]); time.sleep(delay)
+else:
+    s.sendall(data)
+buf = b''
+try:
+    while True:
+        d = s.recv(65536)
+        if not d: break
+        buf += d
+except Exception as e: buf += b'<<%s>>' % type(e).__name__.encode()
+text = buf.decode('latin1')
+text = re.sub(r'Date: [^\r]*', 'Date: D', text)
+sys.stdout.write(text.replace('\r', '\\r'))
+sys.stdout.write('\n')
+EOF_P
+}
+get() { req $PORT "GET $1 HTTP/1.1\r\n$2\r\n"; }
+head() { req $PORT "HEAD $1 HTTP/1.1\r\n$2\r\n"; }
+en() { sed -E 's#[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]{4,5}#IP:PORT#g; s#:[0-9]{4,5}\b#:PORT#g; s#cgi:[0-9]+#cgi:N#g'; }
+srv() { bb httpd -f -p $PORT "$@" 2>err.txt & SP=$!; waitlisten $PORT; }
+stop() { kill $SP 2>/dev/null; wait $SP 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+site() {
+  mkdir -p www/dir www/cgi-bin www/sub www/priv www/empty
+  printf 'hello\n' > www/hello.txt
+  printf '<html>home</html>\n' > www/index.html
+  printf '<html>dir</html>\n' > www/dir/index.html
+  printf 'data\n' > www/dir/data.txt
+  seq 1 3000 > www/big.txt
+  printf 'body{}\n' > www/style.css
+  printf 'x=1;\n' > www/app.js
+  printf 'PNG\n' > www/pic.png
+  printf 'unknown\n' > www/file.xyz
+  printf 'noext\n' > www/noext
+  printf 'secret\n' > www/priv/secret.txt
+  printf 'sp ace\n' > 'www/sp ace.txt'
+  printf 'c\n' > www/a.c
+  printf 'h\n' > www/a.h
+  printf 'cc\n' > www/a.cc
+  printf 'cpp\n' > www/a.cpp
+  printf 'htm\n' > www/a.htm
+  printf 'jpg\n' > www/a.jpg
+  printf 'jpeg\n' > www/a.jpeg
+  printf 'gif\n' > www/a.gif
+  printf 'svg\n' > www/a.svg
+  printf 'wav\n' > www/a.wav
+  printf 'avi\n' > www/a.avi
+  printf 'mov\n' > www/a.mov
+  printf 'qt\n' > www/a.qt
+  printf 'mpe\n' > www/a.mpe
+  printf 'mpeg\n' > www/a.mpeg
+  printf 'mid\n' > www/a.mid
+  printf 'midi\n' > www/a.midi
+  printf 'mp3\n' > www/a.mp3
+  printf 'av\n' > www/a.av
+  printf 'cp\n' > www/a.cp
+  printf 'hh\n' > www/a.hh
+  find www -exec touch -d '2020-01-02 03:04:05 UTC' {} +
+}
+cgi() { printf '%s' "$2" > www/cgi-bin/$1; chmod 755 www/cgi-bin/$1; touch -d '2020-01-02 03:04:05 UTC' www/cgi-bin/$1; }
+ENVF="env | grep -E '^(REQUEST_|SCRIPT_|QUERY_|PATH_INFO|CONTENT_|REMOTE_|SERVER_|GATEWAY|HTTP_|AUTH_)' | sed -E 's#(REMOTE_PORT=)[0-9]+#\\\\1N#; s#$PWD#PWD#g' | sort"
+site
+cgi slow.cgi '#!/bin/sh
+sleep 1
+printf '\''Content-type: text/plain\r\n\r\nok\n'\''
+'
+srv -h www
+(get /cgi-bin/slow.cgi | tail -1) &
+sleep 0.4; kill -HUP $SP; wait %2 2>/dev/null; sleep 0.2
+get /hello.txt | tail -1
+stop
+EOF_INNER
+unshare -rn bash t_inner.sh
+## httpd TERM while idle [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+req() { python3 - "$@" <<'EOF_P'
+import socket, sys, re, time
+port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
+delay = float(sys.argv[3]) if len(sys.argv) > 3 else 0
+s = socket.create_connection(('127.0.0.1', port)); s.settimeout(8)
+if delay:
+    for i in range(0, len(data), 7): s.sendall(data[i:i+7]); time.sleep(delay)
+else:
+    s.sendall(data)
+buf = b''
+try:
+    while True:
+        d = s.recv(65536)
+        if not d: break
+        buf += d
+except Exception as e: buf += b'<<%s>>' % type(e).__name__.encode()
+text = buf.decode('latin1')
+text = re.sub(r'Date: [^\r]*', 'Date: D', text)
+sys.stdout.write(text.replace('\r', '\\r'))
+sys.stdout.write('\n')
+EOF_P
+}
+get() { req $PORT "GET $1 HTTP/1.1\r\n$2\r\n"; }
+head() { req $PORT "HEAD $1 HTTP/1.1\r\n$2\r\n"; }
+en() { sed -E 's#[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]{4,5}#IP:PORT#g; s#:[0-9]{4,5}\b#:PORT#g; s#cgi:[0-9]+#cgi:N#g'; }
+srv() { bb httpd -f -p $PORT "$@" 2>err.txt & SP=$!; waitlisten $PORT; }
+stop() { kill $SP 2>/dev/null; wait $SP 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+site() {
+  mkdir -p www/dir www/cgi-bin www/sub www/priv www/empty
+  printf 'hello\n' > www/hello.txt
+  printf '<html>home</html>\n' > www/index.html
+  printf '<html>dir</html>\n' > www/dir/index.html
+  printf 'data\n' > www/dir/data.txt
+  seq 1 3000 > www/big.txt
+  printf 'body{}\n' > www/style.css
+  printf 'x=1;\n' > www/app.js
+  printf 'PNG\n' > www/pic.png
+  printf 'unknown\n' > www/file.xyz
+  printf 'noext\n' > www/noext
+  printf 'secret\n' > www/priv/secret.txt
+  printf 'sp ace\n' > 'www/sp ace.txt'
+  printf 'c\n' > www/a.c
+  printf 'h\n' > www/a.h
+  printf 'cc\n' > www/a.cc
+  printf 'cpp\n' > www/a.cpp
+  printf 'htm\n' > www/a.htm
+  printf 'jpg\n' > www/a.jpg
+  printf 'jpeg\n' > www/a.jpeg
+  printf 'gif\n' > www/a.gif
+  printf 'svg\n' > www/a.svg
+  printf 'wav\n' > www/a.wav
+  printf 'avi\n' > www/a.avi
+  printf 'mov\n' > www/a.mov
+  printf 'qt\n' > www/a.qt
+  printf 'mpe\n' > www/a.mpe
+  printf 'mpeg\n' > www/a.mpeg
+  printf 'mid\n' > www/a.mid
+  printf 'midi\n' > www/a.midi
+  printf 'mp3\n' > www/a.mp3
+  printf 'av\n' > www/a.av
+  printf 'cp\n' > www/a.cp
+  printf 'hh\n' > www/a.hh
+  find www -exec touch -d '2020-01-02 03:04:05 UTC' {} +
+}
+cgi() { printf '%s' "$2" > www/cgi-bin/$1; chmod 755 www/cgi-bin/$1; touch -d '2020-01-02 03:04:05 UTC' www/cgi-bin/$1; }
+ENVF="env | grep -E '^(REQUEST_|SCRIPT_|QUERY_|PATH_INFO|CONTENT_|REMOTE_|SERVER_|GATEWAY|HTTP_|AUTH_)' | sed -E 's#(REMOTE_PORT=)[0-9]+#\\\\1N#; s#$PWD#PWD#g' | sort"
+ulimit -c 0
+site
+srv -h www
+get /hello.txt | tail -1
+kill -TERM $SP; wait $SP 2>/dev/null; echo rc=$?; en < err.txt; left
+EOF_INNER
+unshare -rn bash t_inner.sh
+## httpd INT while idle [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+req() { python3 - "$@" <<'EOF_P'
+import socket, sys, re, time
+port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
+delay = float(sys.argv[3]) if len(sys.argv) > 3 else 0
+s = socket.create_connection(('127.0.0.1', port)); s.settimeout(8)
+if delay:
+    for i in range(0, len(data), 7): s.sendall(data[i:i+7]); time.sleep(delay)
+else:
+    s.sendall(data)
+buf = b''
+try:
+    while True:
+        d = s.recv(65536)
+        if not d: break
+        buf += d
+except Exception as e: buf += b'<<%s>>' % type(e).__name__.encode()
+text = buf.decode('latin1')
+text = re.sub(r'Date: [^\r]*', 'Date: D', text)
+sys.stdout.write(text.replace('\r', '\\r'))
+sys.stdout.write('\n')
+EOF_P
+}
+get() { req $PORT "GET $1 HTTP/1.1\r\n$2\r\n"; }
+head() { req $PORT "HEAD $1 HTTP/1.1\r\n$2\r\n"; }
+en() { sed -E 's#[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]{4,5}#IP:PORT#g; s#:[0-9]{4,5}\b#:PORT#g; s#cgi:[0-9]+#cgi:N#g'; }
+srv() { bb httpd -f -p $PORT "$@" 2>err.txt & SP=$!; waitlisten $PORT; }
+stop() { kill $SP 2>/dev/null; wait $SP 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+site() {
+  mkdir -p www/dir www/cgi-bin www/sub www/priv www/empty
+  printf 'hello\n' > www/hello.txt
+  printf '<html>home</html>\n' > www/index.html
+  printf '<html>dir</html>\n' > www/dir/index.html
+  printf 'data\n' > www/dir/data.txt
+  seq 1 3000 > www/big.txt
+  printf 'body{}\n' > www/style.css
+  printf 'x=1;\n' > www/app.js
+  printf 'PNG\n' > www/pic.png
+  printf 'unknown\n' > www/file.xyz
+  printf 'noext\n' > www/noext
+  printf 'secret\n' > www/priv/secret.txt
+  printf 'sp ace\n' > 'www/sp ace.txt'
+  printf 'c\n' > www/a.c
+  printf 'h\n' > www/a.h
+  printf 'cc\n' > www/a.cc
+  printf 'cpp\n' > www/a.cpp
+  printf 'htm\n' > www/a.htm
+  printf 'jpg\n' > www/a.jpg
+  printf 'jpeg\n' > www/a.jpeg
+  printf 'gif\n' > www/a.gif
+  printf 'svg\n' > www/a.svg
+  printf 'wav\n' > www/a.wav
+  printf 'avi\n' > www/a.avi
+  printf 'mov\n' > www/a.mov
+  printf 'qt\n' > www/a.qt
+  printf 'mpe\n' > www/a.mpe
+  printf 'mpeg\n' > www/a.mpeg
+  printf 'mid\n' > www/a.mid
+  printf 'midi\n' > www/a.midi
+  printf 'mp3\n' > www/a.mp3
+  printf 'av\n' > www/a.av
+  printf 'cp\n' > www/a.cp
+  printf 'hh\n' > www/a.hh
+  find www -exec touch -d '2020-01-02 03:04:05 UTC' {} +
+}
+cgi() { printf '%s' "$2" > www/cgi-bin/$1; chmod 755 www/cgi-bin/$1; touch -d '2020-01-02 03:04:05 UTC' www/cgi-bin/$1; }
+ENVF="env | grep -E '^(REQUEST_|SCRIPT_|QUERY_|PATH_INFO|CONTENT_|REMOTE_|SERVER_|GATEWAY|HTTP_|AUTH_)' | sed -E 's#(REMOTE_PORT=)[0-9]+#\\\\1N#; s#$PWD#PWD#g' | sort"
+ulimit -c 0
+site
+srv -h www
+get /hello.txt | tail -1
+kill -INT $SP; wait $SP 2>/dev/null; echo rc=$?; en < err.txt; left
+EOF_INNER
+unshare -rn bash t_inner.sh
+## httpd QUIT while idle [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+req() { python3 - "$@" <<'EOF_P'
+import socket, sys, re, time
+port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
+delay = float(sys.argv[3]) if len(sys.argv) > 3 else 0
+s = socket.create_connection(('127.0.0.1', port)); s.settimeout(8)
+if delay:
+    for i in range(0, len(data), 7): s.sendall(data[i:i+7]); time.sleep(delay)
+else:
+    s.sendall(data)
+buf = b''
+try:
+    while True:
+        d = s.recv(65536)
+        if not d: break
+        buf += d
+except Exception as e: buf += b'<<%s>>' % type(e).__name__.encode()
+text = buf.decode('latin1')
+text = re.sub(r'Date: [^\r]*', 'Date: D', text)
+sys.stdout.write(text.replace('\r', '\\r'))
+sys.stdout.write('\n')
+EOF_P
+}
+get() { req $PORT "GET $1 HTTP/1.1\r\n$2\r\n"; }
+head() { req $PORT "HEAD $1 HTTP/1.1\r\n$2\r\n"; }
+en() { sed -E 's#[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]{4,5}#IP:PORT#g; s#:[0-9]{4,5}\b#:PORT#g; s#cgi:[0-9]+#cgi:N#g'; }
+srv() { bb httpd -f -p $PORT "$@" 2>err.txt & SP=$!; waitlisten $PORT; }
+stop() { kill $SP 2>/dev/null; wait $SP 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+site() {
+  mkdir -p www/dir www/cgi-bin www/sub www/priv www/empty
+  printf 'hello\n' > www/hello.txt
+  printf '<html>home</html>\n' > www/index.html
+  printf '<html>dir</html>\n' > www/dir/index.html
+  printf 'data\n' > www/dir/data.txt
+  seq 1 3000 > www/big.txt
+  printf 'body{}\n' > www/style.css
+  printf 'x=1;\n' > www/app.js
+  printf 'PNG\n' > www/pic.png
+  printf 'unknown\n' > www/file.xyz
+  printf 'noext\n' > www/noext
+  printf 'secret\n' > www/priv/secret.txt
+  printf 'sp ace\n' > 'www/sp ace.txt'
+  printf 'c\n' > www/a.c
+  printf 'h\n' > www/a.h
+  printf 'cc\n' > www/a.cc
+  printf 'cpp\n' > www/a.cpp
+  printf 'htm\n' > www/a.htm
+  printf 'jpg\n' > www/a.jpg
+  printf 'jpeg\n' > www/a.jpeg
+  printf 'gif\n' > www/a.gif
+  printf 'svg\n' > www/a.svg
+  printf 'wav\n' > www/a.wav
+  printf 'avi\n' > www/a.avi
+  printf 'mov\n' > www/a.mov
+  printf 'qt\n' > www/a.qt
+  printf 'mpe\n' > www/a.mpe
+  printf 'mpeg\n' > www/a.mpeg
+  printf 'mid\n' > www/a.mid
+  printf 'midi\n' > www/a.midi
+  printf 'mp3\n' > www/a.mp3
+  printf 'av\n' > www/a.av
+  printf 'cp\n' > www/a.cp
+  printf 'hh\n' > www/a.hh
+  find www -exec touch -d '2020-01-02 03:04:05 UTC' {} +
+}
+cgi() { printf '%s' "$2" > www/cgi-bin/$1; chmod 755 www/cgi-bin/$1; touch -d '2020-01-02 03:04:05 UTC' www/cgi-bin/$1; }
+ENVF="env | grep -E '^(REQUEST_|SCRIPT_|QUERY_|PATH_INFO|CONTENT_|REMOTE_|SERVER_|GATEWAY|HTTP_|AUTH_)' | sed -E 's#(REMOTE_PORT=)[0-9]+#\\\\1N#; s#$PWD#PWD#g' | sort"
+ulimit -c 0
+site
+srv -h www
+get /hello.txt | tail -1
+kill -QUIT $SP; wait $SP 2>/dev/null; echo rc=$?; en < err.txt; left
+EOF_INNER
+unshare -rn bash t_inner.sh
+## httpd USR1 while idle [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+req() { python3 - "$@" <<'EOF_P'
+import socket, sys, re, time
+port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
+delay = float(sys.argv[3]) if len(sys.argv) > 3 else 0
+s = socket.create_connection(('127.0.0.1', port)); s.settimeout(8)
+if delay:
+    for i in range(0, len(data), 7): s.sendall(data[i:i+7]); time.sleep(delay)
+else:
+    s.sendall(data)
+buf = b''
+try:
+    while True:
+        d = s.recv(65536)
+        if not d: break
+        buf += d
+except Exception as e: buf += b'<<%s>>' % type(e).__name__.encode()
+text = buf.decode('latin1')
+text = re.sub(r'Date: [^\r]*', 'Date: D', text)
+sys.stdout.write(text.replace('\r', '\\r'))
+sys.stdout.write('\n')
+EOF_P
+}
+get() { req $PORT "GET $1 HTTP/1.1\r\n$2\r\n"; }
+head() { req $PORT "HEAD $1 HTTP/1.1\r\n$2\r\n"; }
+en() { sed -E 's#[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]{4,5}#IP:PORT#g; s#:[0-9]{4,5}\b#:PORT#g; s#cgi:[0-9]+#cgi:N#g'; }
+srv() { bb httpd -f -p $PORT "$@" 2>err.txt & SP=$!; waitlisten $PORT; }
+stop() { kill $SP 2>/dev/null; wait $SP 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+site() {
+  mkdir -p www/dir www/cgi-bin www/sub www/priv www/empty
+  printf 'hello\n' > www/hello.txt
+  printf '<html>home</html>\n' > www/index.html
+  printf '<html>dir</html>\n' > www/dir/index.html
+  printf 'data\n' > www/dir/data.txt
+  seq 1 3000 > www/big.txt
+  printf 'body{}\n' > www/style.css
+  printf 'x=1;\n' > www/app.js
+  printf 'PNG\n' > www/pic.png
+  printf 'unknown\n' > www/file.xyz
+  printf 'noext\n' > www/noext
+  printf 'secret\n' > www/priv/secret.txt
+  printf 'sp ace\n' > 'www/sp ace.txt'
+  printf 'c\n' > www/a.c
+  printf 'h\n' > www/a.h
+  printf 'cc\n' > www/a.cc
+  printf 'cpp\n' > www/a.cpp
+  printf 'htm\n' > www/a.htm
+  printf 'jpg\n' > www/a.jpg
+  printf 'jpeg\n' > www/a.jpeg
+  printf 'gif\n' > www/a.gif
+  printf 'svg\n' > www/a.svg
+  printf 'wav\n' > www/a.wav
+  printf 'avi\n' > www/a.avi
+  printf 'mov\n' > www/a.mov
+  printf 'qt\n' > www/a.qt
+  printf 'mpe\n' > www/a.mpe
+  printf 'mpeg\n' > www/a.mpeg
+  printf 'mid\n' > www/a.mid
+  printf 'midi\n' > www/a.midi
+  printf 'mp3\n' > www/a.mp3
+  printf 'av\n' > www/a.av
+  printf 'cp\n' > www/a.cp
+  printf 'hh\n' > www/a.hh
+  find www -exec touch -d '2020-01-02 03:04:05 UTC' {} +
+}
+cgi() { printf '%s' "$2" > www/cgi-bin/$1; chmod 755 www/cgi-bin/$1; touch -d '2020-01-02 03:04:05 UTC' www/cgi-bin/$1; }
+ENVF="env | grep -E '^(REQUEST_|SCRIPT_|QUERY_|PATH_INFO|CONTENT_|REMOTE_|SERVER_|GATEWAY|HTTP_|AUTH_)' | sed -E 's#(REMOTE_PORT=)[0-9]+#\\\\1N#; s#$PWD#PWD#g' | sort"
+ulimit -c 0
+site
+srv -h www
+get /hello.txt | tail -1
+kill -USR1 $SP; wait $SP 2>/dev/null; echo rc=$?; en < err.txt; left
+EOF_INNER
+unshare -rn bash t_inner.sh
+## httpd USR2 while idle [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+req() { python3 - "$@" <<'EOF_P'
+import socket, sys, re, time
+port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
+delay = float(sys.argv[3]) if len(sys.argv) > 3 else 0
+s = socket.create_connection(('127.0.0.1', port)); s.settimeout(8)
+if delay:
+    for i in range(0, len(data), 7): s.sendall(data[i:i+7]); time.sleep(delay)
+else:
+    s.sendall(data)
+buf = b''
+try:
+    while True:
+        d = s.recv(65536)
+        if not d: break
+        buf += d
+except Exception as e: buf += b'<<%s>>' % type(e).__name__.encode()
+text = buf.decode('latin1')
+text = re.sub(r'Date: [^\r]*', 'Date: D', text)
+sys.stdout.write(text.replace('\r', '\\r'))
+sys.stdout.write('\n')
+EOF_P
+}
+get() { req $PORT "GET $1 HTTP/1.1\r\n$2\r\n"; }
+head() { req $PORT "HEAD $1 HTTP/1.1\r\n$2\r\n"; }
+en() { sed -E 's#[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]{4,5}#IP:PORT#g; s#:[0-9]{4,5}\b#:PORT#g; s#cgi:[0-9]+#cgi:N#g'; }
+srv() { bb httpd -f -p $PORT "$@" 2>err.txt & SP=$!; waitlisten $PORT; }
+stop() { kill $SP 2>/dev/null; wait $SP 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+site() {
+  mkdir -p www/dir www/cgi-bin www/sub www/priv www/empty
+  printf 'hello\n' > www/hello.txt
+  printf '<html>home</html>\n' > www/index.html
+  printf '<html>dir</html>\n' > www/dir/index.html
+  printf 'data\n' > www/dir/data.txt
+  seq 1 3000 > www/big.txt
+  printf 'body{}\n' > www/style.css
+  printf 'x=1;\n' > www/app.js
+  printf 'PNG\n' > www/pic.png
+  printf 'unknown\n' > www/file.xyz
+  printf 'noext\n' > www/noext
+  printf 'secret\n' > www/priv/secret.txt
+  printf 'sp ace\n' > 'www/sp ace.txt'
+  printf 'c\n' > www/a.c
+  printf 'h\n' > www/a.h
+  printf 'cc\n' > www/a.cc
+  printf 'cpp\n' > www/a.cpp
+  printf 'htm\n' > www/a.htm
+  printf 'jpg\n' > www/a.jpg
+  printf 'jpeg\n' > www/a.jpeg
+  printf 'gif\n' > www/a.gif
+  printf 'svg\n' > www/a.svg
+  printf 'wav\n' > www/a.wav
+  printf 'avi\n' > www/a.avi
+  printf 'mov\n' > www/a.mov
+  printf 'qt\n' > www/a.qt
+  printf 'mpe\n' > www/a.mpe
+  printf 'mpeg\n' > www/a.mpeg
+  printf 'mid\n' > www/a.mid
+  printf 'midi\n' > www/a.midi
+  printf 'mp3\n' > www/a.mp3
+  printf 'av\n' > www/a.av
+  printf 'cp\n' > www/a.cp
+  printf 'hh\n' > www/a.hh
+  find www -exec touch -d '2020-01-02 03:04:05 UTC' {} +
+}
+cgi() { printf '%s' "$2" > www/cgi-bin/$1; chmod 755 www/cgi-bin/$1; touch -d '2020-01-02 03:04:05 UTC' www/cgi-bin/$1; }
+ENVF="env | grep -E '^(REQUEST_|SCRIPT_|QUERY_|PATH_INFO|CONTENT_|REMOTE_|SERVER_|GATEWAY|HTTP_|AUTH_)' | sed -E 's#(REMOTE_PORT=)[0-9]+#\\\\1N#; s#$PWD#PWD#g' | sort"
+ulimit -c 0
+site
+srv -h www
+get /hello.txt | tail -1
+kill -USR2 $SP; wait $SP 2>/dev/null; echo rc=$?; en < err.txt; left
+EOF_INNER
+unshare -rn bash t_inner.sh
+## httpd ALRM while idle [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+req() { python3 - "$@" <<'EOF_P'
+import socket, sys, re, time
+port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
+delay = float(sys.argv[3]) if len(sys.argv) > 3 else 0
+s = socket.create_connection(('127.0.0.1', port)); s.settimeout(8)
+if delay:
+    for i in range(0, len(data), 7): s.sendall(data[i:i+7]); time.sleep(delay)
+else:
+    s.sendall(data)
+buf = b''
+try:
+    while True:
+        d = s.recv(65536)
+        if not d: break
+        buf += d
+except Exception as e: buf += b'<<%s>>' % type(e).__name__.encode()
+text = buf.decode('latin1')
+text = re.sub(r'Date: [^\r]*', 'Date: D', text)
+sys.stdout.write(text.replace('\r', '\\r'))
+sys.stdout.write('\n')
+EOF_P
+}
+get() { req $PORT "GET $1 HTTP/1.1\r\n$2\r\n"; }
+head() { req $PORT "HEAD $1 HTTP/1.1\r\n$2\r\n"; }
+en() { sed -E 's#[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]{4,5}#IP:PORT#g; s#:[0-9]{4,5}\b#:PORT#g; s#cgi:[0-9]+#cgi:N#g'; }
+srv() { bb httpd -f -p $PORT "$@" 2>err.txt & SP=$!; waitlisten $PORT; }
+stop() { kill $SP 2>/dev/null; wait $SP 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+site() {
+  mkdir -p www/dir www/cgi-bin www/sub www/priv www/empty
+  printf 'hello\n' > www/hello.txt
+  printf '<html>home</html>\n' > www/index.html
+  printf '<html>dir</html>\n' > www/dir/index.html
+  printf 'data\n' > www/dir/data.txt
+  seq 1 3000 > www/big.txt
+  printf 'body{}\n' > www/style.css
+  printf 'x=1;\n' > www/app.js
+  printf 'PNG\n' > www/pic.png
+  printf 'unknown\n' > www/file.xyz
+  printf 'noext\n' > www/noext
+  printf 'secret\n' > www/priv/secret.txt
+  printf 'sp ace\n' > 'www/sp ace.txt'
+  printf 'c\n' > www/a.c
+  printf 'h\n' > www/a.h
+  printf 'cc\n' > www/a.cc
+  printf 'cpp\n' > www/a.cpp
+  printf 'htm\n' > www/a.htm
+  printf 'jpg\n' > www/a.jpg
+  printf 'jpeg\n' > www/a.jpeg
+  printf 'gif\n' > www/a.gif
+  printf 'svg\n' > www/a.svg
+  printf 'wav\n' > www/a.wav
+  printf 'avi\n' > www/a.avi
+  printf 'mov\n' > www/a.mov
+  printf 'qt\n' > www/a.qt
+  printf 'mpe\n' > www/a.mpe
+  printf 'mpeg\n' > www/a.mpeg
+  printf 'mid\n' > www/a.mid
+  printf 'midi\n' > www/a.midi
+  printf 'mp3\n' > www/a.mp3
+  printf 'av\n' > www/a.av
+  printf 'cp\n' > www/a.cp
+  printf 'hh\n' > www/a.hh
+  find www -exec touch -d '2020-01-02 03:04:05 UTC' {} +
+}
+cgi() { printf '%s' "$2" > www/cgi-bin/$1; chmod 755 www/cgi-bin/$1; touch -d '2020-01-02 03:04:05 UTC' www/cgi-bin/$1; }
+ENVF="env | grep -E '^(REQUEST_|SCRIPT_|QUERY_|PATH_INFO|CONTENT_|REMOTE_|SERVER_|GATEWAY|HTTP_|AUTH_)' | sed -E 's#(REMOTE_PORT=)[0-9]+#\\\\1N#; s#$PWD#PWD#g' | sort"
+ulimit -c 0
+site
+srv -h www
+get /hello.txt | tail -1
+kill -ALRM $SP; wait $SP 2>/dev/null; echo rc=$?; en < err.txt; left
+EOF_INNER
+unshare -rn bash t_inner.sh
+## httpd TERM while a request is running leaves the request [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+req() { python3 - "$@" <<'EOF_P'
+import socket, sys, re, time
+port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
+delay = float(sys.argv[3]) if len(sys.argv) > 3 else 0
+s = socket.create_connection(('127.0.0.1', port)); s.settimeout(8)
+if delay:
+    for i in range(0, len(data), 7): s.sendall(data[i:i+7]); time.sleep(delay)
+else:
+    s.sendall(data)
+buf = b''
+try:
+    while True:
+        d = s.recv(65536)
+        if not d: break
+        buf += d
+except Exception as e: buf += b'<<%s>>' % type(e).__name__.encode()
+text = buf.decode('latin1')
+text = re.sub(r'Date: [^\r]*', 'Date: D', text)
+sys.stdout.write(text.replace('\r', '\\r'))
+sys.stdout.write('\n')
+EOF_P
+}
+get() { req $PORT "GET $1 HTTP/1.1\r\n$2\r\n"; }
+head() { req $PORT "HEAD $1 HTTP/1.1\r\n$2\r\n"; }
+en() { sed -E 's#[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]{4,5}#IP:PORT#g; s#:[0-9]{4,5}\b#:PORT#g; s#cgi:[0-9]+#cgi:N#g'; }
+srv() { bb httpd -f -p $PORT "$@" 2>err.txt & SP=$!; waitlisten $PORT; }
+stop() { kill $SP 2>/dev/null; wait $SP 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+site() {
+  mkdir -p www/dir www/cgi-bin www/sub www/priv www/empty
+  printf 'hello\n' > www/hello.txt
+  printf '<html>home</html>\n' > www/index.html
+  printf '<html>dir</html>\n' > www/dir/index.html
+  printf 'data\n' > www/dir/data.txt
+  seq 1 3000 > www/big.txt
+  printf 'body{}\n' > www/style.css
+  printf 'x=1;\n' > www/app.js
+  printf 'PNG\n' > www/pic.png
+  printf 'unknown\n' > www/file.xyz
+  printf 'noext\n' > www/noext
+  printf 'secret\n' > www/priv/secret.txt
+  printf 'sp ace\n' > 'www/sp ace.txt'
+  printf 'c\n' > www/a.c
+  printf 'h\n' > www/a.h
+  printf 'cc\n' > www/a.cc
+  printf 'cpp\n' > www/a.cpp
+  printf 'htm\n' > www/a.htm
+  printf 'jpg\n' > www/a.jpg
+  printf 'jpeg\n' > www/a.jpeg
+  printf 'gif\n' > www/a.gif
+  printf 'svg\n' > www/a.svg
+  printf 'wav\n' > www/a.wav
+  printf 'avi\n' > www/a.avi
+  printf 'mov\n' > www/a.mov
+  printf 'qt\n' > www/a.qt
+  printf 'mpe\n' > www/a.mpe
+  printf 'mpeg\n' > www/a.mpeg
+  printf 'mid\n' > www/a.mid
+  printf 'midi\n' > www/a.midi
+  printf 'mp3\n' > www/a.mp3
+  printf 'av\n' > www/a.av
+  printf 'cp\n' > www/a.cp
+  printf 'hh\n' > www/a.hh
+  find www -exec touch -d '2020-01-02 03:04:05 UTC' {} +
+}
+cgi() { printf '%s' "$2" > www/cgi-bin/$1; chmod 755 www/cgi-bin/$1; touch -d '2020-01-02 03:04:05 UTC' www/cgi-bin/$1; }
+ENVF="env | grep -E '^(REQUEST_|SCRIPT_|QUERY_|PATH_INFO|CONTENT_|REMOTE_|SERVER_|GATEWAY|HTTP_|AUTH_)' | sed -E 's#(REMOTE_PORT=)[0-9]+#\\\\1N#; s#$PWD#PWD#g' | sort"
+ulimit -c 0
+site
+cgi slow.cgi '#!/bin/sh
+sleep 1
+printf '\''Content-type: text/plain\r\n\r\nok\n'\''
+'
+srv -h www
+(get /cgi-bin/slow.cgi | tail -1) &
+sleep 0.4; kill -TERM $SP; wait $SP 2>/dev/null; echo rc=$?; wait %2; sleep 0.3
+left
+EOF_INNER
+unshare -rn bash t_inner.sh
+## httpd CGI children are reaped [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+req() { python3 - "$@" <<'EOF_P'
+import socket, sys, re, time
+port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
+delay = float(sys.argv[3]) if len(sys.argv) > 3 else 0
+s = socket.create_connection(('127.0.0.1', port)); s.settimeout(8)
+if delay:
+    for i in range(0, len(data), 7): s.sendall(data[i:i+7]); time.sleep(delay)
+else:
+    s.sendall(data)
+buf = b''
+try:
+    while True:
+        d = s.recv(65536)
+        if not d: break
+        buf += d
+except Exception as e: buf += b'<<%s>>' % type(e).__name__.encode()
+text = buf.decode('latin1')
+text = re.sub(r'Date: [^\r]*', 'Date: D', text)
+sys.stdout.write(text.replace('\r', '\\r'))
+sys.stdout.write('\n')
+EOF_P
+}
+get() { req $PORT "GET $1 HTTP/1.1\r\n$2\r\n"; }
+head() { req $PORT "HEAD $1 HTTP/1.1\r\n$2\r\n"; }
+en() { sed -E 's#[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]{4,5}#IP:PORT#g; s#:[0-9]{4,5}\b#:PORT#g; s#cgi:[0-9]+#cgi:N#g'; }
+srv() { bb httpd -f -p $PORT "$@" 2>err.txt & SP=$!; waitlisten $PORT; }
+stop() { kill $SP 2>/dev/null; wait $SP 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+site() {
+  mkdir -p www/dir www/cgi-bin www/sub www/priv www/empty
+  printf 'hello\n' > www/hello.txt
+  printf '<html>home</html>\n' > www/index.html
+  printf '<html>dir</html>\n' > www/dir/index.html
+  printf 'data\n' > www/dir/data.txt
+  seq 1 3000 > www/big.txt
+  printf 'body{}\n' > www/style.css
+  printf 'x=1;\n' > www/app.js
+  printf 'PNG\n' > www/pic.png
+  printf 'unknown\n' > www/file.xyz
+  printf 'noext\n' > www/noext
+  printf 'secret\n' > www/priv/secret.txt
+  printf 'sp ace\n' > 'www/sp ace.txt'
+  printf 'c\n' > www/a.c
+  printf 'h\n' > www/a.h
+  printf 'cc\n' > www/a.cc
+  printf 'cpp\n' > www/a.cpp
+  printf 'htm\n' > www/a.htm
+  printf 'jpg\n' > www/a.jpg
+  printf 'jpeg\n' > www/a.jpeg
+  printf 'gif\n' > www/a.gif
+  printf 'svg\n' > www/a.svg
+  printf 'wav\n' > www/a.wav
+  printf 'avi\n' > www/a.avi
+  printf 'mov\n' > www/a.mov
+  printf 'qt\n' > www/a.qt
+  printf 'mpe\n' > www/a.mpe
+  printf 'mpeg\n' > www/a.mpeg
+  printf 'mid\n' > www/a.mid
+  printf 'midi\n' > www/a.midi
+  printf 'mp3\n' > www/a.mp3
+  printf 'av\n' > www/a.av
+  printf 'cp\n' > www/a.cp
+  printf 'hh\n' > www/a.hh
+  find www -exec touch -d '2020-01-02 03:04:05 UTC' {} +
+}
+cgi() { printf '%s' "$2" > www/cgi-bin/$1; chmod 755 www/cgi-bin/$1; touch -d '2020-01-02 03:04:05 UTC' www/cgi-bin/$1; }
+ENVF="env | grep -E '^(REQUEST_|SCRIPT_|QUERY_|PATH_INFO|CONTENT_|REMOTE_|SERVER_|GATEWAY|HTTP_|AUTH_)' | sed -E 's#(REMOTE_PORT=)[0-9]+#\\\\1N#; s#$PWD#PWD#g' | sort"
+site
+cgi q.cgi '#!/bin/sh
+printf '\''Content-type: text/plain\r\n\r\nok\n'\''
+'
+srv -h www
+for i in 1 2 3; do get /cgi-bin/q.cgi | tail -1; done
+sleep 0.3
+ps --ppid $SP -o stat= | grep -c Z
+stop
+EOF_INNER
+unshare -rn bash t_inner.sh
+## httpd -K kills a stuck CGI [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+req() { python3 - "$@" <<'EOF_P'
+import socket, sys, re, time
+port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
+delay = float(sys.argv[3]) if len(sys.argv) > 3 else 0
+s = socket.create_connection(('127.0.0.1', port)); s.settimeout(8)
+if delay:
+    for i in range(0, len(data), 7): s.sendall(data[i:i+7]); time.sleep(delay)
+else:
+    s.sendall(data)
+buf = b''
+try:
+    while True:
+        d = s.recv(65536)
+        if not d: break
+        buf += d
+except Exception as e: buf += b'<<%s>>' % type(e).__name__.encode()
+text = buf.decode('latin1')
+text = re.sub(r'Date: [^\r]*', 'Date: D', text)
+sys.stdout.write(text.replace('\r', '\\r'))
+sys.stdout.write('\n')
+EOF_P
+}
+get() { req $PORT "GET $1 HTTP/1.1\r\n$2\r\n"; }
+head() { req $PORT "HEAD $1 HTTP/1.1\r\n$2\r\n"; }
+en() { sed -E 's#[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]{4,5}#IP:PORT#g; s#:[0-9]{4,5}\b#:PORT#g; s#cgi:[0-9]+#cgi:N#g'; }
+srv() { bb httpd -f -p $PORT "$@" 2>err.txt & SP=$!; waitlisten $PORT; }
+stop() { kill $SP 2>/dev/null; wait $SP 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+site() {
+  mkdir -p www/dir www/cgi-bin www/sub www/priv www/empty
+  printf 'hello\n' > www/hello.txt
+  printf '<html>home</html>\n' > www/index.html
+  printf '<html>dir</html>\n' > www/dir/index.html
+  printf 'data\n' > www/dir/data.txt
+  seq 1 3000 > www/big.txt
+  printf 'body{}\n' > www/style.css
+  printf 'x=1;\n' > www/app.js
+  printf 'PNG\n' > www/pic.png
+  printf 'unknown\n' > www/file.xyz
+  printf 'noext\n' > www/noext
+  printf 'secret\n' > www/priv/secret.txt
+  printf 'sp ace\n' > 'www/sp ace.txt'
+  printf 'c\n' > www/a.c
+  printf 'h\n' > www/a.h
+  printf 'cc\n' > www/a.cc
+  printf 'cpp\n' > www/a.cpp
+  printf 'htm\n' > www/a.htm
+  printf 'jpg\n' > www/a.jpg
+  printf 'jpeg\n' > www/a.jpeg
+  printf 'gif\n' > www/a.gif
+  printf 'svg\n' > www/a.svg
+  printf 'wav\n' > www/a.wav
+  printf 'avi\n' > www/a.avi
+  printf 'mov\n' > www/a.mov
+  printf 'qt\n' > www/a.qt
+  printf 'mpe\n' > www/a.mpe
+  printf 'mpeg\n' > www/a.mpeg
+  printf 'mid\n' > www/a.mid
+  printf 'midi\n' > www/a.midi
+  printf 'mp3\n' > www/a.mp3
+  printf 'av\n' > www/a.av
+  printf 'cp\n' > www/a.cp
+  printf 'hh\n' > www/a.hh
+  find www -exec touch -d '2020-01-02 03:04:05 UTC' {} +
+}
+cgi() { printf '%s' "$2" > www/cgi-bin/$1; chmod 755 www/cgi-bin/$1; touch -d '2020-01-02 03:04:05 UTC' www/cgi-bin/$1; }
+ENVF="env | grep -E '^(REQUEST_|SCRIPT_|QUERY_|PATH_INFO|CONTENT_|REMOTE_|SERVER_|GATEWAY|HTTP_|AUTH_)' | sed -E 's#(REMOTE_PORT=)[0-9]+#\\\\1N#; s#$PWD#PWD#g' | sort"
+ulimit -c 0
+site
+cgi stuck.cgi '#!/bin/sh
+printf '\''Content-type: text/plain\r\n\r\npart\n'\''
+sleep 30
+'
+srv -h www -K 1
+get /cgi-bin/stuck.cgi | tail -2
+sleep 2.5
+left
+stop
+EOF_INNER
+unshare -rn bash t_inner.sh
+## httpd -K kills a CGI that sent nothing [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+req() { python3 - "$@" <<'EOF_P'
+import socket, sys, re, time
+port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
+delay = float(sys.argv[3]) if len(sys.argv) > 3 else 0
+s = socket.create_connection(('127.0.0.1', port)); s.settimeout(8)
+if delay:
+    for i in range(0, len(data), 7): s.sendall(data[i:i+7]); time.sleep(delay)
+else:
+    s.sendall(data)
+buf = b''
+try:
+    while True:
+        d = s.recv(65536)
+        if not d: break
+        buf += d
+except Exception as e: buf += b'<<%s>>' % type(e).__name__.encode()
+text = buf.decode('latin1')
+text = re.sub(r'Date: [^\r]*', 'Date: D', text)
+sys.stdout.write(text.replace('\r', '\\r'))
+sys.stdout.write('\n')
+EOF_P
+}
+get() { req $PORT "GET $1 HTTP/1.1\r\n$2\r\n"; }
+head() { req $PORT "HEAD $1 HTTP/1.1\r\n$2\r\n"; }
+en() { sed -E 's#[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]{4,5}#IP:PORT#g; s#:[0-9]{4,5}\b#:PORT#g; s#cgi:[0-9]+#cgi:N#g'; }
+srv() { bb httpd -f -p $PORT "$@" 2>err.txt & SP=$!; waitlisten $PORT; }
+stop() { kill $SP 2>/dev/null; wait $SP 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+site() {
+  mkdir -p www/dir www/cgi-bin www/sub www/priv www/empty
+  printf 'hello\n' > www/hello.txt
+  printf '<html>home</html>\n' > www/index.html
+  printf '<html>dir</html>\n' > www/dir/index.html
+  printf 'data\n' > www/dir/data.txt
+  seq 1 3000 > www/big.txt
+  printf 'body{}\n' > www/style.css
+  printf 'x=1;\n' > www/app.js
+  printf 'PNG\n' > www/pic.png
+  printf 'unknown\n' > www/file.xyz
+  printf 'noext\n' > www/noext
+  printf 'secret\n' > www/priv/secret.txt
+  printf 'sp ace\n' > 'www/sp ace.txt'
+  printf 'c\n' > www/a.c
+  printf 'h\n' > www/a.h
+  printf 'cc\n' > www/a.cc
+  printf 'cpp\n' > www/a.cpp
+  printf 'htm\n' > www/a.htm
+  printf 'jpg\n' > www/a.jpg
+  printf 'jpeg\n' > www/a.jpeg
+  printf 'gif\n' > www/a.gif
+  printf 'svg\n' > www/a.svg
+  printf 'wav\n' > www/a.wav
+  printf 'avi\n' > www/a.avi
+  printf 'mov\n' > www/a.mov
+  printf 'qt\n' > www/a.qt
+  printf 'mpe\n' > www/a.mpe
+  printf 'mpeg\n' > www/a.mpeg
+  printf 'mid\n' > www/a.mid
+  printf 'midi\n' > www/a.midi
+  printf 'mp3\n' > www/a.mp3
+  printf 'av\n' > www/a.av
+  printf 'cp\n' > www/a.cp
+  printf 'hh\n' > www/a.hh
+  find www -exec touch -d '2020-01-02 03:04:05 UTC' {} +
+}
+cgi() { printf '%s' "$2" > www/cgi-bin/$1; chmod 755 www/cgi-bin/$1; touch -d '2020-01-02 03:04:05 UTC' www/cgi-bin/$1; }
+ENVF="env | grep -E '^(REQUEST_|SCRIPT_|QUERY_|PATH_INFO|CONTENT_|REMOTE_|SERVER_|GATEWAY|HTTP_|AUTH_)' | sed -E 's#(REMOTE_PORT=)[0-9]+#\\\\1N#; s#$PWD#PWD#g' | sort"
+ulimit -c 0
+site
+cgi stuck.cgi '#!/bin/sh
+sleep 30
+'
+srv -h www -K 1
+get /cgi-bin/stuck.cgi | head -1
+sleep 2.5
+left
+stop
+EOF_INNER
+unshare -rn bash t_inner.sh
+## httpd -K kills a CGI that ignores TERM [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+req() { python3 - "$@" <<'EOF_P'
+import socket, sys, re, time
+port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
+delay = float(sys.argv[3]) if len(sys.argv) > 3 else 0
+s = socket.create_connection(('127.0.0.1', port)); s.settimeout(8)
+if delay:
+    for i in range(0, len(data), 7): s.sendall(data[i:i+7]); time.sleep(delay)
+else:
+    s.sendall(data)
+buf = b''
+try:
+    while True:
+        d = s.recv(65536)
+        if not d: break
+        buf += d
+except Exception as e: buf += b'<<%s>>' % type(e).__name__.encode()
+text = buf.decode('latin1')
+text = re.sub(r'Date: [^\r]*', 'Date: D', text)
+sys.stdout.write(text.replace('\r', '\\r'))
+sys.stdout.write('\n')
+EOF_P
+}
+get() { req $PORT "GET $1 HTTP/1.1\r\n$2\r\n"; }
+head() { req $PORT "HEAD $1 HTTP/1.1\r\n$2\r\n"; }
+en() { sed -E 's#[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]{4,5}#IP:PORT#g; s#:[0-9]{4,5}\b#:PORT#g; s#cgi:[0-9]+#cgi:N#g'; }
+srv() { bb httpd -f -p $PORT "$@" 2>err.txt & SP=$!; waitlisten $PORT; }
+stop() { kill $SP 2>/dev/null; wait $SP 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+site() {
+  mkdir -p www/dir www/cgi-bin www/sub www/priv www/empty
+  printf 'hello\n' > www/hello.txt
+  printf '<html>home</html>\n' > www/index.html
+  printf '<html>dir</html>\n' > www/dir/index.html
+  printf 'data\n' > www/dir/data.txt
+  seq 1 3000 > www/big.txt
+  printf 'body{}\n' > www/style.css
+  printf 'x=1;\n' > www/app.js
+  printf 'PNG\n' > www/pic.png
+  printf 'unknown\n' > www/file.xyz
+  printf 'noext\n' > www/noext
+  printf 'secret\n' > www/priv/secret.txt
+  printf 'sp ace\n' > 'www/sp ace.txt'
+  printf 'c\n' > www/a.c
+  printf 'h\n' > www/a.h
+  printf 'cc\n' > www/a.cc
+  printf 'cpp\n' > www/a.cpp
+  printf 'htm\n' > www/a.htm
+  printf 'jpg\n' > www/a.jpg
+  printf 'jpeg\n' > www/a.jpeg
+  printf 'gif\n' > www/a.gif
+  printf 'svg\n' > www/a.svg
+  printf 'wav\n' > www/a.wav
+  printf 'avi\n' > www/a.avi
+  printf 'mov\n' > www/a.mov
+  printf 'qt\n' > www/a.qt
+  printf 'mpe\n' > www/a.mpe
+  printf 'mpeg\n' > www/a.mpeg
+  printf 'mid\n' > www/a.mid
+  printf 'midi\n' > www/a.midi
+  printf 'mp3\n' > www/a.mp3
+  printf 'av\n' > www/a.av
+  printf 'cp\n' > www/a.cp
+  printf 'hh\n' > www/a.hh
+  find www -exec touch -d '2020-01-02 03:04:05 UTC' {} +
+}
+cgi() { printf '%s' "$2" > www/cgi-bin/$1; chmod 755 www/cgi-bin/$1; touch -d '2020-01-02 03:04:05 UTC' www/cgi-bin/$1; }
+ENVF="env | grep -E '^(REQUEST_|SCRIPT_|QUERY_|PATH_INFO|CONTENT_|REMOTE_|SERVER_|GATEWAY|HTTP_|AUTH_)' | sed -E 's#(REMOTE_PORT=)[0-9]+#\\\\1N#; s#$PWD#PWD#g' | sort"
+ulimit -c 0
+site
+cgi stuck.cgi '#!/bin/sh
+trap '\'''\'' TERM
+sleep 30
+'
+srv -h www -K 1
+get /cgi-bin/stuck.cgi | head -1
+sleep 3
+left
+stop
+EOF_INNER
+unshare -rn bash t_inner.sh
+## httpd CGI sees default SIGPIPE and SIGCHLD [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+PORT=8080
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+req() { python3 - "$@" <<'EOF_P'
+import socket, sys, re, time
+port = int(sys.argv[1]); data = sys.argv[2].encode().decode('unicode_escape').encode('latin1')
+delay = float(sys.argv[3]) if len(sys.argv) > 3 else 0
+s = socket.create_connection(('127.0.0.1', port)); s.settimeout(8)
+if delay:
+    for i in range(0, len(data), 7): s.sendall(data[i:i+7]); time.sleep(delay)
+else:
+    s.sendall(data)
+buf = b''
+try:
+    while True:
+        d = s.recv(65536)
+        if not d: break
+        buf += d
+except Exception as e: buf += b'<<%s>>' % type(e).__name__.encode()
+text = buf.decode('latin1')
+text = re.sub(r'Date: [^\r]*', 'Date: D', text)
+sys.stdout.write(text.replace('\r', '\\r'))
+sys.stdout.write('\n')
+EOF_P
+}
+get() { req $PORT "GET $1 HTTP/1.1\r\n$2\r\n"; }
+head() { req $PORT "HEAD $1 HTTP/1.1\r\n$2\r\n"; }
+en() { sed -E 's#[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]{4,5}#IP:PORT#g; s#:[0-9]{4,5}\b#:PORT#g; s#cgi:[0-9]+#cgi:N#g'; }
+srv() { bb httpd -f -p $PORT "$@" 2>err.txt & SP=$!; waitlisten $PORT; }
+stop() { kill $SP 2>/dev/null; wait $SP 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+site() {
+  mkdir -p www/dir www/cgi-bin www/sub www/priv www/empty
+  printf 'hello\n' > www/hello.txt
+  printf '<html>home</html>\n' > www/index.html
+  printf '<html>dir</html>\n' > www/dir/index.html
+  printf 'data\n' > www/dir/data.txt
+  seq 1 3000 > www/big.txt
+  printf 'body{}\n' > www/style.css
+  printf 'x=1;\n' > www/app.js
+  printf 'PNG\n' > www/pic.png
+  printf 'unknown\n' > www/file.xyz
+  printf 'noext\n' > www/noext
+  printf 'secret\n' > www/priv/secret.txt
+  printf 'sp ace\n' > 'www/sp ace.txt'
+  printf 'c\n' > www/a.c
+  printf 'h\n' > www/a.h
+  printf 'cc\n' > www/a.cc
+  printf 'cpp\n' > www/a.cpp
+  printf 'htm\n' > www/a.htm
+  printf 'jpg\n' > www/a.jpg
+  printf 'jpeg\n' > www/a.jpeg
+  printf 'gif\n' > www/a.gif
+  printf 'svg\n' > www/a.svg
+  printf 'wav\n' > www/a.wav
+  printf 'avi\n' > www/a.avi
+  printf 'mov\n' > www/a.mov
+  printf 'qt\n' > www/a.qt
+  printf 'mpe\n' > www/a.mpe
+  printf 'mpeg\n' > www/a.mpeg
+  printf 'mid\n' > www/a.mid
+  printf 'midi\n' > www/a.midi
+  printf 'mp3\n' > www/a.mp3
+  printf 'av\n' > www/a.av
+  printf 'cp\n' > www/a.cp
+  printf 'hh\n' > www/a.hh
+  find www -exec touch -d '2020-01-02 03:04:05 UTC' {} +
+}
+cgi() { printf '%s' "$2" > www/cgi-bin/$1; chmod 755 www/cgi-bin/$1; touch -d '2020-01-02 03:04:05 UTC' www/cgi-bin/$1; }
+ENVF="env | grep -E '^(REQUEST_|SCRIPT_|QUERY_|PATH_INFO|CONTENT_|REMOTE_|SERVER_|GATEWAY|HTTP_|AUTH_)' | sed -E 's#(REMOTE_PORT=)[0-9]+#\\\\1N#; s#$PWD#PWD#g' | sort"
+site
+cgi sig.cgi '#!/bin/sh
+printf '\''Content-type: text/plain\r\n\r\n'\''
+grep -E '\''^Sig(Ign|Blk)'\'' /proc/$$/status
+'
+srv -h www
+get /cgi-bin/sig.cgi | tail -2
+stop
 EOF_INNER
 unshare -rn bash t_inner.sh
