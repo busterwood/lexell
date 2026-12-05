@@ -42,7 +42,9 @@
 | fgrep | findutils/grep.c | | (see grep) | |
 | find | findutils/find.c | 13/13 | 113/113 | 3/3 |
 | fold | coreutils/fold.c | 4/4 | 32/32 |  |
+| free | procps/free.c |  | 26/26 |  |
 | fsync | coreutils/sync.c | n/a | 21/21 |  |
+| fuser | procps/fuser.c |  | 42/42 |  |
 | grep | findutils/grep.c | 48/48 (3 skipped as in the reference) | 156/156 | 3/3 |
 | groups | coreutils/id.c | n/a | 14/14 |  |
 | gunzip | archival/bbunzip.c | 6/6 | 56/56 (with zcat) |  |
@@ -51,11 +53,16 @@
 | hostid | coreutils/hostid.c | 1/1 | 7/7 |  |
 | id | coreutils/id.c | 4/4 | 53/53 |  |
 | install | coreutils/install.c | n/a | 48/48 |  |
+| iostat | procps/iostat.c |  | 32/32 |  |
 | join | coreutils/join.c | 11/11 | 48/48 |  |
+| kill | procps/kill.c |  | 54/54 |  |
+| killall | procps/kill.c |  | 38/38 |  |
+| killall5 | procps/kill.c |  | 23/23 |  |
 | link | coreutils/link.c | n/a | 10/10 |  |
 | ln | coreutils/ln.c | 6/6 | 36/36 | n/a |
 | logname | coreutils/logname.c | n/a | 8/8 |  |
 | ls | coreutils/ls.c | 9/9 | 235/235 | 18/18 |
+| lsof | procps/lsof.c |  | 11/11 |  |
 | lzcat | archival/bbunzip.c | in unlzma | in unlzma cases |  |
 | lzma | archival/bbunzip.c | in unlzma | in unlzma cases |  |
 | lzop | archival/lzop.c | 3/3 | 99/99 | |
@@ -64,17 +71,26 @@
 | mkfifo | coreutils/mkfifo.c | n/a | 16/16 |  |
 | mknod | coreutils/mknod.c | n/a | 18/18 |  |
 | mktemp | coreutils/mktemp.c | n/a | 32/32 |  |
+| mpstat | procps/mpstat.c |  | 36/36 |  |
 | mv | coreutils/mv.c | 14/14 | 67/67 | 5/5 |
 | nice | coreutils/nice.c |  | 35/35 | 3/3 |
 | nl | coreutils/nl.c | 3/3 | 30/30 |  |
+| nmeter | procps/nmeter.c |  | 48/48 |  |
 | nohup | coreutils/nohup.c |  | 21/21 | 7/7 |
 | nproc | coreutils/nproc.c |  | 20/20 |  |
 | od | coreutils/od.c | 22/22 | 65/65 |  |
 | paste | coreutils/paste.c | 7/7 | 32/32 |  |
 | patch | editors/patch.c | 14/14 | 87/87 (1 skipped: the reference segfaults on -p-1) | 1/1 |
+| pgrep | procps/pgrep.c |  | 51/51 |  |
+| pidof | procps/pidof.c | 4/4 | 25/25 |  |
+| pkill | procps/pgrep.c |  | 37/37 |  |
+| pmap | procps/pmap.c |  | 19/19 |  |
 | printenv | coreutils/printenv.c |  | 17/17 |  |
 | printf | coreutils/printf.c | 25/25 | 70/70 |  |
+| ps | procps/ps.c |  | 49/49 | 4/4 |
+| pstree | procps/pstree.c |  | 24/24 | 3/3 |
 | pwd | coreutils/pwd.c | 1/1 | 16/16 |  |
+| pwdx | procps/pwdx.c |  | 14/14 |  |
 | readlink | coreutils/readlink.c | 6/6 | 26/26 |  |
 | realpath | coreutils/realpath.c | 10/10 | 19/19 |  |
 | rev | util-linux/rev.c | 4/4 | 23/23 | |
@@ -92,18 +108,21 @@
 | shred | coreutils/shred.c | n/a | 49/49 |  |
 | shuf | coreutils/shuf.c |  | 29/29 |  |
 | sleep | coreutils/sleep.c |  | 31/31 | 4/4 |
+| smemcap | procps/smemcap.c |  | 10/10 |  |
 | sort | coreutils/sort.c | 26/26 | 80/80 |  |
 | split | coreutils/split.c | n/a | 80/80 |  |
 | stat | coreutils/stat.c | n/a | 95/95 |  |
 | strings | miscutils/strings.c | 1/1 | 36/36 | |
 | sum | coreutils/sum.c | 3/3 | 18/18 |  |
 | sync | coreutils/sync.c | n/a | 24/24 |  |
+| sysctl | procps/sysctl.c |  | 56/56 |  |
 | tac | coreutils/tac.c |  | 19/19 |  |
 | tail | coreutils/tail.c | 4/4 | 62/62 | 4/4 |
 | tar | archival/tar.c | 31/33 with the uudecode shim (read-only dir fails on the reference too; "Symlink attack" differs only by GNU ls vs BusyBox ls error text) | 147/147 | |
 | tee | coreutils/tee.c | 2/2 | 54/54 |  |
 | test | coreutils/test.c | 19/19 | 44/44 | 3/3 |
 | timeout | coreutils/timeout.c |  | 48/48 | 6/6 |
+| top | procps/top.c |  | 37/37 | tmux 12/12; no top testsuite in the reference; no signal handlers, so the terminal is restored at normal exit only |
 | touch | coreutils/touch.c | 3/3 | 84/84 |  |
 | tr | coreutils/tr.c | 11/11 | 60/60 |  |
 | tree | miscutils/tree.c | 4/4 | 45/45 |  |
@@ -119,9 +138,12 @@
 | unlzma | archival/bbunzip.c | 3/3 | 34/34 (with lzcat, lzma) |  |
 | unxz | archival/bbunzip.c | no upstream tests | 55/55 (with xzcat, xz) |  |
 | unzip | archival/unzip.c | 2/4 (the 2 lzma tests fail the same way on the reference) | 132/132 | 7/7 |
+| uptime | procps/uptime.c | 1/1 | 15/15 |  |
 | usleep | coreutils/usleep.c |  | 15/15 | 2/2 |
 | uudecode | coreutils/uudecode.c |  | 39/39 |  |
 | uuencode | coreutils/uuencode.c | 19/19 | 18/18 |  |
+| vmstat | procps/vmstat.c |  | 27/27 |  |
+| watch | procps/watch.c |  | 29/29 + tmux 4 | tmux header-with-clock case skipped |
 | wc | coreutils/wc.c | 5/5 | 40/40 |  |
 | which | debianutils/which.c | 1/1 | 43/43 |  |
 | whoami | coreutils/whoami.c | n/a | 8/8 |  |

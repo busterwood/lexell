@@ -1,0 +1,1084 @@
+// top: a port of procps/top.c.
+// applet: top
+//
+// All of the reference configuration's features are in: interactive keys,
+// per process CPU percentages, global and SMP (per CPU) lines, decimals, the
+// 'j' CPU column, topmem ('s' key, -m) and threads (-H, 'h').
+//
+// Differences from C: the terminal is restored at normal exit and on errors
+// but not on fatal signals (a Lexell program cannot install handlers).
+
+import "../libbb/bb"
+import "../libbb/cfmt"
+import "../libbb/duration"
+import "../libbb/getopt"
+import "../libbb/human_readable_f"
+import "../libbb/num"
+import "../libbb/procps"
+import "../libbb/read_key_f"
+import "../libbb/scan_f"
+import "../libbb/sys"
+import "../libbb/termsize_f"
+import "../libbb/xio"
+
+const ESC: str = "\x1b"
+const HOME: str = "\x1b[H"
+const CLREOS: str = "\x1b[J"
+const CLREOL: str = "\x1b[K"
+const REVERSE: str = "\x1b[7m"
+const NORMAL: str = "\x1b[m"
+
+// Screens wider than this are unlikely
+const LINE_BUF_SIZE: int = 512 - 64
+const SORT_DEPTH: int = 3
+const NUM_SORT_FIELD: int = 7
+
+const OPT_d: int = 1 << 0
+const OPT_n: int = 1 << 1
+const OPT_b: int = 1 << 2
+const OPT_H: int = 1 << 3
+const OPT_m: int = 1 << 4
+const OPT_EOF: int = 1 << 5            // pseudo: "we saw EOF in stdin"
+
+const TOP_MASK: int = procps.PSSCAN_PID | procps.PSSCAN_PPID | procps.PSSCAN_RSS | procps.PSSCAN_STIME | procps.PSSCAN_UTIME |
+    procps.PSSCAN_STATE | procps.PSSCAN_COMM | procps.PSSCAN_CPU | procps.PSSCAN_UIDGID
+const TOPMEM_MASK: int = procps.PSSCAN_PID | procps.PSSCAN_SMAPS | procps.PSSCAN_COMM
+const EXIT_MASK: int = 0
+const ONLY_REDRAW: int = -1
+
+// the sort functions
+const S_PID: int = 0
+const S_MEM: int = 1
+const S_PCPU: int = 2
+const S_TIME: int = 3
+
+// meminfo fields
+const MI_MEMTOTAL: int = 0
+const MI_MEMFREE: int = 1
+const MI_MEMSHARED: int = 2
+const MI_SHMEM: int = 3
+const MI_BUFFERS: int = 4
+const MI_CACHED: int = 5
+const MI_SWAPTOTAL: int = 6
+const MI_SWAPFREE: int = 7
+const MI_DIRTY: int = 8
+const MI_WRITEBACK: int = 9
+const MI_ANONPAGES: int = 10
+const MI_MAPPED: int = 11
+const MI_SLAB: int = 12
+const MI_MAX: int = 13
+
+type TopStatus = record {
+    memsize: u64
+    ticks: u64
+    pcpu: int                    // unsigned
+    pid: int
+    ppid: int
+    uid: int
+    state: str
+    comm: str
+    lastSeenOnCpu: int
+}
+
+type TopMem = record {
+    pid: int
+    comm: str
+    vsz: u64
+    vszrw: u64
+    rss: u64
+    rssSh: u64
+    dirty: u64
+    dirtySh: u64
+    stack: u64
+}
+
+type Jiffy = value record {
+    usr: u64
+    nic: u64
+    sys: u64
+    idle: u64
+    iowait: u64
+    irq: u64
+    softirq: u64
+    steal: u64
+    total: u64
+    busy: u64
+}
+
+type Hist = value record { ticks: u64; pid: int }
+
+type G = record {
+    top: []TopStatus
+    topmem: []TopMem
+    ntop: int
+    inverted: bool
+    firstLinePrinted: bool
+    sortField: int
+    smpCpuInfo: bool
+    linesRemaining: int
+    lines: int
+    scrWidth: int
+    scrollOfs: int
+    opt: int
+    sortFn: []int
+    prevHist: []Hist
+    curJif: Jiffy
+    prevJif: Jiffy
+    totalPcpu: int               // unsigned
+    cpuJif: []Jiffy
+    cpuPrevJif: []Jiffy
+    numCpus: int
+    lineBuf: []byte
+    kb: read_key_f.KeyBuf
+    initialSettings: []byte
+    haveTty: bool
+}
+
+fn zeroJif(): Jiffy {
+    return Jiffy{usr: u64(0), nic: u64(0), sys: u64(0), idle: u64(0), iowait: u64(0), irq: u64(0), softirq: u64(0),
+        steal: u64(0), total: u64(0), busy: u64(0)}
+}
+
+fn batchMode(g: &G): bool { return g.opt & OPT_b != 0 }
+
+// ---------------------------------------------------------------- line_buf (a C string in a byte array)
+
+// sprintf into line_buf at offset: the text and a NUL; the bytes after stay.
+fn lbSet(g: mut &G, at: int, s: &str) {
+    var i = 0
+    while i < len(s) && at + i < LINE_BUF_SIZE - 1 {
+        g.lineBuf[at + i] = s[i]
+        i += 1
+    }
+    g.lineBuf[at + i] = 0
+}
+
+fn lbStr(g: &G, from: int): str {
+    var s = ""
+    var i = from
+    while i < LINE_BUF_SIZE && g.lineBuf[i] != 0 {
+        s.addByte(g.lineBuf[i])
+        i += 1
+    }
+    return s
+}
+
+fn chr(c: int): str {
+    var s = ""
+    s.addByte(byte(c))
+    return s
+}
+
+fn pu(v: u64): str { return v.toStr() }
+
+fn padLeft(s: &str, w: int): str {
+    var r = s.clone()
+    while len(r) < w { r = " " + r }
+    return r
+}
+
+fn padRight(s: &str, w: int): str {
+    var r = s.clone()
+    while len(r) < w { r += " " }
+    return r
+}
+
+// ---------------------------------------------------------------- sorting
+
+fn cmpOne(g: &G, kind: int, p: &TopStatus, q: &TopStatus): int {
+    if kind == S_PID {
+        // Buggy wrt pids with high bit set
+        return q.pid - p.pid
+    }
+    if kind == S_MEM {
+        // We want to avoid unsigned->signed and truncation errors
+        if q.memsize < p.memsize { return -1 }
+        return if q.memsize != p.memsize { 1 } else { 0 }
+    }
+    if kind == S_PCPU {
+        return q.pcpu - p.pcpu
+    }
+    // S_TIME
+    if q.ticks < p.ticks { return -1 }
+    return if q.ticks != p.ticks { 1 } else { 0 }
+}
+
+fn multLvlCmp(g: &G, a: &TopStatus, b: &TopStatus): int {
+    var cmpVal = 0
+    for i in 0..SORT_DEPTH {
+        cmpVal = cmpOne(g, g.sortFn[i], a, b)
+        if cmpVal != 0 { break }
+    }
+    return if g.inverted { 0 - cmpVal } else { cmpVal }
+}
+
+fn topmemField(t: &TopMem, field: int): u64 {
+    if field == 0 { return t.vsz }
+    if field == 1 { return t.vszrw }
+    if field == 2 { return t.rss }
+    if field == 3 { return t.rssSh }
+    if field == 4 { return t.dirty }
+    if field == 5 { return t.dirtySh }
+    return t.stack
+}
+
+fn topmemSort(g: &G, a: &TopMem, b: &TopMem): int {
+    var l = topmemField(a, g.sortField)
+    var r = topmemField(b, g.sortField)
+    if l == r {
+        l = a.dirty
+        r = b.dirty
+    }
+    // We want to avoid unsigned->signed and truncation errors
+    // l>r: -1, l=r: 0, l<r: 1
+    let n = if l > r { -1 } else { if l != r { 1 } else { 0 } }
+    return if g.inverted { 0 - n } else { n }
+}
+
+// glibc's qsort is a merge sort (stable): the same merge as msort_with_tmp.
+fn msort(idx: []int, cmp: &fn(int, int): int): []int {
+    let n = len(idx)
+    if n <= 1 { return idx }
+    let n1 = n / 2
+    var b1: []int = []
+    var b2: []int = []
+    for i in 0..n1 { append(mut &b1, idx[i]) }
+    for i in n1..n { append(mut &b2, idx[i]) }
+    b1 = msort(b1, cmp)
+    b2 = msort(b2, cmp)
+    var out: []int = []
+    var i = 0
+    var j = 0
+    while i < len(b1) && j < len(b2) {
+        if cmp(b1[i], b2[j]) <= 0 {
+            append(mut &out, b1[i])
+            i += 1
+        } else {
+            append(mut &out, b2[j])
+            j += 1
+        }
+    }
+    while i < len(b1) {
+        append(mut &out, b1[i])
+        i += 1
+    }
+    while j < len(b2) {
+        append(mut &out, b2[j])
+        j += 1
+    }
+    return out
+}
+
+// ---------------------------------------------------------------- jiffies
+
+// read_cpu_jiffy: sscanf "cp%*s %llu x8" of the next line; ret is the number of numbers.
+type JifRes = record { ret: int; jif: Jiffy; eof: bool }
+
+fn readCpuJiffy(g: &G, lines: &[]str, li: mut &int, old: Jiffy): JifRes {
+    if li >= len(lines) { return JifRes{ret: 0, jif: old, eof: true} }
+    let line = &lines[li]
+    li += 1
+    if len(line) == 0 || line[0] != 'c' { return JifRes{ret: 0, jif: old, eof: false} }      // not "cpu"
+    // "cp%*s": the literal "cp", then a word
+    if len(line) < 2 || line[1] != 'p' { return JifRes{ret: 0, jif: old, eof: false} }
+    var at = scan_f.skipNonWs(line, 2)
+    var vals: []u64 = []
+    for k in 0..8 {
+        let r = scan_f.scanU64(line, at)
+        if !r.ok { break }
+        append(mut &vals, r.value)
+        at = r.next
+    }
+    var j = old
+    let ret = len(vals)
+    if ret >= 1 { j.usr = vals[0] }
+    if ret >= 2 { j.nic = vals[1] }
+    if ret >= 3 { j.sys = vals[2] }
+    if ret >= 4 { j.idle = vals[3] }
+    if ret >= 5 { j.iowait = vals[4] }
+    if ret >= 6 { j.irq = vals[5] }
+    if ret >= 7 { j.softirq = vals[6] }
+    if ret >= 8 { j.steal = vals[7] }
+    if ret >= 4 {
+        j.total = j.usr +% j.nic +% j.sys +% j.idle +% j.iowait +% j.irq +% j.softirq +% j.steal
+        // procps 2.x does not count iowait as busy time
+        j.busy = j.total -% j.idle -% j.iowait
+    }
+    return JifRes{ret: ret, jif: j, eof: false}
+}
+
+fn statLines(): []str {
+    var f = xio.xfopenForRead("stat")
+    var out: []str = []
+    while true {
+        match f.getlineNl() {
+            Some(l) {
+                for p in scan_f.fgetsPieces(&l, LINE_BUF_SIZE) { append(mut &out, p) }
+            }
+            None { break }
+        }
+    }
+    f.close()
+    return out
+}
+
+fn dieResetting(g: &G, msg: &str): never {
+    resetTerm(g)
+    bb.errorMsgAndDie(msg)
+}
+
+fn getJiffyCounts(g: mut &G) {
+    let lines = statLines()
+    var li = 0
+    // We need to parse cumulative counts even if SMP CPU display is on,
+    // they are used to calculate per process CPU%
+    g.prevJif = g.curJif
+    let r = readCpuJiffy(&g, &lines, mut &li, g.curJif)
+    g.curJif = r.jif
+    if r.ret < 4 { dieResetting(&g, "can't read '/proc/stat'") }
+
+    if !g.smpCpuInfo { return }
+
+    if g.numCpus == 0 {
+        // First time here. How many CPUs?
+        // There will be at least 1 /proc/stat line with cpu%d
+        g.cpuJif = []
+        while true {
+            append(mut &g.cpuJif, zeroJif())
+            let rr = readCpuJiffy(&g, &lines, mut &li, g.cpuJif[g.numCpus])
+            g.cpuJif[g.numCpus] = rr.jif
+            if rr.ret <= 4 { break }
+            g.numCpus += 1
+        }
+        if g.numCpus == 0 { g.smpCpuInfo = false }         // /proc/stat with only "cpu ..." line?!
+
+        g.cpuPrevJif = array(g.numCpus, zeroJif())
+        // Otherwise the first per cpu display shows all 100% idles
+        sys.nanosleep(0, 50000000)
+    } else {
+        // Non first time invocation
+        // First switch the sample pointers: no need to copy
+        let tmp = g.cpuPrevJif.clone()
+        g.cpuPrevJif = g.cpuJif.clone()
+        g.cpuJif = tmp
+        // Get the new samples
+        for i in 0..g.numCpus {
+            let rr = readCpuJiffy(&g, &lines, mut &li, g.cpuJif[i])
+            g.cpuJif[i] = rr.jif
+        }
+    }
+}
+
+fn doStats(g: mut &G) {
+    getJiffyCounts(mut &g)
+    g.totalPcpu = 0
+    var newHist: []Hist = []
+    var i = 0
+    // Make a pass through the data to get stats.
+    for n in 0..g.ntop {
+        // Calculate time in cur process. Time is sum of user time and system time
+        let pid = g.top[n].pid
+        append(mut &newHist, Hist{ticks: g.top[n].ticks, pid: pid})
+
+        // find matching entry from previous pass
+        g.top[n].pcpu = 0
+        // do not start at index 0, continue at last used one
+        let lastI = i
+        let cnt = len(g.prevHist)
+        if cnt > 0 {
+            while true {
+                if g.prevHist[i].pid == pid {
+                    g.top[n].pcpu = int((g.top[n].ticks -% g.prevHist[i].ticks) & u64(0xffffffff))
+                    g.totalPcpu = (g.totalPcpu + g.top[n].pcpu) & 0xffffffff
+                    break
+                }
+                i = (i + 1) % cnt
+                if i == lastI { break }
+            }
+        }
+    }
+    // Save cur frame's information.
+    g.prevHist = newHist
+}
+
+// ---------------------------------------------------------------- printing
+
+fn printLineBuf(g: mut &G) {
+    g.linesRemaining -= 1
+    var fmtStart = "\n"
+    var fmtEnd = CLREOL
+    if batchMode(&g) { fmtEnd = "" }
+    if !g.firstLinePrinted {
+        g.firstLinePrinted = true
+        // Go to top
+        fmtStart = if batchMode(&g) { "" } else { HOME }
+    }
+    var s = lbStr(&g, 0)
+    if len(s) > g.scrWidth - 1 { s = s[0..g.scrWidth - 1].clone() }
+    bb.out(fmtStart + s + fmtEnd)
+}
+
+fn printLineBold(g: mut &G) {
+    g.linesRemaining -= 1
+    var s = lbStr(&g, 0)
+    if len(s) > g.scrWidth - 1 { s = s[0..g.scrWidth - 1].clone() }
+    if batchMode(&g) {
+        bb.out("\n" + s)
+    } else {
+        bb.out("\n" + REVERSE + s + NORMAL + CLREOL)
+    }
+}
+
+fn printEnd(g: mut &G) {
+    if batchMode(&g) { bb.out("\n") } else { bb.out(CLREOS + "\r") }
+    // next print will be "first line" (will clear the screen)
+    g.firstLinePrinted = false
+}
+
+// formats 7 char string
+fn fmt100percent8(value0: int, total: int): str {
+    var value = value0
+    if value >= total { return "  100% " }          // 100% ?
+    // else generate " [N/space]N.N% " string
+    value = (1000 * value) / total
+    let t = value / 100
+    value = value % 100
+    var s = " "
+    s += if t != 0 { chr(48 + t) } else { " " }
+    s += chr(48 + value / 10)
+    s += "."
+    s += chr(48 + value % 10)
+    s += "% "
+    return s
+}
+
+fn displayCpus(g: mut &G) {
+    // xxx% = (cur_jif.xxx - prev_jif.xxx) / (cur_jif.total - prev_jif.total) * 100%
+    // Loop thru CPU(s)
+    var nCpuLines = if g.smpCpuInfo { g.numCpus } else { 1 }
+    if nCpuLines > g.linesRemaining { nCpuLines = g.linesRemaining }
+
+    for i in 0..nCpuLines {
+        let pj = if g.smpCpuInfo { g.cpuJif[i] } else { g.curJif }
+        let pp = if g.smpCpuInfo { g.cpuPrevJif[i] } else { g.prevJif }
+        var totalDiff = int((pj.total -% pp.total) & u64(0xffffffff))
+        if totalDiff == 0 { totalDiff = 1 }
+        let usr = fmt100percent8(int((pj.usr -% pp.usr) & u64(0xffffffff)), totalDiff)
+        let sys2 = fmt100percent8(int((pj.sys -% pp.sys) & u64(0xffffffff)), totalDiff)
+        let nic = fmt100percent8(int((pj.nic -% pp.nic) & u64(0xffffffff)), totalDiff)
+        let idle = fmt100percent8(int((pj.idle -% pp.idle) & u64(0xffffffff)), totalDiff)
+        let iowait = fmt100percent8(int((pj.iowait -% pp.iowait) & u64(0xffffffff)), totalDiff)
+        let irq = fmt100percent8(int((pj.irq -% pp.irq) & u64(0xffffffff)), totalDiff)
+        let softirq = fmt100percent8(int((pj.softirq -% pp.softirq) & u64(0xffffffff)), totalDiff)
+        lbSet(mut &g, 0, "CPU" + (if g.smpCpuInfo { i.toStr() } else { "" }) + ":" + usr + "usr" + sys2 + "sys" + nic + "nic" + idle + "idle" +
+            iowait + "io" + irq + "irq" + softirq + "sirq")
+        printLineBuf(mut &g)
+    }
+}
+
+fn parseMeminfo(): []u64 {
+    var meminfo: []u64 = array(MI_MAX, u64(0))
+    let names: []str = ["MemTotal", "MemFree", "MemShared", "Shmem", "Buffers", "Cached", "SwapTotal", "SwapFree", "Dirty",
+        "Writeback", "AnonPages", "Mapped", "Slab"]
+    var f = xio.xfopenForRead("meminfo")
+    while true {
+        match f.getlineNl() {
+            Some(l) {
+                // fgets(buf, 60): at most 59 characters at a time
+                for buf in scan_f.fgetsPieces(&l, 60) {
+                    var c = -1
+                    for k in 0..len(buf) { if buf[k] == ':' { c = k; break } }
+                    if c < 0 { continue }
+                    let name = buf[0..c].clone()
+                    for i in 0..MI_MAX {
+                        if names[i] == name {
+                            let r = scan_f.scanU64(&buf, c + 1)
+                            meminfo[i] = if r.ok { r.value } else { u64(0) }
+                        }
+                    }
+                }
+            }
+            None { break }
+        }
+    }
+    f.close()
+    return meminfo
+}
+
+fn cmdlineToLineBufAndPrint(g: mut &G, offset: int, pid: int, comm: &str) {
+    let width = g.scrWidth - offset
+    if width > 1 {                       // wider than to fit just the NUL?
+        // read_cmdline(G.line_buf + offset, width, pid, comm)
+        match procps.readCmdline(width, pid, Some(comm)) {
+            Some(s) { lbSet(mut &g, offset, s) }
+            None {
+                var r = "[" + comm + "]"
+                if len(r) > width - 1 { r = r[0..width - 1].clone() }
+                lbSet(mut &g, offset, r)
+            }
+        }
+    }
+    printLineBuf(mut &g)
+}
+
+fn displayHeader(g: mut &G): u64 {
+    let meminfo = parseMeminfo()
+
+    // Output memory info
+    lbSet(mut &g, 0, "Mem: " + pu(meminfo[MI_MEMTOTAL] -% meminfo[MI_MEMFREE]) + "K used, " + pu(meminfo[MI_MEMFREE]) + "K free, " +
+        pu(meminfo[MI_MEMSHARED] +% meminfo[MI_SHMEM]) + "K shrd, " + pu(meminfo[MI_BUFFERS]) + "K buff, " + pu(meminfo[MI_CACHED]) + "K cached")
+    printLineBuf(mut &g)
+
+    // Display CPU time split as percentage of total time.
+    // This displays either a cumulative line or one line per CPU.
+    displayCpus(mut &g)
+
+    // Read load average as a string
+    let pre = "Load average: "
+    lbSet(mut &g, 0, pre)
+    let bufAt = len(pre)
+    let fd = sys.open("loadavg", sys.O_RDONLY)
+    if fd >= 0 {
+        var tmp: []byte = array(LINE_BUF_SIZE - bufAt, byte(0))
+        let want = LINE_BUF_SIZE - len(pre) - 1                // sizeof(line_buf) - sizeof("Load average: ")
+        let n = sys.fullRead(fd, mut &tmp, want)
+        sys.close(fd)
+        for k in 0..(if n > 0 { n } else { 0 }) { g.lineBuf[bufAt + k] = tmp[k] }
+    }
+    g.lineBuf[LINE_BUF_SIZE - 1] = 0                           // paranoia
+    // strchrnul(buf, '\n')[0] = '\0'
+    var k = bufAt
+    while k < LINE_BUF_SIZE - 1 && g.lineBuf[k] != '\n' && g.lineBuf[k] != 0 { k += 1 }
+    g.lineBuf[k] = 0
+    printLineBuf(mut &g)
+
+    return meminfo[MI_MEMTOTAL]
+}
+
+fn lo32(v: u64): int { return int(v & u64(0xffffffff)) }
+
+// x86 shift: the count is taken mod 32 for 32-bit operands
+fn shl32(v: int, n: int): int { return (v << (n & 31)) & 0xffffffff }
+
+fn displayProcessList(g: mut &G) {
+    let totalMemory = displayHeader(mut &g)
+
+    lbSet(mut &g, 0, "  PID  PPID USER     STAT   RSS %RSS CPU %CPU COMMAND")
+    printLineBold(mut &g)
+
+    // %RSS = s->memsize / MemTotal * 100%
+    // Calculate this with multiply and shift.
+    var pmemShift = 32 - 11
+    if totalMemory == u64(0) { sys.kill(sys.getpid(), 8) }                 // C divides by zero here: SIGFPE
+    var pmemScale = lo32(u64(1000 * (1 << (32 - 11))) / totalMemory)
+    // s->memsize is in kb. we want (s->memsize * pmem_scale) to never overflow
+    while pmemScale >= 512 {
+        pmemScale = pmemScale / 4
+        pmemShift -= 2
+    }
+    let pmemHalf = shl32(1, pmemShift) / 20
+    let busyJifs = lo32(g.curJif.busy -% g.prevJif.busy)
+    // This happens if there were lots of short-lived processes between two top updates (e.g. compilation)
+    if g.totalPcpu < busyJifs { g.totalPcpu = busyJifs }
+
+    // CPU% = s->pcpu/sum(s->pcpu) * busy_cpu_ticks/total_cpu_ticks
+    // (pcpu is delta of sys+user time between samples)
+    var pcpuShift = 6
+    var pcpuScale = (1000 * 64 * (busyJifs & 0xffff)) & 0xffffffff
+    if pcpuScale == 0 { pcpuScale = 1 }
+    while pcpuScale < (1 << (32 - 2)) {
+        pcpuScale = (pcpuScale * 4) & 0xffffffff
+        pcpuShift += 2
+    }
+    let tmpUnsigned = ((lo32(g.curJif.total -% g.prevJif.total) & 0xffff) * g.totalPcpu) & 0xffffffff
+    if tmpUnsigned != 0 { pcpuScale = pcpuScale / tmpUnsigned }
+    // we want (s->pcpu * pcpu_scale) to never overflow
+    while pcpuScale >= 1024 {
+        pcpuScale = pcpuScale / 4
+        pcpuShift -= 2
+    }
+    let pcpuHalf = shl32(1, pcpuShift) / 20
+
+    if g.linesRemaining > g.ntop - g.scrollOfs { g.linesRemaining = g.ntop - g.scrollOfs }
+
+    // Ok, all preliminary data is ready, go through the list
+    var si = g.scrollOfs
+    while g.linesRemaining > 0 {
+        let s = g.top[si].clone()
+        // CALC_STAT(pmem, (s->memsize*pmem_scale + pmem_half) >> pmem_shift)
+        let pmemVal = ((s.memsize *% u64(pmemScale)) +% u64(pmemHalf)) >> (pmemShift & 63)
+        var pmemQuot = lo32(pmemVal / u64(10))
+        var pmemRem = int(pmemVal % u64(10))
+        // CALC_STAT(pcpu, (s->pcpu*pcpu_scale + pcpu_half) >> pcpu_shift)
+        let pcpuVal = ((((s.pcpu * pcpuScale) & 0xffffffff) + pcpuHalf) & 0xffffffff) >> (pcpuShift & 31)
+        var pcpuQuot = pcpuVal / 10
+        var pcpuRem = pcpuVal % 10
+        // VSZ can be much larger than total memory: don't try to display "uses 12345.6% of MemTotal"
+        var pmemC = byte(48 + pmemRem)
+        if pmemQuot > 99 {
+            pmemQuot = 99
+            pmemC = '+'
+        }
+        var pcpuC = byte(48 + pcpuRem)
+        if pcpuQuot > 99 {
+            pcpuQuot = 99
+            pcpuC = '+'
+        }
+
+        let memsizeStr = human_readable_f.smartUlltoa5(int(s.memsize), " mgtpezy")
+        // PID PPID USER STAT VSZ %VSZ [%CPU] COMMAND
+        var ppu = padLeft(&s.pid.toStr(), 5) + " " + padLeft(&s.ppid.toStr(), 5) + " " + cut8(&procps.getCachedUsername(s.uid))
+        var n = len(ppu)
+        if n != 6 + 6 + 8 {
+            // Format PID PPID USER part into 6+6+8 chars:
+            // shrink PID/PPID if possible, then truncate USER.
+            var b: []byte = []
+            for c in ppu.bytes() { append(mut &b, c) }
+            append(mut &b, byte(0))
+            var p0 = 0
+            var shortened = false
+            if b[p0] == ' ' {
+                while true {
+                    p0 += 1
+                    n -= 1
+                    if n == 6 + 6 + 8 {
+                        shortened = true
+                        break
+                    }
+                    if b[p0] != ' ' { break }
+                }
+            }
+            if !shortened {
+                var pp = p0
+                while b[pp] != 0 && b[pp] != ' ' { pp += 1 }
+                pp += 1
+                var p = pp
+                if b[p] == ' ' {
+                    while true {
+                        p += 1
+                        n -= 1
+                        if !(n != 6 + 6 + 8 && b[p] == ' ') { break }
+                    }
+                    // overlapping_strcpy(pp, p): shrink PPID
+                    var d = pp
+                    var q = p
+                    while true {
+                        b[d] = b[q]
+                        if b[q] == 0 { break }
+                        d += 1
+                        q += 1
+                    }
+                }
+                b[p0 + 6 + 6 + 8] = 0                         // truncate USER
+            }
+            var r = ""
+            var k = p0
+            while b[k] != 0 {
+                r.addByte(b[k])
+                k += 1
+            }
+            ppu = r
+        }
+        let line = ppu + " " + s.state + "  " + memsizeStr[0..5] +
+            padLeft(&pmemQuot.toStr(), 3) + "." + chr(int(pmemC)) +
+            " " + padLeft(&s.lastSeenOnCpu.toStr(), 3) +
+            padLeft(&pcpuQuot.toStr(), 3) + "." + chr(int(pcpuC)) + " "
+        lbSet(mut &g, 0, line)
+        cmdlineToLineBufAndPrint(mut &g, len(line), s.pid, &s.comm)
+        si += 1
+    }
+}
+
+fn cut8(s: &str): str {
+    if len(s) > 8 { return s[0..8].clone() }
+    return padRight(s, 8)
+}
+
+// ---------------------------------------------------------------- topmem
+
+fn displayTopmemHeader(g: mut &G) {
+    let meminfo = parseMeminfo()
+    lbSet(mut &g, 0, "Mem total:" + pu(meminfo[MI_MEMTOTAL]) + " anon:" + pu(meminfo[MI_ANONPAGES]) + " map:" + pu(meminfo[MI_MAPPED]) +
+        " free:" + pu(meminfo[MI_MEMFREE]))
+    printLineBuf(mut &g)
+    lbSet(mut &g, 0, " slab:" + pu(meminfo[MI_SLAB]) + " buf:" + pu(meminfo[MI_BUFFERS]) + " cache:" + pu(meminfo[MI_CACHED]) +
+        " dirty:" + pu(meminfo[MI_DIRTY]) + " write:" + pu(meminfo[MI_WRITEBACK]))
+    printLineBuf(mut &g)
+    lbSet(mut &g, 0, "Swap total:" + pu(meminfo[MI_SWAPTOTAL]) + " free:" + pu(meminfo[MI_SWAPFREE]))
+    printLineBuf(mut &g)
+}
+
+fn ulltoa5AndSpace(g: mut &G, ul: u64, at: int) {
+    let s = human_readable_f.smartUlltoa5(int(ul), " mgtpezy")
+    for k in 0..5 { g.lineBuf[at + k] = s[k] }
+    g.lineBuf[at + 5] = ' '
+}
+
+fn ulltoa4AndSpace(g: mut &G, ul: u64, at: int) {
+    let s = human_readable_f.smartUlltoa4u(ul, " mgtpezy")
+    for k in 0..4 { g.lineBuf[at + k] = s[k] }
+    g.lineBuf[at + 4] = ' '
+}
+
+fn displayTopmemProcessList(g: mut &G) {
+    displayTopmemHeader(mut &g)
+
+    lbSet(mut &g, 0, "  PID   VSZ VSZRW   RSS (SHR) DIRTY (SHR) STACK COMMAND")
+    // Mark the ^FIELD^ we sort by
+    var cp = 5 + g.sortField * 6
+    let ch = if g.inverted { byte('_') } else { byte('^') }
+    g.lineBuf[cp + 6] = ch
+    while true {
+        g.lineBuf[cp] = ch
+        cp += 1
+        if g.lineBuf[cp] != ' ' { break }
+    }
+    printLineBold(mut &g)
+
+    if g.linesRemaining > g.ntop - g.scrollOfs { g.linesRemaining = g.ntop - g.scrollOfs }
+    var si = g.scrollOfs
+    while g.linesRemaining > 0 {
+        let s = g.topmem[si].clone()
+        // PID VSZ VSZRW RSS (SHR) DIRTY (SHR) COMMAND
+        let ps = padLeft(&s.pid.toStr(), 5) + " "
+        lbSet(mut &g, 0, ps)
+        let n = len(ps)
+        if n > 7 {
+            // PID is 7 chars long (up to 4194304)
+            ulltoa4AndSpace(mut &g, s.vsz, 8)
+            ulltoa4AndSpace(mut &g, s.vszrw, 8 + 5)
+            // the next field (RSS) starts at 8+10 = 3*6
+        } else {
+            if n == 7 {                       // PID is 6 chars long
+                ulltoa4AndSpace(mut &g, s.vsz, 7)
+                // the next field (VSZRW) starts at 7+5 = 2*6
+            } else {                          // PID is 5 chars or less
+                ulltoa5AndSpace(mut &g, s.vsz, 6)
+            }
+            ulltoa5AndSpace(mut &g, s.vszrw, 2 * 6)
+        }
+        ulltoa5AndSpace(mut &g, s.rss, 3 * 6)
+        ulltoa5AndSpace(mut &g, s.rssSh, 4 * 6)
+        ulltoa5AndSpace(mut &g, s.dirty, 5 * 6)
+        ulltoa5AndSpace(mut &g, s.dirtySh, 6 * 6)
+        ulltoa5AndSpace(mut &g, s.stack, 7 * 6)
+        g.lineBuf[8 * 6] = 0
+        cmdlineToLineBufAndPrint(mut &g, 8 * 6, s.pid, &s.comm)
+        si += 1
+    }
+}
+
+// ---------------------------------------------------------------- terminal and input
+
+// termios (glibc x86-64): c_lflag at 12, c_cc at 17.
+const LFLAG: int = 12
+const CC: int = 17
+const VINTR: int = 0
+const VEOF: int = 4
+const VTIME: int = 5
+const VMIN: int = 6
+const ISIG: int = 1
+const ICANON: int = 2
+const ECHO: int = 8
+const ECHONL: int = 0x40
+
+fn resetTerm(g: &G) {
+    if !batchMode(g) { sys.tcsetattr(0, 0, &g.initialSettings) }
+}
+
+// set_termios_to_raw(STDIN_FILENO, &initial_settings, TERMIOS_CLEAR_ISIG)
+fn setTermiosToRaw(g: mut &G) {
+    var old: []byte = array(60, byte(0))
+    sys.tcgetattr(0, mut &old)
+    g.initialSettings = old.clone()
+    var nw = old.clone()
+    var lflag = int(nw[LFLAG]) | (int(nw[LFLAG + 1]) << 8) | (int(nw[LFLAG + 2]) << 16) | (int(nw[LFLAG + 3]) << 24)
+    lflag = lflag & ~(ICANON | ECHO | ECHONL)
+    lflag = lflag & ~ISIG                                     // dont recognize INT/QUIT/SUSP chars
+    nw[LFLAG] = byte(lflag & 0xff)
+    nw[LFLAG + 1] = byte((lflag >> 8) & 0xff)
+    nw[LFLAG + 2] = byte((lflag >> 16) & 0xff)
+    nw[LFLAG + 3] = byte((lflag >> 24) & 0xff)
+    nw[CC + VMIN] = byte(1)                                   // reads will block only if < 1 char is available
+    nw[CC + VTIME] = byte(0)                                  // no timeout (reads block forever)
+    sys.tcsetattr(0, 0, &nw)
+}
+
+fn handleInput(g: mut &G, scanMask0: int, interval0: float): int {
+    var scanMask = scanMask0
+    var interval = interval0
+    if g.opt & OPT_EOF != 0 {
+        // EOF on stdin ("top </dev/null")
+        duration.sleepForDuration(interval)
+        return scanMask
+    }
+
+    while true {
+        let c0 = read_key_f.readKey(mut &g.kb, 0, int(interval * 1000.0f))
+        if c0 == -1 {
+            if !g.kb.timedOut {
+                // error/EOF
+                g.opt |= OPT_EOF
+            }
+            // else: timeout - rescan and refresh
+            break
+        }
+        interval = 0.0f
+        // "continue" statements below return to do one additional quick attempt to read a key.
+        let c1 = c0
+        if c1 == int(g.initialSettings[CC + VINTR]) { return EXIT_MASK }
+        if c1 == int(g.initialSettings[CC + VEOF]) { return EXIT_MASK }
+
+        var normalize = false
+        if c1 == read_key_f.KEYCODE_UP {
+            g.scrollOfs -= 1
+            normalize = true
+        } else if c1 == read_key_f.KEYCODE_DOWN {
+            g.scrollOfs += 1
+            normalize = true
+        } else if c1 == read_key_f.KEYCODE_HOME {
+            g.scrollOfs = 0
+            normalize = true
+        } else if c1 == read_key_f.KEYCODE_END {
+            g.scrollOfs = g.ntop - g.lines / 2
+            normalize = true
+        } else if c1 == read_key_f.KEYCODE_PAGEUP {
+            g.scrollOfs -= g.lines / 2
+            normalize = true
+        } else if c1 == read_key_f.KEYCODE_PAGEDOWN {
+            g.scrollOfs += g.lines / 2
+            normalize = true
+        }
+        if normalize {
+            if g.scrollOfs >= g.ntop { g.scrollOfs = g.ntop - 1 }
+            if g.scrollOfs < 0 { g.scrollOfs = 0 }
+            return ONLY_REDRAW
+        }
+
+        let cc = c1
+        let c = c1 | 0x20                                    // lowercase
+        if c == int('q') { return EXIT_MASK }
+
+        if c == int('n') {
+            scanMask = TOP_MASK
+            g.sortFn[0] = S_PID
+            continue
+        }
+        if c == int('m') {
+            scanMask = TOP_MASK
+            g.sortFn[0] = S_MEM
+            g.sortFn[1] = S_PCPU
+            g.sortFn[2] = S_TIME
+            continue
+        }
+        if c == int('h') && scanMask != TOPMEM_MASK {
+            scanMask = scanMask ^ procps.PSSCAN_TASKS
+            g.prevHist = []
+            continue
+        }
+        if c == int('p') {
+            scanMask = TOP_MASK
+            g.sortFn[0] = S_PCPU
+            g.sortFn[1] = S_MEM
+            g.sortFn[2] = S_TIME
+            continue
+        }
+        if c == int('t') {
+            scanMask = TOP_MASK
+            g.sortFn[0] = S_TIME
+            g.sortFn[1] = S_MEM
+            g.sortFn[2] = S_PCPU
+            continue
+        }
+        if cc == int('S') {
+            g.sortField -= 1
+            if g.sortField < 0 { g.sortField = NUM_SORT_FIELD - 1 }
+            g.sortField -= 1
+            if g.sortField < 0 { g.sortField = NUM_SORT_FIELD - 1 }
+        }
+        if c == int('s') {
+            g.sortField = (g.sortField + 1) % NUM_SORT_FIELD
+            if scanMask == TOPMEM_MASK { return ONLY_REDRAW }
+            scanMask = TOPMEM_MASK
+            g.prevHist = []
+            continue
+        }
+        if c == int('r') {
+            g.inverted = !g.inverted
+            return ONLY_REDRAW
+        }
+        // procps-2.0.18 uses 'C', 3.2.7 uses '1'
+        if c == int('c') || c == int('1') {
+            // User wants to toggle per cpu <> aggregate
+            g.cpuJif = []
+            g.cpuPrevJif = []
+            g.numCpus = 0
+            g.smpCpuInfo = !g.smpCpuInfo
+            getJiffyCounts(mut &g)
+            continue
+        }
+        // Unknown key. Eat remaining buffered input (if any)
+    }
+    return scanMask
+}
+
+fn makeAllArgvOpts(argv: []str): []str {
+    // Note: we skip argv[0]
+    var out: []str = [argv[0].clone()]
+    for i in 1..len(argv) {
+        if len(argv[i]) > 0 && argv[i][0] == '-' {
+            append(mut &out, argv[i].clone())
+        } else {
+            append(mut &out, "-" + argv[i])
+        }
+    }
+    return out
+}
+
+pub fn main(argv0: []str): int {
+    var g = G{top: [], topmem: [], ntop: 0, inverted: false, firstLinePrinted: false, sortField: 0, smpCpuInfo: false,
+        linesRemaining: 0, lines: 0, scrWidth: 0, scrollOfs: 0, opt: 0, sortFn: [S_PCPU, S_MEM, S_TIME], prevHist: [],
+        curJif: zeroJif(), prevJif: zeroJif(), totalPcpu: 0, cpuJif: [], cpuPrevJif: [], numCpus: 0,
+        lineBuf: array(LINE_BUF_SIZE, byte(0)), kb: read_key_f.newKeyBuf(), initialSettings: array(60, byte(0)), haveTty: false}
+    var scanMask = TOP_MASK
+
+    var interval = 5.0f                         // default update interval is 5 seconds
+    var iterations = 0                          // infinite
+
+    // all args are options; -n NUM
+    let argv = makeAllArgvOpts(argv0)            // options can be specified w/o dash
+    let o = getopt.getopt32(&argv, "d:n:bHm")
+    let opt = o.flags
+    g.opt = opt
+    // NB: -m and -H are accepted even if not configured
+    if opt & OPT_m != 0 { scanMask = TOPMEM_MASK }            // -m (busybox specific)
+    if opt & OPT_d != 0 {
+        // work around for "-d 1" -> "-d -1" done by make_all_argv_opts()
+        var s = o.arg('d').clone()
+        if len(s) > 0 && s[0] == '-' { s = s[1..len(s)].clone() }
+        interval = duration.parseDurationStr(&s)
+        // Need to limit it to not overflow poll timeout
+        if interval > 2147483647.0f / 1000.0f { interval = 2147483647.0f / 1000.0f }
+    }
+    if opt & OPT_n != 0 {
+        var s = o.arg('n').clone()
+        if len(s) > 0 && s[0] == '-' { s = s[1..len(s)].clone() }
+        iterations = num.xatou(&s)
+    }
+    if opt & OPT_H != 0 { scanMask = scanMask | procps.PSSCAN_TASKS }
+
+    if sys.chdir("/proc") != 0 { bb.perrorMsgAndDie("can't change directory to '/proc'") }
+
+    if batchMode(&g) {
+        g.opt |= OPT_EOF
+    } else {
+        // Turn on unbuffered input; turn off echoing, ^C ^Z etc
+        setTermiosToRaw(mut &g)
+        // Eat initial input, if any
+        scanMask = handleInput(mut &g, scanMask, 0.0f)
+    }
+
+    while scanMask != EXIT_MASK {
+        var newMask = scanMask
+
+        g.lines = 2147483647
+        g.scrWidth = LINE_BUF_SIZE - 2           // +2 bytes for '\n', NUL
+        if !batchMode(&g) {
+            g.lines = 24                          // default
+            g.scrWidth = 80
+            // We output to stdout, we need size of stdout (not stdin)!
+            let ws = termsize_f.getTerminalWidthHeight(1)
+            g.scrWidth = ws.width
+            g.lines = ws.height
+            if g.lines < 5 || g.scrWidth < 10 {
+                duration.sleepForDuration(interval)
+                continue
+            }
+            if g.scrWidth > LINE_BUF_SIZE - 2 { g.scrWidth = LINE_BUF_SIZE - 2 }
+        }
+
+        // read process IDs & status for all the processes
+        g.ntop = 0
+        g.top = []
+        g.topmem = []
+        var scan = procps.newScan()
+        while scan.scan(scanMask) {
+            if scanMask != TOPMEM_MASK {
+                append(mut &g.top, TopStatus{memsize: u64(scan.rss), ticks: u64(scan.stime + scan.utime), pcpu: 0, pid: scan.pid,
+                    ppid: scan.ppid, uid: scan.uid, state: scan.state.clone(), comm: scan.comm.clone(),
+                    lastSeenOnCpu: scan.lastSeenOnCpu})
+                g.ntop += 1
+            } else {
+                // TOPMEM
+                if scan.mappedRo == 0 && scan.mappedRw == 0 { continue }          // kernel threads are ignored
+                let rssSh = scan.sharedClean + scan.sharedDirty
+                append(mut &g.topmem, TopMem{pid: scan.pid, comm: scan.comm.clone(), vsz: u64(scan.mappedRw + scan.mappedRo),
+                    vszrw: u64(scan.mappedRw), rss: u64(scan.privateClean + scan.privateDirty + rssSh), rssSh: u64(rssSh),
+                    dirty: u64(scan.privateDirty + scan.sharedDirty), dirtySh: u64(scan.sharedDirty), stack: u64(scan.stack)})
+                g.ntop += 1
+            }
+        }
+        if g.ntop == 0 {
+            bb.errorMsg("no process info in /proc")
+            break
+        }
+
+        if scanMask != TOPMEM_MASK {
+            if len(g.prevHist) == 0 {
+                doStats(mut &g)
+                sys.nanosleep(0, 100000000)
+                continue
+            }
+            doStats(mut &g)
+            // sort (a stable merge sort, as glibc's qsort)
+            var idx: []int = []
+            for i in 0..g.ntop { append(mut &idx, i) }
+            let gg = &g
+            let items = &g.top
+            let sorted = msort(idx, fn(a: int, b: int): int { return multLvlCmp(gg, &items[a], &items[b]) })
+            var nt: []TopStatus = []
+            for i in sorted { append(mut &nt, g.top[i].clone()) }
+            g.top = nt
+        } else {
+            var idx: []int = []
+            for i in 0..g.ntop { append(mut &idx, i) }
+            let gg = &g
+            let items = &g.topmem
+            let sorted = msort(idx, fn(a: int, b: int): int { return topmemSort(gg, &items[a], &items[b]) })
+            var nt: []TopMem = []
+            for i in sorted { append(mut &nt, g.topmem[i].clone()) }
+            g.topmem = nt
+        }
+
+        var redraw = true
+        while redraw {
+            redraw = false
+            g.linesRemaining = g.lines
+            if scanMask != TOPMEM_MASK {
+                displayProcessList(mut &g)
+            } else {
+                displayTopmemProcessList(mut &g)
+            }
+            printEnd(mut &g)
+            bb.flushAll()
+            if iterations >= 0 {
+                iterations -= 1
+                if iterations == 0 { break }
+            }
+            // After "redraw with no rescan", have one key timeout shorter that normal
+            // (IOW: rescan sooner):
+            newMask = handleInput(mut &g, scanMask, if newMask == ONLY_REDRAW { 1.0f } else { interval })
+            if newMask == ONLY_REDRAW {
+                redraw = true
+                continue
+            }
+            scanMask = newMask
+        }
+        if iterations == 0 { break }
+    }
+
+    if !batchMode(&g) { bb.out("\n") }
+    resetTerm(&g)
+    bb.flushAll()
+    return 0
+}
