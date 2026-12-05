@@ -126,6 +126,7 @@
 | wc | coreutils/wc.c | 5/5 | 40/40 |  |
 | which | debianutils/which.c | 1/1 | 43/43 |  |
 | whoami | coreutils/whoami.c | n/a | 8/8 |  |
+| whois | networking/whois.c | n/a | 27/27 |  |
 | xargs | findutils/xargs.c | 12/12 | 97/97 | 6/6 |
 | xz | archival/bbunzip.c | no upstream tests | in unxz cases |  |
 | xzcat | archival/bbunzip.c | no upstream tests | in unxz cases |  |
