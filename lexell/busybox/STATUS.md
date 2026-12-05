@@ -122,6 +122,7 @@
 | tee | coreutils/tee.c | 2/2 | 54/54 |  |
 | test | coreutils/test.c | 19/19 | 44/44 | 3/3 |
 | timeout | coreutils/timeout.c |  | 48/48 | 6/6 |
+| top | procps/top.c |  | 37/37 | tmux 12/12; no top testsuite in the reference; no signal handlers, so the terminal is restored at normal exit only |
 | touch | coreutils/touch.c | 3/3 | 84/84 |  |
 | tr | coreutils/tr.c | 11/11 | 60/60 |  |
 | tree | miscutils/tree.c | 4/4 | 45/45 |  |
