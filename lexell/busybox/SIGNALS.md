@@ -67,8 +67,8 @@ if sig != 0 { resetTerm(&g); bb.killMyselfWithSig(sig) }   // sig_catcher
 | syslogd, klogd, logread | J | INT/TERM/QUIT stop, HUP reopen, record_signo | **done**: `cancelOn` (syslogd TERM/INT, klogd and logread the fatal signals), `io.poll`/`task.sleep` waits, `killMyselfWithSig`; syslogd HUP `task.ignore` (no reopen in the C) | `cancelOn` + inbox HUP |
 | runsv, runsvdir, svlogd | J | CHLD, TERM, HUP, USR1/2, CONT, ALRM; sig_block | **done**: children adopted (pidfds in `io.poll`), TERM/HUP/ALRM an inbox read by the poll, `prepareExec` in children | (P) |
 | fsck | J | INT/TERM cancel, USR1 progress | ? | `cancellable` + inbox |
-| less, more | E | WINCH, kill_myself; TSTP | signalDisp + kill self | tty guard, `cancelOn`, inbox WINCH/TSTP |
-| vi | E | INT/TSTP/CONT/WINCH, sigsetjmp | signalDisp | tty guard, inbox, `stopSelf` |
+| less, more | E | WINCH, kill_myself; TSTP | **done**: ISIG on as in C; `cancelOn(fatalSigs)` ends the waits, then restore tty + `killMyselfWithSig` (less) / newline, tty, exit 1 (more); less WINCH inbox in its `io.poll` | tty guard, `cancelOn`, inbox WINCH/TSTP |
+| vi | E | INT/TSTP/CONT/WINCH, sigsetjmp | **done**: ISIG on; INT/TSTP/WINCH inbox in the key wait (restart, SIGSTOP as C, redraw); `:!` is system() with QUIT ignored and INT dropped; fatal signals uncaught as in C | tty guard, inbox, `stopSelf` |
 | lineedit (ash, bc, ed...) | libbb | WINCH sigaction | ? | inbox WINCH via the caller |
 | ping | H | INT summary, ALRM interval | **extern fn handler** | `cancelOn` caught in main, `io.poll` deadline |
 | telnet | H | INT, TSTP, WINCH record_signo | **extern fn handler** | inbox, `io.poll` |

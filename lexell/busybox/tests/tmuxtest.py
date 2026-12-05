@@ -17,6 +17,7 @@ directives, run in order:
     snap                     capture the screen; compared between the sides
     wait                     wait (up to 5 s) for the command to end
     signal TERM top          send SIGTERM to the side's running applet (argv[0] is its link)
+    resize 60x20             resize the pane (the terminal sends SIGWINCH)
 
 After the block the exit code, the final screen and the directory tree are
 compared too. Every `keys`/`type` is followed by a short settle (0.15 s), and
@@ -129,6 +130,10 @@ def run_side(case, links, work, side):
             elif cmd == 'signal':
                 sig, _, applet = arg.partition(' ')
                 signal_applet(links, applet.strip(), sig)
+                time.sleep(0.15)
+            elif cmd == 'resize':
+                c, r = arg.strip().split('x')
+                p.tmux('resize-window', '-t', 'bb', '-x', c, '-y', r)
                 time.sleep(0.15)
             elif cmd == 'wait':
                 t0 = time.time()

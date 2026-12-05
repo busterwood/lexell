@@ -8,12 +8,11 @@
 // screen buffer[] is three (text, line number, whether it is the "~" marker).
 // C's unsigned max_fline is an int (-1 until the first read).
 //
-// Differences: there are no signal handlers. The terminal is put in raw mode
-// with ISIG off and the interrupt, quit and suspend characters are acted on
-// when they are read (restore the terminal, then die of that signal or stop,
-// as sig_catcher does); a window resize is noticed within 100 ms of idleness
-// instead of by SIGWINCH; other fatal signals (SIGTERM, SIGHUP...) leave the
-// terminal as it is while less waits for a key.
+// Signals: the fatal ones (sig_catcher: restore_tty, kill_myself_with_sig) cancel
+// the program (task.cancelOn); the wait for a key ends and sigCatcher does what the
+// C handler does. SIGWINCH (sigwinch_handler: winch_counter++, which interrupts
+// poll()) is an inbox that the wait for a key looks at. As in the C, ISIG stays
+// on: ^C and ^\ are signals, ^Z stops less with its default action.
 // applet: less
 
 import "../libbb/bb"
@@ -24,6 +23,8 @@ import "../libbb/sys"
 import "../libbb/xfuncs"
 import "../libbb/xio"
 import "../libbb/xregcomp"
+import "io"
+import "task"
 
 const HIGHLIGHT: str = "\x1b[7m"
 const NORMAL: str = "\x1b[m"
@@ -50,7 +51,6 @@ const NOT_REGULAR_FILE: int = -3
 const F_GETFL: int = 3
 const F_SETFL: int = 4
 const COMMON_BUFSIZE: int = 1024
-const VQUIT: int = 1
 
 type L = record {
     curFline: int
@@ -63,8 +63,7 @@ type L = record {
     mdl: int                    // max_displayed_line
     width: int
     winch: int                  // winch_counter
-    rawW: int                   // the terminal size last seen (for resize detection)
-    rawH: int
+    winchMask: int              // the SIGWINCH inbox's mask for io.poll
     ndelaySet: int
     eofErrorOk: int
     readpos: int
@@ -102,7 +101,7 @@ type L = record {
 
 fn newL(): L {
     return L{curFline: 0, kbdFd: 0, kbdFdOrigFlags: 0, lessGetsPos: -1, lastLinePos: 0, maxFline: 0, maxLineno: 0,
-             mdl: 0, width: 0, winch: 0, rawW: 0, rawH: 0, ndelaySet: 0, eofErrorOk: 1, readpos: 0, readSize: 0,
+             mdl: 0, width: 0, winch: 0, winchMask: 0, ndelaySet: 0, eofErrorOk: 1, readpos: 0, readSize: 0,
              readbuf: array(COMMON_BUFSIZE, byte(0)), fl: [], fln: [], bufS: [], bufN: [], bufE: [],
              emptyLineMarker: "~", numFiles: 0, currentFile: 1, filename: "", hasFilename: false, files: [],
              numLines: 0, numMarks: 0, markLetter: array(15, 0), markLine: array(15, 0), matchLines: [],
@@ -175,41 +174,12 @@ fn lessExit(l: mut &L): never {
     bb.xexit(0)
 }
 
-// SIGNALS: sig_catcher (BB_FATAL_SIGS): restore_tty, then kill_myself_with_sig.
-// Here INT and QUIT arrive as characters (ISIG is off).
+// sig_catcher (BB_FATAL_SIGS): restore_tty, then kill_myself_with_sig. restore_tty's
+// clear_line is not written: the C never flushes it before dying.
 fn sigCatcher(l: mut &L, sig: int): never {
-    restoreTty(l, false)
-    sys.signalDisp(sig, sys.SIG_DFL)
-    sys.kill(sys.getpid(), sig)
-    bb.xexit(1)
-}
-
-// SIGNALS: signal(SIGWINCH, sigwinch_handler) does winch_counter++ and
-// interrupts poll(). Here the terminal size is looked at every 100 ms.
-fn sigWinchPoll(l: mut &L) {
-    let t = xfuncs.getTerminalWidthHeight(l.kbdFd)
-    if !t.err && (t.width != l.rawW || t.height != l.rawH) {
-        l.rawW = t.width
-        l.rawH = t.height
-        l.winch += 1
-    }
-}
-
-// The reaction to the signal characters (read with ISIG off): INT and QUIT
-// die as sig_catcher does; SUSP (the default action of SIGTSTP) stops the
-// process. True when the key was SUSP: the caller redraws as after an
-// interrupted poll().
-fn sigKey(l: mut &L, key: int): bool {
-    if key > 0 && key < 256 {
-        if key == xfuncs.cc(&l.termOrig, xfuncs.VINTR) && key != 0 { sigCatcher(l, sys.SIGINT) }
-        if key == xfuncs.cc(&l.termOrig, VQUIT) && key != 0 { sigCatcher(l, sys.SIGQUIT) }
-        if key == xfuncs.cc(&l.termOrig, xfuncs.VSUSP) && key != 0 {
-            setTtyCooked(l)
-            sys.kill(sys.getpid(), sys.SIGTSTP)
-            return true
-        }
-    }
-    return false
+    setTtyCooked(l)
+    if l.kbdFdOrigFlags & sys.O_NONBLOCK == 0 { ndelayOff(l.kbdFd) }
+    bb.killMyselfWithSig(sig)
 }
 
 // ---------------------------------------------------------------- re_wrap
@@ -851,13 +821,23 @@ fn getchNowait(l: mut &L): int {
         if len(l.kb.pend) == 0 {    // if nothing is buffered
             kbdReady = false
             while true {
-                // NB: SIGWINCH interrupts poll(): here a resize is looked for every 100 ms
-                let r = sys.poll2(if dontPollStdin { -1 } else { 0 }, 1, l.kbdFd, 1, 100)
-                sigWinchPoll(l)
-                if l.winch != 0 { return 92 }   // '\\': anything which has no defined function
-                if r != 0 {
-                    kbdReady = r > 0 && ((r >> 16) & 0xffff) != 0
-                    break
+                // NB: SIGWINCH interrupts poll()
+                var fds: []io.PollFd = []
+                if !dontPollStdin { append(mut &fds, io.pollFd(0, io.POLLIN)) }
+                append(mut &fds, io.pollFd(l.kbdFd, io.POLLIN))
+                match io.poll(mut &fds, -1, l.winchMask) {
+                    Ok(p) {
+                        if p.sig != 0 { l.winch += 1 }          // sigwinch_handler
+                        if l.winch != 0 { return 92 }   // '\\': anything which has no defined function
+                        if p.ready > 0 {
+                            kbdReady = fds[len(fds) - 1].revents != 0
+                            break
+                        }
+                    }
+                    Err(_) {
+                        if task.cancelled() { sigCatcher(l, task.cancelledBy()) }
+                        break
+                    }
                 }
             }
         }
@@ -880,12 +860,6 @@ fn getchNowait(l: mut &L): int {
             // no_kbd_input:
             // No keyboard input available. Since poll() did return,
             // we should have input on stdin
-            readLines(l)
-            bufferFillAndPrint(l)
-            continue
-        }
-        if sigKey(l, key) {
-            // continued: as after poll() was interrupted
             readLines(l)
             bufferFillAndPrint(l)
             continue
@@ -1476,8 +1450,7 @@ pub fn main(argvIn: []str): int {
     l.kbdFdOrigFlags = ndelayOn(ttyFd)
     l.kbdFd = ttyFd      // save in a global
 
-    // ISIG is cleared: see the header
-    let raw = xfuncs.getTermiosAndMakeRaw(ttyFd, xfuncs.TERMIOS_RAW_CRNL_INPUT | xfuncs.TERMIOS_CLEAR_ISIG)
+    let raw = xfuncs.getTermiosAndMakeRaw(ttyFd, xfuncs.TERMIOS_RAW_CRNL_INPUT)
     l.termLess = copyBytes(&raw.newterm)
     l.termOrig = copyBytes(&raw.oldterm)
 
@@ -1485,11 +1458,14 @@ pub fn main(argvIn: []str): int {
     l.width = t.width
     l.mdl = t.height
     l.winsizeErr = t.err
-    l.rawW = t.width
-    l.rawH = t.height
     // 20: two tabstops + 4
     if l.width < 20 || l.mdl < 3 { return bb_cat.bbCat(&l.files) }
     l.mdl -= 2
+
+    // We want to restore term_orig on exit
+    task.cancelOn(&bb.fatalSigs())                 // bb_signals(BB_FATAL_SIGS, sig_catcher)
+    let winch = task.signals(&[task.SIGWINCH])     // signal(SIGWINCH, sigwinch_handler)
+    l.winchMask = winch.mask()
 
     reinitialize(mut &l)
     while true {

@@ -4845,3 +4845,128 @@ sleep 0.3
 $ printf 'one two three\nfour five six\nseven eight nine\n\nten eleven twelve\n  indented line\nlast one\n' > f
 run bb vi f | cat | head -c 300 | od -c | head -3; true
 sleep 0.3
+## vi redraws when the window is resized
+$ seq 1 60 | sed 's/$/ some text to wrap around when the window gets narrow enough here/' > f
+run bb vi f
+sleep 0.4
+snap
+resize 40x12
+sleep 0.4
+snap
+resize 80x24
+sleep 0.4
+snap
+type :q
+keys Enter
+wait
+## vi resized in insert mode
+$ seq 1 30 > f
+run bb vi f
+sleep 0.4
+type 5Gihello 
+resize 50x10
+sleep 0.4
+snap
+keys Escape
+type :wq
+keys Enter
+wait
+## vi SIGINT restarts the command loop
+$ seq 1 100 > f
+run bb vi f
+sleep 0.4
+type 50G
+snap
+signal INT vi
+sleep 0.3
+snap
+type x
+snap
+type :q!
+keys Enter
+wait
+## vi dies of TERM and leaves the terminal raw, as in C
+$ seq 1 10 > f
+run { bb vi f; } 2>/dev/null; r=$?; stty -a | grep -ow -e icanon -e -icanon -e echo -e -echo -e isig -e -isig | tr '\n' ' '; echo "rc=$r"; stty sane
+sleep 0.4
+signal TERM vi
+wait
+snap
+## vi HUP kills it
+$ seq 1 10 > f
+run { bb vi f; } 2>/dev/null; r=$?; stty sane; echo "rc=$r"
+sleep 0.4
+signal HUP vi
+wait
+snap
+## vi ctrl-z stops it and fg brings it back
+$ seq 1 10 > f
+run set -m; bb vi f; echo "rc=$?"; stty -a | grep -ow -e icanon -e -icanon -e echo -e -echo | tr '\n' ' '; echo; fg; echo "rc=$?"
+sleep 0.4
+type 3G
+keys C-z
+sleep 0.4
+snap
+type dd
+snap
+type :wq
+keys Enter
+wait
+snap
+$ :
+## vi SIGTSTP from outside stops it
+$ seq 1 10 > f
+run set -m; bb vi f; echo "rc=$?"; fg; echo "rc=$?"
+sleep 0.4
+signal TSTP vi
+sleep 0.4
+snap
+type :q
+keys Enter
+wait
+snap
+## vi colon shell: ctrl-c ends the command, not vi
+$ seq 1 10 > f
+run bb vi f; echo "rc=$?"
+sleep 0.4
+type :!sleep 10; echo after
+keys Enter
+sleep 0.5
+keys C-c
+sleep 0.3
+snap
+keys Enter
+sleep 0.2
+snap
+type :q
+keys Enter
+wait
+snap
+## vi colon shell: ctrl-backslash ends the command, not vi
+$ seq 1 10 > f
+run bb vi f; echo "rc=$?"
+sleep 0.4
+type :!sleep 10
+keys Enter
+sleep 0.5
+keys 'C-\'
+sleep 0.3
+snap
+keys Enter
+sleep 0.2
+type :q
+keys Enter
+wait
+snap
+## vi colon shell: the command gets default signals
+$ seq 1 10 > f
+run bb vi f; echo "rc=$?"
+sleep 0.4
+type :!grep -E 'SigBlk|SigIgn' /proc/self/status
+keys Enter
+sleep 0.4
+snap
+keys Enter
+type :q
+keys Enter
+wait

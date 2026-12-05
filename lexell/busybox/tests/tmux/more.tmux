@@ -534,3 +534,23 @@ type
 snap
 type q
 wait
+## more dies of TERM at the prompt: newline, terminal restored, status 1
+$ seq 1 100 > f
+run { bb more f; } 2>/dev/null; r=$?; stty -a | grep -ow -e icanon -e -icanon -e echo -e -echo -e isig -e -isig | tr '\n' ' '; echo "rc=$r"
+sleep 0.4
+snap
+signal TERM more
+wait
+snap
+## more dies of HUP while reading a pipe
+run { (seq 1 5; sleep 30) | bb more; } 2>/dev/null; r=$?; stty -a | grep -ow -e icanon -e -icanon -e echo -e -echo | tr '\n' ' '; echo "rc=$r"
+sleep 0.4
+signal HUP more
+wait
+snap
+## more ctrl-c while reading a pipe
+run (seq 1 5; sleep 30) | bb more; r=$?; stty -a | grep -ow -e icanon -e -icanon -e echo -e -echo | tr '\n' ' '; echo "rc=$r"
+sleep 0.4
+keys C-c
+wait
+snap

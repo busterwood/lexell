@@ -11,21 +11,25 @@
 // buffer is never shrunk and deleted bytes are left behind the new end, as
 // in C (some commands look at the byte at `end`).
 //
-// Differences: SIGINT, SIGTSTP and SIGWINCH are not handled as signals: the
-// terminal is put in raw mode with ISIG off and the interrupt and suspend
-// characters are acted on when they are read (the restart done by C's
-// siglongjmp in int_handler is done after the current command), a window
-// resize is noticed within 100 ms of idleness (and at every refresh).
+// Signals (FEATURE_VI_USE_SIGNALS): SIGINT, SIGTSTP and SIGWINCH go to an
+// inbox that the wait for a key looks at: WINCH redraws (winch_handler), TSTP
+// stops vi (tstp_handler) and INT restarts the command loop (int_handler's
+// siglongjmp; here after the current command, which the C may cut short). As in
+// the C, ISIG stays on and the other signals keep their default action (TERM
+// or HUP kill vi with the terminal left raw). :!CMD is system() done here
+// (fork, the signals reset for the child, INT and QUIT ignored meanwhile).
 // applet: vi
 
 import "../libbb/bb"
-import "../libbb/cstdio"
 import "../libbb/getopt"
 import "../libbb/num"
 import "../libbb/read_key"
 import "../libbb/sys"
 import "../libbb/xfuncs"
 import "../libbb/xio"
+import "io"
+import "proc"
+import "task"
 
 const MAX_TABSTOP: int = 32
 const MAX_INPUT_LEN: int = 128
@@ -156,6 +160,8 @@ type V = record {
     optind: int
     argv: []str
     intr: bool
+    sigs: Option[task.Signals]           // the inbox of INT, TSTP and WINCH (the C's handlers)
+    sigMask: int                         // its mask for io.poll
     sizeCols: int
     sizeRows: int
     yankCount: int
@@ -184,7 +190,7 @@ fn newV(): V {
              cindex: 0, keepIndex: false, initialCmds: [], kb: read_key.newKeyBuf(), statusBuffer: "",
              lastModifyingCmd: [], scrOut: array(MAX_SCR_COLS + MAX_TABSTOP * 2 + 16, byte(0)),
              undoStack: [], undoQueueSpos: 0, undoQ: 0, undoQueue: array(UNDO_QUEUE_MAX, byte(0)),
-             optind: 0, argv: [], intr: false, sizeCols: 80, sizeRows: 24, yankCount: 0}
+             optind: 0, argv: [], intr: false, sigs: None, sigMask: 0, sizeCols: 80, sizeRows: 24, yankCount: 0}
 }
 
 // ---------------------------------------------------------------- small helpers
@@ -266,8 +272,8 @@ fn mysleep(v: mut &V, hund: int): bool {
 }
 
 fn rawmode(v: mut &V) {
-    // ISIG is off: the interrupt and suspend characters are acted on when read
-    xfuncs.setTermiosToRaw(0, mut &v.termOrig, xfuncs.TERMIOS_RAW_CRNL | xfuncs.TERMIOS_CLEAR_ISIG)
+    // no TERMIOS_CLEAR_ISIG: leave ISIG on - allow signals
+    xfuncs.setTermiosToRaw(0, mut &v.termOrig, xfuncs.TERMIOS_RAW_CRNL)
 }
 
 fn cookmode(v: mut &V) {
@@ -668,18 +674,22 @@ fn indicateError(v: mut &V) {
 
 // ---------------------------------------------------------------- IO
 
-// SIGNALS: signal(SIGWINCH, winch_handler): C redraws in the handler.
+// winch_handler
 fn winchHandler(v: mut &V) {
     queryScreenDimensions(v)
     newScreen(v, v.rows, v.columns)      // get memory for virtual screen
     redraw(v, true)                      // re-draw the screen
 }
 
-// SIGNALS: signal(SIGTSTP, tstp_handler): C stops itself in the handler.
+// tstp_handler
 fn tstpHandler(v: mut &V) {
-    sys.signalDisp(sys.SIGTTOU, sys.SIG_IGN)
+    // ioctl inside cookmode() was seen to generate SIGTTOU,
+    // stopping us too early. Prevent that:
+    task.ignore(task.SIGTTOU)
     goBottomAndClearToEol(v)
     cookmode(v)                          // terminal to "cooked"
+    // stop now: raise(SIGSTOP), as the C (task.stopSelf would stop with SIGTSTP,
+    // which the shell reports differently)
     sys.kill(sys.getpid(), sys.SIGSTOP)
     // we have been "continued" with SIGCONT, restore screen and termios
     rawmode(v)                           // terminal to "raw"
@@ -687,36 +697,48 @@ fn tstpHandler(v: mut &V) {
     redraw(v, true)                      // re-draw the screen
 }
 
-// SIGNALS: signal(SIGWINCH, ...) in C; here the terminal size is looked at
-// while idle (every 100 ms).
-fn sigWinchPoll(v: mut &V) {
-    let t = xfuncs.getTerminalWidthHeight(0)
-    var w = t.width
-    var h = t.height
-    if h > MAX_SCR_ROWS { h = MAX_SCR_ROWS }
-    if w > MAX_SCR_COLS { w = MAX_SCR_COLS }
-    if w != v.columns || h != v.rows { winchHandler(v) }
-}
-
-// SIGNALS: signal(SIGINT, int_handler) and signal(SIGTSTP, tstp_handler) in C;
-// here the interrupt and suspend characters arrive as keys (ISIG is off).
-// The reaction to a signal character, all in one place: 1 = the interrupt
-// (readit returns ESC after setting v.intr, int_handler's siglongjmp done at
-// the next command), 2 = suspended and continued, 0 = not a signal character.
-fn sigKey(v: mut &V, c: int): int {
-    if c > 0 && c < 256 {
-        let intrc = int(xfuncs.cc(&v.termOrig, xfuncs.VINTR))
-        let suspc = int(xfuncs.cc(&v.termOrig, xfuncs.VSUSP))
-        if intrc != 0 && c == intrc {
-            v.intr = true
-            return 1
-        }
-        if suspc != 0 && c == suspc {
-            tstpHandler(v)
-            return 2
+// system(3): /bin/sh -c cmd with SIGINT and SIGQUIT ignored while it runs; the raw wait
+// status. The child starts with the default signal actions and nothing blocked.
+fn viSystem(v: mut &V, cmd: &str): int {
+    bb.flushAll()
+    task.ignore(task.SIGQUIT)
+    let pid = sys.fork()
+    if pid == 0 {
+        proc.afterFork()
+        task.defaultAction(task.SIGQUIT)
+        proc.prepareExec()
+        sys.execv("/bin/sh", &["sh", "-c", cmd.clone()])
+        sys.exitNow(127)
+    }
+    var st = -1
+    if pid > 0 {
+        while true {
+            let w = sys.waitpid(pid, 0)
+            if w.pid == pid { st = w.status; break }
+            if w.pid < 0 && sys.errno() != sys.EINTR { break }
         }
     }
-    return 0
+    task.defaultAction(task.SIGQUIT)
+    // a SIGINT meanwhile was ignored; WINCH and TSTP are handled now
+    var winch = false
+    var tstp = false
+    match &v.sigs {
+        Some(b) {
+            while true {
+                match b.tryRecv() {
+                    Some(sg) {
+                        if sg == task.SIGWINCH { winch = true }
+                        if sg == task.SIGTSTP { tstp = true }
+                    }
+                    None { break }
+                }
+            }
+        }
+        None {}
+    }
+    if winch { winchHandler(v) }
+    if tstp { tstpHandler(v) }
+    return st
 }
 
 // read (maybe cursor) key from stdin
@@ -725,13 +747,25 @@ fn readit(v: mut &V): int {
     // Wait for input. TIMEOUT = -1 makes read_key wait even on nonblocking stdin.
     while true {
         if len(v.kb.pend) == 0 {
-            // idle: notice a window size change (C has a SIGWINCH handler)
-            let r = sys.poll1(0, 1, 100)
-            if r == 0 {
-                sigWinchPoll(v)
-                continue
+            // the handlers run while vi waits for a key
+            var fds = [io.pollFd(0, io.POLLIN)]
+            match io.poll(mut &fds, -1, v.sigMask) {
+                Ok(p) {
+                    if p.sig == task.SIGWINCH {
+                        winchHandler(v)
+                        continue
+                    }
+                    if p.sig == task.SIGTSTP {
+                        tstpHandler(v)
+                        continue
+                    }
+                    if p.sig == task.SIGINT {
+                        v.intr = true    // int_handler: back to the top of the main loop (see the header)
+                        return 27
+                    }
+                }
+                Err(_) {}
             }
-            if r < 0 && sys.errno() == sys.EINTR { continue }
         }
         let c = read_key.readKey(mut &v.kb, 0, -2)
         if c == -1 {                     // EOF/error
@@ -740,9 +774,6 @@ fn readit(v: mut &V): int {
             cookmode(v)                  // terminal to "cooked"
             bb.errorMsgAndDie("can't read user input")
         }
-        let sg = sigKey(v, c)
-        if sg == 1 { return 27 }         // int_handler: back to the top of the main loop (see the header)
-        if sg == 2 { continue }
         return c
     }
     return 0
@@ -2085,7 +2116,7 @@ fn colonBody(v: mut &V, bufIn: &str): bool {
         if !ex.ok { return true }
         goBottomAndClearToEol(v)
         cookmode(v)
-        let retcode = cstdio.system(&ex.s)         // run the cmd
+        let retcode = viSystem(v, &ex.s)              // run the cmd
         if retcode != 0 { bb.out("\nshell returned " + retcode.toStr() + "\n\n") }
         rawmode(v)
         hitReturn(v)                     // let user see results
@@ -3348,6 +3379,10 @@ fn editFile(v: mut &V, fn_: &str, hasFn: bool) {
     }
     newScreen(v, v.rows, v.columns)      // get memory for virtual screen
     initTextBuffer(v, fn_, hasFn)
+    // signal(SIGWINCH, winch_handler), signal(SIGTSTP, tstp_handler), signal(SIGINT, int_handler)
+    let sigs = task.signals(&[task.SIGINT, task.SIGTSTP, task.SIGWINCH])
+    v.sigMask = sigs.mask()
+    v.sigs = Some(sigs)
 
     v.ydreg = 26                         // default Yank/Delete reg
     v.mark[26] = 0                       // init "previous context"
@@ -3409,6 +3444,8 @@ fn editFile(v: mut &V, fn_: &str, hasFn: bool) {
 
     goBottomAndClearToEol(v)
     cookmode(v)
+    v.sigs = None                        // the handlers go (the next file installs them again)
+    v.sigMask = 0
 }
 
 pub fn main(argvIn: []str): int {

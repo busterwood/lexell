@@ -2527,3 +2527,65 @@ sleep 0.4
 snap
 type q
 wait
+## less dies of TERM while waiting for a key and restores the terminal
+$ seq 1 100 > f
+run { bb less f; } 2>/dev/null; r=$?; stty -a | grep -ow -e icanon -e -icanon -e echo -e -echo -e isig -e -isig -e icrnl -e -icrnl -e ixon -e -ixon | tr '\n' ' '; echo "rc=$r"
+sleep 0.4
+snap
+signal TERM less
+wait
+snap
+## less dies of HUP after a search and restores the terminal
+$ seq 1 100 > f
+run { bb less f; } 2>/dev/null; r=$?; stty -a | grep -ow -e icanon -e -icanon -e echo -e -echo -e isig -e -isig -e icrnl -e -icrnl -e ixon -e -ixon | tr '\n' ' '; echo "rc=$r"
+sleep 0.4
+type /50
+keys Enter
+snap
+signal HUP less
+wait
+snap
+## less ctrl-c is SIGINT: the terminal is restored
+$ seq 1 100 > f
+run bb less f; r=$?; stty -a | grep -ow -e icanon -e -icanon -e echo -e -echo -e isig -e -isig | tr '\n' ' '; echo "rc=$r"
+sleep 0.4
+keys C-c
+wait
+snap
+## less ctrl-backslash is SIGQUIT
+$ seq 1 100 > f
+run { bb less f; } 2>/dev/null; r=$?; stty -a | grep -ow -e icanon -e -icanon -e echo -e -echo -e isig -e -isig | tr '\n' ' '; echo "rc=$r"
+sleep 0.4
+keys 'C-\'
+wait
+snap
+## less PROF is not caught: it dies and leaves the terminal raw
+$ seq 1 100 > f
+run { bb less f; } 2>/dev/null; r=$?; stty -a | grep -ow -e icanon -e -icanon -e echo -e -echo | tr '\n' ' '; echo "rc=$r"; stty sane
+sleep 0.4
+signal PROF less
+wait
+snap
+## less redraws when the window is resized
+$ seq 1 100 | sed 's/$/ abcdefghijklmnopqrstuvwxyz abcdefghijklmnopqrstuvwxyz abcdefghij/' > f
+run bb less f
+sleep 0.4
+snap
+resize 50x15
+sleep 0.4
+snap
+resize 80x24
+sleep 0.4
+snap
+type q
+wait
+## less resized while reading a pipe
+run seq 1 30 | bb less
+sleep 0.4
+resize 60x10
+sleep 0.4
+snap
+type G
+snap
+type q
+wait
