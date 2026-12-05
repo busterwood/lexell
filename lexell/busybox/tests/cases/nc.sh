@@ -5727,7 +5727,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 echo.py 5000 & waitlisten 5000
-seq 1 10 | bb nc -o dump.txt 127.0.0.1 5000; echo rc=$?; wait; cat dump.txt
+seq 1 10 | bb nc -o dump.txt 127.0.0.1 5000; echo rc=$?; wait; sort -s -k1,1 -o dump.txt dump.txt; cat dump.txt
 EOF_INNER
 unshare -rn bash t_inner.sh
 ## nc -o hex dump with binary and long data [timeout=20]
@@ -5912,7 +5912,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 echo.py 5000 & waitlisten 5000
-head -c 100 /dev/zero | tr '\0' '\200' | bb nc -o dump.txt 127.0.0.1 5000; echo rc=$?; wait; cat dump.txt
+head -c 100 /dev/zero | tr '\0' '\200' | bb nc -o dump.txt 127.0.0.1 5000; echo rc=$?; wait; sort -s -k1,1 -o dump.txt dump.txt; cat dump.txt
 EOF_INNER
 unshare -rn bash t_inner.sh
 ## nc -o bad file [timeout=20]

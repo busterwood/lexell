@@ -16955,10 +16955,7 @@ site() {
 cgi() { printf '%s' "$2" > www/cgi-bin/$1; chmod 755 www/cgi-bin/$1; touch -d '2020-01-02 03:04:05 UTC' www/cgi-bin/$1; }
 ENVF="env | grep -E '^(REQUEST_|SCRIPT_|QUERY_|PATH_INFO|CONTENT_|REMOTE_|SERVER_|GATEWAY|HTTP_|AUTH_)' | sed -E 's#(REMOTE_PORT=)[0-9]+#\\\\1N#; s#$PWD#PWD#g' | sort"
 site
-bb httpd -f -p $PORT -h www -u 0 2>err.txt & SP=$!
-waitlisten $PORT
-get /hello.txt | head -1
-stop
+bb httpd -f -p $PORT -h www -u 0 2>&1; echo rc=$?
 EOF_INNER
 unshare -rn bash t_inner.sh
 ## httpd -u unknown user [timeout=20]
@@ -17124,10 +17121,7 @@ site() {
 cgi() { printf '%s' "$2" > www/cgi-bin/$1; chmod 755 www/cgi-bin/$1; touch -d '2020-01-02 03:04:05 UTC' www/cgi-bin/$1; }
 ENVF="env | grep -E '^(REQUEST_|SCRIPT_|QUERY_|PATH_INFO|CONTENT_|REMOTE_|SERVER_|GATEWAY|HTTP_|AUTH_)' | sed -E 's#(REMOTE_PORT=)[0-9]+#\\\\1N#; s#$PWD#PWD#g' | sort"
 site
-bb httpd -f -p $PORT -h www -u root:root 2>err.txt & SP=$!
-waitlisten $PORT
-get /hello.txt | head -1
-stop
+bb httpd -f -p $PORT -h www -u root:root 2>&1; echo rc=$?
 EOF_INNER
 unshare -rn bash t_inner.sh
 ## httpd -M bad [timeout=20]

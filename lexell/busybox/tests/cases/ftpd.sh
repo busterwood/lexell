@@ -13462,12 +13462,13 @@ site() {
   cd srv
 }
 site
+head -c 30000000 /dev/zero > big.bin
 srv -A -v .
 python3 -  <<'EOF_P'
 from fc import *
 f = F()
 d = f.pasv()
-f.send(b'RETR big.txt\r\n')
+f.send(b'RETR big.bin\r\n')
 f.show(f.resp())
 d.close()
 time.sleep(0.5)
