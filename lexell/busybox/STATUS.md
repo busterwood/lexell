@@ -77,6 +77,7 @@
 | rev | util-linux/rev.c | 4/4 | 23/23 | |
 | rpm | archival/rpm.c | none upstream | 45/45 | |
 | rpm2cpio | archival/rpm.c | none upstream | 16/16 | |
+| script | util-linux/script.c | - | 33/33, tmux 7/7 |  |
 | scriptreplay | util-linux/scriptreplay.c | - | 21/21 |  |
 | sed | editors/sed.c | 93/96 (the 3 failures are known bugs and fail in the reference too) | 250/250 | 4/4 |
 | seq | coreutils/seq.c | 25/25 | 44/44 |  |
