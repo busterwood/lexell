@@ -3212,83 +3212,6 @@ int64_t lxllib_net_listen_unix(const uint8_t* p, int64_t n, int64_t backlog) {
     return -97;
 }
 
-/* ------------------------------------------------------------ OpenSSL
-   lib/tls.lxl declares these from libssl/libcrypto. The Windows runtime has no TLS yet, so
-   each one fails as OpenSSL does with no context: a program that needs HTTPS reports an error,
-   while the same program over plain HTTP runs. The signatures are lib/tls.lxl's own. */
-
-void* TLS_client_method(void) { return 0; }
-void* TLS_server_method(void) { return 0; }
-void* SSL_CTX_new(void* m) { (void)m; return 0; }
-void SSL_CTX_free(void* c) { (void)c; }
-int32_t SSL_CTX_up_ref(void* c) { (void)c; return 0; }
-int64_t SSL_CTX_ctrl(void* c, int32_t cmd, int64_t larg, void* parg) { (void)c; (void)cmd; (void)larg; (void)parg; return 0; }
-uint64_t SSL_CTX_set_options(void* c, uint64_t op) { (void)c; return op; }
-void SSL_CTX_set_verify(void* c, int32_t mode, void* cb) { (void)c; (void)mode; (void)cb; }
-int32_t SSL_CTX_set_default_verify_paths(void* c) { (void)c; return 0; }
-int32_t SSL_CTX_load_verify_file(void* c, const char* f) { (void)c; (void)f; return 0; }
-int32_t SSL_CTX_load_verify_dir(void* c, const char* d) { (void)c; (void)d; return 0; }
-int32_t SSL_CTX_use_certificate_chain_file(void* c, const char* f) { (void)c; (void)f; return 0; }
-int32_t SSL_CTX_use_PrivateKey_file(void* c, const char* f, int32_t kind) { (void)c; (void)f; (void)kind; return 0; }
-int32_t SSL_CTX_check_private_key(void* c) { (void)c; return 0; }
-int32_t SSL_CTX_set_alpn_protos(void* c, const uint8_t* p, uint32_t n) { (void)c; (void)p; (void)n; return 0; }
-void SSL_CTX_set_alpn_select_cb(void* c, void* cb, void* arg) { (void)c; (void)cb; (void)arg; }
-int32_t SSL_select_next_proto(void* out, void* outlen, void* srv, uint32_t srvlen, void* cli, uint32_t clilen) {
-    (void)out; (void)outlen; (void)srv; (void)srvlen; (void)cli; (void)clilen;
-    return 0;
-}
-int32_t SSL_set_ex_data(void* s, int32_t idx, void* p) { (void)s; (void)idx; (void)p; return 0; }
-int32_t SSL_set_alpn_protos(void* s, const uint8_t* p, uint32_t n) { (void)s; (void)p; (void)n; return 0; }
-void* SSL_get_ex_data(void* s, int32_t idx) { (void)s; (void)idx; return 0; }
-void* SSL_new(void* c) { (void)c; return 0; }
-void SSL_free(void* s) { (void)s; }
-void SSL_set_bio(void* s, void* r, void* w) { (void)s; (void)r; (void)w; }
-void SSL_set_connect_state(void* s) { (void)s; }
-void SSL_set_accept_state(void* s) { (void)s; }
-int64_t SSL_ctrl(void* s, int32_t cmd, int64_t larg, const char* parg) { (void)s; (void)cmd; (void)larg; (void)parg; return 0; }
-int32_t SSL_set1_host(void* s, const char* h) { (void)s; (void)h; return 0; }
-int32_t SSL_do_handshake(void* s) { (void)s; return 0; }
-int32_t SSL_read(void* s, void* b, int32_t n) { (void)s; (void)b; (void)n; return 0; }
-int32_t SSL_write(void* s, void* b, int32_t n) { (void)s; (void)b; (void)n; return 0; }
-int32_t SSL_shutdown(void* s) { (void)s; return 0; }
-int32_t SSL_get_shutdown(void* s) { (void)s; return 0; }
-int32_t SSL_get_error(void* s, int32_t r) { (void)s; (void)r; return 0; }
-int64_t SSL_get_verify_result(void* s) { (void)s; return 0; }
-void* SSL_get_version(void* s) { (void)s; return 0; }
-void* SSL_get_current_cipher(void* s) { (void)s; return 0; }
-void* SSL_CIPHER_get_name(void* c) { (void)c; return 0; }
-void* SSL_get1_peer_certificate(void* s) { (void)s; return 0; }
-void* SSL_get_certificate(void* s) { (void)s; return 0; }
-void SSL_get0_alpn_selected(void* s, void* d, void* n) { (void)s; (void)d; (void)n; }
-int32_t SSL_session_reused(void* s) { (void)s; return 0; }
-int32_t SSL_has_pending(void* s) { (void)s; return 0; }
-void* BIO_s_mem(void) { return 0; }
-void* BIO_new(void* m) { (void)m; return 0; }
-int32_t BIO_read(void* b, void* d, int32_t n) { (void)b; (void)d; (void)n; return 0; }
-int32_t BIO_write(void* b, void* d, int32_t n) { (void)b; (void)d; (void)n; return 0; }
-int64_t BIO_ctrl(void* b, int32_t cmd, int64_t larg, void* parg) { (void)b; (void)cmd; (void)larg; (void)parg; return 0; }
-uint64_t ERR_get_error(void) { return 0; }
-void ERR_clear_error(void) {}
-void ERR_error_string_n(uint64_t e, void* buf, int64_t n) {
-    (void)e;
-    if (buf && n > 0) ((char*)buf)[0] = 0;
-}
-void* ERR_reason_error_string(uint64_t e) { (void)e; return 0; }
-void* X509_verify_cert_error_string(int64_t n) { (void)n; return 0; }
-void X509_free(void* x) { (void)x; }
-void* X509_get_subject_name(void* x) { (void)x; return 0; }
-void* X509_get_issuer_name(void* x) { (void)x; return 0; }
-void* X509_NAME_oneline(void* n, void* buf, int32_t size) { (void)n; (void)buf; (void)size; return 0; }
-void* X509_get0_notBefore(void* x) { (void)x; return 0; }
-void* X509_get0_notAfter(void* x) { (void)x; return 0; }
-int32_t ASN1_TIME_to_tm(void* t, void* tm) { (void)t; (void)tm; return 0; }
-int32_t X509_digest(void* x, void* md, void* out, void* n) { (void)x; (void)md; (void)out; (void)n; return 0; }
-void* EVP_sha256(void) { return 0; }
-void* EVP_get_digestbyname(const char* name) { (void)name; return 0; }
-void* OBJ_nid2sn(int32_t n) { (void)n; return 0; }
-int32_t OBJ_find_sigid_algs(int32_t sig, void* dig, void* pk) { (void)sig; (void)dig; (void)pk; return 0; }
-int32_t X509_get_signature_nid(void* x) { (void)x; return 0; }
-void* OpenSSL_version(int32_t t) { (void)t; return 0; }
 
 /* getaddrinfo, in the layout lib/net.lxl reads: the Linux addrinfo (ai_addr before ai_canonname)
    for a Windows one (ai_canonname before ai_addr), copied so the Winsock list can be freed. */
@@ -3603,63 +3526,6 @@ int64_t lxllib_proc_write(int64_t fd, const void* b, int64_t n) { return lxllib_
 /* OpenSSL's RAND_bytes (lib/tls.lxl): Win32's RtlGenRandom through advapi32's SystemFunction036 */
 DLLIMP int WINAPI SystemFunction036(void* buf, uint32_t len);
 int RAND_bytes(void* buf, int32_t n) { return SystemFunction036(buf, (uint32_t)n); }
-/* ---- the rest of libssl/libcrypto's surface lib/ names: no TLS or crypto on Windows yet,
-   so each fails as OpenSSL does with no context (0) instead of failing the link. */
-int32_t CRYPTO_memcmp(void* a, void* b, int64_t n) { return 0;}
-int32_t EVP_CIPHER_CTX_ctrl(void* c, int32_t kind, int32_t arg, void* p) { return 0;}
-int32_t EVP_CIPHER_CTX_set_padding(void* c, int32_t pad) { return 0;}
-int32_t EVP_CipherFinal_ex(void* c, void* out, void* outl) { return 0;}
-int32_t EVP_CipherInit_ex(void* c, void* t, void* impl, void* key, void* iv, int32_t enc) { return 0;}
-int32_t EVP_CipherUpdate(void* c, void* out, void* outl, void* inp, int32_t inl) { return 0;}
-int32_t EVP_DecryptFinal_ex(void* c, void* out, void* outl) { return 0;}
-int32_t EVP_DecryptInit_ex(void* c, void* t, void* impl, void* key, void* iv) { return 0;}
-int32_t EVP_DecryptUpdate(void* c, void* out, void* outl, void* inp, int32_t inl) { return 0;}
-int32_t EVP_Digest(void* data, int64_t n, void* md, void* size, void* t, void* impl) { return 0;}
-int32_t EVP_DigestFinal_ex(void* c, void* md, void* size) { return 0;}
-int32_t EVP_DigestInit_ex(void* c, void* t, void* impl) { return 0;}
-int32_t EVP_DigestSign(void* ctx, void* sig, void* siglen, void* tbs, int64_t tbslen) { return 0;}
-int32_t EVP_DigestSignInit(void* ctx, void* pctx, void* md, void* e, void* pkey) { return 0;}
-int32_t EVP_DigestUpdate(void* c, void* data, int64_t n) { return 0;}
-int32_t EVP_DigestVerify(void* ctx, void* sig, int64_t siglen, void* tbs, int64_t tbslen) { return 0;}
-int32_t EVP_DigestVerifyInit(void* ctx, void* pctx, void* md, void* e, void* pkey) { return 0;}
-int32_t EVP_EncryptFinal_ex(void* c, void* out, void* outl) { return 0;}
-int32_t EVP_EncryptInit_ex(void* c, void* t, void* impl, void* key, void* iv) { return 0;}
-int32_t EVP_EncryptUpdate(void* c, void* out, void* outl, void* inp, int32_t inl) { return 0;}
-int32_t EVP_PKEY_derive(void* ctx, void* key, void* keylen) { return 0;}
-int32_t EVP_PKEY_derive_init(void* ctx) { return 0;}
-int32_t EVP_PKEY_derive_set_peer(void* ctx, void* peer) { return 0;}
-int32_t EVP_PKEY_get_raw_public_key(void* pkey, void* pubk, void* len) { return 0;}
-int32_t PKCS5_PBKDF2_HMAC(void* pass, int32_t passlen, void* salt, int32_t saltlen, int32_t iter, void* md, int32_t keylen, void* out) { return 0;}
-int32_t SSL_read_ex(void* s, void* b, int64_t n, void* got) { return 0;}
-int32_t SSL_set_num_tickets(void* s, int64_t n) { return 0;}
-int32_t i2d_PUBKEY(void* pkey, void* pp) { return 0;}
-int32_t i2d_PrivateKey(void* pkey, void* pp) { return 0;}
-void EVP_CIPHER_CTX_free(void* c) { }
-void EVP_MD_CTX_free(void* c) { }
-void EVP_PKEY_CTX_free(void* ctx) { }
-void EVP_PKEY_free(void* pkey) { }
-void* EVP_CIPHER_CTX_new(void) { return 0;}
-void* EVP_MD_CTX_new(void) { return 0;}
-void* EVP_PKEY_CTX_new(void* pkey, void* e) { return 0;}
-void* EVP_PKEY_Q_keygen(void* libctx, void* propq, const char* typeName, void* a3) { return 0;}
-void* EVP_PKEY_new_raw_private_key(int32_t kind, void* e, void* priv, int64_t len) { return 0;}
-void* EVP_PKEY_new_raw_public_key(int32_t kind, void* e, void* pubk, int64_t len) { return 0;}
-void* EVP_aes_128_cbc(void) { return 0;}
-void* EVP_aes_128_ecb(void) { return 0;}
-void* EVP_aes_128_gcm(void) { return 0;}
-void* EVP_aes_192_cbc(void) { return 0;}
-void* EVP_aes_256_cbc(void) { return 0;}
-void* EVP_aes_256_ecb(void) { return 0;}
-void* EVP_aes_256_gcm(void) { return 0;}
-void* EVP_chacha20(void) { return 0;}
-void* EVP_chacha20_poly1305(void) { return 0;}
-void* EVP_md5(void) { return 0;}
-void* EVP_sha1(void) { return 0;}
-void* EVP_sha384(void) { return 0;}
-void* EVP_sha512(void) { return 0;}
-void* HMAC(void* md, void* key, int32_t keylen, void* d, int64_t n, void* out, void* outl) { return 0;}
-void* d2i_PUBKEY(void* a, void* pp, int64_t length) { return 0;}
-void* d2i_PrivateKey(int32_t kind, void* a, void* pp, int64_t length) { return 0;}
 
 /* the working directory as a C string (rt.h's lxl_getcwd): a buffer of the runtime's own */
 void* lxl_getcwd(void) {
@@ -3668,9 +3534,9 @@ void* lxl_getcwd(void) {
 }
 
 /* ------------------------------------------------------------ SQLite (lib/sqlite.lxl and lxa)
-   Windows ships winsqlite3.dll (sqlite3.dll for older installs): the calls are resolved from it
-   when first made, so a program that never opens a database never needs it, and one that does
-   gets SQLITE_CANTOPEN when neither DLL is there. Signatures are lib's own. */
+   The calls are resolved on first use from sqlite3.dll (a full build, FTS5 included) or from
+   Windows' winsqlite3.dll, so a program that never opens a database needs neither, and one that
+   does gets SQLITE_CANTOPEN when no DLL is there. Signatures are lib's own. */
 
 DLLIMP void* WINAPI LoadLibraryA(const char* name);
 DLLIMP void* WINAPI GetProcAddress(void* mod, const char* name);
@@ -3680,8 +3546,19 @@ static int rt_sql3_tried;
 static void* rt_sql3(const char* name) {
     if (!rt_sql3_tried) {
         rt_sql3_tried = 1;
-        rt_sql3_mod = LoadLibraryA("winsqlite3.dll");
+        /* LXL_SQLITE names a DLL or a directory holding one; then a full sqlite3.dll (FTS5
+           included, which lxa's sessions and search need); Windows' winsqlite3.dll last */
+        const char* env = getenv("LXL_SQLITE");
+        if (env && *env) {
+            rt_sql3_mod = LoadLibraryA(env);
+            if (!rt_sql3_mod) {
+                char path[1024];
+                snprintf(path, sizeof path, "%s\\sqlite3.dll", env);
+                rt_sql3_mod = LoadLibraryA(path);
+            }
+        }
         if (!rt_sql3_mod) rt_sql3_mod = LoadLibraryA("sqlite3.dll");
+        if (!rt_sql3_mod) rt_sql3_mod = LoadLibraryA("winsqlite3.dll");
         if (!rt_sql3_mod) rt_sql3_mod = LoadLibraryA("sqlite3");
     }
     if (!rt_sql3_mod) return 0;
@@ -4037,3 +3914,184 @@ int64_t read(int fd, void* b, int64_t n) {
 int inotify_init1(int flags) { (void)flags; rt_errno = 38; return -1; }      /* ENOSYS */
 int inotify_add_watch(int fd, const char* path, uint32_t mask) { (void)fd; (void)path; (void)mask; rt_errno = 38; return -1; }
 int inotify_rm_watch(int fd, int wd) { (void)fd; (void)wd; rt_errno = 38; return -1; }
+
+/* ------------------------------------------------------------ OpenSSL, loaded when first used
+   lib/tls.lxl names libssl's and libcrypto's API. No OpenSSL ships with Windows, so the modules
+   are loaded on first use (LXL_OPENSSL=dir is searched first) and each call goes through
+   GetProcAddress: HTTPS works when the DLLs are beside the program or on PATH, and reports an
+   error when they are not. Signatures are lib/tls.lxl's own. */
+
+static void* rt_ossl_ssl;
+static void* rt_ossl_crypto;
+static int rt_ossl_tried;
+
+static void* rt_ossl_one(const char* name, void** slot) {
+    if (*slot) return *slot;
+    const char* dir = getenv("LXL_OPENSSL");
+    if (dir && *dir) {
+        char path[1024];
+        snprintf(path, sizeof path, "%s\\%s", dir, name);
+        *slot = LoadLibraryA(path);
+        if (*slot) return *slot;
+    }
+    *slot = LoadLibraryA(name);
+    return *slot;
+}
+static void* rt_ossl_dll(const char* const* names, int n, void** slot) {
+    for (int i = 0; i < n; i++) {
+        if (rt_ossl_one(names[i], slot)) return *slot;
+    }
+    return 0;
+}
+static void* rt_ossl(const char* name) {
+    if (!rt_ossl_tried) {
+        static const char* const ssl[] = {"libssl-3-x64.dll", "libssl-3.dll", "libssl-1_1-x64.dll",
+                                          "libssl-1_1.dll", "ssleay32.dll"};
+        static const char* const cry[] = {"libcrypto-3-x64.dll", "libcrypto-3.dll", "libcrypto-1_1-x64.dll",
+                                          "libcrypto-1_1.dll", "libeay32.dll"};
+        rt_ossl_tried = 1;
+        rt_ossl_dll(ssl, 5, &rt_ossl_ssl);
+        rt_ossl_dll(cry, 5, &rt_ossl_crypto);
+    }
+    void* p = rt_ossl_ssl ? (void*)GetProcAddress(rt_ossl_ssl, name) : 0;
+    if (!p && rt_ossl_crypto) p = (void*)GetProcAddress(rt_ossl_crypto, name);
+    return p;
+}
+
+#define OSS(name, ret, params, args, fail)       \
+    ret name params {                            \
+        typedef ret (*rt_ossl_t) params;         \
+        static rt_ossl_t rt_ossl_fn;             \
+        if (!rt_ossl_fn) rt_ossl_fn = (rt_ossl_t)rt_ossl(#name); \
+        if (!rt_ossl_fn) return fail;            \
+        return rt_ossl_fn args;                  \
+    }
+#define OSSV(name, params, args)                 \
+    void name params {                           \
+        typedef void (*rt_ossl_t) params;        \
+        static rt_ossl_t rt_ossl_fn;             \
+        if (!rt_ossl_fn) rt_ossl_fn = (rt_ossl_t)rt_ossl(#name); \
+        if (rt_ossl_fn) rt_ossl_fn args;         \
+    }
+
+OSS(EVP_sha1, void*, (void), (), 0)
+OSS(EVP_sha256, void*, (void), (), 0)
+OSS(EVP_sha384, void*, (void), (), 0)
+OSS(EVP_sha512, void*, (void), (), 0)
+OSS(EVP_md5, void*, (void), (), 0)
+OSS(EVP_Digest, int32_t, (void* data, int64_t n, void* md, void* size, void* t, void* impl), (data, n, md, size, t, impl), 0)
+OSS(EVP_MD_CTX_new, void*, (void), (), 0)
+OSSV(EVP_MD_CTX_free, (void* c), (c))
+OSS(EVP_DigestInit_ex, int32_t, (void* c, void* t, void* impl), (c, t, impl), 0)
+OSS(EVP_DigestUpdate, int32_t, (void* c, void* data, int64_t n), (c, data, n), 0)
+OSS(EVP_DigestFinal_ex, int32_t, (void* c, void* md, void* size), (c, md, size), 0)
+OSS(PKCS5_PBKDF2_HMAC, int32_t, (void* pass, int32_t passlen, void* salt, int32_t saltlen, int32_t iter, void* md, int32_t keylen, void* out), (pass, passlen, salt, saltlen, iter, md, keylen, out), 0)
+OSS(HMAC, void*, (void* md, void* key, int32_t keylen, void* d, int64_t n, void* out, void* outl), (md, key, keylen, d, n, out, outl), 0)
+OSS(EVP_aes_128_cbc, void*, (void), (), 0)
+OSS(EVP_aes_192_cbc, void*, (void), (), 0)
+OSS(EVP_aes_256_cbc, void*, (void), (), 0)
+OSS(EVP_aes_128_gcm, void*, (void), (), 0)
+OSS(EVP_aes_256_gcm, void*, (void), (), 0)
+OSS(EVP_chacha20_poly1305, void*, (void), (), 0)
+OSS(EVP_CIPHER_CTX_new, void*, (void), (), 0)
+OSSV(EVP_CIPHER_CTX_free, (void* c), (c))
+OSS(EVP_CIPHER_CTX_set_padding, int32_t, (void* c, int32_t pad), (c, pad), 0)
+OSS(EVP_CIPHER_CTX_ctrl, int32_t, (void* c, int32_t kind, int32_t arg, void* p), (c, kind, arg, p), 0)
+OSS(EVP_CipherInit_ex, int32_t, (void* c, void* t, void* impl, void* key, void* iv, int32_t enc), (c, t, impl, key, iv, enc), 0)
+OSS(EVP_CipherUpdate, int32_t, (void* c, void* out, void* outl, void* inp, int32_t inl), (c, out, outl, inp, inl), 0)
+OSS(EVP_CipherFinal_ex, int32_t, (void* c, void* out, void* outl), (c, out, outl), 0)
+OSS(EVP_PKEY_new_raw_private_key, void*, (int32_t kind, void* e, void* priv, int64_t len), (kind, e, priv, len), 0)
+OSS(EVP_PKEY_new_raw_public_key, void*, (int32_t kind, void* e, void* pubk, int64_t len), (kind, e, pubk, len), 0)
+OSS(EVP_PKEY_get_raw_public_key, int32_t, (void* pkey, void* pubk, void* len), (pkey, pubk, len), 0)
+OSSV(EVP_PKEY_free, (void* pkey), (pkey))
+OSS(EVP_PKEY_Q_keygen, void*, (void* libctx, void* propq, const char* typeName, void* a3), (libctx, propq, typeName, a3), 0)
+OSS(EVP_PKEY_CTX_new, void*, (void* pkey, void* e), (pkey, e), 0)
+OSSV(EVP_PKEY_CTX_free, (void* ctx), (ctx))
+OSS(EVP_PKEY_derive_init, int32_t, (void* ctx), (ctx), 0)
+OSS(EVP_PKEY_derive_set_peer, int32_t, (void* ctx, void* peer), (ctx, peer), 0)
+OSS(EVP_PKEY_derive, int32_t, (void* ctx, void* key, void* keylen), (ctx, key, keylen), 0)
+OSS(EVP_DigestSignInit, int32_t, (void* ctx, void* pctx, void* md, void* e, void* pkey), (ctx, pctx, md, e, pkey), 0)
+OSS(EVP_DigestSign, int32_t, (void* ctx, void* sig, void* siglen, void* tbs, int64_t tbslen), (ctx, sig, siglen, tbs, tbslen), 0)
+OSS(EVP_DigestVerifyInit, int32_t, (void* ctx, void* pctx, void* md, void* e, void* pkey), (ctx, pctx, md, e, pkey), 0)
+OSS(EVP_DigestVerify, int32_t, (void* ctx, void* sig, int64_t siglen, void* tbs, int64_t tbslen), (ctx, sig, siglen, tbs, tbslen), 0)
+OSS(i2d_PUBKEY, int32_t, (void* pkey, void* pp), (pkey, pp), 0)
+OSS(d2i_PUBKEY, void*, (void* a, void* pp, int64_t length), (a, pp, length), 0)
+OSS(i2d_PrivateKey, int32_t, (void* pkey, void* pp), (pkey, pp), 0)
+OSS(d2i_PrivateKey, void*, (int32_t kind, void* a, void* pp, int64_t length), (kind, a, pp, length), 0)
+OSS(CRYPTO_memcmp, int32_t, (void* a, void* b, int64_t n), (a, b, n), 0)
+OSS(ERR_get_error, uint64_t, (void), (), 0)
+OSSV(ERR_clear_error, (void), ())
+OSS(ERR_reason_error_string, void*, (uint64_t e), (e), 0)
+OSS(EVP_aes_128_ecb, void*, (void), (), 0)
+OSS(EVP_aes_256_ecb, void*, (void), (), 0)
+OSS(EVP_chacha20, void*, (void), (), 0)
+OSS(EVP_EncryptInit_ex, int32_t, (void* c, void* t, void* impl, void* key, void* iv), (c, t, impl, key, iv), 0)
+OSS(EVP_DecryptInit_ex, int32_t, (void* c, void* t, void* impl, void* key, void* iv), (c, t, impl, key, iv), 0)
+OSS(EVP_EncryptUpdate, int32_t, (void* c, void* out, void* outl, void* inp, int32_t inl), (c, out, outl, inp, inl), 0)
+OSS(EVP_DecryptUpdate, int32_t, (void* c, void* out, void* outl, void* inp, int32_t inl), (c, out, outl, inp, inl), 0)
+OSS(EVP_EncryptFinal_ex, int32_t, (void* c, void* out, void* outl), (c, out, outl), 0)
+OSS(EVP_DecryptFinal_ex, int32_t, (void* c, void* out, void* outl), (c, out, outl), 0)
+OSS(SSL_do_handshake, int32_t, (void* s), (s), 0)
+OSS(SSL_get_error, int32_t, (void* s, int32_t r), (s, r), 0)
+OSS(SSL_read_ex, int32_t, (void* s, void* b, int64_t n, void* got), (s, b, n, got), 0)
+OSS(SSL_set_num_tickets, int32_t, (void* s, int64_t n), (s, n), 0)
+OSSV(ERR_error_string_n, (uint64_t e, void* buf, int64_t n), (e, buf, n))
+OSS(TLS_client_method, void*, (void), (), 0)
+OSS(TLS_server_method, void*, (void), (), 0)
+OSS(SSL_CTX_new, void*, (void* m), (m), 0)
+OSSV(SSL_CTX_free, (void* c), (c))
+OSS(SSL_CTX_up_ref, int32_t, (void* c), (c), 0)
+OSS(SSL_CTX_ctrl, int64_t, (void* c, int32_t cmd, int64_t larg, void* parg), (c, cmd, larg, parg), 0)
+OSS(SSL_CTX_set_options, uint64_t, (void* c, uint64_t op), (c, op), 0)
+OSSV(SSL_CTX_set_verify, (void* c, int32_t mode, void* cb), (c, mode, cb))
+OSS(SSL_CTX_set_default_verify_paths, int32_t, (void* c), (c), 0)
+OSS(SSL_CTX_load_verify_file, int32_t, (void* c, const char* f), (c, f), 0)
+OSS(SSL_CTX_load_verify_dir, int32_t, (void* c, const char* d), (c, d), 0)
+OSS(SSL_CTX_use_certificate_chain_file, int32_t, (void* c, const char* f), (c, f), 0)
+OSS(SSL_CTX_use_PrivateKey_file, int32_t, (void* c, const char* f, int32_t kind), (c, f, kind), 0)
+OSS(SSL_CTX_check_private_key, int32_t, (void* c), (c), 0)
+OSS(SSL_CTX_set_alpn_protos, int32_t, (void* c, const uint8_t* p, uint32_t n), (c, p, n), 0)
+OSSV(SSL_CTX_set_alpn_select_cb, (void* c, void* cb, void* arg), (c, cb, arg))
+OSS(SSL_select_next_proto, int32_t, (void* out, void* outlen, void* srv, uint32_t srvlen, void* cli, uint32_t clilen), (out, outlen, srv, srvlen, cli, clilen), 0)
+OSS(SSL_set_ex_data, int32_t, (void* s, int32_t idx, void* p), (s, idx, p), 0)
+OSS(SSL_set_alpn_protos, int32_t, (void* s, const uint8_t* p, uint32_t n), (s, p, n), 0)
+OSS(SSL_get_ex_data, void*, (void* s, int32_t idx), (s, idx), 0)
+OSS(SSL_new, void*, (void* c), (c), 0)
+OSSV(SSL_free, (void* s), (s))
+OSSV(SSL_set_bio, (void* s, void* r, void* w), (s, r, w))
+OSSV(SSL_set_connect_state, (void* s), (s))
+OSSV(SSL_set_accept_state, (void* s), (s))
+OSS(SSL_ctrl, int64_t, (void* s, int32_t cmd, int64_t larg, const char* parg), (s, cmd, larg, parg), 0)
+OSS(SSL_set1_host, int32_t, (void* s, const char* h), (s, h), 0)
+OSS(SSL_read, int32_t, (void* s, void* b, int32_t n), (s, b, n), 0)
+OSS(SSL_write, int32_t, (void* s, void* b, int32_t n), (s, b, n), 0)
+OSS(SSL_shutdown, int32_t, (void* s), (s), 0)
+OSS(SSL_get_shutdown, int32_t, (void* s), (s), 0)
+OSS(SSL_get_verify_result, int64_t, (void* s), (s), 0)
+OSS(SSL_get_version, void*, (void* s), (s), 0)
+OSS(SSL_get_current_cipher, void*, (void* s), (s), 0)
+OSS(SSL_CIPHER_get_name, void*, (void* c), (c), 0)
+OSS(SSL_get1_peer_certificate, void*, (void* s), (s), 0)
+OSS(SSL_get_certificate, void*, (void* s), (s), 0)
+OSSV(SSL_get0_alpn_selected, (void* s, void* d, void* n), (s, d, n))
+OSS(SSL_session_reused, int32_t, (void* s), (s), 0)
+OSS(SSL_has_pending, int32_t, (void* s), (s), 0)
+OSS(BIO_s_mem, void*, (void), (), 0)
+OSS(BIO_new, void*, (void* m), (m), 0)
+OSS(BIO_read, int32_t, (void* b, void* d, int32_t n), (b, d, n), 0)
+OSS(BIO_write, int32_t, (void* b, void* d, int32_t n), (b, d, n), 0)
+OSS(BIO_ctrl, int64_t, (void* b, int32_t cmd, int64_t larg, void* parg), (b, cmd, larg, parg), 0)
+OSS(X509_verify_cert_error_string, void*, (int64_t n), (n), 0)
+OSSV(X509_free, (void* x), (x))
+OSS(X509_get_subject_name, void*, (void* x), (x), 0)
+OSS(X509_get_issuer_name, void*, (void* x), (x), 0)
+OSS(X509_NAME_oneline, void*, (void* n, void* buf, int32_t size), (n, buf, size), 0)
+OSS(X509_get0_notBefore, void*, (void* x), (x), 0)
+OSS(X509_get0_notAfter, void*, (void* x), (x), 0)
+OSS(ASN1_TIME_to_tm, int32_t, (void* t, void* tm), (t, tm), 0)
+OSS(X509_digest, int32_t, (void* x, void* md, void* out, void* n), (x, md, out, n), 0)
+OSSV(EVP_get_digestbyname, (const char* name), (name))
+OSS(OBJ_nid2sn, void*, (int32_t n), (n), 0)
+OSS(OBJ_find_sigid_algs, int32_t, (int32_t sig, void* dig, void* pk), (sig, dig, pk), 0)
+OSS(X509_get_signature_nid, int32_t, (void* x), (x), 0)
+OSS(OpenSSL_version, void*, (int32_t t), (t), 0)
