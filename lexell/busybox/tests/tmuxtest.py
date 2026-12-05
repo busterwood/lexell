@@ -27,7 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CASES = os.path.join(HERE, 'tmux')
 REF = os.environ.get('BB_REF', os.path.expanduser('~/Work/ref/busybox-dl/busybox'))
 sys.path.insert(0, HERE)
-from difftest import make_links, tree, limit_case, CASE_AS_LIMIT, memcap_scope  # noqa: E402
+from difftest import make_links, tree, limit_case, CASE_AS_LIMIT, memcap_scope, sweep  # noqa: E402
 
 BANNER = re.compile(r'BusyBox v[^\n]* multi-call binary\.')
 
@@ -175,6 +175,7 @@ def main():
                     if args.v:
                         print('pass %s: %s' % (a, c['title']))
     finally:
+        sweep(root + "/")
         shutil.rmtree(root, ignore_errors=True)
     print('%d passed, %d failed, %d skipped' % (npass, nfail, nskip))
     sys.exit(1 if nfail else 0)
