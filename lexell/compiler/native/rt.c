@@ -1133,6 +1133,7 @@ static rt_task* rt_cur = &rt_root;
 static char* rt_stack_top;
 static size_t rt_stack_max;
 static i64 rt_main_tid;         /* a fault on a helper thread (C code, stage C1c) is not ours */
+static int64_t rt_loop_pid;                /* the process the event loop's kernel objects belong to */
 static void rt_segv(int sig, void* si, void* uc) {
     char* a = *(char**)((char*)si + 16);        /* si_addr */
     (void)uc;
@@ -1214,6 +1215,7 @@ void rt_init(int argc, char** argv) {
     rt_vdso_init(argv + argc + 1);
     rt_stack_top = __builtin_frame_address(0);
     rt_main_tid = SYS(186, 0, 0, 0);            /* gettid */
+    rt_loop_pid = SYS(39, 0, 0, 0);              /* getpid: whose event loop this is (proc.afterFork) */
     rt_stack_max = SYS(S_GETRLIMIT, 3, &rl, 0) == 0 && rl.cur != ~0UL ? rl.cur : (size_t)1 << 30;
     SYS(S_SIGALTSTACK, &ss, 0, 0);
     sa.handler = rt_segv;
@@ -3841,8 +3843,10 @@ static int64_t rt_fd_until(int64_t ms, bool cancellable) {
     if (ms > 0 && rt_after(ms) < at) at = rt_after(ms);
     return at;
 }
+static void rt_fork_check(void);
 int64_t lxllib_fd_wait(int64_t fd, int64_t dir, int64_t ms, bool cancellable, const char* w) {
     rt_nopark(w);
+    rt_fork_check();
     if (cancellable && rt_cur->cancelled) return 1;
     if ((cancellable && rt_expired()) || ms == 0) return 3;
     i64 e = rt_fd_room(fd);
@@ -4071,7 +4075,9 @@ static uint64_t rt_sig_pending;
 typedef struct rt_sigw rt_sigw;
 struct rt_sigw { rt_task* t; uint64_t mask; int got; rt_sigw* next; };
 static rt_sigw* rt_sigws;
+static void rt_fork_check(void);
 int64_t lxllib_sig_watch(int64_t mask) {
+    rt_fork_check();
     uint64_t m = rt_sig_watched | (uint64_t)mask;
     if (m == rt_sig_watched) return 0;
     i64 e = rt_fd_room(0);
@@ -4202,8 +4208,7 @@ void* lxllib_creg_enter(int64_t mask) {
 int64_t lxllib_creg_leave(void* p) {
     rt_creg* r = p;
     for (rt_creg** q = &rt_cregs; *q; q = &(*q)->outer)
-        if (*q == r) { *q = r->outer; break; }
-    rt_nsig--;
+        if (*q == r) { *q = r->outer; rt_nsig--; break; }   /* not there after proc.afterFork */
     int s = r->sig;
     if (r->set && r->t->rcancel) { r->t->cancelled = false; r->t->rcancel = false; }
     rt_free(r);
@@ -4231,6 +4236,7 @@ int64_t lxllib_sig_try(int64_t mask) {
 }
 /* Stops watching signal s and gives it disposition h (0 SIG_DFL, 1 SIG_IGN). */
 int64_t lxllib_sig_disp(int64_t s, int64_t h) {
+    rt_fork_check();
     if (s < 1 || s > 64) return -22;
     uint64_t b = K_SIG(s);
     struct k_sigaction sa = {0};
@@ -4262,10 +4268,54 @@ __attribute__((noreturn)) void lxllib_sig_die(int64_t s) {
     rt_sig_raise((int)s);
     rt_quit(128 + (int)s);
 }
+/* proc.afterFork: in a child the program forked itself (fork() from C), the event loop's kernel
+   objects (the epoll set, the signalfd, the ring, the pool's eventfd) are still the parent's:
+   changing them would change the parent's. The child closes its copies and starts afresh, without
+   touching anything shared: no descriptor is registered any more (a socket is put in the new set
+   at its next wait), the helper threads do not exist in the child, and no signal is bound or
+   watched (the watched ones get their default action and are unblocked, as exec would do to C's
+   handled signals). The signal calls and io.poll do it themselves when they find a new pid. */
+void lxllib_after_fork(void) {
+    rt_loop_pid = SYS(S_GETPID, 0, 0, 0);
+    rt_main_tid = SYS(S_GETTID, 0, 0, 0);
+    if (rt_epfd >= 0) { SYS(S_CLOSE, rt_epfd, 0, 0); rt_epfd = -1; }
+    if (rt_ring >= 0) { SYS(S_CLOSE, rt_ring, 0, 0); rt_ring = -1; }
+    rt_uring = -1;
+    if (rt_sigfd >= 0) { SYS(S_CLOSE, rt_sigfd, 0, 0); rt_sigfd = -1; }
+    if (rt_pool_efd >= 0) { SYS(S_CLOSE, rt_pool_efd, 0, 0); rt_pool_efd = -1; }
+    for (int64_t fd = 0; fd < rt_nfds; fd++) {
+        rt_fdw* f = &rt_fds[fd];
+        if (f->reg == 1) f->lazy = 1;
+        f->reg = 0; f->ur = 0;
+        f->rd = f->wr = f->hup = 0;
+    }
+    rt_nreg = 0;
+    rt_npool = 0; rt_njobs = 0; rt_pool_lk = 0; rt_pool_idle = 0;
+    rt_jq = rt_jq_tail = rt_jdone = 0;
+    uint64_t w = rt_sig_watched;
+    for (int s = 1; s <= 64; s++)
+        if (w & K_SIG(s)) {
+            struct k_sigaction sa = {0};
+            SYS4(S_RT_SIGACTION, s, &sa, 0, 8);                      /* SIG_DFL */
+        }
+    SYS4(S_RT_SIGPROCMASK, 1, &w, 0, 8);                             /* SIG_UNBLOCK */
+    rt_sig_watched = rt_sig_pending = rt_sig_root = rt_sig_inbox = 0;
+    rt_sigws = 0;
+    rt_cregs = 0;
+    rt_nsig = 0;
+}
+static void rt_fork_check(void) {
+    if (SYS(S_GETPID, 0, 0, 0) != rt_loop_pid) lxllib_after_fork();
+}
 /* proc.adopt: a pidfd for a child this program forked itself (close-on-exec), or -errno. */
 int64_t lxllib_pidfd_open(int64_t pid) { return SYS(434, pid, 0, 0); }
 /* proc.prepareExec: in a forked child before exec, no signal blocked (exec keeps the mask). */
 void lxllib_sig_prepare_exec(void) {
+    for (int s = 1; s <= 64; s++)                                    /* watched = handled: SIG_DFL at exec */
+        if (rt_sig_watched & K_SIG(s)) {
+            struct k_sigaction sa = {0};
+            SYS4(S_RT_SIGACTION, s, &sa, 0, 8);
+        }
     uint64_t none = 0;
     SYS4(S_RT_SIGPROCMASK, 2, &none, 0, 8);                          /* SIG_SETMASK */
 }
@@ -4275,6 +4325,7 @@ void lxllib_sig_prepare_exec(void) {
    or -errno. A descriptor may have one waiting task at a time. */
 int64_t lxllib_poll(int64_t* fds, int64_t n, int64_t ms, int64_t sigmask, int64_t* sig, const char* w) {
     rt_nopark(w);
+    rt_fork_check();
     *sig = 0;
     struct { int fd; short ev, rev; } pf[64];
     if (n > 64) return -22;
@@ -4382,6 +4433,7 @@ int64_t lxllib_proc_fork(void) {
     }
     if (p == 0) {
         rt_main_tid = SYS(S_GETTID, 0, 0, 0);
+        rt_loop_pid = SYS(S_GETPID, 0, 0, 0);
         rt_worker_parent = parent;
         rt_worker_base = rt_live;
         if (rt_epfd >= 0) { SYS(S_CLOSE, rt_epfd, 0, 0); rt_epfd = -1; }
@@ -4568,7 +4620,8 @@ int64_t lxllib_proc_spawn(const uint8_t* blob, int64_t argc, int64_t envc, int64
             uint64_t none = 0;
             SYS4(S_RT_SIGPROCMASK, 2, &none, 0, 8);
             struct k_sigaction sa = {0};
-            for (int s = 1; s <= 64; s++) if (s != 9 && s != 19) SYS4(S_RT_SIGACTION, s, &sa, 0, 8);
+            /* the watched signals (C's handled ones) to their default; ignored ones stay ignored */
+            for (int s = 1; s <= 64; s++) if (rt_sig_watched & K_SIG(s)) SYS4(S_RT_SIGACTION, s, &sa, 0, 8);
             i64 e = 0;
             if ((modes >> 13) & 1) e = SYS(S_SETPGID, 0, 0, 0);
             for (int i = 0; i < 3 && e >= 0; i++) if (cfd[i] >= 0) e = SYS(S_DUP2, cfd[i], i, 0);
