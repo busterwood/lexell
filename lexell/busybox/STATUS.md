@@ -15,11 +15,13 @@
 | paste | coreutils/paste.c | 7/7 | 32/32 |  |
 | printf | coreutils/printf.c | 25/25 | 70/70 |  |
 | seq | coreutils/seq.c | 25/25 | 44/44 |  |
+| shuf | coreutils/shuf.c |  | 29/29 |  |
 | sort | coreutils/sort.c | 26/26 | 80/80 |  |
 | tac | coreutils/tac.c |  | 19/19 |  |
 | tail | coreutils/tail.c | 4/4 | 62/62 | 4/4 |
 | tr | coreutils/tr.c | 11/11 | 60/60 |  |
 | true | coreutils/true.c | 2/2 | 1/1 | |
+| tsort | coreutils/tsort.c | 20/20 | 28/28 |  |
 | unexpand | coreutils/expand.c | 24/24 |  |  |
 | uniq | coreutils/uniq.c | 14/14 | 38/38 |  |
 | wc | coreutils/wc.c | 5/5 | 40/40 |  |
