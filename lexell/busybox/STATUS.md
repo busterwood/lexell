@@ -78,6 +78,7 @@
 | sha512sum | coreutils/md5_sha1_sum.c | 2/2 | 28/28 |  |
 | shuf | coreutils/shuf.c |  | 29/29 |  |
 | sleep | coreutils/sleep.c |  | 31/31 | 4/4 |
+| smemcap | procps/smemcap.c |  | 10/10 |  |
 | sort | coreutils/sort.c | 26/26 | 80/80 |  |
 | strings | miscutils/strings.c | 1/1 | 36/36 | |
 | sum | coreutils/sum.c | 3/3 | 18/18 |  |
