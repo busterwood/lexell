@@ -64,7 +64,7 @@ if sig != 0 { resetTerm(&g); bb.killMyselfWithSig(sig) }   // sig_catcher
 | nsenter, unshare | busybox | kill_myself_with_sig after child | **done**: `adopt(pid).wait()`, `killMyselfWithSig` of the child's signal; child `afterFork` + `prepareExec` | re-raise via exit-status rule |
 | mkfs.minix | J | ALRM progress | ? | `task.sleep`/deadline |
 | crond | J | HUP SIG_IGN | ? | `task.ignore` |
-| syslogd, klogd, logread | J | INT/TERM/QUIT stop, HUP reopen, record_signo | ? | `cancelOn` + inbox HUP |
+| syslogd, klogd, logread | J | INT/TERM/QUIT stop, HUP reopen, record_signo | **done**: `cancelOn` (syslogd TERM/INT, klogd and logread the fatal signals), `io.poll`/`task.sleep` waits, `killMyselfWithSig`; syslogd HUP `task.ignore` (no reopen in the C) | `cancelOn` + inbox HUP |
 | runsv, runsvdir, svlogd | J | CHLD, TERM, HUP, USR1/2, CONT, ALRM; sig_block | **done**: children adopted (pidfds in `io.poll`), TERM/HUP/ALRM an inbox read by the poll, `prepareExec` in children | (P) |
 | fsck | J | INT/TERM cancel, USR1 progress | ? | `cancellable` + inbox |
 | less, more | E | WINCH, kill_myself; TSTP | signalDisp + kill self | tty guard, `cancelOn`, inbox WINCH/TSTP |
@@ -83,3 +83,28 @@ if sig != 0 { resetTerm(&g); bb.killMyselfWithSig(sig) }   // sig_catcher
 | cttyhack | I | none | | |
 
 "?" means the applet is in progress on that branch.
+
+## Notes from the rollout (P, 2026-12-05)
+
+- **Runtime descriptors on 0-2.** The runtime's signalfd and epoll fd are
+  opened lazily with the lowest free number. When an applet starts with fd 0
+  or 1 closed (`dd <&-`), the first inbox or cancelOn takes it, and the
+  applet's own "Bad file descriptor" errors change. dd skips its USR1 inbox
+  then (USR1 keeps its default action). Runtime fix wanted: open those
+  descriptors at 3 or above (F_DUPFD_CLOEXEC 3).
+- **Like-for-like where the plan said otherwise.** syslogd and klogd have no
+  HUP reopen: syslogd ignores HUP, klogd dies of it (BB_FATAL_SIGS). crond
+  ignores nothing (its signal(SIGHUP, SIG_IGN) is commented out). script has
+  no WINCH handling (a TODO in the C). vi catches no fatal signal: TERM or HUP
+  kill it with the terminal left raw, as the C does. vi stops itself with
+  SIGSTOP (raise(SIGSTOP) in tstp_handler), not `task.stopSelf` (SIGTSTP),
+  so the shell reports the stop the same way.
+- **Not tested, reference unusable.** bc sent SIGINT (not typed ^C) while it
+  waits at its prompt: the reference spins at 100% CPU with no output.
+- **Not tested, needs privileges or time.** klogd's signal path needs
+  CAP_SYSLOG (klogctl); mkfs.minix's 5 s progress needs a block check longer
+  than 5 s.
+- **Small windows.** hexedit: a fatal signal outside the wait for a key ends
+  the C with status 0 (its handler feeds CTRL-X); the port dies of the signal
+  there. vi: SIGINT restarts the command loop after the current command; the
+  C's siglongjmp can cut a long command short.

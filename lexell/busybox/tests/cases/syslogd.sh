@@ -2,15 +2,17 @@
 # IPC namespace with a private /dev (null, zero, urandom, tty) and an empty /var/run (so syslogd's /dev/log,
 # pidfile and its SysV shared memory/semaphores are private to the case). Times are masked by ts(), pids and
 # build dates by the sed expressions; the host name is the same on both sides.
+# The case works in a scratch directory of its own (its files carry times and pids): what it shows is
+# its output.
 ns() {
   local t; t=$(mktemp -d)
-  mkdir "$t/dev"; for n in null zero urandom tty; do : > "$t/dev/$n"; done
+  mkdir "$t/dev" "$t/w"; for n in null zero urandom tty; do : > "$t/dev/$n"; done
   NSCRIPT="$PRE
 $1" NSDIR="$t" BB_LINKS="$BB_LINKS" unshare -rmipf --mount-proc${NETNS:+ -n} sh -c '
     for n in null zero urandom tty; do mount --bind /dev/$n $NSDIR/dev/$n; done
     mount --rbind $NSDIR/dev /dev; mount -t tmpfs none /var/run
     [ -n "$NETNS" ] && ip link set lo up
-    eval "$NSCRIPT"' 2>&1
+    cd $NSDIR/w; eval "$NSCRIPT"; r=$?; cd /; rm -rf $NSDIR/w; exit $r' 2>&1
   local rc=$?; rm -rf "$t"; return $rc
 }
 PRE='
@@ -42,7 +44,7 @@ while time.time()<end:
 '
 ## syslogd logs to a file and exits on TERM
 ns '
-bb syslogd -n -O out & p=$!
+"$BB_LINKS"/syslogd -n -O out & p=$!
 up
 bb logger hello
 bb logger -p daemon.err -t tg "two words"
@@ -53,7 +55,7 @@ ls /var/run | wc -l
 '
 ## syslogd -S makes smaller output
 ns '
-bb syslogd -n -S -O out & p=$!
+"$BB_LINKS"/syslogd -n -S -O out & p=$!
 up
 bb logger small
 sync out
@@ -62,7 +64,7 @@ ts < out
 '
 ## syslogd -t strips client timestamps
 ns '
-bb syslogd -n -t -O out & p=$!
+"$BB_LINKS"/syslogd -n -t -O out & p=$!
 up
 send "<14>Jan 18 00:11:22 old stamp" "<14>no stamp"
 sync out
@@ -71,7 +73,7 @@ ts < out
 '
 ## syslogd keeps client timestamps otherwise
 ns '
-bb syslogd -n -O out & p=$!
+"$BB_LINKS"/syslogd -n -O out & p=$!
 up
 send "<14>Jan 18 00:11:22 old stamp" "<14>Jan 18 00:11:2x bad stamp" "<14>Jan  8 00:11:22 padded" "Jan 18 00:11:22 no prio"
 sync out
@@ -80,7 +82,7 @@ cat out | sed -E "s/^[A-Z][a-z]{2} [ 0-9][0-9] [0-9:]{8}/TS/;s/^TS //" | head -0
 '
 ## syslogd -l limits the priority [timeout=30]
 ns '
-for l in 1 4 5 8; do bb syslogd -n -l $l -O out$l & p=$!
+for l in 1 4 5 8; do "$BB_LINKS"/syslogd -n -l $l -O out$l & p=$!
 up
 send "<8>emerg" "<9>alert" "<10>crit" "<11>err" "<12>warn" "<13>notice" "<14>info" "<15>debug"
 sync out$l
@@ -90,7 +92,7 @@ echo "l=$l"; ts < out$l | cut -d" " -f3-; done
 '
 ## syslogd -D drops duplicates
 ns '
-bb syslogd -n -D -O out & p=$!
+"$BB_LINKS"/syslogd -n -D -O out & p=$!
 up
 send "<14>a" "<14>a" "<14>a" "<14>b" "<14>a" "<14>a"
 sync out
@@ -99,7 +101,7 @@ ts < out | cut -d" " -f3-
 '
 ## syslogd without -D keeps duplicates
 ns '
-bb syslogd -n -O out & p=$!
+"$BB_LINKS"/syslogd -n -O out & p=$!
 up
 send "<14>a" "<14>a"
 sync out
@@ -108,7 +110,7 @@ ts < out | cut -d" " -f3-
 '
 ## syslogd parses the priority prefix
 ns '
-bb syslogd -n -O out & p=$!
+"$BB_LINKS"/syslogd -n -O out & p=$!
 up
 send "<5>kern.notice" "<13>user" "<14>x" "<abc>junk" "<>empty" "<9999>big" "<5 >space" "<-1>neg" "<+5>plus" "<005>zeros" "<4294967295>max" "<4294967296>over" "<12" "no prefix" "<7>>"
 sync out
@@ -117,7 +119,7 @@ ts < out | cut -d" " -f3- | grep -v SYNC
 '
 ## syslogd escapes control characters
 ns '
-bb syslogd -n -O out & p=$!
+"$BB_LINKS"/syslogd -n -O out & p=$!
 up
 send "<14>a\x01b\x1fc\x7fd\ne\tf\rg" "<14>caf\xc3\xa9"
 sync out
@@ -126,7 +128,7 @@ ts < out | cut -d" " -f3- | cat -v | grep -v SYNC
 '
 ## syslogd splits a datagram at NUL bytes
 ns '
-bb syslogd -n -O out & p=$!
+"$BB_LINKS"/syslogd -n -O out & p=$!
 up
 send "<14>a\x00b\x00\x00c\x00" "<14>trail\n\x00\n"
 sync out
@@ -135,7 +137,7 @@ ts < out | cut -d" " -f3- | grep -v SYNC
 '
 ## syslogd cuts long messages at 255 bytes
 ns '
-bb syslogd -n -O out & p=$!
+"$BB_LINKS"/syslogd -n -O out & p=$!
 up
 python3 -c "
 import socket
@@ -148,7 +150,7 @@ ts < out | awk "{print length(\$0)}" | sort -n | uniq -c
 '
 ## syslogd facility.priority names
 ns '
-bb syslogd -n -O out & p=$!
+"$BB_LINKS"/syslogd -n -O out & p=$!
 up
 for f in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 100; do send "<$((f*8+3))>f$f"; done
 sync out
@@ -157,7 +159,7 @@ ts < out | cut -d" " -f3- | grep -v SYNC | cut -c1-20
 '
 ## syslogd -O - writes to standard output
 ns '
-bb syslogd -n -O - > stdout.txt & p=$!
+"$BB_LINKS"/syslogd -n -O - > stdout.txt & p=$!
 up
 bb logger hi
 sync stdout.txt
@@ -167,7 +169,7 @@ ts < stdout.txt
 ## syslogd rotates the log file
 ns '
 big=$(head -c 200 /dev/zero | tr "\0" z)
-bb syslogd -n -O out -s 1 -b 3 & p=$!
+"$BB_LINKS"/syslogd -n -O out -s 1 -b 3 & p=$!
 up
 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do send "<14>msg $i $big"; done
 sync out
@@ -177,7 +179,7 @@ for f in out out.0 out.1 out.2 out.3; do [ -f $f ] && echo "$f: $(wc -l < $f) li
 ## syslogd -b 0 purges instead of rotating
 ns '
 big=$(head -c 200 /dev/zero | tr "\0" z)
-bb syslogd -n -O out -s 1 -b 0 & p=$!
+"$BB_LINKS"/syslogd -n -O out -s 1 -b 0 & p=$!
 up
 for i in 1 2 3 4 5 6 7 8 9 10; do send "<14>msg $i $big"; done
 sync out
@@ -187,7 +189,7 @@ ls out*; wc -l < out
 ## syslogd -s 0 never rotates
 ns '
 big=$(head -c 200 /dev/zero | tr "\0" z)
-bb syslogd -n -O out -s 0 & p=$!
+"$BB_LINKS"/syslogd -n -O out -s 0 & p=$!
 up
 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do send "<14>msg $i $big"; done
 sync out
@@ -212,7 +214,7 @@ bb syslogd -n -R 2>&1 | head -2
 '
 ## syslogd -m is accepted
 ns '
-bb syslogd -n -m 5 -O out & p=$!
+"$BB_LINKS"/syslogd -n -m 5 -O out & p=$!
 up
 sync out
 stop $p
@@ -220,13 +222,13 @@ ts < out | cut -d" " -f3-
 '
 ## syslogd unwritable log file falls back to standard error
 ns '
-bb syslogd -n -O /nonexistent/dir/out 2>err.txt & p=$!
+"$BB_LINKS"/syslogd -n -O /nonexistent/dir/out 2>err.txt & p=$!
 up
 bb logger "to stderr"
 sleep 0.3
 stop $p
 ts < err.txt
-bb syslogd -n -O /tmp 2>err2.txt & p=$!
+"$BB_LINKS"/syslogd -n -O /tmp 2>err2.txt & p=$!
 up
 bb logger "to stderr 2"
 sleep 0.3
@@ -235,7 +237,7 @@ ts < err2.txt
 '
 ## syslogd -O to /dev/null
 ns '
-bb syslogd -n -O /dev/null & p=$!
+"$BB_LINKS"/syslogd -n -O /dev/null & p=$!
 up
 bb logger x
 sleep 0.2
@@ -243,14 +245,14 @@ stop $p; ls /var/run | wc -l
 '
 ## syslogd exits on INT
 ns '
-bb syslogd -n -O out & p=$!
+"$BB_LINKS"/syslogd -n -O out & p=$!
 up
 kill -INT $p; wait $p; echo rc=$?
 ts < out
 '
 ## syslogd ignores HUP and keeps running
 ns '
-bb syslogd -n -O out & p=$!
+"$BB_LINKS"/syslogd -n -O out & p=$!
 up
 kill -HUP $p; sleep 0.2
 bb logger after-hup
@@ -260,10 +262,10 @@ ts < out | cut -d" " -f3- | grep -v SYNC
 '
 ## syslogd replaces an existing /dev/log socket
 ns '
-bb syslogd -n -O o1 & p1=$!
+"$BB_LINKS"/syslogd -n -O o1 & p1=$!
 up
 rm /var/run/syslogd.pid
-bb syslogd -n -O o2 & p2=$!
+"$BB_LINKS"/syslogd -n -O o2 & p2=$!
 up
 bb logger who
 sync o2
@@ -273,7 +275,7 @@ grep -c "who" o1 o2; ls -l /dev/log | cut -c1-10
 ## syslogd follows a /dev/log symlink
 ns '
 rm /dev/log; ln -s $PWD/mylog /dev/log
-bb syslogd -n -O out & p=$!
+"$BB_LINKS"/syslogd -n -O out & p=$!
 up
 ls -l /dev/log | sed "s/.*-> //;s#$PWD#PWD#"
 ls -l mylog | cut -c1-10
@@ -316,7 +318,7 @@ local0.!err                     l0.log
 daemon.!=err                    dae.log
 user.*                          out
 CF
-bb syslogd -n -f conf -O out & p=$!
+"$BB_LINKS"/syslogd -n -f conf -O out & p=$!
 up
 for m in 5 6 13 14 11 12 22 23 30 28 31 38 36 52 50 58 83 82 128 130 131 133 134 136; do send "<$m>m$m"; done
 sync out
@@ -343,7 +345,7 @@ bad "kern.*   f \\
 ## syslogd config: one file in several rules
 ns '
 printf "kern.* shared\nmail.* shared\nuser.* out4\n" > c4
-bb syslogd -n -f c4 -O out4 & p=$!
+"$BB_LINKS"/syslogd -n -f c4 -O out4 & p=$!
 up
 send "<1>k" "<17>m" "<9>u"
 sync out4
@@ -353,7 +355,7 @@ for f in shared out4; do echo "--- $f"; sed -E "s/^[A-Z][a-z]{2} [ 0-9][0-9] [0-
 ## syslogd config: messages matching no rule go to the default file
 ns '
 printf "kern.* k.log\n" > c5
-bb syslogd -n -f c5 -O out5 & p=$!
+"$BB_LINKS"/syslogd -n -f c5 -O out5 & p=$!
 up
 send "<1>user.alert" "<0>kern.emerg"
 sync out5
@@ -373,14 +375,14 @@ while time.time()<end:
         except socket.timeout: pass
 " > rcv.out &
 sleep 0.5
-bb syslogd -n -R 127.0.0.1:5514 -O loc1 & p=$!
+"$BB_LINKS"/syslogd -n -R 127.0.0.1:5514 -O loc1 & p=$!
 up
 send "<14>to remote" "plain" "<13>dup" "<13>dup"
 sleep 0.5
 stop $p
 ls loc1 2>&1 | head -1
 rm /var/run/syslogd.pid
-bb syslogd -n -R 127.0.0.1:5514 -R 127.0.0.1 -L -O loc2 & p=$!
+"$BB_LINKS"/syslogd -n -R 127.0.0.1:5514 -R 127.0.0.1 -L -O loc2 & p=$!
 up
 send "<14>both"
 sync loc2
@@ -393,11 +395,47 @@ sort rcv.out | grep -v SYNCMARK
 NETNS=1 ns '
 for a in nonexistent.invalid "[::1" "[::1]x" "1.2.3.4:99999" "1.2.3.4:" "1.2.3.4:x"; do
   echo "== $a"
-  bb syslogd -n -R "$a" -O out & p=$!
+  "$BB_LINKS"/syslogd -n -R "$a" -O out & p=$!
   up
   send "<14>msg"
   sleep 0.3
   stop $p
   rm /var/run/syslogd.pid
 done
+'
+## syslogd TERM removes the pidfile and the -C shared buffer
+ns '
+"$BB_LINKS"/syslogd -n -C & p=$!
+up
+bb logger hello
+sleep 0.3
+bb logread | cut -d" " -f3-
+wc -l < /proc/sysvipc/shm; wc -l < /proc/sysvipc/sem
+kill -TERM $p; wait $p; echo rc=$?
+ls /var/run | wc -l
+wc -l < /proc/sysvipc/shm; wc -l < /proc/sysvipc/sem
+bb logread; echo rc=$?
+'
+## syslogd dies of the signals it does not catch, leaving its pidfile
+ns '
+"$BB_LINKS"/syslogd -n -O out & p=$!
+up
+kill -USR1 $p; wait $p; echo rc=$?
+ls /var/run
+rm -f /var/run/syslogd.pid
+"$BB_LINKS"/syslogd -n -O out2 & p=$!
+up
+kill -ALRM $p; wait $p; echo rc=$?
+ts < out | cut -d" " -f3-
+'
+## syslogd INT while messages keep coming [timeout=20]
+ns '
+"$BB_LINKS"/syslogd -n -O out & p=$!
+up
+( for i in $(seq 300); do bb logger -t flood "m $i"; done ) 2>/dev/null &
+sleep 0.3
+kill -INT $p; wait $p; echo rc=$?
+wait
+ls /var/run | wc -l
+tail -1 out | cut -d" " -f3-
 '

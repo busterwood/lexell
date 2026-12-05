@@ -2,15 +2,17 @@
 # IPC namespace with a private /dev (null, zero, urandom, tty) and an empty /var/run (so syslogd's /dev/log,
 # pidfile and its SysV shared memory/semaphores are private to the case). Times are masked by ts(), pids and
 # build dates by the sed expressions; the host name is the same on both sides.
+# The case works in a scratch directory of its own (its files carry times and pids): what it shows is
+# its output.
 ns() {
   local t; t=$(mktemp -d)
-  mkdir "$t/dev"; for n in null zero urandom tty; do : > "$t/dev/$n"; done
+  mkdir "$t/dev" "$t/w"; for n in null zero urandom tty; do : > "$t/dev/$n"; done
   NSCRIPT="$PRE
 $1" NSDIR="$t" BB_LINKS="$BB_LINKS" unshare -rmipf --mount-proc${NETNS:+ -n} sh -c '
     for n in null zero urandom tty; do mount --bind /dev/$n $NSDIR/dev/$n; done
     mount --rbind $NSDIR/dev /dev; mount -t tmpfs none /var/run
     [ -n "$NETNS" ] && ip link set lo up
-    eval "$NSCRIPT"' 2>&1
+    cd $NSDIR/w; eval "$NSCRIPT"; r=$?; cd /; rm -rf $NSDIR/w; exit $r' 2>&1
   local rc=$?; rm -rf "$t"; return $rc
 }
 PRE='
@@ -48,7 +50,7 @@ bb logread -F; echo rc=$?
 '
 ## logread shows the messages syslogd -C kept
 ns '
-bb syslogd -n -C & p=$!
+"$BB_LINKS"/syslogd -n -C & p=$!
 up
 bb logger hello
 bb logger -p daemon.err -t tg two
@@ -61,7 +63,7 @@ bb logread; echo rc=$?
 '
 ## logread -F dumps and follows [timeout=30]
 ns '
-bb syslogd -n -C & p=$!
+"$BB_LINKS"/syslogd -n -C & p=$!
 up
 bb logger one
 sleep 0.2
@@ -74,7 +76,7 @@ stop $p
 '
 ## logread -f only shows new messages [timeout=30]
 ns '
-bb syslogd -n -C & p=$!
+"$BB_LINKS"/syslogd -n -C & p=$!
 up
 bb logger old
 sleep 0.2
@@ -87,7 +89,7 @@ stop $p
 '
 ## logread with a small circular buffer that wraps
 ns '
-bb syslogd -n -C4 & p=$!
+"$BB_LINKS"/syslogd -n -C4 & p=$!
 up
 for i in $(seq 1 60); do bb logger -t w "message number $i $(head -c $((i*3)) /dev/zero | tr "\0" q)"; done
 sleep 0.3
@@ -98,7 +100,7 @@ stop $p
 '
 ## logread with messages longer than the buffer share
 ns '
-bb syslogd -n -C4 & p=$!
+"$BB_LINKS"/syslogd -n -C4 & p=$!
 up
 for i in 1 2 3; do bb logger -t big "$(head -c 250 /dev/zero | tr "\0" z)"; done
 python3 -c "
@@ -113,7 +115,7 @@ stop $p
 '
 ## logread with an empty buffer
 ns '
-bb syslogd -n -C -l 1 & p=$!
+"$BB_LINKS"/syslogd -n -C -l 1 & p=$!
 up
 timeout 3 $BB_LINKS/logread; echo rc=$?
 timeout 2 $BB_LINKS/logread -F; echo rc=$?
@@ -121,7 +123,7 @@ stop $p
 '
 ## logread shows -C size in kilobytes
 ns '
-bb syslogd -n -C8 & p=$!
+"$BB_LINKS"/syslogd -n -C8 & p=$!
 up
 for i in $(seq 1 30); do bb logger -t sz "$(head -c 300 /dev/zero | tr "\0" y)"; done
 sleep 0.3
@@ -132,4 +134,32 @@ stop $p
 ns '
 bb logread -x 2>&1 | head -3; echo rc=${PIPESTATUS[0]}
 bb logread --help 2>&1 | head -7
+'
+## logread -f dies of the fatal signals [timeout=30]
+ns '
+"$BB_LINKS"/syslogd -n -C & p=$!
+up
+bb logger one
+for s in HUP INT TERM USR1 QUIT; do
+  "$BB_LINKS"/logread -f > f.$s & q=$!
+  sleep 0.3
+  kill -$s $q; wait $q; echo "$s rc=$?"
+  cut -d" " -f3- f.$s
+done
+stop $p
+'
+## logread -f into a closed pipe dies of SIGPIPE [timeout=30]
+ns '
+"$BB_LINKS"/syslogd -n -C & p=$!
+up
+bb logger one
+( bb logread -f | head -c 3; echo; echo "rc=${PIPESTATUS[0]}" > rc ) &
+sleep 0.5
+bb logger two
+bb logger three
+sleep 1.5
+bb logger four
+for i in $(seq 60); do [ -s rc ] && break; sleep 0.1; done
+cat rc
+stop $p
 '

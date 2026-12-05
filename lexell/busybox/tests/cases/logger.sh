@@ -2,15 +2,17 @@
 # IPC namespace with a private /dev (null, zero, urandom, tty) and an empty /var/run (so syslogd's /dev/log,
 # pidfile and its SysV shared memory/semaphores are private to the case). Times are masked by ts(), pids and
 # build dates by the sed expressions; the host name is the same on both sides.
+# The case works in a scratch directory of its own (its files carry times and pids): what it shows is
+# its output.
 ns() {
   local t; t=$(mktemp -d)
-  mkdir "$t/dev"; for n in null zero urandom tty; do : > "$t/dev/$n"; done
+  mkdir "$t/dev" "$t/w"; for n in null zero urandom tty; do : > "$t/dev/$n"; done
   NSCRIPT="$PRE
 $1" NSDIR="$t" BB_LINKS="$BB_LINKS" unshare -rmipf --mount-proc${NETNS:+ -n} sh -c '
     for n in null zero urandom tty; do mount --bind /dev/$n $NSDIR/dev/$n; done
     mount --rbind $NSDIR/dev /dev; mount -t tmpfs none /var/run
     [ -n "$NETNS" ] && ip link set lo up
-    eval "$NSCRIPT"' 2>&1
+    cd $NSDIR/w; eval "$NSCRIPT"; r=$?; cd /; rm -rf $NSDIR/w; exit $r' 2>&1
   local rc=$?; rm -rf "$t"; return $rc
 }
 PRE='
