@@ -1,0 +1,519 @@
+// nc: netcat, the 1.10-compatible variant (networking/nc.c including nc_bloaty.c:
+// NC_SERVER, NC_EXTRA, NC_110_COMPAT).
+//
+// C times out connect and accept with SIGALRM and longjmp; here the same waits
+// are done with poll(2) and a deadline, with the same messages and errno.
+// Not ported: the "IP options:" line of -v (IP_OPTIONS), which needs a socket
+// that carries IP options.
+// applet: nc
+
+import "../libbb/bb"
+import "../libbb/bb_get_servport_by_name"
+import "../libbb/executable"
+import "../libbb/getopt"
+import "../libbb/num"
+import "../libbb/sys"
+import "../libbb/time"
+import "../libbb/udp_io"
+import "../libbb/xconnect"
+import "../libbb/xio"
+
+extern "c" fn ncSignal(sig: i32, h: extern fn(i32)): ptr as "signal"
+
+const SLEAZE_PORT: int = 31337      // for UDP-scan RTT trick
+const BIGSIZ: int = 8192
+const NETFD: int = 3
+const OFD: int = 4
+
+const OPT_n: int = 1
+const OPT_p: int = 2
+const OPT_s: int = 4
+const OPT_u: int = 8
+const OPT_b: int = 16
+const OPT_v: int = 32
+const OPT_w: int = 64
+const OPT_l: int = 128
+const OPT_k: int = 256
+const OPT_i: int = 512
+const OPT_o: int = 1024
+const OPT_z: int = 2048
+
+var O_VERBOSE: int = 0
+var O_WAIT: int = 0
+var O_INTERVAL: int = 0
+var WROTE_OUT: int = 0
+var WROTE_NET: int = 0
+var OPTS: int = 0
+
+// ouraddr goes through three states as we progress: 1 - local address before bind (IP/port possibly
+// zero), 2 - local address after bind (port is nonzero), 3 - local address after connect/recv/accept.
+// them is the peer given on the command line (haveThem), remend the actual peer after
+// connect/recv/accept.
+type G = record {
+    our: xconnect.Lsa
+    them: xconnect.Lsa
+    haveThem: bool
+    remend: xconnect.Lsa
+    bufIn: []byte
+    bufNet: []byte
+}
+
+fn hollerError(msg: &str) { if O_VERBOSE > 0 { bb.errorMsg(msg) } }
+fn hollerPerror(msg: &str) { if O_VERBOSE > 0 { bb.perrorMsg(msg) } }
+fn stderrOut(s: &str) { sys.writeStr(2, s) }
+
+// catch: no-brainer interrupt handler
+fn catchSig(sig: i32) {
+    if O_VERBOSE > 1 { stderrOut(sentRecv()) }      // normally we don't care
+    stderrOut("punt!\n")
+    // kill_myself_with_sig
+    sys.signalDisp(int(sig), sys.SIG_DFL)
+    sys.kill(sys.getpid(), int(sig))
+}
+
+fn sentRecv(): str { return "sent " + WROTE_NET.toStr() + ", rcvd " + WROTE_OUT.toStr() + "\n" }
+
+// findline: the inclusive size of the next line of buf[at..at+siz], or siz.
+fn findline(buf: &[byte], at: int, siz: int): int {
+    if siz > BIGSIZ { return 0 }
+    for i in 0..siz { if buf[at + i] == '\n' { return i + 1 } }
+    return siz
+}
+
+// doexec: fiddle all the file descriptors around, and hand off to another prog.
+fn doexec(proggie: &[str]): never {
+    xio.xmoveFd(NETFD, 0)
+    sys.dup2(0, 1)
+    // dup2(0, 2); - do we *really* want this? NO!
+    executable.execvpOrDie(proggie)
+}
+
+// connect_w_timeout: 0, or the errno of the failure (ETIMEDOUT after O_WAIT seconds).
+fn connectWTimeout(g: mut &G, fd: int): int {
+    if O_WAIT == 0 {
+        if sys.connect(fd, &g.them.sa, g.them.len) < 0 { return sys.errno() }
+        return 0
+    }
+    xconnect.ndelayOn(fd)
+    var err = 0
+    if sys.connect(fd, &g.them.sa, g.them.len) < 0 {
+        err = sys.errno()
+        if err == 115 {                        // EINPROGRESS
+            err = 0
+            let ms = if O_WAIT < 2147483647 / 1000 { O_WAIT * 1000 } else { 2147483647 }
+            var deadline = time.monotonicMs() + ms
+            while true {
+                let left = deadline - time.monotonicMs()
+                let r = sys.pollN(&[fd], &[sys.POLLOUT], if left > 0 { left } else { 0 })
+                if r.rc < 0 && sys.errno() == sys.EINTR { continue }
+                if r.rc <= 0 {
+                    err = 110                      // ETIMEDOUT: fake it
+                } else {
+                    match sys.getsockoptInt(fd, sys.SOL_SOCKET, sys.SO_ERROR) {
+                        Some(e) { err = e }
+                        None { err = sys.errno() }
+                    }
+                }
+                break
+            }
+        }
+    }
+    xconnect.ndelayOff(fd)
+    return err
+}
+
+// dolisten: listens for incoming and returns an open connection *from* someplace.
+fn dolisten(g: mut &G, isPersistent: int, proggie: &[str], haveProggie: bool) {
+    if OPTS & OPT_u == 0 { xconnect.xlisten(NETFD, 1) }     // TCP: gotta listen() before we can get
+
+    if O_VERBOSE > 0 {
+        let r = sys.getsockname(NETFD, xconnect.LSA_SIZEOF_SA)
+        g.our = xconnect.lsaFrom(&r.sa, r.len)
+        match xconnect.sockaddr2dotted(&g.our) {
+            Some(a) { stderrOut("listening on " + a + " ...\n") }
+            None {}
+        }
+    }
+    var deadline = if O_WAIT > 0 { time.monotonicMs() + O_WAIT * 1000 } else { -1 }
+
+    if OPTS & OPT_u != 0 {
+        // UDP is a speeeeecial case -- we have to do I/O *and* get the calling
+        // party's particulars all at once, listen() and accept() don't apply.
+        g.remend = xconnect.newLsa(xconnect.LSA_SIZEOF_SA)
+        // If peer address is specified, connect to it
+        if g.haveThem {
+            g.remend = g.them.copy()
+            xconnect.xconnect(NETFD, &g.them)
+        }
+        // peek first packet and remember peer addr
+        if !waitReadable(NETFD, deadline) { bb.errorMsgAndDie("timeout") }
+        let rf = udp_io.recvFromTo(NETFD, mut &g.bufNet, 0, sys.MSG_PEEK, mut &g.our, xconnect.LSA_SIZEOF_SA)
+        if rf.rc < 0 { bb.perrorMsgAndDie("recvfrom") }
+        g.remend = rf.from.copy()
+        if !g.haveThem { xconnect.xconnect(NETFD, &g.remend) }
+    } else {
+        // TCP
+        var rr = -1
+        while true {                                 // another:
+            while true {                             // again:
+                if !waitReadable(NETFD, deadline) { bb.errorMsgAndDie("timeout") }
+                g.remend = xconnect.newLsa(xconnect.LSA_SIZEOF_SA)
+                let a = sys.accept(NETFD, xconnect.LSA_SIZEOF_SA)
+                rr = a.rc
+                if rr < 0 { bb.perrorMsgAndDie("accept") }
+                g.remend = xconnect.lsaFrom(&a.sa, a.len)
+                if g.haveThem {
+                    let svPort = g.remend.port()
+                    let port = g.them.port()
+                    if port == 0 {
+                        // "nc -nl -p LPORT RHOST" (w/o RPORT!): we should accept any remote port
+                        g.remend.setPort(0)               // blot out remote port#
+                    }
+                    var same = true
+                    for i in 0..g.remend.len { if g.remend.sa[i] != g.them.sa[i] { same = false } }
+                    g.remend.setPort(svPort)               // restore
+                    if !same {
+                        // nc 1.10 bails out instead, and its error message is not suppressed by o_verbose
+                        if O_VERBOSE > 0 {
+                            bb.errorMsg("connect from wrong ip/port " + xconnect.sockaddr2dotted(&g.remend).unwrapOr("") + " ignored")
+                        }
+                        sys.close(rr)
+                        continue
+                    }
+                }
+                break
+            }
+            if isPersistent != 0 && haveProggie {
+                // -l -k -e PROG
+                sys.signalDisp(sys.SIGCHLD, sys.SIG_IGN)      // no zombies please
+                bb.flushAll()
+                let pid = sys.fork()
+                if pid < 0 { bb.perrorMsgAndDie("vfork") }
+                if pid != 0 {
+                    // parent: go back and accept more connections
+                    sys.close(rr)
+                    deadline = if O_WAIT > 0 { time.monotonicMs() + O_WAIT * 1000 } else { -1 }
+                    continue
+                }
+                // child
+                sys.signalDisp(sys.SIGCHLD, sys.SIG_DFL)
+            }
+            break
+        }
+        xio.xmoveFd(rr, NETFD)            // dump the old socket, here's our new one
+        // find out what address the connection was *to* on our end
+        let r = sys.getsockname(NETFD, xconnect.LSA_SIZEOF_SA)
+        g.our = xconnect.lsaFrom(&r.sa, r.len)
+    }
+
+    if O_VERBOSE > 0 {
+        // bbox: removed most of it
+        let lcladdr = xconnect.sockaddr2dotted(&g.our).unwrapOr("")
+        let remaddr = xconnect.sockaddr2dotted(&g.remend).unwrapOr("")
+        let remhostname = if OPTS & OPT_n != 0 { remaddr.clone() } else { xconnect.sockaddr2host(&g.remend).unwrapOr("") }
+        stderrOut("connect to " + lcladdr + " from " + remhostname + " (" + remaddr + ")\n")
+    }
+    if haveProggie { doexec(proggie) }
+}
+
+// waitReadable: poll fd for input until the deadline (ms on the monotonic clock, -1 for none).
+fn waitReadable(fd: int, deadline: int): bool {
+    while true {
+        var left = -1
+        if deadline >= 0 {
+            left = deadline - time.monotonicMs()
+            if left < 0 { left = 0 }
+        }
+        let r = sys.pollN(&[fd], &[sys.POLLIN], left)
+        if r.rc < 0 && sys.errno() == sys.EINTR { continue }
+        return r.rc > 0
+    }
+    return false
+}
+
+// udptest: fire a couple of packets at a UDP target port, just to see if it's really there.
+fn udptest(g: mut &G): int {
+    var rr = sys.safeWrite(NETFD, &g.bufIn, 1)
+    if rr != 1 { bb.perrorMsg("udptest first write") }
+    if O_WAIT > 0 {
+        sys.nanosleep(O_WAIT, 0)
+    } else {
+        // use the tcp-ping trick: try connecting to a normally refused port
+        O_WAIT = 5                    // enough that we'll notice??
+        rr = xconnect.xsocket(g.our.family(), sys.SOCK_STREAM, 0)
+        g.them.setPort(SLEAZE_PORT)
+        connectWTimeout(mut &g, rr)
+        sys.close(rr)
+        O_WAIT = 0                    // restore
+    }
+    rr = sys.safeWrite(NETFD, &g.bufIn, 1)
+    return if rr != 1 { 1 } else { 0 }
+}
+
+// oprint: hexdump bytes shoveled either way to the log, in the format
+// D offset       -  - - - --- 16 bytes --- - - -  -     # .... ascii .....
+fn oprint(direction: byte, buf: &[byte], at: int, bcIn: int) {
+    var bc = bcIn
+    if bc == 0 { return }
+    var obc = if direction == '<' { WROTE_OUT } else { WROTE_NET }
+    var p = at
+    var stage: []byte = array(100, byte(0))
+    stage[0] = direction
+    stage[59] = '#'
+    stage[60] = ' '
+    let hex = "0123456789abcdef"
+    while true {
+        var x = 16
+        if bc < 16 {
+            for i in 0..48 { stage[11 + i] = ' ' }
+            x = bc
+        }
+        // sprintf(&stage[1], " %8.8x ", obc)
+        stage[1] = ' '
+        for i in 0..8 { stage[2 + i] = hex[(obc >> (4 * (7 - i))) & 15] }
+        stage[10] = ' '
+        bc -= x
+        obc += x
+        var op = 11
+        var ap = 61
+        while x > 0 {
+            stage[op] = hex[int(buf[p] >> 4)]
+            stage[op + 1] = hex[int(buf[p] & 15)]
+            stage[op + 2] = ' '
+            op += 3
+            if buf[p] > 31 && buf[p] < 127 { stage[ap] = buf[p] } else { stage[ap] = '.' }
+            ap += 1
+            p += 1
+            x -= 1
+        }
+        stage[ap] = '\n'
+        ap += 1
+        xio.xwrite(OFD, &stage[0..ap])
+        if bc == 0 { break }
+    }
+}
+
+// readwrite: handle stdin/stdout/network I/O. Returns what might become our exit status.
+fn readwrite(g: mut &G): int {
+    var zp = 0
+    var np = 0
+    var rzleft = 0
+    var rnleft = 0
+    var netretry = 2
+    var fdsOpen = 2
+    var fds: []int = [0, NETFD]
+    let events: []int = [sys.POLLIN, sys.POLLIN]
+    if O_INTERVAL > 0 { sys.nanosleep(O_INTERVAL, 0) }          // pause *before* sending stuff, too
+
+    // and now the big ol' shoveling loop ...
+    while fdsOpen > 0 {
+        var wretry = 8200               // net-write sanity counter
+        var pollTmoutMs = -1
+        if O_WAIT > 0 {
+            pollTmoutMs = 2147483647
+            if O_WAIT < 2147483647 / 1000 { pollTmoutMs = O_WAIT * 1000 }
+        }
+        let pr = sys.pollN(&fds, &events, pollTmoutMs)
+        var rr = pr.rc
+        if rr < 0 && sys.errno() != sys.EINTR {        // might have gotten ^Zed, etc
+            hollerPerror("poll")
+            sys.close(NETFD)
+            return 1
+        }
+        // if we have a timeout AND stdin is closed AND we haven't heard anything
+        // from the net during that time, assume it's dead and close it too.
+        if rr == 0 {
+            if pr.revents[0] == 0 {
+                netretry -= 1                       // we actually try a coupla times.
+                if netretry == 0 {
+                    if O_VERBOSE > 1 { stderrOut("net timeout\n") }       // normally we don't care
+                    return 0                        // not an error!
+                }
+            }
+        }
+        // Ding!!  Something arrived, go check all the incoming hoppers, net first
+        if pr.revents[1] != 0 {                // net: ding!
+            rr = sys.read(fds[1], mut &g.bufNet, BIGSIZ)
+            if rr <= 0 {
+                if rr < 0 && O_VERBOSE > 1 {
+                    // nc 1.10 doesn't do this
+                    bb.perrorMsg("net read")
+                }
+                fds[1] = -1                        // don't poll for netfd anymore
+                fdsOpen -= 1
+                rzleft = 0                         // can't write anymore: broken pipe
+            } else {
+                rnleft = rr
+                np = 0
+            }
+        }
+        // if we're in "slowly" mode there's probably still stuff in the stdin
+        // buffer, so don't read unless we really need MORE INPUT!  MORE INPUT!
+        if rzleft == 0 && pr.revents[0] != 0 {              // stdin: ding!
+            rr = sys.read(0, mut &g.bufIn, BIGSIZ)
+            if rr <= 0 {                          // at end, or fukt, or ...
+                fds[0] = -1                       // disable stdin
+                // Let peer know we have no more data
+                sys.shutdown(NETFD, sys.SHUT_WR)
+                fdsOpen -= 1
+            } else {
+                rzleft = rr
+                zp = 0
+            }
+        }
+        // shovel: now that we've dingdonged all our thingdings, send off the results.
+        while true {
+            if rnleft > 0 {
+                rr = sys.safeWrite(1, &g.bufNet[np..np + rnleft], rnleft)
+                if rr > 0 {
+                    if OPTS & OPT_o != 0 { oprint('<', &g.bufNet, np, rr) }     // log the stdout
+                    np += rr
+                    rnleft -= rr
+                    WROTE_OUT += rr                  // global count
+                }
+            }
+            if rzleft > 0 {
+                if O_INTERVAL > 0 {                  // in "slowly" mode ??
+                    rr = findline(&g.bufIn, zp, rzleft)
+                } else {
+                    rr = rzleft
+                }
+                rr = sys.safeWrite(NETFD, &g.bufIn[zp..zp + rr], rr)      // one line, or the whole buffer
+                if rr > 0 {
+                    if OPTS & OPT_o != 0 { oprint('>', &g.bufIn, zp, rr) }       // log what got sent
+                    zp += rr
+                    rzleft -= rr
+                    WROTE_NET += rr                  // global count
+                }
+            }
+            if O_INTERVAL > 0 {                      // cycle between slow lines, or ...
+                sys.nanosleep(O_INTERVAL, 0)
+                break                                // ...with hairy loop...
+            }
+            if rzleft > 0 || rnleft > 0 {            // shovel that shit till they ain't
+                wretry -= 1                          // none left, and get another load
+                // net write retries sometimes happen on UDP connections
+                if wretry == 0 {                     // is something hung?
+                    hollerError("too many output retries")
+                    return 1
+                }
+                continue
+            }
+            break
+        }
+    }
+    sys.close(NETFD)
+    return 0
+}
+
+pub fn main(argv: []str): int {
+    var g = G{our: xconnect.newLsa(0), them: xconnect.newLsa(0), haveThem: false, remend: xconnect.newLsa(0),
+        bufIn: array(BIGSIZ, byte(0)), bufNet: array(BIGSIZ, byte(0))}
+    // catch a signal or two for cleanup
+    ncSignal(i32(sys.SIGINT), catchSig)
+    ncSignal(i32(sys.SIGQUIT), catchSig)
+    ncSignal(i32(sys.SIGTERM), catchSig)
+    // and suppress others...
+    sys.signalDisp(23, sys.SIG_IGN)          // SIGURG
+    sys.signalDisp(sys.SIGPIPE, sys.SIG_IGN) // important!
+
+    var args: []str = []
+    var proggie: []str = []
+    var haveProggie = false
+    var i = 0
+    while i < len(argv) {
+        append(mut &args, argv[i].clone())
+        i += 1
+        if i >= len(argv) { break }
+        let a = &argv[i]
+        if a == "-e" {
+            for j in i + 1..len(argv) { append(mut &proggie, argv[j].clone()) }
+            haveProggie = true
+            break
+        }
+        // -<other_opts>e PROG [ARGS] ?   (aboriginal linux uses this form)
+        if len(a) > 0 && a[0] == '-' {
+            var k = 1
+            while k < len(a) && (a[k] == 'n' || a[k] == 'u' || a[k] == 'v' || a[k] == 'l' || a[k] == 'k' || a[k] == 'z') { k += 1 }
+            if k < len(a) && a[k] == 'e' && k + 1 == len(a) {
+                append(mut &args, a[0..k].clone())
+                for j in i + 1..len(argv) { append(mut &proggie, argv[j].clone()) }
+                haveProggie = true
+                break
+            }
+        }
+    }
+    // -g -G -t -r deleted, unimplemented -a deleted too
+    let o = getopt.getopt32(&args, "^np:s:ubvw:+lki:o:z\0?2:vv:ll")
+    OPTS = o.flags
+    O_VERBOSE = o.count('v')
+    var cntL = o.count('l')
+    if OPTS & OPT_w != 0 { O_WAIT = o.num('w') }
+    if OPTS & OPT_i != 0 { O_INTERVAL = int(num.xstrtouRangeSfx(o.arg('i'), 10, 1, 0xffff, &num.NO_SUFFIXES)) }
+    if OPTS & OPT_k != 0 { cntL = 2 }
+    var oLport = 0
+    if OPTS & OPT_p != 0 {            // local source port
+        oLport = bb_get_servport_by_name.lookupPort(o.arg('p'), if OPTS & OPT_u != 0 { "udp" } else { "tcp" })
+    }
+    let rest = &o.argv
+    let proto = if OPTS & OPT_u != 0 { "udp" } else { "tcp" }
+    if len(rest) > 0 {
+        var port = 0
+        if len(rest) > 1 { port = bb_get_servport_by_name.lookupPort(&rest[1], proto) }
+        g.them = xconnect.xhost2sockaddr(&rest[0], port)
+        g.haveThem = true
+    }
+
+    // create & bind network socket
+    var x = if OPTS & OPT_u != 0 { sys.SOCK_DGRAM } else { sys.SOCK_STREAM }
+    if OPTS & OPT_s != 0 {            // local address
+        // if o_lport is still 0, then we will use random port
+        g.our = xconnect.xhost2sockaddr(o.arg('s'), oLport)
+        x = xconnect.xsocket(g.our.family(), x, 0)
+    } else {
+        // We try IPv6, then IPv4, unless addr family is implicitly set by way of remote addr/port spec
+        let s = xconnect.xsocketType(if g.haveThem { g.them.family() } else { sys.AF_UNSPEC }, x)
+        x = s.fd
+        g.our = s.lsa.copy()
+        if oLport != 0 { g.our.setPort(oLport) }
+    }
+    xio.xmoveFd(x, NETFD)
+    xconnect.setsockoptReuseaddr(NETFD)
+    if OPTS & OPT_u != 0 {
+        if OPTS & OPT_b != 0 { xconnect.setsockoptBroadcast(NETFD) }
+        udp_io.socketWantPktinfo(NETFD)
+    }
+    xconnect.xbind(NETFD, &g.our)
+
+    if haveProggie {
+        sys.close(0)                  // won't need stdin
+        OPTS = OPTS & ~OPT_o          // -o with -e is meaningless!
+    }
+    if OPTS & OPT_o != 0 { xio.xmoveFd(xio.xopen3(o.arg('o'), sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC, 0x1b6), OFD) }
+
+    if cntL != 0 {
+        dolisten(mut &g, cntL - 1, &proggie, haveProggie)
+        // dolisten does its own connect reporting
+        x = readwrite(mut &g)               // it even works with UDP!
+    } else {
+        // Outbound connects.  Now we're more picky about args...
+        if !g.haveThem { bb.showUsage() }
+        g.remend = g.them.copy()
+        // (C leaves themdotted uninitialised without -v: glibc prints "(null)" when it is NULL,
+        // and the reference crashes when it is not; we print "(null)")
+        let themdotted = if O_VERBOSE > 0 { xconnect.sockaddr2dotted(&g.them).unwrapOr("") } else { "(null)" }
+        var err = connectWTimeout(mut &g, NETFD)
+        x = if err != 0 { -1 } else { 0 }
+        if OPTS & OPT_z != 0 && x == 0 && OPTS & OPT_u != 0 { x = udptest(mut &g) }          // if UDP scanning...
+        if x == 0 {                       // Yow, are we OPEN YET?!
+            if O_VERBOSE > 0 { stderrOut(rest[0] + " (" + themdotted + ") open\n") }
+            if haveProggie { doexec(&proggie) }          // exec is valid for outbound, too
+            if OPTS & OPT_z == 0 { x = readwrite(mut &g) }
+        } else {                          // connect or udptest wasn't successful
+            x = 1                         // exit status
+            bb.errorMsgErrno(rest[0] + " (" + themdotted + ")", err)
+        }
+    }
+    if O_VERBOSE > 1 { stderrOut(sentRecv()) }         // normally we don't care
+    return x
+}

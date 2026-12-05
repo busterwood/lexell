@@ -1,0 +1,703 @@
+// nslookup: query DNS (networking/nslookup.c, FEATURE_NSLOOKUP_BIG: the version
+// from LEDE/OpenWRT with its own resolver loop, FEATURE_NSLOOKUP_LONG_OPTIONS,
+// FEATURE_IPV6).
+//
+// The C build uses libc's res_mkquery, ns_initparse, ns_parserr and
+// ns_name_uncompress; the DNS message handling here is written out in Lexell
+// with the same rules (names are escaped as glibc's ns_name_ntop does).
+// applet: nslookup
+
+import "../libbb/bb"
+import "../libbb/fgets_c"
+import "../libbb/getopt"
+import "../libbb/num"
+import "../libbb/sys"
+import "../libbb/time"
+import "../libbb/xconnect"
+import "../libbb/xio"
+import "strings"
+
+const T_A: int = 1
+const T_NS: int = 2
+const T_CNAME: int = 5
+const T_SOA: int = 6
+const T_PTR: int = 12
+const T_MX: int = 15
+const T_TXT: int = 16
+const T_AAAA: int = 28
+const T_SRV: int = 33
+const T_ANY: int = 255
+
+const QTYPE_NAMES: []str = ["SOA", "NS", "A", "AAAA", "CNAME", "MX", "TXT", "SRV", "PTR", "ANY"]
+const QTYPE_VALUES: []int = [T_SOA, T_NS, T_A, T_AAAA, T_CNAME, T_MX, T_TXT, T_SRV, T_PTR, T_ANY]
+
+const RCODES: []str = ["NOERROR", "FORMERR", "SERVFAIL", "NXDOMAIN", "NOTIMP", "REFUSED", "YXDOMAIN", "YXRRSET",
+    "NXRRSET", "NOTAUTH", "NOTZONE", "11", "12", "13", "14", "15"]
+
+type Ns = record { name: str; lsa: xconnect.Lsa; replies: int }
+// qlen is 0 once the query is answered; res_mkquery failing (-1) makes it 0xffffffff, as in C.
+type Query = record { name: str; qlen: int; query: []byte }
+
+type G = record {
+    defaultPort: int
+    defaultRetry: int
+    defaultTimeout: int
+    servers: []Ns
+    queries: []Query
+    search: str
+    haveSearch: bool
+    haveSearchDirective: bool
+    exitcode: int
+    debug: bool
+}
+
+// ---------------------------------------------------------------- DNS messages
+
+fn get16(b: &[byte], at: int): int { return (int(b[at]) << 8) | int(b[at + 1]) }
+fn get32(b: &[byte], at: int): int {
+    return (int(b[at]) << 24) | (int(b[at + 1]) << 16) | (int(b[at + 2]) << 8) | int(b[at + 3])
+}
+
+// ns_name_unpack followed by ns_name_ntop: the text of the (compressed) name at msg[src..],
+// and how many bytes it takes there; None on a bad name.
+type Name = value record { pub ok: bool; pub len: int }
+
+fn nameUncompress(msg: &[byte], src: int, out: mut &str): int {
+    let eom = len(msg)
+    var wire: []byte = []
+    var srcp = src
+    var length = -1
+    var checked = 0
+    if srcp < 0 || srcp >= eom { return -1 }
+    while true {
+        let n = int(msg[srcp])
+        srcp += 1
+        if n == 0 { break }
+        let kind = n & 0xc0
+        if kind == 0 {
+            if len(wire) + n + 1 >= 255 || srcp + n >= eom { return -1 }
+            checked += n + 1
+            append(mut &wire, byte(n))
+            for k in 0..n { append(mut &wire, msg[srcp + k]) }
+            srcp += n
+        } else if kind == 0xc0 {
+            if srcp >= eom { return -1 }
+            if length < 0 { length = srcp - src + 1 }
+            srcp = ((n & 0x3f) << 8) | int(msg[srcp])
+            if srcp >= eom { return -1 }
+            checked += 2
+            // Check for loops in the compressed name
+            if checked >= eom { return -1 }
+        } else {
+            return -1
+        }
+    }
+    if length < 0 { length = srcp - src }
+    // ns_name_ntop
+    var dn: []byte = []
+    var cp = 0
+    while true {
+        let n = int(wire[cp])
+        cp += 1
+        if n == 0 { break }
+        if len(dn) > 0 { append(mut &dn, '.') }
+        if len(dn) + n >= 1025 { return -1 }
+        for k in 0..n {
+            let c = wire[cp + k]
+            if c == '"' || c == '.' || c == ';' || c == '\\' || c == '(' || c == ')' || c == '@' || c == '$' {
+                if len(dn) + 1 >= 1025 { return -1 }
+                append(mut &dn, '\\')
+                append(mut &dn, c)
+            } else if c <= 0x20 || c >= 0x7f {
+                if len(dn) + 3 >= 1025 { return -1 }
+                append(mut &dn, '\\')
+                append(mut &dn, byte(48 + int(c) / 100))
+                append(mut &dn, byte(48 + (int(c) % 100) / 10))
+                append(mut &dn, byte(48 + int(c) % 10))
+            } else {
+                append(mut &dn, c)
+            }
+        }
+        cp += n
+    }
+    if len(dn) == 0 { append(mut &dn, '.') }
+    out = strFromBytes(&dn)
+    return length
+}
+
+// ns_skiprr: the size of count records of a section (section 0 has no ttl and rdata), -1 if bad.
+fn skipRr(msg: &[byte], ptr: int, section: int, countIn: int): int {
+    let eom = len(msg)
+    var p = ptr
+    var count = countIn
+    while count > 0 {
+        count -= 1
+        // dn_skipname
+        var r = -1
+        var q = p
+        while q < eom {
+            let c = int(msg[q])
+            if c == 0 {
+                r = q - p + 1
+                break
+            } else if c >= 192 {
+                if q + 1 < eom { r = q - p + 2 }
+                break
+            } else {
+                if eom - q < c + 1 { break }
+                q += c + 1
+            }
+        }
+        if r < 0 { return -1 }
+        if r + 4 > eom - p { return -1 }
+        p += r + 4
+        if section != 0 {
+            if 6 > eom - p { return -1 }
+            p += 4
+            let rl = get16(msg, p)
+            p += 2
+            if rl > eom - p { return -1 }
+            p += rl
+        }
+    }
+    return p - ptr
+}
+
+// A parsed resource record of the answer section.
+type Rr = record { name: str; ty: int; rdlen: int; rdata: int; end: int }
+
+// ns_initparse: the offset of the answer section and the number of answers; -1 if the message is bad.
+fn initparse(msg: &[byte]): Option[[]int] {
+    if len(msg) < 12 { return None }
+    var counts: []int = [get16(msg, 4), get16(msg, 6), get16(msg, 8), get16(msg, 10)]
+    var p = 12
+    var starts: []int = [0, 0, 0, 0]
+    for i in 0..4 {
+        if counts[i] != 0 {
+            starts[i] = p
+            let r = skipRr(msg, p, i, counts[i])
+            if r < 0 { return None }
+            p += r
+        }
+    }
+    if p != len(msg) { return None }
+    return Some([starts[1], counts[1]])
+}
+
+// ns_parserr for one answer record at offset at.
+fn parserr(msg: &[byte], at: int): Option[Rr] {
+    let eom = len(msg)
+    var name = ""
+    let r = nameUncompress(msg, at, mut &name)
+    if r < 0 { return None }
+    var p = at + r
+    if 4 > eom - p { return None }
+    let ty = get16(msg, p)
+    p += 4
+    if 6 > eom - p { return None }
+    p += 4
+    let rdlen = get16(msg, p)
+    p += 2
+    if rdlen > eom - p { return None }
+    return Some(Rr{name: name, ty: ty, rdlen: rdlen, rdata: p, end: p + rdlen})
+}
+
+// parse_reply: prints the answers; the number of answer records, or -1.
+fn parseReply(g: &G, msg: &[byte]): int {
+    let aa = (int(msg[2]) >> 2) & 1
+    if aa == 0 {
+        bb.out("Non-authoritative answer:\n")
+    } else if g.debug {
+        bb.out("authoritative answer:\n")
+    }
+    let ip = initparse(msg)
+    if ip.isNone() { return -1 }
+    let parsed = ip.unwrap()
+    var at = parsed[0]
+    let count = parsed[1]
+    for i in 0..count {
+        let rro = parserr(msg, at)
+        if rro.isNone() { return -1 }
+        let rr = rro.unwrap()
+        at = rr.end
+        let rdlen = rr.rdlen
+        let nm = if len(rr.name) > 0 { rr.name.clone() } else { "." }
+        if rr.ty == T_A {
+            if rdlen != 4 { return -1 }
+            bb.out("Name:\t" + nm + "\nAddress: " + sys.inetNtop(sys.AF_INET, &msg[rr.rdata..rr.rdata + 4]) + "\n")
+        } else if rr.ty == T_AAAA {
+            if rdlen != 16 { return -1 }
+            // bind-utils 9.11.3 uses the same format for A and AAAA answers
+            bb.out("Name:\t" + nm + "\nAddress: " + sys.inetNtop(sys.AF_INET6, &msg[rr.rdata..rr.rdata + 16]) + "\n")
+        } else if rr.ty == T_NS || rr.ty == T_CNAME || rr.ty == T_PTR {
+            var dname = ""
+            if nameUncompress(msg, rr.rdata, mut &dname) < 0 { return -1 }
+            // C picks the format once (a static pointer); NS, CNAME and PTR records in one reply
+            // would all print with the first one's format.
+            let fmt = if rr.ty == T_NS { "\tnameserver = " } else if rr.ty == T_CNAME { "\tcanonical name = " } else { "\tname = " }
+            bb.out(nm + fmt + dname + "\n")
+        } else if rr.ty == T_MX {
+            if rdlen < 2 {
+                bb.out("MX record too short\n")
+                return -1
+            }
+            let n = get16(msg, rr.rdata)
+            var dname = ""
+            if nameUncompress(msg, rr.rdata + 2, mut &dname) < 0 { return -1 }
+            bb.out(nm + "\tmail exchanger = " + n.toStr() + " " + dname + "\n")
+        } else if rr.ty == T_TXT {
+            if rdlen < 1 { return -1 }
+            let n = int(msg[rr.rdata])
+            if n > 0 {
+                if rdlen <= n { return -1 }
+                var txt = strFromBytes(&msg[rr.rdata + 1..rr.rdata + 1 + n])
+                for k in 0..len(txt) {
+                    if txt[k] == 0 {                  // printf %s stops at a NUL
+                        txt = txt[0..k].clone()
+                        break
+                    }
+                }
+                bb.out(nm + "\ttext = \"" + txt + "\"\n")
+            }
+        } else if rr.ty == T_SRV {
+            if rdlen < 6 { return -1 }
+            let cp = rr.rdata
+            var dname = ""
+            if nameUncompress(msg, cp + 6, mut &dname) < 0 { return -1 }
+            bb.out(nm + "\tservice = " + get16(msg, cp).toStr() + " " + get16(msg, cp + 2).toStr() + " " +
+                get16(msg, cp + 4).toStr() + " " + dname + "\n")
+        } else if rr.ty == T_SOA {
+            if rdlen < 20 { return -1 }
+            bb.out(nm + "\n")
+            let start = rr.rdata
+            var cp = start
+            var dname = ""
+            var n = nameUncompress(msg, cp, mut &dname)
+            if n < 0 { return -1 }
+            bb.out("\torigin = " + dname + "\n")
+            cp += n
+            n = nameUncompress(msg, cp, mut &dname)
+            if n < 0 { return -1 }
+            bb.out("\tmail addr = " + dname + "\n")
+            cp += n
+            if rdlen < (cp - start) + 20 { return -1 }
+            bb.out("\tserial = " + get32(msg, cp).toStr() + "\n")
+            cp += 4
+            bb.out("\trefresh = " + get32(msg, cp).toStr() + "\n")
+            cp += 4
+            bb.out("\tretry = " + get32(msg, cp).toStr() + "\n")
+            cp += 4
+            bb.out("\texpire = " + get32(msg, cp).toStr() + "\n")
+            cp += 4
+            bb.out("\tminimum = " + get32(msg, cp).toStr() + "\n")
+        }
+    }
+    return count
+}
+
+// res_mkquery(QUERY, dname, C_IN, type): the query bytes with a zero id, None if the name is bad.
+fn mkquery(dname: &str, ty: int): Option[[]byte] {
+    var l = len(dname)
+    var stop = 0
+    while stop < l && dname[stop] != 0 { stop += 1 }
+    l = stop
+    var q: []byte = [0, 0, 1, 32, 0, 1, 0, 0, 0, 0, 0, 0]       // RD and AD set, one question
+    var i = 0
+    var end = l
+    if end > 0 && dname[end - 1] == '.' { end -= 1 }             // a fully qualified name
+    if end > 0 {
+        while i <= end {
+            var j = i
+            while j < end && dname[j] != '.' { j += 1 }
+            if j == i || j - i > 63 { return None }
+            append(mut &q, byte(j - i))
+            for k in i..j { append(mut &q, dname[k]) }
+            i = j + 1
+        }
+    }
+    append(mut &q, 0)
+    if len(q) - 12 > 255 { return None }
+    append(mut &q, byte(ty >> 8))
+    append(mut &q, byte(ty & 255))
+    append(mut &q, 0)
+    append(mut &q, 1)
+    return Some(q)
+}
+
+// ---------------------------------------------------------------- the resolver loop
+
+// send_queries: the number of replies received (-1: "no go, try next server").
+fn sendQueries(g: mut &G, nsi: int): int {
+    var nReplies = 0
+    var servfailRetry = 0
+    let timeout = g.defaultTimeout * 1000
+    let s = xconnect.xsocketType(g.servers[nsi].lsa.family(), sys.SOCK_DGRAM)
+    let fd = s.fd
+    // local_lsa has "null" address and port 0 now. bind() ensures we have a *particular port*
+    // selected by kernel and remembered in fd
+    xconnect.xbind(fd, &s.lsa)
+    // Make read/writes know the destination
+    xconnect.xconnect(fd, &g.servers[nsi].lsa)
+    xconnect.ndelayOn(fd)
+
+    let retryInterval = timeout / g.defaultRetry
+    var tcur = time.monotonicMs()
+    let tstart = tcur
+    var tsent = 0
+    var needSend = true
+    var buf: []byte = array(512, byte(0))
+    while needSend || tcur - tstart < timeout {
+        var advance = false         // goto next
+        if needSend || tcur - tsent >= retryInterval {
+            needSend = false
+            for qn in 0..len(g.queries) {
+                if g.queries[qn].qlen == 0 { continue }          // this one was replied already
+                let wr = if g.queries[qn].qlen > len(g.queries[qn].query) {
+                    sys.safeWrite(fd, &g.queries[qn].query, 4294967295)
+                } else {
+                    sys.safeWrite(fd, &g.queries[qn].query, g.queries[qn].qlen)
+                }
+                if wr < 0 {
+                    bb.perrorMsg("write to '" + g.servers[nsi].name + "'")
+                    nReplies = -1             // "no go, try next server"
+                    sys.close(fd)
+                    return nReplies
+                }
+            }
+            tsent = tcur
+            servfailRetry = 2 * len(g.queries)
+        }
+        // Wait for a response, or until time to retry
+        let pr = sys.pollN(&[fd], &[sys.POLLIN], retryInterval - (tcur - tsent))
+        if pr.rc <= 0 {
+            tcur = time.monotonicMs()
+            continue
+        }
+        let recvlen = sys.read(fd, mut &buf, 512)
+        if recvlen < 0 {
+            bb.perrorMsg("read")
+            tcur = time.monotonicMs()
+            continue
+        }
+        if g.servers[nsi].replies == 0 {
+            bb.out("Server:\t\t" + g.servers[nsi].name + "\n")
+            bb.out("Address:\t" + xconnect.sockaddr2dotted(&g.servers[nsi].lsa).unwrapOr("") + "\n\n")
+        }
+        g.servers[nsi].replies += 1
+        // Non-identifiable packet
+        if recvlen < 4 {
+            tcur = time.monotonicMs()
+            continue
+        }
+        // Find which query this answer goes with, if any
+        var qn = 0
+        var found = true
+        while true {
+            if buf[0] == g.queries[qn].query[0] && buf[1] == g.queries[qn].query[1] { break }
+            qn += 1
+            if qn >= len(g.queries) {
+                found = false
+                break
+            }
+        }
+        if !found {
+            tcur = time.monotonicMs()
+            continue
+        }
+        if g.queries[qn].qlen == 0 {             // dropped duplicate response
+            tcur = time.monotonicMs()
+            continue
+        }
+        let rcode = int(buf[3]) & 0x0f
+        // Retry immediately on SERVFAIL
+        if rcode == 2 {
+            if servfailRetry > 0 {
+                servfailRetry -= 1
+                sys.safeWrite(fd, &g.queries[qn].query, g.queries[qn].qlen)
+                tcur = time.monotonicMs()
+                continue
+            }
+        }
+        // Process reply
+        g.queries[qn].qlen = 0               // flag: "reply received"
+        tcur = time.monotonicMs()
+        if g.debug {
+            bb.out("Query #" + qn.toStr() + " completed in " + ((tcur - tstart) & 0xffffffff).toStr() + "ms:\n")
+        }
+        if rcode != 0 {
+            bb.out("** server can't find " + g.queries[qn].name + ": " + RCODES[rcode] + "\n")
+            g.exitcode = 1
+        } else {
+            if parseReply(g, &buf[0..recvlen]) == -1 {
+                bb.out("*** Can't find " + g.queries[qn].name + ": Parse error\n")
+                g.exitcode = 1
+            }
+        }
+        bb.outByte('\n')
+        nReplies += 1
+        if nReplies >= len(g.queries) { break }
+    }
+    sys.close(fd)
+    return nReplies
+}
+
+fn addNs(g: mut &G, addr: &str) {
+    let lsa = xconnect.xhost2sockaddr(addr, g.defaultPort)
+    append(mut &g.servers, Ns{name: addr.clone(), lsa: lsa, replies: 0})
+}
+
+fn parseResolvconf(g: mut &G) {
+    match xio.fopenForRead("/etc/resolv.conf") {
+        Some(f0) {
+            var f = f0
+            while true {
+                let lineo = fgets_c.fgets(mut &f, 512)       // "search" is defined to be up to 256 chars
+                if lineo.isNone() { break }
+                let line = lineo.unwrap()
+                // p = strtok_r(line, " \t\n"): skip leading delimiters, then the token
+                var i = 0
+                while i < len(line) && (line[i] == ' ' || line[i] == '\t' || line[i] == '\n') { i += 1 }
+                if i >= len(line) { continue }
+                var e = i
+                while e < len(line) && line[e] != ' ' && line[e] != '\t' && line[e] != '\n' { e += 1 }
+                let p = line[i..e]
+                // arg = strtok_r(NULL, "\n"): after the one delimiter that ended the token
+                var a = e + 1
+                while a < len(line) && line[a] == '\n' { a += 1 }
+                if e >= len(line) || a >= len(line) { continue }
+                var ae = a
+                while ae < len(line) && line[ae] != '\n' { ae += 1 }
+                let arg = line[a..ae]
+                if p == "domain" {
+                    // domain DOM
+                    if !g.haveSearchDirective {
+                        g.search = arg.clone()
+                        g.haveSearch = true
+                    }
+                    continue
+                }
+                if p == "search" {
+                    // search DOM1 DOM2...
+                    g.haveSearchDirective = true
+                    g.search = arg.clone()
+                    g.haveSearch = true
+                    continue
+                }
+                if p != "nameserver" { continue }
+                // nameserver DNS
+                addNs(mut &g, arg)
+            }
+            f.close()
+        }
+        None {}
+    }
+    if !g.haveSearch {
+        // default search domain is domain part of hostname
+        let h = sys.uname().nodename
+        let h2 = if len(h) == 0 { "?" } else { h.clone() }
+        for k in 0..len(h2) {
+            if h2[k] == '.' {
+                g.search = h2[k + 1..].clone()
+                g.haveSearch = true
+                break
+            }
+        }
+    }
+    // Cater for case of "domain ." in resolv.conf
+    if g.haveSearch && g.search == "." { g.haveSearch = false }
+}
+
+fn addQuery(g: mut &G, ty: int, dname: &str) {
+    var q = Query{name: dname.clone(), qlen: 0, query: array(512 - 4 - 8, byte(0))}
+    match mkquery(dname, ty) {
+        Some(b) {
+            q.qlen = len(b)
+            for k in 0..len(b) { q.query[k] = b[k] }
+        }
+        None { q.qlen = 4294967295 }
+    }
+    append(mut &g.queries, q)
+}
+
+fn addQueryWithSearch(g: mut &G, ty: int, dname: &str) {
+    var dot = false
+    for b in dname.bytes() { if b == '.' { dot = true } }
+    if ty == T_PTR || !g.haveSearch || dot {
+        addQuery(mut &g, ty, dname)
+        return
+    }
+    let search = g.search.clone()
+    var s = 0
+    while true {
+        var e = s
+        while e < len(search) && !(search[e] == ' ' || (search[e] >= 9 && search[e] <= 13)) { e += 1 }
+        addQuery(mut &g, ty, dname + "." + search[s..e])
+        s = e
+        while s < len(search) && (search[s] == ' ' || (search[s] >= 9 && search[s] <= 13)) { s += 1 }
+        if s >= len(search) { break }
+    }
+}
+
+fn hexLower(n: int): byte { return "0123456789abcdef"[n] }
+
+// make_ptr: the reverse-lookup name of an address, "" if addrstr is not one.
+fn makePtr(addrstr: &str): str {
+    match sys.inetPton(sys.AF_INET6, addrstr) {
+        Some(addr) {
+            var v4mapped = true
+            for i in 0..12 {
+                let want = if i >= 10 { 255 } else { 0 }
+                if int(addr[i]) != want { v4mapped = false }
+            }
+            if !v4mapped {
+                var r = ""
+                for i in 0..16 {
+                    let b = int(addr[15 - i])
+                    r += strFromBytes(&[hexLower(b & 15)])
+                    r += "."
+                    r += strFromBytes(&[hexLower(b >> 4)])
+                    r += "."
+                }
+                return r + "ip6.arpa"
+            }
+            return int(addr[15]).toStr() + "." + int(addr[14]).toStr() + "." + int(addr[13]).toStr() + "." +
+                int(addr[12]).toStr() + ".in-addr.arpa"
+        }
+        None {}
+    }
+    // inet_pton(AF_INET): strictly dotted quad
+    var parts: []int = []
+    var cur = 0
+    var digits = 0
+    for b in addrstr.bytes() {
+        if b == '.' {
+            if digits == 0 { return "" }
+            append(mut &parts, cur)
+            cur = 0
+            digits = 0
+        } else if b >= '0' && b <= '9' {
+            let nd = cur * 10 + int(b - '0')
+            if (digits > 0 && cur == 0) || nd > 255 { return "" }   // leading zero or out of range
+            cur = nd
+            digits += 1
+        } else {
+            return ""
+        }
+    }
+    if digits == 0 { return "" }
+    append(mut &parts, cur)
+    if len(parts) != 4 { return "" }
+    return parts[3].toStr() + "." + parts[2].toStr() + "." + parts[1].toStr() + "." + parts[0].toStr() + ".in-addr.arpa"
+}
+
+// index_in_substrings: the index of the unique option the key is a prefix of (or equals), else -1.
+fn indexInSubstrings(strs: &[str], key: &str): int {
+    var matched = -1
+    if len(key) == 0 { return -1 }
+    for idx in 0..len(strs) {
+        let s = &strs[idx]
+        if len(s) >= len(key) && s[0..len(key)] == key {
+            if len(s) == len(key) { return idx }       // exact match
+            if matched >= 0 { return -1 }              // ambiguous match
+            matched = idx
+        }
+    }
+    return matched
+}
+
+pub fn main(argv: []str): int {
+    var g = G{defaultPort: 53, defaultRetry: 2, defaultTimeout: 5, servers: [], queries: [], search: "",
+        haveSearch: false, haveSearchDirective: false, exitcode: 0, debug: false}
+    var types = 0
+    var ai = 1
+    let options: []str = ["type", "querytype", "port", "retry", "debug", "t", "timeout"]
+    while true {
+        if ai >= len(argv) { bb.showUsage() }
+        if len(argv[ai]) == 0 || argv[ai][0] != '-' { break }
+        // Separate out "=val" part
+        let full = argv[ai][1..].clone()
+        ai += 1
+        var eq = len(full)
+        for k in 0..len(full) {
+            if full[k] == '=' {
+                eq = k
+                break
+            }
+        }
+        let arg = full[0..eq]
+        var val: &str = full[len(full)..]
+        if eq < len(full) { val = full[eq + 1..] }
+        var i = indexInSubstrings(&options, arg)
+        if i < 0 { bb.showUsage() }
+        if i <= 1 {
+            var t = 0
+            while true {
+                if t == len(QTYPE_NAMES) { bb.errorMsgAndDie("invalid query type \"" + val + "\"") }
+                if strings.toLowerAscii(&QTYPE_NAMES[t]) == strings.toLowerAscii(val) { break }
+                t += 1
+            }
+            types = types | (1 << t)
+            continue
+        }
+        if i == 2 { g.defaultPort = num.xatouRange(val, 1, 0xffff) }
+        if i == 3 { g.defaultRetry = num.xatouRange(val, 1, 2147483647) }
+        if i == 4 { g.debug = true }
+        if i > 4 { g.defaultTimeout = num.xatouRange(val, 1, 2147483647 / 1000) }
+    }
+    let name = argv[ai].clone()
+    // Use given DNS server if present
+    if ai + 1 < len(argv) {
+        if ai + 2 < len(argv) { bb.showUsage() }
+        addNs(mut &g, &argv[ai + 1])
+    } else {
+        parseResolvconf(mut &g)
+        // Fall back to localhost if we could not find NS in resolv.conf
+        if len(g.servers) == 0 { addNs(mut &g, "127.0.0.1") }
+    }
+
+    if types == 0 {
+        // No explicit type given, guess query type.
+        let ptr = makePtr(&name)
+        if len(ptr) > 0 {
+            addQuery(mut &g, T_PTR, &ptr)
+        } else {
+            addQueryWithSearch(mut &g, T_A, &name)
+            addQueryWithSearch(mut &g, T_AAAA, &name)
+        }
+    } else {
+        for c in 0..len(QTYPE_NAMES) {
+            if types & (1 << c) != 0 { addQueryWithSearch(mut &g, QTYPE_VALUES[c], &name) }
+        }
+    }
+
+    // Ensure the Transaction IDs are unique.
+    let ts = sys.clockGettime(sys.CLOCK_REALTIME)
+    var id = (ts.sec + ts.nsec / 1000) & 0xffffffff
+    for q in 0..len(g.queries) {
+        g.queries[q].query[0] = byte((id >> 8) & 255)
+        g.queries[q].query[1] = byte(id & 255)
+        id = (id + 1) & 0xffffffff
+    }
+
+    var rc = 0
+    while rc < len(g.servers) {
+        let c = sendQueries(mut &g, rc)
+        if c > 0 { break }       // more than zero replies received
+        // c = 0: timed out waiting for replies; c < 0: error (message already printed)
+        rc += 1
+        if rc >= len(g.servers) {
+            bb.out(";; connection timed out; no servers could be reached\n\n")
+            return 1
+        }
+    }
+
+    var err = false
+    for q in 0..len(g.queries) {
+        if g.queries[q].qlen != 0 {
+            bb.out("*** Can't find " + g.queries[q].name + ": No answer\n")
+            err = true
+        }
+    }
+    if err { bb.outByte('\n') }
+    return g.exitcode
+}
