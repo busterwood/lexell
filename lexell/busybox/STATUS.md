@@ -8,5 +8,6 @@
 | head | coreutils/head.c | 3/3 | 42/42 | 4/4 |
 | printf | coreutils/printf.c | 25/25 | 70/70 |  |
 | seq | coreutils/seq.c | 25/25 | 44/44 |  |
+| tail | coreutils/tail.c | 4/4 | 62/62 | 4/4 |
 | true | coreutils/true.c | 2/2 | 1/1 | |
 | yes | coreutils/yes.c |  | 12/12 | 2/2 |
