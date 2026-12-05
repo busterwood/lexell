@@ -5,7 +5,7 @@ bb free | awk '{print $1}'
 ## free field counts
 bb free | awk '{print NF}'
 ## free numbers are right-aligned in 12 columns
-bb free | sed -E 's/[0-9]+/N/g' | awk '{print length($0)}'
+bb free | awk '{print length($0)}'
 ## free total memory in kibibytes
 bb free | awk 'NR==2{print $2}'
 ## free -k

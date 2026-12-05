@@ -2,7 +2,7 @@
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqa
-./uqa 1000 & p=$!; ./uqa 1000 & q=$!; ./uqa 1000 & r=$!
+./uqa 1000 & p=$!; ./uqa 1000 & q=$!; ./uqa 1000 & r=$!; sleep 0.2
 bb killall uqa; echo "rc=$?"
 wait $p; echo "p=$?"; wait $q; echo "q=$?"; wait $r; echo "r=$?"
 EOS
@@ -30,49 +30,49 @@ EOS
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqb
-./uqb 1000 & p=$!
+./uqb 1000 & p=$!; sleep 0.2
 bb killall nosuch1 uqb nosuch2; echo "rc=$?"; wait $p; echo "p=$?"
 EOS
 ## killall -9
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqc
-./uqc 1000 & p=$!
+./uqc 1000 & p=$!; sleep 0.2
 bb killall -9 uqc; wait $p; echo "p=$?"
 EOS
 ## killall -KILL
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqc
-./uqc 1000 & p=$!
+./uqc 1000 & p=$!; sleep 0.2
 bb killall -KILL uqc; wait $p; echo "p=$?"
 EOS
 ## killall -SIGHUP
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqc
-./uqc 1000 & p=$!
+./uqc 1000 & p=$!; sleep 0.2
 bb killall -SIGHUP uqc; wait $p; echo "p=$?"
 EOS
 ## killall -s USR1
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqc
-./uqc 1000 & p=$!
+./uqc 1000 & p=$!; sleep 0.2
 bb killall -s USR1 uqc; wait $p; echo "p=$?"
 EOS
 ## killall -sTERM attached
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqc
-./uqc 1000 & p=$!
+./uqc 1000 & p=$!; sleep 0.2
 bb killall -sTERM uqc; wait $p; echo "p=$?"
 EOS
 ## killall -q -9 NAME
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqc
-./uqc 1000 & p=$!
+./uqc 1000 & p=$!; sleep 0.2
 bb killall -q -9 uqc; wait $p; echo "p=$?"
 EOS
 ## killall -q alone
@@ -84,14 +84,14 @@ EOS
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqc
-./uqc 1000 & p=$!
+./uqc 1000 & p=$!; sleep 0.2
 bb killall -q uqc; echo "rc=$?"; wait $p; echo "p=$?"
 EOS
 ## killall -0 only checks
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqc
-./uqc 1000 & p=$!
+./uqc 1000 & p=$!; sleep 0.2
 bb killall -0 uqc; echo "rc=$?"; bb killall -0 nosuch; echo "rc=$?"; kill $p; wait $p; echo "p=$?"
 EOS
 ## killall without arguments
@@ -123,7 +123,7 @@ EOS
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqc
-./uqc 1000 & p=$!
+./uqc 1000 & p=$!; sleep 0.2
 bb killall -- uqc; echo "rc=$?"; wait $p; echo "p=$?"
 EOS
 ## killall does not kill itself
@@ -135,14 +135,14 @@ EOS
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqlongnamedprocess1234
-./uqlongnamedprocess1234 1000 & p=$!
+./uqlongnamedprocess1234 1000 & p=$!; sleep 0.2
 bb killall uqlongnamedprocess1234; echo "rc=$?"; wait $p; echo "p=$?"
 EOS
 ## killall with a name longer than comm
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqlongnamedprocess1234
-./uqlongnamedprocess1234 1000 & p=$!
+./uqlongnamedprocess1234 1000 & p=$!; sleep 0.2
 bb killall uqlongnamedproc; echo "rc=$?"; kill $p; wait $p; echo "p=$?"
 EOS
 ## killall matches a script by its name
@@ -187,21 +187,21 @@ EOS
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqd
-./uqd 1000 & p=$!
+./uqd 1000 & p=$!; sleep 0.2
 bb killall uq; echo "rc=$?"; bb killall uqdd; echo "rc=$?"; kill $p; wait $p; echo "p=$?"
 EOS
 ## killall by a name containing a slash that is not an exe
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqd
-./uqd 1000 & p=$!
+./uqd 1000 & p=$!; sleep 0.2
 bb killall ./uqd; echo "rc=$?"; kill $p; wait $p; echo "p=$?"
 EOS
 ## killall continues after a name without a process
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqe
-./uqe 1000 & p=$!; ./uqe 1000 & q=$!
+./uqe 1000 & p=$!; ./uqe 1000 & q=$!; sleep 0.2
 bb killall nosuch uqe; echo "rc=$?"; wait $p; echo "p=$?"; wait $q; echo "q=$?"
 EOS
 ## killall a stopped process
@@ -225,7 +225,7 @@ EOS
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqg
-./uqg 1000 & p=$!
+./uqg 1000 & p=$!; sleep 0.2
 bb killall -RTMIN+1 uqg; wait $p; echo "p=$?"
 EOS
 ## killall --help

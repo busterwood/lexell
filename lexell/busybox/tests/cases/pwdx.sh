@@ -1,7 +1,7 @@
 ## pwdx of a process
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
-sleep 1000 & p=$!
+sleep 1000 & p=$!; sleep 0.2
 bb pwdx $p
 kill $p; wait
 EOS
@@ -13,7 +13,7 @@ EOS
 ## pwdx with /proc/PID
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
-sleep 1000 & p=$!
+sleep 1000 & p=$!; sleep 0.2
 bb pwdx /proc/$p
 kill $p; wait
 EOS
@@ -32,7 +32,7 @@ EOS
 ## pwdx stops at an invalid number
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
-sleep 1000 & p=$!
+sleep 1000 & p=$!; sleep 0.2
 bb pwdx $p abc $p; echo "rc=$?"
 kill $p; wait
 EOS

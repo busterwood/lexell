@@ -2,7 +2,7 @@
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqa
-./uqa 1000 & p=$!; ./uqa 1000 & q=$!; ./uqa 1000 & r=$!
+./uqa 1000 & p=$!; ./uqa 1000 & q=$!; ./uqa 1000 & r=$!; sleep 0.2
 echo "$p $q $r" | sed 's/ /,/g' | tr -d '\n'; echo
 bb pidof uqa; echo "rc=$?"
 kill $p $q $r; wait
@@ -11,7 +11,7 @@ EOS
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqa
-./uqa 1000 & p=$!; ./uqa 1000 & q=$!
+./uqa 1000 & p=$!; ./uqa 1000 & q=$!; sleep 0.2
 bb pidof uqa | tr ' ' '\n' | wc -l
 [ "$(bb pidof uqa)" = "$q $p" ] && echo reversed
 kill $p $q; wait
@@ -30,7 +30,7 @@ EOS
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqa
-./uqa 1000 & p=$!; ./uqa 1000 & q=$!
+./uqa 1000 & p=$!; ./uqa 1000 & q=$!; sleep 0.2
 bb pidof -s uqa; echo "rc=$?"
 kill $p $q; wait
 EOS
@@ -38,7 +38,7 @@ EOS
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqa; ln -s "$(command -v sleep)" uqb
-./uqa 1000 & p=$!; ./uqb 1000 & q=$!; ./uqb 1000 & r=$!
+./uqa 1000 & p=$!; ./uqb 1000 & q=$!; ./uqb 1000 & r=$!; sleep 0.2
 bb pidof -s uqa uqb; echo "rc=$?"
 kill $p $q $r; wait
 EOS
@@ -46,7 +46,7 @@ EOS
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqa; ln -s "$(command -v sleep)" uqb
-./uqa 1000 & p=$!; ./uqb 1000 & q=$!
+./uqa 1000 & p=$!; ./uqb 1000 & q=$!; sleep 0.2
 bb pidof uqa uqb; echo "rc=$?"; bb pidof uqb uqa
 kill $p $q; wait
 EOS
@@ -54,7 +54,7 @@ EOS
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqa
-./uqa 1000 & p=$!
+./uqa 1000 & p=$!; sleep 0.2
 bb pidof nosuch uqa nosuch2; echo "rc=$?"
 kill $p; wait
 EOS
@@ -62,7 +62,7 @@ EOS
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqa
-./uqa 1000 & p=$!; ./uqa 1000 & q=$!; ./uqa 1000 & r=$!
+./uqa 1000 & p=$!; ./uqa 1000 & q=$!; ./uqa 1000 & r=$!; sleep 0.2
 bb pidof -o $q uqa; echo "rc=$?"
 kill $p $q $r; wait
 EOS
@@ -70,7 +70,7 @@ EOS
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqa
-./uqa 1000 & p=$!; ./uqa 1000 & q=$!; ./uqa 1000 & r=$!
+./uqa 1000 & p=$!; ./uqa 1000 & q=$!; ./uqa 1000 & r=$!; sleep 0.2
 bb pidof -o $q -o $r uqa; echo "rc=$?"
 kill $p $q $r; wait
 EOS
@@ -78,7 +78,7 @@ EOS
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqa
-./uqa 1000 & p=$!
+./uqa 1000 & p=$!; sleep 0.2
 bb pidof -o $p uqa; echo "rc=$?"
 kill $p; wait
 EOS
@@ -86,7 +86,7 @@ EOS
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqa
-./uqa 1000 & p=$!
+./uqa 1000 & p=$!; sleep 0.2
 bash -c 'exec -a uqa sleep 1000' & q=$!
 sleep 0.3
 bb pidof uqa; bb pidof -o %PPID uqa; echo "rc=$?"
@@ -101,7 +101,7 @@ EOS
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqa
-./uqa 1000 & p=$!; ./uqa 1000 & q=$!
+./uqa 1000 & p=$!; ./uqa 1000 & q=$!; sleep 0.2
 bb pidof -s -o $q uqa; echo "rc=$?"; bb pidof -s -o $p uqa; echo "rc=$?"
 kill $p $q; wait
 EOS
@@ -109,7 +109,7 @@ EOS
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqa
-./uqa 1000 & p=$!
+./uqa 1000 & p=$!; sleep 0.2
 bb pidof -o abc uqa; echo "rc=$?"
 kill $p; wait
 EOS
@@ -122,7 +122,7 @@ EOS
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqa
-./uqa 1000 & p=$!
+./uqa 1000 & p=$!; sleep 0.2
 bb pidof "$(readlink -f /bin/sleep)"; echo "rc=$?"
 kill $p; wait
 EOS
@@ -153,7 +153,7 @@ EOS
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 ln -s "$(command -v sleep)" uqa
-./uqa 1000 & p=$!
+./uqa 1000 & p=$!; sleep 0.2
 bb pidof -s -o %PPID uqa; echo "rc=$?"
 kill $p; wait
 EOS
