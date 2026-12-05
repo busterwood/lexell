@@ -1,0 +1,353 @@
+// copy_file: libbb/copy_file.c, what cp, mv (across file systems) and install
+// copy a file, a link, a device or a tree with. The table of inodes seen
+// (inode_hash.c's global) is the caller's, passed to every call.
+
+import "./ask_confirmation"
+import "./bb"
+import "./fileutils"
+import "./inode_hash"
+import "./sys"
+import "./xio"
+import "./xreadlink"
+
+const BTRFS_IOC_CLONE: int = 0x40049409   // _IOW(0x94, 9, int)
+
+fn hex(n: int): str {
+    if n == 0 { return "0" }
+    var digits = ""
+    var v = n
+    while v > 0 {
+        let d = v & 15
+        digits.addByte(if d < 10 { byte(48 + d) } else { byte(87 + d) })
+        v = v >> 4
+    }
+    var out = ""
+    var i = len(digits) - 1
+    while i >= 0 {
+        out.addByte(digits[i])
+        i -= 1
+    }
+    return out
+}
+
+// bb_perror_msg with an errno given.
+fn perrorE(msg: &str, e: int) {
+    if e == 0 { bb.errorMsg(msg) } else { bb.errorMsgErrno(msg, e) }
+}
+
+// Called if open of destination, link creation etc fails.
+// errno must be set to relevant value ("why we cannot create dest?")
+// to give reasonable error message.
+// Returns -1 on error, 0 when not allowed to overwrite, 1 ok (to try again).
+fn askAndUnlink(dest: &str, flags: int): int { return askAndUnlinkE(dest, flags, sys.errno()) }
+
+fn askAndUnlinkE(dest: &str, flags: int, e: int): int {
+    // FEATURE_NON_POSIX_CP: act as if -f is always in effect.
+    // We don't want "can't create" msg, we want unlink to be done
+    // (silently unless -i).
+    if flags & fileutils.INTERACTIVE != 0 {
+        // We would not do POSIX insanity. -i asks,
+        // then _unlinks_ the offender. Presto.
+        bb.flushAll()
+        sys.writeStr(2, bb.applet() + ": overwrite '" + dest + "'? ")
+        if !ask_confirmation.askYConfirmation() { return 0 }   // not allowed to overwrite
+    }
+    if sys.unlink(dest) < 0 {
+        perrorE("can't create '" + dest + "'", e)   // do not use errno from unlink
+        return -1
+    }
+    if flags & fileutils.RMDEST != 0 {
+        if flags & fileutils.VERBOSE != 0 { bb.out("removed '" + dest + "'\n") }
+    }
+    return 1   // ok (to try again)
+}
+
+// make_links: also reached for a dangling symlink source.
+fn makeLinks(source: &str, dest: &str, flags: int): int {
+    // Hmm... maybe
+    // if (DEREF && MAKE_SOFTLINK) source = realpath(source) ?
+    // (but realpath returns NULL on dangling symlinks...)
+    let soft = flags & fileutils.MAKE_SOFTLINK != 0
+    let r = if soft { sys.symlink(source, dest) } else { sys.link(source, dest) }
+    if r < 0 {
+        let ovr = askAndUnlink(dest, flags)
+        if ovr <= 0 { return ovr }
+        let r2 = if soft { sys.symlink(source, dest) } else { sys.link(source, dest) }
+        if r2 < 0 {
+            bb.perrorMsg("can't create link '" + dest + "'")
+            return -1
+        }
+    }
+    // _Not_ jumping to preserve_mode_ugid_time: (sym)links don't have those
+    return 0
+}
+
+fn preserveModeUgidTime(src: &sys.Stat, dest: &str, flags: int) {
+    if flags & fileutils.PRESERVE_STATUS != 0 {
+        var mode = src.mode
+        // utimes: both times the source's mtime, in whole seconds
+        if sys.utimens(dest, src.mtime, 0, src.mtime, 0, true) < 0 {
+            bb.perrorMsg("can't preserve times of '" + dest + "'")
+        }
+        if sys.chown(dest, src.uid, src.gid) < 0 {
+            mode = mode & ~(sys.S_ISUID | sys.S_ISGID)
+            bb.perrorMsg("can't preserve ownership of '" + dest + "'")
+        }
+        if sys.chmod(dest, mode) < 0 {
+            bb.perrorMsg("can't preserve permissions of '" + dest + "'")
+        }
+    }
+}
+
+fn verbAndExit(source: &str, dest: &str, flags: int) {
+    if flags & fileutils.VERBOSE != 0 { bb.out("'" + source + "' -> '" + dest + "'\n") }
+}
+
+// Return:
+// -1 error, copy not made
+//  0 copy is made or user answered "no" in interactive mode
+//    (failures to preserve mode/owner/times are not reported in exit code)
+pub fn copyFile(ih: mut &inode_hash.InodeHash, source: &str, dest: &str, flags: int): int {
+    var retval = 0
+    var destExists = false
+    // Inverse of cp -d ("cp without -d")
+    let flagsDeref = flags & (fileutils.DEREFERENCE + fileutils.DEREFERENCE_L0) != 0
+
+    let so = if flagsDeref { sys.stat(source) } else { sys.lstat(source) }
+    if so.isNone() {
+        // This may be a dangling symlink.
+        // Making [sym]links to dangling symlinks works, so...
+        if flags & (fileutils.MAKE_SOFTLINK | fileutils.MAKE_HARDLINK) != 0 {
+            return makeLinks(source, dest, flags)
+        }
+        bb.perrorMsg("can't stat '" + source + "'")
+        return -1
+    }
+    let ss = so.unwrap()
+    var ds = sys.Stat{dev: 0, ino: 0, nlink: 0, mode: 0, uid: 0, gid: 0, rdev: 0, size: 0, blksize: 0,
+        blocks: 0, atime: 0, atimeNs: 0, mtime: 0, mtimeNs: 0, ctime: 0, ctimeNs: 0}
+    match sys.lstat(dest) {
+        None {
+            if sys.errno() != sys.ENOENT {
+                bb.perrorMsg("can't stat '" + dest + "'")
+                return -1
+            }
+        }
+        Some(d) {
+            ds = d
+            if ss.dev == ds.dev && ss.ino == ds.ino {
+                bb.errorMsg("'" + source + "' and '" + dest + "' are the same file")
+                return -1
+            }
+            if flags & fileutils.NO_OVERWRITE != 0 { return 0 }   // cp -n
+            destExists = true
+        }
+    }
+
+    if ss.isDir() {
+        var savedUmask = 0
+        if flags & fileutils.RECUR == 0 {
+            bb.errorMsg("omitting directory '" + source + "'")
+            return -1
+        }
+        // Did we ever create source ourself before?
+        if ih.lookup(ss.ino, ss.dev, true).isSome() {
+            // We did! it's a recursion! man the lifeboats...
+            bb.errorMsg("recursion detected, omitting directory '" + source + "'")
+            return -1
+        }
+        if destExists {
+            if !ds.isDir() {
+                bb.errorMsg("target '" + dest + "' is not a directory")
+                return -1
+            }
+            // race here: user can substitute a symlink between
+            // this check and actual creation of files inside dest
+        } else {
+            // Create DEST
+            savedUmask = sys.umask(0)
+            var mode = ss.mode
+            if flags & fileutils.PRESERVE_STATUS == 0 { mode = ss.mode & ~savedUmask }
+            // Allow owner to access new dir (at least for now)
+            mode = mode | 0x1c0   // S_IRWXU
+            if sys.mkdir(dest, mode) < 0 {
+                sys.umask(savedUmask)
+                bb.perrorMsg("can't create directory '" + dest + "'")
+                return -1
+            }
+            sys.umask(savedUmask)
+            // need stat info for add_to_ino_dev_hashtable
+            match sys.lstat(dest) {
+                Some(d) { ds = d }
+                None {
+                    bb.perrorMsg("can't stat '" + dest + "'")
+                    return -1
+                }
+            }
+        }
+        // remember (dev,inode) of each created dir. "": name is not remembered
+        ih.add(ds.ino, ds.dev, ds.isDir(), "")
+
+        // Recursively copy files in SOURCE
+        match sys.readdirAll(source) {
+            None { retval = -1 }
+            Some(ents) {
+                for d in &ents {
+                    match bb.concatSubpath(source, &d.name) {
+                        Some(newSource) {
+                            let newDest = bb.concatPath(dest, &d.name)
+                            if copyFile(ih, &newSource, &newDest, flags & ~fileutils.DEREFERENCE_L0) < 0 {
+                                retval = -1
+                            }
+                        }
+                        None {}
+                    }
+                }
+                if !destExists && sys.chmod(dest, ss.mode & ~savedUmask) < 0 {
+                    bb.perrorMsg("can't preserve permissions of '" + dest + "'")
+                    // retval = -1; - WRONG! copy *WAS* made
+                }
+            }
+        }
+        preserveModeUgidTime(&ss, dest, flags)
+        verbAndExit(source, dest, flags)
+        return retval
+    }
+
+    if destExists {
+        if flags & fileutils.UPDATE != 0 {
+            if ss.mtime <= ds.mtime { return 0 }   // source file must be newer
+        }
+        if flags & fileutils.RMDEST != 0 {
+            let ovr = askAndUnlink(dest, flags)
+            if ovr <= 0 { return ovr }
+            destExists = false
+        }
+    }
+
+    if flags & (fileutils.MAKE_SOFTLINK | fileutils.MAKE_HARDLINK) != 0 {
+        return makeLinks(source, dest, flags)
+    }
+
+    var dontCat = false
+    // "cp thing1 thing2" without -R: just open and read() from thing1
+    // "cp [-opts] regular_file thing2"
+    if flags & fileutils.RECUR == 0 || ss.isReg() {
+        if !flagsDeref && ss.isLnk() {
+            // "cp -d symlink dst": create a link
+            dontCat = true
+        } else {
+            // FEATURE_PRESERVE_HARDLINKS
+            if !flagsDeref {
+                match ih.lookup(ss.ino, ss.dev, ss.isDir()) {
+                    Some(linkTarget) {
+                        if sys.link(&linkTarget, dest) < 0 {
+                            let ovr = askAndUnlink(dest, flags)
+                            if ovr <= 0 { return ovr }
+                            if sys.link(&linkTarget, dest) < 0 {
+                                bb.perrorMsg("can't create link '" + dest + "'")
+                                return -1
+                            }
+                        }
+                        return 0
+                    }
+                    None {}
+                }
+                ih.add(ss.ino, ss.dev, ss.isDir(), dest)
+            }
+
+            let srcFd = xio.openOrWarn(source, sys.O_RDONLY)
+            if srcFd < 0 { return -1 }
+
+            // Do not try to open with weird mode fields
+            var newMode = ss.mode
+            if !ss.isReg() { newMode = 0x1b6 }   // 0666
+
+            // FEATURE_NON_POSIX_CP: O_CREAT|O_EXCL: require that file did not exist before creation
+            var dstFd = sys.open3(dest, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL, newMode)
+            if dstFd == -1 {
+                let ovr = askAndUnlink(dest, flags)
+                if ovr <= 0 {
+                    sys.close(srcFd)
+                    return ovr
+                }
+                // It shouldn't exist. If it exists, do not open (symlink attack?)
+                dstFd = xio.open3OrWarn(dest, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL, newMode)
+                if dstFd < 0 {
+                    sys.close(srcFd)
+                    return -1
+                }
+            }
+
+            var cloned = false
+            if flags & fileutils.REFLINK != 0 {
+                retval = sys.ioctlInt(dstFd, BTRFS_IOC_CLONE, srcFd)
+                if retval == 0 {
+                    cloned = true
+                } else if flags & fileutils.REFLINK_ALWAYS != 0 {
+                    // reflink did not work
+                    bb.perrorMsg("failed to clone '" + dest + "' from '" + source + "'")
+                    cloned = true
+                } else {
+                    // fall through to standard copy
+                    retval = 0
+                }
+            }
+            if !cloned {
+                if xio.copyfdEof(srcFd, dstFd) == -1 { retval = -1 }
+            }
+            // Careful with writing...
+            if sys.close(dstFd) < 0 {
+                bb.perrorMsg("error writing to '" + dest + "'")
+                retval = -1
+            }
+            // ...but read size is already checked by bb_copyfd_eof
+            sys.close(srcFd)
+            // "cp /dev/something new_file" should not
+            // copy mode of /dev/something
+            if !ss.isReg() { return retval }
+            preserveModeUgidTime(&ss, dest, flags)
+            verbAndExit(source, dest, flags)
+            return retval
+        }
+    }
+    // dont_cat: Source is a symlink or a special file
+    // We are lazy here, a bit lax with races...
+    if destExists {
+        // errno = EEXIST
+        let ovr = askAndUnlinkE(dest, flags, sys.EEXIST)
+        if ovr <= 0 { return ovr }
+    }
+    if ss.isLnk() {
+        match xreadlink.readlinkOrWarn(source) {
+            Some(lpath) {
+                if sys.symlink(&lpath, dest) < 0 {
+                    // shared message
+                    bb.perrorMsg("can't create symlink '" + dest + "' to '" + &lpath + "'")
+                    return -1
+                }
+                if flags & fileutils.PRESERVE_STATUS != 0 {
+                    if sys.lchown(dest, ss.uid, ss.gid) < 0 {
+                        bb.perrorMsg("can't preserve ownership of '" + dest + "'")
+                    }
+                }
+            }
+            None {}
+        }
+        // _Not_ jumping to preserve_mode_ugid_time: symlinks don't have those
+        verbAndExit(source, dest, flags)
+        return retval
+    }
+    if ss.isBlk() || ss.isChr() || ss.isSock() || ss.isFifo() {
+        if sys.mknod(dest, ss.mode, ss.rdev) < 0 {
+            bb.perrorMsg("can't create '" + dest + "'")
+            return -1
+        }
+    } else {
+        bb.errorMsg("unrecognized file '" + source + "' with mode " + hex(ss.mode))
+        return -1
+    }
+    preserveModeUgidTime(&ss, dest, flags)
+    verbAndExit(source, dest, flags)
+    return retval
+}
