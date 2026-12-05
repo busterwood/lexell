@@ -1,0 +1,1490 @@
+// less: a port of miscutils/less.c (Mini less implementation for busybox,
+// Copyright (C) 2005 by Rob Sullivan) with the features of defconfig:
+// MAXLINES 9999999, BRACKETS, FLAGS, TRUNCATE, MARKS, REGEXP, WINCH,
+// ASK_TERMINAL, DASHCMD, LINENUMS, RAW, ENV.
+//
+// The C globals G are the record L; flines[] is two arrays (the lines
+// without their NUL, and the line numbers LINENO() kept in front of them), the
+// screen buffer[] is three (text, line number, whether it is the "~" marker).
+// C's unsigned max_fline is an int (-1 until the first read).
+//
+// Differences: there are no signal handlers. The terminal is put in raw mode
+// with ISIG off and the interrupt, quit and suspend characters are acted on
+// when they are read (restore the terminal, then die of that signal or stop,
+// as sig_catcher does); a window resize is noticed within 100 ms of idleness
+// instead of by SIGWINCH; other fatal signals (SIGTERM, SIGHUP...) leave the
+// terminal as it is while less waits for a key.
+// applet: less
+
+import "../libbb/bb"
+import "../libbb/bb_cat"
+import "../libbb/getopt"
+import "../libbb/read_key"
+import "../libbb/sys"
+import "../libbb/xfuncs"
+import "../libbb/xio"
+import "../libbb/xregcomp"
+
+const HIGHLIGHT: str = "\x1b[7m"
+const NORMAL: str = "\x1b[m"
+const CLEAR_2_EOL: str = "\x1b[K"
+
+const MAXLINES: int = 9999999
+const TILDES: int = 1
+
+const FLAG_E: int = 1
+const FLAG_M: int = 2
+const FLAG_m: int = 4
+const FLAG_N: int = 8
+const FLAG_TILDE: int = 0x10
+const FLAG_I: int = 0x20
+const FLAG_F: int = 0x40
+const FLAG_S: int = 0x80
+const FLAG_R: int = 0x100
+const LESS_STATE_MATCH_BACKWARDS: int = 1 << 15
+
+const REOPEN_AND_COUNT: int = -1
+const REOPEN_STDIN: int = -2
+const NOT_REGULAR_FILE: int = -3
+
+const F_GETFL: int = 3
+const F_SETFL: int = 4
+const COMMON_BUFSIZE: int = 1024
+const VQUIT: int = 1
+
+type L = record {
+    curFline: int
+    kbdFd: int
+    kbdFdOrigFlags: int
+    lessGetsPos: int
+    lastLinePos: int
+    maxFline: int
+    maxLineno: int
+    mdl: int                    // max_displayed_line
+    width: int
+    winch: int                  // winch_counter
+    rawW: int                   // the terminal size last seen (for resize detection)
+    rawH: int
+    ndelaySet: int
+    eofErrorOk: int
+    readpos: int
+    readSize: int
+    readbuf: []byte
+    fl: []str
+    fln: []int
+    bufS: []str
+    bufN: []int
+    bufE: []bool
+    emptyLineMarker: str
+    numFiles: int
+    currentFile: int
+    filename: str
+    hasFilename: bool
+    files: []str
+    numLines: int
+    numMarks: int
+    markLetter: []int
+    markLine: []int
+    matchLines: []int
+    matchPos: int
+    wantedMatch: int
+    numMatches: int
+    pattern: Option[xregcomp.Regex]
+    patternValid: bool
+    inEscape: bool
+    winsizeErr: bool
+    terminated: bool
+    termOrig: []byte
+    termLess: []byte
+    kb: read_key.KeyBuf
+    opts: int                   // option_mask32
+}
+
+fn newL(): L {
+    return L{curFline: 0, kbdFd: 0, kbdFdOrigFlags: 0, lessGetsPos: -1, lastLinePos: 0, maxFline: 0, maxLineno: 0,
+             mdl: 0, width: 0, winch: 0, rawW: 0, rawH: 0, ndelaySet: 0, eofErrorOk: 1, readpos: 0, readSize: 0,
+             readbuf: array(COMMON_BUFSIZE, byte(0)), fl: [], fln: [], bufS: [], bufN: [], bufE: [],
+             emptyLineMarker: "~", numFiles: 0, currentFile: 1, filename: "", hasFilename: false, files: [],
+             numLines: 0, numMarks: 0, markLetter: array(15, 0), markLine: array(15, 0), matchLines: [],
+             matchPos: 0, wantedMatch: -1, numMatches: 0, pattern: None, patternValid: false, inEscape: false,
+             winsizeErr: false, terminated: true, termOrig: [], termLess: [], kb: read_key.newKeyBuf(), opts: 0}
+}
+
+fn isDigitC(c: int): bool { return c >= 48 && c <= 57 }
+fn isAlphaC(c: int): bool { return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) }
+
+fn pad7(n: int): str {
+    var s = n.toStr()
+    while len(s) < 7 { s = " " + s }
+    return s
+}
+
+// ---------------------------------------------------------------- terminal
+
+fn ndelayOn(fd: int): int {
+    let flags = sys.fcntl(fd, F_GETFL, 0)
+    sys.fcntl(fd, F_SETFL, flags | sys.O_NONBLOCK)
+    return flags
+}
+
+fn ndelayOff(fd: int) {
+    let flags = sys.fcntl(fd, F_GETFL, 0)
+    sys.fcntl(fd, F_SETFL, flags & ~sys.O_NONBLOCK)
+}
+
+// Reset terminal input to normal
+fn setTtyCooked(l: mut &L) {
+    bb.flushAll()
+    sys.tcsetattr(l.kbdFd, 0, &l.termOrig)
+}
+
+// Move the cursor to a position (x,y), where (0,0) is the top-left corner of the console
+fn moveCursor(line: int, col: int) {
+    bb.out("\x1b[" + line.toStr() + ";" + col.toStr() + "H")
+}
+
+fn clearLineStr(l: mut &L): str {
+    return "\x1b[" + (l.mdl + 2).toStr() + ";0H" + CLEAR_2_EOL
+}
+
+fn clearLine(l: mut &L) {
+    bb.out(&clearLineStr(l))
+}
+
+fn printHilite(s: &str) {
+    bb.out(HIGHLIGHT + s + NORMAL)
+}
+
+fn printStatusline(l: mut &L, s: &str) {
+    clearLine(l)
+    var t = s
+    if len(s) > l.width - 1 { t = s[0..l.width - 1] }
+    bb.out(HIGHLIGHT + t + NORMAL)
+}
+
+// Exit the program gracefully
+fn restoreTty(l: mut &L) {
+    setTtyCooked(l)
+    if l.kbdFdOrigFlags & sys.O_NONBLOCK == 0 { ndelayOff(l.kbdFd) }
+    clearLine(l)
+}
+
+fn lessExit(l: mut &L): never {
+    restoreTty(l)
+    bb.xexit(0)
+}
+
+// sig_catcher: restore the terminal, then die of the signal (the clear_line
+// text stays in stdout's buffer, which a signal death never flushes).
+fn sigCatcher(l: mut &L, sig: int): never {
+    setTtyCooked(l)
+    if l.kbdFdOrigFlags & sys.O_NONBLOCK == 0 { ndelayOff(l.kbdFd) }
+    sys.signalDisp(sig, sys.SIG_DFL)
+    sys.kill(sys.getpid(), sig)
+    bb.xexit(1)
+}
+
+// ---------------------------------------------------------------- re_wrap
+
+fn reWrap(l: mut &L) {
+    var w = l.width
+    if l.opts & FLAG_N != 0 { w -= 8 }
+    let old = l.fl.clone()
+    let oldn = l.fln.clone()
+    var nfl: []str = []
+    var nfn: []int = []
+    var newCurFline = 0
+    var srcIdx = 0
+    var sp = 0
+    var lineno = oldn[0]
+    var linebuf: []byte = []
+    var newLinePos = 0
+    while true {
+        var c = 0
+        if sp < len(old[srcIdx]) { c = int(old[srcIdx][sp]) }
+        var gotoNext = false
+        if c != 0 {
+            append(mut &linebuf, byte(c))
+            newLinePos += 1
+            if c == 9 {
+                newLinePos += 7
+                newLinePos = newLinePos & ~7
+            }
+            sp += 1
+            if newLinePos >= w {
+                // new line is full, create next one
+                gotoNext = true
+            } else {
+                continue
+            }
+        } else {
+            // old line ended, go to next old one
+            if l.curFline == srcIdx { newCurFline = len(nfl) }
+            srcIdx += 1
+            // no more lines? finish last new line (and exit the loop)
+            if srcIdx > l.maxFline {
+                gotoNext = true
+            } else {
+                sp = 0
+                if lineno != oldn[srcIdx] {
+                    // this is not a continuation line: create next _new_ line too
+                    gotoNext = true
+                } else {
+                    continue
+                }
+            }
+        }
+        if gotoNext {
+            // next_new:
+            append(mut &nfl, bstr(&linebuf))
+            append(mut &nfn, lineno)
+            if newLinePos < w {
+                // if we came here thru "goto next_new"
+                if srcIdx > l.maxFline { break }
+                lineno = oldn[srcIdx]
+            }
+            linebuf = []
+            newLinePos = 0
+        }
+    }
+    l.maxFline = len(nfl) - 1
+    l.fl = nfl
+    l.fln = nfn
+    l.lastLinePos = newLinePos
+    l.curFline = newCurFline
+    // max_lineno is screen-size independent
+    l.patternValid = false
+}
+
+fn copyBytes(b: &[byte]): []byte {
+    var r: []byte = []
+    for c in b { append(mut &r, c) }
+    return r
+}
+
+fn bstr(b: &[byte]): str {
+    var s = ""
+    for c in b { s.addByte(c) }
+    return s
+}
+
+fn atEnd(l: mut &L): bool {
+    if l.opts & FLAG_S != 0 {
+        return !(l.curFline <= l.maxFline && l.maxLineno > l.fln[l.curFline] + l.mdl)
+    }
+    return !(l.maxFline > l.curFline + l.mdl)
+}
+
+// ---------------------------------------------------------------- read_lines
+
+// Devilishly complex routine.
+//
+// Has to deal with EOF and EPIPE on input, with line wrapping, with last line
+// not ending in '\n' (possibly not ending YET!), with backspace and tabs.
+// It reads input again if last time we got an EOF (thus supporting growing
+// files) or EPIPE (watching output of slow process like make).
+fn readLines(l: mut &L) {
+    var fdflags = 0
+    var w = l.width
+    var oldMaxFline = l.maxFline
+
+    // (careful: max_fline can be -1)
+    if l.maxFline + 1 > MAXLINES { return }
+
+    if l.opts & FLAG_N != 0 { w -= 8 }
+
+    var cur: []byte = []
+    if !l.terminated {
+        // last_line_pos is still valid from previous read_lines()
+        for b in l.fl[l.maxFline].bytes() { append(mut &cur, b) }
+    } else {
+        l.maxFline += 1
+        l.lastLinePos = 0
+    }
+
+    // Consider these cases:
+    // "less FILE": can set O_NONBLOCK on open.
+    // "true | less": can't.
+    // "{ less; cat; } <FILE": can't. And must not confuse cat.
+    var ndelaySet = -1      // "don't know whether stdin is nonblocking"
+    var eagain = false
+
+    while true {            // read lines until we reach cur_fline or wanted_match
+        l.terminated = false
+        while true {        // read chars until we have a line
+            // if no unprocessed chars left, eat more
+            if l.readpos >= l.readSize {
+                // Read stdin, temporarily make it nonblocking (if it's not already)
+                if ndelaySet < 0 {
+                    ndelaySet = l.ndelaySet         // can be only 0 or 1
+                    if ndelaySet == 0 {
+                        fdflags = ndelayOn(0)
+                        if fdflags & sys.O_NONBLOCK != 0 { ndelaySet = 2 }  // it _was_ nonblocking, do NOT restore later
+                    }
+                }
+                // NB: we do NOT check last eof_error_ok before reading.
+                // This has the effect that e.g. PageDown on a regular file
+                // where we already reached EOF *will try reading anyway*,
+                // if the file is a growing log file, less *will* show the new data.
+                l.readpos = 0
+                l.eofErrorOk = sys.safeRead(0, mut &l.readbuf, COMMON_BUFSIZE)
+                l.readSize = l.eofErrorOk
+                if l.eofErrorOk <= 0 {
+                    if l.eofErrorOk < 0 && sys.errno() == sys.EAGAIN { eagain = true }
+                    l.readSize = 0      // -1 would be seen as UINT_MAX, prevent
+                    break               // goto reached_eof
+                }
+            }
+            var c = int(l.readbuf[l.readpos])
+            // backspace? [needed for manpages]
+            // <tab><bs> is (a) insane and
+            // (b) harder to do correctly, so we refuse to do it
+            if c == 8 && l.lastLinePos != 0 && len(cur) > 0 && cur[len(cur) - 1] != '\t' {
+                l.readpos += 1      // eat it
+                l.lastLinePos -= 1
+                let _ = pop(mut &cur)
+                continue
+            }
+            if l.opts & FLAG_R != 0 {
+                var discard = false
+                if c == 27 {
+                    discard = true
+                } else if l.inEscape {
+                    if isDigitC(c) || c == 91 || c == 59 || c == 109 {
+                        discard = true
+                    } else {
+                        // Hmm, unexpected end of "ESC [ N ; N m" sequence
+                        l.inEscape = false
+                    }
+                }
+                if discard {
+                    l.inEscape = c != 109
+                    l.readpos += 1
+                    continue
+                }
+            }
+            var newLastLinePos = l.lastLinePos + 1
+            if c == 9 {
+                newLastLinePos += 7
+                newLastLinePos = newLastLinePos & ~7
+            }
+            if newLastLinePos > w { break }
+            l.lastLinePos = newLastLinePos
+            // ok, we will eat this char
+            l.readpos += 1
+            if c == 10 {
+                l.terminated = true
+                l.lastLinePos = 0
+                break
+            }
+            // NUL is substituted by '\n'!
+            if c == 0 { c = 10 }
+            append(mut &cur, byte(c))
+        }                   // end of "read chars until we have a line" loop
+        // reached_eof:
+        if l.maxFline == len(l.fl) {
+            append(mut &l.fl, "")
+            append(mut &l.fln, 0)
+        }
+        l.fl[l.maxFline] = bstr(&cur)
+        l.fln[l.maxFline] = l.maxLineno
+        if l.terminated { l.maxLineno += 1 }
+
+        if l.maxFline >= MAXLINES {
+            l.eofErrorOk = 0        // Pretend we saw EOF
+            break
+        }
+        if !atEnd(l) {
+            if l.wantedMatch >= l.numMatches {      // goto_match called us
+                fillMatchLines(l, oldMaxFline)
+                oldMaxFline = l.maxFline
+            }
+            if l.wantedMatch < l.numMatches { break }
+        }
+        if l.eofErrorOk <= 0 {      // EOF or error?
+            if eagain {
+                l.eofErrorOk = 1    // "neither EOF nor error: stdin not ready"
+                // ^^^ needed to make main loop's poll() check stdin
+            }
+            break
+        }
+        l.maxFline += 1
+        cur = []
+        l.lastLinePos = 0
+    }                       // end of "read lines until we reach cur_fline" loop
+
+    if ndelaySet == 0 {     // stdin was not nonblocking, restore that
+        sys.fcntl(0, F_SETFL, fdflags)
+    }
+
+    if l.eofErrorOk == 0 {  // EOF?
+        l.numLines = l.maxLineno
+    }
+
+    fillMatchLines(l, oldMaxFline)
+    // prevent us from being stuck in search for a match
+    l.wantedMatch = -1
+}
+
+fn safeLineno(l: mut &L, flineIn: int): int {
+    var fline = flineIn
+    if fline >= l.maxFline { fline = l.maxFline - 1 }
+    // also catches empty file (max_fline == 0)
+    if fline < 0 { return 0 }
+    return l.fln[fline] + 1
+}
+
+// count number of lines in file
+fn updateNumLines(l: mut &L) {
+    // only do this for regular files
+    if l.numLines == REOPEN_AND_COUNT || l.numLines == REOPEN_STDIN {
+        var count = 0
+        var fd = sys.open("/proc/self/fd/0", sys.O_RDONLY)
+        if fd < 0 && l.numLines == REOPEN_AND_COUNT {
+            // "filename" is valid only if REOPEN_AND_COUNT
+            fd = sys.open(&l.filename, sys.O_RDONLY)
+        }
+        if fd < 0 {
+            // somebody stole my file!
+            l.numLines = NOT_REGULAR_FILE
+            return
+        }
+        var regular = false
+        match sys.fstat(fd) {
+            Some(st) { regular = st.isReg() }
+            None {}
+        }
+        if !regular {
+            l.numLines = NOT_REGULAR_FILE
+            sys.close(fd)
+            return
+        }
+        var buf: []byte = array(4096, byte(0))
+        var done = false
+        while !done {
+            let n = sys.safeRead(fd, mut &buf, 4096)
+            if n <= 0 { break }
+            for i in 0..n {
+                if buf[i] == '\n' {
+                    count += 1
+                    if count == MAXLINES {
+                        done = true
+                        break
+                    }
+                }
+            }
+        }
+        l.numLines = count
+        sys.close(fd)
+    }
+}
+
+// Print a status line if -M was specified
+fn mStatusPrint(l: mut &L) {
+    if l.lessGetsPos >= 0 { return }    // don't touch statusline while input is done!
+
+    clearLine(l)
+    var o = HIGHLIGHT + l.filename
+    if l.numFiles > 1 {
+        o += " (file " + l.currentFile.toStr() + " of " + l.numFiles.toStr() + ")"
+    }
+
+    let first = safeLineno(l, l.curFline)
+    var last = 0
+    if l.opts & FLAG_S != 0 {
+        last = first + l.mdl
+        if l.maxLineno < last { last = l.maxLineno }
+    } else {
+        last = safeLineno(l, l.curFline + l.mdl)
+    }
+    o += " lines " + first.toStr() + "-" + last.toStr()
+
+    updateNumLines(l)
+    if l.numLines >= 0 { o += "/" + l.numLines.toStr() }
+
+    if atEnd(l) {
+        o += " (END)"
+        if l.numFiles > 1 && l.currentFile != l.numFiles {
+            o += " - next: " + l.files[l.currentFile]
+        }
+    } else if l.numLines > 0 {
+        let percent = (100 * last + l.numLines / 2) / l.numLines
+        o += " " + (if percent <= 100 { percent } else { 100 }).toStr() + "%"
+    }
+    if l.eofErrorOk < 0 { o += " read error" }
+    o += NORMAL
+    bb.out(&o)
+}
+
+// Print the status line
+fn statusPrint(l: mut &L) {
+    if l.lessGetsPos >= 0 { return }    // don't touch statusline while input is done!
+
+    // Change the status if flags have been set
+    if l.opts & (FLAG_M | FLAG_m) != 0 {
+        mStatusPrint(l)
+        return
+    }
+    // No flags set
+
+    clearLine(l)
+    if l.curFline != 0 && !atEnd(l) {
+        bb.outByte(':')
+        return
+    }
+    var p = "(END)"
+    if l.curFline == 0 { p = l.filename.clone() }
+    if l.eofErrorOk < 0 { p = "read error" }
+    if l.numFiles > 1 {
+        bb.out(HIGHLIGHT + p + " (file " + l.currentFile.toStr() + " of " + l.numFiles.toStr() + ")" + NORMAL)
+        return
+    }
+    printHilite(&p)
+}
+
+// controls: NUL never encountered; TAB not converted; DEL and the infamous Meta-ESC
+fn isControl(b: byte): bool {
+    return (b >= 1 && b <= 8) || (b >= 10 && b <= 31) || b == 0x7f || b == 0x9b
+}
+
+// ctrlconv: why 40 instead of 4a? it is a replacement for '\n'.
+// '\n' is a former NUL - we subst it with @, not J
+fn ctrlconv(b: byte): byte {
+    if b == 0x7f { return '?' }
+    if b == 0x9b { return '{' }      // VT100's CSI, aka Meta-ESC. Who's inventor?
+    if b == 10 { return '@' }
+    return byte(int(b) + 0x40)
+}
+
+fn lineno7(l: mut &L, i: int): str {
+    if l.bufE[i] { return "        " }
+    // Width of 7 preserves tab spacing in the text
+    return pad7(l.bufN[i] + 1) + " "
+}
+
+fn printFound(l: mut &L, idx: int): str {
+    let line = l.bufS[idx].clone()
+    // buf: the quarantined version of line
+    var buf = ""
+    for b in line.bytes() {
+        if isControl(b) { buf.addByte('.') } else { buf.addByte(b) }
+    }
+    // Each part of the line that matches has the HIGHLIGHT
+    // and NORMAL escape sequences placed around it.
+    // NB: we regex against line, but insert text
+    // from quarantined copy (buf[]).
+    var growline = ""
+    var pos = 0
+    var eflags = 0
+    while true {
+        // Most of the time doesn't find the regex, optimize for that
+        var so = 0
+        var eo = 0
+        var ok = false
+        match &l.pattern {
+            Some(r) {
+                match r.exec(line[pos..], 1, eflags) {
+                    Some(m) {
+                        so = m[0].so
+                        eo = m[0].eo
+                        ok = true
+                    }
+                    None {}
+                }
+            }
+            None {}
+        }
+        // if even "" matches, treat it as "not a match"
+        if !ok || so >= eo { break }
+        growline += buf[pos..pos + so] + HIGHLIGHT + buf[pos + so..pos + eo] + NORMAL
+        pos += eo
+        eflags = xregcomp.REG_NOTBOL
+    }
+    return growline + buf[pos..] + "\n"
+}
+
+fn printAscii(s: &str): str {
+    var o = ""
+    var i = 0
+    let n = len(s)
+    while i < n {
+        var j = i
+        while j < n && !isControl(s[j]) { j += 1 }
+        if j > i {
+            if j == n { break }
+            o += s[i..j]
+            i = j
+        }
+        var b = ""
+        while i < n && isControl(s[i]) {
+            b.addByte(ctrlconv(s[i]))
+            i += 1
+        }
+        o += HIGHLIGHT + b + NORMAL
+    }
+    o += s[i..] + "\n"
+    return o
+}
+
+// Print the buffer
+fn bufferPrint(l: mut &L) {
+    var o = "\x1b[0;0H"
+    for i in 0..l.mdl + 1 {
+        o += CLEAR_2_EOL
+        if l.opts & FLAG_N != 0 { o += lineno7(l, i) }
+        if l.patternValid {
+            o += printFound(l, i)
+        } else {
+            o += printAscii(&l.bufS[i])
+        }
+    }
+    bb.out(&o)
+    if l.opts & (FLAG_E | FLAG_F) != 0 && l.eofErrorOk <= 0 {
+        let i = if l.opts & FLAG_F != 0 { 0 } else { l.curFline }
+        let d = l.maxFline - i
+        if d >= 0 && d <= l.mdl { lessExit(l) }
+    }
+    statusPrint(l)
+}
+
+fn bufferFillAndPrint(l: mut &L) {
+    var fpos = l.curFline
+
+    if l.opts & FLAG_S != 0 {
+        // Go back to the beginning of this line
+        while fpos != 0 && l.fln[fpos] == l.fln[fpos - 1] { fpos -= 1 }
+    }
+
+    l.bufS = []
+    l.bufN = []
+    l.bufE = []
+    var i = 0
+    while i <= l.mdl && fpos <= l.maxFline {
+        let lineno = l.fln[fpos]
+        append(mut &l.bufS, l.fl[fpos].clone())
+        append(mut &l.bufN, lineno)
+        append(mut &l.bufE, false)
+        i += 1
+        while true {
+            fpos += 1
+            if !(fpos <= l.maxFline && l.opts & FLAG_S != 0 && lineno == l.fln[fpos]) { break }
+        }
+    }
+    while i <= l.mdl {
+        append(mut &l.bufS, l.emptyLineMarker.clone())
+        append(mut &l.bufN, 0)
+        append(mut &l.bufE, true)
+        i += 1
+    }
+    bufferPrint(l)
+}
+
+// move cur_fline to a given line number, reading lines if necessary
+fn gotoLineno(l: mut &L, target: int) {
+    if target <= 0 {
+        l.curFline = 0
+    } else if target > l.fln[l.curFline] {
+        while true {        // retry:
+            while l.fln[l.curFline] != target && l.curFline < l.maxFline { l.curFline += 1 }
+            // target not reached but more input is available
+            if l.fln[l.curFline] != target && l.eofErrorOk > 0 {
+                readLines(l)
+                continue
+            }
+            break
+        }
+    } else {
+        // search backwards through already-read lines
+        while l.fln[l.curFline] != target && l.curFline > 0 { l.curFline -= 1 }
+    }
+}
+
+fn capCurFline(l: mut &L) {
+    if l.opts & FLAG_S != 0 {
+        if l.curFline > l.maxFline { l.curFline = l.maxFline }
+        if l.fln[l.curFline] + l.mdl > l.maxLineno + TILDES {
+            gotoLineno(l, l.maxLineno - l.mdl + TILDES)
+            readLines(l)
+        }
+    } else {
+        if l.curFline + l.mdl > l.maxFline + TILDES { l.curFline = l.maxFline - l.mdl + TILDES }
+        if l.curFline < 0 { l.curFline = 0 }
+    }
+}
+
+// Move the buffer up and down in the file in order to scroll
+fn bufferDown(l: mut &L, nlines: int) {
+    if l.opts & FLAG_S != 0 {
+        gotoLineno(l, l.fln[l.curFline] + nlines)
+    } else {
+        l.curFline += nlines
+    }
+    readLines(l)
+    capCurFline(l)
+    bufferFillAndPrint(l)
+}
+
+fn bufferUp(l: mut &L, nlines: int) {
+    if l.opts & FLAG_S != 0 {
+        gotoLineno(l, l.fln[l.curFline] - nlines)
+    } else {
+        l.curFline -= nlines
+        if l.curFline < 0 { l.curFline = 0 }
+    }
+    readLines(l)
+    bufferFillAndPrint(l)
+}
+
+// display a given line where the argument can be either an index into
+// the flines array or a line number
+fn bufferToLine(l: mut &L, linenum: int, isLineno: bool) {
+    if linenum <= 0 {
+        l.curFline = 0
+    } else if isLineno {
+        gotoLineno(l, linenum)
+    } else {
+        l.curFline = linenum
+    }
+    readLines(l)
+    capCurFline(l)
+    bufferFillAndPrint(l)
+}
+
+fn bufferLine(l: mut &L, linenum: int) { bufferToLine(l, linenum, false) }
+
+fn bufferLineno(l: mut &L, lineno: int) { bufferToLine(l, lineno, true) }
+
+fn openFileAndReadLines(l: mut &L) {
+    l.ndelaySet = 0
+    if l.hasFilename {
+        xio.xmoveFd(xio.xopen(&l.filename, sys.O_RDONLY), 0)
+        ndelayOn(0)
+        l.ndelaySet = 1
+        l.numLines = REOPEN_AND_COUNT
+    } else {
+        // "less" with no arguments in argv[]
+        // For status line only
+        l.filename = "standard input"
+        l.hasFilename = true
+        l.numLines = REOPEN_STDIN
+    }
+    l.readpos = 0
+    l.readSize = 0
+    l.lastLinePos = 0
+    l.terminated = true
+    readLines(l)
+}
+
+// Reinitialize everything for a new file - free the memory and start over
+fn reinitialize(l: mut &L) {
+    l.fl = []
+    l.fln = []
+    l.maxFline = -1
+    l.curFline = 0
+    l.maxLineno = 0
+    openFileAndReadLines(l)
+    if l.winsizeErr { bb.out("\x1b[999;999H\x1b[6n") }
+    bufferFillAndPrint(l)
+}
+
+// ---------------------------------------------------------------- keyboard
+
+// safe_read_key: read_key retried on EINTR.
+fn safeReadKey(l: mut &L): int {
+    while true {
+        let k = read_key.readKey(mut &l.kb, l.kbdFd, -2)
+        if k == -1 && l.kb.interrupted { continue }
+        return k
+    }
+    return -1
+}
+
+// Poll stdin and keyboard.
+// If stdin has more data, redraw and repeat.
+// Return keycode when a key is pressed.
+fn getchNowait(l: mut &L): int {
+    while true {            // again:
+        sys.tcsetattr(l.kbdFd, 0, &l.termLess)
+        // NB: select/poll returns whenever read will not block. Therefore:
+        // if eof is reached, select/poll will return immediately
+        // because read will immediately return 0 bytes.
+        // Even if select/poll says that input is available, read CAN block
+        // (switch fd into O_NONBLOCK'ed mode to avoid it)
+        var dontPollStdin = true
+        // Are we interested in stdin?
+        if atEnd(l) {
+            if l.eofErrorOk > 0 { dontPollStdin = false }   // did NOT reach EOF/error yet
+        }
+        // Position cursor if line input is done
+        if l.lessGetsPos >= 0 { moveCursor(l.mdl + 2, l.lessGetsPos + 1) }
+        bb.flushAll()
+
+        var kbdReady = true
+        if len(l.kb.pend) == 0 {    // if nothing is buffered
+            kbdReady = false
+            while true {
+                // NB: SIGWINCH interrupts poll(): here a resize is looked for every 100 ms
+                let r = sys.poll2(if dontPollStdin { -1 } else { 0 }, 1, l.kbdFd, 1, 100)
+                let t = xfuncs.getTerminalWidthHeight(l.kbdFd)
+                if !t.err && (t.width != l.rawW || t.height != l.rawH) {
+                    l.rawW = t.width
+                    l.rawH = t.height
+                    l.winch += 1
+                }
+                if l.winch != 0 { return 92 }   // '\\': anything which has no defined function
+                if r != 0 {
+                    kbdReady = r > 0 && ((r >> 16) & 0xffff) != 0
+                    break
+                }
+            }
+        }
+        var haveKey = false
+        var key = 0
+        if kbdReady {
+            // We have kbd_fd in O_NONBLOCK mode, read inside safe_read_key()
+            // would not block even if there is no input available
+            key = safeReadKey(l)
+            if key == -1 {
+                if sys.errno() != sys.EAGAIN {
+                    // EOF/error (ssh session got killed etc)
+                    lessExit(l)
+                }
+            } else {
+                haveKey = true
+            }
+        }
+        if !haveKey {
+            // no_kbd_input:
+            // No keyboard input available. Since poll() did return,
+            // we should have input on stdin
+            readLines(l)
+            bufferFillAndPrint(l)
+            continue
+        }
+        if key > 0 && key < 256 {
+            // ISIG is off: the signal characters are acted on here
+            if key == xfuncs.cc(&l.termOrig, xfuncs.VINTR) && key != 0 { sigCatcher(l, sys.SIGINT) }
+            if key == xfuncs.cc(&l.termOrig, VQUIT) && key != 0 { sigCatcher(l, sys.SIGQUIT) }
+            if key == xfuncs.cc(&l.termOrig, xfuncs.VSUSP) && key != 0 {
+                setTtyCooked(l)
+                sys.kill(sys.getpid(), sys.SIGTSTP)
+                // continued: as after poll() was interrupted
+                readLines(l)
+                bufferFillAndPrint(l)
+                continue
+            }
+        }
+        setTtyCooked(l)
+        return key
+    }
+    return 0
+}
+
+// Grab a character from input without requiring the return key.
+// May return KEYCODE_xxx values.
+// Note that this function works best with raw input.
+fn lessGetch(l: mut &L, pos: int): int {
+    while true {
+        l.lessGetsPos = pos
+        let key = getchNowait(l)
+        l.lessGetsPos = -1
+        // Discard Ctrl-something chars.
+        if key >= 0 && key < 32 && key != 0x0d && key != 8 { continue }
+        return key
+    }
+    return 0
+}
+
+fn lessGets(l: mut &L, sz: int): str {
+    var i = 0
+    var result = ""
+    while true {
+        l.lessGetsPos = sz + i
+        var c = getchNowait(l)
+        if c == 0x0d {
+            l.lessGetsPos = -1
+            return result
+        }
+        if c == 0x7f { c = 8 }
+        if c == 8 && i > 0 {
+            bb.out("\x08 \x08")
+            i -= 1
+            result = result[0..i].clone()
+        }
+        if c < 32 { continue }      // filters out KEYCODE_xxx too (<0)
+        if i >= l.width - sz - 1 { continue }   // len limit
+        bb.outByte(byte(c & 0xff))
+        result.addByte(byte(c & 0xff))
+        i += 1
+    }
+    return result
+}
+
+fn examineFile(l: mut &L) {
+    printStatusline(l, "Examine: ")
+    let newFname = lessGets(l, 9)
+    if len(newFname) == 0 {
+        statusPrint(l)
+        return
+    }
+    if sys.access(&newFname, 4) != 0 {
+        printStatusline(l, "Cannot read this file")
+        return
+    }
+    l.filename = newFname
+    l.hasFilename = true
+    // files start by = argv. why we assume that argv is infinitely long??
+    if len(l.files) == 0 {
+        append(mut &l.files, l.filename.clone())
+    } else {
+        l.files[0] = l.filename.clone()
+    }
+    l.numFiles = 1
+    l.currentFile = 1
+    reinitialize(l)
+}
+
+// This function changes the file currently being paged. direction can be one of the following:
+// -1: go back one file
+//  0: go to the first file
+//  1: go forward one file
+fn changeFile(l: mut &L, direction: int) {
+    if l.currentFile != (if direction > 0 { l.numFiles } else { 1 }) {
+        l.currentFile = if direction != 0 { l.currentFile + direction } else { 1 }
+        // (C reads argv past its NULL when there are no files; "" here)
+        l.filename = if l.currentFile - 1 < len(l.files) { l.files[l.currentFile - 1].clone() } else { "" }
+        l.hasFilename = true
+        reinitialize(l)
+    } else {
+        printStatusline(l, if direction > 0 { "No next file" } else { "No previous file" })
+    }
+}
+
+fn removeCurrentFile(l: mut &L) {
+    if l.numFiles >= 2 {
+        var i = 0
+        if l.currentFile != 1 {
+            changeFile(l, -1)
+            i = l.currentFile + 1
+        } else {
+            changeFile(l, 1)
+            l.currentFile -= 1
+            i = 1
+        }
+        while i < l.numFiles {
+            l.files[i - 1] = l.files[i].clone()
+            i += 1
+        }
+        l.numFiles -= 1
+    }
+    // fix status line: take new num_files into account
+    statusPrint(l)
+}
+
+fn colonProcess(l: mut &L) {
+    // Clear the current line and print a prompt
+    printStatusline(l, " :")
+
+    let keypress = lessGetch(l, 2)
+    if keypress == int('d') {
+        removeCurrentFile(l)
+    } else if keypress == int('e') {
+        examineFile(l)
+    } else if keypress == int('f') {
+        mStatusPrint(l)
+    } else if keypress == int('n') {
+        changeFile(l, 1)
+    } else if keypress == int('p') {
+        changeFile(l, -1)
+    } else if keypress == int('q') {
+        lessExit(l)
+    } else if keypress == int('x') {
+        changeFile(l, 0)
+    }
+}
+
+// ---------------------------------------------------------------- regexp
+
+fn normalizeMatchPos(l: mut &L, matchIn: int) {
+    var m = matchIn
+    if m >= l.numMatches { m = l.numMatches - 1 }
+    if m < 0 { m = 0 }
+    l.matchPos = m
+}
+
+fn gotoMatch(l: mut &L, matchIn: int) {
+    var m = matchIn
+    if !l.patternValid { return }
+    if m < 0 { m = 0 }
+    // Try to find next match if eof isn't reached yet
+    if m >= l.numMatches && l.eofErrorOk > 0 {
+        l.wantedMatch = m       // "I want to read until I see N'th match"
+        readLines(l)
+    }
+    if l.numMatches != 0 {
+        normalizeMatchPos(l, m)
+        bufferLine(l, l.matchLines[l.matchPos])
+    } else {
+        printStatusline(l, "No matches found")
+    }
+}
+
+fn fillMatchLines(l: mut &L, posIn: int) {
+    var pos = posIn
+    if !l.patternValid { return }
+    // Run the regex on each line of the current file
+    while pos <= l.maxFline {
+        var hit = false
+        match &l.pattern {
+            Some(r) { hit = r.matches(&l.fl[pos], 0) }
+            None {}
+        }
+        // If this line matches and we didn't match it last time
+        if hit && !(l.numMatches != 0 && l.matchLines[l.numMatches - 1] == pos) {
+            if l.numMatches == len(l.matchLines) {
+                append(mut &l.matchLines, pos)
+            } else {
+                l.matchLines[l.numMatches] = pos
+            }
+            l.numMatches += 1
+        }
+        pos += 1
+    }
+}
+
+fn regexProcess(l: mut &L) {
+    // Reset variables
+    l.matchLines = []
+    l.matchPos = 0
+    l.numMatches = 0
+    if l.patternValid {
+        l.pattern = None
+        l.patternValid = false
+    }
+
+    // Get the uncompiled regular expression from the user
+    clearLine(l)
+    bb.outByte(if l.opts & LESS_STATE_MATCH_BACKWARDS != 0 { '?' } else { '/' })
+    let uncompRegex = lessGets(l, 1)
+    if len(uncompRegex) == 0 {
+        bufferPrint(l)
+        return
+    }
+
+    // Compile the regex and check for errors
+    match xregcomp.regcompOrErrmsg(&uncompRegex, if l.opts & FLAG_I != 0 { xregcomp.REG_ICASE } else { 0 }) {
+        Ok(r) {
+            l.pattern = Some(r)
+        }
+        Err(e) {
+            printStatusline(l, &e)
+            return
+        }
+    }
+
+    l.patternValid = true
+    l.matchPos = 0
+    fillMatchLines(l, 0)
+    while l.matchPos < l.numMatches {
+        if l.matchLines[l.matchPos] > l.curFline { break }
+        l.matchPos += 1
+    }
+    if l.opts & LESS_STATE_MATCH_BACKWARDS != 0 { l.matchPos -= 1 }
+
+    // It's possible that no matches are found yet.
+    // goto_match() will read input looking for match,
+    // if needed
+    gotoMatch(l, l.matchPos)
+}
+
+fn numberProcess(l: mut &L, firstDigit: int) {
+    var numInput = ""
+    numInput.addByte(byte(firstDigit))
+
+    // Clear the current line, print a prompt, and then print the digit
+    clearLine(l)
+    bb.out(":" + numInput)
+
+    // Receive input until a letter is given
+    var i = 1
+    var keypress = 0
+    while i < 15 {
+        keypress = lessGetch(l, i + 1)
+        if keypress > 255 || keypress < 0 || !isDigitC(keypress) { break }
+        numInput.addByte(byte(keypress))
+        bb.outByte(byte(keypress))
+        i += 1
+    }
+
+    // bb_strtou: on format error, num == -1
+    var n = 0
+    for b in numInput.bytes() { n = n * 10 + int(b - '0') }
+    if n < 1 || n > MAXLINES {
+        bufferPrint(l)
+        return
+    }
+
+    // We now know the number and the letter entered, so we process them
+    if keypress == read_key.KEYCODE_DOWN || keypress == int('z') || keypress == int('d') || keypress == int('e') ||
+       keypress == int(' ') || keypress == 13 {
+        bufferDown(l, n)
+    } else if keypress == read_key.KEYCODE_UP || keypress == int('b') || keypress == int('w') || keypress == int('y') ||
+              keypress == int('u') {
+        bufferUp(l, n)
+    } else if keypress == int('g') || keypress == int('<') || keypress == int('G') || keypress == int('>') {
+        bufferLineno(l, n - 1)
+    } else if keypress == int('p') || keypress == int('%') {
+        updateNumLines(l)
+        n = n * (if l.numLines > 0 { l.numLines } else { l.maxLineno }) / 100
+        bufferLineno(l, n)
+    } else if keypress == int('n') {
+        gotoMatch(l, l.matchPos + n)
+    } else if keypress == int('/') {
+        l.opts = l.opts & ~LESS_STATE_MATCH_BACKWARDS
+        regexProcess(l)
+    } else if keypress == int('?') {
+        l.opts = l.opts | LESS_STATE_MATCH_BACKWARDS
+        regexProcess(l)
+    }
+}
+
+fn flagChange(l: mut &L) {
+    clearLine(l)
+    bb.outByte('-')
+    let keypress = lessGetch(l, 1)
+
+    if keypress == int('M') {
+        l.opts = l.opts ^ FLAG_M
+    } else if keypress == int('m') {
+        l.opts = l.opts ^ FLAG_m
+    } else if keypress == int('E') {
+        l.opts = l.opts ^ FLAG_E
+    } else if keypress == int('~') {
+        l.opts = l.opts ^ FLAG_TILDE
+    } else if keypress == int('S') {
+        l.opts = l.opts ^ FLAG_S
+        bufferFillAndPrint(l)
+    } else if keypress == int('N') {
+        l.opts = l.opts ^ FLAG_N
+        reWrap(l)
+        bufferFillAndPrint(l)
+    }
+}
+
+fn saveInputToFile(l: mut &L) {
+    var msg = ""
+    printStatusline(l, "Log file: ")
+    let currentLine = lessGets(l, 10)
+    if len(currentLine) > 0 {
+        match xio.fopenForWrite(&currentLine) {
+            Some(fp) {
+                var f = fp
+                for i in 0..l.maxFline + 1 {
+                    f.write(&l.fl[i])
+                    f.writeByte('\n')
+                }
+                f.close()
+                msg = "Done"
+            }
+            None { msg = "Error opening log file" }
+        }
+    }
+    printStatusline(l, &msg)
+}
+
+fn addMark(l: mut &L) {
+    printStatusline(l, "Mark: ")
+    let letter = lessGetch(l, 6)
+
+    if isAlphaC(letter) {
+        // If we exceed 15 marks, start overwriting previous ones
+        if l.numMarks == 14 { l.numMarks = 0 }
+
+        l.markLetter[l.numMarks] = letter
+        l.markLine[l.numMarks] = l.curFline
+        l.numMarks += 1
+    } else {
+        printStatusline(l, "Invalid mark letter")
+    }
+}
+
+fn gotoMark(l: mut &L) {
+    printStatusline(l, "Go to mark: ")
+    let letter = lessGetch(l, 12)
+    clearLine(l)
+
+    if isAlphaC(letter) {
+        var i = 0
+        while i <= l.numMarks {
+            if letter == l.markLetter[i] {
+                bufferLine(l, l.markLine[i])
+                break
+            }
+            i += 1
+        }
+        if l.numMarks == 14 && letter != l.markLetter[14] { printStatusline(l, "Mark not set") }
+    } else {
+        printStatusline(l, "Invalid mark letter")
+    }
+}
+
+fn oppBracket(bracketIn: int): int {
+    var bracket = bracketIn
+    if bracket == int('{') || bracket == int('[') {      // '}' == '{' + 2. Same for '['
+        bracket += 1
+        bracket += 1
+    } else if bracket == int('(') {                 // ')' == '(' + 1
+        bracket += 1
+    } else if bracket == int('}') || bracket == int(']') {
+        bracket -= 1
+        bracket -= 1
+    } else if bracket == int(')') {
+        bracket -= 1
+    }
+    return bracket
+}
+
+fn hasByte(s: &str, c: int): bool {
+    for b in s.bytes() {
+        if int(b) == c { return true }
+    }
+    return false
+}
+
+fn matchRightBracket(l: mut &L, bracketIn: int) {
+    var i = l.curFline
+
+    if i >= l.maxFline || !hasByte(&l.fl[i], bracketIn) {
+        printStatusline(l, "No bracket in top line")
+        return
+    }
+
+    let bracket = oppBracket(bracketIn)
+    while i < l.maxFline {
+        if hasByte(&l.fl[i], bracket) {
+            // Line with matched right bracket becomes last visible line
+            bufferLine(l, i - l.mdl)
+            return
+        }
+        i += 1
+    }
+    printStatusline(l, "No matching bracket found")
+}
+
+fn matchLeftBracket(l: mut &L, bracketIn: int) {
+    var i = l.curFline + l.mdl
+
+    if i >= l.maxFline || !hasByte(&l.fl[i], bracketIn) {
+        printStatusline(l, "No bracket in bottom line")
+        return
+    }
+
+    let bracket = oppBracket(bracketIn)
+    while i >= 0 {
+        if hasByte(&l.fl[i], bracket) {
+            // Line with matched left bracket becomes first visible line
+            bufferLine(l, i)
+            return
+        }
+        i -= 1
+    }
+    printStatusline(l, "No matching bracket found")
+}
+
+fn keypressProcess(l: mut &L, keypress: int) {
+    if keypress == read_key.KEYCODE_DOWN || keypress == int('e') || keypress == int('j') || keypress == 0x0d {
+        bufferDown(l, 1)
+    } else if keypress == read_key.KEYCODE_UP || keypress == int('y') || keypress == int('k') {
+        bufferUp(l, 1)
+    } else if keypress == read_key.KEYCODE_PAGEDOWN || keypress == int(' ') || keypress == int('z') || keypress == int('f') {
+        bufferDown(l, l.mdl + 1)
+    } else if keypress == read_key.KEYCODE_PAGEUP || keypress == int('w') || keypress == int('b') {
+        bufferUp(l, l.mdl + 1)
+    } else if keypress == int('d') {
+        bufferDown(l, (l.mdl + 1) / 2)
+    } else if keypress == int('u') {
+        bufferUp(l, (l.mdl + 1) / 2)
+    } else if keypress == read_key.KEYCODE_HOME || keypress == int('g') || keypress == int('p') || keypress == int('<') ||
+              keypress == int('%') {
+        bufferLine(l, 0)
+    } else if keypress == read_key.KEYCODE_END || keypress == int('G') || keypress == int('>') {
+        l.curFline = MAXLINES
+        readLines(l)
+        bufferLine(l, l.curFline)
+    } else if keypress == int('q') || keypress == int('Q') {
+        lessExit(l)
+    } else if keypress == int('m') {
+        addMark(l)
+        bufferPrint(l)
+    } else if keypress == int('\'') {
+        gotoMark(l)
+        bufferPrint(l)
+    } else if keypress == int('r') || keypress == int('R') {
+        // TODO: (1) also bind ^R, ^L to this?
+        // (2) re-measure window size?
+        bufferPrint(l)
+    } else if keypress == int('s') {
+        saveInputToFile(l)
+    } else if keypress == int('E') {
+        examineFile(l)
+    } else if keypress == int('=') {
+        mStatusPrint(l)
+    } else if keypress == int('/') {
+        l.opts = l.opts & ~LESS_STATE_MATCH_BACKWARDS
+        regexProcess(l)
+    } else if keypress == int('n') {
+        gotoMatch(l, l.matchPos + 1)
+    } else if keypress == int('N') {
+        gotoMatch(l, l.matchPos - 1)
+    } else if keypress == int('?') {
+        l.opts = l.opts | LESS_STATE_MATCH_BACKWARDS
+        regexProcess(l)
+    } else if keypress == int('-') {
+        flagChange(l)
+        bufferPrint(l)
+    } else if keypress == int('{') || keypress == int('(') || keypress == int('[') {
+        matchRightBracket(l, keypress)
+    } else if keypress == int('}') || keypress == int(')') || keypress == int(']') {
+        matchLeftBracket(l, keypress)
+    } else if keypress == int(':') {
+        colonProcess(l)
+    }
+
+    if isDigitC(keypress) { numberProcess(l, keypress) }
+}
+
+// The part of the main loop after the window size is known (got_size:).
+// True: "goto again" (another resize came in meanwhile).
+fn gotSize(l: mut &L): bool {
+    // 20: two tabstops + 4
+    if l.width < 20 { l.width = 20 }
+    if l.mdl < 3 { l.mdl = 3 }
+    l.mdl -= 2
+    // Avoid re-wrap and/or redraw if we already know
+    // we need to do it again. These ops are expensive
+    if l.winch != 0 { return true }
+    reWrap(l)
+    if l.winch != 0 { return true }
+    bufferFillAndPrint(l)
+    // This took some time. Loop back and check,
+    // were there another SIGWINCH?
+    return false
+}
+
+fn resizeLoop(l: mut &L, haveSize: bool) {
+    var skip = haveSize
+    while skip || l.winch != 0 {
+        if !skip {
+            // again:
+            l.winch -= 1
+            let t = xfuncs.getTerminalWidthHeight(l.kbdFd)
+            l.width = t.width
+            l.mdl = t.height
+            l.winsizeErr = t.err
+        }
+        skip = false
+        let _ = gotSize(l)
+    }
+}
+
+pub fn main(argvIn: []str): int {
+    var l = newL()
+    var argv = argvIn.clone()
+
+    // TODO: -x: do not interpret backspace, -xx: tab also
+    // -xxx: newline also
+    // -w N: assume width N (-xxx -w 32: hex viewer of sorts)
+    // -s: condense many empty lines to one
+    //     (used by some setups for manpage display)
+    let o = getopt.getopt32(&argv, "EMmN~IFSRT:sX")
+    l.opts = o.flags
+    l.files = o.argv.clone()
+    l.numFiles = len(l.files)
+
+    // Tools typically pass LESS="FRSXMK".
+    // The options we don't understand are ignored.
+    match bb.getenv("LESS") {
+        Some(c) {
+            for ch in c.bytes() {
+                if ch == 'F' {
+                    l.opts = l.opts | FLAG_F
+                } else if ch == 'M' {
+                    l.opts = l.opts | FLAG_M
+                } else if ch == 'R' {
+                    l.opts = l.opts | FLAG_R
+                } else if ch == 'S' {
+                    l.opts = l.opts | FLAG_S
+                }
+            }
+        }
+        None {}
+    }
+
+    // Another popular pager, most, detects when stdout
+    // is not a tty and turns into cat. This makes sense.
+    if !sys.isatty(1) { return bb_cat.bbCat(&l.files) }
+
+    if l.numFiles == 0 {
+        if sys.isatty(0) {
+            // Just "less"? No args and no redirection?
+            bb.showUsage()
+        }
+    } else {
+        l.filename = l.files[0].clone()
+        l.hasFilename = true
+    }
+
+    if l.opts & FLAG_TILDE != 0 { l.emptyLineMarker = "" }
+
+    // Some versions of less can survive w/o controlling tty,
+    // try to do the same. This also allows to specify an alternative
+    // tty via "less 1<>TTY".
+    //
+    // We prefer not to use STDOUT_FILENO directly,
+    // since we want to set this fd to non-blocking mode,
+    // and not interfere with other processes which share stdout with us.
+    var ttyFd = -1
+    match sys.ttyname(1) {
+        Some(name) { ttyFd = sys.open(&name, sys.O_RDONLY) }
+        None {}
+    }
+    if ttyFd < 0 {
+        // Try controlling tty
+        ttyFd = sys.open("/dev/tty", sys.O_RDONLY)
+        if ttyFd < 0 {
+            // If all else fails, less 481 uses stdout. Mimic that
+            ttyFd = 1
+        }
+    }
+    l.kbdFdOrigFlags = ndelayOn(ttyFd)
+    l.kbdFd = ttyFd      // save in a global
+
+    // ISIG is cleared: see the header
+    let raw = xfuncs.getTermiosAndMakeRaw(ttyFd, xfuncs.TERMIOS_RAW_CRNL_INPUT | xfuncs.TERMIOS_CLEAR_ISIG)
+    l.termLess = copyBytes(&raw.newterm)
+    l.termOrig = copyBytes(&raw.oldterm)
+
+    let t = xfuncs.getTerminalWidthHeight(ttyFd)
+    l.width = t.width
+    l.mdl = t.height
+    l.winsizeErr = t.err
+    l.rawW = t.width
+    l.rawH = t.height
+    // 20: two tabstops + 4
+    if l.width < 20 || l.mdl < 3 { return bb_cat.bbCat(&l.files) }
+    l.mdl -= 2
+
+    reinitialize(mut &l)
+    while true {
+        while l.winch != 0 { resizeLoop(mut &l, false) }
+        let keypress = lessGetch(mut &l, -1)    // -1: do not position cursor
+        if keypress == read_key.KEYCODE_CURSOR_POS {
+            l.width = l.kb.col & 0x7fff
+            l.mdl = l.kb.row & 0x7fff
+            resizeLoop(mut &l, true)
+            continue
+        }
+        keypressProcess(mut &l, keypress)
+    }
+    return 0
+}
