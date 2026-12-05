@@ -51,6 +51,7 @@
 | hostid | coreutils/hostid.c | 1/1 | 7/7 |  |
 | id | coreutils/id.c | 4/4 | 53/53 |  |
 | install | coreutils/install.c | n/a | 48/48 |  |
+| ipcalc | networking/ipcalc.c | n/a | 39/39 |  |
 | join | coreutils/join.c | 11/11 | 48/48 |  |
 | link | coreutils/link.c | n/a | 10/10 |  |
 | ln | coreutils/ln.c | 6/6 | 36/36 | n/a |
