@@ -50,6 +50,7 @@
 | ipcrm | util-linux/ipcrm.c | - | 32/32 |  |
 | ipcs | util-linux/ipcs.c | - | 28/28 |  |
 | join | coreutils/join.c | 11/11 | 48/48 |  |
+| last | util-linux/last_fancy.c | - | 20/20 |  |
 | linux32 | util-linux/setarch.c | - | in setarch cases |  |
 | linux64 | util-linux/setarch.c | - | in setarch cases |  |
 | lspci | util-linux/lspci.c | - | 14/14 |  |
@@ -111,11 +112,15 @@
 | unshare | util-linux/unshare.c | - | 37/37 |  |
 | unxz | archival/bbunzip.c | no upstream tests | 55/55 (with xzcat, xz) |  |
 | unzip | archival/unzip.c | 2/4 (the 2 lzma tests fail the same way on the reference) | 132/132 | 7/7 |
+| users | coreutils/who.c | - | 6/6 |  |
 | usleep | coreutils/usleep.c |  | 15/15 | 2/2 |
 | uudecode | coreutils/uudecode.c |  | 39/39 |  |
 | uuencode | coreutils/uuencode.c | 19/19 | 18/18 |  |
 | uuidgen | util-linux/uuidgen.c | - | 8/8 (random output checked by pattern) |  |
+| w | coreutils/who.c | - | 8/8 |  |
+| wall | util-linux/wall.c | - | 10/10 (the [root] cases run in a mount namespace with a tmpfs /dev) |  |
 | wc | coreutils/wc.c | 5/5 | 40/40 |  |
+| who | coreutils/who.c | - | 12/12 |  |
 | xargs | findutils/xargs.c | 12/12 | 97/97 | 6/6 |
 | xxd | util-linux/hexdump_xxd.c | 10/10 | 90/90 |  |
 | xz | archival/bbunzip.c | no upstream tests | in unxz cases |  |
