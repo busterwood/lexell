@@ -39,6 +39,7 @@
 | gzip | archival/gzip.c | 3/3, 1 untested (levels off) | 55/55 | 4/4 |
 | head | coreutils/head.c | 3/3 | 42/42 | 4/4 |
 | hostid | coreutils/hostid.c | 1/1 | 7/7 |  |
+| iostat | procps/iostat.c |  | 32/32 |  |
 | join | coreutils/join.c | 11/11 | 48/48 |  |
 | kill | procps/kill.c |  | 54/54 |  |
 | killall | procps/kill.c |  | 38/38 |  |
