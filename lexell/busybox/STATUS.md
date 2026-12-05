@@ -71,12 +71,14 @@
 | od | coreutils/od.c | 22/22 | 65/65 |  |
 | paste | coreutils/paste.c | 7/7 | 32/32 |  |
 | patch | editors/patch.c | 14/14 | 87/87 (1 skipped: the reference segfaults on -p-1) | 1/1 |
+| pipe_progress | debianutils/pipe_progress.c | - | 10/10 |  |
 | printenv | coreutils/printenv.c |  | 17/17 |  |
 | printf | coreutils/printf.c | 25/25 | 70/70 |  |
 | renice | util-linux/renice.c | - | 25/25 |  |
 | rev | util-linux/rev.c | 4/4 | 23/23 | |
 | rpm | archival/rpm.c | none upstream | 45/45 | |
 | rpm2cpio | archival/rpm.c | none upstream | 16/16 | |
+| run-parts | debianutils/run_parts.c | - | 33/33 |  |
 | script | util-linux/script.c | - | 33/33, tmux 7/7 |  |
 | scriptreplay | util-linux/scriptreplay.c | - | 21/21 |  |
 | sed | editors/sed.c | 93/96 (the 3 failures are known bugs and fail in the reference too) | 250/250 | 4/4 |
