@@ -6,6 +6,7 @@
 | [[ | coreutils/test.c | (as test) | (as test: every case runs `[[`) | (as test) |
 | arch | coreutils/uname.c | - | (as uname: cases run `arch`) |  |
 | arp | networking/arp.c | - | 56/56 | - |
+| arping | networking/arping.c | - | 45/45 | - |
 | ascii | miscutils/ascii.c | - | 6/6 |  |
 | ash | shell/ash.c | 366/375 (the 9 failures fail in the reference too, with the same output) | 246/246 + 1 skipped (Lexell stack overflow exits 4, C dies of SIGSEGV) | 44/44 |
 | base32 | coreutils/uudecode.c |  | 35/35 |  |
