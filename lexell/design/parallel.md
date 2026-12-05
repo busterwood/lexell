@@ -493,6 +493,20 @@ and `fs.readlink` were stubs, and `strerror` knew four errnos.
    tests (SIGTERM drains, and the refusals that exist because fork copies
    threads, the event loop or tasks) have no Windows counterpart and say
    `// posix:`.
-4. The remainder: `heap_trim_returns`, `os_paths_stdin`, `pgwire_codec`,
-   `pgwire_config`, `redis_basic`, `sqlserver_fake_bulk`, `openai_*`,
-   `lxa_provider_keys`, `lxa_signin`. `task_postgres_*` need a database.
+4. The remainder: `pgwire_codec`, `pgwire_config`, `redis_basic`,
+   `sqlserver_fake_bulk`, `openai_*`, `lxa_provider_keys`, `lxa_signin`.
+   `task_postgres_*` need a database.
+
+**Where the http_* tests stand** (a first-mismatch diff of each, 2026-12-05):
+`http_h2_hardening` passes; `http_basic` and `http_h1_hardening` stop at their
+TLS section (the OpenSSL DLLs are not installed for Wine) and say `// needs:
+ssl`. `http_server_emfile` and `http_server_flood` print "workers: gave up
+after 6 crashes" - they are `task.workers` programs and wait on item 3.
+`http_server_drain` hangs. `http_server_hangup` closes the connection but the
+handler runs to its end instead of being cancelled ("handler finished", not
+"handler cancelled"). `http_server_slow` closes a slowloris connection after
+2003 ms where 1000 is expected: a deadline that is arrived at twice.
+`http_server_log` and `http_server_pg_cancel` stop before their first
+expected line.
+
+The library suite when this was written: 248 pass, 27 fail, 125 skipped of 400.
