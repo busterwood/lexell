@@ -7,6 +7,7 @@
 | chgrp | coreutils/chgrp.c | n/a | 16/16 |  |
 | chmod | coreutils/chmod.c | n/a | 40/40 |  |
 | chown | coreutils/chown.c | n/a | 26/26 |  |
+| cp | coreutils/cp.c | 30/30 | 98/98 | 6/6 |
 | dirname | coreutils/dirname.c | 7/7 | 13/13 |  |
 | false | coreutils/false.c | 2/2 | 1/1 | |
 | link | coreutils/link.c | n/a | 10/10 |  |
@@ -15,6 +16,7 @@
 | mkfifo | coreutils/mkfifo.c | n/a | 16/16 |  |
 | mknod | coreutils/mknod.c | n/a | 18/18 |  |
 | mktemp | coreutils/mktemp.c | n/a | 32/32 |  |
+| mv | coreutils/mv.c | 14/14 | 67/67 | 5/5 |
 | pwd | coreutils/pwd.c | 1/1 | 16/16 |  |
 | readlink | coreutils/readlink.c | 6/6 | 26/26 |  |
 | realpath | coreutils/realpath.c | 10/10 | 19/19 |  |
