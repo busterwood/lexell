@@ -242,3 +242,4 @@
 | xzcat | archival/bbunzip.c | no upstream tests | in unxz cases |  |
 | yes | coreutils/yes.c |  | 12/12 | 2/2 |
 | zcat | archival/bbunzip.c | in gunzip | in gunzip cases |  |
+| zcip | networking/zcip.c | - | 27/27 | - |
