@@ -21,6 +21,7 @@
 | cut | coreutils/cut.c | 46/46 | 61/61 |  |
 | date | coreutils/date.c | 7/7 | 206/206 | - |
 | diff | editors/diff.c | 18/18 | 146/146 | 1/1 |
+| dmesg | util-linux/dmesg.c | - | 18/18 (klogctl is not permitted for the harness user: only the error path is exercised) |  |
 | dos2unix | coreutils/dos2unix.c |  | 30/30 |  |
 | dpkg-deb | archival/dpkg_deb.c | 2/2 | 55/55 | |
 | echo | coreutils/echo.c | 11/11 | 25/26 |  |
