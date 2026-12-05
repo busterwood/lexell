@@ -9,6 +9,7 @@
 | comm | coreutils/comm.c | 8/8 | 28/28 |  |
 | crc32 | coreutils/cksum.c |  | 16/16 |  |
 | cut | coreutils/cut.c | 46/46 | 61/61 |  |
+| dos2unix | coreutils/dos2unix.c |  | 30/30 |  |
 | echo | coreutils/echo.c | 11/11 | 25/26 |  |
 | expand | coreutils/expand.c | 2/2 | 41/41 |  |
 | false | coreutils/false.c | 2/2 | 1/1 | |
@@ -35,6 +36,7 @@
 | tsort | coreutils/tsort.c | 20/20 | 28/28 |  |
 | unexpand | coreutils/expand.c | 24/24 |  |  |
 | uniq | coreutils/uniq.c | 14/14 | 38/38 |  |
+| unix2dos | coreutils/dos2unix.c |  | 30/30 |  |
 | uudecode | coreutils/uudecode.c |  | 39/39 |  |
 | uuencode | coreutils/uuencode.c | 19/19 | 18/18 |  |
 | wc | coreutils/wc.c | 5/5 | 40/40 |  |
