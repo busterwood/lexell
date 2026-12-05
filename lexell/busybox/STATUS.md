@@ -7,6 +7,7 @@
 | arch | coreutils/uname.c | - | (as uname: cases run `arch`) |  |
 | ascii | miscutils/ascii.c | - | 6/6 |  |
 | ash | shell/ash.c | 366/375 (the 9 failures fail in the reference too, with the same output) | 246/246 + 1 skipped (Lexell stack overflow exits 4, C dies of SIGSEGV) | 44/44 |
+| awk | editors/awk.c | 148/148 | 540/540 |  |
 | base32 | coreutils/uudecode.c |  | 35/35 |  |
 | base64 | coreutils/uudecode.c |  | 33/33 |  |
 | basename | coreutils/basename.c | 2/2 | 20/20 |  |
@@ -94,6 +95,7 @@
 | killall5 | procps/kill.c |  | 23/23 |  |
 | klogd | sysklogd/klogd.c | no upstream tests | 5/5 (error path only: reading the kernel log needs CAP_SYSLOG) | n/a |
 | last | util-linux/last_fancy.c | - | 20/20 |  |
+| less | miscutils/less.c | - | 27/27 | 263/263 |
 | link | coreutils/link.c | n/a | 10/10 |  |
 | linux32 | util-linux/setarch.c | - | in setarch cases |  |
 | linux64 | util-linux/setarch.c | - | in setarch cases |  |
@@ -124,6 +126,7 @@
 | mknod | coreutils/mknod.c | n/a | 18/18 |  |
 | mkswap | util-linux/mkswap.c | no upstream tests | 30/30 (UUID zeroed in the image before comparing) |  |
 | mktemp | coreutils/mktemp.c | n/a | 32/32 |  |
+| more | util-linux/more.c | - | 21/21 | 69/69 |
 | mountpoint | util-linux/mountpoint.c | - | 24/24 |  |
 | mpstat | procps/mpstat.c |  | 36/36 |  |
 | mv | coreutils/mv.c | 14/14 | 67/67 | 5/5 |
@@ -237,6 +240,7 @@
 | uudecode | coreutils/uudecode.c |  | 39/39 |  |
 | uuencode | coreutils/uuencode.c | 19/19 | 18/18 |  |
 | uuidgen | util-linux/uuidgen.c | - | 8/8 (random output checked by pattern) |  |
+| vi | editors/vi.c | - | 87/87 | 386/386 |
 | vmstat | procps/vmstat.c |  | 27/27 |  |
 | w | coreutils/who.c | - | 8/8 |  |
 | wall | util-linux/wall.c | - | 10/10 (the [root] cases run in a mount namespace with a tmpfs /dev) |  |

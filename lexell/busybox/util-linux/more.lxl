@@ -1,0 +1,303 @@
+// more: a port of util-linux/more.c (Mini more implementation for busybox,
+// Copyright (C) 1995, 1996 by Bruce Perens, (C) 1999-2004 by Erik Andersen).
+//
+// The FILE* of the C code (getc on the file and on /dev/tty, ftello) are
+// small readers over descriptors here: the file is read 4096 bytes at a time
+// and the tty 1024 (glibc's buffer sizes), so a key typed ahead is eaten
+// the same way.
+//
+// Differences: there are no signal handlers. The terminal is put in raw mode
+// with ISIG off and the interrupt and quit characters are acted on when they
+// are read at the prompt (gotsig: a newline on stderr, the terminal restored,
+// _exit(1)); a Ctrl-C typed while more is only writing is seen at the next
+// prompt. Ctrl-Z stops more as usual. When the tty cannot be read any more
+// (C would loop forever on EOF) more leaves with status 1.
+// applet: more
+
+import "../libbb/bb"
+import "../libbb/bb_cat"
+import "../libbb/getopt"
+import "../libbb/sys"
+import "../libbb/xfuncs"
+
+const CONVERTED_TAB_SIZE: int = 8
+const VQUIT: int = 1
+
+type Rd = record {
+    fd: int
+    buf: []byte
+    pos: int
+    n: int
+    size: int           // the glibc buffer size of this stream
+}
+
+fn newRd(fd: int, size: int): Rd {
+    return Rd{fd: fd, buf: array(size, byte(0)), pos: 0, n: 0, size: size}
+}
+
+// getc: the next byte, -1 on EOF or an error.
+fn (r: mut &Rd) getc(): int {
+    if r.pos >= r.n {
+        let k = sys.safeRead(r.fd, mut &r.buf, r.size)
+        if k <= 0 { return -1 }
+        r.pos = 0
+        r.n = k
+    }
+    let c = int(r.buf[r.pos])
+    r.pos += 1
+    return c
+}
+
+// ftello: the position of the stream: the file offset less what is buffered.
+fn (r: &Rd) ftello(): int {
+    let p = sys.lseek(r.fd, 0, 1)
+    if p < 0 { return 0 }
+    return p - (r.n - r.pos)
+}
+
+type M = record {
+    ttyFd: int
+    width: int
+    height: int
+    initial: []byte
+    raw: []byte
+    ob: str             // stdout's buffer: written out before a key is read and at the end
+}
+
+fn flushOut(m: mut &M) {
+    if len(m.ob) > 0 {
+        bb.out(&m.ob)
+        m.ob = ""
+    }
+    bb.flushAll()
+}
+
+fn getWh(m: mut &M) {
+    // never returns w, h <= 1
+    let t = xfuncs.getTerminalWidthHeight(m.ttyFd)
+    m.width = t.width
+    m.height = t.height - 1
+}
+
+fn copyBytes(b: &[byte]): []byte {
+    var r: []byte = []
+    for c in b { append(mut &r, c) }
+    return r
+}
+
+// tcsetattr_tty_TCSANOW(&G.initial_settings): the one place that restores the terminal.
+fn restoreTty(m: mut &M) {
+    sys.tcsetattr(m.ttyFd, 0, &m.initial)
+}
+
+// SIGNALS: bb_signals(BB_FATAL_SIGS, gotsig): bb_putchar_stderr('\n'),
+// restore the terminal, _exit_FAILURE(). Here INT and QUIT arrive as
+// characters (ISIG is off).
+fn gotsig(m: mut &M): never {
+    sys.writeStr(2, "\n")
+    restoreTty(m)
+    sys.exitNow(1)
+}
+
+// The reaction to the signal characters, all in one place: INT and QUIT as
+// gotsig does; SUSP (the default action of SIGTSTP) stops the process. True
+// when the character was SUSP (continued now).
+fn sigKey(m: mut &M, c: int): bool {
+    if c != 0 && c == int(xfuncs.cc(&m.initial, xfuncs.VINTR)) { gotsig(m) }
+    if c != 0 && c == int(xfuncs.cc(&m.initial, VQUIT)) { gotsig(m) }
+    if c != 0 && c == int(xfuncs.cc(&m.initial, xfuncs.VSUSP)) {
+        restoreTty(m)
+        sys.kill(sys.getpid(), sys.SIGTSTP)
+        sys.tcsetattr(m.ttyFd, 0, &m.raw)
+        return true
+    }
+    return false
+}
+
+// getc(tty), with the signal characters acted on (ISIG is off)
+fn ttyGetc(m: mut &M, tty: mut &Rd): int {
+    while true {
+        let c = tty.getc()
+        if c < 0 {
+            restoreTty(m)
+            bb.xexit(1)
+        }
+        if sigKey(m, c) { continue }
+        return c
+    }
+    return -1
+}
+
+fn tolower(c: int): int {
+    if c >= 65 && c <= 90 { return c + 32 }
+    return c
+}
+
+pub fn main(argvIn: []str): int {
+    var argv = argvIn.clone()
+    var c = 0
+    var input = 0
+    var spaces = 0
+
+    // Parse options
+    // Accepted but ignored:
+    // -d	Display help instead of ringing bell
+    // -e   Exit immediately after writing the last line
+    // -f	Count logical lines (IOW: long lines are not folded)
+    // -l	Do not pause after any line containing a ^L (form feed)
+    // -s	Squeeze blank lines into one
+    // -u	Suppress underlining
+    let o = getopt.getopt32(&argv, "deflsu")
+    let files = o.argv.clone()
+
+    // Another popular pager, most, detects when stdout
+    // is not a tty and turns into cat. This makes sense.
+    if !sys.isatty(1) { return bb_cat.bbCat(&files) }
+    let ttyFd = sys.open("/dev/tty", sys.O_RDONLY)
+    if ttyFd < 0 { return bb_cat.bbCat(&files) }
+
+    var m = M{ttyFd: ttyFd, width: 0, height: 0, initial: [], raw: [], ob: ""}
+    var tty = newRd(ttyFd, 1024)
+
+    // Turn on unbuffered input; turn off echoing (ISIG too: see the header)
+    let rr = xfuncs.getTermiosAndMakeRaw(ttyFd, xfuncs.TERMIOS_CLEAR_ISIG)
+    m.initial = copyBytes(&rr.oldterm)
+    m.raw = copyBytes(&rr.newterm)
+    sys.tcsetattr(ttyFd, 0, &m.raw)
+
+    var ai = 0
+    while true {            // do {
+        var skip = false
+        var file = newRd(0, 4096)
+        var fileSize = 0
+        if len(files) > 0 {
+            // fopen_or_warn
+            let fd = sys.open(&files[ai], sys.O_RDONLY)
+            if fd < 0 {
+                bb.perrorMsg(&files[ai])
+                skip = true
+            } else {
+                file = newRd(fd, 4096)
+            }
+        }
+        if !skip {
+            fileSize = 0
+            match sys.fstat(file.fd) {
+                Some(st) { fileSize = st.size }
+                None {}
+            }
+
+            getWh(mut &m)
+
+            var pleaseDisplayMorePrompt = false
+            var len_ = 0
+            var lines = 0
+            while true {
+                if spaces != 0 {
+                    spaces -= 1
+                } else {
+                    c = file.getc()
+                    if c == -1 { break }
+                }
+                var wrap = false
+                while true {        // loop_top:
+                    if input != int('r') && pleaseDisplayMorePrompt {
+                        var p = "--More-- "
+                        len_ = len(p)
+                        if fileSize != 0 {
+                            var d = fileSize / 100
+                            if d == 0 { d = 1 }
+                            let q = "(" + (file.ftello() / d).toStr() + "% of " + fileSize.toStr() + " bytes)"
+                            len_ += len(q)
+                            p += q
+                        }
+                        m.ob += p
+
+                        // We've just displayed the "--More--" prompt, so now we need
+                        // to get input from the user.
+                        while true {
+                            flushOut(mut &m)
+                            input = ttyGetc(mut &m, mut &tty)
+                            input = tolower(input)
+                            // Erase the last message
+                            var er = "\r"
+                            for _ in 0..len_ { er += " " }
+                            er += "\r"
+                            m.ob += er
+
+                            if input == int('q') {
+                                // end:
+                                flushOut(mut &m)
+                                restoreTty(mut &m)
+                                return 0
+                            }
+                            // Due to various multibyte escape
+                            // sequences, it's not ok to accept
+                            // any input as a command to scroll
+                            // the screen. We only allow known
+                            // commands, else we show help msg.
+                            if input == int(' ') || input == 10 || input == int('r') { break }
+                            let h = "(Enter:next line Space:next page Q:quit R:show the rest)"
+                            len_ = len(h)
+                            m.ob += h
+                        }
+                        len_ = 0
+                        lines = 0
+                        pleaseDisplayMorePrompt = false
+
+                        // The user may have resized the terminal.
+                        // Re-read the dimensions.
+                        getWh(mut &m)
+                    }
+
+                    // Crudely convert tabs into spaces, which are
+                    // a bajillion times easier to deal with.
+                    if c == 9 {
+                        var r = (-len_ - 1) % CONVERTED_TAB_SIZE
+                        if r < 0 { r += CONVERTED_TAB_SIZE }
+                        spaces = r
+                        c = int(' ')
+                    }
+
+                    // There are two input streams to worry about here:
+                    //
+                    // c    : the character we are reading from the file being "mored"
+                    // input: a character received from the keyboard
+                    //
+                    // If we hit a newline in the _file_ stream, we want to test and
+                    // see if any characters have been hit in the _input_ stream. This
+                    // allows the user to quit while in the middle of a file.
+                    len_ += 1
+                    wrap = len_ > m.width
+                    if c == 10 || wrap {
+                        // Then outputting this character
+                        // will move us to a new line.
+                        lines += 1
+                        if lines >= m.height || input == 10 { pleaseDisplayMorePrompt = true }
+                        len_ = 0
+                    }
+                    if c != 10 && wrap {
+                        // Then outputting this will also put a character on
+                        // the beginning of that new line. Thus we first want to
+                        // display the prompt (if any), so we skip the putchar()
+                        // and go back to the top of the loop, without reading
+                        // a new character.
+                        continue
+                    }
+                    break
+                }
+                // My small mind cannot fathom backspaces and UTF-8
+                m.ob.addByte(byte(c))
+                if c == 10 || len(m.ob) >= 4096 { flushOut(mut &m) }
+            }
+            if len(files) > 0 { sys.close(file.fd) }
+            flushOut(mut &m)
+        }
+        // continue / while (*argv && *++argv)
+        if len(files) == 0 { break }
+        ai += 1
+        if ai >= len(files) { break }
+    }
+    restoreTty(mut &m)
+    return 0
+}
