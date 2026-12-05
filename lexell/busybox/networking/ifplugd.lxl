@@ -1,0 +1,511 @@
+// ifplugd (networking/ifplugd.c, FEATURE_PIDFILE on).
+// applet: ifplugd
+//
+// Signals: the C records INT, TERM, QUIT and HUP (record_signo) and looks at them at the top of
+// its loop; its poll ends early on one (EINTR). Here they go to an inbox: io.poll waits on it, and
+// the top of the loop takes one that came while the script ran.
+
+import "ffi"
+import "task"
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/sys"
+import "../libbb/syslog_j"
+import "../libbb/poll_wait"
+import "../libbb/time"
+import "../libbb/vfork_daemon_rexec"
+import "../libbb/xconnect"
+import "../libbb/xfuncs_j"
+import "../libbb/xio"
+
+const FLAG_NO_AUTO: int = 1 << 0
+const FLAG_NO_DAEMON: int = 1 << 1
+const FLAG_NO_SYSLOG: int = 1 << 2
+const FLAG_IGNORE_FAIL: int = 1 << 3
+const FLAG_IGNORE_FAIL_POSITIVE: int = 1 << 4
+const FLAG_IGNORE_RETVAL: int = 1 << 7
+const FLAG_NO_STARTUP: int = 1 << 12
+const FLAG_NO_SHUTDOWN: int = 1 << 13
+const FLAG_INITIAL_DOWN: int = 1 << 14
+const FLAG_EXTRA_ARG: int = 1 << 15
+const FLAG_MONITOR: int = 1 << 16
+const FLAG_NO_UP_NEW_IFACE: int = 1 << 17
+const FLAG_KILL: int = 1 << 18
+
+const IFSTATUS_ERR: int = -1
+const IFSTATUS_DOWN: int = 0
+const IFSTATUS_UP: int = 1
+
+// constant fds
+const IOCTL_FD: int = 3
+const NETLINK_FD: int = 4
+
+const SIOCGIFFLAGS: int = 0x8913
+const SIOCSIFFLAGS: int = 0x8914
+const SIOCGIFINDEX: int = 0x8933
+const SIOCETHTOOL: int = 0x8946
+const SIOCGMIIPHY: int = 0x8947
+const SIOCGMIIREG: int = 0x8948
+const SIOCDEVPRIVATE: int = 0x89f0
+const SIOCGIWAP: int = 0x8b15
+const ETHTOOL_GLINK: int = 0x0a
+const IFF_UP: int = 0x1
+const IFF_RUNNING: int = 0x40
+const ENODEV: int = 19
+const EADDRNOTAVAIL: int = 99
+
+const API_ETHTOOL: int = 0
+const API_MII: int = 1
+const API_PRIVATE: int = 2
+const API_WLAN: int = 3
+const API_IFF: int = 4
+const API_AUTO: int = 5
+
+type G = record {
+    ifaceLastStatus: int
+    ifacePrevStatus: int
+    ifaceExists: bool
+    apiMethodNum: int
+    pollTime: int
+    delayUp: int
+    delayDown: int
+    iface: str
+    apiMode: str
+    scriptName: str
+    extraArg: Option[str]
+    opts: int
+    syslog: bool
+}
+
+// bb_verror_msg with LOGMODE_STDIO and, unless -s, LOGMODE_SYSLOG.
+fn emit(g: &G, info: bool, msg: &str, e: int) {
+    var text = msg.clone()
+    if e != 0 { text += ": " + sys.strerror(e) }
+    bb.errorMsg(&text)
+    if g.syslog && LOGMODE_ON {
+        syslog_j.syslog(if info { syslog_j.LOG_INFO } else { syslog_j.LOG_ERR }, &(text + "\n"))
+    }
+}
+var LOGMODE_ON: bool = true
+fn setLogmode(on: bool) {
+    LOGMODE_ON = on
+    bb.setLogmode(on)
+}
+fn info(g: &G, msg: &str) { emit(g, true, msg, 0) }
+fn err(g: &G, msg: &str) { emit(g, false, msg, 0) }
+fn perr(g: &G, msg: &str) { emit(g, false, msg, sys.errno()) }
+
+fn ifreqOf(g: &G): []byte { return xio.ifreqNamed(&g.iface) }
+
+fn networkIoctl(g: &G, request: int, data: mut &[byte], errmsg: &str): int {
+    let r = sys.ioctl(IOCTL_FD, request, mut &data)
+    if r < 0 && len(errmsg) > 0 { perr(g, errmsg + " failed") }
+    return r
+}
+
+fn detectLinkMii(g: &G, phy: int, reg: int, n1: &str, n2: &str): int {
+    var ifr = ifreqOf(g)
+    if networkIoctl(g, phy, mut &ifr, n1) < 0 { return IFSTATUS_ERR }
+    // struct mii_ioctl_data in ifr_data: phy_id, reg_num, val_in, val_out
+    ifr[18] = 1
+    ifr[19] = 0
+    if networkIoctl(g, reg, mut &ifr, n2) < 0 { return IFSTATUS_ERR }
+    return if int(ifr[22]) & 0x04 != 0 { IFSTATUS_UP } else { IFSTATUS_DOWN }
+}
+
+fn detectLinkEthtool(g: &G): int {
+    var edata = ffi.alloc(8)
+    edata.setI32(0, i32(ETHTOOL_GLINK))
+    var ifr = ffi.alloc(40)
+    for i in 0..len(g.iface) {
+        if i >= 16 { break }
+        ifr.set(i, g.iface[i])
+    }
+    ifr.setPtr(2, edata.ptr())
+    if sys.ioctlMem(IOCTL_FD, SIOCETHTOOL, ifr.ptr()) < 0 {
+        perr(g, "ETHTOOL_GLINK failed")
+        return IFSTATUS_ERR
+    }
+    return if edata.getI32(1) != i32(0) { IFSTATUS_UP } else { IFSTATUS_DOWN }
+}
+
+fn detectLinkIff(g: &G): int {
+    var ifr = ifreqOf(g)
+    if networkIoctl(g, SIOCGIFFLAGS, mut &ifr, "SIOCGIFFLAGS") < 0 { return IFSTATUS_ERR }
+    let flags = int(ifr[16]) | (int(ifr[17]) << 8)
+    // If IFF_UP is not set (interface is down), IFF_RUNNING is never set regardless of link status.
+    // Simply continue to report last status.
+    if flags & IFF_UP == 0 && g.ifaceLastStatus != IFSTATUS_ERR { return g.ifaceLastStatus }
+    return if flags & IFF_RUNNING != 0 { IFSTATUS_UP } else { IFSTATUS_DOWN }
+}
+
+fn detectLinkWlan(g: &G): int {
+    var iw = ifreqOf(g)
+    if networkIoctl(g, SIOCGIWAP, mut &iw, "SIOCGIWAP") < 0 { return IFSTATUS_ERR }
+    // u.ap_addr.sa_data
+    let mac0 = int(iw[18])
+    if mac0 == 0xff || mac0 == 0x44 || mac0 == 0x00 {
+        for i in 1..6 {
+            if int(iw[18 + i]) != mac0 { return IFSTATUS_UP }
+        }
+        return IFSTATUS_DOWN
+    }
+    return IFSTATUS_UP
+}
+
+fn methodName(i: int): str {
+    let names = ["SIOCETHTOOL", "SIOCGMIIPHY", "SIOCDEVPRIVATE", "wireless extension", "IFF_RUNNING"]
+    return names[i].clone()
+}
+
+fn runMethod(g: &G, i: int): int {
+    if i == API_ETHTOOL { return detectLinkEthtool(g) }
+    if i == API_MII { return detectLinkMii(g, SIOCGMIIPHY, SIOCGMIIREG, "SIOCGMIIPHY", "SIOCGMIIREG") }
+    if i == API_PRIVATE { return detectLinkMii(g, SIOCDEVPRIVATE, SIOCDEVPRIVATE + 1, "SIOCDEVPRIVATE", "SIOCDEVPRIVATE+1") }
+    if i == API_WLAN { return detectLinkWlan(g) }
+    return detectLinkIff(g)
+}
+
+fn strstatus(status: int): str {
+    if status == IFSTATUS_ERR { return "error" }
+    return if status == IFSTATUS_UP { "up" } else { "down" }
+}
+
+fn runScript(g: &G, action: &str): int {
+    info(g, "executing '" + g.scriptName + " " + g.iface + " " + action + "'")
+    var argv: []str = [g.scriptName.clone(), g.iface.clone(), action.clone()]
+    match g.extraArg {
+        Some(x) { append(mut &argv, x.clone()) }
+        None {}
+    }
+    sys.setenv("IFPLUGD_PREVIOUS", &strstatus(g.ifacePrevStatus))
+    sys.setenv("IFPLUGD_CURRENT", &strstatus(g.ifaceLastStatus))
+    // r < 0 - can't exec, 0 <= r < 0x180 - exited, >=0x180 - killed by sig (r-0x180)
+    let r = vfork_daemon_rexec.spawnAndWait(&argv)
+    sys.unsetenv("IFPLUGD_PREVIOUS")
+    sys.unsetenv("IFPLUGD_CURRENT")
+    info(g, "exit code: " + (r & 0xff).toStr())
+    return if g.opts & FLAG_IGNORE_RETVAL != 0 { 0 } else { r }
+}
+
+fn upIface(g: mut &G) {
+    if !g.ifaceExists { return }
+    var ifr = ifreqOf(g)
+    if networkIoctl(g, SIOCGIFFLAGS, mut &ifr, "getting interface flags") < 0 {
+        g.ifaceExists = false
+        return
+    }
+    if int(ifr[16]) & IFF_UP == 0 {
+        ifr[16] = byte(int(ifr[16]) | IFF_UP)
+        // Let user know we mess up with interface
+        info(g, "upping interface")
+        if networkIoctl(g, SIOCSIFFLAGS, mut &ifr, "setting interface flags") < 0 {
+            let e = sys.errno()
+            if e != ENODEV && e != EADDRNOTAVAIL { bb.die() }
+            g.ifaceExists = false
+            return
+        }
+    }
+}
+
+fn maybeUpNewIface(g: mut &G) {
+    if g.opts & FLAG_NO_UP_NEW_IFACE == 0 { upIface(mut &g) }
+    if g.apiMode[0] == 'a' { g.apiMethodNum = API_AUTO }
+}
+
+fn detectLink(g: mut &G): int {
+    if !g.ifaceExists { return if g.opts & FLAG_MONITOR != 0 { IFSTATUS_DOWN } else { IFSTATUS_ERR } }
+    // Some drivers can't detect link status when the interface is down.
+    if g.opts & FLAG_NO_AUTO == 0 { upIface(mut &g) }
+    var status = IFSTATUS_ERR
+    if g.apiMethodNum == API_AUTO {
+        let svLogmode = LOGMODE_ON
+        for i in 0..5 {
+            setLogmode(false)
+            status = runMethod(&g, i)
+            setLogmode(svLogmode)
+            if status != IFSTATUS_ERR {
+                g.apiMethodNum = i
+                info(&g, "using " + methodName(i) + " detection mode")
+                break
+            }
+        }
+    } else {
+        status = runMethod(&g, g.apiMethodNum)
+    }
+    if status == IFSTATUS_ERR {
+        if g.opts & FLAG_IGNORE_FAIL != 0 {
+            status = IFSTATUS_DOWN
+        } else if g.opts & FLAG_IGNORE_FAIL_POSITIVE != 0 {
+            status = IFSTATUS_UP
+        } else if g.apiMode[0] == 'a' {
+            err(&g, "can't detect link status")
+        }
+    }
+    if status != g.ifaceLastStatus {
+        g.ifacePrevStatus = g.ifaceLastStatus
+        g.ifaceLastStatus = status
+    }
+    return status
+}
+
+// check_existence_through_netlink: 1 or 0 (G.iface_exists), -1 on error.
+fn checkExistenceThroughNetlink(g: mut &G): int {
+    let bufSize = 8 * 1024
+    var buf: []byte = array(bufSize, byte(0))
+    let ilen = len(g.iface)
+    while true {
+        let bytes0 = sys.recv(NETLINK_FD, mut &buf, bufSize, 0x40)     // MSG_DONTWAIT
+        if bytes0 < 0 {
+            let e = sys.errno()
+            if e == sys.EAGAIN { break }
+            if e == sys.EINTR { continue }
+            perr(&g, "netlink: recv")
+            return -1
+        }
+        var bytes = bytes0
+        var off = 0
+        while bytes > 0 {
+            let ml = get32(&buf, off)
+            // NLMSG_OK
+            if !(bytes >= 16 && ml >= 16 && ml <= bytes) {
+                err(&g, "netlink packet too small or truncated")
+                return -1
+            }
+            let ty = get16(&buf, off + 4)
+            if ty == 16 || ty == 17 {          // RTM_NEWLINK, RTM_DELLINK
+                if ml < 16 + 16 {
+                    err(&g, "netlink packet too small or truncated")
+                    return -1
+                }
+                var at = off + 32
+                var alen = ml - 32
+                while alen >= 4 && get16(&buf, at) >= 4 && get16(&buf, at) <= alen {
+                    let rl = get16(&buf, at)
+                    if get16(&buf, at + 2) == 3 {          // IFLA_IFNAME
+                        var n = rl - 4
+                        if n > 16 { n = 16 }
+                        if ilen <= n && nameMatches(&g.iface, &buf, at + 4, n) { g.ifaceExists = ty == 16 }
+                    }
+                    alen -= (rl + 3) & ~3
+                    at += (rl + 3) & ~3
+                }
+            }
+            // NLMSG_NEXT
+            let step = (ml + 3) & ~3
+            bytes -= step
+            off += step
+        }
+    }
+    return if g.ifaceExists { 1 } else { 0 }
+}
+
+// strncmp(name, data, n) == 0
+fn nameMatches(name: &str, b: &[byte], at: int, n: int): bool {
+    for i in 0..n {
+        let a = if i < len(name) { name[i] } else { 0 }
+        if a != b[at + i] { return false }
+        if a == 0 { return true }
+    }
+    return true
+}
+
+fn get16(b: &[byte], at: int): int { return int(b[at]) | (int(b[at + 1]) << 8) }
+fn get32(b: &[byte], at: int): int { return get16(b, at) | (get16(b, at + 2) << 16) }
+
+fn readPid(filename: &str): int {
+    match xio.readFile(filename) {
+        Some(s) {
+            if len(s) == 0 { return 0 }
+            let t = if len(s) > 127 { s[0..127].clone() } else { s.clone() }
+            // bb_strtoul(buf, NULL, 10): ULONG_MAX on error, which is -1 as a pid_t
+            var i = 0
+            var v = 0
+            if len(t) == 0 || !isAlnum(t[0]) { return -1 }
+            while i < len(t) && t[i] >= '0' && t[i] <= '9' {
+                v = v * 10 + int(t[i] - '0')
+                if v > 0xffffffffffff { return -1 }
+                i += 1
+            }
+            if i == 0 { return -1 }
+            if i < len(t) && isAlnum(t[i]) { return -1 }
+            // pid_t is 32 bits
+            let x = v & 0xffffffff
+            return if x >= 0x80000000 { x - 0x100000000 } else { x }
+        }
+        None { return 0 }
+    }
+}
+
+fn isAlnum(c: byte): bool { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+// create_and_bind_to_netlink(NETLINK_ROUTE, RTMGRP_LINK, 0)
+fn createAndBindToNetlink(): int {
+    let fd = xconnect.xsocket(16, sys.SOCK_DGRAM, 0)
+    var sa = xconnect.newLsa(12)
+    sa.sa[0] = 16
+    let pid = sys.getpid()
+    for i in 0..4 { sa.sa[4 + i] = byte((pid >> (8 * i)) & 255) }
+    sa.sa[8] = 1                // RTMGRP_LINK
+    xconnect.xbind(fd, &sa)
+    xfuncs_j.closeOnExec(fd)
+    return fd
+}
+
+pub fn main(argv: []str): int {
+    var g = G{ifaceLastStatus: -1, ifacePrevStatus: 0, ifaceExists: true, apiMethodNum: 0, pollTime: 1,
+        delayUp: 0, delayDown: 5, iface: "eth0", apiMode: "a", scriptName: "/etc/ifplugd/ifplugd.action",
+        extraArg: None, opts: 0, syslog: false}
+    var args = argv
+    let o = getopt.getopt32(&args, "+ansfFi:r:It:+u:+d:+m:pqlx:MAk")
+    g.opts = o.flags
+    let opts = o.flags
+    if o.on('i') { g.iface = o.arg('i').clone() }
+    if o.on('r') { g.scriptName = o.arg('r').clone() }
+    if o.on('t') { g.pollTime = o.num('t') }
+    if o.on('u') { g.delayUp = o.num('u') }
+    if o.on('d') { g.delayDown = o.num('d') }
+    if o.on('m') { g.apiMode = o.arg('m').clone() }
+    if o.on('x') { g.extraArg = Some(o.arg('x').clone()) }
+    g.pollTime = (g.pollTime * 1000) & 0xffffffff
+
+    bb.setApplet("ifplugd(" + g.iface + ")")
+
+    let pidName = "ifplugd." + g.iface
+    let pidfileName = "/var/run/" + pidName + ".pid"
+    let pidFromPidfile = readPid(&pidfileName)
+    if opts & FLAG_KILL != 0 {
+        // Upstream tool use SIGINT for -k
+        if pidFromPidfile > 0 { sys.kill(pidFromPidfile, sys.SIGINT) }
+        return 0
+    }
+    if pidFromPidfile > 0 && sys.kill(pidFromPidfile, 0) == 0 { bb.errorMsgAndDie("daemon already running") }
+
+    let modes = "empwia"
+    var found = -1
+    let m0 = if len(g.apiMode) > 0 { g.apiMode[0] } else { 0 }
+    for i in 0..len(modes) {
+        if modes[i] == m0 {
+            found = i
+            break
+        }
+    }
+    // strchr(api_modes, '\0') finds the terminator: mode "" is API_AUTO + 1
+    if m0 == 0 { found = 6 }
+    if found < 0 { bb.errorMsgAndDie("unknown API mode '" + g.apiMode + "'") }
+    g.apiMethodNum = found
+
+    if opts & FLAG_NO_DAEMON == 0 { vfork_daemon_rexec.daemonizeOrRexec(vfork_daemon_rexec.DAEMON_CHDIR_ROOT) }
+
+    xio.xmoveFd(xconnect.xsocket(sys.AF_INET, sys.SOCK_DGRAM, 0), IOCTL_FD)
+    if opts & FLAG_MONITOR != 0 { xio.xmoveFd(createAndBindToNetlink(), NETLINK_FD) }
+
+    xfuncs_j.writePidfileStdPathAndExt(&pidName)
+
+    // this can't be moved before socket creation
+    if opts & FLAG_NO_SYSLOG == 0 {
+        syslog_j.openlog(&bb.applet(), 0, 3 << 3)        // LOG_DAEMON
+        g.syslog = true
+    }
+
+    let inbox = task.signals(&[sys.SIGINT, sys.SIGTERM, sys.SIGQUIT, sys.SIGHUP])
+
+    info(&g, "started: " + bb.BANNER)
+
+    if opts & FLAG_MONITOR != 0 {
+        var ifr = ifreqOf(&g)
+        g.ifaceExists = sys.ioctl(IOCTL_FD, SIOCGIFINDEX, mut &ifr) == 0
+    }
+    if g.ifaceExists { maybeUpNewIface(mut &g) }
+
+    var ifaceStatus = detectLink(mut &g)
+    var cleanup = false
+    var delayTime = 0
+    if ifaceStatus != IFSTATUS_ERR {
+        var ifaceStatusStr = strstatus(ifaceStatus)
+        if opts & FLAG_MONITOR != 0 {
+            info(&g, "interface " + (if g.ifaceExists { "exists" } else { "doesn't exist, waiting" }))
+        }
+        // else we assume it always exists, but don't mislead user by potentially lying that it really exists
+        if g.ifaceExists { info(&g, "link is " + ifaceStatusStr) }
+        var go = true
+        if (opts & FLAG_NO_STARTUP == 0 && ifaceStatus == IFSTATUS_UP) || opts & FLAG_INITIAL_DOWN != 0 {
+            if runScript(&g, &ifaceStatusStr) != 0 { go = false }
+        }
+        // Main loop
+        var gotSignal = 0
+        while go {
+            if gotSignal == 0 {
+                match inbox.tryRecv() {
+                    Some(s) { gotSignal = s }
+                    None {}
+                }
+            }
+            if gotSignal == sys.SIGINT || gotSignal == sys.SIGTERM {
+                cleanup = true
+                break
+            }
+            if gotSignal == sys.SIGQUIT { break }
+            gotSignal = 0
+            let fds: []int = if opts & FLAG_MONITOR != 0 { [NETLINK_FD] } else { [] }
+            var revents: []int = if opts & FLAG_MONITOR != 0 { [0] } else { [] }
+            let pr = poll_wait.pollWait(&fds, &[1], g.pollTime, inbox.mask(), mut &revents)
+            if pr.rc < 0 {
+                perr(&g, "poll")
+                break
+            }
+            if pr.sig != 0 {
+                gotSignal = pr.sig
+                continue
+            }
+            if opts & FLAG_MONITOR != 0 && revents[0] & 1 != 0 {
+                let old = g.ifaceExists
+                let r = checkExistenceThroughNetlink(mut &g)
+                if r < 0 { break }        // error
+                if old != g.ifaceExists {
+                    info(&g, "interface " + (if g.ifaceExists { "" } else { "dis" }) + "appeared")
+                    if g.ifaceExists { maybeUpNewIface(mut &g) }
+                }
+            }
+            // note: if !G.iface_exists, returns DOWN
+            let ifaceStatusOld = ifaceStatus
+            ifaceStatus = detectLink(mut &g)
+            if ifaceStatus == IFSTATUS_ERR {
+                if opts & FLAG_MONITOR == 0 { break }
+                ifaceStatus = IFSTATUS_DOWN
+            }
+            ifaceStatusStr = strstatus(ifaceStatus)
+            if ifaceStatusOld != ifaceStatus {
+                info(&g, "link is " + ifaceStatusStr)
+                if delayTime != 0 {
+                    // link restored its old status before we ran script. don't run the script:
+                    delayTime = 0
+                } else {
+                    delayTime = time.monotonicSec()
+                    if ifaceStatus == IFSTATUS_UP { delayTime += g.delayUp }
+                    if ifaceStatus == IFSTATUS_DOWN { delayTime += g.delayDown }
+                }
+            }
+            if delayTime != 0 && asInt(time.monotonicSec() - delayTime) >= 0 {
+                if runScript(&g, &ifaceStatusStr) != 0 { break }
+                delayTime = 0
+            }
+        }
+    }
+    if cleanup {
+        if opts & FLAG_NO_SHUTDOWN == 0 && (ifaceStatus == IFSTATUS_UP || (ifaceStatus == IFSTATUS_DOWN && delayTime != 0)) {
+            // the C's setenv here is overwritten by run_script's putenv
+            runScript(&g, "down")
+        }
+    }
+    // exiting:
+    xfuncs_j.removePidfileStdPathAndExt(&pidName)
+    err(&g, "exiting")
+    bb.die()
+}
+
+// (int)(unsigned difference)
+fn asInt(v: int): int {
+    let x = v & 0xffffffff
+    return if x >= 0x80000000 { x - 0x100000000 } else { x }
+}

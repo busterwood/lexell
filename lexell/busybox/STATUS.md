@@ -95,6 +95,7 @@
 | ifconfig | networking/ifconfig.c | - | 77/77 | - |
 | ifdown | networking/ifupdown.c | - | (in ifup.sh) | - |
 | ifenslave | networking/ifenslave.c | - | 40/40 | - |
+| ifplugd | networking/ifplugd.c | - | 35/35 (veth pair; mount namespace with a tmpfs /run for the pidfile; -m mii/priv/wlan only on their error paths, a veth has none of them) | - |
 | ifup | networking/ifupdown.c | - | 89/89 (with ifdown; mount namespace with a tmpfs /run for the state file, stub run-parts/udhcpc in PATH) | - |
 | inetd | networking/inetd.c | - | 86/86 | - |
 | install | coreutils/install.c | n/a | 48/48 |  |
