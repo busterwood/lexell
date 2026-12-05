@@ -58,6 +58,7 @@
 | pkill | procps/pgrep.c |  | 37/37 |  |
 | printenv | coreutils/printenv.c |  | 17/17 |  |
 | printf | coreutils/printf.c | 25/25 | 70/70 |  |
+| ps | procps/ps.c |  | 49/49 | 4/4 |
 | pwdx | procps/pwdx.c |  | 14/14 |  |
 | rev | util-linux/rev.c | 4/4 | 23/23 | |
 | rpm | archival/rpm.c | none upstream | 45/45 | |
