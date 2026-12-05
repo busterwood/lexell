@@ -57,6 +57,7 @@ if sig != 0 { resetTerm(&g); bb.killMyselfWithSig(sig) }   // sig_catcher
 | tar, data_extract_to_command, reformime | busybox / J | PIPE SIG_IGN/DFL around a child | signalDisp | `task.ignore`; child `prepareExec` |
 | dd | busybox | USR1 prints stats (handler) | **extern fn handler** | inbox, `tryRecv` per block |
 | top | busybox | BB_FATAL_SIGS: restore tty, kill_myself_with_sig | **done**: cancelOn + killMyselfWithSig | (pilot) |
+| udhcpc | bb/q | USR1 renew, USR2 release, TERM exit (signal pipe, record_signo) | **done**: task.signals inbox + pollWait (the pilot pattern) | — |
 | bc, dc | busybox | INT record_signo: "interrupted execution" | none | `cancellable([INT])` + `checkpoint` |
 | mpstat | busybox | ALRM interval | timed sleep | already a completion (`task.sleep`) |
 | hexedit | busybox | INT/TERM/HUP restore tty, kill_myself | own signalfd | `cancelOn` + tty guard |

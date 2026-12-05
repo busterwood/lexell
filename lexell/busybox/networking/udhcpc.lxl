@@ -1,0 +1,988 @@
+// udhcpc (networking/udhcp/dhcpc.c, FEATURE_UDHCPC_ARPING, FEATURE_UDHCPC_SANITIZEOPT).
+// applet: udhcpc
+//
+// Signals: the C's signal pipe (USR1, USR2, TERM) is a task.signals inbox that io.poll waits on.
+
+import "task"
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/inet_cksum"
+import "../libbb/num"
+import "../libbb/poll_wait"
+import "../libbb/sys"
+import "../libbb/time"
+import "../libbb/vfork_daemon_rexec"
+import "../libbb/xconnect"
+import "../libbb/xfuncs_j"
+import "./udhcp/common"
+
+const BB_VER: str = "1.39.0.git"
+const DEFAULT_SCRIPT: str = "/usr/share/udhcpc/default.script"
+
+const OPT_C: int = 1 << 0
+const OPT_V: int = 1 << 1
+const OPT_F: int = 1 << 2
+const OPT_i: int = 1 << 3
+const OPT_n: int = 1 << 4
+const OPT_p: int = 1 << 5
+const OPT_q: int = 1 << 6
+const OPT_R: int = 1 << 7
+const OPT_r: int = 1 << 8
+const OPT_s: int = 1 << 9
+const OPT_T: int = 1 << 10
+const OPT_t: int = 1 << 11
+const OPT_S: int = 1 << 12
+const OPT_A: int = 1 << 13
+const OPT_O: int = 1 << 14
+const OPT_o: int = 1 << 15
+const OPT_x: int = 1 << 16
+const OPT_f: int = 1 << 17
+const OPT_B: int = 1 << 18
+const OPT_b: int = 1 << 19
+const OPT_a: int = 1 << 20
+
+const LONGOPTS: str = "clientid-none\x00\x00C" + "vendorclass\x00\x01V" + "fqdn\x00\x01F" + "interface\x00\x01i" +
+    "now\x00\x00n" + "pidfile\x00\x01p" + "quit\x00\x00q" + "release\x00\x00R" + "request\x00\x01r" +
+    "script\x00\x01s" + "timeout\x00\x01T" + "retries\x00\x01t" + "tryagain\x00\x01A" + "syslog\x00\x00S" +
+    "request-option\x00\x01O" + "no-default-options\x00\x00o" + "foreground\x00\x00f" + "background\x00\x00b" +
+    "broadcast\x00\x00B" + "arping\x00\x02a"
+
+// Values for listen_mode
+const LISTEN_NONE: int = 0
+const LISTEN_KERNEL: int = 1
+const LISTEN_RAW: int = 2
+
+// Values for state
+const INIT_SELECTING: int = 0
+const REQUESTING: int = 1
+const BOUND: int = 2
+const RENEWING: int = 3
+const REBINDING: int = 4
+const RENEW_REQUESTED: int = 5
+const RELEASED: int = 6
+
+const INT_MAX: int = 0x7fffffff
+
+type C = record {
+    mac: []byte
+    ifindex: int
+    xid: int
+    optMask: []bool
+    iface: str
+    pidfile: Option[str]
+    script: str
+    options: common.OptList
+    clientidAt: int           // index of the default client ID option (clientid_mac_ptr), -1 when none
+    // the script's environment (client_data.envp): names to unset, and the options seen (concat_option)
+    envNames: []str
+    envCodes: []int
+    envData: [][]byte
+    firstSecs: int
+    lastSecs: int
+    sockfd: int
+    listenMode: int
+    state: int
+    opt: int
+}
+
+// ---------------------------------------------------------------- script execution
+
+fn sprintNip(pre: &str, b: &[byte], at: int): str {
+    return pre + b[at].toStr() + "." + b[at + 1].toStr() + "." + b[at + 2].toStr() + "." + b[at + 3].toStr()
+}
+
+// Check if a given name represents a valid DNS name (RFC1035, 2.3.1)
+fn goodHostname(name: &str): bool {
+    if len(name) > 0 && name[0] == '-' { return false }
+    for i in 0..len(name) {
+        let ch = name[i]
+        let alnum = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+        if !alnum && ch != '-' && ch != '_' && ch != '.' { return false }
+    }
+    return true
+}
+
+// The C string at data[0..n] (to the first NUL).
+fn cstr(d: &[byte], at: int, n: int): str {
+    var s = ""
+    for i in 0..n {
+        if d[at + i] == 0 { break }
+        s.addByte(d[at + i])
+    }
+    return s
+}
+
+// xmalloc_optname_optval: "opt_name=opt_value"
+fn optnameOptval(data: &[byte], flags: int, name: &str): str {
+    var ty = flags & common.OPTION_TYPE_MASK
+    var optlen = common.optLength(ty)
+    var l = len(data)
+    var o = 0
+    let ret = name + "="
+    var dest = ret.clone()
+    while l >= optlen {
+        if ty == common.OPTION_IP || ty == common.OPTION_IP_PAIR {
+            dest += sprintNip("", data, o)
+            if ty == common.OPTION_IP_PAIR { dest += sprintNip("/", data, o + 4) }
+        } else if ty == common.OPTION_U8 {
+            dest += data[o].toStr()
+        } else if ty == common.OPTION_U16 {
+            dest += common.get16(data, o).toStr()
+        } else if ty == common.OPTION_S32 || ty == common.OPTION_U32 {
+            // "%ld" of (unsigned long): S32 prints unsigned too
+            dest += common.get32(data, o).toStr()
+        } else if ty == common.OPTION_STRING || ty == common.OPTION_STRING_HOST {
+            let s = cstr(data, o, l)
+            if ty == common.OPTION_STRING_HOST && !goodHostname(&s) {
+                // safe_strncpy(dest, "bad", len)
+                let k = if l - 1 < 3 { l - 1 } else { 3 }
+                return ret + "bad"[0..k]
+            }
+            return ret + s
+        } else if ty == common.OPTION_STATIC_ROUTES {
+            // "IP/MASK ROUTER IP2/MASK2 ROUTER2"
+            var pfx = ""
+            while l >= 1 + 4 {
+                let mask = int(data[o])
+                o += 1
+                if mask > 32 { break }
+                l -= 1
+                var nip: []byte = [0, 0, 0, 0]
+                var bytes = (mask + 7) / 8
+                var k = 0
+                while bytes > 0 {
+                    nip[k] = data[o]
+                    k += 1
+                    o += 1
+                    l -= 1
+                    bytes -= 1
+                }
+                if l < 4 { break }
+                dest += sprintNip(pfx, &nip, 0)
+                pfx = " "
+                dest += "/" + mask.toStr() + " "
+                dest += sprintNip("", data, o)
+                o += 4
+                l -= 4
+            }
+            return dest
+        } else if ty == common.OPTION_6RD {
+            if l >= 1 + 1 + 16 + 4 && int(data[o]) <= 32 && int(data[o + 1]) + 32 - int(data[o]) <= 128 {
+                dest += data[o].toStr() + " "
+                dest += data[o + 1].toStr() + " "
+                dest += common.sprintNip6(data, o + 2)
+                o += 18
+                l -= 18
+                dest += " "
+                // 6rdBRIPv4Address(es), use common IPv4 logic to process them
+                ty = common.OPTION_IP
+                optlen = 4
+                continue
+            }
+            return dest
+        } else if ty == common.OPTION_DNS_STRING {
+            match common.dnameDec(data, o, l, &ret) {
+                Some(s) { return s }
+                None { return ret }
+            }
+        } else if ty == common.OPTION_SIP_SERVERS {
+            // type: byte; 0: domain names, dns-compressed; 1: IP addrs
+            o += 1
+            l -= 1
+            if data[o - 1] == 1 {
+                ty = common.OPTION_IP
+                optlen = 4
+                continue
+            }
+            if data[o - 1] == 0 {
+                match common.dnameDec(data, o, l, &ret) {
+                    Some(s) { return s }
+                    None {}
+                }
+            }
+            return ret
+        }
+        o += optlen
+        l -= optlen
+        if l < optlen { break }
+        dest += " "
+    }
+    return dest
+}
+
+fn envName(s: &str): str {
+    for i in 0..len(s) { if s[i] == '=' { return s[0..i].clone() } }
+    return s.clone()
+}
+
+// putenv(new_opt), remembered for the unsetenv after the script.
+fn putenvp(c: mut &C, s: &str) {
+    let n = envName(s)
+    append(mut &c.envNames, n.clone())
+    common.log2(" " + s)
+    sys.setenv(&n, &s[len(n) + 1..len(s)])
+}
+
+// get_optname: the option's index in dhcp_optflags[] if it has a name, else -1.
+fn getOptname(code: int): int {
+    let codes = common.optCodes()
+    let names = common.optNames()
+    var i = 0
+    while i < len(codes) && codes[i] < code { i += 1 }
+    if i < len(names) && codes[i] == code { return i }
+    return -1
+}
+
+fn popcnt(v: int): int {
+    var n = 0
+    for i in 0..32 { if (v >> i) & 1 != 0 { n += 1 } }
+    return n
+}
+
+// fill_envp
+fn fillEnvp(c: mut &C, havePkt: bool, p: &[byte]) {
+    putenvp(mut &c, "interface=" + c.iface)
+    if !havePkt { return }
+    var sc = common.initScan()
+    let flags = common.optFlags()
+    let names = common.optNames()
+    while true {
+        let o = common.scanOptions(p, mut &sc)
+        if o < 0 { break }
+        let code = int(p[o])
+        let l = int(p[o + 1])
+        // concat_option: Support RFC3396 Long Encoded Options
+        var at = -1
+        for i in 0..len(c.envCodes) {
+            if c.envCodes[i] == code {
+                at = i
+                break
+            }
+        }
+        if at >= 0 {
+            var d = c.envData[at].clone()
+            for i in 0..l { append(mut &d, p[o + 2 + i]) }
+            c.envData[at] = d
+        } else {
+            var d: []byte = []
+            for i in 0..l { append(mut &d, p[o + 2 + i]) }
+            append(mut &c.envCodes, code)
+            append(mut &c.envData, d)
+            at = len(c.envCodes) - 1
+        }
+        let data = c.envData[at].clone()
+        let idx = getOptname(code)
+        var newOpt = ""
+        if idx >= 0 {
+            newOpt = optnameOptval(&data, flags[idx], &names[idx])
+            if code == common.DHCP_SUBNET && len(data) == 4 {
+                // Generate extra envvar for DHCP_SUBNET, $mask
+                putenvp(mut &c, "mask=" + popcnt(common.get32(&data, 0)).toStr())
+            }
+        } else {
+            newOpt = "opt" + code.toStr() + "=" + common.bin2hex(&data, 0, len(data))
+        }
+        common.log2(" " + newOpt)
+        let n = envName(&newOpt)
+        sys.setenv(&n, &newOpt[len(n) + 1..len(newOpt)])
+        append(mut &c.envNames, n)
+    }
+    // Export BOOTP fields. Most important one: yiaddr as $ip
+    putenvp(mut &c, sprintNip("ip=", p, common.OFF_YIADDR))
+    if common.nipAt(p, common.OFF_SIADDR) != 0 { putenvp(mut &c, sprintNip("siaddr=", p, common.OFF_SIADDR)) }
+    if common.nipAt(p, common.OFF_GIADDR) != 0 { putenvp(mut &c, sprintNip("giaddr=", p, common.OFF_GIADDR)) }
+    if sc.overload & common.FILE_FIELD == 0 && p[common.OFF_FILE] != 0 {
+        putenvp(mut &c, "boot_file=" + cstr(p, common.OFF_FILE, 128))
+    }
+    if sc.overload & common.SNAME_FIELD == 0 && p[common.OFF_SNAME] != 0 {
+        putenvp(mut &c, "sname=" + cstr(p, common.OFF_SNAME, 64))
+    }
+}
+
+// d4_run_script: call the script with env vars
+fn runScript(c: mut &C, havePkt: bool, p: &[byte], name: &str) {
+    fillEnvp(mut &c, havePkt, p)
+    common.log1("executing " + c.script + " " + name)
+    vfork_daemon_rexec.spawnAndWait(&[c.script.clone(), name.clone()])
+    // Free all allocated environment variables
+    for i in 0..len(c.envNames) { sys.unsetenv(&c.envNames[i]) }
+    c.envNames = []
+    c.envCodes = []
+    c.envData = []
+}
+fn runScriptDeconfig(c: mut &C) {
+    let none: []byte = []
+    runScript(mut &c, false, &none, "deconfig")
+}
+
+// ---------------------------------------------------------------- sending and receiving packets
+
+fn randomXid(): int { return sys.rand() }
+
+// init_packet
+fn initPacket(c: mut &C, ty: int): []byte {
+    var p = common.newPacket()
+    common.initHeader(mut &p, ty)
+    common.put32le(mut &p, common.OFF_XID, c.xid)
+    c.lastSecs = time.monotonicSec() & 0xffffffff
+    if c.firstSecs == 0 { c.firstSecs = c.lastSecs }
+    let secs = (c.lastSecs - c.firstSecs) & 0xffffffff
+    common.put16(mut &p, common.OFF_SECS, if secs < 0xffff { secs } else { 0xffff })
+    for i in 0..6 { p[common.OFF_CHADDR + i] = c.mac[i] }
+    return p
+}
+
+fn addClientOptions(c: &C, p: mut &[byte]) {
+    common.addSimpleOption(mut &p, common.DHCP_MAX_SIZE, common.IP_UDP_DHCP_SIZE)
+    // Add a "param req" option with the list of options we'd like to have
+    let end = common.OFF_OPTIONS + common.endOption(p, common.OFF_OPTIONS)
+    var l = 0
+    for i in 1..common.DHCP_END {
+        if c.optMask[i] {
+            p[end + 2 + l] = byte(i)
+            l += 1
+        }
+    }
+    if l > 0 {
+        p[end] = byte(common.DHCP_PARAM_REQ)
+        p[end + 1] = byte(l)
+        p[end + 2 + l] = byte(common.DHCP_END)
+    }
+    // Request broadcast replies if we have no IP addr
+    if c.opt & OPT_B != 0 && common.nipAt(p, common.OFF_CIADDR) == 0 {
+        common.put16(mut &p, common.OFF_FLAGS, common.get16(p, common.OFF_FLAGS) | common.BROADCAST_FLAG)
+    }
+    // Add -x options if any
+    for i in 0..len(c.options.items) { common.addBinaryOption(mut &p, &c.options.items[i]) }
+}
+
+fn addServeridAndClientidOptions(c: &C, p: mut &[byte], server: int) {
+    common.addSimpleOption(mut &p, common.DHCP_SERVER_ID, server)
+    let ci = common.findOption(&c.options, common.DHCP_CLIENT_ID, false)
+    if ci >= 0 { common.addBinaryOption(mut &p, &c.options.items[ci]) }
+}
+
+fn rawBcast(c: &C, p: &[byte], src: int): int {
+    return common.sendRawPacket(p, src, common.CLIENT_PORT, -1 & 0xffffffff, common.SERVER_PORT, &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff], c.ifindex)
+}
+fn bcastOrUcast(c: &C, p: &[byte], ciaddr: int, server: int): int {
+    if server != 0 { return common.sendKernelPacket(p, ciaddr, common.CLIENT_PORT, server, common.SERVER_PORT, Some(c.iface.clone())) }
+    return rawBcast(c, p, ciaddr)
+}
+
+fn sendDiscover(c: mut &C, requested: int): int {
+    var p = initPacket(mut &c, common.DHCPDISCOVER)
+    if requested != 0 { common.addSimpleOption(mut &p, common.DHCP_REQUESTED_IP, requested) }
+    addClientOptions(&c, mut &p)
+    common.info("broadcasting discover")
+    return rawBcast(&c, &p, 0)
+}
+
+fn sendSelect(c: mut &C, server: int, requested: int): int {
+    var p = initPacket(mut &c, common.DHCPREQUEST)
+    common.addSimpleOption(mut &p, common.DHCP_REQUESTED_IP, requested)
+    common.addSimpleOption(mut &p, common.DHCP_SERVER_ID, server)
+    addClientOptions(&c, mut &p)
+    common.info("broadcasting select for " + common.nipStr(requested) + ", server " + common.nipStr(server))
+    return rawBcast(&c, &p, 0)
+}
+
+fn sendRenew(c: mut &C, server: int, ciaddr: int): int {
+    var p = initPacket(mut &c, common.DHCPREQUEST)
+    common.setNip(mut &p, common.OFF_CIADDR, ciaddr)
+    addClientOptions(&c, mut &p)
+    if server != 0 {
+        common.info("sending renew to server " + common.nipStr(server))
+    } else {
+        common.info("broadcasting renew")
+    }
+    return bcastOrUcast(&c, &p, ciaddr, server)
+}
+
+fn sendDecline(c: mut &C, server: int, requested: int): int {
+    var p = initPacket(mut &c, common.DHCPDECLINE)
+    // DHCPDECLINE uses "requested ip", not ciaddr, to store offered IP
+    common.addSimpleOption(mut &p, common.DHCP_REQUESTED_IP, requested)
+    addServeridAndClientidOptions(&c, mut &p, server)
+    common.info("broadcasting decline")
+    return rawBcast(&c, &p, 0)
+}
+
+fn sendRelease(c: mut &C, server: int, ciaddr: int): int {
+    var p = initPacket(mut &c, common.DHCPRELEASE)
+    // DHCPRELEASE uses ciaddr, not "requested ip", to store IP being released
+    common.setNip(mut &p, common.OFF_CIADDR, ciaddr)
+    addServeridAndClientidOptions(&c, mut &p, server)
+    common.info("sending release")
+    return bcastOrUcast(&c, &p, ciaddr, server)
+}
+
+// d4_recv_raw_packet: the DHCP bytes, -1 on errors that are fatal for the socket, -2 for those that aren't
+fn recvRawPacket(dp: mut &[byte], fd: int): int {
+    let size = 28 + common.PKT_SIZE
+    var pk: []byte = array(size, byte(0))
+    let r = common.recvmsgAux(fd, mut &pk, size)
+    var bytes = r.n
+    if bytes < 0 {
+        common.log1("packet read error, ignoring")
+        return bytes
+    }
+    let totLen = common.get16(&pk, 2)
+    if bytes < totLen {
+        common.log1("oversized packet, ignoring")
+        return -2
+    }
+    // ignore any extra garbage bytes
+    bytes = totLen
+    if bytes < 20 + 8 + common.OFF_OPTIONS + 1 {
+        common.log1("packet is too short, ignoring")
+        return -2
+    }
+    // make sure its the right packet for us, and that it passes sanity checks
+    if pk[9] != 17 || (int(pk[0]) >> 4) != 4 || (int(pk[0]) & 15) != 5 || common.get16(&pk, 22) != common.CLIENT_PORT ||
+        common.get16(&pk, 24) != ((bytes - 20) & 0xffff) {
+        common.log1("unrelated/bogus packet, ignoring")
+        return -2
+    }
+    // verify IP checksum
+    let check = int(pk[10]) | (int(pk[11]) << 8)
+    pk[10] = 0
+    pk[11] = 0
+    if check != inet_cksum.inetCksum(&pk, 0, 20) {
+        common.log1("bad IP header checksum, ignoring")
+        return -2
+    }
+    if !r.csumNotReady {
+        // verify UDP checksum. IP header has to be modified for this
+        for i in 0..9 { pk[i] = 0 }
+        pk[2] = pk[24]
+        pk[3] = pk[25]
+        let uc = int(pk[26]) | (int(pk[27]) << 8)
+        pk[26] = 0
+        pk[27] = 0
+        if uc != 0 && uc != inet_cksum.inetCksum(&pk, 0, bytes) {
+            common.log1("packet with bad UDP checksum, ignoring")
+            return -2
+        }
+    }
+    if common.get32(&pk, 28 + common.OFF_COOKIE) != common.RFC1048_MAGIC {
+        common.log1("packet with bad magic, ignoring")
+        return -2
+    }
+    common.log2("received a packet")
+    bytes -= 28
+    for i in 0..common.PKT_SIZE { dp[i] = 0 }
+    for i in 0..bytes { dp[i] = pk[28 + i] }
+    common.dumpPacket(dp)
+    return bytes
+}
+
+// ---------------------------------------------------------------- main
+
+fn rawSocket(ifindex: int): int {
+    common.log2("opening raw socket on ifindex " + ifindex.toStr())
+    let fd = xconnect.xsocket(17, sys.SOCK_DGRAM, 0x0008)          // PF_PACKET, htons(ETH_P_IP)
+    var sll: []byte = array(20, byte(0))
+    sll[0] = 17
+    sll[2] = 0x08
+    common.put32le(mut &sll, 4, ifindex)
+    xconnect.xbind(fd, &xconnect.lsaFrom(&sll, 20))
+    if xconnect.setsockopt1(fd, 263, 8) != 0 {                       // SOL_PACKET, PACKET_AUXDATA
+        if sys.errno() != 92 { common.log1("can't set PACKET_AUXDATA on raw socket") }
+    }
+    return fd
+}
+
+fn changeListenMode(c: mut &C, mode: int) {
+    common.log1("entering listen mode: " + (if mode != LISTEN_NONE { if mode == LISTEN_KERNEL { "kernel" } else { "raw" } } else { "none" }))
+    c.listenMode = mode
+    if c.sockfd >= 0 {
+        sys.close(c.sockfd)
+        c.sockfd = -1
+    }
+    if mode == LISTEN_KERNEL {
+        c.sockfd = common.listenSocket(common.CLIENT_PORT, &c.iface)
+    } else if mode != LISTEN_NONE {
+        c.sockfd = rawSocket(c.ifindex)
+    }
+    if c.sockfd >= 0 { xconnect.closeOnExecOn(c.sockfd) }
+}
+
+fn performRelease(c: mut &C, serverId: int, requestedIp: int) {
+    changeListenMode(mut &c, LISTEN_NONE)
+    // send release packet
+    if c.state == BOUND || c.state == RENEWING || c.state == REBINDING || c.state == RENEW_REQUESTED {
+        common.info("unicasting a release of " + common.nipStr(requestedIp) + " to " + common.nipStr(serverId))
+        c.xid = randomXid()
+        sendRelease(mut &c, serverId, requestedIp)
+    }
+    common.info("entering released state")
+    runScriptDeconfig(mut &c)
+    c.state = RELEASED
+}
+
+fn clientBackground(c: &C) {
+    vfork_daemon_rexec.daemonize(0)
+    common.setStdio(false)
+    // rewrite pidfile, as our pid is different now
+    match c.pidfile {
+        Some(p) { xfuncs_j.writePidfile(&p) }
+        None {}
+    }
+}
+
+// What the C's gotos lead to.
+const GO_LOOP: int = 0
+const GO_DECONFIG_INIT: int = 1
+const GO_SET_INIT: int = 2
+const GO_BOUND_HALF: int = 3
+const GO_BAD_IP: int = 4
+const GO_RET0: int = 5
+const GO_RET: int = 6
+const GO_LEASEFAIL: int = 7
+
+type L = record {
+    serverId: int
+    requestedIp: int
+    packetNum: int
+    timeout: int
+    leaseRemaining: int
+    discoverTimeout: int
+    discoverRetries: int
+    tryagainTimeout: int
+    arppingMs: int
+    retval: int
+}
+
+// The renew part of the timeout switch: from "case BOUND" (entry 0), "got_SIGUSR1" (1),
+// "case RENEW_REQUESTED/RENEWING" (2) or "case REBINDING" (3).
+fn renewChain(c: mut &C, l: mut &L, entry: int): int {
+    var e = entry
+    if e == 0 {
+        // 1/2 lease passed, enter renewing state
+        c.state = RENEWING
+        c.firstSecs = 0
+        e = 1
+    }
+    if e == 1 {
+        common.log1("entering renew state")
+        changeListenMode(mut &c, LISTEN_KERNEL)
+        e = 2
+    }
+    if e == 2 {
+        var sent = false
+        if l.packetNum == 0 {
+            // Send an unicast renew request
+            if sendRenew(mut &c, l.serverId, l.requestedIp) >= 0 {
+                l.timeout = l.discoverTimeout
+                l.packetNum += 1
+                return GO_LOOP
+            }
+        }
+        common.log1("no response to renew")
+        if l.leaseRemaining > 30 {
+            // Some lease time remains, try to renew later
+            changeListenMode(mut &c, LISTEN_NONE)
+            return GO_BOUND_HALF
+        }
+        // Enter rebinding state
+        c.state = REBINDING
+        common.log1("entering rebinding state")
+        changeListenMode(mut &c, LISTEN_RAW)
+        l.packetNum = 0
+    }
+    // REBINDING: Lease is *really* about to run out, try to find DHCP server using broadcast
+    if l.leaseRemaining > 0 && l.packetNum < 3 {
+        sendRenew(mut &c, 0, l.requestedIp)
+        l.timeout = l.discoverTimeout
+        l.packetNum += 1
+        return GO_LOOP
+    }
+    // Timed out, enter init state
+    changeListenMode(mut &c, LISTEN_NONE)
+    common.info("lease lost, entering init state")
+    return GO_DECONFIG_INIT
+}
+
+pub fn main(argv: []str): int {
+    vfork_daemon_rexec.sanitizeStdio()
+    var args = argv
+    let o = getopt.getopt32long(&args, "^CV:F:i:np:qRr:s:T:+t:+SA:+O:*ox:*fBba::v\x00b-n:n-b:vv", LONGOPTS)
+    var c = C{mac: array(6, byte(0)), ifindex: 0, xid: 0, optMask: array(256, false), iface: "eth0", pidfile: None,
+        script: DEFAULT_SCRIPT, options: common.newOptList(), clientidAt: -1, envNames: [], envCodes: [], envData: [],
+        firstSecs: 0, lastSecs: 0, sockfd: -1, listenMode: 0, state: 0, opt: o.flags}
+    var l = L{serverId: 0, requestedIp: 0, packetNum: 0, timeout: 0, leaseRemaining: 0, discoverTimeout: 3,
+        discoverRetries: 3, tryagainTimeout: 20, arppingMs: 0, retval: 0}
+    // signals (udhcp_sp_setup)
+    let inbox = task.signals(&[sys.SIGUSR1, sys.SIGUSR2, sys.SIGTERM])
+    var strV = "udhcp " + BB_VER
+    if o.on('V') { strV = o.arg('V').clone() }
+    if o.on('i') { c.iface = o.arg('i').clone() }
+    if o.on('p') { c.pidfile = Some(o.arg('p').clone()) }
+    if o.on('s') { c.script = o.arg('s').clone() }
+    if o.on('T') { l.discoverTimeout = o.num('T') }
+    if o.on('t') { l.discoverRetries = o.num('t') }
+    if o.on('A') { l.tryagainTimeout = o.num('A') }
+    common.setVerbose(o.count('v'))
+    var strA = "2000"
+    if o.on('a') && len(o.arg('a')) > 0 { strA = o.arg('a').clone() }
+
+    if c.opt & OPT_F != 0 {
+        // FQDN option format: [0x51][len][flags][0][0]<fqdn>
+        let f = o.arg('F').clone()
+        let at = common.insertNewOption(mut &c.options, common.DHCP_FQDN, len(f) + 3, false)
+        c.options.items[at][2] = 1
+        for i in 0..len(f) { if 5 + i < len(c.options.items[at]) { c.options.items[at][5 + i] = f[i] } }
+    }
+    if c.opt & OPT_r != 0 {
+        match sys.inetAton(o.arg('r')) {
+            Some(b) { l.requestedIp = common.get32(&b, 0) }
+            None { bb.showUsage() }
+        }
+    }
+    l.arppingMs = num.xatou(&strA)
+    let olist = o.list('O').clone()
+    let codes = common.optCodes()
+    let flags = common.optFlags()
+    let names = common.optNames()
+    for k in 0..len(olist) {
+        let u = common.strtou(&olist[k], 0)
+        var n = u.v
+        if !u.ok || n > 254 {
+            n = codes[common.optionIdx(&olist[k], &names)]
+        }
+        c.optMask[n & 255] = true
+    }
+    if c.opt & OPT_o == 0 {
+        for i in 0..len(names) {
+            if flags[i] & common.OPTION_REQ != 0 { c.optMask[codes[i]] = true }
+        }
+    }
+    let xlist = o.list('x').clone()
+    for k in 0..len(xlist) { common.str2optset(&xlist[k], mut &c.options, &flags, &codes, &names, false) }
+    if len(strV) > 0 {
+        let vl = if len(strV) > 254 { 254 } else { len(strV) }
+        let at = common.insertNewOption(mut &c.options, common.DHCP_VENDOR, vl, false)
+        for i in 0..vl { c.options.items[at][2 + i] = strV[i] }
+    }
+    if c.opt & OPT_C == 0 && common.findOption(&c.options, common.DHCP_CLIENT_ID, false) < 0 {
+        // not suppressed and not set, create default client ID
+        let at = common.insertNewOption(mut &c.options, common.DHCP_CLIENT_ID, 1 + 6, false)
+        c.options.items[at][2] = 1      // type: ethernet
+        c.clientidAt = at
+    }
+    // allows early (before daemonization) detection of bad interface name
+    let ri = common.readInterface(&c.iface, true, false, true)
+    if ri.rc != 0 { return 1 }
+    c.ifindex = ri.ifindex
+    c.mac = ri.mac.clone()
+
+    if c.opt & OPT_S != 0 { common.startSyslog() }
+    match c.pidfile {
+        Some(p) { xfuncs_j.writePidfile(&p) }
+        None {}
+    }
+    common.info("started, v" + BB_VER)
+    // We want random_xid to be random...
+    sys.srand(time.monotonicUs())
+
+    var go = GO_DECONFIG_INIT
+    var pkt = common.newPacket()
+    while true {
+        if go == GO_DECONFIG_INIT {
+            runScriptDeconfig(mut &c)
+            go = GO_SET_INIT
+        }
+        if go == GO_SET_INIT {
+            c.state = INIT_SELECTING
+            l.packetNum = 0
+            l.timeout = 0
+            l.leaseRemaining = 0
+            c.firstSecs = 0
+            go = GO_LOOP
+        }
+        if go == GO_BAD_IP {
+            if c.state != REQUESTING { runScriptDeconfig(mut &c) }
+            sys.nanosleep(3, 0)          // avoid excessive network traffic
+            l.requestedIp = 0
+            c.state = INIT_SELECTING
+            l.packetNum = 0
+            l.timeout = 0
+            l.leaseRemaining = 0
+            c.firstSecs = 0
+            go = GO_LOOP
+        }
+        if go == GO_BOUND_HALF {
+            l.timeout = (l.leaseRemaining & 0xffffffff) / 2
+            c.state = BOUND
+            l.packetNum = 0
+            go = GO_LOOP
+            continue
+        }
+        if go == GO_LEASEFAIL {
+            changeListenMode(mut &c, LISTEN_NONE)
+            let none: []byte = []
+            runScript(mut &c, false, &none, "leasefail")
+            if c.opt & OPT_b != 0 {
+                common.info("no lease, forking to background")
+                clientBackground(&c)
+                // do not background again!
+                c.opt = (c.opt & ~OPT_b) | OPT_f
+            } else if c.opt & OPT_n != 0 {
+                common.info("no lease, failing")
+                l.retval = 1
+                go = GO_RET
+                break
+            }
+            // Wait before trying again
+            l.timeout = l.tryagainTimeout
+            l.packetNum = 0
+            go = GO_LOOP
+            continue
+        }
+        if go == GO_RET0 || go == GO_RET { break }
+
+        var retval = 0
+        var sig = 0
+        var ready = false
+        if l.timeout > 0 {
+            if l.timeout > INT_MAX / 1000 { l.timeout = INT_MAX / 1000 }
+            common.log1("waiting " + l.timeout.toStr() + " seconds")
+            var diff = time.monotonicSec()
+            let fds: []int = [c.sockfd]
+            var rev: []int = [0]
+            let pr = poll_wait.pollWait(&fds, &[1], l.timeout * 1000, inbox.mask(), mut &rev)
+            diff = (time.monotonicSec() - diff) & 0xffffffff
+            l.leaseRemaining -= diff
+            if l.leaseRemaining < 0 { l.leaseRemaining = 0 }
+            l.timeout -= diff
+            if l.timeout < 0 { l.timeout = 0 }
+            if pr.rc < 0 {
+                if pr.cancelled { continue }
+                common.perrDie("poll")
+            }
+            retval = pr.rc
+            if pr.sig != 0 {
+                sig = pr.sig
+                retval = 1
+            }
+            ready = c.sockfd >= 0 && rev[0] != 0
+        }
+        // If timeout dropped to zero, time to become active: resend discover/renew/whatever
+        if retval == 0 {
+            // Refresh ifindex and client_mac
+            let r2 = common.readInterface(&c.iface, true, false, true)
+            if r2.rc != 0 {
+                go = GO_RET0
+                break
+            }
+            c.ifindex = r2.ifindex
+            c.mac = r2.mac.clone()
+            if c.clientidAt >= 0 { for i in 0..6 { c.options.items[c.clientidAt][3 + i] = c.mac[i] } }
+            let st = c.state
+            if st == INIT_SELECTING {
+                if l.discoverRetries == 0 || l.packetNum < l.discoverRetries {
+                    if l.packetNum == 0 {
+                        changeListenMode(mut &c, LISTEN_RAW)
+                        c.xid = randomXid()
+                    }
+                    // broadcast
+                    sendDiscover(mut &c, l.requestedIp)
+                    l.timeout = l.discoverTimeout
+                    l.packetNum += 1
+                    continue
+                }
+                go = GO_LEASEFAIL
+                continue
+            }
+            if st == REQUESTING {
+                if l.packetNum < 3 {
+                    // send broadcast select packet
+                    sendSelect(mut &c, l.serverId, l.requestedIp)
+                    l.timeout = l.discoverTimeout
+                    l.packetNum += 1
+                    continue
+                }
+                // Timed out, go back to init state.
+                c.state = INIT_SELECTING
+                go = GO_LEASEFAIL
+                continue
+            }
+            if st == BOUND {
+                go = renewChain(mut &c, mut &l, 0)
+                continue
+            }
+            if st == RENEW_REQUESTED || st == RENEWING {
+                go = renewChain(mut &c, mut &l, 2)
+                continue
+            }
+            if st == REBINDING {
+                go = renewChain(mut &c, mut &l, 3)
+                continue
+            }
+            // RELEASED state (when we got SIGUSR2) ends up here.
+            l.timeout = INT_MAX
+            continue
+        }
+        // poll() didn't timeout, something happened. Is it a signal?
+        if sig == sys.SIGUSR1 {
+            if c.state <= REQUESTING {
+                // Initial negotiations in progress, do not disturb
+            } else if c.state == REBINDING {
+                // Do not go back from rebind to renew state
+            } else {
+                if l.leaseRemaining > 30 { l.leaseRemaining = 30 }
+                c.firstSecs = 0
+                l.packetNum = 0
+                if c.state == BOUND || c.state == RENEWING {
+                    // Try to renew/rebind
+                    c.state = RENEW_REQUESTED
+                    go = renewChain(mut &c, mut &l, 1)
+                    continue
+                }
+                if c.state == RENEW_REQUESTED {
+                    // Two SIGUSR1 received, start things over
+                    changeListenMode(mut &c, LISTEN_NONE)
+                    runScriptDeconfig(mut &c)
+                }
+                // Wake from SIGUSR2-induced deconfigured state
+                changeListenMode(mut &c, LISTEN_NONE)
+                c.state = INIT_SELECTING
+                // Kill any timeouts, user wants this to hurry along
+                l.timeout = 0
+                continue
+            }
+        } else if sig == sys.SIGUSR2 {
+            performRelease(mut &c, l.serverId, l.requestedIp)
+            l.timeout = INT_MAX
+            continue
+        } else if sig == sys.SIGTERM {
+            common.info("received SIGTERM")
+            go = GO_RET0
+            break
+        }
+        // Is it a packet?
+        if !ready { continue }
+        var plen = 0
+        if c.listenMode == LISTEN_KERNEL {
+            plen = common.recvKernelPacket(mut &pkt, c.sockfd)
+        } else {
+            plen = recvRawPacket(mut &pkt, c.sockfd)
+        }
+        if plen == -1 {
+            // Error is severe, reopen socket
+            common.err("read error: " + sys.strerror(sys.errno()) + ", reopening socket")
+            sys.nanosleep(l.discoverTimeout, 0)
+            changeListenMode(mut &c, c.listenMode)
+        }
+        if plen < 0 { continue }
+        let pxid = common.get32le(&pkt, common.OFF_XID)
+        if pxid != c.xid {
+            common.log1("xid " + common.hexs(pxid) + " (our is " + common.hexs(c.xid) + "), ignoring packet")
+            continue
+        }
+        // Ignore packets that aren't for us
+        if pkt[common.OFF_HLEN] != 6 || !common.bytesEq(&pkt, common.OFF_CHADDR, &c.mac, 0, 6) {
+            common.log1("chaddr does not match, ignoring packet")
+            continue
+        }
+        let mo = common.getOption(&pkt, common.DHCP_MESSAGE_TYPE)
+        if mo < 0 {
+            common.log1("no message type option, ignoring packet")
+            continue
+        }
+        let message = int(pkt[mo])
+        let st = c.state
+        if st == INIT_SELECTING {
+            // Must be a DHCPOFFER
+            if message == common.DHCPOFFER {
+                l.serverId = 0
+                let t = common.getOption32(&pkt, common.DHCP_SERVER_ID)
+                if t < 0 {
+                    common.info("no server ID, using 0.0.0.0")
+                } else {
+                    l.serverId = common.get32(&pkt, t)
+                }
+                l.requestedIp = common.nipAt(&pkt, common.OFF_YIADDR)
+                common.log1("received offer of " + common.nipStr(l.requestedIp))
+                // enter requesting state
+                c.state = REQUESTING
+                l.timeout = 0
+                l.packetNum = 0
+            }
+            continue
+        }
+        if st == REQUESTING || st == RENEWING || st == RENEW_REQUESTED || st == REBINDING {
+            if message == common.DHCPACK {
+                changeListenMode(mut &c, LISTEN_NONE)
+                let yi = common.nipAt(&pkt, common.OFF_YIADDR)
+                l.leaseRemaining = 60 * 60
+                let t = common.getOption32(&pkt, common.DHCP_LEASE_TIME)
+                if t >= 0 {
+                    // lease_remaining is an int
+                    let lv = common.get32(&pkt, t)
+                    l.leaseRemaining = if lv >= 0x80000000 { lv - 0x100000000 } else { lv }
+                }
+                // Log message _before_ we sanitize lease
+                common.info("lease of " + common.nipStr(yi) + " obtained from " + common.nipStr(l.serverId) + ", lease time " +
+                    (l.leaseRemaining & 0xffffffff).toStr() + (if t >= 0 { "" } else { " (default)" }))
+                if l.leaseRemaining < 0 { l.leaseRemaining = INT_MAX }
+                if l.leaseRemaining < 30 { l.leaseRemaining = 30 }
+                l.requestedIp = yi
+                if c.opt & OPT_a != 0 {
+                    if common.arpping(l.requestedIp, None, 0, &c.mac, &c.iface, l.arppingMs) == 0 {
+                        common.info("offered address is in use (got ARP reply), declining")
+                        c.xid = randomXid()
+                        sendDecline(mut &c, l.serverId, yi)
+                        go = GO_BAD_IP
+                        continue
+                    }
+                }
+                // enter bound state
+                let start = time.monotonicSec()
+                runScript(mut &c, true, &pkt, if c.state == REQUESTING { "bound" } else { "renew" })
+                l.leaseRemaining -= (time.monotonicSec() - start) & 0xffffffff
+                if l.leaseRemaining < 0 { l.leaseRemaining = 0 }
+                if c.opt & OPT_q != 0 {
+                    go = GO_RET0
+                    break
+                }
+                // future renew failures should not exit (JM)
+                c.opt = c.opt & ~OPT_n
+                if c.opt & OPT_f == 0 {
+                    clientBackground(&c)
+                    c.opt = (c.opt & ~OPT_b) | OPT_f
+                }
+                go = GO_BOUND_HALF
+                continue
+            }
+            if message == common.DHCPNAK {
+                // If network has more than one DHCP server, "wrong" server can reply first, with a NAK.
+                var svid = 0
+                let t = common.getOption32(&pkt, common.DHCP_SERVER_ID)
+                if t >= 0 { svid = common.get32(&pkt, t) }
+                if svid != l.serverId {
+                    common.log1("received DHCP NAK with wrong server ID, ignoring packet")
+                    continue
+                }
+                // return to init state
+                changeListenMode(mut &c, LISTEN_NONE)
+                common.info("received DHCP NAK")
+                runScript(mut &c, true, &pkt, "nak")
+                go = GO_BAD_IP
+                continue
+            }
+            continue
+        }
+        // case BOUND, RELEASED: ignore all packets
+    }
+    if go == GO_RET0 {
+        if c.opt & OPT_R != 0 { performRelease(mut &c, l.serverId, l.requestedIp) }
+        l.retval = 0
+    }
+    match c.pidfile {
+        Some(p) { sys.unlink(&p) }
+        None {}
+    }
+    return l.retval
+}
