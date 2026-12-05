@@ -1,0 +1,224 @@
+// reformime: parse MIME-encoded message (mailutils/reformime.c). FEATURE_REFORMIME_COMPAT is on.
+// Copyright (C) 2008 by Vladimir Dronnikov.
+// applet: reformime
+
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/sys"
+import "../libbb/time"
+import "../libbb/uuencode"
+import "../libbb/vfork_daemon_rexec"
+import "../libbb/xio"
+
+const CHARSET: str = "us-ascii"         // CONFIG_FEATURE_MIME_CHARSET
+
+fn lowerB(c: byte): byte { return if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+fn eqNoCase(a: &str, b: &str): bool {
+    if len(a) != len(b) { return false }
+    for i in 0..len(a) { if lowerB(a[i]) != lowerB(b[i]) { return false } }
+    return true
+}
+
+fn startsNoCase(s: &str, p: &str): bool {
+    if len(s) < len(p) { return false }
+    for i in 0..len(p) { if lowerB(s[i]) != lowerB(p[i]) { return false } }
+    return true
+}
+
+// A found token, or the default (None: NULL).
+fn findToken(tokens: &[]str, key: &str, defvalue: &str, hasDefault: bool): Option[str] {
+    for i in 0..len(tokens) {
+        if eqNoCase(&tokens[i], key) {
+            if i + 1 < len(tokens) { return Some(tokens[i + 1].clone()) }
+            break                           // r = NULL: the default
+        }
+    }
+    if hasDefault { return Some(defvalue.clone()) }
+    return None
+}
+
+fn xfindToken(tokens: &[]str, key: &str): str {
+    let r = findToken(tokens, key, "", false)
+    if r.isSome() { return r.unwrap() }
+    bb.errorMsgAndDie("not found: '" + key + "'")
+}
+
+// strtok_r(s, ";=\" \t\n"): the tokens, at most the 31 that tokens[32] of the C keeps.
+fn tokenize(s: &str): []str {
+    var out: []str = []
+    var i = 0
+    while i < len(s) {
+        while i < len(s) && isDelim(s[i]) { i += 1 }
+        if i >= len(s) { break }
+        let st = i
+        while i < len(s) && !isDelim(s[i]) { i += 1 }
+        if len(out) < 31 { append(mut &out, s[st..i].clone()) }
+    }
+    return out
+}
+
+fn isDelim(c: byte): bool { return c == ';' || c == '=' || c == '"' || c == ' ' || c == '\t' || c == '\n' }
+
+fn charAt(s: &str, i: int): byte { return if i < len(s) { s[i] } else { byte(0) } }
+
+fn parse(inp: mut &xio.File, boundary: &str, optX: bool, prefix: &str, prog: &[]str): int {
+    let boundaryLen = len(boundary)
+    // prepare unique string pattern: "%llu.PID"
+    while true {
+        // Read the header (everything up to two \n)
+        var header = ""
+        var haveHeader = false
+        var lastCh = 0
+        while true {
+            let ch = inp.getc()
+            if ch == int('\r') { continue }          // Support both line endings
+            if ch == -1 { break }
+            if ch == int('\n') && lastCh == ch { break }
+            header.addByte(byte(ch))
+            haveHeader = true
+            lastCh = ch
+        }
+        if !haveHeader { break }
+
+        // Split to tokens: skip to last Content-Type:
+        var s = 0
+        var p = 0
+        while true {
+            var nl = -1
+            for i in p..len(header) {
+                if header[i] == '\n' {
+                    nl = i
+                    break
+                }
+            }
+            if nl < 0 { break }
+            p = nl + 1
+            if startsNoCase(&header[p..len(header)], "Content-Type:") { s = p }
+        }
+        let tokens = tokenize(&header[s..len(header)])
+        if len(tokens) == 0 { break }
+
+        // Is it multipart?
+        let typ = findToken(&tokens, "Content-Type:", "text/plain", true).unwrap()
+        if startsNoCase(&typ, "multipart/") {
+            // Yes, recurse
+            if !eqNoCase(&typ[10..len(typ)], "mixed") { bb.errorMsgAndDie("no support of content type '" + typ + "'") }
+            parse(mut &inp, &xfindToken(&tokens, "boundary"), optX, prefix, prog)
+        } else {
+            // No, process one non-multipart section
+            let charset = findToken(&tokens, "charset", CHARSET, true).unwrap()
+            let encoding = findToken(&tokens, "Content-Transfer-Encoding:", "7bit", true).unwrap()
+
+            // Compose target filename
+            var filename = ""
+            let ft = findToken(&tokens, "filename", "", false)
+            if ft.isNone() {
+                filename = time.monotonicUs().toStr() + "." + sys.getpid().toStr()
+            } else {
+                filename = bb.lastComponentStrip(&ft.unwrap()).clone()
+            }
+
+            var pid = 0
+            var fp = xio.outFd(-1)
+            if optX {
+                // start external helper
+                let pp = sys.pipe()
+                if pp.isNone() { bb.perrorMsgAndDie("can't create pipe") }
+                let fd = pp.unwrap()
+                // vfork: the parent waits until the child has exec'd (or died); a close-on-exec pipe does that
+                // and tells whether the exec failed
+                let sp = sys.pipe()
+                var syncR = -1
+                var syncW = -1
+                if sp.isSome() {
+                    syncR = sp.unwrap().r
+                    syncW = sp.unwrap().w
+                    sys.fcntl(syncR, 2, 1)
+                    sys.fcntl(syncW, 2, 1)
+                }
+                bb.flushAll()
+                pid = sys.fork()
+                if pid < 0 { bb.perrorMsgAndDie("vfork") }
+                if pid == 0 {
+                    // child reads from fd[0]
+                    if syncR >= 0 { sys.close(syncR) }
+                    sys.close(fd.w)
+                    xio.xmoveFd(fd.r, 0)
+                    sys.setenv("CONTENT_TYPE", &typ)
+                    sys.setenv("CHARSET", &charset)
+                    sys.setenv("ENCODING", &encoding)
+                    sys.setenv("FILENAME", &filename)
+                    // BB_EXECVP_or_die
+                    sys.execvp(&prog[0], prog)
+                    let e = sys.errno()
+                    var one: []byte = [1]
+                    if syncW >= 0 { sys.fullWrite(syncW, &one, 1) }
+                    bb.setRetval(if e == 2 { 127 } else { 126 })
+                    bb.errorMsgErrnoAndDie("can't execute '" + prog[0] + "'", e)
+                }
+                if syncW >= 0 { sys.close(syncW) }
+                if syncR >= 0 {
+                    var one: []byte = [0]
+                    let got = sys.read(syncR, mut &one, 1)
+                    sys.close(syncR)
+                    // the vfork child's exit() synced the shared stdin FILE: its buffered input is gone
+                    if got > 0 { inp.discardBuffered() }
+                }
+                // parent will write to fd[1]
+                sys.close(fd.r)
+                fp = xio.outFd(fd.w)
+                sys.signalDisp(sys.SIGPIPE, sys.SIG_IGN)
+            } else {
+                // write to file
+                fp = xio.xfopenForWrite(prefix + filename)
+            }
+
+            // write to fp
+            var endLine = ""
+            var haveEnd = false
+            if eqNoCase(&encoding, "base64") {
+                uuencode.readBase64(mut &inp, mut &fp, 0x2d)         // up to a '-'
+            } else if !eqNoCase(&encoding, "7bit") && !eqNoCase(&encoding, "8bit") {
+                // quoted-printable, binary, user-defined are unsupported so far
+                bb.errorMsgAndDie("encoding '" + encoding + "' not supported")
+            } else {
+                // plain 7bit or 8bit
+                while true {
+                    let l = inp.getlineNl()
+                    if l.isNone() { break }
+                    let e = l.unwrap()
+                    if len(e) >= 2 && e[0] == '-' && e[1] == '-' && len(e) >= 2 + boundaryLen && e[2..2 + boundaryLen] == boundary {
+                        endLine = e
+                        haveEnd = true
+                        break
+                    }
+                    fp.write(&e)
+                }
+            }
+            fp.close()
+
+            // Wait for child
+            if optX {
+                sys.signalDisp(sys.SIGPIPE, sys.SIG_DFL)
+                let rc = vfork_daemon_rexec.wait4pid(pid) & 0xff
+                if rc != 0 { return rc + 20 }
+            }
+
+            // Multipart ended?
+            if haveEnd && charAt(&endLine, 2 + boundaryLen) == '-' && charAt(&endLine, 2 + boundaryLen + 1) == '-' { break }
+        }
+    }
+    return 0
+}
+
+pub fn main(argv: []str): int {
+    // N.B. only -x and -X are supported so far
+    var a = argv.clone()
+    let o = getopt.getopt32(&a, "^x:X" + "deis:r:c:m:*h:o:O:" + "\0" + "x--X:X--x")
+    var prefix = ""
+    if o.count('x') > 0 { prefix = o.arg('x').clone() }
+    var inp = xio.fdopen(0)
+    let rc = parse(mut &inp, "", o.on('X'), &prefix, o.argv)
+    return rc
+}

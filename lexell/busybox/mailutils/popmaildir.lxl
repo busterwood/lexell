@@ -1,0 +1,230 @@
+// popmaildir: a simple yet powerful POP3 client (mailutils/popmaildir.c). FEATURE_POPMAILDIR_DELIVERY is on.
+// Delivers contents of remote mailboxes to local Maildir. Inspired by original utility by Nikola Vladov.
+// Copyright (C) 2008 by Vladimir Dronnikov.
+// applet: popmaildir
+
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/hash_md5_sha"
+import "../libbb/mail_j"
+import "../libbb/run_shell"
+import "../libbb/sys"
+import "../libbb/time"
+import "../libbb/vfork_daemon_rexec"
+import "../libbb/xfuncs_j"
+import "../libbb/xio"
+
+fn atoiStr(s: &str): int {
+    var i = 0
+    while i < len(s) && (s[i] == ' ' || (s[i] >= 9 && s[i] <= 13)) { i += 1 }
+    var neg = false
+    if i < len(s) && (s[i] == '+' || s[i] == '-') {
+        neg = s[i] == '-'
+        i += 1
+    }
+    var v = 0
+    while i < len(s) && s[i] >= '0' && s[i] <= '9' && v < 100000000000 {
+        v = v * 10 + int(s[i]) - 48
+        i += 1
+    }
+    return if neg { -v } else { v }
+}
+
+// pop3_checkr: the answer without "+OK " (as the C leaves it: memmove(answer, answer + 4, strlen - 4)
+// moves one piece of the line over its own start, so the last four bytes stay behind it).
+fn pop3Checkr(c: mut &mail_j.Conn, fmt: &str, isNull: bool, param: &str, hasParam: bool): str {
+    var text = fmt.clone()
+    if hasParam {
+        for i in 0..len(fmt) - 1 {
+            if fmt[i] == '%' && (fmt[i + 1] == 's' || fmt[i + 1] == 'u') {
+                text = fmt[0..i] + param + fmt[i + 2..len(fmt)]
+                break
+            }
+        }
+    }
+    let sent = mail_j.sendMailCommand(&text, isNull)
+    let answer = c.fgetline()
+    if answer.isSome() {
+        let a = answer.unwrap()
+        if len(a) > 0 && a[0] == '+' {
+            if mail_j.timeout() > 0 { mail_j.clearAlarm() }
+            if len(a) < 4 {
+                // memmove(answer, answer + 4, strlen(answer) - 4) with an underflowing length
+                run_shell.killMyselfWithSig(11)
+            }
+            return a[4..len(a)] + a[len(a) - 4..len(a)]
+        }
+        bb.errorMsgAndDie((if sent.isNull { "(null)" } else { sent.msg.clone() }) + " failed, reply was: " + a)
+    }
+    bb.errorMsgAndDie((if sent.isNull { "(null)" } else { sent.msg.clone() }) + " failed, reply was: (null)")
+}
+
+fn pop3Check(c: mut &mail_j.Conn, fmt: &str, param: &str, hasParam: bool) {
+    pop3Checkr(mut &c, fmt, false, param, hasParam)
+}
+
+const HEX: str = "0123456789abcdef"
+
+pub fn main(argv: []str): int {
+    // parse options
+    var a = argv.clone()
+    let o = getopt.getopt32(&a, "^bdmVcasTkt:+R:+Z:L:+H:+M:F:\0-1:dd")
+    let optS = o.on('s')
+    let optA = o.on('a')
+    let optT = o.on('T')
+    let optK = o.on('k')
+    let delivery = o.on('M') || o.on('F')
+    var delivProg = ""                  // -M and -F are treated the same: the last one given
+    if o.on('M') && (!o.on('F') || o.later('M', 'F')) { delivProg = o.arg('M').clone() } else if o.on('F') { delivProg = o.arg('F').clone() }
+    if o.count('t') > 0 { mail_j.setTimeout(o.num('t')) }
+    var optNlines = 0
+    if o.count('H') > 0 { optNlines = o.num('H') }
+    var args = o.argv.clone()
+
+    // get auth info
+    if !optS { mail_j.getCredOrDie(0) }
+
+    // goto maildir
+    let maildir = args[0].clone()
+    if sys.chdir(&maildir) != 0 { bb.perrorMsgAndDie("can't change directory to '" + maildir + "'") }
+    var rest: []str = []
+    for i in 1..len(args) { append(mut &rest, args[i].clone()) }
+
+    // launch connect helper, if any
+    if len(rest) > 0 { mail_j.launchHelper(&rest) }
+    var c = mail_j.newConn(0)
+
+    // get server greeting
+    var buf = pop3Checkr(mut &c, "", true, "", false)
+
+    // authenticate (if no -s given)
+    if !optS {
+        // server supports APOP and we want it?
+        if len(buf) > 0 && buf[0] == '<' && optA {
+            var stamp = buf.clone()
+            for i in 0..len(buf) {
+                if buf[i] == '>' {
+                    stamp = buf[0..i + 1].clone()
+                    break
+                }
+            }
+            // get md5 sum of "<stamp>password" string
+            var h = hash_md5_sha.begin(hash_md5_sha.HASH_MD5, 0)
+            let sb = stamp.bytes()
+            h.update(sb, len(sb))
+            let pw = mail_j.pass()
+            let pb = pw.bytes()
+            h.update(pb, len(pb))
+            let res = h.end()
+            var hex = ""
+            for i in 0..16 {
+                hex.addByte(HEX[int(res[i]) >> 4])
+                hex.addByte(HEX[int(res[i]) & 15])
+            }
+            // APOP
+            pop3Check(mut &c, "APOP %s", mail_j.user() + " " + hex, true)
+        } else {
+            // server ignores APOP -> use simple text authentication
+            // USER
+            pop3Check(mut &c, "USER %s", &mail_j.user(), true)
+            // PASS
+            pop3Check(mut &c, "PASS %s", &mail_j.pass(), true)
+        }
+    }
+
+    // get mailbox statistics
+    buf = pop3Checkr(mut &c, "STAT", false, "", false)
+
+    // prepare message filename suffix
+    var hostname = sys.uname().nodename
+    if len(hostname) == 0 { hostname = "?" }
+    let pid = sys.getpid()
+
+    // get messages counter
+    // NOTE: we don't use xatou(buf) since buf is "nmsg nbytes"
+    var nmsg = atoiStr(&buf)
+    if nmsg < 0 { nmsg = nmsg & 0xffffffff }          // unsigned
+
+    // loop through messages
+    let retr = if optT { "TOP %u " + optNlines.toStr() } else { "RETR %u" }
+    while nmsg != 0 {
+        // generate unique filename
+        let filename = "tmp/" + time.monotonicUs().toStr() + "." + pid.toStr() + "." + hostname
+
+        // retrieve message in ./tmp/ unless filter is specified
+        pop3Check(mut &c, &retr, &nmsg.toStr(), true)
+
+        var fp = xio.outFd(-1)
+        var childPid = 0
+        if delivery {
+            // helper will have $FILENAME set to filename
+            sys.setenv("FILENAME", &filename)
+            bb.flushAll()
+            let pp = sys.pipe()
+            var ok = pp.isSome()
+            if ok {
+                let pf = pp.unwrap()
+                childPid = sys.fork()
+                if childPid == 0 {
+                    sys.close(pf.w)
+                    if pf.r != 0 {
+                        sys.dup2(pf.r, 0)
+                        sys.close(pf.r)
+                    }
+                    sys.execvp("/bin/sh", &["sh", "-c", delivProg.clone()])
+                    sys.exitNow(127)
+                }
+                if childPid < 0 { ok = false } else { fp = xio.outFd(pf.w) }
+                sys.close(pf.r)
+            }
+            sys.unsetenv("FILENAME")
+            if !ok {
+                bb.perrorMsg("delivery helper")
+                break
+            }
+        } else {
+            // create and open file filename
+            fp = xio.xfopenForWrite(&filename)
+        }
+
+        // copy stdin to fp (either filename or delivery helper)
+        while true {
+            let ans = c.fgetsStr("\r\n")
+            if ans.isNone() { break }
+            let answer = ans.unwrap()
+            var s = 0
+            if len(answer) > 0 && answer[0] == '.' {
+                if len(answer) > 1 && answer[1] == '.' {
+                    s = 1
+                } else if len(answer) == 3 && answer[1] == '\r' && answer[2] == '\n' {
+                    break
+                }
+            }
+            fp.write(&answer[s..len(answer)])
+        }
+
+        // analyse delivery status
+        if delivery {
+            fp.close()
+            vfork_daemon_rexec.safeWaitpid(childPid, 0)       // pclose; its status is never 99 (it is rc << 8)
+            nmsg -= 1                                         // goto skip
+            continue
+        } else {
+            // close filename
+            fp.close()
+        }
+
+        // delete message from server
+        if !optK { pop3Check(mut &c, "DELE %u", &nmsg.toStr(), true) }
+
+        // atomically move message to ./new/
+        let target = "new" + filename[3..len(filename)]
+        // ... or just stop receiving on failure
+        if xfuncs_j.renameOrWarn(&filename, &target) != 0 { break }
+        nmsg -= 1
+    }
+
+    // Bye
+    pop3Check(mut &c, "QUIT", "", false)
+    return 0
+}

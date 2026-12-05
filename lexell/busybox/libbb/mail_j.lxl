@@ -1,0 +1,365 @@
+// TODO dedupe: mailutils/mail.c
+// The helpers of sendmail and popmaildir (mailutils/mail.c): the connection helper, the reply reader,
+// the base64 printers and the credentials. mail.c installs SIGCHLD and SIGALRM handlers; neither is
+// installed here:
+//   - SIGALRM ("timed out"): the deadline is checked in the poll timeout of every read (send_mail_command
+//     starts it, a reply ends it), as alarm(G.timeout)/alarm(0) did.
+//   - SIGCHLD (reap the helper, die when it failed): the helper is watched through a pidfd that is polled
+//     together with the connection, and checked before each command is sent.
+// The reaction to both lives in checkHelper() and the deadline test of Conn.fill().
+
+import "./bb"
+import "./executable"
+import "./run_shell"
+import "./sys"
+import "./sys_util"
+import "./uuencode"
+import "./vfork_daemon_rexec"
+import "./xfuncs_j"
+import "./xio"
+
+extern "c" fn cMailTcflush(fd: i32, q: i32): i32 as "tcflush"
+extern "c" fn cMailPrctl(opt: i32, a: int, b: int, c: int, d: int): i32 as "prctl"
+
+var HELPER_PID: int = 0
+var HELPER_PIDFD: int = -1
+var TIMEOUT: int = 0
+var VERBOSE: int = 0
+var USER: str = ""
+var PASS: str = ""
+var HAVE_PASS: bool = false
+var HAVE_USER: bool = false
+var CHARSET: str = "us-ascii"          // CONFIG_FEATURE_MIME_CHARSET
+var DEADLINE_MS: int = 0               // 0: no alarm pending
+var HANDLERS: bool = false             // launch_helper installs the SIGCHLD and SIGALRM handlers; without it SIGALRM kills
+
+pub fn setTimeout(t: int) { TIMEOUT = t }
+pub fn timeout(): int { return TIMEOUT }
+pub fn setVerbose(v: int) { VERBOSE = v }
+pub fn verbose(): int { return VERBOSE }
+pub fn setUser(u: &str) {
+    USER = u.clone()
+    HAVE_USER = true
+}
+pub fn setPass(p: &str) {
+    PASS = p.clone()
+    HAVE_PASS = true
+}
+pub fn user(): str { return USER.clone() }
+pub fn pass(): str { return PASS.clone() }
+pub fn haveUser(): bool { return HAVE_USER }
+pub fn havePass(): bool { return HAVE_PASS }
+pub fn setCharset(c: &str) { CHARSET = c.clone() }
+pub fn charset(): str { return CHARSET.clone() }
+
+fn nowMs(): int {
+    let t = sys.clockGettime(sys.CLOCK_MONOTONIC)
+    return t.sec * 1000 + t.nsec / 1000000
+}
+
+// The reaction to a finished helper (what the SIGCHLD handler did): reap it, die if it failed.
+fn checkHelper() {
+    if HELPER_PID == 0 { return }
+    let w = vfork_daemon_rexec.safeWaitpid(HELPER_PID, sys.WNOHANG)
+    if w.pid > 0 {
+        HELPER_PID = 0
+        if HELPER_PIDFD >= 0 {
+            sys.close(HELPER_PIDFD)
+            HELPER_PIDFD = -1
+        }
+        if sys.wifsignaled(w.status) { bb.errorMsgAndDie("helper killed by signal " + sys.wtermsig(w.status).toStr()) }
+        if sys.wifexited(w.status) && sys.wexitstatus(w.status) != 0 {
+            bb.errorMsgAndDie("helper exited (" + sys.wexitstatus(w.status).toStr() + ")")
+        }
+    }
+}
+
+// Whether the helper has exited (polling its pidfd without waiting), then checkHelper().
+fn pollHelper() {
+    if HELPER_PID == 0 || HELPER_PIDFD < 0 { return }
+    var rev: []int = [0]
+    if sys_util.pollMany(&[HELPER_PIDFD], &[sys_util.POLLIN], 0, mut &rev) > 0 { checkHelper() }
+}
+
+// ---------------------------------------------------------------- the connection (stdin of the C)
+
+pub type Conn = record {
+    fd: int
+    buf: []byte
+    pos: int
+    end: int
+    eof: bool
+}
+
+pub fn newConn(fd: int): Conn { return Conn{fd: fd, buf: array(4096, byte(0)), pos: 0, end: 0, eof: false} }
+
+// Waits for input (and for the helper, and for the alarm); false at end of file.
+fn (c: mut &Conn) fill(): bool {
+    if c.eof { return false }
+    while true {
+        var wait = -1
+        if DEADLINE_MS > 0 {
+            wait = DEADLINE_MS - nowMs()
+            if wait <= 0 {
+                if !HANDLERS { run_shell.killMyselfWithSig(14) }          // SIGALRM with its default action
+                bb.errorMsgAndDie("timed out")
+            }
+        }
+        var fds: []int = [c.fd]
+        var evs: []int = [sys_util.POLLIN]
+        var rev: []int = [0]
+        let watch = HELPER_PID != 0 && HELPER_PIDFD >= 0
+        if watch {
+            append(mut &fds, HELPER_PIDFD)
+            append(mut &evs, sys_util.POLLIN)
+            append(mut &rev, 0)
+        }
+        let r = sys_util.pollMany(&fds, &evs, wait, mut &rev)
+        if r < 0 {
+            if sys.errno() == sys.EINTR { continue }
+            c.eof = true
+            return false
+        }
+        if r == 0 { continue }                  // the deadline test at the top dies
+        if watch && rev[1] != 0 { checkHelper() }
+        if rev[0] != 0 {
+            let n = sys.read(c.fd, mut &c.buf, 4096)
+            if n <= 0 {
+                c.eof = true
+                // a helper that has just died would have been reaped (and reported) by its SIGCHLD handler
+                if HELPER_PID != 0 && HELPER_PIDFD >= 0 {
+                    var rev2: []int = [0]
+                    if sys_util.pollMany(&[HELPER_PIDFD], &[sys_util.POLLIN], 200, mut &rev2) > 0 { checkHelper() }
+                }
+                return false
+            }
+            c.pos = 0
+            c.end = n
+            return true
+        }
+    }
+    return false
+}
+
+// xmalloc_fgetline: a line without its newline; a chunk also ends at a NUL byte. None at end of file.
+pub fn (c: mut &Conn) fgetline(): Option[str] {
+    var line = ""
+    var any = false
+    while true {
+        if c.pos >= c.end && !c.fill() { break }
+        var i = c.pos
+        while i < c.end && c.buf[i] != '\n' && c.buf[i] != 0 { i += 1 }
+        if i < c.end {
+            line += strFromBytes(&c.buf[c.pos..i])
+            c.pos = i + 1
+            return Some(line)
+        }
+        line += strFromBytes(&c.buf[c.pos..c.end])
+        any = true
+        c.pos = c.end
+    }
+    if any { return Some(line) }
+    return None
+}
+
+// xmalloc_fgets_str(file, term): everything through the terminating string; None at end of file.
+pub fn (c: mut &Conn) fgetsStr(term: &str): Option[str] {
+    var line = ""
+    var any = false
+    while true {
+        if c.pos >= c.end && !c.fill() { break }
+        let b = c.buf[c.pos]
+        c.pos += 1
+        any = true
+        line.addByte(b)
+        if len(line) >= len(term) && line[len(line) - len(term)..len(line)] == term { return Some(line) }
+    }
+    if any { return Some(line) }
+    return None
+}
+
+// ---------------------------------------------------------------- mail.c
+
+// launch_helper(argv): the helper's stdin is our stdout, its stdout our stdin.
+pub fn launchHelper(argv: &[str]) {
+    let childOut = xfuncs_j.xpipe()
+    let childIn = xfuncs_j.xpipe()
+    bb.flushAll()
+    let pid = sys.fork()
+    if pid < 0 { bb.perrorMsgAndDie("vfork") }
+    if pid == 0 {
+        // child
+        sys.close(childIn.w)
+        sys.close(childOut.r)
+        xio.xmoveFd(childIn.r, 0)
+        xio.xmoveFd(childOut.w, 1)
+        // if parent dies, get SIGTERM
+        cMailPrctl(1, 15, 0, 0, 0)            // PR_SET_PDEATHSIG, SIGTERM
+        // try to execute connection helper
+        executable.execvpOrDie(argv)
+    }
+    HANDLERS = true
+    HELPER_PID = pid
+    HELPER_PIDFD = sys_util.pidfdOpen(pid)
+    sys.close(childOut.w)
+    sys.close(childIn.r)
+    xio.xmoveFd(childOut.r, 0)
+    xio.xmoveFd(childIn.w, 1)
+    // parent goes on
+}
+
+pub fn sendRN(s: &str) {
+    pollHelper()
+    if VERBOSE > 0 { bb.errorMsg("send:'" + s + "'") }
+    bb.out(s + "\r\n")
+}
+
+// send_mail_command(fmt, param): the command that was sent, "" with msg_null set for no command.
+pub type Sent = value record { pub msg: str; pub isNull: bool }
+
+pub fn sendMailCommand(msg: &str, isNull: bool): Sent {
+    pollHelper()
+    if TIMEOUT > 0 { DEADLINE_MS = nowMs() + TIMEOUT * 1000 }     // alarm(G.timeout)
+    if !isNull { sendRN(msg) }
+    bb.flushAll()
+    return Sent{msg: msg.clone(), isNull: isNull}
+}
+
+// alarm(0)
+pub fn clearAlarm() { DEADLINE_MS = 0 }
+
+const SRC_BUF_SIZE: int = 57          // This *MUST* be a multiple of 3
+
+// printstr_base64 / printbuf_base64: the text, in 57-byte pieces encoded without line breaks.
+pub fn printbufBase64(text: &[byte], len0: int) {
+    var off = 0
+    var length = len0
+    while true {
+        var size = length
+        if length > SRC_BUF_SIZE { size = SRC_BUF_SIZE }
+        if size == 0 { break }
+        let enc = uuencode.uuencode(text, off, size, uuencode.TBL_BASE64)
+        off += size
+        length -= size
+        bb.out(enc)
+    }
+}
+
+pub fn printstrBase64(text: &str) { printbufBase64(text.bytes(), len(text)) }
+
+// printfile_base64: a newline before every piece (puts("")), then the piece's base64.
+pub fn printfileBase64(fname: &str) {
+    var fd = 0
+    if fname != "-" { fd = xio.xopen(fname, sys.O_RDONLY) }     // xfopen_for_read
+    var buf: []byte = array(SRC_BUF_SIZE, byte(0))
+    while true {
+        // fread: fills the whole piece unless the end of file comes first
+        var size = 0
+        while size < SRC_BUF_SIZE {
+            var tmp: []byte = array(SRC_BUF_SIZE - size, byte(0))
+            let r = sys.safeRead(fd, mut &tmp, SRC_BUF_SIZE - size)
+            if r <= 0 { break }            // fread returns 0 on an error too
+            for i in 0..r { buf[size + i] = tmp[i] }
+            size += r
+        }
+        if size == 0 { break }
+        let enc = uuencode.uuencode(&buf, 0, size, uuencode.TBL_BASE64)
+        bb.out("\n")
+        bb.out(enc)
+    }
+    if fname != "-" { sys.close(fd) }
+}
+
+// bb_ask_noecho(fd, 0, prompt): None on EOF with nothing read, or on SIGINT. SIGINT is taken through a
+// signalfd (the C handler only interrupted the read).
+fn askNoecho(fd: int, prompt: &str): Option[str] {
+    cMailTcflush(i32(fd), i32(0))          // TCIFLUSH
+    bb.out(prompt)
+    bb.flushAll()
+    var oldtio: []byte = array(60, byte(0))
+    sys.tcgetattr(fd, mut &oldtio)
+    var tio = oldtio.clone()
+    // tio.c_lflag &= ~(ECHO|ECHOE|ECHOK|ECHONL)
+    tio[12] = tio[12] & byte(0x87)
+    sys.tcsetattr(fd, 0, &tio)             // TCSANOW
+    sys_util.sigprocmask(sys_util.SIG_BLOCK, &[2])
+    let sfd = sys_util.signalfd(&[2])
+    var ret = ""
+    var have = true
+    while true {
+        var rev: []int = [0, 0]
+        let pr = sys_util.pollMany(&[fd, sfd], &[sys_util.POLLIN, sys_util.POLLIN], -1, mut &rev)
+        if pr < 0 && sys.errno() == sys.EINTR { continue }
+        if rev[1] != 0 {
+            sys_util.readSignalfd(sfd)       // SIGINT interrupts the read
+            have = false
+            break
+        }
+        var one: []byte = [0]
+        let r = sys.read(fd, mut &one, 1)
+        if (len(ret) == 0 && r == 0) || r < 0 {
+            have = false
+            break
+        }
+        if r == 0 || one[0] == '\r' || one[0] == '\n' { break }
+        ret.addByte(one[0])
+        if len(ret) == 0xfff { break }       // line limit
+    }
+    sys.close(sfd)
+    sys_util.sigprocmask(sys_util.SIG_UNBLOCK, &[2])
+    sys.tcsetattr(fd, 0, &oldtio)
+    bb.out("\n")
+    bb.flushAll()
+    if !have { return None }
+    return Some(ret)
+}
+
+// xmalloc_reads(fd, NULL): a line read byte by byte (nothing is read past the newline); None at end of file.
+pub fn xmallocReads(fd: int): Option[str] {
+    var s = ""
+    var any = false
+    while true {
+        var one: []byte = [0]
+        let r = sys.safeRead(fd, mut &one, 1)
+        if r != 1 {
+            if !any { return None }
+            break
+        }
+        any = true
+        if one[0] == '\n' { break }
+        if one[0] == 0 {
+            // the C string ends here, the line goes on to the newline
+            var skip: []byte = [0]
+            while sys.safeRead(fd, mut &skip, 1) == 1 && skip[0] != '\n' { }
+            break
+        }
+        s.addByte(one[0])
+    }
+    return Some(s)
+}
+
+// get_cred_or_die(fd)
+pub fn getCredOrDie(fd: int) {
+    var u: Option[str] = None
+    var p: Option[str] = None
+    if sys.isatty(fd) {
+        u = askNoecho(fd, "User: ")
+        p = askNoecho(fd, "Password: ")
+    } else {
+        u = xmallocReads(fd)
+        p = xmallocReads(fd)
+    }
+    var ok = u.isSome() && p.isSome()
+    var uu = ""
+    var pp = ""
+    if ok {
+        uu = u.unwrap()
+        pp = p.unwrap()
+        if len(uu) == 0 { ok = false }
+    }
+    if !ok { bb.errorMsgAndDie("no username or password") }
+    USER = uu
+    PASS = pp
+    HAVE_USER = true
+    HAVE_PASS = true
+}

@@ -228,3 +228,7 @@
 | klogd | sysklogd/klogd.c | no upstream tests | 5/5 (error path only: reading the kernel log needs CAP_SYSLOG) | n/a |
 | logread | sysklogd/logread.c | no upstream tests | 9/9 | n/a |
 | crond | miscutils/crond.c | no upstream tests | 24/24 (jobs fire at a minute boundary; the hourly rescan and the time-jump branch are not reachable) | n/a |
+| makemime | mailutils/makemime.c | no upstream tests | 11/11 | n/a |
+| reformime | mailutils/reformime.c | no upstream tests | 14/14 (a file name with a slash in a part aborts the C: not reproduced, not tested) | n/a |
+| popmaildir | mailutils/popmaildir.c | no upstream tests | 14/14 | 4/4 (prompts, ctrl-c, end of file) |
+| sendmail | mailutils/sendmail.c | no upstream tests | 20/20 (a helper that dies is reported as "helper exited (N)"; the C races that against "NOOP failed") | n/a |
