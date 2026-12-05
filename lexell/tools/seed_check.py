@@ -21,6 +21,11 @@ COMP = os.path.normpath(os.path.join(HERE, '..', 'compiler'))
 sys.path.insert(0, HERE)
 import cbuild  # noqa: E402
 
+# The fixed point's four gcc builds go through tools/cbuild.py's cache, which is off unless
+# LXL_CC or LXL_CACHE says so: turn it on, as run_native.py does, so that a check of an unchanged
+# seed costs seconds rather than three 40 s compiles of seed/lxlc.c.
+os.environ.setdefault('LXL_CC', '1')
+
 SEED = os.path.join(COMP, 'seed', 'lxlc.c')
 MAIN = os.path.join(COMP, 'main.lxl')
 LXLC = os.path.join(COMP, 'out', 'lxlc')
