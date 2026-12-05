@@ -1,0 +1,720 @@
+// find: search for files in a directory hierarchy. A port of findutils/find.c
+// with every FEATURE_FIND_* of defconfig (and DESKTOP's -and, -or, -not,
+// -wholename). Not ported: -context (SELinux is off).
+// applet: find
+
+import "../libbb/ask_confirmation"
+import "../libbb/bb"
+import "../libbb/bb_pwd"
+import "../libbb/fnmatch"
+import "../libbb/num"
+import "../libbb/recursive_action"
+import "../libbb/replace"
+import "../libbb/sys"
+import "../libbb/vfork_daemon_rexec"
+import "../libbb/xio"
+import "../libbb/xregcomp"
+
+const TRUE: int = 1
+const SKIP: int = 2
+
+const A_PRINT: int = 0
+const A_NAME: int = 1
+const A_PATH: int = 2
+const A_REGEX: int = 3
+const A_PRINT0: int = 4
+const A_TYPE: int = 5
+const A_EXECUTABLE: int = 6
+const A_PERM: int = 7
+const A_MTIME: int = 8
+const A_MMIN: int = 9
+const A_NEWER: int = 10
+const A_INUM: int = 11
+const A_SAMEFILE: int = 12
+const A_USER: int = 13
+const A_SIZE: int = 14
+const A_PAREN: int = 15
+const A_PRUNE: int = 16
+const A_QUIT: int = 17
+const A_DELETE: int = 18
+const A_EMPTY: int = 19
+const A_EXEC: int = 20
+const A_GROUP: int = 21
+const A_LINKS: int = 22
+
+// One action (the C code has a struct per kind; this one has the fields of all).
+type Action = record {
+    kind: int
+    invert: bool
+    pattern: str                  // name, path
+    icase: bool                   // iname, ipath
+    re: Option[xregcomp.Regex]
+    mask: int                     // type_mask, perm_mask
+    ch: byte                      // perm_char, mtime_char, mmin_char, size_char, links_char
+    ttype: byte                   // 'm', 'a' or 'c'
+    n: int                        // mtime_days, mmin_mins, newer_mtime, inode_num, uid, gid, size, links_count
+    dev: int                      // samefile's device
+    sub: [][]Action               // paren's subexpr
+    execArgv: []str
+    substCount: []int
+    ok: bool
+    plus: bool                    // "exec +": filelist is not NULL
+    filelist: []str
+    fileLen: int
+}
+
+type G = record {
+    minDepth: int
+    maxDepth: int
+    needPrint: bool
+    exitstatus: int
+    recurseFlags: int
+    maxArgvLen: int
+    inp: xio.File                 // stdin, for -ok
+}
+
+fn newAction(kind: int, invert: bool): Action {
+    return Action{kind: kind, invert: invert, pattern: "", icase: false, re: None, mask: 0, ch: 0, ttype: 0,
+                  n: 0, dev: 0, sub: [], execArgv: [], substCount: [], ok: false, plus: false,
+                  filelist: [], fileLen: 0}
+}
+
+// ---------------------------------------------------------------- evaluation
+
+// do_exec: runs the -exec/-ok command for fileName (or for the collected file list).
+fn doExec(g: mut &G, ap: mut &Action, fileName: &str): int {
+    var argv: []str = []
+    for i in 0..len(ap.execArgv) {
+        let arg: &str = &ap.execArgv[i]
+        if ap.plus {
+            // Handling "-exec +": only one exec_argv[i] has substitution in it.
+            // Expand that one exec_argv[i] into file list.
+            if ap.substCount[i] == 0 {
+                append(mut &argv, arg.clone())
+            } else {
+                for f in &ap.filelist { append(mut &argv, replace.substituteString(arg, "{}", f)) }
+            }
+        } else {
+            // Handling "-exec ;"
+            append(mut &argv, replace.substituteString(arg, "{}", fileName))
+        }
+    }
+    if ap.plus {
+        ap.filelist = []
+        ap.fileLen = 0
+    }
+    if ap.ok {
+        var q = ""
+        for a in &argv {
+            q += a
+            q.addByte(' ')
+        }
+        q += "?"
+        sys.writeStr(2, &q)
+        if !ask_confirmation.askYConfirmationFile(mut &g.inp) { return 0 }    // "false"
+    }
+    bb.flushAll()
+    g.inp.syncInput()
+    let rc = vfork_daemon_rexec.spawnAndWait(&argv)
+    if rc < 0 {
+        var e = vfork_daemon_rexec.spawnErrno()
+        if e == 0 { e = sys.errno() }
+        bb.errorMsgErrno(&argv[0], e)
+    }
+    return if rc == 0 { 1 } else { 0 }       // return 1 if exitcode 0
+}
+
+fn timeCmp(st: &sys.Stat, ttype: byte, op: byte, nFromUser: int, unit: int): bool {
+    var ftime = st.mtime
+    if ttype == 'a' { ftime = st.atime }
+    if ttype == 'c' { ftime = st.ctime }
+    let fileAge = sys.time() - ftime
+    let n = nFromUser * unit
+    if op == '+' { return fileAge >= n + unit }
+    if op == '-' { return fileAge < n }
+    return fileAge >= n && fileAge < n + unit      // just numeric time
+}
+
+// ACTF(name): fnmatch against the last path component (see the C comment on trailing slashes).
+fn matchName(ap: &Action, fileName: &str): bool {
+    var tmp = len(fileName)
+    while tmp > 0 && fileName[tmp - 1] != '/' { tmp -= 1 }
+    var end = len(fileName)
+    if tmp == len(fileName) {
+        // "foo/bar/[//...]"
+        while tmp > 0 && fileName[tmp - 1] == '/' { tmp -= 1 }
+        if tmp == 0 {
+            // entire fileName is "//.."? convert "//..." to "/"
+            if len(fileName) > 1 { end = 1 }
+        } else {
+            // no, it's "foo/bar/[//...]", go back to 'b'
+            end = tmp
+            while tmp > 0 && fileName[tmp - 1] != '/' { tmp -= 1 }
+        }
+    }
+    let fl = if ap.icase { fnmatch.FNM_CASEFOLD } else { 0 }
+    return fnmatch.fnmatch(&ap.pattern, fileName[tmp..end], fl) == 0
+}
+
+fn evalAction(g: mut &G, ap: mut &Action, fileName: &str, st: &sys.Stat): int {
+    let k = ap.kind
+    if k == A_PRINT {
+        bb.out(fileName)
+        bb.out("\n")
+        return TRUE
+    }
+    if k == A_NAME { return if matchName(ap, fileName) { 1 } else { 0 } }
+    if k == A_PATH {
+        let fl = if ap.icase { fnmatch.FNM_CASEFOLD } else { 0 }
+        return if fnmatch.fnmatch(&ap.pattern, fileName, fl) == 0 { 1 } else { 0 }
+    }
+    if k == A_REGEX {
+        match &ap.re {
+            Some(r) {
+                match r.exec(fileName, 1, 0) {
+                    Some(m) {
+                        if m[0].so != 0 { return 0 }          // match doesn't start at pos 0
+                        if m[0].eo != len(fileName) { return 0 }   // match doesn't end exactly at end of pathname
+                        return 1
+                    }
+                    None { return 0 }
+                }
+            }
+            None { return 0 }
+        }
+    }
+    if k == A_PRINT0 {
+        bb.out(fileName)
+        bb.out("\0")
+        return TRUE
+    }
+    if k == A_TYPE { return if st.mode & sys.S_IFMT == ap.mask { 1 } else { 0 } }
+    if k == A_EXECUTABLE { return if sys.access(fileName, 1) == 0 { 1 } else { 0 } }
+    if k == A_PERM {
+        // -perm [+/]mode: at least one of perm_mask bits are set
+        if ap.ch == '+' || ap.ch == '/' { return if st.mode & ap.mask != 0 { 1 } else { 0 } }
+        // -perm -mode: all of perm_mask are set
+        if ap.ch == '-' { return if st.mode & ap.mask == ap.mask { 1 } else { 0 } }
+        // -perm mode: file mode must match perm_mask
+        return if st.mode & 0xfff == ap.mask { 1 } else { 0 }
+    }
+    if k == A_MTIME { return if timeCmp(st, ap.ttype, ap.ch, ap.n, 24 * 60 * 60) { 1 } else { 0 } }
+    if k == A_MMIN { return if timeCmp(st, ap.ttype, ap.ch, ap.n, 60) { 1 } else { 0 } }
+    if k == A_NEWER { return if ap.n < st.mtime { 1 } else { 0 } }
+    if k == A_INUM { return if st.ino == ap.n { 1 } else { 0 } }
+    if k == A_SAMEFILE { return if st.ino == ap.n && st.dev == ap.dev { 1 } else { 0 } }
+    if k == A_EXEC {
+        if ap.plus {
+            append(mut &ap.filelist, fileName.clone())
+            ap.fileLen += len(fileName) + 8 + 1
+            // If we have lots of files already, exec the command
+            var rc = 1
+            if ap.fileLen >= g.maxArgvLen { rc = doExec(g, ap, "") }
+            return rc
+        }
+        return doExec(g, ap, fileName)
+    }
+    if k == A_USER { return if st.uid == ap.n { 1 } else { 0 } }
+    if k == A_GROUP { return if st.gid == ap.n { 1 } else { 0 } }
+    if k == A_PAREN { return execActions(g, mut &ap.sub, fileName, st) }
+    if k == A_SIZE {
+        if ap.ch == '+' { return if st.size > ap.n { 1 } else { 0 } }
+        if ap.ch == '-' { return if st.size < ap.n { 1 } else { 0 } }
+        return if st.size == ap.n { 1 } else { 0 }
+    }
+    if k == A_PRUNE { return SKIP + TRUE }
+    if k == A_QUIT { bb.xexit(g.exitstatus) }
+    if k == A_DELETE {
+        var rc = 0
+        if st.isDir() {
+            // "find . -delete" skips rmdir(".")
+            if fileName != "." { rc = sys.rmdir(fileName) }
+        } else {
+            rc = sys.unlink(fileName)
+        }
+        if rc < 0 { bb.perrorMsg(fileName) }
+        return TRUE
+    }
+    if k == A_EMPTY {
+        if st.isDir() {
+            match sys.readdirAll(fileName) {
+                Some(ents) {
+                    for e in &ents { if !bb.dotOrDotdot(&e.name) { return 0 } }
+                    return 1
+                }
+                None {
+                    bb.perrorMsg(fileName)
+                    return 0
+                }
+            }
+        }
+        return if st.isReg() && st.size == 0 { 1 } else { 0 }
+    }
+    if k == A_LINKS {
+        if ap.ch == '-' { return if st.nlink < ap.n { 1 } else { 0 } }
+        if ap.ch == '+' { return if st.nlink > ap.n { 1 } else { 0 } }
+        return if st.nlink == ap.n { 1 } else { 0 }
+    }
+    return 0
+}
+
+// "action group" is a set of actions ANDed together. Groups are ORed together.
+// We simply evaluate each group until we find one in which all actions succeed.
+//
+// -prune is special: if it is encountered, then we won't descend into current
+// directory. It doesn't matter whether action group (in which -prune sits) will
+// succeed or not.
+//
+// We invert TRUE bit (bit 0). Now 1 there means 'failure'. And bitwise OR in
+// "rc |= TRUE ^ f()" will: (1) make SKIP (-prune) bit stick; and (2) detect
+// 'failure'. On return, bit is restored.
+//
+// A group without actions is a NULL in C and ends the walk over the groups.
+fn execActions(g: mut &G, groups: mut &[][]Action, fileName: &str, st: &sys.Stat): int {
+    var rc = 0
+    var gi = 0
+    while gi < len(groups) {
+        if len(groups[gi]) == 0 { break }
+        rc = rc & ~TRUE           // 'success' so far, clear TRUE bit
+        var ai = 0
+        while true {
+            if ai >= len(groups[gi]) { return rc ^ TRUE }    // all actions in group were successful
+            rc = rc | (TRUE ^ evalAction(g, mut &groups[gi][ai], fileName, st))
+            if groups[gi][ai].invert { rc = rc ^ TRUE }
+            if rc & TRUE != 0 { break }                      // current group failed, try next
+            ai += 1
+        }
+        gi += 1
+    }
+    return rc ^ TRUE
+}
+
+// flush_exec_plus: runs the pending "-exec +" commands; 1 if one failed.
+fn flushExecPlus(g: mut &G, groups: mut &[][]Action): int {
+    for gi in 0..len(groups) {
+        for ai in 0..len(groups[gi]) {
+            if groups[gi][ai].kind == A_EXEC && len(groups[gi][ai].filelist) != 0 {
+                var rc = doExec(g, mut &groups[gi][ai], "")
+                if groups[gi][ai].invert { rc = if rc == 0 { 1 } else { 0 } }
+                if rc == 0 { return 1 }
+            }
+        }
+    }
+    return 0
+}
+
+fn fileActionImpl(g: mut &G, groups: mut &[][]Action, depth: int, fileName: &str, st: &sys.Stat): int {
+    if depth < g.minDepth { return TRUE }      // skip this, continue recursing
+    if depth > g.maxDepth { return SKIP }      // stop recursing
+    let r = execActions(g, groups, fileName, st)
+    // Had no explicit -print[0] or -exec? then print
+    if r & TRUE != 0 && g.needPrint {
+        bb.out(fileName)
+        bb.out("\n")
+    }
+    if st.isDir() {
+        if depth == g.maxDepth { return SKIP }
+    }
+    // Cannot return 0: our caller, recursive_action(), will perror() and skip dirs
+    return if r & SKIP != 0 { SKIP } else { TRUE }
+}
+
+// ---------------------------------------------------------------- parsing
+
+fn findType(t: &str): int {
+    var mask = 0
+    if len(t) > 0 {
+        if t[0] == 'b' { mask = sys.S_IFBLK }
+        else if t[0] == 'c' { mask = sys.S_IFCHR }
+        else if t[0] == 'd' { mask = sys.S_IFDIR }
+        else if t[0] == 'p' { mask = sys.S_IFIFO }
+        else if t[0] == 'f' { mask = sys.S_IFREG }
+        else if t[0] == 'l' { mask = sys.S_IFLNK }
+        else if t[0] == 's' { mask = sys.S_IFSOCK }
+    }
+    if mask == 0 || len(t) != 1 { bb.errorMsgAndDie("invalid argument '" + t + "' to '-type'") }
+    return mask
+}
+
+fn plusMinusNum(s: &str): &str {
+    if len(s) > 0 && (s[0] == '-' || s[0] == '+') { return s[1..] }
+    return s
+}
+
+// TODO dedupe: libbb/parse_mode.c (bb_parse_mode). -1 when the mode is invalid.
+fn parseMode(s: &str, current: int): int {
+    let whoChars = "augo"
+    let permChars = "rwxXst"
+    let whoMask: []int = [0xfff, 0x9c0, 0x438, 0x7]
+    let permMask: []int = [0x124, 0x92, 0x49, 0x49, 0xc00, 0x200]
+    let n = len(s)
+    if n > 0 && s[0] >= '0' && s[0] < '8' {
+        var v = 0
+        var i = 0
+        while i < n && s[i] >= '0' && s[i] <= '7' {
+            v = v * 8 + int(s[i] - '0')
+            if v > 0xfff { return -1 }
+            i += 1
+        }
+        if i != n { return -1 }          // trailing chars
+        return v
+    }
+    var newMode = current
+    var i = 0
+    // Note: we allow empty clauses, and hence empty modes. We treat an empty
+    // mode as no change to perms.
+    while i < n {
+        if s[i] == ',' {
+            i += 1
+            continue
+        }
+        var wholelist = 0
+        while true {
+            let ch = s[i]
+            var hit = -1
+            for k in 0..4 { if whoChars[k] == ch { hit = k } }
+            if hit < 0 { break }
+            wholelist = wholelist | whoMask[hit]
+            i += 1
+            if i >= n { return -1 }
+        }
+        while true {       // Process action list.
+            var ch = if i < n { s[i] } else { byte(0) }
+            if ch != '+' && ch != '-' {
+                if ch != '=' { return -1 }
+                // Since op is '=', clear all bits corresponding to the wholelist,
+                // or all file bits if wholelist is empty.
+                var keep = ~0xfff
+                if wholelist != 0 { keep = ~wholelist }
+                newMode = newMode & keep
+            }
+            let op = ch
+            i += 1
+            // Check for permcopy.
+            var permlist = 0
+            var copied = false
+            ch = if i < n { s[i] } else { byte(0) }
+            for k in 1..4 {
+                if !copied && whoChars[k] == ch {
+                    permlist = whoMask[k] & 0x1ff & newMode
+                    for j in 0..3 { if permlist & permMask[j] != 0 { permlist = permlist | permMask[j] } }
+                    i += 1
+                    copied = true
+                }
+            }
+            if !copied {
+                // It was not a permcopy, so get a permlist.
+                while i < n {
+                    ch = s[i]
+                    var hit = -1
+                    for k in 0..6 { if permChars[k] == ch { hit = k } }
+                    if hit < 0 { break }
+                    if ch != 'X' || (newMode & (0x4000 | 0x40 | 0x8 | 0x1)) != 0 { permlist = permlist | permMask[hit] }
+                    i += 1
+                }
+            }
+            if permlist != 0 {       // The permlist was nonempty.
+                var tmp = wholelist
+                if wholelist == 0 {
+                    let um = sys.umask(0)
+                    sys.umask(um)
+                    tmp = ~um
+                }
+                permlist = permlist & tmp
+                if op == '-' { newMode = newMode & ~permlist } else { newMode = newMode | permlist }
+            }
+            if !(i < n && s[i] != ',') { break }
+        }
+    }
+    return newMode
+}
+
+const FIND_SUFFIXES: []num.Suffix = [
+    num.Suffix{suffix: "c", mult: 1},
+    num.Suffix{suffix: "w", mult: 2},
+    num.Suffix{suffix: "", mult: 512},
+    num.Suffix{suffix: "b", mult: 512},
+    num.Suffix{suffix: "k", mult: 1024},
+]
+
+fn requiresArg(arg: &str): bool {
+    return match arg {
+        "-name", "-iname", "-path", "-wholename", "-ipath", "-regex", "-type", "-perm", "-mtime",
+        "-atime", "-ctime", "-mmin", "-amin", "-cmin", "-newer", "-inum", "-samefile", "-user",
+        "-group", "-size", "-links", "-mindepth", "-maxdepth" { true }
+        else { false }
+    }
+}
+
+// parse_params: the expression, as groups (ORed) of actions (ANDed).
+fn parseParams(g: mut &G, args: &[str]): [][]Action {
+    var appp: [][]Action = [[]]
+    var invertFlag = false
+    var i = 0
+    while i < len(args) {
+        let arg: &str = &args[i]
+        let hasArg1 = i + 1 < len(args)
+        var arg1: &str = ""
+        if requiresArg(arg) {
+            // All options/actions starting from -name require argument
+            if !hasArg1 { bb.errorMsgAndDie(arg + " requires an argument") }
+            arg1 = &args[i + 1]
+            i += 1
+        }
+        var act: Option[Action] = None
+        // Options always return true. They always take effect rather than
+        // being processed only when their place in the expression is reached.
+        if arg == "-follow" {
+            g.recurseFlags = g.recurseFlags | recursive_action.ACTION_FOLLOWLINKS | recursive_action.ACTION_DANGLING_OK
+        } else if arg == "-xdev" {
+            g.recurseFlags = g.recurseFlags | recursive_action.ACTION_XDEV
+        } else if arg == "-mindepth" {
+            g.minDepth = num.xatoiPositive(arg1)
+        } else if arg == "-maxdepth" {
+            g.maxDepth = num.xatoiPositive(arg1)
+        } else if arg == "-depth" {
+            g.recurseFlags = g.recurseFlags | recursive_action.ACTION_DEPTHFIRST
+        }
+        // Operators: () -a, -o. Actions are grouped by operators.
+        else if arg == "-a" || arg == "-and" {
+            // no further special handling required
+        } else if arg == "-o" || arg == "-or" {
+            // start new OR group
+            append(mut &appp, [])
+        } else if arg == "!" || arg == "-not" {
+            // also handles "find ! ! -name 'foo*'"
+            invertFlag = !invertFlag
+        }
+        // Actions
+        else if arg == "-print" {
+            g.needPrint = false
+            act = Some(newAction(A_PRINT, false))
+        } else if arg == "-print0" {
+            g.needPrint = false
+            act = Some(newAction(A_PRINT0, false))
+        } else if arg == "-prune" {
+            act = Some(newAction(A_PRUNE, false))
+        } else if arg == "-quit" {
+            act = Some(newAction(A_QUIT, false))
+        } else if arg == "-delete" {
+            g.needPrint = false
+            g.recurseFlags = g.recurseFlags | recursive_action.ACTION_DEPTHFIRST
+            act = Some(newAction(A_DELETE, false))
+        } else if arg == "-empty" {
+            act = Some(newAction(A_EMPTY, false))
+        } else if arg == "-exec" || arg == "-ok" {
+            g.needPrint = false
+            var ap = newAction(A_EXEC, false)
+            ap.ok = arg == "-ok"
+            var j = i + 1               // first arg after -exec
+            while true {
+                if j >= len(args) { bb.errorMsgAndDie(arg + " requires an argument") }   // did not see ';' or '+' until end
+                // find -exec echo Foo ">{}<" ";" executes "echo Foo >FILENAME<",
+                // find -exec echo Foo ">{}<" "+" executes "echo Foo FILENAME1 FILENAME2 FILENAME3...".
+                let a: &str = &args[j]
+                if (a == ";" || (a == "+" && !ap.ok)) {     // -ok CMD + syntax is not accepted, only with ';'
+                    if a == "+" { ap.plus = true }
+                    break
+                }
+                append(mut &ap.execArgv, a.clone())
+                j += 1
+            }
+            if len(ap.execArgv) == 0 { bb.errorMsgAndDie(arg + " requires an argument") }
+            var allSubst = 0
+            for a in &ap.execArgv {
+                let c = replace.countStrstr(a, "{}")
+                append(mut &ap.substCount, c)
+                allSubst += c
+            }
+            // coreutils expects {} to appear only once in "-exec +"
+            if allSubst != 1 && ap.plus { bb.errorMsgAndDie("only one '{}' allowed for -exec +") }
+            i = j
+            act = Some(ap)
+        } else if arg == "(" {
+            var endarg = i
+            var nested = 1
+            while true {
+                endarg += 1
+                if endarg >= len(args) { bb.errorMsgAndDie("unpaired '('") }
+                if args[endarg] == "(" {
+                    nested += 1
+                } else if args[endarg] == ")" {
+                    nested -= 1
+                    if nested == 0 { break }
+                }
+            }
+            var ap = newAction(A_PAREN, false)
+            ap.sub = parseParams(g, &args[i + 1..endarg])
+            i = endarg
+            act = Some(ap)
+        } else if arg == "-name" || arg == "-iname" {
+            var ap = newAction(A_NAME, false)
+            ap.pattern = arg1.clone()
+            ap.icase = arg == "-iname"
+            act = Some(ap)
+        } else if arg == "-path" || arg == "-wholename" || arg == "-ipath" {
+            var ap = newAction(A_PATH, false)
+            ap.pattern = arg1.clone()
+            ap.icase = arg == "-ipath"
+            act = Some(ap)
+        } else if arg == "-regex" {
+            var ap = newAction(A_REGEX, false)
+            ap.re = Some(xregcomp.xregcomp(arg1, 0))
+            act = Some(ap)
+        } else if arg == "-type" {
+            var ap = newAction(A_TYPE, false)
+            ap.mask = findType(arg1)
+            act = Some(ap)
+        } else if arg == "-executable" {
+            act = Some(newAction(A_EXECUTABLE, false))
+        }
+        // -perm BITS   File's mode bits are exactly BITS (octal or symbolic).
+        //              Symbolic modes use mode 0 as a point of departure.
+        // -perm -BITS  All of the BITS are set in file's mode.
+        // -perm [+/]BITS  At least one of the BITS is set in file's mode.
+        else if arg == "-perm" {
+            var ap = newAction(A_PERM, false)
+            ap.ch = if len(arg1) > 0 { arg1[0] } else { byte(0) }
+            let rest: &str = if len(arg1) > 0 && arg1[0] == '/' { arg1[1..] } else { plusMinusNum(arg1) }
+            ap.mask = parseMode(rest, 0)
+            if ap.mask < 0 { bb.errorMsgAndDie("invalid mode '" + rest + "'") }
+            act = Some(ap)
+        } else if arg == "-mtime" || arg == "-atime" || arg == "-ctime" {
+            var ap = newAction(A_MTIME, false)
+            ap.ttype = arg[1]
+            ap.ch = if len(arg1) > 0 { arg1[0] } else { byte(0) }
+            ap.n = num.xatoul(plusMinusNum(arg1)) & 0xffffffff
+            act = Some(ap)
+        } else if arg == "-mmin" || arg == "-amin" || arg == "-cmin" {
+            var ap = newAction(A_MMIN, false)
+            ap.ttype = arg[1]
+            ap.ch = if len(arg1) > 0 { arg1[0] } else { byte(0) }
+            ap.n = num.xatoul(plusMinusNum(arg1)) & 0xffffffff
+            act = Some(ap)
+        } else if arg == "-newer" {
+            var ap = newAction(A_NEWER, false)
+            match sys.stat(arg1) {
+                Some(s) { ap.n = s.mtime }
+                None { bb.perrorMsgAndDie("can't stat '" + arg1 + "'") }
+            }
+            act = Some(ap)
+        } else if arg == "-inum" {
+            var ap = newAction(A_INUM, false)
+            ap.n = num.xatoul(arg1)
+            act = Some(ap)
+        } else if arg == "-samefile" {
+            var ap = newAction(A_SAMEFILE, false)
+            if g.recurseFlags & (recursive_action.ACTION_FOLLOWLINKS | recursive_action.ACTION_FOLLOWLINKS_L0) != 0 {
+                match sys.stat(arg1) {
+                    Some(s) {
+                        ap.n = s.ino
+                        ap.dev = s.dev
+                    }
+                    None { bb.perrorMsgAndDie("can't stat '" + arg1 + "'") }
+                }
+            } else {
+                match sys.lstat(arg1) {
+                    Some(s) {
+                        ap.n = s.ino
+                        ap.dev = s.dev
+                    }
+                    None { bb.perrorMsgAndDie("can't stat '" + arg1 + "'") }
+                }
+            }
+            act = Some(ap)
+        } else if arg == "-user" {
+            var ap = newAction(A_USER, false)
+            let r = num.strtou(arg1, 10)
+            ap.n = if r.err == 0 { r.value } else { bb_pwd.xuname2uid(arg1) }
+            act = Some(ap)
+        } else if arg == "-group" {
+            var ap = newAction(A_GROUP, false)
+            let r = num.strtou(arg1, 10)
+            ap.n = if r.err == 0 { r.value } else { bb_pwd.xgroup2gid(arg1) }
+            act = Some(ap)
+        } else if arg == "-size" {
+            // -size n[bckw]: file uses n units of space
+            // b (default): units are 512-byte blocks; c: 1 byte; k: kilobytes; w: 2-byte words
+            var ap = newAction(A_SIZE, false)
+            ap.ch = if len(arg1) > 0 { arg1[0] } else { byte(0) }
+            ap.n = int(num.xatoullSfx(plusMinusNum(arg1), &FIND_SUFFIXES))
+            act = Some(ap)
+        } else if arg == "-links" {
+            var ap = newAction(A_LINKS, false)
+            ap.ch = if len(arg1) > 0 { arg1[0] } else { byte(0) }
+            ap.n = num.xatoul(plusMinusNum(arg1)) & 0xffffffff
+            act = Some(ap)
+        } else {
+            bb.errorMsg("unrecognized: " + arg)
+            bb.showUsage()
+        }
+        match act {
+            Some(a) {
+                var ap = a
+                ap.invert = invertFlag
+                invertFlag = false
+                append(mut &appp[len(appp) - 1], ap)
+            }
+            None {}
+        }
+        i += 1
+    }
+    return appp
+}
+
+fn walk(g: mut &G, actions: mut &[][]Action, p: &str): int {
+    let flags = g.recurseFlags
+    let fileAction = fn(st: &recursive_action.RState, name: &str, sb: &sys.Stat): int {
+        return fileActionImpl(g, actions, st.depth, name, sb)
+    }
+    return recursive_action.recursiveAction(p, flags, fileAction, fileAction)
+}
+
+pub fn main(argv: []str): int {
+    var g = G{minDepth: 0, maxDepth: num.INT_MAX, needPrint: true, exitstatus: 0,
+              recurseFlags: recursive_action.ACTION_RECURSE, maxArgvLen: 0, inp: xio.stdinFile()}
+    var r = sys.sysconf(0)        // bb_arg_max
+    if r < 0 || r > 64 * 1024 * 1024 { r = 64 * 1024 * 1024 }
+    g.maxArgvLen = r - 2048
+
+    // "find -type f" + getopt("+HLP") => disaster. Avoid getopt running into
+    // a non-HLP option: only leading arguments made of H, L and P are options.
+    var pastHlp = 1
+    while pastHlp < len(argv) {
+        let s: &str = &argv[pastHlp]
+        if len(s) == 0 || s[0] != '-' { break }
+        if len(s) == 1 { break }            // it is "-"
+        if s == "--" {
+            // it is "--" (Try: find -- /dev/null)
+            pastHlp += 1
+            break
+        }
+        var onlyHlp = true
+        for k in 1..len(s) { if s[k] != 'H' && s[k] != 'L' && s[k] != 'P' { onlyHlp = false } }
+        if !onlyHlp { break }
+        for k in 1..len(s) {
+            if s[k] == 'H' { g.recurseFlags = g.recurseFlags | recursive_action.ACTION_FOLLOWLINKS_L0 | recursive_action.ACTION_DANGLING_OK }
+            if s[k] == 'L' { g.recurseFlags = g.recurseFlags | recursive_action.ACTION_FOLLOWLINKS | recursive_action.ACTION_DANGLING_OK }
+        }
+        pastHlp += 1
+    }
+    // -P is default and is ignored
+    var paths: []str = []
+    var firstopt = pastHlp
+    while firstopt < len(argv) {
+        let a: &str = &argv[firstopt]
+        if len(a) > 0 && a[0] == '-' { break }
+        if a == "!" || a == "(" { break }
+        append(mut &paths, a.clone())
+        firstopt += 1
+    }
+    if len(paths) == 0 { append(mut &paths, ".") }
+
+    var actions = parseParams(mut &g, &argv[firstopt..])
+
+    for p in &paths {
+        if walk(mut &g, mut &actions, p) == 0 { g.exitstatus = g.exitstatus | 1 }
+    }
+    g.exitstatus = g.exitstatus | flushExecPlus(mut &g, mut &actions)
+    return g.exitstatus
+}
