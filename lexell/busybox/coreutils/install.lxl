@@ -1,0 +1,161 @@
+// install: copy files and set attributes (coreutils/install.c), with
+// FEATURE_INSTALL_LONG_OPTIONS.
+// applet: install
+
+import "../libbb/bb"
+import "../libbb/bb_pwd"
+import "../libbb/copy_file"
+import "../libbb/fileutils"
+import "../libbb/getopt"
+import "../libbb/inode_hash"
+import "../libbb/libgen"
+import "../libbb/make_directory"
+import "../libbb/parse_mode"
+import "../libbb/sys"
+
+const OPT_c: int = 1 << 0
+const OPT_v: int = 1 << 1
+const OPT_b: int = 1 << 2
+const OPT_MKDIR_LEADING: int = 1 << 3
+const OPT_DIRECTORY: int = 1 << 4
+const OPT_PRESERVE_TIME: int = 1 << 5
+const OPT_STRIP: int = 1 << 6
+const OPT_GROUP: int = 1 << 7
+const OPT_MODE: int = 1 << 8
+const OPT_OWNER: int = 1 << 9
+const OPT_TARGET: int = 1 << 10
+
+// TODO dedupe: libbb/vfork_daemon_rexec.c (spawn_and_wait, wait4pid).
+// The exit status of the command (signal + 0x180 when killed), or -1 with
+// errno in err when it could not be started.
+type Spawned = value record { rc: int; err: int }
+
+fn spawnAndWait(args: &[]str): Spawned {
+    bb.flushAll()
+    let p = match sys.pipe() {
+        Some(p) { p }
+        None { return Spawned{rc: -1, err: sys.errno()} }
+    }
+    sys.fcntl(p.w, 2, 1)   // F_SETFD, FD_CLOEXEC
+    let pid = sys.fork()
+    if pid < 0 { return Spawned{rc: -1, err: sys.errno()} }
+    if pid == 0 {   // child
+        sys.close(p.r)
+        sys.execvp(&args[0], args)
+        let e = sys.errno()
+        var b: []byte = [byte(e & 0xff), byte((e >> 8) & 0xff)]
+        sys.fullWrite(p.w, &b, 2)
+        sys.exitNow(111)
+    }
+    sys.close(p.w)
+    var b: []byte = [byte(0), byte(0)]
+    let n = sys.fullRead(p.r, mut &b, 2)
+    sys.close(p.r)
+    if n == 2 {
+        // exec failed: reap the child
+        sys.waitpid(pid, 0)
+        return Spawned{rc: -1, err: int(b[0]) | (int(b[1]) << 8)}
+    }
+    let w = sys.waitpid(pid, 0)
+    if w.pid == -1 { return Spawned{rc: -1, err: sys.errno()} }
+    if sys.wifexited(w.status) { return Spawned{rc: sys.wexitstatus(w.status), err: 0} }
+    if sys.wifsignaled(w.status) { return Spawned{rc: sys.wtermsig(w.status) + 0x180, err: 0} }
+    return Spawned{rc: 0, err: 0}
+}
+
+pub fn main(argv: []str): int {
+    var mkdirFlags = fileutils.RECUR
+    var copyFlags = fileutils.DEREFERENCE | fileutils.FORCE
+    var ret = 0
+    // -c exists for backwards compatibility, it's needed
+    // -b is ignored ("make a backup of each existing destination file")
+    let o = getopt.getopt32long(&argv, "^cvbDdpsg:m:o:t:\0t--d:d--t:s--d:d--s",
+        "verbose\0\x00v" + "directory\0\x00d" + "preserve-timestamps\0\x00p" + "strip\0\x00s" +
+        "group\0\x01g" + "mode\0\x01m" + "owner\0\x01o" + "target-directory\0\x01t")
+    let opts = o.flags
+    var args: []str = []
+    for a in &o.argv { append(mut &args, a.clone()) }
+
+    if opts & OPT_v != 0 {
+        mkdirFlags = mkdirFlags | fileutils.VERBOSE
+        copyFlags = copyFlags | fileutils.VERBOSE
+    }
+
+    // preserve access and modification time, this is GNU behaviour,
+    // BSD only preserves modification time
+    if opts & OPT_PRESERVE_TIME != 0 { copyFlags = copyFlags | fileutils.PRESERVE_STATUS }
+    var mode = 0x1ed   // 0755: GNU coreutils 6.10 compat
+    if opts & OPT_MODE != 0 { mode = parse_mode.parseMode(o.arg('m'), mode) }
+    let uid = if opts & OPT_OWNER != 0 { bb_pwd.getUgId(o.arg('o'), bb_pwd.xuname2uid) } else { sys.getuid() }
+    let gid = if opts & OPT_GROUP != 0 { bb_pwd.getUgId(o.arg('g'), bb_pwd.xgroup2gid) } else { sys.getgid() }
+
+    // If -t DIR is in use, then isdir=true, last="DIR"
+    var isdir = opts & OPT_TARGET != 0
+    var last: str = ""
+    if opts & OPT_TARGET != 0 { last = o.arg('t').clone() }
+    if opts & (OPT_TARGET | OPT_DIRECTORY) == 0 {
+        // Neither -t DIR nor -d is in use
+        if len(args) > 0 { last = pop(mut &args) }
+        // coreutils install resolves link in this case, don't use lstat
+        isdir = false
+        match sys.stat(&last) {
+            Some(st) { isdir = st.isDir() }
+            None {}
+        }
+        if len(args) < 1 { bb.showUsage() }
+    }
+    if len(args) < 1 { bb.showUsage() }
+
+    var ih = inode_hash.newInodeHash()
+    for arg in &args {
+        var dest: str = ""
+        var next = false
+        if opts & OPT_DIRECTORY != 0 {
+            dest = arg.clone()
+            // GNU coreutils 6.9 does not set uid:gid
+            // on intermediate created directories
+            // (only on last one)
+            if make_directory.makeDirectory(&dest, 0x1ed, mkdirFlags) != 0 {
+                ret = 1
+                next = true
+            }
+        } else {
+            dest = last.clone()
+            if opts & OPT_MKDIR_LEADING != 0 {
+                // -D -t DIR1/DIR2/F3 FILE: create DIR1/DIR2/F3, copy FILE there
+                // -D FILE DIR1/DIR2/F3: create DIR1/DIR2, copy FILE there as F3
+                let ddir = if opts & OPT_TARGET != 0 { dest.clone() } else { libgen.dirname(&dest) }
+                make_directory.makeDirectory(&ddir, 0x1ed, mkdirFlags)
+                // errors are not checked. copy_file
+                // will fail if dir is not created.
+            }
+            if isdir { dest = bb.concatPath(&last, bb.basename(arg)) }
+            if copy_file.copyFile(mut &ih, arg, &dest, copyFlags) != 0 {
+                // copy is not made
+                ret = 1
+                next = true
+            } else if opts & OPT_STRIP != 0 {
+                let sp = spawnAndWait(&["strip", "-p", dest.clone()])
+                if sp.rc != 0 {
+                    if sp.rc == -1 { bb.errorMsgErrno("strip", sp.err) } else { bb.perrorMsg("strip") }
+                    ret = 1
+                }
+            }
+        }
+        if !next {
+            // Set the user and group id
+            // (must be before chmod, or else chown may clear suid/gid bits)
+            if opts & (OPT_OWNER | OPT_GROUP) != 0 && sys.lchown(&dest, uid, gid) == -1 {
+                bb.perrorMsg("can't change ownership of " + &dest)
+                ret = 1
+            }
+            // Set the file mode (always, not only with -m).
+            // GNU coreutils 6.10 is not affected by umask.
+            if sys.chmod(&dest, mode) == -1 {
+                bb.perrorMsg("can't change permissions of " + &dest)
+                ret = 1
+            }
+        }
+    }
+    return ret
+}

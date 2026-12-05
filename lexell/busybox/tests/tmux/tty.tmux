@@ -1,5 +1,5 @@
 ## tty on a terminal
-run bb tty | sed 's/[0-9][0-9]*$/N/'; bb tty -s; echo "rc=$?"; bb tty a; echo "rc=$?"
+run { bb tty; bb tty -s; echo "rc=$?"; bb tty a; echo "rc=$?"; } 2>&1 | sed 's#/dev/pts/[0-9]*#/dev/pts/N#'
 wait
 snap
 ## tty with a redirected stdin on a terminal

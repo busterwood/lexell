@@ -8,6 +8,9 @@
 # up to date with the modules, then runs BusyBox's testsuite, the
 # side-by-side cases and the tmux screens. Exit 0 only if all pass.
 set -u
+# One gate at a time on this machine (agents share it): wait for the others.
+exec 9>"$HOME/tpch/.bbgate.lock"
+flock 9
 LXLC=${LXLC:-$HOME/Work/lexell/lexell/compiler/out/lxlc}
 out=${1:-$(mktemp -d "${TMPDIR:-/tmp}/bbgate.XXXXXX")}
 mkdir -p "$out"
@@ -36,7 +39,7 @@ if grep -q '^FAIL' "$out/testsuite.log"; then
     fi
 fi
 echo "== difftest"
-flock -s ~/tpch/.bench.lock python3 busybox/tests/difftest.py --bin "$out/busybox" -j 4 > "$out/difftest.log" 2>&1 || fail=1
+flock -s ~/tpch/.bench.lock python3 busybox/tests/difftest.py --bin "$out/busybox" -j 2 > "$out/difftest.log" 2>&1 || fail=1
 tail -1 "$out/difftest.log"; grep '^FAIL' "$out/difftest.log"
 echo "== tmux"
 flock -s ~/tpch/.bench.lock python3 busybox/tests/tmuxtest.py --bin "$out/busybox" > "$out/tmux.log" 2>&1 || fail=1

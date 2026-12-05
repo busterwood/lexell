@@ -36,6 +36,8 @@ tmux screens). Applets: cat, true, false.
 | editors | vi |
 
 ## Wave 3: shells and networking clients (about 30)
+Networking: agent H (worktree ~/Work/lexell-bb-h, branch bb/h), started
+2026-12-05. Shells (ash/sh, hush, cttyhack) not started.
 
 ash/sh, hush, cttyhack; wget, nc, nslookup, telnet, ftpget, ftpput, tftp,
 whois, ipcalc, ping, ping6 (user namespace), httpd, ftpd, telnetd, tcpsvd,

@@ -149,6 +149,17 @@ cannot match something (for example an output that depends on a kernel
 feature the case cannot control), mark that case `[skip]` with the reason in
 its title, and list it in your report.
 
+## Sharing the machine
+
+Several agents and other work share one 16-core machine. difftest and
+tmuxtest at `-j 2` at most, only the applets you are working on; the full
+`gate.sh` once at the end (it takes an exclusive lock: one gate at a
+time). Builds and ad-hoc runs go under `flock -s ~/tpch/.bench.lock nice -n
+10 ...`. Kill every server, loop and background process an ad-hoc command
+starts, and put `timeout` on anything that could hang. No case may create
+more than ~100 MB of real data or read /dev/zero, /dev/urandom or `yes`
+without a bound.
+
 ## Commits
 
 Work in your own worktree and branch (given in your brief). Commit after each
