@@ -24,7 +24,17 @@ apps=$("$out/busybox" --list | tr '\n' ' ')
 echo "== testsuite ($(echo $apps | wc -w) applets)"
 flock -s ~/tpch/.bench.lock busybox/tests/testsuite.sh "$out/busybox" $apps > "$out/testsuite.log" 2>&1
 grep -E '^(FAIL|PASS|SKIPPED|UNTESTED)' "$out/testsuite.log" | cut -d: -f1 | sort | uniq -c
-if grep -q '^FAIL' "$out/testsuite.log"; then grep '^FAIL' "$out/testsuite.log"; fail=1; fi
+# a test that fails for the port counts only if it passes for the reference
+if grep -q '^FAIL' "$out/testsuite.log"; then
+    REFBIN=${BB_REF:-$HOME/Work/ref/busybox-dl/busybox}/busybox
+    flock -s ~/tpch/.bench.lock busybox/tests/testsuite.sh "$REFBIN" $apps > "$out/testsuite-ref.log" 2>&1
+    grep '^FAIL' "$out/testsuite.log" | sort > "$out/fail-port"
+    grep '^FAIL' "$out/testsuite-ref.log" | sort > "$out/fail-ref"
+    comm -12 "$out/fail-port" "$out/fail-ref" | sed 's/^/  (fails for the reference too) /'
+    if [ -n "$(comm -23 "$out/fail-port" "$out/fail-ref")" ]; then
+        comm -23 "$out/fail-port" "$out/fail-ref"; fail=1
+    fi
+fi
 echo "== difftest"
 flock -s ~/tpch/.bench.lock python3 busybox/tests/difftest.py --bin "$out/busybox" -j 4 > "$out/difftest.log" 2>&1 || fail=1
 tail -1 "$out/difftest.log"; grep '^FAIL' "$out/difftest.log"
