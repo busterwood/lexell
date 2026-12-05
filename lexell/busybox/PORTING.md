@@ -79,6 +79,12 @@ your report. Before writing a helper, check that no one has (grep
 
 ## Rules that bite
 
+- **Narrowing.** C silently truncates when a wider value lands in a narrower
+  type (`key_t key = xstrtoul(..)`, `int x = some_long`, `(unsigned char)c`);
+  Lexell's `i32(x)`, `byte(x)` trap with "conversion out of range". Where the
+  C narrows, narrow the same way first (e.g. `x & 0xFFFFFFFF`, then subtract
+  `0x100000000` if bit 31 is set, for a signed 32-bit type) and add a case
+  with a value that has the high bit set.
 - **Output.** Never `println`/`print`/`eprintln` in applets: use `bb.out*`
   for stdout (it keeps order with `bb.outBytes`, is line-buffered on a tty),
   `bb.errorMsg*`/`bb.perrorMsg*` for errors (they flush stdout first, then
