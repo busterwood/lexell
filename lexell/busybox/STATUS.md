@@ -46,6 +46,7 @@
 | hd | util-linux/hexdump.c | in hexdump | in hexdump cases |  |
 | head | coreutils/head.c | 3/3 | 42/42 | 4/4 |
 | hexdump | util-linux/hexdump.c | 10/10 (3 big-endian skipped by the test itself) | 107/107 |  |
+| hexedit | miscutils/hexedit.c | - | 16/16, tmux 10/10 |  |
 | hostid | coreutils/hostid.c | 1/1 | 7/7 |  |
 | ionice | util-linux/ionice.c | - | 23/23 |  |
 | ipcrm | util-linux/ipcrm.c | - | 32/32 |  |
