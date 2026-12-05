@@ -2,6 +2,8 @@
 
 |---|---|---|---|---|
 | Applet | Source | testsuite | difftest | tmux |
+| [ | coreutils/test.c | (as test) | (as test: every case runs `[`) | (as test) |
+| [[ | coreutils/test.c | (as test) | (as test: every case runs `[[`) | (as test) |
 | base32 | coreutils/uudecode.c |  | 35/35 |  |
 | base64 | coreutils/uudecode.c |  | 33/33 |  |
 | cat | coreutils/cat.c | 6/6 | 17/17 | 1/1 |
@@ -34,6 +36,7 @@
 | sum | coreutils/sum.c | 3/3 | 18/18 |  |
 | tac | coreutils/tac.c |  | 19/19 |  |
 | tail | coreutils/tail.c | 4/4 | 62/62 | 4/4 |
+| test | coreutils/test.c | 19/19 | 44/44 | 3/3 |
 | tr | coreutils/tr.c | 11/11 | 60/60 |  |
 | true | coreutils/true.c | 2/2 | 1/1 | |
 | tsort | coreutils/tsort.c | 20/20 | 28/28 |  |
