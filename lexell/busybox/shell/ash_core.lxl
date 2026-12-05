@@ -16,11 +16,7 @@ extern "c" fn malloc(n: int): ptr
 extern "c" fn free(p: ptr)
 extern "c" fn cSetjmp(env: ptr): i32 as "_setjmp"
 extern "c" fn cLongjmp(env: ptr, v: i32) as "longjmp"
-extern "c" fn cSignalFn(sig: i32, h: extern fn(i32)): ptr as "signal"
-extern "c" fn cSiginterrupt(sig: i32, flag: i32): i32 as "siginterrupt"
-extern "c" fn cPthreadSigmask(how: i32, set: ptr, old: ptr): i32 as "pthread_sigmask"
-extern "c" fn cSigsuspend(mask: ptr): i32 as "sigsuspend"
-extern "c" fn cRaise(sig: i32): i32 as "raise"
+extern "c" fn cRaise(sig: i32): i32 as "raise"      // SIGNALS: raise_interrupt kills the process with SIGINT
 extern "c" fn cTcgetpgrp(fd: i32): i32 as "tcgetpgrp"
 extern "c" fn cTcsetpgrp(fd: i32, pgrp: i32): i32 as "tcsetpgrp"
 
@@ -547,29 +543,12 @@ pub fn newSh(hooks: Hooks): Sh {
         tmpStr: "", savedLineno: 0, li: lineedit.newLineInput(0), hasLi: false}
 }
 
-// ---------------------------------------------------------------- globals touched by signal handlers
+// ---------------------------------------------------------------- the safe-point state (written by ash_signals)
 
 pub var SUPPRESS_INT: int = 0
 pub var PENDING_INT: int = 0         // 1 = got SIGINT
-pub var GOTSIGCHLD: int = 0          // 1 = got SIGCHLD
 pub var PENDING_SIG: int = 0         // last pending signal
 var HANDLER: ptr = nullPtr()         // exception_handler: the jmp_buf to jump to
-var GOTSIG: ptr = nullPtr()          // byte per signal, index signo-1: "run a trap for this later"
-var TRAPSET: ptr = nullPtr()         // byte per signal: a trap is set (trap[signo] != NULL)
-
-pub fn initGlobals() {
-    GOTSIG = malloc(NSIG + 8)
-    TRAPSET = malloc(NSIG + 8)
-    for i in 0..NSIG + 8 {
-        ffi.poke(GOTSIG, i, byte(0))
-        ffi.poke(TRAPSET, i, byte(0))
-    }
-}
-
-pub fn gotsig(i: int): bool { return ffi.peek(GOTSIG, i) != 0 }
-pub fn setGotsig(i: int, v: bool) { ffi.poke(GOTSIG, i, byte(if v { 1 } else { 0 })) }
-pub fn trapSet(i: int): bool { return ffi.peek(TRAPSET, i) != 0 }
-pub fn setTrapSet(i: int, v: bool) { ffi.poke(TRAPSET, i, byte(if v { 1 } else { 0 })) }
 
 // exception_handler and its jmp_buf: every setjmp site allocates one (the
 // site itself must call _setjmp, in its own frame) and frees it when done.
@@ -708,6 +687,7 @@ pub fn raiseInterrupt(sh: mut &Sh): never {
     // pending_sig = 0; - done in signal_handler() (see checkint)
     if !(sh.shlvl == 0 && sh.optlist[OPT_I] != 0) {
         // Kill ourself with SIGINT
+        // SIGNALS: raise_interrupt: signal(SIGINT, SIG_DFL); raise(SIGINT) kills a non-interactive shell with the signal
         sys.signalDisp(sys.SIGINT, sys.SIG_DFL)
         cRaise(i32(sys.SIGINT))
     }
@@ -1544,140 +1524,13 @@ pub fn sit(c: int, syntax: int): int {
 
 pub fn putprompt(sh: mut &Sh, s: str) { sh.cmdeditPrompt = s }
 
-// ---------------------------------------------------------------- signals
-
-pub fn ignoresig(sh: mut &Sh, signo: int) {
-    // Avoid unnecessary system calls. Is it already SIG_IGNed?
-    if sh.sigmode[signo - 1] != S_IGN && sh.sigmode[signo - 1] != S_HARD_IGN {
-        sys.signalDisp(signo, sys.SIG_IGN)
-    }
-    sh.sigmode[signo - 1] = S_HARD_IGN
-}
-
-// The handler is called only for SIGINT, SIGCHLD, signals with not-"" traps.
-// It touches only global ints and byte memory. SIGINT is raised later, at the next
-// poll point (checkint), instead of from here.
-pub fn signalHandler(signo: i32) {
-    let s = int(signo)
-    if s == sys.SIGCHLD {
-        GOTSIGCHLD = 1
-        if !trapSet(s) { return }
-    }
-    sc.setGotSignal(s)
-    setGotsig(s - 1, true)
-    PENDING_SIG = s
-    if s == sys.SIGINT && !trapSet(s) {
-        PENDING_INT = 1
-    }
-}
-
-// sigaction() of a signal in a C buffer (struct sigaction on x86-64 Linux: handler at 0,
-// mask at 8, flags at 136).
-extern "c" fn cSigaction(sig: i32, act: ptr, old: ptr): i32 as "sigaction"
-
-fn sigactionSetHandler(signo: int, act: int) {
-    if act == S_CATCH {
-        cSignalFn(i32(signo), signalHandler)
-        // flags 0 (no SA_RESTART), every signal blocked while the handler runs
-        var sa = ffi.alloc(160)
-        cSigaction(i32(signo), nullPtr(), sa.ptr())
-        for i in 8..136 { sa.set(i, byte(255)) }
-        sa.setI32(34, i32(0))
-        cSigaction(i32(signo), sa.ptr(), nullPtr())
-    } else if act == S_IGN {
-        sys.signalDisp(signo, sys.SIG_IGN)
-    } else {
-        sys.signalDisp(signo, sys.SIG_DFL)
-    }
-}
-
-// Set the signal handler for the specified signal: it works out what it should be set to.
-pub fn setsignal(sh: mut &Sh, signo: int) {
-    var newAct = S_DFL
-    var hasTrap = false
-    match &sh.trap[signo] {
-        Some(tt) {
-            hasTrap = true
-            newAct = S_CATCH
-            if len(tt) == 0 { newAct = S_IGN }
-        }
-        None {}
-    }
-    if !hasTrap {
-        {
-            if (sh.shlvl == 0) {
-                if signo == sys.SIGINT {
-                    if sh.optlist[OPT_I] != 0 || sh.minusc != None || sh.optlist[OPT_S] == 0 { newAct = S_CATCH }
-                } else if signo == sys.SIGQUIT {
-                    newAct = S_IGN
-                } else if signo == sys.SIGTERM {
-                    if sh.optlist[OPT_I] != 0 { newAct = S_IGN }
-                } else if signo == sys.SIGTSTP || signo == sys.SIGTTOU {
-                    if sh.optlist[OPT_M] != 0 { newAct = S_IGN }
-                }
-            }
-        }
-    }
-    if signo == sys.SIGCHLD { newAct = S_CATCH }
-
-    var cur = sh.sigmode[signo - 1]
-    if cur == 0 {
-        // current setting is not yet known
-        var sa = ffi.alloc(160)
-        if cSigaction(i32(signo), nullPtr(), sa.ptr()) != 0 { return }
-        let h = int(sa.getI32(0))
-        if h == sys.SIG_IGN {
-            cur = S_HARD_IGN
-            if sh.optlist[OPT_M] != 0 && (signo == sys.SIGTSTP || signo == sys.SIGTTIN || signo == sys.SIGTTOU) {
-                cur = S_IGN       // don't hard ignore these
-            }
-        }
-        if h == sys.SIG_DFL && newAct == S_DFL {
-            // installing SIG_DFL over SIG_DFL is a no-op
-            sh.sigmode[signo - 1] = S_DFL
-            return
-        }
-    }
-    if cur == S_HARD_IGN || cur == newAct { return }
-    sh.sigmode[signo - 1] = newAct
-    sigactionSetHandler(signo, newAct)
-}
-
-// ---------------------------------------------------------------- signal masks
-
-// sigblockall: block every signal; the old mask goes to old (a 128-byte buffer) when given.
-pub fn sigblockall(old: &ffi.Mem) {
-    var all = ffi.alloc(128)
-    for i in 0..128 { all.set(i, byte(255)) }
-    cPthreadSigmask(i32(0), all.ptr(), old.ptr())
-}
-
-pub fn sigblockallNoOld() {
-    var all = ffi.alloc(128)
-    for i in 0..128 { all.set(i, byte(255)) }
-    cPthreadSigmask(i32(0), all.ptr(), nullPtr())
-}
-
-// Our signal logic never blocks individual signals using the signal mask - only by
-// setting SIG_IGN: just unmasking all of them is safe.
-pub fn sigclearmask() {
-    var all = ffi.alloc(128)
-    for i in 0..128 { all.set(i, byte(255)) }
-    cPthreadSigmask(i32(1), all.ptr(), nullPtr())
-}
-
-pub fn sigsuspend(mask: &ffi.Mem) { cSigsuspend(mask.ptr()) }
-
 // ---------------------------------------------------------------- accessors for other modules
 
-pub fn gotSigchld(): int { return GOTSIGCHLD }
-pub fn setGotSigchld(v: int) { GOTSIGCHLD = v }
 pub fn pendingSig(): int { return PENDING_SIG }
 pub fn setPendingSig(v: int) { PENDING_SIG = v }
 pub fn pendingInt(): int { return PENDING_INT }
 pub fn setPendingInt(v: int) { PENDING_INT = v }
 pub fn suppressInt(): int { return SUPPRESS_INT }
-pub fn raiseSig(n: int) { cRaise(i32(n)) }
 pub fn tcgetpgrp(fd: int): int { return int(cTcgetpgrp(i32(fd))) }
 pub fn tcsetpgrpRaw(fd: int, pgrp: int): int { return int(cTcsetpgrp(i32(fd), i32(pgrp))) }
 
