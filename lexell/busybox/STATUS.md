@@ -8,6 +8,7 @@
 | chmod | coreutils/chmod.c | n/a | 40/40 |  |
 | chown | coreutils/chown.c | n/a | 26/26 |  |
 | cp | coreutils/cp.c | 30/30 | 98/98 | 6/6 |
+| df | coreutils/df.c | n/a | 70/70 |  |
 | dirname | coreutils/dirname.c | 7/7 | 13/13 |  |
 | du | coreutils/du.c | 6/6 | 94/94 |  |
 | false | coreutils/false.c | 2/2 | 1/1 | |
