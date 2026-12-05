@@ -238,6 +238,8 @@
 | top | procps/top.c |  | 37/37 | tmux 12/12; no top testsuite in the reference; no signal handlers, so the terminal is restored at normal exit only |
 | touch | coreutils/touch.c | 3/3 | 84/84 |  |
 | tr | coreutils/tr.c | 11/11 | 60/60 |  |
+| traceroute | networking/traceroute.c | - | 68/68 (with traceroute6; three namespaces with a router) | - |
+| traceroute6 | networking/traceroute.c | - | (shared with traceroute) | - |
 | tree | miscutils/tree.c | 4/4 | 45/45 |  |
 | true | coreutils/true.c | 2/2 | 1/1 | |
 | truncate | coreutils/truncate.c | n/a | 66/66 |  |
