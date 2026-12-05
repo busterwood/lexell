@@ -4,6 +4,7 @@
 |---|---|---|---|---|
 | bunzip2 | archival/bbunzip.c | 12/12 (+5 bzcat) | 44/44 (with bzcat) |  |
 | bzcat | archival/bbunzip.c | 5/5 | in bunzip2 cases |  |
+| bzip2 | archival/bzip2.c | no upstream tests | 61/61 | 4/4 |
 | cat | coreutils/cat.c | 6/6 | 17/17 | 1/1 |
 | false | coreutils/false.c | 2/2 | 1/1 | |
 | gunzip | archival/bbunzip.c | 6/6 | 56/56 (with zcat) |  |
