@@ -1,0 +1,232 @@
+// ip neigh (networking/libiproute/ipneigh.c).
+
+import "../../libbb/bb"
+import "../../libbb/compare_string_array"
+import "./ipaddress"
+import "./libnetlink"
+import "./ll_addr"
+import "./ll_map"
+import "./utils"
+
+const NDA_DST: int = 1
+const NDA_LLADDR: int = 2
+const NDA_CACHEINFO: int = 3
+const NDA_PROBES: int = 4
+const NDA_MAX: int = 15
+
+const NUD_INCOMPLETE: int = 0x01
+const NUD_REACHABLE: int = 0x02
+const NUD_STALE: int = 0x04
+const NUD_DELAY: int = 0x08
+const NUD_PROBE: int = 0x10
+const NUD_FAILED: int = 0x20
+const NUD_NOARP: int = 0x40
+const NUD_PERMANENT: int = 0x80
+const NTF_PROXY: int = 0x08
+const NTF_ROUTER: int = 0x80
+const AF_DECNET: int = 12
+const ARPHRD_ETHER: int = 1
+const MAX_ROUNDS: int = 10
+
+type Filter = record {
+    family: int
+    index: int
+    state: int
+    pfx: utils.InetPrefix
+    flushed: int
+    flush: bool
+    flushb: []byte
+    flushp: int
+    flushe: int
+    fd: int
+    seq: int
+}
+
+fn nudStateA2n(arg: &str): int {
+    let keywords = ["permanent", "reachable", "noarp", "none", "stale", "incomplete", "delay", "probe", "failed"]
+    let nuds = [NUD_PERMANENT, NUD_REACHABLE, NUD_NOARP, 0, NUD_STALE, NUD_INCOMPLETE, NUD_DELAY, NUD_PROBE, NUD_FAILED]
+    let id = compare_string_array.indexInSubstrings(&keywords, arg)
+    if id < 0 { bb.errorMsgAndDie("invalid argument '" + arg + "' to 'nud state'") }
+    return nuds[id]
+}
+
+fn hex8(v: int): str {
+    let d = "0123456789abcdef"
+    var s = ""
+    var i = 28
+    while i >= 0 {
+        s.addByte(d.bytes()[(v >> i) & 15])
+        i -= 4
+    }
+    return s
+}
+
+fn flushUpdate(f: mut &Filter): int {
+    if libnetlink.rtnlSendCheck(f.fd, &f.flushb, f.flushp) < 0 {
+        bb.perrorMsg("can't send flush request")
+        return -1
+    }
+    f.flushp = 0
+    return 0
+}
+
+fn printNeigh(f: mut &Filter, n: &[byte]): int {
+    let ty = libnetlink.msgType(n)
+    if ty != libnetlink.RTM_NEWNEIGH && ty != libnetlink.RTM_DELNEIGH {
+        bb.errorMsgAndDie("not RTM_NEWNEIGH: " + hex8(libnetlink.msgLen(n)) + " " + hex8(ty) + " " + hex8(libnetlink.msgFlags(n)))
+    }
+    let mlen = libnetlink.msgLen(n) - libnetlink.nlmsgLength(12)
+    if mlen < 0 { bb.errorMsgAndDie("BUG: wrong nlmsg len " + mlen.toStr()) }
+    if f.flush && ty != libnetlink.RTM_NEWNEIGH { return 0 }
+    let family = int(n[16])
+    let ifindex = libnetlink.getS32(n, 20)
+    let state = libnetlink.get16(n, 24)
+    let flags = int(n[26])
+    if f.family != 0 && f.family != family { return 0 }
+    if f.index != 0 && f.index != ifindex { return 0 }
+    if f.state & state == 0 && flags & NTF_PROXY == 0 && (state != 0 || f.state & 0x100 == 0) && family != AF_DECNET {
+        return 0
+    }
+    let tb = libnetlink.parseRtattr(NDA_MAX, n, 28, mlen)
+    if tb[NDA_DST] >= 0 {
+        if f.pfx.family != 0 {
+            var dst = utils.newPrefix()
+            dst.family = family
+            let a = libnetlink.rtaBytes(n, tb[NDA_DST])
+            for i in 0..len(a) { if i < 16 { dst.data[i] = a[i] } }
+            if utils.inetAddrMatch(&dst, &f.pfx, f.pfx.bitlen) != 0 { return 0 }
+        }
+    }
+    if f.flush {
+        if libnetlink.align(f.flushp) + libnetlink.msgLen(n) > f.flushe {
+            if flushUpdate(mut &f) != 0 { return -1 }
+        }
+        ipaddress.addFlush(mut &f.flushb, mut &f.flushp, mut &f.seq, n, libnetlink.RTM_DELNEIGH)
+        f.flushed += 1
+        // xshow_stats is 3: it goes on to print the entry
+    }
+    var o = ""
+    if tb[NDA_DST] >= 0 { o += utils.rtAddrN2a(family, &libnetlink.rtaBytes(n, tb[NDA_DST])) + " " }
+    if f.index == 0 && ifindex != 0 { o += "dev " + ll_map.llIndexToName(ifindex) + " " }
+    if tb[NDA_LLADDR] >= 0 {
+        let a = libnetlink.rtaBytes(n, tb[NDA_LLADDR])
+        o += "lladdr " + ll_addr.llAddrN2a(&a, len(a), ARPHRD_ETHER)
+    }
+    if flags & NTF_ROUTER != 0 { o += " router" }
+    if flags & NTF_PROXY != 0 { o += " proxy" }
+    if tb[NDA_CACHEINFO] >= 0 {
+        let ci = tb[NDA_CACHEINFO] + 4
+        let hz = utils.getHz()
+        let refcnt = libnetlink.get32(n, ci + 12)
+        if refcnt != 0 { o += " ref " + libnetlink.asS32(refcnt).toStr() }
+        // a __u32 over an int is an unsigned division
+        o += " used " + libnetlink.asS32(libnetlink.get32(n, ci + 4) / hz).toStr() + "/"
+        o += libnetlink.asS32(libnetlink.get32(n, ci) / hz).toStr() + "/"
+        o += libnetlink.asS32(libnetlink.get32(n, ci + 8) / hz).toStr()
+    }
+    if tb[NDA_PROBES] >= 0 { o += " probes " + libnetlink.rtaU32(n, tb[NDA_PROBES]).toStr() }
+    let bits = [NUD_INCOMPLETE, NUD_REACHABLE, NUD_STALE, NUD_DELAY, NUD_PROBE, NUD_FAILED, NUD_NOARP, NUD_PERMANENT]
+    let names = ["INCOMPLETE", "REACHABLE", "STALE", "DELAY", "PROBE", "FAILED", "NOARP", "PERMANENT"]
+    var c = " "
+    for i in 0..len(bits) {
+        if state & bits[i] != 0 {
+            o += c + names[i]
+            c = ","
+        }
+    }
+    o += "\n"
+    bb.out(o)
+    return 0
+}
+
+fn ipneighListOrFlush(v: mut &utils.Argv, flush: bool): int {
+    let keywords = ["to", "dev", "nud"]
+    var f = Filter{family: 0, index: 0, state: -1, pfx: utils.newPrefix(), flushed: 0, flush: false, flushb: [],
+        flushp: 0, flushe: 0, fd: -1, seq: 0}
+    var filterDev: Option[str] = None
+    var stateGiven = false
+    if flush && !v.more() { bb.errorMsgAndDie("\"ip neigh flush\" requires an argument") }
+    if f.family == 0 { f.family = utils.preferredFamily() }
+    f.state = if flush { ~(NUD_PERMANENT | NUD_NOARP) } else { 0xff & ~NUD_NOARP }
+    while v.more() {
+        let arg = compare_string_array.indexInSubstrings(&keywords, v.cur())
+        if arg == 1 {
+            v.next()
+            filterDev = Some(v.cur().clone())
+        } else if arg == 2 {
+            v.next()
+            if !stateGiven {
+                stateGiven = true
+                f.state = 0
+            }
+            var state = 0
+            if v.cur() == "all" {
+                state = 0xffffffff
+                if flush { state = state & ~NUD_NOARP }
+            } else {
+                state = nudStateA2n(v.cur())
+            }
+            if state == 0 { state = 0x100 }
+            f.state = f.state | state
+        } else {
+            if arg == 0 { v.next() }
+            utils.getPrefix(mut &f.pfx, v.cur(), f.family)
+            if f.family == utils.AF_UNSPEC { f.family = f.pfx.family }
+        }
+        v.advance()
+    }
+    var rth = libnetlink.xrtnlOpen()
+    ll_map.llInitMap(mut &rth)
+    match filterDev {
+        Some(d) { f.index = ll_map.xllNameToIndex(&d) }
+        None {}
+    }
+    if flush {
+        var round = 0
+        f.flush = true
+        f.flushb = array(4096 - 512, byte(0))
+        f.flushp = 0
+        f.flushe = 4096 - 512
+        f.state = f.state & ~NUD_FAILED
+        f.fd = rth.fd
+        while round < MAX_ROUNDS {
+            libnetlink.xrtnlWilddumpRequest(mut &rth, f.family, libnetlink.RTM_GETNEIGH)
+            f.flushed = 0
+            f.seq = rth.seq
+            let h = rth.copy()
+            libnetlink.xrtnlDumpFilter(&h, fn(n) { return printNeigh(mut &f, n) })
+            rth.seq = f.seq
+            if f.flushed == 0 {
+                if round == 0 {
+                    bb.out("Nothing to flush\n")
+                } else {
+                    bb.out("*** Flush is complete after " + round.toStr() + " round(s) ***\n")
+                }
+                return 0
+            }
+            round += 1
+            if flushUpdate(mut &f) < 0 { bb.die() }
+            bb.out("\n*** Round " + round.toStr() + ", deleting " + f.flushed.toStr() + " entries ***\n")
+        }
+        bb.errorMsgAndDie("*** Flush not complete bailing out after " + MAX_ROUNDS.toStr() + " rounds")
+    }
+    var ndm: []byte = array(12, byte(0))
+    ndm[0] = byte(f.family)
+    if libnetlink.rtnlDumpRequest(mut &rth, libnetlink.RTM_GETNEIGH, &ndm, 12) < 0 {
+        bb.perrorMsgAndDie("can't send dump request")
+    }
+    libnetlink.xrtnlDumpFilter(&rth, fn(n) { return printNeigh(mut &f, n) })
+    return 0
+}
+
+// do_ipneigh.
+pub fn doIpneigh(v: mut &utils.Argv): int {
+    let commands = ["show", "flush"]
+    if !v.more() { return ipneighListOrFlush(mut &v, false) }
+    let n = compare_string_array.indexInSubstrings(&commands, v.cur())
+    if n == 0 || n == 1 {
+        v.advance()
+        return ipneighListOrFlush(mut &v, n == 1)
+    }
+    utils.invarg1To2(v.cur(), &bb.applet())
+}

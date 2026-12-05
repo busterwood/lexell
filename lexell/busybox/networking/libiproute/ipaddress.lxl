@@ -1,0 +1,676 @@
+// ip address (networking/libiproute/ipaddress.c).
+
+import "../../libbb/bb"
+import "../../libbb/compare_string_array"
+import "../../libbb/sys"
+import "../../libbb/xio"
+import "./libnetlink"
+import "./ll_addr"
+import "./ll_map"
+import "./ll_types"
+import "./rt_names"
+import "./utils"
+
+const IFF_UP: int = 0x1
+const IFF_BROADCAST: int = 0x2
+const IFF_LOOPBACK: int = 0x8
+const IFF_POINTOPOINT: int = 0x10
+const IFF_RUNNING: int = 0x40
+const IFF_NOARP: int = 0x80
+const IFF_MULTICAST: int = 0x1000
+const IFF_LOWER_UP: int = 0x10000
+
+const IFLA_ADDRESS: int = 1
+const IFLA_BROADCAST: int = 2
+const IFLA_IFNAME: int = 3
+const IFLA_MTU: int = 4
+const IFLA_LINK: int = 5
+const IFLA_QDISC: int = 6
+const IFLA_MASTER: int = 10
+const IFLA_MAX: int = 66
+
+const IFA_ADDRESS: int = 1
+const IFA_LOCAL: int = 2
+const IFA_LABEL: int = 3
+const IFA_BROADCAST: int = 4
+const IFA_ANYCAST: int = 5
+const IFA_CACHEINFO: int = 6
+const IFA_FLAGS: int = 8
+const IFA_MAX: int = 11
+
+const IFA_F_SECONDARY: int = 0x01
+const IFA_F_DADFAILED: int = 0x08
+const IFA_F_DEPRECATED: int = 0x20
+const IFA_F_TENTATIVE: int = 0x40
+const IFA_F_PERMANENT: int = 0x80
+const IFA_F_NOPREFIXROUTE: int = 0x200
+
+const RT_SCOPE_HOST: int = 254
+const RT_SCOPE_NOWHERE: int = 255
+const SIOCGIFTXQLEN: int = 0x8942
+const INFINITY_LIFE_TIME: int = 0xffffffff
+
+// struct filter_t (G_filter)
+type Filter = record {
+    label: Option[str]
+    flush: bool             // flushb != NULL: print_addrinfo constructs flush commands
+    flushb: []byte
+    flushp: int
+    flushe: int
+    seq: int                // G_filter.rth->seq while a dump runs
+    fd: int
+    scope: int
+    scopemask: int
+    flags: int
+    flagmask: int
+    ifindex: int
+    family: int
+    showqueue: bool
+    up: bool
+    flushed: bool
+    pfx: utils.InetPrefix
+}
+
+fn newFilter(): Filter {
+    return Filter{label: None, flush: false, flushb: [], flushp: 0, flushe: 0, seq: 0, fd: -1, scope: 0, scopemask: 0,
+        flags: 0, flagmask: 0, ifindex: 0, family: 0, showqueue: false, up: false, flushed: false, pfx: utils.newPrefix()}
+}
+
+fn printLinkFlags(flagsIn: int, mdown: bool) {
+    var flags = flagsIn
+    let masks = [IFF_LOOPBACK, IFF_BROADCAST, IFF_POINTOPOINT, IFF_MULTICAST, IFF_NOARP, IFF_UP, IFF_LOWER_UP]
+    let labels = ["LOOPBACK", "BROADCAST", "POINTOPOINT", "MULTICAST", "NOARP", "UP", "LOWER_UP"]
+    var o = "<"
+    if flags & IFF_UP != 0 && flags & IFF_RUNNING == 0 { o += "NO-CARRIER," }
+    flags = flags & ~IFF_RUNNING
+    // print_flags_separated
+    var sep = false
+    for i in 0..len(masks) {
+        if flags & masks[i] != 0 {
+            if sep { o += "," }
+            o += labels[i]
+            sep = true
+            flags = flags & ~masks[i]
+        }
+    }
+    if flags != 0 { o += hex(flags) }
+    if mdown { o += ",M-DOWN" }
+    o += "> "
+    bb.out(o)
+}
+
+fn hex(v: int): str {
+    let d = "0123456789abcdef"
+    if v == 0 { return "0" }
+    var s = ""
+    var x = v & 0xffffffff
+    while x > 0 {
+        var t = ""
+        t.addByte(d.bytes()[x & 15])
+        s = t + s
+        x = x >> 4
+    }
+    return s
+}
+
+fn printQueuelen(name: &str) {
+    let s = sys.socket(sys.AF_INET, sys.SOCK_STREAM, 0)
+    if s < 0 { return }
+    var ifr = xio.ifreqNamed(name)
+    if xio.ioctlOrPerror(s, SIOCGIFTXQLEN, mut &ifr, "SIOCGIFTXQLEN") < 0 {
+        sys.close(s)
+        return
+    }
+    sys.close(s)
+    let q = libnetlink.getS32(&ifr, 16)
+    if q != 0 { bb.out("qlen " + q.toStr()) }
+}
+
+fn printLinkinfo(f: &Filter, n: &[byte]): int {
+    let ty = libnetlink.msgType(n)
+    if ty != libnetlink.RTM_NEWLINK && ty != libnetlink.RTM_DELLINK { return 0 }
+    let mlen = libnetlink.msgLen(n) - libnetlink.nlmsgLength(16)
+    if mlen < 0 { return -1 }
+    let ifiIndex = libnetlink.getS32(n, 16 + 4)
+    let ifiFlags = libnetlink.get32(n, 16 + 8)
+    let ifiType = libnetlink.get16(n, 16 + 2)
+    if f.ifindex != 0 && ifiIndex != f.ifindex { return 0 }
+    if f.up && ifiFlags & IFF_UP == 0 { return 0 }
+    let tb = libnetlink.parseRtattr(IFLA_MAX, n, 32, mlen)
+    if tb[IFLA_IFNAME] < 0 {
+        bb.errorMsg("nil ifname")
+        return -1
+    }
+    let ifname = libnetlink.rtaStr(n, tb[IFLA_IFNAME])
+    match f.label {
+        Some(l) {
+            if (f.family == 0 || f.family == utils.AF_PACKET) && sys.fnmatch(&l, &ifname, 0) != 0 { return 0 }
+        }
+        None {}
+    }
+    if ty == libnetlink.RTM_DELLINK { bb.out("Deleted ") }
+    bb.out(ifiIndex.toStr() + ": " + ifname)
+    var mFlag = false
+    if tb[IFLA_LINK] >= 0 {
+        let iflink = libnetlink.getS32(n, tb[IFLA_LINK] + 4)
+        if iflink == 0 {
+            bb.out("@NONE: ")
+        } else {
+            bb.out("@" + ll_map.llIndexToName(iflink) + ": ")
+            mFlag = ll_map.llIndexToFlags(iflink) & IFF_UP == 0
+        }
+    } else {
+        bb.out(": ")
+    }
+    printLinkFlags(ifiFlags, mFlag)
+    if tb[IFLA_MTU] >= 0 { bb.out("mtu " + libnetlink.rtaU32(n, tb[IFLA_MTU]).toStr() + " ") }
+    if tb[IFLA_QDISC] >= 0 { bb.out("qdisc " + libnetlink.rtaStr(n, tb[IFLA_QDISC]) + " ") }
+    if tb[IFLA_MASTER] >= 0 { bb.out("master " + ll_map.llIndexToName(libnetlink.getS32(n, tb[IFLA_MASTER] + 4)) + " ") }
+    // IFLA_OPERSTATE ("state X") is printed only #ifdef IFF_DORMANT, which the reference's
+    // headers do not define: it never prints it
+    if f.showqueue { printQueuelen(&ifname) }
+    if f.family == 0 || f.family == utils.AF_PACKET {
+        var o = utils.sl() + "    link/" + ll_types.llTypeN2a(ifiType) + " "
+        if tb[IFLA_ADDRESS] >= 0 {
+            let a = libnetlink.rtaBytes(n, tb[IFLA_ADDRESS])
+            o += ll_addr.llAddrN2a(&a, len(a), ifiType)
+        }
+        if tb[IFLA_BROADCAST] >= 0 {
+            o += if ifiFlags & IFF_POINTOPOINT != 0 { " peer " } else { " brd " }
+            let a = libnetlink.rtaBytes(n, tb[IFLA_BROADCAST])
+            o += ll_addr.llAddrN2a(&a, len(a), ifiType)
+        }
+        bb.out(o)
+    }
+    bb.out("\n")
+    return 0
+}
+
+fn flushUpdate(f: mut &Filter): int {
+    if libnetlink.rtnlSendCheck(f.fd, &f.flushb, f.flushp) < 0 {
+        bb.perrorMsg("can't send flush request")
+        return -1
+    }
+    f.flushp = 0
+    return 0
+}
+
+// Appends a copy of n to the flush buffer as a delete request of type ty (the flush part of
+// print_addrinfo, print_route and print_neigh); -1 when sending a full buffer failed.
+pub fn addFlush(flushb: mut &[]byte, flushp: mut &int, seq: mut &int, n: &[byte], ty: int): int {
+    let nl = libnetlink.msgLen(n)
+    let at = libnetlink.align(flushp)
+    for i in 0..nl { flushb[at + i] = n[i] }
+    libnetlink.put16(mut &flushb, at + 4, ty)
+    libnetlink.put16(mut &flushb, at + 6, libnetlink.NLM_F_REQUEST)
+    seq = (seq + 1) & 0xffffffff
+    libnetlink.put32(mut &flushb, at + 8, seq)
+    flushp = at + nl
+    return 0
+}
+
+fn printAddrinfo(f: mut &Filter, n: &[byte]): int {
+    let ty = libnetlink.msgType(n)
+    if ty != libnetlink.RTM_NEWADDR && ty != libnetlink.RTM_DELADDR { return 0 }
+    let mlen = libnetlink.msgLen(n) - libnetlink.nlmsgLength(8)
+    if mlen < 0 {
+        bb.errorMsg("wrong nlmsg len " + mlen.toStr())
+        return -1
+    }
+    if f.flush && ty != libnetlink.RTM_NEWADDR { return 0 }
+    var tb = libnetlink.parseRtattr(IFA_MAX, n, 24, mlen)
+    let ifaFamily = int(n[16])
+    let ifaPrefixlen = int(n[17])
+    let ifaScope = int(n[19])
+    let ifaIndex = libnetlink.get32(n, 20)
+    var ifaFlags = if tb[IFA_FLAGS] >= 0 { libnetlink.rtaU32(n, tb[IFA_FLAGS]) } else { int(n[18]) }
+    if tb[IFA_LOCAL] < 0 { tb[IFA_LOCAL] = tb[IFA_ADDRESS] }
+    if tb[IFA_ADDRESS] < 0 { tb[IFA_ADDRESS] = tb[IFA_LOCAL] }
+    if f.ifindex != 0 && f.ifindex != ifaIndex { return 0 }
+    if (f.scope ^ ifaScope) & f.scopemask != 0 { return 0 }
+    if (f.flags ^ ifaFlags) & f.flagmask != 0 { return 0 }
+    match f.label {
+        Some(l) {
+            let label = if tb[IFA_LABEL] >= 0 { libnetlink.rtaStr(n, tb[IFA_LABEL]) } else { ll_map.llIndexToName(ifaIndex) }
+            if sys.fnmatch(&l, &label, 0) != 0 { return 0 }
+        }
+        None {}
+    }
+    if f.pfx.family != 0 {
+        if tb[IFA_LOCAL] >= 0 {
+            var dst = utils.newPrefix()
+            dst.family = ifaFamily
+            let a = libnetlink.rtaBytes(n, tb[IFA_LOCAL])
+            for i in 0..len(a) { if i < 16 { dst.data[i] = a[i] } }
+            if utils.inetAddrMatch(&dst, &f.pfx, f.pfx.bitlen) != 0 { return 0 }
+        }
+    }
+    if f.flush {
+        if libnetlink.align(f.flushp) + libnetlink.msgLen(n) > f.flushe {
+            if flushUpdate(mut &f) != 0 { return -1 }
+        }
+        addFlush(mut &f.flushb, mut &f.flushp, mut &f.seq, n, libnetlink.RTM_DELADDR)
+        f.flushed = true
+        return 0
+    }
+    var o = ""
+    if ty == libnetlink.RTM_DELADDR { o += "Deleted " }
+    if utils.oneline() { o += ifaIndex.toStr() + ": " + ll_map.llIndexToName(ifaIndex) }
+    if ifaFamily == utils.AF_INET {
+        o += "    inet "
+    } else if ifaFamily == utils.AF_INET6 {
+        o += "    inet6 "
+    } else {
+        o += "    family " + ifaFamily.toStr() + " "
+    }
+    if tb[IFA_LOCAL] >= 0 {
+        let lo = libnetlink.rtaBytes(n, tb[IFA_LOCAL])
+        o += utils.rtAddrN2a(ifaFamily, &lo)
+        var same = true
+        if tb[IFA_ADDRESS] >= 0 {
+            let ad = libnetlink.rtaBytes(n, tb[IFA_ADDRESS])
+            for i in 0..4 {
+                let x = if i < len(ad) { ad[i] } else { 0 }
+                let y = if i < len(lo) { lo[i] } else { 0 }
+                if x != y { same = false }
+            }
+            if same {
+                o += "/" + ifaPrefixlen.toStr() + " "
+            } else {
+                o += " peer " + utils.rtAddrN2a(ifaFamily, &ad) + "/" + ifaPrefixlen.toStr() + " "
+            }
+        } else {
+            o += "/" + ifaPrefixlen.toStr() + " "
+        }
+    }
+    if tb[IFA_BROADCAST] >= 0 { o += "brd " + utils.rtAddrN2a(ifaFamily, &libnetlink.rtaBytes(n, tb[IFA_BROADCAST])) + " " }
+    if tb[IFA_ANYCAST] >= 0 { o += "any " + utils.rtAddrN2a(ifaFamily, &libnetlink.rtaBytes(n, tb[IFA_ANYCAST])) + " " }
+    o += "scope " + rt_names.rtnlRtscopeN2a(ifaScope) + " "
+    if ifaFlags & IFA_F_SECONDARY != 0 {
+        ifaFlags = ifaFlags & ~IFA_F_SECONDARY
+        o += "secondary "
+    }
+    if ifaFlags & IFA_F_TENTATIVE != 0 {
+        ifaFlags = ifaFlags & ~IFA_F_TENTATIVE
+        o += "tentative "
+    }
+    if ifaFlags & IFA_F_DADFAILED != 0 {
+        ifaFlags = ifaFlags & ~IFA_F_DADFAILED
+        o += "dadfailed "
+    }
+    if ifaFlags & IFA_F_DEPRECATED != 0 {
+        ifaFlags = ifaFlags & ~IFA_F_DEPRECATED
+        o += "deprecated "
+    }
+    if ifaFlags & IFA_F_PERMANENT == 0 {
+        o += "dynamic "
+    } else {
+        ifaFlags = ifaFlags & ~IFA_F_PERMANENT
+    }
+    if ifaFlags & IFA_F_NOPREFIXROUTE != 0 {
+        ifaFlags = ifaFlags & ~IFA_F_NOPREFIXROUTE
+        o += "noprefixroute "
+    }
+    if ifaFlags != 0 {
+        let h = hex(ifaFlags)
+        o += "flags " + (if len(h) < 2 { "0" + h } else { h }) + " "
+    }
+    if tb[IFA_LABEL] >= 0 { o += libnetlink.rtaStr(n, tb[IFA_LABEL]) }
+    if tb[IFA_CACHEINFO] >= 0 {
+        let ci = tb[IFA_CACHEINFO] + 4
+        let prefered = libnetlink.get32(n, ci)
+        let valid = libnetlink.get32(n, ci + 4)
+        o += utils.sl()
+        var b = ""
+        if valid == 0xffffffff { b = "valid_lft forever" } else { b = "valid_lft " + libnetlink.getS32(n, ci + 4).toStr() + "sec" }
+        if prefered == 0xffffffff {
+            b += " preferred_lft forever"
+        } else {
+            b += " preferred_lft " + libnetlink.getS32(n, ci).toStr() + "sec"
+        }
+        o += "       " + b
+    }
+    o += "\n"
+    bb.out(o)
+    return 0
+}
+
+fn printSelectedAddrinfo(f: mut &Filter, ifindex: int, ainfo: &[][]byte): int {
+    for a in ainfo {
+        let n = &a
+        if libnetlink.msgType(n) != libnetlink.RTM_NEWADDR { continue }
+        if libnetlink.msgLen(n) < libnetlink.nlmsgLength(8) { return -1 }
+        if libnetlink.get32(n, 20) != ifindex || (f.family != 0 && f.family != int(n[16])) { continue }
+        printAddrinfo(mut &f, n)
+    }
+    return 0
+}
+
+fn storeNlmsg(list: mut &[][]byte, n: &[byte]): int {
+    var c: []byte = array(len(n), byte(0))
+    for i in 0..len(n) { c[i] = n[i] }
+    append(mut &list, c)
+    ll_map.llRememberIndex(n)
+    return 0
+}
+
+// ipaddr_list_or_flush: also "ip link show" (preferred family AF_PACKET).
+pub fn ipaddrListOrFlush(v: mut &utils.Argv, flush: bool): int {
+    let option = ["to", "scope", "up", "label", "dev"]
+    var linfo: [][]byte = []
+    var ainfo: [][]byte = []
+    var filterDev: Option[str] = None
+    var f = newFilter()
+    f.showqueue = true
+    if f.family == utils.AF_UNSPEC { f.family = utils.preferredFamily() }
+    if flush {
+        if !v.more() { bb.errorMsgAndDie("flush requires an argument") }
+        if f.family == utils.AF_PACKET { bb.errorMsgAndDie("can't flush link addresses") }
+    }
+    while v.more() {
+        let key = compare_string_array.indexInStrings(&option, v.cur())
+        if key == 0 {                // to
+            v.next()
+            utils.getPrefix(mut &f.pfx, v.cur(), f.family)
+            if f.family == utils.AF_UNSPEC { f.family = f.pfx.family }
+        } else if key == 1 {         // scope
+            v.next()
+            f.scopemask = -1
+            var scope = rt_names.rtnlRtscopeA2n(v.cur())
+            if scope < 0 {
+                if v.cur() != "all" { utils.invarg1To2(v.cur(), "scope") }
+                scope = RT_SCOPE_NOWHERE
+                f.scopemask = 0
+            }
+            f.scope = scope
+        } else if key == 2 {         // up
+            f.up = true
+        } else if key == 3 {         // label
+            v.next()
+            f.label = Some(v.cur().clone())
+        } else {
+            if key == 4 { v.next() }     // dev
+            match filterDev {
+                Some(_) { utils.duparg2("dev", v.cur()) }
+                None {}
+            }
+            filterDev = Some(v.cur().clone())
+        }
+        v.advance()
+    }
+
+    var rth = libnetlink.xrtnlOpen()
+    libnetlink.xrtnlWilddumpRequest(mut &rth, utils.preferredFamily(), libnetlink.RTM_GETLINK)
+    libnetlink.xrtnlDumpFilter(&rth, fn(n) { return storeNlmsg(mut &linfo, n) })
+
+    match filterDev {
+        Some(d) { f.ifindex = ll_map.xllNameToIndex(&d) }
+        None {}
+    }
+
+    if flush {
+        f.flush = true
+        f.flushb = array(4096 - 512, byte(0))
+        f.flushp = 0
+        f.flushe = 4096 - 512
+        f.fd = rth.fd
+        while true {
+            libnetlink.xrtnlWilddumpRequest(mut &rth, f.family, libnetlink.RTM_GETADDR)
+            f.flushed = false
+            f.seq = rth.seq
+            let h = rth.copy()
+            libnetlink.xrtnlDumpFilter(&h, fn(n) { return printAddrinfo(mut &f, n) })
+            rth.seq = f.seq
+            if !f.flushed { return 0 }
+            if flushUpdate(mut &f) < 0 { return 1 }
+        }
+    }
+
+    if f.family != utils.AF_PACKET {
+        libnetlink.xrtnlWilddumpRequest(mut &rth, f.family, libnetlink.RTM_GETADDR)
+        libnetlink.xrtnlDumpFilter(&rth, fn(n) { return storeNlmsg(mut &ainfo, n) })
+    }
+
+    if f.family != 0 && f.family != utils.AF_PACKET {
+        var kept: [][]byte = []
+        for l in linfo {
+            let ifiIndex = libnetlink.getS32(&l, 16 + 4)
+            var ok = false
+            for a in ainfo {
+                let n = &a
+                let ifaIndex = libnetlink.get32(n, 20)
+                let ifaFamily = int(n[16])
+                if ifaIndex != ifiIndex || (f.family != 0 && f.family != ifaFamily) { continue }
+                if (f.scope ^ int(n[19])) & f.scopemask != 0 { continue }
+                if (f.flags ^ int(n[18])) & f.flagmask != 0 { continue }
+                if f.pfx.family != 0 || f.label.isSome() {
+                    var tb = libnetlink.parseRtattr(IFA_MAX, n, 24, libnetlink.msgLen(n) - libnetlink.nlmsgLength(8))
+                    if tb[IFA_LOCAL] < 0 { tb[IFA_LOCAL] = tb[IFA_ADDRESS] }
+                    if f.pfx.family != 0 && tb[IFA_LOCAL] >= 0 {
+                        var dst = utils.newPrefix()
+                        dst.family = ifaFamily
+                        let b = libnetlink.rtaBytes(n, tb[IFA_LOCAL])
+                        for i in 0..len(b) { if i < 16 { dst.data[i] = b[i] } }
+                        if utils.inetAddrMatch(&dst, &f.pfx, f.pfx.bitlen) != 0 { continue }
+                    }
+                    match f.label {
+                        Some(lb) {
+                            let label = if tb[IFA_LABEL] >= 0 { libnetlink.rtaStr(n, tb[IFA_LABEL]) } else { ll_map.llIndexToName(ifaIndex) }
+                            if sys.fnmatch(&lb, &label, 0) != 0 { continue }
+                        }
+                        None {}
+                    }
+                }
+                ok = true
+                break
+            }
+            if ok { append(mut &kept, l.clone()) }
+        }
+        linfo = kept
+    }
+
+    for l in linfo {
+        // "ip -oneline a" does not print link info
+        if (utils.oneline() && f.family != utils.AF_PACKET) || printLinkinfo(&f, &l) == 0 {
+            if f.family != utils.AF_PACKET { printSelectedAddrinfo(mut &f, libnetlink.getS32(&l, 16 + 4), &ainfo) }
+        }
+    }
+    return 0
+}
+
+fn setLifetime(arg: &str, errmsg: &str): int {
+    if arg == "forever" { return INFINITY_LIFE_TIME }
+    return utils.getU32(arg, errmsg)
+}
+
+fn defaultScope(lcl: &utils.InetPrefix): int {
+    if lcl.family == utils.AF_INET {
+        if lcl.bytelen >= 1 && lcl.data[0] == 127 { return RT_SCOPE_HOST }
+    }
+    return 0
+}
+
+fn ipaddrModify(cmd: int, flags: int, v: mut &utils.Argv): int {
+    let option = ["peer", "remote", "broadcast", "brd", "anycast", "valid_lft", "preferred_lft",
+        "scope", "dev", "label", "noprefixroute", "local"]
+    let size = 16 + 8 + 256
+    var req = libnetlink.newRequest(size, 8, cmd, libnetlink.NLM_F_REQUEST | flags)
+    var d: Option[str] = None
+    var l: Option[str] = None
+    var validLftp = false
+    var preferredLftp = false
+    var lcl = utils.newPrefix()
+    var peer = utils.newPrefix()
+    var localLen = 0
+    var peerLen = 0
+    var brdLen = 0
+    var anyLen = 0
+    var scoped = false
+    var validLft = INFINITY_LIFE_TIME
+    var preferredLft = INFINITY_LIFE_TIME
+    var ifaFlags = 0
+    req[16] = byte(utils.preferredFamily())
+
+    while v.more() {
+        // if search fails, "local" is assumed
+        let arg = compare_string_array.indexInStrings(&option, v.cur())
+        if arg == 0 || arg == 1 {           // peer, remote
+            v.next()
+            if peerLen != 0 { utils.duparg("peer", v.cur()) }
+            utils.getPrefix(mut &peer, v.cur(), int(req[16]))
+            peerLen = peer.bytelen
+            if req[16] == 0 { req[16] = byte(peer.family) }
+            libnetlink.addattrL(mut &req, size, IFA_ADDRESS, &peer.bytes(peer.bytelen))
+            req[17] = byte(peer.bitlen & 255)
+        } else if arg == 2 || arg == 3 {    // broadcast, brd
+            v.next()
+            if brdLen != 0 { utils.duparg("broadcast", v.cur()) }
+            if v.cur() == "+" {
+                brdLen = -1
+            } else if v.cur() == "-" {
+                brdLen = -2
+            } else {
+                var addr = utils.newPrefix()
+                utils.getAddr(mut &addr, v.cur(), int(req[16]))
+                if req[16] == 0 { req[16] = byte(addr.family) }
+                libnetlink.addattrL(mut &req, size, IFA_BROADCAST, &addr.bytes(addr.bytelen))
+                brdLen = addr.bytelen
+            }
+        } else if arg == 4 {                // anycast
+            v.next()
+            if anyLen != 0 { utils.duparg("anycast", v.cur()) }
+            var addr = utils.newPrefix()
+            utils.getAddr(mut &addr, v.cur(), int(req[16]))
+            if req[16] == 0 { req[16] = byte(addr.family) }
+            libnetlink.addattrL(mut &req, size, IFA_ANYCAST, &addr.bytes(addr.bytelen))
+            anyLen = addr.bytelen
+        } else if arg == 5 {                // valid_lft
+            if validLftp { utils.duparg("valid_lft", v.cur()) }
+            v.next()
+            validLftp = true
+            validLft = setLifetime(v.cur(), "valid_lft")
+        } else if arg == 6 {                // preferred_lft
+            if preferredLftp { utils.duparg("preferred_lft", v.cur()) }
+            v.next()
+            preferredLftp = true
+            preferredLft = setLifetime(v.cur(), "preferred_lft")
+        } else if arg == 7 {                // scope
+            v.next()
+            let scope = rt_names.rtnlRtscopeA2n(v.cur())
+            if scope < 0 { utils.invarg1To2(v.cur(), "scope") }
+            req[19] = byte(scope & 255)
+            scoped = true
+        } else if arg == 8 {                // dev
+            v.next()
+            d = Some(v.cur().clone())
+        } else if arg == 9 {                // label
+            v.next()
+            let lab = v.cur().clone()
+            var lb: []byte = []
+            for c in lab.bytes() { append(mut &lb, c) }
+            append(mut &lb, byte(0))
+            libnetlink.addattrL(mut &req, size, IFA_LABEL, &lb)
+            l = Some(lab)
+        } else if arg == 10 {               // noprefixroute
+            ifaFlags = ifaFlags | IFA_F_NOPREFIXROUTE
+        } else {
+            // local (specified or assumed)
+            if arg >= 0 { v.next() }
+            if localLen != 0 { utils.duparg2("local", v.cur()) }
+            utils.getPrefix(mut &lcl, v.cur(), int(req[16]))
+            if req[16] == 0 { req[16] = byte(lcl.family) }
+            libnetlink.addattrL(mut &req, size, IFA_LOCAL, &lcl.bytes(lcl.bytelen))
+            localLen = lcl.bytelen
+        }
+        v.advance()
+    }
+    if ifaFlags <= 0xff {
+        req[18] = byte(ifaFlags)
+    } else {
+        libnetlink.addattr32(mut &req, size, IFA_FLAGS, ifaFlags)
+    }
+    let dev = match d {
+        Some(x) { x }
+        None { bb.errorMsgAndDie("need \"dev IFACE\"") }      // There was no "dev IFACE", but we need that
+    }
+    match l {
+        Some(lab) {
+            if !compare_string_array.isPrefixedWith(&lab, &dev) {
+                bb.errorMsgAndDie("\"dev\" (" + dev + ") must match \"label\" (" + lab + ")")
+            }
+        }
+        None {}
+    }
+    if peerLen == 0 && localLen != 0 && cmd != libnetlink.RTM_DELADDR {
+        peer = lcl.copy()
+        libnetlink.addattrL(mut &req, size, IFA_ADDRESS, &lcl.bytes(lcl.bytelen))
+    }
+    if req[17] == 0 { req[17] = byte(lcl.bitlen & 255) }
+    if brdLen < 0 && cmd != libnetlink.RTM_DELADDR {
+        if int(req[16]) != utils.AF_INET { bb.errorMsgAndDie("broadcast can be set only for IPv4 addresses") }
+        var brd = peer.copy()
+        if brd.bitlen <= 30 {
+            var w = (int(brd.data[0]) << 24) | (int(brd.data[1]) << 16) | (int(brd.data[2]) << 8) | int(brd.data[3])
+            var i = 31
+            while i >= brd.bitlen {
+                if brdLen == -1 {
+                    w = w | (1 << (31 - i))
+                } else {
+                    w = w & ~(1 << (31 - i))
+                }
+                i -= 1
+            }
+            brd.data[0] = byte((w >> 24) & 255)
+            brd.data[1] = byte((w >> 16) & 255)
+            brd.data[2] = byte((w >> 8) & 255)
+            brd.data[3] = byte(w & 255)
+            libnetlink.addattrL(mut &req, size, IFA_BROADCAST, &brd.bytes(brd.bytelen))
+            brdLen = brd.bytelen
+        }
+    }
+    if !scoped && cmd != libnetlink.RTM_DELADDR { req[19] = byte(defaultScope(&lcl)) }
+
+    var rth = libnetlink.xrtnlOpen()
+    ll_map.llInitMap(mut &rth)
+    libnetlink.put32(mut &req, 20, ll_map.xllNameToIndex(&dev))
+    if validLftp || preferredLftp {
+        if validLft == 0 {
+            sys.writeStr(2, "valid_lft is zero\n")
+            return 1
+        }
+        if validLft < preferredLft {
+            sys.writeStr(2, "preferred_lft is greater than valid_lft\n")
+            return 1
+        }
+        var cinfo: []byte = array(16, byte(0))
+        libnetlink.put32(mut &cinfo, 0, preferredLft)
+        libnetlink.put32(mut &cinfo, 4, validLft)
+        libnetlink.addattrL(mut &req, size, IFA_CACHEINFO, &cinfo)
+    }
+    if libnetlink.rtnlTalk(mut &rth, mut &req, false) < 0 { return 2 }
+    return 0
+}
+
+// do_ipaddr.
+pub fn doIpaddr(v: mut &utils.Argv): int {
+    let commands = ["add", "change", "chg", "replace", "delete", "list", "show", "lst", "flush"]
+    var cmd = 2
+    if v.more() {
+        cmd = compare_string_array.indexInSubstrings(&commands, v.cur())
+        if cmd < 0 { utils.invarg1To2(v.cur(), &bb.applet()) }
+        v.advance()
+        if cmd <= 4 {
+            let c = if cmd == 4 { libnetlink.RTM_DELADDR } else { libnetlink.RTM_NEWADDR }
+            var fl = 0
+            if cmd == 0 {
+                fl = libnetlink.NLM_F_CREATE | libnetlink.NLM_F_EXCL        // add
+            } else if cmd == 1 || cmd == 2 {
+                fl = libnetlink.NLM_F_REPLACE                              // change
+            } else if cmd == 3 {
+                fl = libnetlink.NLM_F_CREATE | libnetlink.NLM_F_REPLACE    // replace
+            }
+            return ipaddrModify(c, fl, mut &v)
+        }
+    }
+    return ipaddrListOrFlush(mut &v, cmd == 8)
+}

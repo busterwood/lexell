@@ -1,0 +1,552 @@
+// ip link (networking/libiproute/iplink.c, FEATURE_IP_LINK_CAN on).
+
+import "../../libbb/bb"
+import "strings"
+import "../../libbb/cfmt"
+import "../../libbb/compare_string_array"
+import "../../libbb/sys"
+import "../../libbb/xconnect"
+import "../../libbb/xio"
+import "./ipaddress"
+import "./libnetlink"
+import "./ll_addr"
+import "./ll_map"
+import "./utils"
+
+const IFF_UP: int = 0x1
+const IFF_NOARP: int = 0x80
+const IFF_PROMISC: int = 0x100
+const IFF_MULTICAST: int = 0x1000
+
+const SIOCGIFFLAGS: int = 0x8913
+const SIOCSIFFLAGS: int = 0x8914
+const SIOCSIFMTU: int = 0x8922
+const SIOCSIFNAME: int = 0x8923
+const SIOCSIFHWADDR: int = 0x8924
+const SIOCGIFINDEX: int = 0x8933
+const SIOCSIFHWBROADCAST: int = 0x8937
+const SIOCSIFTXQLEN: int = 0x8943
+
+const IFLA_ADDRESS: int = 1
+const IFLA_IFNAME: int = 3
+const IFLA_LINK: int = 5
+const IFLA_MASTER: int = 10
+const IFLA_LINKINFO: int = 18
+const IFLA_NET_NS_PID: int = 19
+const IFLA_INFO_KIND: int = 1
+const IFLA_INFO_DATA: int = 2
+
+const IFLA_VLAN_ID: int = 1
+const IFLA_VLAN_FLAGS: int = 2
+const IFLA_VLAN_PROTOCOL: int = 5
+const VLAN_FLAG_REORDER_HDR: int = 0x1
+const VLAN_FLAG_GVRP: int = 0x2
+const VLAN_FLAG_LOOSE_BINDING: int = 0x4
+const VLAN_FLAG_MVRP: int = 0x8
+const IFLA_VRF_TABLE: int = 1
+
+const IFLA_CAN_BITTIMING: int = 1
+const IFLA_CAN_CTRLMODE: int = 5
+const IFLA_CAN_RESTART_MS: int = 6
+const IFLA_CAN_RESTART: int = 7
+const IFLA_CAN_TERMINATION: int = 11
+
+const REQ_SIZE: int = 16 + 16 + 1024
+
+const PARM_ON: int = 0
+
+fn onOff(): []str { return ["on", "off"] }
+
+// Exits on error
+fn getCtlFd(): int {
+    var fd = sys.socket(sys.AF_INET, sys.SOCK_DGRAM, 0)
+    if fd >= 0 { return fd }
+    fd = sys.socket(utils.AF_PACKET, sys.SOCK_DGRAM, 0)
+    if fd >= 0 { return fd }
+    return xconnect.xsocket(utils.AF_INET6, sys.SOCK_DGRAM, 0)
+}
+
+fn doChflags(dev: &str, flags: int, mask: int) {
+    var ifr = xio.ifreqNamed(dev)
+    let fd = getCtlFd()
+    xio.xioctl(fd, SIOCGIFFLAGS, mut &ifr, "SIOCGIFFLAGS")
+    var f = libnetlink.get16(&ifr, 16)
+    if (f ^ flags) & mask != 0 {
+        f = f & ~mask
+        f = f | (mask & flags)
+        libnetlink.put16(mut &ifr, 16, f)
+        xio.xioctl(fd, SIOCSIFFLAGS, mut &ifr, "SIOCSIFFLAGS")
+    }
+    sys.close(fd)
+}
+
+fn doChangename(dev: &str, newdev: &str) {
+    var ifr = xio.ifreqNamed(dev)
+    let nn = xio.ifreqNamed(newdev)
+    for i in 0..16 { ifr[16 + i] = nn[i] }
+    let fd = getCtlFd()
+    xio.xioctl(fd, SIOCSIFNAME, mut &ifr, "SIOCSIFNAME")
+    sys.close(fd)
+}
+
+fn setIfrInt(dev: &str, req: int, name: &str, v: int) {
+    let s = getCtlFd()
+    var ifr = xio.ifreqNamed(dev)
+    libnetlink.put32(mut &ifr, 16, v)
+    xio.xioctl(s, req, mut &ifr, name)
+    sys.close(s)
+}
+
+// set_master / set_netns: an RTM_NEWLINK with one u32 attribute.
+fn setLinkAttr(dev: &str, ty: int, v: int) {
+    var req = libnetlink.newRequest(REQ_SIZE, 16, libnetlink.RTM_NEWLINK, libnetlink.NLM_F_REQUEST)
+    req[16] = byte(utils.preferredFamily())
+    var rth = libnetlink.xrtnlOpen()
+    libnetlink.put32(mut &req, 20, ll_map.xllNameToIndex(dev))
+    libnetlink.addattr32(mut &req, REQ_SIZE, ty, v)
+    if libnetlink.rtnlTalk(mut &rth, mut &req, false) < 0 { bb.die() }
+}
+
+type HwInfo = value record { htype: int; halen: int }
+
+// get_address: the hardware type and address length of dev.
+fn getAddress(dev: &str): HwInfo {
+    let s = xconnect.xsocket(utils.AF_PACKET, sys.SOCK_DGRAM, 0)
+    var ifr = xio.ifreqNamed(dev)
+    xio.xioctl(s, SIOCGIFINDEX, mut &ifr, "SIOCGIFINDEX")
+    var me = xconnect.newLsa(20)
+    me.sa[0] = byte(utils.AF_PACKET)
+    me.sa[2] = 0x00                    // htons(ETH_P_LOOP)
+    me.sa[3] = 0x60
+    for i in 0..4 { me.sa[4 + i] = ifr[16 + i] }
+    xconnect.xbind(s, &me)
+    let sn = sys.getsockname(s, 20)
+    sys.close(s)
+    return HwInfo{htype: libnetlink.get16(&sn.sa, 8), halen: int(sn.sa[11])}
+}
+
+// parse_address: the struct ifreq for SIOCSIFHWADDR.
+fn parseAddress(dev: &str, hw: HwInfo, lla: &str): []byte {
+    var ifr = xio.ifreqNamed(dev)
+    libnetlink.put16(mut &ifr, 16, hw.htype)
+    let alen = if hw.htype == 1 { 14 } else { 19 }
+    let a = match ll_addr.llAddrA2n(alen, lla) {
+        Some(x) { x }
+        None { bb.xexit(1) }
+    }
+    if len(a) != hw.halen {
+        // ll_addr_a2n cut lla at its first ':' (*cp = 0)
+        var shown: &str = lla
+        if !strings.contains(lla, ".") {
+            for i in 0..len(lla) {
+                if lla[i] == ':' {
+                    shown = lla[0..i]
+                    break
+                }
+            }
+        }
+        bb.errorMsgAndDie("wrong address (" + shown + ") length: expected " + hw.halen.toStr() + " bytes")
+    }
+    for i in 0..len(a) { if 18 + i < 40 { ifr[18 + i] = a[i] } }
+    return ifr
+}
+
+fn setAddress(ifr: mut &[byte], brd: bool) {
+    let s = getCtlFd()
+    if brd {
+        xio.xioctl(s, SIOCSIFHWBROADCAST, mut &ifr, "SIOCSIFHWBROADCAST")
+    } else {
+        xio.xioctl(s, SIOCSIFHWADDR, mut &ifr, "SIOCSIFHWADDR")
+    }
+    sys.close(s)
+}
+
+fn dieMustBeOnOff(msg: &str): never {
+    bb.errorMsgAndDie("argument of \"" + msg + "\" must be \"on\" or \"off\"")
+}
+
+fn getFloat1000(arg: &str, errmsg: &str): int {
+    let d = cfmt.strtod(arg)
+    if d.err != 0 || d.used == 0 || d.used != len(arg) || d.value > float(0xffffffff / 1000) || d.value < 0.0f {
+        utils.invarg1To2(arg, errmsg)
+    }
+    return int(d.value * 1000.0f) & 0xffffffff
+}
+
+// Starts a nested attribute: its offset (NLMSG_TAIL), after an empty addattr_l.
+fn nestStart(req: mut &[byte], ty: int): int {
+    let at = libnetlink.align(libnetlink.msgLen(req))
+    libnetlink.addattrL(mut &req, REQ_SIZE, ty, &[])
+    return at
+}
+
+fn nestEnd(req: mut &[byte], at: int) {
+    libnetlink.put16(mut &req, at, libnetlink.align(libnetlink.msgLen(req)) - at)
+}
+
+fn doSetCan(dev: &str, v: mut &utils.Argv) {
+    let keywords = ["bitrate", "sample-point", "tq", "prop-seg", "phase-seg1", "phase-seg2", "sjw",
+        "dbitrate", "dsample-point", "dtq", "dprop-seg", "dphase-seg1", "dphase-seg2", "dsjw",
+        "loopback", "listen-only", "triple-sampling", "one-shot", "berr-reporting",
+        "fd", "fd-non-iso", "presume-ack", "cc-len8-dlc", "restart", "restart-ms", "termination"]
+    // struct can_bittiming: bitrate, sample_point, tq, prop_seg, phase_seg1, phase_seg2, sjw, brp
+    var bt: []byte = array(32, byte(0))
+    var dbt: []byte = array(32, byte(0))
+    var cmMask = 0
+    var cmFlags = 0
+    var req = libnetlink.newRequest(REQ_SIZE, 16, libnetlink.RTM_NEWLINK, libnetlink.NLM_F_REQUEST)
+    req[16] = byte(utils.preferredFamily())
+    var rth = libnetlink.xrtnlOpen()
+    libnetlink.put32(mut &req, 20, ll_map.xllNameToIndex(dev))
+    let devLen = len(dev)
+    if devLen < 2 || devLen > 16 { utils.invarg1To2(dev, "dev") }
+    var db: []byte = []
+    for c in dev.bytes() { append(mut &db, c) }
+    libnetlink.addattrL(mut &req, REQ_SIZE, IFLA_IFNAME, &db)
+    let linkinfo = nestStart(mut &req, IFLA_LINKINFO)
+    libnetlink.addattrL(mut &req, REQ_SIZE, IFLA_INFO_KIND, &[byte('c'), byte('a'), byte('n')])
+    let data = nestStart(mut &req, IFLA_INFO_DATA)
+    // the bit timing fields, in struct order
+    let btField = [0, 2, 3, 4, 5, 6]          // bitrate tq prop_seg phase_seg1 phase_seg2 sjw
+    let btKey = [0, 2, 3, 4, 5, 6]
+    // CAN_CTRLMODE_LOOPBACK .. CAN_CTRLMODE_CC_LEN8_DLC
+    let modeFlag = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x80, 0x40, 0x100]
+    while v.more() {
+        // key is a smalluint: -1 is 255 (the default case)
+        let key = compare_string_array.indexInSubstrings(&keywords, v.cur())
+        let keyword = v.cur().clone()
+        if key == 0 || (key >= 2 && key <= 6) {
+            v.next()
+            var fi = 0
+            for i in 0..6 { if btKey[i] == key { fi = btField[i] } }
+            libnetlink.put32(mut &bt, fi * 4, utils.getU32(v.cur(), &keyword))
+        } else if key == 1 {
+            v.next()
+            libnetlink.put32(mut &bt, 4, getFloat1000(v.cur(), &keyword))
+        } else if key == 7 || (key >= 9 && key <= 13) {
+            v.next()
+            var fi = 0
+            for i in 0..6 { if btKey[i] + 7 == key { fi = btField[i] } }
+            libnetlink.put32(mut &dbt, fi * 4, utils.getU32(v.cur(), &keyword))
+        } else if key == 8 {
+            v.next()
+            libnetlink.put32(mut &dbt, 4, getFloat1000(v.cur(), &keyword))
+        } else if key >= 14 && key <= 22 {
+            v.next()
+            // param is a smalluint too: "param < 0" never holds, so a word other than on/off is off
+            let param = compare_string_array.indexInStrings(&onOff(), v.cur())
+            let flag = modeFlag[key - 14]
+            cmMask = cmMask | flag
+            if param == PARM_ON { cmFlags = cmFlags | flag }
+        } else if key == 23 {
+            // restart: no NEXT_ARG
+            libnetlink.addattr32(mut &req, REQ_SIZE, IFLA_CAN_RESTART, 1)
+        } else if key == 24 {
+            v.next()
+            libnetlink.addattr32(mut &req, REQ_SIZE, IFLA_CAN_RESTART_MS, utils.getU32(v.cur(), &keyword))
+        } else if key == 25 {
+            v.next()
+            let t = utils.getU16(v.cur(), &keyword)
+            libnetlink.addattrL(mut &req, REQ_SIZE, IFLA_CAN_TERMINATION, &[byte(t & 255), byte(t >> 8)])
+        }
+        v.advance()
+    }
+    if libnetlink.get32(&bt, 0) != 0 || libnetlink.get32(&bt, 8) != 0 {
+        libnetlink.addattrL(mut &req, REQ_SIZE, IFLA_CAN_BITTIMING, &bt)
+    }
+    if cmMask != 0 {
+        var cm: []byte = array(8, byte(0))
+        libnetlink.put32(mut &cm, 0, cmMask)
+        libnetlink.put32(mut &cm, 4, cmFlags)
+        libnetlink.addattrL(mut &req, REQ_SIZE, IFLA_CAN_CTRLMODE, &cm)
+    }
+    nestEnd(mut &req, data)
+    nestEnd(mut &req, linkinfo)
+    if libnetlink.rtnlTalk(mut &rth, mut &req, false) < 0 { bb.die() }
+}
+
+fn doSet(v: mut &utils.Argv): int {
+    let keywords = ["up", "down", "name", "mtu", "qlen", "multicast", "arp", "promisc", "address", "netns",
+        "master", "nomaster", "type", "dev"]
+    var dev: Option[str] = None
+    var ty: Option[str] = None
+    var mask = 0
+    var flags = 0
+    var qlen = -1
+    var mtu = -1
+    var master = -1
+    var netns = -1
+    var newaddr: Option[str] = None
+    var newname: Option[str] = None
+    while v.more() {
+        // key is a smalluint: not found (-1) is 255, which the ">= ARG_dev" takes as the device
+        let k = compare_string_array.indexInSubstrings(&keywords, v.cur())
+        let key = if k < 0 { 255 } else { k }
+        if key == 0 {
+            mask = mask | IFF_UP
+            flags = flags | IFF_UP
+        } else if key == 1 {
+            mask = mask | IFF_UP
+            flags = flags & ~IFF_UP
+        } else if key == 2 {
+            v.next()
+            newname = Some(v.cur().clone())
+        } else if key == 3 {
+            v.next()
+            if mtu != -1 { utils.duparg("mtu", v.cur()) }
+            mtu = utils.getUnsigned(v.cur(), "mtu")
+        } else if key == 4 {
+            v.next()
+            if qlen != -1 { utils.duparg("qlen", v.cur()) }
+            qlen = utils.getUnsigned(v.cur(), "qlen")
+        } else if key == 8 {
+            v.next()
+            newaddr = Some(v.cur().clone())
+        } else if key == 10 {
+            v.next()
+            master = ll_map.xllNameToIndex(v.cur())
+        } else if key == 11 {
+            master = 0
+        } else if key == 9 {
+            v.next()
+            netns = utils.getUnsigned(v.cur(), "netns")
+        } else if key == 12 {
+            v.next()
+            ty = Some(v.cur().clone())
+            v.advance()
+            break
+        } else if key >= 13 {
+            if key == 13 { v.next() }
+            if dev.isSome() { utils.duparg2("dev", v.cur()) }
+            dev = Some(v.cur().clone())
+        } else {
+            // "on|off" options
+            v.next()
+            let param = compare_string_array.indexInStrings(&onOff(), v.cur())
+            if key == 5 {
+                if param < 0 { dieMustBeOnOff("multicast") }
+                mask = mask | IFF_MULTICAST
+                if param == PARM_ON { flags = flags | IFF_MULTICAST } else { flags = flags & ~IFF_MULTICAST }
+            } else if key == 6 {
+                if param < 0 { dieMustBeOnOff("arp") }
+                mask = mask | IFF_NOARP
+                if param == PARM_ON { flags = flags & ~IFF_NOARP } else { flags = flags | IFF_NOARP }
+            } else if key == 7 {
+                if param < 0 { dieMustBeOnOff("promisc") }
+                mask = mask | IFF_PROMISC
+                if param == PARM_ON { flags = flags | IFF_PROMISC } else { flags = flags & ~IFF_PROMISC }
+            }
+        }
+        v.advance()
+    }
+    var d = match dev {
+        Some(x) { x }
+        None { bb.errorMsgAndDie("\"dev\" requires an argument") }
+    }
+    match newaddr {
+        Some(a) {
+            let hw = getAddress(&d)
+            var ifr0 = parseAddress(&d, hw, &a)
+            setAddress(mut &ifr0, false)
+        }
+        None {}
+    }
+    match newname {
+        Some(nn) {
+            if nn != d {
+                doChangename(&d, &nn)
+                d = nn
+            }
+        }
+        None {}
+    }
+    if qlen != -1 { setIfrInt(&d, SIOCSIFTXQLEN, "SIOCSIFTXQLEN", qlen) }
+    if mtu != -1 { setIfrInt(&d, SIOCSIFMTU, "SIOCSIFMTU", mtu) }
+    if master != -1 { setLinkAttr(&d, IFLA_MASTER, master) }
+    if netns != -1 { setLinkAttr(&d, IFLA_NET_NS_PID, netns) }
+    if mask != 0 { doChflags(&d, flags, mask) }
+    match ty {
+        Some(t) {
+            // set_type
+            if t != "can" { utils.invarg1To2(&t, "type") }
+            doSetCan(&d, mut &v)
+        }
+        None {}
+    }
+    return 0
+}
+
+fn lowerAscii(s: &str): str {
+    var r = ""
+    for c in s.bytes() {
+        if c >= 'A' && c <= 'Z' { r.addByte(c + 32) } else { r.addByte(c) }
+    }
+    return r
+}
+
+fn vlanParseOpt(v: mut &utils.Argv, req: mut &[byte]) {
+    let keywords = ["id", "protocol", "reorder_hdr", "gvrp", "mvrp", "loose_binding"]
+    let protocols = ["802.1q", "802.1ad"]
+    var fl = 0
+    var fmask = 0
+    while v.more() {
+        let arg = compare_string_array.indexInSubstrings(&keywords, v.cur())
+        if arg < 0 { utils.invarg1To2(v.cur(), "type vlan") }
+        v.next()
+        if arg == 0 {
+            let id = utils.getU16(v.cur(), "id")
+            libnetlink.addattrL(mut &req, REQ_SIZE, IFLA_VLAN_ID, &[byte(id & 255), byte(id >> 8)])
+        } else if arg == 1 {
+            // str_tolower changes the argument in place: the message shows it lowered
+            let low = lowerAscii(v.cur())
+            let p = compare_string_array.indexInSubstrings(&protocols, &low)
+            var proto: []byte = []
+            if p == 0 {
+                proto = [0x81, 0x00]
+            } else if p == 1 {
+                proto = [0x88, 0xa8]
+            } else {
+                bb.errorMsgAndDie("unknown VLAN encapsulation protocol '" + low + "'")
+            }
+            libnetlink.addattrL(mut &req, REQ_SIZE, IFLA_VLAN_PROTOCOL, &proto)
+        } else {
+            let param = compare_string_array.indexInStrings(&onOff(), v.cur())
+            if param < 0 { dieMustBeOnOff(&compare_string_array.nthString(&keywords, arg)) }
+            let bit = if arg == 2 { VLAN_FLAG_REORDER_HDR } else if arg == 3 { VLAN_FLAG_GVRP } else if arg == 4 { VLAN_FLAG_MVRP } else { VLAN_FLAG_LOOSE_BINDING }
+            fmask = fmask | bit
+            fl = fl & ~bit
+            if param == PARM_ON { fl = fl | bit }
+        }
+        v.advance()
+    }
+    if fmask != 0 {
+        var f: []byte = array(8, byte(0))
+        libnetlink.put32(mut &f, 0, fl)
+        libnetlink.put32(mut &f, 4, fmask)
+        libnetlink.addattrL(mut &req, REQ_SIZE, IFLA_VLAN_FLAGS, &f)
+    }
+}
+
+fn vrfParseOpt(v: mut &utils.Argv, req: mut &[byte]) {
+    if v.cur() != "table" { utils.invarg1To2(v.cur(), "type vrf") }
+    v.next()
+    let table = utils.getU32(v.cur(), "table")
+    libnetlink.addattr32(mut &req, REQ_SIZE, IFLA_VRF_TABLE, table)
+}
+
+fn strBytes(s: &str, nul: bool): []byte {
+    var b: []byte = []
+    for c in s.bytes() { append(mut &b, c) }
+    if nul { append(mut &b, byte(0)) }
+    return b
+}
+
+fn doAddOrDelete(v: mut &utils.Argv, rtm: int): int {
+    let keywords = ["link", "name", "type", "dev", "address"]
+    var fl = libnetlink.NLM_F_REQUEST
+    if rtm == libnetlink.RTM_NEWLINK { fl = fl | libnetlink.NLM_F_CREATE | libnetlink.NLM_F_EXCL }
+    var req = libnetlink.newRequest(REQ_SIZE, 16, rtm, fl)
+    req[16] = byte(utils.preferredFamily())
+    var nameStr: Option[str] = None
+    var linkStr: Option[str] = None
+    var typeStr: Option[str] = None
+    var devStr: Option[str] = None
+    var addressStr: Option[str] = None
+    while v.more() {
+        let arg = compare_string_array.indexInSubstrings(&keywords, v.cur())
+        if arg == 2 {
+            v.next()
+            typeStr = Some(v.cur().clone())
+            v.advance()
+            break
+        }
+        if arg == 0 {
+            v.next()
+            linkStr = Some(v.cur().clone())
+        } else if arg == 1 {
+            v.next()
+            nameStr = Some(v.cur().clone())
+        } else if arg == 4 {
+            v.next()
+            addressStr = Some(v.cur().clone())
+        } else {
+            if arg == 3 {
+                if devStr.isSome() { utils.duparg(v.cur(), "dev") }
+                v.next()
+            }
+            devStr = Some(v.cur().clone())
+        }
+        v.advance()
+    }
+    var rth = libnetlink.xrtnlOpen()
+    ll_map.llInitMap(mut &rth)
+    match typeStr {
+        Some(t) {
+            let linkinfo = nestStart(mut &req, IFLA_LINKINFO)
+            libnetlink.addattrL(mut &req, REQ_SIZE, IFLA_INFO_KIND, &strBytes(&t, false))
+            if v.more() {
+                let data = nestStart(mut &req, IFLA_INFO_DATA)
+                if t == "vlan" {
+                    vlanParseOpt(mut &v, mut &req)
+                } else if t == "vrf" {
+                    vrfParseOpt(mut &v, mut &req)
+                }
+                nestEnd(mut &req, data)
+            }
+            nestEnd(mut &req, linkinfo)
+        }
+        None {}
+    }
+    // Allow "ip link add dev" and "ip link add name"
+    if nameStr.isNone() {
+        nameStr = devStr.clone()
+    } else if devStr.isNone() {
+        devStr = nameStr.clone()
+    }
+    if rtm != libnetlink.RTM_NEWLINK {
+        match devStr {
+            Some(d) { libnetlink.put32(mut &req, 20, ll_map.xllNameToIndex(&d)) }
+            None { return 1 }             // Need a device to delete
+        }
+    } else {
+        match linkStr {
+            Some(l) { libnetlink.addattr32(mut &req, REQ_SIZE, IFLA_LINK, ll_map.xllNameToIndex(&l)) }
+            None {}
+        }
+        match addressStr {
+            Some(a) {
+                match ll_addr.llAddrA2n(32, &a) {
+                    Some(abuf) { libnetlink.addattrL(mut &req, REQ_SIZE, IFLA_ADDRESS, &abuf) }
+                    None { return 255 }
+                }
+            }
+            None {}
+        }
+    }
+    match nameStr {
+        Some(n) {
+            let nameLen = len(n) + 1
+            if nameLen < 2 || nameLen > 16 { utils.invarg1To2(&n, "name") }
+            libnetlink.addattrL(mut &req, REQ_SIZE, IFLA_IFNAME, &strBytes(&n, true))
+        }
+        None {}
+    }
+    if libnetlink.rtnlTalk(mut &rth, mut &req, false) < 0 { return 2 }
+    return 0
+}
+
+// do_iplink.
+pub fn doIplink(v: mut &utils.Argv): int {
+    let keywords = ["add", "delete", "set", "show", "lst", "list"]
+    bb.setRetval(2)
+    if v.more() {
+        let key = compare_string_array.indexInSubstrings(&keywords, v.cur())
+        if key < 0 { utils.invarg1To2(v.cur(), &bb.applet()) }
+        v.advance()
+        if key <= 1 { return doAddOrDelete(mut &v, if key == 1 { libnetlink.RTM_DELLINK } else { libnetlink.RTM_NEWLINK }) }
+        if key == 2 { return doSet(mut &v) }
+    }
+    // show, lst, list
+    utils.setPreferredFamily(utils.AF_PACKET)
+    return ipaddress.ipaddrListOrFlush(mut &v, false)
+}

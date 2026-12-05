@@ -98,9 +98,16 @@
 | install | coreutils/install.c | n/a | 48/48 |  |
 | ionice | util-linux/ionice.c | - | 23/23 |  |
 | iostat | procps/iostat.c |  | 32/32 |  |
+| ip | networking/ip.c, networking/libiproute/*.c | - | 194/194 (ip.sh: addr, link, options) + the ip*.sh files below | - |
+| ipaddr | networking/ip.c | - | (in ip.sh) | - |
 | ipcalc | networking/ipcalc.c | n/a | 39/39 |  |
 | ipcrm | util-linux/ipcrm.c | - | 32/32 |  |
 | ipcs | util-linux/ipcs.c | - | 28/28 |  |
+| iplink | networking/ip.c | - | (in ip.sh; CAN parsing tested on a dummy device, no vcan) | - |
+| ipneigh | networking/ip.c | - | 31/31 | - |
+| iproute | networking/ip.c | - | 133/133 | - |
+| iprule | networking/ip.c | - | 49/49 | - |
+| iptunnel | networking/ip.c | - | 52/52 (sit only: the ipip and gre modules are not loaded, so only their error paths) | - |
 | join | coreutils/join.c | 11/11 | 48/48 |  |
 | kill | procps/kill.c |  | 54/54 |  |
 | killall | procps/kill.c |  | 38/38 |  |
