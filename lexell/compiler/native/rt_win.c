@@ -4081,7 +4081,7 @@ int64_t lxllib_sig_wait(int64_t mask, const char* w) {
    the Bessel functions (j0, j1, y0, y1, jn, yn) have no Windows implementation yet and give NaN. */
 
 double sqrt(double), fabs(double), floor(double), ceil(double), rint(double), exp(double), log(double), pow(double, double);
-double copysign(double, double), fmod(double, double), sin(double);
+double copysign(double, double), fmod(double, double), sin(double), cos(double);
 
 double fmax(double a, double b) { if (a != a) return b; if (b != b) return a; return a > b ? a : b; }
 double fmin(double a, double b) { if (a != a) return b; if (b != b) return a; return a < b ? a : b; }
@@ -4183,13 +4183,111 @@ double tgamma(double x) {
     return exp(rt_lg(x));
 }
 
-/* the Bessel functions: none yet */
-double j0(double x) { (void)x; return __builtin_nan(""); }
-double j1(double x) { (void)x; return __builtin_nan(""); }
-double jn(int n, double x) { (void)n; (void)x; return __builtin_nan(""); }
-double y0(double x) { (void)x; return __builtin_nan(""); }
-double y1(double x) { (void)x; return __builtin_nan(""); }
-double yn(int n, double x) { (void)n; (void)x; return __builtin_nan(""); }
+/* Bessel functions, J0 J1 Jn Y0 Y1 Yn: the rational and asymptotic approximations of
+   Numerical Recipes (fractional error below 1e-8, where a libm gives 1e-16), then the
+   recurrences; Linux links libm's instead (native/rt.c is a dynamically linked program). */
+#define BESS_ACC 40.0
+#define BESS_BIGNO 1.0e10
+#define BESS_BIGNI 1.0e-10
+
+double j0(double x) {
+    double ax = fabs(x), y, z, ans, xx, a1, a2;
+    if (ax < 8.0) {
+        y = x * x;
+        a1 = 57568490574.0 + y * (-13362590354.0 + y * (651619640.7 + y * (-11214424.18 + y * (77392.33017 + y * (-184.9052456)))));
+        a2 = 57568490411.0 + y * (1029532985.0 + y * (9494680.718 + y * (59272.64853 + y * (267.8532712 + y))));
+        return a1 / a2;
+    }
+    z = 8.0 / ax; y = z * z; xx = ax - 0.785398164;
+    a1 = 1.0 + y * (-0.1098628627e-2 + y * (0.2734510407e-4 + y * (-0.2073370639e-5 + y * 0.2093887211e-6)));
+    a2 = -0.1562499995e-1 + y * (0.1430488765e-3 + y * (-0.6911147651e-5 + y * (0.7621095161e-6 - y * 0.934935152e-7)));
+    ans = sqrt(0.636619772 / ax) * (cos(xx) * a1 - z * sin(xx) * a2);
+    return ans;
+}
+
+double j1(double x) {
+    double ax = fabs(x), y, z, ans, xx, a1, a2;
+    if (ax < 8.0) {
+        y = x * x;
+        a1 = x * (72362614232.0 + y * (-7895059235.0 + y * (242396853.1 + y * (-2972611.439 + y * (15704.48260 + y * (-30.16036606))))));
+        a2 = 144725228442.0 + y * (2300535178.0 + y * (18583304.74 + y * (99447.43394 + y * (376.9991397 + y))));
+        return a1 / a2;
+    }
+    z = 8.0 / ax; y = z * z; xx = ax - 2.356194491;
+    a1 = 1.0 + y * (0.183105e-2 + y * (-0.3516396496e-4 + y * (0.2457520174e-5 + y * (-0.240337019e-6))));
+    a2 = 0.04687499995 + y * (-0.2002690873e-3 + y * (0.8449199096e-5 + y * (-0.88228987e-6 + y * 0.105787412e-6)));
+    ans = sqrt(0.636619772 / ax) * (cos(xx) * a1 - z * sin(xx) * a2);
+    return x < 0 ? -ans : ans;
+}
+
+double jn(int n, double x) {
+    if (n < 0) return __builtin_nan("");
+    if (n == 0) return j0(x);
+    if (n == 1) return j1(x);
+    double ax = fabs(x), ans, tox, bjm, bj, bjp, sum;
+    int j, m, jsum;
+    if (ax == 0.0) return 0.0;
+    if (ax > (double)n) {                                   /* upward recurrence */
+        tox = 2.0 / ax; bjm = j0(ax); bj = j1(ax);
+        for (j = 1; j < n; j++) { bjp = j * tox * bj - bjm; bjm = bj; bj = bjp; }
+        ans = bj;
+    } else {                                                /* downward, normalised by the sum */
+        tox = 2.0 / ax;
+        m = 2 * ((n + (int)sqrt(BESS_ACC * n)) / 2);
+        jsum = 0; bjp = ans = sum = 0.0; bj = 1.0;
+        for (j = m; j > 0; j--) {
+            bjm = j * tox * bj - bjp; bjp = bj; bj = bjm;
+            if (fabs(bj) > BESS_BIGNO) { bj *= BESS_BIGNI; bjp *= BESS_BIGNI; ans *= BESS_BIGNI; sum *= BESS_BIGNI; }
+            if (jsum) sum += bj;
+            jsum = !jsum;
+            if (j == n) ans = bjp;
+        }
+        sum = 2.0 * sum - bj;
+        ans /= sum;
+    }
+    return x < 0.0 && (n & 1) ? -ans : ans;
+}
+
+double y0(double x) {
+    double y, z, ans, xx, a1, a2;
+    if (x <= 0) return x == 0 ? -__builtin_inf() : __builtin_nan("");
+    if (x < 8.0) {
+        y = x * x;
+        a1 = -2957821389.0 + y * (7062834065.0 + y * (-512359803.6 + y * (10879881.29 + y * (-86327.92757 + y * 228.4622733))));
+        a2 = 40076544269.0 + y * (745249964.8 + y * (7189466.438 + y * (47447.26470 + y * (226.1030244 + y))));
+        return a1 / a2 + 0.636619772 * j0(x) * log(x);
+    }
+    z = 8.0 / x; y = z * z; xx = x - 0.785398164;
+    a1 = 1.0 + y * (-0.1098628627e-2 + y * (0.2734510407e-4 + y * (-0.2073370639e-5 + y * 0.2093887211e-6)));
+    a2 = -0.1562499995e-1 + y * (0.1430488765e-3 + y * (-0.6911147651e-5 + y * (0.7621095161e-6 + y * (-0.934935152e-7))));
+    ans = sqrt(0.636619772 / x) * (sin(xx) * a1 + z * cos(xx) * a2);
+    return ans;
+}
+
+double y1(double x) {
+    double y, z, ans, xx, a1, a2;
+    if (x <= 0) return x == 0 ? -__builtin_inf() : __builtin_nan("");
+    if (x < 8.0) {
+        y = x * x;
+        a1 = x * (-0.4900604943e13 + y * (0.1275274390e13 + y * (-0.5153438139e11 + y * (0.7349264551e9 + y * (-0.4237922726e7 + y * 0.8511937935e4)))));
+        a2 = 0.2499580570e14 + y * (0.4244419664e12 + y * (0.3733650367e10 + y * (0.2245904002e8 + y * (0.1020426050e6 + y * (0.3549632885e3 + y)))));
+        return a1 / a2 + 0.636619772 * (j1(x) * log(x) - 1.0 / x);
+    }
+    z = 8.0 / x; y = z * z; xx = x - 2.356194491;
+    a1 = 1.0 + y * (0.183105e-2 + y * (-0.3516396496e-4 + y * (0.2457520174e-5 + y * (-0.240337019e-6))));
+    a2 = 0.04687499995 + y * (-0.2002690873e-3 + y * (0.8449199096e-5 + y * (-0.88228987e-6 + y * 0.105787412e-6)));
+    ans = sqrt(0.636619772 / x) * (sin(xx) * a1 + z * cos(xx) * a2);
+    return ans;
+}
+
+double yn(int n, double x) {
+    if (n < 0 || x <= 0) return __builtin_nan("");
+    if (n == 0) return y0(x);
+    if (n == 1) return y1(x);
+    double tox = 2.0 / x, by = y1(x), bym = y0(x), byp;
+    for (int j = 1; j < n; j++) { byp = j * tox * by - bym; bym = by; by = byp; }
+    return by;
+}
 
 /* ---- the libc calls of the same list */
 void usleep(uint32_t us) { Sleep((us + 999) / 1000); }
