@@ -155,6 +155,15 @@ cannot match something (for example an output that depends on a kernel
 feature the case cannot control), mark that case `[skip]` with the reason in
 its title, and list it in your report.
 
+## Signals
+
+Read SIGNALS.md. In short: no `extern fn` signal handlers (they run Lexell
+code asynchronously); mark every place the C installs a handler with
+`// SIGNALS: <what the C does>` and keep the reaction in one function; the
+runtime is getting signals as cancellation, completions and an inbox
+(design/signals.md on main), and the applets move to it after the `top`
+pilot.
+
 ## Sharing the machine
 
 Several agents and other work share one 16-core machine. difftest and
