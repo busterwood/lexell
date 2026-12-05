@@ -1,0 +1,161 @@
+// microcom: a minimal serial terminal (miscutils/microcom.c).
+//
+// The C code records SIGHUP, SIGINT, SIGTERM and SIGPIPE in a handler and leaves its poll loop; the
+// exit status is the signal. Here those signals cancel the program (task.cancelOn); the poll loop
+// ends, the terminals are restored, and the program exits with the number of the signal.
+// applet: microcom
+
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/poll_wait"
+import "../libbb/speed_table"
+import "../libbb/sys"
+import "../libbb/xfuncs"
+import "../libbb/xio"
+import "io"
+import "task"
+
+const OPT_X: int = 1 << 0           // do not respect Ctrl-X, Ctrl-@
+const TCSAFLUSH: int = 2
+const COMMON_BUFSIZE: int = 1024
+
+// set raw tty mode
+fn xget1(fd: int): xfuncs.Raw {
+    return xfuncs.getTermiosAndMakeRaw(fd, xfuncs.TERMIOS_CLEAR_ISIG        // ^C is ASCII char 3, not "interrupt me!"
+        | xfuncs.TERMIOS_RAW_INPUT                                          // pass all chars verbatim
+        | xfuncs.TERMIOS_RAW_CRNL)                                          // dont convert NL<->CR on output too
+}
+
+fn xset1(fd: int, tio: &[byte], device: &str): int {
+    let ret = sys.tcsetattr(fd, TCSAFLUSH, tio)
+    if ret != 0 { bb.perrorMsg("can't tcsetattr for " + device) }
+    return ret
+}
+
+pub fn main(argvIn: []str): int {
+    var args = argvIn
+    let o = getopt.getopt32(&args, "^Xs:+d:+t:+\0=1")
+    let opts = o.flags
+    var speed = 9600
+    var delay = -1
+    var timeout = -1
+    if o.on('s') { speed = o.num('s') }
+    if o.on('d') { delay = o.num('d') }
+    if o.on('t') { timeout = o.num('t') }
+    let device = o.argv[0].clone()
+
+    // try to create lock file in /var/lock
+    var lockFile = "/var/lock/LCK.." + bb.basename(&device)
+    var haveLock = true
+    let lfd = sys.open3(&lockFile, sys.O_CREAT | sys.O_WRONLY | sys.O_TRUNC | sys.O_EXCL, 0x1a4)
+    if lfd < 0 {
+        // device already locked -> bail out
+        if sys.errno() == 17 { bb.perrorMsgAndDie("can't create '" + lockFile + "'") }
+        // can't create lock -> don't care
+        haveLock = false
+    } else {
+        // %4d to make concurrent mgetty (if any) happy.
+        let pid = sys.getpid().toStr()
+        var pad = ""
+        for i in len(pid)..4 { pad = pad + " " }
+        sys.writeStr(lfd, pad + pid + "\n")
+        sys.close(lfd)
+    }
+
+    // setup signals
+    task.cancelOn(&[task.SIGHUP, task.SIGINT, task.SIGTERM, task.SIGPIPE])
+
+    // error exit code if we fail to open the device
+    var gotSignal = 1
+
+    // open device
+    let sfd = xio.openOrWarn(&device, sys.O_RDWR | sys.O_NOCTTY | sys.O_NONBLOCK)
+    if sfd >= 0 {
+        gotSignal = run(sfd, &device, opts, speed, delay, timeout)
+    }
+    if haveLock { sys.unlink(&lockFile) }
+    bb.flushAll()
+    return gotSignal
+}
+
+// Everything between opening the device and the cleanup; the exit status.
+fn run(sfd: int, device: &str, opts: int, speed: int, delay: int, timeout: int): int {
+    sys.fcntl(sfd, 4, sys.O_RDWR)              // F_SETFL
+
+    // put device to "raw mode"
+    var devRaw = xget1(sfd)
+    // set device speed
+    sys.cfsetspeed(mut &devRaw.newterm, speed_table.ttyValueToBaud(speed))
+    if xset1(sfd, &devRaw.newterm, device) != 0 { return 1 }
+
+    // put stdin to "raw mode" (if stdin is a TTY), handle one character at a time
+    var tio0: []byte = []
+    let stdinTty = sys.isatty(0)
+    if stdinTty {
+        let r = xget1(0)
+        tio0 = r.oldterm.clone()
+        if xset1(0, &r.newterm, "stdin") != 0 { return 1 }
+    }
+
+    // main loop: check with poll(), then read/write bytes across
+    var gotSignal = 0
+    var nfd = 2
+    var iobuf: []byte = array(COMMON_BUFSIZE, byte(0))
+    var one: []byte = array(1, byte(0))
+    while true {
+        var fds: []int = [sfd, 0]
+        var ev: []int = [io.POLLIN, io.POLLIN]
+        if nfd < 2 { fds = [sfd]; ev = [io.POLLIN] }
+        var rv: []int = array(len(fds), 0)
+        let pr = poll_wait.pollWait(&fds, &ev, timeout, 0, mut &rv)
+        if pr.cancelled {
+            gotSignal = task.cancelledBy()
+            break
+        }
+        if pr.rc <= 0 { break }                 // Not safe_poll: we want to exit on signal
+        if nfd > 1 && rv[1] != 0 {
+            // read from stdin -> write to device
+            if sys.safeRead(0, mut &one, 1) < 1 {
+                // don't poll stdin anymore if we got EOF/error
+                nfd -= 1
+            } else {
+                let c = int(one[0])
+                var skip = false
+                // do we need special processing?
+                if opts & OPT_X == 0 {
+                    if c == 0 {                 // VINTR == c: ^@ sends Break
+                        sys.tcsendbreak(sfd, 0)
+                        skip = true
+                    } else if c == 24 {         // ^X exits
+                        break
+                    }
+                }
+                if !skip {
+                    sys.safeWrite(sfd, &one, 1)
+                    if delay >= 0 {
+                        var d: []int = [sfd]
+                        var e: []int = [io.POLLIN]
+                        var r2: []int = [0]
+                        poll_wait.pollWait(&d, &e, delay, 0, mut &r2)
+                    }
+                }
+            }
+        }
+        if rv[0] != 0 {
+            // read from device -> write to stdout
+            let len2 = sys.safeRead(sfd, mut &iobuf, COMMON_BUFSIZE)
+            if len2 > 0 {
+                sys.fullWrite(1, &iobuf, len2)
+            } else {
+                // EOF/error -> bail out
+                gotSignal = 1
+                break
+            }
+        }
+    }
+
+    // restore device mode
+    sys.tcsetattr(sfd, TCSAFLUSH, &devRaw.oldterm)
+    if stdinTty { sys.tcsetattr(0, TCSAFLUSH, &tio0) }
+    return gotSignal
+}

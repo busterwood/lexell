@@ -12,18 +12,19 @@ import "../libbb/bb_get_servport_by_name"
 import "../libbb/executable"
 import "../libbb/getopt"
 import "../libbb/num"
+import "../libbb/poll_wait"
 import "../libbb/sys"
 import "../libbb/time"
 import "../libbb/udp_io"
 import "../libbb/xconnect"
 import "../libbb/xio"
-
-extern "c" fn ncSignal(sig: i32, h: extern fn(i32)): ptr as "signal"
+import "proc"
+import "task"
 
 const SLEAZE_PORT: int = 31337      // for UDP-scan RTT trick
 const BIGSIZ: int = 8192
-const NETFD: int = 3
-const OFD: int = 4
+const NETFD: int = 40         // the C uses 3; the runtime owns a low descriptor (its epoll set) once a signal is watched
+const OFD: int = 41
 
 const OPT_n: int = 1
 const OPT_p: int = 2
@@ -62,13 +63,28 @@ fn hollerError(msg: &str) { if O_VERBOSE > 0 { bb.errorMsg(msg) } }
 fn hollerPerror(msg: &str) { if O_VERBOSE > 0 { bb.perrorMsg(msg) } }
 fn stderrOut(s: &str) { sys.writeStr(2, s) }
 
-// catch: no-brainer interrupt handler
-fn catchSig(sig: i32) {
+// catch: no-brainer interrupt handler. SIGINT, SIGQUIT and SIGTERM cancel the program (task.cancelOn);
+// every wait below ends, and calls this when it sees task.cancelled().
+fn catchSig() {
     if O_VERBOSE > 1 { stderrOut(sentRecv()) }      // normally we don't care
     stderrOut("punt!\n")
     // kill_myself_with_sig
-    sys.signalDisp(int(sig), sys.SIG_DFL)
-    sys.kill(sys.getpid(), int(sig))
+    bb.killMyselfWithSig(task.cancelledBy())
+}
+
+// pollFds: poll(2) that a signal ends: the ready count, 0 for the timeout, -1 for an error.
+fn pollFds(fds: &[]int, events: &[]int, ms: int, revents: mut &[]int): int {
+    let r = poll_wait.pollWait(fds, events, ms, 0, mut &revents)
+    if r.cancelled { catchSig() }
+    return r.rc
+}
+
+// sleepSecs: sleep that a signal ends.
+fn sleepSecs(secs: int) {
+    match task.sleep(secs * 1000) {
+        Ok(_) {}
+        Err(_) { if task.cancelled() { catchSig() } }
+    }
 }
 
 fn sentRecv(): str { return "sent " + WROTE_NET.toStr() + ", rcvd " + WROTE_OUT.toStr() + "\n" }
@@ -88,25 +104,28 @@ fn doexec(proggie: &[str]): never {
     executable.execvpOrDie(proggie)
 }
 
-// connect_w_timeout: 0, or the errno of the failure (ETIMEDOUT after O_WAIT seconds).
+// connect_w_timeout: 0, or the errno of the failure (ETIMEDOUT after O_WAIT seconds). The connect is
+// always done nonblocking so that a signal can end the wait.
 fn connectWTimeout(g: mut &G, fd: int): int {
-    if O_WAIT == 0 {
-        if sys.connect(fd, &g.them.sa, g.them.len) < 0 { return sys.errno() }
-        return 0
-    }
     xconnect.ndelayOn(fd)
     var err = 0
     if sys.connect(fd, &g.them.sa, g.them.len) < 0 {
         err = sys.errno()
         if err == 115 {                        // EINPROGRESS
             err = 0
-            let ms = if O_WAIT < 2147483647 / 1000 { O_WAIT * 1000 } else { 2147483647 }
-            var deadline = time.monotonicMs() + ms
+            var ms = -1
+            if O_WAIT != 0 { ms = if O_WAIT < 2147483647 / 1000 { O_WAIT * 1000 } else { 2147483647 } }
+            let deadline = time.monotonicMs() + ms
             while true {
-                let left = deadline - time.monotonicMs()
-                let r = sys.pollN(&[fd], &[sys.POLLOUT], if left > 0 { left } else { 0 })
-                if r.rc < 0 && sys.errno() == sys.EINTR { continue }
-                if r.rc <= 0 {
+                var left = -1
+                if ms >= 0 {
+                    left = deadline - time.monotonicMs()
+                    if left < 0 { left = 0 }
+                }
+                var rev: []int = [0]
+                let r = pollFds(&[fd], &[sys.POLLOUT], left, mut &rev)
+                if r < 0 { continue }
+                if r == 0 {
                     err = 110                      // ETIMEDOUT: fake it
                 } else {
                     match sys.getsockoptInt(fd, sys.SOL_SOCKET, sys.SO_ERROR) {
@@ -185,7 +204,7 @@ fn dolisten(g: mut &G, isPersistent: int, proggie: &[str], haveProggie: bool) {
             }
             if isPersistent != 0 && haveProggie {
                 // -l -k -e PROG
-                sys.signalDisp(sys.SIGCHLD, sys.SIG_IGN)      // no zombies please   // SIGNALS: the C does ignore SIGCHLD for -l -e/-ll (no zombies)
+                task.ignore(task.SIGCHLD)                     // no zombies please
                 bb.flushAll()
                 let pid = sys.fork()
                 if pid < 0 { bb.perrorMsgAndDie("vfork") }
@@ -196,7 +215,8 @@ fn dolisten(g: mut &G, isPersistent: int, proggie: &[str], haveProggie: bool) {
                     continue
                 }
                 // child
-                sys.signalDisp(sys.SIGCHLD, sys.SIG_DFL)   // SIGNALS: the C does default SIGCHLD
+                proc.prepareExec()                         // the child starts with the signals of a C program's child
+                for sg in [task.SIGINT, task.SIGQUIT, task.SIGTERM, task.SIGCHLD] { task.defaultAction(sg) }
             }
             break
         }
@@ -224,9 +244,10 @@ fn waitReadable(fd: int, deadline: int): bool {
             left = deadline - time.monotonicMs()
             if left < 0 { left = 0 }
         }
-        let r = sys.pollN(&[fd], &[sys.POLLIN], left)
-        if r.rc < 0 && sys.errno() == sys.EINTR { continue }
-        return r.rc > 0
+        var rev: []int = [0]
+        let r = pollFds(&[fd], &[sys.POLLIN], left, mut &rev)
+        if r < 0 { continue }
+        return r > 0
     }
     return false
 }
@@ -236,7 +257,7 @@ fn udptest(g: mut &G): int {
     var rr = sys.safeWrite(NETFD, &g.bufIn, 1)
     if rr != 1 { bb.perrorMsg("udptest first write") }
     if O_WAIT > 0 {
-        sys.nanosleep(O_WAIT, 0)
+        sleepSecs(O_WAIT)
     } else {
         // use the tcp-ping trick: try connecting to a normally refused port
         O_WAIT = 5                    // enough that we'll notice??
@@ -303,7 +324,7 @@ fn readwrite(g: mut &G): int {
     var fdsOpen = 2
     var fds: []int = [0, NETFD]
     let events: []int = [sys.POLLIN, sys.POLLIN]
-    if O_INTERVAL > 0 { sys.nanosleep(O_INTERVAL, 0) }          // pause *before* sending stuff, too
+    if O_INTERVAL > 0 { sleepSecs(O_INTERVAL) }          // pause *before* sending stuff, too
 
     // and now the big ol' shoveling loop ...
     while fdsOpen > 0 {
@@ -313,9 +334,9 @@ fn readwrite(g: mut &G): int {
             pollTmoutMs = 2147483647
             if O_WAIT < 2147483647 / 1000 { pollTmoutMs = O_WAIT * 1000 }
         }
-        let pr = sys.pollN(&fds, &events, pollTmoutMs)
-        var rr = pr.rc
-        if rr < 0 && sys.errno() != sys.EINTR {        // might have gotten ^Zed, etc
+        var prRev: []int = [0, 0]
+        var rr = pollFds(&fds, &events, pollTmoutMs, mut &prRev)
+        if rr < 0 {
             hollerPerror("poll")
             sys.close(NETFD)
             return 1
@@ -323,7 +344,7 @@ fn readwrite(g: mut &G): int {
         // if we have a timeout AND stdin is closed AND we haven't heard anything
         // from the net during that time, assume it's dead and close it too.
         if rr == 0 {
-            if pr.revents[0] == 0 {
+            if prRev[0] == 0 {
                 netretry -= 1                       // we actually try a coupla times.
                 if netretry == 0 {
                     if O_VERBOSE > 1 { stderrOut("net timeout\n") }       // normally we don't care
@@ -332,7 +353,7 @@ fn readwrite(g: mut &G): int {
             }
         }
         // Ding!!  Something arrived, go check all the incoming hoppers, net first
-        if pr.revents[1] != 0 {                // net: ding!
+        if prRev[1] != 0 {                // net: ding!
             rr = sys.read(fds[1], mut &g.bufNet, BIGSIZ)
             if rr <= 0 {
                 if rr < 0 && O_VERBOSE > 1 {
@@ -349,7 +370,7 @@ fn readwrite(g: mut &G): int {
         }
         // if we're in "slowly" mode there's probably still stuff in the stdin
         // buffer, so don't read unless we really need MORE INPUT!  MORE INPUT!
-        if rzleft == 0 && pr.revents[0] != 0 {              // stdin: ding!
+        if rzleft == 0 && prRev[0] != 0 {              // stdin: ding!
             rr = sys.read(0, mut &g.bufIn, BIGSIZ)
             if rr <= 0 {                          // at end, or fukt, or ...
                 fds[0] = -1                       // disable stdin
@@ -387,7 +408,7 @@ fn readwrite(g: mut &G): int {
                 }
             }
             if O_INTERVAL > 0 {                      // cycle between slow lines, or ...
-                sys.nanosleep(O_INTERVAL, 0)
+                sleepSecs(O_INTERVAL)
                 break                                // ...with hairy loop...
             }
             if rzleft > 0 || rnleft > 0 {            // shovel that shit till they ain't
@@ -410,12 +431,10 @@ pub fn main(argv: []str): int {
     var g = G{our: xconnect.newLsa(0), them: xconnect.newLsa(0), haveThem: false, remend: xconnect.newLsa(0),
         bufIn: array(BIGSIZ, byte(0)), bufNet: array(BIGSIZ, byte(0))}
     // catch a signal or two for cleanup
-    ncSignal(i32(sys.SIGINT), catchSig)   // SIGNALS: the C does handler for SIGINT (catchSig)
-    ncSignal(i32(sys.SIGQUIT), catchSig)   // SIGNALS: the C does handler for SIGQUIT (catchSig)
-    ncSignal(i32(sys.SIGTERM), catchSig)   // SIGNALS: the C does handler for SIGTERM (catchSig)
+    task.cancelOn(&[task.SIGINT, task.SIGQUIT, task.SIGTERM])
     // and suppress others...
-    sys.signalDisp(23, sys.SIG_IGN)          // SIGURG   // SIGNALS: the C does ignore SIGURG
-    sys.signalDisp(sys.SIGPIPE, sys.SIG_IGN) // important!   // SIGNALS: the C does ignore SIGPIPE
+    task.ignore(23)                          // SIGURG
+    task.ignore(task.SIGPIPE)                // important!
 
     var args: []str = []
     var proggie: []str = []

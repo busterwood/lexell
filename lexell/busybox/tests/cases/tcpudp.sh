@@ -2103,3 +2103,429 @@ waitend 1
 stop
 EOF_INNER
 unshare -rn bash t_inner.sh
+## tcpsvd TERM with a client running leaves the client [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+en() { sed -E 's/(start|end) [0-9]+/\1 N/; s/:[0-9]{4,5}\b/:PORT/g'; }
+srv() { local a="$1"; shift; bb $a "$@" 2>err.txt & SP=$!; if [ "$a" = udpsvd ]; then waitudp 5000; else waitlisten 5000; fi; }
+stop() { kill -TERM $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+cli() { exec 3<>/dev/tcp/127.0.0.1/${1:-5000}; [ -n "$2" ] && printf "$2" >&3; cat <&3; exec 3<&-; }
+waitend() { for i in $(seq 200); do [ "$(grep -c ' end ' err.txt)" -ge "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT end $1"; }
+ENVS="env | grep '^TCP\\|^UDP\\|^PROTO' | sort"
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+ulimit -c 0
+srv tcpsvd -v 127.0.0.1 5000 sh -c 'sleep 1; echo done'
+(cli 5000 > c1.txt) &
+sleep 0.4
+kill -TERM $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?
+wait %2; cat c1.txt; en < err.txt; rm -f err.txt; left
+EOF_INNER
+unshare -rn bash t_inner.sh
+## tcpsvd TERM at the connection limit [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+en() { sed -E 's/(start|end) [0-9]+/\1 N/; s/:[0-9]{4,5}\b/:PORT/g'; }
+srv() { local a="$1"; shift; bb $a "$@" 2>err.txt & SP=$!; if [ "$a" = udpsvd ]; then waitudp 5000; else waitlisten 5000; fi; }
+stop() { kill -TERM $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+cli() { exec 3<>/dev/tcp/127.0.0.1/${1:-5000}; [ -n "$2" ] && printf "$2" >&3; cat <&3; exec 3<&-; }
+waitend() { for i in $(seq 200); do [ "$(grep -c ' end ' err.txt)" -ge "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT end $1"; }
+ENVS="env | grep '^TCP\\|^UDP\\|^PROTO' | sort"
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+ulimit -c 0
+srv tcpsvd -v -c 1 127.0.0.1 5000 sh -c 'sleep 1; echo done'
+(cli 5000 > c1.txt) &
+sleep 0.3
+(cli 5000 > c2.txt) &
+sleep 0.3
+kill -TERM $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?
+wait %2 %3; cat c1.txt c2.txt; en < err.txt; rm -f err.txt; left
+EOF_INNER
+unshare -rn bash t_inner.sh
+## tcpsvd the end of a child at the limit admits the next [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+en() { sed -E 's/(start|end) [0-9]+/\1 N/; s/:[0-9]{4,5}\b/:PORT/g'; }
+srv() { local a="$1"; shift; bb $a "$@" 2>err.txt & SP=$!; if [ "$a" = udpsvd ]; then waitudp 5000; else waitlisten 5000; fi; }
+stop() { kill -TERM $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+cli() { exec 3<>/dev/tcp/127.0.0.1/${1:-5000}; [ -n "$2" ] && printf "$2" >&3; cat <&3; exec 3<&-; }
+waitend() { for i in $(seq 200); do [ "$(grep -c ' end ' err.txt)" -ge "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT end $1"; }
+ENVS="env | grep '^TCP\\|^UDP\\|^PROTO' | sort"
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+srv tcpsvd -v -c 1 127.0.0.1 5000 sh -c 'echo hi'
+for i in 1 2 3 4; do cli 5000; done
+waitend 4
+stop; left
+EOF_INNER
+unshare -rn bash t_inner.sh
+## tcpsvd reaps many short children [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+en() { sed -E 's/(start|end) [0-9]+/\1 N/; s/:[0-9]{4,5}\b/:PORT/g'; }
+srv() { local a="$1"; shift; bb $a "$@" 2>err.txt & SP=$!; if [ "$a" = udpsvd ]; then waitudp 5000; else waitlisten 5000; fi; }
+stop() { kill -TERM $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+cli() { exec 3<>/dev/tcp/127.0.0.1/${1:-5000}; [ -n "$2" ] && printf "$2" >&3; cat <&3; exec 3<&-; }
+waitend() { for i in $(seq 200); do [ "$(grep -c ' end ' err.txt)" -ge "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT end $1"; }
+ENVS="env | grep '^TCP\\|^UDP\\|^PROTO' | sort"
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+srv tcpsvd -v 127.0.0.1 5000 true
+for i in $(seq 8); do cli 5000; done
+waitend 8
+ps --ppid $SP -o stat= | grep -c Z
+stop; left
+EOF_INNER
+unshare -rn bash t_inner.sh
+## tcpsvd -C: the end of a child frees the host slot [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+en() { sed -E 's/(start|end) [0-9]+/\1 N/; s/:[0-9]{4,5}\b/:PORT/g'; }
+srv() { local a="$1"; shift; bb $a "$@" 2>err.txt & SP=$!; if [ "$a" = udpsvd ]; then waitudp 5000; else waitlisten 5000; fi; }
+stop() { kill -TERM $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+cli() { exec 3<>/dev/tcp/127.0.0.1/${1:-5000}; [ -n "$2" ] && printf "$2" >&3; cat <&3; exec 3<&-; }
+waitend() { for i in $(seq 200); do [ "$(grep -c ' end ' err.txt)" -ge "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT end $1"; }
+ENVS="env | grep '^TCP\\|^UDP\\|^PROTO' | sort"
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+srv tcpsvd -v -C 1:Busy 127.0.0.1 5000 sh -c 'echo ok'
+for i in 1 2 3; do cli 5000; waitend $i; done
+stop; left
+EOF_INNER
+unshare -rn bash t_inner.sh
+## tcpsvd TERM while a child runs and one waits [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+en() { sed -E 's/(start|end) [0-9]+/\1 N/; s/:[0-9]{4,5}\b/:PORT/g'; }
+srv() { local a="$1"; shift; bb $a "$@" 2>err.txt & SP=$!; if [ "$a" = udpsvd ]; then waitudp 5000; else waitlisten 5000; fi; }
+stop() { kill -TERM $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+cli() { exec 3<>/dev/tcp/127.0.0.1/${1:-5000}; [ -n "$2" ] && printf "$2" >&3; cat <&3; exec 3<&-; }
+waitend() { for i in $(seq 200); do [ "$(grep -c ' end ' err.txt)" -ge "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT end $1"; }
+ENVS="env | grep '^TCP\\|^UDP\\|^PROTO' | sort"
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+ulimit -c 0
+srv tcpsvd -v 127.0.0.1 5000 sh -c 'sleep 0.5'
+(cli 5000 >/dev/null) &
+sleep 0.2
+kill -TERM $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?
+wait %2; en < err.txt; rm -f err.txt; left
+EOF_INNER
+unshare -rn bash t_inner.sh
+## tcpsvd INT while a child runs and one waits [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+en() { sed -E 's/(start|end) [0-9]+/\1 N/; s/:[0-9]{4,5}\b/:PORT/g'; }
+srv() { local a="$1"; shift; bb $a "$@" 2>err.txt & SP=$!; if [ "$a" = udpsvd ]; then waitudp 5000; else waitlisten 5000; fi; }
+stop() { kill -TERM $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+cli() { exec 3<>/dev/tcp/127.0.0.1/${1:-5000}; [ -n "$2" ] && printf "$2" >&3; cat <&3; exec 3<&-; }
+waitend() { for i in $(seq 200); do [ "$(grep -c ' end ' err.txt)" -ge "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT end $1"; }
+ENVS="env | grep '^TCP\\|^UDP\\|^PROTO' | sort"
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+ulimit -c 0
+srv tcpsvd -v 127.0.0.1 5000 sh -c 'sleep 0.5'
+(cli 5000 >/dev/null) &
+sleep 0.2
+kill -INT $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?
+wait %2; en < err.txt; rm -f err.txt; left
+EOF_INNER
+unshare -rn bash t_inner.sh
+## tcpsvd HUP while a child runs and one waits [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+en() { sed -E 's/(start|end) [0-9]+/\1 N/; s/:[0-9]{4,5}\b/:PORT/g'; }
+srv() { local a="$1"; shift; bb $a "$@" 2>err.txt & SP=$!; if [ "$a" = udpsvd ]; then waitudp 5000; else waitlisten 5000; fi; }
+stop() { kill -TERM $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+cli() { exec 3<>/dev/tcp/127.0.0.1/${1:-5000}; [ -n "$2" ] && printf "$2" >&3; cat <&3; exec 3<&-; }
+waitend() { for i in $(seq 200); do [ "$(grep -c ' end ' err.txt)" -ge "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT end $1"; }
+ENVS="env | grep '^TCP\\|^UDP\\|^PROTO' | sort"
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+ulimit -c 0
+srv tcpsvd -v 127.0.0.1 5000 sh -c 'sleep 0.5'
+(cli 5000 >/dev/null) &
+sleep 0.2
+kill -HUP $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?
+wait %2; en < err.txt; rm -f err.txt; left
+EOF_INNER
+unshare -rn bash t_inner.sh
+## tcpsvd QUIT while a child runs and one waits [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+en() { sed -E 's/(start|end) [0-9]+/\1 N/; s/:[0-9]{4,5}\b/:PORT/g'; }
+srv() { local a="$1"; shift; bb $a "$@" 2>err.txt & SP=$!; if [ "$a" = udpsvd ]; then waitudp 5000; else waitlisten 5000; fi; }
+stop() { kill -TERM $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+cli() { exec 3<>/dev/tcp/127.0.0.1/${1:-5000}; [ -n "$2" ] && printf "$2" >&3; cat <&3; exec 3<&-; }
+waitend() { for i in $(seq 200); do [ "$(grep -c ' end ' err.txt)" -ge "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT end $1"; }
+ENVS="env | grep '^TCP\\|^UDP\\|^PROTO' | sort"
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+ulimit -c 0
+srv tcpsvd -v 127.0.0.1 5000 sh -c 'sleep 0.5'
+(cli 5000 >/dev/null) &
+sleep 0.2
+kill -QUIT $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?
+wait %2; en < err.txt; rm -f err.txt; left
+EOF_INNER
+unshare -rn bash t_inner.sh
+## tcpsvd USR2 while a child runs and one waits [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+en() { sed -E 's/(start|end) [0-9]+/\1 N/; s/:[0-9]{4,5}\b/:PORT/g'; }
+srv() { local a="$1"; shift; bb $a "$@" 2>err.txt & SP=$!; if [ "$a" = udpsvd ]; then waitudp 5000; else waitlisten 5000; fi; }
+stop() { kill -TERM $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+cli() { exec 3<>/dev/tcp/127.0.0.1/${1:-5000}; [ -n "$2" ] && printf "$2" >&3; cat <&3; exec 3<&-; }
+waitend() { for i in $(seq 200); do [ "$(grep -c ' end ' err.txt)" -ge "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT end $1"; }
+ENVS="env | grep '^TCP\\|^UDP\\|^PROTO' | sort"
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+ulimit -c 0
+srv tcpsvd -v 127.0.0.1 5000 sh -c 'sleep 0.5'
+(cli 5000 >/dev/null) &
+sleep 0.2
+kill -USR2 $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?
+wait %2; en < err.txt; rm -f err.txt; left
+EOF_INNER
+unshare -rn bash t_inner.sh
+## tcpsvd ALRM while a child runs and one waits [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+en() { sed -E 's/(start|end) [0-9]+/\1 N/; s/:[0-9]{4,5}\b/:PORT/g'; }
+srv() { local a="$1"; shift; bb $a "$@" 2>err.txt & SP=$!; if [ "$a" = udpsvd ]; then waitudp 5000; else waitlisten 5000; fi; }
+stop() { kill -TERM $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+cli() { exec 3<>/dev/tcp/127.0.0.1/${1:-5000}; [ -n "$2" ] && printf "$2" >&3; cat <&3; exec 3<&-; }
+waitend() { for i in $(seq 200); do [ "$(grep -c ' end ' err.txt)" -ge "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT end $1"; }
+ENVS="env | grep '^TCP\\|^UDP\\|^PROTO' | sort"
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+ulimit -c 0
+srv tcpsvd -v 127.0.0.1 5000 sh -c 'sleep 0.5'
+(cli 5000 >/dev/null) &
+sleep 0.2
+kill -ALRM $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?
+wait %2; en < err.txt; rm -f err.txt; left
+EOF_INNER
+unshare -rn bash t_inner.sh
+## tcpsvd CONT while a child runs and one waits [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+en() { sed -E 's/(start|end) [0-9]+/\1 N/; s/:[0-9]{4,5}\b/:PORT/g'; }
+srv() { local a="$1"; shift; bb $a "$@" 2>err.txt & SP=$!; if [ "$a" = udpsvd ]; then waitudp 5000; else waitlisten 5000; fi; }
+stop() { kill -TERM $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+cli() { exec 3<>/dev/tcp/127.0.0.1/${1:-5000}; [ -n "$2" ] && printf "$2" >&3; cat <&3; exec 3<&-; }
+waitend() { for i in $(seq 200); do [ "$(grep -c ' end ' err.txt)" -ge "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT end $1"; }
+ENVS="env | grep '^TCP\\|^UDP\\|^PROTO' | sort"
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+ulimit -c 0
+srv tcpsvd -v 127.0.0.1 5000 sh -c 'sleep 0.5'
+(cli 5000 >/dev/null) &
+sleep 0.2
+kill -CONT $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?
+wait %2; en < err.txt; rm -f err.txt; left
+EOF_INNER
+unshare -rn bash t_inner.sh
+## tcpsvd the program gets default SIGPIPE [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+en() { sed -E 's/(start|end) [0-9]+/\1 N/; s/:[0-9]{4,5}\b/:PORT/g'; }
+srv() { local a="$1"; shift; bb $a "$@" 2>err.txt & SP=$!; if [ "$a" = udpsvd ]; then waitudp 5000; else waitlisten 5000; fi; }
+stop() { kill -TERM $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+cli() { exec 3<>/dev/tcp/127.0.0.1/${1:-5000}; [ -n "$2" ] && printf "$2" >&3; cat <&3; exec 3<&-; }
+waitend() { for i in $(seq 200); do [ "$(grep -c ' end ' err.txt)" -ge "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT end $1"; }
+ENVS="env | grep '^TCP\\|^UDP\\|^PROTO' | sort"
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+srv tcpsvd 127.0.0.1 5000 sh -c "grep -E '^Sig(Ign|Blk)' /proc/\$\$/status"
+cli 5000
+stop
+EOF_INNER
+unshare -rn bash t_inner.sh
+## udpsvd TERM while idle [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+en() { sed -E 's/(start|end) [0-9]+/\1 N/; s/:[0-9]{4,5}\b/:PORT/g'; }
+srv() { local a="$1"; shift; bb $a "$@" 2>err.txt & SP=$!; if [ "$a" = udpsvd ]; then waitudp 5000; else waitlisten 5000; fi; }
+stop() { kill -TERM $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+cli() { exec 3<>/dev/tcp/127.0.0.1/${1:-5000}; [ -n "$2" ] && printf "$2" >&3; cat <&3; exec 3<&-; }
+waitend() { for i in $(seq 200); do [ "$(grep -c ' end ' err.txt)" -ge "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT end $1"; }
+ENVS="env | grep '^TCP\\|^UDP\\|^PROTO' | sort"
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+ulimit -c 0
+srv udpsvd -v 127.0.0.1 5000 cat
+kill -TERM $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; left
+EOF_INNER
+unshare -rn bash t_inner.sh
+## udpsvd INT while idle [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+en() { sed -E 's/(start|end) [0-9]+/\1 N/; s/:[0-9]{4,5}\b/:PORT/g'; }
+srv() { local a="$1"; shift; bb $a "$@" 2>err.txt & SP=$!; if [ "$a" = udpsvd ]; then waitudp 5000; else waitlisten 5000; fi; }
+stop() { kill -TERM $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+cli() { exec 3<>/dev/tcp/127.0.0.1/${1:-5000}; [ -n "$2" ] && printf "$2" >&3; cat <&3; exec 3<&-; }
+waitend() { for i in $(seq 200); do [ "$(grep -c ' end ' err.txt)" -ge "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT end $1"; }
+ENVS="env | grep '^TCP\\|^UDP\\|^PROTO' | sort"
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+ulimit -c 0
+srv udpsvd -v 127.0.0.1 5000 cat
+kill -INT $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; left
+EOF_INNER
+unshare -rn bash t_inner.sh
+## udpsvd reaps its children [timeout=20]
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+en() { sed -E 's/(start|end) [0-9]+/\1 N/; s/:[0-9]{4,5}\b/:PORT/g'; }
+srv() { local a="$1"; shift; bb $a "$@" 2>err.txt & SP=$!; if [ "$a" = udpsvd ]; then waitudp 5000; else waitlisten 5000; fi; }
+stop() { kill -TERM $SP; { wait $SP; } 2>/dev/null; echo srv-rc=$?; en < err.txt; rm -f err.txt; }
+cli() { exec 3<>/dev/tcp/127.0.0.1/${1:-5000}; [ -n "$2" ] && printf "$2" >&3; cat <&3; exec 3<&-; }
+waitend() { for i in $(seq 200); do [ "$(grep -c ' end ' err.txt)" -ge "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT end $1"; }
+ENVS="env | grep '^TCP\\|^UDP\\|^PROTO' | sort"
+left() { sleep 0.3; ps --sid $(ps -o sid= -p $$ | tr -d ' ') -o comm= 2>/dev/null | grep -v -x -e bash -e ps -e grep -e tr -e sleep -e sort -e sed -e cat -e python3 -e head -e tail -e wc | sort | tr '\n' ' '; echo "left:"; }
+udp() { python3 - "$@" <<'EOF_P'
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
+s.connect(('127.0.0.1', int(sys.argv[1])))
+s.send(sys.argv[2].encode())
+try: print(s.recv(100).decode().strip())
+except Exception as e: print('no reply')
+EOF_P
+}
+srv udpsvd -v 127.0.0.1 5000 sh -c 'read x; echo got'
+for i in 1 2 3; do udp 5000 hi; sleep 0.2; done
+ps --ppid $SP -o stat= | grep -c Z
+stop; left
+EOF_INNER
+unshare -rn bash t_inner.sh

@@ -1,0 +1,193 @@
+// fakeidentd: a fake identd server (networking/isrv_identd.c on the small server loop of
+// networking/isrv.c).
+//
+// isrv_run is a select loop over a listening socket and its peers; here the same loop is written
+// out for the one user of it: a peer is the buffer of what it sent so far, and a peer that stays
+// quiet for 20 seconds is dropped. The C inetd mode arms alarm(20) before each read, so the
+// process dies of SIGALRM; here the read waits at most 20 seconds and then does the same.
+// There is no syslog, so a daemon that detached from the terminal has no log.
+// (not yet built: applet marker removed until it compiles) fakeidentd
+
+import "../libbb/bb"
+import "../libbb/bb_get_servport_by_name"
+import "../libbb/getopt"
+import "../libbb/poll_wait"
+import "../libbb/sys"
+import "../libbb/time"
+import "../libbb/vfork_daemon_rexec"
+import "../libbb/xconnect"
+import "io"
+import "task"
+
+const TIMEOUT: int = 20
+const BUFSZ: int = 60                  // sizeof(identd_buf_t.buf) = 64 - sizeof(int)
+
+const OPT_foreground: int = 0x1
+const OPT_inetd: int = 0x2
+const OPT_inetdwait: int = 0x4
+const OPT_fiw: int = 0x7
+
+type Peer = record {
+    fd: int
+    pos: int
+    buf: []byte
+    last: int                          // the time of its last activity
+}
+
+// do_rd: true when the session is over.
+fn doRd(fd: int, p: mut &Peer, bogouser: &str): bool {
+    let room = BUFSZ - 1 - p.pos
+    var tmp: []byte = array(BUFSZ, byte(0))
+    let sz = sys.safeRead(fd, mut &tmp, room)
+    if sz < 0 {
+        if sys.errno() != 11 { return true }       // not EAGAIN: terminate
+        return false                                // "session is ok"
+    }
+    for i in 0..sz { p.buf[p.pos + i] = tmp[i] }
+    let cur = p.pos
+    p.pos += sz
+    var endAt = -1
+    for i in cur..p.pos { if endAt < 0 && (p.buf[i] == '\r' || p.buf[i] == '\n') { endAt = i } }
+    if endAt < 0 && sz != 0 { return false }        // "session is ok"
+    let n = if endAt >= 0 { endAt } else { p.pos }
+    // Terminate session. If we are in server mode, then fd is still in nonblocking mode - we never block here
+    var out = fd
+    if out == 0 { out = 1 }                         // inetd mode? then write to fd 1
+    var s = ""
+    for i in 0..n {
+        if p.buf[i] == 0 { break }                  // a C string ends at a NUL
+        s.addByte(p.buf[i])
+    }
+    sys.writeStr(out, s + " : USERID : UNIX : " + bogouser + "\r\n")
+    return true                                     // "terminate"
+}
+
+fn inetdMode(bogouser: &str) {
+    var p = Peer{fd: 0, pos: 0, buf: array(BUFSZ, byte(0)), last: 0}
+    while true {
+        // alarm(TIMEOUT); Note: we do NOT want nonblocking I/O here!
+        if !poll_wait.waitReadyWithin(0, io.POLLIN, TIMEOUT * 1000) { bb.killMyselfWithSig(14) }          // SIGALRM
+        if doRd(0, mut &p, bogouser) { return }
+    }
+}
+
+// isrv_run with the listening socket listenFd.
+fn isrvRun(listenFd: int, lingerTimeout: int, bogouser: &str) {
+    var peers: []Peer = []
+    var curtime = 0
+    let flags0 = sys.fcntl(listenFd, 3, 0)          // F_GETFL: remember flags to make blocking<->nonblocking switch faster
+    while true {
+        var ms = TIMEOUT * 1000
+        if len(peers) == 0 { ms = lingerTimeout * 1000 }
+        if ms == 0 { ms = -1 }
+        var fds: []int = [listenFd]
+        var ev: []int = [io.POLLIN]
+        for p in &peers {
+            append(mut &fds, p.fd)
+            append(mut &ev, io.POLLIN)
+        }
+        var rv: []int = array(len(fds), 0)
+        let pr = poll_wait.pollWait(&fds, &ev, ms, 0, mut &rv)
+        if pr.rc < 0 { continue }
+        if pr.rc == 0 && lingerTimeout != 0 && len(peers) == 0 { break }
+
+        let t = time.monotonicSec()
+        if t != curtime {
+            curtime = t
+            // handle_timeout: peer 0 is not checked
+            var i = len(peers) - 1
+            while i >= 0 {
+                if curtime - peers[i].last >= TIMEOUT {
+                    sys.close(peers[i].fd)              // do_timeout: terminate session
+                    var keep: []Peer = []
+                    for k in 0..len(peers) { if k != i { append(mut &keep, peers[k].clone()) } }
+                    peers = keep
+                }
+                i -= 1
+            }
+        }
+        if pr.rc > 0 {
+            // handle_fd_set: the descriptors in ascending order
+            var order: []int = []
+            for k in 0..len(fds) { if rv[k] != 0 { append(mut &order, fds[k]) } }
+            for a in 0..len(order) {
+                for b in a + 1..len(order) {
+                    if order[b] < order[a] {
+                        let x = order[a]
+                        order[a] = order[b]
+                        order[b] = x
+                    }
+                }
+            }
+            for fd in &order {
+                if fd == listenFd {
+                    // handle_accept
+                    sys.fcntl(fd, 4, flags0 | sys.O_NONBLOCK)
+                    let a = sys.accept(fd, 0)
+                    sys.fcntl(fd, 4, flags0)
+                    if a.rc < 0 {
+                        if sys.errno() == 11 { continue }
+                        // Most probably someone gave us wrong fd type (for example, non-socket).
+                        bb.perrorMsgAndDie("accept")
+                    }
+                    // new_peer
+                    if len(peers) + 1 >= 1024 {                // FD_SETSIZE: isrv_register_peer fails
+                        sys.close(a.rc)
+                        continue
+                    }
+                    xconnect.ndelayOn(a.rc)
+                    append(mut &peers, Peer{fd: a.rc, pos: 0, buf: array(BUFSZ, byte(0)), last: curtime})
+                    continue
+                }
+                var idx = -1
+                for k in 0..len(peers) { if peers[k].fd == fd { idx = k } }
+                if idx < 0 { continue }                         // peer is already gone
+                if doRd(fd, mut &peers[idx], bogouser) {
+                    // this peer is gone
+                    sys.close(fd)
+                    var keep: []Peer = []
+                    for k in 0..len(peers) { if k != idx { append(mut &keep, peers[k].clone()) } }
+                    peers = keep
+                } else {
+                    peers[idx].last = time.monotonicSec()
+                }
+            }
+        }
+    }
+}
+
+pub fn main(argvIn: []str): int {
+    var args = argvIn
+    let o = getopt.getopt32(&args, "fiwb:")
+    let opt = o.flags
+    var bogouser = "nobody"
+    if len(o.argv) > 0 { bogouser = if len(o.argv[0]) > 1023 { o.argv[0][0..1023].clone() } else { o.argv[0].clone() } }
+
+    // Daemonize if no -f and no -i and no -w
+    if opt & OPT_fiw == 0 { vfork_daemon_rexec.daemonize(0) }
+
+    // Where to log in inetd modes? "Classic" inetd probably has its stderr /dev/null'ed, but
+    // daemontools-like utilities usually expect that children log to stderr.
+    if opt & OPT_fiw == 0 { bb.setLogmode(false) }          // logmode = LOGMODE_SYSLOG
+
+    if opt & OPT_inetd != 0 {
+        inetdMode(&bogouser)
+        return 0
+    }
+
+    // Ignore closed connections when writing
+    task.ignore(task.SIGPIPE)
+
+    var fd = 0
+    if opt & OPT_inetdwait == 0 {
+        var bind = ""
+        if o.on('b') { bind = o.arg('b').clone() }
+        var port = bb_get_servport_by_name.getServportByName("identd", "tcp")
+        if port < 0 { port = 113 }
+        fd = xconnect.createAndBindStreamOrDie(&bind, port)
+        xconnect.xlisten(fd, 5)
+    }
+
+    isrvRun(fd, if opt & OPT_inetdwait != 0 { TIMEOUT } else { 0 }, &bogouser)
+    return 0
+}

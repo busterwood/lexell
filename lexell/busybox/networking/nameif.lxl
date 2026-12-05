@@ -1,0 +1,197 @@
+// nameif: name network interfaces by their MAC address, driver, bus or PHY address
+// (networking/nameif.c, with FEATURE_NAMEIF_EXTENDED).
+//
+// -s asks for syslog output besides stderr; there is no syslog here, so the messages go to stderr only.
+// applet: nameif
+
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/in_ether"
+import "../libbb/num"
+import "../libbb/parse_config"
+import "../libbb/sys"
+import "../libbb/xconnect"
+import "ffi"
+
+const IFNAMSIZ: int = 16
+const SIOCSIFNAME: int = 0x8923            // set interface name
+const SIOCGIFHWADDR: int = 0x8927
+const SIOCETHTOOL: int = 0x8946
+const ETHTOOL_GSET: int = 1                // Get settings.
+const ETHTOOL_GDRVINFO: int = 3            // Get driver info.
+
+type Entry = record {
+    ifname: str
+    mac: []byte
+    hasMac: bool
+    busInfo: str
+    hasBus: bool
+    driver: str
+    hasDriver: bool
+    phyAddress: int
+}
+
+fn isWs(c: byte): bool { return c == ' ' || (c >= 9 && c <= 13) }
+
+fn startsWith(s: &str, p: &str): bool { return len(s) >= len(p) && s[0..len(p)] == p }
+
+fn parseSelector(ch: mut &Entry, selectorIn: &str) {
+    var found = 0
+    var sp = 0
+    let selector = selectorIn.clone()
+    while sp < len(selector) {
+        while sp < len(selector) && isWs(selector[sp]) { sp += 1 }
+        ch.phyAddress = -1
+        if sp >= len(selector) { break }
+        // Search for the end ....
+        var next = sp
+        while next < len(selector) && !isWs(selector[next]) { next += 1 }
+        let tok = selector[sp..next].clone()
+        // Check for selectors, mac= is assumed
+        if startsWith(&tok, "bus=") {
+            ch.busInfo = tok[4..len(tok)].clone()
+            ch.hasBus = true
+            found += 1
+        } else if startsWith(&tok, "driver=") {
+            ch.driver = tok[7..len(tok)].clone()
+            ch.hasDriver = true
+            found += 1
+        } else if startsWith(&tok, "phyaddr=") {
+            let v = tok[8..len(tok)].clone()
+            ch.phyAddress = num.xatoiPositive(&v)
+            found += 1
+        } else {
+            let m = if startsWith(&tok, "mac=") { tok[4..len(tok)].clone() } else { tok.clone() }
+            match in_ether.etherAton(&m) {
+                Some(b) {
+                    ch.mac = b
+                    ch.hasMac = true
+                }
+                None { bb.errorMsgAndDie("can't parse " + tok) }
+            }
+            found += 1
+        }
+        sp = next + 1
+    }
+    if found == 0 { bb.errorMsgAndDie("no selectors found for " + ch.ifname) }
+}
+
+fn prependNewEthTable(clist: &[]Entry, ifname: &str, selector: &str): []Entry {
+    if len(ifname) >= IFNAMSIZ { bb.errorMsgAndDie("interface name '" + ifname + "' too long") }
+    var ch = Entry{ifname: ifname.clone(), mac: [], hasMac: false, busInfo: "", hasBus: false, driver: "", hasDriver: false, phyAddress: 0}
+    parseSelector(mut &ch, selector)
+    var n: []Entry = [ch]
+    for i in 0..len(clist) { append(mut &n, clist[i].clone()) }
+    return n
+}
+
+pub fn main(argvIn: []str): int {
+    var args = argvIn
+    let o = getopt.getopt32(&args, "sc:")
+    var fname = "/etc/mactab"
+    if o.on('c') { fname = o.arg('c').clone() }
+    let rest = o.argv.clone()
+    var clist: []Entry = []
+
+    if len(rest) > 0 {
+        var i = 0
+        while i < len(rest) {
+            if i + 1 >= len(rest) { bb.showUsage() }
+            clist = prependNewEthTable(&clist, &rest[i], &rest[i + 1])
+            i += 2
+        }
+    } else {
+        match parse_config.configOpen(&fname) {
+            Some(p0) {
+                var p = p0
+                while true {
+                    match p.read(2, 2, "# \t", parse_config.PARSE_NORMAL) {
+                        Some(tok) { clist = prependNewEthTable(&clist, &tok[0], &tok[1]) }
+                        None { break }
+                    }
+                }
+                p.close()
+            }
+            None {}
+        }
+    }
+
+    let ctlSk = xconnect.xsocket(2, sys.SOCK_DGRAM, 0)
+    var parser = parse_config.configOpenForRead("/proc/net/dev")
+
+    while len(clist) > 0 {
+        var tok: []str = []
+        match parser.read(2, 2, "\x00: \t", parse_config.PARSE_NORMAL) {
+            Some(t) { tok = t }
+            None { break }
+        }
+        if parser.lineno <= 2 { continue }            // Skip the first two lines
+
+        // Find the current interface name and copy it to ifr.ifr_name
+        var ifr = ffi.alloc(40)
+        for i in 0..IFNAMSIZ { if i < len(tok[0]) { ifr.set(i, tok[0][i]) } }
+
+        // Check for phy address
+        var settings = ffi.alloc(64)
+        settings.setI32(0, i32(ETHTOOL_GSET))
+        ifr.setPtr(2, settings.ptr())
+        sys.ioctlMem(ctlSk, SIOCETHTOOL, ifr.ptr())
+
+        // Check for driver etc.
+        var drvinfo = ffi.alloc(256)
+        drvinfo.setI32(0, i32(ETHTOOL_GDRVINFO))
+        ifr.setPtr(2, drvinfo.ptr())
+        // Get driver and businfo first, so we have it in drvinfo
+        sys.ioctlMem(ctlSk, SIOCETHTOOL, ifr.ptr())
+        sys.ioctlMem(ctlSk, SIOCGIFHWADDR, ifr.ptr())
+
+        let drv = cstr(&drvinfo, 4, 32)
+        let bus = cstr(&drvinfo, 100, 32)
+        let phy = int(settings.get(16))
+        var hw: []byte = []
+        for i in 0..6 { append(mut &hw, ifr.get(18 + i)) }
+
+        // Search the list for a matching device
+        var found = -1
+        for i in 0..len(clist) {
+            if found >= 0 { continue }
+            let ch = &clist[i]
+            if ch.hasBus && ch.busInfo != bus { continue }
+            if ch.hasDriver && ch.driver != drv { continue }
+            if ch.phyAddress != -1 && ch.phyAddress != phy { continue }
+            if ch.hasMac {
+                var same = true
+                for k in 0..6 { if ch.mac[k] != hw[k] { same = false } }
+                if !same { continue }
+            }
+            // if we came here, all selectors have matched
+            found = i
+        }
+        // Nothing found for current interface
+        if found < 0 { continue }
+        let ch = &clist[found]
+        let cur = cstr(&ifr, 0, IFNAMSIZ)
+        if cur != ch.ifname {
+            for i in 0..IFNAMSIZ { ifr.set(16 + i, if i < len(ch.ifname) { ch.ifname[i] } else { byte(0) }) }
+            if sys.ioctlMem(ctlSk, SIOCSIFNAME, ifr.ptr()) < 0 {
+                bb.errorMsgErrnoAndDie("can't change ifname " + cur + " to " + ch.ifname, sys.errno())
+            }
+        }
+        // Remove list entry of renamed interface
+        var keep: []Entry = []
+        for i in 0..len(clist) { if i != found { append(mut &keep, clist[i].clone()) } }
+        clist = keep
+    }
+    parser.close()
+    return 0
+}
+
+fn cstr(m: &ffi.Mem, at: int, max: int): str {
+    var s = ""
+    for i in 0..max {
+        let c = m.get(at + i)
+        if c == 0 { break }
+        s.addByte(c)
+    }
+    return s
+}

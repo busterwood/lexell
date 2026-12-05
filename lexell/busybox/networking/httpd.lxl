@@ -3,13 +3,16 @@
 // Date, ACL by IP, setuid; PAM and nommu are off).
 //
 // The C code arms alarm() timers and handles SIGALRM/SIGHUP in signal handlers. Here the timers are
-// deadlines (alarmAt) that every blocking wait honours, and SIGHUP is a flag plus a self-pipe byte
-// that the accept loop reads. sendfile() is replaced by a read/write loop.
+// deadlines (alarmAt) that every blocking wait honours (io.poll), and SIGHUP is a message in an inbox
+// (task.signals) that the accept loop waits for. sendfile() is replaced by a read/write loop.
 // applet: httpd
 
 import "../libbb/bb"
 import "../libbb/change_identity"
 import "../libbb/executable"
+import "../libbb/poll_wait"
+import "proc"
+import "task"
 import "../libbb/getopt"
 import "../libbb/isdirectory"
 import "../libbb/num"
@@ -24,7 +27,6 @@ import "../libbb/xconnect"
 import "../libbb/xio"
 import "../libbb/bb_pwd"
 
-extern "c" fn httpdSignal(sig: i32, h: extern fn(i32)): ptr as "signal"
 
 const HEADER_READ_TIMEOUT: int = 30
 const DATA_WRITE_TIMEOUT: int = 60
@@ -78,12 +80,6 @@ const OPT_INETD: int = 1 << 10
 const OPT_FOREGROUND: int = 1 << 11
 const OPT_VERBOSE: int = 1 << 12
 
-var HUP_FLAG: bool = false
-var HUP_PIPE_W: int = -1
-fn onHup(sig: i32) {
-    HUP_FLAG = true
-    sys.writeStr(HUP_PIPE_W, "x")
-}
 
 // A "name:value" line of the config (a mime type, a script interpreter, a password entry).
 type Ht = record { before: str; after: str }
@@ -132,12 +128,12 @@ type G = record {
     hdrCnt: int
     postLen: int
     cgiKillTimeout: int
+    sigMask: int
     cgiPid: int
     errorPage: []str
     proxy: []HtProxy
     etag: str
     alarmAt: int
-    hupR: int
     method: str
 }
 
@@ -730,6 +726,12 @@ fn alarmWaitMs(g: &G): int {
     return left
 }
 
+// The reaction to a signal of the inbox: SIGHUP rereads the config (sighup_handler).
+fn onSignal(g: mut &G, sig: int) {
+    if sig == task.SIGHUP && g.parentPid == sys.getpid() { parseConf(mut &g, DEFAULT_PATH_HTTPD_CONF, SIGNALED_PARSE) }
+    if sig == task.SIGALRM { sigalrmHandler(mut &g) }
+}
+
 // sigalrm_handler: timed out reading headers, POSTDATA, or CGI runs too long
 fn sigalrmHandler(g: mut &G): never {
     g.alarmAt = -1
@@ -752,11 +754,14 @@ fn sigalrmHandler(g: mut &G): never {
 // A safe_read of stdin that honours the alarm.
 fn readStdin(g: mut &G): int {
     while true {
-        if g.alarmAt >= 0 {
-            let pr = sys.pollN(&[0], &[sys.POLLIN], alarmWaitMs(&g))
-            if pr.rc == 0 { sigalrmHandler(mut &g) }
-            if pr.rc < 0 { continue }
+        var rv: []int = [0]
+        let pr = poll_wait.pollWait(&[0], &[sys.POLLIN], alarmWaitMs(&g), g.sigMask, mut &rv)
+        if pr.sig != 0 {
+            onSignal(mut &g, pr.sig)
+            continue
         }
+        if pr.rc == 0 && g.alarmAt >= 0 { sigalrmHandler(mut &g) }
+        if pr.rc < 0 { continue }
         return sys.safeRead(0, mut &g.hdrBuf, SIZEOF_HDR_BUF)
     }
     return -1
@@ -837,13 +842,15 @@ fn cgiIoLoopAndExit(g: mut &G, fromCgiRd: int, toCgiWrIn: int): never {
             fds = [pfd0, fromCgiRd]
             ev = [sys.POLLIN, sys.POLLIN]
         }
-        let pr = sys.pollN(&fds, &ev, alarmWaitMs(&g))
-        if pr.rc == 0 { sigalrmHandler(mut &g) }
-        if pr.rc < 0 {
-            if sys.errno() == sys.EINTR { continue }
-            sendEofAndExit(&g)
+        var rv: []int = array(len(fds), 0)
+        let pr = poll_wait.pollWait(&fds, &ev, alarmWaitMs(&g), g.sigMask, mut &rv)
+        if pr.sig != 0 {
+            onSignal(mut &g, pr.sig)
+            continue
         }
-        if len(fds) > 2 && pr.revents[2] != 0 {
+        if pr.rc == 0 { sigalrmHandler(mut &g) }
+        if pr.rc < 0 { sendEofAndExit(&g) }
+        if len(fds) > 2 && rv[2] != 0 {
             // hdr_cnt > 0 here due to the way poll() called. Have data from peer and can write to CGI
             let count = sys.safeWrite(toCgiWr, &g.hdrBuf[g.hdrPtr..g.hdrPtr + g.hdrCnt], g.hdrCnt)
             if count > 0 {
@@ -854,7 +861,7 @@ fn cgiIoLoopAndExit(g: mut &G, fromCgiRd: int, toCgiWrIn: int): never {
                 g.hdrCnt = 0
                 g.postLen = 0
             }
-        } else if pr.revents[0] != 0 {
+        } else if rv[0] != 0 {
             // G.POST_len > 0 && hdr_cnt == 0 here. We expect data, prev data portion is eaten by CGI
             // and there *is* POSTDATA to read from the peer
             let count = sys.safeRead(0, mut &g.hdrBuf, SIZEOF_HDR_BUF)
@@ -868,7 +875,7 @@ fn cgiIoLoopAndExit(g: mut &G, fromCgiRd: int, toCgiWrIn: int): never {
             }
         }
 
-        if pr.revents[1] != 0 {
+        if rv[1] != 0 {
             // There is something to read from CGI. Still buffering CGI output?
             var count = 0
             var toWrite: []byte = []
@@ -1041,8 +1048,8 @@ fn sendCgiAndExit(g: mut &G, urlIn: &str, origUri: &str, request: &str): never {
                 if g.scriptIdx >= 0 { bb.errorMsg("exec:" + argv[0] + " " + argv[1]) } else { bb.errorMsg("exec:" + argv[0] + " (null)") }
             }
             // Restore default signal dispositions for CGI process
-            sys.signalDisp(sys.SIGCHLD, sys.SIG_DFL)   // SIGNALS: the C does default SIGCHLD in the CGI child
-            sys.signalDisp(sys.SIGPIPE, sys.SIG_DFL)   // SIGNALS: the C does default SIGPIPE in the CGI child
+            proc.prepareExec()
+            for sg in [task.SIGHUP, task.SIGALRM, task.SIGCHLD, task.SIGPIPE] { task.defaultAction(sg) }
             sys.execv(&argv[0], &argv)
             if g.verbose != 0 { bb.perrorMsg("can't execute '" + argv[0] + "'") }
         }
@@ -1729,17 +1736,10 @@ fn miniHttpd(g: mut &G, serverSocket: int): never {
         // Wait for connections...
         var ready = false
         while !ready {
-            let pr = sys.pollN(&[0, g.hupR], &[sys.POLLIN, sys.POLLIN], -1)
-            if HUP_FLAG || (pr.rc > 0 && pr.revents[1] != 0) {
-                HUP_FLAG = false
-                var b: []byte = array(64, byte(0))
-                while sys.read(g.hupR, mut &b, 64) > 0 {}
-                if g.parentPid == sys.getpid() {
-                    let sv = sys.errno()
-                    parseConf(mut &g, DEFAULT_PATH_HTTPD_CONF, SIGNALED_PARSE)
-                }
-            }
-            if pr.rc > 0 && pr.revents[0] != 0 { ready = true }
+            var rv: []int = [0]
+            let pr = poll_wait.pollWait(&[0], &[sys.POLLIN], -1, g.sigMask, mut &rv)
+            if pr.sig != 0 { onSignal(mut &g, pr.sig) }
+            if pr.rc > 0 && rv[0] != 0 { ready = true }
         }
         let a = sys.accept(0, xconnect.LSA_SIZEOF_SA)
         let n = a.rc
@@ -1752,7 +1752,6 @@ fn miniHttpd(g: mut &G, serverSocket: int): never {
             // child
             xio.xmoveFd(n, 0)
             xio.xdup2(0, 1)
-            sys.close(g.hupR)
             handleIncomingAndExit(mut &g, &fromAddr)
         }
         // parent, or fork failed
@@ -1762,6 +1761,8 @@ fn miniHttpd(g: mut &G, serverSocket: int): never {
 
 // mini_httpd_inetd: process a HTTP connection on stdin/out.
 fn miniHttpdInetd(g: mut &G): never {
+    let inbox = task.signals(&[task.SIGALRM])        // signal(SIGALRM, sigalrm_handler)
+    g.sigMask = inbox.mask()
     var fromAddr = xconnect.newLsa(xconnect.LSA_SIZEOF_SA)
     // NB: can fail if user runs it by hand and types in http cmds
     match xconnect.getPeerLsa(0) {
@@ -1791,8 +1792,8 @@ pub fn main(argv: []str): int {
         hasOptConfig: false, homeHttpd: "", indexPage: "index.html", foundMimeType: "", hasMime: false, foundMoved: "", hasMoved: false,
         ipAD: [], parentPid: 0, childrenFd: -1, connLimit: 256, fileSize: -1, rangeStart: -1, rangeEnd: 0, rangeLen: 0,
         realm: "Web Server Authentication", remoteuser: "", hasRemoteuser: false, auth: [], mimeA: [], scriptI: [], scriptIdx: -2,
-        hdrBuf: array(SIZEOF_HDR_BUF, byte(0)), hdrPtr: 0, hdrCnt: 0, postLen: 0, cgiKillTimeout: 0, cgiPid: 0,
-        errorPage: array(12, ""), proxy: [], etag: "", alarmAt: -1, hupR: -1, method: ""}
+        hdrBuf: array(SIZEOF_HDR_BUF, byte(0)), hdrPtr: 0, hdrCnt: 0, postLen: 0, cgiKillTimeout: 0, sigMask: 0, cgiPid: 0,
+        errorPage: array(12, ""), proxy: [], etag: "", alarmAt: -1, method: ""}
     g.homeHttpd = match sys.getcwd() { Some(s) { s } None { "" } }
     // We do not "absolutize" path given by -h (home) opt.
     let o = getopt.getopt32(&args, "^c:d:h:e:r:m:u:p:M:+K:+ifv\0vv:if")
@@ -1831,7 +1832,7 @@ pub fn main(argv: []str): int {
         g.parentPid = sys.getpid()
         g.childrenFd = sys.open("/proc/self/task/" + g.parentPid.toStr() + "/children", sys.O_RDONLY | sys.O_CLOEXEC)
         // Make it unnecessary to wait for children
-        sys.signalDisp(sys.SIGCHLD, sys.SIG_IGN)   // SIGNALS: the C does ignore SIGCHLD (no zombies)
+        task.ignore(task.SIGCHLD)                  // no zombies
         serverSocket = openServer(&g)
         // drop privileges
         if o.on('u') {
@@ -1845,18 +1846,16 @@ pub fn main(argv: []str): int {
     parseConf(mut &g, DEFAULT_PATH_HTTPD_CONF, FIRST_PARSE)
 
     // If CGI dies, we still want to correctly finish reading its output and send it to the peer. So please no SIGPIPEs!
-    sys.signalDisp(sys.SIGPIPE, sys.SIG_IGN)   // SIGNALS: the C does ignore SIGPIPE
+    task.ignore(task.SIGPIPE)
     bb.setRetval(0)         // xfunc_error_retval = 0
     if o.on('i') {
-        sys.signalDisp(sys.SIGPIPE, sys.SIG_IGN)   // SIGNALS: the C does ignore SIGPIPE
+        task.ignore(task.SIGPIPE)
         miniHttpdInetd(mut &g)
     }
-    let hp = sys.pipe().unwrap()
-    g.hupR = hp.r
-    HUP_PIPE_W = hp.w
-    xconnect.ndelayOn(hp.r)
-    xconnect.ndelayOn(hp.w)
-    httpdSignal(i32(sys.SIGHUP), onHup)   // SIGNALS: the C does handler for SIGHUP (reread the config)
     if !o.on('f') { vfork_daemon_rexec.daemonize(0) }       // don't change current directory
+    // signal(SIGHUP, sighup_handler): an inbox (after daemonizing, which forks)
+    // signal(SIGALRM, sigalrm_handler) too, in mini_httpd and mini_httpd_inetd
+    let inbox = task.signals(&[task.SIGHUP, task.SIGALRM])
+    g.sigMask = inbox.mask()
     miniHttpd(mut &g, serverSocket)
 }

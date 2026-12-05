@@ -2,9 +2,10 @@
 // the built-in echo, discard, chargen, time and daytime services, no RPC, IPv6 on.
 //
 // The C code runs its signal handlers asynchronously and blocks the signals while it edits
-// the service table. Here the handlers only record the signal and write a byte to a
-// self-pipe; the main loop polls the pipe together with the listening sockets and does the
-// work of the handlers itself, so nothing needs blocking. The log goes to syslog in the C
+// the service table. Here SIGHUP and SIGCHLD are messages in an inbox (task.signals), SIGTERM
+// and SIGINT cancel the program (task.cancelOn) and the alarm that retries the network setup
+// is a deadline of the poll; the main loop waits with io.poll for the listening sockets and
+// the inbox and does the work of the handlers itself, so nothing needs blocking. The log goes to syslog in the C
 // code unless -e is given; there is no syslog here, so without -e the messages are dropped.
 // applet: inetd
 
@@ -15,13 +16,14 @@ import "../libbb/change_identity"
 import "../libbb/getopt"
 import "../libbb/num"
 import "../libbb/parse_config"
+import "../libbb/poll_wait"
 import "../libbb/sys"
 import "../libbb/time"
 import "../libbb/vfork_daemon_rexec"
 import "../libbb/xconnect"
 import "../libbb/xio"
-
-extern "c" fn inetdSignal(sig: i32, h: extern fn(i32)): ptr as "signal"
+import "proc"
+import "task"
 
 const CNT_INTERVAL: int = 60        // servers in CNT_INTERVAL sec.
 const RETRYTIME: int = 60           // retry after bind or server fail
@@ -30,30 +32,6 @@ const LINE_SIZE: int = 256
 const SOCK_RDM: int = 4
 const SOCK_SEQPACKET: int = 5
 const LINESIZ: int = 72
-
-var CHLD_FLAG: bool = false
-var HUP_FLAG: bool = false
-var ALRM_FLAG: bool = false
-var TERM_FLAG: bool = false
-var PIPE_W: int = -1
-
-fn wake() { sys.writeStr(PIPE_W, "x") }
-fn onChld(sig: i32) {
-    CHLD_FLAG = true
-    wake()
-}
-fn onHup(sig: i32) {
-    HUP_FLAG = true
-    wake()
-}
-fn onAlrm(sig: i32) {
-    ALRM_FLAG = true
-    wake()
-}
-fn onTerm(sig: i32) {
-    TERM_FLAG = true
-    wake()
-}
 
 // The built-in services: name, whether the stream function runs in a forked child.
 const B_ECHO: int = 0
@@ -93,11 +71,11 @@ type G = record {
     queuelen: int
     maxConcurrency: int
     alarmArmed: bool
+    alarmAtMs: int
     realUid: int
     configFilename: str
     defaultLocalHostname: str
-    pipeR: int
-    savedPipe: int
+    sigMask: int
     ringPos: int
     ringInit: bool
 }
@@ -111,7 +89,7 @@ fn copyServ(s: &Serv): Serv {
 
 fn maybeClose(fd: int) { if fd >= 0 { sys.close(fd) } }
 
-fn sleep1() { sys.nanosleep(1, 0) }
+fn sleep1() { match task.sleep(1000) { Ok(_) {} Err(_) {} } }
 
 fn sockaddrSize(family: int): int {
     if family == sys.AF_UNIX { return 110 }
@@ -122,7 +100,7 @@ fn sockaddrSize(family: int): int {
 fn rearmAlarm(g: mut &G) {
     if !g.alarmArmed {
         g.alarmArmed = true
-        sys.alarm(RETRYTIME)
+        g.alarmAtMs = time.monotonicMs() + RETRYTIME * 1000
     }
 }
 
@@ -497,37 +475,13 @@ fn cleanUpAndExit(g: &G): never {
     sys.exitNow(0)
 }
 
-fn processSignals(g: mut &G) {
-    if TERM_FLAG { cleanUpAndExit(&g) }
-    var b: []byte = array(64, byte(0))
-    while sys.read(g.pipeR, mut &b, 64) > 0 {}
-    if ALRM_FLAG {
-        ALRM_FLAG = false
-        retryNetworkSetup(mut &g)
-    }
-    if HUP_FLAG {
-        HUP_FLAG = false
-        rereadConfig(mut &g)
-    }
-    if CHLD_FLAG {
-        CHLD_FLAG = false
-        reapChild(mut &g)
-    }
+// The work of the handlers of the C code, for a signal of the inbox.
+fn onSignal(g: mut &G, sig: int) {
+    if sig == task.SIGHUP { rereadConfig(mut &g) }
+    if sig == task.SIGCHLD { reapChild(mut &g) }
 }
 
 // ------------------------------------------------------------------------------ the built-in services
-
-const DAYS: []str = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
-const MONTHS: []str = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-
-fn two(n: int): str { return if n < 10 { "0" + n.toStr() } else { n.toStr() } }
-
-// "%.24s" of ctime(&t)
-fn ctime24(t: int): str {
-    let tm = sys.localtime(t)
-    let mday = if tm.mday < 10 { " " + tm.mday.toStr() } else { tm.mday.toStr() }
-    return DAYS[tm.wday] + " " + MONTHS[tm.mon] + " " + mday + " " + two(tm.hour) + ":" + two(tm.min) + ":" + two(tm.sec) + " " + (tm.year + 1900).toStr()
-}
 
 fn machtime(): []byte {
     let v = (sys.time() + 2208988800) & 0xffffffff
@@ -578,7 +532,7 @@ fn builtinStream(g: &G, b: int, s: int) {
         let r = machtime()
         sys.fullWrite(s, &r, 4)
     } else if b == B_DAYTIME {
-        sys.writeStr(s, ctime24(sys.time()) + "\r\n")
+        sys.writeStr(s, time.ctime24(sys.time()) + "\r\n")
     }
 }
 
@@ -613,7 +567,7 @@ fn builtinDgram(g: mut &G, b: int, s: int, saLen: int) {
         var line: []byte = array(LINE_SIZE, byte(0))
         let r = sys.recvfrom(s, mut &line, LINE_SIZE, sys.MSG_DONTWAIT, saLen)
         if r.rc < 0 { return }
-        let msg = ctime24(sys.time()) + "\r\n"
+        let msg = time.ctime24(sys.time()) + "\r\n"
         sys.sendto(s, msg.bytes(), len(msg), 0, &r.sa, r.len)
     }
 }
@@ -683,7 +637,8 @@ fn childExec(g: &G, i: int, ctrl: int, newUdpFd: int): never {
     for k in 0..len(g.servs) {
         if g.servs[k].fd != ctrl { maybeClose(g.servs[k].fd) }
     }
-    sys.signalDisp(sys.SIGPIPE, g.savedPipe)
+    proc.prepareExec()
+    for sg in [task.SIGHUP, task.SIGINT, task.SIGTERM, task.SIGCHLD, task.SIGPIPE] { task.defaultAction(sg) }
     sys.execvp(sep.program, &sep.argv)
     bb.perrorMsg("can't execute '" + sep.program + "'")
     doExit1(sep.socktype)
@@ -693,8 +648,8 @@ fn childExec(g: &G, i: int, ctrl: int, newUdpFd: int): never {
 
 pub fn main(argvIn: []str): int {
     var args = argvIn
-    var g = G{servs: [], queuelen: 128, maxConcurrency: 0, alarmArmed: false, realUid: 0, configFilename: "/etc/inetd.conf",
-        defaultLocalHostname: "*", pipeR: -1, savedPipe: 0, ringPos: 0, ringInit: false}
+    var g = G{servs: [], queuelen: 128, maxConcurrency: 0, alarmArmed: false, alarmAtMs: 0, realUid: 0, configFilename: "/etc/inetd.conf",
+        defaultLocalHostname: "*", sigMask: 0, ringPos: 0, ringInit: false}
     g.realUid = sys.getuid()
     var haveConfig = true
     if g.realUid != 0 { haveConfig = false }       // run by non-root user
@@ -728,44 +683,45 @@ pub fn main(argvIn: []str): int {
 
     writePidfile()
 
-    let pp = sys.pipe().unwrap()
-    g.pipeR = pp.r
-    PIPE_W = pp.w
-    xconnect.ndelayOn(pp.r)
-    xconnect.ndelayOn(pp.w)
-    xconnect.closeOnExecOn(pp.r)
-    xconnect.closeOnExecOn(pp.w)
-    inetdSignal(i32(sys.SIGALRM), onAlrm)   // SIGNALS: the C does handler for SIGALRM (retry network setup)
-    inetdSignal(i32(sys.SIGHUP), onHup)   // SIGNALS: the C does handler for SIGHUP (reread the config)
-    inetdSignal(i32(sys.SIGCHLD), onChld)   // SIGNALS: the C does handler for SIGCHLD (reap children)
-    inetdSignal(i32(sys.SIGTERM), onTerm)   // SIGNALS: the C does handler for SIGTERM (clean up and exit)
-    inetdSignal(i32(sys.SIGINT), onTerm)   // SIGNALS: the C does handler for SIGINT (clean up and exit)
-    g.savedPipe = sys.signalDisp(sys.SIGPIPE, sys.SIG_IGN)   // SIGNALS: the C does ignore SIGPIPE
+    // SIGHUP rereads the config, SIGCHLD reaps (an inbox); SIGTERM and SIGINT clean up and exit (cancellation)
+    let inbox = task.signals(&[task.SIGHUP, task.SIGCHLD])
+    g.sigMask = inbox.mask()
+    task.cancelOn(&[task.SIGTERM, task.SIGINT])
+    task.ignore(task.SIGPIPE)
 
     rereadConfig(mut &g)        // load config from file
 
     while true {
-        processSignals(mut &g)
-        var fds: []int = [g.pipeR]
-        var ev: []int = [sys.POLLIN]
+        var fds: []int = []
+        var ev: []int = []
         for i in 0..len(g.servs) {
             if g.servs[i].fd >= 0 && g.servs[i].inSet {
                 append(mut &fds, g.servs[i].fd)
                 append(mut &ev, sys.POLLIN)
             }
         }
-        // if there are no fds to wait on, we will block until signal wakes us up
-        let pr = sys.pollN(&fds, &ev, -1)
-        if pr.rc < 0 {
-            if sys.errno() != sys.EINTR {
-                bb.perrorMsg("select")
-                sleep1()
-            }
+        // if there are no fds to wait on, we will block until a signal wakes us up
+        var ms = -1
+        if g.alarmArmed {
+            ms = g.alarmAtMs - time.monotonicMs()
+            if ms < 0 { ms = 0 }
+        }
+        var rv: []int = array(len(fds), 0)
+        let pr = poll_wait.pollWait(&fds, &ev, ms, g.sigMask, mut &rv)
+        if pr.cancelled { cleanUpAndExit(&g) }
+        if pr.sig != 0 {
+            // a signal: handle it first, the sockets stay readable
+            onSignal(mut &g, pr.sig)
             continue
         }
-        if pr.revents[0] != 0 { continue }          // a signal: handle it first, the sockets stay readable
+        if g.alarmArmed && time.monotonicMs() >= g.alarmAtMs { retryNetworkSetup(mut &g) }        // SIGALRM
+        if pr.rc < 0 {
+            bb.perrorMsg("select")
+            sleep1()
+            continue
+        }
         var ready: []int = []
-        for k in 1..len(fds) { if pr.revents[k] != 0 { append(mut &ready, fds[k]) } }
+        for k in 0..len(fds) { if rv[k] != 0 { append(mut &ready, fds[k]) } }
 
         for i in 0..len(g.servs) {
             if g.servs[i].fd == -1 { continue }
