@@ -24,5 +24,6 @@
 | realpath | coreutils/realpath.c | 10/10 | 19/19 |  |
 | rm | coreutils/rm.c | 1/1 | 39/39 | 4/4 |
 | rmdir | coreutils/rmdir.c | 1/1 | 24/24 |  |
+| stat | coreutils/stat.c | n/a | 95/95 |  |
 | true | coreutils/true.c | 2/2 | 1/1 | |
 | unlink | coreutils/unlink.c | n/a | 10/10 |  |
