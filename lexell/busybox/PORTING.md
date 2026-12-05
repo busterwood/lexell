@@ -79,6 +79,12 @@ your report. Before writing a helper, check that no one has (grep
 
 ## Rules that bite
 
+- **Narrowing.** C silently truncates when a wider value lands in a narrower
+  type (`key_t key = xstrtoul(..)`, `int x = some_long`, `(unsigned char)c`);
+  Lexell's `i32(x)`, `byte(x)` trap with "conversion out of range". Where the
+  C narrows, narrow the same way first (e.g. `x & 0xFFFFFFFF`, then subtract
+  `0x100000000` if bit 31 is set, for a signed 32-bit type) and add a case
+  with a value that has the high bit set.
 - **Output.** Never `println`/`print`/`eprintln` in applets: use `bb.out*`
   for stdout (it keeps order with `bb.outBytes`, is line-buffered on a tty),
   `bb.errorMsg*`/`bb.perrorMsg*` for errors (they flush stdout first, then
@@ -148,6 +154,26 @@ An applet is done when all three pass. Leave no case failing; if the port
 cannot match something (for example an output that depends on a kernel
 feature the case cannot control), mark that case `[skip]` with the reason in
 its title, and list it in your report.
+
+## Signals
+
+Read SIGNALS.md. In short: no `extern fn` signal handlers (they run Lexell
+code asynchronously); mark every place the C installs a handler with
+`// SIGNALS: <what the C does>` and keep the reaction in one function; the
+runtime is getting signals as cancellation, completions and an inbox
+(design/signals.md on main), and the applets move to it after the `top`
+pilot.
+
+## Sharing the machine
+
+Several agents and other work share one 16-core machine. difftest and
+tmuxtest at `-j 2` at most, only the applets you are working on; the full
+`gate.sh` once at the end (it takes an exclusive lock: one gate at a
+time). Builds and ad-hoc runs go under `flock -s ~/tpch/.bench.lock nice -n
+10 ...`. Kill every server, loop and background process an ad-hoc command
+starts, and put `timeout` on anything that could hang. No case may create
+more than ~100 MB of real data or read /dev/zero, /dev/urandom or `yes`
+without a bound.
 
 ## Commits
 

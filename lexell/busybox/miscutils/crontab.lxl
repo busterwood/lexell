@@ -1,0 +1,137 @@
+// crontab: maintain crontab files for individual users. A port of miscutils/crontab.c.
+// applet: crontab
+
+import "../coreutils/cat"
+import "../libbb/bb"
+import "../libbb/bb_pwd"
+import "../libbb/executable"
+import "../libbb/getopt"
+import "../libbb/sys"
+import "../libbb/sys_util"
+import "../libbb/vfork_daemon_rexec"
+import "../libbb/xio"
+
+const OPT_u: int = 1
+const OPT_c: int = 2
+const OPT_l: int = 4
+const OPT_e: int = 8
+const OPT_r: int = 16
+const OPT_ler: int = 28
+
+const CRONUPDATE: str = "cron.update"
+
+fn editFile(pas: &bb_pwd.Passwd, file: &str) {
+    bb.flushAll()
+    let pid = sys.fork()
+    if pid < 0 { bb.perrorMsgAndDie("vfork") }
+    if pid != 0 {
+        // parent
+        vfork_daemon_rexec.wait4pid(pid)
+        return
+    }
+    // CHILD - change user and run editor
+    sys_util.changeIdentity(&pas.name, pas.uid, pas.gid)
+    sys_util.setupEnvironment(&pas.shell, sys_util.SETUP_ENV_CHANGEENV | sys_util.SETUP_ENV_TO_TMP | sys_util.SETUP_ENV_CHDIR, &pas.name, pas.uid, &pas.dir)
+    var ptr = "vi"
+    match sys.getenv("VISUAL") {
+        Some(v) { ptr = v.clone() }
+        None {
+            match sys.getenv("EDITOR") {
+                Some(e) { ptr = e.clone() }
+                None {}
+            }
+        }
+    }
+    sys.execvp(&ptr, &[ptr.clone(), file.clone()])
+    bb.perrorMsgAndDie("can't execute '" + ptr + "'")
+}
+
+pub fn main(argv: []str): int {
+    sys_util.requireSuid()
+    var crontabDir = "/var/spool/cron/crontabs"
+    // file [opts]     Replace crontab from file
+    // - [opts]        Replace crontab from stdin
+    // -u user         User
+    // -c dir          Crontab directory
+    // -l              List crontab for user
+    // -e              Edit crontab for user
+    // -r              Delete crontab for user
+    let o = getopt.getopt32(&argv, "^u:c:lerd\0?1:dr")       // max one arg; -d implies -r
+    var optLer = o.flags
+    if sys_util.sanitizeEnvIfSuid() {
+        // Run by non-root
+        if optLer & (OPT_u | OPT_c) != 0 { bb.errorMsgAndDie("you must be root") }
+    }
+    if optLer & OPT_c != 0 { crontabDir = o.arg('c').clone() }
+    var pas: bb_pwd.Passwd = bb_pwd.xgetpwuid(sys.getuid())
+    if optLer & OPT_u != 0 { pas = bb_pwd.xgetpwnam(&o.arg('u')) }
+    // From now on, keep only -l, -e, -r bits
+    optLer = optLer & OPT_ler
+    if (optLer - 1) & optLer != 0 { bb.showUsage() }      // more than one bit set?
+    // Read replacement file under user's UID/GID/group vector
+    var srcFd = 0
+    if optLer == 0 {       // Replace?
+        if len(o.argv) == 0 { bb.showUsage() }
+        if o.argv[0] != "-" {
+            srcFd = sys_util.xopenAsUidGid(&o.argv[0], sys.O_RDONLY, pas.uid, pas.gid)
+        }
+    }
+    // cd to our crontab directory
+    if sys.chdir(&crontabDir) != 0 { bb.perrorMsgAndDie("can't change directory to '" + crontabDir + "'") }
+    var tmpFname = ""
+    // Handle requested operation
+    if optLer == OPT_l {          // List
+        return cat.bbCat(&[pas.name.clone()])
+    }
+    if optLer == OPT_e || optLer == 0 {
+        if optLer == OPT_e {       // Edit
+            tmpFname = crontabDir + "." + sys.getpid().toStr()
+            // No O_EXCL: we don't want to be stuck if earlier crontabs were killed
+            srcFd = xio.xopen3(&tmpFname, sys.O_RDWR | sys.O_CREAT | sys.O_TRUNC, 384)
+            sys.fchown(srcFd, pas.uid, pas.gid)
+            let fd = sys.open(&pas.name, sys.O_RDONLY)
+            if fd >= 0 {
+                xio.copyfdEof(fd, srcFd)
+                sys.close(fd)
+                xio.xlseek(srcFd, 0, 0)
+            }
+            sys.close(srcFd)
+            editFile(&pas, &tmpFname)
+            // The src_fd needs to be reopened to handle editors that save the buffer as a new file
+            srcFd = xio.xopen3(&tmpFname, sys.O_RDONLY, 384)
+        }
+        // Replace (no -l, -e, or -r were given)
+        let newFname = pas.name + ".new"
+        let fd = sys.open3(&newFname, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_APPEND, 384)
+        if fd >= 0 {
+            xio.copyfdEof(srcFd, fd)
+            sys.close(fd)
+            if sys.rename(&newFname, &pas.name) != 0 {
+                bb.perrorMsgAndDie("can't move '" + newFname + "' to '" + pas.name + "'")
+            }
+        } else {
+            bb.errorMsg("can't create " + crontabDir + "/" + newFname)
+        }
+        if len(tmpFname) > 0 { sys.unlink(&tmpFname) }
+    } else {
+        // case OPT_r: Delete
+        sys.unlink(&pas.name)
+    }
+    // Bump notification file. Handle window where crond picks file up before we can write our entry out.
+    var fd = -1
+    while true {
+        fd = sys.open3(CRONUPDATE, sys.O_WRONLY | sys.O_CREAT | sys.O_APPEND, 384)
+        if fd < 0 { break }
+        xio.xwriteStr(fd, pas.name + "\n")
+        match sys.fstat(fd) {
+            Some(st) {
+                if st.nlink != 0 { break }
+            }
+            None { break }
+        }
+        // file was deleted, maybe crond missed our notification
+        sys.close(fd)
+    }
+    if fd < 0 { bb.errorMsg("can't append to " + crontabDir + "/" + CRONUPDATE) }
+    return 0
+}

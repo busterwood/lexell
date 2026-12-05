@@ -23,13 +23,13 @@ bb chroot / /etc/passwd; echo "rc=$?"
 ## chroot program is a directory [root]
 bb chroot / /etc; echo "rc=$?"
 ## chroot default shell with SHELL [root]
-echo 'echo shell-ran' | SHELL=/bin/sh bb chroot /; echo "rc=$?"
+echo 'echo shell-ran' | SHELL=/bin/sh bb chroot / 2>&1 | sed -E 's/process group \([0-9]+\)/process group (PID)/'; echo "rc=${PIPESTATUS[1]}"
 ## chroot default shell with SHELL missing [root]
 SHELL=/nonexistent-shell bb chroot / < /dev/null; echo "rc=$?"
 ## chroot default shell empty SHELL [root]
-echo 'echo shell-ran' | SHELL= bb chroot /; echo "rc=$?"
+echo 'echo shell-ran' | SHELL= bb chroot / 2>&1 | sed -E 's/process group \([0-9]+\)/process group (PID)/'; echo "rc=${PIPESTATUS[1]}"
 ## chroot default shell unset SHELL [root]
-(unset SHELL; echo 'echo shell-ran' | bb chroot / 2>&1 | head -3); echo done
+(unset SHELL; echo 'echo shell-ran' | bb chroot / 2>&1 | head -3 | sed -E 's/process group \([0-9]+\)/process group (PID)/'); echo done
 ## chroot with -- program [root]
 bb chroot / -- /bin/true; echo "rc=$?"
 ## chroot option as program [root]

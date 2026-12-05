@@ -1,0 +1,766 @@
+// dump: the format-driven dumper behind hexdump, hd and xxd. A port of
+// libbb/dump.c (based on util-linux 2.11l). The od applet does not use it:
+// BusyBox's od is the coreutils-5.2.1 one (od_bloaty), ported on its own.
+//
+// Quirk kept from BusyBox: rewrite() links only the first print unit of each
+// format unit (the C code never sets pr->nextpr), so a format unit such as
+// "%02x %02x" prints its first conversion only.
+
+import "math"
+import "./bb"
+import "./cfmt"
+import "./num"
+import "./process_escape_sequence"
+import "./sys"
+import "./xio"
+
+const F_IGNORE: int = 0x01        // %_A
+const F_SETREP: int = 0x02        // rep count set, not default
+const F_ADDRESS: int = 0x001      // print offset
+const F_BPAD: int = 0x002         // blank pad
+const F_C: int = 0x004            // %_c
+const F_CHAR: int = 0x008         // %c
+const F_DBL: int = 0x010          // %[EefGf]
+const F_INT: int = 0x020          // %[di]
+const F_P: int = 0x040            // %_p
+const F_STR: int = 0x080          // %s
+const F_U: int = 0x100            // %_u
+const F_UINT: int = 0x200         // %[ouXx]
+const F_TEXT: int = 0x400         // no conversions
+
+// -v values
+pub const ALL: int = 0
+pub const DUP: int = 1
+pub const FIRST: int = 2
+pub const WAIT: int = 3
+
+const DOT_FLAGS_WIDTH_CHARS: str = ".#-+ 0123456789"
+const INT_CONVS: str = "diouxX"
+const FLOAT_CONVS: str = "eEfgG"
+const CONV_CHARS: str = "cdiouxXeEfgG"
+const CONV_SIZES: []int = [1, 4, 4, 4, 4, 4, 4, 8, 8, 8, 8, 8]
+
+type PR = record {
+    flags: int
+    bcnt: int
+    cpos: int           // index of the conversion character in fmt
+    fmt: str
+    nospace: int        // index of a trailing whitespace character, or -1
+}
+
+type FU = record {
+    flags: int
+    reps: int
+    bcnt: int
+    fmt: str
+    prs: []PR           // at most one (see the module comment)
+}
+
+type FS = record {
+    bcnt: int
+    fus: []FU
+}
+
+pub type Dumper = record {
+    pub dumpSkip: int           // bytes to skip
+    pub dumpLength: int         // max bytes to read
+    pub vflag: int
+    pub xxdEofstring: Option[str]
+    pub xxdDisplayoff: int
+    pub address: int            // address/offset in stream
+    fss: []FS
+    endfs: int                  // the format unit of %_A: fs and fu indexes, -1 if none
+    endfu: int
+    savaddress: int
+    eaddress: int
+    blocksize: int
+    exitval: int
+    names: []str
+    pos: int
+    nextDone: bool
+    ateof: bool
+    inited: bool
+    curp: []byte
+    savp: []byte
+    file: xio.File
+}
+
+pub fn allocDumper(): Dumper {
+    return Dumper{dumpSkip: 0, dumpLength: -1, vflag: FIRST, xxdEofstring: None, xxdDisplayoff: 0,
+        address: 0, fss: [], endfs: -1, endfu: -1, savaddress: 0, eaddress: 0, blocksize: 0, exitval: 0,
+        names: [], pos: 0, nextDone: false, ateof: true, inited: false, curp: [], savp: [],
+        file: xio.fdopen(0)}
+}
+
+fn toBytes(s: &str): []byte {
+    var b: []byte = withCapacity(len(s))
+    for c in s.bytes() { append(mut &b, c) }
+    return b
+}
+
+fn at(s: &str, i: int): int {
+    if i >= 0 && i < len(s) { return int(s[i]) }
+    return 0
+}
+fn isDigitC(c: int): bool { return c >= int('0') && c <= int('9') }
+fn isSpaceC(c: int): bool { return c == int(' ') || (c >= 9 && c <= 13) }
+// strchr(set, c) != NULL, except that the terminating NUL does not match.
+fn inSet(set: &str, c: int): bool {
+    if c == 0 { return false }
+    for i in 0..len(set) { if int(set[i]) == c { return true } }
+    return false
+}
+fn skipWs(s: &str, p: int): int {
+    var q = p
+    while q < len(s) && isSpaceC(int(s[q])) { q += 1 }
+    return q
+}
+fn isPrintAscii(c: int): bool { return c >= 32 && c < 127 }
+
+// ---------------------------------------------------------------- bb_dump_size
+
+fn dumpSize(fs: &FS): int {
+    var curSize = 0
+    for fu in &fs.fus {
+        if fu.bcnt != 0 {
+            curSize += fu.bcnt * fu.reps
+            continue
+        }
+        var bcnt = 0
+        var prec = 0
+        let fmt: &str = &fu.fmt
+        var f = 0
+        while f < len(fmt) {
+            if fmt[f] != '%' {
+                f += 1
+                continue
+            }
+            // skip any special chars -- save precision in case it's a %s format.
+            f += 1
+            while inSet(&DOT_FLAGS_WIDTH_CHARS[1..], at(fmt, f)) { f += 1 }
+            if at(fmt, f) == int('.') {
+                f += 1
+                if isDigitC(at(fmt, f)) {
+                    prec = num.atoi(&fmt[f..])
+                    f += 1
+                    while isDigitC(at(fmt, f)) { f += 1 }
+                }
+            }
+            let c = at(fmt, f)
+            var k = -1
+            if c != 0 {
+                for i in 0..len(CONV_CHARS) { if int(CONV_CHARS[i]) == c { k = i; break } }
+            }
+            if k < 0 {
+                if c == int('s') { bcnt += prec }
+                if c == int('_') {
+                    f += 1
+                    let d = at(fmt, f)
+                    if d == int('c') || d == int('p') || d == int('u') { bcnt += 1 }
+                }
+            } else {
+                bcnt += CONV_SIZES[k]
+            }
+            // the for loop's ++fmt
+            f += 1
+        }
+        curSize += bcnt * fu.reps
+    }
+    return curSize
+}
+
+// ---------------------------------------------------------------- rewrite
+
+fn badConv(fb: &[byte], p1: int): never {
+    bb.errorMsgAndDie("bad conversion character %" + strFromBytes(&fb[p1..]))
+}
+
+fn rewrite(d: mut &Dumper, fsi: int) {
+    let nfu = len(d.fss[fsi].fus)
+    for fi in 0..nfu {
+        var fb: []byte = toBytes(&d.fss[fsi].fus[fi].fmt)
+        var fuBcnt = d.fss[fsi].fus[fi].bcnt
+        var fuFlags = d.fss[fsi].fus[fi].flags
+        var prs: []PR = []
+        var nconv = 0
+        var fmtp = 0
+        // break each format unit into print units; each conversion character gets its own.
+        while fmtp < len(fb) {
+            var pr = PR{flags: 0, bcnt: 0, cpos: 0, fmt: "", nospace: -1}
+            let isFirst = len(prs) == 0
+            // skip preceding text and up to the next % sign
+            var p1 = -1
+            for i in fmtp..len(fb) { if fb[i] == '%' { p1 = i; break } }
+            if p1 < 0 {
+                // only text in the string
+                pr.fmt = strFromBytes(&fb[fmtp..])
+                pr.flags = F_TEXT
+                if isFirst { append(mut &prs, pr) }
+                break
+            }
+            // get precision for %s -- if have a byte count, don't need it.
+            var prec = -1
+            if fuBcnt != 0 {
+                // skip to conversion character
+                p1 += 1
+                while inSet(DOT_FLAGS_WIDTH_CHARS, atb(&fb, p1)) { p1 += 1 }
+            } else {
+                // skip any special chars, field width
+                p1 += 1
+                while inSet(&DOT_FLAGS_WIDTH_CHARS[1..], atb(&fb, p1)) { p1 += 1 }
+                if atb(&fb, p1) == int('.') {
+                    p1 += 1
+                    if isDigitC(atb(&fb, p1)) {
+                        prec = p1
+                        p1 += 1
+                        while isDigitC(atb(&fb, p1)) { p1 += 1 }
+                    }
+                }
+            }
+            var p2 = p1 + 1       // set end pointer
+            // figure out the byte count for each conversion; rewrite the format as
+            // necessary, set up blank-padding for end of data.
+            var bcs: []int = []   // byte_count_str
+            var wantBytes = false
+            let c0 = atb(&fb, p1)
+            if c0 == int('c') {
+                pr.flags = F_CHAR
+                bcs = [1]
+                wantBytes = true
+            } else if c0 == int('l') || inSet(INT_CONVS, c0) {
+                if c0 == int('l') {            // %ld etc
+                    p2 += 1
+                    p1 += 1
+                    if atb(&fb, p1) == int('l') {     // %lld etc
+                        p2 += 1
+                        p1 += 1
+                    }
+                }
+                var e = -1
+                let cc = atb(&fb, p1)
+                if cc != 0 { for i in 0..len(INT_CONVS) { if int(INT_CONVS[i]) == cc { e = i; break } } }
+                if e < 0 { badConv(&fb, p1) }
+                pr.flags = F_INT
+                bcs = [8, 4, 2, 1]
+                if e > 1 {                      // not d or i?
+                    pr.flags = F_UINT
+                    bcs = [4, 2, 1]
+                }
+                wantBytes = true
+            } else if inSet(FLOAT_CONVS, c0) {   // floating point
+                pr.flags = F_DBL
+                bcs = [8, 4]
+                wantBytes = true
+            } else if c0 == int('s') {
+                pr.flags = F_STR
+                pr.bcnt = fuBcnt
+                if fuBcnt == 0 {
+                    if prec < 0 { bb.errorMsgAndDie("%s needs precision or byte count") }
+                    pr.bcnt = num.atoi(&strFromBytes(&fb[prec..]))
+                }
+            } else if c0 == int('_') {
+                p2 += 1          // move past a in "%_a"
+                let k = atb(&fb, p1 + 1)
+                if k == int('A') || k == int('a') {
+                    if k == int('A') {          // %_A[dox]: print address and the end
+                        d.endfs = fsi
+                        d.endfu = fi
+                        fuFlags = fuFlags | F_IGNORE
+                    }
+                    // %_a[dox]: current address
+                    pr.flags = F_ADDRESS
+                    p2 += 1          // move past x in "%_ax"
+                    let m = atb(&fb, p1 + 2)
+                    if m != int('d') && m != int('o') && m != int('x') { badConv(&fb, p1) }
+                    fb[p1] = 'l'
+                    fb[p1 + 1] = 'l'
+                    p1 += 2
+                } else if k == int('c') {       // %_c: chars, \ooo, \n \r \t etc
+                    pr.flags = F_C
+                    bcs = [1]
+                    wantBytes = true
+                } else if k == int('p') {       // %_p: chars, dots for nonprintable
+                    pr.flags = F_P
+                    fb[p1] = 'c'
+                    bcs = [1]
+                    wantBytes = true
+                } else if k == int('u') {       // %_u: chars, 'nul', 'esc' etc for nonprintable
+                    pr.flags = F_U
+                    bcs = [1]
+                    wantBytes = true
+                } else {
+                    badConv(&fb, p1)
+                }
+            } else {
+                badConv(&fb, p1)
+            }
+            if wantBytes {
+                var bi = 0
+                if fuBcnt != 0 {
+                    while bcs[bi] != fuBcnt {
+                        bi += 1
+                        if bi >= len(bcs) {
+                            bb.errorMsgAndDie("bad byte count for conversion character " + strFromBytes(&fb[p1..]))
+                        }
+                    }
+                }
+                // Unlike the original, output the remainder of the format string.
+                pr.bcnt = bcs[bi]
+            }
+            // copy to PR format string, set conversion character pointer, update original.
+            let l = (p1 - fmtp) + 1
+            var text = strFromBytes(&fb[fmtp..fmtp + l])
+            // Skip subsequent text and up to the next % sign and tack the additional text onto fmt.
+            var p3 = p2
+            while p3 < len(fb) && fb[p3] != '%' { p3 += 1 }
+            if p3 - p2 != 0 { text += strFromBytes(&fb[p2..p3]) }
+            pr.fmt = text
+            pr.cpos = l - 1
+            fmtp = if p3 > p2 { p3 } else { p2 }
+            // only one conversion character if byte count
+            if pr.flags & F_ADDRESS == 0 && fuBcnt != 0 {
+                if nconv != 0 { bb.errorMsgAndDie("byte count with multiple conversion characters") }
+                nconv += 1
+            }
+            if isFirst { append(mut &prs, pr) }
+        }
+        // if format unit byte count not specified, figure it out so can adjust rep count later.
+        if fuBcnt == 0 {
+            for pr in &prs { fuBcnt += pr.bcnt }
+        }
+        d.fss[fsi].fus[fi].bcnt = fuBcnt
+        d.fss[fsi].fus[fi].flags = fuFlags
+        d.fss[fsi].fus[fi].prs = prs
+    }
+    // if the format string interprets any data at all, and it's not the same as the
+    // blocksize, and its last format unit interprets any data at all, and has no
+    // iteration count, repeat it as necessary.
+    //
+    // if rep count is greater than 1, no trailing whitespace gets output from the
+    // last iteration of the format unit:
+    // 2/1 "%02x " prints "XX XX", not "XX XX "
+    // 2/1 "%02x\n" prints "XX\nXX", not "XX\nXX\n"
+    let fsBcnt = d.fss[fsi].bcnt
+    for fi in 0..nfu {
+        if fi == nfu - 1 && fsBcnt < d.blocksize && d.fss[fsi].fus[fi].flags & F_SETREP == 0 &&
+                d.fss[fsi].fus[fi].bcnt != 0 {
+            d.fss[fsi].fus[fi].reps += (d.blocksize - fsBcnt) / d.fss[fsi].fus[fi].bcnt
+        }
+        if d.fss[fsi].fus[fi].reps > 1 && len(d.fss[fsi].fus[fi].prs) > 0 {
+            let f = &d.fss[fsi].fus[fi].prs[0].fmt
+            var p2 = -1
+            for i in 0..len(f) { p2 = if isSpaceC(int(f[i])) { i } else { -1 } }
+            d.fss[fsi].fus[fi].prs[0].nospace = p2
+        }
+    }
+}
+
+fn atb(b: &[byte], i: int): int {
+    if i >= 0 && i < len(b) { return int(b[i]) }
+    return 0
+}
+
+// ---------------------------------------------------------------- reading
+
+fn doSkip(d: mut &Dumper, fname: &str) {
+    let st = match sys.fstat(d.file.fd) {
+        Some(s) { s }
+        None { bb.perrorMsgAndDie(fname) }
+    }
+    if st.isReg() && d.dumpSkip >= st.size {
+        // If st_size is valid and dump_skip >= st_size
+        d.dumpSkip -= st.size
+        d.address += st.size
+        return
+    }
+    // fseeko(stdin, dump_skip, SEEK_SET)
+    if sys.lseek(d.file.fd, d.dumpSkip, sys.SEEK_SET) < 0 { bb.perrorMsgAndDie(fname) }
+    d.file = xio.fdopen(d.file.fd)
+    d.address += d.dumpSkip
+    d.savaddress = d.address
+    d.dumpSkip = 0
+}
+
+// next: opens the next input file; false when there is none.
+fn nextFile(d: mut &Dumper): bool {
+    while true {
+        var fname = ""
+        var have = false
+        if d.pos < len(d.names) {
+            fname = d.names[d.pos].clone()
+            have = true
+            d.pos += 1
+            if fname != "-" {
+                // freopen(fname, "r", stdin)
+                let fd = sys.open(&fname, sys.O_RDONLY)
+                if fd < 0 {
+                    bb.perrorMsg(&fname)
+                    d.exitval = 1
+                    d.nextDone = true
+                    continue
+                }
+                if d.file.fd != 0 { sys.close(d.file.fd) }
+                d.file = xio.fdopen(fd)
+            }
+        } else {
+            if d.nextDone { return false }        // no next file
+        }
+        d.nextDone = true
+        if d.dumpSkip != 0 { doSkip(d, if have { &fname } else { "stdin" }) }
+        if d.dumpSkip == 0 { return true }
+    }
+    panic("unreachable")
+}
+
+fn memEq(a: &[]byte, b: &[]byte, n: int): bool {
+    for i in 0..n { if a[i] != b[i] { return false } }
+    return true
+}
+
+// get: the next block (in d.curp), false at the end.
+fn get(d: mut &Dumper, prevName: &str): bool {
+    let blocksize = d.blocksize
+    if !d.inited {
+        d.inited = true
+        d.address = 0
+        d.curp = array(blocksize, byte(0))
+        d.savp = array(blocksize, byte(0))
+    } else {
+        let tmp = replace(mut &d.curp, [])
+        d.curp = replace(mut &d.savp, tmp)
+        d.savaddress += blocksize
+        d.address = d.savaddress
+    }
+    var need = blocksize
+    var nread = 0
+    while true {
+        // if read the right number of bytes, or at EOF for one file, and no other
+        // files are available, zero-pad the rest of the block and set the end flag.
+        if d.dumpLength == 0 || (d.ateof && !nextFile(d)) {
+            if need == blocksize { return false }
+            if d.vflag != ALL && d.vflag != FIRST && memEq(&d.curp, &d.savp, nread) {   // same data?
+                if d.vflag != DUP { bb.outLine("*") }
+            }
+            for i in nread..blocksize { d.curp[i] = 0 }
+            d.eaddress = d.address + nread
+            return true
+        }
+        var want = need
+        if d.dumpLength != -1 && d.dumpLength < need { want = d.dumpLength }
+        var tmp: []byte = array(want, byte(0))
+        let n = d.file.read(mut &tmp)
+        if n == 0 {
+            if d.file.err {
+                bb.errorMsgErrno(if d.pos > 0 { &d.names[d.pos - 1] } else { prevName }, d.file.errno)
+                d.file.err = false
+            }
+            d.ateof = true
+            continue
+        }
+        for i in 0..n { d.curp[nread + i] = tmp[i] }
+        d.ateof = false
+        if d.dumpLength != -1 { d.dumpLength -= n }
+        need -= n
+        if need == 0 {
+            if d.vflag == ALL || d.vflag == FIRST || !memEq(&d.curp, &d.savp, blocksize) {
+                if d.vflag == DUP || d.vflag == FIRST { d.vflag = WAIT }
+                return true
+            }
+            if d.vflag == WAIT { bb.outLine("*") }
+            d.vflag = DUP
+            d.savaddress += blocksize
+            d.address = d.savaddress
+            need = blocksize
+            nread = 0
+        } else {
+            nread += n
+        }
+    }
+    panic("unreachable")
+}
+
+// ---------------------------------------------------------------- display
+
+// Removes all conversion flags; '-' is the only one valid with %s, and it's not useful here.
+fn bpad(pr: mut &PR) {
+    pr.flags = F_BPAD
+    var b = toBytes(&pr.fmt)
+    b[pr.cpos] = 's'
+    var p1 = 0
+    while b[p1] != '%' { p1 += 1 }
+    p1 += 1
+    let p2 = p1
+    var removed = 0
+    while p1 < len(b) && inSet(" -0+#", int(b[p1])) {
+        if pr.nospace >= 0 { pr.nospace -= 1 }
+        p1 += 1
+        removed += 1
+    }
+    var out: []byte = []
+    for i in 0..p2 { append(mut &out, b[i]) }
+    for i in p1..len(b) { append(mut &out, b[i]) }
+    pr.fmt = strFromBytes(&out)
+}
+
+fn withCchar(fmt: &str, cpos: int, c: byte): str {
+    var b = toBytes(fmt)
+    if cpos < len(b) { b[cpos] = c }
+    return strFromBytes(&b)
+}
+
+fn outFmt(r: Option[str]) {
+    match r {
+        Some(s) { bb.out(&s) }
+        None {}
+    }
+}
+
+const C_ESCAPES: []str = ["\\0", "\\a", "\\b", "\\t", "\\n", "\\v", "\\f", "\\r"]
+const U_NAMES: []str = ["nul", "soh", "stx", "etx", "eot", "enq", "ack", "bel", "bs", "ht", "lf", "vt", "ff",
+    "cr", "so", "si", "dle", "dc1", "dc2", "dc3", "dc4", "nak", "syn", "etb", "can", "em", "sub", "esc",
+    "fs", "gs", "rs", "us"]
+
+fn convC(fmt: &str, cpos: int, ch: int) {
+    var idx = -1
+    if ch == 0 {
+        idx = 0
+    } else if ch >= 7 && ch <= 13 {
+        idx = ch - 6
+    }
+    if idx >= 0 {
+        // map chars 0,7..13 to "\0","\{a,b,t,n,v,f,r}"
+        outFmt(cfmt.fmtStr(&withCchar(fmt, cpos, 's'), 0, 0, 0, C_ESCAPES[idx]))
+        return
+    }
+    if isPrintAscii(ch) {
+        outFmt(cfmt.fmtChar(&withCchar(fmt, cpos, 'c'), 0, 0, 0, ch))
+    } else {
+        var s = ""
+        s.addByte(byte(int('0') + ((ch >> 6) & 7)))
+        s.addByte(byte(int('0') + ((ch >> 3) & 7)))
+        s.addByte(byte(int('0') + (ch & 7)))
+        outFmt(cfmt.fmtStr(&withCchar(fmt, cpos, 's'), 0, 0, 0, &s))
+    }
+}
+
+fn convU(fmt: &str, cpos: int, ch: int) {
+    // NB: bug: od uses %_u to implement -a, but it should use "nl", not "lf", for char #10.
+    if ch <= 0x1f {
+        outFmt(cfmt.fmtStr(&withCchar(fmt, cpos, 's'), 0, 0, 0, U_NAMES[ch]))
+    } else if ch == 0x7f {
+        outFmt(cfmt.fmtStr(&withCchar(fmt, cpos, 's'), 0, 0, 0, "del"))
+    } else if ch < 0x7f {
+        outFmt(cfmt.fmtChar(&withCchar(fmt, cpos, 'c'), 0, 0, 0, ch))
+    } else {
+        outFmt(cfmt.fmtLL(&withCchar(fmt, cpos, 'x'), 0, 0, 0, ch))
+    }
+}
+
+fn leU(b: &[]byte, at0: int, n: int): int {
+    var v = 0
+    var i = n - 1
+    while i >= 0 {
+        v = (v << 8) | int(b[at0 + i])
+        i -= 1
+    }
+    return v
+}
+
+fn display(d: mut &Dumper, prevName: &str) {
+    while get(d, prevName) {
+        var bi = 0
+        let saveaddress = d.address
+        for a in 0..len(d.fss) {
+            for b in 0..len(d.fss[a].fus) {
+                if d.fss[a].fus[b].flags & F_IGNORE != 0 { break }
+                var cnt = d.fss[a].fus[b].reps
+                while cnt != 0 {
+                    if len(d.fss[a].fus[b].prs) > 0 {
+                        // the print unit (the C loop runs over a list of one)
+                        if d.eaddress != 0 && d.address >= d.eaddress {
+                            match &d.xxdEofstring {
+                                Some(s) {
+                                    // xxd support: requested to not pad incomplete blocks
+                                    bb.out(s)
+                                    return
+                                }
+                                None {}
+                            }
+                            if d.fss[a].fus[b].prs[0].flags & (F_TEXT | F_BPAD) == 0 {
+                                bpad(mut &d.fss[a].fus[b].prs[0])
+                            }
+                        }
+                        let pr = &d.fss[a].fus[b].prs[0]
+                        var fmt = pr.fmt.clone()
+                        if cnt == 1 && pr.nospace >= 0 { fmt = pr.fmt[0..pr.nospace].clone() }
+                        let flags = pr.flags
+                        let bcnt = pr.bcnt
+                        let cpos = pr.cpos
+                        let blk = &d.curp
+                        if flags == F_ADDRESS {
+                            outFmt(cfmt.fmtLL(&fmt, 0, 0, 0, d.address +% d.xxdDisplayoff))
+                        } else if flags == F_BPAD {
+                            outFmt(cfmt.fmtStr(&fmt, 0, 0, 0, ""))
+                        } else if flags == F_C {
+                            convC(&fmt, cpos, int(blk[bi]))
+                        } else if flags == F_CHAR {
+                            outFmt(cfmt.fmtChar(&fmt, 0, 0, 0, int(blk[bi])))
+                        } else if flags == F_DBL {
+                            if bcnt == 4 {
+                                outFmt(cfmt.fmtDouble(&fmt, 0, 0, 0, math.fromBits32Int(leU(blk, bi, 4))))
+                            } else if bcnt == 8 {
+                                outFmt(cfmt.fmtDouble(&fmt, 0, 0, 0, math.fromBits(leU(blk, bi, 8))))
+                            }
+                        } else if flags == F_INT {
+                            var value = int(blk[bi])
+                            if value >= 128 { value -= 256 }
+                            if bcnt == 8 {
+                                // A hack. Users _must_ use %llX formats to not truncate high bits
+                                outFmt(cfmt.fmtLL(&fmt, 0, 0, 0, leU(blk, bi, 8)))
+                            } else {
+                                if bcnt == 2 {
+                                    value = leU(blk, bi, 2)
+                                    if value >= 0x8000 { value -= 0x10000 }
+                                } else if bcnt == 4 {
+                                    value = leU(blk, bi, 4)
+                                    if value >= 0x80000000 { value -= 0x100000000 }
+                                }
+                                outFmt(cfmt.fmtLL(&fmt, 0, 0, 0, value & 0xffffffff))
+                            }
+                        } else if flags == F_P {
+                            outFmt(cfmt.fmtChar(&fmt, 0, 0, 0, if isPrintAscii(int(blk[bi])) { int(blk[bi]) } else { int('.') }))
+                        } else if flags == F_STR {
+                            var e = bi
+                            while e < len(blk) && blk[e] != 0 { e += 1 }
+                            outFmt(cfmt.fmtStr(&fmt, 0, 0, 0, &strFromBytes(&blk[bi..e])))
+                        } else if flags == F_TEXT {
+                            bb.out(&fmt)
+                        } else if flags == F_U {
+                            convU(&fmt, cpos, int(blk[bi]))
+                        } else if flags == F_UINT {
+                            var value = int(blk[bi])
+                            if bcnt == 2 {
+                                value = leU(blk, bi, 2)
+                            } else if bcnt == 4 {
+                                value = leU(blk, bi, 4)
+                            }
+                            outFmt(cfmt.fmtLL(&fmt, 0, 0, 0, value))
+                        }
+                        d.address += d.fss[a].fus[b].prs[0].bcnt
+                        bi += d.fss[a].fus[b].prs[0].bcnt
+                    }
+                    cnt -= 1
+                }
+            }
+            bi = 0
+            d.address = saveaddress
+        }
+    }
+    if d.endfs >= 0 {
+        // if eaddress not set, error or file size was multiple of blocksize, and no
+        // partial block ever found.
+        if d.eaddress == 0 {
+            if d.address == 0 { return }
+            d.eaddress = d.address
+        }
+        let efu = &d.fss[d.endfs].fus[d.endfu]
+        if len(efu.prs) > 0 {
+            let pr = &efu.prs[0]
+            if pr.flags == F_ADDRESS {
+                outFmt(cfmt.fmtLL(&pr.fmt, 0, 0, 0, d.eaddress +% d.xxdDisplayoff))
+            } else if pr.flags == F_TEXT {
+                bb.out(&pr.fmt)
+            }
+        }
+    }
+}
+
+// bb_dump_dump: dumps the files names (stdin when none); prevName is what C's
+// argv[-1] holds, for the read error message. Returns the exit value.
+pub fn dump(d: mut &Dumper, names: []str, prevName: &str): int {
+    // figure out the data block size
+    var blocksize = 0
+    for i in 0..len(d.fss) {
+        d.fss[i].bcnt = dumpSize(&d.fss[i])
+        if blocksize < d.fss[i].bcnt { blocksize = d.fss[i].bcnt }
+    }
+    d.blocksize = blocksize
+    // rewrite the rules, do syntax checking
+    for i in 0..len(d.fss) { rewrite(d, i) }
+    d.names = names
+    d.pos = 0
+    display(d, prevName)
+    return d.exitval
+}
+
+// ---------------------------------------------------------------- bb_dump_add
+
+// Whether any format was added (dumper->fshead).
+pub fn (d: &Dumper) hasFormat(): bool { return len(d.fss) > 0 }
+
+// Adds a format: breaks it up into format units.
+pub fn (d: mut &Dumper) add(fmt: &str) {
+    var fus: []FU = []
+    var p = 0
+    while true {
+        p = skipWs(fmt, p)
+        if p >= len(fmt) { break }
+        var tfu = FU{flags: 0, reps: 1, bcnt: 0, fmt: "", prs: []}
+        // if leading digit, repetition count
+        if isDigitC(at(fmt, p)) {
+            let savep = p
+            while isDigitC(at(fmt, p)) { p += 1 }
+            if !isSpaceC(at(fmt, p)) && at(fmt, p) != int('/') {
+                bb.errorMsgAndDie("bad format {" + fmt + "}")
+            }
+            // may overwrite either white space or slash
+            tfu.reps = num.atoi(&fmt[savep..])
+            tfu.flags = F_SETREP
+            // skip trailing white space
+            p += 1
+            p = skipWs(fmt, p)
+        }
+        // skip slash and trailing white space
+        if at(fmt, p) == int('/') { p = skipWs(fmt, p + 1) }
+        // byte count
+        if isDigitC(at(fmt, p)) {
+            let savep = p
+            p += 1
+            while isDigitC(at(fmt, p)) { p += 1 }
+            if !isSpaceC(at(fmt, p)) { bb.errorMsgAndDie("bad format {" + fmt + "}") }
+            // Above check prohibits formats such as '/1"%02x"' - it requires space after 1.
+            tfu.bcnt = num.atoi(&fmt[savep..])
+            // skip trailing white space
+            p = skipWs(fmt, p + 1)
+        }
+        // format
+        if at(fmt, p) != int('"') { bb.errorMsgAndDie("bad format {" + fmt + "}") }
+        p += 1
+        let savep = p
+        while at(fmt, p) != int('"') {
+            if p >= len(fmt) { bb.errorMsgAndDie("bad format {" + fmt + "}") }
+            p += 1
+        }
+        // alphabetic escape sequences have to be done in place
+        var f = process_escape_sequence.processEscapes(&fmt[savep..p])
+        // a NUL ends a C string
+        for i in 0..len(f) {
+            if f[i] == 0 {
+                f = f[0..i].clone()
+                break
+            }
+        }
+        tfu.fmt = f
+        append(mut &fus, tfu)
+        p += 1
+    }
+    append(mut &d.fss, FS{bcnt: 0, fus: fus})
+}
+
+// xstrtou_range_sfx(s, 0, 0, INT_MAX, sfx): bb_strtou rejects a number beyond
+// UINT_MAX as "invalid number" before the range is checked.
+pub fn xstrtouIntRangeSfx(s: &str, sfx: &[num.Suffix]): int {
+    let sc = num.cStrtoull(s, 0)
+    if sc.err == 0 && sc.value > u64(num.UINT_MAX) { bb.errorMsgAndDie("invalid number '" + s + "'") }
+    return int(num.xstrtouRangeSfx(s, 0, 0, u64(num.INT_MAX), sfx))
+}
