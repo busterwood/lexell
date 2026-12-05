@@ -10,6 +10,7 @@
 | find | findutils/find.c | 13/13 | 113/113 | 3/3 |
 | grep | findutils/grep.c | 48/48 (3 skipped as in the reference) | 156/156 | 3/3 |
 | rev | util-linux/rev.c | 4/4 | 23/23 | |
+| sed | editors/sed.c | 93/96 (the 3 failures are known bugs and fail in the reference too) | 250/250 | 4/4 |
 | strings | miscutils/strings.c | 1/1 | 36/36 | |
 | true | coreutils/true.c | 2/2 | 1/1 | |
 | xargs | findutils/xargs.c | 12/12 | 97/97 | 6/6 |
