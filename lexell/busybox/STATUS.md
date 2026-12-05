@@ -89,7 +89,8 @@
 | hexedit | miscutils/hexedit.c | - | 16/16 | 10/10 |
 | hostid | coreutils/hostid.c | 1/1 | 7/7 |  |
 | hostname | networking/hostname.c | - | 30/30 | - |
-| httpd | networking/httpd.c | - | 225/225 | - |
+| httpd | networking/httpd.c | - | 209/209 | - |
+| hush | shell/hush.c | 391/409 (the 18 failures fail in the reference too, with the same output) | 163/163 | 45/45 |
 | id | coreutils/id.c | 4/4 | 53/53 |  |
 | ifconfig | networking/ifconfig.c | - | 77/77 | - |
 | ifenslave | networking/ifenslave.c | - | 40/40 | - |

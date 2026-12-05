@@ -1,0 +1,1020 @@
+// hush_expand: hush's expansion (shell/hush.c, "Execution routines": expand_strvec_to_strvec and
+// its helpers): the encoded words (variable references between \3 bytes) are expanded at run
+// time into lists of words: parameter, command and arithmetic expansion, $IFS splitting, brace
+// expansion and globbing (glob(3), as the C code does).
+
+import "../libbb/bb"
+import "../libbb/num"
+import "../libbb/sys"
+import "./hush_core" as core
+import "./hush_parse" as parse
+import "./match" as mt
+import "./math"
+import "ffi"
+import "strings"
+
+extern "c" fn cGlob(pattern: &str, flags: i32, errfunc: ptr, g: ptr): i32 as "glob"
+extern "c" fn cGlobfree(g: ptr) as "globfree"
+extern "c" fn cStrlen(p: ptr): int as "strlen"
+
+const SVS: int = 3
+const VAR_ENCODED_SUBST_OPS: str = "\\/%#:-=+?"
+const VAR_SUBST_OPS: str = "/%#:-=+?"
+const MINUS_PLUS_EQUAL_QUESTION: str = "-=+?"
+const SPECIAL_VARS_NOUNDERSCORE: str = "*@$!?#-"
+const NUMERIC_SPECVARS_STR: str = "$!?#-"
+
+fn inSet(set: &str, ch: int): bool { return parse.inSet(set, ch) }
+
+// strchr in a string for a char that is never NUL; false for NUL / EOF
+fn inSetNz(set: &str, ch: int): bool {
+    if ch <= 0 { return false }
+    return core.indexOfByte(set, byte(ch)) >= 0
+}
+
+fn substr(s: &str, a: int, b: int): str {
+    if b <= a { return "" }
+    return s[a..b].clone()
+}
+
+fn at(s: &str, i: int): int {
+    if i < 0 || i >= len(s) { return 0 }
+    return int(s[i])
+}
+
+fn indexOfSvs(s: &str, from: int): int {
+    var i = from
+    while i < len(s) {
+        if s[i] == byte(SVS) { return i }
+        i += 1
+    }
+    return -1
+}
+
+// ---------------------------------------------------------------- globbing
+
+// glob_needed
+fn globNeeded(s: &str): bool {
+    var i = 0
+    while i < len(s) {
+        let c = int(s[i])
+        if c == int('\\') {
+            if i + 1 >= len(s) { return false }
+            i += 2
+            continue
+        }
+        if c == int('*') || c == int('?') { return true }
+        // Only force glob if "..[..].." detected. Not merely "[", "[[", "][" etc.
+        if c == int('[') && core.indexOfByte(&s[i + 1..len(s)], byte(']')) >= 0 { return true }
+        if c == int('{') { return true }
+        i += 1
+    }
+    return false
+}
+
+// next_brace_sub: the index of the next closing brace or comma, -1 for NULL
+fn nextBraceSub(s: &str, cp0: int): int {
+    var depth = 0
+    var cp = cp0 + 1
+    while cp < len(s) {
+        let c = int(s[cp])
+        if c == int('\\') {
+            cp += 1
+            if cp >= len(s) { break }
+            cp += 1
+            continue
+        }
+        if c == int('}') {
+            if depth == 0 { break }
+            depth -= 1
+        } else if c == int(',') && depth == 0 {
+            break
+        }
+        if c == int('{') { depth += 1 }
+        cp += 1
+    }
+    if cp < len(s) { return cp }
+    return -1
+}
+
+// glob(3) with flags 0: None for GLOB_NOMATCH, else the sorted list
+fn libcGlob(pattern: &str): Option[[]str] {
+    var g = ffi.alloc(256)
+    let gr = int(cGlob(pattern, i32(0), nullPtr(), g.ptr()))
+    if gr != 0 {
+        cGlobfree(g.ptr())
+        if gr == 3 { return None }            // GLOB_NOMATCH
+        if gr == 1 { bb.errorMsgAndDie("memory exhausted") }       // GLOB_NOSPACE
+        // GLOB_ABORTED? Only happens with GLOB_ERR flag, but we didn't specify it.
+        bb.errorMsgAndDie("glob error " + gr.toStr() + " on '" + pattern + "'")
+    }
+    var out: []str = []
+    let cnt = int(g.getI32(0))
+    let pv = g.getPtr(1)
+    for i in 0..cnt {
+        let sp = ffi.peekPtr(pv, i)
+        append(mut &out, ffi.bytes(sp, cStrlen(sp)))
+    }
+    cGlobfree(g.ptr())
+    return Some(out)
+}
+
+// Recursive brace globber.
+fn globBrace(pattern: &str, o: mut &core.OStr, n0: int): int {
+    var n = n0
+    var begin = 0
+    var next = 0
+    var simple = false
+    while true {
+        if begin >= len(pattern) {
+            simple = true
+            break
+        }
+        if pattern[begin] == '{' {
+            // Find the first sub-pattern and at the same time find the rest after the closing brace
+            next = nextBraceSub(pattern, begin)
+            if next < 0 {
+                // An illegal expression
+                simple = true
+                break
+            }
+            if pattern[next] == '}' {
+                // "{abc}" with no commas - illegal brace expr, disregard and skip it
+                begin = next + 1
+                continue
+            }
+            break
+        }
+        if pattern[begin] == '\\' && begin + 1 < len(pattern) { begin += 1 }
+        begin += 1
+    }
+    if !simple {
+        // Now find the end of the whole brace expression
+        var rest = next
+        while pattern[rest] != '}' {
+            rest = nextBraceSub(pattern, rest)
+            if rest < 0 {
+                // An illegal expression
+                simple = true
+                break
+            }
+        }
+        if !simple {
+            rest += 1
+            let restStr = substr(pattern, rest, len(pattern))
+            // We have a brace expression. BEGIN points to the opening {, NEXT points past the
+            // terminator of the first element, and REST points past the final }.
+            var p = begin + 1
+            while true {
+                // Construct the new glob expression
+                let np = substr(pattern, 0, begin) + substr(pattern, p, next) + restStr
+                n = globBrace(&np, mut &o, n)
+                if pattern[next] == '}' { break }          // We saw the last entry
+                p = next + 1
+                next = nextBraceSub(pattern, next)
+            }
+            return n
+        }
+    }
+    // simple_glob:
+    match libcGlob(pattern) {
+        None {
+            core.oAddstrWithNul(mut &o, &core.unbackslash(pattern))
+            return core.oSavePtrHelper(mut &o, n)
+        }
+        Some(l) {
+            for e in l {
+                core.oAddstrWithNul(mut &o, &e)
+                n = core.oSavePtrHelper(mut &o, n)
+            }
+        }
+    }
+    return n
+}
+
+// perform_glob: performs globbing on last list[], saving each result as a new list[].
+fn performGlob(o: mut &core.OStr, n0: int): int {
+    var n = n0
+    if !o.alloc { return core.oSavePtrHelper(mut &o, n) }
+    let last = core.oGetLastPtr(&o, n)
+    let pattern = strFromBytes(&o.data[last..len(o.data) - 1])
+    if !globNeeded(&pattern) {
+        // unbackslash last string in o in place, fix length
+        core.oTruncate(mut &o, last)
+        core.oAddstrWithNul(mut &o, &core.unbackslash(&pattern))
+        return core.oSavePtrHelper(mut &o, n)
+    }
+    // "forget" pattern in o
+    core.oTruncate(mut &o, last)
+    n = globBrace(&pattern, mut &o, n)
+    return n
+}
+
+// o_save_ptr: if o.expflags & EXP_FLAG_DO_GLOBBING, glob the string so far remembered.
+// Otherwise, just finish current list[] and start new
+pub fn oSavePtr(o: mut &core.OStr, n: int): int {
+    if (o.expflags & core.EXP_FLAG_DO_GLOBBING) != 0 {
+        // If o.hasEmptySlot, list[n] was already globbed (if it was requested back then when it
+        // was filled) so don't do that again!
+        if !o.hasEmptySlot { return performGlob(mut &o, n) }       // o_save_ptr_helper is inside
+    }
+    return core.oSavePtrHelper(mut &o, n)
+}
+
+// o_finalize_list: the words list[0..n-1] as strings
+fn oFinalizeList(o: &core.OStr, n: int): []str {
+    var out: []str = []
+    for i in 0..n - 1 {
+        let a = o.list[i]
+        var b = a
+        while b < len(o.data) && o.data[b] != byte(0) { b += 1 }
+        append(mut &out, strFromBytes(&o.data[a..b]))
+    }
+    return out
+}
+
+fn lastByte(o: &core.OStr): int {
+    if len(o.data) == 0 { return 0 }
+    return int(o.data[len(o.data) - 1])
+}
+
+// ---------------------------------------------------------------- IFS
+
+fn inIfs(h: &core.Hs, c: int): bool {
+    if c <= 0 { return false }
+    return core.indexOfByte(&h.ifs, byte(c)) >= 0
+}
+
+fn inIfsWhite(h: &core.Hs, c: int): bool {
+    if c <= 0 { return false }
+    return core.indexOfByte(&h.ifsWhitespace, byte(c)) >= 0
+}
+
+// expand_on_ifs: store given string, finalizing the word and starting new one whenever we
+// encounter IFS char(s). This is used for expanding variable values. End-of-string does NOT
+// finalize word: think about 'echo -$VAR-'. Return in output.endedInIfs: true - ended with IFS
+// char, else false (this includes case of empty str).
+fn expandOnIfs(h: &core.Hs, output: mut &core.OStr, n0: int, s: &str): int {
+    var n = n0
+    var lastIsIfs = false
+    var p = 0
+    while true {
+        if p >= len(s) { break }                    // EOL - do not finalize word
+        var wordLen = 0
+        while p + wordLen < len(s) && !inIfs(h, int(s[p + wordLen])) { wordLen += 1 }
+        if wordLen > 0 {
+            // We have WORD_LEN leading non-IFS chars
+            if (output.expflags & core.EXP_FLAG_DO_GLOBBING) == 0 {
+                core.oAddblock(mut &output, &s[p..p + wordLen], wordLen)
+            } else {
+                // Protect backslashes against globbing up :) Example: "v='\*'; echo b$v" prints
+                // "b\*" (and does not try to glob on "*")
+                core.oAddblockDuplicateBackslash(mut &output, &s[p..p + wordLen], wordLen)
+            }
+            lastIsIfs = false
+            p += wordLen
+            if p >= len(s) { break }                // EOL - do not finalize word
+        }
+        // We know str here points to at least one IFS char
+        lastIsIfs = true
+        while p < len(s) && inIfsWhite(h, int(s[p])) { p += 1 }            // skip IFS whitespace chars
+        if p >= len(s) { break }                    // EOL - do not finalize word
+
+        var newWord = false
+        if h.ifsWhitespace != h.ifs && inIfs(h, int(s[p])) {        // the second check would fail
+            // This is a non-whitespace $IFS char. Skip it and IFS whitespace chars, start new word
+            p += 1
+            while p < len(s) && inIfsWhite(h, int(s[p])) { p += 1 }
+            newWord = true
+        } else if output.hasQuotedPart || lastByte(&output) != 0 {
+            // Start new word... but not always! Case "v=' a'; echo ''$v": we do need to finalize
+            // empty word. Case "v=' a'; echo $v": here nothing precedes the space in $v
+            // expansion, therefore we should not finish the word.
+            newWord = true
+        }
+        if newWord {
+            core.oAddchr(mut &output, 0)
+            n = oSavePtr(mut &output, n)
+        }
+    }
+    output.endedInIfs = lastIsIfs
+    return n
+}
+
+// ---------------------------------------------------------------- encode then expand
+
+// encode_then_expand_string: helper to expand $((...)) and heredoc body. These act as if they
+// are in double quotes, with the exception that they are not :). Returns None if expansion is
+// not needed.
+pub fn encodeThenExpandString(h: mut &core.Hs, s: &str): Option[str] {
+    var special = false
+    for b in s.bytes() {
+        if b == '$' || b == '\\' || b == '`' {
+            special = true
+            break
+        }
+    }
+    if !special { return None }              // string has no special chars
+    // We need to expand. Example: echo $(($a + `echo 1`)) $((1 + $((2)) ))
+    var input = core.newInString(s)
+    var dest = core.newOStr()
+    parse.encodeString(mut &h, mut &dest, mut &input, core.EOF)
+    // example: `echo '_\t_\\_\"_'` in heredoc
+    return Some(expandStringToString(mut &h, &core.oStr(&dest), core.EXP_FLAG_GLOBPROTECT_CHARS, true))
+}
+
+fn firstSpecialCharInVararg(s: &str): bool {
+    for b in s.bytes() {
+        if b == '$' || b == '\\' || b == '\'' || b == '"' || b == '`' { return true }
+        // dquoted "${x:+ARG}" should not glob, therefore '*' et al require some non-literal processing
+        if b == '*' || b == '?' || b == '[' { return true }
+    }
+    return false
+}
+
+// encode_then_expand_vararg: expanding ARG in ${var#ARG}, ${var%ARG}, or ${var/ARG/ARG}. These
+// can contain single- and double-quoted strings, and treated as if the ARG string is initially
+// unquoted. Returns None if no expansion is needed (or on error).
+fn encodeThenExpandVararg(h: mut &core.Hs, s: &str, handleSquotes: bool, protectVars: bool, doUnbackslash: bool): Option[str] {
+    if !firstSpecialCharInVararg(s) { return None }          // string has no special chars
+    var input = core.newInString(s)
+    var dest = core.newOStrEmpty()
+    while true {
+        var ch = parse.iGetch(mut &h, mut &input)
+        if dest.expflags == 0 {
+            if ch == core.EOF { break }
+            if handleSquotes && ch == int('\'') {
+                if !parse.addTillSingleQuoteDquoted(mut &h, mut &dest, mut &input) { return None }       // error
+                continue
+            }
+        }
+        if ch == core.EOF {
+            core.syntaxErrorUntermCh(h, int('"'))
+            return None                                     // error
+        }
+        if ch == int('"') {
+            dest.expflags = dest.expflags ^ core.EXP_FLAG_GLOBPROTECT_CHARS
+            continue
+        }
+        if ch == int('\\') {
+            ch = parse.iGetch(mut &h, mut &input)
+            if ch == core.EOF { return None }
+            core.oAddqchr(mut &dest, ch)
+            continue
+        }
+        if ch == int('$') {
+            if parse.parseDollarSquote(mut &h, mut &dest, mut &input) { continue }
+            if !parse.parseDollar(mut &h, mut &dest, mut &input, if (dest.expflags & core.EXP_FLAG_GLOBPROTECT_CHARS) != 0 { 0x80 } else { 0 }) { return None }
+            continue
+        }
+        if ch == int('`') {
+            core.oAddchr(mut &dest, SVS)
+            core.oAddchr(mut &dest, 0x80 | int('`'))
+            if !parse.addTillBackquote(mut &h, mut &dest, mut &input, (dest.expflags & core.EXP_FLAG_GLOBPROTECT_CHARS) != 0) { return None }
+            core.oAddchr(mut &dest, SVS)
+            continue
+        }
+        core.oAddQchr(mut &dest, ch)
+    }
+    var fl = 0
+    if doUnbackslash { fl = fl | core.EXP_FLAG_GLOBPROTECT_CHARS }
+    if protectVars { fl = fl | core.EXP_FLAG_GLOBPROTECT_VARS }
+    return Some(expandStringToString(mut &h, &core.oStr(&dest), fl, doUnbackslash))
+}
+
+// encode_then_append_var_plusminus: expanding ARG in ${var+ARG}, ${var-ARG}
+fn encodeThenAppendVarPlusminus(h: mut &core.Hs, output: mut &core.OStr, n0: int, s: &str, dquoted: bool): int {
+    var n = n0
+    var hasIfs = false
+    for b in s.bytes() {
+        if inIfs(h, int(b)) { hasIfs = true }
+    }
+    if !firstSpecialCharInVararg(s) && !hasIfs {
+        // string has no special chars && string has no $IFS chars
+        if dquoted {
+            // Prints 1 (quoted expansion is a "" word, not nothing): set -- "${notexist-}"; echo $#
+            output.hasQuotedPart = true
+        }
+        return expandVarsToList(mut &h, mut &output, n, s)
+    }
+    var input = core.newInString(s)
+    var dest = core.newOStr()
+    while true {
+        var ch = parse.iGetch(mut &h, mut &input)
+        if dest.expflags == 0 {
+            if ch == core.EOF { break }
+            if !dquoted && (output.expflags & core.EXP_FLAG_SINGLEWORD) == 0 && inIfsStrchr(h, ch) {
+                // PREFIX${x:d${e}f ...} and we met space: expand "d${e}f" and start new word. do
+                // not assume we are at the start of the word (PREFIX above).
+                if dest.alloc {
+                    n = expandVarsToList(mut &h, mut &output, n, &core.oStr(&dest))
+                    core.oFreeAndSetNull(mut &dest)
+                    core.oAddchr(mut &output, 0)
+                    n = oSavePtr(mut &output, n)          // create next word
+                } else if len(output.data) != core.oGetLastPtr(&output, n) || output.hasQuotedPart {
+                    // For these cases: f() { for i; do echo "|$i|"; done; }; x=x
+                    // f a${x:+ }b  # 1st condition |a| |b|;  f ""${x:+ }b  # 2nd condition || |b|
+                    core.oAddchr(mut &output, 0)
+                    n = oSavePtr(mut &output, n)          // create next word
+                }
+                continue
+            }
+            if !dquoted && ch == int('\'') {
+                if !parse.addTillSingleQuoteDquoted(mut &h, mut &dest, mut &input) { return n }      // error
+                core.oAddchr(mut &dest, SVS)
+                core.oAddchr(mut &dest, SVS)
+                continue
+            }
+        }
+        if ch == core.EOF {
+            core.syntaxErrorUntermCh(h, int('"'))
+            return n
+        }
+        if ch == int('"') {
+            dest.expflags = dest.expflags ^ core.EXP_FLAG_GLOBPROTECT_CHARS
+            if dest.expflags != 0 {
+                core.oAddchr(mut &dest, SVS)
+                core.oAddchr(mut &dest, SVS)
+            }
+            continue
+        }
+        if ch == int('\\') {
+            ch = parse.iGetch(mut &h, mut &input)
+            if ch == core.EOF { return n }
+            core.oAddqchr(mut &dest, ch)
+            continue
+        }
+        if ch == int('$') {
+            if !parse.parseDollar(mut &h, mut &dest, mut &input, if dest.expflags != 0 || dquoted { 0x80 } else { 0 }) { return n }
+            continue
+        }
+        if ch == int('`') {
+            core.oAddchr(mut &dest, SVS)
+            core.oAddchr(mut &dest, if dest.expflags != 0 || dquoted { 0x80 | int('`') } else { int('`') })
+            if !parse.addTillBackquote(mut &h, mut &dest, mut &input, dest.expflags != 0) { return n }
+            core.oAddchr(mut &dest, SVS)
+            continue
+        }
+        if dquoted {
+            // Always glob-protect if in dquotes: x=x; echo "${x:+/bin/c*}" - prints: /bin/c*
+            core.oAddqchr(mut &dest, ch)
+        } else {
+            // Glob-protect only if char is quoted: x=x; echo ${x:+/bin/c*} - prints many filenames
+            core.oAddQchr(mut &dest, ch)
+        }
+    }
+    if dest.alloc { n = expandVarsToList(mut &h, mut &output, n, &core.oStr(&dest)) }
+    return n
+}
+
+// strchr(G.ifs, ch) where ch can also be NUL (found: the terminator)
+fn inIfsStrchr(h: &core.Hs, ch: int): bool {
+    if ch == 0 { return true }
+    return inIfs(h, ch)
+}
+
+// ---------------------------------------------------------------- arithmetic
+
+// expand_and_evaluate_arith: returns the value and the error message ("" if none)
+fn expandAndEvaluateArith(h: mut &core.Hs, arg: &str): math.ArithResult {
+    let expStr = match encodeThenExpandString(mut &h, arg) { Some(e) { e } None { arg.clone() } }
+    let res = math.arith(&expStr, fn(set: bool, name: &str, val: &str): Option[str] {
+        if set {
+            core.setLocalVarFromHalves(mut &h, name, val)
+            return None
+        }
+        return core.getLocalVarValue(mut &h, name)
+    })
+    if len(res.err) > 0 { core.msgAndDieIfScript(h, &res.err) }
+    return res
+}
+
+// ---------------------------------------------------------------- ${var/pattern/repl}
+
+type Found = value record { pos: int; size: int }
+
+// strstr_pattern: where in val the pattern matches; pos -1 if nowhere
+fn strstrPattern(val: &str, pattern: &str): Found {
+    let firstEscaped = if len(pattern) > 1 && pattern[0] == '\\' { 1 } else { 0 }
+    // "first_escaped" trick allows to treat e.g. "\*no_glob_chars" as literal too
+    var sz = 0
+    let base = firstEscaped * 2
+    while base + sz < len(pattern) {
+        let c = int(pattern[base + sz])
+        if c == int('*') || c == int('?') || c == int('[') || c == int('\\') { break }
+        sz += 1
+    }
+    if base + sz >= len(pattern) {
+        // Optimization for trivial patterns.
+        let lit = &pattern[firstEscaped..len(pattern)]
+        let at = strings.indexOf(val, lit, 0)
+        return Found{pos: at, size: sz + firstEscaped}
+    }
+    var v = 0
+    while true {
+        let end = mt.scanAndMatch(&val[v..len(val)], pattern, mt.SCAN_MOVE_FROM_RIGHT + mt.SCAN_MATCH_LEFT_HALF)
+        if end >= 0 { return Found{pos: v, size: end} }
+        if v >= len(val) { return Found{pos: -1, size: 0} }
+        // Optimization: if "*pat" did not match the start of "string", we know that "tring",
+        // "ring" etc will not match too:
+        if pattern[0] == '*' { return Found{pos: -1, size: 0} }
+        v += 1
+    }
+    return Found{pos: -1, size: 0}
+}
+
+// replace_pattern: None if no replace happened
+fn replacePattern(val0: &str, pattern: &str, repl: &str, expOp: int): Option[str] {
+    var result = ""
+    var did = false
+    var v = 0
+    // Null pattern never matches, including if "var" is empty
+    if len(pattern) == 0 { return None }
+    while true {
+        let rest = &val0[v..len(val0)]
+        let f = strstrPattern(rest, pattern)
+        if f.pos < 0 { break }
+        result = result + rest[0..f.pos] + repl
+        did = true
+        v = v + f.pos + f.size
+        if expOp == int('/') { break }
+    }
+    if v < len(val0) && did { result = result + val0[v..len(val0)] }
+    if !did { return None }
+    return Some(result)
+}
+
+// ---------------------------------------------------------------- variables
+
+fn appendStrMaybeIfsSplit(h: &core.Hs, output: mut &core.OStr, n0: int, quoted: bool, val: &Option[str]): int {
+    var n = n0
+    if !quoted {                                  // unquoted $VAR
+        match val {
+            Some(v) {
+                if len(v) > 0 {
+                    if (output.expflags & core.EXP_FLAG_SINGLEWORD) != 0 {
+                        core.oAddQstr(mut &output, v)
+                    } else {
+                        n = expandOnIfs(h, mut &output, n, v)
+                    }
+                }
+            }
+            None {}
+        }
+    } else {                                      // quoted "$VAR"
+        output.hasQuotedPart = true
+        match val {
+            Some(v) {
+                if len(v) > 0 {
+                    if (output.expflags & core.EXP_FLAG_GLOBPROTECT_VARS) != 0 {
+                        core.oAddqstr(mut &output, v)
+                    } else {
+                        core.oAddQstr(mut &output, v)
+                    }
+                }
+            }
+            None {}
+        }
+    }
+    return n
+}
+
+type VarRet = value record { n: int; p: int }
+
+fn utoa(n: int): str { return n.toStr() }
+
+// the value of a (non-special-expansion) parameter
+fn paramValue(h: mut &core.Hs, name: &str): Option[str] {
+    let c0 = at(name, 0)
+    if core.isDigitCh(c0) {
+        // parse_dollar should have vetted var for us
+        var nn = 0
+        for b in name.bytes() {
+            if b < '0' || b > '9' { break }
+            nn = nn * 10 + int(b - '0')
+        }
+        if nn < len(h.globalArgv) { return Some(h.globalArgv[nn].clone()) }
+        return None                              // $N with too big N
+    }
+    if c0 == int('$') { return Some(utoa(h.rootPid)) }
+    if c0 == int('!') {
+        if h.lastBgPid != 0 { return Some(utoa(h.lastBgPid)) }
+        return Some("")
+    }
+    if c0 == int('?') { return Some(utoa(h.lastExitcode)) }
+    if c0 == int('#') { return Some(utoa(if len(h.globalArgv) > 0 { len(h.globalArgv) - 1 } else { 0 })) }
+    if c0 == int('-') {
+        // Check set_mode() to see what option chars we support
+        var s = ""
+        if h.oOpt[core.OPT_O_ERREXIT] != 0 { s = s + "e" }
+        if h.interactiveFd != 0 { s = s + "i" }
+        if h.oOpt[core.OPT_O_XTRACE] != 0 { s = s + "x" }
+        // If G.o_opt[OPT_O_NOEXEC] is true, commands read but are not executed, so $- can not
+        // execute too, 'n' is never seen in $-.
+        if h.optC != 0 { s = s + "c" }
+        if h.optS != 0 { s = s + "s" }
+        return Some(s)
+    }
+    return core.getLocalVarValue(mut &h, name)
+}
+
+// unicode_strlen
+fn unicodeStrlen(s: &str): int {
+    var n = 0
+    var i = 0
+    while i < len(s) {
+        let c = int(s[i])
+        var k = 1
+        if c >= 0xc2 && c < 0xe0 { k = 2 } else if c >= 0xe0 && c < 0xf0 { k = 3 } else if c >= 0xf0 && c < 0xf8 { k = 4 }
+        var ok = i + k <= len(s)
+        if ok {
+            var j = 1
+            while j < k {
+                if (int(s[i + j]) & 0xc0) != 0x80 { ok = false }
+                j += 1
+            }
+        }
+        if !ok { k = 1 }
+        i += k
+        n += 1
+    }
+    return n
+}
+
+// expand_one_var: handle <SPECIAL_VAR_SYMBOL>varname...<SPECIAL_VAR_SYMBOL> construct. arg[a0..p0]
+// is the text between the symbols (its first char carries the quote bit 0x80).
+fn expandOneVar(h: mut &core.Hs, output: mut &core.OStr, n0: int, arg: &str, a0: int, p0: int): VarRet {
+    var n = n0
+    var p = p0
+    let body = substr(arg, a0, p)
+    let arg0 = at(body, 0)
+    var v = ""                           // var: first char with the quote bit cleared
+    v.addByte(byte(arg0 & 0x7f))
+    v = v + substr(body, 1, len(body))
+    var val: Option[str] = None
+    var expOp = 0
+    var expSavech = 0
+    var expWord = 0                      // index in v
+    var hasOp = at(v, 1) != 0 && inSetNz(VAR_ENCODED_SUBST_OPS, at(v, 1))
+    var nameEnd = len(v)
+    var isLength = false
+
+    if at(v, 0) == int('#') && at(v, 1) != 0 && (!hasOp || (len(v) == 2 && inSetNz(SPECIAL_VARS_NOUNDERSCORE, at(v, 1)))) {
+        // It must be length operator: ${#var}
+        isLength = true
+        expOp = int('L')
+    } else {
+        // Maybe handle parameter expansion
+        var expSaveptr = 0
+        if hasOp && inSetNz(NUMERIC_SPECVARS_STR, at(v, 0)) {
+            // ${?:0}, ${#[:]%0} etc
+            expSaveptr = 1
+        } else {
+            // ${?}, ${var}, ${var:0}, ${var[:]%0} etc
+            expSaveptr = 1
+            while expSaveptr < len(v) && !inSetNz(VAR_ENCODED_SUBST_OPS, int(v[expSaveptr])) { expSaveptr += 1 }
+        }
+        expOp = at(v, expSaveptr)
+        expSavech = expOp
+        if expOp != 0 {
+            expWord = expSaveptr + 1
+            if expOp == int(':') {
+                expOp = at(v, expWord)
+                expWord += 1
+                if expOp == 0 || !inSetNz(MINUS_PLUS_EQUAL_QUESTION, expOp) {
+                    // oops... it's ${var:N[:M]}, not ${var:?xxx} or some such
+                    expOp = int(':')
+                    expWord -= 1
+                }
+            }
+            nameEnd = expSaveptr
+        }
+    }
+    // var, as the C code sees it (NUL-terminated at the operator)
+    var name = substr(v, 0, nameEnd)
+    if isLength { name = substr(v, 1, len(v)) }
+
+    // Look up the variable in question
+    val = paramValue(mut &h, &name)
+
+    // Handle any expansions
+    if expOp == int('L') {
+        var l = 0
+        match &val { Some(s) { l = unicodeStrlen(s) } None {} }
+        val = Some(utoa(l))
+    } else if expOp != 0 {
+        let word = substr(v, expWord, len(v))
+        if expOp == int('%') || expOp == int('#') {
+            // Standard-mandated substring removal ops. bash compat: if x is "" and no shrinking
+            // of it is possible, inner ${...} is not evaluated.
+            var nonEmpty = false
+            match &val { Some(s) { nonEmpty = len(s) > 0 } None {} }
+            if nonEmpty {
+                var w = word
+                let scanFlags = mt.pickScan(expOp, at(w, 0))
+                if expOp == at(w, 0) { w = substr(w, 1, len(w)) }             // ## or %%
+                match encodeThenExpandVararg(mut &h, &w, true, true, false) {
+                    Some(e) { w = e }
+                    None {}
+                }
+                let s = match &val { Some(s) { s.clone() } None { "" } }
+                let loc = mt.scanAndMatch(&s, &w, scanFlags)
+                if loc >= 0 {                                                 // match was found
+                    if (scanFlags & mt.SCAN_MATCH_LEFT_HALF) != 0 {
+                        val = Some(substr(s, loc, len(s)))                    // #[#] take right part
+                    } else {
+                        val = Some(substr(s, 0, loc))                         // %[%] left
+                    }
+                }
+            }
+        } else if expOp == int('/') || expOp == int('\\') {
+            // It's ${var/[/]pattern[/repl]} thing. Note that in encoded form it has TWO parts:
+            // var/pattern<SPECIAL_VAR_SYMBOL>repl<SPECIAL_VAR_SYMBOL> and if // is used, it is
+            // encoded as \:
+            let e2 = indexOfSvs(arg, p + 1)
+            if e2 < 0 { core.crashLikeC() }            // C: strchr() returns NULL, *p = '\0'
+            let replWord = substr(arg, p + 1, e2)
+            if val.isSome() {
+                // pattern uses non-standard expansion. repl should be unbackslashed and globbed
+                // by the usual expansion rules (note that a*z _pattern_ is never globbed!)
+                let pattern = match encodeThenExpandVararg(mut &h, &word, true, false, false) { Some(x) { x } None { word.clone() } }
+                p = e2
+                let repl = match encodeThenExpandVararg(mut &h, &replWord, true, false, true) { Some(x) { x } None { replWord.clone() } }
+                let s = match &val { Some(s) { s.clone() } None { "" } }
+                match replacePattern(&s, &pattern, &repl, expOp) {
+                    Some(r) { val = Some(r) }         // at least one replace happened
+                    None {}
+                }
+            } else {
+                // Unset variable always gives nothing. Just skip "replace" part
+                p = e2
+            }
+        } else if expOp == int(':') {
+            // It's ${var:N[:M]} bashism. Note that in encoded form it has TWO parts:
+            // var:N<SPECIAL_VAR_SYMBOL>M<SPECIAL_VAR_SYMBOL>
+            var empty = false
+            let rb = expandAndEvaluateArith(mut &h, &word)
+            if len(rb.err) > 0 {
+                empty = true
+            } else {
+                var beg = rb.val
+                let e2 = indexOfSvs(arg, p + 1)
+                if e2 < 0 { core.crashLikeC() }        // C: strchr() returns NULL, *p = '\0'
+                let lenWord = substr(arg, p + 1, e2)
+                p = e2
+                let s = match &val { Some(s) { s.clone() } None { "" } }
+                let vallen = if val.isSome() { len(s) } else { 0 }
+                if beg < 0 {
+                    // negative beg counts from the end
+                    beg = vallen + beg
+                }
+                // If expansion will be empty, do not even evaluate len
+                if val.isNone() || beg < 0 || beg > vallen {
+                    empty = true
+                } else {
+                    let rl = expandAndEvaluateArith(mut &h, &lenWord)
+                    if len(rl.err) > 0 {
+                        empty = true
+                    } else {
+                        var ln = rl.val
+                        if ln < 0 {
+                            // in bash, len=-n means strlen()-n
+                            ln = vallen - beg + ln
+                            if ln < 0 {                  // bash compat
+                                core.msgAndDieIfScript(h, name + ": substring expression < 0")
+                            }
+                        }
+                        if ln <= 0 {
+                            empty = true
+                        } else {
+                            // Paranoia. What if user entered 9999999999999 which fits in arith_t but not int?
+                            if ln > 2147483647 { ln = 2147483647 }
+                            var e = beg + ln
+                            if e > vallen { e = vallen }
+                            val = Some(substr(s, beg, e))
+                        }
+                    }
+                }
+            }
+            if empty { val = None }
+        } else {
+            // one of "-=+?": Standard-mandated substitution ops.
+            var useWord = val.isNone()
+            match &val {
+                Some(s) { if expSavech == int(':') && len(s) == 0 { useWord = true } }
+                None {}
+            }
+            if expOp == int('+') { useWord = !useWord }
+            if useWord {
+                if expOp == int('+') || expOp == int('-') {
+                    // ${var+word} - use alternative value; ${var-word} - use default value
+                    n = encodeThenAppendVarPlusminus(mut &h, mut &output, n, &word, (arg0 & 0x80) != 0)
+                    val = None
+                } else {
+                    // ${var?word} - indicate error if unset; ${var=word} - assign and use default value
+                    var ew = word.clone()
+                    match encodeThenExpandVararg(mut &h, &word, (arg0 & 0x80) == 0, false, false) {
+                        Some(e) { ew = e }
+                        None {}
+                    }
+                    if expOp == int('?') {
+                        // mimic bash message
+                        core.msgAndDieIfScript(h, name + ": " + (if len(ew) > 0 { ew.clone() } else { "parameter null or not set" }))
+                    } else {
+                        val = Some(ew.clone())
+                    }
+                    if expOp == int('=') {
+                        // ${var=[word]} or ${var:=[word]}
+                        if core.isDigitCh(at(name, 0)) || at(name, 0) == int('#') {
+                            // mimic bash message
+                            core.msgAndDieIfScript(h, "$" + name + ": cannot assign in this way")
+                            val = None
+                        } else {
+                            core.setLocalVar0(mut &h, name + "=" + ew)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    n = appendStrMaybeIfsSplit(h, mut &output, n, (arg0 & 0x80) != 0, &val)
+    return VarRet{n: n, p: p}
+}
+
+// expand_vars_to_list: expand all variable references in given string, adding words to list[] at
+// n, n+1,... positions. Return updated n (so that list[n] is next one to be filled). This routine
+// is extremely tricky: has to deal with variables/parameters with whitespace, $* and $@, and
+// constructs like 'echo -$*-'. If you play here, you must run testsuite afterwards!
+pub fn expandVarsToList(h: mut &core.Hs, output: mut &core.OStr, n0: int, arg: &str): int {
+    var n = n0
+    // output.expflags & EXP_FLAG_SINGLEWORD (0x80) if we are in expansion of right-hand side of
+    // assignment == 1-element expand.
+    var cantBeNull = 0                 // only bit 0x80 matters
+    var a = 0
+    while true {
+        var p = indexOfSvs(arg, a)
+        if p < 0 { break }
+        if output.endedInIfs {
+            core.oAddchr(mut &output, 0)
+            n = oSavePtr(mut &output, n)
+            output.endedInIfs = false
+        }
+        core.oAddblock(mut &output, &arg[a..p], p - a)
+        a = p + 1
+        p = indexOfSvs(arg, a)
+        // Fetch special var name (if it is indeed one of them) and quote bit, force the bit on
+        // if singleword expansion - important for not getting v=$@ expand to many words.
+        let firstCh = at(arg, a) | (output.expflags & core.EXP_FLAG_SINGLEWORD)
+        // Is this variable quoted and thus expansion can't be null? "$@" is special. Even if
+        // quoted, it can still expand to nothing (not even an empty string), thus it is excluded.
+        if (firstCh & 0x7f) != int('@') { cantBeNull = cantBeNull | firstCh }
+        let k = firstCh & 0x7f
+        if k == int('*') || k == int('@') {
+            // Highest bit in first_ch indicates that var is double-quoted
+            if len(h.globalArgv) > 1 {
+                var i = 1
+                cantBeNull = cantBeNull | firstCh              // do it for "$@" _now_, when we know it's not empty
+                if (firstCh & 0x80) == 0 {                      // unquoted $* or $@
+                    while i < len(h.globalArgv) {
+                        let g = h.globalArgv[i].clone()
+                        n = expandOnIfs(h, mut &output, n, &g)
+                        i += 1
+                        if len(g) > 0 && i < len(h.globalArgv) {
+                            // this argv[] is not empty and not last: put terminating NUL, start new word
+                            core.oAddchr(mut &output, 0)
+                            n = oSavePtr(mut &output, n)
+                        }
+                    }
+                } else if firstCh == (int('@') | 0x80) && (output.expflags & core.EXP_FLAG_SINGLEWORD) == 0 {
+                    // quoted $@ (not v="$@" case)
+                    while true {
+                        core.oAddQstr(mut &output, &h.globalArgv[i])
+                        i += 1
+                        if i >= len(h.globalArgv) { break }
+                        core.oAddchr(mut &output, 0)
+                        n = oSavePtr(mut &output, n)
+                    }
+                } else {
+                    // quoted $* (or v="$@" case): add as one word
+                    while true {
+                        core.oAddQstr(mut &output, &h.globalArgv[i])
+                        i += 1
+                        if i >= len(h.globalArgv) { break }
+                        if len(h.ifs) > 0 { core.oAddchr(mut &output, int(h.ifs[0])) }
+                    }
+                    output.hasQuotedPart = true
+                }
+            }
+        } else if k == SVS {
+            // <SPECIAL_VAR_SYMBOL><SPECIAL_VAR_SYMBOL>: "Empty variable", used to make "" etc
+            // to not disappear
+            output.hasQuotedPart = true
+            cantBeNull = 0x80
+        } else if k == 1 {
+            // <SPECIAL_VAR_SYMBOL><SPECIAL_VAR_QUOTED_SVS><SPECIAL_VAR_SYMBOL>: "^C variable",
+            // represents literal ^C char (possible in scripts)
+            core.oAddchr(mut &output, SVS)
+        } else if k == int('`') {
+            // <SPECIAL_VAR_SYMBOL>`cmd<SPECIAL_VAR_SYMBOL>
+            var substResult = core.newOStr()
+            // Can't just stuff it into output o_string, expanded result may need to be globbed
+            // and $IFS-split
+            let cmd = substr(arg, a + 1, p)
+            let cs = h.hooks.commandSub
+            h.lastExitcode = cs(mut &h, &cmd, mut &substResult)
+            h.expandExitcode = h.lastExitcode
+            var sv: Option[str] = None
+            if substResult.alloc { sv = Some(core.oStr(&substResult)) }
+            n = appendStrMaybeIfsSplit(h, mut &output, n, (firstCh & 0x80) != 0, &sv)
+        } else if k == int('+') {
+            // <SPECIAL_VAR_SYMBOL>+arith<SPECIAL_VAR_SYMBOL>
+            let ex = substr(arg, a + 1, p)
+            let res = expandAndEvaluateArith(mut &h, &ex).val
+            if res < 0 && firstCh == (int('+') | 0x80) {
+                // Quoted negative ariths, like filename[0"$((-9))"], should not be interpreted
+                // as glob ranges. Convert leading '-' to '\-':
+                core.oAddchr(mut &output, int('\\'))
+            }
+            core.oAddstr(mut &output, &res.toStr())
+        } else {
+            // <SPECIAL_VAR_SYMBOL>varname[ops]<SPECIAL_VAR_SYMBOL>
+            let r = expandOneVar(mut &h, mut &output, n, arg, a, p)
+            n = r.n
+            p = r.p
+        }
+        if p < 0 { core.crashLikeC() }          // C: arg = ++p with p == NULL, then strchr(arg) reads address 1
+        a = p + 1
+    }
+    if a < len(arg) {
+        // handle trailing string
+        if output.endedInIfs {
+            core.oAddchr(mut &output, 0)
+            n = oSavePtr(mut &output, n)
+        }
+        // this part is literal, and it was already pre-quoted if needed (much earlier), do not
+        // use o_addQstr here!
+        core.oAddstr(mut &output, &arg[a..len(arg)])
+    } else if len(output.data) == core.oGetLastPtr(&output, n) && (cantBeNull & 0x80) == 0 && !output.hasQuotedPart {
+        // expansion is empty and all vars were not quoted
+        n -= 1
+        // allow to reuse list[n] later without re-growth
+        output.hasEmptySlot = true
+    }
+    return n
+}
+
+// expand_variables
+pub fn expandVariables(h: mut &core.Hs, argv: &[]str, expflags: int): []str {
+    var output = core.newOStr()
+    output.expflags = expflags
+    var n = 0
+    var i = 0
+    while true {
+        // go to next list[n]
+        output.endedInIfs = false
+        n = oSavePtr(mut &output, n)
+        if i >= len(argv) { break }
+        // expand argv[i]
+        n = expandVarsToList(mut &h, mut &output, n, &argv[i])
+        i += 1
+        core.oAddchr(mut &output, 0)
+    }
+    return oFinalizeList(&output, n)
+}
+
+pub fn expandStrvecToStrvec(h: mut &core.Hs, argv: &[]str): []str {
+    return expandVariables(mut &h, argv, core.EXP_FLAG_DO_GLOBBING | core.EXP_FLAG_GLOBPROTECT_CHARS)
+}
+
+pub fn expandStrvecToStrvecSingleWordNoglob(h: mut &core.Hs, argv: &[]str): []str {
+    return expandVariables(mut &h, argv, core.EXP_FLAG_SINGLEWORD)
+}
+
+// expand_string_to_string: used for expansion of right hand of assignments, $((...)), heredocs,
+// variable expansion parts. NB: should NOT do globbing!
+pub fn expandStringToString(h: mut &core.Hs, s: &str, expFlags: int, doUnbackslash: bool): str {
+    // This is generally an optimization, but it also handles "".
+    if indexOfSvs(s, 0) < 0 && core.indexOfByte(s, byte('\\')) < 0 { return s.clone() }
+    let list = expandVariables(mut &h, &[s.clone()], expFlags | core.EXP_FLAG_SINGLEWORD)
+    if len(list) == 0 {
+        // Example where it happens: x=; echo ${x:-"$@"}
+        return ""
+    }
+    if doUnbackslash { return core.unbackslash(&list[0]) }
+    return list[0].clone()
+}
+
+// expand_assignments
+pub fn expandAssignments(h: mut &core.Hs, argv: &[]str, count: int): []str {
+    var p: []str = []
+    h.expandedAssignments = Some([])
+    // Expand assignments into one string each
+    for i in 0..count {
+        append(mut &p, expandStringToString(mut &h, &argv[i], core.EXP_FLAG_GLOBPROTECT_CHARS, true))
+        var cp: []str = []
+        for s in &p { append(mut &cp, s.clone()) }
+        h.expandedAssignments = Some(cp)
+    }
+    h.expandedAssignments = None
+    return p
+}
