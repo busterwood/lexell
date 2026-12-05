@@ -1,7 +1,7 @@
 # Status
 
-| Applet | Source | testsuite | difftest | tmux |
 |---|---|---|---|---|
+| Applet | Source | testsuite | difftest | tmux |
 | [ | coreutils/test.c | (as test) | (as test: every case runs `[`) | (as test) |
 | [[ | coreutils/test.c | (as test) | (as test: every case runs `[[`) | (as test) |
 | arch | coreutils/uname.c | - | (as uname: cases run `arch`) |  |
@@ -129,7 +129,7 @@
 | start-stop-daemon | debianutils/start_stop_daemon.c | - | 52/52 |  |
 | stat | coreutils/stat.c | n/a | 95/95 |  |
 | strings | miscutils/strings.c | 1/1 | 36/36 | |
-| stty | coreutils/stty.c | - | 189/189 |  |
+| stty | coreutils/stty.c | - | 189/189 | 10/10 |
 | sum | coreutils/sum.c | 3/3 | 18/18 |  |
 | sync | coreutils/sync.c | n/a | 24/24 |  |
 | tac | coreutils/tac.c |  | 19/19 |  |
