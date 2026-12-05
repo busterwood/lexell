@@ -1,0 +1,837 @@
+// nmeter: a port of procps/nmeter.c.
+// applet: nmeter
+//
+// The format string is cut up in a NUL-terminated byte buffer exactly as the
+// C code does it (labels are the pieces between the specifiers).
+
+import "../libbb/bb"
+import "../libbb/cfmt"
+import "../libbb/getopt"
+import "../libbb/human_readable_f"
+import "../libbb/num"
+import "../libbb/scan_f"
+import "../libbb/sys"
+import "../libbb/xio"
+
+const PROC_MIN_FILE_SIZE: int = 256
+const PROC_MAX_FILE_SIZE: int = 64 * 1024
+const COMMON_BUFSIZE: int = 1024
+
+// proc files, in the order of proc_name[]
+const F_STAT: int = 0
+const F_LOADAVG: int = 1
+const F_NET_DEV: int = 2
+const F_MEMINFO: int = 3
+const F_DISKSTATS: int = 4
+const F_FILENR: int = 5
+
+fn procName(i: int): str {
+    if i == F_STAT { return "stat" }
+    if i == F_LOADAVG { return "loadavg" }
+    if i == F_NET_DEV { return "net/dev" }
+    if i == F_MEMINFO { return "meminfo" }
+    if i == F_DISKSTATS { return "diskstats" }
+    return "sys/fs/file-nr"
+}
+
+const K_LITERAL: int = 0
+const K_CPU: int = 1
+const K_INT: int = 2
+const K_CTX: int = 3
+const K_BLK: int = 4
+const K_THREAD_NR: int = 5
+const K_FORK: int = 6
+const K_IF: int = 7
+const K_MEM: int = 8
+const K_SWP: int = 9
+const K_FD: int = 10
+const K_TIME: int = 11
+const K_MONOTONIC: int = 12
+
+const CPU_FIELDCNT: int = 7
+
+type Stat = record {
+    kind: int
+    label: str
+    old: []u64
+    barSz: int
+    no: int
+    deviceColon: str
+    opt: byte
+    prec: int
+    scale: int
+}
+
+type ProcFile = record { file: str; sz: int; lastGen: int }
+
+type G = record {
+    gen: int
+    is26: bool
+    needSeconds: bool
+    continuousUpdates: bool
+    finalChar: byte
+    out: str
+    delta: u64
+    deltanz: u64
+    tvSec: int
+    tvUsec: int
+    startSec: int
+    startUsec: int
+    files: []ProcFile
+}
+
+fn put(g: mut &G, s: &str) {
+    var i = 0
+    while i < len(s) && len(g.out) < COMMON_BUFSIZE {
+        g.out.addByte(s[i])
+        i += 1
+    }
+}
+
+fn putC(g: mut &G, c: byte) {
+    if len(g.out) < COMMON_BUFSIZE { g.out.addByte(c) }
+}
+
+fn putQuestionMarks(g: mut &G, count: int) {
+    var n = count
+    while n > 0 {
+        putC(mut &g, '?')
+        n -= 1
+    }
+}
+
+fn readfileZ(g: mut &G, idx: int) {
+    let fname = procName(idx)
+    var sz = g.files[idx].sz
+    if sz == 0 { sz = PROC_MIN_FILE_SIZE }
+    var text = ""
+    while true {
+        let fd = xio.xopen(&fname, sys.O_RDONLY)
+        var buf: []byte = array(sz, byte(0))
+        var rdsz = sys.fullRead(fd, mut &buf, sz - 1)
+        sys.close(fd)
+        text = ""
+        if rdsz > 0 {
+            if rdsz == sz - 1 && sz < PROC_MAX_FILE_SIZE {
+                if sz < 4 * 1024 { sz *= 2 } else { sz += 4 * 1024 }
+                continue
+            }
+            // a C string: it ends at the first NUL
+            var n = 0
+            while n < rdsz && buf[n] != 0 { n += 1 }
+            text = strFromBytes(&buf[0..n])
+        }
+        break
+    }
+    g.files[idx].sz = sz
+    g.files[idx].file = text
+}
+
+fn getFile(g: mut &G, idx: int): str {
+    if g.files[idx].lastGen != g.gen {
+        g.files[idx].lastGen = g.gen
+        readfileZ(mut &g, idx)
+    }
+    return g.files[idx].file.clone()
+}
+
+fn findStr(p: &str, key: &str, from: int): int {
+    if len(key) == 0 { return from }
+    var i = from
+    while i + len(key) <= len(p) {
+        var ok = true
+        for k in 0..len(key) { if p[i + k] != key[k] { ok = false; break } }
+        if ok { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn strtoull10(p: &str, at: int): u64 {
+    let r = scan_f.scanU64(p, at)
+    return if r.ok { r.value } else { u64(0) }
+}
+
+fn readAfterSlash(p: &str, at: int): u64 {
+    var i = at
+    while i < len(p) && p[i] != '/' { i += 1 }
+    if i >= len(p) { return u64(0) }
+    return strtoull10(p, i + 1)
+}
+
+// Reads decimal values from line. Values start after key, for example:
+// "cpu  649369 0 341297 4336769..." - key is "cpu" here.
+// Values are stored in vec[].
+// posbits is a bit list of positions we are interested in.
+// posbits.bit0 encodes conversion type (0 decimal, 1 slash).
+// Returns true when the key is not found.
+fn rdval(p: &str, key: &str, vec: mut &[]u64, posbits0: int): bool {
+    var posbits = posbits0
+    let at = findStr(p, key, 0)
+    if at < 0 { return true }
+    var i = at + len(key)
+    var curpos = 1 << 1
+    var vi = 0
+    while true {
+        while i < len(p) && (p[i] == ' ' || p[i] == '\t') { i += 1 }
+        if i >= len(p) || p[i] == '\n' { break }
+
+        if curpos & posbits != 0 {                     // read this value
+            vec[vi] = if posbits & 1 == 0 { strtoull10(p, i) } else { readAfterSlash(p, i) }
+            vi += 1
+            posbits -= curpos
+            if posbits <= 1 { return false }
+        }
+        while i < len(p) && p[i] > ' ' { i += 1 }      // skip over the value
+        curpos = curpos << 1
+    }
+    return false
+}
+
+// Parses /proc/diskstats
+fn rdvalDiskstats(p: &str, vec: mut &[]u64) {
+    var devname = ""
+    var devnameLen = 0
+    var valueIdx = 0
+    var i = 0
+    vec[0] = u64(0)
+    vec[1] = u64(0)
+    while true {
+        valueIdx += 1
+        while i < len(p) && (p[i] == ' ' || p[i] == '\t') { i += 1 }
+        if i >= len(p) { break }
+        if p[i] == '\n' {
+            valueIdx = 0
+            i += 1
+            continue
+        }
+        var skipLine = false
+        if valueIdx == 3 {
+            var end = i
+            while end < len(p) && p[end] != ' ' { end += 1 }
+            // If this a hda1-like device (same prefix as last one + digit)?
+            if devnameLen > 0 && i + devnameLen < len(p) && p[i..i + devnameLen] == devname && num.isDigit(p[i + devnameLen]) {
+                i = end
+                skipLine = true                        // skip entire line
+            } else {
+                // It is not. Remember the name for future checks
+                devnameLen = end - i
+                if devnameLen > 31 { devnameLen = 31 }
+                devname = p[i..i + devnameLen].clone()
+                i = end
+            }
+        } else if valueIdx == 6 {
+            vec[0] = vec[0] +% strtoull10(p, i)
+        } else if valueIdx == 10 {
+            vec[1] = vec[1] +% strtoull10(p, i)
+            skipLine = true
+        }
+        if skipLine {
+            while i < len(p) && p[i] != '\n' { i += 1 }
+            continue
+        }
+        while i < len(p) && p[i] > ' ' { i += 1 }      // skip over value
+    }
+}
+
+fn scale(g: mut &G, ul: u64) {
+    // see http://en.wikipedia.org/wiki/Tera
+    put(mut &g, human_readable_f.smartUlltoa4u(ul, " kmgtpezy"))
+}
+
+fn sanitize(s: &Stat, i: int, cur: u64): u64 {
+    var old = s.old[i]
+    if cur < old { old = cur }
+    return old
+}
+
+fn collectCpu(g: mut &G, s: mut &Stat) {
+    var data: []u64 = array(CPU_FIELDCNT, u64(0))
+    var frac: []int = array(CPU_FIELDCNT, 0)
+    var all = u64(0)
+    var normAll = 0
+    let barSz = s.barSz
+
+    let stat = getFile(mut &g, F_STAT)
+    if rdval(&stat, "cpu ", mut &data, 0xFE) {
+        putQuestionMarks(mut &g, barSz)
+        return
+    }
+
+    for i in 0..CPU_FIELDCNT {
+        let old = sanitize(&s, i, data[i])
+        s.old[i] = data[i]
+        data[i] = data[i] -% old
+        all = all +% data[i]
+    }
+
+    var bar: []byte = array(barSz, byte(0))
+    if all != u64(0) {
+        for i in 0..CPU_FIELDCNT {
+            let t = u64(barSz) *% data[i]
+            data[i] = t / all
+            normAll = (normAll + int(data[i] & u64(0xffffffff))) & 0xffffffff
+            frac[i] = int((t % all) & u64(0xffffffff))
+        }
+
+        while normAll < barSz {
+            var max = frac[0]
+            var pos = 0
+            for i in 1..CPU_FIELDCNT {
+                if frac[i] > max {
+                    max = frac[i]
+                    pos = i
+                }
+            }
+            frac[pos] = 0                              // avoid bumping up same value twice
+            data[pos] = data[pos] +% u64(1)
+            normAll += 1
+        }
+
+        for k in 0..barSz { bar[k] = '.' }
+        var at = 0
+        let order: []int = [2, 0, 1, 4, 5, 6]
+        let chars: []byte = ['S', 'U', 'N', 'D', 'I', 'i']
+        for oi in 0..6 {
+            let n = int(data[order[oi]])
+            for k in 0..n {
+                if at + k < barSz { bar[at + k] = chars[oi] }
+            }
+            at += n
+        }
+    } else {
+        for k in 0..barSz { bar[k] = '?' }
+    }
+    put(mut &g, strFromBytes(&bar))
+}
+
+fn collectInt(g: mut &G, s: mut &Stat) {
+    var data: []u64 = [u64(0)]
+    let stat = getFile(mut &g, F_STAT)
+    if rdval(&stat, "intr", mut &data, 1 << s.no) {
+        putQuestionMarks(mut &g, 4)
+        return
+    }
+    let old = sanitize(&s, 0, data[0])
+    s.old[0] = data[0]
+    scale(mut &g, data[0] -% old)
+}
+
+fn collectCtx(g: mut &G, s: mut &Stat) {
+    var data: []u64 = [u64(0)]
+    let stat = getFile(mut &g, F_STAT)
+    if rdval(&stat, "ctxt", mut &data, 1 << 1) {
+        putQuestionMarks(mut &g, 4)
+        return
+    }
+    let old = sanitize(&s, 0, data[0])
+    s.old[0] = data[0]
+    scale(mut &g, data[0] -% old)
+}
+
+fn collectBlk(g: mut &G, s: mut &Stat) {
+    var data: []u64 = [u64(0), u64(0)]
+    var fail = false
+    if g.is26 {
+        let ds = getFile(mut &g, F_DISKSTATS)
+        rdvalDiskstats(&ds, mut &data)
+    } else {
+        let stat = getFile(mut &g, F_STAT)
+        fail = rdval(&stat, "page", mut &data, 0 | (1 << 1) | (1 << 2))
+        // Linux 2.4 reports bio in Kbytes, convert to sectors:
+        data[0] = data[0] *% u64(2)
+        data[1] = data[1] *% u64(2)
+    }
+    if fail {
+        putQuestionMarks(mut &g, 9)
+        return
+    }
+    for i in 0..2 {
+        let old = sanitize(&s, i, data[i])
+        s.old[i] = data[i]
+        data[i] = data[i] -% old
+    }
+    scale(mut &g, data[0] *% u64(512))                      // TODO: *sectorsize
+    putC(mut &g, ' ')
+    scale(mut &g, data[1] *% u64(512))
+}
+
+fn collectThreadNr(g: mut &G, s: mut &Stat) {
+    var data: []u64 = [u64(0)]
+    let la = getFile(mut &g, F_LOADAVG)
+    if rdval(&la, "", mut &data, (1 << 4) | 1) {
+        putQuestionMarks(mut &g, 4)
+        return
+    }
+    scale(mut &g, data[0])
+}
+
+fn collectFork(g: mut &G, s: mut &Stat) {
+    var data: []u64 = [u64(0)]
+    let stat = getFile(mut &g, F_STAT)
+    if rdval(&stat, "processes", mut &data, 1 << 1) {
+        putQuestionMarks(mut &g, 4)
+        return
+    }
+    let old = sanitize(&s, 0, data[0])
+    s.old[0] = data[0]
+    scale(mut &g, data[0] -% old)
+}
+
+fn starOrSpace(v: u64): byte {
+    if v != u64(0) { return '*' }
+    return ' '
+}
+
+fn collectIf(g: mut &G, s: mut &Stat) {
+    var data: []u64 = array(4, u64(0))
+    let nd = getFile(mut &g, F_NET_DEV)
+    if rdval(&nd, &s.deviceColon, mut &data, 0 | (1 << 1) | (1 << 3) | (1 << 9) | (1 << 11)) {
+        putQuestionMarks(mut &g, 10)
+        return
+    }
+    for i in 0..4 {
+        let old = sanitize(&s, i, data[i])
+        s.old[i] = data[i]
+        data[i] = data[i] -% old
+    }
+    putC(mut &g, starOrSpace(data[1]))
+    scale(mut &g, data[0])
+    putC(mut &g, starOrSpace(data[3]))
+    scale(mut &g, data[2])
+}
+
+// "Memory" value should not include any caches.
+// IOW: neither "ls -laR /" nor heavy read/write activity
+//      should affect it. For now, bufs, cached & slab are counted as "free" memory
+fn collectMem(g: mut &G, s: mut &Stat) {
+    let meminfo = getFile(mut &g, F_MEMINFO)
+
+    if s.opt == 'd' || s.opt == 'w' {                   // dirty page cache / under writeback
+        var t: []u64 = [u64(0)]
+        if rdval(&meminfo, if s.opt == 'd' { "Dirty:" } else { "Writeback:" }, mut &t, 1 << 1) {
+            putQuestionMarks(mut &g, 4)
+            return
+        }
+        scale(mut &g, t[0] << 10)
+        return
+    }
+
+    var mTotal: []u64 = [u64(0)]
+    if rdval(&meminfo, "MemTotal:", mut &mTotal, 1 << 1) {
+        putQuestionMarks(mut &g, 4)
+        return
+    }
+    if s.opt == 't' {
+        scale(mut &g, mTotal[0] << 10)
+        return
+    }
+
+    var mFree: []u64 = [u64(0)]
+    var mBufs: []u64 = [u64(0)]
+    var mCached: []u64 = [u64(0)]
+    var mSlab: []u64 = [u64(0)]
+    if rdval(&meminfo, "MemFree:", mut &mFree, 1 << 1) || rdval(&meminfo, "Buffers:", mut &mBufs, 1 << 1) ||
+        rdval(&meminfo, "Cached:", mut &mCached, 1 << 1) || rdval(&meminfo, "Slab:", mut &mSlab, 1 << 1) {
+        putQuestionMarks(mut &g, 4)
+        return
+    }
+
+    let free = mFree[0] +% mBufs[0] +% mCached[0] +% mSlab[0]
+    if s.opt == 'f' {
+        scale(mut &g, free << 10)
+    } else {
+        scale(mut &g, (mTotal[0] -% free) << 10)
+    }
+}
+
+fn collectSwp(g: mut &G, s: mut &Stat) {
+    var sTotal: []u64 = [u64(0)]
+    var sFree: []u64 = [u64(0)]
+    let mi = getFile(mut &g, F_MEMINFO)
+    if rdval(&mi, "SwapTotal:", mut &sTotal, 1 << 1) || rdval(&mi, "SwapFree:", mut &sFree, 1 << 1) {
+        putQuestionMarks(mut &g, 4)
+        return
+    }
+    scale(mut &g, (sTotal[0] -% sFree[0]) << 10)
+}
+
+fn collectFd(g: mut &G, s: mut &Stat) {
+    var data: []u64 = [u64(0), u64(0)]
+    let fnr = getFile(mut &g, F_FILENR)
+    if rdval(&fnr, "", mut &data, 0 | (1 << 1) | (1 << 2)) {
+        putQuestionMarks(mut &g, 4)
+        return
+    }
+    scale(mut &g, data[0] -% data[1])
+}
+
+fn pad2(n: int): str { return if n < 10 { "0" + n.toStr() } else { n.toStr() } }
+
+fn collectTv(g: mut &G, s: &Stat, sec: int, usec: int, local: bool) {
+    var us = usec + s.scale / 2
+    var t = sec
+    if us >= 1000000 {
+        t += 1
+        us -= 1000000
+    }
+    let tm = if local { sys.localtime(t) } else { sys.gmtime(t) }
+    var buf = pad2(tm.hour) + ":" + pad2(tm.min) + ":" + pad2(tm.sec)
+    if s.prec != 0 {
+        var frac = (us / s.scale).toStr()
+        while len(frac) < s.prec { frac = "0" + frac }
+        buf += "." + frac
+    }
+    put(mut &g, buf)
+}
+
+fn collectMonotonic(g: mut &G, s: &Stat) {
+    var sec = g.tvSec - g.startSec
+    var usec = g.tvUsec - g.startUsec
+    if usec < 0 {                                       // (int32_t)tv_usec < 0
+        usec += 1000000
+        sec -= 1
+    }
+    collectTv(mut &g, s, sec, usec, false)
+}
+
+fn collectInfo(g: mut &G, stats: mut &[]Stat) {
+    g.gen ^= 1
+    for i in 0..len(stats) {
+        put(mut &g, stats[i].label)
+        let k = stats[i].kind
+        if k == K_CPU {
+            collectCpu(mut &g, mut &stats[i])
+        } else if k == K_INT {
+            collectInt(mut &g, mut &stats[i])
+        } else if k == K_CTX {
+            collectCtx(mut &g, mut &stats[i])
+        } else if k == K_BLK {
+            collectBlk(mut &g, mut &stats[i])
+        } else if k == K_THREAD_NR {
+            collectThreadNr(mut &g, mut &stats[i])
+        } else if k == K_FORK {
+            collectFork(mut &g, mut &stats[i])
+        } else if k == K_IF {
+            collectIf(mut &g, mut &stats[i])
+        } else if k == K_MEM {
+            collectMem(mut &g, mut &stats[i])
+        } else if k == K_SWP {
+            collectSwp(mut &g, mut &stats[i])
+        } else if k == K_FD {
+            collectFd(mut &g, mut &stats[i])
+        } else if k == K_TIME {
+            collectTv(mut &g, &stats[i], g.tvSec, g.tvUsec, true)
+        } else if k == K_MONOTONIC {
+            collectMonotonic(mut &g, &stats[i])
+        }
+    }
+}
+
+fn printOutbuf(g: mut &G) {
+    if len(g.out) > 0 {
+        xio.xwriteStr(1, &g.out)
+        g.out = ""
+    }
+}
+
+fn newStat(kind: int): Stat {
+    return Stat{kind: kind, label: "", old: array(8, u64(0)), barSz: 0, no: 0, deviceColon: "", opt: byte(0), prec: 0, scale: 1}
+}
+
+// strtoul(param, NULL, 0)
+fn strtoulBase0(s: &str): int {
+    var i = 0
+    while i < len(s) && num.isSpace(s[i]) { i += 1 }
+    var neg = false
+    if i < len(s) && (s[i] == '+' || s[i] == '-') {
+        neg = s[i] == '-'
+        i += 1
+    }
+    var base = 10
+    if i + 1 < len(s) && s[i] == '0' && (s[i + 1] == 'x' || s[i + 1] == 'X') {
+        base = 16
+        i += 2
+    } else if i < len(s) && s[i] == '0' {
+        base = 8
+    }
+    var v = 0
+    while i < len(s) {
+        let c = s[i]
+        var d = 99
+        if c >= '0' && c <= '9' { d = int(c) - 48 } else if c >= 'a' && c <= 'f' { d = int(c) - 87 } else if c >= 'A' && c <= 'F' { d = int(c) - 55 }
+        if d >= base { break }
+        v = v * base + d
+        if v > 1000000000000 { v = 1000000000000 }
+        i += 1
+    }
+    return if neg { 0 - v } else { v }
+}
+
+fn initStat(g: mut &G, which: int, param: &str): Option[Stat] {
+    if which == 0 {                                     // n: init_if
+        if len(param) == 0 { bb.showUsage() }
+        var s = newStat(K_IF)
+        s.deviceColon = param + ":"
+        return Some(s)
+    } else if which == 1 {                              // c: init_cpu
+        var sz = if len(param) > 0 { strtoulBase0(param) } else { 10 }
+        if sz <= 0 { sz = 1 }
+        if sz > 1000 { sz = 1000 }
+        var s = newStat(K_CPU)
+        s.barSz = sz
+        return Some(s)
+    } else if which == 2 {                              // m: init_mem
+        var s = newStat(K_MEM)
+        s.opt = if len(param) > 0 { param[0] } else { byte(0) }
+        return Some(s)
+    } else if which == 3 {                              // s: init_swp
+        return Some(newStat(K_SWP))
+    } else if which == 4 {                              // f: init_fd
+        return Some(newStat(K_FD))
+    } else if which == 5 {                              // i: init_int
+        var s = newStat(K_INT)
+        if len(param) == 0 {
+            s.no = 1
+        } else {
+            let n = num.xatoiPositive(param)
+            s.no = n + 2
+        }
+        return Some(s)
+    } else if which == 6 {                              // x: init_ctx
+        return Some(newStat(K_CTX))
+    } else if which == 7 {                              // p: init_fork
+        if len(param) > 0 && param[0] == 'n' { return Some(newStat(K_THREAD_NR)) }
+        return Some(newStat(K_FORK))
+    } else if which == 8 || which == 9 {                // t, T: init_time / init_monotonic
+        var s = newStat(if which == 8 { K_TIME } else { K_MONOTONIC })
+        var prec = (if len(param) > 0 { int(param[0]) } else { 0 }) - 48
+        if prec < 0 { prec = 0 } else if prec > 6 { prec = 6 }
+        s.prec = prec
+        s.scale = 1
+        var p = prec
+        while p < 6 {
+            s.scale *= 10
+            p += 1
+        }
+        return Some(s)
+    } else if which == 10 {                             // b: init_blk
+        return Some(newStat(K_BLK))
+    }
+    // r: init_cr
+    g.finalChar = '\r'
+    return None
+}
+
+fn indexOfOption(c: byte): int {
+    let options = "ncmsfixptTbr"
+    for i in 0..len(options) { if options[i] == c { return i } }
+    return -1
+}
+
+// bytes up to the NUL at from
+fn cstr(b: &[]byte, from: int): str {
+    var s = ""
+    var i = from
+    while i < len(b) && b[i] != 0 {
+        s.addByte(b[i])
+        i += 1
+    }
+    return s
+}
+
+fn cstrlen(b: &[]byte, from: int): int {
+    var i = from
+    while i < len(b) && b[i] != 0 { i += 1 }
+    return i - from
+}
+
+// overlapping_strcpy(dst, src)
+fn strcpyOverlap(b: mut &[]byte, dst: int, src: int) {
+    var d = dst
+    var s = src
+    while true {
+        let c = b[s]
+        b[d] = c
+        if c == 0 { break }
+        d += 1
+        s += 1
+    }
+}
+
+fn nowUsec(): sys.Timespec {
+    let t = sys.clockGettime(sys.CLOCK_REALTIME)
+    return sys.Timespec{sec: t.sec, nsec: t.nsec / 1000}
+}
+
+pub fn main(argv: []str): int {
+    var g = G{gen: 0, is26: false, needSeconds: false, continuousUpdates: false, finalChar: '\n', out: "", delta: u64(1000000),
+        deltanz: u64(1000000), tvSec: 0, tvUsec: 0, startSec: 0, startUsec: 0, files: []}
+    for i in 0..6 { append(mut &g.files, ProcFile{file: "", sz: 0, lastGen: 0}) }
+
+    if sys.chdir("/proc") != 0 { bb.perrorMsgAndDie("can't change directory to '/proc'") }
+
+    // open_read_close("version", buf, sizeof(buf)-1) > 0
+    let vfd = sys.open("version", sys.O_RDONLY)
+    if vfd >= 0 {
+        var vb: []byte = array(31, byte(0))
+        let n = sys.fullRead(vfd, mut &vb, 31)
+        sys.close(vfd)
+        if n > 0 {
+            let vs = strFromBytes(&vb[0..n])
+            var has24 = false
+            let pat = " 2.4."
+            var i = 0
+            while i + len(pat) <= len(vs) {
+                if vs[i..i + len(pat)] == pat { has24 = true }
+                i += 1
+            }
+            g.is26 = !has24
+        }
+    }
+
+    let o = getopt.getopt32(&argv, "d:")
+    if o.flags != 0 {
+        let optD = o.arg('d').clone()
+        if len(optD) == 0 || optD[0] != '-' {
+            g.delta = u64(num.xatou(&optD)) *% u64(1000)
+            g.deltanz = if g.delta > u64(0) { g.delta } else { u64(1) }
+            g.needSeconds = u64(1000000) % g.deltanz != u64(0)
+        } else {
+            g.continuousUpdates = true
+        }
+    }
+    if len(o.argv) == 0 { bb.showUsage() }
+
+    // Can use argv[0] directly, but this will mess up parameters as seen by e.g. ps. Making a copy...
+    var b: []byte = []
+    for c in o.argv[0].bytes() { append(mut &b, c) }
+    append(mut &b, byte(0))
+    var stats: []Stat = []
+    var cur = 0
+    var prev = 0
+    while true {
+        prev = cur
+        var found = false
+        while true {                                    // again:
+            var at = cur
+            while b[at] != 0 && b[at] != '%' { at += 1 }
+            if b[at] == 0 {
+                cur = -1
+                break
+            }
+            cur = at
+            if b[cur + 1] == '%' {                     // %%
+                strcpyOverlap(mut &b, cur, cur + 1)
+                cur += 1
+                continue
+            }
+            found = true
+            break
+        }
+        if !found { break }
+        b[cur] = 0                                     // overwrite %
+        cur += 1
+        var param = 0
+        var optIdx = -1
+        if b[cur] == '[' {
+            // format: %[foptstring]
+            cur += 1
+            optIdx = if b[cur] == 0 { 12 } else { indexOfOption(b[cur]) }
+            param = cur + 1
+            while b[cur] != ']' {
+                if b[cur] == 0 { bb.showUsage() }
+                cur += 1
+            }
+            b[cur] = 0                                 // overwrite ]
+            cur += 1
+        } else {
+            // format: %NNNNNNf
+            param = cur
+            while b[cur] >= '0' && b[cur] <= '9' { cur += 1 }
+            if b[cur] == 0 { bb.showUsage() }
+            optIdx = indexOfOption(b[cur])
+            b[cur] = 0                                 // overwrite format char
+            cur += 1
+        }
+        if optIdx < 0 || optIdx >= 12 { bb.showUsage() }
+        match initStat(mut &g, optIdx, &cstr(&b, param)) {
+            Some(s0) {
+                var s = s0
+                s.label = cstr(&b, prev)
+                append(mut &stats, s)
+            }
+            None {
+                // %r option. remove it from string
+                strcpyOverlap(mut &b, prev + cstrlen(&b, prev), cur)
+                cur = prev
+            }
+        }
+    }
+    if b[prev] != 0 {
+        var s = newStat(K_LITERAL)
+        s.label = cstr(&b, prev)
+        append(mut &stats, s)
+    }
+
+    // Generate first samples but do not print them, they're bogus
+    collectInfo(mut &g, mut &stats)
+    g.out = ""
+
+    if !g.continuousUpdates {
+        let t = nowUsec()
+        g.tvSec = t.sec
+        g.tvUsec = t.nsec
+        let us = if g.delta > u64(1000000) { u64(1000000) } else { g.delta -% u64(g.tvUsec) % g.deltanz }
+        sys.nanosleep(0, int(us) * 1000)
+    }
+
+    let st = nowUsec()
+    g.startSec = st.sec
+    g.startUsec = st.nsec
+    g.tvSec = g.startSec
+    g.tvUsec = g.startUsec
+
+    // Move back start of monotonic time a bit, to syncronize fractionals of %T and %t
+    if !g.continuousUpdates {
+        if g.delta == u64(0) { sys.kill(sys.getpid(), 8) }             // C divides by zero here: SIGFPE
+        g.startUsec -= int(u64(g.startUsec) % g.delta)
+    }
+
+    while true {
+        collectInfo(mut &g, mut &stats)
+        putC(mut &g, g.finalChar)
+        printOutbuf(mut &g)
+
+        // Negative delta -> no usleep at all
+        // This will hog the CPU but you can have REALLY GOOD time resolution ;)
+        if !g.continuousUpdates {
+            var rem = u64(0)
+            while true {
+                let t = nowUsec()
+                g.tvSec = t.sec
+                g.tvUsec = t.nsec
+                if g.needSeconds {
+                    rem = g.delta -% (u64(g.tvSec) *% u64(1000000) +% u64(g.tvUsec)) % g.deltanz
+                } else {
+                    rem = g.delta -% u64(g.tvUsec) % g.deltanz
+                }
+                // Sometimes kernel wakes us up just a tiny bit earlier than asked
+                // Do not go to very short sleep in this case
+                if rem < u64(100) {                    // less than 0.1ms to sleep?
+                    if rem < g.delta / u64(128) {      // cater for tiny cases like -d10
+                        rem = rem +% g.delta
+                    }
+                }
+                if rem <= u64(10 * 1000 * 1000) { break }
+                sys.nanosleep(int(rem / u64(1000000)) - 1, 0)
+            }
+            let r = int(rem & u64(0xffffffff))
+            sys.nanosleep(r / 1000000, (r % 1000000) * 1000)
+        }
+        let t = nowUsec()
+        g.tvSec = t.sec
+        g.tvUsec = t.nsec
+    }
+    return 0
+}

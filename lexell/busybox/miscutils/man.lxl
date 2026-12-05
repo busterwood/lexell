@@ -1,0 +1,313 @@
+// man: format and display manual pages. A port of miscutils/man.c.
+// applet: man
+
+import "../archival/libarchive/open_transformer"
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/parse_config_g" as parse_config
+import "../libbb/sys"
+import "../libbb/vfork_daemon_rexec"
+
+const OPT_a: int = 1
+const OPT_w: int = 2
+
+type Cfg = record { col: str; tbl: str; nroff: str; pager: str; optW: bool; optA: bool }
+
+fn isSpaceB(c: byte): bool { return c == ' ' || (c >= 9 && c <= 13) }
+
+fn atoiStr(s: &str): int {
+    var i = 0
+    while i < len(s) && isSpaceB(s[i]) { i += 1 }
+    var neg = false
+    if i < len(s) && (s[i] == '+' || s[i] == '-') {
+        neg = s[i] == '-'
+        i += 1
+    }
+    var v = 0
+    while i < len(s) && s[i] >= '0' && s[i] <= '9' {
+        v = v * 10 + int(s[i] - '0')
+        if v > 100000000000 { break }
+        i += 1
+    }
+    return if neg { 0 - v } else { v }
+}
+
+// get_terminal_width(-1).
+fn terminalWidth(): int {
+    var fd = -1
+    var closeMe = -1
+    if sys.isatty(1) { fd = 1 }
+    else if sys.isatty(2) { fd = 2 }
+    else if sys.isatty(0) { fd = 0 }
+    else {
+        fd = sys.open("/dev/tty", sys.O_RDONLY)
+        closeMe = fd
+    }
+    var v = 0
+    var win: []byte = array(8, byte(0))
+    if fd >= 0 && sys.ioctl(fd, 0x5413, mut &win) == 0 && (int(win[0]) | int(win[1])) != 0 {
+        v = int(win[2]) | (int(win[3]) << 8)
+    }
+    // Envvars override even if "value" from ioctl is valid (non-zero)
+    match sys.getenv("COLUMNS") {
+        Some(s) { v = atoiStr(&s) }
+        None {}
+    }
+    if closeMe >= 0 { sys.close(closeMe) }
+    if v <= 1 || v >= 30000 { v = 80 }
+    return v
+}
+
+// the first occurrence of what in s, -1 when none
+fn indexOf(s: &str, what: &str): int {
+    if len(what) > len(s) { return -1 }
+    var i = 0
+    while i + len(what) <= len(s) {
+        if s[i..i + len(what)] == what { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn isSectionName(sections: &str, s: &str): bool {
+    let i = indexOf(sections, s)
+    if i >= 0 {
+        let l = len(s)
+        return i + l >= len(sections) || sections[i + l] == ':'
+    }
+    return false
+}
+
+fn addManpath(list: mut &[]str, path: &str) {
+    var p = 0
+    while p < len(path) {
+        var next = -1
+        for i in p..len(path) {
+            if path[i] == ':' {
+                next = i
+                break
+            }
+        }
+        if next == p {          // "::"?
+            p = next + 1
+            continue
+        }
+        let end = if next >= 0 { next } else { len(path) }
+        let elem = path[p..end].clone()
+        var have = false
+        for e in list { if e == elem { have = true } }
+        if !have { append(mut &list, elem) }
+        if next < 0 { break }
+        p = next + 1
+    }
+}
+
+fn ifRedefined(v: &str, key: &str, line: &str): str {
+    if len(line) < len(key) || line[0..len(key)] != key { return v.clone() }
+    let rest = line[len(key)..].clone()
+    if len(rest) == 0 || !isSpaceB(rest[0]) { return v.clone() }
+    var i = 0
+    while i < len(rest) && isSpaceB(rest[i]) { i += 1 }
+    return rest[i..].clone()
+}
+
+fn showManpage(cfg: &Cfg, manFilename: &str, man: bool, level: int): bool {
+    for ext in [".lzma", ".xz", ".bz2", ".gz"] {
+        if runManPipe(cfg, manFilename + ext, man, level) { return true }
+    }
+    return runManPipe(cfg, manFilename, man, level)
+}
+
+fn runManPipe(cfg: &Cfg, manFilename0: &str, man: bool, level: int): bool {
+    var manFilename = manFilename0.clone()
+    // Prevent man page link loops
+    if level > 10 { return false }
+    if sys.access(&manFilename, 4) != 0 { return false }
+    if cfg.optW {
+        bb.outLine(&manFilename)
+        return true
+    }
+    if man {          // man page, not cat page
+        // Is this a link to another manpage? The link has ".so another_man_page" on the first line.
+        var ordinary = true
+        match sys.stat(&manFilename) {
+            None { bb.perrorMsgAndDie("can't stat '" + manFilename + "'") }
+            Some(sb) {
+                if sb.size <= 300 {
+                    match open_transformer.xmallocOpenZippedReadClose(&manFilename, 0) {
+                        Some(line0) {
+                            if len(line0) >= 4 && line0[0..4] == ".so " {
+                                // Example: man2/path_resolution.2.gz contains ".so man7/path_resolution.7\n<junk>"
+                                var line = line0.clone()
+                                for i in 0..len(line) { if line[i] == '\n' || line[i] == 0 {
+                                    line = line[0..i].clone()
+                                    break
+                                } }
+                                var lk = 4
+                                while lk < len(line) && isSpaceB(line[lk]) { lk += 1 }
+                                let linkname = line[lk..].clone()
+                                var mf = manFilename.clone()
+                                while len(mf) >= 2 && mf[0] == '.' && mf[1] == '/' { mf = mf[2..].clone() }
+                                var slash = -1
+                                for i in 0..len(mf) { if mf[i] == '/' { slash = i } }
+                                var dir = ""
+                                if slash < 0 { dir = "." } else { dir = mf[0..slash].clone() }
+                                // If link has slashes (however many), we go back *once*.
+                                if indexOf(&linkname, "/") >= 0 {
+                                    if slash < 0 {          // man_filename had no path
+                                        dir = ".."
+                                    } else {
+                                        var s2 = -1
+                                        for i in 0..len(dir) { if dir[i] == '/' { s2 = i } }
+                                        if s2 < 0 { dir = "." } else { dir = dir[0..s2].clone() }
+                                    }
+                                }
+                                // Links do not have .gz extensions, even if manpage is compressed
+                                let target = dir + "/" + linkname
+                                if showManpage(cfg, &target, man, level + 1) { return true }
+                                // else: show the link, it's better than nothing. NB: man_filename
+                                // now names the link's target (as in the C code), which is what is opened
+                                manFilename = target.clone()
+                            }
+                        }
+                        None {}
+                    }
+                }
+            }
+        }
+    }
+    // ordinary_manpage
+    sys.close(0)
+    open_transformer.openZipped(&manFilename, false)          // guaranteed to use fd 0
+    var cmd = ""
+    if man {
+        var w = terminalWidth()
+        if w > 10 { w -= 2 }
+        // "2>&1" is added so that nroff errors are shown in pager too.
+        cmd = cfg.tbl + " | " + cfg.nroff + " -rLL=" + w.toStr() + "n -rLT=" + w.toStr() + "n 2>&1 | " + cfg.pager
+    } else {
+        cmd = cfg.pager.clone()
+    }
+    bb.flushAll()
+    var shArgs: []str = ["/bin/sh", "-c", cmd.clone()]
+    vfork_daemon_rexec.spawnAndWait(&shArgs)
+    return true
+}
+
+pub fn main(argv: []str): int {
+    var cfg = Cfg{col: "col", tbl: "tbl", nroff: "nroff -mandoc", pager: "less", optW: false, optA: false}
+    let o = getopt.getopt32(&argv, "^+aw\0-1")         // at least one arg
+    cfg.optA = o.flags & OPT_a != 0
+    cfg.optW = o.flags & OPT_w != 0
+    var args: []str = []
+    for a in &o.argv { append(mut &args, a.clone()) }
+    var confSecList = "0p:1:1p:2:3:3p:4:5:6:7:8:9"
+    var manPathList: []str = []
+    match sys.getenv("MANPATH") {
+        Some(p) { addManpath(mut &manPathList, &p) }
+        None {}
+    }
+    // Parse man.conf[ig] or man_db.conf
+    var parser = parse_config.open("/etc/man.config")
+    if parser.isNone() { parser = parse_config.open("/etc/man.conf") }
+    if parser.isNone() { parser = parse_config.open("/etc/man_db.conf") }
+    match parser {
+        None {}
+        Some(p0) {
+            var p = p0
+            while true {
+                match parse_config.read(mut &p, 2, 0, "# \t", parse_config.PARSE_NORMAL) {
+                    None { break }
+                    Some(t) {
+                        if len(t) < 2 { continue }
+                        if t[0] == "DEFINE" {
+                            cfg.col = ifRedefined(&cfg.col, "col", &t[1])
+                            cfg.tbl = ifRedefined(&cfg.tbl, "tbl", &t[1])
+                            cfg.nroff = ifRedefined(&cfg.nroff, "nroff", &t[1])
+                            cfg.pager = ifRedefined(&cfg.pager, "pager", &t[1])
+                        } else if t[0] == "MANPATH" || t[0] == "MANDATORY_MANPATH" {
+                            addManpath(mut &manPathList, &t[1])
+                        }
+                        if t[0] == "MANSECT" { confSecList = t[1].clone() }
+                    }
+                }
+            }
+            p.close()
+        }
+    }
+    if len(manPathList) == 0 { manPathList = ["/usr/man", "/usr/share/man"] }
+    // environment overrides setting from man.config
+    match sys.getenv("MANPAGER") {
+        Some(e) { cfg.pager = e.clone() }
+        None {
+            match sys.getenv("PAGER") {
+                Some(e) { cfg.pager = e.clone() }
+                None {}
+            }
+        }
+    }
+    if !sys.isatty(1) {
+        sys.setenv("GROFF_NO_SGR", "1")
+        cfg.pager = cfg.col + " -b -p -x"
+    }
+    // is 1st ARG a SECTION?
+    var secList = confSecList.clone()
+    var ai = 0
+    if isSectionName(&confSecList, &args[0]) && len(args) > 1 {
+        // yes
+        secList = args[0].clone()
+        ai = 1
+    }
+    var notFound = false
+    while ai < len(args) {
+        var arg = args[ai].clone()
+        ai += 1
+        var found = false
+        if indexOf(&arg, "/") >= 0 {
+            found = showManpage(&cfg, &arg, true, 0)
+        } else {
+            var done = false
+            // for each MANPATH
+            for curPath in &manPathList {
+                if done { break }
+                var curSect = secList.clone()
+                // is MANPAGE of the form NAME.SECTION?
+                var dot = -1
+                for i in 0..len(arg) { if arg[i] == '.' { dot = i } }
+                if dot >= 0 && isSectionName(&confSecList, &arg[dot + 1..]) {
+                    curSect = arg[dot + 1..].clone()
+                    arg = arg[0..dot].clone()
+                    dot = -2             // truncated: restored below
+                }
+                var p = 0
+                while true {         // for each SECTION in cur_sect
+                    var e = p
+                    while e < len(curSect) && curSect[e] != ':' { e += 1 }
+                    let sect = curSect[p..e].clone()
+                    var cat0man1 = 0
+                    // Search for cat, then man page
+                    while cat0man1 < 2 {
+                        let manFilename = curPath + "/" + (if cat0man1 == 0 { "cat" } else { "man" }) + sect + "/" + arg + "." + sect
+                        let foundHere = showManpage(&cfg, &manFilename, cat0man1 == 1, 0)
+                        if foundHere { found = true }
+                        cat0man1 += (if foundHere { 1 } else { 0 }) + 1
+                    }
+                    if found && !cfg.optA {
+                        done = true
+                        break
+                    }
+                    p = e
+                    while p < len(curSect) && curSect[p] == ':' { p += 1 }
+                    if p >= len(curSect) { break }
+                }
+                if done { break }
+                if dot == -2 { arg = arg + "." + curSect }
+            }
+        }
+        if !found {
+            bb.errorMsg("no manual entry for '" + arg + "'")
+            notFound = true
+        }
+    }
+    return if notFound { 1 } else { 0 }
+}

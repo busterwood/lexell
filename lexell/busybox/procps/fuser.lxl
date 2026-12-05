@@ -1,0 +1,343 @@
+// fuser: a port of procps/fuser.c.
+// applet: fuser
+
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/num"
+import "../libbb/sys"
+import "../libbb/u_signal_names"
+import "../libbb/xio"
+
+const MAX_LINE: int = 255
+
+const OPT_MOUNT: int = 1 << 0
+const OPT_KILL: int = 1 << 1
+const OPT_SILENT: int = 1 << 2
+const OPT_IP6: int = 1 << 3
+const OPT_IP4: int = 1 << 4
+
+// recursion_depth values
+const PROC_NET: int = 0
+const PROC_DIR: int = 1
+const PROC_DIR_LINKS: int = 2
+const PROC_SUBDIR_LINKS: int = 3
+
+type Ino = value record { dev: int; ino: int }
+
+type Ctx = record {
+    opt: int
+    depth: int
+    mypid: int
+    inodes: []Ino
+    killFailed: int
+    killsig: int
+}
+
+fn addInode(g: mut &Ctx, dev: int, ino: int) {
+    for it in g.inodes {
+        if it.dev == dev && it.ino == ino { return }
+    }
+    append(mut &g.inodes, Ino{dev: dev, ino: ino})
+}
+
+fn searchDevInode(g: &Ctx, dev: int, ino: int): bool {
+    for it in g.inodes {
+        if it.dev == dev {
+            if g.opt & OPT_MOUNT != 0 { return true }
+            if it.ino == ino { return true }
+        }
+    }
+    return false
+}
+
+fn isHex(c: byte): bool { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+fn allDigits(s: &str): bool {
+    if len(s) == 0 { return false }
+    for i in 0..len(s) { if !num.isDigit(s[i]) { return false } }
+    return true
+}
+
+fn allHex(s: &str): bool {
+    if len(s) == 0 { return false }
+    for i in 0..len(s) { if !isHex(s[i]) { return false } }
+    return true
+}
+
+fn hexVal(s: &str): int {
+    var v = 0
+    for i in 0..len(s) {
+        let c = s[i]
+        let d = if c >= '0' && c <= '9' { int(c) - 48 } else if c >= 'a' { int(c) - 87 } else { int(c) - 55 }
+        v = (v << 4) | d
+    }
+    return v
+}
+
+fn decVal(s: &str): int {
+    var v = 0
+    for i in 0..len(s) { v = v * 10 + (int(s[i]) - 48) }
+    return v
+}
+
+fn words(line: &str): []str {
+    var out: []str = []
+    var cur = ""
+    for i in 0..len(line) {
+        if num.isSpace(line[i]) {
+            if len(cur) > 0 {
+                append(mut &out, cur.clone())
+                cur = ""
+            }
+        } else {
+            cur.addByte(line[i])
+        }
+    }
+    if len(cur) > 0 { append(mut &out, cur) }
+    return out
+}
+
+// "HEX:HEX" -> (a, b), ok
+type Pair = value record { a: str; b: str; ok: bool }
+fn splitColon(s: &str): Pair {
+    for i in 0..len(s) {
+        if s[i] == ':' { return Pair{a: s[0..i].clone(), b: s[i + 1..len(s)].clone(), ok: true} }
+    }
+    return Pair{a: "", b: "", ok: false}
+}
+
+fn hexPair(s: &str): bool {
+    let p = splitColon(s)
+    return p.ok && allHex(&p.a) && allHex(&p.b)
+}
+
+// scan_proc_net_or_maps: returns true when a process maps a wanted file (PROC_DIR_LINKS
+// depth), and records the inodes of the sockets of port (PROC_NET depth).
+fn scanProcNetOrMaps(g: mut &Ctx, path: &str, port: int): bool {
+    let fo = xio.fopenForRead(path)
+    if fo.isNone() { return false }
+    var f = fo.unwrap()
+    var sockDev = 0
+    if g.depth == PROC_NET {
+        // find socket dev
+        let fd = sys.socket(2, 2, 0)            // AF_INET, SOCK_DGRAM
+        if fd >= 0 {
+            match sys.fstat(fd) {
+                Some(st) { sockDev = st.dev }
+                None {}
+            }
+            sys.close(fd)
+        }
+    }
+    var retval = false
+    while true {
+        var line = ""
+        match f.getlineNl() {
+            Some(l) { line = l }
+            None { break }
+        }
+        // fgets(line, MAX_LINE): at most 254 characters at a time
+        var at = 0
+        var stop = false
+        while at < len(line) {
+            var e = at + (MAX_LINE - 1)
+            if e > len(line) { e = len(line) }
+            let w = words(&line[at..e])
+            at = e
+            if g.depth == PROC_NET {
+                // "%*d: %64[0-9A-Fa-f]:%x %*x:%*x %*x %*x:%*x %*x:%*x %*x %*d %*d %llu"
+                if len(w) < 10 { continue }
+                if len(w[0]) < 2 || w[0][len(w[0]) - 1] != ':' || !allDigits(&w[0][0..len(w[0]) - 1]) { continue }
+                let ap = splitColon(&w[1])
+                if !ap.ok || !allHex(&ap.a) || len(ap.a) > 64 || !allHex(&ap.b) { continue }
+                if !hexPair(&w[2]) || !allHex(&w[3]) || !hexPair(&w[4]) || !hexPair(&w[5]) || !allHex(&w[6]) { continue }
+                if !allDigits(&w[7]) || !allDigits(&w[8]) || !allDigits(&w[9]) { continue }
+                let r = len(ap.a)
+                if r == 8 && g.opt & OPT_IP6 != 0 { continue }
+                if r > 8 && g.opt & OPT_IP4 != 0 { continue }
+                if hexVal(&ap.b) == port { addInode(mut &g, sockDev, decVal(&w[9])) }
+            } else {
+                // "%*s %*s %*s %x:%x %llu"
+                if len(w) < 5 { continue }
+                let mm = splitColon(&w[3])
+                if !mm.ok || !allHex(&mm.a) || !allHex(&mm.b) || !allDigits(&w[4]) { continue }
+                let major = hexVal(&mm.a)
+                let minor = hexVal(&mm.b)
+                let ino = decVal(&w[4])
+                if major != 0 && minor != 0 && ino != 0 {
+                    retval = searchDevInode(&g, sys.makedev(major, minor), ino)
+                    if retval {
+                        stop = true
+                        break
+                    }
+                }
+            }
+        }
+        if stop { break }
+    }
+    f.close()
+    return retval
+}
+
+fn scanRecursive(g: mut &Ctx, path: &str): bool {
+    var entries: []sys.Dirent = []
+    match sys.readdirAll(path) {
+        Some(e) { entries = e }
+        None { return false }
+    }
+    g.depth += 1
+    var retval = false
+    var stopScan = false
+    for ent in entries {
+        if stopScan { break }
+        var subpath = ""
+        match bb.concatSubpath(path, &ent.name) {
+            Some(sp) { subpath = sp }
+            None { continue }                      // . or ..
+        }
+        let d = g.depth
+        if d == PROC_DIR {
+            let n = num.strtou(&ent.name, 10)
+            if n.err != 0 { continue }
+            let pid = n.value
+            // "this PID doesn't use specified FILEs or PORT/PROTO":
+            if pid == g.mypid || !scanRecursive(mut &g, &subpath) { continue }
+            if g.opt & OPT_KILL != 0 {
+                if sys.kill(pid, g.killsig) != 0 {
+                    bb.perrorMsg("kill pid " + ent.name)
+                    g.killFailed = 1
+                }
+            }
+            if g.opt & OPT_SILENT == 0 { bb.out(ent.name + " ") }
+            retval = true
+        } else if d == PROC_DIR_LINKS {
+            let nm = ent.name.clone()
+            var scanLink = false
+            if nm == "cwd" || nm == "exe" || nm == "root" {
+                scanLink = true
+            } else if nm == "fd" || nm == "lib" || nm == "mmap" {
+                stopScan = scanRecursive(mut &g, &subpath)
+                if stopScan { retval = stopScan }
+            } else if nm == "maps" {
+                stopScan = scanProcNetOrMaps(mut &g, &subpath, 0)
+                if stopScan { retval = stopScan }
+            }
+            if scanLink {
+                match sys.stat(&subpath) {
+                    Some(st) {
+                        stopScan = searchDevInode(&g, st.dev, st.ino)
+                        if stopScan { retval = stopScan }
+                    }
+                    None {}
+                }
+            }
+        } else if d == PROC_SUBDIR_LINKS {
+            match sys.stat(&subpath) {
+                Some(st) {
+                    stopScan = searchDevInode(&g, st.dev, st.ino)
+                    if stopScan { retval = stopScan }
+                }
+                None {}
+            }
+        }
+    }
+    g.depth -= 1
+    return retval
+}
+
+// sscanf(arg, "%u/%4s", &port, ...) == 2: the port and the protocol, if arg has that form.
+type PortProto = value record { ok: bool; port: int; proto: str }
+fn parsePortProto(arg: &str): PortProto {
+    var i = 0
+    while i < len(arg) && num.isSpace(arg[i]) { i += 1 }
+    var neg = false
+    if i < len(arg) && (arg[i] == '+' || arg[i] == '-') {
+        neg = arg[i] == '-'
+        i += 1
+    }
+    let ds = i
+    var v = 0
+    while i < len(arg) && num.isDigit(arg[i]) {
+        v = (v * 10 + (int(arg[i]) - 48)) & 0xffffffffffff
+        i += 1
+    }
+    if i == ds || i >= len(arg) || arg[i] != '/' { return PortProto{ok: false, port: 0, proto: ""} }
+    i += 1
+    // %4s: skips white space, then up to 4 non-space characters
+    while i < len(arg) && num.isSpace(arg[i]) { i += 1 }
+    var proto = ""
+    while i < len(arg) && !num.isSpace(arg[i]) && len(proto) < 4 {
+        proto.addByte(arg[i])
+        i += 1
+    }
+    if len(proto) == 0 { return PortProto{ok: false, port: 0, proto: ""} }
+    var port = v & 0xffffffff
+    if neg { port = (0 - port) & 0xffffffff }
+    return PortProto{ok: true, port: port, proto: proto}
+}
+
+pub fn main(argv0: []str): int {
+    var g = Ctx{opt: 0, depth: 0, mypid: sys.getpid(), inodes: [], killFailed: 0, killsig: 9}
+    var argv: []str = []
+
+    // Handle -SIGNAL. Oh my...
+    var found = false
+    var i = 1
+    append(mut &argv, argv0[0].clone())
+    while i < len(argv0) {
+        let arg = argv0[i].clone()
+        if found || len(arg) == 0 || arg[0] != '-' {
+            append(mut &argv, arg)
+            i += 1
+            continue
+        }
+        if len(arg) >= 2 && arg[1] == '-' && len(arg) == 2 {            // "--"
+            // the rest is copied as is
+            while i < len(argv0) {
+                append(mut &argv, argv0[i].clone())
+                i += 1
+            }
+            break
+        }
+        if len(arg) == 2 && (arg[1] == '4' || arg[1] == '6') {          // it's "-4" or "-6"
+            append(mut &argv, arg)
+            i += 1
+            continue
+        }
+        let sig = u_signal_names.getSignum(&arg[1..len(arg)])
+        if sig < 0 {
+            append(mut &argv, arg)
+            i += 1
+            continue
+        }
+        // "-SIGNAL" option found. Remove it and bail out
+        g.killsig = sig
+        found = true
+        i += 1
+    }
+
+    let o = getopt.getopt32(&argv, "^mks64\0-1")           // at least one arg
+    g.opt = o.flags
+
+    for a in o.argv {
+        // parse net arg
+        let pp = parsePortProto(&a)
+        let path = "/proc/net/" + pp.proto
+        if pp.ok && sys.access(&path, 4) == 0 {
+            // PORT/PROTO
+            scanProcNetOrMaps(mut &g, &path, pp.port)
+        } else {
+            // FILE
+            match sys.stat(&a) {
+                Some(st) { addInode(mut &g, st.dev, st.ino) }
+                None { bb.perrorMsgAndDie("can't stat '" + a + "'") }
+            }
+        }
+    }
+
+    if scanRecursive(mut &g, "/proc") {
+        if g.opt & OPT_SILENT == 0 { bb.out("\n") }
+        return g.killFailed
+    }
+    return 1
+}
