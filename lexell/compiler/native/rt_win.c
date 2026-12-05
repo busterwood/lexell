@@ -3192,7 +3192,7 @@ static int rt_errno_of(uint32_t e) {
     case 5: return 13;                  /* access denied */
     case 32: return 11;                 /* sharing violation: busy */
     case 80: case 183: return 17;       /* exists */
-    case 145: return 20;                /* not a directory: a directory entry is not empty? */
+    case 145: return 39;                /* ERROR_DIR_NOT_EMPTY: a directory not empty */
     case 267: return 20;                /* not a directory */
     default: return (int)(e < 200 ? e : 5);
     }

@@ -22,7 +22,11 @@
 # live:  the library tests that need a database or another running service (the `*_live*`
 #        tests), and the native backend on the same. These are not part of quick or full so
 #        that those tiers stay hermetic and deterministic.
-# Builds are cached (tools/cbuild.py; LXL_NOCACHE=1 disables, LXL_CACHE sets the directory).
+# The steps that compile a program twice - the three native ones, which build it as C and
+# natively and compare - run with LXL_CACHE=1: the C side is gcc work nobody wants three times
+# a gate, and the key is the C text's hash, so a cached binary is the binary that C would
+# compile. Every other step builds natively, as cbuild's default; the seed step alone sets
+# LXL_CC=1, since emitting C is what it checks. LXL_NOCACHE=1 turns the cache off.
 set -u
 tier=${1:-}
 case "$tier" in quick|full|live) ;; *) echo "usage: $0 quick|full|live" >&2; exit 2;; esac
@@ -33,7 +37,7 @@ J8=$(( J / 2 > 0 ? J / 2 : 1 ))
 if [ "$tier" = live ]; then
   steps=(
     "lib (live)|python3 lexell/lib/run_tests.py --live -j 8"
-    "native lib+run (live)|python3 lexell/tests/run_native.py --lib --live"
+    "native lib+run (live)|LXL_CACHE=1 python3 lexell/tests/run_native.py --lib --live"
     "redteam live|python3 lexell/redteam/rt.py lexell/lib/tests/run/pgwire_live.lxl lexell/lib/tests/run/pgwire_live_tls.lxl lexell/lib/tests/run/task_postgres_async.lxl lexell/lib/tests/run/task_postgres_pool.lxl"
     "redteam live tsan|LXL_SAN=thread python3 lexell/redteam/rt.py lexell/lib/tests/run/task_postgres_async.lxl lexell/lib/tests/run/task_postgres_pool.lxl"
   )
@@ -45,9 +49,9 @@ else
     "lib|python3 lexell/lib/run_tests.py -j $J8"
     "doc examples|python3 lexell/tools/doc_check.py"
     "borrow check|python3 lexell/tools/borrow_check.py -j $J8"
-    "native lib+run|python3 lexell/tests/run_native.py --lib -j 2"
-    "native -O lib+run|python3 lexell/tests/run_native.py --lib --opt -j 2"
-    "native lib epoll|LXL_URING=0 python3 lexell/tests/run_native.py --lib -j 2"
+    "native lib+run|LXL_CACHE=1 python3 lexell/tests/run_native.py --lib -j 2"
+    "native -O lib+run|LXL_CACHE=1 python3 lexell/tests/run_native.py --lib --opt -j 2"
+    "native lib epoll|LXL_URING=0 LXL_CACHE=1 python3 lexell/tests/run_native.py --lib -j 2"
     "native selfbuild|bash lexell/tools/native_selfbuild.sh"
   )
 fi
@@ -61,7 +65,7 @@ if [ "$tier" = full ]; then
     "redteam tasks|python3 lexell/redteam/rt.py $(ls lexell/lib/tests/run/task_*.lxl lexell/lib/tests/run/net_*.lxl lexell/lib/tests/run/proc_*.lxl lexell/lib/tests/run/url_*.lxl lexell/lib/tests/run/http_*.lxl lexell/lib/tests/run/pgwire_*.lxl lexell/lib/tests/run/redis_*.lxl | grep -v -e '_live' -e 'task_postgres_' | tr '\n' ' ')"
     "redteam regex|python3 lexell/redteam/rt.py lexell/lib/tests/run/regex_*.lxl lexell/lib/tests/run/regex_re2search/main.lxl"
     "redteam tsan|LXL_SAN=thread python3 lexell/redteam/rt.py lexell/lib/tests/run/task_blocking_*.lxl lexell/lib/tests/run/net_*.lxl lexell/lib/tests/run/redis_basic.lxl"
-    "native redteam|python3 lexell/tests/run_native.py --lib --redteam"
+    "native redteam|LXL_CACHE=1 python3 lexell/tests/run_native.py --lib --redteam"
     "native generated|python3 lexell/tests/vrgen.py -n 200"
     "native loops gen|python3 lexell/tests/loopgen.py -n 200"
     "http framing gen|python3 lexell/tests/httpgen.py -n 40"
