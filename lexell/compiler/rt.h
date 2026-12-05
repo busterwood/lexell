@@ -184,6 +184,7 @@ static rt_task* rt_cur = &rt_root;
 static char* rt_stack_top;
 static size_t rt_stack_max;
 static pthread_t rt_main_thr;       /* a fault on a helper thread (C code, stage C1c) is not ours */
+static pid_t rt_loop_pid;                  /* the process the event loop's kernel objects belong to */
 static void rt_segv(int sig, siginfo_t* si, void* uc) {
     char* a = si->si_addr;
     (void)uc;
@@ -257,6 +258,7 @@ static void rt_init(int argc, char** argv) {
     rt_argc = argc; rt_argv = argv;
     rt_stack_top = __builtin_frame_address(0);
     rt_main_thr = pthread_self();
+    rt_loop_pid = getpid();
     rt_stack_max = getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY ? rl.rlim_cur : (size_t)1 << 30;
     ss.ss_sp = alt; ss.ss_size = sizeof alt;
     sigaltstack(&ss, 0);
@@ -2016,8 +2018,10 @@ static int64_t rt_fd_until(int64_t ms, bool cancellable) {
    With cancellable, the task's cancellation and deadline end the wait too; with ms >= 0, so do
    ms milliseconds. 0 ready, 1 cancelled, 3 a deadline or ms passed (as lxllib_net_wait), or
    -errno when epoll refuses fd. */
+static void rt_fork_check(void);
 int64_t lxllib_fd_wait(int64_t fd, int64_t dir, int64_t ms, bool cancellable, const char* w) {
     rt_nopark(w);
+    rt_fork_check();
     if (cancellable && rt_cur->cancelled) return 1;
     if ((cancellable && rt_expired()) || ms == 0) return 3;
     int r = rt_fd_room(fd);
@@ -2326,7 +2330,9 @@ static void rt_sigset_of(uint64_t m, sigset_t* s) {
         if (m >> i & 1) sigaddset(s, i + 1);
 }
 /* Watches the signals of mask (bit s-1 for signal s): 0, or -errno. */
+static void rt_fork_check(void);
 int64_t lxllib_sig_watch(int64_t mask) {
+    rt_fork_check();
     uint64_t m = rt_sig_watched | (uint64_t)mask;
     if (m == rt_sig_watched) return 0;
     int r = rt_fd_room(0);
@@ -2466,8 +2472,7 @@ void* lxllib_creg_enter(int64_t mask) {
 int64_t lxllib_creg_leave(void* p) {
     rt_creg* r = p;
     for (rt_creg** q = &rt_cregs; *q; q = &(*q)->outer)
-        if (*q == r) { *q = r->outer; break; }
-    rt_nsig--;
+        if (*q == r) { *q = r->outer; rt_nsig--; break; }   /* not there after proc.afterFork */
     int s = r->sig;
     if (r->set && r->t->rcancel) { r->t->cancelled = false; r->t->rcancel = false; }
     rt_free(r);
@@ -2495,6 +2500,7 @@ int64_t lxllib_sig_try(int64_t mask) {
 }
 /* Stops watching signal s and gives it disposition h (0 SIG_DFL, 1 SIG_IGN). */
 int64_t lxllib_sig_disp(int64_t s, int64_t h) {
+    rt_fork_check();
     if (s < 1 || s > 64) return -EINVAL;
     uint64_t b = (uint64_t)1 << (s - 1);
     struct sigaction sa;
@@ -2534,6 +2540,38 @@ __attribute__((noreturn)) void lxllib_sig_die(int64_t s) {
     rt_sig_raise((int)s);
     exit(128 + (int)s);
 }
+/* proc.afterFork: see native/rt.c. In a child the program forked itself the epoll set, the
+   signalfd and the pool's eventfd are still the parent's; the child closes its copies and starts
+   afresh without touching anything shared. */
+void lxllib_after_fork(void) {
+    rt_loop_pid = getpid();
+    if (rt_epfd >= 0) { close(rt_epfd); rt_epfd = -1; }
+    if (rt_sigfd >= 0) { close(rt_sigfd); rt_sigfd = -1; }
+    if (rt_pool_efd >= 0) { close(rt_pool_efd); rt_pool_efd = -1; }
+    for (int64_t fd = 0; fd < rt_nfds; fd++) {
+        rt_fdw* f = &rt_fds[fd];
+        if (f->reg == 1) f->lazy = 1;
+        f->reg = 0;
+        f->rd = f->wr = f->hup = 0;
+    }
+    rt_nreg = 0;
+    rt_npool = 0; rt_njobs = 0; rt_pool_idle = 0;
+    rt_jq = rt_jq_tail = rt_jdone = 0;
+    pthread_mutex_init(&rt_pool_mu, 0);
+    pthread_cond_init(&rt_pool_cv, 0);
+    sigset_t m;
+    rt_sigset_of(rt_sig_watched, &m);
+    for (int s = 1; s <= 64; s++)
+        if (rt_sig_watched & ((uint64_t)1 << (s - 1))) signal(s, SIG_DFL);
+    sigprocmask(SIG_UNBLOCK, &m, 0);
+    rt_sig_watched = rt_sig_pending = rt_sig_root = rt_sig_inbox = 0;
+    rt_sigws = 0;
+    rt_cregs = 0;
+    rt_nsig = 0;
+}
+static void rt_fork_check(void) {
+    if (getpid() != rt_loop_pid) lxllib_after_fork();
+}
 /* proc.adopt: a pidfd for a child this program forked itself (close-on-exec), or -errno. */
 int64_t lxllib_pidfd_open(int64_t pid) {
     long r = syscall(434, (long)pid, 0L);
@@ -2541,6 +2579,8 @@ int64_t lxllib_pidfd_open(int64_t pid) {
 }
 /* proc.prepareExec: in a forked child before exec, no signal blocked (exec keeps the mask). */
 void lxllib_sig_prepare_exec(void) {
+    for (int s = 1; s <= 64; s++)                                    /* watched = handled: SIG_DFL at exec */
+        if (rt_sig_watched & ((uint64_t)1 << (s - 1))) signal(s, SIG_DFL);
     sigset_t none;
     sigemptyset(&none);
     sigprocmask(SIG_SETMASK, &none, 0);
@@ -2551,6 +2591,7 @@ void lxllib_sig_prepare_exec(void) {
    or -errno. A descriptor may have one waiting task at a time. */
 int64_t lxllib_poll(int64_t* fds, int64_t n, int64_t ms, int64_t sigmask, int64_t* sig, const char* w) {
     rt_nopark(w);
+    rt_fork_check();
     *sig = 0;
     struct pollfd pf[64];
     if (n > 64) return -EINVAL;
@@ -2677,6 +2718,7 @@ int64_t lxllib_proc_fork(void) {
     if (p == 0) {
         rt_worker_parent = parent;
         rt_worker_base = rt_live;
+        rt_loop_pid = getpid();
         if (rt_epfd >= 0) { close(rt_epfd); rt_epfd = -1; }
         sigprocmask(SIG_SETMASK, &rt_sup_old, 0);
         prctl(PR_SET_PDEATHSIG, SIGTERM);
@@ -2848,7 +2890,8 @@ int64_t lxllib_proc_spawn(const uint8_t* blob, int64_t argc, int64_t envc, int64
             struct sigaction sa;
             memset(&sa, 0, sizeof sa);
             sa.sa_handler = SIG_DFL;
-            for (int s = 1; s < NSIG; s++) if (s != SIGKILL && s != SIGSTOP) sigaction(s, &sa, 0);
+            /* the watched signals (C's handled ones) to their default; ignored ones stay ignored */
+            for (int s = 1; s < NSIG && s <= 64; s++) if (rt_sig_watched & ((uint64_t)1 << (s - 1))) sigaction(s, &sa, 0);
             int e = 0;
             if (((modes >> 13) & 1) && setpgid(0, 0) != 0) e = errno;
             for (int i = 0; i < 3 && e == 0; i++) if (cfd[i] >= 0 && dup2(cfd[i], i) < 0) e = errno;

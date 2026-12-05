@@ -1734,8 +1734,13 @@ loop for sockets (`net`) and timers. The rules the language relies on:
   - `io.waitReadable(fd)`, `io.waitWritable(fd)` and `io.poll(fds, ms,
     sigMask)` park on descriptors (and an inbox's signals), cancellably.
     `proc.adopt(pid)` makes a `Child` of a process the program forked
-    itself; `proc.prepareExec()` in such a child unblocks every signal
-    before exec (`proc.start` does it itself).
+    itself. In such a child, `proc.afterFork()` (first) gives it its own
+    event loop, so nothing it does changes the parent's epoll set or
+    signalfd (the signal calls, `io.poll` and descriptor waits do it
+    themselves on a new pid), and `proc.prepareExec()` (before exec) gives
+    the watched signals their default action and unblocks every signal;
+    other ignored signals stay ignored, for `proc.start` too.
+    `Child.pidfd()`, `tryWait()` and `release()` serve daemons.
 - Worker processes (stage C2): `task.workers(n, f)` forks `n` processes;
   process `i` runs `f(i)` (`f: &fn(int)`, a closure: it may capture what
   the program made before) and then ends with exit 0, or with the code of

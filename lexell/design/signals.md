@@ -117,10 +117,20 @@ inbox.tryRecv(): Option[int]            // no wait: a pending one, if any
   ignoring SIGTSTP); `task.defaultAction(sig)` sets SIG_DFL and ends any
   watch of it. An ignored signal stays ignored across exec, as POSIX says.
 - **Exec.** A child starts with an empty mask, every watched signal back to
-  its default action and ignored ones still ignored: the state POSIX gives a
-  C program's handled signals at exec. `proc.start` already does this (rt.c,
-  the spawn path). `proc.prepareExec()` does the same for a program that
-  forks and execs itself; it is the first call in the child.
+  its default action (even one ignored before it was watched) and other
+  ignored ones still ignored: the state POSIX gives a C program's handled
+  signals at exec. `proc.start` does this (the spawn path), and
+  `proc.prepareExec()` does it for a program that forks and execs itself.
+- **Fork.** After a `fork()` from C, the child's event loop objects (epoll
+  set, signalfd, io_uring ring) are still the parent's open files, so a
+  signal or descriptor call in the child would change the parent's (found in
+  the tcpsvd port: `defaultAction` in the child emptied the parent's
+  signalfd). `proc.afterFork()`, the first call in such a child, gives it its
+  own loop: nothing registered, no helper threads, no signal watched (the
+  watched ones go to their default action and are unblocked). The signal
+  calls, `io.poll` and the descriptor waits also do it themselves when they
+  see a new pid. `proc.Child` has `pidfd()` (for `io.poll` over children),
+  `tryWait()` and `release()` (a daemon's children outlive it).
 - Faults are unchanged: a fault in Lexell code is a trap with its location.
   SIGPIPE keeps its default action (a write to a closed pipe kills the
   process, status 141, as in C); `net` keeps using `MSG_NOSIGNAL`.
