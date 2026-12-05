@@ -52,9 +52,9 @@ M
 dump() { for f in "$@"; do echo "-- $(echo $f | names)"; cat -A "$f"; done; }
 ## reformime -x extracts the sections
 msg1 | bb reformime -x out_; echo rc=$?; ls | names
-dump out_*
+dump out_*; rm -f out_[0-9]*
 ## reformime accepts CRLF line endings
-msg1 | sed 's/$/\r/' | bb reformime -x crlf_; echo rc=$?; dump crlf_*
+msg1 | sed 's/$/\r/' | bb reformime -x crlf_; echo rc=$?; dump crlf_*; rm -f crlf_[0-9]*
 ## reformime -X pipes each section to a program
 msg1 > msg; cat > prog.sh <<'EOF'
 echo "[$FILENAME|$CONTENT_TYPE|$CHARSET|$ENCODING]" | sed -E 's/[0-9]{6,}\.[0-9]+/N.P/'

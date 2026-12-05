@@ -28,6 +28,9 @@ on the title line, in brackets:
     ## title [root]       run under `unshare -r` (uid 0 in a user namespace)
     ## title [noretry]    do not retry a failure (see below)
 
+Lines before the first block (helper functions, variables) are run at the
+start of every block of the file.
+
 Normalised before comparing: the BusyBox banner line, the links directory
 (LINKS), the case directory (CASE).
 
@@ -46,7 +49,7 @@ REF = os.environ.get('BB_REF', os.path.expanduser('~/Work/ref/busybox-dl/busybox
 BANNER = re.compile(rb'^BusyBox v[^\n]* multi-call binary\.', re.M)
 
 def parse(path):
-    cases, cur = [], None
+    cases, cur, head = [], None, b''
     with open(path, 'rb') as f:
         for line in f:
             if line.startswith(b'## '):
@@ -58,10 +61,12 @@ def parse(path):
                         k, _, v = o.strip().partition('=')
                         opts[k] = v or True
                     title = title[:m.start()]
-                cur = {'title': title.strip(), 'opts': opts, 'body': b''}
+                cur = {'title': title.strip(), 'opts': opts, 'body': head}
                 cases.append(cur)
             elif cur is not None:
                 cur['body'] += line
+            else:
+                head += line      # the file's preamble (helper functions): part of every case
     return cases
 
 def make_links(binary, names, d):
