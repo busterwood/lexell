@@ -3,7 +3,9 @@
 |---|---|---|---|---|
 | Applet | Source | testsuite | difftest | tmux |
 | cat | coreutils/cat.c | 6/6 | 17/17 | 1/1 |
+| cksum | coreutils/cksum.c |  | 16/16 |  |
 | comm | coreutils/comm.c | 8/8 | 28/28 |  |
+| crc32 | coreutils/cksum.c |  | 16/16 |  |
 | cut | coreutils/cut.c | 46/46 | 61/61 |  |
 | echo | coreutils/echo.c | 11/11 | 25/26 |  |
 | expand | coreutils/expand.c | 2/2 | 41/41 |  |
@@ -17,6 +19,7 @@
 | seq | coreutils/seq.c | 25/25 | 44/44 |  |
 | shuf | coreutils/shuf.c |  | 29/29 |  |
 | sort | coreutils/sort.c | 26/26 | 80/80 |  |
+| sum | coreutils/sum.c | 3/3 | 18/18 |  |
 | tac | coreutils/tac.c |  | 19/19 |  |
 | tail | coreutils/tail.c | 4/4 | 62/62 | 4/4 |
 | tr | coreutils/tr.c | 11/11 | 60/60 |  |
