@@ -27,8 +27,10 @@
 | realpath | coreutils/realpath.c | 10/10 | 19/19 |  |
 | rm | coreutils/rm.c | 1/1 | 39/39 | 4/4 |
 | rmdir | coreutils/rmdir.c | 1/1 | 24/24 |  |
+| split | coreutils/split.c | n/a | 80/80 |  |
 | stat | coreutils/stat.c | n/a | 95/95 |  |
 | sync | coreutils/sync.c | n/a | 24/24 |  |
+| tee | coreutils/tee.c | 2/2 | 54/54 |  |
 | true | coreutils/true.c | 2/2 | 1/1 | |
 | truncate | coreutils/truncate.c | n/a | 66/66 |  |
 | unlink | coreutils/unlink.c | n/a | 10/10 |  |
