@@ -64,3 +64,10 @@ bb script -q -c "echo 'quoted arg'" t </dev/null; cat t
 bb script -q -c '' t </dev/null; echo "rc=$?"; od -c t | head -2
 ## script long running output arrives in order
 bb script -q -c 'for i in 1 2 3; do echo $i; sleep 0.05; done' t </dev/null; cat t
+## script exits when its child exits while a grandchild keeps the terminal open
+s=$(date +%s%N); bb script -q -c 'sleep 3 & echo hi' t </dev/null; echo "rc=$?"; e=$(date +%s%N)
+[ $(( (e - s) / 1000000 )) -lt 2500 ] && echo "did not wait for the grandchild"
+tr -d '\r' < t; pkill -f "^sleep 3$"; true
+## script leaves no zombie or orphan of its own child
+bb script -q -c 'echo $$ > pid; exit 3' t </dev/null; echo "rc=$?"
+sleep 0.2; [ -e /proc/$(cat pid) ] && echo "child left" || echo "child gone"; rm pid

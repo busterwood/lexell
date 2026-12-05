@@ -60,7 +60,7 @@ if sig != 0 { resetTerm(&g); bb.killMyselfWithSig(sig) }   // sig_catcher
 | bc, dc | busybox | INT record_signo: "interrupted execution" | none | `cancellable([INT])` + `checkpoint` |
 | mpstat | busybox | ALRM interval | timed sleep | already a completion (`task.sleep`) |
 | hexedit | busybox | INT/TERM/HUP restore tty, kill_myself | **done**: `cancelOn(fatalSigs)`, a `Tty` guard restores the terminal, `killMyselfWithSig` | `cancelOn` + tty guard |
-| script | busybox | CHLD, WINCH record_signo | pidfd + flag | `adopt(child)`, inbox WINCH, `io.poll` |
+| script | busybox | CHLD, WINCH record_signo | **done**: `adopt(child)`, its pidfd in `io.poll`; no WINCH (the C has none, a TODO) | `adopt(child)`, inbox WINCH, `io.poll` |
 | nsenter, unshare | busybox | kill_myself_with_sig after child | wait status | re-raise via exit-status rule |
 | mkfs.minix | J | ALRM progress | ? | `task.sleep`/deadline |
 | crond | J | HUP SIG_IGN | ? | `task.ignore` |
