@@ -58,8 +58,8 @@ seq 1 3 > ./-n; bb head -- -n; bb head -n1 -- -n
 seq 1 5 > a; bb head a -n 2; bb head a -n 2 a
 ## head huge count
 seq 1 5 > a; bb head -n 99999999999999 a | wc -l; bb head -c 18446744073709551615 a | wc -c; bb head -n 18446744073709551616 a; echo "rc=$?"
-## head too big negative count
-seq 1 5 > a; bb head -n -2147483647 a; echo "rc=$?"
+## head too big negative count (just over INT_MAX/8: the reference then allocates and zeroes 2 GB, not 16)
+seq 1 5 > a; bb head -n -268435456 a; echo "rc=$?"
 ## head stdin position left after reading
 seq 1 100 > f; (bb head -n 2; bb head -n 1) < f
 ## head and cat share stdin

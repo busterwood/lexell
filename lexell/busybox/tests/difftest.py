@@ -26,14 +26,19 @@ on the title line, in brackets:
     ## title [skip]       recorded but not run (say why in the title)
     ## title [timeout=N]  seconds before the block is killed (default 10)
     ## title [root]       run under `unshare -r` (uid 0 in a user namespace)
+    ## title [noretry]    do not retry a failure (see below)
 
 Normalised before comparing: the BusyBox banner line, the links directory
 (LINKS), the case directory (CASE).
 
+A failing case is run once more from the start of a fresh second: files a
+case makes carry the current time, so the sides differ when a second
+boundary falls between them.
+
 The reference is $BB_REF/busybox (default ~/Work/ref/busybox-dl/busybox).
 Exit status 0 when every case matches; failures print a diff.
 """
-import argparse, concurrent.futures as cf, difflib, hashlib, os, re, shutil, stat, subprocess, sys, tempfile
+import argparse, concurrent.futures as cf, difflib, hashlib, os, re, shutil, stat, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CASES = os.path.join(HERE, 'cases')
@@ -188,10 +193,20 @@ def run_case(args, applet, case, refl, portl):
     with tempfile.TemporaryDirectory(prefix='bbdt.') as w:
         a = run_side(case, refl, w, 'ref')
         b = run_side(case, portl, w, 'port')
+    if a != b and not case['opts'].get('noretry'):
+        # Files a case creates carry the current time (an archive of them
+        # stores it), so the sides differ when a second boundary falls
+        # between them. Retry once from the start of a fresh second, so a
+        # fast case runs both sides within one second; a real difference
+        # still fails. [noretry] turns this off for a case.
+        time.sleep(1.0 - time.time() % 1.0 + 0.005)
+        with tempfile.TemporaryDirectory(prefix='bbdt.') as w:
+            a = run_side(case, refl, w, 'ref')
+            b = run_side(case, portl, w, 'port')
     diffs = []
     for k in ('rc', 'stdout', 'stderr', 'tree'):
         if a[k] != b[k]:
-            if isinstance(a[k], (bytes, str)):
+            if k != 'rc' and isinstance(a[k], (bytes, str)) and isinstance(b[k], (bytes, str)):
                 x = a[k].decode('utf-8', 'replace') if isinstance(a[k], bytes) else a[k]
                 y = b[k].decode('utf-8', 'replace') if isinstance(b[k], bytes) else b[k]
                 d = difflib.unified_diff(x.splitlines(), y.splitlines(), 'reference', 'port', lineterm='', n=2)

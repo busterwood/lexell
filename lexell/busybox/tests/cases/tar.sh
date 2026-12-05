@@ -111,14 +111,14 @@ mkdir d; printf 'hello\n' > d/a; command tar --format=pax --mtime=@0 -cf p.tar d
 ## tar pax long names
 n=$(python3 -c "print('x'*150)"); printf 'hello\n' > $n; command tar --format=pax -cf p.tar $n; rm $n; bb tar tf p.tar | wc -c; bb tar xf p.tar; ls | wc -l; rm p.tar
 ## tar posix ustar archive with a prefix
-d=$(python3 -c "print('/'.join(['abcdefghij']*8))"); mkdir -p $d; printf 'x\n' > $d/file; command tar --format=ustar -cf u.tar abcdefghij; rm -r abcdefghij; bb tar tf u.tar | tail -1; bb tar xf u.tar; find . -name file | wc -l
+d=$(python3 -c "print('/'.join(['abcdefghij']*8))"); mkdir -p $d; printf 'x\n' > $d/file; command tar --format=ustar --mtime=@0 -cf u.tar abcdefghij; rm -r abcdefghij; bb tar tf u.tar | tail -1; bb tar xf u.tar; find . -name file | wc -l
 ## tar v7 archive
 mkdir d; printf 'hello\n' > d/a; command tar --format=v7 --mtime=@0 -cf v.tar d; bb tar tvf v.tar
 ## tar gnu sparse is skipped with a warning
 python3 -c "
-f=open('sp','wb'); f.seek(1000000); f.write(b'x'); f.close()"; command tar --sparse -cf s.tar sp 2>/dev/null; bb tar tf s.tar; echo "rc=$?"
+f=open('sp','wb'); f.seek(1000000); f.write(b'x'); f.close()"; command tar --sparse --mtime=@0 -cf s.tar sp 2>/dev/null; bb tar tf s.tar; echo "rc=$?"
 ## tar bad checksum
-mkdir d; printf 'a\n' > d/a; bb tar cf t.tar d; printf 'Z' | dd of=t.tar bs=1 seek=10 conv=notrunc 2>/dev/null; bb tar tf t.tar; echo "rc=$?"
+mkdir d; printf 'a\n' > d/a; touch -d '2001-02-03 04:05:06' d d/a; bb tar cf t.tar d; printf 'Z' | dd of=t.tar bs=1 seek=10 conv=notrunc 2>/dev/null; bb tar tf t.tar; echo "rc=$?"
 ## tar bad magic
 python3 -c "import random,sys; random.seed(4); sys.stdout.buffer.write(bytes(random.choice(b'abcdefgh') for _ in range(2048)))" > t.tar; bb tar tf t.tar; echo "rc=$?"
 ## tar truncated archive
