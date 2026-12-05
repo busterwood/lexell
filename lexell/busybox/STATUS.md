@@ -169,6 +169,7 @@
 | tcpsvd | networking/tcpsvd.c | no upstream tests | 85/85 |  |
 | tee | coreutils/tee.c | 2/2 | 54/54 |  |
 | telnet | networking/telnet.c | n/a | 39/39 | 7/7 |
+| telnetd | networking/telnetd.c | - | 78/78 | - |
 | test | coreutils/test.c | 19/19 | 44/44 | 3/3 |
 | tftp | networking/tftp.c | n/a | 37/37 | 3/3 |
 | tftpd | networking/tftp.c | n/a | 22/22 |  |
