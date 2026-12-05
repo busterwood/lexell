@@ -429,10 +429,10 @@ and the caller ends the program with that code and message.
 Measured: 11 of the 12 `lib/tests/run/par_*` programs pass as Windows x64
 programs under Wine, results identical to Linux's.
 
-**Known bug, not this port's:** `par_map_library` fails, with the same
-failure before the pool existed (`index out of range at par.lxl:41`). It
-reduces to a generic function over a `mut &[T]` that calls `swap`, called
-from a kernel:
+**A codegen bug it found, now fixed.** The first run of `par_map_library`
+failed, as it had before the pool existed (`index out of range at
+par.lxl:41`). It reduced to a generic function over a `mut &[T]` that calls
+`swap`, called from a kernel:
 
 ```lxl
 import "par"
@@ -440,7 +440,7 @@ fn doswap[T](xs: mut &[T]) { swap(xs, 0, 1) }
 fn work(c: &int): str {
     var xs: []int = [7 * c, 3 * c]
     doswap(mut &xs)
-    return xs[0].toStr() + " " + xs[1].toStr()   // 3 7 on Linux, garbage or a fault on win64
+    return xs[0].toStr() + " " + xs[1].toStr()   // 3 7 on Linux; garbage or a fault on win64
 }
 fn main() {
     let idx: []int = [1, 2]
@@ -448,8 +448,20 @@ fn main() {
 }
 ```
 
-The same function called outside `par.map`, and the non-generic
-`fn doswap(xs: mut &[]int)`, both work: it is the kernel-compiled generic
-instantiation. `collections.sortBy` is the first library code to reach it,
-through `permute32`. It is a Win64 codegen bug, so it also breaks a
-user-written generic `swap` helper in a kernel.
+The same function outside `par.map`, and the non-generic
+`fn doswap(xs: mut &[]int)`, both worked, and so did Linux, which is what
+made it look like the pool's fault.
+
+**The cause.** x64gen's inline `swap` used RDI and RSI for the two indices
+without saving them. They are volatile under SysV and callee-saved under
+Win64, where no local is allocated to them, so the generator had no reason
+to save them: the *caller's* values were destroyed. A generated function's
+caller is often C — here `rt_par_items`, which keeps the result array in
+RDI/RSI across the call — and it then read the `str` it had boxed from the
+wrong words (a length where the pointer belonged). The fix saves the two
+registers around that sequence when `g.win`; the bounds-check stubs never
+return, so their jumps leave the pushes alone.
+
+`par_map_library` now prints what Linux prints, and all 12 `par_*` run
+tests pass as Windows x64 programs under Wine, with the pool and with
+`LXL_PAR=0`.
