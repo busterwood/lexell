@@ -1,0 +1,415 @@
+// iostat: a port of procps/iostat.c.
+// applet: iostat
+
+import "../libbb/bb"
+import "../libbb/cfmt"
+import "../libbb/get_cpu_count"
+import "../libbb/getopt"
+import "../libbb/num"
+import "../libbb/scan_f"
+import "../libbb/sys"
+import "../libbb/xio"
+
+const MAX_DEVICE_NAME: int = 12
+
+// stats_cpu_t vector
+const STATS_CPU_USER: int = 0
+const STATS_CPU_NICE: int = 1
+const STATS_CPU_SYSTEM: int = 2
+const STATS_CPU_IDLE: int = 3
+const STATS_CPU_IOWAIT: int = 4
+const STATS_CPU_IRQ: int = 5
+const STATS_CPU_SOFTIRQ: int = 6
+const STATS_CPU_STEAL: int = 7
+const STATS_CPU_GUEST: int = 8
+const GLOBAL_UPTIME: int = 9
+const SMP_UPTIME: int = 10
+const N_STATS_CPU: int = 11
+
+const OPT_c: int = 1 << 0
+const OPT_d: int = 1 << 1
+const OPT_t: int = 1 << 2
+const OPT_z: int = 1 << 3
+const OPT_k: int = 1 << 4
+const OPT_m: int = 1 << 5
+
+type DevData = value record { rdSectors: u64; wrSectors: u64; rdOps: u64; wrOps: u64 }
+
+type StatsDev = record {
+    dname: str
+    prev: DevData
+    curr: DevData
+}
+
+type G = record {
+    showAll: bool
+    totalCpus: int
+    clkTck: int
+    devNames: []str
+    devs: []StatsDev
+    unitStr: str
+    unitDiv: u64
+    opt: int
+}
+
+fn zeroData(): DevData { return DevData{rdSectors: u64(0), wrSectors: u64(0), rdOps: u64(0), wrOps: u64(0)} }
+
+fn thisIsSmp(g: &G): bool { return g.totalCpus > 1 }
+
+fn fmt(f: &str, v: float): str { return cfmt.fmtDouble(f, 0, 0, 0, v).unwrap() }
+
+fn fmtW(f: &str, w: int, v: float): str { return cfmt.fmtDouble(f, 1, w, 0, v).unwrap() }
+
+fn printHeader(g: &G, t: int) {
+    let u = sys.uname()
+    // Date representation for the current locale
+    let buf = sys.strftimeLocal("%x", t)
+    bb.out(u.sysname + " " + u.release + " (" + u.nodename + ") \t" + buf + " \t_" + u.machine + "_\t(" + g.totalCpus.toStr() + " CPU)\n\n")
+}
+
+fn printTimestamp(t: int) {
+    // %x: date representation for the current locale
+    // %X: time representation for the current locale
+    bb.out(sys.strftimeLocal("%x %X", t) + "\n")
+}
+
+fn getSmpUptime(g: &G): u64 {
+    var f = xio.xfopenForRead("/proc/uptime")
+    var text = ""
+    match f.getlineNl() {
+        Some(l) { text = l }
+        None {}
+    }
+    // fscanf(fp, "%lu.%lu")
+    let a = scan_f.scanU64(&text, 0)
+    var ok = a.ok && a.next < len(text) && text[a.next] == '.'
+    var b = scan_f.ScanU{ok: false, value: u64(0), next: 0}
+    if ok {
+        b = scan_f.scanU64(&text, a.next + 1)
+        ok = b.ok
+    }
+    if !ok { bb.errorMsgAndDie("can't read '/proc/uptime'") }
+    f.close()
+    return a.value *% u64(g.clkTck) +% b.value *% u64(g.clkTck) / u64(100)
+}
+
+// Fetch CPU statistics from /proc/stat
+fn getCpuStatistics(g: &G): []u64 {
+    var f = xio.xfopenForRead("/proc/stat")
+    var sc: []u64 = array(N_STATS_CPU, u64(0))
+    while true {
+        var text = ""
+        match f.getlineNl() {
+            Some(l) { text = l }
+            None { break }
+        }
+        var found = false
+        for buf in scan_f.fgetsPieces(&text, 1024) {
+            // Does the line start with "cpu "?
+            if !get_cpu_count.startsWithCpu(&buf) || len(buf) < 4 || buf[3] != ' ' { continue }
+            var at = 4
+            for i in STATS_CPU_USER..STATS_CPU_GUEST + 1 {
+                at = scan_f.skipWs(&buf, at)
+                let r = scan_f.scanU64(&buf, at)
+                if r.ok { sc[i] = r.value }
+                if i != STATS_CPU_GUEST { sc[GLOBAL_UPTIME] = sc[GLOBAL_UPTIME] +% sc[i] }
+                at = scan_f.skipNonWs(&buf, at)
+            }
+            found = true
+            break
+        }
+        if found { break }
+    }
+    if thisIsSmp(g) { sc[SMP_UPTIME] = getSmpUptime(g) }
+    f.close()
+    return sc
+}
+
+fn getInterval(old: u64, new: u64): u64 {
+    let itv = new -% old
+    return if itv == u64(0) { u64(1) } else { itv }
+}
+
+// Handle overflow conditions properly for counters which can have
+// less bits than cputime_t, depending on the kernel version.
+fn overflowSafeSub(prev: u64, curr: u64): u64 {
+    var v = curr -% prev
+    if v > u64(9223372036854775807) && prev <= u64(0xffffffff) {      // curr < prev - counter overflow?
+        // Add 33th bit set to 1 to curr, compensating for the overflow
+        v = v +% u64(4294967296)
+    }
+    return v
+}
+
+fn percentValue(prev: u64, curr: u64, itv: u64): float {
+    return float(overflowSafeSub(prev, curr)) / float(itv) * 100.0f
+}
+
+fn printStatsCpu(p: &[]u64, c: &[]u64, itv: u64) {
+    bb.out("        " +
+        fmt("%7.2f", percentValue(p[STATS_CPU_USER], c[STATS_CPU_USER], itv)) + " " +
+        fmt("%7.2f", percentValue(p[STATS_CPU_NICE], c[STATS_CPU_NICE], itv)) + " " +
+        fmt("%7.2f", percentValue(p[STATS_CPU_SYSTEM] +% p[STATS_CPU_SOFTIRQ] +% p[STATS_CPU_IRQ],
+            c[STATS_CPU_SYSTEM] +% c[STATS_CPU_SOFTIRQ] +% c[STATS_CPU_IRQ], itv)) + " " +
+        fmt("%7.2f", percentValue(p[STATS_CPU_IOWAIT], c[STATS_CPU_IOWAIT], itv)) + " " +
+        fmt("%7.2f", percentValue(p[STATS_CPU_STEAL], c[STATS_CPU_STEAL], itv)) + " " +
+        fmt("%7.2f", percentValue(p[STATS_CPU_IDLE], c[STATS_CPU_IDLE], itv)) + "\n")
+}
+
+fn cpuReport(p: &[]u64, c: &[]u64, itv: u64) {
+    // Always print a header
+    bb.out("avg-cpu:  %user   %nice %system %iowait  %steal   %idle\n")
+    // Print current statistics
+    printStatsCpu(p, c, itv)
+}
+
+fn padRight(s: &str, w: int): str {
+    var r = s.clone()
+    while len(r) < w { r += " " }
+    return r
+}
+
+fn padLeft(s: &str, w: int): str {
+    var r = s.clone()
+    while len(r) < w { r = " " + r }
+    return r
+}
+
+fn printStatsDev(g: &G, d: &StatsDev, itv: u64) {
+    let p = d.prev
+    let c = d.curr
+    if g.opt & OPT_z != 0 {
+        if p.rdOps == c.rdOps && p.wrOps == c.wrOps { return }
+    }
+    let dv = float(g.unitDiv)
+    bb.out(padRight(&d.dname, 13) + " " +
+        fmtW("%*.2f", 8, percentValue(p.rdOps +% p.wrOps, c.rdOps +% c.wrOps, itv)) + " " +
+        fmtW("%*.2f", 12, percentValue(p.rdSectors, c.rdSectors, itv) / dv) + " " +
+        fmtW("%*.2f", 12, percentValue(p.wrSectors, c.wrSectors, itv) / dv) + " " +
+        padLeft(&((c.rdSectors -% p.rdSectors) / g.unitDiv).toStr(), 10) + " " +
+        padLeft(&((c.wrSectors -% p.wrSectors) / g.unitDiv).toStr(), 10) + "\n")
+}
+
+fn printDevstatHeader(g: &G) {
+    bb.out("Device:" + padLeft("tps", 15) + padLeft(g.unitStr, 6) + "_read/s" + padLeft(g.unitStr, 6) + "_wrtn/s" +
+        padLeft(g.unitStr, 6) + "_read" + padLeft(g.unitStr, 6) + "_wrtn" + "\n")
+}
+
+// Is input partition of format [sdaN]?
+fn isPartition(dev: &str): bool {
+    return len(dev) >= 4 && dev[0] == 's' && dev[1] == 'd' && dev[2] == 'a' && num.isDigit(dev[3])
+}
+
+fn findOrNew(g: mut &G, name: &str): int {
+    for i in 0..len(g.devs) {
+        if g.devs[i].dname == name { return i }
+    }
+    var n = name.clone()
+    if len(n) > MAX_DEVICE_NAME { n = n[0..MAX_DEVICE_NAME].clone() }
+    append(mut &g.devs, StatsDev{dname: n, prev: zeroData(), curr: zeroData()})
+    return len(g.devs) - 1
+}
+
+fn doDiskStatistics(g: mut &G, itv: u64) {
+    var f = xio.xfopenForRead("/proc/diskstats")
+    // These keep their value from one fgets() to the next, as in C.
+    var devName = ""
+    var rdSecOrDummy = u64(0)
+    var wrSecOrDummy = u64(0)
+    // Read and possibly print stats from /proc/diskstats
+    while true {
+        var text = ""
+        match f.getlineNl() {
+            Some(l) { text = l }
+            None { break }
+        }
+        for buf in scan_f.fgetsPieces(&text, 128) {
+            // sscanf(buf, "%*s %*s %12s", dev_name)
+            var at = scan_f.skipWord(&buf, 0)
+            let w1 = scan_f.skipWs(&buf, at)
+            if w1 < len(buf) {
+                at = scan_f.skipWord(&buf, at)
+                let nm = scan_f.scanWord(&buf, at, MAX_DEVICE_NAME)
+                if nm.ok { devName = nm.word.clone() }
+            }
+            if len(g.devNames) > 0 {
+                // Is device name in list?
+                var inList = false
+                for n in g.devNames { if n == devName { inList = true } }
+                if !inList { continue }
+            } else if isPartition(&devName) {
+                continue
+            }
+
+            let si = findOrNew(mut &g, &devName)
+            // sscanf(buf, "%*s %*s %*s %lu %llu %llu %llu %lu %*s %llu", ...): assigns in order until a failure
+            var pos = scan_f.skipWord(&buf, scan_f.skipWord(&buf, scan_f.skipWord(&buf, 0)))
+            var rc = 0
+            var vals: []u64 = []
+            var okAll = true
+            for k in 0..7 {
+                if k == 5 {                       // %*s
+                    let e = scan_f.skipWs(&buf, pos)
+                    if e >= len(buf) {
+                        okAll = false
+                        break
+                    }
+                    pos = scan_f.skipNonWs(&buf, e)
+                    continue
+                }
+                let r = scan_f.scanU64(&buf, pos)
+                if !r.ok {
+                    okAll = false
+                    break
+                }
+                pos = r.next
+                append(mut &vals, r.value)
+                rc += 1
+            }
+            // vals: rd_ops, rd_sec_or_dummy, rd_sectors, wr_sec_or_dummy, wr_ops, wr_sectors
+            if len(vals) >= 1 { g.devs[si].curr.rdOps = vals[0] }
+            if len(vals) >= 2 { rdSecOrDummy = vals[1] }
+            if len(vals) >= 3 { g.devs[si].curr.rdSectors = vals[2] }
+            if len(vals) >= 4 { wrSecOrDummy = vals[3] }
+            if len(vals) >= 5 { g.devs[si].curr.wrOps = vals[4] }
+            if len(vals) >= 6 { g.devs[si].curr.wrSectors = vals[5] }
+            if rc != 6 {
+                g.devs[si].curr.rdSectors = rdSecOrDummy
+                g.devs[si].curr.wrSectors = wrSecOrDummy
+                g.devs[si].curr.wrOps = g.devs[si].curr.rdSectors
+            }
+
+            if len(g.devNames) == 0 && !g.showAll &&          // User didn't specify device
+                g.devs[si].curr.rdOps == u64(0) && g.devs[si].curr.wrOps == u64(0) {
+                // Don't print unused device
+                continue
+            }
+
+            // Print current statistics
+            printStatsDev(&g, &g.devs[si], itv)
+            g.devs[si].prev = g.devs[si].curr
+        }
+    }
+    f.close()
+}
+
+fn devReport(g: mut &G, itv: u64) {
+    // Always print a header
+    printDevstatHeader(&g)
+    // Fetch current disk statistics
+    doDiskStatistics(mut &g, itv)
+}
+
+fn skipDevPfx(s: &str): str {
+    if len(s) >= 5 && s[0..5] == "/dev/" { return s[5..len(s)].clone() }
+    return s.clone()
+}
+
+pub fn main(argv: []str): int {
+    var g = G{showAll: false, totalCpus: 0, clkTck: 0, devNames: [], devs: [], unitStr: "Blk", unitDiv: u64(1), opt: 0}
+    var statsData: [][]u64 = [array(N_STATS_CPU, u64(0)), array(N_STATS_CPU, u64(0))]
+
+    // Get number of clock ticks per sec
+    g.clkTck = sys.sysconf(sys.SC_CLK_TCK)
+
+    // Determine number of CPUs
+    g.totalCpus = get_cpu_count.getCpuCount()
+    if g.totalCpus == 0 { g.totalCpus = 1 }
+
+    // Parse and process arguments
+    // -k and -m are mutually exclusive
+    let o = getopt.getopt32(&argv, "^cdtzkm\0k--m:m--k")
+    var opt = o.flags
+    if opt & (OPT_c + OPT_d) == 0 {
+        // Default is -cd
+        opt |= OPT_c + OPT_d
+    }
+    g.opt = opt
+
+    // Store device names into device list
+    var ai = 0
+    let args = &o.argv
+    while ai < len(args) && !num.isDigit(args[ai][0]) {
+        if args[ai] != "ALL" {
+            // If not ALL, save device name
+            let devName = skipDevPfx(&args[ai])
+            var have = false
+            for n in g.devNames { if n == devName { have = true } }
+            if !have { append(mut &g.devNames, devName) }
+        } else {
+            g.showAll = true
+        }
+        ai += 1
+    }
+
+    var interval = 0
+    var count = 1
+    if ai < len(args) {
+        // Get interval
+        interval = num.xatoiPositive(&args[ai])
+        count = if interval != 0 { -1 } else { 1 }
+        ai += 1
+        if ai < len(args) {
+            // Get count value
+            count = num.xatoiPositive(&args[ai])
+        }
+    }
+
+    if opt & OPT_m != 0 {
+        g.unitStr = " MB"
+        g.unitDiv = u64(2048)
+    }
+    if opt & OPT_k != 0 {
+        g.unitStr = " kB"
+        g.unitDiv = u64(2)
+    }
+
+    var now = sys.time()
+    // Display header
+    printHeader(&g, now)
+
+    var cur = 0
+    // Main loop
+    while true {
+        // Fill the time structure
+        now = sys.time()
+
+        // Fetch current CPU statistics
+        statsData[cur] = getCpuStatistics(&g)
+        let prevV = &statsData[cur ^ 1]
+        let currV = &statsData[cur]
+
+        // Get interval
+        var itv = getInterval(prevV[GLOBAL_UPTIME], currV[GLOBAL_UPTIME])
+
+        if opt & OPT_t != 0 { printTimestamp(now) }
+
+        if opt & OPT_c != 0 {
+            cpuReport(prevV, currV, itv)
+            if opt & OPT_d != 0 {
+                // Separate outputs by a newline
+                bb.out("\n")
+            }
+        }
+
+        if opt & OPT_d != 0 {
+            if thisIsSmp(&g) {
+                itv = getInterval(prevV[SMP_UPTIME], currV[SMP_UPTIME])
+            }
+            devReport(mut &g, itv)
+        }
+
+        bb.out("\n")
+
+        if count > 0 {
+            count -= 1
+            if count == 0 { break }
+        }
+
+        // Swap stats
+        cur ^= 1
+
+        sys.nanosleep(interval, 0)
+    }
+    return 0
+}

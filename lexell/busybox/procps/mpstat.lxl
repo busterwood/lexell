@@ -1,0 +1,724 @@
+// mpstat: a port of procps/mpstat.c.
+// applet: mpstat
+//
+// The SIGALRM + pause() loop of C is a sleep until the next whole interval;
+// everything else follows the C code, including the fgets() buffer sizes.
+
+import "../libbb/bb"
+import "../libbb/cfmt"
+import "../libbb/get_cpu_count"
+import "../libbb/getopt"
+import "../libbb/num"
+import "../libbb/scan_f"
+import "../libbb/sys"
+import "../libbb/xio"
+
+// Size of /proc/interrupts line, CPU data excluded
+const INTERRUPTS_LINE: int = 64
+// Maximum number of interrupts
+const NR_IRQS: int = 256
+const NR_IRQCPU_PREALLOC: int = 3
+const INTRATE_SCRWIDTH: int = 10
+
+const PROCFS_STAT: str = "/proc/stat"
+const PROCFS_INTERRUPTS: str = "/proc/interrupts"
+const PROCFS_SOFTIRQS: str = "/proc/softirqs"
+const PROCFS_UPTIME: str = "/proc/uptime"
+
+// struct stats_cpu fields
+const F_USER: int = 0
+const F_NICE: int = 1
+const F_SYSTEM: int = 2
+const F_IDLE: int = 3
+const F_IOWAIT: int = 4
+const F_IRQ: int = 5
+const F_SOFTIRQ: int = 6
+const F_STEAL: int = 7
+const F_GUEST: int = 8
+const NF: int = 9
+
+// The selected interrupts statistics (bits in G.options)
+const D_CPU: int = 1 << 0
+const D_IRQ_SUM: int = 1 << 1
+const D_IRQ_CPU: int = 1 << 2
+const D_SOFTIRQS: int = 1 << 3
+
+const OPT_ALL: int = 1 << 0
+const OPT_INTS: int = 1 << 1
+const OPT_SETCPU: int = 1 << 2
+const OPT_UTIL: int = 1 << 3
+
+type IrqCpu = value record { interrupts: int; name: str }
+
+type G = record {
+    interval: int
+    count: int
+    cpuNr: int
+    irqcpuNr: int
+    softirqcpuNr: int
+    options: int
+    hz: int
+    pOption: bool
+    cpuBitmap: []bool                 // bit 0: global, bit 1: 1st proc...
+    globalUptime: []u64
+    perCpuUptime: []u64
+    stCpu: [][]u64                    // [slot][cpu * NF + field]
+    stIrq: [][]u64                    // [slot][cpu]
+    stIrqcpu: [][]IrqCpu
+    stSoftirqcpu: [][]IrqCpu
+    timestamp: []int
+}
+
+fn displayOpt(g: &G, opt: int): bool { return opt & g.options != 0 }
+
+// Handle overflow conditions properly for counters which can have
+// less bits than data_t, depending on the kernel version.
+fn overflowSafeSub(prev: u64, curr: u64): u64 {
+    var v = curr -% prev
+    if v > u64(9223372036854775807) && prev <= u64(0xffffffff) {        // curr < prev - counter overflow?
+        // Add 33th bit set to 1 to curr, compensating for the overflow
+        v = v +% u64(4294967296)
+    }
+    return v
+}
+
+fn percentValue(prev: u64, curr: u64, itv: u64): float {
+    return float(overflowSafeSub(prev, curr)) / float(itv) * 100.0f
+}
+
+fn hzValue(g: &G, prev: u64, curr: u64, itv: u64): float {
+    return float(overflowSafeSub(prev, curr)) / float(itv) * float(g.hz)
+}
+
+fn jiffiesDiff(old: u64, new: u64): u64 {
+    let diff = new -% old
+    return if diff == u64(0) { u64(1) } else { diff }
+}
+
+fn isCpuInBitmap(g: &G, cpu: int): bool { return g.cpuBitmap[cpu] }
+
+fn f2(v: float): str { return cfmt.fmtDouble("%7.2f", 0, 0, 0, v).unwrap() }
+
+fn padRight(s: &str, w: int): str {
+    var r = s.clone()
+    while len(r) < w { r += " " }
+    return r
+}
+
+fn padLeft(s: &str, w: int): str {
+    var r = s.clone()
+    while len(r) < w { r = " " + r }
+    return r
+}
+
+fn writeIrqcpuStats(g: &G, which: int, totalIrqs: int, itv: u64, prev: int, current: int, prevStr: &str, currentStr: &str) {
+    let cur = if which == 0 { g.stIrqcpu[current].clone() } else { g.stSoftirqcpu[current].clone() }
+    let prv = if which == 0 { g.stIrqcpu[prev].clone() } else { g.stSoftirqcpu[prev].clone() }
+    // Check if number of IRQs has changed (the result is not used in C either)
+
+    // Print header
+    var hdr = "\n" + padRight(prevStr, 11) + "  CPU"
+    {
+        // A bit complex code to "buy back" space if one header is too wide.
+        var expectedLen = 0
+        var printedLen = 0
+        for j in 0..totalIrqs {
+            if len(cur[j].name) > 0 {
+                let n = (INTRATE_SCRWIDTH - 3) - (printedLen - expectedLen)
+                var nm = cur[j].name.clone()
+                var k = 0
+                while k < len(nm) && num.isSpace(nm[k]) { k += 1 }
+                nm = nm[k..len(nm)].clone()
+                let piece = " " + padLeft(&nm, if n > 0 { n } else { 0 }) + "/s"
+                hdr += piece
+                printedLen += len(piece)
+                expectedLen += INTRATE_SCRWIDTH
+            }
+        }
+    }
+    bb.out(hdr + "\n")
+
+    for cpu in 1..g.cpuNr + 1 {
+        // Check if we want stats about this CPU
+        if !isCpuInBitmap(g, cpu) && g.pOption { continue }
+
+        var line = padRight(currentStr, 11) + " " + padLeft(&(cpu - 1).toStr(), 4)
+        for j in 0..totalIrqs {
+            // IRQ field set only for proc 0
+            let p0name = cur[j].name.clone()
+            // An empty string for irq name means that interrupt is no longer used.
+            if len(p0name) > 0 {
+                var offset = j
+                var q0name = prv[offset].name.clone()
+                // If we want stats for the time since boot we have p0->irq != q0->irq.
+                if p0name != q0name && g.interval != 0 {
+                    if j > 0 {
+                        offset = j - 1
+                        q0name = prv[offset].name.clone()
+                    }
+                    if p0name != q0name && j + 1 < totalIrqs {
+                        offset = j + 1
+                        q0name = prv[offset].name.clone()
+                    }
+                }
+                if p0name == q0name || g.interval == 0 {
+                    let d = (cur[(cpu - 1) * totalIrqs + j].interrupts - prv[(cpu - 1) * totalIrqs + offset].interrupts) & 0xffffffff
+                    line += cfmt.fmtDouble("%*.2f", 1, INTRATE_SCRWIDTH, 0, float(d) / float(itv) * float(g.hz)).unwrap()
+                } else {
+                    line += "        N/A"
+                }
+            }
+        }
+        bb.out(line + "\n")
+    }
+}
+
+fn rowLabel(currentStr: &str, cpu: int): str {
+    if cpu > 0 { return padRight(currentStr, 11) + " " + padLeft(&(cpu - 1).toStr(), 4) }
+    return padRight(currentStr, 11) + "  all"
+}
+
+fn sumCpu(c: &[]u64, cpu: int): u64 {
+    let b = cpu * NF
+    return c[b + F_USER] +% c[b + F_NICE] +% c[b + F_SYSTEM] +% c[b + F_IOWAIT] +% c[b + F_IDLE] +% c[b + F_STEAL] +% c[b + F_IRQ] +% c[b + F_SOFTIRQ]
+}
+
+fn getPerCpuInterval(scc: &[]u64, scp: &[]u64, cpu: int): u64 {
+    return sumCpu(scc, cpu) -% sumCpu(scp, cpu)
+}
+
+fn printStatsCpu(p: &[]u64, c: &[]u64, cpu: int, itv: u64) {
+    let b = cpu * NF
+    bb.out(" " + f2(percentValue(p[b + F_USER] -% p[b + F_GUEST], c[b + F_USER] -% c[b + F_GUEST], itv)) +
+        " " + f2(percentValue(p[b + F_NICE], c[b + F_NICE], itv)) +
+        " " + f2(percentValue(p[b + F_SYSTEM], c[b + F_SYSTEM], itv)) +
+        " " + f2(percentValue(p[b + F_IOWAIT], c[b + F_IOWAIT], itv)) +
+        " " + f2(percentValue(p[b + F_IRQ], c[b + F_IRQ], itv)) +
+        " " + f2(percentValue(p[b + F_SOFTIRQ], c[b + F_SOFTIRQ], itv)) +
+        " " + f2(percentValue(p[b + F_STEAL], c[b + F_STEAL], itv)) +
+        " " + f2(percentValue(p[b + F_GUEST], c[b + F_GUEST], itv)) +
+        " " + f2(percentValue(p[b + F_IDLE], c[b + F_IDLE], itv)) + "\n")
+}
+
+fn writeStatsCore(g: mut &G, prev: int, current: int, prevStr: &str, currentStr: &str) {
+    // Compute time interval
+    let globalItv = jiffiesDiff(g.globalUptime[prev], g.globalUptime[current])
+    var itv = globalItv
+    // Reduce interval to one CPU
+    if g.cpuNr > 1 { itv = jiffiesDiff(g.perCpuUptime[prev], g.perCpuUptime[current]) }
+
+    // Print CPU stats
+    if displayOpt(&g, D_CPU) {
+        bb.out("\n" + padRight(prevStr, 11) + "  CPU    %usr   %nice    %sys %iowait    %irq   %soft  %steal  %guest   %idle\n")
+        for cpu in 0..g.cpuNr + 1 {
+            // Print stats about this particular CPU?
+            if !isCpuInBitmap(&g, cpu) { continue }
+            var perCpuItv = globalItv
+            bb.out(rowLabel(currentStr, cpu))
+            if cpu > 0 {
+                var idle = 0.0f
+                var zeros = false
+                // If the CPU is offline, then it isn't in /proc/stat, so all values are 0.
+                // NB: Guest time is already included in user time.
+                if sumCpu(&g.stCpu[current], cpu) == u64(0) {
+                    // Set current struct fields to values from prev. iteration. Then their values won't jump from
+                    // zero, when the CPU comes back online.
+                    for k in 0..NF { g.stCpu[current][cpu * NF + k] = g.stCpu[prev][cpu * NF + k] }
+                    idle = 0.0f
+                    zeros = true
+                } else {
+                    // Compute interval again for current proc
+                    perCpuItv = getPerCpuInterval(&g.stCpu[current], &g.stCpu[prev], cpu)
+                    if perCpuItv == u64(0) {
+                        // If the CPU is tickless then there is no change in CPU values
+                        // but the sum of values is not zero.
+                        idle = 100.0f
+                        zeros = true
+                    }
+                }
+                if zeros {
+                    bb.out(" " + f2(0.0f) + " " + f2(0.0f) + " " + f2(0.0f) + " " + f2(0.0f) + " " + f2(0.0f) + " " +
+                        f2(0.0f) + " " + f2(0.0f) + " " + f2(0.0f) + " " + f2(idle) + "\n")
+                    continue
+                }
+            }
+            printStatsCpu(&g.stCpu[prev], &g.stCpu[current], cpu, perCpuItv)
+        }
+    }
+
+    // Print total number of IRQs per CPU
+    if displayOpt(&g, D_IRQ_SUM) {
+        bb.out("\n" + padRight(prevStr, 11) + "  CPU    intr/s\n")
+        for cpu in 0..g.cpuNr + 1 {
+            // Print stats about this CPU?
+            if !isCpuInBitmap(&g, cpu) { continue }
+            var perCpuItv = itv
+            bb.out(rowLabel(currentStr, cpu))
+            if cpu > 0 {
+                // Compute interval again for current proc
+                perCpuItv = getPerCpuInterval(&g.stCpu[current], &g.stCpu[prev], cpu)
+                if perCpuItv == u64(0) {
+                    bb.out(" " + cfmt.fmtDouble("%9.2f", 0, 0, 0, 0.0f).unwrap() + "\n")
+                    continue
+                }
+            }
+            bb.out(" " + cfmt.fmtDouble("%9.2f", 0, 0, 0, hzValue(&g, g.stIrq[prev][cpu], g.stIrq[current][cpu], perCpuItv)).unwrap() + "\n")
+        }
+    }
+
+    if displayOpt(&g, D_IRQ_CPU) {
+        writeIrqcpuStats(&g, 0, g.irqcpuNr, itv, prev, current, prevStr, currentStr)
+    }
+    if displayOpt(&g, D_SOFTIRQS) {
+        writeIrqcpuStats(&g, 1, g.softirqcpuNr, itv, prev, current, prevStr, currentStr)
+    }
+}
+
+// Print the statistics
+fn writeStats(g: mut &G, current: int) {
+    let prevTime = sys.strftimeLocal("%X", g.timestamp[1 - current])
+    let currTime = sys.strftimeLocal("%X", g.timestamp[current])
+    writeStatsCore(mut &g, 1 - current, current, &prevTime, &currTime)
+}
+
+fn writeStatsAvg(g: mut &G, current: int) {
+    writeStatsCore(mut &g, 2, current, "Average:", "Average:")
+}
+
+fn xlineList(path: &str, size: int): []str {
+    var f = xio.xfopenForRead(path)
+    var out: []str = []
+    while true {
+        match f.getlineNl() {
+            Some(l) {
+                for p in scan_f.fgetsPieces(&l, size) { append(mut &out, p) }
+            }
+            None { break }
+        }
+    }
+    f.close()
+    return out
+}
+
+fn lineList(path: &str, size: int): Option[[]str] {
+    let fo = xio.fopenForRead(path)
+    if fo.isNone() { return None }
+    var f = fo.unwrap()
+    var out: []str = []
+    while true {
+        match f.getlineNl() {
+            Some(l) {
+                for p in scan_f.fgetsPieces(&l, size) { append(mut &out, p) }
+            }
+            None { break }
+        }
+    }
+    f.close()
+    return Some(out)
+}
+
+type CpuRes = record { cpu: []u64; up: u64; up0: u64 }
+
+// Read CPU statistics
+fn getCpuStatistics(g: &G, cpu0: []u64, up00: u64, up000: u64): CpuRes {
+    var cpu = cpu0
+    var up = up00
+    var up0 = up000
+    let lines = xlineList(PROCFS_STAT, 1024)
+    for buf in lines {
+        if !get_cpu_count.startsWithCpu(&buf) { continue }          // not "cpu"
+        var base = 0                                                // "cpu " case
+        var cpuNumber = 0
+        if len(buf) < 4 || buf[3] != ' ' {
+            // "cpuN "
+            if g.cpuNr == 0 { continue }
+            let r = scan_f.scanU64(&buf, 3)
+            // sscanf("%u "): a negative number wraps to unsigned
+            if !r.ok { continue }
+            cpuNumber = int(r.value & u64(0xffffffff))
+            if cpuNumber >= g.cpuNr { continue }
+            base = (cpuNumber + 1) * NF
+        }
+        // Read the counters, save them
+        // Not all fields have to be present
+        for k in 0..NF { cpu[base + k] = u64(0) }
+        var at = scan_f.skipWord(&buf, 0)
+        for k in 0..NF {
+            let r = scan_f.scanU64(&buf, at)
+            if !r.ok { break }
+            cpu[base + k] = r.value
+            at = r.next
+        }
+        // Compute uptime in jiffies (1/HZ), it'll be the sum of individual CPU's uptimes.
+        // NB: We have to omit cpu_guest, because cpu_user includes it.
+        let sum = sumCpu(cpu, base / NF)
+        if len(buf) >= 4 && buf[3] == ' ' {
+            // "cpu "
+            up = sum
+        } else {
+            // "cpuN "
+            if cpuNumber == 0 && up0 != u64(0) {
+                // Compute uptime of single CPU
+                up0 = sum
+            }
+        }
+    }
+    return CpuRes{cpu: cpu, up: up, up0: up0}
+}
+
+// Read IRQs from /proc/stat
+fn getIrqsFromStat(irq0: []u64): []u64 {
+    var irq = irq0
+    for buf in xlineList(PROCFS_STAT, 1024) {
+        if len(buf) >= 5 && buf[0..5] == "intr " {
+            // Read total number of IRQs since system boot
+            let r = scan_f.scanU64(&buf, 5)
+            if r.ok { irq[0] = r.value }
+        }
+    }
+    return irq
+}
+
+fn strtoulAt(s: &str, at: int): scan_f.ScanU {
+    // strtoul(cp, &next, 10): no digits gives 0 and next == cp
+    let r = scan_f.scanU64(s, at)
+    if !r.ok { return scan_f.ScanU{ok: false, value: u64(0), next: at} }
+    return r
+}
+
+// Read stats from /proc/interrupts or /proc/softirqs
+type IrqRes = record { perCpu: []IrqCpu; stIrq: []u64 }
+
+fn getIrqsFromInterrupts(g: &G, fname: &str, perCpu0: []IrqCpu, stIrq0: []u64, irqsPerCpu: int): IrqRes {
+    var perCpu = perCpu0
+    var stIrq = stIrq0
+    let lo = lineList(fname, INTERRUPTS_LINE + 16 * g.cpuNr)
+    if lo.isNone() { return IrqRes{perCpu: perCpu, stIrq: stIrq} }
+    let lines = lo.unwrap()
+    var cpuIndex: []int = []
+    var li = 0
+
+    // Parse header and determine, which CPUs are online
+    var iindex = 0
+    while li < len(lines) {
+        let buf = &lines[li]
+        li += 1
+        var next = 0
+        while iindex < g.cpuNr {
+            var cp = -1
+            var i = next
+            while i + 2 < len(buf) {
+                if buf[i] == 'C' && buf[i + 1] == 'P' && buf[i + 2] == 'U' {
+                    cp = i
+                    break
+                }
+                i += 1
+            }
+            if cp < 0 { break }
+            let r = strtoulAt(buf, cp + 3)
+            next = r.next
+            append(mut &cpuIndex, int(r.value & u64(0xffffffff)))
+            iindex += 1
+        }
+        if iindex > 0 { break }                // We found header
+    }
+
+    var irq = 0
+    while li < len(lines) {
+        let buf = &lines[li]
+        li += 1
+        if irq >= irqsPerCpu { break }
+        // Skip over "IRQNAME:"
+        var colon = -1
+        for i in 0..len(buf) { if buf[i] == ':' { colon = i; break } }
+        if colon < 0 { continue }
+        let lastChar = if colon > 0 { buf[colon - 1] } else { byte(0) }
+        var nlen = colon
+        if nlen >= 16 { nlen = 15 }
+        var nm = ""
+        for i in 0..nlen {
+            if buf[i] == 0 { break }
+            nm.addByte(buf[i])
+        }
+        perCpu[irq] = IrqCpu{interrupts: perCpu[irq].interrupts, name: nm}
+        var cp = colon + 1
+
+        for cpu in 0..iindex {
+            let idx = cpuIndex[cpu] * irqsPerCpu + irq
+            let r = strtoulAt(buf, cp)
+            let v = int(r.value & u64(0xffffffff))
+            if idx < len(perCpu) {
+                perCpu[idx] = IrqCpu{interrupts: v, name: perCpu[idx].name.clone()}
+            }
+            // Count only numerical IRQs
+            if lastChar >= '0' && lastChar <= '9' {
+                if cpuIndex[cpu] + 1 < len(stIrq) { stIrq[cpuIndex[cpu] + 1] = stIrq[cpuIndex[cpu] + 1] +% u64(v) }
+            }
+            cp = r.next
+        }
+        irq += 1
+    }
+
+    while irq < irqsPerCpu {
+        // Number of interrupts per CPU has changed
+        perCpu[irq] = IrqCpu{interrupts: perCpu[irq].interrupts, name: ""}      // False interrupt
+        irq += 1
+    }
+    return IrqRes{perCpu: perCpu, stIrq: stIrq}
+}
+
+fn getUptime(g: &G, uptime0: u64): u64 {
+    var uptime = uptime0
+    let fo = xlineList(PROCFS_UPTIME, 52)
+    if len(fo) > 0 {
+        let buf = &fo[0]
+        // sscanf(buf, "%lu.%lu") == 2
+        let a = scan_f.scanU64(buf, 0)
+        if a.ok && a.next < len(buf) && buf[a.next] == '.' {
+            let b = scan_f.scanU64(buf, a.next + 1)
+            if b.ok { uptime = a.value *% u64(g.hz) +% b.value *% u64(g.hz) / u64(100) }
+        }
+    }
+    return uptime
+}
+
+fn sleepUntil(deadlineNs: int) {
+    while true {
+        let now = sys.clockGettime(sys.CLOCK_MONOTONIC)
+        let nowNs = now.sec * 1000000000 + now.nsec
+        if nowNs >= deadlineNs { return }
+        let d = deadlineNs - nowNs
+        sys.nanosleep(d / 1000000000, d % 1000000000)
+    }
+}
+
+fn monoNs(): int {
+    let now = sys.clockGettime(sys.CLOCK_MONOTONIC)
+    return now.sec * 1000000000 + now.nsec
+}
+
+// Read the statistics into slot cur.
+fn readAll(g: mut &G, cur: int) {
+    if g.cpuNr > 1 {
+        g.perCpuUptime[cur] = getUptime(&g, u64(0))
+    } else if cur > 0 {
+        // (only touched when cpu_nr > 1 in C)
+    }
+    let r = getCpuStatistics(&g, g.stCpu[cur].clone(), g.globalUptime[cur], g.perCpuUptime[cur])
+    g.stCpu[cur] = r.cpu.clone()
+    g.globalUptime[cur] = r.up
+    g.perCpuUptime[cur] = r.up0
+
+    if displayOpt(&g, D_IRQ_SUM) { g.stIrq[cur] = getIrqsFromStat(g.stIrq[cur].clone()) }
+
+    if displayOpt(&g, D_IRQ_SUM | D_IRQ_CPU) {
+        if cur > 0 {
+            for cpu in 1..g.cpuNr + 1 { g.stIrq[cur][cpu] = u64(0) }
+        }
+        // accumulates .irq_nr
+        let q = getIrqsFromInterrupts(&g, PROCFS_INTERRUPTS, g.stIrqcpu[cur].clone(), g.stIrq[cur].clone(), g.irqcpuNr)
+        g.stIrqcpu[cur] = q.perCpu.clone()
+        g.stIrq[cur] = q.stIrq.clone()
+    }
+    if displayOpt(&g, D_SOFTIRQS) {
+        let q = getIrqsFromInterrupts(&g, PROCFS_SOFTIRQS, g.stSoftirqcpu[cur].clone(), g.stIrq[cur].clone(), g.softirqcpuNr)
+        g.stSoftirqcpu[cur] = q.perCpu.clone()
+        g.stIrq[cur] = q.stIrq.clone()
+    }
+}
+
+fn mainLoop(g: mut &G) {
+    // Read the stats
+    readAll(mut &g, 0)
+
+    let cpus = g.cpuNr + 1
+    if g.interval == 0 {
+        // Display since boot time
+        g.timestamp[1] = g.timestamp[0]
+        g.stCpu[1] = array(cpus * NF, u64(0))
+        g.stIrq[1] = array(cpus, u64(0))
+        g.stIrqcpu[1] = array(cpus * g.irqcpuNr, IrqCpu{interrupts: 0, name: ""})
+        g.stSoftirqcpu[1] = array(cpus * g.softirqcpuNr, IrqCpu{interrupts: 0, name: ""})
+        writeStats(mut &g, 0)
+        bb.flushAll()
+        // And we're done
+        return
+    }
+
+    // Set a handler for SIGALRM: the alarm fires every interval seconds
+    var deadline = monoNs() + g.interval * 1000000000
+
+    // Save the stats we already have. We need them to compute the average
+    g.timestamp[2] = g.timestamp[0]
+    g.globalUptime[2] = g.globalUptime[0]
+    g.perCpuUptime[2] = g.perCpuUptime[0]
+    g.stCpu[2] = g.stCpu[0].clone()
+    g.stIrq[2] = g.stIrq[0].clone()
+    g.stIrqcpu[2] = g.stIrqcpu[0].clone()
+    if displayOpt(&g, D_SOFTIRQS) { g.stSoftirqcpu[2] = g.stSoftirqcpu[0].clone() }
+
+    var current = 1
+    while true {
+        // Suspend until a signal is received
+        sleepUntil(deadline)
+        deadline = monoNs() + g.interval * 1000000000
+
+        // Set structures to 0 to distinguish off/online CPUs
+        for k in NF..cpus * NF { g.stCpu[current][k] = u64(0) }
+
+        g.timestamp[current] = sys.time()
+
+        // Read stats
+        readAll(mut &g, current)
+
+        writeStats(mut &g, current)
+        bb.flushAll()
+
+        if g.count > 0 {
+            g.count -= 1
+            if g.count == 0 { break }
+        }
+        current ^= 1
+    }
+
+    // Print average statistics
+    writeStatsAvg(mut &g, current)
+    bb.flushAll()
+}
+
+// Get number of interrupts available per processor
+fn getIrqcpuNr(g: &G, f: &str, maxIrqs: int): int {
+    let lo = lineList(f, INTERRUPTS_LINE + 16 * g.cpuNr)
+    if lo.isNone() { return 0 }                       // No interrupts file
+    var irq = 0
+    for line in lo.unwrap() {
+        if irq >= maxIrqs { break }
+        var p = 0
+        while p < len(line) && line[p] != ':' { p += 1 }
+        if p > 0 && p < 16 { irq += 1 }
+    }
+    return irq
+}
+
+fn printHeader(g: &G, t: int) {
+    // Get system name, release number and hostname
+    let u = sys.uname()
+    let curDate = sys.strftimeLocal("%x", t)
+    bb.out(u.sysname + " " + u.release + " (" + u.nodename + ")\t" + curDate + "\t_" + u.machine + "_\t(" + g.cpuNr.toStr() + " CPU)\n")
+}
+
+pub fn main(argv: []str): int {
+    var g = G{interval: -1, count: 0, cpuNr: 0, irqcpuNr: 0, softirqcpuNr: 0, options: 0, hz: 0, pOption: false,
+        cpuBitmap: [], globalUptime: array(3, u64(0)), perCpuUptime: array(3, u64(0)), stCpu: [], stIrq: [],
+        stIrqcpu: [], stSoftirqcpu: [], timestamp: [0, 0, 0]}
+
+    // Get number of processors
+    g.cpuNr = get_cpu_count.getCpuCount()
+
+    // Get number of clock ticks per sec
+    g.hz = sys.sysconf(sys.SC_CLK_TCK)
+
+    // Calculate number of interrupts per processor
+    g.irqcpuNr = getIrqcpuNr(&g, PROCFS_INTERRUPTS, NR_IRQS) + NR_IRQCPU_PREALLOC
+
+    // Calculate number of soft interrupts per processor
+    g.softirqcpuNr = getIrqcpuNr(&g, PROCFS_SOFTIRQS, NR_IRQS) + NR_IRQCPU_PREALLOC
+
+    // Allocate space for structures. + 1 for global structure.
+    let cpus = g.cpuNr + 1
+    for i in 0..3 {
+        append(mut &g.stCpu, array(cpus * NF, u64(0)))
+        append(mut &g.stIrq, array(cpus, u64(0)))
+        append(mut &g.stIrqcpu, array(cpus * g.irqcpuNr, IrqCpu{interrupts: 0, name: ""}))
+        append(mut &g.stSoftirqcpu, array(cpus * g.softirqcpuNr, IrqCpu{interrupts: 0, name: ""}))
+    }
+    g.cpuBitmap = array(((cpus >> 3) + 1) * 8, false)
+
+    // Parse and process arguments
+    let o = getopt.getopt32(&argv, "AI:P:u")
+    let opt = o.flags
+    let args = &o.argv
+    var ai = 0
+
+    if ai < len(args) {
+        // Get interval
+        g.interval = num.xatoiPositive(&args[ai])
+        g.count = -1
+        ai += 1
+        if ai < len(args) {
+            // Get count value
+            if g.interval == 0 { bb.showUsage() }
+            g.count = num.xatoiPositive(&args[ai])
+        }
+    }
+    if g.interval < 0 { g.interval = 0 }
+
+    if opt & OPT_ALL != 0 {
+        g.pOption = true
+        g.options |= D_CPU + D_IRQ_SUM + D_IRQ_CPU + D_SOFTIRQS
+        // Select every CPU
+        for i in 0..len(g.cpuBitmap) { g.cpuBitmap[i] = true }
+    }
+
+    if opt & OPT_INTS != 0 {
+        let fmtArg = o.arg('I').clone()
+        if fmtArg == "CPU" {
+            g.options |= D_IRQ_CPU
+        } else if fmtArg == "SUM" {
+            g.options |= D_IRQ_SUM
+        } else if fmtArg == "SCPU" {
+            g.options |= D_SOFTIRQS
+        } else if fmtArg == "ALL" {
+            g.options |= D_IRQ_SUM + D_IRQ_CPU + D_SOFTIRQS
+        } else {
+            bb.showUsage()
+        }
+    }
+
+    if opt & OPT_UTIL != 0 || g.options == 0 {        // -u? / nothing? (use default then)
+        g.options |= D_CPU
+    }
+
+    if opt & OPT_SETCPU != 0 {
+        g.pOption = true
+        var toks: []str = []
+        var curTok = ""
+        for c in o.arg('P').bytes() {
+            if c == ',' {
+                if len(curTok) > 0 { append(mut &toks, curTok.clone()) }
+                curTok = ""
+            } else {
+                curTok.addByte(c)
+            }
+        }
+        if len(curTok) > 0 { append(mut &toks, curTok.clone()) }
+        for t in toks {
+            if t == "ALL" {
+                // Select every CPU
+                for i in 0..len(g.cpuBitmap) { g.cpuBitmap[i] = true }
+            } else {
+                // Get CPU number
+                var n = num.xatoiPositive(&t)
+                if n >= g.cpuNr { bb.errorMsgAndDie("not that many processors") }
+                n += 1
+                g.cpuBitmap[n] = true
+            }
+        }
+    }
+
+    if !g.pOption {
+        // Display global stats
+        g.cpuBitmap[0] = true
+    }
+
+    // Get time
+    g.timestamp[0] = sys.time()
+
+    // Display header
+    printHeader(&g, g.timestamp[0])
+    bb.flushAll()
+
+    // The main loop
+    mainLoop(mut &g)
+    return 0
+}

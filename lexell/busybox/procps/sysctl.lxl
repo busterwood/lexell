@@ -1,0 +1,294 @@
+// sysctl: a port of procps/sysctl.c.
+// applet: sysctl
+
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/parse_config"
+import "../libbb/sys"
+import "../libbb/trim"
+import "../libbb/xio"
+
+const FLAG_SHOW_KEYS: int = 1 << 0
+const FLAG_SHOW_KEY_ERRORS: int = 1 << 1
+const FLAG_TABLE_FORMAT: int = 1 << 2          // not implemented
+const FLAG_SHOW_ALL: int = 1 << 3
+const FLAG_PRELOAD_FILE: int = 1 << 4
+// NB: procps 3.2.8 does not require -w for KEY=VAL to work, it only rejects non-KEY=VAL form
+const FLAG_WRITE: int = 1 << 5
+const FLAG_QUIET: int = 1 << 6
+
+fn indexOf(s: &str, c: byte): int {
+    for i in 0..len(s) { if s[i] == c { return i } }
+    return -1
+}
+
+// sysctl_dots_to_slashes: name rewritten in place in C; here the new name.
+fn sysctlDotsToSlashes(name0: &str): str {
+    var b: []byte = []
+    for c in name0.bytes() { append(mut &b, c) }
+    let n = len(b)
+    append(mut &b, byte(0))
+    var end = 0
+    while end < n && b[end] != '=' { end += 1 }
+
+    var slash = 0
+    while slash < n && b[slash] != '/' { slash += 1 }
+    var dot = 0
+    while dot < n && b[dot] != '.' { dot += 1 }
+    if slash < end && dot < slash {
+        // There are both dots and slashes, and 1st dot is
+        // before 1st slash.
+        // (IOW: not raw, unmangled a/b/c.d format)
+        //
+        // procps supports this syntax for names with dots:
+        //  net.ipv4.conf.eth0/100.mc_forwarding
+        // (dots and slashes are simply swapped)
+        var e = end
+        while e != 0 {
+            e -= 1
+            if b[e] == '.' {
+                b[e] = '/'
+            } else if b[e] == '/' {
+                b[e] = '.'
+            }
+        }
+        return strFromBytes(&b[0..n])
+    }
+    // else: use our old behavior:
+
+    // Convert minimum number of '.' to '/' so that
+    // we end up with existing file's name.
+    //
+    // Example from bug 3894:
+    // net.ipv4.conf.eth0.100.mc_forwarding ->
+    // net/ipv4/conf/eth0.100/mc_forwarding
+    // NB: net/ipv4/conf/eth0/mc_forwarding *also exists*,
+    // therefore we must start from the end, and if
+    // we replaced even one . -> /, start over again,
+    // but never replace dots before the position
+    // where last replacement occurred.
+    //
+    // Another bug we later had is that
+    // net.ipv4.conf.eth0.100
+    // (without .mc_forwarding) was mishandled.
+    let endCh = b[end]
+    b[end] = '.'                    // trick the loop into trying full name too
+
+    var lastGood = -1
+    var again = true
+    while again {
+        again = false
+        var cptr = end
+        while cptr > lastGood {
+            if b[cptr] == '.' {
+                b[cptr] = 0
+                var pe = 0
+                while b[pe] != 0 { pe += 1 }
+                if sys.access(strFromBytes(&b[0..pe]), 0) == 0 {
+                    b[cptr] = '/'
+                    lastGood = cptr
+                    again = true
+                    break
+                }
+                b[cptr] = '.'
+            }
+            cptr -= 1
+        }
+    }
+    b[end] = endCh
+    return strFromBytes(&b[0..n])
+}
+
+fn sysctlActOnSetting(flags: int, setting0: &str): int {
+    var retval = 0
+    var writing = flags & FLAG_WRITE != 0
+
+    // outname: setting with '/' and '.' swapped
+    var outname = ""
+    for c in setting0.bytes() {
+        if c == '/' {
+            outname.addByte('.')
+        } else if c == '.' {
+            outname.addByte('/')
+        } else {
+            outname.addByte(c)
+        }
+    }
+
+    let cptr = indexOf(setting0, '=')
+    if cptr >= 0 { writing = true }
+    var setting = setting0.clone()
+    var value = ""
+    var fd = -1
+    if writing {
+        if cptr < 0 {
+            bb.errorMsg("error: '" + outname + "' must be of the form name=value")
+            return 1
+        }
+        value = setting0[cptr + 1..len(setting0)].clone()      // point to the value in name=value
+        if cptr == 0 {                                         // "name" can't be empty
+            bb.errorMsg("error: malformed setting '" + outname + "'")
+            return 1
+        }
+        setting = setting0[0..cptr].clone()
+        outname = outname[0..cptr].clone()
+        // procps 3.2.7 actually uses these flags
+        fd = sys.open3(&setting, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC, 0x1b6)      // 0666
+    } else {
+        fd = sys.open(&setting, sys.O_RDONLY)
+    }
+
+    if fd < 0 {
+        let e = sys.errno()
+        var report = true
+        if e == sys.ENOENT {
+            if flags & FLAG_SHOW_KEY_ERRORS != 0 { bb.errorMsg("error: '" + outname + "' is an unknown key") }
+            report = false
+        } else if e == sys.EACCES && !writing {
+            // Happens for write-only settings, e.g. net.ipv6.route.flush
+            return 0
+        }
+        if report {
+            bb.errorMsgErrno("error " + (if writing { "sett" } else { "read" }) + "ing key '" + outname + "'", e)
+        }
+        return 1
+    }
+
+    if writing {
+        // TODO: procps 3.2.7 writes "value\n", note trailing "\n"
+        xio.xwriteStr(fd, &value)
+        sys.close(fd)
+        if flags & FLAG_QUIET == 0 {
+            if flags & FLAG_SHOW_KEYS != 0 { bb.out(outname + " = ") }
+            bb.out(value + "\n")
+        }
+    } else {
+        var text = ""
+        let r = xio.readAllFd(fd)
+        sys.close(fd)
+        match r {
+            Some(t) { text = t }
+            None {
+                bb.perrorMsg("error reading key '" + outname + "'")
+                return 1
+            }
+        }
+        // dev.cdrom.info and sunrpc.transports, for example,
+        // are multi-line. Try "sysctl sunrpc.transports"
+        var n = 0
+        while n < len(text) && text[n] != 0 { n += 1 }
+        var i = 0
+        while i < n {
+            if flags & FLAG_SHOW_KEYS != 0 { bb.out(outname + " = ") }
+            var j = i
+            while j < n {
+                j += 1
+                if text[j - 1] == '\n' { break }
+            }
+            bb.out(text[i..j])
+            i = j
+        }
+    }
+    return retval
+}
+
+fn sysctlActRecursive(flags: int, path: &str): int {
+    var retval = 0
+    if flags & FLAG_WRITE == 0 && indexOf(path, '=') < 0 {         // do not try to resurse on "var=val"
+        match sys.stat(path) {
+            Some(sb) {
+                if sb.isDir() {
+                    match sys.readdirAll(path) {
+                        Some(entries) {
+                            for e in entries {
+                                match bb.concatSubpath(path, &e.name) {
+                                    Some(next) {
+                                        // if path was ".", drop "./" prefix:
+                                        let nx = if len(next) >= 2 && next[0] == '.' && next[1] == '/' { next[2..len(next)].clone() } else { next.clone() }
+                                        retval |= sysctlActRecursive(flags, &nx)
+                                    }
+                                    None {}                     // d_name is "." or ".."
+                                }
+                            }
+                        }
+                        None { return -1 }
+                    }
+                    return retval
+                }
+            }
+            None {}
+        }
+    }
+    return sysctlActOnSetting(flags, path)
+}
+
+fn xchdir(path: &str) {
+    if sys.chdir(path) != 0 { bb.perrorMsgAndDie("can't change directory to '" + path + "'") }
+}
+
+// Set sysctl's from a conf file. Format example:
+// # Controls IP packet forwarding
+// net.ipv4.ip_forward = 0
+fn sysctlHandlePreloadFile(flags: int, filename: &str): int {
+    let po = parse_config.configOpen(filename)
+    if po.isNone() {
+        // config_read(NULL) reads nothing; xchdir is still done
+        xchdir("/proc/sys")
+        return 0
+    }
+    var parser = po.unwrap()
+    // Must do it _after_ config_open():
+    xchdir("/proc/sys")
+
+    var parseFlags = 0
+    // not PARSE_COLLAPSE: NO (var==val is not var=val) - treat consecutive delimiters as one
+    // not PARSE_TRIM: NO - trim leading and trailing delimiters
+    parseFlags |= parse_config.PARSE_GREEDY            // YES - last token takes entire remainder of the line
+    // not PARSE_MIN_DIE: NO - die if < min tokens found
+    // not PARSE_EOL_COMMENTS: NO (only first char) - comments are recognized even if not first char
+    parseFlags |= parse_config.PARSE_ALT_COMMENTS      // YES - two comment chars: ';' and '#'
+    // <space><tab><space>#comment is also comment, not strictly 1st char only
+    parseFlags |= parse_config.PARSE_WS_COMMENTS       // YES - comments are recognized even if there is whitespace before
+    while true {
+        match parser.read(2, 2, ";#=", parseFlags) {
+            Some(token) {
+                let v = trim.trim(&token[1])
+                let name = sysctlDotsToSlashes(&trim.trim(&token[0]))
+                sysctlActOnSetting(flags, name + "=" + v)
+            }
+            None { break }
+        }
+    }
+    parser.close()
+    return 0
+}
+
+pub fn main(argv: []str): int {
+    // '+' - stop on first non-option
+    let o = getopt.getopt32(&argv, "+neAapwq")
+    var opt = o.flags ^ (FLAG_SHOW_KEYS | FLAG_SHOW_KEY_ERRORS)
+
+    if opt & FLAG_PRELOAD_FILE != 0 {
+        opt |= FLAG_WRITE
+        var files: []str = []
+        for a in o.argv { append(mut &files, a.clone()) }
+        if len(files) == 0 { append(mut &files, "/etc/sysctl.conf") }
+        let curDirFd = xio.xopen(".", sys.O_RDONLY | sys.O_DIRECTORY)
+        for f in files {
+            // xchdir("/proc/sys") is inside
+            sysctlHandlePreloadFile(opt, &f)
+            if sys.fchdir(curDirFd) != 0 { bb.perrorMsgAndDie("fchdir") }       // files can be relative, must restore cwd
+        }
+        return 0                       // procps-ng 3.3.10 does not flag parse errors
+    }
+    xchdir("/proc/sys")
+    if opt & (FLAG_TABLE_FORMAT | FLAG_SHOW_ALL) != 0 { return sysctlActRecursive(opt, ".") }
+
+    // TODO: if(!argv[0]) bb_show_usage() ?
+    var retval = 0
+    for a in o.argv {
+        let name = sysctlDotsToSlashes(&a)
+        retval |= sysctlActRecursive(opt, &name)
+    }
+    return retval
+}
