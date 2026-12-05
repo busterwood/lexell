@@ -412,3 +412,44 @@ Two stress programs, both with no leak under `LXL_CHECK=1` in any run:
 - **Tiny maps.** No inline threshold by size: `par.map` cannot know an item's
   cost.
 - **A `kernel` marker, and a `par` block or `par for`** (section 0).
+
+### 6.4 The Windows port (2026-12-04, `feat/win64`)
+
+Same pool, `native/rt_win.c`: `CreateThread` workers, a semaphore for wakes,
+a spinlock for the queue, and `TlsAlloc` for `rt_wme()` — `CreateThread`
+chooses where a worker's stack goes, so there is no range to test. Each
+worker has its own `rt_hp` and drop-action stack; a block a thread frees
+whose chunk another heap owns goes to that heap's `remote_free` list with a
+compare-and-exchange, and the owner drains it before its next chunk. The
+caller parks with a 1 ms timer while its job runs (the Windows loop has no
+eventfd to wake it), so other tasks keep running and the caller rechecks
+`done`. A worker's trap, `rt_exit` or stack overflow is recorded in the job
+and the caller ends the program with that code and message.
+
+Measured: 11 of the 12 `lib/tests/run/par_*` programs pass as Windows x64
+programs under Wine, results identical to Linux's.
+
+**Known bug, not this port's:** `par_map_library` fails, with the same
+failure before the pool existed (`index out of range at par.lxl:41`). It
+reduces to a generic function over a `mut &[T]` that calls `swap`, called
+from a kernel:
+
+```lxl
+import "par"
+fn doswap[T](xs: mut &[T]) { swap(xs, 0, 1) }
+fn work(c: &int): str {
+    var xs: []int = [7 * c, 3 * c]
+    doswap(mut &xs)
+    return xs[0].toStr() + " " + xs[1].toStr()   // 3 7 on Linux, garbage or a fault on win64
+}
+fn main() {
+    let idx: []int = [1, 2]
+    for p in par.map(&idx, work) { println(p) }
+}
+```
+
+The same function called outside `par.map`, and the non-generic
+`fn doswap(xs: mut &[]int)`, both work: it is the kernel-compiled generic
+instantiation. `collections.sortBy` is the first library code to reach it,
+through `permute32`. It is a Win64 codegen bug, so it also breaks a
+user-written generic `swap` helper in a kernel.
