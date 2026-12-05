@@ -14,6 +14,7 @@
 | paste | coreutils/paste.c | 7/7 | 32/32 |  |
 | printf | coreutils/printf.c | 25/25 | 70/70 |  |
 | seq | coreutils/seq.c | 25/25 | 44/44 |  |
+| sort | coreutils/sort.c | 26/26 | 80/80 |  |
 | tac | coreutils/tac.c |  | 19/19 |  |
 | tail | coreutils/tail.c | 4/4 | 62/62 | 4/4 |
 | tr | coreutils/tr.c | 11/11 | 60/60 |  |
