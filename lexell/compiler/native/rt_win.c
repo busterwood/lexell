@@ -3605,6 +3605,12 @@ static int rt_sock_busy(void) {
 }
 static int64_t rt_sock_wait(int64_t fd, int dir, int64_t at, bool cancellable, const char* w) {
     if (fd < 0 || fd >= RT_MAXFD || rt_fds[fd].kind != RT_FD_SOCK) return -9;
+    if (dir) {
+        /* a connect that failed leaves the error waiting for getsockopt; select does not always
+           report such a socket (Wine reports it in the exception set only), so look first */
+        int v = 0, n = sizeof v;
+        if (rt_wsa_getsockopt((SOCKET)rt_fds[fd].h, SOL_SOCKET_W, SO_ERROR_W, (char*)&v, &n) == 0 && v != 0) return 0;
+    }
     void** slot = dir ? &rt_fds[fd].wrt : &rt_fds[fd].rdt;
     *slot = rt_cur;
     int r = rt_park_until(cancellable, at, w);
@@ -3613,15 +3619,19 @@ static int64_t rt_sock_wait(int64_t fd, int dir, int64_t at, bool cancellable, c
 }
 /* select over the sockets tasks wait on; 1 when one was woken, 0 on the timeout */
 static int rt_sock_poll(int64_t wait_ns) {
-    rt_fdset rd, wr;
+    rt_fdset rd, wr, ex;
     memset(&rd, 0, sizeof rd);
     memset(&wr, 0, sizeof wr);
+    memset(&ex, 0, sizeof ex);
     int n = 0;
     for (int i = 0; i < rt_fd_high; i++) {
         if (!rt_fds[i].h || rt_fds[i].kind != RT_FD_SOCK) continue;
         int want = 0;
         if (rt_fds[i].rdt && rd.count < RT_FDSET_MAX) { rd.fds[rd.count++] = (SOCKET)rt_fds[i].h; want = 1; }
         if (rt_fds[i].wrt && wr.count < RT_FDSET_MAX) { wr.fds[wr.count++] = (SOCKET)rt_fds[i].h; want = 1; }
+        /* a socket whose connect failed is reported here by Wine, and by Windows too when the
+           failure is other than a refusal */
+        if (want && ex.count < RT_FDSET_MAX) ex.fds[ex.count++] = (SOCKET)rt_fds[i].h;
         if (want) n++;
     }
     if (n == 0) return 0;
@@ -3629,9 +3639,20 @@ static int rt_sock_poll(int64_t wait_ns) {
     int64_t us = wait_ns < 0 ? -1 : (wait_ns + 999) / 1000;
     if (us > 1000000) us = 1000000;                      /* at most a second a call: timers stay fresh */
     if (us >= 0) { tv.sec = us / 1000000; tv.usec = us % 1000000; }
-    int r = select(0, &rd, &wr, 0, us < 0 ? 0 : &tv);
+    int r = select(0, &rd, &wr, &ex, us < 0 ? 0 : &tv);
     if (r <= 0) return 0;
     int woke = 0;
+    for (int i = 0; i < (int)ex.count; i++) {         /* a failure: wake whoever waits on either side */
+        for (int k = 0; k < rt_fd_high; k++) {
+            if (rt_fds[k].kind == RT_FD_SOCK && rt_fds[k].h == (void*)ex.fds[i] &&
+                (rt_fds[k].rdt || rt_fds[k].wrt)) {
+                if (rt_fds[k].wrt) rt_wake((rt_task*)rt_fds[k].wrt);
+                if (rt_fds[k].rdt) rt_wake((rt_task*)rt_fds[k].rdt);
+                woke = 1;
+                break;
+            }
+        }
+    }
     for (int i = 0; i < (int)rd.count; i++) {
         for (int k = 0; k < rt_fd_high; k++) {
             if (rt_fds[k].kind == RT_FD_SOCK && rt_fds[k].h == (void*)rd.fds[i] && rt_fds[k].rdt) {
@@ -3674,7 +3695,10 @@ int64_t lxllib_net_listen(int64_t fam, const uint8_t* a, int64_t port, int64_t b
     rt_wsa_setsockopt(s, SOL_SOCKET_W, SO_REUSEADDR_W, (const char*)&one, sizeof one);
     (void)reuseport;
     if (rt_wsa_bind(s, ss, n) != 0 || listen(s, (int)backlog) != 0) {
-        int err = rt_wsa(WSAGetLastError());
+        int raw = WSAGetLastError();
+        /* a second bind of the same address is WSAEACCES here, which would read as EACCES;
+           the program asked to listen twice, and POSIX says EADDRINUSE */
+        int err = (raw == 10013 || raw == 10048) ? 98 : rt_wsa(raw);
         closesocket(s);
         return -(int64_t)err;
     }
