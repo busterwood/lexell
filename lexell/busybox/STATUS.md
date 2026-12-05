@@ -11,6 +11,7 @@
 | comm | coreutils/comm.c | 8/8 | 28/28 |  |
 | crc32 | coreutils/cksum.c |  | 16/16 |  |
 | cut | coreutils/cut.c | 46/46 | 61/61 |  |
+| date | coreutils/date.c | 7/7 | 206/206 |  |
 | dos2unix | coreutils/dos2unix.c |  | 30/30 |  |
 | echo | coreutils/echo.c | 11/11 | 25/26 |  |
 | env | coreutils/env.c |  | 38/38 | 3/3 |
@@ -40,6 +41,7 @@
 | tac | coreutils/tac.c |  | 19/19 |  |
 | tail | coreutils/tail.c | 4/4 | 62/62 | 4/4 |
 | test | coreutils/test.c | 19/19 | 44/44 | 3/3 |
+| touch | coreutils/touch.c | 3/3 | 84/84 |  |
 | tr | coreutils/tr.c | 11/11 | 60/60 |  |
 | true | coreutils/true.c | 2/2 | 1/1 | |
 | tsort | coreutils/tsort.c | 20/20 | 28/28 |  |
