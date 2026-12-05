@@ -1676,7 +1676,9 @@ loop for sockets (`net`) and timers. The rules the language relies on:
   first. If every task is parked and no socket is waited
   on and no timer is pending, nothing can wake any of them: the program
   stops with a deadlock report, exit 14. A task parked in `sleep` or on a
-  socket is not a deadlock, even when nothing will ever arrive.
+  socket is not a deadlock, even when nothing will ever arrive; nor is a
+  program with a signal bound to cancellation (`task.cancelOn`,
+  `task.cancellable`), which is waiting for that signal.
 - A write to a socket whose peer has closed is an error (`EPIPE` or
   `ECONNRESET`), never `SIGPIPE`.
 - `task.onCancelCall(f: fn(ptr), arg: ptr): CancelCall` registers `f` for
@@ -1702,6 +1704,38 @@ loop for sockets (`net`) and timers. The rules the language relies on:
   apply as to any park (`Err(Cancelled)`). The watched signals are blocked
   on the program's thread and read from a `signalfd` in the event loop; the
   helper threads block every signal.
+- Signals as cancellation and an inbox (design/signals.md). No Lexell code
+  runs in a signal handler; a signal is cancellation, an inbox message, or
+  not needed (a child's end and a timer are waits).
+  - `task.cancelOn(sigs)`: each of `sigs` cancels the root task from then
+    on. When main then returns, the runtime restores the signal's default
+    action and raises it after the drops have run, so the process dies of it
+    (a parent sees "killed by"); an explicit `os.quit(code)` keeps its code.
+    A second arrival of the signal while unwinding takes the default action
+    at once. `task.cancelledBy()` is the signal, or 0.
+  - `task.cancellable(sigs, f)`: while `f` runs, each of `sigs` cancels the
+    running task's parks and the tasks of the scopes opened inside `f`, not
+    the root; it gives `Err(Interrupted{sig})` once `f` returns, else
+    `Ok(f())`, and the task is no longer cancelled afterwards (unless it was
+    cancelled otherwise meanwhile). Calls nest; the innermost binding of a
+    signal wins.
+  - `task.checkpoint()`: `Err(Cancelled)` when the task is cancelled or past
+    its deadline; it reads the signalfd without waiting at most once a
+    millisecond, so a loop that never parks sees a signal.
+  - `task.signals(sigs)`: an inbox (`recv` parks, `tryRecv` does not, `mask`
+    for `io.poll`); arrivals of one signal before it is received merge, the
+    lowest-numbered pending signal comes first; its drop restores the
+    default actions. A signal has one owner: an inbox for a signal bound by
+    `cancelOn` or another inbox, or `cancelOn` of an inbox's signal, panics.
+  - `task.ignore(sig)` (SIG_IGN, kept across exec) and
+    `task.defaultAction(sig)` end any watch of `sig`. `task.stopSelf()`
+    stops the process as SIGTSTP's default action and returns after
+    SIGCONT; `task.dieBySignal(sig)` flushes and dies of `sig`.
+  - `io.waitReadable(fd)`, `io.waitWritable(fd)` and `io.poll(fds, ms,
+    sigMask)` park on descriptors (and an inbox's signals), cancellably.
+    `proc.adopt(pid)` makes a `Child` of a process the program forked
+    itself; `proc.prepareExec()` in such a child unblocks every signal
+    before exec (`proc.start` does it itself).
 - Worker processes (stage C2): `task.workers(n, f)` forks `n` processes;
   process `i` runs `f(i)` (`f: &fn(int)`, a closure: it may capture what
   the program made before) and then ends with exit 0, or with the code of

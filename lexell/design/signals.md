@@ -83,9 +83,10 @@ pub type Interrupted = value record { sig: int }
 - Descriptors: `io.waitReadable(fd)`, `io.waitWritable(fd)` (new, public
   wrappers of `lxllib_fd_wait`, cancellable, deadline-aware).
 - Racing: `task.any` over futures (exists). For ported C, which is written
-  as poll loops, `io.poll(fds: &[]PollFd, ms: int, inbox: Option[&Signals]):
-  Result[Polled, Cancelled]` parks on several descriptors, an optional
-  inbox and a timeout at once, and reports which are ready.
+  as poll loops, `io.poll(fds: mut &[]PollFd, ms: int, sigMask: int):
+  Result[Polled, IoError]` parks on several descriptors, the signals of an
+  inbox (`inbox.mask()`, 0 for none) and a timeout at once, and reports which
+  are ready (`Polled{ready, sig}`; `ECANCELED`/`ETIMEDOUT` as errors).
 
 ## 4. The inbox
 
@@ -97,8 +98,8 @@ inbox.tryRecv(): Option[int]            // no wait: a pending one, if any
 ```
 
 - A pending **set**, not a queue: arrivals of one signal before it is
-  received merge into one, as POSIX does. Distinct signals are received in
-  arrival order.
+  received merge into one, as POSIX does. Of several pending signals the
+  lowest-numbered comes first, as the kernel delivers them.
 - Each signal has at most one owner at a time: a cancellation binding or an
   inbox. Asking for an owned signal again is a panic (exit with the
   location), so two parts of a program cannot both think they handle it.
@@ -158,11 +159,18 @@ match task.within(secs * 1000, fn(): ... { return c.wait() }) { ... }
 
 ## 7. Runtime and library changes
 
-- rt.c: an owner table per signal (root cancellation, a stack of scope
-  bindings, an inbox); the signalfd reader dispatches each arrival to its
-  owner (cancel that task with the signal recorded, or mark the inbox and
-  wake its waiter); the rate-limited signalfd read in `checkpoint`; the
-  re-raise at exit; the second-arrival rule.
+- rt.c and rt.h (as built): the signalfd reader gives each arrival to the
+  innermost active `cancellable` region whose mask has it, else to the root
+  (`cancelOn`), else to the inbox (the existing waiters and pending set). A
+  region is not a new task: it records the task and its scope stack at entry;
+  its signal cancels the task's parks (a flag, `rcancel`, that the region's
+  end undoes unless a real cancellation came meanwhile) and the tasks of the
+  scopes opened since. `rt_nsig` counts the bindings so that the loop waits
+  in epoll (and polls every 64 switches) while one exists, without making
+  blocking C calls go to the helpers. `checkpoint` reads the signalfd at most
+  once a millisecond; `rt_finish` re-raises the root's signal; a second
+  arrival for the root while unwinding raises at once. Ownership: a mask of
+  the inboxes' signals, checked against `cancelOn` both ways.
 - lib/task.lxl: `cancelOn`, `cancellable`, `Interrupted`, `checkpoint`,
   `cancelledBy`, `signals`/`Signals` (`recv`, `tryRecv`, drop), `ignore`,
   `defaultAction`, `stopSelf`; `watchSignals`/`waitSignal`/`terminated` stay
