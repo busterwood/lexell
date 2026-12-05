@@ -93,7 +93,9 @@
 | hush | shell/hush.c | 391/409 (the 18 failures fail in the reference too, with the same output) | 163/163 | 45/45 |
 | id | coreutils/id.c | 4/4 | 53/53 |  |
 | ifconfig | networking/ifconfig.c | - | 77/77 | - |
+| ifdown | networking/ifupdown.c | - | (in ifup.sh) | - |
 | ifenslave | networking/ifenslave.c | - | 40/40 | - |
+| ifup | networking/ifupdown.c | - | 89/89 (with ifdown; mount namespace with a tmpfs /run for the state file, stub run-parts/udhcpc in PATH) | - |
 | inetd | networking/inetd.c | - | 86/86 | - |
 | install | coreutils/install.c | n/a | 48/48 |  |
 | ionice | util-linux/ionice.c | - | 23/23 |  |

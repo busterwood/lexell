@@ -1,0 +1,738 @@
+// ifup, ifdown (networking/ifupdown.c; FEATURE_IFUPDOWN_IPV4, _IPV6, _IP, _MAPPING; udhcpc as the
+// dhcp client).
+// applet: ifup ifdown=main
+
+import "proc"
+import "../libbb/bb"
+import "../libbb/compare_string_array"
+import "../libbb/get_shell_name"
+import "../libbb/getopt"
+import "../libbb/last_char_is"
+import "../libbb/num"
+import "../libbb/sys"
+import "../libbb/vfork_daemon_rexec"
+import "../libbb/executable"
+import "../libbb/xfuncs_j"
+import "../libbb/xio"
+
+const IFSTATE_FILE_PATH: str = "/var/run/ifstate"
+const UDHCPC_CMD_OPTIONS: str = "-R -n"
+
+const OPT_DO_ALL: int = 0x1
+const OPT_NO_ACT: int = 0x2
+const OPT_VERBOSE: int = 0x4
+const OPT_FORCE: int = 0x8
+const OPT_NO_MAPPINGS: int = 0x10
+
+type Var = record { name: str; value: str }
+
+type Iface = record {
+    iface: str
+    family: str          // "inet", "inet6", "link"
+    method: str
+    option: []Var
+}
+
+type Mapping = record {
+    matches: []str
+    script: Option[str]
+    mapping: []str
+}
+
+type Defn = record {
+    autointerfaces: []str
+    ifaces: []Iface
+    mappings: []Mapping
+}
+
+// struct globals
+var OPTS: int = 0
+var MY_ENVIRON: []str = []
+var STARTUP_PATH: Option[str] = None
+var SHELL: str = ""
+var DOIT: bool = false
+// G.cur_iface: the definition being run, with iface set to the physical name
+var CUR: []Iface = []
+
+fn cur(): Iface { return CUR[0].clone() }
+
+fn keywordsUpDown(): []str { return ["up", "down", "pre-up", "post-down"] }
+
+// doit: runs str with $SHELL -c in MY_ENVIRON; 1 when it exits 0.
+fn doit(str: &str): int {
+    if OPTS & (OPT_NO_ACT | OPT_VERBOSE) != 0 { bb.out(str + "\n") }
+    if OPTS & OPT_NO_ACT == 0 {
+        bb.flushAll()
+        let child = sys.fork()
+        if child < 0 { return 0 }       // failure
+        if child == 0 {
+            proc.afterFork()
+            proc.prepareExec()
+            let sh = SHELL.clone()
+            let argv: []str = [sh.clone(), "-c", str.clone()]
+            let env = MY_ENVIRON.clone()
+            sys.execve(&sh, &argv, &env)
+            sys.exitNow(127)
+        }
+        let w = vfork_daemon_rexec.safeWaitpid(child, 0)
+        if !sys.wifexited(w.status) || sys.wexitstatus(w.status) != 0 { return 0 }
+    }
+    return 1
+}
+
+// get_var: the value of %id%; None when it is not defined.
+fn getVar(id: &str): Option[str] {
+    if id == "iface" { return Some(cur().iface.clone()) }
+    if id == "label" { return Some(cur().iface.clone()) }
+    for o in cur().option {
+        if o.name == id { return Some(o.value.clone()) }
+    }
+    return None
+}
+
+fn countNetmaskBits(dottedQuad: &str): int {
+    let ip = match sys.inetAton(dottedQuad) {
+        Some(b) { b }
+        None { return -1 }      // malformed dotted IP
+    }
+    var d = (int(ip[0]) << 24) | (int(ip[1]) << 16) | (int(ip[2]) << 8) | int(ip[3])
+    if d == 0 { return 0 }      // the mask is /0
+    d = (~d) & 0xffffffff       // 11110000 -> 00001111
+    if d & ((d + 1) & 0xffffffff) != 0 { return -1 }    // not in 00001111 form
+    var n = 0
+    var m = (~d) & 0xffffffff
+    while m != 0 {
+        n += m & 1
+        m = m >> 1
+    }
+    return n
+}
+
+const MAX_NEST_DEPTH: int = 4
+
+// parse: expands %var% and drops [optional parts] whose variables are not defined; None when a
+// variable outside brackets is not defined.
+fn parse(command: &str): Option[str] {
+    var oldPos: []int = [0, 0, 0, 0]
+    var undefinedVar: []bool = [false, false, false, false]
+    var optDepth = 0
+    var result = ""
+    var i = 0
+    while i < len(command) {
+        let c = command[i]
+        if c == '[' {
+            if optDepth == MAX_NEST_DEPTH - 1 { bb.errorMsgAndDie("BUG") }
+            oldPos[optDepth] = len(result)
+            optDepth += 1
+            undefinedVar[optDepth] = false
+            i += 1
+            continue
+        }
+        if c == ']' {
+            optDepth -= 1
+            if optDepth < 0 { bb.errorMsgAndDie("BUG") }
+            if undefinedVar[optDepth + 1] { result = result[0..oldPos[optDepth]].clone() }
+            i += 1
+            continue
+        }
+        if c == '%' {
+            i += 1
+            var j = i
+            while j < len(command) && command[j] != '%' { j += 1 }
+            if j >= len(command) { bb.errorMsgAndDie("BUG") }       // Unterminated %var%
+            match getVar(command[i..j]) {
+                Some(v) { result += v }
+                None { undefinedVar[optDepth] = true }
+            }
+            i = j + 1
+            continue
+        }
+        var j = i
+        while j < len(command) && command[j] != '[' && command[j] != ']' && command[j] != '%' { j += 1 }
+        result += command[i..j]
+        i = j
+    }
+    if optDepth != 0 { bb.errorMsgAndDie("BUG") }       // Unbalanced bracket
+    if undefinedVar[0] { return None }      // Undefined variable and we aren't in a bracket
+    return Some(result)
+}
+
+// execute: 1 for success; "" (all optional) is success without running anything.
+fn execute(command: &str): int {
+    let out = match parse(command) {
+        Some(s) { s }
+        None { return 0 }       // "Failure: no value for %var%"
+    }
+    let ret = if DOIT && len(out) > 0 { doit(&out) } else { 1 }
+    if ret != 1 { return 0 }
+    return 1
+}
+
+fn usleep(us: int) { sys.nanosleep(us / 1000000, (us % 1000000) * 1000) }
+
+fn methodUp(): int {
+    let fam = cur().family.clone()
+    let m = cur().method.clone()
+    if fam == "inet6" {
+        if m == "v4tunnel" {
+            var r = execute("ip tunnel add %iface% mode sit remote %endpoint%[ local %local%][ ttl %ttl%]")
+            r += execute("ip link set %iface% up")
+            r += execute("ip addr add %address%/%bnmask% dev %iface%")
+            r += execute("[ip route add ::/0 via %gateway% dev %iface%]")
+            return if r == 4 { 4 } else { 0 }
+        }
+        if m == "static" {
+            var r = execute("ip addr add %address%/%bnmask% dev %iface%[ label %label%]")
+            r += execute("ip link set[ mtu %mtu%][ addr %hwaddress%] %iface% up")
+            r += execute("[ip route add ::/0 via %gateway% dev %iface%[ metric %metric%]]")
+            return if r == 3 { 3 } else { 0 }
+        }
+        if m == "manual" { return 1 }
+        // loopback
+        var r = execute("ip addr add ::1 dev %iface%")
+        r += execute("ip link set %iface% up")
+        return if r == 2 { 2 } else { 0 }
+    }
+    if fam == "inet" {
+        if m == "manual" { return 1 }
+        if m == "wvdial" {
+            return execute("start-stop-daemon --start -x wvdial -p /var/run/wvdial.%iface% -b -m --[ %provider%]")
+        }
+        if m == "ppp" { return execute("pon[ %provider%]") }
+        if m == "static" {
+            var r = execute("ip addr add %address%/%bnmask%[ broadcast %broadcast%] dev %iface%[ peer %pointopoint%][ label %label%]")
+            r += execute("ip link set[ mtu %mtu%][ addr %hwaddress%] %iface% up")
+            r += execute("[ip route add default via %gateway% dev %iface%[ metric %metric%]]")
+            return if r == 3 { 3 } else { 0 }
+        }
+        if m == "bootp" {
+            return execute("bootpc[ --bootfile %bootfile%] --dev %iface%[ --server %server%][ --hwaddr %hwaddr%] --returniffail --serverbcast")
+        }
+        if m == "dhcp" {
+            // ip doesn't up iface when it configures it (unlike ifconfig)
+            if execute("ip link set[ addr %hwaddress%] %iface% up") == 0 { return 0 }
+            return execute("udhcpc " + UDHCPC_CMD_OPTIONS + " -p /var/run/udhcpc.%iface%.pid -i %iface%[ -x hostname:%hostname%][ -c %client%][ -s %script%][ %udhcpc_opts%]")
+        }
+        // loopback
+        var r = execute("ip addr add 127.0.0.1/8 dev %iface%")
+        r += execute("ip link set %iface% up")
+        return if r == 2 { 2 } else { 0 }
+    }
+    return 1        // link none
+}
+
+fn staticDown(): int {
+    if sys.ifNametoindex(&cur().iface) == 0 { return 2 }    // already gone
+    var r = execute("ip addr flush dev %iface%[ label %label%]")
+    r += execute("ip link set %iface% down")
+    return if r == 2 { 2 } else { 0 }
+}
+
+fn methodDown(): int {
+    let fam = cur().family.clone()
+    let m = cur().method.clone()
+    if fam == "inet6" {
+        if m == "v4tunnel" { return execute("ip tunnel del %iface%") }
+        if m == "static" {
+            if sys.ifNametoindex(&cur().iface) == 0 { return 1 }    // already gone
+            return execute("ip link set %iface% down")
+        }
+        if m == "manual" { return 1 }
+        return execute("ip link set %iface% down")      // loopback
+    }
+    if fam == "inet" {
+        if m == "manual" { return 1 }
+        if m == "wvdial" { return execute("start-stop-daemon --stop -x wvdial -p /var/run/wvdial.%iface% -s 2") }
+        if m == "ppp" { return execute("poff[ %provider%]") }
+        if m == "static" || m == "bootp" { return staticDown() }
+        if m == "dhcp" {
+            var r = execute("test -f /var/run/udhcpc.%iface%.pid && kill `cat /var/run/udhcpc.%iface%.pid` 2>/dev/null")
+            // Sleep a bit, otherwise static_down tries to bring down interface too soon,
+            // and it may come back up because udhcpc is still shutting down
+            usleep(100000)
+            r += staticDown()
+            return if r == 3 { 3 } else { 0 }
+        }
+        // loopback
+        var r = execute("ip addr flush dev %iface%")
+        r += execute("ip link set %iface% down")
+        return if r == 2 { 2 } else { 0 }
+    }
+    return 1
+}
+
+fn methodExists(fam: &str, m: &str): bool {
+    var ms: []str = []
+    if fam == "inet" {
+        ms = ["manual", "wvdial", "ppp", "static", "bootp", "dhcp", "loopback"]
+    } else if fam == "inet6" {
+        ms = ["v4tunnel", "static", "manual", "loopback"]
+    } else {
+        ms = ["none"]
+    }
+    return compare_string_array.indexInStrings(&ms, m) >= 0
+}
+
+fn isSpace(c: byte): bool { return c == ' ' || (c >= 9 && c <= 13) }
+
+// A line split as next_word does it: words end at " \t\n"; leading whitespace is isspace().
+type Line = record { s: str; pos: int }
+
+fn skipWs(l: mut &Line) {
+    while l.pos < len(l.s) && isSpace(l.s[l.pos]) { l.pos += 1 }
+}
+
+// next_word.
+fn nextWord(l: mut &Line): Option[str] {
+    skipWs(mut &l)
+    if l.pos >= len(l.s) { return None }
+    let st = l.pos
+    while l.pos < len(l.s) && l.s[l.pos] != ' ' && l.s[l.pos] != '\t' && l.s[l.pos] != '\n' { l.pos += 1 }
+    let w = l.s[st..l.pos].clone()
+    if l.pos < len(l.s) { l.pos += 1 }
+    skipWs(mut &l)
+    return Some(w)
+}
+
+fn restOf(l: &Line): str { return l.s[l.pos..].clone() }
+
+// buf as the C prints it after next_word has cut it: up to the end of the first word.
+fn bufShown(l: &Line): str {
+    var i = 0
+    while i < len(l.s) && isSpace(l.s[i]) { i += 1 }
+    while i < len(l.s) && l.s[i] != ' ' && l.s[i] != '\t' && l.s[i] != '\n' { i += 1 }
+    return l.s[0..i].clone()
+}
+
+const NONE: int = 0
+const IFACE: int = 1
+const MAPPING: int = 2
+
+fn readInterfaces(filename: &str, defn: mut &Defn) {
+    var state = NONE
+    var f = xio.xfopenForRead(filename)
+    while true {
+        var buf = match f.getline() {
+            Some(s) { s }
+            None { break }
+        }
+        // Trailing "\" concatenates lines
+        while len(buf) > 0 && buf[len(buf) - 1] == '\\' {
+            buf = buf[0..len(buf) - 1].clone()
+            match f.getline() {
+                Some(r) { buf += r }
+                None { break }
+            }
+        }
+        var l = Line{s: buf, pos: 0}
+        let first = match nextWord(mut &l) {
+            Some(w) { w }
+            None { continue }       // blank line
+        }
+        if first[0] == '#' { continue }       // comment line
+        if first == "mapping" {
+            var m = Mapping{matches: [], script: None, mapping: []}
+            while true {
+                match nextWord(mut &l) {
+                    Some(w) { append(mut &m.matches, w) }
+                    None { break }
+                }
+            }
+            append(mut &defn.mappings, m)
+            state = MAPPING
+        } else if first == "iface" {
+            let ifaceName = nextWord(mut &l)
+            let familyName = nextWord(mut &l)
+            let methodName = nextWord(mut &l)
+            if methodName.isNone() { bb.errorMsgAndDie("too few parameters for line \"" + bufShown(&l) + "\"") }
+            // ship any trailing whitespace
+            if l.pos < len(l.s) { bb.errorMsgAndDie("too many parameters \"" + bufShown(&l) + "\"") }
+            let fam = familyName.unwrap()
+            if fam != "inet" && fam != "inet6" && fam != "link" {
+                bb.errorMsgAndDie("unknown address type \"" + fam + "\"")
+            }
+            let meth = methodName.unwrap()
+            if !methodExists(&fam, &meth) { bb.errorMsgAndDie("unknown method \"" + meth + "\"") }
+            append(mut &defn.ifaces, Iface{iface: ifaceName.unwrap(), family: fam, method: meth, option: []})
+            state = IFACE
+        } else if first == "auto" {
+            while true {
+                match nextWord(mut &l) {
+                    Some(w) {
+                        // Check the interface isnt already listed
+                        if compare_string_array.indexInStrings(&defn.autointerfaces, &w) >= 0 {
+                            bb.perrorMsgAndDie("interface declared auto twice \"" + bufShown(&l) + "\"")
+                        }
+                        append(mut &defn.autointerfaces, w)
+                    }
+                    None { break }
+                }
+            }
+            state = NONE
+        } else if first == "source" {
+            let p = nextWord(mut &l).unwrap()
+            readInterfaces(&p, mut &defn)
+        } else if compare_string_array.isPrefixedWith(&first, "source-dir") {
+            let dirpath = nextWord(mut &l).unwrap()
+            let ents = match sys.readdirAll(&dirpath) {
+                Some(e) { e }
+                None { bb.perrorMsgAndDie("can't open '" + dirpath + "'") }      // xopendir
+            }
+            for e in ents {
+                if len(e.name) > 0 && e.name[0] == '.' { continue }
+                let path = if len(dirpath) > 0 && dirpath[len(dirpath) - 1] == '/' { dirpath + e.name } else { dirpath + "/" + e.name }
+                readInterfaces(&path, mut &defn)
+            }
+        } else if state == IFACE {
+            var rest = restOf(&l)
+            if len(rest) == 0 { bb.errorMsgAndDie("option with empty value \"" + bufShown(&l) + "\"") }
+            var name = first.clone()
+            if name == "post-up" {
+                name = "up"
+            } else if name == "pre-down" {
+                name = "down"
+            }
+            let k = len(defn.ifaces) - 1
+            // If not one of "up", "down",... words...
+            if compare_string_array.indexInStrings(&keywordsUpDown(), &name) < 0 {
+                for o in defn.ifaces[k].option {
+                    if o.name == name { bb.errorMsgAndDie("duplicate option \"" + bufShown(&l) + "\"") }
+                }
+            }
+            var opts = defn.ifaces[k].option.clone()
+            // Support "address IP/MASK"
+            if name == "address" {
+                var slash = -1
+                for i in 0..len(rest) {
+                    if rest[i] == '/' {
+                        slash = i
+                        break
+                    }
+                }
+                if slash >= 0 {
+                    append(mut &opts, Var{name: "bnmask", value: rest[slash + 1..].clone()})
+                    rest = rest[0..slash].clone()
+                }
+            }
+            // "hwaddress CLASS MAC": unlike ifconfig, ip doesnt want CLASS. Skip it.
+            if name == "hwaddress" {
+                var i = 0
+                while i < len(rest) && !isSpace(rest[i]) { i += 1 }
+                while i < len(rest) && isSpace(rest[i]) { i += 1 }
+                rest = rest[i..].clone()
+            }
+            append(mut &opts, Var{name: name.clone(), value: rest.clone()})
+            if name == "netmask" {
+                let n = num.strtou(&rest, 10)
+                if n.err == 0 && n.value <= 64 {
+                    append(mut &opts, Var{name: "bnmask", value: n.value.toStr()})
+                } else {
+                    let m = countNetmaskBits(&rest)
+                    if m >= 0 { append(mut &opts, Var{name: "bnmask", value: m.toStr()}) }
+                }
+            }
+            defn.ifaces[k].option = opts
+        } else if state == MAPPING {
+            let k = len(defn.mappings) - 1
+            if first == "script" {
+                if defn.mappings[k].script.isSome() {
+                    bb.errorMsgAndDie("duplicate script in mapping \"" + bufShown(&l) + "\"")
+                }
+                defn.mappings[k].script = nextWord(mut &l)
+            } else if first == "map" {
+                append(mut &defn.mappings[k].mapping, nextWord(mut &l).unwrap())
+            } else {
+                bb.errorMsgAndDie("misplaced option \"" + bufShown(&l) + "\"")
+            }
+        } else {
+            bb.errorMsgAndDie("misplaced option \"" + bufShown(&l) + "\"")
+        }
+    }
+    f.close()
+}
+
+// setlocalenv: NAME=VALUE with the name uppercased, '-' as '_', other non-alphanumerics dropped.
+fn setlocalenv(prefix: &str, name: &str, value: &str): str {
+    let s = prefix + name + "=" + value
+    var out = ""
+    var i = 0
+    while i < len(s) && s[i] != '=' {
+        var c = s[i]
+        if c == '-' { c = '_' }
+        if c >= 'a' && c <= 'z' { c = c - 32 }
+        if (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || c == '_' { out.addByte(c) }
+        i += 1
+    }
+    out += s[i..]
+    return out
+}
+
+fn setEnviron(mode: &str, opt: &str) {
+    var env: []str = []
+    for o in cur().option {
+        if compare_string_array.indexInStrings(&keywordsUpDown(), &o.name) >= 0 { continue }
+        append(mut &env, setlocalenv("IF_", &o.name, &o.value))
+    }
+    append(mut &env, setlocalenv("", "IFACE", &cur().iface))
+    append(mut &env, setlocalenv("", "ADDRFAM", &cur().family))
+    append(mut &env, setlocalenv("", "METHOD", &cur().method))
+    append(mut &env, setlocalenv("", "MODE", mode))
+    append(mut &env, setlocalenv("", "PHASE", opt))
+    match STARTUP_PATH {
+        Some(p) { append(mut &env, setlocalenv("", "PATH", &p)) }
+        None {}
+    }
+    MY_ENVIRON = env
+}
+
+fn executeStageScripts(opt: &str): int {
+    let opts = cur().option.clone()
+    for o in opts {
+        if o.name == opt {
+            if doit(&o.value) == 0 { return 0 }
+        }
+    }
+    return doit("run-parts /etc/network/if-" + opt + ".d")
+}
+
+fn ifaceUp(): int {
+    DOIT = false
+    if methodUp() == 0 { return -1 }     // up would not execute the expected number of commands?
+    DOIT = true
+    setEnviron("start", "pre-up")
+    if executeStageScripts("pre-up") == 0 { return 0 }
+    if methodUp() == 0 { return 0 }
+    setEnviron("start", "post-up")
+    if executeStageScripts("up") == 0 { return 0 }
+    return 1
+}
+
+fn ifaceDown(): int {
+    DOIT = false
+    if methodDown() == 0 { return -1 }   // down would execute the expected number of commands?
+    DOIT = true
+    setEnviron("stop", "pre-down")
+    if executeStageScripts("down") == 0 { return 0 }
+    if methodDown() == 0 { return 0 }
+    setEnviron("stop", "post-down")
+    if executeStageScripts("post-down") == 0 { return 0 }
+    return 1
+}
+
+// run_mapping: the script's first output line, trailing whitespace removed; physical when the
+// script fails or prints nothing.
+fn runMapping(physical: &str, map: &Mapping): str {
+    var logical = physical.clone()
+    let script = match map.script {
+        Some(s) { s.clone() }
+        None { "" }
+    }
+    // popen2
+    let infd = xfuncs_j.xpipe()
+    let outfd = xfuncs_j.xpipe()
+    bb.flushAll()
+    let pid = xfuncs_j.xfork()
+    if pid == 0 {
+        proc.afterFork()
+        // NB: close _first_, then move fds!
+        sys.close(infd.w)
+        sys.close(outfd.r)
+        xio.xmoveFd(infd.r, 0)
+        xio.xmoveFd(outfd.w, 1)
+        proc.prepareExec()
+        let argv: []str = [script.clone(), physical.clone()]
+        executable.execvpOrDie(&argv)
+    }
+    sys.close(infd.r)
+    sys.close(outfd.w)
+    // Write mappings to stdin of mapping script.
+    var text = ""
+    for m in map.mapping { text += m + "\n" }
+    sys.writeStr(infd.w, &text)
+    sys.close(infd.w)
+    let w = vfork_daemon_rexec.safeWaitpid(pid, 0)
+    var out = xio.fdopen(outfd.r)
+    if sys.wifexited(w.status) && sys.wexitstatus(w.status) == 0 {
+        match out.getline() {
+            Some(nl) {
+                var e = len(nl)
+                while e > 0 && isSpace(nl[e - 1]) { e -= 1 }
+                logical = nl[0..e].clone()
+            }
+            None {}
+        }
+    }
+    out.close()
+    return logical
+}
+
+
+fn findIfaceState(list: &[]str, iface: &str): int {
+    for i in 0..len(list) {
+        let s = &list[i]
+        if len(s) > len(iface) && s[0..len(iface)] == iface && s[len(iface)] == '=' { return i }
+    }
+    return -1
+}
+
+// read_iface_state: the first words of the state file's lines, last line first (llist_add_to).
+fn readIfaceState(): []str {
+    var list: []str = []
+    match xio.fopenForRead(IFSTATE_FILE_PATH) {
+        Some(f0) {
+            var f = f0
+            while true {
+                match f.getlineNl() {
+                    Some(line) {
+                        var e = 0
+                        while e < len(line) && line[e] != ' ' && line[e] != '\t' && line[e] != '\n' { e += 1 }
+                        var nl: []str = [line[0..e].clone()]
+                        for x in list { append(mut &nl, x.clone()) }
+                        list = nl
+                    }
+                    None { break }
+                }
+            }
+            f.close()
+        }
+        None {}
+    }
+    return list
+}
+
+fn openNewStateFile(): int {
+    let path = IFSTATE_FILE_PATH + ".new"
+    var cnt = 0
+    var flags = sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL
+    while true {
+        let fd = sys.open(&path, flags)
+        if fd >= 0 { return fd }
+        if sys.errno() != sys.EEXIST || flags == (sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC) {
+            bb.perrorMsgAndDie("can't open '" + path + "'")
+        }
+        // Someone else created the .new file
+        if cnt > 30 {
+            // Waited for 30*30/2 = 450 milliseconds, still EEXIST. Assuming a stale file, rewriting it.
+            flags = sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC
+            continue
+        }
+        usleep(cnt * 1000)
+        cnt += 1
+    }
+    return -1
+}
+
+pub fn main(argv: []str): int {
+    let isUp = bb.applet()[2] == 'u'
+    STARTUP_PATH = sys.getenv("PATH")
+    SHELL = get_shell_name.getShellName()
+    var args = argv
+    let o = getopt.getopt32(&args, "anvfmi:")
+    OPTS = o.flags
+    let interfaces = if o.on('i') { o.arg('i').clone() } else { "/etc/network/interfaces" }
+    if len(o.argv) > 0 {
+        if OPTS & OPT_DO_ALL != 0 { bb.showUsage() }
+    } else {
+        if OPTS & OPT_DO_ALL == 0 { bb.showUsage() }
+    }
+    var defn = Defn{autointerfaces: [], ifaces: [], mappings: []}
+    readInterfaces(&interfaces, mut &defn)
+
+    // Create a list of interfaces to work on
+    var targets: []str = []
+    if OPTS & OPT_DO_ALL != 0 {
+        targets = defn.autointerfaces.clone()
+    } else {
+        append(mut &targets, o.argv[0].clone())
+    }
+    var anyFailures = false
+    for target in targets {
+        var ifaceName = target.clone()
+        var lifaceName = target.clone()
+        for i in 0..len(target) {
+            if target[i] == '=' {
+                ifaceName = target[0..i].clone()
+                lifaceName = target[i + 1..].clone()
+                break
+            }
+        }
+        var ranUpOrDown = false
+        var currFailure = false
+        if OPTS & OPT_FORCE == 0 {
+            let stateList = readIfaceState()
+            let st = findIfaceState(&stateList, &ifaceName)
+            if isUp {
+                if st >= 0 {
+                    bb.errorMsg("interface " + ifaceName + " already configured")
+                    continue
+                }
+            } else {
+                if st < 0 {
+                    bb.errorMsg("interface " + ifaceName + " not configured")
+                    continue
+                }
+            }
+        }
+        if isUp && OPTS & OPT_NO_MAPPINGS == 0 {
+            for m in defn.mappings {
+                for pat in m.matches {
+                    if sys.fnmatch(&pat, &lifaceName, 0) != 0 { continue }
+                    if OPTS & OPT_VERBOSE != 0 {
+                        let sc = match m.script {
+                            Some(s) { s.clone() }
+                            None { "(null)" }
+                        }
+                        bb.out("Running mapping script " + sc + " on " + lifaceName + "\n")
+                    }
+                    lifaceName = runMapping(&ifaceName, &m)
+                    break
+                }
+            }
+        }
+        for d in defn.ifaces {
+            if lifaceName == d.iface {
+                ranUpOrDown = true
+                var c = d.clone()
+                c.iface = ifaceName.clone()
+                CUR = [c]
+                // Call up_or_down_func (either iface_up() or iface_down())
+                let rc = if isUp { ifaceUp() } else { ifaceDown() }
+                if rc == -1 { bb.errorMsg("don't have all variables for " + lifaceName + "/" + d.family) }
+                if rc <= 0 {
+                    anyFailures = true
+                    currFailure = true
+                }
+            }
+        }
+        if OPTS & OPT_VERBOSE != 0 { bb.out("\n") }
+        if !ranUpOrDown && OPTS & OPT_FORCE == 0 {
+            bb.errorMsg("ignoring unknown interface " + lifaceName)
+            anyFailures = true
+        } else if OPTS & OPT_NO_ACT == 0 {
+            // update the state file
+            let fd = openNewStateFile()
+            var stateList = readIfaceState()
+            let st = findIfaceState(&stateList, &ifaceName)
+            if isUp && !currFailure {
+                let newiface = ifaceName + "=" + lifaceName
+                if st < 0 {
+                    append(mut &stateList, newiface)
+                } else {
+                    stateList[st] = newiface
+                }
+            } else if st >= 0 {
+                // Remove an interface from state_list
+                var nl: []str = []
+                for i in 0..len(stateList) { if i != st { append(mut &nl, stateList[i].clone()) } }
+                stateList = nl
+            }
+            // Actually write the new state
+            var text = ""
+            for s in stateList { text += s + "\n" }
+            sys.writeStr(fd, &text)
+            sys.close(fd)
+            xfuncs_j.xrename(IFSTATE_FILE_PATH + ".new", IFSTATE_FILE_PATH)
+        }
+    }
+    return if anyFailures { 1 } else { 0 }
+}
