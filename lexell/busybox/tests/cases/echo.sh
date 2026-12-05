@@ -43,7 +43,7 @@ bb echo hi >&-; echo "rc=$?"
 ## echo to /dev/full
 bb echo hi > /dev/full; echo "rc=$?"
 ## echo to closed pipe
-(bb echo hi; echo "rc=$?" >&2) | true
+(trap '' PIPE; sleep 0.3; bb echo hi; echo "rc=$?" >&2) | true
 ## echo -e octal \1 \12
 bb echo -e 'a\1b\12c' | od -c
 ## echo -e backslash-newline passes

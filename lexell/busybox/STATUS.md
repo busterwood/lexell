@@ -5,5 +5,8 @@
 | cat | coreutils/cat.c | 6/6 | 17/17 | 1/1 |
 | echo | coreutils/echo.c | 11/11 | 25/26 |  |
 | false | coreutils/false.c | 2/2 | 1/1 | |
+| head | coreutils/head.c | 3/3 | 42/42 | 4/4 |
 | printf | coreutils/printf.c | 25/25 | 70/70 |  |
+| seq | coreutils/seq.c | 25/25 | 44/44 |  |
 | true | coreutils/true.c | 2/2 | 1/1 | |
+| yes | coreutils/yes.c |  | 12/12 | 2/2 |
