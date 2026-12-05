@@ -56,6 +56,7 @@
 | pgrep | procps/pgrep.c |  | 51/51 |  |
 | pidof | procps/pidof.c | 4/4 | 25/25 |  |
 | pkill | procps/pgrep.c |  | 37/37 |  |
+| pmap | procps/pmap.c |  | 19/19 |  |
 | printenv | coreutils/printenv.c |  | 17/17 |  |
 | printf | coreutils/printf.c | 25/25 | 70/70 |  |
 | ps | procps/ps.c |  | 49/49 | 4/4 |

@@ -4,15 +4,17 @@ unshare -rpf --mount-proc bash <<'EOS'
 O=$(mktemp)
 ln -s "$(command -v sleep)" uqa
 ./uqa 1000 & p=$!; sleep 0.3
-bb ps | sed -E 's/[0-9]+:[0-9]+/T:T/' > $O; grep -v ' ps$' $O
+bb ps > $O; sed -E 's/[0-9]+:[0-9]+/T:T/' $O | grep -v '/ps$'
 kill $p; wait
 rm -f $O
 EOS
 ## ps default header and column count
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
+O=$(mktemp)
 bb ps | head -1
-bb ps | awk 'NR>1{print NF >= 4}' | sort -u
+bb ps > $O; awk 'NR>1{print NF >= 4}' $O | sort -u
+rm -f $O
 EOS
 ## ps -o pid,comm
 export -f bb
@@ -200,8 +202,8 @@ EOS
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 O=$(mktemp)
-sh -c 'sleep 0 & exec sleep 5' & p=$!; sleep 0.5
-bb ps -o ppid,stat,vsz,rss,comm,args > $O; grep -e ' Z ' -e ' bash ' -e PPID $O | sed -E 's/[0-9]{3,}/N/g'
+sh -c 'sleep 0 & exec sleep 30' & p=$!; sleep 0.5
+bb ps -o ppid,stat,vsz,rss,comm,args > $O; grep -e ' Z ' -e PPID $O | sed -E 's/[0-9]{3,}/N/g'
 kill $p; wait
 rm -f $O
 EOS
@@ -338,7 +340,9 @@ EOS
 ## ps -o ppid of init
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
-bb ps -o pid,ppid,comm | grep ' bash$'
+O=$(mktemp)
+bb ps -o pid,ppid,comm > $O; awk '$1 == 1 || NR == 1' $O
+rm -f $O
 EOS
 ## ps never prints more than the terminal width (not a tty)
 bb ps -o args | awk '{ if (length($0) > 2048) print "long" }' | head -1

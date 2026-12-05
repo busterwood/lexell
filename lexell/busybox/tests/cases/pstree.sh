@@ -187,7 +187,7 @@ EOS
 export -f bb
 unshare -rpf --mount-proc bash <<'EOS'
 O=$(mktemp)
-sh -c 'sleep 0 & exec sleep 5' & p=$!; sleep 0.5
+sh -c 'sleep 0 & exec sleep 30' & p=$!; sleep 0.5
 bb pstree > $O; sed -E 's/pstree/PSTREE/' $O
 kill $p; wait
 rm -f $O
