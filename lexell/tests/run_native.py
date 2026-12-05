@@ -141,7 +141,8 @@ def one(path, lxlc):
         # The four runs are independent (each in a directory of its own: a test that writes files
         # finds its own): the C build and the native build, each with and without LXL_CHECK=1. A
         # test that waits on a timeout dominates its file's time, so they run at once and the
-        # longest of them, not their sum, is what the suite pays.
+        # longest of them, not their sum, is what the suite pays. A test that measures time says
+        # `// serial:` and gets the old one-after-another, since the other three are noise to it.
         runs = [('c', cexe, False), ('n', nexe, False), ('c1', cexe, True), ('n1', nexe, True)]
 
         def run1(which, exe, check):
@@ -149,8 +150,11 @@ def one(path, lxlc):
             os.makedirs(sub)
             return which, execute(exe, stdin, check, sub, d['timeout'])
 
-        with ThreadPoolExecutor(max_workers=len(runs)) as ex:
-            got = dict(ex.map(lambda r: run1(*r), runs))
+        if d['serial']:
+            got = dict(run1(*r) for r in runs)
+        else:
+            with ThreadPoolExecutor(max_workers=len(runs)) as ex:
+                got = dict(ex.map(lambda r: run1(*r), runs))
         for check in (False, True):
             a = got['c1' if check else 'c']
             b = got['n1' if check else 'n']

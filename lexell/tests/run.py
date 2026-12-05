@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 import cbuild  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DIRECTIVE = re.compile(r'^\s*//\s*(expect|stderr|exit|stdin|error|line|timeout):(.*)$')
+DIRECTIVE = re.compile(r'^\s*//\s*(expect|stderr|exit|stdin|error|line|timeout|serial):(.*)$')
 NEEDS = re.compile(r'^\s*//\s*needs:\s*(\S+)')
 LIBDIRS = ['/usr/lib/x86_64-linux-gnu', '/lib/x86_64-linux-gnu', '/usr/lib64', '/usr/lib', '/usr/local/lib', '/lib']
 SKIP_EXIT = 77     # a run test that exits 77 (and does not expect it) is skipped: a live service is missing
@@ -66,7 +66,8 @@ def find_tests(live=False):
 
 
 def parse_directives(path):
-    d = {'expect': [], 'stderr': [], 'exit': 0, 'stdin': [], 'error': [], 'line': None, 'timeout': None}
+    d = {'expect': [], 'stderr': [], 'exit': 0, 'stdin': [], 'error': [], 'line': None, 'timeout': None,
+         'serial': False}
     with open(path, encoding='utf-8', errors='replace') as f:
         for raw in f:
             m = DIRECTIVE.match(raw.rstrip('\n').rstrip('\r'))
@@ -89,6 +90,10 @@ def parse_directives(path):
                 d['line'] = int(val.strip())
             elif key == 'timeout':
                 d['timeout'] = float(val.strip())
+            elif key == 'serial':
+                # a test that measures time, not a result: run its two builds' four programs one
+                # after another (tests/run_native.py runs them at once, which is noise to it)
+                d['serial'] = val.strip().lower() not in ('', '0', 'false', 'no')
     return d
 
 

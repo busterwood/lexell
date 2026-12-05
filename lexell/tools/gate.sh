@@ -7,9 +7,11 @@
 #        the native backend against the C backend (run + lib tests; with io_uring where the kernel
 #        has it, and again with epoll and the helper pool, LXL_URING=0) and the native self-build.
 #        The seed step runs first and alone (it builds compiler/out/lxlc, which every other step
-#        uses); the rest run at once, GATE_JOBS (8) at a time. Each test runs its four programs
-#        at once (tests/run_native.py), so a test that waits on a timeout costs its longest run,
-#        not four of them.
+#        uses); the rest run at once, GATE_JOBS (4) at a time, and each step is given enough
+#        workers that the whole gate asks for about twice the CPUs: past that a process gets a
+#        fifth of a CPU and a test that measures time fails for want of a scheduler slot. Each
+#        test runs its four programs at once (tests/run_native.py), so a test that waits on a
+#        timeout costs its longest run, not four of them.
 # full:  quick, then the red-team harnesses (rounds 1-5) and the task, net, url, http and http
 #        server library tests under ASan+UBSan, the helper-pool and net tests under TSan, then
 #        the native backend on the red-team corpora and on generated value-record and array-loop
@@ -27,6 +29,7 @@ case "$tier" in quick|full|live) ;; *) echo "usage: $0 quick|full|live" >&2; exi
 R=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$R"
 J=$(nproc 2>/dev/null || echo 4)
+J8=$(( J / 2 > 0 ? J / 2 : 1 ))
 if [ "$tier" = live ]; then
   steps=(
     "lib (live)|python3 lexell/lib/run_tests.py --live -j 8"
@@ -39,12 +42,12 @@ else
     "seed fixed point|python3 lexell/tools/seed_check.py"
     "conformance|python3 lexell/tests/run.py"
     "compiler tests|python3 lexell/tests/compiler/run_tests.py"
-    "lib|python3 lexell/lib/run_tests.py -j $J"
+    "lib|python3 lexell/lib/run_tests.py -j $J8"
     "doc examples|python3 lexell/tools/doc_check.py"
-    "borrow check|python3 lexell/tools/borrow_check.py -j $J"
-    "native lib+run|python3 lexell/tests/run_native.py --lib"
-    "native -O lib+run|python3 lexell/tests/run_native.py --lib --opt"
-    "native lib epoll|LXL_URING=0 python3 lexell/tests/run_native.py --lib"
+    "borrow check|python3 lexell/tools/borrow_check.py -j $J8"
+    "native lib+run|python3 lexell/tests/run_native.py --lib -j 2"
+    "native -O lib+run|python3 lexell/tests/run_native.py --lib --opt -j 2"
+    "native lib epoll|LXL_URING=0 python3 lexell/tests/run_native.py --lib -j 2"
     "native selfbuild|bash lexell/tools/native_selfbuild.sh"
   )
 fi
@@ -77,7 +80,7 @@ run_step() {                                    # $1 name, $2 command, $3 index
   if [[ $1 == redteam* ]] && grep -Eq '^[A-Z]+ +[A-Za-z0-9_]+:' "$log/$3.out"; then rc=1; fi
   echo "$rc $((SECONDS - t))" > "$log/$3.res"
 }
-maxjobs=${GATE_JOBS:-8}
+maxjobs=${GATE_JOBS:-4}
 i=0
 for st in "${steps[@]}"; do
   name=${st%%|*}; cmd=${st#*|}
