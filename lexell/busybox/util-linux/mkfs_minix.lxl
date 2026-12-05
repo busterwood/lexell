@@ -1,0 +1,475 @@
+// mkfs.minix: make a linux (minix) file-system (util-linux/mkfs_minix.c).
+// applet: mkfs.minix
+// mkfs.c - make a linux (minix) file-system. (C) 1991 Linus Torvalds.
+// Modified for BusyBox by Erik Andersen. FEATURE_MINIX2 is on.
+
+import "../libbb/bb"
+import "../libbb/find_mount_point"
+import "../libbb/get_volsize"
+import "../libbb/getopt"
+import "../libbb/num"
+import "../libbb/sys"
+import "../libbb/time"
+import "../libbb/xio"
+
+// Store the very same times/uids/gids for image consistency
+const CUR_TIME: int = 0
+const GETUID: int = 0
+const GETGID: int = 0
+
+const MAX_GOOD_BLOCKS: int = 512
+const TEST_BUFFER_BLOCKS: int = 16
+const DEV_FD: int = 3
+
+const BLOCK_SIZE: int = 1024
+const BITS_PER_BLOCK: int = 8192
+const MINIX_ROOT_INO: int = 1
+const MINIX_BAD_INO: int = 2
+const MINIX1_SUPER_MAGIC: int = 0x137F
+const MINIX1_SUPER_MAGIC2: int = 0x138F
+const MINIX2_SUPER_MAGIC: int = 0x2468
+const MINIX2_SUPER_MAGIC2: int = 0x2478
+const MINIX_VALID_FS: int = 1
+const MINIX_ERROR_FS: int = 2
+const INODE_SIZE1: int = 32
+const INODE_SIZE2: int = 64
+const MINIX1_INODES_PER_BLOCK: int = 32
+const MINIX2_INODES_PER_BLOCK: int = 16
+
+var CURRENTLY_TESTING: int = 0
+
+// struct globals (the superblock is a 24 byte struct inside superblock_buffer)
+type G = record {
+    version2: bool
+    deviceName: str
+    totalBlocks: int
+    badblocks: int
+    namelen: int
+    dirsize: int
+    magic: int
+    inodeBuffer: []byte
+    inodeMap: []byte
+    zoneMap: []byte
+    usedGoodBlocks: int
+    reqNrInodes: int
+    rootBlock: []byte
+    sb: []byte                   // superblock_buffer
+    bootBlock: []byte
+    goodBlocksTable: []int
+}
+
+fn u16at(b: &[byte], at: int): int { return int(b[at]) | (int(b[at + 1]) << 8) }
+fn u32at(b: &[byte], at: int): int { return u16at(b, at) | (u16at(b, at + 2) << 16) }
+fn put16(b: mut &[byte], at: int, v: int) {
+    b[at] = byte(v & 255)
+    b[at + 1] = byte((v >> 8) & 255)
+}
+fn put32(b: mut &[byte], at: int, v: int) {
+    put16(b, at, v & 0xffff)
+    put16(b, at + 2, (v >> 16) & 0xffff)
+}
+
+fn divRoundup(size: int, n: int): int { return (size + n - 1) / n }
+
+// superblock fields
+fn sbInodes(g: &G): int { return u16at(&g.sb, 0) }
+fn sbImaps(g: &G): int { return u16at(&g.sb, 4) }
+fn sbZmaps(g: &G): int { return u16at(&g.sb, 6) }
+fn sbFirstzone(g: &G): int { return u16at(&g.sb, 8) }
+fn sbZones(g: &G): int { return if g.version2 { u32at(&g.sb, 20) } else { u16at(&g.sb, 2) } }
+fn inodeBlocks(g: &G): int {
+    return divRoundup(sbInodes(g), if g.version2 { MINIX2_INODES_PER_BLOCK } else { MINIX1_INODES_PER_BLOCK })
+}
+fn inodeBufferSize(g: &G): int { return inodeBlocks(g) * BLOCK_SIZE }
+fn normFirstzone(g: &G): int { return 2 + sbImaps(g) + sbZmaps(g) + inodeBlocks(g) }
+
+fn minixBit(a: &[byte], i: int): int { return int(a[i >> 3]) & (1 << (i & 7)) }
+fn minixSetbit(a: mut &[byte], i: int) { a[i >> 3] = a[i >> 3] | byte(1 << (i & 7)) }
+fn minixClrbit(a: mut &[byte], i: int) { a[i >> 3] = a[i >> 3] & byte(~(1 << (i & 7)) & 255) }
+
+fn zoneInUse(g: &G, x: int): int { return minixBit(&g.zoneMap, x - sbFirstzone(g) + 1) }
+fn markInode(g: mut &G, x: int) { minixSetbit(mut &g.inodeMap, x) }
+fn unmarkInode(g: mut &G, x: int) { minixClrbit(mut &g.inodeMap, x) }
+fn markZone(g: mut &G, x: int) { minixSetbit(mut &g.zoneMap, x - sbFirstzone(g) + 1) }
+fn unmarkZone(g: mut &G, x: int) { minixClrbit(mut &g.zoneMap, x - sbFirstzone(g) + 1) }
+
+// An xwrite whose failure message carries msg_eol (the C sets the global msg_eol before
+// each write, so the message has no newline of its own).
+fn xwriteEol(fd: int, b: &[byte], eol: &str) {
+    if len(b) != 0 {
+        let size = sys.fullWrite(fd, b, len(b))
+        if size != len(b) {
+            bb.flushAll()
+            sys.writeStr(2, bb.applet() + ": short write" + eol)
+            bb.die()
+        }
+    }
+}
+
+fn xlseekEol(fd: int, off: int, eol: &str) {
+    if sys.lseek(fd, off, sys.SEEK_SET) < 0 {
+        bb.flushAll()
+        sys.writeStr(2, bb.applet() + ": " + $"lseek({off}, {sys.SEEK_SET})" + ": " + sys.strerror(sys.errno()) + eol)
+        bb.die()
+    }
+}
+
+fn writeTables(g: mut &G) {
+    // Mark the superblock valid.
+    put16(mut &g.sb, 18, (u16at(&g.sb, 18) | MINIX_VALID_FS) & ~MINIX_ERROR_FS & 0xffff)
+    xlseekEol(DEV_FD, 0, "seek to 0 failed")
+    xwriteEol(DEV_FD, &g.bootBlock, "can't clear boot sector")
+    xlseekEol(DEV_FD, BLOCK_SIZE, "seek to BLOCK_SIZE failed")
+    xwriteEol(DEV_FD, &g.sb, "can't write superblock")
+    xwriteEol(DEV_FD, &g.inodeMap[0..sbImaps(g) * BLOCK_SIZE], "can't write inode map")
+    xwriteEol(DEV_FD, &g.zoneMap[0..sbZmaps(g) * BLOCK_SIZE], "can't write zone map")
+    xwriteEol(DEV_FD, &g.inodeBuffer[0..inodeBufferSize(g)], "can't write inodes")
+}
+
+fn writeBlock(blk: int, buffer: &[byte]) {
+    xio.xlseek(DEV_FD, blk * BLOCK_SIZE, sys.SEEK_SET)
+    xio.xwrite(DEV_FD, buffer)
+}
+
+fn getFreeBlock(g: mut &G): int {
+    if g.usedGoodBlocks + 1 >= MAX_GOOD_BLOCKS { bb.errorMsgAndDie("too many bad blocks") }
+    var blk = 0
+    if g.usedGoodBlocks != 0 {
+        blk = g.goodBlocksTable[g.usedGoodBlocks - 1] + 1
+    } else {
+        blk = sbFirstzone(g)
+    }
+    while blk < sbZones(g) && zoneInUse(g, blk) != 0 { blk += 1 }
+    if blk >= sbZones(g) { bb.errorMsgAndDie("not enough good blocks") }
+    g.goodBlocksTable[g.usedGoodBlocks] = blk
+    g.usedGoodBlocks += 1
+    return blk
+}
+
+fn markGoodBlocks(g: mut &G) {
+    for blk in 0..g.usedGoodBlocks { markZone(g, g.goodBlocksTable[blk]) }
+}
+
+fn next(g: &G, zone0: int): int {
+    var zone = zone0
+    if zone == 0 { zone = sbFirstzone(g) - 1 }
+    zone += 1
+    while zone < sbZones(g) {
+        if zoneInUse(g, zone) != 0 { return zone }
+        zone += 1
+    }
+    return 0
+}
+
+// the indirect blocks of the bad inode: 512 u16 (v1) or 256 u32 (v2) entries
+fn makeBadInode(g: mut &G) {
+    if g.badblocks == 0 { return }
+    let v2 = g.version2
+    let isz = if v2 { INODE_SIZE2 } else { INODE_SIZE1 }
+    let base = (MINIX_BAD_INO - 1) * isz
+    let per = if v2 { 256 } else { 512 }
+    let esz = if v2 { 4 } else { 2 }
+    var ind = 0
+    var dind = 0
+    markInode(g, MINIX_BAD_INO)
+    // i_nlinks, i_time/i_*time, i_mode, i_size
+    if v2 {
+        put16(mut &g.inodeBuffer, base + 2, 1)
+        put32(mut &g.inodeBuffer, base + 12, CUR_TIME)
+        put32(mut &g.inodeBuffer, base + 16, CUR_TIME)
+        put32(mut &g.inodeBuffer, base + 20, CUR_TIME)
+        put16(mut &g.inodeBuffer, base, 0x8000)      // S_IFREG + 0000
+        put32(mut &g.inodeBuffer, base + 8, g.badblocks * BLOCK_SIZE)
+    } else {
+        g.inodeBuffer[base + 13] = byte(1)
+        put32(mut &g.inodeBuffer, base + 8, CUR_TIME)
+        put16(mut &g.inodeBuffer, base, 0x8000)
+        put32(mut &g.inodeBuffer, base + 4, g.badblocks * BLOCK_SIZE)
+    }
+    let zbase = if v2 { base + 24 } else { base + 14 }
+    var indBlock: []byte = array(BLOCK_SIZE, byte(0))
+    var dindBlock: []byte = array(BLOCK_SIZE, byte(0))
+    var zone = next(g, 0)
+    var done = false
+    // zones 0..6
+    var i = 0
+    while i < 7 && !done {
+        if v2 { put32(mut &g.inodeBuffer, zbase + 4 * i, zone) } else { put16(mut &g.inodeBuffer, zbase + 2 * i, zone) }
+        zone = next(g, zone)
+        if zone == 0 { done = true }
+        i += 1
+    }
+    if !done {
+        ind = getFreeBlock(g)
+        if v2 { put32(mut &g.inodeBuffer, zbase + 4 * 7, ind) } else { put16(mut &g.inodeBuffer, zbase + 2 * 7, ind) }
+        indBlock = array(BLOCK_SIZE, byte(0))
+        i = 0
+        while i < per && !done {
+            if v2 { put32(mut &indBlock, 4 * i, zone) } else { put16(mut &indBlock, 2 * i, zone) }
+            zone = next(g, zone)
+            if zone == 0 { done = true }
+            i += 1
+        }
+    }
+    if !done {
+        dind = getFreeBlock(g)
+        if v2 { put32(mut &g.inodeBuffer, zbase + 4 * 8, dind) } else { put16(mut &g.inodeBuffer, zbase + 2 * 8, dind) }
+        dindBlock = array(BLOCK_SIZE, byte(0))
+        i = 0
+        while i < per && !done {
+            writeBlock(ind, &indBlock)
+            ind = getFreeBlock(g)
+            if v2 { put32(mut &dindBlock, 4 * i, ind) } else { put16(mut &dindBlock, 2 * i, ind) }
+            indBlock = array(BLOCK_SIZE, byte(0))
+            var j = 0
+            while j < per && !done {
+                if v2 { put32(mut &indBlock, 4 * j, zone) } else { put16(mut &indBlock, 2 * j, zone) }
+                zone = next(g, zone)
+                if zone == 0 { done = true }
+                j += 1
+            }
+            i += 1
+        }
+    }
+    if !done { bb.errorMsgAndDie("too many bad blocks") }
+    // end_bad:
+    if ind != 0 { writeBlock(ind, &indBlock) }
+    if dind != 0 { writeBlock(dind, &dindBlock) }
+    let _ = esz
+}
+
+fn makeRootInode(g: mut &G) {
+    let v2 = g.version2
+    let isz = if v2 { INODE_SIZE2 } else { INODE_SIZE1 }
+    let base = (MINIX_ROOT_INO - 1) * isz
+    markInode(g, MINIX_ROOT_INO)
+    let blk = getFreeBlock(g)
+    if v2 {
+        put32(mut &g.inodeBuffer, base + 24, blk)
+        put16(mut &g.inodeBuffer, base + 2, 2)
+        put32(mut &g.inodeBuffer, base + 12, CUR_TIME)
+        put32(mut &g.inodeBuffer, base + 16, CUR_TIME)
+        put32(mut &g.inodeBuffer, base + 20, CUR_TIME)
+    } else {
+        put16(mut &g.inodeBuffer, base + 14, blk)
+        g.inodeBuffer[base + 13] = byte(2)
+        put32(mut &g.inodeBuffer, base + 8, CUR_TIME)
+    }
+    var size = 0
+    if g.badblocks != 0 {
+        size = 3 * g.dirsize
+    } else {
+        g.rootBlock[2 * g.dirsize] = 0
+        g.rootBlock[2 * g.dirsize + 1] = 0
+        size = 2 * g.dirsize
+    }
+    put32(mut &g.inodeBuffer, base + (if v2 { 8 } else { 4 }), size)
+    put16(mut &g.inodeBuffer, base, 0x4000 + 0x1ed)      // S_IFDIR + 0755
+    if v2 {
+        put16(mut &g.inodeBuffer, base + 4, GETUID)
+        if GETUID != 0 { put16(mut &g.inodeBuffer, base + 6, GETGID) }
+    } else {
+        put16(mut &g.inodeBuffer, base + 2, GETUID)
+        if GETUID != 0 { g.inodeBuffer[base + 12] = byte(GETGID) }
+    }
+    writeBlock(blk, &g.rootBlock)
+}
+
+// Perform a test of a block; return the number of blocks readable.
+fn doCheck(buffer: mut &[byte], try0: int, currentBlock: int): int {
+    // Seek to the correct loc.
+    xlseekEol(DEV_FD, currentBlock * BLOCK_SIZE, "seek failed during testing of blocks")
+    // Try the read
+    var got = sys.read(DEV_FD, buffer, try0 * BLOCK_SIZE)
+    if got < 0 { got = 0 }
+    let tr = got / BLOCK_SIZE
+    if got & (BLOCK_SIZE - 1) != 0 {
+        bb.flushAll()
+        sys.writeStr(2, "Short read at block " + (currentBlock + tr).toStr() + "\n")
+    }
+    return tr
+}
+
+fn checkBlocks(g: mut &G) {
+    CURRENTLY_TESTING = 0
+    // The C prints progress from a SIGALRM handler every 5 seconds; here the loop checks the clock
+    // (no handler).
+    var nextReport = time.monotonicSec() + 5
+    var buf: []byte = array(BLOCK_SIZE * TEST_BUFFER_BLOCKS, byte(0))
+    while CURRENTLY_TESTING < sbZones(g) {
+        xlseekEol(DEV_FD, CURRENTLY_TESTING * BLOCK_SIZE, "seek failed in check_blocks")
+        var tr = TEST_BUFFER_BLOCKS
+        if CURRENTLY_TESTING + tr > sbZones(g) { tr = sbZones(g) - CURRENTLY_TESTING }
+        let got = doCheck(mut &buf, tr, CURRENTLY_TESTING)
+        CURRENTLY_TESTING += got
+        if time.monotonicSec() >= nextReport && CURRENTLY_TESTING < sbZones(g) && CURRENTLY_TESTING != 0 {
+            nextReport = time.monotonicSec() + 5
+            bb.out(CURRENTLY_TESTING.toStr() + " ...")
+            bb.flushAll()
+        }
+        if got == tr { continue }
+        if CURRENTLY_TESTING < sbFirstzone(g) { bb.errorMsgAndDie("bad blocks before data-area: cannot make fs") }
+        markZone(g, CURRENTLY_TESTING)
+        g.badblocks += 1
+        CURRENTLY_TESTING += 1
+    }
+    bb.out(g.badblocks.toStr() + " bad block(s)\n")
+}
+
+fn getListBlocks(g: mut &G, filename: &str) {
+    var f = xio.xfopenForRead(filename)
+    let text = f.readAll()
+    f.close()
+    // while (!feof) fscanf("%lu\n", &blockno); mark_zone(blockno); badblocks++
+    var pos = 0
+    var blockno = 0
+    var eof = false
+    while !eof {
+        // fscanf: skip whitespace, read a number; "\n" in the format skips whitespace
+        while pos < len(text) && bb_isspace(text[pos]) { pos += 1 }
+        if pos >= len(text) { eof = true } else {
+            var v = 0
+            var any = false
+            while pos < len(text) && text[pos] >= '0' && text[pos] <= '9' {
+                v = v * 10 + int(text[pos] - '0')
+                pos += 1
+                any = true
+            }
+            if any { blockno = v }
+            while pos < len(text) && bb_isspace(text[pos]) { pos += 1 }
+            if pos >= len(text) { eof = true }
+        }
+        markZone(g, blockno)
+        g.badblocks += 1
+    }
+    bb.out(g.badblocks.toStr() + " bad block(s)\n")
+}
+
+fn bb_isspace(c: byte): bool { return c == ' ' || (c >= 9 && c <= 13) }
+
+fn setupTables(g: mut &G) {
+    put16(mut &g.sb, 16, g.magic)
+    put16(mut &g.sb, 10, 0)           // SB_ZONE_SIZE
+    put32(mut &g.sb, 12, if g.version2 { 0x7fffffff } else { (7 + 512 + 512 * 512) * 1024 })
+    if g.version2 { put32(mut &g.sb, 20, g.totalBlocks) } else { put16(mut &g.sb, 2, g.totalBlocks) }
+    // some magic nrs: 1 inode / 3 blocks
+    var inodes = 0
+    if g.reqNrInodes == 0 { inodes = g.totalBlocks / 3 } else { inodes = g.reqNrInodes }
+    // Round up inode count to fill block size
+    let ipb = if g.version2 { MINIX2_INODES_PER_BLOCK } else { MINIX1_INODES_PER_BLOCK }
+    inodes = (inodes + ipb - 1) & ~(ipb - 1)
+    if inodes > 65535 { inodes = 65535 }
+    put16(mut &g.sb, 0, inodes)
+    put16(mut &g.sb, 4, divRoundup(sbInodes(g) + 1, BITS_PER_BLOCK))
+    // Real bad hack but overwise mkfs.minix can be thrown in infinite loop...
+    var i = 999
+    put16(mut &g.sb, 6, 0)
+    var norm = 0
+    var got = false
+    while i != 0 && !got {
+        norm = normFirstzone(g)
+        let sbZm = divRoundup((g.totalBlocks - norm + 1) & 0xffffffff, BITS_PER_BLOCK)
+        if sbZmaps(g) == (sbZm & 0xffff) { got = true } else {
+            put16(mut &g.sb, 6, sbZm & 0xffff)
+            // new SB_ZMAPS, need to recalc NORM_FIRSTZONE
+            i -= 1
+        }
+    }
+    if !got { bb.errorMsgAndDie("incompatible size/inode count, try different -i N") }
+    put16(mut &g.sb, 8, norm & 0xffff)
+    g.inodeMap = array(sbImaps(g) * BLOCK_SIZE, byte(255))
+    g.zoneMap = array(sbZmaps(g) * BLOCK_SIZE, byte(255))
+    var z = sbFirstzone(g)
+    while z < sbZones(g) {
+        unmarkZone(g, z)
+        z += 1
+    }
+    var n = MINIX_ROOT_INO
+    while n <= sbInodes(g) {
+        unmarkInode(g, n)
+        n += 1
+    }
+    g.inodeBuffer = array(inodeBufferSize(g), byte(0))
+    bb.out(sbInodes(g).toStr() + " inodes\n")
+    bb.out(sbZones(g).toStr() + " blocks\n")
+    bb.out("Firstdatazone=" + sbFirstzone(g).toStr() + " (" + norm.toStr() + ")\n")
+    bb.out("Zonesize=" + (BLOCK_SIZE << u16at(&g.sb, 10)).toStr() + "\n")
+    bb.out("Maxsize=" + u32at(&g.sb, 12).toStr() + "\n")
+}
+
+pub fn main(argv: []str): int {
+    var g = G{version2: false, deviceName: "", totalBlocks: 0, badblocks: 0, namelen: 0, dirsize: 0,
+        magic: 0, inodeBuffer: [], inodeMap: [], zoneMap: [], usedGoodBlocks: 0, reqNrInodes: 0,
+        rootBlock: array(BLOCK_SIZE, byte(0)), sb: array(BLOCK_SIZE, byte(0)), bootBlock: array(512, byte(0)),
+        goodBlocksTable: array(MAX_GOOD_BLOCKS, 0)}
+    // default (changed to 30, per Linus's suggestion, Sun Nov 21 08:05:07 1993)
+    g.namelen = 30
+    g.dirsize = 32
+    g.magic = MINIX1_SUPER_MAGIC2
+
+    var a = argv.clone()
+    let o = getopt.getopt32(&a, "ci:l:n:+v")
+    if o.on('n') { g.namelen = o.num('n') }
+    if o.on('i') { g.reqNrInodes = num.xatoul(o.arg('i')) }
+    if o.on('n') {
+        if g.namelen == 14 {
+            g.magic = MINIX1_SUPER_MAGIC
+        } else if g.namelen == 30 {
+            g.magic = MINIX1_SUPER_MAGIC2
+        } else {
+            bb.showUsage()
+        }
+        g.dirsize = g.namelen + 2
+    }
+    if o.on('v') { g.version2 = true }
+    let args = o.argv.clone()
+    if len(args) == 0 { bb.showUsage() }
+    g.deviceName = args[0].clone()
+
+    // Check if it is mounted
+    if find_mount_point.findMountPoint(&g.deviceName, false).isSome() {
+        bb.errorMsgAndDie("can't format mounted filesystem")
+    }
+    xio.xmoveFd(xio.xopen(&g.deviceName, sys.O_RDWR), DEV_FD)
+    let override: Option[str] = if len(args) > 1 { Some(args[1].clone()) } else { None }
+    g.totalBlocks = get_volsize.getVolumeSizeInBytes(DEV_FD, &override, 1024, 16 * 1024 | 1) / 1024
+    if g.totalBlocks < 10 { bb.errorMsgAndDie("must have at least 10 blocks") }
+
+    if g.version2 {
+        g.magic = MINIX2_SUPER_MAGIC2
+        if g.namelen == 14 { g.magic = MINIX2_SUPER_MAGIC }
+    } else if g.totalBlocks > 65535 {
+        g.totalBlocks = 65535
+    }
+
+    var tmp = 0
+    put16(mut &g.rootBlock, tmp, 1)
+    g.rootBlock[tmp + 2] = byte('.')
+    tmp += g.dirsize
+    put16(mut &g.rootBlock, tmp, 1)
+    g.rootBlock[tmp + 2] = byte('.')
+    g.rootBlock[tmp + 3] = byte('.')
+    tmp += g.dirsize
+    put16(mut &g.rootBlock, tmp, 2)
+    let bad = ".badblocks"
+    for i in 0..len(bad) { g.rootBlock[tmp + 2 + i] = bad[i] }
+
+    setupTables(mut &g)
+
+    if o.on('c') {
+        checkBlocks(mut &g)
+    } else if o.on('l') {
+        getListBlocks(mut &g, o.arg('l'))
+    }
+
+    if g.version2 {
+        makeRootInode(mut &g)
+        makeBadInode(mut &g)
+    } else {
+        makeRootInode(mut &g)
+        makeBadInode(mut &g)
+    }
+    markGoodBlocks(mut &g)
+    writeTables(mut &g)
+    return 0
+}
