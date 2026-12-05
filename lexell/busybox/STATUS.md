@@ -53,6 +53,7 @@
 | last | util-linux/last_fancy.c | - | 20/20 |  |
 | linux32 | util-linux/setarch.c | - | in setarch cases |  |
 | linux64 | util-linux/setarch.c | - | in setarch cases |  |
+| lsblk | util-linux/lsblk.c | - | 19/19 |  |
 | lspci | util-linux/lspci.c | - | 14/14 |  |
 | lsusb | util-linux/lsusb.c | - | 8/8 |  |
 | lzcat | archival/bbunzip.c | in unlzma | in unlzma cases |  |
