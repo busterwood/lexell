@@ -1,0 +1,1177 @@
+// ash_jobs: job control, forking and the jobs builtins of ash.c (set_curjob ... waitcmd,
+// forkshell, commandtext). Jobs are slots of sh.jobtab; a job is named by its index
+// (-1 is C's NULL). Process groups, the controlling terminal and wait(2) work as in C.
+
+import "../libbb/bb"
+import "../libbb/errnoset"
+import "../libbb/sys"
+import "../procps/kill" as killm
+import "./ash_core" as core
+import "./random"
+import "ffi"
+
+const DOWAIT_NONBLOCK: int = 0
+const DOWAIT_BLOCK: int = 1
+const DOWAIT_CHILD_OR_SIG: int = 2
+const DOWAIT_JOBSTATUS: int = 0x10
+
+const F_DUPFD_CLOEXEC: int = 1030
+const TCSADRAIN: int = 1
+
+// ---------------------------------------------------------------- tty state
+
+pub fn getTtyState(sh: mut &core.Sh) {
+    if sh.rootshell && sh.ttyfd >= 0 {
+        if len(sh.ttyInfo) < 128 { sh.ttyInfo = [] ; for i in 0..128 { append(mut &sh.ttyInfo, byte(0)) } }
+        sys.tcgetattr(sh.ttyfd, mut &sh.ttyInfo)
+    }
+}
+
+fn setTtyState(sh: &core.Sh) {
+    // if rootshell - caller ensures this
+    if sh.ttyfd >= 0 && len(sh.ttyInfo) >= 128 { sys.tcsetattr(sh.ttyfd, TCSADRAIN, &sh.ttyInfo) }
+}
+
+fn jobSignalStatus(sh: &core.Sh, jp: int): int {
+    for ps in sh.jobtab[jp].ps {
+        let status = ps.status
+        if sys.wifsignaled(status) || sys.wifstopped(status) { return status }
+    }
+    return 0
+}
+
+pub fn restoreTtyIfStoppedOrSignaled(sh: &core.Sh, jp: int) {
+    if sh.rootshell {
+        let s = jobSignalStatus(sh, jp)
+        if s != 0 { setTtyState(sh) }
+    }
+}
+
+// ---------------------------------------------------------------- the job list
+
+pub fn jobno(jp: int): int { return jp + 1 }
+
+// set_curjob: move jp in the list of jobs (mode CUR_xxx).
+pub fn setCurjob(sh: mut &core.Sh, jp: int, mode: int) {
+    // first remove from list
+    if sh.curjob == jp {
+        sh.curjob = sh.jobtab[jp].prevJob
+    } else {
+        var j = sh.curjob
+        while j >= 0 && sh.jobtab[j].prevJob != jp { j = sh.jobtab[j].prevJob }
+        if j >= 0 { sh.jobtab[j].prevJob = sh.jobtab[jp].prevJob }
+    }
+    // Then re-insert in correct position
+    var prev = -1                 // the job whose prev_job link we insert at; -1: curjob itself
+    if mode == core.CUR_DELETE { return }
+    if mode == core.CUR_RUNNING {
+        // newly created job or backgrounded job, put after all stopped jobs.
+        var cur = sh.curjob
+        while cur >= 0 && sh.jobtab[cur].state == core.JOBSTOPPED {
+            prev = cur
+            cur = sh.jobtab[cur].prevJob
+        }
+    }
+    // newly stopped job - becomes curjob
+    if prev < 0 {
+        sh.jobtab[jp].prevJob = sh.curjob
+        sh.curjob = jp
+    } else {
+        sh.jobtab[jp].prevJob = sh.jobtab[prev].prevJob
+        sh.jobtab[prev].prevJob = jp
+    }
+}
+
+fn expandErr(fmt: &str, name: &str): str {
+    var out = ""
+    var i = 0
+    while i < len(fmt) {
+        if fmt[i] == '%' && i + 1 < len(fmt) && fmt[i + 1] == 's' {
+            out += name
+            i += 2
+        } else {
+            out.addByte(fmt[i])
+            i += 1
+        }
+    }
+    return out
+}
+
+// getjob: convert a job name to a job; name None is the current job.
+pub fn getjob(sh: mut &core.Sh, name: Option[str], getctl: bool): int {
+    var jp = sh.curjob
+    var errMsg = "%s: no such job"
+    var nm = ""
+    var p = ""
+    var haveName = false
+    match &name {
+        Some(n) {
+            nm = n.clone()
+            haveName = true
+        }
+        None {}
+    }
+    var fail = false
+    var gotit = false
+    if !haveName {
+        errMsg = "No current job"
+        if jp < 0 { fail = true } else { gotit = true }
+    } else if len(nm) == 0 || nm[0] != '%' {
+        fail = true
+    } else {
+        p = nm[1..].clone()
+        if len(p) == 0 {
+            errMsg = "No current job"
+            if jp < 0 { fail = true } else { gotit = true }
+        } else if len(p) == 1 && (p[0] == '+' || p[0] == '%') {
+            errMsg = "No current job"
+            if jp < 0 { fail = true } else { gotit = true }
+        } else if len(p) == 1 && p[0] == '-' {
+            if jp >= 0 { jp = sh.jobtab[jp].prevJob }
+            errMsg = "No previous job"
+            if jp < 0 { fail = true } else { gotit = true }
+        }
+    }
+    if !fail && !gotit {
+        if core.isNumber(p) {
+            let num = core.atoi(p)
+            if num > 0 && num <= len(sh.jobtab) {
+                jp = num - 1
+                if sh.jobtab[jp].used != 0 { gotit = true } else { fail = true }
+            }
+        }
+    }
+    if !fail && !gotit {
+        var found = -1
+        while jp >= 0 {
+            let cmd = sh.jobtab[jp].ps[0].cmd.clone()
+            var m = false
+            if len(p) > 0 && p[0] == '?' {
+                m = contains(&cmd, p[1..])
+            } else {
+                m = core.startsWith(&cmd, &p)
+            }
+            if m {
+                if found >= 0 { fail = true; break }
+                found = jp
+                errMsg = "%s: ambiguous"
+            }
+            jp = sh.jobtab[jp].prevJob
+        }
+        if !fail {
+            if found < 0 { fail = true } else { jp = found; gotit = true }
+        }
+    }
+    if gotit {
+        errMsg = "job %s not created under job control"
+        if getctl && sh.jobtab[jp].jobctl == 0 { fail = true } else { return jp }
+    }
+    core.ashMsgAndRaiseError(sh, expandErr(errMsg, nm))
+}
+
+pub fn contains(s: &str, sub: &str): bool {
+    if len(sub) == 0 { return true }
+    var i = 0
+    while i + len(sub) <= len(s) {
+        if s[i..i + len(sub)] == sub { return true }
+        i += 1
+    }
+    return false
+}
+
+// freejob: mark a job structure as unused.
+pub fn freejob(sh: mut &core.Sh, jp: int) {
+    core.intOff(sh)
+    sh.jobtab[jp].ps = []
+    sh.jobtab[jp].used = 0
+    setCurjob(sh, jp, core.CUR_DELETE)
+    core.intOn(sh)
+}
+
+// ---------------------------------------------------------------- job control on and off
+
+pub fn xtcsetpgrp(sh: mut &core.Sh, fd: int, pgrp: int) {
+    core.sigblockallNoOld()
+    let err = core.tcsetpgrpRaw(fd, pgrp)
+    core.sigclearmask()
+    if err != 0 { core.ashMsgAndRaisePerror(sh, "can't set tty process group") }
+}
+
+// Turn job control on and off. Called with interrupts off.
+pub fn setjobctl(sh: mut &core.Sh, on0: bool) {
+    var on = on0
+    var fd = -1
+    if (on == (sh.jobctl != 0)) || !sh.rootshell { return }
+    var out = false
+    if on {
+        let ofd = core.shOpen(sh, "/dev/tty", sys.O_RDWR, true)
+        fd = ofd
+        if fd < 0 {
+            // bash will try to open(ttyname(0)) if open("/dev/tty") fails: we use fd 0-2
+            fd = 2
+            while !sys.isatty(fd) {
+                fd -= 1
+                if fd < 0 { out = true; break }
+            }
+        }
+        if !out {
+            // fd is a tty at this point
+            fd = sys.fcntl(fd, F_DUPFD_CLOEXEC, 10)
+            if ofd >= 0 { sys.close(ofd) }
+            if fd < 0 { out = true }
+        }
+        if !out {
+            while true {
+                // while we are in the background
+                var pgrp = core.tcgetpgrp(fd)
+                if pgrp < 0 { out = true; break }
+                if pgrp == sys.getpgrp() { break }
+                sys.kill(0, sys.SIGTTIN)
+            }
+        }
+        if out {
+            core.ashMsg(sh, "can't access tty; job control turned off")
+            sh.optlist[core.OPT_M] = 0
+            on = false
+            if fd >= 0 { sys.close(fd) }
+            fd = -1
+        } else {
+            sh.initialpgrp = core.tcgetpgrp(fd)
+            core.setsignal(sh, sys.SIGTSTP)
+            core.setsignal(sh, sys.SIGTTOU)
+            core.setsignal(sh, sys.SIGTTIN)
+            let pgrp = sh.rootpid
+            sys.setpgid(0, pgrp)
+            xtcsetpgrp(sh, fd, pgrp)
+        }
+    } else {
+        // turning job control off
+        fd = sh.ttyfd
+        let pgrp = sh.initialpgrp
+        // was xtcsetpgrp, but this can make exiting ash loop forever if pty is already deleted
+        core.tcsetpgrpRaw(fd, pgrp)
+        sys.setpgid(0, pgrp)
+        core.setsignal(sh, sys.SIGTSTP)
+        core.setsignal(sh, sys.SIGTTOU)
+        core.setsignal(sh, sys.SIGTTIN)
+        if fd >= 0 { sys.close(fd) }
+        fd = -1
+    }
+    sh.ttyfd = fd
+    sh.jobctl = if on { 1 } else { 0 }
+}
+
+// ---------------------------------------------------------------- kill builtin
+
+pub fn killcmd(sh: mut &core.Sh, argv: &[]str): int {
+    var args: []str = []
+    for a in argv { append(mut &args, a.clone()) }
+    if len(argv) > 1 && argv[1] != "-l" {
+        var i = 1
+        while i < len(argv) {
+            if len(argv[i]) > 0 && argv[i][0] == '%' {
+                // "kill %N" - job kill: converting to pgrp / pid kill
+                let jp = getjob(sh, Some(argv[i].clone()), false)
+                var n = len(sh.jobtab[jp].ps)
+                if sh.jobtab[jp].jobctl != 0 { n = 1 }
+                var dst = ""
+                for j in 0..n {
+                    let ps = sh.jobtab[jp].ps[j].clone()
+                    // Skip non-running and not-stopped members (dead members) of the job
+                    if ps.status != -1 && !sys.wifstopped(ps.status) { continue }
+                    // kill_main has matching code to expect leading space
+                    dst += if sh.jobtab[jp].jobctl != 0 { " -" } else { " " }
+                    dst += ps.pid.toStr()
+                }
+                args[i] = dst
+            }
+            i += 1
+        }
+    }
+    return killm.main(args)
+}
+
+// ---------------------------------------------------------------- job status
+
+// sprint_status48: the text for a job state; sigonly: only for signals.
+pub fn sprintStatus48(status: int, sigonly: bool): str {
+    var s = ""
+    if !sys.wifexited(status) {
+        var st = 0
+        if sys.wifstopped(status) { st = sys.wstopsig(status) } else { st = sys.wtermsig(status) }
+        if sigonly {
+            if st == sys.SIGINT || st == sys.SIGPIPE { return s }
+            if sys.wifstopped(status) { return s }
+        }
+        st = st & 0x7f
+        var d = sys.strsignal(st)
+        if len(d) > 32 { d = d[0..32].clone() }
+        s += d
+        if sys.wcoredump(status) { s += " (core dumped)" }
+    } else if !sigonly {
+        let st = sys.wexitstatus(status)
+        if st != 0 { s += "Done(" + st.toStr() + ")" } else { s += "Done" }
+    }
+    return s
+}
+
+// getstatus: called only on finished or stopped jobs (no members are running).
+pub fn getstatus(sh: mut &core.Sh, job: int): int {
+    let n = len(sh.jobtab[job].ps)
+    var idx = n - 1
+    var status = sh.jobtab[job].ps[idx].status
+    if sh.optlist[core.OPT_PIPEFAIL] != 0 {
+        // "set -o pipefail" mode: use last _nonzero_ status
+        while status == 0 && idx - 1 >= 0 {
+            idx -= 1
+            status = sh.jobtab[job].ps[idx].status
+        }
+    }
+    var retval = sys.wexitstatus(status)
+    if !sys.wifexited(status) {
+        retval = sys.wstopsig(status)
+        if !sys.wifstopped(status) {
+            // XXX: limits number of signals
+            retval = sys.wtermsig(status)
+            if retval == sys.SIGINT { sh.jobtab[job].sigint = 1 }
+        }
+        retval = retval | 128
+    }
+    return retval
+}
+
+// waitproc: block is DOWAIT_xxx; returns the pid (the status in sh.waitStatus), -1 on error
+// (sh.lastErrno), 0 when a signal that is not SIGCHLD came.
+fn waitproc(sh: mut &core.Sh, block: int): int {
+    var flags = if block == DOWAIT_BLOCK { 0 } else { sys.WNOHANG }
+    if sh.jobctl != 0 { flags = flags | sys.WUNTRACED }
+    var pid = 0
+    while true {
+        core.setGotSigchld(0)
+        // safe_waitpid
+        while true {
+            let w = sys.waitpid(-1, flags)
+            pid = w.pid
+            sh.waitStatus = w.status
+            sh.lastErrno = sys.errno()
+            if !(pid == -1 && sh.lastErrno == sys.EINTR) { break }
+        }
+        if pid != 0 { break }     // waitpid() returned PID or error?
+        // We are here only if DOWAIT_NONBLOCK or DOWAIT_CHILD_OR_SIG
+        if block == DOWAIT_NONBLOCK { return -1 }
+        // DOWAIT_CHILD_OR_SIG: children exist and running, wait for a signal
+        var oldmask = ffi.alloc(128)
+        core.sigblockall(&oldmask)
+        while core.gotSigchld() == 0 && core.pendingSig() == 0 { core.sigsuspend(&oldmask) }
+        core.sigclearmask()
+        if core.gotSigchld() == 0 { break }
+    }
+    return pid
+}
+
+fn waitone(sh: mut &core.Sh, block0: int, job: int): int {
+    var block = block0
+    let wantJobexitstatus = (block & DOWAIT_JOBSTATUS) != 0
+    block = block & ~DOWAIT_JOBSTATUS
+    var thisjob = -1
+    core.intOff(sh)
+    let pid = waitproc(sh, block)
+    let status = sh.waitStatus
+    if pid > 0 {
+        var jp = sh.curjob
+        while jp >= 0 {
+            if sh.jobtab[jp].state == core.JOBDONE {
+                jp = sh.jobtab[jp].prevJob
+                continue      // have to skip already DONE jobs (the pids may be stale)
+            }
+            var jobstate = core.JOBDONE
+            for k in 0..len(sh.jobtab[jp].ps) {
+                if sh.jobtab[jp].ps[k].pid == pid {
+                    sh.jobtab[jp].ps[k].status = status
+                    thisjob = jp
+                }
+                if sh.jobtab[jp].ps[k].status == -1 { jobstate = core.JOBRUNNING }
+                if jobstate == core.JOBRUNNING { continue }
+                if sys.wifstopped(sh.jobtab[jp].ps[k].status) {
+                    sh.jobtab[jp].stopstatus = sh.jobtab[jp].ps[k].status
+                    jobstate = core.JOBSTOPPED
+                }
+            }
+            if thisjob < 0 {
+                jp = sh.jobtab[jp].prevJob
+                continue
+            }
+            // Found the job where one of its processes changed its state.
+            if jobstate != core.JOBRUNNING {
+                // No. All live processes in the job are stopped or there are no live processes
+                sh.jobtab[thisjob].changed = 1
+                if sh.jobtab[thisjob].state != jobstate {
+                    sh.jobtab[thisjob].state = jobstate
+                    if jobstate == core.JOBSTOPPED { setCurjob(sh, thisjob, core.CUR_STOPPED) }
+                }
+            }
+            break
+        }
+        // else: the process wasn't found in job list
+    }
+    core.intOn(sh)
+    if wantJobexitstatus {
+        if thisjob >= 0 && sh.jobtab[thisjob].state == core.JOBDONE {
+            sh.doneJob = thisjob
+            sh.waitStatus = status
+        }
+    }
+    if thisjob >= 0 && thisjob == job {
+        let s = sprintStatus48(status, true)
+        if len(s) > 0 { core.out2str(s + "\n") }
+    }
+    return pid
+}
+
+// dowait_n: wait for a job to change state; sh.doneJob is set (to -1 before) with
+// DOWAIT_JOBSTATUS.
+pub fn dowaitN(sh: mut &core.Sh, block0: int, jp: int): int {
+    var block = block0
+    let gotchld = core.gotSigchld()
+    if jp >= 0 && sh.jobtab[jp].state != core.JOBRUNNING { block = DOWAIT_NONBLOCK }
+    if block == DOWAIT_NONBLOCK && gotchld == 0 { return 1 }
+    var pid = 0
+    while true {
+        pid = waitone(sh, block, jp)
+        if (block & DOWAIT_JOBSTATUS) != 0 { break }
+        if pid == 0 { break }                   // return 0: got a signal
+        if jp >= 0 && sh.jobtab[jp].state != core.JOBRUNNING { break }
+        if !(pid > 0) { break }
+    }
+    return pid
+}
+
+pub fn dowait(sh: mut &core.Sh, block: int, jp: int): int {
+    sh.doneJob = -1
+    return dowaitN(sh, block, jp)
+}
+
+// waitforjob: wait for job to finish. Called with interrupts off.
+pub fn waitforjob(sh: mut &core.Sh, jp: int): int {
+    dowait(sh, if jp >= 0 { DOWAIT_BLOCK } else { DOWAIT_NONBLOCK }, jp)
+    if jp < 0 { return sh.exitstatus }
+    let st = getstatus(sh, jp)
+    if sh.jobtab[jp].jobctl != 0 {
+        xtcsetpgrp(sh, sh.ttyfd, sh.rootpid)
+        restoreTtyIfStoppedOrSignaled(sh, jp)
+        // we did a TIOCSPGRP which caused us to no longer be in the controlling session, so we
+        // wouldn't have seen any ^C/SIGINT. We intuit from the exit status whether a SIGINT
+        // occurred, and if so interrupt ourselves.
+        if sh.jobtab[jp].sigint != 0 { core.raiseSig(sys.SIGINT) }
+    }
+    if sh.jobtab[jp].state == core.JOBDONE { freejob(sh, jp) }
+    return st
+}
+
+// ---------------------------------------------------------------- showing jobs
+
+fn pad(n: int): str {
+    var s = ""
+    var i = 0
+    while i < n {
+        s += " "
+        i += 1
+    }
+    return s
+}
+
+fn showjob(sh: mut &core.Sh, jp: int, mode: int) {
+    let toErr = (mode & core.SHOW_STDERR) != 0
+    var o = ""
+    if (mode & core.SHOW_ONLY_PGID) != 0 {
+        // jobs -p: just output process (group) id of pipeline
+        o = sh.jobtab[jp].ps[0].pid.toStr() + "\n"
+        if toErr { core.out2str(o) } else { core.out1str(o) }
+        return
+    }
+    var s = "[" + jobno(jp).toStr() + "]   "
+    var col = len(s)
+    let indentCol = col
+    if jp == sh.curjob {
+        s = s[0..col - 3].clone() + "+" + s[col - 2..]
+    } else if sh.curjob >= 0 && jp == sh.jobtab[sh.curjob].prevJob {
+        s = s[0..col - 3].clone() + "-" + s[col - 2..]
+    }
+    if (mode & core.SHOW_PIDS) != 0 {
+        let t = sh.jobtab[jp].ps[0].pid.toStr() + " "
+        s += t
+        col += len(t)
+    }
+    let n = len(sh.jobtab[jp].ps)
+    if sh.jobtab[jp].state == core.JOBRUNNING {
+        s += "Running"
+        col += 7
+    } else {
+        var status = sh.jobtab[jp].ps[n - 1].status
+        if sh.jobtab[jp].state == core.JOBSTOPPED { status = sh.jobtab[jp].stopstatus }
+        let t = sprintStatus48(status, false)
+        s += t
+        col += len(t)
+    }
+    // By now, "[JOBID]*  [maybe PID] STATUS" is printed
+    var k = 0
+    while k < n {
+        let ps = sh.jobtab[jp].ps[k].clone()
+        if k > 0 {
+            s = ""
+            col = 33
+            if (mode & core.SHOW_PIDS) != 0 {
+                s = "\n" + pad(indentCol) + ps.pid.toStr() + " "
+                col = len(s) - 1
+            }
+        }
+        o += s + pad(if 33 - col >= 0 { 33 - col } else { 0 }) + (if k == 0 { "" } else { "| " }) + ps.cmd
+        k += 1
+    }
+    o += "\n"
+    if toErr { core.out2str(o) } else {
+        core.out1str(o)
+        core.flushStdoutStderr()
+    }
+    sh.jobtab[jp].changed = 0
+    if sh.jobtab[jp].state == core.JOBDONE { freejob(sh, jp) }
+}
+
+// showjobs: print a list of jobs; with SHOW_CHANGED only those whose status changed.
+pub fn showjobs(sh: mut &core.Sh, mode: int) {
+    // Handle all finished jobs
+    dowait(sh, DOWAIT_NONBLOCK, -1)
+    var jp = sh.curjob
+    while jp >= 0 {
+        let nx = sh.jobtab[jp].prevJob
+        if (mode & core.SHOW_CHANGED) == 0 || sh.jobtab[jp].changed != 0 { showjob(sh, jp, mode) }
+        jp = nx
+    }
+}
+
+pub fn jobscmd(sh: mut &core.Sh, argv: &[]str): int {
+    var mode = 0
+    while true {
+        let m = core.nextopt(sh, argv, "lp")
+        if m == 0 { break }
+        if m == int('l') { mode = mode | core.SHOW_PIDS } else { mode = mode | core.SHOW_ONLY_PGID }
+    }
+    if sh.argptr < len(argv) {
+        var i = sh.argptr
+        while i < len(argv) {
+            showjob(sh, getjob(sh, Some(argv[i].clone()), false), mode)
+            i += 1
+        }
+    } else {
+        showjobs(sh, mode)
+    }
+    return 0
+}
+
+fn restartjob(sh: mut &core.Sh, jp: int, mode: int): int {
+    core.intOff(sh)
+    var status = 0
+    if sh.jobtab[jp].state != core.JOBDONE {
+        sh.jobtab[jp].state = core.JOBRUNNING
+        let pgid = sh.jobtab[jp].ps[0].pid
+        if mode == core.FORK_FG {
+            getTtyState(sh)
+            xtcsetpgrp(sh, sh.ttyfd, pgid)
+        }
+        sys.kill(-pgid, sys.SIGCONT)
+        for k in 0..len(sh.jobtab[jp].ps) {
+            if sys.wifstopped(sh.jobtab[jp].ps[k].status) { sh.jobtab[jp].ps[k].status = -1 }
+        }
+    }
+    if mode == core.FORK_FG { status = waitforjob(sh, jp) }
+    core.intOn(sh)
+    return status
+}
+
+fn showpipe(sh: mut &core.Sh, jp: int) {
+    var o = ""
+    var k = 1
+    while k < len(sh.jobtab[jp].ps) {
+        o += " | " + sh.jobtab[jp].ps[k].cmd
+        k += 1
+    }
+    o += "\n"
+    core.out1str(o)
+    core.flushStdoutStderr()
+}
+
+pub fn fgBgcmd(sh: mut &core.Sh, argv: &[]str): int {
+    let mode = if argv[0][0] == 'f' { core.FORK_FG } else { core.FORK_BG }
+    core.nextopt(sh, argv, "")
+    var retval = 0
+    var i = sh.argptr
+    while true {
+        let nm: Option[str] = if i < len(argv) { Some(argv[i].clone()) } else { None }
+        let jp = getjob(sh, nm, true)
+        if mode == core.FORK_BG {
+            setCurjob(sh, jp, core.CUR_RUNNING)
+            core.out1str("[" + jobno(jp).toStr() + "] ")
+        }
+        core.out1str(sh.jobtab[jp].ps[0].cmd)
+        showpipe(sh, jp)
+        retval = restartjob(sh, jp, mode)
+        i += 1
+        if i >= len(argv) { break }
+    }
+    return retval
+}
+
+// stoppedjobs: 1 if there are stopped jobs, otherwise 0.
+pub fn stoppedjobs(sh: mut &core.Sh): int {
+    if sh.optlist[core.OPT_I] == 0 || sh.jobWarning != 0 { return 0 }
+    let jp = sh.curjob
+    if jp >= 0 && sh.jobtab[jp].state == core.JOBSTOPPED {
+        core.out2str("You have stopped jobs.\n")
+        sh.jobWarning = 2
+        return 1
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------- wait
+
+fn getjobMatchLastPid(sh: &core.Sh, pid: int): int {
+    var jp = sh.curjob
+    while jp >= 0 {
+        let n = len(sh.jobtab[jp].ps)
+        if sh.jobtab[jp].ps[n - 1].pid == pid { break }
+        jp = sh.jobtab[jp].prevJob
+    }
+    return jp
+}
+
+fn matchPidOrJobspecs(sh: mut &core.Sh, pid: int, doneJob: int, argv: &[]str, from: int, status: int): int {
+    var i = from
+    while i < len(argv) {
+        if len(argv[i]) == 0 || argv[i][0] != '%' {
+            // number() can't fail here: known to be valid number
+            if pid == core.number(sh, argv[i]) {
+                if sys.wifexited(status) { return sys.wexitstatus(status) }
+                return 128 | sys.wtermsig(status)
+            }
+        } else if doneJob >= 0 {
+            let jp = getjob(sh, Some(argv[i].clone()), false)
+            if jp == doneJob { return getstatus(sh, jp) }
+        }
+        i += 1
+    }
+    return -1
+}
+
+pub fn waitcmd(sh: mut &core.Sh, argv: &[]str): int {
+    var waitN = core.nextopt(sh, argv, "n")
+    var retval = 0
+    let first = sh.argptr
+    if first >= len(argv) {
+        // Wait for all jobs / one (any) job if -n
+        while true {
+            var jp = sh.curjob
+            var live = false
+            while true {
+                if jp < 0 {
+                    // no more jobs
+                    if waitN == 1 { break }       // there is a live job
+                    if waitN == int('n') { retval = 127 }
+                    return retval
+                }
+                if waitN == 0 {
+                    if sh.jobtab[jp].state != core.JOBDONE { break }      // we have a live job: have to wait
+                    // "wait" makes all DONE jobs waited-for
+                    sh.jobtab[jp].waited = 1
+                } else {
+                    if sh.jobtab[jp].state != core.JOBDONE {
+                        waitN = 1       // replace 'n': mark that we found a live job
+                    } else if sh.jobtab[jp].waited == 0 {
+                        sh.jobtab[jp].waited = 1
+                        // "wait -n" returns status of unwaited-for dead jobs immediately
+                        return getstatus(sh, jp)
+                    }
+                }
+                jp = sh.jobtab[jp].prevJob
+            }
+            sh.doneJob = -1
+            dowaitN(sh, DOWAIT_CHILD_OR_SIG | DOWAIT_JOBSTATUS, -1)
+            // if child sends us a signal *and immediately exits*, dowait() returns pid > 0.
+            if core.pendingSig() != 0 { return 128 | core.pendingSig() }
+            if waitN != 0 {
+                // wait -n waits for one _job_, not one _process_.
+                if sh.doneJob >= 0 {
+                    // a job has exited (all its processes)
+                    sh.jobtab[sh.doneJob].waited = 1
+                    return getstatus(sh, sh.doneJob)
+                }
+                // else: not entire job has exited (only a process), wait more
+            }
+        }
+    }
+    retval = 127
+    if waitN != 0 {
+        // Check whether an exited job already matches
+        var i = first
+        var anything = false
+        while true {
+            var jp = -1
+            if len(argv[i]) == 0 || argv[i][0] != '%' {
+                let pid = core.number(sh, argv[i])        // exception thrown if malformed
+                jp = getjobMatchLastPid(sh, pid)
+                if jp < 0 { anything = true; break }
+            } else {
+                jp = getjob(sh, Some(argv[i].clone()), false)
+            }
+            if sh.jobtab[jp].state == core.JOBDONE {
+                // not checking jp->waited - even already waited-for matches
+                sh.jobtab[jp].waited = 1
+                return getstatus(sh, jp)
+            }
+            i += 1
+            if i >= len(argv) { break }
+        }
+        // Wait repeatedly, check whether a matching process or job exited
+        while true {
+            sh.doneJob = -1
+            let pid = dowaitN(sh, DOWAIT_CHILD_OR_SIG | DOWAIT_JOBSTATUS, -1)
+            if core.pendingSig() != 0 { return 128 | core.pendingSig() }
+            if pid < 0 && sh.lastErrno == 10 { break }
+            if pid > 0 {
+                let status = matchPidOrJobspecs(sh, pid, sh.doneJob, argv, first, sh.waitStatus)
+                if status >= 0 {
+                    if sh.doneJob >= 0 {
+                        let dj = sh.doneJob
+                        let n = len(sh.jobtab[dj].ps)
+                        if sh.jobtab[dj].ps[n - 1].pid == pid { sh.jobtab[dj].waited = 1 }
+                    }
+                    return status
+                }
+                // else: this is not the process "wait -n PID1 JOBSPEC1 PID2..." waits for: wait more
+            }
+        }
+        return retval
+    }
+    var i = first
+    while i < len(argv) {
+        var jp = -1
+        var skip = false
+        if len(argv[i]) == 0 || argv[i][0] != '%' {
+            let pid = core.number(sh, argv[i])        // exception thrown if malformed
+            jp = getjobMatchLastPid(sh, pid)
+            if jp < 0 { skip = true }
+        } else {
+            jp = getjob(sh, Some(argv[i].clone()), false)      // exception thrown if no such job
+        }
+        if !skip {
+            // loop until process terminated (but stops do not count)
+            dowait(sh, DOWAIT_CHILD_OR_SIG, jp)
+            if core.pendingSig() != 0 { return 128 | core.pendingSig() }
+            sh.jobtab[jp].waited = 1
+            retval = getstatus(sh, jp)
+        }
+        i += 1
+    }
+    return retval
+}
+
+// ---------------------------------------------------------------- making jobs
+
+pub fn growjobtab(sh: mut &core.Sh): int {
+    let first = len(sh.jobtab)
+    for i in 0..4 { append(mut &sh.jobtab, newJob()) }
+    return first
+}
+
+pub fn newJob(): core.Job {
+    return core.Job{ps: [], stopstatus: 0, nprocs: 0, state: 0, sigint: 0, jobctl: 0, waited: 0, used: 0,
+        changed: 0, prevJob: -1}
+}
+
+// makejob: a new job structure. Called with interrupts off.
+pub fn makejob(sh: mut &core.Sh, nprocs: int): int {
+    var jp = -1
+    var i = 0
+    while true {
+        if i >= len(sh.jobtab) {
+            jp = growjobtab(sh)
+            break
+        }
+        jp = i
+        i += 1
+        if sh.jobtab[jp].used == 0 { break }
+        if sh.jobtab[jp].state != core.JOBDONE || sh.jobtab[jp].waited == 0 { continue }
+        if sh.jobctl != 0 { continue }
+        freejob(sh, jp)
+        break
+    }
+    sh.jobtab[jp] = newJob()
+    if sh.jobctl != 0 { sh.jobtab[jp].jobctl = 1 }
+    sh.jobtab[jp].prevJob = sh.curjob
+    sh.curjob = jp
+    sh.jobtab[jp].used = 1
+    return jp
+}
+
+// ---------------------------------------------------------------- command text of a job
+
+fn vstypeSuffix(t: int): str {
+    if t == core.VSNORMAL { return "}" }
+    if t == core.VSMINUS { return "-" }
+    if t == core.VSPLUS { return "+" }
+    if t == core.VSQUESTION { return "?" }
+    if t == core.VSASSIGN { return "=" }
+    if t == core.VSTRIMRIGHT { return "%" }
+    if t == core.VSTRIMRIGHTMAX { return "%%" }
+    if t == core.VSTRIMLEFT { return "#" }
+    if t == core.VSTRIMLEFTMAX { return "##" }
+    if t == core.VSLENGTH { return "" }
+    if t == core.VSSUBSTR { return ":" }
+    if t == core.VSREPLACE { return "/" }
+    return "//"
+}
+
+fn cmdputs(sh: mut &core.Sh, s: &str) {
+    var out = sh.cmdnextc.clone()
+    var subtype = 0
+    var quoted = 0
+    var i = 0
+    while i < len(s) {
+        var c = int(s[i])
+        i += 1
+        var str = ""
+        var haveStr = false
+        var emit = true
+        if c == core.CTLESC {
+            c = core.at(s, i)
+            i += 1
+        } else if c == core.CTLVAR {
+            subtype = core.at(s, i)
+            i += 1
+            str = if (subtype & core.VSTYPE) == core.VSLENGTH { "${#" } else { "${" }
+            haveStr = true
+            emit = false
+        } else if c == core.CTLENDVAR {
+            str = if (quoted & 1) == 0 { "}" } else { "\"}" }
+            quoted = quoted >> 1
+            subtype = 0
+            haveStr = true
+            emit = false
+        } else if c == core.CTLBACKQ {
+            c = int('$')
+            str = "(...)"
+            haveStr = true
+        } else if c == core.CTLTOPROC {
+            c = int('>')
+            str = "(...)"
+            haveStr = true
+        } else if c == core.CTLFROMPROC {
+            c = int('<')
+            str = "(...)"
+            haveStr = true
+        } else if c == core.CTLARI {
+            str = "$(("
+            haveStr = true
+            emit = false
+        } else if c == core.CTLENDARI {
+            str = "))"
+            haveStr = true
+            emit = false
+        } else if c == core.CTLQUOTEMARK {
+            quoted = quoted ^ 1
+            c = int('"')
+        } else if c == int('=') {
+            if subtype != 0 {
+                // We are in variable name
+                if (subtype & core.VSTYPE) != core.VSNORMAL { quoted = quoted << 1 }
+                str = vstypeSuffix(subtype & core.VSTYPE)
+                haveStr = true
+                if (subtype & core.VSNUL) == 0 {
+                    emit = false
+                } else {
+                    c = int(':')
+                }
+            }
+        } else if c == int('$') {
+            // Can happen inside quotes, or in variable name $$
+            if subtype == 0 {
+                // Not in variable name - show as \$
+                str = "$"
+                haveStr = true
+                c = int('\\')
+            }
+        } else if c == int('\'') || c == int('\\') || c == int('"') {
+            str = strFromBytes(&[byte(c)])
+            haveStr = true
+            c = int('\\')
+        }
+        if emit { out.addByte(byte(c)) }
+        if haveStr { out += str }
+    }
+    if (quoted & 1) != 0 { out += "\"" }
+    sh.cmdnextc = out
+}
+
+fn cmdlist(sh: mut &core.Sh, t: &core.Tree, np0: int, sep: bool) {
+    var np = np0
+    while np != 0 {
+        if !sep { cmdputs(sh, " ") }
+        cmdtxt(sh, t, np)
+        if sep && t.nodes[np].next != 0 { cmdputs(sh, " ") }
+        np = t.nodes[np].next
+    }
+}
+
+fn cmdtxt(sh: mut &core.Sh, t: &core.Tree, n0: int) {
+    var n = n0
+    if n == 0 { return }
+    let ty = t.nodes[n].ty
+    var p = ""
+    // the action after the switch: 0 none, 1 cmdputs(p) tail ("dotail2"), 2 cmdtxt(n) then
+    // cmdputs(p) ("dotail"), 3 cmdtxt(n) ("donode")
+    var act = 0
+    if ty == core.NPIPE {
+        var lp = t.nodes[n].ch1
+        while true {
+            cmdtxt(sh, t, t.nodes[lp].ch1)
+            lp = t.nodes[lp].next
+            if lp == 0 { break }
+            cmdputs(sh, " | ")
+        }
+    } else if ty == core.NSEMI || ty == core.NAND || ty == core.NOR {
+        p = if ty == core.NSEMI { "; " } else if ty == core.NAND { " && " } else { " || " }
+        cmdtxt(sh, t, t.nodes[n].ch1)
+        cmdputs(sh, p)
+        n = t.nodes[n].ch2
+        act = 3
+    } else if ty == core.NREDIR || ty == core.NBACKGND {
+        n = t.nodes[n].ch1
+        act = 3
+    } else if ty == core.NNOT {
+        cmdputs(sh, "!")
+        n = t.nodes[n].ch1
+        act = 3
+    } else if ty == core.NIF {
+        cmdputs(sh, "if ")
+        cmdtxt(sh, t, t.nodes[n].ch1)
+        cmdputs(sh, "; then ")
+        if t.nodes[n].ch3 != 0 {
+            cmdtxt(sh, t, t.nodes[n].ch2)
+            cmdputs(sh, "; else ")
+            n = t.nodes[n].ch3
+        } else {
+            n = t.nodes[n].ch2
+        }
+        p = "; fi"
+        act = 2
+    } else if ty == core.NSUBSHELL {
+        cmdputs(sh, "(")
+        n = t.nodes[n].ch1
+        p = ")"
+        act = 2
+    } else if ty == core.NWHILE || ty == core.NUNTIL {
+        cmdputs(sh, if ty == core.NWHILE { "while " } else { "until " })
+        cmdtxt(sh, t, t.nodes[n].ch1)
+        n = t.nodes[n].ch2
+        p = "; done"
+        cmdputs(sh, "; do ")
+        act = 2
+    } else if ty == core.NFOR {
+        cmdputs(sh, "for ")
+        cmdputs(sh, &t.nodes[n].text)
+        cmdputs(sh, " in ")
+        cmdlist(sh, t, t.nodes[n].ch1, true)
+        n = t.nodes[n].ch2
+        p = "; done"
+        cmdputs(sh, "; do ")
+        act = 2
+    } else if ty == core.NDEFUN {
+        cmdputs(sh, &t.nodes[n].text)
+        p = "() { ... }"
+        act = 1
+    } else if ty == core.NCMD {
+        cmdlist(sh, t, t.nodes[n].ch2, true)
+        cmdlist(sh, t, t.nodes[n].ch3, false)
+    } else if ty == core.NARG {
+        p = t.nodes[n].text.clone()
+        act = 1
+    } else if ty == core.NHERE || ty == core.NXHERE {
+        p = "<<..."
+        act = 1
+    } else if ty == core.NFROMSTR {
+        p = "<<<"
+        act = 1
+    } else if ty == core.NCASE {
+        cmdputs(sh, "case ")
+        cmdputs(sh, &t.nodes[t.nodes[n].ch1].text)
+        cmdputs(sh, " in ")
+        var np = t.nodes[n].ch2
+        while np != 0 {
+            cmdtxt(sh, t, t.nodes[np].ch1)
+            cmdputs(sh, ") ")
+            cmdtxt(sh, t, t.nodes[np].ch2)
+            cmdputs(sh, ";; ")
+            np = t.nodes[np].next
+        }
+        p = "esac"
+        act = 1
+    } else {
+        // redirections
+        var rp = ">"
+        if ty == core.NTO { rp = ">" }
+        else if ty == core.NCLOBBER { rp = ">|" }
+        else if ty == core.NAPPEND { rp = ">>" }
+        else if ty == core.NTO2 || ty == core.NTOFD { rp = ">&" }
+        else if ty == core.NFROM { rp = "<" }
+        else if ty == core.NFROMFD { rp = "<&" }
+        else if ty == core.NFROMTO { rp = "<>" }
+        cmdputs(sh, t.nodes[n].fd.toStr())
+        cmdputs(sh, rp)
+        if ty == core.NTOFD || ty == core.NFROMFD {
+            if t.nodes[n].dupfd >= 0 { cmdputs(sh, t.nodes[n].dupfd.toStr()) } else { cmdputs(sh, "-") }
+        } else {
+            n = t.nodes[n].ch1
+            cmdtxt(sh, t, n)
+        }
+    }
+    if act == 1 {
+        cmdputs(sh, &p)
+    } else if act == 2 {
+        cmdtxt(sh, t, n)
+        cmdputs(sh, &p)
+    } else if act == 3 {
+        cmdtxt(sh, t, n)
+    }
+}
+
+pub fn commandtext(sh: mut &core.Sh, t: &core.Tree, n: int): str {
+    sh.cmdnextc = ""
+    cmdtxt(sh, t, n)
+    return sh.cmdnextc.clone()
+}
+
+// ---------------------------------------------------------------- forking
+
+// clear_traps: clear traps on a fork.
+pub fn clearTraps(sh: mut &core.Sh) {
+    core.intOff(sh)
+    for i in 0..core.NSIG + 1 {
+        var set = false
+        match &sh.trap[i] {
+            Some(t) { if len(t) > 0 { set = true } }
+            None {}
+        }
+        if set {
+            sh.trap[i] = None
+            core.setTrapSet(i, false)
+            if i != 0 && i < core.NSIG { core.setsignal(sh, i) }
+        }
+    }
+    sh.mayHaveTraps = 0
+    core.intOn(sh)
+}
+
+// A hook to close the script file (closescript) in a child: set by the parser module's owner.
+// forkchild: called after fork(), in child. t and n may be empty (n 0) when called by openhere().
+pub fn forkchild(sh: mut &core.Sh, jp: int, t: &core.Tree, n: int, mode: int) {
+    let oldlvl = sh.shlvl
+    sh.shlvl += 1
+    let cs = sh.hooks.closescript
+    cs(sh)
+    // do job control only in root shell
+    sh.jobctl = 0
+    var isTrap = false
+    var isJobs = false
+    if n != 0 && t.nodes[n].ty == core.NCMD && t.nodes[n].ch2 != 0 {
+        let a = t.nodes[n].ch2
+        if t.nodes[a].text == "trap" && t.nodes[a].next == 0 { isTrap = true }
+        if t.nodes[a].text == "jobs" { isJobs = true }
+    }
+    if isTrap {
+        // Awful hack for `trap` or $(trap): save trap handler strings for trap builtin to print
+        var saved: []Option[str] = []
+        for x in sh.trap {
+            match &x {
+                Some(s) { append(mut &saved, Some(s.clone())) }
+                None { append(mut &saved, None) }
+            }
+        }
+        sh.trapSaved = Some(saved)
+    }
+    clearTraps(sh)
+    if mode != core.FORK_NOJOB && jp >= 0 && sh.jobtab[jp].jobctl != 0 && oldlvl == 0 {
+        var pgrp = 0
+        if len(sh.jobtab[jp].ps) == 0 { pgrp = sys.getpid() } else { pgrp = sh.jobtab[jp].ps[0].pid }
+        // this can fail because we are doing it in the parent also
+        sys.setpgid(0, pgrp)
+        if mode == core.FORK_FG { xtcsetpgrp(sh, sh.ttyfd, pgrp) }
+        core.setsignal(sh, sys.SIGTSTP)
+        core.setsignal(sh, sys.SIGTTOU)
+    } else if mode == core.FORK_BG {
+        // When job control is not in effect, asynchronous commands ignore SIGINT and SIGQUIT
+        core.ignoresig(sh, sys.SIGINT)
+        core.ignoresig(sh, sys.SIGQUIT)
+        if jp >= 0 && len(sh.jobtab[jp].ps) == 0 {
+            sys.close(0)
+            core.shOpen(sh, "/dev/null", sys.O_RDONLY, false)
+        }
+    }
+    if oldlvl == 0 {
+        if sh.optlist[core.OPT_I] != 0 {
+            // -i ignores INT/TERM, un-ignore them
+            core.setsignal(sh, sys.SIGINT)
+            core.setsignal(sh, sys.SIGTERM)
+        }
+        // bash ignores SIGQUIT: take care of the second rule
+        core.setsignal(sh, sys.SIGQUIT)
+    }
+    if isJobs {
+        // "jobs": we do not want to clear job list for it, instead we remove only _its_ own
+        // job from job list (if it has one).
+        if jp >= 0 { freejob(sh, sh.curjob) }
+        return
+    }
+    var j = sh.curjob
+    while j >= 0 {
+        let nx = sh.jobtab[j].prevJob
+        freejob(sh, j)
+        j = nx
+    }
+}
+
+// forkparent: called after fork(), in parent.
+pub fn forkparent(sh: mut &core.Sh, jp: int, t: &core.Tree, n: int, mode: int, pid: int) {
+    if pid < 0 {
+        if jp >= 0 { freejob(sh, jp) }
+        core.ashMsgAndRaisePerror(sh, "can't fork")
+    }
+    if jp < 0 { return }       // jp is -1 when called by openhere() for heredoc support
+    if mode != core.FORK_NOJOB && sh.jobtab[jp].jobctl != 0 {
+        var pgrp = 0
+        if len(sh.jobtab[jp].ps) == 0 { pgrp = pid } else { pgrp = sh.jobtab[jp].ps[0].pid }
+        // This can fail because we are doing it in the child also
+        sys.setpgid(pid, pgrp)
+    }
+    if mode == core.FORK_BG {
+        sh.backgndpid = pid               // set $!
+        setCurjob(sh, jp, core.CUR_RUNNING)
+    }
+    var cmd = ""
+    if sh.jobctl != 0 && n != 0 { cmd = commandtext(sh, t, n) }
+    append(mut &sh.jobtab[jp].ps, core.ProcStat{pid: pid, status: -1, cmd: cmd})
+    sh.jobtab[jp].nprocs += 1
+}
+
+// forkshell: jp is -1 and n 0 when called by openhere() for heredoc support. Returns the pid
+// (0 in the child).
+pub fn forkshell(sh: mut &core.Sh, jp: int, t: &core.Tree, n: int, mode: int): int {
+    core.flushStdoutStderr()
+    let pid = sys.fork()
+    if pid == 0 {
+        sh.random.clear()              // or else $RANDOM repeats in child
+        forkchild(sh, jp, t, n, mode)
+    } else {
+        forkparent(sh, jp, t, n, mode, pid)
+    }
+    return pid
+}

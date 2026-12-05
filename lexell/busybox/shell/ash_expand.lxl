@@ -1,0 +1,1328 @@
+// ash_expand: expansion of the words of commands (ash.c "Routines to expand arguments to
+// commands"): tilde, parameter, command and arithmetic expansion, field splitting, file name
+// expansion, and the hash/lookups they need. The string being built is sh.expdest (a byte
+// vector standing in for the stack string); words are strs in the in-band CTL encoding of
+// the parser, addressed by position.
+
+import "../libbb/bb"
+import "../libbb/bb_pwd"
+import "../libbb/errnoset"
+import "../libbb/sys"
+import "./ash_core" as core
+import "./ash_jobs" as jobs
+import "./math"
+import "ffi"
+
+const NUL_SEP: int = 0
+
+// ---------------------------------------------------------------- arithmetic
+
+// ash_arith: evaluate an expression with the shell's variables.
+pub fn ashArith(sh: mut &core.Sh, expr: &str): int {
+    core.intOff(sh)
+    let res = math.arith(expr, fn(set: bool, name: &str, val: &str): Option[str] {
+        if set {
+            core.setvar0(sh, name, val)
+            return None
+        }
+        return core.lookupvar(sh, name)
+    })
+    if len(res.err) > 0 { core.ashMsgAndRaiseError(sh, res.err) }
+    core.intOn(sh)
+    return res.val
+}
+
+// substr_atoi: clamp very large or very large negative nums for ${v:N:M}
+fn substrAtoi(sh: mut &core.Sh, s: &str): int {
+    var t = ashArith(sh, s)
+    if t > 0x7fffffff { t = 0x7fffffff }
+    if t < -0x80000000 { t = -0x80000000 }
+    return t
+}
+
+// ---------------------------------------------------------------- ifs regions
+
+// ifsfree
+pub fn ifsfree(sh: mut &core.Sh) {
+    core.intOff(sh)
+    sh.ifsRegions = []
+    core.intOn(sh)
+}
+
+// recordregion: we have to scan this region of the string for IFS characters.
+fn recordregion(sh: mut &core.Sh, start: int, end: int, nulonly: int) {
+    append(mut &sh.ifsRegions, core.IfsRegion{begoff: start, endoff: end, nulonly: nulonly})
+}
+
+fn removerecordregions(sh: mut &core.Sh, endoff: int) {
+    let n = len(sh.ifsRegions)
+    if n == 0 { return }
+    if sh.ifsRegions[0].endoff > endoff {
+        while len(sh.ifsRegions) > 1 { pop(mut &sh.ifsRegions) }
+        if sh.ifsRegions[0].begoff > endoff {
+            sh.ifsRegions = []
+        } else {
+            sh.ifsRegions[0].endoff = endoff
+        }
+        return
+    }
+    var k = 0
+    while k + 1 < len(sh.ifsRegions) && sh.ifsRegions[k + 1].begoff < endoff { k += 1 }
+    while len(sh.ifsRegions) > k + 1 { pop(mut &sh.ifsRegions) }
+    if sh.ifsRegions[k].endoff > endoff { sh.ifsRegions[k].endoff = endoff }
+}
+
+// ---------------------------------------------------------------- escapes
+
+// rmescapes: remove any CTLESC characters from a string (flag RMESCAPE_GLOB: add backslashes
+// for glob). slashPos is a position in s where globbing stops (-1: none); the second field
+// of the result is its new position.
+pub type RmRes = value record { pub s: str; pub slash: int }
+
+fn core_isGlobSpecial(ch: int): bool {
+    for b in "*?[\\]-!^".bytes() { if int(b) == ch { return true } }
+    return false
+}
+
+pub fn rmescapesSlash(s: &str, flag: int, slashPos: int): RmRes {
+    var out: []byte = []
+    let globbing0 = (flag & core.RMESCAPE_GLOB) != 0
+    var globbing = globbing0
+    var protect = globbing
+    var slash = slashPos
+    var slashSrc = slashPos
+    var i = 0
+    while i < len(s) {
+        let c = int(s[i])
+        if c == core.CTLQUOTEMARK {
+            i += 1
+            protect = globbing
+            continue
+        }
+        if c == int('\\') {
+            // naked back slash
+            protect = false
+            append(mut &out, s[i])
+            i += 1
+            continue
+        }
+        if c == core.CTLESC {
+            i += 1
+            if i < len(s) {
+                let ch = int(s[i])
+                if protect {
+                    if core_isGlobSpecial(ch) { append(mut &out, byte('\\')) }
+                }
+                protect = globbing
+                append(mut &out, s[i])
+                i += 1
+            }
+            continue
+        }
+        if slashSrc >= 0 && i == slashSrc {
+            // stop handling globbing
+            globbing = false
+            slash = len(out)
+            slashSrc = -1
+        }
+        protect = globbing
+        append(mut &out, s[i])
+        i += 1
+    }
+    return RmRes{s: strFromBytes(&out), slash: slash}
+}
+
+pub fn rmescapes(s: &str, flag: int): str { return rmescapesSlash(s, flag, -1).s }
+
+// preglob: prepare a pattern for a expmeta (internal glob(3)) call.
+pub fn preglob(pattern: &str): str { return rmescapes(pattern, core.RMESCAPE_GLOB) }
+
+pub fn pmatch(pattern: &str, s: &str): bool { return sys.fnmatch(pattern, s, 0) == 0 }
+
+fn esclen(s: &[]byte, start: int, p: int): int {
+    var esc = 0
+    var q = p
+    while q > start && int(s[q - 1]) == core.CTLESC {
+        esc += 1
+        q -= 1
+    }
+    return esc
+}
+
+// ---------------------------------------------------------------- putting strings on the stack
+
+// memtodest: put a string on the stack; returns the bytes written.
+pub fn memtodest(sh: mut &core.Sh, p: &str, flags: int): int {
+    if len(p) == 0 { return 0 }
+    let syntax = if (flags & core.EXP_QUOTED) != 0 { core.DQSYNTAX } else { core.BASESYNTAX }
+    let before = len(sh.expdest)
+    for b in p.bytes() {
+        let c = int(b)
+        if c != 0 {
+            if (flags & core.QUOTES_ESC) != 0 {
+                let n = core.sit(c, syntax)
+                if n == core.CCTL || ((flags & core.EXP_QUOTED) != 0 && n == core.CBACK) { append(mut &sh.expdest, byte(core.CTLESC)) }
+            }
+        } else if (flags & core.EXP_KEEPNUL) == 0 {
+            continue
+        }
+        append(mut &sh.expdest, b)
+    }
+    return len(sh.expdest) - before
+}
+
+pub fn strtodest(sh: mut &core.Sh, p: &str, flags: int): int {
+    memtodest(sh, p, flags)
+    return len(p)
+}
+
+// cvtnum: our own itoa().
+pub fn cvtnum(sh: mut &core.Sh, num: int, flags: int): int {
+    return memtodest(sh, num.toStr(), flags)
+}
+
+fn stputc(sh: mut &core.Sh, c: int) { append(mut &sh.expdest, byte(c)) }
+
+fn expLen(sh: &core.Sh): int { return len(sh.expdest) }
+
+// the bytes of the stack string from a to b as a str
+fn expStr(sh: &core.Sh, a: int, b: int): str { return strFromBytes(&sh.expdest[a..b]) }
+
+fn expTrunc(sh: mut &core.Sh, n: int) {
+    while len(sh.expdest) > n { pop(mut &sh.expdest) }
+}
+
+// ---------------------------------------------------------------- tilde
+
+// exptilde: returns the position to go on from; the home directory goes to the stack.
+fn exptilde(sh: mut &core.Sh, s: &str, startp: int, flag: int): int {
+    var p = startp
+    let nameStart = p + 1
+    var c = 0
+    var done = false
+    while true {
+        p += 1
+        c = core.at(s, p)
+        if c == 0 { break }
+        if c == core.CTLESC { return startp }
+        if c == core.CTLQUOTEMARK { return startp }
+        if c == int(':') {
+            if (flag & core.EXP_VARTILDE) != 0 { break }
+        } else if c == int('/') || c == core.CTLENDVAR {
+            break
+        }
+    }
+    if (flag & core.EXP_DISCARD) != 0 { return p }
+    let name = s[nameStart..p]
+    var home: Option[str] = None
+    if len(name) == 0 {
+        home = core.lookupvar(sh, "HOME")
+    } else {
+        match bb_pwd.getpwnam(name) {
+            Some(pw) { home = Some(pw.dir.clone()) }
+            None {}
+        }
+    }
+    match &home {
+        Some(h) {
+            strtodest(sh, h, flag | core.EXP_QUOTED)
+            return p
+        }
+        None { return startp }
+    }
+}
+
+// ---------------------------------------------------------------- command substitution
+
+pub type Backcmd = value record { pub fd: int; pub jp: int }
+
+// evalbackcmd: fork a child that evaluates n with its stdout (stdin for a ctl of TOPROC) on a
+// pipe; returns the parent's end of the pipe and the job.
+pub fn evalbackcmd(sh: mut &core.Sh, t: &core.Tree, n: int, ctl: int): Backcmd {
+    let ip = if ctl == core.CTLTOPROC { 1 } else { 0 }
+    let ic = if ctl == core.CTLTOPROC { 0 } else { 1 }
+    if n == 0 { return Backcmd{fd: -1, jp: -1} }
+    var pip: []int = [0, 0]
+    match sys.pipe() {
+        Some(pp) {
+            pip[0] = pp.r
+            pip[1] = pp.w
+        }
+        None { core.ashMsgAndRaisePerror(sh, "can't create pipe") }
+    }
+    // process substitution uses no job, like openhere()
+    let jp = if ctl == core.CTLBACKQ { jobs.makejob(sh, 1) } else { -1 }
+    if jobs.forkshell(sh, jp, t, n, core.FORK_NOJOB) == 0 {
+        // child
+        core.resetExceptionHandler(sh)
+        core.forceIntOn(sh)
+        sys.close(pip[ip])
+        // ic is index of child end of pipe *and* fd to connect it to
+        if pip[ic] != ic {
+            core.dupOrRaise(sh, pip[ic], ic)
+            sys.close(pip[ic])
+        }
+        sh.optlist[core.OPT_E] = 0
+        ifsfree(sh)
+        let ev = sh.hooks.evaltree
+        ev(sh, t, n, core.EV_EXIT)
+        sys.exitNow(sh.exitstatus)
+    }
+    // parent
+    if ctl != core.CTLBACKQ {
+        let fd = sys.fcntl(pip[ip], 0, 64)       // F_DUPFD
+        if fd > 0 {
+            sys.close(pip[ip])
+            pip[ip] = fd
+        }
+        core.pushfd(sh, pip[ip])
+    }
+    sys.close(pip[ic])
+    return Backcmd{fd: pip[ip], jp: jp}
+}
+
+// nonblock_immune_read
+fn nonblockImmuneRead(fd: int, buf: mut &[byte], n: int): int {
+    while true {
+        let r = sys.read(fd, buf, n)
+        if r < 0 {
+            let e = sys.errno()
+            if e == sys.EINTR { continue }
+            if e == sys.EAGAIN {
+                sys.poll1(fd, 1, -1)
+                continue
+            }
+        }
+        return r
+    }
+    return -1
+}
+
+// expbackq: expand stuff in backwards quotes.
+fn expbackq(sh: mut &core.Sh, t: &core.Tree, cmd: int, flag: int, ctl: int) {
+    if (flag & core.EXP_DISCARD) == 0 {
+        core.intOff(sh)
+        let startloc = len(sh.expdest)
+        let inb = evalbackcmd(sh, t, cmd, ctl)
+        if ctl != core.CTLBACKQ {
+            strtodest(sh, "/dev/fd/" + inb.fd.toStr(), core.BASESYNTAX)
+        } else {
+            var buf = array(128, byte(0))
+            while inb.fd >= 0 {
+                let i = nonblockImmuneRead(inb.fd, mut &buf, 128)
+                if i <= 0 { break }
+                memtodest(sh, strFromBytes(&buf[0..i]), flag)
+            }
+            if inb.fd >= 0 {
+                sys.close(inb.fd)
+                sh.backExitstatus = jobs.waitforjob(sh, inb.jp)
+            }
+        }
+        core.intOn(sh)
+        // Eat all trailing newlines
+        var dest = len(sh.expdest)
+        while dest > startloc && sh.expdest[dest - 1] == '\n' { dest -= 1 }
+        expTrunc(sh, dest)
+        if (flag & core.EXP_QUOTED) == 0 { recordregion(sh, startloc, dest, 0) }
+    }
+    sh.argbackq = t.nodes[sh.argbackq].next
+}
+
+// expari: expand arithmetic expression. Backup to start of expression, evaluate, place result
+// in (backed up) result, adjust string position.
+fn expari(sh: mut &core.Sh, t: &core.Tree, s: &str, start: int, flag: int): int {
+    let begoff = len(sh.expdest)
+    let p = argstr(sh, t, s, start, flag & core.EXP_DISCARD)
+    if (flag & core.EXP_DISCARD) != 0 { return p }
+    let endoff = len(sh.expdest)
+    var expr = expStr(sh, begoff, endoff)
+    expTrunc(sh, begoff)
+    removerecordregions(sh, begoff)
+    if (flag & core.QUOTES_ESC) != 0 { expr = rmescapes(&expr, 0) }
+    // the expression ends with the NUL that argstr put
+    if len(expr) > 0 && expr[len(expr) - 1] == byte(0) { expr = expr[0..len(expr) - 1].clone() }
+    let result = ashArith(sh, &expr)
+    let l = cvtnum(sh, result, flag)
+    if (flag & core.EXP_QUOTED) == 0 { recordregion(sh, begoff, begoff + l, 0) }
+    return p
+}
+
+// ---------------------------------------------------------------- argstr
+
+const SPCL_CHARS: []int = [61, 58, core.CTLQUOTEMARK, core.CTLENDVAR, core.CTLESC, core.CTLVAR, core.CTLBACKQ, core.CTLTOPROC,
+    core.CTLFROMPROC, core.CTLARI, core.CTLENDARI]
+
+fn inSpcl(c: int, from: int): bool {
+    var i = from
+    while i < len(SPCL_CHARS) {
+        if SPCL_CHARS[i] == c { return true }
+        i += 1
+    }
+    return false
+}
+
+// argstr: perform variable and command substitution. If EXP_FULL is set, output CTLESC
+// characters to allow for further processing. Otherwise treat $@ like $* since no splitting
+// will be performed. Returns the position after the terminator.
+pub fn argstr(sh: mut &core.Sh, t: &core.Tree, s: &str, p0: int, flag0: int): int {
+    var p = p0
+    var flag = flag0
+    let breakall = (flag & (core.EXP_WORD | core.EXP_QUOTED)) == core.EXP_WORD
+    var reject = 0
+    if (flag & core.EXP_VARTILDE2) != 0 { reject += 1 }
+    if (flag & core.EXP_VARTILDE) == 0 { reject += 2 }
+    var inquotes = 0
+    var length = 0
+    var startloc = 0
+    var tilde = false
+    if (flag & core.EXP_TILDE) != 0 {
+        flag = flag & ~core.EXP_TILDE
+        tilde = true
+    }
+    while true {
+        if tilde {
+            tilde = false
+            if core.at(s, p) == int('~') { p = exptilde(sh, s, p, flag) }
+        }
+        // start:
+        startloc = len(sh.expdest)
+        var again = false
+        while !again {
+            var end = 0
+            // length += strcspn(p + length, reject)
+            while true {
+                let ch = core.at(s, p + length)
+                if ch == 0 || inSpcl(ch, reject) { break }
+                length += 1
+            }
+            let c = core.at(s, p + length)
+            if c < 0x80 || c == core.CTLENDARI || c == core.CTLENDVAR {
+                length += 1
+                end = if c == 0 || c == core.CTLENDARI || c == core.CTLENDVAR { 1 } else { 0 }
+            }
+            if length > 0 && (flag & core.EXP_DISCARD) == 0 {
+                // copy the text; the last byte becomes NUL for a terminator
+                for i in 0..length {
+                    var b = core.at(s, p + i)
+                    if i == length - 1 && end == 1 { b = 0 }
+                    append(mut &sh.expdest, byte(b))
+                }
+                if (flag & core.EXP_WORD) != 0 && end == 1 {
+                    // expdest excludes the terminator
+                    pop(mut &sh.expdest)
+                }
+                let newloc = len(sh.expdest) - (if (flag & core.EXP_WORD) != 0 { 0 } else { end })
+                if breakall && inquotes == 0 && newloc > startloc { recordregion(sh, startloc, newloc, 0) }
+                startloc = newloc
+            }
+            p += length + 1
+            length = 0
+            if end != 0 { return p - 1 }
+            if c == int('=') || c == int(':') {
+                if c == int('=') {
+                    flag = flag | core.EXP_VARTILDE2
+                    reject += 1
+                }
+                // sort of a hack - expand tildes in variable assignments
+                p -= 1
+                if core.at(s, p) == int('~') {
+                    tilde = true
+                    again = true
+                }
+                continue
+            }
+            var addquote = false
+            if c == core.CTLQUOTEMARK {
+                // "$@" syntax adherence hack
+                if inquotes == 0 && p + 5 <= len(s) && s[p..p + 5] == core.DOLATSTR[1..6] {
+                    p = evalvar(sh, t, s, p + 1, flag | core.EXP_QUOTED) + 1
+                    again = true
+                    continue
+                }
+                inquotes = inquotes ^ core.EXP_QUOTED
+                addquote = true
+            } else if c == core.CTLESC {
+                startloc += 1
+                length += 1
+                addquote = true
+            } else if c == core.CTLVAR {
+                p = evalvar(sh, t, s, p, flag | inquotes)
+                again = true
+                continue
+            } else if c == core.CTLBACKQ || c == core.CTLTOPROC || c == core.CTLFROMPROC {
+                expbackq(sh, t, t.nodes[sh.argbackq].ch1, flag | inquotes, c)
+                again = true
+                continue
+            } else if c == core.CTLARI {
+                p = expari(sh, t, s, p, flag | inquotes)
+                again = true
+                continue
+            }
+            if addquote {
+                if (flag & core.QUOTES_ESC) != 0 {
+                    p -= 1
+                    length += 1
+                    startloc += 1
+                }
+            }
+        }
+    }
+    return p - 1
+}
+
+// ---------------------------------------------------------------- trimming
+
+fn bytesMatch(pattern: &str, raw: &[]byte, from: int, to: int): bool {
+    return pmatch(pattern, &strFromBytes(&raw[from..to]))
+}
+
+// scanleft: the position in esc of the end of the shortest (zero) or longest match of the
+// pattern at the start of raw, or -1. `from` is where raw starts to be considered (esc and raw
+// advance together).
+fn scanleft(esc: &[]byte, raw: &[]byte, pattern: &str, quotes: bool, zero: bool): int {
+    var loc = 0
+    var loc2 = 0
+    while true {
+        let atEnd = loc2 >= len(raw)
+        var m = false
+        if zero {
+            m = bytesMatch(pattern, raw, 0, loc2)
+        } else {
+            m = bytesMatch(pattern, raw, loc2, len(raw))
+        }
+        if m { return loc }
+        if atEnd { break }
+        if quotes && loc < len(esc) && int(esc[loc]) == core.CTLESC { loc += 1 }
+        loc += 1
+        loc2 += 1
+    }
+    return -1
+}
+
+// scanright: as scanleft, from the end. startp: the start in esc; rawStart: where raw starts
+// for matching with match_at_start.
+fn scanright(esc: &[]byte, startp: int, raw: &[]byte, rawStart: int, pattern: &str, quotes: bool,
+        matchAtStart: bool): int {
+    var try2optimize = matchAtStart
+    var escn = 0
+    var loc = len(esc)
+    var loc2 = len(raw)
+    while loc >= startp {
+        var m = false
+        if matchAtStart {
+            m = bytesMatch(pattern, raw, rawStart, loc2)
+        } else {
+            m = bytesMatch(pattern, raw, loc2, len(raw))
+        }
+        if m { return loc }
+        if try2optimize {
+            // if pattern ends with unescaped *, we can avoid checking shorter strings
+            var plen = len(pattern)
+            if plen != 0 && pattern[plen - 1] == '*' {
+                plen -= 1
+                var slashes = 0
+                while plen != 0 && pattern[plen - 1] == '\\' {
+                    plen -= 1
+                    slashes += 1
+                }
+                if (slashes & 1) == 0 { break }
+            }
+            try2optimize = false
+        }
+        loc -= 1
+        if quotes {
+            escn -= 1
+            if escn < 0 { escn = esclen(esc, startp, loc) }
+            if escn % 2 != 0 {
+                escn -= 1
+                loc -= 1
+            }
+        }
+        loc2 -= 1
+    }
+    return -1
+}
+
+fn bytesOf(s: &str): []byte {
+    var b: []byte = []
+    for c in s.bytes() { append(mut &b, c) }
+    return b
+}
+
+// varunset
+pub fn varunset(sh: mut &core.Sh, s: &str, endPos: int, varStart: int, umsg: Option[str], varflags: int): never {
+    var tail = ""
+    var msg = "parameter not set"
+    match &umsg {
+        Some(u) {
+            if core.at(s, endPos) == core.CTLENDVAR {
+                if (varflags & core.VSNUL) != 0 { tail = " or null" }
+            } else {
+                msg = u.clone()
+            }
+        }
+        None {}
+    }
+    ifsfree(sh)
+    core.ashMsgAndRaiseError(sh, s[varStart..endPos - 1].clone() + ": " + msg + tail)
+}
+
+fn cstrEnd(b: &[]byte, from: int): int {
+    var i = from
+    while i < len(b) && int(b[i]) != 0 { i += 1 }
+    return i
+}
+
+// subevalvar: expand the word of ${var<op>word} and apply the operation. start is the
+// position of the word in s; str (varName: from `varStart`, -1 for none) names the variable
+// for ${var=word} and ${var?word}; strloc is where the pattern goes on the stack.
+fn subevalvar(sh: mut &core.Sh, t: &core.Tree, s: &str, start: int, varStart: int, strloc0: int,
+        startloc: int, varflags: int, flag: int): int {
+    var strloc = strloc0
+    let subtype = varflags & core.VSTYPE
+    let quotes = (flag & core.QUOTES_ESC) != 0
+    var repl = -1                 // position in s of the '/' that ends the pattern
+    // For "${v/pattern/repl}", find the delimiter before argstr() expands variable references.
+    if subtype == core.VSREPLACE || subtype == core.VSREPLACEALL {
+        var r = start
+        // The pattern can't be empty: a first slash is its first char
+        if core.at(s, r) == int('/') { r += 1 }
+        repl = -1
+        while true {
+            if core.at(s, r) == 0 { break }
+            // Skip over quoted 'str'. Example: ${var/'/'} - second / is not a separator
+            if core.at(s, r) == core.CTLQUOTEMARK {
+                r += 1
+                while core.at(s, r) != core.CTLQUOTEMARK && core.at(s, r) != 0 { r += 1 }
+            }
+            if core.at(s, r) == int('/') {
+                repl = r
+                break
+            }
+            if core.at(s, r) == core.CTLENDVAR { break }        // ${v/pattern} (no trailing /, no repl)
+            // Handle escaped slashes, e.g. "${v/\\//_}"
+            if core.at(s, r) == core.CTLESC && core.at(s, r + 1) != 0 { r += 1 }
+            r += 1
+        }
+    }
+    var argstrFlags = (flag & core.EXP_DISCARD) | core.EXP_TILDE
+    if varStart < 0 && subtype != core.VSSUBSTR {
+        // EXP_CASE keeps CTLESC's
+        argstrFlags = argstrFlags | core.EXP_CASE
+    }
+    // when a '/' ends the pattern, argstr must stop there: parse the pattern part separately
+    var p = 0
+    var slashPos = -1
+    if repl >= 0 {
+        // pattern text is s[start..repl], terminated by NUL for argstr
+        let pat = s[0..repl].clone() + "\x00"
+        argstr(sh, t, &pat, start, argstrFlags)
+        slashPos = len(sh.expdest) - strloc
+        if (flag & core.EXP_DISCARD) == 0 { stputc(sh, int('/')) }
+        // EXP_TILDE: echo "${v/x/~}" expands ~ !
+        p = argstr(sh, t, s, repl + 1, (flag & core.EXP_DISCARD) | core.EXP_TILDE)
+    } else {
+        p = argstr(sh, t, s, start, argstrFlags)
+    }
+    if (flag & core.EXP_DISCARD) != 0 { return p }
+
+    var loc = 0                    // result end (index in expdest)
+    // startp is startloc; the value is expdest[startloc .. strloc-1]
+    if subtype == core.VSASSIGN {
+        let val = expStr(sh, startloc, len(sh.expdest) - 1)
+        core.setvar0(sh, s[varStart..], &val)
+        expTrunc(sh, startloc)
+        removerecordregions(sh, startloc)
+        return p
+    }
+    if subtype == core.VSQUESTION {
+        let um = expStr(sh, startloc, len(sh.expdest) - 1)
+        varunset(sh, s, start, varStart, Some(um), varflags)
+    }
+    if subtype == core.VSSUBSTR {
+        var vstr = strloc
+        // Read POS in ${var:POS:LEN}
+        let spec = expStr(sh, strloc, len(sh.expdest) - 1)
+        var colon = core.indexOf(&spec, ':')
+        var pos = 0
+        if colon >= 0 { pos = substrAtoi(sh, spec[0..colon]) } else { pos = substrAtoi(sh, &spec) }
+        // Read LEN in ${var:POS:LEN}
+        var l = vstr - startloc - 1
+        if quotes {
+            // Adjust the length by the number of escapes
+            var ptr = startloc
+            while ptr < vstr - 1 {
+                if int(sh.expdest[ptr]) == core.CTLESC {
+                    l -= 1
+                    ptr += 1
+                }
+                ptr += 1
+            }
+        }
+        let origLen = l
+        if len(spec) > 0 && spec[0] == ':' {
+            // ${var::LEN}
+            l = substrAtoi(sh, spec[1..])
+        } else {
+            // Skip POS in ${var:POS:LEN}
+            l = origLen
+            if colon >= 0 { l = substrAtoi(sh, spec[colon + 1..]) }
+        }
+        if pos < 0 {
+            // ${VAR:$((-n)):l} starts n chars from the end
+            pos = origLen + pos
+        }
+        if pos < 0 || pos >= origLen {
+            // apart from obvious ${VAR:999999:l}, covers ${VAR:$((-9999999)):l} - result is ""
+            pos = 0
+            l = 0
+        }
+        if l < 0 {
+            // ${VAR:N:-M} sets LEN to strlen()-M
+            l = (origLen - pos) + l
+        }
+        if l < 0 || l > origLen - pos { l = origLen - pos }
+        var res: []byte = []
+        if !quotes {
+            for i in 0..l { append(mut &res, sh.expdest[startloc + pos + i]) }
+        } else {
+            var v = startloc
+            var q = pos
+            while q != 0 {
+                if int(sh.expdest[v]) == core.CTLESC { v += 1 }
+                v += 1
+                q -= 1
+            }
+            var n = l
+            while n != 0 {
+                if int(sh.expdest[v]) == core.CTLESC {
+                    append(mut &res, sh.expdest[v])
+                    v += 1
+                }
+                append(mut &res, sh.expdest[v])
+                v += 1
+                n -= 1
+            }
+        }
+        expTrunc(sh, startloc)
+        for b in res { append(mut &sh.expdest, b) }
+        removerecordregions(sh, startloc)
+        return p
+    }
+
+    // the value (escaped) and the pattern
+    let esc = bytesOf(&expStr(sh, startloc, strloc - 1))
+    var raw = esc.clone()
+    if quotes { raw = bytesOf(&rmescapes(&strFromBytes(&esc), 0)) }
+    var patRaw = ""
+    var replText = ""
+    if (subtype == core.VSREPLACE || subtype == core.VSREPLACEALL) && slashPos >= 0 {
+        // layout: pattern NUL '/' replacement NUL
+        patRaw = rmescapes(&expStr(sh, strloc, strloc + slashPos - 1), core.RMESCAPE_GLOB)
+        replText = expStr(sh, strloc + slashPos + 1, len(sh.expdest) - 1)
+    } else {
+        patRaw = rmescapes(&expStr(sh, strloc, len(sh.expdest) - 1), core.RMESCAPE_GLOB)
+    }
+    let pat = patRaw
+
+    if subtype == core.VSREPLACE || subtype == core.VSREPLACEALL {
+        // If there's no pattern to match, return the expansion unmolested
+        if len(pat) == 0 {
+            // the stack is left as it is
+            removerecordregions(sh, startloc)
+            return p
+        }
+        let firstEscaped = if len(pat) > 1 && pat[0] == '\\' { 1 } else { 0 }
+        var noMetaLen = len(pat)
+        var i = firstEscaped * 2
+        while i < len(pat) {
+            let c = pat[i]
+            if c == '*' || c == '?' || c == '[' || c == '\\' {
+                noMetaLen = 0
+                break
+            }
+            i += 1
+        }
+        var res: []byte = []
+        var idx = 0
+        var rmesc = 0               // position in raw
+        let endE = len(esc)
+        let patLit = if noMetaLen != 0 { pat[firstEscaped..].clone() } else { "" }
+        while idx <= endE {
+            var locE = -1
+            var matched = false
+            if noMetaLen == 0 {
+                // pattern has meta chars, have to glob
+                locE = scanright(&esc, idx, &raw, rmesc, &pat, quotes, true)
+                matched = locE >= 0
+            } else {
+                let n = noMetaLen - firstEscaped
+                if rmesc + n <= len(raw) && strFromBytes(&raw[rmesc..rmesc + n]) == patLit {
+                    matched = true
+                    locE = idx
+                    if !quotes {
+                        locE += n
+                    } else {
+                        var k = n
+                        while k != 0 {
+                            if locE < len(esc) && int(esc[locE]) == core.CTLESC { locE += 1 }
+                            locE += 1
+                            k -= 1
+                        }
+                    }
+                }
+            }
+            if !matched {
+                // No match, advance
+                var skip = true
+                while skip {
+                    skip = false
+                    if idx >= endE { break }
+                    append(mut &res, esc[idx])
+                    if quotes && int(esc[idx]) == core.CTLESC {
+                        idx += 1
+                        append(mut &res, esc[idx])
+                    }
+                    idx += 1
+                    rmesc += 1
+                    // Pattern is "*foo": if it does not match "long_string", it would never
+                    // match "ong_string" etc
+                    if pat[0] == '*' { skip = true }
+                }
+                if idx >= endE { break }
+                continue
+            }
+            if subtype == core.VSREPLACEALL {
+                while idx < locE {
+                    if quotes && int(esc[idx]) == core.CTLESC { idx += 1 }
+                    idx += 1
+                    rmesc += 1
+                }
+            } else {
+                idx = locE
+            }
+            for c in replText.bytes() {
+                if quotes && c == '\\' { append(mut &res, byte(core.CTLESC)) }
+                append(mut &res, c)
+            }
+            if subtype == core.VSREPLACE {
+                while idx < endE {
+                    append(mut &res, esc[idx])
+                    idx += 1
+                }
+                break
+            }
+        }
+        expTrunc(sh, startloc)
+        for b in res { append(mut &sh.expdest, b) }
+        removerecordregions(sh, startloc)
+        return p
+    }
+
+    // trims
+    let st = subtype - core.VSTRIMRIGHT
+    let zero = (st >> 1) != 0
+    let useLeft = (((st & 1) ^ (st >> 1)) != 0)
+    var found = -1
+    if useLeft {
+        found = scanleft(&esc, &raw, &pat, quotes, zero)
+    } else {
+        found = scanright(&esc, 0, &raw, 0, &pat, quotes, zero)
+    }
+    expTrunc(sh, startloc)
+    if found >= 0 {
+        if zero {
+            for k in found..len(esc) { append(mut &sh.expdest, esc[k]) }
+        } else {
+            for k in 0..found { append(mut &sh.expdest, esc[k]) }
+        }
+    } else {
+        for b in esc { append(mut &sh.expdest, b) }
+    }
+    removerecordregions(sh, startloc)
+    return p
+}
+
+// unicode_strlen: characters of a UTF-8 string (invalid bytes count one each).
+pub fn unicodeStrlen(s: &str): int {
+    var n = 0
+    var i = 0
+    while i < len(s) {
+        let c = int(s[i])
+        var k = 1
+        if c >= 0xc2 && c < 0xe0 { k = 2 } else if c >= 0xe0 && c < 0xf0 { k = 3 } else if c >= 0xf0 && c < 0xf8 { k = 4 }
+        var ok = i + k <= len(s)
+        if ok {
+            var j = 1
+            while j < k {
+                if (int(s[i + j]) & 0xc0) != 0x80 { ok = false }
+                j += 1
+            }
+        }
+        if !ok { k = 1 }
+        i += k
+        n += 1
+    }
+    return n
+}
+
+// varvalue: add the value of a specialized variable to the stack string. name is
+// "NAME=...". Returns the length, -1 for an unset variable.
+fn varvalue(sh: mut &core.Sh, name: &str, varflags: int, flags0: int, quoted: int): int {
+    var flags = flags0
+    var l = 0
+    let subtype = varflags & core.VSTYPE
+    var discard = if subtype == core.VSPLUS || subtype == core.VSLENGTH || (flags & core.EXP_DISCARD) != 0 { core.EXP_DISCARD } else { 0 }
+    if subtype == 0 {
+        if discard != 0 { return -1 }
+        ifsfree(sh)
+        core.raiseErrorSyntax(sh, "bad substitution")
+    }
+    flags = flags | core.EXP_KEEPNUL
+    if discard != 0 { flags = flags & ~core.QUOTES_ESC }
+    var sep = (flags & core.EXP_FULL) << 8
+    let c0 = core.at(name, 0)
+    var num = 0
+    var pv: Option[str] = None
+    var isNum = false
+    if c0 == int('$') {
+        num = sh.rootpid
+        isNum = true
+    } else if c0 == int('?') {
+        num = sh.exitstatus
+        isNum = true
+    } else if c0 == int('#') {
+        num = sh.shellparamNparam
+        isNum = true
+    } else if c0 == int('!') {
+        num = sh.backgndpid
+        if num == 0 { return -1 }
+        isNum = true
+    }
+    if isNum {
+        l = cvtnum(sh, num, flags)
+    } else if c0 == int('-') {
+        var i = core.NOPTS - 1
+        while i >= 0 {
+            if sh.optlist[i] != 0 && core.optletter(i) != 0 {
+                stputc(sh, core.optletter(i))
+                l += 1
+            }
+            i -= 1
+        }
+    } else if c0 == int('@') || c0 == int('*') {
+        var doParam = false
+        if c0 == int('@') && quoted != 0 && sep != 0 { doParam = true }
+        if !doParam {
+            // c is 0 or ~0 depending on whether we're doing field splitting: none if either
+            // we're quoted or sep is zero.
+            let c = if (quoted != 0) || sep == 0 { -1 } else { 0 }
+            sep = sep & ~quoted
+            if core.ifsset(sh) {
+                let ifs = core.ifsval(sh)
+                sep = sep | (c & core.at(&ifs, 0) & 0xff)
+            } else {
+                sep = sep | int(' ')
+            }
+        }
+        let sepc = sep & 0xff
+        let np = len(sh.shellparamP)
+        for k in 0..np {
+            let ps = sh.shellparamP[k].clone()
+            l += strtodest(sh, &ps, flags)
+            if k + 1 < np && sep != 0 {
+                l += 1
+                memtodest(sh, strFromBytes(&[byte(sepc)]), flags)
+            }
+        }
+    } else {
+        var val: Option[str] = None
+        if c0 >= int('0') && c0 <= int('9') {
+            let n = core.atoi(name)
+            if n < 0 || n > sh.shellparamNparam { return -1 }
+            if n != 0 { val = Some(sh.shellparamP[n - 1].clone()) } else { val = Some(sh.arg0.clone()) }
+        } else {
+            val = core.lookupvar(sh, name)
+        }
+        match &val {
+            None { return -1 }
+            Some(v) {
+                l = strtodest(sh, v, flags)
+                if subtype == core.VSLENGTH && l > 0 {
+                    // unicode support is always on
+                    expTrunc(sh, len(sh.expdest) - l)
+                    discard = 0
+                    l = unicodeStrlen(v)
+                }
+            }
+        }
+    }
+    if discard != 0 { expTrunc(sh, len(sh.expdest) - l) }
+    return l
+}
+
+// evalvar: expand a variable, and return the position of the next character.
+fn evalvar(sh: mut &core.Sh, t: &core.Tree, s: &str, p0: int, flag0: int): int {
+    var p = p0
+    var flag = flag0
+    var varflags = core.at(s, p)
+    p += 1
+    var subtype = varflags & core.VSTYPE
+    var quoted = flag & core.EXP_QUOTED
+    let var0 = p
+    let startloc = len(sh.expdest)
+    let eq = core.indexOf(s[p..], '=')
+    p = p + eq + 1
+    var varlen = 0
+    var discard = 0
+    var toRecord = false
+    while true {
+        varlen = varvalue(sh, s[var0..], varflags, flag, quoted)
+        if (varflags & core.VSNUL) != 0 { varlen -= 1 }
+        discard = if varlen < 0 { core.EXP_DISCARD } else { 0 }
+        if subtype == core.VSPLUS || subtype == 0 || subtype == core.VSMINUS {
+            if subtype == core.VSPLUS { discard = discard ^ core.EXP_DISCARD }
+            p = argstr(sh, t, s, p, flag | core.EXP_TILDE | core.EXP_WORD | (discard ^ core.EXP_DISCARD))
+            toRecord = true
+            break
+        }
+        if subtype == core.VSASSIGN || subtype == core.VSQUESTION {
+            p = subevalvar(sh, t, s, p, var0, 0, startloc, varflags, (flag & ~core.QUOTES_ESC) | (discard ^ core.EXP_DISCARD))
+            if ((flag | ~discard) & core.EXP_DISCARD) != 0 {
+                toRecord = true
+                break
+            }
+            varflags = varflags & ~core.VSNUL
+            subtype = core.VSNORMAL
+            continue
+        }
+        break
+    }
+    var reallyRecord = false
+    if !toRecord {
+        if (discard & ~flag) != 0 && sh.optlist[core.OPT_U] != 0 { varunset(sh, s, p, var0, None, 0) }
+        if subtype == core.VSLENGTH {
+            p += 1
+            if (flag & core.EXP_DISCARD) != 0 { return p }
+            cvtnum(sh, if varlen > 0 { varlen } else { 0 }, flag)
+            reallyRecord = true
+        } else if subtype != core.VSNORMAL {
+            flag = flag | discard
+            if (flag & core.EXP_DISCARD) == 0 {
+                // Terminate the string and start recording the pattern right after it
+                stputc(sh, 0)
+            }
+            let patloc = len(sh.expdest)
+            p = subevalvar(sh, t, s, p, -1, patloc, startloc, varflags, flag)
+        }
+    }
+    if !reallyRecord {
+        if ((flag | discard) & core.EXP_DISCARD) != 0 { return p }
+    }
+    if quoted != 0 {
+        quoted = if core.at(s, var0) == int('@') && sh.shellparamNparam != 0 { 1 } else { 0 }
+        if quoted == 0 { return p }
+    }
+    recordregion(sh, startloc, len(sh.expdest), quoted)
+    return p
+}
+
+// ---------------------------------------------------------------- field splitting
+
+// ifsbreakup: break the argument string into pieces based upon IFS and add the strings to
+// the argument list. The regions to search were stored by recordregion. buf holds the string
+// without its terminating NUL.
+fn ifsbreakup(sh: mut &core.Sh, buf: &[]byte, out: mut &[]str) {
+    let defifs = sc_DEFIFS()
+    var start = 0
+    let n = len(buf)
+    var nulonly = 0
+    var skipFinalCheck = false
+    if len(sh.ifsRegions) > 0 {
+        let realifs = if core.ifsset(sh) { core.ifsval(sh) } else { defifs.clone() }
+        var ifsspc = false
+        var ri = 0
+        while ri < len(sh.ifsRegions) {
+            let reg = sh.ifsRegions[ri]
+            var p = reg.begoff
+            let afternul = nulonly
+            nulonly = reg.nulonly
+            let ifs = if nulonly != 0 { "".clone() } else { realifs.clone() }
+            ifsspc = false
+            while p < reg.endoff {
+                var q = p
+                if p < n && int(buf[p]) == core.CTLESC { p += 1 }
+                let cb = if p < n { int(buf[p]) } else { 0 }
+                if !core.hasByte(&ifs, cb) {
+                    p += 1
+                    continue
+                }
+                if afternul == 0 && nulonly == 0 { ifsspc = core.hasByte(&defifs, cb) }
+                // Ignore IFS whitespace at start
+                if q == start && ifsspc {
+                    p += 1
+                    start = p
+                    continue
+                }
+                append(mut &out, strFromBytes(&buf[start..q]))
+                p += 1
+                if nulonly == 0 {
+                    while true {
+                        if p >= reg.endoff { break }
+                        q = p
+                        if p < n && int(buf[p]) == core.CTLESC { p += 1 }
+                        let c2 = if p < n { int(buf[p]) } else { 0 }
+                        if !core.hasByte(&ifs, c2) {
+                            p = q
+                            break
+                        }
+                        if !core.hasByte(&defifs, c2) {
+                            if ifsspc {
+                                p += 1
+                                ifsspc = false
+                            } else {
+                                p = q
+                                break
+                            }
+                        } else {
+                            p += 1
+                        }
+                    }
+                }
+                start = p
+            }
+            ri += 1
+        }
+        if nulonly != 0 { skipFinalCheck = true }
+    }
+    if !skipFinalCheck {
+        if start >= n { return }
+    }
+    append(mut &out, strFromBytes(&buf[start..n]))
+}
+
+fn sc_DEFIFS(): str { return " \t\n" }
+
+// ---------------------------------------------------------------- file name expansion
+
+// hasmeta: avoid glob for words like "echo".
+fn hasmeta(p: &str): bool {
+    var i = 0
+    while i < len(p) {
+        let c = int(p[i])
+        if c == int('*') || c == int('?') || c == int('[') || c == int('\\') || c == core.CTLQUOTEMARK || c == core.CTLESC {
+            if c == core.CTLQUOTEMARK {
+                while true {
+                    i += 1
+                    if i >= len(p) { return false }
+                    if int(p[i]) == core.CTLQUOTEMARK { break }
+                    if int(p[i]) == core.CTLESC { i += 1 }
+                    if i >= len(p) { return false }       // huh?
+                }
+            } else if c == int('\\') || c == core.CTLESC {
+                i += 1
+                if i >= len(p) { return false }
+            } else if c == int('[') {
+                if core.indexOf(p[i + 1..], ']') < 0 {
+                    // It's not a properly closed [] pattern, but other metas may follow.
+                } else {
+                    return true
+                }
+            } else {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+// expmeta: do metacharacter (i.e. *, ?, [...]) expansion. expdir is the directory prefix
+// already matched; name the pattern still to match.
+fn expmeta(sh: mut &core.Sh, expdir: &str, name: &str, out: mut &[]str) {
+    var metaflag = false
+    var start = 0
+    var p = 0
+    var esc = 0
+    while true {
+        esc = 0
+        if p >= len(name) { break }
+        let c = name[p]
+        if c == '*' || c == '?' {
+            metaflag = true
+        } else if c == '[' {
+            var q = p + 1
+            if core.at(name, q) == int('!') { q += 1 }
+            while true {
+                if core.at(name, q) == int('\\') { q += 1 }
+                if core.at(name, q) == int('/') || core.at(name, q) == 0 { break }
+                q += 1
+                if core.at(name, q) == int(']') {
+                    metaflag = true
+                    break
+                }
+            }
+        } else {
+            if c == '\\' && p + 1 < len(name) { esc += 1 }
+            if core.at(name, p + esc) == int('/') {
+                if metaflag { break }
+                start = p + esc + 1
+            }
+        }
+        p += esc + 1
+    }
+    if !metaflag {
+        // we've reached the end of the file name
+        if len(expdir) == 0 { return }
+        var full = expdir.clone()
+        var i = 0
+        while i < len(name) {
+            if name[i] == '\\' && i + 1 < len(name) { i += 1 }
+            full.addByte(name[i])
+            i += 1
+        }
+        if sys.lstat(&full).isSome() { append(mut &out, full) }
+        return
+    }
+    let endname = p
+    var dir = expdir.clone()
+    var i = 0
+    while i < start {
+        if name[i] == '\\' && i + 1 < len(name) { i += 1 }
+        dir.addByte(name[i])
+        i += 1
+    }
+    let cp = if len(dir) == 0 { "." } else { dir.clone() }
+    let ents = match sys.readdirAll(&cp) {
+        Some(e) { e }
+        None { return }
+    }
+    var atend = false
+    var rest = ""
+    var comp = ""
+    if endname >= len(name) {
+        atend = true
+        comp = name[start..].clone()
+    } else {
+        comp = name[start..endname].clone()
+        rest = name[endname + esc + 1..].clone()
+    }
+    var matchdot = false
+    var pp = 0
+    if core.at(&comp, pp) == int('\\') { pp += 1 }
+    if core.at(&comp, pp) == int('.') { matchdot = true }
+    for e in ents {
+        if core.pendingInt() != 0 { break }
+        if len(e.name) > 0 && e.name[0] == '.' && !matchdot { continue }
+        if pmatch(&comp, &e.name) {
+            if atend {
+                append(mut &out, dir.clone() + e.name)
+            } else {
+                expmeta(sh, &(dir.clone() + e.name + "/"), &rest, mut &out)
+            }
+        }
+    }
+}
+
+// msort: merge sort of strings by strcmp.
+fn msort(a: []str): []str {
+    if len(a) <= 1 { return a }
+    let half = len(a) / 2
+    var l: []str = []
+    var r: []str = []
+    var i = 0
+    for x in a {
+        if i < half { append(mut &l, x.clone()) } else { append(mut &r, x.clone()) }
+        i += 1
+    }
+    let ls = msort(l)
+    let rs = msort(r)
+    var out: []str = []
+    var li = 0
+    var ri = 0
+    while li < len(ls) && ri < len(rs) {
+        if rs[ri].cmp(ls[li]) < 0 {
+            append(mut &out, rs[ri].clone())
+            ri += 1
+        } else {
+            append(mut &out, ls[li].clone())
+            li += 1
+        }
+    }
+    while li < len(ls) {
+        append(mut &out, ls[li].clone())
+        li += 1
+    }
+    while ri < len(rs) {
+        append(mut &out, rs[ri].clone())
+        ri += 1
+    }
+    return out
+}
+
+// expandmeta: file name expansion of the words of str, appended to out.
+fn expandmeta(sh: mut &core.Sh, words: &[]str, out: mut &[]str) {
+    for w in words {
+        var nometa = sh.optlist[core.OPT_F] != 0
+        if !nometa && !hasmeta(w) { nometa = true }
+        if !nometa {
+            core.intOff(sh)
+            let p = preglob(w)
+            var found: []str = []
+            expmeta(sh, "", &p, mut &found)
+            core.intOn(sh)
+            if len(found) == 0 {
+                nometa = true
+            } else {
+                for f in msort(found) { append(mut &out, f) }
+            }
+        }
+        if nometa { append(mut &out, rmescapes(w, 0)) }
+    }
+}
+
+// ---------------------------------------------------------------- expandarg
+
+// The C string of a stack string: up to the first NUL.
+fn cstrOf(b: &[]byte): []byte {
+    var out: []byte = []
+    for c in b {
+        if int(c) == 0 { break }
+        append(mut &out, c)
+    }
+    return out
+}
+
+// expandarg: perform variable substitution and command substitution on an argument, placing
+// the resulting list of arguments in arglist. If EXP_FULL is true, perform splitting and file
+// name expansion.
+pub fn expandarg(sh: mut &core.Sh, t: &core.Tree, arg: int, arglist: mut &[]str, flag: int) {
+    sh.argbackq = t.nodes[arg].ch1
+    sh.expdest = []
+    let text = t.nodes[arg].text.clone()
+    argstr(sh, t, &text, 0, flag)
+    var res: []str = []
+    var p = sh.expdest.clone()
+    if len(p) > 0 && int(p[len(p) - 1]) == 0 { pop(mut &p) }
+    if (flag & core.EXP_FULL) != 0 {
+        var pieces: []str = []
+        ifsbreakup(sh, &p, mut &pieces)
+        expandmeta(sh, &pieces, mut &res)
+    } else {
+        append(mut &res, strFromBytes(&cstrOf(&p)))
+    }
+    for r in res { append(mut &arglist, r) }
+    ifsfree(sh)
+}
+
+// expandhere: expand shell variables and backquotes inside a here document; the expansion
+// is returned.
+pub fn expandhere(sh: mut &core.Sh, t: &core.Tree, arg: int): str {
+    sh.argbackq = t.nodes[arg].ch1
+    sh.expdest = []
+    let text = t.nodes[arg].text.clone()
+    argstr(sh, t, &text, 0, core.EXP_QUOTED)
+    let p = cstrOf(&sh.expdest)
+    ifsfree(sh)
+    return strFromBytes(&p)
+}

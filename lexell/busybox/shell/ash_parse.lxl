@@ -1,0 +1,1670 @@
+// ash_parse: the parser input routines and the shell parser of ash.c ("Shell parser",
+// pushstring ... setinputstring, expandstr). The parse tree is built in sh.ptree: nodes are
+// indices (0 is NULL, NODE_EOF is -1). The input is a stack of parse files: sh.pf is the
+// current one, sh.pfStack the files below it.
+
+import "../libbb/bb"
+import "../libbb/endofname" as ct
+import "../libbb/errnoset"
+import "../libbb/sys"
+import "./ash_core" as core
+import "./ash_expand" as expand
+import "./ash_jobs" as jobs
+import "../libbb/xio"
+
+extern "c" fn cSetjmp(env: ptr): i32 as "_setjmp"
+
+// tokens
+pub const TEOF: int = 0
+pub const TNL: int = 1
+pub const TREDIR: int = 2
+pub const TWORD: int = 3
+pub const TSEMI: int = 4
+pub const TBACKGND: int = 5
+pub const TAND: int = 6
+pub const TOR: int = 7
+pub const TPIPE: int = 8
+pub const TLP: int = 9
+pub const TRP: int = 10
+pub const TENDCASE: int = 11
+pub const TENDBQUOTE: int = 12
+pub const TNOT: int = 13
+pub const TCASE: int = 14
+pub const TDO: int = 15
+pub const TDONE: int = 16
+pub const TELIF: int = 17
+pub const TELSE: int = 18
+pub const TESAC: int = 19
+pub const TFI: int = 20
+pub const TFOR: int = 21
+pub const TFUNCTION: int = 22
+pub const TIF: int = 23
+pub const TIN: int = 24
+pub const TTHEN: int = 25
+pub const TUNTIL: int = 26
+pub const TWHILE: int = 27
+pub const TBEGIN: int = 28
+pub const TEND: int = 29
+
+const TOKNAMES: []str = ["end of file", "newline", "redirection", "word", ";", "&", "&&", "||", "|", "(", ")",
+    ";;", "`", "!", "case", "do", "done", "elif", "else", "esac", "fi", "for", "function", "if", "in", "then",
+    "until", "while", "{", "}"]
+const KWDOFFSET: int = 13
+
+// values of checkkwd
+pub const CHKALIAS: int = 0x1
+pub const CHKKWD: int = 0x2
+pub const CHKNL: int = 0x4
+pub const CHKEOFMARK: int = 0x8
+
+pub const INPUT_PUSH_FILE: int = 1
+pub const INPUT_NOFILE_OK: int = 2
+
+fn tokname(tok: int): str {
+    if tok < TSEMI { return TOKNAMES[tok].clone() }
+    return "\"" + TOKNAMES[tok] + "\""
+}
+
+// ---------------------------------------------------------------- prompts
+
+// setprompt_if: called by editline -- any expansions to the prompt should be added here.
+pub fn setprompt_if(sh: mut &core.Sh, doSet: int, whichprompt: int) {
+    if doSet == 0 { return }
+    sh.needprompt = 0
+    var prompt = ""
+    if whichprompt == 1 {
+        prompt = core.ps1val(sh)
+    } else if whichprompt == 2 {
+        prompt = core.ps2val(sh)
+    }
+    let e = expandstr(sh, &prompt, core.PSSYNTAX)
+    core.putprompt(sh, e)
+}
+
+// ---------------------------------------------------------------- input: strings pushed back
+
+// pushstring: push a string back onto the input at this current parsefile level. We handle
+// aliases this way.
+pub fn pushstring(sh: mut &core.Sh, s: &str, ap: int) {
+    core.intOff(sh)
+    var nb: []byte = []
+    for c in s.bytes() { append(mut &nb, c) }
+    let sp = core.StrPush{prevBuf: replace(mut &sh.pf.buf, nb), prevPos: sh.pf.pos, prevLeftInLine: sh.pf.leftInLine,
+        ap: ap, unget: sh.pf.unget, lastc0: sh.pf.lastc0, lastc1: sh.pf.lastc1}
+    append(mut &sh.pf.strpush, sp)
+    if ap >= 0 { sh.aliases[ap].flag = sh.aliases[ap].flag | core.ALIASINUSE }
+    sh.pf.pos = 0
+    sh.pf.leftInLine = len(s)
+    sh.pf.unget = 0
+    core.intOn(sh)
+}
+
+fn popstring(sh: mut &core.Sh) {
+    core.intOff(sh)
+    let sp = pop(mut &sh.pf.strpush)
+    if sp.ap >= 0 {
+        if sh.pf.pos > 0 && (sh.pf.buf[sh.pf.pos - 1] == ' ' || sh.pf.buf[sh.pf.pos - 1] == '\t') {
+            sh.checkkwd = sh.checkkwd | CHKALIAS
+        }
+        append(mut &sh.pf.spfree, sp.ap)
+    }
+    sh.pf.buf = sp.prevBuf.clone()
+    sh.pf.pos = sp.prevPos
+    sh.pf.leftInLine = sp.prevLeftInLine
+    sh.pf.unget = sp.unget
+    sh.pf.lastc0 = sp.lastc0
+    sh.pf.lastc1 = sp.lastc1
+    core.intOn(sh)
+}
+
+fn freestrings(sh: mut &core.Sh) {
+    core.intOff(sh)
+    while len(sh.pf.spfree) > 0 {
+        let ap = pop(mut &sh.pf.spfree)
+        sh.aliases[ap].flag = sh.aliases[ap].flag & ~core.ALIASINUSE
+        if (sh.aliases[ap].flag & core.ALIASDEAD) != 0 {
+            let nm = sh.aliases[ap].name.clone()
+            core.unalias(sh, &nm)
+        }
+    }
+    core.intOn(sh)
+}
+
+// ---------------------------------------------------------------- input: reading
+
+// reading from the terminal: a hook filled in by the interactive part
+fn readTty(sh: mut &core.Sh, buf: mut &[]byte): int {
+    let rl = sh.hooks.readline
+    return rl(sh, mut &buf)
+}
+
+// nonblock_immune_read into the parse file's buffer
+fn readFdInto(sh: mut &core.Sh, fd: int, buf: mut &[]byte): int {
+    var tmp = array(core.IBUFSIZ, byte(0))
+    var nr = 0
+    while true {
+        nr = sys.read(fd, mut &tmp, core.IBUFSIZ - 1)
+        if nr < 0 {
+            let e = sys.errno()
+            if e == sys.EAGAIN {
+                sys.poll1(fd, 1, -1)
+                continue
+            }
+        }
+        break
+    }
+    while len(buf) > 0 { pop(mut &buf) }
+    if nr > 0 {
+        for i in 0..nr { append(mut &buf, tmp[i]) }
+    }
+    return nr
+}
+
+// preadfd: read more input into the buffer; returns the byte count (<= 0: EOF or error).
+fn preadfd(sh: mut &core.Sh): int {
+    var nr = 0
+    sh.pf.pos = 0
+    var nb: []byte = []
+    if sh.optlist[core.OPT_I] == 0 || sh.pf.pfFd != 0 {
+        nr = readFdInto(sh, sh.pf.pfFd, mut &nb)
+    } else {
+        nr = readTty(sh, mut &nb)
+    }
+    sh.pf.buf = nb
+    return nr
+}
+
+// pgetc_debug etc.: preadbuffer refills the buffer and returns the next input character:
+// 1) If we are reading from a string we can't refill the buffer, return EOF.
+// 2) If there is more stuff in this buffer, use it else call read to fill it.
+// 3) Process input up to the next newline, deleting nul characters.
+fn preadbuffer(sh: mut &core.Sh): int {
+    if !sh.pf.hasBuf { return core.PEOF }
+    var more = sh.pf.leftInBuffer
+    if more <= 0 {
+        core.flushStdoutStderr()
+        while true {
+            more = preadfd(sh)
+            if more <= 0 {
+                sh.pf.leftInBuffer = 0
+                sh.pf.leftInLine = 0
+                return core.PEOF
+            }
+            // Find out where's the end of line.
+            var q = sh.pf.pos
+            var gotLine = false
+            var again = false
+            while true {
+                more -= 1
+                let c = sh.pf.buf[q]
+                if c == byte(0) {
+                    // NUL chars are deleted
+                    var k = q
+                    while k + 1 < len(sh.pf.buf) {
+                        sh.pf.buf[k] = sh.pf.buf[k + 1]
+                        k += 1
+                    }
+                    pop(mut &sh.pf.buf)
+                } else {
+                    q += 1
+                    if c == '\n' {
+                        sh.pf.leftInLine = q - sh.pf.pos - 1
+                        gotLine = true
+                        break
+                    }
+                }
+                if more <= 0 {
+                    sh.pf.leftInLine = q - sh.pf.pos - 1
+                    if sh.pf.leftInLine < 0 { again = true }
+                    break
+                }
+            }
+            if again { continue }
+            sh.pf.leftInBuffer = more
+            if sh.optlist[core.OPT_V] != 0 { core.out2str(strFromBytes(&sh.pf.buf[sh.pf.pos..q])) }
+            let r = int(sh.pf.buf[sh.pf.pos])
+            sh.pf.pos += 1
+            return r
+        }
+    }
+    // there is more in the buffer: find the end of the next line
+    var q = sh.pf.pos
+    while true {
+        more -= 1
+        let c = sh.pf.buf[q]
+        if c == byte(0) {
+            var k = q
+            while k + 1 < len(sh.pf.buf) {
+                sh.pf.buf[k] = sh.pf.buf[k + 1]
+                k += 1
+            }
+            pop(mut &sh.pf.buf)
+        } else {
+            q += 1
+            if c == '\n' {
+                sh.pf.leftInLine = q - sh.pf.pos - 1
+                break
+            }
+        }
+        if more <= 0 {
+            sh.pf.leftInLine = q - sh.pf.pos - 1
+            if sh.pf.leftInLine < 0 {
+                // all NULs: read more
+                sh.pf.leftInBuffer = 0
+                return preadbuffer(sh)
+            }
+            break
+        }
+    }
+    sh.pf.leftInBuffer = more
+    if sh.optlist[core.OPT_V] != 0 { core.out2str(strFromBytes(&sh.pf.buf[sh.pf.pos..q])) }
+    let r = int(sh.pf.buf[sh.pf.pos])
+    sh.pf.pos += 1
+    return r
+}
+
+pub fn nlprompt(sh: mut &core.Sh) {
+    if sh.trapDepth == 0 { sh.pf.linno += 1 }
+    setprompt_if(sh, sh.doprompt, 2)
+}
+
+pub fn nlnoprompt(sh: mut &core.Sh) {
+    if sh.trapDepth == 0 { sh.pf.linno += 1 }
+    sh.needprompt = sh.doprompt
+}
+
+fn rawpgetc(sh: mut &core.Sh): int {
+    if sh.pf.unget > 0 {
+        sh.pf.unget -= 1
+        return if sh.pf.unget == 0 { sh.pf.lastc0 } else { sh.pf.lastc1 }
+    }
+    var c = 0
+    sh.pf.leftInLine -= 1
+    if sh.pf.leftInLine >= 0 {
+        c = int(sh.pf.buf[sh.pf.pos])
+        sh.pf.pos += 1
+    } else {
+        if len(sh.pf.strpush) > 0 {
+            popstring(sh)
+            return rawpgetc(sh)
+        }
+        c = preadbuffer(sh)
+    }
+    sh.pf.lastc1 = sh.pf.lastc0
+    sh.pf.lastc0 = c
+    return c
+}
+
+// pgetc: read a character from the script, returning PEOF on end of file. Nul characters in
+// the input are silently discarded.
+pub fn pgetc(sh: mut &core.Sh): int {
+    if len(sh.pf.spfree) > 0 { freestrings(sh) }
+    return rawpgetc(sh)
+}
+
+// pungetc: undo a call to pgetc. Only two characters may be pushed back. PEOF may be pushed back.
+pub fn pungetc(sh: mut &core.Sh) { sh.pf.unget += 1 }
+
+// pgetc_eatbnl: this one eats backslash+newline.
+pub fn pgetc_eatbnl(sh: mut &core.Sh): int {
+    var c = 0
+    while true {
+        c = pgetc(sh)
+        if c != int('\\') { break }
+        if pgetc(sh) != int('\n') {
+            pungetc(sh)
+            break
+        }
+        nlprompt(sh)
+    }
+    return c
+}
+
+// ---------------------------------------------------------------- the stack of input files
+
+// pushfile: to handle the "." command, a stack of input files is used.
+pub fn pushfile(sh: mut &core.Sh) {
+    let cur = replace(mut &sh.pf, core.newParseFile())
+    append(mut &sh.pfStack, cur)
+}
+
+pub fn popfile(sh: mut &core.Sh) {
+    if len(sh.pfStack) == 0 { return }
+    core.intOff(sh)
+    if sh.pf.pfFd >= 0 { sys.close(sh.pf.pfFd) }
+    if len(sh.pf.spfree) > 0 { freestrings(sh) }
+    while len(sh.pf.strpush) > 0 {
+        popstring(sh)
+        freestrings(sh)
+    }
+    sh.pf = pop(mut &sh.pfStack)
+    core.intOn(sh)
+}
+
+// unwindfiles: pop files until only depth remain.
+pub fn unwindfiles(sh: mut &core.Sh, depth: int) {
+    while len(sh.pfStack) > depth { popfile(sh) }
+}
+
+pub fn popallfiles(sh: mut &core.Sh) { unwindfiles(sh, 0) }
+
+// closescript: close the file(s) that the shell is reading commands from. Called after a
+// fork is done.
+pub fn closescript(sh: mut &core.Sh) {
+    popallfiles(sh)
+    if sh.pf.pfFd > 0 {
+        sys.close(sh.pf.pfFd)
+        sh.pf.pfFd = 0
+    }
+}
+
+// setinputfd: like setinputfile, but takes an open file descriptor. Call this with interrupts off.
+pub fn setinputfd(sh: mut &core.Sh, fd: int, push: bool) {
+    if push {
+        pushfile(sh)
+        sh.pf.hasBuf = false
+    }
+    sh.pf.pfFd = fd
+    if !sh.pf.hasBuf {
+        sh.pf.hasBuf = true
+        sh.pf.buf = []
+    }
+    sh.pf.leftInBuffer = 0
+    sh.pf.leftInLine = 0
+    sh.pf.linno = 1
+}
+
+// savefd: move a descriptor above 10 (the shell's own).
+pub fn savefd(sh: mut &core.Sh, from: int): int {
+    let newfd = sys.fcntl(from, 1030, 10)         // F_DUPFD_CLOEXEC
+    if newfd < 0 {
+        if sys.errno() == 9 {                     // EBADF
+            return from
+        }
+        // if errno == EMFILE: fall through to using from
+        core.ashMsgAndRaisePerror(sh, "dup")
+    }
+    sys.close(from)
+    return newfd
+}
+
+// setinputfile: set the input to take input from a file. If push is set, push the old input
+// onto the stack first.
+pub fn setinputfile(sh: mut &core.Sh, fname: &str, flags: int): int {
+    core.intOff(sh)
+    var fd = core.shOpen(sh, fname, sys.O_RDONLY, (flags & INPUT_NOFILE_OK) != 0)
+    if fd >= 0 {
+        if fd < 10 { fd = savefd(sh, fd) }
+        setinputfd(sh, fd, (flags & INPUT_PUSH_FILE) != 0)
+    }
+    core.intOn(sh)
+    return fd
+}
+
+// setinputstring: like setinputfile, but takes input from a string.
+pub fn setinputstring(sh: mut &core.Sh, s: &str) {
+    core.intOff(sh)
+    pushfile(sh)
+    var nb: []byte = []
+    for c in s.bytes() { append(mut &nb, c) }
+    sh.pf.buf = nb
+    sh.pf.pos = 0
+    sh.pf.leftInLine = len(s)
+    sh.pf.hasBuf = false
+    sh.pf.linno = sh.lineno
+    core.intOn(sh)
+}
+
+// ---------------------------------------------------------------- the parser
+
+fn nn(sh: mut &core.Sh, ty: int): int { return sh.ptree.add(core.newNode(ty)) }
+
+fn raiseErrorUnexpectedSyntax(sh: mut &core.Sh, token: int): never {
+    var msg = "unexpected " + tokname(sh.lasttoken)
+    if token >= 0 { msg += " (expecting " + tokname(token) + ")" }
+    core.raiseErrorSyntax(sh, msg)
+}
+
+fn goodname(p: &str): bool { return ct.endofname(p, 0) == len(p) }
+
+fn isassignment(p: &str): bool {
+    let q = ct.endofname(p, 0)
+    if q == 0 { return false }
+    return core.at(p, q) == int('=')
+}
+
+// tokendlist: tokens that mark the end of a list
+fn isEndlistToken(tok: int): bool {
+    return tok == TEOF || tok == TRP || tok == TENDCASE || tok == TENDBQUOTE || tok == TDO || tok == TDONE || tok == TELIF || tok == TELSE || tok == TESAC || tok == TFI || tok == TTHEN || tok == TEND
+}
+
+// list: parse a list of commands; nlflag 0 for a list ended by TNL, 1 for a list at the top
+// (also returns NODE_EOF), 2 for a command list inside something (stops at the end tokens).
+fn list(sh: mut &core.Sh, nlflag0: int): int {
+    var nlflag = nlflag0
+    let chknl = if (nlflag & 1) != 0 { 0 } else { CHKNL }
+    var n1 = 0
+    while true {
+        sh.checkkwd = chknl | CHKKWD | CHKALIAS
+        var tok = readtoken(sh)
+        if tok == TNL {
+            parseheredoc(sh)
+            return n1
+        }
+        if tok == TEOF {
+            if n1 == 0 && chknl == 0 { n1 = core.NODE_EOF }
+            parseheredoc(sh)
+            sh.tokpushback += 1
+            sh.lasttoken = TEOF
+            return n1
+        }
+        sh.tokpushback += 1
+        if nlflag == 2 && isEndlistToken(tok) { return n1 }
+        nlflag = nlflag | 2
+
+        var n2 = andor(sh)
+        tok = readtoken(sh)
+        if tok == TBACKGND {
+            if sh.ptree.nodes[n2].ty == core.NPIPE {
+                sh.ptree.nodes[n2].dupfd = 1
+            } else {
+                if sh.ptree.nodes[n2].ty != core.NREDIR {
+                    let n3 = nn(sh, core.NREDIR)
+                    sh.ptree.nodes[n3].ch1 = n2
+                    n2 = n3
+                }
+                sh.ptree.nodes[n2].ty = core.NBACKGND
+            }
+        }
+        if n1 == 0 {
+            n1 = n2
+        } else {
+            let n3 = nn(sh, core.NSEMI)
+            sh.ptree.nodes[n3].ch1 = n1
+            sh.ptree.nodes[n3].ch2 = n2
+            n1 = n3
+        }
+        if tok == TEOF {
+            parseheredoc(sh)
+            sh.tokpushback += 1
+            sh.lasttoken = TEOF
+            return n1
+        } else if tok == TNL {
+            sh.tokpushback = 1
+        } else if tok == TBACKGND || tok == TSEMI {
+        } else {
+            if chknl == 0 { raiseErrorUnexpectedSyntax(sh, -1) }
+            sh.tokpushback = 1
+            return n1
+        }
+    }
+    return n1
+}
+
+fn andor(sh: mut &core.Sh): int {
+    var n1 = pipeline(sh)
+    while true {
+        var t = readtoken(sh)
+        if t == TAND {
+            t = core.NAND
+        } else if t == TOR {
+            t = core.NOR
+        } else {
+            sh.tokpushback = 1
+            return n1
+        }
+        sh.checkkwd = CHKNL | CHKKWD | CHKALIAS
+        let n2 = pipeline(sh)
+        let n3 = nn(sh, t)
+        sh.ptree.nodes[n3].ch1 = n1
+        sh.ptree.nodes[n3].ch2 = n2
+        n1 = n3
+    }
+    return n1
+}
+
+fn pipeline(sh: mut &core.Sh): int {
+    var negate = false
+    // At least bash 5.2.15 allows multiple negations
+    while readtoken(sh) == TNOT {
+        negate = !negate
+        sh.checkkwd = CHKKWD | CHKALIAS
+    }
+    sh.tokpushback = 1
+    var n1 = parse_command(sh)
+    if readtoken(sh) == TPIPE {
+        let pipenode = nn(sh, core.NPIPE)
+        var lp = nn(sh, core.NLIST)
+        sh.ptree.nodes[pipenode].ch1 = lp
+        sh.ptree.nodes[lp].ch1 = n1
+        while true {
+            let prev = lp
+            lp = nn(sh, core.NLIST)
+            sh.checkkwd = CHKNL | CHKKWD | CHKALIAS
+            let c = parse_command(sh)
+            sh.ptree.nodes[lp].ch1 = c
+            sh.ptree.nodes[prev].next = lp
+            if readtoken(sh) != TPIPE { break }
+        }
+        n1 = pipenode
+    }
+    sh.tokpushback = 1
+    if negate {
+        let n2 = nn(sh, core.NNOT)
+        sh.ptree.nodes[n2].ch1 = n1
+        return n2
+    }
+    return n1
+}
+
+fn makename(sh: mut &core.Sh): int {
+    let n = nn(sh, core.NARG)
+    sh.ptree.nodes[n].text = sh.wordtext.clone()
+    sh.ptree.nodes[n].ch1 = sh.backquotelist
+    return n
+}
+
+fn fixredir(sh: mut &core.Sh, n: int, text: &str, err: bool) {
+    if !err { sh.ptree.nodes[n].ch1 = 0 }
+    if text == "-" {
+        sh.ptree.nodes[n].dupfd = -1
+        return
+    }
+    // bb_strtou(text, NULL, 10): all digits, fits in int
+    var ok = len(text) > 0
+    var fd = 0
+    for b in text.bytes() {
+        if !ct.isDigit(b) { ok = false; break }
+        fd = fd * 10 + (int(b) - int('0'))
+        if fd > 0x7fffffff { ok = false; break }
+    }
+    if ok && fd >= 0 {
+        sh.ptree.nodes[n].dupfd = fd
+    } else {
+        if err { core.ashMsgAndRaiseError(sh, "bad fd number") }
+        sh.ptree.nodes[n].ch1 = makename(sh)
+    }
+}
+
+fn parsefname(sh: mut &core.Sh) {
+    let n = sh.redirnode
+    if sh.ptree.nodes[n].ty == core.NHERE { sh.checkkwd = CHKEOFMARK }
+    if readtoken(sh) != TWORD { raiseErrorUnexpectedSyntax(sh, -1) }
+    if sh.ptree.nodes[n].ty == core.NHERE {
+        if sh.quoteflag == 0 { sh.ptree.nodes[n].ty = core.NXHERE }
+        sh.wordtext = expand.rmescapes(&sh.wordtext, 0)
+        var here = sh.hdCur.clone()
+        here.eofmark = sh.wordtext.clone()
+        append(mut &sh.hdList, here)
+    } else if sh.ptree.nodes[n].ty == core.NTOFD || sh.ptree.nodes[n].ty == core.NFROMFD {
+        let wt = sh.wordtext.clone()
+        fixredir(sh, n, &wt, false)
+    } else {
+        sh.ptree.nodes[n].ch1 = makename(sh)
+    }
+}
+
+pub type Chain = value record { pub head: int; pub tail: int }
+
+// Appends node x to a chain of nodes linked by next.
+fn chainAdd(sh: mut &core.Sh, ch: mut &Chain, x: int) {
+    if ch.head == 0 { ch.head = x } else { sh.ptree.nodes[ch.tail].next = x }
+    ch.tail = x
+}
+
+fn simplecmd(sh: mut &core.Sh): int {
+    var args = Chain{head: 0, tail: 0}
+    var vars = Chain{head: 0, tail: 0}
+    var redir = Chain{head: 0, tail: 0}
+    var n = 0
+    var savecheckkwd = CHKALIAS
+    let savelinno = sh.pf.linno
+    var doubleBrackets = false
+    var functionFlag = false
+    while true {
+        sh.checkkwd = savecheckkwd
+        var t = readtoken(sh)
+        var doFunc = false
+        if t == TFUNCTION {
+            if readtoken(sh) != TWORD { raiseErrorUnexpectedSyntax(sh, TWORD) }
+            sh.tokpushback = 1
+            functionFlag = true
+            continue
+        }
+        if t == TAND || t == TOR {
+            if !doubleBrackets {
+                sh.tokpushback = 1
+                break
+            }
+            // pass "&&" or "||" to [[ ]] as literal args
+            sh.wordtext = if t == TAND { "&&" } else { "||" }
+            t = TWORD
+        }
+        if t == TWORD {
+            n = nn(sh, core.NARG)
+            sh.ptree.nodes[n].text = sh.wordtext.clone()
+            if sh.wordtext == "[[" {
+                doubleBrackets = true
+            } else if sh.wordtext == "]]" {
+                doubleBrackets = false
+            }
+            sh.ptree.nodes[n].ch1 = sh.backquotelist
+            let wt = sh.wordtext.clone()
+            if savecheckkwd != 0 && isassignment(&wt) {
+                chainAdd(sh, mut &vars, n)
+            } else {
+                chainAdd(sh, mut &args, n)
+                savecheckkwd = 0
+            }
+            if functionFlag {
+                sh.checkkwd = CHKNL | CHKKWD
+                t = readtoken(sh)
+                sh.tokpushback = 1
+                if t == TBEGIN || t == TIF || t == TCASE || t == TUNTIL || t == TWHILE || t == TFOR {
+                    doFunc = true
+                } else if t == TLP {
+                    functionFlag = false
+                } else if t == TWORD && sh.wordtext == "[[" {
+                    doFunc = true
+                } else {
+                    raiseErrorUnexpectedSyntax(sh, -1)
+                }
+            }
+            if !doFunc { continue }
+        } else if t == TREDIR {
+            n = sh.redirnode
+            chainAdd(sh, mut &redir, n)
+            parsefname(sh)           // read name of redirection file
+            continue
+        } else if t != TLP {
+            sh.tokpushback = 1
+            break
+        }
+        // TLP (or a function definition with a body)
+        if args.head != 0 && args.head == args.tail && vars.head == 0 && redir.head == 0 {
+            // We have a function
+            if !functionFlag && readtoken(sh) != TRP { raiseErrorUnexpectedSyntax(sh, TRP) }
+            sh.ptree.nodes[n].ty = core.NDEFUN
+            sh.checkkwd = CHKNL | CHKKWD | CHKALIAS
+            sh.ptree.nodes[n].linno = sh.pf.linno
+            sh.ptree.nodes[n].ch1 = parse_command(sh)
+            return n
+        }
+        functionFlag = false
+        sh.tokpushback = 1
+        break
+    }
+    n = nn(sh, core.NCMD)
+    sh.ptree.nodes[n].linno = savelinno
+    sh.ptree.nodes[n].ch2 = args.head
+    sh.ptree.nodes[n].ch1 = vars.head
+    sh.ptree.nodes[n].ch3 = redir.head
+    return n
+}
+
+fn parse_command(sh: mut &core.Sh): int {
+    var n1 = 0
+    var n2 = 0
+    var redir = Chain{head: 0, tail: 0}
+    let savelinno = sh.pf.linno
+    var t = 0
+    let tk = readtoken(sh)
+    var gotoRedir = false
+    if tk == TIF {
+        n1 = nn(sh, core.NIF)
+        sh.ptree.nodes[n1].ch1 = list(sh, 0)
+        if readtoken(sh) != TTHEN { raiseErrorUnexpectedSyntax(sh, TTHEN) }
+        sh.ptree.nodes[n1].ch2 = list(sh, 0)
+        n2 = n1
+        while readtoken(sh) == TELIF {
+            let e = nn(sh, core.NIF)
+            sh.ptree.nodes[n2].ch3 = e
+            n2 = e
+            sh.ptree.nodes[n2].ch1 = list(sh, 0)
+            if readtoken(sh) != TTHEN { raiseErrorUnexpectedSyntax(sh, TTHEN) }
+            sh.ptree.nodes[n2].ch2 = list(sh, 0)
+        }
+        if sh.lasttoken == TELSE {
+            sh.ptree.nodes[n2].ch3 = list(sh, 0)
+        } else {
+            sh.ptree.nodes[n2].ch3 = 0
+            sh.tokpushback = 1
+        }
+        t = TFI
+    } else if tk == TWHILE || tk == TUNTIL {
+        n1 = nn(sh, if sh.lasttoken == TWHILE { core.NWHILE } else { core.NUNTIL })
+        sh.ptree.nodes[n1].ch1 = list(sh, 0)
+        let got = readtoken(sh)
+        if got != TDO { raiseErrorUnexpectedSyntax(sh, TDO) }
+        sh.ptree.nodes[n1].ch2 = list(sh, 0)
+        t = TDONE
+    } else if tk == TFOR {
+        let wt0 = readtoken(sh)
+        if wt0 != TWORD || sh.quoteflag != 0 || !goodname(&sh.wordtext) { core.raiseErrorSyntax(sh, "bad for loop variable") }
+        n1 = nn(sh, core.NFOR)
+        sh.ptree.nodes[n1].linno = savelinno
+        sh.ptree.nodes[n1].text = sh.wordtext.clone()
+        sh.checkkwd = CHKNL | CHKKWD | CHKALIAS
+        if readtoken(sh) == TIN {
+            var ap = Chain{head: 0, tail: 0}
+            while readtoken(sh) == TWORD {
+                n2 = nn(sh, core.NARG)
+                sh.ptree.nodes[n2].text = sh.wordtext.clone()
+                sh.ptree.nodes[n2].ch1 = sh.backquotelist
+                chainAdd(sh, mut &ap, n2)
+            }
+            sh.ptree.nodes[n1].ch1 = ap.head
+            if sh.lasttoken != TNL && sh.lasttoken != TSEMI { raiseErrorUnexpectedSyntax(sh, -1) }
+        } else {
+            n2 = nn(sh, core.NARG)
+            sh.ptree.nodes[n2].text = core.DOLATSTR.clone()
+            sh.ptree.nodes[n1].ch1 = n2
+            // Newline or semicolon here is optional (but note that the original Bourne shell
+            // only allowed NL).
+            if sh.lasttoken != TSEMI { sh.tokpushback = 1 }
+        }
+        sh.checkkwd = CHKNL | CHKKWD | CHKALIAS
+        if readtoken(sh) != TDO { raiseErrorUnexpectedSyntax(sh, TDO) }
+        sh.ptree.nodes[n1].ch2 = list(sh, 0)
+        t = TDONE
+    } else if tk == TCASE {
+        n1 = nn(sh, core.NCASE)
+        sh.ptree.nodes[n1].linno = savelinno
+        if readtoken(sh) != TWORD { raiseErrorUnexpectedSyntax(sh, TWORD) }
+        n2 = nn(sh, core.NARG)
+        sh.ptree.nodes[n1].ch1 = n2
+        sh.ptree.nodes[n2].text = sh.wordtext.clone()
+        sh.ptree.nodes[n2].ch1 = sh.backquotelist
+        sh.checkkwd = CHKNL | CHKKWD | CHKALIAS
+        if readtoken(sh) != TIN { raiseErrorUnexpectedSyntax(sh, TIN) }
+        var cases = Chain{head: 0, tail: 0}
+        while true {
+            // next_case:
+            sh.checkkwd = CHKNL | CHKKWD
+            t = readtoken(sh)
+            if t == TESAC { break }
+            if sh.lasttoken == TLP { readtoken(sh) }
+            let cp = nn(sh, core.NCLIST)
+            chainAdd(sh, mut &cases, cp)
+            var pat = Chain{head: 0, tail: 0}
+            while true {
+                let ap = nn(sh, core.NARG)
+                sh.ptree.nodes[ap].text = sh.wordtext.clone()
+                sh.ptree.nodes[ap].ch1 = sh.backquotelist
+                chainAdd(sh, mut &pat, ap)
+                if readtoken(sh) != TPIPE { break }
+                readtoken(sh)
+            }
+            sh.ptree.nodes[cp].ch1 = pat.head
+            if sh.lasttoken != TRP { raiseErrorUnexpectedSyntax(sh, TRP) }
+            sh.ptree.nodes[cp].ch2 = list(sh, 2)
+            sh.checkkwd = CHKNL | CHKKWD
+            t = readtoken(sh)
+            if t == TESAC { break }
+            if t != TENDCASE { raiseErrorUnexpectedSyntax(sh, TENDCASE) }
+        }
+        sh.ptree.nodes[n1].ch2 = cases.head
+        gotoRedir = true
+    } else if tk == TLP {
+        n1 = nn(sh, core.NSUBSHELL)
+        sh.ptree.nodes[n1].linno = savelinno
+        sh.ptree.nodes[n1].ch1 = list(sh, 0)
+        t = TRP
+    } else if tk == TBEGIN {
+        n1 = list(sh, 0)
+        t = TEND
+    } else if tk == TFUNCTION || tk == TWORD || tk == TREDIR {
+        sh.tokpushback = 1
+        return simplecmd(sh)
+    } else {
+        raiseErrorUnexpectedSyntax(sh, -1)
+    }
+    if !gotoRedir {
+        if readtoken(sh) != t { raiseErrorUnexpectedSyntax(sh, t) }
+    }
+    // Now check for redirection which may follow command
+    sh.checkkwd = CHKKWD | CHKALIAS
+    while readtoken(sh) == TREDIR {
+        n2 = sh.redirnode
+        chainAdd(sh, mut &redir, n2)
+        parsefname(sh)
+    }
+    sh.tokpushback = 1
+    if redir.head != 0 {
+        if sh.ptree.nodes[n1].ty != core.NSUBSHELL {
+            n2 = nn(sh, core.NREDIR)
+            sh.ptree.nodes[n2].linno = savelinno
+            sh.ptree.nodes[n2].ch1 = n1
+            n1 = n2
+        }
+        sh.ptree.nodes[n1].ch2 = redir.head
+    }
+    return n1
+}
+
+// decode_dollar_squote: after a backslash in $'...': the character, or with 0x100 added for
+// an unrecognized sequence (to encode "\" and then the character).
+fn decode_dollar_squote(sh: mut &core.Sh): int {
+    let escapes = "nrbtfavx\\01234567"
+    var c = pgetc(sh)
+    if c >= 0 && c < 256 && core.hasByte(escapes, c) && c != 0 {
+        var buf = strFromBytes(&[byte(c)])
+        var cnt = 3
+        if c >= int('0') && c <= int('7') {
+            // \\ooo
+            while true {
+                c = pgetc(sh)
+                buf.addByte(byte(c))
+                if !(c >= int('0') && c <= int('7')) { break }
+                cnt -= 1
+                if cnt == 0 { break }
+            }
+            pungetc(sh)
+            buf = buf[0..len(buf) - 1].clone()
+        } else if c == int('x') {
+            // \\xHH
+            while true {
+                c = pgetc(sh)
+                buf.addByte(byte(c))
+                if !(c >= 0 && c < 256 && ct.isXdigit(byte(c))) { break }
+                cnt -= 1
+                if cnt == 0 { break }
+            }
+            pungetc(sh)
+            buf = buf[0..len(buf) - 1].clone()
+            if cnt == 3 {
+                // \\x but next char is "bad"
+                c = int('x')
+                return c | 0x100
+            }
+        }
+        // the escape sequence is decoded by bb_process_escape_sequence
+        return processEscape(&buf)
+    }
+    // unrecognized "\\z": print both chars unless ' or "
+    if c != int('\'') && c != int('"') { c = c | 0x100 }
+    return c
+}
+
+// bb_process_escape_sequence on s (the char after the backslash first), without a terminator
+// issue: the decoded character.
+fn processEscape(s: &str): int {
+    let c = int(s[0])
+    if c == int('n') { return 10 }
+    if c == int('r') { return 13 }
+    if c == int('b') { return 8 }
+    if c == int('t') { return 9 }
+    if c == int('f') { return 12 }
+    if c == int('a') { return 7 }
+    if c == int('v') { return 11 }
+    if c == int('\\') { return int('\\') }
+    if c == int('x') {
+        var v = 0
+        var i = 1
+        var n = 0
+        while i < len(s) && n < 2 && ct.isXdigit(s[i]) {
+            let d = int(s[i])
+            v = v * 16 + (if d >= int('a') { d - int('a') + 10 } else if d >= int('A') { d - int('A') + 10 } else { d - int('0') })
+            i += 1
+            n += 1
+        }
+        return v & 0xff
+    }
+    // octal
+    var v = 0
+    var i = 0
+    while i < len(s) && i < 3 && s[i] >= '0' && s[i] <= '7' {
+        v = v * 8 + (int(s[i]) - int('0'))
+        i += 1
+    }
+    return v & 0xff
+}
+
+// ---------------------------------------------------------------- readtoken1
+
+pub type Syn = value record {
+    pub syntax: int
+    pub innerdq: int
+    pub varpushed: int
+    pub dblquote: int
+    pub varnest: int
+    pub dqvarnest: int
+    pub parenlevel: int
+}
+
+const EOF_NONE: int = 0
+const EOF_FAKE: int = 1
+const EOF_REAL: int = 2
+
+const STYLE_OLD: int = 0
+const STYLE_NEW: int = 1
+const STYLE_PSUB: int = 2
+
+pub type Tk = record {
+    pub out: []byte
+    pub c: int
+    pub syn: []Syn
+    pub quotef: int
+    pub bqHead: int
+    pub bqTail: int
+    pub style: int
+    pub pssyntax: bool
+    pub dollarSquote: bool
+    pub eofKind: int
+    pub hd: core.Heredoc
+}
+
+fn top(tk: &Tk): int { return len(tk.syn) - 1 }
+
+fn pgetc_top(sh: mut &core.Sh, tk: &Tk): int {
+    if tk.syn[top(tk)].syntax == core.SQSYNTAX { return pgetc(sh) }
+    return pgetc_eatbnl(sh)
+}
+
+fn uput(tk: mut &Tk, c: int) { append(mut &tk.out, byte(c)) }
+
+fn isName(c: int): bool { return c == int('_') || (c >= 0 && c < 256 && ct.isAlpha(byte(c))) }
+fn isInName(c: int): bool { return c == int('_') || (c >= 0 && c < 256 && ct.isAlnum(byte(c))) }
+fn isDigitC(c: int): bool { return c >= int('0') && c <= int('9') }
+
+// is_special: "!#$*-0123456789?@"
+fn isSpecial(c: int): bool {
+    if c < 33 || c >= 65 { return false }
+    return ((0xc1ff920d >> (c - 33)) & 1) != 0
+}
+
+// the types of ${VAR op}: "}-+?="; the terminator matches like in strchr
+fn typesIdx(c: int): int {
+    let cc = c & 0xff
+    if cc == int('}') { return 0 }
+    if cc == int('-') { return 1 }
+    if cc == int('+') { return 2 }
+    if cc == int('?') { return 3 }
+    if cc == int('=') { return 4 }
+    if cc == 0 { return 5 }
+    return -1
+}
+
+// checkend: see whether we are at the end of the here document. When this is called, c is
+// the first character of the next input line. If we are at the end of the here document,
+// this sets c to PEOF.
+fn checkend(sh: mut &core.Sh, tk: mut &Tk) {
+    if tk.eofKind != EOF_REAL { return }
+    let hd = tk.hd.clone()
+    let isHere = sh.ptree.nodes[hd.here].ty == core.NHERE
+    if hd.striptabs != 0 {
+        while tk.c == int('\t') {
+            if isHere { tk.c = pgetc(sh) } else { tk.c = pgetc_eatbnl(sh) }
+        }
+    }
+    let markloc = len(tk.out)
+    var i = 0
+    var more = false
+    while true {
+        uput(tk, tk.c)
+        if i >= len(hd.eofmark) { break }
+        if tk.c != int(hd.eofmark[i]) {
+            more = true
+            break
+        }
+        if isHere { tk.c = pgetc(sh) } else { tk.c = pgetc_eatbnl(sh) }
+        i += 1
+    }
+    if !more {
+        if tk.c == int('\n') || tk.c == core.PEOF {
+            tk.c = core.PEOF
+            if sh.trapDepth == 0 { sh.pf.linno += 1 }
+            sh.needprompt = sh.doprompt
+        } else {
+            more = true
+        }
+    }
+    if more {
+        // more_heredoc: push back what was read after the first character
+        let p = markloc + 1
+        var lenHere = len(tk.out) - p
+        if lenHere != 0 {
+            if tk.c >= core.PEOF { lenHere -= 1 }
+            tk.c = int(tk.out[p - 1])
+            if lenHere != 0 {
+                let str = strFromBytes(&tk.out[p..p + lenHere])
+                pushstring(sh, &str, -1)
+            }
+        }
+    }
+    // STADJUST(markloc - out)
+    while len(tk.out) > markloc { pop(mut &tk.out) }
+}
+
+// parseredir: parse a redirection operator. tk.out is the fd to be redirected (digits or
+// empty) and tk.c the first character of the operator.
+fn parseredir(sh: mut &core.Sh, tk: mut &Tk) {
+    let outs = strFromBytes(&tk.out)
+    let fd = if len(outs) == 0 { -1 } else { core.atoi(&outs) }
+    var np = 0
+    var c = tk.c
+    if c == int('>') {
+        np = nn(sh, core.NTO)
+        sh.ptree.nodes[np].fd = 1
+        c = pgetc_eatbnl(sh)
+        if c == int('>') {
+            sh.ptree.nodes[np].ty = core.NAPPEND
+        } else if c == int('|') {
+            sh.ptree.nodes[np].ty = core.NCLOBBER
+        } else if c == int('&') {
+            sh.ptree.nodes[np].ty = core.NTOFD
+        } else {
+            sh.ptree.nodes[np].ty = core.NTO
+            pungetc(sh)
+        }
+    } else if c == 0x100 + int('>') {
+        // this flags &> redirection
+        np = nn(sh, core.NTO2)
+        sh.ptree.nodes[np].fd = 1
+        pgetc(sh)       // this is '>', no need to check
+    } else {
+        // c == '<'
+        np = nn(sh, core.NFROM)
+        c = pgetc_eatbnl(sh)
+        if c == int('<') {
+            c = pgetc_eatbnl(sh)
+            if c == int('<') {
+                sh.ptree.nodes[np].ty = core.NFROMSTR
+            } else {
+                sh.ptree.nodes[np].ty = core.NHERE
+                var striptabs = 0
+                if c == int('-') { striptabs = 1 } else { pungetc(sh) }
+                sh.hdCur = core.Heredoc{here: np, eofmark: "", striptabs: striptabs}
+            }
+        } else if c == int('&') {
+            sh.ptree.nodes[np].ty = core.NFROMFD
+        } else if c == int('>') {
+            sh.ptree.nodes[np].ty = core.NFROMTO
+        } else {
+            sh.ptree.nodes[np].ty = core.NFROM
+            pungetc(sh)
+        }
+    }
+    if fd >= 0 { sh.ptree.nodes[np].fd = fd }
+    sh.redirnode = np
+    tk.c = c
+}
+
+// parsesub: parse a substitution. At this point, we have read the dollar sign and nothing else.
+fn parsesub(sh: mut &core.Sh, tk: mut &Tk) {
+    tk.c = pgetc_eatbnl(sh)
+    var c = tk.c
+    if (sh.checkkwd & CHKEOFMARK) != 0 || (c != int('(') && c != int('{') && !isName(c) && !isSpecial(c)) {
+        if tk.syn[top(tk)].syntax != core.DQSYNTAX && c == int('\'') {
+            tk.dollarSquote = true
+        } else {
+            uput(tk, int('$'))
+        }
+        pungetc(sh)
+        return
+    }
+    if c == int('(') {
+        // $(command) or $((arith))
+        if pgetc_eatbnl(sh) == int('(') {
+            parsearith(tk)
+        } else {
+            pungetc(sh)
+            tk.style = STYLE_NEW
+            parsebackq(sh, mut &tk)
+        }
+        return
+    }
+    // $VAR, $<specialchar>, ${...}, or PEOF
+    var newsyn = tk.syn[top(tk)].syntax
+    uput(tk, core.CTLVAR)
+    let typeloc = len(tk.out)
+    uput(tk, 0)
+    var subtype = core.VSNORMAL
+    if c == int('{') {
+        c = pgetc_eatbnl(sh)
+        subtype = 0
+    }
+    var badsub = false
+    var again = true
+    while again {
+        again = false
+        if isName(c) {
+            // $[{[#]]NAME[}]
+            while true {
+                uput(tk, c)
+                c = pgetc_eatbnl(sh)
+                if !isInName(c) { break }
+            }
+        } else if isDigitC(c) {
+            // $[{[#]]NUM[}]
+            while true {
+                uput(tk, c)
+                c = pgetc_eatbnl(sh)
+                if !((subtype == 0 || subtype == core.VSLENGTH) && isDigitC(c)) { break }
+            }
+        } else if c != int('}') {
+            // $[{[#]]<specialchar>[}]
+            var cc = c
+            c = pgetc_eatbnl(sh)
+            if subtype == 0 && cc == int('#') {
+                subtype = core.VSLENGTH
+                if c == int('_') || (c >= 0 && c < 256 && ct.isAlnum(byte(c))) {
+                    again = true
+                    continue
+                }
+                cc = c
+                c = pgetc_eatbnl(sh)
+                if cc == int('}') || c != int('}') {
+                    pungetc(sh)
+                    subtype = 0
+                    c = cc
+                    cc = int('#')
+                }
+            }
+            if !isSpecial(cc) {
+                if subtype == core.VSLENGTH { subtype = 0 }
+                badsub = true
+            } else {
+                uput(tk, cc)
+            }
+        } else {
+            badsub = true
+        }
+    }
+    if badsub {
+        pungetc(sh)
+    } else if subtype == 0 {
+        // ${VAR...} but not $VAR or ${#VAR}; c == first char after VAR
+        let cc = c
+        var doDefault = true
+        if c == int(':') {
+            c = pgetc_eatbnl(sh)
+            // This check is only needed to not misinterpret ${VAR:-WORD}, ${VAR:+WORD}, ...
+            if typesIdx(c) < 0 {
+                subtype = core.VSSUBSTR
+                pungetc(sh)
+                doDefault = false
+            } else {
+                subtype = core.VSNUL
+            }
+        }
+        if doDefault {
+            if c == int('%') || c == int('#') {
+                subtype = if c == int('#') { core.VSTRIMLEFT } else { core.VSTRIMRIGHT }
+                c = pgetc_eatbnl(sh)
+                if c == cc { subtype += 1 } else { pungetc(sh) }
+                newsyn = core.BASESYNTAX
+            } else if c == int('/') {
+                // ${v/[/]pattern/repl}
+                subtype = core.VSREPLACE
+                newsyn = core.BASESYNTAX
+                c = pgetc_eatbnl(sh)
+                if c != int('/') {
+                    pungetc(sh)
+                } else {
+                    subtype += 1        // VSREPLACEALL
+                }
+            } else {
+                let p = typesIdx(c)
+                if p >= 0 { subtype = subtype | (p + core.VSNORMAL) }
+            }
+        }
+    } else {
+        if subtype == core.VSLENGTH && c != int('}') { subtype = 0 }
+        pungetc(sh)
+    }
+    if newsyn == core.ARISYNTAX { newsyn = core.DQSYNTAX }
+    if (newsyn != tk.syn[top(tk)].syntax || tk.syn[top(tk)].innerdq != 0) && subtype != core.VSNORMAL {
+        append(mut &tk.syn, Syn{syntax: newsyn, innerdq: 0, varpushed: 1, dblquote: if newsyn != core.BASESYNTAX { 1 } else { 0 },
+            varnest: 0, dqvarnest: 0, parenlevel: 0})
+    }
+    tk.out[typeloc] = byte(subtype)
+    if subtype != core.VSNORMAL {
+        tk.syn[top(tk)].varnest += 1
+        if tk.syn[top(tk)].dblquote != 0 { tk.syn[top(tk)].dqvarnest += 1 }
+    }
+    uput(tk, int('='))
+}
+
+// parsearith: parse an arithmetic expansion (indicate start of one and set state)
+fn parsearith(tk: mut &Tk) {
+    append(mut &tk.syn, Syn{syntax: core.ARISYNTAX, innerdq: 0, varpushed: 0, dblquote: 1, varnest: 0, dqvarnest: 0,
+        parenlevel: 0})
+    uput(tk, core.CTLARI)
+}
+
+// parsebackq: parse command substitutions. tk.style: old (`...`), new ($(...)) or process
+// substitution; the text before it is kept.
+fn parsebackq(sh: mut &core.Sh, tk: mut &Tk) {
+    let style = tk.style
+    let oldstyle = style == STYLE_OLD
+    let savedOut = tk.out.clone()
+    if oldstyle {
+        // We must read until the closing backquote, giving special treatment to some slashes,
+        // and then push the string and reread it as input, interpreting it normally.
+        var pout: []byte = []
+        while true {
+            setprompt_if(sh, sh.needprompt, 2)
+            var pc = pgetc_eatbnl(sh)
+            if pc == int('`') { break }
+            if pc == int('\\') {
+                pc = pgetc(sh)         // not pgetc_eatbnl!
+                if pc != int('\\') && pc != int('`') && pc != int('$') && (tk.syn[top(tk)].dblquote == 0 || pc != int('"')) {
+                    append(mut &pout, byte('\\'))
+                }
+            } else if pc == core.PEOF {
+                core.raiseErrorSyntax(sh, "EOF in backquote substitution")
+            } else if pc == int('\n') {
+                nlnoprompt(sh)
+            }
+            append(mut &pout, byte(pc))
+        }
+        let pstr = strFromBytes(&pout)
+        setinputstring(sh, &pstr)
+    }
+    // append a node to the list of commands of the word
+    let nl = nn(sh, core.NLIST)
+    if tk.bqHead == 0 { tk.bqHead = nl } else { sh.ptree.nodes[tk.bqTail].next = nl }
+    tk.bqTail = nl
+
+    let saveheredoclist = replace(mut &sh.hdList, [])
+    var saveprompt = 0
+    if oldstyle {
+        saveprompt = sh.doprompt
+        sh.doprompt = 0
+    }
+    let n = list(sh, 2)
+    if oldstyle {
+        sh.doprompt = saveprompt
+    } else {
+        if readtoken(sh) != TRP { raiseErrorUnexpectedSyntax(sh, TRP) }
+        setinputstring(sh, "")
+    }
+    parseheredoc(sh)
+    sh.hdList = saveheredoclist
+    sh.ptree.nodes[nl].ch1 = n
+    // Start reading from old file again.
+    popfile(sh)
+    // Ignore any pushed back tokens left from the backquote parsing.
+    if oldstyle { sh.tokpushback = 0 }
+    tk.out = savedOut
+    if style == STYLE_PSUB {
+        uput(tk, if tk.c == int('<') { core.CTLFROMPROC } else { core.CTLTOPROC })
+    } else {
+        uput(tk, core.CTLBACKQ)
+    }
+}
+
+// readtoken1: if eofKind is NONE, read a word or a redirection symbol. Otherwise read a here
+// document (eofKind REAL: hd is the end mark and striptabs; FAKE: expandstr's). The argument
+// c is the first character of the input token or document.
+fn readtoken1(sh: mut &core.Sh, c0: int, syntax0: int, eofKind: int, hd: core.Heredoc): int {
+    var syntax = syntax0
+    var tk = Tk{out: [], c: c0, syn: [], quotef: 0, bqHead: 0, bqTail: 0, style: 0, pssyntax: false,
+        dollarSquote: false, eofKind: eofKind, hd: hd}
+    tk.pssyntax = syntax == core.PSSYNTAX
+    if tk.pssyntax { syntax = core.DQSYNTAX }
+    append(mut &tk.syn, Syn{syntax: syntax, innerdq: 0, varpushed: 0, dblquote: if syntax == core.DQSYNTAX { 1 } else { 0 },
+        varnest: 0, dqvarnest: 0, parenlevel: 0})
+    var endword = false
+    while !endword {
+        // loop: for each line, until end of word
+        checkend(sh, mut &tk)
+        var gotoLoop = false
+        while !gotoLoop && !endword {
+            let c = tk.c
+            let cls = core.sit(c, tk.syn[top(&tk)].syntax)
+            if cls == core.CNL {
+                if tk.syn[top(&tk)].syntax == core.BASESYNTAX && tk.syn[top(&tk)].varnest == 0 {
+                    endword = true
+                    break
+                }
+                uput(mut &tk, c)
+                nlprompt(sh)
+                tk.c = pgetc_top(sh, &tk)
+                gotoLoop = true
+                continue
+            } else if cls == core.CWORD {
+                uput(mut &tk, c)
+            } else if cls == core.CCTL {
+                var cc = c
+                if cc == int('\\') && tk.dollarSquote {
+                    cc = decode_dollar_squote(sh)
+                    if cc == 0 {
+                        // skip $'\000', $'\x00' (like bash)
+                        tk.c = pgetc_top(sh, &tk)
+                        continue
+                    }
+                    if (cc & 0x100) != 0 {
+                        // Unknown escape. Encode as '\z'
+                        cc = cc & 0xff
+                        if eofKind == EOF_NONE || tk.syn[top(&tk)].dblquote != 0 { uput(mut &tk, core.CTLESC) }
+                        uput(mut &tk, int('\\'))
+                    }
+                }
+                if eofKind == EOF_NONE || tk.syn[top(&tk)].dblquote != 0 || tk.syn[top(&tk)].varnest != 0 { uput(mut &tk, core.CTLESC) }
+                uput(mut &tk, cc)
+            } else if cls == core.CBACK {
+                // backslash
+                var cc = pgetc(sh)
+                if cc == core.PEOF {
+                    uput(mut &tk, core.CTLESC)
+                    uput(mut &tk, int('\\'))
+                    pungetc(sh)
+                } else {
+                    if tk.pssyntax && (cc == int('$') || cc == int('\\')) {
+                        uput(mut &tk, core.CTLESC)
+                        uput(mut &tk, int('\\'))
+                    }
+                    // Backslash is retained if we are in "str" and next char isn't dquote-special.
+                    let st = tk.syn[top(&tk)]
+                    if st.dblquote != 0 && cc != int('\\') && cc != int('`') && cc != int('$') && (cc != int('"') || (eofKind != EOF_NONE && st.varnest == 0)) && (cc != int('}') || st.varnest == 0) {
+                        uput(mut &tk, core.CTLESC)       // protect '\\' from glob
+                        uput(mut &tk, int('\\'))
+                    }
+                    uput(mut &tk, core.CTLESC)
+                    uput(mut &tk, cc)
+                    tk.quotef = 1
+                }
+            } else if cls == core.CSQUOTE || cls == core.CDQUOTE || cls == core.CENDQUOTE {
+                var toggledq = false
+                var quotemark = false
+                if cls == core.CSQUOTE {
+                    tk.syn[top(&tk)].syntax = core.SQSYNTAX
+                    quotemark = true
+                } else if cls == core.CDQUOTE {
+                    tk.syn[top(&tk)].syntax = core.DQSYNTAX
+                    tk.syn[top(&tk)].dblquote = 1
+                    toggledq = true
+                    quotemark = true
+                } else {
+                    tk.dollarSquote = false
+                    if eofKind != EOF_NONE && tk.syn[top(&tk)].varnest == 0 {
+                        uput(mut &tk, c)
+                    } else {
+                        if tk.syn[top(&tk)].dqvarnest == 0 {
+                            tk.syn[top(&tk)].syntax = core.BASESYNTAX
+                            tk.syn[top(&tk)].dblquote = 0
+                        }
+                        tk.quotef = 1
+                        if c == int('"') { toggledq = true }
+                        quotemark = true
+                    }
+                }
+                if toggledq {
+                    if tk.syn[top(&tk)].varnest != 0 { tk.syn[top(&tk)].innerdq = tk.syn[top(&tk)].innerdq ^ 1 }
+                }
+                if quotemark && eofKind == EOF_NONE { uput(mut &tk, core.CTLQUOTEMARK) }
+            } else if cls == core.CVAR {
+                parsesub(sh, mut &tk)
+            } else if cls == core.CENDVAR {
+                var cc = c
+                let t0 = top(&tk)
+                if tk.syn[t0].innerdq == 0 && tk.syn[t0].varnest > 0 {
+                    tk.syn[t0].varnest -= 1
+                    if tk.syn[t0].varnest == 0 && tk.syn[t0].varpushed != 0 {
+                        pop(mut &tk.syn)
+                    } else if tk.syn[t0].dqvarnest > 0 {
+                        tk.syn[t0].dqvarnest -= 1
+                    }
+                    cc = core.CTLENDVAR
+                }
+                uput(mut &tk, cc)
+            } else if cls == core.CLP {
+                // '(' in arithmetic
+                tk.syn[top(&tk)].parenlevel += 1
+                uput(mut &tk, c)
+            } else if cls == core.CRP {
+                // ')' in arithmetic
+                var cc = c
+                if tk.syn[top(&tk)].parenlevel > 0 {
+                    tk.syn[top(&tk)].parenlevel -= 1
+                } else {
+                    if pgetc_eatbnl(sh) == int(')') {
+                        cc = core.CTLENDARI
+                        pop(mut &tk.syn)
+                    } else {
+                        // unbalanced parens (don't 2nd guess - no error)
+                        pungetc(sh)
+                    }
+                }
+                uput(mut &tk, cc)
+            } else if cls == core.CBQUOTE {
+                if (sh.checkkwd & CHKEOFMARK) != 0 {
+                    tk.quotef = 1
+                    uput(mut &tk, int('`'))
+                } else {
+                    tk.style = STYLE_OLD
+                    parsebackq(sh, mut &tk)
+                }
+            } else if cls == core.CENDFILE {
+                endword = true
+                break
+            } else {
+                if tk.syn[top(&tk)].varnest == 0 {
+                    if c == int('&') {
+                        // Can't call pgetc_eatbnl() here, this requires three-deep pungetc()
+                        if pgetc(sh) == int('>') { tk.c = 0x100 + int('>') }
+                        pungetc(sh)
+                    }
+                    if c == int('<') || c == int('>') {
+                        if pgetc(sh) == int('(') {
+                            tk.style = STYLE_PSUB
+                            parsebackq(sh, mut &tk)
+                            tk.c = pgetc_top(sh, &tk)
+                            continue
+                        }
+                        pungetc(sh)
+                    }
+                    endword = true
+                    break
+                }
+                uput(mut &tk, c)
+            }
+            tk.c = pgetc_top(sh, &tk)
+        }
+    }
+    // endword:
+    let st = tk.syn[top(&tk)]
+    if st.syntax == core.ARISYNTAX { core.raiseErrorSyntax(sh, "missing '))'") }
+    if st.syntax != core.BASESYNTAX && eofKind == EOF_NONE { core.raiseErrorSyntax(sh, "unterminated quoted string") }
+    if st.varnest != 0 { core.raiseErrorSyntax(sh, "missing '}'") }
+    uput(mut &tk, 0)
+    if eofKind == EOF_NONE {
+        let c = tk.c
+        if (c == int('>') || c == int('<') || c == 0x100 + int('>')) && tk.quotef == 0 {
+            // isdigit_str(out)
+            var alldig = true
+            for i in 0..len(tk.out) - 1 { if !ct.isDigit(tk.out[i]) { alldig = false } }
+            if alldig {
+                pop(mut &tk.out)
+                parseredir(sh, mut &tk)
+                sh.lasttoken = TREDIR
+                return sh.lasttoken
+            }
+            // else: non-number X seen, interpret it as "NNNX>file" = "NNNX >file"
+        }
+        pungetc(sh)
+    }
+    sh.quoteflag = tk.quotef
+    sh.backquotelist = tk.bqHead
+    pop(mut &tk.out)
+    sh.wordtext = strFromBytes(&tk.out)
+    sh.lasttoken = TWORD
+    return sh.lasttoken
+}
+
+// ---------------------------------------------------------------- readtoken
+
+fn xxreadtoken(sh: mut &core.Sh): int {
+    if sh.tokpushback != 0 {
+        sh.tokpushback = 0
+        return sh.lasttoken
+    }
+    setprompt_if(sh, sh.needprompt, 2)
+    var c = 0
+    while true {
+        // until token or start of word found
+        c = pgetc_eatbnl(sh)
+        if c == int(' ') || c == int('\t') { continue }
+        if c == int('#') {
+            while true {
+                c = pgetc(sh)
+                if c == int('\n') || c == core.PEOF { break }
+            }
+            pungetc(sh)
+        } else if c == int('\\') {
+            break
+        } else {
+            var tok = -1
+            if c == core.PEOF {
+                tok = TEOF
+            } else {
+                if c == int('\n') { nlnoprompt(sh) }
+                if c == int('\n') {
+                    tok = TNL
+                } else if c == int('(') {
+                    tok = TLP
+                } else if c == int(')') {
+                    tok = TRP
+                } else if c == int('&') || c == int('|') || c == int(';') {
+                    let cc = pgetc_eatbnl(sh)
+                    if cc == c {
+                        tok = if c == int('&') { TAND } else if c == int('|') { TOR } else { TENDCASE }
+                    } else {
+                        pungetc(sh)
+                        if c == int('&') && cc == int('>') { break }      // &>
+                        tok = if c == int('&') { TBACKGND } else if c == int('|') { TPIPE } else { TSEMI }
+                    }
+                }
+            }
+            if tok < 0 { break }
+            sh.lasttoken = tok
+            return tok
+        }
+    }
+    return readtoken1(sh, c, core.BASESYNTAX, EOF_NONE, core.Heredoc{here: 0, eofmark: "", striptabs: 0})
+}
+
+// findkwd: the token of a keyword, or -1.
+fn findkwd(s: &str): int {
+    var i = KWDOFFSET
+    while i < len(TOKNAMES) {
+        if TOKNAMES[i] == s { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn readtoken(sh: mut &core.Sh): int {
+    var kwd = sh.checkkwd
+    var t = 0
+    while true {
+        // top:
+        t = xxreadtoken(sh)
+        // eat newlines
+        if (kwd & CHKNL) != 0 {
+            while t == TNL {
+                parseheredoc(sh)
+                sh.checkkwd = 0
+                t = xxreadtoken(sh)
+            }
+        }
+        kwd = kwd | sh.checkkwd
+        sh.checkkwd = 0
+        if t != TWORD || sh.quoteflag != 0 { break }
+        // check for keywords
+        if (kwd & CHKKWD) != 0 {
+            let k = findkwd(&sh.wordtext)
+            if k >= 0 {
+                t = k
+                sh.lasttoken = t
+                break
+            }
+        }
+        if (kwd & CHKALIAS) != 0 {
+            let ap = core.lookupalias(sh, &sh.wordtext, true)
+            if ap >= 0 {
+                if len(sh.aliases[ap].val) > 0 {
+                    let v = sh.aliases[ap].val.clone()
+                    pushstring(sh, &v, ap)
+                }
+                continue            // goto top
+            }
+        }
+        break
+    }
+    return t
+}
+
+// parsecmd: read and parse a command. Returns NODE_EOF on end of file. (0 is a valid parse
+// tree indicating a blank line.) The tree is left in sh.ptree (the caller takes it).
+pub fn parsecmd(sh: mut &core.Sh, interact: int): int {
+    sh.ptree = core.newTree()
+    sh.tokpushback = 0
+    sh.checkkwd = 0
+    sh.hdList = []
+    sh.doprompt = interact
+    setprompt_if(sh, sh.doprompt, sh.doprompt)
+    sh.needprompt = 0
+    return list(sh, 1)
+}
+
+// parseheredoc: input any here documents.
+fn parseheredoc(sh: mut &core.Sh) {
+    let heres = replace(mut &sh.hdList, [])
+    for here in heres {
+        sh.tokpushback = 0
+        setprompt_if(sh, sh.needprompt, 2)
+        if sh.ptree.nodes[here.here].ty == core.NHERE {
+            readtoken1(sh, pgetc(sh), core.SQSYNTAX, EOF_REAL, here.clone())
+        } else {
+            readtoken1(sh, pgetc_eatbnl(sh), core.DQSYNTAX, EOF_REAL, here.clone())
+        }
+        let n = nn(sh, core.NARG)
+        sh.ptree.nodes[n].text = sh.wordtext.clone()
+        sh.ptree.nodes[n].ch1 = sh.backquotelist
+        sh.ptree.nodes[here.here].ch1 = n
+    }
+}
+
+// parser_eof
+pub fn parser_eof(sh: &core.Sh): bool { return sh.tokpushback != 0 && sh.lasttoken == TEOF }
+
+// expandstr: expand a prompt string (syntaxType PSSYNTAX); on errors the string stays as it is.
+pub fn expandstr(sh: mut &core.Sh, ps: &str, syntaxType: int): str {
+    let depth = len(sh.pfStack)
+    setinputstring(sh, ps)
+    let saveheredoclist = replace(mut &sh.hdList, [])
+    let saveprompt = sh.doprompt
+    sh.doprompt = 0
+    sh.tmpStr = ps.clone()
+    let savedTree = replace(mut &sh.ptree, core.newTree())
+    let saved = core.handlerGet()
+    let jb = core.jmpbufNew()
+    let err = cSetjmp(jb)
+    if err == 0 {
+        core.handlerSet(jb)
+        // readtoken1() might die horribly. Try a prompt with syntactically wrong command:
+        // PS1='$(date "+%H:%M:%S) > '
+        readtoken1(sh, pgetc_eatbnl(sh), syntaxType, EOF_FAKE, core.Heredoc{here: 0, eofmark: "", striptabs: 0})
+        let n = nn(sh, core.NARG)
+        sh.ptree.nodes[n].text = sh.wordtext.clone()
+        sh.ptree.nodes[n].ch1 = sh.backquotelist
+        // expandarg() might fail too: PS1='$((123+))'
+        let tr = replace(mut &sh.ptree, core.newTree())
+        sh.tmpStr = expand.expandhere(sh, &tr, n)
+    }
+    core.handlerSet(saved)
+    core.jmpbufFree(jb)
+    if err != 0 {
+        if sh.exceptionType != core.EXERROR { core.rethrow() }
+        expand.ifsfree(sh)
+    }
+    sh.doprompt = saveprompt
+    // Try: PS1='`xxx(`'
+    unwindfiles(sh, depth)
+    sh.hdList = saveheredoclist
+    sh.ptree = savedTree
+    return sh.tmpStr.clone()
+}
