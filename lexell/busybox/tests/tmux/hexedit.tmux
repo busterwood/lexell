@@ -100,3 +100,29 @@ keys C-x
 wait
 $ od -An -tx1 f
 snap
+## hexedit SIGTERM restores the terminal and kills hexedit with the signal
+$ printf 'Hello, hexedit!\nsecond line of data\n' > f
+run { bb hexedit f; } 2>/dev/null; r=$?; stty -a | grep -ow -e -icanon -e icanon -e -echo -e echo -e -icrnl -e icrnl -e -ixon -e ixon | tr '\n' ' '; echo; echo "rc=$r"
+sleep 0.5
+snap
+signal TERM hexedit
+wait
+snap
+## hexedit SIGHUP after an edit restores the terminal and keeps the edit
+$ printf 'Hello, hexedit!\nsecond line of data\n' > f
+run { bb hexedit f; } 2>/dev/null; r=$?; stty -a | grep -ow -e -icanon -e icanon -e -echo -e echo -e -icrnl -e icrnl | tr '\n' ' '; echo; echo "rc=$r"; od -c f | head -2
+sleep 0.5
+type 41
+snap
+signal HUP hexedit
+wait
+snap
+## hexedit SIGINT and SIGUSR1 end it like the other fatal signals
+$ printf 'abc\n' > f
+run { bb hexedit f; } 2>/dev/null; r=$?; stty -a | grep -ow -e -icanon -e icanon -e -echo -e echo | tr '\n' ' '; echo "rc=$r"; { bb hexedit f; } 2>/dev/null; r=$?; stty -a | grep -ow -e -icanon -e icanon -e -echo -e echo | tr '\n' ' '; echo "rc=$r"
+sleep 0.5
+signal INT hexedit
+sleep 0.5
+signal USR1 hexedit
+wait
+snap
