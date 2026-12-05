@@ -35,6 +35,7 @@
 | find | findutils/find.c | 13/13 | 113/113 | 3/3 |
 | flock | util-linux/flock.c | - | 26/26 | 4/4 |
 | fold | coreutils/fold.c | 4/4 | 32/32 |  |
+| getopt | util-linux/getopt.c | - | 91/91 |  |
 | grep | findutils/grep.c | 48/48 (3 skipped as in the reference) | 156/156 | 3/3 |
 | gunzip | archival/bbunzip.c | 6/6 | 56/56 (with zcat) |  |
 | gzip | archival/gzip.c | 3/3, 1 untested (levels off) | 55/55 | 4/4 |
