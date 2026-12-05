@@ -2,6 +2,8 @@
 
 |---|---|---|---|---|
 | Applet | Source | testsuite | difftest | tmux |
+| base32 | coreutils/uudecode.c |  | 35/35 |  |
+| base64 | coreutils/uudecode.c |  | 33/33 |  |
 | cat | coreutils/cat.c | 6/6 | 17/17 | 1/1 |
 | cksum | coreutils/cksum.c |  | 16/16 |  |
 | comm | coreutils/comm.c | 8/8 | 28/28 |  |
@@ -33,5 +35,7 @@
 | tsort | coreutils/tsort.c | 20/20 | 28/28 |  |
 | unexpand | coreutils/expand.c | 24/24 |  |  |
 | uniq | coreutils/uniq.c | 14/14 | 38/38 |  |
+| uudecode | coreutils/uudecode.c |  | 39/39 |  |
+| uuencode | coreutils/uuencode.c | 19/19 | 18/18 |  |
 | wc | coreutils/wc.c | 5/5 | 40/40 |  |
 | yes | coreutils/yes.c |  | 12/12 | 2/2 |
