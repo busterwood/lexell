@@ -212,3 +212,4 @@
 | svlogd | runit/svlogd.c | no upstream tests | 51/51 |  |
 | mkswap | util-linux/mkswap.c | no upstream tests | 30/30 (UUID zeroed in the image before comparing) |  |
 | mkfs.minix | util-linux/mkfs_minix.c | 1/1 | 45/45 + 1 skipped (the reference crashes) |  |
+| fsck.minix | util-linux/fsck_minix.c | no upstream tests | 174/174 | 30/30 |

@@ -1,0 +1,765 @@
+// fsck.minix: check a MINIX filesystem (util-linux/fsck_minix.c). FEATURE_MINIX2 is on.
+// applet: fsck.minix
+// fsck.c - a file system consistency checker for Linux. (C) 1991, 1992 Linus Torvalds.
+//
+// The C keeps the inode buffer, the bitmaps and the counts in one struct of globals and
+// points into them with uint16_t*/uint32_t* zone pointers. Here the globals are the record
+// G, and a zone pointer is (a local copy of the inode's zone array, an offset, a width);
+// the copy is written back into the inode buffer after each use, with nothing reading the
+// inode between the copy and the write back, so the effect is the same.
+
+import "../libbb/bb"
+import "../libbb/cfmt"
+import "../libbb/find_mount_point"
+import "../libbb/ask_confirmation"
+import "../libbb/getopt"
+import "../libbb/sys"
+import "../libbb/xio"
+
+const BLOCK_SIZE: int = 1024
+const MINIX_ROOT_INO: int = 1
+const MINIX1_SUPER_MAGIC: int = 0x137F
+const MINIX1_SUPER_MAGIC2: int = 0x138F
+const MINIX2_SUPER_MAGIC: int = 0x2468
+const MINIX2_SUPER_MAGIC2: int = 0x2478
+const MINIX_VALID_FS: int = 1
+const MINIX_ERROR_FS: int = 2
+const INODE_SIZE1: int = 32
+const INODE_SIZE2: int = 64
+const MINIX1_INODES_PER_BLOCK: int = 32
+const MINIX2_INODES_PER_BLOCK: int = 16
+const MAX_DEPTH: int = 32
+const MINIX_NAME_MAX: int = 255
+const DEV_FD: int = 3
+
+// struct termios: c_lflag at 12, c_cc at 17 (x86-64 and aarch64 Linux)
+const LFLAG: int = 12
+const CC: int = 17
+const VTIME: int = 5
+const VMIN: int = 6
+
+type G = record {
+    version2: bool
+    changed: bool
+    errorsUncorrected: bool
+    termiosSet: bool
+    dirsize: int
+    namelen: int
+    deviceName: str
+    directory: int
+    regular: int
+    blockdev: int
+    chardev: int
+    links: int
+    symlinks: int
+    total: int
+    inodeBuffer: []byte
+    inodeMap: []byte
+    zoneMap: []byte
+    inodeCount: []byte
+    zoneCount: []byte
+    nameDepth: int
+    cur: []byte               // current_name
+    curLen: int
+    comps: []int              // name_component[]
+    svTermios: []byte
+    sb: []byte                // superblock_buffer
+    optList: bool
+    optAutomatic: bool
+    optRepair: bool
+    optVerbose: bool
+    optShow: bool
+    optWarnMode: bool
+    optForce: bool
+}
+
+fn u16at(b: &[byte], at: int): int { return int(b[at]) | (int(b[at + 1]) << 8) }
+fn u32at(b: &[byte], at: int): int { return u16at(b, at) | (u16at(b, at + 2) << 16) }
+fn put16(b: mut &[byte], at: int, v: int) {
+    b[at] = byte(v & 255)
+    b[at + 1] = byte((v >> 8) & 255)
+}
+fn put32(b: mut &[byte], at: int, v: int) {
+    put16(b, at, v & 0xffff)
+    put16(b, at + 2, (v >> 16) & 0xffff)
+}
+fn getW(b: &[byte], at: int, w: int): int { return if w == 2 { u16at(b, at) } else { u32at(b, at) } }
+fn putW(b: mut &[byte], at: int, w: int, v: int) { if w == 2 { put16(b, at, v) } else { put32(b, at, v) } }
+
+// smallint (signed char)
+fn s8(v: int): int { return ((v & 255) ^ 128) - 128 }
+
+fn pf(fmt: &str, v: int): str { return cfmt.fmtLL(fmt, 0, 0, 0, v).unwrap() }
+
+// superblock fields
+fn sInodes(g: &G): int { return u16at(&g.sb, 0) }
+fn sImaps(g: &G): int { return u16at(&g.sb, 4) }
+fn sZmaps(g: &G): int { return u16at(&g.sb, 6) }
+fn sFirstzone(g: &G): int { return u16at(&g.sb, 8) }
+fn sZonesize(g: &G): int { return u16at(&g.sb, 10) }
+fn sMaxsize(g: &G): int { return u32at(&g.sb, 12) }
+fn sMagic(g: &G): int { return u16at(&g.sb, 16) }
+fn sState(g: &G): int { return u16at(&g.sb, 18) }
+fn sZones(g: &G): int { return if g.version2 { u32at(&g.sb, 20) } else { u16at(&g.sb, 2) } }
+
+fn divRoundup(size: int, n: int): int { return (size + n - 1) / n }
+fn inodeBlocks(g: &G): int {
+    return divRoundup(sInodes(g), if g.version2 { MINIX2_INODES_PER_BLOCK } else { MINIX1_INODES_PER_BLOCK })
+}
+fn inodeBufferSize(g: &G): int { return inodeBlocks(g) * BLOCK_SIZE }
+fn normFirstzone(g: &G): int { return 2 + sImaps(g) + sZmaps(g) + inodeBlocks(g) }
+
+// the zone width, the inode size and where the fields are in the inode
+fn zw(g: &G): int { return if g.version2 { 4 } else { 2 } }
+fn isz(g: &G): int { return if g.version2 { INODE_SIZE2 } else { INODE_SIZE1 } }
+fn inoOff(g: &G, nr: int): int { return (nr - 1) * isz(g) }
+fn zoneOff(g: &G): int { return if g.version2 { 24 } else { 14 } }
+fn zoneBytes(g: &G): int { return if g.version2 { 40 } else { 18 } }
+fn inoMode(g: &G, nr: int): int { return u16at(&g.inodeBuffer, inoOff(g, nr)) }
+fn inoSize(g: &G, nr: int): int { return u32at(&g.inodeBuffer, inoOff(g, nr) + (if g.version2 { 8 } else { 4 })) }
+fn inoNlinks(g: &G, nr: int): int {
+    let o = inoOff(g, nr)
+    return if g.version2 { u16at(&g.inodeBuffer, o + 2) } else { int(g.inodeBuffer[o + 13]) }
+}
+fn setInoNlinks(g: mut &G, nr: int, v: int) {
+    let o = inoOff(g, nr)
+    if g.version2 { put16(mut &g.inodeBuffer, o + 2, v) } else { g.inodeBuffer[o + 13] = byte(v & 255) }
+}
+fn setInoMode(g: mut &G, nr: int, v: int) { put16(mut &g.inodeBuffer, inoOff(g, nr), v) }
+
+fn isDir(m: int): bool { return (m & 0xF000) == 0x4000 }
+fn isReg(m: int): bool { return (m & 0xF000) == 0x8000 }
+fn isLnk(m: int): bool { return (m & 0xF000) == 0xA000 }
+
+// minix_bit and the zone/inode map helpers
+fn minixBit(a: &[byte], i: int): bool { return (int(a[i >> 3]) & (1 << (i & 7))) != 0 }
+fn zoneInUse(g: &G, x: int): bool { return minixBit(&g.zoneMap, x - sFirstzone(g) + 1) }
+fn inodeInUse(g: &G, x: int): bool { return minixBit(&g.inodeMap, x) }
+fn markInode(g: mut &G, x: int) {
+    g.inodeMap[x >> 3] = byte(int(g.inodeMap[x >> 3]) | (1 << (x & 7)))
+    g.changed = true
+}
+fn unmarkInode(g: mut &G, x: int) {
+    g.inodeMap[x >> 3] = byte(int(g.inodeMap[x >> 3]) & ~(1 << (x & 7)) & 255)
+    g.changed = true
+}
+fn markZone(g: mut &G, x: int) {
+    let i = x - sFirstzone(g) + 1
+    g.zoneMap[i >> 3] = byte(int(g.zoneMap[i >> 3]) | (1 << (i & 7)))
+    g.changed = true
+}
+fn unmarkZone(g: mut &G, x: int) {
+    let i = x - sFirstzone(g) + 1
+    g.zoneMap[i >> 3] = byte(int(g.zoneMap[i >> 3]) & ~(1 << (i & 7)) & 255)
+    g.changed = true
+}
+
+fn die(g: &G, msg: &str): never {
+    if g.termiosSet { sys.tcsetattr(0, 0, &g.svTermios) }
+    bb.errorMsgAndDie(msg)
+}
+
+// ---------------------------------------------------------------- file names
+
+fn curName(g: &G): str { return strFromBytes(&g.cur[0..g.curLen]) }
+
+// the bytes of a C string at blk[at..], at most maxlen of them
+fn cstr(blk: &[byte], at: int, maxlen: int): str {
+    var n = 0
+    while n < maxlen && at + n < len(blk) && blk[at + n] != byte(0) { n += 1 }
+    return strFromBytes(&blk[at..at + n])
+}
+
+fn pushFilename(g: mut &G, blk: &[byte], at: int) {
+    if g.nameDepth < MAX_DEPTH {
+        let p = g.comps[g.nameDepth]
+        g.cur[p] = byte('/')
+        let nm = cstr(blk, at, g.namelen)
+        for i in 0..len(nm) { g.cur[p + 1 + i] = nm[i] }
+        g.comps[g.nameDepth + 1] = p + 1 + len(nm)
+        g.curLen = p + 1 + len(nm)
+    }
+    g.nameDepth += 1
+}
+
+fn popFilename(g: mut &G) {
+    g.nameDepth -= 1
+    if g.nameDepth < MAX_DEPTH {
+        g.curLen = g.comps[g.nameDepth]
+        if g.nameDepth == 0 {
+            g.cur[0] = byte('/')
+            g.curLen = 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------- ask
+
+// SIGNALS: none installed in the C; the terminal is put back by die() and at the end.
+fn ask(g: mut &G, string: &str, def0: bool): bool {
+    var def = def0
+    if !g.optRepair {
+        bb.out("\n")
+        g.errorsUncorrected = true
+        return false
+    }
+    if g.optAutomatic {
+        bb.out("\n")
+        if !def { g.errorsUncorrected = true }
+        return def
+    }
+    bb.out(string + (if def { " (y/n)? " } else { " (n/y)? " }))
+    while true {
+        bb.flushAll()
+        let c0 = ask_confirmation.stdinGetc()
+        if c0 < 0 {
+            if !def { g.errorsUncorrected = true }
+            return def
+        }
+        if c0 == int('\n') { break }
+        let c = c0 | 0x20
+        if c == int('y') {
+            def = true
+            break
+        }
+        if c == int('n') {
+            def = false
+            break
+        }
+    }
+    if def {
+        bb.out("y\n")
+    } else {
+        bb.out("n\n")
+        g.errorsUncorrected = true
+    }
+    return def
+}
+
+fn checkMount(g: mut &G) {
+    if find_mount_point.findMountPoint(&g.deviceName, false).isSome() {
+        bb.out(g.deviceName + " is mounted. ")
+        var cont = false
+        if sys.isatty(0) && sys.isatty(1) { cont = ask(mut &g, "Do you really want to continue", false) }
+        if !cont {
+            bb.out("Check aborted\n")
+            bb.flushAll()
+            sys.exitNow(0)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- blocks
+
+fn readBlock(g: mut &G, nr: int, addr: mut &[byte]) {
+    if nr == 0 {
+        for i in 0..BLOCK_SIZE { addr[i] = byte(0) }
+        return
+    }
+    xio.xlseek(DEV_FD, (BLOCK_SIZE * nr) & 0xffffffff, sys.SEEK_SET)
+    if sys.fullRead(DEV_FD, mut &addr[0..BLOCK_SIZE], BLOCK_SIZE) != BLOCK_SIZE {
+        bb.out("read error: bad block " + pf("%llu", nr) + " in file '" + curName(&g) + "'\n")
+        g.errorsUncorrected = true
+        for i in 0..BLOCK_SIZE { addr[i] = byte(0) }
+    }
+}
+
+fn writeBlock(g: mut &G, nr: int, addr: &[byte]) {
+    if nr == 0 { return }
+    if nr < sFirstzone(&g) || nr >= sZones(&g) {
+        bb.out("Internal error: trying to write bad block\nWrite request ignored\n")
+        g.errorsUncorrected = true
+        return
+    }
+    xio.xlseek(DEV_FD, (BLOCK_SIZE * nr) & 0xffffffff, sys.SEEK_SET)
+    if sys.fullWrite(DEV_FD, &addr[0..BLOCK_SIZE], BLOCK_SIZE) != BLOCK_SIZE {
+        bb.out("write error: bad block " + pf("%llu", nr) + " in file '" + curName(&g) + "'\n")
+        g.errorsUncorrected = true
+    }
+}
+
+// check_zone_nr / check_zone_nr2: the zone number at z[off] (width w) is valid, or it is
+// possibly removed (set to 0 and *corrected = 1). Returns the zone, 0 for none or a bad one.
+fn checkZoneNr(g: mut &G, z: mut &[byte], off: int, w: int, corrected: mut &int): int {
+    let nr = getW(&z, off, w)
+    if nr == 0 { return 0 }
+    var msg = ""
+    if nr < sFirstzone(&g) {
+        msg = "< FIRSTZONE"
+    } else if nr >= sZones(&g) {
+        msg = ">= ZONES"
+    } else {
+        return nr
+    }
+    bb.out("Zone nr " + msg + " in file '" + curName(&g) + "'. ")
+    if ask(mut &g, "Remove block", true) {
+        putW(mut &z, off, w, 0)
+        corrected = 1
+    }
+    return 0
+}
+
+// map_block / map_block2: the absolute block of block number blknr0 of a file whose zones
+// are z. Sets corrected if the inode had to change, re-writes indirect blocks with errors.
+fn mapBlock(g: mut &G, z: mut &[byte], blknr0: int, corrected: mut &int): int {
+    let w = zw(&g)
+    let per = BLOCK_SIZE / w
+    var blknr = blknr0
+    if blknr < 7 { return checkZoneNr(mut &g, mut &z, w * blknr, w, mut &corrected) }
+    blknr -= 7
+    var level = 1
+    var block = 0
+    if blknr < per {
+        block = checkZoneNr(mut &g, mut &z, w * 7, w, mut &corrected)
+    } else {
+        blknr -= per
+        if !g.version2 || blknr < per * per {
+            block = checkZoneNr(mut &g, mut &z, w * 8, w, mut &corrected)
+            level = 2
+        } else {
+            blknr -= per * per
+            block = checkZoneNr(mut &g, mut &z, w * 9, w, mut &corrected)
+            level = 3
+        }
+    }
+    var ind: []byte = array(BLOCK_SIZE, byte(0))
+    var div = 1
+    for lv in 1..level { div *= per }
+    var first = true
+    for lv2 in 0..level {
+        readBlock(mut &g, block, mut &ind)
+        var blkChg = 0
+        let idx = if first { blknr / div } else { (blknr / div) % per }
+        first = false
+        let result = checkZoneNr(mut &g, mut &ind, w * idx, w, mut &blkChg)
+        if blkChg != 0 { writeBlock(mut &g, block, &ind) }
+        block = result
+        if div > 1 { div = div / per }
+    }
+    return block
+}
+
+// ---------------------------------------------------------------- zones
+
+fn addZoneCommon(g: mut &G, block: int, corrected: mut &int): int {
+    if block == 0 { return 0 }
+    if g.zoneCount[block] != byte(0) {
+        bb.out("Already used block is reused in file '" + curName(&g) + "'. ")
+        if ask(mut &g, "Clear", true) {
+            corrected = 1
+            return -1
+        }
+    }
+    if !zoneInUse(&g, block) {
+        bb.out("Block " + pf("%lld", block) + " in file '" + curName(&g) + "' is marked as 'unused'. ")
+        if ask(mut &g, "Correct", true) { markZone(mut &g, block) }
+    }
+    let c = (int(g.zoneCount[block]) + 1) & 255
+    g.zoneCount[block] = byte(if c == 0 { 255 } else { c })
+    return block
+}
+
+fn addZone(g: mut &G, z: mut &[byte], off: int, w: int, corrected: mut &int): int {
+    var block = checkZoneNr(mut &g, mut &z, off, w, mut &corrected)
+    block = addZoneCommon(mut &g, block, mut &corrected)
+    if block == -1 {
+        putW(mut &z, off, w, 0)
+        block = 0
+    }
+    return block
+}
+
+// add_zone, add_zone_ind, add_zone_dind, add_zone_tind (level 0..3)
+fn addZoneLevel(g: mut &G, z: mut &[byte], off: int, w: int, corrected: mut &int, level: int) {
+    if level == 0 {
+        addZone(mut &g, mut &z, off, w, mut &corrected)
+        return
+    }
+    var chgBlk = 0
+    let block = addZone(mut &g, mut &z, off, w, mut &corrected)
+    if block == 0 { return }
+    var blk: []byte = array(BLOCK_SIZE, byte(0))
+    readBlock(mut &g, block, mut &blk)
+    for i in 0..(BLOCK_SIZE / w) { addZoneLevel(mut &g, mut &blk, w * i, w, mut &chgBlk, level - 1) }
+    if chgBlk != 0 { writeBlock(mut &g, block, &blk) }
+}
+
+fn loadZones(g: &G, ino: int): []byte {
+    let o = inoOff(g, ino) + zoneOff(g)
+    var z: []byte = array(zoneBytes(g), byte(0))
+    for i in 0..len(z) { z[i] = g.inodeBuffer[o + i] }
+    return z
+}
+
+fn storeZones(g: mut &G, ino: int, z: &[byte]) {
+    let o = inoOff(g, ino) + zoneOff(g)
+    for i in 0..len(z) { g.inodeBuffer[o + i] = z[i] }
+}
+
+fn checkZones(g: mut &G, i: int) {
+    if i == 0 || i > sInodes(&g) { return }
+    if int(g.inodeCount[i]) > 1 { return }   // have we counted this file already?
+    let m = inoMode(&g, i)
+    if !isDir(m) && !isReg(m) && !isLnk(m) { return }
+    var z = loadZones(&g, i)
+    var corr = 0
+    let w = zw(&g)
+    for k in 0..7 { addZoneLevel(mut &g, mut &z, w * k, w, mut &corr, 0) }
+    addZoneLevel(mut &g, mut &z, w * 7, w, mut &corr, 1)
+    addZoneLevel(mut &g, mut &z, w * 8, w, mut &corr, 2)
+    if g.version2 { addZoneLevel(mut &g, mut &z, w * 9, w, mut &corr, 3) }
+    storeZones(mut &g, i, &z)
+    if corr != 0 { g.changed = true }
+}
+
+// ---------------------------------------------------------------- files
+
+// get_inode / get_inode2: counts the inode; false for NULL
+fn getInode(g: mut &G, nr: int): bool {
+    if nr == 0 || nr > sInodes(&g) { return false }
+    let mode = inoMode(&g, nr)
+    g.total += 1
+    if g.inodeCount[nr] == byte(0) {
+        if !inodeInUse(&g, nr) {
+            bb.out("Inode " + pf("%llu", nr) + " is marked as 'unused', but it is used for file '" + curName(&g) + "'\n")
+            if g.optRepair {
+                if ask(mut &g, "Mark as 'in use'", true) {
+                    markInode(mut &g, nr)
+                } else {
+                    g.errorsUncorrected = true
+                }
+            }
+        }
+        if isDir(mode) {
+            g.directory += 1
+        } else if isReg(mode) {
+            g.regular += 1
+        } else if (mode & 0xF000) == 0x2000 {
+            g.chardev += 1
+        } else if (mode & 0xF000) == 0x6000 {
+            g.blockdev += 1
+        } else if isLnk(mode) {
+            g.symlinks += 1
+        } else if (mode & 0xF000) == 0xC000 {
+        } else if (mode & 0xF000) == 0x1000 {
+        } else {
+            bb.out(curName(&g) + " has mode " + pf("%05llo", mode) + "\n")
+        }
+    } else {
+        g.links += 1
+    }
+    let c = (int(g.inodeCount[nr]) + 1) & 255
+    if c == 0 {
+        bb.out("Warning: inode count too big\n")
+        g.errorsUncorrected = true
+    } else {
+        g.inodeCount[nr] = byte(c)
+    }
+    return true
+}
+
+fn checkFile(g: mut &G, dirIno: int, offset: int) {
+    var z = loadZones(&g, dirIno)
+    var corr = 0
+    let block = mapBlock(mut &g, mut &z, offset / BLOCK_SIZE, mut &corr)
+    storeZones(mut &g, dirIno, &z)
+    if corr != 0 { g.changed = true }
+    var blk: []byte = array(BLOCK_SIZE, byte(0))
+    readBlock(mut &g, block, mut &blk)
+    let name = (offset % BLOCK_SIZE) + 2
+    var ino = u16at(&blk, name - 2)
+    if ino > sInodes(&g) {
+        bb.out(curName(&g) + " contains a bad inode number for file '" + cstr(&blk, name, g.namelen) + "'. ")
+        if ask(mut &g, "Remove", true) {
+            put16(mut &blk, name - 2, 0)
+            writeBlock(mut &g, block, &blk)
+        }
+        ino = 0
+    }
+    pushFilename(mut &g, &blk, name)
+    let have = getInode(mut &g, ino)
+    popFilename(mut &g)
+    let nm = cstr(&blk, name, BLOCK_SIZE)
+    if offset == 0 {
+        if have && nm == "." { return }
+        bb.out(curName(&g) + ": bad directory: '.' isn't first\n")
+        g.errorsUncorrected = true
+    }
+    if offset == g.dirsize {
+        if have && nm == ".." { return }
+        bb.out(curName(&g) + ": bad directory: '..' isn't second\n")
+        g.errorsUncorrected = true
+    }
+    if !have { return }
+    pushFilename(mut &g, &blk, name)
+    if g.optList {
+        if g.optVerbose {
+            bb.out(pf("%6lld", ino) + " " + pf("%07llo", inoMode(&g, ino)) + " " + pf("%3lld", inoNlinks(&g, ino)) + " ")
+        }
+        bb.out(curName(&g) + (if isDir(inoMode(&g, ino)) { ":" } else { "" }) + "\n")
+    }
+    checkZones(mut &g, ino)
+    if isDir(inoMode(&g, ino)) { recursiveCheck(mut &g, ino) }
+    popFilename(mut &g)
+}
+
+fn recursiveCheck(g: mut &G, ino: int) {
+    if !isDir(inoMode(&g, ino)) { die(&g, "internal error") }
+    if inoSize(&g, ino) < 2 * g.dirsize {
+        bb.out(curName(&g) + ": bad directory: size<32")
+        g.errorsUncorrected = true
+    }
+    var offset = 0
+    while offset < inoSize(&g, ino) {
+        checkFile(mut &g, ino, offset)
+        offset = (offset + g.dirsize) & 0xffffffff
+    }
+}
+
+fn badZone(i: int): bool {
+    var buffer: []byte = array(BLOCK_SIZE, byte(0))
+    xio.xlseek(DEV_FD, BLOCK_SIZE * i, sys.SEEK_SET)
+    return sys.fullRead(DEV_FD, mut &buffer, BLOCK_SIZE) != BLOCK_SIZE
+}
+
+fn checkCounts(g: mut &G) {
+    let ninodes = sInodes(&g)
+    for i in 1..(ninodes + 1) {
+        if g.optWarnMode && inoMode(&g, i) != 0 && !inodeInUse(&g, i) {
+            bb.out("Inode " + pf("%lld", i) + " has non-zero mode. ")
+            if ask(mut &g, "Clear", true) {
+                setInoMode(mut &g, i, 0)
+                g.changed = true
+            }
+        }
+        if g.inodeCount[i] == byte(0) {
+            if !inodeInUse(&g, i) { continue }
+            bb.out("Unused inode " + pf("%lld", i) + " is marked as 'used' in the bitmap. ")
+            if ask(mut &g, "Clear", true) { unmarkInode(mut &g, i) }
+            continue
+        }
+        if !inodeInUse(&g, i) {
+            bb.out("Inode " + pf("%lld", i) + " is used, but marked as 'unused' in the bitmap. ")
+            if ask(mut &g, "Set", true) { markInode(mut &g, i) }
+        }
+        if inoNlinks(&g, i) != int(g.inodeCount[i]) {
+            bb.out("Inode " + pf("%lld", i) + " (mode=" + pf("%07llo", inoMode(&g, i)) + "), i_nlinks=" + pf("%lld", inoNlinks(&g, i))
+                + ", counted=" + pf("%lld", int(g.inodeCount[i])) + ". ")
+            if ask(mut &g, "Set i_nlinks to count", true) {
+                setInoNlinks(mut &g, i, int(g.inodeCount[i]))
+                g.changed = true
+            }
+        }
+    }
+    let nzones = sZones(&g)
+    for i in sFirstzone(&g)..nzones {
+        let inUse = if zoneInUse(&g, i) { 1 } else { 0 }
+        let cnt = int(g.zoneCount[i])
+        if inUse == cnt { continue }
+        if cnt == 0 {
+            if badZone(i) { continue }
+            bb.out("Zone " + pf("%lld", i) + " is marked 'in use', but no file uses it. ")
+            if ask(mut &g, "Unmark", true) { unmarkZone(mut &g, i) }
+            continue
+        }
+        bb.out("Zone " + pf("%lld", i) + ": " + (if inUse != 0 { "" } else { "not " }) + "in use, counted=" + pf("%lld", cnt) + "\n")
+    }
+}
+
+fn check(g: mut &G) {
+    for i in 0..len(g.inodeCount) { g.inodeCount[i] = byte(0) }
+    for i in 0..len(g.zoneCount) { g.zoneCount[i] = byte(0) }
+    checkZones(mut &g, MINIX_ROOT_INO)
+    recursiveCheck(mut &g, MINIX_ROOT_INO)
+    checkCounts(mut &g)
+}
+
+// ---------------------------------------------------------------- tables
+
+fn writeSuperblock(g: mut &G) {
+    // Set the state of the filesystem based on whether or not there are uncorrected errors.
+    // The filesystem valid flag is unconditionally set if we get this far.
+    var st = sState(&g) | MINIX_VALID_FS | MINIX_ERROR_FS
+    if !g.errorsUncorrected { st = st & ~MINIX_ERROR_FS & 0xffff }
+    put16(mut &g.sb, 18, st)
+    xio.xlseek(DEV_FD, BLOCK_SIZE, sys.SEEK_SET)
+    if sys.fullWrite(DEV_FD, &g.sb, BLOCK_SIZE) != BLOCK_SIZE { die(&g, "can't write superblock") }
+}
+
+fn writeTables(g: mut &G) {
+    writeSuperblock(mut &g)
+    let im = sImaps(&g) * BLOCK_SIZE
+    if im != sys.safeWrite(DEV_FD, &g.inodeMap[0..im], im) { die(&g, "can't write inode map") }
+    let zm = sZmaps(&g) * BLOCK_SIZE
+    if zm != sys.safeWrite(DEV_FD, &g.zoneMap[0..zm], zm) { die(&g, "can't write zone map") }
+    let ib = inodeBufferSize(&g)
+    if ib != sys.safeWrite(DEV_FD, &g.inodeBuffer[0..ib], ib) { die(&g, "can't write inodes") }
+}
+
+fn getDirsize(g: mut &G) {
+    let o = inoOff(&g, MINIX_ROOT_INO) + zoneOff(&g)
+    let block = getW(&g.inodeBuffer, o, zw(&g))
+    var blk: []byte = array(BLOCK_SIZE, byte(0))
+    readBlock(mut &g, block, mut &blk)
+    var size = 16
+    while size < BLOCK_SIZE {
+        if blk[size + 2] == byte('.') && blk[size + 3] == byte('.') && blk[size + 4] == byte(0) {
+            g.dirsize = s8(size)
+            g.namelen = s8(size - 2)
+            return
+        }
+        size = size << 1
+    }
+    // use defaults
+}
+
+fn readSuperblock(g: mut &G) {
+    xio.xlseek(DEV_FD, BLOCK_SIZE, sys.SEEK_SET)
+    if sys.fullRead(DEV_FD, mut &g.sb, BLOCK_SIZE) != BLOCK_SIZE { die(&g, "can't read superblock") }
+    // already initialized to: namelen = 14; dirsize = 16; version2 = 0
+    let magic = sMagic(&g)
+    if magic == MINIX1_SUPER_MAGIC {
+    } else if magic == MINIX1_SUPER_MAGIC2 {
+        g.namelen = 30
+        g.dirsize = 32
+    } else if magic == MINIX2_SUPER_MAGIC {
+        g.version2 = true
+    } else if magic == MINIX2_SUPER_MAGIC2 {
+        g.namelen = 30
+        g.dirsize = 32
+        g.version2 = true
+    } else {
+        die(&g, "bad magic number in superblock")
+    }
+    if sZonesize(&g) != 0 || BLOCK_SIZE != 1024 { die(&g, "only 1k blocks/zones supported") }
+    if sImaps(&g) * BLOCK_SIZE * 8 < sInodes(&g) + 1 { die(&g, "bad s_imap_blocks field in superblock") }
+    if sZmaps(&g) * BLOCK_SIZE * 8 < ((sZones(&g) - sFirstzone(&g) + 1) & 0xffffffff) {
+        die(&g, "bad s_zmap_blocks field in superblock")
+    }
+}
+
+fn readTables(g: mut &G) {
+    g.inodeMap = array(sImaps(&g) * BLOCK_SIZE, byte(0))
+    g.zoneMap = array(sZmaps(&g) * BLOCK_SIZE, byte(0))
+    let ib = inodeBufferSize(&g)
+    g.inodeBuffer = array(ib, byte(0))
+    g.inodeCount = array(sInodes(&g) + 1, byte(0))
+    g.zoneCount = array(sZones(&g), byte(0))
+    let im = sImaps(&g) * BLOCK_SIZE
+    if im != sys.read(DEV_FD, mut &g.inodeMap[0..im], im) { die(&g, "can't read inode map") }
+    let zm = sZmaps(&g) * BLOCK_SIZE
+    if zm != sys.read(DEV_FD, mut &g.zoneMap[0..zm], zm) { die(&g, "can't read zone map") }
+    if ib != sys.read(DEV_FD, mut &g.inodeBuffer[0..ib], ib) { die(&g, "can't read inodes") }
+    if normFirstzone(&g) != sFirstzone(&g) {
+        bb.out("warning: firstzone!=norm_firstzone\n")
+        g.errorsUncorrected = true
+    }
+    getDirsize(mut &g)
+    if g.optShow {
+        bb.out(pf("%llu", sInodes(&g)) + " inodes\n"
+            + pf("%llu", sZones(&g)) + " blocks\n"
+            + "Firstdatazone=" + pf("%llu", sFirstzone(&g)) + " (" + pf("%llu", normFirstzone(&g)) + ")\n"
+            + "Zonesize=" + pf("%llu", BLOCK_SIZE << sZonesize(&g)) + "\n"
+            + "Maxsize=" + pf("%llu", sMaxsize(&g)) + "\n"
+            + "Filesystem state=" + pf("%llu", sState(&g)) + "\n"
+            + "namelen=" + pf("%llu", g.namelen & 0xffffffff) + "\n\n")
+    }
+}
+
+// set_termios_to_raw(STDIN_FILENO, &sv_termios, 0)
+fn setTermiosToRaw(g: mut &G) {
+    var old: []byte = array(60, byte(0))
+    sys.tcgetattr(0, mut &old)
+    g.svTermios = old.clone()
+    var nw = old.clone()
+    var lflag = u32at(&nw, LFLAG)
+    lflag = lflag & ~(2 | 8 | 0x40)       // ICANON | ECHO | ECHONL
+    put32(mut &nw, LFLAG, lflag & 0xffffffff)
+    nw[CC + VMIN] = byte(1)               // reads will block only if < 1 char is available
+    nw[CC + VTIME] = byte(0)              // no timeout (reads block forever)
+    sys.tcsetattr(0, 0, &nw)
+}
+
+pub fn main(argv: []str): int {
+    bb.setRetval(8)                       // xfunc_error_retval = 8
+    var g = G{version2: false, changed: false, errorsUncorrected: false, termiosSet: false, dirsize: 16, namelen: 14,
+        deviceName: "", directory: 0, regular: 0, blockdev: 0, chardev: 0, links: 0, symlinks: 0, total: 0,
+        inodeBuffer: [], inodeMap: [], zoneMap: [], inodeCount: [], zoneCount: [],
+        nameDepth: 0, cur: array(MAX_DEPTH * MINIX_NAME_MAX + 2, byte(0)), curLen: 1, comps: array(MAX_DEPTH + 2, 0),
+        svTermios: [], sb: array(BLOCK_SIZE, byte(0)),
+        optList: false, optAutomatic: false, optRepair: false, optVerbose: false, optShow: false, optWarnMode: false,
+        optForce: false}
+    g.cur[0] = byte('/')
+
+    var a = argv.clone()
+    let o = getopt.getopt32(&a, "^larvsmf\0=1:ar")      // one arg; -a assumes -r
+    g.optList = o.on('l')
+    g.optAutomatic = o.on('a')
+    g.optRepair = o.on('r')
+    g.optVerbose = o.on('v')
+    g.optShow = o.on('s')
+    g.optWarnMode = o.on('m')
+    g.optForce = o.on('f')
+    let optManual = g.optRepair && !g.optAutomatic
+    g.deviceName = o.argv[0].clone()
+
+    checkMount(mut &g)                    // trying to check a mounted filesystem?
+    if optManual {
+        if !sys.isatty(0) || !sys.isatty(1) { die(&g, "need terminal for interactive repairs") }
+    }
+    xio.xmoveFd(xio.xopen(&g.deviceName, if g.optRepair { sys.O_RDWR } else { sys.O_RDONLY }), DEV_FD)
+    readSuperblock(mut &g)
+
+    // Determine whether or not we should continue with the checking. This is based on the
+    // status of the filesystem valid and error flags and whether or not the -f switch was
+    // specified on the command line.
+    bb.out(bb.applet() + ": " + bb.BANNER + "\n")
+    if (sState(&g) & MINIX_ERROR_FS) == 0 && (sState(&g) & MINIX_VALID_FS) != 0 && !g.optForce {
+        if g.optRepair { bb.out(g.deviceName + " is clean, check is skipped\n") }
+        return 0
+    } else if g.optForce {
+        bb.out("Forcing filesystem check on " + g.deviceName + "\n")
+    } else if g.optRepair {
+        bb.out("Filesystem on " + g.deviceName + " is dirty, needs checking\n")
+    }
+    readTables(mut &g)
+    if optManual {
+        setTermiosToRaw(mut &g)
+        g.termiosSet = true
+    }
+    // check_root: the root inode is a directory
+    if !isDir(inoMode(&g, MINIX_ROOT_INO)) { die(&g, "root inode isn't a directory") }
+    check(mut &g)
+
+    if g.optVerbose {
+        var freeCnt = 0
+        let ninodes = sInodes(&g)
+        for i in 1..(ninodes + 1) { if !inodeInUse(&g, i) { freeCnt += 1 } }
+        bb.out("\n" + pf("%6llu", ninodes - freeCnt) + " inodes used (" + pf("%llu", 100 * (ninodes - freeCnt) / ninodes) + "%)\n")
+        freeCnt = 0
+        let nzones = sZones(&g)
+        for i in sFirstzone(&g)..nzones { if !zoneInUse(&g, i) { freeCnt += 1 } }
+        bb.out(pf("%6llu", nzones - freeCnt) + " zones used (" + pf("%llu", 100 * (nzones - freeCnt) / nzones) + "%)\n\n"
+            + pf("%6llu", g.regular) + " regular files\n"
+            + pf("%6llu", g.directory) + " directories\n"
+            + pf("%6llu", g.chardev) + " character device files\n"
+            + pf("%6llu", g.blockdev) + " block device files\n"
+            + pf("%6llu", (g.links - 2 * g.directory + 1) & 0xffffffff) + " links\n"
+            + pf("%6llu", g.symlinks) + " symbolic links\n"
+            + "------\n"
+            + pf("%6llu", (g.total - 2 * g.directory + 1) & 0xffffffff) + " files\n")
+    }
+    if g.changed {
+        writeTables(mut &g)
+        bb.out("FILE SYSTEM HAS BEEN CHANGED\n")
+        bb.flushAll()
+        sys.sync()
+    } else if g.optRepair {
+        writeSuperblock(mut &g)
+    }
+    if optManual { sys.tcsetattr(0, 0, &g.svTermios) }
+    var retcode = 0
+    if g.changed { retcode += 3 }
+    if g.errorsUncorrected { retcode += 4 }
+    return retcode
+}

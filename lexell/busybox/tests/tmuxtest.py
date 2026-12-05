@@ -29,7 +29,7 @@ REF = os.environ.get('BB_REF', os.path.expanduser('~/Work/ref/busybox-dl/busybox
 sys.path.insert(0, HERE)
 from difftest import make_links, tree, limit_case, CASE_AS_LIMIT, memcap_scope, sweep  # noqa: E402
 
-BANNER = re.compile(r'BusyBox v[^\n]* multi-call binary\.')
+BANNER = re.compile(r'BusyBox v[^\n]* multi-call binary\.|(?<=: )BusyBox v[^\n]*\)$', re.M)  # also fsck.minix's "NAME: BANNER" line
 
 def parse(path):
     cases, cur = [], None
