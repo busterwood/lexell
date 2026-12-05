@@ -227,3 +227,4 @@
 | syslogd | sysklogd/syslogd.c | no upstream tests | 33/33 | n/a |
 | klogd | sysklogd/klogd.c | no upstream tests | 5/5 (error path only: reading the kernel log needs CAP_SYSLOG) | n/a |
 | logread | sysklogd/logread.c | no upstream tests | 9/9 | n/a |
+| crond | miscutils/crond.c | no upstream tests | 24/24 (jobs fire at a minute boundary; the hourly rescan and the time-jump branch are not reachable) | n/a |
