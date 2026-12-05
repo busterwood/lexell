@@ -1,0 +1,843 @@
+// lineedit: read_line_input of libbb/lineedit.c, as ed uses it: no history
+// state (line_input_t is NULL, so flags are 0: no history, no tab
+// completion), FEATURE_EDITING_FANCY_PROMPT and UNICODE_SUPPORT on, vi mode
+// off, unicode homegrown (always on). The tty editing code, read_key and the
+// prompt parser are ported as they are; the SIGWINCH redraw is not (the width
+// is read once per line). Editing output goes to stderr, as in the C code.
+//
+// readLineInput returns len: -1 on read errors or EOF, or on bare Ctrl-D;
+// 0 on Ctrl-C; >0 the length of the line, '\n' included.
+
+import "./bb"
+import "./bb_pwd"
+import "./sys"
+import "./unicode"
+import "./xio"
+
+pub const KEYCODE_UP: int = -2
+pub const KEYCODE_DOWN: int = -3
+pub const KEYCODE_RIGHT: int = -4
+pub const KEYCODE_LEFT: int = -5
+pub const KEYCODE_HOME: int = -6
+pub const KEYCODE_END: int = -7
+pub const KEYCODE_INSERT: int = -8
+pub const KEYCODE_DELETE: int = -9
+pub const KEYCODE_PAGEUP: int = -10
+pub const KEYCODE_PAGEDOWN: int = -11
+const KEYCODE_BACKSPACE: int = -12
+const KEYCODE_D: int = -13
+const KEYCODE_CTRL_RIGHT: int = KEYCODE_RIGHT & ~0x40
+const KEYCODE_CTRL_LEFT: int = KEYCODE_LEFT & ~0x40
+const KEYCODE_ALT_RIGHT: int = KEYCODE_RIGHT & ~0x20
+const KEYCODE_ALT_LEFT: int = KEYCODE_LEFT & ~0x20
+const KEYCODE_ALT_BACKSPACE: int = KEYCODE_BACKSPACE & ~0x20
+const KEYCODE_ALT_D: int = KEYCODE_D & ~0x20
+
+const MAX_LINELEN: int = 1024            // CONFIG_FEATURE_EDITING_MAX_LEN
+const LAST_SUPPORTED_WCHAR: int = 767
+const SUBST_WCHAR: int = 63
+const ESC: str = "\x1b"
+const SEQ_CLEAR_TILL_END_OF_SCREEN: str = "\x1b[J"
+
+// termios (glibc x86-64): c_iflag, c_oflag, c_cflag, c_lflag at 0, 4, 8, 12; c_cc at 17.
+const LFLAG: int = 12
+const CC: int = 17
+const VINTR: int = 0
+const VEOF: int = 4
+const VTIME: int = 5
+const VMIN: int = 6
+const ISIG: int = 1
+const ICANON: int = 2
+const ECHO: int = 8
+const ECHONL: int = 0x40
+
+pub type LineResult = record {
+    pub len: int
+    pub line: str
+}
+
+// ---------------------------------------------------------------- read_key
+
+type KeyBuf = record { pend: []byte }
+
+fn pollIn(fd: int, ms: int): int {
+    while true {
+        let r = sys.poll1(fd, 1, ms)
+        if r >= 0 || sys.errno() != sys.EINTR { return r }
+    }
+    return -1
+}
+
+// One byte from fd; -1 at EOF or on an error.
+fn readByte(fd: int): int {
+    var b: []byte = [byte(0)]
+    let n = sys.safeRead(fd, mut &b, 1)
+    if n <= 0 { return -1 }
+    return int(b[0])
+}
+
+fn escTable(): []str {
+    // each entry: the sequence after ESC, then one char for the key code index; sorted shortest first
+    return ["\x7f", "\x08", "d", "f", "b", "OA", "OB", "OC", "OD", "OH", "OF", "[A", "[B", "[C", "[D", "[H", "[F",
+            "[1~", "[2~", "[3~", "[4~", "[5~", "[6~", "[7~", "[8~", "[1;3C", "[1;3D", "[1;5C", "[1;5D"]
+}
+
+fn escCodes(): []int {
+    return [KEYCODE_ALT_BACKSPACE, KEYCODE_ALT_BACKSPACE, KEYCODE_ALT_D, KEYCODE_ALT_RIGHT, KEYCODE_ALT_LEFT,
+            KEYCODE_UP, KEYCODE_DOWN, KEYCODE_RIGHT, KEYCODE_LEFT, KEYCODE_HOME, KEYCODE_END,
+            KEYCODE_UP, KEYCODE_DOWN, KEYCODE_RIGHT, KEYCODE_LEFT, KEYCODE_HOME, KEYCODE_END,
+            KEYCODE_HOME, KEYCODE_INSERT, KEYCODE_DELETE, KEYCODE_END, KEYCODE_PAGEUP, KEYCODE_PAGEDOWN,
+            KEYCODE_HOME, KEYCODE_END,
+            KEYCODE_ALT_RIGHT, KEYCODE_ALT_LEFT, KEYCODE_CTRL_RIGHT, KEYCODE_CTRL_LEFT]
+}
+
+// read_key: a byte, or a KEYCODE_xxx (negative, <= -2), or -1 at EOF/error.
+// timeout -1 waits forever; kb.pend holds bytes read ahead.
+fn readKey(kb: mut &KeyBuf, fd: int, timeout: int): int {
+    let seqs = escTable()
+    let codes = escCodes()
+    while true {                                     // start_over
+        if len(kb.pend) == 0 {
+            // No data. Wait for input.
+            if timeout >= -1 {
+                let n = pollIn(fd, timeout)
+                if n == 0 { return -1 }              // timed out
+                if n < 0 { return -1 }
+            }
+            let c = readByte(fd)
+            if c < 0 { return -1 }
+            append(mut &kb.pend, byte(c))
+        }
+        let c = int(kb.pend[0])
+        var rest: []byte = []
+        for q in 1..len(kb.pend) { append(mut &rest, kb.pend[q]) }
+        kb.pend = rest
+        // Only ESC starts ESC sequences
+        if c != 27 { return c }
+        // Loop through known ESC sequences
+        var si = 0
+        var gotAll = false
+        while si < len(seqs) {
+            var i = 0
+            let seq = &seqs[si]
+            var matched = false
+            while true {
+                // So far escape sequence matched up to [i-1]
+                if len(kb.pend) <= i {
+                    // Need more chars, read another one if it wouldn't block.
+                    if pollIn(fd, 50) == 0 {
+                        // No more data! Array is sorted from shortest to longest.
+                        gotAll = true
+                        break
+                    }
+                    let b = readByte(fd)
+                    if b < 0 {
+                        kb.pend = []
+                        return -1
+                    }
+                    append(mut &kb.pend, byte(b))
+                }
+                if kb.pend[i] != seq[i] { break }    // This seq doesn't match, go to next
+                if i == len(seq) - 1 {
+                    // Entire seq matched
+                    kb.pend = []
+                    return codes[si]
+                }
+                i += 1
+            }
+            if gotAll || matched { break }
+            si += 1
+        }
+        if !gotAll {
+            // We did not find matching sequence. Try to read more until we time out.
+            while len(kb.pend) < 15 {
+                if pollIn(fd, 50) == 0 { break }
+                let b = readByte(fd)
+                if b < 0 {
+                    kb.pend = []
+                    return -1
+                }
+                append(mut &kb.pend, byte(b))
+            }
+        }
+        // got_all:
+        if len(kb.pend) <= 1 {
+            // Alt-x is usually returned as ESC x. Report ESC, x is remembered for the next call.
+            return 27
+        }
+        // Pretend there was no key pressed, go and wait for a new keypress:
+        kb.pend = []
+    }
+    return -1
+}
+
+// ---------------------------------------------------------------- the editor
+
+type S = record {
+    termw: int
+    x: int
+    y: int
+    prmtLen: int
+    cursor: int
+    cmd: []int                    // command_ps
+    cmdLen: int
+    prompt: str                   // cmdedit_prompt
+    promptLast: str               // prompt_last_line
+    maxsize: int
+    out: str                      // stderr output not yet written
+    kb: KeyBuf
+}
+
+fn flushErr(s: mut &S) {
+    if len(s.out) > 0 {
+        sys.writeStr(2, &s.out)
+        s.out = ""
+    }
+}
+
+fn isSpaceW(c: int): bool { return c == 32 || (c >= 9 && c <= 13) }
+
+fn isPunctW(c: int): bool {
+    return c > 32 && c < 127 && !((c >= 48 && c <= 57) || (c >= 97 && c <= 122) || (c >= 65 && c <= 90))
+}
+
+// Width of a character as adjust_width_and_validate_wc counts it: 1 for all, or substituted.
+fn validateWc(wc: int): int {
+    if wc > LAST_SUPPORTED_WCHAR { return SUBST_WCHAR }
+    if wc <= 0 || wc < 32 || (wc >= 0x7f && wc < 0xa0) { return SUBST_WCHAR }
+    return wc
+}
+
+fn bbPutchar(s: mut &S, c: int) {
+    if c <= 0 { return }
+    unicode.wcrtomb(c, mut &s.out)
+}
+
+// Put 'command_ps[cursor]', cursor++. Advance cursor on screen. If we reached
+// the right margin, scroll text up and remove terminal margin effect.
+fn putCurGlyphAndIncCursor(s: mut &S) {
+    var c = if s.cursor < len(s.cmd) { s.cmd[s.cursor] } else { 0 }
+    if c == 0 {
+        // erase character after end of input string
+        c = 32
+    } else {
+        // advance cursor only if we aren't at the end yet
+        s.cursor += 1
+        c = validateWc(c)
+        s.x += 1
+    }
+    let ofsToRight = s.x - s.termw
+    if ofsToRight <= 0 || true { bbPutchar(s, c) }
+    if ofsToRight >= 0 {
+        // we go to the next line (HACK_FOR_WRONG_WIDTH: force it with CR LF)
+        s.out += "\r\n"
+        s.y += 1
+        s.x = 0
+    }
+}
+
+// Move to end of line (by printing all chars till the end)
+fn putTillEndAndAdvCursor(s: mut &S) {
+    while s.cursor < s.cmdLen { putCurGlyphAndIncCursor(s) }
+}
+
+// Go to the next line
+fn gotoNewLine(s: mut &S) {
+    putTillEndAndAdvCursor(s)
+    // "cursor == 0" is only if prompt is "" and user input is empty
+    if s.cursor == 0 || s.x != 0 { s.out.addByte('\n') }
+}
+
+fn beep(s: mut &S) { s.out.addByte(7) }
+
+// Full or last/sole prompt line, reset edit cursor, calculate terminal cursor.
+fn putPromptCustom(s: mut &S, isFull: bool) {
+    s.out += if isFull { s.prompt.clone() } else { s.promptLast.clone() }
+    s.cursor = 0
+    s.y = s.prmtLen / s.termw         // new quasireal y
+    s.x = s.prmtLen % s.termw
+}
+
+// Move back one character (optimized for slow terminals)
+fn inputBackward(s: mut &S, numIn: int) {
+    var num = numIn
+    if num > s.cursor { num = s.cursor }
+    if num == 0 { return }
+    s.cursor -= num
+    if s.x >= num {
+        s.x -= num
+        if num <= 4 {
+            while num > 0 {
+                s.out.addByte(8)
+                num -= 1
+            }
+            return
+        }
+        s.out += ESC + "[" + num.toStr() + "D"
+        return
+    }
+    // Need to go one or more lines up
+    // num = chars to go back from the beginning of current line:
+    num -= s.x
+    // num=1...w: one line up, w+1...2w: two, etc:
+    let linesUp = 1 + (num - 1) / s.termw
+    s.x = (s.termw * s.y - num) % s.termw
+    s.y -= linesUp
+    // go to 1st column; go up
+    s.out += "\r" + ESC + "[" + linesUp.toStr() + "A"
+    // go to correct column. Need to *make sure* we skip it if cmdedit_x == 0
+    if s.x != 0 { s.out += ESC + "[" + s.x.toStr() + "C" }
+}
+
+fn drawCustom(s: mut &S, y: int, backCursor: int, isFull: bool) {
+    if y > 0 { s.out += ESC + "[" + y.toStr() + "A" }      // up y lines
+    s.out.addByte('\r')
+    putPromptCustom(s, isFull)
+    putTillEndAndAdvCursor(s)
+    s.out += SEQ_CLEAR_TILL_END_OF_SCREEN
+    inputBackward(s, backCursor)
+}
+
+// Move y lines up, draw last/sole prompt line, editor line[s], and clear tail.
+fn redraw(s: mut &S, y: int, backCursor: int) { drawCustom(s, y, backCursor, false) }
+
+// Like above, but without moving up, and while using all the prompt lines.
+fn drawFull(s: mut &S, backCursor: int) { drawCustom(s, 0, backCursor, true) }
+
+// Delete the char in front of the cursor
+fn inputDelete(s: mut &S) {
+    let j = s.cursor
+    if j == s.cmdLen { return }
+    var nc: []int = []
+    for q in 0..len(s.cmd) { if q != j { append(mut &nc, s.cmd[q]) } }
+    s.cmd = nc
+    s.cmdLen -= 1
+    putTillEndAndAdvCursor(s)
+    // Last char is still visible, erase it (and more)
+    s.out += SEQ_CLEAR_TILL_END_OF_SCREEN
+    inputBackward(s, s.cursor - j)           // back to old pos cursor
+}
+
+// Delete the char in back of the cursor
+fn inputBackspace(s: mut &S) {
+    if s.cursor > 0 {
+        inputBackward(s, 1)
+        inputDelete(s)
+    }
+}
+
+// Move forward one character
+fn inputForward(s: mut &S) {
+    if s.cursor < s.cmdLen { putCurGlyphAndIncCursor(s) }
+}
+
+fn cmdAt(s: &S, i: int): int { return if i >= 0 && i < len(s.cmd) { s.cmd[i] } else { 0 } }
+
+fn ctrlLeft(s: mut &S) {
+    while true {
+        inputBackward(s, 1)
+        if s.cursor == 0 { break }
+        let c = cmdAt(s, s.cursor)
+        if c != 32 && !isPunctW(c) {
+            // we reached a "word" delimited by spaces/punct. go to its beginning
+            while true {
+                let d = cmdAt(s, s.cursor - 1)
+                if d == 32 || isPunctW(d) { break }
+                inputBackward(s, 1)
+                if s.cursor == 0 { break }
+            }
+            break
+        }
+    }
+}
+
+fn ctrlRight(s: mut &S) {
+    while true {
+        var c = cmdAt(s, s.cursor)
+        if c == 0 { break }
+        if c != 32 && !isPunctW(c) {
+            // we reached a "word" delimited by spaces/punct. go to its end + 1
+            while true {
+                inputForward(s)
+                c = cmdAt(s, s.cursor)
+                if c == 0 || c == 32 || isPunctW(c) { break }
+            }
+            break
+        }
+        inputForward(s)
+    }
+}
+
+// load_string: the characters of src (up to maxsize - 1) into command_ps.
+fn loadString(s: mut &S, src: &str): int {
+    s.cmd = []
+    match unicode.mbstowcs(src.bytes()) {
+        Some(w) {
+            for q in 0..len(w) { if q < s.maxsize - 1 { append(mut &s.cmd, w[q]) } }
+        }
+        None {}
+    }
+    return len(s.cmd)
+}
+
+// ---------------------------------------------------------------- the prompt
+
+// bb_process_escape_sequence on s at i (just after the backslash): the char and the new index.
+// TODO dedupe: libbb/process_escape_sequence.c
+fn processEscape(p: &str, iIn: int): []int {
+    var q = iIn
+    var n = 0
+    var base = 8
+    var numDigits = 0
+    if q < len(p) && p[q] == 'x' {
+        q += 1
+        base = 16
+        numDigits += 1
+    }
+    while true {
+        let ch = if q < len(p) { int(p[q]) } else { 0 }
+        var d = ch - 48
+        if d < 0 || d >= 10 {
+            var lc = ch
+            if lc >= 65 && lc <= 90 { lc += 32 }
+            d = lc - 97
+            if d >= 0 { d += 10 }
+        }
+        if d < 0 || d >= base {
+            if base == 16 {
+                numDigits -= 1
+                if numDigits == 0 { return [92, iIn] }     // \x<bad_char>
+            }
+            break
+        }
+        let r = n * base + d
+        if r > 255 { break }
+        n = r
+        q += 1
+        numDigits += 1
+        if numDigits >= 3 { break }
+    }
+    if numDigits == 0 {
+        // Not octal or hex escape sequence. Is it one-letter one?
+        let from = "abefnrtv\\"
+        let to: []int = [7, 8, 27, 12, 10, 13, 9, 11, 92]
+        let ch = if q < len(p) { p[q] } else { byte(0) }
+        for k in 0..len(from) {
+            if from[k] == ch && ch != 0 { return [to[k], q + 1] }
+        }
+        return [92, iIn]
+    }
+    return [n, q]
+}
+
+fn homeDir(): str {
+    match sys.getenv("HOME") {
+        Some(h) { return h }
+        None {}
+    }
+    match bb_pwd.getpwuid(sys.getuid()) {
+        Some(pw) { return pw.dir }
+        None {}
+    }
+    return ""
+}
+
+// parse_and_put_prompt (FEATURE_EDITING_FANCY_PROMPT): sets prompt, promptLast, prmtLen and prints the prompt.
+fn parseAndPutPrompt(s: mut &S, prmt: &str) {
+    var mem = ""
+    var cwd = ""
+    var haveCwd = false
+    var flgNotLength = byte('[')
+    s.prmtLen = 0
+    var i = 0
+    while i < len(prmt) {
+        var pbuf = ""
+        var c = int(prmt[i])
+        i += 1
+        var isChar = true            // pbuf is the single char c
+        if c == 92 {
+            var cc = if i < len(prmt) { int(prmt[i]) } else { 0 }
+            var consumed = false
+            if cc != 116 {                         // don't treat \t as tab
+                let r = processEscape(prmt, i)
+                if r[1] != i {
+                    c = r[0]
+                    i = r[1]
+                    consumed = true
+                }
+            }
+            if !consumed {
+                if i >= len(prmt) { break }
+                c = int(prmt[i])
+                i += 1
+                if c == 117 {
+                    pbuf = ""
+                    match bb_pwd.getpwuid(sys.geteuid()) {
+                        Some(pw) { pbuf = pw.name }
+                        None {}
+                    }
+                    isChar = false
+                } else if c == 72 || c == 104 {
+                    pbuf = sys.gethostname()
+                    if c == 104 {
+                        for q in 0..len(pbuf) {
+                            if pbuf[q] == '.' {
+                                pbuf = pbuf[0..q].clone()
+                                break
+                            }
+                        }
+                    }
+                    isChar = false
+                } else if c == 36 {
+                    c = if sys.geteuid() == 0 { 35 } else { 36 }
+                } else if c == 84 || c == 64 || c == 65 || c == 116 {
+                    // We show all of them as 24-hour HH:MM
+                    let tm = sys.localtime(sys.time())
+                    pbuf = pad2(tm.hour) + ":" + pad2(tm.min)
+                    isChar = false
+                } else if c == 119 || c == 87 {
+                    if !haveCwd {
+                        var cw = ""
+                        match sys.getcwd() {
+                            Some(d) { cw = d }
+                            None { cw = bb.MSG_UNKNOWN }
+                        }
+                        let home = homeDir()
+                        if cw != bb.MSG_UNKNOWN && len(home) > 0 && len(cw) >= len(home) && cw[0..len(home)] == home {
+                            // /home/user[/something] -> ~[/something]
+                            if len(cw) == len(home) || cw[len(home)] == '/' { cw = "~" + cw[len(home)..] }
+                        }
+                        cwd = cw
+                        haveCwd = true
+                    }
+                    pbuf = cwd.clone()
+                    if c == 87 {
+                        var sl = -1
+                        for q in 0..len(pbuf) { if pbuf[q] == '/' { sl = q } }
+                        if sl >= 0 && sl + 1 < len(pbuf) { pbuf = pbuf[sl + 1..].clone() }
+                    }
+                    isChar = false
+                } else if c == 120 || c == 88 {
+                    var l = 0
+                    var val = 0
+                    while l < 3 {
+                        let ch = if i < len(prmt) { int(prmt[i]) } else { 0 }
+                        var d = -1
+                        if ch >= 48 && ch <= 57 { d = ch - 48 }
+                        if ch >= 97 && ch <= 102 { d = ch - 87 }
+                        if ch >= 65 && ch <= 70 { d = ch - 55 }
+                        if d < 0 { break }
+                        let nv = val * 16 + d
+                        if nv > 255 { break }
+                        val = nv
+                        i += 1
+                        l += 1
+                    }
+                    c = if val == 0 { 63 } else { val }
+                } else if c == 91 || c == 93 {
+                    if c == int(flgNotLength) {
+                        // Toggle '['/']' hex 5b/5d
+                        flgNotLength = flgNotLength ^ 6
+                        continue
+                    }
+                }
+            }
+        }
+        if isChar { pbuf = strFromBytes(&[byte(c)]) }
+        let n = len(pbuf)
+        if c == 10 && isChar {
+            s.prmtLen = 0
+        } else if flgNotLength != ']' {
+            if n == 1 {
+                // Only count single-byte characters and the first of multi-byte characters
+                let b0 = pbuf[0]
+                if b0 < 0x80 || b0 >= 0xc0 { s.prmtLen += n }
+            } else {
+                for b in pbuf.bytes() { if b < 0x80 || b >= 0xc0 { s.prmtLen += 1 } }
+            }
+        }
+        mem += pbuf
+    }
+    s.prompt = mem.clone()
+    s.promptLast = mem.clone()
+    var nl = -1
+    for q in 0..len(mem) { if mem[q] == '\n' { nl = q } }
+    if nl >= 0 { s.promptLast = mem[nl + 1..].clone() }
+    putPromptCustom(s, true)
+}
+
+fn pad2(v: int): str { return if v < 10 { "0" + v.toStr() } else { v.toStr() } }
+
+// ---------------------------------------------------------------- read_line_input
+
+// lineedit_read_key: a character (decoded from UTF-8), or a KEYCODE, or -1.
+fn lineeditReadKey(s: mut &S, timeout: int): int {
+    flushErr(s)
+    bb.flushAll()
+    var ubuf: []byte = []
+    var tmo = timeout
+    while true {
+        let ic = readKey(mut &s.kb, 0, tmo)
+        if ic < 0 {
+            if ic == -1 && len(ubuf) != 0 {
+                // pushback: Invalid sequence. Save all "bad bytes" except first
+                var pend: []byte = []
+                for q in 1..len(ubuf) { append(mut &pend, ubuf[q]) }
+                for b in &s.kb.pend { append(mut &pend, b) }
+                s.kb.pend = pend
+                return SUBST_WCHAR
+            }
+            return ic                       // KEYCODE_xxx or error
+        }
+        append(mut &ubuf, byte(ic))
+        match unicode.mbstowcs(&ubuf) {
+            Some(w) {
+                if len(w) == 1 { return w[0] }
+            }
+            None {}
+        }
+        // Not (yet?) a valid unicode char
+        if len(ubuf) < 6 {
+            tmo = 50
+            continue
+        }
+        // Invalid sequence. Save all "bad bytes" except first
+        var pend: []byte = []
+        for q in 1..len(ubuf) { append(mut &pend, ubuf[q]) }
+        for b in &s.kb.pend { append(mut &pend, b) }
+        s.kb.pend = pend
+        return SUBST_WCHAR
+    }
+    return -1
+}
+
+// Mimic readline Ctrl-R reverse history search. With no history behind it
+// (the NULL line_input_t) nothing ever matches: the prompt changes, typed
+// characters are dropped with a beep, a control key ends the search.
+fn reverseISearch(s: mut &S, timeout: int): int {
+    let savedPrompt = s.promptLast.clone()
+    let savedLen = s.prmtLen
+    s.promptLast = "(reverse-i-search)'': "
+    s.prmtLen = len(s.promptLast)
+    redraw(s, s.y, s.cmdLen - s.cursor)
+    var ic = 0
+    while true {
+        ic = lineeditReadKey(s, timeout)
+        if ic != 18 && ic != 8 && ic != 0x7f {
+            if ic < 32 || ic >= (1 << 20) { break }
+        }
+        // Not found (the typed character is dropped again, as in C)
+        beep(s)
+    }
+    s.promptLast = savedPrompt
+    s.prmtLen = savedLen
+    redraw(s, s.y, s.cmdLen - s.cursor)
+    return ic
+}
+
+fn u32at(t: &[byte], at: int): int {
+    return int(t[at]) | (int(t[at + 1]) << 8) | (int(t[at + 2]) << 16) | (int(t[at + 3]) << 24)
+}
+fn setU32(t: mut &[byte], at: int, v: int) {
+    t[at] = byte(v & 0xff)
+    t[at + 1] = byte((v >> 8) & 0xff)
+    t[at + 2] = byte((v >> 16) & 0xff)
+    t[at + 3] = byte((v >> 24) & 0xff)
+}
+
+// fgets(command, maxsize, stdin) then strlen: the line (up to a NUL) and its length.
+fn fgetsLine(inp: mut &xio.File, maxsize: int): LineResult {
+    var line = ""
+    var got = false
+    while len(line) < maxsize - 1 {
+        let c = inp.getc()
+        if c < 0 { break }
+        got = true
+        line.addByte(byte(c))
+        if c == 10 { break }
+    }
+    if !got { return LineResult{len: -1, line: ""} }
+    var z = 0
+    while z < len(line) && line[z] != 0 { z += 1 }
+    line = line[0..z].clone()
+    return LineResult{len: len(line), line: line}
+}
+
+pub fn readLineInput(inp: mut &xio.File, prompt: &str, maxsizeIn: int): LineResult {
+    var s = S{termw: 80, x: 0, y: 0, prmtLen: 0, cursor: 0, cmd: [], cmdLen: 0, prompt: "", promptLast: "",
+              maxsize: maxsizeIn, out: "", kb: KeyBuf{pend: []}}
+    var initial: []byte = array(60, byte(0))
+    let n = sys.tcgetattr(0, mut &initial)
+    if n != 0 || (u32at(&initial, LFLAG) & (ECHO | ICANON)) == ICANON {
+        // Happens when stdin is not a terminal (or after stty -echo).
+        bb.flushAll()
+        parseAndPutPrompt(mut &s, prompt)
+        flushErr(mut &s)
+        return fgetsLine(inp, maxsizeIn)
+    }
+    var neu: []byte = array(60, byte(0))
+    for q in 0..60 { neu[q] = initial[q] }
+    // Turn off buffered input, echoing, and signals; reads block until 1 char is available
+    setU32(mut &neu, LFLAG, u32at(&initial, LFLAG) & ~(ICANON | ECHO | ECHONL | ISIG))
+    neu[CC + VMIN] = 1
+    neu[CC + VTIME] = 0
+    if maxsizeIn > MAX_LINELEN { s.maxsize = MAX_LINELEN }
+    let maxsize = s.maxsize
+    let vintr = int(initial[CC + VINTR])
+    let veof = int(initial[CC + VEOF])
+    bb.flushAll()
+    sys.tcsetattr(0, 0, &neu)
+    // Get width (before printing prompt)
+    s.termw = bb.terminalWidth(0)
+    // Print out the command prompt
+    parseAndPutPrompt(mut &s, prompt)
+    var breakOut = 0
+    while true {
+        s.out += ""
+        var ic = lineeditReadKey(mut &s, -1)
+        var icRaw = ic
+        var again = true
+        while again {
+            again = false
+            if ic == 10 || ic == 13 {
+                // Enter
+                gotoNewLine(mut &s)
+                breakOut = 1
+            } else if ic == 1 {
+                // Control-a -- Beginning of line
+                inputBackward(mut &s, s.cursor)
+            } else if ic == 2 {
+                inputBackward(mut &s, 1)             // Move back one character
+            } else if ic == 5 {
+                // Control-e -- End of line
+                putTillEndAndAdvCursor(mut &s)
+            } else if ic == 6 {
+                inputForward(mut &s)                 // Move forward one character
+            } else if ic == 8 || ic == 0x7f {
+                inputBackspace(mut &s)
+            } else if ic == KEYCODE_DELETE {
+                inputDelete(mut &s)
+            } else if ic == 9 {
+                // TAB: no completion without line_input_t flags
+            } else if ic == 11 {
+                // Control-k -- clear to end of line
+                var nc: []int = []
+                for q in 0..s.cursor { append(mut &nc, s.cmd[q]) }
+                s.cmd = nc
+                s.cmdLen = s.cursor
+                s.out += SEQ_CLEAR_TILL_END_OF_SCREEN
+            } else if ic == 12 {
+                // Control-l -- clear screen: cursor to top,left; clear to the end of screen
+                s.out += ESC + "[H" + ESC + "[J"
+                drawFull(mut &s, s.cmdLen - s.cursor)
+            } else if ic == 14 || ic == 16 || ic == KEYCODE_UP || ic == KEYCODE_DOWN {
+                // history: none
+                beep(mut &s)
+            } else if ic == 21 {
+                // Control-U -- Clear line before cursor
+                if s.cursor > 0 {
+                    s.cmdLen -= s.cursor
+                    var nc: []int = []
+                    for q in s.cursor..len(s.cmd) { append(mut &nc, s.cmd[q]) }
+                    s.cmd = nc
+                    redraw(mut &s, s.y, s.cmdLen)
+                }
+            } else if ic == 23 {
+                // Control-W -- Remove the last word
+                while s.cursor > 0 && isSpaceW(cmdAt(&s, s.cursor - 1)) { inputBackspace(mut &s) }
+                while s.cursor > 0 && !isSpaceW(cmdAt(&s, s.cursor - 1)) { inputBackspace(mut &s) }
+            } else if ic == KEYCODE_ALT_D {
+                // Delete word forward
+                let sc = s.cursor
+                ctrlRight(mut &s)
+                var nc = s.cursor - sc
+                inputBackward(mut &s, nc)
+                while nc > 0 {
+                    nc -= 1
+                    inputDelete(mut &s)
+                }
+            } else if ic == KEYCODE_ALT_BACKSPACE {
+                // Delete word backward
+                var sc = s.cursor
+                ctrlLeft(mut &s)
+                while sc > s.cursor {
+                    sc -= 1
+                    inputDelete(mut &s)
+                }
+            } else if ic == 18 {
+                ic = reverseISearch(mut &s, -1)
+                icRaw = ic
+                again = true
+            } else if ic == KEYCODE_RIGHT {
+                inputForward(mut &s)
+            } else if ic == KEYCODE_LEFT {
+                inputBackward(mut &s, 1)
+            } else if ic == KEYCODE_CTRL_LEFT || ic == KEYCODE_ALT_LEFT {
+                ctrlLeft(mut &s)
+            } else if ic == KEYCODE_CTRL_RIGHT || ic == KEYCODE_ALT_RIGHT {
+                ctrlRight(mut &s)
+            } else if ic == KEYCODE_HOME {
+                inputBackward(mut &s, s.cursor)
+            } else if ic == KEYCODE_END {
+                putTillEndAndAdvCursor(mut &s)
+            } else if ic == -1 {
+                // error (e.g. EIO when tty is destroyed)
+                breakOut = -1
+                s.cmdLen = -1
+            } else if vintr != 0 && icRaw == vintr {
+                // Ctrl-C (usually) - stop gathering input
+                s.cmdLen = 0
+                s.cmd = []
+                breakOut = -1                       // "do not append '\n'"
+            } else if veof != 0 && icRaw == veof {
+                // Ctrl-D (usually) - delete one character, or exit if len=0 and no chars to delete
+                if s.cmdLen == 0 {
+                    breakOut = -1
+                    s.cmdLen = -1
+                } else {
+                    inputDelete(mut &s)
+                }
+            } else if ic < 32 || ic >= (1 << 20) {
+                // a control char or an unhandled ESC sequence, which is also ignored.
+            } else if s.cmdLen >= maxsize - 2 {
+                // Not enough space for the char and EOL
+            } else {
+                s.cmdLen += 1
+                if s.cursor == s.cmdLen - 1 {
+                    // We are at the end, append
+                    if len(s.cmd) > s.cursor { s.cmd[s.cursor] = ic } else { append(mut &s.cmd, ic) }
+                    putCurGlyphAndIncCursor(mut &s)
+                } else {
+                    // In the middle, insert
+                    var nc: []int = []
+                    for q in 0..s.cursor { append(mut &nc, s.cmd[q]) }
+                    append(mut &nc, ic)
+                    for q in s.cursor..len(s.cmd) { append(mut &nc, s.cmd[q]) }
+                    s.cmd = nc
+                    let sc = s.cursor + 1
+                    putTillEndAndAdvCursor(mut &s)
+                    // to prev x pos + 1
+                    inputBackward(mut &s, s.cursor - sc)
+                }
+            }
+        }
+        if breakOut != 0 { break }
+    }
+    var line = ""
+    var rlen = s.cmdLen
+    if rlen > 0 {
+        var ws: []int = []
+        for q in 0..rlen { append(mut &ws, s.cmd[q]) }
+        line = unicode.wcstombs(&ws)
+        rlen = len(line)
+    }
+    if breakOut > 0 {
+        line.addByte('\n')
+        rlen += 1
+    }
+    // restore initial_settings
+    flushErr(mut &s)
+    sys.tcsetattr(0, 0, &initial)
+    bb.flushAll()
+    return LineResult{len: rlen, line: line}
+}

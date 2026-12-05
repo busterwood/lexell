@@ -5,6 +5,7 @@
 | cat | coreutils/cat.c | 6/6 | 17/17 | 1/1 |
 | cmp | editors/cmp.c | 8/8 | 47/47 | |
 | diff | editors/diff.c | 18/18 | 146/146 | 1/1 |
+| ed | editors/ed.c | 2/2 | 153/153 | 26/26 |
 | egrep | findutils/grep.c | | (see grep) | |
 | false | coreutils/false.c | 2/2 | 1/1 | |
 | fgrep | findutils/grep.c | | (see grep) | |
