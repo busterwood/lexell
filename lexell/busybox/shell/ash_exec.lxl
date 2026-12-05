@@ -1,0 +1,1269 @@
+// ash_exec: command lookup (find_command), the evaluation of parse trees (evaltree and friends),
+// simple commands (evalcommand), shell functions, traps (dotrap), local variables, evalstring
+// and the command loop of ash.c.
+//
+// The builtins themselves live in ash_builtins; this module reaches them through
+// sh.hooks.builtin(index, argv, flags), which closes the module cycle.
+
+import "../libbb/bb"
+import "../libbb/endofname" as ct
+import "../libbb/errnoset"
+import "../libbb/lineedit"
+import "../libbb/sys"
+import "./ash_core" as core
+import "./ash_signals" as sg
+import "./ash_expand" as expand
+import "./ash_jobs" as jobs
+import "./ash_parse" as parse
+import "./ash_redir" as redir
+import "./shell_common" as sc
+
+extern "c" fn cSetjmp(env: ptr): i32 as "_setjmp"
+
+// find_command actions
+pub const DO_ERR: int = 0x01
+pub const DO_ABS: int = 0x02
+pub const DO_NOFUNC: int = 0x04
+pub const DO_ALTPATH: int = 0x08
+pub const DO_REGBLTIN: int = 0x10
+
+// the index of the bltincmd entry: "regular" builtin that does nothing but return back_exitstatus
+pub const NULL_BLTIN: int = 1000
+pub const DEFAULT_PATH: str = "/sbin:/usr/sbin:/bin:/usr/bin"
+
+var IS_INTERACTIVE: int = 0
+
+pub fn isRegularB(idx: int): bool { return idx == NULL_BLTIN || core.isBuiltinRegular(idx) }
+pub fn isSpecialB(idx: int): bool { return idx != NULL_BLTIN && core.isBuiltinSpecial(idx) }
+pub fn isAssignB(idx: int): bool { return idx != NULL_BLTIN && core.isBuiltinAssign(idx) }
+
+pub fn newEntry(): core.CmdEntry { return core.CmdEntry{cmdtype: core.CMDUNKNOWN, index: 0, func: None} }
+
+fn newline_and_flush_stderr(sh: &core.Sh) {
+    bb.flushAll()
+    sys.writeStr(2, "\n")
+}
+pub fn newlineAndFlushStderr(sh: &core.Sh) { newline_and_flush_stderr(sh) }
+
+// ---------------------------------------------------------------- options changed
+
+// setinteractive: controls whether the shell is interactive or not.
+pub fn setinteractive(sh: mut &core.Sh, on0: int) {
+    let on = on0 + 1
+    if on == IS_INTERACTIVE { return }
+    IS_INTERACTIVE = on
+    sg.setsignal(sh, sys.SIGINT)
+    sg.setsignal(sh, sys.SIGQUIT)
+    sg.setsignal(sh, sys.SIGTERM)
+    if IS_INTERACTIVE > 1 {
+        // Looks like they want an interactive shell (FEATURE_SH_EXTRA_QUIET: no banner)
+        if !sh.hasLi {
+            sh.li = lineedit.newLineInput(lineedit.FOR_SHELL | lineedit.WITH_PATH_LOOKUP)
+            sh.li.hasShVars = true
+            sh.hasLi = true
+        }
+    }
+}
+
+pub fn optschanged(sh: mut &core.Sh) {
+    setinteractive(sh, sh.optlist[core.OPT_I])
+    jobs.setjobctl(sh, sh.optlist[core.OPT_M] != 0)
+    sh.optlist[core.OPT_VI] = 0          // FEATURE_EDITING_VI is off: forcibly keep the option off
+}
+
+// ---------------------------------------------------------------- local variables
+
+fn optlistText(sh: &core.Sh): str {
+    var s = ""
+    for v in sh.optlist { s.addByte(byte(48 + v)) }
+    return s
+}
+
+fn optlistFromText(sh: mut &core.Sh, s: &str) {
+    for i in 0..core.NOPTS { sh.optlist[i] = int(s[i]) - 48 }
+}
+
+// Called after a function returns. Interrupts must be off.
+pub fn poplocalvars(sh: mut &core.Sh) {
+    core.intOff(sh)
+    let ll = pop(mut &sh.localvarStack)
+    // the most recent local first
+    var k = len(ll.lv) - 1
+    while k >= 0 {
+        let lvp = ll.lv[k].clone()
+        k -= 1
+        let vp = lvp.vp
+        if vp < 0 {
+            // $- saved
+            match &lvp.text {
+                Some(t) { optlistFromText(sh, t) }
+                None {}
+            }
+            optschanged(sh)
+        } else if lvp.flags == core.VUNSET {
+            sh.vars[vp].flags = sh.vars[vp].flags & ~(core.VSTRFIXED | core.VREADONLY)
+            let nm = sh.vars[vp].text.clone()
+            core.unsetvar(sh, &nm)
+        } else {
+            let saved = match &lvp.text { Some(t) { t.clone() } None { "" } }
+            if sh.vars[vp].func != core.VF_NONE {
+                let f = sh.vars[vp].func
+                core.varFunc(sh, f, Some(core.varEnd(&saved).clone()))
+            }
+            sh.vars[vp].flags = lvp.flags
+            sh.vars[vp].text = saved
+        }
+    }
+    core.intOn(sh)
+}
+
+// Create a new localvar environment; returns the depth before (the stop mark).
+pub fn pushlocalvars(sh: mut &core.Sh, push: bool): int {
+    let top = len(sh.localvarStack)
+    if !push { return top }
+    core.intOff(sh)
+    append(mut &sh.localvarStack, core.LocalVarList{lv: []})
+    core.intOn(sh)
+    return top
+}
+
+pub fn unwindlocalvars(sh: mut &core.Sh, stop: int) {
+    while len(sh.localvarStack) > stop { poplocalvars(sh) }
+}
+
+// Make a variable a local variable. When a variable is made local, it's value and flags are
+// saved in a localvar structure. The saved values will be restored when the shell function
+// returns. We handle the name "-" as a special case: it makes changes to "set +-options" local.
+pub fn mklocal(sh: mut &core.Sh, name: &str, flags: int) {
+    let eq = core.indexOf(name, '=') >= 0
+    core.intOff(sh)
+    // Cater for duplicate "local".
+    let top = len(sh.localvarStack) - 1
+    var k = len(sh.localvarStack[top].lv) - 1
+    while k >= 0 {
+        let vp = sh.localvarStack[top].lv[k].vp
+        if vp >= 0 && sc.varcmp(&sh.vars[vp].text, name) == 0 {
+            if eq { core.setvareq(sh, name, 0) }
+            // else: it's a duplicate "local VAR" declaration, do nothing
+            core.intOn(sh)
+            return
+        }
+        k -= 1
+    }
+    var lv = core.LocalVar{vp: -1, flags: 0, text: None}
+    if name == "-" {
+        lv.text = Some(optlistText(sh))
+        lv.vp = -1
+    } else {
+        let r = core.findvar(sh, name)
+        var vp = r.cur
+        if vp < 0 {
+            // variable did not exist yet
+            if eq {
+                vp = core.setvareq(sh, name, core.VSTRFIXED | flags)
+            } else {
+                vp = core.setvar(sh, name, None, core.VSTRFIXED | flags)
+            }
+            lv.flags = core.VUNSET
+        } else {
+            lv.text = Some(sh.vars[vp].text.clone())
+            lv.flags = sh.vars[vp].flags
+            // make sure neither "struct var" nor string gets freed during (un)setting:
+            sh.vars[vp].flags = sh.vars[vp].flags | core.VSTRFIXED | core.VTEXTFIXED
+            if eq {
+                core.setvareq(sh, name, flags)
+            } else {
+                // "local VAR" unsets VAR:
+                core.unsetvar(sh, name)
+            }
+        }
+        lv.vp = vp
+    }
+    append(mut &sh.localvarStack[top].lv, lv)
+    core.intOn(sh)
+}
+
+// ---------------------------------------------------------------- exec
+
+fn testExec(st: &sys.Stat): bool {
+    let anyIx = 73                  // S_IXUSR | S_IXGRP | S_IXOTH
+    if !st.isReg() { return false }
+    if (st.mode & anyIx) == 0 { return false }
+    if (st.mode & anyIx) == anyIx { return true }
+    // Executability depends on our euid/egid/supplementary groups
+    var stmode = 1
+    let euid = sys.geteuid()
+    if euid == 0 {
+        stmode = anyIx
+    } else if st.uid == euid {
+        stmode = 64
+    } else if st.gid == sys.getegid() {
+        stmode = 8
+    } else {
+        var inGroups = false
+        for g in sys.getgroups() { if g == st.gid { inGroups = true } }
+        if inGroups { stmode = 8 }
+    }
+    return (st.mode & stmode) != 0
+}
+
+fn tryexec(cmd: &str, argv: &[]str, envp: &[]str) {
+    sys.execve(cmd, argv, envp)
+    if sys.errno() == 8 {           // ENOEXEC
+        // Run "cmd" as a shell script: just call ourselves
+        var nargv: []str = ["ash", cmd.clone()]
+        for i in 1..len(argv) { append(mut &nargv, argv[i].clone()) }
+        sys.execve("/proc/self/exe", &nargv, envp)
+    }
+}
+
+// Exec a program. Never returns. If you change this routine, you may have to change the
+// find_command routine as well.
+pub fn shellexec(sh: mut &core.Sh, prog: &str, argv: &[]str, path: &str, idx0: int): never {
+    var idx = idx0
+    bb.flushAll()
+    let envp = core.listvars(sh, core.VEXPORT, core.VUNSET)
+    var e = 0
+    if core.indexOf(prog, '/') >= 0 {
+        tryexec(prog, argv, &envp)
+        e = sys.errno()
+    } else {
+        e = sys.ENOENT
+        var it = core.newPathIter(path)
+        while true {
+            match core.padvance(sh, mut &it, &argv[0]) {
+                None { break }
+                Some(cmdname) {
+                    idx -= 1
+                    if idx < 0 && sh.pathopt.isNone() {
+                        tryexec(&cmdname, argv, &envp)
+                        let en = sys.errno()
+                        if en != sys.ENOENT && en != sys.ENOTDIR { e = en }
+                    }
+                }
+            }
+        }
+    }
+    // Map to POSIX errors
+    var exerrno = 126
+    if e == sys.ELOOP || e == 36 || e == sys.ENOENT || e == sys.ENOTDIR { exerrno = 127 }
+    sh.exitstatus = exerrno
+    core.ashMsgAndRaise(sh, core.EXEND, prog + ": " + core.errmsg(e, core.E_EXEC))
+}
+
+fn vforkexec(sh: mut &core.Sh, t: &core.Tree, n: int, argv: &[]str, path: &str, idx: int): int {
+    let jp = jobs.makejob(sh, 1)
+    sg.beforeFork()
+    bb.flushAll()
+    let pid = sys.fork()
+    if pid == 0 {
+        sh.random.clear()
+        jobs.forkchild(sh, jp, t, n, core.FORK_FG)
+        sg.prepareForExec()
+        shellexec(sh, &argv[0], argv, path, idx)
+    }
+    sg.afterForkParent()
+    jobs.forkparent(sh, jp, t, n, core.FORK_FG, pid)
+    return jp
+}
+
+// ---------------------------------------------------------------- find_command
+
+fn copyEntryFrom(sh: &core.Sh, cmdp: int, entry: mut &core.CmdEntry) {
+    entry.cmdtype = sh.cmdents[cmdp].cmdtype
+    entry.index = sh.cmdents[cmdp].index
+    match &sh.cmdents[cmdp].func {
+        Some(f) { entry.func = Some(f.share()) }
+        None { entry.func = None }
+    }
+}
+
+// Resolve a command name. pathArg None means PATH itself (the hash table is updated).
+pub fn findCommand(sh: mut &core.Sh, name: &str, act0: int, pathArg: Option[str], entry: mut &core.CmdEntry) {
+    var act = act0
+    entry.func = None
+    // If name contains a slash, don't use PATH or hash table
+    if core.indexOf(name, '/') >= 0 {
+        entry.index = -1
+        if (act & DO_ABS) != 0 {
+            match sys.stat(name) {
+                None {
+                    entry.cmdtype = core.CMDUNKNOWN
+                    return
+                }
+                Some(st) {
+                    if !testExec(&st) {
+                        entry.cmdtype = core.CMDUNKNOWN
+                        return
+                    }
+                }
+            }
+        }
+        entry.cmdtype = core.CMDNORMAL
+        return
+    }
+    var updatetbl = pathArg.isNone()
+    let path = match &pathArg { Some(p) { p.clone() } None { core.pathval(sh) } }
+    if !updatetbl { act = act | DO_ALTPATH }
+
+    // If name is in the table, check answer will be ok
+    let cmdpp = core.cmdlookupPp(sh, name, false)
+    var cmdp = cmdpp.cur
+    if cmdp >= 0 {
+        var bit = 0
+        let cty = sh.cmdents[cmdp].cmdtype
+        if cty == core.CMDNORMAL {
+            bit = DO_ALTPATH | DO_REGBLTIN
+        } else if cty == core.CMDFUNCTION {
+            bit = DO_NOFUNC
+        } else {
+            bit = if core.isBuiltinRegular(sh.cmdents[cmdp].index) { 0 } else { DO_REGBLTIN }
+        }
+        if (act & bit) != 0 {
+            if (act & bit & DO_REGBLTIN) != 0 {
+                entry.cmdtype = core.CMDUNKNOWN
+                return
+            }
+            updatetbl = false
+            cmdp = -1
+        } else if sh.cmdents[cmdp].rehash == 0 {
+            // if not invalidated by cd, we're done
+            copyEntryFrom(sh, cmdp, mut &entry)
+            return
+        }
+        // else: cmdp->rehash is set: check/possibly delete later
+    }
+    // either !cmdp, or cmdp->rehash is set
+
+    // If %builtin not in path, check for builtin next
+    let bidx = core.findBuiltin(name)
+    var outcome = 0                 // 0: not found, 1: success (cmdp), 2: builtin_success
+    var e = sys.ENOENT
+    if bidx >= 0 {
+        if core.isBuiltinRegular(bidx) || (act & DO_ALTPATH) != 0 || sh.builtinloc <= 0 { outcome = 2 }
+    }
+    if outcome == 0 {
+        if (act & DO_REGBLTIN) != 0 {
+            entry.cmdtype = core.CMDUNKNOWN
+            return
+        }
+        // We have to search path.
+        var prev = -1                // where to start
+        if cmdp >= 0 {
+            // doing a rehash
+            if sh.cmdents[cmdp].cmdtype == core.CMDBUILTIN {
+                prev = sh.builtinloc
+            } else {
+                prev = sh.cmdents[cmdp].index
+            }
+        }
+        var idx = -1
+        var it = core.newPathIter(path)
+        while true {
+            let fullname = match core.padvance(sh, mut &it, name) {
+                Some(f) { f }
+                None { break }
+            }
+            idx += 1
+            var lpathopt = ""
+            var hasOpt = false
+            match &sh.pathopt {
+                Some(o) {
+                    hasOpt = true
+                    lpathopt = o.clone()
+                }
+                None {}
+            }
+            if hasOpt {
+                if core.at(&lpathopt, 0) == int('b') {
+                    if bidx >= 0 {
+                        outcome = 2
+                        break
+                    }
+                    continue
+                } else if (act & DO_NOFUNC) == 0 {
+                    // handled below
+                } else {
+                    // ignore unimplemented options
+                    continue
+                }
+            }
+            // if rehash, don't redo absolute path names
+            if core.at(&fullname, 0) == int('/') && idx <= prev {
+                if idx < prev { continue }
+                outcome = 1
+                break
+            }
+            let stt = sys.stat(&fullname)
+            match &stt {
+                None {
+                    let en = sys.errno()
+                    if en != sys.ENOENT && en != sys.ENOTDIR { e = en }
+                    continue
+                }
+                Some(st) {
+                    if hasOpt {
+                        // this is a %func directory
+                        readcmdfile(sh, &fullname)
+                        cmdp = core.cmdlookup(sh, name, false)
+                        if cmdp < 0 || sh.cmdents[cmdp].cmdtype != core.CMDFUNCTION {
+                            core.ashMsgAndRaiseError(sh, name + " not defined in " + fullname)
+                        }
+                        outcome = 1
+                        break
+                    }
+                    e = sys.EACCES           // if we fail, this will be the error
+                    if !testExec(st) { continue }
+                    if !updatetbl {
+                        entry.cmdtype = core.CMDNORMAL
+                        entry.index = idx
+                        return
+                    }
+                    core.intOff(sh)
+                    cmdp = core.cmdlookup(sh, name, true)
+                    sh.cmdents[cmdp].cmdtype = core.CMDNORMAL
+                    sh.cmdents[cmdp].index = idx
+                    core.intOn(sh)
+                    outcome = 1
+                    break
+                }
+            }
+        }
+    }
+    if outcome == 0 {
+        // We failed. If there was an entry for this command, delete it
+        if cmdp >= 0 && updatetbl { core.deleteCmdEntry(sh, cmdpp) }
+        if (act & DO_ERR) != 0 {
+            let hookp = core.cmdlookup(sh, "command_not_found_handle", false)
+            if hookp >= 0 && sh.cmdents[hookp].cmdtype == core.CMDFUNCTION {
+                let argv: []str = ["command_not_found_handle", name.clone()]
+                match &sh.cmdents[hookp].func {
+                    Some(f) {
+                        let g = f.share()
+                        evalfun(sh, g, &argv, 0)
+                    }
+                    None {}
+                }
+                entry.cmdtype = core.CMDUNKNOWN
+                return
+            }
+            core.ashMsg(sh, name + ": " + core.errmsg(e, core.E_EXEC))
+        }
+        entry.cmdtype = core.CMDUNKNOWN
+        return
+    }
+    if outcome == 2 {
+        if !updatetbl {
+            entry.cmdtype = core.CMDBUILTIN
+            entry.index = bidx
+            return
+        }
+        core.intOff(sh)
+        cmdp = core.cmdlookup(sh, name, true)
+        sh.cmdents[cmdp].cmdtype = core.CMDBUILTIN
+        sh.cmdents[cmdp].index = bidx
+        core.intOn(sh)
+    }
+    sh.cmdents[cmdp].rehash = 0
+    copyEntryFrom(sh, cmdp, mut &entry)
+}
+
+// Search for a command. This is called before we fork so that the location of the command
+// will be available in the parent as well as the child.
+fn prehash(sh: mut &core.Sh, t: &core.Tree, n: int) {
+    if t.nodes[n].ty == core.NCMD && t.nodes[n].ch2 != 0 {
+        let a = t.nodes[n].ch2
+        let name = t.nodes[a].text.clone()
+        if ct.endofname(&name, 0) == len(name) {
+            var entry = newEntry()
+            findCommand(sh, &name, 0, None, mut &entry)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- functions
+
+fn copyNode(src: &core.Tree, n0: int, dst: mut &core.Tree): int {
+    var head = 0
+    var tail = 0
+    var n = n0
+    while n != 0 {
+        let nd = src.nodes[n].clone()
+        var cp = nd.clone()
+        cp.next = 0
+        cp.ch1 = 0
+        cp.ch2 = 0
+        cp.ch3 = 0
+        let idx = dst.add(cp)
+        if nd.ch1 != 0 { dst.nodes[idx].ch1 = copyNode(src, nd.ch1, mut &dst) }
+        if nd.ch2 != 0 { dst.nodes[idx].ch2 = copyNode(src, nd.ch2, mut &dst) }
+        if nd.ch3 != 0 { dst.nodes[idx].ch3 = copyNode(src, nd.ch3, mut &dst) }
+        if head == 0 { head = idx } else { dst.nodes[tail].next = idx }
+        tail = idx
+        n = nd.next
+    }
+    return head
+}
+
+// Define a shell function.
+fn defun(sh: mut &core.Sh, t: &core.Tree, n: int) {
+    core.intOff(sh)
+    var dst = core.newTree()
+    // copy only the NDEFUN node itself (not its chain)
+    var one = t.nodes[n].clone()
+    let body = one.ch1
+    one.ch1 = 0
+    one.next = 0
+    let root = dst.add(one)
+    dst.nodes[root].ch1 = copyNode(t, body, mut &dst)
+    let fnode = core.FuncNode{tree: dst, root: root}
+    let name = t.nodes[n].text.clone()
+    core.addcmdentry(sh, &name, core.CmdEntry{cmdtype: core.CMDFUNCTION, index: 0, func: Some(rc(fnode))})
+    core.intOn(sh)
+}
+
+fn setparamList(sh: mut &core.Sh, l: []str) {
+    sh.shellparamNparam = len(l)
+    sh.shellparamP = l
+    sh.shellparamOptind = 1
+    sh.shellparamOptoff = -1
+}
+
+pub fn evalfun(sh: mut &core.Sh, func: rc core.FuncNode, argv: &[]str, flags: int): int {
+    var savetrap: Option[str] = None
+    var hadSave = false
+    if sh.optlist[core.OPT_UE] == 0 {
+        savetrap = sg.trapGet(sh, core.NSIG)
+        hadSave = true
+        sg.trapSet(sh, core.NSIG, None)
+    }
+    let savelineno = sh.lineno
+    let saveN = sh.shellparamNparam
+    let saveOptind = sh.shellparamOptind
+    let saveOptoff = sh.shellparamOptoff
+    let saveP = replace(mut &sh.shellparamP, [])
+    let savefuncline = sh.funcline
+    let savefuncname = sh.funcname.clone()
+    let savehandler = core.handlerGet()
+    let jb = core.jmpbufNew()
+    let e = cSetjmp(jb)
+    if e == 0 {
+        core.handlerSet(jb)
+        core.intOff(sh)
+        let root = func.root
+        sh.funcname = Some(func.tree.nodes[root].text.clone())
+        sh.funcline = func.tree.nodes[root].linno
+        core.intOn(sh)
+        var np: []str = []
+        for i in 1..len(argv) { append(mut &np, argv[i].clone()) }
+        setparamList(sh, np)
+        evaltree(sh, &func.tree, func.tree.nodes[root].ch1, flags & core.EV_TESTED)
+    }
+    // funcdone:
+    core.jmpbufFree(jb)
+    core.intOff(sh)
+    sh.funcname = savefuncname
+    if hadSave {
+        if sg.trapGet(sh, core.NSIG).isNone() { sg.trapSet(sh, core.NSIG, savetrap) }
+    }
+    sh.funcline = savefuncline
+    sh.lineno = savelineno
+    sh.shellparamNparam = saveN
+    sh.shellparamOptind = saveOptind
+    sh.shellparamOptoff = saveOptoff
+    sh.shellparamP = saveP
+    core.handlerSet(savehandler)
+    core.intOn(sh)
+    sh.evalskip = sh.evalskip & ~(core.SKIPFUNC | core.SKIPFUNCDEF)
+    return int(e)
+}
+
+// ---------------------------------------------------------------- traps
+
+pub fn dotrap(sh: mut &core.Sh) {
+    if sg.pendingTrapSignal() == 0 { return }
+    var status = sh.savestatus
+    let lastStatus = status
+    if status < 0 {
+        status = sh.exitstatus
+        sh.savestatus = status
+    }
+    sg.beginTrapRound()
+    for sig in 1..core.NSIG {
+        if !sg.trapArrived(sig) { continue }
+        if sh.evalskip != 0 {
+            sg.keepPending(sig)
+            break
+        }
+        let p = sg.trapGet(sh, sig)
+        // non-trapped SIGINT is handled separately by raise_interrupt
+        if sig == sys.SIGINT && p.isNone() { continue }
+        sg.takeTrap(sig)
+        match &p {
+            None { continue }
+            Some(s) {
+                sh.trapDepth += 1
+                evalstring(sh, s, 0)
+                sh.trapDepth -= 1
+                if sh.evalskip != core.SKIPFUNC { sh.exitstatus = status }
+            }
+        }
+    }
+    sh.savestatus = lastStatus
+}
+
+fn runErrTrap(sh: mut &core.Sh) {
+    sh.inTrapERR = true
+    sh.trapDepth += 1
+    let savehandler = core.handlerGet()
+    let jb = core.jmpbufNew()
+    let err = cSetjmp(jb)
+    if err == 0 {
+        core.handlerSet(jb)
+        sh.savestatus = sh.exitstatus
+        let tr = match &sg.trapGet(sh, core.NSIG) { Some(s) { s.clone() } None { "" } }
+        evalstring(sh, &tr, 0)
+    }
+    core.jmpbufFree(jb)
+    sh.trapDepth -= 1
+    sh.inTrapERR = false
+    redir.restoreHandlerExpandarg(sh, savehandler, int(err))
+    sh.exitstatus = sh.savestatus
+}
+
+// ---------------------------------------------------------------- evaltree
+
+pub fn evaltreenr(sh: mut &core.Sh, t: &core.Tree, n: int, flags: int): never {
+    evaltree(sh, t, n, flags)
+    sys.exitNow(sh.exitstatus)
+}
+
+// Evaluate a parse tree. The value is left in sh.exitstatus.
+pub fn evaltree(sh: mut &core.Sh, t: &core.Tree, n0: int, flags: int): int {
+    var n = n0
+    var checkexit = 0
+    var status = 0
+    if sh.optlist[core.OPT_N] == 0 && n != 0 {
+        dotrap(sh)
+        core.checkint(sh)
+        {
+            let ty = t.nodes[n].ty
+            if ty == core.NNOT {
+                status = if evaltree(sh, t, t.nodes[n].ch1, core.EV_TESTED) == 0 { 1 } else { 0 }
+            } else if ty == core.NREDIR {
+                let ln = t.nodes[n].linno
+                sh.errlinno = ln
+                sh.lineno = ln
+                let rd = t.nodes[n].ch2
+                let ops = redir.expredir(sh, t, rd)
+                redir.pushredir(sh, &ops)
+                status = redir.redirectsafe(sh, t, &ops, redir.REDIR_PUSH)
+                if status == 0 { status = evaltree(sh, t, t.nodes[n].ch1, flags & core.EV_TESTED) }
+                if rd != 0 { redir.popredir(sh, false) }
+            } else if ty == core.NCMD {
+                checkexit = ~flags & core.EV_TESTED
+                status = evalcommand(sh, t, n, flags)
+            } else if ty == core.NFOR {
+                status = evalfor(sh, t, n, flags)
+            } else if ty == core.NWHILE || ty == core.NUNTIL {
+                status = evalloop(sh, t, n, flags)
+            } else if ty == core.NSUBSHELL || ty == core.NBACKGND {
+                checkexit = ~flags & core.EV_TESTED
+                status = evalsubshell(sh, t, n, flags)
+            } else if ty == core.NPIPE {
+                checkexit = ~flags & core.EV_TESTED
+                status = evalpipe(sh, t, n, flags)
+            } else if ty == core.NCASE {
+                status = evalcase(sh, t, n, flags)
+            } else if ty == core.NAND || ty == core.NOR || ty == core.NSEMI {
+                let isOr = ty - core.NAND
+                status = evaltree(sh, t, t.nodes[n].ch1, (flags | ((isOr >> 1) - 1)) & core.EV_TESTED)
+                let stop = (if status == 0 { 1 } else { 0 }) == isOr
+                if !stop && sh.evalskip == 0 {
+                    status = evaltree(sh, t, t.nodes[n].ch2, flags)
+                }
+            } else if ty == core.NIF {
+                status = evaltree(sh, t, t.nodes[n].ch1, core.EV_TESTED)
+                if sh.evalskip == 0 {
+                    if status == 0 {
+                        status = evaltree(sh, t, t.nodes[n].ch2, flags)
+                    } else if t.nodes[n].ch3 != 0 {
+                        status = evaltree(sh, t, t.nodes[n].ch3, flags)
+                    } else {
+                        status = 0
+                    }
+                }
+            } else if ty == core.NDEFUN {
+                defun(sh, t, n)
+            }
+        }
+        sh.exitstatus = status
+    }
+    // out:
+    // Order of checks below is important: signal handlers trigger before exit caused by "set -e".
+    dotrap(sh)
+    var exexit = false
+    if checkexit != 0 && status != 0 {
+        if sg.trapGet(sh, core.NSIG).isSome() && !sh.inTrapERR { runErrTrap(sh) }
+        if sh.optlist[core.OPT_E] != 0 { exexit = true }
+    }
+    if exexit || (flags & core.EV_EXIT) != 0 { core.raiseException(sh, core.EXEND) }
+    return sh.exitstatus
+}
+
+fn skiploop(sh: mut &core.Sh): int {
+    var skip = sh.evalskip
+    if skip == 0 {
+    } else if skip == core.SKIPBREAK || skip == core.SKIPCONT {
+        sh.skipcount -= 1
+        if sh.skipcount <= 0 {
+            sh.evalskip = 0
+        } else {
+            skip = core.SKIPBREAK
+        }
+    }
+    return skip
+}
+
+fn evalloop(sh: mut &core.Sh, t: &core.Tree, n: int, flags0: int): int {
+    sh.loopnest += 1
+    var status = 0
+    let flags = flags0 & core.EV_TESTED
+    let ty = t.nodes[n].ty
+    while true {
+        var i = evaltree(sh, t, t.nodes[n].ch1, core.EV_TESTED)
+        var skip = skiploop(sh)
+        if skip == core.SKIPFUNC { status = i }
+        if skip != 0 {
+            if (skip & ~core.SKIPCONT) != 0 { break }
+            continue
+        }
+        if ty != core.NWHILE { i = if i == 0 { 1 } else { 0 } }
+        if i != 0 { break }
+        status = evaltree(sh, t, t.nodes[n].ch2, flags)
+        skip = skiploop(sh)
+        if (skip & ~core.SKIPCONT) != 0 { break }
+    }
+    sh.loopnest -= 1
+    return status
+}
+
+fn evalfor(sh: mut &core.Sh, t: &core.Tree, n: int, flags0: int): int {
+    var status = 0
+    let ln = t.nodes[n].linno
+    sh.errlinno = ln
+    sh.lineno = ln
+    var arglist: []str = []
+    var argp = t.nodes[n].ch1
+    while argp != 0 {
+        expand.expandarg(sh, t, argp, mut &arglist, core.EXP_FULL | core.EXP_TILDE)
+        argp = t.nodes[argp].next
+    }
+    sh.loopnest += 1
+    let flags = flags0 & core.EV_TESTED
+    let var0 = t.nodes[n].text.clone()
+    for sp in arglist {
+        core.setvar0(sh, &var0, &sp)
+        status = evaltree(sh, t, t.nodes[n].ch2, flags)
+        if (skiploop(sh) & ~core.SKIPCONT) != 0 { break }
+    }
+    sh.loopnest -= 1
+    return status
+}
+
+fn cstr(b: &[]byte): str {
+    var e = 0
+    while e < len(b) && b[e] != byte(0) { e += 1 }
+    return strFromBytes(&b[0..e])
+}
+
+// See if a pattern matches in a case statement.
+fn casematch(sh: mut &core.Sh, t: &core.Tree, pattern: int, val: &str): bool {
+    sh.argbackq = t.nodes[pattern].ch1
+    sh.expdest = []
+    let text = t.nodes[pattern].text.clone()
+    expand.argstr(sh, t, &text, 0, core.EXP_TILDE | core.EXP_CASE)
+    let p = cstr(&sh.expdest)
+    expand.ifsfree(sh)
+    let g = expand.preglob(&p)
+    return expand.pmatch(&g, val)
+}
+
+fn evalcase(sh: mut &core.Sh, t: &core.Tree, n: int, flags: int): int {
+    var status = 0
+    let ln = t.nodes[n].linno
+    sh.errlinno = ln
+    sh.lineno = ln
+    var arglist: []str = []
+    expand.expandarg(sh, t, t.nodes[n].ch1, mut &arglist, core.EXP_TILDE)
+    var cp = t.nodes[n].ch2
+    while cp != 0 && sh.evalskip == 0 {
+        var patp = t.nodes[cp].ch1
+        while patp != 0 {
+            if casematch(sh, t, patp, &arglist[0]) {
+                // Ensure body is non-empty as otherwise EV_EXIT may prevent us from setting
+                // the exit status.
+                if sh.evalskip == 0 && t.nodes[cp].ch2 != 0 {
+                    status = evaltree(sh, t, t.nodes[cp].ch2, flags)
+                }
+                return status
+            }
+            patp = t.nodes[patp].next
+        }
+        cp = t.nodes[cp].next
+    }
+    return status
+}
+
+// Kick off a subshell to evaluate a tree.
+fn evalsubshell(sh: mut &core.Sh, t: &core.Tree, n: int, flags0: int): int {
+    var flags = flags0
+    let backgnd = if t.nodes[n].ty == core.NBACKGND { 1 } else { 0 }
+    let ln = t.nodes[n].linno
+    sh.errlinno = ln
+    sh.lineno = ln
+    let rd = t.nodes[n].ch2
+    let ops = redir.expredir(sh, t, rd)
+    var child = false
+    var jp = -1
+    if backgnd == 0 && (flags & core.EV_EXIT) != 0 && sh.mayHaveTraps == 0 {
+        child = true
+    } else {
+        core.intOff(sh)
+        if backgnd == core.FORK_FG { jobs.getTtyState(sh) }
+        jp = jobs.makejob(sh, 1)
+        if jobs.forkshell(sh, jp, t, n, backgnd) == 0 {
+            // child
+            core.intOn(sh)
+            flags = flags | core.EV_EXIT
+            if backgnd != 0 { flags = flags & ~core.EV_TESTED }
+            child = true
+        }
+    }
+    if child {
+        core.resetExceptionHandler(sh)
+        redir.redirect(sh, t, &ops, 0)
+        evaltreenr(sh, t, t.nodes[n].ch1, flags)
+    }
+    // parent
+    var status = 0
+    if backgnd == core.FORK_FG { status = jobs.waitforjob(sh, jp) }
+    core.intOn(sh)
+    return status
+}
+
+// Evaluate a pipeline. All the processes in the pipeline are children of the process
+// creating the pipeline.
+fn evalpipe(sh: mut &core.Sh, t: &core.Tree, n: int, flags0: int): int {
+    let flags = flags0 | core.EV_EXIT
+    var pipelen = 0
+    var lp = t.nodes[n].ch1
+    while lp != 0 {
+        pipelen += 1
+        lp = t.nodes[lp].next
+    }
+    let bg = t.nodes[n].dupfd
+    core.intOff(sh)
+    if bg == 0 { jobs.getTtyState(sh) }
+    let jp = jobs.makejob(sh, pipelen)
+    var prevfd = -1
+    var status = 0
+    lp = t.nodes[n].ch1
+    while lp != 0 {
+        let cmd = t.nodes[lp].ch1
+        prehash(sh, t, cmd)
+        var pip0 = -1
+        var pip1 = -1
+        if t.nodes[lp].next != 0 {
+            match sys.pipe() {
+                Some(pp) {
+                    pip0 = pp.r
+                    pip1 = pp.w
+                }
+                None {
+                    sys.close(prevfd)
+                    core.ashMsgAndRaisePerror(sh, "can't create pipe")
+                }
+            }
+        }
+        if jobs.forkshell(sh, jp, t, cmd, bg) == 0 {
+            // child
+            core.resetExceptionHandler(sh)
+            core.intOn(sh)
+            if pip1 >= 0 { sys.close(pip0) }
+            if prevfd > 0 {
+                sys.dup2(prevfd, 0)
+                sys.close(prevfd)
+            }
+            if pip1 > 1 {
+                sys.dup2(pip1, 1)
+                sys.close(pip1)
+            }
+            evaltreenr(sh, t, cmd, flags)
+        }
+        // parent
+        if prevfd >= 0 { sys.close(prevfd) }
+        prevfd = pip0
+        // Don't want to trigger debugging
+        if pip1 != -1 { sys.close(pip1) }
+        lp = t.nodes[lp].next
+    }
+    if bg == 0 { status = jobs.waitforjob(sh, jp) }
+    core.intOn(sh)
+    return status
+}
+
+// ---------------------------------------------------------------- simple commands
+
+// fill_arglist: expand arguments until one adds words to arglist.
+fn fillArglist(sh: mut &core.Sh, t: &core.Tree, arglist: mut &[]str, argp: mut &int): bool {
+    let before = len(arglist)
+    while argp != 0 {
+        let a = argp
+        expand.expandarg(sh, t, a, mut &arglist, core.EXP_FULL | core.EXP_TILDE)
+        argp = t.nodes[a].next
+        if len(arglist) > before { break }
+    }
+    return len(arglist) > before
+}
+
+// Is it "command [-p] PROG ARGS" bltin, no other opts? Drops the leading words and returns
+// DO_NOFUNC if so.
+fn parseCommandArgs(sh: mut &core.Sh, t: &core.Tree, arglist: mut &[]str, argp: mut &int, path: mut &Option[str]): int {
+    var sp = 0
+    while true {
+        if sp + 1 < len(arglist) {
+            sp += 1
+        } else if fillArglist(sh, t, mut &arglist, mut &argp) {
+            sp += 1
+        } else {
+            return 0
+        }
+        let cp = arglist[sp].clone()
+        if core.at(&cp, 0) != int('-') { break }
+        var c = core.at(&cp, 1)
+        if c == 0 { break }
+        if c == int('-') && len(cp) == 2 {
+            if sp + 1 >= len(arglist) && !fillArglist(sh, t, mut &arglist, mut &argp) { return 0 }
+            sp += 1
+            break
+        }
+        var k = 1
+        while c != 0 {
+            if c == int('p') {
+                path = Some(DEFAULT_PATH.clone())
+            } else {
+                // run 'typecmd' for other options
+                return 0
+            }
+            k += 1
+            c = core.at(&cp, k)
+        }
+    }
+    var rest: []str = []
+    for i in sp..len(arglist) { append(mut &rest, arglist[i].clone()) }
+    arglist = rest
+    return DO_NOFUNC
+}
+
+pub fn evalbltin(sh: mut &core.Sh, bidx: int, argv: &[]str, flags: int): int {
+    let savecmdname = sh.commandname.clone()
+    let savehandler = core.handlerGet()
+    let jb = core.jmpbufNew()
+    let i = cSetjmp(jb)
+    if i == 0 {
+        core.handlerSet(jb)
+        sh.commandname = if len(argv) > 0 { Some(argv[0].clone()) } else { None }
+        sh.argptr = 1
+        sh.optptr = -1                  // initialize nextopt
+        let bi = sh.hooks.builtin
+        var status = bi(sh, bidx, argv, flags)
+        core.flushStdoutStderr()
+        if bb.outError() != 0 { status = status | 1 }
+        sh.exitstatus = status
+    }
+    // cmddone:
+    core.jmpbufFree(jb)
+    bb.clearOutError()
+    sh.commandname = savecmdname
+    core.handlerSet(savehandler)
+    return int(i)
+}
+
+// Execute a simple command.
+fn evalcommand(sh: mut &core.Sh, t: &core.Tree, cmd: int, flags: int): int {
+    let ln = t.nodes[cmd].linno
+    sh.errlinno = ln
+    sh.lineno = ln
+
+    // First expand the arguments.
+    let redirStop = len(sh.redirlist)
+    let fileStop = len(sh.pfStack)
+    sh.backExitstatus = 0
+
+    var cmdentry = newEntry()
+    cmdentry.cmdtype = core.CMDBUILTIN
+    cmdentry.index = NULL_BLTIN
+    var arglist: []str = []
+    var varlist: []str = []
+    var cmdFlag = 0
+    var cmdIsExec = false
+    var spclbltin = -1
+    var vflags = 0
+    var vlocal = 0
+    var path: Option[str] = None
+    var argp = t.nodes[cmd].ch2
+    if fillArglist(sh, t, mut &arglist, mut &argp) {
+        var pseudovarflag = false
+        while true {
+            let a0 = arglist[0].clone()
+            findCommand(sh, &a0, cmdFlag | DO_REGBLTIN, None, mut &cmdentry)
+            vlocal += 1
+            // implement bltin and command here
+            if cmdentry.cmdtype != core.CMDBUILTIN { break }
+            pseudovarflag = isAssignB(cmdentry.index)
+            if spclbltin < 0 {
+                spclbltin = if isSpecialB(cmdentry.index) { 1 } else { 0 }
+                vlocal = if spclbltin == 0 { 1 } else { 0 }
+            }
+            cmdIsExec = cmdentry.index == core.B_EXEC
+            if cmdentry.index != core.B_COMMAND { break }
+            cmdFlag = parseCommandArgs(sh, t, mut &arglist, mut &argp, mut &path)
+            if cmdFlag == 0 { break }
+        }
+        while argp != 0 {
+            let a = argp
+            let txt = t.nodes[a].text.clone()
+            let isAsg = pseudovarflag && ct.endofname(&txt, 0) != 0 && core.at(&txt, ct.endofname(&txt, 0)) == int('=')
+            expand.expandarg(sh, t, a, mut &arglist, if isAsg { core.EXP_VARTILDE } else { core.EXP_FULL | core.EXP_TILDE })
+            argp = t.nodes[a].next
+        }
+        if cmdIsExec && len(arglist) > 1 { vflags = core.VEXPORT }
+    }
+    let argc = len(arglist)
+    let localvarStop = pushlocalvars(sh, vlocal != 0)
+    let argv = arglist
+    var lastarg: Option[str] = None
+    if sh.optlist[core.OPT_I] != 0 && sh.funcline == 0 && argc > 0 { lastarg = Some(argv[argc - 1].clone()) }
+
+    let rdNode = t.nodes[cmd].ch3
+    let ops = redir.expredir(sh, t, rdNode)
+    redir.pushredir(sh, &ops)
+    sh.preverroutFd = 2
+    if sh.optlist[core.OPT_X] != 0 {
+        // NB: bash closes fd == $BASH_XTRACEFD when it is changed. We only use its value.
+        match core.lookupvar(sh, "BASH_XTRACEFD") {
+            Some(xf) { if core.isNumber(&xf) { sh.preverroutFd = core.atoi(&xf) } }
+            None {}
+        }
+    }
+    var status = redir.redirectsafe(sh, t, &ops, redir.REDIR_PUSH)
+    var jp = -1
+    var bail = false
+    var done = false                 // skip to "out"
+    if status != 0 { bail = true }
+    if !bail {
+        var asg = t.nodes[cmd].ch1
+        while asg != 0 {
+            var vl: []str = []
+            expand.expandarg(sh, t, asg, mut &vl, core.EXP_VARTILDE)
+            append(mut &varlist, vl[0].clone())
+            if vlocal != 0 {
+                mklocal(sh, &vl[0], core.VEXPORT)
+            } else {
+                core.setvareq(sh, &vl[0], vflags)
+            }
+            asg = t.nodes[asg].next
+        }
+        // Print the command if xflag is set.
+        if sh.optlist[core.OPT_X] != 0 && sh.inps4 == 0 {
+            var line = ""
+            sh.inps4 = 1
+            let ps4 = core.ps4val(sh)
+            line += parse.expandstr(sh, &ps4, core.DQSYNTAX)
+            sh.inps4 = 0
+            var pfx = ""
+            for v in varlist {
+                let eqp = core.indexOf(&v, '=')
+                var name = v.clone()
+                var val = ""
+                if eqp >= 0 {
+                    name = v[0..eqp + 1].clone()
+                    val = v[eqp + 1..].clone()
+                }
+                line += pfx + name + core.maybeSingleQuote(&val)
+                pfx = " "
+            }
+            for a in argv {
+                // always quote if matches reserved word:
+                line += pfx + (if parse.findkwd(&a) >= 0 { core.singleQuote(&a) } else { core.maybeSingleQuote(&a) })
+                pfx = " "
+            }
+            line += "\n"
+            sys.writeStr(sh.preverroutFd, &line)
+        }
+        // Now locate the command.
+        if cmdentry.cmdtype != core.CMDBUILTIN || !isRegularB(cmdentry.index) {
+            let pa = match &path { Some(p) { Some(p.clone()) } None { None } }
+            findCommand(sh, &argv[0], cmdFlag | DO_ERR, pa, mut &cmdentry)
+        }
+        // Execute the command.
+        if cmdentry.cmdtype == core.CMDUNKNOWN {
+            status = 127
+            core.flushStdoutStderr()
+            bail = true
+        } else if cmdentry.cmdtype == core.CMDBUILTIN {
+            if evalbltin(sh, cmdentry.index, &argv, flags) != 0 && !(sh.exceptionType == core.EXERROR && spclbltin <= 0) {
+                core.rethrow()
+            }
+        } else if cmdentry.cmdtype == core.CMDFUNCTION {
+            var fn0: Option[rc core.FuncNode] = None
+            match &cmdentry.func {
+                Some(f) { fn0 = Some(f.share()) }
+                None {}
+            }
+            match fn0 {
+                Some(f) { if evalfun(sh, f, &argv, flags) != 0 { core.rethrow() } }
+                None {}
+            }
+        } else {
+            let pth = match &path { Some(p) { p.clone() } None { core.pathval(sh) } }
+            // Fork off a child process if necessary. Can we avoid forking? For example, very
+            // last command in a script or a subshell does not need forking.
+            if (flags & core.EV_EXIT) == 0 || sh.mayHaveTraps != 0 {
+                // No, forking off a child is necessary
+                core.intOff(sh)
+                jobs.getTtyState(sh)
+                jp = vforkexec(sh, t, cmd, &argv, &pth, cmdentry.index)
+            } else {
+                // Testcase: ash -c 'ONE_CMD' will use EV_EXIT for ONE_CMD
+                sh.shlvl += 1
+                sg.setsignal(sh, sys.SIGQUIT)
+                shellexec(sh, &argv[0], &argv, &pth, cmdentry.index)
+            }
+        }
+    }
+    if bail {
+        sh.exitstatus = status
+        // We have a redirection error.
+        if spclbltin > 0 { core.raiseException(sh, core.EXERROR) }
+        done = true
+    }
+    if !done {
+        status = jobs.waitforjob(sh, jp)
+        core.forceIntOn(sh)
+    }
+    // out:
+    if rdNode != 0 { redir.popredir(sh, cmdIsExec) }
+    redir.unwindredir(sh, redirStop)
+    parse.unwindfiles(sh, fileStop)
+    unwindlocalvars(sh, localvarStop)
+    match &lastarg {
+        Some(l) { core.setvar0(sh, "_", l) }
+        None {}
+    }
+    return status
+}
+
+// ---------------------------------------------------------------- evalstring, cmdloop
+
+pub fn parserEof(sh: &core.Sh): bool { return parse.parser_eof(sh) }
+
+// Execute a command or commands contained in a string.
+pub fn evalstring(sh: mut &core.Sh, s: &str, flags: int): int {
+    parse.setinputstring(sh, s)
+    var status = 0
+    // On exception inside execution loop, we must popfile().
+    let savehandler = core.handlerGet()
+    let jb = core.jmpbufNew()
+    let ex = cSetjmp(jb)
+    if ex == 0 {
+        core.handlerSet(jb)
+        while true {
+            let n = parse.parsecmd(sh, 0)
+            if n == core.NODE_EOF { break }
+            let tree = replace(mut &sh.ptree, core.newTree())
+            let eofNow = parse.parser_eof(sh)
+            let i = evaltree(sh, &tree, n, flags & ~(if eofNow { 0 } else { core.EV_EXIT }))
+            if n != 0 { status = i }
+            if sh.evalskip != 0 { break }
+        }
+    }
+    // out:
+    core.jmpbufFree(jb)
+    parse.popfile(sh)
+    core.handlerSet(savehandler)
+    if ex != 0 { core.rethrow() }
+    return status
+}
+
+pub fn chkmail(sh: mut &core.Sh) {
+    var mpath = core.mailval(sh)
+    if core.mpathset(sh) { mpath = core.mpathval(sh) }
+    var newHash = 0
+    var it = core.newPathIter(mpath)
+    while true {
+        let p = match core.padvanceMagic(sh, mut &it, "", 2) {
+            Some(x) { x }
+            None { break }
+        }
+        if len(p) == 0 { continue }
+        let q = p[0..len(p) - 1].clone()          // delete trailing '/'
+        match sys.stat(&q) {
+            Some(st) { newHash = (newHash + st.mtime) & 0xffffffff }
+            None {}
+        }
+    }
+    if sh.mailtimeHash != newHash {
+        if sh.mailtimeHash != 0 { core.out2str("you have mail\n") }
+        sh.mailtimeHash = newHash
+    }
+}
+
+// Read and execute commands. "top" is true for the top level command loop; it turns on
+// prompting if the shell is interactive.
+pub fn cmdloop(sh: mut &core.Sh, top: bool): int {
+    var status = 0
+    var numeof = 0
+    while true {
+        if sh.jobctl != 0 { jobs.showjobs(sh, core.SHOW_CHANGED | core.SHOW_STDERR) }
+        var inter = 0
+        if sh.optlist[core.OPT_I] != 0 && top {
+            inter += 1
+            chkmail(sh)
+        }
+        let n = parse.parsecmd(sh, inter)
+        if n == core.NODE_EOF {
+            if !top || numeof >= 50 { break }
+            if jobs.stoppedjobs(sh) == 0 {
+                if sh.optlist[core.OPT_I] == 0 { break }
+                if sh.optlist[core.OPT_UI] == 0 {
+                    newline_and_flush_stderr(sh)
+                    break
+                }
+                // "set -o ignoreeof" active, do not exit command loop on ^D
+                core.out2str("\nUse \"exit\" to leave shell.\n")
+            }
+            numeof += 1
+        } else {
+            // job_warning can only be 2,1,0. Here 2->1, 1/0->0
+            sh.jobWarning = sh.jobWarning >> 1
+            numeof = 0
+            let tree = replace(mut &sh.ptree, core.newTree())
+            let i = evaltree(sh, &tree, n, 0)
+            if n != 0 { status = i }
+        }
+        if sh.evalskip != 0 {
+            sh.evalskip = sh.evalskip & ~(core.SKIPFUNC | core.SKIPFUNCDEF)
+            break
+        }
+    }
+    return status
+}
+
+// Read a file containing shell functions.
+pub fn readcmdfile(sh: mut &core.Sh, name: &str) {
+    parse.setinputfile(sh, name, parse.INPUT_PUSH_FILE)
+    cmdloop(sh, false)
+    parse.popfile(sh)
+}

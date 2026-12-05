@@ -1,0 +1,427 @@
+// ash_redir: redirections of ash.c (expredir, openredirect, redirect, the squirrels that save and
+// restore descriptors, pushredir/popredir) and here documents.
+//
+// C keeps the expanded file name in the node (expfname) and patches fd redirections in place.
+// Here a redirection list is first turned into a vector of RedirOp (expredir), and that is what
+// redirect() works on, so the parse tree stays read-only while it is evaluated.
+
+import "../libbb/bb"
+import "../libbb/errnoset"
+import "../libbb/sys"
+import "./ash_core" as core
+import "./ash_signals" as sg
+import "./ash_expand" as expand
+import "./ash_jobs" as jobs
+
+extern "c" fn cSetjmp(env: ptr): i32 as "_setjmp"
+
+pub const REDIR_PUSH: int = 1
+const PIPE_BUF: int = 4096
+const F_DUPFD_CLOEXEC: int = 1030
+
+pub type RedirOp = value record {
+    pub ty: int
+    pub fd: int
+    pub dupfd: int
+    pub fname: str
+    pub doc: int
+}
+
+fn isdigitStr(s: &str): bool {
+    for b in s.bytes() { if b < '0' || b > '9' { return false } }
+    return true
+}
+
+fn raiseErrno(sh: mut &core.Sh, msg: &str, e: int): never {
+    core.ashMsgAndRaiseError(sh, msg + ": " + sys.strerror(e))
+}
+
+// fixredir with err set: the fd number of a >&N redirection after expansion.
+fn fixredirOp(sh: mut &core.Sh, op: mut &RedirOp, text: &str) {
+    if text == "-" {
+        op.dupfd = -1
+        return
+    }
+    var ok = len(text) > 0
+    var fd = 0
+    for b in text.bytes() {
+        if b < '0' || b > '9' { ok = false; break }
+        fd = fd * 10 + (int(b) - int('0'))
+        if fd > 0x7fffffff { ok = false; break }
+    }
+    if ok { op.dupfd = fd } else { core.ashMsgAndRaiseError(sh, "bad fd number") }
+}
+
+// expredir: compute the names of the files in a redirection list.
+pub fn expredir(sh: mut &core.Sh, t: &core.Tree, n: int): []RedirOp {
+    var ops: []RedirOp = []
+    var r = n
+    while r != 0 {
+        let ty = t.nodes[r].ty
+        let nx = t.nodes[r].next
+        let ch1 = t.nodes[r].ch1
+        var op = RedirOp{ty: ty, fd: t.nodes[r].fd, dupfd: t.nodes[r].dupfd, fname: "", doc: ch1}
+        if ty == core.NFROMTO || ty == core.NFROM || ty == core.NFROMSTR || ty == core.NTO || ty == core.NTO2 || ty == core.NCLOBBER || ty == core.NAPPEND {
+            var fnl: []str = []
+            expand.expandarg(sh, t, ch1, mut &fnl, core.EXP_TILDE | core.EXP_REDIR)
+            op.fname = fnl[0].clone()
+        } else if ty == core.NFROMFD || ty == core.NTOFD {
+            if ch1 != 0 {
+                var fnl: []str = []
+                expand.expandarg(sh, t, ch1, mut &fnl, core.EXP_TILDE | core.EXP_REDIR)
+                if len(fnl) == 0 { core.ashMsgAndRaiseError(sh, "redir error") }
+                if !isdigitStr(fnl[0]) {
+                    // >&file, not >&fd
+                    if op.fd != 1 { core.ashMsgAndRaiseError(sh, "redir error") }   // 123>&file - BAD
+                    op.ty = core.NTO2
+                    op.fname = fnl[0].clone()
+                } else {
+                    fixredirOp(sh, mut &op, &fnl[0])
+                }
+            }
+        }
+        append(mut &ops, op)
+        r = nx
+    }
+    return ops
+}
+
+// ---------------------------------------------------------------- here documents
+
+fn write2pipe(sh: mut &core.Sh, pw: int, pr: int, p: &str) {
+    if len(p) <= PIPE_BUF {
+        sys.writeStr(pw, p)
+    } else {
+        let dummy = core.newTree()
+        if jobs.forkshell(sh, -1, &dummy, 0, core.FORK_NOJOB) == 0 {
+            // child
+            sys.close(pr)
+            sg.ignoresig(sh, sys.SIGINT)
+            sg.ignoresig(sh, sys.SIGQUIT)
+            sg.ignoresig(sh, sys.SIGHUP)
+            sg.ignoresig(sh, sys.SIGTSTP)
+            sg.defaultSigpipe()
+            sys.writeStr(pw, p)
+            sys.exitNow(0)
+        }
+    }
+    sys.close(pw)
+}
+
+fn openhere(sh: mut &core.Sh, t: &core.Tree, op: &RedirOp): int {
+    var pr = 0
+    var pw = 0
+    match sys.pipe() {
+        Some(pp) {
+            pr = pp.r
+            pw = pp.w
+        }
+        None { core.ashMsgAndRaisePerror(sh, "can't create pipe") }
+    }
+    var p = t.nodes[op.doc].text.clone()
+    if op.ty == core.NXHERE { p = expand.expandhere(sh, t, op.doc) }
+    write2pipe(sh, pw, pr, &p)
+    return pr
+}
+
+fn openherestr(sh: mut &core.Sh, s: &str): int {
+    var pr = 0
+    var pw = 0
+    match sys.pipe() {
+        Some(pp) {
+            pr = pp.r
+            pw = pp.w
+        }
+        None { core.ashMsgAndRaisePerror(sh, "can't create pipe") }
+    }
+    let text = s + "\n"
+    write2pipe(sh, pw, pr, &text)
+    return pr
+}
+
+fn openredirect(sh: mut &core.Sh, t: &core.Tree, op: &RedirOp): int {
+    let ty = op.ty
+    var flags = 0
+    var doOpen = false
+    var f = -1
+    if ty == core.NFROM {
+        flags = sys.O_RDONLY
+        doOpen = true
+    } else if ty == core.NFROMSTR {
+        return openherestr(sh, &op.fname)
+    } else if ty == core.NFROMTO {
+        flags = sys.O_RDWR | sys.O_CREAT
+        doOpen = true
+    } else if ty == core.NTO || ty == core.NTO2 || ty == core.NCLOBBER {
+        flags = sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC
+        doOpen = true
+        // Take care of noclobber mode.
+        if ty != core.NCLOBBER && sh.optlist[core.OPT_UC] != 0 {
+            let fname = op.fname.clone()
+            match sys.stat(&fname) {
+                None {
+                    flags = sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL
+                }
+                Some(sb) {
+                    if sb.isReg() { core.shOpenFail(sh, &fname, sys.O_CREAT, sys.EEXIST) }
+                    f = core.shOpen(sh, &fname, sys.O_WRONLY, false)
+                    match sys.fstat(f) {
+                        Some(sb2) {
+                            if sb2.isReg() {
+                                sys.close(f)
+                                core.shOpenFail(sh, &fname, sys.O_CREAT, sys.EEXIST)
+                            }
+                        }
+                        None {}
+                    }
+                    doOpen = false
+                }
+            }
+        }
+    } else if ty == core.NAPPEND {
+        flags = sys.O_WRONLY | sys.O_CREAT | sys.O_APPEND
+        doOpen = true
+    } else {
+        // NHERE, NXHERE
+        return openhere(sh, t, op)
+    }
+    if doOpen { f = core.shOpen(sh, &op.fname, flags, false) }
+    return f
+}
+
+// ---------------------------------------------------------------- descriptor juggling
+
+// Copy a file descriptor to be >= 10. Throws exception on error.
+pub fn savefd(sh: mut &core.Sh, from: int): int {
+    let newfd = sys.fcntl(from, F_DUPFD_CLOEXEC, 10)
+    let err = if newfd < 0 { sys.errno() } else { 0 }
+    if err != sys.EBADF {
+        if err != 0 { raiseErrno(sh, from.toStr(), err) }
+        sys.close(from)
+    }
+    return newfd
+}
+
+// The only possible error return is EBADF (fd wasn't open). Transient errors retry, other
+// errors raise exception.
+fn dupCloexec(sh: mut &core.Sh, fd: int, avoidFd: int): int {
+    while true {
+        let newfd = sys.fcntl(fd, F_DUPFD_CLOEXEC, avoidFd + 1)
+        if newfd >= 0 { return newfd }
+        let e = sys.errno()
+        if e == 16 || e == sys.EINTR { continue }       // EBUSY
+        if e != sys.EBADF {
+            raiseErrno(sh, "fcntl(" + fd.toStr() + ",F_DUPFD," + (avoidFd + 1).toStr() + ")", e)
+        }
+        return newfd
+    }
+    return -1
+}
+
+fn xdupCloexecAndClose(sh: mut &core.Sh, fd: int, avoidFd: int): int {
+    while true {
+        let newfd = sys.fcntl(fd, F_DUPFD_CLOEXEC, avoidFd + 1)
+        if newfd < 0 {
+            let e = sys.errno()
+            if e == 16 || e == sys.EINTR { continue }
+            // fd was not open?
+            if e == sys.EBADF { return fd }
+            raiseErrno(sh, newfd.toStr(), e)
+        }
+        sys.close(fd)
+        return newfd
+    }
+    return -1
+}
+
+fn addSquirrelClosed(sh: mut &core.Sh, sv: int, fd: int) {
+    if sv < 0 { return }
+    var i = 0
+    while sh.redirlist[sv].sq[i].orig != core.EMPTY {
+        // If we collide with an already moved fd...
+        if fd == sh.redirlist[sv].sq[i].orig { return }
+        i += 1
+    }
+    sh.redirlist[sv].sq[i].orig = fd
+    sh.redirlist[sv].sq[i].saved = core.CLOSED
+}
+
+fn saveFdOnRedirect(sh: mut &core.Sh, fd: int, avoidFd0: int, sv: int): int {
+    var avoidFd = avoidFd0
+    if avoidFd < 9 { avoidFd = 9 }          // the important case here is that it can be -1
+    if fd == sh.ttyfd {
+        // Testcase: "ls -l /proc/$$/fd 10>&-" should work
+        sh.ttyfd = xdupCloexecAndClose(sh, sh.ttyfd, avoidFd)
+        return 1                            // "we closed fd"
+    }
+    // Are we called from redirect(0)? E.g. redirect in a forked child. No need to save fds.
+    if sv < 0 { return 0 }
+    // If this one of script's fds?
+    if fd != 0 {
+        if fd == sh.pf.pfFd {
+            sh.pf.pfFd = xdupCloexecAndClose(sh, fd, avoidFd)
+            return 1
+        }
+        var k = len(sh.pfStack) - 1
+        while k >= 0 {
+            if fd == sh.pfStack[k].pfFd {
+                sh.pfStack[k].pfFd = xdupCloexecAndClose(sh, fd, avoidFd)
+                return 1
+            }
+            k -= 1
+        }
+    }
+    // First: do we collide with some already moved fds?
+    var i = 0
+    while sh.redirlist[sv].sq[i].orig != core.EMPTY {
+        if fd == sh.redirlist[sv].sq[i].saved {
+            let newFd = dupCloexec(sh, fd, avoidFd)
+            sh.redirlist[sv].sq[i].saved = newFd
+            if newFd < 0 { bb.die() }       // EBADF? what?
+            return 0
+        }
+        if fd == sh.redirlist[sv].sq[i].orig {
+            // Example: echo Hello >/dev/null 1>&2
+            return 0
+        }
+        i += 1
+    }
+    // If this fd is open, we move and remember it; if it's closed, newFd = CLOSED (-1)
+    let newFd = dupCloexec(sh, fd, avoidFd)
+    sh.redirlist[sv].sq[i].saved = newFd
+    sh.redirlist[sv].sq[i].orig = fd
+    // if we move stderr, let "set -x" code know
+    if fd == sh.preverroutFd { sh.preverroutFd = newFd }
+    return 0
+}
+
+fn internallyOpenedFd(sh: &core.Sh, fd: int, sv: int): bool {
+    if fd == sh.ttyfd { return true }
+    if fd != 0 {
+        if fd == sh.pf.pfFd { return true }
+        for p in sh.pfStack { if fd == p.pfFd { return true } }
+    }
+    if sv >= 0 {
+        var i = 0
+        while i < len(sh.redirlist[sv].sq) && sh.redirlist[sv].sq[i].orig != core.EMPTY {
+            if fd == sh.redirlist[sv].sq[i].saved { return true }
+            i += 1
+        }
+    }
+    return false
+}
+
+// Process a list of redirection commands. If the REDIR_PUSH flag is set, old file descriptors
+// are stashed away so that the redirection can be undone by calling popredir.
+pub fn redirect(sh: mut &core.Sh, t: &core.Tree, ops: &[]RedirOp, flags: int) {
+    if len(ops) == 0 { return }
+    var sv = -1
+    core.intOff(sh)
+    if (flags & REDIR_PUSH) != 0 { sv = len(sh.redirlist) - 1 }
+    for k in 0..len(ops) {
+        let op = ops[k].clone()
+        var fd = op.fd
+        var newfd = 0
+        var closeFd = 0
+        if op.ty == core.NTOFD || op.ty == core.NFROMFD {
+            newfd = op.dupfd
+            closeFd = -1
+        } else {
+            newfd = openredirect(sh, t, &op)         // always >= 0
+            if fd == newfd {
+                // open() gave us precisely the fd we wanted. This means that this fd was not
+                // busy (not opened to anywhere). Remember to close it on restore:
+                addSquirrelClosed(sh, sv, fd)
+                continue
+            }
+            closeFd = newfd
+        }
+        if fd == newfd { continue }
+        // if "N>FILE": move newfd to fd; if "N>&M": dup newfd to fd; if "N>&-": close fd
+        while true {
+            let wasClosed = saveFdOnRedirect(sh, fd, newfd, sv)
+            if newfd == -1 {
+                // "N>&-" means "close me"
+                if wasClosed == 0 { sys.close(fd) }
+                break
+            }
+            // if newfd is a script fd or saved fd, simulate EBADF
+            if internallyOpenedFd(sh, newfd, sv) { raiseErrno(sh, newfd.toStr(), sys.EBADF) }
+            core.dupOrRaise(sh, newfd, fd)
+            if closeFd >= 0 { sys.close(closeFd) }           // "N>FILE" or ">&FILE" or heredoc?
+            if op.ty == core.NTO2 && fd == 1 {
+                // ">&FILE". we already redirected to 1, now copy 1 to 2
+                fd = 2
+                newfd = 1
+                closeFd = -1
+                continue
+            }
+            break
+        }
+    }
+    core.intOn(sh)
+}
+
+// restore_handler_expandarg
+pub fn restoreHandlerExpandarg(sh: mut &core.Sh, savehandler: ptr, err: int) {
+    core.handlerSet(savehandler)
+    if err != 0 {
+        if sh.exceptionType != core.EXERROR { core.rethrow() }
+        expand.ifsfree(sh)
+    }
+}
+
+pub fn redirectsafe(sh: mut &core.Sh, t: &core.Tree, ops: &[]RedirOp, flags: int): int {
+    let saveint = core.suppressInt()
+    let savehandler = core.handlerGet()
+    let jb = core.jmpbufNew()
+    let err = cSetjmp(jb)
+    if err == 0 {
+        core.handlerSet(jb)
+        redirect(sh, t, ops, flags)
+    }
+    core.jmpbufFree(jb)
+    restoreHandlerExpandarg(sh, savehandler, int(err))
+    core.restoreInt(sh, saveint)
+    return int(err)
+}
+
+// pushredir: the number of redirtabs before the push (the stop mark for unwindredir).
+pub fn pushredir(sh: mut &core.Sh, ops: &[]RedirOp): int {
+    let stop = len(sh.redirlist)
+    if len(ops) == 0 { return stop }
+    var i = 0
+    for op in ops {
+        i += 1
+        if op.ty == core.NTO2 { i += 1 }
+    }
+    var sq: []core.Squirrel = []
+    for k in 0..i { append(mut &sq, core.Squirrel{orig: core.EMPTY, saved: core.EMPTY}) }
+    append(mut &sh.redirlist, core.RedirTab{sq: sq})
+    return stop
+}
+
+// Undo the effects of the last redirection.
+pub fn popredir(sh: mut &core.Sh, drop: bool) {
+    if len(sh.redirlist) == 0 { return }
+    core.intOff(sh)
+    let rsq = sh.redirlist[len(sh.redirlist) - 1].sq.clone()
+    for sqe in rsq {
+        let fd = sqe.orig
+        let copy = sqe.saved
+        if copy == core.CLOSED {
+            if !drop { sys.close(fd) }
+            continue
+        }
+        if copy != core.EMPTY {
+            if !drop { core.dupOrRaise(sh, copy, fd) }
+            sys.close(copy)
+        }
+    }
+    pop(mut &sh.redirlist)
+    core.intOn(sh)
+}
+
+pub fn unwindredir(sh: mut &core.Sh, stop: int) {
+    while len(sh.redirlist) > stop { popredir(sh, false) }
+}

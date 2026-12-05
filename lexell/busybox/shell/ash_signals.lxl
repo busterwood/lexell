@@ -1,0 +1,279 @@
+// ash_signals: every piece of ash's signal machinery, behind a narrow interface (see
+// busybox/SIGNALS.md and design/signals.md). The rest of the shell calls only the functions below;
+// nothing else installs a handler, blocks a signal or waits for one.
+//
+// The model the interface is shaped after:
+//   - SIGINT, at a safe point, means "cancel the current command" (it unwinds to the prompt):
+//     interruptPending(), and ash_core's intOn/checkint raise EXINT at the safe point.
+//   - a trapped signal is a message taken at a safe point: pendingTrapSignal(), takeTrap(sig).
+//   - children are waited on as processes: waitForChildOrSignal(); childChanged().
+//   - a forked child calls prepareForExec() once before exec.
+//   - a disposition is set with setsignal (what the C setsignal works out), ignoresig, trapSet.
+//
+// What it does today (to be replaced by the runtime's API): signalHandler is an `extern fn`
+// handler installed with libc signal()/sigaction(). It touches only global integers and byte
+// tables (the got_sigchld, pending_sig, pending_int and gotsig of the C code) and nothing that
+// allocates. Blocking waits are sigsuspend with every signal blocked around the check.
+//
+// SIGNALS: the C installs signal_handler (SIGINT, SIGCHLD, every trapped signal) with sigaction;
+// SIGINT raises the exception from inside the handler when INTON allows it. Here it is polled.
+
+import "../libbb/bb"
+import "../libbb/sys"
+import "./ash_core" as core
+import "./shell_common" as sc
+import "ffi"
+
+extern "c" fn malloc(n: int): ptr
+extern "c" fn cSignalFn(sig: i32, h: extern fn(i32)): ptr as "signal"
+extern "c" fn cSigaction(sig: i32, act: ptr, old: ptr): i32 as "sigaction"
+extern "c" fn cPthreadSigmask(how: i32, set: ptr, old: ptr): i32 as "pthread_sigmask"
+extern "c" fn cSigsuspend(mask: ptr): i32 as "sigsuspend"
+extern "c" fn cRaise(sig: i32): i32 as "raise"
+
+var GOTSIGCHLD: int = 0          // 1 = got SIGCHLD
+var GOTSIG: ptr = nullPtr()      // byte per signal, index signo-1: "run a trap for this later"
+var TRAPSET: ptr = nullPtr()     // byte per signal: a trap is set (trap[signo] != NULL)
+
+// ---------------------------------------------------------------- the handler (interim)
+
+// The handler is called only for SIGINT, SIGCHLD, signals with not-"" traps. It touches only
+// global ints and byte memory. SIGINT is raised later, at the next safe point (core.checkint).
+fn signalHandler(signo: i32) {
+    let s = int(signo)
+    if s == sys.SIGCHLD {
+        GOTSIGCHLD = 1
+        if !trapIsSet(s) { return }
+    }
+    sc.setGotSignal(s)
+    ffi.poke(GOTSIG, s - 1, byte(1))
+    core.setPendingSig(s)
+    if s == sys.SIGINT && !trapIsSet(s) {
+        core.setPendingInt(1)
+    }
+}
+
+// sigaction() of a signal in a C buffer (struct sigaction on x86-64 Linux: handler at 0,
+// mask at 8, flags at 136).
+fn sigactionSetHandler(signo: int, act: int) {
+    if act == core.S_CATCH {
+        cSignalFn(i32(signo), signalHandler)
+        // flags 0 (no SA_RESTART), every signal blocked while the handler runs
+        var sa = ffi.alloc(160)
+        cSigaction(i32(signo), nullPtr(), sa.ptr())
+        for i in 8..136 { sa.set(i, byte(255)) }
+        sa.setI32(34, i32(0))
+        cSigaction(i32(signo), sa.ptr(), nullPtr())
+    } else if act == core.S_IGN {
+        sys.signalDisp(signo, sys.SIG_IGN)
+    } else {
+        sys.signalDisp(signo, sys.SIG_DFL)
+    }
+}
+
+// ---------------------------------------------------------------- setup
+
+pub fn init() {
+    GOTSIG = malloc(core.NSIG + 8)
+    TRAPSET = malloc(core.NSIG + 8)
+    for i in 0..core.NSIG + 8 {
+        ffi.poke(GOTSIG, i, byte(0))
+        ffi.poke(TRAPSET, i, byte(0))
+    }
+}
+
+// The shell's own signals at startup: SIGCHLD is always caught.
+pub fn installChildWatch(sh: mut &core.Sh) {
+    sh.sigmode[sys.SIGCHLD - 1] = core.S_DFL        // ensure we install handler even if it is SIG_IGNed
+    setsignal(sh, sys.SIGCHLD)
+}
+
+// An interactive shell gets SIGHUP back at its default (bash re-enables it if it was ignored).
+pub fn restoreHupDefault() { sys.signalDisp(sys.SIGHUP, sys.SIG_DFL) }
+
+// ---------------------------------------------------------------- dispositions
+
+pub fn ignoresig(sh: mut &core.Sh, signo: int) {
+    // Avoid unnecessary system calls. Is it already SIG_IGNed?
+    if sh.sigmode[signo - 1] != core.S_IGN && sh.sigmode[signo - 1] != core.S_HARD_IGN {
+        sys.signalDisp(signo, sys.SIG_IGN)
+    }
+    sh.sigmode[signo - 1] = core.S_HARD_IGN
+}
+
+// SIGPIPE back to its default in a here-document writer.
+pub fn defaultSigpipe() { sys.signalDisp(sys.SIGPIPE, sys.SIG_DFL) }
+
+// Set the signal handler for the specified signal: it works out what it should be set to.
+pub fn setsignal(sh: mut &core.Sh, signo: int) {
+    var newAct = core.S_DFL
+    var hasTrap = false
+    match &sh.trap[signo] {
+        Some(tt) {
+            hasTrap = true
+            newAct = core.S_CATCH
+            if len(tt) == 0 { newAct = core.S_IGN }
+        }
+        None {}
+    }
+    if !hasTrap {
+        if sh.shlvl == 0 {
+            if signo == sys.SIGINT {
+                if sh.optlist[core.OPT_I] != 0 || sh.minusc != None || sh.optlist[core.OPT_S] == 0 { newAct = core.S_CATCH }
+            } else if signo == sys.SIGQUIT {
+                newAct = core.S_IGN
+            } else if signo == sys.SIGTERM {
+                if sh.optlist[core.OPT_I] != 0 { newAct = core.S_IGN }
+            } else if signo == sys.SIGTSTP || signo == sys.SIGTTOU {
+                if sh.optlist[core.OPT_M] != 0 { newAct = core.S_IGN }
+            }
+        }
+    }
+    if signo == sys.SIGCHLD { newAct = core.S_CATCH }
+
+    var cur = sh.sigmode[signo - 1]
+    if cur == 0 {
+        // current setting is not yet known
+        var sa = ffi.alloc(160)
+        if cSigaction(i32(signo), nullPtr(), sa.ptr()) != 0 { return }
+        let h = int(sa.getI32(0))
+        if h == sys.SIG_IGN {
+            cur = core.S_HARD_IGN
+            if sh.optlist[core.OPT_M] != 0 && (signo == sys.SIGTSTP || signo == sys.SIGTTIN || signo == sys.SIGTTOU) {
+                cur = core.S_IGN       // don't hard ignore these
+            }
+        }
+        if h == sys.SIG_DFL && newAct == core.S_DFL {
+            // installing SIG_DFL over SIG_DFL is a no-op
+            sh.sigmode[signo - 1] = core.S_DFL
+            return
+        }
+    }
+    if cur == core.S_HARD_IGN || cur == newAct { return }
+    sh.sigmode[signo - 1] = newAct
+    sigactionSetHandler(signo, newAct)
+}
+
+// ---------------------------------------------------------------- traps
+
+// The trap table is Sh.trap (index 0 is EXIT, NSIG is ERR); these keep it and the handler's view
+// of it (trapIsSet) in step.
+pub fn trapGet(sh: &core.Sh, sig: int): Option[str] { return sh.trap[sig].clone() }
+
+pub fn trapIsSet(sig: int): bool { return ffi.peek(TRAPSET, sig) != 0 }
+
+// trap action for sig (None: default); sets the disposition for a real signal.
+pub fn trapSet(sh: mut &core.Sh, sig: int, act: Option[str]) {
+    ffi.poke(TRAPSET, sig, byte(if act.isSome() { 1 } else { 0 }))
+    sh.trap[sig] = act
+    if sig != 0 && sig < core.NSIG { setsignal(sh, sig) }
+}
+
+// clear_traps: clear traps on a fork (only the real ones, not "" = ignore).
+pub fn clearTraps(sh: mut &core.Sh) {
+    core.intOff(sh)
+    for i in 0..core.NSIG + 1 {
+        var set = false
+        match &sh.trap[i] {
+            Some(t) { if len(t) > 0 { set = true } }
+            None {}
+        }
+        if set {
+            sh.trap[i] = None
+            ffi.poke(TRAPSET, i, byte(0))
+            if i != 0 && i < core.NSIG { setsignal(sh, i) }
+        }
+    }
+    sh.mayHaveTraps = 0
+    core.intOn(sh)
+}
+
+// "Awful hack for `trap` or $(trap)": the trap strings saved for the trap builtin to print.
+pub fn snapshotTraps(sh: mut &core.Sh) {
+    var saved: []Option[str] = []
+    for x in sh.trap {
+        match &x {
+            Some(s) { append(mut &saved, Some(s.clone())) }
+            None { append(mut &saved, None) }
+        }
+    }
+    sh.trapSaved = Some(saved)
+}
+
+// ---------------------------------------------------------------- the safe point: what arrived
+
+// pending_sig: the last signal that arrived and has not been taken (0 if none).
+pub fn pendingTrapSignal(): int { return core.pendingSig() }
+
+// A SIGINT with no trap is waiting: the command is to be cancelled at the next safe point.
+pub fn interruptPending(): bool { return core.pendingInt() != 0 }
+
+// gotsig[sig - 1]: the signal arrived and its trap has not run.
+pub fn trapArrived(sig: int): bool { return ffi.peek(GOTSIG, sig - 1) != 0 }
+
+// The trap for sig is being run (or discarded): take the message.
+pub fn takeTrap(sig: int) { ffi.poke(GOTSIG, sig - 1, byte(0)) }
+
+// dotrap starts a round: forget what the readers saw ("or else read builtin gets immediately
+// interrupted") and the last pending signal.
+pub fn beginTrapRound() {
+    sc.setGotSignal(0)
+    core.setPendingSig(0)
+}
+
+// A trap could not run now (evalskip): keep it pending.
+pub fn keepPending(sig: int) { core.setPendingSig(sig) }
+
+// ---------------------------------------------------------------- waiting
+
+// The mask calls: every signal blocked, or none.
+fn blockAll(old: ptr) {
+    var all = ffi.alloc(128)
+    for i in 0..128 { all.set(i, byte(255)) }
+    cPthreadSigmask(i32(0), all.ptr(), old)
+}
+
+fn unblockAll() {
+    var all = ffi.alloc(128)
+    for i in 0..128 { all.set(i, byte(255)) }
+    cPthreadSigmask(i32(1), all.ptr(), nullPtr())
+}
+
+// Signals held around a short critical step (fork, tcsetpgrp); released again after.
+pub fn holdSignals() { blockAll(nullPtr()) }
+pub fn releaseSignals() { unblockAll() }
+
+// SIGCHLD seen since childSeen was cleared (gotsigchld).
+pub fn childChanged(): bool { return GOTSIGCHLD != 0 }
+pub fn clearChildChanged() { GOTSIGCHLD = 0 }
+
+// DOWAIT_CHILD_OR_SIG: children exist and are running; wait until one changes or a signal that
+// is to be acted on arrives. Returns true if it was a child (SIGCHLD).
+pub fn waitForChildOrSignal(): bool {
+    var oldmask = ffi.alloc(128)
+    blockAll(oldmask.ptr())
+    while GOTSIGCHLD == 0 && core.pendingSig() == 0 { cSigsuspend(oldmask.ptr()) }
+    unblockAll()
+    return GOTSIGCHLD != 0
+}
+
+// ---------------------------------------------------------------- fork and exec
+
+// Before fork(): signals held, so the child and the parent bookkeeping are not interrupted.
+pub fn beforeFork() { blockAll(nullPtr()) }
+
+// After fork(), in the parent.
+pub fn afterForkParent() { unblockAll() }
+
+// In the forked child, after forkchild and just before exec: the one call that leaves the
+// signal state a program should start with (our logic never blocks single signals with the mask,
+// only SIG_IGN, so unmasking all is safe; ignored signals stay ignored as in the C code).
+pub fn prepareForExec() { unblockAll() }
+
+// In a forked child that keeps running the shell (subshell): the same unmask.
+pub fn afterForkChild() { unblockAll() }
+
+// ---------------------------------------------------------------- self
+
+// raise(sig): the shell sends itself a signal (job control: a child died of SIGINT).
+pub fn raiseSelf(sig: int) { cRaise(i32(sig)) }

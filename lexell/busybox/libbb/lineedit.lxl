@@ -1,18 +1,31 @@
-// lineedit: read_line_input of libbb/lineedit.c, as ed uses it: no history
-// state (line_input_t is NULL, so flags are 0: no history, no tab
-// completion; readLineInputH is the form with DO_HISTORY, as bc and dc use it), FEATURE_EDITING_FANCY_PROMPT and UNICODE_SUPPORT on, vi mode
-// off, unicode homegrown (always on). The tty editing code, read_key and the
-// prompt parser are ported as they are; the SIGWINCH redraw is not (the width
-// is read once per line). Editing output goes to stderr, as in the C code.
+// lineedit: libbb/lineedit.c, read_line_input with FEATURE_EDITING_HISTORY (200 lines in
+// the shell's history file), SAVEHISTORY, TAB_COMPLETION, USERNAME_COMPLETION,
+// REVERSE_SEARCH, FANCY_PROMPT, WINCH and UNICODE_SUPPORT on, and ASK_TERMINAL, SAVE_ON_EXIT
+// and vi mode off, unicode homegrown (always on). The tty editing code and the prompt parser
+// are ported as they are. Editing output goes to stderr, as in the C code.
 //
-// readLineInput returns len: -1 on read errors or EOF, or on bare Ctrl-D;
-// 0 on Ctrl-C; >0 the length of the line, '\n' included.
+// A line_input_t is a LineInput. ed reads without one (flags 0, readLineInput): no history,
+// no completion. The shell (ash) keeps one, with FOR_SHELL | WITH_PATH_LOOKUP, and fills the
+// fields C reads through callbacks (get_exe_name, sh_get_var, path_lookup) before each call:
+// exeNames, shHome, shPwd and pathLookup.
+//
+// SIGWINCH: the handler counts the signal; the editor redraws for the new width as soon as
+// the wait for a key is interrupted (C redraws from inside the handler).
+//
+// readLineInputSt returns len: -1 on read errors or EOF, or on bare Ctrl-D, or when the wait
+// was interrupted (LI_INTERRUPTIBLE) or timed out; err then says which (EINTR, EAGAIN, or 0
+// for Ctrl-D and EOF, C's errno); 0 on Ctrl-C; >0 the length of the line, '\n' included.
 
 import "./bb"
 import "./bb_pwd"
+import "./num"
+import "./printable_string"
+import "./read_key_f" as rk
 import "./sys"
 import "./unicode"
 import "./xio"
+import "ffi"
+import "strings"
 
 pub const KEYCODE_UP: int = -2
 pub const KEYCODE_DOWN: int = -3
@@ -51,124 +64,71 @@ const ICANON: int = 2
 const ECHO: int = 8
 const ECHONL: int = 0x40
 
+// The result of a read: len as read_line_input returns it, the line, and C's errno for len -1.
 pub type LineResult = record {
     pub len: int
     pub line: str
+    pub err: int
 }
 
-// ---------------------------------------------------------------- read_key
+// ---------------------------------------------------------------- line_input_t
 
-pub type KeyBuf = record { pub pend: []byte }
+pub const DO_HISTORY: int = 1
+pub const TAB_COMPLETION: int = 2
+pub const USERNAME_COMPLETION: int = 4
+pub const VI_MODE: int = 8
+pub const WITH_PATH_LOOKUP: int = 0x10
+pub const LI_INTERRUPTIBLE: int = 0x20
+pub const FOR_SHELL: int = DO_HISTORY | TAB_COMPLETION | USERNAME_COMPLETION | LI_INTERRUPTIBLE
+pub const MAX_HISTORY: int = 200            // CONFIG_FEATURE_EDITING_HISTORY
 
-fn pollIn(fd: int, ms: int): int {
-    while true {
-        let r = sys.poll1(fd, 1, ms)
-        if r >= 0 || sys.errno() != sys.EINTR { return r }
+pub type LineInput = record {
+    pub flags: int
+    pub timeout: int
+    pub pathLookup: str               // path_lookup
+    pub exeNames: []str               // what get_exe_name(0), (1), ... return
+    pub shHome: Option[str]           // sh_get_var("HOME"), "PWD": the shell's variables
+    pub shPwd: Option[str]
+    pub hasShVars: bool               // sh_get_var is set
+    pub history: []str                // history[0 .. cnt_history], and the edited line's slot after them
+    pub cntHistory: int
+    pub curHistory: int
+    pub maxHistory: int
+    pub cntHistoryInFile: int
+    pub histFile: Option[str]
+    pub inp: xio.File                 // stdin as stdio, for fgets when stdin is not a tty
+}
+
+// new_line_input_t
+pub fn newLineInput(flags: int): LineInput {
+    return LineInput{flags: flags, timeout: -1, pathLookup: "", exeNames: [], shHome: None, shPwd: None,
+        hasShVars: false, history: [], cntHistory: 0, curHistory: 0, maxHistory: MAX_HISTORY, cntHistoryInFile: 0,
+        histFile: None, inp: xio.stdinFile()}
+}
+
+// size_from_HISTFILESIZE (here for HISTSIZE too): the limit for a value, MAX_HISTORY when unset.
+pub fn sizeFromHistfilesize(hp: Option[str]): int {
+    var size = MAX_HISTORY
+    match &hp {
+        Some(h) {
+            size = num.atoi(h)
+            if size < 0 { return 0 }
+            if size > MAX_HISTORY { return MAX_HISTORY }
+        }
+        None {}
     }
-    return -1
+    return size
 }
 
-// One byte from fd; -1 at EOF or on an error.
-fn readByte(fd: int): int {
-    var b: []byte = [byte(0)]
-    let n = sys.safeRead(fd, mut &b, 1)
-    if n <= 0 { return -1 }
-    return int(b[0])
+// show_history: the lines of the history, "%4d %s\n" each.
+pub fn showHistory(st: &LineInput) {
+    for i in 0..st.cntHistory { bb.out(padLeft(i, 4) + " " + st.history[i] + "\n") }
 }
 
-fn escTable(): []str {
-    // each entry: the sequence after ESC, then one char for the key code index; sorted shortest first
-    return ["\x7f", "\x08", "d", "f", "b", "OA", "OB", "OC", "OD", "OH", "OF", "[A", "[B", "[C", "[D", "[H", "[F",
-            "[1~", "[2~", "[3~", "[4~", "[5~", "[6~", "[7~", "[8~", "[1;3C", "[1;3D", "[1;5C", "[1;5D"]
-}
-
-fn escCodes(): []int {
-    return [KEYCODE_ALT_BACKSPACE, KEYCODE_ALT_BACKSPACE, KEYCODE_ALT_D, KEYCODE_ALT_RIGHT, KEYCODE_ALT_LEFT,
-            KEYCODE_UP, KEYCODE_DOWN, KEYCODE_RIGHT, KEYCODE_LEFT, KEYCODE_HOME, KEYCODE_END,
-            KEYCODE_UP, KEYCODE_DOWN, KEYCODE_RIGHT, KEYCODE_LEFT, KEYCODE_HOME, KEYCODE_END,
-            KEYCODE_HOME, KEYCODE_INSERT, KEYCODE_DELETE, KEYCODE_END, KEYCODE_PAGEUP, KEYCODE_PAGEDOWN,
-            KEYCODE_HOME, KEYCODE_END,
-            KEYCODE_ALT_RIGHT, KEYCODE_ALT_LEFT, KEYCODE_CTRL_RIGHT, KEYCODE_CTRL_LEFT]
-}
-
-// read_key: a byte, or a KEYCODE_xxx (negative, <= -2), or -1 at EOF/error.
-// timeout -1 waits forever; kb.pend holds bytes read ahead.
-pub fn readKey(kb: mut &KeyBuf, fd: int, timeout: int): int {
-    let seqs = escTable()
-    let codes = escCodes()
-    while true {                                     // start_over
-        if len(kb.pend) == 0 {
-            // No data. Wait for input.
-            if timeout >= -1 {
-                let n = pollIn(fd, timeout)
-                if n == 0 { return -1 }              // timed out
-                if n < 0 { return -1 }
-            }
-            let c = readByte(fd)
-            if c < 0 { return -1 }
-            append(mut &kb.pend, byte(c))
-        }
-        let c = int(kb.pend[0])
-        var rest: []byte = []
-        for q in 1..len(kb.pend) { append(mut &rest, kb.pend[q]) }
-        kb.pend = rest
-        // Only ESC starts ESC sequences
-        if c != 27 { return c }
-        // Loop through known ESC sequences
-        var si = 0
-        var gotAll = false
-        while si < len(seqs) {
-            var i = 0
-            let seq = &seqs[si]
-            var matched = false
-            while true {
-                // So far escape sequence matched up to [i-1]
-                if len(kb.pend) <= i {
-                    // Need more chars, read another one if it wouldn't block.
-                    if pollIn(fd, 50) == 0 {
-                        // No more data! Array is sorted from shortest to longest.
-                        gotAll = true
-                        break
-                    }
-                    let b = readByte(fd)
-                    if b < 0 {
-                        kb.pend = []
-                        return -1
-                    }
-                    append(mut &kb.pend, byte(b))
-                }
-                if kb.pend[i] != seq[i] { break }    // This seq doesn't match, go to next
-                if i == len(seq) - 1 {
-                    // Entire seq matched
-                    kb.pend = []
-                    return codes[si]
-                }
-                i += 1
-            }
-            if gotAll || matched { break }
-            si += 1
-        }
-        if !gotAll {
-            // We did not find matching sequence. Try to read more until we time out.
-            while len(kb.pend) < 15 {
-                if pollIn(fd, 50) == 0 { break }
-                let b = readByte(fd)
-                if b < 0 {
-                    kb.pend = []
-                    return -1
-                }
-                append(mut &kb.pend, byte(b))
-            }
-        }
-        // got_all:
-        if len(kb.pend) <= 1 {
-            // Alt-x is usually returned as ESC x. Report ESC, x is remembered for the next call.
-            return 27
-        }
-        // Pretend there was no key pressed, go and wait for a new keypress:
-        kb.pend = []
-    }
-    return -1
+fn padLeft(v: int, w: int): str {
+    var t = v.toStr()
+    while len(t) < w { t = " " + t }
+    return t
 }
 
 // ---------------------------------------------------------------- the editor
@@ -185,12 +145,20 @@ type S = record {
     promptLast: str               // prompt_last_line
     maxsize: int
     out: str                      // stderr output not yet written
-    kb: KeyBuf
-    useHist: bool                 // state->flags & DO_HISTORY
-    hist: []str                   // state->history
-    histCnt: int                  // state->cnt_history
-    curHist: int                  // state->cur_history
+    kb: rk.KeyBuf
+    matches: []str                // the tab completion matches (num_matches == len)
+    winchSaved: int               // SIGWINCH_saved
+    lastWasTab: bool
 }
+
+// SIGWINCH_count: the handler only counts; the editor redraws when it sees a new count.
+var WINCH_COUNT: int = 0
+
+// SIGNALS: the C installs a SIGWINCH handler (sigaction) that records the new size; the new model: an inbox message the caller passes in
+extern "c" fn cSignalFn(sig: i32, h: extern fn(i32)): ptr as "signal"
+extern "c" fn cSigaction(sig: i32, act: ptr, old: ptr): i32 as "sigaction"
+
+fn winChanged(signo: i32) { WINCH_COUNT += 1 }
 
 fn flushErr(s: mut &S) {
     if len(s.out) > 0 {
@@ -384,6 +352,625 @@ fn loadString(s: mut &S, src: &str): int {
     return len(s.cmd)
 }
 
+// ---------------------------------------------------------------- history
+
+// save_command_ps_at_cur_history
+fn saveCommandPsAtCurHistory(s: &S, st: mut &LineInput) {
+    if len(s.cmd) > 0 && s.cmd[0] != 0 {
+        let cur = st.curHistory
+        // save_string: up to the first NUL
+        var ws: []int = []
+        for q in 0..len(s.cmd) {
+            if s.cmd[q] == 0 { break }
+            append(mut &ws, s.cmd[q])
+        }
+        var line = unicode.wcstombs(&ws)
+        if len(line) > MAX_LINELEN - 1 { line = line[0..MAX_LINELEN - 1].clone() }
+        while len(st.history) <= cur { append(mut &st.history, "") }       // the slot cnt_history
+        st.history[cur] = line
+    }
+}
+
+// get_previous_history
+fn getPreviousHistory(s: mut &S, st: mut &LineInput): bool {
+    if (st.flags & DO_HISTORY) != 0 && st.curHistory != 0 {
+        saveCommandPsAtCurHistory(s, st)
+        st.curHistory -= 1
+        return true
+    }
+    beep(s)
+    return false
+}
+
+// get_next_history: the new cur_history (nonzero) or 0.
+fn getNextHistory(s: mut &S, st: mut &LineInput): bool {
+    if (st.flags & DO_HISTORY) != 0 {
+        if st.curHistory < st.cntHistory {
+            saveCommandPsAtCurHistory(s, st)        // save the current history line
+            st.curHistory += 1
+            return true
+        }
+    }
+    beep(s)
+    return false
+}
+
+// load_history's file part: the last max_history non-empty lines of the file, and how many
+// non-empty lines it had (None if it cannot be opened).
+type HistFile = record { lines: []str; inFile: int }
+
+fn readHistFile(path: &str, maxHistory: int): Option[HistFile] {
+    var fp = match xio.fopenForRead(path) {
+        Some(f) { f }
+        None { return None }
+    }
+    var ring: []str = []
+    var inFile = 0
+    if maxHistory != 0 {
+        while true {
+            let ln = match fp.fgetline() {
+                Some(l) { l }
+                None { break }
+            }
+            if len(ln) == 0 { continue }
+            inFile += 1
+            append(mut &ring, ln)
+            if len(ring) > maxHistory {
+                var nr: []str = []
+                for q in 1..len(ring) { append(mut &nr, ring[q].clone()) }
+                ring = nr
+            }
+        }
+    }
+    fp.close()
+    for q in 0..len(ring) {
+        if len(ring[q]) >= MAX_LINELEN { ring[q] = ring[q][0..MAX_LINELEN - 1].clone() }
+    }
+    return Some(HistFile{lines: ring, inFile: inFile})
+}
+
+// load_history: do not trash the old history if the file can't be opened.
+fn loadHistory(st: mut &LineInput) {
+    let hf = match &st.histFile {
+        Some(h) { h.clone() }
+        None { return }
+    }
+    match readHistFile(&hf, st.maxHistory) {
+        Some(r) {
+            st.history = r.lines.clone()
+            st.cntHistory = len(r.lines)
+            st.cntHistoryInFile = r.inFile
+        }
+        None {}
+    }
+}
+
+// save_history(str) (not SAVE_ON_EXIT): append the line to the history file; when the file has
+// grown past four times the history size, rewrite it with the last lines it now holds.
+fn saveHistory(st: mut &LineInput, str: &str) {
+    let hf = match &st.histFile {
+        Some(h) { h.clone() }
+        None { return }
+    }
+    // bash compat: HISTFILE="" disables history saving
+    if len(hf) == 0 { return }
+    let fd = sys.open3(&hf, sys.O_WRONLY | sys.O_CREAT | sys.O_APPEND, 384)
+    if fd < 0 { return }
+    let ok = sys.writeStr(fd, str + "\n")            // we (try to) do atomic write
+    sys.close(fd)
+    if !ok { return }
+    // did we write so much that history file needs trimming?
+    st.cntHistoryInFile += 1
+    if st.cntHistoryInFile > st.maxHistory * 4 {
+        // we may have concurrently written entries from others. load them
+        let r = match readHistFile(&hf, st.maxHistory) {
+            Some(x) { x }
+            None { HistFile{lines: [], inFile: 0} }
+        }
+        // write out temp file and replace hist_file atomically
+        let newName = hf + "." + sys.getpid().toStr() + ".new"
+        let fd2 = sys.open3(&newName, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC, 384)
+        if fd2 >= 0 {
+            var body = ""
+            for l in &r.lines { body += l + "\n" }
+            sys.writeStr(fd2, &body)
+            sys.close(fd2)
+            if sys.rename(&newName, &hf) == 0 { st.cntHistoryInFile = len(r.lines) }
+        }
+    }
+}
+
+// remember_in_history
+fn rememberInHistory(st: mut &LineInput, str: &str) {
+    if (st.flags & DO_HISTORY) == 0 { return }
+    if len(str) == 0 { return }
+    var i = st.cntHistory
+    // Don't save dups
+    if i != 0 && st.history[i - 1] == str { return }
+    // If history[] is full, remove the oldest command
+    // we need to keep history[max_history] empty, hence >=, not >
+    if i >= st.maxHistory {
+        var nh: []str = []
+        for q in 1..len(st.history) { append(mut &nh, st.history[q].clone()) }
+        st.history = nh
+        i = st.maxHistory - 1
+        if i < 0 { i = 0 }
+    }
+    // i < max_history
+    while len(st.history) > i { pop(mut &st.history) }
+    append(mut &st.history, str.clone())
+    i += 1
+    // i <= max_history
+    st.curHistory = i
+    st.cntHistory = i
+    saveHistory(st, str)
+}
+
+// ---------------------------------------------------------------- tab completion
+
+const FIND_EXE_ONLY: int = 0
+const FIND_DIR_ONLY: int = 1
+const FIND_FILE_ONLY: int = 2
+
+// add_match: ESC attack fix: drop any string with control chars (and DEL).
+fn addMatch(s: mut &S, matched: str) {
+    for b in matched.bytes() {
+        if b < 32 || b == 0x7f { return }
+    }
+    append(mut &s.matches, matched)
+}
+
+// username_path_completion: replace "~user/..." with "/homedir/...", or return it unchanged if
+// no user is matched.
+fn usernamePathCompletion(st: &LineInput, ud: &str): str {
+    var home: Option[str] = None
+    var rest = ""
+    if len(ud) > 1 && ud[1] == '/' {                 // "~/..."
+        let h = homeDir(st)
+        if len(h) > 0 { home = Some(h) }
+        rest = ud[1..].clone()
+    } else {
+        // "~user/..."
+        var sl = 1
+        while sl < len(ud) && ud[sl] != '/' { sl += 1 }
+        rest = ud[sl..].clone()
+        match bb_pwd.getpwnam(ud[1..sl]) {
+            Some(pw) { home = Some(pw.dir) }
+            None {}
+        }
+    }
+    match &home {
+        Some(h) { return bb.concatPath(h, &rest) }
+        None {}
+    }
+    return ud.clone()
+}
+
+// complete_username: ~use<tab> - find all users with this prefix. Returns the length of the
+// prefix used for matching.
+fn completeUsername(s: mut &S, ud: &str): int {
+    let u = ud[1..]
+    for pw in bb_pwd.getpwentAll() {
+        if len(pw.name) >= len(u) && pw.name[0..len(u)] == u { addMatch(s, "~" + pw.name + "/") }
+    }
+    return 1 + len(u)
+}
+
+// path_parse: the PATH components; the last, None, stands for the current directory's
+// subdirectories. An empty PATH or ":" gives just ".".
+fn pathParse(st: &LineInput): []Option[str] {
+    var pth = ""
+    if (st.flags & WITH_PATH_LOOKUP) != 0 {
+        pth = st.pathLookup.clone()
+    } else {
+        match sys.getenv("PATH") {
+            Some(p) { pth = p }
+            None {}
+        }
+    }
+    // PATH="" or PATH=":"?
+    if len(pth) == 0 || pth == ":" { return [Some(".")] }
+    var res: []Option[str] = []
+    var start = 0
+    for i in 0..len(pth) {
+        if pth[i] == ':' {
+            append(mut &res, Some(pth[start..i].clone()))
+            start = i + 1
+        }
+    }
+    append(mut &res, Some(pth[start..].clone()))
+    // special case: "match subdirectories of the current directory"
+    append(mut &res, None)
+    return res
+}
+
+fn isPrefixOf(p: &str, s: &str): bool { return len(s) >= len(p) && s[0..len(p)] == p }
+
+// complete_cmd_dir_file: complete command, directory or file name. Returns the length of the
+// prefix used for matching.
+fn completeCmdDirFile(s: mut &S, st: &LineInput, command: &str, typeIn: int): int {
+    var ty = typeIn
+    var paths: []Option[str] = [Some(".")]
+    var dirbuf: Option[str] = None
+    var basecmd = command.clone()
+    var sl = -1
+    for q in 0..len(command) { if command[q] == '/' { sl = q } }
+    if sl < 0 {
+        if ty == FIND_EXE_ONLY { paths = pathParse(st) }
+    } else {
+        // point to 'l' in "..../last_component"
+        basecmd = command[sl + 1..].clone()
+        // dirbuf = ".../.../.../"
+        var d = command[0..sl + 1].clone()
+        if len(d) > 0 && d[0] == '~' { d = usernamePathCompletion(st, &d) }     // ~/... or ~user/...
+        dirbuf = Some(d.clone())
+        paths = [Some(d)]
+    }
+    let baselen = len(basecmd)
+    if ty == FIND_EXE_ONLY && dirbuf.isNone() {
+        for b in &st.exeNames {
+            if isPrefixOf(&basecmd, b) { addMatch(s, b.clone()) }
+        }
+    }
+    for pi in 0..len(paths) {
+        var lpath = "."
+        match &paths[pi] {
+            Some(pp) { lpath = if len(pp) > 0 { pp.clone() } else { "." } }
+            None {
+                // in PATH completion, current dir's subdir names can be completions
+                // (but only subdirs, not files).
+                ty = FIND_DIR_ONLY
+            }
+        }
+        let ents = match sys.readdirAll(&lpath) {
+            Some(e) { e }
+            None { continue }                         // don't print an error
+        }
+        for ent in &ents {
+            let nameFound = &ent.name
+            // .../<tab>: bash 3.2.0 shows dotfiles, but not . and ..
+            if baselen == 0 && (nameFound == "." || nameFound == "..") { continue }
+            // match?
+            if !isPrefixOf(&basecmd, nameFound) { continue }
+            let found = bb.concatPath(&lpath, nameFound)
+            // NB: stat() first so that we see is it a directory;
+            // but if that fails, use lstat() so that we still match dangling links
+            var isDir = false
+            match sys.stat(&found) {
+                Some(stt) { isDir = (stt.mode & 0xf000) == 0x4000 }
+                None {
+                    match sys.lstat(&found) {
+                        Some(stt) { isDir = (stt.mode & 0xf000) == 0x4000 }
+                        None { continue }              // hmm, remove in progress?
+                    }
+                }
+            }
+            // Save only name
+            var nm = nameFound.clone()
+            if isDir {
+                // skip directories if searching PATH
+                if ty == FIND_EXE_ONLY && dirbuf.isNone() { continue }
+                // name is a directory, add slash
+                nm += "/"
+            } else {
+                // skip files if looking for dirs only (example: cd)
+                if ty == FIND_DIR_ONLY { continue }
+            }
+            // add it to the list
+            addMatch(s, nm)
+        }
+    }
+    return baselen
+}
+
+const QUOT: int = 256
+
+// remove_chunk: int_buf[beg..] = int_buf[end..]
+fn removeChunk(buf: mut &[]int, beg: int, end: int) {
+    if beg == end { return }
+    var nb: []int = []
+    for q in 0..beg { append(mut &nb, buf[q]) }
+    for q in end..len(buf) { append(mut &nb, buf[q]) }
+    buf = nb
+}
+
+fn at(b: &[]int, i: int): int { return if i < len(b) { b[i] } else { 0 } }
+
+// build_match_prefix: on entry, match_buf contains everything up to cursor at the moment <tab>
+// was pressed. This looks at it, figures out what part of it constitutes the command/file/
+// directory prefix to use for completion. Returns the part and the completion mode.
+type MatchPrefix = record { text: str; mode: int }
+
+fn buildMatchPrefix(matchBuf: &str): MatchPrefix {
+    var b: []int = []
+    for c in matchBuf.bytes() { append(mut &b, int(c)) }
+    // Mark every \c as "quoted c"
+    var i = 0
+    while i < len(b) {
+        if b[i] == int('\\') {
+            removeChunk(mut &b, i, i + 1)
+            if i < len(b) { b[i] = b[i] | QUOT }
+        }
+        i += 1
+    }
+    // Quote-mark "chars" and 'chars', drop delimiters
+    {
+        var inQuote = 0
+        i = 0
+        while i < len(b) {
+            let cur = b[i]
+            if cur == int('\'') || cur == int('"') {
+                if inQuote == 0 || cur == inQuote {
+                    inQuote = inQuote ^ cur
+                    removeChunk(mut &b, i, i + 1)
+                    continue
+                }
+            }
+            if inQuote != 0 { b[i] = cur | QUOT }
+            i += 1
+        }
+    }
+    // Remove everything up to command delimiters: ';' ';;' '&' '|' '&&' '||',
+    // but careful with '>&' '<&' '>|'
+    i = 0
+    while i < len(b) {
+        let cur = b[i]
+        if cur == int(';') || cur == int('&') || cur == int('|') {
+            let prev = if i > 0 { b[i - 1] } else { 0 }
+            if cur == int('&') && (prev == int('>') || prev == int('<')) {
+                i += 1
+                continue
+            } else if cur == int('|') && prev == int('>') {
+                i += 1
+                continue
+            }
+            let nxt = at(&b, i + 1)
+            removeChunk(mut &b, 0, i + 1 + (if cur == nxt { 1 } else { 0 }))
+            i = 0                                    // back to square 1
+            continue
+        }
+        i += 1
+    }
+    // Remove all `cmd`
+    i = 0
+    while i < len(b) {
+        if b[i] == int('`') {
+            var found = false
+            var j = i + 1
+            while j < len(b) {
+                if b[j] == int('`') {
+                    // `cmd` should count as a word: `cmd` c<tab> should search for files c*,
+                    // not commands c*. Therefore we don't drop `cmd` entirely, we replace
+                    // it with single `.
+                    removeChunk(mut &b, i, j)
+                    found = true
+                    break
+                }
+                j += 1
+            }
+            if !found {
+                // No closing ` - command mode, remove all up to `
+                removeChunk(mut &b, 0, i + 1)
+                break
+            }
+        }
+        i += 1
+    }
+    // Remove "cmd (" and "cmd {". Example: "if { c<tab>". In this example, c should be
+    // matched as command pfx.
+    i = 0
+    while i < len(b) {
+        if b[i] == int('(') || b[i] == int('{') {
+            removeChunk(mut &b, 0, i + 1)
+            i = 0
+            continue
+        }
+        i += 1
+    }
+    // Remove leading unquoted spaces
+    i = 0
+    while i < len(b) && b[i] == int(' ') { i += 1 }
+    removeChunk(mut &b, 0, i)
+    // Determine completion mode
+    var commandMode = FIND_EXE_ONLY
+    i = 0
+    while i < len(b) {
+        if b[i] == int(' ') || b[i] == int('<') || b[i] == int('>') {
+            if b[i] == int(' ') && commandMode == FIND_EXE_ONLY && at(&b, 0) == int('c') &&
+               at(&b, 1) == int('d') && i == 2 {
+                commandMode = FIND_DIR_ONLY
+            } else {
+                commandMode = FIND_FILE_ONLY
+                break
+            }
+        }
+        i += 1
+    }
+    // Remove everything except last word
+    i = len(b) - 1
+    while i >= 0 {
+        let cur = b[i]
+        if cur == int(' ') || cur == int('<') || cur == int('>') || cur == int('|') || cur == int('&') ||
+           cur == int('=') {
+            removeChunk(mut &b, 0, i + 1)
+            break
+        }
+        i -= 1
+    }
+    // Convert back to string of _chars_
+    var out = ""
+    for v in &b { out.addByte(byte(v & 255)) }
+    return MatchPrefix{text: out, mode: commandMode}
+}
+
+// Display by column (original idea from ls applet)
+fn showfiles(s: mut &S) {
+    var columnWidth = 0
+    let nfiles = len(s.matches)
+    var nrows = nfiles
+    for row in 0..nrows {
+        let l = unicode.strwidth(&s.matches[row])
+        if columnWidth < l { columnWidth = l }
+    }
+    columnWidth += 2                                // min space for columns
+    var ncols = s.termw / columnWidth
+    if ncols > 1 {
+        nrows /= ncols
+        if nfiles % ncols != 0 { nrows += 1 }       // round up fractionals
+    } else {
+        ncols = 1
+    }
+    for row in 0..nrows {
+        var n = row
+        var nc = 1
+        while nc < ncols && n + nrows < nfiles {
+            let m = &s.matches[n]
+            s.out += m.clone()
+            var pad = columnWidth - unicode.strwidth(m)
+            while pad > 0 {
+                s.out.addByte(' ')
+                pad -= 1
+            }
+            n += nrows
+            nc += 1
+        }
+        s.out += printable_string.printableString(&s.matches[n])
+        s.out.addByte('\n')
+    }
+}
+
+// is_special_char: needs a backslash in a completed name.
+fn isSpecialChar(c: byte): bool {
+    let sp = " `'\"\\#$~?*[{()&;|<>"
+    if c == 0 { return false }
+    for b in sp.bytes() { if b == c { return true } }
+    return false
+}
+
+fn quoteSpecialChars(found: &str): str {
+    var out = ""
+    for b in found.bytes() {
+        if isSpecialChar(b) { out.addByte('\\') }
+        out.addByte(b)
+    }
+    return out
+}
+
+// the first len(cmd) chars as a UTF-8 string
+fn saveStringTo(s: &S, n: int): str {
+    var ws: []int = []
+    for q in 0..n {
+        if q >= len(s.cmd) || s.cmd[q] == 0 { break }
+        append(mut &ws, s.cmd[q])
+    }
+    return unicode.wcstombs(&ws)
+}
+
+// Do TAB completion
+fn inputTab(s: mut &S, st: &LineInput) {
+    if (st.flags & TAB_COMPLETION) == 0 { return }
+    if s.lastWasTab {
+        // The last char was a TAB too. Print a list of all the available choices.
+        if len(s.matches) > 0 {
+            // cursor will be changed by goto_new_line()
+            let savCursor = s.cursor
+            gotoNewLine(s)
+            showfiles(s)
+            drawFull(s, s.cmdLen - savCursor)
+        }
+        return
+    }
+    s.lastWasTab = true
+    // Make a local copy of the string up to the position of the cursor.
+    let head = saveStringTo(s, s.cursor)
+    let cursorMb = len(head)
+    let mp = buildMatchPrefix(&head)
+    let matchBuf = mp.text.clone()
+    let findType = mp.mode
+    // Free up any memory already allocated
+    s.matches = []
+    var matchPfxLen = 0
+    // If the word starts with ~ and there is no slash in the word, then try completing this
+    // word as a username.
+    if (st.flags & USERNAME_COMPLETION) != 0 {
+        if len(matchBuf) > 0 && matchBuf[0] == '~' {
+            var hasSlash = false
+            for b in matchBuf.bytes() { if b == '/' { hasSlash = true } }
+            if !hasSlash { matchPfxLen = completeUsername(s, &matchBuf) }
+        }
+    }
+    // If complete_username() did not match, try to match a command in $PATH, or a directory,
+    // or a file
+    if len(s.matches) == 0 { matchPfxLen = completeCmdDirFile(s, st, &matchBuf, findType) }
+    // Account for backslashes which will be inserted by quote_special_chars() later
+    {
+        var q = len(matchBuf) - matchPfxLen
+        if q < 0 { q = 0 }
+        let e = len(matchBuf)
+        while q < e {
+            if isSpecialChar(matchBuf[q]) { matchPfxLen += 1 }
+            q += 1
+        }
+    }
+    // Remove duplicates
+    if len(s.matches) > 0 {
+        sort(mut &s.matches)
+        var nm: []str = []
+        for i in 0..len(s.matches) {
+            if i + 1 < len(s.matches) && s.matches[i] == s.matches[i + 1] { continue }
+            append(mut &nm, s.matches[i].clone())
+        }
+        s.matches = nm
+    }
+    var chosen = ""
+    // Did we find exactly one match?
+    if len(s.matches) != 1 {                         // no
+        beep(s)
+        if len(s.matches) == 0 { return }            // no matches at all
+        // Find common prefix
+        let first = &s.matches[0]
+        var cp = 0
+        while cp < len(first) {
+            var same = true
+            for n in 1..len(s.matches) {
+                let m = &s.matches[n]
+                if cp >= len(m) || m[cp] != first[cp] {
+                    same = false
+                    break
+                }
+            }
+            if !same { break }
+            cp += 1
+        }
+        if cp == 0 { return }                         // have unique prefix? no
+        chosen = quoteSpecialChars(first[0..cp])
+    } else {                                          // exactly one match
+        // Next <tab> is not a double-tab
+        s.lastWasTab = false
+        chosen = quoteSpecialChars(&s.matches[0])
+        if chosen[len(chosen) - 1] != '/' { chosen += " " }
+    }
+    let lenFound = len(chosen)
+    {
+        let full = saveStringTo(s, len(s.cmd))
+        var ln = len(full)
+        // Have space to place the match?
+        if lenFound - matchPfxLen + ln < MAX_LINELEN {
+            // save tail
+            let tail = full[cursorMb..].clone()
+            // where do we want to have cursor after all?
+            let headAdd = full[0..cursorMb] + chosen[matchPfxLen..]
+            ln = loadString(s, &headAdd)
+            // add match and tail
+            let whole = headAdd + tail
+            s.cmdLen = loadString(s, &whole)
+            // write out the matched command
+            let pos = s.cmdLen - ln
+            redraw(s, s.y, if pos >= 0 { pos } else { 0 })
+        }
+    }
+}
+
 // ---------------------------------------------------------------- the prompt
 
 // bb_process_escape_sequence on s at i (just after the backslash): the char and the new index.
@@ -434,12 +1021,21 @@ fn processEscape(p: &str, iIn: int): []int {
     return [n, q]
 }
 
-fn homeDir(): str {
-    match sys.getenv("HOME") {
-        Some(h) { return h }
-        None {}
+// get_homedir_or_NULL: $HOME (the shell's, when it supplies its variables) if not empty, else the
+// home directory of the effective user.
+fn homeDir(st: &LineInput): str {
+    if st.hasShVars {
+        match &st.shHome {
+            Some(h) { if len(h) > 0 { return h.clone() } }
+            None {}
+        }
+    } else {
+        match sys.getenv("HOME") {
+            Some(h) { if len(h) > 0 { return h } }
+            None {}
+        }
     }
-    match bb_pwd.getpwuid(sys.getuid()) {
+    match bb_pwd.getpwuid(sys.geteuid()) {
         Some(pw) { return pw.dir }
         None {}
     }
@@ -447,7 +1043,7 @@ fn homeDir(): str {
 }
 
 // parse_and_put_prompt (FEATURE_EDITING_FANCY_PROMPT): sets prompt, promptLast, prmtLen and prints the prompt.
-fn parseAndPutPrompt(s: mut &S, prmt: &str) {
+fn parseAndPutPrompt(s: mut &S, st: &LineInput, prmt: &str) {
     var mem = ""
     var cwd = ""
     var haveCwd = false
@@ -502,14 +1098,32 @@ fn parseAndPutPrompt(s: mut &S, prmt: &str) {
                 } else if c == 119 || c == 87 {
                     if !haveCwd {
                         var cw = ""
-                        match sys.getcwd() {
-                            Some(d) { cw = d }
-                            None { cw = bb.MSG_UNKNOWN }
+                        var have = false
+                        if st.hasShVars {
+                            match &st.shPwd {
+                                Some(d) {
+                                    cw = d.clone()
+                                    have = true
+                                }
+                                None {}
+                            }
+                        } else {
+                            match sys.getcwd() {
+                                Some(d) {
+                                    cw = d
+                                    have = true
+                                }
+                                None {}
+                            }
                         }
-                        let home = homeDir()
-                        if cw != bb.MSG_UNKNOWN && len(home) > 0 && len(cw) >= len(home) && cw[0..len(home)] == home {
-                            // /home/user[/something] -> ~[/something]
-                            if len(cw) == len(home) || cw[len(home)] == '/' { cw = "~" + cw[len(home)..] }
+                        if !have {
+                            cw = bb.MSG_UNKNOWN.clone()
+                        } else {
+                            let home = homeDir(st)
+                            if len(home) > 0 && len(cw) >= len(home) && cw[0..len(home)] == home {
+                                // /home/user[/something] -> ~[/something]
+                                if len(cw) == len(home) || cw[len(home)] == '/' { cw = "~" + cw[len(home)..] }
+                            }
                         }
                         cwd = cw
                         haveCwd = true
@@ -574,16 +1188,47 @@ fn pad2(v: int): str { return if v < 10 { "0" + v.toStr() } else { v.toStr() } }
 
 // ---------------------------------------------------------------- read_line_input
 
-// lineedit_read_key: a character (decoded from UTF-8), or a KEYCODE, or -1.
-fn lineeditReadKey(s: mut &S, timeout: int): int {
+// cmdedit_setwidth: SIGWINCH came, read the new width and redraw.
+fn cmdeditSetwidth(s: mut &S) {
+    s.termw = bb.terminalWidth(0)
+    // new y for current cursor
+    let newY = (s.cursor + s.prmtLen) / s.termw
+    // redraw
+    redraw(s, if newY >= s.y { newY } else { s.y }, s.cmdLen - s.cursor)
+}
+
+// lineedit_read_key: a character (decoded from UTF-8), or a KEYCODE, or -1. With
+// LI_INTERRUPTIBLE, -1 with s.interrupted set when a signal came (bb_got_signal != 0).
+fn lineeditReadKey(s: mut &S, st: &LineInput, timeout: int): int {
     flushErr(s)
     bb.flushAll()
     var ubuf: []byte = []
     var tmo = timeout
     while true {
-        let ic = readKey(mut &s.kb, 0, tmo)
+        var ic = 0
+        while true {
+            if (st.flags & LI_INTERRUPTIBLE) != 0 && bb.gotSignal() != 0 {
+                s.kb.interrupted = true
+                return -1
+            }
+            ic = rk.readKey(mut &s.kb, 0, tmo)
+            if !s.kb.interrupted { break }
+            // It was EINTR. Repeat read_key() unless...
+            if WINCH_COUNT != s.winchSaved {
+                s.winchSaved = WINCH_COUNT
+                cmdeditSetwidth(s)
+                flushErr(s)
+                bb.flushAll()
+            }
+            if (st.flags & LI_INTERRUPTIBLE) != 0 {
+                // LI_INTERRUPTIBLE bails out on EINTR if bb_got_signal became nonzero. (It may
+                // stay zero: for example, our SIGWINCH handler does not set it. This is used
+                // for signals which should not interrupt line editing).
+                if bb.gotSignal() != 0 { return -1 }
+            }
+        }
         if ic < 0 {
-            if ic == -1 && len(ubuf) != 0 {
+            if ic == -1 && s.kb.timedOut && len(ubuf) != 0 {
                 // pushback: Invalid sequence. Save all "bad bytes" except first
                 var pend: []byte = []
                 for q in 1..len(ubuf) { append(mut &pend, ubuf[q]) }
@@ -615,145 +1260,75 @@ fn lineeditReadKey(s: mut &S, timeout: int): int {
     return -1
 }
 
-const MAX_HISTORY: int = 200                // CONFIG_FEATURE_EDITING_HISTORY
-
-// The history of a line_input_t (DO_HISTORY), kept by the caller between lines.
-pub type History = record { pub lines: []str; pub cnt: int }
-
-pub fn newHistory(): History { return History{lines: [], cnt: 0} }
-
-fn histAt(s: &S, i: int): str { return if i >= 0 && i < len(s.hist) { s.hist[i].clone() } else { "" } }
-
-// save_string: the command as bytes
-fn cmdString(s: &S): str {
-    var ws: []int = []
-    for q in 0..s.cmdLen { append(mut &ws, s.cmd[q]) }
-    return unicode.wcstombs(&ws)
-}
-
-fn saveCommandAtCurHistory(s: mut &S) {
-    if s.cmdLen > 0 {
-        let line = cmdString(s)
-        while len(s.hist) <= s.curHist { append(mut &s.hist, "") }
-        s.hist[s.curHist] = line
-    }
-}
-
-fn getPreviousHistory(s: mut &S): bool {
-    if s.useHist && s.curHist != 0 {
-        saveCommandAtCurHistory(s)
-        s.curHist -= 1
-        return true
-    }
-    beep(s)
-    return false
-}
-
-fn getNextHistory(s: mut &S): bool {
-    if s.useHist && s.curHist < s.histCnt {
-        saveCommandAtCurHistory(s)
-        s.curHist += 1
-        return true
-    }
-    beep(s)
-    return false
-}
-
-// rewrite_line: the selected history item replaces the command
-fn rewriteLine(s: mut &S) {
-    s.cmdLen = loadString(s, &histAt(s, s.curHist))
-    redraw(s, s.y, 0)
-}
-
-// remember_in_history
-fn rememberInHistory(s: mut &S, str: &str) {
-    if !s.useHist || len(str) == 0 { return }
-    var i = s.histCnt
-    if i != 0 && histAt(s, i - 1) == str { return }
-    var lines: []str = []
-    var from = 0
-    if i >= MAX_HISTORY {
-        from = 1
-        i = MAX_HISTORY - 1
-    }
-    for q in from..s.histCnt { append(mut &lines, s.hist[q].clone()) }
-    append(mut &lines, str.clone())
-    let n = len(lines)
-    s.hist = lines
-    s.histCnt = n
-    s.curHist = n
-}
-
-fn strstrIdx(h: &str, n: &str): int {
-    if len(n) == 0 { return 0 }
-    var i = 0
-    while i + len(n) <= len(h) {
-        if h[i..i + len(n)] == n { return i }
-        i += 1
-    }
-    return -1
-}
-
-// Mimic readline Ctrl-R reverse history search: the prompt shows what was typed, and the
-// command is the newest history line (from the current one back) that contains it.
-fn reverseISearch(s: mut &S, timeout: int): int {
+// Mimic readline Ctrl-R reverse history search. When invoked, it shows the following prompt:
+// (reverse-i-search)'': user_input [cursor pos unchanged by Ctrl-R]
+// and typing results in search being performed:
+// (reverse-i-search)'tmp': cd /tmp [cursor under t in /tmp]
+// Search is performed by looking at progressively older lines in history. Ctrl-R again
+// searches for the next match in history. Backspace deletes last matched char. Control keys
+// exit search and return to normal editing (at current history line).
+fn reverseISearch(s: mut &S, st: mut &LineInput, timeout: int): int {
     var matchBuf = ""
-    var matched = ""
-    var hasMatched = false
+    var matchedLine: Option[str] = None
     let savedPrompt = s.promptLast.clone()
     let savedLen = s.prmtLen
-    s.promptLast = "(reverse-i-search)'': "
-    s.prmtLen = len(s.promptLast)
+    // set_prompt:
+    s.promptLast = "(reverse-i-search)'" + matchBuf + "': "
+    s.prmtLen = unicode.strwidth(&s.promptLast)
     redraw(s, s.y, s.cmdLen - s.cursor)
     var ic = 0
     while true {
         var matchBufLen = len(matchBuf)
-        ic = lineeditReadKey(s, timeout)
+        ic = lineeditReadKey(s, st, timeout)
         if ic == 18 {
             // searching for the next match
         } else if ic == 8 || ic == 0x7f {
-            // Backspace: the last UTF-8 character
+            // Backspace
             while matchBufLen != 0 {
                 matchBufLen -= 1
-                if (int(matchBuf[matchBufLen]) & 0xc0) != 0x80 { break }
+                if (matchBuf[matchBufLen] & 0xc0) != 0x80 { break }          // start of UTF-8 char?
             }
             matchBuf = matchBuf[0..matchBufLen].clone()
         } else {
-            if ic < 32 || ic >= (1 << 20) { break }
+            if ic < 32 || ic >= 0x40000000 { break }
             // Append this char
-            let w: []int = [ic]
-            let b = unicode.wcstombs(&w)
-            if len(b) > 0 && matchBufLen + len(b) < 128 { matchBuf += b }
+            var enc = ""
+            unicode.wcrtomb(ic, mut &enc)
+            if len(enc) > 0 && matchBufLen + len(enc) < 128 { matchBuf += enc }
         }
-        // Search in history for matchBuf
-        var h = s.curHist
+        // Search in history for match_buf
+        var h = st.curHistory
         if ic == 18 { h -= 1 }
         var found = false
         while h >= 0 {
-            let line = histAt(s, h)
-            if len(line) > 0 {
-                let m = strstrIdx(&line, &matchBuf)
+            if h < len(st.history) {
+                let m = strings.indexOf(&st.history[h], &matchBuf, 0)
                 if m >= 0 {
-                    s.curHist = h
-                    matched = line.clone()
-                    hasMatched = true
-                    s.cmdLen = loadString(s, &matched)
+                    st.curHistory = h
+                    matchedLine = Some(st.history[h].clone())
+                    s.cmdLen = loadString(s, &st.history[h])
                     s.cursor = m
+                    // FIXME: cursor position for Unicode case
                     s.promptLast = "(reverse-i-search)'" + matchBuf + "': "
-                    s.prmtLen = len(s.promptLast)
-                    redraw(s, s.y, s.cmdLen - s.cursor)
+                    s.prmtLen = unicode.strwidth(&s.promptLast)
                     found = true
                     break
                 }
             }
             h -= 1
         }
-        if found { continue }
+        if found {
+            redraw(s, s.y, s.cmdLen - s.cursor)
+            continue
+        }
         // Not found
         matchBuf = matchBuf[0..matchBufLen].clone()
         beep(s)
     }
-    if hasMatched { s.cmdLen = loadString(s, &matched) }
+    match &matchedLine {
+        Some(ml) { s.cmdLen = loadString(s, ml) }
+        None {}
+    }
     s.promptLast = savedPrompt
     s.prmtLen = savedLen
     redraw(s, s.y, s.cmdLen - s.cursor)
@@ -781,39 +1356,49 @@ fn fgetsLine(inp: mut &xio.File, maxsize: int): LineResult {
         line.addByte(byte(c))
         if c == 10 { break }
     }
-    if !got { return LineResult{len: -1, line: ""} }
+    if !got { return LineResult{len: -1, line: "", err: 0} }
     var z = 0
     while z < len(line) && line[z] != 0 { z += 1 }
     line = line[0..z].clone()
-    return LineResult{len: len(line), line: line}
+    return LineResult{len: len(line), line: line, err: 0}
 }
 
+// read_line_input without a line_input_t, as ed uses it: flags 0, no history, no completion.
 pub fn readLineInput(inp: mut &xio.File, prompt: &str, maxsizeIn: int): LineResult {
-    var h = newHistory()
-    return readLineInputImpl(mut &inp, prompt, maxsizeIn, false, mut &h)
+    var st = newLineInput(0)
+    st.inp = replace(inp, xio.stdinFile())          // the caller's stdin buffer, for fgets
+    let r = readLineInputSt(mut &st, prompt, maxsizeIn)
+    inp = replace(mut &st.inp, xio.stdinFile())
+    return r
 }
 
-// read_line_input with a line_input_t that has DO_HISTORY
+// What bc and dc keep between lines: a line_input_t with DO_HISTORY only (no history file).
+pub type History = record { pub st: LineInput }
+
+pub fn newHistory(): History { return History{st: newLineInput(DO_HISTORY)} }
+
+// read_line_input with that line_input_t
 pub fn readLineInputH(inp: mut &xio.File, prompt: &str, maxsizeIn: int, h: mut &History): LineResult {
-    return readLineInputImpl(mut &inp, prompt, maxsizeIn, true, mut &h)
+    h.st.inp = replace(inp, xio.stdinFile())
+    let r = readLineInputSt(mut &h.st, prompt, maxsizeIn)
+    inp = replace(mut &h.st.inp, xio.stdinFile())
+    return r
 }
 
-fn readLineInputImpl(inp: mut &xio.File, prompt: &str, maxsizeIn: int, useHist: bool, hh: mut &History): LineResult {
+// read_line_input
+pub fn readLineInputSt(st: mut &LineInput, prompt: &str, maxsizeIn: int): LineResult {
     var s = S{termw: 80, x: 0, y: 0, prmtLen: 0, cursor: 0, cmd: [], cmdLen: 0, prompt: "", promptLast: "",
-              maxsize: maxsizeIn, out: "", kb: KeyBuf{pend: []}, useHist: useHist, hist: [], histCnt: 0, curHist: 0}
-    if useHist {
-        for q in 0..len(hh.lines) { append(mut &s.hist, hh.lines[q].clone()) }
-        s.histCnt = hh.cnt
-        s.curHist = hh.cnt
-    }
+              maxsize: maxsizeIn, out: "", kb: rk.newKeyBuf(), matches: [], winchSaved: WINCH_COUNT,
+              lastWasTab: false}
+    s.kb.watch = true
     var initial: []byte = array(60, byte(0))
     let n = sys.tcgetattr(0, mut &initial)
     if n != 0 || (u32at(&initial, LFLAG) & (ECHO | ICANON)) == ICANON {
         // Happens when stdin is not a terminal (or after stty -echo).
         bb.flushAll()
-        parseAndPutPrompt(mut &s, prompt)
+        parseAndPutPrompt(mut &s, st, prompt)
         flushErr(mut &s)
-        return fgetsLine(inp, maxsizeIn)
+        return fgetsLine(mut &st.inp, maxsizeIn)
     }
     var neu: []byte = array(60, byte(0))
     for q in 0..60 { neu[q] = initial[q] }
@@ -825,16 +1410,30 @@ fn readLineInputImpl(inp: mut &xio.File, prompt: &str, maxsizeIn: int, useHist: 
     let maxsize = s.maxsize
     let vintr = int(initial[CC + VINTR])
     let veof = int(initial[CC + VEOF])
+    let timeout = st.timeout
+    if (st.flags & DO_HISTORY) != 0 {
+        if st.histFile.isSome() && st.cntHistory == 0 { loadHistory(st) }
+        st.curHistory = st.cntHistory
+    }
     bb.flushAll()
     sys.tcsetattr(0, 0, &neu)
     // Get width (before printing prompt)
     s.termw = bb.terminalWidth(0)
     // Print out the command prompt
-    parseAndPutPrompt(mut &s, prompt)
+    parseAndPutPrompt(mut &s, st, prompt)
+    // Install window resize handler (NB: after *all* init is complete)
+    var oldWinch = ffi.alloc(160)
+    cSigaction(i32(sys.SIGWINCH), nullPtr(), oldWinch.ptr())
+    cSignalFn(i32(sys.SIGWINCH), winChanged)
     var breakOut = 0
+    var errv = 0
     while true {
         s.out += ""
-        var ic = lineeditReadKey(mut &s, -1)
+        if WINCH_COUNT != s.winchSaved {
+            s.winchSaved = WINCH_COUNT
+            cmdeditSetwidth(mut &s)
+        }
+        var ic = lineeditReadKey(mut &s, st, timeout)
         var icRaw = ic
         var again = true
         while again {
@@ -858,7 +1457,7 @@ fn readLineInputImpl(inp: mut &xio.File, prompt: &str, maxsizeIn: int, useHist: 
             } else if ic == KEYCODE_DELETE {
                 inputDelete(mut &s)
             } else if ic == 9 {
-                // TAB: no completion without line_input_t flags
+                inputTab(mut &s, st)
             } else if ic == 11 {
                 // Control-k -- clear to end of line
                 var nc: []int = []
@@ -870,16 +1469,30 @@ fn readLineInputImpl(inp: mut &xio.File, prompt: &str, maxsizeIn: int, useHist: 
                 // Control-l -- clear screen: cursor to top,left; clear to the end of screen
                 s.out += ESC + "[H" + ESC + "[J"
                 drawFull(mut &s, s.cmdLen - s.cursor)
-            } else if ic == 14 {
-                // Control-n -- Get next command in history
-                if getNextHistory(mut &s) { rewriteLine(mut &s) }
-            } else if ic == 16 {
-                // Control-p -- Get previous command from history
-                if getPreviousHistory(mut &s) { rewriteLine(mut &s) }
-            } else if ic == KEYCODE_UP {
-                if getPreviousHistory(mut &s) { rewriteLine(mut &s) } else { beep(mut &s) }
-            } else if ic == KEYCODE_DOWN {
-                if getNextHistory(mut &s) { rewriteLine(mut &s) }
+            } else if ic == 14 || ic == 16 || ic == KEYCODE_UP || ic == KEYCODE_DOWN {
+                var rewrite = false
+                if ic == 14 {
+                    // Control-n -- Get next command in history
+                    rewrite = getNextHistory(mut &s, st)
+                } else if ic == 16 {
+                    // Control-p -- Get previous command from history
+                    rewrite = getPreviousHistory(mut &s, st)
+                } else if ic == KEYCODE_UP {
+                    rewrite = getPreviousHistory(mut &s, st)
+                    if !rewrite { beep(mut &s) }
+                } else {
+                    rewrite = getNextHistory(mut &s, st)
+                }
+                if rewrite {
+                    // Rewrite the line with the selected history item: change command
+                    if st.curHistory < len(st.history) {
+                        s.cmdLen = loadString(mut &s, &st.history[st.curHistory])
+                    } else {
+                        s.cmdLen = loadString(mut &s, "")
+                    }
+                    // redraw and go to eol (bol, in vi)
+                    redraw(mut &s, s.y, 0)
+                }
             } else if ic == 21 {
                 // Control-U -- Clear line before cursor
                 if s.cursor > 0 {
@@ -912,7 +1525,7 @@ fn readLineInputImpl(inp: mut &xio.File, prompt: &str, maxsizeIn: int, useHist: 
                     inputDelete(mut &s)
                 }
             } else if ic == 18 {
-                ic = reverseISearch(mut &s, -1)
+                ic = reverseISearch(mut &s, st, timeout)
                 icRaw = ic
                 again = true
             } else if ic == KEYCODE_RIGHT {
@@ -928,9 +1541,14 @@ fn readLineInputImpl(inp: mut &xio.File, prompt: &str, maxsizeIn: int, useHist: 
             } else if ic == KEYCODE_END {
                 putTillEndAndAdvCursor(mut &s)
             } else if ic == -1 {
-                // error (e.g. EIO when tty is destroyed)
+                // error (e.g. EIO when tty is destroyed), a signal, or the timeout
                 breakOut = -1
                 s.cmdLen = -1
+                if s.kb.interrupted {
+                    errv = sys.EINTR
+                } else if s.kb.timedOut {
+                    errv = sys.EAGAIN
+                }
             } else if vintr != 0 && icRaw == vintr {
                 // Ctrl-C (usually) - stop gathering input
                 s.cmdLen = 0
@@ -939,6 +1557,7 @@ fn readLineInputImpl(inp: mut &xio.File, prompt: &str, maxsizeIn: int, useHist: 
             } else if veof != 0 && icRaw == veof {
                 // Ctrl-D (usually) - delete one character, or exit if len=0 and no chars to delete
                 if s.cmdLen == 0 {
+                    errv = 0
                     breakOut = -1
                     s.cmdLen = -1
                 } else {
@@ -969,6 +1588,7 @@ fn readLineInputImpl(inp: mut &xio.File, prompt: &str, maxsizeIn: int, useHist: 
             }
         }
         if breakOut != 0 { break }
+        if icRaw != 9 { s.lastWasTab = false }
     }
     var line = ""
     var rlen = s.cmdLen
@@ -978,13 +1598,7 @@ fn readLineInputImpl(inp: mut &xio.File, prompt: &str, maxsizeIn: int, useHist: 
         line = unicode.wcstombs(&ws)
         rlen = len(line)
     }
-    if rlen > 0 { rememberInHistory(mut &s, &line) }
-    if useHist {
-        var nl: []str = []
-        for q in 0..len(s.hist) { append(mut &nl, s.hist[q].clone()) }
-        hh.lines = nl
-        hh.cnt = s.histCnt
-    }
+    if rlen > 0 { rememberInHistory(st, &line) }
     if breakOut > 0 {
         line.addByte('\n')
         rlen += 1
@@ -992,6 +1606,8 @@ fn readLineInputImpl(inp: mut &xio.File, prompt: &str, maxsizeIn: int, useHist: 
     // restore initial_settings
     flushErr(mut &s)
     sys.tcsetattr(0, 0, &initial)
+    // restore SIGWINCH handler
+    cSigaction(i32(sys.SIGWINCH), oldWinch.ptr(), nullPtr())
     bb.flushAll()
-    return LineResult{len: rlen, line: line}
+    return LineResult{len: rlen, line: line, err: errv}
 }

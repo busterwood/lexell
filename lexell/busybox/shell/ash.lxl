@@ -1,0 +1,342 @@
+// ash, sh: the BusyBox ash shell (shell/ash.c, SH_IS_ASH, every ASH_* feature on).
+// applet: ash sh
+
+// The port is split by the sections of the C file:
+//
+//   ash_core      constants, the parse tree, the shell state (every C global in one record Sh),
+//                 exceptions, messages, variables, aliases, the command table, signals
+//   ash_jobs      job control, wait, fork and the command text of jobs
+//   ash_expand    expansions: tilde, parameter, command substitution, arithmetic, field
+//                 splitting, pathname patterns
+//   ash_parse     the input stack and the parser
+//   ash_redir     redirections and here documents
+//   ash_signals   every signal handler, the trap table, safe-point state, waits, fork/exec reset
+//   ash_exec      find_command, evaltree, evalcommand, functions, traps, evalstring, cmdloop
+//   ash_builtins  the builtin commands and their dispatch table
+//   ash           this file: init, procargs, exitshell and main
+//
+// Design (what Lexell changes against the C code):
+//
+// Errors and exceptions. ash raises its EXINT/EXERROR/EXEND/EXEXIT exceptions with longjmp. So
+// does this port: libc _setjmp and longjmp, one jmp_buf per setjmp site (allocated by the
+// site, which keeps its own frame; core.handlerGet/handlerSet are exception_handler). A site
+// reads only what it saved before the setjmp or what lives in the Sh record, never a local
+// changed after the setjmp. Frames jumped over are not unwound, so owned values in them leak;
+// the shell does not grow without bound because the long-lived state is in Sh.
+//
+// Signals. All of it lives in ash_signals.lxl behind a narrow interface (dispositions, the trap
+// table, the pending-signal state at safe points, waiting for a child or a signal, fork and
+// exec preparation); the rest of the shell calls only that. Its handler touches only global
+// integers and byte tables, so it is async-signal safe in Lexell: it records the signal. A SIGINT
+// is not raised from inside the handler as in C but polled: intOn() and evaltree() call
+// checkint(), which raises the interrupt when interrupts are enabled; blocking calls
+// (sigsuspend, read) wake on EINTR, since the handlers are installed without SA_RESTART. The
+// interface is shaped for the runtime's signal API that will replace the handler.
+//
+// Memory. The C stack-string allocator is replaced by owned strings and vectors: sh.expdest is
+// the expansion buffer, positions are ints. A parse tree is an arena (Tree, nodes addressed by
+// index, 0 is NULL); a shell function owns a copy in an rc handle, so redefining or unsetting a
+// running function is safe. Variables, aliases and hash entries are slabs with int links.
+//
+// Processes. fork() replaces vfork(): the child runs forkchild and exec (a Lexell program
+// cannot run in a vfork child). Job control (process groups, the terminal, SIGTSTP/SIGCONT,
+// job status messages) follows the C code step by step.
+//
+// Redirections. expredir turns a redirection list into RedirOp values (file names expanded, fd
+// numbers parsed) because the parse tree is read-only while it is evaluated.
+
+import "../libbb/bb"
+import "../libbb/environ" as environ
+import "../libbb/lineedit"
+import "../libbb/sys"
+import "./ash_builtins" as builtins
+import "./ash_core" as core
+import "./ash_signals" as sg
+import "./ash_exec" as exec
+import "./ash_expand" as expand
+import "./ash_jobs" as jobs
+import "./ash_parse" as parse
+import "./ash_redir" as redir
+
+extern "c" fn cSetjmp(env: ptr): i32 as "_setjmp"
+
+// the resume point of main()'s state machine (C: volatile smallint state)
+var STATE: int = 0
+
+// ---------------------------------------------------------------- hooks
+
+fn hookEvaltree(sh: mut &core.Sh, t: &core.Tree, n: int, flags: int): int {
+    return exec.evaltree(sh, t, n, flags)
+}
+
+fn hookClosescript(sh: mut &core.Sh) { parse.closescript(sh) }
+
+fn hookExitshell(sh: mut &core.Sh) { exitshell(sh) }
+
+fn hookBuiltin(sh: mut &core.Sh, idx: int, argv: &[]str, flags: int): int {
+    return builtins.callBuiltin(sh, idx, argv, flags)
+}
+
+// ---------------------------------------------------------------- reset and exit
+
+// This routine is called when an error or an interrupt occurs in an interactive shell and
+// control is returned to the main command loop but prior to exitshell.
+fn exitreset(sh: mut &core.Sh) {
+    // from eval.c:
+    if sh.savestatus >= 0 {
+        if sh.exceptionType == core.EXEXIT || sh.evalskip == core.SKIPFUNCDEF { sh.exitstatus = sh.savestatus }
+        sh.savestatus = -1
+    }
+    sh.evalskip = 0
+    sh.loopnest = 0
+    sh.inps4 = 0
+    // from expand.c:
+    expand.ifsfree(sh)
+    // from redir.c:
+    redir.unwindredir(sh, 0)
+}
+
+// This routine is called when an error or an interrupt occurs in an interactive shell and
+// control is returned to the main command loop.
+fn reset(sh: mut &core.Sh) {
+    // from input.c:
+    sh.pf.leftInBuffer = 0
+    sh.pf.leftInLine = 0               // clear input buffer
+    sh.pf.unget = 0
+    parse.popallfiles(sh)
+    // from var.c:
+    exec.unwindlocalvars(sh, 0)
+}
+
+// Called to exit the shell.
+fn exitshell(sh: mut &core.Sh): never {
+    sh.savestatus = sh.exitstatus
+    let jb = core.jmpbufNew()
+    let r = cSetjmp(jb)
+    if r == 0 {
+        core.handlerSet(jb)
+        let p = sg.trapGet(sh, 0)
+        match &p {
+            Some(tr) {
+                sg.trapSet(sh, 0, None)
+                sh.evalskip = 0
+                sh.trapDepth += 1
+                exec.evalstring(sh, tr, 0)
+                sh.trapDepth -= 1
+                sh.evalskip = core.SKIPFUNCDEF
+            }
+            None {}
+        }
+    }
+    // out:
+    exitreset(mut &sh)
+    jobs.setjobctl(sh, false)
+    core.flushStdoutStderr()
+    sys.exitNow(sh.exitstatus)
+}
+
+// ---------------------------------------------------------------- init, procargs
+
+fn init(sh: mut &core.Sh) {
+    // basepf: the top level input file
+    sh.pf = core.newParseFile()
+    sh.pf.linno = 1
+    sh.pf.pfFd = 0
+    sh.pf.hasBuf = true
+    sg.installChildWatch(sh)
+
+    core.initvar(sh)
+    for e in environ.environList() {
+        if core.indexOf(&e, '=') >= 0 { core.setvareq(sh, &e, core.VEXPORT | core.VTEXTFIXED) }
+    }
+    core.setvareq(sh, "IFS= \t\n", core.VTEXTFIXED)
+    core.setvareq(sh, "OPTIND=1", core.VTEXTFIXED)
+
+    core.setvar0(sh, "PPID", sys.getppid().toStr())
+    var lvl = 0
+    match core.lookupvar(sh, "SHLVL") {
+        Some(p) { lvl = core.atoi(&p) }
+        None {}
+    }
+    core.setvar(sh, "SHLVL", Some((lvl + 1).toStr()), core.VEXPORT)
+    if core.lookupvar(sh, "HOSTNAME").isNone() {
+        core.setvar0(sh, "HOSTNAME", sys.uname().nodename)
+    }
+    var pwd: Option[str] = core.lookupvar(sh, "PWD")
+    match &pwd {
+        Some(p) {
+            var ok = core.at(p, 0) == int('/')
+            if ok {
+                match sys.stat(p) {
+                    Some(st1) {
+                        match sys.stat(".") {
+                            Some(st2) { if st1.dev != st2.dev || st1.ino != st2.ino { ok = false } }
+                            None { ok = false }
+                        }
+                    }
+                    None { ok = false }
+                }
+            }
+            if !ok { pwd = None }
+        }
+        None {}
+    }
+    builtins.setpwd(sh, pwd, false, false)
+}
+
+// Process the shell command line arguments.
+fn procargs(sh: mut &core.Sh, argv: &[]str): bool {
+    var loginSh = len(argv[0]) > 0 && argv[0][0] == '-'
+    sh.arg0 = argv[0].clone()
+    sh.argptr = 1
+    for i in 0..core.NOPTS { sh.optlist[i] = 2 }
+    if builtins.options(sh, argv, true, mut &loginSh) != 0 {
+        // it already printed err message
+        core.raiseException(sh, core.EXERROR)
+    }
+    var xi = sh.argptr
+    if xi >= len(argv) {
+        if sh.minusc.isSome() { core.ashMsgAndRaiseError(sh, "-c requires an argument") }
+        sh.optlist[core.OPT_S] = 1
+    }
+    // no explicit -i given, -s given (or implied), not -c (bash compat: ash -sc 'echo $-' is not
+    // interactive), and we are on a tty
+    if sh.optlist[core.OPT_I] == 2 && sh.optlist[core.OPT_S] == 1 && sh.minusc.isNone() && sys.isatty(0) && sys.isatty(1) {
+        sh.optlist[core.OPT_I] = 1
+    }
+    if sh.optlist[core.OPT_M] == 2 { sh.optlist[core.OPT_M] = sh.optlist[core.OPT_I] }
+    // Unset options which weren't explicitly set or unset
+    for i in 0..core.NOPTS { sh.optlist[i] = sh.optlist[i] & 1 }
+    // POSIX 1003.2: first arg after "-c CMD" is $0, remainder $1...
+    var setarg0 = false
+    if sh.minusc.isSome() {
+        sh.minusc = Some(argv[xi].clone())
+        xi += 1
+        if xi < len(argv) { setarg0 = true }
+    } else if sh.optlist[core.OPT_S] == 0 {
+        parse.setinputfile(sh, &argv[xi], 0)
+        setarg0 = true
+    }
+    if setarg0 {
+        sh.arg0 = argv[xi].clone()
+        xi += 1
+    }
+    var np: []str = []
+    while xi < len(argv) {
+        append(mut &np, argv[xi].clone())
+        xi += 1
+    }
+    builtins.setparamList(sh, np)
+    // Interactive bash re-enables SIGHUP which is SIG_IGNed on entry.
+    if sh.optlist[core.OPT_I] != 0 { sg.restoreHupDefault() }
+    exec.optschanged(sh)
+    return loginSh
+}
+
+// Read /etc/profile, ~/.profile, $ENV.
+fn readProfile(sh: mut &core.Sh, name0: &str) {
+    let name = parse.expandstr(sh, name0, core.DQSYNTAX)
+    if parse.setinputfile(sh, &name, parse.INPUT_PUSH_FILE | parse.INPUT_NOFILE_OK) < 0 { return }
+    exec.cmdloop(sh, false)
+    parse.popfile(sh)
+}
+
+// ---------------------------------------------------------------- main
+
+// The phases of ash_main after init: st is the state to resume from (1: after /etc/profile,
+// 2: after ~/.profile, 3: after $ENV, 4: the command loop).
+fn phases(sh: mut &core.Sh, argv: &[]str, resume: int): never {
+    var st = resume
+    if st == 0 {
+        sh.rootpid = sys.getpid()
+        init(sh)
+        let loginSh = procargs(sh, argv)
+        if loginSh {
+            STATE = 1
+            readProfile(sh, "/etc/profile")
+            st = 1
+        } else {
+            st = 2
+        }
+    }
+    if st == 1 {
+        STATE = 2
+        match core.lookupvar(sh, "HOME") {
+            Some(_) { readProfile(sh, "$HOME/.profile") }
+            None {}
+        }
+        st = 2
+    }
+    if st == 2 {
+        STATE = 3
+        if sh.optlist[core.OPT_I] != 0 {
+            match core.lookupvar(sh, "ENV") {
+                Some(shinit) { if len(shinit) > 0 { readProfile(sh, &shinit) } }
+                None {}
+            }
+        }
+        st = 3
+    }
+    if st == 3 {
+        STATE = 4
+        let mcmd = sh.minusc.clone()
+        match &mcmd {
+            Some(mc) {
+                sh.lineno = 0                // bash compat
+                exec.evalstring(sh, mc, core.EV_EXIT)
+            }
+            None {}
+        }
+    }
+    STATE = 4
+    if sh.optlist[core.OPT_S] != 0 || sh.minusc.isNone() {
+        if sh.hasLi && resume != 4 {
+            var hp = core.lookupvar(sh, "HISTFILE")
+            if hp.isNone() {
+                match core.lookupvar(sh, "HOME") {
+                    Some(home) {
+                        core.intOff(sh)
+                        core.setvar0(sh, "HISTFILE", bb.concatPath(&home, ".ash_history"))
+                        core.intOn(sh)
+                        hp = core.lookupvar(sh, "HISTFILE")
+                    }
+                    None {}
+                }
+            }
+            sh.li.histFile = hp
+            // Using HISTFILESIZE above to limit max_history would be WRONG: users may set
+            // HISTFILESIZE=0 in their profile scripts to prevent _saving_ of history files, but
+            // still want to have non-zero history limit for in-memory list.
+            sh.li.maxHistory = lineedit.sizeFromHistfilesize(core.lookupvar(sh, "HISTSIZE"))
+        }
+        exec.cmdloop(sh, true)
+    }
+    exitshell(sh)
+}
+
+pub fn main(argv: []str): int {
+    sg.init()
+    var sh = core.newSh(core.Hooks{evaltree: hookEvaltree, closescript: hookClosescript,
+        exitshell: hookExitshell, builtin: hookBuiltin})
+    let jb = core.jmpbufNew()
+    sh.mainHandler = jb
+    core.handlerSet(jb)
+    STATE = 0
+    var resume = 0
+    while true {
+        let r = cSetjmp(jb)
+        if r == 0 { phases(mut &sh, argv, resume) }
+        // exception: control is back in the main loop
+        exitreset(mut &sh)
+        let e = sh.exceptionType
+        let s = STATE
+        if e == core.EXEND || e == core.EXEXIT || s == 0 || sh.optlist[core.OPT_I] == 0 || sh.shlvl != 0 {
+            exitshell(mut &sh)
+        }
+        reset(mut &sh)
+        if e == core.EXINT { exec.newlineAndFlushStderr(sh) }
+        core.forceIntOn(mut &sh)                    // enable interrupts
+        resume = s
+    }
+    return 0
+}
