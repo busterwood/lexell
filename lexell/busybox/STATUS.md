@@ -12,6 +12,8 @@
 | gzip | archival/gzip.c | 3/3, 1 untested (levels off) | 55/55 | 4/4 |
 | lzcat | archival/bbunzip.c | in unlzma | in unlzma cases |  |
 | lzma | archival/bbunzip.c | in unlzma | in unlzma cases |  |
+| rpm | archival/rpm.c | none upstream | 41/41 | |
+| rpm2cpio | archival/rpm.c | none upstream | 20/20 | |
 | tar | archival/tar.c | 22/23 (read-only dir fails as root-less on the reference too; 6 need uudecode and `ls` of the reference build) | 147/147 | |
 | true | coreutils/true.c | 2/2 | 1/1 | |
 | unlzma | archival/bbunzip.c | 3/3 | 34/34 (with lzcat, lzma) |  |
