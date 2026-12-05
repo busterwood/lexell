@@ -10,6 +10,7 @@
 | bunzip2 | archival/bbunzip.c | 12/12 (+5 bzcat) | 44/44 (with bzcat) |  |
 | bzcat | archival/bbunzip.c | 5/5 | in bunzip2 cases |  |
 | bzip2 | archival/bzip2.c | no upstream tests | 61/61 | 4/4 |
+| cal | util-linux/cal.c | 1/1 | 33/33 |  |
 | cat | coreutils/cat.c | 6/6 | 17/17 | 1/1 |
 | cksum | coreutils/cksum.c |  | 16/16 |  |
 | cmp | editors/cmp.c | 8/8 | 47/47 | |
