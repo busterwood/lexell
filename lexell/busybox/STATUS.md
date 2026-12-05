@@ -1,31 +1,41 @@
 # Status
 
-|---|---|---|---|---|
 | Applet | Source | testsuite | difftest | tmux |
+|---|---|---|---|---|
 | [ | coreutils/test.c | (as test) | (as test: every case runs `[`) | (as test) |
 | [[ | coreutils/test.c | (as test) | (as test: every case runs `[[`) | (as test) |
 | arch | coreutils/uname.c | - | (as uname: cases run `arch`) |  |
 | ascii | miscutils/ascii.c | - | 6/6 |  |
 | base32 | coreutils/uudecode.c |  | 35/35 |  |
 | base64 | coreutils/uudecode.c |  | 33/33 |  |
+| basename | coreutils/basename.c | 2/2 | 20/20 |  |
 | bunzip2 | archival/bbunzip.c | 12/12 (+5 bzcat) | 44/44 (with bzcat) |  |
 | bzcat | archival/bbunzip.c | 5/5 | in bunzip2 cases |  |
 | bzip2 | archival/bzip2.c | no upstream tests | 61/61 | 4/4 |
 | cal | util-linux/cal.c | 1/1 | 33/33 |  |
 | cat | coreutils/cat.c | 6/6 | 17/17 | 1/1 |
+| chgrp | coreutils/chgrp.c | n/a | 16/16 |  |
+| chmod | coreutils/chmod.c | n/a | 40/40 |  |
+| chown | coreutils/chown.c | n/a | 26/26 |  |
+| chroot | coreutils/chroot.c | n/a | 27/27 |  |
 | chrt | util-linux/chrt.c | - | 35/35 (RT policies fail with EPERM in the user namespace on both sides) |  |
 | cksum | coreutils/cksum.c |  | 16/16 |  |
 | cmp | editors/cmp.c | 8/8 | 47/47 | |
 | comm | coreutils/comm.c | 8/8 | 28/28 |  |
+| cp | coreutils/cp.c | 30/30 | 98/98 | 6/6 |
 | cpio | archival/cpio.c | 8/9 + 1 skipped (hardlinks listing fails on the reference too) | 115/115 | |
 | crc32 | coreutils/cksum.c |  | 16/16 |  |
 | crontab | miscutils/crontab.c | - | 30/30 (the -e editor path stops at initgroups: EPERM in the harness namespace, on both sides) |  |
 | cut | coreutils/cut.c | 46/46 | 61/61 |  |
 | date | coreutils/date.c | 7/7 | 206/206 | - |
+| dd | coreutils/dd.c | 6/6 | 171/171 |  |
+| df | coreutils/df.c | n/a | 70/70 |  |
 | diff | editors/diff.c | 18/18 | 146/146 | 1/1 |
+| dirname | coreutils/dirname.c | 7/7 | 13/13 |  |
 | dmesg | util-linux/dmesg.c | - | 18/18 (klogctl is not permitted for the harness user: only the error path is exercised) |  |
 | dos2unix | coreutils/dos2unix.c |  | 30/30 |  |
 | dpkg-deb | archival/dpkg_deb.c | 2/2 | 55/55 | |
+| du | coreutils/du.c | 6/6 | 94/94 |  |
 | echo | coreutils/echo.c | 11/11 | 25/26 |  |
 | ed | editors/ed.c | 2/2 | 153/153 | 26/26 |
 | egrep | findutils/grep.c | | (see grep) | |
@@ -39,8 +49,10 @@
 | find | findutils/find.c | 13/13 | 113/113 | 3/3 |
 | flock | util-linux/flock.c | - | 26/26 | 4/4 |
 | fold | coreutils/fold.c | 4/4 | 32/32 |  |
+| fsync | coreutils/sync.c | n/a | 21/21 |  |
 | getopt | util-linux/getopt.c | - | 91/91 |  |
 | grep | findutils/grep.c | 48/48 (3 skipped as in the reference) | 156/156 | 3/3 |
+| groups | coreutils/id.c | n/a | 14/14 |  |
 | gunzip | archival/bbunzip.c | 6/6 | 56/56 (with zcat) |  |
 | gzip | archival/gzip.c | 3/3, 1 untested (levels off) | 55/55 | 4/4 |
 | hd | util-linux/hexdump.c | in hexdump | in hexdump cases |  |
@@ -48,13 +60,19 @@
 | hexdump | util-linux/hexdump.c | 10/10 (3 big-endian skipped by the test itself) | 107/107 |  |
 | hexedit | miscutils/hexedit.c | - | 16/16 | 10/10 |
 | hostid | coreutils/hostid.c | 1/1 | 7/7 |  |
+| id | coreutils/id.c | 4/4 | 53/53 |  |
+| install | coreutils/install.c | n/a | 48/48 |  |
 | ionice | util-linux/ionice.c | - | 23/23 |  |
 | ipcrm | util-linux/ipcrm.c | - | 32/32 |  |
 | ipcs | util-linux/ipcs.c | - | 28/28 |  |
 | join | coreutils/join.c | 11/11 | 48/48 |  |
 | last | util-linux/last_fancy.c | - | 20/20 |  |
+| link | coreutils/link.c | n/a | 10/10 |  |
 | linux32 | util-linux/setarch.c | - | in setarch cases |  |
 | linux64 | util-linux/setarch.c | - | in setarch cases |  |
+| ln | coreutils/ln.c | 6/6 | 36/36 | n/a |
+| logname | coreutils/logname.c | n/a | 8/8 |  |
+| ls | coreutils/ls.c | 9/9 | 235/235 | 18/18 |
 | lsblk | util-linux/lsblk.c | - | 19/19 |  |
 | lspci | util-linux/lspci.c | - | 14/14 |  |
 | lsusb | util-linux/lsusb.c | - | 8/8 |  |
@@ -64,7 +82,12 @@
 | man | miscutils/man.c | - | 34/34, tmux 6/6 |  |
 | md5sum | coreutils/md5_sha1_sum.c | 3/3 | 28/28 |  |
 | mesg | util-linux/mesg.c | - | 7/7 | 4/4 |
+| mkdir | coreutils/mkdir.c | 2/2 | 33/33 |  |
+| mkfifo | coreutils/mkfifo.c | n/a | 16/16 |  |
+| mknod | coreutils/mknod.c | n/a | 18/18 |  |
+| mktemp | coreutils/mktemp.c | n/a | 32/32 |  |
 | mountpoint | util-linux/mountpoint.c | - | 24/24 |  |
+| mv | coreutils/mv.c | 14/14 | 67/67 | 5/5 |
 | nice | coreutils/nice.c |  | 35/35 | 3/3 |
 | nl | coreutils/nl.c | 3/3 | 30/30 |  |
 | nohup | coreutils/nohup.c |  | 21/21 | 7/7 |
@@ -77,8 +100,13 @@
 | pipe_progress | debianutils/pipe_progress.c | - | 10/10 |  |
 | printenv | coreutils/printenv.c |  | 17/17 |  |
 | printf | coreutils/printf.c | 25/25 | 70/70 |  |
+| pwd | coreutils/pwd.c | 1/1 | 16/16 |  |
+| readlink | coreutils/readlink.c | 6/6 | 26/26 |  |
+| realpath | coreutils/realpath.c | 10/10 | 19/19 |  |
 | renice | util-linux/renice.c | - | 25/25 |  |
 | rev | util-linux/rev.c | 4/4 | 23/23 | |
+| rm | coreutils/rm.c | 1/1 | 39/39 | 4/4 |
+| rmdir | coreutils/rmdir.c | 1/1 | 24/24 |  |
 | rpm | archival/rpm.c | none upstream | 45/45 | |
 | rpm2cpio | archival/rpm.c | none upstream | 16/16 | |
 | run-parts | debianutils/run_parts.c | - | 33/33 |  |
@@ -93,23 +121,30 @@
 | sha384sum | coreutils/md5_sha1_sum.c | 2/2 | 28/28 |  |
 | sha3sum | coreutils/md5_sha1_sum.c | 10/10 | 33/33 |  |
 | sha512sum | coreutils/md5_sha1_sum.c | 2/2 | 28/28 |  |
+| shred | coreutils/shred.c | n/a | 49/49 |  |
 | shuf | coreutils/shuf.c |  | 29/29 |  |
 | sleep | coreutils/sleep.c |  | 31/31 | 4/4 |
 | sort | coreutils/sort.c | 26/26 | 80/80 |  |
+| split | coreutils/split.c | n/a | 80/80 |  |
 | start-stop-daemon | debianutils/start_stop_daemon.c | - | 52/52 |  |
+| stat | coreutils/stat.c | n/a | 95/95 |  |
 | strings | miscutils/strings.c | 1/1 | 36/36 | |
 | stty | coreutils/stty.c | - | 189/189 |  |
 | sum | coreutils/sum.c | 3/3 | 18/18 |  |
+| sync | coreutils/sync.c | n/a | 24/24 |  |
 | tac | coreutils/tac.c |  | 19/19 |  |
 | tail | coreutils/tail.c | 4/4 | 62/62 | 4/4 |
 | tar | archival/tar.c | 31/33 with the uudecode shim (read-only dir fails on the reference too; "Symlink attack" differs only by GNU ls vs BusyBox ls error text) | 147/147 | |
 | taskset | util-linux/taskset.c | - | 41/41 |  |
+| tee | coreutils/tee.c | 2/2 | 54/54 |  |
 | test | coreutils/test.c | 19/19 | 44/44 | 3/3 |
 | time | miscutils/time.c | 6/6 | 39/39 |  |
 | timeout | coreutils/timeout.c |  | 48/48 | 6/6 |
 | touch | coreutils/touch.c | 3/3 | 84/84 |  |
 | tr | coreutils/tr.c | 11/11 | 60/60 |  |
+| tree | miscutils/tree.c | 4/4 | 45/45 |  |
 | true | coreutils/true.c | 2/2 | 1/1 | |
+| truncate | coreutils/truncate.c | n/a | 66/66 |  |
 | ts | miscutils/ts.c | - | 22/22 |  |
 | tsort | coreutils/tsort.c | 20/20 | 28/28 |  |
 | tty | coreutils/tty.c |  | 13/13 | 3/3 |
@@ -118,6 +153,7 @@
 | unexpand | coreutils/expand.c | 24/24 |  |  |
 | uniq | coreutils/uniq.c | 14/14 | 38/38 |  |
 | unix2dos | coreutils/dos2unix.c |  | 30/30 |  |
+| unlink | coreutils/unlink.c | n/a | 10/10 |  |
 | unlzma | archival/bbunzip.c | 3/3 | 34/34 (with lzcat, lzma) |  |
 | unshare | util-linux/unshare.c | - | 37/37 |  |
 | unxz | archival/bbunzip.c | no upstream tests | 55/55 (with xzcat, xz) |  |
@@ -130,7 +166,9 @@
 | w | coreutils/who.c | - | 8/8 |  |
 | wall | util-linux/wall.c | - | 10/10 (the [root] cases run in a mount namespace with a tmpfs /dev) |  |
 | wc | coreutils/wc.c | 5/5 | 40/40 |  |
+| which | debianutils/which.c | 1/1 | 43/43 |  |
 | who | coreutils/who.c | - | 12/12 |  |
+| whoami | coreutils/whoami.c | n/a | 8/8 |  |
 | xargs | findutils/xargs.c | 12/12 | 97/97 | 6/6 |
 | xxd | util-linux/hexdump_xxd.c | 10/10 | 90/90 |  |
 | xz | archival/bbunzip.c | no upstream tests | in unxz cases |  |

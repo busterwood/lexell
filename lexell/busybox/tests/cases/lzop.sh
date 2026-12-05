@@ -172,9 +172,9 @@ printf '\x89LZO' | bb lzop -d; echo "rc=$?"
 ## lzop -d truncated header
 seq 1 100 | bb lzop | head -c 20 | bb lzop -d; echo "rc=$?"
 ## lzop -d truncated after header
-seq 1 100 | bb lzop | head -c 40 | bb lzop -d | wc -c; echo "rc=${PIPESTATUS[1]}"
+seq 1 100 | bb lzop | head -c 40 | bb lzop -d | wc -c; echo "rc=${PIPESTATUS[3]}"
 ## lzop -d truncated body
-seq 1 20000 | bb lzop | head -c 5000 | bb lzop -d | wc -c; echo "rc=${PIPESTATUS[1]}"
+seq 1 20000 | bb lzop | head -c 5000 | bb lzop -d | wc -c; echo "rc=${PIPESTATUS[3]}"
 ## lzop -d missing end marker
 seq 1 100 | bb lzop > f.lzo; sz=$(stat -c %s f.lzo); head -c $((sz-4)) f.lzo | bb lzop -d | wc -c; echo "rc=${PIPESTATUS[1]}"
 ## lzop -d trailing garbage ignored
