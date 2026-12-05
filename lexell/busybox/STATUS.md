@@ -19,6 +19,7 @@
 | comm | coreutils/comm.c | 8/8 | 28/28 |  |
 | cpio | archival/cpio.c | 8/9 + 1 skipped (hardlinks listing fails on the reference too) | 115/115 | |
 | crc32 | coreutils/cksum.c |  | 16/16 |  |
+| crontab | miscutils/crontab.c | - | 30/30 (the -e editor path stops at initgroups: EPERM in the harness namespace, on both sides) |  |
 | cut | coreutils/cut.c | 46/46 | 61/61 |  |
 | date | coreutils/date.c | 7/7 | 206/206 | - |
 | diff | editors/diff.c | 18/18 | 146/146 | 1/1 |
