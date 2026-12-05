@@ -51,10 +51,10 @@ if sig != 0 { resetTerm(&g); bb.killMyselfWithSig(sig) }   // sig_catcher
 
 | Applet | Branch | C | Port now | New |
 |---|---|---|---|---|
-| nohup | busybox | HUP SIG_IGN | signalDisp | `task.ignore` |
-| tee -i | busybox | INT, PIPE SIG_IGN | signalDisp | `task.ignore` |
-| time | busybox | INT, QUIT SIG_IGN while waiting | signalDisp | `task.ignore`, then restore |
-| tar, data_extract_to_command, reformime | busybox / J | PIPE SIG_IGN/DFL around a child | signalDisp | `task.ignore`; child `prepareExec` |
+| nohup | busybox | HUP SIG_IGN | **done**: `task.ignore` | `task.ignore` |
+| tee -i | busybox | INT, PIPE SIG_IGN | **done**: `task.ignore` | `task.ignore` |
+| time | busybox | INT, QUIT SIG_IGN while waiting | **done**: `task.ignore`; restored to SIG_DFL unless /proc/self/status says it was ignored; child `afterFork` + `prepareExec` | `task.ignore`, then restore |
+| tar, data_extract_to_command, reformime | busybox / J | PIPE SIG_IGN/DFL around a child | **done**: `task.ignore`/`defaultAction`; children `afterFork` + `prepareExec` | `task.ignore`; child `prepareExec` |
 | dd | busybox | USR1 prints stats (handler) | **extern fn handler** | inbox, `tryRecv` per block |
 | top | busybox | BB_FATAL_SIGS: restore tty, kill_myself_with_sig | **done**: cancelOn + killMyselfWithSig | (pilot) |
 | bc, dc | busybox | INT record_signo: "interrupted execution" | none | `cancellable([INT])` + `checkpoint` |
