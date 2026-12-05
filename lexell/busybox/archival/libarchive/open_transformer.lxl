@@ -1,0 +1,216 @@
+// libarchive/open_transformer.c: transformers (decompressors run in a forked
+// child), "seamless" opening of compressed files, and the checks of the
+// first bytes.
+
+import "../../libbb/bb"
+import "../../libbb/sys"
+import "../../libbb/xio"
+import "./bb_archive" as ar
+import "./decompress_gunzip"
+import "./decompress_bunzip2"
+import "./decompress_unlzma"
+import "./decompress_unxz"
+
+pub fn initTransformerState(): ar.XState { return ar.newXState() }
+
+// check_errors_in_children: waits for children; true when one failed
+// (bb_got_signal = 1 in C).
+pub fn checkErrorsInChildren(signo: int): bool {
+    var failed = false
+    if signo == 0 {
+        // block waiting for any child
+        let w = sys.waitpid(-1, 0)
+        if w.pid < 0 { return false }      // probably there are no children
+        if w.status != 0 { failed = true }
+        return failed
+    }
+    // Wait for any child without blocking
+    while true {
+        let w = sys.waitpid(-1, sys.WNOHANG)
+        if w.pid <= 0 { return failed }
+        if w.status != 0 { failed = true }
+    }
+    return failed
+}
+
+// fork_transformer: runs the transformer in a child that writes to a pipe;
+// fd becomes the read end of that pipe.
+pub fn forkTransformer(fd: int, signatureSkipped: int, transformer: fn(mut &ar.XState): int) {
+    let pp = match sys.pipe() {
+        Some(p) { p }
+        None { bb.perrorMsgAndDie("can't create pipe") }
+    }
+    bb.flushAll()
+    let pid = sys.fork()
+    if pid < 0 { bb.perrorMsgAndDie("vfork") }
+    if pid == 0 {
+        // Child
+        sys.close(pp.r)                     // we don't want to read from the parent
+        var xstate = ar.newXState()
+        xstate.signatureSkipped = signatureSkipped
+        xstate.srcFd = fd
+        xstate.dstFd = pp.w
+        let r = transformer(mut &xstate)
+        sys.close(pp.w)                     // send EOF
+        sys.close(fd)
+        // must be _exit! bug was actually seen here
+        sys.exitNow(if r < 0 { 1 } else { 0 })
+    }
+    // parent process
+    sys.close(pp.w)                         // don't want to write to the child
+    xio.xmoveFd(pp.r, fd)
+}
+
+// xread of 2 or 4 bytes: dies with "short read"
+fn xreadN(fd: int, n: int): []byte {
+    var b: []byte = array(n, byte(0))
+    let r = sys.fullRead(fd, mut &b, n)
+    if r != n {
+        if r < 0 { bb.perrorMsgAndDie("read error") }
+        bb.errorMsgAndDie("short read")
+    }
+    return b
+}
+
+// setup_transformer_on_fd: reads the magic and picks a transformer;
+// xformer is None when the data is not compressed (die_if_not_compressed:
+// die instead).
+fn setupTransformerOnFd(fd: int, dieIfNotCompressed: bool): ar.XState {
+    var xstate = ar.newXState()
+    xstate.srcFd = fd
+
+    // .gz and .bz2 both have 2-byte signature, and their
+    // unpack_XXX_stream wants this header skipped.
+    xstate.signatureSkipped = 2
+    let m2 = xreadN(fd, 2)
+    xstate.magic[0] = m2[0]
+    xstate.magic[1] = m2[1]
+    let m0 = int(m2[0]) | (int(m2[1]) << 8)
+    if m0 == ar.GZIP_MAGIC {
+        xstate.xformer = Some(decompress_gunzip.unpackGzStream)
+        return xstate
+    }
+    if m0 == ar.BZIP2_MAGIC {
+        xstate.xformer = Some(decompress_bunzip2.unpackBz2Stream)
+        return xstate
+    }
+    if m0 == ar.XZ_MAGIC1 {
+        xstate.signatureSkipped = 6
+        let m4 = xreadN(fd, 4)
+        for i in 0..4 { xstate.magic[2 + i] = m4[i] }
+        let v32 = int(m4[0]) | (int(m4[1]) << 8) | (int(m4[2]) << 16) | (int(m4[3]) << 24)
+        if v32 == ar.XZ_MAGIC2 {
+            xstate.xformer = Some(decompress_unxz.unpackXzStream)
+            return xstate
+        }
+    }
+
+    // No known magic seen
+    if dieIfNotCompressed {
+        bb.errorMsgAndDie("no gzip/bzip2/xz magic")
+    }
+    return xstate
+}
+
+fn forkTransformerAndFree(xstate: &ar.XState) {
+    match xstate.xformer {
+        Some(f) { forkTransformer(xstate.srcFd, 1, f) }
+        None {}
+    }
+}
+
+// setup_unzip_on_fd: used by e.g. rpm, which gives us a fd without filename.
+// Returns 0 when fd now yields decompressed data, else the number of bytes
+// of signature already consumed (never zero).
+pub fn setupUnzipOnFd(fd: int, dieIfNotCompressed: bool): int {
+    let xstate = setupTransformerOnFd(fd, dieIfNotCompressed)
+    if xstate.xformer.isNone() {
+        // Not compressed
+        return xstate.signatureSkipped      // never zero
+    }
+    forkTransformerAndFree(&xstate)
+    return 0
+}
+
+// setup_lzma_on_fd: ...and custom version for LZMA
+pub fn setupLzmaOnFd(fd: int) {
+    var xstate = ar.newXState()
+    xstate.srcFd = fd
+    xstate.xformer = Some(decompress_unlzma.unpackLzmaStream)
+    forkTransformerAndFree(&xstate)
+}
+
+fn isSuffixedWith(s: &str, suffix: &str): bool {
+    return len(s) >= len(suffix) && s[len(s) - len(suffix)..] == suffix
+}
+
+// open_transformer: None on an open error.
+fn openTransformer(fname: &str, dieIfNotCompressed: bool): Option[ar.XState] {
+    let fd = sys.open(fname, sys.O_RDONLY)
+    if fd < 0 { return None }
+
+    // .lzma has no header/signature, can only detect it by extension
+    if isSuffixedWith(fname, ".lzma") {
+        var xstate = ar.newXState()
+        xstate.srcFd = fd
+        xstate.xformer = Some(decompress_unlzma.unpackLzmaStream)
+        return Some(xstate)
+    }
+    return Some(setupTransformerOnFd(fd, dieIfNotCompressed))
+}
+
+// open_zipped: a descriptor on fname that yields decompressed data; -1 on an
+// open error (errno is set).
+pub fn openZipped(fname: &str, dieIfNotCompressed: bool): int {
+    var xstate = match openTransformer(fname, dieIfNotCompressed) {
+        Some(x) { x }
+        None { return -1 }
+    }
+    let fd = xstate.srcFd
+    match xstate.xformer {
+        Some(f) { forkTransformer(fd, 1, f) }
+        None {
+            // the file is not compressed
+            xio.xlseek(fd, -xstate.signatureSkipped, sys.SEEK_CUR)
+            xstate.signatureSkipped = 0
+        }
+    }
+    return fd
+}
+
+// xmalloc_open_zipped_read_close: the (decompressed) contents of fname, or
+// None on an open or read error. maxsz: the limit (INT_MAX - 4095 when 0).
+pub fn xmallocOpenZippedReadClose(fname: &str, maxsz: int): Option[str] {
+    var xstate = match openTransformer(fname, false) {
+        Some(x) { x }
+        None { return None }    // file open error
+    }
+    var image: Option[str] = None
+    match xstate.xformer {
+        Some(f) {
+            // In-memory decompression
+            xstate.memOutputSizeMax = if maxsz != 0 { maxsz } else { 2147483647 - 4095 }
+            f(mut &xstate)
+            if xstate.memOutputOk { image = Some(xstate.memOutputBuf.clone()) }
+        }
+        None {
+            // File is not compressed. We already read first few bytes, account for that.
+            var s = ""
+            for i in 0..xstate.signatureSkipped { s.addByte(xstate.magic[i]) }
+            xstate.signatureSkipped = 0
+            var buf: []byte = array(xio.BUFSIZE, byte(0))
+            var ok = true
+            while true {
+                let r = sys.safeRead(xstate.srcFd, mut &buf, xio.BUFSIZE)
+                if r < 0 { ok = false; break }
+                if r == 0 { break }
+                for i in 0..r { s.addByte(buf[i]) }
+                if maxsz != 0 && len(s) > maxsz { break }
+            }
+            if ok { image = Some(s) }
+        }
+    }
+    if image.isNone() { bb.perrorMsg("read error from '" + fname + "'") }
+    sys.close(xstate.srcFd)
+    return image
+}

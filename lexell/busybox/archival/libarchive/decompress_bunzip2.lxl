@@ -1,0 +1,699 @@
+// libarchive/decompress_bunzip2.c: small bzip2 decompressor, by Rob Landley,
+// based on bzip2 decompression code by Julian R Seward. Size and speed
+// optimizations by Manuel Novoa III.
+//
+// The C code aborts out of get_bits() on end of input with longjmp; here
+// get_bits sets `eof` and the callers check it right after the call.
+
+import "../../libbb/bb"
+import "../../libbb/sys"
+import "../../libbb/crc32"
+import "./bb_archive" as ar
+
+// Constants for Huffman coding
+const MAX_GROUPS: int = 6
+const GROUP_SIZE: int = 50              // 64 would have been more efficient
+const MAX_HUFCODE_BITS: int = 20        // Longest Huffman code allowed
+const MAX_SYMBOLS: int = 258            // 256 literals + RUNA + RUNB
+const SYMBOL_RUNB: int = 1
+
+// Status return values
+const RETVAL_OK: int = 0
+const RETVAL_LAST_BLOCK: int = -1
+const RETVAL_NOT_BZIP_DATA: int = -2
+const RETVAL_UNEXPECTED_INPUT_EOF: int = -3
+const RETVAL_SHORT_WRITE: int = -4
+const RETVAL_DATA_ERROR: int = -5
+const RETVAL_OBSOLETE_INPUT: int = -7
+
+const IOBUF_SIZE: int = 4096
+
+const INT_MAX: int = 2147483647
+
+// Everything about the bunzip stream being decoded: bunzip_data. The per-group
+// Huffman tables (struct group_data) are flattened: group g has
+// limit[g*21 ..], base[g*20 ..], permute[g*258 ..], minLen[g], maxLen[g].
+type BunzipData = record {
+    // I/O tracking data
+    inbufBitCount: int
+    inbufBits: int              // 32-bit unsigned
+    inFd: int
+    inbufCount: int
+    inbufPos: int
+    inbuf: []byte
+    eof: bool                   // the longjmp(RETVAL_UNEXPECTED_INPUT_EOF) of C
+
+    // State for interrupting output loop
+    writeCopies: int
+    writePos: int
+    writeRunCountdown: int
+    writeCount: int
+    writeCurrent: int           // actually a uint8_t
+
+    // The CRC values stored in the block header and calculated from the data
+    headerCRC: u32
+    totalCRC: u32
+    writeCRC: u32
+
+    // Intermediate buffer and its size
+    dbuf: []u32
+    dbufSize: int
+
+    crc32Table: []u32
+}
+
+// Return the next nnn bits of input. All reads from the compressed input are
+// done through this function. All reads are big endian.
+fn getBits(bd: mut &BunzipData, bitsWantedIn: int): int {
+    var bitsWanted = bitsWantedIn
+    var bits = 0
+    var bitCount = bd.inbufBitCount
+
+    // If we need to get more data from the byte buffer, do so. (Loop getting
+    // one byte at a time to enforce endianness and avoid unaligned access.)
+    while bitCount < bitsWanted {
+        // If we need to read more data from file into byte buffer, do so
+        if bd.inbufPos == bd.inbufCount {
+            // if "no input fd" case: in_fd == -1, read fails, we jump
+            bd.inbufCount = if bd.inFd < 0 { -1 } else { sys.read(bd.inFd, mut &bd.inbuf, IOBUF_SIZE) }
+            if bd.inbufCount <= 0 {
+                bd.eof = true
+                bd.inbufCount = 0
+                bd.inbufPos = 0
+                bd.inbufBitCount = bitCount
+                return 0
+            }
+            bd.inbufPos = 0
+        }
+
+        // Avoid 32-bit overflow (dump bit buffer to top of output)
+        if bitCount >= 24 {
+            bits = bd.inbufBits & ((1 << bitCount) - 1)
+            bitsWanted -= bitCount
+            bits = (bits << bitsWanted) & 0xffffffff
+            bitCount = 0
+        }
+
+        // Grab next 8 bits of input from buffer.
+        bd.inbufBits = ((bd.inbufBits << 8) | int(bd.inbuf[bd.inbufPos])) & 0xffffffff
+        bd.inbufPos += 1
+        bitCount += 8
+    }
+
+    // Calculate result
+    bitCount -= bitsWanted
+    bd.inbufBitCount = bitCount
+    bits = bits | ((bd.inbufBits >> bitCount) & ((1 << bitsWanted) - 1))
+    return bits
+}
+
+// Unpacks the next block and sets up for the inverse Burrows-Wheeler step.
+fn getNextBlockIn(bd: mut &BunzipData, dbuf: mut &[]u32): int {
+    var byteCount: []int = array(256, 0)
+    var symToByte: []byte = array(256, byte(0))
+    var mtfSymbol: []byte = array(256, byte(0))
+    var length: []int = array(MAX_SYMBOLS, 0)
+    var temp: []int = array(MAX_HUFCODE_BITS + 1, 0)
+    var runCnt = 0
+    var selectors: []byte = array(32768, byte(0))   // nSelectors = 15 bits
+    var limit: []int = array(MAX_GROUPS * 21, 0)
+    var base: []int = array(MAX_GROUPS * 20, 0)
+    var permute: []int = array(MAX_GROUPS * MAX_SYMBOLS, 0)
+    var minLens: []int = array(MAX_GROUPS, 0)
+    var maxLens: []int = array(MAX_GROUPS, 0)
+
+    // Read in header signature and CRC, then validate signature.
+    // (last block signature means CRC is for whole file, return now)
+    var i = getBits(bd, 24)
+    if bd.eof { return RETVAL_UNEXPECTED_INPUT_EOF }
+    var j = getBits(bd, 24)
+    if bd.eof { return RETVAL_UNEXPECTED_INPUT_EOF }
+    bd.headerCRC = u32(getBits(bd, 32))
+    if bd.eof { return RETVAL_UNEXPECTED_INPUT_EOF }
+    if i == 0x177245 && j == 0x385090 { return RETVAL_LAST_BLOCK }
+    if i != 0x314159 || j != 0x265359 { return RETVAL_NOT_BZIP_DATA }
+
+    // We can add support for blockRandomised if anybody complains.
+    let rnd = getBits(bd, 1)
+    if bd.eof { return RETVAL_UNEXPECTED_INPUT_EOF }
+    if rnd != 0 { return RETVAL_OBSOLETE_INPUT }
+    let origPtr = getBits(bd, 24)
+    if bd.eof { return RETVAL_UNEXPECTED_INPUT_EOF }
+    if origPtr > bd.dbufSize { return RETVAL_DATA_ERROR }
+
+    // mapping table: if some byte values are never used (encoding things
+    // like ascii text), the compression code removes the gaps to have fewer
+    // symbols to deal with, and writes a sparse bitfield indicating which
+    // values were present. We make a translation table to convert the symbols
+    // back to the corresponding bytes.
+    var symTotal = 0
+    i = 0
+    var t = getBits(bd, 16)
+    if bd.eof { return RETVAL_UNEXPECTED_INPUT_EOF }
+    while true {
+        if t & (1 << 15) != 0 {
+            var innerMap = getBits(bd, 16)
+            if bd.eof { return RETVAL_UNEXPECTED_INPUT_EOF }
+            while true {
+                if innerMap & (1 << 15) != 0 {
+                    symToByte[symTotal] = byte(i)
+                    symTotal += 1
+                }
+                innerMap = (innerMap << 1) & 0xffffffff
+                i += 1
+                if i & 15 == 0 { break }
+            }
+            i -= 16
+        }
+        t = (t << 1) & 0xffffffff
+        i += 16
+        if i >= 256 { break }
+    }
+
+    // How many different Huffman coding groups does this block use?
+    let groupCount = getBits(bd, 3)
+    if bd.eof { return RETVAL_UNEXPECTED_INPUT_EOF }
+    if groupCount < 2 || groupCount > MAX_GROUPS { return RETVAL_DATA_ERROR }
+
+    // nSelectors: Every GROUP_SIZE many symbols we select a new Huffman coding
+    // group. Read in the group selector list, which is stored as MTF encoded
+    // bit runs. (MTF=Move To Front, as each value is used it's moved to the
+    // start of the list.)
+    for k in 0..groupCount { mtfSymbol[k] = byte(k) }
+    let nSelectors = getBits(bd, 15)
+    if bd.eof { return RETVAL_UNEXPECTED_INPUT_EOF }
+    if nSelectors == 0 { return RETVAL_DATA_ERROR }
+    for k in 0..nSelectors {
+        // Get next value
+        var n = 0
+        while true {
+            let bit = getBits(bd, 1)
+            if bd.eof { return RETVAL_UNEXPECTED_INPUT_EOF }
+            if bit == 0 { break }
+            n += 1
+            if n >= groupCount { return RETVAL_DATA_ERROR }
+        }
+        // Decode MTF to get the next selector
+        let tmpByte = int(mtfSymbol[n])
+        n -= 1
+        while n >= 0 {
+            mtfSymbol[n + 1] = mtfSymbol[n]
+            n -= 1
+        }
+        mtfSymbol[0] = byte(tmpByte)
+        selectors[k] = byte(tmpByte)
+    }
+
+    // Read the Huffman coding tables for each group, which code for symTotal
+    // literal symbols, plus two run symbols (RUNA, RUNB)
+    var symCount = symTotal + 2
+    for g in 0..groupCount {
+        // Read Huffman code lengths for each symbol. They're stored in a way
+        // similar to mtf; record a starting value for the first symbol, and an
+        // offset from the previous value for every symbol after that.
+        var lenM1 = getBits(bd, 5) - 1
+        if bd.eof { return RETVAL_UNEXPECTED_INPUT_EOF }
+        for s in 0..symCount {
+            while true {
+                if lenM1 < 0 || lenM1 > MAX_HUFCODE_BITS - 1 { return RETVAL_DATA_ERROR }
+
+                // If first bit is 0, stop. Else second bit indicates whether
+                // to increment or decrement the value. Optimization: grab 2
+                // bits and unget the second if the first was 0.
+                let twoBits = getBits(bd, 2)
+                if bd.eof { return RETVAL_UNEXPECTED_INPUT_EOF }
+                if twoBits < 2 {
+                    bd.inbufBitCount += 1
+                    break
+                }
+
+                // Add one if second bit 1, else subtract 1. Avoids if/else
+                lenM1 += ((twoBits + 1) & 2) - 1
+            }
+
+            // Correct for the initial -1, to get the final symbol length
+            length[s] = lenM1 + 1
+        }
+
+        // Find largest and smallest lengths in this group
+        var minLen = length[0]
+        var maxLen = minLen
+        for s in 1..symCount {
+            if length[s] > maxLen {
+                maxLen = length[s]
+            } else if length[s] < minLen {
+                minLen = length[s]
+            }
+        }
+
+        // Calculate permute[], base[], and limit[] tables from length[].
+        //
+        // permute[] is the lookup table for converting Huffman coded symbols
+        // into decoded symbols. base[] is the amount to subtract from the
+        // value of a Huffman symbol of a given length when using permute[].
+        //
+        // limit[] indicates the largest numerical value a symbol with a given
+        // number of bits can have. This is how the Huffman codes can vary in
+        // length: each code with a value>limit[length] needs another bit.
+        minLens[g] = minLen
+        maxLens[g] = maxLen
+
+        // Note that minLen can't be smaller than 1, so we adjust the base
+        // and limit array pointers so we're not always wasting the first
+        // entry. We do this again when using them (during symbol decoding).
+        let lb = g * 21 - 1             // limit[i] is limit[lb + i]
+        let bb0 = g * 20 - 1            // base[i] is base[bb0 + i]
+        let pb = g * MAX_SYMBOLS
+
+        // Calculate permute[]. Concurrently, initialize temp[] and limit[].
+        var pp = 0
+        for ii in minLen..maxLen + 1 {
+            temp[ii] = 0
+            limit[lb + ii] = 0
+            for k in 0..symCount {
+                if length[k] == ii {
+                    permute[pb + pp] = k
+                    pp += 1
+                }
+            }
+        }
+
+        // Count symbols coded for at each bit length
+        // NB: in pathological cases, temp[8] can end up being 256.
+        for s in 0..symCount { temp[length[s]] += 1 }
+
+        // Calculate limit[] (the largest symbol-coding value at each bit
+        // length, which is (previous limit<<1)+symbols at this level), and
+        // base[] (number of symbols to ignore at each bit length, which is
+        // limit minus the cumulative count of symbols coded for already).
+        pp = 0
+        var tt = 0
+        var ii = minLen
+        while ii < maxLen {
+            let tempI = temp[ii]
+            pp += tempI
+
+            // We read the largest possible symbol size and then unget bits
+            // after determining how many we need, and those extra bits could
+            // be set to anything. (They're noise from future symbols.) At
+            // each level we're really only interested in the first few bits,
+            // so here we set all the trailing to-be-ignored bits to 1 so they
+            // don't affect the value>limit[length] comparison.
+            limit[lb + ii] = (pp << (maxLen - ii)) - 1
+            pp = pp << 1
+            tt += tempI
+            ii += 1
+            base[bb0 + ii] = pp - tt
+        }
+        limit[lb + maxLen] = pp + temp[maxLen] - 1
+        limit[lb + maxLen + 1] = INT_MAX         // Sentinel value for reading next sym.
+        base[bb0 + minLen] = 0
+    }
+
+    // We've finished reading and digesting the block header. Now read this
+    // block's Huffman coded symbols from the file and undo the Huffman coding
+    // and run length encoding, saving the result into dbuf[dbufCount++] = uc
+
+    // Initialize symbol occurrence counters and symbol Move To Front table
+    for k in 0..256 {
+        byteCount[k] = 0
+        mtfSymbol[k] = byte(k)
+    }
+
+    // Loop through compressed symbols.
+    var runPos = 0
+    var dbufCount = 0
+    var selector = 0
+    var gOff = 0
+    var hMin = 0
+    var hMax = 0
+    var lbase = 0
+    var bbase = 0
+    var pbase = 0
+    var grpLeft = -1
+    var bitBuf = bd.inbufBits
+    var bitCnt = bd.inbufBitCount
+    var ipos = bd.inbufPos
+    while true {
+        var nextSym = 0
+        if grpLeft < 0 {
+            // Fetch next Huffman coding group from list.
+            grpLeft = GROUP_SIZE - 1
+            if selector >= nSelectors { return RETVAL_DATA_ERROR }
+            let ngrp = int(selectors[selector])
+            selector += 1
+            if ngrp >= groupCount { return RETVAL_DATA_ERROR }
+            gOff = ngrp
+            hMin = minLens[ngrp]
+            hMax = maxLens[ngrp]
+            lbase = ngrp * 21 - 1
+            bbase = ngrp * 20 - 1
+            pbase = ngrp * MAX_SYMBOLS
+        }
+
+        // Read next Huffman-coded symbol.
+        //
+        // Note: It is far cheaper to read maxLen bits and back up than it is
+        // to read minLen bits and then add additional bit at a time, testing
+        // as we go. Because there is a trailing last block (with file CRC),
+        // there is no danger of the overread causing an unexpected EOF for a
+        // valid compressed file.
+        //
+        // As a further optimization, we do the read inline (falling back to a
+        // call to get_bits if the buffer runs dry). The bit state is kept in
+        // locals and stored back whenever bd is looked at.
+        while true {
+            let newCnt = bitCnt - hMax
+            if newCnt >= 0 {
+                bitCnt = newCnt
+                nextSym = (bitBuf >> newCnt) & ((1 << hMax) - 1)
+                break
+            }
+            // bitCnt < hMax
+            if ipos == bd.inbufCount {
+                bd.inbufBits = bitBuf
+                bd.inbufBitCount = bitCnt
+                bd.inbufPos = ipos
+                nextSym = getBits(bd, hMax)
+                if bd.eof { return RETVAL_UNEXPECTED_INPUT_EOF }
+                bitBuf = bd.inbufBits
+                bitCnt = bd.inbufBitCount
+                ipos = bd.inbufPos
+                break
+            }
+            bitBuf = ((bitBuf << 8) | int(bd.inbuf[ipos])) & 0xffffffff
+            ipos += 1
+            bitCnt += 8
+        }
+        // Figure how many bits are in next symbol and unget extras
+        i = hMin
+        while nextSym > limit[lbase + i] { i += 1 }
+        j = hMax - i
+        if j < 0 { return RETVAL_DATA_ERROR }
+        bitCnt += j
+
+        // Huffman decode value to get nextSym (with bounds checking)
+        nextSym = (nextSym >> j) - base[bbase + i]
+        if nextSym < 0 || nextSym >= MAX_SYMBOLS { return RETVAL_DATA_ERROR }
+        nextSym = permute[pbase + nextSym]
+
+        // We have now decoded the symbol, which indicates either a new literal
+        // byte, or a repeated run of the most recent literal byte. First,
+        // check if nextSym indicates a repeated run, and if so loop collecting
+        // how many times to repeat the last literal.
+        if nextSym <= SYMBOL_RUNB {         // RUNA or RUNB
+            // If this is the start of a new run, zero out counter
+            if runPos == 0 {
+                runPos = 1
+                runCnt = 0
+            }
+
+            // Neat trick that saves 1 symbol: instead of or-ing 0 or 1 at
+            // each bit position, add 1 or 2 instead.
+            runCnt += runPos << nextSym     // +runPos if RUNA; +2*runPos if RUNB
+            // Catch 32-bit overflow (we have an example .bz2 file)
+            if runCnt >= 0x80000000 { return RETVAL_DATA_ERROR }
+            if runPos < bd.dbufSize { runPos = runPos << 1 }
+        } else {
+            // When we hit the first non-run symbol after a run, we now know
+            // how many times to repeat the last literal, so append that many
+            // copies to our buffer of decoded symbols (dbuf) now. (The last
+            // literal used is the one at the head of the mtfSymbol array.)
+            if runPos != 0 {
+                if dbufCount + runCnt > bd.dbufSize { return RETVAL_DATA_ERROR }
+                let tmpByte = int(symToByte[int(mtfSymbol[0])])
+                byteCount[tmpByte] += runCnt
+                while runCnt > 0 {
+                    runCnt -= 1
+                    dbuf[dbufCount] = u32(tmpByte)
+                    dbufCount += 1
+                }
+                runPos = 0
+            }
+
+            // Is this the terminating symbol?
+            if nextSym > symTotal {
+                bd.inbufBits = bitBuf
+                bd.inbufBitCount = bitCnt
+                bd.inbufPos = ipos
+                break
+            }
+
+            // At this point, nextSym indicates a new literal character. Subtract
+            // one to get the position in the MTF array at which this literal is
+            // currently to be found.
+            if dbufCount >= bd.dbufSize { return RETVAL_DATA_ERROR }
+            var m = nextSym - 1
+            let uc = int(mtfSymbol[m])
+
+            // Adjust the MTF array.
+            while true {
+                mtfSymbol[m] = mtfSymbol[m - 1]
+                m -= 1
+                if m == 0 { break }
+            }
+            mtfSymbol[0] = byte(uc)
+            let ub = int(symToByte[uc])
+
+            // We have our literal byte. Save it into dbuf.
+            byteCount[ub] += 1
+            dbuf[dbufCount] = u32(ub)
+            dbufCount += 1
+        }
+
+        // Skip group initialization if we're not done with this group.
+        grpLeft -= 1
+    }
+
+    // At this point, we've read all the Huffman-coded symbols (and repeated
+    // runs) for this block from the input stream, and decoded them into the
+    // intermediate buffer. There are dbufCount many decoded bytes in dbuf[].
+    // Now undo the Burrows-Wheeler transform on dbuf.
+
+    // Turn byteCount into cumulative occurrence counts of 0 to n-1.
+    j = 0
+    for k in 0..256 {
+        let tmpCount = j + byteCount[k]
+        byteCount[k] = j
+        j = tmpCount
+    }
+
+    // Figure out what order dbuf would be in if we sorted it.
+    for k in 0..dbufCount {
+        let tmpByte = int(dbuf[k] & 0xff)
+        let tmpCount = byteCount[tmpByte]
+        dbuf[tmpCount] = dbuf[tmpCount] | (u32(k) << 8)
+        byteCount[tmpByte] = tmpCount + 1
+    }
+
+    // Decode first byte by hand to initialize "previous" byte. Note that it
+    // doesn't get output, and if the first three characters are identical
+    // it doesn't qualify as a run (hence writeRunCountdown=5).
+    if dbufCount != 0 {
+        if origPtr >= dbufCount { return RETVAL_DATA_ERROR }
+        let tmp = dbuf[origPtr]
+        bd.writeCurrent = int(tmp & 0xff)
+        bd.writePos = int(tmp >> 8)
+        bd.writeRunCountdown = 5
+    }
+    bd.writeCount = dbufCount
+
+    return RETVAL_OK
+}
+
+fn getNextBlock(bd: mut &BunzipData): int {
+    var dbuf = replace(mut &bd.dbuf, [])
+    let r = getNextBlockIn(bd, mut &dbuf)
+    bd.dbuf = dbuf
+    return r
+}
+
+// Undo Burrows-Wheeler transform on intermediate buffer to produce output.
+// Up to len bytes of data are written to outbuf. Return value is the number
+// of *unfilled* bytes in outbuf (on EOF it returns len, not 0), or an error
+// (all errors are negative numbers).
+fn readBunzip(bd: mut &BunzipData, outbuf: mut &[byte], lenIn: int): int {
+    var len = lenIn
+    // If we already have error/end indicator, return it
+    if bd.writeCount < 0 { return bd.writeCount }
+
+    // Register-cached state
+    var pos = bd.writePos
+    var current = bd.writeCurrent
+    var crc = bd.writeCRC
+    var previous = 0
+    var outPos = 0
+
+    // State machine standing for the gotos of C:
+    //   0 dec_writeCopies, 1 loop top, 2 decode_next_byte, 3 refill
+    var state = 3
+    if bd.writeCopies != 0 { state = 0 }
+    while true {
+        if state == 3 {
+            // Refill the intermediate buffer by Huffman-decoding next block of input
+            let r = getNextBlock(bd)
+            if r != 0 {         // error/end
+                bd.writeCount = r
+                return if r != RETVAL_LAST_BLOCK { r } else { len }
+            }
+            crc = 0xffffffff
+            pos = bd.writePos
+            current = bd.writeCurrent
+            state = 2
+        } else if state == 0 {
+            // Inside the loop, writeCopies means extra copies (beyond 1)
+            bd.writeCopies -= 1
+            state = 1
+        } else if state == 1 {
+            // If the output buffer is full, save cached state and return
+            len -= 1
+            if len < 0 {
+                bd.writePos = pos
+                bd.writeCurrent = current
+                bd.writeCRC = crc
+                bd.writeCopies += 1
+                return 0
+            }
+
+            // Write next byte into output buffer, updating CRC
+            outbuf[outPos] = byte(current)
+            outPos += 1
+            crc = (crc << 8) ^ bd.crc32Table[int((crc >> 24) ^ u32(current))]
+
+            // Loop now if we're outputting multiple copies of this byte
+            if bd.writeCopies != 0 {
+                state = 0
+            } else {
+                state = 2
+            }
+        } else {
+            // decode_next_byte
+            bd.writeCount -= 1
+            if bd.writeCount < 0 {
+                // input block is fully consumed, need next one
+                // Decompression of this input block completed successfully
+                crc = ~crc
+                bd.writeCRC = crc
+                bd.totalCRC = ((bd.totalCRC << 1) | (bd.totalCRC >> 31)) ^ crc
+
+                // If this block had a CRC error, force file level CRC error
+                if crc != bd.headerCRC {
+                    bd.totalCRC = bd.headerCRC +% 1
+                    return RETVAL_LAST_BLOCK
+                }
+                state = 3
+                continue
+            }
+
+            // Follow sequence vector to undo Burrows-Wheeler transform
+            previous = current
+            let p = int(bd.dbuf[pos])
+            current = p & 0xff
+            pos = p >> 8
+
+            // After 3 consecutive copies of the same byte, the 4th is a repeat
+            // count. We count down from 4 instead of counting up because
+            // testing for non-zero is faster
+            bd.writeRunCountdown -= 1
+            if bd.writeRunCountdown != 0 {
+                if current != previous { bd.writeRunCountdown = 4 }
+                state = 1
+            } else {
+                // We have a repeated run, this byte indicates the count
+                bd.writeCopies = current
+                current = previous
+                bd.writeRunCountdown = 5
+
+                // Sometimes there are just 3 bytes (run length 0)
+                if bd.writeCopies == 0 {
+                    state = 2
+                } else {
+                    // Subtract the 1 copy we'd output anyway to get extras
+                    bd.writeCopies -= 1
+                    state = 1
+                }
+            }
+        }
+    }
+    return 0
+}
+
+fn newBunzip(inFd: int, pending: &[byte], len: int): BunzipData {
+    var inbuf: []byte = array(IOBUF_SIZE, byte(0))
+    for i in 0..len { inbuf[i] = pending[i] }
+    return BunzipData{inbufBitCount: 0, inbufBits: 0, inFd: inFd, inbufCount: len, inbufPos: 0,
+                      inbuf: inbuf, eof: false, writeCopies: 0, writePos: 0, writeRunCountdown: 0,
+                      writeCount: 0, writeCurrent: 0, headerCRC: 0, totalCRC: 0, writeCRC: 0,
+                      dbuf: [], dbufSize: 0, crc32Table: crc32.filltable(1)}
+}
+
+// Allocates the buffers and reads the "h[1-9]" part of the file header.
+fn startBunzipHeader(bd: mut &BunzipData): int {
+    // Ensure that file starts with "BZh['1'-'9']." (the caller verified the
+    // first two bytes, which makes .gz/.bz2 integration easier)
+    let h0 = 0x6830                     // ('h' << 8) + '0'
+    let i = getBits(bd, 16)
+    if bd.eof { return RETVAL_UNEXPECTED_INPUT_EOF }
+    if i - h0 - 1 < 0 || i - h0 - 1 >= 9 { return RETVAL_NOT_BZIP_DATA }
+
+    // Fourth byte (ascii '1'-'9') indicates block size in units of 100k of
+    // uncompressed data. Allocate intermediate buffer for block.
+    bd.dbufSize = 100000 * (i - h0)
+    bd.dbuf = array(bd.dbufSize, u32(0))
+    return RETVAL_OK
+}
+
+// Decompress src_fd to dst_fd. Stops at end of bzip data, not end of file.
+pub fn unpackBz2Stream(xstate: mut &ar.XState): int {
+    var totalWritten = 0
+    if ar.checkSignature16(xstate, ar.BZIP2_MAGIC) != 0 { return -1 }
+
+    var outbuf: []byte = array(IOBUF_SIZE, byte(0))
+    var len = 0
+    var i = 0
+    while true {            // "Process one BZ... stream" loop
+        var bd = newBunzip(xstate.srcFd, outbuf[2..], len)
+        i = startBunzipHeader(mut &bd)
+
+        if i == 0 {
+            while true {        // "Produce some output bytes" loop
+                i = readBunzip(mut &bd, mut &outbuf, IOBUF_SIZE)
+                if i < 0 { break }                  // error?
+                i = IOBUF_SIZE - i                  // number of bytes produced
+                if i == 0 { break }                 // EOF?
+                if i != ar.transformerWrite(xstate, &outbuf, i) {
+                    return RETVAL_SHORT_WRITE
+                }
+                totalWritten += i
+            }
+        }
+
+        if i != RETVAL_LAST_BLOCK &&
+           // Observed case when i == RETVAL_OK: "bzcat z.bz2", where "z.bz2" is
+           // a bzipped zero-length file
+           i != RETVAL_OK {
+            bb.errorMsg("bunzip error " + i.toStr())
+            break
+        }
+        if bd.headerCRC != bd.totalCRC {
+            bb.errorMsg("CRC error")
+            break
+        }
+
+        // Successfully unpacked one BZ stream
+        i = RETVAL_OK
+
+        // Do we have "BZ..." after last processed byte?
+        // pbzip2 (parallelized bzip2) produces such files.
+        len = bd.inbufCount - bd.inbufPos
+        for k in 0..len { outbuf[k] = bd.inbuf[bd.inbufPos + k] }
+        if len < 2 {
+            if sys.safeRead(xstate.srcFd, mut &outbuf[len..], 2 - len) != 2 - len { break }
+            len = 2
+        }
+        if (int(outbuf[0]) | (int(outbuf[1]) << 8)) != ar.BZIP2_MAGIC { break }     // "BZ"?
+        len -= 2
+    }
+
+    return if i != 0 { i } else { totalWritten }
+}
