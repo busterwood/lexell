@@ -220,3 +220,6 @@
 | blkid | util-linux/blkid.c, util-linux/volume_id/*.c | 3/3 | 68/68 (random ids masked; synthetic images, truncation sweeps, 1500 seeded mutations) |  |
 | findfs | util-linux/findfs.c | no upstream tests | 6/6 (no block devices in a user namespace: only /dev pass-through, usage, failures) |  |
 | fdisk | util-linux/fdisk.c | 1/1 | 107/108 (+1 skip: the C crashes past ptes[60]) | 15/15 |
+| chattr | e2fsprogs/chattr.c | no upstream tests | 41/41 | n/a |
+| lsattr | e2fsprogs/lsattr.c | no upstream tests | 21/21 | n/a |
+| fatattr | util-linux/fatattr.c | no upstream tests | 15/15 (error paths only: the FAT ioctls need a mounted FAT) | n/a |
