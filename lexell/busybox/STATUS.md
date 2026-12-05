@@ -85,6 +85,7 @@
 | sha384sum | coreutils/md5_sha1_sum.c | 2/2 | 28/28 |  |
 | sha3sum | coreutils/md5_sha1_sum.c | 10/10 | 33/33 |  |
 | sha512sum | coreutils/md5_sha1_sum.c | 2/2 | 28/28 |  |
+| shred | coreutils/shred.c | n/a | 49/49 |  |
 | shuf | coreutils/shuf.c |  | 29/29 |  |
 | sleep | coreutils/sleep.c |  | 31/31 | 4/4 |
 | sort | coreutils/sort.c | 26/26 | 80/80 |  |
