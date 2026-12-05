@@ -72,3 +72,10 @@ bb unshare -r --uts --ipc --net --mount echo long
 bb unshare --user -r id -u
 ## unshare [root] mounts
 bb unshare -m echo mounted [root]
+## unshare -f dies of the signal that killed its child
+{ bb unshare -rf sh -c 'kill -USR1 $$'; } 2>/dev/null; echo "rc=$?"
+{ bb unshare -rf sh -c 'kill -HUP $$'; } 2>/dev/null; echo "rc=$?"
+{ bb unshare -rpf sh -c 'kill -KILL $$'; } 2>/dev/null; echo "rc=$?"
+## unshare -f waits for its child and leaves nothing behind
+bb unshare -rf sh -c 'echo $$ > pid; sleep 0.3; exit 4'; echo "rc=$?"
+[ -e /proc/$(cat pid) ] && echo "child left" || echo "child gone"; rm pid

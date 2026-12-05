@@ -42,3 +42,10 @@ bb nsenter -w$PWD echo -m -u
 bb nsenter -t x echo; echo "rc=$?"
 ## nsenter with unshare namespace of a child [root]
 bb unshare -m -r sh -c 'bb() { :; }; echo ok'
+## nsenter -p forks and dies of the signal that killed its child [root]
+unshare -pf sleep 5 & u=$!; sleep 0.3; t=$(pgrep -P $u)
+bb nsenter -t $t -p sh -c 'exit 5'; echo "rc=$?"
+{ bb nsenter -t $t -p sh -c 'kill -TERM $$'; } 2>/dev/null; echo "rc=$?"
+{ bb nsenter -t $t -p sh -c 'kill -USR1 $$'; } 2>/dev/null; echo "rc=$?"
+bb nsenter -F -t $t -p sh -c 'exit 6'; echo "rc=$?"
+kill $u; wait
