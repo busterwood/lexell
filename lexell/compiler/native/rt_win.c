@@ -4186,11 +4186,17 @@ int64_t lxllib_proc_kill(int64_t pid, int64_t sig) {
     return 0;
 }
 void lxllib_proc_nap(int64_t ms) { Sleep(ms > 0 ? (uint32_t)ms : 0); }
+/* lib/udp.lxl and lib/net.lxl wait on a descriptor: a socket parks on select as net's own waits
+   do (0 ready, 1 cancelled, 3 the deadline); a pipe has nothing to select on here, so it polls
+   with the sleep. */
 int64_t lxllib_fd_wait(int64_t fd, int64_t dir, int64_t ms, bool cancellable, const char* w) {
-    (void)dir;
     if (cancellable && rt_cur->cancelled) return 1;
-    if (ms > 0) lxllib_task_sleep(ms, w);
-    return fd < 0 ? 0 : 0;
+    int64_t at = ms >= 0 ? rt_after(ms) : RT_NEVER;
+    if (fd >= 0 && fd < RT_MAXFD && rt_fds[fd].kind == RT_FD_SOCK)
+        return rt_sock_wait(fd, (int)dir, at, cancellable, w);
+    if (ms > 0) { int r = lxllib_task_sleep(ms, w); return r ? r : 3; }
+    int r = lxllib_task_sleep(1, w);                 /* a pipe: poll, the loop rechecks */
+    return r ? r : 0;
 }
 
 int64_t lxllib_proc_write(int64_t fd, const void* b, int64_t n) { return lxllib_write(fd, b, n); }
@@ -4976,8 +4982,19 @@ int64_t sendto(int fd, const void* b, int64_t n, int flags, const void* to, int 
 int64_t recvfrom(int fd, void* b, int64_t n, int flags, void* from, int* fromlen) {
     SOCKET s = rt_net_h(fd);
     if (!s) { rt_errno = 9; return -1; }
-    int r = rt_wsa_recvfrom(s, (char*)b, (int)n, flags, from, fromlen);
-    if (r == WSA_SOCKET_ERROR) { rt_errno = rt_wsa(WSAGetLastError()); return -1; }
+    /* POSIX has MSG_TRUNC: the size of the whole datagram comes back though the buffer takes
+       only its front. Winsock has no such flag - it refuses the call with WSAEMSGSIZE (10040)
+       and keeps what fits - so the queued size is read first and reported in its place. */
+    uint32_t avail = 0;
+    int have = ioctlsocket(s, (int32_t)0x4004667F, &avail) == 0;     /* FIONREAD */
+    int r = rt_wsa_recvfrom(s, (char*)b, (int)n, 0, from, fromlen);
+    if (r == WSA_SOCKET_ERROR) {
+        int e = WSAGetLastError();
+        if (e == 10040 && have && avail > 0) { rt_errno = 0; return (int64_t)avail; }
+        rt_errno = rt_wsa(e);
+        return -1;
+    }
+    if (have && (uint32_t)r == (uint32_t)n && avail > (uint32_t)n) return (int64_t)avail;
     return r;
 }
 
@@ -5013,7 +5030,12 @@ char* strncat(char* d, const char* s, size_t n) {
 int socket(int af, int type, int protocol) {
     int e = rt_net_init();
     if (e < 0) { rt_errno = 22; return -1; }
-    SOCKET s = rt_wsa_socket(af, type, protocol);
+    /* lib/udp.lxl passes the POSIX constants: SOCK_NONBLOCK and SOCK_CLOEXEC are flags in the
+       type (Winsock takes size_the bare kind, and adopt sets non-blocking), and AF_INET6 is 10
+       there and 23 here */
+    int ty = type & 0xf;
+    if (af == 10) af = 23;
+    SOCKET s = rt_wsa_socket(af, ty, protocol);
     if (s == (SOCKET)WSA_SOCKET_ERROR) { rt_errno = rt_wsa(WSAGetLastError()); return -1; }
     int64_t fd = rt_net_adopt(s);
     if (fd < 0) { rt_errno = (int)-fd; return -1; }
