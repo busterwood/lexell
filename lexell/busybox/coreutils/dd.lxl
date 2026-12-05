@@ -1,0 +1,404 @@
+// dd: copy a file with conversions (coreutils/dd.c), with FEATURE_DD_SIGNAL_HANDLING,
+// FEATURE_DD_IBS_OBS, FEATURE_DD_STATUS and FEATURE_DD_THIRD_STATUS_LINE.
+// applet: dd
+
+import "../libbb/bb"
+import "../libbb/human_readable"
+import "../libbb/num"
+import "../libbb/sys"
+import "../libbb/xio"
+
+// SIGUSR1 prints the statistics: the one place a C-callable handler is needed.
+extern "c" fn ddSignal(sig: i32, h: extern fn(i32)): ptr as "signal"
+
+const IFD: int = 0
+const OFD: int = 1
+
+const FLAG_NOTRUNC: int = 1 << 0
+const FLAG_SYNC: int = 1 << 1
+const FLAG_NOERROR: int = 1 << 2
+const FLAG_FSYNC: int = 1 << 3
+const FLAG_SWAB: int = 1 << 4
+const FLAG_IFLAG_SHIFT: int = 5
+const FLAG_SKIP_BYTES: int = 1 << 5
+const FLAG_COUNT_BYTES: int = 1 << 6
+const FLAG_FULLBLOCK: int = 1 << 7
+const FLAG_IDIRECT: int = 1 << 8
+const FLAG_OFLAG_SHIFT: int = 9
+const FLAG_SEEK_BYTES: int = 1 << 9
+const FLAG_APPEND: int = 1 << 10
+const FLAG_ODIRECT: int = 1 << 11
+const FLAG_TWOBUFS: int = 1 << 12
+const FLAG_COUNT: int = 1 << 13
+const FLAG_STATUS_NONE: int = 1 << 14
+const FLAG_STATUS_NOXFER: int = 1 << 15
+
+const O_DIRECT: int = 0x4000
+const F_GETFL: int = 3
+const F_SETFL: int = 4
+
+// struct globals
+var OUT_FULL: int = 0
+var OUT_PART: int = 0
+var IN_FULL: int = 0
+var IN_PART: int = 0
+var TOTAL_BYTES: int = 0
+var BEGIN_TIME_US: int = 0
+var FLAGS: int = 0
+
+fn monotonicUs(): int {
+    let t = sys.clockGettime(sys.CLOCK_MONOTONIC)
+    return t.sec * 1000000 + t.nsec / 1000
+}
+
+fn ddOutputStatus(sig: i32) {
+    let nowUs = monotonicUs()   // before fprintf
+
+    // Deliberately using %u, not %d
+    sys.writeStr(2, IN_FULL.toStr() + "+" + IN_PART.toStr() + " records in\n" +
+        OUT_FULL.toStr() + "+" + OUT_PART.toStr() + " records out\n")
+
+    if FLAGS & FLAG_STATUS_NOXFER != 0 { return }   // status=noxfer active?
+    // TODO: should status=none make dd stop reacting to USR1 entirely?
+    // So far we react to it (we print the stats),
+    // status=none only suppresses final, non-USR1 generated status message.
+    sys.writeStr(2, TOTAL_BYTES.toStr() + " bytes (" + human_readable.makeHumanReadableStr(TOTAL_BYTES, 1, 0) +
+        "B) copied, ")
+    // Corner cases:
+    // ./busybox dd </dev/null >/dev/null
+    // ./busybox dd bs=1M count=2000 </dev/zero >/dev/null
+    // (echo DONE) | ./busybox dd >/dev/null
+    // (sleep 1; echo DONE) | ./busybox dd >/dev/null
+    let diff = nowUs - BEGIN_TIME_US
+    var bytesSec = 0
+    if diff > 0 {
+        let seconds = float(diff) / 1000000.0f
+        bytesSec = int(float(TOTAL_BYTES) / seconds)
+    }
+    var frac = (diff % 1000000).toStr()
+    while len(frac) < 6 { frac = "0" + frac }
+    sys.writeStr(2, (diff / 1000000).toStr() + "." + frac + " seconds, " +
+        human_readable.makeHumanReadableStr(bytesSec, 1, 0) + "B/s\n")
+}
+
+fn clearODirect(fd: int): bool {
+    if sys.errno() == sys.EINVAL {
+        let fl = sys.fcntl(fd, F_GETFL, 0)
+        if fl & O_DIRECT != 0 {
+            sys.fcntl(fd, F_SETFL, fl & ~O_DIRECT)
+            return true
+        }
+    }
+    return false
+}
+
+fn ddRead(ibuf: mut &[]byte, ibs: int): int {
+    while true {
+        var n = 0
+        if FLAGS & FLAG_FULLBLOCK != 0 {
+            n = sys.fullRead(IFD, mut &ibuf, ibs)
+        } else {
+            n = sys.safeRead(IFD, mut &ibuf, ibs)
+        }
+        if n < 0 && FLAGS & FLAG_IDIRECT != 0 && clearODirect(IFD) { continue }
+        return n
+    }
+    return -1
+}
+
+// write_and_stats: true on failure.
+fn writeAndStats(buf: &[]byte, len: int, obs: int, filename: &str): bool {
+    var n = 0
+    while true {
+        n = sys.fullWrite(OFD, &buf[0..len], len)
+        if n < 0 && FLAGS & FLAG_ODIRECT != 0 && clearODirect(OFD) { continue }
+        break
+    }
+    if n > 0 { TOTAL_BYTES += n }
+    if n == obs {
+        OUT_FULL += 1
+        return false
+    }
+    if n == len {
+        OUT_PART += 1
+        return false
+    }
+    // n is < len (and possibly is -1).
+    // Even if n >= 0, errno is usually set correctly.
+    // For example, if writing to block device and getting ENOSPC,
+    // full_write() first sees a short write, then tries to write
+    // the remainder and gets errno set to ENOSPC.
+    // It returns n > 0 (the amount which it did write).
+    bb.perrorMsg("error writing '" + filename + "'")
+    return true
+}
+
+// index_in_strings
+fn indexIn(words: &[]str, key: &str): int {
+    for i in 0..len(words) { if words[i] == key { return i } }
+    return -1
+}
+
+fn parseCommaFlags(val: &str, words: &[]str, errorIn: &str): int {
+    var flags = 0
+    var start = 0
+    while true {
+        var end = start
+        while end < len(val) && val[end] != ',' { end += 1 }
+        let n = indexIn(words, val[start..end])
+        if n < 0 { bb.errorMsgAndDie("invalid argument '" + val[start..end] + "' to '" + errorIn + "'") }
+        flags |= 1 << n
+        if end >= len(val) { break }   // no ',' left, so this was the last specifier
+        start = end + 1                // skip this keyword and ','
+    }
+    return flags
+}
+
+fn allocBuf(size: int): []byte {
+    if size > 1 << 36 { bb.errorMsgAndDie("out of memory") }
+    return array(size, byte(0))
+}
+
+// size_t multiplication that cannot panic: off_t * size_t wraps in C.
+fn mulOff(a: int, b: int): int {
+    match a.checkedMul(b) {
+        Some(v) { return v }
+        None { return -1 }
+    }
+}
+
+pub fn main(argv: []str): int {
+    let keywords: []str = ["bs", "count", "seek", "skip", "if", "of", "status", "ibs", "obs", "conv", "iflag", "oflag"]
+    let convWords: []str = ["notrunc", "sync", "noerror", "fsync", "swab"]
+    let iflagWords: []str = ["skip_bytes", "count_bytes", "fullblock", "direct"]
+    let oflagWords: []str = ["seek_bytes", "append", "direct"]
+    let statusWords: []str = ["none", "noxfer"]
+    let OP_bs = 0
+    let OP_count = 1
+    let OP_seek = 2
+    let OP_skip = 3
+    let OP_if = 4
+    let OP_of = 5
+    let OP_status = 6
+    let OP_ibs = 7
+    let OP_obs = 8
+    let OP_conv = 9
+    let OP_iflag = 10
+    let OP_oflag = 11
+
+    var exitcode = 1
+    var ibs = 512
+    var obs = 512
+    var ocount = 0
+    var prevReadSize = 0
+    var count = 0
+    var seek = 0
+    var skip = 0
+    var infile = ""
+    var haveInfile = false
+    var outfile = ""
+    var haveOutfile = false
+    OUT_FULL = 0
+    OUT_PART = 0
+    IN_FULL = 0
+    IN_PART = 0
+    TOTAL_BYTES = 0
+    FLAGS = 0
+
+    for i in 1..len(argv) {
+        let arg: &str = &argv[i]
+        // "dd --". NB: coreutils 6.9 will complain if they see
+        // more than one of them. We wouldn't.
+        if arg == "--" { continue }
+        var eq = -1
+        for k in 0..len(arg) {
+            if arg[k] == '=' {
+                eq = k
+                break
+            }
+        }
+        if eq < 0 { bb.showUsage() }
+        let what = indexIn(&keywords, arg[0..eq])
+        if what < 0 { bb.showUsage() }
+        let val: &str = arg[eq + 1..]
+        if what == OP_ibs {
+            // Must fit into positive ssize_t
+            ibs = int(num.xstrtouRangeSfx(val, 10, 1, u64(num.LONG_MAX), &num.CWBKMG_SUFFIXES))
+        }
+        if what == OP_obs { obs = int(num.xstrtouRangeSfx(val, 10, 1, u64(num.LONG_MAX), &num.CWBKMG_SUFFIXES)) }
+        if what == OP_conv { FLAGS |= parseCommaFlags(val, &convWords, "conv") }
+        if what == OP_iflag { FLAGS |= parseCommaFlags(val, &iflagWords, "iflag") << FLAG_IFLAG_SHIFT }
+        if what == OP_oflag { FLAGS |= parseCommaFlags(val, &oflagWords, "oflag") << FLAG_OFLAG_SHIFT }
+        if what == OP_bs {
+            ibs = int(num.xstrtouRangeSfx(val, 10, 1, u64(num.LONG_MAX), &num.CWBKMG_SUFFIXES))
+            obs = ibs
+        }
+        // These can be large:
+        if what == OP_count {
+            FLAGS |= FLAG_COUNT
+            count = int(num.xstrtouRangeSfx(val, 10, 0, u64(num.LONG_MAX), &num.CWBKMG_SUFFIXES))
+        }
+        if what == OP_seek { seek = int(num.xstrtouRangeSfx(val, 10, 0, u64(num.LONG_MAX), &num.CWBKMG_SUFFIXES)) }
+        if what == OP_skip { skip = int(num.xstrtouRangeSfx(val, 10, 0, u64(num.LONG_MAX), &num.CWBKMG_SUFFIXES)) }
+        if what == OP_if {
+            infile = val.clone()
+            haveInfile = true
+        }
+        if what == OP_of {
+            outfile = val.clone()
+            haveOutfile = true
+        }
+        if what == OP_status {
+            let n = indexIn(&statusWords, val)
+            if n < 0 { bb.errorMsgAndDie("invalid argument '" + val + "' to 'status'") }
+            FLAGS |= FLAG_STATUS_NONE << n
+        }
+    }   // end of "for (argv[i])"
+
+    var ibuf = allocBuf(ibs)
+    var obuf: []byte = []
+    if ibs != obs {
+        FLAGS |= FLAG_TWOBUFS
+        obuf = allocBuf(obs)
+    }
+
+    ddSignal(i32(sys.SIGUSR1), ddOutputStatus)
+    BEGIN_TIME_US = monotonicUs()
+
+    if haveInfile {
+        var iflag = sys.O_RDONLY
+        if FLAGS & FLAG_IDIRECT != 0 { iflag |= O_DIRECT }
+        xio.xmoveFd(xio.xopen(&infile, iflag), IFD)
+    } else {
+        infile = bb.MSG_STANDARD_INPUT
+    }
+    if haveOutfile {
+        var oflag = sys.O_WRONLY | sys.O_CREAT
+
+        if seek == 0 && FLAGS & FLAG_NOTRUNC == 0 { oflag |= sys.O_TRUNC }
+        if FLAGS & FLAG_APPEND != 0 { oflag |= sys.O_APPEND }
+        if FLAGS & FLAG_ODIRECT != 0 { oflag |= O_DIRECT }
+        xio.xmoveFd(xio.xopen(&outfile, oflag), OFD)
+
+        if seek != 0 && FLAGS & FLAG_NOTRUNC == 0 {
+            let blocksz = if FLAGS & FLAG_SEEK_BYTES != 0 { 1 } else { obs }
+            if sys.ftruncate(OFD, mulOff(seek, blocksz)) < 0 {
+                var die = true
+                match sys.fstat(OFD) {
+                    Some(st) { die = st.isReg() || st.isDir() }
+                    None {}
+                }
+                if die { bb.perrorMsgAndDie(&outfile) }
+            }
+        }
+    } else {
+        outfile = bb.MSG_STANDARD_OUTPUT
+    }
+    if skip != 0 {
+        let blocksz = if FLAGS & FLAG_SKIP_BYTES != 0 { 1 } else { ibs }
+        if sys.lseek(IFD, mulOff(skip, blocksz), sys.SEEK_CUR) < 0 {
+            while true {
+                let n = ddRead(mut &ibuf, blocksz)
+                if n < 0 { bb.perrorMsgAndDie(&infile) }
+                if n == 0 { break }
+                skip -= 1
+                if skip == 0 { break }
+            }
+        }
+    }
+    if seek != 0 {
+        let blocksz = if FLAGS & FLAG_SEEK_BYTES != 0 { 1 } else { obs }
+        if sys.lseek(OFD, mulOff(seek, blocksz), sys.SEEK_CUR) < 0 { bb.perrorMsgAndDie(&outfile) }
+    }
+
+    var ok = true   // false: jump to out_status
+    while true {
+        var n = ibs
+
+        if FLAGS & FLAG_COUNT != 0 {
+            if count == 0 { break }
+            if FLAGS & FLAG_COUNT_BYTES != 0 && count < ibs { n = count }
+        }
+
+        n = ddRead(mut &ibuf, n)
+        if n == 0 { break }
+        if n < 0 {
+            // "Bad block"
+            if FLAGS & FLAG_NOERROR == 0 { bb.perrorMsgAndDie(&infile) }
+            bb.perrorMsg(&infile)
+            // GNU dd with conv=noerror skips over bad blocks
+            xio.xlseek(IFD, ibs, sys.SEEK_CUR)
+            // conv=noerror,sync writes NULs,
+            // conv=noerror just ignores input bad blocks
+            n = 0
+        }
+        if FLAGS & FLAG_SWAB != 0 {
+            // Our code allows only last read to be odd-sized
+            if prevReadSize & 1 != 0 { bb.errorMsgAndDie($"can't swab {prevReadSize} byte buffer") }
+            prevReadSize = n
+
+            // If n is odd, last byte is not swapped:
+            //  echo -n "qwe" | dd conv=swab
+            // prints "wqe".
+            var k = 0
+            while k + 1 < n {
+                let t = ibuf[k]
+                ibuf[k] = ibuf[k + 1]
+                ibuf[k + 1] = t
+                k += 2
+            }
+        }
+        count -= if FLAGS & FLAG_COUNT_BYTES != 0 { n } else { 1 }
+        if n == ibs {
+            IN_FULL += 1
+        } else {
+            IN_PART += 1
+            if FLAGS & FLAG_SYNC != 0 {
+                for k in n..ibs { ibuf[k] = byte(0) }
+                n = ibs
+            }
+        }
+        if FLAGS & FLAG_TWOBUFS != 0 {
+            var tmp = 0
+            while n > 0 {
+                var d = obs - ocount
+                if d > n { d = n }
+                for k in 0..d { obuf[ocount + k] = ibuf[tmp + k] }
+                n -= d
+                tmp += d
+                ocount += d
+                if ocount == obs {
+                    if writeAndStats(&obuf, obs, obs, &outfile) {
+                        ok = false
+                        break
+                    }
+                    ocount = 0
+                }
+            }
+            if !ok { break }
+        } else {
+            if writeAndStats(&ibuf, n, obs, &outfile) {
+                ok = false
+                break
+            }
+        }
+    }
+
+    if ok {
+        if FLAGS & FLAG_FSYNC != 0 {
+            if sys.fsync(OFD) < 0 { bb.perrorMsgAndDie(&outfile) }
+        }
+
+        if ocount != 0 {
+            if writeAndStats(&obuf, ocount, obs, &outfile) { ok = false }
+        }
+    }
+    if ok {
+        if sys.close(IFD) < 0 { bb.perrorMsgAndDie(&infile) }
+        if sys.close(OFD) < 0 { bb.perrorMsgAndDie(&outfile) }
+        exitcode = 0
+    }
+    // out_status:
+    if FLAGS & FLAG_STATUS_NONE == 0 { ddOutputStatus(i32(0)) }
+    return exitcode
+}
