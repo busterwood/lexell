@@ -1,0 +1,1273 @@
+// ash_builtins: the builtin commands of ash.c (cd, pwd, hash, type, command, set, shift, export,
+// readonly, unset, trap, read, getopts, let, umask, ulimit, exit, eval, ., exec, return, break,
+// continue, local, alias, unalias, help, history, times, true, false) and the dispatch table
+// that connects them to evalbltin. echo, printf, test, jobs, fg, bg, wait and kill are the
+// ported applets' mains and the job control routines.
+
+import "../libbb/bb"
+import "../libbb/endofname" as ct
+import "../libbb/errnoset"
+import "../libbb/parse_mode" as pm
+import "../libbb/sys"
+import "../libbb/u_signal_names" as sig
+import "../coreutils/echo" as echoApplet
+import "../coreutils/printf" as printfApplet
+import "../coreutils/test" as testApplet
+import "./ash_core" as core
+import "./ash_exec" as exec
+import "./ash_expand" as expand
+import "./ash_jobs" as jobs
+import "./ash_parse" as parse
+import "./shell_common" as sc
+
+extern "c" fn cTimes(buf: mut &[int]): int as "times"
+
+const CD_PHYSICAL: int = 1
+const CD_PRINT: int = 2
+
+// ---------------------------------------------------------------- small helpers
+
+fn argsFrom(sh: &core.Sh, argv: &[]str): []str {
+    var r: []str = []
+    var i = sh.argptr
+    while i < len(argv) {
+        append(mut &r, argv[i].clone())
+        i += 1
+    }
+    return r
+}
+
+fn out1(s: &str) { core.out1str(s) }
+
+// ---------------------------------------------------------------- positional parameters
+
+pub fn setparamList(sh: mut &core.Sh, l: []str) {
+    sh.shellparamNparam = len(l)
+    sh.shellparamP = l
+    sh.shellparamOptind = 1
+    sh.shellparamOptoff = -1
+}
+
+fn setparam(sh: mut &core.Sh, argv: &[]str, from: int) {
+    var l: []str = []
+    var i = from
+    while i < len(argv) {
+        append(mut &l, argv[i].clone())
+        i += 1
+    }
+    setparamList(sh, l)
+}
+
+// ---------------------------------------------------------------- shell options
+
+fn plusMinusO(sh: mut &core.Sh, name: Option[str], val: int): int {
+    match &name {
+        Some(nm) {
+            for i in 0..core.NOPTS {
+                if nm == core.OPTNAMES[i] {
+                    sh.optlist[i] = val
+                    return 0
+                }
+            }
+            core.ashMsg(sh, "illegal option " + (if val != 0 { "-" } else { "+" }) + "o " + nm)
+            return 1
+        }
+        None {}
+    }
+    for i in 0..core.NOPTS {
+        if len(core.OPTNAMES[i]) == 0 { continue }
+        if val != 0 {
+            var l = core.OPTNAMES[i].clone()
+            while len(l) < 16 { l += " " }
+            out1(l + (if sh.optlist[i] != 0 { "on" } else { "off" }) + "\n")
+        } else {
+            out1("set " + (if sh.optlist[i] != 0 { "-" } else { "+" }) + "o " + core.OPTNAMES[i] + "\n")
+        }
+    }
+    return 0
+}
+
+fn setoption(sh: mut &core.Sh, flag: int, val: int) {
+    for i in 0..core.NOPTS {
+        if core.optletter(i) == flag && len(core.OPTNAMES[i]) > 0 {
+            sh.optlist[i] = val
+            return
+        }
+    }
+    core.ashMsgAndRaiseError(sh, "illegal option " + (if val != 0 { "-" } else { "+" }) + strFromBytes(&[byte(flag)]))
+}
+
+// Process shell options. sh.argptr is the index of the next argument in argv; it is advanced
+// past the options. startup: we are called to parse command line opts, not "set -opts".
+pub fn options(sh: mut &core.Sh, argv: &[]str, startup: bool, loginSh: mut &bool): int {
+    if startup { sh.minusc = None }
+    while sh.argptr < len(argv) {
+        let p0 = argv[sh.argptr].clone()
+        var c = core.at(&p0, 0)
+        if c != int('-') && c != int('+') { break }
+        var pi = 1
+        sh.argptr += 1
+        var val = 0                       // val = 0 if c == '+'
+        if c == int('-') {
+            val = 1
+            if len(p0) == 1 || p0 == "--" {
+                if !startup {              // we came from setcmd()
+                    // "-" means turn off -x and -v
+                    if len(p0) == 1 {
+                        sh.optlist[core.OPT_X] = 0
+                        sh.optlist[core.OPT_V] = 0
+                    } else if sh.argptr >= len(argv) {
+                        // "--" means reset params
+                        setparam(sh, argv, sh.argptr)
+                    }
+                }
+                break                      // "-" or "--" terminates options
+            }
+        }
+        // first char was + or -
+        while pi < len(p0) {
+            c = int(p0[pi])
+            pi += 1
+            if startup {
+                // bash 3.2 indeed handles -c CMD and +c CMD the same
+                if c == int('c') {
+                    sh.minusc = Some("")     // command is after shell args
+                    sh.optlist[core.OPT_C] = 1
+                    continue
+                }
+                if c == int('s') {            // -s, +s
+                    sh.optlist[core.OPT_S] = 1
+                    continue
+                }
+                if c == int('i') {            // -i, +i
+                    sh.optlist[core.OPT_I] = 1
+                    continue
+                }
+                if c == int('l') {
+                    loginSh = true            // -l or +l == --login
+                    continue
+                }
+                // bash does not accept +-login, we also won't
+                if val != 0 && c == int('-') {            // long options
+                    if p0[pi..] == "login" {
+                        loginSh = true
+                        break
+                    }
+                    core.ashMsgAndRaiseError(sh, "bad option '" + p0[pi - 2..] + "'")
+                }
+            }
+            if c == int('o') {
+                let nxt = if sh.argptr < len(argv) { Some(argv[sh.argptr].clone()) } else { None }
+                if plusMinusO(sh, nxt, val) != 0 {
+                    // it already printed err message
+                    return 1
+                }
+                if sh.argptr < len(argv) { sh.argptr += 1 }
+            } else {
+                setoption(sh, c, val)
+            }
+        }
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------- variables: set, export, ...
+
+fn sortVars(a: []str): []str {
+    // stable merge sort by variable name (vpcmp)
+    var src = a
+    let n = len(src)
+    var width = 1
+    while width < n {
+        var dst: []str = []
+        var i = 0
+        while i < n {
+            let mid = if i + width < n { i + width } else { n }
+            let hi = if i + 2 * width < n { i + 2 * width } else { n }
+            var l = i
+            var r = mid
+            while l < mid && r < hi {
+                if sc.varcmp(&src[l], &src[r]) <= 0 {
+                    append(mut &dst, src[l].clone())
+                    l += 1
+                } else {
+                    append(mut &dst, src[r].clone())
+                    r += 1
+                }
+            }
+            while l < mid {
+                append(mut &dst, src[l].clone())
+                l += 1
+            }
+            while r < hi {
+                append(mut &dst, src[r].clone())
+                r += 1
+            }
+            i += 2 * width
+        }
+        src = dst
+        width *= 2
+    }
+    return src
+}
+
+fn showvars(sh: mut &core.Sh, sepPrefix: &str, on: int, off: int): int {
+    let ep = sortVars(core.listvars(sh, on, off))
+    let sep = if len(sepPrefix) > 0 { " " } else { sepPrefix.clone() }
+    for e in ep {
+        var p = ct.endofname(&e, 0)
+        var q = ""
+        if core.at(&e, p) == int('=') {
+            p += 1
+            q = core.singleQuote(&e[p..])
+        }
+        out1(sepPrefix + sep + e[0..p] + q + "\n")
+    }
+    return 0
+}
+
+fn setcmd(sh: mut &core.Sh, argv: &[]str): int {
+    if len(argv) < 2 { return showvars(sh, "", 0, core.VUNSET) }
+    core.intOff(sh)
+    var dummy = false
+    let retval = options(sh, argv, false, mut &dummy)
+    if retval == 0 {        // if no parse error...
+        exec.optschanged(sh)
+        if sh.argptr < len(argv) { setparam(sh, argv, sh.argptr) }
+    }
+    core.intOn(sh)
+    return retval
+}
+
+fn shiftcmd(sh: mut &core.Sh, argv: &[]str): int {
+    var n = 1
+    if len(argv) > 1 { n = core.number(sh, &argv[1]) }
+    if n > sh.shellparamNparam { return 1 }
+    core.intOff(sh)
+    sh.shellparamNparam -= n
+    var l: []str = []
+    var i = n
+    while i < len(sh.shellparamP) {
+        append(mut &l, sh.shellparamP[i].clone())
+        i += 1
+    }
+    sh.shellparamP = l
+    sh.shellparamOptind = 1
+    sh.shellparamOptoff = -1
+    core.intOn(sh)
+    return 0
+}
+
+fn exportcmd(sh: mut &core.Sh, argv: &[]str): int {
+    // "readonly" in bash accepts, but ignores -n. We do the same.
+    var flagOff = 0
+    while true {
+        let opt = core.nextopt(sh, argv, "np")
+        if opt == 0 { break }
+        if opt == int('n') { flagOff = core.VEXPORT }
+    }
+    var flag = core.VEXPORT
+    if core.at(&argv[0], 0) == int('r') {
+        flag = core.VREADONLY
+        flagOff = 0                // readonly ignores -n
+    }
+    flagOff = ~flagOff
+    if sh.argptr < len(argv) {
+        var i = sh.argptr
+        while i < len(argv) {
+            let name = argv[i].clone()
+            i += 1
+            let eq = core.indexOf(&name, '=')
+            var val: Option[str] = None
+            if eq >= 0 {
+                val = Some(name[eq + 1..].clone())
+            } else {
+                let r = core.findvar(sh, &name)
+                if r.cur >= 0 {
+                    sh.vars[r.cur].flags = (sh.vars[r.cur].flags | flag) & flagOff
+                    continue
+                }
+            }
+            core.setvar(sh, &name, val, flag & flagOff)
+        }
+        return 0
+    }
+    // No arguments. Show the list of exported or readonly vars. -n is ignored.
+    showvars(sh, &argv[0], flag, 0)
+    return 0
+}
+
+// Delete a function if it exists.
+fn unsetfunc(sh: mut &core.Sh, name: &str) {
+    let r = core.cmdlookupPp(sh, name, false)
+    if r.cur >= 0 && sh.cmdents[r.cur].cmdtype == core.CMDFUNCTION { core.deleteCmdEntry(sh, r) }
+}
+
+fn unsetcmd(sh: mut &core.Sh, argv: &[]str): int {
+    var flag = 0
+    while true {
+        let i = core.nextopt(sh, argv, "vf")
+        if i == 0 { break }
+        flag = i
+    }
+    var k = sh.argptr
+    while k < len(argv) {
+        let nm = argv[k].clone()
+        k += 1
+        if flag != int('f') {
+            core.unsetvar(sh, &nm)
+            continue
+        }
+        if flag != int('v') { unsetfunc(sh, &nm) }
+    }
+    return 0
+}
+
+fn localcmd(sh: mut &core.Sh, argv: &[]str): int {
+    if len(sh.localvarStack) == 0 { core.ashMsgAndRaiseError(sh, "not in a function") }
+    var i = sh.argptr
+    while i < len(argv) {
+        exec.mklocal(sh, &argv[i], 0)
+        i += 1
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------- getopts
+
+fn getoptsRun(sh: mut &core.Sh, optstr: &str, optvar: &str, list: &[]str): int {
+    var c = int('?')
+    var done = 0
+    var ind = sh.shellparamOptind
+    let off = sh.shellparamOptoff
+    sh.shellparamOptind = -1
+    var nx = ind - 1                     // optnext
+    var hasP = false
+    var pw = 0
+    var po = 0
+    if !(ind <= 1 || off < 0 || len(list[nx - 1]) < off) {
+        hasP = true
+        pw = nx - 1
+        po = off
+    }
+    var atend = false
+    var atOut = false
+    if !hasP || po >= len(list[pw]) {
+        // Current word is done, advance
+        if nx >= len(list) {
+            atend = true
+        } else {
+            let w = &list[nx]
+            if len(w) < 2 || w[0] != '-' {
+                atend = true
+            } else {
+                hasP = true
+                pw = nx
+                po = 1
+                nx += 1
+                if w[1..] == "-" { atend = true }         // check for "--"
+            }
+        }
+        if atend {
+            core.unsetvar(sh, "OPTARG")
+            hasP = false
+            done = 1
+            atOut = true
+        }
+    }
+    if !atOut {
+        c = int(list[pw][po])
+        po += 1
+        // find c in optstr
+        var q = 0
+        var found = false
+        while true {
+            if q < len(optstr) && int(optstr[q]) == c {
+                found = true
+                break
+            }
+            if q >= len(optstr) { break }
+            q += 1
+            if q < len(optstr) && optstr[q] == ':' { q += 1 }
+        }
+        if !found {
+            // OPTERR is a bashism
+            let cp = core.lookupvar(sh, "OPTERR")
+            var silent = core.at(&optstr, 0) == int(':')
+            match &cp { Some(v) { if v == "0" { silent = true } } None {} }
+            if silent {
+                core.setvar0(sh, "OPTARG", strFromBytes(&[byte(c)]))
+            } else {
+                sys.writeStr(2, "Illegal option -" + strFromBytes(&[byte(c)]) + "\n")
+                core.unsetvar(sh, "OPTARG")
+            }
+            c = int('?')
+            atOut = true
+        }
+        if !atOut {
+            q += 1
+            if core.at(&optstr, q) == int(':') {
+                if po >= len(list[pw]) && !(nx < len(list)) {
+                    // missing argument; p = NULL
+                    hasP = false
+                    let cp = core.lookupvar(sh, "OPTERR")
+                    var silent = core.at(&optstr, 0) == int(':')
+                    match &cp { Some(v) { if v == "0" { silent = true } } None {} }
+                    if silent {
+                        core.setvar0(sh, "OPTARG", strFromBytes(&[byte(c)]))
+                        c = int(':')
+                    } else {
+                        sys.writeStr(2, "No arg for -" + strFromBytes(&[byte(c)]) + " option\n")
+                        core.unsetvar(sh, "OPTARG")
+                        c = int('?')
+                    }
+                } else {
+                    var arg = ""
+                    if po >= len(list[pw]) {
+                        // the argument is the next word
+                        arg = list[nx].clone()
+                        nx += 1
+                    } else {
+                        arg = list[pw][po..].clone()
+                    }
+                    core.setvar0(sh, "OPTARG", &arg)
+                    hasP = false
+                }
+            } else {
+                core.setvar0(sh, "OPTARG", "")
+            }
+        }
+    }
+    // out:
+    ind = nx + 1
+    core.setvar(sh, "OPTIND", Some(ind.toStr()), core.VNOFUNC)
+    core.setvar0(sh, optvar, strFromBytes(&[byte(c)]))
+    sh.shellparamOptoff = if hasP { po } else { -1 }
+    sh.shellparamOptind = ind
+    return done
+}
+
+fn getoptscmd(sh: mut &core.Sh, argv: &[]str): int {
+    if len(argv) < 3 { core.ashMsgAndRaiseError(sh, "usage: getopts optstring var [arg]") }
+    var optbase: []str = []
+    if len(argv) == 3 {
+        optbase = sh.shellparamP.clone()
+        if sh.shellparamOptind < 0 || sh.shellparamOptind > sh.shellparamNparam + 1 {
+            sh.shellparamOptind = 1
+            sh.shellparamOptoff = -1
+        }
+    } else {
+        for i in 3..len(argv) { append(mut &optbase, argv[i].clone()) }
+        if sh.shellparamOptind < 0 || sh.shellparamOptind > len(argv) - 2 {
+            sh.shellparamOptind = 1
+            sh.shellparamOptoff = -1
+        }
+    }
+    return getoptsRun(sh, &argv[1], &argv[2], &optbase)
+}
+
+// ---------------------------------------------------------------- cd and pwd
+
+fn cdopt(sh: mut &core.Sh, argv: &[]str): int {
+    var flags = 0
+    var j = int('L')
+    while true {
+        let i = core.nextopt(sh, argv, "LP")
+        if i == 0 { break }
+        if i != j {
+            flags = flags ^ CD_PHYSICAL
+            j = i
+        }
+    }
+    return flags
+}
+
+// Update curdir (the name of the current directory) in response to a cd command.
+fn updatepwd(sh: &core.Sh, dir: &str): Option[str] {
+    var nw: []byte = []
+    var comp = ""
+    var lim = 1
+    if core.at(dir, 0) != int('/') {
+        if len(sh.curdir) == 0 { return None }
+        for b in sh.curdir.bytes() { append(mut &nw, b) }
+        comp = dir.clone()
+        if nw[len(nw) - 1] != '/' { append(mut &nw, byte('/')) }
+        if len(nw) > lim && nw[lim] == '/' { lim += 1 }
+    } else {
+        append(mut &nw, byte('/'))
+        comp = dir[1..].clone()
+        if core.at(dir, 1) == int('/') && core.at(dir, 2) != int('/') {
+            append(mut &nw, byte('/'))
+            comp = dir[2..].clone()
+            lim += 1
+        }
+    }
+    // strtok_r(comp, "/")
+    var i = 0
+    while i < len(comp) {
+        while i < len(comp) && comp[i] == '/' { i += 1 }
+        if i >= len(comp) { break }
+        var j = i
+        while j < len(comp) && comp[j] != '/' { j += 1 }
+        let p = comp[i..j].clone()
+        i = j
+        var skip = false
+        if p[0] == '.' {
+            if p == ".." {
+                while len(nw) > lim {
+                    pop(mut &nw)
+                    if nw[len(nw) - 1] == '/' { break }
+                }
+                skip = true
+            } else if len(p) == 1 {
+                skip = true
+            }
+        }
+        if !skip {
+            for b in p.bytes() { append(mut &nw, b) }
+            append(mut &nw, byte('/'))
+        }
+    }
+    if len(nw) > lim { pop(mut &nw) }
+    return Some(strFromBytes(&nw))
+}
+
+fn getpwd(): str {
+    match sys.getcwd() {
+        Some(d) { return d }
+        None { return "" }
+    }
+}
+
+// setpwd: valIsCur means val is curdir itself (the C code compares the pointers).
+pub fn setpwd(sh: mut &core.Sh, val: Option[str], valIsCur: bool, setold: bool) {
+    let oldcur = sh.curdir.clone()
+    var dir = oldcur.clone()
+    if setold { core.setvar(sh, "OLDPWD", Some(oldcur.clone()), core.VEXPORT) }
+    core.intOff(sh)
+    sh.physdir = ""
+    if valIsCur || val.isNone() {
+        let s = getpwd()
+        sh.physdir = s.clone()
+        if val.isNone() { dir = s }
+    } else {
+        match &val {
+            Some(v) { dir = v.clone() }
+            None {}
+        }
+    }
+    sh.curdir = dir.clone()
+    core.intOn(sh)
+    core.setvar(sh, "PWD", Some(dir), core.VEXPORT)
+}
+
+// Actually do the chdir. We also call hashcd to let other routines know that the current
+// directory has changed.
+fn docd(sh: mut &core.Sh, dest0: &str, flags: int): int {
+    var dest = dest0.clone()
+    var dir: Option[str] = None
+    core.intOff(sh)
+    if (flags & CD_PHYSICAL) == 0 {
+        dir = updatepwd(sh, &dest)
+        match &dir { Some(d) { dest = d.clone() } None {} }
+    }
+    let err = sys.chdir(&dest)
+    if err == 0 {
+        setpwd(sh, dir, false, true)
+        core.hashcd(sh)
+    }
+    core.intOn(sh)
+    return err
+}
+
+fn cdcmd(sh: mut &core.Sh, argv: &[]str): int {
+    var flags = cdopt(sh, argv)
+    var dest: Option[str] = None
+    if sh.argptr < len(argv) {
+        dest = Some(argv[sh.argptr].clone())
+        if argv[sh.argptr] == "-" {
+            dest = core.bltinlookup(sh, "OLDPWD")
+            flags = flags | CD_PRINT
+        }
+    } else {
+        dest = core.bltinlookup(sh, "HOME")
+    }
+    var d = match &dest { Some(x) { x.clone() } None { "" } }
+    var step6 = false
+    if core.at(&d, 0) == int('/') {
+        step6 = true
+    } else if core.at(&d, 0) == int('.') {
+        var c = core.at(&d, 1)
+        while true {
+            if c == 0 || c == int('/') {
+                step6 = true
+                break
+            } else if c == int('.') {
+                c = core.at(&d, 2)
+                if c != int('.') { continue }
+                break
+            }
+            break
+        }
+    }
+    if !step6 {
+        if len(d) == 0 { d = "." }
+        let path = core.bltinlookup(sh, "CDPATH")
+        match &path {
+            Some(pv) {
+                var it = core.newPathIter(pv)
+                while true {
+                    let startPos = it.pos
+                    let p = match core.padvanceMagic(sh, mut &it, &d, 0) {
+                        Some(x) { x }
+                        None { break }
+                    }
+                    let c = core.at(pv, startPos)
+                    match sys.stat(&p) {
+                        Some(st) {
+                            if st.isDir() {
+                                if c != 0 && c != int(':') { flags = flags | CD_PRINT }
+                                if docd(sh, &p, flags) == 0 {
+                                    if (flags & CD_PRINT) != 0 { out1(sh.curdir + "\n") }
+                                    return 0
+                                }
+                                core.ashMsgAndRaisePerror(sh, "can't cd to " + d)
+                            }
+                        }
+                        None {}
+                    }
+                }
+            }
+            None {}
+        }
+    }
+    // step6:
+    if docd(sh, &d, flags) == 0 {
+        if (flags & CD_PRINT) != 0 { out1(sh.curdir + "\n") }
+        return 0
+    }
+    core.ashMsgAndRaisePerror(sh, "can't cd to " + d)
+}
+
+fn pwdcmd(sh: mut &core.Sh, argv: &[]str): int {
+    var dir = sh.curdir.clone()
+    let flags = cdopt(sh, argv)
+    if flags != 0 {
+        if len(sh.physdir) == 0 { setpwd(sh, Some(dir.clone()), true, false) }
+        dir = sh.physdir.clone()
+    }
+    out1(dir + "\n")
+    return 0
+}
+
+// ---------------------------------------------------------------- hash, type, command
+
+fn printentry(sh: mut &core.Sh, cmdp: int) {
+    var idx = sh.cmdents[cmdp].index
+    let name = sh.cmdents[cmdp].name.clone()
+    var it = core.newPathIter(core.pathval(sh))
+    var res = ""
+    while true {
+        match core.padvance(sh, mut &it, &name) {
+            Some(x) { res = x }
+            None {}
+        }
+        idx -= 1
+        if idx < 0 { break }
+    }
+    out1(res + (if sh.cmdents[cmdp].rehash != 0 { "*" } else { "" }) + "\n")
+}
+
+fn hashcmd(sh: mut &core.Sh, argv: &[]str): int {
+    if core.nextopt(sh, argv, "r") != 0 {
+        core.clearcmdentry(sh)
+        return 0
+    }
+    if sh.argptr >= len(argv) {
+        for b in 0..core.CMDTABLESIZE {
+            var cur = sh.cmdtable[b]
+            while cur >= 0 {
+                if sh.cmdents[cur].cmdtype == core.CMDNORMAL { printentry(sh, cur) }
+                cur = sh.cmdents[cur].next
+            }
+        }
+        return 0
+    }
+    var c = 0
+    while sh.argptr < len(argv) {
+        let name = argv[sh.argptr].clone()
+        let r = core.cmdlookupPp(sh, &name, false)
+        if r.cur >= 0 {
+            let ent = &sh.cmdents[r.cur]
+            if ent.cmdtype == core.CMDNORMAL || (ent.cmdtype == core.CMDBUILTIN && !core.isBuiltinRegular(ent.index) && sh.builtinloc > 0) {
+                core.deleteCmdEntry(sh, r)
+            }
+        }
+        var entry = exec.newEntry()
+        exec.findCommand(sh, &name, exec.DO_ERR, None, mut &entry)
+        if entry.cmdtype == core.CMDUNKNOWN { c = 1 }
+        sh.argptr += 1
+    }
+    return c
+}
+
+// Locate and print what a word is...
+fn describeCommand(sh: mut &core.Sh, command: &str, path: Option[str], verbose: bool): int {
+    if verbose { out1(command) }
+    // First look at the keywords
+    if parse.findkwd(command) >= 0 {
+        out1(if verbose { " is a shell keyword" } else { command })
+    } else {
+        // Then look at the aliases
+        let ap = core.lookupalias(sh, command, false)
+        if ap >= 0 {
+            if !verbose {
+                out1("alias ")
+                core.printalias(sh, ap)
+                return 0
+            }
+            out1(" is an alias for " + sh.aliases[ap].val)
+        } else {
+            // Brute force
+            let pathStr = match &path { Some(p) { p.clone() } None { core.pathval(sh) } }
+            var entry = exec.newEntry()
+            exec.findCommand(sh, command, exec.DO_ABS, path, mut &entry)
+            if entry.cmdtype == core.CMDNORMAL {
+                var j = entry.index
+                var p = command.clone()
+                if j >= 0 {
+                    var it = core.newPathIter(pathStr)
+                    while true {
+                        match core.padvance(sh, mut &it, command) {
+                            Some(x) { p = x }
+                            None {}
+                        }
+                        j -= 1
+                        if j < 0 { break }
+                    }
+                }
+                if verbose { out1(" is " + p) } else { out1(p) }
+            } else if entry.cmdtype == core.CMDFUNCTION {
+                if verbose { out1(" is a function") } else { out1(command) }
+            } else if entry.cmdtype == core.CMDBUILTIN {
+                if verbose {
+                    out1(" is a " + (if exec.isSpecialB(entry.index) { "special " } else { "" }) + "shell builtin")
+                } else {
+                    out1(command)
+                }
+            } else {
+                if verbose { out1(": not found\n") }
+                return 127
+            }
+        }
+    }
+    out1("\n")
+    return 0
+}
+
+fn typecmd(sh: mut &core.Sh, argv: &[]str): int {
+    var i = 1
+    var err = 0
+    var verbose = true
+    // type -p ... ? (we don't bother checking for 'p')
+    if len(argv) > 1 && core.at(&argv[1], 0) == int('-') {
+        i += 1
+        verbose = false
+    }
+    while i < len(argv) {
+        err = err | describeCommand(sh, &argv[i], None, verbose)
+        i += 1
+    }
+    return err
+}
+
+fn commandcmd(sh: mut &core.Sh, argv: &[]str): int {
+    var verify = false
+    var path: Option[str] = None
+    while true {
+        let c = core.nextopt(sh, argv, "pvV")
+        if c == 0 { break }
+        if c == int('V') {
+            verify = true
+        } else if c != int('v') {
+            path = Some(exec.DEFAULT_PATH.clone())
+        }
+    }
+    // Mimic bash: just "command -v" doesn't complain, it's a nop
+    if sh.argptr < len(argv) { return describeCommand(sh, &argv[sh.argptr], path, verify) }
+    return 0
+}
+
+// ---------------------------------------------------------------- flow control
+
+fn breakcmd(sh: mut &core.Sh, argv: &[]str): int {
+    var n = 1
+    if len(argv) > 1 { n = core.number(sh, &argv[1]) }
+    if n <= 0 { core.ashMsgAndRaiseError(sh, core.msgIllnum(&argv[1])) }
+    if n > sh.loopnest { n = sh.loopnest }
+    if n > 0 {
+        sh.evalskip = if core.at(&argv[0], 0) == int('c') { core.SKIPCONT } else { core.SKIPBREAK }
+        sh.skipcount = n
+    }
+    return 0
+}
+
+fn returncmd(sh: mut &core.Sh, argv: &[]str): int {
+    var skip = 0
+    var status = 0
+    // If called outside a function, do what ksh does; skip the rest of the file.
+    if len(argv) > 1 {
+        skip = core.SKIPFUNC
+        status = core.number(sh, &argv[1])
+    } else {
+        skip = core.SKIPFUNCDEF
+        status = sh.exitstatus
+    }
+    sh.evalskip = skip
+    return status
+}
+
+fn exitcmd(sh: mut &core.Sh, argv: &[]str): int {
+    if jobs.stoppedjobs(sh) != 0 { return 0 }
+    if len(argv) > 1 { sh.savestatus = core.number(sh, &argv[1]) }
+    core.raiseException(sh, core.EXEXIT)
+}
+
+fn execcmd(sh: mut &core.Sh, argv: &[]str): int {
+    var hasA = false
+    sh.optionarg = ""
+    while core.nextopt(sh, argv, "a:") != 0 {
+        // nextopt() sets optionarg to "-a ARGV0"
+        hasA = true
+    }
+    var av = argsFrom(sh, argv)
+    if len(av) > 0 {
+        sh.optlist[core.OPT_I] = 0               // exit on error
+        sh.optlist[core.OPT_M] = 0
+        exec.optschanged(sh)
+        // We should set up signals for "exec CMD" the same way as for "CMD" without "exec".
+        sh.shlvl += 1
+        core.setsignal(sh, sys.SIGQUIT)
+        let prog = av[0].clone()
+        if hasA { av[0] = sh.optionarg.clone() }
+        exec.shellexec(sh, &prog, &av, &core.pathval(sh), 0)
+    }
+    return 0
+}
+
+// Take commands from a file. To be compatible we should do a path search for the file, which
+// is necessary to find sub-commands.
+fn findDotFile(sh: mut &core.Sh, basename: &str): str {
+    // don't try this for absolute or relative paths
+    if core.indexOf(basename, '/') >= 0 { return basename.clone() }
+    var it = core.newPathIter(core.pathval(sh))
+    while true {
+        match core.padvance(sh, mut &it, basename) {
+            None { break }
+            Some(fullname) {
+                var okOpt = true
+                match &sh.pathopt {
+                    Some(o) { okOpt = core.at(o, 0) == int('f') }
+                    None {}
+                }
+                if okOpt {
+                    match sys.stat(&fullname) {
+                        Some(st) { if st.isReg() { return fullname } }
+                        None {}
+                    }
+                }
+            }
+        }
+    }
+    // not found in PATH
+    core.ashMsgAndRaiseError(sh, basename + ": not found")
+}
+
+fn dotcmd(sh: mut &core.Sh, argv: &[]str): int {
+    // "false; . empty_file; echo $?" should print 0, not 1:
+    var status = 0
+    core.nextopt(sh, argv, "")           // handle possible "--"
+    if sh.argptr >= len(argv) {
+        // bash says: "bash: .: filename argument required"
+        return 2                         // bash compat
+    }
+    // This aborts if file isn't found, which is POSIXly correct.
+    let fullname = findDotFile(sh, &argv[sh.argptr])
+    let hasArgs = sh.argptr + 1 < len(argv)
+    var saveP: []str = []
+    var saveN = 0
+    if hasArgs {
+        // ". FILE ARGS", and ARGS are not empty
+        saveN = sh.shellparamNparam
+        saveP = replace(mut &sh.shellparamP, [])
+        var np: []str = []
+        for i in sh.argptr + 1..len(argv) { append(mut &np, argv[i].clone()) }
+        sh.shellparamNparam = len(np)
+        sh.shellparamP = np
+    }
+    // This aborts if file can't be opened, which is POSIXly correct.
+    parse.setinputfile(sh, &fullname, parse.INPUT_PUSH_FILE)
+    sh.commandname = Some(fullname)
+    status = exec.cmdloop(sh, false)
+    parse.popfile(sh)
+    if hasArgs {
+        sh.shellparamNparam = saveN
+        sh.shellparamP = saveP
+    }
+    return status
+}
+
+fn evalcmd(sh: mut &core.Sh, argv: &[]str, flags: int): int {
+    if len(argv) > 1 {
+        var p = argv[1].clone()
+        for i in 2..len(argv) { p += " " + argv[i] }
+        return exec.evalstring(sh, &p, flags & core.EV_TESTED)
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------- trap
+
+fn trapcmd(sh: mut &core.Sh, argv: &[]str): int {
+    core.nextopt(sh, argv, "")
+    var ap = sh.argptr
+    if ap >= len(argv) {
+        for signo in 0..core.NSIG + 1 {
+            var tr: Option[str] = None
+            match &sh.trapSaved {
+                Some(ts) { tr = ts[signo].clone() }
+                None { tr = sh.trap[signo].clone() }
+            }
+            match &tr {
+                Some(t) {
+                    // note: bash adds "SIG", but only if invoked as "bash". We are printing
+                    // short names:
+                    out1("trap -- " + core.singleQuote(t) + " " + (if signo == core.NSIG { "ERR" } else { sig.getSigname(signo) }) + "\n")
+                }
+                None {}
+            }
+        }
+        return 0
+    }
+    // "trap NUM [sig2]..." is the same as "trap - NUM [sig2]...": NUM is signal no, not an action.
+    var action: Option[str] = None
+    if ap + 1 < len(argv) && !core.isNumber(&argv[ap]) {
+        action = Some(argv[ap].clone())
+        ap += 1
+    }
+    var exitcode = 0
+    while ap < len(argv) {
+        let nm = argv[ap].clone()
+        ap += 1
+        let signo = if nm == "ERR" { core.NSIG } else { sig.getSignum(&nm) }
+        if signo < 0 {
+            // Mimic bash message exactly
+            core.ashMsg(sh, nm + ": invalid signal specification")
+            exitcode = 1
+            continue
+        }
+        core.intOff(sh)
+        var act: Option[str] = None
+        match &action {
+            Some(a) {
+                if a != "-" {
+                    if len(a) > 0 { sh.mayHaveTraps = 1 }      // not NULL and not "" and not "-"
+                    act = Some(a.clone())
+                }
+            }
+            None {}
+        }
+        core.setTrapSet(signo, act.isSome())
+        sh.trap[signo] = act
+        if signo != 0 && signo < core.NSIG { core.setsignal(sh, signo) }
+        core.intOn(sh)
+    }
+    return exitcode
+}
+
+// ---------------------------------------------------------------- help, history, times, let
+
+fn helpcmd(sh: mut &core.Sh, argv: &[]str): int {
+    out1("Built-in commands:\n------------------\n")
+    var col = 0
+    for nm in core.BLTN_NAMES {
+        let piece = (if col == 0 { "\t" } else { " " }) + nm
+        out1(piece)
+        col += len(piece)
+        if col > 60 {
+            out1("\n")
+            col = 0
+        }
+    }
+    out1("\n")
+    core.flushStdoutStderr()
+    return 0
+}
+
+fn historycmd(sh: mut &core.Sh, argv: &[]str): int {
+    return 0
+}
+
+fn timescmd(sh: mut &core.Sh, argv: &[]str): int {
+    let clkTck = sys.sysconf(sys.SC_CLK_TCK)
+    var buf: []int = [0, 0, 0, 0]
+    cTimes(mut &buf)
+    // utime, stime, cutime, cstime; separators ' ', '\n', ' ', '\n'
+    let seps = [" ", "\n", " ", "\n"]
+    var o = ""
+    for i in 0..4 {
+        let t = buf[i]
+        let sec = t / clkTck
+        let frac = t % clkTck
+        var ms = ((frac * 1000) / clkTck).toStr()
+        while len(ms) < 3 { ms = "0" + ms }
+        o += (sec / 60).toStr() + "m" + (sec % 60).toStr() + "." + ms + "s" + seps[i]
+    }
+    out1(o)
+    return 0
+}
+
+fn letcmd(sh: mut &core.Sh, argv: &[]str): int {
+    if len(argv) < 2 { core.ashMsgAndRaiseError(sh, "expression expected") }
+    var i = 0
+    for k in 1..len(argv) { i = expand.ashArith(sh, &argv[k]) }
+    return if i == 0 { 1 } else { 0 }
+}
+
+// ---------------------------------------------------------------- read, umask, ulimit
+
+fn readcmd(sh: mut &core.Sh, argv: &[]str): int {
+    var params = sc.ReadParams{readFlags: 0, argv: [], ifs: None, optN: None, optP: None, optT: None,
+        optU: None, optD: None}
+    while true {
+        let i = core.nextopt(sh, argv, "p:u:rt:n:sd:")
+        if i == 0 { break }
+        if i == int('p') {
+            params.optP = Some(sh.optionarg.clone())
+        } else if i == int('n') {
+            params.optN = Some(sh.optionarg.clone())
+        } else if i == int('s') {
+            params.readFlags = params.readFlags | sc.BUILTIN_READ_SILENT
+        } else if i == int('t') {
+            params.optT = Some(sh.optionarg.clone())
+        } else if i == int('r') {
+            params.readFlags = params.readFlags | sc.BUILTIN_READ_RAW
+        } else if i == int('u') {
+            params.optU = Some(sh.optionarg.clone())
+        } else if i == int('d') {
+            params.optD = Some(sh.optionarg.clone())
+        }
+    }
+    params.argv = argsFrom(sh, argv)
+    params.ifs = core.bltinlookup(sh, "IFS")           // can be NULL
+    while true {
+        // "read -s" needs to save/restore termios, can't allow ^C to jump out of it.
+        core.intOff(sh)
+        let r = sc.shellBuiltinRead(&params, fn(name: &str, v: &str) { core.setvar0(sh, name, v) })
+        core.intOn(sh)               // here non-blocked SIGINT will longjmp
+        if len(r.msg) == 0 && r.code == 1 && r.err == sys.EINTR {
+            // To get SIGCHLD: sleep 1 & read x; echo $x. Correct behavior is to not exit "read"
+            exec.dotrap(sh)
+            continue
+        }
+        if len(r.msg) == 0 && r.code == 2 {
+            // -t SEC timeout? The actual value observed with bash 5.2.15:
+            return 128 + sys.SIGALRM
+        }
+        if len(r.msg) > 0 { core.ashMsgAndRaiseError(sh, r.msg) }
+        return r.code
+    }
+    return 0
+}
+
+fn umaskcmd(sh: mut &core.Sh, argv: &[]str): int {
+    var symbolic = false
+    while core.nextopt(sh, argv, "S") != 0 { symbolic = true }
+    core.intOff(sh)
+    var mask = sys.umask(0)
+    sys.umask(mask)
+    core.intOn(sh)
+    if sh.argptr >= len(argv) {
+        if symbolic {
+            let permuser = "ogu"
+            var buf = ""
+            var i = 2
+            while true {
+                buf += "," + strFromBytes(&[permuser[i]]) + "="
+                // mask is 0..0uuugggooo. i=2 selects uuu bits
+                if (mask & 256) == 0 { buf += "r" }
+                if (mask & 128) == 0 { buf += "w" }
+                if (mask & 64) == 0 { buf += "x" }
+                mask = mask << 3
+                i -= 1
+                if i < 0 { break }
+            }
+            out1(buf[1..] + "\n")
+        } else {
+            var o = (mask & 4095).toStr()
+            // %04o
+            var oct = ""
+            var m = mask
+            if m == 0 { oct = "0" }
+            while m > 0 {
+                oct = strFromBytes(&[byte(48 + (m & 7))]) + oct
+                m = m >> 3
+            }
+            while len(oct) < 4 { oct = "0" + oct }
+            o = oct
+            out1(o + "\n")
+        }
+    } else {
+        let modestr = argv[sh.argptr].clone()
+        let isNum = len(modestr) > 0 && modestr[0] >= '0' && modestr[0] <= '9'
+        // numeric umasks are taken as-is; symbolic umasks are inverted: "umask a=rx" calls umask(222)
+        if !isNum { mask = mask ^ 511 }
+        mask = pm.parseMode(&modestr, mask)
+        if mask < 0 || mask > 511 { core.ashMsgAndRaiseError(sh, "illegal mode: " + modestr) }
+        if !isNum { mask = mask ^ 511 }
+        sys.umask(mask)
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------- alias, unalias
+
+fn aliascmd(sh: mut &core.Sh, argv: &[]str): int {
+    var ret = 0
+    if len(argv) < 2 {
+        for i in 0..core.ATABSIZE {
+            var ap = sh.atab[i]
+            while ap >= 0 {
+                core.printalias(sh, ap)
+                ap = sh.aliases[ap].next
+            }
+        }
+        return 0
+    }
+    for k in 1..len(argv) {
+        let n = argv[k].clone()
+        var eq = -1
+        var j = 1
+        while j < len(n) {
+            if n[j] == '=' {
+                eq = j
+                break
+            }
+            j += 1
+        }
+        if eq < 0 {          // n+1: funny ksh stuff
+            let ap = core.lookupalias(sh, &n, false)
+            if ap < 0 {
+                core.flushStdoutStderr()
+                sys.writeStr(2, "alias: " + n + " not found\n")
+                ret = 1
+            } else {
+                core.printalias(sh, ap)
+            }
+        } else {
+            core.setalias(sh, &n[0..eq], &n[eq + 1..])
+        }
+    }
+    return ret
+}
+
+fn unaliascmd(sh: mut &core.Sh, argv: &[]str): int {
+    while core.nextopt(sh, argv, "a") != 0 {
+        core.rmaliases(sh)
+        return 0
+    }
+    var i = 0
+    var k = sh.argptr
+    while k < len(argv) {
+        let nm = argv[k].clone()
+        if core.unalias(sh, &nm) != 0 {
+            core.flushStdoutStderr()
+            sys.writeStr(2, "unalias: " + nm + " not found\n")
+            i = 1
+        }
+        k += 1
+        sh.argptr = k
+    }
+    return i
+}
+
+// ---------------------------------------------------------------- the dispatch table
+
+// The indices of core.BLTN_NAMES.
+const B_ALIAS: int = 4
+const B_BG: int = 5
+const B_BREAK: int = 6
+const B_CD: int = 7
+const B_CONTINUE: int = 9
+const B_ECHO: int = 10
+const B_EXIT: int = 13
+const B_EXPORT: int = 14
+const B_FALSE: int = 15
+const B_FG: int = 16
+const B_GETOPTS: int = 17
+const B_HASH: int = 18
+const B_HELP: int = 19
+const B_HISTORY: int = 20
+const B_JOBS: int = 21
+const B_KILL: int = 22
+const B_LET: int = 23
+const B_LOCAL: int = 24
+const B_PRINTF: int = 25
+const B_PWD: int = 26
+const B_READ: int = 27
+const B_READONLY: int = 28
+const B_RETURN: int = 29
+const B_SET: int = 30
+const B_SHIFT: int = 31
+const B_SOURCE: int = 32
+const B_TEST: int = 33
+const B_TIMES: int = 34
+const B_TRAP: int = 35
+const B_TRUE: int = 36
+const B_TYPE: int = 37
+const B_ULIMIT: int = 38
+const B_UMASK: int = 39
+const B_UNALIAS: int = 40
+const B_UNSET: int = 41
+const B_WAIT: int = 42
+
+pub fn callBuiltin(sh: mut &core.Sh, idx: int, argv: &[]str, flags: int): int {
+    if idx == exec.NULL_BLTIN { return sh.backExitstatus }       // bltincmd: preserve exitstatus
+    if idx == core.B_DOT || idx == B_SOURCE { return dotcmd(sh, argv) }
+    if idx == core.B_COLON || idx == B_TRUE { return 0 }
+    if idx == B_FALSE { return 1 }
+    if idx == 2 || idx == 3 || idx == B_TEST { return testApplet.main(argv.clone()) }
+    if idx == B_ALIAS { return aliascmd(sh, argv) }
+    if idx == B_BG || idx == B_FG { return jobs.fgBgcmd(sh, argv) }
+    if idx == B_BREAK || idx == B_CONTINUE { return breakcmd(sh, argv) }
+    if idx == B_CD { return cdcmd(sh, argv) }
+    if idx == core.B_COMMAND { return commandcmd(sh, argv) }
+    if idx == B_ECHO { return echoApplet.main(argv.clone()) }
+    if idx == core.B_EVAL { return evalcmd(sh, argv, flags) }
+    if idx == core.B_EXEC { return execcmd(sh, argv) }
+    if idx == B_EXIT { return exitcmd(sh, argv) }
+    if idx == B_EXPORT || idx == B_READONLY { return exportcmd(sh, argv) }
+    if idx == B_GETOPTS { return getoptscmd(sh, argv) }
+    if idx == B_HASH { return hashcmd(sh, argv) }
+    if idx == B_HELP { return helpcmd(sh, argv) }
+    if idx == B_HISTORY { return historycmd(sh, argv) }
+    if idx == B_JOBS { return jobs.jobscmd(sh, argv) }
+    if idx == B_KILL { return jobs.killcmd(sh, argv) }
+    if idx == B_LET { return letcmd(sh, argv) }
+    if idx == B_LOCAL { return localcmd(sh, argv) }
+    if idx == B_PRINTF { return printfApplet.main(argv.clone()) }
+    if idx == B_PWD { return pwdcmd(sh, argv) }
+    if idx == B_READ { return readcmd(sh, argv) }
+    if idx == B_RETURN { return returncmd(sh, argv) }
+    if idx == B_SET { return setcmd(sh, argv) }
+    if idx == B_SHIFT { return shiftcmd(sh, argv) }
+    if idx == B_TIMES { return timescmd(sh, argv) }
+    if idx == B_TRAP { return trapcmd(sh, argv) }
+    if idx == B_TYPE { return typecmd(sh, argv) }
+    if idx == B_ULIMIT { return sc.shellBuiltinUlimit(argv) }
+    if idx == B_UMASK { return umaskcmd(sh, argv) }
+    if idx == B_UNALIAS { return unaliascmd(sh, argv) }
+    if idx == B_UNSET { return unsetcmd(sh, argv) }
+    if idx == B_WAIT { return jobs.waitcmd(sh, argv) }
+    return 0
+}
