@@ -205,7 +205,9 @@ clean() { rm -rf */supervise */log/supervise *.err; }
 mksvc s 'echo start >> out; exec sleep 30'
 start s
 wf "[ -s s/out ]"; sleep 0.2
-sv t s; sleep 1.5; cat s/out
+# runsv sleeps 1 s before a restart when the run lasted less than a (wall-clock) second: kill
+# the second run more than a second after it started, so neither side sleeps
+sv t s; wf '[ "$(wc -l < s/out)" -ge 2 ]'; sleep 1.1; cat s/out
 sv k s; sleep 0.3; sv status s | nm
 sv x s; wait $RP; clean
 

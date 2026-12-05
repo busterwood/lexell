@@ -65,7 +65,7 @@ if sig != 0 { resetTerm(&g); bb.killMyselfWithSig(sig) }   // sig_catcher
 | mkfs.minix | J | ALRM progress | ? | `task.sleep`/deadline |
 | crond | J | HUP SIG_IGN | ? | `task.ignore` |
 | syslogd, klogd, logread | J | INT/TERM/QUIT stop, HUP reopen, record_signo | ? | `cancelOn` + inbox HUP |
-| runsv, runsvdir, svlogd | J | CHLD, TERM, HUP, USR1/2, CONT, ALRM; sig_block | **extern fn handlers** | `adopt` children, inbox, `cancelOn` |
+| runsv, runsvdir, svlogd | J | CHLD, TERM, HUP, USR1/2, CONT, ALRM; sig_block | **done**: children adopted (pidfds in `io.poll`), TERM/HUP/ALRM an inbox read by the poll, `prepareExec` in children | (P) |
 | fsck | J | INT/TERM cancel, USR1 progress | ? | `cancellable` + inbox |
 | less, more | E | WINCH, kill_myself; TSTP | signalDisp + kill self | tty guard, `cancelOn`, inbox WINCH/TSTP |
 | vi | E | INT/TSTP/CONT/WINCH, sigsetjmp | signalDisp | tty guard, inbox, `stopSelf` |
