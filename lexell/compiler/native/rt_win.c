@@ -1496,6 +1496,8 @@ lxl_str rt_float_to_str(double d) {
 
 /* ---- fd / file / env / panic */
 
+static void* rt_fd_any(int64_t fd);   /* the handle behind an fd (a file, a directory or a socket) */
+
 int64_t rt_write_fd(int64_t fd, lxl_str s) {
     if (fd == 1 && !rt_ended) {
         if (rt_olen + (size_t)s.len > sizeof rt_obuf) rt_flush();
@@ -1507,7 +1509,7 @@ int64_t rt_write_fd(int64_t fd, lxl_str s) {
     }
     rt_flush();
     void* h = fd == 1 ? GetStdHandle(STD_OUTPUT_HANDLE) :
-              fd == 2 ? GetStdHandle(STD_ERROR_HANDLE) : (void*)(intptr_t)fd;
+              fd == 2 ? GetStdHandle(STD_ERROR_HANDLE) : rt_fd_any(fd);
     if (!h || h == INVALID_HANDLE) return -1;
     int64_t off = 0;
     while (off < s.len) {
@@ -1917,10 +1919,48 @@ char* strdup(const char* s) {
 }
 char* strerror(int e) {
     switch (e) {
-    case 2: return (char*)"No such file or directory";
-    case 13: return (char*)"Permission denied";
-    case 22: return (char*)"Invalid argument";
     case 0: return (char*)"Success";
+    case 1: return (char*)"Operation not permitted";
+    case 2: return (char*)"No such file or directory";
+    case 3: return (char*)"No such process";
+    case 4: return (char*)"Interrupted system call";
+    case 5: return (char*)"Input/output error";
+    case 6: return (char*)"No such device or address";
+    case 7: return (char*)"Argument list too long";
+    case 8: return (char*)"Exec format error";
+    case 9: return (char*)"Bad file descriptor";
+    case 10: return (char*)"No child processes";
+    case 11: return (char*)"Resource temporarily unavailable";
+    case 12: return (char*)"Cannot allocate memory";
+    case 13: return (char*)"Permission denied";
+    case 14: return (char*)"Bad address";
+    case 16: return (char*)"Device or resource busy";
+    case 17: return (char*)"File exists";
+    case 18: return (char*)"Invalid cross-device link";
+    case 19: return (char*)"No such device";
+    case 20: return (char*)"Not a directory";
+    case 21: return (char*)"Is a directory";
+    case 22: return (char*)"Invalid argument";
+    case 23: return (char*)"Too many open files in system";
+    case 24: return (char*)"Too many open files";
+    case 28: return (char*)"No space left on device";
+    case 29: return (char*)"Illegal seek";
+    case 30: return (char*)"Read-only file system";
+    case 32: return (char*)"Broken pipe";
+    case 34: return (char*)"Numerical result out of range";
+    case 36: return (char*)"File name too long";
+    case 39: return (char*)"Directory not empty";
+    case 95: return (char*)"Operation not supported";
+    case 98: return (char*)"Address already in use";
+    case 99: return (char*)"Cannot assign requested address";
+    case 100: return (char*)"Network is down";
+    case 101: return (char*)"Network is unreachable";
+    case 103: return (char*)"Software caused connection abort";
+    case 104: return (char*)"Connection reset by peer";
+    case 107: return (char*)"Transport endpoint is not connected";
+    case 110: return (char*)"Connection timed out";
+    case 111: return (char*)"Connection refused";
+    case 113: return (char*)"No route to host";
     default: return (char*)"Unknown error";
     }
 }
@@ -3111,6 +3151,7 @@ DLLIMP int WINAPI DeleteFileW(const uint16_t* p);
 DLLIMP int WINAPI RemoveDirectoryW(const uint16_t* p);
 DLLIMP int WINAPI CreateDirectoryW(const uint16_t* p, void* sa);
 DLLIMP int WINAPI MoveFileExW(const uint16_t* a, const uint16_t* b, uint32_t flags);
+DLLIMP int WINAPI CreateSymbolicLinkW(const uint16_t* link, const uint16_t* target, uint32_t flags);
 DLLIMP int WINAPI FlushFileBuffers(void* h);
 DLLIMP int WINAPI SetFilePointerEx(void* h, int64_t dist, int64_t* pos, uint32_t method);
 DLLIMP int WINAPI SetEndOfFile(void* h);
@@ -3191,8 +3232,13 @@ static void* rt_fdh(int64_t fd) {
     if (fd >= 0 && fd < RT_MAXFD && rt_fds[fd].h && rt_fds[fd].kind == RT_FD_FILE) return rt_fds[fd].h;
     return 0;
 }
+static void* rt_fd_any(int64_t fd) {       /* rt_write_fd writes to a file, a directory's handle is not
+                                              writable, and a socket is a handle as any other */
+    if (fd < 0 || fd >= RT_MAXFD) return 0;
+    return rt_fds[fd].h;
+}
 int64_t lxl_read(int64_t fd, void* b, int64_t n) {
-    void* h = rt_fdh(fd);
+    void* h = fd == 0 ? GetStdHandle(STD_INPUT_HANDLE) : rt_fdh(fd);   /* 0: standard input */
     if (!h) { rt_errno = 9; return -9; }
     uint32_t got = 0;
     if (!ReadFile(h, b, (uint32_t)(n > 0x40000000 ? 0x40000000 : n), &got, 0)) { rt_errno = rt_errno_of(GetLastError()); return -(int64_t)rt_errno; }
@@ -3215,6 +3261,7 @@ int64_t lxllib_write(int64_t fd, const void* buf, int64_t n) {
     return (int64_t)w;
 }
 int64_t lxl_seek(int64_t fd, int64_t off, int64_t whence) {
+    if (fd >= 0 && fd <= 2) { rt_errno = 29; return -29; }   /* ESPIPE: a console or a pipe */
     void* h = rt_fdh(fd);
     if (!h) { rt_errno = 9; return -9; }
     int64_t pos = 0;
@@ -3305,9 +3352,45 @@ int64_t lxllib_stat_into(const char* path, int64_t follow, int64_t* out) {
     out[11] = (int64_t)((size + 511) / 512);
     return 0;
 }
+/* A symbolic link on Windows is a reparse point: FSCTL_GET_REPARSE_POINT reads its data, whose
+   substitute name carries the "\??\" prefix that names the volume. */
+DLLIMP int WINAPI DeviceIoControl(void* h, uint32_t code, void* in, uint32_t inb, void* out, uint32_t outb,
+                                  uint32_t* got, void* ov);
 int64_t lxllib_readlink_into(const char* path, void* buf, int64_t n) {
-    (void)path; (void)buf; (void)n;
-    return -22;                                             /* reparse points: not yet */
+    uint16_t* wp = rt_wpath(path);
+    if (!wp) return -22;
+    void* h = CreateFileW(wp, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0, OPEN_EXISTING,
+                          FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, 0);
+    free(wp);
+    if (h == INVALID_HANDLE) return -(int64_t)rt_errno_of(GetLastError());
+    uint8_t rb[16 * 1024];
+    uint32_t got = 0;
+    int64_t r = -22;
+    if (DeviceIoControl(h, 0x900A8u, 0, 0, rb, sizeof rb, &got, 0) && got >= 24) {
+        uint32_t tag = *(uint32_t*)rb;
+        if (tag == 0xA000000Cu || tag == 0xA0000003u) {
+            const uint16_t* base = (const uint16_t*)(rb + 20);      /* REPARSE_DATA_BUFFER.PathBuffer */
+            /* the print name is the target as the program gave it, which is what readlink means
+               here; the substitute name is the volume's own form ("\\??\Z:\tmp\...") */
+            uint32_t off = *(uint16_t*)(rb + 12), blen = *(uint16_t*)(rb + 14);
+            if (blen == 0) { off = *(uint16_t*)(rb + 8); blen = *(uint16_t*)(rb + 10); }
+            const uint16_t* nm = (const uint16_t*)((const char*)base + off);
+            int nchars = (int)(blen / 2);
+            if (nchars >= 4 && nm[0] == '\\' && nm[1] == '?' && nm[2] == '?' && nm[3] == '\\') {
+                nm += 4; nchars -= 4;
+            }
+            int len = 0;
+            char* u = w_to_utf8(nm, nchars, &len);
+            if (u) {
+                int64_t k = len < n ? len : n;
+                memcpy(buf, u, (size_t)k);
+                free(u);
+                r = k;
+            }
+        }
+    }
+    CloseHandle(h);
+    return r;
 }
 int64_t lxllib_readlink(const char* path) { (void)path; return -22; }
 char* lxllib_readlink_text(void) { static char e[1]; return e; }
@@ -3324,6 +3407,16 @@ int64_t lxllib_path_op(int64_t op, const char* a, const char* b, int64_t mode) {
         uint16_t* wb = rt_wpath(b);
         if (!wb) r = -22;
         else { if (!MoveFileExW(wa, wb, 1)) r = -(int64_t)rt_errno_of(GetLastError()); free(wb); }
+    } else if (op == 4) {
+        uint16_t* wb = rt_wpath(b);                         /* b is the link, a its target */
+        if (!wb) r = -22;
+        else {
+            /* 0x2: SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, without which only an
+               administrator may make one; a directory's link takes SYMBOLIC_LINK_FLAG_DIRECTORY */
+            if (!CreateSymbolicLinkW(wb, wa, 0x2u) && !CreateSymbolicLinkW(wb, wa, 0x3u))
+                r = -(int64_t)rt_errno_of(GetLastError());
+            free(wb);
+        }
     } else if (op == 5) {
         r = 0;                                              /* the mode is not a Windows notion */
     } else {
@@ -3363,10 +3456,8 @@ int64_t lxllib_dir_read(int64_t fdn, void* buf, int64_t n) {
     int64_t at = 0;
     for (;;) {
         if (at + 300 > n) break;                            /* a name is at most 255 bytes */
-        if (o->wrt) {
-            if (!FindNextFileW(o->h, d)) return at;
-        }
-        o->wrt = 0;
+        if (o->wrt) o->wrt = 0;                         /* the first row: FindFirstFileW filled d */
+        else if (!FindNextFileW(o->h, d)) return at;    /* and no more rows */
         uint32_t attr = *(uint32_t*)d;
         uint64_t size = ((uint64_t)*(uint32_t*)(d + 28) << 32) | *(uint32_t*)(d + 32);
         const uint16_t* wn = (const uint16_t*)(d + 44);
