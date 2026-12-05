@@ -1,0 +1,384 @@
+// libarchive/get_header_tar.c: Licensed under GPLv2 or later. Based on
+// busybox 1.x tar parsing, with FEATURE_TAR_GNU_EXTENSIONS, OLDGNU and OLDSUN
+// compatibility, AUTODETECT and UNAME_GNAME.
+
+import "../../libbb/bb"
+import "../../libbb/sys"
+import "../../libbb/xio"
+import "./bb_archive" as ar
+import "./data_align"
+import "./data_skip"
+import "./open_transformer"
+import "./unsafe_prefix"
+
+// tar_header_t offsets
+const O_NAME: int = 0
+const O_MODE: int = 100
+const O_UID: int = 108
+const O_GID: int = 116
+const O_SIZE: int = 124
+const O_MTIME: int = 136
+const O_CHKSUM: int = 148
+const O_TYPEFLAG: int = 156
+const O_LINKNAME: int = 157
+const O_MAGIC: int = 257
+const O_UNAME: int = 265
+const O_GNAME: int = 297
+const O_DEVMAJOR: int = 329
+const O_DEVMINOR: int = 337
+const O_PREFIX: int = 345
+const O_PADDING: int = 500
+
+fn isAlnumC(c: int): bool {
+    return (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+}
+
+fn isSpace(c: int): bool { return c == 32 || (c >= 9 && c <= 13) }
+
+// getOctal: str[0..len) as a number; strtoull(str, &end, 8) with a NUL
+// behind the field. A field that does not end at NUL or ' ' is accepted when
+// the high bit of its first byte is set (base-256 big-endian, GNU).
+fn getOctal(b: &[byte], at: int, nlen: int): int {
+    let end = at + nlen
+    var p = at
+    while p < end && b[p] != 0 && isSpace(int(b[p])) { p += 1 }
+    var neg = false
+    if p < end && (b[p] == '-' || b[p] == '+') {
+        neg = b[p] == '-'
+        p += 1
+    }
+    var v = 0
+    var q = p
+    while q < end && b[q] >= '0' && b[q] <= '7' {
+        v = (v << 3) + int(b[q] - '0')
+        q += 1
+    }
+    var endp = q
+    if q == p { endp = at }         // no digits: end is the start of the string
+    if neg { v = -v }
+    let ec = if endp < end { int(b[endp]) } else { 0 }
+    if ec != 0 && ec != 32 {
+        var first = int(b[at])
+        if (first & 0x80) == 0 { bb.errorMsgAndDie("corrupted octal value in tar header") }
+        first = (first << 1) & 0xff
+        if first >= 128 { first -= 256 }
+        first = first >> 1                  // int8_t >>= 1: arithmetic
+        v = first
+        var n = nlen
+        var i = at
+        while true {
+            n -= 1
+            if n == 0 { break }
+            i += 1
+            v = (v << 8) + int(b[i])
+        }
+    }
+    return v
+}
+
+fn isPrefixedWith(s: &str, prefix: &str): bool {
+    return len(s) >= len(prefix) && s[0..len(prefix)] == prefix
+}
+
+// concat_path_file for a non-empty path
+fn concatPathFile(path: &str, filename: &str): str {
+    var f = filename
+    while len(f) > 0 && f[0] == '/' { f = f[1..] }
+    var r = path.clone()
+    if r[len(r) - 1] != '/' { r += "/" }
+    return r + f
+}
+
+fn lastCharIsSlash(s: &str): bool { return len(s) > 0 && s[len(s) - 1] == '/' }
+
+// process_pax_hdr: extended headers; only path= and linkpath= of non-global
+// ones are used
+fn processPaxHdr(h: mut &ar.Handle, szIn: int, global: bool) {
+    let blkSz = (szIn + 511) & ~511
+    var buf = ar.xread(h.srcFd, blkSz)
+    h.offset += blkSz
+    // buf[sz] = '\0'
+    var sz = szIn
+    var p = 0
+    var bufEnd = sz                         // the NUL
+    while sz != 0 {
+        // len = bb_strtou(p, &end, 10)
+        let c0 = if p < bufEnd { int(buf[p]) } else { 0 }
+        let isAlnum0 = isAlnumC(c0)
+        if !isAlnum0 {
+            bb.errorMsg("malformed extended header, skipped")
+            break
+        }
+        var e = p
+        var v = 0
+        while e < bufEnd && buf[e] >= '0' && buf[e] <= '9' {
+            v = v * 10 + int(buf[e] - '0')
+            if v > 0xffffffff { v = 0xffffffff }
+            e += 1
+        }
+        let nc = if e < bufEnd { int(buf[e]) } else { 0 }
+        let nextAlnum = isAlnumC(nc)
+        var ok = true
+        if nextAlnum { ok = false; v = 0xffffffff }      // ERANGE
+        if nc == 0 { ok = false }                        // errno stays 0
+        let rlen = v
+        let start = p
+        p += rlen
+        sz -= rlen
+        // (int)(sz|len) < 0 || len == 0 || errno != EINVAL || *end != ' '
+        if sz < 0 || rlen >= 0x80000000 || rlen == 0 || !ok || nc != 32 {
+            bb.errorMsg("malformed extended header, skipped")
+            break
+        }
+        // p[-1] = '\0'; value = end + 1
+        var value = ""
+        var k = e + 1
+        while k < start + rlen - 1 {
+            value.addByte(buf[k])
+            k += 1
+        }
+        if !global {
+            if isPrefixedWith(&value, "path=") {
+                h.tarLongname = Some(value[5..].clone())
+                continue
+            }
+            if isPrefixedWith(&value, "linkpath=") {
+                h.tarLinkname = Some(value[9..].clone())
+                continue
+            }
+        }
+    }
+}
+
+// die_if_bad_fnamesize
+fn dieIfBadFnamesize(sz: int) {
+    if sz < 0 || sz > 0xfff { bb.errorMsgAndDie("corrupted data") }
+}
+
+// get_header_tar: EXIT_SUCCESS (0) for a member (or the first zero block), EXIT_FAILURE (1) at the end
+pub fn getHeaderTar(h: mut &ar.Handle): int {
+    var doAlign = true
+    while true {
+        // again:
+        if doAlign { data_align.dataAlign(h, 512) }
+        doAlign = true
+        // again_after_align:
+        var tar: []byte = array(512, byte(0))
+        var i = sys.fullRead(h.srcFd, mut &tar, 512)
+        if i == 0 {
+            if h.offset == 0 { bb.errorMsg("short read") }
+            return 1
+        }
+        var autodetect = false
+        if i != 512 { autodetect = true }
+        if !autodetect {
+            h.offset += i
+            if tar[O_NAME] == 0 && tar[O_PREFIX] == 0 && h.tarLongname.isNone() {
+                // Two zero blocks mark the end of the archive. We have just
+                // seen the first one.
+                if h.tarEnd {
+                    // Second one: Read away any trailing garbage
+                    while sys.fullRead(h.srcFd, mut &tar, 512) == 512 {}
+                    return 1
+                }
+                h.tarEnd = true
+                return 0
+            }
+            h.tarEnd = false
+
+            // Check header has valid magic, "ustar" is for the proper tar,
+            // five NULs are for the old tar format
+            var magicOk = true
+            for k in 0..5 { if tar[O_MAGIC + k] != "ustar"[k] { magicOk = false } }
+            if !magicOk {
+                magicOk = true
+                for k in 0..5 { if tar[O_MAGIC + k] != 0 { magicOk = false } }
+            }
+            if !magicOk { autodetect = true }
+        }
+        if autodetect {
+            // autodetect: a compressed tar?
+            var okDetect = sys.lseek(h.srcFd, -i, sys.SEEK_CUR) == 0
+            if okDetect && open_transformer.setupUnzipOnFd(h.srcFd, false) != 0 { okDetect = false }
+            if !okDetect { bb.errorMsgAndDie("invalid tar magic") }
+            h.offset = 0
+            doAlign = false
+            continue
+        }
+
+        // Do checksum on headers. The header checksum is calculated by
+        // summing all bytes of the header, treating the checksum field itself
+        // as all blanks.
+        var sumU = 32 * 8
+        var sumS = sumU
+        for k in 0..148 {
+            sumU += int(tar[k])
+            sumS += (if tar[k] >= 128 { int(tar[k]) - 256 } else { int(tar[k]) })
+        }
+        for k in 156..512 {
+            sumU += int(tar[k])
+            sumS += (if tar[k] >= 128 { int(tar[k]) - 256 } else { int(tar[k]) })
+        }
+        var typeflag = int(tar[O_TYPEFLAG])
+        let sum = getOctal(&tar, O_CHKSUM, 8)
+        // that wrote NUL over typeflag in C; typeflag is already saved
+        if sumU != sum && sumS != sum { bb.errorMsgAndDie("invalid tar header checksum") }
+
+        // 0 is reserved for high perf file, treat as regular file
+        if tar[O_DEVMAJOR] != 0 {
+            let minor = getOctal(&tar, O_DEVMINOR, 8) & 0xffffffff
+            let major = getOctal(&tar, O_DEVMAJOR, 8) & 0xffffffff
+            h.fh.device = sys.makedev(major, minor)
+        }
+
+        // 'x' and 'g' are pax headers
+        if typeflag == 0 { typeflag = int('0') }
+        let parseNames = typeflag >= int('0') && typeflag <= int('7')
+
+        h.fh.linkTarget = None
+        if h.tarLinkname.isNone() && parseNames && tar[O_LINKNAME] != 0 {
+            h.fh.linkTarget = Some(ar.cstr(&tar, O_LINKNAME, O_LINKNAME + 100))
+        }
+        h.fh.uname = if tar[O_UNAME] != 0 { Some(ar.cstr(&tar, O_UNAME, O_UNAME + 32)) } else { None }
+        h.fh.gname = if tar[O_GNAME] != 0 { Some(ar.cstr(&tar, O_GNAME, O_GNAME + 32)) } else { None }
+        h.fh.mtime = getOctal(&tar, O_MTIME, 12)
+        h.fh.size = getOctal(&tar, O_SIZE, 12)
+        h.fh.gid = getOctal(&tar, O_GID, 8) & 0xffffffff
+        h.fh.uid = getOctal(&tar, O_UID, 8) & 0xffffffff
+        h.fh.mode = 4095 & getOctal(&tar, O_MODE, 8)
+
+        h.fh.name = None
+        if h.tarLongname.isNone() && parseNames {
+            // tar.mode[0] = '\0': the name ends in the field
+            let nm = ar.cstr(&tar, O_NAME, O_NAME + 100)
+            if tar[O_PREFIX] != 0 {
+                let pre = ar.cstr(&tar, O_PREFIX, O_PREFIX + 155)
+                h.fh.name = Some(concatPathFile(&pre, &nm))
+            } else {
+                h.fh.name = Some(nm)
+            }
+        }
+
+        // Set bits 12-15 of the files mode
+        var skipExtHdr = false
+        var isDirType = false
+        if typeflag == int('1') {
+            // hardlink
+            h.fh.mode = h.fh.mode | sys.S_IFREG
+            h.fh.size = 0
+        } else if typeflag == int('7') || typeflag == int('0') {
+            // OLDGNU compat: a name with a trailing slash is a directory
+            let isDirName = match h.fh.name {
+                Some(n) { lastCharIsSlash(&n) }
+                None { false }
+            }
+            if isDirName {
+                isDirType = true
+            } else {
+                h.fh.mode = h.fh.mode | sys.S_IFREG
+            }
+        } else if typeflag == int('2') {
+            h.fh.mode = h.fh.mode | sys.S_IFLNK
+            h.fh.size = 0
+        } else if typeflag == int('3') {
+            h.fh.mode = h.fh.mode | sys.S_IFCHR
+            h.fh.size = 0
+        } else if typeflag == int('4') {
+            h.fh.mode = h.fh.mode | sys.S_IFBLK
+            h.fh.size = 0
+        } else if typeflag == int('5') {
+            isDirType = true
+        } else if typeflag == int('6') {
+            h.fh.mode = h.fh.mode | sys.S_IFIFO
+            h.fh.size = 0
+        } else if typeflag == int('g') || typeflag == int('x') {
+            // pax extended headers
+            if h.fh.size < 0 || h.fh.size > 0xfffff {
+                skipExtHdr = true
+            } else {
+                processPaxHdr(h, h.fh.size, typeflag == int('g'))
+                doAlign = false
+                continue
+            }
+        } else if typeflag == int('L') {
+            // GNU long name
+            dieIfBadFnamesize(h.fh.size)
+            let nb = ar.xread(h.srcFd, h.fh.size)
+            h.tarLongname = Some(ar.cstr(&nb, 0, h.fh.size))
+            h.offset += h.fh.size
+            continue
+        } else if typeflag == int('K') {
+            // GNU long link name
+            dieIfBadFnamesize(h.fh.size)
+            let nb = ar.xread(h.srcFd, h.fh.size)
+            h.tarLinkname = Some(ar.cstr(&nb, 0, h.fh.size))
+            h.offset += h.fh.size
+            continue
+        } else if typeflag == int('V') {
+            skipExtHdr = true
+        } else {
+            bb.errorMsgAndDie("unknown typeflag: 0x" + ar.toHex(typeflag))
+        }
+        if isDirType {
+            h.fh.mode = h.fh.mode | sys.S_IFDIR
+            h.fh.size = 0
+        }
+        if skipExtHdr {
+            // skip_ext_hdr: Skip it and go on with the next header
+            bb.errorMsg("warning: skipping header '" + strFromBytes(&[byte(typeflag)]) + "'")
+            var sz = (h.fh.size + 511) & ~511
+            h.offset += sz
+            sz = sz >> 9                    // number of blocks
+            var blk: []byte = array(512, byte(0))
+            while sz > 0 {
+                sz -= 1
+                if sys.fullRead(h.srcFd, mut &blk, 512) != 512 { bb.errorMsgAndDie("short read") }
+            }
+            doAlign = false
+            continue
+        }
+
+        // Handle GNU long names and link names
+        if h.tarLongname.isSome() {
+            h.fh.name = Some(ar.orStr(&h.tarLongname, ""))
+            h.tarLongname = None
+        }
+        if h.tarLinkname.isSome() {
+            h.fh.linkTarget = Some(ar.orStr(&h.tarLinkname, ""))
+            h.tarLinkname = None
+        }
+
+        // Strip leading '/' and "../" from the names: path traversal.
+        h.fh.name = Some(unsafe_prefix.stripUnsafePrefix(&ar.orStr(&h.fh.name, "")))
+        let isLnk = (h.fh.mode & sys.S_IFMT) == sys.S_IFLNK
+        if h.fh.linkTarget.isSome() && !isLnk {
+            h.fh.linkTarget = Some(unsafe_prefix.stripUnsafePrefix(&ar.orStr(&h.fh.linkTarget, "")))
+        }
+
+        // cp = last_char_is(name, '/')
+        let nameNow = ar.orStr(&h.fh.name, "")
+        let hadSlash = lastCharIsSlash(&nameNow)
+        let filter = h.filter
+        if filter(h) == 0 {
+            let actionHeader = h.actionHeader
+            actionHeader(h)
+            if hadSlash {
+                let n2 = ar.orStr(&h.fh.name, "")
+                h.fh.name = Some(n2[0..len(n2) - 1].clone())
+            }
+            let actionData = h.actionData
+            actionData(h)
+            if len(h.accept) > 0 || len(h.reject) > 0 || (h.ahFlags & ar.ARCHIVE_REMEMBER_NAMES) != 0 {
+                append(mut &h.passed, ar.orStr(&h.fh.name, ""))
+            }
+        } else {
+            data_skip.dataSkip(h)
+        }
+        h.offset += h.fh.size
+        h.fh.linkTarget = None
+        h.fh.uname = None
+        h.fh.gname = None
+        return 0
+    }
+    return 1
+}
