@@ -7,9 +7,11 @@
 | echo | coreutils/echo.c | 11/11 | 25/26 |  |
 | false | coreutils/false.c | 2/2 | 1/1 | |
 | head | coreutils/head.c | 3/3 | 42/42 | 4/4 |
+| paste | coreutils/paste.c | 7/7 | 32/32 |  |
 | printf | coreutils/printf.c | 25/25 | 70/70 |  |
 | seq | coreutils/seq.c | 25/25 | 44/44 |  |
 | tail | coreutils/tail.c | 4/4 | 62/62 | 4/4 |
+| tr | coreutils/tr.c | 11/11 | 60/60 |  |
 | true | coreutils/true.c | 2/2 | 1/1 | |
 | wc | coreutils/wc.c | 5/5 | 40/40 |  |
 | yes | coreutils/yes.c |  | 12/12 | 2/2 |
