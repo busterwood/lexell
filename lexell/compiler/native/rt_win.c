@@ -52,6 +52,23 @@ DLLIMP uint32_t WINAPI GetActiveProcessorCount(uint16_t GroupNumber);
 #define FILE_ATTR_NORMAL  0x80
 #define CP_UTF8           65001
 
+/* The TEB's stack bounds (gs:0x08 the base, gs:0x10 the limit): Windows dispatches an exception,
+   a stack overflow included, only when the faulting frame is inside them, so a task's stack has
+   to be made the current one for as long as it runs, as a fiber's is. */
+void rt_teb_stack(char* base, char* limit);
+__asm__(".section .text.rt_teb_stack,\"x\"\n.p2align 4\n.globl rt_teb_stack\nrt_teb_stack:\n"
+        "\tmovq %rcx, %gs:0x08\n\tmovq %rdx, %gs:0x10\n\tret\n");
+char* rt_teb_base(void);
+char* rt_teb_limit(void);
+__asm__(".section .text.rt_teb_base,\"x\"\n.p2align 4\n.globl rt_teb_base\nrt_teb_base:\n"
+        "\tmovq %gs:0x08, %rax\n\tret\n");
+__asm__(".section .text.rt_teb_limit,\"x\"\n.p2align 4\n.globl rt_teb_limit\nrt_teb_limit:\n"
+        "\tmovq %gs:0x10, %rax\n\tret\n");
+
+static char* rt_teb_base0;              /* the main thread's, saved before the first switch */
+static char* rt_teb_limit0;
+
+
 static int rt_ended;
 static void rt_cflush(void);            /* C's stdio buffer, flushed after the runtime's own */
 static void rt_run_exit_hooks(void);    /* on_exit/atexit callbacks, then both buffers */
@@ -750,6 +767,8 @@ void rt_init(int argc, char** argv) {
     uint32_t n = GetEnvironmentVariableW(L"LXL_CHECK", buf, 8);
     rt_check = n > 0 && buf[0] == '1';
     if (!rt_heap_slow) rt_mheap.inline_ok = !rt_check;
+    rt_teb_base0 = rt_teb_base();
+    rt_teb_limit0 = rt_teb_limit();
     AddVectoredExceptionHandler(1, (void*)rt_stack_veh);
     if (argc > 0 && argv) {
         rt_argc = argc;
@@ -2269,11 +2288,29 @@ struct rt_task {
 static rt_task rt_root = {.refs = 1, .deadline = RT_NEVER};
 static rt_task* rt_cur = &rt_root;
 
+/* The task switch: the C of the SysV version saves rbx, rbp and r12-r15, which is every
+   callee-saved integer register there. Win64 also makes rdi, rsi and xmm6-xmm15 callee-saved, so
+   here they are saved too; without them a task that kept a pointer in rsi, or a double in xmm6,
+   across a park found another task's value on the way back. The frame a saved task sits on is
+   [mxcsr/cw, xmm6..xmm15, rsi, rdi, r15..rbp, return address]. */
 void rt_ctx_swap(void** save, void* to);
 __asm__(".section .text.rt_ctx_swap,\"x\"\n.p2align 4\n.globl rt_ctx_swap\nrt_ctx_swap:\n"
         "\tpushq %rbp\n\tpushq %rbx\n\tpushq %r12\n\tpushq %r13\n\tpushq %r14\n\tpushq %r15\n"
-        "\tsubq $8, %rsp\n\tstmxcsr (%rsp)\n\tfnstcw 4(%rsp)\n\tmovq %rsp, (%rcx)\n\tmovq %rdx, %rsp\n"
-        "\tldmxcsr (%rsp)\n\tfldcw 4(%rsp)\n\taddq $8, %rsp\n"
+        "\tpushq %rdi\n\tpushq %rsi\n"
+        "\tsubq $168, %rsp\n"
+        "\tstmxcsr (%rsp)\n\tfnstcw 4(%rsp)\n"
+        "\tmovups %xmm6, 8(%rsp)\n\tmovups %xmm7, 24(%rsp)\n\tmovups %xmm8, 40(%rsp)\n"
+        "\tmovups %xmm9, 56(%rsp)\n\tmovups %xmm10, 72(%rsp)\n\tmovups %xmm11, 88(%rsp)\n"
+        "\tmovups %xmm12, 104(%rsp)\n\tmovups %xmm13, 120(%rsp)\n\tmovups %xmm14, 136(%rsp)\n"
+        "\tmovups %xmm15, 152(%rsp)\n"
+        "\tmovq %rsp, (%rcx)\n\tmovq %rdx, %rsp\n"
+        "\tldmxcsr (%rsp)\n\tfldcw 4(%rsp)\n"
+        "\tmovups 8(%rsp), %xmm6\n\tmovups 24(%rsp), %xmm7\n\tmovups 40(%rsp), %xmm8\n"
+        "\tmovups 56(%rsp), %xmm9\n\tmovups 72(%rsp), %xmm10\n\tmovups 88(%rsp), %xmm11\n"
+        "\tmovups 104(%rsp), %xmm12\n\tmovups 120(%rsp), %xmm13\n\tmovups 136(%rsp), %xmm14\n"
+        "\tmovups 152(%rsp), %xmm15\n"
+        "\taddq $168, %rsp\n"
+        "\tpopq %rsi\n\tpopq %rdi\n"
         "\tpopq %r15\n\tpopq %r14\n\tpopq %r13\n\tpopq %r12\n\tpopq %rbx\n\tpopq %rbp\n\tret\n");
 
 static rt_task *rt_rq_head, *rt_rq_tail;
@@ -2333,6 +2370,8 @@ static void rt_switch(rt_task* to) {
     rt_ds = to->ds; rt_dn = to->dn; rt_dcap = to->dcap;
     rt_ctmp = to->ctmp; rt_nctmp = to->nctmp; rt_cctmp = to->cctmp;
     rt_cur = to;
+    if (to->stk) rt_teb_stack(to->stk + RT_GUARD + RT_STACK, to->stk + RT_GUARD);
+    else rt_teb_stack(rt_teb_base0, rt_teb_limit0);
     rt_ctx_swap(&me->sp, to->sp);
     rt_resumed();
 }
@@ -2514,9 +2553,12 @@ void* lxllib_task_start(void* sp, void* run, void* job, void* resdrop) {
     uint16_t cw;
     __asm__ volatile("stmxcsr %0" : "=m"(mx));
     __asm__ volatile("fnstcw %0" : "=m"(cw));
+    /* The frame rt_ctx_swap restores: its return address, then rsi, rdi, r15..rbp, then the 168
+       bytes of mxcsr, x87 control word and xmm6-xmm15 (21 words, the control word first). */
     *--top = 0;
     *--top = (uint64_t)(uintptr_t)rt_task_boot;
-    for (int i = 0; i < 6; i++) *--top = 0;
+    for (int i = 0; i < 8; i++) *--top = 0;
+    for (int i = 0; i < 20; i++) *--top = 0;
     *--top = (uint64_t)mx | (uint64_t)cw << 32;
     t->sp = top;
     rt_enqueue(t);
