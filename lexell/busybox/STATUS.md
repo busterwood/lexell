@@ -108,6 +108,7 @@
 | tac | coreutils/tac.c |  | 19/19 |  |
 | tail | coreutils/tail.c | 4/4 | 62/62 | 4/4 |
 | tar | archival/tar.c | 31/33 with the uudecode shim (read-only dir fails on the reference too; "Symlink attack" differs only by GNU ls vs BusyBox ls error text) | 147/147 | |
+| tcpsvd | networking/tcpsvd.c | no upstream tests | 85/85 |  |
 | tee | coreutils/tee.c | 2/2 | 54/54 |  |
 | telnet | networking/telnet.c | n/a | 39/39 | 7/7 |
 | test | coreutils/test.c | 19/19 | 44/44 | 3/3 |
@@ -121,6 +122,7 @@
 | truncate | coreutils/truncate.c | n/a | 66/66 |  |
 | tsort | coreutils/tsort.c | 20/20 | 28/28 |  |
 | tty | coreutils/tty.c |  | 13/13 | 3/3 |
+| udpsvd | networking/tcpsvd.c | no upstream tests | in tcpsvd cases |  |
 | uname | coreutils/uname.c |  | 27/27 |  |
 | unexpand | coreutils/expand.c | 24/24 |  |  |
 | uniq | coreutils/uniq.c | 14/14 | 38/38 |  |
