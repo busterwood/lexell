@@ -109,7 +109,7 @@
 | tee | coreutils/tee.c | 2/2 | 54/54 |  |
 | telnet | networking/telnet.c | n/a | 39/39 | 7/7 |
 | test | coreutils/test.c | 19/19 | 44/44 | 3/3 |
-| tftp | networking/tftp.c | n/a | 37/37 |  |
+| tftp | networking/tftp.c | n/a | 37/37 | 3/3 |
 | tftpd | networking/tftp.c | n/a | 22/22 |  |
 | timeout | coreutils/timeout.c |  | 48/48 | 6/6 |
 | touch | coreutils/touch.c | 3/3 | 84/84 |  |
@@ -131,6 +131,7 @@
 | uudecode | coreutils/uudecode.c |  | 39/39 |  |
 | uuencode | coreutils/uuencode.c | 19/19 | 18/18 |  |
 | wc | coreutils/wc.c | 5/5 | 40/40 |  |
+| wget | networking/wget.c | n/a | 136/136 | 7/7 |
 | which | debianutils/which.c | 1/1 | 43/43 |  |
 | whoami | coreutils/whoami.c | n/a | 8/8 |  |
 | whois | networking/whois.c | n/a | 27/27 |  |
