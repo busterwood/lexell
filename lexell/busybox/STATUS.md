@@ -100,6 +100,7 @@
 | tar | archival/tar.c | 31/33 with the uudecode shim (read-only dir fails on the reference too; "Symlink attack" differs only by GNU ls vs BusyBox ls error text) | 147/147 | |
 | taskset | util-linux/taskset.c | - | 41/41 |  |
 | test | coreutils/test.c | 19/19 | 44/44 | 3/3 |
+| time | miscutils/time.c | 6/6 | 39/39 |  |
 | timeout | coreutils/timeout.c |  | 48/48 | 6/6 |
 | touch | coreutils/touch.c | 3/3 | 84/84 |  |
 | tr | coreutils/tr.c | 11/11 | 60/60 |  |
