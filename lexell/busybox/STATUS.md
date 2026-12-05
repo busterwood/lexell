@@ -5,6 +5,7 @@
 | [ | coreutils/test.c | (as test) | (as test: every case runs `[`) | (as test) |
 | [[ | coreutils/test.c | (as test) | (as test: every case runs `[[`) | (as test) |
 | arch | coreutils/uname.c | - | (as uname: cases run `arch`) |  |
+| ash | shell/ash.c | 366/375 (the 9 failures fail in the reference too, with the same output) | 246/246 + 1 skipped (Lexell stack overflow exits 4, C dies of SIGSEGV) | 44/44 |
 | base32 | coreutils/uudecode.c |  | 35/35 |  |
 | base64 | coreutils/uudecode.c |  | 33/33 |  |
 | basename | coreutils/basename.c | 2/2 | 20/20 |  |
@@ -22,6 +23,7 @@
 | cp | coreutils/cp.c | 30/30 | 98/98 | 6/6 |
 | cpio | archival/cpio.c | 8/9 + 1 skipped (hardlinks listing fails on the reference too) | 115/115 | |
 | crc32 | coreutils/cksum.c |  | 16/16 |  |
+| cttyhack | shell/cttyhack.c | n/a | 11/11 |  |
 | cut | coreutils/cut.c | 46/46 | 61/61 |  |
 | date | coreutils/date.c | 7/7 | 206/206 | - |
 | dd | coreutils/dd.c | 6/6 | 171/171 |  |
@@ -100,6 +102,7 @@
 | rpm2cpio | archival/rpm.c | none upstream | 16/16 | |
 | sed | editors/sed.c | 93/96 (the 3 failures are known bugs and fail in the reference too) | 250/250 | 4/4 |
 | seq | coreutils/seq.c | 25/25 | 44/44 |  |
+| sh | shell/ash.c | (as ash) | 21/21 | (as ash) |
 | sha1sum | coreutils/md5_sha1_sum.c | 6/6 | 28/28 |  |
 | sha256sum | coreutils/md5_sha1_sum.c | 2/2 | 28/28 |  |
 | sha384sum | coreutils/md5_sha1_sum.c | 2/2 | 28/28 |  |
