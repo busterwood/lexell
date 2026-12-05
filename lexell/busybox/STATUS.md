@@ -52,6 +52,7 @@
 | mpstat | procps/mpstat.c |  | 36/36 |  |
 | nice | coreutils/nice.c |  | 35/35 | 3/3 |
 | nl | coreutils/nl.c | 3/3 | 30/30 |  |
+| nmeter | procps/nmeter.c |  | 48/48 |  |
 | nohup | coreutils/nohup.c |  | 21/21 | 7/7 |
 | nproc | coreutils/nproc.c |  | 20/20 |  |
 | od | coreutils/od.c | 22/22 | 65/65 |  |
