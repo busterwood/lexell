@@ -9,6 +9,7 @@
 | chown | coreutils/chown.c | n/a | 26/26 |  |
 | cp | coreutils/cp.c | 30/30 | 98/98 | 6/6 |
 | dirname | coreutils/dirname.c | 7/7 | 13/13 |  |
+| du | coreutils/du.c | 6/6 | 94/94 |  |
 | false | coreutils/false.c | 2/2 | 1/1 | |
 | install | coreutils/install.c | n/a | 48/48 |  |
 | link | coreutils/link.c | n/a | 10/10 |  |
