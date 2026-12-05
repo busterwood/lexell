@@ -68,6 +68,7 @@
 | hostid | coreutils/hostid.c | 1/1 | 7/7 |  |
 | httpd | networking/httpd.c | - | 209/209 | - |
 | id | coreutils/id.c | 4/4 | 53/53 |  |
+| inetd | networking/inetd.c | - | 86/86 | - |
 | install | coreutils/install.c | n/a | 48/48 |  |
 | ionice | util-linux/ionice.c | - | 23/23 |  |
 | iostat | procps/iostat.c |  | 32/32 |  |
