@@ -3,6 +3,9 @@
 
 usage: run_native.py [--compiler PATH] [--lib] [--redteam] [--live] [-j N] [-v] [filters...]
 
+-j is the number of tests at once (default a quarter of the CPUs): each test runs its C build and
+its native build, with and without LXL_CHECK=1, all four at once.
+
 For every run test and every test of tests/native (C libraries through dynamic linking; a
 test with `// needs: name` is skipped when lib<name>.so* is not installed), with --lib also
 lib/tests/run, with --redteam the red-team programs that are meant to compile, builds the
@@ -135,9 +138,22 @@ def one(path, lxlc):
             if 'native: unsupported:' in msg and r.returncode == 1:
                 return rel, 'unsupported', msg[msg.index('native: unsupported:') + 21:].splitlines()[0]
             return rel, 'differ', 'native build failed (%s): %s' % (r.returncode, msg[:400])
+        # The four runs are independent (each in a directory of its own: a test that writes files
+        # finds its own): the C build and the native build, each with and without LXL_CHECK=1. A
+        # test that waits on a timeout dominates its file's time, so they run at once and the
+        # longest of them, not their sum, is what the suite pays.
+        runs = [('c', cexe, False), ('n', nexe, False), ('c1', cexe, True), ('n1', nexe, True)]
+
+        def run1(which, exe, check):
+            sub = os.path.join(tmp, which)
+            os.makedirs(sub)
+            return which, execute(exe, stdin, check, sub, d['timeout'])
+
+        with ThreadPoolExecutor(max_workers=len(runs)) as ex:
+            got = dict(ex.map(lambda r: run1(*r), runs))
         for check in (False, True):
-            a = execute(cexe, stdin, check, tmp, d['timeout'])
-            b = execute(nexe, stdin, check, tmp, d['timeout'])
+            a = got['c1' if check else 'c']
+            b = got['n1' if check else 'n']
             if a == b and a[0] == runpy.SKIP_EXIT and d['exit'] != runpy.SKIP_EXIT:
                 return rel, 'skip', ''       # both runs found a live service missing
             if a != b and want(d, b) and not want(d, a):
@@ -207,7 +223,8 @@ def main():
     ap.add_argument('--redteam', action='store_true', help='also the red-team programs')
     ap.add_argument('--opt', action='store_true', help='build the native side with -O')
     ap.add_argument('--live', action='store_true', help='also tests that need a live service')
-    ap.add_argument('-j', type=int, default=os.cpu_count() or 4)
+    jdef = max(1, (os.cpu_count() or 4) // 4)     # four programs a test, four tests a core
+    ap.add_argument('-j', type=int, default=jdef)
     ap.add_argument('-v', action='store_true')
     ap.add_argument('filters', nargs='*')
     a = ap.parse_args()

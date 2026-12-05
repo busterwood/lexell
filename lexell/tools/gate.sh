@@ -6,6 +6,10 @@
 #        borrow check (no library str parameter that every program only reads: tools/borrow_check.py),
 #        the native backend against the C backend (run + lib tests; with io_uring where the kernel
 #        has it, and again with epoll and the helper pool, LXL_URING=0) and the native self-build.
+#        The seed step runs first and alone (it builds compiler/out/lxlc, which every other step
+#        uses); the rest run at once, GATE_JOBS (8) at a time. Each test runs its four programs
+#        at once (tests/run_native.py), so a test that waits on a timeout costs its longest run,
+#        not four of them.
 # full:  quick, then the red-team harnesses (rounds 1-5) and the task, net, url, http and http
 #        server library tests under ASan+UBSan, the helper-pool and net tests under TSan, then
 #        the native backend on the red-team corpora and on generated value-record and array-loop
@@ -22,6 +26,7 @@ tier=${1:-}
 case "$tier" in quick|full|live) ;; *) echo "usage: $0 quick|full|live" >&2; exit 2;; esac
 R=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$R"
+J=$(nproc 2>/dev/null || echo 4)
 if [ "$tier" = live ]; then
   steps=(
     "lib (live)|python3 lexell/lib/run_tests.py --live -j 8"
@@ -34,9 +39,9 @@ else
     "seed fixed point|python3 lexell/tools/seed_check.py"
     "conformance|python3 lexell/tests/run.py"
     "compiler tests|python3 lexell/tests/compiler/run_tests.py"
-    "lib|python3 lexell/lib/run_tests.py -j 8"
+    "lib|python3 lexell/lib/run_tests.py -j $J"
     "doc examples|python3 lexell/tools/doc_check.py"
-    "borrow check|python3 lexell/tools/borrow_check.py"
+    "borrow check|python3 lexell/tools/borrow_check.py -j $J"
     "native lib+run|python3 lexell/tests/run_native.py --lib"
     "native -O lib+run|python3 lexell/tests/run_native.py --lib --opt"
     "native lib epoll|LXL_URING=0 python3 lexell/tests/run_native.py --lib"
@@ -62,15 +67,42 @@ if [ "$tier" = full ]; then
   )
 fi
 log=$(mktemp -d); status=0; summary=(); t0=$SECONDS
-for st in "${steps[@]}"; do
-  name=${st%%|*}; cmd=${st#*|}; t=$SECONDS
-  echo ">> $name: $cmd"
-  bash -c "$cmd" > "$log/out.txt" 2>&1; rc=$?
-  tail -n 3 "$log/out.txt"
+# The steps after the seed run at once: they read the compiler the seed step builds and otherwise
+# share nothing (each test runs in its own directory, and listens on port 0). The seed step runs
+# first and alone, since it is what builds compiler/out/lxlc for every other step.
+run_step() {                                    # $1 name, $2 command, $3 index
+  local t=$SECONDS rc
+  bash -c "$2" > "$log/$3.out" 2>&1; rc=$?
   # the red-team runners exit 0 whatever they find: any class but OK is a failure
-  if [[ $name == redteam* ]] && grep -Eq '^[A-Z]+ +[A-Za-z0-9_]+:' "$log/out.txt"; then rc=1; grep -E '^[A-Z]+ +[A-Za-z0-9_]+:' "$log/out.txt" | head -20; fi
-  [ $rc -ne 0 ] && { status=1; [[ $name != redteam* ]] && tail -n 30 "$log/out.txt"; }
-  summary+=("$(printf '%-18s %-5s %4ds' "$name" "$([ $rc -eq 0 ] && echo ok || echo FAIL)" $((SECONDS - t)))")
+  if [[ $1 == redteam* ]] && grep -Eq '^[A-Z]+ +[A-Za-z0-9_]+:' "$log/$3.out"; then rc=1; fi
+  echo "$rc $((SECONDS - t))" > "$log/$3.res"
+}
+maxjobs=${GATE_JOBS:-8}
+i=0
+for st in "${steps[@]}"; do
+  name=${st%%|*}; cmd=${st#*|}
+  echo ">> $name: $cmd"
+  if [ "$name" = "seed fixed point" ]; then
+    run_step "$name" "$cmd" $i
+  else
+    while [ "$(jobs -rp | wc -l)" -ge "$maxjobs" ]; do sleep 1; done
+    run_step "$name" "$cmd" $i &
+  fi
+  i=$((i + 1))
+done
+wait
+i=0
+for st in "${steps[@]}"; do
+  name=${st%%|*}; rc=1; t=0
+  [ -f "$log/$i.res" ] && read -r rc t < "$log/$i.res"
+  if [ "$rc" -ne 0 ]; then
+    status=1
+    if [[ $name != redteam* ]]; then tail -n 30 "$log/$i.out"; else grep -E '^[A-Z]+ +[A-Za-z0-9_]+:' "$log/$i.out" | head -20; fi
+  else
+    tail -n 3 "$log/$i.out"
+  fi
+  summary+=("$(printf '%-18s %-5s %4ds' "$name" "$([ "$rc" -eq 0 ] && echo ok || echo FAIL)" "$t")")
+  i=$((i + 1))
 done
 echo; echo "== $tier gate"; printf '%s\n' "${summary[@]}"
 echo "total $((SECONDS - t0))s: $([ $status -eq 0 ] && echo PASS || echo FAIL)"
