@@ -1,0 +1,20 @@
+#!/bin/bash
+# Runs BusyBox's own testsuite (testsuite/*.tests and the old-style
+# directories) against the Lexell port.
+#
+#     busybox/tests/testsuite.sh BINARY [-v] [APPLET...]
+#
+# BINARY is the port's busybox. The testsuite and .config come from the
+# reference tree ($BB_REF, default ~/Work/ref/busybox-dl/busybox), copied
+# into a scratch directory so the reference stays clean. Only the applets
+# the port lists (busybox --list) are run unless APPLETs are named.
+set -u
+REF=${BB_REF:-$HOME/Work/ref/busybox-dl/busybox}
+BIN=$(readlink -f "${1:?usage: testsuite.sh BINARY [-v] [APPLET...]}")
+shift
+work=$(mktemp -d "${TMPDIR:-/tmp}/bbts.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+cp "$BIN" "$work/busybox"
+cp "$REF/.config" "$work/.config"
+cp -r "$REF/testsuite" "$work/testsuite"
+cd "$work/testsuite" && bindir="$work" ./runtest "$@"

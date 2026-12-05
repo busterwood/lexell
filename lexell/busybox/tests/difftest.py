@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Side-by-side tests: each case runs under the reference BusyBox and under the
+Lexell port, and everything observable must match.
+
+    python3 busybox/tests/difftest.py --bin PORT [-j 8] [-k PATTERN] [-v] [APPLET...]
+
+Cases live in busybox/tests/cases/APPLET.sh. A file holds blocks; each starts
+with a line `## TITLE` and is a bash script run in a fresh empty directory:
+
+    ## cat numbers lines
+    printf 'a\\nb\\n' > f
+    bb cat -n f
+
+`bb APPLET ARGS...` runs the applet through a link named APPLET (so argv[0]
+is a path ending in the applet's name, as when installed). Everything else in
+the block is ordinary bash and runs the same for both sides (fixtures, pipes,
+redirections). Never call an applet by bare name: bash has builtins of the
+same name (echo, printf, test, kill, pwd...) and the host has the GNU tools.
+
+Compared: stdout, stderr, the exit status of the block (the last command's,
+unless the block says otherwise with `echo "rc=$?"`), and the tree left in
+the directory (type, permission bits, size, content, link targets). Options
+on the title line, in brackets:
+
+    ## title [mtime]      also compare modification times (to the second)
+    ## title [skip]       recorded but not run (say why in the title)
+    ## title [timeout=N]  seconds before the block is killed (default 10)
+    ## title [root]       run under `unshare -r` (uid 0 in a user namespace)
+
+Normalised before comparing: the BusyBox banner line, the links directory
+(LINKS), the case directory (CASE).
+
+The reference is $BB_REF/busybox (default ~/Work/ref/busybox-dl/busybox).
+Exit status 0 when every case matches; failures print a diff.
+"""
+import argparse, concurrent.futures as cf, difflib, hashlib, os, re, shutil, stat, subprocess, sys, tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CASES = os.path.join(HERE, 'cases')
+REF = os.environ.get('BB_REF', os.path.expanduser('~/Work/ref/busybox-dl/busybox'))
+BANNER = re.compile(rb'^BusyBox v[^\n]* multi-call binary\.', re.M)
+
+def parse(path):
+    cases, cur = [], None
+    with open(path, 'rb') as f:
+        for line in f:
+            if line.startswith(b'## '):
+                title = line[3:].decode().rstrip('\n')
+                opts = {}
+                m = re.search(r'\s*\[([^\]]*)\]\s*$', title)
+                if m:
+                    for o in m.group(1).split(','):
+                        k, _, v = o.strip().partition('=')
+                        opts[k] = v or True
+                    title = title[:m.start()]
+                cur = {'title': title.strip(), 'opts': opts, 'body': b''}
+                cases.append(cur)
+            elif cur is not None:
+                cur['body'] += line
+    return cases
+
+def make_links(binary, names, d):
+    os.makedirs(d, exist_ok=True)
+    for n in names:
+        p = os.path.join(d, n)
+        if not os.path.lexists(p):
+            os.symlink(binary, p)
+
+def tree(root, mtime):
+    out = []
+    for dp, dns, fns in os.walk(root):
+        dns.sort()
+        for n in sorted(dns + fns):
+            p = os.path.join(dp, n)
+            rel = os.path.relpath(p, root)
+            st = os.lstat(p)
+            m = stat.S_IMODE(st.st_mode)
+            if stat.S_ISLNK(st.st_mode):
+                out.append('%s -> %s' % (rel, os.readlink(p)))
+            elif stat.S_ISDIR(st.st_mode):
+                out.append('%s/ %o' % (rel, m) + (' t=%d' % st.st_mtime if mtime else ''))
+            elif stat.S_ISREG(st.st_mode):
+                with open(p, 'rb') as f:
+                    h = hashlib.sha1(f.read()).hexdigest()[:12]
+                out.append('%s %o %d %s' % (rel, m, st.st_size, h) + (' t=%d' % st.st_mtime if mtime else '') +
+                           (' nlink=%d' % st.st_nlink if st.st_nlink > 1 else ''))
+            else:
+                out.append('%s type=%o %o' % (rel, stat.S_IFMT(st.st_mode), m))
+    return '\n'.join(out)
+
+PRELUDE = b'''set +e
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+cd "$BB_CASE" || exit 99
+'''
+
+def run_side(case, links, workroot, side):
+    d = os.path.join(workroot, side)
+    os.makedirs(d)
+    script = os.path.join(workroot, side + '.sh')
+    with open(script, 'wb') as f:
+        f.write(PRELUDE + case['body'])
+    env = dict(os.environ, BB_LINKS=links, BB_CASE=d, LC_ALL='C', TZ='UTC', HOME=d, COLUMNS='80')
+    env.pop('POSIXLY_CORRECT', None)
+    cmd = ['bash', script]
+    if case['opts'].get('root'):
+        cmd = ['unshare', '-r'] + cmd
+    t = int(case['opts'].get('timeout', 10))
+    try:
+        p = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=t)
+        rc, so, se = p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired as e:
+        rc, so, se = 'TIMEOUT', e.stdout or b'', e.stderr or b''
+    def norm(b):
+        b = BANNER.sub(b'BusyBox BANNER multi-call binary.', b)
+        b = b.replace(links.encode(), b'LINKS').replace(d.encode(), b'CASE')
+        return b
+    return {'rc': rc, 'stdout': norm(so), 'stderr': norm(se),
+            'tree': tree(d, case['opts'].get('mtime'))}
+
+def run_case(args, applet, case, refl, portl):
+    if case['opts'].get('skip'):
+        return ('skip', applet, case['title'], '')
+    with tempfile.TemporaryDirectory(prefix='bbdt.') as w:
+        a = run_side(case, refl, w, 'ref')
+        b = run_side(case, portl, w, 'port')
+    diffs = []
+    for k in ('rc', 'stdout', 'stderr', 'tree'):
+        if a[k] != b[k]:
+            if isinstance(a[k], (bytes, str)):
+                x = a[k].decode('utf-8', 'replace') if isinstance(a[k], bytes) else a[k]
+                y = b[k].decode('utf-8', 'replace') if isinstance(b[k], bytes) else b[k]
+                d = difflib.unified_diff(x.splitlines(), y.splitlines(), 'reference', 'port', lineterm='', n=2)
+                diffs.append('  %s differs:\n    ' % k + '\n    '.join(list(d)[:40]))
+            else:
+                diffs.append('  %s: reference %s, port %s' % (k, a[k], b[k]))
+    return ('pass' if not diffs else 'FAIL', applet, case['title'], '\n'.join(diffs))
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--bin', required=True, help='the port binary')
+    ap.add_argument('-j', type=int, default=4)
+    ap.add_argument('-k', help='only cases whose title contains this')
+    ap.add_argument('-v', action='store_true', help='list passing cases too')
+    ap.add_argument('applets', nargs='*')
+    args = ap.parse_args()
+    port = os.path.abspath(args.bin)
+    ref = os.path.join(REF, 'busybox')
+    names = subprocess.run([port, '--list'], capture_output=True, check=True).stdout.decode().split()
+    refnames = subprocess.run([ref, '--list'], capture_output=True, check=True).stdout.decode().split()
+    files = sorted(f[:-3] for f in os.listdir(CASES) if f.endswith('.sh'))
+    applets = args.applets or files
+    root = tempfile.mkdtemp(prefix='bbdl.')
+    try:
+        refl, portl = os.path.join(root, 'r', 'links'), os.path.join(root, 'p', 'links')
+        # same path length, so outputs that print it line up after normalising
+        make_links(ref, refnames, refl)
+        make_links(port, names, portl)
+        jobs = []
+        with cf.ThreadPoolExecutor(args.j) as ex:
+            for a in applets:
+                path = os.path.join(CASES, a + '.sh')
+                if not os.path.exists(path):
+                    print('no cases for %s' % a)
+                    continue
+                for c in parse(path):
+                    if args.k and args.k not in c['title']:
+                        continue
+                    jobs.append(ex.submit(run_case, args, a, c, refl, portl))
+            res = [j.result() for j in jobs]
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    counts = {'pass': 0, 'FAIL': 0, 'skip': 0}
+    for st, a, t, d in res:
+        counts[st] += 1
+        if st == 'FAIL' or (args.v and st != 'FAIL'):
+            print('%s %s: %s' % (st, a, t))
+            if d:
+                print(d)
+    print('%d passed, %d failed, %d skipped' % (counts['pass'], counts['FAIL'], counts['skip']))
+    sys.exit(1 if counts['FAIL'] else 0)
+
+if __name__ == '__main__':
+    main()
