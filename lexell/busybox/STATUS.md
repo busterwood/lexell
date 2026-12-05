@@ -7,6 +7,7 @@
 | bzip2 | archival/bzip2.c | no upstream tests | 61/61 | 4/4 |
 | cat | coreutils/cat.c | 6/6 | 17/17 | 1/1 |
 | cpio | archival/cpio.c | 8/9 + 1 skipped (hardlinks listing fails on the reference too) | 115/115 | |
+| dpkg-deb | archival/dpkg_deb.c | 2/2 | 55/55 | |
 | false | coreutils/false.c | 2/2 | 1/1 | |
 | gunzip | archival/bbunzip.c | 6/6 | 56/56 (with zcat) |  |
 | gzip | archival/gzip.c | 3/3, 1 untested (levels off) | 55/55 | 4/4 |
