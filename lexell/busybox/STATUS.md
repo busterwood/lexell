@@ -81,6 +81,7 @@
 | httpd | networking/httpd.c | - | 225/225 | - |
 | id | coreutils/id.c | 4/4 | 53/53 |  |
 | ifconfig | networking/ifconfig.c | - | 77/77 | - |
+| ifenslave | networking/ifenslave.c | - | 40/40 | - |
 | inetd | networking/inetd.c | - | 86/86 | - |
 | install | coreutils/install.c | n/a | 48/48 |  |
 | ionice | util-linux/ionice.c | - | 23/23 |  |
