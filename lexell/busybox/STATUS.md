@@ -10,6 +10,7 @@
 | cp | coreutils/cp.c | 30/30 | 98/98 | 6/6 |
 | dirname | coreutils/dirname.c | 7/7 | 13/13 |  |
 | false | coreutils/false.c | 2/2 | 1/1 | |
+| install | coreutils/install.c | n/a | 48/48 |  |
 | link | coreutils/link.c | n/a | 10/10 |  |
 | ln | coreutils/ln.c | 6/6 | 36/36 | n/a |
 | mkdir | coreutils/mkdir.c | 2/2 | 33/33 |  |
