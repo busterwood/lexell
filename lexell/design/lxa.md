@@ -1439,7 +1439,9 @@ little, so the rest of the budget goes on lxa's own data. The rules:
 4. **Tool output streams through.** A command's output goes from the pipe into a zstd
    compressor for the `blob` table. Only the head and tail are kept in memory for the
    model and the screen.
-5. **SQLite is capped.** One connection per process, `cache_size` 4 MiB, no mmap.
+5. **SQLite is capped.** One connection per process, `cache_size` 6 MiB, no mmap. (It was
+   4 MiB until 2026-12-05, when a 2,700-entry session's transcript no longer fitted and the
+   first step after startup read it from the file again.)
 6. **Nothing heavy is loaded:** no tree-sitter grammars and no WASM. Code highlighting is
    a small lexer per language.
 7. **Task stacks are not a cost.** Each task's 256 KiB stack is virtual; only the pages

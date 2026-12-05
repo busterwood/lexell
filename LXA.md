@@ -262,7 +262,7 @@ own empty home directory, no model call and no prompt. A minute later its two pr
 is OpenCode at rest, before any work, so it is a floor, not a like-for-like session.
 
 The runtime gate also reads lxa's peak at the end of a scripted session with resumes
-and kills. It fails over 100 MB and warns over 50 MB; today it reads 20.6 MB.
+and kills. It fails over 100 MB and warns over 50 MB; today it reads 25.9 MB.
 
 ## Why it stays small
 
@@ -278,7 +278,7 @@ request needs.
 - **The database is the memory.** Entries are written to SQLite as they happen, and
   memory holds only what the next request needs. Idle and finished agents hold nothing
   in memory; their history is read back when you open it. SQLite itself is capped at a
-  4 MiB page cache, with no memory-mapping.
+  6 MiB page cache, with no memory-mapping.
 - **Tool output is kept short.** A command's full output goes to the database. Memory
   keeps only the lines the screen and the model see: the first and last few, each cut
   to 512 bytes.
