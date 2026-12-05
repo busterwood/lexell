@@ -53,6 +53,7 @@
 | fold | coreutils/fold.c | 4/4 | 32/32 |  |
 | free | procps/free.c |  | 26/26 |  |
 | fsync | coreutils/sync.c | n/a | 21/21 |  |
+| ftpd | networking/ftpd.c | - | 103/103 | - |
 | ftpget | networking/ftpgetput.c | n/a | 39/39 |  |
 | ftpput | networking/ftpgetput.c | n/a | 14/14 |  |
 | fuser | procps/fuser.c |  | 42/42 |  |

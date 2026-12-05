@@ -1,0 +1,955 @@
+// ftpd: a simple FTP daemon (networking/ftpd.c), built with the reference .config (write
+// commands, "LIST -la" compatibility, authentication; MMU build, so LIST runs ls in a forked child).
+//
+// The C code arms alarm() and handles SIGALRM. Here the alarm is a deadline (alarmAt) that
+// every wait for the network honours: waitFd() runs the C timeout_handler when it passes.
+// Reading the commands is a small buffered reader over fd 0 (the C code uses stdio).
+// The syslog output (-S) is not available; -S only changes the program name in the messages.
+// applet: ftpd
+
+import "../libbb/bb"
+import "../libbb/bb_pwd"
+import "../libbb/change_identity"
+import "../libbb/correct_password"
+import "../libbb/getopt"
+import "../libbb/num"
+import "../libbb/sys"
+import "../libbb/time"
+import "../libbb/xconnect"
+import "../libbb/xio"
+import "../coreutils/ls"
+
+const FTP_DATACONN: int = 150
+const FTP_NOOPOK: int = 200
+const FTP_TYPEOK: int = 200
+const FTP_PORTOK: int = 200
+const FTP_STRUOK: int = 200
+const FTP_MODEOK: int = 200
+const FTP_ALLOOK: int = 202
+const FTP_STATOK: int = 211
+const FTP_STATFILE_OK: int = 213
+const FTP_HELP: int = 214
+const FTP_GREET: int = 220
+const FTP_GOODBYE: int = 221
+const FTP_TRANSFEROK: int = 226
+const FTP_LOGINOK: int = 230
+const FTP_CWDOK: int = 250
+const FTP_RMDIROK: int = 250
+const FTP_DELEOK: int = 250
+const FTP_RENAMEOK: int = 250
+const FTP_PWDOK: int = 257
+const FTP_MKDIROK: int = 257
+const FTP_RESTOK: int = 350
+const FTP_RNFROK: int = 350
+const FTP_BADSENDCONN: int = 425
+const FTP_BADSENDFILE: int = 451
+const FTP_BADCMD: int = 500
+const FTP_LOGINERR: int = 530
+const FTP_FILEFAIL: int = 550
+const FTP_UPLOADFAIL: int = 553
+
+const OPT_A: int = 1
+const OPT_v: int = 2
+const OPT_S: int = 4
+const OPT_w: int = 8
+
+const C_ALLO: int = 0x414c4c4f
+const C_APPE: int = 0x41505045
+const C_CDUP: int = 0x43445550
+const C_CWD: int = 0x435744
+const C_DELE: int = 0x44454c45
+const C_EPSV: int = 0x45505356
+const C_FEAT: int = 0x46454154
+const C_HELP: int = 0x48454c50
+const C_LIST: int = 0x4c495354
+const C_MDTM: int = 0x4d44544d
+const C_MKD: int = 0x4d4b44
+const C_MODE: int = 0x4d4f4445
+const C_NLST: int = 0x4e4c5354
+const C_NOOP: int = 0x4e4f4f50
+const C_PASS: int = 0x50415353
+const C_PASV: int = 0x50415356
+const C_PORT: int = 0x504f5254
+const C_PWD: int = 0x505744
+const C_XPWD: int = 0x58505744
+const C_QUIT: int = 0x51554954
+const C_REST: int = 0x52455354
+const C_RETR: int = 0x52455452
+const C_RMD: int = 0x524d44
+const C_RNFR: int = 0x524e4652
+const C_RNTO: int = 0x524e544f
+const C_SIZE: int = 0x53495a45
+const C_STAT: int = 0x53544154
+const C_STOR: int = 0x53544f52
+const C_STOU: int = 0x53544f55
+const C_STRU: int = 0x53545255
+const C_SYST: int = 0x53595354
+const C_TYPE: int = 0x54595045
+const C_USER: int = 0x55534552
+
+type G = record {
+    pasvListenFd: int
+    localFileFd: int           // 0: none
+    endTime: int
+    timeout: int
+    verbose: int
+    localFilePos: int
+    restartPos: int
+    localAddr: xconnect.Lsa
+    portActive: bool
+    portAddr: xconnect.Lsa
+    hasArg: bool
+    arg: str
+    rnfr: str
+    hasRnfr: bool
+    alarmAtMs: int             // 0: no alarm armed
+    inBuf: []byte
+    inPos: int
+    inLen: int
+}
+
+// ------------------------------------------------------------------------------ output
+
+fn verboseLog(b: &[byte]) {
+    var n = 0
+    while n < len(b) && b[n] != 0 && b[n] != '\r' && b[n] != '\n' { n += 1 }
+    bb.errorMsg(strFromBytes(&b[0..n]))
+}
+
+fn numStr(n: int): str { return n.toStr() }
+
+// escape_text(prepend, str, escapee, append): duplicate the escapee, append the last byte
+fn escapeText(prepend: &[byte], s: &[byte], escapee: byte, appendCh: byte): []byte {
+    var out: []byte = []
+    for i in 0..len(prepend) { append(mut &out, prepend[i]) }
+    for i in 0..len(s) {
+        append(mut &out, s[i])
+        if s[i] == escapee { append(mut &out, escapee) }
+    }
+    append(mut &out, appendCh)
+    return out
+}
+
+// cmdio_write: status (3 digits, or "" for none) and the text; embedded LFs are sent as NULs.
+fn cmdioWrite(g: &G, status: &str, text: &[byte]) {
+    var out = escapeText(status.bytes(), text, 0xff, '\r')
+    for i in 0..len(out) { if out[i] == '\n' { out[i] = 0 } }
+    append(mut &out, '\n')
+    xio.xwrite(1, &out)
+    if g.verbose > 1 { verboseLog(&out) }
+}
+
+fn writeOk(g: &G, status: int) {
+    let msg = (numStr(status) + " Operation successful\r\n")
+    xio.xwriteStr(1, &msg)
+    if g.verbose > 1 { verboseLog(msg.bytes()) }
+}
+
+fn writeErr(g: &G, status: int) {
+    let msg = (numStr(status) + " Error\r\n")
+    xio.xwriteStr(1, &msg)
+    if g.verbose > 0 { verboseLog(msg.bytes()) }
+}
+
+fn writeRaw(g: &G, text: &str) {
+    xio.xwriteStr(1, text)
+    if g.verbose > 1 { verboseLog(text.bytes()) }
+}
+
+// ------------------------------------------------------------------------------ alarm and waiting
+
+fn alarmSet(g: mut &G, secs: int) {
+    if secs > 0 { g.alarmAtMs = time.monotonicMs() + secs * 1000 } else { g.alarmAtMs = 0 }
+}
+
+fn timeoutHandler(g: mut &G) {
+    var timedOut = false
+    let diff = (time.monotonicSec() - g.endTime) & 0xffffffff
+    var sdiff = diff
+    if sdiff >= 0x80000000 { sdiff = sdiff - 0x100000000 }
+    if sdiff >= 0 { timedOut = true }
+    if !timedOut && g.localFileFd == 0 { timedOut = true }
+    if !timedOut {
+        let pos = xio.xlseek(g.localFileFd, 0, sys.SEEK_CUR)
+        if pos == g.localFilePos { timedOut = true } else { g.localFilePos = pos }
+    }
+    if timedOut {
+        writeRaw(&g, "421 Timeout\r\n")
+        // TODO: do we need to abort (as opposed to usual shutdown) data transfer?
+        bb.xexit(1)
+    }
+    alarmSet(mut &g, g.timeout)
+}
+
+// Waits until fd is ready for ev (or in error), running the timeout handler when the alarm passes.
+fn waitFd(g: mut &G, fd: int, ev: int) {
+    while true {
+        var tmo = -1
+        if g.alarmAtMs != 0 {
+            let rem = g.alarmAtMs - time.monotonicMs()
+            if rem <= 0 {
+                timeoutHandler(mut &g)
+                continue
+            }
+            tmo = rem
+        }
+        let fds: []int = [fd]
+        let evs: []int = [ev]
+        let pr = sys.pollN(&fds, &evs, tmo)
+        if pr.rc > 0 { return }
+        if pr.rc < 0 && sys.errno() != sys.EINTR { return }
+    }
+}
+
+// ------------------------------------------------------------------------------ command input
+
+fn readByte(g: mut &G): int {
+    if g.inPos >= g.inLen {
+        while true {
+            waitFd(mut &g, 0, sys.POLLIN)
+            let n = sys.read(0, mut &g.inBuf, 4096)
+            if n < 0 && sys.errno() == sys.EINTR { continue }
+            if n <= 0 { return -1 }
+            g.inPos = 0
+            g.inLen = n
+            break
+        }
+    }
+    let b = g.inBuf[g.inPos]
+    g.inPos += 1
+    return int(b)
+}
+
+// The command word packed into a uint32 as the C code does, and the argument in g.
+fn getCmdAndArg(g: mut &G): int {
+    alarmSet(mut &g, g.timeout)
+    // xmalloc_fgets_str_len(stdin, "\r\n", &8192)
+    var cmd: []byte = []
+    var linebufsz = 0
+    while true {
+        let ch = readByte(mut &g)
+        if ch < 0 {
+            if len(cmd) == 0 { bb.xexit(0) }
+            break
+        }
+        if len(cmd) >= linebufsz {
+            linebufsz += 200
+            if len(cmd) >= 8 * 1024 {
+                append(mut &cmd, byte(ch))
+                break
+            }
+        }
+        append(mut &cmd, byte(ch))
+        let n = len(cmd)
+        if n >= 2 && cmd[n - 2] == '\r' && cmd[n - 1] == '\n' { break }
+    }
+    var l = len(cmd)
+
+    // De-escape telnet: 0xff,0xff => 0xff. Then de-escape FTP: NUL => '\n'.
+    // Strip "\r\n" if it is there
+    if l != 0 && cmd[l - 1] == '\n' {
+        l -= 1
+        if l != 0 && cmd[l - 1] == '\r' { l -= 1 }
+    }
+    // The command is a C string from here on: it ends at the first NUL.
+    var src = 0
+    while src < l && cmd[src] != 0xff && cmd[src] != 0 { src += 1 }
+    var outLen = l
+    if src < l {
+        var dst = src
+        while true {
+            var skip = false
+            var c = if src < l { int(cmd[src]) } else { 0 }
+            if c == 255 {
+                src += 1
+                c = if src < l { int(cmd[src]) } else { 0 }
+                if c != 255 {
+                    // 255,!255 - skip both
+                    src += 1
+                    skip = true
+                }
+                // 255,255 - retain one 255
+            }
+            if !skip {
+                // NUL => '\n'
+                cmd[dst] = if c != 0 { byte(c) } else { byte(10) }
+                dst += 1
+                src += 1
+            }
+            if !(src < l) { break }
+        }
+        outLen = dst
+    } else {
+        // no NULs and no 255s up to l: the string is cmd[0..l]
+        outLen = l
+    }
+    // C string: up to the first NUL in cmd[0..outLen]
+    var cl = 0
+    while cl < outLen && cmd[cl] != 0 { cl += 1 }
+
+    if g.verbose > 1 { verboseLog(&cmd[0..cl]) }
+
+    var sp = -1
+    for i in 0..cl { if sp < 0 && cmd[i] == ' ' { sp = i } }
+    var cmdEnd = cl
+    g.hasArg = false
+    g.arg = ""
+    if sp >= 0 {
+        cmdEnd = sp
+        g.hasArg = true
+        g.arg = strFromBytes(&cmd[sp + 1..cl])
+    }
+    // Uppercase and pack into uint32_t first word of the command
+    var cmdval = 0
+    for i in 0..cmdEnd { cmdval = ((cmdval << 8) + (int(cmd[i]) & 0xdf)) & 0xffffffff }
+    return cmdval
+}
+
+// ------------------------------------------------------------------------------ simple commands
+
+fn handlePwd(g: &G) {
+    var cwd = ""
+    match sys.getcwd() {
+        Some(c) { cwd = c }
+        None {}
+    }
+    let response = escapeText(" \"".bytes(), cwd.bytes(), '"', '"')
+    cmdioWrite(g, "257", &response)
+}
+
+fn handleCwd(g: &G) {
+    if !g.hasArg || sys.chdir(&g.arg) != 0 {
+        writeErr(g, FTP_FILEFAIL)
+        return
+    }
+    writeOk(g, FTP_CWDOK)
+}
+
+fn handleStat(g: &G) {
+    writeRaw(g, "211-Server status:\r\n TYPE: BINARY\r\n211 Ok\r\n")
+}
+
+fn handleFeat(g: &G, status: str) {
+    cmdioWrite(g, &status, "-Features:".bytes())
+    writeRaw(g, " EPSV\r\n PASV\r\n REST STREAM\r\n MDTM\r\n SIZE\r\n")
+    cmdioWrite(g, &status, " Ok".bytes())
+}
+
+// ------------------------------------------------------------------------------ download commands
+
+fn pasvActive(g: &G): bool { return g.pasvListenFd > 1 }
+
+fn portPasvCleanup(g: mut &G) {
+    g.portActive = false
+    if g.pasvListenFd > 1 { sys.close(g.pasvListenFd) }
+    g.pasvListenFd = -1
+}
+
+// The data connection fd, or -1 (after the error reply); clears port/pasv data.
+fn getRemoteTransferFd(g: mut &G, msg: &str): int {
+    var remoteFd = -1
+    if pasvActive(&g) {
+        waitFd(mut &g, g.pasvListenFd, sys.POLLIN)
+        let a = sys.accept(g.pasvListenFd, 0)
+        remoteFd = a.rc
+        if remoteFd < 0 {
+            writeErr(&g, FTP_BADSENDCONN)
+        } else {
+            xconnect.setsockoptKeepalive(remoteFd)
+        }
+    } else {
+        // Exits on error
+        remoteFd = xconnect.xconnectStream(&g.portAddr)
+    }
+    portPasvCleanup(mut &g)
+    if remoteFd < 0 { return remoteFd }
+    cmdioWrite(&g, "150", msg.bytes())
+    return remoteFd
+}
+
+// If there were neither PASV nor PORT, emits the error code to the peer.
+fn portOrPasvWasSeen(g: &G): bool {
+    if !pasvActive(g) && !g.portActive {
+        writeRaw(g, "425 Use PORT/PASV first\r\n")
+        return false
+    }
+    return true
+}
+
+fn bindForPassiveMode(g: mut &G): int {
+    portPasvCleanup(mut &g)
+    let fd = xconnect.xsocket(g.localAddr.family(), sys.SOCK_STREAM, 0)
+    g.pasvListenFd = fd
+    xconnect.setsockoptReuseaddr(fd)
+    g.localAddr.setPort(0)
+    xconnect.xbind(fd, &g.localAddr)
+    xconnect.xlisten(fd, 1)
+    let sn = sys.getsockname(fd, xconnect.LSA_SIZEOF_SA)
+    g.localAddr = xconnect.lsaFrom(&sn.sa, sn.len)
+    return g.localAddr.port()
+}
+
+fn handlePasv(g: mut &G) {
+    let port = bindForPassiveMode(mut &g)
+    var response = "0.0.0.0"
+    if g.localAddr.family() == sys.AF_INET {
+        response = match xconnect.sockaddr2dottedNoport(&g.localAddr) { Some(s) { s } None { "" } }
+    }
+    var commas = ""
+    for i in 0..len(response) { commas.addByte(if response[i] == '.' { byte(',') } else { response[i] }) }
+    writeRaw(&g, "227 PASV ok (" + commas + "," + (port >> 8).toStr() + "," + (port & 255).toStr() + ")\r\n")
+}
+
+fn handleEpsv(g: mut &G) {
+    let port = bindForPassiveMode(mut &g)
+    writeRaw(&g, "229 EPSV ok (|||" + port.toStr() + "|)\r\n")
+}
+
+fn lastComma(s: &str): int {
+    var i = len(s)
+    while i > 0 {
+        i -= 1
+        if s[i] == ',' { return i }
+    }
+    return -1
+}
+
+fn handlePort(g: mut &G) {
+    portPasvCleanup(mut &g)
+    if !g.hasArg {
+        writeErr(&g, FTP_BADCMD)
+        return
+    }
+    var raw = g.arg.clone()
+    var c = lastComma(&raw)
+    if c < 0 {
+        writeErr(&g, FTP_BADCMD)
+        return
+    }
+    let p1 = num.strtou(&raw[c + 1..len(raw)], 10)
+    raw = raw[0..c].clone()
+    if p1.err != 0 || p1.value > 0xff {
+        writeErr(&g, FTP_BADCMD)
+        return
+    }
+    c = lastComma(&raw)
+    if c < 0 {
+        writeErr(&g, FTP_BADCMD)
+        return
+    }
+    let p2 = num.strtou(&raw[c + 1..len(raw)], 10)
+    if p2.err != 0 || p2.value > 0xff {
+        writeErr(&g, FTP_BADCMD)
+        return
+    }
+    let port = p1.value | (p2.value << 8)
+    match xconnect.getPeerLsa(0) {
+        Some(l) {
+            g.portAddr = l
+            g.portAddr.setPort(port)
+            g.portActive = true
+        }
+        None {
+            writeErr(&g, FTP_BADCMD)
+            return
+        }
+    }
+    writeOk(&g, FTP_PORTOK)
+}
+
+fn handleRest(g: mut &G) {
+    // When ftp_arg == NULL simply restart from beginning
+    g.restartPos = if g.hasArg { num.xatoul(&g.arg) } else { 0 }
+    writeOk(&g, FTP_RESTOK)
+}
+
+// bb_copyfd_eof(local, remote): the bytes copied, -1 on error.
+fn copyToRemote(g: mut &G, src: int, dst: int): int {
+    var total = 0
+    var buf: []byte = array(32 * 1024, byte(0))
+    while true {
+        let n = sys.read(src, mut &buf, 32 * 1024)
+        if n < 0 {
+            if sys.errno() == sys.EINTR { continue }
+            bb.perrorMsg("read error")
+            return -1
+        }
+        if n == 0 { break }
+        var off = 0
+        while off < n {
+            waitFd(mut &g, dst, sys.POLLOUT)
+            let w = sys.safeWrite(dst, &buf[off..n], n - off)
+            if w < 0 {
+                if sys.errno() == sys.EINTR || sys.errno() == sys.EAGAIN { continue }
+                bb.perrorMsg("write error")
+                return -1
+            }
+            off += w
+        }
+        total += n
+    }
+    return total
+}
+
+// bb_copyfd_eof(remote, local)
+fn copyFromRemote(g: mut &G, src: int, dst: int): int {
+    var total = 0
+    var buf: []byte = array(32 * 1024, byte(0))
+    while true {
+        waitFd(mut &g, src, sys.POLLIN)
+        let n = sys.read(src, mut &buf, 32 * 1024)
+        if n < 0 {
+            if sys.errno() == sys.EINTR { continue }
+            bb.perrorMsg("read error")
+            return -1
+        }
+        if n == 0 { break }
+        var off = 0
+        while off < n {
+            let w = sys.safeWrite(dst, &buf[off..n], n - off)
+            if w < 0 {
+                if sys.errno() == sys.EINTR { continue }
+                bb.perrorMsg("write error")
+                return -1
+            }
+            off += w
+        }
+        total += n
+    }
+    return total
+}
+
+fn handleRetr(g: mut &G) {
+    let offset = g.restartPos
+    g.restartPos = 0
+    if !portOrPasvWasSeen(&g) { return }
+    // O_NONBLOCK is useful if file happens to be a device node
+    var localFileFd = -1
+    if g.hasArg { localFileFd = sys.open3(&g.arg, sys.O_RDONLY | sys.O_NONBLOCK, 0) }
+    if localFileFd < 0 {
+        writeErr(&g, FTP_FILEFAIL)
+        return
+    }
+    let st = sys.fstat(localFileFd)
+    if !st.isSome() || !st.unwrap().isReg() {
+        // Note - pretend open failed
+        writeErr(&g, FTP_FILEFAIL)
+        sys.close(localFileFd)
+        return
+    }
+    let size = st.unwrap().size
+    g.localFileFd = localFileFd
+    // Now deactive O_NONBLOCK, otherwise we have a problem on DMAPI filesystems such as XFS DMAPI.
+    xconnect.ndelayOff(localFileFd)
+    // Set the download offset (from REST) if any
+    if offset != 0 { xio.xlseek(localFileFd, offset, sys.SEEK_SET) }
+
+    let response = " Opening BINARY connection for " + g.arg + " (" + size.toStr() + " bytes)"
+    let remoteFd = getRemoteTransferFd(mut &g, &response)
+    if remoteFd >= 0 {
+        let transferred = copyToRemote(mut &g, localFileFd, remoteFd)
+        sys.close(remoteFd)
+        if transferred < 0 { writeErr(&g, FTP_BADSENDFILE) } else { writeOk(&g, FTP_TRANSFEROK) }
+    }
+    sys.close(localFileFd)
+    g.localFileFd = 0
+}
+
+// ------------------------------------------------------------------------------ list commands
+
+// popen_ls: the read end of a pipe fed by ls in a forked child.
+fn popenLs(g: &G, opt: &str): int {
+    var argv: []str = ["ftpd", opt.clone(), "--"]
+    if g.hasArg {
+        var a = g.arg.clone()
+        var hasA = true
+        // Improve compatibility with non-RFC conforming FTP clients which send e.g. "LIST -l",
+        // "LIST -la", "LIST -aL".
+        if len(a) > 0 && a[0] == '-' {
+            var sp = -1
+            for i in 0..len(a) { if sp < 0 && a[i] == ' ' { sp = i } }
+            if sp >= 0 { a = a[sp + 1..len(a)].clone() } else { hasA = false }
+        }
+        if hasA { append(mut &argv, a) }
+    }
+    let outfd = sys.pipe().unwrap()
+    bb.flushAll()
+    let pid = sys.fork()
+    if pid < 0 { bb.perrorMsgAndDie("fork") }
+    if pid == 0 {
+        // child. NB: close _first_, then move fd!
+        sys.close(outfd.r)
+        xio.xmoveFd(outfd.w, 1)
+        // Opening /dev/null in chroot is hard. Just making sure STDIN_FILENO is opened to
+        // something harmless. Paranoia, ls won't read it anyway
+        sys.close(0)
+        sys.dup(1)             // copy will become STDIN_FILENO
+        let rc = ls.main(argv)
+        bb.xexit(rc)
+    }
+    // parent
+    sys.close(outfd.w)
+    return outfd.r
+}
+
+// All the output of the ls child, split into lines (each keeps its "\n" when it had one).
+fn readLsLines(g: mut &G, fd: int): []str {
+    var lines: []str = []
+    var cur: []byte = []
+    var buf: []byte = array(4096, byte(0))
+    while true {
+        waitFd(mut &g, fd, sys.POLLIN)
+        let n = sys.read(fd, mut &buf, 4096)
+        if n < 0 && sys.errno() == sys.EINTR { continue }
+        if n <= 0 { break }
+        for i in 0..n {
+            append(mut &cur, buf[i])
+            if buf[i] == '\n' {
+                append(mut &lines, strFromBytes(&cur))
+                cur = []
+            }
+        }
+    }
+    if len(cur) > 0 { append(mut &lines, strFromBytes(&cur)) }
+    return lines
+}
+
+const USE_CTRL_CONN: int = 1
+const LONG_LISTING: int = 2
+
+fn handleDirCommon(g: mut &G, opts: int) {
+    if opts & USE_CTRL_CONN == 0 && !portOrPasvWasSeen(&g) { return }
+    let lsFd = popenLs(&g, if opts & LONG_LISTING != 0 { "-lA" } else { "-1A" })
+    // FIXME: filenames with embedded newlines are mishandled
+    let lines = readLsLines(mut &g, lsFd)
+    sys.close(lsFd)
+    if opts & USE_CTRL_CONN != 0 {
+        // STAT <filename>
+        writeRaw(&g, "213-File status:\r\n")
+        for i in 0..len(lines) {
+            var line = lines[i].clone()
+            if len(line) > 0 && line[len(line) - 1] == '\n' { line = line[0..len(line) - 1].clone() }
+            // Hack: 0 results in no status at all
+            cmdioWrite(&g, "", line.bytes())
+        }
+        writeOk(&g, FTP_STATFILE_OK)
+    } else {
+        // LIST/NLST [<filename>]
+        let remoteFd = getRemoteTransferFd(mut &g, " Directory listing")
+        if remoteFd >= 0 {
+            for i in 0..len(lines) {
+                // I've seen clients complaining when they are fed with ls output with bare '\n'.
+                // Replace trailing "\n\0" with "\r\n".
+                var out: []byte = []
+                let lb = lines[i].bytes()
+                for k in 0..len(lb) { append(mut &out, lb[k]) }
+                let n = len(out)
+                if n != 0 { out[n - 1] = '\r' }
+                append(mut &out, '\n')
+                var off = 0
+                while off < len(out) {
+                    waitFd(mut &g, remoteFd, sys.POLLOUT)
+                    let w = sys.safeWrite(remoteFd, &out[off..len(out)], len(out) - off)
+                    if w < 0 {
+                        if sys.errno() == sys.EINTR || sys.errno() == sys.EAGAIN { continue }
+                        bb.perrorMsgAndDie("write error")
+                    }
+                    off += w
+                }
+            }
+            sys.close(remoteFd)
+        }
+        writeOk(&g, FTP_TRANSFEROK)
+    }
+}
+
+fn two(n: int): str { return if n < 10 { "0" + n.toStr() } else { n.toStr() } }
+
+fn handleSizeOrMdtm(g: &G, needSize: bool) {
+    var ok = g.hasArg
+    var size = 0
+    var mtime = 0
+    if ok {
+        let st = sys.stat(&g.arg)
+        if !st.isSome() || !st.unwrap().isReg() {
+            ok = false
+        } else {
+            size = st.unwrap().size
+            mtime = st.unwrap().mtime
+        }
+    }
+    if !ok {
+        writeErr(g, FTP_FILEFAIL)
+        return
+    }
+    if needSize {
+        writeRaw(g, "213 " + size.toStr() + "\r\n")
+    } else {
+        let tm = sys.gmtime(mtime)
+        var y = (tm.year + 1900).toStr()
+        while len(y) < 4 { y = "0" + y }
+        writeRaw(g, "213 " + y + two(tm.mon + 1) + two(tm.mday) + two(tm.hour) + two(tm.min) + two(tm.sec) + "\r\n")
+    }
+}
+
+// ------------------------------------------------------------------------------ upload commands
+
+fn handleMkd(g: &G) {
+    if !g.hasArg || sys.mkdir(&g.arg, 511) != 0 {
+        writeErr(g, FTP_FILEFAIL)
+        return
+    }
+    writeOk(g, FTP_MKDIROK)
+}
+
+fn handleRmd(g: &G) {
+    if !g.hasArg || sys.rmdir(&g.arg) != 0 {
+        writeErr(g, FTP_FILEFAIL)
+        return
+    }
+    writeOk(g, FTP_RMDIROK)
+}
+
+fn handleDele(g: &G) {
+    if !g.hasArg || sys.unlink(&g.arg) != 0 {
+        writeErr(g, FTP_FILEFAIL)
+        return
+    }
+    writeOk(g, FTP_DELEOK)
+}
+
+fn handleRnfr(g: mut &G) {
+    g.rnfr = g.arg.clone()
+    g.hasRnfr = true
+    writeOk(&g, FTP_RNFROK)
+}
+
+fn handleRnto(g: mut &G) {
+    // If we didn't get a RNFR, throw a wobbly
+    if !g.hasRnfr || !g.hasArg {
+        writeRaw(&g, "503 Use RNFR first\r\n")
+        return
+    }
+    let retval = sys.rename(&g.rnfr, &g.arg)
+    g.rnfr = ""
+    g.hasRnfr = false
+    if retval != 0 {
+        writeErr(&g, FTP_FILEFAIL)
+        return
+    }
+    writeOk(&g, FTP_RENAMEOK)
+}
+
+fn handleUploadCommon(g: mut &G, isAppend: bool, isUnique: bool) {
+    let offset = g.restartPos
+    g.restartPos = 0
+    if !portOrPasvWasSeen(&g) { return }
+
+    var tempname = ""
+    var hasTemp = false
+    var localFileFd = -1
+    if isUnique {
+        tempname = "uniq.XXXXXX"
+        hasTemp = true
+        localFileFd = sys.mkstemp(mut &tempname)
+    } else if g.hasArg {
+        var flags = sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC
+        if isAppend { flags = sys.O_WRONLY | sys.O_CREAT | sys.O_APPEND }
+        if offset != 0 { flags = sys.O_WRONLY | sys.O_CREAT }
+        localFileFd = sys.open3(&g.arg, flags, 438)
+    }
+    var bad = localFileFd < 0
+    if !bad {
+        let st = sys.fstat(localFileFd)
+        if !st.isSome() || !st.unwrap().isReg() { bad = true }
+    }
+    if bad {
+        writeErr(&g, FTP_UPLOADFAIL)
+        if localFileFd >= 0 {
+            sys.close(localFileFd)
+            g.localFileFd = 0
+        }
+        return
+    }
+    g.localFileFd = localFileFd
+    if offset != 0 { xio.xlseek(localFileFd, offset, sys.SEEK_SET) }
+
+    let msg = if hasTemp { " FILE: " + tempname } else { " Ok to send data" }
+    let remoteFd = getRemoteTransferFd(mut &g, &msg)
+    if remoteFd >= 0 {
+        let transferred = copyFromRemote(mut &g, remoteFd, localFileFd)
+        sys.close(remoteFd)
+        if transferred < 0 { writeErr(&g, FTP_BADSENDFILE) } else { writeOk(&g, FTP_TRANSFEROK) }
+    }
+    sys.close(localFileFd)
+    g.localFileFd = 0
+}
+
+// ------------------------------------------------------------------------------ main
+
+pub fn main(argvIn: []str): int {
+    var args = argvIn
+    var g = G{pasvListenFd: -1, localFileFd: 0, endTime: 0, timeout: 2 * 60, verbose: 0, localFilePos: 0, restartPos: 0,
+        localAddr: xconnect.newLsa(0), portActive: false, portAddr: xconnect.newLsa(0), hasArg: false, arg: "", rnfr: "",
+        hasRnfr: false, alarmAtMs: 0, inBuf: array(4096, byte(0)), inPos: 0, inLen: 0}
+    var absTimeout = 1 * 60 * 60
+
+    let o = getopt.getopt32(&args, "^AvSwt:+T:+a:\0vv:SS")
+    let opts = o.flags
+    if o.on('t') { g.timeout = o.num('t') }
+    if o.on('T') { absTimeout = o.num('T') }
+    g.verbose = o.count('v')
+    let verboseS = o.count('S')
+    if g.verbose < verboseS { g.verbose = verboseS }
+    if (absTimeout | g.timeout) != 0 {
+        if absTimeout == 0 { absTimeout = 0x7fffffff }
+        g.endTime = (time.monotonicSec() + absTimeout) & 0xffffffff
+        if g.timeout > absTimeout { g.timeout = absTimeout }
+    }
+
+    match xconnect.getSockLsa(0) {
+        Some(l) { g.localAddr = l }
+        None {
+            // This is confusing: "stdin is not a socket". Better:
+            bb.showUsage()
+        }
+    }
+
+    if opts & OPT_v == 0 { bb.setLogmode(false) }
+    if opts & (OPT_v | OPT_S) != 0 { bb.setApplet("ftpd[" + sys.getpid().toStr() + "]") }
+
+    // Signals
+    // We'll always take EPIPE rather than a rude signal, thanks
+    sys.signalDisp(sys.SIGPIPE, sys.SIG_IGN)   // SIGNALS: the C does ignore SIGPIPE
+    // LIST command spawns chilren. Prevent zombies
+    sys.signalDisp(sys.SIGCHLD, sys.SIG_IGN)   // SIGNALS: the C does ignore SIGCHLD (no zombies)
+
+    // Set up options on the command socket (do we need these all? why?)
+    xconnect.setsockopt1(0, sys.IPPROTO_TCP, 1)       // TCP_NODELAY
+    xconnect.setsockoptKeepalive(0)
+    // Telnet protocol over command link may send "urgent" data, we prefer it to be received in
+    // the "normal" data stream:
+    xconnect.setsockoptSolSocket1(0, 10)               // SO_OOBINLINE
+
+    writeOk(&g, FTP_GREET)
+
+    var pw: Option[bb_pwd.Passwd] = None
+    if opts & OPT_A == 0 {
+        var loggedIn = false
+        while !loggedIn {
+            let cmdval = getCmdAndArg(mut &g)
+            if cmdval == C_USER {
+                if o.on('a') && g.arg == "anonymous" {
+                    pw = bb_pwd.getpwnam(o.arg('a'))
+                    if pw.isSome() { break }          // does not even ask for password
+                }
+                pw = bb_pwd.getpwnam(&g.arg)
+                writeRaw(&g, "331 Specify password\r\n")
+            } else if cmdval == C_PASS {
+                if correct_password.checkPassword(&pw, &g.arg) > 0 {
+                    loggedIn = true                   // login success
+                } else {
+                    writeRaw(&g, "530 Login failed\r\n")
+                    pw = None
+                }
+            } else if cmdval == C_QUIT {
+                writeOk(&g, FTP_GOODBYE)
+                return 0
+            } else {
+                writeRaw(&g, "530 Login with USER+PASS\r\n")
+            }
+        }
+        writeOk(&g, FTP_LOGINOK)
+    }
+
+    // Do this after auth, else /etc/passwd is not accessible
+    let rest = o.argv.clone()
+    if len(rest) > 0 {
+        var basedir = rest[0].clone()
+        if sys.chroot(&basedir) == 0 { basedir = "/" }
+        // If chroot failed, assume that we aren't root, and at least chdir to the specified DIR
+        // (older versions were dying with error message). If chroot worked, move current dir to new "/":
+        change_identity.xchdir(&basedir)
+    }
+
+    match pw {
+        Some(p) { change_identity.changeIdentity(&p) }
+        None {}                  // else: -A is in effect
+    }
+
+    while true {
+        let cmdval = getCmdAndArg(mut &g)
+        if cmdval == C_QUIT {
+            writeOk(&g, FTP_GOODBYE)
+            return 0
+        } else if cmdval == C_USER {
+            // This would mean "ok, now give me PASS". vsftpd can be configured to not require
+            // that, and this also saves one roundtrip:
+            writeOk(&g, FTP_LOGINOK)
+        } else if cmdval == C_PASS {
+            writeOk(&g, FTP_LOGINOK)
+        } else if cmdval == C_NOOP {
+            writeOk(&g, FTP_NOOPOK)
+        } else if cmdval == C_TYPE {
+            writeOk(&g, FTP_TYPEOK)
+        } else if cmdval == C_STRU {
+            writeOk(&g, FTP_STRUOK)
+        } else if cmdval == C_MODE {
+            writeOk(&g, FTP_MODEOK)
+        } else if cmdval == C_ALLO {
+            writeOk(&g, FTP_ALLOOK)
+        } else if cmdval == C_SYST {
+            writeRaw(&g, "215 UNIX Type: L8\r\n")
+        } else if cmdval == C_PWD || cmdval == C_XPWD {
+            handlePwd(&g)
+        } else if cmdval == C_CWD {
+            handleCwd(&g)
+        } else if cmdval == C_CDUP {          // cd ..
+            g.hasArg = true
+            g.arg = ".."
+            handleCwd(&g)
+        } else if cmdval == C_HELP || cmdval == C_FEAT {
+            // HELP is nearly useless, but we can reuse FEAT for it
+            handleFeat(&g, if cmdval == C_HELP { "214" } else { "211" })
+        } else if cmdval == C_LIST {          // ls -l
+            handleDirCommon(mut &g, LONG_LISTING)
+        } else if cmdval == C_NLST {          // "name list", bare ls
+            handleDirCommon(mut &g, 0)
+        } else if cmdval == C_SIZE || cmdval == C_MDTM {
+            handleSizeOrMdtm(&g, cmdval == C_SIZE)
+        } else if cmdval == C_STAT {
+            if !g.hasArg { handleStat(&g) } else { handleDirCommon(mut &g, LONG_LISTING + USE_CTRL_CONN) }
+        } else if cmdval == C_PASV {
+            handlePasv(mut &g)
+        } else if cmdval == C_EPSV {
+            handleEpsv(mut &g)
+        } else if cmdval == C_RETR {
+            handleRetr(mut &g)
+        } else if cmdval == C_PORT {
+            handlePort(mut &g)
+        } else if cmdval == C_REST {
+            handleRest(mut &g)
+        } else if opts & OPT_w != 0 && cmdval == C_STOR {
+            handleUploadCommon(mut &g, false, false)
+        } else if opts & OPT_w != 0 && cmdval == C_MKD {
+            handleMkd(&g)
+        } else if opts & OPT_w != 0 && cmdval == C_RMD {
+            handleRmd(&g)
+        } else if opts & OPT_w != 0 && cmdval == C_DELE {
+            handleDele(&g)
+        } else if opts & OPT_w != 0 && cmdval == C_RNFR {      // "rename from"
+            handleRnfr(mut &g)
+        } else if opts & OPT_w != 0 && cmdval == C_RNTO {      // "rename to"
+            handleRnto(mut &g)
+        } else if opts & OPT_w != 0 && cmdval == C_APPE {
+            g.restartPos = 0
+            handleUploadCommon(mut &g, true, false)
+        } else if opts & OPT_w != 0 && cmdval == C_STOU {      // "store unique"
+            g.restartPos = 0
+            handleUploadCommon(mut &g, false, true)
+        } else {
+            writeRaw(&g, "500 Unknown command\r\n")
+        }
+    }
+    return 0
+}
