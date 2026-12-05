@@ -4898,6 +4898,16 @@ it, in both transports. It is now the runtime's default (native backend,
 both modes): `LXL_SPIN_US=N` polls a fixed N us, `0` never, `aN` adapts
 up to N us.
 
+Fixed later (2026-12-05): the poll also stops when a helper finishes a
+blocking call. It looked only at the ring or epoll, so a task waiting on a
+step of SQLite (a job on the helper pool, which wakes the loop through the
+eventfd only when the loop sleeps) cost a whole window each time, and the
+window, measured from that wait, never shrank. lxa, which reads its
+transcript a step at a time, spent four fifths of its CPU there: a turn of
+five model steps in a 2,700-entry session took 1.7 s of CPU, and 0.4 s
+after the fix (the same as `LXL_SPIN_US=0`). The pool's round trip in
+`bench/tasks.lxl` (no sockets, so no poll) is unchanged.
+
 ### 9.65 io_uring by default; both modes in the gate
 
 Step 3 of 9.58's plan. With 9.60 to 9.64 the ring is ahead of epoll and

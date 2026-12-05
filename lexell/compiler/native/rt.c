@@ -2924,6 +2924,7 @@ static int64_t rt_npjobs;                  /* of them, those in a par.map: while
 #define RT_POOL_TAG (~(uint64_t)0)
 static void rt_pool_drain(bool rd);
 static int rt_pool_check(int ms);
+static bool rt_pool_done(void);
 static int rt_pool_asleep;
 static rt_task** rt_heap;
 static int64_t rt_nheap, rt_cheap;
@@ -3239,7 +3240,7 @@ static void rt_poll(bool block, const char* w) {
                 do {
                     if (rt_ring >= 0) { rt_ur_submit(0, 0); rt_ur_reap(ev, 256); }
                     else rt_epoll_events(ev, SYS4(S_EPOLL_WAIT, rt_epfd, ev, 256, 0));
-                } while (!rt_rq_head && rt_mono() < end);
+                } while (!rt_rq_head && !rt_pool_done() && rt_mono() < end);
                 if (rt_rq_head && idle_from) { rt_spin_note(rt_mono() - idle_from); idle_from = 0; }
             }
             continue;                       /* timers again; then sleep if still nothing */
@@ -4003,6 +4004,11 @@ static void rt_pool_drain(bool rd) {
    the done list and a load of rt_pool_asleep on the helper, a store of rt_pool_asleep and a load
    of the done list here, each pair with a full fence between, so one side sees the other). Then
    wakes the tasks of the jobs done. The new ms: 0 when there were any. */
+/* A helper's job has finished: the loop's polling before sleeping (rt_poll) stops for it, since
+   rt_pool_check picks it up. Without this a task waiting on a blocking call (a step of SQLite)
+   cost a whole window of polling each time, and the window, measured from that wait, never
+   shrank: lxa spent four fifths of its time there. */
+static bool rt_pool_done(void) { return __atomic_load_n(&rt_jdone, __ATOMIC_ACQUIRE) != 0; }
 static int rt_pool_check(int ms) {
     if (ms != 0 && !rt_pool_spin()) {
         __atomic_store_n(&rt_pool_asleep, 1, __ATOMIC_SEQ_CST);

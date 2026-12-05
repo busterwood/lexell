@@ -1609,7 +1609,8 @@ loop for sockets (`net`) and timers. The rules the language relies on:
   pool instead. Polling before sleeping: when the loop would sleep with
   tasks waiting for I/O, it first looks without waiting (never past the
   nearest timer), for a window that adapts to how soon events have come
-  (up to 50 us, none when they come late); `LXL_SPIN_US=N` polls a fixed N
+  (up to 50 us, none when they come late; it stops when a blocking call
+  finishes); `LXL_SPIN_US=N` polls a fixed N
   microseconds, `0` never, `aN` adapts up to N. Observable behaviour is the
   same either way; only CPU time and latency change.
 - `par.map(xs, f)` (`lib/par.lxl`; design/parallel.md) gives what a loop of
