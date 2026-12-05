@@ -45,6 +45,8 @@
 | hexdump | util-linux/hexdump.c | 10/10 (3 big-endian skipped by the test itself) | 107/107 |  |
 | hostid | coreutils/hostid.c | 1/1 | 7/7 |  |
 | ionice | util-linux/ionice.c | - | 23/23 |  |
+| ipcrm | util-linux/ipcrm.c | - | 32/32 |  |
+| ipcs | util-linux/ipcs.c | - | 28/28 |  |
 | join | coreutils/join.c | 11/11 | 48/48 |  |
 | linux32 | util-linux/setarch.c | - | in setarch cases |  |
 | linux64 | util-linux/setarch.c | - | in setarch cases |  |
