@@ -66,10 +66,12 @@
 | mknod | coreutils/mknod.c | n/a | 18/18 |  |
 | mktemp | coreutils/mktemp.c | n/a | 32/32 |  |
 | mv | coreutils/mv.c | 14/14 | 67/67 | 5/5 |
+| nc | networking/nc.c (nc_bloaty) | n/a | 57/57 |  |
 | nice | coreutils/nice.c |  | 35/35 | 3/3 |
 | nl | coreutils/nl.c | 3/3 | 30/30 |  |
 | nohup | coreutils/nohup.c |  | 21/21 | 7/7 |
 | nproc | coreutils/nproc.c |  | 20/20 |  |
+| nslookup | networking/nslookup.c | n/a | 82/82 |  |
 | od | coreutils/od.c | 22/22 | 65/65 |  |
 | paste | coreutils/paste.c | 7/7 | 32/32 |  |
 | patch | editors/patch.c | 14/14 | 87/87 (1 skipped: the reference segfaults on -p-1) | 1/1 |

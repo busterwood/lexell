@@ -29,11 +29,16 @@ while True:
     c.close()
 EOF_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 srv.py & waitfor ready.4343
 bb whois -h 127.0.0.1 -p 4343 example.com; echo rc=$?
 EOF_INNER
@@ -69,11 +74,16 @@ while True:
     c.close()
 EOF_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 srv.py & waitfor ready.4343
 bb whois -h 127.0.0.1 -p 4343 example.com >/dev/null; od -c q.4343.log
 EOF_INNER
@@ -109,11 +119,16 @@ while True:
     c.close()
 EOF_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 srv.py & waitfor ready.4343
 bb whois -h 127.0.0.1:4343 example.com; echo rc=$?
 EOF_INNER
@@ -150,11 +165,16 @@ while True:
     c.close()
 EOF_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 srv.py & waitfor ready.4343
 bb whois -h 127.0.0.1 -p 4343 example.com; echo rc=$?; cat q.4343.log
 EOF_INNER
@@ -190,11 +210,16 @@ while True:
     c.close()
 EOF_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 srv.py & waitfor ready.4343
 bb whois -h 127.0.0.1 -p 4343 example.com; echo rc=$?; cat q.4343.log
 EOF_INNER
@@ -230,11 +255,16 @@ while True:
     c.close()
 EOF_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 srv.py & waitfor ready.4343
 bb whois -h 127.0.0.1 -p 4343 example.com; echo rc=$?; cat q.4343.log
 EOF_INNER
@@ -270,11 +300,16 @@ while True:
     c.close()
 EOF_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 srv.py & waitfor ready.4343
 bb whois -h 127.0.0.1 -p 4343 example.com | od -c
 EOF_INNER
@@ -310,11 +345,16 @@ while True:
     c.close()
 EOF_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 srv.py & waitfor ready.4343
 bb whois -h 127.0.0.1 -p 4343 example.com | od -c
 EOF_INNER
@@ -350,11 +390,16 @@ while True:
     c.close()
 EOF_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 srv.py & waitfor ready.4343
 bb whois -h 127.0.0.1 -p 4343 example.com | awk '{print length($0)}'
 EOF_INNER
@@ -390,11 +435,16 @@ while True:
     c.close()
 EOF_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 srv.py & waitfor ready.4343
 bb whois -h 127.0.0.1 -p 4343 example.com | wc -c
 EOF_INNER
@@ -430,11 +480,16 @@ while True:
     c.close()
 EOF_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 srv.py & waitfor ready.4343
 bb whois -h 127.0.0.1 -p 4343 example.com
 EOF_INNER
@@ -499,11 +554,16 @@ while True:
     c.close()
 EOF_srv2_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 srv.py & waitfor ready.4343
 python3 srv2.py & waitfor ready.43
 bb whois -h 127.0.0.1 -p 4343 example.com; echo rc=$?
@@ -569,11 +629,16 @@ while True:
     c.close()
 EOF_srv2_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 srv.py & waitfor ready.4343
 python3 srv2.py & waitfor ready.43
 bb whois -h 127.0.0.1 -p 4343 example.com
@@ -639,11 +704,16 @@ while True:
     c.close()
 EOF_srv2_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 srv.py & waitfor ready.4343
 python3 srv2.py & waitfor ready.43
 bb whois -i -h 127.0.0.1 -p 4343 example.com
@@ -680,11 +750,16 @@ while True:
     c.close()
 EOF_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 srv.py & waitfor ready.4343
 bb whois -h 127.0.0.1 -p 4343 example.com
 EOF_INNER
@@ -720,11 +795,16 @@ while True:
     c.close()
 EOF_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 srv.py & waitfor ready.4343
 bb whois -h 127.0.0.1 -p 4343 example.com
 EOF_INNER
@@ -760,72 +840,107 @@ while True:
     c.close()
 EOF_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 srv.py & waitfor ready.4343
 bb whois -h 127.0.0.1 -p 4343 a.com b.org; cat q.4343.log
 EOF_INNER
 unshare -rn bash t_inner.sh
 ## whois default server not reachable (no network) [timeout=20]
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 bb whois -p 43 example.com; echo rc=$?
 EOF_INNER
 unshare -rn bash t_inner.sh
 ## whois connection refused [timeout=20]
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 bb whois -h 127.0.0.1 -p 4999 example.com; echo rc=$?
 EOF_INNER
 unshare -rn bash t_inner.sh
 ## whois bad host [timeout=20]
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 bb whois -h 'a b' -p 43 example.com; echo rc=$?
 EOF_INNER
 unshare -rn bash t_inner.sh
 ## whois host with bad port [timeout=20]
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 bb whois -h 127.0.0.1:99999 example.com; echo rc=$?
 EOF_INNER
 unshare -rn bash t_inner.sh
 ## whois -p not a number [timeout=20]
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 bb whois -p x example.com; echo rc=$?
 EOF_INNER
 unshare -rn bash t_inner.sh
 ## whois -p negative [timeout=20]
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 bb whois -p -1 example.com; echo rc=$?
 EOF_INNER
 unshare -rn bash t_inner.sh
@@ -860,11 +975,16 @@ while True:
     c.close()
 EOF_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 srv.py & waitfor ready.4343
 bb whois -h '[::1]' -p 4343 example.com; echo rc=$?
 EOF_INNER

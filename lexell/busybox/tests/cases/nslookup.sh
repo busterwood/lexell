@@ -43,14 +43,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup example.com 127.0.0.1; echo rc=$?; cat q.log
@@ -102,14 +103,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup example.com 127.0.0.1; echo rc=$?
@@ -160,14 +162,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup example.com 127.0.0.1; echo rc=$?
@@ -218,14 +221,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -debug example.com 127.0.0.1 | norm_t; echo rc=$?
@@ -275,14 +279,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -debug example.com 127.0.0.1 | norm_t
@@ -332,14 +337,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=mx example.com 127.0.0.1; echo rc=$?; cat q.log
@@ -389,14 +395,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=ns example.com 127.0.0.1; echo rc=$?; cat q.log
@@ -446,14 +453,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=cname example.com 127.0.0.1; echo rc=$?; cat q.log
@@ -503,14 +511,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=txt example.com 127.0.0.1; echo rc=$?; cat q.log
@@ -560,14 +569,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=srv example.com 127.0.0.1; echo rc=$?; cat q.log
@@ -617,14 +627,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=a example.com 127.0.0.1; echo rc=$?; cat q.log
@@ -674,14 +685,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=aaaa example.com 127.0.0.1; echo rc=$?; cat q.log
@@ -731,14 +743,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=soa example.com 127.0.0.1; echo rc=$?; cat q.log
@@ -788,14 +801,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=any example.com 127.0.0.1; echo rc=$?; cat q.log
@@ -845,14 +859,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=MX example.com 127.0.0.1
@@ -902,14 +917,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -querytype=ns example.com 127.0.0.1; bb nslookup -ty=ns example.com 127.0.0.1; bb nslookup -q=ns example.com 127.0.0.1; bb nslookup -qu=ns example.com 127.0.0.1
@@ -961,14 +977,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=ns -type=mx -type=a example.com 127.0.0.1; cat q.log
@@ -1018,14 +1035,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup 1.2.3.4 127.0.0.1; echo rc=$?; cat q.log
@@ -1075,14 +1093,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup 2001:db8::1 127.0.0.1; echo rc=$?; cat q.log
@@ -1132,14 +1151,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup ::ffff:1.2.3.4 127.0.0.1; cat q.log
@@ -1189,14 +1209,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup 1.2.3 127.0.0.1; bb nslookup 01.2.3.4 127.0.0.1; cat q.log
@@ -1246,14 +1267,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup nonexistent.example.com 127.0.0.1; echo rc=$?
@@ -1303,14 +1325,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=a example.com 127.0.0.1; echo rc=$?; bb nslookup -type=ns example.com 127.0.0.1; echo rc=$?
@@ -1360,14 +1383,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=a example.com 127.0.0.1; echo rc=$?; wc -l < q.log
@@ -1420,14 +1444,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=a example.com 127.0.0.1; echo rc=$?; wc -l < q.log
@@ -1477,14 +1502,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=a example.com 127.0.0.1; bb nslookup -type=ns example.com 127.0.0.1
@@ -1535,14 +1561,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=a example.com 127.0.0.1; echo rc=$?
@@ -1592,14 +1619,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=a example.com 127.0.0.1; echo rc=$?
@@ -1649,14 +1677,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=aaaa example.com 127.0.0.1; echo rc=$?
@@ -1706,14 +1735,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=mx example.com 127.0.0.1; echo rc=$?
@@ -1763,14 +1793,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=txt example.com 127.0.0.1; echo rc=$?
@@ -1820,14 +1851,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=txt example.com 127.0.0.1; echo rc=$?
@@ -1877,14 +1909,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=txt example.com 127.0.0.1; echo rc=$?
@@ -1934,14 +1967,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=srv example.com 127.0.0.1; bb nslookup -type=soa example.com 127.0.0.1
@@ -1991,14 +2025,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=soa example.com 127.0.0.1
@@ -2048,14 +2083,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=any example.com 127.0.0.1
@@ -2110,14 +2146,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=ns example.com 127.0.0.1
@@ -2169,14 +2206,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=ns example.com 127.0.0.1; echo rc=$?
@@ -2227,14 +2265,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=ns example.com 127.0.0.1
@@ -2284,14 +2323,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=a example.com 127.0.0.1; echo rc=$?
@@ -2342,14 +2382,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=a example.com 127.0.0.1; echo rc=$?
@@ -2399,20 +2440,21 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -retry=1 -timeout=1 -type=a example.com 127.0.0.1; echo rc=$?
 EOF_INNER
 unshare -rn bash t_inner.sh
-## nslookup no answer at all times out [timeout=30,timeout=20]
+## nslookup no answer at all times out [timeout=30]
 cat > dns.py <<'EOF_dns_py'
 import socket, struct, sys, time, signal
 signal.alarm(25)
@@ -2456,20 +2498,21 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -retry=1 -timeout=1 example.com 127.0.0.1; echo rc=$?
 EOF_INNER
 unshare -rn bash t_inner.sh
-## nslookup answers for only one of two queries [timeout=30,timeout=20]
+## nslookup answers for only one of two queries [timeout=30]
 cat > dns.py <<'EOF_dns_py'
 import socket, struct, sys, time, signal
 signal.alarm(25)
@@ -2514,29 +2557,31 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -retry=1 -timeout=1 example.com 127.0.0.1; echo rc=$?
 EOF_INNER
 unshare -rn bash t_inner.sh
-## nslookup server not listening: read errors then timeout [timeout=30,timeout=20]
+## nslookup server not listening: read errors then timeout [timeout=30]
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 bb nslookup -retry=1 -timeout=1 example.com 127.0.0.1; echo rc=$?
 EOF_INNER
@@ -2586,14 +2631,15 @@ def handler(p, name, qt):
 serve(5353, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.5353
 bb nslookup -port=5353 example.com 127.0.0.1; echo rc=$?
@@ -2644,14 +2690,15 @@ def handler(p, name, qt):
 serve(5353, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.5353
 bb nslookup example.com 127.0.0.1:5353; echo rc=$?
@@ -2659,33 +2706,35 @@ EOF_INNER
 unshare -rn bash t_inner.sh
 ## nslookup -port invalid [timeout=20]
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 bb nslookup -port=0 example.com 127.0.0.1; echo rc=$?; bb nslookup -port=70000 example.com 127.0.0.1; echo rc=$?; bb nslookup -port=x example.com 127.0.0.1; echo rc=$?; bb nslookup -port example.com 127.0.0.1; echo rc=$?
 EOF_INNER
 unshare -rn bash t_inner.sh
 ## nslookup -retry and -timeout invalid [timeout=20]
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 bb nslookup -retry=0 example.com 127.0.0.1; echo rc=$?; bb nslookup -timeout=0 example.com 127.0.0.1; echo rc=$?; bb nslookup -t=x example.com 127.0.0.1; echo rc=$?; bb nslookup -retry=x example.com 127.0.0.1; echo rc=$?
 EOF_INNER
 unshare -rn bash t_inner.sh
-## nslookup -t is timeout [timeout=30,timeout=20]
+## nslookup -t is timeout [timeout=30]
 cat > dns.py <<'EOF_dns_py'
 import socket, struct, sys, time, signal
 signal.alarm(25)
@@ -2729,20 +2778,21 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -t=1 -retry=1 example.com 127.0.0.1; echo rc=$?
 EOF_INNER
 unshare -rn bash t_inner.sh
-## nslookup -timeout long form [timeout=30,timeout=20]
+## nslookup -timeout long form [timeout=30]
 cat > dns.py <<'EOF_dns_py'
 import socket, struct, sys, time, signal
 signal.alarm(25)
@@ -2786,14 +2836,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -timeout=1 -retry=1 -type=a example.com 127.0.0.1; echo rc=$?
@@ -2801,112 +2852,120 @@ EOF_INNER
 unshare -rn bash t_inner.sh
 ## nslookup invalid query type [timeout=20]
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 bb nslookup -type=bogus example.com 127.0.0.1; echo rc=$?; bb nslookup -type= example.com 127.0.0.1; echo rc=$?
 EOF_INNER
 unshare -rn bash t_inner.sh
 ## nslookup unknown option is usage [timeout=20]
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 bb nslookup -bogus example.com 127.0.0.1; echo rc=$?
 EOF_INNER
 unshare -rn bash t_inner.sh
 ## nslookup ambiguous option abbreviation is usage [timeout=20]
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 bb nslookup -t example.com 127.0.0.1 >/dev/null 2>&1; bb nslookup -r= example.com 127.0.0.1 >/dev/null 2>&1; echo rc=$?; bb nslookup -ty -qu x 2>&1 | head -3
 EOF_INNER
 unshare -rn bash t_inner.sh
 ## nslookup no arguments is usage [timeout=20]
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 bb nslookup; echo rc=$?
 EOF_INNER
 unshare -rn bash t_inner.sh
 ## nslookup only options is usage [timeout=20]
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 bb nslookup -debug -type=a; echo rc=$?
 EOF_INNER
 unshare -rn bash t_inner.sh
 ## nslookup three operands is usage [timeout=20]
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 bb nslookup a b c; echo rc=$?
 EOF_INNER
 unshare -rn bash t_inner.sh
 ## nslookup --help [timeout=20]
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 bb nslookup --help; echo rc=$?
 EOF_INNER
 unshare -rn bash t_inner.sh
 ## nslookup bad server name [timeout=20]
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 bb nslookup example.com 'no such host'; echo rc=$?
 EOF_INNER
@@ -2955,14 +3014,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=a example.com localhost; echo rc=$?
@@ -3015,14 +3075,15 @@ cat > resolv.conf <<'EOF_resolv_conf'
 nameserver 127.0.0.1
 EOF_resolv_conf
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 mount --bind resolv.conf /etc/resolv.conf
 python3 dns.srv.py & waitfor ready.53
@@ -3082,14 +3143,15 @@ foo
 nameserver
 EOF_resolv_conf
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 mount --bind resolv.conf /etc/resolv.conf
 python3 dns.srv.py & waitfor ready.53
@@ -3143,21 +3205,22 @@ cat > resolv.conf <<'EOF_resolv_conf'
 nameserver   127.0.0.1
 EOF_resolv_conf
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 mount --bind resolv.conf /etc/resolv.conf
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=a example.com; echo rc=$?
 EOF_INNER
 unshare -rnm bash t_inner.sh
-## nslookup first resolv.conf server fails, the second answers [timeout=30,timeout=20]
+## nslookup first resolv.conf server fails, the second answers [timeout=30]
 cat > dns.py <<'EOF_dns_py'
 import socket, struct, sys, time, signal
 signal.alarm(25)
@@ -3205,14 +3268,15 @@ nameserver 127.0.0.2
 nameserver 127.0.0.1
 EOF_resolv_conf
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 mount --bind resolv.conf /etc/resolv.conf
 python3 dns.srv.py & waitfor ready.53
@@ -3266,14 +3330,15 @@ cat > resolv.conf <<'EOF_resolv_conf'
 search example.org
 EOF_resolv_conf
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 mount --bind resolv.conf /etc/resolv.conf
 python3 dns.srv.py & waitfor ready.53
@@ -3327,14 +3392,15 @@ cat > resolv.conf <<'EOF_resolv_conf'
 
 EOF_resolv_conf
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 mount --bind resolv.conf /etc/resolv.conf
 python3 dns.srv.py & waitfor ready.53
@@ -3389,14 +3455,15 @@ nameserver 127.0.0.1
 search foo.com bar.org
 EOF_resolv_conf
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 mount --bind resolv.conf /etc/resolv.conf
 python3 dns.srv.py & waitfor ready.53
@@ -3451,14 +3518,15 @@ nameserver 127.0.0.1
 search foo.com
 EOF_resolv_conf
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 mount --bind resolv.conf /etc/resolv.conf
 python3 dns.srv.py & waitfor ready.53
@@ -3515,14 +3583,15 @@ search b.org
 domain c.net
 EOF_resolv_conf
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 mount --bind resolv.conf /etc/resolv.conf
 python3 dns.srv.py & waitfor ready.53
@@ -3578,14 +3647,15 @@ search b.org
 domain c.net
 EOF_resolv_conf
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 mount --bind resolv.conf /etc/resolv.conf
 python3 dns.srv.py & waitfor ready.53
@@ -3640,14 +3710,15 @@ nameserver 127.0.0.1
 search foo.com
 EOF_resolv_conf
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 mount --bind resolv.conf /etc/resolv.conf
 python3 dns.srv.py & waitfor ready.53
@@ -3702,14 +3773,15 @@ nameserver 127.0.0.1
 search foo.com
 EOF_resolv_conf
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 mount --bind resolv.conf /etc/resolv.conf
 python3 dns.srv.py & waitfor ready.53
@@ -3764,14 +3836,15 @@ nameserver 127.0.0.1
 domain .
 EOF_resolv_conf
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 mount --bind resolv.conf /etc/resolv.conf
 python3 dns.srv.py & waitfor ready.53
@@ -3822,20 +3895,21 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=a example.com. 127.0.0.1; cat q.log
 EOF_INNER
 unshare -rn bash t_inner.sh
-## nslookup name with a label over 63 characters [timeout=30,timeout=20]
+## nslookup name with a label over 63 characters [timeout=30]
 cat > dns.py <<'EOF_dns_py'
 import socket, struct, sys, time, signal
 signal.alarm(25)
@@ -3879,20 +3953,21 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -retry=1 -timeout=1 -type=a xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.com 127.0.0.1; echo rc=$?
 EOF_INNER
 unshare -rn bash t_inner.sh
-## nslookup name with an empty label [timeout=30,timeout=20]
+## nslookup name with an empty label [timeout=30]
 cat > dns.py <<'EOF_dns_py'
 import socket, struct, sys, time, signal
 signal.alarm(25)
@@ -3936,20 +4011,21 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -retry=1 -timeout=1 -type=a a..b 127.0.0.1; echo rc=$?
 EOF_INNER
 unshare -rn bash t_inner.sh
-## nslookup name that is a dot [timeout=30,timeout=20]
+## nslookup name that is a dot [timeout=30]
 cat > dns.py <<'EOF_dns_py'
 import socket, struct, sys, time, signal
 signal.alarm(25)
@@ -3993,19 +4069,208 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -retry=1 -timeout=1 -type=a . 127.0.0.1; echo rc=$?
 EOF_INNER
 unshare -rn bash t_inner.sh
+## nslookup trust-ad option sets the AD bit [timeout=20]
+cat > dns.py <<'EOF_dns_py'
+import socket, struct, sys, time, signal
+signal.alarm(25)
+def enc(n):
+    if n in ('', '.'): return b'\0'
+    out = b''
+    for l in n.rstrip('.').split('.'):
+        out += bytes([len(l)]) + l.encode('latin1')
+    return out + b'\0'
+def rr(name, ty, rdata, ttl=60, cls=1):
+    return (name if isinstance(name, bytes) else enc(name)) + struct.pack('>HHIH', ty, cls, ttl, len(rdata)) + rdata
+def parseq(p):
+    id_, fl, qd, an, ns, ar = struct.unpack('>HHHHHH', p[:12])
+    i = 12; labels = []
+    while p[i]:
+        labels.append(p[i+1:i+1+p[i]].decode('latin1')); i += p[i] + 1
+    qtype, qclass = struct.unpack('>HH', p[i+1:i+5])
+    return id_, '.'.join(labels), qtype, p[12:i+5]
+def reply(p, answers=(), rcode=0, aa=0, authority=(), additional=(), flags_extra=0, id_=None):
+    id_q, name, qt, qsec = parseq(p)
+    fl = 0x8000 | 0x0100 | 0x0080 | (aa << 10) | rcode | flags_extra
+    return struct.pack('>HHHHHH', id_q if id_ is None else id_, fl, 1, len(answers), len(authority), len(additional)) + qsec + b''.join(answers) + b''.join(authority) + b''.join(additional)
+def serve(port, handler, host='127.0.0.1', log='q.log'):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind((host, port))
+    open('ready.%d' % port, 'w').close()
+    lg = open(log, 'a', buffering=1)
+    while True:
+        p, a = s.recvfrom(1024)
+        id_, name, qt, _ = parseq(p)
+        lg.write('%s %d flags=%02x%02x\n' % (name, qt, p[2], p[3]))
+        for r in handler(p, name, qt):
+            s.sendto(r, a)
+A = lambda ip: bytes(int(x) for x in ip.split('.'))
+AAAA = lambda ip: socket.inet_pton(socket.AF_INET6, ip)
+EOF_dns_py
+cat > dns.srv.py <<'EOF_dns_srv_py'
+from dns import *
+def handler(p, name, qt):
+    return [reply(p)]
+serve(53, handler)
+EOF_dns_srv_py
+cat > resolv.conf <<'EOF_resolv_conf'
+nameserver 127.0.0.1
+options ndots:1 trust-ad
+EOF_resolv_conf
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+mount --bind resolv.conf /etc/resolv.conf
+python3 dns.srv.py & waitfor ready.53
+bb nslookup example.com 127.0.0.1 >/dev/null; cat q.log
+EOF_INNER
+unshare -rnm bash t_inner.sh
+## nslookup options line without trust-ad leaves AD clear [timeout=20]
+cat > dns.py <<'EOF_dns_py'
+import socket, struct, sys, time, signal
+signal.alarm(25)
+def enc(n):
+    if n in ('', '.'): return b'\0'
+    out = b''
+    for l in n.rstrip('.').split('.'):
+        out += bytes([len(l)]) + l.encode('latin1')
+    return out + b'\0'
+def rr(name, ty, rdata, ttl=60, cls=1):
+    return (name if isinstance(name, bytes) else enc(name)) + struct.pack('>HHIH', ty, cls, ttl, len(rdata)) + rdata
+def parseq(p):
+    id_, fl, qd, an, ns, ar = struct.unpack('>HHHHHH', p[:12])
+    i = 12; labels = []
+    while p[i]:
+        labels.append(p[i+1:i+1+p[i]].decode('latin1')); i += p[i] + 1
+    qtype, qclass = struct.unpack('>HH', p[i+1:i+5])
+    return id_, '.'.join(labels), qtype, p[12:i+5]
+def reply(p, answers=(), rcode=0, aa=0, authority=(), additional=(), flags_extra=0, id_=None):
+    id_q, name, qt, qsec = parseq(p)
+    fl = 0x8000 | 0x0100 | 0x0080 | (aa << 10) | rcode | flags_extra
+    return struct.pack('>HHHHHH', id_q if id_ is None else id_, fl, 1, len(answers), len(authority), len(additional)) + qsec + b''.join(answers) + b''.join(authority) + b''.join(additional)
+def serve(port, handler, host='127.0.0.1', log='q.log'):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind((host, port))
+    open('ready.%d' % port, 'w').close()
+    lg = open(log, 'a', buffering=1)
+    while True:
+        p, a = s.recvfrom(1024)
+        id_, name, qt, _ = parseq(p)
+        lg.write('%s %d flags=%02x%02x\n' % (name, qt, p[2], p[3]))
+        for r in handler(p, name, qt):
+            s.sendto(r, a)
+A = lambda ip: bytes(int(x) for x in ip.split('.'))
+AAAA = lambda ip: socket.inet_pton(socket.AF_INET6, ip)
+EOF_dns_py
+cat > dns.srv.py <<'EOF_dns_srv_py'
+from dns import *
+def handler(p, name, qt):
+    return [reply(p)]
+serve(53, handler)
+EOF_dns_srv_py
+cat > resolv.conf <<'EOF_resolv_conf'
+nameserver 127.0.0.1
+options edns0
+EOF_resolv_conf
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+mount --bind resolv.conf /etc/resolv.conf
+python3 dns.srv.py & waitfor ready.53
+bb nslookup example.com 127.0.0.1 >/dev/null; cat q.log
+EOF_INNER
+unshare -rnm bash t_inner.sh
+## nslookup RES_OPTIONS trust-ad sets the AD bit [timeout=20]
+cat > dns.py <<'EOF_dns_py'
+import socket, struct, sys, time, signal
+signal.alarm(25)
+def enc(n):
+    if n in ('', '.'): return b'\0'
+    out = b''
+    for l in n.rstrip('.').split('.'):
+        out += bytes([len(l)]) + l.encode('latin1')
+    return out + b'\0'
+def rr(name, ty, rdata, ttl=60, cls=1):
+    return (name if isinstance(name, bytes) else enc(name)) + struct.pack('>HHIH', ty, cls, ttl, len(rdata)) + rdata
+def parseq(p):
+    id_, fl, qd, an, ns, ar = struct.unpack('>HHHHHH', p[:12])
+    i = 12; labels = []
+    while p[i]:
+        labels.append(p[i+1:i+1+p[i]].decode('latin1')); i += p[i] + 1
+    qtype, qclass = struct.unpack('>HH', p[i+1:i+5])
+    return id_, '.'.join(labels), qtype, p[12:i+5]
+def reply(p, answers=(), rcode=0, aa=0, authority=(), additional=(), flags_extra=0, id_=None):
+    id_q, name, qt, qsec = parseq(p)
+    fl = 0x8000 | 0x0100 | 0x0080 | (aa << 10) | rcode | flags_extra
+    return struct.pack('>HHHHHH', id_q if id_ is None else id_, fl, 1, len(answers), len(authority), len(additional)) + qsec + b''.join(answers) + b''.join(authority) + b''.join(additional)
+def serve(port, handler, host='127.0.0.1', log='q.log'):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind((host, port))
+    open('ready.%d' % port, 'w').close()
+    lg = open(log, 'a', buffering=1)
+    while True:
+        p, a = s.recvfrom(1024)
+        id_, name, qt, _ = parseq(p)
+        lg.write('%s %d flags=%02x%02x\n' % (name, qt, p[2], p[3]))
+        for r in handler(p, name, qt):
+            s.sendto(r, a)
+A = lambda ip: bytes(int(x) for x in ip.split('.'))
+AAAA = lambda ip: socket.inet_pton(socket.AF_INET6, ip)
+EOF_dns_py
+cat > dns.srv.py <<'EOF_dns_srv_py'
+from dns import *
+def handler(p, name, qt):
+    return [reply(p)]
+serve(53, handler)
+EOF_dns_srv_py
+cat > resolv.conf <<'EOF_resolv_conf'
+nameserver 127.0.0.1
+EOF_resolv_conf
+cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
+ip link set lo up
+waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
+waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
+norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
+mount --bind resolv.conf /etc/resolv.conf
+python3 dns.srv.py & waitfor ready.53
+RES_OPTIONS=trust-ad bb nslookup example.com 127.0.0.1 >/dev/null; cat q.log
+EOF_INNER
+unshare -rnm bash t_inner.sh
 ## nslookup query flags and names are logged [timeout=20]
 cat > dns.py <<'EOF_dns_py'
 import socket, struct, sys, time, signal
@@ -4050,14 +4315,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup example.com 127.0.0.1 >/dev/null; cat q.log
@@ -4107,14 +4373,15 @@ def handler(p, name, qt):
 serve(53, handler)
 EOF_dns_srv_py
 cat > t_inner.sh <<'EOF_INNER'
+export PYTHONDONTWRITEBYTECODE=1
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 bb() { local a="$1"; shift; "$BB_LINKS/$a" "$@"; }
 ip link set lo up
 waitfor() { for i in $(seq 200); do [ -e "$1" ] && return 0; sleep 0.05; done; echo "TIMEOUT waiting for $1"; return 1; }
 waitport() { for i in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; echo "TIMEOUT waiting for port $1"; return 1; }
-waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
-waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q "[:\]]$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
-norm() { sed -E 's/([:\]])[0-9]{5}\b/\1PORT/g'; }
+waitlisten() { for i in $(seq 200); do ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT listen $1"; return 1; }
+waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.05; done; echo "TIMEOUT udp $1"; return 1; }
+norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 dns.srv.py & waitfor ready.53
 bb nslookup -type=ns . 127.0.0.1
