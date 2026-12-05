@@ -12,6 +12,7 @@
 | dos2unix | coreutils/dos2unix.c |  | 30/30 |  |
 | echo | coreutils/echo.c | 11/11 | 25/26 |  |
 | expand | coreutils/expand.c | 2/2 | 41/41 |  |
+| factor | coreutils/factor.c | 13/13 | 27/27 |  |
 | false | coreutils/false.c | 2/2 | 1/1 | |
 | fold | coreutils/fold.c | 4/4 | 32/32 |  |
 | head | coreutils/head.c | 3/3 | 42/42 | 4/4 |
