@@ -13,10 +13,16 @@
 | fold | coreutils/fold.c | 4/4 | 32/32 |  |
 | head | coreutils/head.c | 3/3 | 42/42 | 4/4 |
 | join | coreutils/join.c | 11/11 | 48/48 |  |
+| md5sum | coreutils/md5_sha1_sum.c | 3/3 | 28/28 |  |
 | nl | coreutils/nl.c | 3/3 | 30/30 |  |
 | paste | coreutils/paste.c | 7/7 | 32/32 |  |
 | printf | coreutils/printf.c | 25/25 | 70/70 |  |
 | seq | coreutils/seq.c | 25/25 | 44/44 |  |
+| sha1sum | coreutils/md5_sha1_sum.c | 6/6 | 28/28 |  |
+| sha256sum | coreutils/md5_sha1_sum.c | 2/2 | 28/28 |  |
+| sha384sum | coreutils/md5_sha1_sum.c | 2/2 | 28/28 |  |
+| sha3sum | coreutils/md5_sha1_sum.c | 10/10 | 33/33 |  |
+| sha512sum | coreutils/md5_sha1_sum.c | 2/2 | 28/28 |  |
 | shuf | coreutils/shuf.c |  | 29/29 |  |
 | sort | coreutils/sort.c | 26/26 | 80/80 |  |
 | sum | coreutils/sum.c | 3/3 | 18/18 |  |
