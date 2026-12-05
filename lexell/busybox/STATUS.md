@@ -18,7 +18,7 @@
 | join | coreutils/join.c | 11/11 | 48/48 |  |
 | md5sum | coreutils/md5_sha1_sum.c | 3/3 | 28/28 |  |
 | nl | coreutils/nl.c | 3/3 | 30/30 |  |
-| od | coreutils/od.c | 22/22 | 63/65 |  |
+| od | coreutils/od.c | 22/22 | 65/65 |  |
 | paste | coreutils/paste.c | 7/7 | 32/32 |  |
 | printf | coreutils/printf.c | 25/25 | 70/70 |  |
 | seq | coreutils/seq.c | 25/25 | 44/44 |  |
