@@ -1,7 +1,7 @@
 # Status
 
-| Applet | Source | testsuite | difftest | tmux |
 |---|---|---|---|---|
+| Applet | Source | testsuite | difftest | tmux |
 | [ | coreutils/test.c | (as test) | (as test: every case runs `[`) | (as test) |
 | [[ | coreutils/test.c | (as test) | (as test: every case runs `[[`) | (as test) |
 | arch | coreutils/uname.c | - | (as uname: cases run `arch`) |  |
@@ -29,34 +29,45 @@
 | expand | coreutils/expand.c | 2/2 | 41/41 |  |
 | expr | coreutils/expr.c | 2/2 | 52/52 |  |
 | factor | coreutils/factor.c | 13/13 | 27/27 |  |
+| fallocate | util-linux/fallocate.c | - | 22/22 |  |
 | false | coreutils/false.c | 2/2 | 1/1 | |
 | fgrep | findutils/grep.c | | (see grep) | |
 | find | findutils/find.c | 13/13 | 113/113 | 3/3 |
+| flock | util-linux/flock.c | - | 26/26 | 4/4 |
 | fold | coreutils/fold.c | 4/4 | 32/32 |  |
 | grep | findutils/grep.c | 48/48 (3 skipped as in the reference) | 156/156 | 3/3 |
 | gunzip | archival/bbunzip.c | 6/6 | 56/56 (with zcat) |  |
 | gzip | archival/gzip.c | 3/3, 1 untested (levels off) | 55/55 | 4/4 |
 | head | coreutils/head.c | 3/3 | 42/42 | 4/4 |
 | hostid | coreutils/hostid.c | 1/1 | 7/7 |  |
+| ionice | util-linux/ionice.c | - | 23/23 |  |
 | join | coreutils/join.c | 11/11 | 48/48 |  |
+| linux32 | util-linux/setarch.c | - | in setarch cases |  |
+| linux64 | util-linux/setarch.c | - | in setarch cases |  |
 | lzcat | archival/bbunzip.c | in unlzma | in unlzma cases |  |
 | lzma | archival/bbunzip.c | in unlzma | in unlzma cases |  |
 | lzop | archival/lzop.c | 3/3 | 99/99 | |
 | md5sum | coreutils/md5_sha1_sum.c | 3/3 | 28/28 |  |
+| mesg | util-linux/mesg.c | - | 7/7 | 4/4 |
+| mountpoint | util-linux/mountpoint.c | - | 24/24 |  |
 | nice | coreutils/nice.c |  | 35/35 | 3/3 |
 | nl | coreutils/nl.c | 3/3 | 30/30 |  |
 | nohup | coreutils/nohup.c |  | 21/21 | 7/7 |
+| nologin | util-linux/nologin.c (applets_sh/nologin) | - | 3/3 |  |
 | nproc | coreutils/nproc.c |  | 20/20 |  |
 | od | coreutils/od.c | 22/22 | 65/65 |  |
 | paste | coreutils/paste.c | 7/7 | 32/32 |  |
 | patch | editors/patch.c | 14/14 | 87/87 (1 skipped: the reference segfaults on -p-1) | 1/1 |
 | printenv | coreutils/printenv.c |  | 17/17 |  |
 | printf | coreutils/printf.c | 25/25 | 70/70 |  |
+| renice | util-linux/renice.c | - | 25/25 |  |
 | rev | util-linux/rev.c | 4/4 | 23/23 | |
 | rpm | archival/rpm.c | none upstream | 45/45 | |
 | rpm2cpio | archival/rpm.c | none upstream | 16/16 | |
 | sed | editors/sed.c | 93/96 (the 3 failures are known bugs and fail in the reference too) | 250/250 | 4/4 |
 | seq | coreutils/seq.c | 25/25 | 44/44 |  |
+| setarch | util-linux/setarch.c | - | 19/19 (with linux32, linux64) |  |
+| setsid | util-linux/setsid.c | - | 10/10 |  |
 | sha1sum | coreutils/md5_sha1_sum.c | 6/6 | 28/28 |  |
 | sha256sum | coreutils/md5_sha1_sum.c | 2/2 | 28/28 |  |
 | sha384sum | coreutils/md5_sha1_sum.c | 2/2 | 28/28 |  |
@@ -87,6 +98,7 @@
 | usleep | coreutils/usleep.c |  | 15/15 | 2/2 |
 | uudecode | coreutils/uudecode.c |  | 39/39 |  |
 | uuencode | coreutils/uuencode.c | 19/19 | 18/18 |  |
+| uuidgen | util-linux/uuidgen.c | - | 8/8 (random output checked by pattern) |  |
 | wc | coreutils/wc.c | 5/5 | 40/40 |  |
 | xargs | findutils/xargs.c | 12/12 | 97/97 | 6/6 |
 | xz | archival/bbunzip.c | no upstream tests | in unxz cases |  |
