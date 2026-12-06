@@ -47,6 +47,8 @@
 | date | coreutils/date.c | 7/7 | 206/206 | - |
 | dc | miscutils/bc.c | 36/36 | 228/228 | 12/12 |
 | dd | coreutils/dd.c | 6/6 | 175/175 |  |
+| delgroup | loginutils/deluser.c | no upstream tests | 19/19 + 1 skipped (same; covers removing users from groups and primary-group refusal) | n/a |
+| deluser | loginutils/deluser.c | no upstream tests | 20/20 + 1 skipped (same; covers --remove-home, groups, same-named groups, missing files) | n/a |
 | df | coreutils/df.c | n/a | 70/70 |  |
 | dhcprelay | networking/udhcp/dhcprelay.c | no upstream tests | 12/12 + 2 skipped (xid entries live 120 s; the 15 s select timeout has no observable effect) | - |
 | diff | editors/diff.c | 18/18 | 146/146 | 1/1 |
