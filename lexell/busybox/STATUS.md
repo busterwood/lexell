@@ -45,6 +45,7 @@
 | dc | miscutils/bc.c | 36/36 | 228/228 | 12/12 |
 | dd | coreutils/dd.c | 6/6 | 175/175 |  |
 | df | coreutils/df.c | n/a | 70/70 |  |
+| dhcprelay | networking/udhcp/dhcprelay.c | no upstream tests | 12/12 + 2 skipped (xid entries live 120 s; the 15 s select timeout has no observable effect) | - |
 | diff | editors/diff.c | 18/18 | 146/146 | 1/1 |
 | dirname | coreutils/dirname.c | 7/7 | 13/13 |  |
 | dmesg | util-linux/dmesg.c | - | 18/18 (klogctl is not permitted for the harness user: only the error path is exercised) |  |
