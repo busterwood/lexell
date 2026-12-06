@@ -20,16 +20,6 @@ def blk(no, payload, n=128, badcrc=False, badones=False):
     c = crc(b) ^ (1 if badcrc else 0)
     ones = (255 - no) & 0xff if not badones else 0
     return bytes([1 if n == 128 else 2, no & 0xff, ones]) + bytes(b) + bytes([c >> 8, c & 0xff])
-if mode == 'ok128': pass
-elif mode == 'ok1024': pass
-elif mode == 'eot': pass
-elif mode == 'pad': pass
-elif mode == 'badones': pass
-elif mode == 'block2': pass
-elif mode == 'badcrc': pass
-elif mode == 'repeat': pass
-elif mode == 'block0': pass
-elif mode == 'short': pass
 if mode == 'ok128': sys.stdout.buffer.write(blk(1, data))
 elif mode == 'ok1024': sys.stdout.buffer.write(blk(1, data, 1024))
 elif mode == 'pad': sys.stdout.buffer.write(blk(1, data + b'\x1a' * 5))
