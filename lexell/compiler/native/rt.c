@@ -751,6 +751,20 @@ __attribute__((noreturn)) void rt_trap(int code, const char* msg, const char* wh
     eflush();
     rt_quit(code);
 }
+__attribute__((noreturn, cold)) void rt_trap_fl(int code, const char* msg, uint32_t fl, const char* const* files) {
+    const char* f = files[fl >> 18];
+    uint32_t ln = fl & 0x3ffffu;
+    char buf[512];
+    size_t i = 0;
+    while (f[i] && i < sizeof(buf) - 16) { buf[i] = f[i]; i++; }
+    buf[i++] = ':';
+    char tmp[16];
+    int n = 0;
+    do { tmp[n++] = (char)('0' + (ln % 10)); ln /= 10; } while (ln);
+    while (n > 0) buf[i++] = tmp[--n];
+    buf[i] = 0;
+    rt_trap(code, msg, buf);
+}
 /* A trap about a Shared.with that is open: "Lexell: <msg> (the with at <with>) at <where>". */
 __attribute__((noreturn)) static void rt_trap_with(int code, const char* msg, const char* with, const char* where) {
     rt_flush();
