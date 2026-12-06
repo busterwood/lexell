@@ -14594,7 +14594,7 @@ export PYTHONPATH=$PWD
 en() { sed -E 's/[0-9]+/N/g'; }
 enl() { sed -E 's/\(([0-9]+,){5}[0-9]+\)/(PASV)/; s/\[[0-9]+\]/[N]/g; s/uniq\.[A-Za-z0-9]{6}/uniq.XXXXXX/g'; }
 srv() { bb tcpsvd -c 5 127.0.0.1 2121 $BB_LINKS/ftpd "$@" 2>err.txt & SP=$!; waitlisten 2121; }
-stop() { kill -TERM $SP 2>/dev/null; { wait $SP; } 2>/dev/null; sleep 0.1; grep -v -E '^tcpsvd' err.txt | enl; rm -f err.txt; }
+stop() { kill -TERM $SP 2>/dev/null; { wait $SP; } 2>/dev/null; sleep 0.1; grep -v -E '^tcpsvd' err.txt | enl | sed -E 's/write error: (Broken pipe|Connection reset by peer)/write error: PIPE_OR_RESET/'; rm -f err.txt; }
 site() {
   rm -rf srv; mkdir -p srv/sub srv/sub/deeper srv/empty "srv/sp ace"
   printf 'hello\n' > srv/a.txt
