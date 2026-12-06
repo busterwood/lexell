@@ -70,7 +70,7 @@ if sig != 0 { resetTerm(&g); bb.killMyselfWithSig(sig) }   // sig_catcher
 | fsck | J | INT/TERM cancel, USR1 progress | ? | `cancellable` + inbox |
 | less, more | E | WINCH, kill_myself; TSTP | **done**: ISIG on as in C; `cancelOn(fatalSigs)` ends the waits, then restore tty + `killMyselfWithSig` (less) / newline, tty, exit 1 (more); less WINCH inbox in its `io.poll` | tty guard, `cancelOn`, inbox WINCH/TSTP |
 | vi | E | INT/TSTP/CONT/WINCH, sigsetjmp | **done**: ISIG on; INT/TSTP/WINCH inbox in the key wait (restart, SIGSTOP as C, redraw); `:!` is system() with QUIT ignored and INT dropped; fatal signals uncaught as in C | tty guard, inbox, `stopSelf` |
-| lineedit (ash, bc, ed...) | libbb | WINCH sigaction | ? | inbox WINCH via the caller |
+| lineedit (ash, hush, bc, ed...) | libbb | WINCH sigaction | **done** (2026-12-06): SIGWINCH is one of the caller's inbox signals (`LineInput.sigMask`); the key wait is `io.poll` with that mask (WINCH redraws and waits again, any other signal ends the read with `LineResult.sig`); `libbb/poll_with_signals` (ppoll) is gone | inbox WINCH via the caller |
 | ping | H | INT summary, ALRM interval | **extern fn handler** | `cancelOn` caught in main, `io.poll` deadline |
 | telnet | H | INT, TSTP, WINCH record_signo | **extern fn handler** | inbox, `io.poll` |
 | nc | H | ALRM -w, CHLD (-e) | **extern fn handler** | `within`, `adopt` |
@@ -80,10 +80,47 @@ if sig != 0 { resetTerm(&g); bb.killMyselfWithSig(sig) }   // sig_catcher
 | telnetd | H | CHLD reap, HUP SIG_IGN | **extern fn handler** | `adopt`, `task.ignore` |
 | ftpd | H | ALRM idle timeout, CHLD | **extern fn handler** | `within`, `adopt` |
 | wget | H | ALRM -T timeout | ? | `within` |
-| ash, sh | I | everything: traps, INT, CHLD, TSTP/TTOU/TTIN ignore, read builtin, wait | **extern fn handler** + ppoll | `cancellable` per command, inbox for trapped signals, `adopt` jobs, `ignore`, `prepareExec` |
+| ash, sh | I | everything: traps, INT, CHLD, TSTP/TTOU/TTIN ignore, read builtin, wait | **done** (2026-12-06): every caught signal is a `task.signals` inbox (`Sh.watch`); `setsignal`/`trapSet` pick watch vs `task.ignore`/`defaultAction`; `wait`, the `read` builtin and the line editor park in `io.poll` with the inbox mask; a forked child resets its event loop (`proc.afterFork`) and re-watches SIGCHLD, and `proc.prepareExec` runs before exec; see the notes | no `extern fn` handler, no sigsuspend |
+| hush | I | record_pending_signo for TERM/INT/HUP/QUIT/CHLD and traps; restore_ttypgrp_and_killsig_or__exit for ABRT/PIPE/ALRM; sigsuspend in wait | **done** (2026-12-06): the same inbox model (`Hs.watch`); `installSighandler` is watch / `task.ignore` / `defaultAction`; the wait builtin parks with `io.poll` instead of sigsuspend; a fatal signal wakes the wait and dies at the safe point (`restoreTtypgrpAndKillsigOrExit`); children `afterForkChild` (own loop, inherited special handlers reinstalled); see the notes | no `extern fn` handler, no sigsuspend |
 | cttyhack | I | none | | |
 
 "?" means the applet is in progress on that branch.
+
+## Notes from the shells (2026-12-06)
+
+- **What remains raw in ash, hush and lineedit: nothing.** No `extern fn` signal
+  handler is installed and no wait is a raw `sigsuspend`/`ppoll` any more.
+  What the model cannot do yet: signals 32-64 (the real-time range) are
+  refused by `task.signals` (its mask is 1-31), so `trap ... RTMIN+n` sets no
+  trap (the C installed a handler); and a signal that arrives during a long
+  compute stretch is recorded at the next safe point, not inside a handler
+  (every blocking wait is a park, so no wait can miss it).
+- **The runtime's descriptors and a shell's fds.** The runtime opens its
+  epoll set and signalfd at the lowest free descriptor. A shell's scripts own
+  3, 4, 5 (`exec 3>f; exec 4<f`), and with stdout closed the epoll would take
+  fd 1 (`ash -c 'echo hi' >&-`: EINVAL where C has EBADF). ash_signals's
+  `installChildWatch` and hush's `installSighandlers` hold the low descriptors
+  while the first watch creates the runtime's, so they land at 101/102 (or the
+  lowest free above; the hold is capped below RLIMIT_NOFILE, which hush's
+  `ulimit -n 100` can lower). The runtime should still open its descriptors
+  above the caller's range itself; a script that uses fd 101/102 explicitly
+  would collide today.
+- **hush exits on a signal at the prompt, as the reference does.** The C's
+  `show_prompt_and_get_stdin`, when `pending_set` is non-empty, sets
+  `bb_got_signal = -1`; `check_and_run_traps` then zeroes it and the following
+  `if (!bb_got_signal)` reports EOF, so hush exits (a trapped USR1 at the
+  prompt does this in the reference, and the hush tmux case encodes it).
+  A SIGCHLD without a CHLD trap is removed from the set at that point
+  (`promptPending`): it carries no action and, racing in after `bg` continued
+  a job, used to make hush exit at random.
+- **Tests.** ash: difftest 249/249 + 1 skipped, tmux 46/46. hush: difftest
+  166/166, tmux 47/47. New cases: a trapped signal during `read` and at the
+  prompt (tmux), a window resize while editing (ash and hush), `exec 3>f` /
+  `exec 4<f` and `read <&4` (difftest), an ignored INT inherited across exec,
+  a TERM fatal to the shell itself. `testsuite.sh BIN ash` runs no tests: the
+  reference's `testsuite/ash.tests` guards itself out (its
+  `test x"CONFIG_SCRIPT" = x"y"` lines lack the `$`), and the reference has no
+  `hush.tests`; both binaries report the same nothing.
 
 ## Notes from the rollout (P, 2026-12-05)
 
