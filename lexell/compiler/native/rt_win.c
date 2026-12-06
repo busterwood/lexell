@@ -3230,8 +3230,11 @@ int64_t lxl_open(const char* path, int64_t how) {
     if (how == 2) SetFilePointerEx(h, 0, 0, 2);            /* append: at the end */
     return fd;
 }
-static void* rt_fdh(int64_t fd) {
-    if (fd >= 0 && fd < RT_MAXFD && rt_fds[fd].h && rt_fds[fd].kind == RT_FD_FILE) return rt_fds[fd].h;
+static void* rt_fdh(int64_t fd) {   /* a pipe and a socket are handles as any other: ReadFile reads
+                                       a pipe, and a socket is read by net's own recv */
+    if (fd >= 0 && fd < RT_MAXFD && rt_fds[fd].h &&
+        (rt_fds[fd].kind == RT_FD_FILE || rt_fds[fd].kind == 3 || rt_fds[fd].kind == 4))  /* sock, pipe */
+        return rt_fds[fd].h;
     return 0;
 }
 static void* rt_fd_any(int64_t fd) {       /* rt_write_fd writes to a file, a directory's handle is not
@@ -3243,7 +3246,11 @@ int64_t lxl_read(int64_t fd, void* b, int64_t n) {
     void* h = fd == 0 ? GetStdHandle(STD_INPUT_HANDLE) : rt_fdh(fd);   /* 0: standard input */
     if (!h) { rt_errno = 9; return -9; }
     uint32_t got = 0;
-    if (!ReadFile(h, b, (uint32_t)(n > 0x40000000 ? 0x40000000 : n), &got, 0)) { rt_errno = rt_errno_of(GetLastError()); return -(int64_t)rt_errno; }
+    if (!ReadFile(h, b, (uint32_t)(n > 0x40000000 ? 0x40000000 : n), &got, 0)) {
+        uint32_t e = GetLastError();
+        if (e == 109) return 0;                            /* ERROR_BROKEN_PIPE: end of stream */
+        rt_errno = rt_errno_of(e); return -(int64_t)rt_errno;
+    }
     return (int64_t)got;
 }
 int64_t lxllib_write(int64_t fd, const void* buf, int64_t n) {
@@ -3741,6 +3748,8 @@ int64_t lxllib_net_read(int64_t fd, void* b, int64_t n) {
     if (fd >= 0 && fd < RT_MAXFD && rt_fds[fd].kind == 4) {        /* a child's pipe */
         uint32_t got = 0;
         if (!ReadFile(rt_fds[fd].h, b, (uint32_t)(n > 0x40000000 ? 0x40000000 : n), &got, 0)) {
+            if (GetLastError() == 109) return 0;           /* ERROR_BROKEN_PIPE: the child's end
+                                                              is closed and everything is read */
             rt_errno = rt_errno_of(GetLastError());
             return -(int64_t)rt_errno;
         }
@@ -4095,6 +4104,7 @@ int64_t lxllib_proc_spawn(const uint8_t* blob, int64_t argc, int64_t envc, int64
     void* hin = 0, *hout = 0, *herr = 0, *closeIn = 0, *closeOut = 0, *closeErr = 0;
     int mk = (int)(modes & 15), mo = (int)((modes >> 4) & 15), me = (int)((modes >> 8) & 15);
     void** handles[3] = {&hin, &hout, &herr};
+    void* keep[3] = {0, 0, 0};      /* the end of a pipe this process reads or writes */
     int mkinds[3] = {mk, mo, me};
     for (int i = 0; i < 3; i++) {
         int m = mkinds[i];
@@ -4103,15 +4113,28 @@ int64_t lxllib_proc_spawn(const uint8_t* blob, int64_t argc, int64_t envc, int64
             if (!CreatePipe(&rd, &wr, &sa, 0)) goto fail;
             void *parent = i == 0 ? wr : rd, *child = i == 0 ? rd : wr;
             SetHandleInformation(parent, HANDLE_FLAG_INHERIT_W, 0);
-            *handles[i] = child;
-            if (i == 0) closeIn = parent; else if (i == 1) closeOut = parent; else closeErr = parent;
-        } else if (m == 2) {                                /* a file */
-            uint16_t* wp = rt_wpath(paths[i]);
-            void* h = wp ? CreateFileW(wp, i == 0 ? GENERIC_READ : GENERIC_WRITE, 7, &sa, i == 0 ? OPEN_EXISTING : CREATE_ALWAYS, FILE_ATTR_NORMAL, 0) : 0;
-            free(wp);
+            *handles[i] = child;                  /* the child's end: its standard handle below */
+            keep[i] = parent;                     /* and ours, which it must not inherit */
+            if (i == 0) closeIn = child; else if (i == 1) closeOut = child; else closeErr = child;
+        } else if (m == 2) {                                /* NUL: Windows' null device */
+            static const uint16_t nul[] = {'N', 'U', 'L', 0};
+            void* h = CreateFileW(nul, i == 0 ? GENERIC_READ : GENERIC_WRITE, 7, &sa, OPEN_EXISTING, FILE_ATTR_NORMAL, 0);
             if (!h || h == INVALID_HANDLE) goto fail;
             *handles[i] = h;
             if (i == 0) closeIn = h; else if (i == 1) closeOut = h; else closeErr = h;
+        } else if (m == 3 || m == 4) {                      /* a file; 4 appends to it */
+            uint16_t* wp = rt_wpath(paths[i]);
+            void* h = wp ? CreateFileW(wp, i == 0 ? GENERIC_READ : GENERIC_WRITE, 7, &sa,
+                                       i == 0 ? OPEN_EXISTING : (m == 4 ? OPEN_ALWAYS : CREATE_ALWAYS),
+                                       FILE_ATTR_NORMAL, 0) : 0;
+            free(wp);
+            if (!h || h == INVALID_HANDLE) goto fail;
+            if (m == 4) SetFilePointerEx(h, 0, 0, 2);       /* at the end: append */
+            *handles[i] = h;
+            if (i == 0) closeIn = h; else if (i == 1) closeOut = h; else closeErr = h;
+        } else if (m == 5) {                                /* Stdout: where the child's stdout goes,
+                                                              which is what POSIX's dup2 onto 2 means */
+            *handles[i] = hout ? hout : GetStdHandle(STD_OUTPUT_HANDLE);
         } else {                                            /* inherit */
             *handles[i] = GetStdHandle(i == 0 ? STD_INPUT_HANDLE : i == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE);
         }
@@ -4120,9 +4143,11 @@ int64_t lxllib_proc_spawn(const uint8_t* blob, int64_t argc, int64_t envc, int64
     size_t cn = 0, ccap = 256;
     cmd = malloc(ccap);
     if (!cmd) goto fail;
-    if (argc > 0) rt_cmd_quote(&cmd, &cn, &ccap, args[0]); else rt_cmd_quote(&cmd, &cn, &ccap, prog);
+    /* argv[0] is the program, then args, as the POSIX runtime builds it: args holds what
+       followed the program in the command, not the program itself */
+    rt_cmd_quote(&cmd, &cn, &ccap, prog);
     if (cn > 0) cn--;                                       /* the last NUL, for more appends */
-    for (int64_t i = 1; i < argc; i++) {
+    for (int64_t i = 0; i < argc; i++) {
         while (cn + 1 > ccap) { ccap *= 2; cmd = realloc(cmd, ccap); }
         cmd[cn++] = ' ';
         cmd[cn] = 0;
@@ -4149,7 +4174,7 @@ int64_t lxllib_proc_spawn(const uint8_t* blob, int64_t argc, int64_t envc, int64
     out[0] = 0;                                            /* no pidfd: the wait polls */
     int64_t fds[3] = {-1, -1, -1};
     for (int i = 0; i < 3; i++) {
-        if (mkinds[i] == 1 && *handles[i]) fds[i] = rt_fd_new(*handles[i], RT_FD_PIPE);
+        if (mkinds[i] == 1 && keep[i]) fds[i] = rt_fd_new(keep[i], RT_FD_PIPE);
     }
     out[1] = fds[0]; out[2] = fds[1]; out[3] = fds[2];
     for (int i = 0; i < RT_MAXPROC; i++) {
