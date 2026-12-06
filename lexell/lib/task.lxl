@@ -316,33 +316,97 @@ pub fn (s: &Shared[T]) with(f: &fn(mut &T), w: Where) {
 // (one of each signal: arrivals before a wait are merged). Watching starts
 // with the first watchSignals or waitSignal for the signal and cannot be
 // undone. A program that never watches a signal keeps its default action.
+// A mask is 64 bits, one per signal number, so Linux's real-time signals
+// (SIGRTMIN to SIGRTMAX: 34 to 64 under glibc) work like any other.
 
-extern "c" fn rtSigWatch(mask: int): int as "lxllib_sig_watch"
-extern "c" fn rtSigWait(mask: int, w: ptr): int as "lxllib_sig_wait"
+extern "c" fn rtSigWatch(mask: u64): int as "lxllib_sig_watch"
+extern "c" fn rtSigWait(mask: u64, w: ptr): int as "lxllib_sig_wait"
 
 pub const SIGHUP = 1
 pub const SIGINT = 2
 pub const SIGQUIT = 3
 pub const SIGUSR1 = 10
 pub const SIGUSR2 = 12
+pub const SIGPIPE = 13
+pub const SIGALRM = 14
 pub const SIGTERM = 15
+pub const SIGCHLD = 17
+pub const SIGCONT = 18
+pub const SIGTSTP = 20
+pub const SIGTTIN = 21
+pub const SIGTTOU = 22
+pub const SIGWINCH = 28
 
-// The runtime's mask of sigs; a signal that cannot be watched (not 1..31, or
-// one the program cannot handle: SIGKILL, SIGSTOP, and the faults SIGILL,
-// SIGTRAP, SIGBUS, SIGFPE, SIGSEGV) is a panic.
-fn sigMask(sigs: &[]int): int {
-    var m = 0
-    for i in 0..len(sigs) {
-        let s = sigs[i]
-        if s < 1 || s > 31 || s == 4 || s == 5 || s == 7 || s == 8 || s == 9 || s == 11 || s == 19 {
-            panic("task: signal " + intToStr(s) + " cannot be watched")
-        }
-        m = m | (1 << (s - 1))
-    }
-    return m
+// ---- signal ownership and dispositions
+//
+// A signal has at most one owner: a cancellation binding (cancelOn) or an inbox
+// (signals). Asking for an owned signal again is Err(Busy(sig)) from the try forms,
+// and a panic from signals/cancelOn (which keep their old signatures and messages
+// for source compatibility). No try form panics: a signal the program cannot watch
+// is Err(Unwatchable(sig)) and any other runtime error is Err(System(errno)).
+
+// Why a signal operation failed. Unwatchable: not 1..64, or a signal the program
+// cannot handle (SIGKILL, SIGSTOP, the faults). Busy: an owner has signal sig already
+// (cancelOn or an inbox). System: the errno of a failed runtime call (e.g. EMFILE).
+pub type SignalError = closed {
+    Unwatchable(int)
+    Busy(int)
+    System(int)
 }
 
-fn watchMask(m: int) {
+pub fn (e: &SignalError) toStr(): str {
+    return match e {
+        SignalError.Unwatchable(s) { "signal " + intToStr(s) + " cannot be watched" }
+        SignalError.Busy(s) { "signal " + intToStr(s) + " is owned already (cancelOn or an inbox)" }
+        SignalError.System(n) { "signal operation failed (errno " + intToStr(n) + ")" }
+    }
+}
+
+// What a signal does now, as C's sigaction reads it: Default (SIG_DFL), Ignore
+// (SIG_IGN), or Caught (a handler, e.g. one a C library installed).
+pub type SignalDisposition = closed {
+    Default
+    Ignore
+    Caught
+}
+
+pub fn (d: &SignalDisposition) toStr(): str {
+    return match d {
+        SignalDisposition.Default { "Default" }
+        SignalDisposition.Ignore { "Ignore" }
+        SignalDisposition.Caught { "Caught" }
+    }
+}
+
+extern "c" fn rtSigBusy(mask: u64): int as "lxllib_sig_busy"
+extern "c" fn rtSigBusyCancel(mask: u64): int as "lxllib_sig_busy_cancel"
+extern "c" fn rtSigQuery(sig: int): int as "lxllib_sig_query"
+
+// The runtime's 64-bit mask of sigs (bit s-1 for signal s), or the signal that
+// cannot be watched (not 1..64, or SIGKILL, SIGSTOP and the faults SIGILL,
+// SIGTRAP, SIGBUS, SIGFPE, SIGSEGV). 32 and 33 are SIGRTMIN and SIGRTMIN+1,
+// which glibc reserves for itself: they are accepted here, but the C runtime
+// cannot watch them.
+fn sigMaskOf(sigs: &[]int): Result[u64, SignalError] {
+    var m = u64(0)
+    for i in 0..len(sigs) {
+        let s = sigs[i]
+        if s < 1 || s > 64 || s == 4 || s == 5 || s == 7 || s == 8 || s == 9 || s == 11 || s == 19 {
+            return Err(SignalError.Unwatchable(s))
+        }
+        m = m | (u64(1) << (s - 1))
+    }
+    return Ok(m)
+}
+
+fn sigMask(sigs: &[]int): u64 {
+    return match sigMaskOf(sigs) {
+        Ok(m) { m }
+        Err(e) { panic("task: " + e.toStr()) }
+    }
+}
+
+fn watchMask(m: u64) {
     let r = rtSigWatch(m)
     if r < 0 { panic("task: cannot watch signals (errno " + intToStr(-r) + ")") }
 }
@@ -362,6 +426,183 @@ pub fn waitSignal(sigs: &[]int, w: Where): Result[int, Cancelled] {
     if r > 0 { return Ok(r) }
     return Err(if r == -1 { Cancelled.Cancelled } else { Cancelled.Timeout })
 }
+
+// ---- signals as cancellation, completions and an inbox (design/signals.md)
+//
+// A signal means one of three things to a program, and each has its own form:
+// "stop" (SIGINT, SIGTERM, SIGHUP) is a cancellation (cancelOn, cancellable),
+// "do this" or "the world changed" (SIGUSR1, SIGWINCH, SIGHUP as reload,
+// SIGTSTP) is a message in an inbox (signals), and "something finished"
+// (SIGCHLD, SIGALRM) is never needed: wait for the child (proc) or the time
+// (sleep, within). No Lexell code runs in a signal handler.
+
+extern "c" fn rtSigRoot(mask: u64): int as "lxllib_sig_root"
+extern "c" fn rtSigRootSig(): int as "lxllib_sig_root_sig"
+extern "c" fn rtSigOwn(mask: u64): int as "lxllib_sig_own"
+extern "c" fn rtCregEnter(mask: u64): ptr as "lxllib_creg_enter"
+extern "c" fn rtCregLeave(r: ptr): int as "lxllib_creg_leave"
+extern "c" fn rtCheckpoint(): int as "lxllib_checkpoint"
+extern "c" fn rtSigTry(mask: u64): int as "lxllib_sig_try"
+extern "c" fn rtSigDisp(sig: int, h: int): int as "lxllib_sig_disp"
+extern "c" fn rtSigStopSelf() as "lxllib_sig_stop_self"
+extern "c" fn rtSigDie(sig: int): never as "lxllib_sig_die"
+
+// From now on, each of sigs cancels the program's root task (main and every
+// task it started): each wait gives Err(Cancelled) and the drops run as main
+// unwinds. When main then returns, the process dies of the signal (the parent
+// sees it killed by it, as for a C program); a program that exits with a code
+// of its own instead (os.quit) keeps that code. A second arrival of the signal
+// while unwinding takes its default action at once.
+pub fn cancelOn(sigs: &[]int) {
+    match tryCancelOn(sigs) {
+        Ok(_) { return }
+        Err(e) { panic("task: cancelOn: " + e.toStr()) }
+    }
+}
+
+// cancelOn, without panicking: Err(Busy(sig)) when an inbox owns one of sigs,
+// Err(Unwatchable(sig)) when a signal cannot be watched, Err(System(errno)) for
+// any other runtime error. Adding signals to a binding that exists is not a
+// conflict, so tryCancelOn only fails on an inbox's ownership.
+pub fn tryCancelOn(sigs: &[]int): Result[Unit, SignalError] {
+    let m = try sigMaskOf(sigs)
+    let r = rtSigRoot(m)
+    if r < 0 {
+        if r == -16 {
+            let b = rtSigBusyCancel(m)
+            if b > 0 { return Err(SignalError.Busy(b)) }
+        }
+        return Err(SignalError.System(-r))
+    }
+    return Ok(Unit{})
+}
+
+// The signal that cancelled the root task (cancelOn), or 0.
+pub fn cancelledBy(): int { return rtSigRootSig() }
+
+// A cancellable call ended by a signal.
+pub type Interrupted = value record {
+    pub sig: int
+}
+
+// Runs f; while it runs, each of sigs cancels f's work (its waits, and the
+// tasks of the scopes it opens) instead of the root: Err(Interrupted) once f
+// has unwound, else Ok of f's result. Nested calls stack: the innermost
+// binding of a signal wins. A shell's Ctrl-C (cancel the command, not the
+// shell) and bc's (cancel the calculation).
+pub fn cancellable[R](sigs: &[]int, f: &fn(): R): Result[R, Interrupted] {
+    let m = sigMask(sigs)
+    watchMask(m)
+    let reg = rtCregEnter(m)
+    let r = f()
+    let s = rtCregLeave(reg)
+    if s != 0 { return Err(Interrupted{sig: s}) }
+    return Ok(r)
+}
+
+// Err(Cancelled) when the running task has been cancelled (by a signal or
+// otherwise) or its deadline has passed. A loop that never parks calls it
+// where C would test a flag: it reads the signals at most once a millisecond.
+pub fn checkpoint(w: Where): Result[Unit, Cancelled] {
+    let r = rtCheckpoint()
+    if r != 0 { return Err(waitError(r)) }
+    return Ok(Unit{})
+}
+
+// An inbox of signals: each of its signals, when it arrives, is kept for
+// recv or tryRecv instead of taking its default action. Arrivals of one
+// signal before it is received merge into one, as the kernel's do. Dropping
+// the inbox gives its signals their default action again.
+pub type Signals = record {
+    mask: u64
+}
+
+pub fn signals(sigs: &[]int): Signals {
+    return match trySignals(sigs) {
+        Ok(s) { s }
+        Err(e) { panic("task: signals: " + e.toStr()) }
+    }
+}
+
+// signals, without panicking: Err(Busy(sig)) when an owner has one of sigs
+// (cancelOn or another inbox), Err(Unwatchable(sig)) when a signal cannot be
+// watched, Err(System(errno)) for any other runtime error. On Err no signal of
+// sigs is taken, so a later call can watch them.
+pub fn trySignals(sigs: &[]int): Result[Signals, SignalError] {
+    let m = try sigMaskOf(sigs)
+    let r = rtSigOwn(m)
+    if r < 0 {
+        if r == -16 {
+            let b = rtSigBusy(m)
+            if b > 0 { return Err(SignalError.Busy(b)) }
+        }
+        return Err(SignalError.System(-r))
+    }
+    return Ok(Signals{mask: m})
+}
+
+// Parks until one of the inbox's signals arrives and gives it.
+pub fn (s: &Signals) recv(w: Where): Result[int, Cancelled] {
+    let r = rtSigWait(s.mask, w.cstr())
+    if r > 0 { return Ok(r) }
+    return Err(if r == -1 { Cancelled.Cancelled } else { Cancelled.Timeout })
+}
+
+// A signal of the inbox that has arrived, if any, without waiting.
+pub fn (s: &Signals) tryRecv(): Option[int] {
+    let r = rtSigTry(s.mask)
+    if r > 0 { return Some(r) }
+    return None
+}
+
+// The inbox's 64-bit mask for io.poll (bit s-1 for signal s).
+pub fn (s: &Signals) mask(): u64 { return s.mask }
+
+pub fn (s: mut &Signals) drop() {
+    for i in 0..64 {
+        if (s.mask >> i) & 1 != 0 { let r = rtSigDisp(i + 1, 0) }
+    }
+}
+
+// SIG_IGN for sig: it is discarded, and a program started from this one
+// (exec) inherits that (nohup, a shell's trap '' INT). Ends any watch of it.
+pub fn ignore(sig: int) { dispose(sig, 1) }
+
+// SIG_DFL for sig, ending any watch of it (a shell's trap - INT).
+pub fn defaultAction(sig: int) { dispose(sig, 0) }
+
+fn dispose(sig: int, h: int) {
+    if sig < 1 || sig > 64 || sig == 9 || sig == 19 { panic("task: signal " + intToStr(sig) + " cannot be changed") }
+    let r = rtSigDisp(sig, h)
+    if r < 0 { panic("task: cannot change signal " + intToStr(sig) + " (errno " + intToStr(-r) + ")") }
+}
+
+// What sig does now: Default (SIG_DFL), Ignore (SIG_IGN) or Caught (a handler,
+// e.g. one C code installed). A watched signal is blocked and read from the
+// signalfd, so its disposition stays what it was: Default unless the program
+// inherited SIG_IGN (a shell's background job). Panics for a signal outside
+// 1..64 (sigaction's EINVAL), like ignore and defaultAction.
+pub fn disposition(sig: int): SignalDisposition {
+    let r = rtSigQuery(sig)
+    if r < 0 { panic("task: cannot read the disposition of signal " + intToStr(sig) + " (errno " + intToStr(-r) + ")") }
+    if r == 0 { return SignalDisposition.Default }
+    if r == 1 { return SignalDisposition.Ignore }
+    return SignalDisposition.Caught
+}
+
+// Whether sig is ignored now (SIG_IGN): inherited from the program that started
+// this one (nohup, a shell's & job) or set by task.ignore. The question a shell
+// asks at startup about the signals it inherited; it changes nothing.
+pub fn isIgnored(sig: int): bool { return disposition(sig) == SignalDisposition.Ignore }
+
+// Stops the process as SIGTSTP's default action would (a full-screen program
+// restores the terminal first); returns after SIGCONT. SIGTSTP stays watched
+// if it was.
+pub fn stopSelf() { rtSigStopSelf() }
+
+// Flushes output and dies of sig (its default action), as a C program does
+// when it re-raises a signal after cleaning up.
+pub fn dieBySignal(sig: int): never { rtSigDie(sig) }
 
 // waitSignal for SIGTERM or SIGINT: the request to stop that task.workers
 // forwards to every worker (and that a terminal's Ctrl-C sends).

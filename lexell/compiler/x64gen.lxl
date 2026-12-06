@@ -102,6 +102,10 @@ const SK_STR = 2         // idx: a string literal in rodata
 const SK_RT = 3          // idx: a runtime symbol (rtx.SYM_NAMES)
 const SK_DYN = 4         // idx: an imported function (its GOT entry)
 const SK_FLT = 5         // idx: a double constant in rodata (its bits: Gen.flts)
+const SK_TRAP = 6        // idx: a shared trap trampoline (Gen.trapTramps)
+const SK_TLOC = 7        // idx: packed (file_id << 18) | line immediate for rt_trap_fl
+const SK_TFILES = 8      // address of the trap filename pointer table in rodata
+const SK_GROW = 9        // idx: a shared grow trampoline (0..3)
 
 type Sym = value record {
     kind: int
@@ -222,8 +226,11 @@ type Gen = record {
     callFresh: bool             // ... a new local (it may be the hidden result pointer)
     simpF: int                  // the function simplify is in
     destUsed: bool              // genCall put the result there
+    rawBool: bool               // genTest wants only AL tested on the next TY_BOOL call
     byteDest: int               // the register the next inline rt_str_byte loads its byte into (rax)
     aTaken: []bool              // per local: its address (or a member's) is taken (marked by the counting scan)
+    aEscapes: []bool            // per local: its address is taken outside known non-escaping runtime mutators
+    nonEscAddr: int             // scan: E_ADDR arg 0 of a non-escaping runtime mutator, or -1
     emptyS: int                 // an S_EMPTY node
     saved: []int                // the frame slots of the callee-saved registers the function uses
     frame: int
@@ -234,6 +241,7 @@ type Gen = record {
     contL: []int
     caseL: FastMap[int, int]
     retPtr: int
+    retReg: int                 // callee-saved register holding retPtr, or -1 (on stack at retPtr)
     hasVec: bool                // current function uses TY_VEC or E_VECOP
     vTmp: int                   // active scratch ymm registers (3..7) in pairV
     wideAt: int                 // the code position right after rax was set to an array element's address (copyMem)
@@ -243,6 +251,8 @@ type Gen = record {
     epiL: int                   // the label of the function's restores and return, or -1
     epiJmps: []int              // ... the positions of the jumps to it
     funcAlign: int              // LXL_FALIGN (default FUNC_ALIGN) and LXL_PADB: the placement experiments
+    funcAlignEnv: bool          // true when LXL_FALIGN was explicitly set in the environment
+    strip: bool                 // --strip / LXL_STRIP=1: omit .symtab/.strtab section headers
     padBefore: int              // LXL_PADB: bytes before every function's alignment (tools/placement.py)
     shortJ: bool                // LXL_SHORTJ (default 1): jumps in reach in their 2-byte form (placeCode)
     loopLines: int              // LXL_LOOPLINES (default LOOP_LINES): placeCode's inner-loop rule
@@ -256,13 +266,35 @@ type Gen = record {
     stubs: []Stub               // the trap paths of the inlined runtime checks, after the function
     grows: []Grow               // the growth paths of the inlined rt_arr_push, after the function
     stubOf: FastMap[str, int]       // their labels by (code, where)
+    trapTrampSym: FastMap[str, int] // shared trap trampoline sym by "code\nmsg"
+    trapTrampCode: []int
+    trapTrampMsg: []str
+    trapTrampPos: []int
+    trapFileMap: FastMap[str, int]  // unique trap filename -> id
+    trapFileSyms: []int             // symStr of each unique trap filename
+    trapFilesSym: int               // SK_TFILES symbol, or -1
+    growTrampSym: []int             // SK_GROW symbol per kind (0..3 grow, 4 str_drop, 5 arr_free), or -1
+    growTrampPos: []int             // code position of each emitted grow/drop trampoline
+    growSizedSym: FastMap[int, int] // SK_GROW symbol (idx >= 8) per packed ((sz + 1) << 3) | mem
+    growSizedMem: []int
+    growSizedVal: []int
+    growSizedPos: []int
+    preSlot: []int                  // per local: pre-colored frame slot (< 0), or 0
     codeEnd: int
+    icfHead: FastMap[int, int]      // ICF: O(1) summary hash -> linked list head in icfNext
+    icfNext: []int
+    icfLen: []int
+    icfAl: []int
+    icfCanon: []int
+    icfRelStart: []int
+    icfRelEnd: []int
     posOf: []int                // per node: the position the scan saw it at (posSeen: when), or -1 (at several)
     posSeen: []int
     inlPos: int                 // the position of the outermost call being generated in place
     held: []int                 // the callee-saved registers holding temporaries (hold), innermost last
     nLocalRegs: int             // the callee-saved registers some local has: LOCAL_REGS[0..nLocalRegs)
     bareRet: bool               // a return with no restores was generated: no register can be saved anew
+    hotFunc: bool               // wantsAlign64(curFunc): function contains a loop or self-recursion
     rm: FastMap[int, int]           // remat: the locals whose uses read their places again, to the places
     noCopy: int                 // scan: the node whose value only names a place (no copy), or -1
     stmtAssign: int             // scan: E_ASSIGN directly inside S_EXPR (unused == true)
@@ -287,6 +319,10 @@ type Gen = record {
     spillActive: int            // locals currently saved in spill slots around an enclosing site
     selfTop: int                // label right after prologue + param entry for self-tail-calls, or -1
     win: bool                   // true when targeting Windows x64 (PE32+ / Win64 ABI)
+    retElide: int               // local in S_DECL to write directly to *retPtr before trailing drops
+    retWritten: int             // local already written to *retPtr; S_RETURN(retWritten) only reloads RAX
+    tailCnt: FastMap[str, int]  // return-drop suffix occurrence counts in current function
+    tailLbl: FastMap[str, int]  // emitted label per shared return-drop suffix
 }
 
 // A statement whose code a local in one of QUIET_REGS may run with in its slot: stored before
@@ -329,14 +365,15 @@ fn newGen(u: ir.Ir): Gen { return newGenTarget(u, false) }
 fn newGenTarget(u: ir.Ir, win: bool): Gen {
     var g = Gen{u: u, a: x64.newAsm(), syms: [], rtSym: newFastMap(), rtLive: [], rtAt: [], rtCodeEnd: 0, rtDataEnd: 0, rtBssEnd: 0, codeBase: 0, unit: false, lsyms: [], lFunc: newFastMap(), lStr: newFastMap(), lFlt: newFastMap(), lImp: newFastMap(), funcSym: [], globalSym: [], strSym: newFastMap(),
         strs: [], flts: [], fltSym: newFastMap(), funcPos: [], pend: [], pendLo: 0, pendN: 0, order: [], gLive: [], gQueue: [], relocSeen: 0, slots: [], frame: 0, maxFrame: 0, outArgs: 0, declMark: 0, breakL: [], contL: [],
-        caseL: newFastMap(), retPtr: 0, hasVec: false, vTmp: 0, wideAt: -1, initVia: 0, viaLoaded: false, retTy: 0, epiL: -1, epiJmps: [], loopTops: [], funcAlign: padFromEnv("LXL_FALIGN", FUNC_ALIGN), padBefore: padFromEnv("LXL_PADB", 0), shortJ: padFromEnv("LXL_SHORTJ", 1) != 0, loopLines: padFromEnv("LXL_LOOPLINES", LOOP_LINES), loopEnds: [], entrySym: -1, dyn: false, libs: [], imports: [], importSym: newFastMap(), stubs: [], grows: [],
-        stubOf: newFastMap(), codeEnd: 0, reg: [], freg: [], preg: [], preg2: [], fpLoud: [], vecLoud: [], fpKeep: newFastMap(), uses: [], weight: [], rawW: [], bad: [], touched: [], first: [], last: [],
+        caseL: newFastMap(), retPtr: 0, retReg: -1, hasVec: false, vTmp: 0, wideAt: -1, initVia: 0, viaLoaded: false, retTy: 0, epiL: -1, epiJmps: [], loopTops: [], funcAlign: padFromEnv("LXL_FALIGN", FUNC_ALIGN), funcAlignEnv: os.envOr("LXL_FALIGN", "") != "", strip: os.envOr("LXL_STRIP", "") == "1", padBefore: padFromEnv("LXL_PADB", 0), shortJ: padFromEnv("LXL_SHORTJ", 1) != 0, loopLines: padFromEnv("LXL_LOOPLINES", LOOP_LINES), loopEnds: [], entrySym: -1, dyn: false, libs: [], imports: [], importSym: newFastMap(), stubs: [], grows: [],
+        stubOf: newFastMap(), trapTrampSym: newFastMap(), trapTrampCode: [], trapTrampMsg: [], trapTrampPos: [], trapFileMap: newFastMap(), trapFileSyms: [], trapFilesSym: -1, growTrampSym: [-1, -1, -1, -1, -1, -1], growTrampPos: [-1, -1, -1, -1, -1, -1], growSizedSym: newFastMap(), growSizedMem: [], growSizedVal: [], growSizedPos: [], preSlot: [], codeEnd: 0, icfHead: newFastMap(), icfNext: [], icfLen: [], icfAl: [], icfCanon: [], icfRelStart: [], icfRelEnd: [], reg: [], freg: [], preg: [], preg2: [], fpLoud: [], vecLoud: [], fpKeep: newFastMap(), uses: [], weight: [], rawW: [], bad: [], touched: [], first: [], last: [],
         noInit: [], inner: [], pts: [], defAt: [], coal: [], coalBy: [], declLoop: [], declDepth: [], tmpRegs: [], tmpUsed: 0, rdxHeld: false, unused: false, prevDecl: -1, tailEnd: [], pos: 0, scanExpr: 0, loud: [], loud89: [], loud10: [], loud1011: [], any89: false, regions: [], openLoops: [],
         saved: [], seen: [], stamp: 1, counting: false, scanStack: [], inlStack: [], inlEnd: [], inl: [], curFunc: -1,
-        loops: 0, aTaken: [], emptyS: -1, callDest: NO_MEM, callFresh: false, simpF: -1, destUsed: false, byteDest: 0, posOf: [], posSeen: [],
-        inlPos: -1, held: [], nLocalRegs: 0, bareRet: false, rm: newFastMap(), noCopy: -1, stmtAssign: -1, sites: [],
+        loops: 0, aTaken: [], aEscapes: [], nonEscAddr: -1, emptyS: -1, callDest: NO_MEM, callFresh: false, simpF: -1, destUsed: false, rawBool: false, byteDest: 0, posOf: [], posSeen: [],
+        inlPos: -1, held: [], nLocalRegs: 0, bareRet: false, hotFunc: false, rm: newFastMap(), noCopy: -1, stmtAssign: -1, sites: [],
         siteIdx: [], siteStamp: [], noSites: 0, rotBody: 0, ifDepth: 0, loopDepth: 0, posW: [], spill: [], spillSlot: [], nGuards: 0, guardLabels: [], shrink: false,
-        rotTop: -1, rotEnd: -1, rotCond: -1, rotWhen: false, atTail: false, spillActive: 0, selfTop: -1, win: win}
+        rotTop: -1, rotEnd: -1, rotCond: -1, rotWhen: false, atTail: false, spillActive: 0, selfTop: -1, win: win,
+        retElide: -1, retWritten: -1, tailCnt: newFastMap(), tailLbl: newFastMap()}
     g.a.peep = true
     g.siteIdx = array(2 * len(g.u.nodes), -1)
     g.siteStamp = array(2 * len(g.u.nodes), 0)
@@ -352,6 +389,12 @@ fn newGenTarget(u: ir.Ir, win: bool): Gen {
         append(mut &g.funcPos, -1)
         append(mut &g.pend, false)
         append(mut &g.inl, -1)
+        append(mut &g.icfNext, -1)
+        append(mut &g.icfLen, 0)
+        append(mut &g.icfAl, 0)
+        append(mut &g.icfCanon, -1)
+        append(mut &g.icfRelStart, 0)
+        append(mut &g.icfRelEnd, 0)
     }
     for i in 0..len(g.u.globals) {
         append(mut &g.syms, Sym{kind: SK_GLOBAL, idx: i})
@@ -370,6 +413,7 @@ fn newGenTarget(u: ir.Ir, win: bool): Gen {
         append(mut &g.bad, false)
         append(mut &g.seen, 0)
         append(mut &g.aTaken, false)
+        append(mut &g.aEscapes, false)
         append(mut &g.first, 0)
         append(mut &g.last, 0)
         append(mut &g.noInit, -1)
@@ -381,6 +425,7 @@ fn newGenTarget(u: ir.Ir, win: bool): Gen {
         append(mut &g.declLoop, -1)
         append(mut &g.declDepth, 0)
         append(mut &g.spillSlot, 0)
+        append(mut &g.preSlot, 0)
     }
     g.countUses()
     g.simplify()                // keeps uses exact: no second count
@@ -408,8 +453,18 @@ pub fn buildMap(p: ir.Ir, libs: []elf.Lib, symMap: mut &str): []byte {
     return buildMapTarget(p, libs, false, symMap)
 }
 
+// buildMap with the strip option main's --strip adds, and the target option win64 adds.
+pub fn buildMapStrip(p: ir.Ir, libs: []elf.Lib, symMap: mut &str, strip: bool): []byte {
+    return buildMapTargetStrip(p, libs, false, symMap, strip)
+}
+
 pub fn buildMapTarget(p: ir.Ir, libs: []elf.Lib, win: bool, symMap: mut &str): []byte {
+    return buildMapTargetStrip(p, libs, win, symMap, false)
+}
+
+pub fn buildMapTargetStrip(p: ir.Ir, libs: []elf.Lib, win: bool, symMap: mut &str, strip: bool): []byte {
     var g = newGenTarget(p, win)
+    if strip { g.strip = true }
     g.dyn = !win && len(libs) > 0
     g.libs = libs
     g.genAll()
@@ -547,6 +602,7 @@ fn (g: mut &Gen) genAll() {
     g.genLive()
     g.a.fixLabels()
     g.codeEnd = g.a.pos()
+    g.genTramps()
 }
 
 // Generates the functions reachable from the entry, and marks the globals they reach: what a
@@ -580,11 +636,19 @@ fn (g: mut &Gen) genLive() {
         let f = g.pendLo
         g.pend[f] = false
         g.pendN -= 1
+        let prePad = len(g.a.code)
         for _ in 0..g.padBefore { g.a.b(0xCC) }
-        while g.a.pos() % g.funcAlign != 0 { g.a.b(0xCC) }
-        append(mut &g.order, f)
+        let isHot = g.wantsAlign64(f)
+        let al = if g.funcAlignEnv || g.funcAlign != FUNC_ALIGN {
+            g.funcAlign
+        } else if isHot {
+            FUNC_ALIGN
+        } else {
+            16
+        }
+        while g.a.pos() % al != 0 { g.a.b(0xCC) }
         // generated on an assembler of its own (design/parallel-codegen.md S1), which starts at the function's
-        // position modulo 64 (the loops' padding reads it: placeCode), then appended
+        // position modulo 64 (the loops' padding reads it: placeCode), then folded or appended
         let base = g.a.pos()
         let org = base % 64
         var unit = x64.newAsm()
@@ -593,14 +657,97 @@ fn (g: mut &Gen) genLive() {
         let main = replace(mut &g.a, unit)
         g.wideAt = -1           // (a position of the function before: positions start again in a unit)
         g.unit = true
+        g.hotFunc = isHot
         g.genFunc(f)
+        g.hotFunc = false
         g.unit = false
         g.a.fixLabels()
         let done = replace(mut &g.a, main)
         let m = g.mapUnit()
-        g.a.appendUnit(&done, org, &m, LOCAL_SYM)
-        g.funcPos[f] += base - org
+        if !g.tryFoldFunc(f, al, org, prePad, &done, &m) {
+            append(mut &g.order, f)
+            g.icfRelStart[f] = len(g.a.relocs)
+            g.a.appendUnit(&done, org, &m, LOCAL_SYM)
+            g.icfRelEnd[f] = len(g.a.relocs)
+            g.funcPos[f] += base - org
+        }
     }
+}
+
+fn (g: &Gen) icfSymId(f: int, s: int): int {
+    let sym = g.syms[s]
+    if sym.kind == SK_FUNC {
+        let callee = sym.idx
+        if callee == f { return -1 }
+        let canon = g.icfCanon[callee]
+        return if canon >= 0 { canon } else { callee }
+    }
+    return sym.idx
+}
+
+fn mix64(h: u64, v: u64): u64 { return (h ^ v) *% 1099511628211 }
+
+// Folds f into an earlier identical emitted function (Identical Code Folding); returns true if folded.
+fn (g: mut &Gen) tryFoldFunc(f: int, al: int, org: int, prePad: int, done: &x64.Asm, m: &[]int): bool {
+    let sz = len(done.code) - org
+    if sz <= 0 { return false }
+    let nrel = len(done.relocs)
+    var h: u64 = 14695981039346656037
+    h = mix64(h, u64(sz))
+    h = mix64(h, u64(nrel))
+    h = mix64(h, u64(done.code[org]))
+    h = mix64(h, u64(done.code[org + (sz >> 2)]))
+    h = mix64(h, u64(done.code[org + (sz >> 1)]))
+    h = mix64(h, u64(done.code[org + sz - 1 - (sz >> 2)]))
+    h = mix64(h, u64(done.code[org + sz - 1]))
+    if nrel > 0 {
+        let r0 = done.relocs[0]
+        let s0 = if r0.sym >= LOCAL_SYM { m[r0.sym - LOCAL_SYM] } else { r0.sym }
+        h = mix64(h, u64(g.icfSymId(f, s0) + 1))
+        h = mix64(h, u64(r0.at - org))
+    }
+    let hk = int(h >> 1)
+    var c = g.icfHead.getOr(&hk, -1)
+    while c >= 0 {
+        let rstart = g.icfRelStart[c]
+        if g.icfLen[c] == sz && g.icfAl[c] >= al && g.icfRelEnd[c] - rstart == nrel {
+            let baseC = g.funcPos[c]
+            var eq = true
+            for j in 0..nrel {
+                let rf = done.relocs[j]
+                let rc = g.a.relocs[rstart + j]
+                if rf.at - org != rc.at - baseC || rf.kind != rc.kind || rf.addend != rc.addend {
+                    eq = false
+                    break
+                }
+                let sf = if rf.sym >= LOCAL_SYM { m[rf.sym - LOCAL_SYM] } else { rf.sym }
+                if g.syms[sf].kind != g.syms[rc.sym].kind || g.icfSymId(f, sf) != g.icfSymId(c, rc.sym) {
+                    eq = false
+                    break
+                }
+            }
+            if eq {
+                for i in 0..sz {
+                    if g.a.code[baseC + i] != done.code[org + i] {
+                        eq = false
+                        break
+                    }
+                }
+            }
+            if eq {
+                while len(g.a.code) > prePad { pop(mut &g.a.code) }
+                g.funcPos[f] = baseC
+                g.icfCanon[f] = c
+                return true
+            }
+        }
+        c = g.icfNext[c]
+    }
+    g.icfLen[f] = sz
+    g.icfAl[f] = al
+    g.icfNext[f] = g.icfHead.getOr(&hk, -1)
+    g.icfHead.put(hk, f)
+    return false
 }
 
 fn padFromEnv(name: &str, d: int): int {
@@ -608,6 +755,51 @@ fn padFromEnv(name: &str, d: int): int {
         Ok(n) { return n }
         Err(e) { return d }
     }
+}
+
+// Whether function f benefits from 64-byte fetch-block alignment: contains a loop or calls itself.
+fn (g: &Gen) wantsAlign64(f: int): bool { return g.scanHotAlign(g.u.funcs[f].body, f) }
+
+fn (g: &Gen) scanHotAlign(x: int, f: int): bool {
+    if x < 0 { return false }
+    let n = g.u.nodes[x]
+    let k = n.k
+    if k == ir.S_FOR || k == ir.S_WHILE { return true }
+    if k == ir.E_FUNC && n.a == f { return true }
+    if k == ir.S_BLOCK {
+        for j in 0..g.u.listLen(n.a) {
+            if g.scanHotAlign(g.u.listAt(n.a, j), f) { return true }
+        }
+        return false
+    }
+    if k == ir.E_CALL {
+        if g.scanHotAlign(n.a, f) { return true }
+        for j in 0..g.u.listLen(n.b) {
+            if g.scanHotAlign(g.u.listAt(n.b, j), f) { return true }
+        }
+        return false
+    }
+    if k == ir.E_CLIT {
+        for j in 0..g.u.listLen(n.b) {
+            if g.scanHotAlign(g.u.listAt(n.b, j), f) { return true }
+        }
+        return false
+    }
+    if k == ir.S_DECL {
+        if g.scanHotAlign(n.b, f) { return true }
+        if n.c >= 0 {
+            for j in 0..g.u.listLen(n.c) {
+                if g.scanHotAlign(g.u.listAt(n.c, j), f) { return true }
+            }
+        }
+        return false
+    }
+    let kc = ir.KIDS[k]
+    if kc == ir.K_NONE { return false }
+    if g.scanHotAlign(n.a, f) { return true }
+    if kc >= ir.K_AB && g.scanHotAlign(n.b, f) { return true }
+    if kc >= ir.K_ABC && g.scanHotAlign(n.c, f) { return true }
+    return false
 }
 
 fn (g: mut &Gen) liveGlobal(i: int) {
@@ -721,6 +913,12 @@ fn (g: mut &Gen) mapUnit(): []int {
             append(mut &m, len(g.syms) - 1)
         } else if l.kind == SK_STR {
             append(mut &m, g.symStr(&l.s))
+        } else if l.kind == SK_TRAP {
+            append(mut &m, g.symTrapTramp(l.idx, &l.s))
+        } else if l.kind == SK_TLOC {
+            append(mut &m, g.symTrapLoc(&l.s, l.idx))
+        } else if l.kind == SK_GROW {
+            append(mut &m, if l.idx < 8 { g.symGrowTramp(l.idx) } else { g.symGrowSized(l.idx & 7, (l.idx >> 3) - 1) })
         } else {
             append(mut &m, g.symFlt(l.idx))
         }
@@ -776,6 +974,173 @@ fn (g: mut &Gen) symFlt(bits: int): int {
     append(mut &g.syms, Sym{kind: SK_FLT, idx: len(g.flts) - 1})
     g.fltSym.put(bits, len(g.syms) - 1)
     return len(g.syms) - 1
+}
+
+fn (g: mut &Gen) symTrapTramp(code: int, msg: &str): int {
+    if g.unit { return g.lsymNew(SK_TRAP, code, msg.clone(), -1) }
+    let key = intToStr(code) + "\n" + msg
+    let have = g.trapTrampSym.getOr(&key, -1)
+    if have >= 0 { return have }
+    let idx = len(g.trapTrampCode)
+    append(mut &g.trapTrampCode, code)
+    append(mut &g.trapTrampMsg, msg.clone())
+    append(mut &g.trapTrampPos, -1)
+    append(mut &g.syms, Sym{kind: SK_TRAP, idx: idx})
+    let s = len(g.syms) - 1
+    g.trapTrampSym.put(key, s)
+    return s
+}
+
+fn (g: mut &Gen) symTrapLoc(file: &str, line: int): int {
+    if g.unit { return g.lsymNew(SK_TLOC, line, file.clone(), -1) }
+    var fid = g.trapFileMap.getOr(file, -1)
+    if fid < 0 {
+        fid = len(g.trapFileSyms)
+        append(mut &g.trapFileSyms, g.symStr(file))
+        g.trapFileMap.put(file.clone(), fid)
+    }
+    let packed = (fid << 18) | (line & 0x3ffff)
+    append(mut &g.syms, Sym{kind: SK_TLOC, idx: packed})
+    return len(g.syms) - 1
+}
+
+fn (g: mut &Gen) symTrapFiles(): int {
+    if g.trapFilesSym < 0 {
+        append(mut &g.syms, Sym{kind: SK_TFILES, idx: 0})
+        g.trapFilesSym = len(g.syms) - 1
+    }
+    return g.trapFilesSym
+}
+
+fn (g: mut &Gen) symGrowTramp(mem: int): int {
+    if g.unit { return g.lsymNew(SK_GROW, mem, "", -1) }
+    if g.growTrampSym[mem] < 0 {
+        append(mut &g.syms, Sym{kind: SK_GROW, idx: mem})
+        g.growTrampSym[mem] = len(g.syms) - 1
+    }
+    return g.growTrampSym[mem]
+}
+
+fn (g: mut &Gen) symGrowSized(mem: int, sz: int): int {
+    let key = ((sz + 1) << 3) | mem
+    if g.unit { return g.lsymNew(SK_GROW, key, "", -1) }
+    let have = g.growSizedSym.getOr(&key, -1)
+    if have >= 0 { return have }
+    let idx = len(g.growSizedPos)
+    append(mut &g.growSizedMem, mem)
+    append(mut &g.growSizedVal, sz)
+    append(mut &g.growSizedPos, -1)
+    append(mut &g.syms, Sym{kind: SK_GROW, idx: 8 + idx})
+    let s = len(g.syms) - 1
+    g.growSizedSym.put(key, s)
+    return s
+}
+
+fn (g: mut &Gen) setRI(r: int, v: int) {
+    if v == 0 && !g.hotFunc {
+        g.a.alu(x64.XOR, 4, r, r)
+    } else {
+        g.a.movRI(r, v)
+    }
+}
+
+fn (g: mut &Gen) genTramps() {
+    g.hotFunc = false
+    for mem in 0..4 {
+        var need = g.growTrampSym[mem] >= 0
+        for m in g.growSizedMem {
+            if m == mem { need = true }
+        }
+        if !need { continue }
+        let lbl = g.a.newLabel()
+        g.a.bind(lbl)
+        g.growTrampPos[mem] = g.a.pos()
+        for r in GROW_SAVE { g.a.push(r) }
+        g.a.aluI(x64.SUB, 8, RSP, 8)
+        if mem == 1 {
+            g.a.movRR(8, RDI, RCX)
+            g.callRt("rt_alloc_miss")
+        } else if mem == 2 {
+            g.a.movRR(8, RDI, RAX)
+            g.callRt("rt_free")
+        } else if mem == 3 {
+            g.a.movRR(8, RDI, RAX)
+            g.a.zx(1, RSI, RCX)
+            g.callRt("rt_str_append_byte")
+        } else {
+            g.a.movRR(8, RDI, RAX)
+            g.a.movRR(8, RSI, RCX)
+            g.callRt("rt_arr_push")
+        }
+        g.a.aluI(x64.ADD, 8, RSP, 8)
+        var i = len(GROW_SAVE) - 1
+        while i >= 0 {
+            g.a.pop(GROW_SAVE[i])
+            i -= 1
+        }
+        g.a.ret()
+        for k in 0..len(g.growSizedPos) {
+            if g.growSizedMem[k] != mem { continue }
+            g.growSizedPos[k] = g.a.pos()
+            g.setRI(RCX, g.growSizedVal[k])
+            g.a.jmp(lbl)
+        }
+    }
+    if g.growTrampSym[4] >= 0 {
+        // rt_str_drop_p(&s in RDI): tail-call rt_free(s.p) if s.cap != 0
+        g.growTrampPos[4] = g.a.pos()
+        let done = g.a.newLabel()
+        g.a.aluMI(x64.CMP, 4, x64.mem(RDI, 12), 0)
+        g.a.jcc(x64.CC_E, done)
+        g.a.load(8, RDI, x64.mem(RDI, 0))
+        g.a.jmpSym(g.symRt("rt_free"))
+        g.a.bind(done)
+        g.a.ret()
+    }
+    if g.growTrampSym[5] >= 0 {
+        // rt_arr_free_p(&a in RDI): tail-call rt_free(a.data) if a.data != null
+        g.growTrampPos[5] = g.a.pos()
+        let done = g.a.newLabel()
+        g.a.load(8, RDI, x64.mem(RDI, 0))
+        g.a.test(8, RDI, RDI)
+        g.a.jcc(x64.CC_E, done)
+        g.a.jmpSym(g.symRt("rt_free"))
+        g.a.bind(done)
+        g.a.ret()
+    }
+    g.a.fixLabels()
+    for i in 0..len(g.trapTrampCode) {
+        g.trapTrampPos[i] = g.a.pos()
+        let msg = g.trapTrampMsg[i].clone()
+        g.a.movRI(RDI, g.trapTrampCode[i])
+        g.a.movRSym(RSI, g.symStr(&msg), 0)
+        g.a.movRSym(RCX, g.symTrapFiles(), 0)
+        g.callRt("rt_trap_fl")
+    }
+}
+
+// Splits "file:line" into the colon offset and parsed line number; returns -1 if not a packable location.
+fn splitTrapLoc(w: &str, lineOut: mut &int): int {
+    var col = -1
+    var i = len(w) - 1
+    while i >= 0 {
+        if strByte(w, i) == ':' {
+            col = i
+            break
+        }
+        i -= 1
+    }
+    if col <= 0 || col + 1 >= len(w) || len(w) - col - 1 > 6 { return -1 }
+    var ln = 0
+    for j in col + 1..len(w) {
+        let b = int(strByte(w, j))
+        if b < 48 || b > 57 { return -1 }
+        ln = ln * 10 + (b - 48)
+    }
+    if ln >= 262144 { return -1 }
+    if len(w) - col - 1 > 1 && strByte(w, col + 1) == '0' { return -1 }
+    lineOut = ln
+    return col
 }
 
 // ---------------------------------------------------------------- types
@@ -881,6 +1246,8 @@ fn (g: mut &Gen) genFunc(f: int) {
     g.epiJmps = []
     g.loopTops = []
     g.loopEnds = []
+    g.retElide = -1
+    g.retWritten = -1
     g.curFunc = f
     g.allocRegs(f)
     // once: a second round (bases that lost their registers to the longer ranges) made the
@@ -889,6 +1256,14 @@ fn (g: mut &Gen) genFunc(f: int) {
         g.frame = 0
         g.maxFrame = 0
         g.allocRegs(f)
+    }
+    g.retReg = -1
+    let isMemRet = if g.win { g.winMemRet(g.retTy) } else { g.isAggr(g.retTy) && g.classify(g.retTy)[0] == CL_MEM }
+    // the return pointer kept in a callee-saved register: its register is the SysV first argument
+    if !g.win && isMemRet && len(g.saved) < len(LOCAL_REGS) && len(g.saved) != 2 &&
+        g.countRetPtrUses(g.u.funcs[f].body) >= 3 {
+        g.retReg = LOCAL_REGS[len(g.saved)]
+        append(mut &g.saved, g.temp(8, 8))
     }
     for i in 0..len(g.spill) {
         let l = g.spill[i]
@@ -970,9 +1345,14 @@ fn (g: mut &Gen) genFunc(f: int) {
             slot += 1
         }
     } else {
-    if g.isAggr(g.retTy) && g.classify(g.retTy)[0] == CL_MEM {
-        g.retPtr = g.temp(8, 8)
-        g.a.store(8, rbp(g.retPtr), RDI)
+    if isMemRet {
+        if g.retReg >= 0 {
+            g.retPtr = -1
+            g.a.movRR(8, g.retReg, RDI)
+        } else {
+            g.retPtr = g.temp(8, 8)
+            g.a.store(8, rbp(g.retPtr), RDI)
+        }
         ni = 1
     }
     var stackOff = 16
@@ -1028,6 +1408,12 @@ fn (g: mut &Gen) genFunc(f: int) {
         }
     }
     }
+    g.allocStackSlots(f)
+    g.tailCnt = newFastMap()
+    g.tailLbl = newFastMap()
+    if (g.retPtr != 0 || g.retTy == ir.TY_VOID) && g.u.funcs[f].body >= 0 {
+        g.scanRetTails(g.u.funcs[f].body)
+    }
     if g.nGuards > 0 {
         let mark = g.frame
         g.stmtsFrom(g.u.nodes[g.u.funcs[f].body].a, g.nGuards)
@@ -1047,9 +1433,11 @@ fn (g: mut &Gen) genFunc(f: int) {
         }
     }
     if g.epiL >= 0 {
-        g.a.bind(g.epiL)
-        g.leaveFrame()
-        if len(g.saved) <= EPI_COPY {
+        let fallthrough = g.a.trailingJmp(g.epiL)
+        let inlineCopy = len(g.saved) <= (if g.hotFunc { EPI_COPY } else { 0 }) || len(g.epiJmps) == 1
+        var needEpi = fallthrough || !inlineCopy
+        if fallthrough { g.a.bind(g.epiL) }
+        if inlineCopy {
             // the returns: a copy of the restores in place of each jump to them (the set of
             // registers is known now)
             var e = x64.newAsm()
@@ -1057,11 +1445,16 @@ fn (g: mut &Gen) genFunc(f: int) {
             if g.hasVec && !g.isV(g.retTy) { e.vzeroupper() }
             e.leave()
             e.ret()
-            var i = len(g.epiJmps) - 1
+            let end = len(g.epiJmps) - (if fallthrough { 1 } else { 0 })
+            var i = end - 1
             while i >= 0 {
-                g.a.replaceJmp(g.epiJmps[i], g.epiL, &e.code, firstLabel)
+                if !g.a.replaceJmp(g.epiJmps[i], g.epiL, &e.code, firstLabel) { needEpi = true }
                 i -= 1
             }
+        }
+        if needEpi {
+            if !fallthrough { g.a.bind(g.epiL) }
+            g.leaveFrame()
         }
     }
     g.genStubs()
@@ -1836,11 +2229,144 @@ fn (g: mut &Gen) resetScan() {
         g.freg[l] = -1
         g.preg[l] = -1
         g.preg2[l] = -1
+        g.preSlot[l] = 0
         g.weight[l] = 0
         g.rawW[l] = 0
         g.bad[l] = false
     }
     g.stamp += 1
+}
+
+fn (g: &Gen) slotSz(l: int): int {
+    let s = g.size(g.u.locals[l].ty)
+    return ir.alignUp(if s > 8 { s } else { 8 }, 8)
+}
+
+// Whether local a should be placed closer to rbp than local b: <= 128B locals first ordered by
+// weight per byte (fitting the hottest small locals in disp8), then > 128B locals largest first.
+fn (g: &Gen) slotBefore(a: int, b: int): bool {
+    let sa = g.slotSz(a)
+    let sb = g.slotSz(b)
+    if (sa <= 128) != (sb <= 128) { return sa <= 128 }
+    if sa > 128 {
+        if sa != sb { return sa > sb }
+        return g.weight[a] > g.weight[b]
+    }
+    let lhs = g.weight[a] * sb
+    let rhs = g.weight[b] * sa
+    if lhs != rhs { return lhs > rhs }
+    return sa < sb
+}
+
+fn (g: &Gen) slotsOverlap(a: int, b: int): bool {
+    if !g.inner[a] && !g.inner[b] {
+        return g.first[a] <= g.last[b] && g.first[b] <= g.last[a]
+    }
+    if g.inner[a] && !g.inner[b] { return g.ptsIn(a, g.first[b], g.last[b]) }
+    if g.inner[b] && !g.inner[a] { return g.ptsIn(b, g.first[a], g.last[a]) }
+    for p in g.pts[a] {
+        if g.ptsIn(b, p, p) { return true }
+    }
+    return false
+}
+
+// Reuses frame slots across non-overlapping non-register locals whose address is never taken,
+// including inlined locals, prioritizing the densest small locals first so hot slots sit in disp8 range (-128..-1(%rbp)).
+fn (g: mut &Gen) allocStackSlots(f: int) {
+    var cands: []int = []
+    for l in g.touched {
+        if g.reg[l] >= 0 || g.freg[l] >= 0 || g.preg[l] >= 0 { continue }
+        if g.aEscapes[l] || g.weight[l] < 1 { continue }
+        if g.rm.getOr(&l, -1) >= 0 { continue }
+        let t = g.u.locals[l].ty
+        // Skip short-lived scalar temps (often fused away by fusedIf/fusedReturn without a slot).
+        if g.u.isScalar(t) && !g.is128(t) && g.uses[l] <= 2 { continue }
+        var isP = false
+        for p in g.u.funcs[f].params {
+            if p == l { isP = true }
+        }
+        if isP { continue }
+        append(mut &cands, l)
+    }
+    if len(cands) == 0 { return }
+    for l in cands {
+        let r = g.noInit[l]
+        if !g.inner[l] && r >= 0 { g.widen(l, g.regions[2 * r], g.regions[2 * r + 1]) }
+    }
+    var changed = true
+    while changed {
+        changed = false
+        for r in 0..len(g.regions) / 2 {
+            let ls = g.regions[2 * r]
+            let le = g.regions[2 * r + 1]
+            for l in cands {
+                if !g.inner[l] && g.first[l] <= le && g.last[l] >= ls && (g.first[l] < ls || g.last[l] > le) &&
+                    !(g.first[l] <= ls && g.last[l] >= le) {
+                    g.widen(l, ls, le)
+                    changed = true
+                }
+            }
+        }
+    }
+    var order: []int = []
+    for l in cands {
+        append(mut &order, l)
+        var i = len(order) - 1
+        while i > 0 && g.slotBefore(l, order[i - 1]) {
+            order[i] = order[i - 1]
+            i -= 1
+        }
+        order[i] = l
+    }
+    var slotOff: []int = []
+    var slotSz: []int = []
+    var slotAl: []int = []
+    var slotUsers: [][]int = []
+    for l in order {
+        let t = g.u.locals[l].ty
+        let sz = g.slotSz(l)
+        let al = g.u.alignOf(t)
+        var found = -1
+        var best = -1
+        for i in 0..len(slotOff) {
+            if sz <= 128 {
+                if slotSz[i] < sz || slotAl[i] < al || slotSz[i] > 128 { continue }
+            } else {
+                if slotSz[i] < sz || slotAl[i] < al { continue }
+                if found >= 0 && slotSz[i] >= slotSz[found] { continue }
+            }
+            var ok = true
+            for o in slotUsers[i] {
+                if g.slotsOverlap(o, l) {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                if sz <= 128 {
+                    if slotSz[i] == sz && slotAl[i] == al {
+                        found = i
+                        break
+                    }
+                    if best < 0 || slotSz[i] < slotSz[best] { best = i }
+                } else {
+                    found = i
+                }
+            }
+        }
+        if found < 0 { found = best }
+        if found >= 0 {
+            g.preSlot[l] = slotOff[found]
+            append(mut &slotUsers[found], l)
+        } else {
+            let off = g.temp(sz, al)
+            g.preSlot[l] = off
+            append(mut &slotOff, off)
+            append(mut &slotSz, sz)
+            append(mut &slotAl, al)
+            append(mut &slotUsers, [l])
+        }
+    }
 }
 
 // The uses of every local in its own function (inlined copies of a function name its locals
@@ -1931,11 +2457,27 @@ fn (g: mut &Gen) simpList(l: int) {
             }
             if g.u.nk(g.u.nodes[x].b) == ir.E_LOCAL { g.merge(l, j) }
             if g.u.listAt(l, j) == x && j + 1 < cnt { g.intoAssign(l, j) }
+            if g.u.listAt(l, j) == x && j + 1 < cnt { g.mergeIntoBlock(l, j) }
             if g.u.listAt(l, j) == x && j + 1 < cnt { g.intoReturn(l, j) }
             if g.u.listAt(l, j) == x && j + 1 < cnt { g.forward(l, j) }
             if g.u.listAt(l, j) == x && j + 1 < cnt { g.forwardIdxOff(l, j) }
             if g.u.listAt(l, j) == x && j + 1 < cnt { g.forwardLit(l, j) }
             if g.u.listAt(l, j) == x && j + 1 < cnt { g.memberCopy(l, j) }
+            if g.u.listAt(l, j) == x && g.uses[b] == 1 && !g.aTaken[b] {
+                var iv = g.u.nodes[x].b
+                while g.u.nk(iv) == ir.E_CAST && g.u.isScalar(g.u.nodes[iv].ty) && g.u.isScalar(g.u.nodes[g.u.nodes[iv].a].ty) {
+                    iv = g.u.nodes[iv].a
+                }
+                let ik = g.u.nk(iv)
+                if ik == ir.E_INT || ik == ir.E_FLT || ik == ir.E_STR || ik == ir.E_FUNC {
+                    g.u.items[l + 1 + j] = g.emptyS
+                    g.uses[b] = 0
+                } else if ik == ir.E_LOCAL && g.u.isScalar(g.u.locals[b].ty) {
+                    g.uses[g.u.nodes[iv].a] -= 1
+                    g.u.items[l + 1 + j] = g.emptyS
+                    g.uses[b] = 0
+                }
+            }
         }
         // without the statements dropped (so that the fused pairs of stmt are next to each other)
         var n = 0
@@ -2123,6 +2665,31 @@ fn (g: mut &Gen) intoAssign(l: int, j: int) {
     g.uses[t] = 0
 }
 
+// Collapses `T t = E; { T nw = t; ... }` (the pattern emitted for owned variable reassignment)
+// into `{ T nw = E; ... }`, removing the redundant temporary and its aggregate copyMem.
+fn (g: mut &Gen) mergeIntoBlock(l: int, j: int) {
+    let x = g.u.listAt(l, j)
+    let t = g.u.nodes[x].a
+    if g.uses[t] != 2 || g.aTaken[t] { return }
+    let y = g.u.listAt(l, j + 1)
+    if g.u.nk(y) != ir.S_BLOCK { return }
+    let bl = g.u.nodes[y].a
+    var k = 0
+    while k < g.u.listLen(bl) && g.u.nk(g.u.listAt(bl, k)) == ir.S_EMPTY { k += 1 }
+    if k >= g.u.listLen(bl) { return }
+    let d = g.u.listAt(bl, k)
+    if g.u.nk(d) != ir.S_DECL || g.u.nodes[d].b < 0 || g.u.nodes[d].c >= 0 { return }
+    let nw = g.u.nodes[d].a
+    let rhs = g.u.nodes[d].b
+    if nw == t || g.u.nk(rhs) != ir.E_LOCAL || g.u.nodes[rhs].a != t { return }
+    if g.u.locals[nw].ty != g.u.locals[t].ty { return }
+    let v = g.u.nodes[x].b
+    if g.walk(v, 0, nw, -1) > 0 { return }
+    g.u.nodes[d].b = v
+    g.u.items[l + 1 + j] = g.emptyS
+    g.uses[t] = 0
+}
+
 // (5) `T t = E; return t;` with t named nowhere else, T a scalar: `return E;`.
 fn (g: mut &Gen) intoReturn(l: int, j: int) {
     let x = g.u.listAt(l, j)
@@ -2145,6 +2712,34 @@ fn (g: mut &Gen) intoReturn(l: int, j: int) {
 // locals whose addresses are never taken and that E does not assign. Then S reads E in t's
 // place (E's node is copied over t's name): E is evaluated where t was read, which no other
 // part of S can tell from before.
+// Finds an E_LOCAL node referring to local t inside expression x, or -1.
+fn (g: &Gen) findLocal(x: int, t: int): int {
+    if x < 0 { return -1 }
+    let n = g.u.nodes[x]
+    let k = n.k
+    if k == ir.E_LOCAL { return if n.a == t { x } else { -1 } }
+    let kc = ir.KIDS[k]
+    if kc == ir.K_NONE || kc < 0 { return -1 }
+    var r = g.findLocal(n.a, t)
+    if r >= 0 { return r }
+    if kc == ir.K_AB || kc == ir.K_ABC {
+        r = g.findLocal(n.b, t)
+        if r >= 0 { return r }
+    }
+    if kc == ir.K_ABC {
+        r = g.findLocal(n.c, t)
+        if r >= 0 { return r }
+    }
+    if kc == ir.K_CALL || kc == ir.K_CLIT {
+        for i in 0..g.u.listLen(n.b) {
+            let e = if kc == ir.K_CLIT { g.u.nodes[g.u.listAt(n.b, i)].a } else { g.u.listAt(n.b, i) }
+            r = g.findLocal(e, t)
+            if r >= 0 { return r }
+        }
+    }
+    return -1
+}
+
 fn (g: mut &Gen) forward(l: int, j: int) {
     let x = g.u.listAt(l, j)
     let t = g.u.nodes[x].a
@@ -2166,7 +2761,12 @@ fn (g: mut &Gen) forward(l: int, j: int) {
         root = g.u.nodes[y].b
     }
     if root < 0 { return }
-    let at = g.fwdSite(root, t, v)
+    var at = -1
+    if (g.u.nk(v) == ir.E_INT || g.u.nk(v) == ir.E_FLT) && g.walk(root, 1, t, -1) == 0 && g.walk(root, 0, t, -1) == 1 {
+        at = g.findLocal(root, t)
+    } else {
+        at = g.fwdSite(root, t, v)
+    }
     if at < 0 || g.u.nodes[at].ty != g.u.nodes[v].ty { return }
     g.u.nodes[at] = g.u.nodes[v]
     g.u.items[l + 1 + j] = g.emptyS
@@ -2282,16 +2882,17 @@ fn (g: mut &Gen) forwardIdxOff(l: int, j: int) {
 }
 
 // (8) `T t = s.f;` (a member chain of a local record s whose address is never taken) with T a
-// 128-bit integer, t's address never taken and every other name of t in the statements after
-// it in the block, none of which (up to the last) assigns t, s or a member of s: t's names read
-// s.f (the place is an operand of the 128-bit code, `add rax, [rbp+16]`, and of a call's
-// argument registers) instead of a copy in t's slot.
+// 128-bit integer (or an aggregate read once: uses == 2), t's address never taken and the
+// statements after it in the block up to t's last read assigning neither t, s nor a member of s:
+// t's names read s.f instead of a copy in t's slot.
 fn (g: mut &Gen) memberCopy(l: int, j: int) {
     let cnt = g.u.listLen(l)
     let x = g.u.listAt(l, j)
     let t = g.u.nodes[x].a
     let v = g.u.nodes[x].b
-    if !g.is128(g.u.locals[t].ty) || g.aTaken[t] || g.u.nk(v) != ir.E_MEMBER || g.u.nodes[v].ty != g.u.locals[t].ty {
+    let ty = g.u.locals[t].ty
+    let isAg = g.isAggr(ty) && g.uses[t] == 2
+    if (!g.is128(ty) && !isAg) || g.aTaken[t] || g.u.nk(v) != ir.E_MEMBER || g.u.nodes[v].ty != ty {
         return
     }
     var r = v
@@ -2305,8 +2906,11 @@ fn (g: mut &Gen) memberCopy(l: int, j: int) {
         let y = g.u.listAt(l, m)
         let k = g.u.nk(y)
         if k == ir.S_CASE || k == ir.S_DEFAULT { return }
+        if isAg && (k == ir.S_WHILE || k == ir.S_FOR) { return }
         if g.walk(y, 1, t, -1) > 0 || g.walk(y, 1, src, -1) > 0 { return }
-        need -= g.walk(y, 0, t, -1)
+        let u = g.walk(y, 0, t, -1)
+        if isAg && u == 0 && g.walk(y, 0, src, -1) > 0 { return }
+        need -= u
         m += 1
     }
     if need != 0 { return }
@@ -2501,6 +3105,7 @@ fn (g: mut &Gen) rename(l: int, j: int, t: int, s: int, end: int) {
     g.uses[s] += g.uses[t] - 2           // t's names but its declaration; not s in it
     g.uses[t] = 0
     if g.aTaken[t] { g.aTaken[s] = true } // s now stands where t's address was taken
+    if g.aEscapes[t] { g.aEscapes[s] = true }
 }
 
 // Over the tree x: op 0 counts the names of local l; 1 counts its assignments and the taking
@@ -2677,15 +3282,24 @@ fn (g: mut &Gen) exitLoop() {
     g.regions[2 * r + 1] = g.pos
 }
 
+// Aggregate copy/zero unroll cap: 128 bytes inside loops for speed, 64 in hot non-loop paths, 32 in cold functions for size.
+fn (g: &Gen) copyCap(): int {
+    return if !g.hotFunc { 32 } else if g.loopDepth > 0 || g.loops > 0 { 128 } else { 64 }
+}
+
 // Whether the code of node x itself (not its operands) may change rsi, rdi, r8 or r9: a call
 // that is not generated inline (the caller looks at those), a 128-bit value, an aggregate over
-// 128 bytes (copied with rep movsb), a conversion between double and u64 (a runtime helper).
+// copyCap() bytes (copied with rep movsb), a conversion between double and u64 (a runtime helper).
 fn (g: &Gen) loudNode(x: int): bool {
     let n = g.u.nodes[x]
     let t = n.ty
-    if n.k >= ir.S_DECL { return false }
-    if g.is128(t) || (g.isAggr(t) && g.size(t) > 128) { return true }
-    if n.k == ir.E_CAST {
+    let k = n.k
+    if k >= ir.S_DECL { return false }
+    if g.is128(t) { return true }
+    if (k == ir.E_CLIT || k == ir.E_CALL || k == ir.E_ASSIGN) && g.isAggr(t) && g.size(t) > g.copyCap() {
+        return true
+    }
+    if k == ir.E_CAST {
         let st = g.u.nodes[n.a].ty
         return (g.isF(t) && g.tk(st) == ir.TY_U64) || (g.isF(st) && g.tk(t) == ir.TY_U64)
     }
@@ -3066,7 +3680,11 @@ fn (g: mut &Gen) scan(x: int, depth: int) {
             // every body, as the count after it does: the marks are complete and stay so
             var r = n.a
             while g.u.nk(r) == ir.E_MEMBER { r = g.u.nodes[r].a }
-            if g.u.nk(r) == ir.E_LOCAL { g.aTaken[g.u.nodes[r].a] = true }
+            if g.u.nk(r) == ir.E_LOCAL {
+                let loc = g.u.nodes[r].a
+                g.aTaken[loc] = true
+                if x != g.nonEscAddr { g.aEscapes[loc] = true }
+            }
         }
         g.scan(n.a, depth)
     } else if k == ir.E_CALL {
@@ -3074,6 +3692,30 @@ fn (g: mut &Gen) scan(x: int, depth: int) {
         let f = if g.counting { -1 } else { g.inlineTarget(x, true, depth) }
         var al: []int = []
         if f >= 0 { al = g.aliases(f, x) }
+        var safeArgs = false
+        if g.counting && g.u.listLen(n.b) >= 1 {
+            let rn = g.rtName(x)
+            if rn != "" {
+                safeArgs = rn == "rt_str_append_to" || rn == "rt_str_append_byte" || rn == "rt_arr_push" ||
+                    rn == "rt_arr_pop" || rn == "rt_arr_free" || rn == "rt_str_drop" || rn == "rt_str_reserve" ||
+                    rn == "rt_str_dup" || rn == "rt_str_eq" || rn == "rt_str_cmp" || rn == "rt_str_find" ||
+                    rn == "rt_str_find_byte" || rn == "rt_str_starts" || rn == "rt_str_ends" ||
+                    rn == "rt_arr_dup" || rn == "rt_arr_eq" || rn == "rt_arr_clear" || rn == "rt_arr_reserve" ||
+                    rn == "rt_sh_drop" || rn == "rt_sh_dup"
+            } else if g.u.nk(n.a) == ir.E_DECAY && g.u.nk(g.u.nodes[n.a].a) == ir.E_FUNC {
+                let cf = g.u.nodes[g.u.nodes[n.a].a].a
+                if !g.u.funcs[cf].isExtern && g.u.funcs[cf].body >= 0 {
+                    let fnm = &g.u.funcs[cf].name
+                    if len(fnm) >= 6 && strByte(fnm, 0) == 'g' && strByte(fnm, 1) == 'l' {
+                        let c = strByte(fnm, len(fnm) - 1)
+                        safeArgs = (c == 'p' && (strings.endsWith(&fnm, "_drop") || strings.endsWith(&fnm, "_dup"))) ||
+                            strings.endsWith(&fnm, "_clone") || strings.endsWith(&fnm, "_eq") ||
+                            strings.endsWith(&fnm, "_hash") || strings.endsWith(&fnm, "_fasthash") ||
+                            strings.endsWith(&fnm, "_show")
+                    }
+                }
+            }
+        }
         if !g.counting && g.cvInline(x) {
             // the 128-bit conversion of the operand is not generated
             g.scan(g.u.nodes[g.u.listAt(n.b, 0)].a, depth)
@@ -3085,7 +3727,11 @@ fn (g: mut &Gen) scan(x: int, depth: int) {
                     g.occur(al[j])
                     g.weigh(al[j], depth)
                 } else {
-                    g.scan(g.u.listAt(n.b, j), depth)
+                    let arg = g.u.listAt(n.b, j)
+                    let prevNonEsc = g.nonEscAddr
+                    if safeArgs && g.u.nk(arg) == ir.E_ADDR { g.nonEscAddr = arg }
+                    g.scan(arg, depth)
+                    g.nonEscAddr = prevNonEsc
                 }
             }
         }
@@ -3234,7 +3880,7 @@ fn (g: mut &Gen) scan(x: int, depth: int) {
         }
         if !g.counting {
             let t = g.u.locals[l].ty
-            if g.isAggr(t) && g.size(t) > 128 {
+            if g.isAggr(t) && g.size(t) > g.copyCap() {
                 g.loud[g.pos] = true
                 g.fpLoud[g.pos] = true
             }
@@ -3468,8 +4114,8 @@ fn (g: mut &Gen) genPair(x: int, l: int) {
     let hi = g.preg2[l]
     let kx = g.const128(x)
     if kx.ok {
-        g.a.movRI(lo, kx.lo)
-        g.a.movRI(hi, kx.hi)
+        g.setRI(lo, kx.lo)
+        g.setRI(hi, kx.hi)
         return
     }
     if g.pairOf(x) >= 0 {
@@ -3632,6 +4278,13 @@ fn (g: mut &Gen) stmt1(s: int) {
         if n.v != 1 { g.frame = mark }
     } else if k == ir.S_DECL {
         let l = n.a
+        if g.retElide >= 0 && l == g.retElide {
+            g.retElide = -1
+            g.retWritten = l
+            g.declMark = g.frame
+            g.genReturn(n.b)
+            return
+        }
         let t = g.u.locals[l].ty
         if g.freg[l] >= 0 {
             g.declMark = g.frame
@@ -3663,11 +4316,11 @@ fn (g: mut &Gen) stmt1(s: int) {
             } else if n.b >= 0 {
                 g.gen(n.b)
                 if !g.normAs(g.u.nodes[n.b].ty, t) { g.normR(g.tk(t), RAX) }
-                g.a.movRR(8, g.reg[l], RAX)
+                g.a.movDead(g.reg[l], RAX)
             }
             return
         }
-        let s2 = g.temp(ir.alignUp(g.size(t), 8), g.u.alignOf(t))
+        let s2 = if g.preSlot[l] < 0 { g.preSlot[l] } else { g.temp(ir.alignUp(g.size(t), 8), g.u.alignOf(t)) }
         g.slots[l] = s2
         g.declMark = g.frame
         if n.b >= 0 && g.isAggr(t) && g.u.nk(n.b) == ir.E_CALL && g.u.nodes[n.b].ty == t {
@@ -3681,9 +4334,14 @@ fn (g: mut &Gen) stmt1(s: int) {
         } else if n.b >= 0 && g.isAggr(t) && g.u.nk(n.b) == ir.E_CLIT && g.u.nodes[n.b].ty == t {
             // built in the slot (the local is not named in its initializer)
             g.initEntries(s2, g.size(t), g.u.nodes[n.b].b)
+        } else if n.b >= 0 && g.isAggr(t) && g.u.nodes[n.b].ty == t && g.staticMem(n.b).base != -9 {
+            g.copyMem(rbp(s2), g.staticMem(n.b), g.size(t))
+        } else if n.b >= 0 && g.isAggr(t) && g.u.nodes[n.b].ty == t && g.u.nk(n.b) == ir.E_GLOBAL &&
+            g.tryEmitConstGlobal(rbp(s2), g.u.nodes[n.b].a, g.size(t)) {
+            // constant global materialized directly
         } else if n.b >= 0 {
             g.gen(n.b)
-            g.storeFrom(g.u.nodes[n.b].ty, t, rbp(s2))
+            g.storeDead(g.u.nodes[n.b].ty, t, rbp(s2))
         } else if n.c >= 0 {
             g.initEntries(s2, g.size(t), n.c)
         }
@@ -3762,10 +4420,10 @@ fn (g: mut &Gen) stmt1(s: int) {
             g.a.aluI(x64.CMP, 8, RCX, 64)
             g.a.jcc(x64.CC_L, small)
             if g.isF(g.u.nodes[fill].ty) {
-                g.a.movRI(RAX, 0)
+                g.setRI(RAX, 0)
             } else {
                 let cv = g.intConst(g.u.nodes[fill].b, g.u.nodes[fill].ty)
-                if cv.c == 0 { g.a.movRI(RAX, cv.v) } else { g.genInto(g.u.nodes[fill].b, RAX) }
+                if cv.c == 0 { g.setRI(RAX, cv.v) } else { g.genInto(g.u.nodes[fill].b, RAX) }
             }
             g.a.movRR(8, RDX, RDI)
             g.genInto(g.fillBase(st.a), RDI)
@@ -3817,6 +4475,12 @@ fn (g: mut &Gen) stmt1(s: int) {
             g.a.jmp(g.contL[len(g.contL) - 1])
         }
     } else if k == ir.S_RETURN {
+        if g.retWritten >= 0 && n.a >= 0 && g.u.nk(n.a) == ir.E_LOCAL && g.u.nodes[n.a].a == g.retWritten {
+            g.retWritten = -1
+            g.loadRetPtr(RAX)
+            g.epilogue()
+            return
+        }
         if n.a >= 0 && g.genTailCall(n.a) { return }
         if n.a >= 0 { g.genReturn(n.a) }
         g.epilogue()
@@ -3869,12 +4533,176 @@ fn (g: mut &Gen) stmtsTail(l: int, j0: int, j1: int, tail: bool) {
             let p = g.u.nodes[g.u.listAt(l, j - 1)]
             if p.k == ir.S_DECL && p.b >= 0 && p.c < 0 { g.prevDecl = p.a }
         }
+        if !g.shrink && len(g.inlStack) == 0 && !tail && g.spillActive == 0 && (g.retWritten >= 0 || g.retTy == ir.TY_VOID) &&
+            g.u.nk(x) != ir.S_EMPTY && g.u.nk(x) != ir.S_RETURN {
+            let tkey = g.retTailKeyFrom(l, j, j1, g.retWritten >= 0)
+            if len(tkey) > 0 && g.tailCnt.getOr(&tkey, 0) >= 2 {
+                let had = g.tailLbl.getOr(&tkey, -1)
+                if had >= 0 {
+                    g.a.jmp(had)
+                    g.retWritten = -1
+                    return
+                }
+                let lbl = g.a.newLabel()
+                g.a.bind(lbl)
+                g.tailLbl.put(tkey, lbl)
+            }
+        }
+        if g.retWritten < 0 && !g.shrink && g.retPtr != 0 && len(g.inlStack) == 0 && j + 1 < j1 && g.directRetDrops(l, j, j1) {
+            g.retElide = g.u.nodes[x].a
+        }
         g.atTail = tail && j == lastReal
         g.stmt(x)
+        g.retElide = -1
         g.atTail = false
         g.prevDecl = -1
         g.frame = if g.isDecl(x) { g.declMark } else { before }
         j += 1
+    }
+}
+
+// Whether statement st is an unconditional drop call that cannot touch caller return memory.
+fn (g: &Gen) isDropStmt(st: int): bool {
+    if g.u.nk(st) != ir.S_EXPR { return false }
+    let e = g.u.nodes[st].a
+    if g.u.nk(e) != ir.E_CALL { return false }
+    let c = g.u.nodes[e].a
+    if g.u.nk(c) != ir.E_DECAY || g.u.nk(g.u.nodes[c].a) != ir.E_FUNC { return false }
+    let f = g.u.nodes[g.u.nodes[c].a].a
+    if f < 0 || f >= len(g.u.funcs) { return false }
+    let nm = g.u.funcs[f].name.clone()
+    return nm == "rt_str_drop" || nm == "rt_arr_free" || nm == "rt_sh_drop" || nm == "rt_free" ||
+        (strings.startsWith(&nm, "gl") && strings.endsWith(&nm, "_drop"))
+}
+
+// Whether l[j] is `T r = E;` followed by zero or more drop calls and ending in `return r;` (for
+// CL_MEM aggregate return), so E can be built directly into *retPtr before running the drops.
+fn (g: mut &Gen) directRetDrops(l: int, j: int, j1: int): bool {
+    let x = g.u.listAt(l, j)
+    let dn = g.u.nodes[x]
+    if dn.k != ir.S_DECL || dn.b < 0 || dn.c >= 0 { return false }
+    let r = dn.a
+    if g.uses[r] != 2 || g.aTaken[r] || g.u.locals[r].ty != g.retTy || g.u.nodes[dn.b].ty != g.retTy { return false }
+    if g.walk(dn.b, 0, r, -1) > 0 { return false }
+    var ri = j1 - 1
+    while ri > j && g.u.nk(g.u.listAt(l, ri)) == ir.S_EMPTY { ri -= 1 }
+    if ri <= j { return false }
+    let ret = g.u.listAt(l, ri)
+    if g.u.nk(ret) != ir.S_RETURN { return false }
+    let rv = g.u.nodes[ret].a
+    if rv < 0 || g.u.nk(rv) != ir.E_LOCAL || g.u.nodes[rv].a != r || g.u.nodes[rv].ty != g.retTy { return false }
+    for k in j + 1..ri {
+        let st = g.u.listAt(l, k)
+        if g.u.nk(st) == ir.S_EMPTY { continue }
+        if !g.isDropStmt(st) || g.walk(st, 0, r, -1) > 0 { return false }
+    }
+    return true
+}
+
+// Canonical key for a shareable local drop call (`fn:local+off`), or "" if not shareable.
+fn (g: &Gen) dropKey(st: int): str {
+    if !g.isDropStmt(st) || g.spillsHere(st) { return "" }
+    let e = g.u.nodes[st].a
+    let n = g.u.nodes[e]
+    if g.u.listLen(n.b) != 1 { return "" }
+    let c = n.a
+    let f = g.u.nodes[g.u.nodes[c].a].a
+    let nm = g.u.funcs[f].name.clone()
+    if nm == "rt_free" { return "" }
+    var a = g.u.listAt(n.b, 0)
+    var byAddr = false
+    if g.u.nk(a) == ir.E_ADDR {
+        byAddr = true
+        a = g.u.nodes[a].a
+    }
+    var off = 0
+    while g.u.nk(a) == ir.E_MEMBER {
+        off += g.u.nodes[a].v
+        a = g.u.nodes[a].a
+    }
+    if g.u.nk(a) != ir.E_LOCAL { return "" }
+    let l = g.u.nodes[a].a
+    if g.reg[l] >= 0 || g.freg[l] >= 0 || g.preg[l] >= 0 { return "" }
+    return nm + ":" + (if byAddr { "&" } else { "" }) + intToStr(l) + "+" + intToStr(off)
+}
+
+// Tail key from non-empty drop statement l[j] to trailing S_RETURN, or "" if not a drop tail.
+fn (g: &Gen) retTailKeyFrom(l: int, j: int, j1: int, hasWritten: bool): str {
+    var ri = j1 - 1
+    while ri > j && g.u.nk(g.u.listAt(l, ri)) == ir.S_EMPTY { ri -= 1 }
+    if ri <= j { return "" }
+    let ret = g.u.listAt(l, ri)
+    if g.u.nk(ret) != ir.S_RETURN { return "" }
+    if hasWritten {
+        let rv = g.u.nodes[ret].a
+        if rv < 0 || g.u.nk(rv) != ir.E_LOCAL || g.u.nodes[rv].a != g.retWritten { return "" }
+    } else if g.u.nodes[ret].a >= 0 {
+        return ""
+    }
+    var parts: []str = []
+    for k in j..ri {
+        let st = g.u.listAt(l, k)
+        if g.u.nk(st) == ir.S_EMPTY { continue }
+        let dk = g.dropKey(st)
+        if len(dk) == 0 { return "" }
+        append(mut &parts, dk)
+    }
+    if len(parts) == 0 { return "" }
+    return strings.join(&parts, ";") + (if hasWritten { "|R" } else { "|V" })
+}
+
+fn (g: mut &Gen) scanRetTails(s: int) {
+    if s < 0 { return }
+    let n = g.u.nodes[s]
+    let k = n.k
+    if k == ir.S_BLOCK {
+        let l = n.a
+        let cnt = g.u.listLen(l)
+        var ri = cnt - 1
+        while ri >= 0 && g.u.nk(g.u.listAt(l, ri)) == ir.S_EMPTY { ri -= 1 }
+        if ri > 0 && g.u.nk(g.u.listAt(l, ri)) == ir.S_RETURN {
+            let rv = g.u.nodes[g.u.listAt(l, ri)].a
+            var start = ri
+            while start > 0 {
+                let st = g.u.listAt(l, start - 1)
+                if g.u.nk(st) == ir.S_EMPTY || len(g.dropKey(st)) > 0 {
+                    start -= 1
+                } else {
+                    break
+                }
+            }
+            var ok = false
+            var tag = ""
+            if g.retPtr != 0 && start > 0 && g.directRetDrops(l, start - 1, cnt) {
+                ok = true
+                tag = "|R"
+            } else if g.retTy == ir.TY_VOID && rv < 0 && start < ri {
+                ok = true
+                tag = "|V"
+            }
+            if ok {
+                var suffix = ""
+                var p = ri - 1
+                while p >= start {
+                    let st = g.u.listAt(l, p)
+                    if g.u.nk(st) != ir.S_EMPTY {
+                        let dk = g.dropKey(st)
+                        suffix = if len(suffix) == 0 { dk } else { dk + ";" + suffix }
+                        let full = suffix + tag
+                        g.tailCnt.put(full.clone(), g.tailCnt.getOr(&full, 0) + 1)
+                    }
+                    p -= 1
+                }
+            }
+        }
+        for i in 0..cnt { g.scanRetTails(g.u.listAt(l, i)) }
+    } else if k == ir.S_IF {
+        g.scanRetTails(n.b)
+        g.scanRetTails(n.c)
+    } else if k == ir.S_WHILE || k == ir.S_SWITCH {
+        g.scanRetTails(n.b)
+    } else if k == ir.S_FOR {
+        g.scanRetTails(n.d)
     }
 }
 
@@ -4534,12 +5362,39 @@ fn (g: &Gen) retInPlace(x: int): bool {
     return g.u.nk(x) == ir.E_CLIT || g.u.nk(x) == ir.E_CALL
 }
 
+fn (g: mut &Gen) loadRetPtr(r: int) {
+    if g.retReg >= 0 { g.a.movRR(8, r, g.retReg) } else { g.a.load(8, r, rbp(g.retPtr)) }
+}
+
+fn (g: &Gen) countRetPtrUses(x: int): int {
+    if x < 0 { return 0 }
+    let n = g.u.nodes[x]
+    let k = n.k
+    if k == ir.S_RETURN {
+        if n.a < 0 { return 1 }
+        let ak = g.u.nk(n.a)
+        return if ak == ir.E_CLIT || ak == ir.E_CALL { 2 } else { 1 }
+    }
+    if k == ir.S_BLOCK {
+        var s = 0
+        for j in 0..g.u.listLen(n.a) { s += g.countRetPtrUses(g.u.listAt(n.a, j)) }
+        return s
+    }
+    if k == ir.S_IF { return g.countRetPtrUses(n.b) + g.countRetPtrUses(n.c) }
+    if k == ir.S_WHILE || k == ir.S_FOR { return g.countRetPtrUses(if k == ir.S_WHILE { n.b } else { n.d }) }
+    if k == ir.S_SWITCH { return g.countRetPtrUses(n.b) }
+    return 0
+}
+
 fn (g: mut &Gen) genReturn(x: int) {
     let t = g.retTy
     if !g.win && g.isAggr(t) && g.retLiteral(x, t) { return }
     if g.retInPlace(x) && g.u.nk(x) == ir.E_CLIT {
         g.initResult(0, g.size(t), g.u.nodes[x].b)
-        g.a.load(8, RAX, rbp(g.retPtr))
+        g.loadRetPtr(RAX)
+        return
+    }
+    if g.isAggr(t) && g.u.nk(x) == ir.E_GLOBAL && g.u.nodes[x].ty == t && g.tryReturnConstGlobal(x, t) {
         return
     }
     if g.retInPlace(x) {
@@ -4548,6 +5403,25 @@ fn (g: mut &Gen) genReturn(x: int) {
         g.destUsed = false
         g.gen(x)
         if g.destUsed { return }
+    } else if !g.win && g.isAggr(t) && g.size(t) % 8 == 0 && g.classify(t)[0] != CL_MEM && g.staticMem(x).base != -9 {
+        // SysV returns these in registers; Win64 returns every aggregate that is not 1, 2, 4 or 8
+        // bytes through the hidden pointer, so the copy below is the Win64 path
+        let sm = g.staticMem(x)
+        let cls = g.classify(t)
+        var nx = 0
+        var raxOff = -1
+        for i in 0..len(cls) {
+            if cls[i] == CL_SSE {
+                g.a.vmovsdLoad(nx, at(sm, 8 * i))
+                nx += 1
+            } else if cls[i] == CL_INT && raxOff < 0 {
+                raxOff = 8 * i
+            } else if cls[i] == CL_INT {
+                g.a.load(8, RDX, at(sm, 8 * i))
+            }
+        }
+        if raxOff >= 0 { g.a.load(8, RAX, at(sm, raxOff)) }
+        return
     } else {
         g.gen(x)
     }
@@ -4574,10 +5448,11 @@ fn (g: mut &Gen) genReturn(x: int) {
     if cls[0] == CL_MEM {
         // 16 bytes at a time whatever the value is: measured, a returned value is seldom one
         // just written by narrower stores (the compiler 0.3% fewer instructions; Decimal the same)
-        g.a.load(8, R11, rbp(g.retPtr))
+        let dr = if g.retReg >= 0 { g.retReg } else { R11 }
+        if g.retReg < 0 { g.a.load(8, R11, rbp(g.retPtr)) }
         g.wideAt = g.a.pos()
-        g.copyMem(x64.mem(R11, 0), x64.mem(RAX, 0), g.size(t))
-        g.a.movRR(8, RAX, R11)
+        g.copyMem(x64.mem(dr, 0), x64.mem(RAX, 0), g.size(t))
+        g.a.movRR(8, RAX, dr)
         return
     }
     if g.size(t) % 8 == 0 {
@@ -5206,13 +6081,24 @@ fn (g: mut &Gen) genSwitch(s: int) {
 
 // Copies n bytes from src to dst (bases other than rax for dst, r10, rsi, rdi, rcx).
 fn (g: mut &Gen) copyMem(dst: x64.Mem, src: x64.Mem, n: int) {
-    if n > 128 {
+    if n > g.copyCap() {
         if g.win {
             g.a.push(RSI)
             g.a.push(RDI)
         }
-        g.a.lea(RSI, src)
-        g.a.lea(RDI, dst)
+        if dst.base == RSI || dst.index == RSI {
+            if src.base == RDI || src.index == RDI {
+                g.a.lea(R10, dst)
+                g.a.lea(RSI, src)
+                g.a.movRR(8, RDI, R10)
+            } else {
+                g.a.lea(RDI, dst)
+                g.a.lea(RSI, src)
+            }
+        } else {
+            g.a.lea(RSI, src)
+            g.a.lea(RDI, dst)
+        }
         g.a.movRI(RCX, n)
         g.a.repMovsb()
         if g.win {
@@ -5242,9 +6128,9 @@ fn (g: mut &Gen) copyMem(dst: x64.Mem, src: x64.Mem, n: int) {
 // Zeroes n bytes at rbp+s.
 fn (g: mut &Gen) zeroFrame(s: int, n: int) { g.zeroMem(rbp(s), n) }
 
-// Zeroes n bytes at m.
+// Zeroes n bytes at m (clobbers rax when n >= 16; rdi, rax, rcx when > copyCap()).
 fn (g: mut &Gen) zeroMem(m: x64.Mem, n: int) {
-    if n > 128 {
+    if n > g.copyCap() {
         if g.win { g.a.push(RDI) }
         g.a.lea(RDI, m)
         g.a.alu(x64.XOR, 4, RAX, RAX)
@@ -5253,10 +6139,16 @@ fn (g: mut &Gen) zeroMem(m: x64.Mem, n: int) {
         if g.win { g.a.pop(RDI) }
         return
     }
+    var zr = -1
+    if n >= 16 {
+        if m.base != RAX && m.index != RAX { zr = RAX }
+        else if m.base != R10 && m.index != R10 { zr = R10 }
+    }
+    if zr >= 0 { g.a.alu(x64.XOR, 4, zr, zr) }
     var o = 0
     for w in [8, 4, 2, 1] {
         while n - o >= w {
-            g.a.storeI(w, at(m, o), 0)
+            if w >= 4 && zr >= 0 { g.a.store(w, at(m, o), zr) } else { g.a.storeI(w, at(m, o), 0) }
             o += w
         }
     }
@@ -5331,6 +6223,14 @@ fn (g: mut &Gen) loadT(t: int, m: x64.Mem) {
 // Stores the value in the value registers (an aggregate: from the address in rax) at m.
 // storeT of rax holding a value of type s (converted to t): when that is normalized for t and
 // narrower than 8 bytes, a store loadInt can see (it holds t's value normalized).
+fn (g: mut &Gen) storeDead(s: int, t: int, m: x64.Mem) {
+    if g.size(t) == 1 && g.u.isScalar(t) && !g.isF(t) && !g.is128(t) && g.a.dropZx() {
+        g.a.store(1, m, RAX)
+        return
+    }
+    g.storeFrom(s, t, m)
+}
+
 fn (g: mut &Gen) storeFrom(s: int, t: int, m: x64.Mem) {
     if g.u.isScalar(t) && !g.isF(t) && !g.is128(t) && g.size(t) < 8 && g.normAs(s, t) {
         g.a.storeTag(g.size(t), m, RAX, t)
@@ -5452,7 +6352,7 @@ fn (g: mut &Gen) initEntries(s: int, n: int, ents: int) {
 // Fills the n bytes at the hidden result pointer + s from initializer entries (zero first).
 fn (g: mut &Gen) initResult(s: int, n: int, ents: int) {
     let via = g.initVia
-    g.initVia = g.retPtr
+    g.initVia = if g.retReg >= 0 { -3 } else { g.retPtr }
     g.viaLoaded = false
     g.fillEntries(s, n, ents)
     g.initVia = via
@@ -5465,6 +6365,7 @@ fn (g: mut &Gen) initAt(d: int): x64.Mem {
     if g.initVia == 0 { return rbp(d) }
     if g.initVia == -1 { return x64.mem(RSP, d) }
     if g.initVia == -2 { return x64.mem(R11, d) }
+    if g.initVia == -3 { return x64.mem(g.retReg, d) }
     if !g.viaLoaded {
         g.a.load(8, R11, rbp(g.initVia))
         g.viaLoaded = true
@@ -5573,7 +6474,6 @@ fn (g: mut &Gen) fillEntries(s: int, n: int, ents: int) {
             g.zeroFrame(s + w * 8, end - w * 8)
         } else {
             g.zeroMem(g.initAt(s + w * 8), end - w * 8)
-            if end - w * 8 > 128 { g.viaLoaded = false }
         }
         w = e
     }
@@ -5604,11 +6504,11 @@ fn (g: mut &Gen) fillEntries(s: int, n: int, ents: int) {
             // a literal inside: built in its place
             g.fillEntries(s + en.v, g.size(t), g.u.nodes[x].b)
         } else if g.aggrLeaf(x, t) {
-            // an aggregate local or constant global: copied from its place (through r10; rax
-            // holds a global's address), r11 left alone
-            if g.u.nk(x) == ir.E_LOCAL {
-                g.copyMem(g.initAt(s + en.v), rbp(g.slots[g.u.nodes[x].a]), g.size(t))
-            } else {
+            // an aggregate local (or member of one) or constant global: copied from its place
+            // (through r10; rax holds a global's address), r11 left alone
+            if g.localChain(x) >= 0 {
+                g.copyMem(g.initAt(s + en.v), g.staticMem(x), g.size(t))
+            } else if !g.tryEmitConstGlobal(g.initAt(s + en.v), g.u.nodes[x].a, g.size(t)) {
                 g.a.movRSym(RAX, g.globalSym[g.u.nodes[x].a], 0)
                 g.copyMem(g.initAt(s + en.v), x64.mem(RAX, 0), g.size(t))
             }
@@ -5635,12 +6535,20 @@ fn (g: mut &Gen) fillEntries(s: int, n: int, ents: int) {
     }
 }
 
-// Whether x, of aggregate type t, is a local in the frame or a constant global, which fillEntries
-// copies with no code for x (r10 and rax only, at most 128 bytes).
+// Local at the base of an E_LOCAL / E_MEMBER chain, or -1.
+fn (g: &Gen) localChain(x: int): int {
+    var r = x
+    while g.u.nk(r) == ir.E_MEMBER { r = g.u.nodes[r].a }
+    return if g.u.nk(r) == ir.E_LOCAL { g.u.nodes[r].a } else { -1 }
+}
+
+// Whether x, of aggregate type t, is a local (or member of one) in the frame or a constant global,
+// which fillEntries copies with no code for x (r10 and rax only, at most copyCap() bytes).
 fn (g: &Gen) aggrLeaf(x: int, t: int): bool {
     let n = g.u.nodes[x]
-    if !g.isAggr(t) || n.ty != t || g.size(t) > 128 { return false }
-    if n.k == ir.E_LOCAL { return g.reg[n.a] < 0 && g.preg[n.a] < 0 && g.freg[n.a] < 0 }
+    if !g.isAggr(t) || n.ty != t || g.size(t) > g.copyCap() { return false }
+    let l = g.localChain(x)
+    if l >= 0 { return g.reg[l] < 0 && g.preg[l] < 0 && g.freg[l] < 0 }
     return n.k == ir.E_GLOBAL && g.u.globals[n.a].isConst
 }
 
@@ -5749,10 +6657,25 @@ fn (g: &Gen) simple(e: int): bool {
     return (n.k == ir.E_LOCAL || n.k == ir.E_MEMBER || n.k == ir.E_DEREF) && g.staticMem(e).base != -9
 }
 
-fn (g: mut &Gen) genInto(e: int, r: int) {
+fn (g: mut &Gen) genIntoKeepFlags(e: int, r: int) {
     let n = g.u.nodes[e]
     if n.k == ir.E_INT {
         g.a.movRI(r, n.v)
+    } else if g.regOf(e) >= 0 {
+        g.a.movRR(8, r, g.regOf(e))
+    } else if g.isConstAddr(e) {
+        g.a.movRSym(r, g.constAddrSym(e), 0)
+    } else if g.noopCast(e) {
+        g.genIntoKeepFlags(n.a, r)
+    } else {
+        g.loadInt(n.ty, r, g.staticMem(e))
+    }
+}
+
+fn (g: mut &Gen) genInto(e: int, r: int) {
+    let n = g.u.nodes[e]
+    if n.k == ir.E_INT {
+        g.setRI(r, n.v)
     } else if g.regOf(e) >= 0 {
         g.a.movRR(8, r, g.regOf(e))
     } else if g.isConstAddr(e) {
@@ -6027,7 +6950,7 @@ fn (g: mut &Gen) imulSrc(size: int, dst: int, s: Src) {
 // The operand into rcx.
 fn (g: mut &Gen) srcRCX(s: Src) {
     if s.imm {
-        g.a.movRI(RCX, s.v)
+        g.setRI(RCX, s.v)
     } else if s.r == -2 {
         g.a.load(8, RCX, s.m)
     } else if s.r != RCX {
@@ -6120,17 +7043,17 @@ fn (g: mut &Gen) hold(x: int, quiet: bool): Hold {
     if quiet && g.tmpUsed < len(g.tmpRegs) {
         let r = g.tmpRegs[g.tmpUsed]
         g.tmpUsed += 1
-        g.a.movRR(8, r, RAX)
+        g.a.movDead(r, RAX)
         return Hold{r: r, s: 0, quiet: true}
     }
     let r = g.calleeTemp(x, !quiet)
     if r >= 0 {
-        g.a.movRR(8, r, RAX)
+        g.a.movDead(r, RAX)
         return Hold{r: r, s: 0, quiet: false}
     }
     if quiet && !g.rdxHeld && g.noRdx(x) {
         g.rdxHeld = true
-        g.a.movRR(8, RDX, RAX)
+        g.a.movDead(RDX, RAX)
         return Hold{r: RDX, s: 1, quiet: false}
     }
     let s = g.temp(8, 8)
@@ -6263,12 +7186,12 @@ fn (g: mut &Gen) genCmovSel(e: int) {
     let cn = g.u.nodes[cond]
     g.cmpPair(cn.a, cn.b)
     let cc = intCC(cn.v, g.u.isSigned(cn.c))
-    g.genInto(n.c, RAX)
+    g.genIntoKeepFlags(n.c, RAX)
     let rb = g.regOf(n.b)
     if rb >= 0 {
         g.a.cmov(cc, RAX, rb)
     } else {
-        g.genInto(n.b, RCX)
+        g.genIntoKeepFlags(n.b, RCX)
         g.a.cmov(cc, RAX, RCX)
     }
 }
@@ -6277,7 +7200,7 @@ fn (g: mut &Gen) genCmovSel(e: int) {
 fn (g: mut &Gen) genConstSel(e: int) {
     let n = g.u.nodes[e]
     if n.k == ir.E_INT {
-        g.a.movRI(RAX, g.intConst(e, n.ty).v)
+        g.setRI(RAX, g.intConst(e, n.ty).v)
         return
     }
     let k1 = g.intConst(n.b, n.ty).v
@@ -6343,7 +7266,7 @@ fn (g: mut &Gen) genConstSel(e: int) {
     let t = g.temp(8, 8)
     g.a.store(8, rbp(t), RAX)
     g.condBit(n.a)
-    g.a.movRI(RCX, k1)
+    g.setRI(RCX, k1)
     g.a.test(8, RAX, RAX)
     g.a.load(8, RAX, rbp(t))
     g.a.cmov(x64.CC_NE, RAX, RCX)
@@ -6429,6 +7352,7 @@ fn (g: &Gen) posAt(x: int): int {
 // position p: no local given it is live there (p < 0, not known: no local has it at all).
 fn (g: &Gen) calleeFree(i: int, p: int): bool {
     let r = LOCAL_REGS[i]
+    if g.retReg >= 0 && r == g.retReg { return false }
     for h in g.held {
         if h == r { return false }
     }
@@ -6609,8 +7533,8 @@ fn (g: mut &Gen) op128(b: int, other: int): Op128 {
 // The operand o into the registers lo and hi.
 fn (g: mut &Gen) op128Into(o: Op128, lo: int, hi: int) {
     if o.k == 1 {
-        g.a.movRI(lo, o.lo)
-        g.a.movRI(hi, o.hi)
+        g.setRI(lo, o.lo)
+        g.setRI(hi, o.hi)
     } else if o.k == 2 {
         g.a.movRR(8, lo, o.lo)
         g.a.movRR(8, hi, o.hi)
@@ -6715,8 +7639,8 @@ fn (g: mut &Gen) pair128(a: int, b: int) {
     let kb = g.const128(b)
     if kb.ok {
         g.gen(a)
-        g.a.movRI(R8, kb.lo)
-        g.a.movRI(R9, kb.hi)
+        g.setRI(R8, kb.lo)
+        g.setRI(R9, kb.hi)
         return
     }
     let o = g.op128(b, a)
@@ -7031,11 +7955,12 @@ fn (g: mut &Gen) sseSrc(op: int, dst: int, b: int) {
 }
 
 fn (g: mut &Gen) gen(e: int) {
+    let rawBool = replace(mut &g.rawBool, false)
     let n = g.u.nodes[e]
     let k = n.k
     let t = n.ty
     if k == ir.E_INT {
-        g.a.movRI(RAX, n.v)
+        g.setRI(RAX, n.v)
     } else if k == ir.E_FLT {
         g.sseSrc(MOVSD, 0, e)
     } else if k == ir.E_LOCAL || k == ir.E_MEMBER || k == ir.E_DEREF || k == ir.E_GLOBAL || k == ir.E_STR ||
@@ -7068,14 +7993,17 @@ fn (g: mut &Gen) gen(e: int) {
     } else if k == ir.E_CLIT {
         g.genAddr(e)
     } else if k == ir.E_CALL {
+        g.rawBool = rawBool
         g.genCall(e)
     } else if (k == ir.E_CAST || k == ir.E_BIN) && g.is128(t) && g.const128(e).ok {
         let c = g.const128(e)
-        g.a.movRI(RAX, c.lo)
-        g.a.movRI(RDX, c.hi)
+        g.setRI(RAX, c.lo)
+        g.setRI(RDX, c.hi)
     } else if k == ir.E_CAST {
+        g.rawBool = rawBool
         g.genCast(e)
     } else if k == ir.E_BIN {
+        g.rawBool = rawBool
         g.genBin(e)
     } else if k == ir.E_NEG {
         g.gen(n.a)
@@ -7110,19 +8038,22 @@ fn (g: mut &Gen) gen(e: int) {
             }
         }
     } else if k == ir.E_LNOT {
-        g.genTest(n.a)
-        g.a.setcc(x64.CC_E, RAX)
-        g.a.zx(1, RAX, RAX)
+        if g.u.nk(n.a) == ir.E_BIN && isCmp(g.u.nodes[n.a].v) && !g.isF(g.u.nodes[n.a].c) {
+            g.setFromCC(g.genCmp(n.a) ^ 1, rawBool)
+        } else {
+            g.genTest(n.a)
+            g.setFromCC(x64.CC_E, rawBool)
+        }
     } else if k == ir.E_LAND || k == ir.E_LOR {
         let other = g.a.newLabel()
         let end = g.a.newLabel()
         let isAnd = k == ir.E_LAND
         g.branch(n.a, other, !isAnd)
         g.branch(n.b, other, !isAnd)
-        g.a.movRI(RAX, if isAnd { 1 } else { 0 })
+        g.setRI(RAX, if isAnd { 1 } else { 0 })
         g.a.jmp(end)
         g.a.bind(other)
-        g.a.movRI(RAX, if isAnd { 0 } else { 1 })
+        g.setRI(RAX, if isAnd { 0 } else { 1 })
         g.a.bind(end)
     } else if k == ir.E_COND && g.constSel(e, 0) {
         g.genConstSel(e)
@@ -7488,7 +8419,7 @@ fn (g: mut &Gen) genAssign(e: int) {
         }
         g.gen(n.b)
         if !g.normAs(g.u.nodes[n.b].ty, t) { g.normR(g.tk(t), RAX) }
-        g.a.movRR(8, r, RAX)
+        if unused { g.a.movDead(r, RAX) } else { g.a.movRR(8, r, RAX) }
         return
     }
     var m = g.staticMem(lhs)
@@ -7537,9 +8468,21 @@ fn (g: mut &Gen) genAssign(e: int) {
         return
     }
     if m.base != -9 {
+        if g.isAggr(t) && g.u.nodes[n.b].ty == t {
+            let sm = g.staticMem(n.b)
+            if sm.base != -9 && (g.size(t) <= g.copyCap() || (m.base != RSI && m.index != RSI)) {
+                g.copyMem(m, sm, g.size(t))
+                if !unused { g.a.lea(RAX, m) }
+                return
+            }
+            if g.u.nk(n.b) == ir.E_GLOBAL && g.tryEmitConstGlobal(m, g.u.nodes[n.b].a, g.size(t)) {
+                if !unused { g.a.lea(RAX, m) }
+                return
+            }
+        }
         g.gen(n.b)
-        g.storeFrom(g.u.nodes[n.b].ty, t, m)
-        if g.isAggr(t) { g.a.lea(RAX, m) }
+        if unused { g.storeDead(g.u.nodes[n.b].ty, t, m) } else { g.storeFrom(g.u.nodes[n.b].ty, t, m) }
+        if g.isAggr(t) && !unused { g.a.lea(RAX, m) }
         return
     }
     let lk = g.u.nk(lhs)
@@ -7588,7 +8531,7 @@ fn (g: mut &Gen) genAssign(e: int) {
         g.a.movRR(8, R11, RAX)
         let via = g.initVia
         let ents = g.u.nodes[n.b].b
-        if g.size(t) <= 128 && g.litQuiet(ents) {
+        if g.size(t) <= g.copyCap() && g.litQuiet(ents) {
             g.initVia = -2                  // r11 itself (initAt): no slot
         } else {
             g.initVia = g.temp(8, 8)
@@ -7623,6 +8566,15 @@ fn (g: mut &Gen) genAssign(e: int) {
             if o < sz { g.copyMem(x64.mem(R11, o), at(srcM, o), sz - o) }
         } else {
             g.copyMem(x64.mem(R11, 0), srcM, sz)
+        }
+        if !unused { g.a.movRR(8, RAX, R11) }
+        return
+    } else if g.isAggr(t) && g.u.nk(n.b) == ir.E_GLOBAL && g.u.nodes[n.b].ty == t {
+        g.genAddr(lhs)
+        g.a.movRR(8, R11, RAX)
+        if !g.tryEmitConstGlobal(x64.mem(R11, 0), g.u.nodes[n.b].a, g.size(t)) {
+            g.a.movRSym(RAX, g.globalSym[g.u.nodes[n.b].a], 0)
+            g.copyMem(x64.mem(R11, 0), x64.mem(RAX, 0), g.size(t))
         }
         if !unused { g.a.movRR(8, RAX, R11) }
         return
@@ -7784,12 +8736,15 @@ type IntK = value record {
 }
 
 fn (g: mut &Gen) genCast(e: int) {
+    let rawBool = replace(mut &g.rawBool, false)
     let n = g.u.nodes[e]
     let t = n.ty
     let s = g.u.nodes[n.a].ty
-    g.gen(n.a)
     let tk = g.tk(t)
     let sk = g.tk(s)
+    if rawBool && tk == ir.TY_BOOL && sk == ir.TY_BOOL { g.rawBool = true }
+    g.gen(n.a)
+    g.rawBool = false
     if tk == ir.TY_VOID || s == t { return }
     if g.isAggr(t) || g.isAggr(s) { g.fail(e, "a cast of an aggregate") }
     if tk == ir.TY_F64 {
@@ -7820,7 +8775,7 @@ fn (g: mut &Gen) genCast(e: int) {
             g.a.setcc(x64.CC_NE, RAX)
             g.a.setcc(x64.CC_P, RCX)
             g.a.alu(x64.OR, 1, RAX, RCX)
-            g.a.zx(1, RAX, RAX)
+            if !rawBool { g.a.zx(1, RAX, RAX) }
         } else if tk == ir.TY_I128 {
             g.callRt("rt_n_double_to_i128")
             if g.win { g.winRet128() }
@@ -7847,7 +8802,7 @@ fn (g: mut &Gen) genCast(e: int) {
         if tk == ir.TY_BOOL {
             g.a.alu(x64.OR, 8, RAX, RDX)
             g.a.setcc(x64.CC_NE, RAX)
-            g.a.zx(1, RAX, RAX)
+            if !rawBool { g.a.zx(1, RAX, RAX) }
         } else {
             g.norm(t)
         }
@@ -7856,7 +8811,7 @@ fn (g: mut &Gen) genCast(e: int) {
             if sk != ir.TY_BOOL && !g.isBoolVal(n.a) {
                 g.a.test(8, RAX, RAX)
                 g.a.setcc(x64.CC_NE, RAX)
-                g.a.zx(1, RAX, RAX)
+                if !rawBool { g.a.zx(1, RAX, RAX) }
             }
         } else if !g.normAs(s, t) {
             g.norm(t)
@@ -7930,6 +8885,7 @@ fn pow2Exp(k: int): int {
 }
 
 fn (g: mut &Gen) genBin(e: int) {
+    let rawBool = replace(mut &g.rawBool, false)
     let n = g.u.nodes[e]
     let op = n.v
     if g.isV(n.c) {
@@ -7937,7 +8893,7 @@ fn (g: mut &Gen) genBin(e: int) {
         return
     }
     if isCmp(op) {
-        g.setFromCC(g.genCmp(e))
+        g.setFromCC(g.genCmp(e), rawBool)
         return
     }
     let c = n.c
@@ -8490,7 +9446,7 @@ fn (g: mut &Gen) genTailCall(e: int): bool {
                 g.genInto(ax, g.reg[p])
             } else {
                 g.gen(ax)
-                g.a.movRR(8, g.reg[p], RAX)
+                g.a.movDead(g.reg[p], RAX)
             }
         } else if g.slots[p] != 0 {
             g.gen(ax)
@@ -8801,7 +9757,7 @@ fn (g: mut &Gen) fusedLeLoad(l: int, j: int, j1: int): int {
         if m.ret {
             g.epilogue()
         } else if g.reg[m.dst] < 0 {
-            let s2 = g.temp(8, 8)
+            let s2 = if g.preSlot[m.dst] < 0 { g.preSlot[m.dst] } else { g.temp(8, 8) }
             g.slots[m.dst] = s2
             g.a.store(8, rbp(s2), dst)
         }
@@ -8836,7 +9792,7 @@ fn (g: mut &Gen) fusedLeLoad(l: int, j: int, j1: int): int {
     if m.ret {
         g.epilogue()
     } else if g.reg[m.dst] < 0 {
-        let s2 = g.temp(8, 8)
+        let s2 = if g.preSlot[m.dst] < 0 { g.preSlot[m.dst] } else { g.temp(8, 8) }
         g.slots[m.dst] = s2
         g.a.store(8, rbp(s2), dst)
     }
@@ -8846,7 +9802,7 @@ fn (g: mut &Gen) fusedLeLoad(l: int, j: int, j1: int): int {
 // Local l (set by statement s, perhaps its declaration) from the registers lo and hi.
 fn (g: mut &Gen) set128From(s: int, l: int, lo: int, hi: int) {
     if g.u.nk(s) == ir.S_DECL && g.preg[l] < 0 {
-        g.slots[l] = g.temp(16, 16)
+        g.slots[l] = if g.preSlot[l] < 0 { g.preSlot[l] } else { g.temp(16, 16) }
     }
     if g.preg[l] >= 0 {
         g.a.movRR(8, g.preg[l], lo)
@@ -9118,7 +10074,7 @@ fn (g: mut &Gen) genCmp(e: int): int {
     return if sgn { x64.CC_GE } else { x64.CC_AE }
 }
 
-fn (g: mut &Gen) setFromCC(cc: int) {
+fn (g: mut &Gen) setFromCC(cc: int, raw: bool) {
     if cc == CC_FEQ {
         g.a.setcc(x64.CC_E, RAX)
         g.a.setcc(x64.CC_NP, RCX)
@@ -9130,7 +10086,7 @@ fn (g: mut &Gen) setFromCC(cc: int) {
     } else {
         g.a.setcc(cc, RAX)
     }
-    g.a.zx(1, RAX, RAX)
+    if !raw { g.a.zx(1, RAX, RAX) }
 }
 
 fn (g: mut &Gen) jumpCC(cc: int, l: int, when: bool) {
@@ -9159,7 +10115,14 @@ fn (g: mut &Gen) genTest(e: int) {
         g.a.aluMI(x64.CMP, g.size(t), g.place(e), 0)     // cmp byte [p + i], 0
         return
     }
+    if !g.isF(t) && !g.is128(t) && g.regOf(e) >= 0 {
+        g.a.test(if g.size(t) <= 4 { 4 } else { 8 }, g.regOf(e), g.regOf(e))
+        return
+    }
+    let raw = k == ir.TY_BOOL
+    if raw { g.rawBool = true }
     g.gen(e)
+    g.rawBool = false
     if g.isF(t) {
         g.a.vxorpd128(1, 1, 1)
         g.a.sse66(x64.UCOMISD, 0, 1)
@@ -9170,7 +10133,7 @@ fn (g: mut &Gen) genTest(e: int) {
         g.a.movRR(8, RCX, RAX)
         g.a.alu(x64.OR, 8, RCX, RDX)
     } else {
-        g.a.test(8, RAX, RAX)
+        g.a.test(if g.a.dropZx() || raw { 1 } else if g.size(t) <= 4 { 4 } else { 8 }, RAX, RAX)
     }
 }
 
@@ -9284,6 +10247,7 @@ fn (g: &Gen) allF(pts: &[]int): bool {
 fn (g: mut &Gen) genCall(e: int) {
     // where the aggregate result goes, if the caller said (callDest), and whether it may be
     // the hidden result pointer (the place is new: nothing reads it during the call)
+    let rawBool = replace(mut &g.rawBool, false)
     let dest = g.callDest
     let fresh = g.callFresh
     g.callDest = NO_MEM
@@ -9625,23 +10589,53 @@ fn (g: mut &Gen) genCall(e: int) {
     var inRax = -1
     for j in 0..nargs {
         let x = g.u.listAt(n.b, j)
-        if !(place[j] < 0 && g.argDirect(x, pts[j])) { inRax = j }
+        if !(place[j] < 0 && g.argDirect(x, pts[j])) && !(place[j] >= 0 && g.stackConstArg(x, pts[j])) {
+            inRax = j
+        }
     }
     var inX = -1
     if inRax >= 0 && place[inRax] < 0 && g.isF(pts[inRax]) { inX = inRax }
-    if inRax >= 0 && (stackOff > 0 || g.isAggr(pts[inRax]) || g.isFV(pts[inRax]) || g.is128(pts[inRax])) {
+    if inRax >= 0 && (place[inRax] >= 0 || g.isAggr(pts[inRax]) || g.isFV(pts[inRax]) || g.is128(pts[inRax])) {
         inRax = -1
     }
     var slots: []int = []
     var dups: []int = []
     var hregs: []int = []           // an integer argument held in a callee-saved register, or -1
-    var inOut: []bool = []                  // an aggregate written straight to its place in the outgoing area (made when one is)
+    var inOut: []bool = []                  // an argument written straight to its place in the outgoing area (made when one is)
     for j in 0..nargs {
         let x = g.u.listAt(n.b, j)
         let t = pts[j]
         append(mut &dups, -1)
         append(mut &hregs, -1)
         if place[j] < 0 && g.argDirect(x, t) {
+            append(mut &slots, 0)
+            continue
+        }
+        if place[j] >= 0 && g.stackConstArg(x, t) {
+            append(mut &slots, 5)
+            continue
+        }
+        if place[j] >= 0 && !g.isAggr(t) &&
+            (if len(inOut) == 0 { g.outFree(n.b, j + 1) } else { g.outFree(n.b, j) }) {
+            let dst = x64.mem(RSP, place[j])
+            if !g.isFV(t) && !g.is128(t) && g.regOf(x) >= 0 {
+                g.a.store(8, dst, g.regOf(x))
+            } else if !g.isFV(t) && !g.is128(t) && g.simple(x) {
+                g.genInto(x, R10)
+                g.a.store(8, dst, R10)
+            } else {
+                g.gen(x)
+                if g.isFV(t) {
+                    g.storeFReg(t, dst, 0)
+                } else if g.is128(t) {
+                    g.a.store(8, dst, RAX)
+                    g.a.store(8, at(dst, 8), RDX)
+                } else {
+                    g.a.store(8, dst, RAX)
+                }
+            }
+            if len(inOut) == 0 { inOut = array(nargs, false) }
+            inOut[j] = true
             append(mut &slots, 0)
             continue
         }
@@ -9661,6 +10655,8 @@ fn (g: mut &Gen) genCall(e: int) {
                     g.a.movdquStore(x64.mem(RSP, place[j]), 15)
                 } else if sm.base != -9 {
                     g.copyMem(x64.mem(RSP, place[j]), sm, sz)
+                } else if g.u.nk(x) == ir.E_GLOBAL && g.tryEmitConstGlobal(x64.mem(RSP, place[j]), g.u.nodes[x].a, g.size(t)) {
+                    // constant global materialized directly to outgoing arg slot
                 } else {
                     g.gen(x)
                     g.copyMem(x64.mem(RSP, place[j]), x64.mem(RAX, 0), sz)
@@ -9718,7 +10714,7 @@ fn (g: mut &Gen) genCall(e: int) {
             }
             hregs[j] = g.calleeTemp(x, !quiet)
             if hregs[j] >= 0 {
-                g.a.movRR(8, hregs[j], RAX)
+                g.a.movDead(hregs[j], RAX)
                 append(mut &slots, 2)
                 continue
             }
@@ -9756,8 +10752,24 @@ fn (g: mut &Gen) genCall(e: int) {
     }
     for j in 0..nargs {
         if place[j] >= 0 && (len(inOut) == 0 || !inOut[j]) {
-            let t = pts[j]
-            g.copyMem(x64.mem(RSP, place[j]), rbp(slots[j]), ir.alignUp(g.size(t), 8))
+            if slots[j] == 5 {
+                let x = g.u.listAt(n.b, j)
+                let dst = x64.mem(RSP, place[j])
+                if g.u.nk(x) == ir.E_INT {
+                    let v = g.u.nodes[x].v
+                    if x64.fits32(v) {
+                        g.a.storeI(8, dst, v)
+                    } else {
+                        g.a.movRI(R10, v)
+                        g.a.store(8, dst, R10)
+                    }
+                } else {
+                    g.a.storeSym(dst, g.constAddrSym(x), 0)
+                }
+            } else {
+                let t = pts[j]
+                g.copyMem(x64.mem(RSP, place[j]), rbp(slots[j]), ir.alignUp(g.size(t), 8))
+            }
         }
     }
     if stackOff > g.outArgs { g.outArgs = stackOff }
@@ -9796,7 +10808,7 @@ fn (g: mut &Gen) genCall(e: int) {
                 continue
             }
             if slots[j] == 1 {
-                g.a.movRR(8, INT_REGS[ni], RAX)
+                g.a.movDead(INT_REGS[ni], RAX)
                 ni += 1
                 continue
             }
@@ -9826,6 +10838,20 @@ fn (g: mut &Gen) genCall(e: int) {
             }
             var m = x64.mem(0, 0)
             if slots[j] == 0 && g.u.nk(x) == ir.E_GLOBAL {
+                if !g.isV(pts[j]) && len(cls) <= 2 {
+                    var allInt = true
+                    for cl in cls {
+                        if cl != CL_INT { allInt = false }
+                    }
+                    if allInt {
+                        let cw = g.evalConstWords(g.u.nodes[x].a, g.size(pts[j]))
+                        if cw.ok {
+                            g.loadConstWordsRegs(cw, INT_REGS[ni], if len(cls) > 1 { INT_REGS[ni + 1] } else { -1 })
+                            ni += len(cls)
+                            continue
+                        }
+                    }
+                }
                 g.a.movRSym(R11, g.globalSym[g.u.nodes[x].a], 0)
                 m = x64.mem(R11, 0)
             } else {
@@ -9850,7 +10876,7 @@ fn (g: mut &Gen) genCall(e: int) {
         }
     }
     if aggrRet && rcls[0] == CL_MEM && rm.base == -7 {
-        g.a.load(8, RDI, rbp(g.retPtr))
+        g.loadRetPtr(RDI)
     } else if aggrRet && rcls[0] == CL_MEM {
         g.a.lea(RDI, rm)
     }
@@ -9869,7 +10895,7 @@ fn (g: mut &Gen) genCall(e: int) {
     if direct >= 0 {
         let s = g.symFunc(direct, e)
         if g.symKind(s) == SK_DYN {
-            g.a.movRI(RAX, nx)          // for a variadic C function: the vector registers used
+            g.setRI(RAX, nx)          // for a variadic C function: the vector registers used
             g.a.callAt(s)
         } else {
             g.a.callSym(s)
@@ -9895,12 +10921,12 @@ fn (g: mut &Gen) genCall(e: int) {
             }
         }
         if rm.base == -7 {
-            g.a.load(8, RAX, rbp(g.retPtr))
+            g.loadRetPtr(RAX)
         } else if !g.destUsed {
             g.a.lea(RAX, rm)
         }
     } else if g.u.isInt(rt) && g.size(rt) < 8 {
-        g.norm(rt)
+        if !(rawBool && g.tk(rt) == ir.TY_BOOL) { g.norm(rt) }
     }
 }
 
@@ -9931,6 +10957,10 @@ fn (g: mut &Gen) dupArg(e: int, j: int): bool {
         if g.walk(g.u.listAt(l, k), 1, g.u.nodes[r].a, -1) > 0 { return false }
     }
     return true
+}
+
+fn (g: &Gen) stackConstArg(x: int, t: int): bool {
+    return !g.isAggr(t) && !g.isFV(t) && !g.is128(t) && (g.u.nk(x) == ir.E_INT || g.isConstAddr(x))
 }
 
 // Whether argument x (of type t, passed in registers) can be loaded into its registers at the
@@ -10077,12 +11107,16 @@ fn (g: mut &Gen) inlineArgs(f: int, e: int, al: &[]int) {
             }
             hregs[j] = g.calleeTemp(x, !quiet)
             if hregs[j] >= 0 {
-                g.a.movRR(8, hregs[j], RAX)
+                g.a.movDead(hregs[j], RAX)
                 append(mut &tmp, 3)
                 continue
             }
         }
-        let s = g.tempFor(t)
+        let s = if g.preSlot[ps[j]] < 0 && g.reg[ps[j]] < 0 && g.freg[ps[j]] < 0 {
+            g.preSlot[ps[j]]
+        } else {
+            g.tempFor(t)
+        }
         g.storeT(t, rbp(s))
         append(mut &tmp, s)
     }
@@ -10096,11 +11130,11 @@ fn (g: mut &Gen) inlineArgs(f: int, e: int, al: &[]int) {
         let t = g.u.locals[p].ty
         if tmp[j] == 1 || tmp[j] == 4 {
             if g.reg[p] >= 0 {
-                g.a.movRR(8, g.reg[p], RAX)
+                g.a.movDead(g.reg[p], RAX)
             } else if g.freg[p] >= 0 {
                 g.a.vmovapd(g.freg[p], 0)
             } else {
-                g.slots[p] = g.tempFor(t)
+                g.slots[p] = if g.preSlot[p] < 0 { g.preSlot[p] } else { g.tempFor(t) }
                 g.storeT(t, rbp(g.slots[p]))
             }
         }
@@ -10120,7 +11154,7 @@ fn (g: mut &Gen) inlineArgs(f: int, e: int, al: &[]int) {
             if g.reg[p] >= 0 {
                 g.a.movRR(8, g.reg[p], hregs[j])
             } else {
-                g.slots[p] = g.tempFor(t)
+                g.slots[p] = if g.preSlot[p] < 0 { g.preSlot[p] } else { g.tempFor(t) }
                 g.a.movRR(8, RAX, hregs[j])
                 g.storeT(t, rbp(g.slots[p]))
             }
@@ -10134,7 +11168,7 @@ fn (g: mut &Gen) inlineArgs(f: int, e: int, al: &[]int) {
             if g.reg[p] >= 0 {
                 g.genInto(x, g.reg[p])
             } else {
-                g.slots[p] = g.tempFor(t)
+                g.slots[p] = if g.preSlot[p] < 0 { g.preSlot[p] } else { g.tempFor(t) }
                 g.genInto(x, RAX)
                 g.a.store(g.size(t), rbp(g.slots[p]), RAX)
             }
@@ -10300,46 +11334,69 @@ fn (g: mut &Gen) stub(code: int, msg: &str, w: int): int {
 }
 
 fn (g: mut &Gen) genStubs() {
-    // the growths: saved caller-saved regs, the array's address in rax as the inline code left it
+    // the growths: on SysV a shared trampoline saves/restores rsi, rdi and r8-r11 around the
+    // runtime call, keeping per-site cold stubs compact; on Win64 the site does it itself (the
+    // trampolines are written for the SysV ABI, and this path is the one Wine validates)
     let gs = replace(mut &g.grows, [])
-    let saveRegs = if g.win { &WIN_GROW_SAVE } else { &GROW_SAVE }
     for gr in gs {
         g.a.bind(gr.label)
-        for r in saveRegs { g.a.push(r) }
-        if g.win { g.a.aluI(x64.SUB, 8, RSP, 32) }
-        let a0 = if g.win { RCX } else { RDI }
-        let a1 = if g.win { RDX } else { RSI }
-        if gr.mem == 1 {
-            g.a.movRI(a0, gr.size)
-            g.callRt("rt_alloc_miss")
-        } else if gr.mem == 2 {
-            g.a.movRR(8, a0, RAX)
-            g.callRt("rt_free")
-        } else if gr.mem == 3 {
-            // a0 may be RCX, which also holds the dynamic byte: read the byte first
-            if gr.size >= 0 { g.a.movRI(a1, gr.size) } else { g.a.zx(1, a1, RCX) }
-            g.a.movRR(8, a0, RAX)
-            g.callRt("rt_str_append_byte")
+        if g.win {
+            for r in WIN_GROW_SAVE { g.a.push(r) }
+            g.a.aluI(x64.SUB, 8, RSP, 32)
+            let a0 = RCX
+            let a1 = RDX
+            if gr.mem == 1 {
+                g.a.movRI(a0, gr.size)
+                g.callRt("rt_alloc_miss")
+            } else if gr.mem == 2 {
+                g.a.movRR(8, a0, RAX)
+                g.callRt("rt_free")
+            } else if gr.mem == 3 {
+                // a0 may be RCX, which also holds the dynamic byte: read the byte first
+                if gr.size >= 0 { g.a.movRI(a1, gr.size) } else { g.a.zx(1, a1, RCX) }
+                g.a.movRR(8, a0, RAX)
+                g.callRt("rt_str_append_byte")
+            } else {
+                g.a.movRR(8, a0, RAX)
+                g.a.movRI(a1, gr.size)
+                g.callRt("rt_arr_push")
+            }
+            g.a.aluI(x64.ADD, 8, RSP, 32)
+            var i = len(WIN_GROW_SAVE) - 1
+            while i >= 0 {
+                g.a.pop(WIN_GROW_SAVE[i])
+                i -= 1
+            }
+        } else if gr.mem == 0 || gr.mem == 1 || (gr.mem == 3 && gr.size >= 0) {
+            g.a.callSym(g.symGrowSized(gr.mem, gr.size))
         } else {
-            g.a.movRR(8, a0, RAX)
-            g.a.movRI(a1, gr.size)
-            g.callRt("rt_arr_push")
-        }
-        if g.win { g.a.aluI(x64.ADD, 8, RSP, 32) }
-        var i = len(saveRegs) - 1
-        while i >= 0 {
-            g.a.pop(saveRegs[i])
-            i -= 1
+            g.a.callSym(g.symGrowTramp(gr.mem))
         }
         g.a.jmp(gr.back)
     }
     let sts = replace(mut &g.stubs, [])
     for st in sts {
         g.a.bind(st.label)
-        g.a.movRI(if g.win { RCX } else { RDI }, st.code)
-        g.a.movRSym(if g.win { RDX } else { RSI }, g.symStr(st.msg), 0)
-        g.a.movRSym(if g.win { R8 } else { RDX }, g.symStr(g.u.strs[g.u.nodes[g.u.nodes[st.where].a].v].clone()), 0)
-        g.callRt("rt_trap")
+        if g.win {
+            g.a.movRI(RCX, st.code)
+            g.a.movRSym(RDX, g.symStr(st.msg), 0)
+            g.a.movRSym(R8, g.symStr(g.u.strs[g.u.nodes[g.u.nodes[st.where].a].v].clone()), 0)
+            g.callRt("rt_trap")
+        } else {
+            let ws = g.u.strs[g.u.nodes[g.u.nodes[st.where].a].v].clone()
+            var ln = 0
+            let col = splitTrapLoc(&ws, mut &ln)
+            if col > 0 {
+                let file = ws[0..col]
+                g.a.movRSym(RDX, g.symTrapLoc(&file, ln), 0)
+                g.a.jmpSym(g.symTrapTramp(st.code, &st.msg))
+            } else {
+                g.a.movRI(RDI, st.code)
+                g.a.movRSym(RSI, g.symStr(&st.msg), 0)
+                g.a.movRSym(RDX, g.symStr(&ws), 0)
+                g.callRt("rt_trap")
+            }
+        }
     }
     g.stubOf.clear()
 }
@@ -10724,6 +11781,16 @@ fn (g: mut &Gen) inlineRt(e: int, name: &str): bool {
         if !ar.wrap && (nargs != 3 || !g.isWhere(g.u.listAt(n.b, 2))) { return false }
         let k = ar.k
         let sz = if k == ir.TY_I64 || k == ir.TY_U64 { 8 } else { 4 }
+        // Fold safe constant-on-constant checked/wrapping arithmetic.
+        if k == ir.TY_I64 && g.u.nk(a) == ir.E_INT && g.u.nk(b) == ir.E_INT {
+            let av = g.u.nodes[a].v
+            let bv = g.u.nodes[b].v
+            if av >= -1073741824 && av <= 1073741824 && bv >= -1073741824 && bv <= 1073741824 {
+                let res = if ar.op == ir.OP_ADD { av +% bv } else if ar.op == ir.OP_SUB { av -% bv } else { av *% bv }
+                g.a.movRI(RAX, res)
+                return true
+            }
+        }
         // the local times or plus/minus the constant, straight from its register into rax
         if ar.wrap && ar.op == ir.OP_MUL && g.u.nk(b) == ir.E_INT && g.regOf(a) >= 0 {
             if g.leaMul(RAX, g.regOf(a), g.u.nodes[b].v) {
@@ -10938,8 +12005,13 @@ fn (g: mut &Gen) inlineRt(e: int, name: &str): bool {
     let dk = g.dropInline(e)
     if dk > 0 {
         // rt_str_drop(s): nothing when s's cap (the word at 12) is 0; rt_arr_free(a): nothing when
-        // a's data is null; else rt_free(p), called directly
+        // a's data is null; else rt_free(p). Inline inside loops; compact shared helper outside.
         let m = g.place(g.u.listAt(n.b, 0))
+        if g.loops == 0 && !g.win {
+            g.a.lea(RDI, m)
+            g.a.callSym(g.symGrowTramp(if dk == 1 { 4 } else { 5 }))
+            return true
+        }
         let done = g.a.newLabel()
         let argR = if g.win { RCX } else { RDI }
         if dk == 1 {
@@ -11099,7 +12171,7 @@ fn (g: mut &Gen) inlineRt(e: int, name: &str): bool {
         g.a.bind(done)
         return true
     }
-    if name == "rt_str_eq" && nargs == 2 {
+    if name == "rt_str_eq" && nargs == 2 && g.loops > 0 {
         // a.len == b.len && (a.len == 0 || rt_str_eq(a, b)): the lengths first, inline
         let a = g.u.listAt(n.b, 0)
         let b = g.u.listAt(n.b, 1)
@@ -11137,7 +12209,7 @@ fn (g: mut &Gen) inlineRt(e: int, name: &str): bool {
         g.normR(ir.TY_BOOL, RAX)
         g.a.jmp(done)
         g.a.bind(no)
-        g.a.movRI(RAX, 0)
+        g.setRI(RAX, 0)
         g.a.jmp(done)
         g.a.bind(yes)
         g.a.movRI(RAX, 1)
@@ -11172,6 +12244,31 @@ fn (g: mut &Gen) inlineCv(name: &str, v: int, w: int): bool {
         return false
     }
     let sk = g.tk(g.u.nodes[vn.a].ty)
+    let kc = g.intConst(vn.a, g.u.nodes[vn.a].ty)
+    if kc.c == 0 {
+        let cv = kc.v
+        let ok = if tk == ir.TY_U64 { !ir.isSignedK(sk) || cv >= 0 } else if tk == ir.TY_I64 {
+            ir.isSignedK(sk) || cv >= 0
+        } else if tk == ir.TY_U8 {
+            cv >= 0 && cv <= 255
+        } else if tk == ir.TY_I8 {
+            cv >= -128 && cv <= 127
+        } else if tk == ir.TY_U16 {
+            cv >= 0 && cv <= 65535
+        } else if tk == ir.TY_I16 {
+            cv >= -32768 && cv <= 32767
+        } else if tk == ir.TY_U32 {
+            cv >= 0 && cv <= 4294967295
+        } else if tk == ir.TY_I32 {
+            cv >= -2147483648 && cv <= 2147483647
+        } else {
+            false
+        }
+        if ok {
+            g.setRI(RAX, cv)
+            return true
+        }
+    }
     g.gen(vn.a)
     let ssgn = ir.isSignedK(sk)
     let fitsLo = !ssgn || kindMin(sk) >= kindMin(tk)
@@ -11272,6 +12369,12 @@ fn (g: mut &Gen) inlineDiv(dv: ArOp, e: int) {
     if dv.op == ir.OP_SHL || dv.op == ir.OP_SHR {
         let sop = if dv.op == ir.OP_SHL { x64.SHL } else if sgn { x64.SAR } else { x64.SHR }
         if bn.k == ir.E_INT && bn.v >= 0 && bn.v < bits {
+            if k == ir.TY_I64 && g.u.nk(a) == ir.E_INT {
+                let av = g.u.nodes[a].v
+                let res = if dv.op == ir.OP_SHL { av << bn.v } else { av >> bn.v }
+                g.a.movRI(RAX, res)
+                return
+            }
             g.gen(a)
             if bn.v != 0 { g.a.shiftI(sop, sz, RAX, bn.v) }
         } else {
@@ -11501,6 +12604,167 @@ fn (g: mut &Gen) constAddr(e: int): K {
     g.fail(e, "an address constant of this form")
 }
 
+// Pre-decomposed 8-byte words of an <=24B constant aggregate global (s_i >= 0: SK_* reloc + addend v_i).
+type ConstWords = value record {
+    ok: bool
+    n: int
+    s0: int; v0: int
+    s1: int; v1: int
+    s2: int; v2: int
+}
+
+fn cwSym(c: ConstWords, i: int): int { return if i == 0 { c.s0 } else if i == 1 { c.s1 } else { c.s2 } }
+fn cwVal(c: ConstWords, i: int): int { return if i == 0 { c.v0 } else if i == 1 { c.v1 } else { c.v2 } }
+
+fn (g: &Gen) canConstAddr(e: int): bool {
+    let n = g.u.nodes[e]
+    if n.k == ir.E_STR || n.k == ir.E_GLOBAL { return true }
+    if n.k == ir.E_MEMBER { return g.canConstAddr(n.a) }
+    return false
+}
+
+fn (g: &Gen) canConstScalar(x: int): bool {
+    let n = g.u.nodes[x]
+    let k = n.k
+    if k == ir.E_INT || k == ir.E_FLT { return true }
+    if k == ir.E_NEG { return g.isF(n.ty) && g.canConstScalar(n.a) }
+    if k == ir.E_CAST { return (g.isF(n.ty) == g.isF(g.u.nodes[n.a].ty)) && g.canConstScalar(n.a) }
+    if k == ir.E_BIN {
+        return !g.isF(n.ty) && (n.v == ir.OP_OR || n.v == ir.OP_AND || n.v == ir.OP_SHL) &&
+            g.canConstScalar(n.a) && g.canConstScalar(n.b)
+    }
+    if k == ir.E_ADDR || k == ir.E_DECAY { return g.canConstAddr(n.a) }
+    return false
+}
+
+// Extracts 8-byte aligned words/relocations from a constant aggregate global <= 24B without referencing globalSym.
+fn (g: mut &Gen) evalConstWords(gi: int, sz: int): ConstWords {
+    let no = ConstWords{ok: false, n: 0, s0: -1, v0: 0, s1: -1, v1: 0, s2: -1, v2: 0}
+    if !g.u.globals[gi].isConst || sz <= 0 || sz > 24 || sz % 8 != 0 { return no }
+    let nw = sz / 8
+    let init = g.u.globals[gi].init
+    if init < 0 { return ConstWords{ok: true, n: nw, s0: -1, v0: 0, s1: -1, v1: 0, s2: -1, v2: 0} }
+    let ents = init
+    for j in 0..g.u.listLen(ents) {
+        let en = g.u.nodes[g.u.listAt(ents, j)]
+        if g.isAggr(en.ty) || (g.u.nk(en.a) == ir.E_STR && g.tk(en.ty) == ir.TY_ARR) { return no }
+        if !g.canConstScalar(en.a) || en.v < 0 || en.v + g.size(en.ty) > sz { return no }
+    }
+    var buf: []byte = array(sz, byte(0))
+    var rs: []DataReloc = []
+    g.initData(mut &buf, true, 0, ents, mut &rs)
+    var syms: []int = [-1, -1, -1]
+    var vals: []int = [0, 0, 0]
+    for w in 0..nw {
+        var v = 0
+        for k in 0..8 { v = v | (int(buf[8 * w + k]) << (k * 8)) }
+        vals[w] = v
+    }
+    for r in rs {
+        if r.off < 0 || r.off + 8 > sz || r.off % 8 != 0 { return no }
+        let w = r.off / 8
+        if syms[w] >= 0 { return no }
+        syms[w] = r.sym
+        vals[w] = r.addend
+    }
+    return ConstWords{ok: true, n: nw, s0: syms[0], v0: vals[0], s1: syms[1], v1: vals[1], s2: syms[2], v2: vals[2]}
+}
+
+// Materializes a <=24B constant aggregate global straight into dst via immediates/relocs; preserves r11.
+fn (g: mut &Gen) emitConstWords(dst: x64.Mem, cw: ConstWords, zr: int) {
+    if zr >= 0 { g.a.alu(x64.XOR, 4, zr, zr) }
+    for i in 0..cw.n {
+        let s = cwSym(cw, i)
+        let v = cwVal(cw, i)
+        let m = at(dst, 8 * i)
+        if s >= 0 {
+            g.a.storeSym(m, s, v)
+        } else if v == 0 && zr >= 0 {
+            g.a.store(8, m, zr)
+        } else {
+            g.a.storeI(8, m, v)
+        }
+    }
+}
+
+fn (g: mut &Gen) zeroRegFor(m: x64.Mem): int {
+    if m.base != RAX && m.index != RAX { return RAX }
+    if m.base != R10 && m.index != R10 { return R10 }
+    return -1
+}
+
+fn (g: mut &Gen) canEmitConstWords(cw: ConstWords, sz: int): bool {
+    if !cw.ok { return false }
+    var zeros = 0
+    for i in 0..cw.n {
+        if cwSym(cw, i) < 0 {
+            let v = cwVal(cw, i)
+            if !x64.fits32(v) { return false }
+            if v == 0 { zeros += 1 }
+        }
+    }
+    return sz != 24 || zeros > 0
+}
+
+fn (g: mut &Gen) tryEmitConstGlobal(dst: x64.Mem, gi: int, sz: int): bool {
+    let cw = g.evalConstWords(gi, sz)
+    if !g.canEmitConstWords(cw, sz) { return false }
+    var zeros = 0
+    for i in 0..cw.n {
+        if cwSym(cw, i) < 0 && cwVal(cw, i) == 0 { zeros += 1 }
+    }
+    g.emitConstWords(dst, cw, if zeros > 0 { g.zeroRegFor(dst) } else { -1 })
+    return true
+}
+
+fn (g: mut &Gen) loadConstWordsRegs(cw: ConstWords, r0: int, r1: int) {
+    for i in 0..cw.n {
+        let r = if i == 0 { r0 } else { r1 }
+        let s = cwSym(cw, i)
+        let v = cwVal(cw, i)
+        if s >= 0 {
+            g.a.movRSym(r, s, v)
+        } else if v == 0 {
+            g.a.alu(x64.XOR, 4, r, r)
+        } else {
+            g.a.movRI(r, v)
+        }
+    }
+}
+
+fn (g: mut &Gen) tryReturnConstGlobal(x: int, t: int): bool {
+    let gi = g.u.nodes[x].a
+    if !g.u.globals[gi].isConst { return false }
+    let cls = g.classify(t)
+    // Win64 returns every aggregate that is not 1, 2, 4 or 8 bytes through the hidden pointer
+    if if g.win { g.winMemRet(t) } else { cls[0] == CL_MEM } {
+        let sz = g.size(t)
+        let cw = g.evalConstWords(gi, sz)
+        if !g.canEmitConstWords(cw, sz) { return false }
+        var zeros = 0
+        for i in 0..cw.n {
+            if cwSym(cw, i) < 0 && cwVal(cw, i) == 0 { zeros += 1 }
+        }
+        let dr = if g.retReg >= 0 { g.retReg } else { R11 }
+        if g.retReg < 0 { g.a.load(8, R11, rbp(g.retPtr)) }
+        g.emitConstWords(x64.mem(dr, 0), cw, if zeros > 0 { RAX } else { -1 })
+        g.a.movRR(8, RAX, dr)
+        return true
+    }
+    if g.isV(t) || len(cls) > 2 { return false }
+    for cl in cls {
+        if cl != CL_INT { return false }
+    }
+    let cw = g.evalConstWords(gi, g.size(t))
+    if !cw.ok { return false }
+    if g.win {
+        g.loadConstWordsRegs(cw, RAX, -1)          // the one eightbyte of a 1, 2, 4 or 8 byte one
+        return true
+    }
+    g.loadConstWordsRegs(cw, RAX, RDX)
+    return true
+}
+
 // ---------------------------------------------------------------- the link
 
 fn putN(buf: mut &[]byte, off: int, v: int, n: int) {
@@ -11702,6 +12966,17 @@ fn (g: mut &Gen) link(): []byte {
         putN(mut &ro, off, b, 8)
         append(mut &fAddr, roBase + off)
     }
+    // trap filename pointer table (for rt_trap_fl)
+    var trapFilesAddr = 0
+    if len(g.trapFileSyms) > 0 {
+        growTo(mut &ro, ir.alignUp(len(ro), 8))
+        trapFilesAddr = roBase + len(ro)
+        for fsym in g.trapFileSyms {
+            let off = len(ro)
+            growTo(mut &ro, off + 8)
+            append(mut &relocs, DataReloc{ro: true, off: off, sym: fsym, addend: 0})
+        }
+    }
     // dynamic linking: the dynamic section and the GOT at the end of the data, the tables at
     // the end of the rodata
     var dynAt = 0
@@ -11756,6 +13031,14 @@ fn (g: mut &Gen) link(): []byte {
             append(mut &addr, fAddr[s.idx])
         } else if s.kind == SK_DYN {
             append(mut &addr, gotAt + 8 * s.idx)
+        } else if s.kind == SK_TRAP {
+            append(mut &addr, codeBase + g.trapTrampPos[s.idx])
+        } else if s.kind == SK_TLOC {
+            append(mut &addr, s.idx)
+        } else if s.kind == SK_TFILES {
+            append(mut &addr, trapFilesAddr)
+        } else if s.kind == SK_GROW {
+            append(mut &addr, codeBase + (if s.idx < 8 { g.growTrampPos[s.idx] } else { g.growSizedPos[s.idx - 8] }))
         } else {
             append(mut &addr, g.rtSymAddr(s.idx))
         }
@@ -11808,7 +13091,8 @@ fn (g: mut &Gen) link(): []byte {
         let end = if i + 1 < len(fs) { g.funcPos[fs[i + 1]] } else { g.codeEnd }
         append(mut &elfSyms, elf.Sym{name: g.u.funcs[f].name.clone(), addr: codeBase + g.funcPos[f], size: end - g.funcPos[f]})
     }
-    return elf.image(codeBase, &segs, dynAt, dynLen, &elfSyms)
+    let noSyms: []elf.Sym = []
+    return elf.image(codeBase, &segs, dynAt, dynLen, if g.strip { &noSyms } else { &elfSyms })
 }
 
 fn (g: mut &Gen) rtBytesWin(text: mut &[]byte, data: mut &[]byte, dataBaseAddr: int, iatSlot: &[]int) {

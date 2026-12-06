@@ -7,9 +7,14 @@ usage: win64check.py [--compiler PATH] [--runner "wine"] [-j N] [-v] [filters...
 
 Needs mingw-w64 (for lexell/compiler/gen_rtx_win.py, run once per runtime change) and
 Wine. The runtime module rtx_win.lxl is checked in, so a plain run needs no mingw.
+
+A test that says `// posix: <why>` is skipped: it tests what Windows has no equivalent of
+(signals and their dispositions, RLIMIT_NOFILE, the epoll set and signalfd at the top of the
+fd range). lexell/tests/run_win.py skips the library tests the same way.
 """
 import argparse
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -23,6 +28,16 @@ import run as lxlrun  # noqa: E402  (its directives, find_tests and missing_lib)
 
 COMPILE_TIMEOUT = 120
 RUN_TIMEOUT = 60
+
+POSIX = re.compile(r'^\s*//\s*posix:\s*(\S.*)$')
+
+
+def posix_reason(path):
+    for line in open(path, encoding='utf-8'):
+        m = POSIX.match(line)
+        if m:
+            return m.group(1).strip()
+    return None
 
 
 def env_for_wine():
@@ -82,6 +97,8 @@ def main():
     if a.filters:
         tests = [p for p in tests
                  if any(f in os.path.relpath(p, os.path.join(TESTS, 'run')) for f in a.filters)]
+    skipped = [p for p in tests if posix_reason(p)]
+    tests = [p for p in tests if not posix_reason(p)]
     with ThreadPoolExecutor(max_workers=a.j) as ex:
         results = list(ex.map(lambda p: run_test(p, compiler, a.runner), tests))
     failed = 0
@@ -91,7 +108,11 @@ def main():
             print('FAIL %s: %s' % (rel, err))
         elif a.v:
             print('ok   %s' % rel)
-    print('%d passed, %d failed (Windows x64, run with %s)' % (len(results) - failed, failed, a.runner))
+    if a.v:
+        for p in skipped:
+            print('skip %s -- posix: %s' % (os.path.relpath(p, os.path.join(TESTS, 'run')), posix_reason(p)))
+    print('%d passed, %d failed, %d skipped (Windows x64, run with %s)'
+          % (len(results) - failed, failed, len(skipped), a.runner))
     sys.exit(1 if failed else 0)
 
 

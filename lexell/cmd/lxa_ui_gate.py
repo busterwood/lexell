@@ -38,6 +38,10 @@ CONFIG = """providers:
       m: {context: 200000}
       m2: {name: Model Two, context: 64000, thinking: {style: effort}}
 model: test/m
+agents:
+  plan:
+    mode: primary
+    description: plans without changing anything
 permissions:
   bash:
     "*": allow
@@ -134,8 +138,8 @@ expect-text queued 1 · second prompt
 # The interrupted reply is not counted by the script, so it comes again.
 key enter
 expect-no-text queued 1
-expect-text then interrupt it.
 wait-idle 8000
+expect-text then interrupt it.
 type push it
 key enter
 expect-text asks to run bash

@@ -243,6 +243,63 @@ fn main() {
 // expect: 3
 ```
 
+## Signals
+
+No Lexell code runs in a signal handler. A signal means one of three things,
+and each has its own form (design/signals.md):
+
+| The signal says | Signals | Use |
+|---|---|---|
+| stop what you are doing | `SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT` | `task.cancelOn(sigs)` (the whole program) or `task.cancellable(sigs, f)` (only `f`): cancellation, drops do the cleanup |
+| something you started has finished | `SIGCHLD`, `SIGALRM` | nothing: `proc.Child.wait`, `proc.adopt(pid).wait()`, `task.sleep`, `task.within` |
+| do this, the world changed | `SIGUSR1`, `SIGWINCH`, `SIGHUP` as reload, `SIGTSTP` | an inbox: `task.signals(sigs)`, then `recv`, `tryRecv`, or `io.poll(fds, ms, inbox.mask())` |
+
+A mask is 64 bits (`io.poll`'s `sigMask` is a `u64`), so any signal from 1
+to 64 that a program may handle works, the real-time signals (SIGRTMIN to
+SIGRTMAX: 34 to 64 under glibc) included; `SIGKILL`, `SIGSTOP` and the
+faults are a panic. A signal has one owner (an inbox or `cancelOn`): asking
+for it again is a panic from `signals`/`cancelOn`, and
+`Err(SignalError.Busy(sig))` from `trySignals`/`tryCancelOn`, which take
+nothing when they fail and report `Unwatchable(sig)` or `System(errno)`
+instead of panicking.
+
+After `cancelOn`, every wait gives `Err(Cancelled)` and main unwinds; when it
+returns, the process dies of the signal, as a C program would, unless it ends
+with `os.quit(code)`. A loop that never parks calls `task.checkpoint()`.
+
+```lxl
+import "task"
+import "os"
+
+extern "c" fn kill(pid: i32, sig: i32): i32
+
+fn main() {
+    let r = task.cancellable(&[task.SIGINT], fn(): int {
+        let k = kill(i32(os.pid()), i32(task.SIGINT))   // as if Ctrl-C were pressed
+        var n = 0
+        while task.checkpoint().isOk() { n += 1 }       // a calculation that never parks
+        return n
+    })
+    match r {
+        Ok(_) { println("finished") }
+        Err(i) { println("interrupted by " + intToStr(i.sig)) }
+    }
+    let inbox = task.signals(&[task.SIGUSR1])
+    let k = kill(i32(os.pid()), i32(task.SIGUSR1))
+    println("got " + intToStr(inbox.recv().unwrap()))
+}
+// expect: interrupted by 2
+// expect: got 10
+```
+
+`task.ignore(sig)` and `task.defaultAction(sig)` set dispositions;
+`task.disposition(sig)` reads one (`Default`, `Ignore` or `Caught`) and
+`task.isIgnored(sig)` asks whether it is SIG_IGN, e.g. inherited from a
+shell's `&` job. `task.stopSelf()` stops the process (a full-screen program
+restores the terminal first). A program that forks itself calls
+`proc.prepareExec()` in the child before exec, and waits for it with
+`proc.adopt(pid)`.
+
 ## The event loop
 
 The native backend reads sockets and positioned file I/O through io_uring.
@@ -272,7 +329,9 @@ fn main() {
 // exit: 14
 ```
 
-A task parked in `sleep` or on a socket is not a deadlock.
+A task parked in `sleep` or on a socket is not a deadlock, nor is a program
+with a signal bound to cancellation (`cancelOn`, `cancellable`): it waits for
+the signal.
 
 ## Several processes
 

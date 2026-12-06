@@ -32,7 +32,7 @@ enum { S_READ = 0, S_WRITE = 1, S_OPEN = 2, S_CLOSE = 3, S_LSEEK = 8, S_MMAP = 9
        S_MREMAP = 25, S_MADVISE = 28,
        S_NANOSLEEP = 35, S_GETPID = 39, S_FORK = 57, S_EXECVE = 59, S_WAIT4 = 61, S_KILL = 62, S_GETCWD = 79, S_READLINK = 89, S_IOCTL = 16,
        S_CHDIR = 80, S_RENAME = 82, S_MKDIR = 83, S_RMDIR = 84, S_UNLINK = 87, S_SYMLINK = 88,
-       S_CHMOD = 90, S_GETRLIMIT = 97, S_SIGALTSTACK = 131, S_GETDENTS64 = 217,
+       S_CHMOD = 90, S_GETRLIMIT = 97, S_SIGALTSTACK = 131, S_GETDENTS64 = 217, S_FCNTL = 72,
        S_CLOCK_GETTIME = 228, S_EXIT_GROUP = 231, S_NEWFSTATAT = 262, S_GETRANDOM = 318 };
 
 /* In a dynamically linked program (design/native.md, "Dynamic linking") the dynamic linker
@@ -751,6 +751,20 @@ __attribute__((noreturn)) void rt_trap(int code, const char* msg, const char* wh
     eflush();
     rt_quit(code);
 }
+__attribute__((noreturn, cold)) void rt_trap_fl(int code, const char* msg, uint32_t fl, const char* const* files) {
+    const char* f = files[fl >> 18];
+    uint32_t ln = fl & 0x3ffffu;
+    char buf[512];
+    size_t i = 0;
+    while (f[i] && i < sizeof(buf) - 16) { buf[i] = f[i]; i++; }
+    buf[i++] = ':';
+    char tmp[16];
+    int n = 0;
+    do { tmp[n++] = (char)('0' + (ln % 10)); ln /= 10; } while (ln);
+    while (n > 0) buf[i++] = tmp[--n];
+    buf[i] = 0;
+    rt_trap(code, msg, buf);
+}
 /* A trap about a Shared.with that is open: "Lexell: <msg> (the with at <with>) at <where>". */
 __attribute__((noreturn)) static void rt_trap_with(int code, const char* msg, const char* with, const char* where) {
     rt_flush();
@@ -1114,6 +1128,7 @@ struct rt_task {
     rt_scope* scopes;
     int state, refs;
     bool cancelled, cancellable, promise, abandoned, forgotten;
+    bool rcancel;                   /* cancelled only by a signal's cancellation region (task.cancellable) */
     const char* pw;                 /* while parked: where (the user's call, "file:line") */
     int why;                        /* the event loop's fields: see rt.h */
     int64_t deadline;
@@ -1132,6 +1147,7 @@ static rt_task* rt_cur = &rt_root;
 static char* rt_stack_top;
 static size_t rt_stack_max;
 static i64 rt_main_tid;         /* a fault on a helper thread (C code, stage C1c) is not ours */
+static int64_t rt_loop_pid;                /* the process the event loop's kernel objects belong to */
 static void rt_segv(int sig, void* si, void* uc) {
     char* a = *(char**)((char*)si + 16);        /* si_addr */
     (void)uc;
@@ -1213,6 +1229,7 @@ void rt_init(int argc, char** argv) {
     rt_vdso_init(argv + argc + 1);
     rt_stack_top = __builtin_frame_address(0);
     rt_main_tid = SYS(186, 0, 0, 0);            /* gettid */
+    rt_loop_pid = SYS(39, 0, 0, 0);              /* getpid: whose event loop this is (proc.afterFork) */
     rt_stack_max = SYS(S_GETRLIMIT, 3, &rl, 0) == 0 && rl.cur != ~0UL ? rl.cur : (size_t)1 << 30;
     SYS(S_SIGALTSTACK, &ss, 0, 0);
     sa.handler = rt_segv;
@@ -1232,6 +1249,8 @@ void rt_n_start(int64_t* sp, void* mainf) {
 
 static rt_dfn rt_end_fn;                   /* the program's global drops (task.workers) */
 void rt_on_end(rt_dfn f) { rt_end_fn = f; }
+static int rt_root_sig;                    /* the signal that cancelled the root (design/signals.md) */
+static void rt_sig_raise(int s);
 void rt_finish(void) {
     rt_flush();
     rt_rc_done();           /* a dynamic program returns from main into libc's exit, not rt_quit */
@@ -1240,6 +1259,10 @@ void rt_finish(void) {
         eputs("Lexell: leak: "); eputd(rt_live); eputs(" live objects at exit at runtime\n");
         eflush();
         rt_quit(5);
+    }
+    if (rt_root_sig) {      /* main unwound from a signal's cancellation: die of it, as C would */
+        rt_sig_raise(rt_root_sig);
+        rt_quit(128 + rt_root_sig);
     }
 }
 __attribute__((noreturn)) void rt_exit(int64_t code) {
@@ -2919,6 +2942,7 @@ static int64_t rt_nreg;
 static void rt_sig_read(void);
 static void rt_hup_seen(int64_t fd, uint32_t e);
 static int64_t rt_nio;
+static int64_t rt_nsig;                    /* bindings of signals to cancellation: the loop reads the signalfd */
 static int64_t rt_njobs;                   /* tasks parked in a blocking C call (the helper pool) or a par.map */
 static int64_t rt_npjobs;                  /* of them, those in a par.map: while any is, malloc is the pool's (rt_heap_slow) */
 #define RT_POOL_TAG (~(uint64_t)0)
@@ -3067,6 +3091,7 @@ static void rt_ur_arm_epoll(void) {
    later; not where io_uring is disabled, kernel.io_uring_disabled or a seccomp filter), else
    epoll and the helper pool (design/lexdb.md 9.65). */
 static i64 rt_fd_room(i64 fd);
+static i64 rt_fd_high(i64 fd);
 static bool rt_uring_on(void) {
     if (rt_uring >= 0) return rt_uring;
     rt_uring = 0;
@@ -3078,6 +3103,7 @@ static bool rt_uring_on(void) {
     p.flags = (1u << 12) | (1u << 13);                              /* SINGLE_ISSUER | DEFER_TASKRUN */
     i64 fd = SYS(S_IO_URING_SETUP, 1024, &p, 0);
     if (fd < 0 || !(p.features & 1)) { if (fd >= 0) SYS(S_CLOSE, fd, 0, 0); return false; }   /* FEAT_SINGLE_MMAP */
+    fd = rt_fd_high(fd);
     i64 sl = p.sq_array + p.sq_entries * 4, cl = p.cq_cqes + (i64)p.cq_entries * sizeof(struct k_cqe);
     if (cl > sl) sl = cl;
     i64 m = sys6(S_MMAP, 0, sl, 3, 0x8001, fd, 0);                    /* MAP_SHARED|MAP_POPULATE, IORING_OFF_SQ_RING */
@@ -3207,7 +3233,7 @@ static void rt_poll(bool block, const char* w) {
             if (rt_rq_head) wait = 0;
             else if (rt_nheap && wait) wait = rt_heap[0]->wake_at - now;
         }
-        if (wait < 0 && !rt_nio && !rt_njobs) rt_trap(14, "deadlock: every task is parked", w);
+        if (wait < 0 && !rt_nio && !rt_nsig && !rt_njobs) rt_trap(14, "deadlock: every task is parked", w);
         if (rt_trim_on < 0) rt_trim_cfg();
         if (!block || rt_rq_head || !rt_trim_on || (rt_mheap.queued < 4 && !rt_mheap.npool)) {
             rt_idle_from = 0;
@@ -3253,18 +3279,18 @@ static void rt_poll(bool block, const char* w) {
                 while (rt_mheap.queue && lxllib_heaptrim() && rt_mono() < until) {}
             }
         }
-        if (rt_nio || rt_njobs) {
+        if (rt_nio || rt_nsig || rt_njobs) {
             int ms = wait < 0 ? -1 : wait > (int64_t)INT32_MAX * 1000000 ? INT32_MAX
                    : (int)(wait / 1000000 + (wait % 1000000 != 0));
             if (rt_njobs) ms = rt_pool_check(ms);
             if (rt_ring >= 0) {
                 /* one call: submit the queued receives, wait for a completion unless one is in */
                 bool have = *rt_cqh != __atomic_load_n(rt_cqt, __ATOMIC_ACQUIRE);
-                if (rt_nio || ms) rt_ur_submit(have || !ms ? 0 : 1, ms);
+                if (rt_nio || rt_nsig || ms) rt_ur_submit(have || !ms ? 0 : 1, ms);
                 __atomic_store_n(&rt_pool_asleep, 0, __ATOMIC_RELAXED);
                 rt_ur_reap(ev, 256);
             } else {
-                i64 n = rt_nio || ms ? SYS4(S_EPOLL_WAIT, rt_epfd, ev, 256, ms) : 0;
+                i64 n = rt_nio || rt_nsig || ms ? SYS4(S_EPOLL_WAIT, rt_epfd, ev, 256, ms) : 0;
                 __atomic_store_n(&rt_pool_asleep, 0, __ATOMIC_RELAXED);
                 rt_epoll_events(ev, n);
             }
@@ -3280,7 +3306,7 @@ static void rt_poll(bool block, const char* w) {
     }
 }
 static rt_task* rt_next(const char* w) {
-    if ((rt_nio | rt_nheap | rt_njobs) && (++rt_ticks & 63) == 0) rt_poll(false, w);
+    if ((rt_nio | rt_nsig | rt_nheap | rt_njobs) && (++rt_ticks & 63) == 0) rt_poll(false, w);
     rt_task* t = rt_dequeue();
     if (!t) { rt_poll(true, w); t = rt_dequeue(); }
     return t;
@@ -3301,8 +3327,9 @@ static int rt_park_until(bool cancellable, int64_t at, const char* w) {
 static void rt_park(bool cancellable, const char* w) { rt_park_until(cancellable, RT_NEVER, w); }
 static void rt_nopark(const char* w);
 static void rt_cancel(rt_task* t) {
-    if (t->promise || t->state == RT_DONE || t->cancelled) return;
+    if (t->promise || t->state == RT_DONE || (t->cancelled && !t->rcancel)) return;
     t->cancelled = true;
+    t->rcancel = false;             /* a real cancellation: a region's end no longer undoes it */
     for (rt_scope* s = t->scopes; s; s = s->outer)
         for (rt_task* u = s->tasks; u; u = u->snext) rt_cancel(u);
     if (t->state == RT_PARKED && t->cancellable) rt_wake(t);
@@ -3437,7 +3464,7 @@ void* lxllib_task_take(void* p) {
    them (a long computation yielding now and then lets a waiting client in at once). */
 int64_t lxllib_task_yield(const char* w) {
     rt_nopark(w);
-    if (rt_nio | rt_nheap | rt_njobs) rt_poll(false, w);
+    if (rt_nio | rt_nsig | rt_nheap | rt_njobs) rt_poll(false, w);
     if (rt_rq_head) {
         rt_enqueue(rt_cur);
         rt_switch(rt_dequeue());
@@ -3483,12 +3510,41 @@ static void rt_fd_table(i64 fd) {
         rt_nfds = n;
     }
 }
+/* The runtime's own descriptors (the epoll set, the signalfd, the helper pool's eventfd, the
+   io_uring ring) live for the whole process. They must not take 0-2, which a program may start
+   with closed, nor a number a program opens itself (a shell's `exec 3>f`): a program owns 0, 1,
+   2 and everything it opens from 3 up, however high it opens (an applet that takes 4096
+   explicitly included). So each is moved with F_DUPFD_CLOEXEC to the top of the descriptor
+   range: RLIMIT_NOFILE less RT_FD_GAP, so that the program's own descriptors stay below them.
+   A small limit (hush's `ulimit -n 100`) puts the range just below it instead, and a limit of
+   RT_FD_GAP + 3 or less leaves the runtime only what the program has not taken: at an absurdly
+   small limit a collision is unavoidable, and the runtime takes the highest few. With
+   RLIM_INFINITY (or a limit past 2147483647) there is no usable top, so RT_FD_TOP is it. When
+   the move fails (the descriptor table is full) the original stays: the old behaviour, still
+   close-on-exec. */
+#define RT_FD_TOP 65536
+#define RT_FD_GAP 8
+static i64 rt_fd_base(void) {
+    struct { uint64_t cur, max; } rl;
+    if (SYS(S_GETRLIMIT, 7, &rl, 0) < 0 || rl.cur == ~0UL || rl.cur > 2147483647UL) return RT_FD_TOP;
+    i64 hi = rl.cur > RT_FD_GAP ? (i64)rl.cur - RT_FD_GAP : 3;
+    return hi < 3 ? 3 : hi;
+}
+static i64 rt_fd_high(i64 fd) {
+    if (fd < 0) return fd;
+    i64 base = rt_fd_base();
+    if (fd >= base) return fd;
+    i64 n = SYS(S_FCNTL, fd, 1030, base);                         /* F_DUPFD_CLOEXEC */
+    if (n < 0) { SYS(S_FCNTL, fd, 2, 1); return fd; }             /* F_SETFD, FD_CLOEXEC */
+    SYS(S_CLOSE, fd, 0, 0);
+    return n;
+}
 /* The epoll set exists and rt_fds has room for fd: 0, or -errno. */
 static i64 rt_fd_room(i64 fd) {
     if (rt_epfd < 0) {
         i64 e = SYS(S_EPOLL_CREATE1, K_O_CLOEXEC, 0, 0);
         if (e < 0) return e;
-        rt_epfd = (int)e;
+        rt_epfd = (int)rt_fd_high(e);
     }
     rt_fd_table(fd);
     return 0;
@@ -3832,8 +3888,10 @@ static int64_t rt_fd_until(int64_t ms, bool cancellable) {
     if (ms > 0 && rt_after(ms) < at) at = rt_after(ms);
     return at;
 }
+static void rt_fork_check(void);
 int64_t lxllib_fd_wait(int64_t fd, int64_t dir, int64_t ms, bool cancellable, const char* w) {
     rt_nopark(w);
+    rt_fork_check();
     if (cancellable && rt_cur->cancelled) return 1;
     if ((cancellable && rt_expired()) || ms == 0) return 3;
     i64 e = rt_fd_room(fd);
@@ -3953,6 +4011,7 @@ static void rt_pool_efd_open(void) {
     if (rt_pool_efd >= 0) return;
     i64 fd = rt_fd_room(0);
     if (fd >= 0) fd = SYS(S_EVENTFD2, 0, K_O_NONBLOCK | K_O_CLOEXEC, 0);
+    if (fd >= 0) fd = rt_fd_high(fd);
     if (fd < 0) rt_trap(2, "out of memory (a thread pool)", "runtime");
     rt_pool_efd = (int)fd;
     struct k_epoll_event ev = {K_EPOLLIN | K_EPOLLET, RT_POOL_TAG};
@@ -4062,7 +4121,9 @@ static uint64_t rt_sig_pending;
 typedef struct rt_sigw rt_sigw;
 struct rt_sigw { rt_task* t; uint64_t mask; int got; rt_sigw* next; };
 static rt_sigw* rt_sigws;
-int64_t lxllib_sig_watch(int64_t mask) {
+static void rt_fork_check(void);
+int64_t lxllib_sig_watch(uint64_t mask) {
+    rt_fork_check();
     uint64_t m = rt_sig_watched | (uint64_t)mask;
     if (m == rt_sig_watched) return 0;
     i64 e = rt_fd_room(0);
@@ -4071,6 +4132,7 @@ int64_t lxllib_sig_watch(int64_t mask) {
     SYS4(S_RT_SIGPROCMASK, 0, &add, 0, 8);                        /* SIG_BLOCK */
     i64 fd = SYS4(S_SIGNALFD4, rt_sigfd, &m, 8, K_O_NONBLOCK | K_O_CLOEXEC);
     if (fd >= 0 && rt_sigfd < 0) {
+        fd = rt_fd_high(fd);
         struct k_epoll_event ev = {K_EPOLLIN, RT_SIG_TAG};
         i64 r = SYS4(S_EPOLL_CTL, rt_epfd, 1, fd, &ev);
         if (r < 0) { SYS(S_CLOSE, fd, 0, 0); fd = r; }
@@ -4083,17 +4145,19 @@ int64_t lxllib_sig_watch(int64_t mask) {
     rt_sig_watched = m;
     return 0;
 }
+static bool rt_sig_cancel(int s);
 static void rt_sig_read(void) {
     uint32_t si[32];                                               /* struct signalfd_siginfo */
     while (SYS(S_READ, rt_sigfd, si, sizeof si) == (i64)sizeof si) {
         uint64_t b = K_SIG(si[0]);
+        if (rt_sig_cancel((int)si[0])) continue;   /* cancellation (design/signals.md) */
         bool given = false;
         for (rt_sigw* x = rt_sigws; x; x = x->next)
             if ((x->mask & b) && !x->got) { x->got = (int)si[0]; rt_wake(x->t); given = true; }
         if (!given) rt_sig_pending |= b;
     }
 }
-int64_t lxllib_sig_wait(int64_t mask, const char* w) {
+int64_t lxllib_sig_wait(uint64_t mask, const char* w) {
     rt_nopark(w);
     for (;;) {
         uint64_t hit = rt_sig_pending & (uint64_t)mask;
@@ -4114,6 +4178,284 @@ int64_t lxllib_sig_wait(int64_t mask, const char* w) {
         if (me.got) return me.got;
         if (r == RT_WCANCEL) return -1;
         if (r == RT_WTIMEOUT) return -3;
+    }
+}
+
+/* ---- signals as cancellation, an inbox and dispositions (design/signals.md)
+   A signal bound to cancellation never reaches the inbox: rt_sig_read gives it to the innermost
+   region of task.cancellable whose mask has it, else to the root (task.cancelOn). A region
+   cancels its task's parks and the tasks of the scopes opened since it began, and its end undoes
+   the task's flag (rcancel) unless a real cancellation came meanwhile. The root's cancellation
+   is ordinary: main unwinds, and rt_finish then re-raises the signal so the parent sees the
+   process killed by it, as for a C program. No handler ever runs: everything is the signalfd. */
+typedef struct rt_creg rt_creg;
+struct rt_creg { rt_task* t; uint64_t mask; rt_scope* scopes; int sig; bool set; rt_creg* outer; };
+static rt_creg* rt_cregs;                  /* active regions, the latest first */
+static uint64_t rt_sig_root;               /* signals that cancel the root task */
+static int64_t rt_sig_checked;             /* checkpoint: the last read of the signalfd (ns) */
+static void rt_sig_raise(int s) {          /* default action now: the process dies (or stops) */
+    struct k_sigaction sa = {0};
+    uint64_t b = K_SIG(s);
+    SYS4(S_RT_SIGACTION, s, &sa, 0, 8);                              /* SIG_DFL */
+    SYS4(S_RT_SIGPROCMASK, 1, &b, 0, 8);                             /* SIG_UNBLOCK */
+    SYS(S_KILL, SYS(S_GETPID, 0, 0, 0), s, 0);
+}
+static bool rt_sig_cancel(int s) {
+    uint64_t b = K_SIG(s);
+    for (rt_creg* r = rt_cregs; r; r = r->outer) {
+        if (!(r->mask & b)) continue;
+        if (r->sig) return true;                                     /* already unwinding */
+        r->sig = s;
+        rt_task* t = r->t;
+        if (t->state == RT_DONE) return true;
+        for (rt_scope* sc = t->scopes; sc && sc != r->scopes; sc = sc->outer)
+            for (rt_task* u = sc->tasks; u; u = u->snext) rt_cancel(u);
+        if (!t->cancelled) { t->cancelled = true; t->rcancel = true; r->set = true; }
+        if (t->state == RT_PARKED && t->cancellable) rt_wake(t);
+        return true;
+    }
+    if (!(rt_sig_root & b)) return false;
+    if (rt_root_sig) {                                               /* a second one: no waiting */
+        rt_flush();
+        rt_sig_raise(s);
+        rt_quit(128 + s);
+    }
+    rt_root_sig = s;
+    rt_cancel(&rt_root);
+    return true;
+}
+/* task.cancelOn: signals of mask cancel the root task. */
+static uint64_t rt_sig_inbox;              /* signals owned by an inbox (task.signals) */
+int64_t lxllib_sig_root(uint64_t mask) {
+    if (rt_sig_inbox & (uint64_t)mask) return -16;                   /* EBUSY: an inbox has it */
+    int64_t e = lxllib_sig_watch(mask);
+    if (e < 0) return e;
+    if (!rt_sig_root) rt_nsig++;
+    rt_sig_root |= (uint64_t)mask;
+    return 0;
+}
+int64_t lxllib_sig_root_sig(void) { return rt_root_sig; }
+/* task.signals: an inbox takes the signals of mask; -16 when one is owned already. */
+int64_t lxllib_sig_own(uint64_t mask) {
+    if ((rt_sig_root | rt_sig_inbox) & (uint64_t)mask) return -16;
+    int64_t e = lxllib_sig_watch(mask);
+    if (e < 0) return e;
+    rt_sig_inbox |= (uint64_t)mask;
+    return 0;
+}
+/* task.trySignals: the lowest signal of mask that an owner has (cancelOn or an inbox), or 0.
+   A read, so that the -16 of lxllib_sig_own can name the signal it refused. */
+int64_t lxllib_sig_busy(uint64_t mask) {
+    uint64_t b = (rt_sig_root | rt_sig_inbox) & (uint64_t)mask;
+    return b ? __builtin_ctzll(b) + 1 : 0;
+}
+/* task.tryCancelOn: the lowest signal of mask that an inbox has, or 0. */
+int64_t lxllib_sig_busy_cancel(uint64_t mask) {
+    uint64_t b = rt_sig_inbox & (uint64_t)mask;
+    return b ? __builtin_ctzll(b) + 1 : 0;
+}
+/* task.cancellable: a region of the running task, until lxllib_creg_leave. */
+void* lxllib_creg_enter(uint64_t mask) {
+    rt_creg* r = rt_alloc(sizeof *r);
+    *r = (rt_creg){rt_cur, (uint64_t)mask, rt_cur->scopes, 0, false, rt_cregs};
+    rt_cregs = r;
+    rt_nsig++;
+    return r;
+}
+/* Ends the region: the signal that cancelled it, or 0. */
+int64_t lxllib_creg_leave(void* p) {
+    rt_creg* r = p;
+    for (rt_creg** q = &rt_cregs; *q; q = &(*q)->outer)
+        if (*q == r) { *q = r->outer; rt_nsig--; break; }   /* not there after proc.afterFork */
+    int s = r->sig;
+    if (r->set && r->t->rcancel) { r->t->cancelled = false; r->t->rcancel = false; }
+    rt_free(r);
+    return s;
+}
+/* task.checkpoint: reads the signalfd without waiting, at most once a millisecond, so a loop
+   that never parks still sees a signal; then 1 cancelled, 3 past the deadline, or 0. */
+int64_t lxllib_checkpoint(void) {
+    if (rt_sigfd >= 0) {
+        int64_t ns = rt_mono();
+        if (ns - rt_sig_checked >= 1000000) { rt_sig_checked = ns; rt_sig_read(); }
+    }
+    if (rt_cur->cancelled) return 1;
+    if (rt_expired()) return 3;
+    return 0;
+}
+/* The inbox without waiting: a pending signal of mask (taken), or 0. */
+int64_t lxllib_sig_try(uint64_t mask) {
+    if (rt_sigfd >= 0) rt_sig_read();
+    uint64_t hit = rt_sig_pending & (uint64_t)mask;
+    if (!hit) return 0;
+    int s = __builtin_ctzll(hit) + 1;
+    rt_sig_pending &= ~K_SIG(s);
+    return s;
+}
+/* Stops watching signal s and gives it disposition h (0 SIG_DFL, 1 SIG_IGN). */
+int64_t lxllib_sig_disp(int64_t s, int64_t h) {
+    rt_fork_check();
+    if (s < 1 || s > 64) return -22;
+    uint64_t b = K_SIG(s);
+    struct k_sigaction sa = {0};
+    sa.handler = (void (*)(int, void*, void*))(intptr_t)h;
+    i64 e = SYS4(S_RT_SIGACTION, s, &sa, 0, 8);
+    if (e < 0) return e;
+    if (rt_sig_watched & b) {
+        rt_sig_watched &= ~b;
+        if (rt_sigfd >= 0) SYS4(S_SIGNALFD4, rt_sigfd, &rt_sig_watched, 8, K_O_NONBLOCK | K_O_CLOEXEC);
+        SYS4(S_RT_SIGPROCMASK, 1, &b, 0, 8);                         /* SIG_UNBLOCK */
+    }
+    rt_sig_pending &= ~b;
+    rt_sig_inbox &= ~b;
+    if (rt_sig_root & b) { rt_sig_root &= ~b; if (!rt_sig_root) rt_nsig--; }
+    return 0;
+}
+/* task.disposition: what signal s does now, as sigaction reads it: 0 SIG_DFL, 1 SIG_IGN,
+   2 a caught handler, or -errno. A watched signal is blocked and read from the signalfd, so
+   its disposition is unchanged (SIG_DFL unless the program inherited SIG_IGN). */
+int64_t lxllib_sig_query(int64_t s) {
+    if (s < 1 || s > 64) return -22;                                 /* EINVAL */
+    struct k_sigaction old = {0};
+    i64 e = SYS4(S_RT_SIGACTION, s, 0, &old, 8);
+    if (e < 0) return e;
+    uintptr_t h = (uintptr_t)old.handler;
+    return h == 0 ? 0 : h == 1 ? 1 : 2;                              /* SIG_DFL, SIG_IGN, a handler */
+}
+/* task.stopSelf: SIGTSTP's default action now (the process stops); returns after SIGCONT, with
+   SIGTSTP watched again if it was. */
+void lxllib_sig_stop_self(void) {
+    rt_flush();
+    uint64_t b = K_SIG(20);
+    bool w = rt_sig_watched & b;
+    rt_sig_raise(20);
+    if (w) SYS4(S_RT_SIGPROCMASK, 0, &b, 0, 8);                       /* SIG_BLOCK again */
+}
+/* task.dieBySignal: flushes, then dies of signal s (its default action); 128+s if it survives. */
+__attribute__((noreturn)) void lxllib_sig_die(int64_t s) {
+    rt_flush();
+    rt_sig_raise((int)s);
+    rt_quit(128 + (int)s);
+}
+/* proc.afterFork: in a child the program forked itself (fork() from C), the event loop's kernel
+   objects (the epoll set, the signalfd, the ring, the pool's eventfd) are still the parent's:
+   changing them would change the parent's. The child closes its copies and starts afresh, without
+   touching anything shared: no descriptor is registered any more (a socket is put in the new set
+   at its next wait), the helper threads do not exist in the child, and no signal is bound or
+   watched (the watched ones get their default action and are unblocked, as exec would do to C's
+   handled signals). The signal calls and io.poll do it themselves when they find a new pid. */
+void lxllib_after_fork(void) {
+    rt_loop_pid = SYS(S_GETPID, 0, 0, 0);
+    rt_main_tid = SYS(S_GETTID, 0, 0, 0);
+    if (rt_epfd >= 0) { SYS(S_CLOSE, rt_epfd, 0, 0); rt_epfd = -1; }
+    if (rt_ring >= 0) { SYS(S_CLOSE, rt_ring, 0, 0); rt_ring = -1; }
+    rt_uring = -1;
+    if (rt_sigfd >= 0) { SYS(S_CLOSE, rt_sigfd, 0, 0); rt_sigfd = -1; }
+    if (rt_pool_efd >= 0) { SYS(S_CLOSE, rt_pool_efd, 0, 0); rt_pool_efd = -1; }
+    for (int64_t fd = 0; fd < rt_nfds; fd++) {
+        rt_fdw* f = &rt_fds[fd];
+        if (f->reg == 1) f->lazy = 1;
+        f->reg = 0; f->ur = 0;
+        f->rd = f->wr = f->hup = 0;
+    }
+    rt_nreg = 0;
+    rt_npool = 0; rt_njobs = 0; rt_pool_lk = 0; rt_pool_idle = 0;
+    rt_jq = rt_jq_tail = rt_jdone = 0;
+    uint64_t w = rt_sig_watched;
+    for (int s = 1; s <= 64; s++)
+        if (w & K_SIG(s)) {
+            struct k_sigaction sa = {0};
+            SYS4(S_RT_SIGACTION, s, &sa, 0, 8);                      /* SIG_DFL */
+        }
+    SYS4(S_RT_SIGPROCMASK, 1, &w, 0, 8);                             /* SIG_UNBLOCK */
+    rt_sig_watched = rt_sig_pending = rt_sig_root = rt_sig_inbox = 0;
+    rt_sigws = 0;
+    rt_cregs = 0;
+    rt_nsig = 0;
+}
+static void rt_fork_check(void) {
+    if (SYS(S_GETPID, 0, 0, 0) != rt_loop_pid) lxllib_after_fork();
+}
+/* proc.adopt: a pidfd for a child this program forked itself (close-on-exec), or -errno. */
+int64_t lxllib_pidfd_open(int64_t pid) { return SYS(434, pid, 0, 0); }
+/* proc.prepareExec: in a forked child before exec, no signal blocked (exec keeps the mask). */
+void lxllib_sig_prepare_exec(void) {
+    for (int s = 1; s <= 64; s++)                                    /* watched = handled: SIG_DFL at exec */
+        if (rt_sig_watched & K_SIG(s)) {
+            struct k_sigaction sa = {0};
+            SYS4(S_RT_SIGACTION, s, &sa, 0, 8);
+        }
+    uint64_t none = 0;
+    SYS4(S_RT_SIGPROCMASK, 2, &none, 0, 8);                          /* SIG_SETMASK */
+}
+/* io.poll: parks until one of the n descriptors is ready (fds[2i] the fd, fds[2i+1] the events,
+   replaced by its revents), a signal of sigmask arrives (*sig), or ms passes (ms < 0: no limit).
+   The count of ready descriptors, 0 on timeout or a signal, -1 cancelled, -3 past the deadline,
+   or -errno. A descriptor may have one waiting task at a time. */
+int64_t lxllib_poll(int64_t* fds, int64_t n, int64_t ms, uint64_t sigmask, int64_t* sig, const char* w) {
+    rt_nopark(w);
+    rt_fork_check();
+    *sig = 0;
+    struct { int fd; short ev, rev; } pf[64];
+    if (n > 64) return -22;
+    for (int64_t i = 0; i < n; i++) pf[i] = (typeof(pf[0])){(int)fds[2 * i], (short)fds[2 * i + 1], 0};
+    for (;;) {
+        if (rt_sigfd >= 0 && sigmask) rt_sig_read();
+        if (rt_cur->cancelled) return -1;
+        if (rt_expired()) return -3;
+        uint64_t hit = rt_sig_pending & (uint64_t)sigmask;
+        if (hit) {
+            int s = __builtin_ctzll(hit) + 1;
+            rt_sig_pending &= ~K_SIG(s);
+            *sig = s;
+            return 0;
+        }
+        i64 k = SYS(7, pf, n, 0);                                    /* poll, no wait */
+        if (k < 0 && k != -4) return k;
+        if (k > 0) {
+            for (int64_t i = 0; i < n; i++) fds[2 * i + 1] = pf[i].rev;
+            return k;
+        }
+        if (ms == 0) return 0;
+        int64_t at = rt_fd_until(ms, true);
+        for (int64_t i = 0; i < n; i++) {
+            int fd = pf[i].fd;
+            i64 e = rt_fd_room(fd);
+            if (e < 0) return e;
+            struct k_epoll_event ev = {((pf[i].ev & 1) ? K_EPOLLIN | K_EPOLLRDHUP : 0) | ((pf[i].ev & 4) ? K_EPOLLOUT : 0)
+                                       | K_EPOLLONESHOT, (uint64_t)fd};
+            e = SYS4(S_EPOLL_CTL, rt_epfd, 3, fd, &ev);
+            if (e == -K_ENOENT) e = SYS4(S_EPOLL_CTL, rt_epfd, 1, fd, &ev);
+            if (e < 0) return e;
+            if (rt_fds[fd].reg != 1) rt_fds[fd].reg = 2;
+            if (pf[i].ev & 1) rt_fds[fd].rd = rt_cur;
+            if (pf[i].ev & 4) rt_fds[fd].wr = rt_cur;
+        }
+        rt_sigw me = {rt_cur, (uint64_t)sigmask, 0, rt_sigws};
+        if (sigmask) rt_sigws = &me;
+        rt_nio++;
+        int r = rt_park_until(true, at, w);
+        rt_nio--;
+        if (sigmask)
+            for (rt_sigw** p = &rt_sigws; *p; p = &(*p)->next)
+                if (*p == &me) { *p = me.next; break; }
+        for (int64_t i = 0; i < n; i++) {
+            int fd = pf[i].fd;
+            if (rt_fds[fd].rd == rt_cur) rt_fds[fd].rd = 0;
+            if (rt_fds[fd].wr == rt_cur) rt_fds[fd].wr = 0;
+        }
+        if (me.got) { *sig = me.got; return 0; }
+        if (r == RT_WCANCEL) return -1;
+        if (r == RT_WTIMEOUT) {
+            if (ms > 0 && !rt_expired()) {                           /* our own limit, not the deadline */
+                k = SYS(7, pf, n, 0);
+                if (k > 0) { for (int64_t i = 0; i < n; i++) fds[2 * i + 1] = pf[i].rev; return k; }
+                return 0;
+            }
+            return -3;
+        }
+        ms = ms > 0 ? (at - rt_after(0)) / 1000000 : ms;               /* a spurious wake: what is left */
+        if (ms == 0) ms = 1;
     }
 }
 
@@ -4160,6 +4502,7 @@ int64_t lxllib_proc_fork(void) {
     }
     if (p == 0) {
         rt_main_tid = SYS(S_GETTID, 0, 0, 0);
+        rt_loop_pid = SYS(S_GETPID, 0, 0, 0);
         rt_worker_parent = parent;
         rt_worker_base = rt_live;
         if (rt_epfd >= 0) { SYS(S_CLOSE, rt_epfd, 0, 0); rt_epfd = -1; }
@@ -4227,7 +4570,7 @@ int64_t lxllib_worker_stop(void) {
    only) the same as stdout. out[0] is the pidfd (-1: none; LXL_NO_PIDFD=1 or an old kernel),
    out[1..3] the parent's ends of the pipes, non-blocking and in the epoll set (-1: none).
    Result: the pid, or -errno. */
-enum { S_SETPGID = 109, S_DUP2 = 33, S_ACCESS = 21, S_FCNTL = 72, S_PIPE2 = 293, S_PIDFD_OPEN = 434 };
+enum { S_SETPGID = 109, S_DUP2 = 33, S_ACCESS = 21, S_PIPE2 = 293, S_PIDFD_OPEN = 434 };
 static i64 rt_proc_hi(i64 fd) {                       /* a descriptor above 2 (the child dup2s onto 0 to 2) */
     if (fd < 0 || fd > 2) return fd;
     i64 n = SYS(S_FCNTL, fd, 1030, 3);               /* F_DUPFD_CLOEXEC */
@@ -4346,7 +4689,8 @@ int64_t lxllib_proc_spawn(const uint8_t* blob, int64_t argc, int64_t envc, int64
             uint64_t none = 0;
             SYS4(S_RT_SIGPROCMASK, 2, &none, 0, 8);
             struct k_sigaction sa = {0};
-            for (int s = 1; s <= 64; s++) if (s != 9 && s != 19) SYS4(S_RT_SIGACTION, s, &sa, 0, 8);
+            /* the watched signals (C's handled ones) to their default; ignored ones stay ignored */
+            for (int s = 1; s <= 64; s++) if (rt_sig_watched & K_SIG(s)) SYS4(S_RT_SIGACTION, s, &sa, 0, 8);
             i64 e = 0;
             if ((modes >> 13) & 1) e = SYS(S_SETPGID, 0, 0, 0);
             for (int i = 0; i < 3 && e >= 0; i++) if (cfd[i] >= 0) e = SYS(S_DUP2, cfd[i], i, 0);

@@ -1,6 +1,6 @@
 # lxa
 
-**OpenCode's way of working, in a 3.6 MB executable that runs in about 25 MB.**
+**OpenCode's way of working, in a 2.9 MB executable that runs in about 25 MB.**
 
 lxa is a terminal coding agent written in [Lexell](README.md). If you have used
 [OpenCode](https://opencode.ai), you already know how to use it: a full-screen session,
@@ -8,7 +8,10 @@ a prompt editor, subagents, pop-up pickers, sessions you can leave and come back
 lxa is built for running several agents at once: you can see what each one is doing and
 step into it, a `kill -9` loses nothing, and twenty subagents fit in under 100 MB.
 
-![lxa working through a four-step plan with DeepSeek V4.1 Flash: the first step has started three subagents, one per file, listed under the step and again under the prompt box, each with its own colour, what it is doing and for how long; the activity line reads "Step 1 of 4 · Waiting for 3 subagents"](lexell/docs/lxa/lxa-subagents.png)
+`lxa` opens on a new session: the LXA wordmark, a one-line reminder of the keys, and
+the prompt box. The welcome screen gives way to the transcript with the first prompt.
+
+![A new session: LXA in a cyan-to-pink block-letter aurora over a thin gradient rule, with the prompt box and the key hints below](lexell/docs/lxa/lxa-welcome.png)
 
 Agents built on Node.js or Electron use a few hundred megabytes before doing any work.
 People who run many of them at once end up buying RAM. lxa sets itself two limits:
@@ -18,12 +21,12 @@ running at once. The [measurements](#memory-measured) show it stays within both.
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lxa-summary-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lxa-summary-light.svg">
-  <img alt="lxa against OpenCode 2.4.4: a 3.6 MB executable against 266.8 MB (532.4 MB installed); 13.0 MB at start, 25.2 MB over a real DeepSeek session and 94.5 MB with 20 subagents, against OpenCode's 410 MB idle" src="lexell/docs/charts/lxa-summary-light.svg">
+  <img alt="lxa against OpenCode 2.4.4: a 2.9 MB executable against 266.8 MB (532.4 MB installed); 13.0 MB at start, 25.2 MB over a real DeepSeek session and 94.5 MB with 20 subagents, against OpenCode's 410 MB idle" src="lexell/docs/charts/lxa-summary-light.svg">
 </picture>
 
 | | lxa | OpenCode 2.4.4 |
 |---|---|---|
-| On disk | 3.6 MB, one executable | 266.8 MB executable, 532.4 MB installed |
+| On disk | 2.9 MB, one executable (2.8 MB with `--strip`) | 266.8 MB executable, 532.4 MB installed |
 | At start | 12.9 MB | about 410 MB, idle, before any prompt |
 | A real session with DeepSeek V4.1 Flash (10 prompts, 5 subagents at once) | 25.2 MB peak | |
 | 200 scripted turns, with compaction | levels off at 28–30 MB | |
@@ -35,7 +38,7 @@ lxa uses the system's OpenSSL, SQLite and zstd, which aren't counted here.
 
 ## A tour
 
-Every screenshot here is lxa at work on a small Python project, driven by DeepSeek V4.1
+Every screenshot here is lxa in a small Python project, driven by DeepSeek V4.1
 Flash. The cost of each session is in the bottom right corner; the most expensive one
 was two cents.
 
@@ -65,6 +68,8 @@ under the prompt box, each with a spinner in its own colour, what it is doing no
 for how long. Press Down to select one and Enter to open its view: its own history, its
 own queue, and a prompt whose messages go to that subagent. Esc takes you back. Delete
 or `/stop` stops it.
+
+![lxa working through a four-step plan with DeepSeek V4.1 Flash: the first step has started three subagents, one per file, listed under the step and again under the prompt box, each with its own colour, what it is doing and for how long; the activity line reads "Step 1 of 4 · Waiting for 3 subagents"](lexell/docs/lxa/lxa-subagents.png)
 
 ![The view of one subagent, review-ledger-store-py: the task it was given, a tally of the 8 files it has read, and "Thinking 12s · 502 words"; the tasks area still lists all three](lexell/docs/lxa/lxa-subagent-view.png)
 
@@ -262,7 +267,7 @@ own empty home directory, no model call and no prompt. A minute later its two pr
 is OpenCode at rest, before any work, so it is a floor, not a like-for-like session.
 
 The runtime gate also reads lxa's peak at the end of a scripted session with resumes
-and kills. It fails over 100 MB and warns over 50 MB; today it reads 25.9 MB.
+and kills. It fails over 100 MB and warns over 50 MB; today it reads 25.6 MB.
 
 ## Why it stays small
 
@@ -297,7 +302,7 @@ Build it with the Lexell compiler, from the repository's root:
 lexell/compiler/out/lxlc lexell/cmd/lxa.lxl -O -o lexell/cmd/out/lxa
 ```
 
-Copy [`lexell/cmd/lxa_config.sample.yaml`](lexell/cmd/lxa_config.sample.yaml) to
+Pass `--strip` to omit the symbol table (2.8 MB). Copy [`lexell/cmd/lxa_config.sample.yaml`](lexell/cmd/lxa_config.sample.yaml) to
 `~/.config/lxa/config.yaml` and set your providers and models, or start lxa and use
 `/connect`. A project's `.lxa/config.yaml` is merged over the user's. API keys are never
 stored in the config. Each one is read from an environment variable, or from a command

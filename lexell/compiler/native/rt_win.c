@@ -3159,6 +3159,7 @@ DLLIMP int WINAPI SetFilePointerEx(void* h, int64_t dist, int64_t* pos, uint32_t
 DLLIMP int WINAPI SetEndOfFile(void* h);
 DLLIMP int WINAPI GetFileAttributesExW(const uint16_t* p, int level, void* data);
 DLLIMP int WINAPI GetConsoleMode(void* h, uint32_t* mode);
+DLLIMP int WINAPI PeekNamedPipe(void* h, void* buf, uint32_t n, uint32_t* read, uint32_t* avail, void* ov);
 DLLIMP int WINAPI GetFileInformationByHandleEx(void* h, int cls, void* info, uint32_t n);
 DLLIMP int WINAPI SetCurrentDirectoryW(const uint16_t* p);
 DLLIMP int WINAPI SetConsoleMode(void* h, uint32_t mode);
@@ -4318,10 +4319,13 @@ static volatile int rt_sig_pending;                  /* bit (sig - 1) */
 static volatile int rt_sig_armed;
 static int rt_winch_w, rt_winch_h;
 
+static volatile uint64_t rt_sig_ignored;             /* task.ignore: these are dropped */
 static int WINAPI rt_sig_handler(uint32_t type) {
-    if (type == 0) { rt_sig_pending |= 1 << (2 - 1); return 1; }      /* CTRL_C_EVENT: SIGINT */
-    if (type == 1) { rt_sig_pending |= 1 << (15 - 1); return 1; }     /* CTRL_BREAK_EVENT: SIGTERM */
-    return 0;                                                        /* close, logoff, shutdown */
+    int sg = type == 0 ? 2 : type == 1 ? 15 : 0;      /* CTRL_C_EVENT: SIGINT, CTRL_BREAK_EVENT: SIGTERM */
+    if (!sg) return 0;                                /* close, logoff, shutdown */
+    if ((rt_sig_ignored >> (sg - 1)) & 1) return 1;   /* ignored: the event is dropped */
+    rt_sig_pending |= 1 << (sg - 1);
+    return 1;
 }
 static void rt_winch_size(int* w, int* h) {
     uint8_t info[22];
@@ -4342,30 +4346,158 @@ int64_t lxllib_sig_watch(int64_t mask) {
     }
     return 0;
 }
+/* Whether the console was resized since the last look (SIGWINCH, 28). */
+static bool rt_winch_changed(void) {
+    int cw = 0, ch = 0;
+    rt_winch_size(&cw, &ch);
+    if (cw == rt_winch_w && ch == rt_winch_h) return false;
+    rt_winch_w = cw;
+    rt_winch_h = ch;
+    return true;
+}
+/* A pending console signal (or SIGWINCH) taken from the bits, or 0. */
+static int rt_sig_take(int64_t mask) {
+    int hit = rt_sig_pending & (int)mask;
+    if (hit) {
+        int sg = __builtin_ctz((unsigned)hit) + 1;
+        rt_sig_pending &= ~(1 << (sg - 1));
+        return sg;
+    }
+    if ((mask & ((int64_t)1 << (28 - 1))) && rt_winch_changed()) return 28;
+    return 0;
+}
 int64_t lxllib_sig_wait(int64_t mask, const char* w) {
     rt_nopark(w);
     lxllib_sig_watch(mask);
     for (;;) {
-        int hit = rt_sig_pending & (int)mask;
-        if (hit) {
-            int sg = __builtin_ctz((unsigned)hit) + 1;
-            rt_sig_pending &= ~(1 << (sg - 1));
-            return sg;
-        }
-        if (mask & (1 << (28 - 1))) {                /* SIGWINCH: the console was resized */
-            int cw = 0, ch = 0;
-            rt_winch_size(&cw, &ch);
-            if (cw != rt_winch_w || ch != rt_winch_h) {
-                rt_winch_w = cw;
-                rt_winch_h = ch;
-                return 28;
-            }
-        }
+        int sg = rt_sig_take(mask);
+        if (sg) return sg;
         if (rt_cur->cancelled) return -1;
         if (rt_expired()) return -3;
         int64_t at = rt_after(50);                   /* a console event cannot wake a task */
         if (rt_cur->deadline < at) at = rt_cur->deadline;
         rt_park_until(true, at, w);
+    }
+}
+
+/* ---- ownership, dispositions and cancellable regions (design/signals.md).
+   Windows has no signals as such: Ctrl-C and Ctrl-Break are console events, SIGWINCH is sampled,
+   and the handler only records a signal for the task that waits on it. So an inbox (task.signals)
+   and watchSignals work; a cancellation binding (task.cancelOn) and a cancellable region cannot
+   cancel a park here, and the binding says so (ENOSYS) rather than never firing. */
+static uint64_t rt_sig_root_mask;                    /* signals task.cancelOn bound */
+static uint64_t rt_sig_inbox_mask;                   /* signals an inbox owns */
+
+int64_t lxllib_sig_root(int64_t mask) {
+    if (rt_sig_inbox_mask & (uint64_t)mask) return -16;      /* EBUSY: an inbox has it */
+    if (mask) return -38;                                    /* ENOSYS: no signal can cancel here */
+    return 0;
+}
+int64_t lxllib_sig_root_sig(void) { return 0; }              /* nothing cancels the root here */
+int64_t lxllib_sig_own(int64_t mask) {
+    if ((rt_sig_root_mask | rt_sig_inbox_mask) & (uint64_t)mask) return -16;
+    int64_t e = lxllib_sig_watch(mask);
+    if (e < 0) return e;
+    rt_sig_inbox_mask |= (uint64_t)mask;
+    return 0;
+}
+int64_t lxllib_sig_busy(int64_t mask) {
+    uint64_t b = (rt_sig_root_mask | rt_sig_inbox_mask) & (uint64_t)mask;
+    return b ? __builtin_ctzll(b) + 1 : 0;
+}
+int64_t lxllib_sig_busy_cancel(int64_t mask) {
+    uint64_t b = rt_sig_inbox_mask & (uint64_t)mask;
+    return b ? __builtin_ctzll(b) + 1 : 0;
+}
+/* A cancellable region: here no signal cancels it, so it never reports one. */
+void* lxllib_creg_enter(int64_t mask) { (void)mask; return 0; }
+int64_t lxllib_creg_leave(void* p) { (void)p; return 0; }
+/* task.checkpoint: there is no signalfd to read; the task's flag and deadline remain. */
+int64_t lxllib_checkpoint(void) { return rt_cur->cancelled ? 1 : rt_expired() ? 3 : 0; }
+int64_t lxllib_sig_try(int64_t mask) { (void)mask; return 0; }
+/* Stops watching s and gives it disposition h (0 default, 1 ignore). */
+int64_t lxllib_sig_disp(int64_t s, int64_t h) {
+    if (s < 1 || s > 64) return -22;
+    if (s == 9 || s == 19) return -22;
+    uint64_t b = (uint64_t)1 << (s - 1);
+    if (h) rt_sig_ignored |= b; else rt_sig_ignored &= ~b;
+    rt_sig_pending &= ~(int)b;
+    rt_sig_inbox_mask &= ~b;
+    rt_sig_root_mask &= ~b;
+    return 0;
+}
+/* task.disposition: Ignore (1) when task.ignore set it, else Default (0); a handler is C's. */
+int64_t lxllib_sig_query(int64_t s) {
+    if (s < 1 || s > 64) return -22;
+    return (rt_sig_ignored >> (s - 1)) & 1;
+}
+/* SIGTSTP has no default action here; the call is a no-op. */
+void lxllib_sig_stop_self(void) {}
+/* Flushes, then ends the program as 128 + s (a Windows process does not die of a signal). */
+__attribute__((noreturn)) void lxllib_sig_die(int64_t s) {
+    rt_flush();
+    rt_quit(128 + (int)s);
+}
+/* proc.afterFork and proc.prepareExec: fork and exec are not Windows calls, so nothing an
+   event loop shares survives into a child here; both are no-ops. */
+void lxllib_after_fork(void) {}
+void lxllib_sig_prepare_exec(void) {}
+
+/* io.poll: the descriptors of the poll set, the console signals of the inbox's mask, and the
+   time, without a signalfd (the console handler records and the wait samples). */
+static int rt_fd_ready(int64_t fd, int events) {
+    if (fd < 0 || fd >= RT_MAXFD || !rt_fds[fd].h) return 32;          /* POLLNVAL */
+    if (rt_fds[fd].kind == RT_FD_SOCK) {
+        rt_fdset rd, wr, ex;
+        memset(&rd, 0, sizeof rd); memset(&wr, 0, sizeof wr); memset(&ex, 0, sizeof ex);
+        if (events & 1) { rd.count = 1; rd.fds[0] = (SOCKET)rt_fds[fd].h; }
+        if (events & 4) { wr.count = 1; wr.fds[0] = (SOCKET)rt_fds[fd].h; }
+        ex.count = 1; ex.fds[0] = (SOCKET)rt_fds[fd].h;
+        rt_timeval tv = {0, 0};
+        if (select(0, &rd, &wr, &ex, &tv) <= 0) return 0;
+        int rev = 0;
+        if (ex.count > 0) rev |= 8;                                    /* POLLERR */
+        if (rd.count > 0) rev |= 1;                                    /* POLLIN */
+        if (wr.count > 0) rev |= 4;                                    /* POLLOUT */
+        return rev;
+    }
+    if (rt_fds[fd].kind == RT_FD_PIPE) {
+        int rev = 0;
+        if (events & 1) {
+            uint32_t avail = 0;
+            if (!PeekNamedPipe(rt_fds[fd].h, 0, 0, 0, &avail, 0)) rev |= 16;   /* POLLHUP: closed */
+            else if (avail > 0) rev |= 1;
+        }
+        if (events & 4) rev |= 4;
+        return rev;
+    }
+    return events & 5;                                                 /* a file: always ready */
+}
+int64_t lxllib_poll(int64_t* fds, int64_t n, int64_t ms, uint64_t sigmask, int64_t* sig, const char* w) {
+    rt_nopark(w);
+    *sig = 0;
+    if (n > 64) return -22;
+    lxllib_sig_watch((int64_t)sigmask);
+    int64_t at = ms >= 0 ? rt_after(ms) : RT_NEVER;
+    for (;;) {
+        if (rt_cur->cancelled) return -1;
+        if (rt_expired()) return -3;
+        int sg = rt_sig_take((int64_t)sigmask);
+        if (sg) { *sig = sg; return 0; }
+        int k = 0;
+        for (int64_t i = 0; i < n; i++) {
+            int rev = rt_fd_ready(fds[2 * i], (int)fds[2 * i + 1]);
+            fds[2 * i + 1] = rev;
+            if (rev) k++;
+        }
+        if (k > 0) return k;
+        if (ms == 0) return 0;
+        if (at != RT_NEVER && rt_after(0) >= at) return 0;
+        int64_t wake = rt_after(50);                 /* a console event cannot wake a task */
+        if (at != RT_NEVER && at < wake) wake = at;
+        int r = rt_park_until(true, wake, w);
+        if (r == 1) return -1;
+        if (r == 3 && rt_expired()) return -3;
     }
 }
 
