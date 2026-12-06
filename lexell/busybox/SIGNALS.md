@@ -98,16 +98,13 @@ if sig != 0 { resetTerm(&g); bb.killMyselfWithSig(sig) }   // sig_catcher
   trap (the C installed a handler); and a signal that arrives during a long
   compute stretch is recorded at the next safe point, not inside a handler
   (every blocking wait is a park, so no wait can miss it).
-- **The runtime's descriptors and a shell's fds.** The runtime opens its
-  epoll set and signalfd at the lowest free descriptor. A shell's scripts own
-  3, 4, 5 (`exec 3>f; exec 4<f`), and with stdout closed the epoll would take
-  fd 1 (`ash -c 'echo hi' >&-`: EINVAL where C has EBADF). ash_signals's
-  `installChildWatch` and hush's `installSighandlers` hold the low descriptors
-  while the first watch creates the runtime's, so they land at 101/102 (or the
-  lowest free above; the hold is capped below RLIMIT_NOFILE, which hush's
-  `ulimit -n 100` can lower). The runtime should still open its descriptors
-  above the caller's range itself; a script that uses fd 101/102 explicitly
-  would collide today.
+- **The runtime's descriptors and a shell's fds.** The runtime places its
+  epoll set, signalfd and eventfd above the caller's range (base
+  `min(4096, RLIMIT_NOFILE - 8)`, floor 3, via F_DUPFD_CLOEXEC; see
+  design/concurrency.md), so a script's 3, 4, 5 (`exec 3>f; exec 4<f`) and a
+  closed 0-2 stay the script's. The shells no longer hold low descriptors
+  open. With an extremely small RLIMIT_NOFILE (e.g. 8) the base is 3 and an
+  explicit fd 3 could still collide; that is the documented fallback.
 - **hush exits on a signal at the prompt, as the reference does.** The C's
   `show_prompt_and_get_stdin`, when `pending_set` is non-empty, sets
   `bb_got_signal = -1`; `check_and_run_traps` then zeroes it and the following
