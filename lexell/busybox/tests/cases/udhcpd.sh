@@ -1,30 +1,6 @@
-## udhcpd --help (no long help option: usage)
-bb udhcpd --help
-## udhcpd bad option
-bb udhcpd -X
-## udhcpd bad -a number
-bb udhcpd -f -a x
-## udhcpd bad -I address
-bb udhcpd -f -I 1.2.3.999
-## udhcpd missing config file: defaults, then the socket error
-bb udhcpd -f nope.conf
-## udhcpd bad start/end range in the config
-printf 'start 10.0.0.5\nend 10.0.0.1\n' > c.conf
-bb udhcpd -f c.conf
-## udhcpd config line with one token; unknown keywords are ignored; case-insensitive keywords
-printf 'start\nSTART 10.0.0.5\nEnd 10.0.0.6\nbogus 1\n' > c.conf
-bb udhcpd -f c.conf
-## udhcpd unparsable static_lease and option values reset to the defaults
-printf 'start 10.0.0.5\nend 10.0.0.6\nstatic_lease zz 10.0.0.5\noption dns nosuch\noption lease xx\n' > c.conf
-bb udhcpd -f c.conf
-## udhcpd unknown option name in the config is fatal
-printf 'start 10.0.0.5\nend 10.0.0.6\noption nosuch:1\n' > c.conf
-bb udhcpd -f c.conf
-## udhcpd malformed hex value for a numeric option is fatal
-printf 'start 10.0.0.5\nend 10.0.0.6\noption 0x99:zz\n' > c.conf
-bb udhcpd -f c.conf
-# ---------------------------------------------------------------------------
-# The cases below run a server in its own netns on v1 and a DHCP client on v0.
+# The netns cases below run a DHCP server in its own netns on v1 and an
+# AF_INET UDP client on v0, as root in a user and network namespace.
+cat > helpers.sh <<'EOF_H'
 mkcli() {
 cat > cli.py <<'EOF_CLI'
 import socket,struct,sys,time
@@ -158,7 +134,7 @@ ip link set lo up
 for i in \$(seq 200); do ip link show v1 >/dev/null 2>&1 && break; sleep 0.05; done
 ip link set v1 up
 ip addr add 10.9.0.1/24 dev v1
-exec $BB_LINKS/udhcpd -f $* $1
+exec "\$BB_LINKS/udhcpd" -f $* $1
 EOF_SI
     ip link set lo up
     ip link add v0 address 02:00:00:00:00:01 type veth peer name v1 address 02:00:00:00:00:02
@@ -184,11 +160,42 @@ stopserver() {
     wait $SP 2>/dev/null
     echo "=== server"; cat srv.err
     echo "=== leases"; showleases
+    rm -f leases
 }
 runcli() { timeout 20 python3 cli.py "$@"; }
+EOF_H
+netcase() {
+    printf '. ./helpers.sh\n%s\n' "$1" > t_inner.sh
+    unshare -rn bash t_inner.sh
+}
 
-## udhcpd discover/offer/request/ack, renew, inform, release; options, siaddr, sname, boot_file [timeout=30]
-mkcli
+## udhcpd --help (no long help option: usage)
+bb udhcpd --help
+## udhcpd bad option
+bb udhcpd -X
+## udhcpd bad -a number
+bb udhcpd -f -a x
+## udhcpd bad -I address
+bb udhcpd -f -I 1.2.3.999
+## udhcpd missing config file: defaults, then the socket error
+bb udhcpd -f nope.conf
+## udhcpd bad start/end range in the config
+printf 'start 10.0.0.5\nend 10.0.0.1\n' > c.conf
+bb udhcpd -f c.conf
+## udhcpd config line with one token; unknown keywords are ignored; case-insensitive keywords
+printf 'start\nSTART 10.0.0.5\nEnd 10.0.0.6\nbogus 1\n' > c.conf
+bb udhcpd -f c.conf
+## udhcpd unparsable static_lease and option values reset to the defaults
+printf 'start 10.0.0.5\nend 10.0.0.6\nstatic_lease zz 10.0.0.5\noption dns nosuch\noption lease xx\n' > c.conf
+bb udhcpd -f c.conf
+## udhcpd unknown option name in the config is fatal
+printf 'start 10.0.0.5\nend 10.0.0.6\noption nosuch:1\n' > c.conf
+bb udhcpd -f c.conf
+## udhcpd malformed hex value for a numeric option is fatal
+printf 'start 10.0.0.5\nend 10.0.0.6\noption 0x99:zz\n' > c.conf
+bb udhcpd -f c.conf
+
+## udhcpd discover/offer/request/ack, renew, inform, release; options, siaddr, sname, boot_file [timeout=40]
 cat > c.conf <<'EOF_C'
 start 10.9.0.10
 end 10.9.0.20
@@ -204,12 +211,12 @@ sname servername
 boot_file pxelinux.0
 siaddr 10.9.0.5
 EOF_C
+netcase 'mkcli
 startserver c.conf -v -a 0
 runcli basic; echo rc=$?
 sleep 0.2
-stopserver
-## udhcpd static lease (and its hostname), and a BOOTP client [timeout=30]
-mkcli
+stopserver'
+## udhcpd static lease (and its hostname), and a BOOTP client [timeout=40]
 cat > c.conf <<'EOF_C'
 start 10.9.0.10
 end 10.9.0.12
@@ -220,12 +227,12 @@ static_lease 02:00:00:00:00:01 10.9.0.50 statichost
 option subnet 255.255.255.0
 option hostname confighost
 EOF_C
+netcase 'mkcli
 startserver c.conf -v -a 0
 runcli static; echo rc=$?
 sleep 0.2
-stopserver
-## udhcpd BOOTP client without a static lease gets nothing [timeout=30]
-mkcli
+stopserver'
+## udhcpd BOOTP client without a static lease gets nothing [timeout=40]
 cat > c.conf <<'EOF_C'
 start 10.9.0.10
 end 10.9.0.12
@@ -234,12 +241,12 @@ lease_file leases
 pidfile udhcpd.pid
 static_lease 02:00:00:00:00:01 10.9.0.50 statichost
 EOF_C
+netcase 'mkcli
 startserver c.conf -v -a 0
 runcli bootp; echo rc=$?
 sleep 0.2
-stopserver
-## udhcpd requested IP in range is offered; a wrong IP is NAKed; INIT-REBOOT works [timeout=30]
-mkcli
+stopserver'
+## udhcpd requested IP in range is offered; a wrong IP is NAKed; INIT-REBOOT works [timeout=40]
 cat > c.conf <<'EOF_C'
 start 10.9.0.10
 end 10.9.0.12
@@ -248,12 +255,12 @@ lease_file leases
 pidfile udhcpd.pid
 option subnet 255.255.255.0
 EOF_C
+netcase 'mkcli
 startserver c.conf -v -a 0
 runcli requested; echo rc=$?
 sleep 0.2
-stopserver
-## udhcpd DECLINE marks the address unavailable [timeout=30]
-mkcli
+stopserver'
+## udhcpd DECLINE marks the address unavailable [timeout=40]
 cat > c.conf <<'EOF_C'
 start 10.9.0.10
 end 10.9.0.12
@@ -262,12 +269,12 @@ lease_file leases
 pidfile udhcpd.pid
 option subnet 255.255.255.0
 EOF_C
+netcase 'mkcli
 startserver c.conf -v -a 0
 runcli decline; echo rc=$?
 sleep 0.2
-stopserver
-## udhcpd RELEASE frees the address for the next client [timeout=40]
-mkcli
+stopserver'
+## udhcpd RELEASE frees the address for the next client [timeout=50]
 cat > c.conf <<'EOF_C'
 start 10.9.0.10
 end 10.9.0.10
@@ -276,12 +283,12 @@ lease_file leases
 pidfile udhcpd.pid
 option subnet 255.255.255.0
 EOF_C
+netcase 'mkcli
 startserver c.conf -v -a 0
 runcli release; echo rc=$?
 sleep 0.2
-stopserver
-## udhcpd no free IP addresses: the offer is abandoned [timeout=30]
-mkcli
+stopserver'
+## udhcpd no free IP addresses: the offer is abandoned [timeout=40]
 cat > c.conf <<'EOF_C'
 start 10.9.0.10
 end 10.9.0.10
@@ -290,12 +297,12 @@ lease_file leases
 pidfile udhcpd.pid
 option subnet 255.255.255.0
 EOF_C
+netcase 'mkcli
 startserver c.conf -v -a 0
 runcli full; echo rc=$?
 sleep 0.2
-stopserver
-## udhcpd a renewal from an unknown client is not answered [timeout=30]
-mkcli
+stopserver'
+## udhcpd a renewal from an unknown client is not answered [timeout=40]
 cat > c.conf <<'EOF_C'
 start 10.9.0.10
 end 10.9.0.12
@@ -303,12 +310,12 @@ interface v1
 lease_file leases
 pidfile udhcpd.pid
 EOF_C
+netcase 'mkcli
 startserver c.conf -v -a 0
 runcli renew-only; echo rc=$?
 sleep 0.2
-stopserver
-## udhcpd reads its lease file, SIGUSR1 rewrites it, SIGTERM writes it and exits [timeout=30]
-mkcli
+stopserver'
+## udhcpd reads its lease file, SIGUSR1 rewrites it, SIGTERM writes it and exits [timeout=40]
 mkleases 0 020000000000aa,10.9.0.11,loadedA,600 020000000000bb,10.9.0.99,outside,700 020000000000cc,10.9.0.50,staticconf,800 020000000000dd,10.9.0.12,expired,0
 cat > c.conf <<'EOF_C'
 start 10.9.0.10
@@ -319,6 +326,7 @@ pidfile udhcpd.pid
 static_lease 02:00:00:00:00:01 10.9.0.50 statichost
 option subnet 255.255.255.0
 EOF_C
+netcase 'mkcli
 startserver c.conf -v -a 0
 runcli static; echo rc=$?
 sleep 0.2
@@ -327,8 +335,8 @@ kill -TERM $SP; sleep 0.2
 wait $SP; echo "server rc=$?"
 echo "=== server"; cat srv.err
 echo "=== leases"; showleases
-## udhcpd a lease file written more than 12 hours ago is ignored [timeout=30]
-mkcli
+rm -f leases'
+## udhcpd a lease file written more than 12 hours ago is ignored [timeout=40]
 mkleases 50000 020000000000aa,10.9.0.11,oldlease,600
 cat > c.conf <<'EOF_C'
 start 10.9.0.10
@@ -337,12 +345,12 @@ interface v1
 lease_file leases
 pidfile udhcpd.pid
 EOF_C
+netcase 'mkcli
 startserver c.conf -v -a 0
 runcli full; echo rc=$?
 sleep 0.2
-stopserver
-## udhcpd auto_time writes the lease file with no traffic [timeout=30]
-mkcli
+stopserver'
+## udhcpd auto_time writes the lease file with no traffic [timeout=40]
 cat > c.conf <<'EOF_C'
 start 10.9.0.10
 end 10.9.0.12
@@ -351,12 +359,12 @@ lease_file leases
 pidfile udhcpd.pid
 auto_time 1
 EOF_C
+netcase 'mkcli
 startserver c.conf -v -a 0
 sleep 1.5
 ls leases
-stopserver
-## udhcpd notify_file runs with the lease file after a write [timeout=30]
-mkcli
+stopserver'
+## udhcpd notify_file runs with the lease file after a write [timeout=40]
 cat > notify.sh <<'EOF_N'
 #!/bin/sh
 echo "notify $1" >> notify.log
@@ -371,14 +379,14 @@ pidfile udhcpd.pid
 notify_file ./notify.sh
 option subnet 255.255.255.0
 EOF_C
+netcase 'mkcli
 startserver c.conf -v -a 0
 runcli full; echo rc=$?
 sleep 0.2
 kill -USR1 $SP; sleep 0.3
 stopserver
-cat notify.log
-## udhcpd -I sets the server identifier; no address on the server interface [timeout=30]
-mkcli
+cat notify.log'
+## udhcpd -I sets the server identifier; no address on the server interface [timeout=40]
 cat > c.conf <<'EOF_C'
 start 10.9.0.10
 end 10.9.0.12
@@ -387,12 +395,12 @@ lease_file leases
 pidfile udhcpd.pid
 option subnet 255.255.255.0
 EOF_C
+netcase 'mkcli
 startserver c.conf -v -a 0 -I 10.9.0.77
 runcli full; echo rc=$?
 sleep 0.2
-stopserver
-## udhcpd config option types: strings, numbers, pairs, static routes, search, numeric hex [timeout=30]
-mkcli
+stopserver'
+## udhcpd config option types: strings, numbers, pairs, static routes, search, numeric hex [timeout=40]
 cat > c.conf <<'EOF_C'
 start 10.9.0.10
 end 10.9.0.12
@@ -410,12 +418,12 @@ option 0x9a:"quoted value"
 option broadcast 10.9.0.255
 option wins 10.9.0.60 10.9.0.61
 EOF_C
+netcase 'mkcli
 startserver c.conf -v -a 0
 runcli full; echo rc=$?
 sleep 0.2
-stopserver
-## udhcpd unknown option value is skipped but the line is not fatal [timeout=30]
-mkcli
+stopserver'
+## udhcpd an option value that does not parse is skipped but the line is not fatal [timeout=40]
 cat > c.conf <<'EOF_C'
 start 10.9.0.10
 end 10.9.0.12
@@ -425,10 +433,11 @@ pidfile udhcpd.pid
 option dns not-an-ip
 option subnet 255.255.255.0
 EOF_C
+netcase 'mkcli
 startserver c.conf -v -a 0
 runcli full; echo rc=$?
 sleep 0.2
-stopserver
+stopserver'
 ## udhcpd -vv packet dump (skipped: the dump prints the random transaction id) [skip]
 ## udhcpd without -f daemonizes (skipped: the daemon calls setsid and outlives the case process group) [skip]
 ## udhcpd -S logs to syslog (skipped: the case has no syslog socket to observe, on either side) [skip]
