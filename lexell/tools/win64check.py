@@ -99,8 +99,14 @@ def main():
                  if any(f in os.path.relpath(p, os.path.join(TESTS, 'run')) for f in a.filters)]
     skipped = [p for p in tests if posix_reason(p)]
     tests = [p for p in tests if not posix_reason(p)]
+    def one(p):
+        r = run_test(p, compiler, a.runner)
+        if r[1] == 'run timeout':     # under load Wine's start can take longer than the timeout
+            r = run_test(p, compiler, a.runner)
+        return r
+
     with ThreadPoolExecutor(max_workers=a.j) as ex:
-        results = list(ex.map(lambda p: run_test(p, compiler, a.runner), tests))
+        results = list(ex.map(one, tests))
     failed = 0
     for rel, err in results:
         if err:

@@ -12,6 +12,12 @@
 #        fifth of a CPU and a test that measures time fails for want of a scheduler slot. Each
 #        test runs its four programs at once (tests/run_native.py), so a test that waits on a
 #        timeout costs its longest run, not four of them.
+#        The Windows x64 steps are added when wine and x86_64-w64-mingw32-gcc are installed, in
+#        the same budget: quick adds the conformance suite as PE32+ programs under Wine (6 s on
+#        8 workers, measured 2026-12-06) and full adds the library suite (run_win.py, minutes:
+#        its known gaps include tests that wait for a run timeout). The checked-in rtx_win.lxl is
+#        used as it is: the seed step's fixed point covers the C side, and gen_rtx_win.py is a
+#        separate check (the CI win64 job's).
 # full:  quick, then the red-team harnesses (rounds 1-5) and the task, net, url, http and http
 #        server library tests under ASan+UBSan, the helper-pool and net tests under TSan, then
 #        the native backend on the red-team corpora and on generated value-record and array-loop
@@ -34,6 +40,9 @@ R=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$R"
 J=$(nproc 2>/dev/null || echo 4)
 J8=$(( J / 2 > 0 ? J / 2 : 1 ))
+# the Windows x64 suites need Wine and the runtime's cross compiler
+win64=0
+if command -v wine >/dev/null 2>&1 && command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then win64=1; fi
 if [ "$tier" = live ]; then
   steps=(
     "lib (live)|python3 lexell/lib/run_tests.py --live -j 8"
@@ -54,6 +63,11 @@ else
     "native lib epoll|LXL_URING=0 LXL_CACHE=1 python3 lexell/tests/run_native.py --lib -j 2"
     "native selfbuild|bash lexell/tools/native_selfbuild.sh"
   )
+  if [ "$win64" = 1 ]; then
+    steps+=(
+      "win64 conformance|python3 lexell/tools/win64check.py -j $J8"
+    )
+  fi
 fi
 if [ "$tier" = full ]; then
   steps+=(
@@ -72,6 +86,11 @@ if [ "$tier" = full ]; then
     "http server gen|python3 lexell/tests/httpsrvgen.py -n 5000"
     "regex vs Go|python3 lexell/tests/regexgen.py --fast"
   )
+  if [ "$win64" = 1 ]; then
+    steps+=(
+      "win64 lib|python3 lexell/tests/run_win.py -j $J8"
+    )
+  fi
 fi
 log=$(mktemp -d); status=0; summary=(); t0=$SECONDS
 # The steps after the seed run at once: they read the compiler the seed step builds and otherwise
