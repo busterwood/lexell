@@ -1,0 +1,284 @@
+// rx: a port of miscutils/rx.c.
+// applet: rx
+//
+// Copyright:     Copyright (C) 2001, Hewlett-Packard Company
+// Author:        Christopher Hoover <ch@hpl.hp.com>
+// Description:   xmodem functionality for uploading of kernels and the like
+//
+// Receive a file using the XMODEM protocol on stdin, writing the bytes to
+// stdout as the protocol answers. The C arms alarm(timeout) around every
+// read so SIGALRM interrupts it; here the wait is io.poll with the same
+// timeout (see the SIGNALS note at readByte).
+
+import "../libbb/bb"
+import "../libbb/cstdio"
+import "../libbb/sys"
+import "../libbb/sys_util"
+import "../libbb/xio"
+import "io"
+
+const SOH: int = 0x01
+const STX: int = 0x02
+const EOT: int = 0x04
+const ACK: int = 0x06
+const NAK: int = 0x15
+const BS: int = 0x08
+const PAD: int = 0x1A
+
+const TIMEOUT: int = 1
+const TIMEOUT_LONG: int = 10
+const MAXERRORS: int = 10
+
+const TCFLSH: int = 0x540B      // ioctl request of tcflush
+
+// Read one byte from stdin, waiting up to timeout seconds; -1 at EOF, an
+// error, or when the wait times out.
+// SIGNALS: the C does signal_no_SA_RESTART_empty_mask(SIGALRM, no-op) and
+// alarm(timeout), so read() returns EINTR. Here io.poll's timeout plays the
+// alarm and the read cannot block.
+fn readByte(timeout: int): int {
+    var fds = [io.pollFd(0, io.POLLIN)]
+    match io.poll(mut &fds, timeout * 1000, 0) {
+        Ok(p) {
+            if p.ready <= 0 { return -1 }
+        }
+        Err(_) { return -1 }
+    }
+    var b: []byte = array(1, byte(0))
+    let n = sys.safeRead(0, mut &b, 1)
+    if n == 1 { return int(b[0]) }
+    return -1
+}
+
+fn writeByte(v: int) {
+    var b: []byte = [byte(v & 0xFF)]
+    sys.fullWrite(1, &b, 1)
+}
+
+// a "%x"-style field of a small unsigned value
+fn fmtX(fmt: &str, v: int): str {
+    let u = v & 0xFFFFFFFF
+    let sv = if u >= 0x80000000 { u - 0x100000000 } else { u }
+    return cstdio.fmtI(fmt, sv)
+}
+
+fn giveUp() {
+    // 5 CAN followed by 5 BS. Don't try too hard...
+    var seq: []byte = [0x18, 0x18, 0x18, 0x18, 0x18, 0x08, 0x08, 0x08, 0x08, 0x08]
+    sys.safeWrite(1, &seq, 10)
+}
+
+type Rx = record {
+    buf: []byte
+    blockLength: int
+    errors: int
+    wantBlockNo: int
+    length: int
+    doCrc: bool
+    reply: int
+    timeout: int
+}
+
+// The error:/timeout: label: count the error and answer; after MAXERRORS give
+// up, except that a CRC-mode give-up first asks again without CRC (the C's
+// goto timeout re-enters the same block once).
+fn handleError(r: mut &Rx): bool {
+    r.blockLength = 0
+    r.errors += 1
+    if r.errors == MAXERRORS {
+        if r.reply == int('C') {
+            r.reply = NAK
+            r.errors = 0
+            r.doCrc = false
+            return handleError(mut &r)
+        }
+        bb.errorMsg("too many errors; giving up")
+        giveUp()
+        return false
+    }
+    sys.ioctlInt(0, TCFLSH, 0)          // flush pending input
+    writeByte(r.reply)
+    return true
+}
+
+fn receive(fileFd: int): int {
+    var r = Rx{buf: array(1024, byte(0)), blockLength: 0, errors: 0, wantBlockNo: 1,
+        length: 0, doCrc: true, reply: int('C'), timeout: TIMEOUT_LONG}
+
+    // Flush pending input
+    sys.ioctlInt(0, TCFLSH, 0)
+
+    // Ask for CRC; if we get errors, we will go with checksum
+    writeByte(r.reply)
+
+    while true {
+        let blockBegin = readByte(r.timeout)
+        if blockBegin < 0 {
+            if !handleError(mut &r) { return -1 }
+            continue
+        }
+
+        // If last block, remove padding
+        if blockBegin == EOT {
+            // Data blocks can be padded with ^Z characters;
+            // this code tries to detect and remove them
+            if r.blockLength >= 3 &&
+                int(r.buf[r.blockLength - 1]) == PAD &&
+                int(r.buf[r.blockLength - 2]) == PAD &&
+                int(r.buf[r.blockLength - 3]) == PAD {
+                while r.blockLength > 0 && int(r.buf[r.blockLength - 1]) == PAD {
+                    r.blockLength -= 1
+                }
+            }
+        }
+
+        // Write previously received block
+        if sys.fullWrite(fileFd, &r.buf[0..r.blockLength], r.blockLength) != r.blockLength {
+            bb.perrorMsg("write error")
+            giveUp()
+            return -1
+        }
+
+        r.timeout = TIMEOUT
+        r.reply = NAK
+
+        if blockBegin != SOH && blockBegin != STX {
+            if blockBegin == EOT {
+                r.reply = ACK
+                writeByte(r.reply)
+                return r.length
+            }
+            if !handleError(mut &r) { return -1 }
+            continue
+        }
+
+        // Block no
+        let blockNo = readByte(TIMEOUT)
+        if blockNo < 0 {
+            if !handleError(mut &r) { return -1 }
+            continue
+        }
+
+        // Block no, in one's complement form
+        let blockNoOnesCompl = readByte(TIMEOUT)
+        if blockNoOnesCompl < 0 {
+            if !handleError(mut &r) { return -1 }
+            continue
+        }
+
+        if blockNo != 255 - blockNoOnesCompl {
+            bb.errorMsg("bad block ones compl")
+            if !handleError(mut &r) { return -1 }
+            continue
+        }
+
+        r.blockLength = if blockBegin == SOH { 128 } else { 1024 }
+
+        var readErr = false
+        for i in 0..r.blockLength {
+            let cc = readByte(TIMEOUT)
+            if cc < 0 { readErr = true; break }
+            r.buf[i] = byte(cc)
+        }
+        if readErr {
+            if !handleError(mut &r) { return -1 }
+            continue
+        }
+
+        var cksumOrCrc = readByte(TIMEOUT)
+        if cksumOrCrc < 0 {
+            if !handleError(mut &r) { return -1 }
+            continue
+        }
+        if r.doCrc {
+            let c2 = readByte(TIMEOUT)
+            if c2 < 0 {
+                if !handleError(mut &r) { return -1 }
+                continue
+            }
+            cksumOrCrc = (cksumOrCrc << 8) | c2
+        }
+
+        if blockNo == ((r.wantBlockNo - 1) & 0xff) {
+            // a repeat of the last block is ok, just ignore it;
+            // this also ignores the initial block 0 which is meta data
+            r.blockLength = 0
+            r.errors = 0
+            r.reply = ACK
+            writeByte(r.reply)
+            continue
+        }
+        if blockNo != (r.wantBlockNo & 0xff) {
+            bb.errorMsg("unexpected block no, 0x" + fmtX("%08x", blockNo)
+                + ", expecting 0x" + fmtX("%08x", r.wantBlockNo))
+            if !handleError(mut &r) { return -1 }
+            continue
+        }
+
+        var expected = 0
+        if r.doCrc {
+            for i in 0..r.blockLength {
+                expected = (expected ^ (int(r.buf[i]) << 8)) & 0xFFFF
+                for j in 0..8 {
+                    if expected & 0x8000 != 0 {
+                        expected = ((expected << 1) ^ 0x1021) & 0xFFFF
+                    } else {
+                        expected = (expected << 1) & 0xFFFF
+                    }
+                }
+            }
+            expected = expected & 0xFFFF
+        } else {
+            for i in 0..r.blockLength {
+                expected = (expected + int(r.buf[i])) & 0xFF
+            }
+            expected = expected & 0xFF
+        }
+        if cksumOrCrc != expected {
+            if r.doCrc {
+                bb.errorMsg("crc error, expected 0x" + fmtX("%04x", expected)
+                    + ", got 0x" + fmtX("%04x", cksumOrCrc))
+            } else {
+                bb.errorMsg("checksum error, expected 0x" + fmtX("%02x", expected)
+                    + ", got 0x" + fmtX("%02x", cksumOrCrc))
+            }
+            if !handleError(mut &r) { return -1 }
+            continue
+        }
+
+        r.wantBlockNo += 1
+        r.length += r.blockLength
+
+        // next:
+        r.errors = 0
+        r.reply = ACK
+        writeByte(r.reply)
+    }
+}
+
+pub fn main(argv: []str): int {
+    // single_argv: exactly one operand, and no options are parsed
+    if len(argv) < 2 || len(argv) > 2 { bb.showUsage() }
+    let fileFd = xio.xopen(argv[1], sys.O_RDWR | sys.O_CREAT | sys.O_TRUNC)
+
+    var tty: []byte = array(60, byte(0))
+    let termiosErr = sys.tcgetattr(0, mut &tty)
+    var orig: []byte = array(60, byte(0))
+    if termiosErr == 0 {
+        orig = tty.clone()
+        sys_util.cfmakeraw(mut &tty)
+        sys.tcsetattr(0, sys_util.TCSAFLUSH, &tty)
+    }
+
+    // SIGNALS: the C installs an empty SIGALRM handler without SA_RESTART;
+    // readByte waits with io.poll instead, so nothing to install here.
+
+    let n = receive(fileFd)
+
+    if termiosErr == 0 {
+        sys.tcsetattr(0, sys_util.TCSAFLUSH, &orig)
+    }
+    sys.close(fileFd)
+    // fflush_stdout_and_exit(n >= 0): the C exits 1 on success and 0 on failure
+    return if n >= 0 { 1 } else { 0 }
+}

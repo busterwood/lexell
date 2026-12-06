@@ -184,6 +184,7 @@
 | nsenter | util-linux/nsenter.c | - | 23/23 |  |
 | nslookup | networking/nslookup.c | n/a | 82/82 |  |
 | od | coreutils/od.c | 22/22 | 65/65 |  |
+| partprobe | miscutils/partprobe.c | no upstream tests | 10/10 (argument handling and the BLKRRPART error paths on files, directories and /dev/null; a user namespace has no block device to rescan) | n/a |
 | paste | coreutils/paste.c | 7/7 | 32/32 |  |
 | patch | editors/patch.c | 14/14 | 87/87 (1 skipped: the reference segfaults on -p-1) | 1/1 |
 | pgrep | procps/pgrep.c |  | 51/51 |  |
@@ -223,6 +224,7 @@
 | run-parts | debianutils/run_parts.c | - | 33/33 |  |
 | runsv | runit/runsv.c | no upstream tests | 33/33 |  |
 | runsvdir | runit/runsvdir.c | no upstream tests | 14/14 |  |
+| rx | miscutils/rx.c | 1/1 | 21/21 (canned XMODEM frames on stdin: SOH/STX blocks, EOT, padding, repeats, block 0, bad complement/number/CRC, truncation, the ten-error give-up; the checksum fallback needs a sender that stops answering, which a canned stream cannot produce) | n/a |
 | script | util-linux/script.c | - | 35/35 | 7/7 |
 | scriptreplay | util-linux/scriptreplay.c | - | 21/21 |  |
 | sed | editors/sed.c | 93/96 (the 3 failures are known bugs and fail in the reference too) | 250/250 | 4/4 |
