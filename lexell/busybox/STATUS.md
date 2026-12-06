@@ -208,7 +208,7 @@
 | rdev | util-linux/rdev.c | no upstream tests | 4/4 + 1 skipped (the success path needs a block node whose st_rdev matches "/", and an unprivileged user namespace cannot mknod device nodes - CAP_MKNOD is checked in the initial namespace; cases cover the failure path, an empty /dev, operands and --help) | n/a |
 | readahead | miscutils/readahead.c | - | 13/13 | - |
 | readlink | coreutils/readlink.c | 6/6 | 26/26 |  |
-| readprofile | util-linux/readprofile.c | - | 30/30 (synthetic profile + System.map fixtures; -M/-r only reach the hardcoded /proc/profile error path here) |  |
+| readprofile | util-linux/readprofile.c | - | 30/30 (synthetic profile + System.map fixtures; -M/-r only reach the hardcoded /proc/profile error path here; a zero sampling step or a profile shorter than one word is C undefined behaviour and is not covered) |  |
 | realpath | coreutils/realpath.c | 10/10 | 19/19 |  |
 | reformime | mailutils/reformime.c | no upstream tests | 14/14 (a file name with a slash in a part aborts the C: not reproduced, not tested) | n/a |
 | remove-shell | loginutils/add-remove-shell.c | no upstream tests | 13/13 + 1 skipped (same) | n/a |
@@ -221,8 +221,8 @@
 | rpm | archival/rpm.c | none upstream | 45/45 | |
 | rpm2cpio | archival/rpm.c | none upstream | 16/16 | |
 | run-init | util-linux/switch_root.c | no upstream tests | 24/24 (unshare -rm chroots for the /init and root-fs checks; -n needs no PID 1; -d drops capabilities in a user namespace, where the usermodehelper sysctls and the bounding set are per-namespace; one unshare -rmpf PID-1 case executes NEW_INIT with its arguments) | n/a |
-| runlevel | miscutils/runlevel.c | - | 16/16 (utmp fixtures; the default /var/run/utmp case runs in unshare -rm with a private /run) |  |
 | run-parts | debianutils/run_parts.c | - | 33/33 |  |
+| runlevel | miscutils/runlevel.c | - | 16/16 (utmp fixtures; the default /var/run/utmp case runs in unshare -rm with a private /run) |  |
 | runsv | runit/runsv.c | no upstream tests | 33/33 |  |
 | runsvdir | runit/runsvdir.c | no upstream tests | 14/14 |  |
 | rx | miscutils/rx.c | 1/1 | 21/21 (canned XMODEM frames on stdin: SOH/STX blocks, EOT, padding, repeats, block 0, bad complement/number/CRC, truncation, the ten-error give-up; the checksum fallback needs a sender that stops answering, which a canned stream cannot produce) | n/a |
