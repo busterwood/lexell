@@ -35,9 +35,16 @@ lxa uses the system's OpenSSL, SQLite and zstd, which aren't counted here.
 
 ## A tour
 
-Every screenshot here is lxa at work on a small Python project, driven by DeepSeek V4.1
+Every screenshot here is lxa in a small Python project, driven by DeepSeek V4.1
 Flash. The cost of each session is in the bottom right corner; the most expensive one
 was two cents.
+
+### Start a session
+
+`lxa` opens on a new session: the LXA wordmark, a one-line reminder of the keys, and
+the prompt box. The welcome screen gives way to the transcript with the first prompt.
+
+![A new session: LXA in a cyan-to-pink block-letter aurora over a thin gradient rule, with the prompt box and the key hints below](lexell/docs/lxa/lxa-welcome.png)
 
 ### See what it did, not every token of it
 
