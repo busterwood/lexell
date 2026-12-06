@@ -158,6 +158,7 @@
 | mkswap | util-linux/mkswap.c | no upstream tests | 30/30 (UUID zeroed in the image before comparing) |  |
 | mktemp | coreutils/mktemp.c | n/a | 32/32 |  |
 | more | util-linux/more.c | - | 21/21 | 69/69 + 3 new signal cases (3/3 on bb/p) |
+| mount | util-linux/mount.c, libbb/match_fstype.c, libbb/match_fsopts.c, libbb/simplify_path.c | skipped (mount.tests needs root and loop devices; the reference skips too) | 32/32 (unshare -rm: private /proc tables and fstab fixtures, bind/rbind/move, remount via /proc/mounts, -a/-O/-t, CIFS/NFS failures; /etc/mtab code is not built, FEATURE_MTAB_SUPPORT is off; loop device setup is not ported: a regular file source goes to mount(2) as is) |  |
 | mountpoint | util-linux/mountpoint.c | - | 24/24 |  |
 | mpstat | procps/mpstat.c |  | 36/36 |  |
 | mv | coreutils/mv.c | 14/14 | 67/67 | 5/5 |
@@ -180,6 +181,7 @@
 | ping | networking/ping.c | n/a | 95/95 | n/a |
 | ping6 | networking/ping.c | n/a | (shared with ping) | n/a |
 | pipe_progress | debianutils/pipe_progress.c | - | 10/10 |  |
+| pivot_root | util-linux/pivot_root.c | no upstream tests | 7/7 (errors, plus a real pivot_root in a mount namespace) |  |
 | pkill | procps/pgrep.c |  | 37/37 |  |
 | pmap | procps/pmap.c |  | 19/19 |  |
 | popmaildir | mailutils/popmaildir.c | no upstream tests | 14/14 | 4/4 (prompts, ctrl-c, end of file) |
@@ -238,6 +240,7 @@
 | svc | runit/sv.c | no upstream tests | 9/9 |  |
 | svlogd | runit/svlogd.c | no upstream tests | 54/54 |  |
 | svok | runit/sv.c | no upstream tests | 9/9 |  |
+| switch_root | util-linux/switch_root.c | no upstream tests | 9/9 (unshare -rmpf with the applet as PID 1: a real switch to a tmpfs root with a fake init, and the usage, /init and ramfs/tmpfs error paths) |  |
 | sync | coreutils/sync.c | n/a | 24/24 |  |
 | sysctl | procps/sysctl.c |  | 56/56 |  |
 | syslogd | sysklogd/syslogd.c | no upstream tests | 36/36 | n/a |
@@ -269,6 +272,7 @@
 | tunctl | networking/tunctl.c | - | 21/21 | - |
 | udhcpc | networking/udhcp/dhcpc.c, networking/udhcp/common.lxl | no upstream tests | 38/38 + 2 skipped (-b: the daemon outlives the case process group; -vv: the packet dump prints the random xid) | - |
 | udpsvd | networking/tcpsvd.c | no upstream tests | in tcpsvd cases |  |
+| umount | util-linux/umount.c | no upstream tests | 20/20 (private /proc tables, -r busy, -l, -f, -d on a non-loop device; no /etc/mtab erasing: FEATURE_MTAB_SUPPORT is off) |  |
 | uname | coreutils/uname.c |  | 27/27 |  |
 | unexpand | coreutils/expand.c | 24/24 |  |  |
 | uniq | coreutils/uniq.c | 14/14 | 38/38 |  |
