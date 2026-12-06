@@ -91,21 +91,14 @@ do. The one flaky test (`http_tls`) passes serially three times in three and fai
 suite's six-way load, at its redirect step, where the client races the in-process server's
 accept.
 
-The library's 81 skips are the 65 of the pre-merge run (28 `// posix:`, live services, a
-missing DLL) plus 16 tests main added that are signal, fork and exec tests of their own;
-they now say `// posix:` in the test, as main's tests do. The 58 known failures are listed
-one by one in `lexell/tests/win64-known-fail.txt`, which `run_win.py` reads: a listed
-failure is reported as `KNOWN` and does not fail the run, and a listed test that passes is
-reported as `FIXED` and does fail, so the list cannot go stale (`flaky` is the exception:
-either result is reported and neither fails).
-
 Before the merge with main (branch tip `50e08c0f`) the library suite was 271 passed, 64 failed,
 65 skipped of 400, and the spawn of a child was broken for every program (`proc.output` of
 `cmd /c echo hi` said "No such file or directory"). The counts reconcile: 400 + 1 (the
 cross-platform spawn test) + 19 (main's new library tests) = 420; of main's 19, three pass and
 sixteen are signal/fork/exec tests that now say `// posix:`, so the skips are 65 + 16 = 81;
 six of the old 64 failures pass now (the spawn fix reached the clusters it was expected to),
-which leaves 58, and 271 + 1 + 3 + 6 = 281 passes. Two Win64 miscompiles the merge exposed
+which leaves 58, and 271 + 1 + 3 + 6 = 281 passes (the table's 280 is that, less the flaky
+`http_tls` failure in the final run). Two Win64 miscompiles the merge exposed
 (`markdown_basic`, `tui_text_markdown`) were introduced and fixed within the merge and are not
 in these counts.
 
