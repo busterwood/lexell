@@ -147,6 +147,7 @@
 | md5sum | coreutils/md5_sha1_sum.c | 3/3 | 28/28 |  |
 | mesg | util-linux/mesg.c | - | 7/7 | 4/4 |
 | microcom | miscutils/microcom.c | - | 28/28 | - |
+| mim | miscutils/mim.c (applets_sh/mim) | - | 25/25 (the generated script is checked through a fake sh, then run by the host sh) |  |
 | mkdir | coreutils/mkdir.c | 2/2 | 33/33 |  |
 | mkdosfs | util-linux/mkfs_vfat.c | in mkfs.vfat | in mkfs.vfat cases |  |
 | mke2fs | util-linux/mkfs_ext2.c | no upstream tests | in mkfs.ext2 cases |  |
