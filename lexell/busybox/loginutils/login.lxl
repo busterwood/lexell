@@ -1,0 +1,328 @@
+// login: begin a new session on the system (loginutils/login.c). No PAM;
+// NOLOGIN, SECURETTY and LOGIN_SCRIPTS are on, the shell is exec'd in-process.
+// The default timeout is $LOGIN_TIMEOUT (60 s, 0 disables it).
+
+import "../libbb/askpass"
+import "../libbb/bb"
+import "../libbb/bb_do_delay"
+import "../libbb/bb_pwd"
+import "../libbb/change_identity"
+import "../libbb/correct_password"
+import "../libbb/getopt"
+import "../libbb/login"
+import "../libbb/num"
+import "../libbb/run_shell"
+import "../libbb/securetty"
+import "../libbb/skip_whitespace"
+import "../libbb/sys"
+import "../libbb/sys_util"
+import "../libbb/syslog_j"
+import "../libbb/utmp"
+import "../libbb/vfork_daemon_rexec"
+import "../libbb/xio"
+import "io"
+
+// applet: login
+
+const EMPTY_USERNAME_COUNT: int = 10
+const USERNAME_SIZE: int = 64
+const LOGIN_OPT_F: int = 1 << 0
+const LOGIN_OPT_H: int = 1 << 1
+const LOGIN_OPT_P: int = 1 << 2
+const LOG_AUTH: int = 32
+
+var timeoutSec: int = 60
+var deadlineMs: int = -1
+var savedAttrs: []byte = array(60, byte(0))
+
+fn nowMs(): int {
+    let t = sys.clockGettime(sys.CLOCK_MONOTONIC)
+    return t.sec * 1000 + t.nsec / 1000000
+}
+
+// alarm_handler: restore the tty and report the timeout (_exit_SUCCESS).
+fn loginTimeout(): never {
+    let a = savedAttrs.clone()
+    sys.tcsetattr(0, 0, &a)               // TCSANOW
+    bb.out("\r\nLogin timed out after " + timeoutSec.toStr() + " seconds\r\n")
+    bb.flushAll()
+    bb.xexit(0)
+}
+
+pub type ByteRead = value record {
+    pub b: int
+    pub eof: bool
+    pub timedOut: bool
+}
+
+// getchar() with the alarm deadline.
+fn readByte(): ByteRead {
+    while true {
+        var waitMs = -1
+        if deadlineMs >= 0 {
+            waitMs = deadlineMs - nowMs()
+            if waitMs <= 0 { return ByteRead{b: -1, eof: false, timedOut: true} }
+        }
+        var fds = [io.pollFd(0, io.POLLIN)]
+        match io.poll(mut &fds, waitMs, 0) {
+            Ok(p) { if p.ready == 0 { return ByteRead{b: -1, eof: false, timedOut: true} } }
+            Err(_) { return ByteRead{b: -1, eof: true, timedOut: false} }
+        }
+        var one: []byte = [0]
+        let r = sys.read(0, mut &one, 1)
+        if r == 0 { return ByteRead{b: -1, eof: true, timedOut: false} }
+        if r < 0 {
+            if sys.errno() == sys.EINTR { continue }
+            return ByteRead{b: -1, eof: true, timedOut: false}
+        }
+        return ByteRead{b: int(one[0]), eof: false, timedOut: false}
+    }
+}
+
+fn isSpace(c: int): bool {
+    return c == 32 || (c >= 9 && c <= 13)
+}
+
+// get_username_or_die: prompt, skip whitespace, read a name; 10 empty lines
+// (or EOF, or a line that does not fit) end login with EXIT_FAILURE.
+fn getUsernameOrDie(): str {
+    var cntdown = EMPTY_USERNAME_COUNT
+    while true {
+        login.printLoginPrompt()
+        var c = 0
+        while true {
+            let r = readByte()
+            if r.timedOut { loginTimeout() }
+            if r.eof { bb.xexit(1) }
+            c = r.b
+            if c == int('\n') {
+                cntdown -= 1
+                if cntdown == 0 { bb.xexit(1) }
+                // goto prompt
+                c = -1
+                break
+            }
+            if !isSpace(c) { break }
+        }
+        if c < 0 { continue }
+        var buf: []byte = array(USERNAME_SIZE, byte(0))
+        buf[0] = byte(c)
+        var n = 1
+        var sawNl = false
+        // fgets(buf, size_buf-2, stdin): at most 61 more bytes
+        while n <= USERNAME_SIZE - 3 {
+            let r = readByte()
+            if r.timedOut { loginTimeout() }
+            if r.eof { bb.xexit(1) }
+            if r.b == int('\n') { sawNl = true; break }
+            buf[n] = byte(r.b)
+            n += 1
+        }
+        if !sawNl { bb.xexit(1) }
+        // while ((unsigned char)*buf > ' ') buf++; *buf = '\0';
+        var e = 1
+        while e < n && buf[e] > byte(32) { e += 1 }
+        return strFromBytes(&buf[0..e])
+    }
+}
+
+// die_if_nologin: /etc/nologin's text (CR before every newline), or a default
+// line when it is empty, then EXIT_FAILURE.
+fn dieIfNologin() {
+    let text = match xio.readFile("/etc/nologin") {
+        Some(t) { t }
+        None { return }
+    }
+    var empty = true
+    for c in text.bytes() {
+        if c == '\n' { bb.outByte(byte(13)) }
+        bb.outByte(c)
+        empty = false
+    }
+    if empty { bb.out("\r\nSystem closed for routine maintenance\r\n") }
+    bb.flushAll()
+    sys.tcdrain(1)
+    bb.xexit(1)
+}
+
+// motd: /etc/motd to stdout.
+fn motd() {
+    let fd = sys.open("/etc/motd", sys.O_RDONLY)
+    if fd >= 0 {
+        bb.flushAll()
+        xio.copyfdEof(fd, 1)
+        sys.close(fd)
+    }
+}
+
+// run_login_script: $LOGIN_PRE_SUID_SCRIPT with LOGIN_* variables.
+fn runLoginScript(pw: &bb_pwd.Passwd, fullTty: &str) {
+    match sys.getenv("LOGIN_PRE_SUID_SCRIPT") {
+        Some(script) {
+            sys.setenv("LOGIN_TTY", fullTty)
+            sys.setenv("LOGIN_USER", &pw.name)
+            let uidS = pw.uid.toStr()
+            let gidS = pw.gid.toStr()
+            sys.setenv("LOGIN_UID", &uidS)
+            sys.setenv("LOGIN_GID", &gidS)
+            sys.setenv("LOGIN_SHELL", &pw.shell)
+            vfork_daemon_rexec.spawnAndWait(&[script])
+            sys.unsetenv("LOGIN_TTY")
+            sys.unsetenv("LOGIN_USER")
+            sys.unsetenv("LOGIN_UID")
+            sys.unsetenv("LOGIN_GID")
+            sys.unsetenv("LOGIN_SHELL")
+        }
+        None {}
+    }
+}
+
+pub fn main(argv: []str): int {
+    sys_util.requireSuid()
+    timeoutSec = match sys.getenv("LOGIN_TIMEOUT") {
+        Some(s) { num.xatoiPositive(&s) }
+        None { 60 }
+    }
+    deadlineMs = if timeoutSec > 0 { nowMs() + timeoutSec * 1000 } else { -1 }
+
+    // More suid paranoia if called by non-root: clear dangerous variables, set PATH.
+    let runByRoot = login.sanitizeEnvIfSuid() == 0
+
+    // SIGNALS: the C's bb_daemon_helper(DAEMON_CLOSE_EXTRA_FDS) only tidies fds; the
+    // runtime's own high descriptors must stay, so nothing is closed here.
+
+    var username = ""
+    let o = getopt.getopt32(&argv, "f:h:p")
+    var opt = o.flags
+    var optHost: Option[str] = None
+    if o.on('f') {
+        if !runByRoot { bb.errorMsgAndDie("-f is for root only") }
+        username = o.arg('f').clone()
+    }
+    if o.on('h') { optHost = Some(o.arg('h').clone()) }
+    let ops = o.argv
+    if len(ops) > 0 { username = ops[0].clone() }
+
+    // Save tty attributes - and by doing it, check that it is indeed a tty.
+    var attrs: []byte = array(60, byte(0))
+    let ttyOk = sys.tcgetattr(0, mut &attrs)
+    savedAttrs = attrs
+    if ttyOk < 0 || !sys.isatty(1) { return 1 }
+
+    // SIGNALS: the C's alarm_handler (restore tty, report the timeout) becomes
+    // the deadline checked in readByte and the askpass prompts.
+    let fullTty = sys.ttyname(0).unwrapOr("UNKNOWN".clone())
+    let shortTty = skip_whitespace.skipDevPfx(&fullTty).clone()
+    var fromhost = " on '" + shortTty + "'"
+    match &optHost {
+        Some(h) { fromhost = " on '" + shortTty + "' from '" + h + "'" }
+        None {}
+    }
+
+    syslog_j.openlog(&bb.applet(), syslog_j.LOG_PID | syslog_j.LOG_CONS, LOG_AUTH)
+
+    var pwOpt: Option[bb_pwd.Passwd] = None
+    var count = 0
+    while true {
+        sys.tcflush(0, 0)                 // TCIFLUSH: flush type-ahead, as getty does
+        if len(username) == 0 { username = getUsernameOrDie() }
+
+        var success = false
+        var failed = false
+        var asked = false
+        match bb_pwd.getpwnam(&username) {
+            None {
+                // fake_it: a password check that can never pass
+                username = "UNKNOWN"
+                asked = true
+            }
+            Some(p) {
+                if len(p.passwd) > 0 && (p.passwd[0] == '!' || p.passwd[0] == '*') {
+                    failed = true
+                } else if opt & LOGIN_OPT_F != 0 {
+                    success = true
+                    pwOpt = Some(p)
+                } else if p.uid == 0 && !securetty.isTtySecure(&shortTty) {
+                    failed = true
+                } else if len(p.passwd) == 0 {
+                    success = true
+                    pwOpt = Some(p)
+                } else {
+                    asked = true
+                }
+            }
+        }
+        if asked {
+            let pwForAsk: Option[bb_pwd.Passwd] = bb_pwd.getpwnam(&username)
+            let pass = correct_password.getPasswd(&pwForAsk)
+            if len(pass) == 0 {
+                // Empty password field: no prompt.
+                success = true
+                pwOpt = pwForAsk
+            } else {
+                var waitMs = -1
+                if deadlineMs >= 0 {
+                    waitMs = deadlineMs - nowMs()
+                    if waitMs <= 0 { loginTimeout() }
+                }
+                let a = askpass.askNoechoEx(0, waitMs, "Password: ", false)
+                if a.timedOut { loginTimeout() }
+                if a.line.isSome() {
+                    let plain = a.line.unwrap()
+                    if correct_password.checkPassword(&pwForAsk, &plain) > 0 {
+                        success = true
+                        pwOpt = pwForAsk
+                    } else {
+                        failed = true
+                    }
+                } else {
+                    failed = true
+                }
+            }
+        }
+
+        if success { break }
+
+        if failed {
+            opt = opt & ~LOGIN_OPT_F
+            bb_do_delay.pauseAfterFailedLogin()
+            bb.outLine("Login incorrect")
+            syslog_j.syslog(syslog_j.LOG_WARNING, "invalid password for '" + username + "'" + fromhost)
+            count += 1
+            if count == 3 { return 1 }
+            username = ""
+        }
+    }
+
+    let pw = pwOpt.unwrap()
+    deadlineMs = -1
+
+    // We can ignore /etc/nologin if we are logging in as root.
+    if pw.uid != 0 { dieIfNologin() }
+
+    let myPid = sys.getpid()
+    utmp.updateUtmp(myPid, utmp.USER_PROCESS, Some(shortTty.clone()), Some(username.clone()),
+        if runByRoot { optHost.clone() } else { None })
+
+    // LOGIN_SESSION_AS_CHILD is off: the session is exec'd in this process.
+
+    // Try these, but don't complain if they fail.
+    sys.fchown(0, pw.uid, pw.gid)
+    sys.fchmod(0, 0x180)                  // 0600
+
+    if runByRoot { runLoginScript(&pw, &fullTty) }
+
+    change_identity.changeIdentity(&pw)
+    let envFlags = (if opt & LOGIN_OPT_P == 0 { sys_util.SETUP_ENV_CLEARENV } else { 0 }) +
+        sys_util.SETUP_ENV_CHANGEENV + sys_util.SETUP_ENV_CHDIR
+    sys_util.setupEnvironment(&pw.shell, envFlags, &pw.name, pw.uid, &pw.dir)
+
+    if sys.access(".hushlogin", 0) != 0 { motd() }        // F_OK
+    if pw.uid == 0 { syslog_j.syslog(syslog_j.LOG_INFO, "root login" + fromhost) }
+
+    // SIGNALS: signal(SIGINT, SIG_DFL) - non-ignored signals revert on exec anyway.
+    sys.signalDisp(sys.SIGINT, 0)
+
+    // Exec the login shell with no additional parameters.
+    run_shell.execLoginShell(Some(pw.shell.clone()))
+}
