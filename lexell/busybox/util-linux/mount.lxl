@@ -1,0 +1,804 @@
+// mount: a port of util-linux/mount.c (BusyBox 1.39 defconfig).
+// applet: mount
+//
+// defconfig has FEATURE_MOUNT_FAKE (-f), FEATURE_MOUNT_VERBOSE (-v[vv]),
+// FEATURE_MOUNT_LABEL (LABEL=/UUID=), FEATURE_MOUNT_CIFS, FEATURE_MOUNT_FLAGS,
+// FEATURE_MOUNT_FSTAB (-a, /etc/fstab), FEATURE_MOUNT_OTHERTAB (-T),
+// FEATURE_MOUNT_LOOP and FEATURE_MOUNT_LOOP_CREATE. NOT set:
+// FEATURE_MTAB_SUPPORT (so there is no /etc/mtab writing code at all, and
+// bb_path_mtab_file is /proc/mounts: USE_MTAB is 0), FEATURE_MOUNT_NFS (NFS
+// uses the 2.6.23+ option string, see nfsmount) and FEATURE_MOUNT_HELPERS.
+//
+// Not ported: the loop device setup. singlemount's S_ISREG branch calls
+// libbb/loop.c set_loop in the reference; a regular file as the source is
+// handed to mount(2) as it is here (see STATUS.md).
+//
+// Design notes: There is no spec for mount.  Remind me to write one.
+//
+// mount_main() calls singlemount() which calls mount_it_now().
+//
+// mount_main() can loop through /etc/fstab for mount -a
+// singlemount() can loop through /etc/filesystems for fstype detection.
+// mount_it_now() does the actual mount.
+
+import "../libbb/bb"
+import "../libbb/errnoset"
+import "../libbb/find_mount_point"
+import "../libbb/getopt"
+import "../libbb/match_fsopts"
+import "../libbb/match_fstype"
+import "../libbb/num"
+import "../libbb/simplify_path"
+import "../libbb/sys"
+import "../libbb/sys_util"
+import "../libbb/volume_id"
+import "../libbb/xconnect"
+import "../libbb/xio"
+
+const MS_RDONLY: int = 1
+const MS_NOSUID: int = 2
+const MS_NODEV: int = 4
+const MS_NOEXEC: int = 8
+const MS_SYNCHRONOUS: int = 16
+const MS_REMOUNT: int = 32
+const MS_MANDLOCK: int = 64
+const MS_DIRSYNC: int = 128
+const MS_NOSYMFOLLOW: int = 256
+const MS_NOATIME: int = 1024
+const MS_NODIRATIME: int = 2048
+const MS_BIND: int = 4096
+const MS_MOVE: int = 8192
+const MS_RECURSIVE: int = 16384
+const MS_SILENT: int = 32768
+const MS_UNBINDABLE: int = 1 << 17
+const MS_PRIVATE: int = 1 << 18
+const MS_SLAVE: int = 1 << 19
+const MS_SHARED: int = 1 << 20
+const MS_RELATIME: int = 1 << 21
+const MS_STRICTATIME: int = 1 << 24
+const MS_LAZYTIME: int = 1 << 25
+
+// Any ~MS_FOO value has this bit set:
+const BB_MS_INVERTED_VALUE: int = 1 << 31
+// Not real mount() syscall flags, we hijack them for fstab-specific options
+const MOUNT_USERS: int = 1 << 28
+const MOUNT_NOFAIL: int = 1 << 29
+const MOUNT_NOAUTO: int = 1 << 30
+const MOUNT_FAKEFLAGS: int = MOUNT_USERS | MOUNT_NOFAIL | MOUNT_NOAUTO
+
+const OPT_o: int = 1 << 0
+const OPT_t: int = 1 << 1
+const OPT_r: int = 1 << 2
+const OPT_w: int = 1 << 3
+const OPT_a: int = 1 << 4
+const OPT_n: int = 1 << 5
+const OPT_f: int = 1 << 6
+const OPT_v: int = 1 << 7
+const OPT_s: int = 1 << 8
+const OPT_i: int = 1 << 9
+const OPT_O: int = 1 << 10
+const OPT_T: int = 1 << 11
+const OPTS_for_root_only: int = OPT_o | OPT_r | OPT_w | OPT_a | OPT_n | OPT_f | OPT_i | OPT_T
+
+const GETMNTENT_BUFSIZE: int = 2 * 1024
+
+// Standard mount options (from -o options or --options), with corresponding
+// flags. MS_FLAGS set a bit.  ~MS_FLAGS disable that bit.  0 flags are NOPs.
+const MOUNT_OPTIONS: []int = [
+    // FEATURE_MOUNT_LOOP
+    0,                               // loop
+    // FEATURE_MOUNT_FSTAB
+    0,                               // defaults
+                                     // ("quiet" is not filtered out, vfat wants to see it)
+    ~MOUNT_NOAUTO,                   // auto
+    MOUNT_NOAUTO,                    // noauto
+    MOUNT_USERS,                     // user
+    MOUNT_USERS,                     // users
+    MOUNT_NOFAIL,                    // nofail
+    0,                               // _netdev
+    0,                               // comment= (systemd uses this in fstab)
+    // FEATURE_MOUNT_FLAGS
+    // vfs flags
+    MS_NOSUID,                       // nosuid
+    ~MS_NOSUID,                      // suid
+    ~MS_NODEV,                       // dev
+    MS_NODEV,                        // nodev
+    ~MS_NOEXEC,                      // exec
+    MS_NOEXEC,                       // noexec
+    MS_SYNCHRONOUS,                  // sync
+    MS_DIRSYNC,                      // dirsync
+    ~MS_SYNCHRONOUS,                 // async
+    ~MS_NOATIME,                     // atime
+    MS_NOATIME,                      // noatime
+    ~MS_NODIRATIME,                  // diratime
+    MS_NODIRATIME,                   // nodiratime
+    MS_RELATIME,                     // relatime
+    ~MS_RELATIME,                    // norelatime
+    MS_STRICTATIME,                  // strictatime
+    ~MS_STRICTATIME,                 // nostrictatime
+    MS_LAZYTIME,                     // lazytime
+    ~MS_LAZYTIME,                    // nolazytime
+    MS_NOSYMFOLLOW,                  // nosymfollow
+    MS_MANDLOCK,                     // mand
+    ~MS_MANDLOCK,                    // nomand
+    ~MS_SILENT,                      // loud
+    // action flags
+    MS_BIND | MS_RECURSIVE,          // rbind
+    MS_BIND,                         // bind
+    MS_MOVE,                         // move
+    MS_SHARED,                       // make-shared
+    MS_SLAVE,                        // make-slave
+    MS_PRIVATE,                      // make-private
+    MS_UNBINDABLE,                   // make-unbindable
+    MS_SHARED | MS_RECURSIVE,        // make-rshared
+    MS_SLAVE | MS_RECURSIVE,         // make-rslave
+    MS_PRIVATE | MS_RECURSIVE,       // make-rprivate
+    MS_UNBINDABLE | MS_RECURSIVE,    // make-runbindable
+    // Always understood.
+    MS_RDONLY,                       // ro (vfs flag)
+    ~MS_RDONLY,                      // rw (vfs flag)
+    MS_REMOUNT,                      // remount (action flag)
+]
+
+const MOUNT_OPTION_STR: []str = [
+    "loop", "defaults", "auto", "noauto", "user", "users", "nofail", "_netdev", "comment=",
+    "nosuid", "suid", "dev", "nodev", "exec", "noexec", "sync", "dirsync", "async",
+    "atime", "noatime", "diratime", "nodiratime", "relatime", "norelatime",
+    "strictatime", "nostrictatime", "lazytime", "nolazytime", "nosymfollow",
+    "mand", "nomand", "loud",
+    "rbind", "bind", "move", "make-shared", "make-slave", "make-private", "make-unbindable",
+    "make-rshared", "make-rslave", "make-rprivate", "make-runbindable",
+    "ro", "rw", "remount",
+]
+
+// globals
+var VERBOSE: int = 0
+var FSLIST: []str = []         // the C's llist of block-backed filesystems (empty is NULL)
+var OPTION_MASK: int = 0       // option_mask32 (parseMountOptions may add OPT_w)
+
+// struct mntent as the port keeps it: mtype is NULL in the C when hasType is
+// false (an fstab entry from getmntent always has a type, possibly "").
+type Mnt = record {
+    fsname: str
+    dir: str
+    mtype: str
+    hasType: bool
+    opts: str
+}
+
+// `unrecognized' of parse_mount_options: NULL when take is false.
+type Unrec = record { take: bool; text: str }
+// `optmask32' of parse_mount_options: NULL when take is false.
+type MaskO = record { take: bool; v: int }
+
+fn isPrefixed(s: &str, p: &str): bool { return len(s) >= len(p) && s[0..len(p)] == p }
+
+// strstr(s, pat) != NULL
+fn contains(s: &str, pat: &str): bool {
+    var i = 0
+    while i + len(pat) <= len(s) {
+        if s[i..i + len(pat)] == pat { return true }
+        i += 1
+    }
+    return false
+}
+
+fn lowerByte(c: byte): byte {
+    if c >= 'A' && c <= 'Z' { return byte(c + 32) }
+    return c
+}
+
+// strncasecmp(a, b, n) == 0 (ASCII case).
+fn ncaseEq(a: &str, b: &str, n: int): bool {
+    if len(a) < n || len(b) < n { return false }
+    for i in 0..n {
+        if lowerByte(a[i]) != lowerByte(b[i]) { return false }
+    }
+    return true
+}
+
+fn hex8(n: int): str {
+    var s = ""
+    for i in 0..8 {
+        let d = (n >> (28 - 4 * i)) & 15
+        s += "0123456789abcdef"[d..d + 1]
+    }
+    return s
+}
+
+// verbose_mount
+fn verboseMount(src: &str, target: &str, fstype: Option[&str], flags: int, data: Option[&str]): int {
+    errnoset.clearErrno()
+    let rc = sys.mount(src, target, fstype.unwrapOr(""), flags, data.unwrapOr(""))
+    if VERBOSE >= 2 {
+        // bb_perror_msg: strerror(errno) only when errno is not 0
+        let e = if rc != 0 { sys.errno() } else { 0 }
+        let msg = "mount('" + src + "','" + target + "','" + fstype.unwrapOr("(null)") + "',0x" + hex8(flags) +
+            ",'" + data.unwrapOr("(null)") + "'):" + rc.toStr()
+        if e == 0 { bb.errorMsg(&msg) } else { bb.errorMsgErrno(&msg, e) }
+    }
+    return rc
+}
+
+// Append mount options to string
+// ("merge two comma-separated lists" is a good candidate for libbb!)
+fn appendMountOptions(oldopts: mut &str, newopts: &str) {
+    if len(oldopts) > 0 {
+        // Do not insert options which are already there
+        var np = 0
+        while np < len(newopts) {
+            var ne = np
+            while ne < len(newopts) && newopts[ne] != ',' { ne += 1 }
+            let seg = newopts[np..ne]
+            let segLen = len(seg)
+            // Is this option one of the comma-separated oldopts?
+            var p = 0
+            var found = false
+            while true {
+                if p + segLen <= len(oldopts) && oldopts[p..p + segLen] == seg &&
+                   (p + segLen == len(oldopts) || oldopts[p + segLen] == ',') {
+                    found = true
+                    break
+                }
+                var q = p
+                while q < len(oldopts) && oldopts[q] != ',' { q += 1 }
+                if q >= len(oldopts) { break }
+                p = q + 1
+            }
+            if !found {
+                oldopts += ","
+                oldopts += seg
+            }
+            np = ne
+            while np < len(newopts) && newopts[np] == ',' { np += 1 }
+        }
+    } else {
+        oldopts = newopts.clone()
+    }
+}
+
+// Use the mount_options list to parse options into flags.
+// Also update list of unrecognized options if unrecognized->take
+fn parseMountOptions(optionsIn: &str, unrecognized: mut &Unrec, optmask32: mut &MaskO): int {
+    var flags = MS_SILENT
+    var off = 0
+    while true {
+        var end = off
+        while end < len(optionsIn) && optionsIn[end] != ',' { end += 1 }
+        let options = optionsIn[off..end]
+        // Find this option in mount_options
+        var i = 0
+        var found = false
+        while i < len(MOUNT_OPTION_STR) {
+            let optionStr = &MOUNT_OPTION_STR[i]
+            let optLen = len(optionStr)
+            if ncaseEq(optionStr, options, optLen) &&
+               (len(options) == optLen || (optLen > 0 && optionStr[optLen - 1] == '=')) {
+                let fl = MOUNT_OPTIONS[i]
+                if fl & BB_MS_INVERTED_VALUE != 0 {
+                    flags &= fl
+                } else {
+                    flags |= fl
+                }
+                // If we see "-o rw" on command line, it's the same as -w:
+                // "do not try to fall back to RO mounts"
+                if fl == ~MS_RDONLY && optmask32.take { optmask32.v |= OPT_w }
+                found = true
+                break
+            }
+            i += 1
+        }
+        // We did not recognize this option.
+        // If "unrecognized" is not NULL, append option there.
+        // Note that we should not append *empty* option -
+        // in this case we want to pass NULL, not "", to "data"
+        // parameter of mount(2) syscall.
+        // This is crucial for filesystems that don't accept
+        // any arbitrary mount options, like cgroup fs:
+        // "mount -t cgroup none /mnt"
+        if !found && len(options) > 0 && unrecognized.take {
+            if len(unrecognized.text) > 0 {
+                unrecognized.text = unrecognized.text + ","
+            }
+            unrecognized.text = unrecognized.text + options
+        }
+        if end >= len(optionsIn) { break }
+        off = end + 1
+    }
+    return flags
+}
+
+// Return a list of all block device backed filesystems
+fn getBlockBackedFilesystems(): []str {
+    let filesystems = ["/etc/filesystems", "/proc/filesystems"]
+    var list: []str = []
+    for fi in 0..2 {
+        match xio.fopenForRead(&filesystems[fi]) {
+            Some(f0) {
+                var f = f0
+                while true {
+                    var buf = ""
+                    match f.getline() {
+                        Some(l) { buf = l }
+                        None { break }
+                    }
+                    // is_prefixed_with(buf, "nodev") && isspace(buf[5])
+                    if isPrefixed(&buf, "nodev") && len(buf) > 5 && (buf[5] == ' ' || buf[5] == '\t' || buf[5] == '\n') {
+                        continue
+                    }
+                    var st = 0
+                    while st < len(buf) && (buf[st] == ' ' || buf[st] == '\t') { st += 1 }
+                    if st >= len(buf) || buf[st] == '#' || buf[st] == '*' { continue }
+                    append(mut &list, buf[st..].clone())
+                }
+                f.close()
+            }
+            None {}
+        }
+    }
+    return list
+}
+
+// Perform actual mount of specific filesystem at specific location.
+// NB: mp->xxx fields may be trashed on exit
+fn mountItNow(mp: mut &Mnt, vfsflagsIn: int, filteropts: Option[&str]): int {
+    var rc = 0
+    var vfsflags = vfsflagsIn & ~MOUNT_FAKEFLAGS
+
+    if OPTION_MASK & OPT_f != 0 {
+        if VERBOSE >= 2 {
+            let ty = if mp.hasType { Some(&mp.mtype) } else { None }
+            bb.errorMsg("would do mount('" + mp.fsname + "','" + mp.dir + "','" + ty.unwrapOr("(null)") +
+                "',0x" + hex8(vfsflags) + ",'" + filteropts.unwrapOr("(null)") + "')")
+        }
+        // goto mtab (USE_MTAB is 0, so nothing to do there)
+    } else {
+        // Mount, with fallback to read-only if necessary.
+        while true {
+            let ty = if mp.hasType { Some(&mp.mtype) } else { None }
+            rc = verboseMount(&mp.fsname, &mp.dir, ty, vfsflags, filteropts)
+            if rc == 0 { break }   // success
+            // Should we retry read-only mount?
+            if vfsflags & MS_RDONLY != 0 { break }      // no, already was tried
+            if OPTION_MASK & OPT_w != 0 { break }       // no, "mount -w" never falls back to RO
+            let e = sys.errno()
+            if e != sys.EACCES && e != sys.EROFS { break }   // no, error isn't hinting that RO may work
+            if vfsflags & MS_SILENT == 0 {
+                bb.errorMsg(mp.fsname + " is write-protected, mounting read-only")
+            }
+            vfsflags |= MS_RDONLY
+        }
+        // Abort entirely if permission denied.
+        if rc != 0 && sys.errno() == sys.EPERM {
+            bb.errorMsgAndDie(bb.MSG_PERM_DENIED_ARE_YOU_ROOT)
+        }
+    }
+    // mtab: USE_MTAB is 0 in this build (FEATURE_MTAB_SUPPORT is off), the C's
+    // block that appends an entry to /etc/mtab is not compiled.
+    return rc
+}
+
+// Linux 2.6.23+ supports nfs mounts with options passed as a string.
+// (FEATURE_MOUNT_NFS is off: this is the C's !ENABLE_FEATURE_MOUNT_NFS stub.)
+fn nfsmount(mp: mut &Mnt, vfsflags: int, filteropts: Option[str]): int {
+    // mount_main() guarantees that ':' is there
+    var end = -1
+    // FEATURE_IPV6: an address in brackets may contain ':'
+    var i = 0
+    while i < len(mp.fsname) {
+        if mp.fsname[i] == ']' {
+            if i + 1 < len(mp.fsname) && mp.fsname[i + 1] == ':' { end = i + 1 }
+            break
+        }
+        i += 1
+    }
+    if end < 0 {
+        var j = 0
+        while j < len(mp.fsname) {
+            if mp.fsname[j] == ':' {
+                end = j
+                break
+            }
+            j += 1
+        }
+    }
+    if end < 0 { end = 0 }
+    let host = mp.fsname[0..end]
+    let lsa = xconnect.xhost2sockaddr(&host, 0)
+    let dotted = xconnect.sockaddr2dottedNoport(&lsa).unwrapOr("")
+    var opts = filteropts.unwrapOr("")
+    if len(opts) > 0 { opts += "," }
+    opts += "addr=" + dotted
+    return mountItNow(mut &mp, vfsflags, Some(&opts))
+}
+
+fn emptyUnrec(): Unrec { return Unrec{take: false, text: ""} }
+fn emptyMask(): MaskO { return MaskO{take: false, v: 0} }
+
+// Mount one directory.  Handles CIFS, NFS, loopback, autobind, and filesystem
+// type detection.  Returns 0 for success, nonzero for failure.
+// NB: mp->xxx fields may be trashed on exit
+fn singleMount(mp: mut &Mnt, ignoreBusy: bool): int {
+    var rc = -1
+    var filteropts: Option[str] = None
+    var unrec = Unrec{take: true, text: ""}
+    var nomask = emptyMask()
+
+    errnoset.clearErrno()
+    var vfsflags = parseMountOptions(&mp.opts, mut &unrec, mut &nomask)
+    if len(unrec.text) > 0 { filteropts = Some(unrec.text.clone()) }
+
+    // Treat fstype "auto" as unspecified
+    if mp.hasType && mp.mtype == "auto" {
+        mp.mtype = ""
+        mp.hasType = false
+    }
+
+    // Might this be an CIFS filesystem?
+    // (FEATURE_MOUNT_HELPERS is off: no "cmd#arg" branch.)
+    if (!mp.hasType || mp.mtype == "cifs") && len(mp.fsname) >= 2 &&
+       (mp.fsname[0] == '/' || mp.fsname[0] == '\\') && mp.fsname[0] == mp.fsname[1] {
+        // Parse mp->mnt_fsname of the form "//hostname/share[/dir1/dir2]"
+        let hostStart = 2
+        var he = hostStart
+        while he < len(mp.fsname) && mp.fsname[he] != '/' && mp.fsname[he] != '\\' { he += 1 }
+        let len1 = he - hostStart
+        let shareStart = he + 1
+        if len1 == 0 || he >= len(mp.fsname) || shareStart >= len(mp.fsname) {
+            // empty hostname, no [back]slash after it, or empty share name
+            rc = -1
+        } else {
+            let hostname = mp.fsname[hostStart..he]
+            var se = shareStart
+            while se < len(mp.fsname) && mp.fsname[se] != '/' && mp.fsname[se] != '\\' { se += 1 }
+            let share = mp.fsname[shareStart..se]
+            // "unc=\\hostname\share" option is mandatory after CIFS option
+            // parsing was rewritten in Linux 3.4. Must use backslashes.
+            // If /dir1/dir2 is present, also add "prefixpath=dir1/dir2"
+            var unc = "unc=\\\\" + hostname + "\\" + share
+            if se < len(mp.fsname) {
+                unc += ",prefixpath=" + mp.fsname[se + 1..]
+            }
+            var u2 = Unrec{take: true, text: optView(&filteropts).unwrapOr("").clone()}
+            parseMountOptions(&unc, mut &u2, mut &nomask)
+            if len(u2.text) > 0 { filteropts = Some(u2.text.clone()) }
+            // host2sockaddr
+            let lsaOpt = xconnect.host2sockaddr(&hostname, 0)
+            if lsaOpt.isNone() {
+                rc = -1
+            } else {
+                // If there is no "ip=..." option yet
+                var hasIp = false
+                match &filteropts {
+                    Some(f) { hasIp = isPrefixed(f, "ip=") || contains(f, ",ip=") }
+                    None {}
+                }
+                if !hasIp {
+                    let lsa = lsaOpt.unwrap()
+                    let ip0 = xconnect.sockaddr2dottedNoport(&lsa).unwrapOr("")
+                    let ip = "ip=" + ip0
+                    var u3 = Unrec{take: true, text: optView(&filteropts).unwrapOr("").clone()}
+                    parseMountOptions(&ip, mut &u3, mut &nomask)
+                    if len(u3.text) > 0 { filteropts = Some(u3.text.clone()) }
+                }
+                mp.mtype = "cifs"
+                mp.hasType = true
+                rc = mountItNow(mut &mp, vfsflags, optView(&filteropts))
+                // goto report_error
+                return reportError(mut &mp, vfsflags, rc, ignoreBusy)
+            }
+        }
+        return reportError(mut &mp, vfsflags, rc, ignoreBusy)
+    }
+
+    // Might this be an NFS filesystem?
+    if vfsflags & (MS_BIND | MS_MOVE) == 0 && (!mp.hasType || isPrefixed(&mp.mtype, "nfs")) {
+        // char *colon = strchr(mp->mnt_fsname, ':');
+        var colon = -1
+        var slash = -1
+        var i = 0
+        while i < len(mp.fsname) {
+            if mp.fsname[i] == ':' && colon < 0 { colon = i }
+            if mp.fsname[i] == '/' && slash < 0 { slash = i }
+            i += 1
+        }
+        if colon >= 0 && (slash < 0 || slash > colon) {   // "hostname:" has no slashes
+            if !mp.hasType {
+                mp.mtype = "nfs"
+                mp.hasType = true
+            }
+            let fo = optView(&filteropts)
+            rc = nfsmount(mut &mp, vfsflags, if fo.isSome() { Some(fo.unwrap().clone()) } else { None })
+            return reportError(mut &mp, vfsflags, rc, ignoreBusy)
+        }
+    }
+
+    // Look at the file.  (Not found isn't a failure for remount, or for
+    // a synthetic filesystem like proc or sysfs.)
+    // (We use stat, not lstat, in order to allow
+    // mount symlink_to_file_or_blkdev dir)
+    // The reference allocates a loop device here when the source is a
+    // regular file (FEATURE_MOUNT_LOOP, libbb/loop.c set_loop); that is not
+    // ported, so the file goes to mount(2) as it is. The stat stays because
+    // its errno is what the C reports when nothing is mounted.
+    if sys.stat(&mp.fsname).isSome() && vfsflags & (MS_REMOUNT | MS_BIND | MS_MOVE) == 0 {
+        // if (S_ISREG(st.st_mode)) loopFile = ...; set_loop(...)
+    }
+
+    if mp.hasType || vfsflags & (MS_REMOUNT | MS_BIND | MS_MOVE) != 0 {
+        // If we know the fstype (or don't need to), jump straight
+        // to the actual mount.
+        var rest = mp.mtype.clone()
+        var ht = mp.hasType
+        while true {
+            var next = -1
+            var k = 0
+            while k < len(rest) {
+                if rest[k] == ',' {
+                    next = k
+                    break
+                }
+                k += 1
+            }
+            mp.mtype = if next >= 0 { rest[0..next].clone() } else { rest.clone() }
+            mp.hasType = ht
+            rc = mountItNow(mut &mp, vfsflags, optView(&filteropts))
+            if rc == 0 || next < 0 { break }
+            rest = rest[next + 1..].clone()
+        }
+    } else {
+        // Loop through filesystem types until mount succeeds
+        // or we run out
+
+        // Initialize list of block backed filesystems.
+        // This has to be done here so that during "mount -a",
+        // mounts after /proc shows up can autodetect.
+        if len(FSLIST) == 0 {
+            FSLIST = getBlockBackedFilesystems()
+        }
+        let list = FSLIST.clone()
+        for fl in &list {
+            mp.mtype = fl.clone()
+            mp.hasType = true
+            rc = mountItNow(mut &mp, vfsflags, optView(&filteropts))
+            if rc == 0 { break }
+        }
+    }
+    return reportError(mut &mp, vfsflags, rc, ignoreBusy)
+}
+
+// optView: a view of a possibly-NULL C string.
+fn optView(o: &Option[str]): Option[&str] {
+    match o {
+        Some(s) { return Some(s) }
+        None { return None }
+    }
+}
+
+// report_error, the tail of singlemount.
+fn reportError(mp: mut &Mnt, vfsflags: int, rcIn: int, ignoreBusy: bool): int {
+    var rc = rcIn
+    if sys.errno() == sys.EBUSY && ignoreBusy { return 0 }
+    if sys.errno() == sys.ENOENT && vfsflags & MOUNT_NOFAIL != 0 { return 0 }
+    if rc != 0 {
+        bb.perrorMsg("mounting " + mp.fsname + " on " + mp.dir + " failed")
+    }
+    return rc
+}
+
+// resolve_mount_spec(&fsname): LABEL=/UUID= to the device, unchanged when it
+// does not resolve or has no such prefix.
+fn resolveSpec(fsname: mut &str) {
+    var cache = volume_id.newCache()
+    match volume_id.resolveMountSpec(mut &cache, fsname) {
+        Some(r) {
+            match r {
+                Some(dev) { fsname = dev }
+                None {}
+            }
+        }
+        None {}
+    }
+}
+
+fn mntFrom(e: &find_mount_point.MntEnt): Mnt {
+    return Mnt{fsname: e.fsname.clone(), dir: e.dir.clone(), mtype: e.mtype.clone(), hasType: true,
+        opts: e.opts.clone()}
+}
+
+// Parse options, if necessary parse fstab/mtab, and call singlemount for
+// each directory to be mounted.
+pub fn main(argv: []str): int {
+    var cmdopts = ""
+    var nonroot = false
+    if sys_util.sanitizeEnvIfSuid() { nonroot = true }
+
+    // Parse long options, like --bind and --move.  Note that -o option
+    // and --option are synonymous.  Yes, this means --remount,rw works.
+    //this is not compatible with util-linux (it has no --remount option, for example)!
+    var nargv: []str = [argv[0].clone()]
+    for i in 1..len(argv) {
+        if len(argv[i]) >= 2 && argv[i][0] == '-' && argv[i][1] == '-' {
+            appendMountOptions(mut &cmdopts, argv[i][2..])
+        } else {
+            append(mut &nargv, argv[i].clone())
+        }
+    }
+
+    // Parse remaining options
+    // Max 2 params; -o is a list, -v is a counter
+    let o = getopt.getopt32(&nargv, "^o:*t:rwanfvsiO:T:\0?2vv")
+    let opt = o.flags
+    OPTION_MASK = opt
+    VERBOSE = o.count('v')
+    for v in o.list('o') { appendMountOptions(mut &cmdopts, v) }
+    if opt & OPT_r != 0 { appendMountOptions(mut &cmdopts, "ro") }     // -r
+    if opt & OPT_w != 0 { appendMountOptions(mut &cmdopts, "rw") }     // -w
+    let args = &o.argv
+
+    var fstype: Option[str] = None
+    if o.count('t') > 0 { fstype = Some(o.arg('t').clone()) }
+    var oOptmatch: Option[str] = None
+    if o.count('O') > 0 { oOptmatch = Some(o.arg('O').clone()) }
+    var fstabname = "/etc/fstab"
+    if o.count('T') > 0 { fstabname = o.arg('T').clone() }
+
+    // If we have no arguments, show currently mounted filesystems
+    if len(args) == 0 {
+        if opt & OPT_a == 0 {
+            match find_mount_point.readMntentsLimited(find_mount_point.PATH_MTAB_FILE, GETMNTENT_BUFSIZE - 1) {
+                None { bb.errorMsgAndDie("no " + find_mount_point.PATH_MTAB_FILE) }
+                Some(list) {
+                    for me in &list {
+                        var show = true
+                        match &fstype {
+                            Some(f) { if me.mtype != f { show = false } }
+                            None {}
+                        }
+                        if show {
+                            bb.outLine(me.fsname + " on " + me.dir + " type " + me.mtype + " (" + me.opts + ")")
+                        }
+                    }
+                }
+            }
+            return 0
+        }
+    } else {
+        // When we have two arguments, the second is the directory and we can
+        // skip looking at fstab entirely.  We can always abspath() the directory
+        // argument when we get it.
+        if len(args) > 1 {
+            if nonroot { bb.errorMsgAndDie(bb.MSG_YOU_MUST_BE_ROOT) }
+            var mp = Mnt{fsname: args[0].clone(), dir: args[1].clone(), mtype: "",
+                hasType: fstype.isSome(), opts: cmdopts.clone()}
+            match &fstype {
+                Some(f) { mp.mtype = f.clone() }
+                None {}
+            }
+            resolveSpec(mut &mp.fsname)
+            return singleMount(mut &mp, false)
+        }
+    }
+
+    // Past this point, we are handling either "mount -a [opts]"
+    // or "mount [opts] single_param"
+
+    if nonroot {
+        // Non-root users cannot specify -o OPTS or -r/-w/--bind and such.
+        if len(cmdopts) > 0 || opt & OPTS_for_root_only != 0 {
+            bb.errorMsgAndDie(bb.MSG_YOU_MUST_BE_ROOT)
+        }
+    }
+
+    var u = emptyUnrec()
+    var mask = MaskO{take: true, v: OPTION_MASK}
+    let cmdoptFlags = parseMountOptions(&cmdopts, mut &u, mut &mask)
+    OPTION_MASK = mask.v
+
+    // If we have a shared subtree flag, don't worry about fstab or mtab.
+    if cmdoptFlags & (MS_SHARED | MS_PRIVATE | MS_SLAVE | MS_UNBINDABLE) != 0 {
+        // verbose_mount(source, target, type, flags, data)
+        var rc = 0
+        if len(args) == 0 {
+            // The C passes argv[0] here, which is NULL: mount(2) fails with
+            // EFAULT and bb_perror_msg prints it as "(null)". sys.mount takes
+            // a string, so the failure is made the same way.
+            errnoset.setErrno(sys.EFAULT)
+            rc = -1
+        } else {
+            rc = verboseMount("", &args[0], Some(""), cmdoptFlags, Some(""))
+        }
+        if rc != 0 {
+            if len(args) == 0 { bb.perrorMsgAndDie("(null)") }
+            else { bb.perrorMsgAndDie(&args[0]) }
+        }
+        return rc
+    }
+
+    // Open either fstab or mtab
+    if cmdoptFlags & MS_REMOUNT != 0 {
+        fstabname = find_mount_point.PATH_MTAB_FILE.clone()
+    }
+    var entries: []find_mount_point.MntEnt = []
+    match find_mount_point.readMntentsLimited(&fstabname, GETMNTENT_BUFSIZE / 2 - 1) {
+        None { bb.perrorMsgAndDie("can't read '" + fstabname + "'") }
+        Some(e) { entries = e }
+    }
+
+    if len(args) > 0 {
+        // Were we looking for something specific? Remember the _last_ match:
+        // something later may have overmounted it.
+        var found = -1
+        let storagePath = simplify_path.simplifyPath(&args[0])
+        for i in 0..len(entries) {
+            let e = &entries[i]
+            if args[0] == e.fsname || storagePath == e.fsname || args[0] == e.dir || storagePath == e.dir {
+                found = i
+            }
+        }
+        // If we didn't find anything, complain
+        if found < 0 {
+            bb.errorMsgAndDie("can't find " + args[0] + " in " + fstabname)
+        }
+        var mtcur = mntFrom(&entries[found])
+        if nonroot {
+            // fstab must have "users" or "user"
+            var nu = emptyUnrec()
+            var nm = emptyMask()
+            let l = parseMountOptions(&mtcur.opts, mut &nu, mut &nm)
+            if l & MOUNT_USERS == 0 { bb.errorMsgAndDie(bb.MSG_YOU_MUST_BE_ROOT) }
+        }
+        mtcur.opts = mtcur.opts.clone()
+        appendMountOptions(mut &mtcur.opts, &cmdopts)
+        // (The C also calls resolve_mount_spec on its first getmntent buffer
+        // here; that buffer's entry is never used again, so nothing is lost.)
+        return singleMount(mut &mtcur, false)
+    }
+
+    // Mount all
+    var rc = 0
+    for i in 0..len(entries) {
+        var mtcur = mntFrom(&entries[i])
+        // Does type match? (NULL matches always)
+        var tyOk = true
+        match &fstype {
+            Some(f) { tyOk = match_fstype.fstypeMatches(&mtcur.mtype, f) }
+            None {}
+        }
+        if !tyOk { continue }     // no
+        // Skip noauto and swap anyway
+        var nu = emptyUnrec()
+        var nm = emptyMask()
+        let f = parseMountOptions(&mtcur.opts, mut &nu, mut &nm)
+        // swap is bogus "fstype", parse_mount_options can't check fstypes
+        if f & MOUNT_NOAUTO != 0 || mtcur.mtype == "swap" { continue }
+        // Do -O OPTS match? (NULL matches always)
+        var oOk = true
+        match &oOptmatch {
+            Some(fo) { oOk = match_fsopts.fsoptsMatches(&mtcur.opts, fo) }
+            None {}
+        }
+        if !oOk { continue }      // no
+
+        resolveSpec(mut &mtcur.fsname)
+
+        // If nothing is mounted on this directory...
+        // (otherwise repeated "mount -a" mounts everything again)
+        match find_mount_point.findMountPoint(&mtcur.dir, false) {
+            Some(mp) {
+                if VERBOSE > 0 {
+                    bb.errorMsg("according to " + find_mount_point.PATH_MTAB_FILE + ", " +
+                        mp.fsname + " is already mounted on " + mp.dir)
+                }
+            }
+            None {
+                // ...mount this thing
+                if singleMount(mut &mtcur, true) != 0 {
+                    // Count number of failed mounts
+                    rc += 1
+                }
+            }
+        }
+    }
+    return rc
+}
