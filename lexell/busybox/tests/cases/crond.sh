@@ -231,7 +231,8 @@ ns '
 printf '\''%s\n'\'' '\''# comment'\'' '\''  # indented comment'\'' '\''@reboot echo a \'\'' '\''   b >> /var/run/out # c'\'' '\''@reboot echo "x#y" >> /var/run/out'\'' '\''@reboot echo "tab	sep" >> /var/run/out'\'' > $CT/root
 chmod 644 $CT/root
 run 2 -f -d 5 | grep -v "^crond: crond ("
-cat /var/run/out
+# the three @reboot jobs run at once: the order of their lines is not fixed
+sort /var/run/out
 '
 ## crond does not run @reboot jobs twice
 ns '
