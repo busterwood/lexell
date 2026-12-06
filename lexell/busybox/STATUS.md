@@ -203,6 +203,7 @@
 | pwd | coreutils/pwd.c | 1/1 | 16/16 |  |
 | pwdx | procps/pwdx.c |  | 14/14 |  |
 | rdate | util-linux/rdate.c | - | 26/26 | - |
+| rdev | util-linux/rdev.c | no upstream tests | 4/4 + 1 skipped (the success path needs a block node whose st_rdev matches "/", and an unprivileged user namespace cannot mknod device nodes - CAP_MKNOD is checked in the initial namespace; cases cover the failure path, an empty /dev, operands and --help) | n/a |
 | readahead | miscutils/readahead.c | - | 13/13 | - |
 | readlink | coreutils/readlink.c | 6/6 | 26/26 |  |
 | readprofile | util-linux/readprofile.c | - | 30/30 (synthetic profile + System.map fixtures; -M/-r only reach the hardcoded /proc/profile error path here) |  |
