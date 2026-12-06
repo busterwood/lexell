@@ -1,0 +1,759 @@
+// fsck: a port of e2fsprogs/fsck.c (the brief says util-linux; in this tree
+// the file is e2fsprogs/fsck.c).
+// applet: fsck
+//
+// fsck --- A generic, parallelizing front-end for the fsck program.
+// Written by Theodore Ts'o, <tytso@mit.edu>
+//
+// It does not guess filesystem types from on-disk format: it is a driver that
+// spawns fsck.<type> for each filesystem, in pass order, optionally several at
+// once on different base devices. FEATURE_FSCK_LABEL is on, so a LABEL=/UUID=
+// device is resolved first through volume_id (the /dev scan).
+
+import "../libbb/bb"
+import "../libbb/errnoset"
+import "../libbb/num"
+import "../libbb/sys"
+import "../libbb/volume_id"
+import "../libbb/vfork_daemon_rexec"
+import "../libbb/xio"
+
+const BB_VER: str = "1.39.0.git"
+
+const EXIT_OK: int = 0
+const EXIT_NONDESTRUCT: int = 1
+const EXIT_DESTRUCT: int = 2
+const EXIT_UNCORRECTED: int = 4
+const EXIT_ERROR: int = 8
+const EXIT_USAGE: int = 16
+
+const FLAG_DONE: int = 1
+const ECHILD: int = 10
+
+const FS_TYPE_FLAG_NORMAL: int = 0
+const FS_TYPE_FLAG_OPT: int = 1
+const FS_TYPE_FLAG_NEGOPT: int = 2
+
+const FLAG_WAIT_ALL: int = 0
+const FLAG_WAIT_ATLEAST_ONE: int = sys.WNOHANG
+
+type FsInfo = record {
+    device: str
+    mountpt: str
+    fsType: str
+    opts: str
+    passno: int
+    flags: int
+}
+
+type FsckInstance = record {
+    pid: int
+    prog: str
+    device: str
+    baseDevice: Option[str]
+}
+
+type G = record {
+    args: []str
+    numArgs: int
+    verbose: int
+    fsTypeList: []str
+    fsTypeFlag: []int
+    fsTypeNegated: int          // -1 not yet known, 0 no, 1 yes
+    noexecute: bool
+    serialize: bool
+    skipRoot: bool
+    parallelRoot: bool
+    forceAllParallel: bool
+    killSent: bool
+    numRunning: int
+    maxRunning: int
+    fstype: Option[str]
+    filesysInfo: []FsInfo
+    instanceList: []FsckInstance
+    cache: volume_id.Cache
+}
+
+// The types whose filesystems are not checked.
+const IGNORED_TYPES: []str = [
+    "ignore", "iso9660", "nfs", "proc", "sw", "swap", "tmpfs", "devpts",
+]
+
+fn isDigit(c: byte): bool { return c >= '0' && c <= '9' }
+fn isAlpha(c: byte): bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+fn hasPre(s: &str, p: &str): bool { return len(s) >= len(p) && s[0..len(p)] == p }
+
+// setbuf(stdout, NULL): every printf in the C is out before the next statement,
+// which matters when fsck children write to the same stdout.
+fn out(s: &str) {
+    bb.out(s)
+    bb.flushAll()
+}
+
+fn findChar(s: &str, ch: byte): int {
+    for i in 0..len(s) { if s[i] == ch { return i } }
+    return -1
+}
+
+fn inStrings(list: &[str], s: &str): bool {
+    for x in list { if x == s { return true } }
+    return false
+}
+
+// Return the "base device" given a particular device; this is used to assure
+// that we only fsck one partition on a particular drive at any one time.
+// Otherwise, the disk heads will be seeking all over the place. None when the
+// base device cannot be determined.
+fn baseDevice(device: &str): Option[str] {
+    // Skip over "/dev/"; if it's not present, give up
+    if !hasPre(device, "/dev/") { return None }
+    let cp = device[5..]
+
+    // For md devices, we treat them all as if they were all on one disk,
+    // since we don't know how to parallelize them.
+    if len(cp) >= 2 && cp[0] == 'm' && cp[1] == 'd' {
+        return Some("/dev/md")
+    }
+
+    // Handle DAC 960 devices
+    if hasPre(cp, "rd/") {
+        let d = cp[3..]
+        if len(d) < 4 || d[0] != 'c' || !isDigit(d[1]) || d[2] != 'd' || !isDigit(d[3]) {
+            return None
+        }
+        return Some("/dev/rd/" + d[0..4].clone())
+    }
+
+    // Now let's handle /dev/hd* and /dev/sd* devices....
+    if len(cp) >= 2 && (cp[0] == 'h' || cp[0] == 's') && cp[1] == 'd' {
+        var i = 2
+        // If there's a single number after /dev/hd, skip it
+        if i < len(cp) && isDigit(cp[i]) { i += 1 }
+        // What follows must be an alpha char, or give up
+        if i >= len(cp) || !isAlpha(cp[i]) { return None }
+        return Some("/dev/" + cp[0..i + 1].clone())
+    }
+
+    return None
+}
+
+fn createFsDevice(g: mut &G, device: &str, mntpnt: &str, typ: &str, opts: &str, passno: int) {
+    var t = typ.clone()
+    if findChar(t, ',') >= 0 { t = "auto" }
+    append(mut &g.filesysInfo, FsInfo{device: device.clone(), mountpt: mntpnt.clone(), fsType: t,
+        opts: opts.clone(), passno: if passno < 0 { 1 } else { passno }, flags: 0})
+}
+
+// glibc's decode_name: the escapes getmntent writes, and a doubled backslash.
+fn decodeName(s: &str): str {
+    var out = ""
+    var i = 0
+    while i < len(s) {
+        if s[i] == '\\' {
+            if i + 1 < len(s) && s[i + 1] == '\\' {
+                out.addByte('\\')
+                i += 2
+                continue
+            }
+            if i + 3 < len(s) {
+                let t = s[i + 1..i + 4]
+                if t == "040" { out.addByte(' '); i += 4; continue }
+                if t == "011" { out.addByte('\t'); i += 4; continue }
+                if t == "012" { out.addByte('\n'); i += 4; continue }
+                if t == "134" { out.addByte('\\'); i += 4; continue }
+            }
+        }
+        out.addByte(s[i])
+        i += 1
+    }
+    return out
+}
+
+// C's atoi for a pass number.
+fn atoi(s: &str): int {
+    var i = 0
+    while i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') { i += 1 }
+    var neg = false
+    if i < len(s) && (s[i] == '+' || s[i] == '-') { neg = s[i] == '-'; i += 1 }
+    var v = 0
+    while i < len(s) && isDigit(s[i]) {
+        v = v *% 10 +% int(s[i] - '0')
+        i += 1
+    }
+    return if neg { 0 -% v } else { v }
+}
+
+fn isBlank(c: byte): bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+// getmntent_r of one line (buffer 1024 in load_fs_info): the fields, with the
+// pass number (the sixth).
+fn parseFstabLine(line: &str, g: mut &G) {
+    var i = 0
+    while i < len(line) && isBlank(line[i]) { i += 1 }
+    // glibc skips empty lines and comments
+    if i >= len(line) || line[i] == '#' { return }
+    var fields: []str = []
+    while i < len(line) {
+        while i < len(line) && isBlank(line[i]) { i += 1 }
+        if i >= len(line) { break }
+        let st = i
+        while i < len(line) && !isBlank(line[i]) { i += 1 }
+        append(mut &fields, line[st..i].clone())
+    }
+    if len(fields) == 0 { return }
+    let fsname = decodeName(&fields[0])
+    let dir = if len(fields) > 1 { decodeName(&fields[1]) } else { "" }
+    let typ = if len(fields) > 2 { decodeName(&fields[2]) } else { "" }
+    let opts = if len(fields) > 3 { decodeName(&fields[3]) } else { "" }
+    let passno = if len(fields) > 5 { atoi(&fields[5]) } else { 0 }
+    createFsDevice(mut &g, &fsname, &dir, &typ, &opts, passno)
+}
+
+// Load the filesystem database from fstab (setmntent + getmntent_r with a
+// 1024-byte buffer; a missing file only warns).
+fn loadFsInfo(g: mut &G, fstab: &str) {
+    // setmntent: a file that cannot be opened warns; a read that fails after
+    // the open (a directory) simply yields no entries, as glibc does.
+    let fd = sys.open(fstab, sys.O_RDONLY)
+    if fd < 0 {
+        bb.perrorMsg("can't read '" + fstab + "'")
+        return
+    }
+    var text = ""
+    match xio.readAllFd(fd) {
+        Some(t) { text = t }
+        None {}
+    }
+    sys.close(fd)
+    var st = 0
+    var i = 0
+    while i <= len(text) {
+        if i == len(text) || text[i] == '\n' {
+            parseFstabLine(text[st..i], mut &g)
+            st = i + 1
+        } else if i - st == 1023 {
+            // fgets had a full buffer: parse it, the rest is another chunk
+            parseFstabLine(text[st..i], mut &g)
+            st = i
+        }
+        i += 1
+    }
+}
+
+// Lookup filesys in fstab and return the index of the corresponding entry.
+fn lookupInFsInfo(g: &G, filesys: &str): Option[int] {
+    for i in 0..len(g.filesysInfo) {
+        let fs = &g.filesysInfo[i]
+        if filesys == fs.device || filesys == fs.mountpt { return Some(i) }
+    }
+    return None
+}
+
+fn newArgs(g: mut &G): int {
+    append(mut &g.args, "")
+    g.numArgs += 1
+    return g.numArgs - 1
+}
+
+// qsort-free helper for the parallel instance list
+fn removeInstance(g: mut &G, at: int) {
+    var out: []FsckInstance = []
+    for i in 0..len(g.instanceList) {
+        if i != at { append(mut &out, g.instanceList[i].clone()) }
+    }
+    g.instanceList = out
+}
+
+// Send a signal to all outstanding fsck child processes.
+// SIGNALS: the C's record_signo sets bb_got_signal and this kills the children
+// with SIGTERM on the first pass that sees it. The port installs no handler
+// (see the note in main), so gotSignal stays false.
+fn killAllIfGotSignal(g: mut &G) {
+    if bb.gotSignal() == 0 || g.killSent { return }
+    for inst in &g.instanceList {
+        sys.kill(inst.pid, sys.SIGTERM)
+    }
+    g.killSent = true
+}
+
+// Wait for one child process to exit; when it does, unlink it from the list of
+// executing child processes and return its exit status. If there is no exited
+// child, return -1.
+fn waitOne(g: mut &G, flags: int): int {
+    if len(g.instanceList) == 0 { return -1 }
+    while true {
+        let w = vfork_daemon_rexec.safeWaitpid(-1, flags)
+        killAllIfGotSignal(mut &g)
+        if w.pid == 0 { return -1 }           // WNOHANG and no child exited
+        if w.pid < 0 {
+            if sys.errno() == ECHILD {    // paranoia
+                bb.errorMsg("wait: no more children")
+                return -1
+            }
+            bb.perrorMsg("wait")
+            continue
+        }
+        var found = -1
+        for i in 0..len(g.instanceList) {
+            if g.instanceList[i].pid == w.pid { found = i; break }
+        }
+        if found < 0 { continue }
+        var exitcode = sys.wexitstatus(w.status)
+        if sys.wifsignaled(w.status) {
+            let sig = sys.wtermsig(w.status)
+            exitcode = EXIT_UNCORRECTED
+            if sig != sys.SIGINT {
+                out("Warning: " + g.instanceList[found].prog + " " + g.instanceList[found].device
+                    + " terminated by signal " + sig.toStr() + "\n")
+                exitcode = EXIT_ERROR
+            }
+        }
+        if g.verbose > 1 {
+            out("Finished with " + g.instanceList[found].device + " (exit status "
+                + exitcode.toStr() + ")\n")
+        }
+        g.numRunning -= 1
+        removeInstance(mut &g, found)
+        return exitcode
+    }
+}
+
+// Wait until all executing child processes have exited; return the logical OR
+// of all of their exit code values.
+fn waitMany(g: mut &G, flags: int): int {
+    var globalStatus = 0
+    var waitFlags = 0
+    while true {
+        let es = waitOne(mut &g, waitFlags)
+        if es == -1 { break }
+        globalStatus |= es
+        waitFlags |= flags
+    }
+    return globalStatus
+}
+
+// Execute a particular fsck program, and link it into the list of child
+// processes we are waiting for.
+fn execute(g: mut &G, typ: &str, deviceIn: &str, mntpt: &str) {
+    g.args[0] = "fsck." + typ
+
+    // resolve_mount_spec(&device); NB: the possible new pointer is malloced
+    var device = deviceIn.clone()
+    match volume_id.resolveMountSpec(mut &g.cache, &device) {
+        Some(res) {
+            match res {
+                Some(d) { device = d }
+                None {}
+            }
+        }
+        None {}
+    }
+
+    g.args[g.numArgs - 2] = device.clone()
+
+    if g.verbose > 0 || g.noexecute {
+        var line = "[" + g.args[0] + " (" + g.numRunning.toStr() + ") -- " + mntpt + "]"
+        for i in 0..g.numArgs - 1 { line += " " + g.args[i] }
+        out(line + "\n")
+    }
+
+    // Fork and execute the correct program.
+    var pid = -1
+    if !g.noexecute {
+        pid = vfork_daemon_rexec.spawn(g.args[0..g.numArgs - 1])
+        if pid < 0 {
+            errnoset.setErrno(vfork_daemon_rexec.spawnErrno())
+            bb.perrorMsg(g.args[0])
+        }
+    }
+
+    // No child, so don't record an instance
+    if pid <= 0 { return }
+
+    append(mut &g.instanceList, FsckInstance{pid: pid, prog: g.args[0].clone(),
+        device: device.clone(), baseDevice: baseDevice(&device)})
+}
+
+fn isPrefixedNo(s: &str): bool { return hasPre(s, "no") }
+
+// Run the fsck program on a particular device. If the type is specified using
+// -t, and it isn't prefixed with "no" (as in "noext2") and only one filesystem
+// type is specified, then use that type regardless of what is in fstab.
+fn fsckDevice(g: mut &G, device: &str, mntpt: &str, fsType: &str) {
+    var typ = "auto"
+    if fsType != "auto" {
+        typ = fsType.clone()
+        if g.verbose > 2 { out("using filesystem type '" + typ + "' from fstab\n") }
+    } else {
+        var useT = false
+        match &g.fstype {
+            Some(ft) {
+                if !isPrefixedNo(ft) && !hasPre(ft, "opts=") && !hasPre(ft, "loop") &&
+                    findChar(ft, ',') < 0 {
+                    typ = ft.clone()
+                    useT = true
+                }
+            }
+            None {}
+        }
+        if g.verbose > 2 {
+            if useT { out("using filesystem type '" + typ + "' from -t\n") }
+            else { out("using filesystem type '" + typ + "' (default)\n") }
+        }
+    }
+
+    g.numRunning += 1
+    execute(mut &g, &typ, device, mntpt)
+}
+
+// Returns true if a partition on the same disk is already being checked.
+fn deviceAlreadyActive(g: &G, device: &str): bool {
+    if g.forceAllParallel { return false }
+
+    // Don't check a soft raid disk with any other disk
+    if len(g.instanceList) > 0 &&
+        (hasPre(&g.instanceList[0].device, "/dev/md") || hasPre(device, "/dev/md")) {
+        return true
+    }
+
+    let base = baseDevice(device)
+    // If we don't know the base device, assume that the device is already
+    // active if there are any fsck instances running.
+    match &base {
+        None { return len(g.instanceList) != 0 }
+        Some(b) {
+            for inst in &g.instanceList {
+                match &inst.baseDevice {
+                    None { return true }
+                    Some(ib) { if ib == b { return true } }
+                }
+            }
+        }
+    }
+    return false
+}
+
+// This function returns true if a particular option appears in a
+// comma-delimited options list.
+fn optInList(opt: &str, optlist: &str): bool {
+    if len(optlist) == 0 { return false }
+    var i = 0
+    while i + len(opt) <= len(optlist) {
+        if optlist[i..i + len(opt)] == opt {
+            // neither "opt.." nor "xxx,opt.."
+            if i == 0 || optlist[i - 1] == ',' {
+                // neither "..opt" nor "..opt,xxx"
+                if i + len(opt) == len(optlist) || optlist[i + len(opt)] == ',' {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+// See if the filesystem matches the criteria given by the -t option.
+fn fsMatch(g: &G, fs: &FsInfo): bool {
+    if len(g.fsTypeList) == 0 { return true }
+
+    var ret = false
+    var checkedType = 0
+    for n in 0..len(g.fsTypeList) {
+        let cp = &g.fsTypeList[n]
+        if g.fsTypeFlag[n] == FS_TYPE_FLAG_NORMAL {
+            checkedType += 1
+            if cp == fs.fsType { ret = true }
+        } else if g.fsTypeFlag[n] == FS_TYPE_FLAG_NEGOPT {
+            if optInList(cp, &fs.opts) { return false }
+        } else {
+            if !optInList(cp, &fs.opts) { return false }
+        }
+    }
+    if checkedType == 0 { return true }
+    return if g.fsTypeNegated == 1 { !ret } else { ret }
+}
+
+// Check if we should ignore this filesystem.
+fn ignore(g: &G, fs: &FsInfo): bool {
+    // If the pass number is 0, ignore it.
+    if fs.passno == 0 { return true }
+    // If a specific fstype is specified, and it doesn't match, ignore it.
+    if !fsMatch(g, fs) { return true }
+    // Are we ignoring this type?
+    if inStrings(IGNORED_TYPES, &fs.fsType) { return true }
+    // We can and want to check this file system type.
+    return false
+}
+
+// Check all file systems, using the fstab table.
+fn checkAll(g: mut &G): int {
+    var status = EXIT_OK
+
+    if g.verbose > 0 { out("Checking all filesystems\n") }
+
+    // Do an initial scan; mark filesystems which should be ignored as done.
+    for i in 0..len(g.filesysInfo) {
+        if ignore(&g, &g.filesysInfo[i]) { g.filesysInfo[i].flags |= FLAG_DONE }
+    }
+
+    // Find and check the root filesystem.
+    if !g.parallelRoot {
+        for i in 0..len(g.filesysInfo) {
+            if g.filesysInfo[i].mountpt == "/" {
+                if !g.skipRoot && !ignore(&g, &g.filesysInfo[i]) {
+                    let dev = g.filesysInfo[i].device.clone()
+                    let mnt = g.filesysInfo[i].mountpt.clone()
+                    let typ = g.filesysInfo[i].fsType.clone()
+                    fsckDevice(mut &g, &dev, &mnt, &typ)
+                    status |= waitMany(mut &g, FLAG_WAIT_ALL)
+                    if status > EXIT_NONDESTRUCT { return status }
+                }
+                g.filesysInfo[i].flags |= FLAG_DONE
+                break
+            }
+        }
+    }
+    // This is for the bone-headed user who has root filesystem listed twice.
+    // "Skip root" will skip _all_ root entries.
+    if g.skipRoot {
+        for i in 0..len(g.filesysInfo) {
+            if g.filesysInfo[i].mountpt == "/" { g.filesysInfo[i].flags |= FLAG_DONE }
+        }
+    }
+
+    var notDoneYet = true
+    var passno = 1
+    while notDoneYet {
+        notDoneYet = false
+        var passDone = true
+
+        var i = 0
+        while i < len(g.filesysInfo) {
+            if bb.gotSignal() != 0 { break }
+            if g.filesysInfo[i].flags & FLAG_DONE != 0 { i += 1; continue }
+            // If the filesystem's pass number is higher than the current pass
+            // number, then we didn't do it yet.
+            if g.filesysInfo[i].passno > passno { notDoneYet = true; i += 1; continue }
+            // If a filesystem on a particular device has already been spawned,
+            // then we need to defer this to another pass.
+            if deviceAlreadyActive(&g, &g.filesysInfo[i].device) { passDone = false; i += 1; continue }
+
+            let dev = g.filesysInfo[i].device.clone()
+            let mnt = g.filesysInfo[i].mountpt.clone()
+            let typ = g.filesysInfo[i].fsType.clone()
+            // Spawn off the fsck process
+            fsckDevice(mut &g, &dev, &mnt, &typ)
+            g.filesysInfo[i].flags |= FLAG_DONE
+            i += 1
+
+            // Only do one filesystem at a time, or if we have a limit on the
+            // number of fsck's extant at one time, apply that limit.
+            if g.serialize || g.numRunning >= g.maxRunning {
+                passDone = false
+                break
+            }
+        }
+        if bb.gotSignal() != 0 { break }
+        if g.verbose > 1 { out("--waiting-- (pass " + passno.toStr() + ")\n") }
+        status |= waitMany(mut &g, if passDone { FLAG_WAIT_ALL } else { FLAG_WAIT_ATLEAST_ONE })
+        if passDone {
+            if g.verbose > 1 { out("----------------------------------\n") }
+            passno += 1
+        } else {
+            notDoneYet = true
+        }
+    }
+    killAllIfGotSignal(mut &g)
+    status |= waitMany(mut &g, FLAG_WAIT_ATLEAST_ONE)
+    return status
+}
+
+// Deal with the fsck -t argument.
+fn compileFsType(g: mut &G, fsType: &str) {
+    g.fsTypeList = []
+    g.fsTypeFlag = []
+    g.fsTypeNegated = -1
+
+    var chunks: []str = []
+    var start = 0
+    for i in 0..len(fsType) {
+        if fsType[i] == ',' {
+            append(mut &chunks, fsType[start..i].clone())
+            start = i + 1
+        }
+    }
+    append(mut &chunks, fsType[start..len(fsType)].clone())
+
+    for chunk in chunks {
+        var str = chunk.clone()
+        var negate = false
+        if hasPre(str, "no") {
+            str = str[2..].clone()
+            negate = true
+        } else if len(str) > 0 && str[0] == '!' {
+            str = str[1..].clone()
+            negate = true
+        }
+        var isOpt = false
+        if str == "loop" {
+            // loop is really short-hand for opts=loop
+            isOpt = true
+        } else if hasPre(str, "opts=") {
+            str = str[5..].clone()
+            isOpt = true
+        }
+        if isOpt {
+            append(mut &g.fsTypeFlag, if negate { FS_TYPE_FLAG_NEGOPT } else { FS_TYPE_FLAG_OPT })
+        } else {
+            let nv = if negate { 1 } else { 0 }
+            if g.fsTypeNegated == -1 { g.fsTypeNegated = nv }
+            if g.fsTypeNegated != nv {
+                bb.errorMsgAndDie("either all or none of the filesystem types passed to -t must be prefixed with 'no' or '!'")
+            }
+            append(mut &g.fsTypeFlag, FS_TYPE_FLAG_NORMAL)
+        }
+        append(mut &g.fsTypeList, str)
+    }
+}
+
+pub fn main(argv: []str): int {
+    var g = G{args: [], numArgs: 0, verbose: 0, fsTypeList: [], fsTypeFlag: [], fsTypeNegated: -1,
+        noexecute: false, serialize: false, skipRoot: false, parallelRoot: false,
+        forceAllParallel: false, killSent: false, numRunning: 0, maxRunning: 0x7fffffff,
+        fstype: None, filesysInfo: [], instanceList: [], cache: volume_id.newCache()}
+
+    // SIGNALS: the C installs record_signo for SIGINT and SIGTERM without
+    // SA_RESTART and checks bb_got_signal between passes, killing the children
+    // with SIGTERM; the port installs no handler (see STATUS.md).
+    var optsForFsck = false
+    var doall = false
+    var notitle = false
+    var devices: []str = []
+    newArgs(mut &g)                   // G.args[0], replaced by fsck.<type>
+
+    var i = 1
+    while i < len(argv) {
+        let arg = &argv[i]
+        // "/dev/blk" or "/path" or "UUID=xxx" or "LABEL=xxx"
+        if (len(arg) > 0 && arg[0] == '/' && !optsForFsck) || findChar(arg, '=') >= 0 {
+            append(mut &devices, arg.clone())
+            i += 1
+            continue
+        }
+        if len(arg) == 0 || arg[0] != '-' || optsForFsck {
+            let k = newArgs(mut &g)
+            g.args[k] = arg.clone()
+            i += 1
+            continue
+        }
+        if arg == "--" {
+            optsForFsck = true
+            i += 1
+            continue
+        }
+
+        var optpos = 0
+        var options = ""
+        var j = 1
+        while j < len(arg) {
+            let c = arg[j]
+            if c == 'A' {
+                doall = true
+            } else if c == 'V' {
+                g.verbose += 1
+            } else if c == 'N' {
+                g.noexecute = true
+            } else if c == 'R' {
+                g.skipRoot = true
+            } else if c == 'T' {
+                notitle = true
+            } else if c == 'P' {
+                g.parallelRoot = true
+            } else if c == 's' {
+                g.serialize = true
+            } else if c == 't' {
+                if g.fstype.isSome() { bb.showUsage() }
+                var tmp = ""
+                if j + 1 < len(arg) {
+                    tmp = arg[j + 1..len(arg)].clone()
+                } else {
+                    i += 1
+                    if i >= len(argv) { bb.showUsage() }
+                    tmp = argv[i].clone()
+                }
+                g.fstype = Some(tmp.clone())
+                compileFsType(mut &g, &tmp)
+                j = len(arg)
+                continue
+            } else if c == '?' {
+                bb.showUsage()
+            } else {
+                optpos += 1
+                options.addByte(c)
+            }
+            j += 1
+        }
+        if optpos > 0 {
+            let k = newArgs(mut &g)
+            g.args[k] = "-" + options
+        }
+        i += 1
+    }
+
+    if bb.hasEnv("FSCK_FORCE_ALL_PARALLEL") { g.forceAllParallel = true }
+    match bb.getenv("FSCK_MAX_INST") {
+        Some(t) { g.maxRunning = num.xatoi(&t) }
+        None {}
+    }
+    newArgs(mut &g)                  // G.args[num_args - 2] will be replaced by <device>
+    newArgs(mut &g)                  // G.args[num_args - 1] is the last, NULL element
+
+    if !notitle { out("fsck (busybox " + BB_VER + ")\n") }
+
+    // Even plain "fsck /dev/hda1" needs fstab to get fs type, so we are
+    // scanning it anyway.
+    var fstab = "/etc/fstab"
+    match bb.getenv("FSTAB_FILE") {
+        Some(f) { fstab = f }
+        None {}
+    }
+    loadFsInfo(mut &g, &fstab)
+
+    if len(devices) == 0 {
+        g.serialize = true
+        doall = true
+    }
+    if doall { return checkAll(mut &g) }
+
+    var status = 0
+    for di in 0..len(devices) {
+        if bb.gotSignal() != 0 {
+            killAllIfGotSignal(mut &g)
+            break
+        }
+        var dev = devices[di].clone()
+        match lookupInFsInfo(&g, &dev) {
+            Some(k) {
+                dev = g.filesysInfo[k].device.clone()
+                let mnt = g.filesysInfo[k].mountpt.clone()
+                let typ = g.filesysInfo[k].fsType.clone()
+                fsckDevice(mut &g, &dev, &mnt, &typ)
+            }
+            None {
+                createFsDevice(mut &g, &dev, "", "auto", "", -1)
+                let k = len(g.filesysInfo) - 1
+                let mnt = g.filesysInfo[k].mountpt.clone()
+                let typ = g.filesysInfo[k].fsType.clone()
+                fsckDevice(mut &g, &dev, &mnt, &typ)
+            }
+        }
+        if g.serialize || g.numRunning >= g.maxRunning {
+            let es = waitOne(mut &g, 0)
+            if es >= 0 { status |= es }
+            if g.verbose > 1 { out("----------------------------------\n") }
+        }
+    }
+    status |= waitMany(mut &g, FLAG_WAIT_ALL)
+    return status
+}

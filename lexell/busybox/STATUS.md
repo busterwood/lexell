@@ -83,6 +83,7 @@
 | flock | util-linux/flock.c | - | 26/26 | 4/4 |
 | fold | coreutils/fold.c | 4/4 | 32/32 |  |
 | free | procps/free.c |  | 26/26 |  |
+| fsck | e2fsprogs/fsck.c | no upstream tests | 49/49 (FSTAB_FILE fixtures and fsck.<type> stubs in PATH: pass order, -A/-N/-P/-R/-T/-V/-s, -t lists/opts/no-prefixes, exit-code OR-ing, signaled children, fstab parsing and its 1023-byte line buffer, FSCK_MAX_INST/FSCK_FORCE_ALL_PARALLEL; LABEL=/UUID= stay unresolved because no block device is readable here; the C's SIGINT/SIGTERM record_signo handler is not ported, so a signal ends fsck by its default action instead of the OR-ed status) | n/a |
 | fsck.minix | util-linux/fsck_minix.c | no upstream tests | 174/174 | 30/30 |
 | fsync | coreutils/sync.c | n/a | 21/21 |  |
 | ftpd | networking/ftpd.c | - | 103/103 | - |
