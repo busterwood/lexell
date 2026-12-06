@@ -1,0 +1,495 @@
+// getty: open a tty, prompt for a login name, then invoke login
+// (loginutils/getty.c). The default login program is /bin/login; -l overrides
+// it. Writes a LOGIN_PROCESS utmp entry with syslog LOG_AUTH.
+
+import "../libbb/bb"
+import "../libbb/bb_do_delay"
+import "../libbb/getopt"
+import "../libbb/login"
+import "../libbb/num"
+import "../libbb/process_escape_sequence"
+import "../libbb/skip_whitespace"
+import "../libbb/speed_table"
+import "../libbb/sys"
+import "../libbb/syslog_j"
+import "../libbb/utmp"
+import "../libbb/xfuncs_j"
+import "../libbb/xio"
+import "io"
+
+// applet: getty
+
+const LOGIN_PROCESS_PATH: str = "/bin/login"
+const ISSUE_PATH: str = "/etc/issue"
+const MAX_SPEED: int = 10
+const LOG_AUTH: int = 32
+
+const F_INITSTRING: int = 1 << 0
+const F_LOCAL: int = 1 << 1
+const F_FAKEHOST: int = 1 << 2
+const F_CUSTISSUE: int = 1 << 3
+const F_RTSCTS: int = 1 << 4
+const F_NOISSUE: int = 1 << 5
+const F_LOGIN: int = 1 << 6
+const F_PARSE: int = 1 << 7
+const F_TIMEOUT: int = 1 << 8
+const F_WAITCRLF: int = 1 << 9
+const F_NOPROMPT: int = 1 << 10
+
+const TIOCSCTTY: int = 0x540e
+const TIOCNOTTY: int = 0x5409
+const F_GETFL: int = 3
+const F_SETFL: int = 4
+
+// struct termios (glibc x86-64, 60 bytes).
+const CC_OFS: int = 17
+const VINTR: int = 0
+const VQUIT: int = 1
+const VERASE: int = 2
+const VKILL: int = 3
+const VEOF: int = 4
+const VTIME: int = 5
+const VMIN: int = 6
+const VSWTC: int = 7
+const VEOL: int = 11
+
+const ISIG: int = 0x1
+const ICANON: int = 0x2
+const ECHO: int = 0x8
+const ECHOE: int = 0x10
+const ECHOK: int = 0x20
+const ECHONL: int = 0x40
+const ECHOCTL: int = 0x200
+const ECHOKE: int = 0x800
+
+const OPOST: int = 0x1
+const ONLCR: int = 0x4
+const ICRNL: int = 0x100
+const IXON: int = 0x400
+const IXOFF: int = 0x1000
+
+const CS8: int = 0x30
+const CSTOPB: int = 0x40
+const CREAD: int = 0x80
+const PARENB: int = 0x100
+const PARODD: int = 0x200
+const HUPCL: int = 0x400
+const CLOCAL: int = 0x800
+const CBAUD: int = 0x100f
+const CBAUDEX: int = 0x1000
+const CIBAUD: int = 0x100f0000
+const CMSPAR: int = 0x40000000
+const CRTSCTS: int = 0x80000000
+
+var ttyAttrs: []byte = array(60, byte(0))
+var eol: byte = 13
+var ttyName: str = ""
+var fakehost: Option[str] = None
+var issueFile: str = ISSUE_PATH
+var loginPath: str = LOGIN_PROCESS_PATH
+var initString: str = ""
+var numspeed: int = 0
+var speeds: []int = []
+var options: int = 0
+var deadlineMs: int = -1
+
+fn u32at(t: &[byte], at: int): int {
+    return int(t[at]) | (int(t[at + 1]) << 8) | (int(t[at + 2]) << 16) | (int(t[at + 3]) << 24)
+}
+
+fn setU32(t: mut &[byte], at: int, v: int) {
+    t[at] = byte(v & 0xff)
+    t[at + 1] = byte((v >> 8) & 0xff)
+    t[at + 2] = byte((v >> 16) & 0xff)
+    t[at + 3] = byte((v >> 24) & 0xff)
+}
+
+fn nowMs(): int {
+    let t = sys.clockGettime(sys.CLOCK_MONOTONIC)
+    return t.sec * 1000 + t.nsec / 1000000
+}
+
+fn isDigit(c: byte): bool { return c >= '0' && c <= '9' }
+
+// bcode: a baud rate for the string; negative on a bad number or unknown rate.
+fn bcode(s: &str): int {
+    let n = num.strtou(s, 10)
+    if n.err != 0 { return -1 }
+    if n.value > 0x7fffffff { return -1 }
+    let b = speed_table.ttyValueToBaud(n.value)
+    if b == 0xffffffff { return -1 }
+    return b
+}
+
+// parse_speeds: comma-separated baud rates (an empty token is a bad speed).
+fn parseSpeeds(arg: &str) {
+    var list = speeds.clone()
+    var start = 0
+    while true {
+        var end = start
+        while end < len(arg) && arg[end] != ',' { end += 1 }
+        let tok = arg[start..end]
+        let s = bcode(tok)
+        if s < 0 { bb.errorMsgAndDie("bad speed: " + tok) }
+        append(mut &list, s)
+        numspeed += 1
+        if numspeed > MAX_SPEED { bb.errorMsgAndDie("too many alternate speeds") }
+        if end >= len(arg) { break }
+        start = end + 1
+    }
+    speeds = list
+}
+
+fn parseArgs(argv: []str) {
+    let o = getopt.getopt32(&argv, "^I:LH:f:hil:mt:+wn\0-2")
+    options = o.flags
+    if o.on('I') { initString = process_escape_sequence.processEscapes(o.arg('I')) }
+    if o.on('H') { fakehost = Some(o.arg('H').clone()) }
+    if o.on('f') { issueFile = o.arg('f').clone() }
+    if o.on('l') { loginPath = o.arg('l').clone() }
+    var timeout = 0
+    if o.on('t') { timeout = o.num('t') }
+    let ops = o.argv
+    // Both "baudrate tty" and "tty baudrate" are accepted.
+    ttyName = ops[0].clone()
+    var ts = ops[1].clone()
+    if len(ops[0]) > 0 && isDigit(ops[0][0]) {
+        ttyName = ops[1].clone()
+        ts = ops[0].clone()
+    }
+    parseSpeeds(&ts)
+    if len(ops) > 2 { sys.setenv("TERM", &ops[2]) }
+    if timeout > 0 { deadlineMs = nowMs() + timeout * 1000 }
+}
+
+fn setTtyAttrs() {
+    let a = ttyAttrs.clone()
+    if sys.tcsetattr(0, 0, &a) < 0 { bb.perrorMsgAndDie("tcsetattr") }
+}
+
+fn readTtyAttrs(): int {
+    var a: []byte = array(60, byte(0))
+    let r = sys.tcgetattr(0, mut &a)
+    ttyAttrs = a
+    return r
+}
+
+fn setSpeed(speed: int) {
+    var a = ttyAttrs.clone()
+    sys.cfsetspeed(mut &a, speed)
+    ttyAttrs = a
+}
+
+// init_tty_attrs: raw mode, eight-bit, blocking i/o, the requested speed.
+fn initTtyAttrs(speed: int) {
+    // The C bounds tcdrain with alarm(5); a pty always drains here.
+    // SIGNALS: the C's signal_no_SA_RESTART(SIGALRM, record_signo) only interrupts tcdrain.
+    sys.tcdrain(0)
+    sys.tcflush(0, 2)                    // TCIOFLUSH
+    var a = ttyAttrs.clone()
+    if speed != 0 {
+        sys.cfsetspeed(mut &a, speed)
+    }
+    var cflag = u32at(&a, 8)
+    cflag = cflag & (CSTOPB | PARENB | PARODD | CMSPAR | CBAUD | CBAUDEX | CIBAUD)
+    cflag = cflag | CS8 | HUPCL | CREAD
+    if options & F_LOCAL != 0 { cflag = cflag | CLOCAL }
+    if options & F_RTSCTS != 0 { cflag = cflag | CRTSCTS }
+    setU32(mut &a, 8, cflag)
+    setU32(mut &a, 0, 0)                 // c_iflag
+    setU32(mut &a, 12, 0)                // c_lflag
+    setU32(mut &a, 4, OPOST | ONLCR)
+    a[CC_OFS + VMIN] = 1
+    a[CC_OFS + VTIME] = 0
+    a[16] = 0                            // c_line
+    ttyAttrs = a
+    setTtyAttrs()
+}
+
+// finalize_tty_attrs: the settings login inherits (canonical, echo, signals).
+fn finalizeTtyAttrs() {
+    var a = ttyAttrs.clone()
+    var iflag = u32at(&a, 0) | IXON | IXOFF
+    if eol == 13 { iflag = iflag | ICRNL }
+    setU32(mut &a, 0, iflag)
+    var lflag = u32at(&a, 12)
+    lflag = lflag | ICANON | ISIG | ECHO | ECHOE | ECHOK | ECHOKE | ECHOCTL
+    setU32(mut &a, 12, lflag)
+    a[CC_OFS + VINTR] = 3                 // ^C
+    a[CC_OFS + VQUIT] = 28                // ^\
+    a[CC_OFS + VEOF] = 4                  // ^D
+    a[CC_OFS + VSWTC] = 0
+    a[CC_OFS + VKILL] = 21                // ^U
+    a[CC_OFS + VEOL] = 10
+    ttyAttrs = a
+    setTtyAttrs()
+    bb.out("\n")
+    bb.flushAll()
+}
+
+// open_tty: open TTY_NAME as fd 0, or take the already open stdin.
+fn openTty() {
+    if ttyName != "-" {
+        if len(ttyName) == 0 || ttyName[0] != '/' {
+            let old = ttyName.clone()
+            ttyName = bb.concatPath("/dev", &old)
+        }
+        sys.close(0)
+        let path = ttyName.clone()
+        let fd = xio.xopen(&path, sys.O_RDWR | sys.O_NONBLOCK)
+        // xopen uses fd 0; make that explicit for the compiler's eye
+        if fd != 0 { sys.dup2(fd, 0); sys.close(fd) }
+        sys.fchown(0, 0, 0)              // 0:0
+        sys.fchmod(0, 0x190)             // 0620
+    } else {
+        if sys.fcntl(0, F_GETFL, 0) & 3 != sys.O_RDWR {
+            bb.errorMsgAndDie("stdin is not open for read/write")
+        }
+        match sys.ttyname(0) {
+            Some(n) { ttyName = n }
+            None {}
+        }
+    }
+    let short = ttyName.clone()
+    bb.setApplet("getty: " + skip_whitespace.skipDevPfx(&short))
+}
+
+// auto_baud: extract the speed from a modem status message.
+fn autoBaud() {
+    ttyAttrs[CC_OFS + VMIN] = 0
+    setTtyAttrs()
+    if deadlineMs >= 0 {
+        let left = deadlineMs - nowMs()
+        if left <= 0 { finalizeTtyAttrs(); bb.xexit(0) }
+        if left < 1000 { sys.nanosleep(0, left * 1000000) } else { bb_do_delay.sleep1() }
+        if nowMs() >= deadlineMs { finalizeTtyAttrs(); bb.xexit(0) }
+    } else {
+        bb_do_delay.sleep1()
+    }
+    var buf: []byte = array(127, byte(0))
+    let n = sys.read(0, mut &buf, 127)
+    if n > 0 {
+        // Find the first digit; the rate runs from there.
+        var i = 0
+        while i < n {
+            if isDigit(buf[i]) { break }
+            i += 1
+        }
+        if i < n {
+            var end = i
+            while end < n && isDigit(buf[end]) { end += 1 }
+            if end == n {
+                let speed = bcode(strFromBytes(&buf[i..end]))
+                if speed > 0 { setSpeed(speed) }
+            }
+        }
+    }
+    ttyAttrs[CC_OFS + VMIN] = 1
+    setTtyAttrs()
+}
+
+// get_logname: the login name; None on BREAK when several speeds remain.
+fn getLogname(): Option[str] {
+    sys.nanosleep(0, 100000000)          // 0.1 sec
+    sys.tcflush(0, 0)                    // TCIFLUSH
+    var line: []byte = array(128, byte(0))
+    while true {
+        if options & F_NOISSUE == 0 {
+            bb.out("\r\n")               // puts("\r")
+            let issue = issueFile.clone()
+            let tty = ttyName.clone()
+            login.printLoginIssue(&issue, &tty)
+        }
+        login.printLoginPrompt()
+        var n = 0
+        var got = false
+        while true {
+            var waitMs = -1
+            if deadlineMs >= 0 {
+                waitMs = deadlineMs - nowMs()
+                if waitMs <= 0 { finalizeTtyAttrs(); bb.xexit(0) }
+            }
+            var fds = [io.pollFd(0, io.POLLIN)]
+            match io.poll(mut &fds, waitMs, 0) {
+                Ok(p) {
+                    if p.ready == 0 { finalizeTtyAttrs(); bb.xexit(0) }
+                }
+                Err(_) {
+                    // Do not report trivial EINTR/EIO errors.
+                    finalizeTtyAttrs()
+                    bb.xexit(0)
+                }
+            }
+            var b: []byte = [0]
+            let r = sys.read(0, mut &b, 1)
+            if r < 1 {
+                let e = sys.errno()
+                finalizeTtyAttrs()
+                if r < 0 && e != sys.EINTR && e != sys.EIO { bb.perrorMsgAndDie(bb.MSG_READ_ERROR) }
+                bb.xexit(0)
+            }
+            let c = b[0]
+            if c == 13 || c == 10 {
+                line[n] = byte(0)
+                eol = c
+                got = true
+                break
+            }
+            if c == 8 || c == 0x7f {         // CTL('H'), DEL
+                ttyAttrs[CC_OFS + VERASE] = c
+                if n > 0 {
+                    bb.outBytes(&[byte(8), byte(32), byte(8)])
+                    n -= 1
+                }
+            } else if c == 21 {              // CTL('U')
+                while n > 0 {
+                    bb.outBytes(&[byte(8), byte(32), byte(8)])
+                    n -= 1
+                }
+            } else if c == 3 || c == 4 {     // CTL('C'), CTL('D')
+                finalizeTtyAttrs()
+                bb.xexit(0)
+            } else if c == 0 {
+                // BREAK: with speeds to try, switch and prompt again.
+                if numspeed > 1 { return None }
+            } else if c < 32 {
+                // ignore garbage characters
+            } else if n < 127 {
+                bb.outBytes(&[c])
+                line[n] = c
+                n += 1
+            }
+        }
+        if got && line[0] != 0 { return Some(strFromBytes(&line[0..indexOfNul(&line, n)])) }
+    }
+}
+
+fn indexOfNul(line: &[]byte, n: int): int {
+    var i = 0
+    while i < n {
+        if line[i] == 0 { return i }
+        i += 1
+    }
+    return n
+}
+
+// wait for CR or LF before the issue (-w)
+fn waitCrLf() {
+    while true {
+        var waitMs = -1
+        if deadlineMs >= 0 {
+            waitMs = deadlineMs - nowMs()
+            if waitMs <= 0 { return }
+        }
+        var fds = [io.pollFd(0, io.POLLIN)]
+        match io.poll(mut &fds, waitMs, 0) {
+            Ok(p) { if p.ready == 0 { finalizeTtyAttrs(); bb.xexit(0) } }
+            Err(_) { finalizeTtyAttrs(); bb.xexit(0) }
+        }
+        var b: []byte = [0]
+        if sys.read(0, mut &b, 1) != 1 { return }
+        if b[0] == 10 || b[0] == 13 { return }
+    }
+}
+
+pub fn main(argv: []str): int {
+    ttyAttrs = array(60, byte(0))
+    eol = 13
+    speeds = []
+    numspeed = 0
+    fakehost = None
+    issueFile = ISSUE_PATH
+    loginPath = LOGIN_PROCESS_PATH
+    initString = ""
+    deadlineMs = -1
+
+    parseArgs(argv)
+
+    // Create a new session and pgrp, losing the controlling tty.
+    var pid = sys.setsid()
+    if pid < 0 {
+        pid = sys.getpid()
+        if sys.getsid(0) != pid { bb.perrorMsgAndDie("setsid") }
+        // Already a session leader: drop the old ctty so TIOCSCTTY can work.
+        let fd = sys.open("/dev/tty", sys.O_RDWR | sys.O_NONBLOCK)
+        if fd >= 0 {
+            // SIGNALS: the C ignores HUP around TIOCNOTTY (it signals the foreground pgrp).
+            let old = sys.signalDisp(sys.SIGHUP, 1)   // SIG_IGN
+            sys.ioctlInt(fd, TIOCNOTTY, 0)
+            sys.close(fd)
+            sys.signalDisp(sys.SIGHUP, old)
+        }
+    }
+
+    // Close stdio and stray descriptors.
+    let nullFd = xio.xopen("/dev/null", sys.O_RDWR)
+    if sys.dup2(nullFd, 1) < 0 { bb.perrorMsgAndDie("dup2") }
+    if sys.dup2(nullFd, 2) < 0 { bb.perrorMsgAndDie("dup2") }
+    var f = nullFd
+    while f > 2 {
+        sys.close(f)
+        f -= 1
+    }
+
+    syslog_j.openlog(&bb.applet(), syslog_j.LOG_PID, LOG_AUTH)
+
+    openTty()
+    xfuncs_j.ndelayOff(0)
+    if sys.dup2(0, 1) < 0 { bb.perrorMsgAndDie("dup2") }
+    if sys.dup2(0, 2) < 0 { bb.perrorMsgAndDie("dup2") }
+
+    // Steal the ctty if we do not have it yet.
+    let tsid = sys.tcgetsid(0)
+    if tsid < 0 || pid != tsid {
+        if sys.ioctlInt(0, TIOCSCTTY, 1) < 0 { bb.perrorMsgAndDie("TIOCSCTTY") }
+    }
+    if sys.tcsetpgrp(0, pid) < 0 { bb.perrorMsgAndDie("tcsetpgrp") }
+
+    if readTtyAttrs() < 0 { bb.perrorMsgAndDie("tcgetattr") }
+
+    utmp.updateUtmp(pid, utmp.LOGIN_PROCESS, Some(ttyName.clone()), Some("LOGIN"), fakehost.clone())
+
+    initTtyAttrs(speeds[0])
+
+    if options & F_INITSTRING != 0 {
+        let init = initString.clone()
+        bb.outBytes(init.bytes())
+    }
+    if options & F_PARSE != 0 { autoBaud() }
+
+    // SIGNALS: the C's alarm_handler (finalize, _exit_SUCCESS) becomes the
+    // deadline checked in getLogname/waitCrLf/autoBaud.
+    if options & F_WAITCRLF != 0 { waitCrLf() }
+
+    var logname: Option[str] = None
+    if options & F_NOPROMPT == 0 {
+        var baudIndex = 0
+        while true {
+            let r = getLogname()
+            match r {
+                Some(n) { logname = Some(n); break }
+                None {
+                    // BREAK with more speeds: try the next one.
+                    baudIndex = (baudIndex + 1) % numspeed
+                    setSpeed(speeds[baudIndex])
+                    setTtyAttrs()
+                }
+            }
+        }
+    }
+
+    deadlineMs = -1
+    finalizeTtyAttrs()
+
+    // Let login take care of password validation (-n passes no name: login
+    // asks for the username itself).
+    let loginProg = loginPath.clone()
+    var args: []str = [loginProg.clone(), "--"]
+    match logname {
+        Some(n) { append(mut &args, n) }
+        None {}
+    }
+    bb.flushAll()
+    sys.execvp(&loginProg, &args)
+    bb.perrorMsgAndDie("can't execute '" + loginProg + "'")
+}
