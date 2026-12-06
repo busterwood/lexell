@@ -91,6 +91,7 @@
 | fuser | procps/fuser.c |  | 42/42 |  |
 | getfattr | miscutils/getfattr.c | no upstream tests | 32/32 (with setfattr; user.* attributes on the test filesystem) | - |
 | getopt | util-linux/getopt.c | - | 91/91 |  |
+| getty | loginutils/getty.c | no upstream tests | 10/10 (argument errors only: a tty needs a pty) | 7/7 (issue/-n/-i/-f, -t timeout, speed parsing, utmp via `who`; a `script` pty is used because TIOCSCTTY force is denied in an unprivileged user namespace. The C's die_func sleep(10) and CRLF error endings after the tty is open are not reproduced) |
 | grep | findutils/grep.c | 48/48 (3 skipped as in the reference) | 156/156 | 3/3 |
 | groups | coreutils/id.c | n/a | 14/14 |  |
 | gunzip | archival/bbunzip.c | 6/6 | 56/56 (with zcat) |  |
@@ -135,6 +136,7 @@
 | linux64 | util-linux/setarch.c | - | in setarch cases |  |
 | ln | coreutils/ln.c | 6/6 | 36/36 | n/a |
 | logger | sysklogd/logger.c | no upstream tests | 22/22 | n/a |
+| login | loginutils/login.c | no upstream tests | 19/19 (suid refusal as non-root; no-tty, bad LOGIN_TIMEOUT and usage paths as root) | 12/12 (auth, motd, utmp+host, -f, -p, nologin, securetty, retries, LOGIN_TIMEOUT, .hushlogin). No PAM; in the test user namespace setgroups(2) is stubbed, so the group list is not applied; the suid split (getuid != geteuid) and non-root -f need a real root/setuid install, and /proc must be mounted for the port's shell environment |
 | logname | coreutils/logname.c | n/a | 8/8 |  |
 | logread | sysklogd/logread.c | no upstream tests | 11/11 | n/a |
 | lpd | printutils/lpd.c | - | in lp cases | - |
@@ -184,6 +186,7 @@
 | nsenter | util-linux/nsenter.c | - | 23/23 |  |
 | nslookup | networking/nslookup.c | n/a | 82/82 |  |
 | od | coreutils/od.c | 22/22 | 65/65 |  |
+| passwd | loginutils/passwd.c | no upstream tests | 18/18 (-l/-u/-d, missing /etc/shadow, unknown user, retype mismatch, bad shadow records; masked dates) | 11/11 (interactive change, weak warning, mismatch, lock/unlock/delete). Random-salt results are checked by shape; the old-password check and weak-password refusal need a non-root caller (root only sees the warning) |
 | paste | coreutils/paste.c | 7/7 | 32/32 |  |
 | patch | editors/patch.c | 14/14 | 87/87 (1 skipped: the reference segfaults on -p-1) | 1/1 |
 | pgrep | procps/pgrep.c |  | 51/51 |  |
@@ -247,6 +250,8 @@
 | stat | coreutils/stat.c | n/a | 95/95 |  |
 | strings | miscutils/strings.c | 1/1 | 36/36 | |
 | stty | coreutils/stty.c | - | 189/189 | 10/10 |
+| su | loginutils/su.c | no upstream tests | 15/15 (-c, -l, -m, -s, operands, exit status, unknown user, unmapped uid) | 8/8 (command and shell modes). The password prompt, blank-password and CHECK_SHELLS restricted-shell refusal need a non-root caller (the test userns has one uid); setgroups is stubbed and setuid to an unmapped uid fails on both sides |
+| sulogin | loginutils/sulogin.c | no upstream tests | 14/14 (password on a pipe, wrong password, EOF, -t timeout, empty password, SUSHELL, tty operand, missing root entry) | 7/7 (shell, -p, retry, timeout, empty password, SUSHELL, tty operand) |
 | sum | coreutils/sum.c | 3/3 | 18/18 |  |
 | sv | runit/sv.c | no upstream tests | 22/22 |  |
 | svc | runit/sv.c | no upstream tests | 9/9 |  |
