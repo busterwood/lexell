@@ -181,6 +181,7 @@
 | ping | networking/ping.c | n/a | 95/95 | n/a |
 | ping6 | networking/ping.c | n/a | (shared with ping) | n/a |
 | pipe_progress | debianutils/pipe_progress.c | - | 10/10 |  |
+| pivot_root | util-linux/pivot_root.c | no upstream tests | 7/7 (errors, plus a real pivot_root in a mount namespace) |  |
 | pkill | procps/pgrep.c |  | 37/37 |  |
 | pmap | procps/pmap.c |  | 19/19 |  |
 | popmaildir | mailutils/popmaildir.c | no upstream tests | 14/14 | 4/4 (prompts, ctrl-c, end of file) |
@@ -239,6 +240,7 @@
 | svc | runit/sv.c | no upstream tests | 9/9 |  |
 | svlogd | runit/svlogd.c | no upstream tests | 54/54 |  |
 | svok | runit/sv.c | no upstream tests | 9/9 |  |
+| switch_root | util-linux/switch_root.c | no upstream tests | 9/9 (unshare -rmpf with the applet as PID 1: a real switch to a tmpfs root with a fake init, and the usage, /init and ramfs/tmpfs error paths) |  |
 | sync | coreutils/sync.c | n/a | 24/24 |  |
 | sysctl | procps/sysctl.c |  | 56/56 |  |
 | syslogd | sysklogd/syslogd.c | no upstream tests | 36/36 | n/a |
