@@ -7,6 +7,7 @@
 | add-shell | loginutils/add-remove-shell.c | no upstream tests | 13/13 + 1 skipped (refusing non-root callers can only be tested outside the namespace, where the applet would see the host /etc) | n/a |
 | addgroup | loginutils/addgroup.c | no upstream tests | 24/24 + 1 skipped (same; cases include group and gshadow updates, user-to-group, missing files) | n/a |
 | adduser | loginutils/adduser.c | no upstream tests | 36/36 + 1 skipped (same; home ownership is not exercised: chown to an unmapped uid fails in the user namespace on both sides; the passwd-exec path is run against a stub) | n/a |
+| adjtimex | miscutils/adjtimex.c | - | 17/17 (timex fields masked; write modes return EPERM in the namespace on both sides) | - |
 | arch | coreutils/uname.c | - | (as uname: cases run `arch`) |  |
 | arp | networking/arp.c | - | 56/56 | - |
 | arping | networking/arping.c | - | 45/45 | - |
@@ -144,6 +145,7 @@
 | lsblk | util-linux/lsblk.c | - | 19/19 |  |
 | lsof | procps/lsof.c |  | 11/11 |  |
 | lspci | util-linux/lspci.c | - | 14/14 |  |
+| lsscsi | miscutils/lsscsi.c | - | 19/19 (private tmpfs /sys fixtures; the table's early end and the shared 256-byte buffer are covered) |  |
 | lsusb | util-linux/lsusb.c | - | 8/8 |  |
 | lzcat | archival/bbunzip.c | in unlzma | in unlzma cases |  |
 | lzma | archival/bbunzip.c | in unlzma | in unlzma cases |  |
@@ -153,6 +155,7 @@
 | md5sum | coreutils/md5_sha1_sum.c | 3/3 | 28/28 |  |
 | mesg | util-linux/mesg.c | - | 7/7 | 4/4 |
 | microcom | miscutils/microcom.c | - | 28/28 | - |
+| mim | miscutils/mim.c (applets_sh/mim) | - | 25/25 (the generated script is checked through a fake sh, then run by the host sh) |  |
 | mkdir | coreutils/mkdir.c | 2/2 | 33/33 |  |
 | mkdosfs | util-linux/mkfs_vfat.c | in mkfs.vfat | in mkfs.vfat cases |  |
 | mke2fs | util-linux/mkfs_ext2.c | no upstream tests | in mkfs.ext2 cases |  |
@@ -213,6 +216,7 @@
 | route | networking/route.c | - | 66/66 | - |
 | rpm | archival/rpm.c | none upstream | 45/45 | |
 | rpm2cpio | archival/rpm.c | none upstream | 16/16 | |
+| runlevel | miscutils/runlevel.c | - | 16/16 (utmp fixtures; the default /var/run/utmp case runs in unshare -rm with a private /run) |  |
 | run-parts | debianutils/run_parts.c | - | 33/33 |  |
 | runsv | runit/runsv.c | no upstream tests | 33/33 |  |
 | runsvdir | runit/runsvdir.c | no upstream tests | 14/14 |  |
@@ -282,6 +286,7 @@
 | udhcpc6 | networking/udhcp/d6_dhcpc.c, networking/udhcp/common.lxl | no upstream tests | 29/29 + 2 skipped (-vv: the packet dump prints the random xid; no -f: the daemon outlives the case process group) | - |
 | udhcpd | networking/udhcp/dhcpd.c, networking/udhcp/common.lxl | no upstream tests | 25/25 + 3 skipped (-vv: the packet dump prints the random xid; no -f: the daemon outlives the case process group; -S: no syslog socket to observe) | - |
 | udpsvd | networking/tcpsvd.c | no upstream tests | in tcpsvd cases |  |
+| uevent | util-linux/uevent.c | - | 13/13 (events injected over netlink in a user+net namespace, where CAP_NET_ADMIN allows it; the ENOBUFS overrun path is not reachable) |  |
 | umount | util-linux/umount.c | no upstream tests | 20/20 (private /proc tables, -r busy, -l, -f, -d on a non-loop device; no /etc/mtab erasing: FEATURE_MTAB_SUPPORT is off) |  |
 | uname | coreutils/uname.c |  | 27/27 |  |
 | unexpand | coreutils/expand.c | 24/24 |  |  |

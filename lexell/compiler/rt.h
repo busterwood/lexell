@@ -1834,9 +1834,39 @@ static void rt_fd_table(int64_t fd) {
         rt_nfds = n;
     }
 }
+/* The runtime's own descriptors (the epoll set, the signalfd, the helper pool's eventfd) live
+   for the whole process. They must not take 0-2, which a program may start with closed, nor a
+   number a program opens itself (a shell's `exec 3>f`): a program owns 0, 1, 2 and everything
+   it opens from 3 up. So each is moved with F_DUPFD_CLOEXEC to a reserved high range, the top
+   of RLIMIT_NOFILE less RT_FD_GAP, capped at RT_FD_HIGH. A small limit (hush's `ulimit -n
+   100`) puts the range just below it instead. When the move fails (the descriptor table is
+   full) the original stays: the old behaviour, still close-on-exec. */
+#define RT_FD_HIGH 4096
+#define RT_FD_GAP 8
+static int rt_fd_base(void) {
+    struct rlimit rl;
+    int hi = RT_FD_HIGH;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
+        rl.rlim_cur < (rlim_t)(hi + RT_FD_GAP))
+        hi = rl.rlim_cur > RT_FD_GAP ? (int)rl.rlim_cur - RT_FD_GAP : 3;
+    return hi < 3 ? 3 : hi;
+}
+static int rt_fd_high(int fd) {
+    if (fd < 0) return fd;
+    int base = rt_fd_base();
+    if (fd >= base) return fd;
+    int n = fcntl(fd, F_DUPFD_CLOEXEC, base);
+    if (n < 0) { fcntl(fd, F_SETFD, FD_CLOEXEC); return fd; }
+    close(fd);
+    return n;
+}
 /* The epoll set exists and rt_fds has room for fd: 0, or -errno. */
 static int rt_fd_room(int64_t fd) {
-    if (rt_epfd < 0 && (rt_epfd = epoll_create1(EPOLL_CLOEXEC)) < 0) return -errno;
+    if (rt_epfd < 0) {
+        int e = epoll_create1(EPOLL_CLOEXEC);
+        if (e < 0) return -errno;
+        rt_epfd = rt_fd_high(e);
+    }
     rt_fd_table(fd);
     return 0;
 }
@@ -2143,7 +2173,7 @@ static void rt_pool_start(void) {
     if (sched_getaffinity(0, sizeof cpus, (void*)cpus) == 0)
         for (int i = 0; i < 16; i++) ncpu += __builtin_popcountll(cpus[i]);
     rt_pool_spins = ncpu > 1;
-    if (rt_fd_room(0) < 0 || (rt_pool_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) < 0)
+    if (rt_fd_room(0) < 0 || (rt_pool_efd = rt_fd_high(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC))) < 0)
         rt_trap(2, "out of memory (the helper pool)", "runtime");
     struct epoll_event ev = {.events = EPOLLIN | EPOLLET, .data.u64 = RT_POOL_TAG};
     if (epoll_ctl(rt_epfd, EPOLL_CTL_ADD, rt_pool_efd, &ev) != 0) rt_trap(2, "out of memory (the helper pool)", "runtime");
@@ -2343,6 +2373,7 @@ int64_t lxllib_sig_watch(int64_t mask) {
     sigprocmask(SIG_BLOCK, &add, 0);       /* first, so that none arrives unblocked and unread */
     int fd = signalfd(rt_sigfd, &s, SFD_NONBLOCK | SFD_CLOEXEC);
     if (fd >= 0 && rt_sigfd < 0) {
+        fd = rt_fd_high(fd);
         struct epoll_event ev = {.events = EPOLLIN, .data.u64 = RT_SIG_TAG};
         if (epoll_ctl(rt_epfd, EPOLL_CTL_ADD, fd, &ev) != 0) { int e = errno; close(fd); fd = -1; errno = e; }
         else rt_sigfd = fd;
