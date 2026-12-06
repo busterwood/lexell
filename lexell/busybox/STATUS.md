@@ -4,6 +4,7 @@
 |---|---|---|---|---|
 | [ | coreutils/test.c | (as test) | (as test: every case runs `[`) | (as test) |
 | [[ | coreutils/test.c | (as test) | (as test: every case runs `[[`) | (as test) |
+| adjtimex | miscutils/adjtimex.c | - | 17/17 (timex fields masked; write modes return EPERM in the namespace on both sides) | - |
 | arch | coreutils/uname.c | - | (as uname: cases run `arch`) |  |
 | arp | networking/arp.c | - | 56/56 | - |
 | arping | networking/arping.c | - | 45/45 | - |
