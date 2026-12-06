@@ -676,6 +676,15 @@ How it was built (2026-11-03, branch `c2`; SPEC 16, `lib/README.md`):
   every signal from their start (C1c), so a blocked signal never goes to a
   helper and takes its default action there: the property signalfd needs.
   A test (`task_signal_wait`) sends signals to the process while tasks wait.
+- **The runtime's own descriptors are high and close-on-exec.** The epoll
+  set, the signalfd, the helper pool's eventfd and the native runtime's
+  io_uring ring live for the whole process, so they cannot be 0-2 (which a
+  program may start with closed: `dd <&-`) or a number the program opens
+  itself (`exec 3>f`). Each is moved with `F_DUPFD_CLOEXEC` to a reserved
+  range at the top of `RLIMIT_NOFILE` less 8, capped at 4096 (and just
+  below a smaller limit, as with hush's `ulimit -n 100`); if that fails,
+  the original stays, still close-on-exec. Children of `fork`/`exec` (a
+  shell's applets) inherit none of them.
 - **Restart policy.** A crash (a signal, or an exit code other than 0,
   outside a drain) is restarted after the worker's backoff: 100 ms,
   doubled for each crash in a row of that worker (a run that lasted the
