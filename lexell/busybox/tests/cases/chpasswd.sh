@@ -516,3 +516,39 @@ EOS
 echo "needs a non-root uid; -R/PAM paths need real root"
 echo "rc=1"
 
+
+## backup files and modes after a change
+ns <<'EOS'
+set +e
+mount -t tmpfs tmpfs /etc || exit 99
+mount -t tmpfs tmpfs /home || exit 99
+cp -a "$BB_CASE/fx/." /etc/
+chmod 640 /etc/shadow /etc/gshadow
+export PATH="$BB_BIN:/usr/bin:/bin"
+export SHELL=/bin/sh
+cd "$BB_CASE"
+printf 'alice:$6$s$h\n' | chpasswd -e
+echo "rc=$?"
+stat -c '%a' /etc/passwd /etc/shadow /etc/passwd- /etc/shadow-
+ls /etc | sort
+EOS
+
+## symlinked passwd file is followed
+ns <<'EOS'
+set +e
+mount -t tmpfs tmpfs /etc || exit 99
+mount -t tmpfs tmpfs /home || exit 99
+cp -a "$BB_CASE/fx/." /etc/
+chmod 640 /etc/shadow /etc/gshadow
+export PATH="$BB_BIN:/usr/bin:/bin"
+export SHELL=/bin/sh
+cd "$BB_CASE"
+rm /etc/passwd
+printf 'alice:x:1001:1001::/home/alice:/bin/sh\n' > /etc/passwd.real
+ln -s /etc/passwd.real /etc/passwd
+printf 'alice:$6$s$h\n' | chpasswd -e
+echo "rc=$?"
+ls -l /etc/passwd /etc/passwd.real
+awk -F: '{print $1, $2, "DATE"}' /etc/passwd.real
+ls /etc | sort
+EOS

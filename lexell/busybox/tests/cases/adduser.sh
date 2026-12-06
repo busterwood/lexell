@@ -532,3 +532,51 @@ EOS
 echo "needs a non-root uid"
 echo "rc=1"
 
+
+## SHELL unset falls back to the passwd entry shell
+ns <<'EOS'
+set +e
+mount -t tmpfs tmpfs /etc || exit 99
+mount -t tmpfs tmpfs /home || exit 99
+cp -a "$BB_CASE/fx/." /etc/
+chmod 640 /etc/shadow /etc/gshadow
+export PATH="$BB_BIN:/usr/bin:/bin"
+export SHELL=/bin/sh
+cd "$BB_CASE"
+unset SHELL
+sed -i 's#:/bin/sh$#:/bin/zsh#' /etc/passwd
+adduser -D u1
+echo "rc=$?"
+cat /etc/passwd
+EOS
+
+## relative home directory
+ns <<'EOS'
+set +e
+mount -t tmpfs tmpfs /etc || exit 99
+mount -t tmpfs tmpfs /home || exit 99
+cp -a "$BB_CASE/fx/." /etc/
+chmod 640 /etc/shadow /etc/gshadow
+export PATH="$BB_BIN:/usr/bin:/bin"
+export SHELL=/bin/sh
+cd "$BB_CASE"
+adduser -D -h relhome u1
+echo "rc=$?"
+cat /etc/passwd
+find relhome | sort
+EOS
+
+## -S implies -D (no passwd is executed)
+ns <<'EOS'
+set +e
+mount -t tmpfs tmpfs /etc || exit 99
+mount -t tmpfs tmpfs /home || exit 99
+cp -a "$BB_CASE/fx/." /etc/
+chmod 640 /etc/shadow /etc/gshadow
+export PATH="$BB_BIN:/usr/bin:/bin"
+export SHELL=/bin/sh
+cd "$BB_CASE"
+env PATH="$BB_BIN" "$BB_BIN/adduser" -S s1
+echo "rc=$?"
+cat /etc/passwd /etc/group /etc/gshadow
+EOS

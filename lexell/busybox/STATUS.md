@@ -5,8 +5,8 @@
 | [ | coreutils/test.c | (as test) | (as test: every case runs `[`) | (as test) |
 | [[ | coreutils/test.c | (as test) | (as test: every case runs `[[`) | (as test) |
 | add-shell | loginutils/add-remove-shell.c | no upstream tests | 13/13 + 1 skipped (refusing non-root callers can only be tested outside the namespace, where the applet would see the host /etc) | n/a |
-| addgroup | loginutils/addgroup.c | no upstream tests | 22/22 + 1 skipped (same; cases include group and gshadow updates, user-to-group, missing files) | n/a |
-| adduser | loginutils/adduser.c | no upstream tests | 33/33 + 1 skipped (same; home ownership is not exercised: chown to an unmapped uid fails in the user namespace on both sides; the passwd-exec path is run against a stub) | n/a |
+| addgroup | loginutils/addgroup.c | no upstream tests | 24/24 + 1 skipped (same; cases include group and gshadow updates, user-to-group, missing files) | n/a |
+| adduser | loginutils/adduser.c | no upstream tests | 36/36 + 1 skipped (same; home ownership is not exercised: chown to an unmapped uid fails in the user namespace on both sides; the passwd-exec path is run against a stub) | n/a |
 | arch | coreutils/uname.c | - | (as uname: cases run `arch`) |  |
 | arp | networking/arp.c | - | 56/56 | - |
 | arping | networking/arping.c | - | 45/45 | - |
@@ -29,7 +29,7 @@
 | chgrp | coreutils/chgrp.c | n/a | 16/16 |  |
 | chmod | coreutils/chmod.c | n/a | 40/40 |  |
 | chown | coreutils/chown.c | n/a | 26/26 |  |
-| chpasswd | loginutils/chpasswd.c | no upstream tests | 27/27 + 1 skipped (same; password hashes are masked or fixed with -e; -R is tested in a bare chroot) | n/a |
+| chpasswd | loginutils/chpasswd.c | no upstream tests | 29/29 + 1 skipped (same; password hashes are masked or fixed with -e; -R is tested in a bare chroot) | n/a |
 | chpst | runit/chpst.c | no upstream tests | 84/84 (also covers envdir, envuidgid, setuidgid, softlimit) |  |
 | chroot | coreutils/chroot.c | n/a | 27/27 |  |
 | chrt | util-linux/chrt.c | - | 35/35 (RT policies fail with EPERM in the user namespace on both sides) |  |
@@ -49,7 +49,7 @@
 | dc | miscutils/bc.c | 36/36 | 228/228 | 12/12 |
 | dd | coreutils/dd.c | 6/6 | 175/175 |  |
 | delgroup | loginutils/deluser.c | no upstream tests | 19/19 + 1 skipped (same; covers removing users from groups and primary-group refusal) | n/a |
-| deluser | loginutils/deluser.c | no upstream tests | 20/20 + 1 skipped (same; covers --remove-home, groups, same-named groups, missing files) | n/a |
+| deluser | loginutils/deluser.c | no upstream tests | 21/21 + 1 skipped (same; covers --remove-home, groups, same-named groups, missing files) | n/a |
 | df | coreutils/df.c | n/a | 70/70 |  |
 | dhcprelay | networking/udhcp/dhcprelay.c | no upstream tests | 12/12 + 2 skipped (xid entries live 120 s; the 15 s select timeout has no observable effect) | - |
 | diff | editors/diff.c | 18/18 | 146/146 | 1/1 |

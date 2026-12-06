@@ -354,3 +354,40 @@ EOS
 echo "needs a non-root uid"
 echo "rc=1"
 
+
+## file mode is preserved and a backup is left
+ns <<'EOS'
+set +e
+mount -t tmpfs tmpfs /etc || exit 99
+mount -t tmpfs tmpfs /home || exit 99
+cp -a "$BB_CASE/fx/." /etc/
+chmod 640 /etc/shadow /etc/gshadow
+export PATH="$BB_BIN:/usr/bin:/bin"
+export SHELL=/bin/sh
+cd "$BB_CASE"
+chmod 600 /etc/group
+addgroup x
+echo "rc=$?"
+stat -c '%a' /etc/group /etc/group-
+ls /etc | sort
+EOS
+
+## symlinked group file is followed
+ns <<'EOS'
+set +e
+mount -t tmpfs tmpfs /etc || exit 99
+mount -t tmpfs tmpfs /home || exit 99
+cp -a "$BB_CASE/fx/." /etc/
+chmod 640 /etc/shadow /etc/gshadow
+export PATH="$BB_BIN:/usr/bin:/bin"
+export SHELL=/bin/sh
+cd "$BB_CASE"
+rm /etc/group
+printf 'root:x:0:\n' > /etc/group.real
+ln -s /etc/group.real /etc/group
+addgroup x
+echo "rc=$?"
+ls -l /etc/group /etc/group.real
+cat /etc/group.real
+ls /etc | sort
+EOS

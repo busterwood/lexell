@@ -332,3 +332,19 @@ EOS
 echo "needs a non-root uid"
 echo "rc=1"
 
+
+## backup files after a delete
+ns <<'EOS'
+set +e
+mount -t tmpfs tmpfs /etc || exit 99
+mount -t tmpfs tmpfs /home || exit 99
+cp -a "$BB_CASE/fx/." /etc/
+chmod 640 /etc/shadow /etc/gshadow
+export PATH="$BB_BIN:/usr/bin:/bin"
+export SHELL=/bin/sh
+cd "$BB_CASE"
+deluser carol
+echo "rc=$?"
+stat -c '%a' /etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/passwd- /etc/shadow- /etc/group- /etc/gshadow-
+ls /etc | sort
+EOS
