@@ -94,7 +94,7 @@ def run_side(case, links, work, side):
     cols, rows = 80, 24
     if 'size' in case['opts']:
         cols, rows = (int(x) for x in case['opts']['size'].split('x'))
-    env = dict(os.environ, BB_LINKS=links, LC_ALL='C', TZ='UTC', HOME=d, TERM='xterm')
+    env = dict(os.environ, BB_LINKS=links, BB_TMUX_DIR=CASES, LC_ALL='C', TZ='UTC', HOME=d, TERM='xterm')
     setup = [l[2:] for l in case['lines'] if l.startswith('$ ')]
     if setup:
         subprocess.run(['bash', '-c', '\n'.join(setup)], cwd=d, env=env, capture_output=True,
@@ -109,7 +109,7 @@ def run_side(case, links, work, side):
     p = Pane(sock, cols, rows)
     snaps = []
     p.tmux('new-session', '-d', '-s', 'bb', '-x', str(cols), '-y', str(rows),
-           'env ' + ' '.join('%s=%s' % (k, shlex.quote(env[k])) for k in ('BB_LINKS', 'LC_ALL', 'TZ', 'HOME', 'TERM')) +
+           'env ' + ' '.join('%s=%s' % (k, shlex.quote(env[k])) for k in ('BB_LINKS', 'BB_TMUX_DIR', 'LC_ALL', 'TZ', 'HOME', 'TERM')) +
            ' bash --norc --noprofile ' + shlex.quote(script) + '; sleep 30')
     try:
         time.sleep(0.3)

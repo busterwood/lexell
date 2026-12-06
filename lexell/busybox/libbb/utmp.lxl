@@ -1,12 +1,26 @@
-// utmp: access to the utmp database through libc's getutxent(3) (the read side of
-// libbb/utmp.c users: who, w, users, wall).
+// utmp: access to the utmp database through libc's getutxent(3): the readers
+// (who, w, users, wall) and the writers of libbb/utmp.c (getty, login, init).
 
 import "ffi"
+import "./bb"
+import "./skip_whitespace"
+import "./sys"
 
 extern "c" fn cSetutxent() as "setutxent"
 extern "c" fn cGetutxent(): ptr as "getutxent"
 extern "c" fn cEndutxent() as "endutxent"
 extern "c" fn cUtmpxname(path: &str): i32 as "utmpxname"
+extern "c" fn cPututxline(p: ptr): ptr as "pututxline"
+extern "c" fn cUpdwtmpx(path: &str, p: ptr): i32 as "updwtmpx"
+
+// _PATH_UTMPX and bb_path_wtmp_file of the defconfig (glibc paths).
+pub const UTMP_FILE: str = "/var/run/utmp"
+pub const WTMP_FILE: str = "/var/log/wtmp"
+
+// struct utmpx is 384 bytes on glibc x86-64; ut_id sits at 40 (4 bytes).
+const UTMPX_SIZE: int = 384
+const OFF_PID: int = 4
+const OFF_ID: int = 40
 
 
 pub const EMPTY: int = 0
@@ -64,4 +78,140 @@ pub fn readAll(): []Utmpx {
     }
     cEndutxent()
     return out
+}
+
+// ---------------------------------------------------------------- writers (libbb/utmp.c)
+
+fn setU16(m: mut &ffi.Mem, off: int, v: int) {
+    m.set(off, byte(v & 0xff))
+    m.set(off + 1, byte((v >> 8) & 0xff))
+}
+
+fn setU32(m: mut &ffi.Mem, off: int, v: int) {
+    m.set(off, byte(v & 0xff))
+    m.set(off + 1, byte((v >> 8) & 0xff))
+    m.set(off + 2, byte((v >> 16) & 0xff))
+    m.set(off + 3, byte((v >> 24) & 0xff))
+}
+
+// safe_strncpy into a fixed field of the utmpx image.
+fn putField(m: mut &ffi.Mem, off: int, width: int, s: &str) {
+    var n = len(s)
+    if n > width - 1 { n = width - 1 }
+    for i in 0..n { m.set(off + i, s[i]) }
+    m.set(off + n, byte(0))
+}
+
+fn touch(path: &str) {
+    if sys.access(path, 6) == -1 {          // R_OK|W_OK
+        let fd = sys.open3(path, sys.O_WRONLY | sys.O_CREAT, 0x1b4)   // 0664
+        if fd >= 0 { sys.close(fd) }
+    }
+}
+
+fn newRecord(pid: int, newType: int, ttyName: &str, username: Option[str], hostname: Option[str]): ffi.Mem {
+    var m = ffi.alloc(UTMPX_SIZE)
+    setU32(mut &m, OFF_PID, pid)
+    setU16(mut &m, 0, newType)
+    let line = skip_whitespace.skipDevPfx(ttyName)
+    putField(mut &m, 8, 32, line)
+    match username {
+        Some(u) { putField(mut &m, 44, 32, u) }
+        None {}
+    }
+    match hostname {
+        Some(h) { putField(mut &m, 76, 256, h) }
+        None {}
+    }
+    setU32(mut &m, 340, sys.time())
+    return m
+}
+
+// Invent our own ut_id (only 4 chars wide): "ptyXXX" -> "pXXX", "pts/XX" -> "p/XX",
+// else a tty name loses its first three chars.
+fn makeId(m: mut &ffi.Mem, ttyName: &str) {
+    var id = ""
+    var width = 4
+    var name = ttyName
+    if len(name) > 0 && name[0] == 'p' {
+        id.addByte('p')
+        width -= 1
+    }
+    if len(name) > 3 { name = name[3..] }
+    var n = len(name)
+    if n > width { n = width }
+    for i in 0..n { id.addByte(name[i]) }
+    for i in 0..len(id) { m.set(OFF_ID + i, id[i]) }
+}
+
+// write_new_utmp: append a record to utmp and wtmp.
+pub fn writeNewUtmp(pid: int, newType: int, ttyName: &str, username: Option[str], hostname: Option[str]) {
+    var m = newRecord(pid, newType, ttyName, username, hostname)
+    makeId(mut &m, skip_whitespace.skipDevPfx(ttyName))
+    touch(UTMP_FILE)
+    cSetutxent()
+    // Append (unless it collides on ut_id).
+    cPututxline(m.ptr())
+    cEndutxent()
+    cUpdwtmpx(WTMP_FILE, m.ptr())
+}
+
+// update_utmp: find the record with this pid and a *_PROCESS type, update it
+// in place (keeping its ut_id), or append a new one. Returns nothing.
+pub fn updateUtmp(pid: int, newType: int, ttyName: Option[str], username: Option[str], hostname: Option[str]) {
+    touch(UTMP_FILE)
+    cSetutxent()
+    var found = false
+    var rec: ffi.Mem = ffi.alloc(UTMPX_SIZE)
+    while true {
+        let p = cGetutxent()
+        if isNull(p) { break }
+        let t = int(ffi.peek(p, 0)) | (int(ffi.peek(p, 1)) << 8)
+        if i32at(p, OFF_PID) == pid && ffi.peek(p, OFF_ID) != 0 &&
+            (t == INIT_PROCESS || t == LOGIN_PROCESS || t == USER_PROCESS || t == DEAD_PROCESS) {
+            for i in 0..UTMPX_SIZE { rec.set(i, ffi.peek(p, i)) }
+            found = true
+            if t >= newType {
+                // stale record: nuke hostname (a zeroed field, as the C's memset)
+                for i in 0..256 { rec.set(76 + i, byte(0)) }
+            }
+            break
+        }
+    }
+    if !found {
+        cEndutxent()
+        if newType != DEAD_PROCESS { writeNewUtmp(pid, newType, ttyName.unwrapOr("".clone()), username, hostname) }
+        return
+    }
+    setU16(mut &rec, 0, newType)
+    match ttyName {
+        Some(t) { putField(mut &rec, 8, 32, skip_whitespace.skipDevPfx(t)) }
+        None {}
+    }
+    match username {
+        Some(u) { putField(mut &rec, 44, 32, u) }
+        None {}
+    }
+    match hostname {
+        Some(h) { putField(mut &rec, 76, 256, h) }
+        None {}
+    }
+    setU32(mut &rec, 340, sys.time())
+    // pututxline searches with getutxid from the current position: do not end
+    // the enumeration before it (pututxline "likes" the found record).
+    cPututxline(rec.ptr())
+    cEndutxent()
+    cUpdwtmpx(WTMP_FILE, rec.ptr())
+}
+
+// update_utmp_DEAD_PROCESS: the entry becomes DEAD_PROCESS, fields kept.
+pub fn updateUtmpDeadProcess(pid: int) { updateUtmp(pid, DEAD_PROCESS, None, None, None) }
+
+// updwtmp: append a record to a wtmp-style file (init/halt's BOOT_TIME entry).
+pub fn updwtmp(path: &str, u: &Utmpx) {
+    var m = newRecord(u.pid, u.utType, &u.line, Some(u.user.clone()), Some(u.host.clone()))
+    putField(mut &m, OFF_ID, 4, &u.id)
+    setU32(mut &m, 340, u.tvSec)
+    setU32(mut &m, 344, u.tvUsec)
+    cUpdwtmpx(path, m.ptr())
 }
