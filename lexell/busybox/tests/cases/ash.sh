@@ -206,6 +206,14 @@ bb ash -c 'trap "echo bye; exit 9" EXIT; exit 3'; echo "rc=$?"
 bb ash -c 'trap "echo got USR1" USR1; kill -USR1 $$; echo after'
 bb ash -c 'trap "echo got TERM" TERM; kill $$; echo after'
 bb ash -c 'trap "echo got INT" INT; kill -INT $$; echo after'
+## ash trap on a real-time signal
+bb ash -c 'trap "echo rt" 34; kill -34 $$; echo after'
+bb ash -c 'trap "echo rt" 64; kill -64 $$; echo after'
+## ash trap on a real-time signal during read [timeout=30]
+(sleep 1.0; echo data) | bb ash -c 'trap "echo rt" 34; (sleep 0.3; kill -34 $$) & read x; echo "rc=$? x=[$x]"; echo after'
+## ash real-time signal ignored and untrapped [timeout=30]
+bb ash -c 'trap "" 34; kill -34 $$; echo survived; trap - 34; echo reset'
+{ bb ash -c 'kill -34 $$; echo after'; } 2>/dev/null; echo "rc=$?"
 ## ash trap listing and reset
 bb ash -c 'trap "echo a" INT; trap "echo b" USR1; trap; trap - INT; trap; trap "" HUP; trap'
 ## ash trap -p and signal names

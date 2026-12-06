@@ -194,6 +194,14 @@ bb hush -c 'ulimit -c; ulimit -n 100; ulimit -n; ulimit -S -n; ulimit -a | head 
 bb hush -c 'times' | head -2 | sed 's/[0-9]/N/g'
 ## hush trap on EXIT and signals
 bb hush -c 'trap "echo exiting" EXIT; trap "echo got usr1" USR1; kill -USR1 $$; echo mid; trap; exit 2'; echo "rc=$?"
+## hush trap on a real-time signal
+bb hush -c 'trap "echo rt" 34; kill -34 $$; echo after'
+bb hush -c 'trap "echo rt" 64; kill -64 $$; echo after'
+## hush trap on a real-time signal during read [timeout=30]
+(sleep 1.0; echo data) | bb hush -c 'trap "echo rt" 34; (sleep 0.3; kill -34 $$) & read x; echo "rc=$? x=[$x]"; echo after'
+## hush real-time signal ignored and untrapped [timeout=30]
+bb hush -c 'trap "" 34; kill -34 $$; echo survived; trap - 34; echo reset'
+{ bb hush -c 'kill -34 $$; echo after'; } 2>/dev/null; echo "rc=$?"
 ## hush trap -p
 bb hush -c 'trap "echo x" INT; trap -p; trap - INT; trap -p; trap "" TERM; trap' | head
 ## hush trap with an invalid signal
