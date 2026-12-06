@@ -30,6 +30,7 @@
 | chroot | coreutils/chroot.c | n/a | 27/27 |  |
 | chrt | util-linux/chrt.c | - | 35/35 (RT policies fail with EPERM in the user namespace on both sides) |  |
 | cksum | coreutils/cksum.c |  | 16/16 |  |
+| clear | console-tools/clear.c | - | 6/6 | 1/1 (in reset.tmux) |
 | cmp | editors/cmp.c | 8/8 | 47/47 | |
 | comm | coreutils/comm.c | 8/8 | 28/28 |  |
 | cp | coreutils/cp.c | 30/30 | 98/98 | 6/6 |
@@ -37,6 +38,7 @@
 | crc32 | coreutils/cksum.c |  | 16/16 |  |
 | crond | miscutils/crond.c | no upstream tests | 24/25 on bb/p (the multi-minute "picks up a changed crontab" case was last run before the signal work; jobs fire at a minute boundary; the hourly rescan and the time-jump branch are not reachable) | n/a |
 | crontab | miscutils/crontab.c | - | 30/30 (the -e editor path stops at initgroups: EPERM in the harness namespace, on both sides) |  |
+| cryptpw | loginutils/cryptpw.c | 20/20 | 37/37 (with mkpasswd; -S/-m vectors incl. yescrypt; the random-salt paths can only be checked by shape) | 2/2 (in cryptpw.tmux: the mkpasswd tty prompt) |
 | cttyhack | shell/cttyhack.c | n/a | 11/11 |  |
 | cut | coreutils/cut.c | 46/46 | 61/61 |  |
 | date | coreutils/date.c | 7/7 | 206/206 | - |
@@ -65,6 +67,7 @@
 | fallocate | util-linux/fallocate.c | - | 22/22 |  |
 | false | coreutils/false.c | 2/2 | 1/1 | |
 | fatattr | util-linux/fatattr.c | no upstream tests | 15/15 (error paths only: the FAT ioctls need a mounted FAT) | n/a |
+| fatlabel | util-linux/fatlabel.c | no upstream tests | 22/22 (mkfs.vfat images with the volume serial zeroed; FAT12/16, zeroed sectors, backup-sector mismatch) | - |
 | fdisk | util-linux/fdisk.c | 1/1 | 107/108 (+1 skip: the C crashes past ptes[60]) | 15/15 |
 | fgrep | findutils/grep.c | | (see grep) | |
 | find | findutils/find.c | 13/13 | 113/113 | 3/3 |
@@ -78,6 +81,7 @@
 | ftpget | networking/ftpgetput.c | n/a | 39/39 |  |
 | ftpput | networking/ftpgetput.c | n/a | 14/14 |  |
 | fuser | procps/fuser.c |  | 42/42 |  |
+| getfattr | miscutils/getfattr.c | no upstream tests | 32/32 (with setfattr; user.* attributes on the test filesystem) | - |
 | getopt | util-linux/getopt.c | - | 91/91 |  |
 | grep | findutils/grep.c | 48/48 (3 skipped as in the reference) | 156/156 | 3/3 |
 | groups | coreutils/id.c | n/a | 14/14 |  |
@@ -149,6 +153,7 @@
 | mkfs.ext2 | util-linux/mkfs_ext2.c | no upstream tests | 81/81 (time, UUID, hash seed masked) |  |
 | mkfs.minix | util-linux/mkfs_minix.c | 1/1 | 45/45 + 1 skipped (the reference crashes) |  |
 | mkfs.vfat | util-linux/mkfs_vfat.c | 10/10 (with the port's blkid) | 220/220 (volume ID masked) |  |
+| mkpasswd | loginutils/cryptpw.c | (as cryptpw) | (as cryptpw) | - |
 | mknod | coreutils/mknod.c | n/a | 18/18 |  |
 | mkswap | util-linux/mkswap.c | no upstream tests | 30/30 (UUID zeroed in the image before comparing) |  |
 | mktemp | coreutils/mktemp.c | n/a | 32/32 |  |
@@ -186,10 +191,12 @@
 | pwd | coreutils/pwd.c | 1/1 | 16/16 |  |
 | pwdx | procps/pwdx.c |  | 14/14 |  |
 | rdate | util-linux/rdate.c | - | 26/26 | - |
+| readahead | miscutils/readahead.c | - | 13/13 | - |
 | readlink | coreutils/readlink.c | 6/6 | 26/26 |  |
 | realpath | coreutils/realpath.c | 10/10 | 19/19 |  |
 | reformime | mailutils/reformime.c | no upstream tests | 14/14 (a file name with a slash in a part aborts the C: not reproduced, not tested) | n/a |
 | renice | util-linux/renice.c | - | 25/25 |  |
+| reset | console-tools/reset.c | - | 4/4 (stdout is a pipe in the harness, so the escape codes are not reached; the tty path is in reset.tmux) | 2/2 (in reset.tmux) |
 | rev | util-linux/rev.c | 4/4 | 23/23 | |
 | rm | coreutils/rm.c | 1/1 | 39/39 | 4/4 |
 | rmdir | coreutils/rmdir.c | 1/1 | 24/24 |  |
@@ -205,6 +212,8 @@
 | sendmail | mailutils/sendmail.c | no upstream tests | 20/20 (a helper that dies is reported as "helper exited (N)"; the C races that against "NOOP failed") | n/a |
 | seq | coreutils/seq.c | 25/25 | 44/44 |  |
 | setarch | util-linux/setarch.c | - | 19/19 (with linux32, linux64) |  |
+| setfattr | miscutils/setfattr.c | no upstream tests | (in getfattr cases) | - |
+| setpriv | util-linux/setpriv.c, libbb/capability.c | no upstream tests | 29/29 (unprivileged: --dump, --nnp, capability errors; setting caps and uids/gids needs root) | - |
 | setsid | util-linux/setsid.c | - | 10/10 |  |
 | setuidgid | runit/chpst.c | no upstream tests | in chpst cases |  |
 | sh | shell/ash.c | (as ash) | 21/21 | (as ash) |
@@ -278,6 +287,7 @@
 | vconfig | networking/vconfig.c | - | 31/31 | - |
 | vi | editors/vi.c | - | 87/87 | 386/386 + 10 new signal/WINCH/`:!` cases (10/10 on bb/p) |
 | vmstat | procps/vmstat.c |  | 27/27 |  |
+| volname | miscutils/volname.c | - | 10/10 | - |
 | w | coreutils/who.c | - | 8/8 |  |
 | wall | util-linux/wall.c | - | 10/10 (the [root] cases run in a mount namespace with a tmpfs /dev) |  |
 | watch | procps/watch.c |  | 29/29 + tmux 4 | tmux header-with-clock case skipped |
