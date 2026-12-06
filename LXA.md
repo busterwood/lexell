@@ -1,6 +1,6 @@
 # lxa
 
-**OpenCode's way of working, in a 3.1 MB executable that runs in about 25 MB.**
+**OpenCode's way of working, in a 2.9 MB executable that runs in about 25 MB.**
 
 lxa is a terminal coding agent written in [Lexell](README.md). If you have used
 [OpenCode](https://opencode.ai), you already know how to use it: a full-screen session,
@@ -18,12 +18,12 @@ running at once. The [measurements](#memory-measured) show it stays within both.
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lxa-summary-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lxa-summary-light.svg">
-  <img alt="lxa against OpenCode 2.4.4: a 3.1 MB executable against 266.8 MB (532.4 MB installed); 13.0 MB at start, 25.2 MB over a real DeepSeek session and 94.5 MB with 20 subagents, against OpenCode's 410 MB idle" src="lexell/docs/charts/lxa-summary-light.svg">
+  <img alt="lxa against OpenCode 2.4.4: a 2.9 MB executable against 266.8 MB (532.4 MB installed); 13.0 MB at start, 25.2 MB over a real DeepSeek session and 94.5 MB with 20 subagents, against OpenCode's 410 MB idle" src="lexell/docs/charts/lxa-summary-light.svg">
 </picture>
 
 | | lxa | OpenCode 2.4.4 |
 |---|---|---|
-| On disk | 3.1 MB, one executable (3.0 MB with `--strip`) | 266.8 MB executable, 532.4 MB installed |
+| On disk | 2.9 MB, one executable (2.8 MB with `--strip`) | 266.8 MB executable, 532.4 MB installed |
 | At start | 12.9 MB | about 410 MB, idle, before any prompt |
 | A real session with DeepSeek V4.1 Flash (10 prompts, 5 subagents at once) | 25.2 MB peak | |
 | 200 scripted turns, with compaction | levels off at 28–30 MB | |
@@ -297,7 +297,7 @@ Build it with the Lexell compiler, from the repository's root:
 lexell/compiler/out/lxlc lexell/cmd/lxa.lxl -O -o lexell/cmd/out/lxa
 ```
 
-Pass `--strip` to omit the symbol table (3.0 MB). Copy [`lexell/cmd/lxa_config.sample.yaml`](lexell/cmd/lxa_config.sample.yaml) to
+Pass `--strip` to omit the symbol table (2.8 MB). Copy [`lexell/cmd/lxa_config.sample.yaml`](lexell/cmd/lxa_config.sample.yaml) to
 `~/.config/lxa/config.yaml` and set your providers and models, or start lxa and use
 `/connect`. A project's `.lxa/config.yaml` is merged over the user's. API keys are never
 stored in the config. Each one is read from an environment variable, or from a command
