@@ -12,7 +12,7 @@
 | arp | networking/arp.c | - | 56/56 | - |
 | arping | networking/arping.c | - | 45/45 | - |
 | ascii | miscutils/ascii.c | - | 6/6 |  |
-| ash | shell/ash.c | 0 tests (the reference's ash.tests guards itself out: `test x"CONFIG_SCRIPT"` lacks `$`; both binaries run none) | 249/249 + 1 skipped (Lexell stack overflow exits 4, C dies of SIGSEGV) | 46/46 |
+| ash | shell/ash.c | 0 tests (the reference's ash.tests guards itself out: `test x"CONFIG_SCRIPT"` lacks `$`; both binaries run none) | 252/252 + 1 skipped (Lexell stack overflow exits 4, C dies of SIGSEGV) | 46/46 |
 | awk | editors/awk.c | 148/148 | 540/540 |  |
 | base32 | coreutils/uudecode.c |  | 35/35 |  |
 | base64 | coreutils/uudecode.c |  | 33/33 |  |
@@ -102,7 +102,7 @@
 | hostid | coreutils/hostid.c | 1/1 | 7/7 |  |
 | hostname | networking/hostname.c | - | 30/30 | - |
 | httpd | networking/httpd.c | - | 209/209 | - |
-| hush | shell/hush.c | 0 tests (the reference has no hush.tests, and its ash.tests guards itself out) | 166/166 | 47/47 |
+| hush | shell/hush.c | 0 tests (the reference has no hush.tests, and its ash.tests guards itself out) | 169/169 | 47/47 |
 | id | coreutils/id.c | 4/4 | 53/53 |  |
 | ifconfig | networking/ifconfig.c | - | 77/77 | - |
 | ifdown | networking/ifupdown.c | - | (in ifup.sh) | - |

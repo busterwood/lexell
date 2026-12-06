@@ -93,18 +93,24 @@ if sig != 0 { resetTerm(&g); bb.killMyselfWithSig(sig) }   // sig_catcher
 
 - **What remains raw in ash, hush and lineedit: nothing.** No `extern fn` signal
   handler is installed and no wait is a raw `sigsuspend`/`ppoll` any more.
-  What the model cannot do yet: signals 32-64 (the real-time range) are
-  refused by `task.signals` (its mask is 1-31), so `trap ... RTMIN+n` sets no
-  trap (the C installed a handler); and a signal that arrives during a long
-  compute stretch is recorded at the next safe point, not inside a handler
-  (every blocking wait is a park, so no wait can miss it).
+  The mask is 64 bits now: `Watch.watched`/`interrupting`, `ReadParams.sigMask`
+  and `io.poll`'s `sigMask` are `u64` (bit `s-1` for signal `s`), so the
+  real-time signals 32-64 are watched like any other. `trap ... RTMIN+n`,
+  `trap ''` and a trap taken during `read` or the line editor behave as in the
+  C. One backend caveat remains: glibc's `sigaddset` reserves 32 and 33 for
+  NPTL, so the C backend cannot watch those two (the native backend can);
+  34-64 work on both. A signal that arrives during a long compute stretch is
+  still recorded at the next safe point, not inside a handler (every blocking
+  wait is a park, so no wait can miss it).
 - **The runtime's descriptors and a shell's fds.** The runtime places its
-  epoll set, signalfd and eventfd above the caller's range (base
-  `min(4096, RLIMIT_NOFILE - 8)`, floor 3, via F_DUPFD_CLOEXEC; see
-  design/concurrency.md), so a script's 3, 4, 5 (`exec 3>f; exec 4<f`) and a
-  closed 0-2 stay the script's. The shells no longer hold low descriptors
-  open. With an extremely small RLIMIT_NOFILE (e.g. 8) the base is 3 and an
-  explicit fd 3 could still collide; that is the documented fallback.
+  epoll set, signalfd, helper eventfd and io_uring ring at the top of the
+  descriptor range: base `max(3, RLIMIT_NOFILE - 8)`, moved there with
+  `F_DUPFD_CLOEXEC` (see design/concurrency.md). Every number below them is
+  the program's, so a script's 3, 4, 5 (`exec 3>f; exec 4<f`) and a closed
+  0-2 stay the script's however high the script opens. The shells no longer
+  hold low descriptors open. At `RLIMIT_NOFILE` 11 or less the two ranges
+  meet and a program that opens every descriptor can still collide; that is
+  the documented fallback.
 - **hush exits on a signal at the prompt, as the reference does.** The C's
   `show_prompt_and_get_stdin`, when `pending_set` is non-empty, sets
   `bb_got_signal = -1`; `check_and_run_traps` then zeroes it and the following
@@ -113,23 +119,24 @@ if sig != 0 { resetTerm(&g); bb.killMyselfWithSig(sig) }   // sig_catcher
   A SIGCHLD without a CHLD trap is removed from the set at that point
   (`promptPending`): it carries no action and, racing in after `bg` continued
   a job, used to make hush exit at random.
-- **Tests.** ash: difftest 249/249 + 1 skipped, tmux 46/46. hush: difftest
-  166/166, tmux 47/47. New cases: a trapped signal during `read` and at the
-  prompt (tmux), a window resize while editing (ash and hush), `exec 3>f` /
-  `exec 4<f` and `read <&4` (difftest), an ignored INT inherited across exec,
-  a TERM fatal to the shell itself. `testsuite.sh BIN ash` runs no tests: the
-  reference's `testsuite/ash.tests` guards itself out (its
+- **Tests.** ash: difftest 252/252 + 1 skipped, tmux 46/46. hush: difftest
+  169/169, tmux 47/47. New cases: a trapped real-time signal (34 and 64), a
+  trapped signal during `read` and at the prompt (tmux), an ignored and an
+  untrapped real-time signal, a window resize while editing (ash and hush),
+  `exec 3>f` / `exec 4<f` and `read <&4` (difftest), an ignored INT inherited
+  across exec, a TERM fatal to the shell itself. `testsuite.sh BIN ash` runs no
+  tests: the reference's `testsuite/ash.tests` guards itself out (its
   `test x"CONFIG_SCRIPT" = x"y"` lines lack the `$`), and the reference has no
   `hush.tests`; both binaries report the same nothing.
 
 ## Notes from the rollout (P, 2026-12-05)
 
-- **Runtime descriptors on 0-2.** The runtime's signalfd and epoll fd are
-  opened lazily with the lowest free number. When an applet starts with fd 0
-  or 1 closed (`dd <&-`), the first inbox or cancelOn takes it, and the
-  applet's own "Bad file descriptor" errors change. dd skips its USR1 inbox
-  then (USR1 keeps its default action). Runtime fix wanted: open those
-  descriptors at 3 or above (F_DUPFD_CLOEXEC 3).
+- **Runtime descriptors on 0-2 (fixed 2026-12-06).** The runtime used to open
+  its signalfd and epoll fd lazily at the lowest free number, so an applet
+  that started with fd 0 or 1 closed (`dd <&-`) had them taken; dd skipped its
+  USR1 inbox then. The runtime now moves its descriptors to the top of the
+  range (`max(3, RLIMIT_NOFILE - 8)`), so dd keeps the inbox with 0 or 1
+  closed and the applet's descriptors are its own.
 - **Like-for-like where the plan said otherwise.** syslogd and klogd have no
   HUP reopen: syslogd ignores HUP, klogd dies of it (BB_FATAL_SIGS). crond
   ignores nothing (its signal(SIGHUP, SIG_IGN) is commented out). script has
