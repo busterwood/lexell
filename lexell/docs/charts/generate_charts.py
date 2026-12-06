@@ -494,7 +494,7 @@ def make_lexdb_compression_chart(theme_name: str) -> str:
 
 
 def make_lxa_summary_chart(theme_name: str) -> str:
-    """lxa against OpenCode 2.4.4 (LXA.md). Disk: lxa's -O executable (2,944,504 bytes;
+    """lxa against OpenCode 2.4.4 (LXA.md). Disk: lxa's -O executable (2,928,120 bytes;
     it links the system's libc, OpenSSL, SQLite and zstd, not counted) against OpenCode's executable (266,795,184
     bytes, opencode.exe) and its whole install (532,380,655 bytes, du -sb). Memory: lxa's resident memory (VmRSS)
     from lexell/cmd/lxa_soak.py, at start, the peak of a live DeepSeek V4.1 Flash session (10 prompts, 5

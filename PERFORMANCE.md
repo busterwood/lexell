@@ -52,7 +52,7 @@ step fails on a broken system symlink.
 | nine benchmark programs, clean compile | 221.6 ms | 4,240 ms |
 | nine benchmark programs, binaries | 219 KB | 551 KB |
 
-The compiler's own self-build takes 889.2 ms at 3.8 GHz (no external reference; compiler binary 3.77 MB at measurement, now 3.32 MB or 3.23 MB with `--strip`).
+The compiler's own self-build takes 889.2 ms at 3.8 GHz (no external reference; compiler binary 3.77 MB at measurement, now 3.27 MB or 3.18 MB with `--strip`).
 
 ## Microbenchmarks
 
