@@ -32,7 +32,7 @@ enum { S_READ = 0, S_WRITE = 1, S_OPEN = 2, S_CLOSE = 3, S_LSEEK = 8, S_MMAP = 9
        S_MREMAP = 25, S_MADVISE = 28,
        S_NANOSLEEP = 35, S_GETPID = 39, S_FORK = 57, S_EXECVE = 59, S_WAIT4 = 61, S_KILL = 62, S_GETCWD = 79, S_READLINK = 89, S_IOCTL = 16,
        S_CHDIR = 80, S_RENAME = 82, S_MKDIR = 83, S_RMDIR = 84, S_UNLINK = 87, S_SYMLINK = 88,
-       S_CHMOD = 90, S_GETRLIMIT = 97, S_SIGALTSTACK = 131, S_GETDENTS64 = 217,
+       S_CHMOD = 90, S_GETRLIMIT = 97, S_SIGALTSTACK = 131, S_GETDENTS64 = 217, S_FCNTL = 72,
        S_CLOCK_GETTIME = 228, S_EXIT_GROUP = 231, S_NEWFSTATAT = 262, S_GETRANDOM = 318 };
 
 /* In a dynamically linked program (design/native.md, "Dynamic linking") the dynamic linker
@@ -3091,6 +3091,7 @@ static void rt_ur_arm_epoll(void) {
    later; not where io_uring is disabled, kernel.io_uring_disabled or a seccomp filter), else
    epoll and the helper pool (design/lexdb.md 9.65). */
 static i64 rt_fd_room(i64 fd);
+static i64 rt_fd_high(i64 fd);
 static bool rt_uring_on(void) {
     if (rt_uring >= 0) return rt_uring;
     rt_uring = 0;
@@ -3102,6 +3103,7 @@ static bool rt_uring_on(void) {
     p.flags = (1u << 12) | (1u << 13);                              /* SINGLE_ISSUER | DEFER_TASKRUN */
     i64 fd = SYS(S_IO_URING_SETUP, 1024, &p, 0);
     if (fd < 0 || !(p.features & 1)) { if (fd >= 0) SYS(S_CLOSE, fd, 0, 0); return false; }   /* FEAT_SINGLE_MMAP */
+    fd = rt_fd_high(fd);
     i64 sl = p.sq_array + p.sq_entries * 4, cl = p.cq_cqes + (i64)p.cq_entries * sizeof(struct k_cqe);
     if (cl > sl) sl = cl;
     i64 m = sys6(S_MMAP, 0, sl, 3, 0x8001, fd, 0);                    /* MAP_SHARED|MAP_POPULATE, IORING_OFF_SQ_RING */
@@ -3508,12 +3510,37 @@ static void rt_fd_table(i64 fd) {
         rt_nfds = n;
     }
 }
+/* The runtime's own descriptors (the epoll set, the signalfd, the helper pool's eventfd, the
+   io_uring ring) live for the whole process. They must not take 0-2, which a program may start
+   with closed, nor a number a program opens itself (a shell's `exec 3>f`): a program owns 0, 1,
+   2 and everything it opens from 3 up. So each is moved with F_DUPFD_CLOEXEC to a reserved high
+   range, the top of RLIMIT_NOFILE less RT_FD_GAP, capped at RT_FD_HIGH. A small limit (hush's
+   `ulimit -n 100`) puts the range just below it instead. When the move fails (the descriptor
+   table is full) the original stays: the old behaviour, still close-on-exec. */
+#define RT_FD_HIGH 4096
+#define RT_FD_GAP 8
+static i64 rt_fd_base(void) {
+    struct { uint64_t cur, max; } rl;
+    i64 hi = RT_FD_HIGH;
+    if (SYS(S_GETRLIMIT, 7, &rl, 0) >= 0 && rl.cur != ~0UL && rl.cur < (uint64_t)(hi + RT_FD_GAP))
+        hi = rl.cur > RT_FD_GAP ? (i64)rl.cur - RT_FD_GAP : 3;
+    return hi < 3 ? 3 : hi;
+}
+static i64 rt_fd_high(i64 fd) {
+    if (fd < 0) return fd;
+    i64 base = rt_fd_base();
+    if (fd >= base) return fd;
+    i64 n = SYS(S_FCNTL, fd, 1030, base);                         /* F_DUPFD_CLOEXEC */
+    if (n < 0) { SYS(S_FCNTL, fd, 2, 1); return fd; }             /* F_SETFD, FD_CLOEXEC */
+    SYS(S_CLOSE, fd, 0, 0);
+    return n;
+}
 /* The epoll set exists and rt_fds has room for fd: 0, or -errno. */
 static i64 rt_fd_room(i64 fd) {
     if (rt_epfd < 0) {
         i64 e = SYS(S_EPOLL_CREATE1, K_O_CLOEXEC, 0, 0);
         if (e < 0) return e;
-        rt_epfd = (int)e;
+        rt_epfd = (int)rt_fd_high(e);
     }
     rt_fd_table(fd);
     return 0;
@@ -3980,6 +4007,7 @@ static void rt_pool_efd_open(void) {
     if (rt_pool_efd >= 0) return;
     i64 fd = rt_fd_room(0);
     if (fd >= 0) fd = SYS(S_EVENTFD2, 0, K_O_NONBLOCK | K_O_CLOEXEC, 0);
+    if (fd >= 0) fd = rt_fd_high(fd);
     if (fd < 0) rt_trap(2, "out of memory (a thread pool)", "runtime");
     rt_pool_efd = (int)fd;
     struct k_epoll_event ev = {K_EPOLLIN | K_EPOLLET, RT_POOL_TAG};
@@ -4100,6 +4128,7 @@ int64_t lxllib_sig_watch(int64_t mask) {
     SYS4(S_RT_SIGPROCMASK, 0, &add, 0, 8);                        /* SIG_BLOCK */
     i64 fd = SYS4(S_SIGNALFD4, rt_sigfd, &m, 8, K_O_NONBLOCK | K_O_CLOEXEC);
     if (fd >= 0 && rt_sigfd < 0) {
+        fd = rt_fd_high(fd);
         struct k_epoll_event ev = {K_EPOLLIN, RT_SIG_TAG};
         i64 r = SYS4(S_EPOLL_CTL, rt_epfd, 1, fd, &ev);
         if (r < 0) { SYS(S_CLOSE, fd, 0, 0); fd = r; }
@@ -4515,7 +4544,7 @@ int64_t lxllib_worker_stop(void) {
    only) the same as stdout. out[0] is the pidfd (-1: none; LXL_NO_PIDFD=1 or an old kernel),
    out[1..3] the parent's ends of the pipes, non-blocking and in the epoll set (-1: none).
    Result: the pid, or -errno. */
-enum { S_SETPGID = 109, S_DUP2 = 33, S_ACCESS = 21, S_FCNTL = 72, S_PIPE2 = 293, S_PIDFD_OPEN = 434 };
+enum { S_SETPGID = 109, S_DUP2 = 33, S_ACCESS = 21, S_PIPE2 = 293, S_PIDFD_OPEN = 434 };
 static i64 rt_proc_hi(i64 fd) {                       /* a descriptor above 2 (the child dup2s onto 0 to 2) */
     if (fd < 0 || fd > 2) return fd;
     i64 n = SYS(S_FCNTL, fd, 1030, 3);               /* F_DUPFD_CLOEXEC */
