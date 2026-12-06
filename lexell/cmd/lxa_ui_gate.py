@@ -38,6 +38,10 @@ CONFIG = """providers:
       m: {context: 200000}
       m2: {name: Model Two, context: 64000, thinking: {style: effort}}
 model: test/m
+agents:
+  plan:
+    mode: primary
+    description: plans without changing anything
 permissions:
   bash:
     "*": allow

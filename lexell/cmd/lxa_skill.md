@@ -204,10 +204,10 @@ each bug you find with the file, the line, and why it is wrong. Change nothing.
 ```
 
 - `tools` lists the tools the agent may use (words, or a list). Without it, a primary
-  agent gets every tool and a subagent every tool but task, wait, agents, stop,
-  bash_output and bash_stop. The tools are: read write edit glob grep list bash bash_output
+  agent gets every tool and a subagent every tool but task, agents and stop.
+  The tools are: read write edit glob grep list bash bash_output
   bash_stop plan task send wait agents stop history_search history_read skill.
-- A file named after a built-in agent (build, plan, general, explore) replaces its
+- A file named after a built-in agent (build, general, explore) replaces its
   instructions and keeps its tools unless `tools` is given.
 - Primary agents show in the agent picker (Tab cycles them); subagents are offered to
   the task tool by name, with their description.

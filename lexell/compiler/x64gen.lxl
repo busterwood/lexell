@@ -588,9 +588,10 @@ fn (g: mut &Gen) genLive() {
         g.pendN -= 1
         let prePad = len(g.a.code)
         for _ in 0..g.padBefore { g.a.b(0xCC) }
+        let isHot = g.wantsAlign64(f)
         let al = if g.funcAlignEnv || g.funcAlign != FUNC_ALIGN {
             g.funcAlign
-        } else if g.wantsAlign64(f) {
+        } else if isHot {
             FUNC_ALIGN
         } else {
             16
@@ -606,7 +607,9 @@ fn (g: mut &Gen) genLive() {
         let main = replace(mut &g.a, unit)
         g.wideAt = -1           // (a position of the function before: positions start again in a unit)
         g.unit = true
+        g.hotFunc = isHot
         g.genFunc(f)
+        g.hotFunc = false
         g.unit = false
         g.a.fixLabels()
         let done = replace(mut &g.a, main)
@@ -1187,7 +1190,6 @@ fn (g: mut &Gen) genFunc(f: int) {
     g.retElide = -1
     g.retWritten = -1
     g.curFunc = f
-    g.hotFunc = g.wantsAlign64(f)
     g.allocRegs(f)
     // once: a second round (bases that lost their registers to the longer ranges) made the
     // regex benchmark slower, and costs the compiler another register choice
@@ -1312,9 +1314,11 @@ fn (g: mut &Gen) genFunc(f: int) {
         }
     }
     if g.epiL >= 0 {
-        g.a.bind(g.epiL)
-        g.leaveFrame()
-        if len(g.saved) <= EPI_COPY {
+        let fallthrough = g.a.trailingJmp(g.epiL)
+        let inlineCopy = len(g.saved) <= (if g.hotFunc { EPI_COPY } else { 0 }) || len(g.epiJmps) == 1
+        var needEpi = fallthrough || !inlineCopy
+        if fallthrough { g.a.bind(g.epiL) }
+        if inlineCopy {
             // the returns: a copy of the restores in place of each jump to them (the set of
             // registers is known now)
             var e = x64.newAsm()
@@ -1322,11 +1326,16 @@ fn (g: mut &Gen) genFunc(f: int) {
             if g.hasVec && !g.isV(g.retTy) { e.vzeroupper() }
             e.leave()
             e.ret()
-            var i = len(g.epiJmps) - 1
+            let end = len(g.epiJmps) - (if fallthrough { 1 } else { 0 })
+            var i = end - 1
             while i >= 0 {
-                g.a.replaceJmp(g.epiJmps[i], g.epiL, &e.code, firstLabel)
+                if !g.a.replaceJmp(g.epiJmps[i], g.epiL, &e.code, firstLabel) { needEpi = true }
                 i -= 1
             }
+        }
+        if needEpi {
+            if !fallthrough { g.a.bind(g.epiL) }
+            g.leaveFrame()
         }
     }
     g.genStubs()
@@ -3111,9 +3120,9 @@ fn (g: mut &Gen) exitLoop() {
     g.regions[2 * r + 1] = g.pos
 }
 
-// Aggregate copy/zero unroll cap: 128 bytes inside loops for speed, 64 bytes outside loops for size.
+// Aggregate copy/zero unroll cap: 128 bytes inside loops for speed, 64 in hot non-loop paths, 32 in cold functions for size.
 fn (g: &Gen) copyCap(): int {
-    return if g.loopDepth > 0 || g.loops > 0 { 128 } else { 64 }
+    return if !g.hotFunc { 32 } else if g.loopDepth > 0 || g.loops > 0 { 128 } else { 64 }
 }
 
 // Whether the code of node x itself (not its operands) may change rsi, rdi, r8 or r9: a call
@@ -4145,7 +4154,7 @@ fn (g: mut &Gen) stmt1(s: int) {
             } else if n.b >= 0 {
                 g.gen(n.b)
                 if !g.normAs(g.u.nodes[n.b].ty, t) { g.normR(g.tk(t), RAX) }
-                g.a.movRR(8, g.reg[l], RAX)
+                g.a.movDead(g.reg[l], RAX)
             }
             return
         }
@@ -4170,7 +4179,7 @@ fn (g: mut &Gen) stmt1(s: int) {
             // constant global materialized directly
         } else if n.b >= 0 {
             g.gen(n.b)
-            g.storeFrom(g.u.nodes[n.b].ty, t, rbp(s2))
+            g.storeDead(g.u.nodes[n.b].ty, t, rbp(s2))
         } else if n.c >= 0 {
             g.initEntries(s2, g.size(t), n.c)
         }
@@ -5890,8 +5899,19 @@ fn (g: mut &Gen) genSwitch(s: int) {
 // Copies n bytes from src to dst (bases other than rax for dst, r10, rsi, rdi, rcx).
 fn (g: mut &Gen) copyMem(dst: x64.Mem, src: x64.Mem, n: int) {
     if n > g.copyCap() {
-        g.a.lea(RSI, src)
-        g.a.lea(RDI, dst)
+        if dst.base == RSI || dst.index == RSI {
+            if src.base == RDI || src.index == RDI {
+                g.a.lea(R10, dst)
+                g.a.lea(RSI, src)
+                g.a.movRR(8, RDI, R10)
+            } else {
+                g.a.lea(RDI, dst)
+                g.a.lea(RSI, src)
+            }
+        } else {
+            g.a.lea(RSI, src)
+            g.a.lea(RDI, dst)
+        }
         g.a.movRI(RCX, n)
         g.a.repMovsb()
         return
@@ -6014,6 +6034,14 @@ fn (g: mut &Gen) loadT(t: int, m: x64.Mem) {
 // Stores the value in the value registers (an aggregate: from the address in rax) at m.
 // storeT of rax holding a value of type s (converted to t): when that is normalized for t and
 // narrower than 8 bytes, a store loadInt can see (it holds t's value normalized).
+fn (g: mut &Gen) storeDead(s: int, t: int, m: x64.Mem) {
+    if g.size(t) == 1 && g.u.isScalar(t) && !g.isF(t) && !g.is128(t) && g.a.dropZx() {
+        g.a.store(1, m, RAX)
+        return
+    }
+    g.storeFrom(s, t, m)
+}
+
 fn (g: mut &Gen) storeFrom(s: int, t: int, m: x64.Mem) {
     if g.u.isScalar(t) && !g.isF(t) && !g.is128(t) && g.size(t) < 8 && g.normAs(s, t) {
         g.a.storeTag(g.size(t), m, RAX, t)
@@ -6809,17 +6837,17 @@ fn (g: mut &Gen) hold(x: int, quiet: bool): Hold {
     if quiet && g.tmpUsed < len(g.tmpRegs) {
         let r = g.tmpRegs[g.tmpUsed]
         g.tmpUsed += 1
-        g.a.movRR(8, r, RAX)
+        g.a.movDead(r, RAX)
         return Hold{r: r, s: 0, quiet: true}
     }
     let r = g.calleeTemp(x, !quiet)
     if r >= 0 {
-        g.a.movRR(8, r, RAX)
+        g.a.movDead(r, RAX)
         return Hold{r: r, s: 0, quiet: false}
     }
     if quiet && !g.rdxHeld && g.noRdx(x) {
         g.rdxHeld = true
-        g.a.movRR(8, RDX, RAX)
+        g.a.movDead(RDX, RAX)
         return Hold{r: RDX, s: 1, quiet: false}
     }
     let s = g.temp(8, 8)
@@ -7721,6 +7749,7 @@ fn (g: mut &Gen) sseSrc(op: int, dst: int, b: int) {
 }
 
 fn (g: mut &Gen) gen(e: int) {
+    let rawBool = replace(mut &g.rawBool, false)
     let n = g.u.nodes[e]
     let k = n.k
     let t = n.ty
@@ -7758,14 +7787,17 @@ fn (g: mut &Gen) gen(e: int) {
     } else if k == ir.E_CLIT {
         g.genAddr(e)
     } else if k == ir.E_CALL {
+        g.rawBool = rawBool
         g.genCall(e)
     } else if (k == ir.E_CAST || k == ir.E_BIN) && g.is128(t) && g.const128(e).ok {
         let c = g.const128(e)
         g.setRI(RAX, c.lo)
         g.setRI(RDX, c.hi)
     } else if k == ir.E_CAST {
+        g.rawBool = rawBool
         g.genCast(e)
     } else if k == ir.E_BIN {
+        g.rawBool = rawBool
         g.genBin(e)
     } else if k == ir.E_NEG {
         g.gen(n.a)
@@ -7800,9 +7832,12 @@ fn (g: mut &Gen) gen(e: int) {
             }
         }
     } else if k == ir.E_LNOT {
-        g.genTest(n.a)
-        g.a.setcc(x64.CC_E, RAX)
-        g.a.zx(1, RAX, RAX)
+        if g.u.nk(n.a) == ir.E_BIN && isCmp(g.u.nodes[n.a].v) && !g.isF(g.u.nodes[n.a].c) {
+            g.setFromCC(g.genCmp(n.a) ^ 1, rawBool)
+        } else {
+            g.genTest(n.a)
+            g.setFromCC(x64.CC_E, rawBool)
+        }
     } else if k == ir.E_LAND || k == ir.E_LOR {
         let other = g.a.newLabel()
         let end = g.a.newLabel()
@@ -8178,7 +8213,7 @@ fn (g: mut &Gen) genAssign(e: int) {
         }
         g.gen(n.b)
         if !g.normAs(g.u.nodes[n.b].ty, t) { g.normR(g.tk(t), RAX) }
-        g.a.movRR(8, r, RAX)
+        if unused { g.a.movDead(r, RAX) } else { g.a.movRR(8, r, RAX) }
         return
     }
     var m = g.staticMem(lhs)
@@ -8240,7 +8275,7 @@ fn (g: mut &Gen) genAssign(e: int) {
             }
         }
         g.gen(n.b)
-        g.storeFrom(g.u.nodes[n.b].ty, t, m)
+        if unused { g.storeDead(g.u.nodes[n.b].ty, t, m) } else { g.storeFrom(g.u.nodes[n.b].ty, t, m) }
         if g.isAggr(t) && !unused { g.a.lea(RAX, m) }
         return
     }
@@ -8472,12 +8507,15 @@ type IntK = value record {
 }
 
 fn (g: mut &Gen) genCast(e: int) {
+    let rawBool = replace(mut &g.rawBool, false)
     let n = g.u.nodes[e]
     let t = n.ty
     let s = g.u.nodes[n.a].ty
-    g.gen(n.a)
     let tk = g.tk(t)
     let sk = g.tk(s)
+    if rawBool && tk == ir.TY_BOOL && sk == ir.TY_BOOL { g.rawBool = true }
+    g.gen(n.a)
+    g.rawBool = false
     if tk == ir.TY_VOID || s == t { return }
     if g.isAggr(t) || g.isAggr(s) { g.fail(e, "a cast of an aggregate") }
     if tk == ir.TY_F64 {
@@ -8501,7 +8539,7 @@ fn (g: mut &Gen) genCast(e: int) {
             g.a.setcc(x64.CC_NE, RAX)
             g.a.setcc(x64.CC_P, RCX)
             g.a.alu(x64.OR, 1, RAX, RCX)
-            g.a.zx(1, RAX, RAX)
+            if !rawBool { g.a.zx(1, RAX, RAX) }
         } else if tk == ir.TY_I128 {
             g.callRt("rt_n_double_to_i128")
         } else if tk == ir.TY_U128 {
@@ -8526,7 +8564,7 @@ fn (g: mut &Gen) genCast(e: int) {
         if tk == ir.TY_BOOL {
             g.a.alu(x64.OR, 8, RAX, RDX)
             g.a.setcc(x64.CC_NE, RAX)
-            g.a.zx(1, RAX, RAX)
+            if !rawBool { g.a.zx(1, RAX, RAX) }
         } else {
             g.norm(t)
         }
@@ -8535,7 +8573,7 @@ fn (g: mut &Gen) genCast(e: int) {
             if sk != ir.TY_BOOL && !g.isBoolVal(n.a) {
                 g.a.test(8, RAX, RAX)
                 g.a.setcc(x64.CC_NE, RAX)
-                g.a.zx(1, RAX, RAX)
+                if !rawBool { g.a.zx(1, RAX, RAX) }
             }
         } else if !g.normAs(s, t) {
             g.norm(t)
@@ -8609,6 +8647,7 @@ fn pow2Exp(k: int): int {
 }
 
 fn (g: mut &Gen) genBin(e: int) {
+    let rawBool = replace(mut &g.rawBool, false)
     let n = g.u.nodes[e]
     let op = n.v
     if g.isV(n.c) {
@@ -8616,7 +8655,7 @@ fn (g: mut &Gen) genBin(e: int) {
         return
     }
     if isCmp(op) {
-        g.setFromCC(g.genCmp(e))
+        g.setFromCC(g.genCmp(e), rawBool)
         return
     }
     let c = n.c
@@ -9143,7 +9182,7 @@ fn (g: mut &Gen) genTailCall(e: int): bool {
                 g.genInto(ax, g.reg[p])
             } else {
                 g.gen(ax)
-                g.a.movRR(8, g.reg[p], RAX)
+                g.a.movDead(g.reg[p], RAX)
             }
         } else if g.slots[p] != 0 {
             g.gen(ax)
@@ -9759,7 +9798,7 @@ fn (g: mut &Gen) genCmp(e: int): int {
     return if sgn { x64.CC_GE } else { x64.CC_AE }
 }
 
-fn (g: mut &Gen) setFromCC(cc: int) {
+fn (g: mut &Gen) setFromCC(cc: int, raw: bool) {
     if cc == CC_FEQ {
         g.a.setcc(x64.CC_E, RAX)
         g.a.setcc(x64.CC_NP, RCX)
@@ -9771,7 +9810,7 @@ fn (g: mut &Gen) setFromCC(cc: int) {
     } else {
         g.a.setcc(cc, RAX)
     }
-    g.a.zx(1, RAX, RAX)
+    if !raw { g.a.zx(1, RAX, RAX) }
 }
 
 fn (g: mut &Gen) jumpCC(cc: int, l: int, when: bool) {
@@ -9804,7 +9843,7 @@ fn (g: mut &Gen) genTest(e: int) {
         g.a.test(if g.size(t) <= 4 { 4 } else { 8 }, g.regOf(e), g.regOf(e))
         return
     }
-    let raw = g.u.nk(e) == ir.E_CALL && k == ir.TY_BOOL
+    let raw = k == ir.TY_BOOL
     if raw { g.rawBool = true }
     g.gen(e)
     g.rawBool = false
@@ -9818,7 +9857,7 @@ fn (g: mut &Gen) genTest(e: int) {
         g.a.movRR(8, RCX, RAX)
         g.a.alu(x64.OR, 8, RCX, RDX)
     } else {
-        g.a.test(if raw { 1 } else if g.size(t) <= 4 { 4 } else { 8 }, RAX, RAX)
+        g.a.test(if g.a.dropZx() || raw { 1 } else if g.size(t) <= 4 { 4 } else { 8 }, RAX, RAX)
     }
 }
 
@@ -10156,7 +10195,7 @@ fn (g: mut &Gen) genCall(e: int) {
             }
             hregs[j] = g.calleeTemp(x, !quiet)
             if hregs[j] >= 0 {
-                g.a.movRR(8, hregs[j], RAX)
+                g.a.movDead(hregs[j], RAX)
                 append(mut &slots, 2)
                 continue
             }
@@ -10250,7 +10289,7 @@ fn (g: mut &Gen) genCall(e: int) {
                 continue
             }
             if slots[j] == 1 {
-                g.a.movRR(8, INT_REGS[ni], RAX)
+                g.a.movDead(INT_REGS[ni], RAX)
                 ni += 1
                 continue
             }
@@ -10549,7 +10588,7 @@ fn (g: mut &Gen) inlineArgs(f: int, e: int, al: &[]int) {
             }
             hregs[j] = g.calleeTemp(x, !quiet)
             if hregs[j] >= 0 {
-                g.a.movRR(8, hregs[j], RAX)
+                g.a.movDead(hregs[j], RAX)
                 append(mut &tmp, 3)
                 continue
             }
@@ -10572,7 +10611,7 @@ fn (g: mut &Gen) inlineArgs(f: int, e: int, al: &[]int) {
         let t = g.u.locals[p].ty
         if tmp[j] == 1 || tmp[j] == 4 {
             if g.reg[p] >= 0 {
-                g.a.movRR(8, g.reg[p], RAX)
+                g.a.movDead(g.reg[p], RAX)
             } else if g.freg[p] >= 0 {
                 g.a.vmovapd(g.freg[p], 0)
             } else {
