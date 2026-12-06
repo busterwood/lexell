@@ -58,6 +58,7 @@ if sig != 0 { resetTerm(&g); bb.killMyselfWithSig(sig) }   // sig_catcher
 | dd | busybox | USR1 prints stats (handler) | **done**: USR1 inbox; reads and writes wait in `io.poll` with its mask and print the stats on arrival (not made when fd 0 or 1 is closed: see the note) | inbox, `tryRecv` per block |
 | top | busybox | BB_FATAL_SIGS: restore tty, kill_myself_with_sig | **done**: cancelOn + killMyselfWithSig | (pilot) |
 | udhcpc | bb/q | USR1 renew, USR2 release, TERM exit (signal pipe, record_signo) | **done**: task.signals inbox + pollWait (the pilot pattern) | — |
+| udhcpc6 | busybox | USR1 renew, USR2 release, TERM exit (signal pipe, record_signo) | **done**: task.signals inbox + pollWait, as udhcpc | — |
 | udhcpd | busybox | USR1 write leases, USR2 ignore, TERM write leases then exit (signal pipe) | **done**: task.signals inbox + pollWait; the reaction is in the main loop (writeLeases, then exit 0) | — |
 | bc, dc | busybox | INT record_signo: "interrupted execution" | **done**: in a terminal, execution in `cancellable([INT])`, `checkpoint` in mul/div and the interpreter loop, an INT inbox between runs; "interrupted execution" at the next read, exit 1 in a script | `cancellable([INT])` + `checkpoint` |
 | mpstat | busybox | ALRM interval | timed sleep | already a completion (`task.sleep`) |
