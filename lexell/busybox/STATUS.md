@@ -45,6 +45,7 @@
 | dc | miscutils/bc.c | 36/36 | 228/228 | 12/12 |
 | dd | coreutils/dd.c | 6/6 | 175/175 |  |
 | df | coreutils/df.c | n/a | 70/70 |  |
+| dhcprelay | networking/udhcp/dhcprelay.c | no upstream tests | 12/12 + 2 skipped (xid entries live 120 s; the 15 s select timeout has no observable effect) | - |
 | diff | editors/diff.c | 18/18 | 146/146 | 1/1 |
 | dirname | coreutils/dirname.c | 7/7 | 13/13 |  |
 | dmesg | util-linux/dmesg.c | - | 18/18 (klogctl is not permitted for the harness user: only the error path is exercised) |  |
@@ -271,6 +272,8 @@
 | ttysize | miscutils/ttysize.c | - | 13/13, tmux 5/5 |  |
 | tunctl | networking/tunctl.c | - | 21/21 | - |
 | udhcpc | networking/udhcp/dhcpc.c, networking/udhcp/common.lxl | no upstream tests | 38/38 + 2 skipped (-b: the daemon outlives the case process group; -vv: the packet dump prints the random xid) | - |
+| udhcpc6 | networking/udhcp/d6_dhcpc.c, networking/udhcp/common.lxl | no upstream tests | 29/29 + 2 skipped (-vv: the packet dump prints the random xid; no -f: the daemon outlives the case process group) | - |
+| udhcpd | networking/udhcp/dhcpd.c, networking/udhcp/common.lxl | no upstream tests | 25/25 + 3 skipped (-vv: the packet dump prints the random xid; no -f: the daemon outlives the case process group; -S: no syslog socket to observe) | - |
 | udpsvd | networking/tcpsvd.c | no upstream tests | in tcpsvd cases |  |
 | umount | util-linux/umount.c | no upstream tests | 20/20 (private /proc tables, -r busy, -l, -f, -d on a non-loop device; no /etc/mtab erasing: FEATURE_MTAB_SUPPORT is off) |  |
 | uname | coreutils/uname.c |  | 27/27 |  |
