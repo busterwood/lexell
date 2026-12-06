@@ -100,7 +100,9 @@ if sig != 0 { resetTerm(&g); bb.killMyselfWithSig(sig) }   // sig_catcher
   SIGSTOP (raise(SIGSTOP) in tstp_handler), not `task.stopSelf` (SIGTSTP),
   so the shell reports the stop the same way.
 - **Not tested, reference unusable.** bc sent SIGINT (not typed ^C) while it
-  waits at its prompt: the reference spins at 100% CPU with no output.
+  waits at its prompt: the reference spins at 100% CPU with no output. The
+  tmux cases type ^C instead (at the prompt, in a calculation, in a script
+  given on the command line) and pass on both sides.
 - **Not tested, needs privileges or time.** klogd's signal path needs
   CAP_SYSLOG (klogctl); mkfs.minix's 5 s progress needs a block check longer
   than 5 s.

@@ -13,7 +13,7 @@
 | base32 | coreutils/uudecode.c |  | 35/35 |  |
 | base64 | coreutils/uudecode.c |  | 33/33 |  |
 | basename | coreutils/basename.c | 2/2 | 20/20 |  |
-| bc | miscutils/bc.c | 69/69 | 274/274 | 21/21 |
+| bc | miscutils/bc.c | 69/69 | 274/274 | 26/26 |
 | blkid | util-linux/blkid.c, util-linux/volume_id/*.c | 3/3 | 68/68 (random ids masked; synthetic images, truncation sweeps, 1500 seeded mutations) |  |
 | brctl | networking/brctl.c | - | 73/73 | - |
 | bunzip2 | archival/bbunzip.c | 12/12 (+5 bzcat) | 44/44 (with bzcat) |  |
@@ -35,13 +35,13 @@
 | cp | coreutils/cp.c | 30/30 | 98/98 | 6/6 |
 | cpio | archival/cpio.c | 8/9 + 1 skipped (hardlinks listing fails on the reference too) | 115/115 | |
 | crc32 | coreutils/cksum.c |  | 16/16 |  |
-| crond | miscutils/crond.c | no upstream tests | 24/24 (jobs fire at a minute boundary; the hourly rescan and the time-jump branch are not reachable) | n/a |
+| crond | miscutils/crond.c | no upstream tests | 24/25 on bb/p (the multi-minute "picks up a changed crontab" case was last run before the signal work; jobs fire at a minute boundary; the hourly rescan and the time-jump branch are not reachable) | n/a |
 | crontab | miscutils/crontab.c | - | 30/30 (the -e editor path stops at initgroups: EPERM in the harness namespace, on both sides) |  |
 | cttyhack | shell/cttyhack.c | n/a | 11/11 |  |
 | cut | coreutils/cut.c | 46/46 | 61/61 |  |
 | date | coreutils/date.c | 7/7 | 206/206 | - |
-| dc | miscutils/bc.c | 36/36 | 228/228 | 11/11 |
-| dd | coreutils/dd.c | 6/6 | 171/171 |  |
+| dc | miscutils/bc.c | 36/36 | 228/228 | 12/12 |
+| dd | coreutils/dd.c | 6/6 | 175/175 |  |
 | df | coreutils/df.c | n/a | 70/70 |  |
 | diff | editors/diff.c | 18/18 | 146/146 | 1/1 |
 | dirname | coreutils/dirname.c | 7/7 | 13/13 |  |
@@ -86,7 +86,7 @@
 | hd | util-linux/hexdump.c | in hexdump | in hexdump cases |  |
 | head | coreutils/head.c | 3/3 | 42/42 | 4/4 |
 | hexdump | util-linux/hexdump.c | 10/10 (3 big-endian skipped by the test itself) | 107/107 |  |
-| hexedit | miscutils/hexedit.c | - | 16/16 | 10/10 |
+| hexedit | miscutils/hexedit.c | - | 16/16 | 13/13 |
 | hostid | coreutils/hostid.c | 1/1 | 7/7 |  |
 | hostname | networking/hostname.c | - | 30/30 | - |
 | httpd | networking/httpd.c | - | 209/209 | - |
@@ -107,14 +107,14 @@
 | killall5 | procps/kill.c |  | 23/23 |  |
 | klogd | sysklogd/klogd.c | no upstream tests | 5/5 (error path only: reading the kernel log needs CAP_SYSLOG) | n/a |
 | last | util-linux/last_fancy.c | - | 20/20 |  |
-| less | miscutils/less.c | - | 27/27 | 263/263 |
+| less | miscutils/less.c | - | 27/27 | 263/263 + 7 new signal/resize cases (7/7 on bb/p) |
 | link | coreutils/link.c | n/a | 10/10 |  |
 | linux32 | util-linux/setarch.c | - | in setarch cases |  |
 | linux64 | util-linux/setarch.c | - | in setarch cases |  |
 | ln | coreutils/ln.c | 6/6 | 36/36 | n/a |
 | logger | sysklogd/logger.c | no upstream tests | 22/22 | n/a |
 | logname | coreutils/logname.c | n/a | 8/8 |  |
-| logread | sysklogd/logread.c | no upstream tests | 9/9 | n/a |
+| logread | sysklogd/logread.c | no upstream tests | 11/11 | n/a |
 | lpd | printutils/lpd.c | - | in lp cases | - |
 | lpq | printutils/lpr.c | - | 10/10 | - |
 | lpr | printutils/lpr.c | - | 23/23 | - |
@@ -142,7 +142,7 @@
 | mknod | coreutils/mknod.c | n/a | 18/18 |  |
 | mkswap | util-linux/mkswap.c | no upstream tests | 30/30 (UUID zeroed in the image before comparing) |  |
 | mktemp | coreutils/mktemp.c | n/a | 32/32 |  |
-| more | util-linux/more.c | - | 21/21 | 69/69 |
+| more | util-linux/more.c | - | 21/21 | 69/69 + 3 new signal cases (3/3 on bb/p) |
 | mountpoint | util-linux/mountpoint.c | - | 24/24 |  |
 | mpstat | procps/mpstat.c |  | 36/36 |  |
 | mv | coreutils/mv.c | 14/14 | 67/67 | 5/5 |
@@ -155,7 +155,7 @@
 | nohup | coreutils/nohup.c |  | 21/21 | 7/7 |
 | nologin | util-linux/nologin.c (applets_sh/nologin) | - | 3/3 |  |
 | nproc | coreutils/nproc.c |  | 20/20 |  |
-| nsenter | util-linux/nsenter.c | - | 22/22 |  |
+| nsenter | util-linux/nsenter.c | - | 23/23 |  |
 | nslookup | networking/nslookup.c | n/a | 82/82 |  |
 | od | coreutils/od.c | 22/22 | 65/65 |  |
 | paste | coreutils/paste.c | 7/7 | 32/32 |  |
@@ -187,9 +187,9 @@
 | rpm | archival/rpm.c | none upstream | 45/45 | |
 | rpm2cpio | archival/rpm.c | none upstream | 16/16 | |
 | run-parts | debianutils/run_parts.c | - | 33/33 |  |
-| runsv | runit/runsv.c | no upstream tests | 29/29 |  |
-| runsvdir | runit/runsvdir.c | no upstream tests | 13/13 |  |
-| script | util-linux/script.c | - | 33/33, tmux 7/7 |  |
+| runsv | runit/runsv.c | no upstream tests | 33/33 |  |
+| runsvdir | runit/runsvdir.c | no upstream tests | 14/14 |  |
+| script | util-linux/script.c | - | 35/35 | 7/7 |
 | scriptreplay | util-linux/scriptreplay.c | - | 21/21 |  |
 | sed | editors/sed.c | 93/96 (the 3 failures are known bugs and fail in the reference too) | 250/250 | 4/4 |
 | sendmail | mailutils/sendmail.c | no upstream tests | 20/20 (a helper that dies is reported as "helper exited (N)"; the C races that against "NOOP failed") | n/a |
@@ -217,11 +217,11 @@
 | sum | coreutils/sum.c | 3/3 | 18/18 |  |
 | sv | runit/sv.c | no upstream tests | 22/22 |  |
 | svc | runit/sv.c | no upstream tests | 9/9 |  |
-| svlogd | runit/svlogd.c | no upstream tests | 51/51 |  |
+| svlogd | runit/svlogd.c | no upstream tests | 54/54 |  |
 | svok | runit/sv.c | no upstream tests | 9/9 |  |
 | sync | coreutils/sync.c | n/a | 24/24 |  |
 | sysctl | procps/sysctl.c |  | 56/56 |  |
-| syslogd | sysklogd/syslogd.c | no upstream tests | 33/33 | n/a |
+| syslogd | sysklogd/syslogd.c | no upstream tests | 36/36 | n/a |
 | tac | coreutils/tac.c |  | 19/19 |  |
 | tail | coreutils/tail.c | 4/4 | 62/62 | 4/4 |
 | tar | archival/tar.c | 31/33 with the uudecode shim (read-only dir fails on the reference too; "Symlink attack" differs only by GNU ls vs BusyBox ls error text) | 147/147 | |
@@ -235,7 +235,7 @@
 | tftpd | networking/tftp.c | n/a | 22/22 |  |
 | time | miscutils/time.c | 6/6 | 39/39 |  |
 | timeout | coreutils/timeout.c |  | 48/48 | 6/6 |
-| top | procps/top.c |  | 37/37 | tmux 12/12; no top testsuite in the reference; no signal handlers, so the terminal is restored at normal exit only |
+| top | procps/top.c |  | 37/37 | 15/15 (3 signal cases: TERM, HUP and INT restore the terminal and kill top) |
 | touch | coreutils/touch.c | 3/3 | 84/84 |  |
 | tr | coreutils/tr.c | 11/11 | 60/60 |  |
 | tree | miscutils/tree.c | 4/4 | 45/45 |  |
@@ -253,7 +253,7 @@
 | unix2dos | coreutils/dos2unix.c |  | 30/30 |  |
 | unlink | coreutils/unlink.c | n/a | 10/10 |  |
 | unlzma | archival/bbunzip.c | 3/3 | 34/34 (with lzcat, lzma) |  |
-| unshare | util-linux/unshare.c | - | 37/37 |  |
+| unshare | util-linux/unshare.c | - | 39/39 |  |
 | unxz | archival/bbunzip.c | no upstream tests | 55/55 (with xzcat, xz) |  |
 | unzip | archival/unzip.c | 2/4 (the 2 lzma tests fail the same way on the reference) | 132/132 | 7/7 |
 | uptime | procps/uptime.c | 1/1 | 15/15 |  |
@@ -263,7 +263,7 @@
 | uuencode | coreutils/uuencode.c | 19/19 | 18/18 |  |
 | uuidgen | util-linux/uuidgen.c | - | 8/8 (random output checked by pattern) |  |
 | vconfig | networking/vconfig.c | - | 31/31 | - |
-| vi | editors/vi.c | - | 87/87 | 386/386 |
+| vi | editors/vi.c | - | 87/87 | 386/386 + 10 new signal/WINCH/`:!` cases (10/10 on bb/p) |
 | vmstat | procps/vmstat.c |  | 27/27 |  |
 | w | coreutils/who.c | - | 8/8 |  |
 | wall | util-linux/wall.c | - | 10/10 (the [root] cases run in a mount namespace with a tmpfs /dev) |  |
