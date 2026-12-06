@@ -29,6 +29,7 @@
 | chgrp | coreutils/chgrp.c | n/a | 16/16 |  |
 | chmod | coreutils/chmod.c | n/a | 40/40 |  |
 | chown | coreutils/chown.c | n/a | 26/26 |  |
+| chpasswd | loginutils/chpasswd.c | no upstream tests | 27/27 + 1 skipped (same; password hashes are masked or fixed with -e; -R is tested in a bare chroot) | n/a |
 | chpst | runit/chpst.c | no upstream tests | 84/84 (also covers envdir, envuidgid, setuidgid, softlimit) |  |
 | chroot | coreutils/chroot.c | n/a | 27/27 |  |
 | chrt | util-linux/chrt.c | - | 35/35 (RT policies fail with EPERM in the user namespace on both sides) |  |
