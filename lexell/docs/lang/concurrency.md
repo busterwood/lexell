@@ -257,7 +257,11 @@ and each has its own form (design/signals.md):
 A mask is 64 bits (`io.poll`'s `sigMask` is a `u64`), so any signal from 1
 to 64 that a program may handle works, the real-time signals (SIGRTMIN to
 SIGRTMAX: 34 to 64 under glibc) included; `SIGKILL`, `SIGSTOP` and the
-faults are a panic.
+faults are a panic. A signal has one owner (an inbox or `cancelOn`): asking
+for it again is a panic from `signals`/`cancelOn`, and
+`Err(SignalError.Busy(sig))` from `trySignals`/`tryCancelOn`, which take
+nothing when they fail and report `Unwatchable(sig)` or `System(errno)`
+instead of panicking.
 
 After `cancelOn`, every wait gives `Err(Cancelled)` and main unwinds; when it
 returns, the process dies of the signal, as a C program would, unless it ends
@@ -289,9 +293,12 @@ fn main() {
 ```
 
 `task.ignore(sig)` and `task.defaultAction(sig)` set dispositions;
-`task.stopSelf()` stops the process (a full-screen program restores the
-terminal first). A program that forks itself calls `proc.prepareExec()` in
-the child before exec, and waits for it with `proc.adopt(pid)`.
+`task.disposition(sig)` reads one (`Default`, `Ignore` or `Caught`) and
+`task.isIgnored(sig)` asks whether it is SIG_IGN, e.g. inherited from a
+shell's `&` job. `task.stopSelf()` stops the process (a full-screen program
+restores the terminal first). A program that forks itself calls
+`proc.prepareExec()` in the child before exec, and waits for it with
+`proc.adopt(pid)`.
 
 ## The event loop
 

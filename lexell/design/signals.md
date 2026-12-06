@@ -102,8 +102,13 @@ inbox.tryRecv(): Option[int]            // no wait: a pending one, if any
   received merge into one, as POSIX does. Of several pending signals the
   lowest-numbered comes first, as the kernel delivers them.
 - Each signal has at most one owner at a time: a cancellation binding or an
-  inbox. Asking for an owned signal again is a panic (exit with the
-  location), so two parts of a program cannot both think they handle it.
+  inbox. `signals` and `cancelOn` panic when asked for an owned signal (exit
+  with the location), so two parts of a program cannot both think they handle
+  it. `trySignals` and `tryCancelOn` are the same calls without the panic:
+  `Err(SignalError.Busy(sig))` names the signal whose owner conflicts, and
+  takes nothing at all, so the other signals of the call stay free; a signal
+  the program cannot watch is `Err(SignalError.Unwatchable(sig))`, and any
+  other runtime error `Err(SignalError.System(errno))`.
 - **64-bit masks.** Every signal mask -- `task.signals`, `cancelOn`,
   `cancellable`, `watchSignals`/`waitSignal`, `Signals.mask()` and
   `io.poll`'s `sigMask: u64` -- is a 64-bit value with bit `s-1` for signal
@@ -128,6 +133,14 @@ inbox.tryRecv(): Option[int]            // no wait: a pending one, if any
 - `task.ignore(sig)` sets SIG_IGN (nohup, `tee -i`, `trap '' INT`, a shell
   ignoring SIGTSTP); `task.defaultAction(sig)` sets SIG_DFL and ends any
   watch of it. An ignored signal stays ignored across exec, as POSIX says.
+- `task.disposition(sig): SignalDisposition` reads what the signal does now:
+  `Default` (SIG_DFL), `Ignore` (SIG_IGN) or `Caught` (a handler C code
+  installed); `task.isIgnored(sig): bool` is the question a shell asks at
+  startup ("did I inherit SIGINT as SIG_IGN from the `&` job?"). Both are
+  `sigaction(sig, NULL, &old)` and change nothing. A watched signal is
+  blocked and read from the signalfd, so its disposition stays what it was
+  (`Default` unless the program inherited SIG_IGN). A signal outside 1..64
+  is a panic (sigaction's EINVAL), like `ignore` and `defaultAction`.
 - **Exec.** A child starts with an empty mask, every watched signal back to
   its default action (even one ignored before it was watched) and other
   ignored ones still ignored: the state POSIX gives a C program's handled
@@ -194,10 +207,16 @@ match task.within(secs * 1000, fn(): ... { return c.wait() }) { ... }
   blocking C calls go to the helpers. `checkpoint` reads the signalfd at most
   once a millisecond; `rt_finish` re-raises the root's signal; a second
   arrival for the root while unwinding raises at once. Ownership: a mask of
-  the inboxes' signals, checked against `cancelOn` both ways.
-- lib/task.lxl: `cancelOn`, `cancellable`, `Interrupted`, `checkpoint`,
-  `cancelledBy`, `signals`/`Signals` (`recv`, `tryRecv`, drop), `ignore`,
-  `defaultAction`, `stopSelf`; `watchSignals`/`waitSignal`/`terminated` stay
+  the inboxes' signals, checked against `cancelOn` both ways; `lxllib_sig_busy`
+  and `lxllib_sig_busy_cancel` read it (without taking anything) so that the
+  try forms can name the signal of a conflict. `lxllib_sig_query` is
+  `sigaction(sig, NULL, &old)`, returning 0 SIG_DFL, 1 SIG_IGN, 2 a handler,
+  or -errno.
+- lib/task.lxl: `cancelOn`/`tryCancelOn`, `cancellable`, `Interrupted`,
+  `checkpoint`, `cancelledBy`, `signals`/`trySignals`/`Signals` (`recv`,
+  `tryRecv`, drop), `SignalError` (`Unwatchable`, `Busy`, `System`), `ignore`,
+  `defaultAction`, `disposition`/`isIgnored` (`SignalDisposition`),
+  `stopSelf`; `watchSignals`/`waitSignal`/`terminated` stay
   and become an inbox underneath.
 - lib/io.lxl: `waitReadable`, `waitWritable`, `poll`. lib/proc.lxl:
   `adopt`, `prepareExec`.
@@ -207,7 +226,9 @@ match task.within(secs * 1000, fn(): ... { return c.wait() }) { ... }
   and the re-raised status; nested `cancellable`; `checkpoint` in a loop that
   never parks; inbox merge and order; `stopSelf` with SIGCONT; `adopt` and
   `prepareExec` (the child sees default SIGINT and inherited SIG_IGN); the
-  second-arrival rule.
+  second-arrival rule. The try forms: `Busy` (which takes nothing), `Unwatchable`
+  and `System`; the disposition query before and after `ignore`/
+  `defaultAction`, while watched, and in a forked child that inherited SIG_IGN.
 
 ## 8. Rollout
 

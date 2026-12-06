@@ -83,6 +83,7 @@
 | flock | util-linux/flock.c | - | 26/26 | 4/4 |
 | fold | coreutils/fold.c | 4/4 | 32/32 |  |
 | free | procps/free.c |  | 26/26 |  |
+| fsck | e2fsprogs/fsck.c | no upstream tests | 49/49 (FSTAB_FILE fixtures and fsck.<type> stubs in PATH: pass order, -A/-N/-P/-R/-T/-V/-s, -t lists/opts/no-prefixes, exit-code OR-ing, signaled children, fstab parsing and its 1023-byte line buffer, FSCK_MAX_INST/FSCK_FORCE_ALL_PARALLEL; LABEL=/UUID= stay unresolved because no block device is readable here; the C's SIGINT/SIGTERM record_signo handler is not ported, so a signal ends fsck by its default action instead of the OR-ed status) | n/a |
 | fsck.minix | util-linux/fsck_minix.c | no upstream tests | 174/174 | 30/30 |
 | fsync | coreutils/sync.c | n/a | 21/21 |  |
 | ftpd | networking/ftpd.c | - | 103/103 | - |
@@ -186,6 +187,7 @@
 | nsenter | util-linux/nsenter.c | - | 23/23 |  |
 | nslookup | networking/nslookup.c | n/a | 82/82 |  |
 | od | coreutils/od.c | 22/22 | 65/65 |  |
+| partprobe | miscutils/partprobe.c | no upstream tests | 10/10 (argument handling and the BLKRRPART error paths on files, directories and /dev/null; a user namespace has no block device to rescan) | n/a |
 | passwd | loginutils/passwd.c | no upstream tests | 18/18 (-l/-u/-d, missing /etc/shadow, unknown user, retype mismatch, bad shadow records; masked dates) | 11/11 (interactive change, weak warning, mismatch, lock/unlock/delete). Random-salt results are checked by shape; the old-password check and weak-password refusal need a non-root caller (root only sees the warning) |
 | paste | coreutils/paste.c | 7/7 | 32/32 |  |
 | patch | editors/patch.c | 14/14 | 87/87 (1 skipped: the reference segfaults on -p-1) | 1/1 |
@@ -206,8 +208,10 @@
 | pwd | coreutils/pwd.c | 1/1 | 16/16 |  |
 | pwdx | procps/pwdx.c |  | 14/14 |  |
 | rdate | util-linux/rdate.c | - | 26/26 | - |
+| rdev | util-linux/rdev.c | no upstream tests | 4/4 + 1 skipped (the success path needs a block node whose st_rdev matches "/", and an unprivileged user namespace cannot mknod device nodes - CAP_MKNOD is checked in the initial namespace; cases cover the failure path, an empty /dev, operands and --help) | n/a |
 | readahead | miscutils/readahead.c | - | 13/13 | - |
 | readlink | coreutils/readlink.c | 6/6 | 26/26 |  |
+| readprofile | util-linux/readprofile.c | - | 30/30 (synthetic profile + System.map fixtures; -M/-r only reach the hardcoded /proc/profile error path here; a zero sampling step or a profile shorter than one word is C undefined behaviour and is not covered) |  |
 | realpath | coreutils/realpath.c | 10/10 | 19/19 |  |
 | reformime | mailutils/reformime.c | no upstream tests | 14/14 (a file name with a slash in a part aborts the C: not reproduced, not tested) | n/a |
 | remove-shell | loginutils/add-remove-shell.c | no upstream tests | 13/13 + 1 skipped (same) | n/a |
@@ -219,10 +223,12 @@
 | route | networking/route.c | - | 66/66 | - |
 | rpm | archival/rpm.c | none upstream | 45/45 | |
 | rpm2cpio | archival/rpm.c | none upstream | 16/16 | |
-| runlevel | miscutils/runlevel.c | - | 16/16 (utmp fixtures; the default /var/run/utmp case runs in unshare -rm with a private /run) |  |
+| run-init | util-linux/switch_root.c | no upstream tests | 24/24 (unshare -rm chroots for the /init and root-fs checks; -n needs no PID 1; -d drops capabilities in a user namespace, where the usermodehelper sysctls and the bounding set are per-namespace; one unshare -rmpf PID-1 case executes NEW_INIT with its arguments) | n/a |
 | run-parts | debianutils/run_parts.c | - | 33/33 |  |
+| runlevel | miscutils/runlevel.c | - | 16/16 (utmp fixtures; the default /var/run/utmp case runs in unshare -rm with a private /run) |  |
 | runsv | runit/runsv.c | no upstream tests | 33/33 |  |
 | runsvdir | runit/runsvdir.c | no upstream tests | 14/14 |  |
+| rx | miscutils/rx.c | 1/1 | 21/21 (canned XMODEM frames on stdin: SOH/STX blocks, EOT, padding, repeats, block 0, bad complement/number/CRC, truncation, the ten-error give-up; the checksum fallback needs a sender that stops answering, which a canned stream cannot produce) | n/a |
 | script | util-linux/script.c | - | 35/35 | 7/7 |
 | scriptreplay | util-linux/scriptreplay.c | - | 21/21 |  |
 | sed | editors/sed.c | 93/96 (the 3 failures are known bugs and fail in the reference too) | 250/250 | 4/4 |
@@ -257,6 +263,7 @@
 | svc | runit/sv.c | no upstream tests | 9/9 |  |
 | svlogd | runit/svlogd.c | no upstream tests | 54/54 |  |
 | svok | runit/sv.c | no upstream tests | 9/9 |  |
+| swaplabel | util-linux/swaplabel.c | no upstream tests | 22/22 (mkswap images with a fixed UUID; label set/read/truncation, non-swap and short files, permission errors) | n/a |
 | switch_root | util-linux/switch_root.c | no upstream tests | 9/9 (unshare -rmpf with the applet as PID 1: a real switch to a tmpfs root with a fake init, and the usage, /init and ramfs/tmpfs error paths) |  |
 | sync | coreutils/sync.c | n/a | 24/24 |  |
 | sysctl | procps/sysctl.c |  | 56/56 |  |
