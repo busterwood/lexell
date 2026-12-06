@@ -299,6 +299,10 @@ type Gen = record {
     atTail: bool                // current statement falls straight into the rotated loop's test
     spillActive: int            // locals currently saved in spill slots around an enclosing site
     selfTop: int                // label right after prologue + param entry for self-tail-calls, or -1
+    retElide: int               // local in S_DECL to write directly to *retPtr before trailing drops
+    retWritten: int             // local already written to *retPtr; S_RETURN(retWritten) only reloads RAX
+    tailCnt: FastMap[str, int]  // return-drop suffix occurrence counts in current function
+    tailLbl: FastMap[str, int]  // emitted label per shared return-drop suffix
 }
 
 // A statement whose code a local in one of QUIET_REGS may run with in its slot: stored before
@@ -346,7 +350,7 @@ fn newGen(u: ir.Ir): Gen {
         loops: 0, aTaken: [], aEscapes: [], nonEscAddr: -1, emptyS: -1, callDest: NO_MEM, callFresh: false, simpF: -1, destUsed: false, byteDest: 0, posOf: [], posSeen: [],
         inlPos: -1, held: [], nLocalRegs: 0, bareRet: false, rm: newFastMap(), noCopy: -1, stmtAssign: -1, sites: [],
         siteIdx: [], siteStamp: [], noSites: 0, rotBody: 0, ifDepth: 0, loopDepth: 0, posW: [], spill: [], spillSlot: [], nGuards: 0, guardLabels: [], shrink: false,
-        rotTop: -1, rotEnd: -1, rotCond: -1, rotWhen: false, atTail: false, spillActive: 0, selfTop: -1}
+        rotTop: -1, rotEnd: -1, rotCond: -1, rotWhen: false, atTail: false, spillActive: 0, selfTop: -1, retElide: -1, retWritten: -1, tailCnt: newFastMap(), tailLbl: newFastMap()}
     g.a.peep = true
     g.siteIdx = array(2 * len(g.u.nodes), -1)
     g.siteStamp = array(2 * len(g.u.nodes), 0)
@@ -1048,6 +1052,8 @@ fn (g: mut &Gen) genFunc(f: int) {
     g.epiJmps = []
     g.loopTops = []
     g.loopEnds = []
+    g.retElide = -1
+    g.retWritten = -1
     g.curFunc = f
     g.allocRegs(f)
     // once: a second round (bases that lost their registers to the longer ranges) made the
@@ -1137,6 +1143,11 @@ fn (g: mut &Gen) genFunc(f: int) {
         }
     }
     g.allocStackSlots(f)
+    g.tailCnt = newFastMap()
+    g.tailLbl = newFastMap()
+    if (g.retPtr != 0 || g.retTy == ir.TY_VOID) && g.u.funcs[f].body >= 0 {
+        g.scanRetTails(g.u.funcs[f].body)
+    }
     if g.nGuards > 0 {
         let mark = g.frame
         g.stmtsFrom(g.u.nodes[g.u.funcs[f].body].a, g.nGuards)
@@ -1910,8 +1921,29 @@ fn (g: mut &Gen) resetScan() {
     g.stamp += 1
 }
 
+fn (g: &Gen) slotSz(l: int): int {
+    let s = g.size(g.u.locals[l].ty)
+    return ir.alignUp(if s > 8 { s } else { 8 }, 8)
+}
+
+// Whether local a should be placed closer to rbp than local b: <= 128B locals first ordered by
+// weight per byte (fitting the hottest small locals in disp8), then > 128B locals largest first.
+fn (g: &Gen) slotBefore(a: int, b: int): bool {
+    let sa = g.slotSz(a)
+    let sb = g.slotSz(b)
+    if (sa <= 128) != (sb <= 128) { return sa <= 128 }
+    if sa > 128 {
+        if sa != sb { return sa > sb }
+        return g.weight[a] > g.weight[b]
+    }
+    let lhs = g.weight[a] * sb
+    let rhs = g.weight[b] * sa
+    if lhs != rhs { return lhs > rhs }
+    return sa < sb
+}
+
 // Reuses frame slots across non-overlapping non-register locals whose address is never taken,
-// prioritizing the heaviest locals first so hot slots sit in disp8 range (-128..-1(%rbp)).
+// prioritizing the densest small locals first so hot slots sit in disp8 range (-128..-1(%rbp)).
 fn (g: mut &Gen) allocStackSlots(f: int) {
     var cands: []int = []
     for l in g.touched {
@@ -1921,7 +1953,6 @@ fn (g: mut &Gen) allocStackSlots(f: int) {
         let t = g.u.locals[l].ty
         // Skip short-lived scalar temps (often fused away by fusedIf/fusedReturn without a slot).
         if g.u.isScalar(t) && !g.is128(t) && g.uses[l] <= 2 { continue }
-        if g.size(t) > 128 { continue }
         var isP = false
         for p in g.u.funcs[f].params {
             if p == l { isP = true }
@@ -1949,12 +1980,11 @@ fn (g: mut &Gen) allocStackSlots(f: int) {
             }
         }
     }
-    // Heaviest first so hot stack locals land in 1-byte disp8 range.
     var order: []int = []
     for l in cands {
         append(mut &order, l)
         var i = len(order) - 1
-        while i > 0 && g.weight[order[i - 1]] < g.weight[l] {
+        while i > 0 && g.slotBefore(l, order[i - 1]) {
             order[i] = order[i - 1]
             i -= 1
         }
@@ -1966,11 +1996,16 @@ fn (g: mut &Gen) allocStackSlots(f: int) {
     var slotUsers: [][]int = []
     for l in order {
         let t = g.u.locals[l].ty
-        let sz = ir.alignUp(if g.size(t) > 8 { g.size(t) } else { 8 }, 8)
+        let sz = g.slotSz(l)
         let al = g.u.alignOf(t)
         var found = -1
         for i in 0..len(slotOff) {
-            if slotSz[i] != sz || slotAl[i] != al { continue }
+            if sz <= 128 {
+                if slotSz[i] != sz || slotAl[i] != al { continue }
+            } else {
+                if slotSz[i] < sz || slotAl[i] < al { continue }
+                if found >= 0 && slotSz[i] >= slotSz[found] { continue }
+            }
             var ok = true
             for o in slotUsers[i] {
                 if g.first[o] <= g.last[l] && g.first[l] <= g.last[o] {
@@ -1980,7 +2015,7 @@ fn (g: mut &Gen) allocStackSlots(f: int) {
             }
             if ok {
                 found = i
-                break
+                if sz <= 128 { break }
             }
         }
         if found >= 0 {
@@ -2091,6 +2126,21 @@ fn (g: mut &Gen) simpList(l: int) {
             if g.u.listAt(l, j) == x && j + 1 < cnt { g.forwardIdxOff(l, j) }
             if g.u.listAt(l, j) == x && j + 1 < cnt { g.forwardLit(l, j) }
             if g.u.listAt(l, j) == x && j + 1 < cnt { g.memberCopy(l, j) }
+            if g.u.listAt(l, j) == x && g.uses[b] == 1 && !g.aTaken[b] {
+                var iv = g.u.nodes[x].b
+                while g.u.nk(iv) == ir.E_CAST && g.u.isScalar(g.u.nodes[iv].ty) && g.u.isScalar(g.u.nodes[g.u.nodes[iv].a].ty) {
+                    iv = g.u.nodes[iv].a
+                }
+                let ik = g.u.nk(iv)
+                if ik == ir.E_INT || ik == ir.E_FLT || ik == ir.E_STR || ik == ir.E_FUNC {
+                    g.u.items[l + 1 + j] = g.emptyS
+                    g.uses[b] = 0
+                } else if ik == ir.E_LOCAL && g.u.isScalar(g.u.locals[b].ty) {
+                    g.uses[g.u.nodes[iv].a] -= 1
+                    g.u.items[l + 1 + j] = g.emptyS
+                    g.uses[b] = 0
+                }
+            }
         }
         // without the statements dropped (so that the fused pairs of stmt are next to each other)
         var n = 0
@@ -2325,6 +2375,34 @@ fn (g: mut &Gen) intoReturn(l: int, j: int) {
 // locals whose addresses are never taken and that E does not assign. Then S reads E in t's
 // place (E's node is copied over t's name): E is evaluated where t was read, which no other
 // part of S can tell from before.
+// Finds an E_LOCAL node referring to local t inside expression x, or -1.
+fn (g: &Gen) findLocal(x: int, t: int): int {
+    if x < 0 { return -1 }
+    let n = g.u.nodes[x]
+    let k = n.k
+    if k == ir.E_LOCAL { return if n.a == t { x } else { -1 } }
+    let kc = ir.KIDS[k]
+    if kc == ir.K_NONE || kc < 0 { return -1 }
+    var r = g.findLocal(n.a, t)
+    if r >= 0 { return r }
+    if kc == ir.K_AB || kc == ir.K_ABC {
+        r = g.findLocal(n.b, t)
+        if r >= 0 { return r }
+    }
+    if kc == ir.K_ABC {
+        r = g.findLocal(n.c, t)
+        if r >= 0 { return r }
+    }
+    if kc == ir.K_CALL || kc == ir.K_CLIT {
+        for i in 0..g.u.listLen(n.b) {
+            let e = if kc == ir.K_CLIT { g.u.nodes[g.u.listAt(n.b, i)].a } else { g.u.listAt(n.b, i) }
+            r = g.findLocal(e, t)
+            if r >= 0 { return r }
+        }
+    }
+    return -1
+}
+
 fn (g: mut &Gen) forward(l: int, j: int) {
     let x = g.u.listAt(l, j)
     let t = g.u.nodes[x].a
@@ -2346,7 +2424,12 @@ fn (g: mut &Gen) forward(l: int, j: int) {
         root = g.u.nodes[y].b
     }
     if root < 0 { return }
-    let at = g.fwdSite(root, t, v)
+    var at = -1
+    if (g.u.nk(v) == ir.E_INT || g.u.nk(v) == ir.E_FLT) && g.walk(root, 1, t, -1) == 0 && g.walk(root, 0, t, -1) == 1 {
+        at = g.findLocal(root, t)
+    } else {
+        at = g.fwdSite(root, t, v)
+    }
     if at < 0 || g.u.nodes[at].ty != g.u.nodes[v].ty { return }
     g.u.nodes[at] = g.u.nodes[v]
     g.u.items[l + 1 + j] = g.emptyS
@@ -2462,16 +2545,17 @@ fn (g: mut &Gen) forwardIdxOff(l: int, j: int) {
 }
 
 // (8) `T t = s.f;` (a member chain of a local record s whose address is never taken) with T a
-// 128-bit integer, t's address never taken and every other name of t in the statements after
-// it in the block, none of which (up to the last) assigns t, s or a member of s: t's names read
-// s.f (the place is an operand of the 128-bit code, `add rax, [rbp+16]`, and of a call's
-// argument registers) instead of a copy in t's slot.
+// 128-bit integer (or an aggregate read once: uses == 2), t's address never taken and the
+// statements after it in the block up to t's last read assigning neither t, s nor a member of s:
+// t's names read s.f instead of a copy in t's slot.
 fn (g: mut &Gen) memberCopy(l: int, j: int) {
     let cnt = g.u.listLen(l)
     let x = g.u.listAt(l, j)
     let t = g.u.nodes[x].a
     let v = g.u.nodes[x].b
-    if !g.is128(g.u.locals[t].ty) || g.aTaken[t] || g.u.nk(v) != ir.E_MEMBER || g.u.nodes[v].ty != g.u.locals[t].ty {
+    let ty = g.u.locals[t].ty
+    let isAg = g.isAggr(ty) && g.uses[t] == 2
+    if (!g.is128(ty) && !isAg) || g.aTaken[t] || g.u.nk(v) != ir.E_MEMBER || g.u.nodes[v].ty != ty {
         return
     }
     var r = v
@@ -2485,8 +2569,11 @@ fn (g: mut &Gen) memberCopy(l: int, j: int) {
         let y = g.u.listAt(l, m)
         let k = g.u.nk(y)
         if k == ir.S_CASE || k == ir.S_DEFAULT { return }
+        if isAg && (k == ir.S_WHILE || k == ir.S_FOR) { return }
         if g.walk(y, 1, t, -1) > 0 || g.walk(y, 1, src, -1) > 0 { return }
-        need -= g.walk(y, 0, t, -1)
+        let u = g.walk(y, 0, t, -1)
+        if isAg && u == 0 && g.walk(y, 0, src, -1) > 0 { return }
+        need -= u
         m += 1
     }
     if need != 0 { return }
@@ -2858,15 +2945,24 @@ fn (g: mut &Gen) exitLoop() {
     g.regions[2 * r + 1] = g.pos
 }
 
+// Aggregate copy/zero unroll cap: 128 bytes inside loops for speed, 64 bytes outside loops for size.
+fn (g: &Gen) copyCap(): int {
+    return if g.loopDepth > 0 || g.loops > 0 { 128 } else { 64 }
+}
+
 // Whether the code of node x itself (not its operands) may change rsi, rdi, r8 or r9: a call
 // that is not generated inline (the caller looks at those), a 128-bit value, an aggregate over
-// 128 bytes (copied with rep movsb), a conversion between double and u64 (a runtime helper).
+// copyCap() bytes (copied with rep movsb), a conversion between double and u64 (a runtime helper).
 fn (g: &Gen) loudNode(x: int): bool {
     let n = g.u.nodes[x]
     let t = n.ty
-    if n.k >= ir.S_DECL { return false }
-    if g.is128(t) || (g.isAggr(t) && g.size(t) > 128) { return true }
-    if n.k == ir.E_CAST {
+    let k = n.k
+    if k >= ir.S_DECL { return false }
+    if g.is128(t) { return true }
+    if (k == ir.E_CLIT || k == ir.E_CALL || k == ir.E_ASSIGN) && g.isAggr(t) && g.size(t) > g.copyCap() {
+        return true
+    }
+    if k == ir.E_CAST {
         let st = g.u.nodes[n.a].ty
         return (g.isF(t) && g.tk(st) == ir.TY_U64) || (g.isF(st) && g.tk(t) == ir.TY_U64)
     }
@@ -3431,7 +3527,7 @@ fn (g: mut &Gen) scan(x: int, depth: int) {
         }
         if !g.counting {
             let t = g.u.locals[l].ty
-            if g.isAggr(t) && g.size(t) > 128 {
+            if g.isAggr(t) && g.size(t) > g.copyCap() {
                 g.loud[g.pos] = true
                 g.fpLoud[g.pos] = true
             }
@@ -3829,6 +3925,13 @@ fn (g: mut &Gen) stmt1(s: int) {
         if n.v != 1 { g.frame = mark }
     } else if k == ir.S_DECL {
         let l = n.a
+        if g.retElide >= 0 && l == g.retElide {
+            g.retElide = -1
+            g.retWritten = l
+            g.declMark = g.frame
+            g.genReturn(n.b)
+            return
+        }
         let t = g.u.locals[l].ty
         if g.freg[l] >= 0 {
             g.declMark = g.frame
@@ -4016,6 +4119,12 @@ fn (g: mut &Gen) stmt1(s: int) {
             g.a.jmp(g.contL[len(g.contL) - 1])
         }
     } else if k == ir.S_RETURN {
+        if g.retWritten >= 0 && n.a >= 0 && g.u.nk(n.a) == ir.E_LOCAL && g.u.nodes[n.a].a == g.retWritten {
+            g.retWritten = -1
+            g.a.load(8, RAX, rbp(g.retPtr))
+            g.epilogue()
+            return
+        }
         if n.a >= 0 && g.genTailCall(n.a) { return }
         if n.a >= 0 { g.genReturn(n.a) }
         g.epilogue()
@@ -4068,12 +4177,176 @@ fn (g: mut &Gen) stmtsTail(l: int, j0: int, j1: int, tail: bool) {
             let p = g.u.nodes[g.u.listAt(l, j - 1)]
             if p.k == ir.S_DECL && p.b >= 0 && p.c < 0 { g.prevDecl = p.a }
         }
+        if !g.shrink && len(g.inlStack) == 0 && !tail && g.spillActive == 0 && (g.retWritten >= 0 || g.retTy == ir.TY_VOID) &&
+            g.u.nk(x) != ir.S_EMPTY && g.u.nk(x) != ir.S_RETURN {
+            let tkey = g.retTailKeyFrom(l, j, j1, g.retWritten >= 0)
+            if len(tkey) > 0 && g.tailCnt.getOr(&tkey, 0) >= 2 {
+                let had = g.tailLbl.getOr(&tkey, -1)
+                if had >= 0 {
+                    g.a.jmp(had)
+                    g.retWritten = -1
+                    return
+                }
+                let lbl = g.a.newLabel()
+                g.a.bind(lbl)
+                g.tailLbl.put(tkey, lbl)
+            }
+        }
+        if g.retWritten < 0 && !g.shrink && g.retPtr != 0 && len(g.inlStack) == 0 && j + 1 < j1 && g.directRetDrops(l, j, j1) {
+            g.retElide = g.u.nodes[x].a
+        }
         g.atTail = tail && j == lastReal
         g.stmt(x)
+        g.retElide = -1
         g.atTail = false
         g.prevDecl = -1
         g.frame = if g.isDecl(x) { g.declMark } else { before }
         j += 1
+    }
+}
+
+// Whether statement st is an unconditional drop call that cannot touch caller return memory.
+fn (g: &Gen) isDropStmt(st: int): bool {
+    if g.u.nk(st) != ir.S_EXPR { return false }
+    let e = g.u.nodes[st].a
+    if g.u.nk(e) != ir.E_CALL { return false }
+    let c = g.u.nodes[e].a
+    if g.u.nk(c) != ir.E_DECAY || g.u.nk(g.u.nodes[c].a) != ir.E_FUNC { return false }
+    let f = g.u.nodes[g.u.nodes[c].a].a
+    if f < 0 || f >= len(g.u.funcs) { return false }
+    let nm = g.u.funcs[f].name.clone()
+    return nm == "rt_str_drop" || nm == "rt_arr_free" || nm == "rt_sh_drop" || nm == "rt_free" ||
+        (strings.startsWith(&nm, "gl") && strings.endsWith(&nm, "_drop"))
+}
+
+// Whether l[j] is `T r = E;` followed by zero or more drop calls and ending in `return r;` (for
+// CL_MEM aggregate return), so E can be built directly into *retPtr before running the drops.
+fn (g: mut &Gen) directRetDrops(l: int, j: int, j1: int): bool {
+    let x = g.u.listAt(l, j)
+    let dn = g.u.nodes[x]
+    if dn.k != ir.S_DECL || dn.b < 0 || dn.c >= 0 { return false }
+    let r = dn.a
+    if g.uses[r] != 2 || g.aTaken[r] || g.u.locals[r].ty != g.retTy || g.u.nodes[dn.b].ty != g.retTy { return false }
+    if g.walk(dn.b, 0, r, -1) > 0 { return false }
+    var ri = j1 - 1
+    while ri > j && g.u.nk(g.u.listAt(l, ri)) == ir.S_EMPTY { ri -= 1 }
+    if ri <= j { return false }
+    let ret = g.u.listAt(l, ri)
+    if g.u.nk(ret) != ir.S_RETURN { return false }
+    let rv = g.u.nodes[ret].a
+    if rv < 0 || g.u.nk(rv) != ir.E_LOCAL || g.u.nodes[rv].a != r || g.u.nodes[rv].ty != g.retTy { return false }
+    for k in j + 1..ri {
+        let st = g.u.listAt(l, k)
+        if g.u.nk(st) == ir.S_EMPTY { continue }
+        if !g.isDropStmt(st) || g.walk(st, 0, r, -1) > 0 { return false }
+    }
+    return true
+}
+
+// Canonical key for a shareable local drop call (`fn:local+off`), or "" if not shareable.
+fn (g: &Gen) dropKey(st: int): str {
+    if !g.isDropStmt(st) || g.spillsHere(st) { return "" }
+    let e = g.u.nodes[st].a
+    let n = g.u.nodes[e]
+    if g.u.listLen(n.b) != 1 { return "" }
+    let c = n.a
+    let f = g.u.nodes[g.u.nodes[c].a].a
+    let nm = g.u.funcs[f].name.clone()
+    if nm == "rt_free" { return "" }
+    var a = g.u.listAt(n.b, 0)
+    var byAddr = false
+    if g.u.nk(a) == ir.E_ADDR {
+        byAddr = true
+        a = g.u.nodes[a].a
+    }
+    var off = 0
+    while g.u.nk(a) == ir.E_MEMBER {
+        off += g.u.nodes[a].v
+        a = g.u.nodes[a].a
+    }
+    if g.u.nk(a) != ir.E_LOCAL { return "" }
+    let l = g.u.nodes[a].a
+    if g.reg[l] >= 0 || g.freg[l] >= 0 || g.preg[l] >= 0 { return "" }
+    return nm + ":" + (if byAddr { "&" } else { "" }) + intToStr(l) + "+" + intToStr(off)
+}
+
+// Tail key from non-empty drop statement l[j] to trailing S_RETURN, or "" if not a drop tail.
+fn (g: &Gen) retTailKeyFrom(l: int, j: int, j1: int, hasWritten: bool): str {
+    var ri = j1 - 1
+    while ri > j && g.u.nk(g.u.listAt(l, ri)) == ir.S_EMPTY { ri -= 1 }
+    if ri <= j { return "" }
+    let ret = g.u.listAt(l, ri)
+    if g.u.nk(ret) != ir.S_RETURN { return "" }
+    if hasWritten {
+        let rv = g.u.nodes[ret].a
+        if rv < 0 || g.u.nk(rv) != ir.E_LOCAL || g.u.nodes[rv].a != g.retWritten { return "" }
+    } else if g.u.nodes[ret].a >= 0 {
+        return ""
+    }
+    var parts: []str = []
+    for k in j..ri {
+        let st = g.u.listAt(l, k)
+        if g.u.nk(st) == ir.S_EMPTY { continue }
+        let dk = g.dropKey(st)
+        if len(dk) == 0 { return "" }
+        append(mut &parts, dk)
+    }
+    if len(parts) == 0 { return "" }
+    return strings.join(&parts, ";") + (if hasWritten { "|R" } else { "|V" })
+}
+
+fn (g: mut &Gen) scanRetTails(s: int) {
+    if s < 0 { return }
+    let n = g.u.nodes[s]
+    let k = n.k
+    if k == ir.S_BLOCK {
+        let l = n.a
+        let cnt = g.u.listLen(l)
+        var ri = cnt - 1
+        while ri >= 0 && g.u.nk(g.u.listAt(l, ri)) == ir.S_EMPTY { ri -= 1 }
+        if ri > 0 && g.u.nk(g.u.listAt(l, ri)) == ir.S_RETURN {
+            let rv = g.u.nodes[g.u.listAt(l, ri)].a
+            var start = ri
+            while start > 0 {
+                let st = g.u.listAt(l, start - 1)
+                if g.u.nk(st) == ir.S_EMPTY || len(g.dropKey(st)) > 0 {
+                    start -= 1
+                } else {
+                    break
+                }
+            }
+            var ok = false
+            var tag = ""
+            if g.retPtr != 0 && start > 0 && g.directRetDrops(l, start - 1, cnt) {
+                ok = true
+                tag = "|R"
+            } else if g.retTy == ir.TY_VOID && rv < 0 && start < ri {
+                ok = true
+                tag = "|V"
+            }
+            if ok {
+                var suffix = ""
+                var p = ri - 1
+                while p >= start {
+                    let st = g.u.listAt(l, p)
+                    if g.u.nk(st) != ir.S_EMPTY {
+                        let dk = g.dropKey(st)
+                        suffix = if len(suffix) == 0 { dk } else { dk + ";" + suffix }
+                        let full = suffix + tag
+                        g.tailCnt.put(full.clone(), g.tailCnt.getOr(&full, 0) + 1)
+                    }
+                    p -= 1
+                }
+            }
+        }
+        for i in 0..cnt { g.scanRetTails(g.u.listAt(l, i)) }
+    } else if k == ir.S_IF {
+        g.scanRetTails(n.b)
+        g.scanRetTails(n.c)
+    } else if k == ir.S_WHILE || k == ir.S_SWITCH {
+        g.scanRetTails(n.b)
+    } else if k == ir.S_FOR {
+        g.scanRetTails(n.d)
     }
 }
 
@@ -5403,7 +5676,7 @@ fn (g: mut &Gen) genSwitch(s: int) {
 
 // Copies n bytes from src to dst (bases other than rax for dst, r10, rsi, rdi, rcx).
 fn (g: mut &Gen) copyMem(dst: x64.Mem, src: x64.Mem, n: int) {
-    if n > 128 {
+    if n > g.copyCap() {
         g.a.lea(RSI, src)
         g.a.lea(RDI, dst)
         g.a.movRI(RCX, n)
@@ -5435,19 +5708,21 @@ fn (g: mut &Gen) copyMem(dst: x64.Mem, src: x64.Mem, n: int) {
 // Zeroes n bytes at rbp+s.
 fn (g: mut &Gen) zeroFrame(s: int, n: int) { g.zeroMem(rbp(s), n) }
 
-// Zeroes n bytes at m.
+// Zeroes n bytes at m (clobbers r10 when n >= 16; rdi, rax, rcx when > copyCap()).
 fn (g: mut &Gen) zeroMem(m: x64.Mem, n: int) {
-    if n > 128 {
+    if n > g.copyCap() {
         g.a.lea(RDI, m)
         g.a.alu(x64.XOR, 4, RAX, RAX)
         g.a.movRI(RCX, n)
         g.a.repStosb()
         return
     }
+    let useReg = n >= 16 && m.base != R10 && m.index != R10
+    if useReg { g.a.alu(x64.XOR, 4, R10, R10) }
     var o = 0
     for w in [8, 4, 2, 1] {
         while n - o >= w {
-            g.a.storeI(w, at(m, o), 0)
+            if useReg { g.a.store(w, at(m, o), R10) } else { g.a.storeI(w, at(m, o), 0) }
             o += w
         }
     }
@@ -5747,7 +6022,7 @@ fn (g: mut &Gen) fillEntries(s: int, n: int, ents: int) {
             g.zeroFrame(s + w * 8, end - w * 8)
         } else {
             g.zeroMem(g.initAt(s + w * 8), end - w * 8)
-            if end - w * 8 > 128 { g.viaLoaded = false }
+            if end - w * 8 > g.copyCap() { g.viaLoaded = false }
         }
         w = e
     }
@@ -5778,10 +6053,10 @@ fn (g: mut &Gen) fillEntries(s: int, n: int, ents: int) {
             // a literal inside: built in its place
             g.fillEntries(s + en.v, g.size(t), g.u.nodes[x].b)
         } else if g.aggrLeaf(x, t) {
-            // an aggregate local or constant global: copied from its place (through r10; rax
-            // holds a global's address), r11 left alone
-            if g.u.nk(x) == ir.E_LOCAL {
-                g.copyMem(g.initAt(s + en.v), rbp(g.slots[g.u.nodes[x].a]), g.size(t))
+            // an aggregate local (or member of one) or constant global: copied from its place
+            // (through r10; rax holds a global's address), r11 left alone
+            if g.localChain(x) >= 0 {
+                g.copyMem(g.initAt(s + en.v), g.staticMem(x), g.size(t))
             } else {
                 g.a.movRSym(RAX, g.globalSym[g.u.nodes[x].a], 0)
                 g.copyMem(g.initAt(s + en.v), x64.mem(RAX, 0), g.size(t))
@@ -5809,12 +6084,20 @@ fn (g: mut &Gen) fillEntries(s: int, n: int, ents: int) {
     }
 }
 
-// Whether x, of aggregate type t, is a local in the frame or a constant global, which fillEntries
-// copies with no code for x (r10 and rax only, at most 128 bytes).
+// Local at the base of an E_LOCAL / E_MEMBER chain, or -1.
+fn (g: &Gen) localChain(x: int): int {
+    var r = x
+    while g.u.nk(r) == ir.E_MEMBER { r = g.u.nodes[r].a }
+    return if g.u.nk(r) == ir.E_LOCAL { g.u.nodes[r].a } else { -1 }
+}
+
+// Whether x, of aggregate type t, is a local (or member of one) in the frame or a constant global,
+// which fillEntries copies with no code for x (r10 and rax only, at most copyCap() bytes).
 fn (g: &Gen) aggrLeaf(x: int, t: int): bool {
     let n = g.u.nodes[x]
-    if !g.isAggr(t) || n.ty != t || g.size(t) > 128 { return false }
-    if n.k == ir.E_LOCAL { return g.reg[n.a] < 0 && g.preg[n.a] < 0 && g.freg[n.a] < 0 }
+    if !g.isAggr(t) || n.ty != t || g.size(t) > g.copyCap() { return false }
+    let l = g.localChain(x)
+    if l >= 0 { return g.reg[l] < 0 && g.preg[l] < 0 && g.freg[l] < 0 }
     return n.k == ir.E_GLOBAL && g.u.globals[n.a].isConst
 }
 
@@ -7713,7 +7996,7 @@ fn (g: mut &Gen) genAssign(e: int) {
     if m.base != -9 {
         if g.isAggr(t) && g.u.nodes[n.b].ty == t {
             let sm = g.staticMem(n.b)
-            if sm.base != -9 && (g.size(t) <= 128 || (m.base != RSI && m.index != RSI)) {
+            if sm.base != -9 && (g.size(t) <= g.copyCap() || (m.base != RSI && m.index != RSI)) {
                 g.copyMem(m, sm, g.size(t))
                 if !unused { g.a.lea(RAX, m) }
                 return
@@ -7770,7 +8053,7 @@ fn (g: mut &Gen) genAssign(e: int) {
         g.a.movRR(8, R11, RAX)
         let via = g.initVia
         let ents = g.u.nodes[n.b].b
-        if g.size(t) <= 128 && g.litQuiet(ents) {
+        if g.size(t) <= g.copyCap() && g.litQuiet(ents) {
             g.initVia = -2                  // r11 itself (initAt): no slot
         } else {
             g.initVia = g.temp(8, 8)
