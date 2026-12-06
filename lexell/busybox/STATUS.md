@@ -205,6 +205,7 @@
 | rdate | util-linux/rdate.c | - | 26/26 | - |
 | readahead | miscutils/readahead.c | - | 13/13 | - |
 | readlink | coreutils/readlink.c | 6/6 | 26/26 |  |
+| readprofile | util-linux/readprofile.c | - | 30/30 (synthetic profile + System.map fixtures; -M/-r only reach the hardcoded /proc/profile error path here) |  |
 | realpath | coreutils/realpath.c | 10/10 | 19/19 |  |
 | reformime | mailutils/reformime.c | no upstream tests | 14/14 (a file name with a slash in a part aborts the C: not reproduced, not tested) | n/a |
 | remove-shell | loginutils/add-remove-shell.c | no upstream tests | 13/13 + 1 skipped (same) | n/a |
