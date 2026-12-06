@@ -139,6 +139,7 @@
 | lsblk | util-linux/lsblk.c | - | 19/19 |  |
 | lsof | procps/lsof.c |  | 11/11 |  |
 | lspci | util-linux/lspci.c | - | 14/14 |  |
+| lsscsi | miscutils/lsscsi.c | - | 19/19 (private tmpfs /sys fixtures; the table's early end and the shared 256-byte buffer are covered) |  |
 | lsusb | util-linux/lsusb.c | - | 8/8 |  |
 | lzcat | archival/bbunzip.c | in unlzma | in unlzma cases |  |
 | lzma | archival/bbunzip.c | in unlzma | in unlzma cases |  |
