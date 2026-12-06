@@ -1,0 +1,271 @@
+// update_passwd: libbb/update_passwd.c, the common editor of /etc/passwd,
+// /etc/shadow, /etc/group and /etc/gshadow for passwd, chpasswd, adduser,
+// addgroup, deluser and delgroup.
+//
+// It rewrites the file through a temporary "FILE+" (with a hardlink backup
+// "FILE-"), changing, adding or deleting the lines the caller describes:
+//
+//   1) add a user:    updatePasswd(FILE, Some(USER), REMAINING_PWLINE, None)   (adduser)
+//   2) add a group:   updatePasswd(FILE, Some(GROUP), REMAINING_GRLINE, None)  (addgroup)
+//   3) add a user to a group:  updatePasswd(FILE, Some(GROUP), "", Some(MEMBER))
+//   4) delete a user: updatePasswd(FILE, Some(USER), "", None)
+//   5) delete a group: updatePasswd(FILE, Some(GROUP), "", None)
+//   6) delete a user from a group: updatePasswd(FILE, Some(GROUP), "", Some(MEMBER))
+//   7) change a password: updatePasswd(FILE, Some(USER), NEW_PASSWD, None)    (passwd, chpasswd)
+//   8) delete a user from all groups: updatePasswd(FILE, None, "", Some(MEMBER))
+//
+// The caller validates the arguments. Returns the number of lines changed, or
+// -1 on error. The applet name decides whether a matching line is edited as a
+// password (passwd, chpasswd), a membership (addgroup, deluser), or deleted.
+
+import "./bb"
+import "./compare_string_array"
+import "./last_char_is"
+import "./sys"
+import "./xio"
+import "./xreadlink"
+import "strings"
+
+// bb_path_passwd_file, bb_path_group_file, bb_path_shadow_file and
+// bb_path_gshadow_file of libbb.h.
+pub const PASSWD_FILE: str = "/etc/passwd"
+pub const GROUP_FILE: str = "/etc/group"
+pub const SHADOW_FILE: str = "/etc/shadow"
+pub const GSHADOW_FILE: str = "/etc/gshadow"
+
+// hasAt: whether b has mb at pos (is_prefixed_with on a byte slice).
+fn hasAt(b: &[]byte, pos: int, mb: &[byte]): bool {
+    if pos + len(mb) > len(b) { return false }
+    for i in 0..len(mb) {
+        if b[pos + i] != mb[i] { return false }
+    }
+    return true
+}
+
+// delete_member_from_all_groups: the "!name && member" case of the C, a line
+// "GROUP:PASSWD:[member1[,member2]...]" with member removed from the list.
+// Returns the new line; changed is incremented once per removed entry.
+fn deleteMemberFromAllGroups(line: &str, member: &str, changed: mut &int): str {
+    let lc = strings.lastIndexOfByte(line, ':')
+    if lc < 0 { return line.clone() }
+    // list points just past the last ':' (the member list)
+    var b: []byte = []
+    for c in line.bytes() { append(mut &b, c) }
+    let mb = member.bytes()
+    var list = lc + 1
+    let mlen = len(member)
+    while list < len(b) {
+        if hasAt(&b, list, mb) {
+            changed += 1
+            let c = if list + mlen < len(b) { b[list + mlen] } else { byte(0) }
+            if c == 0 {
+                // last element: cut it, and the comma before it
+                var cut = list
+                if cut > 0 && b[cut - 1] == ',' { cut -= 1 }
+                var nb: []byte = []
+                for i in 0..cut { append(mut &nb, b[i]) }
+                b = nb
+                break
+            }
+            if c == ',' {
+                // remove the element and the comma after it, then look again
+                var nb: []byte = []
+                for i in 0..list { append(mut &nb, b[i]) }
+                for i in list + mlen + 1..len(b) { append(mut &nb, b[i]) }
+                b = nb
+                continue
+            }
+            changed -= 1            // a mere prefix ("foo" in "foobar")
+        }
+        // list = strchr(list, ',')
+        var np = -1
+        for i in list..len(b) {
+            if b[i] == ',' { np = i; break }
+        }
+        if np < 0 { break }
+        list = np + 1
+    }
+    return strFromBytes(&b)
+}
+
+pub fn updatePasswd(filename: &str, name: Option[str], newPasswd: str, member: Option[str]): int {
+    // "are we modifying /etc/shadow?" -- from the name as given, before symlinks
+    let shadow = strings.indexOf(filename, "shadow", 0) >= 0
+    let haveName = name.isSome()
+    let nameS = name.unwrapOr("")
+    let haveMember = member.isSome()
+    let memberS = member.unwrapOr("")
+
+    let orig = match xreadlink.followSymlinks(filename) {
+        Some(p) { p }
+        None { return -1 }
+    }
+
+    var ret = -1
+    let newName = orig.clone() + "+"
+    let nameColon = nameS.clone() + ":"
+
+    let oldFd = sys.open(&orig, sys.O_RDWR)          // fopen(filename, "r+")
+    if oldFd < 0 {
+        if shadow {
+            ret = 0             // missing shadow is not an error
+        } else {
+            bb.perrorMsg(&orig) // fopen_or_warn: "FILE: ERR"
+        }
+        return ret
+    }
+
+    // Try to create "FILE+". Wait if it exists.
+    var tries = 30
+    var newFd = -1
+    while true {
+        newFd = sys.open3(&newName, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL, 0x180) // 0600
+        if newFd >= 0 { break }
+        if sys.errno() != sys.EEXIST { break }
+        tries -= 1
+        if tries == 0 { break }
+        sys.nanosleep(0, 100000000)         // 0.1 sec
+    }
+    if newFd < 0 {
+        bb.perrorMsg("can't create '" + newName + "'")
+        sys.close(oldFd)
+        return ret
+    }
+
+    match sys.fstat(oldFd) {
+        Some(sb) {
+            sys.fchmod(newFd, sb.mode & 0x1ff)      // 0777
+            sys.fchown(newFd, sb.uid, sb.gid)
+        }
+        None {}
+    }
+
+    // Backup file is "FILE-": delete the old one, hardlink the current file.
+    let backup = orig.clone() + "-"
+    var backupBad = false
+    if sys.unlink(&backup) != 0 { backupBad = sys.errno() != sys.ENOENT }
+    if backupBad || sys.link(&orig, &backup) != 0 {
+        bb.perrorMsg("warning: can't create backup copy '" + backup + "'")
+    }
+
+    // Lock the password file before updating. The C uses fcntl(F_SETLK) with a
+    // whole-file write lock; lockf(3) is the same lock through the same call.
+    if sys.lockf(oldFd, sys.F_TLOCK, 0) < 0 {
+        bb.perrorMsg("warning: can't lock '" + orig + "'")
+    }
+
+    // Read the current file, write the updated "FILE+".
+    var oldf = xio.fdopen(oldFd)
+    var newf = xio.outFd(newFd)
+    let applet = bb.applet()
+    let a0 = if len(applet) > 0 { applet[0] } else { byte(0) }
+    var changed = 0
+    while true {
+        let line = match oldf.getline() {
+            Some(l) { l }
+            None { break }                         // EOF/error
+        }
+
+        if !haveName && haveMember {
+            // Delete member from all groups.
+            newf.write(deleteMemberFromAllGroups(&line, &memberS, mut &changed))
+            newf.write("\n")
+            continue
+        }
+
+        if !compare_string_array.isPrefixedWith(&line, &nameColon) {
+            newf.write(&line)
+            newf.write("\n")
+            continue
+        }
+
+        // We have a match with "name:"... rest points past "name:".
+        let rest = line[len(nameColon)..]
+        if haveMember {
+            // It's actually /etc/group+, not /etc/passwd+.
+            if a0 == 'a' {
+                // Add user to group.
+                newf.write(&line)
+                if last_char_is.lastCharIs(&line, ':') < 0 { newf.write(",") }
+                newf.write(&memberS)
+                newf.write("\n")
+                changed += 1
+            } else if a0 == 'd' {
+                // Delete user from group: keep the fields before the member
+                // list, then the members except MEMBER.
+                let lc = strings.lastIndexOfByte(&line, ':')
+                newf.write(line[0..lc + 1])
+                var first = true
+                for tok in strings.split(line[lc + 1..], ",") {
+                    if tok != memberS {
+                        if !first { newf.write(",") }
+                        newf.write(tok)
+                        first = false
+                    } else {
+                        changed += 1
+                    }
+                }
+                newf.write("\n")
+            }
+        } else if a0 == 'p' || a0 == 'c' {
+            // Change passwd: cp = strchrnul(rest, ':')
+            let i = strings.indexOfByte(&rest, ':', 0)
+            let cpos = if i < 0 { len(rest) } else { i }
+            if shadow && cpos < len(rest) {
+                // /etc/shadow's field 3 (passwd change date) needs updating
+                var days = sys.time() / (24 * 60 * 60)
+                if days == 0 { days = 1 }        // 0 as change date has special meaning
+                let rest2 = rest[cpos + 1..]
+                let i2 = strings.indexOfByte(&rest2, ':', 0)
+                let cpos2 = if i2 < 0 { len(rest2) } else { i2 }
+                newf.write(&nameColon)
+                newf.write(&newPasswd)
+                newf.write(":")
+                newf.write(days.toStr())
+                newf.write(rest2[cpos2..])
+                newf.write("\n")
+            } else {
+                newf.write(&nameColon)
+                newf.write(&newPasswd)
+                newf.write(rest[cpos..])
+                newf.write("\n")
+            }
+            changed += 1
+        }
+        // else delete user or group: skip the line
+    }
+
+    if changed == 0 {
+        if haveMember {
+            if a0 == 'a' { bb.errorMsg("can't find " + nameS + " in " + orig) }
+            if a0 == 'd' { bb.errorMsg("can't find " + memberS + " in " + orig) }
+        }
+        if a0 == 'a' && !haveMember {
+            // add user or group
+            newf.write(&nameColon)
+            newf.write(&newPasswd)
+            newf.write("\n")
+            changed += 1
+        }
+    }
+
+    // Unlock: fcntl(F_SETLK) with F_UNLCK on the same whole-file range.
+    sys.lseek(oldFd, 0, sys.SEEK_SET)
+    sys.lockf(oldFd, sys.F_ULOCK, 0)
+
+    // Do we want all of them to execute, thus | instead of ||.
+    var failed = oldf.err
+    if !newf.flush() { failed = true }
+    if sys.fsync(newFd) != 0 { failed = true }
+    if !newf.close() { failed = true }
+    if !failed && sys.rename(&newName, &orig) != 0 { failed = true }
+    if failed {
+        bb.perrorMsg("")                 // bb_perror_nomsg
+        sys.unlink(&newName)
+        oldf.close()
+        return -1
+    }
+
+    oldf.close()
+    return changed
+}
