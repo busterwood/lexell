@@ -83,10 +83,11 @@ pub type Interrupted = value record { sig: int }
 - Descriptors: `io.waitReadable(fd)`, `io.waitWritable(fd)` (new, public
   wrappers of `lxllib_fd_wait`, cancellable, deadline-aware).
 - Racing: `task.any` over futures (exists). For ported C, which is written
-  as poll loops, `io.poll(fds: mut &[]PollFd, ms: int, sigMask: int):
+  as poll loops, `io.poll(fds: mut &[]PollFd, ms: int, sigMask: u64):
   Result[Polled, IoError]` parks on several descriptors, the signals of an
-  inbox (`inbox.mask()`, 0 for none) and a timeout at once, and reports which
-  are ready (`Polled{ready, sig}`; `ECANCELED`/`ETIMEDOUT` as errors).
+  inbox (`inbox.mask()`, a 64-bit mask, 0 for none) and a timeout at once,
+  and reports which are ready (`Polled{ready, sig}`; `ECANCELED`/`ETIMEDOUT`
+  as errors).
 
 ## 4. The inbox
 
@@ -103,6 +104,17 @@ inbox.tryRecv(): Option[int]            // no wait: a pending one, if any
 - Each signal has at most one owner at a time: a cancellation binding or an
   inbox. Asking for an owned signal again is a panic (exit with the
   location), so two parts of a program cannot both think they handle it.
+- **64-bit masks.** Every signal mask -- `task.signals`, `cancelOn`,
+  `cancellable`, `watchSignals`/`waitSignal`, `Signals.mask()` and
+  `io.poll`'s `sigMask: u64` -- is a 64-bit value with bit `s-1` for signal
+  `s`, so Linux's real-time signals (SIGRTMIN to SIGRTMAX, 34 to 64 under
+  glibc) are watched, cancelled and polled like any other: `signalfd` takes
+  a full `sigset_t`, and the runtime's watched, pending and inbox masks are
+  `uint64_t`. The signals a program cannot handle are still refused with a
+  panic: SIGKILL (9), SIGSTOP (19) and the faults (4, 5, 7, 8, 11), and a
+  number outside 1..64. 32 and 33 are the two real-time numbers glibc
+  reserves for NPTL: the library accepts them, but the C runtime's
+  `sigaddset` refuses them, so only the native backend can watch them.
 - **Stop and continue.** An inbox holding SIGTSTP lets a full-screen program
   restore the terminal first, then `task.stopSelf()`: SIGTSTP's default
   action and a raise, so the process really stops; the call returns after
@@ -169,9 +181,11 @@ match task.within(secs * 1000, fn(): ... { return c.wait() }) { ... }
 
 ## 7. Runtime and library changes
 
-- rt.c and rt.h (as built): the signalfd reader gives each arrival to the
-  innermost active `cancellable` region whose mask has it, else to the root
-  (`cancelOn`), else to the inbox (the existing waiters and pending set). A
+- rt.c and rt.h (as built): the masks are `uint64_t` throughout (the
+  library passes a `u64`), so all 64 signals fit. The signalfd reader gives
+  each arrival to the innermost active `cancellable` region whose mask has
+  it, else to the root (`cancelOn`), else to the inbox (the existing waiters
+  and pending set). A
   region is not a new task: it records the task and its scope stack at entry;
   its signal cancels the task's parks (a flag, `rcancel`, that the region's
   end undoes unless a real cancellation came meanwhile) and the tasks of the

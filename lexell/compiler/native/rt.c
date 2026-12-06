@@ -4118,7 +4118,7 @@ typedef struct rt_sigw rt_sigw;
 struct rt_sigw { rt_task* t; uint64_t mask; int got; rt_sigw* next; };
 static rt_sigw* rt_sigws;
 static void rt_fork_check(void);
-int64_t lxllib_sig_watch(int64_t mask) {
+int64_t lxllib_sig_watch(uint64_t mask) {
     rt_fork_check();
     uint64_t m = rt_sig_watched | (uint64_t)mask;
     if (m == rt_sig_watched) return 0;
@@ -4153,7 +4153,7 @@ static void rt_sig_read(void) {
         if (!given) rt_sig_pending |= b;
     }
 }
-int64_t lxllib_sig_wait(int64_t mask, const char* w) {
+int64_t lxllib_sig_wait(uint64_t mask, const char* w) {
     rt_nopark(w);
     for (;;) {
         uint64_t hit = rt_sig_pending & (uint64_t)mask;
@@ -4222,7 +4222,7 @@ static bool rt_sig_cancel(int s) {
 }
 /* task.cancelOn: signals of mask cancel the root task. */
 static uint64_t rt_sig_inbox;              /* signals owned by an inbox (task.signals) */
-int64_t lxllib_sig_root(int64_t mask) {
+int64_t lxllib_sig_root(uint64_t mask) {
     if (rt_sig_inbox & (uint64_t)mask) return -16;                   /* EBUSY: an inbox has it */
     int64_t e = lxllib_sig_watch(mask);
     if (e < 0) return e;
@@ -4232,7 +4232,7 @@ int64_t lxllib_sig_root(int64_t mask) {
 }
 int64_t lxllib_sig_root_sig(void) { return rt_root_sig; }
 /* task.signals: an inbox takes the signals of mask; -16 when one is owned already. */
-int64_t lxllib_sig_own(int64_t mask) {
+int64_t lxllib_sig_own(uint64_t mask) {
     if ((rt_sig_root | rt_sig_inbox) & (uint64_t)mask) return -16;
     int64_t e = lxllib_sig_watch(mask);
     if (e < 0) return e;
@@ -4240,7 +4240,7 @@ int64_t lxllib_sig_own(int64_t mask) {
     return 0;
 }
 /* task.cancellable: a region of the running task, until lxllib_creg_leave. */
-void* lxllib_creg_enter(int64_t mask) {
+void* lxllib_creg_enter(uint64_t mask) {
     rt_creg* r = rt_alloc(sizeof *r);
     *r = (rt_creg){rt_cur, (uint64_t)mask, rt_cur->scopes, 0, false, rt_cregs};
     rt_cregs = r;
@@ -4269,7 +4269,7 @@ int64_t lxllib_checkpoint(void) {
     return 0;
 }
 /* The inbox without waiting: a pending signal of mask (taken), or 0. */
-int64_t lxllib_sig_try(int64_t mask) {
+int64_t lxllib_sig_try(uint64_t mask) {
     if (rt_sigfd >= 0) rt_sig_read();
     uint64_t hit = rt_sig_pending & (uint64_t)mask;
     if (!hit) return 0;
@@ -4366,7 +4366,7 @@ void lxllib_sig_prepare_exec(void) {
    replaced by its revents), a signal of sigmask arrives (*sig), or ms passes (ms < 0: no limit).
    The count of ready descriptors, 0 on timeout or a signal, -1 cancelled, -3 past the deadline,
    or -errno. A descriptor may have one waiting task at a time. */
-int64_t lxllib_poll(int64_t* fds, int64_t n, int64_t ms, int64_t sigmask, int64_t* sig, const char* w) {
+int64_t lxllib_poll(int64_t* fds, int64_t n, int64_t ms, uint64_t sigmask, int64_t* sig, const char* w) {
     rt_nopark(w);
     rt_fork_check();
     *sig = 0;
