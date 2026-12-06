@@ -208,6 +208,7 @@
 | route | networking/route.c | - | 66/66 | - |
 | rpm | archival/rpm.c | none upstream | 45/45 | |
 | rpm2cpio | archival/rpm.c | none upstream | 16/16 | |
+| runlevel | miscutils/runlevel.c | - | 16/16 (utmp fixtures; the default /var/run/utmp case runs in unshare -rm with a private /run) |  |
 | run-parts | debianutils/run_parts.c | - | 33/33 |  |
 | runsv | runit/runsv.c | no upstream tests | 33/33 |  |
 | runsvdir | runit/runsvdir.c | no upstream tests | 14/14 |  |
