@@ -1837,18 +1837,21 @@ static void rt_fd_table(int64_t fd) {
 /* The runtime's own descriptors (the epoll set, the signalfd, the helper pool's eventfd) live
    for the whole process. They must not take 0-2, which a program may start with closed, nor a
    number a program opens itself (a shell's `exec 3>f`): a program owns 0, 1, 2 and everything
-   it opens from 3 up. So each is moved with F_DUPFD_CLOEXEC to a reserved high range, the top
-   of RLIMIT_NOFILE less RT_FD_GAP, capped at RT_FD_HIGH. A small limit (hush's `ulimit -n
-   100`) puts the range just below it instead. When the move fails (the descriptor table is
-   full) the original stays: the old behaviour, still close-on-exec. */
-#define RT_FD_HIGH 4096
+   it opens from 3 up, however high it opens (an applet that takes 4096 explicitly included).
+   So each is moved with F_DUPFD_CLOEXEC to the top of the descriptor range: RLIMIT_NOFILE
+   less RT_FD_GAP, so that the program's own descriptors stay below them. A small limit
+   (hush's `ulimit -n 100`) puts the range just below it instead, and a limit of RT_FD_GAP + 3
+   or less leaves the runtime only what the program has not taken: at an absurdly small limit
+   a collision is unavoidable, and the runtime takes the highest few. With RLIM_INFINITY there
+   is no top, so RT_FD_TOP is it. When the move fails (the descriptor table is full) the
+   original stays: the old behaviour, still close-on-exec. */
+#define RT_FD_TOP 65536
 #define RT_FD_GAP 8
 static int rt_fd_base(void) {
     struct rlimit rl;
-    int hi = RT_FD_HIGH;
-    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
-        rl.rlim_cur < (rlim_t)(hi + RT_FD_GAP))
-        hi = rl.rlim_cur > RT_FD_GAP ? (int)rl.rlim_cur - RT_FD_GAP : 3;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0 || rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur > 2147483647L)
+        return RT_FD_TOP;
+    int hi = rl.rlim_cur > RT_FD_GAP ? (int)rl.rlim_cur - RT_FD_GAP : 3;
     return hi < 3 ? 3 : hi;
 }
 static int rt_fd_high(int fd) {
