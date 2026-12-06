@@ -337,21 +337,73 @@ pub const SIGTTIN = 21
 pub const SIGTTOU = 22
 pub const SIGWINCH = 28
 
-// The runtime's 64-bit mask of sigs (bit s-1 for signal s); a signal that
-// cannot be watched (not 1..64, or one the program cannot handle: SIGKILL,
-// SIGSTOP, and the faults SIGILL, SIGTRAP, SIGBUS, SIGFPE, SIGSEGV) is a
-// panic. 32 and 33 are SIGRTMIN and SIGRTMIN+1, which glibc reserves for
-// itself: they are accepted here, but the C runtime cannot watch them.
-fn sigMask(sigs: &[]int): u64 {
+// ---- signal ownership and dispositions
+//
+// A signal has at most one owner: a cancellation binding (cancelOn) or an inbox
+// (signals). Asking for an owned signal again is Err(Busy(sig)) from the try forms,
+// and a panic from signals/cancelOn (which keep their old signatures and messages
+// for source compatibility). No try form panics: a signal the program cannot watch
+// is Err(Unwatchable(sig)) and any other runtime error is Err(System(errno)).
+
+// Why a signal operation failed. Unwatchable: not 1..64, or a signal the program
+// cannot handle (SIGKILL, SIGSTOP, the faults). Busy: an owner has signal sig already
+// (cancelOn or an inbox). System: the errno of a failed runtime call (e.g. EMFILE).
+pub type SignalError = closed {
+    Unwatchable(int)
+    Busy(int)
+    System(int)
+}
+
+pub fn (e: &SignalError) toStr(): str {
+    return match e {
+        SignalError.Unwatchable(s) { "signal " + intToStr(s) + " cannot be watched" }
+        SignalError.Busy(s) { "signal " + intToStr(s) + " is owned already (cancelOn or an inbox)" }
+        SignalError.System(n) { "signal operation failed (errno " + intToStr(n) + ")" }
+    }
+}
+
+// What a signal does now, as C's sigaction reads it: Default (SIG_DFL), Ignore
+// (SIG_IGN), or Caught (a handler, e.g. one a C library installed).
+pub type SignalDisposition = closed {
+    Default
+    Ignore
+    Caught
+}
+
+pub fn (d: &SignalDisposition) toStr(): str {
+    return match d {
+        SignalDisposition.Default { "Default" }
+        SignalDisposition.Ignore { "Ignore" }
+        SignalDisposition.Caught { "Caught" }
+    }
+}
+
+extern "c" fn rtSigBusy(mask: u64): int as "lxllib_sig_busy"
+extern "c" fn rtSigBusyCancel(mask: u64): int as "lxllib_sig_busy_cancel"
+extern "c" fn rtSigQuery(sig: int): int as "lxllib_sig_query"
+
+// The runtime's 64-bit mask of sigs (bit s-1 for signal s), or the signal that
+// cannot be watched (not 1..64, or SIGKILL, SIGSTOP and the faults SIGILL,
+// SIGTRAP, SIGBUS, SIGFPE, SIGSEGV). 32 and 33 are SIGRTMIN and SIGRTMIN+1,
+// which glibc reserves for itself: they are accepted here, but the C runtime
+// cannot watch them.
+fn sigMaskOf(sigs: &[]int): Result[u64, SignalError] {
     var m = u64(0)
     for i in 0..len(sigs) {
         let s = sigs[i]
         if s < 1 || s > 64 || s == 4 || s == 5 || s == 7 || s == 8 || s == 9 || s == 11 || s == 19 {
-            panic("task: signal " + intToStr(s) + " cannot be watched")
+            return Err(SignalError.Unwatchable(s))
         }
         m = m | (u64(1) << (s - 1))
     }
-    return m
+    return Ok(m)
+}
+
+fn sigMask(sigs: &[]int): u64 {
+    return match sigMaskOf(sigs) {
+        Ok(m) { m }
+        Err(e) { panic("task: " + e.toStr()) }
+    }
 }
 
 fn watchMask(m: u64) {
@@ -402,9 +454,27 @@ extern "c" fn rtSigDie(sig: int): never as "lxllib_sig_die"
 // of its own instead (os.quit) keeps that code. A second arrival of the signal
 // while unwinding takes its default action at once.
 pub fn cancelOn(sigs: &[]int) {
-    let r = rtSigRoot(sigMask(sigs))
-    if r == -16 { panic("task: cancelOn: a signal of it belongs to an inbox (task.signals)") }
-    if r < 0 { panic("task: cannot watch signals (errno " + intToStr(-r) + ")") }
+    match tryCancelOn(sigs) {
+        Ok(_) { return }
+        Err(e) { panic("task: cancelOn: " + e.toStr()) }
+    }
+}
+
+// cancelOn, without panicking: Err(Busy(sig)) when an inbox owns one of sigs,
+// Err(Unwatchable(sig)) when a signal cannot be watched, Err(System(errno)) for
+// any other runtime error. Adding signals to a binding that exists is not a
+// conflict, so tryCancelOn only fails on an inbox's ownership.
+pub fn tryCancelOn(sigs: &[]int): Result[Unit, SignalError] {
+    let m = try sigMaskOf(sigs)
+    let r = rtSigRoot(m)
+    if r < 0 {
+        if r == -16 {
+            let b = rtSigBusyCancel(m)
+            if b > 0 { return Err(SignalError.Busy(b)) }
+        }
+        return Err(SignalError.System(-r))
+    }
+    return Ok(Unit{})
 }
 
 // The signal that cancelled the root task (cancelOn), or 0.
@@ -448,11 +518,27 @@ pub type Signals = record {
 }
 
 pub fn signals(sigs: &[]int): Signals {
-    let m = sigMask(sigs)
+    return match trySignals(sigs) {
+        Ok(s) { s }
+        Err(e) { panic("task: signals: " + e.toStr()) }
+    }
+}
+
+// signals, without panicking: Err(Busy(sig)) when an owner has one of sigs
+// (cancelOn or another inbox), Err(Unwatchable(sig)) when a signal cannot be
+// watched, Err(System(errno)) for any other runtime error. On Err no signal of
+// sigs is taken, so a later call can watch them.
+pub fn trySignals(sigs: &[]int): Result[Signals, SignalError] {
+    let m = try sigMaskOf(sigs)
     let r = rtSigOwn(m)
-    if r == -16 { panic("task: signals: a signal of it has an owner already (cancelOn or another inbox)") }
-    if r < 0 { panic("task: cannot watch signals (errno " + intToStr(-r) + ")") }
-    return Signals{mask: m}
+    if r < 0 {
+        if r == -16 {
+            let b = rtSigBusy(m)
+            if b > 0 { return Err(SignalError.Busy(b)) }
+        }
+        return Err(SignalError.System(-r))
+    }
+    return Ok(Signals{mask: m})
 }
 
 // Parks until one of the inbox's signals arrives and gives it.
@@ -490,6 +576,24 @@ fn dispose(sig: int, h: int) {
     let r = rtSigDisp(sig, h)
     if r < 0 { panic("task: cannot change signal " + intToStr(sig) + " (errno " + intToStr(-r) + ")") }
 }
+
+// What sig does now: Default (SIG_DFL), Ignore (SIG_IGN) or Caught (a handler,
+// e.g. one C code installed). A watched signal is blocked and read from the
+// signalfd, so its disposition stays what it was: Default unless the program
+// inherited SIG_IGN (a shell's background job). Panics for a signal outside
+// 1..64 (sigaction's EINVAL), like ignore and defaultAction.
+pub fn disposition(sig: int): SignalDisposition {
+    let r = rtSigQuery(sig)
+    if r < 0 { panic("task: cannot read the disposition of signal " + intToStr(sig) + " (errno " + intToStr(-r) + ")") }
+    if r == 0 { return SignalDisposition.Default }
+    if r == 1 { return SignalDisposition.Ignore }
+    return SignalDisposition.Caught
+}
+
+// Whether sig is ignored now (SIG_IGN): inherited from the program that started
+// this one (nohup, a shell's & job) or set by task.ignore. The question a shell
+// asks at startup about the signals it inherited; it changes nothing.
+pub fn isIgnored(sig: int): bool { return disposition(sig) == SignalDisposition.Ignore }
 
 // Stops the process as SIGTSTP's default action would (a full-screen program
 // restores the terminal first); returns after SIGCONT. SIGTSTP stays watched

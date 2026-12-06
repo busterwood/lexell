@@ -8,7 +8,10 @@ a prompt editor, subagents, pop-up pickers, sessions you can leave and come back
 lxa is built for running several agents at once: you can see what each one is doing and
 step into it, a `kill -9` loses nothing, and twenty subagents fit in under 100 MB.
 
-![lxa working through a four-step plan with DeepSeek V4.1 Flash: the first step has started three subagents, one per file, listed under the step and again under the prompt box, each with its own colour, what it is doing and for how long; the activity line reads "Step 1 of 4 · Waiting for 3 subagents"](lexell/docs/lxa/lxa-subagents.png)
+`lxa` opens on a new session: the LXA wordmark, a one-line reminder of the keys, and
+the prompt box. The welcome screen gives way to the transcript with the first prompt.
+
+![A new session: LXA in a cyan-to-pink block-letter aurora over a thin gradient rule, with the prompt box and the key hints below](lexell/docs/lxa/lxa-welcome.png)
 
 Agents built on Node.js or Electron use a few hundred megabytes before doing any work.
 People who run many of them at once end up buying RAM. lxa sets itself two limits:
@@ -35,7 +38,7 @@ lxa uses the system's OpenSSL, SQLite and zstd, which aren't counted here.
 
 ## A tour
 
-Every screenshot here is lxa at work on a small Python project, driven by DeepSeek V4.1
+Every screenshot here is lxa in a small Python project, driven by DeepSeek V4.1
 Flash. The cost of each session is in the bottom right corner; the most expensive one
 was two cents.
 
@@ -65,6 +68,8 @@ under the prompt box, each with a spinner in its own colour, what it is doing no
 for how long. Press Down to select one and Enter to open its view: its own history, its
 own queue, and a prompt whose messages go to that subagent. Esc takes you back. Delete
 or `/stop` stops it.
+
+![lxa working through a four-step plan with DeepSeek V4.1 Flash: the first step has started three subagents, one per file, listed under the step and again under the prompt box, each with its own colour, what it is doing and for how long; the activity line reads "Step 1 of 4 · Waiting for 3 subagents"](lexell/docs/lxa/lxa-subagents.png)
 
 ![The view of one subagent, review-ledger-store-py: the task it was given, a tally of the 8 files it has read, and "Thinking 12s · 502 words"; the tasks area still lists all three](lexell/docs/lxa/lxa-subagent-view.png)
 

@@ -2494,6 +2494,17 @@ int64_t lxllib_sig_own(uint64_t mask) {
     rt_sig_inbox |= (uint64_t)mask;
     return 0;
 }
+/* task.trySignals: the lowest signal of mask that an owner has (cancelOn or an inbox), or 0.
+   A read, so that the -16 of lxllib_sig_own can name the signal it refused. */
+int64_t lxllib_sig_busy(uint64_t mask) {
+    uint64_t b = (rt_sig_root | rt_sig_inbox) & (uint64_t)mask;
+    return b ? __builtin_ctzll(b) + 1 : 0;
+}
+/* task.tryCancelOn: the lowest signal of mask that an inbox has, or 0. */
+int64_t lxllib_sig_busy_cancel(uint64_t mask) {
+    uint64_t b = rt_sig_inbox & (uint64_t)mask;
+    return b ? __builtin_ctzll(b) + 1 : 0;
+}
 /* task.cancellable: a region of the running task, until lxllib_creg_leave. */
 void* lxllib_creg_enter(uint64_t mask) {
     rt_creg* r = rt_alloc(sizeof *r);
@@ -2554,6 +2565,18 @@ int64_t lxllib_sig_disp(int64_t s, int64_t h) {
     rt_sig_inbox &= ~b;
     if (rt_sig_root & b) { rt_sig_root &= ~b; if (!rt_sig_root) rt_nsig--; }
     return 0;
+}
+/* task.disposition: what signal s does now, as sigaction reads it: 0 SIG_DFL, 1 SIG_IGN,
+   2 a caught handler, or -errno. A watched signal is blocked and read from the signalfd, so
+   its disposition is unchanged (SIG_DFL unless the program inherited SIG_IGN). */
+int64_t lxllib_sig_query(int64_t s) {
+    if (s < 1 || s > 64) return -EINVAL;
+    struct sigaction old;
+    memset(&old, 0, sizeof old);
+    if (sigaction((int)s, 0, &old) != 0) return -errno;
+    if (old.sa_handler == SIG_DFL) return 0;
+    if (old.sa_handler == SIG_IGN) return 1;
+    return 2;
 }
 /* task.stopSelf: SIGTSTP's default action now (the process stops); returns after SIGCONT, with
    SIGTSTP watched again if it was. */
