@@ -102,6 +102,16 @@ if sig != 0 { resetTerm(&g); bb.killMyselfWithSig(sig) }   // sig_catcher
   34-64 work on both. A signal that arrives during a long compute stretch is
   still recorded at the next safe point, not inside a handler (every blocking
   wait is a park, so no wait can miss it).
+- **A safe point reads the inbox at most once a millisecond.** Reading the
+  signalfd at every command boundary cost three system calls per command
+  (getpid, read, poll with no descriptors): a 100000-iteration loop made 1.8
+  million of them and took 0.84 s CPU against the C busybox's 0.08 s.
+  `shell_common.pendingCheckDue` now applies `task.checkpoint`'s 1 ms rule, so
+  a signal is acted on up to 1 ms late, never lost (the signalfd keeps it; the
+  read builtin, the line editor and `wait` still read it at once). A signal
+  the shell sends itself must not wait for the clock: `raiseSelf`, the `kill`
+  builtin and the ^C path force the next check, so `trap ...; kill -USR1 $$;
+  echo` runs the trap before echo, as in the C.
 - **The runtime's descriptors and a shell's fds.** The runtime places its
   epoll set, signalfd, helper eventfd and io_uring ring at the top of the
   descriptor range: base `max(3, RLIMIT_NOFILE - 8)`, moved there with
