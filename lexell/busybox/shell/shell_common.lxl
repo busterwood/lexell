@@ -1,6 +1,6 @@
 // shell_common: what ash and hush share (shell/shell_common.c): varcmp, the
 // default $IFS, the read builtin and the ulimit builtin. The shell's signal
-// handlers record the last signal here (bb_got_signal) so that read can be
+// machinery records the last signal here (bb_got_signal) so that read can be
 // interrupted.
 
 import "../libbb/bb"
@@ -8,6 +8,8 @@ import "../libbb/endofname" as ct
 import "../libbb/errnoset"
 import "../libbb/num"
 import "../libbb/sys"
+import "io"
+import "task"
 
 extern "c" fn cGetrlimit(res: i32, lim: mut &[int]): i32 as "getrlimit"
 extern "c" fn cSetrlimit(res: i32, lim: &[int]): i32 as "setrlimit"
@@ -19,6 +21,118 @@ pub const DEFOPTINDVAR: str = "OPTIND=1"
 // bb_got_signal: the last signal the shell's handler saw, 0 for none (kept in libbb/bb).
 pub fn gotSignal(): int { return bb.gotSignal() }
 pub fn setGotSignal(n: int) { bb.setGotSignal(n) }
+
+// ---------------------------------------------------------------- the runtime's descriptors
+//
+// The runtime opens its epoll set and signalfd at the lowest free descriptor. A shell's scripts
+// own 3, 4, 5... (exec 3>file), and with 0, 1 or 2 closed the runtime would take one of those
+// too (a write to a closed stdout would hit the epoll fd: EINVAL instead of EBADF). Hold the low
+// descriptors open while the first watch creates the runtime's, so it puts them above 100, then
+// close them again: the script's numbers stay free. (The runtime should do this itself;
+// SIGNALS.md notes it.)
+pub fn holdLowFds(): []int {
+    // Leave room under RLIMIT_NOFILE for the runtime's two descriptors (hush's ulimit -n lowers
+    // it: with the limit at 100 and fds held up to 99, the signalfd could not be created).
+    var lim: []int = [0, 0]
+    cGetrlimit(7, mut &lim)                      // RLIMIT_NOFILE
+    var target = 100
+    if lim[0] > 8 && lim[0] - 8 < target { target = lim[0] - 8 }
+    var held: []int = []
+    var failed = false
+    while true {
+        let n = sys.open("/dev/null", sys.O_RDONLY)
+        if n < 0 { failed = true; break }
+        append(mut &held, n)
+        if n >= target { break }
+    }
+    if failed {
+        // No descriptor left to hold: give them back, so the watch can have one.
+        releaseLowFds(&held)
+        held = []
+    }
+    return held
+}
+
+pub fn releaseLowFds(held: &[]int) {
+    for fd in held { sys.close(fd) }
+}
+
+// ---------------------------------------------------------------- the watched set (design/signals.md)
+//
+// A shell owns the signals it acts on as task.signals inboxes: no Lexell code runs in a signal
+// handler. Each signal is taken into an inbox when its disposition becomes "catch" (a trap, the
+// shell's own SIGINT or SIGCHLD) and given back to SIG_DFL/SIG_IGN when it is no longer caught.
+// `watched` is the mask of the inboxes (io.poll's sigMask, SIGHUP is bit 0); `interrupting` is
+// the subset whose arrival sets bb_got_signal (the C's record_pending_signo sets it for every
+// signal except SIGCHLD without a CHLD trap), which is what ends a read or the line editor.
+//
+// The inbox values are held here for the shell's life: dropping one would give its signal its
+// default action, so a Watch must live as long as the shell (ash's Sh/Hs own one).
+pub type Watch = record {
+    pub inboxes: []task.Signals
+    pub watched: int
+    pub interrupting: int
+}
+
+pub fn newWatch(): Watch { return Watch{inboxes: [], watched: 0, interrupting: 0} }
+
+// The runtime can watch signals 1..31 except the ones it treats as faults (design/signals.md
+// section 5). A shell may be told to trap any number; the others keep their C behaviour (the
+// handler could never be installed for KILL/STOP either).
+fn watchable(sig: int): bool {
+    return sig >= 1 && sig <= 31 && sig != 4 && sig != 5 && sig != 7 && sig != 8 && sig != 9 && sig != 11
+}
+
+// Take sig into an inbox (idempotent).
+pub fn (w: mut &Watch) watch(sig: int) {
+    if !watchable(sig) { return }
+    let b = 1 << (sig - 1)
+    if (w.watched & b) != 0 { return }
+    let inbox = task.signals(&[sig])
+    append(mut &w.inboxes, inbox)
+    w.watched = w.watched | b
+}
+
+// Give sig back to its default action (SIG_DFL) or to SIG_IGN, ending the watch of it.
+pub fn (w: mut &Watch) unwatch(sig: int, ignore: bool) {
+    if sig >= 1 && sig <= 64 && sig != 9 && sig != 19 {
+        if ignore { task.ignore(sig) } else { task.defaultAction(sig) }
+    }
+    if sig >= 1 && sig <= 63 {
+        let b = 1 << (sig - 1)
+        w.watched = w.watched & ~b
+        w.interrupting = w.interrupting & ~b
+    }
+}
+
+pub fn (w: &Watch) isWatched(sig: int): bool { return (w.watched & (1 << (sig - 1))) != 0 }
+pub fn (w: &Watch) mask(): int { return w.watched }
+pub fn (w: &Watch) interruptMask(): int { return w.interrupting }
+pub fn (w: mut &Watch) setInterrupt(sig: int, on: bool) {
+    let b = 1 << (sig - 1)
+    if on { w.interrupting = w.interrupting | b } else { w.interrupting = w.interrupting & ~b }
+}
+
+// Wait up to ms milliseconds (-1: forever) for a signal of the watch; returns its number, 0 on
+// timeout, -1 when the task was cancelled (io.poll's ECANCELED).
+pub fn (w: &Watch) wait(ms: int): int {
+    var none: []io.PollFd = []
+    match io.poll(mut &none, ms, w.watched) {
+        Ok(p) { return p.sig }
+        Err(_) { return -1 }
+    }
+}
+
+// No wait: a pending signal of the watch that has arrived, 0 if none.
+pub fn (w: &Watch) tryWait(): int { return w.wait(0) }
+
+// A forked child starts with its own event loop and no watched signal; forget the parent's
+// inbox values and start the watch afresh.
+pub fn (w: mut &Watch) reset() {
+    w.inboxes = []
+    w.watched = 0
+    w.interrupting = 0
+}
 
 // Compare two strings up to the first '=' or '\0'.
 pub fn varcmp(p: &str, q: &str): int {
@@ -51,7 +165,12 @@ pub type ReadParams = record {
     pub optT: Option[str]
     pub optU: Option[str]
     pub optD: Option[str]
+    pub sigMask: int          // the shell's interrupt mask (Watch.interruptMask): signals that end the read
+    pub note: fn(int)         // called with the signal the wait took, so the shell can record it
 }
+
+// The default for ReadParams.note: nothing to record.
+pub fn noSignal(sig: int) {}
 
 // The C function returns a pointer that is an error message, or 0, 1 or 2:
 // msg is not "" in the first case, code is the number in the others; err is errno.
@@ -212,14 +331,34 @@ pub fn shellBuiltinRead(params: &ReadParams, setvar: &fn(&str, &str)): ReadRet {
             }
         }
 
-        // We must poll even if timeout is -1: we want to be interrupted if a signal arrives
+        // We must wait in the event loop even if timeout is -1: a signal of the shell's inbox
+        // ends the wait (the C's read returns EINTR for a signal handler).
         errnoset.clearErrno()
         var pr = 0
-        if bb.gotSignal() != 0 {
-            errnoset.setErrno(sys.EINTR)
-            pr = -1
+        // A descriptor that is readable at once (a regular file) cannot be waited on with epoll;
+        // poll(2) and io.poll both report it, so take it without parking.
+        let now = sys.poll1(fd, 1, 0)
+        if now > 0 {
+            pr = 1
         } else {
-            pr = sys.poll1(fd, 1, timeout)
+            var fds = [io.pollFd(fd, io.POLLIN)]
+            match io.poll(mut &fds, timeout, params.sigMask) {
+                Ok(p) {
+                    if p.sig != 0 {
+                        // The wait took the signal from the inbox: record it for the shell, as
+                        // the C signal handler did, and report EINTR.
+                        params.note(p.sig)
+                        errnoset.setErrno(sys.EINTR)
+                        pr = -1
+                    } else {
+                        pr = if p.ready > 0 { 1 } else { 0 }
+                    }
+                }
+                Err(_) {
+                    errnoset.setErrno(sys.EINTR)   // cancelled or past a deadline: EINTR
+                    pr = -1
+                }
+            }
         }
         if pr <= 0 {
             // timed out, or some error

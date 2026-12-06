@@ -2,72 +2,75 @@
 // busybox/SIGNALS.md and design/signals.md). The rest of the shell calls only the functions below;
 // nothing else installs a handler, blocks a signal or waits for one.
 //
-// The model the interface is shaped after:
+// The model:
 //   - SIGINT, at a safe point, means "cancel the current command" (it unwinds to the prompt):
 //     interruptPending(), and ash_core's intOn/checkint raise EXINT at the safe point.
-//   - a trapped signal is a message taken at a safe point: pendingTrapSignal(), takeTrap(sig).
+//   - a trapped signal and SIGCHLD are messages: pendingTrapSignal(), takeTrap(sig), childChanged().
+//   - every signal the shell acts on is owned by a task.signals inbox (Sh.watch). The waits
+//     (waitForChildOrSignal, the read builtin, the line editor) park in io.poll with its mask,
+//     which is what the C's sigsuspend/signal handler did. No Lexell code runs in a signal
+//     handler: an arrival is taken from the inbox at a safe point and recorded in the C globals
+//     (got_sigchld, got_sig, pending_sig, pending_int, gotsig).
 //   - children are waited on as processes: waitForChildOrSignal(); childChanged().
-//   - a forked child calls prepareForExec() once before exec.
+//   - a forked child calls afterForkChild() first (it gets its own event loop) and prepareForExec()
+//     once before exec.
 //   - a disposition is set with setsignal (what the C setsignal works out), ignoresig, trapSet.
 //
-// What it does today (to be replaced by the runtime's API): signalHandler is an `extern fn`
-// handler installed with libc signal()/sigaction(). It touches only global integers and byte
-// tables (the got_sigchld, pending_sig, pending_int and gotsig of the C code) and nothing that
-// allocates. Blocking waits are sigsuspend with every signal blocked around the check.
-//
 // SIGNALS: the C installs signal_handler (SIGINT, SIGCHLD, every trapped signal) with sigaction;
-// SIGINT raises the exception from inside the handler when INTON allows it. Here it is polled.
+// SIGINT raises the exception from inside the handler when INTON allows it. Here the same signals
+// are inbox messages, recorded at a safe point; intOn/checkint still raise EXINT.
 
 import "../libbb/bb"
 import "../libbb/sys"
 import "./ash_core" as core
 import "./shell_common" as sc
 import "ffi"
+import "proc"
+import "task"
 
 extern "c" fn malloc(n: int): ptr
-extern "c" fn cSignalFn(sig: i32, h: extern fn(i32)): ptr as "signal"
 extern "c" fn cSigaction(sig: i32, act: ptr, old: ptr): i32 as "sigaction"
 extern "c" fn cPthreadSigmask(how: i32, set: ptr, old: ptr): i32 as "pthread_sigmask"
-extern "c" fn cSigsuspend(mask: ptr): i32 as "sigsuspend"
 extern "c" fn cRaise(sig: i32): i32 as "raise"
 
 var GOTSIGCHLD: int = 0          // 1 = got SIGCHLD
 var GOTSIG: ptr = nullPtr()      // byte per signal, index signo-1: "run a trap for this later"
 var TRAPSET: ptr = nullPtr()     // byte per signal: a trap is set (trap[signo] != NULL)
+var SAVEDMASK: ptr = nullPtr()   // the mask before holdSignals()/beforeFork() blocked them all
 
-// ---------------------------------------------------------------- the handler (interim)
+// ---------------------------------------------------------------- arrivals
 
-// The handler is called only for SIGINT, SIGCHLD, signals with not-"" traps. It touches only
-// global ints and byte memory. SIGINT is raised later, at the next safe point (core.checkint).
-fn signalHandler(signo: i32) {
-    let s = int(signo)
-    if s == sys.SIGCHLD {
+// What the C handler did, at a safe point: SIGCHLD is "a child changed" (and "run the CHLD trap"
+// only if one is set); anything else is "run this trap later" and "a signal came" (bb_got_signal
+// for the read builtin and the line editor). A SIGINT with no trap cancels the command.
+fn recordArrival(sig: int) {
+    // SIGWINCH's default action is "ignore": without a trap it is not a shell signal, it belongs
+    // to the line editor (which took it with its own wait and never gets here).
+    if sig == sys.SIGWINCH && !trapIsSet(sig) { return }
+    if sig == sys.SIGCHLD {
         GOTSIGCHLD = 1
-        if !trapIsSet(s) { return }
+        if !trapIsSet(sig) { return }
     }
-    sc.setGotSignal(s)
-    ffi.poke(GOTSIG, s - 1, byte(1))
-    core.setPendingSig(s)
-    if s == sys.SIGINT && !trapIsSet(s) {
+    sc.setGotSignal(sig)
+    ffi.poke(GOTSIG, sig - 1, byte(1))
+    core.setPendingSig(sig)
+    if sig == sys.SIGINT && !trapIsSet(sig) {
         core.setPendingInt(1)
     }
 }
 
-// sigaction() of a signal in a C buffer (struct sigaction on x86-64 Linux: handler at 0,
-// mask at 8, flags at 136).
-fn sigactionSetHandler(signo: int, act: int) {
-    if act == core.S_CATCH {
-        cSignalFn(i32(signo), signalHandler)
-        // flags 0 (no SA_RESTART), every signal blocked while the handler runs
-        var sa = ffi.alloc(160)
-        cSigaction(i32(signo), nullPtr(), sa.ptr())
-        for i in 8..136 { sa.set(i, byte(255)) }
-        sa.setI32(34, i32(0))
-        cSigaction(i32(signo), sa.ptr(), nullPtr())
-    } else if act == core.S_IGN {
-        sys.signalDisp(signo, sys.SIG_IGN)
-    } else {
-        sys.signalDisp(signo, sys.SIG_DFL)
+// A signal a wait took from the inbox (the line editor's or the read builtin's io.poll), which
+// the shell still has to act on: record it as the handler would have. Plain fn: shell_common's
+// read builtin is given it as ReadParams.note.
+pub fn noteSignal(sig: int) { recordArrival(sig) }
+
+// Take every arrival that is waiting, without blocking (the C handlers ran at once; this is
+// their replacement at a safe point).
+pub fn pollPending(sh: &core.Sh) {
+    while true {
+        let sig = sh.watch.tryWait()
+        if sig <= 0 { break }
+        recordArrival(sig)
     }
 }
 
@@ -76,6 +79,7 @@ fn sigactionSetHandler(signo: int, act: int) {
 pub fn init() {
     GOTSIG = malloc(core.NSIG + 8)
     TRAPSET = malloc(core.NSIG + 8)
+    SAVEDMASK = malloc(128)
     for i in 0..core.NSIG + 8 {
         ffi.poke(GOTSIG, i, byte(0))
         ffi.poke(TRAPSET, i, byte(0))
@@ -84,25 +88,30 @@ pub fn init() {
 
 // The shell's own signals at startup: SIGCHLD is always caught.
 pub fn installChildWatch(sh: mut &core.Sh) {
-    sh.sigmode[sys.SIGCHLD - 1] = core.S_DFL        // ensure we install handler even if it is SIG_IGNed
+    // The runtime takes the lowest free descriptor for its epoll set and signalfd: hold the low
+    // ones (the script's 3, 4, 5... and closed 0-2) while the first watch creates them, so they
+    // land above the shell's own numbers.
+    let held = sc.holdLowFds()
+    sh.sigmode[sys.SIGCHLD - 1] = core.S_DFL        // ensure we watch it even if it is SIG_IGNed
     setsignal(sh, sys.SIGCHLD)
+    sc.releaseLowFds(&held)
 }
 
 // An interactive shell gets SIGHUP back at its default (bash re-enables it if it was ignored).
-pub fn restoreHupDefault() { sys.signalDisp(sys.SIGHUP, sys.SIG_DFL) }
+pub fn restoreHupDefault() { task.defaultAction(sys.SIGHUP) }
 
 // ---------------------------------------------------------------- dispositions
 
 pub fn ignoresig(sh: mut &core.Sh, signo: int) {
     // Avoid unnecessary system calls. Is it already SIG_IGNed?
     if sh.sigmode[signo - 1] != core.S_IGN && sh.sigmode[signo - 1] != core.S_HARD_IGN {
-        sys.signalDisp(signo, sys.SIG_IGN)
+        sh.watch.unwatch(signo, true)
     }
     sh.sigmode[signo - 1] = core.S_HARD_IGN
 }
 
 // SIGPIPE back to its default in a here-document writer.
-pub fn defaultSigpipe() { sys.signalDisp(sys.SIGPIPE, sys.SIG_DFL) }
+pub fn defaultSigpipe() { task.defaultAction(sys.SIGPIPE) }
 
 // Set the signal handler for the specified signal: it works out what it should be set to.
 pub fn setsignal(sh: mut &core.Sh, signo: int) {
@@ -143,7 +152,7 @@ pub fn setsignal(sh: mut &core.Sh, signo: int) {
                 cur = core.S_IGN       // don't hard ignore these
             }
         }
-        if h == sys.SIG_DFL && newAct == core.S_DFL {
+        if h == sys.SIG_DFL && newAct == core.S_DFL && !sh.watch.isWatched(signo) {
             // installing SIG_DFL over SIG_DFL is a no-op
             sh.sigmode[signo - 1] = core.S_DFL
             return
@@ -151,12 +160,26 @@ pub fn setsignal(sh: mut &core.Sh, signo: int) {
     }
     if cur == core.S_HARD_IGN || cur == newAct { return }
     sh.sigmode[signo - 1] = newAct
-    sigactionSetHandler(signo, newAct)
+    setDisposition(sh, signo, newAct)
+}
+
+// The one place a disposition changes: catch is an inbox, ignore/default go back to the kernel.
+fn setDisposition(sh: mut &core.Sh, signo: int, act: int) {
+    if act == core.S_CATCH {
+        sh.watch.watch(signo)
+        // the C handler sets bb_got_signal for every signal it runs for except SIGCHLD without a
+        // CHLD trap
+        sh.watch.setInterrupt(signo, !(signo == sys.SIGCHLD && !trapIsSet(signo)))
+    } else if act == core.S_IGN {
+        sh.watch.unwatch(signo, true)
+    } else {
+        sh.watch.unwatch(signo, false)
+    }
 }
 
 // ---------------------------------------------------------------- traps
 
-// The trap table is Sh.trap (index 0 is EXIT, NSIG is ERR); these keep it and the handler's view
+// The trap table is Sh.trap (index 0 is EXIT, NSIG is ERR); these keep it and the reader's view
 // of it (trapIsSet) in step.
 pub fn trapGet(sh: &core.Sh, sig: int): Option[str] { return sh.trap[sig].clone() }
 
@@ -200,13 +223,30 @@ pub fn snapshotTraps(sh: mut &core.Sh) {
     sh.trapSaved = Some(saved)
 }
 
+// The line editor waits for a key with io.poll over the inbox: a signal of the shell ends the
+// wait (bb_got_signal), SIGWINCH redraws. Watching SIGWINCH here is what C's lineedit did with
+// its own sigaction (which replaced the shell's handler while editing).
+pub fn prepareLineEdit(sh: mut &core.Sh) {
+    sh.watch.watch(sys.SIGWINCH)
+    sh.li.sigMask = sh.watch.interruptMask() | (1 << (sys.SIGWINCH - 1))
+}
+
+// The read builtin's wait: the same inbox signals end it (SIGWINCH without a trap does not).
+pub fn readMask(sh: &core.Sh): int { return sh.watch.interruptMask() }
+
 // ---------------------------------------------------------------- the safe point: what arrived
 
 // pending_sig: the last signal that arrived and has not been taken (0 if none).
-pub fn pendingTrapSignal(): int { return core.pendingSig() }
+pub fn pendingTrapSignal(sh: &core.Sh): int {
+    pollPending(sh)
+    return core.pendingSig()
+}
 
 // A SIGINT with no trap is waiting: the command is to be cancelled at the next safe point.
-pub fn interruptPending(): bool { return core.pendingInt() != 0 }
+pub fn interruptPending(sh: &core.Sh): bool {
+    pollPending(sh)
+    return core.pendingInt() != 0
+}
 
 // gotsig[sig - 1]: the signal arrived and its trap has not run.
 pub fn trapArrived(sig: int): bool { return ffi.peek(GOTSIG, sig - 1) != 0 }
@@ -226,54 +266,77 @@ pub fn keepPending(sig: int) { core.setPendingSig(sig) }
 
 // ---------------------------------------------------------------- waiting
 
-// The mask calls: every signal blocked, or none.
-fn blockAll(old: ptr) {
+fn blockAll() {
     var all = ffi.alloc(128)
     for i in 0..128 { all.set(i, byte(255)) }
-    cPthreadSigmask(i32(0), all.ptr(), old)
+    cPthreadSigmask(i32(0), all.ptr(), SAVEDMASK)      // SIG_BLOCK, old mask saved
 }
 
-fn unblockAll() {
-    var all = ffi.alloc(128)
-    for i in 0..128 { all.set(i, byte(255)) }
-    cPthreadSigmask(i32(1), all.ptr(), nullPtr())
+fn restoreMask() {
+    cPthreadSigmask(i32(2), SAVEDMASK, nullPtr())      // SIG_SETMASK
 }
 
-// Signals held around a short critical step (fork, tcsetpgrp); released again after.
-pub fn holdSignals() { blockAll(nullPtr()) }
-pub fn releaseSignals() { unblockAll() }
+// Signals held around a short critical step (fork, tcsetpgrp); released again after. Only the
+// held ones are released: the inbox signals stay blocked for the runtime's signalfd.
+pub fn holdSignals() { blockAll() }
+pub fn releaseSignals() { restoreMask() }
 
-// SIGCHLD seen since childSeen was cleared (gotsigchld).
-pub fn childChanged(): bool { return GOTSIGCHLD != 0 }
+// SIGCHLD seen since clearChildChanged was cleared (gotsigchld).
+pub fn childChanged(sh: &core.Sh): bool {
+    pollPending(sh)
+    return GOTSIGCHLD != 0
+}
 pub fn clearChildChanged() { GOTSIGCHLD = 0 }
 
 // DOWAIT_CHILD_OR_SIG: children exist and are running; wait until one changes or a signal that
 // is to be acted on arrives. Returns true if it was a child (SIGCHLD).
-pub fn waitForChildOrSignal(): bool {
-    var oldmask = ffi.alloc(128)
-    blockAll(oldmask.ptr())
-    while GOTSIGCHLD == 0 && core.pendingSig() == 0 { cSigsuspend(oldmask.ptr()) }
-    unblockAll()
+pub fn waitForChildOrSignal(sh: &core.Sh): bool {
+    pollPending(sh)
+    if GOTSIGCHLD == 0 && core.pendingSig() == 0 {
+        let sig = sh.watch.wait(-1)
+        if sig > 0 { recordArrival(sig) }
+    }
     return GOTSIGCHLD != 0
 }
 
 // ---------------------------------------------------------------- fork and exec
 
 // Before fork(): signals held, so the child and the parent bookkeeping are not interrupted.
-pub fn beforeFork() { blockAll(nullPtr()) }
+pub fn beforeFork() { blockAll() }
 
 // After fork(), in the parent.
-pub fn afterForkParent() { unblockAll() }
+pub fn afterForkParent() { restoreMask() }
 
-// In the forked child, after forkchild and just before exec: the one call that leaves the
-// signal state a program should start with (our logic never blocks single signals with the mask,
-// only SIG_IGN, so unmasking all is safe; ignored signals stay ignored as in the C code).
-pub fn prepareForExec() { unblockAll() }
+// The first call in a forked child: it gets its own event loop (the parent's signalfd and epoll
+// are shared files until then), so the inbox values are reset and the shell's own watch
+// (SIGCHLD) is installed again. A signal the child had caught is now SIG_DFL, as after exec.
+pub fn afterForkChild(sh: mut &core.Sh) {
+    proc.afterFork()
+    sh.watch.reset()
+    for i in 0..core.NSIG - 1 {
+        if sh.sigmode[i] == core.S_CATCH { sh.sigmode[i] = core.S_DFL }
+    }
+    GOTSIGCHLD = 0
+    for i in 0..core.NSIG + 8 { ffi.poke(GOTSIG, i, byte(0)) }
+    core.setPendingSig(0)
+    core.setPendingInt(0)
+    sc.setGotSignal(0)
+    installChildWatch(sh)
+}
 
-// In a forked child that keeps running the shell (subshell): the same unmask.
-pub fn afterForkChild() { unblockAll() }
+// In the forked child that keeps running the shell (subshell): the same as after fork.
+pub fn afterForkChildShell(sh: mut &core.Sh) { afterForkChild(sh) }
+
+// In a forked child, just before exec: the runtime gives the watched signals their default
+// action, unblocks every signal and keeps the ignored ones ignored, as POSIX says.
+pub fn prepareForExec() { proc.prepareExec() }
 
 // ---------------------------------------------------------------- self
 
-// raise(sig): the shell sends itself a signal (job control: a child died of SIGINT).
+// raise(sig): the shell sends itself a signal (job control: a child died of SIGINT). A watched
+// signal is blocked for the signalfd, so the caller reads it with pollPending next.
 pub fn raiseSelf(sig: int) { cRaise(i32(sig)) }
+
+// kill_myself_with_sig (raise_interrupt in a non-interactive shell): the signal's default action
+// with the terminal, the inbox and the mask out of the way.
+pub fn dieOfSignal(sig: int): never { task.dieBySignal(sig) }

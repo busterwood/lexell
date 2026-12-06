@@ -9,8 +9,9 @@
 // fields C reads through callbacks (get_exe_name, sh_get_var, path_lookup) before each call:
 // exeNames, shHome, shPwd and pathLookup.
 //
-// SIGWINCH: the handler counts the signal; the editor redraws for the new width as soon as
-// the wait for a key is interrupted (C redraws from inside the handler).
+// SIGWINCH: the signal is one of the inbox's, passed in by the caller (LineInput.sigMask); the
+// wait for a key returns it, the editor redraws for the new width and waits again (C redraws
+// from inside its handler). No Lexell code runs in a signal handler (design/signals.md).
 //
 // readLineInputSt returns len: -1 on read errors or EOF, or on bare Ctrl-D, or when the wait
 // was interrupted (LI_INTERRUPTIBLE) or timed out; err then says which (EINTR, EAGAIN, or 0
@@ -24,7 +25,6 @@ import "./read_key_f" as rk
 import "./sys"
 import "./unicode"
 import "./xio"
-import "ffi"
 import "strings"
 
 pub const KEYCODE_UP: int = -2
@@ -69,6 +69,7 @@ pub type LineResult = record {
     pub len: int
     pub line: str
     pub err: int
+    pub sig: int           // the signal that interrupted the wait (0: none), taken from the inbox
 }
 
 // ---------------------------------------------------------------- line_input_t
@@ -97,13 +98,15 @@ pub type LineInput = record {
     pub cntHistoryInFile: int
     pub histFile: Option[str]
     pub inp: xio.File                 // stdin as stdio, for fgets when stdin is not a tty
+    pub sigMask: int                  // task.Signals.mask() of the caller's inbox (0: none); a
+                                      // SIGWINCH in it redraws, any other signal ends the read
 }
 
 // new_line_input_t
 pub fn newLineInput(flags: int): LineInput {
     return LineInput{flags: flags, timeout: -1, pathLookup: "", exeNames: [], shHome: None, shPwd: None,
         hasShVars: false, history: [], cntHistory: 0, curHistory: 0, maxHistory: MAX_HISTORY, cntHistoryInFile: 0,
-        histFile: None, inp: xio.stdinFile()}
+        histFile: None, inp: xio.stdinFile(), sigMask: 0}
 }
 
 // size_from_HISTFILESIZE (here for HISTSIZE too): the limit for a value, MAX_HISTORY when unset.
@@ -147,18 +150,12 @@ type S = record {
     out: str                      // stderr output not yet written
     kb: rk.KeyBuf
     matches: []str                // the tab completion matches (num_matches == len)
-    winchSaved: int               // SIGWINCH_saved
     lastWasTab: bool
 }
 
-// SIGWINCH_count: the handler only counts; the editor redraws when it sees a new count.
-var WINCH_COUNT: int = 0
-
-// SIGNALS: the C installs a SIGWINCH handler (sigaction) that records the new size; the new model: an inbox message the caller passes in
-extern "c" fn cSignalFn(sig: i32, h: extern fn(i32)): ptr as "signal"
-extern "c" fn cSigaction(sig: i32, act: ptr, old: ptr): i32 as "sigaction"
-
-fn winChanged(signo: i32) { WINCH_COUNT += 1 }
+// SIGNALS: the C installs a SIGWINCH handler (sigaction) that records the new size. Here SIGWINCH
+// is one of the caller's inbox signals (LineInput.sigMask), and the editor redraws when the key
+// wait returns it: no handler, no Lexell code in a signal handler.
 
 fn flushErr(s: mut &S) {
     if len(s.out) > 0 {
@@ -1198,7 +1195,9 @@ fn cmdeditSetwidth(s: mut &S) {
 }
 
 // lineedit_read_key: a character (decoded from UTF-8), or a KEYCODE, or -1. With
-// LI_INTERRUPTIBLE, -1 with s.interrupted set when a signal came (bb_got_signal != 0).
+// LI_INTERRUPTIBLE, -1 with s.kb.interrupted set and s.kb.sig the signal, when a signal of the
+// caller's inbox came (bb_got_signal != 0). A SIGWINCH is not an interruption: the editor
+// redraws and waits for the key again.
 fn lineeditReadKey(s: mut &S, st: &LineInput, timeout: int): int {
     flushErr(s)
     bb.flushAll()
@@ -1209,23 +1208,26 @@ fn lineeditReadKey(s: mut &S, st: &LineInput, timeout: int): int {
         while true {
             if (st.flags & LI_INTERRUPTIBLE) != 0 && bb.gotSignal() != 0 {
                 s.kb.interrupted = true
+                s.kb.sig = bb.gotSignal()
                 return -1
             }
             ic = rk.readKey(mut &s.kb, 0, tmo)
             if !s.kb.interrupted { break }
-            // It was EINTR. Repeat read_key() unless...
-            if WINCH_COUNT != s.winchSaved {
-                s.winchSaved = WINCH_COUNT
+            // It was a signal of the inbox: SIGWINCH only redraws.
+            if s.kb.sig == sys.SIGWINCH {
                 cmdeditSetwidth(s)
                 flushErr(s)
                 bb.flushAll()
+                continue
             }
             if (st.flags & LI_INTERRUPTIBLE) != 0 {
-                // LI_INTERRUPTIBLE bails out on EINTR if bb_got_signal became nonzero. (It may
-                // stay zero: for example, our SIGWINCH handler does not set it. This is used
-                // for signals which should not interrupt line editing).
-                if bb.gotSignal() != 0 { return -1 }
+                // The caller put only its interrupting signals in sigMask (the ones whose C
+                // handler set bb_got_signal), so this one ends the read; record it for the
+                // caller, which takes it back at the next safe point.
+                bb.setGotSignal(s.kb.sig)
+                return -1
             }
+            // A signal that does not interrupt line editing: wait for the key again.
         }
         if ic < 0 {
             if ic == -1 && s.kb.timedOut && len(ubuf) != 0 {
@@ -1356,11 +1358,11 @@ fn fgetsLine(inp: mut &xio.File, maxsize: int): LineResult {
         line.addByte(byte(c))
         if c == 10 { break }
     }
-    if !got { return LineResult{len: -1, line: "", err: 0} }
+    if !got { return LineResult{len: -1, line: "", err: 0, sig: 0} }
     var z = 0
     while z < len(line) && line[z] != 0 { z += 1 }
     line = line[0..z].clone()
-    return LineResult{len: len(line), line: line, err: 0}
+    return LineResult{len: len(line), line: line, err: 0, sig: 0}
 }
 
 // read_line_input without a line_input_t, as ed uses it: flags 0, no history, no completion.
@@ -1388,9 +1390,9 @@ pub fn readLineInputH(inp: mut &xio.File, prompt: &str, maxsizeIn: int, h: mut &
 // read_line_input
 pub fn readLineInputSt(st: mut &LineInput, prompt: &str, maxsizeIn: int): LineResult {
     var s = S{termw: 80, x: 0, y: 0, prmtLen: 0, cursor: 0, cmd: [], cmdLen: 0, prompt: "", promptLast: "",
-              maxsize: maxsizeIn, out: "", kb: rk.newKeyBuf(), matches: [], winchSaved: WINCH_COUNT,
+              maxsize: maxsizeIn, out: "", kb: rk.newKeyBuf(), matches: [],
               lastWasTab: false}
-    s.kb.watch = true
+    s.kb.sigMask = st.sigMask
     var initial: []byte = array(60, byte(0))
     let n = sys.tcgetattr(0, mut &initial)
     if n != 0 || (u32at(&initial, LFLAG) & (ECHO | ICANON)) == ICANON {
@@ -1421,18 +1423,12 @@ pub fn readLineInputSt(st: mut &LineInput, prompt: &str, maxsizeIn: int): LineRe
     s.termw = bb.terminalWidth(0)
     // Print out the command prompt
     parseAndPutPrompt(mut &s, st, prompt)
-    // Install window resize handler (NB: after *all* init is complete)
-    var oldWinch = ffi.alloc(160)
-    cSigaction(i32(sys.SIGWINCH), nullPtr(), oldWinch.ptr())
-    cSignalFn(i32(sys.SIGWINCH), winChanged)
+    // The window resize signal is in the caller's inbox (st.sigMask), installed before this call
+    // (NB: after *all* init is complete): a SIGWINCH that arrives now is kept until the key wait.
     var breakOut = 0
     var errv = 0
     while true {
         s.out += ""
-        if WINCH_COUNT != s.winchSaved {
-            s.winchSaved = WINCH_COUNT
-            cmdeditSetwidth(mut &s)
-        }
         var ic = lineeditReadKey(mut &s, st, timeout)
         var icRaw = ic
         var again = true
@@ -1606,8 +1602,6 @@ pub fn readLineInputSt(st: mut &LineInput, prompt: &str, maxsizeIn: int): LineRe
     // restore initial_settings
     flushErr(mut &s)
     sys.tcsetattr(0, 0, &initial)
-    // restore SIGWINCH handler
-    cSigaction(i32(sys.SIGWINCH), oldWinch.ptr(), nullPtr())
     bb.flushAll()
-    return LineResult{len: rlen, line: line, err: errv}
+    return LineResult{len: rlen, line: line, err: errv, sig: s.kb.sig}
 }
