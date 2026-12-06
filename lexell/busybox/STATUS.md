@@ -6,6 +6,7 @@
 | [[ | coreutils/test.c | (as test) | (as test: every case runs `[[`) | (as test) |
 | add-shell | loginutils/add-remove-shell.c | no upstream tests | 13/13 + 1 skipped (refusing non-root callers can only be tested outside the namespace, where the applet would see the host /etc) | n/a |
 | addgroup | loginutils/addgroup.c | no upstream tests | 22/22 + 1 skipped (same; cases include group and gshadow updates, user-to-group, missing files) | n/a |
+| adduser | loginutils/adduser.c | no upstream tests | 33/33 + 1 skipped (same; home ownership is not exercised: chown to an unmapped uid fails in the user namespace on both sides; the passwd-exec path is run against a stub) | n/a |
 | arch | coreutils/uname.c | - | (as uname: cases run `arch`) |  |
 | arp | networking/arp.c | - | 56/56 | - |
 | arping | networking/arping.c | - | 45/45 | - |
