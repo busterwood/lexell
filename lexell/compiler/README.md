@@ -10,7 +10,7 @@ only gcc.
     lexell/compiler/build.sh                                   # out/lxlc from the C seed (gcc only), then natively
     lexell/compiler/reseed.sh                                  # after a compiler change: rebuild seed/lxlc.c, check the fixed point
     python3 lexell/tools/seed_check.py                         # the fixed point without writing the seed (the gate's first step)
-    ./lxlc file.lxl [-O] [-o out] [--run] [-L root] [-- args]   # x86-64 ELF, no gcc (default)
+    ./lxlc file.lxl [-O] [--strip] [-o out] [--run] [-L root] [-- args]   # x86-64 ELF, no gcc (default)
     ./lxlc --help                                           # every option and environment variable (also -h)
     ./lxlc file.lxl --c [-o out]                            # the C backend: gcc builds the binary
     ./lxlc file.lxl --emit-c                                # print the C to stdout
