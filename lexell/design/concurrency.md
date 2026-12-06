@@ -676,15 +676,24 @@ How it was built (2026-11-03, branch `c2`; SPEC 16, `lib/README.md`):
   every signal from their start (C1c), so a blocked signal never goes to a
   helper and takes its default action there: the property signalfd needs.
   A test (`task_signal_wait`) sends signals to the process while tasks wait.
-- **The runtime's own descriptors are high and close-on-exec.** The epoll
-  set, the signalfd, the helper pool's eventfd and the native runtime's
-  io_uring ring live for the whole process, so they cannot be 0-2 (which a
-  program may start with closed: `dd <&-`) or a number the program opens
-  itself (`exec 3>f`). Each is moved with `F_DUPFD_CLOEXEC` to a reserved
-  range at the top of `RLIMIT_NOFILE` less 8, capped at 4096 (and just
-  below a smaller limit, as with hush's `ulimit -n 100`); if that fails,
-  the original stays, still close-on-exec. Children of `fork`/`exec` (a
-  shell's applets) inherit none of them.
+- **The runtime's own descriptors are at the top of the range and
+  close-on-exec.** The epoll set, the signalfd, the helper pool's eventfd
+  and the native runtime's io_uring ring live for the whole process, so they
+  cannot be 0-2 (which a program may start with closed: `dd <&-`) or a
+  number the program opens itself (`exec 3>f`, or an applet that takes a
+  fixed 4096). Each is moved with `F_DUPFD_CLOEXEC` to `RLIMIT_NOFILE - 8`,
+  so the runtime holds the highest few descriptors and every number below
+  them is the program's: 3, 4, 101, ... never collide. A small limit puts
+  the range just below it (hush's `ulimit -n 100`), and at `RLIMIT_NOFILE`
+  11 or less the two ranges must meet: a program that opens all its
+  descriptors then collides, which is unavoidable. With `RLIM_INFINITY`
+  (or a limit past `INT_MAX`) there is no top, so the base is 65536. The
+  process's descriptor table then covers the range up to that number, as it
+  would for a program that opened a descriptor that high. If the move fails
+  (the descriptor table is full), the original stays, still
+  close-on-exec. Children of `fork`/`exec` (a shell's applets) inherit none
+  of them. `tests/run/runtime_fd_high` takes every descriptor to check the
+  layout, and `runtime_fd_low_limit` does the same under `ulimit -n 32`.
 - **Restart policy.** A crash (a signal, or an exit code other than 0,
   outside a drain) is restarted after the worker's backoff: 100 ms,
   doubled for each crash in a row of that worker (a run that lasted the

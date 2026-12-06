@@ -1693,8 +1693,10 @@ loop for sockets (`net`) and timers. The rules the language relies on:
   deadline can be seen.
 - Signals (stage C2): `task.watchSignals(sigs)` takes the signals `sigs`
   (`SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, `SIGTERM`, or any
-  other from 1 to 31 that a program may handle; one it may not, such as
-  `SIGKILL` or `SIGSEGV`, is a panic) from their default action for good:
+  other from 1 to 64 that a program may handle -- the mask is 64 bits, so
+  Linux's real-time signals (SIGRTMIN to SIGRTMAX: 34 to 64 under glibc) are
+  included -- and one it may not, such as `SIGKILL` or `SIGSEGV`, is a
+  panic) from their default action for good:
   from then on an arrival is an event of the loop. `task.waitSignal(sigs)`
   (which watches them too) parks until one of them arrives and gives its
   number; `task.terminated()` is `waitSignal` of `SIGTERM` and `SIGINT`. An

@@ -3513,17 +3513,21 @@ static void rt_fd_table(i64 fd) {
 /* The runtime's own descriptors (the epoll set, the signalfd, the helper pool's eventfd, the
    io_uring ring) live for the whole process. They must not take 0-2, which a program may start
    with closed, nor a number a program opens itself (a shell's `exec 3>f`): a program owns 0, 1,
-   2 and everything it opens from 3 up. So each is moved with F_DUPFD_CLOEXEC to a reserved high
-   range, the top of RLIMIT_NOFILE less RT_FD_GAP, capped at RT_FD_HIGH. A small limit (hush's
-   `ulimit -n 100`) puts the range just below it instead. When the move fails (the descriptor
-   table is full) the original stays: the old behaviour, still close-on-exec. */
-#define RT_FD_HIGH 4096
+   2 and everything it opens from 3 up, however high it opens (an applet that takes 4096
+   explicitly included). So each is moved with F_DUPFD_CLOEXEC to the top of the descriptor
+   range: RLIMIT_NOFILE less RT_FD_GAP, so that the program's own descriptors stay below them.
+   A small limit (hush's `ulimit -n 100`) puts the range just below it instead, and a limit of
+   RT_FD_GAP + 3 or less leaves the runtime only what the program has not taken: at an absurdly
+   small limit a collision is unavoidable, and the runtime takes the highest few. With
+   RLIM_INFINITY (or a limit past 2147483647) there is no usable top, so RT_FD_TOP is it. When
+   the move fails (the descriptor table is full) the original stays: the old behaviour, still
+   close-on-exec. */
+#define RT_FD_TOP 65536
 #define RT_FD_GAP 8
 static i64 rt_fd_base(void) {
     struct { uint64_t cur, max; } rl;
-    i64 hi = RT_FD_HIGH;
-    if (SYS(S_GETRLIMIT, 7, &rl, 0) >= 0 && rl.cur != ~0UL && rl.cur < (uint64_t)(hi + RT_FD_GAP))
-        hi = rl.cur > RT_FD_GAP ? (i64)rl.cur - RT_FD_GAP : 3;
+    if (SYS(S_GETRLIMIT, 7, &rl, 0) < 0 || rl.cur == ~0UL || rl.cur > 2147483647UL) return RT_FD_TOP;
+    i64 hi = rl.cur > RT_FD_GAP ? (i64)rl.cur - RT_FD_GAP : 3;
     return hi < 3 ? 3 : hi;
 }
 static i64 rt_fd_high(i64 fd) {
@@ -4118,7 +4122,7 @@ typedef struct rt_sigw rt_sigw;
 struct rt_sigw { rt_task* t; uint64_t mask; int got; rt_sigw* next; };
 static rt_sigw* rt_sigws;
 static void rt_fork_check(void);
-int64_t lxllib_sig_watch(int64_t mask) {
+int64_t lxllib_sig_watch(uint64_t mask) {
     rt_fork_check();
     uint64_t m = rt_sig_watched | (uint64_t)mask;
     if (m == rt_sig_watched) return 0;
@@ -4153,7 +4157,7 @@ static void rt_sig_read(void) {
         if (!given) rt_sig_pending |= b;
     }
 }
-int64_t lxllib_sig_wait(int64_t mask, const char* w) {
+int64_t lxllib_sig_wait(uint64_t mask, const char* w) {
     rt_nopark(w);
     for (;;) {
         uint64_t hit = rt_sig_pending & (uint64_t)mask;
@@ -4222,7 +4226,7 @@ static bool rt_sig_cancel(int s) {
 }
 /* task.cancelOn: signals of mask cancel the root task. */
 static uint64_t rt_sig_inbox;              /* signals owned by an inbox (task.signals) */
-int64_t lxllib_sig_root(int64_t mask) {
+int64_t lxllib_sig_root(uint64_t mask) {
     if (rt_sig_inbox & (uint64_t)mask) return -16;                   /* EBUSY: an inbox has it */
     int64_t e = lxllib_sig_watch(mask);
     if (e < 0) return e;
@@ -4232,7 +4236,7 @@ int64_t lxllib_sig_root(int64_t mask) {
 }
 int64_t lxllib_sig_root_sig(void) { return rt_root_sig; }
 /* task.signals: an inbox takes the signals of mask; -16 when one is owned already. */
-int64_t lxllib_sig_own(int64_t mask) {
+int64_t lxllib_sig_own(uint64_t mask) {
     if ((rt_sig_root | rt_sig_inbox) & (uint64_t)mask) return -16;
     int64_t e = lxllib_sig_watch(mask);
     if (e < 0) return e;
@@ -4240,7 +4244,7 @@ int64_t lxllib_sig_own(int64_t mask) {
     return 0;
 }
 /* task.cancellable: a region of the running task, until lxllib_creg_leave. */
-void* lxllib_creg_enter(int64_t mask) {
+void* lxllib_creg_enter(uint64_t mask) {
     rt_creg* r = rt_alloc(sizeof *r);
     *r = (rt_creg){rt_cur, (uint64_t)mask, rt_cur->scopes, 0, false, rt_cregs};
     rt_cregs = r;
@@ -4269,7 +4273,7 @@ int64_t lxllib_checkpoint(void) {
     return 0;
 }
 /* The inbox without waiting: a pending signal of mask (taken), or 0. */
-int64_t lxllib_sig_try(int64_t mask) {
+int64_t lxllib_sig_try(uint64_t mask) {
     if (rt_sigfd >= 0) rt_sig_read();
     uint64_t hit = rt_sig_pending & (uint64_t)mask;
     if (!hit) return 0;
@@ -4366,7 +4370,7 @@ void lxllib_sig_prepare_exec(void) {
    replaced by its revents), a signal of sigmask arrives (*sig), or ms passes (ms < 0: no limit).
    The count of ready descriptors, 0 on timeout or a signal, -1 cancelled, -3 past the deadline,
    or -errno. A descriptor may have one waiting task at a time. */
-int64_t lxllib_poll(int64_t* fds, int64_t n, int64_t ms, int64_t sigmask, int64_t* sig, const char* w) {
+int64_t lxllib_poll(int64_t* fds, int64_t n, int64_t ms, uint64_t sigmask, int64_t* sig, const char* w) {
     rt_nopark(w);
     rt_fork_check();
     *sig = 0;

@@ -657,9 +657,9 @@ task.Future[int], w: Where)` calls `f.wait(w)`).
   it. (`task.Frozen` did this before `rc` existed; it is gone.)
 - `watchSignals(sigs: &[]int)` starts watching without waiting, so that an
   arrival before the first wait is kept, not lost. Constants: `SIGHUP`,
-  `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, `SIGTERM` (any signal 1 to 31
-  a program may handle works; `SIGKILL`, `SIGSTOP` and the faults are a
-  panic).
+  `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, `SIGTERM` (any signal 1 to 64
+  a program may handle works, the real-time signals 34 to 64 included: the
+  mask is 64 bits; `SIGKILL`, `SIGSTOP` and the faults are a panic).
 - `waitSignal(sigs: &[]int): Result[int, Cancelled]` watches `sigs` and
   parks until one arrives: its number. Every task waiting for it then gets
   it; with none waiting it is kept for the next wait (repeats before a wait

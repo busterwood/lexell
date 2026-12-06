@@ -254,6 +254,11 @@ and each has its own form (design/signals.md):
 | something you started has finished | `SIGCHLD`, `SIGALRM` | nothing: `proc.Child.wait`, `proc.adopt(pid).wait()`, `task.sleep`, `task.within` |
 | do this, the world changed | `SIGUSR1`, `SIGWINCH`, `SIGHUP` as reload, `SIGTSTP` | an inbox: `task.signals(sigs)`, then `recv`, `tryRecv`, or `io.poll(fds, ms, inbox.mask())` |
 
+A mask is 64 bits (`io.poll`'s `sigMask` is a `u64`), so any signal from 1
+to 64 that a program may handle works, the real-time signals (SIGRTMIN to
+SIGRTMAX: 34 to 64 under glibc) included; `SIGKILL`, `SIGSTOP` and the
+faults are a panic.
+
 After `cancelOn`, every wait gives `Err(Cancelled)` and main unwinds; when it
 returns, the process dies of the signal, as a C program would, unless it ends
 with `os.quit(code)`. A loop that never parks calls `task.checkpoint()`.
