@@ -216,6 +216,7 @@
 | route | networking/route.c | - | 66/66 | - |
 | rpm | archival/rpm.c | none upstream | 45/45 | |
 | rpm2cpio | archival/rpm.c | none upstream | 16/16 | |
+| run-init | util-linux/switch_root.c | no upstream tests | 24/24 (unshare -rm chroots for the /init and root-fs checks; -n needs no PID 1; -d drops capabilities in a user namespace, where the usermodehelper sysctls and the bounding set are per-namespace; one unshare -rmpf PID-1 case executes NEW_INIT with its arguments) | n/a |
 | runlevel | miscutils/runlevel.c | - | 16/16 (utmp fixtures; the default /var/run/utmp case runs in unshare -rm with a private /run) |  |
 | run-parts | debianutils/run_parts.c | - | 33/33 |  |
 | runsv | runit/runsv.c | no upstream tests | 33/33 |  |
