@@ -279,6 +279,7 @@
 | udhcpc6 | networking/udhcp/d6_dhcpc.c, networking/udhcp/common.lxl | no upstream tests | 29/29 + 2 skipped (-vv: the packet dump prints the random xid; no -f: the daemon outlives the case process group) | - |
 | udhcpd | networking/udhcp/dhcpd.c, networking/udhcp/common.lxl | no upstream tests | 25/25 + 3 skipped (-vv: the packet dump prints the random xid; no -f: the daemon outlives the case process group; -S: no syslog socket to observe) | - |
 | udpsvd | networking/tcpsvd.c | no upstream tests | in tcpsvd cases |  |
+| uevent | util-linux/uevent.c | - | 13/13 (events injected over netlink in a user+net namespace, where CAP_NET_ADMIN allows it; the ENOBUFS overrun path is not reachable) |  |
 | umount | util-linux/umount.c | no upstream tests | 20/20 (private /proc tables, -r busy, -l, -f, -d on a non-loop device; no /etc/mtab erasing: FEATURE_MTAB_SUPPORT is off) |  |
 | uname | coreutils/uname.c |  | 27/27 |  |
 | unexpand | coreutils/expand.c | 24/24 |  |  |
