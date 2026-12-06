@@ -586,3 +586,10 @@ printf 'f() {\n  nosuch_in_f\n}\nf\n' > s.sh; bb ash s.sh 2>&1; echo "rc=$?"
 bb ash -c 'echo $LINENO
 echo $LINENO
 nosuch' 2>&1
+## ash read from an fd made by exec (3 and 4 stay free for the script)
+printf 'x\n' > f
+bb ash -c 'exec 3>g; echo y >&3; exec 3>&-; cat g; exec 4<f; read l <&4; echo "[$l]"; exec 4<&-'
+## ash ignore is inherited across exec
+bb ash -c 'trap "" INT; bb ash -c "kill -INT \$\$; echo alive"'
+## ash a fatal signal to the shell itself
+bb ash -c 'bb ash -c "kill -TERM \$\$"; echo "rc=$?"' 2>&1

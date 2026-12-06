@@ -648,3 +648,33 @@ snap
 type exit
 keys Enter
 wait
+## ash window resize redraws the edited line
+run PS1='$ ' bb ash
+sleep 0.3
+type echo abcdefghijklmnopqrstuvwxyz
+resize 50x20
+sleep 0.4
+snap
+keys Enter
+sleep 0.3
+snap
+type exit
+keys Enter
+wait
+## ash Ctrl-C interrupts the read builtin
+run PS1='$ ' bb ash
+sleep 0.3
+type trap 'echo got INT' INT
+keys Enter
+type read x
+keys Enter
+sleep 0.4
+keys C-c
+sleep 0.4
+snap
+type echo rc=$?
+keys Enter
+snap
+type exit
+keys Enter
+wait

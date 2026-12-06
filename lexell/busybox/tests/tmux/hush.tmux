@@ -679,3 +679,33 @@ wait
 ## hush -c with an interactive terminal is not interactive
 run bb hush -c 'echo $-; [ -t 0 ] && echo tty'
 wait
+## hush window resize redraws the edited line
+run PS1='$ ' bb hush
+sleep 0.3
+type echo abcdefghijklmnopqrstuvwxyz
+resize 50x20
+sleep 0.4
+snap
+keys Enter
+sleep 0.3
+snap
+type exit
+keys Enter
+wait
+## hush Ctrl-C interrupts the read builtin
+run PS1='$ ' bb hush
+sleep 0.3
+type trap 'echo got INT' INT
+keys Enter
+type read x
+keys Enter
+sleep 0.4
+keys C-c
+sleep 0.4
+snap
+type echo rc=$?
+keys Enter
+snap
+type exit
+keys Enter
+wait

@@ -345,3 +345,10 @@ bb hush -c 'for ((i=0;i<2;i++)); do echo $i; done' 2>&1 | head -3
 bb hush -c 'a=(1 2 3); echo ${a[1]}' 2>&1 | head -3
 ## hush -l reads the profile
 mkdir -p home; printf 'echo profile\n' > home/.profile; HOME=$PWD/home bb hush -l -c 'echo cmd'
+## hush read from an fd made by exec (3 and 4 stay free for the script)
+printf 'x\n' > f
+bb hush -c 'exec 3>g; echo y >&3; exec 3>&-; cat g; exec 4<f; read l <&4; echo "[$l]"; exec 4<&-'
+## hush ignore is inherited across exec
+bb hush -c 'trap "" INT; bb hush -c "kill -INT \$\$; echo alive"'
+## hush a fatal signal to the shell itself
+bb hush -c 'bb hush -c "kill -TERM \$\$"; echo "rc=$?"' 2>&1
