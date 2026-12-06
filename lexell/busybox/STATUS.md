@@ -268,6 +268,7 @@
 | ttysize | miscutils/ttysize.c | - | 13/13, tmux 5/5 |  |
 | tunctl | networking/tunctl.c | - | 21/21 | - |
 | udhcpc | networking/udhcp/dhcpc.c, networking/udhcp/common.lxl | no upstream tests | 38/38 + 2 skipped (-b: the daemon outlives the case process group; -vv: the packet dump prints the random xid) | - |
+| udhcpd | networking/udhcp/dhcpd.c, networking/udhcp/common.lxl | no upstream tests | 25/25 + 3 skipped (-vv: the packet dump prints the random xid; no -f: the daemon outlives the case process group; -S: no syslog socket to observe) | - |
 | udpsvd | networking/tcpsvd.c | no upstream tests | in tcpsvd cases |  |
 | uname | coreutils/uname.c |  | 27/27 |  |
 | unexpand | coreutils/expand.c | 24/24 |  |  |
