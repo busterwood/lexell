@@ -665,6 +665,23 @@ task.Future[int], w: Where)` calls `f.wait(w)`).
   it; with none waiting it is kept for the next wait (repeats before a wait
   are one). `terminated(): Result[int, Cancelled]` waits for `SIGTERM` or
   `SIGINT`. Cancellation and `within` end the wait as usual.
+- `signals(sigs: &[]int): Signals` is an inbox (design/signals.md):
+  `recv()` parks for the next arrival, `tryRecv()` takes a pending one
+  without waiting, `mask()` is its 64-bit mask for `io.poll`, and dropping
+  it gives the signals their default action again. `cancelOn(sigs)` binds
+  them to cancellation of the root task instead. A signal has one owner:
+  asking for it again is a panic from `signals`/`cancelOn`, and
+  `Err(SignalError.Busy(sig))` from `trySignals(sigs):
+  Result[Signals, SignalError]` and `tryCancelOn(sigs): Result[Unit,
+  SignalError]`, which never panic and take nothing when they fail (a
+  signal the program cannot watch is `SignalError.Unwatchable(sig)`, any
+  other runtime error `SignalError.System(errno)`).
+- `ignore(sig)` sets SIG_IGN; `defaultAction(sig)` sets SIG_DFL and ends a
+  watch of it. `disposition(sig): SignalDisposition` reads it without
+  changing it: `Default`, `Ignore`, or `Caught` (a handler C code
+  installed); `isIgnored(sig): bool` is the shell's question about an
+  inherited SIG_IGN (a `&` job). A watched signal keeps the disposition it
+  had (the runtime blocks it and reads a signalfd; it installs no handler).
 
 **Worker processes** (SPEC 16, stage C2): the way a program uses several
 cores. Make what the workers share first (a listener, read-only data; each
