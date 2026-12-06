@@ -253,6 +253,7 @@
 | svc | runit/sv.c | no upstream tests | 9/9 |  |
 | svlogd | runit/svlogd.c | no upstream tests | 54/54 |  |
 | svok | runit/sv.c | no upstream tests | 9/9 |  |
+| swaplabel | util-linux/swaplabel.c | no upstream tests | 22/22 (mkswap images with a fixed UUID; label set/read/truncation, non-swap and short files, permission errors) | n/a |
 | switch_root | util-linux/switch_root.c | no upstream tests | 9/9 (unshare -rmpf with the applet as PID 1: a real switch to a tmpfs root with a fake init, and the usage, /init and ramfs/tmpfs error paths) |  |
 | sync | coreutils/sync.c | n/a | 24/24 |  |
 | sysctl | procps/sysctl.c |  | 56/56 |  |
