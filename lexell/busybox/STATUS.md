@@ -30,7 +30,7 @@
 | chroot | coreutils/chroot.c | n/a | 27/27 |  |
 | chrt | util-linux/chrt.c | - | 35/35 (RT policies fail with EPERM in the user namespace on both sides) |  |
 | cksum | coreutils/cksum.c |  | 16/16 |  |
-| clear | console-tools/clear.c | - | 6/6 | - |
+| clear | console-tools/clear.c | - | 6/6 | 1/1 (in reset.tmux) |
 | cmp | editors/cmp.c | 8/8 | 47/47 | |
 | comm | coreutils/comm.c | 8/8 | 28/28 |  |
 | cp | coreutils/cp.c | 30/30 | 98/98 | 6/6 |
@@ -38,7 +38,7 @@
 | crc32 | coreutils/cksum.c |  | 16/16 |  |
 | crond | miscutils/crond.c | no upstream tests | 24/24 (jobs fire at a minute boundary; the hourly rescan and the time-jump branch are not reachable) | n/a |
 | crontab | miscutils/crontab.c | - | 30/30 (the -e editor path stops at initgroups: EPERM in the harness namespace, on both sides) |  |
-| cryptpw | loginutils/cryptpw.c | 20/20 | 37/37 (with mkpasswd; -S/-m vectors incl. yescrypt; the random-salt paths can only be checked by shape) | - |
+| cryptpw | loginutils/cryptpw.c | 20/20 | 37/37 (with mkpasswd; -S/-m vectors incl. yescrypt; the random-salt paths can only be checked by shape) | 2/2 (in cryptpw.tmux: the mkpasswd tty prompt) |
 | cttyhack | shell/cttyhack.c | n/a | 11/11 |  |
 | cut | coreutils/cut.c | 46/46 | 61/61 |  |
 | date | coreutils/date.c | 7/7 | 206/206 | - |
@@ -186,7 +186,7 @@
 | realpath | coreutils/realpath.c | 10/10 | 19/19 |  |
 | reformime | mailutils/reformime.c | no upstream tests | 14/14 (a file name with a slash in a part aborts the C: not reproduced, not tested) | n/a |
 | renice | util-linux/renice.c | - | 25/25 |  |
-| reset | console-tools/reset.c | - | 4/4 (stdout is a pipe in the harness, so the tty path -- escape codes and stty sane -- is not reached) | - |
+| reset | console-tools/reset.c | - | 4/4 (stdout is a pipe in the harness, so the escape codes are not reached; the tty path is in reset.tmux) | 2/2 (in reset.tmux) |
 | rev | util-linux/rev.c | 4/4 | 23/23 | |
 | rm | coreutils/rm.c | 1/1 | 39/39 | 4/4 |
 | rmdir | coreutils/rmdir.c | 1/1 | 24/24 |  |
@@ -203,6 +203,7 @@
 | seq | coreutils/seq.c | 25/25 | 44/44 |  |
 | setarch | util-linux/setarch.c | - | 19/19 (with linux32, linux64) |  |
 | setfattr | miscutils/setfattr.c | no upstream tests | (in getfattr cases) | - |
+| setpriv | util-linux/setpriv.c, libbb/capability.c | no upstream tests | 29/29 (unprivileged: --dump, --nnp, capability errors; setting caps and uids/gids needs root) | - |
 | setsid | util-linux/setsid.c | - | 10/10 |  |
 | setuidgid | runit/chpst.c | no upstream tests | in chpst cases |  |
 | sh | shell/ash.c | (as ash) | 21/21 | (as ash) |
