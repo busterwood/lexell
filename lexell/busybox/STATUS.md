@@ -67,6 +67,7 @@
 | fallocate | util-linux/fallocate.c | - | 22/22 |  |
 | false | coreutils/false.c | 2/2 | 1/1 | |
 | fatattr | util-linux/fatattr.c | no upstream tests | 15/15 (error paths only: the FAT ioctls need a mounted FAT) | n/a |
+| fatlabel | util-linux/fatlabel.c | no upstream tests | 22/22 (mkfs.vfat images with the volume serial zeroed; FAT12/16, zeroed sectors, backup-sector mismatch) | - |
 | fdisk | util-linux/fdisk.c | 1/1 | 107/108 (+1 skip: the C crashes past ptes[60]) | 15/15 |
 | fgrep | findutils/grep.c | | (see grep) | |
 | find | findutils/find.c | 13/13 | 113/113 | 3/3 |
@@ -80,6 +81,7 @@
 | ftpget | networking/ftpgetput.c | n/a | 39/39 |  |
 | ftpput | networking/ftpgetput.c | n/a | 14/14 |  |
 | fuser | procps/fuser.c |  | 42/42 |  |
+| getfattr | miscutils/getfattr.c | no upstream tests | 32/32 (with setfattr; user.* attributes on the test filesystem) | - |
 | getopt | util-linux/getopt.c | - | 91/91 |  |
 | grep | findutils/grep.c | 48/48 (3 skipped as in the reference) | 156/156 | 3/3 |
 | groups | coreutils/id.c | n/a | 14/14 |  |
@@ -200,6 +202,7 @@
 | sendmail | mailutils/sendmail.c | no upstream tests | 20/20 (a helper that dies is reported as "helper exited (N)"; the C races that against "NOOP failed") | n/a |
 | seq | coreutils/seq.c | 25/25 | 44/44 |  |
 | setarch | util-linux/setarch.c | - | 19/19 (with linux32, linux64) |  |
+| setfattr | miscutils/setfattr.c | no upstream tests | (in getfattr cases) | - |
 | setsid | util-linux/setsid.c | - | 10/10 |  |
 | setuidgid | runit/chpst.c | no upstream tests | in chpst cases |  |
 | sh | shell/ash.c | (as ash) | 21/21 | (as ash) |
@@ -270,6 +273,7 @@
 | vconfig | networking/vconfig.c | - | 31/31 | - |
 | vi | editors/vi.c | - | 87/87 | 386/386 |
 | vmstat | procps/vmstat.c |  | 27/27 |  |
+| volname | miscutils/volname.c | - | 10/10 | - |
 | w | coreutils/who.c | - | 8/8 |  |
 | wall | util-linux/wall.c | - | 10/10 (the [root] cases run in a mount namespace with a tmpfs /dev) |  |
 | watch | procps/watch.c |  | 29/29 + tmux 4 | tmux header-with-clock case skipped |
