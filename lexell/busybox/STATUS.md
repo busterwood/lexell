@@ -4,6 +4,7 @@
 |---|---|---|---|---|
 | [ | coreutils/test.c | (as test) | (as test: every case runs `[`) | (as test) |
 | [[ | coreutils/test.c | (as test) | (as test: every case runs `[[`) | (as test) |
+| add-shell | loginutils/add-remove-shell.c | no upstream tests | 13/13 + 1 skipped (refusing non-root callers can only be tested outside the namespace, where the applet would see the host /etc) | n/a |
 | arch | coreutils/uname.c | - | (as uname: cases run `arch`) |  |
 | arp | networking/arp.c | - | 56/56 | - |
 | arping | networking/arping.c | - | 45/45 | - |
@@ -198,6 +199,7 @@
 | readlink | coreutils/readlink.c | 6/6 | 26/26 |  |
 | realpath | coreutils/realpath.c | 10/10 | 19/19 |  |
 | reformime | mailutils/reformime.c | no upstream tests | 14/14 (a file name with a slash in a part aborts the C: not reproduced, not tested) | n/a |
+| remove-shell | loginutils/add-remove-shell.c | no upstream tests | 13/13 + 1 skipped (same) | n/a |
 | renice | util-linux/renice.c | - | 25/25 |  |
 | reset | console-tools/reset.c | - | 4/4 (stdout is a pipe in the harness, so the escape codes are not reached; the tty path is in reset.tmux) | 2/2 (in reset.tmux) |
 | rev | util-linux/rev.c | 4/4 | 23/23 | |
