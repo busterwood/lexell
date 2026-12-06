@@ -1,0 +1,481 @@
+// ip tunnel (networking/libiproute/iptunnel.c): the SIOC*TUNNEL ioctls on tunl0, gre0 and sit0.
+
+import "ffi"
+import "../../libbb/bb"
+import "../../libbb/compare_string_array"
+import "../../libbb/sys"
+import "../../libbb/xconnect"
+import "../../libbb/xio"
+import "./libnetlink"
+import "./rt_names"
+import "./utils"
+
+const SIOCGIFNAME: int = 0x8910
+const SIOCGIFHWADDR: int = 0x8927
+const SIOCGIFINDEX: int = 0x8933
+const SIOCGETTUNNEL: int = 0x89f0
+const SIOCADDTUNNEL: int = 0x89f1
+const SIOCDELTUNNEL: int = 0x89f2
+const SIOCCHGTUNNEL: int = 0x89f3
+
+// GRE_* are htons() values: as host-order u16 fields they read byte-swapped
+const GRE_CSUM: int = 0x0080
+const GRE_KEY: int = 0x0020
+const GRE_SEQ: int = 0x0010
+
+const IPPROTO_IPIP: int = 4
+const IPPROTO_IPV6: int = 41
+const IPPROTO_GRE: int = 47
+const ARPHRD_TUNNEL: int = 768
+const ARPHRD_SIT: int = 776
+const ARPHRD_IPGRE: int = 778
+
+// struct ip_tunnel_parm (52 bytes): name[16], link, i_flags, o_flags, i_key, o_key, struct iphdr
+const P_SIZE: int = 52
+const P_LINK: int = 16
+const P_IFLAGS: int = 20
+const P_OFLAGS: int = 22
+const P_IKEY: int = 24
+const P_OKEY: int = 28
+const P_TOS: int = 33
+const P_FRAG: int = 38           // frag_off, network order: htons(IP_DF) is 0x40 in its first byte
+const P_TTL: int = 40
+const P_PROTO: int = 41
+const P_SADDR: int = 44
+const P_DADDR: int = 48
+
+fn newParm(): []byte { return array(P_SIZE, byte(0)) }
+
+fn name0(p: &[byte]): bool { return p[0] != 0 }
+
+fn cName(b: &[byte], at: int, max: int): str {
+    var s = ""
+    for i in 0..max {
+        let c = b[at + i]
+        if c == 0 { break }
+        s.addByte(c)
+    }
+    return s
+}
+
+fn setName(p: mut &[byte], name: &str) {
+    for i in 0..16 { p[i] = if i < len(name) { name[i] } else { 0 } }
+}
+
+fn u32be(b: &[byte], at: int): int {
+    return (int(b[at]) << 24) | (int(b[at + 1]) << 16) | (int(b[at + 2]) << 8) | int(b[at + 3])
+}
+
+fn putBe(p: mut &[byte], at: int, v: int) {
+    for i in 0..4 { p[at + i] = byte((v >> (24 - 8 * i)) & 255) }
+}
+
+fn putBytes(p: mut &[byte], at: int, a: &[byte]) { for i in 0..4 { p[at + i] = a[i] } }
+
+fn setFlag(p: mut &[byte], at: int, f: int) { libnetlink.put16(mut &p, at, libnetlink.get16(p, at) | f) }
+
+// IN_MULTICAST(ntohl(a))
+fn isMulticast(p: &[byte], at: int): bool { return int(p[at]) & 0xf0 == 0xe0 }
+
+fn ifrNamedMem(name: &str): ffi.Mem {
+    var m = ffi.alloc(40)
+    for i in 0..len(name) {
+        if i >= 16 { break }
+        m.set(i, name[i])
+    }
+    return m
+}
+
+fn doIoctlGetIfindex(dev: &str): int {
+    var ifr = xio.ifreqNamed(dev)
+    let fd = xconnect.xsocket(sys.AF_INET, sys.SOCK_DGRAM, 0)
+    xio.xioctl(fd, SIOCGIFINDEX, mut &ifr, "SIOCGIFINDEX")
+    sys.close(fd)
+    return libnetlink.getS32(&ifr, 16)
+}
+
+fn doIoctlGetIftype(dev: &str): int {
+    var ifr = xio.ifreqNamed(dev)
+    let fd = xconnect.xsocket(sys.AF_INET, sys.SOCK_DGRAM, 0)
+    let err = xio.ioctlOrPerror(fd, SIOCGIFHWADDR, mut &ifr, "SIOCGIFHWADDR")
+    sys.close(fd)
+    return if err != 0 { -1 } else { libnetlink.get16(&ifr, 16) }
+}
+
+fn doIoctlGetIfname(idx: int): Option[str] {
+    var ifr: []byte = array(40, byte(0))
+    libnetlink.put32(mut &ifr, 16, idx)
+    let fd = xconnect.xsocket(sys.AF_INET, sys.SOCK_DGRAM, 0)
+    let err = xio.ioctlOrPerror(fd, SIOCGIFNAME, mut &ifr, "SIOCGIFNAME")
+    sys.close(fd)
+    if err != 0 { return None }
+    return Some(cName(&ifr, 0, 16))
+}
+
+// An ioctl whose struct ifreq carries ifru_data = p; p is updated from the kernel's copy.
+fn tunnelIoctl(fd: int, req: int, dev: &str, p: mut &[byte]): int {
+    var pm = ffi.alloc(P_SIZE)
+    for i in 0..P_SIZE { pm.set(i, p[i]) }
+    var ifr = ifrNamedMem(dev)
+    ifr.setPtr(2, pm.ptr())
+    let r = sys.ioctlMem(fd, req, ifr.ptr())
+    for i in 0..P_SIZE { p[i] = pm.get(i) }
+    return r
+}
+
+fn doGetIoctl(basedev: &str, p: mut &[byte]): int {
+    let fd = xconnect.xsocket(sys.AF_INET, sys.SOCK_DGRAM, 0)
+    let err = tunnelIoctl(fd, SIOCGETTUNNEL, basedev, mut &p)
+    if err < 0 { bb.perrorMsg("SIOCGETTUNNEL") }
+    sys.close(fd)
+    return err
+}
+
+fn doAddIoctl(cmd: int, basedev: &str, p: mut &[byte]): int {
+    let dev = if cmd == SIOCCHGTUNNEL && name0(p) { cName(p, 0, 16) } else { basedev.clone() }
+    let fd = xconnect.xsocket(sys.AF_INET, sys.SOCK_DGRAM, 0)
+    if tunnelIoctl(fd, cmd, &dev, mut &p) < 0 {
+        bb.perrorMsgAndDie(if cmd == SIOCCHGTUNNEL { "SIOCCHGTUNNEL" } else { "SIOCADDTUNNEL" })
+    }
+    sys.close(fd)
+    return 0
+}
+
+fn doDelIoctl(basedev: &str, p: mut &[byte]): int {
+    let dev = if name0(p) { cName(p, 0, 16) } else { basedev.clone() }
+    let fd = xconnect.xsocket(sys.AF_INET, sys.SOCK_DGRAM, 0)
+    if tunnelIoctl(fd, SIOCDELTUNNEL, &dev, mut &p) < 0 { bb.perrorMsgAndDie("SIOCDELTUNNEL") }
+    sys.close(fd)
+    return 0
+}
+
+fn moreThanOne(): never { bb.errorMsgAndDie("you managed to ask for more than one tunnel mode") }
+
+fn parseArgs(v: mut &utils.Argv, cmd: int): []byte {
+    let keywords = ["mode", "ipip", "ip/ip", "gre", "gre/ip", "sit", "ipv6/ip",
+        "key", "ikey", "okey", "seq", "iseq", "oseq", "csum", "icsum", "ocsum", "nopmtudisc", "pmtudisc",
+        "remote", "any", "local", "dev", "ttl", "inherit", "tos", "dsfield", "name"]
+    let ARG_ANY = 19
+    let ARG_INHERIT = 23
+    var count = 0
+    var medium = ""
+    var p = newParm()
+    p[32] = 0x45                // version 4, ihl 5
+    p[P_FRAG] = 0x40            // htons(IP_DF)
+    while v.more() {
+        let key = compare_string_array.indexInStrings(&keywords, v.cur())
+        if key == 0 {               // mode
+            v.next()
+            let m = compare_string_array.indexInStrings(&keywords, v.cur())
+            let proto = int(p[P_PROTO])
+            if m == 1 || m == 2 {
+                if proto != 0 && proto != IPPROTO_IPIP { moreThanOne() }
+                p[P_PROTO] = byte(IPPROTO_IPIP)
+            } else if m == 3 || m == 4 {
+                if proto != 0 && proto != IPPROTO_GRE { moreThanOne() }
+                p[P_PROTO] = byte(IPPROTO_GRE)
+            } else if m == 5 || m == 6 {
+                if proto != 0 && proto != IPPROTO_IPV6 { moreThanOne() }
+                p[P_PROTO] = byte(IPPROTO_IPV6)
+            } else {
+                bb.errorMsgAndDie("can't guess tunnel mode")
+            }
+        } else if key == 7 {        // key
+            v.next()
+            setFlag(mut &p, P_IFLAGS, GRE_KEY)
+            setFlag(mut &p, P_OFLAGS, GRE_KEY)
+            if strHas(v.cur(), '.') {
+                let a = utils.getAddr32(v.cur())
+                putBytes(mut &p, P_IKEY, &a)
+                putBytes(mut &p, P_OKEY, &a)
+            } else {
+                let u = utils.getUnsigned(v.cur(), "key")
+                putBe(mut &p, P_IKEY, u)
+                putBe(mut &p, P_OKEY, u)
+            }
+        } else if key == 8 {        // ikey
+            v.next()
+            setFlag(mut &p, P_IFLAGS, GRE_KEY)
+            if strHas(v.cur(), '.') {
+                // the C stores a dotted ikey in o_key
+                putBytes(mut &p, P_OKEY, &utils.getAddr32(v.cur()))
+            } else {
+                putBe(mut &p, P_IKEY, utils.getUnsigned(v.cur(), "ikey"))
+            }
+        } else if key == 9 {        // okey
+            v.next()
+            setFlag(mut &p, P_OFLAGS, GRE_KEY)
+            if strHas(v.cur(), '.') {
+                putBytes(mut &p, P_OKEY, &utils.getAddr32(v.cur()))
+            } else {
+                putBe(mut &p, P_OKEY, utils.getUnsigned(v.cur(), "okey"))
+            }
+        } else if key == 10 {
+            setFlag(mut &p, P_IFLAGS, GRE_SEQ)
+            setFlag(mut &p, P_OFLAGS, GRE_SEQ)
+        } else if key == 11 {
+            setFlag(mut &p, P_IFLAGS, GRE_SEQ)
+        } else if key == 12 {
+            setFlag(mut &p, P_OFLAGS, GRE_SEQ)
+        } else if key == 13 {
+            setFlag(mut &p, P_IFLAGS, GRE_CSUM)
+            setFlag(mut &p, P_OFLAGS, GRE_CSUM)
+        } else if key == 14 {
+            setFlag(mut &p, P_IFLAGS, GRE_CSUM)
+        } else if key == 15 {
+            setFlag(mut &p, P_OFLAGS, GRE_CSUM)
+        } else if key == 16 {
+            p[P_FRAG] = 0
+            p[P_FRAG + 1] = 0
+        } else if key == 17 {
+            p[P_FRAG] = 0x40
+            p[P_FRAG + 1] = 0
+        } else if key == 18 || key == 20 {      // remote, local
+            v.next()
+            if compare_string_array.indexInStrings(&keywords, v.cur()) != ARG_ANY {
+                putBytes(mut &p, if key == 18 { P_DADDR } else { P_SADDR }, &utils.getAddr32(v.cur()))
+            }
+        } else if key == 21 {       // dev
+            v.next()
+            medium = v.cur().clone()
+            if len(medium) > 16 { medium = medium[0..16].clone() }
+        } else if key == 22 {       // ttl
+            v.next()
+            if compare_string_array.indexInStrings(&keywords, v.cur()) != ARG_INHERIT {
+                let u = utils.getUnsigned(v.cur(), "TTL")
+                if u > 255 { utils.invarg1To2(v.cur(), "TTL") }
+                p[P_TTL] = byte(u)
+            }
+        } else if key == 24 || key == 25 {      // tos, dsfield
+            v.next()
+            if compare_string_array.indexInStrings(&keywords, v.cur()) != ARG_INHERIT {
+                let u = rt_names.rtnlDsfieldA2n(v.cur())
+                if u < 0 { utils.invarg1To2(v.cur(), "TOS") }
+                p[P_TOS] = byte(u & 255)
+            } else {
+                p[P_TOS] = 1
+            }
+        } else {
+            if key == 26 { v.next() }   // name
+            if name0(&p) { utils.duparg2("name", v.cur()) }
+            setName(mut &p, v.cur())
+            if cmd == SIOCCHGTUNNEL && count == 0 {
+                var old = newParm()
+                if doGetIoctl(v.cur(), mut &old) != 0 { bb.xexit(1) }
+                p = old
+            }
+        }
+        count += 1
+        v.advance()
+    }
+    if p[P_PROTO] == 0 {
+        if p[0] == 'g' && p[1] == 'r' && p[2] == 'e' {
+            p[P_PROTO] = byte(IPPROTO_GRE)
+        } else if p[0] == 'i' && p[1] == 'p' && p[2] == 'i' && p[3] == 'p' {
+            p[P_PROTO] = byte(IPPROTO_IPIP)
+        } else if p[0] == 's' && p[1] == 'i' && p[2] == 't' {
+            p[P_PROTO] = byte(IPPROTO_IPV6)
+        }
+    }
+    let proto = int(p[P_PROTO])
+    if proto == IPPROTO_IPIP || proto == IPPROTO_IPV6 {
+        if libnetlink.get16(&p, P_IFLAGS) & GRE_KEY != 0 || libnetlink.get16(&p, P_OFLAGS) & GRE_KEY != 0 {
+            bb.errorMsgAndDie("keys are not allowed with ipip and sit")
+        }
+    }
+    if len(medium) > 0 { libnetlink.put32(mut &p, P_LINK, doIoctlGetIfindex(&medium)) }
+    if libnetlink.get32(&p, P_IKEY) == 0 && isMulticast(&p, P_DADDR) {
+        for i in 0..4 { p[P_IKEY + i] = p[P_DADDR + i] }
+        setFlag(mut &p, P_IFLAGS, GRE_KEY)
+    }
+    if libnetlink.get32(&p, P_OKEY) == 0 && isMulticast(&p, P_DADDR) {
+        for i in 0..4 { p[P_OKEY + i] = p[P_DADDR + i] }
+        setFlag(mut &p, P_OFLAGS, GRE_KEY)
+    }
+    if isMulticast(&p, P_DADDR) && libnetlink.get32(&p, P_SADDR) == 0 {
+        bb.errorMsgAndDie("broadcast tunnel requires a source address")
+    }
+    return p
+}
+
+fn strHas(s: &str, c: byte): bool {
+    for b in s.bytes() { if b == c { return true } }
+    return false
+}
+
+fn doAdd(cmd: int, v: mut &utils.Argv): int {
+    var p = parseArgs(mut &v, cmd)
+    if p[P_TTL] != 0 && p[P_FRAG] == 0 && p[P_FRAG + 1] == 0 {
+        bb.errorMsgAndDie("ttl != 0 and noptmudisc are incompatible")
+    }
+    let proto = int(p[P_PROTO])
+    if proto == IPPROTO_IPIP { return doAddIoctl(cmd, "tunl0", mut &p) }
+    if proto == IPPROTO_GRE { return doAddIoctl(cmd, "gre0", mut &p) }
+    if proto == IPPROTO_IPV6 { return doAddIoctl(cmd, "sit0", mut &p) }
+    bb.errorMsgAndDie("can't determine tunnel mode (ipip, gre or sit)")
+}
+
+fn doDel(v: mut &utils.Argv): int {
+    var p = parseArgs(mut &v, SIOCDELTUNNEL)
+    let proto = int(p[P_PROTO])
+    if proto == IPPROTO_IPIP { return doDelIoctl("tunl0", mut &p) }
+    if proto == IPPROTO_GRE { return doDelIoctl("gre0", mut &p) }
+    if proto == IPPROTO_IPV6 { return doDelIoctl("sit0", mut &p) }
+    let n = cName(&p, 0, 16)
+    return doDelIoctl(&n, mut &p)
+}
+
+fn ntoa(p: &[byte], at: int): str { return sys.inetNtop(sys.AF_INET, &p[at..at + 4]) }
+
+fn printTunnel(p: &[byte]) {
+    let proto = int(p[P_PROTO])
+    let mode = if proto == IPPROTO_IPIP { "ip" } else if proto == IPPROTO_GRE { "gre" } else if proto == IPPROTO_IPV6 { "ipv6" } else { "unknown" }
+    var o = cName(p, 0, 16) + ": " + mode + "/ip  remote "
+    o += if libnetlink.get32(p, P_DADDR) != 0 { ntoa(p, P_DADDR) } else { "any" }
+    o += "  local "
+    o += if libnetlink.get32(p, P_SADDR) != 0 { ntoa(p, P_SADDR) } else { "any" }
+    o += " "
+    bb.out(o)
+    o = ""
+    let link = libnetlink.getS32(p, P_LINK)
+    if link != 0 {
+        match doIoctlGetIfname(link) {
+            Some(n) { bb.out(" dev " + n + " ") }
+            None {}
+        }
+    }
+    let ttl = int(p[P_TTL])
+    if ttl != 0 { o += " ttl " + ttl.toStr() + " " } else { o += " ttl inherit " }
+    let tos = int(p[P_TOS])
+    if tos != 0 {
+        o += " tos"
+        if tos & 1 != 0 { o += " inherit" }
+        if tos & ~1 != 0 { o += (if tos & 1 != 0 { "/" } else { " " }) + rt_names.rtnlDsfieldN2a(tos & ~1) + " " }
+    }
+    if p[P_FRAG] & 0x40 == 0 { o += " nopmtudisc" }
+    let s3 = ntoa(p, P_IKEY)
+    let s4 = ntoa(p, P_OKEY)
+    let iflags = libnetlink.get16(p, P_IFLAGS)
+    let oflags = libnetlink.get16(p, P_OFLAGS)
+    if iflags & GRE_KEY != 0 && oflags & GRE_KEY != 0 && libnetlink.get32(p, P_OKEY) == libnetlink.get32(p, P_IKEY) {
+        o += " key " + s3
+    } else {
+        if iflags & GRE_KEY != 0 { o += " ikey " + s3 + " " }
+        if oflags & GRE_KEY != 0 { o += " okey " + s4 + " " }
+    }
+    let sl = utils.sl()
+    if iflags & GRE_SEQ != 0 { o += sl + "  Drop packets out of sequence.\n" }
+    if iflags & GRE_CSUM != 0 { o += sl + "  Checksum in received packet is required." }
+    if oflags & GRE_SEQ != 0 { o += sl + "  Sequence packets on output." }
+    if oflags & GRE_CSUM != 0 { o += sl + "  Checksum output packets." }
+    bb.out(o)
+}
+
+// sscanf(s, "%lu") over and over: how many unsigned numbers start s, up to max (a "%*d" between
+// the 7th and 8th).
+fn countNumbers(s: &str): int {
+    var i = 0
+    var n = 0
+    while n < 15 {
+        while i < len(s) && (s[i] == ' ' || (s[i] >= 9 && s[i] <= 13)) { i += 1 }
+        if i < len(s) && (s[i] == '+' || s[i] == '-') { i += 1 }
+        let st = i
+        while i < len(s) && s[i] >= '0' && s[i] <= '9' { i += 1 }
+        if i == st { break }
+        n += 1
+    }
+    // the 8th number is the %*d: not counted
+    return if n >= 8 { n - 1 } else { n }
+}
+
+fn doTunnelsList(p: &[byte]) {
+    var fp = match xio.fopenOrWarn("/proc/net/dev") {
+        Some(f) { f }
+        None { return }
+    }
+    // skip headers
+    fp.getlineNl()
+    fp.getlineNl()
+    let want = cName(p, 0, 16)
+    while true {
+        let line = match fp.getlineNl() {
+            Some(l) { l }
+            None { break }
+        }
+        var colon = -1
+        for i in 0..len(line) {
+            if line[i] == ':' {
+                colon = i
+                break
+            }
+        }
+        // sscanf(buf, "%s", name)
+        var name = ""
+        if colon >= 0 {
+            for c in line[0..colon].bytes() {
+                if c == ' ' || (c >= 9 && c <= 13) {
+                    if len(name) > 0 { break }
+                } else {
+                    name.addByte(c)
+                }
+            }
+        }
+        if colon < 0 || len(name) == 0 {
+            bb.errorMsg("wrong format of /proc/net/dev")
+            return
+        }
+        if countNumbers(line[colon + 1..]) != 14 { continue }
+        if name0(p) && want != name { continue }
+        let ty = doIoctlGetIftype(&name)
+        if ty == -1 {
+            bb.errorMsg("can't get type of [" + name + "]")
+            continue
+        }
+        if ty != ARPHRD_TUNNEL && ty != ARPHRD_IPGRE && ty != ARPHRD_SIT { continue }
+        var p1 = newParm()
+        if doGetIoctl(&name, mut &p1) != 0 { continue }
+        let link = libnetlink.getS32(p, P_LINK)
+        if link != 0 && libnetlink.getS32(&p1, P_LINK) != link { continue }
+        if name0(p) && cName(&p1, 0, 16) != want { continue }
+        if libnetlink.get32(p, P_DADDR) != 0 && libnetlink.get32(&p1, P_DADDR) != libnetlink.get32(p, P_DADDR) { continue }
+        if libnetlink.get32(p, P_SADDR) != 0 && libnetlink.get32(&p1, P_SADDR) != libnetlink.get32(p, P_SADDR) { continue }
+        if libnetlink.get32(p, P_IKEY) != 0 && libnetlink.get32(&p1, P_IKEY) != libnetlink.get32(p, P_IKEY) { continue }
+        printTunnel(&p1)
+        bb.out("\n")
+    }
+}
+
+fn doShow(v: mut &utils.Argv): int {
+    var p = parseArgs(mut &v, SIOCGETTUNNEL)
+    let proto = int(p[P_PROTO])
+    let nm = cName(&p, 0, 16)
+    var err = 0
+    if proto == IPPROTO_IPIP {
+        err = doGetIoctl(if name0(&p) { &nm } else { "tunl0" }, mut &p)
+    } else if proto == IPPROTO_GRE {
+        err = doGetIoctl(if name0(&p) { &nm } else { "gre0" }, mut &p)
+    } else if proto == IPPROTO_IPV6 {
+        err = doGetIoctl(if name0(&p) { &nm } else { "sit0" }, mut &p)
+    } else {
+        doTunnelsList(&p)
+        return 0
+    }
+    if err != 0 { return 255 }
+    printTunnel(&p)
+    bb.out("\n")
+    return 0
+}
+
+// do_iptunnel.
+pub fn doIptunnel(v: mut &utils.Argv): int {
+    let keywords = ["add", "change", "delete", "show", "list", "lst"]
+    if v.more() {
+        let key = compare_string_array.indexInSubstrings(&keywords, v.cur())
+        if key < 0 { utils.invarg1To2(v.cur(), &bb.applet()) }
+        v.advance()
+        if key == 0 { return doAdd(SIOCADDTUNNEL, mut &v) }
+        if key == 1 { return doAdd(SIOCCHGTUNNEL, mut &v) }
+        if key == 2 { return doDel(mut &v) }
+    }
+    return doShow(mut &v)
+}

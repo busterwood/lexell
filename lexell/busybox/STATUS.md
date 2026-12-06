@@ -93,14 +93,24 @@
 | hush | shell/hush.c | 391/409 (the 18 failures fail in the reference too, with the same output) | 163/163 | 45/45 |
 | id | coreutils/id.c | 4/4 | 53/53 |  |
 | ifconfig | networking/ifconfig.c | - | 77/77 | - |
+| ifdown | networking/ifupdown.c | - | (in ifup.sh) | - |
 | ifenslave | networking/ifenslave.c | - | 40/40 | - |
+| ifplugd | networking/ifplugd.c | - | 35/35 (veth pair; mount namespace with a tmpfs /run for the pidfile; -m mii/priv/wlan only on their error paths, a veth has none of them) | - |
+| ifup | networking/ifupdown.c | - | 89/89 (with ifdown; mount namespace with a tmpfs /run for the state file, stub run-parts/udhcpc in PATH) | - |
 | inetd | networking/inetd.c | - | 86/86 | - |
 | install | coreutils/install.c | n/a | 48/48 |  |
 | ionice | util-linux/ionice.c | - | 23/23 |  |
 | iostat | procps/iostat.c |  | 32/32 |  |
+| ip | networking/ip.c, networking/libiproute/*.c | - | 194/194 (ip.sh: addr, link, options) + the ip*.sh files below | - |
+| ipaddr | networking/ip.c | - | (in ip.sh) | - |
 | ipcalc | networking/ipcalc.c | n/a | 39/39 |  |
 | ipcrm | util-linux/ipcrm.c | - | 32/32 |  |
 | ipcs | util-linux/ipcs.c | - | 28/28 |  |
+| iplink | networking/ip.c | - | (in ip.sh; CAN parsing tested on a dummy device, no vcan) | - |
+| ipneigh | networking/ip.c | - | 31/31 | - |
+| iproute | networking/ip.c | - | 133/133 | - |
+| iprule | networking/ip.c | - | 49/49 | - |
+| iptunnel | networking/ip.c | - | 52/52 (sit only: the ipip and gre modules are not loaded, so only their error paths) | - |
 | join | coreutils/join.c | 11/11 | 48/48 |  |
 | kill | procps/kill.c |  | 54/54 |  |
 | killall | procps/kill.c |  | 38/38 |  |
@@ -238,6 +248,8 @@
 | top | procps/top.c |  | 37/37 | 15/15 (3 signal cases: TERM, HUP and INT restore the terminal and kill top) |
 | touch | coreutils/touch.c | 3/3 | 84/84 |  |
 | tr | coreutils/tr.c | 11/11 | 60/60 |  |
+| traceroute | networking/traceroute.c | - | 68/68 (with traceroute6; three namespaces with a router) | - |
+| traceroute6 | networking/traceroute.c | - | (shared with traceroute) | - |
 | tree | miscutils/tree.c | 4/4 | 45/45 |  |
 | true | coreutils/true.c | 2/2 | 1/1 | |
 | truncate | coreutils/truncate.c | n/a | 66/66 |  |
@@ -246,6 +258,7 @@
 | tty | coreutils/tty.c |  | 13/13 | 3/3 |
 | ttysize | miscutils/ttysize.c | - | 13/13, tmux 5/5 |  |
 | tunctl | networking/tunctl.c | - | 21/21 | - |
+| udhcpc | networking/udhcp/dhcpc.c, networking/udhcp/common.lxl | no upstream tests | 38/38 + 2 skipped (-b: the daemon outlives the case process group; -vv: the packet dump prints the random xid) | - |
 | udpsvd | networking/tcpsvd.c | no upstream tests | in tcpsvd cases |  |
 | uname | coreutils/uname.c |  | 27/27 |  |
 | unexpand | coreutils/expand.c | 24/24 |  |  |
