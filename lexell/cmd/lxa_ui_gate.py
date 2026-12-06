@@ -134,8 +134,8 @@ expect-text queued 1 · second prompt
 # The interrupted reply is not counted by the script, so it comes again.
 key enter
 expect-no-text queued 1
-expect-text then interrupt it.
 wait-idle 8000
+expect-text then interrupt it.
 type push it
 key enter
 expect-text asks to run bash

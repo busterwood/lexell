@@ -734,7 +734,7 @@ While anything runs, the screen shows that it is working and what it is doing.
 
 - **The activity line** is the bottom line of the screen, under the prompt box and the
   tasks area (section 7.12). In order:
-  - a Braille spinner (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`, the same frames as OpenCode's), in the agent's
+  - a Braille spinner (`⣾⣷⣯⣟⡿⢿⣻⣽`, 8-dot Braille with the empty dot moving clockwise), in the agent's
     colour
   - what is happening now, in a few words: "Thinking", "Reading lexell/lib/term.lxl",
     "Running `git status`", "Waiting for the model", "Retrying in 4 s (429)"
@@ -744,7 +744,7 @@ While anything runs, the screen shows that it is working and what it is doing.
 - **No pulse bar** (the user, 2026-12-04): a bar sweeping along the prompt box's edge
   read as part of the input area. The spinner at the bottom left, as in OpenCode, is the
   only animation.
-- **Animation costs nothing when idle.** The UI task runs a ~12 fps tick only while an
+- **Animation costs nothing when idle.** The UI task runs a 10 fps tick only while an
   agent is busy. Because only changed cells are written, a tick sends a few bytes. When
   everything is idle there is no timer and no wake-up.
 - **Stall warning:** if no bytes arrive from the model for 20 s, the activity line says
