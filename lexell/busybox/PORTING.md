@@ -55,6 +55,9 @@ Use the shared bench lock (`flock -s`) for every build and test run: other
 sessions benchmark on this machine. No `-O` is needed for tests. Build into
 your own scratch directory, never into the tree.
 
+For measured reference-vs-port performance, see
+[PERFORMANCE.md](PERFORMANCE.md) and `tests/bench.py`.
+
 ## libbb
 
 What exists (read the files; every pub function has a comment):

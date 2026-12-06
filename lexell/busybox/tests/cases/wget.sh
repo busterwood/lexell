@@ -3419,7 +3419,7 @@ waitudp() { for i in $(seq 200); do ss -lun 2>/dev/null | grep -q ":$1 " && retu
 norm() { sed -E 's/:[0-9]{5}\b/:PORT/g; s/:[0-9]{5}\)/:PORT)/g'; }
 norm_t() { sed -E 's/completed in [0-9]+ms/completed in Nms/'; }
 python3 http.srv.py 8080 normal & waitfor ready.8080
-bb wget http://127.0.0.1:8080/file?a=1&b=2; echo rc=$?; ls; head -1 req.log
+bb wget 'http://127.0.0.1:8080/file?a=1&b=2'; echo rc=$?; ls; head -1 req.log
 EOF_INNER
 unshare -rn bash t_inner.sh
 ## wget fragment is not sent [timeout=20]

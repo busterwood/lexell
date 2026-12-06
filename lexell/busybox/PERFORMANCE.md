@@ -74,9 +74,9 @@ closed them.
   ~3 instructions/byte) and the port is scalar (~221 instructions/byte).
   The scalar C fallback is ~64 instructions/byte, so there is also a
   compiler gap: x64gen does not yet fold 32-bit `(x >> n) | (x << (32-n))` in
-  the helper-call shape the hash module produces.  A compiler change is in
-  progress on `perf/rol32`; matching the reference needs a SHA-NI runtime
-  helper, not just a better scalar loop.
+  the helper-call shape the hash module produces.  A prototype on `perf/rol32`
+  folds the synthetic idiom but not yet the inlined helper; matching the
+  reference needs a SHA-NI runtime helper, not just a better scalar loop.
 - SHA-1 (6.3x) and MD5 (2.9x) have the same scalar-vs-hardware cause.
 - `gzip` (1.41x), `awk` (1.65x), `bc`/`dc` (~1.7x) and startup (1.59x) have
   not been profiled to root cause yet.  Absolute costs are small except for
