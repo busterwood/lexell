@@ -4839,7 +4839,8 @@ keys Enter
 wait
 ## vi stdin not tty
 $ printf 'one two three\nfour five six\nseven eight nine\n\nten eleven twelve\n  indented line\nlast one\n' > f
-run printf ':q\n' | bb vi f; echo rc=$?
+# Silence PTY echo so tmux's async DSR reply (^[[24;80R) to vi's ESC[6n does not race with clear-to-EOL / rc=1
+run stty -echo; printf ':q\n' | bb vi f; echo rc=$?
 sleep 0.3
 ## vi stdout not tty
 $ printf 'one two three\nfour five six\nseven eight nine\n\nten eleven twelve\n  indented line\nlast one\n' > f
