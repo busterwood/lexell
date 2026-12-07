@@ -38,6 +38,10 @@ DLLIMP uint32_t WINAPI GetActiveProcessorCount(uint16_t GroupNumber);
 DLLIMP void* WINAPI GetProcessHeap(void);
 DLLIMP void* WINAPI HeapAlloc(void* heap, uint32_t flags, size_t bytes);
 DLLIMP int WINAPI HeapFree(void* heap, uint32_t flags, void* mem);
+DLLIMP int WINAPI SetConsoleOutputCP(uint32_t cp);
+DLLIMP int WINAPI SetConsoleCP(uint32_t cp);
+DLLIMP int WINAPI PeekConsoleInputW(void* h, void* buf, uint32_t len, uint32_t* read);
+DLLIMP int WINAPI ReadConsoleInputW(void* h, void* buf, uint32_t len, uint32_t* read);
 
 static void* win_halloc(size_t n) { return HeapAlloc(GetProcessHeap(), 0, n ? n : 1); }
 static void win_hfree(void* p) { if (p) HeapFree(GetProcessHeap(), 0, p); }
@@ -797,6 +801,8 @@ void rt_init(int argc, char** argv) {
     rt_teb_base0 = rt_teb_base();
     rt_teb_limit0 = rt_teb_limit();
     AddVectoredExceptionHandler(1, (void*)rt_stack_veh);
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
     if (argc > 0 && argv) {
         rt_argc = argc;
         rt_argv = argv;
@@ -3474,9 +3480,162 @@ static void* rt_fd_any(int64_t fd) {       /* rt_write_fd writes to a file, a di
     if (fd < 0 || fd >= RT_MAXFD) return 0;
     return rt_fds[fd].h;
 }
+/* Non-blocking Windows console input buffer (fd 0 when STD_INPUT_HANDLE is a console):
+   PeekConsoleInputW + ReadConsoleInputW drains key/resize/focus/mouse records without blocking
+   the single cooperative-task thread, emits UTF-8 for UnicodeChars (including ConPTY VT streams),
+   and synthesizes VT escapes for non-Unicode virtual keys when running outside ConPTY. */
+#define RT_CON_CAP 4096
+static uint8_t rt_con_buf[RT_CON_CAP];
+static size_t rt_con_head, rt_con_tail;
+static uint16_t rt_con_hi;
+static volatile bool rt_con_resized;
+
+static size_t rt_con_avail(void) { return (rt_con_tail - rt_con_head) & (RT_CON_CAP - 1); }
+static size_t rt_con_free(void) { return RT_CON_CAP - 1 - rt_con_avail(); }
+static void rt_con_push(uint8_t b) {
+    if (rt_con_free() == 0) return;
+    rt_con_buf[rt_con_tail] = b;
+    rt_con_tail = (rt_con_tail + 1) & (RT_CON_CAP - 1);
+}
+static void rt_con_pushes(const char* s, size_t n) {
+    for (size_t i = 0; i < n; i++) rt_con_push((uint8_t)s[i]);
+}
+static void rt_con_push_cp(uint32_t cp) {
+    if (cp < 0x80) {
+        rt_con_push((uint8_t)cp);
+    } else if (cp < 0x800) {
+        rt_con_push((uint8_t)(0xc0 | (cp >> 6)));
+        rt_con_push((uint8_t)(0x80 | (cp & 0x3f)));
+    } else if (cp < 0x10000) {
+        rt_con_push((uint8_t)(0xe0 | (cp >> 12)));
+        rt_con_push((uint8_t)(0x80 | ((cp >> 6) & 0x3f)));
+        rt_con_push((uint8_t)(0x80 | (cp & 0x3f)));
+    } else {
+        rt_con_push((uint8_t)(0xf0 | (cp >> 18)));
+        rt_con_push((uint8_t)(0x80 | ((cp >> 12) & 0x3f)));
+        rt_con_push((uint8_t)(0x80 | ((cp >> 6) & 0x3f)));
+        rt_con_push((uint8_t)(0x80 | (cp & 0x3f)));
+    }
+}
+static void rt_con_push_mods_num(int mods) {
+    if (mods >= 10) rt_con_push((uint8_t)('0' + mods / 10));
+    rt_con_push((uint8_t)('0' + mods % 10));
+}
+static void rt_con_push_csi(int num, char fin, uint32_t cks, bool ss3) {
+    int mods = 1 + ((cks & 0x10) ? 1 : 0) + ((cks & 0x03) ? 2 : 0) + ((cks & 0x0C) ? 4 : 0);
+    rt_con_push(0x1b);
+    if (ss3 && mods == 1) { rt_con_push('O'); rt_con_push((uint8_t)fin); return; }
+    rt_con_push('[');
+    if (num > 0) rt_con_push_mods_num(num);
+    if (mods > 1) {
+        rt_con_push(num > 0 ? ';' : '1');
+        if (num == 0) rt_con_push(';');
+        rt_con_push_mods_num(mods);
+    }
+    rt_con_push((uint8_t)fin);
+}
+static void rt_con_vk(uint16_t vk, uint32_t cks) {
+    bool alt = (cks & 0x03) != 0;
+    bool shift = (cks & 0x10) != 0;
+    switch (vk) {
+    case 0x26: rt_con_push_csi(0, 'A', cks, false); break;
+    case 0x28: rt_con_push_csi(0, 'B', cks, false); break;
+    case 0x27: rt_con_push_csi(0, 'C', cks, false); break;
+    case 0x25: rt_con_push_csi(0, 'D', cks, false); break;
+    case 0x24: rt_con_push_csi(0, 'H', cks, false); break;
+    case 0x23: rt_con_push_csi(0, 'F', cks, false); break;
+    case 0x21: rt_con_push_csi(5, '~', cks, false); break;
+    case 0x22: rt_con_push_csi(6, '~', cks, false); break;
+    case 0x2D: rt_con_push_csi(2, '~', cks, false); break;
+    case 0x2E: rt_con_push_csi(3, '~', cks, false); break;
+    case 0x70: rt_con_push_csi(0, 'P', cks, true); break;
+    case 0x71: rt_con_push_csi(0, 'Q', cks, true); break;
+    case 0x72: rt_con_push_csi(0, 'R', cks, true); break;
+    case 0x73: rt_con_push_csi(0, 'S', cks, true); break;
+    case 0x74: rt_con_push_csi(15, '~', cks, false); break;
+    case 0x75: rt_con_push_csi(17, '~', cks, false); break;
+    case 0x76: rt_con_push_csi(18, '~', cks, false); break;
+    case 0x77: rt_con_push_csi(19, '~', cks, false); break;
+    case 0x78: rt_con_push_csi(20, '~', cks, false); break;
+    case 0x79: rt_con_push_csi(21, '~', cks, false); break;
+    case 0x7A: rt_con_push_csi(23, '~', cks, false); break;
+    case 0x7B: rt_con_push_csi(24, '~', cks, false); break;
+    case 0x08: if (alt) rt_con_push(0x1b); rt_con_push(0x7f); break;
+    case 0x09:
+        if (shift) rt_con_pushes("\x1b[Z", 3);
+        else { if (alt) rt_con_push(0x1b); rt_con_push('\t'); }
+        break;
+    case 0x0D: if (alt) rt_con_push(0x1b); rt_con_push('\r'); break;
+    case 0x1B: rt_con_push(0x1b); break;
+    default: break;
+    }
+}
+static void rt_con_pump(void* h) {
+    uint8_t recs[64 * 20];
+    while (rt_con_free() >= 32) {
+        uint32_t avail = 0;
+        if (!PeekConsoleInputW(h, recs, 64, &avail) || avail == 0) break;
+        uint32_t cap = (uint32_t)(rt_con_free() / 16);
+        if (cap == 0) break;
+        if (cap > 64) cap = 64;
+        uint32_t got = 0;
+        if (!ReadConsoleInputW(h, recs, cap, &got) || got == 0) break;
+        for (uint32_t i = 0; i < got; i++) {
+            const uint8_t* rec = recs + i * 20;
+            uint16_t et = 0;
+            memcpy(&et, rec, 2);
+            if (et == 0x0004) { rt_con_resized = true; continue; }
+            if (et != 0x0001) continue;
+            int32_t down = 0;
+            uint16_t rep = 0, vk = 0, uc = 0;
+            uint32_t cks = 0;
+            memcpy(&down, rec + 4, 4);
+            if (!down) continue;
+            memcpy(&rep, rec + 8, 2);
+            memcpy(&vk, rec + 10, 2);
+            memcpy(&uc, rec + 14, 2);
+            memcpy(&cks, rec + 16, 4);
+            int nrep = rep == 0 ? 1 : (rep > 16 ? 16 : (int)rep);
+            for (int r = 0; r < nrep && rt_con_free() >= 16; r++) {
+                if (uc != 0) {
+                    if (uc >= 0xD800 && uc <= 0xDBFF) { rt_con_hi = uc; continue; }
+                    uint32_t cp = uc;
+                    if (uc >= 0xDC00 && uc <= 0xDFFF && rt_con_hi) {
+                        cp = 0x10000u + (((uint32_t)(rt_con_hi - 0xD800u) << 10) | (uint32_t)(uc - 0xDC00u));
+                    }
+                    rt_con_hi = 0;
+                    rt_con_push_cp(cp);
+                } else {
+                    rt_con_hi = 0;
+                    rt_con_vk(vk, cks);
+                }
+            }
+        }
+    }
+}
+static size_t rt_con_take(void* dst, size_t n) {
+    uint8_t* out = (uint8_t*)dst;
+    size_t k = 0;
+    while (k < n && rt_con_head != rt_con_tail) {
+        out[k++] = rt_con_buf[rt_con_head];
+        rt_con_head = (rt_con_head + 1) & (RT_CON_CAP - 1);
+    }
+    return k;
+}
+
 int64_t lxl_read(int64_t fd, void* b, int64_t n) {
     void* h = fd == 0 ? GetStdHandle(STD_INPUT_HANDLE) : rt_fdh(fd);   /* 0: standard input */
-    if (!h) { rt_errno = 9; return -9; }
+    if (!h || h == INVALID_HANDLE) { rt_errno = 9; return -9; }
+    if (fd == 0 && n > 0) {
+        uint32_t cm = 0;
+        if (GetConsoleMode(h, &cm)) {
+            for (;;) {
+                rt_con_pump(h);
+                if (rt_con_avail() > 0) return (int64_t)rt_con_take(b, (size_t)n);
+                WaitForSingleObject(h, 50);
+            }
+        }
+    }
     uint32_t got = 0;
     if (!ReadFile(h, b, (uint32_t)(n > 0x40000000 ? 0x40000000 : n), &got, 0)) {
         uint32_t e = GetLastError();
@@ -4565,17 +4724,27 @@ int64_t lxllib_proc_start_time(int64_t pid) {
     return (int64_t)(ct ? (ct & 0x7fffffffffffffffULL) : 1);
 }
 void lxllib_proc_nap(int64_t ms) { Sleep(ms > 0 ? (uint32_t)ms : 0); }
-/* lib/udp.lxl and lib/net.lxl wait on a descriptor: a socket parks on select as net's own waits
-   do (0 ready, 1 cancelled, 3 the deadline); a pipe has nothing to select on here, so it polls
-   with the sleep. */
+static int rt_fd_ready(int64_t fd, int events);
+/* lib/udp.lxl, lib/net.lxl and lib/term.lxl wait on a descriptor: a socket parks on select as
+   net's own waits do (0 ready, 1 cancelled, 3 the deadline); console stdin and pipes poll via
+   PeekConsoleInputW / PeekNamedPipe so reads never block the cooperative scheduler. */
 int64_t lxllib_fd_wait(int64_t fd, int64_t dir, int64_t ms, bool cancellable, const char* w) {
     if (cancellable && rt_cur->cancelled) return 1;
     int64_t at = ms >= 0 ? rt_after(ms) : RT_NEVER;
     if (fd >= 0 && fd < RT_MAXFD && rt_fds[fd].kind == RT_FD_SOCK)
         return rt_sock_wait(fd, (int)dir, at, cancellable, w);
-    if (ms > 0) { int r = lxllib_task_sleep(ms, w); return r ? r : 3; }
-    int r = lxllib_task_sleep(1, w);                 /* a pipe: poll, the loop rechecks */
-    return r ? r : 0;
+    int want = dir == 0 ? 1 : 4;
+    for (;;) {
+        if (cancellable && rt_cur->cancelled) return 1;
+        if (rt_expired()) return 3;
+        if (rt_fd_ready(fd, want)) return 0;
+        if (ms == 0 || (at != RT_NEVER && rt_mono() >= at)) return 3;
+        int64_t wake = rt_after(5);
+        if (at != RT_NEVER && at < wake) wake = at;
+        int r = rt_park_until(cancellable, wake, w);
+        if (r == 1) return 1;
+        if (r == 3 && rt_expired()) return 3;
+    }
 }
 
 int64_t lxllib_proc_write(int64_t fd, const void* b, int64_t n) { return lxllib_write(fd, b, n); }
@@ -4716,7 +4885,10 @@ static int rt_sig_take(int64_t mask) {
         rt_sig_pending &= ~(1 << (sg - 1));
         return sg;
     }
-    if ((mask & ((int64_t)1 << (28 - 1))) && rt_winch_changed()) return 28;
+    if ((mask & ((int64_t)1 << (28 - 1))) && (rt_con_resized || rt_winch_changed())) {
+        rt_con_resized = false;
+        return 28;
+    }
     return 0;
 }
 int64_t lxllib_sig_wait(int64_t mask, const char* w) {
@@ -4799,6 +4971,24 @@ void lxllib_sig_prepare_exec(void) {}
 /* io.poll: the descriptors of the poll set, the console signals of the inbox's mask, and the
    time, without a signalfd (the console handler records and the wait samples). */
 static int rt_fd_ready(int64_t fd, int events) {
+    if (fd == 0) {
+        void* h = GetStdHandle(STD_INPUT_HANDLE);
+        if (!h || h == INVALID_HANDLE) return 32;
+        uint32_t cm = 0;
+        if (GetConsoleMode(h, &cm)) {
+            if (events & 1) { rt_con_pump(h); return rt_con_avail() > 0 ? 1 : 0; }
+            return (events & 4) ? 4 : 0;
+        }
+        if (events & 1) {
+            uint32_t avail = 0;
+            if (PeekNamedPipe(h, 0, 0, 0, &avail, 0)) return avail > 0 ? 1 : 0;
+            uint32_t e = GetLastError();
+            if (e == 109 || e == 233) return 16;           /* ERROR_BROKEN_PIPE / NOT_CONNECTED */
+            return 1;                                      /* file or NUL: ready */
+        }
+        return events & 4;
+    }
+    if (fd == 1 || fd == 2) return events & 4;
     if (fd < 0 || fd >= RT_MAXFD || !rt_fds[fd].h) return 32;          /* POLLNVAL */
     if (rt_fds[fd].kind == RT_FD_SOCK) {
         rt_fdset rd, wr, ex;
@@ -5116,16 +5306,22 @@ void setpwent(void) {}
 void endpwent(void) {}
 
 /* ---- the terminal in raw mode (lib/term.lxl): a termios is laid out as glibc's, its flags
-   applied to the console's input mode */
+   applied to the console's input and output modes */
 #define RT_TTY_LFLAG 12
 #define RT_ICANON 0x0002
 #define RT_ECHO 0x0008
+#define RT_ENABLE_PROCESSED_INPUT_W        0x0001
+#define RT_ENABLE_LINE_INPUT_W             0x0002
+#define RT_ENABLE_ECHO_INPUT_W             0x0004
+#define RT_ENABLE_WINDOW_INPUT_W           0x0008
+#define RT_ENABLE_QUICK_EDIT_MODE_W        0x0040
+#define RT_ENABLE_EXTENDED_FLAGS_W         0x0080
 #define RT_ENABLE_VIRTUAL_TERMINAL_INPUT_W 0x0200
-#define RT_ENABLE_PROCESSED_INPUT_W 0x0001
-#define RT_ENABLE_LINE_INPUT_W 0x0002
-#define RT_ENABLE_ECHO_INPUT_W 0x0004
-static int rt_tty_saved;
-static uint32_t rt_tty_mode;
+#define RT_ENABLE_PROCESSED_OUTPUT_W       0x0001
+#define RT_ENABLE_VIRTUAL_TERMINAL_OUT_W   0x0004
+#define RT_DISABLE_NL_AUTO_RETURN_W        0x0008
+static int rt_tty_saved, rt_tty_out_saved;
+static uint32_t rt_tty_mode, rt_tty_out_mode;
 int tcgetattr(int fd, uint8_t* t) {
     (void)fd;
     if (!t) return -1;
@@ -5138,17 +5334,33 @@ int tcsetattr(int fd, int how, const uint8_t* t) {
     (void)fd; (void)how;
     if (!t) return -1;
     void* h = GetStdHandle(STD_INPUT_HANDLE);
+    void* ho = GetStdHandle(STD_OUTPUT_HANDLE);
     uint32_t lflag = 0;
     memcpy(&lflag, t + RT_TTY_LFLAG, 4);
-    if (!rt_tty_saved) { GetConsoleMode(h, &rt_tty_mode); rt_tty_saved = 1; }
-    uint32_t mode = rt_tty_mode;
+    if (!rt_tty_saved && h && h != INVALID_HANDLE && GetConsoleMode(h, &rt_tty_mode)) rt_tty_saved = 1;
+    if (!rt_tty_out_saved && ho && ho != INVALID_HANDLE && GetConsoleMode(ho, &rt_tty_out_mode)) rt_tty_out_saved = 1;
     if ((lflag & RT_ICANON) == 0) {
-        mode &= ~(RT_ENABLE_LINE_INPUT_W | RT_ENABLE_ECHO_INPUT_W | RT_ENABLE_PROCESSED_INPUT_W);
-        mode |= RT_ENABLE_VIRTUAL_TERMINAL_INPUT_W;
+        SetConsoleOutputCP(CP_UTF8);
+        SetConsoleCP(CP_UTF8);
+        if (rt_tty_saved) {
+            uint32_t mode = (rt_tty_mode & ~(RT_ENABLE_LINE_INPUT_W | RT_ENABLE_ECHO_INPUT_W | RT_ENABLE_PROCESSED_INPUT_W | RT_ENABLE_QUICK_EDIT_MODE_W))
+                            | RT_ENABLE_VIRTUAL_TERMINAL_INPUT_W | RT_ENABLE_WINDOW_INPUT_W | RT_ENABLE_EXTENDED_FLAGS_W;
+            if (!SetConsoleMode(h, mode)) {
+                mode = (rt_tty_mode & ~(RT_ENABLE_LINE_INPUT_W | RT_ENABLE_ECHO_INPUT_W | RT_ENABLE_PROCESSED_INPUT_W))
+                       | RT_ENABLE_VIRTUAL_TERMINAL_INPUT_W;
+                SetConsoleMode(h, mode);
+            }
+        }
+        if (rt_tty_out_saved) {
+            uint32_t om = rt_tty_out_mode | RT_ENABLE_PROCESSED_OUTPUT_W | RT_ENABLE_VIRTUAL_TERMINAL_OUT_W | RT_DISABLE_NL_AUTO_RETURN_W;
+            if (!SetConsoleMode(ho, om)) {
+                SetConsoleMode(ho, rt_tty_out_mode | RT_ENABLE_PROCESSED_OUTPUT_W | RT_ENABLE_VIRTUAL_TERMINAL_OUT_W);
+            }
+        }
     } else {
-        mode = rt_tty_mode;
+        if (rt_tty_saved) SetConsoleMode(h, rt_tty_mode);
+        if (rt_tty_out_saved) SetConsoleMode(ho, rt_tty_out_mode);
     }
-    if (h && h != INVALID_HANDLE) SetConsoleMode(h, mode);
     return 0;
 }
 void cfmakeraw(uint8_t* t) {
@@ -5239,14 +5451,14 @@ ZSTDFN(uint64_t, ZSTD_getDictID_fromFrame, (const void* src, int64_t n), (src, n
 ZSTDFN(uint32_t, ZDICT_getDictID, (const void* d, int64_t n), (d, n), 0)
 ZSTDFN(uint32_t, ZDICT_isError, (uint64_t c), (c), 1)
 
-/* ioctl: the terminal size only (lib/term.lxl), as rt.h's lxllib_term_cols gives it */
+/* ioctl: the terminal size only (lib/term.lxl), using the actual console window size */
 int ioctl(int fd, uint64_t req, void* arg) {
     (void)fd;
     if (req == 0x5413 && arg) {                      /* TIOCGWINSZ */
-        uint16_t w[4] = {0, 0, 0, 0};
-        int64_t cols = lxllib_term_cols(1);
-        if (cols <= 0) cols = 80;
-        w[0] = 24; w[1] = (uint16_t)cols;
+        int cols = 0, rows = 0;
+        rt_winch_size(&cols, &rows);
+        if (cols <= 0 || rows <= 0) { rt_errno = 25; return -1; }
+        uint16_t w[4] = {(uint16_t)rows, (uint16_t)cols, 0, 0};
         memcpy(arg, w, sizeof w);
         return 0;
     }
@@ -5257,13 +5469,8 @@ int ioctl(int fd, uint64_t req, void* arg) {
 /* raw read/write on a descriptor (lib/term.lxl's escapes): the runtime's own descriptor table */
 int64_t write(int fd, const void* b, int64_t n) { return lxllib_write(fd, b, n); }
 int64_t read(int fd, void* b, int64_t n) {
-    if (fd == 0) {
-        void* h = GetStdHandle(STD_INPUT_HANDLE);
-        uint32_t got = 0;
-        if (!h || h == INVALID_HANDLE || !ReadFile(h, b, (uint32_t)n, &got, 0)) return -1;
-        return (int64_t)got;
-    }
-    return lxl_read(fd, b, n);
+    int64_t r = lxl_read(fd, b, n);
+    return r < 0 ? -1 : r;
 }
 
 /* inotify (lib/fs.lxl's watch): no directory notifications yet, so a watch cannot be made */
