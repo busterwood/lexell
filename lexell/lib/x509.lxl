@@ -1,0 +1,1680 @@
+// x509: pure-Lexell X.509 certificate parser, private key parser (PKCS#1,
+// SEC1, PKCS#8), RFC 5280 chain validator, RFC 6125 hostname/IP matcher,
+// name constraints, and OS trust store loader (Linux bundles + Win32 store).
+
+import "asn1" as a1
+import "crypto_hash" as ch
+import "crypto_rsa" as cr
+import "crypto_ecc" as ecc
+import "fs"
+import "io"
+import "os"
+import "strings"
+import "time"
+
+extern "c" fn winRootCerts(dst: mut &[byte], cap: int): int as "lxllib_win_root_certs"
+
+// ---------------------------------------------------------------- Constants & Keys
+
+pub const KU_DIGITAL_SIGNATURE = 1 << 0
+pub const KU_CONTENT_COMMITMENT = 1 << 1
+pub const KU_KEY_ENCIPHERMENT = 1 << 2
+pub const KU_DATA_ENCIPHERMENT = 1 << 3
+pub const KU_KEY_AGREEMENT = 1 << 4
+pub const KU_KEY_CERT_SIGN = 1 << 5
+pub const KU_CRL_SIGN = 1 << 6
+
+pub const EKU_ANY = 0
+pub const EKU_SERVER_AUTH = 1
+pub const EKU_CLIENT_AUTH = 2
+pub const EKU_CODE_SIGNING = 3
+pub const EKU_EMAIL_PROTECTION = 4
+pub const EKU_TIME_STAMPING = 5
+pub const EKU_OCSP_SIGNING = 6
+
+pub type SigAlg = value closed {
+    UnknownSig
+    Md5WithRsa
+    Sha1WithRsa
+    Sha256WithRsa
+    Sha384WithRsa
+    Sha512WithRsa
+    Sha256WithRsaPss
+    Sha384WithRsaPss
+    Sha512WithRsaPss
+    EcdsaWithSha1
+    EcdsaWithSha256
+    EcdsaWithSha384
+    EcdsaWithSha512
+    PureEd25519
+}
+
+pub fn (s: SigAlg) eq(o: SigAlg): bool { return s.tag() == o.tag() }
+
+fn (s: SigAlg) tag(): int {
+    return match s {
+        SigAlg.UnknownSig { 0 }
+        SigAlg.Md5WithRsa { 1 }
+        SigAlg.Sha1WithRsa { 2 }
+        SigAlg.Sha256WithRsa { 3 }
+        SigAlg.Sha384WithRsa { 4 }
+        SigAlg.Sha512WithRsa { 5 }
+        SigAlg.Sha256WithRsaPss { 6 }
+        SigAlg.Sha384WithRsaPss { 7 }
+        SigAlg.Sha512WithRsaPss { 8 }
+        SigAlg.EcdsaWithSha1 { 9 }
+        SigAlg.EcdsaWithSha256 { 10 }
+        SigAlg.EcdsaWithSha384 { 11 }
+        SigAlg.EcdsaWithSha512 { 12 }
+        SigAlg.PureEd25519 { 13 }
+    }
+}
+
+pub type PublicKey = closed {
+    Rsa(cr.RsaPublicKey)
+    Ecdsa(ecc.EcCurve, []byte)
+    Ed25519([]byte)
+    Unknown
+}
+
+pub type PrivateKey = closed {
+    Rsa(cr.RsaPrivateKey)
+    Ecdsa(ecc.EcCurve, []byte, []byte)
+    Ed25519([]byte, []byte)
+}
+
+pub type IpNet = record {
+    pub ip: []byte
+    pub mask: []byte
+}
+
+pub type Certificate = record {
+    pub raw: []byte
+    pub rawTbs: []byte
+    pub rawIssuer: []byte
+    pub rawSubject: []byte
+    pub rawSpki: []byte
+    pub version: int
+    pub serial: []byte
+    pub sigAlg: SigAlg
+    pub signature: []byte
+    pub subjectCn: str
+    pub issuerCn: str
+    pub notBefore: int
+    pub notAfter: int
+    pub publicKey: PublicKey
+    pub hasKeyUsage: bool
+    pub keyUsage: int
+    pub basicConstraintsValid: bool
+    pub isCa: bool
+    pub maxPathLen: int
+    pub hasSan: bool
+    pub dnsNames: []str
+    pub ipAddrs: [][]byte
+    pub emailAddrs: []str
+    pub uris: []str
+    pub extKeyUsage: []int
+    pub hasUnknownEku: bool
+    pub subjectKeyId: []byte
+    pub authorityKeyId: []byte
+    pub hasNameConstraints: bool
+    pub permittedDns: []str
+    pub excludedDns: []str
+    pub permittedIps: []IpNet
+    pub excludedIps: []IpNet
+    pub unhandledCriticalExt: bool
+}
+
+fn cloneByteArrays(xs: &[[]byte]): [][]byte {
+    var out: [][]byte = []
+    for x in xs { append(mut &out, cloneBytes(x)) }
+    return out
+}
+
+fn cloneStrs(xs: &[str]): []str {
+    var out: []str = []
+    for x in xs { append(mut &out, x.clone()) }
+    return out
+}
+
+fn cloneInts(xs: &[int]): []int {
+    var out = array(len(xs), 0)
+    for i in 0..len(xs) { out[i] = xs[i] }
+    return out
+}
+
+fn cloneIpNets(xs: &[IpNet]): []IpNet {
+    var out: []IpNet = []
+    for n in xs { append(mut &out, IpNet{ip: cloneBytes(&n.ip), mask: cloneBytes(&n.mask)}) }
+    return out
+}
+
+pub fn (k: &PublicKey) clone(): PublicKey {
+    return match k {
+        PublicKey.Rsa(rk) { PublicKey.Rsa(rk.clone()) }
+        PublicKey.Ecdsa(c, pt) { PublicKey.Ecdsa(c, cloneBytes(pt)) }
+        PublicKey.Ed25519(ed) { PublicKey.Ed25519(cloneBytes(ed)) }
+        PublicKey.Unknown { PublicKey.Unknown }
+    }
+}
+
+pub fn (k: &PrivateKey) clone(): PrivateKey {
+    return match k {
+        PrivateKey.Rsa(rk) { PrivateKey.Rsa(rk.clone()) }
+        PrivateKey.Ecdsa(c, s, pt) {
+            PrivateKey.Ecdsa(c, cloneBytes(s), cloneBytes(pt))
+        }
+        PrivateKey.Ed25519(sd, pk) {
+            PrivateKey.Ed25519(cloneBytes(sd), cloneBytes(pk))
+        }
+    }
+}
+
+pub fn (c: &Certificate) clone(): Certificate {
+    return Certificate{
+        raw: cloneBytes(&c.raw),
+        rawTbs: cloneBytes(&c.rawTbs),
+        rawIssuer: cloneBytes(&c.rawIssuer),
+        rawSubject: cloneBytes(&c.rawSubject),
+        rawSpki: cloneBytes(&c.rawSpki),
+        version: c.version,
+        serial: cloneBytes(&c.serial),
+        sigAlg: c.sigAlg,
+        signature: cloneBytes(&c.signature),
+        subjectCn: c.subjectCn.clone(),
+        issuerCn: c.issuerCn.clone(),
+        notBefore: c.notBefore,
+        notAfter: c.notAfter,
+        publicKey: c.publicKey.clone(),
+        hasKeyUsage: c.hasKeyUsage,
+        keyUsage: c.keyUsage,
+        basicConstraintsValid: c.basicConstraintsValid,
+        isCa: c.isCa,
+        maxPathLen: c.maxPathLen,
+        hasSan: c.hasSan,
+        dnsNames: cloneStrs(&c.dnsNames),
+        ipAddrs: cloneByteArrays(&c.ipAddrs),
+        emailAddrs: cloneStrs(&c.emailAddrs),
+        uris: cloneStrs(&c.uris),
+        extKeyUsage: cloneInts(&c.extKeyUsage),
+        hasUnknownEku: c.hasUnknownEku,
+        subjectKeyId: cloneBytes(&c.subjectKeyId),
+        authorityKeyId: cloneBytes(&c.authorityKeyId),
+        hasNameConstraints: c.hasNameConstraints,
+        permittedDns: cloneStrs(&c.permittedDns),
+        excludedDns: cloneStrs(&c.excludedDns),
+        permittedIps: cloneIpNets(&c.permittedIps),
+        excludedIps: cloneIpNets(&c.excludedIps),
+        unhandledCriticalExt: c.unhandledCriticalExt,
+    }
+}
+
+fn cloneBytes(b: &[byte]): []byte {
+    var out = array(len(b), byte(0))
+    for i in 0..len(b) { out[i] = b[i] }
+    return out
+}
+
+fn bytesEq(a: &[byte], b: &[byte]): bool {
+    if len(a) != len(b) { return false }
+    for i in 0..len(a) {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+fn asciiLower(s: &str): str {
+    var out = array(len(s), byte(0))
+    var changed = false
+    for i in 0..len(s) {
+        let c = int(s[i])
+        if c >= 65 && c <= 90 {
+            out[i] = byte(c + 32)
+            changed = true
+        } else {
+            out[i] = s[i]
+        }
+    }
+    if !changed { return s.clone() }
+    return strFromBytes(&out)
+}
+
+fn isIA5(b: &[byte]): bool {
+    for x in b {
+        if int(x) >= 128 { return false }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------- OID Tables
+
+fn ecCurveFromOid(o: &a1.Oid): Option[ecc.EcCurve] {
+    if o.eqInts(&[1, 2, 840, 10045, 3, 1, 7]) { return Some(ecc.EcCurve.P256) }
+    if o.eqInts(&[1, 3, 132, 0, 34]) { return Some(ecc.EcCurve.P384) }
+    if o.eqInts(&[1, 3, 132, 0, 35]) { return Some(ecc.EcCurve.P521) }
+    return None
+}
+
+fn ekuFromOid(o: &a1.Oid): Option[int] {
+    if o.eqInts(&[2, 5, 29, 37, 0]) { return Some(EKU_ANY) }
+    if o.eqInts(&[1, 3, 6, 1, 5, 5, 7, 3, 1]) { return Some(EKU_SERVER_AUTH) }
+    if o.eqInts(&[1, 3, 6, 1, 5, 5, 7, 3, 2]) { return Some(EKU_CLIENT_AUTH) }
+    if o.eqInts(&[1, 3, 6, 1, 5, 5, 7, 3, 3]) { return Some(EKU_CODE_SIGNING) }
+    if o.eqInts(&[1, 3, 6, 1, 5, 5, 7, 3, 4]) { return Some(EKU_EMAIL_PROTECTION) }
+    if o.eqInts(&[1, 3, 6, 1, 5, 5, 7, 3, 8]) { return Some(EKU_TIME_STAMPING) }
+    if o.eqInts(&[1, 3, 6, 1, 5, 5, 7, 3, 9]) { return Some(EKU_OCSP_SIGNING) }
+    return None
+}
+
+fn hashOidMatches(o: &a1.Oid, want: &[int]): bool { return o.eqInts(want) }
+
+fn sigAlgFromAiBytes(rawSeqBody: &[byte]): SigAlg {
+    var r = a1.newDerReader(rawSeqBody)
+    let oid = match r.readOid() {
+        Ok(o) { o }
+        Err(_) { return SigAlg.UnknownSig }
+    }
+    var hasParams = !r.empty()
+    var paramsEl = a1.DerElem{tag: 0, full: [], value: []}
+    if hasParams {
+        paramsEl = match r.readElement() {
+            Ok(el) { el }
+            Err(_) { return SigAlg.UnknownSig }
+        }
+        if !r.empty() { return SigAlg.UnknownSig }
+    }
+    // Ed25519 MUST omit parameters (RFC 8410)
+    if oid.eqInts(&[1, 3, 101, 112]) {
+        if hasParams { return SigAlg.UnknownSig }
+        return SigAlg.PureEd25519
+    }
+    // RSA PKCS#1 v1.5: parameters must be NULL or omitted
+    let rsaParamsOk = !hasParams || (paramsEl.tag == a1.TAG_NULL && len(paramsEl.value) == 0)
+    if rsaParamsOk {
+        if oid.eqInts(&[1, 2, 840, 113549, 1, 1, 4]) { return SigAlg.Md5WithRsa }
+        if oid.eqInts(&[1, 2, 840, 113549, 1, 1, 5]) || oid.eqInts(&[1, 3, 14, 3, 2, 29]) {
+            return SigAlg.Sha1WithRsa
+        }
+        if oid.eqInts(&[1, 2, 840, 113549, 1, 1, 11]) { return SigAlg.Sha256WithRsa }
+        if oid.eqInts(&[1, 2, 840, 113549, 1, 1, 12]) { return SigAlg.Sha384WithRsa }
+        if oid.eqInts(&[1, 2, 840, 113549, 1, 1, 13]) { return SigAlg.Sha512WithRsa }
+    }
+    // ECDSA: RFC 5758 requires parameters to be omitted
+    if !hasParams {
+        if oid.eqInts(&[1, 2, 840, 10045, 4, 1]) { return SigAlg.EcdsaWithSha1 }
+        if oid.eqInts(&[1, 2, 840, 10045, 4, 3, 2]) { return SigAlg.EcdsaWithSha256 }
+        if oid.eqInts(&[1, 2, 840, 10045, 4, 3, 3]) { return SigAlg.EcdsaWithSha384 }
+        if oid.eqInts(&[1, 2, 840, 10045, 4, 3, 4]) { return SigAlg.EcdsaWithSha512 }
+    }
+
+    // RSASSA-PSS (1.2.840.113549.1.1.10)
+    if oid.eqInts(&[1, 2, 840, 113549, 1, 1, 10]) && hasParams && paramsEl.tag == a1.TAG_SEQUENCE {
+        return parseRsaPssParams(&paramsEl.value)
+    }
+    return SigAlg.UnknownSig
+}
+
+fn parseAlgIdHashOid(seqBody: &[byte]): Option[a1.Oid] {
+    var r = a1.newDerReader(seqBody)
+    let o = match r.readOid() { Ok(v) { v }; Err(_) { return None } }
+    if !r.empty() {
+        let nullRes = r.readNull()
+        if nullRes.isErr() || !r.empty() { return None }
+    }
+    return Some(o)
+}
+
+fn parseRsaPssParamsInner(body: &[byte]): Result[SigAlg, str] {
+    var r = a1.newDerReader(body)
+    let hashCtx = try r.readTagged(a1.ctxTag(0, true))
+    var hr = a1.newDerReader(&hashCtx)
+    let hashAi = try hr.readTagged(a1.TAG_SEQUENCE)
+    if !hr.empty() { return Err("pss") }
+    let hashOid = match parseAlgIdHashOid(&hashAi) {
+        Some(v) { v }
+        None { return Err("pss") }
+    }
+
+    let mgfCtx = try r.readTagged(a1.ctxTag(1, true))
+    var mr = a1.newDerReader(&mgfCtx)
+    let mgfAi = try mr.readTagged(a1.TAG_SEQUENCE)
+    if !mr.empty() { return Err("pss") }
+    var mar = a1.newDerReader(&mgfAi)
+    let mgfOid = try mar.readOid()
+    if !mgfOid.eqInts(&[1, 2, 840, 113549, 1, 1, 8]) { return Err("pss") }
+    let mgfHashAi = try mar.readTagged(a1.TAG_SEQUENCE)
+    if !mar.empty() { return Err("pss") }
+    let mgfHashOid = match parseAlgIdHashOid(&mgfHashAi) {
+        Some(v) { v }
+        None { return Err("pss") }
+    }
+    if !mgfHashOid.eq(&hashOid) { return Err("pss") }
+
+    let saltCtx = try r.readTagged(a1.ctxTag(2, true))
+    var sr = a1.newDerReader(&saltCtx)
+    let saltLen = try sr.readInt64()
+    if !sr.empty() { return Err("pss") }
+    match try r.readOptional(a1.ctxTag(3, true)) {
+        Some(tctx) {
+            var tr = a1.newDerReader(&tctx)
+            let tf = try tr.readInt64()
+            if !tr.empty() || tf != 1 { return Err("pss") }
+        }
+        None {}
+    }
+    if !r.empty() { return Err("pss") }
+    if hashOidMatches(&hashOid, &[2, 16, 840, 1, 101, 3, 4, 2, 1]) && saltLen == 32 {
+        return Ok(SigAlg.Sha256WithRsaPss)
+    }
+    if hashOidMatches(&hashOid, &[2, 16, 840, 1, 101, 3, 4, 2, 2]) && saltLen == 48 {
+        return Ok(SigAlg.Sha384WithRsaPss)
+    }
+    if hashOidMatches(&hashOid, &[2, 16, 840, 1, 101, 3, 4, 2, 3]) && saltLen == 64 {
+        return Ok(SigAlg.Sha512WithRsaPss)
+    }
+    return Ok(SigAlg.UnknownSig)
+}
+
+fn parseRsaPssParams(body: &[byte]): SigAlg {
+    return match parseRsaPssParamsInner(body) {
+        Ok(v) { v }
+        Err(_) { SigAlg.UnknownSig }
+    }
+}
+
+// ---------------------------------------------------------------- Name & SPKI Parsing
+
+fn parseNameCn(rawSeqValue: &[byte]): Result[str, str] {
+    var r = a1.newDerReader(rawSeqValue)
+    var lastCn = ""
+    while !r.empty() {
+        var setR = try r.readTaggedReader(a1.TAG_SET)
+        while !setR.empty() {
+            var atav = try setR.readTaggedReader(a1.TAG_SEQUENCE)
+            let oid = try atav.readOid()
+            let el = try atav.readElement()
+            if oid.eqInts(&[2, 5, 4, 3]) {
+                lastCn = try a1.decodeStringElement(el.tag, &el.value)
+            }
+        }
+    }
+    return Ok(lastCn)
+}
+
+fn parseSpki(seqBody: &[byte]): Result[PublicKey, str] {
+    var r = a1.newDerReader(seqBody)
+    var aiR = try r.readTaggedReader(a1.TAG_SEQUENCE)
+    let oid = try aiR.readOid()
+    let hasParams = !aiR.empty()
+    var paramsEl = a1.DerElem{tag: 0, full: [], value: []}
+    if hasParams {
+        paramsEl = try aiR.readElement()
+        if !aiR.empty() { return Err("x509: trailing SPKI algorithm parameters") }
+    }
+    let spk = try r.readBitString()
+    if !r.empty() { return Err("x509: trailing SPKI fields") }
+    if (spk.bitLen % 8) != 0 { return Err("x509: non-byte-aligned SPKI BIT STRING") }
+
+    if oid.eqInts(&[1, 2, 840, 113549, 1, 1, 1]) {
+        if !hasParams || paramsEl.tag != a1.TAG_NULL || len(paramsEl.value) != 0 {
+            return Err("x509: RSA SPKI missing NULL parameters")
+        }
+        var kr = a1.newDerReader(&spk.bytes)
+        var seq = try kr.readTaggedReader(a1.TAG_SEQUENCE)
+        let nBytes = try seq.readUnsignedIntBytes()
+        let eVal = try seq.readInt64()
+        if !seq.empty() || !kr.empty() { return Err("x509: trailing RSA public key fields") }
+        let rsaPub = try cr.newRsaPublicKey(&nBytes, eVal)
+        return Ok(PublicKey.Rsa(rsaPub))
+    }
+
+    if oid.eqInts(&[1, 2, 840, 10045, 2, 1]) {
+        if !hasParams || paramsEl.tag != a1.TAG_OID {
+            return Err("x509: invalid ECDSA SPKI parameters")
+        }
+        let curveOid = try a1.parseOidBytes(&paramsEl.value)
+        let curve = match ecCurveFromOid(&curveOid) {
+            Some(c) { c }
+            None { return Ok(PublicKey.Unknown) }
+        }
+        let pt = try ecc.ecValidatePublicKey(curve, &spk.bytes)
+        return Ok(PublicKey.Ecdsa(curve, pt))
+    }
+
+    if oid.eqInts(&[1, 3, 101, 112]) {
+        if hasParams { return Err("x509: Ed25519 SPKI must not have parameters") }
+        if len(spk.bytes) != 32 { return Err("x509: wrong Ed25519 public key length") }
+        return Ok(PublicKey.Ed25519(cloneBytes(&spk.bytes)))
+    }
+
+    return Ok(PublicKey.Unknown)
+}
+
+// ---------------------------------------------------------------- Extensions
+
+fn parseGeneralNames(der: &[byte], cert: mut &Certificate, isNc: bool, permitted: bool): Result[bool, str] {
+    var r = a1.newDerReader(der)
+    var unhandled = false
+    if r.empty() { return Err("x509: empty GeneralNames sequence") }
+    while !r.empty() {
+        var el = a1.DerElem{tag: 0, full: [], value: []}
+        if isNc {
+            var sub = try r.readTaggedReader(a1.TAG_SEQUENCE)
+            el = try sub.readElement()
+            // RFC 5280 §4.2.1.10: minimum/maximum in GeneralSubtree must not be present for certificates
+            if !sub.empty() { return Err("x509: unsupported GeneralSubtree minimum/maximum") }
+        } else {
+            el = try r.readElement()
+        }
+        if (el.tag & 0xc0) != 0x80 { return Err("x509: non-context tag in GeneralName") }
+        if el.tag == a1.ctxTag(2, false) {
+            // dNSName
+            if !isIA5(&el.value) { return Err("x509: invalid IA5 dNSName") }
+            let name = strFromBytes(&el.value)
+            if isNc {
+                if permitted { append(mut &cert.permittedDns, name) }
+                else { append(mut &cert.excludedDns, name) }
+            } else {
+                append(mut &cert.dnsNames, name)
+            }
+        } else if el.tag == a1.ctxTag(7, false) {
+            // iPAddress
+            let n = len(el.value)
+            if isNc {
+                if n != 8 && n != 32 { return Err("x509: invalid IP name constraint length") }
+                let half = n / 2
+                let ip = el.value[0..half]
+                let mask = el.value[half..n]
+                if !isValidIpMask(mask) { return Err("x509: invalid IP constraint mask") }
+                let net = IpNet{ip: cloneBytes(ip), mask: cloneBytes(mask)}
+                if permitted { append(mut &cert.permittedIps, net) }
+                else { append(mut &cert.excludedIps, net) }
+            } else {
+                if n != 4 && n != 16 { return Err("x509: invalid SAN IP address length") }
+                append(mut &cert.ipAddrs, cloneBytes(&el.value))
+            }
+        } else if el.tag == a1.ctxTag(1, false) {
+            if !isIA5(&el.value) { return Err("x509: invalid rfc822Name") }
+            if isNc { unhandled = true }
+            else { append(mut &cert.emailAddrs, strFromBytes(&el.value)) }
+        } else if el.tag == a1.ctxTag(6, false) {
+            if !isIA5(&el.value) { return Err("x509: invalid uniformResourceIdentifier") }
+            if isNc { unhandled = true }
+            else { append(mut &cert.uris, strFromBytes(&el.value)) }
+        } else {
+            unhandled = true
+        }
+    }
+    return Ok(unhandled)
+}
+
+fn isValidIpMask(mask: &[byte]): bool {
+    var seenZero = false
+    for b in mask {
+        let v = int(b)
+        if seenZero {
+            if v != 0 { return false }
+        } else if v != 0xff {
+            if v != 0 && v != 0x80 && v != 0xc0 && v != 0xe0 &&
+               v != 0xf0 && v != 0xf8 && v != 0xfc && v != 0xfe {
+                return false
+            }
+            seenZero = true
+        }
+    }
+    return true
+}
+
+fn processExtensions(cert: mut &Certificate, extBody: &[byte]): Result[Unit, str] {
+    var r = a1.newDerReader(extBody)
+    if r.empty() { return Err("x509: empty Extensions sequence") }
+    var seen = newSecureMap[str, bool]()
+    while !r.empty() {
+        var er = try r.readTaggedReader(a1.TAG_SEQUENCE)
+        let oid = try er.readOid()
+        let oidStr = oid.toStr()
+        if seen.has(&oidStr) { return Err("x509: duplicate extension " + oidStr) }
+        seen.put(oidStr, true)
+        var critical = false
+        if er.peekTag() == a1.TAG_BOOL {
+            critical = try er.readBool()
+        }
+        let valBytes = try er.readTagged(a1.TAG_OCTET_STRING)
+        if !er.empty() { return Err("x509: trailing extension bytes") }
+
+        var unhandled = false
+        var vr = a1.newDerReader(&valBytes)
+        if oid.eqInts(&[2, 5, 29, 15]) {
+            let bs = try vr.readBitString()
+            if !vr.empty() { return Err("x509: trailing KeyUsage bytes") }
+            var ku = 0
+            for i in 0..9 {
+                if bs.bitAt(i) != 0 { ku = ku | (1 << i) }
+            }
+            cert.hasKeyUsage = true
+            cert.keyUsage = ku
+        } else if oid.eqInts(&[2, 5, 29, 19]) {
+            var bc = try vr.readTaggedReader(a1.TAG_SEQUENCE)
+            if !vr.empty() { return Err("x509: trailing BasicConstraints bytes") }
+            var isCa = false
+            if bc.peekTag() == a1.TAG_BOOL { isCa = try bc.readBool() }
+            var mpl = -1
+            if bc.peekTag() == a1.TAG_INT {
+                mpl = try bc.readInt64()
+                if mpl < 0 { return Err("x509: negative pathLenConstraint") }
+            }
+            if !bc.empty() { return Err("x509: trailing BasicConstraints fields") }
+            cert.basicConstraintsValid = true
+            cert.isCa = isCa
+            cert.maxPathLen = mpl
+        } else if oid.eqInts(&[2, 5, 29, 17]) {
+            cert.hasSan = true
+            let seq = try vr.readTagged(a1.TAG_SEQUENCE)
+            if !vr.empty() { return Err("x509: trailing SAN bytes") }
+            let _ = try parseGeneralNames(&seq, cert, false, false)
+            if len(cert.dnsNames) == 0 && len(cert.ipAddrs) == 0 &&
+               len(cert.emailAddrs) == 0 && len(cert.uris) == 0 {
+                unhandled = true
+            }
+        } else if oid.eqInts(&[2, 5, 29, 30]) {
+            cert.hasNameConstraints = true
+            var nc = try vr.readTaggedReader(a1.TAG_SEQUENCE)
+            if !vr.empty() { return Err("x509: trailing NameConstraints bytes") }
+            var hadAny = false
+            match try nc.readOptional(a1.ctxTag(0, true)) {
+                Some(p) {
+                    hadAny = true
+                    if try parseGeneralNames(&p, cert, true, true) { unhandled = true }
+                }
+                None {}
+            }
+            match try nc.readOptional(a1.ctxTag(1, true)) {
+                Some(ex) {
+                    hadAny = true
+                    if try parseGeneralNames(&ex, cert, true, false) { unhandled = true }
+                }
+                None {}
+            }
+            if !hadAny || !nc.empty() { return Err("x509: invalid NameConstraints") }
+        } else if oid.eqInts(&[2, 5, 29, 37]) {
+            var ek = try vr.readTaggedReader(a1.TAG_SEQUENCE)
+            if !vr.empty() { return Err("x509: trailing EKU bytes") }
+            if ek.empty() { return Err("x509: empty EKU sequence") }
+            while !ek.empty() {
+                let eOid = try ek.readOid()
+                match ekuFromOid(&eOid) {
+                    Some(id) { append(mut &cert.extKeyUsage, id) }
+                    None { cert.hasUnknownEku = true }
+                }
+            }
+        } else if oid.eqInts(&[2, 5, 29, 14]) {
+            if critical { return Err("x509: subjectKeyIdentifier must not be critical") }
+            cert.subjectKeyId = try vr.readTagged(a1.TAG_OCTET_STRING)
+            if !vr.empty() { return Err("x509: trailing SKI bytes") }
+        } else if oid.eqInts(&[2, 5, 29, 35]) {
+            if critical { return Err("x509: authorityKeyIdentifier must not be critical") }
+            var ak = try vr.readTaggedReader(a1.TAG_SEQUENCE)
+            if !vr.empty() { return Err("x509: trailing AKI bytes") }
+            if ak.peekTag() == a1.ctxTag(0, false) {
+                cert.authorityKeyId = try ak.readTagged(a1.ctxTag(0, false))
+            }
+        } else if oid.eqInts(&[1, 3, 6, 1, 5, 5, 7, 1, 1]) {
+            // AuthorityInfoAccess MUST NOT be critical (RFC 5280 §4.2.2.1)
+            if critical { return Err("x509: authorityInfoAccess must not be critical") }
+        } else {
+            // Including CertificatePolicies & CRLDistributionPoints: safe when non-critical,
+            // rejected when marked critical per RFC 5280 §4.2
+            unhandled = true
+        }
+        if critical && unhandled { cert.unhandledCriticalExt = true }
+    }
+    return Ok(Unit{})
+}
+
+// ---------------------------------------------------------------- Certificate Parsing & Utilities
+
+pub fn parseCertificate(der: &[byte]): Result[Certificate, str] {
+    var rootR = a1.newDerReader(der)
+    let certEl = try rootR.readFullTagged(a1.TAG_SEQUENCE)
+    if !rootR.empty() { return Err("x509: trailing bytes after certificate") }
+    var certR = certEl.reader()
+
+    let tbsEl = try certR.readFullTagged(a1.TAG_SEQUENCE)
+    let sigAiEl = try certR.readFullTagged(a1.TAG_SEQUENCE)
+    let sigBs = try certR.readBitString()
+    if !certR.empty() { return Err("x509: trailing certificate fields") }
+    if (sigBs.bitLen % 8) != 0 { return Err("x509: malformed signature BIT STRING") }
+
+    var tbs = tbsEl.reader()
+    var ver = 0
+    match try tbs.readOptional(a1.ctxTag(0, true)) {
+        Some(v) {
+            var vr = a1.newDerReader(&v)
+            ver = try vr.readInt64()
+            if !vr.empty() || ver < 0 || ver > 2 { return Err("x509: invalid version") }
+        }
+        None {}
+    }
+    ver += 1
+
+    let serial = try tbs.readUnsignedIntBytes()
+    let innerSigAiEl = try tbs.readFullTagged(a1.TAG_SEQUENCE)
+    if !bytesEq(&innerSigAiEl.value, &sigAiEl.value) {
+        return Err("x509: inner and outer signature algorithms differ")
+    }
+    let sigAlg = sigAlgFromAiBytes(&sigAiEl.value)
+
+    let issuerEl = try tbs.readFullTagged(a1.TAG_SEQUENCE)
+    let issuerCn = try parseNameCn(&issuerEl.value)
+
+    var valR = try tbs.readTaggedReader(a1.TAG_SEQUENCE)
+    let notBefore = try valR.readTime()
+    let notAfter = try valR.readTime()
+    if !valR.empty() { return Err("x509: trailing validity bytes") }
+
+    let subjectEl = try tbs.readFullTagged(a1.TAG_SEQUENCE)
+    let subjectCn = try parseNameCn(&subjectEl.value)
+
+    let spkiEl = try tbs.readFullTagged(a1.TAG_SEQUENCE)
+    let pubKey = try parseSpki(&spkiEl.value)
+
+    var cert = Certificate{
+        raw: certEl.full,
+        rawTbs: tbsEl.full,
+        rawIssuer: issuerEl.full,
+        rawSubject: subjectEl.full,
+        rawSpki: spkiEl.full,
+        version: ver,
+        serial: serial,
+        sigAlg: sigAlg,
+        signature: sigBs.bytes,
+        subjectCn: subjectCn,
+        issuerCn: issuerCn,
+        notBefore: notBefore,
+        notAfter: notAfter,
+        publicKey: pubKey,
+        hasKeyUsage: false,
+        keyUsage: 0,
+        basicConstraintsValid: false,
+        isCa: false,
+        maxPathLen: -1,
+        hasSan: false,
+        dnsNames: [],
+        ipAddrs: [],
+        emailAddrs: [],
+        uris: [],
+        extKeyUsage: [],
+        hasUnknownEku: false,
+        subjectKeyId: [],
+        authorityKeyId: [],
+        hasNameConstraints: false,
+        permittedDns: [],
+        excludedDns: [],
+        permittedIps: [],
+        excludedIps: [],
+        unhandledCriticalExt: false,
+    }
+
+    if ver > 1 {
+        let _s1 = try tbs.skipOptional(a1.ctxTag(1, false))
+        let _s2 = try tbs.skipOptional(a1.ctxTag(2, false))
+        if ver == 3 {
+            match try tbs.readOptional(a1.ctxTag(3, true)) {
+                Some(extsWrapper) {
+                    var wr = a1.newDerReader(&extsWrapper)
+                    let extsSeq = try wr.readTagged(a1.TAG_SEQUENCE)
+                    if !wr.empty() { return Err("x509: trailing bytes in extensions wrapper") }
+                    try processExtensions(mut &cert, &extsSeq)
+                }
+                None {}
+            }
+        }
+    }
+    if !tbs.empty() { return Err("x509: trailing TBSCertificate bytes") }
+    return Ok(cert)
+}
+
+pub fn parseCertificatesFromPem(pemText: &str): Result[[]Certificate, str] {
+    let blocks = a1.pemDecodeAll(pemText)
+    var certs: []Certificate = []
+    for blk in &blocks {
+        if blk.kind == "CERTIFICATE" || blk.kind == "X509 CERTIFICATE" || blk.kind == "TRUSTED CERTIFICATE" {
+            let c = try parseCertificate(&blk.data)
+            append(mut &certs, c)
+        }
+    }
+    return Ok(certs)
+}
+
+pub fn (c: &Certificate) sha256Hex(): str {
+    let sum = ch.sha256(&c.raw)
+    let digits = "0123456789abcdef"
+    var out = array(64, byte(0))
+    for i in 0..32 {
+        let v = int(sum[i])
+        out[i * 2] = digits[v >> 4]
+        out[i * 2 + 1] = digits[v & 15]
+    }
+    return strFromBytes(&out)
+}
+
+// RFC 5929 Section 4.1 digest for tls-server-end-point channel binding:
+// upgrades MD5/SHA-1 to SHA-256, keeps SHA-256/384/512, returns None for Ed25519.
+pub fn (c: &Certificate) endPointHash(): Option[ch.HashAlg] {
+    return match c.sigAlg {
+        SigAlg.Md5WithRsa { Some(ch.HashAlg.Sha256) }
+        SigAlg.Sha1WithRsa { Some(ch.HashAlg.Sha256) }
+        SigAlg.EcdsaWithSha1 { Some(ch.HashAlg.Sha256) }
+        SigAlg.Sha256WithRsa { Some(ch.HashAlg.Sha256) }
+        SigAlg.Sha256WithRsaPss { Some(ch.HashAlg.Sha256) }
+        SigAlg.EcdsaWithSha256 { Some(ch.HashAlg.Sha256) }
+        SigAlg.Sha384WithRsa { Some(ch.HashAlg.Sha384) }
+        SigAlg.Sha384WithRsaPss { Some(ch.HashAlg.Sha384) }
+        SigAlg.EcdsaWithSha384 { Some(ch.HashAlg.Sha384) }
+        SigAlg.Sha512WithRsa { Some(ch.HashAlg.Sha512) }
+        SigAlg.Sha512WithRsaPss { Some(ch.HashAlg.Sha512) }
+        SigAlg.EcdsaWithSha512 { Some(ch.HashAlg.Sha512) }
+        else { None }
+    }
+}
+
+pub fn (c: &Certificate) endPointBytes(): Option[[]byte] {
+    return match c.endPointHash() {
+        Some(alg) { Some(ch.digest(alg, &c.raw)) }
+        None { None }
+    }
+}
+
+// ---------------------------------------------------------------- Private Key Parsing
+
+fn parsePkcs1RsaPrivate(der: &[byte]): Result[PrivateKey, str] {
+    var root = a1.newDerReader(der)
+    var r = try root.readTaggedReader(a1.TAG_SEQUENCE)
+    if !root.empty() { return Err("x509: trailing PKCS#1 bytes") }
+    let ver = try r.readInt64()
+    if ver < 0 || ver > 1 { return Err("x509: unsupported PKCS#1 version") }
+    let n = try r.readUnsignedIntBytes()
+    let e = try r.readInt64()
+    let d = try r.readUnsignedIntBytes()
+    let p = try r.readUnsignedIntBytes()
+    let q = try r.readUnsignedIntBytes()
+    let rsaKey = try cr.newRsaPrivateKey(&n, e, &d, &p, &q)
+    return Ok(PrivateKey.Rsa(rsaKey))
+}
+
+fn padScalarBytes(raw: &[byte], size: int): Result[[]byte, str] {
+    var i = 0
+    while len(raw) - i > size {
+        if raw[i] != byte(0) { return Err("x509: EC private scalar exceeds curve size") }
+        i += 1
+    }
+    var out = array(size, byte(0))
+    let rem = len(raw) - i
+    let off = size - rem
+    for j in 0..rem { out[off + j] = raw[i + j] }
+    return Ok(out)
+}
+
+fn parseSec1EcPrivate(der: &[byte], outerCurve: Option[ecc.EcCurve]): Result[PrivateKey, str] {
+    var root = a1.newDerReader(der)
+    var r = try root.readTaggedReader(a1.TAG_SEQUENCE)
+    if !root.empty() { return Err("x509: trailing SEC1 bytes") }
+    let ver = try r.readInt64()
+    if ver != 1 { return Err("x509: invalid EC private key version") }
+    let dRaw = try r.readTagged(a1.TAG_OCTET_STRING)
+    var curveOpt = outerCurve
+    match try r.readOptional(a1.ctxTag(0, true)) {
+        Some(cDer) {
+            var crd = a1.newDerReader(&cDer)
+            let oid = try crd.readOid()
+            if !crd.empty() { return Err("x509: trailing SEC1 curve OID bytes") }
+            let innerCurve = ecCurveFromOid(&oid)
+            match curveOpt {
+                Some(oc) {
+                    match innerCurve {
+                        Some(ic) {
+                            if !oc.eq(ic) { return Err("x509: mismatched inner and outer EC curve OIDs") }
+                        }
+                        None { return Err("x509: unknown inner EC curve OID") }
+                    }
+                }
+                None { curveOpt = innerCurve }
+            }
+        }
+        None {}
+    }
+    let _pubOpt = try r.skipOptional(a1.ctxTag(1, true))
+    if !r.empty() { return Err("x509: trailing SEC1 fields") }
+    let curve = match curveOpt {
+        Some(c) { c }
+        None { return Err("x509: unknown or unsupported EC curve") }
+    }
+    let d = try padScalarBytes(&dRaw, curve.coordLen())
+    let pubPt = try ecc.ecPublicKey(curve, &d)
+    return Ok(PrivateKey.Ecdsa(curve, d, pubPt))
+}
+
+pub fn parsePkcs8Private(der: &[byte]): Result[PrivateKey, str] {
+    var root = a1.newDerReader(der)
+    var r = try root.readTaggedReader(a1.TAG_SEQUENCE)
+    if !root.empty() { return Err("x509: trailing PKCS#8 bytes") }
+    let ver = try r.readInt64()
+    if ver != 0 && ver != 1 { return Err("x509: unsupported PKCS#8 version") }
+    var ai = try r.readTaggedReader(a1.TAG_SEQUENCE)
+    let oid = try ai.readOid()
+    let hasParams = !ai.empty()
+    var paramEl = a1.DerElem{tag: 0, full: [], value: []}
+    if hasParams {
+        paramEl = try ai.readElement()
+        if !ai.empty() { return Err("x509: trailing PKCS#8 algorithm parameters") }
+    }
+    let keyBytes = try r.readTagged(a1.TAG_OCTET_STRING)
+
+    if oid.eqInts(&[1, 2, 840, 113549, 1, 1, 1]) {
+        if hasParams && !(paramEl.tag == a1.TAG_NULL && len(paramEl.value) == 0) {
+            return Err("x509: invalid RSA PKCS#8 parameters")
+        }
+        return parsePkcs1RsaPrivate(&keyBytes)
+    }
+    if oid.eqInts(&[1, 2, 840, 10045, 2, 1]) {
+        var curveOpt: Option[ecc.EcCurve] = None
+        if hasParams {
+            if paramEl.tag != a1.TAG_OID { return Err("x509: invalid EC PKCS#8 parameters") }
+            let co = try a1.parseOidBytes(&paramEl.value)
+            curveOpt = ecCurveFromOid(&co)
+            if curveOpt.isNone() { return Err("x509: unsupported EC PKCS#8 curve") }
+        }
+        return parseSec1EcPrivate(&keyBytes, curveOpt)
+    }
+    if oid.eqInts(&[1, 3, 101, 112]) {
+        if hasParams { return Err("x509: invalid Ed25519 PKCS#8 parameters") }
+        var kr = a1.newDerReader(&keyBytes)
+        let seed = try kr.readTagged(a1.TAG_OCTET_STRING)
+        if !kr.empty() || len(seed) != 32 { return Err("x509: invalid Ed25519 private seed") }
+        let pubK = try ecc.ed25519PublicKey(&seed)
+        return Ok(PrivateKey.Ed25519(seed, pubK))
+    }
+    return Err("x509: unsupported PKCS#8 key algorithm " + oid.toStr())
+}
+
+pub fn parsePrivateKeyPem(pemText: &str): Result[PrivateKey, str] {
+    let blocks = a1.pemDecodeAll(pemText)
+    for blk in &blocks {
+        if blk.kind == "ENCRYPTED PRIVATE KEY" || blk.encrypted {
+            return Err("x509: encrypted private keys are not supported")
+        }
+        if blk.kind == "PRIVATE KEY" { return parsePkcs8Private(&blk.data) }
+        if blk.kind == "RSA PRIVATE KEY" { return parsePkcs1RsaPrivate(&blk.data) }
+        if blk.kind == "EC PRIVATE KEY" { return parseSec1EcPrivate(&blk.data, None) }
+    }
+    return Err("x509: no private key found in PEM")
+}
+
+pub fn privateKeyMatchesPublic(priv: &PrivateKey, pubK: &PublicKey): bool {
+    return match priv {
+        PrivateKey.Rsa(rk) {
+            match pubK {
+                PublicKey.Rsa(pk) { rk.pubKey.e == pk.e && rk.pubKey.n.natClone().equal(&pk.n.natClone()) == 1 }
+                else { false }
+            }
+        }
+        PrivateKey.Ecdsa(rc, _, rp) {
+            match pubK {
+                PublicKey.Ecdsa(pc, pp) { rc.eq(pc) && bytesEq(rp, pp) }
+                else { false }
+            }
+        }
+        PrivateKey.Ed25519(_, rp) {
+            match pubK {
+                PublicKey.Ed25519(pk) { bytesEq(rp, pk) }
+                else { false }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Signature Verification
+
+fn hashForSigAlg(alg: SigAlg, allowSha1: bool): Result[Option[ch.HashAlg], str] {
+    return match alg {
+        SigAlg.Md5WithRsa { Err("x509: insecure MD5 signature algorithm") }
+        SigAlg.Sha1WithRsa {
+            if !allowSha1 { Err("x509: insecure SHA-1 signature algorithm") } else { Ok(Some(ch.HashAlg.Sha1)) }
+        }
+        SigAlg.EcdsaWithSha1 {
+            if !allowSha1 { Err("x509: insecure SHA-1 signature algorithm") } else { Ok(Some(ch.HashAlg.Sha1)) }
+        }
+        SigAlg.Sha256WithRsa { Ok(Some(ch.HashAlg.Sha256)) }
+        SigAlg.Sha256WithRsaPss { Ok(Some(ch.HashAlg.Sha256)) }
+        SigAlg.EcdsaWithSha256 { Ok(Some(ch.HashAlg.Sha256)) }
+        SigAlg.Sha384WithRsa { Ok(Some(ch.HashAlg.Sha384)) }
+        SigAlg.Sha384WithRsaPss { Ok(Some(ch.HashAlg.Sha384)) }
+        SigAlg.EcdsaWithSha384 { Ok(Some(ch.HashAlg.Sha384)) }
+        SigAlg.Sha512WithRsa { Ok(Some(ch.HashAlg.Sha512)) }
+        SigAlg.Sha512WithRsaPss { Ok(Some(ch.HashAlg.Sha512)) }
+        SigAlg.EcdsaWithSha512 { Ok(Some(ch.HashAlg.Sha512)) }
+        SigAlg.PureEd25519 { Ok(None) }
+        SigAlg.UnknownSig { Err("x509: unknown or unsupported signature algorithm") }
+    }
+}
+
+pub fn checkSignature(alg: SigAlg, signed: &[byte], sig: &[byte], pubK: &PublicKey, allowSha1: bool): Result[Unit, str] {
+    let hashOpt = try hashForSigAlg(alg, allowSha1)
+    let payload = match hashOpt {
+        Some(halg) { ch.digest(halg, signed) }
+        None { cloneBytes(signed) }
+    }
+    match pubK {
+        PublicKey.Rsa(rsaPub) {
+            let halg = match hashOpt {
+                Some(h) { h }
+                None { return Err("x509: RSA signature algorithm mismatch") }
+            }
+            let ok = match alg {
+                SigAlg.Sha256WithRsaPss { cr.rsaVerifyPss(rsaPub, halg, &payload, sig, halg.size()) }
+                SigAlg.Sha384WithRsaPss { cr.rsaVerifyPss(rsaPub, halg, &payload, sig, halg.size()) }
+                SigAlg.Sha512WithRsaPss { cr.rsaVerifyPss(rsaPub, halg, &payload, sig, halg.size()) }
+                SigAlg.Sha1WithRsa { cr.rsaVerifyPkcs1v15(rsaPub, Some(halg), &payload, sig) }
+                SigAlg.Sha256WithRsa { cr.rsaVerifyPkcs1v15(rsaPub, Some(halg), &payload, sig) }
+                SigAlg.Sha384WithRsa { cr.rsaVerifyPkcs1v15(rsaPub, Some(halg), &payload, sig) }
+                SigAlg.Sha512WithRsa { cr.rsaVerifyPkcs1v15(rsaPub, Some(halg), &payload, sig) }
+                else { return Err("x509: non-RSA signature algorithm with RSA key") }
+            }
+            if !ok { return Err("x509: RSA signature verification failed") }
+            return Ok(Unit{})
+        }
+        PublicKey.Ecdsa(c, pt) {
+            let isEcdsa = match alg {
+                SigAlg.EcdsaWithSha1 { true }
+                SigAlg.EcdsaWithSha256 { true }
+                SigAlg.EcdsaWithSha384 { true }
+                SigAlg.EcdsaWithSha512 { true }
+                else { false }
+            }
+            if !isEcdsa { return Err("x509: non-ECDSA signature algorithm with EC key") }
+            let ok = try ecc.ecdsaVerifyDigest(c, pt, &payload, sig)
+            if !ok { return Err("x509: ECDSA signature verification failed") }
+            return Ok(Unit{})
+        }
+        PublicKey.Ed25519(edPub) {
+            if !alg.eq(SigAlg.PureEd25519) { return Err("x509: non-Ed25519 signature algorithm with Ed25519 key") }
+            let ok = try ecc.ed25519Verify(edPub, &payload, sig)
+            if !ok { return Err("x509: Ed25519 signature verification failed") }
+            return Ok(Unit{})
+        }
+        PublicKey.Unknown {
+            return Err("x509: unsupported public key algorithm")
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Hostname / IP SAN Matching
+
+fn parseDecByte(s: &str): Option[int] {
+    if len(s) == 0 || len(s) > 3 { return None }
+    if len(s) > 1 && s[0] == byte('0') { return None }
+    var v = 0
+    for i in 0..len(s) {
+        let d = int(s[i]) - 48
+        if d < 0 || d > 9 { return None }
+        v = v * 10 + d
+    }
+    if v > 255 { return None }
+    return Some(v)
+}
+
+fn parseIpv4(s: &str): Option[[]byte] {
+    let parts = strings.split(s, ".")
+    if len(parts) != 4 { return None }
+    var out = array(4, byte(0))
+    for i in 0..4 {
+        match parseDecByte(&parts[i]) {
+            Some(v) { out[i] = byte(v) }
+            None { return None }
+        }
+    }
+    return Some(out)
+}
+
+fn parseHexGroup(s: &str): Option[int] {
+    if len(s) == 0 || len(s) > 4 { return None }
+    var v = 0
+    for i in 0..len(s) {
+        let c = int(s[i])
+        var d = -1
+        if c >= 48 && c <= 57 { d = c - 48 }
+        else if c >= 97 && c <= 102 { d = c - 87 }
+        else if c >= 65 && c <= 70 { d = c - 55 }
+        if d < 0 { return None }
+        v = (v << 4) | d
+    }
+    return Some(v)
+}
+
+fn parseIpv6Side(part: &str, allowIpv4Tail: bool): Option[[]int] {
+    if len(part) == 0 { return Some([]) }
+    let segs = strings.split(part, ":")
+    var out: []int = []
+    for i in 0..len(segs) {
+        if len(segs[i]) == 0 { return None }
+        if allowIpv4Tail && i == len(segs) - 1 && strings.contains(&segs[i], ".") {
+            match parseIpv4(&segs[i]) {
+                Some(v4) {
+                    append(mut &out, (int(v4[0]) << 8) | int(v4[1]))
+                    append(mut &out, (int(v4[2]) << 8) | int(v4[3]))
+                    continue
+                }
+                None { return None }
+            }
+        }
+        match parseHexGroup(&segs[i]) {
+            Some(g) { append(mut &out, g) }
+            None { return None }
+        }
+    }
+    return Some(out)
+}
+
+fn parseIpv6(s: &str): Option[[]byte] {
+    if !strings.contains(s, ":") { return None }
+    let halves = strings.split(s, "::")
+    if len(halves) > 2 { return None }
+    var groups: []int = []
+    if len(halves) == 2 {
+        let left = match parseIpv6Side(&halves[0], false) {
+            Some(v) { v }
+            None { return None }
+        }
+        let right = match parseIpv6Side(&halves[1], true) {
+            Some(v) { v }
+            None { return None }
+        }
+        if len(left) + len(right) >= 8 { return None }
+        let zeros = 8 - len(left) - len(right)
+        for g in &left { append(mut &groups, g) }
+        for _ in 0..zeros { append(mut &groups, 0) }
+        for g in &right { append(mut &groups, g) }
+    } else {
+        groups = match parseIpv6Side(s, true) {
+            Some(v) { v }
+            None { return None }
+        }
+    }
+    if len(groups) != 8 { return None }
+    var out = array(16, byte(0))
+    for k in 0..8 {
+        out[k * 2] = byte(groups[k] >> 8)
+        out[k * 2 + 1] = byte(groups[k] & 0xff)
+    }
+    return Some(out)
+}
+
+pub fn parseIpStr(rawHost: &str): Option[[]byte] {
+    var h = rawHost.clone()
+    if len(h) >= 3 && h[0] == byte('[') && h[len(h) - 1] == byte(']') {
+        h = h[1..len(h) - 1].clone()
+    }
+    match parseIpv4(&h) {
+        Some(v) { return Some(v) }
+        None {}
+    }
+    return parseIpv6(&h)
+}
+
+fn isAllDigits(s: &str): bool {
+    if len(s) == 0 { return false }
+    for i in 0..len(s) {
+        let c = int(s[i])
+        if c < 48 || c > 57 { return false }
+    }
+    return true
+}
+
+fn validHostname(host: &str, isPattern: bool): bool {
+    var s = host.clone()
+    if !isPattern && len(s) > 0 && s[len(s) - 1] == byte('.') {
+        s = s[0..len(s) - 1].clone()
+    }
+    if len(s) == 0 || s == "*" { return false }
+    let parts = strings.split(&s, ".")
+    // Reject TLD wildcards (e.g. "*.com") and wildcard patterns on numeric TLDs (e.g. "*.0.0.1")
+    if isPattern && parts[0] == "*" {
+        if len(parts) < 3 { return false }
+        if isAllDigits(&parts[len(parts) - 1]) { return false }
+    }
+    for idx in 0..len(parts) {
+        let p = &parts[idx]
+        if len(p) == 0 { return false }
+        if isPattern && idx == 0 && p == "*" { continue }
+        for j in 0..len(p) {
+            let c = int(p[j])
+            let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) ||
+                     (c >= 48 && c <= 57) || (c == 45 && j != 0) || c == 95
+            if !ok { return false }
+        }
+    }
+    return true
+}
+
+fn matchDnsName(pattern: &str, candLower: &str, validCand: bool): bool {
+    let patLower = asciiLower(pattern)
+    if validCand && validHostname(&patLower, true) {
+        let pParts = strings.split(&patLower, ".")
+        let endIdx = if len(candLower) > 0 && candLower[len(candLower) - 1] == byte('.') {
+            len(candLower) - 1
+        } else {
+            len(candLower)
+        }
+        let hNoDot = candLower[0..endIdx]
+        let hParts = strings.split(&hNoDot, ".")
+        if len(pParts) != len(hParts) { return false }
+        for i in 0..len(pParts) {
+            if i == 0 && pParts[i] == "*" { continue }
+            if pParts[i] != hParts[i] { return false }
+        }
+        return true
+    }
+    if strings.contains(&patLower, "..") || strings.contains(candLower, "..") { return false }
+    return len(patLower) > 0 && patLower != "." && len(candLower) > 0 && candLower != "." && patLower.eq(candLower)
+}
+
+// ---------------------------------------------------------------- Chain Verification & Trust Pool
+
+pub type VerifyCode = value closed {
+    Ok
+    BadSignature          // 7
+    NotYetValid           // 9
+    Expired               // 10
+    SelfSigned            // 18
+    SelfSignedInChain     // 19
+    UnableToGetIssuer     // 20
+    InvalidCa             // 24
+    PathLenExceeded       // 25
+    InvalidPurpose        // 26
+    UnhandledCriticalExt  // 34
+    NameConstraint        // 47
+    HostnameMismatch      // 62
+    IpMismatch            // 64
+}
+
+pub fn (v: VerifyCode) codeInt(): int {
+    return match v {
+        VerifyCode.Ok { 0 }
+        VerifyCode.BadSignature { 7 }
+        VerifyCode.NotYetValid { 9 }
+        VerifyCode.Expired { 10 }
+        VerifyCode.SelfSigned { 18 }
+        VerifyCode.SelfSignedInChain { 19 }
+        VerifyCode.UnableToGetIssuer { 20 }
+        VerifyCode.InvalidCa { 24 }
+        VerifyCode.PathLenExceeded { 25 }
+        VerifyCode.InvalidPurpose { 26 }
+        VerifyCode.UnhandledCriticalExt { 34 }
+        VerifyCode.NameConstraint { 47 }
+        VerifyCode.HostnameMismatch { 62 }
+        VerifyCode.IpMismatch { 64 }
+    }
+}
+
+pub fn (v: VerifyCode) reasonStr(): str {
+    return match v {
+        VerifyCode.Ok { "ok" }
+        VerifyCode.BadSignature { "certificate signature failure" }
+        VerifyCode.NotYetValid { "certificate is not yet valid" }
+        VerifyCode.Expired { "certificate has expired" }
+        VerifyCode.SelfSigned { "self-signed certificate" }
+        VerifyCode.SelfSignedInChain { "self-signed certificate in certificate chain" }
+        VerifyCode.UnableToGetIssuer { "unable to get local issuer certificate" }
+        VerifyCode.InvalidCa { "invalid CA certificate" }
+        VerifyCode.PathLenExceeded { "path length constraint exceeded" }
+        VerifyCode.InvalidPurpose { "unsuitable certificate purpose" }
+        VerifyCode.UnhandledCriticalExt { "unhandled critical extension" }
+        VerifyCode.NameConstraint { "permitted subtree violation" }
+        VerifyCode.HostnameMismatch { "hostname mismatch" }
+        VerifyCode.IpMismatch { "IP address mismatch" }
+    }
+}
+
+pub fn (v: VerifyCode) isOk(): bool { return v.codeInt() == 0 }
+
+pub fn verifyHostname(cert: &Certificate, host: &str): VerifyCode {
+    match parseIpStr(host) {
+        Some(ip) {
+            for cand in &cert.ipAddrs {
+                if bytesEq(&ip, cand) { return VerifyCode.Ok }
+            }
+            return VerifyCode.IpMismatch
+        }
+        None {}
+    }
+    let candLower = asciiLower(host)
+    let validCand = validHostname(&candLower, false)
+    for pat in &cert.dnsNames {
+        if matchDnsName(pat, &candLower, validCand) { return VerifyCode.Ok }
+    }
+    return VerifyCode.HostnameMismatch
+}
+
+pub type CertPool = record {
+    pub certs: []Certificate
+    bySubject: SecureMap[str, []int]
+}
+
+pub fn newCertPool(): CertPool {
+    return CertPool{certs: [], bySubject: newSecureMap[str, []int]()}
+}
+
+pub fn (p: &CertPool) clone(): CertPool {
+    var out = newCertPool()
+    for i in 0..len(p.certs) { out.addCert(p.certs[i].clone()) }
+    return out
+}
+
+pub fn (p: mut &CertPool) addCert(c: Certificate) {
+    let key = strFromBytes(&c.rawSubject)
+    match p.bySubject.find(&key) {
+        Some(existing) {
+            for idx in existing {
+                if bytesEq(&p.certs[idx].raw, &c.raw) { return }
+            }
+        }
+        None {}
+    }
+    let idx = len(p.certs)
+    append(mut &p.certs, c)
+    let bucket = p.bySubject.atOrPut(key, [])
+    append(bucket, idx)
+}
+
+pub fn (p: mut &CertPool) appendPem(pemText: &str): int {
+    let blocks = a1.pemDecodeAll(pemText)
+    var added = 0
+    for blk in &blocks {
+        if blk.kind == "CERTIFICATE" || blk.kind == "X509 CERTIFICATE" || blk.kind == "TRUSTED CERTIFICATE" {
+            match parseCertificate(&blk.data) {
+                Ok(c) { p.addCert(c); added += 1 }
+                Err(_) {}
+            }
+        }
+    }
+    return added
+}
+
+pub fn (p: &CertPool) containsRaw(rawCert: &[byte]): bool {
+    for c in &p.certs {
+        if bytesEq(&c.raw, rawCert) { return true }
+    }
+    return false
+}
+
+fn (p: &CertPool) findBySubject(rawIssuer: &[byte]): []int {
+    let key = strFromBytes(rawIssuer)
+    return match p.bySubject.find(&key) {
+        Some(list) { cloneInts(list) }
+        None { [] }
+    }
+}
+
+fn checkValidity(c: &Certificate, nowSec: int): VerifyCode {
+    if c.unhandledCriticalExt { return VerifyCode.UnhandledCriticalExt }
+    if nowSec < c.notBefore { return VerifyCode.NotYetValid }
+    if nowSec > c.notAfter { return VerifyCode.Expired }
+    return VerifyCode.Ok
+}
+
+fn checkCaValidity(parent: &Certificate, child: &Certificate, numIntermediates: int, isRoot: bool, nowSec: int): VerifyCode {
+    let vc = checkValidity(parent, nowSec)
+    if !vc.isOk() { return vc }
+    if !bytesEq(&child.rawIssuer, &parent.rawSubject) { return VerifyCode.UnableToGetIssuer }
+    if !isRoot && (!parent.basicConstraintsValid || !parent.isCa) { return VerifyCode.InvalidCa }
+    if isRoot && parent.version == 3 && parent.basicConstraintsValid && !parent.isCa { return VerifyCode.InvalidCa }
+    if parent.hasKeyUsage && (parent.keyUsage & KU_KEY_CERT_SIGN) == 0 { return VerifyCode.InvalidCa }
+    if parent.basicConstraintsValid && parent.maxPathLen >= 0 && numIntermediates > parent.maxPathLen {
+        return VerifyCode.PathLenExceeded
+    }
+    return match checkSignature(child.sigAlg, &child.rawTbs, &child.signature, &parent.publicKey, false) {
+        Ok(_) { VerifyCode.Ok }
+        Err(_) { VerifyCode.BadSignature }
+    }
+}
+
+fn stripTrailingDot(s: &str): str {
+    var end = len(s)
+    while end > 0 && s[end - 1] == byte('.') {
+        end -= 1
+    }
+    if end < len(s) {
+        return s[0..end].clone()
+    }
+    return s.clone()
+}
+
+fn matchDnsConstraint(constraint: &str, name: &str): bool {
+    let c = stripTrailingDot(&asciiLower(constraint))
+    let n = stripTrailingDot(&asciiLower(name))
+    if len(c) == 0 { return true }
+    if c[0] == byte('.') {
+        // Leading dot requires at least one label before it: foo.example.com matches .example.com
+        if len(n) <= len(c) { return false }
+        return n[len(n) - len(c)..len(n)] == c
+    }
+    if n == c { return true }
+    if len(n) > len(c) + 1 && n[len(n) - len(c) - 1] == byte('.') && n[len(n) - len(c)..len(n)] == c {
+        return true
+    }
+    return false
+}
+
+fn matchIpNet(net: &IpNet, ip: &[byte]): bool {
+    if len(net.ip) != len(ip) { return false }
+    for i in 0..len(ip) {
+        if (int(ip[i]) & int(net.mask[i])) != (int(net.ip[i]) & int(net.mask[i])) {
+            return false
+        }
+    }
+    return true
+}
+
+fn checkCaDnsAgainst(ca: &Certificate, dns: &str): bool {
+    for ex in &ca.excludedDns {
+        if matchDnsConstraint(ex, dns) { return false }
+    }
+    if len(ca.permittedDns) > 0 {
+        var ok = false
+        for pm in &ca.permittedDns {
+            if matchDnsConstraint(pm, dns) { ok = true; break }
+        }
+        if !ok { return false }
+    }
+    return true
+}
+
+fn checkCaIpAgainst(ca: &Certificate, ip: &[byte]): bool {
+    for ex in &ca.excludedIps {
+        if matchIpNet(ex, ip) { return false }
+    }
+    if len(ca.permittedIps) > 0 {
+        var ok = false
+        for pm in &ca.permittedIps {
+            if matchIpNet(pm, ip) { ok = true; break }
+        }
+        if !ok { return false }
+    }
+    return true
+}
+
+fn checkChainNameConstraints(chain: &[Certificate], targetHost: &str): VerifyCode {
+    if len(chain) < 2 { return VerifyCode.Ok }
+    let leaf = &chain[0]
+    let targetIp = if len(targetHost) > 0 { parseIpStr(targetHost) } else { None }
+    for i in 1..len(chain) {
+        let ca = &chain[i]
+        if !ca.hasNameConstraints { continue }
+        for dns in &leaf.dnsNames {
+            if !checkCaDnsAgainst(ca, dns) { return VerifyCode.NameConstraint }
+        }
+        for ip in &leaf.ipAddrs {
+            if !checkCaIpAgainst(ca, ip) { return VerifyCode.NameConstraint }
+        }
+        // Also enforce CA name constraints directly on the verified target host
+        // (prevents wildcard SANs like *.example.com from bypassing excluded subtrees like bad.example.com)
+        if len(targetHost) > 0 {
+            match &targetIp {
+                Some(ip) {
+                    if !checkCaIpAgainst(ca, ip) { return VerifyCode.NameConstraint }
+                }
+                None {
+                    if !checkCaDnsAgainst(ca, targetHost) { return VerifyCode.NameConstraint }
+                }
+            }
+        }
+    }
+    return VerifyCode.Ok
+}
+
+fn countNonSelfIssuedIntermediates(curr: &[Certificate]): int {
+    // RFC 5280 §6.1.4(l): self-issued intermediate certificates do not count against pathLenConstraint
+    var count = 0
+    for i in 1..len(curr) {
+        if !bytesEq(&curr[i].rawSubject, &curr[i].rawIssuer) {
+            count += 1
+        }
+    }
+    return count
+}
+
+fn checkChainEku(chain: &[Certificate], requiredEku: int): bool {
+    if requiredEku == EKU_ANY { return true }
+    var i = len(chain) - 1
+    while i >= 0 {
+        let cert = &chain[i]
+        if len(cert.extKeyUsage) > 0 || cert.hasUnknownEku {
+            var found = false
+            for eku in &cert.extKeyUsage {
+                if eku == EKU_ANY || eku == requiredEku { found = true; break }
+            }
+            if !found { return false }
+        }
+        i -= 1
+    }
+    return true
+}
+
+fn alreadyInChain(cand: &Certificate, chain: &[Certificate]): bool {
+    for c in chain {
+        if bytesEq(&cand.rawSubject, &c.rawSubject) && bytesEq(&cand.rawSpki, &c.rawSpki) {
+            return true
+        }
+    }
+    return false
+}
+
+fn appendChainCert(curr: &[Certificate], extra: &Certificate): []Certificate {
+    var out: []Certificate = []
+    for c in curr { append(mut &out, c.clone()) }
+    append(mut &out, extra.clone())
+    return out
+}
+
+fn buildChainsRec(
+    curr: &[Certificate],
+    interPool: &CertPool,
+    roots: &CertPool,
+    targetHost: &str,
+    requiredEku: int,
+    nowSec: int,
+    sigChecks: mut &int,
+    hint: mut &VerifyCode
+): Option[[]Certificate] {
+    let child = &curr[len(curr) - 1]
+    let numInter = countNonSelfIssuedIntermediates(curr)
+    let rootMatches = roots.findBySubject(&child.rawIssuer)
+    for ri in &rootMatches {
+        if sigChecks >= 100 { return None }
+        sigChecks += 1
+        let root = &roots.certs[ri]
+        let vc = checkCaValidity(root, child, numInter, true, nowSec)
+        if !vc.isOk() {
+            if hint.isOk() { hint = vc }
+            continue
+        }
+        let chain = appendChainCert(curr, root)
+        if !checkChainEku(&chain, requiredEku) {
+            if hint.isOk() { hint = VerifyCode.InvalidPurpose }
+            continue
+        }
+        let nc = checkChainNameConstraints(&chain, targetHost)
+        if !nc.isOk() {
+            if hint.isOk() { hint = nc }
+            continue
+        }
+        return Some(chain)
+    }
+
+    let interMatches = interPool.findBySubject(&child.rawIssuer)
+    for ii in &interMatches {
+        if sigChecks >= 100 { return None }
+        sigChecks += 1
+        let inter = &interPool.certs[ii]
+        if alreadyInChain(inter, curr) { continue }
+        let vc = checkCaValidity(inter, child, numInter, false, nowSec)
+        if !vc.isOk() {
+            if hint.isOk() { hint = vc }
+            continue
+        }
+        let nextChain = appendChainCert(curr, inter)
+        match buildChainsRec(&nextChain, interPool, roots, targetHost, requiredEku, nowSec, sigChecks, hint) {
+            Some(done) { return Some(done) }
+            None {}
+        }
+    }
+    return None
+}
+
+pub fn verifyChain(
+    leaf: &Certificate,
+    intermediates: &[Certificate],
+    roots: &CertPool,
+    dnsName: &str,
+    requiredEku: int,
+    nowSec: int
+): Result[[]Certificate, VerifyCode] {
+    let leafVc = checkValidity(leaf, nowSec)
+    if !leafVc.isOk() { return Err(leafVc) }
+
+    if requiredEku != EKU_ANY && leaf.hasKeyUsage {
+        let leafKuMask = KU_DIGITAL_SIGNATURE | KU_KEY_ENCIPHERMENT | KU_KEY_AGREEMENT
+        if (leaf.keyUsage & leafKuMask) == 0 {
+            return Err(VerifyCode.InvalidPurpose)
+        }
+    }
+
+    if len(dnsName) > 0 {
+        let hVc = verifyHostname(leaf, dnsName)
+        if !hVc.isOk() { return Err(hVc) }
+    }
+
+    if roots.containsRaw(&leaf.raw) {
+        let single = [leaf.clone()]
+        if !checkChainEku(&single, requiredEku) { return Err(VerifyCode.InvalidPurpose) }
+        return Ok(single)
+    }
+
+    var interPool = newCertPool()
+    for ic in intermediates { interPool.addCert(ic.clone()) }
+
+    var sigChecks = 0
+    var hint = VerifyCode.Ok
+    let startChain = [leaf.clone()]
+    match buildChainsRec(&startChain, &interPool, roots, dnsName, requiredEku, nowSec, mut &sigChecks, mut &hint) {
+        Some(chain) { return Ok(chain) }
+        None {}
+    }
+    if !hint.isOk() { return Err(hint) }
+    return Err(VerifyCode.UnableToGetIssuer)
+}
+
+// ---------------------------------------------------------------- OS System Trust Store
+
+pub fn loadSystemRoots(): Result[CertPool, str] {
+    var pool = newCertPool()
+    if os.isWindows() {
+        let envFileWin = os.env("SSL_CERT_FILE").unwrapOr("")
+        if len(envFileWin) > 0 {
+            let txt = match io.read(&envFileWin) {
+                Ok(t) { t }
+                Err(e) { return Err("x509: SSL_CERT_FILE: " + e.toStr()) }
+            }
+            let _ = pool.appendPem(&txt)
+            if len(pool.certs) == 0 { return Err("x509: SSL_CERT_FILE contains no certificates") }
+            return Ok(pool)
+        }
+        var dummy = [byte(0)]
+        var need = winRootCerts(mut &dummy, 0)
+        if need < 0 { return Err("x509: failed to open Windows ROOT certificate store") }
+        if need == 0 { return Ok(pool) }
+        var raw: []byte = []
+        var got = -1
+        for _attempt in 0..4 {
+            raw = array(need, byte(0))
+            got = winRootCerts(mut &raw, need)
+            if got < 0 { return Err("x509: failed to read Windows ROOT certificate store") }
+            if got <= len(raw) { break }
+            need = got
+        }
+        if got > len(raw) {
+            return Err("x509: Windows ROOT certificate store grew during read")
+        }
+        let limit = got
+        var off = 0
+        while off + 4 <= limit {
+            let clen = int(raw[off]) | (int(raw[off + 1]) << 8) | (int(raw[off + 2]) << 16) | (int(raw[off + 3]) << 24)
+            off += 4
+            if clen <= 0 || off + clen > limit { break }
+            match parseCertificate(&raw[off..off + clen]) {
+                Ok(c) { pool.addCert(c) }
+                Err(_) {}
+            }
+            off += clen
+        }
+        return Ok(pool)
+    }
+
+    let envFile = os.env("SSL_CERT_FILE").unwrapOr("")
+    if len(envFile) > 0 {
+        let txt = match io.read(&envFile) {
+            Ok(t) { t }
+            Err(e) { return Err("x509: SSL_CERT_FILE: " + e.toStr()) }
+        }
+        let _ = pool.appendPem(&txt)
+        if len(pool.certs) == 0 { return Err("x509: SSL_CERT_FILE contains no certificates") }
+        return Ok(pool)
+    }
+
+    let envDir = os.env("SSL_CERT_DIR").unwrapOr("")
+    if len(envDir) == 0 {
+        let certFiles = [
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/ca-bundle.pem",
+            "/etc/pki/tls/cacert.pem",
+            "/etc/ssl/cert.pem",
+            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        ]
+        for cf in &certFiles {
+            match io.read(cf) {
+                Ok(txt) {
+                    let _ = pool.appendPem(&txt)
+                    if len(pool.certs) > 0 { return Ok(pool) }
+                }
+                Err(_) {}
+            }
+        }
+    }
+
+    let certDirs = if len(envDir) > 0 {
+        strings.split(&envDir, ":")
+    } else {
+        ["/etc/ssl/certs", "/etc/pki/tls/certs", "/system/etc/security/cacerts"]
+    }
+    for dir in &certDirs {
+        if !fs.isDir(dir) { continue }
+        match fs.listNames(dir) {
+            Ok(names) {
+                for nm in &names {
+                    let full = fs.join(dir, nm)
+                    if !fs.isFile(&full) { continue }
+                    match io.read(&full) {
+                        Ok(txt) { let _ = pool.appendPem(&txt) }
+                        Err(_) {}
+                    }
+                }
+            }
+            Err(_) {}
+        }
+    }
+    if len(pool.certs) == 0 {
+        return Err("x509: failed to load system root certificates")
+    }
+    return Ok(pool)
+}

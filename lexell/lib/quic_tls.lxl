@@ -1,57 +1,18 @@
-// quic_tls: the TLS 1.3 handshake of a QUIC connection, by OpenSSL 3.5+'s
-// QUIC TLS API (SSL_set_quic_tls_cbs; design/http3.md section 4.2).
+// quic_tls: pure-Lexell TLS 1.3 key-schedule and handshake driver for QUIC (RFC 9001).
 //
-// OpenSSL runs the handshake; QUIC carries its bytes in CRYPTO frames and
-// protects packets with the secrets it yields. A Session wraps one SSL:
-//
-//     var s = try quic_tls.server(&ctx, "h3", &params)   // params: our transport parameters
-//     s.provide(quic_tls.LEVEL_INITIAL, &cryptoBytes)    // in-order CRYPTO data that arrived
-//     for ev in try s.advance() { ... }                  // Send, Secret, PeerParams
-//
-// Levels are OpenSSL's protection levels: LEVEL_INITIAL (0), LEVEL_HANDSHAKE
-// (2), LEVEL_APP (3); 0-RTT (1) is not used. advance gives, in order, the
-// handshake bytes to send at a level, the read (dir 0) and write (dir 1)
-// secrets of each new level, and the peer's transport parameters.
-//
-// How the callbacks reach a Session: OpenSSL calls them only inside the
-// SSL calls advance makes, on the program's thread, and a Lexell callback
-// can reach only its arguments and globals (SPEC 12). So advance moves its
-// state into the module's global BRIDGE before the call and back after it;
-// no task can run in between (no SSL call parks). The OSSL_DISPATCH table
-// holds the callbacks' addresses: a C function that returns its first
-// argument (memmove(f, NULL, 0) and its relatives) turns a Lexell function
-// value into a ptr.
-import "ffi"
+// No record layer, no OpenSSL callbacks: lib/tls_msg drives the TLS 1.3 handshake
+// directly over CRYPTO frame bytes at each encryption level and emits traffic secrets,
+// outbound CRYPTO bytes, and peer transport parameters.
+
 import "tls"
-
-extern "ssl" fn SSL_do_handshake(s: ptr): i32
-extern "ssl" fn SSL_get_error(s: ptr, r: i32): i32
-extern "ssl" fn SSL_set_quic_tls_cbs(s: ptr, d: ptr, arg: ptr): i32 optional
-extern "ssl" fn SSL_set_quic_tls_transport_params(s: ptr, p: ptr, n: int): i32 optional
-extern "ssl" fn SSL_read_ex(s: ptr, b: mut &[byte], n: int, got: mut &int): i32
-extern "ssl" fn SSL_set_num_tickets(s: ptr, n: int): i32
-extern "crypto" fn ERR_get_error(): u64
-extern "crypto" fn ERR_clear_error()
-extern "crypto" fn ERR_error_string_n(e: u64, buf: mut &[]byte, n: int)
-
-// Each returns its first argument (with n = 0 none touches memory): the
-// address of a callback as a ptr. One C name per callback type (SPEC 12: two
-// externs of one C name have the same types).
-extern "c" fn addrSend(f: extern fn(ptr, ptr, int, ptr, ptr): i32, src: ptr, n: int): ptr as "memmove"
-extern "c" fn addrRecv(f: extern fn(ptr, ptr, ptr, ptr): i32, src: ptr, n: int): ptr as "mempcpy"
-extern "c" fn addrRelease(f: extern fn(ptr, int, ptr): i32, src: ptr, n: int): ptr as "strncpy"
-extern "c" fn addrSecret(f: extern fn(ptr, u32, i32, ptr, int, ptr): i32, src: ptr, n: int): ptr as "stpncpy"
-extern "c" fn addrParams(f: extern fn(ptr, ptr, int, ptr): i32, src: ptr, n: int): ptr as "memcpy"
-extern "c" fn addrAlert(f: extern fn(ptr, byte, ptr): i32, c: i32, n: int): ptr as "memset"
+import "tls_msg" as tm
 
 pub const LEVEL_INITIAL = 0
 pub const LEVEL_EARLY = 1
 pub const LEVEL_HANDSHAKE = 2
 pub const LEVEL_APP = 3
 
-const SSL_ERROR_WANT_READ = 2
-const SSL_ERROR_WANT_WRITE = 3
-const MAX_PROVIDED = 262144    // CRYPTO bytes held per level before OpenSSL takes them
+const MAX_PROVIDED = 262144    // CRYPTO bytes held per level before consumed
 
 // What a step of the handshake produced, in order.
 pub type Event = closed {
@@ -60,7 +21,7 @@ pub type Event = closed {
     PeerParams([]byte)             // the peer's transport parameters (encoded)
 }
 
-// A failed handshake. alert is the TLS alert OpenSSL sent (0 if none):
+// A failed handshake. alert is the TLS alert sent (0 if none):
 // QUIC closes with CRYPTO_ERROR, 0x100 + alert (RFC 9001 4.8).
 pub type Error = record {
     pub alert: int
@@ -72,246 +33,106 @@ pub fn (e: &Error) toStr(): str {
 }
 
 // The QUIC error code for e: CRYPTO_ERROR with the alert, or
-// INTERNAL_ERROR's 0x1 when OpenSSL failed without one.
+// INTERNAL_ERROR's 0x1 when the handshake failed without one.
 pub fn (e: &Error) quicCode(): int { return if e.alert != 0 { 0x100 + e.alert } else { 1 } }
-
-// The state the callbacks share during an SSL call.
-type Bridge = record {
-    events: []Event
-    wlevel: int
-    offer: str              // CRYPTO bytes OpenSSL may take now (the current read level's)
-    lent: []ffi.Mem         // the record lent to OpenSSL until crypto_release_rcd (at most one)
-    alert: int
-    active: bool
-}
-
-var BRIDGE: Bridge = Bridge{events: [], wlevel: 0, offer: "", lent: [], alert: 0, active: false}
-var DISPATCH: once ffi.Mem
 
 // One connection's handshake.
 pub type Session = record {
     q: tls.QuicSsl
-    params: ffi.Mem         // our transport parameters: OpenSSL keeps the pointer until it sends them
-    inbox: []str            // CRYPTO bytes received, in order, by level, not yet given to OpenSSL
-    lent: []ffi.Mem         // the record OpenSSL holds between calls
+    core: tm.TlsSessionCore
     rlevel: int
     wlevel: int
     done: bool
     failed: bool
 }
 
-fn dispatch(): ffi.Mem {
-    var d = ffi.alloc(16 * 7)
-    let fns = [addrSend(cbSend, nullPtr(), 0), addrRecv(cbRecv, nullPtr(), 0), addrRelease(cbRelease, nullPtr(), 0),
-        addrSecret(cbSecret, nullPtr(), 0), addrParams(cbParams, nullPtr(), 0), addrAlert(cbAlert, i32(0), 0)]
-    for i in 0..6 {
-        d.setI32(4 * i, i32(2001 + i))      // OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_SEND ... _ALERT
-        d.setPtr(2 * i + 1, fns[i])
-    }
-    return d                                // the last entry stays {0, NULL}
-}
-
-// A size_t stored through a C pointer.
-fn pokeSize(p: ptr, n: int) {
-    for i in 0..8 { ffi.poke(p, i, byte((n >> (8 * i)) & 255)) }
-}
-
-fn cbSend(s: ptr, buf: ptr, n: int, consumed: ptr, arg: ptr): i32 {
-    let b = strToBytes(&ffi.bytes(buf, n))
-    BRIDGE.with(fn(h: mut &Bridge) { append(mut &h.events, Event.Send(h.wlevel, b.clone())) })
-    pokeSize(consumed, n)
-    return i32(1)
-}
-
-fn cbRecv(s: ptr, bufp: ptr, nread: ptr, arg: ptr): i32 {
-    BRIDGE.with(fn(h: mut &Bridge) {
-        if len(h.offer) == 0 || len(h.lent) > 0 {
-            pokeSize(nread, 0)
-        } else {
-            let m = ffi.copyBytes(&h.offer)
-            ffi.pokePtr(bufp, 0, m.ptr())
-            pokeSize(nread, len(h.offer))
-            append(mut &h.lent, m)
-            h.offer = ""
-        }
-    })
-    return i32(1)
-}
-
-fn cbRelease(s: ptr, n: int, arg: ptr): i32 {
-    BRIDGE.with(fn(h: mut &Bridge) {
-        if len(h.lent) > 0 { let m = pop(mut &h.lent) }
-    })
-    return i32(1)
-}
-
-fn cbSecret(s: ptr, level: u32, dir: i32, secret: ptr, n: int, arg: ptr): i32 {
-    let b = strToBytes(&ffi.bytes(secret, n))
-    let lv = int(level) & 0xffffffff
-    let d = int(dir) & 1
-    BRIDGE.with(fn(h: mut &Bridge) {
-        append(mut &h.events, Event.Secret(lv, d, b.clone()))
-        if d == 1 { h.wlevel = lv }
-    })
-    return i32(1)
-}
-
-fn cbParams(s: ptr, p: ptr, n: int, arg: ptr): i32 {
-    let b = strToBytes(&ffi.bytes(p, n))
-    BRIDGE.with(fn(h: mut &Bridge) { append(mut &h.events, Event.PeerParams(b.clone())) })
-    return i32(1)
-}
-
-fn cbAlert(s: ptr, code: byte, arg: ptr): i32 {
-    let c = int(code)
-    BRIDGE.with(fn(h: mut &Bridge) { h.alert = c })
-    return i32(1)
-}
-
-fn queueText(): str {
-    var out = ""
-    var buf = array(256, byte(0))
-    while true {
-        let e = ERR_get_error()
-        if e == u64(0) { break }
-        ERR_error_string_n(e, mut &buf, 256)
-        var n = 0
-        while n < len(buf) && buf[n] != byte(0) { n += 1 }
-        if len(out) > 0 { out += "; " }
-        out += strFromBytes(&buf[0..n])
-    }
-    return out
-}
-
-// Whether the loaded OpenSSL supports QUIC TLS callbacks (OpenSSL 3.5+).
-pub fn supported(): bool { return tls.versionAtLeast(3, 5) }
+// Pure-Lexell TLS 1.3 always supports QUIC TLS on all platforms.
+pub fn supported(): bool { return true }
 
 // A server session on ctx (a tls.server context: its certificate and key)
 // offering alpn ("h3"), sending localParams as our transport parameters.
 pub fn server(ctx: &tls.Context, alpn: &str, localParams: &[]byte): Result[Session, Error] {
+    if !ctx.isServer() { return Err(Error{alert: 0, msg: "quic_tls.server on a client context"}) }
     return newSession(ctx, alpn, "", localParams)
 }
 
 // A client session on ctx (a tls.client context) for serverName (SNI and
 // the certificate's name), offering alpn.
 pub fn client(ctx: &tls.Context, serverName: &str, alpn: &str, localParams: &[]byte): Result[Session, Error] {
+    if ctx.isServer() { return Err(Error{alert: 0, msg: "quic_tls.client on a server context"}) }
     return newSession(ctx, alpn, serverName, localParams)
 }
 
 fn newSession(ctx: &tls.Context, alpn: &str, serverName: &str, localParams: &[]byte): Result[Session, Error] {
-    if !supported() {
-        return Err(Error{alert: 0, msg: "QUIC TLS requires OpenSSL 3.5 or newer (found " + tls.libVersion() + ")"})
-    }
     let q = match ctx.quicSsl(alpn, serverName) {
         Ok(q) { q }
         Err(e) { return Err(Error{alert: 0, msg: e.toStr()}) }
     }
-    let d = DISPATCH.getOrSet(dispatch)
-    ERR_clear_error()
-    if int(SSL_set_quic_tls_cbs(q.ptr(), d.ptr(), nullPtr())) != 1 {
-        return Err(Error{alert: 0, msg: "SSL_set_quic_tls_cbs: " + queueText()})
-    }
-    let p = ffi.copyBytes(&strFromBytes(localParams))
-    if int(SSL_set_quic_tls_transport_params(q.ptr(), p.ptr(), p.size())) != 1 {
-        return Err(Error{alert: 0, msg: "SSL_set_quic_tls_transport_params: " + queueText()})
-    }
-    let t = SSL_set_num_tickets(q.ptr(), 0)     // no resumption: no NewSessionTicket after the handshake
-    return Ok(Session{q: q, params: p, inbox: ["", "", "", ""], lent: [], rlevel: LEVEL_INITIAL, wlevel: LEVEL_INITIAL,
-                      done: false, failed: false})
+    let core = q.newCore(localParams)
+    return Ok(Session{
+        q: q,
+        core: core,
+        rlevel: LEVEL_INITIAL,
+        wlevel: LEVEL_INITIAL,
+        done: false,
+        failed: false,
+    })
 }
 
-// Hands OpenSSL the next in-order CRYPTO bytes received at level; false
+// Buffers the next in-order CRYPTO bytes received at level; false
 // when more than MAX_PROVIDED bytes would wait (CRYPTO_BUFFER_EXCEEDED).
 pub fn (s: mut &Session) provide(level: int, data: &[byte]): bool {
-    if level < 0 || level > 3 { return false }
-    if len(s.inbox[level]) + len(data) > MAX_PROVIDED { return false }
-    s.inbox[level] += strFromBytes(data)
+    if level < 0 || level > 3 || level == LEVEL_EARLY { return false }
+    if s.core.quicPending(level) + len(data) > MAX_PROVIDED { return false }
+    s.core.feedQuic(level, data)
     return true
 }
 
-// Runs the handshake as far as the bytes provided allow, and gives what it
-// produced. After the handshake, bytes at LEVEL_APP are read as
-// post-handshake messages (and ignored: no tickets or key updates come by
-// TLS in QUIC).
+// Runs the handshake as far as the bytes provided allow, and returns the events produced.
 pub fn (s: mut &Session) advance(): Result[[]Event, Error] {
     var out: []Event = []
     if s.failed { return Err(Error{alert: 0, msg: "the handshake has failed"}) }
-    var rounds = 0
-    while rounds < 8 {
-        rounds += 1
-        let before = s.rlevel
-        let offer = replace(mut &s.inbox[s.rlevel], "")
-        let offered = len(offer)
-        let wl = s.wlevel
-        var lent = replace(mut &s.lent, [])
-        BRIDGE.with(fn(h: mut &Bridge) {
-            if h.active { panic("quic_tls: nested SSL call") }
-            h.active = true
-            h.wlevel = wl
-            h.offer = offer.clone()
-            h.lent = replace(mut &lent, [])
-            h.alert = 0
-        })
-        ERR_clear_error()
-        var r = 1
-        var sslErr = 0
-        if !s.done {
-            r = int(SSL_do_handshake(s.q.ptr()))
-            if r != 1 { sslErr = int(SSL_get_error(s.q.ptr(), i32(r))) }
-        } else if offered > 0 {
-            var buf = array(1, byte(0))
-            var got = 0
-            r = int(SSL_read_ex(s.q.ptr(), mut &buf, 0, mut &got))
-            if r != 1 { sslErr = int(SSL_get_error(s.q.ptr(), i32(r))) }
-        }
-        var left = ""
-        var evs: []Event = []
-        var nwl = 0
-        var alert = 0
-        BRIDGE.with(fn(h: mut &Bridge) {
-            left = replace(mut &h.offer, "")
-            evs = replace(mut &h.events, [])
-            lent = replace(mut &h.lent, [])
-            nwl = h.wlevel
-            alert = h.alert
-            h.active = false
-        })
-        s.lent = lent
-        s.wlevel = nwl
-        if len(left) > 0 { s.inbox[before] = left + s.inbox[before] }    // not taken yet: keep it first
-        for ev in evs {
-            match &ev {
-                Event.Secret(level, dir, _) { if dir == 0 { s.rlevel = level } }
-                else {}
+    let res = s.core.advance()
+    let cevs = s.core.takeQuicEvents()
+    for ev in cevs {
+        match ev {
+            tm.CoreEvent.QuicSend(lvl, d) {
+                s.wlevel = lvl
+                append(mut &out, Event.Send(lvl, d))
             }
-            append(mut &out, ev)
+            tm.CoreEvent.QuicSecret(lvl, dir, _suite, sec) {
+                if dir == 0 { s.rlevel = lvl } else { s.wlevel = lvl }
+                append(mut &out, Event.Secret(lvl, dir, sec))
+            }
+            tm.CoreEvent.QuicPeerParams(p) {
+                append(mut &out, Event.PeerParams(p))
+            }
+            tm.CoreEvent.AlertOut(_) {}
         }
-        if r == 1 && !s.done { s.done = true }
-        if r != 1 && sslErr != SSL_ERROR_WANT_READ && sslErr != SSL_ERROR_WANT_WRITE {
-            s.failed = true
-            let q = queueText()
-            return Err(Error{alert: alert, msg: if len(q) > 0 { q } else { "handshake failed (" + sslErr.toStr() + ")" }})
-        }
-        // go on while the read level moved on and bytes wait at the new one
-        let progressed = s.rlevel != before || (offered > 0 && len(left) < offered)
-        if !progressed || len(s.inbox[s.rlevel]) == 0 { break }
     }
-    return Ok(out)
+    match res {
+        Ok(open) {
+            if open { s.done = true }
+            return Ok(out)
+        }
+        Err(f) {
+            s.failed = true
+            return Err(Error{alert: f.alert, msg: f.msg.clone()})
+        }
+    }
 }
 
-// Whether the handshake has completed (on a server: the client's Finished
-// verified).
+// Whether the handshake has completed.
 pub fn (s: &Session) isDone(): bool { return s.done }
 
-// The ALPN protocol selected ("" for none: QUIC must then close with
-// CRYPTO_ERROR 0x178, no_application_protocol).
-pub fn (s: &Session) alpn(): str { return s.q.selectedAlpn() }
+// The ALPN protocol selected ("" for none).
+pub fn (s: &Session) alpn(): str { return s.core.selectedAlpnStr() }
 
 // The cipher suite's TLS name ("TLS_AES_128_GCM_SHA256", ...).
-pub fn (s: &Session) cipherName(): str { return s.q.cipherName() }
+pub fn (s: &Session) cipherName(): str { return s.core.cipherNameStr() }
 
 pub fn (s: &Session) readLevel(): int { return s.rlevel }
 pub fn (s: &Session) writeLevel(): int { return s.wlevel }
 
-// CRYPTO bytes provided at level and not yet taken by OpenSSL.
-pub fn (s: &Session) pending(level: int): int { return len(s.inbox[level]) }
+// CRYPTO bytes provided at level and not yet consumed.
+pub fn (s: &Session) pending(level: int): int { return s.core.quicPending(level) }

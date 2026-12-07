@@ -153,7 +153,7 @@ def main(argv=None):
     unexpected = [(t, e) for t, e in bad if t not in known and t not in flaky]
     knownBad = [(t, e) for t, e in bad if t in known and t not in flaky]
     flakyBad = [t for t, e in bad if t in flaky]
-    ran = {t for t, e in res}
+    ran = {t for t, e in res if e is None or not e.startswith('skip')}
     healed = sorted(((known | flaky) & ran) - {t for t, e in bad} - flaky)
     if a.verbose:
         for t, e in skipped:

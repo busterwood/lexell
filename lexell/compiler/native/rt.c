@@ -5036,6 +5036,7 @@ int64_t lxllib_net_spare(void) {
     return SYS(S_OPEN, "/dev/null", K_O_CLOEXEC, 0);              /* O_RDONLY */
 }
 int64_t lxllib_random(uint8_t* b, int64_t n) {
+    if (n < 0) return -22;
     int64_t k = 0;
     while (k < n) {
         i64 r = SYS(S_GETRANDOM, b + k, n - k, 0);
@@ -5043,6 +5044,10 @@ int64_t lxllib_random(uint8_t* b, int64_t n) {
         if (r < 0) return r;
         k += r;
     }
+    return 0;
+}
+int64_t lxllib_win_root_certs(uint8_t* dst, int64_t cap) {
+    (void)dst; (void)cap;
     return 0;
 }
 int64_t lxllib_nofile(int64_t want) {
