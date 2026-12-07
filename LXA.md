@@ -323,7 +323,7 @@ providers:
         thinking: { style: deepseek, default: high, preserve: true }
 ```
 
-For HTTPS servers using an internal CA or self-signed certificate, a provider entry also accepts `ca_file` (path to a PEM CA bundle; `~/` is expanded) and `insecure_skip_verify: true` (skip certificate verification).
+For HTTPS servers using an internal CA or self-signed certificate, or behind a proxy, a provider entry also accepts `ca_file` (path to a PEM CA bundle; `~/` is expanded), `insecure_skip_verify: true` (skip certificate verification), and `proxy` (HTTP proxy URL; by default `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` environment variables apply, or set `proxy: direct` to bypass them).
 
 Gemini keys come from Google AI Studio and are billed by Google Cloud, apart from a
 Google AI subscription (the plans include some monthly Cloud credit). Google lets no

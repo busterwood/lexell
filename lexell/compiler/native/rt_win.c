@@ -2177,17 +2177,25 @@ char* strerror(int e) {
     case 34: return (char*)"Numerical result out of range";
     case 36: return (char*)"File name too long";
     case 39: return (char*)"Directory not empty";
+    case 88: return (char*)"Socket operation on non-socket";
+    case 90: return (char*)"Message too long";
+    case 92: return (char*)"Protocol not available";
     case 95: return (char*)"Operation not supported";
     case 98: return (char*)"Address already in use";
     case 99: return (char*)"Cannot assign requested address";
     case 100: return (char*)"Network is down";
     case 101: return (char*)"Network is unreachable";
+    case 102: return (char*)"Network dropped connection on reset";
     case 103: return (char*)"Software caused connection abort";
     case 104: return (char*)"Connection reset by peer";
+    case 105: return (char*)"No buffer space available";
     case 107: return (char*)"Transport endpoint is not connected";
+    case 108: return (char*)"Cannot send after transport endpoint shutdown";
     case 110: return (char*)"Connection timed out";
     case 111: return (char*)"Connection refused";
+    case 112: return (char*)"Host is down";
     case 113: return (char*)"No route to host";
+    case 125: return (char*)"Operation canceled";
     default: return (char*)"Unknown error";
     }
 }
@@ -3971,15 +3979,26 @@ static int rt_wsa(int e) {
     case 10024: return 24;       /* WSAEMFILE */
     case 10035: return 11;       /* WSAEWOULDBLOCK: EAGAIN */
     case 10036: return 115;      /* WSAEINPROGRESS */
+    case 10038: return 88;       /* WSAENOTSOCK */
+    case 10040: return 90;       /* WSAEMSGSIZE */
+    case 10042: return 92;       /* WSAENOPROTOOPT */
+    case 10045: return 95;       /* WSAEOPNOTSUPP */
     case 10047: return 97;       /* WSAEAFNOSUPPORT */
     case 10048: return 98;       /* WSAEADDRINUSE */
     case 10049: return 99;       /* WSAEADDRNOTAVAIL */
+    case 10050: return 100;      /* WSAENETDOWN */
     case 10051: return 101;      /* WSAENETUNREACH */
-    case 10053: return 125;      /* WSAECONNABORTED: ECANCELED */
-    case 10054: return 104;      /* WSAECONNRESET: ECONNRESET */
+    case 10052: return 102;      /* WSAENETRESET */
+    case 10053: return 103;      /* WSAECONNABORTED */
+    case 10054: return 104;      /* WSAECONNRESET */
+    case 10055: return 105;      /* WSAENOBUFS */
+    case 10057: return 107;      /* WSAENOTCONN */
+    case 10058: return 108;      /* WSAESHUTDOWN */
     case 10060: return 110;      /* WSAETIMEDOUT */
     case 10061: return 111;      /* WSAECONNREFUSED */
+    case 10064: return 112;      /* WSAEHOSTDOWN */
     case 10065: return 113;      /* WSAEHOSTUNREACH */
+    case 10101: return 104;      /* WSAEDISCON */
     default: return 5;           /* EIO */
     }
 }
@@ -3999,7 +4018,7 @@ static int64_t rt_net_adopt(SOCKET s) {
 /* ---- the tasks parked on sockets, and the select that wakes them */
 
 typedef struct { uint32_t count; SOCKET fds[256]; } rt_fdset;
-typedef struct { int64_t sec, usec; } rt_timeval;
+typedef struct { int32_t sec, usec; } rt_timeval;
 #define RT_FDSET_MAX 256
 
 static int rt_sock_busy(void) {

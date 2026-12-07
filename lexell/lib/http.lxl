@@ -49,6 +49,7 @@
 // before the real one, and Options.maxRedirects redirects.
 
 import "strings"
+import "base64"
 
 import "task"
 import "net"
@@ -742,6 +743,7 @@ pub type Options = value record {
                                    // store) with ALPN h2,http/1.1; caFile, insecureSkipVerify, pins, ...
     pub http2: bool                // negotiate HTTP/2 over TLS (ALPN "h2"); true by default
     pub h2c: bool                  // use prior-knowledge cleartext HTTP/2 for http:// URLs; false by default
+    pub proxy: str                 // HTTP proxy URL ("" reads HTTPS_PROXY/HTTP_PROXY/NO_PROXY; "direct" disables)
     codecs: Option[task.Shared[CodecList]]
 }
 
@@ -753,7 +755,7 @@ pub fn defaults(): Options {
     t.alpn = "h2,http/1.1"
     return Options{maxPerHost: 16, timeoutMs: 30000, maxBody: 16777216, redirects: true, maxRedirects: 10,
                    allowHttpsToHttp: false, idleTimeoutMs: 90000, userAgent: "lxl", tls: t, http2: true, h2c: false,
-                   codecs: None}
+                   proxy: "", codecs: None}
 }
 
 // Register a ContentCodec (e.g. zstd.codec(), zlib.gzipCodec(), zlib.deflateCodec())
@@ -789,7 +791,7 @@ pub fn (o: &Options) clone(): Options {
         redirects: o.redirects, maxRedirects: o.maxRedirects,
         allowHttpsToHttp: o.allowHttpsToHttp, idleTimeoutMs: o.idleTimeoutMs,
         userAgent: o.userAgent.clone(), tls: o.tls.clone(), http2: o.http2, h2c: o.h2c,
-        codecs: cloneCodecs(&o.codecs)
+        proxy: o.proxy.clone(), codecs: cloneCodecs(&o.codecs)
     }
 }
 
@@ -1131,39 +1133,257 @@ fn (c: &Conn) isGone(): bool {
     }
 }
 
+type Proxy = value record {
+    active: bool
+    scheme: str
+    host: str
+    port: int
+    hostPort: str
+    auth: str          // "Basic <base64>" or ""
+}
+
+fn noProxy(): Proxy {
+    return Proxy{active: false, scheme: "", host: "", port: 0, hostPort: "", auth: ""}
+}
+
+fn hexVal(c: byte): int {
+    if c >= '0' && c <= '9' { return int(c - '0') }
+    if c >= 'a' && c <= 'f' { return int(c - 'a') + 10 }
+    if c >= 'A' && c <= 'F' { return int(c - 'A') + 10 }
+    return -1
+}
+
+fn unescapeCred(s: &str): str {
+    if strings.indexOf(s, "%", 0) < 0 { return s.clone() }
+    var out: []byte = withCapacity(len(s))
+    var i = 0
+    while i < len(s) {
+        if s[i] == '%' && i + 2 < len(s) {
+            let a = hexVal(s[i + 1])
+            let b = hexVal(s[i + 2])
+            if a >= 0 && b >= 0 {
+                append(mut &out, byte(a * 16 + b))
+                i += 3
+                continue
+            }
+        }
+        append(mut &out, s[i])
+        i += 1
+    }
+    return strFromBytes(&out)
+}
+
+fn stripBrackets(s: &str): str {
+    if len(s) >= 2 && s[0] == '[' && s[len(s) - 1] == ']' { return s[1..len(s) - 1].clone() }
+    return s.clone()
+}
+
+fn parseProxy(raw: &str, us: &str): Result[Proxy, Error] {
+    let trimmed = strings.trim(raw)
+    if len(trimmed) == 0 || equalFold(&trimmed, "direct") || equalFold(&trimmed, "none") {
+        return Ok(noProxy())
+    }
+    var scheme = "http"
+    var rest = trimmed.clone()
+    let sc = strings.indexOf(&trimmed, "://", 0)
+    if sc >= 0 {
+        scheme = strings.toLowerAscii(&(trimmed[0..sc]))
+        rest = trimmed[sc + 3..].clone()
+    }
+    if scheme != "http" && scheme != "https" {
+        return Err(err(Kind.Url, &("unsupported proxy scheme '" + scheme + "'"), us))
+    }
+    let slash = strings.indexOf(&rest, "/", 0)
+    var authPart = if slash >= 0 { rest[0..slash].clone() } else { rest }
+    var basic = ""
+    let at = strings.lastIndexOf(&authPart, "@")
+    if at >= 0 {
+        let cred = unescapeCred(&(authPart[0..at]))
+        basic = "Basic " + base64.encode(&cred)
+        authPart = authPart[at + 1..].clone()
+    }
+    let u = match url.parse(&(scheme + "://" + authPart)) {
+        Ok(x) { x }
+        Err(e) { return Err(err(Kind.Url, &("invalid proxy URL: " + e.msg), us)) }
+    }
+    return Ok(Proxy{active: true, scheme: u.scheme.clone(), host: u.host.clone(), port: u.port,
+                     hostPort: u.hostPort(), auth: basic})
+}
+
+fn firstEnv(names: &[]str): str {
+    for n in names {
+        match os.env(n) {
+            Some(v) {
+                let t = strings.trim(&v)
+                if len(t) > 0 { return t }
+            }
+            None {}
+        }
+    }
+    return ""
+}
+
+fn proxyBypassed(u: &url.Url): bool {
+    let raw = firstEnv(&["NO_PROXY", "no_proxy"])
+    if len(raw) == 0 { return false }
+    let host = strings.toLowerAscii(&u.host)
+    for item in strings.splitByte(&raw, ',') {
+        let tok = strings.trim(&item)
+        if len(tok) == 0 { continue }
+        if tok == "*" { return true }
+        var pat = tok.clone()
+        var patPort = 0
+        if strByte(&pat, 0) == '[' {
+            let close = strings.indexOf(&pat, "]", 0)
+            if close > 0 && close + 1 < len(pat) && pat[close + 1] == ':' {
+                patPort = strings.parseIntOpt(&(pat[close + 2..])).unwrapOr(-1)
+                pat = pat[1..close].clone()
+            } else {
+                pat = stripBrackets(&pat)
+            }
+        } else {
+            let c1 = strings.indexOf(&pat, ":", 0)
+            let c2 = strings.lastIndexOf(&pat, ":")
+            if c1 >= 0 && c1 == c2 {
+                patPort = strings.parseIntOpt(&(pat[c1 + 1..])).unwrapOr(-1)
+                pat = pat[0..c1].clone()
+            }
+        }
+        if patPort < 0 { continue }
+        if patPort > 0 && patPort != u.port { continue }
+        let p = strings.toLowerAscii(&pat)
+        if p == host { return true }
+        if len(p) > 1 && p[0] == '.' {
+            let bare = p[1..].clone()
+            if host == bare || strings.endsWith(&host, &p) { return true }
+        } else if strings.endsWith(&host, &("." + p)) {
+            return true
+        }
+    }
+    return false
+}
+
+fn resolveProxy(opts: &Options, u: &url.Url, us: &str): Result[Proxy, Error] {
+    if len(strings.trim(&opts.proxy)) > 0 {
+        return parseProxy(&opts.proxy, us)
+    }
+    if proxyBypassed(u) { return Ok(noProxy()) }
+    let raw = if u.scheme == "https" {
+        firstEnv(&["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"])
+    } else {
+        firstEnv(&["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"])
+    }
+    if len(raw) == 0 { return Ok(noProxy()) }
+    return parseProxy(&raw, us)
+}
+
+fn tunnelConnect(nc: &net.Conn, u: &url.Url, p: &Proxy, us: &str, w: Where): Result[Unit, Error] {
+    let target = u.hostPort()
+    var req = "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n"
+    if len(p.auth) > 0 { req += "Proxy-Authorization: " + p.auth + "\r\n" }
+    req += "\r\n"
+    match nc.writeStr(&req, w) {
+        Ok(_) {}
+        Err(e) { return Err(ioErr(sockErr(e), true, us)) }
+    }
+    var buf: []byte = withCapacity(256)
+    var one = array(1, byte(0))
+    while true {
+        let n = match nc.read(mut &one, w) {
+            Ok(k) { k }
+            Err(e) { return Err(ioErr(sockErr(e), true, us)) }
+        }
+        if n == 0 {
+            return Err(err(Kind.Connect, &("proxy closed during CONNECT to " + target), us))
+        }
+        append(mut &buf, one[0])
+        let m = len(buf)
+        if m > MAX_HEAD + 4 {
+            return Err(err(Kind.TooLarge, "proxy CONNECT reply head over 64 KiB", us))
+        }
+        if m >= 4 && buf[m - 4] == '\r' && buf[m - 3] == '\n' && buf[m - 2] == '\r' && buf[m - 1] == '\n' {
+            break
+        }
+    }
+    let head = strFromBytes(&buf[0..len(buf) - 4])
+    var e = 0
+    while e < len(head) && head[e] != '\r' && head[e] != '\n' { e += 1 }
+    let st = match parseStatus(&(head[0..e])) {
+        Ok(s) { s }
+        Err(msg) { return Err(err(Kind.Protocol, &("proxy CONNECT: " + msg), us)) }
+    }
+    if e < len(head) {
+        if head[e] != '\r' || e + 1 >= len(head) || head[e + 1] != '\n' {
+            return Err(err(Kind.Protocol, "proxy CONNECT: header line not ended by CRLF", us))
+        }
+        var hdrs = newHeaders()
+        match parseFields(&head, e + 2, mut &hdrs, MAX_HEADERS) {
+            Ok(_) {}
+            Err(msg) { return Err(err(Kind.Protocol, &("proxy CONNECT: " + msg), us)) }
+        }
+    }
+    if st.code != 200 {
+        let msg = if len(st.reason) > 0 {
+            "proxy CONNECT " + target + ": HTTP " + intToStr(st.code) + " " + st.reason
+        } else {
+            "proxy CONNECT " + target + ": HTTP " + intToStr(st.code)
+        }
+        return Err(err(Kind.Connect, &msg, us))
+    }
+    return Ok(Unit{})
+}
+
 type Dialed = closed {
     H1(Conn)
     H2(h2client.Conn)
 }
 
-// A new connection to u's server; for https, with its TLS handshake done
+// A new connection to u's server (or via proxy); for https, with its TLS handshake done
 // (the server's certificate verified for u.host). Negotiates HTTP/2 when
-// ALPN chooses "h2" (or when opts.h2c is set on plain http://).
-fn dialConn(sh: &task.Shared[PoolState], opts: &Options, u: &url.Url, us: &str, w: Where): Result[Dialed, Error] {
+// ALPN chooses "h2" (or when opts.h2c is set on direct plain http://).
+fn dialConn(sh: &task.Shared[PoolState], opts: &Options, u: &url.Url, proxy: &Proxy, us: &str, w: Where): Result[Dialed, Error] {
     var ctx: Option[tls.Context] = None             // first: bad TLS options fail before connecting
-    if u.scheme == "https" { ctx = Some(try tlsContext(sh, us)) }
-    let nc = match net.dial(&(u.hostPort()), w) {
+    if u.scheme == "https" {
+        if proxy.active && proxy.scheme != "http" {
+            return Err(err(Kind.Url, "an https proxy cannot tunnel https requests (use http://)", us))
+        }
+        ctx = Some(try tlsContext(sh, us))
+    } else if proxy.active && proxy.scheme == "https" {
+        var po = opts.tls.clone()
+        po.alpn = "http/1.1"
+        let pctx = match tls.client(po) {
+            Ok(x) { x }
+            Err(e) { return Err(err(Kind.Tls, &(e.kind.toStr() + ": " + e.msg), us)) }
+        }
+        ctx = Some(pctx)
+    }
+    let dialTarget = if proxy.active { proxy.hostPort.clone() } else { u.hostPort() }
+    let nc = match net.dial(&dialTarget, w) {
         Ok(x) { x }
         Err(e) { return Err(ioErr(sockErr(e), true, us)) }
     }
     // TCP_NODELAY is a latency hint; some proxies and Winsock providers reject it.
     let _nd = nc.setNoDelay(true)
+    if proxy.active && u.scheme == "https" {
+        try tunnelConnect(&nc, u, proxy, us, w)
+    }
     var tcOpt: Option[tls.Context] = None
     match move(ctx) {
         Some(x) { tcOpt = Some(x) }
         None {
-            if opts.h2c {
+            if !proxy.active && opts.h2c {
                 return Ok(Dialed.H2(h2client.newConn(nc, None, opts.idleTimeoutMs)))
             }
             return Ok(Dialed.H1(Conn{s: Stream.Tcp(nc), buf: array(BUF, byte(0)), r: 0, w: 0, idleSince: 0, idleUntil: 0, check: false}))
         }
     }
     let tc = replace(mut &tcOpt, None).unwrap()
-    let t = match tc.connect(nc, &u.host, w) {
+    let tlsHost = if u.scheme == "https" { &u.host } else { &proxy.host }
+    let t = match tc.connect(nc, tlsHost, w) {
         Ok(x) { x }
         Err(e) { return Err(ioErr(tlsErr(e), true, us)) }
     }
-    if opts.http2 && t.alpn() == "h2" {
+    if u.scheme == "https" && opts.http2 && t.alpn() == "h2" {
         let tls.Parts{engine: eng, sock: sock} = t.intoParts()
         return Ok(Dialed.H2(h2client.newConn(sock, Some(eng), opts.idleTimeoutMs)))
     }
@@ -2034,8 +2254,8 @@ fn h2Exchange(c: &Client, hc: &h2client.Conn, opts: &Options, u: &url.Url, us: &
 
 // A new connection for a place held in the pool; on an error the place is
 // given back.
-fn dialHeld(c: &Client, opts: &Options, key: &str, u: &url.Url, us: &str, w: Where): Result[Dialed, Error] {
-    match dialConn(&c.sh, opts, u, us, w) {
+fn dialHeld(c: &Client, opts: &Options, key: &str, u: &url.Url, proxy: &Proxy, us: &str, w: Where): Result[Dialed, Error] {
+    match dialConn(&c.sh, opts, u, proxy, us, w) {
         Ok(x) { return Ok(x) }
         Err(e) {
             release(&c.sh, key, None)
@@ -2048,7 +2268,7 @@ fn dialHeld(c: &Client, opts: &Options, key: &str, u: &url.Url, us: &str, w: Whe
 // connection when a kept-alive one turns out closed before any of the reply
 // came, if the method is idempotent. The place in the pool that acquire
 // gives is the Response's; on an error it is given back here.
-fn exchange(c: &Client, opts: &Options, u: &url.Url, us: &str, key: &str, method: &str, auth: &str,
+fn exchange(c: &Client, opts: &Options, u: &url.Url, proxy: &Proxy, us: &str, key: &str, method: &str, auth: &str,
             reqHdrs: &Headers, body: &str, wire: &Wire, acceptEnc: &str, autoDecomp: bool, deadline: int, w: Where): Result[Response, Error] {
     var conn = gone()
     var reused = false
@@ -2056,7 +2276,7 @@ fn exchange(c: &Client, opts: &Options, u: &url.Url, us: &str, key: &str, method
 
     // 1. Single-flight HTTP/2 pool lookup & dial (prevents cold-start thundering herd
     //    and caps live H2 connections per host at opts.maxPerHost).
-    let tryH2 = (u.scheme == "https" && opts.http2) || (u.scheme == "http" && opts.h2c)
+    let tryH2 = (u.scheme == "https" && opts.http2) || (!proxy.active && u.scheme == "http" && opts.h2c)
     if tryH2 {
         var ioRetries = 0
         var refusedRetries = 0
@@ -2133,7 +2353,7 @@ fn exchange(c: &Client, opts: &Options, u: &url.Url, us: &str, key: &str, method
                 }
             } else {
                 // Single-flight dial
-                match dialConn(&c.sh, opts, u, us, w) {
+                match dialConn(&c.sh, opts, u, proxy, us, w) {
                     Ok(d) {
                         count(&c.sh, true)
                         match d {
@@ -2180,7 +2400,7 @@ fn exchange(c: &Client, opts: &Options, u: &url.Url, us: &str, key: &str, method
         match move(got) {
             Some(x) { conn = x }
             None {
-                let d = try dialHeld(c, opts, key, u, us, w)
+                let d = try dialHeld(c, opts, key, u, proxy, us, w)
                 count(&c.sh, true)
                 match d {
                     Dialed.H2(hc) {
@@ -2198,7 +2418,7 @@ fn exchange(c: &Client, opts: &Options, u: &url.Url, us: &str, key: &str, method
     }
     if reused && conn.check && !conn.s.quiet() {
         reused = false                   // closed by the server meanwhile (or it sent something): a new one
-        let d = try dialHeld(c, opts, key, u, us, w)
+        let d = try dialHeld(c, opts, key, u, proxy, us, w)
         count(&c.sh, true)
         match d {
             Dialed.H2(hc) {
@@ -2219,7 +2439,7 @@ fn exchange(c: &Client, opts: &Options, u: &url.Url, us: &str, key: &str, method
             release(&c.sh, key, None)
             return Err(f.e.clone())
         }
-        let d = try dialHeld(c, opts, key, u, us, w)
+        let d = try dialHeld(c, opts, key, u, proxy, us, w)
         count(&c.sh, true)
         count(&c.sh, false)
         match d {
@@ -2260,13 +2480,15 @@ fn exchange(c: &Client, opts: &Options, u: &url.Url, us: &str, key: &str, method
 // The wire form of a request to u: its head (request line, Host,
 // User-Agent, the request's headers, Content-Length), and its body, in the
 // same bytes when it is small. auth: u.authority().
-fn wireOf(method: &str, u: &url.Url, us: &str, auth: &str, h: &Headers, body: &str, ua: &str, acceptEnc: &str): Result[Wire, Error] {
+fn wireOf(method: &str, u: &url.Url, us: &str, auth: &str, h: &Headers, body: &str, ua: &str, acceptEnc: &str,
+          absTarget: bool, proxyAuth: &str): Result[Wire, Error] {
     if !isToken(method) { return Err(err(Kind.Invalid, &("an invalid method '" + method + "'"), us)) }
     var hasHost = false
     var hasUa = false
     var hasLen = false
     var hasAe = false
     var hasRange = false
+    var hasProxyAuth = false
     for x in h.list {
         if !isToken(&x.name) { return Err(err(Kind.Invalid, &("an invalid header name '" + x.name + "'"), us)) }
         if !isFieldValue(&x.value) { return Err(err(Kind.Invalid, &("a control character in the header " + x.name), us)) }
@@ -2283,6 +2505,7 @@ fn wireOf(method: &str, u: &url.Url, us: &str, auth: &str, h: &Headers, body: &s
         if equalFold(&x.name, "User-Agent") { hasUa = true }
         if equalFold(&x.name, "Accept-Encoding") { hasAe = true }
         if equalFold(&x.name, "Range") { hasRange = true }
+        if equalFold(&x.name, "Proxy-Authorization") { hasProxyAuth = true }
         if equalFold(&x.name, "Transfer-Encoding") {
             return Err(err(Kind.Invalid, "Transfer-Encoding is set (request bodies are sent with a Content-Length)", us))
         }
@@ -2293,15 +2516,18 @@ fn wireOf(method: &str, u: &url.Url, us: &str, auth: &str, h: &Headers, body: &s
         }
     }
     let path: &str = if len(u.path) == 0 { "/" } else { &u.path }
+    var target = if absTarget { u.scheme + "://" + auth + path } else { path.clone() }
+    if u.hasQuery { target += "?" + u.query }
     let withUa = !hasUa && len(ua) > 0
     let withAe = !hasAe && !hasRange && len(acceptEnc) > 0 && method != "HEAD"
+    let withProxyAuth = len(proxyAuth) > 0 && !hasProxyAuth
     let clen = if !hasLen && (len(body) > 0 || bodyMethod(method)) { intToStr(len(body)) } else { "" }
     let inline = len(body) <= SMALL_BODY
-    var n = len(method) + 1 + len(path) + 11
-    if u.hasQuery { n += 1 + len(u.query) }
+    var n = len(method) + 1 + len(target) + 11
     if !hasHost { n += 8 + len(auth) }
     if withUa { n += 14 + len(ua) }
     if withAe { n += 19 + len(acceptEnc) }
+    if withProxyAuth { n += 23 + len(proxyAuth) }
     for x in h.list { n += len(x.name) + len(x.value) + 4 }
     if len(clen) > 0 { n += 18 + len(clen) }
     n += 2
@@ -2310,11 +2536,7 @@ fn wireOf(method: &str, u: &url.Url, us: &str, auth: &str, h: &Headers, body: &s
     var at = 0
     at = putStr(mut &b, at, method)
     at = putStr(mut &b, at, " ")
-    at = putStr(mut &b, at, &path)
-    if u.hasQuery {
-        at = putStr(mut &b, at, "?")
-        at = putStr(mut &b, at, &u.query)
-    }
+    at = putStr(mut &b, at, &target)
     at = putStr(mut &b, at, " HTTP/1.1\r\n")
     if !hasHost {
         at = putStr(mut &b, at, "Host: ")
@@ -2329,6 +2551,11 @@ fn wireOf(method: &str, u: &url.Url, us: &str, auth: &str, h: &Headers, body: &s
     if withAe {
         at = putStr(mut &b, at, "Accept-Encoding: ")
         at = putStr(mut &b, at, acceptEnc)
+        at = putStr(mut &b, at, "\r\n")
+    }
+    if withProxyAuth {
+        at = putStr(mut &b, at, "Proxy-Authorization: ")
+        at = putStr(mut &b, at, proxyAuth)
         at = putStr(mut &b, at, "\r\n")
     }
     for x in h.list {
@@ -2411,10 +2638,15 @@ fn (c: &Client) follow(opts: &Options, rq: &Request, first: url.Url, deadline: i
     let acceptEnc = opts.acceptEncoding()
     while true {
         let auth = u.authority()
+        let proxy = try resolveProxy(opts, &u, &us)
+        let absTarget = proxy.active && u.scheme == "http"
+        let proxyAuth: &str = if absTarget { &proxy.auth } else { "" }
         let curHdrs: &Headers = if hops == 0 { &rq.headers } else { &h }
         let autoDecomp = len(acceptEnc) > 0 && !curHdrs.has("Accept-Encoding") && !curHdrs.has("Range") && method != "HEAD"
-        let wire = try wireOf(&method, &u, &us, &auth, curHdrs, &body, &opts.userAgent, &acceptEnc)
-        let r = try exchange(c, opts, &u, &us, &(u.scheme + "://" + auth), &method, &auth, curHdrs, &body, &wire, &acceptEnc, autoDecomp, deadline, w)
+        let wire = try wireOf(&method, &u, &us, &auth, curHdrs, &body, &opts.userAgent, &acceptEnc, absTarget, proxyAuth)
+        let key = if proxy.active { "via:" + proxy.scheme + "://" + proxy.hostPort + "|" + u.scheme + "://" + auth }
+                  else { u.scheme + "://" + auth }
+        let r = try exchange(c, opts, &u, &proxy, &us, &key, &method, &auth, curHdrs, &body, &wire, &acceptEnc, autoDecomp, deadline, w)
         if !opts.redirects || !isRedirect(r.status) { return Ok(r) }
         let loc = match r.headers.get("Location") {
             Some(l) { l.clone() }

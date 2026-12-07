@@ -1,0 +1,333 @@
+// http_proxy: HTTP/1.1 absolute-form proxy, HTTPS CONNECT tunnel with
+// Proxy-Authorization (Basic), 407 failure, HTTPS_PROXY/HTTP_PROXY/NO_PROXY
+// env vars, and Options.proxy = "direct" override.
+// needs: ssl
+// expect: http proxy: 200 via-proxy | target ok=true auth ok=true
+// expect: https connect: 200 hello | connect ok=true auth ok=true
+// expect: env https: 200 hello
+// expect: no_proxy: 200 direct
+// expect: direct override: 200 direct
+// expect: connect 407: connect failed=true 407=true
+import "task"
+import "net"
+import "os"
+import "io"
+import "http"
+import "tls"
+import "base64"
+import "strings"
+import "../support/tlstest" as tt
+
+type ProxyState = record {
+    lastMethod: str
+    lastTarget: str
+    lastProxyAuth: str
+    connectTarget: str
+    connectAuth: str
+    directHits: int
+}
+
+type HeadPair = record {
+    head: str
+    left: str
+}
+
+// Reads until \r\n\r\n and returns headWithoutTerm + leftoverBytes.
+fn readHttpHead(c: &net.Conn): Result[HeadPair, io.IoError] {
+    var raw = ""
+    var buf = array(1024, byte(0))
+    while true {
+        let k = strings.indexOf(&raw, "\r\n\r\n", 0)
+        if k >= 0 {
+            return Ok(HeadPair{head: raw[0..k].clone(), left: raw[k + 4..].clone()})
+        }
+        let n = try c.read(mut &buf)
+        if n == 0 { return Ok(HeadPair{head: raw, left: ""}) }
+        raw += strFromBytes(&buf[0..n])
+    }
+    return Ok(HeadPair{head: "", left: ""})
+}
+
+fn pumpOne(from: net.Conn, to: net.Conn): int {
+    var buf = array(16384, byte(0))
+    while true {
+        match from.read(mut &buf) {
+            Ok(n) {
+                if n == 0 {
+                    let _s = to.closeWrite()
+                    return 0
+                }
+                match to.write(&buf[0..n]) {
+                    Ok(_) {}
+                    Err(_) { return 0 }
+                }
+            }
+            Err(_) { return 0 }
+        }
+    }
+    return 0
+}
+
+type TunnelHalf = record { from: net.Conn; to: net.Conn }
+
+fn runTunnelHalf(h: TunnelHalf): int {
+    let TunnelHalf{from: f, to: t} = move(h)
+    return pumpOne(f, t)
+}
+
+type ProxyClient = record {
+    c: net.Conn
+    originAddr: str
+    st: task.Shared[ProxyState]
+    rejectAuth: bool
+}
+
+fn handleProxyClient(pc: ProxyClient): int {
+    let ProxyClient{c: c, originAddr: originAddr, st: st, rejectAuth: rejectAuth} = move(pc)
+    let pair = match readHttpHead(&c) {
+        Ok(p) { p }
+        Err(_) { return 0 }
+    }
+    let HeadPair{head: head, left: left} = move(pair)
+    if len(head) == 0 { return 0 }
+    let req = match http.parseRequest(&head) {
+        Ok(r) { r }
+        Err(m) { panic("proxy parseRequest failed on " + head + ": " + m) }
+    }
+    let pa = req.headers.get("Proxy-Authorization").unwrapOr("")
+    if req.method == "CONNECT" {
+        st.with(fn(s: mut &ProxyState) {
+            s.connectTarget = req.target.clone()
+            s.connectAuth = pa.clone()
+        })
+        if rejectAuth {
+            let _w = c.writeStr("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+            return 0
+        }
+        var upOpt: Option[net.Conn] = None
+        match net.dial(&originAddr) {
+            Ok(u) { upOpt = Some(u) }
+            Err(_) {
+                let _w = c.writeStr("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                return 0
+            }
+        }
+        let up = replace(mut &upOpt, None).unwrap()
+        let _w = c.writeStr("HTTP/1.1 200 Connection Established\r\n\r\n")
+        if len(left) > 0 { let _wl = up.writeStr(&left) }
+        let net.Halves{read: cRd, write: cWr} = c.split()
+        let net.Halves{read: uRd, write: uWr} = up.split()
+        var h1: Option[TwoHalves] = Some(TwoHalves{r: cRd, w: uWr})
+        var h2: Option[TwoHalves] = Some(TwoHalves{r: uRd, w: cWr})
+        task.scope(fn(sc: mut &task.Scope) {
+            let _a = sc.start(pumpHalf, replace(mut &h1, None).unwrap())
+            let _rc = pumpHalf(replace(mut &h2, None).unwrap())
+        })
+        return 0
+    }
+    st.with(fn(s: mut &ProxyState) {
+        s.lastMethod = req.method.clone()
+        s.lastTarget = req.target.clone()
+        s.lastProxyAuth = pa.clone()
+    })
+    let body = "via-proxy"
+    let _w = c.writeStr(&("HTTP/1.1 200 OK\r\nContent-Length: " + intToStr(len(body)) + "\r\nConnection: close\r\n\r\n" + body))
+    return 0
+}
+
+type TwoHalves = record {
+    r: net.ReadHalf
+    w: net.WriteHalf
+}
+
+fn pumpHalf(j: TwoHalves): int {
+    let TwoHalves{r: r, w: w} = move(j)
+    var b = array(16384, byte(0))
+    while true {
+        match r.read(mut &b) {
+            Ok(n) {
+                if n == 0 {
+                    let _s = w.closeWrite()
+                    break
+                }
+                if w.write(&b[0..n]).isErr() { break }
+            }
+            Err(_) { break }
+        }
+    }
+    return 0
+}
+
+type ProxyAccept = record {
+    ln: net.Listener
+    originAddr: str
+    st: task.Shared[ProxyState]
+    rejectAuth: bool
+}
+
+fn serveProxy(pa: ProxyAccept): int {
+    let ProxyAccept{ln: ln, originAddr: originAddr, st: st, rejectAuth: rejectAuth} = move(pa)
+    task.scope(fn(sc: mut &task.Scope) {
+        while true {
+            match ln.accept() {
+                Ok(c) {
+                    sc.spawn(handleProxyClient, ProxyClient{c: c, originAddr: originAddr.clone(), st: st.share(), rejectAuth: rejectAuth})
+                }
+                Err(_) { break }
+            }
+        }
+    })
+    return 0
+}
+
+type PlainAccept = record {
+    ln: net.Listener
+    st: task.Shared[ProxyState]
+}
+
+fn handlePlainClient(j: ProxyClient): int {
+    let pair = match readHttpHead(&j.c) { Ok(p) { p } Err(_) { return 0 } }
+    if len(pair.head) == 0 { return 0 }
+    j.st.with(fn(s: mut &ProxyState) { s.directHits += 1 })
+    let _w = j.c.writeStr("HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndirect")
+    return 0
+}
+
+fn servePlain(pa: PlainAccept): int {
+    let PlainAccept{ln: ln, st: st} = move(pa)
+    task.scope(fn(sc: mut &task.Scope) {
+        while true {
+            match ln.accept() {
+                Ok(c) {
+                    sc.spawn(handlePlainClient, ProxyClient{c: c, originAddr: "", st: st.share(), rejectAuth: false})
+                }
+                Err(_) { break }
+            }
+        }
+    })
+    return 0
+}
+
+fn portOf(addr: &str): str {
+    return match strings.cut(addr, ":") {
+        Some(x) { x.after.clone() }
+        None { "" }
+    }
+}
+
+fn main() {
+    tt.pki()
+    var so = tls.defaults()
+    so.certFile = tt.path("srv.pem")
+    so.keyFile = tt.path("srv.key")
+    so.alpn = "http/1.1"
+    let sctx = tls.server(so).unwrap()
+    let tlsLn = net.listen("127.0.0.1:0").unwrap()
+    let tlsAddr = tlsLn.localAddr()
+    let tlsPort = portOf(&tlsAddr)
+
+    let plainLn = net.listen("127.0.0.1:0").unwrap()
+    let plainAddr = plainLn.localAddr()
+    let plainPort = portOf(&plainAddr)
+
+    let proxyLn = net.listen("127.0.0.1:0").unwrap()
+    let proxyAddr = proxyLn.localAddr()
+    let proxyPort = portOf(&proxyAddr)
+
+    let rejectLn = net.listen("127.0.0.1:0").unwrap()
+    let rejectPort = portOf(&(rejectLn.localAddr()))
+
+    let st = task.shared(ProxyState{lastMethod: "", lastTarget: "", lastProxyAuth: "", connectTarget: "", connectAuth: "", directHits: 0})
+    let wantAuth = "Basic " + base64.encode("alice:s@cr:t")
+
+    var originJob: Option[tt.Https] = Some(tt.Https{ln: tlsLn, ctx: sctx})
+    var plainJob: Option[PlainAccept] = Some(PlainAccept{ln: plainLn, st: st.share()})
+    var proxyJob: Option[ProxyAccept] = Some(ProxyAccept{ln: proxyLn, originAddr: tlsAddr.clone(), st: st.share(), rejectAuth: false})
+    var rejectJob: Option[ProxyAccept] = Some(ProxyAccept{ln: rejectLn, originAddr: tlsAddr.clone(), st: st.share(), rejectAuth: true})
+
+    task.scope(fn(sc: mut &task.Scope) {
+        let fTls = sc.start(tt.serveHttps, replace(mut &originJob, None).unwrap())
+        let fPlain = sc.start(servePlain, replace(mut &plainJob, None).unwrap())
+        let fProxy = sc.start(serveProxy, replace(mut &proxyJob, None).unwrap())
+        let fReject = sc.start(serveProxy, replace(mut &rejectJob, None).unwrap())
+
+        let pUrl = "http://alice:s%40cr%3At@127.0.0.1:" + proxyPort
+
+        // 1. Plain http:// via explicit proxy (absolute-form + Proxy-Authorization)
+        var o1 = http.defaults()
+        o1.proxy = pUrl.clone()
+        let c1 = http.newClient(o1)
+        let r1 = match c1.get(&("http://example.invalid:" + plainPort + "/hello?x=1")) {
+            Ok(x) { x }
+            Err(e) { panic("r1 failed: " + e.toStr()) }
+        }
+        let s1 = r1.status
+        let t1 = r1.text().unwrap()
+        var tgtOk = false
+        var authOk1 = false
+        st.with(fn(s: mut &ProxyState) {
+            tgtOk = s.lastTarget == "http://example.invalid:" + plainPort + "/hello?x=1"
+            authOk1 = s.lastProxyAuth == wantAuth
+        })
+        println("http proxy: " + s1.toStr() + " " + t1 + " | target ok=" + tgtOk.toStr() + " auth ok=" + authOk1.toStr())
+
+        // 2. HTTPS via CONNECT tunnel with caFile and Proxy-Authorization
+        var o2 = http.defaults()
+        o2.proxy = pUrl.clone()
+        o2.tls.caFile = tt.path("ca.pem")
+        let c2 = http.newClient(o2)
+        let r2 = match c2.get(&("https://localhost:" + tlsPort + "/hello")) {
+            Ok(x) { x }
+            Err(e) { panic("r2 failed: " + e.toStr()) }
+        }
+        let s2 = r2.status
+        let t2 = r2.text().unwrap()
+        var ctOk = false
+        var authOk2 = false
+        st.with(fn(s: mut &ProxyState) {
+            ctOk = s.connectTarget == "localhost:" + tlsPort
+            authOk2 = s.connectAuth == wantAuth
+        })
+        println("https connect: " + s2.toStr() + " " + t2 + " | connect ok=" + ctOk.toStr() + " auth ok=" + authOk2.toStr())
+
+        // 3. Env var HTTPS_PROXY, NO_PROXY suffix match, and Options.proxy = "direct" override
+        os.setEnv("HTTPS_PROXY", &pUrl).unwrap()
+        os.setEnv("HTTP_PROXY", &pUrl).unwrap()
+        os.setEnv("NO_PROXY", "").unwrap()
+        var oEnv = http.defaults()
+        oEnv.tls.caFile = tt.path("ca.pem")
+        let cEnv = http.newClient(oEnv)
+        let rEnv = cEnv.get(&("https://localhost:" + tlsPort + "/hello")).unwrap()
+        let sEnv = rEnv.status
+        println("env https: " + sEnv.toStr() + " " + rEnv.text().unwrap())
+
+        os.setEnv("NO_PROXY", ".cib.echonet,127.0.0.1").unwrap()
+        let cNoProxy = http.newClient(http.defaults())
+        let rNp = cNoProxy.get(&("http://127.0.0.1:" + plainPort + "/hi")).unwrap()
+        let sNp = rNp.status
+        println("no_proxy: " + sNp.toStr() + " " + rNp.text().unwrap())
+
+        os.setEnv("NO_PROXY", "").unwrap()
+        var oDir = http.defaults()
+        oDir.proxy = "direct"
+        let rDir = http.newClient(oDir).get(&("http://127.0.0.1:" + plainPort + "/hi")).unwrap()
+        let sDir = rDir.status
+        println("direct override: " + sDir.toStr() + " " + rDir.text().unwrap())
+
+        // 4. Proxy returning 407 fails cleanly as Kind.Connect
+        var oRej = http.defaults()
+        oRej.proxy = "http://127.0.0.1:" + rejectPort
+        oRej.tls.caFile = tt.path("ca.pem")
+        match http.newClient(oRej).get(&("https://localhost:" + tlsPort + "/hello")) {
+            Ok(_) { println("connect 407: unexpected ok") }
+            Err(e) {
+                println("connect 407: connect failed=" + (e.kind == http.Kind.Connect).toStr() +
+                        " 407=" + strings.contains(&(e.toStr()), "407").toStr())
+            }
+        }
+
+        os.setEnv("HTTPS_PROXY", "").unwrap()
+        os.setEnv("HTTP_PROXY", "").unwrap()
+        os.setEnv("NO_PROXY", "").unwrap()
+    })
+}
