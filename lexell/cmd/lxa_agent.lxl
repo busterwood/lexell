@@ -782,6 +782,15 @@ fn (rt: &Runtime) decide(agent: int): Result[Step, lxa_store.Error] {
             let got = try lxa_store.deliver(db, agent, false, ir)
             for g in &got { append(mut &delivered, g) }
             if len(got) > 0 { return Ok(Step.Request) }
+            if len(o.script) == 0 {
+                let verify = try preCompletionNudge(db, agent, &a, o.untilIdle)
+                if len(verify) > 0 {
+                    let e = lxa_store.entryOf(lxa_core.Role.User, lxa_core.Part.Message{from: "lxa", text: verify})
+                    let id = try lxa_store.appendEntry(db, agent, &e, ir)
+                    append(mut &delivered, id)
+                    return Ok(Step.Request)
+                }
+            }
             try lxa_store.setState(db, agent, if a.parent == 0 { lxa_core.AgentState.Idle } else { lxa_core.AgentState.Done })
             ended = true
             return Ok(Step.Nothing)
@@ -860,7 +869,7 @@ fn (rt: &Runtime) reportUp(agent: int) {
 
 fn agentTask(j: AgentJob): int {
     let AgentJob{rt: rt, agent: agent} = move(j)
-    var ctx = Ctx{skipCompactSeq: -1, compactedSeq: -1, overflow: 0, reread: false}
+    var ctx = Ctx{skipCompactSeq: -1, compactedSeq: -1, overflow: 0, reread: false, lengthRetries: 0, emptyRetries: 0}
     while !rt.stopping() {
         let got = rt.decide(agent)
         if got.isErr() {
@@ -895,6 +904,8 @@ type Ctx = record {
     compactedSeq: int        // the request after a compaction: never compact it again (K28)
     overflow: int            // overflow retries so far (K1)
     reread: bool             // the key was read again after a 401
+    lengthRetries: int       // consecutive finish_reason == "length" recovery turns
+    emptyRetries: int        // consecutive empty-reply recovery turns
 }
 
 // Ends agent with an error (decision R14: its queued prompts are held).
@@ -1340,6 +1351,19 @@ fn (rt: &Runtime) request(agent: int, ctx: mut &Ctx): bool {
             let _rn = rt.store.append(agent, &lxa_store.entryOf(lxa_core.Role.User, lxa_core.Part.Message{from: "lxa", text: nudge}))
         }
     }
+    let loopAct = rt.store.use(fn(db: &sqlite.Db): Result[LoopAction, lxa_store.Error] {
+        return loopGuard(db, agent, &rt.options().root)
+    }).unwrapOr(LoopAction.None)
+    match loopAct {
+        LoopAction.Nudge(msg) {
+            let _rl = rt.store.append(agent, &lxa_store.entryOf(lxa_core.Role.User, lxa_core.Part.Message{from: "lxa", text: msg}))
+        }
+        LoopAction.Stop(why) {
+            rt.fail(agent, &why)
+            return false
+        }
+        LoopAction.None {}
+    }
     var v = match rt.store.use(fn(db: &sqlite.Db): Result[lxa_compact.View, lxa_store.Error] {
         return lxa_compact.view(db, agent, &su.rec.system, su.res.preserve, 0)
     }) {
@@ -1400,7 +1424,29 @@ fn (rt: &Runtime) request(agent: int, ctx: mut &Ctx): bool {
                     Ok(reply) {
                         ctx.overflow = 0
                         ctx.reread = false
+                        var hasCalls = false
+                        var hasText = false
+                        for p in &reply.parts {
+                            match p {
+                                lxa_core.Part.ToolCall(_, _, _, _) { hasCalls = true }
+                                lxa_core.Part.Text(t) { if len(strings.trim(t)) > 0 { hasText = true } }
+                                else {}
+                            }
+                        }
                         rt.commitReply(agent, &su, &reply, lastSeq)
+                        if reply.finish == "length" && !hasCalls && ctx.lengthRetries < 2 {
+                            ctx.lengthRetries += 1
+                            ctx.emptyRetries = 0
+                            let _rl = rt.store.append(agent, &lxa_store.entryOf(lxa_core.Role.User, lxa_core.Part.Message{from: "lxa",
+                                text: "Your previous reply hit the output token limit before completing a tool call. Keep your reasoning brief and issue the next concrete tool call (or concise final answer) now."}))
+                        } else if !hasCalls && !hasText && (su.a.parent != 0 || rt.options().untilIdle) && ctx.emptyRetries < 1 {
+                            ctx.emptyRetries += 1
+                            let _re = rt.store.append(agent, &lxa_store.entryOf(lxa_core.Role.User, lxa_core.Part.Message{from: "lxa",
+                                text: "Your previous response was empty. Continue with the next tool call or provide your final answer."}))
+                        } else {
+                            ctx.lengthRetries = 0
+                            ctx.emptyRetries = 0
+                        }
                         return true
                     }
                     Err(e) {
@@ -2153,9 +2199,19 @@ fn (rt: &Runtime) calls(agent: int, ids: &[]int): bool {
     }
     let d = task.scoped(fn(s: mut &task.Scope): Done {
         var fs: []task.Future[int] = []
-        // Changes to one file run in turn, in the model's order: run
-        // together, two edits both read the old file and the last write
-        // won (seen with DeepSeek, 2026-12-04). Other calls run together.
+        // Changes to one file (and reads of files changed in this same reply)
+        // run in turn, in the model's order: run together, two edits both read
+        // the old file and the last write won (seen with DeepSeek, 2026-12-04),
+        // and a read beside an edit could read pre-edit bytes. Other calls run
+        // together.
+        var mutated: FastMap[str, bool] = newFastMap()
+        for i in 0..len(workers) {
+            let c = &workers[i]
+            if c.name == "edit" || c.name == "write" {
+                let p = changedPath(&o.root, &argsOf[i])
+                if len(p) > 0 { mutated.put(p, true) }
+            }
+        }
         var chains: [][]ToolJob = []
         var chainOf: FastMap[str, int] = newFastMap()
         for i in 0..len(workers) {
@@ -2168,7 +2224,11 @@ fn (rt: &Runtime) calls(agent: int, ids: &[]int): bool {
                 let job = lxa_tools.Job{root: o.root.clone(), store: rt.store.share(), session: o.session, project: o.project,
                     entry: c.entry, agent: agent, name: c.name.clone(), args: argsOf[i].clone()}
                 let tj = ToolJob{job: job, call: c.clone(), agent: agent, bus: rt.bus.share()}
-                let path = if c.name == "edit" || c.name == "write" { changedPath(&o.root, &argsOf[i]) } else { "" }
+                var path = ""
+                if c.name == "edit" || c.name == "write" || c.name == "read" {
+                    let p = changedPath(&o.root, &argsOf[i])
+                    if c.name != "read" || mutated.has(&p) { path = p }
+                }
                 if len(path) > 0 && chainOf.has(&path) {
                     append(mut &chains[chainOf.getOr(&path, 0)], tj)
                 } else {
@@ -2430,7 +2490,209 @@ fn planNudge(db: &sqlite.Db, agent: int): Result[str, lxa_store.Error] {
         "with the new statuses alongside your next tool calls, and mark every finished stage done before your final answer.")
 }
 
-// ---- agents and stop: what the subagents are doing, and stopping one
+// ---- loop detection and pre-completion verification
+
+type LoopAction = closed {
+    None
+    Nudge(str)
+    Stop(str)
+}
+
+const ERROR_LOOP_NUDGE = 3
+const ERROR_LOOP_STOP = 4
+const SAME_FILE_EDIT_NUDGE = 6
+const ERROR_NUDGE_TAG = "Repeating the same call will not work."
+const EDIT_NUDGE_PREFIX = "You have edited "
+const VERIFY_NUDGE_PREFIX = "Pre-completion check:"
+
+// Checks the current turn for:
+// 1. Repeating identical failing tool calls (nudge at 3, stop at 4).
+// 2. Repeated edits to the same file (one-shot step-back nudge at 6).
+fn loopGuard(db: &sqlite.Db, agent: int, root: &str): Result[LoopAction, lxa_store.Error] {
+    let seg = try lxa_store.queryInt(db, "SELECT segment FROM agent WHERE id = ?", &[sqlite.Value.Int(agent)])
+    let lastPrompt = try lxa_store.queryInt(db, "SELECT coalesce(max(seq), 0) FROM entry WHERE agent_id = ? AND segment = ? AND role = 'user' AND kind = 'text'",
+        &[sqlite.Value.Int(agent), sqlite.Value.Int(seg)])
+    var st = try db.query("SELECT kind, data FROM entry WHERE agent_id = ? AND segment = ? AND seq > ? ORDER BY seq",
+        &[sqlite.Value.Int(agent), sqlite.Value.Int(seg), sqlite.Value.Int(lastPrompt)])
+    var callSigs: FastMap[str, str] = newFastMap()
+    var editCounts: FastMap[str, int] = newFastMap()
+    var nudgedFiles: FastMap[str, bool] = newFastMap()
+    var batchSigs: []str = []
+    var curErrSigs: []str = []
+    var curAllErr = true
+    var curHasRes = false
+    var errorNudged = false
+    var lastErrText = ""
+    var lastBatchSig = ""
+    while try st.step() {
+        let kind = try st.text(0)
+        let data = try st.text(1)
+        if kind == "tool_call" {
+            if curHasRes {
+                append(mut &batchSigs, if curAllErr && len(curErrSigs) > 0 { strings.join(&viewsOf(&curErrSigs), "\n") } else { "" })
+                curErrSigs = []
+                curAllErr = true
+                curHasRes = false
+            }
+            match lxa_store.decodePart(&data) {
+                lxa_core.Part.ToolCall(id, name, args, _) {
+                    callSigs.put(id.clone(), name + "\t" + args)
+                    if name == "edit" {
+                        match json.parse(&args) {
+                            Ok(j) {
+                                let p = lxa_tools.argStr(&j, "path")
+                                if len(p) > 0 {
+                                    let resolved = lxa_tools.resolve(root, &p)
+                                    editCounts.put(resolved.clone(), editCounts.getOr(&resolved, 0) + 1)
+                                }
+                            }
+                            Err(_) {}
+                        }
+                    }
+                }
+                else {}
+            }
+        } else if kind == "tool_result" {
+            curHasRes = true
+            match lxa_store.decodePart(&data) {
+                lxa_core.Part.ToolResult(id, out, isErr) {
+                    if !isErr {
+                        curAllErr = false
+                    } else {
+                        let sig = callSigs.getOr(&id, "unknown")
+                        append(mut &curErrSigs, sig)
+                        lastErrText = firstLine(&out)
+                    }
+                }
+                else {}
+            }
+        } else if kind == "message" {
+            match lxa_store.decodePart(&data) {
+                lxa_core.Part.Message(from, text) {
+                    if from == "lxa" {
+                        if strings.contains(&text, ERROR_NUDGE_TAG) { errorNudged = true }
+                        if strings.startsWith(&text, EDIT_NUDGE_PREFIX) {
+                            for f in editCounts.keys() {
+                                let rel = lxa_tools.rel(&f, root)
+                                if strings.contains(&text, &rel) { nudgedFiles.put(f.clone(), true) }
+                            }
+                        }
+                    }
+                }
+                else {}
+            }
+        }
+    }
+    if curHasRes {
+        let bsig = if curAllErr && len(curErrSigs) > 0 { strings.join(&viewsOf(&curErrSigs), "\n") } else { "" }
+        append(mut &batchSigs, bsig)
+    }
+    if len(batchSigs) > 0 && curHasRes {
+        lastBatchSig = batchSigs[len(batchSigs) - 1].clone()
+    }
+    if len(lastBatchSig) > 0 {
+        var streak = 0
+        var k = len(batchSigs) - 1
+        while k >= 0 && batchSigs[k] == lastBatchSig {
+            streak += 1
+            k -= 1
+        }
+        if streak >= ERROR_LOOP_STOP && errorNudged {
+            return Ok(LoopAction.Stop($"stopped: repeated the same failing call {streak} times ({lastErrText})"))
+        }
+        if streak >= ERROR_LOOP_NUDGE && !errorNudged {
+            let tab = strings.indexOfByte(&lastBatchSig, '\t', 0)
+            var toolName = "tool"
+            if tab > 0 { toolName = lastBatchSig[0..tab].clone() }
+            return Ok(LoopAction.Nudge($"You have called {toolName} {streak} times in a row with the same arguments and received the same error: {lastErrText}. " +
+                ERROR_NUDGE_TAG + " Review the error message and change your arguments or approach."))
+        }
+    }
+    for f in editCounts.keys() {
+        let count = editCounts.getOr(&f, 0)
+        if count >= SAME_FILE_EDIT_NUDGE && !nudgedFiles.has(&f) {
+            let rel = lxa_tools.rel(&f, root)
+            return Ok(LoopAction.Nudge($"{EDIT_NUDGE_PREFIX}{rel} {count} times in this turn. Step back, re-read the error output and original requirements, and reconsider your approach."))
+        }
+    }
+    return Ok(LoopAction.None)
+}
+
+fn viewsOf(xs: &[]str): []&str {
+    var out: []&str = []
+    for x in xs { append(mut &out, x) }
+    return out
+}
+
+// One-shot verification check when build finishes a turn with open plan
+// stages, or in headless `lxa run` after edits without a subsequent bash check.
+fn preCompletionNudge(db: &sqlite.Db, agent: int, a: &lxa_store.Agent, untilIdle: bool): Result[str, lxa_store.Error] {
+    if a.parent != 0 { return Ok("") }
+    let seg = a.segment
+    let lastPrompt = try lxa_store.queryInt(db, "SELECT coalesce(max(seq), 0) FROM entry WHERE agent_id = ? AND segment = ? AND role = 'user' AND kind = 'text'",
+        &[sqlite.Value.Int(agent), sqlite.Value.Int(seg)])
+    var st = try db.query("SELECT kind, data FROM entry WHERE agent_id = ? AND segment = ? AND seq > ? ORDER BY seq",
+        &[sqlite.Value.Int(agent), sqlite.Value.Int(seg), sqlite.Value.Int(lastPrompt)])
+    var plan = ""
+    var lastEditSeq = -1
+    var lastBashSeq = -1
+    var seq = 0
+    while try st.step() {
+        seq += 1
+        let kind = try st.text(0)
+        let data = try st.text(1)
+        if kind == "tool_call" {
+            match lxa_store.decodePart(&data) {
+                lxa_core.Part.ToolCall(_, name, args, _) {
+                    if name == "plan" { plan = args }
+                    if name == "edit" || name == "write" { lastEditSeq = seq }
+                    if name == "bash" { lastBashSeq = seq }
+                }
+                else {}
+            }
+        } else if kind == "message" {
+            match lxa_store.decodePart(&data) {
+                lxa_core.Part.Message(from, text) {
+                    if from == "lxa" && strings.startsWith(&text, VERIFY_NUDGE_PREFIX) { return Ok("") }
+                }
+                else {}
+            }
+        }
+    }
+    if len(plan) > 0 {
+        var openStages: []str = []
+        match json.parse(&plan) {
+            Ok(j) {
+                match j.get("stages") {
+                    Some(arr) {
+                        for x in arr.items() {
+                            let status = lxa_tools.argStr(&x, "status")
+                            if status == "waiting" || status == "active" {
+                                append(mut &openStages, lxa_tools.argStr(&x, "title"))
+                            }
+                        }
+                    }
+                    None {}
+                }
+            }
+            Err(_) {}
+        }
+        if len(openStages) > 0 {
+            return Ok($"{VERIFY_NUDGE_PREFIX} your plan still has open stages ({strings.join(&viewsOf(&openStages), ", ")}). Verify all requirements against the user's request, run any needed checks, update plan statuses to done/failed, and then give your final answer.")
+        }
+    }
+    if untilIdle && lastEditSeq > 0 && lastBashSeq < lastEditSeq {
+        return Ok($"{VERIFY_NUDGE_PREFIX} you edited files without running a verification command afterward. Re-read the user's request, run the relevant tests or checks to verify your changes, and then give your final answer.")
+    }
+    return Ok("")
+}
+
+pub fn checkPreCompletion(st: &lxa_store.Store, agent: int, untilIdle: bool): str {
+    return st.use(fn(db: &sqlite.Db): Result[str, lxa_store.Error] {
+        let a = try lxa_store.agentRow(db, agent)
+        return preCompletionNudge(db, agent, &a, untilIdle)
+    }).unwrapOr("")
+}
 
 // Whether agent is a subagent (at any depth) of ancestor.
 fn descendsFrom(db: &sqlite.Db, agent: int, ancestor: int): Result[bool, lxa_store.Error] {

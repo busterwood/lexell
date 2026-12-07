@@ -95,7 +95,7 @@ pub fn all(): []Tool {
              arg("limit", "integer", false, "how many lines (default 2000)")]),
         tool("write", "Write a whole file, creating it and its directories. Prefer edit for changes to an existing file.", false,
             [arg("path", "string", true, "the file"), arg("content", "string", true, "the file's new contents")]),
-        tool("edit", "Replace exact text in a file. old must occur exactly once (give more surrounding text to make it unique), unless replace_all is true.", false,
+        tool("edit", "Replace exact text in a file. old must occur exactly once (give more surrounding text to make it unique), unless replace_all is true. Omit read's line-number and tab prefix from old and new.", false,
             [arg("path", "string", true, "the file"), arg("old", "string", true, "the exact text to replace"),
              arg("new", "string", true, "the text to put in its place"),
              arg("replace_all", "boolean", false, "replace every occurrence")]),
@@ -144,6 +144,10 @@ pub fn all(): []Tool {
         tool("history_read", "Read the entries around one from history_search.", true,
             [arg("entry", "integer", true, "the entry id"), arg("before", "integer", false, "entries before it (default 5)"),
              arg("after", "integer", false, "entries after it (default 5)")]),
+        tool("blob_read", "Read a stored large command output by its blob hash (shown when bash output was cut). Gives lines with line numbers.", true,
+            [arg("blob", "string", true, "the blob hash or 8+ char prefix"),
+             arg("offset", "integer", false, "the first line to read, from 1"),
+             arg("limit", "integer", false, "how many lines (default 200)")]),
     ]
 }
 
@@ -379,7 +383,7 @@ fn inTmp(path: &str): bool {
 }
 
 // path relative to root when it is inside it.
-fn rel(path: &str, root: &str): str {
+pub fn rel(path: &str, root: &str): str {
     match under(path, root) {
         Some(r) { return if len(r) == 0 { ".".clone() } else { r } }
         None { return path.clone() }
@@ -554,6 +558,7 @@ fn runTool(j: &Job): Out {
     if n == "bash" { return bashTool(j) }
     if n == "history_search" { return searchTool(j) }
     if n == "history_read" { return historyRead(j) }
+    if n == "blob_read" { return blobReadTool(j) }
     return fail("there is no tool " + n)
 }
 
@@ -709,6 +714,233 @@ fn writeTool(j: &Job): Out {
     return ok($"{verb} {rel(&path, &j.root)} ({len(content)} bytes, {lines} lines)")
 }
 
+type Span = value record {
+    start: int
+    end: int
+}
+
+type LineSpan = value record {
+    start: int
+    contentEnd: int
+    end: int
+    hasNl: bool
+}
+
+fn findExactSpans(text: &str, needle: &str): []Span {
+    var out: []Span = []
+    if len(needle) == 0 { return out }
+    var at = 0
+    while at <= len(text) - len(needle) {
+        let hit = strings.indexOf(text, needle, at)
+        if hit < 0 { break }
+        append(mut &out, Span{start: hit, end: hit + len(needle)})
+        at = hit + len(needle)
+    }
+    return out
+}
+
+fn splitLineSpans(text: &str): []LineSpan {
+    var out: []LineSpan = []
+    var start = 0
+    let n = len(text)
+    for i in 0..n {
+        if text[i] == '\n' {
+            let ce = if i > start && text[i - 1] == '\r' { i - 1 } else { i }
+            append(mut &out, LineSpan{start: start, contentEnd: ce, end: i + 1, hasNl: true})
+            start = i + 1
+        }
+    }
+    if start < n {
+        let ce = if n > start && text[n - 1] == '\r' { n - 1 } else { n }
+        append(mut &out, LineSpan{start: start, contentEnd: ce, end: n, hasNl: false})
+    }
+    return out
+}
+
+fn normUnicode(s: &str): str {
+    var out = ""
+    var i = 0
+    while i < len(s) {
+        let d = strings.decodeAt(s, i)
+        let r = d.rune
+        if r == 0x2018 || r == 0x2019 || r == 0x201A || r == 0x201B {
+            out.addByte('\'')
+        } else if r == 0x201C || r == 0x201D || r == 0x201E || r == 0x201F {
+            out.addByte('"')
+        } else if (r >= 0x2010 && r <= 0x2015) || r == 0x2212 {
+            out.addByte('-')
+        } else if r == 0x00A0 || (r >= 0x2002 && r <= 0x200A) || r == 0x202F || r == 0x205F || r == 0x3000 {
+            out.addByte(' ')
+        } else {
+            out += s[i..i + d.size]
+        }
+        i += d.size
+    }
+    return out
+}
+
+fn collapseNorm(s: &str): str {
+    let u = normUnicode(s)
+    var out = ""
+    var inSpace = true
+    for i in 0..len(u) {
+        let c = u[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            if !inSpace {
+                out.addByte(' ')
+                inSpace = true
+            }
+        } else {
+            out.addByte(c)
+            inSpace = false
+        }
+    }
+    return strings.trim(&out)
+}
+
+fn hasAlnumAscii(s: &str): bool {
+    for i in 0..len(s) {
+        if strings.isAlnum(s[i]) { return true }
+    }
+    return false
+}
+
+fn dominantEnding(text: &str): str {
+    let crlf = strings.count(text, "\r\n")
+    let lf = strings.count(text, "\n") - crlf
+    return if crlf > lf { "\r\n" } else { "\n" }
+}
+
+fn findLineSpans(text: &str, searchLf: &str, trimTrailing: bool): []Span {
+    let trailingNl = strings.endsWith(searchLf, "\n")
+    var body: &str = searchLf
+    if trailingNl { body = searchLf[0..len(searchLf) - 1] }
+    var expected: []str = []
+    for part in strings.split(body, "\n") {
+        var u = normUnicode(part)
+        if trimTrailing { u = strings.trimRight(&u).clone() }
+        append(mut &expected, u)
+    }
+    if len(expected) == 0 { return [] }
+    let lines = splitLineSpans(text)
+    if len(lines) < len(expected) { return [] }
+    var out: []Span = []
+    var i = 0
+    while i <= len(lines) - len(expected) {
+        var ok = true
+        for k in 0..len(expected) {
+            let ls = lines[i + k]
+            let raw = text[ls.start..ls.contentEnd]
+            var got = normUnicode(raw)
+            if trimTrailing { got = strings.trimRight(&got).clone() }
+            if got != expected[k] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            let last = lines[i + len(expected) - 1]
+            if !trailingNl || last.hasNl {
+                append(mut &out, Span{start: lines[i].start, end: if trailingNl { last.end } else { last.contentEnd }})
+                i += len(expected)
+                continue
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+fn editMissHint(text: &str, old: &str, new: &str): str {
+    let newClean = strings.replaceAll(new, "\r\n", "\n")
+    if len(strings.trim(&newClean)) >= 20 && strings.contains(&collapseNorm(text), &collapseNorm(&newClean)) {
+        return "\nnew is already in the file, so this edit may already be applied."
+    }
+    let lines = splitLineSpans(text)
+    let oldClean = strings.replaceAll(old, "\r\n", "\n")
+    let rawOld = strings.split(&oldClean, "\n")
+    var searchKeys: []str = []
+    var wanted = 0
+    for r in rawOld {
+        let k = collapseNorm(r)
+        append(mut &searchKeys, k.clone())
+        if len(k) > 0 && hasAlnumAscii(&k) { wanted += 1 }
+    }
+    if wanted == 0 || len(lines) == 0 { return "" }
+    var byKey: FastMap[str, []int] = newFastMap()
+    for idx in 0..len(lines) {
+        let ls = lines[idx]
+        let k = collapseNorm(text[ls.start..ls.contentEnd])
+        if len(k) == 0 || !hasAlnumAscii(&k) { continue }
+        var cur = byKey.getOr(&k, [])
+        append(mut &cur, idx)
+        byKey.put(k, cur)
+    }
+    var votes: FastMap[int, int] = newFastMap()
+    var bestStart = 0
+    var bestVotes = 0
+    for off in 0..len(searchKeys) {
+        let k = &searchKeys[off]
+        if len(k) == 0 || !hasAlnumAscii(k) { continue }
+        for idx in byKey.getOr(k, []) {
+            let s = idx - off
+            let v = votes.getOr(&s, 0) + 1
+            votes.put(s, v)
+            if v > bestVotes {
+                bestVotes = v
+                bestStart = s
+            }
+        }
+    }
+    if bestVotes == 0 || bestVotes * 2 < wanted { return "" }
+    var first = -1
+    var last = -1
+    for off in 0..len(searchKeys) {
+        let k = &searchKeys[off]
+        if len(k) == 0 || !hasAlnumAscii(k) { continue }
+        let idx = bestStart + off
+        if idx >= 0 && idx < len(lines) {
+            let ls = lines[idx]
+            if collapseNorm(text[ls.start..ls.contentEnd]) == k {
+                if first < 0 { first = idx }
+                last = idx
+            }
+        }
+    }
+    if first < 0 { return "" }
+    let to = min(last + 1, first + 12)
+    var out = "\nThe closest lines in the file:\n"
+    for idx in first..to {
+        let ls = lines[idx]
+        let row = text[ls.start..ls.contentEnd]
+        let trimmed = if len(row) > 200 { lxa_store.cutUtf8(row, 200) + "..." } else { row.clone() }
+        out += strings.padLeft(&(idx + 1).toStr(), 6, ' ') + "\t" + trimmed + "\n"
+    }
+    return out
+}
+
+fn editSnippet(text: &str, startLine: int, addedLines: int): str {
+    let from = if startLine > 3 { startLine - 3 } else { 1 }
+    let span = if addedLines > 1 { addedLines } else { 1 }
+    let to = min(from + 15, startLine + span + 3)
+    var out = ""
+    var n = 0
+    for line in strings.lines(text) {
+        n += 1
+        if n < from { continue }
+        if n > to || len(out) > 2000 { break }
+        out += strings.padLeft(&n.toStr(), 6, ' ')
+        out.addByte('\t')
+        if len(line) > 300 {
+            out += lxa_store.cutUtf8(line, 300) + " ..."
+        } else {
+            out += line
+        }
+        out.addByte('\n')
+    }
+    return out
+}
+
 fn editTool(j: &Job): Out {
     let path = resolve(&j.root, &argStr(&j.args, "path"))
     let old = argStr(&j.args, "old")
@@ -719,23 +951,54 @@ fn editTool(j: &Job): Out {
         Ok(t) { t }
         Err(e) { return fail(e.toStr()) }
     }
-    let n = strings.count(&text, &old)
-    if n == 0 { return fail("old was not found in " + rel(&path, &j.root) + " (it must match exactly, spaces and line breaks included)") }
+    let endingsOnly = strings.replaceAll(&old, "\r", "") == strings.replaceAll(&new, "\r", "")
+    let dom = dominantEnding(&text)
+    var spans = findExactSpans(&text, &old)
+    if len(spans) == 0 && !endingsOnly {
+        let oldLf = strings.replaceAll(&old, "\r\n", "\n")
+        if strings.contains(&text, "\r\n") && !strings.contains(&old, "\r") {
+            spans = findExactSpans(&text, &strings.replaceAll(&oldLf, "\n", "\r\n"))
+        }
+        if len(spans) == 0 { spans = findLineSpans(&text, &oldLf, false) }
+        if len(spans) == 0 { spans = findLineSpans(&text, &oldLf, true) }
+    }
+    let n = len(spans)
+    if n == 0 {
+        let hint = editMissHint(&text, &old, &new)
+        return fail("old was not found in " + rel(&path, &j.root) + " (it must match exactly, spaces and line breaks included)" + hint)
+    }
     let all = argBool(&j.args, "replace_all")
     if n > 1 && !all { return fail($"old occurs {n} times in {rel(&path, &j.root)}: give more of the surrounding text, or set replace_all") }
-    let out = if all { strings.replaceAll(&text, &old, &new) } else { strings.replaceN(&text, &old, &new, 1) }
+    let repl = if !endingsOnly && dom == "\r\n" && !strings.contains(&new, "\r") {
+        strings.replaceAll(&strings.replaceAll(&new, "\r\n", "\n"), "\n", "\r\n")
+    } else {
+        new.clone()
+    }
+    let limit = if all { n } else { 1 }
+    var out = ""
+    var pos = 0
+    for i in 0..limit {
+        let sp = spans[i]
+        out += text[pos..sp.start]
+        out += repl
+        pos = sp.end
+    }
+    out += text[pos..]
+    if out == text { return fail("no changes: the file already matches new") }
     let _ = j.store.addEffect(j.entry, &path, &lxa_store.hashOf(&text), &lxa_store.hashOf(&out))
     testPause("edit")
     match writeFile(&path, &out) {
         Ok(_) {}
         Err(e) { return fail(e) }
     }
-    // Counted by a line diff, as the detailed view shows the edit; the line is
-    // where the (first) old text starts, for the view's line numbers.
-    let c = lxa_diff.count(&old, &new)
-    let line = strings.count(&text[0..strings.indexOf(&text, &old, 0)], "\n") + 1
+    let matchedOld = text[spans[0].start..spans[0].end]
+    let c = lxa_diff.count(&strings.replaceAll(matchedOld, "\r\n", "\n"), &strings.replaceAll(&repl, "\r\n", "\n"))
+    let line = strings.count(&text[0..spans[0].start], "\n") + 1
     let times = if all && n > 1 { $" ({n} places)" } else { "" }
-    return ok($"edited {rel(&path, &j.root)} at line {line}: -{c.removed} +{c.added} lines{times}")
+    let head = $"edited {rel(&path, &j.root)} at line {line}: -{c.removed} +{c.added} lines{times}"
+    if all && n > 1 { return ok(head) }
+    let snip = editSnippet(&out, line, c.added)
+    return ok(if len(snip) > 0 { head + "\n\n" + snip } else { head })
 }
 
 // The hash of a file's content; "absent" when there is none, "" when it cannot be read.
@@ -1141,17 +1404,29 @@ pub fn shellCommand(command: &str): proc.Command {
     return proc.command(&os.envOr("ComSpec", "cmd.exe"), ["/c", command.clone()])
 }
 
+// Configures a shell command for a workspace root with non-interactive stdio
+// and pagers/progress bars disabled.
+pub fn bashCommand(command: &str, root: &str): proc.Command {
+    var cmd = shellCommand(command)
+    cmd.newGroup = true
+    cmd.cwd = root.clone()
+    cmd.stdin = proc.Stdio.Null
+    cmd.stdout = proc.Stdio.Pipe
+    cmd.stderr = proc.Stdio.Stdout
+    cmd.setEnv("GIT_PAGER", "cat")
+    cmd.setEnv("PAGER", "cat")
+    cmd.setEnv("MANPAGER", "cat")
+    cmd.setEnv("PIP_PROGRESS_BAR", "off")
+    cmd.setEnv("TQDM_DISABLE", "1")
+    return cmd
+}
+
 fn bashTool(j: &Job): Out {
     let command = argStr(&j.args, "command")
     var ms = argInt(&j.args, "timeout_ms", BASH_TIMEOUT_MS)
     if ms <= 0 { ms = BASH_TIMEOUT_MS }
     if ms > BASH_MAX_TIMEOUT_MS { ms = BASH_MAX_TIMEOUT_MS }
-    var cmd = shellCommand(&command)
-    cmd.newGroup = true
-    cmd.cwd = j.root.clone()
-    cmd.stdin = proc.Stdio.Null
-    cmd.stdout = proc.Stdio.Pipe
-    cmd.stderr = proc.Stdio.Stdout
+    let cmd = bashCommand(&command, &j.root)
     var child = match proc.start(&cmd) {
         Ok(c) { c }
         Err(e) { return fail(e.toStr()) }
@@ -1285,5 +1560,49 @@ fn historyRead(j: &Job): Out {
         if x.id == id { out += "> " }
         out.addLine(entryText(x, 2000))
     }
+    return ok(out)
+}
+
+fn blobReadTool(j: &Job): Out {
+    let prefix = strings.trim(&argStr(&j.args, "blob"))
+    if len(prefix) == 0 { return fail("blob is empty") }
+    let text = match j.store.blobByPrefix(&prefix) {
+        Ok(o) {
+            match o {
+                Some(t) { t }
+                None { return fail("no stored blob matches " + prefix) }
+            }
+        }
+        Err(e) { return fail(e.toStr()) }
+    }
+    let offset = argInt(&j.args, "offset", 1)
+    let first = if offset < 1 { 1 } else { offset }
+    let limit = argInt(&j.args, "limit", 200)
+    let maxLines = if limit < 1 { 200 } else { min(limit, READ_LINES) }
+    var out = ""
+    var n = 0
+    var shown = 0
+    var cutAt = 0
+    for line in strings.lines(&text) {
+        n += 1
+        if n < first { continue }
+        if shown >= maxLines || len(out) > READ_OUT_MAX {
+            if cutAt == 0 { cutAt = n }
+            continue
+        }
+        out += strings.padLeft(&n.toStr(), 6, ' ')
+        out.addByte('\t')
+        if len(line) > READ_LINE_MAX {
+            out += lxa_store.cutUtf8(line, READ_LINE_MAX)
+            out += " ... (line cut)"
+        } else {
+            out += line
+        }
+        out.addByte('\n')
+        shown += 1
+    }
+    if n == 0 { return ok("(empty blob)") }
+    if first > n { return fail($"blob has {n} lines; offset {first} is past the end") }
+    if cutAt > 0 { out += $"(the blob has {n} lines; read on with offset {cutAt})\n" }
     return ok(out)
 }

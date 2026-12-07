@@ -81,15 +81,16 @@ prefix (`win64_dlls.sh`), `-j 8`/`-j 6`.
 
 | suite | tests | passed | known failed | flaky | skipped |
 |---|---|---|---|---|---|
-| conformance (`win64check.py`) | 509 | 504 | 0 | 0 | 5 |
-| library (`run_win.py`) | 421 | 302 | 38 | 0 | 81 |
+| conformance (`win64check.py`) | 510 | 505 | 0 | 0 | 5 |
+| library (`run_win.py`) | 423 | 303 | 37 | 2 | 81 |
 
-All twenty `lxa_*` tests and the new `fs_paths` test pass now (native Windows paths in `os`, `fs`
-and `lxa`; non-blocking pipe reads via `PeekNamedPipe`; Win32 Job Objects for `newGroup`
-process-tree termination; `HeapAlloc` for helper-thread Win32 conversions; `cmd.exe` / `LXA_SHELL`
-in `lxa_tools`/`lxa_jobs`; and `OpenProcess`/`GetProcessTimes` for `processAlive` and `startTime`).
-The remaining 38 known failures are the non-`lxa` items in `win64-known-fail.txt` (`http_tls`
-remains marked `flaky` and passed in the `-j 6` run).
+All `lxa_*` tests (including `lxa_agent_harness` and `lxa_tools_harness` from `main`) and
+`fs_paths` pass now (native Windows paths in `os`, `fs` and `lxa`; non-blocking pipe reads via
+`PeekNamedPipe`; Win32 Job Objects for `newGroup` process-tree termination; `HeapAlloc` for
+helper-thread Win32 conversions; `cmd.exe` / `LXA_SHELL` in `lxa_tools`/`lxa_jobs`; and
+`OpenProcess`/`GetProcessTimes` for `processAlive` and `startTime`). The remaining 37 known
+failures are the non-`lxa` items in `win64-known-fail.txt` (`http_tls` and `par_trap_overflow`
+are marked `flaky`).
 
 The conformance suite's 5 skips say `// posix:` (section 4). The library's 81 are the 65 of
 the pre-merge run (28 `// posix:`, live services, a missing DLL) plus 16 tests main added that
