@@ -14,6 +14,14 @@
 // expect: neg-hrr-sid-mismatch true
 // expect: neg-dup-keyshare true
 // expect: neg-frag-ccs-interleave true
+// expect: tcp-byte-by-byte true
+// expect: quic-byte-by-byte true
+// expect: neg-sni-trailing-dot true
+// expect: neg-tls13-bad-rec-ver true
+// expect: neg-keyupdate-spam true
+// expect: neg-warning-alert true
+// expect: neg-corrupt-tls12-ske true
+// expect: neg-quic-early-and-nst true
 
 import "tls_msg" as tm
 import "x509"
@@ -622,6 +630,222 @@ fn testNegFragCcsInterleave(roots: &x509.CertPool): bool {
     }
 }
 
+fn testTcpByteByByte(roots: &x509.CertPool, chain: &[]x509.Certificate, priv: &x509.PrivateKey): bool {
+    // Feed every TLS 1.3 handshake and application byte 1 byte at a time
+    var c = tm.newSessionCore(makeTls13CliCfg(roots))
+    var s = tm.newSessionCore(makeTls13SrvCfg(chain, priv))
+    for _ in 0..30 {
+        if c.advance().isErr() { return false }
+        let co = c.takeOutNet()
+        for i in 0..len(co) {
+            s.feedNet(&co[i..i + 1])
+            if s.advance().isErr() { return false }
+        }
+        if s.advance().isErr() { return false }
+        let so = s.takeOutNet()
+        for i in 0..len(so) {
+            c.feedNet(&so[i..i + 1])
+            if c.advance().isErr() { return false }
+        }
+        if c.isOpen() && s.isOpen() { break }
+    }
+    if !c.isOpen() || !s.isOpen() { return false }
+    if c.writeApp(&strToBytes("byte-by-byte-ok")).isErr() { return false }
+    let appRec = c.takeOutNet()
+    var got: []byte = []
+    var buf = array(32, byte(0))
+    for i in 0..len(appRec) {
+        s.feedNet(&appRec[i..i + 1])
+        let n = match s.readApp(mut &buf) {
+            Ok(v) { v }
+            Err(_) { return false }
+        }
+        if n > 0 {
+            for j in 0..n { append(mut &got, buf[j]) }
+        }
+    }
+    return bytesEqStr(&got, "byte-by-byte-ok")
+}
+
+fn testQuicByteByByte(roots: &x509.CertPool, chain: &[]x509.Certificate, priv: &x509.PrivateKey): bool {
+    // Go TestQUICFragmentaryData equivalent: feed QUIC CRYPTO bytes 1 byte at a time
+    var cCfg = baseCfg(false, tm.VER_TLS13, tm.VER_TLS13)
+    cCfg.isQuic = true; cCfg.serverName = "api.example.com"; cCfg.sni = "api.example.com"
+    cCfg.verifyName = true; cCfg.verifyPeer = true; cCfg.hasRoots = true; cCfg.roots = roots.clone()
+    cCfg.alpn = ["h3"]; cCfg.quicLocalParams = strToBytes("cli-p")
+    var sCfg = baseCfg(true, tm.VER_TLS13, tm.VER_TLS13)
+    sCfg.isQuic = true; sCfg.alpn = ["h3"]; sCfg.quicLocalParams = strToBytes("srv-p")
+    for i in 0..len(chain) { append(mut &sCfg.certChain, chain[i].clone()) }
+    sCfg.hasPrivKey = true; sCfg.privKey = Some(priv.clone())
+
+    var c = tm.newSessionCore(cCfg)
+    var s = tm.newSessionCore(sCfg)
+    for _ in 0..20 {
+        if c.advance().isErr() { return false }
+        for ev in c.takeQuicEvents() {
+            match ev {
+                tm.CoreEvent.QuicSend(lvl, d) {
+                    for i in 0..len(d) {
+                        s.feedQuic(lvl, &d[i..i + 1])
+                        if s.advance().isErr() { return false }
+                        for sev in s.takeQuicEvents() {
+                            match sev {
+                                tm.CoreEvent.QuicSend(sl, sd) {
+                                    for j in 0..len(sd) { c.feedQuic(sl, &sd[j..j + 1]) }
+                                }
+                                else {}
+                            }
+                        }
+                    }
+                }
+                else {}
+            }
+        }
+        if s.advance().isErr() { return false }
+        for sev in s.takeQuicEvents() {
+            match sev {
+                tm.CoreEvent.QuicSend(sl, sd) {
+                    for j in 0..len(sd) { c.feedQuic(sl, &sd[j..j + 1]) }
+                }
+                else {}
+            }
+        }
+        if c.isOpen() && s.isOpen() { return true }
+    }
+    return false
+}
+
+fn testNegSniTrailingDot(chain: &[]x509.Certificate, priv: &x509.PrivateKey): bool {
+    // Go TestRejectSNIWithTrailingDot: ClientHello SNI ending with '.' MUST be rejected with decode_error (50)
+    var cCfg = baseCfg(false, tm.VER_TLS13, tm.VER_TLS13)
+    cCfg.sni = "api.example.com."
+    var c = tm.newSessionCore(cCfg)
+    if c.advance().isErr() { return false }
+    let chRec = c.takeOutNet()
+    var s = tm.newSessionCore(makeTls13SrvCfg(chain, priv))
+    s.feedNet(&chRec)
+    match s.advance() {
+        Err(f) { return f.alert == tm.ALERT_DECODE_ERROR }
+        Ok(_) { return false }
+    }
+}
+
+fn testNegTls13BadRecVer(roots: &x509.CertPool, chain: &[]x509.Certificate, priv: &x509.PrivateKey): bool {
+    // Go TestRecordBadVersionTLS13: TLS 1.3 encrypted record with legacy_record_version != 0x0303 -> protocol_version (70)
+    var c = tm.newSessionCore(makeTls13CliCfg(roots))
+    var s = tm.newSessionCore(makeTls13SrvCfg(chain, priv))
+    if !pumpTcpHandshake(mut &c, mut &s) { return false }
+    let _ = c.writeApp(&strToBytes("hi"))
+    var rec = c.takeOutNet()
+    rec[2] = byte(0x01) // 0x0301 instead of 0x0303
+    s.feedNet(&rec)
+    var buf = array(16, byte(0))
+    match s.readApp(mut &buf) {
+        Err(f) { return f.alert == tm.ALERT_PROTOCOL_VERSION }
+        Ok(_) { return false }
+    }
+}
+
+fn testNegKeyUpdateSpam(roots: &x509.CertPool, chain: &[]x509.Certificate, priv: &x509.PrivateKey): bool {
+    // Go TestKeyUpdateSpamPostHandshakeTLS13: >16 consecutive KeyUpdates without AppData -> unexpected_message (10)
+    var c = tm.newSessionCore(makeTls13CliCfg(roots))
+    var s = tm.newSessionCore(makeTls13SrvCfg(chain, priv))
+    if !pumpTcpHandshake(mut &c, mut &s) { return false }
+    var hitLimit = false
+    var buf = array(16, byte(0))
+    for _ in 0..20 {
+        if c.sendKeyUpdate(false).isErr() { return false }
+        let co = c.takeOutNet()
+        s.feedNet(&co)
+        match s.readApp(mut &buf) {
+            Err(f) {
+                if f.alert == tm.ALERT_UNEXPECTED_MESSAGE { hitLimit = true; break }
+                return false
+            }
+            Ok(_) {}
+        }
+    }
+    return hitLimit
+}
+
+fn testNegWarningAlert(roots: &x509.CertPool, chain: &[]x509.Certificate, priv: &x509.PrivateKey): bool {
+    // Unencrypted warning alert during handshake (non-close_notify) must terminate session (prevents warning alert flood)
+    var c = tm.newSessionCore(makeTls13CliCfg(roots))
+    if c.advance().isErr() { return false }
+    let _ = c.takeOutNet()
+    // Alert level=1 (warning), code=100 (no_renegotiation)
+    let warnAlert = [byte(tm.REC_ALERT), byte(0x03), byte(0x03), byte(0x00), byte(0x02), byte(1), byte(100)]
+    c.feedNet(&warnAlert)
+    return c.advance().isErr() && c.isClosed()
+}
+
+fn testNegCorruptTls12Ske(roots: &x509.CertPool, chain: &[]x509.Certificate, priv: &x509.PrivateKey): bool {
+    // Go TestInvalidHandshakeSignature: corrupt TLS 1.2 ServerKeyExchange signature -> decrypt_error (51)
+    var cCfg = baseCfg(false, tm.VER_TLS12, tm.VER_TLS12)
+    cCfg.serverName = "api.example.com"; cCfg.verifyPeer = true; cCfg.verifyName = true
+    cCfg.hasRoots = true; cCfg.roots = roots.clone()
+    var sCfg = baseCfg(true, tm.VER_TLS12, tm.VER_TLS12)
+    for i in 0..len(chain) { append(mut &sCfg.certChain, chain[i].clone()) }
+    sCfg.hasPrivKey = true; sCfg.privKey = Some(priv.clone())
+
+    var c = tm.newSessionCore(cCfg)
+    var s = tm.newSessionCore(sCfg)
+    if c.advance().isErr() { return false }
+    let chRec = c.takeOutNet()
+    s.feedNet(&chRec)
+    if s.advance().isErr() { return false }
+    var flight = s.takeOutNet()
+    // Walk TLS records in server's flight: ServerHello, Certificate, ServerKeyExchange, ServerHelloDone
+    var off = 0
+    var flipped = false
+    while off + 5 <= len(flight) {
+        let rlen = (int(flight[off + 3]) << 8) | int(flight[off + 4])
+        if flight[off] == byte(tm.REC_HANDSHAKE) && rlen > 4 && flight[off + 5] == byte(tm.HS_SERVER_KEY_EXCHANGE) {
+            // Flip the last byte of the SKE signature
+            flight[off + 5 + rlen - 1] = flight[off + 5 + rlen - 1] ^ byte(0xff)
+            flipped = true
+            break
+        }
+        off += 5 + rlen
+    }
+    if !flipped { return false }
+    c.feedNet(&flight)
+    match c.advance() {
+        Err(f) { return f.alert == tm.ALERT_DECRYPT_ERROR }
+        Ok(_) { return false }
+    }
+}
+
+fn testNegQuicEarlyAndNst(roots: &x509.CertPool, chain: &[]x509.Certificate, priv: &x509.PrivateKey): bool {
+    // 1. QUIC LEVEL_EARLY data rejected with unexpected_message (10)
+    var sCfg = baseCfg(true, tm.VER_TLS13, tm.VER_TLS13)
+    sCfg.isQuic = true; sCfg.alpn = ["h3"]; sCfg.quicLocalParams = strToBytes("srv-p")
+    for i in 0..len(chain) { append(mut &sCfg.certChain, chain[i].clone()) }
+    sCfg.hasPrivKey = true; sCfg.privKey = Some(priv.clone())
+    var s1 = tm.newSessionCore(sCfg.clone())
+    s1.feedQuic(tm.LEVEL_EARLY, &[byte(1), byte(2), byte(3), byte(4)])
+    let earlyErr = match s1.advance() {
+        Err(f) { f.alert == tm.ALERT_UNEXPECTED_MESSAGE }
+        Ok(_) { false }
+    }
+
+    // 2. QUIC server rejects post-handshake NewSessionTicket sent by client with unexpected_message (10)
+    var cCfg = baseCfg(false, tm.VER_TLS13, tm.VER_TLS13)
+    cCfg.isQuic = true; cCfg.serverName = "api.example.com"; cCfg.sni = "api.example.com"
+    cCfg.verifyName = true; cCfg.verifyPeer = true; cCfg.hasRoots = true; cCfg.roots = roots.clone()
+    cCfg.alpn = ["h3"]; cCfg.quicLocalParams = strToBytes("cli-p")
+    var c = tm.newSessionCore(cCfg)
+    var s2 = tm.newSessionCore(sCfg)
+    if !pumpQuic(mut &c, mut &s2) { return false }
+    let fakeNst = [byte(tm.HS_NEW_SESSION_TICKET), byte(0), byte(0), byte(2), byte(0), byte(0)]
+    s2.feedQuic(tm.LEVEL_APP, &fakeNst)
+    let nstErr = match s2.advance() {
+        Err(f) { f.alert == tm.ALERT_UNEXPECTED_MESSAGE }
+        Ok(_) { false }
+    }
+    return earlyErr && nstErr
+}
+
 pub fn main() {
     let ca = x509.parseCertificatesFromPem(CA_PEM).unwrap()[0].clone()
     let inter = x509.parseCertificatesFromPem(INT_PEM).unwrap()[0].clone()
@@ -651,4 +875,12 @@ pub fn main() {
     println("neg-hrr-sid-mismatch " + testNegHrrSidMismatch(&chain, &leafPriv).toStr())
     println("neg-dup-keyshare " + testNegDupKeyShare(&chain, &leafPriv).toStr())
     println("neg-frag-ccs-interleave " + testNegFragCcsInterleave(&roots).toStr())
+    println("tcp-byte-by-byte " + testTcpByteByByte(&roots, &chain, &leafPriv).toStr())
+    println("quic-byte-by-byte " + testQuicByteByByte(&roots, &chain, &leafPriv).toStr())
+    println("neg-sni-trailing-dot " + testNegSniTrailingDot(&chain, &leafPriv).toStr())
+    println("neg-tls13-bad-rec-ver " + testNegTls13BadRecVer(&roots, &chain, &leafPriv).toStr())
+    println("neg-keyupdate-spam " + testNegKeyUpdateSpam(&roots, &chain, &leafPriv).toStr())
+    println("neg-warning-alert " + testNegWarningAlert(&roots, &chain, &leafPriv).toStr())
+    println("neg-corrupt-tls12-ske " + testNegCorruptTls12Ske(&roots, &chain, &leafPriv).toStr())
+    println("neg-quic-early-and-nst " + testNegQuicEarlyAndNst(&roots, &chain, &leafPriv).toStr())
 }
