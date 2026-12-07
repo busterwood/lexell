@@ -94,7 +94,7 @@ def main():
     try:
         pki(d)
         bins = {}
-        for name, extra in [('native', ['--native']), ('via C', ['--c'])]:
+        for name, extra in [('native', ['--native', '-O']), ('via C', ['--c'])]:
             b = os.path.join(d, 'tlsbench-' + name.replace(' ', ''))
             subprocess.run([LXLC, os.path.join(HERE, 'tlsbench.lxl'), '-o', b] + extra, check=True)
             bins[name] = b

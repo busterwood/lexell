@@ -159,7 +159,21 @@ Testing against Go's stdlib test suite and running live cross-interop caught rea
 
 ---
 
-## 5. Known Limitations and Honest Caveats
+## 5. Measured Performance (Fixed 3.8 GHz)
+
+Measured on 7 December 2026 at `d83f21fc` on AMD Ryzen 7 8745HS with `cpu-boost off` (locked 3.8 GHz, zero OpenSSL runtime dependency; full tables in [PERFORMANCE.md](../../PERFORMANCE.md)):
+
+| Suite | Workload | Pure-Lexell (`--native -O`) | Reference |
+|---|---|---:|---:|
+| `cmd/tls_bench.py` | Bulk 1 GiB HTTPS GET | **1,550 MB/s** (`0.69 s` CPU) | `curl` 1,516 MB/s (`0.41 s` CPU) |
+| `cmd/tls_bench.py` | Keep-alive HTTPS (1 / 10 conns) | **79,141** / **110,442 req/s** | `curl` 13,672 req/s (`5.79×`) |
+| `cmd/tls_bench.py` | Full TLS 1.3 PQ (`X25519MLKEM768`) handshakes/s | **582 hs/s** (`1,482 µs` CPU) | OpenSSL 4.1.1 `s_time` 1,266 hs/s (`535 µs`) |
+| `cmd/http2_bench.py` (`tls`) | HTTP/2 TLS 1.3 `10 × 10` (1 core) | **276,096 req/s** (`5.6 MB` RSS) | Go 41,378 (`6.67×`), Node 68,307 (`4.04×`) |
+| `cmd/http3_bench.py` | HTTP/3 QUIC v1 + TLS 1.3 `10 × 10` (1 core) | **118,855 req/s** (`5.7 MB` RSS) | Go `quic-go` 75,646 (`1.57×`, `16.8 MB` RSS) |
+
+---
+
+## 6. Known Limitations and Honest Caveats
 
 If you are evaluating this stack for production use, weigh these limitations carefully:
 
@@ -176,7 +190,7 @@ If you are evaluating this stack for production use, weigh these limitations car
 
 ---
 
-## 6. Planned Hardening Milestones
+## 7. Planned Hardening Milestones
 
 1. **Bitsliced software AES fallback** for non-AES-NI CPUs that explicitly use AES-CBC or AES-GCM.
 2. **Explicit memory zeroization (`crypto.zeroize`)** backed by a compiler-opaque runtime barrier on drop for secret key buffers and TLS key schedules.

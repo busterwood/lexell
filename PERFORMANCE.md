@@ -1,6 +1,6 @@
 # Lexell performance
 
-Measured on 29 November 2026 on `main` (with `FastMap` / `SecureMap` / `HashMap` / `Map` interface, closure specialization, branchless `sortBy` Driftsort, VEX scalar FP, and AVX2 pairwise FP loop fission); the scalar microbenchmarks on 30 November 2026 at `8fa04c0d` (branch-free filter loops, regrouped additions, element-wise float loops in four lanes, and recursions that sum as loops); and the JSON section on 1 December 2026 at `c7c2ce59` (pure-Lexell AVX2 `lib/json`, `lib/json_scan`, and `lib/json_num`) with **CPU frequency boost disabled (`cpu-boost off`, locked to the 3.8 GHz base clock)** across every suite so all languages and long runs execute at an identical, thermally stable clock with no boost decay or thermal throttling.
+Measured on 29 November 2026 on `main` (with `FastMap` / `SecureMap` / `HashMap` / `Map` interface, closure specialization, branchless `sortBy` Driftsort, VEX scalar FP, and AVX2 pairwise FP loop fission); the scalar microbenchmarks on 30 November 2026 at `8fa04c0d` (branch-free filter loops, regrouped additions, element-wise float loops in four lanes, and recursions that sum as loops); the JSON section on 1 December 2026 at `c7c2ce59` (pure-Lexell AVX2 `lib/json`, `lib/json_scan`, and `lib/json_num`); and the TLS, HTTP/2, and HTTP/3 sections on 7 December 2026 at `d83f21fc` (pure-Lexell TLS 1.3 + post-quantum `X25519MLKEM768` + CPUID-guarded AES-NI/PCLMULQDQ, zero OpenSSL runtime dependency) with **CPU frequency boost disabled (`cpu-boost off`, locked to the 3.8 GHz base clock)** across every suite so all languages and long runs execute at an identical, thermally stable clock with no boost decay or thermal throttling.
 Every number compares Lexell only with external tools.
 Lexell's own C backend and earlier builds are not compared.
 For LexDB database benchmarks against PostgreSQL 18, see [LEXDB.md](LEXDB.md) and the dedicated [LexDB performance report](lexell/docs/lexdb/performance.md).
@@ -27,8 +27,9 @@ Method: **fixed 3.8 GHz clock** (`/sys/devices/system/cpu/cpufreq/boost = 0`, `s
 | Markdown | cmark | Faster on the spec examples (`0.88×`), level on repository Markdown (`1.00×`), slightly slower on the spec text (`1.11×`) |
 | Decimal | Java, .NET | Faster than .NET on every operation (1.3 to 5.9 times); faster than Java on nine of ten (only slower on 19-digit cmp) |
 | HTTP/1.1 server | Go net/http, Node.js | Faster at 1, 10 and 100 clients: 1.5–1.6 times Go's requests a second, 1.3 times Node's (up to 144k req/s on one core at 3.8 GHz, 5.2× lower p99 than Go at 100 clients) |
-| HTTP/2 server | Go net/http, Node.js | Faster than Go on every `h2c` and TLS case (1.65× to 6.05×); 2.7× faster than Node.js at `10 × 10` (up to 243k req/s `h2c` and 203k req/s TLS 1.3 on one core at 7.3–13.0 MB RSS vs Node's 155–163 MB), slightly behind Node's `nghttp2` on single-connection `1 × 100` |
-| HTTP/3 server | Go `quic-go/http3` | Pure-Lexell QUIC v1 + QPACK + HTTP/3 on one core: faster than Go `quic-go` on every case (1.27× to 1.53×, up to 115k req/s at 12–13 MB RSS vs Go's 21–22 MB, zero errors) |
+| HTTP/2 server | Go net/http, Node.js | Faster than both Go (`1.61×–6.86×`) and Node.js (`1.17×–4.04×`) on every `h2c` and TLS 1.3 case (up to 294k req/s `h2c` and 276k req/s pure-Lexell TLS 1.3 on one core at 5.4–5.6 MB RSS vs Node's 156–161 MB) |
+| HTTP/3 server | Go `quic-go/http3` | Pure-Lexell QUIC v1 + TLS 1.3 + QPACK + HTTP/3 on one core: faster than Go `quic-go` on every case (`1.24×–1.57×`, up to 119k req/s at 5.2–5.7 MB RSS vs Go's 15.9–16.8 MB, zero errors) |
+| TLS / HTTPS client | OpenSSL 4.1.1, curl | Pure-Lexell TLS 1.3 (with PQ `X25519MLKEM768` default + AES-NI): 1,550 MB/s bulk 1 GiB GET (ahead of curl's 1,516 MB/s), 79.1k req/s keep-alive on 1 conn (`5.8×` curl) / 110.4k on 10 conns, 582 full PQ handshakes/s vs OpenSSL's 1,266 |
 | LexDB | PostgreSQL 18 | Moved to its own pages: see [LEXDB.md](LEXDB.md) for the high-level summary and [lexell/docs/lexdb/performance.md](lexell/docs/lexdb/performance.md) for full TPC-H, ClickBench, analytic, OLTP, materialized view, property graph, and bulk load tables |
 | Command-line tools | GNU grep, sort, tail, rg, eza | 2.6 times faster than GNU grep (half ripgrep's instructions) on `grep -c`, 1.8 times faster on `grep -o -w`, ahead of multi-threaded GNU `sort` (`0.90×` wall, `0.97×` instructions), 1.8–4.9 times faster than `eza`, level on `tail` |
 
@@ -424,27 +425,27 @@ Cleartext HTTP/2 prior knowledge (`h2c`):
 
 | conns × streams | Lexell, req/s | Go, req/s | Node.js, req/s | Lexell / Go | Lexell / Node.js |
 |---|---:|---:|---:|---:|---:|
-| 1 × 1 | 32,477 | 19,659 | 22,795 | 1.65 | 1.42 |
-| 1 × 10 | 71,431 | 40,055 | 75,476 | 1.78 | 0.95 |
-| 1 × 100 | 80,261 | 40,724 | 93,859 | 1.97 | 0.86 |
-| 10 × 10 | 243,087 | 40,170 | 88,444 | 6.05 | 2.75 |
+| 1 × 1 | 34,378 | 21,296 | 24,140 | 1.61 | 1.42 |
+| 1 × 10 | 89,579 | 43,543 | 72,606 | 2.06 | 1.23 |
+| 1 × 100 | 101,423 | 42,857 | 87,035 | 2.37 | 1.17 |
+| 10 × 10 | 294,035 | 42,861 | 82,659 | 6.86 | 3.56 |
 
-HTTPS HTTP/2 (TLS 1.3 ALPN `h2`):
+HTTPS HTTP/2 (pure-Lexell TLS 1.3 ALPN `h2`, post-quantum `X25519MLKEM768` + AES-NI):
 
 | conns × streams | Lexell, req/s | Go, req/s | Node.js, req/s | Lexell / Go | Lexell / Node.js |
 |---|---:|---:|---:|---:|---:|
-| 1 × 1 | 31,283 | 18,453 | 21,338 | 1.70 | 1.47 |
-| 1 × 10 | 75,691 | 37,776 | 63,556 | 2.00 | 1.19 |
-| 1 × 100 | 81,680 | 40,056 | 87,340 | 2.04 | 0.94 |
-| 10 × 10 | 202,617 | 38,222 | 74,847 | 5.30 | 2.71 |
+| 1 × 1 | 34,101 | 20,497 | 22,408 | 1.66 | 1.52 |
+| 1 × 10 | 91,377 | 40,995 | 61,896 | 2.23 | 1.48 |
+| 1 × 100 | 99,892 | 41,537 | 79,662 | 2.40 | 1.25 |
+| 10 × 10 | 276,096 | 41,378 | 68,307 | 6.67 | 4.04 |
 
 Latency and server RSS at 10 × 10 (100 concurrent streams):
 
 | at 10 × 10 | Lexell | Go | Node.js |
 |---|---:|---:|---:|
-| `h2c` latency p50 / p99 | 381 µs / 1,013 µs | 2,478 µs / 3,916 µs | 891 µs / 7,481 µs |
-| `tls` latency p50 / p99 | 471 µs / 979 µs | 2,583 µs / 4,501 µs | 1,115 µs / 7,070 µs |
-| `h2c` / `tls` server RSS | 7.3 MB / 13.0 MB | 16.6 MB / 17.2 MB | 155 MB / 163 MB |
+| `h2c` latency p50 / p99 | 316 µs / 868 µs | 2,331 µs / 3,695 µs | 939 µs / 7,918 µs |
+| `tls` latency p50 / p99 | 344 µs / 849 µs | 2,393 µs / 3,948 µs | 1,218 µs / 7,670 µs |
+| `h2c` / `tls` server RSS | 5.4 MB / 5.6 MB | 14.0 MB / 14.6 MB | 155.5 MB / 161.2 MB |
 
 ### HTTP/3 server
 
@@ -458,21 +459,34 @@ HTTP/3 status 200 and body length 13 on every reply (zero errors across all runs
 
 | conns × streams | Lexell, req/s | Go `quic-go`, req/s | Lexell / Go | Lexell p50 / p99 | Go p50 / p99 | Lexell / Go RSS |
 |---|---:|---:|---:|---:|---:|---:|
-| 1 × 1 | 19,281 | 13,969 | 1.38 | 49 µs / 77 µs | 68 µs / 125 µs | 12.0 MB / 21.4 MB |
-| 1 × 10 | 81,670 | 61,389 | 1.33 | 115 µs / 298 µs | 148 µs / 458 µs | 12.1 MB / 21.4 MB |
-| 1 × 100 | 115,225 | 90,946 | 1.27 | 841 µs / 2,352 µs | 1,022 µs / 1,988 µs | 12.6 MB / 21.6 MB |
-| 10 × 10 | 113,617 | 74,212 | 1.53 | 869 µs / 1,659 µs | 1,238 µs / 2,265 µs | 13.0 MB / 21.3 MB |
+| 1 × 1 | 20,620 | 14,859 | 1.39 | 46 µs / 75 µs | 65 µs / 113 µs | 5.2 MB / 15.9 MB |
+| 1 × 10 | 87,250 | 62,605 | 1.39 | 106 µs / 288 µs | 146 µs / 448 µs | 5.2 MB / 16.0 MB |
+| 1 × 100 | 111,797 | 90,237 | 1.24 | 865 µs / 2,474 µs | 1,038 µs / 1,966 µs | 5.7 MB / 16.3 MB |
+| 10 × 10 | 118,855 | 75,646 | 1.57 | 827 µs / 1,628 µs | 1,213 µs / 2,211 µs | 5.7 MB / 16.8 MB |
 
 **Why HTTP/3 throughput differs from HTTP/2 on loopback:** on localhost, HTTP/2 runs over
 kernel TCP (zero-copy loopback, 16 KiB TLS records, kernel ACK/congestion handling),
 whereas HTTP/3 runs the entire QUIC transport in userspace over UDP with per-packet AEAD,
 header protection, loss recovery, and UDP datagram syscalls. That explains why both Lexell
-and Go see lower single-stream `1 × 1` throughput on HTTP/3 than on HTTP/2 TLS (19.3k vs
-31.3k req/s for Lexell; 14.0k vs 18.5k req/s for Go), and why `10 × 10` peaks at 113.6k req/s
-against HTTP/2 TLS's 202.6k req/s (though at `1 × 100`, cooperative response coalescing
-puts Lexell HTTP/3 well ahead of Lexell HTTP/2 TLS: 115.2k vs 81.7k req/s).
-Even without UDP GSO/GRO or `recvmmsg`/`sendmmsg`, Lexell's pure-Lexell QUIC + HTTP/3
-server beats Go's `quic-go/http3` on every case at ~58% of the RSS.
+and Go see lower single-stream `1 × 1` throughput on HTTP/3 than on HTTP/2 TLS (20.6k vs
+34.1k req/s for Lexell; 14.9k vs 20.5k req/s for Go), and why `10 × 10` peaks at 118.9k req/s
+against HTTP/2 TLS's 276.1k req/s (though at `1 × 100`, cooperative response coalescing
+puts Lexell HTTP/3 ahead of Lexell HTTP/2 TLS: 111.8k vs 99.9k req/s).
+Even without UDP GSO/GRO or `recvmmsg`/`sendmmsg`, Lexell's pure-Lexell QUIC + TLS 1.3 + HTTP/3
+server beats Go's `quic-go/http3` on every case at ~34% of the RSS.
+
+### TLS and HTTPS client
+
+`cmd/tls_bench.py` (median of 3 runs at fixed 3.8 GHz, server pinned to CPU 0, client to CPU 2,
+ECDSA P-256 certificates, pure-Lexell TLS 1.3 with post-quantum `X25519MLKEM768` enabled by default
+and CPUID-guarded AES-NI/PCLMULQDQ, against OpenSSL 4.1.1 `s_server`/`s_time` and `curl`):
+
+| case | Lexell (`--native -O`) | OpenSSL 4.1.1 / `curl` |
+|---|---:|---:|
+| full TLS 1.3 handshakes/s vs `s_server` | 582 (`1,482 µs` client CPU) | 1,266 (`535 µs` `s_time -new`) |
+| GET 1 GiB over HTTPS | 1,550 MB/s (`0.69 s` client CPU) | 1,516 MB/s (`0.41 s` `curl`) |
+| keep-alive HTTPS `requests/s`, 1 conn | 79,141 | 13,672 (`curl`, `5.79×`) |
+| keep-alive HTTPS `requests/s`, 10 conns | 110,442 | — |
 
 ## Commands
 
