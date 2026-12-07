@@ -6,16 +6,12 @@
 // hints, with the agent, model, thinking level, context and cost on the
 // right. Any agent's view opens from the tasks area; Esc goes back.
 //
-// App is a state machine: onInput and onEvents change it, draw paints a
-// tui.Screen. Nothing in it reads a clock or the terminal, so the tests
-// drive it with inputs and bus events and compare the screen's text
-// (design 7.10, layer 1). run() is the frame loop around it: the terminal,
-// the runtime's task, the bus reader, resizes and the spinner tick.
-//
-// The runtime does the work: Enter queues the prompt with rt.submit (it is
-// delivered at the end of the turn), Alt+Enter sends it at the next step,
-// Esc Esc interrupts the agent in focus, Ctrl+C twice quits (the runtime
-// stops every agent so that lxa -c resumes them).
+// App is an Elm-style state machine (Program[AppMsg]): update(ev) mutates
+// App and returns Cmd[AppMsg], and draw paints a tui.Screen. Nothing in it
+// reads a clock or the terminal, so the tests drive onInput/onEvents/draw
+// directly and compare the screen's text (design 7.10, layer 1).
+// run() delegates terminal setup, raw mode, resize/signal/reader tasks,
+// frame pacing, and Cmd execution to lib/tui_tea.
 import "term"
 import "tui"
 import "tui_text"
@@ -23,6 +19,7 @@ import "tui_widgets" as w
 import "tui_textarea" as ta
 import "tui_scroll" as ts
 import "tui_select" as tsel
+import "tui_tea" as tea
 import "task"
 import "time"
 import "os"
@@ -52,7 +49,27 @@ const ESC_WINDOW = 500
 
 // ---------------------------------------------------------------- state
 
-pub type Mode = value closed { Normal; Ask; Palette; Sessions; Pick; Connect }
+const ZONE_TRANSCRIPT = 1
+const ZONE_PROMPT = 2
+const ZONE_TASKS = 3
+const ZONE_TASK_BASE = 100
+
+pub type AppMsg = closed {
+    Bus([]lxa_core.Event)
+    Ended(str)
+    Titled { reply: str; source: str }
+    Files([]str)
+    Connect(lxa_connect.Outcome)
+    Clip(lxa_attach.Clip)
+    RunCmd(str)
+    AnswerAsk(bool)
+    Pick { kind: str; value: str }
+    OpenSession(int)
+    ConnectStartJob(lxa_connect.Job)
+    ConnectCancelJob
+    ConnectSaved { msg: str; ms: int }
+    Toast { msg: str; kind: w.ToastKind; ms: int }
+}
 
 type Ask = record { id: int; agent: int; tool: str; detail: str }
 
@@ -80,15 +97,12 @@ pub type App = record {
     countAt: int
     queue: []lxa_core.Queued
     asks: []Ask
-    pub mode: Mode
-    select: w.Select
-    dialog: w.Dialog
+    pub modals: tea.ModalStack[AppMsg]
     toast: Option[w.Toast]
     pub status: str
-    pub quit: bool
-    pub wantStart: bool              // the session was just made: the loop starts the runtime
     pub now: int
     pub tick: int
+    nextTick: int
     pub cols: int
     pub rows: int
     title: str
@@ -101,21 +115,21 @@ pub type App = record {
     pub agentDef: str
     pub newModel: str                // the model for a new session ("" for the config's)
     titleSource: str                 // "", prompt, auto or user (design 4.3)
-    pub wantTitle: str               // a naming request for the loop to send ("" none)
-    pub titleAs: str                 // the source the title it brings gets: auto, or user for /title
     titleAsked: bool                 // the first naming request went out (once per process and session)
-    pub windowTitle: str             // the terminal's title, set by the loop when it changes
-    pub clip: str                    // text for the loop to put on the clipboard (OSC 52; "" none)
+    pub windowTitle: str             // the terminal's title
+    pub clip: str                    // last text put on the clipboard (for tests)
+    pendingClip: str                 // clipboard text produced in draw, flushed on next tick
     pub sel: tsel.Selection           // text selected with the mouse; copied when the button comes up
     pub selIn: int                   // where the selection is: SEL_TRANSCRIPT or SEL_SCREEN
     pub wlCopy: bool                 // copy with wl-copy on Wayland (tests turn it off: OSC 52 only)
-    pub switchTo: int                // /new (0) or /resume (an id): the loop pauses this session and opens that; -1 none
+    pub switchTo: int                // target session while pausing current runtime; -1 none
+    stopping: bool
+    switching: bool
+    connectWaiting: bool
     pub attached: []Attached         // images attached to the prompt being written, in order
-    pub wantClip: bool               // Ctrl+V: the loop reads the clipboard
-    pick: str                        // the picker open in Mode.Pick: model, thinking or agent
     newThinking: str                 // the thinking level chosen for a new session ("" the model's default)
     pub mainDef: str                 // the main agent's definition (build, plan)
-    compSel: int                     // the selected row of the / completion
+    compMenu: w.PopupMenu
     compShut: str                    // the prompt text Esc closed the completion for
     parents: FastMap[int, int]       // agent -> its parent (0 for the main agent)
     activities: FastMap[int, str]    // agent -> what it is doing now (live)
@@ -125,10 +139,8 @@ pub type App = record {
     doneAt: FastMap[int, int]        // agent -> when it stopped working, ms
     taskSel: int                     // the selected row of the tasks area; -1 when the prompt has the keys
     undone: str                      // the prompt the last /undo put in the editor (cleared by /redo)
-    conn: lxa_connect.Flow           // the /connect dialog (Mode.Connect)
     connGen: int                     // the newest /connect dialog's number: an older one's job is dropped
-    pub wantConnect: Option[lxa_connect.Job]  // work for the loop to start in a task
-    pub dropConnect: bool            // the loop drops (cancels) the /connect job running
+    zones: tui.Zones
 }
 
 // A finished subagent stays in the tasks area this long.
@@ -208,22 +220,24 @@ pub fn newApp(rt: &lxa_agent.Runtime, session: int, main: int, th: &tui.Theme, c
     var a = App{th: th.clone(), rt: rt.share(), st: rt.store.share(), session: session, main: main, focus: main,
         tr: lxa_view.newTranscript(th, th.primary, lxa_view.SUMMARY), view: ts.newScrollView(), prompt: p,
         esc: w.newDoublePress(ESC_WINDOW), states: newFastMap(), labels: newFastMap(), activity: "", turnStart: -1,
-        lastByte: 0, outChars: 0, thinkWords: 0, inWord: false, shownWords: 0, shownOut: 0, countAt: -1000000, queue: [], asks: [], mode: Mode.Normal, select: w.newSelect("", []),
-        dialog: w.newDialog("", w.DialogSize.Small), toast: None, status: "", quit: false, wantStart: false, now: 0,
-        tick: 0, cols: cols, rows: rows, title: "", model: "", thinking: "", contextTokens: 0, contextMax: 0,
-        cost: Decimal.zero(), root: o.root.clone(), agentDef: "build", newModel: "", titleSource: "", wantTitle: "",
-        titleAs: "auto", titleAsked: false, windowTitle: "", clip: "", switchTo: -1, attached: [], wantClip: false, sel: tsel.new(), selIn: 0, wlCopy: true, pick: "", newThinking: "", mainDef: "build",
-        compSel: 0, compShut: "", parents: newFastMap(), activities: newFastMap(), shownActivities: newFastMap(), activityAt: newFastMap(), startedAt: newFastMap(), doneAt: newFastMap(),
-        taskSel: -1, undone: "", conn: lxa_connect.newFlow(0), connGen: 0, wantConnect: None, dropConnect: false}
+        lastByte: 0, outChars: 0, thinkWords: 0, inWord: false, shownWords: 0, shownOut: 0, countAt: -1000000, queue: [], asks: [],
+        modals: tea.newModalStack[AppMsg](), toast: None, status: "", now: 0, tick: 0, nextTick: 0,
+        cols: cols, rows: rows, title: "", model: "", thinking: "", contextTokens: 0, contextMax: 0,
+        cost: Decimal.zero(), root: o.root.clone(), agentDef: "build", newModel: "", titleSource: "",
+        titleAsked: false, windowTitle: "lxa", clip: "", pendingClip: "", sel: tsel.new(), selIn: 0, wlCopy: true,
+        switchTo: -1, stopping: false, switching: false, connectWaiting: false,
+        attached: [], newThinking: "", mainDef: "build", compMenu: w.newPopupMenu([]), compShut: "",
+        parents: newFastMap(), activities: newFastMap(), shownActivities: newFastMap(), activityAt: newFastMap(),
+        startedAt: newFastMap(), doneAt: newFastMap(), taskSel: -1, undone: "", connGen: 0, zones: tui.newZones()}
     a.loadHistory()
-    if session != 0 { a.load() }
+    if session != 0 { let _c = a.load() }
     a.refreshModel()
     return a
 }
 
 // Reads the session from the store: its agents, the focus agent's
 // transcript and queue, the title, the view saved for it (D22).
-pub fn (a: mut &App) load() {
+pub fn (a: mut &App) load(): tea.Cmd[AppMsg] {
     for ag in a.st.agentsOf(a.session).unwrapOr([]) {
         a.states.put(ag.id, stateNo(ag.state))
         // A working agent's time counts from now (run() sets the clock): without
@@ -247,12 +261,12 @@ pub fn (a: mut &App) load() {
     a.refreshQueue()
     a.refreshTitle()
     if a.stateOf(a.focus) == 1 || a.stateOf(a.focus) == 2 { a.turnStart = a.now }
-    a.maybeName()
+    return a.maybeName()
 }
 
 // Leaves this session's screen for session id (0: a new one, made by the
 // next prompt). The loop has stopped this session's runtime first (R4).
-pub fn (a: mut &App) openSession(id: int) {
+pub fn (a: mut &App) openSession(id: int): tea.Cmd[AppMsg] {
     var o = a.rt.options()
     o.session = id
     o.project = if id != 0 { a.st.projectOf(id).unwrapOr(0) } else { 0 }
@@ -279,18 +293,21 @@ pub fn (a: mut &App) openSession(id: int) {
     a.activity = ""
     a.turnStart = -1
     a.status = ""
-    a.mode = Mode.Normal
+    a.modals.clear()
+    a.connectWaiting = false
     a.newModel = ""
     a.newThinking = ""
     a.thinking = ""
+    var cmd = tea.Cmd[AppMsg].None
     if id != 0 {
-        a.load()
+        cmd = a.load()
     } else {
         a.tr = lxa_view.newTranscript(&a.th, a.th.primary, a.tr.view)
         a.view = ts.newScrollView()
         a.windowTitle = "lxa"
     }
     a.refreshModel()
+    return cmd.then(tea.Cmd.WindowTitle(a.windowTitle.clone()))
 }
 
 // The prompt history of this project (D6), oldest first.
@@ -356,25 +373,40 @@ fn (a: mut &App) refreshTitle() {
     a.windowTitle = if len(a.title) > 0 { "lxa · " + a.title } else { "lxa" }
 }
 
+fn (a: mut &App) titleCmd(prompt: str, source: str): tea.Cmd[AppMsg] {
+    let rt = a.rt.share()
+    let agent = a.main
+    let model = a.titleModel()
+    let thinking = a.rt.config().title.thinking.clone()
+    return tea.Cmd.RunKeyed{
+        key: "title",
+        job: box fn(): AppMsg {
+            match rt.complete(agent, &model, &thinking, lxa_title.SYSTEM, &prompt) {
+                Ok(t) { return AppMsg.Titled{reply: t, source: source.clone()} }
+                Err(_) { return AppMsg.Titled{reply: "", source: source.clone()} }
+            }
+        }
+    }
+}
+
 // After the main agent's first turn (or at the next idle moment after a
 // resume): one request names the session, unless it has a model's or the
 // user's title already, or the config says not to (design 4.3).
-fn (a: mut &App) maybeName() {
-    if a.titleAsked || a.session == 0 || a.titleSource == "auto" || a.titleSource == "user" { return }
-    if !a.rt.config().title.auto { return }
+fn (a: mut &App) maybeName(): tea.Cmd[AppMsg] {
+    if a.titleAsked || a.session == 0 || a.titleSource == "auto" || a.titleSource == "user" { return tea.Cmd.None }
+    if !a.rt.config().title.auto { return tea.Cmd.None }
     let s = a.stateOf(a.main)
-    if s == 1 || s == 2 { return }
+    if s == 1 || s == 2 { return tea.Cmd.None }
     let first = a.firstPrompt()
-    if len(first) == 0 { return }
+    if len(first) == 0 { return tea.Cmd.None }
     // Only once the main agent has answered.
     let replies = match a.st.agent(a.main) {
         Ok(ag) { ag.replies }
         Err(_) { 0 }
     }
-    if replies == 0 { return }
+    if replies == 0 { return tea.Cmd.None }
     a.titleAsked = true
-    a.wantTitle = lxa_title.firstPrompt(&first)
-    a.titleAs = "auto"
+    return a.titleCmd(lxa_title.firstPrompt(&first), "auto")
 }
 
 fn (a: &App) firstPrompt(): str {
@@ -403,12 +435,13 @@ pub fn (a: &App) titleModel(): str {
 }
 
 // The reply to a naming request.
-pub fn (a: mut &App) onTitled(reply: &str, source: &str) {
+pub fn (a: mut &App) onTitled(reply: &str, source: &str): tea.Cmd[AppMsg] {
     let t = lxa_title.clean(reply)
-    if len(t) == 0 || a.session == 0 { return }
+    if len(t) == 0 || a.session == 0 { return tea.Cmd.None }
     let changed = a.st.setTitle(a.session, &t, source).unwrapOr(false)
     a.refreshTitle()
     if changed && source == "user" { a.toastMsg(&("title: " + t), w.ToastKind.Success) }
+    return tea.Cmd.WindowTitle(a.windowTitle.clone())
 }
 
 // The model, thinking level, context and cost for the status line.
@@ -447,13 +480,19 @@ pub fn (a: mut &App) toastFor(msg: &str, kind: w.ToastKind, ms: int) {
 // ---------------------------------------------------------------- bus events
 
 pub fn (a: mut &App) onEvents(es: &[]lxa_core.Event) {
+    let _c = a.stepEvents(es)
+}
+
+pub fn (a: mut &App) stepEvents(es: &[]lxa_core.Event): tea.Cmd[AppMsg] {
+    var cmds: []tea.Cmd[AppMsg] = []
     var sync = false
     for e in es {
-        a.onEvent(e)
+        append(mut &cmds, a.onEvent(e))
         if touches(e, a.focus) { sync = true }
     }
     if sync { a.sync() }
     a.showPendingAsk()
+    return tea.batch(cmds)
 }
 
 // Whether e may mean new entries for agent: then the screen reads them.
@@ -483,11 +522,11 @@ pub fn (a: mut &App) sync() {
     if len(es) > 0 { a.lastByte = a.now }
 }
 
-fn (a: mut &App) onEvent(e: &lxa_core.Event) {
+fn (a: mut &App) onEvent(e: &lxa_core.Event): tea.Cmd[AppMsg] {
     match e {
         lxa_core.Event.StateChanged(agent, state) {
             // A session left for another may still report its agents stopping.
-            if !a.labels.has(&agent) { return }
+            if !a.labels.has(&agent) { return tea.Cmd.None }
             let was = a.stateOf(agent)
             let now = stateNo(state)
             a.states.put(agent, now)
@@ -516,7 +555,7 @@ fn (a: mut &App) onEvent(e: &lxa_core.Event) {
                 }
                 a.refreshModel()
             }
-            if agent == a.main && now != 1 && now != 2 { a.maybeName() }
+            if agent == a.main && now != 1 && now != 2 { return a.maybeName() }
         }
         lxa_core.Event.Activity(agent, text) {
             a.setAgentActivity(agent, text)
@@ -556,7 +595,7 @@ fn (a: mut &App) onEvent(e: &lxa_core.Event) {
         lxa_core.Event.AskPermission(agent, ask, tool, detail) {
             append(mut &a.asks, Ask{id: ask, agent: agent, tool: tool.clone(), detail: detail.clone()})
             a.setAgentActivity(agent, "Waiting for your answer")
-            if a.mode == Mode.Normal { a.openAsk() }
+            if a.modals.isEmpty() { a.openAsk() }
         }
         lxa_core.Event.AgentStarted(agent, parent, label) {
             a.labels.put(agent, label.clone())
@@ -573,6 +612,7 @@ fn (a: mut &App) onEvent(e: &lxa_core.Event) {
             if agent == a.focus {
                 a.refreshQueue()
                 a.refreshTitle()
+                return tea.Cmd.WindowTitle(a.windowTitle.clone())
             }
         }
         lxa_core.Event.CompactStarted(agent) { a.setAgentActivity(agent, "Compacting") }
@@ -591,6 +631,7 @@ fn (a: mut &App) onEvent(e: &lxa_core.Event) {
         }
         else {}
     }
+    return tea.Cmd.None
 }
 
 fn kTokens(n: int): str { return if n >= 1000 { $"{n / 1000}k" } else { n.toStr() } }
@@ -643,30 +684,37 @@ fn (a: mut &App) syncActivities() {
 // ---------------------------------------------------------------- input
 
 pub fn (a: mut &App) onInput(input: &term.Input) {
-    a.onInput1(input)
+    let _c = a.stepInput(input)
+}
+
+pub fn (a: mut &App) stepInput(input: &term.Input): tea.Cmd[AppMsg] {
+    let cmd = a.onInput1(input)
     a.showPendingAsk()
+    return cmd
 }
 
 // A permission request waiting while no dialog is open opens now: one that
 // came while another dialog was open (the palette, a picker) was otherwise
 // never shown, and its agent waited for an answer nobody could give.
 fn (a: mut &App) showPendingAsk() {
-    if a.mode == Mode.Normal && len(a.asks) > 0 { a.openAsk() }
+    if a.modals.isEmpty() && len(a.asks) > 0 { a.openAsk() }
 }
 
-fn (a: mut &App) onInput1(input: &term.Input) {
+fn (a: mut &App) onInput1(input: &term.Input): tea.Cmd[AppMsg] {
     a.prompt.setNow(a.now)
     a.view.setNow(a.now)
-    if a.mode != Mode.Normal {
-        a.dialogInput(input)
-        return
+    if !a.modals.isEmpty() {
+        let emitted = a.modals.onInput(input, a.area())
+        var out: []tea.Cmd[AppMsg] = []
+        for m in move(emitted) { append(mut &out, a.handleMsg(m)) }
+        return tea.batch(out)
     }
     // A key ends a selection; Esc and Ctrl+C do only that.
     if a.sel.shown || a.sel.dragging {
         match input {
             term.Input.Press(k) {
                 a.sel.clear()
-                if (k.code == term.Code.Escape && k.mods == 0) || k.isCtrl('c') { return }
+                if (k.code == term.Code.Escape && k.mods == 0) || k.isCtrl('c') { return tea.Cmd.None }
             }
             term.Input.Paste(_) { a.sel.clear() }
             else {}
@@ -674,25 +722,30 @@ fn (a: mut &App) onInput1(input: &term.Input) {
     }
     match input {
         term.Input.Press(k) {
-            if !a.prompt.isSearching() && a.completionKey(k) { return }
-            if a.taskSel >= 0 && a.taskKey(k) { return }
+            if !a.prompt.isSearching() {
+                match a.completionInput(input) {
+                    Some(c) { return c }
+                    None {}
+                }
+            }
+            if a.taskSel >= 0 && a.taskKey(k) { return tea.Cmd.None }
             // Down on an empty prompt moves into the tasks area.
             if k.code == term.Code.Down && k.mods == 0 && a.prompt.isBlank() && len(a.tasks()) > 0 {
                 a.taskSel = 0
-                return
+                return tea.Cmd.None
             }
             // Esc on an empty prompt in a subagent's view goes back to its parent.
             if k.code == term.Code.Escape && k.mods == 0 && a.focus != a.main && a.focus != 0 && a.prompt.isBlank() {
                 a.backToParent()
-                return
+                return tea.Cmd.None
             }
             if k.code == term.Code.Tab && !a.prompt.isSearching() {
                 a.cycleAgent(if k.mods == term.SHIFT { -1 } else { 1 })
-                return
+                return tea.Cmd.None
             }
             if k.isCtrl('t') {
                 a.cycleThinking()
-                return
+                return tea.Cmd.None
             }
             if k.code == term.Code.Escape && k.mods == 0 && !a.prompt.isSearching() {
                 // Esc Esc within 500 ms interrupts the agent in focus (D26).
@@ -700,46 +753,48 @@ fn (a: mut &App) onInput1(input: &term.Input) {
                     a.rt.interrupt(a.focus)
                     a.status = "interrupted"
                 }
-                return
+                return tea.Cmd.None
             }
             a.esc.reset()
-            if k.isCtrl('b') && a.backgroundCommand() { return }
+            if k.isCtrl('b') && a.backgroundCommand() { return tea.Cmd.None }
             if k.isCtrl('o') {
                 a.toggleView()
-                return
+                return tea.Cmd.None
             }
             if k.isCtrl('p') {
                 a.openPalette()
-                return
+                return tea.Cmd.None
             }
             // Ctrl+V: an image on the clipboard is attached; text is pasted.
             if k.isCtrl('v') {
-                a.wantClip = true
                 a.status = "reading the clipboard"
-                return
+                return tea.Cmd.Run(box fn(): AppMsg {
+                    let c = task.within(3000, fn(): lxa_attach.Clip { return lxa_attach.readClipboard() })
+                    return AppMsg.Clip(c)
+                })
             }
             // Up on an empty prompt takes back the newest queued prompt first (D27).
             if k.code == term.Code.Up && k.mods == 0 && a.prompt.isBlank() && len(a.queue) > 0 {
                 a.takeBackQueued()
-                return
+                return tea.Cmd.None
             }
         }
-        term.Input.Focus(_) { return }
+        term.Input.Focus(_) { return tea.Cmd.None }
         term.Input.Mouse(m) {
-            if a.selectMouse(m) { return }
-            if a.prompt.update(input) != ta.Edit.Ignored { return }
+            if a.selectMouse(m) { return tea.Cmd.None }
+            if a.prompt.update(input) != ta.Edit.Ignored { return tea.Cmd.None }
         }
         // A paste of image files' paths (a file dragged in) attaches them.
-        term.Input.Paste(t) { if a.pastedImages(t) { return } }
+        term.Input.Paste(t) { if a.pastedImages(t) { return tea.Cmd.None } }
         else {}
     }
-    if a.view.update(input, &a.tr) == ts.Scroll.Scrolled { return }
+    if a.view.update(input, &a.tr) == ts.Scroll.Scrolled { return tea.Cmd.None }
     let e = a.prompt.update(input)
     match e {
-        ta.Edit.Submit(t) { a.send(&t, "turn_end") }
-        ta.Edit.SubmitNow(t) { a.send(&t, "next_step") }
+        ta.Edit.Submit(t) { return a.send(&t, "turn_end") }
+        ta.Edit.SubmitNow(t) { return a.send(&t, "next_step") }
         ta.Edit.Cleared(_) { a.status = "prompt cleared (Up brings it back)" }
-        ta.Edit.Exit { a.quit = true }
+        ta.Edit.Exit { return a.beginQuit() }
         ta.Edit.ScrollTop { a.view.toTop(&a.tr) }
         ta.Edit.ScrollBottom { a.view.toBottom(&a.tr) }
         ta.Edit.Refused(msg) { a.toastMsg(&msg, w.ToastKind.Warning) }
@@ -752,10 +807,11 @@ fn (a: mut &App) onInput1(input: &term.Input) {
         }
         ta.Edit.Changed {
             a.status = ""
-            a.compSel = 0
+            a.compMenu.selected = 0
         }
         else {}
     }
+    return tea.Cmd.None
 }
 
 // ---------------------------------------------------------------- images
@@ -768,13 +824,14 @@ pub type Attached = record {
 }
 
 // The clipboard as Ctrl+V read it: an image is attached, text is pasted.
-pub fn (a: mut &App) onClip(c: &lxa_attach.Clip) {
+pub fn (a: mut &App) onClip(c: &lxa_attach.Clip): tea.Cmd[AppMsg] {
     a.status = ""
     match c {
         lxa_attach.Clip.Image(b) { a.attachBytes("pasted image", b) }
-        lxa_attach.Clip.Text(t) { a.onInput(&term.Input.Paste(t.clone())) }
+        lxa_attach.Clip.Text(t) { return a.stepInput(&term.Input.Paste(t.clone())) }
         lxa_attach.Clip.Nothing(why) { a.toastMsg(&("nothing to paste: " + why), w.ToastKind.Info) }
     }
+    return tea.Cmd.None
 }
 
 // A paste that is nothing but paths of image files attaches them (true);
@@ -878,21 +935,59 @@ fn (a: mut &App) takeBackQueued() {
     }
 }
 
+fn (a: &App) startRunnerCmd(): tea.Cmd[AppMsg] {
+    let rt = a.rt.share()
+    return tea.Cmd.Stream{
+        key: "runner",
+        run: box fn(tx: tea.Sender[AppMsg]) {
+            match lxa_agent.run(rt.share()) {
+                Ok(s) { tx.sendUrgent(AppMsg.Ended(s)) }
+                Err(e) { tx.sendUrgent(AppMsg.Ended("error: " + e)) }
+            }
+        }
+    }
+}
+
+fn (a: mut &App) beginQuit(): tea.Cmd[AppMsg] {
+    if a.stopping { return tea.Cmd.None }
+    a.stopping = true
+    if a.session == 0 { return tea.Cmd.Quit(exitLine("", 0)) }
+    a.rt.shutdown()
+    return tea.Cmd.None
+}
+
+fn (a: mut &App) beginSwitch(id: int): tea.Cmd[AppMsg] {
+    if id == a.session || a.stopping || a.switching { return tea.Cmd.None }
+    if a.session == 0 {
+        let cmd = a.openSession(id)
+        if a.session != 0 { return cmd.then(a.startRunnerCmd()) }
+        return cmd
+    }
+    a.switchTo = id
+    a.switching = true
+    a.status = "pausing this session"
+    a.rt.shutdown()
+    return tea.Cmd.None
+}
+
 // Enter (turn_end) or Alt+Enter (next_step): a /command, or a prompt for the agent in focus.
-fn (a: mut &App) send(text: &str, delivery: &str) {
+fn (a: mut &App) send(text: &str, delivery: &str): tea.Cmd[AppMsg] {
     a.status = ""
     a.saveHistory()
     let t = strings.trim(text)
-    if strings.startsWith(&t, "/") && a.command(&t) { return }
-    a.sendPrompt(text, delivery)
+    if strings.startsWith(&t, "/") {
+        let r = a.runCommand(&t)
+        if r.matched { return r.cmd }
+    }
+    return a.sendPrompt(text, delivery)
 }
 
-fn (a: mut &App) sendPrompt(text: &str, delivery: &str) {
+fn (a: mut &App) sendPrompt(text: &str, delivery: &str): tea.Cmd[AppMsg] {
     let images = a.takeImages(text)
     if a.session == 0 {
-        if !a.startSession(text, &images) { return }
+        let c = a.startSession(text, &images)
         a.view.toBottom(&a.tr)
-        return
+        return c
     }
     match a.rt.submitWith(a.focus, text, delivery, &images) {
         Ok(_) {}
@@ -900,31 +995,32 @@ fn (a: mut &App) sendPrompt(text: &str, delivery: &str) {
     }
     a.refreshQueue()
     a.view.toBottom(&a.tr)
+    return tea.Cmd.None
 }
 
-// The first prompt makes the session and its main agent; the loop then starts the runtime.
-fn (a: mut &App) startSession(prompt: &str, images: &[]lxa_core.Part): bool {
+// The first prompt makes the session and its main agent; returns the runner command.
+fn (a: mut &App) startSession(prompt: &str, images: &[]lxa_core.Part): tea.Cmd[AppMsg] {
     let cfg = a.rt.config()
     let model = if len(a.newModel) > 0 { a.newModel.clone() } else { cfg.model.clone() }
     if len(model) == 0 {
         a.toastMsg("no model: set model: in the config (lxa config check)", w.ToastKind.Error)
-        return false
+        return tea.Cmd.None
     }
     let rr = cfg.resolve(&model, &[], "")
     if rr.isErr() {
         a.toastMsg(&rr.unwrapErr(), w.ToastKind.Error)
-        return false
+        return tea.Cmd.None
     }
     let pr = a.st.project(&a.root)
     if pr.isErr() {
         a.toastMsg(&pr.unwrapErr().toStr(), w.ToastKind.Error)
-        return false
+        return tea.Cmd.None
     }
     let proj = pr.unwrap()
     let sr = a.st.newSession(proj, "")
     if sr.isErr() {
         a.toastMsg(&sr.unwrapErr().toStr(), w.ToastKind.Error)
-        return false
+        return tea.Cmd.None
     }
     let session = sr.unwrap()
     // A level chosen before the first prompt is the session's.
@@ -932,7 +1028,7 @@ fn (a: mut &App) startSession(prompt: &str, images: &[]lxa_core.Part): bool {
     let mr = lxa_agent.startMainWith(&a.st, &cfg, session, &a.root, &a.agentDef, &model, prompt, images)
     if mr.isErr() {
         a.toastMsg(&mr.unwrapErr().toStr(), w.ToastKind.Error)
-        return false
+        return tea.Cmd.None
     }
     let main = mr.unwrap()
     a.session = session
@@ -942,36 +1038,40 @@ fn (a: mut &App) startSession(prompt: &str, images: &[]lxa_core.Part): bool {
     o.session = session
     o.project = proj
     a.rt = lxa_agent.new(&a.st, &a.rt.bus, cfg, o)
-    a.load()
+    let loadCmd = a.load()
     a.refreshModel()
-    a.wantStart = true
-    return true
+    return tea.batch([loadCmd, tea.Cmd.WindowTitle(a.windowTitle.clone()), a.startRunnerCmd()])
 }
 
-// A /command: true when text was one (it is then not sent to the agent).
-fn (a: mut &App) command(text: &str): bool {
+type CmdOutcome = record { matched: bool; cmd: tea.Cmd[AppMsg] }
+
+fn (a: mut &App) command(text: &str): tea.Cmd[AppMsg] { return a.runCommand(text).cmd }
+
+// A /command: matched is true when text was one (it is then not sent to the agent).
+fn (a: mut &App) runCommand(text: &str): CmdOutcome {
     let sp = strings.indexOfByte(text, ' ', 0)
     let name = if sp < 0 { text.clone() } else { text[0..sp].clone() }
     let rest = if sp < 0 { "" } else { strings.trim(&text[sp + 1..len(text)]) }
+    var out = tea.Cmd[AppMsg].None
     if name == "/quit" || name == "/exit" {
-        a.quit = true
+        out = a.beginQuit()
     } else if name == "/new" {
         if a.session == 0 {
             a.toastMsg("this is a new session already", w.ToastKind.Info)
-            return true
+        } else {
+            out = a.beginSwitch(0)
         }
-        a.switchTo = 0
     } else if name == "/resume" || name == "/sessions" {
         if len(rest) > 0 {
             let id = strings.parseIntOpt(&rest).unwrapOr(-1)
             let found = if id > 0 { a.st.session(id).unwrapOr(None) } else { None }
             match found {
-                Some(_) { if id != a.session { a.switchTo = id } }
+                Some(_) { if id != a.session { out = a.beginSwitch(id) } }
                 None { a.toastMsg(&("no session " + rest), w.ToastKind.Error) }
             }
-            return true
+        } else {
+            a.openSessions()
         }
-        a.openSessions()
     } else if name == "/connect" {
         a.openConnect()
     } else if name == "/details" || name == "/view" {
@@ -979,49 +1079,47 @@ fn (a: mut &App) command(text: &str): bool {
     } else if name == "/compact" {
         if a.session == 0 {
             a.toastMsg("nothing to compact yet", w.ToastKind.Info)
-            return true
-        }
-        match lxa_agent.parseCompact(&rest) {
-            Ok(r) {
-                match a.rt.compactNow(a.focus, &r) {
-                    Ok(_) { a.status = "compacting" }
-                    Err(e) { a.toastMsg(&e.toStr(), w.ToastKind.Error) }
+        } else {
+            match lxa_agent.parseCompact(&rest) {
+                Ok(r) {
+                    match a.rt.compactNow(a.focus, &r) {
+                        Ok(_) { a.status = "compacting" }
+                        Err(e) { a.toastMsg(&e.toStr(), w.ToastKind.Error) }
+                    }
                 }
+                Err(e) { a.toastMsg(&("/compact: " + e), w.ToastKind.Error) }
             }
-            Err(e) { a.toastMsg(&("/compact: " + e), w.ToastKind.Error) }
         }
     } else if name == "/rename" {
         if len(rest) == 0 || a.session == 0 {
             a.toastMsg("/rename TITLE names this session", w.ToastKind.Info)
-            return true
+        } else {
+            let _t = a.st.setTitle(a.session, &rest, "user")
+            a.refreshTitle()
+            out = tea.Cmd.WindowTitle(a.windowTitle.clone())
         }
-        let _t = a.st.setTitle(a.session, &rest, "user")
-        a.refreshTitle()
     } else if name == "/title" {
         if a.session == 0 || len(a.firstPrompt()) == 0 {
             a.toastMsg("nothing to name yet", w.ToastKind.Info)
-            return true
+        } else {
+            let agent = a.main
+            let es = a.st.use(fn(db: &sqlite.Db): Result[[]lxa_core.Entry, lxa_store.Error] {
+                return lxa_store.rangeEntries(db, agent, 0, 1 << 60)
+            }).unwrapOr([])
+            a.status = "naming the session"
+            out = a.titleCmd(lxa_title.conversationPrompt(&a.firstPrompt(), &es, &a.title), "user")
         }
-        let agent = a.main
-        let es = a.st.use(fn(db: &sqlite.Db): Result[[]lxa_core.Entry, lxa_store.Error] {
-            return lxa_store.rangeEntries(db, agent, 0, 1 << 60)
-        }).unwrapOr([])
-        a.wantTitle = lxa_title.conversationPrompt(&a.firstPrompt(), &es, &a.title)
-        a.titleAs = "user"
-        a.status = "naming the session"
     } else if name == "/thinking" {
         if len(rest) == 0 {
             a.openThinking()
-            return true
-        }
-        if !lxa_config.isLevel(&rest) {
+        } else if !lxa_config.isLevel(&rest) {
             a.toastMsg("/thinking takes off, low, medium, high or xhigh", w.ToastKind.Info)
-            return true
+        } else {
+            if a.session != 0 { let _t = a.st.setThinking(a.session, &rest) } else { a.newThinking = rest.clone() }
+            a.thinking = rest.clone()
+            a.refreshModel()
+            a.toastMsg(&("thinking: " + rest), w.ToastKind.Success)
         }
-        if a.session != 0 { let _t = a.st.setThinking(a.session, &rest) } else { a.newThinking = rest.clone() }
-        a.thinking = rest.clone()
-        a.refreshModel()
-        a.toastMsg(&("thinking: " + rest), w.ToastKind.Success)
     } else if name == "/model" {
         if len(rest) == 0 { a.openModels() } else { a.setModel(&rest) }
     } else if name == "/stop" {
@@ -1036,7 +1134,7 @@ fn (a: mut &App) command(text: &str): bool {
     } else if name == "/prompt" {
         a.openPrompt()
     } else if name == "/copy" {
-        a.copyAnswer()
+        out = a.copyAnswer()
     } else if name == "/save" {
         a.saveAnswer(&rest)
     } else if name == "/undo" {
@@ -1050,13 +1148,13 @@ fn (a: mut &App) command(text: &str): bool {
     } else {
         return a.userCommand(name[1..len(name)], &rest)
     }
-    return true
+    return CmdOutcome{matched: true, cmd: out}
 }
 
 // /NAME of a commands/NAME.md: its prompt, with the arguments, goes to the
 // agent in view (or switches to its primary agent first; a subagent's is
 // handed over with the task tool). False when there is no such command.
-fn (a: mut &App) userCommand(name: &str, args: &str): bool {
+fn (a: mut &App) userCommand(name: &str, args: &str): CmdOutcome {
     let cfg = a.rt.config()
     for c in &cfg.commands {
         if c.name != name { continue }
@@ -1072,12 +1170,11 @@ fn (a: mut &App) userCommand(name: &str, args: &str): bool {
         }
         if len(text) == 0 {
             a.toastMsg(&$"/{name} is empty ({c.file})", w.ToastKind.Warning)
-            return true
+            return CmdOutcome{matched: true, cmd: tea.Cmd.None}
         }
-        a.sendPrompt(&text, "turn_end")
-        return true
+        return CmdOutcome{matched: true, cmd: a.sendPrompt(&text, "turn_end")}
     }
-    return false
+    return CmdOutcome{matched: false, cmd: tea.Cmd.None}
 }
 
 fn (a: mut &App) setModel(m: &str) {
@@ -1164,12 +1261,20 @@ fn (a: &App) levels(): []str {
     }
 }
 
+fn (a: mut &App) openPickWith(kind: &str, title: &str, opts: []w.SelectOption, size: w.DialogSize, noFilter: bool, hints: []w.Hint) {
+    var sel = w.newSelect(title, opts)
+    sel.noFilter = noFilter
+    var dlg = w.newDialog(title, size)
+    dlg.hints = hints
+    let k = kind.clone()
+    let m = tea.newSelectModal[AppMsg](sel, dlg, box fn(v: &str): tea.ModalAction[AppMsg] {
+        return tea.ModalAction.CloseEmit(AppMsg.Pick{kind: k.clone(), value: v.clone()})
+    })
+    a.modals.push(m)
+}
+
 fn (a: mut &App) openPick(kind: &str, title: &str, opts: []w.SelectOption, size: w.DialogSize) {
-    a.pick = kind.clone()
-    a.select = w.newSelect(title, opts)
-    a.dialog = w.newDialog(title, size)
-    a.dialog.hints = [w.hint("↑↓", "move"), w.hint("enter", "choose"), w.hint("esc", "close")]
-    a.mode = Mode.Pick
+    a.openPickWith(kind, title, opts, size, false, [w.hint("↑↓", "move"), w.hint("enter", "choose"), w.hint("esc", "close")])
 }
 
 // The configured models, by provider (D11: only these are offered).
@@ -1206,13 +1311,8 @@ fn (a: mut &App) openThinking() {
         o.current = l == &a.thinking
         append(mut &opts, o)
     }
-    var sel = w.newSelect("Thinking", opts)
-    sel.noFilter = true
-    a.pick = "thinking"
-    a.select = sel
-    a.dialog = w.newDialog("Thinking", w.DialogSize.Small)
-    a.dialog.hints = [w.hint("↑↓", "move"), w.hint("enter", "choose"), w.hint("esc", "close")]
-    a.mode = Mode.Pick
+    a.openPickWith("thinking", "Thinking", opts, w.DialogSize.Small, true,
+        [w.hint("↑↓", "move"), w.hint("enter", "choose"), w.hint("esc", "close")])
 }
 
 fn (a: mut &App) openAgents() {
@@ -1225,13 +1325,8 @@ fn (a: mut &App) openAgents() {
         o.current = d.name == cur
         append(mut &opts, o)
     }
-    var sel = w.newSelect("Agents", opts)
-    sel.noFilter = true
-    a.pick = "agent"
-    a.select = sel
-    a.dialog = w.newDialog("Agents", w.DialogSize.Small)
-    a.dialog.hints = [w.hint("↑↓", "move"), w.hint("enter", "choose"), w.hint("tab", "cycles"), w.hint("esc", "close")]
-    a.mode = Mode.Pick
+    a.openPickWith("agent", "Agents", opts, w.DialogSize.Small, true,
+        [w.hint("↑↓", "move"), w.hint("enter", "choose"), w.hint("tab", "cycles"), w.hint("esc", "close")])
 }
 
 // /help: every command with what it does; Enter runs one, or puts one
@@ -1253,22 +1348,22 @@ fn (a: mut &App) openHelp() {
     a.openPick("help", "Commands and keys", opts, w.DialogSize.Medium)
 }
 
-fn (a: mut &App) picked(v: &str) {
-    let kind = replace(mut &a.pick, "")
+fn (a: mut &App) picked(kind: &str, v: &str): tea.Cmd[AppMsg] {
     if kind == "help" {
         let cmds = a.cmdList()
         for c in &cmds {
             if &c[0] == v {
                 if len(c[1]) > 0 && c[1][0] != '[' { a.prompt.setText(&("/" + c[0] + " ")) }
-                else { let _c = a.command(&("/" + c[0])) }
+                else { return a.command(&("/" + c[0])) }
             }
         }
-        return
+        return tea.Cmd.None
     }
     if kind == "model" { a.setModel(v) }
-    else if kind == "thinking" { let _c = a.command(&("/thinking " + v)) }
+    else if kind == "thinking" { return a.command(&("/thinking " + v)) }
     else if kind == "timeline" { a.undoTo(strings.parseIntOpt(v).unwrapOr(-1)) }
     else if kind == "agent" { a.setAgent(v) }
+    return tea.Cmd.None
 }
 
 // ---------------------------------------------------------------- agent views and the tasks area
@@ -1384,7 +1479,7 @@ fn (a: mut &App) taskKey(k: &term.Key): bool {
     return false
 }
 
-fn (a: &App) drawTasks(scr: mut &tui.Screen, area: tui.Rect, ts: &[]int) {
+fn (a: mut &App) drawTasks(scr: mut &tui.Screen, area: tui.Rect, ts: &[]int) {
     let th = &a.th
     for i in 0..area.h {
         let y = area.y + i
@@ -1393,6 +1488,7 @@ fn (a: &App) drawTasks(scr: mut &tui.Screen, area: tui.Rect, ts: &[]int) {
             continue
         }
         if i >= len(ts) { break }
+        a.zones.add(ZONE_TASK_BASE + i, tui.Rect{x: area.x, y: y, w: area.w, h: 1})
         let id = ts[i]
         let sel = i == a.taskSel
         let bg = if sel { th.solidBg(th.backgroundElement) } else { th.background }
@@ -1450,24 +1546,22 @@ fn (a: &App) drawJobRow(scr: mut &tui.Screen, area: tui.Rect, y: int, id: int, b
     scr.putRight(area.right() - 1, y, &took, tui.Style.of(th.textMuted, bg))
 }
 
-// Enter on a job: its newest output in a dialog (type to filter the lines).
+// Enter on a job: its newest output in a scrollable TextView dialog.
 fn (a: mut &App) openJobLog(id: int) {
     let j = match a.rt.jobInfo(id) {
         Some(j) { j }
         None { return }
     }
     let text = lxa_jobs.tail(&j.log, JOB_LOG_LINES)
-    var opts: []w.SelectOption = []
-    for l in strings.split(&text, "\n") {
-        if len(l) == 0 { continue }
-        append(mut &opts, w.option(&lxa_store.cutUtf8(&strings.replaceAll(&l, "\t", "    "), 400), &len(opts).toStr()))
-    }
-    if len(opts) == 0 { append(mut &opts, w.option("(no output yet)", "")) }
+    var tv = w.newTextView()
+    tv.filterable = true
+    tv.followTail = true
+    tv.setText(&(if len(strings.trim(&text)) == 0 { "(no output yet)".clone() } else { text }),
+        tui.Style.of(a.th.text, a.th.solidBg(a.th.backgroundPanel)))
     let state = if j.ended { j.status.clone() } else { "running" }
-    a.openPick("job", &$"job {id} ({state}): {lxa_store.cutUtf8(&j.command, 60)}", opts, w.DialogSize.Large)
-    a.dialog.hints = [w.hint("↑↓", "scroll"), w.hint("type", "filter"), w.hint("esc", "close")]
-    // Open at the newest line.
-    a.select.selectValue(&(len(a.select.options) - 1).toStr())
+    var dlg = w.newDialog(&$"job {id} ({state}): {lxa_store.cutUtf8(&j.command, 60)}", w.DialogSize.Large)
+    dlg.hints = [w.hint("↑↓", "scroll"), w.hint("type", "filter"), w.hint("esc", "close")]
+    a.modals.push(tea.newTextViewModal[AppMsg](tv, dlg))
 }
 
 // Ctrl+B: the command the agent in focus waits for goes on in the background.
@@ -1515,36 +1609,19 @@ fn (a: mut &App) openPrompt() {
             }
         }
     }
-    var opts: []w.SelectOption = []
-    for l in wrapPlain(&("Tools: " + strings.join(&viewsOfStr(&rec.tools), " ")), 100) { append(mut &opts, w.option(&l, &len(opts).toStr())) }
-    append(mut &opts, w.option("", &len(opts).toStr()))
-    for line in strings.split(&rec.system, "\n") {
-        for l in wrapPlain(&strings.replaceAll(&line, "\t", "    "), 100) { append(mut &opts, w.option(&l, &len(opts).toStr())) }
-    }
-    a.openPick("prompt", &$"{rec.name}: system prompt, about {len(rec.system) / 4} tokens", opts, w.DialogSize.Large)
-    a.dialog.hints = [w.hint("↑↓", "scroll"), w.hint("type", "filter"), w.hint("esc", "close")]
+    let bg = a.th.solidBg(a.th.backgroundPanel)
+    let body = "Tools: " + strings.join(&viewsOfStr(&rec.tools), " ") + "\n\n" + rec.system
+    var tv = w.newTextView()
+    tv.filterable = true
+    tv.setText(&body, tui.Style.of(a.th.text, bg))
+    var dlg = w.newDialog(&$"{rec.name}: system prompt, about {len(rec.system) / 4} tokens", w.DialogSize.Large)
+    dlg.hints = [w.hint("↑↓", "scroll"), w.hint("type", "filter"), w.hint("esc", "close")]
+    a.modals.push(tea.newTextViewModal[AppMsg](tv, dlg))
 }
 
 fn viewsOfStr(xs: &[]str): []&str {
     var out: []&str = []
     for x in xs { append(mut &out, x) }
-    return out
-}
-
-// line cut into pieces of at most width bytes, at spaces where it can be.
-fn wrapPlain(line: &str, width: int): []str {
-    var out: []str = []
-    var rest = line.clone()
-    while len(rest) > width {
-        var cut = width
-        while cut > width / 2 && rest[cut] != ' ' { cut -= 1 }
-        if rest[cut] != ' ' { cut = width }
-        while cut > 0 && (rest[cut] & byte(0xC0)) == byte(0x80) { cut -= 1 }
-        append(mut &out, rest[0..cut].clone())
-        let from = if rest[cut] == ' ' { cut + 1 } else { cut }
-        rest = rest[from..len(rest)].clone()
-    }
-    append(mut &out, rest)
     return out
 }
 
@@ -1571,16 +1648,21 @@ fn (a: &App) lastAnswer(): str {
 
 // /copy: the last answer's Markdown on the clipboard: through wl-copy on
 // Wayland, else the terminal (OSC 52).
-fn (a: mut &App) copyAnswer() {
+fn (a: mut &App) copyAnswer(): tea.Cmd[AppMsg] {
     let t = a.lastAnswer()
     if len(t) == 0 {
         a.toastMsg("no answer to copy yet", w.ToastKind.Info)
-        return
+        return tea.Cmd.None
     }
     let wayland = len(os.env("WAYLAND_DISPLAY").unwrapOr("")) > 0
-    if !(wayland && wlCopy(&t)) { a.clip = t.clone() }
+    var cmd = tea.Cmd[AppMsg].None
+    if !(a.wlCopy && wayland && wlCopy(&t)) {
+        a.clip = t.clone()
+        cmd = tea.Cmd.Clipboard(t.clone())
+    }
     let n = len(strings.split(&strings.trimRight(&t), "\n"))
     a.toastMsg(&$"copied the last answer: {n} lines of Markdown", w.ToastKind.Success)
+    return cmd
 }
 
 // text on the Wayland clipboard; false when wl-copy is missing or fails.
@@ -1717,7 +1799,7 @@ pub fn (a: mut &App) reloadConfig() {
 // The commands the prompt's text starts, while it is a lone "/word".
 pub fn (a: &App) completions(): []int {
     var out: []int = []
-    if a.mode != Mode.Normal { return out }
+    if !a.modals.isEmpty() { return out }
     let t = a.prompt.value()
     if len(t) == 0 || t[0] != '/' || t == a.compShut { return out }
     for i in 1..len(t) { if t[i] == ' ' || t[i] == '\n' { return out } }
@@ -1729,71 +1811,51 @@ pub fn (a: &App) completions(): []int {
     return out
 }
 
-// Keys for the completion; true when one was used.
-fn (a: mut &App) completionKey(k: &term.Key): bool {
+fn (a: mut &App) syncCompletions() {
     let cs = a.completions()
-    if len(cs) == 0 { return false }
-    if a.compSel >= len(cs) { a.compSel = len(cs) - 1 }
-    if k.mods != 0 && k.mods != term.SHIFT { return false }
-    if k.code == term.Code.Up {
-        a.compSel = (a.compSel + len(cs) - 1) % len(cs)
-        return true
-    }
-    if k.code == term.Code.Down {
-        a.compSel = (a.compSel + 1) % len(cs)
-        return true
-    }
-    if k.code == term.Code.Escape {
-        a.compShut = a.prompt.value()
-        return true
-    }
-    if k.code == term.Code.Tab || (k.code == term.Code.Enter && k.mods == 0) {
+    var items: []w.MenuItem = []
+    if len(cs) > 0 {
         let cmds = a.cmdList()
-        let c = &cmds[cs[a.compSel]]
-        a.compSel = 0
-        if len(c[1]) > 0 && (k.code == term.Code.Tab || c[1][0] != '[') {
-            // It takes words: complete the name and let them be typed.
-            a.prompt.setText(&("/" + c[0] + " "))
-            return true
+        for ci in cs {
+            let c = &cmds[ci]
+            let label = "/" + c[0] + (if len(c[1]) > 0 { " " + c[1] } else { "" })
+            append(mut &items, w.MenuItem{label: label, detail: c[2].clone(), value: c[0].clone()})
         }
-        if k.code == term.Code.Tab {
-            a.prompt.setText(&("/" + c[0]))
-            return true
-        }
-        a.prompt.setText("")
-        let _c = a.command(&("/" + c[0]))
-        return true
     }
-    return false
+    let prev = a.compMenu.selected
+    a.compMenu.setItems(items)
+    if prev < len(a.compMenu.items) { a.compMenu.selected = prev }
 }
 
-fn (a: &App) drawCompletion(scr: mut &tui.Screen, box: tui.Rect) {
-    let cs = a.completions()
-    if len(cs) == 0 { return }
-    let th = &a.th
-    var rows = len(cs)
-    if rows > 8 { rows = 8 }
-    let cmds = a.cmdList()
-    var first = 0
-    if a.compSel >= rows { first = a.compSel - rows + 1 }
-    var wd = box.w - 2
-    if wd > 64 { wd = 64 }
-    let r = tui.Rect{x: box.x + 1, y: box.y - rows, w: wd, h: rows}
-    if r.y < 1 { return }
-    let bg = th.solidBg(th.backgroundMenu)
-    scr.fill(r, tui.Style.bg(bg))
-    for i in 0..rows {
-        let ci = cs[first + i]
-        let c = &cmds[ci]
-        let sel = first + i == a.compSel
-        let rowBg = if sel { th.solidBg(th.backgroundElement) } else { bg }
-        let y = r.y + i
-        scr.fill(tui.Rect{x: r.x, y: y, w: r.w, h: 1}, tui.Style.bg(rowBg))
-        let name = "/" + c[0] + (if len(c[1]) > 0 { " " + c[1] } else { "" })
-        scr.put(r.x + 1, y, &name, tui.Style.of(if sel { th.primary } else { th.text }, rowBg).bold())
-        let dx = 22
-        if r.w > dx + 4 {
-            scr.put(r.x + dx, y, &tui_text.truncate(&c[2], r.w - dx - 1, tui_text.Side.Right), tui.Style.of(th.textMuted, rowBg))
+// Keys for the completion; Some(cmd) when one was used.
+fn (a: mut &App) completionInput(input: &term.Input): Option[tea.Cmd[AppMsg]] {
+    a.syncCompletions()
+    if len(a.compMenu.items) == 0 { return None }
+    match a.compMenu.update(input) {
+        w.MenuEvent.Ignored { return None }
+        w.MenuEvent.Moved(_) { return Some(tea.Cmd.None) }
+        w.MenuEvent.Closed {
+            a.compShut = a.prompt.value()
+            return Some(tea.Cmd.None)
+        }
+        w.MenuEvent.Chosen(val, viaTab) {
+            a.compMenu.selected = 0
+            let cmds = a.cmdList()
+            for c in &cmds {
+                if &c[0] == &val {
+                    if len(c[1]) > 0 && (viaTab || c[1][0] != '[') {
+                        a.prompt.setText(&("/" + c[0] + " "))
+                        return Some(tea.Cmd.None)
+                    }
+                    if viaTab {
+                        a.prompt.setText(&("/" + c[0]))
+                        return Some(tea.Cmd.None)
+                    }
+                    a.prompt.setText("")
+                    return Some(a.command(&("/" + c[0])))
+                }
+            }
+            return Some(tea.Cmd.None)
         }
     }
 }
@@ -1810,11 +1872,25 @@ fn (a: mut &App) openAsk() {
     var deny = w.option("Deny", "deny")
     deny.description = "the agent is told it may not"
     deny.footer = "n"
-    a.select = w.newSelect("", [allow, deny])
-    a.select.noFilter = true
-    a.dialog = w.newDialog(&(who + " asks to run " + q.tool), w.DialogSize.Medium)
-    a.dialog.hints = [w.hint("y", "allow"), w.hint("n", "deny"), w.hint("esc", "deny")]
-    a.mode = Mode.Ask
+    var sel = w.newSelect("", [allow, deny])
+    sel.noFilter = true
+    var dlg = w.newDialog(&(who + " asks to run " + q.tool), w.DialogSize.Medium)
+    dlg.hints = [w.hint("y", "allow"), w.hint("n", "deny"), w.hint("esc", "deny")]
+    var m = tea.newSelectModal[AppMsg](sel, dlg, box fn(v: &str): tea.ModalAction[AppMsg] {
+        return tea.ModalAction.CloseEmit(AppMsg.AnswerAsk(v == "allow"))
+    })
+    m.closeOnBackdrop = false
+    m.onCancel = Some(box fn(): AppMsg { return AppMsg.AnswerAsk(false) })
+    m.onKey = Some(box fn(k: &term.Key): Option[tea.ModalAction[AppMsg]] {
+        if k.code == term.Code.Char && k.mods == 0 && (k.ch == int('y') || k.ch == int('a')) {
+            return Some(tea.ModalAction.CloseEmit(AppMsg.AnswerAsk(true)))
+        }
+        if k.code == term.Code.Char && k.mods == 0 && (k.ch == int('n') || k.ch == int('d')) {
+            return Some(tea.ModalAction.CloseEmit(AppMsg.AnswerAsk(false)))
+        }
+        return None
+    })
+    a.modals.push(m)
 }
 
 fn (a: mut &App) answerAsk(allow: bool) {
@@ -1824,7 +1900,6 @@ fn (a: mut &App) answerAsk(allow: bool) {
     for i in 1..len(a.asks) { append(mut &rest, a.asks[i].clone()) }
     a.asks = rest
     a.rt.answer(q.id, allow)
-    a.mode = Mode.Normal
     a.status = ""
     if len(a.asks) > 0 { a.openAsk() }
 }
@@ -1846,10 +1921,13 @@ fn (a: mut &App) openPalette() {
         o.footer = it[3].clone()
         append(mut &opts, o)
     }
-    a.select = w.newSelect("Commands", opts)
-    a.dialog = w.newDialog("Commands", w.DialogSize.Small)
-    a.dialog.hints = [w.hint("↑↓", "move"), w.hint("enter", "run"), w.hint("esc", "close")]
-    a.mode = Mode.Palette
+    let sel = w.newSelect("Commands", opts)
+    var dlg = w.newDialog("Commands", w.DialogSize.Small)
+    dlg.hints = [w.hint("↑↓", "move"), w.hint("enter", "run"), w.hint("esc", "close")]
+    let m = tea.newSelectModal[AppMsg](sel, dlg, box fn(v: &str): tea.ModalAction[AppMsg] {
+        return tea.ModalAction.CloseEmit(AppMsg.RunCmd(v.clone()))
+    })
+    a.modals.push(m)
 }
 
 // The sessions of this project, newest first, grouped by day.
@@ -1867,77 +1945,374 @@ fn (a: mut &App) openSessions() {
         a.toastMsg("no sessions here yet", w.ToastKind.Info)
         return
     }
-    a.select = w.newSelect("Sessions", opts)
-    a.dialog = w.newDialog("Sessions", w.DialogSize.Medium)
-    a.dialog.hints = [w.hint("↑↓", "move"), w.hint("enter", "open"), w.hint("esc", "close")]
-    a.mode = Mode.Sessions
-}
-
-fn (a: mut &App) dialogInput(input: &term.Input) {
-    if a.mode == Mode.Connect {
-        a.connectInput(input)
-        return
-    }
-    if a.mode == Mode.Ask {
-        match input {
-            term.Input.Press(k) {
-                if k.code == term.Code.Char && k.mods == 0 && (k.ch == int('y') || k.ch == int('a')) {
-                    a.answerAsk(true)
-                    return
-                }
-                if k.code == term.Code.Char && k.mods == 0 && (k.ch == int('n') || k.ch == int('d')) {
-                    a.answerAsk(false)
-                    return
-                }
-            }
-            else {}
-        }
-    }
-    match input {
-        term.Input.Mouse(m) {
-            if m.kind == term.MouseKind.Press && (a.mode == Mode.Palette || a.mode == Mode.Sessions || a.mode == Mode.Pick) {
-                let hit = a.dialog.hit(a.area(), a.select.height(12), m.x, m.y)
-                if hit == w.Hit.Backdrop || hit == w.Hit.Close {
-                    a.mode = Mode.Normal
-                    return
-                }
-            }
-        }
-        else {}
-    }
-    match a.select.update(input) {
-        w.SelectEvent.Closed {
-            if a.mode == Mode.Ask { a.answerAsk(false) } else { a.mode = Mode.Normal }
-        }
-        w.SelectEvent.Chosen(v) {
-            if a.mode == Mode.Ask {
-                a.answerAsk(v == "allow")
-            } else if a.mode == Mode.Pick {
-                a.mode = Mode.Normal
-                a.picked(&v)
-            } else if a.mode == Mode.Sessions {
-                a.mode = Mode.Normal
-                let id = strings.parseIntOpt(&v).unwrapOr(0)
-                if id != 0 && id != a.session { a.switchTo = id }
-            } else {
-                a.mode = Mode.Normal
-                let _c = a.command(&v)
-            }
-        }
-        else {}
-    }
+    let sel = w.newSelect("Sessions", opts)
+    var dlg = w.newDialog("Sessions", w.DialogSize.Medium)
+    dlg.hints = [w.hint("↑↓", "move"), w.hint("enter", "open"), w.hint("esc", "close")]
+    let m = tea.newSelectModal[AppMsg](sel, dlg, box fn(v: &str): tea.ModalAction[AppMsg] {
+        let id = strings.parseIntOpt(v).unwrapOr(0)
+        return tea.ModalAction.CloseEmit(AppMsg.OpenSession(id))
+    })
+    a.modals.push(m)
 }
 
 // ---------------------------------------------------------------- /connect (design 7.13)
 
-// The dialog: a provider; its address (a server); its key, masked; a wait
-// while lxa asks it for its models (or for the browser, signing in to
-// ChatGPT); the models to tick. Saving puts the key in the keyring and the
-// provider in the user's config.yaml (lxa_connect does both).
+type ConnectModal = record {
+    flow: lxa_connect.Flow
+    select: w.Select
+    dialog: w.Dialog
+    urlInput: w.TextInput
+    keyInput: w.TextInput
+    cfg: lxa_config.Config
+    root: str
+}
+
+fn tickBox(on: bool): str { return if on { "[x] " } else { "[ ] " } }
+
+fn (m: mut &ConnectModal) toStep(step: lxa_connect.Step) {
+    m.flow.step = step
+    let name = m.flow.preset.name.clone()
+    let title = match step {
+        lxa_connect.Step.Provider { "Connect a provider" }
+        lxa_connect.Step.Url { name + ": its address" }
+        lxa_connect.Step.Key { name + ": API key" }
+        lxa_connect.Step.Wait { name.clone() }
+        lxa_connect.Step.Models { name + ": models" }
+    }
+    m.dialog = w.newDialog(&title, w.DialogSize.Medium)
+    m.dialog.hints = match step {
+        lxa_connect.Step.Provider { [w.hint("↑↓", "move"), w.hint("enter", "choose"), w.hint("esc", "close")] }
+        lxa_connect.Step.Wait { [w.hint("esc", "cancel")] }
+        lxa_connect.Step.Models { [w.hint("enter", "save"), w.hint("esc", "close")] }
+        else { [w.hint("enter", "next"), w.hint("esc", "close")] }
+    }
+}
+
+fn (m: &ConnectModal) hasKey(): bool {
+    return match &m.flow.keySource {
+        lxa_config.KeySource.NoKey { false }
+        else { true }
+    }
+}
+
+fn (m: mut &ConnectModal) keyStep() {
+    m.flow.id = lxa_connect.providerId(&m.cfg, &m.flow.preset, &m.flow.url)
+    m.flow.keySource = match lxa_connect.configured(&m.cfg, &m.flow.url) {
+        Some(c) { c.key.clone() }
+        None { lxa_config.KeySource.NoKey }
+    }
+    m.flow.key = ""
+    m.keyInput.clear()
+    m.toStep(lxa_connect.Step.Key)
+}
+
+fn (m: mut &ConnectModal) chose(id: &str): tea.ModalAction[AppMsg] {
+    let p = match lxa_connect.presetOf(id) {
+        Some(p) { p }
+        None { return tea.ModalAction.Keep }
+    }
+    m.flow.preset = p.clone()
+    m.flow.error = ""
+    if p.signIn {
+        match lxa_signin.startSignIn(lxa_signin.loadAccount(&p.id)) {
+            Ok(st) {
+                let _o = lxa_signin.openBrowser(&st.url)
+                m.flow.waiting = "Sign in to ChatGPT in the browser, and allow lxa to use your plan. If no browser opened, " +
+                    "open this address on this machine:\n\n" + st.url
+                m.toStep(lxa_connect.Step.Wait)
+                return tea.ModalAction.Emit(AppMsg.ConnectStartJob(lxa_connect.Job.SignIn{gen: m.flow.gen, start: st}))
+            }
+            Err(e) {
+                return tea.ModalAction.CloseEmit(AppMsg.Toast{msg: "ChatGPT sign-in: " + e, kind: w.ToastKind.Error, ms: 8000})
+            }
+        }
+    }
+    if len(p.baseUrl) == 0 {
+        m.flow.url = "http://127.0.0.1:8080/v1"
+        m.urlInput.setText(&m.flow.url)
+        m.toStep(lxa_connect.Step.Url)
+        return tea.ModalAction.Keep
+    }
+    m.flow.url = p.baseUrl.clone()
+    m.keyStep()
+    return tea.ModalAction.Keep
+}
+
+fn (m: mut &ConnectModal) next(): tea.ModalAction[AppMsg] {
+    m.flow.error = ""
+    if m.flow.step == lxa_connect.Step.Url {
+        var u = strings.trimSuffix(&strings.trim(&m.urlInput.value()), "/")
+        if !strings.startsWith(&u, "http://") && !strings.startsWith(&u, "https://") { u = "http://" + u }
+        if len(u) <= len("https://") {
+            m.flow.error = "Type the server's address."
+            return tea.ModalAction.Keep
+        }
+        m.flow.url = u
+        m.keyStep()
+        return tea.ModalAction.Keep
+    }
+    let key = strings.trim(&m.keyInput.value())
+    if len(key) == 0 && m.flow.preset.keyed && !m.hasKey() {
+        m.flow.error = "Paste the key first."
+        return tea.ModalAction.Keep
+    }
+    m.flow.key = key.clone()
+    m.flow.waiting = $"Asking {m.flow.preset.name} which models it has..."
+    m.toStep(lxa_connect.Step.Wait)
+    return tea.ModalAction.Emit(AppMsg.ConnectStartJob(lxa_connect.Job.List{gen: m.flow.gen, preset: m.flow.preset.clone(),
+        url: m.flow.url.clone(), key: key, source: m.flow.keySource.clone(), provider: m.flow.id.clone()}))
+}
+
+fn (m: mut &ConnectModal) showModels(ms: &[]lxa_connect.Found) {
+    m.flow.models = ms.clone()
+    m.flow.ticked = []
+    var have: []str = []
+    match lxa_connect.configured(&m.cfg, &m.flow.url) {
+        Some(p) { for x in &p.models { append(mut &have, x.id.clone()) } }
+        None {}
+    }
+    for x in ms {
+        var mine = false
+        for h in &have { if h == &x.id { mine = true } }
+        if x.recommended || mine { append(mut &m.flow.ticked, x.id.clone()) }
+    }
+    if len(m.flow.ticked) == 0 && len(ms) == 1 { append(mut &m.flow.ticked, ms[0].id.clone()) }
+    var opts: []w.SelectOption = []
+    for x in ms {
+        var o = w.option(&(tickBox(m.flow.isTicked(&x.id)) + x.name), &x.id)
+        o.category = x.group.clone()
+        var d = if x.name != x.id { x.id.clone() } else { "" }
+        var mine = false
+        for h in &have { if h == &x.id { mine = true } }
+        let note = if len(x.note) > 0 { x.note.clone() } else if mine { "in your config" } else { "" }
+        if len(note) > 0 { d = if len(d) > 0 { d + " · " + note } else { note } }
+        o.description = d
+        if x.context > 0 { o.footer = $"{(x.context + 500) / 1000}k" }
+        append(mut &opts, o)
+    }
+    m.select = w.newSelect("Models", opts)
+    m.select.actions = [w.SelectAction{key: term.Key{code: term.Code.Char, ch: int(' '), mods: 0}, label: "tick", command: "tick",
+        needsSelection: true}]
+    m.toStep(lxa_connect.Step.Models)
+}
+
+fn (m: mut &ConnectModal) toggleTick(id: &str) {
+    m.flow.toggle(id)
+    let on = m.flow.isTicked(id)
+    for i in 0..len(m.select.options) {
+        if m.select.options[i].value == id {
+            var name = id.clone()
+            for x in &m.flow.models { if x.id == id { name = x.name.clone() } }
+            m.select.options[i].title = tickBox(on) + name
+        }
+    }
+}
+
+fn (m: mut &ConnectModal) save(): tea.ModalAction[AppMsg] {
+    if len(m.flow.ticked) == 0 {
+        return tea.ModalAction.Emit(AppMsg.Toast{msg: "Space ticks a model; tick at least one", kind: w.ToastKind.Info, ms: 3000})
+    }
+    var models: []lxa_connect.Found = []
+    for x in &m.flow.models { if m.flow.isTicked(&x.id) { append(mut &models, x.clone()) } }
+    var keyLine = ""
+    if len(m.flow.key) > 0 {
+        match lxa_connect.storeKey(&m.flow.id, &m.flow.key) {
+            Ok(_) { keyLine = lxa_connect.keyCommand(&m.flow.id) }
+            Err(e) {
+                return tea.ModalAction.Emit(AppMsg.Toast{msg: e + ": set api_key in config.yaml by hand", kind: w.ToastKind.Error, ms: 10000})
+            }
+        }
+    }
+    m.flow.key = ""
+    m.keyInput.clear()
+    var name = m.flow.preset.name.clone()
+    if len(m.flow.preset.baseUrl) == 0 {
+        let host = strings.trimPrefix(&strings.trimPrefix(&m.flow.url, "http://"), "https://")
+        let slash = strings.indexOfByte(&host, '/', 0)
+        name = "Server at " + (if slash > 0 { host[0..slash].clone() } else { host.clone() })
+    }
+    let plan = lxa_connect.Plan{id: m.flow.id.clone(), name: name, api: m.flow.preset.api.clone(),
+        baseUrl: m.flow.url.clone(), keyLine: keyLine, models: models}
+    let path = lxa_config.userPath()
+    match lxa_connect.writeProvider(&path, &plan) {
+        Ok(_) {
+            let msg = $"{m.flow.preset.name}: {len(plan.models)} models in {lxa_config.shortPath(&path, &m.root)} · /model to choose"
+            return tea.ModalAction.CloseEmit(AppMsg.ConnectSaved{msg: msg, ms: 8000})
+        }
+        Err(e) { return tea.ModalAction.Emit(AppMsg.Toast{msg: e, kind: w.ToastKind.Error, ms: 10000}) }
+    }
+}
+
+fn (m: &ConnectModal) wrapLines(text: &str, width: int, kind: int, into: mut &[]CLine) {
+    let wd = if width > 10 { width } else { 10 }
+    for wl in tui_text.wrapText(text, wd, tui.PLAIN) { append(into, CLine{text: wl.text(), kind: kind}) }
+}
+
+type CLine = record { text: str; kind: int }
+
+fn (m: &ConnectModal) infoLines(width: int): []CLine {
+    var out: []CLine = []
+    let step = m.flow.step
+    if step == lxa_connect.Step.Url {
+        m.wrapLines("The address of the server's OpenAI-compatible API, usually ending in /v1.", width, 1, mut &out)
+        append(mut &out, CLine{text: "", kind: 0})
+    } else if step == lxa_connect.Step.Key {
+        if len(m.flow.preset.keyHelp) > 0 { m.wrapLines(&(m.flow.preset.keyHelp + "."), width, 1, mut &out) }
+        m.wrapLines("lxa keeps the key in your keyring (secret-tool), never in a file.", width, 1, mut &out)
+        if m.hasKey() { m.wrapLines("Enter with nothing typed uses the key lxa has for it.", width, 1, mut &out) }
+        else if !m.flow.preset.keyed { m.wrapLines("Enter with nothing typed: no key.", width, 1, mut &out) }
+        append(mut &out, CLine{text: "", kind: 0})
+    }
+    return out
+}
+
+fn (m: &ConnectModal) errLines(width: int): []CLine {
+    var out: []CLine = []
+    if len(m.flow.error) > 0 {
+        append(mut &out, CLine{text: "", kind: 0})
+        m.wrapLines(&m.flow.error, width, 3, mut &out)
+    }
+    return out
+}
+
+fn (m: &ConnectModal) waitLines(width: int, tick: int): []CLine {
+    var out: []CLine = []
+    var first = true
+    for para in strings.split(&m.flow.waiting, "\n") {
+        if first {
+            m.wrapLines(&(w.spinner(tick) + " " + para), width, 0, mut &out)
+            first = false
+        } else {
+            m.wrapLines(para, width, 1, mut &out)
+        }
+    }
+    return out
+}
+
+fn (m: &ConnectModal) bodyH(area: tui.Rect): int {
+    if m.flow.step == lxa_connect.Step.Provider || m.flow.step == lxa_connect.Step.Models { return m.select.height(12) }
+    let wd = m.dialog.frame(area, 1).w - 4
+    if m.flow.step == lxa_connect.Step.Wait { return len(m.waitLines(wd, 0)) }
+    return len(m.infoLines(wd)) + 1 + len(m.errLines(wd))
+}
+
+pub fn (m: mut &ConnectModal) onInput(input: &term.Input, area: tui.Rect): tea.ModalAction[AppMsg] {
+    match input {
+        term.Input.Mouse(ms) {
+            if ms.kind == term.MouseKind.Press {
+                let hit = m.dialog.hit(area, m.bodyH(area), ms.x, ms.y)
+                if hit == w.Hit.Backdrop || hit == w.Hit.Close {
+                    return tea.ModalAction.CloseEmit(AppMsg.ConnectCancelJob)
+                }
+            }
+        }
+        else {}
+    }
+    let step = m.flow.step
+    if step == lxa_connect.Step.Provider || step == lxa_connect.Step.Models {
+        match m.select.update(input) {
+            w.SelectEvent.Closed { return tea.ModalAction.CloseEmit(AppMsg.ConnectCancelJob) }
+            w.SelectEvent.Chosen(v) {
+                return if step == lxa_connect.Step.Provider { m.chose(&v) } else { m.save() }
+            }
+            w.SelectEvent.Action(cmd, v) { if cmd == "tick" && len(v) > 0 { m.toggleTick(&v) } }
+            else {}
+        }
+        return tea.ModalAction.Keep
+    }
+    if step == lxa_connect.Step.Wait {
+        match input {
+            term.Input.Press(k) {
+                if k.code == term.Code.Escape && k.mods == 0 {
+                    return tea.ModalAction.CloseEmit(AppMsg.ConnectCancelJob)
+                }
+            }
+            else {}
+        }
+        return tea.ModalAction.Keep
+    }
+    let ev = if step == lxa_connect.Step.Url { m.urlInput.update(input) } else { m.keyInput.update(input) }
+    match ev {
+        w.InputEvent.Cancelled { return tea.ModalAction.CloseEmit(AppMsg.ConnectCancelJob) }
+        w.InputEvent.Submit(_) { return m.next() }
+        else { return tea.ModalAction.Keep }
+    }
+}
+
+pub fn (m: mut &ConnectModal) onMsg(msg: &AppMsg): tea.ModalAction[AppMsg] {
+    match msg {
+        AppMsg.Connect(o) {
+            if o.gen() != m.flow.gen { return tea.ModalAction.Keep }
+            match o {
+                lxa_connect.Outcome.Listed(_, ms) { m.showModels(ms) }
+                lxa_connect.Outcome.SignedIn(_, text) {
+                    return tea.ModalAction.CloseEmit(AppMsg.ConnectSaved{msg: text.clone(), ms: 10000})
+                }
+                lxa_connect.Outcome.Failed(_, e) {
+                    if m.flow.preset.signIn {
+                        return tea.ModalAction.CloseEmit(AppMsg.Toast{msg: "ChatGPT sign-in: " + e, kind: w.ToastKind.Error, ms: 10000})
+                    }
+                    m.flow.error = e.clone()
+                    m.flow.key = ""
+                    m.keyInput.clear()
+                    if len(m.flow.preset.baseUrl) == 0 && !m.flow.preset.keyed && !strings.contains(e, "refused the key") {
+                        m.toStep(lxa_connect.Step.Url)
+                    } else {
+                        m.toStep(lxa_connect.Step.Key)
+                    }
+                }
+            }
+        }
+        else {}
+    }
+    return tea.ModalAction.Keep
+}
+
+pub fn (m: mut &ConnectModal) draw(scr: mut &tui.Screen, th: &tui.Theme, tick: int) {
+    let bg = th.solidBg(th.backgroundPanel)
+    if m.flow.step == lxa_connect.Step.Provider || m.flow.step == lxa_connect.Step.Models {
+        let body = m.dialog.draw(scr, th, m.select.height(12))
+        m.select.draw(scr, body, th, bg)
+        return
+    }
+    let wd = m.dialog.frame(scr.area(), 1).w - 4
+    if m.flow.step == lxa_connect.Step.Wait {
+        let lines = m.waitLines(wd, tick)
+        let body = m.dialog.draw(scr, th, len(lines))
+        for i in 0..len(lines) {
+            if i >= body.h { break }
+            let l = &lines[i]
+            let st = if l.kind == 1 { tui.Style.of(th.textMuted, bg) } else { tui.Style.of(th.text, bg) }
+            scr.put(body.x, body.y + i, &tui_text.truncate(&l.text, body.w, tui_text.Side.Right), st)
+        }
+        return
+    }
+    let info = m.infoLines(wd)
+    let errs = m.errLines(wd)
+    let body = m.dialog.draw(scr, th, len(info) + 1 + len(errs))
+    var y = body.y
+    for l in &info {
+        if y >= body.bottom() { break }
+        if len(l.text) > 0 { scr.put(body.x, y, &tui_text.truncate(&l.text, body.w, tui_text.Side.Right), tui.Style.of(th.textMuted, bg)) }
+        y += 1
+    }
+    if y < body.bottom() {
+        let fieldRect = tui.Rect{x: body.x, y: y, w: body.w, h: 1}
+        if m.flow.step == lxa_connect.Step.Url { m.urlInput.draw(scr, fieldRect, th, bg) }
+        else { m.keyInput.draw(scr, fieldRect, th, bg) }
+        y += 1
+    }
+    for l in &errs {
+        if y >= body.bottom() { break }
+        if len(l.text) > 0 { scr.put(body.x, y, &tui_text.truncate(&l.text, body.w, tui_text.Side.Right), tui.Style.of(th.error, bg)) }
+        y += 1
+    }
+}
+
 fn (a: mut &App) openConnect() {
     a.connGen += 1
-    a.conn = lxa_connect.newFlow(a.connGen)
-    a.dropConnect = true
+    var flow = lxa_connect.newFlow(a.connGen)
+    flow.step = lxa_connect.Step.Provider
     let cfg = a.rt.config()
     var opts: []w.SelectOption = []
     for p in lxa_connect.presets() {
@@ -1947,367 +2322,18 @@ fn (a: mut &App) openConnect() {
         if have { o.footer = "connected" }
         append(mut &opts, o)
     }
-    a.select = w.newSelect("Connect a provider", opts)
-    a.select.noFilter = true
-    a.toStep(lxa_connect.Step.Provider)
-    a.mode = Mode.Connect
-}
-
-fn (a: mut &App) toStep(step: lxa_connect.Step) {
-    a.conn.step = step
-    let name = a.conn.preset.name.clone()
-    let title = match step {
-        lxa_connect.Step.Provider { "Connect a provider" }
-        lxa_connect.Step.Url { name + ": its address" }
-        lxa_connect.Step.Key { name + ": API key" }
-        lxa_connect.Step.Wait { name.clone() }
-        lxa_connect.Step.Models { name + ": models" }
-    }
-    a.dialog = w.newDialog(&title, w.DialogSize.Medium)
-    a.dialog.hints = match step {
-        lxa_connect.Step.Provider { [w.hint("↑↓", "move"), w.hint("enter", "choose"), w.hint("esc", "close")] }
-        lxa_connect.Step.Wait { [w.hint("esc", "cancel")] }
-        lxa_connect.Step.Models { [w.hint("enter", "save"), w.hint("esc", "close")] }
-        else { [w.hint("enter", "next"), w.hint("esc", "close")] }
-    }
-}
-
-fn (a: mut &App) closeConnect() {
-    a.mode = Mode.Normal
-    a.conn.key = ""
-    a.dropConnect = true
-}
-
-pub fn (a: &App) connectWaiting(): bool { return a.mode == Mode.Connect && a.conn.step == lxa_connect.Step.Wait }
-
-fn (a: mut &App) connectInput(input: &term.Input) {
-    let step = a.conn.step
-    match input {
-        term.Input.Mouse(m) {
-            if m.kind == term.MouseKind.Press {
-                let hit = a.dialog.hit(a.area(), a.connectBodyH(), m.x, m.y)
-                if hit == w.Hit.Backdrop || hit == w.Hit.Close {
-                    a.closeConnect()
-                    return
-                }
-            }
-        }
-        else {}
-    }
-    if step == lxa_connect.Step.Provider || step == lxa_connect.Step.Models {
-        match a.select.update(input) {
-            w.SelectEvent.Closed { a.closeConnect() }
-            w.SelectEvent.Chosen(v) {
-                if step == lxa_connect.Step.Provider { a.connectChose(&v) } else { a.connectSave() }
-            }
-            w.SelectEvent.Action(cmd, v) { if cmd == "tick" && len(v) > 0 { a.connectTick(&v) } }
-            else {}
-        }
-        return
-    }
-    match input {
-        term.Input.Press(k) {
-            if k.code == term.Code.Escape && k.mods == 0 {
-                a.closeConnect()
-                return
-            }
-            if step == lxa_connect.Step.Wait { return }
-            if k.code == term.Code.Enter && k.mods == 0 {
-                a.connectNext()
-                return
-            }
-        }
-        else {}
-    }
-    if step == lxa_connect.Step.Wait { return }
-    if step == lxa_connect.Step.Url { a.conn.url = edited(&a.conn.url, input) } else { a.conn.key = edited(&a.conn.key, input) }
-}
-
-// A one-line field's text after an input: typing, a paste (its newlines
-// dropped), Backspace, Ctrl+U to clear.
-fn edited(s: &str, input: &term.Input): str {
-    match input {
-        term.Input.Press(k) {
-            if k.code == term.Code.Backspace {
-                if len(s) == 0 { return "" }
-                var i = len(s) - 1
-                while i > 0 && (s[i] & byte(0xC0)) == byte(0x80) { i -= 1 }
-                return s[0..i].clone()
-            }
-            if k.isCtrl('u') { return "" }
-            if k.code == term.Code.Char && (k.mods == 0 || k.mods == term.SHIFT) { return s + strings.fromRune(k.ch) }
-        }
-        term.Input.Paste(t) {
-            var out = s.clone()
-            for i in 0..len(t) { if t[i] != '\n' && t[i] != '\r' { out.addByte(t[i]) } }
-            return out
-        }
-        else {}
-    }
-    return s.clone()
-}
-
-fn (a: mut &App) connectChose(id: &str) {
-    let p = match lxa_connect.presetOf(id) {
-        Some(p) { p }
-        None { return }
-    }
-    a.conn.preset = p.clone()
-    a.conn.error = ""
-    if p.signIn {
-        match lxa_signin.startSignIn(lxa_signin.loadAccount(&p.id)) {
-            Ok(st) {
-                let _o = lxa_signin.openBrowser(&st.url)
-                a.conn.waiting = "Sign in to ChatGPT in the browser, and allow lxa to use your plan. If no browser opened, " +
-                    "open this address on this machine:\n\n" + st.url
-                a.toStep(lxa_connect.Step.Wait)
-                a.wantConnect = Some(lxa_connect.Job.SignIn{gen: a.conn.gen, start: st})
-            }
-            Err(e) {
-                a.closeConnect()
-                a.toastFor(&("ChatGPT sign-in: " + e), w.ToastKind.Error, 8000)
-            }
-        }
-        return
-    }
-    if len(p.baseUrl) == 0 {
-        a.conn.url = "http://127.0.0.1:8080/v1"
-        a.toStep(lxa_connect.Step.Url)
-        return
-    }
-    a.conn.url = p.baseUrl.clone()
-    a.connectKeyStep()
-}
-
-fn (a: mut &App) connectKeyStep() {
-    let cfg = a.rt.config()
-    a.conn.id = lxa_connect.providerId(&cfg, &a.conn.preset, &a.conn.url)
-    a.conn.keySource = match lxa_connect.configured(&cfg, &a.conn.url) {
-        Some(c) { c.key.clone() }
-        None { lxa_config.KeySource.NoKey }
-    }
-    a.conn.key = ""
-    a.toStep(lxa_connect.Step.Key)
-}
-
-fn (a: &App) connectHasKey(): bool {
-    return match &a.conn.keySource {
-        lxa_config.KeySource.NoKey { false }
-        else { true }
-    }
-}
-
-// Enter on the address or the key.
-fn (a: mut &App) connectNext() {
-    a.conn.error = ""
-    if a.conn.step == lxa_connect.Step.Url {
-        var u = strings.trimSuffix(&strings.trim(&a.conn.url), "/")
-        if !strings.startsWith(&u, "http://") && !strings.startsWith(&u, "https://") { u = "http://" + u }
-        if len(u) <= len("https://") {
-            a.conn.error = "Type the server's address."
-            return
-        }
-        a.conn.url = u
-        a.connectKeyStep()
-        return
-    }
-    let key = strings.trim(&a.conn.key)
-    if len(key) == 0 && a.conn.preset.keyed && !a.connectHasKey() {
-        a.conn.error = "Paste the key first."
-        return
-    }
-    a.conn.key = key.clone()
-    a.conn.waiting = $"Asking {a.conn.preset.name} which models it has..."
-    a.toStep(lxa_connect.Step.Wait)
-    a.wantConnect = Some(lxa_connect.Job.List{gen: a.conn.gen, preset: a.conn.preset.clone(), url: a.conn.url.clone(), key: key,
-        source: a.conn.keySource.clone(), provider: a.conn.id.clone()})
-}
-
-pub fn (a: mut &App) onConnect(o: &lxa_connect.Outcome) {
-    if a.mode != Mode.Connect || o.gen() != a.conn.gen { return }
-    match o {
-        lxa_connect.Outcome.Listed(_, ms) { a.connectModels(ms) }
-        lxa_connect.Outcome.SignedIn(_, text) {
-            a.closeConnect()
-            a.reloadConfig()
-            a.toastFor(text, w.ToastKind.Success, 10000)
-        }
-        lxa_connect.Outcome.Failed(_, e) {
-            if a.conn.preset.signIn {
-                a.closeConnect()
-                a.toastFor(&("ChatGPT sign-in: " + e), w.ToastKind.Error, 10000)
-                return
-            }
-            a.conn.error = e.clone()
-            a.conn.key = ""
-            // A server that did not answer: its address may be wrong.
-            if len(a.conn.preset.baseUrl) == 0 && !a.conn.preset.keyed && !strings.contains(e, "refused the key") {
-                a.conn.step = lxa_connect.Step.Url
-                a.toStep(lxa_connect.Step.Url)
-            } else {
-                a.toStep(lxa_connect.Step.Key)
-            }
-        }
-    }
-}
-
-fn tickBox(on: bool): str { return if on { "[x] " } else { "[ ] " } }
-
-// The models step: the provider's list, lxa's recommendations and the
-// models already configured for it ticked.
-fn (a: mut &App) connectModels(ms: &[]lxa_connect.Found) {
-    a.conn.models = ms.clone()
-    a.conn.ticked = []
-    var have: []str = []
-    match lxa_connect.configured(&a.rt.config(), &a.conn.url) {
-        Some(p) { for m in &p.models { append(mut &have, m.id.clone()) } }
-        None {}
-    }
-    for m in ms {
-        var mine = false
-        for h in &have { if h == &m.id { mine = true } }
-        if m.recommended || mine { append(mut &a.conn.ticked, m.id.clone()) }
-    }
-    if len(a.conn.ticked) == 0 && len(ms) == 1 { append(mut &a.conn.ticked, ms[0].id.clone()) }
-    var opts: []w.SelectOption = []
-    for m in ms {
-        var o = w.option(&(tickBox(a.conn.isTicked(&m.id)) + m.name), &m.id)
-        o.category = m.group.clone()
-        var d = if m.name != m.id { m.id.clone() } else { "" }
-        var mine = false
-        for h in &have { if h == &m.id { mine = true } }
-        let note = if len(m.note) > 0 { m.note.clone() } else if mine { "in your config" } else { "" }
-        if len(note) > 0 { d = if len(d) > 0 { d + " · " + note } else { note } }
-        o.description = d
-        if m.context > 0 { o.footer = $"{(m.context + 500) / 1000}k" }
-        append(mut &opts, o)
-    }
-    a.select = w.newSelect("Models", opts)
-    a.select.actions = [w.SelectAction{key: term.Key{code: term.Code.Char, ch: int(' '), mods: 0}, label: "tick", command: "tick",
-        needsSelection: true}]
-    a.toStep(lxa_connect.Step.Models)
-}
-
-fn (a: mut &App) connectTick(id: &str) {
-    a.conn.toggle(id)
-    let on = a.conn.isTicked(id)
-    for i in 0..len(a.select.options) {
-        if a.select.options[i].value == id {
-            var name = id.clone()
-            for m in &a.conn.models { if m.id == id { name = m.name.clone() } }
-            a.select.options[i].title = tickBox(on) + name
-        }
-    }
-}
-
-// Enter on the models: the key to the keyring, the provider to config.yaml.
-fn (a: mut &App) connectSave() {
-    if len(a.conn.ticked) == 0 {
-        a.toastMsg("Space ticks a model; tick at least one", w.ToastKind.Info)
-        return
-    }
-    var models: []lxa_connect.Found = []
-    for m in &a.conn.models { if a.conn.isTicked(&m.id) { append(mut &models, m.clone()) } }
-    var keyLine = ""
-    if len(a.conn.key) > 0 {
-        match lxa_connect.storeKey(&a.conn.id, &a.conn.key) {
-            Ok(_) { keyLine = lxa_connect.keyCommand(&a.conn.id) }
-            Err(e) {
-                a.toastFor(&(e + ": set api_key in config.yaml by hand"), w.ToastKind.Error, 10000)
-                return
-            }
-        }
-    }
-    a.conn.key = ""
-    // A server is named after its address: "Server at 127.0.0.1:8080".
-    var name = a.conn.preset.name.clone()
-    if len(a.conn.preset.baseUrl) == 0 {
-        let host = strings.trimPrefix(&strings.trimPrefix(&a.conn.url, "http://"), "https://")
-        let slash = strings.indexOfByte(&host, '/', 0)
-        name = "Server at " + (if slash > 0 { host[0..slash].clone() } else { host.clone() })
-    }
-    let plan = lxa_connect.Plan{id: a.conn.id.clone(), name: name, api: a.conn.preset.api.clone(),
-        baseUrl: a.conn.url.clone(), keyLine: keyLine, models: models}
-    let path = lxa_config.userPath()
-    match lxa_connect.writeProvider(&path, &plan) {
-        Ok(_) {
-            a.closeConnect()
-            a.reloadConfig()
-            a.toastFor(&($"{a.conn.preset.name}: {len(plan.models)} models in {lxa_config.shortPath(&path, &a.root)} · /model to choose"),
-                w.ToastKind.Success, 8000)
-        }
-        Err(e) { a.toastFor(&e, w.ToastKind.Error, 10000) }
-    }
-}
-
-// The body of the address, key and wait steps: (text, kind) with kind
-// 0 text, 1 muted, 2 the field, 3 an error.
-type CLine = record { text: str; kind: int }
-
-fn (a: &App) connectLines(width: int): []CLine {
-    var out: []CLine = []
-    let wd = if width > 10 { width } else { 10 }
-    let add = fn(into: mut &[]CLine, text: &str, kind: int) {
-        for l in wrapPlain(text, wd) { append(into, CLine{text: l, kind: kind}) }
-    }
-    let step = a.conn.step
-    if step == lxa_connect.Step.Wait {
-        var first = true
-        for para in strings.split(&a.conn.waiting, "\n") {
-            if first {
-                add(mut &out, &(w.spinner(a.tick) + " " + para), 0)
-                first = false
-            } else {
-                add(mut &out, para, 1)
-            }
-        }
-        return out
-    }
-    if step == lxa_connect.Step.Url {
-        add(mut &out, "The address of the server's OpenAI-compatible API, usually ending in /v1.", 1)
-        append(mut &out, CLine{text: "", kind: 0})
-        append(mut &out, CLine{text: "› " + a.conn.url + "▏", kind: 2})
-    } else {
-        if len(a.conn.preset.keyHelp) > 0 { add(mut &out, &(a.conn.preset.keyHelp + "."), 1) }
-        add(mut &out, "lxa keeps the key in your keyring (secret-tool), never in a file.", 1)
-        if a.connectHasKey() { add(mut &out, "Enter with nothing typed uses the key lxa has for it.", 1) }
-        else if !a.conn.preset.keyed { add(mut &out, "Enter with nothing typed: no key.", 1) }
-        append(mut &out, CLine{text: "", kind: 0})
-        let n = strings.runeCount(&a.conn.key)
-        let dots = strings.repeat("•", if n > 48 { 48 } else { n })
-        append(mut &out, CLine{text: "› " + dots + "▏" + (if n > 48 { $" ({n} characters)" } else { "" }), kind: 2})
-    }
-    if len(a.conn.error) > 0 {
-        append(mut &out, CLine{text: "", kind: 0})
-        add(mut &out, &a.conn.error, 3)
-    }
-    return out
-}
-
-fn (a: &App) connectBodyH(): int {
-    if a.conn.step == lxa_connect.Step.Provider || a.conn.step == lxa_connect.Step.Models { return a.select.height(12) }
-    return len(a.connectLines(a.dialog.frame(a.area(), 1).w - 4))
-}
-
-fn (a: mut &App) drawConnect(scr: mut &tui.Screen) {
-    let th = a.th.clone()
-    let bg = th.solidBg(th.backgroundPanel)
-    if a.conn.step == lxa_connect.Step.Provider || a.conn.step == lxa_connect.Step.Models {
-        let body = a.dialog.draw(scr, &th, a.select.height(12))
-        a.select.draw(scr, body, &th, bg)
-        return
-    }
-    let lines = a.connectLines(a.dialog.frame(scr.area(), 1).w - 4)
-    let body = a.dialog.draw(scr, &th, len(lines))
-    for i in 0..len(lines) {
-        if i >= body.h { break }
-        let l = &lines[i]
-        var st = tui.Style.of(th.text, bg)
-        if l.kind == 1 { st = tui.Style.of(th.textMuted, bg) }
-        if l.kind == 2 { st = tui.Style.of(th.text, bg).bold() }
-        if l.kind == 3 { st = tui.Style.of(th.error, bg) }
-        scr.put(body.x, body.y + i, &tui_text.truncate(&l.text, body.w, tui_text.Side.Right), st)
-    }
+    var sel = w.newSelect("Connect a provider", opts)
+    sel.noFilter = true
+    var ui = w.newTextInput()
+    ui.prefix = "› "
+    var ki = w.newTextInput()
+    ki.prefix = "› "
+    ki.masked = true
+    var m = ConnectModal{flow: flow, select: sel, dialog: w.newDialog("Connect a provider", w.DialogSize.Medium),
+        urlInput: ui, keyInput: ki, cfg: cfg, root: a.root.clone()}
+    m.toStep(lxa_connect.Step.Provider)
+    a.connectWaiting = false
+    a.modals.push(m)
 }
 
 // ---------------------------------------------------------------- drawing
@@ -2340,26 +2366,33 @@ pub fn (a: mut &App) draw(scr: mut &tui.Screen) {
         tui.Style.fg(th.text).bold())
     scr.putRight(header.right() - 1, header.y, &right, tui.Style.fg(th.textMuted))
 
+    a.zones.clear()
     // From the bottom: the status line, the tasks area, the prompt box, the queue, the transcript.
-    let s1 = h1.rest.splitBottom(1)
-    let status = s1.taken
     let tasks = a.tasks()
     let nTasks = len(tasks)
     let taskRows = if nTasks > TASK_ROWS { TASK_ROWS + 1 } else { nTasks }
-    let s0 = s1.rest.splitBottom(taskRows)
-    let tasksArea = s0.taken
     let taW = area.w - 4
     let taH = a.prompt.height(if taW > 0 { taW } else { 1 })
-    let s2 = s0.rest.splitBottom(taH + 2)
-    let box = s2.taken
     var queueRows = len(a.queue)
     if queueRows > 3 { queueRows = 4 }
-    let s3 = s2.rest.splitBottom(queueRows + 1)
-    let queueArea = s3.taken
+    let parts = tui.splitV(h1.rest, &[
+        tui.Constraint.Fill(1),
+        tui.Constraint.Fixed(queueRows + 1),
+        tui.Constraint.Fixed(taH + 2),
+        tui.Constraint.Fixed(taskRows),
+        tui.Constraint.Fixed(1)
+    ])
+    let queueArea = parts[1]
+    let box = parts[2]
+    let tasksArea = parts[3]
+    let status = parts[4]
     // While busy, the activity line follows the output (one row kept for it).
-    let busy = a.focusBusy() && s3.rest.h > 2
-    let full = s3.rest.insetXY(1, 0)
+    let busy = a.focusBusy() && parts[0].h > 2
+    let full = parts[0].insetXY(1, 0)
     let transcript = if busy { full.splitBottom(1).rest } else { full }
+    a.zones.add(ZONE_TRANSCRIPT, transcript)
+    a.zones.add(ZONE_PROMPT, box)
+    a.zones.add(ZONE_TASKS, tasksArea)
 
     if a.session == 0 && a.tr.count() == 0 {
         a.drawWelcome(scr, transcript)
@@ -2405,16 +2438,11 @@ pub fn (a: mut &App) draw(scr: mut &tui.Screen) {
 
     a.drawTasks(scr, tasksArea, &tasks)
     a.drawStatus(scr, status, color)
-    a.drawCompletion(scr, box)
+    a.syncCompletions()
+    a.compMenu.drawAbove(scr, box, 8, 64, &th)
 
-    if a.mode == Mode.Connect {
-        a.drawConnect(scr)
-    } else if a.mode != Mode.Normal {
-        let bodyH = a.select.height(12)
-        let body = a.dialog.draw(scr, &th, bodyH)
-        a.select.draw(scr, body, &th, th.solidBg(th.backgroundPanel))
-    }
-    if a.selIn == SEL_SCREEN && a.mode == Mode.Normal {
+    a.modals.draw(scr, &th, a.tick)
+    if a.selIn == SEL_SCREEN && a.modals.isEmpty() {
         var keys: []int = []
         for y in 0..area.h { append(mut &keys, y) }
         a.selFrame(scr, area, &keys)
@@ -2483,7 +2511,10 @@ fn (a: mut &App) selFrame(scr: mut &tui.Screen, r: tui.Rect, keys: &[]int) {
 // (OSC 52).
 fn (a: mut &App) copySelection(t: &str) {
     let wayland = len(os.env("WAYLAND_DISPLAY").unwrapOr("")) > 0
-    if !(a.wlCopy && wayland && wlCopy(t)) { a.clip = t.clone() }
+    if !(a.wlCopy && wayland && wlCopy(t)) {
+        a.clip = t.clone()
+        a.pendingClip = t.clone()
+    }
     let n = len(strings.split(t, "\n"))
     let what = if n > 1 { $"{n} lines" } else { $"{strings.runeCount(t)} characters" }
     a.toastMsg(&("copied " + what), w.ToastKind.Success)
@@ -2802,8 +2833,8 @@ fn (a: mut &App) openTimeline() {
         append(mut &opts, o)
         i -= 1
     }
-    a.openPick("timeline", "Timeline", opts, w.DialogSize.Large)
-    a.dialog.hints = [w.hint("↑↓", "move"), w.hint("enter", "go back to before it"), w.hint("esc", "close")]
+    a.openPickWith("timeline", "Timeline", opts, w.DialogSize.Large, false,
+        [w.hint("↑↓", "move"), w.hint("enter", "go back to before it"), w.hint("esc", "close")])
 }
 
 // "just now", "5 min ago", "3 h ago", "2 days ago".
@@ -2854,139 +2885,7 @@ pub fn exitLine(summary: &str, session: int): str {
     return $"resume with lxa -c (session {session})"
 }
 
-// ---------------------------------------------------------------- the frame loop
-
-type Ev = closed { In(term.Input); Resize(term.Size); Bus([]lxa_core.Event); Ended(str); Titled { reply: str; source: str };
-    Files([]str); Connect(lxa_connect.Outcome); Clip(lxa_attach.Clip); Stop }
-
-type Inbox = record {
-    events: []Ev
-    waiter: Option[task.Promise[int]]
-}
-
-fn post(sh: &task.Shared[Inbox], e: Ev) {
-    var slot = Some(e)
-    sh.with(fn(b: mut &Inbox) {
-        match replace(mut &slot, None) {
-            Some(x) { append(mut &b.events, x) }
-            None {}
-        }
-        match replace(mut &b.waiter, None) {
-            Some(p) { p.complete(0) }
-            None {}
-        }
-    })
-}
-
-type ReaderJob = record { rd: term.Reader; sh: task.Shared[Inbox] }
-
-fn readLoop(var job: ReaderJob): int {
-    while true {
-        match job.rd.next() {
-            Ok(i) { post(&job.sh, Ev.In(i)) }
-            Err(_) {
-                post(&job.sh, Ev.Stop)
-                return 0
-            }
-        }
-    }
-    return 0
-}
-
-fn resizeLoop(sh: task.Shared[Inbox]): int {
-    while true {
-        match term.waitResize() {
-            Ok(z) { post(&sh, Ev.Resize(z)) }
-            Err(_) { return 0 }
-        }
-    }
-    return 0
-}
-
-type BusJob = record { bus: lxa_bus.Bus; sh: task.Shared[Inbox] }
-
-fn busLoop(job: BusJob): int {
-    while true {
-        match job.bus.next() {
-            Some(es) { post(&job.sh, Ev.Bus(es)) }
-            None { return 0 }
-        }
-    }
-    return 0
-}
-
-type RunJob = record { rt: lxa_agent.Runtime; sh: task.Shared[Inbox] }
-
-// The runtime, until it is shut down; then the screen is told what will resume.
-fn runLoop(job: RunJob): int {
-    let r = lxa_agent.run(job.rt.share())
-    match r {
-        Ok(s) { post(&job.sh, Ev.Ended(s)) }
-        Err(e) { post(&job.sh, Ev.Ended("error: " + e)) }
-    }
-    return 0
-}
-
-type TitleJob = record { rt: lxa_agent.Runtime; agent: int; model: str; thinking: str; prompt: str; source: str; sh: task.Shared[Inbox] }
-
-// One naming request; a failure leaves the title as it is (only the log would say).
-fn titleLoop(j: TitleJob): int {
-    match j.rt.complete(j.agent, &j.model, &j.thinking, lxa_title.SYSTEM, &j.prompt) {
-        Ok(t) { post(&j.sh, Ev.Titled{reply: t, source: j.source.clone()}) }
-        Err(_) { post(&j.sh, Ev.Titled{reply: "", source: j.source.clone()}) }
-    }
-    return 0
-}
-
-type ConnectJob = record { job: lxa_connect.Job; sh: task.Shared[Inbox] }
-
-// A /connect job: a model list, or the rest of a ChatGPT sign-in.
-// Reads the clipboard for Ctrl+V, within 3 s (it runs wl-paste or xclip).
-fn clipLoop(sh: task.Shared[Inbox]): int {
-    let c = task.within(3000, fn(): lxa_attach.Clip { return lxa_attach.readClipboard() })
-    post(&sh, Ev.Clip(c))
-    return 0
-}
-
-fn connectLoop(j: ConnectJob): int {
-    let ConnectJob{job, sh} = move(j)
-    post(&sh, Ev.Connect(lxa_connect.perform(job)))
-    return 0
-}
-
-// SIGTERM or SIGHUP (the terminal closed): quit the same clean way as Ctrl+C twice.
-type WatchJob = record { roots: []str; sh: task.Shared[Inbox] }
-
-// Live reload: each settled batch of changes under the roots.
-fn watchLoop(j: WatchJob): int {
-    var wt = fswatch.watch(&j.roots, fswatch.options())
-    while true {
-        match wt.next(-1) {
-            Ok(cs) {
-                var ps: []str = []
-                for c in &cs { append(mut &ps, c.path.clone()) }
-                if len(ps) > 0 { post(&j.sh, Ev.Files(ps)) }
-            }
-            Err(_) { return 0 }
-        }
-    }
-    return 0
-}
-
-fn sigLoop(sh: task.Shared[Inbox]): int {
-    let n = task.waitSignal(&[task.SIGTERM, task.SIGHUP]).unwrapOr(0)
-    if n != 0 { post(&sh, Ev.Stop) }
-    return n
-}
-
-fn nowMs(): int { return time.monotonicNs() / 1000000 }
-
-fn isRedraw(i: &term.Input): bool {
-    return match i {
-        term.Input.Press(k) { k.isCtrl('l') }
-        else { false }
-    }
-}
+// ---------------------------------------------------------------- Elm Program & run
 
 // Bus events that represent discrete state/UI transitions drawn without frame pacing.
 fn isUrgentBus(es: &[]lxa_core.Event): bool {
@@ -3007,248 +2906,179 @@ fn isUrgentBus(es: &[]lxa_core.Event): bool {
     return false
 }
 
+fn (a: &App) spinning(): bool { return a.busy() || a.jobRunning() || a.connectWaiting }
+
+fn (a: mut &App) handleMsg(m: AppMsg): tea.Cmd[AppMsg] {
+    var out: []tea.Cmd[AppMsg] = []
+    match m {
+        AppMsg.Bus(es) { append(mut &out, a.stepEvents(&es)) }
+        AppMsg.Files(ps) { a.onFiles(&ps) }
+        AppMsg.Clip(c) { append(mut &out, a.onClip(&c)) }
+        AppMsg.Titled(reply, source) { append(mut &out, a.onTitled(&reply, &source)) }
+        AppMsg.RunCmd(cmd) { append(mut &out, a.command(&cmd)) }
+        AppMsg.AnswerAsk(allow) { a.answerAsk(allow) }
+        AppMsg.Pick(kind, value) { append(mut &out, a.picked(&kind, &value)) }
+        AppMsg.OpenSession(id) { append(mut &out, a.beginSwitch(id)) }
+        AppMsg.ConnectStartJob(j) {
+            a.connectWaiting = true
+            a.nextTick = a.now + SPIN_MS
+            var slot = Some(j)
+            append(mut &out, tea.Cmd.RunKeyed{
+                key: "connect",
+                job: box fn(): AppMsg {
+                    match replace(mut &slot, None) {
+                        Some(job) { return AppMsg.Connect(lxa_connect.perform(job)) }
+                        None { return AppMsg.ConnectCancelJob }
+                    }
+                }
+            })
+        }
+        AppMsg.ConnectCancelJob {
+            a.connectWaiting = false
+            append(mut &out, tea.Cmd[AppMsg].Cancel("connect"))
+        }
+        AppMsg.ConnectSaved(msg, ms) {
+            a.connectWaiting = false
+            a.reloadConfig()
+            a.toastFor(&msg, w.ToastKind.Success, ms)
+        }
+        AppMsg.Connect(o) {
+            a.connectWaiting = false
+            let msg = AppMsg.Connect(o)
+            let emitted = a.modals.onMsg(&msg)
+            for e in move(emitted) { append(mut &out, a.handleMsg(e)) }
+        }
+        AppMsg.Toast(msg, kind, ms) { a.toastFor(&msg, kind, ms) }
+        AppMsg.Ended(sm) {
+            if a.switching && !a.stopping {
+                a.switching = false
+                let was = a.session
+                let left = if len(sm) > 0 { $"paused session {was}: " + strings.trimSuffix(&sm, " with lxa -c") +
+                    " when you come back" } else { $"left session {was}" }
+                let nextId = replace(mut &a.switchTo, -1)
+                let openCmd = a.openSession(nextId)
+                append(mut &out, openCmd)
+                if a.session != 0 { append(mut &out, a.startRunnerCmd()) }
+                a.toastFor(&left, w.ToastKind.Info, 6000)
+            } else if a.stopping {
+                a.rt.bus.close()
+                let line = if strings.startsWith(&sm, "error: ") { "lxa: " + sm } else { exitLine(&sm, a.session) }
+                return tea.Cmd.Quit(line)
+            } else if strings.startsWith(&sm, "error: ") {
+                a.toastMsg(&sm, w.ToastKind.Error)
+            }
+        }
+    }
+    a.showPendingAsk()
+    return tea.batch(out)
+}
+
+pub fn (a: mut &App) update(ev: tea.Event[AppMsg]): tea.Cmd[AppMsg] {
+    a.now = tea.nowMs()
+    var cmds: []tea.Cmd[AppMsg] = []
+    if len(a.pendingClip) > 0 { append(mut &cmds, tea.Cmd.Clipboard(replace(mut &a.pendingClip, ""))) }
+    match ev {
+        tea.Event.Init {
+            let bus = a.rt.bus.share()
+            append(mut &cmds, tea.Cmd.Stream{
+                key: "bus",
+                run: box fn(tx: tea.Sender[AppMsg]) {
+                    while true {
+                        match bus.next() {
+                            Some(es) {
+                                if isUrgentBus(&es) { tx.sendUrgent(AppMsg.Bus(es)) } else { tx.send(AppMsg.Bus(es)) }
+                            }
+                            None { return }
+                        }
+                    }
+                }
+            })
+            let roots = watchRoots(&a.root)
+            append(mut &cmds, tea.Cmd.Stream{
+                key: "watch",
+                run: box fn(tx: tea.Sender[AppMsg]) {
+                    var wt = fswatch.watch(&roots, fswatch.options())
+                    while true {
+                        match wt.next(-1) {
+                            Ok(cs) {
+                                var ps: []str = []
+                                for c in &cs { append(mut &ps, c.path.clone()) }
+                                if len(ps) > 0 { tx.sendUrgent(AppMsg.Files(ps)) }
+                            }
+                            Err(_) { return }
+                        }
+                    }
+                }
+            })
+            append(mut &cmds, tea.Cmd.WindowTitle(a.windowTitle.clone()))
+            if a.session != 0 { append(mut &cmds, a.startRunnerCmd()) }
+        }
+        tea.Event.Input(inp) {
+            if !a.stopping { append(mut &cmds, a.stepInput(&inp)) }
+        }
+        tea.Event.Resize(z) {
+            a.cols = z.cols
+            a.rows = z.rows
+            a.sel.clear()
+        }
+        tea.Event.Tick(now) {
+            a.now = now
+            if a.spinning() && now >= a.nextTick {
+                a.tick += 1
+                a.nextTick = now + SPIN_MS
+            }
+        }
+        tea.Event.Close { append(mut &cmds, a.beginQuit()) }
+        tea.Event.Msg(m) { append(mut &cmds, a.handleMsg(m)) }
+    }
+    return tea.batch(cmds)
+}
+
+pub fn (a: &App) nextWake(now: int): int {
+    if len(a.pendingClip) > 0 { return 0 }
+    var wait = -1
+    if a.spinning() {
+        let sWait = if a.nextTick > now { a.nextTick - now } else { 0 }
+        if wait < 0 || sWait < wait { wait = sWait }
+    }
+    match a.toast {
+        Some(t) {
+            let left = t.until - now
+            if left > 0 && (wait < 0 || left + 5 < wait) { wait = left + 5 }
+        }
+        None {}
+    }
+    if (a.prompt.exitArmed() || a.esc.armed(now)) && (wait < 0 || wait > 100) { wait = 100 }
+    let pos = a.view.positionUntil() - now
+    if pos > 0 && (wait < 0 || pos + 5 < wait) { wait = pos + 5 }
+    // A finished subagent leaves the tasks area when its time is up.
+    let linger = a.lingerUntil() - now
+    if linger > 0 && (wait < 0 || linger + 5 < wait) { wait = linger + 5 }
+    return wait
+}
+
 // The full-screen session: until the user quits. rt is the runtime for
 // session (0: none yet; the first prompt makes it). Returns the exit line.
 pub fn run(rt: lxa_agent.Runtime, session: int, main: int, model: &str, agentDef: &str): str {
-    let dumpPath = os.envOr("LXA_FRAME_DUMP", "")
-    var raw = match term.enterRaw() {
-        Ok(r) { r }
-        Err(e) { return "lxa: " + e.toStr() }
-    }
-    term.watchResize()
-    term.write(term.ALT_ON + term.CURSOR_HIDE + term.WRAP_OFF + term.PASTE_ON + term.KEYS_ON + term.MOUSE_ON)
-    var rd = term.newReader()
-    let colors = term.queryColors(mut &rd, 100)
-    let th = if colors.answered() { tui.systemTheme(&colors) } else { tui.defaultTheme(true) }
-    let size = term.size().unwrapOr(term.Size{cols: 80, rows: 24})
-    var app = newApp(&rt, session, main, &th, size.cols, size.rows)
-    app.now = nowMs()
-    // newApp read the session before the clock was set: a resumed agent's
-    // turn (and its last byte) start now, not at the clock's zero (the
-    // activity line read "2759:59 · no response for 165599 s").
-    if app.turnStart >= 0 {
-        app.turnStart = app.now
-        app.lastByte = app.now
-    }
-    for i in 0..app.startedAt.size() { app.startedAt.put(app.startedAt.keyAt(i), app.now) }
-    app.newModel = model.clone()
-    if len(agentDef) > 0 { app.agentDef = agentDef.clone() }
-    app.refreshModel()
-    task.watchSignals(&[task.SIGTERM, task.SIGHUP])
-    var scr = tui.newScreen(size.cols, size.rows)
-    let sh = task.shared(Inbox{events: [], waiter: None})
-    var summary = ""
-    task.scope(fn(s: mut &task.Scope) {
-        let reader = s.start(readLoop, ReaderJob{rd: replace(mut &rd, term.newReader()), sh: sh.share()})
-        let resizer = s.start(resizeLoop, sh.share())
-        let busReader = s.start(busLoop, BusJob{bus: app.rt.bus.share(), sh: sh.share()})
-        let signals = s.start(sigLoop, sh.share())
-        let watcher = s.start(watchLoop, WatchJob{roots: watchRoots(&app.root), sh: sh.share()})
-        var runner: Option[task.Future[int]] = None
-        if session != 0 { runner = Some(s.start(runLoop, RunJob{rt: app.rt.share(), sh: sh.share()})) }
-        var dirty = true
-        var nextTick = 0
-        var lastDraw = 0
-        var drawAt = 0
-        var stopping = false
-        var naming: Option[task.Future[int]] = None
-        var connecting: Option[task.Future[int]] = None
-        var clipping: Option[task.Future[int]] = None
-        var switching = false
-        var shownTitle = ""
-        while true {
-            app.now = nowMs()
-            if len(app.wantTitle) > 0 && naming.isNone() && !stopping {
-                let cfg = app.rt.config()
-                naming = Some(s.start(titleLoop, TitleJob{rt: app.rt.share(), agent: app.main, model: app.titleModel(),
-                    thinking: cfg.title.thinking.clone(), prompt: replace(mut &app.wantTitle, ""), source: app.titleAs.clone(),
-                    sh: sh.share()}))
-            }
-            // /connect: a closed dialog's job is dropped (cancelled); a new one starts.
-            if app.dropConnect {
-                app.dropConnect = false
-                connecting = None
-            }
-            if app.wantClip {
-                app.wantClip = false
-                clipping = Some(s.start(clipLoop, sh.share()))
-            }
-            match replace(mut &app.wantConnect, None) {
-                Some(j) { connecting = Some(s.start(connectLoop, ConnectJob{job: j, sh: sh.share()})) }
-                None {}
-            }
-            if app.windowTitle != shownTitle {
-                shownTitle = app.windowTitle.clone()
-                term.write(term.windowTitle(&shownTitle))
-            }
-            if len(app.clip) > 0 { term.write(term.copyToClipboard(&replace(mut &app.clip, ""))) }
-            if app.wantStart && runner.isNone() {
-                app.wantStart = false
-                runner = Some(s.start(runLoop, RunJob{rt: app.rt.share(), sh: sh.share()}))
-            }
-            if app.quit && !stopping {
-                stopping = true
-                if runner.isNone() { break }
-                app.rt.shutdown()
-            }
-            // /new or /resume: this session pauses as on quit (R4), then the other opens.
-            if app.switchTo >= 0 && !stopping && !switching {
-                if runner.isNone() {
-                    app.openSession(replace(mut &app.switchTo, -1))
-                    if app.session != 0 { runner = Some(s.start(runLoop, RunJob{rt: app.rt.share(), sh: sh.share()})) }
-                    dirty = true
-                    drawAt = 0
-                } else {
-                    switching = true
-                    app.status = "pausing this session"
-                    app.rt.shutdown()
-                }
-            }
-            if dirty && app.now >= drawAt {
-                app.draw(mut &scr)
-                if len(dumpPath) > 0 { io.write(&dumpPath, &scr.dumpText()) }
-                term.write(scr.renderUnblanked())
-                dirty = false
-                lastDraw = app.now
-                drawAt = 0
-            }
-            var events: []Ev = []
-            var pending: Option[task.Future[int]] = None
-            sh.with(fn(b: mut &Inbox) {
-                events = replace(mut &b.events, [])
-                if len(events) == 0 {
-                    let task.Handoff{promise: p, future: f} = task.promise[int]()
-                    b.waiter = Some(p)
-                    pending = Some(f)
-                }
-            })
-            match replace(mut &pending, None) {
-                Some(f) {
-                    // Wake for the spinner (10 a second, only while busy), the
-                    // end of a toast, an armed key's window, the position pill,
-                    // or a coalesced frame deadline.
-                    let now = nowMs()
-                    var wait = -1
-                    if dirty && drawAt > now { wait = drawAt - now }
-                    let spin = app.busy() || app.jobRunning() || app.connectWaiting()
-                    if spin {
-                        let sWait = if nextTick > now { nextTick - now } else { 0 }
-                        if wait < 0 || sWait < wait { wait = sWait }
-                    }
-                    match app.toast {
-                        Some(t) {
-                            let left = t.until - now
-                            if left > 0 && (wait < 0 || left + 5 < wait) { wait = left + 5 }
-                        }
-                        None {}
-                    }
-                    if (app.prompt.exitArmed() || app.esc.armed(now)) && (wait < 0 || wait > 100) { wait = 100 }
-                    let pos = app.view.positionUntil() - now
-                    if pos > 0 && (wait < 0 || pos + 5 < wait) { wait = pos + 5 }
-                    // A finished subagent leaves the tasks area when its time is up.
-                    let linger = app.lingerUntil() - now
-                    if linger > 0 && (wait < 0 || linger + 5 < wait) { wait = linger + 5 }
-                    let woken = if wait < 0 { f.wait().isOk() } else { f.waitFor(wait).isOk() }
-                    if !woken {
-                        dirty = true
-                        drawAt = 0
-                    }
-                    if spin && nowMs() >= nextTick {
-                        app.tick += 1
-                        nextTick = nowMs() + SPIN_MS
-                        dirty = true
-                        drawAt = 0
-                    }
-                    continue
-                }
-                None {}
-            }
-            app.now = nowMs()
-            var ended = false
-            var immediate = false
-            for e in events {
-                match e {
-                    Ev.In(input) {
-                        if isRedraw(&input) { scr.redrawAll() }
-                        if !stopping { app.onInput(&input) }
-                        immediate = true
-                    }
-                    Ev.Resize(z) {
-                        app.cols = z.cols
-                        app.rows = z.rows
-                        app.sel.clear()
-                        scr.resize(z.cols, z.rows)
-                        immediate = true
-                    }
-                    Ev.Bus(es) {
-                        if isUrgentBus(&es) { immediate = true }
-                        app.onEvents(&es)
-                    }
-                    Ev.Files(ps) {
-                        app.onFiles(ps)
-                        immediate = true
-                    }
-                    Ev.Connect(o) {
-                        app.onConnect(&o)
-                        immediate = true
-                    }
-                    Ev.Clip(c) {
-                        app.onClip(&c)
-                        immediate = true
-                    }
-                    Ev.Titled(reply, source) {
-                        app.onTitled(reply, source)
-                        naming = None
-                        immediate = true
-                    }
-                    Ev.Ended(sm) {
-                        summary = sm.clone()
-                        ended = true
-                        immediate = true
-                    }
-                    Ev.Stop {
-                        app.quit = true
-                        immediate = true
-                    }
-                }
-            }
-            if ended && switching && !stopping {
-                switching = false
-                let was = app.session
-                let left = if len(summary) > 0 { $"paused session {was}: " + strings.trimSuffix(&summary, " with lxa -c") +
-                    " when you come back" } else { $"left session {was}" }
-                runner = None
-                app.openSession(replace(mut &app.switchTo, -1))
-                if app.session != 0 { runner = Some(s.start(runLoop, RunJob{rt: app.rt.share(), sh: sh.share()})) }
-                app.toastFor(&left, w.ToastKind.Info, 6000)
-                summary = ""
-                ended = false
-            }
-            if ended {
-                if stopping { break }
-                // The runtime ended by itself (an error): show it and stay.
-                runner = None
-                if strings.startsWith(&summary, "error: ") { app.toastMsg(&summary, w.ToastKind.Error) }
-            }
-            dirty = true
-            if immediate || ended {
-                drawAt = 0
-            } else if drawAt == 0 {
-                drawAt = lastDraw + FRAME_MS
-            }
+    var opts = tea.defaultOptions()
+    opts.frameMs = FRAME_MS
+    opts.frameDumpEnv = "LXA_FRAME_DUMP"
+    return match tea.start[AppMsg, App](&opts, fn(env: &tea.Env): App {
+        var app = newApp(&rt, session, main, &env.theme, env.size.cols, env.size.rows)
+        app.now = tea.nowMs()
+        // newApp read the session before the clock was set: a resumed agent's
+        // turn (and its last byte) start now, not at the clock's zero.
+        if app.turnStart >= 0 {
+            app.turnStart = app.now
+            app.lastByte = app.now
         }
-        match replace(mut &runner, None) {
-            Some(f) { let _w = f.wait() }
-            None {}
-        }
-        // A naming request still out is dropped (cancelled) with the scope.
-        let _n = replace(mut &naming, None)
-        let _c = replace(mut &connecting, None)
-        app.rt.bus.close()
-        let stop = [reader, resizer, busReader, signals, watcher]
-    })
-    term.write(term.RESET_MODES)
-    raw.restore()
-    if strings.startsWith(&summary, "error: ") { return "lxa: " + summary }
-    return exitLine(&summary, app.session)
+        for i in 0..app.startedAt.size() { app.startedAt.put(app.startedAt.keyAt(i), app.now) }
+        app.newModel = model.clone()
+        if len(agentDef) > 0 { app.agentDef = agentDef.clone() }
+        app.refreshModel()
+        return app
+    }) {
+        Ok(s) { s }
+        Err(e) { "lxa: " + e.toStr() }
+    }
 }

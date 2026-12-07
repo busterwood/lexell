@@ -1,0 +1,610 @@
+// tui_tea: an Elm-architecture (Model / Event / Cmd) TUI runtime over
+// lib/tui's immediate-mode Screen, plus a composable Modal stack.
+//
+// Programs implement Program[M]:
+//   - update(ev: Event[M]): Cmd[M]
+//   - draw(scr: mut &tui.Screen)
+//   - nextWake(now: int): int           // ms until next Event.Tick, or < 0
+//
+// Side effects (quitting with an exit message, spawning one-shot or
+// cancellable keyed tasks, opening background event streams, setting the
+// terminal title or clipboard, forcing an immediate redraw) are returned as
+// Cmd[M] values rather than polled on App fields, so the entire UI state
+// machine can be tested deterministically without a terminal or tasks.
+import "term"
+import "tui"
+import "tui_widgets" as w
+import "task"
+import "time"
+import "io"
+import "os"
+
+// ---------------------------------------------------------------- events & commands
+
+// Inputs delivered to Program.update.
+pub type Event[M] = closed {
+    Init
+    Input(term.Input)
+    Resize(term.Size)
+    Tick(int)
+    Close
+    Msg(M)
+}
+
+// Asynchronous handle for Stream commands to send messages back to the UI.
+pub type Sender[M] = record {
+    sh: task.Shared[Inbox[M]]
+}
+
+// Effects returned by Program.update.
+pub type Cmd[M] = closed {
+    None
+    Quit(str)
+    Redraw
+    WindowTitle(str)
+    Clipboard(str)
+    Run(box fn(): M)
+    RunKeyed { key: str; job: box fn(): M }
+    Cancel(str)
+    Stream { key: str; run: box fn(Sender[M]) }
+    Batch([]Cmd[M])
+}
+
+fn appendCmd[M](out: mut &[]Cmd[M], c: Cmd[M]) {
+    let flat = match &c {
+        Cmd.None { true }
+        Cmd.Batch(_) { true }
+        else { false }
+    }
+    if !flat {
+        append(out, c)
+        return
+    }
+    match c {
+        Cmd.None {}
+        Cmd.Batch(xs) { for x in move(xs) { appendCmd(out, x) } }
+        else {}
+    }
+}
+
+// Combines commands, dropping Cmd.None.
+pub fn batch[M](cmds: []Cmd[M]): Cmd[M] {
+    var out: []Cmd[M] = []
+    for c in move(cmds) { appendCmd(mut &out, c) }
+    if len(out) == 0 { return Cmd.None }
+    if len(out) == 1 { return pop(mut &out) }
+    return Cmd.Batch(out)
+}
+
+// Chains another command onto c.
+pub fn (c: Cmd[M]) then(other: Cmd[M]): Cmd[M] {
+    return batch([c, other])
+}
+
+// ---------------------------------------------------------------- Program & Env
+
+// Terminal environment discovered after entering raw mode.
+pub type Env = record {
+    pub size: term.Size
+    pub colors: term.Colors
+    pub theme: tui.Theme
+}
+
+// Terminal and loop configuration for start.
+pub type Options = record {
+    pub altScreen: bool
+    pub mouse: bool
+    pub paste: bool
+    pub kittyKeys: bool
+    pub queryColors: bool
+    pub frameMs: int
+    pub frameDumpEnv: str
+}
+
+pub fn defaultOptions(): Options {
+    return Options{altScreen: true, mouse: true, paste: true, kittyKeys: true,
+        queryColors: true, frameMs: 100, frameDumpEnv: ""}
+}
+
+// A pure immediate-mode TUI program driven by tui_tea.start.
+pub type Program[M] = interface {
+    fn (mut &Self) update(ev: Event[M]): Cmd[M]
+    fn (mut &Self) draw(scr: mut &tui.Screen)
+    fn (&Self) nextWake(now: int): int
+}
+
+// ---------------------------------------------------------------- runtime inbox & tasks
+
+type Envelope[M] = closed {
+    In(term.Input)
+    Resize(term.Size)
+    Close
+    App { msg: M; urgent: bool }
+    Keyed { key: str; gen: int; msg: M }
+}
+
+type Inbox[M] = record {
+    events: []Envelope[M]
+    waiter: Option[task.Promise[int]]
+}
+
+fn post[M](sh: &task.Shared[Inbox[M]], e: Envelope[M]) {
+    var slot = Some(e)
+    sh.with(fn(b: mut &Inbox[M]) {
+        match replace(mut &slot, None) {
+            Some(x) { append(mut &b.events, x) }
+            None {}
+        }
+        match replace(mut &b.waiter, None) {
+            Some(p) { p.complete(0) }
+            None {}
+        }
+    })
+}
+
+pub fn (s: &Sender[M]) share(): Sender[M] { return Sender{sh: s.sh.share()} }
+
+pub fn (s: &Sender[M]) send(m: M) { post(&s.sh, Envelope.App{msg: m, urgent: false}) }
+
+pub fn (s: &Sender[M]) sendUrgent(m: M) { post(&s.sh, Envelope.App{msg: m, urgent: true}) }
+
+fn (s: &Sender[M]) sendKeyed(key: &str, gen: int, m: M) {
+    post(&s.sh, Envelope.Keyed{key: key.clone(), gen: gen, msg: m})
+}
+
+type ReaderJob[M] = record { rd: term.Reader; sh: task.Shared[Inbox[M]] }
+
+fn readLoop[M](var job: ReaderJob[M]): int {
+    while true {
+        match job.rd.next() {
+            Ok(i) { post(&job.sh, Envelope.In(i)) }
+            Err(_) {
+                post(&job.sh, Envelope.Close)
+                return 0
+            }
+        }
+    }
+    return 0
+}
+
+fn resizeLoop[M](sh: task.Shared[Inbox[M]]): int {
+    while true {
+        match term.waitResize() {
+            Ok(z) { post(&sh, Envelope.Resize(z)) }
+            Err(_) { return 0 }
+        }
+    }
+    return 0
+}
+
+fn sigLoop[M](sh: task.Shared[Inbox[M]]): int {
+    let n = task.waitSignal(&[task.SIGTERM, task.SIGHUP]).unwrapOr(0)
+    if n != 0 { post(&sh, Envelope.Close) }
+    return n
+}
+
+type RunJob[M] = record { job: box fn(): M; tx: Sender[M] }
+
+fn runJobLoop[M](arg: RunJob[M]): int {
+    let RunJob{job, tx} = move(arg)
+    let m = job()
+    tx.sendUrgent(m)
+    return 0
+}
+
+type KeyedJob[M] = record { key: str; gen: int; job: box fn(): M; tx: Sender[M] }
+
+fn keyedJobLoop[M](arg: KeyedJob[M]): int {
+    let KeyedJob{key, gen, job, tx} = move(arg)
+    let m = job()
+    tx.sendKeyed(&key, gen, m)
+    return 0
+}
+
+type StreamJob[M] = record { run: box fn(Sender[M]); tx: Sender[M] }
+
+fn streamJobLoop[M](arg: StreamJob[M]): int {
+    let StreamJob{run, tx} = move(arg)
+    run(tx)
+    return 0
+}
+
+pub fn nowMs(): int { return time.monotonicNs() / 1000000 }
+
+fn isRedraw(i: &term.Input): bool {
+    return match i {
+        term.Input.Press(k) { k.isCtrl('l') }
+        else { false }
+    }
+}
+
+type LoopEffects[M] = record {
+    quit: bool
+    exitText: str
+    redraw: bool
+    shownTitle: str
+    keyed: FastMap[str, task.Future[int]]
+    keyGen: FastMap[str, int]
+    streams: FastMap[str, task.Future[int]]
+}
+
+fn (fx: mut &LoopEffects[M]) apply(cmd: Cmd[M], s: mut &task.Scope, tx: &Sender[M]) {
+    match cmd {
+        Cmd.None {}
+        Cmd.Quit(text) {
+            fx.quit = true
+            fx.exitText = text
+        }
+        Cmd.Redraw { fx.redraw = true }
+        Cmd.WindowTitle(t) {
+            if t != fx.shownTitle {
+                fx.shownTitle = t
+                term.write(term.windowTitle(&fx.shownTitle))
+            }
+        }
+        Cmd.Clipboard(text) {
+            if len(text) > 0 { term.write(term.copyToClipboard(&text)) }
+        }
+        Cmd.Run(job) {
+            s.spawn(runJobLoop[M], RunJob{job: job, tx: tx.share()})
+        }
+        Cmd.RunKeyed(key, job) {
+            let gen = fx.keyGen.getOr(&key, 0) + 1
+            fx.keyGen.put(key.clone(), gen)
+            let f = s.start(keyedJobLoop[M], KeyedJob{key: key.clone(), gen: gen, job: job, tx: tx.share()})
+            fx.keyed.put(key, f)
+        }
+        Cmd.Cancel(key) {
+            let gen = fx.keyGen.getOr(&key, 0) + 1
+            fx.keyGen.put(key.clone(), gen)
+            let _old = fx.keyed.remove(&key)
+        }
+        Cmd.Stream(key, run) {
+            let f = s.start(streamJobLoop[M], StreamJob{run: run, tx: tx.share()})
+            fx.streams.put(key, f)
+        }
+        Cmd.Batch(xs) {
+            for c in move(xs) { fx.apply(c, s, tx) }
+        }
+    }
+}
+
+// Runs a full-screen TUI program until it returns Cmd.Quit.
+pub fn start[M, P: Program[M]](opts: &Options, init: &fn(&Env): P): Result[str, term.TermError] {
+    let dumpPath = if len(opts.frameDumpEnv) > 0 { os.envOr(&opts.frameDumpEnv, "") } else { "" }
+    var raw = try term.enterRaw()
+    term.watchResize()
+    var modes = ""
+    if opts.altScreen { modes += term.ALT_ON }
+    modes += term.CURSOR_HIDE + term.WRAP_OFF
+    if opts.paste { modes += term.PASTE_ON }
+    if opts.kittyKeys { modes += term.KEYS_ON }
+    if opts.mouse { modes += term.MOUSE_ON }
+    term.write(&modes)
+
+    var rd = term.newReader()
+    let colors = if opts.queryColors { term.queryColors(mut &rd, 100) } else { term.Colors{fg: -1, bg: -1, palette: []} }
+    let theme = if colors.answered() { tui.systemTheme(&colors) } else { tui.defaultTheme(true) }
+    let size = term.size().unwrapOr(term.Size{cols: 80, rows: 24})
+    let env = Env{size: size, colors: colors, theme: theme}
+    var prog = init(&env)
+    task.watchSignals(&[task.SIGTERM, task.SIGHUP])
+    var scr = tui.newScreen(size.cols, size.rows)
+    let sh = task.shared(Inbox[M]{events: [], waiter: None})
+    let tx = Sender[M]{sh: sh.share()}
+    var fx = LoopEffects[M]{quit: false, exitText: "", redraw: false, shownTitle: "",
+        keyed: newFastMap(), keyGen: newFastMap(), streams: newFastMap()}
+
+    task.scope(fn(s: mut &task.Scope) {
+        let reader = s.start(readLoop[M], ReaderJob{rd: replace(mut &rd, term.newReader()), sh: sh.share()})
+        let resizer = s.start(resizeLoop[M], sh.share())
+        let signals = s.start(sigLoop[M], sh.share())
+        var dirty = true
+        var lastDraw = 0
+        var drawAt = 0
+
+        let initCmd = prog.update(Event.Init)
+        fx.apply(initCmd, mut &s, &tx)
+
+        while !fx.quit {
+            let now = nowMs()
+            if dirty && now >= drawAt {
+                prog.draw(mut &scr)
+                if len(dumpPath) > 0 { let _w = io.write(&dumpPath, &scr.dumpText()) }
+                term.write(scr.renderUnblanked())
+                dirty = false
+                lastDraw = now
+                drawAt = 0
+            }
+            var events: []Envelope[M] = []
+            var pending: Option[task.Future[int]] = None
+            sh.with(fn(b: mut &Inbox[M]) {
+                events = replace(mut &b.events, [])
+                if len(events) == 0 {
+                    let task.Handoff{promise: p, future: f} = task.promise[int]()
+                    b.waiter = Some(p)
+                    pending = Some(f)
+                }
+            })
+            match replace(mut &pending, None) {
+                Some(f) {
+                    let tNow = nowMs()
+                    var wait = prog.nextWake(tNow)
+                    if dirty && drawAt > tNow {
+                        let dw = drawAt - tNow
+                        if wait < 0 || dw < wait { wait = dw }
+                    }
+                    let woken = if wait < 0 { f.wait().isOk() } else { f.waitFor(wait).isOk() }
+                    if !woken {
+                        fx.redraw = false
+                        let tCmd = prog.update(Event.Tick(nowMs()))
+                        fx.apply(tCmd, mut &s, &tx)
+                        dirty = true
+                        drawAt = 0
+                    }
+                    continue
+                }
+                None {}
+            }
+            var immediate = false
+            for e in move(events) {
+                if fx.quit { break }
+                match e {
+                    Envelope.In(input) {
+                        if isRedraw(&input) { scr.redrawAll() }
+                        let c = prog.update(Event.Input(input))
+                        fx.apply(c, mut &s, &tx)
+                        immediate = true
+                    }
+                    Envelope.Resize(z) {
+                        scr.resize(z.cols, z.rows)
+                        let c = prog.update(Event.Resize(z))
+                        fx.apply(c, mut &s, &tx)
+                        immediate = true
+                    }
+                    Envelope.Close {
+                        let c = prog.update(Event.Close)
+                        fx.apply(c, mut &s, &tx)
+                        immediate = true
+                    }
+                    Envelope.App(msg, urgent) {
+                        fx.redraw = false
+                        let c = prog.update(Event.Msg(msg))
+                        fx.apply(c, mut &s, &tx)
+                        if urgent || fx.redraw { immediate = true }
+                    }
+                    Envelope.Keyed(key, gen, msg) {
+                        if fx.keyGen.getOr(&key, 0) == gen {
+                            let _old = fx.keyed.remove(&key)
+                            let c = prog.update(Event.Msg(msg))
+                            fx.apply(c, mut &s, &tx)
+                            immediate = true
+                        }
+                    }
+                }
+            }
+            dirty = true
+            if immediate {
+                drawAt = 0
+            } else if drawAt == 0 {
+                drawAt = lastDraw + (if opts.frameMs > 0 { opts.frameMs } else { 1 })
+            }
+        }
+        fx.streams = newFastMap()
+        fx.keyed = newFastMap()
+        let _stop = [reader, resizer, signals]
+    })
+
+    term.write(term.RESET_MODES)
+    raw.restore()
+    return Ok(fx.exitText)
+}
+
+// ---------------------------------------------------------------- Modal stack
+
+// Outcome of a Modal handling an input or async message.
+pub type ModalAction[M] = closed {
+    Keep
+    Close
+    Emit(M)
+    CloseEmit(M)
+    Replace(box Modal[M])
+    ReplaceEmit { modal: box Modal[M]; msg: M }
+    Push(box Modal[M])
+}
+
+// A modal overlay drawn over the screen and routed input before the base UI.
+pub type Modal[M] = interface {
+    fn (mut &Self) onInput(input: &term.Input, area: tui.Rect): ModalAction[M]
+    fn (mut &Self) onMsg(msg: &M): ModalAction[M]
+    fn (mut &Self) draw(scr: mut &tui.Screen, th: &tui.Theme, tick: int)
+}
+
+// A LIFO stack of active modals.
+pub type ModalStack[M] = record {
+    stack: []box Modal[M]
+}
+
+pub fn newModalStack[M](): ModalStack[M] { return ModalStack{stack: []} }
+
+pub fn (s: &ModalStack[M]) isEmpty(): bool { return len(s.stack) == 0 }
+
+pub fn (s: &ModalStack[M]) count(): int { return len(s.stack) }
+
+pub fn (s: mut &ModalStack[M]) push(m: box Modal[M]) { append(mut &s.stack, m) }
+
+pub fn (s: mut &ModalStack[M]) pop() {
+    if len(s.stack) > 0 { let _d = pop(mut &s.stack) }
+}
+
+pub fn (s: mut &ModalStack[M]) replace(m: box Modal[M]) {
+    if len(s.stack) > 0 { let _d = pop(mut &s.stack) }
+    append(mut &s.stack, m)
+}
+
+pub fn (s: mut &ModalStack[M]) clear() { s.stack = [] }
+
+fn (s: mut &ModalStack[M]) apply(act: ModalAction[M]): []M {
+    var out: []M = []
+    match act {
+        ModalAction.Keep {}
+        ModalAction.Close { s.pop() }
+        ModalAction.Emit(m) { append(mut &out, m) }
+        ModalAction.CloseEmit(m) {
+            s.pop()
+            append(mut &out, m)
+        }
+        ModalAction.Replace(m) { s.replace(m) }
+        ModalAction.ReplaceEmit(modal, msg) {
+            s.replace(modal)
+            append(mut &out, msg)
+        }
+        ModalAction.Push(m) { s.push(m) }
+    }
+    return out
+}
+
+// Routes input to the top modal and returns any emitted app messages.
+pub fn (s: mut &ModalStack[M]) onInput(input: &term.Input, area: tui.Rect): []M {
+    let n = len(s.stack)
+    if n == 0 { return [] }
+    let act = s.stack[n - 1].onInput(input, area)
+    return s.apply(act)
+}
+
+// Forwards an app message to the top modal and returns any emitted app messages.
+pub fn (s: mut &ModalStack[M]) onMsg(msg: &M): []M {
+    let n = len(s.stack)
+    if n == 0 { return [] }
+    let act = s.stack[n - 1].onMsg(msg)
+    return s.apply(act)
+}
+
+pub fn (s: mut &ModalStack[M]) draw(scr: mut &tui.Screen, th: &tui.Theme, tick: int) {
+    let n = len(s.stack)
+    if n == 0 { return }
+    s.stack[n - 1].draw(scr, th, tick)
+}
+
+// ---------------------------------------------------------------- built-in modals
+
+// A standard Select + Dialog modal that emits app messages via callbacks.
+pub type SelectModal[M] = record {
+    pub select: w.Select
+    pub dialog: w.Dialog
+    pub maxRows: int
+    pub closeOnBackdrop: bool
+    pub onChoose: box fn(&str): ModalAction[M]
+    pub onMove: Option[box fn(&str): M]
+    pub onAction: Option[box fn(&str, &str): ModalAction[M]]
+    pub onCancel: Option[box fn(): M]
+    pub onKey: Option[box fn(&term.Key): Option[ModalAction[M]]]
+}
+
+pub fn newSelectModal[M](sel: w.Select, dlg: w.Dialog, onChoose: box fn(&str): ModalAction[M]): SelectModal[M] {
+    return SelectModal[M]{select: sel, dialog: dlg, maxRows: 12, closeOnBackdrop: true,
+        onChoose: onChoose, onMove: None, onAction: None, onCancel: None, onKey: None}
+}
+
+pub fn (m: mut &SelectModal[M]) onInput(input: &term.Input, area: tui.Rect): ModalAction[M] {
+    match input {
+        term.Input.Press(k) {
+            match &m.onKey {
+                Some(f) {
+                    match f(&k) {
+                        Some(act) { return act }
+                        None {}
+                    }
+                }
+                None {}
+            }
+        }
+        term.Input.Mouse(ms) {
+            if m.closeOnBackdrop && ms.kind == term.MouseKind.Press {
+                let hit = m.dialog.hit(area, m.select.height(m.maxRows), ms.x, ms.y)
+                if hit == w.Hit.Backdrop || hit == w.Hit.Close {
+                    return match &m.onCancel {
+                        Some(f) { ModalAction.CloseEmit(f()) }
+                        None { ModalAction.Close }
+                    }
+                }
+            }
+        }
+        else {}
+    }
+    return match m.select.update(input) {
+        w.SelectEvent.Closed {
+            match &m.onCancel {
+                Some(f) { ModalAction.CloseEmit(f()) }
+                None { ModalAction.Close }
+            }
+        }
+        w.SelectEvent.Moved(v) {
+            match &m.onMove {
+                Some(f) { ModalAction.Emit(f(&v)) }
+                None { ModalAction.Keep }
+            }
+        }
+        w.SelectEvent.Chosen(v) { m.onChoose(&v) }
+        w.SelectEvent.Action(cmd, v) {
+            match &m.onAction {
+                Some(f) { f(&cmd, &v) }
+                None { ModalAction.Keep }
+            }
+        }
+        else { ModalAction.Keep }
+    }
+}
+
+pub fn (m: mut &SelectModal[M]) onMsg(_msg: &M): ModalAction[M] { return ModalAction.Keep }
+
+pub fn (m: mut &SelectModal[M]) draw(scr: mut &tui.Screen, th: &tui.Theme, _tick: int) {
+    let bodyH = m.select.height(m.maxRows)
+    let body = m.dialog.draw(scr, th, bodyH)
+    m.select.draw(scr, body, th, th.solidBg(th.backgroundPanel))
+}
+
+// A scrollable TextView + Dialog modal for logs, prompts, and long notes.
+pub type TextViewModal[M] = record {
+    pub view: w.TextView
+    pub dialog: w.Dialog
+    pub maxRows: int
+    pub closeOnBackdrop: bool
+}
+
+pub fn newTextViewModal[M](view: w.TextView, dlg: w.Dialog): TextViewModal[M] {
+    return TextViewModal[M]{view: view, dialog: dlg, maxRows: 18, closeOnBackdrop: true}
+}
+
+fn (m: mut &TextViewModal[M]) bodyH(area: tui.Rect): int {
+    let f = m.dialog.frame(area, 1)
+    let w = if f.w > 6 { f.w - 6 } else { 4 }
+    var cap = area.h - 8
+    if cap < 4 { cap = 4 }
+    if cap > m.maxRows { cap = m.maxRows }
+    return m.view.height(cap, w)
+}
+
+pub fn (m: mut &TextViewModal[M]) onInput(input: &term.Input, area: tui.Rect): ModalAction[M] {
+    match input {
+        term.Input.Mouse(ms) {
+            if m.closeOnBackdrop && ms.kind == term.MouseKind.Press {
+                let hit = m.dialog.hit(area, m.bodyH(area), ms.x, ms.y)
+                if hit == w.Hit.Backdrop || hit == w.Hit.Close { return ModalAction.Close }
+            }
+        }
+        else {}
+    }
+    return match m.view.update(input) {
+        w.TextViewEvent.Closed { ModalAction.Close }
+        else { ModalAction.Keep }
+    }
+}
+
+pub fn (m: mut &TextViewModal[M]) onMsg(_msg: &M): ModalAction[M] { return ModalAction.Keep }
+
+pub fn (m: mut &TextViewModal[M]) draw(scr: mut &tui.Screen, th: &tui.Theme, _tick: int) {
+    let h = m.bodyH(scr.area())
+    let body = m.dialog.draw(scr, th, h)
+    m.view.draw(scr, body, th, th.solidBg(th.backgroundPanel))
+}
