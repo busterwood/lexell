@@ -247,6 +247,7 @@ See the [database streaming design](lexell/design/db-streaming.md) for an exampl
 | [Programs and examples](lexell/cmd/README.md) | How to build and run the programs, with supported behaviour and test instructions. |
 | [Database streaming](lexell/design/db-streaming.md) | How typed row mapping and bounded batches work. |
 | [Concurrency](lexell/design/concurrency.md) | Tasks, the event loop and worker processes. |
+| [Pure-Lexell TLS & cryptography](lexell/design/crypto-tls.md) | Provenance (Go 1.27 / MIT Fiat-Crypto / BearSSL GHASH), RFC/Go/OpenSSL test & interop coverage, and security caveats. |
 | [LexDB](LEXDB.md), [documentation](lexell/docs/lexdb/README.md), and [performance](lexell/docs/lexdb/performance.md) | Introduction, shared-nothing design, benchmarks, materialized views, skipping indexes, and SQL references for all three doors. |
 | [lxa](LXA.md) and its [design](lexell/design/lxa.md) | The terminal coding agent: features, memory measurements, and how it is built and tested. |
 | [Lexell performance](PERFORMANCE.md) and [native versus C](lexell/design/native-vs-c.md) | Language, library, HTTP server, and CLI measurements, caveats, and the two backends. |
@@ -255,7 +256,7 @@ See the [database streaming design](lexell/design/db-streaming.md) for an exampl
 
 ## Status and feedback
 
-The specification is a draft. Record the commit you build from if you want to reproduce an example later. The compiler finds the standard library in the source tree. Some library features use system libraries, including OpenSSL for TLS and crypto, `libz` and `libzstd` for compression, and `libsqlite3` for SQLite.
+The specification is a draft. Record the commit you build from if you want to reproduce an example later. The compiler finds the standard library in the source tree. TLS and cryptography are implemented in pure Lexell with no OpenSSL runtime dependency (see [provenance, test coverage, and security caveats](lexell/design/crypto-tls.md)); some other library features use system libraries, including `libz` and `libzstd` for compression, and `libsqlite3` for SQLite.
 
 If you try Lexell, I’d like to know what you built and where you got stuck. For a bug, include the commit, your platform, a small reproducer and the output you expected. For a library or documentation gap, an example of what you were trying to do is a good place to start.
 

@@ -36,9 +36,10 @@ What the runtime covers, in Win32 terms: files and directories through `CreateFi
 `FindFirstFileW` (written out in `getdents64`'s layout, which `lib/fs.lxl` parses); sockets
 through Winsock with `select` as the wait; tasks and their pool through `CreateThread`,
 `TlsAlloc` and a semaphore; the console for input and output; and Ctrl-C and Ctrl-Break through
-`SetConsoleCtrlHandler`. zlib, zstd, SQLite and OpenSSL are not linked: `rt_win.c` resolves each
+`SetConsoleCtrlHandler`. zlib, zstd and SQLite are not linked: `rt_win.c` resolves each
 on first use with `LoadLibraryA`/`GetProcAddress`, so a program that never needs one never loads
-it, and one that needs a missing DLL gets an error, not a crash.
+it, and one that needs a missing DLL gets an error, not a crash. TLS and cryptography are pure
+Lexell (no OpenSSL DLLs needed at run time).
 
 ## 2. How to run it
 
@@ -52,7 +53,7 @@ From the repository root (`lexell-win64`):
     python3 lexell/tools/win64check.py -j 8 [filters]   # lexell/tests/run as Windows programs
     python3 lexell/tests/run_win.py -j 4 [filters]      # lexell/lib/tests/run as Windows programs
 
-    lexell/tools/win64_dlls.sh                      # cross-build zlib, zstd, SQLite and OpenSSL into the Wine prefix
+    lexell/tools/win64_dlls.sh                      # cross-build zlib, zstd, SQLite (and optional openssl.exe for TLS interop tests) into the Wine prefix
 
 `win64check.py` builds every test of `lexell/tests/run` with `--target win64` and runs it under
 Wine, comparing stdout, stderr and the exit status with the test's directives, as
@@ -176,11 +177,11 @@ silent skip: each is a test that runs and fails, or says `// posix:` with its re
    size and answers `Z_VERSION_ERROR`, so every compression path fails (`csv_basic`,
    `zlib_basic`, `http_compress_handlers`); decompression would read the wrong fields. The
    runtime could export the size and the offsets per target; it does not yet.
-7. **TLS without the DLLs.** HTTPS needs `libssl-3-x64.dll` and `libcrypto-3-x64.dll` (and
-   `openssl.exe` for the tests that make certificates) in Wine's `system32`; without them the
-   tests say `// needs: ssl` and are skipped, and a program gets an error from the first call.
-   With them, four `tls_*` tests and `quic_tls_handshake` still fail on something else (the
-   known-fail file has them; the cause is not isolated).
+7. **TLS test PKI tooling.** Runtime TLS/HTTPS and cryptography are pure Lexell and require no
+   OpenSSL DLLs (the Windows `ROOT` certificate store is read via `crypt32.dll`). The
+   `// needs: ssl` tests still invoke `openssl.exe` at test time to generate ephemeral PKIs or
+   run `openssl s_server`, so they are skipped unless `openssl.exe` is in Wine's `system32`
+   (`win64_dlls.sh openssl`).
 8. **Live services.** The `_live` tests (PostgreSQL, ODBC, a running database) are not run, as
    on Linux. The `pgwire_*` and `sqlserver_fake_*` tests that fake a server over a socket fail
    for a different reason, also unisolated.
@@ -191,8 +192,8 @@ Everything above was measured under Wine. The places where a real Windows might 
 
 - **The console.** Console input, `SetConsoleMode`, the code page and Ctrl-C delivery are
   Wine's implementation of them; a real console, and a windowed one, are not covered.
-- **Wine's loader.** `LoadLibraryA("sqlite3.dll")` and the OpenSSL names are searched in Wine's
-  prefix; a Windows installation's DLL search order (the application directory, `system32`,
+- **Wine's loader.** `LoadLibraryA("sqlite3.dll")`, `zlib1.dll`, and `zstd.dll` are searched in
+  Wine's prefix; a Windows installation's DLL search order (the application directory, `system32`,
   the PATH) is different in detail.
 - **The Win32 error codes** the runtime maps to errno are the same numbers, but which call
   returns which code can differ (a sharing violation where Wine gives success, say).

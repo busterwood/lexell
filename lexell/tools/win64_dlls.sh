@@ -6,8 +6,9 @@
 #
 #   lexell/tools/win64_dlls.sh [zlib|sqlite3|zstd|openssl ...]
 #
-# ssl, crypto and z are checked by lexell/tests/run_win.py's `// needs:` rule; a test whose
-# DLL is missing says so and is skipped.
+# ssl (test-time openssl.exe for PKI/interop), sqlite3, z and zstd are checked by
+# lexell/tests/run_win.py's `// needs:` rule; a test whose dependency is missing is skipped.
+# Runtime TLS and crypto are pure Lexell and need no OpenSSL DLLs.
 set -eu
 src=${WIN64_DLLS_SRC:-$HOME/win64-dlls/src}
 dest=${WIN64_DLLS_DEST:-$HOME/.wine/drive_c/windows/system32}
@@ -37,7 +38,8 @@ zstd)
     cp zstd-1.5.6/zstd.dll "$dest/"
     ;;
 openssl)
-    # the DLLs and also openssl.exe: the tls tests make their certificates by running it
+    # openssl.exe (plus its runtime DLLs) for `// needs: ssl` tests that generate PKIs or run s_server
+    # (Lexell's own TLS/crypto stack is pure Lexell and does not load libssl/libcrypto)
     [ -d openssl-3.3.2 ] || { curl -sfL -o openssl-3.3.2.tar.gz https://github.com/openssl/openssl/releases/download/openssl-3.3.2/openssl-3.3.2.tar.gz; tar xf openssl-3.3.2.tar.gz; }
     (cd openssl-3.3.2 && perl Configure mingw64 --cross-compile-prefix=x86_64-w64-mingw32- \
         no-tests no-docs no-asm no-apps --prefix="$src/../ssl" >/dev/null &&

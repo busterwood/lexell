@@ -5,6 +5,12 @@ Status: built (2026-11-05) as `lib/tls.lxl`, with https in `lib/http.lxl`
 It is the prerequisite for a TDS (SQL Server) client written in Lexell, whose
 encryption is TLS carried inside TDS's own packets during login.
 
+> **Update (2026-12-07):** The OpenSSL 3 FFI backend described below has been
+> replaced by a pure-Lexell TLS 1.2/1.3, QUIC-TLS, X.509/ASN.1, and
+> cryptography stack keeping the same public `tls` API. See
+> [design/crypto-tls.md](crypto-tls.md) for provenance, test/interop coverage,
+> and security caveats.
+
 ## 1. What it is
 
 TLS 1.2 and 1.3 through the system's OpenSSL 3 (3.0.13 here), called by

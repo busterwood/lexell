@@ -29,10 +29,9 @@ sys.path.insert(0, HERE)
 import run as lxlrun  # noqa: E402
 import win64check as w  # noqa: E402
 
-# what the runtime loads by name, per `// needs:` tag (see native/rt_win.c)
+# what the runtime loads by name (or test tooling invokes), per `// needs:` tag (see native/rt_win.c)
 DLLS = {
-    'ssl': ('libssl-3-x64.dll', 'libssl-3.dll', 'libssl-1_1-x64.dll'),
-    'crypto': ('libcrypto-3-x64.dll', 'libcrypto-3.dll', 'libcrypto-1_1-x64.dll'),
+    'ssl': ('openssl.exe',),  # runtime TLS/crypto are pure Lexell; `// needs: ssl` tests spawn openssl CLI
     'sqlite3': ('sqlite3.dll', 'winsqlite3.dll'),
     'z': ('zlib1.dll', 'zlib.dll'),
     'zstd': ('zstd.dll', 'libzstd.dll'),
