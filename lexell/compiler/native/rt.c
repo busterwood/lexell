@@ -1092,6 +1092,219 @@ uint32_t lxllib_hash_crc32c(const void* p, i64 n, uint32_t crc) {
     return ~c32;
 }
 
+static int rt_has_shani(void) {
+    static int cached = 0;
+    if (cached) return cached > 0;
+    uint32_t eax, ebx, ecx, edx;
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0), "c"(0));
+    if (eax < 7) { cached = -1; return 0; }
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
+    if ((ecx & ((1u << 9) | (1u << 19))) != ((1u << 9) | (1u << 19))) { cached = -1; return 0; }
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7), "c"(0));
+    cached = (ebx & (1u << 29)) ? 1 : -1;
+    return cached > 0;
+}
+
+typedef int rt_v4si __attribute__((vector_size(16)));
+typedef long long rt_v2di __attribute__((vector_size(16)));
+typedef char rt_v16qi __attribute__((vector_size(16)));
+static inline rt_v4si rt_loadu128(const void* p) { rt_v4si v; __builtin_memcpy(&v, p, 16); return v; }
+static inline void rt_storeu128(void* p, rt_v4si v) { __builtin_memcpy(p, &v, 16); }
+
+__attribute__((target("sha,sse4.1,ssse3")))
+int64_t lxllib_sha256_blocks(uint32_t* state, const uint8_t* data, int64_t nblocks) {
+    if (!rt_has_shani()) return 0;
+    if (nblocks <= 0) return 1;
+    static const uint32_t k[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+        0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+        0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+        0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+        0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+        0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+        0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+        0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+        0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+    };
+    const rt_v16qi shuf_mask = {3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12};
+    rt_v4si s0 = rt_loadu128(state);
+    rt_v4si s1 = rt_loadu128(state + 4);
+    rt_v4si state0 = __builtin_shufflevector(s0, s1, 5, 4, 1, 0);
+    rt_v4si state1 = __builtin_shufflevector(s0, s1, 7, 6, 3, 2);
+
+    for (int64_t b = 0; b < nblocks; b++) {
+        rt_v4si abef = state0;
+        rt_v4si cdgh = state1;
+
+        rt_v4si msg0 = (rt_v4si)__builtin_ia32_pshufb128((rt_v16qi)rt_loadu128(data), shuf_mask);
+        rt_v4si msg = msg0 + rt_loadu128(k + 0);
+        state1 = __builtin_ia32_sha256rnds2(state1, state0, msg);
+        msg = __builtin_ia32_pshufd(msg, 0x0E);
+        state0 = __builtin_ia32_sha256rnds2(state0, state1, msg);
+
+        rt_v4si msg1 = (rt_v4si)__builtin_ia32_pshufb128((rt_v16qi)rt_loadu128(data + 16), shuf_mask);
+        msg = msg1 + rt_loadu128(k + 4);
+        state1 = __builtin_ia32_sha256rnds2(state1, state0, msg);
+        msg = __builtin_ia32_pshufd(msg, 0x0E);
+        state0 = __builtin_ia32_sha256rnds2(state0, state1, msg);
+        msg0 = __builtin_ia32_sha256msg1(msg0, msg1);
+
+        rt_v4si msg2 = (rt_v4si)__builtin_ia32_pshufb128((rt_v16qi)rt_loadu128(data + 32), shuf_mask);
+        msg = msg2 + rt_loadu128(k + 8);
+        state1 = __builtin_ia32_sha256rnds2(state1, state0, msg);
+        msg = __builtin_ia32_pshufd(msg, 0x0E);
+        state0 = __builtin_ia32_sha256rnds2(state0, state1, msg);
+        msg1 = __builtin_ia32_sha256msg1(msg1, msg2);
+
+        rt_v4si msg3 = (rt_v4si)__builtin_ia32_pshufb128((rt_v16qi)rt_loadu128(data + 48), shuf_mask);
+        msg = msg3 + rt_loadu128(k + 12);
+        state1 = __builtin_ia32_sha256rnds2(state1, state0, msg);
+        msg = __builtin_ia32_pshufd(msg, 0x0E);
+        state0 = __builtin_ia32_sha256rnds2(state0, state1, msg);
+        msg0 = msg0 + (rt_v4si)__builtin_ia32_palignr128((rt_v2di)msg3, (rt_v2di)msg2, 32);
+        msg0 = __builtin_ia32_sha256msg2(msg0, msg3);
+        msg2 = __builtin_ia32_sha256msg1(msg2, msg3);
+
+        for (int r = 16; r < 64; r += 16) {
+            msg = msg0 + rt_loadu128(k + r);
+            state1 = __builtin_ia32_sha256rnds2(state1, state0, msg);
+            msg = __builtin_ia32_pshufd(msg, 0x0E);
+            state0 = __builtin_ia32_sha256rnds2(state0, state1, msg);
+            msg1 = msg1 + (rt_v4si)__builtin_ia32_palignr128((rt_v2di)msg0, (rt_v2di)msg3, 32);
+            msg1 = __builtin_ia32_sha256msg2(msg1, msg0);
+            msg3 = __builtin_ia32_sha256msg1(msg3, msg0);
+
+            msg = msg1 + rt_loadu128(k + r + 4);
+            state1 = __builtin_ia32_sha256rnds2(state1, state0, msg);
+            msg = __builtin_ia32_pshufd(msg, 0x0E);
+            state0 = __builtin_ia32_sha256rnds2(state0, state1, msg);
+            msg2 = msg2 + (rt_v4si)__builtin_ia32_palignr128((rt_v2di)msg1, (rt_v2di)msg0, 32);
+            msg2 = __builtin_ia32_sha256msg2(msg2, msg1);
+            if (r + 16 < 64) msg0 = __builtin_ia32_sha256msg1(msg0, msg1);
+
+            msg = msg2 + rt_loadu128(k + r + 8);
+            state1 = __builtin_ia32_sha256rnds2(state1, state0, msg);
+            msg = __builtin_ia32_pshufd(msg, 0x0E);
+            state0 = __builtin_ia32_sha256rnds2(state0, state1, msg);
+            msg3 = msg3 + (rt_v4si)__builtin_ia32_palignr128((rt_v2di)msg2, (rt_v2di)msg1, 32);
+            msg3 = __builtin_ia32_sha256msg2(msg3, msg2);
+            if (r + 16 < 64) msg1 = __builtin_ia32_sha256msg1(msg1, msg2);
+
+            msg = msg3 + rt_loadu128(k + r + 12);
+            state1 = __builtin_ia32_sha256rnds2(state1, state0, msg);
+            msg = __builtin_ia32_pshufd(msg, 0x0E);
+            state0 = __builtin_ia32_sha256rnds2(state0, state1, msg);
+            if (r + 16 < 64) {
+                msg0 = msg0 + (rt_v4si)__builtin_ia32_palignr128((rt_v2di)msg3, (rt_v2di)msg2, 32);
+                msg0 = __builtin_ia32_sha256msg2(msg0, msg3);
+                msg2 = __builtin_ia32_sha256msg1(msg2, msg3);
+            }
+        }
+        state0 += abef;
+        state1 += cdgh;
+        data += 64;
+    }
+
+    s0 = __builtin_shufflevector(state0, state1, 3, 2, 7, 6);
+    s1 = __builtin_shufflevector(state0, state1, 1, 0, 5, 4);
+    rt_storeu128(state, s0);
+    rt_storeu128(state + 4, s1);
+    return 1;
+}
+
+__attribute__((target("sha,sse4.1,ssse3")))
+int64_t lxllib_sha1_blocks(uint32_t* state, const uint8_t* data, int64_t nblocks) {
+    if (!rt_has_shani()) return 0;
+    if (nblocks <= 0) return 1;
+    const rt_v16qi shuf_mask = {15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0};
+    rt_v4si abcd = __builtin_ia32_pshufd(rt_loadu128(state), 0x1B);
+    rt_v4si e0 = {0, 0, 0, (int)state[4]};
+
+    for (int64_t b = 0; b < nblocks; b++) {
+        rt_v4si abcd_save = abcd;
+        rt_v4si e0_save = e0;
+
+        rt_v4si msg0 = (rt_v4si)__builtin_ia32_pshufb128((rt_v16qi)rt_loadu128(data), shuf_mask);
+        rt_v4si e1 = e0 + msg0;
+        e0 = abcd;
+        abcd = __builtin_ia32_sha1rnds4(abcd, e1, 0);
+
+        rt_v4si msg1 = (rt_v4si)__builtin_ia32_pshufb128((rt_v16qi)rt_loadu128(data + 16), shuf_mask);
+        e1 = __builtin_ia32_sha1nexte(e0, msg1);
+        e0 = abcd;
+        abcd = __builtin_ia32_sha1rnds4(abcd, e1, 0);
+        msg0 = __builtin_ia32_sha1msg1(msg0, msg1);
+
+        rt_v4si msg2 = (rt_v4si)__builtin_ia32_pshufb128((rt_v16qi)rt_loadu128(data + 32), shuf_mask);
+        e1 = __builtin_ia32_sha1nexte(e0, msg2);
+        e0 = abcd;
+        abcd = __builtin_ia32_sha1rnds4(abcd, e1, 0);
+        msg0 ^= msg2;
+        msg1 = __builtin_ia32_sha1msg1(msg1, msg2);
+
+        rt_v4si msg3 = (rt_v4si)__builtin_ia32_pshufb128((rt_v16qi)rt_loadu128(data + 48), shuf_mask);
+        e1 = __builtin_ia32_sha1nexte(e0, msg3);
+        e0 = abcd;
+        msg0 = __builtin_ia32_sha1msg2(msg0, msg3);
+        abcd = __builtin_ia32_sha1rnds4(abcd, e1, 0);
+        msg1 ^= msg3;
+        msg2 = __builtin_ia32_sha1msg1(msg2, msg3);
+
+        #define RT_S1_ROUND(fn, mA, mB, mC, mD) \
+            e1 = __builtin_ia32_sha1nexte(e0, mA); \
+            e0 = abcd; \
+            mB = __builtin_ia32_sha1msg2(mB, mA); \
+            abcd = __builtin_ia32_sha1rnds4(abcd, e1, fn); \
+            mC ^= mA; \
+            mD = __builtin_ia32_sha1msg1(mD, mA);
+
+        RT_S1_ROUND(0, msg0, msg1, msg2, msg3)
+        RT_S1_ROUND(1, msg1, msg2, msg3, msg0)
+        RT_S1_ROUND(1, msg2, msg3, msg0, msg1)
+        RT_S1_ROUND(1, msg3, msg0, msg1, msg2)
+        RT_S1_ROUND(1, msg0, msg1, msg2, msg3)
+        RT_S1_ROUND(1, msg1, msg2, msg3, msg0)
+        RT_S1_ROUND(2, msg2, msg3, msg0, msg1)
+        RT_S1_ROUND(2, msg3, msg0, msg1, msg2)
+        RT_S1_ROUND(2, msg0, msg1, msg2, msg3)
+        RT_S1_ROUND(2, msg1, msg2, msg3, msg0)
+        RT_S1_ROUND(2, msg2, msg3, msg0, msg1)
+        RT_S1_ROUND(3, msg3, msg0, msg1, msg2)
+        RT_S1_ROUND(3, msg0, msg1, msg2, msg3)
+        #undef RT_S1_ROUND
+
+        e1 = __builtin_ia32_sha1nexte(e0, msg1);
+        e0 = abcd;
+        msg2 = __builtin_ia32_sha1msg2(msg2, msg1);
+        abcd = __builtin_ia32_sha1rnds4(abcd, e1, 3);
+        msg3 ^= msg1;
+
+        e1 = __builtin_ia32_sha1nexte(e0, msg2);
+        e0 = abcd;
+        msg3 = __builtin_ia32_sha1msg2(msg3, msg2);
+        abcd = __builtin_ia32_sha1rnds4(abcd, e1, 3);
+
+        e1 = __builtin_ia32_sha1nexte(e0, msg3);
+        e0 = abcd;
+        abcd = __builtin_ia32_sha1rnds4(abcd, e1, 3);
+
+        e0 = __builtin_ia32_sha1nexte(e0, e0_save);
+        abcd += abcd_save;
+        data += 64;
+    }
+
+    rt_storeu128(state, __builtin_ia32_pshufd(abcd, 0x1B));
+    state[4] = (uint32_t)e0[3];
+    return 1;
+}
+
 /* clock_gettime(which): through the vDSO when rt_init found it, else the system call */
 static void rt_clock(int which, rt_ts* t) {
     if (rt_vdso_cg && rt_vdso_cg(which, t) == 0) return;
