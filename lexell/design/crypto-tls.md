@@ -31,7 +31,7 @@ No cryptographic math was invented from scratch. The field arithmetic, curve gro
 | `lib/crypto_ecc.lxl` | 1,838 | X25519 (RFC 7748), Ed25519 (RFC 8032), NIST P-256 / P-384 / P-521 ECDH & ECDSA | Ported from Go 1.27's `crypto/internal/fips140/{edwards25519,nistec,ecdsa}` and `crypto/ecdh`. Complete addition formulas, canonical point/scalar checks, hedged HMAC-SHA512 + HKDF-SHA512 + 32-byte CSPRNG ECDSA nonces (`hedgedNonce`). |
 | `lib/crypto_pq.lxl` | 1,261 | FIPS 202 (SHA3-256/384/512, SHAKE128/256) and FIPS 203 (ML-KEM-768, ML-KEM-1024) | Ported from Go 1.27's `crypto/internal/fips140/{sha3,mlkem}`. Constant-time Barrett reduction, NTT/inverse-NTT, strict encapsulation-key modulus checks (`< 3329`), and constant-time FO implicit rejection. |
 | `lib/crypto_rsa.lxl` | 833 | Fixed-width constant-time modular arithmetic (`bigmod`), RSA PKCS#1 v1.5 & RSA-PSS (RFC 8017) | Ported from Go 1.27's `crypto/internal/fips140/{bigmod,rsa}`. Fixed-window Montgomery `expMod`, CRT signing with Bellcore fault-injection verification (`m^e == c mod N`). |
-| `lib/crypto_sym.lxl` | 900 | AES-128/192/256 (ECB/CBC), AES-GCM (SP 800-38D), ChaCha20, Poly1305, ChaCha20-Poly1305 (RFC 8439) | AES per FIPS 197; **AES-GCM GHASH** ported from Go's `crypto/internal/fips140/aes/gcm` using **Thomas Pornin's constant-time 32-bit masked carryless multiply** (BearSSL); ChaCha20-Poly1305 ported from Go's `chacha20`/`poly1305`. |
+| `lib/crypto_sym.lxl` | 953 | AES-128/192/256 (ECB/CBC), AES-GCM (SP 800-38D), ChaCha20, Poly1305, ChaCha20-Poly1305 (RFC 8439) | AES per FIPS 197 with CPUID-guarded x86 AES-NI + PCLMULQDQ (4-way CTR, 8-way Karatsuba GHASH) in runtime and pure-Lexell fallback using **Thomas Pornin's constant-time 32-bit masked GHASH** (BearSSL / Go `fips140/aes/gcm`); ChaCha20-Poly1305 ported from Go. |
 | `lib/crypto_hash.lxl` | 711 | MD5, SHA-1, SHA-256, SHA-384, SHA-512, streaming `Hasher`, HMAC, HKDF, TLS 1.3 `HKDF-Expand-Label`, PBKDF2, `constantTimeEq` | FIPS 180-4, RFC 1321, RFC 2104, RFC 5869, RFC 8018, RFC 8446 §7.1. Optional CPUID-guarded x86 SHA-NI block compression in runtime with pure-Lexell fallback. |
 | `lib/crypto.lxl` | 561 | High-level public crypto facade (`sha*`, `hmac*`, `hkdf*`, `pbkdf2*`, AEAD, Ed25519, X25519, ECDSA P-256, hex/base64, CSPRNG) | Preserves the existing Lexell `crypto` API over the pure-Lexell modules above. |
 | `lib/asn1.lxl` | 670 | Strict ASN.1 DER reader/writer and PEM codec | Inspired by Go's `encoding/asn1`, `encoding/pem`, and `cryptobyte`. Rejects indefinite lengths, non-minimal lengths, non-canonical integers, invalid BIT STRING padding, and trailing garbage. |
@@ -45,12 +45,13 @@ See [NOTICE](../../NOTICE) for upstream BSD-3-Clause / MIT attribution notices.
 
 ### 2.2 The Minimal OS and CPU Boundary
 
-Zero OpenSSL symbols are linked or loaded anywhere in the compiler or runtime. The entire crypto/TLS stack crosses into C (`compiler/native/rt.c`, `compiler/native/rt_win.c`, `compiler/rt.lxl`) at exactly three narrow functions:
+Zero OpenSSL symbols are linked or loaded anywhere in the compiler or runtime. The entire crypto/TLS stack crosses into C (`compiler/native/rt.c`, `compiler/native/rt_win.c`, `compiler/rt.lxl`) at four narrow helper groups:
 
 | Runtime helper | Linux implementation | Windows implementation | Purpose |
 |---|---|---|---|
 | `lxllib_random` | `getrandom(2)` in an `EINTR`-retrying loop | `SystemFunction036` (`RtlGenRandom`) | OS CSPRNG for keys, nonces, salts, and TLS randoms |
 | `lxllib_sha256_blocks`, `lxllib_sha1_blocks` | CPUID-guarded x86 SHA-NI (`sha,sse4.1,ssse3`); returns `0` to fall back to pure Lexell | Same | Hardware SHA-1/SHA-256 block acceleration |
+| `lxllib_has_aesni`, `lxllib_aes_init_enc`, `lxllib_aes_enc_block`, `lxllib_aes_gcm_init`, `lxllib_aes_gcm_seal`, `lxllib_aes_gcm_open` | CPUID-guarded x86 AES-NI + PCLMULQDQ (`aes,pclmul,ssse3,sse4.1`); returns `0` to fall back to pure Lexell | Same | Hardware constant-time AES-128/256 block & AES-GCM (4-way CTR + 8-way Karatsuba GHASH) acceleration |
 | `lxllib_win_root_certs` | No-op (Linux reads CA bundles from filesystem / `SSL_CERT_FILE` / `SSL_CERT_DIR`) | Loads `crypt32.dll` strictly via `LOAD_LIBRARY_SEARCH_SYSTEM32` (`0x800`), enumerates `"ROOT"` system store via `CertOpenSystemStoreW` / `CertEnumCertificatesInStore`, fail-closed on retry/overflow | OS root certificate store |
 
 ---
@@ -163,7 +164,7 @@ Testing against Go's stdlib test suite and running live cross-interop caught rea
 If you are evaluating this stack for production use, weigh these limitations carefully:
 
 1. **No independent third-party audit yet.** All reviews so far have been internal, assisted by Go's test suites and OpenSSL/Go cross-interop.
-2. **AES uses software lookup tables (cache-timing caveat).** `crypto_sym.lxl` implements AES using S-box/T-table lookups (`AES_TE0`/`AES_TD0`), not AES-NI or bitsliced constant-time AES. On shared multi-tenant hardware where an adversary can mount L1 cache-timing probes against a co-located process, AES keys can leak through cache side channels. (By contrast, GHASH, ChaCha20, Poly1305, X25519, Ed25519, NIST ECC field ops via Fiat-Crypto, and RSA `bigmod` avoid secret-indexed lookup tables.)
+2. **Software AES fallback uses lookup tables (non-AES-NI CPUs only).** On x86-64 CPUs with AES-NI + PCLMULQDQ, AES-128/256-GCM and QUIC AES header protection execute in constant-time hardware instructions (`aesenc` / `pclmulqdq`), and TLS automatically prefers `ChaCha20-Poly1305` when hardware AES-NI is absent. On CPUs without AES-NI that explicitly negotiate AES-GCM or call AES-CBC, the pure-Lexell software fallback still uses S-box/T-table lookups (`AES_TE0`/`AES_TD0`) rather than bitsliced constant-time AES. (GHASH, ChaCha20, Poly1305, X25519, Ed25519, NIST ECC field ops via Fiat-Crypto, ML-KEM, and RSA `bigmod` avoid secret-indexed lookup tables.)
 3. **Compiler constant-time preservation is not formally verified.** Constant-time routines in `crypto_fiat.lxl`, `crypto_ecc.lxl`, `crypto_rsa.lxl`, and `crypto_sym.lxl` are written using branchless masks and fixed loops ported from Go, but the `lxlc` optimizer and codegen have not been audited with `ct-verif` or statistical timing tests (`dudect`) in CI.
 4. **No compiler-barrier memory zeroization yet.** Ephemeral private keys and session secrets are released via normal ownership drops; Lexell does not yet expose a dead-store-elimination-proof `volatile` zeroize primitive (`explicit_bzero` / `SecureZeroMemory`) on drop.
 5. **Features intentionally omitted or not yet implemented:**
@@ -177,7 +178,8 @@ If you are evaluating this stack for production use, weigh these limitations car
 
 ## 6. Planned Hardening Milestones
 
-1. **Hardware AES-NI + PCLMULQDQ (with bitsliced fallback)** to remove the AES T-table cache-timing exposure and improve bulk TLS throughput.
-2. **Explicit memory zeroization (`crypto.zeroize`)** backed by a compiler-opaque runtime barrier on drop for secret key buffers and TLS key schedules.
-3. **Continuous fuzzing and BoGo integration:** Run coverage-guided fuzzing (`libFuzzer` via the C backend) over `asn1.lxl`, `x509.lxl`, and `tls_msg.lxl`, and wire BoringSSL's `BoGo` TLS test runner into CI.
-4. **Post-quantum signatures (`ML-DSA-44/65/87`, FIPS 204)** in `crypto_pq.lxl`, `x509.lxl`, and TLS 1.3 `CertificateVerify`.
+1. **P-256 ECDSA handshake acceleration (Shamir's trick + precomputed base-point table + native `u128`/struct codegen)** to cut full TLS 1.3 handshake CPU below 1 ms.
+2. **Bitsliced software AES fallback** for non-AES-NI CPUs that explicitly use AES-CBC or AES-GCM.
+3. **Explicit memory zeroization (`crypto.zeroize`)** backed by a compiler-opaque runtime barrier on drop for secret key buffers and TLS key schedules.
+4. **Continuous fuzzing and BoGo integration:** Run coverage-guided fuzzing (`libFuzzer` via the C backend) over `asn1.lxl`, `x509.lxl`, and `tls_msg.lxl`, and wire BoringSSL's `BoGo` TLS test runner into CI.
+5. **Post-quantum signatures (`ML-DSA-44/65/87`, FIPS 204)** in `crypto_pq.lxl`, `x509.lxl`, and TLS 1.3 `CertificateVerify`.

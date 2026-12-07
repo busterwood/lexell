@@ -1568,6 +1568,349 @@ int64_t lxllib_sha1_blocks(uint32_t* state, const uint8_t* data, int64_t nblocks
     state[4] = (uint32_t)e0[3];
     return 1;
 }
+
+static int rt_has_aesni(void) {
+    static int cached = 0;
+    if (cached) return cached > 0;
+    uint32_t eax, ebx, ecx, edx;
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0), "c"(0));
+    if (eax < 1) { cached = -1; return 0; }
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
+    const uint32_t need = (1u << 1) | (1u << 9) | (1u << 19) | (1u << 25);
+    cached = ((ecx & need) == need) ? 1 : -1;
+    return cached > 0;
+}
+
+int64_t lxllib_has_aesni(void) {
+    return rt_has_aesni() ? 1 : 0;
+}
+
+__attribute__((target("aes,pclmul,ssse3,sse4.1")))
+static inline rt_v2di rt_aes128_step(rt_v2di k, rt_v2di kg) {
+    rt_v2di t = (rt_v2di)__builtin_ia32_pshufd((rt_v4si)kg, 0xff);
+    k ^= __builtin_ia32_pslldqi128(k, 32);
+    k ^= __builtin_ia32_pslldqi128(k, 32);
+    k ^= __builtin_ia32_pslldqi128(k, 32);
+    return k ^ t;
+}
+
+__attribute__((target("aes,pclmul,ssse3,sse4.1")))
+static inline rt_v2di rt_aes256_step2(rt_v2di k, rt_v2di kg) {
+    rt_v2di t = (rt_v2di)__builtin_ia32_pshufd((rt_v4si)kg, 0xaa);
+    k ^= __builtin_ia32_pslldqi128(k, 32);
+    k ^= __builtin_ia32_pslldqi128(k, 32);
+    k ^= __builtin_ia32_pslldqi128(k, 32);
+    return k ^ t;
+}
+
+__attribute__((target("aes,pclmul,ssse3,sse4.1")))
+static int64_t rt_aes_expand_enc(const uint8_t* key, int64_t key_len, uint8_t* rk_out, int64_t* rounds_out) {
+    if (key_len == 16) {
+        *rounds_out = 10;
+        rt_v2di k = (rt_v2di)rt_loadu128(key);
+        rt_storeu128(rk_out + 0 * 16, (rt_v4si)k);
+        k = rt_aes128_step(k, __builtin_ia32_aeskeygenassist128(k, 0x01)); rt_storeu128(rk_out + 1 * 16, (rt_v4si)k);
+        k = rt_aes128_step(k, __builtin_ia32_aeskeygenassist128(k, 0x02)); rt_storeu128(rk_out + 2 * 16, (rt_v4si)k);
+        k = rt_aes128_step(k, __builtin_ia32_aeskeygenassist128(k, 0x04)); rt_storeu128(rk_out + 3 * 16, (rt_v4si)k);
+        k = rt_aes128_step(k, __builtin_ia32_aeskeygenassist128(k, 0x08)); rt_storeu128(rk_out + 4 * 16, (rt_v4si)k);
+        k = rt_aes128_step(k, __builtin_ia32_aeskeygenassist128(k, 0x10)); rt_storeu128(rk_out + 5 * 16, (rt_v4si)k);
+        k = rt_aes128_step(k, __builtin_ia32_aeskeygenassist128(k, 0x20)); rt_storeu128(rk_out + 6 * 16, (rt_v4si)k);
+        k = rt_aes128_step(k, __builtin_ia32_aeskeygenassist128(k, 0x40)); rt_storeu128(rk_out + 7 * 16, (rt_v4si)k);
+        k = rt_aes128_step(k, __builtin_ia32_aeskeygenassist128(k, 0x80)); rt_storeu128(rk_out + 8 * 16, (rt_v4si)k);
+        k = rt_aes128_step(k, __builtin_ia32_aeskeygenassist128(k, 0x1b)); rt_storeu128(rk_out + 9 * 16, (rt_v4si)k);
+        k = rt_aes128_step(k, __builtin_ia32_aeskeygenassist128(k, 0x36)); rt_storeu128(rk_out + 10 * 16, (rt_v4si)k);
+        return 1;
+    } else if (key_len == 32) {
+        *rounds_out = 14;
+        rt_v2di k1 = (rt_v2di)rt_loadu128(key);
+        rt_v2di k2 = (rt_v2di)rt_loadu128(key + 16);
+        rt_storeu128(rk_out + 0 * 16, (rt_v4si)k1);
+        rt_storeu128(rk_out + 1 * 16, (rt_v4si)k2);
+        k1 = rt_aes128_step(k1, __builtin_ia32_aeskeygenassist128(k2, 0x01)); rt_storeu128(rk_out + 2 * 16, (rt_v4si)k1);
+        k2 = rt_aes256_step2(k2, __builtin_ia32_aeskeygenassist128(k1, 0x00)); rt_storeu128(rk_out + 3 * 16, (rt_v4si)k2);
+        k1 = rt_aes128_step(k1, __builtin_ia32_aeskeygenassist128(k2, 0x02)); rt_storeu128(rk_out + 4 * 16, (rt_v4si)k1);
+        k2 = rt_aes256_step2(k2, __builtin_ia32_aeskeygenassist128(k1, 0x00)); rt_storeu128(rk_out + 5 * 16, (rt_v4si)k2);
+        k1 = rt_aes128_step(k1, __builtin_ia32_aeskeygenassist128(k2, 0x04)); rt_storeu128(rk_out + 6 * 16, (rt_v4si)k1);
+        k2 = rt_aes256_step2(k2, __builtin_ia32_aeskeygenassist128(k1, 0x00)); rt_storeu128(rk_out + 7 * 16, (rt_v4si)k2);
+        k1 = rt_aes128_step(k1, __builtin_ia32_aeskeygenassist128(k2, 0x08)); rt_storeu128(rk_out + 8 * 16, (rt_v4si)k1);
+        k2 = rt_aes256_step2(k2, __builtin_ia32_aeskeygenassist128(k1, 0x00)); rt_storeu128(rk_out + 9 * 16, (rt_v4si)k2);
+        k1 = rt_aes128_step(k1, __builtin_ia32_aeskeygenassist128(k2, 0x10)); rt_storeu128(rk_out + 10 * 16, (rt_v4si)k1);
+        k2 = rt_aes256_step2(k2, __builtin_ia32_aeskeygenassist128(k1, 0x00)); rt_storeu128(rk_out + 11 * 16, (rt_v4si)k2);
+        k1 = rt_aes128_step(k1, __builtin_ia32_aeskeygenassist128(k2, 0x20)); rt_storeu128(rk_out + 12 * 16, (rt_v4si)k1);
+        k2 = rt_aes256_step2(k2, __builtin_ia32_aeskeygenassist128(k1, 0x00)); rt_storeu128(rk_out + 13 * 16, (rt_v4si)k2);
+        k1 = rt_aes128_step(k1, __builtin_ia32_aeskeygenassist128(k2, 0x40)); rt_storeu128(rk_out + 14 * 16, (rt_v4si)k1);
+        return 1;
+    }
+    return 0;
+}
+
+__attribute__((target("aes,pclmul,ssse3,sse4.1")))
+static inline rt_v2di rt_aes_enc1(const uint8_t* rk, int64_t rounds, rt_v2di b) {
+    b ^= (rt_v2di)rt_loadu128(rk);
+    for (int64_t r = 1; r < rounds; r++) {
+        b = __builtin_ia32_aesenc128(b, (rt_v2di)rt_loadu128(rk + r * 16));
+    }
+    return __builtin_ia32_aesenclast128(b, (rt_v2di)rt_loadu128(rk + rounds * 16));
+}
+
+__attribute__((target("aes,pclmul,ssse3,sse4.1")))
+static inline rt_v2di rt_ghash_reduce(rt_v2di hi, rt_v2di lo) {
+    const rt_v2di poly = {1LL, (long long)0xc200000000000000ULL};
+    rt_v2di a = __builtin_ia32_pclmulqdq128(lo, poly, 0x10);
+    rt_v2di tmp = (rt_v2di)__builtin_ia32_pshufd((rt_v4si)lo, 0x4e) ^ a;
+    rt_v2di b = __builtin_ia32_pclmulqdq128(tmp, poly, 0x10);
+    return hi ^ (rt_v2di)__builtin_ia32_pshufd((rt_v4si)tmp, 0x4e) ^ b;
+}
+
+__attribute__((target("aes,pclmul,ssse3,sse4.1")))
+static inline rt_v2di rt_ghash_mul(rt_v2di x, rt_v2di h) {
+    rt_v2di lo = __builtin_ia32_pclmulqdq128(x, h, 0x00);
+    rt_v2di hi = __builtin_ia32_pclmulqdq128(x, h, 0x11);
+    rt_v2di xh = (rt_v2di)__builtin_ia32_pshufd((rt_v4si)x, 0x4e) ^ x;
+    rt_v2di hh = (rt_v2di)__builtin_ia32_pshufd((rt_v4si)h, 0x4e) ^ h;
+    rt_v2di mid = __builtin_ia32_pclmulqdq128(xh, hh, 0x00) ^ lo ^ hi;
+    lo ^= __builtin_ia32_pslldqi128(mid, 64);
+    hi ^= __builtin_ia32_psrldqi128(mid, 64);
+    return rt_ghash_reduce(hi, lo);
+}
+
+__attribute__((target("aes,pclmul,ssse3,sse4.1")))
+static rt_v2di rt_ghash_update(rt_v2di y, const uint8_t* htab, const uint8_t* data, int64_t len) {
+    const rt_v16qi bswap = {15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0};
+    int64_t off = 0;
+    if (len >= 128) {
+        rt_v2di h[8];
+        for (int i = 0; i < 8; i++) h[i] = (rt_v2di)rt_loadu128(htab + i * 16);
+        while (off + 128 <= len) {
+            rt_v2di d0 = (rt_v2di)__builtin_ia32_pshufb128((rt_v16qi)rt_loadu128(data + off), bswap) ^ y;
+            rt_v2di lo  = __builtin_ia32_pclmulqdq128(d0, h[7], 0x00);
+            rt_v2di hi  = __builtin_ia32_pclmulqdq128(d0, h[7], 0x11);
+            rt_v2di dx  = (rt_v2di)__builtin_ia32_pshufd((rt_v4si)d0, 0x4e) ^ d0;
+            rt_v2di hx  = (rt_v2di)__builtin_ia32_pshufd((rt_v4si)h[7], 0x4e) ^ h[7];
+            rt_v2di mid = __builtin_ia32_pclmulqdq128(dx, hx, 0x00);
+            for (int i = 1; i < 8; i++) {
+                rt_v2di di = (rt_v2di)__builtin_ia32_pshufb128((rt_v16qi)rt_loadu128(data + off + i * 16), bswap);
+                rt_v2di hk = h[7 - i];
+                lo  ^= __builtin_ia32_pclmulqdq128(di, hk, 0x00);
+                hi  ^= __builtin_ia32_pclmulqdq128(di, hk, 0x11);
+                dx   = (rt_v2di)__builtin_ia32_pshufd((rt_v4si)di, 0x4e) ^ di;
+                hx   = (rt_v2di)__builtin_ia32_pshufd((rt_v4si)hk, 0x4e) ^ hk;
+                mid ^= __builtin_ia32_pclmulqdq128(dx, hx, 0x00);
+            }
+            mid ^= lo ^ hi;
+            lo  ^= __builtin_ia32_pslldqi128(mid, 64);
+            hi  ^= __builtin_ia32_psrldqi128(mid, 64);
+            y = rt_ghash_reduce(hi, lo);
+            off += 128;
+        }
+    }
+    if (off + 64 <= len) {
+        rt_v2di h0 = (rt_v2di)rt_loadu128(htab + 0 * 16);
+        rt_v2di h1 = (rt_v2di)rt_loadu128(htab + 1 * 16);
+        rt_v2di h2 = (rt_v2di)rt_loadu128(htab + 2 * 16);
+        rt_v2di h3 = (rt_v2di)rt_loadu128(htab + 3 * 16);
+        rt_v2di hs[4] = {h0, h1, h2, h3};
+        while (off + 64 <= len) {
+            rt_v2di d0 = (rt_v2di)__builtin_ia32_pshufb128((rt_v16qi)rt_loadu128(data + off), bswap) ^ y;
+            rt_v2di lo  = __builtin_ia32_pclmulqdq128(d0, hs[3], 0x00);
+            rt_v2di hi  = __builtin_ia32_pclmulqdq128(d0, hs[3], 0x11);
+            rt_v2di dx  = (rt_v2di)__builtin_ia32_pshufd((rt_v4si)d0, 0x4e) ^ d0;
+            rt_v2di hx  = (rt_v2di)__builtin_ia32_pshufd((rt_v4si)hs[3], 0x4e) ^ hs[3];
+            rt_v2di mid = __builtin_ia32_pclmulqdq128(dx, hx, 0x00);
+            for (int i = 1; i < 4; i++) {
+                rt_v2di di = (rt_v2di)__builtin_ia32_pshufb128((rt_v16qi)rt_loadu128(data + off + i * 16), bswap);
+                rt_v2di hk = hs[3 - i];
+                lo  ^= __builtin_ia32_pclmulqdq128(di, hk, 0x00);
+                hi  ^= __builtin_ia32_pclmulqdq128(di, hk, 0x11);
+                dx   = (rt_v2di)__builtin_ia32_pshufd((rt_v4si)di, 0x4e) ^ di;
+                hx   = (rt_v2di)__builtin_ia32_pshufd((rt_v4si)hk, 0x4e) ^ hk;
+                mid ^= __builtin_ia32_pclmulqdq128(dx, hx, 0x00);
+            }
+            mid ^= lo ^ hi;
+            lo  ^= __builtin_ia32_pslldqi128(mid, 64);
+            hi  ^= __builtin_ia32_psrldqi128(mid, 64);
+            y = rt_ghash_reduce(hi, lo);
+            off += 64;
+        }
+    }
+    rt_v2di h1 = (rt_v2di)rt_loadu128(htab);
+    while (off + 16 <= len) {
+        rt_v2di d = (rt_v2di)__builtin_ia32_pshufb128((rt_v16qi)rt_loadu128(data + off), bswap);
+        y = rt_ghash_mul(y ^ d, h1);
+        off += 16;
+    }
+    if (off < len) {
+        uint8_t partial[16];
+        rt_storeu128(partial, (rt_v4si){0, 0, 0, 0});
+        for (int64_t i = off; i < len; i++) partial[i - off] = data[i];
+        rt_v2di d = (rt_v2di)__builtin_ia32_pshufb128((rt_v16qi)rt_loadu128(partial), bswap);
+        y = rt_ghash_mul(y ^ d, h1);
+    }
+    return y;
+}
+
+__attribute__((target("aes,pclmul,ssse3,sse4.1")))
+static void rt_aes_ctr_crypt(const uint8_t* rk, int64_t rounds, rt_v4si ctr_le,
+                             const uint8_t* src, uint8_t* dst, int64_t len) {
+    const rt_v16qi cswap = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 15, 14, 13, 12};
+    const rt_v4si one = {0, 0, 0, 1};
+    const rt_v4si two = {0, 0, 0, 2};
+    const rt_v4si three = {0, 0, 0, 3};
+    const rt_v4si four = {0, 0, 0, 4};
+    int64_t off = 0;
+    if (len >= 64) {
+        rt_v2di k0 = (rt_v2di)rt_loadu128(rk);
+        rt_v2di kl = (rt_v2di)rt_loadu128(rk + rounds * 16);
+        while (off + 64 <= len) {
+            rt_v2di b0 = (rt_v2di)__builtin_ia32_pshufb128((rt_v16qi)ctr_le, cswap) ^ k0;
+            rt_v2di b1 = (rt_v2di)__builtin_ia32_pshufb128((rt_v16qi)(ctr_le + one), cswap) ^ k0;
+            rt_v2di b2 = (rt_v2di)__builtin_ia32_pshufb128((rt_v16qi)(ctr_le + two), cswap) ^ k0;
+            rt_v2di b3 = (rt_v2di)__builtin_ia32_pshufb128((rt_v16qi)(ctr_le + three), cswap) ^ k0;
+            ctr_le = ctr_le + four;
+            for (int64_t r = 1; r < rounds; r++) {
+                rt_v2di k = (rt_v2di)rt_loadu128(rk + r * 16);
+                b0 = __builtin_ia32_aesenc128(b0, k);
+                b1 = __builtin_ia32_aesenc128(b1, k);
+                b2 = __builtin_ia32_aesenc128(b2, k);
+                b3 = __builtin_ia32_aesenc128(b3, k);
+            }
+            b0 = __builtin_ia32_aesenclast128(b0, kl);
+            b1 = __builtin_ia32_aesenclast128(b1, kl);
+            b2 = __builtin_ia32_aesenclast128(b2, kl);
+            b3 = __builtin_ia32_aesenclast128(b3, kl);
+            rt_v2di p0 = (rt_v2di)rt_loadu128(src + off);
+            rt_v2di p1 = (rt_v2di)rt_loadu128(src + off + 16);
+            rt_v2di p2 = (rt_v2di)rt_loadu128(src + off + 32);
+            rt_v2di p3 = (rt_v2di)rt_loadu128(src + off + 48);
+            rt_storeu128(dst + off,      (rt_v4si)(p0 ^ b0));
+            rt_storeu128(dst + off + 16, (rt_v4si)(p1 ^ b1));
+            rt_storeu128(dst + off + 32, (rt_v4si)(p2 ^ b2));
+            rt_storeu128(dst + off + 48, (rt_v4si)(p3 ^ b3));
+            off += 64;
+        }
+    }
+    while (off + 16 <= len) {
+        rt_v2di ks = rt_aes_enc1(rk, rounds, (rt_v2di)__builtin_ia32_pshufb128((rt_v16qi)ctr_le, cswap));
+        ctr_le = ctr_le + one;
+        rt_v2di p = (rt_v2di)rt_loadu128(src + off);
+        rt_storeu128(dst + off, (rt_v4si)(p ^ ks));
+        off += 16;
+    }
+    if (off < len) {
+        rt_v2di ks = rt_aes_enc1(rk, rounds, (rt_v2di)__builtin_ia32_pshufb128((rt_v16qi)ctr_le, cswap));
+        uint8_t mask[16];
+        rt_storeu128(mask, (rt_v4si)ks);
+        for (int64_t i = off; i < len; i++) dst[i] = src[i] ^ mask[i - off];
+    }
+}
+
+__attribute__((target("aes,pclmul,ssse3,sse4.1")))
+int64_t lxllib_aes_init_enc(const uint8_t* key, int64_t key_len, uint8_t* rk_out) {
+    if (!rt_has_aesni()) return 0;
+    int64_t rounds = 0;
+    if (!rt_aes_expand_enc(key, key_len, rk_out, &rounds)) return 0;
+    memcpy(rk_out + 240, &rounds, 8);
+    return 1;
+}
+
+__attribute__((target("aes,pclmul,ssse3,sse4.1")))
+int64_t lxllib_aes_enc_block(const uint8_t* rk_state, const uint8_t* src, uint8_t* dst) {
+    if (!rt_has_aesni()) return 0;
+    int64_t rounds = 0;
+    memcpy(&rounds, rk_state + 240, 8);
+    if (rounds != 10 && rounds != 14) return 0;
+    rt_v2di out = rt_aes_enc1(rk_state, rounds, (rt_v2di)rt_loadu128(src));
+    rt_storeu128(dst, (rt_v4si)out);
+    return 1;
+}
+
+__attribute__((target("aes,pclmul,ssse3,sse4.1")))
+int64_t lxllib_aes_gcm_init(const uint8_t* key, int64_t key_len, uint8_t* state_out) {
+    if (!rt_has_aesni()) return 0;
+    int64_t rounds = 0;
+    if (!rt_aes_expand_enc(key, key_len, state_out, &rounds)) return 0;
+    memcpy(state_out + 240, &rounds, 8);
+    const rt_v16qi bswap = {15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0};
+    const rt_v2di poly = {1LL, (long long)0xc200000000000000ULL};
+    rt_v2di h0 = (rt_v2di)__builtin_ia32_pshufb128((rt_v16qi)rt_aes_enc1(state_out, rounds, (rt_v2di){0, 0}), bswap);
+    rt_v4si sign = __builtin_ia32_pshufd(__builtin_ia32_psradi128((rt_v4si)h0, 31), 0xff);
+    rt_v2di h1 = __builtin_ia32_psllqi128(h0, 1) | __builtin_ia32_pslldqi128(__builtin_ia32_psrlqi128(h0, 63), 64);
+    h1 ^= ((rt_v2di)sign & poly);
+    rt_v2di cur = h1;
+    rt_storeu128(state_out + 256, (rt_v4si)cur);
+    for (int i = 1; i < 8; i++) {
+        cur = rt_ghash_mul(cur, h1);
+        rt_storeu128(state_out + 256 + i * 16, (rt_v4si)cur);
+    }
+    return 1;
+}
+
+__attribute__((target("aes,pclmul,ssse3,sse4.1")))
+int64_t lxllib_aes_gcm_seal(const uint8_t* state, const uint8_t* nonce,
+                            const uint8_t* aad, int64_t aad_len,
+                            const uint8_t* pt, int64_t pt_len,
+                            uint8_t* dst, uint8_t* tag_out) {
+    if (!rt_has_aesni()) return 0;
+    int64_t rounds = 0;
+    memcpy(&rounds, state + 240, 8);
+    if (rounds != 10 && rounds != 14) return 0;
+
+    uint8_t j0_bytes[16];
+    for (int i = 0; i < 12; i++) j0_bytes[i] = nonce[i];
+    j0_bytes[12] = 0; j0_bytes[13] = 0; j0_bytes[14] = 0; j0_bytes[15] = 1;
+    rt_v2di tag_mask = rt_aes_enc1(state, rounds, (rt_v2di)rt_loadu128(j0_bytes));
+
+    j0_bytes[12] = 2; j0_bytes[13] = 0; j0_bytes[14] = 0; j0_bytes[15] = 0;
+    rt_v4si ctr_le = rt_loadu128(j0_bytes);
+
+    if (pt_len > 0) rt_aes_ctr_crypt(state, rounds, ctr_le, pt, dst, pt_len);
+
+    const rt_v16qi bswap = {15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0};
+    rt_v2di len_blk = {(long long)((uint64_t)pt_len * 8ULL), (long long)((uint64_t)aad_len * 8ULL)};
+    const uint8_t* htab = state + 256;
+    rt_v2di h1 = (rt_v2di)rt_loadu128(htab);
+    rt_v2di y = {0, 0};
+    if (aad_len > 0) y = rt_ghash_update(y, htab, aad, aad_len);
+    if (pt_len > 0) y = rt_ghash_update(y, htab, dst, pt_len);
+    y = rt_ghash_mul(y ^ len_blk, h1);
+    rt_v2di t = (rt_v2di)__builtin_ia32_pshufb128((rt_v16qi)y, bswap) ^ tag_mask;
+    rt_storeu128(tag_out, (rt_v4si)t);
+    return 1;
+}
+
+__attribute__((target("aes,pclmul,ssse3,sse4.1")))
+int64_t lxllib_aes_gcm_open(const uint8_t* state, const uint8_t* nonce,
+                            const uint8_t* aad, int64_t aad_len,
+                            const uint8_t* ct, int64_t ct_len,
+                            uint8_t* dst, const uint8_t* tag) {
+    if (!rt_has_aesni()) return 0;
+    int64_t rounds = 0;
+    memcpy(&rounds, state + 240, 8);
+    if (rounds != 10 && rounds != 14) return 0;
+
+    uint8_t j0_bytes[16];
+    for (int i = 0; i < 12; i++) j0_bytes[i] = nonce[i];
+    j0_bytes[12] = 0; j0_bytes[13] = 0; j0_bytes[14] = 0; j0_bytes[15] = 1;
+    rt_v2di tag_mask = rt_aes_enc1(state, rounds, (rt_v2di)rt_loadu128(j0_bytes));
+
+    const rt_v16qi bswap = {15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0};
+    rt_v2di len_blk = {(long long)((uint64_t)ct_len * 8ULL), (long long)((uint64_t)aad_len * 8ULL)};
+    const uint8_t* htab = state + 256;
+    rt_v2di h1 = (rt_v2di)rt_loadu128(htab);
+    rt_v2di y = {0, 0};
+    if (aad_len > 0) y = rt_ghash_update(y, htab, aad, aad_len);
+    if (ct_len > 0) y = rt_ghash_update(y, htab, ct, ct_len);
+    y = rt_ghash_mul(y ^ len_blk, h1);
+    rt_v2di calc = (rt_v2di)__builtin_ia32_pshufb128((rt_v16qi)y, bswap) ^ tag_mask;
+    rt_v2di exp  = (rt_v2di)rt_loadu128(tag);
+    uint32_t eq  = (uint32_t)__builtin_ia32_pmovmskb128(__builtin_ia32_pcmpeqb128((rt_v16qi)calc, (rt_v16qi)exp));
+    if (eq != 0xffffu) return -1;
+
+    j0_bytes[12] = 2; j0_bytes[13] = 0; j0_bytes[14] = 0; j0_bytes[15] = 0;
+    rt_v4si ctr_le = rt_loadu128(j0_bytes);
+    if (ct_len > 0) rt_aes_ctr_crypt(state, rounds, ctr_le, ct, dst, ct_len);
+    return 1;
+}
 /* clock: 0 realtime, 1 monotonic; nanoseconds */
 int64_t lxl_clock_ns(int64_t which) {
     struct timespec t;

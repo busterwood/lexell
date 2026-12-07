@@ -177,11 +177,24 @@ pub fn lookupCipher(id: int): Option[CipherInfo] {
 }
 
 pub fn defaultTls13Suites(): []int {
+    if !cs.hasHardwareAes() {
+        return [CS_CHACHA20_POLY1305_SHA256, CS_AES_256_GCM_SHA384, CS_AES_128_GCM_SHA256]
+    }
     return [CS_AES_256_GCM_SHA384, CS_AES_128_GCM_SHA256, CS_CHACHA20_POLY1305_SHA256]
 }
 
 pub fn defaultTls12Suites(): []int {
     // AEAD-only TLS 1.2 suites (CBC-HMAC-SHA1 disabled to prevent Lucky13 timing attacks)
+    if !cs.hasHardwareAes() {
+        return [
+            CS_ECDHE_ECDSA_CHACHA20_POLY1305,
+            CS_ECDHE_RSA_CHACHA20_POLY1305,
+            CS_ECDHE_ECDSA_AES_256_GCM_SHA384,
+            CS_ECDHE_RSA_AES_256_GCM_SHA384,
+            CS_ECDHE_ECDSA_AES_128_GCM_SHA256,
+            CS_ECDHE_RSA_AES_128_GCM_SHA256,
+        ]
+    }
     return [
         CS_ECDHE_ECDSA_AES_256_GCM_SHA384,
         CS_ECDHE_RSA_AES_256_GCM_SHA384,
@@ -222,9 +235,25 @@ pub fn alertText(a: int): str {
 
 // ---------------------------------------------------------------- Byte Helpers
 
+type VB = vector[byte]
+
+fn copyBytesSimd(dst: mut &[byte], dstOff: int, src: &[byte], srcOff: int, n: int) {
+    var i = 0
+    while i + 32 <= n {
+        VB.load(src, srcOff + i).store(dst, dstOff + i)
+        i += 32
+    }
+    while i < n {
+        dst[dstOff + i] = src[srcOff + i]
+        i += 1
+    }
+}
+
 fn cloneBytes(b: &[byte]): []byte {
-    var out = array(len(b), byte(0))
-    for i in 0..len(b) { out[i] = b[i] }
+    let n = len(b)
+    if n == 0 { return [] }
+    var out = array(n, byte(0))
+    copyBytesSimd(mut &out, 0, b, 0, n)
     return out
 }
 
@@ -236,7 +265,9 @@ fn strBytes(s: &str): []byte {
 
 fn appendBytes(dst: mut &[]byte, src: &[byte]) {
     let n = len(src)
-    for i in 0..n { append(dst, src[i]) }
+    if n == 0 { return }
+    let at = bytesGrow(dst, n)
+    copyBytesSimd(dst, at, src, 0, n)
 }
 
 fn bytesEq(a: &[byte], b: &[byte]): bool {
@@ -760,6 +791,10 @@ type HalfConn = record {
     iv: []byte
     macKey: []byte
     seq: u64
+    gcm: Option[cs.AesGcm]
+    cc: Option[cs.ChaCha20Poly1305]
+    nonceBuf: []byte
+    scratch: []byte
 }
 
 fn newHalfConn(): HalfConn {
@@ -767,7 +802,23 @@ fn newHalfConn(): HalfConn {
         id: 0, keyLen: 0, ivLen: 0, macLen: 0,
         isTls13: false, isAesGcm: false, isChacha: false, isCbc: false, isEcdsaCert: false, isSha384: false,
     }
-    return HalfConn{active: false, version: 0, cipher: emptyC, key: [], iv: [], macKey: [], seq: u64(0)}
+    return HalfConn{
+        active: false, version: 0, cipher: emptyC, key: [], iv: [], macKey: [], seq: u64(0),
+        gcm: None, cc: None, nonceBuf: array(12, byte(0)), scratch: [],
+    }
+}
+
+fn (h: mut &HalfConn) initAead() {
+    if h.cipher.isChacha {
+        h.gcm = None
+        h.cc = Some(cs.newChaCha20Poly1305(&h.key).unwrap())
+    } else if h.cipher.isAesGcm {
+        h.cc = None
+        h.gcm = Some(cs.newAesGcm(&h.key).unwrap())
+    } else {
+        h.gcm = None
+        h.cc = None
+    }
 }
 
 fn (h: mut &HalfConn) setTls13(c: CipherInfo, secret: &[byte]) {
@@ -779,6 +830,7 @@ fn (h: mut &HalfConn) setTls13(c: CipherInfo, secret: &[byte]) {
     h.iv = ch.hkdfExpandLabel(alg, secret, "iv", &[], 12).unwrap()
     h.macKey = []
     h.seq = u64(0)
+    h.initAead()
 }
 
 fn (h: mut &HalfConn) setTls12(c: CipherInfo, key: []byte, iv: []byte, macKey: []byte) {
@@ -789,32 +841,63 @@ fn (h: mut &HalfConn) setTls12(c: CipherInfo, key: []byte, iv: []byte, macKey: [
     h.iv = iv
     h.macKey = macKey
     h.seq = u64(0)
+    h.initAead()
 }
 
-fn (h: &HalfConn) nonceForSeq(explicit: &[byte]): []byte {
+fn (h: mut &HalfConn) fillNonce(explicit: &[byte]) {
     if h.version == VER_TLS13 || h.cipher.isChacha {
-        var n = cloneBytes(&h.iv)
-        var sb = array(8, byte(0))
-        putU64Be(mut &sb, 0, h.seq)
-        for i in 0..8 {
-            n[4 + i] = byte(int(n[4 + i]) ^ int(sb[i]))
-        }
-        return n
+        for i in 0..4 { h.nonceBuf[i] = h.iv[i] }
+        let s = h.seq
+        h.nonceBuf[4]  = h.iv[4]  ^ byte((s >> 56) & u64(0xff))
+        h.nonceBuf[5]  = h.iv[5]  ^ byte((s >> 48) & u64(0xff))
+        h.nonceBuf[6]  = h.iv[6]  ^ byte((s >> 40) & u64(0xff))
+        h.nonceBuf[7]  = h.iv[7]  ^ byte((s >> 32) & u64(0xff))
+        h.nonceBuf[8]  = h.iv[8]  ^ byte((s >> 24) & u64(0xff))
+        h.nonceBuf[9]  = h.iv[9]  ^ byte((s >> 16) & u64(0xff))
+        h.nonceBuf[10] = h.iv[10] ^ byte((s >> 8)  & u64(0xff))
+        h.nonceBuf[11] = h.iv[11] ^ byte(s & u64(0xff))
+        return
     }
-    var n = array(12, byte(0))
-    for i in 0..4 { n[i] = h.iv[i] }
-    for i in 0..8 { n[4 + i] = explicit[i] }
-    return n
+    for i in 0..4 { h.nonceBuf[i] = h.iv[i] }
+    for i in 0..8 { h.nonceBuf[4 + i] = explicit[i] }
 }
 
-fn aeadSeal(c: &CipherInfo, key: &[byte], nonce: &[byte], aad: &[byte], pt: &[byte]): Result[[]byte, str] {
-    if c.isChacha { return cs.chacha20Poly1305Seal(key, nonce, aad, pt) }
-    return cs.aesGcmSeal(key, nonce, aad, pt)
+fn (h: &HalfConn) aeadSealInto(aad: &[byte], pt: &[byte], dst: mut &[byte], tagOut: mut &[byte]): Result[Unit, str] {
+    match &h.gcm {
+        Some(g) { return g.seal(&h.nonceBuf, aad, pt, dst, tagOut) }
+        None {}
+    }
+    match &h.cc {
+        Some(cc) { return cc.seal(&h.nonceBuf, aad, pt, dst, tagOut) }
+        None {}
+    }
+    return Err("tls: no AEAD cipher initialized")
 }
 
-fn aeadOpen(c: &CipherInfo, key: &[byte], nonce: &[byte], aad: &[byte], ct: &[byte]): Result[[]byte, str] {
-    if c.isChacha { return cs.chacha20Poly1305Open(key, nonce, aad, ct) }
-    return cs.aesGcmOpen(key, nonce, aad, ct)
+fn (h: &HalfConn) aeadSealScratch(aad: &[byte], inLen: int, dst: mut &[byte], tagOut: mut &[byte]): Result[Unit, str] {
+    match &h.gcm {
+        Some(g) { return g.seal(&h.nonceBuf, aad, &h.scratch[0..inLen], dst, tagOut) }
+        None {}
+    }
+    match &h.cc {
+        Some(cc) { return cc.seal(&h.nonceBuf, aad, &h.scratch[0..inLen], dst, tagOut) }
+        None {}
+    }
+    return Err("tls: no AEAD cipher initialized")
+}
+
+fn (h: &HalfConn) aeadOpenInto(aad: &[byte], ct: &[byte], dst: mut &[byte]): bool {
+    if len(ct) < 16 { return false }
+    let ptLen = len(ct) - 16
+    match &h.gcm {
+        Some(g) { return g.open(&h.nonceBuf, aad, &ct[0..ptLen], &ct[ptLen..len(ct)], dst) }
+        None {}
+    }
+    match &h.cc {
+        Some(cc) { return cc.open(&h.nonceBuf, aad, &ct[0..ptLen], &ct[ptLen..len(ct)], dst) }
+        None {}
+    }
+    return false
 }
 
 fn makeTls12Aad(seq: u64, recType: int, ver: int, ptLen: int): []byte {
@@ -828,37 +911,44 @@ fn makeTls12Aad(seq: u64, recType: int, ver: int, ptLen: int): []byte {
     return aad
 }
 
-fn (h: mut &HalfConn) sealRecord(recType: int, payload: &[byte]): Result[[]byte, str] {
-    if len(payload) > MAX_PLAINTEXT { return Err("tls: record plaintext exceeds maximum length") }
+fn (h: mut &HalfConn) sealRecordInto(out: mut &[]byte, recType: int, payload: &[byte]): Result[Unit, str] {
+    let plen = len(payload)
+    if plen > MAX_PLAINTEXT { return Err("tls: record plaintext exceeds maximum length") }
     if !h.active {
-        var out = array(5 + len(payload), byte(0))
-        out[0] = byte(recType)
-        out[1] = byte(VER_TLS12 >> 8)
-        out[2] = byte(VER_TLS12 & 0xff)
-        out[3] = byte((len(payload) >> 8) & 0xff)
-        out[4] = byte(len(payload) & 0xff)
-        for i in 0..len(payload) { out[5 + i] = payload[i] }
-        return Ok(out)
+        let at = bytesGrow(out, 5 + plen)
+        out[at] = byte(recType)
+        out[at + 1] = byte(VER_TLS12 >> 8)
+        out[at + 2] = byte(VER_TLS12 & 0xff)
+        out[at + 3] = byte((plen >> 8) & 0xff)
+        out[at + 4] = byte(plen & 0xff)
+        copyBytesSimd(out, at + 5, payload, 0, plen)
+        return Ok(Unit{})
     }
 
     if h.seq == MAX_SEQ { return Err("tls: record sequence number overflow") }
 
     if h.version == VER_TLS13 {
-        var inner = array(len(payload) + 1, byte(0))
-        for i in 0..len(payload) { inner[i] = payload[i] }
-        inner[len(payload)] = byte(recType)
-        let ctLen = len(inner) + 16
+        let inLen = plen + 1
+        if len(h.scratch) < inLen { h.scratch = array(inLen, byte(0)) }
+        copyBytesSimd(mut &h.scratch, 0, payload, 0, plen)
+        h.scratch[plen] = byte(recType)
+        let ctLen = inLen + 16
         let hdr = [
             byte(REC_APP), byte(0x03), byte(0x03),
             byte((ctLen >> 8) & 0xff), byte(ctLen & 0xff),
         ]
-        let nonce = h.nonceForSeq(&[])
-        let ct = try aeadSeal(&h.cipher, &h.key, &nonce, &hdr, &inner)
+        h.fillNonce(&[])
+        let at = bytesGrow(out, 5 + ctLen)
+        out[at] = hdr[0]
+        out[at + 1] = hdr[1]
+        out[at + 2] = hdr[2]
+        out[at + 3] = hdr[3]
+        out[at + 4] = hdr[4]
+        var tag = array(16, byte(0))
+        try h.aeadSealScratch(&hdr, inLen, mut &out[at + 5..at + 5 + inLen], mut &tag)
+        for i in 0..16 { out[at + 5 + inLen + i] = tag[i] }
         h.seq = h.seq +% u64(1)
-        var out = array(5 + len(ct), byte(0))
-        for i in 0..5 { out[i] = hdr[i] }
-        for i in 0..len(ct) { out[5 + i] = ct[i] }
-        return Ok(out)
+        return Ok(Unit{})
     }
 
     // TLS 1.2 (AEAD only)
@@ -869,19 +959,27 @@ fn (h: mut &HalfConn) sealRecord(recType: int, payload: &[byte]): Result[[]byte,
         exp = array(8, byte(0))
         putU64Be(mut &exp, 0, h.seq)
     }
-    let aad = makeTls12Aad(h.seq, recType, VER_TLS12, len(payload))
-    let nonce = h.nonceForSeq(&exp)
-    let ct = try aeadSeal(&h.cipher, &h.key, &nonce, &aad, payload)
+    let aad = makeTls12Aad(h.seq, recType, VER_TLS12, plen)
+    h.fillNonce(&exp)
+    let expLen = len(exp)
+    let total = expLen + plen + 16
+    let at = bytesGrow(out, 5 + total)
+    out[at] = byte(recType)
+    out[at + 1] = byte(0x03)
+    out[at + 2] = byte(0x03)
+    out[at + 3] = byte((total >> 8) & 0xff)
+    out[at + 4] = byte(total & 0xff)
+    for i in 0..expLen { out[at + 5 + i] = exp[i] }
+    var tag12 = array(16, byte(0))
+    try h.aeadSealInto(&aad, payload, mut &out[at + 5 + expLen..at + 5 + expLen + plen], mut &tag12)
+    for i in 0..16 { out[at + 5 + expLen + plen + i] = tag12[i] }
     h.seq = h.seq +% u64(1)
-    let total = len(exp) + len(ct)
-    var out = array(5 + total, byte(0))
-    out[0] = byte(recType)
-    out[1] = byte(0x03)
-    out[2] = byte(0x03)
-    out[3] = byte((total >> 8) & 0xff)
-    out[4] = byte(total & 0xff)
-    for i in 0..len(exp) { out[5 + i] = exp[i] }
-    for i in 0..len(ct) { out[5 + len(exp) + i] = ct[i] }
+    return Ok(Unit{})
+}
+
+fn (h: mut &HalfConn) sealRecord(recType: int, payload: &[byte]): Result[[]byte, str] {
+    var out: []byte = []
+    try h.sealRecordInto(mut &out, recType, payload)
     return Ok(out)
 }
 
@@ -905,13 +1003,12 @@ fn (h: mut &HalfConn) openRecord(hdr: &[byte], body: &[byte]): Result[OpenedRec,
         if recType != REC_APP { return Err(ALERT_UNEXPECTED_MESSAGE) }
         if len(body) > MAX_CIPHERTEXT_TLS13 { return Err(ALERT_RECORD_OVERFLOW) }
         if len(body) < 17 { return Err(ALERT_BAD_RECORD_MAC) }
-        let nonce = h.nonceForSeq(&[])
-        let pt = match aeadOpen(&h.cipher, &h.key, &nonce, hdr, body) {
-            Ok(v) { v }
-            Err(_) { return Err(ALERT_BAD_RECORD_MAC) }
-        }
-        if len(pt) > MAX_PLAINTEXT + 1 { return Err(ALERT_RECORD_OVERFLOW) }
-        var i = len(pt) - 1
+        h.fillNonce(&[])
+        let ptLen = len(body) - 16
+        var pt = array(ptLen, byte(0))
+        if !h.aeadOpenInto(hdr, body, mut &pt) { return Err(ALERT_BAD_RECORD_MAC) }
+        if ptLen > MAX_PLAINTEXT + 1 { return Err(ALERT_RECORD_OVERFLOW) }
+        var i = ptLen - 1
         while i >= 0 && pt[i] == byte(0) { i -= 1 }
         if i < 0 { return Err(ALERT_UNEXPECTED_MESSAGE) }
         let innerType = int(pt[i])
@@ -920,7 +1017,8 @@ fn (h: mut &HalfConn) openRecord(hdr: &[byte], body: &[byte]): Result[OpenedRec,
             return Err(ALERT_UNEXPECTED_MESSAGE)
         }
         h.seq = h.seq +% u64(1)
-        return Ok(OpenedRec{recType: innerType, payload: cloneBytes(&pt[0..i])})
+        while len(pt) > i { pop(mut &pt) }
+        return Ok(OpenedRec{recType: innerType, payload: pt})
     }
 
     // TLS 1.2 (AEAD only)
@@ -933,11 +1031,9 @@ fn (h: mut &HalfConn) openRecord(hdr: &[byte], body: &[byte]): Result[OpenedRec,
     let ptLen = len(ct) - 16
     if ptLen > MAX_PLAINTEXT { return Err(ALERT_RECORD_OVERFLOW) }
     let aad = makeTls12Aad(h.seq, recType, VER_TLS12, ptLen)
-    let nonce = h.nonceForSeq(exp)
-    let pt = match aeadOpen(&h.cipher, &h.key, &nonce, &aad, ct) {
-        Ok(v) { v }
-        Err(_) { return Err(ALERT_BAD_RECORD_MAC) }
-    }
+    h.fillNonce(exp)
+    var pt = array(ptLen, byte(0))
+    if !h.aeadOpenInto(&aad, ct, mut &pt) { return Err(ALERT_BAD_RECORD_MAC) }
     h.seq = h.seq +% u64(1)
     return Ok(OpenedRec{recType: recType, payload: pt})
 }
@@ -1702,8 +1798,10 @@ pub type TlsSessionCore = record {
     rConn: HalfConn
     wConn: HalfConn
     inNet: []byte
+    inNetOff: int
     outNet: []byte
     appInBuf: []byte
+    appInOff: int
     hsMsgBuf: []byte
     cssWait: bool
     compatCcsCount: int
@@ -1766,8 +1864,10 @@ pub fn newSessionCore(cfg: TlsConfig): TlsSessionCore {
         rConn: newHalfConn(),
         wConn: newHalfConn(),
         inNet: [],
+        inNetOff: 0,
         outNet: [],
         appInBuf: [],
+        appInOff: 0,
         hsMsgBuf: [],
         cssWait: false,
         compatCcsCount: 0,
@@ -1950,6 +2050,13 @@ fn (s: mut &TlsSessionCore) verifyPeerChain(rawList: &[[]byte], isClientCert: bo
 // ---------------------------------------------------------------- Handshake Pump
 
 pub fn (s: mut &TlsSessionCore) feedNet(data: &[byte]) {
+    if s.inNetOff > 0 && s.inNetOff == len(s.inNet) {
+        s.inNet = []
+        s.inNetOff = 0
+    } else if s.inNetOff >= 32768 {
+        s.inNet = cloneBytes(&s.inNet[s.inNetOff..len(s.inNet)])
+        s.inNetOff = 0
+    }
     appendBytes(mut &s.inNet, data)
 }
 
@@ -1957,8 +2064,8 @@ pub fn (s: mut &TlsSessionCore) feedQuic(level: int, data: &[byte]) {
     if level >= 0 && level <= 3 {
         let cur = cloneBytes(&s.quicIn[level])
         var nxt = array(len(cur) + len(data), byte(0))
-        for i in 0..len(cur) { nxt[i] = cur[i] }
-        for i in 0..len(data) { nxt[len(cur) + i] = data[i] }
+        copyBytesSimd(mut &nxt, 0, &cur, 0, len(cur))
+        copyBytesSimd(mut &nxt, len(cur), data, 0, len(data))
         s.quicIn[level] = nxt
     }
 }
@@ -1975,20 +2082,29 @@ pub fn (s: mut &TlsSessionCore) takeOutNet(): []byte {
 pub fn (s: &TlsSessionCore) outNetLen(): int { return len(s.outNet) }
 
 pub fn (s: mut &TlsSessionCore) takeAppData(dst: mut &[byte]): int {
-    let n = min(len(dst), len(s.appInBuf))
+    let avail = len(s.appInBuf) - s.appInOff
+    let n = min(len(dst), avail)
     if n == 0 { return 0 }
-    for i in 0..n { dst[i] = s.appInBuf[i] }
-    s.appInBuf = cloneBytes(&s.appInBuf[n..len(s.appInBuf)])
+    copyBytesSimd(dst, 0, &s.appInBuf, s.appInOff, n)
+    s.appInOff += n
+    if s.appInOff == len(s.appInBuf) {
+        s.appInBuf = []
+        s.appInOff = 0
+    }
     return n
 }
 
-pub fn (s: &TlsSessionCore) appBuffered(): int { return len(s.appInBuf) }
+pub fn (s: &TlsSessionCore) appBuffered(): int { return len(s.appInBuf) - s.appInOff }
 
 pub fn (s: mut &TlsSessionCore) takeUnread(): []byte {
-    return replace(mut &s.inNet, [])
+    if s.inNetOff == 0 { return replace(mut &s.inNet, []) }
+    let rem = cloneBytes(&s.inNet[s.inNetOff..len(s.inNet)])
+    s.inNet = []
+    s.inNetOff = 0
+    return rem
 }
 
-pub fn (s: &TlsSessionCore) hasPartialInNet(): bool { return len(s.inNet) > 0 || len(s.hsMsgBuf) > 0 }
+pub fn (s: &TlsSessionCore) hasPartialInNet(): bool { return (len(s.inNet) - s.inNetOff) > 0 || len(s.hsMsgBuf) > 0 }
 
 pub fn (s: mut &TlsSessionCore) takeQuicEvents(): []CoreEvent {
     return replace(mut &s.quicEvents, [])
@@ -2024,15 +2140,17 @@ fn (s: mut &TlsSessionCore) requireEmptyQuicLevel(lvl: int): Result[Unit, TlsFai
 }
 
 fn (s: mut &TlsSessionCore) pumpTcpRecords(): Result[Unit, TlsFailure] {
-    while len(s.inNet) >= 5 {
-        if len(s.appInBuf) > 0 { break }
+    while len(s.inNet) - s.inNetOff >= 5 {
+        if len(s.appInBuf) - s.appInOff > 0 { break }
         // Break as soon as a complete handshake message is buffered (including post-handshake KeyUpdate!)
         if hasCompleteHsMsg(&s.hsMsgBuf) { break }
-        if !s.rConn.active && len(s.rawHsBuf) == 0 && looksLikeHttpPrefix(&s.inNet) {
+        let off = s.inNetOff
+        let avail = len(s.inNet) - off
+        if !s.rConn.active && len(s.rawHsBuf) == 0 && looksLikeHttpPrefix(&s.inNet[off..len(s.inNet)]) {
             return Err(hsFail(0, "http request"))
         }
-        let recType = int(s.inNet[0])
-        let recLen = readU16Be(&s.inNet, 3)
+        let recType = int(s.inNet[off])
+        let recLen = readU16Be(&s.inNet, off + 3)
         if recType < 20 || recType > 23 {
             return Err(s.abortAlert(ALERT_UNEXPECTED_MESSAGE, hsFail(ALERT_UNEXPECTED_MESSAGE, "wrong version number")))
         }
@@ -2046,23 +2164,25 @@ fn (s: mut &TlsSessionCore) pumpTcpRecords(): Result[Unit, TlsFailure] {
         if recLen > maxRecLen {
             return Err(s.abortAlert(ALERT_RECORD_OVERFLOW, pFail(ALERT_RECORD_OVERFLOW, "record overflow")))
         }
-        if len(s.inNet) < 5 + recLen { break }
+        if avail < 5 + recLen { break }
 
-        let hdr = cloneBytes(&s.inNet[0..5])
-        let body = cloneBytes(&s.inNet[5..5 + recLen])
-        s.inNet = cloneBytes(&s.inNet[5 + recLen..len(s.inNet)])
+        let verLo = s.inNet[off + 1]
+        let firstBodyByte = if recLen > 0 { s.inNet[off + 5] } else { byte(0) }
+        s.inNetOff = off + 5 + recLen
 
         // Handle unencrypted TLS 1.3 middlebox compatibility CCS strictly during handshake only
         if recType == REC_CCS && s.ver == VER_TLS13 {
-            if s.isOpen() || hdr[1] != byte(0x03) || len(body) != 1 || body[0] != byte(1) ||
+            if s.isOpen() || verLo != byte(0x03) || recLen != 1 || firstBodyByte != byte(1) ||
                s.compatCcsCount >= MAX_COMPAT_CCS || len(s.hsMsgBuf) != 0 {
                 return Err(s.abortAlert(ALERT_UNEXPECTED_MESSAGE, pFail(ALERT_UNEXPECTED_MESSAGE, "unexpected change cipher spec")))
             }
             s.compatCcsCount += 1
+            if s.inNetOff == len(s.inNet) { s.inNet = []; s.inNetOff = 0 }
             continue
         }
 
-        let openedR = s.rConn.openRecord(&hdr, &body)
+        let openedR = s.rConn.openRecord(&s.inNet[off..off + 5], &s.inNet[off + 5..off + 5 + recLen])
+        if s.inNetOff == len(s.inNet) { s.inNet = []; s.inNetOff = 0 }
         if openedR.isErr() {
             let al = openedR.unwrapErr()
             let msg = if al == ALERT_BAD_RECORD_MAC { "decryption failed or bad record mac" } else { alertText(al) }
@@ -2124,7 +2244,12 @@ fn (s: mut &TlsSessionCore) pumpTcpRecords(): Result[Unit, TlsFailure] {
             } else {
                 s.emptyAppCount = 0
                 s.keyUpdateCount = 0
-                appendBytes(mut &s.appInBuf, &opened.payload)
+                if len(s.appInBuf) - s.appInOff == 0 {
+                    s.appInBuf = opened.payload
+                    s.appInOff = 0
+                } else {
+                    appendBytes(mut &s.appInBuf, &opened.payload)
+                }
             }
         } else {
             return Err(s.abortAlert(ALERT_UNEXPECTED_MESSAGE, pFail(ALERT_UNEXPECTED_MESSAGE, "unexpected record type")))
@@ -3467,16 +3592,17 @@ pub fn (s: mut &TlsSessionCore) readApp(dst: mut &[byte]): Result[int, TlsFailur
     if s.cfg.isQuic || !s.isOpen() {
         return Err(pFail(ALERT_INTERNAL_ERROR, "session not open"))
     }
-    if len(s.appInBuf) > 0 { return Ok(s.takeAppData(dst)) }
+    if len(s.appInBuf) - s.appInOff > 0 { return Ok(s.takeAppData(dst)) }
     if s.closeNotified { return Ok(0) }
     while true {
-        let beforeIn = len(s.inNet)
+        let beforeIn = len(s.inNet) - s.inNetOff
         try s.pumpTcpRecords()
         if s.isOpen() && s.ver == VER_TLS13 { try s.consumePostHandshake() }
-        if len(s.appInBuf) > 0 { return Ok(s.takeAppData(dst)) }
+        if len(s.appInBuf) - s.appInOff > 0 { return Ok(s.takeAppData(dst)) }
         if s.closeNotified { return Ok(0) }
         // Keep draining if pumpTcpRecords broke early to process a post-handshake KeyUpdate/NST
-        if len(s.inNet) == beforeIn || len(s.inNet) < 5 { break }
+        let afterIn = len(s.inNet) - s.inNetOff
+        if afterIn == beforeIn || afterIn < 5 { break }
     }
     return Ok(-1) // WANT_INPUT
 }
@@ -3488,11 +3614,10 @@ pub fn (s: mut &TlsSessionCore) writeApp(data: &[byte]): Result[Unit, TlsFailure
     var off = 0
     while off < len(data) {
         let chunk = min(MAX_PLAINTEXT, len(data) - off)
-        let rec = match s.wConn.sealRecord(REC_APP, &data[off..off + chunk]) {
-            Ok(r) { r }
+        match s.wConn.sealRecordInto(mut &s.outNet, REC_APP, &data[off..off + chunk]) {
+            Ok(_) {}
             Err(e) { return Err(pFail(ALERT_INTERNAL_ERROR, e)) }
         }
-        appendBytes(mut &s.outNet, &rec)
         off += chunk
     }
     return Ok(Unit{})
