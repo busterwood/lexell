@@ -23,20 +23,21 @@ The original TLS and crypto modules ([design/tls.md](tls.md), November 2026) cal
 
 No cryptographic math was invented from scratch. The field arithmetic, curve groups, modular exponentiation, constant-time GHASH, and X.509/ASN.1 edge-case design follow **Go 1.27's `crypto/internal/fips140/*`, `crypto/x509`, `encoding/asn1`, and `encoding/pem`** — and the 64-bit Montgomery elliptic-curve field arithmetic is **mechanically translated from MIT's Coq-verified Fiat-Crypto output** as shipped in Go.
 
-### 2.1 Module Inventory (~22.3 KLOC)
+### 2.1 Module Inventory (~23.8 KLOC)
 
 | Module | Lines | Role | Provenance / Inspiration |
 |---|---:|---|---|
 | `lib/crypto_fiat.lxl` | 10,103 | P-256, P-384, P-521, and Ed25519-scalar 64-bit Montgomery field arithmetic | **Mechanically generated** by `lib/gen_fiat_ecc.py` from Go 1.27's `crypto/internal/fips140/{nistec/fiat,edwards25519}` (`p256_fiat64.go`, `p384_fiat64.go`, `p521_fiat64.go`, `scalar_fiat.go`), originally synthesized and formally verified in Coq by MIT's **Fiat-Crypto**. |
 | `lib/crypto_ecc.lxl` | 1,838 | X25519 (RFC 7748), Ed25519 (RFC 8032), NIST P-256 / P-384 / P-521 ECDH & ECDSA | Ported from Go 1.27's `crypto/internal/fips140/{edwards25519,nistec,ecdsa}` and `crypto/ecdh`. Complete addition formulas, canonical point/scalar checks, hedged HMAC-SHA512 + HKDF-SHA512 + 32-byte CSPRNG ECDSA nonces (`hedgedNonce`). |
+| `lib/crypto_pq.lxl` | 1,261 | FIPS 202 (SHA3-256/384/512, SHAKE128/256) and FIPS 203 (ML-KEM-768, ML-KEM-1024) | Ported from Go 1.27's `crypto/internal/fips140/{sha3,mlkem}`. Constant-time Barrett reduction, NTT/inverse-NTT, strict encapsulation-key modulus checks (`< 3329`), and constant-time FO implicit rejection. |
 | `lib/crypto_rsa.lxl` | 833 | Fixed-width constant-time modular arithmetic (`bigmod`), RSA PKCS#1 v1.5 & RSA-PSS (RFC 8017) | Ported from Go 1.27's `crypto/internal/fips140/{bigmod,rsa}`. Fixed-window Montgomery `expMod`, CRT signing with Bellcore fault-injection verification (`m^e == c mod N`). |
 | `lib/crypto_sym.lxl` | 900 | AES-128/192/256 (ECB/CBC), AES-GCM (SP 800-38D), ChaCha20, Poly1305, ChaCha20-Poly1305 (RFC 8439) | AES per FIPS 197; **AES-GCM GHASH** ported from Go's `crypto/internal/fips140/aes/gcm` using **Thomas Pornin's constant-time 32-bit masked carryless multiply** (BearSSL); ChaCha20-Poly1305 ported from Go's `chacha20`/`poly1305`. |
 | `lib/crypto_hash.lxl` | 711 | MD5, SHA-1, SHA-256, SHA-384, SHA-512, streaming `Hasher`, HMAC, HKDF, TLS 1.3 `HKDF-Expand-Label`, PBKDF2, `constantTimeEq` | FIPS 180-4, RFC 1321, RFC 2104, RFC 5869, RFC 8018, RFC 8446 §7.1. Optional CPUID-guarded x86 SHA-NI block compression in runtime with pure-Lexell fallback. |
 | `lib/crypto.lxl` | 561 | High-level public crypto facade (`sha*`, `hmac*`, `hkdf*`, `pbkdf2*`, AEAD, Ed25519, X25519, ECDSA P-256, hex/base64, CSPRNG) | Preserves the existing Lexell `crypto` API over the pure-Lexell modules above. |
 | `lib/asn1.lxl` | 670 | Strict ASN.1 DER reader/writer and PEM codec | Inspired by Go's `encoding/asn1`, `encoding/pem`, and `cryptobyte`. Rejects indefinite lengths, non-minimal lengths, non-canonical integers, invalid BIT STRING padding, and trailing garbage. |
 | `lib/x509.lxl` | 1,694 | X.509 v3 parser, PKCS#1/SEC1/PKCS#8 private-key parser, RFC 5280 chain validator, RFC 6125 hostname/IP matcher, NameConstraints, OS root stores | Inspired by Go's `crypto/x509` verification rules and error taxonomy, with OpenSSL-compatible verify result codes (`10` expired, `20` untrusted issuer, `62` hostname mismatch, `64` IP mismatch). |
-| `lib/tls_msg.lxl` | 3,262 | Sans-I/O TLS 1.2 (RFC 5246) & TLS 1.3 (RFC 8446) record layer, key schedule, wire codecs, and protocol state machine | Written in Lexell from RFC 5246, RFC 8446, RFC 6066, RFC 7301, RFC 7627 (EMS), RFC 5746 (`renegotiation_info`), and RFC 9001 (QUIC-TLS). |
-| `lib/tls.lxl` | 1,160 | Public `Context`, `Engine` (memory mode), and `Conn` (task-aware socket mode) wrapper | Preserves the API specified in [design/tls.md](tls.md). |
+| `lib/tls_msg.lxl` | 3,524 | Sans-I/O TLS 1.2 (RFC 5246) & TLS 1.3 (RFC 8446) record layer, key schedule, wire codecs, PQ hybrid key exchange, and protocol state machine | Written in Lexell from RFC 5246, RFC 8446, RFC 6066, RFC 7301, RFC 7627 (EMS), RFC 5746 (`renegotiation_info`), RFC 9001 (QUIC-TLS), and `draft-ietf-tls-ecdhe-mlkem` / `draft-ietf-tls-mlkem`. |
+| `lib/tls.lxl` | 1,164 | Public `Context`, `Engine` (memory mode), and `Conn` (task-aware socket mode) wrapper | Preserves the API specified in [design/tls.md](tls.md) (plus `group()`). |
 | `lib/quic_tls.lxl` | 138 | QUIC v1 TLS 1.3 handshake bridge over `tls_msg` | Implements RFC 9001 encryption-level callbacks (`Initial`, `Handshake`, `Application`) and `quic_transport_parameters` extension (`0x0039`). |
 | `lib/quic_crypto.lxl` | 404 | QUIC v1 Initial/Handshake/1-RTT key derivation, AEAD packet protection, header protection, and key-phase updates | Implements RFC 9001 §5–§6 over `crypto_hash` and `crypto_sym`. |
 
@@ -63,7 +64,9 @@ Rather than supporting legacy TLS dialects for compatibility, the stack enforces
   - TLS 1.3: `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`.
   - TLS 1.2: `ECDHE-{ECDSA,RSA}-{AES128-GCM-SHA256,AES256-GCM-SHA384,CHACHA20-POLY1305}` only.
   - **Excluded completely:** RSA key exchange, CBC-mode suites (no Lucky13/padding-oracle surface), RC4, 3DES, static DH, export suites, and TLS compression (CRIME).
-- **Key exchange groups:** `X25519`, `secp256r1` (P-256), `secp384r1` (P-384), `secp521r1` (P-521). Low-order X25519 points (all-zero shared secret) and off-curve/identity NIST points are rejected.
+- **Key exchange groups (post-quantum hybrid by default in TLS 1.3):**
+  - TLS 1.3 post-quantum & hybrid groups: `X25519MLKEM768` (`0x11ec`, preferred default), `SecP256r1MLKEM768` (`0x11eb`), `SecP384r1MLKEM1024` (`0x11ed`), and pure `MLKEM1024` (`0x0202`). By default, TLS 1.3 clients send both `X25519MLKEM768` and classical `X25519` key shares so PQ peers complete in 1-RTT with hybrid PQ security and classical peers fall back in 1-RTT without an extra `HelloRetryRequest`.
+  - Classical ECDHE groups (TLS 1.3 fallback and TLS 1.2): `X25519`, `secp256r1` (P-256), `secp384r1` (P-384), `secp521r1` (P-521). TLS 1.2 strictly restricts negotiation to classical ECDHE groups. Low-order X25519 points, off-curve/identity NIST points, and unreduced ML-KEM encapsulation keys (`coeff >= 3329`) are rejected.
 - **Signature & key-size hygiene:**
   - MD5 and SHA-1 signatures are rejected in both TLS handshakes and X.509 chains.
   - RSA keys smaller than 2048 bits are rejected for TLS/X.509 verification.
@@ -85,9 +88,9 @@ Rather than supporting legacy TLS dialects for compatibility, the stack enforces
 
 ## 4. Test Coverage and Empirical Evidence
 
-The repository ships **25 dedicated crypto, ASN.1, X.509, TLS, and QUIC-TLS test files** containing **396 `// expect:` checks** under `lexell/lib/tests/run/`, all run under `LXL_CHECK=1` (runtime allocation/leak verification) on both the native x86-64 backend and the C backend, plus Windows x64 cross-compilation verification under Wine.
+The repository ships **26 dedicated crypto, ASN.1, X.509, TLS, and QUIC-TLS test files** containing **420 `// expect:` checks** under `lexell/lib/tests/run/`, all run under `LXL_CHECK=1` (runtime allocation/leak verification) on both the native x86-64 backend and the C backend, plus Windows x64 cross-compilation verification under Wine.
 
-### 4.1 Cryptographic Primitives and Standard Vectors (10 files, 209 checks)
+### 4.1 Cryptographic Primitives and Standard Vectors (11 files, 222 checks)
 
 | Test file | Checks | What is verified |
 |---|---:|---|
@@ -96,6 +99,7 @@ The repository ships **25 dedicated crypto, ASN.1, X.509, TLS, and QUIC-TLS test
 | `crypto_fiat_test.lxl` | 5 | Montgomery round-trips, identity, `add`, `sub`, `mul`, `square`, and `selectznz` invariants across P-256, P-384, P-521, and Ed25519 scalar limbs. |
 | `crypto_rsa_test.lxl` | 9 | RFC 8017 & Go `crypto/rsa` PKCS#1 v1.5 and RSA-PSS sign/verify vectors; Wycheproof-style invalid padding, Bleichenbacher-style malformed DigestInfo, wrong salt/hash, short-key (< 2048-bit), and modulus-overflow rejections; CRT signing + verification check. |
 | `crypto_ecc_test.lxl` | 51 | RFC 7748 X25519 (including 1,000-iteration ladder and all-zero low-order point rejection); RFC 8032 Ed25519 official vectors + malleability (`S >= L`), non-canonical point, and wrong-length rejections; NIST P-256, P-384, P-521 ECDH & ECDSA (off-curve, infinity, non-canonical coordinates, `r=0`/`s=0`/`r>=N`/`s>=N`, non-minimal DER signatures). |
+| `crypto_pq_test.lxl` | 13 | FIPS 202 SHA3-256/384/512 and SHAKE128/256 KATs (empty, `"abc"`, 56-byte, 300-byte multi-rate streaming); Go 1.27 FIPS 140-3 ML-KEM-768 CAST (`ek` hash, `K`, and implicit-rejection `Kr`); ML-KEM-1024 KATs, round-trips, ciphertext-tamper implicit rejection, unreduced-coefficient (`>= 3329`) rejection, and invalid-length checks. |
 | `crypto_basic.lxl`, `crypto_modern.lxl` | 52 | High-level `crypto` API, PBKDF2 on task blocking pool, CSPRNG, hex/base64, `constantTimeEq`. |
 | `quic_crypto_keys.lxl`, `quic_crypto_packets.lxl` | 48 | RFC 9001 Appendix A exact QUIC v1 Initial/Handshake/1-RTT key derivation, AEAD packet protection, header protection, and key-phase updates. |
 
@@ -107,11 +111,13 @@ The repository ships **25 dedicated crypto, ASN.1, X.509, TLS, and QUIC-TLS test
 | `x509_test.lxl` | 33 | Certificate & PKCS#1/SEC1/PKCS#8 key parsing, chain building, validity windows, BasicConstraints, `maxPathLen`, KeyUsage, EKU, SAN DNS/wildcard/IP matching, permitted/excluded NameConstraints, SHA-1/MD5 rejection. |
 | `x509_go_test.lxl` | 14 | Direct ports of Go `crypto/x509` tricky fixtures: intermediate chains, unknown critical extensions, IPv4-mapped IPv6 rejection in SANs and NameConstraints, exact RFC 6125 wildcard boundaries, PKCS#8 trailing bytes, key-algorithm mismatches. |
 
-### 4.3 TLS State Machine & Adversarial Negative Tests (1 file, 24 scenarios)
+### 4.3 TLS State Machine & Adversarial Negative Tests (1 file, 35 scenarios)
 
-`tls_msg_test.lxl` exercises the sans-I/O engine directly with both positive handshakes (TLS 1.3, TLS 1.2, QUIC-TLS, TLS 1.3 `KeyUpdate`, HRR + middlebox CCS, byte-by-byte TCP & QUIC delivery) and **17 adversarial/negative scenarios**:
+`tls_msg_test.lxl` exercises the sans-I/O engine directly with positive handshakes (TLS 1.3 default `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, pure `MLKEM1024`, PQ HRR, classical 1-RTT fallback, TLS 1.2 ignoring PQ groups, QUIC-TLS PQ, TLS 1.3 `KeyUpdate`, HRR + middlebox CCS, byte-by-byte TCP & QUIC delivery) and **20 adversarial/negative scenarios**:
 
 - AEAD ciphertext/tag tamper (`ALERT_BAD_RECORD_MAC`)
+- ML-KEM ciphertext bit-flip in `ServerHello` (implicit rejection -> `ALERT_BAD_RECORD_MAC`)
+- Unreduced ML-KEM encapsulation key (`coeff >= 3329`) and truncated PQ key share (`ALERT_ILLEGAL_PARAMETER`)
 - Plaintext handshake coalescing across encryption key transition
 - TLS 1.2 ServerHello downgrade-canary detection
 - Post-handshake CCS rejection
@@ -133,8 +139,10 @@ The repository ships **25 dedicated crypto, ASN.1, X.509, TLS, and QUIC-TLS test
 
 - **OpenSSL 3 live interoperability** (checked on every test run when the `openssl` CLI is installed):
   - `tls_openssl.lxl`, `tls_verify.lxl`, `tls_alpn.lxl`, `tls_endpoint.lxl`, `tls_memory.lxl`, `tls_tasks.lxl` (200 concurrent tasks, slow handshakes, deadlines, cancellation, `detach`), `http_tls.lxl`, `http_h2_tls.lxl`, `http_server_tls.lxl`, `openai_tls.lxl`, `quic_tls_handshake.lxl`, `quic_handshake_live.lxl`.
-- **Go 1.27 `crypto/tls` cross-interop matrix (47/47 passed, 2026-12-07):**
-  - Tested bidirectionally (**Lexell client ↔ Go server** and **Go client ↔ Lexell server**) across TLS 1.2 and TLS 1.3: RSA-2048/4096, ECDSA P-256/P-384/P-521, Ed25519, mTLS (valid, missing, untrusted client cert), ALPN negotiation and mismatch, SNI (standard, trailing dot, IP literal), `HelloRetryRequest`, `KeyUpdate`, 131 KiB bidirectional transfers, multi-record (>16 KiB) certificate chains, `close_notify`, and version-mismatch rejection.
+- **Go 1.27 `crypto/tls` cross-interop matrices (47/47 general + 15/15 post-quantum passed, 2026-12-07):**
+  - General matrix (47/47): bidirectional (**Lexell client ↔ Go server** and **Go client ↔ Lexell server**) across TLS 1.2 and TLS 1.3: RSA-2048/4096, ECDSA P-256/P-384/P-521, Ed25519, mTLS (valid, missing, untrusted client cert), ALPN negotiation and mismatch, SNI (standard, trailing dot, IP literal), `HelloRetryRequest`, `KeyUpdate`, 131 KiB bidirectional transfers, multi-record (>16 KiB) certificate chains, `close_notify`, and version-mismatch rejection.
+  - Post-quantum matrix (15/15): bidirectional across `X25519MLKEM768` (1-RTT default), `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, pure `MLKEM1024` (both direct and via `HelloRetryRequest`), classical `X25519` / `P-256` / `P-384` fallback, and TLS 1.2 classical negotiation.
+  - Live HTTP/3 QUIC v1 test (`quic_handshake_live.lxl`): verified against `curl --http3-only` (ngtcp2/nghttp3).
 - **Windows x64 (`--target win64`) verification:**
   - Pure-Lexell crypto, ASN.1, X.509, and in-memory TLS tests compile to native PE32+ and pass under Wine with zero OpenSSL DLLs installed (`lexell/tests/run_win.py`).
 
@@ -161,7 +169,7 @@ If you are evaluating this stack for production use, weigh these limitations car
 5. **Features intentionally omitted or not yet implemented:**
    - **Revocation:** No CRL checking, OCSP, or OCSP stapling (matches the default behavior of Go's `crypto/tls` and OpenSSL unless explicitly enabled).
    - **Session resumption & 0-RTT:** Every handshake is a full handshake; TLS 1.3 PSK / session tickets, TLS 1.2 session IDs, and 0-RTT early data are not implemented.
-   - **Post-quantum hybrid key exchange:** `X25519MLKEM768` is not implemented yet.
+   - **Post-quantum signatures:** `ML-DSA` (FIPS 204) for X.509 certificates and TLS 1.3 `CertificateVerify` is not implemented yet (key exchange is PQ-ready via ML-KEM-768/1024; authentication is still classical RSA/ECDSA/Ed25519).
    - **Server-side SNI certificate dispatch:** A server `Context` serves one certificate chain (no per-SNI callback yet).
    - **No FIPS 140-3 certification.**
 
@@ -172,4 +180,4 @@ If you are evaluating this stack for production use, weigh these limitations car
 1. **Hardware AES-NI + PCLMULQDQ (with bitsliced fallback)** to remove the AES T-table cache-timing exposure and improve bulk TLS throughput.
 2. **Explicit memory zeroization (`crypto.zeroize`)** backed by a compiler-opaque runtime barrier on drop for secret key buffers and TLS key schedules.
 3. **Continuous fuzzing and BoGo integration:** Run coverage-guided fuzzing (`libFuzzer` via the C backend) over `asn1.lxl`, `x509.lxl`, and `tls_msg.lxl`, and wire BoringSSL's `BoGo` TLS test runner into CI.
-4. **Post-quantum hybrid key exchange (`X25519MLKEM768`)** for TLS 1.3.
+4. **Post-quantum signatures (`ML-DSA-44/65/87`, FIPS 204)** in `crypto_pq.lxl`, `x509.lxl`, and TLS 1.3 `CertificateVerify`.

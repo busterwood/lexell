@@ -67,7 +67,7 @@ for leaks.
 | `par.lxl` | 50 | par.map: a map over a slice on a pool of threads, of a closure the compiler proves pure (design/parallel.md) |
 | `net.lxl` | 1,118 | TCP over IPv4 and IPv6 for tasks: listen (also with SO_REUSEPORT), accept, connect, read, write; name lookup and dial |
 | `udp.lxl` | 497 | non-blocking UDP over IPv4 and IPv6 for tasks (`bind`, `recvFrom`/`recvFromFor`, `sendTo`, `tryRecv`/`trySend`, `Sender`, truncation detection) via `lxllib_fd_wait` |
-| `tls.lxl` | 1,215 | pure-Lexell TLS 1.2 and 1.3: an engine over memory buffers, connections over net sockets for tasks, and `QuicSsl` for QUIC; client and server contexts, verification, pins, client certificates, ALPN |
+| `tls.lxl` | 1,164 | pure-Lexell TLS 1.2 and 1.3 (with post-quantum hybrid `X25519MLKEM768` / `SecP256r1MLKEM768` / `SecP384r1MLKEM1024` / `MLKEM1024`): an engine over memory buffers, connections over net sockets for tasks, and `QuicSsl` for QUIC; client and server contexts, verification, pins, client certificates, ALPN |
 | `proc.lxl` | 614 | other programs: start with pipes, a Command's environment, directory and streams; wait on a pidfd as a task; output, communicate, run; cancellation sends SIGTERM then SIGKILL; PATH lookup in the child's environment; optional process group |
 | `url.lxl` | 552 | URLs for http and https (RFC 3986): parse, resolve, percent-encoding, queries |
 | `hpack.lxl` | 496 | HPACK (RFC 7541) header compression and bounded decoding for HTTP/2, with static/dynamic tables and canonical Huffman coding |
@@ -988,7 +988,7 @@ try c.close()                                       // close_notify
   without close_notify; the socket and what arrived after the last
   record), `intoParts(): Parts {engine, sock}` (moves the engine and socket
   out so full-duplex protocols such as HTTP/2 can split `sock` into halves
-  while driving `engine` in memory mode), `version()`, `cipher()`, `alpn()`,
+  while driving `engine` in memory mode), `version()`, `cipher()`, `group()`, `alpn()`,
   `peer()`, `closeNotified()`, `engine()`, `peerAddr()`, `localAddr()`,
   `setNoDelay(on)`; `over(e, sock)` puts an engine (from memory mode) over a
   socket. Calls park their task on the socket; dropping an open `Conn` sends
@@ -999,7 +999,7 @@ try c.close()                                       // close_notify
   call), `read(buf)` (`WANT_INPUT`: feed more), `write(data)`,
   `shutdown()`, `unread()` (fed but not used), `partial()` (whether an
   incomplete TLS record is buffered), `isOpen()`, `version()`,
-  `cipher()`, `alpn()`, `peer(): Option[Cert]` (`Cert {subject, issuer,
+  `cipher()`, `group()`, `alpn()`, `peer(): Option[Cert]` (`Cert {subject, issuer,
   notBefore, notAfter, sha256}`), `verifyResult()`, `verifyText()`,
   `resumed()`, `closeNotified()`.
 - `Error {kind, msg, code, peer, cause}`, `toStr()` `tls: KIND: msg
@@ -2089,7 +2089,8 @@ Pure-Lexell cryptography for digests, MACs, key derivation, symmetric encryption
 - **Symmetric encryption**: AEAD `aesGcmEncrypt` / `aesGcmDecrypt` (AES-128-GCM and AES-256-GCM, 12-byte nonce, returns `ciphertext || 16-byte tag`) and `chacha20Poly1305Encrypt` / `chacha20Poly1305Decrypt` (RFC 8439); legacy `aesCbcEncrypt` / `aesCbcDecrypt` (128/192/256-bit keys, optional PKCS#7 padding).
 - **Asymmetric**: Ed25519 (`ed25519Keygen`, `ed25519PublicKey`, `ed25519Sign`, `ed25519Verify` with 32-byte raw keys and 64-byte signatures); X25519 (`x25519Keygen`, `x25519PublicKey`, `x25519SharedSecret` with 32-byte raw keys); ECDSA P-256 (`ecdsaP256Keygen`, `ecdsaP256Sign`, `ecdsaP256Verify` with DER keys and SHA-256).
 - **Helpers**: `randomBytes`, `hex`, `unhex`, `base64`, `unbase64`.
-- Tests: `crypto_basic`, `crypto_modern` (RFC 5869, 7748, 8032, 8439 vectors).
+- **Post-quantum (`crypto_pq`)**: FIPS 202 (`sha3_256`, `sha3_384`, `sha3_512`, `shake128`, `shake256`, streaming `KeccakSponge`) and FIPS 203 (`mlkem768*`, `mlkem1024*`), used by default in TLS 1.3 (`X25519MLKEM768`).
+- Tests: `crypto_basic`, `crypto_modern`, `crypto_hash_test`, `crypto_sym_test`, `crypto_rsa_test`, `crypto_ecc_test`, `crypto_fiat_test`, `crypto_pq_test`.
 
 ### tns, oracle
 
