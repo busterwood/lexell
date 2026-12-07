@@ -50,6 +50,8 @@ providers:
   local:                                # an OpenAI-compatible server on this machine
     name: Local
     base_url: http://127.0.0.1:8000/v1  # no api_key: none is sent
+    # ca_file: ~/certs/corp-ca.pem      # custom PEM CA bundle for https (self-signed/internal CA)
+    # insecure_skip_verify: true        # skip TLS certificate verification for https
     models:
       qwen3.6-35b-a3b:
         context: 204800

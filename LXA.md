@@ -323,6 +323,8 @@ providers:
         thinking: { style: deepseek, default: high, preserve: true }
 ```
 
+For HTTPS servers using an internal CA or self-signed certificate, a provider entry also accepts `ca_file` (path to a PEM CA bundle; `~/` is expanded) and `insecure_skip_verify: true` (skip certificate verification).
+
 Gemini keys come from Google AI Studio and are billed by Google Cloud, apart from a
 Google AI subscription (the plans include some monthly Cloud credit). Google lets no
 third-party agent sign in with a Gemini plan, so lxa does not offer that.
