@@ -4768,9 +4768,8 @@ int64_t lxllib_fd_wait(int64_t fd, int64_t dir, int64_t ms, bool cancellable, co
 
 int64_t lxllib_proc_write(int64_t fd, const void* b, int64_t n) { return lxllib_write(fd, b, n); }
 
-/* OpenSSL's RAND_bytes (lib/tls.lxl): Win32's RtlGenRandom through advapi32's SystemFunction036 */
-DLLIMP int WINAPI SystemFunction036(void* buf, uint32_t len);
-int RAND_bytes(void* buf, int32_t n) { return SystemFunction036(buf, (uint32_t)n); }
+/* Win32's RtlGenRandom through advapi32's SystemFunction036 (returns 1-byte BOOLEAN) */
+DLLIMP uint8_t WINAPI SystemFunction036(void* buf, uint32_t len);
 
 /* the working directory as a C string (rt.h's lxl_getcwd): a buffer of the runtime's own */
 void* lxl_getcwd(void) {
@@ -4784,6 +4783,9 @@ void* lxl_getcwd(void) {
    does gets SQLITE_CANTOPEN when no DLL is there. Signatures are lib's own. */
 
 DLLIMP void* WINAPI LoadLibraryA(const char* name);
+DLLIMP void* WINAPI LoadLibraryExA(const char* name, void* hFile, uint32_t flags);
+DLLIMP int32_t WINAPI FreeLibrary(void* mod);
+DLLIMP uint32_t WINAPI GetSystemDirectoryA(char* buf, uint32_t size);
 DLLIMP void* WINAPI GetProcAddress(void* mod, const char* name);
 
 static void* rt_sql3_mod;
@@ -5497,186 +5499,64 @@ int inotify_init1(int flags) { (void)flags; rt_errno = 38; return -1; }      /* 
 int inotify_add_watch(int fd, const char* path, uint32_t mask) { (void)fd; (void)path; (void)mask; rt_errno = 38; return -1; }
 int inotify_rm_watch(int fd, int wd) { (void)fd; (void)wd; rt_errno = 38; return -1; }
 
-/* ------------------------------------------------------------ OpenSSL, loaded when first used
-   lib/tls.lxl names libssl's and libcrypto's API. No OpenSSL ships with Windows, so the modules
-   are loaded on first use (LXL_OPENSSL=dir is searched first) and each call goes through
-   GetProcAddress: HTTPS works when the DLLs are beside the program or on PATH, and reports an
-   error when they are not. Signatures are lib/tls.lxl's own. */
+/* Windows system root store ("ROOT"): writes [u32_le len + DER bytes] records into dst
+   when cap allows and returns total bytes needed (>= 0), or -errno if crypt32 is unavailable. */
+typedef struct {
+    uint32_t dwCertEncodingType;
+    const uint8_t* pbCertEncoded;
+    uint32_t cbCertEncoded;
+    void* pCertInfo;
+    void* hCertStore;
+} rt_cert_ctx;
 
-static void* rt_ossl_ssl;
-static void* rt_ossl_crypto;
-static int rt_ossl_tried;
-
-static void* rt_ossl_one(const char* name, void** slot) {
-    if (*slot) return *slot;
-    const char* dir = getenv("LXL_OPENSSL");
-    if (dir && *dir) {
-        char path[1024];
-        snprintf(path, sizeof path, "%s\\%s", dir, name);
-        *slot = LoadLibraryA(path);
-        if (*slot) return *slot;
+int64_t lxllib_win_root_certs(uint8_t* dst, int64_t cap) {
+    if (cap < 0) return -22;
+    typedef void* (WINAPI* rt_cert_open_fn)(void*, const uint16_t*);
+    typedef const rt_cert_ctx* (WINAPI* rt_cert_enum_fn)(void*, const rt_cert_ctx*);
+    typedef int32_t (WINAPI* rt_cert_close_fn)(void*, uint32_t);
+    /* LOAD_LIBRARY_SEARCH_SYSTEM32 (0x800) prevents DLL search-order hijacking */
+    void* c32 = LoadLibraryExA("crypt32.dll", 0, 0x00000800u);
+    if (!c32) {
+        char sysdir[512];
+        uint32_t sl = GetSystemDirectoryA(sysdir, (uint32_t)(sizeof(sysdir) - 16));
+        if (sl > 0 && sl < sizeof(sysdir) - 16) {
+            static const char suffix[] = "\\crypt32.dll";
+            for (uint32_t i = 0; i < sizeof(suffix); i++) sysdir[sl + i] = suffix[i];
+            c32 = LoadLibraryA(sysdir);
+        }
     }
-    *slot = LoadLibraryA(name);
-    return *slot;
+    if (!c32) return -2;
+    rt_cert_open_fn pOpen = (rt_cert_open_fn)(void*)GetProcAddress(c32, "CertOpenSystemStoreW");
+    rt_cert_enum_fn pEnum = (rt_cert_enum_fn)(void*)GetProcAddress(c32, "CertEnumCertificatesInStore");
+    rt_cert_close_fn pClose = (rt_cert_close_fn)(void*)GetProcAddress(c32, "CertCloseStore");
+    if (!pOpen || !pEnum || !pClose) { FreeLibrary(c32); return -2; }
+    static const uint16_t root_name[5] = {'R', 'O', 'O', 'T', 0};
+    void* store = pOpen(0, root_name);
+    if (!store) { FreeLibrary(c32); return -2; }
+    int64_t need = 0;
+    const rt_cert_ctx* ctx = 0;
+    while ((ctx = pEnum(store, ctx)) != 0) {
+        if ((ctx->dwCertEncodingType & 1u) == 0 || !ctx->pbCertEncoded || ctx->cbCertEncoded == 0) continue;
+        uint32_t n = ctx->cbCertEncoded;
+        int64_t entry = 4 + (int64_t)n;
+        if (need > 0x7fffffffffffffffLL - entry) {
+            pClose(store, 0);
+            FreeLibrary(c32);
+            return -75;
+        }
+        if (dst && need + entry <= cap) {
+            dst[need + 0] = (uint8_t)(n & 255u);
+            dst[need + 1] = (uint8_t)((n >> 8) & 255u);
+            dst[need + 2] = (uint8_t)((n >> 16) & 255u);
+            dst[need + 3] = (uint8_t)((n >> 24) & 255u);
+            for (uint32_t i = 0; i < n; i++) dst[need + 4 + (int64_t)i] = ctx->pbCertEncoded[i];
+        }
+        need += entry;
+    }
+    pClose(store, 0);
+    FreeLibrary(c32);
+    return need;
 }
-static void* rt_ossl_dll(const char* const* names, int n, void** slot) {
-    for (int i = 0; i < n; i++) {
-        if (rt_ossl_one(names[i], slot)) return *slot;
-    }
-    return 0;
-}
-static void* rt_ossl(const char* name) {
-    if (!rt_ossl_tried) {
-        static const char* const ssl[] = {"libssl-3-x64.dll", "libssl-3.dll", "libssl-1_1-x64.dll",
-                                          "libssl-1_1.dll", "ssleay32.dll"};
-        static const char* const cry[] = {"libcrypto-3-x64.dll", "libcrypto-3.dll", "libcrypto-1_1-x64.dll",
-                                          "libcrypto-1_1.dll", "libeay32.dll"};
-        rt_ossl_tried = 1;
-        rt_ossl_dll(ssl, 5, &rt_ossl_ssl);
-        rt_ossl_dll(cry, 5, &rt_ossl_crypto);
-    }
-    void* p = rt_ossl_ssl ? (void*)GetProcAddress(rt_ossl_ssl, name) : 0;
-    if (!p && rt_ossl_crypto) p = (void*)GetProcAddress(rt_ossl_crypto, name);
-    return p;
-}
-
-#define OSS(name, ret, params, args, fail)       \
-    ret name params {                            \
-        typedef ret (*rt_ossl_t) params;         \
-        static rt_ossl_t rt_ossl_fn;             \
-        if (!rt_ossl_fn) rt_ossl_fn = (rt_ossl_t)rt_ossl(#name); \
-        if (!rt_ossl_fn) return fail;            \
-        return rt_ossl_fn args;                  \
-    }
-#define OSSV(name, params, args)                 \
-    void name params {                           \
-        typedef void (*rt_ossl_t) params;        \
-        static rt_ossl_t rt_ossl_fn;             \
-        if (!rt_ossl_fn) rt_ossl_fn = (rt_ossl_t)rt_ossl(#name); \
-        if (rt_ossl_fn) rt_ossl_fn args;         \
-    }
-
-OSS(EVP_sha1, void*, (void), (), 0)
-OSS(EVP_sha256, void*, (void), (), 0)
-OSS(EVP_sha384, void*, (void), (), 0)
-OSS(EVP_sha512, void*, (void), (), 0)
-OSS(EVP_md5, void*, (void), (), 0)
-OSS(EVP_Digest, int32_t, (void* data, int64_t n, void* md, void* size, void* t, void* impl), (data, n, md, size, t, impl), 0)
-OSS(EVP_MD_CTX_new, void*, (void), (), 0)
-OSSV(EVP_MD_CTX_free, (void* c), (c))
-OSS(EVP_DigestInit_ex, int32_t, (void* c, void* t, void* impl), (c, t, impl), 0)
-OSS(EVP_DigestUpdate, int32_t, (void* c, void* data, int64_t n), (c, data, n), 0)
-OSS(EVP_DigestFinal_ex, int32_t, (void* c, void* md, void* size), (c, md, size), 0)
-OSS(PKCS5_PBKDF2_HMAC, int32_t, (void* pass, int32_t passlen, void* salt, int32_t saltlen, int32_t iter, void* md, int32_t keylen, void* out), (pass, passlen, salt, saltlen, iter, md, keylen, out), 0)
-OSS(HMAC, void*, (void* md, void* key, int32_t keylen, void* d, int64_t n, void* out, void* outl), (md, key, keylen, d, n, out, outl), 0)
-OSS(EVP_aes_128_cbc, void*, (void), (), 0)
-OSS(EVP_aes_192_cbc, void*, (void), (), 0)
-OSS(EVP_aes_256_cbc, void*, (void), (), 0)
-OSS(EVP_aes_128_gcm, void*, (void), (), 0)
-OSS(EVP_aes_256_gcm, void*, (void), (), 0)
-OSS(EVP_chacha20_poly1305, void*, (void), (), 0)
-OSS(EVP_CIPHER_CTX_new, void*, (void), (), 0)
-OSSV(EVP_CIPHER_CTX_free, (void* c), (c))
-OSS(EVP_CIPHER_CTX_set_padding, int32_t, (void* c, int32_t pad), (c, pad), 0)
-OSS(EVP_CIPHER_CTX_ctrl, int32_t, (void* c, int32_t kind, int32_t arg, void* p), (c, kind, arg, p), 0)
-OSS(EVP_CipherInit_ex, int32_t, (void* c, void* t, void* impl, void* key, void* iv, int32_t enc), (c, t, impl, key, iv, enc), 0)
-OSS(EVP_CipherUpdate, int32_t, (void* c, void* out, void* outl, void* inp, int32_t inl), (c, out, outl, inp, inl), 0)
-OSS(EVP_CipherFinal_ex, int32_t, (void* c, void* out, void* outl), (c, out, outl), 0)
-OSS(EVP_PKEY_new_raw_private_key, void*, (int32_t kind, void* e, void* priv, int64_t len), (kind, e, priv, len), 0)
-OSS(EVP_PKEY_new_raw_public_key, void*, (int32_t kind, void* e, void* pubk, int64_t len), (kind, e, pubk, len), 0)
-OSS(EVP_PKEY_get_raw_public_key, int32_t, (void* pkey, void* pubk, void* len), (pkey, pubk, len), 0)
-OSSV(EVP_PKEY_free, (void* pkey), (pkey))
-OSS(EVP_PKEY_Q_keygen, void*, (void* libctx, void* propq, const char* typeName, void* a3), (libctx, propq, typeName, a3), 0)
-OSS(EVP_PKEY_CTX_new, void*, (void* pkey, void* e), (pkey, e), 0)
-OSSV(EVP_PKEY_CTX_free, (void* ctx), (ctx))
-OSS(EVP_PKEY_derive_init, int32_t, (void* ctx), (ctx), 0)
-OSS(EVP_PKEY_derive_set_peer, int32_t, (void* ctx, void* peer), (ctx, peer), 0)
-OSS(EVP_PKEY_derive, int32_t, (void* ctx, void* key, void* keylen), (ctx, key, keylen), 0)
-OSS(EVP_DigestSignInit, int32_t, (void* ctx, void* pctx, void* md, void* e, void* pkey), (ctx, pctx, md, e, pkey), 0)
-OSS(EVP_DigestSign, int32_t, (void* ctx, void* sig, void* siglen, void* tbs, int64_t tbslen), (ctx, sig, siglen, tbs, tbslen), 0)
-OSS(EVP_DigestVerifyInit, int32_t, (void* ctx, void* pctx, void* md, void* e, void* pkey), (ctx, pctx, md, e, pkey), 0)
-OSS(EVP_DigestVerify, int32_t, (void* ctx, void* sig, int64_t siglen, void* tbs, int64_t tbslen), (ctx, sig, siglen, tbs, tbslen), 0)
-OSS(i2d_PUBKEY, int32_t, (void* pkey, void* pp), (pkey, pp), 0)
-OSS(d2i_PUBKEY, void*, (void* a, void* pp, int64_t length), (a, pp, length), 0)
-OSS(i2d_PrivateKey, int32_t, (void* pkey, void* pp), (pkey, pp), 0)
-OSS(d2i_PrivateKey, void*, (int32_t kind, void* a, void* pp, int64_t length), (kind, a, pp, length), 0)
-OSS(CRYPTO_memcmp, int32_t, (void* a, void* b, int64_t n), (a, b, n), 0)
-OSS(ERR_get_error, uint64_t, (void), (), 0)
-OSSV(ERR_clear_error, (void), ())
-OSS(ERR_reason_error_string, void*, (uint64_t e), (e), 0)
-OSS(EVP_aes_128_ecb, void*, (void), (), 0)
-OSS(EVP_aes_256_ecb, void*, (void), (), 0)
-OSS(EVP_chacha20, void*, (void), (), 0)
-OSS(EVP_EncryptInit_ex, int32_t, (void* c, void* t, void* impl, void* key, void* iv), (c, t, impl, key, iv), 0)
-OSS(EVP_DecryptInit_ex, int32_t, (void* c, void* t, void* impl, void* key, void* iv), (c, t, impl, key, iv), 0)
-OSS(EVP_EncryptUpdate, int32_t, (void* c, void* out, void* outl, void* inp, int32_t inl), (c, out, outl, inp, inl), 0)
-OSS(EVP_DecryptUpdate, int32_t, (void* c, void* out, void* outl, void* inp, int32_t inl), (c, out, outl, inp, inl), 0)
-OSS(EVP_EncryptFinal_ex, int32_t, (void* c, void* out, void* outl), (c, out, outl), 0)
-OSS(EVP_DecryptFinal_ex, int32_t, (void* c, void* out, void* outl), (c, out, outl), 0)
-OSS(SSL_do_handshake, int32_t, (void* s), (s), 0)
-OSS(SSL_get_error, int32_t, (void* s, int32_t r), (s, r), 0)
-OSS(SSL_read_ex, int32_t, (void* s, void* b, int64_t n, void* got), (s, b, n, got), 0)
-OSS(SSL_set_num_tickets, int32_t, (void* s, int64_t n), (s, n), 0)
-OSSV(ERR_error_string_n, (uint64_t e, void* buf, int64_t n), (e, buf, n))
-OSS(TLS_client_method, void*, (void), (), 0)
-OSS(TLS_server_method, void*, (void), (), 0)
-OSS(SSL_CTX_new, void*, (void* m), (m), 0)
-OSSV(SSL_CTX_free, (void* c), (c))
-OSS(SSL_CTX_up_ref, int32_t, (void* c), (c), 0)
-OSS(SSL_CTX_ctrl, int64_t, (void* c, int32_t cmd, int64_t larg, void* parg), (c, cmd, larg, parg), 0)
-OSS(SSL_CTX_set_options, uint64_t, (void* c, uint64_t op), (c, op), 0)
-OSSV(SSL_CTX_set_verify, (void* c, int32_t mode, void* cb), (c, mode, cb))
-OSS(SSL_CTX_set_default_verify_paths, int32_t, (void* c), (c), 0)
-OSS(SSL_CTX_load_verify_file, int32_t, (void* c, const char* f), (c, f), 0)
-OSS(SSL_CTX_load_verify_dir, int32_t, (void* c, const char* d), (c, d), 0)
-OSS(SSL_CTX_use_certificate_chain_file, int32_t, (void* c, const char* f), (c, f), 0)
-OSS(SSL_CTX_use_PrivateKey_file, int32_t, (void* c, const char* f, int32_t kind), (c, f, kind), 0)
-OSS(SSL_CTX_check_private_key, int32_t, (void* c), (c), 0)
-OSS(SSL_CTX_set_alpn_protos, int32_t, (void* c, const uint8_t* p, uint32_t n), (c, p, n), 0)
-OSSV(SSL_CTX_set_alpn_select_cb, (void* c, void* cb, void* arg), (c, cb, arg))
-OSS(SSL_select_next_proto, int32_t, (void* out, void* outlen, void* srv, uint32_t srvlen, void* cli, uint32_t clilen), (out, outlen, srv, srvlen, cli, clilen), 0)
-OSS(SSL_set_ex_data, int32_t, (void* s, int32_t idx, void* p), (s, idx, p), 0)
-OSS(SSL_set_alpn_protos, int32_t, (void* s, const uint8_t* p, uint32_t n), (s, p, n), 0)
-OSS(SSL_get_ex_data, void*, (void* s, int32_t idx), (s, idx), 0)
-OSS(SSL_new, void*, (void* c), (c), 0)
-OSSV(SSL_free, (void* s), (s))
-OSSV(SSL_set_bio, (void* s, void* r, void* w), (s, r, w))
-OSSV(SSL_set_connect_state, (void* s), (s))
-OSSV(SSL_set_accept_state, (void* s), (s))
-OSS(SSL_ctrl, int64_t, (void* s, int32_t cmd, int64_t larg, const char* parg), (s, cmd, larg, parg), 0)
-OSS(SSL_set1_host, int32_t, (void* s, const char* h), (s, h), 0)
-OSS(SSL_read, int32_t, (void* s, void* b, int32_t n), (s, b, n), 0)
-OSS(SSL_write, int32_t, (void* s, void* b, int32_t n), (s, b, n), 0)
-OSS(SSL_shutdown, int32_t, (void* s), (s), 0)
-OSS(SSL_get_shutdown, int32_t, (void* s), (s), 0)
-OSS(SSL_get_verify_result, int64_t, (void* s), (s), 0)
-OSS(SSL_get_version, void*, (void* s), (s), 0)
-OSS(SSL_get_current_cipher, void*, (void* s), (s), 0)
-OSS(SSL_CIPHER_get_name, void*, (void* c), (c), 0)
-OSS(SSL_get1_peer_certificate, void*, (void* s), (s), 0)
-OSS(SSL_get_certificate, void*, (void* s), (s), 0)
-OSSV(SSL_get0_alpn_selected, (void* s, void* d, void* n), (s, d, n))
-OSS(SSL_session_reused, int32_t, (void* s), (s), 0)
-OSS(SSL_has_pending, int32_t, (void* s), (s), 0)
-OSS(BIO_s_mem, void*, (void), (), 0)
-OSS(BIO_new, void*, (void* m), (m), 0)
-OSS(BIO_read, int32_t, (void* b, void* d, int32_t n), (b, d, n), 0)
-OSS(BIO_write, int32_t, (void* b, void* d, int32_t n), (b, d, n), 0)
-OSS(BIO_ctrl, int64_t, (void* b, int32_t cmd, int64_t larg, void* parg), (b, cmd, larg, parg), 0)
-OSS(X509_verify_cert_error_string, void*, (int64_t n), (n), 0)
-OSSV(X509_free, (void* x), (x))
-OSS(X509_get_subject_name, void*, (void* x), (x), 0)
-OSS(X509_get_issuer_name, void*, (void* x), (x), 0)
-OSS(X509_NAME_oneline, void*, (void* n, void* buf, int32_t size), (n, buf, size), 0)
-OSS(X509_get0_notBefore, void*, (void* x), (x), 0)
-OSS(X509_get0_notAfter, void*, (void* x), (x), 0)
-OSS(ASN1_TIME_to_tm, int32_t, (void* t, void* tm), (t, tm), 0)
-OSS(X509_digest, int32_t, (void* x, void* md, void* out, void* n), (x, md, out, n), 0)
-OSSV(EVP_get_digestbyname, (const char* name), (name))
-OSS(OBJ_nid2sn, void*, (int32_t n), (n), 0)
-OSS(OBJ_find_sigid_algs, int32_t, (int32_t sig, void* dig, void* pk), (sig, dig, pk), 0)
-OSS(X509_get_signature_nid, int32_t, (void* x), (x), 0)
-OSS(OpenSSL_version, void*, (int32_t t), (t), 0)
 
 /* the limit on open descriptors (lib/httpserver.lxl sizes its accept pool by it): Windows has no
    RLIMIT_NOFILE, so a fixed generous count */
@@ -5700,9 +5580,17 @@ int64_t lxllib_net_spare(void) {
     if (h == INVALID_HANDLE) return -(int64_t)rt_errno_of(GetLastError());
     return rt_fd_new(h, RT_FD_FILE);
 }
-/* random bytes (lib/net's per-connection ids) */
+/* random bytes (lib/crypto_hash and lib/net): 0 on success, -errno on failure */
 int64_t lxllib_random(uint8_t* b, int64_t n) {
-    return SystemFunction036(b, (uint32_t)n) ? n : -5;
+    if (n < 0) return -22;
+    int64_t k = 0;
+    while (k < n) {
+        int64_t rem = n - k;
+        uint32_t chunk = rem > 0x7fffffffLL ? 0x7fffffffu : (uint32_t)rem;
+        if (!SystemFunction036(b + k, chunk)) return -5;
+        k += (int64_t)chunk;
+    }
+    return 0;
 }
 
 /* lib/udp.lxl calls these three by name with a descriptor, not a socket handle */

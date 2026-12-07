@@ -3337,12 +3337,17 @@ int64_t lxllib_net_spare(void) {
 /* n random bytes into b (getrandom): 0, or -errno. */
 ssize_t getrandom(void* b, size_t n, unsigned flags);
 int64_t lxllib_random(uint8_t* b, int64_t n) {
+    if (n < 0) return -22;
     int64_t k = 0;
     while (k < n) {
         ssize_t r = getrandom(b + k, (size_t)(n - k), 0);
         if (r < 0) { if (errno == EINTR) continue; return -errno; }
         k += r;
     }
+    return 0;
+}
+int64_t lxllib_win_root_certs(uint8_t* dst, int64_t cap) {
+    (void)dst; (void)cap;
     return 0;
 }
 /* The soft limit on open descriptors, raised first towards want (as far as the hard limit
