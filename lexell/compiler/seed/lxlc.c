@@ -9867,20 +9867,20 @@ static bool f736_x64gen_Gen_winArgDirect(struct S44_x64gen_Gen*, int64_t, int64_
 static void f735_x64gen_Gen_genInline(struct S44_x64gen_Gen**, int64_t, int64_t);
 static bool f734_x64gen_Gen_genCheckedOp(struct S44_x64gen_Gen**, int64_t, struct S67_x64gen_ArOp, struct S7_x64_Mem);
 static bool f733_x64gen_Gen_inlineRt(struct S44_x64gen_Gen**, int64_t, lxl_str);
-static void f760_x64gen_Gen_strAddr(struct S44_x64gen_Gen**, int64_t, int64_t);
-static bool f759_x64gen_Gen_strPlace(struct S44_x64gen_Gen*, int64_t);
-static int64_t f758_x64gen_Gen_dropInline(struct S44_x64gen_Gen*, int64_t);
-static bool f761_x64gen_Gen_placeKind(struct S44_x64gen_Gen*, int64_t);
-static void f757_x64gen_Gen_inlineDiv(struct S44_x64gen_Gen**, struct S67_x64gen_ArOp, int64_t);
-static int64_t f765_x64gen_kindMin(int64_t);
-static struct S76_x64gen_DivMagic f764_x64gen_signedMagic(int64_t, int64_t);
-static int64_t f763_x64gen_pow2Shift(int64_t);
-static bool f762_x64gen_Gen_shiftSafe(struct S44_x64gen_Gen*, int64_t, int64_t);
-static bool f756_x64gen_Gen_inlineCv(struct S44_x64gen_Gen**, lxl_str, int64_t, int64_t);
-static int64_t f766_x64gen_kindMax(int64_t);
+static void f761_x64gen_Gen_strAddr(struct S44_x64gen_Gen**, int64_t, int64_t);
+static bool f760_x64gen_Gen_strPlace(struct S44_x64gen_Gen*, int64_t);
+static int64_t f759_x64gen_Gen_dropInline(struct S44_x64gen_Gen*, int64_t);
+static bool f762_x64gen_Gen_placeKind(struct S44_x64gen_Gen*, int64_t);
+static void f758_x64gen_Gen_inlineDiv(struct S44_x64gen_Gen**, struct S67_x64gen_ArOp, int64_t);
+static int64_t f766_x64gen_kindMin(int64_t);
+static struct S76_x64gen_DivMagic f765_x64gen_signedMagic(int64_t, int64_t);
+static int64_t f764_x64gen_pow2Shift(int64_t);
+static bool f763_x64gen_Gen_shiftSafe(struct S44_x64gen_Gen*, int64_t, int64_t);
+static bool f757_x64gen_Gen_inlineCv(struct S44_x64gen_Gen**, lxl_str, int64_t, int64_t);
+static int64_t f767_x64gen_kindMax(int64_t);
+static bool f756_x64gen_Gen_below64(struct S44_x64gen_Gen*, int64_t);
 static bool f755_x64gen_Gen_inlineI128(struct S44_x64gen_Gen**, int64_t, lxl_str, int64_t);
 static bool f754_x64gen_Gen_inlineU128(struct S44_x64gen_Gen**, int64_t, lxl_str, int64_t);
-static bool f767_x64gen_Gen_below64(struct S44_x64gen_Gen*, int64_t);
 static bool f732_x64gen_Gen_genAsSlice(struct S44_x64gen_Gen**, int64_t, struct S7_x64_Mem);
 static bool f731_x64gen_Gen_genView(struct S44_x64gen_Gen**, int64_t, struct S7_x64_Mem);
 static bool f730_x64gen_Gen_inlineMath(struct S44_x64gen_Gen**, int64_t, lxl_str);
@@ -39739,7 +39739,7 @@ static lxl_arr f196_x64gen_Gen_link(struct S44_x64gen_Gen**p_g) {
   int64_t v_codeBase_11 = t10;
   (*p_g)->f_codeBase = v_codeBase_11;
   int64_t t12 = v_codeBase_11;
-  int64_t t13 = f204_ir_alignUp(rt_add_int(t12, (*p_g)->f_a->f_code.len, "x64gen.lxl:12933"), 16LL);
+  int64_t t13 = f204_ir_alignUp(rt_add_int(t12, (*p_g)->f_a->f_code.len, "x64gen.lxl:13005"), 16LL);
   int64_t v_roBase_14 = t13;
   int64_t t15 = f204_ir_alignUp((*p_g)->f_rtBssEnd, 4096LL);
   int64_t v_dataBase_16 = t15;
@@ -39758,16 +39758,16 @@ static lxl_arr f196_x64gen_Gen_link(struct S44_x64gen_Gen**p_g) {
     int64_t ap29 = 0LL;
     *(int64_t*)rt_arr_push(&v_gAddr_24, 8ULL) = ap29;
     int64_t ix30 = v_i_28;
-    bool c31 = (bool)!*((bool*)(*p_g)->f_gLive.data + rt_idx(ix30, (*p_g)->f_gLive.len, "x64gen.lxl:12943"));
+    bool c31 = (bool)!*((bool*)(*p_g)->f_gLive.data + rt_idx(ix30, (*p_g)->f_gLive.len, "x64gen.lxl:13015"));
     if (c31) {
       continue;
     }
     int64_t ix32 = v_i_28;
-    int64_t v_t_33 = (*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix32, (*p_g)->f_u->f_globals.len, "x64gen.lxl:12944")))->f_ty;
+    int64_t v_t_33 = (*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix32, (*p_g)->f_u->f_globals.len, "x64gen.lxl:13016")))->f_ty;
     int64_t ix34 = v_i_28;
-    int64_t v_init_35 = (*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix34, (*p_g)->f_u->f_globals.len, "x64gen.lxl:12945")))->f_init;
+    int64_t v_init_35 = (*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix34, (*p_g)->f_u->f_globals.len, "x64gen.lxl:13017")))->f_init;
     int64_t ix36 = v_i_28;
-    bool v_isConst_37 = (*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix36, (*p_g)->f_u->f_globals.len, "x64gen.lxl:12946")))->f_isConst;
+    bool v_isConst_37 = (*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix36, (*p_g)->f_u->f_globals.len, "x64gen.lxl:13018")))->f_isConst;
     int64_t t38 = f205_ir_Ir_alignOf((*p_g)->f_u, v_t_33);
     int64_t v_al_39 = t38;
     bool b40 = (bool)(v_init_35 < 0LL);
@@ -39785,10 +39785,10 @@ static lxl_arr f196_x64gen_Gen_link(struct S44_x64gen_Gen**p_g) {
         int64_t v_off_45 = t44;
         int64_t t46 = v_off_45;
         int64_t t47 = f206_x64gen_Gen_size(*p_g, v_t_33);
-        f207_x64gen_growTo(&v_ro_18, rt_add_int(t46, t47, "x64gen.lxl:12952"));
-        int64_t t48 = rt_add_int(v_roBase_14, v_off_45, "x64gen.lxl:12953");
+        f207_x64gen_growTo(&v_ro_18, rt_add_int(t46, t47, "x64gen.lxl:13024"));
+        int64_t t48 = rt_add_int(v_roBase_14, v_off_45, "x64gen.lxl:13025");
         int64_t ix49 = v_i_28;
-        *((int64_t*)v_gAddr_24.data + rt_idx(ix49, v_gAddr_24.len, "x64gen.lxl:12953")) = t48;
+        *((int64_t*)v_gAddr_24.data + rt_idx(ix49, v_gAddr_24.len, "x64gen.lxl:13025")) = t48;
         bool c50 = (bool)(v_init_35 >= 0LL);
         if (c50) {
           f208_x64gen_Gen_initData(p_g, &v_ro_18, (bool)1LL, v_off_45, v_init_35, &v_relocs_22);
@@ -39798,10 +39798,10 @@ static lxl_arr f196_x64gen_Gen_link(struct S44_x64gen_Gen**p_g) {
         int64_t v_off_52 = t51;
         int64_t t53 = v_off_52;
         int64_t t54 = f206_x64gen_Gen_size(*p_g, v_t_33);
-        f207_x64gen_growTo(&v_data_20, rt_add_int(t53, t54, "x64gen.lxl:12957"));
-        int64_t t55 = rt_add_int(v_dataBase_16, v_off_52, "x64gen.lxl:12958");
+        f207_x64gen_growTo(&v_data_20, rt_add_int(t53, t54, "x64gen.lxl:13029"));
+        int64_t t55 = rt_add_int(v_dataBase_16, v_off_52, "x64gen.lxl:13030");
         int64_t ix56 = v_i_28;
-        *((int64_t*)v_gAddr_24.data + rt_idx(ix56, v_gAddr_24.len, "x64gen.lxl:12958")) = t55;
+        *((int64_t*)v_gAddr_24.data + rt_idx(ix56, v_gAddr_24.len, "x64gen.lxl:13030")) = t55;
         f208_x64gen_Gen_initData(p_g, &v_data_20, (bool)0LL, v_off_52, v_init_35, &v_relocs_22);
       }
     }
@@ -39811,13 +39811,13 @@ static lxl_arr f196_x64gen_Gen_link(struct S44_x64gen_Gen**p_g) {
   int64_t end59 = (*p_g)->f_strs.len;
   for (int64_t v_i_60 = 0LL; v_i_60 < end59; v_i_60++) {
     int64_t ix61 = v_i_60;
-    lxl_str v_s_62 = *((lxl_str*)(*p_g)->f_strs.data + rt_idx(ix61, (*p_g)->f_strs.len, "x64gen.lxl:12965"));
+    lxl_str v_s_62 = *((lxl_str*)(*p_g)->f_strs.data + rt_idx(ix61, (*p_g)->f_strs.len, "x64gen.lxl:13037"));
     int64_t t63 = v_roBase_14;
-    int64_t ap64 = rt_add_int(t63, v_ro_18.len, "x64gen.lxl:12966");
+    int64_t ap64 = rt_add_int(t63, v_ro_18.len, "x64gen.lxl:13038");
     *(int64_t*)rt_arr_push(&v_sAddr_58, 8ULL) = ap64;
     int64_t end65 = (int64_t)v_s_62.len;
     for (int64_t v_j_66 = 0LL; v_j_66 < end65; v_j_66++) {
-      uint8_t t67 = rt_str_byte(v_s_62, v_j_66, "x64gen.lxl:12967");
+      uint8_t t67 = rt_str_byte(v_s_62, v_j_66, "x64gen.lxl:13039");
       uint8_t ap68 = t67;
       *(uint8_t*)rt_arr_push(&v_ro_18, 1ULL) = ap68;
     }
@@ -39835,9 +39835,9 @@ static lxl_arr f196_x64gen_Gen_link(struct S44_x64gen_Gen**p_g) {
   for (int64_t i75 = 0LL; i75 < ap74.len; i75++) {
     int64_t v_b_76 = *((int64_t*)ap74.data + i75);
     int64_t v_off_77 = v_ro_18.len;
-    f207_x64gen_growTo(&v_ro_18, rt_add_int(v_off_77, 8LL, "x64gen.lxl:12975"));
+    f207_x64gen_growTo(&v_ro_18, rt_add_int(v_off_77, 8LL, "x64gen.lxl:13047"));
     f209_x64gen_putN(&v_ro_18, v_off_77, v_b_76, 8LL);
-    int64_t ap78 = rt_add_int(v_roBase_14, v_off_77, "x64gen.lxl:12977");
+    int64_t ap78 = rt_add_int(v_roBase_14, v_off_77, "x64gen.lxl:13049");
     *(int64_t*)rt_arr_push(&v_fAddr_71, 8ULL) = ap78;
   }
   int64_t v_trapFilesAddr_79 = 0LL;
@@ -39846,12 +39846,12 @@ static lxl_arr f196_x64gen_Gen_link(struct S44_x64gen_Gen**p_g) {
     int64_t t81 = f204_ir_alignUp(v_ro_18.len, 8LL);
     f207_x64gen_growTo(&v_ro_18, t81);
     int64_t t82 = v_roBase_14;
-    v_trapFilesAddr_79 = rt_add_int(t82, v_ro_18.len, "x64gen.lxl:12983");
+    v_trapFilesAddr_79 = rt_add_int(t82, v_ro_18.len, "x64gen.lxl:13055");
     lxl_slice ap83 = rt_as_slice(&(*p_g)->f_trapFileSyms);
     for (int64_t i84 = 0LL; i84 < ap83.len; i84++) {
       int64_t v_fsym_85 = *((int64_t*)ap83.data + i84);
       int64_t v_off_86 = v_ro_18.len;
-      f207_x64gen_growTo(&v_ro_18, rt_add_int(v_off_86, 8LL, "x64gen.lxl:12986"));
+      f207_x64gen_growTo(&v_ro_18, rt_add_int(v_off_86, 8LL, "x64gen.lxl:13058"));
       struct S46_x64gen_DataReloc t87 = (struct S46_x64gen_DataReloc){.f_ro = (bool)1LL, .f_off = v_off_86, .f_sym = v_fsym_85, .f_addend = 0LL};
       struct S46_x64gen_DataReloc ap88 = t87;
       *(struct S46_x64gen_DataReloc*)rt_arr_push(&v_relocs_22, 32ULL) = ap88;
@@ -39866,28 +39866,28 @@ static lxl_arr f196_x64gen_Gen_link(struct S44_x64gen_Gen**p_g) {
     int64_t v_dynOff_94 = t93;
     int64_t t95 = f210_elf_dynSize(v_needed_2.len);
     v_dynLen_90 = t95;
-    f207_x64gen_growTo(&v_data_20, rt_add_int(v_dynOff_94, v_dynLen_90, "x64gen.lxl:12998"));
+    f207_x64gen_growTo(&v_data_20, rt_add_int(v_dynOff_94, v_dynLen_90, "x64gen.lxl:13070"));
     int64_t v_gotOff_96 = v_data_20.len;
     int64_t t97 = v_gotOff_96;
-    f207_x64gen_growTo(&v_data_20, rt_add_int(t97, rt_mul_int(8LL, (*p_g)->f_imports.len, "x64gen.lxl:13000"), "x64gen.lxl:13000"));
-    v_dynAt_89 = rt_add_int(v_dataBase_16, v_dynOff_94, "x64gen.lxl:13001");
-    v_gotAt_91 = rt_add_int(v_dataBase_16, v_gotOff_96, "x64gen.lxl:13002");
+    f207_x64gen_growTo(&v_data_20, rt_add_int(t97, rt_mul_int(8LL, (*p_g)->f_imports.len, "x64gen.lxl:13072"), "x64gen.lxl:13072"));
+    v_dynAt_89 = rt_add_int(v_dataBase_16, v_dynOff_94, "x64gen.lxl:13073");
+    v_gotAt_91 = rt_add_int(v_dataBase_16, v_gotOff_96, "x64gen.lxl:13074");
     lxl_arr a98 = rt_arr_new(0LL, 32ULL);
     lxl_arr v_rels_99 = a98;
     int64_t end100 = (*p_g)->f_imports.len;
     for (int64_t v_i_101 = 0LL; v_i_101 < end100; v_i_101++) {
       int64_t ix102 = v_i_101;
-      bool c103 = (bool)(*((int64_t*)v_symIdx_6.data + rt_idx(ix102, v_symIdx_6.len, "x64gen.lxl:13005")) > 0LL);
+      bool c103 = (bool)(*((int64_t*)v_symIdx_6.data + rt_idx(ix102, v_symIdx_6.len, "x64gen.lxl:13077")) > 0LL);
       if (c103) {
-        int64_t t104 = rt_add_int(v_gotAt_91, rt_mul_int(8LL, v_i_101, "x64gen.lxl:13006"), "x64gen.lxl:13006");
+        int64_t t104 = rt_add_int(v_gotAt_91, rt_mul_int(8LL, v_i_101, "x64gen.lxl:13078"), "x64gen.lxl:13078");
         int64_t ix105 = v_i_101;
-        struct S47_elf_DynRel t106 = (struct S47_elf_DynRel){.f_at = t104, .f_sym = *((int64_t*)v_symIdx_6.data + rt_idx(ix105, v_symIdx_6.len, "x64gen.lxl:13006")), .f_kind = 6LL, .f_addend = 0LL};
+        struct S47_elf_DynRel t106 = (struct S47_elf_DynRel){.f_at = t104, .f_sym = *((int64_t*)v_symIdx_6.data + rt_idx(ix105, v_symIdx_6.len, "x64gen.lxl:13078")), .f_kind = 6LL, .f_addend = 0LL};
         struct S47_elf_DynRel ap107 = t106;
         *(struct S47_elf_DynRel*)rt_arr_push(&v_rels_99, 32ULL) = ap107;
       } else {
-        int64_t t108 = rt_add_int(v_gotOff_96, rt_mul_int(8LL, v_i_101, "x64gen.lxl:13008"), "x64gen.lxl:13008");
+        int64_t t108 = rt_add_int(v_gotOff_96, rt_mul_int(8LL, v_i_101, "x64gen.lxl:13080"), "x64gen.lxl:13080");
         int64_t ix109 = v_i_101;
-        f209_x64gen_putN(&v_data_20, t108, rt_add_int(v_codeBase_11, *((int64_t*)v_stubOff_8.data + rt_idx(ix109, v_stubOff_8.len, "x64gen.lxl:13008")), "x64gen.lxl:13008"), 8LL);
+        f209_x64gen_putN(&v_data_20, t108, rt_add_int(v_codeBase_11, *((int64_t*)v_stubOff_8.data + rt_idx(ix109, v_stubOff_8.len, "x64gen.lxl:13080")), "x64gen.lxl:13080"), 8LL);
       }
     }
     int64_t t110 = f211_x64gen_Gen_rtSymbol(*p_g, sl943);
@@ -39897,20 +39897,20 @@ static lxl_arr f196_x64gen_Gen_link(struct S44_x64gen_Gen**p_g) {
     for (int64_t v_k_114 = 0LL; v_k_114 < end113; v_k_114++) {
       lxl_slice t115 = k6_x64gen_HOOKS;
       int64_t ix116 = v_k_114;
-      lxl_str v_h_117 = *((lxl_str*)t115.data + rt_idx(ix116, t115.len, "x64gen.lxl:13013"));
+      lxl_str v_h_117 = *((lxl_str*)t115.data + rt_idx(ix116, t115.len, "x64gen.lxl:13085"));
       int64_t t118 = f151_collections_HashMap_getOr((*p_g)->f_importSym, v_h_117, -1LL);
       int64_t ix119 = t118;
-      int64_t v_im_120 = ((struct S48_x64gen_Sym*)(*p_g)->f_syms.data + rt_idx(ix119, (*p_g)->f_syms.len, "x64gen.lxl:13014"))->f_idx;
-      int64_t t121 = rt_add_int(v_hooks_112, rt_mul_int(8LL, v_k_114, "x64gen.lxl:13015"), "x64gen.lxl:13015");
+      int64_t v_im_120 = ((struct S48_x64gen_Sym*)(*p_g)->f_syms.data + rt_idx(ix119, (*p_g)->f_syms.len, "x64gen.lxl:13086"))->f_idx;
+      int64_t t121 = rt_add_int(v_hooks_112, rt_mul_int(8LL, v_k_114, "x64gen.lxl:13087"), "x64gen.lxl:13087");
       int64_t ix122 = v_im_120;
-      struct S47_elf_DynRel t123 = (struct S47_elf_DynRel){.f_at = t121, .f_sym = *((int64_t*)v_symIdx_6.data + rt_idx(ix122, v_symIdx_6.len, "x64gen.lxl:13015")), .f_kind = 6LL, .f_addend = 0LL};
+      struct S47_elf_DynRel t123 = (struct S47_elf_DynRel){.f_at = t121, .f_sym = *((int64_t*)v_symIdx_6.data + rt_idx(ix122, v_symIdx_6.len, "x64gen.lxl:13087")), .f_kind = 6LL, .f_addend = 0LL};
       struct S47_elf_DynRel ap124 = t123;
       *(struct S47_elf_DynRel*)rt_arr_push(&v_rels_99, 32ULL) = ap124;
     }
     int64_t t125 = f204_ir_alignUp(v_ro_18.len, 8LL);
     int64_t v_tabOff_126 = t125;
     f207_x64gen_growTo(&v_ro_18, v_tabOff_126);
-    struct S49_elf_Dynamic*t127 = f213_elf_dynamic(&v_needed_2, &v_ims_4, &v_rels_99, rt_add_int(v_roBase_14, v_tabOff_126, "x64gen.lxl:13019"));
+    struct S49_elf_Dynamic*t127 = f213_elf_dynamic(&v_needed_2, &v_ims_4, &v_rels_99, rt_add_int(v_roBase_14, v_tabOff_126, "x64gen.lxl:13091"));
     struct S49_elf_Dynamic*v_d_128 = t127;
     lxl_slice ap129 = rt_as_slice(&v_d_128->f_tables);
     for (int64_t i130 = 0LL; i130 < ap129.len; i130++) {
@@ -39921,9 +39921,9 @@ static lxl_arr f196_x64gen_Gen_link(struct S44_x64gen_Gen**p_g) {
     int64_t end133 = v_d_128->f_dyn.len;
     for (int64_t v_i_134 = 0LL; v_i_134 < end133; v_i_134++) {
       int64_t ix135 = v_i_134;
-      uint8_t t136 = *((uint8_t*)v_d_128->f_dyn.data + rt_idx(ix135, v_d_128->f_dyn.len, "x64gen.lxl:13021"));
-      int64_t ix137 = rt_add_int(v_dynOff_94, v_i_134, "x64gen.lxl:13021");
-      *((uint8_t*)v_data_20.data + rt_idx(ix137, v_data_20.len, "x64gen.lxl:13021")) = t136;
+      uint8_t t136 = *((uint8_t*)v_d_128->f_dyn.data + rt_idx(ix135, v_d_128->f_dyn.len, "x64gen.lxl:13093"));
+      int64_t ix137 = rt_add_int(v_dynOff_94, v_i_134, "x64gen.lxl:13093");
+      *((uint8_t*)v_data_20.data + rt_idx(ix137, v_data_20.len, "x64gen.lxl:13093")) = t136;
     }
     gl22_drop(v_d_128);
     gl23_drop(v_rels_99);
@@ -39934,57 +39934,57 @@ static lxl_arr f196_x64gen_Gen_link(struct S44_x64gen_Gen**p_g) {
   for (int64_t i141 = 0LL; i141 < ap140.len; i141++) {
     int64_t v_i_142 = *((int64_t*)ap140.data + i141);
     int64_t ix143 = v_i_142;
-    int64_t v_t_144 = (*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix143, (*p_g)->f_u->f_globals.len, "x64gen.lxl:13025")))->f_ty;
+    int64_t v_t_144 = (*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix143, (*p_g)->f_u->f_globals.len, "x64gen.lxl:13097")))->f_ty;
     int64_t t145 = v_memEnd_139;
     int64_t t146 = f205_ir_Ir_alignOf((*p_g)->f_u, v_t_144);
     int64_t t147 = f204_ir_alignUp(t145, t146);
     v_memEnd_139 = t147;
-    int64_t t148 = rt_add_int(v_dataBase_16, v_memEnd_139, "x64gen.lxl:13027");
+    int64_t t148 = rt_add_int(v_dataBase_16, v_memEnd_139, "x64gen.lxl:13099");
     int64_t ix149 = v_i_142;
-    *((int64_t*)v_gAddr_24.data + rt_idx(ix149, v_gAddr_24.len, "x64gen.lxl:13027")) = t148;
+    *((int64_t*)v_gAddr_24.data + rt_idx(ix149, v_gAddr_24.len, "x64gen.lxl:13099")) = t148;
     int64_t t150 = v_memEnd_139;
     int64_t t151 = f206_x64gen_Gen_size(*p_g, v_t_144);
-    v_memEnd_139 = rt_add_int(t150, t151, "x64gen.lxl:13028");
+    v_memEnd_139 = rt_add_int(t150, t151, "x64gen.lxl:13100");
   }
   lxl_arr a152 = rt_arr_new(0LL, 8ULL);
   lxl_arr v_addr_153 = a152;
   int64_t end154 = (*p_g)->f_syms.len;
   for (int64_t v_i_155 = 0LL; v_i_155 < end154; v_i_155++) {
     int64_t ix156 = v_i_155;
-    struct S48_x64gen_Sym v_s_157 = *((struct S48_x64gen_Sym*)(*p_g)->f_syms.data + rt_idx(ix156, (*p_g)->f_syms.len, "x64gen.lxl:13033"));
+    struct S48_x64gen_Sym v_s_157 = *((struct S48_x64gen_Sym*)(*p_g)->f_syms.data + rt_idx(ix156, (*p_g)->f_syms.len, "x64gen.lxl:13105"));
     bool c158 = (bool)(v_s_157.f_kind == 0LL);
     if (c158) {
       int64_t ix159 = v_s_157.f_idx;
-      int64_t ap160 = rt_add_int(v_codeBase_11, *((int64_t*)(*p_g)->f_funcPos.data + rt_idx(ix159, (*p_g)->f_funcPos.len, "x64gen.lxl:13035")), "x64gen.lxl:13035");
+      int64_t ap160 = rt_add_int(v_codeBase_11, *((int64_t*)(*p_g)->f_funcPos.data + rt_idx(ix159, (*p_g)->f_funcPos.len, "x64gen.lxl:13107")), "x64gen.lxl:13107");
       *(int64_t*)rt_arr_push(&v_addr_153, 8ULL) = ap160;
     } else {
       bool c161 = (bool)(v_s_157.f_kind == 1LL);
       if (c161) {
         int64_t ix162 = v_s_157.f_idx;
-        int64_t ap163 = *((int64_t*)v_gAddr_24.data + rt_idx(ix162, v_gAddr_24.len, "x64gen.lxl:13037"));
+        int64_t ap163 = *((int64_t*)v_gAddr_24.data + rt_idx(ix162, v_gAddr_24.len, "x64gen.lxl:13109"));
         *(int64_t*)rt_arr_push(&v_addr_153, 8ULL) = ap163;
       } else {
         bool c164 = (bool)(v_s_157.f_kind == 2LL);
         if (c164) {
           int64_t ix165 = v_s_157.f_idx;
-          int64_t ap166 = *((int64_t*)v_sAddr_58.data + rt_idx(ix165, v_sAddr_58.len, "x64gen.lxl:13039"));
+          int64_t ap166 = *((int64_t*)v_sAddr_58.data + rt_idx(ix165, v_sAddr_58.len, "x64gen.lxl:13111"));
           *(int64_t*)rt_arr_push(&v_addr_153, 8ULL) = ap166;
         } else {
           bool c167 = (bool)(v_s_157.f_kind == 5LL);
           if (c167) {
             int64_t ix168 = v_s_157.f_idx;
-            int64_t ap169 = *((int64_t*)v_fAddr_71.data + rt_idx(ix168, v_fAddr_71.len, "x64gen.lxl:13041"));
+            int64_t ap169 = *((int64_t*)v_fAddr_71.data + rt_idx(ix168, v_fAddr_71.len, "x64gen.lxl:13113"));
             *(int64_t*)rt_arr_push(&v_addr_153, 8ULL) = ap169;
           } else {
             bool c170 = (bool)(v_s_157.f_kind == 4LL);
             if (c170) {
-              int64_t ap171 = rt_add_int(v_gotAt_91, rt_mul_int(8LL, v_s_157.f_idx, "x64gen.lxl:13043"), "x64gen.lxl:13043");
+              int64_t ap171 = rt_add_int(v_gotAt_91, rt_mul_int(8LL, v_s_157.f_idx, "x64gen.lxl:13115"), "x64gen.lxl:13115");
               *(int64_t*)rt_arr_push(&v_addr_153, 8ULL) = ap171;
             } else {
               bool c172 = (bool)(v_s_157.f_kind == 6LL);
               if (c172) {
                 int64_t ix173 = v_s_157.f_idx;
-                int64_t ap174 = rt_add_int(v_codeBase_11, *((int64_t*)(*p_g)->f_trapTrampPos.data + rt_idx(ix173, (*p_g)->f_trapTrampPos.len, "x64gen.lxl:13045")), "x64gen.lxl:13045");
+                int64_t ap174 = rt_add_int(v_codeBase_11, *((int64_t*)(*p_g)->f_trapTrampPos.data + rt_idx(ix173, (*p_g)->f_trapTrampPos.len, "x64gen.lxl:13117")), "x64gen.lxl:13117");
                 *(int64_t*)rt_arr_push(&v_addr_153, 8ULL) = ap174;
               } else {
                 bool c175 = (bool)(v_s_157.f_kind == 7LL);
@@ -40002,12 +40002,12 @@ static lxl_arr f196_x64gen_Gen_link(struct S44_x64gen_Gen**p_g) {
                       int64_t ifx180;
                       if (v_s_157.f_idx < 8LL) {
                         int64_t ix181 = v_s_157.f_idx;
-                        ifx180 = *((int64_t*)(*p_g)->f_growTrampPos.data + rt_idx(ix181, (*p_g)->f_growTrampPos.len, "x64gen.lxl:13051"));
+                        ifx180 = *((int64_t*)(*p_g)->f_growTrampPos.data + rt_idx(ix181, (*p_g)->f_growTrampPos.len, "x64gen.lxl:13123"));
                       } else {
-                        int64_t ix182 = rt_sub_int(v_s_157.f_idx, 8LL, "x64gen.lxl:13051");
-                        ifx180 = *((int64_t*)(*p_g)->f_growSizedPos.data + rt_idx(ix182, (*p_g)->f_growSizedPos.len, "x64gen.lxl:13051"));
+                        int64_t ix182 = rt_sub_int(v_s_157.f_idx, 8LL, "x64gen.lxl:13123");
+                        ifx180 = *((int64_t*)(*p_g)->f_growSizedPos.data + rt_idx(ix182, (*p_g)->f_growSizedPos.len, "x64gen.lxl:13123"));
                       }
-                      int64_t ap183 = rt_add_int(v_codeBase_11, ifx180, "x64gen.lxl:13051");
+                      int64_t ap183 = rt_add_int(v_codeBase_11, ifx180, "x64gen.lxl:13123");
                       *(int64_t*)rt_arr_push(&v_addr_153, 8ULL) = ap183;
                     } else {
                       int64_t t184 = f212_x64gen_Gen_rtSymAddr(*p_g, v_s_157.f_idx);
@@ -40026,20 +40026,20 @@ static lxl_arr f196_x64gen_Gen_link(struct S44_x64gen_Gen**p_g) {
   int64_t end186 = (*p_g)->f_a->f_relocs.len;
   for (int64_t v_i_187 = 0LL; v_i_187 < end186; v_i_187++) {
     int64_t ix188 = v_i_187;
-    struct S50_x64_Reloc v_r_189 = *((struct S50_x64_Reloc*)(*p_g)->f_a->f_relocs.data + rt_idx(ix188, (*p_g)->f_a->f_relocs.len, "x64gen.lxl:13057"));
+    struct S50_x64_Reloc v_r_189 = *((struct S50_x64_Reloc*)(*p_g)->f_a->f_relocs.data + rt_idx(ix188, (*p_g)->f_a->f_relocs.len, "x64gen.lxl:13129"));
     int64_t ix190 = v_r_189.f_sym;
-    int64_t v_v_191 = rt_add_int(*((int64_t*)v_addr_153.data + rt_idx(ix190, v_addr_153.len, "x64gen.lxl:13058")), v_r_189.f_addend, "x64gen.lxl:13058");
+    int64_t v_v_191 = rt_add_int(*((int64_t*)v_addr_153.data + rt_idx(ix190, v_addr_153.len, "x64gen.lxl:13130")), v_r_189.f_addend, "x64gen.lxl:13130");
     bool c192 = (bool)(v_r_189.f_kind == 0LL);
     if (c192) {
       int64_t t193 = v_r_189.f_at;
       int64_t t194 = v_v_191;
-      f214_x64_Asm_put32(&(*p_g)->f_a, t193, rt_sub_int(t194, rt_add_int(rt_add_int(v_codeBase_11, v_r_189.f_at, "x64gen.lxl:13060"), 4LL, "x64gen.lxl:13060"), "x64gen.lxl:13060"));
+      f214_x64_Asm_put32(&(*p_g)->f_a, t193, rt_sub_int(t194, rt_add_int(rt_add_int(v_codeBase_11, v_r_189.f_at, "x64gen.lxl:13132"), 4LL, "x64gen.lxl:13132"), "x64gen.lxl:13132"));
     } else {
       bool c195 = (bool)(v_r_189.f_kind == 1LL);
       if (c195) {
         f214_x64_Asm_put32(&(*p_g)->f_a, v_r_189.f_at, v_v_191);
       } else {
-        rt_panic(sl9078, "x64gen.lxl:13064");
+        rt_panic(sl9078, "x64gen.lxl:13136");
       }
     }
   }
@@ -40050,11 +40050,11 @@ static lxl_arr f196_x64gen_Gen_link(struct S44_x64gen_Gen**p_g) {
     if (c199) {
       int64_t t200 = v_r_198.f_off;
       int64_t ix201 = v_r_198.f_sym;
-      f209_x64gen_putN(&v_ro_18, t200, rt_add_int(*((int64_t*)v_addr_153.data + rt_idx(ix201, v_addr_153.len, "x64gen.lxl:13069")), v_r_198.f_addend, "x64gen.lxl:13069"), 8LL);
+      f209_x64gen_putN(&v_ro_18, t200, rt_add_int(*((int64_t*)v_addr_153.data + rt_idx(ix201, v_addr_153.len, "x64gen.lxl:13141")), v_r_198.f_addend, "x64gen.lxl:13141"), 8LL);
     } else {
       int64_t t202 = v_r_198.f_off;
       int64_t ix203 = v_r_198.f_sym;
-      f209_x64gen_putN(&v_data_20, t202, rt_add_int(*((int64_t*)v_addr_153.data + rt_idx(ix203, v_addr_153.len, "x64gen.lxl:13071")), v_r_198.f_addend, "x64gen.lxl:13071"), 8LL);
+      f209_x64gen_putN(&v_data_20, t202, rt_add_int(*((int64_t*)v_addr_153.data + rt_idx(ix203, v_addr_153.len, "x64gen.lxl:13143")), v_r_198.f_addend, "x64gen.lxl:13143"), 8LL);
     }
   }
   lxl_arr a204 = rt_arr_new(0LL, 1ULL);
@@ -40062,22 +40062,22 @@ static lxl_arr f196_x64gen_Gen_link(struct S44_x64gen_Gen**p_g) {
   lxl_arr a206 = rt_arr_new(0LL, 1ULL);
   lxl_arr v_rdata_207 = a206;
   f215_x64gen_Gen_rtBytes(*p_g, &v_text_205, &v_rdata_207);
-  f207_x64gen_growTo(&v_text_205, rt_sub_int(v_codeBase_11, 4198400LL, "x64gen.lxl:13078"));
+  f207_x64gen_growTo(&v_text_205, rt_sub_int(v_codeBase_11, 4198400LL, "x64gen.lxl:13150"));
   lxl_slice ap208 = rt_as_slice(&(*p_g)->f_a->f_code);
   for (int64_t i209 = 0LL; i209 < ap208.len; i209++) {
     uint8_t v_x_210 = *((uint8_t*)ap208.data + i209);
     uint8_t ap211 = v_x_210;
     *(uint8_t*)rt_arr_push(&v_text_205, 1ULL) = ap211;
   }
-  f207_x64gen_growTo(&v_text_205, rt_sub_int(v_roBase_14, 4198400LL, "x64gen.lxl:13080"));
+  f207_x64gen_growTo(&v_text_205, rt_sub_int(v_roBase_14, 4198400LL, "x64gen.lxl:13152"));
   lxl_slice ap212 = rt_as_slice(&v_ro_18);
   for (int64_t i213 = 0LL; i213 < ap212.len; i213++) {
     uint8_t v_x_214 = *((uint8_t*)ap212.data + i213);
     uint8_t ap215 = v_x_214;
     *(uint8_t*)rt_arr_push(&v_text_205, 1ULL) = ap215;
   }
-  f207_x64gen_growTo(&v_rdata_207, rt_sub_int((*p_g)->f_rtDataEnd, 1073741824LL, "x64gen.lxl:13082"));
-  int64_t v_rmem_216 = rt_sub_int((*p_g)->f_rtBssEnd, 1073741824LL, "x64gen.lxl:13083");
+  f207_x64gen_growTo(&v_rdata_207, rt_sub_int((*p_g)->f_rtDataEnd, 1073741824LL, "x64gen.lxl:13154"));
+  int64_t v_rmem_216 = rt_sub_int((*p_g)->f_rtBssEnd, 1073741824LL, "x64gen.lxl:13155");
   struct S51_elf_Seg*o217 = (struct S51_elf_Seg*)rt_alloc(48ULL);
   o217->f_vaddr = 4198400LL;
   o217->f_flags = 5LL;
@@ -40117,36 +40117,36 @@ static lxl_arr f196_x64gen_Gen_link(struct S44_x64gen_Gen**p_g) {
   int64_t end231 = k3_rtx_SEC_KIND.len;
   for (int64_t v_i_232 = 0LL; v_i_232 < end231; v_i_232++) {
     int64_t ix233 = v_i_232;
-    bool b234 = *((bool*)(*p_g)->f_rtLive.data + rt_idx(ix233, (*p_g)->f_rtLive.len, "x64gen.lxl:13090"));
+    bool b234 = *((bool*)(*p_g)->f_rtLive.data + rt_idx(ix233, (*p_g)->f_rtLive.len, "x64gen.lxl:13162"));
     if (b234) {
       lxl_slice t235 = k3_rtx_SEC_KIND;
       int64_t ix236 = v_i_232;
-      b234 = (bool)(rt_cvs_int((__int128)*((int32_t*)t235.data + rt_idx(ix236, t235.len, "x64gen.lxl:13090")), "x64gen.lxl:13090") == 0LL);
+      b234 = (bool)(rt_cvs_int((__int128)*((int32_t*)t235.data + rt_idx(ix236, t235.len, "x64gen.lxl:13162")), "x64gen.lxl:13162") == 0LL);
     }
     bool b237 = b234;
     if (b237) {
       lxl_slice t238 = k3_rtx_SEC_SIZE;
       int64_t ix239 = v_i_232;
-      b237 = (bool)(rt_cvs_int((__int128)*((int32_t*)t238.data + rt_idx(ix239, t238.len, "x64gen.lxl:13090")), "x64gen.lxl:13090") > 0LL);
+      b237 = (bool)(rt_cvs_int((__int128)*((int32_t*)t238.data + rt_idx(ix239, t238.len, "x64gen.lxl:13162")), "x64gen.lxl:13162") > 0LL);
     }
     bool c240 = b237;
     if (c240) {
       lxl_slice t241 = k3_rtx_SEC_NAMES;
       int64_t ix242 = v_i_232;
-      lxl_str t243 = rt_str_dup(*((lxl_str*)t241.data + rt_idx(ix242, t241.len, "x64gen.lxl:13091")));
+      lxl_str t243 = rt_str_dup(*((lxl_str*)t241.data + rt_idx(ix242, t241.len, "x64gen.lxl:13163")));
       int64_t ix244 = v_i_232;
-      int64_t t245 = *((int64_t*)(*p_g)->f_rtAt.data + rt_idx(ix244, (*p_g)->f_rtAt.len, "x64gen.lxl:13091"));
+      int64_t t245 = *((int64_t*)(*p_g)->f_rtAt.data + rt_idx(ix244, (*p_g)->f_rtAt.len, "x64gen.lxl:13163"));
       lxl_slice t246 = k3_rtx_SEC_SIZE;
       int64_t ix247 = v_i_232;
-      struct S52_elf_Sym t248 = (struct S52_elf_Sym){.f_name = t243, .f_addr = t245, .f_size = rt_cvs_int((__int128)*((int32_t*)t246.data + rt_idx(ix247, t246.len, "x64gen.lxl:13091")), "x64gen.lxl:13091")};
+      struct S52_elf_Sym t248 = (struct S52_elf_Sym){.f_name = t243, .f_addr = t245, .f_size = rt_cvs_int((__int128)*((int32_t*)t246.data + rt_idx(ix247, t246.len, "x64gen.lxl:13163")), "x64gen.lxl:13163")};
       struct S52_elf_Sym ap249 = t248;
       *(struct S52_elf_Sym*)rt_arr_push(&v_elfSyms_230, 32ULL) = ap249;
     }
   }
   int64_t ifx250;
   if ((*p_g)->f_order.len > 0LL) {
-    int64_t ix251 = *((int64_t*)(*p_g)->f_order.data + rt_idx(0LL, (*p_g)->f_order.len, "x64gen.lxl:13094"));
-    ifx250 = *((int64_t*)(*p_g)->f_funcPos.data + rt_idx(ix251, (*p_g)->f_funcPos.len, "x64gen.lxl:13094"));
+    int64_t ix251 = *((int64_t*)(*p_g)->f_order.data + rt_idx(0LL, (*p_g)->f_order.len, "x64gen.lxl:13166"));
+    ifx250 = *((int64_t*)(*p_g)->f_funcPos.data + rt_idx(ix251, (*p_g)->f_funcPos.len, "x64gen.lxl:13166"));
   } else {
     ifx250 = (*p_g)->f_codeEnd;
   }
@@ -40161,23 +40161,23 @@ static lxl_arr f196_x64gen_Gen_link(struct S44_x64gen_Gen**p_g) {
   int64_t end257 = v_fs_256->len;
   for (int64_t v_i_258 = 0LL; v_i_258 < end257; v_i_258++) {
     int64_t ix259 = v_i_258;
-    int64_t v_f_260 = *((int64_t*)v_fs_256->data + rt_idx(ix259, v_fs_256->len, "x64gen.lxl:13100"));
-    int64_t t261 = rt_add_int(v_i_258, 1LL, "x64gen.lxl:13101");
+    int64_t v_f_260 = *((int64_t*)v_fs_256->data + rt_idx(ix259, v_fs_256->len, "x64gen.lxl:13172"));
+    int64_t t261 = rt_add_int(v_i_258, 1LL, "x64gen.lxl:13173");
     int64_t ifx262;
     if (t261 < v_fs_256->len) {
-      int64_t ix263 = rt_add_int(v_i_258, 1LL, "x64gen.lxl:13101");
-      int64_t ix264 = *((int64_t*)v_fs_256->data + rt_idx(ix263, v_fs_256->len, "x64gen.lxl:13101"));
-      ifx262 = *((int64_t*)(*p_g)->f_funcPos.data + rt_idx(ix264, (*p_g)->f_funcPos.len, "x64gen.lxl:13101"));
+      int64_t ix263 = rt_add_int(v_i_258, 1LL, "x64gen.lxl:13173");
+      int64_t ix264 = *((int64_t*)v_fs_256->data + rt_idx(ix263, v_fs_256->len, "x64gen.lxl:13173"));
+      ifx262 = *((int64_t*)(*p_g)->f_funcPos.data + rt_idx(ix264, (*p_g)->f_funcPos.len, "x64gen.lxl:13173"));
     } else {
       ifx262 = (*p_g)->f_codeEnd;
     }
     int64_t v_end_265 = ifx262;
     int64_t ix266 = v_f_260;
-    lxl_str t267 = rt_str_dup((*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix266, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:13102")))->f_name);
+    lxl_str t267 = rt_str_dup((*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix266, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:13174")))->f_name);
     int64_t ix268 = v_f_260;
-    int64_t t269 = rt_add_int(v_codeBase_11, *((int64_t*)(*p_g)->f_funcPos.data + rt_idx(ix268, (*p_g)->f_funcPos.len, "x64gen.lxl:13102")), "x64gen.lxl:13102");
+    int64_t t269 = rt_add_int(v_codeBase_11, *((int64_t*)(*p_g)->f_funcPos.data + rt_idx(ix268, (*p_g)->f_funcPos.len, "x64gen.lxl:13174")), "x64gen.lxl:13174");
     int64_t ix270 = v_f_260;
-    struct S52_elf_Sym t271 = (struct S52_elf_Sym){.f_name = t267, .f_addr = t269, .f_size = rt_sub_int(v_end_265, *((int64_t*)(*p_g)->f_funcPos.data + rt_idx(ix270, (*p_g)->f_funcPos.len, "x64gen.lxl:13102")), "x64gen.lxl:13102")};
+    struct S52_elf_Sym t271 = (struct S52_elf_Sym){.f_name = t267, .f_addr = t269, .f_size = rt_sub_int(v_end_265, *((int64_t*)(*p_g)->f_funcPos.data + rt_idx(ix270, (*p_g)->f_funcPos.len, "x64gen.lxl:13174")), "x64gen.lxl:13174")};
     struct S52_elf_Sym ap272 = t271;
     *(struct S52_elf_Sym*)rt_arr_push(&v_elfSyms_230, 32ULL) = ap272;
   }
@@ -40526,13 +40526,13 @@ static void f215_x64gen_Gen_rtBytes(struct S44_x64gen_Gen*p_g, lxl_arr*p_text, l
   int64_t end3 = k3_rtx_SEC_KIND.len;
   for (int64_t v_i_4 = 0LL; v_i_4 < end3; v_i_4++) {
     int64_t ix5 = v_i_4;
-    bool c6 = (bool)!*((bool*)p_g->f_rtLive.data + rt_idx(ix5, p_g->f_rtLive.len, "x64gen.lxl:12886"));
+    bool c6 = (bool)!*((bool*)p_g->f_rtLive.data + rt_idx(ix5, p_g->f_rtLive.len, "x64gen.lxl:12958"));
     if (c6) {
       continue;
     }
     lxl_slice t7 = k3_rtx_SEC_KIND;
     int64_t ix8 = v_i_4;
-    int64_t v_k_9 = rt_cvs_int((__int128)*((int32_t*)t7.data + rt_idx(ix8, t7.len, "x64gen.lxl:12887")), "x64gen.lxl:12887");
+    int64_t v_k_9 = rt_cvs_int((__int128)*((int32_t*)t7.data + rt_idx(ix8, t7.len, "x64gen.lxl:12959")), "x64gen.lxl:12959");
     bool c10 = (bool)(v_k_9 == 3LL);
     if (c10) {
       continue;
@@ -40544,13 +40544,13 @@ static void f215_x64gen_Gen_rtBytes(struct S44_x64gen_Gen*p_g, lxl_arr*p_text, l
     bool v_ro_12 = b11;
     int64_t v_base_14 = v_ro_12 ? 4198400LL : 1073741824LL;
     int64_t ix15 = v_i_4;
-    int64_t v_off_16 = rt_sub_int(*((int64_t*)p_g->f_rtAt.data + rt_idx(ix15, p_g->f_rtAt.len, "x64gen.lxl:12891")), v_base_14, "x64gen.lxl:12891");
+    int64_t v_off_16 = rt_sub_int(*((int64_t*)p_g->f_rtAt.data + rt_idx(ix15, p_g->f_rtAt.len, "x64gen.lxl:12963")), v_base_14, "x64gen.lxl:12963");
     lxl_slice t17 = k3_rtx_SEC_OFF;
     int64_t ix18 = v_i_4;
-    int64_t v_src_19 = rt_cvs_int((__int128)*((int32_t*)t17.data + rt_idx(ix18, t17.len, "x64gen.lxl:12892")), "x64gen.lxl:12892");
+    int64_t v_src_19 = rt_cvs_int((__int128)*((int32_t*)t17.data + rt_idx(ix18, t17.len, "x64gen.lxl:12964")), "x64gen.lxl:12964");
     lxl_slice t20 = k3_rtx_SEC_SIZE;
     int64_t ix21 = v_i_4;
-    int64_t v_size_22 = rt_cvs_int((__int128)*((int32_t*)t20.data + rt_idx(ix21, t20.len, "x64gen.lxl:12893")), "x64gen.lxl:12893");
+    int64_t v_size_22 = rt_cvs_int((__int128)*((int32_t*)t20.data + rt_idx(ix21, t20.len, "x64gen.lxl:12965")), "x64gen.lxl:12965");
     bool c23 = v_ro_12;
     if (c23) {
       while (1) {
@@ -40558,46 +40558,46 @@ static void f215_x64gen_Gen_rtBytes(struct S44_x64gen_Gen*p_g, lxl_arr*p_text, l
         if (!c24) {
           break;
         }
-        uint8_t ap26 = (uint8_t)(v_k_9 == 0LL ? (int32_t)rt_cvs_byte((__int128)204LL, "x64gen.lxl:12895") : (int32_t)rt_cvs_byte((__int128)0LL, "x64gen.lxl:12895"));
+        uint8_t ap26 = (uint8_t)(v_k_9 == 0LL ? (int32_t)rt_cvs_byte((__int128)204LL, "x64gen.lxl:12967") : (int32_t)rt_cvs_byte((__int128)0LL, "x64gen.lxl:12967"));
         *(uint8_t*)rt_arr_push(p_text, 1ULL) = ap26;
       }
       int64_t end27 = v_size_22;
       for (int64_t v_j_28 = 0LL; v_j_28 < end27; v_j_28++) {
-        int64_t ix29 = rt_add_int(v_src_19, v_j_28, "x64gen.lxl:12896");
-        uint8_t ap30 = *((uint8_t*)v_all_2.data + rt_idx(ix29, v_all_2.len, "x64gen.lxl:12896"));
+        int64_t ix29 = rt_add_int(v_src_19, v_j_28, "x64gen.lxl:12968");
+        uint8_t ap30 = *((uint8_t*)v_all_2.data + rt_idx(ix29, v_all_2.len, "x64gen.lxl:12968"));
         *(uint8_t*)rt_arr_push(p_text, 1ULL) = ap30;
       }
     } else {
       f207_x64gen_growTo(p_data, v_off_16);
       int64_t end31 = v_size_22;
       for (int64_t v_j_32 = 0LL; v_j_32 < end31; v_j_32++) {
-        int64_t ix33 = rt_add_int(v_src_19, v_j_32, "x64gen.lxl:12899");
-        uint8_t ap34 = *((uint8_t*)v_all_2.data + rt_idx(ix33, v_all_2.len, "x64gen.lxl:12899"));
+        int64_t ix33 = rt_add_int(v_src_19, v_j_32, "x64gen.lxl:12971");
+        uint8_t ap34 = *((uint8_t*)v_all_2.data + rt_idx(ix33, v_all_2.len, "x64gen.lxl:12971"));
         *(uint8_t*)rt_arr_push(p_data, 1ULL) = ap34;
       }
     }
     lxl_slice t35 = k3_rtx_SEC_REL;
     int64_t ix36 = v_i_4;
-    int64_t t37 = rt_cvs_int((__int128)*((int32_t*)t35.data + rt_idx(ix36, t35.len, "x64gen.lxl:12901")), "x64gen.lxl:12901");
+    int64_t t37 = rt_cvs_int((__int128)*((int32_t*)t35.data + rt_idx(ix36, t35.len, "x64gen.lxl:12973")), "x64gen.lxl:12973");
     lxl_slice t38 = k3_rtx_SEC_REL;
-    int64_t ix39 = rt_add_int(v_i_4, 1LL, "x64gen.lxl:12901");
-    int64_t end40 = rt_cvs_int((__int128)*((int32_t*)t38.data + rt_idx(ix39, t38.len, "x64gen.lxl:12901")), "x64gen.lxl:12901");
+    int64_t ix39 = rt_add_int(v_i_4, 1LL, "x64gen.lxl:12973");
+    int64_t end40 = rt_cvs_int((__int128)*((int32_t*)t38.data + rt_idx(ix39, t38.len, "x64gen.lxl:12973")), "x64gen.lxl:12973");
     for (int64_t v_r_41 = t37; v_r_41 < end40; v_r_41++) {
       int64_t ix42 = v_i_4;
-      int64_t t43 = *((int64_t*)p_g->f_rtAt.data + rt_idx(ix42, p_g->f_rtAt.len, "x64gen.lxl:12902"));
+      int64_t t43 = *((int64_t*)p_g->f_rtAt.data + rt_idx(ix42, p_g->f_rtAt.len, "x64gen.lxl:12974"));
       lxl_slice t44 = k3_rtx_REL_OFF;
       int64_t ix45 = v_r_41;
-      int64_t v_at_46 = rt_add_int(t43, rt_cvs_int((__int128)*((int32_t*)t44.data + rt_idx(ix45, t44.len, "x64gen.lxl:12902")), "x64gen.lxl:12902"), "x64gen.lxl:12902");
+      int64_t v_at_46 = rt_add_int(t43, rt_cvs_int((__int128)*((int32_t*)t44.data + rt_idx(ix45, t44.len, "x64gen.lxl:12974")), "x64gen.lxl:12974"), "x64gen.lxl:12974");
       lxl_slice t47 = k3_rtx_REL_TARGET;
       int64_t ix48 = v_r_41;
-      int64_t ix49 = rt_cvs_int((__int128)*((int32_t*)t47.data + rt_idx(ix48, t47.len, "x64gen.lxl:12903")), "x64gen.lxl:12903");
-      int64_t t50 = *((int64_t*)p_g->f_rtAt.data + rt_idx(ix49, p_g->f_rtAt.len, "x64gen.lxl:12903"));
+      int64_t ix49 = rt_cvs_int((__int128)*((int32_t*)t47.data + rt_idx(ix48, t47.len, "x64gen.lxl:12975")), "x64gen.lxl:12975");
+      int64_t t50 = *((int64_t*)p_g->f_rtAt.data + rt_idx(ix49, p_g->f_rtAt.len, "x64gen.lxl:12975"));
       lxl_slice t51 = k3_rtx_REL_ADDEND;
       int64_t ix52 = v_r_41;
-      int64_t v_v_53 = rt_add_int(t50, rt_cvs_int((__int128)*((int32_t*)t51.data + rt_idx(ix52, t51.len, "x64gen.lxl:12903")), "x64gen.lxl:12903"), "x64gen.lxl:12903");
+      int64_t v_v_53 = rt_add_int(t50, rt_cvs_int((__int128)*((int32_t*)t51.data + rt_idx(ix52, t51.len, "x64gen.lxl:12975")), "x64gen.lxl:12975"), "x64gen.lxl:12975");
       lxl_slice t54 = k3_rtx_REL_TYPE;
       int64_t ix55 = v_r_41;
-      int64_t v_ty_56 = rt_cvs_int((__int128)*((int32_t*)t54.data + rt_idx(ix55, t54.len, "x64gen.lxl:12904")), "x64gen.lxl:12904");
+      int64_t v_ty_56 = rt_cvs_int((__int128)*((int32_t*)t54.data + rt_idx(ix55, t54.len, "x64gen.lxl:12976")), "x64gen.lxl:12976");
       int64_t v_x_57 = v_v_53;
       int64_t v_w_58 = 4LL;
       bool c59 = (bool)(v_ty_56 == 1LL);
@@ -40606,14 +40606,14 @@ static void f215_x64gen_Gen_rtBytes(struct S44_x64gen_Gen*p_g, lxl_arr*p_text, l
       } else {
         bool c60 = (bool)(v_ty_56 == 2LL);
         if (c60) {
-          v_x_57 = rt_sub_int(v_v_53, v_at_46, "x64gen.lxl:12910");
+          v_x_57 = rt_sub_int(v_v_53, v_at_46, "x64gen.lxl:12982");
           bool b61 = (bool)(v_x_57 < -2147483648LL);
           if (!b61) {
             b61 = (bool)(v_x_57 > 2147483647LL);
           }
           bool c62 = b61;
           if (c62) {
-            rt_panic(sl9086, "x64gen.lxl:12911");
+            rt_panic(sl9086, "x64gen.lxl:12983");
           }
         } else {
           bool c63 = (bool)(v_ty_56 == 10LL);
@@ -40624,7 +40624,7 @@ static void f215_x64gen_Gen_rtBytes(struct S44_x64gen_Gen*p_g, lxl_arr*p_text, l
             }
             bool c65 = b64;
             if (c65) {
-              rt_panic(sl9087, "x64gen.lxl:12913");
+              rt_panic(sl9087, "x64gen.lxl:12985");
             }
           } else {
             bool c66 = (bool)(v_ty_56 == 11LL);
@@ -40635,19 +40635,19 @@ static void f215_x64gen_Gen_rtBytes(struct S44_x64gen_Gen*p_g, lxl_arr*p_text, l
               }
               bool c68 = b67;
               if (c68) {
-                rt_panic(sl9088, "x64gen.lxl:12915");
+                rt_panic(sl9088, "x64gen.lxl:12987");
               }
             } else {
-              rt_panic(sl9089, "x64gen.lxl:12917");
+              rt_panic(sl9089, "x64gen.lxl:12989");
             }
           }
         }
       }
       bool c69 = v_ro_12;
       if (c69) {
-        f209_x64gen_putN(p_text, rt_sub_int(v_at_46, v_base_14, "x64gen.lxl:12919"), v_x_57, v_w_58);
+        f209_x64gen_putN(p_text, rt_sub_int(v_at_46, v_base_14, "x64gen.lxl:12991"), v_x_57, v_w_58);
       } else {
-        f209_x64gen_putN(p_data, rt_sub_int(v_at_46, v_base_14, "x64gen.lxl:12919"), v_x_57, v_w_58);
+        f209_x64gen_putN(p_data, rt_sub_int(v_at_46, v_base_14, "x64gen.lxl:12991"), v_x_57, v_w_58);
       }
     }
   }
@@ -40659,7 +40659,7 @@ static void f224_x64gen_chunks(lxl_slice p_parts, lxl_arr*p_out) {
     lxl_str v_p_3 = *((lxl_str*)ap1.data + i2);
     int64_t end4 = (int64_t)v_p_3.len;
     for (int64_t v_i_5 = 0LL; v_i_5 < end4; v_i_5++) {
-      uint8_t t6 = rt_str_byte(v_p_3, v_i_5, "x64gen.lxl:12794");
+      uint8_t t6 = rt_str_byte(v_p_3, v_i_5, "x64gen.lxl:12866");
       uint8_t ap7 = t6;
       *(uint8_t*)rt_arr_push(p_out, 1ULL) = ap7;
     }
@@ -40966,11 +40966,11 @@ static int64_t f225_elf_addStr(lxl_arr*p_strs, struct S40_collections_HashMap**p
 static int64_t f212_x64gen_Gen_rtSymAddr(struct S44_x64gen_Gen*p_g, int64_t p_rs) {
   lxl_slice t1 = k3_rtx_SYM_SECS;
   int64_t ix2 = p_rs;
-  int64_t ix3 = rt_cvs_int((__int128)*((int32_t*)t1.data + rt_idx(ix2, t1.len, "x64gen.lxl:12878")), "x64gen.lxl:12878");
-  int64_t t4 = *((int64_t*)p_g->f_rtAt.data + rt_idx(ix3, p_g->f_rtAt.len, "x64gen.lxl:12878"));
+  int64_t ix3 = rt_cvs_int((__int128)*((int32_t*)t1.data + rt_idx(ix2, t1.len, "x64gen.lxl:12950")), "x64gen.lxl:12950");
+  int64_t t4 = *((int64_t*)p_g->f_rtAt.data + rt_idx(ix3, p_g->f_rtAt.len, "x64gen.lxl:12950"));
   lxl_slice t5 = k3_rtx_SYM_OFFS;
   int64_t ix6 = p_rs;
-  int64_t r7 = rt_add_int(t4, rt_cvs_int((__int128)*((int32_t*)t5.data + rt_idx(ix6, t5.len, "x64gen.lxl:12878")), "x64gen.lxl:12878"), "x64gen.lxl:12878");
+  int64_t r7 = rt_add_int(t4, rt_cvs_int((__int128)*((int32_t*)t5.data + rt_idx(ix6, t5.len, "x64gen.lxl:12950")), "x64gen.lxl:12950"), "x64gen.lxl:12950");
   return r7;
 }
 static int64_t f211_x64gen_Gen_rtSymbol(struct S44_x64gen_Gen*p_g, lxl_str p_name) {
@@ -40979,7 +40979,7 @@ static int64_t f211_x64gen_Gen_rtSymbol(struct S44_x64gen_Gen*p_g, lxl_str p_nam
   bool c3 = (bool)(v_rs_2 < 0LL);
   if (c3) {
     lxl_str t4 = rt_str_concat(sl9090, p_name);
-    rt_panic(t4, "x64gen.lxl:12874");
+    rt_panic(t4, "x64gen.lxl:12946");
   }
   int64_t r5 = v_rs_2;
   return r5;
@@ -40992,10 +40992,10 @@ static void f209_x64gen_putN(lxl_arr*p_buf, int64_t p_off, int64_t p_v, int64_t 
   int64_t v_x_1 = p_v;
   int64_t end2 = p_n;
   for (int64_t v_i_3 = 0LL; v_i_3 < end2; v_i_3++) {
-    uint8_t t4 = rt_cvs_byte((__int128)(v_x_1 & 255LL), "x64gen.lxl:12783");
-    int64_t ix5 = rt_add_int(p_off, v_i_3, "x64gen.lxl:12783");
-    *((uint8_t*)p_buf->data + rt_idx(ix5, p_buf->len, "x64gen.lxl:12783")) = t4;
-    v_x_1 = rt_shr_int(v_x_1, 8LL, "x64gen.lxl:12784");
+    uint8_t t4 = rt_cvs_byte((__int128)(v_x_1 & 255LL), "x64gen.lxl:12855");
+    int64_t ix5 = rt_add_int(p_off, v_i_3, "x64gen.lxl:12855");
+    *((uint8_t*)p_buf->data + rt_idx(ix5, p_buf->len, "x64gen.lxl:12855")) = t4;
+    v_x_1 = rt_shr_int(v_x_1, 8LL, "x64gen.lxl:12856");
   }
 }
 static void f208_x64gen_Gen_initData(struct S44_x64gen_Gen**p_g, lxl_arr*p_buf, bool p_ro, int64_t p_off, int64_t p_ents, lxl_arr*p_relocs) {
@@ -41004,10 +41004,10 @@ static void f208_x64gen_Gen_initData(struct S44_x64gen_Gen**p_g, lxl_arr*p_buf, 
   for (int64_t v_j_3 = 0LL; v_j_3 < end2; v_j_3++) {
     int64_t t4 = f92_ir_Ir_listAt((*p_g)->f_u, p_ents, v_j_3);
     int64_t ix5 = t4;
-    struct S33_ir_Node v_en_6 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix5, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12801"));
+    struct S33_ir_Node v_en_6 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix5, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12873"));
     int64_t v_t_7 = v_en_6.f_ty;
     int64_t v_x_8 = v_en_6.f_a;
-    int64_t v_o_9 = rt_add_int(p_off, v_en_6.f_v, "x64gen.lxl:12804");
+    int64_t v_o_9 = rt_add_int(p_off, v_en_6.f_v, "x64gen.lxl:12876");
     int64_t t10 = f96_ir_Ir_nk((*p_g)->f_u, v_x_8);
     bool b11 = (bool)(t10 == 3LL);
     if (b11) {
@@ -41017,17 +41017,17 @@ static void f208_x64gen_Gen_initData(struct S44_x64gen_Gen**p_g, lxl_arr*p_buf, 
     bool c13 = b11;
     if (c13) {
       int64_t ix14 = v_x_8;
-      int64_t ix15 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix14, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12806"))->f_v;
-      lxl_str v_s_16 = *((lxl_str*)(*p_g)->f_u->f_strs.data + rt_idx(ix15, (*p_g)->f_u->f_strs.len, "x64gen.lxl:12806"));
+      int64_t ix15 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix14, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12878"))->f_v;
+      lxl_str v_s_16 = *((lxl_str*)(*p_g)->f_u->f_strs.data + rt_idx(ix15, (*p_g)->f_u->f_strs.len, "x64gen.lxl:12878"));
       int64_t end17 = (int64_t)v_s_16.len;
       for (int64_t v_i_18 = 0LL; v_i_18 < end17; v_i_18++) {
         int64_t t19 = v_i_18;
         int64_t t20 = f206_x64gen_Gen_size(*p_g, v_t_7);
         bool c21 = (bool)(t19 < t20);
         if (c21) {
-          uint8_t t22 = rt_str_byte(v_s_16, v_i_18, "x64gen.lxl:12808");
-          int64_t ix23 = rt_add_int(v_o_9, v_i_18, "x64gen.lxl:12808");
-          *((uint8_t*)p_buf->data + rt_idx(ix23, p_buf->len, "x64gen.lxl:12808")) = t22;
+          uint8_t t22 = rt_str_byte(v_s_16, v_i_18, "x64gen.lxl:12880");
+          int64_t ix23 = rt_add_int(v_o_9, v_i_18, "x64gen.lxl:12880");
+          *((uint8_t*)p_buf->data + rt_idx(ix23, p_buf->len, "x64gen.lxl:12880")) = t22;
         }
       }
     } else {
@@ -41053,7 +41053,7 @@ static void f208_x64gen_Gen_initData(struct S44_x64gen_Gen**p_g, lxl_arr*p_buf, 
           bool c34 = (bool)(t33 == 16LL);
           if (c34) {
             f209_x64gen_putN(p_buf, v_o_9, v_c_27.f_lo, 8LL);
-            f209_x64gen_putN(p_buf, rt_add_int(v_o_9, 8LL, "x64gen.lxl:12819"), v_c_27.f_hi, 8LL);
+            f209_x64gen_putN(p_buf, rt_add_int(v_o_9, 8LL, "x64gen.lxl:12891"), v_c_27.f_hi, 8LL);
           } else {
             int64_t t35 = v_o_9;
             int64_t t36 = v_c_27.f_lo;
@@ -41067,7 +41067,7 @@ static void f208_x64gen_Gen_initData(struct S44_x64gen_Gen**p_g, lxl_arr*p_buf, 
 }
 static struct S54_x64gen_K f230_x64gen_Gen_constOf(struct S44_x64gen_Gen**p_g, int64_t p_e) {
   int64_t ix1 = p_e;
-  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12562"));
+  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12634"));
   int64_t v_k_3 = v_n_2.f_k;
   bool c4 = (bool)(v_k_3 == 1LL);
   if (c4) {
@@ -41084,7 +41084,7 @@ static struct S54_x64gen_K f230_x64gen_Gen_constOf(struct S44_x64gen_Gen**p_g, i
   bool c11 = (bool)(v_k_3 == 2LL);
   if (c11) {
     int64_t ix12 = v_n_2.f_v;
-    int64_t t13 = f232_x64gen_floatBits(*((double*)(*p_g)->f_u->f_flts.data + rt_idx(ix12, (*p_g)->f_u->f_flts.len, "x64gen.lxl:12567")));
+    int64_t t13 = f232_x64gen_floatBits(*((double*)(*p_g)->f_u->f_flts.data + rt_idx(ix12, (*p_g)->f_u->f_flts.len, "x64gen.lxl:12639")));
     struct S54_x64gen_K t14 = (struct S54_x64gen_K){.f_lo = t13, .f_hi = 0LL, .f_sym = -1LL};
     struct S54_x64gen_K r15 = t14;
     return r15;
@@ -41098,7 +41098,7 @@ static struct S54_x64gen_K f230_x64gen_Gen_constOf(struct S44_x64gen_Gen**p_g, i
   if (c18) {
     struct S54_x64gen_K t19 = f230_x64gen_Gen_constOf(p_g, v_n_2.f_a);
     struct S54_x64gen_K v_x_20 = t19;
-    struct S54_x64gen_K t21 = (struct S54_x64gen_K){.f_lo = v_x_20.f_lo ^ rt_sub_int(-9223372036854775807LL, 1LL, "x64gen.lxl:12570"), .f_hi = 0LL, .f_sym = -1LL};
+    struct S54_x64gen_K t21 = (struct S54_x64gen_K){.f_lo = v_x_20.f_lo ^ rt_sub_int(-9223372036854775807LL, 1LL, "x64gen.lxl:12642"), .f_hi = 0LL, .f_sym = -1LL};
     struct S54_x64gen_K r22 = t21;
     return r22;
   }
@@ -41117,7 +41117,7 @@ static struct S54_x64gen_K f230_x64gen_Gen_constOf(struct S44_x64gen_Gen**p_g, i
     struct S54_x64gen_K t28 = f230_x64gen_Gen_constOf(p_g, v_n_2.f_a);
     struct S54_x64gen_K v_x_29 = t28;
     int64_t ix30 = v_n_2.f_a;
-    int64_t v_st_31 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix30, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12575"))->f_ty;
+    int64_t v_st_31 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix30, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12647"))->f_ty;
     bool t32 = f233_x64gen_Gen_isF(*p_g, v_n_2.f_ty);
     bool b33 = t32;
     if (!b33) {
@@ -41296,11 +41296,11 @@ static bool f235_x64gen_Gen_is128(struct S44_x64gen_Gen*p_g, int64_t p_t) {
 }
 static struct S54_x64gen_K f234_x64gen_Gen_constAddr(struct S44_x64gen_Gen**p_g, int64_t p_e) {
   int64_t ix1 = p_e;
-  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12602"));
+  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12674"));
   bool c3 = (bool)(v_n_2.f_k == 5LL);
   if (c3) {
     int64_t ix4 = v_n_2.f_a;
-    struct S54_x64gen_K t5 = (struct S54_x64gen_K){.f_lo = 0LL, .f_hi = 0LL, .f_sym = *((int64_t*)(*p_g)->f_globalSym.data + rt_idx(ix4, (*p_g)->f_globalSym.len, "x64gen.lxl:12603"))};
+    struct S54_x64gen_K t5 = (struct S54_x64gen_K){.f_lo = 0LL, .f_hi = 0LL, .f_sym = *((int64_t*)(*p_g)->f_globalSym.data + rt_idx(ix4, (*p_g)->f_globalSym.len, "x64gen.lxl:12675"))};
     struct S54_x64gen_K r6 = t5;
     return r6;
   }
@@ -41309,7 +41309,7 @@ static struct S54_x64gen_K f234_x64gen_Gen_constAddr(struct S44_x64gen_Gen**p_g,
     int64_t t8 = f237_x64gen_Gen_symFunc(p_g, v_n_2.f_a, p_e);
     int64_t v_s_9 = t8;
     int64_t ix10 = v_s_9;
-    bool c11 = (bool)(((struct S48_x64gen_Sym*)(*p_g)->f_syms.data + rt_idx(ix10, (*p_g)->f_syms.len, "x64gen.lxl:12606"))->f_kind == 4LL);
+    bool c11 = (bool)(((struct S48_x64gen_Sym*)(*p_g)->f_syms.data + rt_idx(ix10, (*p_g)->f_syms.len, "x64gen.lxl:12678"))->f_kind == 4LL);
     if (c11) {
       f229_x64gen_Gen_fail(*p_g, p_e, sl9095);
     }
@@ -41320,7 +41320,7 @@ static struct S54_x64gen_K f234_x64gen_Gen_constAddr(struct S44_x64gen_Gen**p_g,
   bool c14 = (bool)(v_n_2.f_k == 3LL);
   if (c14) {
     int64_t ix15 = v_n_2.f_v;
-    lxl_str t16 = rt_str_dup(*((lxl_str*)(*p_g)->f_u->f_strs.data + rt_idx(ix15, (*p_g)->f_u->f_strs.len, "x64gen.lxl:12609")));
+    lxl_str t16 = rt_str_dup(*((lxl_str*)(*p_g)->f_u->f_strs.data + rt_idx(ix15, (*p_g)->f_u->f_strs.len, "x64gen.lxl:12681")));
     int64_t t17 = f238_x64gen_Gen_symStr(p_g, t16);
     struct S54_x64gen_K t18 = (struct S54_x64gen_K){.f_lo = 0LL, .f_hi = 0LL, .f_sym = t17};
     struct S54_x64gen_K r19 = t18;
@@ -41331,7 +41331,7 @@ static struct S54_x64gen_K f234_x64gen_Gen_constAddr(struct S44_x64gen_Gen**p_g,
   if (c20) {
     struct S54_x64gen_K t21 = f234_x64gen_Gen_constAddr(p_g, v_n_2.f_a);
     struct S54_x64gen_K v_x_22 = t21;
-    struct S54_x64gen_K t23 = (struct S54_x64gen_K){.f_lo = rt_add_int(v_x_22.f_lo, v_n_2.f_v, "x64gen.lxl:12612"), .f_hi = 0LL, .f_sym = v_x_22.f_sym};
+    struct S54_x64gen_K t23 = (struct S54_x64gen_K){.f_lo = rt_add_int(v_x_22.f_lo, v_n_2.f_v, "x64gen.lxl:12684"), .f_hi = 0LL, .f_sym = v_x_22.f_sym};
     struct S54_x64gen_K r24 = t23;
     return r24;
   }
@@ -42014,7 +42014,7 @@ static int64_t f232_x64gen_floatBits(double p_f0) {
     }
     double t11 = v_f_4;
     v_f_4 = t11 / 2.0;
-    v_e_8 = rt_add_int(v_e_8, 1LL, "x64gen.lxl:12544");
+    v_e_8 = rt_add_int(v_e_8, 1LL, "x64gen.lxl:12616");
   }
   while (1) {
     double t12 = v_f_4;
@@ -42028,21 +42028,21 @@ static int64_t f232_x64gen_floatBits(double p_f0) {
     }
     double t15 = v_f_4;
     v_f_4 = t15 * 2.0;
-    v_e_8 = rt_sub_int(v_e_8, 1LL, "x64gen.lxl:12548");
+    v_e_8 = rt_sub_int(v_e_8, 1LL, "x64gen.lxl:12620");
   }
   double t16 = v_f_4;
   bool c17 = (bool)(t16 < 1.0);
   if (c17) {
-    int64_t t18 = rt_shl_int(v_sign_5, 63LL, "x64gen.lxl:12550");
+    int64_t t18 = rt_shl_int(v_sign_5, 63LL, "x64gen.lxl:12622");
     double t19 = v_f_4;
-    int64_t r20 = t18 | rt_cvf_int(t19 * 4503599627370496.0, "x64gen.lxl:12550");
+    int64_t r20 = t18 | rt_cvf_int(t19 * 4503599627370496.0, "x64gen.lxl:12622");
     return r20;
   }
-  int64_t t21 = rt_shl_int(v_sign_5, 63LL, "x64gen.lxl:12551");
-  int64_t t22 = t21 | rt_shl_int(rt_add_int(v_e_8, 1023LL, "x64gen.lxl:12551"), 52LL, "x64gen.lxl:12551");
+  int64_t t21 = rt_shl_int(v_sign_5, 63LL, "x64gen.lxl:12623");
+  int64_t t22 = t21 | rt_shl_int(rt_add_int(v_e_8, 1023LL, "x64gen.lxl:12623"), 52LL, "x64gen.lxl:12623");
   double t23 = v_f_4;
   double t24 = t23 - 1.0;
-  int64_t r25 = t22 | rt_cvf_int(t24 * 4503599627370496.0, "x64gen.lxl:12551");
+  int64_t r25 = t22 | rt_cvf_int(t24 * 4503599627370496.0, "x64gen.lxl:12623");
   return r25;
 }
 static bool f231_ir_Ir_isSigned(struct S8_ir_Ir*p_p, int64_t p_t) {
@@ -42102,7 +42102,7 @@ static int64_t f204_ir_alignUp(int64_t p_v, int64_t p_a) {
 static void f203_x64gen_Gen_rtLayout(struct S44_x64gen_Gen**p_g) {
   int64_t v_n_1 = k3_rtx_SEC_KIND.len;
   bool fill2 = (bool)0LL;
-  lxl_arr a3 = rt_arr_fill(v_n_1, 1ULL, "x64gen.lxl:12834");
+  lxl_arr a3 = rt_arr_fill(v_n_1, 1ULL, "x64gen.lxl:12906");
   for (int64_t i4 = 0LL; i4 < a3.len; i4++) {
     *((bool*)a3.data + i4) = fill2;
   }
@@ -42112,7 +42112,7 @@ static void f203_x64gen_Gen_rtLayout(struct S44_x64gen_Gen**p_g) {
     (*p_g)->f_rtLive = nw5;
   }
   int64_t fill6 = 0LL;
-  lxl_arr a7 = rt_arr_fill(v_n_1, 8ULL, "x64gen.lxl:12835");
+  lxl_arr a7 = rt_arr_fill(v_n_1, 8ULL, "x64gen.lxl:12907");
   for (int64_t i8 = 0LL; i8 < a7.len; i8++) {
     *((int64_t*)a7.data + i8) = fill6;
   }
@@ -42126,12 +42126,12 @@ static void f203_x64gen_Gen_rtLayout(struct S44_x64gen_Gen**p_g) {
   int64_t end12 = (*p_g)->f_syms.len;
   for (int64_t v_i_13 = 0LL; v_i_13 < end12; v_i_13++) {
     int64_t ix14 = v_i_13;
-    bool c15 = (bool)(((struct S48_x64gen_Sym*)(*p_g)->f_syms.data + rt_idx(ix14, (*p_g)->f_syms.len, "x64gen.lxl:12838"))->f_kind == 3LL);
+    bool c15 = (bool)(((struct S48_x64gen_Sym*)(*p_g)->f_syms.data + rt_idx(ix14, (*p_g)->f_syms.len, "x64gen.lxl:12910"))->f_kind == 3LL);
     if (c15) {
       lxl_slice t16 = k3_rtx_SYM_SECS;
       int64_t ix17 = v_i_13;
-      int64_t ix18 = ((struct S48_x64gen_Sym*)(*p_g)->f_syms.data + rt_idx(ix17, (*p_g)->f_syms.len, "x64gen.lxl:12838"))->f_idx;
-      f261_x64gen_Gen_rtMark(p_g, rt_cvs_int((__int128)*((int32_t*)t16.data + rt_idx(ix18, t16.len, "x64gen.lxl:12838")), "x64gen.lxl:12838"), &v_work_11);
+      int64_t ix18 = ((struct S48_x64gen_Sym*)(*p_g)->f_syms.data + rt_idx(ix17, (*p_g)->f_syms.len, "x64gen.lxl:12910"))->f_idx;
+      f261_x64gen_Gen_rtMark(p_g, rt_cvs_int((__int128)*((int32_t*)t16.data + rt_idx(ix18, t16.len, "x64gen.lxl:12910")), "x64gen.lxl:12910"), &v_work_11);
     }
   }
   bool c19 = (*p_g)->f_dyn;
@@ -42139,25 +42139,25 @@ static void f203_x64gen_Gen_rtLayout(struct S44_x64gen_Gen**p_g) {
     lxl_slice t20 = k3_rtx_SYM_SECS;
     int64_t t21 = f211_x64gen_Gen_rtSymbol(*p_g, sl943);
     int64_t ix22 = t21;
-    f261_x64gen_Gen_rtMark(p_g, rt_cvs_int((__int128)*((int32_t*)t20.data + rt_idx(ix22, t20.len, "x64gen.lxl:12840")), "x64gen.lxl:12840"), &v_work_11);
+    f261_x64gen_Gen_rtMark(p_g, rt_cvs_int((__int128)*((int32_t*)t20.data + rt_idx(ix22, t20.len, "x64gen.lxl:12912")), "x64gen.lxl:12912"), &v_work_11);
   }
   while (1) {
     bool c23 = (bool)(v_work_11.len > 0LL);
     if (!c23) {
       break;
     }
-    int64_t t24 = *(int64_t*)rt_arr_pop(&v_work_11, 8ULL, "x64gen.lxl:12842");
+    int64_t t24 = *(int64_t*)rt_arr_pop(&v_work_11, 8ULL, "x64gen.lxl:12914");
     int64_t v_sec_25 = t24;
     lxl_slice t26 = k3_rtx_SEC_REL;
     int64_t ix27 = v_sec_25;
-    int64_t t28 = rt_cvs_int((__int128)*((int32_t*)t26.data + rt_idx(ix27, t26.len, "x64gen.lxl:12843")), "x64gen.lxl:12843");
+    int64_t t28 = rt_cvs_int((__int128)*((int32_t*)t26.data + rt_idx(ix27, t26.len, "x64gen.lxl:12915")), "x64gen.lxl:12915");
     lxl_slice t29 = k3_rtx_SEC_REL;
-    int64_t ix30 = rt_add_int(v_sec_25, 1LL, "x64gen.lxl:12843");
-    int64_t end31 = rt_cvs_int((__int128)*((int32_t*)t29.data + rt_idx(ix30, t29.len, "x64gen.lxl:12843")), "x64gen.lxl:12843");
+    int64_t ix30 = rt_add_int(v_sec_25, 1LL, "x64gen.lxl:12915");
+    int64_t end31 = rt_cvs_int((__int128)*((int32_t*)t29.data + rt_idx(ix30, t29.len, "x64gen.lxl:12915")), "x64gen.lxl:12915");
     for (int64_t v_r_32 = t28; v_r_32 < end31; v_r_32++) {
       lxl_slice t33 = k3_rtx_REL_TARGET;
       int64_t ix34 = v_r_32;
-      f261_x64gen_Gen_rtMark(p_g, rt_cvs_int((__int128)*((int32_t*)t33.data + rt_idx(ix34, t33.len, "x64gen.lxl:12843")), "x64gen.lxl:12843"), &v_work_11);
+      f261_x64gen_Gen_rtMark(p_g, rt_cvs_int((__int128)*((int32_t*)t33.data + rt_idx(ix34, t33.len, "x64gen.lxl:12915")), "x64gen.lxl:12915"), &v_work_11);
     }
   }
   int64_t v_code_35 = 4198400LL;
@@ -42166,13 +42166,13 @@ static void f203_x64gen_Gen_rtLayout(struct S44_x64gen_Gen**p_g) {
   int64_t end37 = v_n_1;
   for (int64_t v_i_38 = 0LL; v_i_38 < end37; v_i_38++) {
     int64_t ix39 = v_i_38;
-    bool c40 = (bool)!*((bool*)(*p_g)->f_rtLive.data + rt_idx(ix39, (*p_g)->f_rtLive.len, "x64gen.lxl:12849"));
+    bool c40 = (bool)!*((bool*)(*p_g)->f_rtLive.data + rt_idx(ix39, (*p_g)->f_rtLive.len, "x64gen.lxl:12921"));
     if (c40) {
       continue;
     }
     lxl_slice t41 = k3_rtx_SEC_KIND;
     int64_t ix42 = v_i_38;
-    int64_t v_k_43 = rt_cvs_int((__int128)*((int32_t*)t41.data + rt_idx(ix42, t41.len, "x64gen.lxl:12850")), "x64gen.lxl:12850");
+    int64_t v_k_43 = rt_cvs_int((__int128)*((int32_t*)t41.data + rt_idx(ix42, t41.len, "x64gen.lxl:12922")), "x64gen.lxl:12922");
     bool b44 = (bool)(v_k_43 == 0LL);
     if (!b44) {
       b44 = (bool)(v_k_43 == 1LL);
@@ -42182,26 +42182,26 @@ static void f203_x64gen_Gen_rtLayout(struct S44_x64gen_Gen**p_g) {
       int64_t t46 = v_code_35;
       lxl_slice t47 = k3_rtx_SEC_ALIGN;
       int64_t ix48 = v_i_38;
-      int64_t t49 = f204_ir_alignUp(t46, rt_cvs_int((__int128)*((int32_t*)t47.data + rt_idx(ix48, t47.len, "x64gen.lxl:12852")), "x64gen.lxl:12852"));
+      int64_t t49 = f204_ir_alignUp(t46, rt_cvs_int((__int128)*((int32_t*)t47.data + rt_idx(ix48, t47.len, "x64gen.lxl:12924")), "x64gen.lxl:12924"));
       v_code_35 = t49;
       int64_t ix50 = v_i_38;
-      *((int64_t*)(*p_g)->f_rtAt.data + rt_idx(ix50, (*p_g)->f_rtAt.len, "x64gen.lxl:12853")) = v_code_35;
+      *((int64_t*)(*p_g)->f_rtAt.data + rt_idx(ix50, (*p_g)->f_rtAt.len, "x64gen.lxl:12925")) = v_code_35;
       int64_t t51 = v_code_35;
       lxl_slice t52 = k3_rtx_SEC_SIZE;
       int64_t ix53 = v_i_38;
-      v_code_35 = rt_add_int(t51, rt_cvs_int((__int128)*((int32_t*)t52.data + rt_idx(ix53, t52.len, "x64gen.lxl:12854")), "x64gen.lxl:12854"), "x64gen.lxl:12854");
+      v_code_35 = rt_add_int(t51, rt_cvs_int((__int128)*((int32_t*)t52.data + rt_idx(ix53, t52.len, "x64gen.lxl:12926")), "x64gen.lxl:12926"), "x64gen.lxl:12926");
     } else {
       int64_t t54 = v_data_36;
       lxl_slice t55 = k3_rtx_SEC_ALIGN;
       int64_t ix56 = v_i_38;
-      int64_t t57 = f204_ir_alignUp(t54, rt_cvs_int((__int128)*((int32_t*)t55.data + rt_idx(ix56, t55.len, "x64gen.lxl:12856")), "x64gen.lxl:12856"));
+      int64_t t57 = f204_ir_alignUp(t54, rt_cvs_int((__int128)*((int32_t*)t55.data + rt_idx(ix56, t55.len, "x64gen.lxl:12928")), "x64gen.lxl:12928"));
       v_data_36 = t57;
       int64_t ix58 = v_i_38;
-      *((int64_t*)(*p_g)->f_rtAt.data + rt_idx(ix58, (*p_g)->f_rtAt.len, "x64gen.lxl:12857")) = v_data_36;
+      *((int64_t*)(*p_g)->f_rtAt.data + rt_idx(ix58, (*p_g)->f_rtAt.len, "x64gen.lxl:12929")) = v_data_36;
       int64_t t59 = v_data_36;
       lxl_slice t60 = k3_rtx_SEC_SIZE;
       int64_t ix61 = v_i_38;
-      v_data_36 = rt_add_int(t59, rt_cvs_int((__int128)*((int32_t*)t60.data + rt_idx(ix61, t60.len, "x64gen.lxl:12858")), "x64gen.lxl:12858"), "x64gen.lxl:12858");
+      v_data_36 = rt_add_int(t59, rt_cvs_int((__int128)*((int32_t*)t60.data + rt_idx(ix61, t60.len, "x64gen.lxl:12930")), "x64gen.lxl:12930"), "x64gen.lxl:12930");
       bool c62 = (bool)(v_k_43 == 2LL);
       if (c62) {
         (*p_g)->f_rtDataEnd = v_data_36;
@@ -42216,14 +42216,14 @@ static void f261_x64gen_Gen_rtMark(struct S44_x64gen_Gen**p_g, int64_t p_sec, lx
   bool b1 = (bool)(p_sec < 0LL);
   if (!b1) {
     int64_t ix2 = p_sec;
-    b1 = *((bool*)(*p_g)->f_rtLive.data + rt_idx(ix2, (*p_g)->f_rtLive.len, "x64gen.lxl:12867"));
+    b1 = *((bool*)(*p_g)->f_rtLive.data + rt_idx(ix2, (*p_g)->f_rtLive.len, "x64gen.lxl:12939"));
   }
   bool c3 = b1;
   if (c3) {
     return;
   }
   int64_t ix4 = p_sec;
-  *((bool*)(*p_g)->f_rtLive.data + rt_idx(ix4, (*p_g)->f_rtLive.len, "x64gen.lxl:12868")) = (bool)1LL;
+  *((bool*)(*p_g)->f_rtLive.data + rt_idx(ix4, (*p_g)->f_rtLive.len, "x64gen.lxl:12940")) = (bool)1LL;
   int64_t ap5 = p_sec;
   *(int64_t*)rt_arr_push(p_work, 8ULL) = ap5;
 }
@@ -42241,7 +42241,7 @@ static void f202_x64gen_Gen_resolve(struct S44_x64gen_Gen**p_g, lxl_arr*p_needed
   int64_t end9 = (*p_g)->f_imports.len;
   for (int64_t v_i_10 = 0LL; v_i_10 < end9; v_i_10++) {
     int64_t ix11 = v_i_10;
-    lxl_str t12 = rt_str_dup(*((lxl_str*)(*p_g)->f_imports.data + rt_idx(ix11, (*p_g)->f_imports.len, "x64gen.lxl:13352")));
+    lxl_str t12 = rt_str_dup(*((lxl_str*)(*p_g)->f_imports.data + rt_idx(ix11, (*p_g)->f_imports.len, "x64gen.lxl:13424")));
     lxl_str v_name_13 = t12;
     int64_t v_found_14 = -1LL;
     int64_t end15 = (*p_g)->f_libs.len;
@@ -42249,7 +42249,7 @@ static void f202_x64gen_Gen_resolve(struct S44_x64gen_Gen**p_g, lxl_arr*p_needed
       bool b17 = (bool)(v_found_14 < 0LL);
       if (b17) {
         int64_t ix18 = v_li_16;
-        bool t19 = f262_collections_HashMap_has((*((struct S43_elf_Lib**)(*p_g)->f_libs.data + rt_idx(ix18, (*p_g)->f_libs.len, "x64gen.lxl:13355")))->f_defs, v_name_13);
+        bool t19 = f262_collections_HashMap_has((*((struct S43_elf_Lib**)(*p_g)->f_libs.data + rt_idx(ix18, (*p_g)->f_libs.len, "x64gen.lxl:13427")))->f_defs, v_name_13);
         b17 = t19;
       }
       bool c20 = b17;
@@ -42298,7 +42298,7 @@ static void f202_x64gen_Gen_resolve(struct S44_x64gen_Gen**p_g, lxl_arr*p_needed
       *(int64_t*)rt_arr_push(&v_libOf_2, 8ULL) = ap42;
     } else {
       int64_t ix43 = v_found_14;
-      *((bool*)v_used_4.data + rt_idx(ix43, v_used_4.len, "x64gen.lxl:13374")) = (bool)1LL;
+      *((bool*)v_used_4.data + rt_idx(ix43, v_used_4.len, "x64gen.lxl:13446")) = (bool)1LL;
       int64_t ap44 = -1LL;
       *(int64_t*)rt_arr_push(p_stubOff, 8ULL) = ap44;
       int64_t ap45 = v_found_14;
@@ -42313,10 +42313,10 @@ static void f202_x64gen_Gen_resolve(struct S44_x64gen_Gen**p_g, lxl_arr*p_needed
     int64_t ap50 = p_needed->len;
     *(int64_t*)rt_arr_push(&v_index_47, 8ULL) = ap50;
     int64_t ix51 = v_li_49;
-    bool c52 = *((bool*)v_used_4.data + rt_idx(ix51, v_used_4.len, "x64gen.lxl:13382"));
+    bool c52 = *((bool*)v_used_4.data + rt_idx(ix51, v_used_4.len, "x64gen.lxl:13454"));
     if (c52) {
       int64_t ix53 = v_li_49;
-      lxl_str t54 = rt_str_dup((*((struct S43_elf_Lib**)(*p_g)->f_libs.data + rt_idx(ix53, (*p_g)->f_libs.len, "x64gen.lxl:13382")))->f_soname);
+      lxl_str t54 = rt_str_dup((*((struct S43_elf_Lib**)(*p_g)->f_libs.data + rt_idx(ix53, (*p_g)->f_libs.len, "x64gen.lxl:13454")))->f_soname);
       lxl_str ap55 = t54;
       *(lxl_str*)rt_arr_push(p_needed, 16ULL) = ap55;
     }
@@ -42324,20 +42324,20 @@ static void f202_x64gen_Gen_resolve(struct S44_x64gen_Gen**p_g, lxl_arr*p_needed
   int64_t end56 = (*p_g)->f_imports.len;
   for (int64_t v_i_57 = 0LL; v_i_57 < end56; v_i_57++) {
     int64_t ix58 = v_i_57;
-    int64_t v_li_59 = *((int64_t*)v_libOf_2.data + rt_idx(ix58, v_libOf_2.len, "x64gen.lxl:13385"));
+    int64_t v_li_59 = *((int64_t*)v_libOf_2.data + rt_idx(ix58, v_libOf_2.len, "x64gen.lxl:13457"));
     bool c60 = (bool)(v_li_59 < 0LL);
     if (c60) {
       int64_t ap61 = 0LL;
       *(int64_t*)rt_arr_push(p_symIdx, 8ULL) = ap61;
     } else {
       int64_t ix62 = v_i_57;
-      lxl_str t63 = rt_str_dup(*((lxl_str*)(*p_g)->f_imports.data + rt_idx(ix62, (*p_g)->f_imports.len, "x64gen.lxl:13389")));
+      lxl_str t63 = rt_str_dup(*((lxl_str*)(*p_g)->f_imports.data + rt_idx(ix62, (*p_g)->f_imports.len, "x64gen.lxl:13461")));
       int64_t ix64 = v_li_59;
-      int64_t t65 = *((int64_t*)v_index_47.data + rt_idx(ix64, v_index_47.len, "x64gen.lxl:13389"));
+      int64_t t65 = *((int64_t*)v_index_47.data + rt_idx(ix64, v_index_47.len, "x64gen.lxl:13461"));
       int64_t ix66 = v_li_59;
-      (void)(*((struct S43_elf_Lib**)(*p_g)->f_libs.data + rt_idx(ix66, (*p_g)->f_libs.len, "x64gen.lxl:13389")))->f_defs;
+      (void)(*((struct S43_elf_Lib**)(*p_g)->f_libs.data + rt_idx(ix66, (*p_g)->f_libs.len, "x64gen.lxl:13461")))->f_defs;
       int64_t ix67 = v_i_57;
-      lxl_str t68 = f268_collections_HashMap_getOr((*((struct S43_elf_Lib**)(*p_g)->f_libs.data + rt_idx(ix66, (*p_g)->f_libs.len, "x64gen.lxl:13389")))->f_defs, *((lxl_str*)(*p_g)->f_imports.data + rt_idx(ix67, (*p_g)->f_imports.len, "x64gen.lxl:13389")), sl0);
+      lxl_str t68 = f268_collections_HashMap_getOr((*((struct S43_elf_Lib**)(*p_g)->f_libs.data + rt_idx(ix66, (*p_g)->f_libs.len, "x64gen.lxl:13461")))->f_defs, *((lxl_str*)(*p_g)->f_imports.data + rt_idx(ix67, (*p_g)->f_imports.len, "x64gen.lxl:13461")), sl0);
       struct S45_elf_Import t69 = (struct S45_elf_Import){.f_name = t63, .f_lib = t65, .f_ver = t68};
       struct S45_elf_Import ap70 = t69;
       *(struct S45_elf_Import*)rt_arr_push(p_ims, 40ULL) = ap70;
@@ -42638,7 +42638,7 @@ static bool f262_collections_HashMap_has(struct S58_collections_HashMap*p_m, lxl
 static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
   int64_t v_n_1 = k7_rtx_win_SEC_KIND.len;
   bool fill2 = (bool)0LL;
-  lxl_arr a3 = rt_arr_fill(v_n_1, 1ULL, "x64gen.lxl:13153");
+  lxl_arr a3 = rt_arr_fill(v_n_1, 1ULL, "x64gen.lxl:13225");
   for (int64_t i4 = 0LL; i4 < a3.len; i4++) {
     *((bool*)a3.data + i4) = fill2;
   }
@@ -42648,7 +42648,7 @@ static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
     (*p_g)->f_rtLive = nw5;
   }
   int64_t fill6 = 0LL;
-  lxl_arr a7 = rt_arr_fill(v_n_1, 8ULL, "x64gen.lxl:13154");
+  lxl_arr a7 = rt_arr_fill(v_n_1, 8ULL, "x64gen.lxl:13226");
   for (int64_t i8 = 0LL; i8 < a7.len; i8++) {
     *((int64_t*)a7.data + i8) = fill6;
   }
@@ -42658,7 +42658,7 @@ static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
     (*p_g)->f_rtAt = nw9;
   }
   bool fill10 = (bool)0LL;
-  lxl_arr a11 = rt_arr_fill(k7_rtx_win_EXT_NAMES.len, 1ULL, "x64gen.lxl:13155");
+  lxl_arr a11 = rt_arr_fill(k7_rtx_win_EXT_NAMES.len, 1ULL, "x64gen.lxl:13227");
   for (int64_t i12 = 0LL; i12 < a11.len; i12++) {
     *((bool*)a11.data + i12) = fill10;
   }
@@ -42668,12 +42668,12 @@ static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
   int64_t end16 = (*p_g)->f_syms.len;
   for (int64_t v_i_17 = 0LL; v_i_17 < end16; v_i_17++) {
     int64_t ix18 = v_i_17;
-    bool c19 = (bool)(((struct S48_x64gen_Sym*)(*p_g)->f_syms.data + rt_idx(ix18, (*p_g)->f_syms.len, "x64gen.lxl:13158"))->f_kind == 3LL);
+    bool c19 = (bool)(((struct S48_x64gen_Sym*)(*p_g)->f_syms.data + rt_idx(ix18, (*p_g)->f_syms.len, "x64gen.lxl:13230"))->f_kind == 3LL);
     if (c19) {
       lxl_slice t20 = k7_rtx_win_SYM_SECS;
       int64_t ix21 = v_i_17;
-      int64_t ix22 = ((struct S48_x64gen_Sym*)(*p_g)->f_syms.data + rt_idx(ix21, (*p_g)->f_syms.len, "x64gen.lxl:13158"))->f_idx;
-      f261_x64gen_Gen_rtMark(p_g, rt_cvs_int((__int128)*((int32_t*)t20.data + rt_idx(ix22, t20.len, "x64gen.lxl:13158")), "x64gen.lxl:13158"), &v_work_15);
+      int64_t ix22 = ((struct S48_x64gen_Sym*)(*p_g)->f_syms.data + rt_idx(ix21, (*p_g)->f_syms.len, "x64gen.lxl:13230"))->f_idx;
+      f261_x64gen_Gen_rtMark(p_g, rt_cvs_int((__int128)*((int32_t*)t20.data + rt_idx(ix22, t20.len, "x64gen.lxl:13230")), "x64gen.lxl:13230"), &v_work_15);
     }
   }
   while (1) {
@@ -42681,22 +42681,22 @@ static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
     if (!c23) {
       break;
     }
-    int64_t t24 = *(int64_t*)rt_arr_pop(&v_work_15, 8ULL, "x64gen.lxl:13161");
+    int64_t t24 = *(int64_t*)rt_arr_pop(&v_work_15, 8ULL, "x64gen.lxl:13233");
     int64_t v_sec_25 = t24;
     lxl_slice t26 = k7_rtx_win_SEC_REL;
     int64_t ix27 = v_sec_25;
-    int64_t t28 = rt_cvs_int((__int128)*((int32_t*)t26.data + rt_idx(ix27, t26.len, "x64gen.lxl:13162")), "x64gen.lxl:13162");
+    int64_t t28 = rt_cvs_int((__int128)*((int32_t*)t26.data + rt_idx(ix27, t26.len, "x64gen.lxl:13234")), "x64gen.lxl:13234");
     lxl_slice t29 = k7_rtx_win_SEC_REL;
-    int64_t ix30 = rt_add_int(v_sec_25, 1LL, "x64gen.lxl:13162");
-    int64_t end31 = rt_cvs_int((__int128)*((int32_t*)t29.data + rt_idx(ix30, t29.len, "x64gen.lxl:13162")), "x64gen.lxl:13162");
+    int64_t ix30 = rt_add_int(v_sec_25, 1LL, "x64gen.lxl:13234");
+    int64_t end31 = rt_cvs_int((__int128)*((int32_t*)t29.data + rt_idx(ix30, t29.len, "x64gen.lxl:13234")), "x64gen.lxl:13234");
     for (int64_t v_r_32 = t28; v_r_32 < end31; v_r_32++) {
       lxl_slice t33 = k7_rtx_win_REL_TARGET;
       int64_t ix34 = v_r_32;
-      int64_t v_tgt_35 = rt_cvs_int((__int128)*((int32_t*)t33.data + rt_idx(ix34, t33.len, "x64gen.lxl:13163")), "x64gen.lxl:13163");
+      int64_t v_tgt_35 = rt_cvs_int((__int128)*((int32_t*)t33.data + rt_idx(ix34, t33.len, "x64gen.lxl:13235")), "x64gen.lxl:13235");
       bool c36 = (bool)(v_tgt_35 < 0LL);
       if (c36) {
-        int64_t ix37 = rt_sub_int(rt_neg_int(v_tgt_35, "x64gen.lxl:13165"), 1LL, "x64gen.lxl:13165");
-        *((bool*)v_extLive_13.data + rt_idx(ix37, v_extLive_13.len, "x64gen.lxl:13165")) = (bool)1LL;
+        int64_t ix37 = rt_sub_int(rt_neg_int(v_tgt_35, "x64gen.lxl:13237"), 1LL, "x64gen.lxl:13237");
+        *((bool*)v_extLive_13.data + rt_idx(ix37, v_extLive_13.len, "x64gen.lxl:13237")) = (bool)1LL;
       } else {
         f261_x64gen_Gen_rtMark(p_g, v_tgt_35, &v_work_15);
       }
@@ -42706,13 +42706,13 @@ static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
   int64_t end39 = v_n_1;
   for (int64_t v_i_40 = 0LL; v_i_40 < end39; v_i_40++) {
     int64_t ix41 = v_i_40;
-    bool c42 = (bool)!*((bool*)(*p_g)->f_rtLive.data + rt_idx(ix41, (*p_g)->f_rtLive.len, "x64gen.lxl:13173"));
+    bool c42 = (bool)!*((bool*)(*p_g)->f_rtLive.data + rt_idx(ix41, (*p_g)->f_rtLive.len, "x64gen.lxl:13245"));
     if (c42) {
       continue;
     }
     lxl_slice t43 = k7_rtx_win_SEC_KIND;
     int64_t ix44 = v_i_40;
-    int64_t v_k_45 = rt_cvs_int((__int128)*((int32_t*)t43.data + rt_idx(ix44, t43.len, "x64gen.lxl:13174")), "x64gen.lxl:13174");
+    int64_t v_k_45 = rt_cvs_int((__int128)*((int32_t*)t43.data + rt_idx(ix44, t43.len, "x64gen.lxl:13246")), "x64gen.lxl:13246");
     bool b46 = (bool)(v_k_45 == 0LL);
     if (!b46) {
       b46 = (bool)(v_k_45 == 1LL);
@@ -42722,14 +42722,14 @@ static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
       int64_t t48 = v_code_38;
       lxl_slice t49 = k7_rtx_win_SEC_ALIGN;
       int64_t ix50 = v_i_40;
-      int64_t t51 = f204_ir_alignUp(t48, rt_cvs_int((__int128)*((int32_t*)t49.data + rt_idx(ix50, t49.len, "x64gen.lxl:13176")), "x64gen.lxl:13176"));
+      int64_t t51 = f204_ir_alignUp(t48, rt_cvs_int((__int128)*((int32_t*)t49.data + rt_idx(ix50, t49.len, "x64gen.lxl:13248")), "x64gen.lxl:13248"));
       v_code_38 = t51;
       int64_t ix52 = v_i_40;
-      *((int64_t*)(*p_g)->f_rtAt.data + rt_idx(ix52, (*p_g)->f_rtAt.len, "x64gen.lxl:13177")) = v_code_38;
+      *((int64_t*)(*p_g)->f_rtAt.data + rt_idx(ix52, (*p_g)->f_rtAt.len, "x64gen.lxl:13249")) = v_code_38;
       int64_t t53 = v_code_38;
       lxl_slice t54 = k7_rtx_win_SEC_SIZE;
       int64_t ix55 = v_i_40;
-      v_code_38 = rt_add_int(t53, rt_cvs_int((__int128)*((int32_t*)t54.data + rt_idx(ix55, t54.len, "x64gen.lxl:13178")), "x64gen.lxl:13178"), "x64gen.lxl:13178");
+      v_code_38 = rt_add_int(t53, rt_cvs_int((__int128)*((int32_t*)t54.data + rt_idx(ix55, t54.len, "x64gen.lxl:13250")), "x64gen.lxl:13250"), "x64gen.lxl:13250");
     }
   }
   (*p_g)->f_rtCodeEnd = v_code_38;
@@ -42737,14 +42737,14 @@ static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
   int64_t v_codeBase_57 = t56;
   (*p_g)->f_codeBase = v_codeBase_57;
   int64_t t58 = v_codeBase_57;
-  int64_t t59 = f204_ir_alignUp(rt_add_int(t58, (*p_g)->f_a->f_code.len, "x64gen.lxl:13184"), 16LL);
+  int64_t t59 = f204_ir_alignUp(rt_add_int(t58, (*p_g)->f_a->f_code.len, "x64gen.lxl:13256"), 16LL);
   int64_t v_roBase_60 = t59;
   lxl_arr a61 = rt_arr_new(0LL, 1ULL);
   lxl_arr v_ro_62 = a61;
   lxl_arr a63 = rt_arr_new(0LL, 32ULL);
   lxl_arr v_relocs_64 = a63;
   int64_t fill65 = 0LL;
-  lxl_arr a66 = rt_arr_fill((*p_g)->f_u->f_globals.len, 8ULL, "x64gen.lxl:13188");
+  lxl_arr a66 = rt_arr_fill((*p_g)->f_u->f_globals.len, 8ULL, "x64gen.lxl:13260");
   for (int64_t i67 = 0LL; i67 < a66.len; i67++) {
     *((int64_t*)a66.data + i67) = fill65;
   }
@@ -42756,16 +42756,16 @@ static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
   int64_t end73 = (*p_g)->f_u->f_globals.len;
   for (int64_t v_i_74 = 0LL; v_i_74 < end73; v_i_74++) {
     int64_t ix75 = v_i_74;
-    bool c76 = (bool)!*((bool*)(*p_g)->f_gLive.data + rt_idx(ix75, (*p_g)->f_gLive.len, "x64gen.lxl:13192"));
+    bool c76 = (bool)!*((bool*)(*p_g)->f_gLive.data + rt_idx(ix75, (*p_g)->f_gLive.len, "x64gen.lxl:13264"));
     if (c76) {
       continue;
     }
     int64_t ix77 = v_i_74;
-    int64_t v_t_78 = (*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix77, (*p_g)->f_u->f_globals.len, "x64gen.lxl:13193")))->f_ty;
+    int64_t v_t_78 = (*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix77, (*p_g)->f_u->f_globals.len, "x64gen.lxl:13265")))->f_ty;
     int64_t ix79 = v_i_74;
-    int64_t v_init_80 = (*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix79, (*p_g)->f_u->f_globals.len, "x64gen.lxl:13194")))->f_init;
+    int64_t v_init_80 = (*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix79, (*p_g)->f_u->f_globals.len, "x64gen.lxl:13266")))->f_init;
     int64_t ix81 = v_i_74;
-    bool v_isConst_82 = (*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix81, (*p_g)->f_u->f_globals.len, "x64gen.lxl:13195")))->f_isConst;
+    bool v_isConst_82 = (*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix81, (*p_g)->f_u->f_globals.len, "x64gen.lxl:13267")))->f_isConst;
     int64_t t83 = f205_ir_Ir_alignOf((*p_g)->f_u, v_t_78);
     int64_t v_al_84 = t83;
     bool b85 = (bool)(v_init_80 < 0LL);
@@ -42783,10 +42783,10 @@ static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
         int64_t v_off_90 = t89;
         int64_t t91 = v_off_90;
         int64_t t92 = f206_x64gen_Gen_size(*p_g, v_t_78);
-        f207_x64gen_growTo(&v_ro_62, rt_add_int(t91, t92, "x64gen.lxl:13201"));
-        int64_t t93 = rt_add_int(v_roBase_60, v_off_90, "x64gen.lxl:13202");
+        f207_x64gen_growTo(&v_ro_62, rt_add_int(t91, t92, "x64gen.lxl:13273"));
+        int64_t t93 = rt_add_int(v_roBase_60, v_off_90, "x64gen.lxl:13274");
         int64_t ix94 = v_i_74;
-        *((int64_t*)v_gAddr_68.data + rt_idx(ix94, v_gAddr_68.len, "x64gen.lxl:13202")) = t93;
+        *((int64_t*)v_gAddr_68.data + rt_idx(ix94, v_gAddr_68.len, "x64gen.lxl:13274")) = t93;
         bool c95 = (bool)(v_init_80 >= 0LL);
         if (c95) {
           f208_x64gen_Gen_initData(p_g, &v_ro_62, (bool)1LL, v_off_90, v_init_80, &v_relocs_64);
@@ -42802,13 +42802,13 @@ static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
   int64_t end99 = (*p_g)->f_strs.len;
   for (int64_t v_i_100 = 0LL; v_i_100 < end99; v_i_100++) {
     int64_t ix101 = v_i_100;
-    lxl_str v_s_102 = *((lxl_str*)(*p_g)->f_strs.data + rt_idx(ix101, (*p_g)->f_strs.len, "x64gen.lxl:13210"));
+    lxl_str v_s_102 = *((lxl_str*)(*p_g)->f_strs.data + rt_idx(ix101, (*p_g)->f_strs.len, "x64gen.lxl:13282"));
     int64_t t103 = v_roBase_60;
-    int64_t ap104 = rt_add_int(t103, v_ro_62.len, "x64gen.lxl:13211");
+    int64_t ap104 = rt_add_int(t103, v_ro_62.len, "x64gen.lxl:13283");
     *(int64_t*)rt_arr_push(&v_sAddr_98, 8ULL) = ap104;
     int64_t end105 = (int64_t)v_s_102.len;
     for (int64_t v_j_106 = 0LL; v_j_106 < end105; v_j_106++) {
-      uint8_t t107 = rt_str_byte(v_s_102, v_j_106, "x64gen.lxl:13212");
+      uint8_t t107 = rt_str_byte(v_s_102, v_j_106, "x64gen.lxl:13284");
       uint8_t ap108 = t107;
       *(uint8_t*)rt_arr_push(&v_ro_62, 1ULL) = ap108;
     }
@@ -42826,17 +42826,17 @@ static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
   for (int64_t i115 = 0LL; i115 < ap114.len; i115++) {
     int64_t v_b_116 = *((int64_t*)ap114.data + i115);
     int64_t v_off_117 = v_ro_62.len;
-    f207_x64gen_growTo(&v_ro_62, rt_add_int(v_off_117, 8LL, "x64gen.lxl:13219"));
+    f207_x64gen_growTo(&v_ro_62, rt_add_int(v_off_117, 8LL, "x64gen.lxl:13291"));
     f209_x64gen_putN(&v_ro_62, v_off_117, v_b_116, 8LL);
-    int64_t ap118 = rt_add_int(v_roBase_60, v_off_117, "x64gen.lxl:13221");
+    int64_t ap118 = rt_add_int(v_roBase_60, v_off_117, "x64gen.lxl:13293");
     *(int64_t*)rt_arr_push(&v_fAddr_111, 8ULL) = ap118;
   }
   int64_t t119 = v_roBase_60;
-  int64_t v_roEnd_120 = rt_add_int(t119, v_ro_62.len, "x64gen.lxl:13224");
-  int64_t t121 = f280_pe_alignUp(rt_sub_int(v_roEnd_120, 4194304LL, "x64gen.lxl:13225"), 4096LL);
+  int64_t v_roEnd_120 = rt_add_int(t119, v_ro_62.len, "x64gen.lxl:13296");
+  int64_t t121 = f280_pe_alignUp(rt_sub_int(v_roEnd_120, 4194304LL, "x64gen.lxl:13297"), 4096LL);
   int64_t v_idataRva_122 = t121;
   int64_t fill123 = -1LL;
-  lxl_arr a124 = rt_arr_fill(k7_rtx_win_EXT_NAMES.len, 8ULL, "x64gen.lxl:13228");
+  lxl_arr a124 = rt_arr_fill(k7_rtx_win_EXT_NAMES.len, 8ULL, "x64gen.lxl:13300");
   for (int64_t i125 = 0LL; i125 < a124.len; i125++) {
     *((int64_t*)a124.data + i125) = fill123;
   }
@@ -42851,20 +42851,20 @@ static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
     int64_t end134 = k7_rtx_win_EXT_NAMES.len;
     for (int64_t v_ei_135 = 0LL; v_ei_135 < end134; v_ei_135++) {
       int64_t ix136 = v_ei_135;
-      bool b137 = *((bool*)v_extLive_13.data + rt_idx(ix136, v_extLive_13.len, "x64gen.lxl:13234"));
+      bool b137 = *((bool*)v_extLive_13.data + rt_idx(ix136, v_extLive_13.len, "x64gen.lxl:13306"));
       if (b137) {
         lxl_slice t138 = k7_rtx_win_EXT_DLL;
         int64_t ix139 = v_ei_135;
-        b137 = (bool)(rt_cvs_int((__int128)*((int32_t*)t138.data + rt_idx(ix139, t138.len, "x64gen.lxl:13234")), "x64gen.lxl:13234") == v_d_131);
+        b137 = (bool)(rt_cvs_int((__int128)*((int32_t*)t138.data + rt_idx(ix139, t138.len, "x64gen.lxl:13306")), "x64gen.lxl:13306") == v_d_131);
       }
       bool c140 = b137;
       if (c140) {
         int64_t ix141 = v_ei_135;
-        *((int64_t*)v_extIdxToSlot_126.data + rt_idx(ix141, v_extIdxToSlot_126.len, "x64gen.lxl:13235")) = v_nslot_129;
-        v_nslot_129 = rt_add_int(v_nslot_129, 1LL, "x64gen.lxl:13236");
+        *((int64_t*)v_extIdxToSlot_126.data + rt_idx(ix141, v_extIdxToSlot_126.len, "x64gen.lxl:13307")) = v_nslot_129;
+        v_nslot_129 = rt_add_int(v_nslot_129, 1LL, "x64gen.lxl:13308");
         lxl_slice t142 = k7_rtx_win_EXT_NAMES;
         int64_t ix143 = v_ei_135;
-        lxl_str t144 = rt_str_dup(*((lxl_str*)t142.data + rt_idx(ix143, t142.len, "x64gen.lxl:13237")));
+        lxl_str t144 = rt_str_dup(*((lxl_str*)t142.data + rt_idx(ix143, t142.len, "x64gen.lxl:13309")));
         lxl_str ap145 = t144;
         *(lxl_str*)rt_arr_push(&v_syms_133, 16ULL) = ap145;
       }
@@ -42873,7 +42873,7 @@ static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
     if (c146) {
       lxl_slice t147 = k7_rtx_win_DLL_NAMES;
       int64_t ix148 = v_d_131;
-      lxl_str t149 = rt_str_dup(*((lxl_str*)t147.data + rt_idx(ix148, t147.len, "x64gen.lxl:13240")));
+      lxl_str t149 = rt_str_dup(*((lxl_str*)t147.data + rt_idx(ix148, t147.len, "x64gen.lxl:13312")));
       struct S59_pe_DllImport*o150 = (struct S59_pe_DllImport*)rt_alloc(40ULL);
       o150->f_dll = t149;
       o150->f_syms = v_syms_133;
@@ -42887,7 +42887,7 @@ static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
   struct S60_pe_Idata*t153 = f281_pe_buildIdata(v_idataRva_122, &v_dlls_128);
   struct S60_pe_Idata*v_id_154 = t153;
   int64_t fill155 = 0LL;
-  lxl_arr a156 = rt_arr_fill(k7_rtx_win_EXT_NAMES.len, 8ULL, "x64gen.lxl:13243");
+  lxl_arr a156 = rt_arr_fill(k7_rtx_win_EXT_NAMES.len, 8ULL, "x64gen.lxl:13315");
   for (int64_t i157 = 0LL; i157 < a156.len; i157++) {
     *((int64_t*)a156.data + i157) = fill155;
   }
@@ -42895,37 +42895,37 @@ static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
   int64_t end159 = k7_rtx_win_EXT_NAMES.len;
   for (int64_t v_ei_160 = 0LL; v_ei_160 < end159; v_ei_160++) {
     int64_t ix161 = v_ei_160;
-    bool c162 = (bool)(*((int64_t*)v_extIdxToSlot_126.data + rt_idx(ix161, v_extIdxToSlot_126.len, "x64gen.lxl:13245")) >= 0LL);
+    bool c162 = (bool)(*((int64_t*)v_extIdxToSlot_126.data + rt_idx(ix161, v_extIdxToSlot_126.len, "x64gen.lxl:13317")) >= 0LL);
     if (c162) {
       int64_t ix163 = v_ei_160;
-      int64_t ix164 = *((int64_t*)v_extIdxToSlot_126.data + rt_idx(ix163, v_extIdxToSlot_126.len, "x64gen.lxl:13245"));
-      int64_t t165 = *((int64_t*)v_id_154->f_slots.data + rt_idx(ix164, v_id_154->f_slots.len, "x64gen.lxl:13245"));
+      int64_t ix164 = *((int64_t*)v_extIdxToSlot_126.data + rt_idx(ix163, v_extIdxToSlot_126.len, "x64gen.lxl:13317"));
+      int64_t t165 = *((int64_t*)v_id_154->f_slots.data + rt_idx(ix164, v_id_154->f_slots.len, "x64gen.lxl:13317"));
       int64_t ix166 = v_ei_160;
-      *((int64_t*)v_iatSlot_158.data + rt_idx(ix166, v_iatSlot_158.len, "x64gen.lxl:13245")) = t165;
+      *((int64_t*)v_iatSlot_158.data + rt_idx(ix166, v_iatSlot_158.len, "x64gen.lxl:13317")) = t165;
     }
   }
   int64_t ifx167;
   if (v_id_154->f_bytes.len > 0LL) {
     int64_t t168 = v_idataRva_122;
-    int64_t t169 = f280_pe_alignUp(rt_add_int(t168, v_id_154->f_bytes.len, "x64gen.lxl:13248"), 4096LL);
+    int64_t t169 = f280_pe_alignUp(rt_add_int(t168, v_id_154->f_bytes.len, "x64gen.lxl:13320"), 4096LL);
     ifx167 = t169;
   } else {
     ifx167 = v_idataRva_122;
   }
   int64_t v_idataEndRva_170 = ifx167;
-  int64_t v_winDataBase_171 = rt_add_int(4194304LL, v_idataEndRva_170, "x64gen.lxl:13249");
+  int64_t v_winDataBase_171 = rt_add_int(4194304LL, v_idataEndRva_170, "x64gen.lxl:13321");
   int64_t v_dataOff_172 = v_winDataBase_171;
   (*p_g)->f_rtDataEnd = v_dataOff_172;
   int64_t end173 = v_n_1;
   for (int64_t v_i_174 = 0LL; v_i_174 < end173; v_i_174++) {
     int64_t ix175 = v_i_174;
-    bool c176 = (bool)!*((bool*)(*p_g)->f_rtLive.data + rt_idx(ix175, (*p_g)->f_rtLive.len, "x64gen.lxl:13253"));
+    bool c176 = (bool)!*((bool*)(*p_g)->f_rtLive.data + rt_idx(ix175, (*p_g)->f_rtLive.len, "x64gen.lxl:13325"));
     if (c176) {
       continue;
     }
     lxl_slice t177 = k7_rtx_win_SEC_KIND;
     int64_t ix178 = v_i_174;
-    int64_t v_k_179 = rt_cvs_int((__int128)*((int32_t*)t177.data + rt_idx(ix178, t177.len, "x64gen.lxl:13254")), "x64gen.lxl:13254");
+    int64_t v_k_179 = rt_cvs_int((__int128)*((int32_t*)t177.data + rt_idx(ix178, t177.len, "x64gen.lxl:13326")), "x64gen.lxl:13326");
     bool b180 = (bool)(v_k_179 == 2LL);
     if (!b180) {
       b180 = (bool)(v_k_179 == 3LL);
@@ -42935,14 +42935,14 @@ static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
       int64_t t182 = v_dataOff_172;
       lxl_slice t183 = k7_rtx_win_SEC_ALIGN;
       int64_t ix184 = v_i_174;
-      int64_t t185 = f204_ir_alignUp(t182, rt_cvs_int((__int128)*((int32_t*)t183.data + rt_idx(ix184, t183.len, "x64gen.lxl:13256")), "x64gen.lxl:13256"));
+      int64_t t185 = f204_ir_alignUp(t182, rt_cvs_int((__int128)*((int32_t*)t183.data + rt_idx(ix184, t183.len, "x64gen.lxl:13328")), "x64gen.lxl:13328"));
       v_dataOff_172 = t185;
       int64_t ix186 = v_i_174;
-      *((int64_t*)(*p_g)->f_rtAt.data + rt_idx(ix186, (*p_g)->f_rtAt.len, "x64gen.lxl:13257")) = v_dataOff_172;
+      *((int64_t*)(*p_g)->f_rtAt.data + rt_idx(ix186, (*p_g)->f_rtAt.len, "x64gen.lxl:13329")) = v_dataOff_172;
       int64_t t187 = v_dataOff_172;
       lxl_slice t188 = k7_rtx_win_SEC_SIZE;
       int64_t ix189 = v_i_174;
-      v_dataOff_172 = rt_add_int(t187, rt_cvs_int((__int128)*((int32_t*)t188.data + rt_idx(ix189, t188.len, "x64gen.lxl:13258")), "x64gen.lxl:13258"), "x64gen.lxl:13258");
+      v_dataOff_172 = rt_add_int(t187, rt_cvs_int((__int128)*((int32_t*)t188.data + rt_idx(ix189, t188.len, "x64gen.lxl:13330")), "x64gen.lxl:13330"), "x64gen.lxl:13330");
       bool c190 = (bool)(v_k_179 == 2LL);
       if (c190) {
         (*p_g)->f_rtDataEnd = v_dataOff_172;
@@ -42958,19 +42958,19 @@ static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
   for (int64_t i196 = 0LL; i196 < ap195.len; i196++) {
     int64_t v_i_197 = *((int64_t*)ap195.data + i196);
     int64_t ix198 = v_i_197;
-    int64_t v_t_199 = (*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix198, (*p_g)->f_u->f_globals.len, "x64gen.lxl:13266")))->f_ty;
+    int64_t v_t_199 = (*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix198, (*p_g)->f_u->f_globals.len, "x64gen.lxl:13338")))->f_ty;
     int64_t ix200 = v_i_197;
-    int64_t v_init_201 = (*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix200, (*p_g)->f_u->f_globals.len, "x64gen.lxl:13267")))->f_init;
+    int64_t v_init_201 = (*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix200, (*p_g)->f_u->f_globals.len, "x64gen.lxl:13339")))->f_init;
     int64_t t202 = f205_ir_Ir_alignOf((*p_g)->f_u, v_t_199);
     int64_t v_al_203 = t202;
     int64_t t204 = f204_ir_alignUp(v_data_194.len, v_al_203);
     int64_t v_off_205 = t204;
     int64_t t206 = v_off_205;
     int64_t t207 = f206_x64gen_Gen_size(*p_g, v_t_199);
-    f207_x64gen_growTo(&v_data_194, rt_add_int(t206, t207, "x64gen.lxl:13270"));
-    int64_t t208 = rt_add_int(v_dataBase_192, v_off_205, "x64gen.lxl:13271");
+    f207_x64gen_growTo(&v_data_194, rt_add_int(t206, t207, "x64gen.lxl:13342"));
+    int64_t t208 = rt_add_int(v_dataBase_192, v_off_205, "x64gen.lxl:13343");
     int64_t ix209 = v_i_197;
-    *((int64_t*)v_gAddr_68.data + rt_idx(ix209, v_gAddr_68.len, "x64gen.lxl:13271")) = t208;
+    *((int64_t*)v_gAddr_68.data + rt_idx(ix209, v_gAddr_68.len, "x64gen.lxl:13343")) = t208;
     f208_x64gen_Gen_initData(p_g, &v_data_194, (bool)0LL, v_off_205, v_init_201, &v_relocs_64);
   }
   int64_t t210 = f204_ir_alignUp(v_data_194.len, 16LL);
@@ -42979,61 +42979,61 @@ static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
   for (int64_t i213 = 0LL; i213 < ap212.len; i213++) {
     int64_t v_i_214 = *((int64_t*)ap212.data + i213);
     int64_t ix215 = v_i_214;
-    int64_t v_t_216 = (*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix215, (*p_g)->f_u->f_globals.len, "x64gen.lxl:13276")))->f_ty;
+    int64_t v_t_216 = (*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix215, (*p_g)->f_u->f_globals.len, "x64gen.lxl:13348")))->f_ty;
     int64_t t217 = v_memEnd_211;
     int64_t t218 = f205_ir_Ir_alignOf((*p_g)->f_u, v_t_216);
     int64_t t219 = f204_ir_alignUp(t217, t218);
     v_memEnd_211 = t219;
-    int64_t t220 = rt_add_int(v_dataBase_192, v_memEnd_211, "x64gen.lxl:13278");
+    int64_t t220 = rt_add_int(v_dataBase_192, v_memEnd_211, "x64gen.lxl:13350");
     int64_t ix221 = v_i_214;
-    *((int64_t*)v_gAddr_68.data + rt_idx(ix221, v_gAddr_68.len, "x64gen.lxl:13278")) = t220;
+    *((int64_t*)v_gAddr_68.data + rt_idx(ix221, v_gAddr_68.len, "x64gen.lxl:13350")) = t220;
     int64_t t222 = v_memEnd_211;
     int64_t t223 = f206_x64gen_Gen_size(*p_g, v_t_216);
-    v_memEnd_211 = rt_add_int(t222, t223, "x64gen.lxl:13279");
+    v_memEnd_211 = rt_add_int(t222, t223, "x64gen.lxl:13351");
   }
   lxl_arr a224 = rt_arr_new(0LL, 8ULL);
   lxl_arr v_addr_225 = a224;
   int64_t end226 = (*p_g)->f_syms.len;
   for (int64_t v_i_227 = 0LL; v_i_227 < end226; v_i_227++) {
     int64_t ix228 = v_i_227;
-    struct S48_x64gen_Sym v_s_229 = *((struct S48_x64gen_Sym*)(*p_g)->f_syms.data + rt_idx(ix228, (*p_g)->f_syms.len, "x64gen.lxl:13284"));
+    struct S48_x64gen_Sym v_s_229 = *((struct S48_x64gen_Sym*)(*p_g)->f_syms.data + rt_idx(ix228, (*p_g)->f_syms.len, "x64gen.lxl:13356"));
     bool c230 = (bool)(v_s_229.f_kind == 0LL);
     if (c230) {
       int64_t ix231 = v_s_229.f_idx;
-      int64_t ap232 = rt_add_int(v_codeBase_57, *((int64_t*)(*p_g)->f_funcPos.data + rt_idx(ix231, (*p_g)->f_funcPos.len, "x64gen.lxl:13286")), "x64gen.lxl:13286");
+      int64_t ap232 = rt_add_int(v_codeBase_57, *((int64_t*)(*p_g)->f_funcPos.data + rt_idx(ix231, (*p_g)->f_funcPos.len, "x64gen.lxl:13358")), "x64gen.lxl:13358");
       *(int64_t*)rt_arr_push(&v_addr_225, 8ULL) = ap232;
     } else {
       bool c233 = (bool)(v_s_229.f_kind == 1LL);
       if (c233) {
         int64_t ix234 = v_s_229.f_idx;
-        int64_t ap235 = *((int64_t*)v_gAddr_68.data + rt_idx(ix234, v_gAddr_68.len, "x64gen.lxl:13288"));
+        int64_t ap235 = *((int64_t*)v_gAddr_68.data + rt_idx(ix234, v_gAddr_68.len, "x64gen.lxl:13360"));
         *(int64_t*)rt_arr_push(&v_addr_225, 8ULL) = ap235;
       } else {
         bool c236 = (bool)(v_s_229.f_kind == 2LL);
         if (c236) {
           int64_t ix237 = v_s_229.f_idx;
-          int64_t ap238 = *((int64_t*)v_sAddr_98.data + rt_idx(ix237, v_sAddr_98.len, "x64gen.lxl:13290"));
+          int64_t ap238 = *((int64_t*)v_sAddr_98.data + rt_idx(ix237, v_sAddr_98.len, "x64gen.lxl:13362"));
           *(int64_t*)rt_arr_push(&v_addr_225, 8ULL) = ap238;
         } else {
           bool c239 = (bool)(v_s_229.f_kind == 5LL);
           if (c239) {
             int64_t ix240 = v_s_229.f_idx;
-            int64_t ap241 = *((int64_t*)v_fAddr_111.data + rt_idx(ix240, v_fAddr_111.len, "x64gen.lxl:13292"));
+            int64_t ap241 = *((int64_t*)v_fAddr_111.data + rt_idx(ix240, v_fAddr_111.len, "x64gen.lxl:13364"));
             *(int64_t*)rt_arr_push(&v_addr_225, 8ULL) = ap241;
           } else {
             bool c242 = (bool)(v_s_229.f_kind == 4LL);
             if (c242) {
               int64_t ix243 = v_s_229.f_idx;
-              lxl_str t244 = rt_str_concat(sl9109, *((lxl_str*)(*p_g)->f_imports.data + rt_idx(ix243, (*p_g)->f_imports.len, "x64gen.lxl:13294")));
-              rt_panic(t244, "x64gen.lxl:13294");
+              lxl_str t244 = rt_str_concat(sl9109, *((lxl_str*)(*p_g)->f_imports.data + rt_idx(ix243, (*p_g)->f_imports.len, "x64gen.lxl:13366")));
+              rt_panic(t244, "x64gen.lxl:13366");
             } else {
               lxl_slice t245 = k7_rtx_win_SYM_SECS;
               int64_t ix246 = v_s_229.f_idx;
-              int64_t ix247 = rt_cvs_int((__int128)*((int32_t*)t245.data + rt_idx(ix246, t245.len, "x64gen.lxl:13296")), "x64gen.lxl:13296");
-              int64_t t248 = *((int64_t*)(*p_g)->f_rtAt.data + rt_idx(ix247, (*p_g)->f_rtAt.len, "x64gen.lxl:13296"));
+              int64_t ix247 = rt_cvs_int((__int128)*((int32_t*)t245.data + rt_idx(ix246, t245.len, "x64gen.lxl:13368")), "x64gen.lxl:13368");
+              int64_t t248 = *((int64_t*)(*p_g)->f_rtAt.data + rt_idx(ix247, (*p_g)->f_rtAt.len, "x64gen.lxl:13368"));
               lxl_slice t249 = k7_rtx_win_SYM_OFFS;
               int64_t ix250 = v_s_229.f_idx;
-              int64_t ap251 = rt_add_int(t248, rt_cvs_int((__int128)*((int32_t*)t249.data + rt_idx(ix250, t249.len, "x64gen.lxl:13296")), "x64gen.lxl:13296"), "x64gen.lxl:13296");
+              int64_t ap251 = rt_add_int(t248, rt_cvs_int((__int128)*((int32_t*)t249.data + rt_idx(ix250, t249.len, "x64gen.lxl:13368")), "x64gen.lxl:13368"), "x64gen.lxl:13368");
               *(int64_t*)rt_arr_push(&v_addr_225, 8ULL) = ap251;
             }
           }
@@ -43044,20 +43044,20 @@ static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
   int64_t end252 = (*p_g)->f_a->f_relocs.len;
   for (int64_t v_i_253 = 0LL; v_i_253 < end252; v_i_253++) {
     int64_t ix254 = v_i_253;
-    struct S50_x64_Reloc v_r_255 = *((struct S50_x64_Reloc*)(*p_g)->f_a->f_relocs.data + rt_idx(ix254, (*p_g)->f_a->f_relocs.len, "x64gen.lxl:13300"));
+    struct S50_x64_Reloc v_r_255 = *((struct S50_x64_Reloc*)(*p_g)->f_a->f_relocs.data + rt_idx(ix254, (*p_g)->f_a->f_relocs.len, "x64gen.lxl:13372"));
     int64_t ix256 = v_r_255.f_sym;
-    int64_t v_v_257 = rt_add_int(*((int64_t*)v_addr_225.data + rt_idx(ix256, v_addr_225.len, "x64gen.lxl:13301")), v_r_255.f_addend, "x64gen.lxl:13301");
+    int64_t v_v_257 = rt_add_int(*((int64_t*)v_addr_225.data + rt_idx(ix256, v_addr_225.len, "x64gen.lxl:13373")), v_r_255.f_addend, "x64gen.lxl:13373");
     bool c258 = (bool)(v_r_255.f_kind == 0LL);
     if (c258) {
       int64_t t259 = v_r_255.f_at;
       int64_t t260 = v_v_257;
-      f214_x64_Asm_put32(&(*p_g)->f_a, t259, rt_sub_int(t260, rt_add_int(rt_add_int(v_codeBase_57, v_r_255.f_at, "x64gen.lxl:13303"), 4LL, "x64gen.lxl:13303"), "x64gen.lxl:13303"));
+      f214_x64_Asm_put32(&(*p_g)->f_a, t259, rt_sub_int(t260, rt_add_int(rt_add_int(v_codeBase_57, v_r_255.f_at, "x64gen.lxl:13375"), 4LL, "x64gen.lxl:13375"), "x64gen.lxl:13375"));
     } else {
       bool c261 = (bool)(v_r_255.f_kind == 1LL);
       if (c261) {
         f214_x64_Asm_put32(&(*p_g)->f_a, v_r_255.f_at, v_v_257);
       } else {
-        rt_panic(sl9110, "x64gen.lxl:13307");
+        rt_panic(sl9110, "x64gen.lxl:13379");
       }
     }
   }
@@ -43068,11 +43068,11 @@ static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
     if (c265) {
       int64_t t266 = v_r_264.f_off;
       int64_t ix267 = v_r_264.f_sym;
-      f209_x64gen_putN(&v_ro_62, t266, rt_add_int(*((int64_t*)v_addr_225.data + rt_idx(ix267, v_addr_225.len, "x64gen.lxl:13312")), v_r_264.f_addend, "x64gen.lxl:13312"), 8LL);
+      f209_x64gen_putN(&v_ro_62, t266, rt_add_int(*((int64_t*)v_addr_225.data + rt_idx(ix267, v_addr_225.len, "x64gen.lxl:13384")), v_r_264.f_addend, "x64gen.lxl:13384"), 8LL);
     } else {
       int64_t t268 = v_r_264.f_off;
       int64_t ix269 = v_r_264.f_sym;
-      f209_x64gen_putN(&v_data_194, t268, rt_add_int(*((int64_t*)v_addr_225.data + rt_idx(ix269, v_addr_225.len, "x64gen.lxl:13314")), v_r_264.f_addend, "x64gen.lxl:13314"), 8LL);
+      f209_x64gen_putN(&v_data_194, t268, rt_add_int(*((int64_t*)v_addr_225.data + rt_idx(ix269, v_addr_225.len, "x64gen.lxl:13386")), v_r_264.f_addend, "x64gen.lxl:13386"), 8LL);
     }
   }
   lxl_arr a270 = rt_arr_new(0LL, 1ULL);
@@ -43080,21 +43080,21 @@ static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
   lxl_arr a272 = rt_arr_new(0LL, 1ULL);
   lxl_arr v_rdata_273 = a272;
   f282_x64gen_Gen_rtBytesWin(p_g, &v_text_271, &v_rdata_273, v_winDataBase_171, &v_iatSlot_158);
-  f207_x64gen_growTo(&v_text_271, rt_sub_int(v_codeBase_57, 4198400LL, "x64gen.lxl:13321"));
+  f207_x64gen_growTo(&v_text_271, rt_sub_int(v_codeBase_57, 4198400LL, "x64gen.lxl:13393"));
   lxl_slice ap274 = rt_as_slice(&(*p_g)->f_a->f_code);
   for (int64_t i275 = 0LL; i275 < ap274.len; i275++) {
     uint8_t v_x_276 = *((uint8_t*)ap274.data + i275);
     uint8_t ap277 = v_x_276;
     *(uint8_t*)rt_arr_push(&v_text_271, 1ULL) = ap277;
   }
-  f207_x64gen_growTo(&v_text_271, rt_sub_int(v_roBase_60, 4198400LL, "x64gen.lxl:13323"));
+  f207_x64gen_growTo(&v_text_271, rt_sub_int(v_roBase_60, 4198400LL, "x64gen.lxl:13395"));
   lxl_slice ap278 = rt_as_slice(&v_ro_62);
   for (int64_t i279 = 0LL; i279 < ap278.len; i279++) {
     uint8_t v_x_280 = *((uint8_t*)ap278.data + i279);
     uint8_t ap281 = v_x_280;
     *(uint8_t*)rt_arr_push(&v_text_271, 1ULL) = ap281;
   }
-  f207_x64gen_growTo(&v_rdata_273, rt_sub_int(v_dataBase_192, v_winDataBase_171, "x64gen.lxl:13325"));
+  f207_x64gen_growTo(&v_rdata_273, rt_sub_int(v_dataBase_192, v_winDataBase_171, "x64gen.lxl:13397"));
   lxl_slice ap282 = rt_as_slice(&v_data_194);
   for (int64_t i283 = 0LL; i283 < ap282.len; i283++) {
     uint8_t v_x_284 = *((uint8_t*)ap282.data + i283);
@@ -43102,7 +43102,7 @@ static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
     *(uint8_t*)rt_arr_push(&v_rdata_273, 1ULL) = ap285;
   }
   lxl_str t286 = sl218;
-  int64_t t287 = rt_sub_int(4198400LL, 4194304LL, "x64gen.lxl:13329");
+  int64_t t287 = rt_sub_int(4198400LL, 4194304LL, "x64gen.lxl:13401");
   int64_t t288 = 1610612768LL;
   struct S61_pe_Sec*o289 = (struct S61_pe_Sec*)rt_alloc(64ULL);
   o289->f_name = t286;
@@ -43131,7 +43131,7 @@ static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
     struct S61_pe_Sec*ap300 = t299;
     *(struct S61_pe_Sec**)rt_arr_push(&v_secs_292, 8ULL) = ap300;
   }
-  int64_t v_dataMemsz_301 = rt_sub_int(rt_add_int(v_dataBase_192, v_memEnd_211, "x64gen.lxl:13336"), v_winDataBase_171, "x64gen.lxl:13336");
+  int64_t v_dataMemsz_301 = rt_sub_int(rt_add_int(v_dataBase_192, v_memEnd_211, "x64gen.lxl:13408"), v_winDataBase_171, "x64gen.lxl:13408");
   bool b302 = (bool)(v_dataMemsz_301 > 0LL);
   if (!b302) {
     b302 = (bool)(v_rdata_273.len > 0LL);
@@ -43141,7 +43141,7 @@ static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
     lxl_str t304 = sl813;
     struct S61_pe_Sec*o305 = (struct S61_pe_Sec*)rt_alloc(64ULL);
     o305->f_name = t304;
-    o305->f_rva = rt_sub_int(v_winDataBase_171, 4194304LL, "x64gen.lxl:13338");
+    o305->f_rva = rt_sub_int(v_winDataBase_171, 4194304LL, "x64gen.lxl:13410");
     o305->f_flags = 3221225536LL;
     o305->f_data = v_rdata_273;
     o305->f_memsz = v_dataMemsz_301;
@@ -43151,7 +43151,7 @@ static lxl_arr f195_x64gen_Gen_linkWin(struct S44_x64gen_Gen**p_g) {
   } else {
     gl5_drop(v_rdata_273);
   }
-  lxl_arr t308 = f283_pe_image(rt_sub_int(v_codeBase_57, 4194304LL, "x64gen.lxl:13340"), &v_secs_292, v_id_154);
+  lxl_arr t308 = f283_pe_image(rt_sub_int(v_codeBase_57, 4194304LL, "x64gen.lxl:13412"), &v_secs_292, v_id_154);
   lxl_arr r309 = t308;
   gl28_drop(v_secs_292);
   gl7_drop(v_addr_225);
@@ -43370,13 +43370,13 @@ static void f282_x64gen_Gen_rtBytesWin(struct S44_x64gen_Gen**p_g, lxl_arr*p_tex
   int64_t end3 = k7_rtx_win_SEC_KIND.len;
   for (int64_t v_i_4 = 0LL; v_i_4 < end3; v_i_4++) {
     int64_t ix5 = v_i_4;
-    bool c6 = (bool)!*((bool*)(*p_g)->f_rtLive.data + rt_idx(ix5, (*p_g)->f_rtLive.len, "x64gen.lxl:13112"));
+    bool c6 = (bool)!*((bool*)(*p_g)->f_rtLive.data + rt_idx(ix5, (*p_g)->f_rtLive.len, "x64gen.lxl:13184"));
     if (c6) {
       continue;
     }
     lxl_slice t7 = k7_rtx_win_SEC_KIND;
     int64_t ix8 = v_i_4;
-    int64_t v_k_9 = rt_cvs_int((__int128)*((int32_t*)t7.data + rt_idx(ix8, t7.len, "x64gen.lxl:13113")), "x64gen.lxl:13113");
+    int64_t v_k_9 = rt_cvs_int((__int128)*((int32_t*)t7.data + rt_idx(ix8, t7.len, "x64gen.lxl:13185")), "x64gen.lxl:13185");
     bool c10 = (bool)(v_k_9 == 3LL);
     if (c10) {
       continue;
@@ -43388,13 +43388,13 @@ static void f282_x64gen_Gen_rtBytesWin(struct S44_x64gen_Gen**p_g, lxl_arr*p_tex
     bool v_ro_12 = b11;
     int64_t v_base_14 = v_ro_12 ? 4198400LL : p_dataBaseAddr;
     int64_t ix15 = v_i_4;
-    int64_t v_off_16 = rt_sub_int(*((int64_t*)(*p_g)->f_rtAt.data + rt_idx(ix15, (*p_g)->f_rtAt.len, "x64gen.lxl:13117")), v_base_14, "x64gen.lxl:13117");
+    int64_t v_off_16 = rt_sub_int(*((int64_t*)(*p_g)->f_rtAt.data + rt_idx(ix15, (*p_g)->f_rtAt.len, "x64gen.lxl:13189")), v_base_14, "x64gen.lxl:13189");
     lxl_slice t17 = k7_rtx_win_SEC_OFF;
     int64_t ix18 = v_i_4;
-    int64_t v_src_19 = rt_cvs_int((__int128)*((int32_t*)t17.data + rt_idx(ix18, t17.len, "x64gen.lxl:13118")), "x64gen.lxl:13118");
+    int64_t v_src_19 = rt_cvs_int((__int128)*((int32_t*)t17.data + rt_idx(ix18, t17.len, "x64gen.lxl:13190")), "x64gen.lxl:13190");
     lxl_slice t20 = k7_rtx_win_SEC_SIZE;
     int64_t ix21 = v_i_4;
-    int64_t v_size_22 = rt_cvs_int((__int128)*((int32_t*)t20.data + rt_idx(ix21, t20.len, "x64gen.lxl:13119")), "x64gen.lxl:13119");
+    int64_t v_size_22 = rt_cvs_int((__int128)*((int32_t*)t20.data + rt_idx(ix21, t20.len, "x64gen.lxl:13191")), "x64gen.lxl:13191");
     bool c23 = v_ro_12;
     if (c23) {
       while (1) {
@@ -43402,53 +43402,53 @@ static void f282_x64gen_Gen_rtBytesWin(struct S44_x64gen_Gen**p_g, lxl_arr*p_tex
         if (!c24) {
           break;
         }
-        uint8_t ap26 = (uint8_t)(v_k_9 == 0LL ? (int32_t)rt_cvs_byte((__int128)204LL, "x64gen.lxl:13121") : (int32_t)rt_cvs_byte((__int128)0LL, "x64gen.lxl:13121"));
+        uint8_t ap26 = (uint8_t)(v_k_9 == 0LL ? (int32_t)rt_cvs_byte((__int128)204LL, "x64gen.lxl:13193") : (int32_t)rt_cvs_byte((__int128)0LL, "x64gen.lxl:13193"));
         *(uint8_t*)rt_arr_push(p_text, 1ULL) = ap26;
       }
       int64_t end27 = v_size_22;
       for (int64_t v_j_28 = 0LL; v_j_28 < end27; v_j_28++) {
-        int64_t ix29 = rt_add_int(v_src_19, v_j_28, "x64gen.lxl:13122");
-        uint8_t ap30 = *((uint8_t*)v_all_2.data + rt_idx(ix29, v_all_2.len, "x64gen.lxl:13122"));
+        int64_t ix29 = rt_add_int(v_src_19, v_j_28, "x64gen.lxl:13194");
+        uint8_t ap30 = *((uint8_t*)v_all_2.data + rt_idx(ix29, v_all_2.len, "x64gen.lxl:13194"));
         *(uint8_t*)rt_arr_push(p_text, 1ULL) = ap30;
       }
     } else {
       f207_x64gen_growTo(p_data, v_off_16);
       int64_t end31 = v_size_22;
       for (int64_t v_j_32 = 0LL; v_j_32 < end31; v_j_32++) {
-        int64_t ix33 = rt_add_int(v_src_19, v_j_32, "x64gen.lxl:13125");
-        uint8_t ap34 = *((uint8_t*)v_all_2.data + rt_idx(ix33, v_all_2.len, "x64gen.lxl:13125"));
+        int64_t ix33 = rt_add_int(v_src_19, v_j_32, "x64gen.lxl:13197");
+        uint8_t ap34 = *((uint8_t*)v_all_2.data + rt_idx(ix33, v_all_2.len, "x64gen.lxl:13197"));
         *(uint8_t*)rt_arr_push(p_data, 1ULL) = ap34;
       }
     }
     lxl_slice t35 = k7_rtx_win_SEC_REL;
     int64_t ix36 = v_i_4;
-    int64_t t37 = rt_cvs_int((__int128)*((int32_t*)t35.data + rt_idx(ix36, t35.len, "x64gen.lxl:13127")), "x64gen.lxl:13127");
+    int64_t t37 = rt_cvs_int((__int128)*((int32_t*)t35.data + rt_idx(ix36, t35.len, "x64gen.lxl:13199")), "x64gen.lxl:13199");
     lxl_slice t38 = k7_rtx_win_SEC_REL;
-    int64_t ix39 = rt_add_int(v_i_4, 1LL, "x64gen.lxl:13127");
-    int64_t end40 = rt_cvs_int((__int128)*((int32_t*)t38.data + rt_idx(ix39, t38.len, "x64gen.lxl:13127")), "x64gen.lxl:13127");
+    int64_t ix39 = rt_add_int(v_i_4, 1LL, "x64gen.lxl:13199");
+    int64_t end40 = rt_cvs_int((__int128)*((int32_t*)t38.data + rt_idx(ix39, t38.len, "x64gen.lxl:13199")), "x64gen.lxl:13199");
     for (int64_t v_r_41 = t37; v_r_41 < end40; v_r_41++) {
       int64_t ix42 = v_i_4;
-      int64_t t43 = *((int64_t*)(*p_g)->f_rtAt.data + rt_idx(ix42, (*p_g)->f_rtAt.len, "x64gen.lxl:13128"));
+      int64_t t43 = *((int64_t*)(*p_g)->f_rtAt.data + rt_idx(ix42, (*p_g)->f_rtAt.len, "x64gen.lxl:13200"));
       lxl_slice t44 = k7_rtx_win_REL_OFF;
       int64_t ix45 = v_r_41;
-      int64_t v_at_46 = rt_add_int(t43, rt_cvs_int((__int128)*((int32_t*)t44.data + rt_idx(ix45, t44.len, "x64gen.lxl:13128")), "x64gen.lxl:13128"), "x64gen.lxl:13128");
+      int64_t v_at_46 = rt_add_int(t43, rt_cvs_int((__int128)*((int32_t*)t44.data + rt_idx(ix45, t44.len, "x64gen.lxl:13200")), "x64gen.lxl:13200"), "x64gen.lxl:13200");
       lxl_slice t47 = k7_rtx_win_REL_TARGET;
       int64_t ix48 = v_r_41;
-      int64_t v_tgt_49 = rt_cvs_int((__int128)*((int32_t*)t47.data + rt_idx(ix48, t47.len, "x64gen.lxl:13129")), "x64gen.lxl:13129");
+      int64_t v_tgt_49 = rt_cvs_int((__int128)*((int32_t*)t47.data + rt_idx(ix48, t47.len, "x64gen.lxl:13201")), "x64gen.lxl:13201");
       int64_t ifx50;
       if (v_tgt_49 < 0LL) {
-        int64_t ix51 = rt_sub_int(rt_neg_int(v_tgt_49, "x64gen.lxl:13130"), 1LL, "x64gen.lxl:13130");
-        ifx50 = *((int64_t*)p_iatSlot->data + rt_idx(ix51, p_iatSlot->len, "x64gen.lxl:13130"));
+        int64_t ix51 = rt_sub_int(rt_neg_int(v_tgt_49, "x64gen.lxl:13202"), 1LL, "x64gen.lxl:13202");
+        ifx50 = *((int64_t*)p_iatSlot->data + rt_idx(ix51, p_iatSlot->len, "x64gen.lxl:13202"));
       } else {
         int64_t ix52 = v_tgt_49;
-        ifx50 = *((int64_t*)(*p_g)->f_rtAt.data + rt_idx(ix52, (*p_g)->f_rtAt.len, "x64gen.lxl:13130"));
+        ifx50 = *((int64_t*)(*p_g)->f_rtAt.data + rt_idx(ix52, (*p_g)->f_rtAt.len, "x64gen.lxl:13202"));
       }
       lxl_slice t53 = k7_rtx_win_REL_ADDEND;
       int64_t ix54 = v_r_41;
-      int64_t v_v_55 = rt_add_int(ifx50, rt_cvs_int((__int128)*((int32_t*)t53.data + rt_idx(ix54, t53.len, "x64gen.lxl:13130")), "x64gen.lxl:13130"), "x64gen.lxl:13130");
+      int64_t v_v_55 = rt_add_int(ifx50, rt_cvs_int((__int128)*((int32_t*)t53.data + rt_idx(ix54, t53.len, "x64gen.lxl:13202")), "x64gen.lxl:13202"), "x64gen.lxl:13202");
       lxl_slice t56 = k7_rtx_win_REL_TYPE;
       int64_t ix57 = v_r_41;
-      int64_t v_ty_58 = rt_cvs_int((__int128)*((int32_t*)t56.data + rt_idx(ix57, t56.len, "x64gen.lxl:13131")), "x64gen.lxl:13131");
+      int64_t v_ty_58 = rt_cvs_int((__int128)*((int32_t*)t56.data + rt_idx(ix57, t56.len, "x64gen.lxl:13203")), "x64gen.lxl:13203");
       int64_t v_x_59 = v_v_55;
       int64_t v_w_60 = 4LL;
       bool c61 = (bool)(v_ty_58 == 1LL);
@@ -43457,14 +43457,14 @@ static void f282_x64gen_Gen_rtBytesWin(struct S44_x64gen_Gen**p_g, lxl_arr*p_tex
       } else {
         bool c62 = (bool)(v_ty_58 == 2LL);
         if (c62) {
-          v_x_59 = rt_sub_int(v_v_55, v_at_46, "x64gen.lxl:13137");
+          v_x_59 = rt_sub_int(v_v_55, v_at_46, "x64gen.lxl:13209");
           bool b63 = (bool)(v_x_59 < -2147483648LL);
           if (!b63) {
             b63 = (bool)(v_x_59 > 2147483647LL);
           }
           bool c64 = b63;
           if (c64) {
-            rt_panic(sl9112, "x64gen.lxl:13138");
+            rt_panic(sl9112, "x64gen.lxl:13210");
           }
         } else {
           bool c65 = (bool)(v_ty_58 == 10LL);
@@ -43475,7 +43475,7 @@ static void f282_x64gen_Gen_rtBytesWin(struct S44_x64gen_Gen**p_g, lxl_arr*p_tex
             }
             bool c67 = b66;
             if (c67) {
-              rt_panic(sl9113, "x64gen.lxl:13140");
+              rt_panic(sl9113, "x64gen.lxl:13212");
             }
           } else {
             bool c68 = (bool)(v_ty_58 == 11LL);
@@ -43486,19 +43486,19 @@ static void f282_x64gen_Gen_rtBytesWin(struct S44_x64gen_Gen**p_g, lxl_arr*p_tex
               }
               bool c70 = b69;
               if (c70) {
-                rt_panic(sl9114, "x64gen.lxl:13142");
+                rt_panic(sl9114, "x64gen.lxl:13214");
               }
             } else {
-              rt_panic(sl9115, "x64gen.lxl:13144");
+              rt_panic(sl9115, "x64gen.lxl:13216");
             }
           }
         }
       }
       bool c71 = v_ro_12;
       if (c71) {
-        f209_x64gen_putN(p_text, rt_sub_int(v_at_46, v_base_14, "x64gen.lxl:13146"), v_x_59, v_w_60);
+        f209_x64gen_putN(p_text, rt_sub_int(v_at_46, v_base_14, "x64gen.lxl:13218"), v_x_59, v_w_60);
       } else {
-        f209_x64gen_putN(p_data, rt_sub_int(v_at_46, v_base_14, "x64gen.lxl:13146"), v_x_59, v_w_60);
+        f209_x64gen_putN(p_data, rt_sub_int(v_at_46, v_base_14, "x64gen.lxl:13218"), v_x_59, v_w_60);
       }
     }
   }
@@ -46498,7 +46498,7 @@ static void f365_x64gen_Gen_genStubs(struct S44_x64gen_Gen**p_g) {
         }
       }
       f289_x64_Asm_aluI(&(*p_g)->f_a, 0LL, 8LL, 4LL, 32LL);
-      int64_t v_i_17 = rt_sub_int(k6_x64gen_WIN_GROW_SAVE.len, 1LL, "x64gen.lxl:11375");
+      int64_t v_i_17 = rt_sub_int(k6_x64gen_WIN_GROW_SAVE.len, 1LL, "x64gen.lxl:11415");
       while (1) {
         bool c18 = (bool)(v_i_17 >= 0LL);
         if (!c18) {
@@ -46506,8 +46506,8 @@ static void f365_x64gen_Gen_genStubs(struct S44_x64gen_Gen**p_g) {
         }
         lxl_slice t19 = k6_x64gen_WIN_GROW_SAVE;
         int64_t ix20 = v_i_17;
-        f293_x64_Asm_pop(&(*p_g)->f_a, *((int64_t*)t19.data + rt_idx(ix20, t19.len, "x64gen.lxl:11377")));
-        v_i_17 = rt_sub_int(v_i_17, 1LL, "x64gen.lxl:11378");
+        f293_x64_Asm_pop(&(*p_g)->f_a, *((int64_t*)t19.data + rt_idx(ix20, t19.len, "x64gen.lxl:11417")));
+        v_i_17 = rt_sub_int(v_i_17, 1LL, "x64gen.lxl:11418");
       }
     } else {
       bool b21 = (bool)(v_gr_6.f_mem == 0LL);
@@ -46550,18 +46550,18 @@ static void f365_x64gen_Gen_genStubs(struct S44_x64gen_Gen**p_g) {
       int64_t t36 = f238_x64gen_Gen_symStr(p_g, v_st_34.f_msg);
       f266_x64_Asm_movRSym(&(*p_g)->f_a, 2LL, t36, 0LL);
       int64_t ix37 = v_st_34.f_where;
-      int64_t ix38 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix37, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11393"))->f_a;
-      int64_t ix39 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix38, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11393"))->f_v;
-      lxl_str t40 = rt_str_dup(*((lxl_str*)(*p_g)->f_u->f_strs.data + rt_idx(ix39, (*p_g)->f_u->f_strs.len, "x64gen.lxl:11393")));
+      int64_t ix38 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix37, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11433"))->f_a;
+      int64_t ix39 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix38, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11433"))->f_v;
+      lxl_str t40 = rt_str_dup(*((lxl_str*)(*p_g)->f_u->f_strs.data + rt_idx(ix39, (*p_g)->f_u->f_strs.len, "x64gen.lxl:11433")));
       int64_t t41 = f238_x64gen_Gen_symStr(p_g, t40);
       f266_x64_Asm_movRSym(&(*p_g)->f_a, 8LL, t41, 0LL);
       rt_str_drop(t40);
       f267_x64gen_Gen_callRt(p_g, sl303);
     } else {
       int64_t ix42 = v_st_34.f_where;
-      int64_t ix43 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix42, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11396"))->f_a;
-      int64_t ix44 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix43, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11396"))->f_v;
-      lxl_str t45 = rt_str_dup(*((lxl_str*)(*p_g)->f_u->f_strs.data + rt_idx(ix44, (*p_g)->f_u->f_strs.len, "x64gen.lxl:11396")));
+      int64_t ix43 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix42, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11436"))->f_a;
+      int64_t ix44 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix43, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11436"))->f_v;
+      lxl_str t45 = rt_str_dup(*((lxl_str*)(*p_g)->f_u->f_strs.data + rt_idx(ix44, (*p_g)->f_u->f_strs.len, "x64gen.lxl:11436")));
       lxl_str v_ws_46 = t45;
       int64_t v_ln_47 = 0LL;
       int64_t t48 = f374_x64gen_splitTrapLoc(v_ws_46, &v_ln_47);
@@ -46569,7 +46569,7 @@ static void f365_x64gen_Gen_genStubs(struct S44_x64gen_Gen**p_g) {
       bool c50 = (bool)(v_col_49 > 0LL);
       if (c50) {
         int64_t ix51 = v_col_49;
-        lxl_str vw52 = rt_str_view(v_ws_46, 0LL, ix51, "x64gen.lxl:11400");
+        lxl_str vw52 = rt_str_view(v_ws_46, 0LL, ix51, "x64gen.lxl:11440");
         lxl_str v_file_53 = vw52;
         int64_t t54 = f327_x64gen_Gen_symTrapLoc(p_g, v_file_53, v_ln_47);
         f266_x64_Asm_movRSym(&(*p_g)->f_a, 2LL, t54, 0LL);
@@ -47160,7 +47160,7 @@ static bool f381_x64gen_Gen_isEmptyStmt(struct S44_x64gen_Gen*p_g, int64_t p_s) 
 }
 static void f380_x64gen_Gen_genTest(struct S44_x64gen_Gen**p_g, int64_t p_e) {
   int64_t ix1 = p_e;
-  int64_t v_t_2 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10112"))->f_ty;
+  int64_t v_t_2 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10152"))->f_ty;
   int64_t t3 = f227_x64gen_Gen_tk(*p_g, v_t_2);
   int64_t v_k_4 = t3;
   int64_t t5 = f96_ir_Ir_nk((*p_g)->f_u, p_e);
@@ -47724,7 +47724,7 @@ static void f430_x64gen_Gen_genVecOp(struct S44_x64gen_Gen**p_g, int64_t p_e) {
 }
 static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e, int64_t p_dst) {
   int64_t ix1 = p_e;
-  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13650"));
+  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13722"));
   int64_t v_op_3 = v_n_2.f_v;
   bool b4 = (bool)(v_op_3 == 18LL);
   if (!b4) {
@@ -47761,7 +47761,7 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
   bool c14 = (bool)(v_op_3 == 1LL);
   if (c14) {
     int64_t ix15 = v_n_2.f_ty;
-    int64_t v_ek_16 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix15, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13665"))->f_base;
+    int64_t v_ek_16 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix15, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13737"))->f_base;
     bool c17 = (bool)(v_ek_16 == 12LL);
     if (c17) {
       int64_t t18 = f395_x64gen_Gen_fregOf(*p_g, v_n_2.f_a);
@@ -47818,7 +47818,7 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
   bool c32 = (bool)(v_op_3 == 2LL);
   if (c32) {
     int64_t ix33 = v_n_2.f_ty;
-    int64_t v_ek_34 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix33, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13693"))->f_base;
+    int64_t v_ek_34 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix33, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13765"))->f_base;
     struct S7_x64_Mem t35 = f439_x64gen_Gen_vecPtrMem(p_g, v_n_2.f_a);
     struct S7_x64_Mem v_m_36 = t35;
     bool c37 = (bool)(v_ek_34 == 12LL);
@@ -47868,7 +47868,7 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
   bool c55 = b54;
   if (c55) {
     int64_t ix56 = v_n_2.f_ty;
-    int64_t v_ek_57 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix56, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13710"))->f_base;
+    int64_t v_ek_57 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix56, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13782"))->f_base;
     struct S7_x64_Mem t58 = f439_x64gen_Gen_vecPtrMem(p_g, v_n_2.f_a);
     struct S7_x64_Mem v_m_59 = t58;
     bool c60 = (bool)(v_ek_57 == 8LL);
@@ -47913,7 +47913,7 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
   if (c67) {
     int64_t t68 = f127_ir_Ir_nty((*p_g)->f_u, v_n_2.f_b);
     int64_t ix69 = t68;
-    int64_t v_ek_70 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix69, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13726"))->f_base;
+    int64_t v_ek_70 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix69, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13798"))->f_base;
     int64_t t71 = f395_x64gen_Gen_fregOf(*p_g, v_n_2.f_b);
     int64_t v_rv_72 = t71;
     bool c73 = (bool)(v_rv_72 >= 0LL);
@@ -47968,9 +47968,9 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
   bool c91 = (bool)(v_op_3 == 21LL);
   if (c91) {
     int64_t ix92 = v_n_2.f_ty;
-    int64_t v_ek_93 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix92, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13751"))->f_base;
+    int64_t v_ek_93 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix92, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13823"))->f_base;
     int64_t ix94 = v_n_2.f_ty;
-    int64_t v_lanes_95 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix94, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13752"))->f_n;
+    int64_t v_lanes_95 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix94, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13824"))->f_n;
     int64_t t96 = f124_ir_Ir_sizeOf((*p_g)->f_u, v_ek_93);
     int64_t v_es_97 = t96;
     f386_x64gen_Gen_gen(p_g, v_n_2.f_a);
@@ -48064,9 +48064,9 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
     int64_t t132 = f127_ir_Ir_nty((*p_g)->f_u, v_n_2.f_c);
     int64_t v_vt_133 = t132;
     int64_t ix134 = v_vt_133;
-    int64_t v_ek_135 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix134, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13804"))->f_base;
+    int64_t v_ek_135 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix134, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13876"))->f_base;
     int64_t ix136 = v_vt_133;
-    int64_t v_lanes_137 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix136, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13805"))->f_n;
+    int64_t v_lanes_137 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix136, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13877"))->f_n;
     int64_t t138 = f124_ir_Ir_sizeOf((*p_g)->f_u, v_ek_135);
     int64_t v_es_139 = t138;
     f386_x64gen_Gen_gen(p_g, v_n_2.f_a);
@@ -48143,7 +48143,7 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
   bool c170 = (bool)(v_op_3 == 6LL);
   if (c170) {
     f457_x64gen_Gen_genVec(p_g, v_n_2.f_a, p_dst);
-    f265_x64_Asm_movRI(&(*p_g)->f_a, 1LL, rt_sub_int(-9223372036854775807LL, 1LL, "x64gen.lxl:13851"));
+    f265_x64_Asm_movRI(&(*p_g)->f_a, 1LL, rt_sub_int(-9223372036854775807LL, 1LL, "x64gen.lxl:13923"));
     f403_x64_Asm_vmovqXR(&(*p_g)->f_a, 1LL, 1LL);
     f404_x64_Asm_vbroadcastsd(&(*p_g)->f_a, 1LL, 1LL);
     f461_x64_Asm_vandnpd256(&(*p_g)->f_a, p_dst, 1LL, p_dst);
@@ -48164,7 +48164,7 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
     bool c179 = b178;
     if (c179) {
       int64_t ix180 = v_n_2.f_c;
-      int64_t v_cl_181 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix180, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13862"))->f_a;
+      int64_t v_cl_181 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix180, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13934"))->f_a;
       bool t182 = f462_x64gen_Gen_assignsLocal(*p_g, v_n_2.f_a, v_cl_181);
       bool b183 = (bool)!t182;
       if (b183) {
@@ -48186,14 +48186,14 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
             int64_t t191 = p_dst;
             int64_t t192 = v_ra_173;
             int64_t ix193 = v_n_2.f_b;
-            struct S7_x64_Mem t194 = f439_x64gen_Gen_vecPtrMem(p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix193, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13866"))->f_a);
+            struct S7_x64_Mem t194 = f439_x64gen_Gen_vecPtrMem(p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix193, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13938"))->f_a);
             f464_x64_Asm_vfmadd231pd256Mem(&(*p_g)->f_a, t191, t192, t194);
             return;
           }
           f457_x64gen_Gen_genVec(p_g, v_n_2.f_a, 0LL);
           int64_t t195 = p_dst;
           int64_t ix196 = v_n_2.f_b;
-          struct S7_x64_Mem t197 = f439_x64gen_Gen_vecPtrMem(p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix196, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13870"))->f_a);
+          struct S7_x64_Mem t197 = f439_x64gen_Gen_vecPtrMem(p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix196, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13942"))->f_a);
           f464_x64_Asm_vfmadd231pd256Mem(&(*p_g)->f_a, t195, 0LL, t197);
           return;
         }
@@ -48207,7 +48207,7 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
           int64_t t201 = p_dst;
           int64_t t202 = v_rb_175;
           int64_t ix203 = v_n_2.f_a;
-          struct S7_x64_Mem t204 = f439_x64gen_Gen_vecPtrMem(p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix203, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13874"))->f_a);
+          struct S7_x64_Mem t204 = f439_x64gen_Gen_vecPtrMem(p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix203, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13946"))->f_a);
           f464_x64_Asm_vfmadd231pd256Mem(&(*p_g)->f_a, t201, t202, t204);
           return;
         }
@@ -48232,13 +48232,13 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
     bool b210 = b209;
     if (b210) {
       int64_t ix211 = v_n_2.f_a;
-      bool t212 = f462_x64gen_Gen_assignsLocal(*p_g, v_n_2.f_c, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix211, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13882"))->f_a);
+      bool t212 = f462_x64gen_Gen_assignsLocal(*p_g, v_n_2.f_c, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix211, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13954"))->f_a);
       b210 = (bool)!t212;
     }
     bool b213 = b210;
     if (b213) {
       int64_t ix214 = v_n_2.f_b;
-      bool t215 = f462_x64gen_Gen_assignsLocal(*p_g, v_n_2.f_c, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix214, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13882"))->f_a);
+      bool t215 = f462_x64gen_Gen_assignsLocal(*p_g, v_n_2.f_c, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix214, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13954"))->f_a);
       b213 = (bool)!t215;
     }
     bool c216 = b213;
@@ -48264,7 +48264,7 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
     bool b222 = b220;
     if (b222) {
       int64_t ix223 = v_n_2.f_a;
-      bool t224 = f462_x64gen_Gen_assignsLocal(*p_g, v_n_2.f_c, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix223, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13887"))->f_a);
+      bool t224 = f462_x64gen_Gen_assignsLocal(*p_g, v_n_2.f_c, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix223, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13959"))->f_a);
       b222 = (bool)!t224;
     }
     bool c225 = b222;
@@ -48273,7 +48273,7 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
       int64_t t226 = p_dst;
       int64_t t227 = v_ra_173;
       int64_t ix228 = v_n_2.f_b;
-      struct S7_x64_Mem t229 = f439_x64gen_Gen_vecPtrMem(p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix228, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13889"))->f_a);
+      struct S7_x64_Mem t229 = f439_x64gen_Gen_vecPtrMem(p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix228, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13961"))->f_a);
       f464_x64_Asm_vfmadd231pd256Mem(&(*p_g)->f_a, t226, t227, t229);
       return;
     }
@@ -48294,7 +48294,7 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
     bool b235 = b233;
     if (b235) {
       int64_t ix236 = v_n_2.f_b;
-      bool t237 = f462_x64gen_Gen_assignsLocal(*p_g, v_n_2.f_c, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix236, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13892"))->f_a);
+      bool t237 = f462_x64gen_Gen_assignsLocal(*p_g, v_n_2.f_c, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix236, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13964"))->f_a);
       b235 = (bool)!t237;
     }
     bool c238 = b235;
@@ -48303,7 +48303,7 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
       int64_t t239 = p_dst;
       int64_t t240 = v_rb_175;
       int64_t ix241 = v_n_2.f_a;
-      struct S7_x64_Mem t242 = f439_x64gen_Gen_vecPtrMem(p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix241, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13894"))->f_a);
+      struct S7_x64_Mem t242 = f439_x64gen_Gen_vecPtrMem(p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix241, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13966"))->f_a);
       f464_x64_Asm_vfmadd231pd256Mem(&(*p_g)->f_a, t239, t240, t242);
       return;
     }
@@ -48332,7 +48332,7 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
   bool c252 = b251;
   if (c252) {
     int64_t ix253 = v_n_2.f_ty;
-    int64_t v_ek_254 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix253, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13910"))->f_base;
+    int64_t v_ek_254 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix253, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13982"))->f_base;
     struct S66_x64gen_VecPair t255 = f465_x64gen_Gen_pairV(p_g, v_n_2.f_a, v_n_2.f_b);
     struct S66_x64gen_VecPair v_p_256 = t255;
     bool c257 = (bool)(v_ek_254 == 12LL);
@@ -48377,7 +48377,7 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
   bool c264 = (bool)(v_op_3 == 9LL);
   if (c264) {
     int64_t ix265 = v_n_2.f_ty;
-    int64_t v_ek_266 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix265, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13925"))->f_base;
+    int64_t v_ek_266 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix265, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13997"))->f_base;
     int64_t t267 = f395_x64gen_Gen_fregOf(*p_g, v_n_2.f_a);
     int64_t v_rm_268 = t267;
     int64_t t269 = f395_x64gen_Gen_fregOf(*p_g, v_n_2.f_b);
@@ -48391,13 +48391,13 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
     bool b274 = b273;
     if (b274) {
       int64_t ix275 = v_n_2.f_a;
-      bool t276 = f462_x64gen_Gen_assignsLocal(*p_g, v_n_2.f_b, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix275, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13929"))->f_a);
+      bool t276 = f462_x64gen_Gen_assignsLocal(*p_g, v_n_2.f_b, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix275, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:14001"))->f_a);
       b274 = (bool)!t276;
     }
     bool b277 = b274;
     if (b277) {
       int64_t ix278 = v_n_2.f_c;
-      bool t279 = f462_x64gen_Gen_assignsLocal(*p_g, v_n_2.f_b, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix278, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13929"))->f_a);
+      bool t279 = f462_x64gen_Gen_assignsLocal(*p_g, v_n_2.f_b, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix278, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:14001"))->f_a);
       b277 = (bool)!t279;
     }
     bool c280 = b277;
@@ -48418,13 +48418,13 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
     bool b283 = b282;
     if (b283) {
       int64_t ix284 = v_n_2.f_b;
-      bool t285 = f462_x64gen_Gen_assignsLocal(*p_g, v_n_2.f_a, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix284, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13938"))->f_a);
+      bool t285 = f462_x64gen_Gen_assignsLocal(*p_g, v_n_2.f_a, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix284, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:14010"))->f_a);
       b283 = (bool)!t285;
     }
     bool b286 = b283;
     if (b286) {
       int64_t ix287 = v_n_2.f_c;
-      bool t288 = f462_x64gen_Gen_assignsLocal(*p_g, v_n_2.f_a, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix287, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13938"))->f_a);
+      bool t288 = f462_x64gen_Gen_assignsLocal(*p_g, v_n_2.f_a, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix287, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:14010"))->f_a);
       b286 = (bool)!t288;
     }
     bool c289 = b286;
@@ -48440,13 +48440,13 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
     bool b291 = b290;
     if (b291) {
       int64_t ix292 = v_n_2.f_a;
-      bool t293 = f462_x64gen_Gen_assignsLocal(*p_g, v_n_2.f_c, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix292, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13943"))->f_a);
+      bool t293 = f462_x64gen_Gen_assignsLocal(*p_g, v_n_2.f_c, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix292, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:14015"))->f_a);
       b291 = (bool)!t293;
     }
     bool b294 = b291;
     if (b294) {
       int64_t ix295 = v_n_2.f_b;
-      bool t296 = f462_x64gen_Gen_assignsLocal(*p_g, v_n_2.f_c, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix295, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13943"))->f_a);
+      bool t296 = f462_x64gen_Gen_assignsLocal(*p_g, v_n_2.f_c, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix295, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:14015"))->f_a);
       b294 = (bool)!t296;
     }
     bool c297 = b294;
@@ -48477,7 +48477,7 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
   if (c306) {
     int64_t t307 = f127_ir_Ir_nty((*p_g)->f_u, v_n_2.f_a);
     int64_t ix308 = t307;
-    int64_t v_ek_309 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix308, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13961"))->f_base;
+    int64_t v_ek_309 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix308, (*p_g)->f_u->f_tys.len, "x64gen.lxl:14033"))->f_base;
     int64_t t310 = f395_x64gen_Gen_fregOf(*p_g, v_n_2.f_a);
     int64_t v_rv_311 = t310;
     int64_t v_reg_313 = v_rv_311 >= 0LL ? v_rv_311 : 0LL;
@@ -48516,14 +48516,14 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
   bool c322 = b321;
   if (c322) {
     int64_t ix323 = v_n_2.f_ty;
-    int64_t v_ek_324 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix323, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13976"))->f_base;
+    int64_t v_ek_324 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix323, (*p_g)->f_u->f_tys.len, "x64gen.lxl:14048"))->f_base;
     bool c325 = (bool)(v_ek_324 == 3LL);
     if (c325) {
       int64_t t326 = f96_ir_Ir_nk((*p_g)->f_u, v_n_2.f_b);
       bool c327 = (bool)(t326 == 1LL);
       if (c327) {
         int64_t ix328 = v_n_2.f_b;
-        int64_t v_k_329 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix328, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13979"))->f_v;
+        int64_t v_k_329 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix328, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:14051"))->f_v;
         f457_x64gen_Gen_genVec(p_g, v_n_2.f_a, p_dst);
         bool c330 = (bool)(v_k_329 == 0LL);
         if (c330) {
@@ -48538,7 +48538,7 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
           f410_x64_Asm_vpxor256(&(*p_g)->f_a, p_dst, p_dst, p_dst);
           return;
         }
-        int64_t v_mask_334 = v_op_3 == 16LL ? rt_shl_int(255LL, v_k_329, "x64gen.lxl:13986") & 255LL : rt_shr_int(255LL, v_k_329, "x64gen.lxl:13986");
+        int64_t v_mask_334 = v_op_3 == 16LL ? rt_shl_int(255LL, v_k_329, "x64gen.lxl:14058") & 255LL : rt_shr_int(255LL, v_k_329, "x64gen.lxl:14058");
         bool c335 = (bool)(v_op_3 == 16LL);
         if (c335) {
           f480_x64_Asm_vpsllwImm256(&(*p_g)->f_a, p_dst, p_dst, v_k_329);
@@ -48626,7 +48626,7 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
   if (c355) {
     int64_t t356 = f127_ir_Ir_nty((*p_g)->f_u, v_n_2.f_a);
     int64_t ix357 = t356;
-    int64_t v_ek_358 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix357, (*p_g)->f_u->f_tys.len, "x64gen.lxl:14042"))->f_base;
+    int64_t v_ek_358 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix357, (*p_g)->f_u->f_tys.len, "x64gen.lxl:14114"))->f_base;
     bool b359 = (bool)(v_ek_358 == 12LL);
     if (b359) {
       int64_t t360 = f96_ir_Ir_nk((*p_g)->f_u, v_n_2.f_b);
@@ -48635,17 +48635,17 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
     bool b361 = b359;
     if (b361) {
       int64_t ix362 = v_n_2.f_b;
-      b361 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix362, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:14043"))->f_v >= 0LL);
+      b361 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix362, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:14115"))->f_v >= 0LL);
     }
     bool b363 = b361;
     if (b363) {
       int64_t ix364 = v_n_2.f_b;
-      b363 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix364, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:14043"))->f_v <= 3LL);
+      b363 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix364, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:14115"))->f_v <= 3LL);
     }
     bool c365 = b363;
     if (c365) {
       int64_t ix366 = v_n_2.f_b;
-      int64_t v_idx_367 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix366, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:14044"))->f_v;
+      int64_t v_idx_367 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix366, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:14116"))->f_v;
       int64_t t368 = f395_x64gen_Gen_fregOf(*p_g, v_n_2.f_a);
       int64_t v_r_369 = t368;
       bool c370 = (bool)(v_r_369 < 0LL);
@@ -48715,7 +48715,7 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
   if (c387) {
     int64_t t388 = f127_ir_Ir_nty((*p_g)->f_u, v_n_2.f_a);
     int64_t ix389 = t388;
-    int64_t v_ek_390 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix389, (*p_g)->f_u->f_tys.len, "x64gen.lxl:14073"))->f_base;
+    int64_t v_ek_390 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix389, (*p_g)->f_u->f_tys.len, "x64gen.lxl:14145"))->f_base;
     f386_x64gen_Gen_gen(p_g, v_n_2.f_a);
     bool c391 = (bool)(v_ek_390 == 12LL);
     if (c391) {
@@ -48759,7 +48759,7 @@ static void f431_x64gen_Gen_genVecOpInto(struct S44_x64gen_Gen**p_g, int64_t p_e
       int64_t v_cc_401 = v_op_3 == 12LL ? 12LL : 15LL;
       int64_t end402 = 4LL;
       for (int64_t v_j_403 = 1LL; v_j_403 < end402; v_j_403++) {
-        struct S7_x64_Mem t404 = f341_x64gen_rbp(rt_add_int(v_s_397, rt_mul_int(v_j_403, 8LL, "x64gen.lxl:14106"), "x64gen.lxl:14106"));
+        struct S7_x64_Mem t404 = f341_x64gen_rbp(rt_add_int(v_s_397, rt_mul_int(v_j_403, 8LL, "x64gen.lxl:14178"), "x64gen.lxl:14178"));
         f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 1LL, t404);
         f291_x64_Asm_alu(&(*p_g)->f_a, 7LL, 8LL, 1LL, 0LL);
         f504_x64_Asm_cmov(&(*p_g)->f_a, v_cc_401, 0LL, 1LL);
@@ -49048,7 +49048,7 @@ static struct S66_x64gen_VecPair f465_x64gen_Gen_pairV(struct S44_x64gen_Gen**p_
   bool b12 = (bool)(v_ra_2 >= 0LL);
   if (b12) {
     int64_t ix13 = p_a;
-    bool t14 = f462_x64gen_Gen_assignsLocal(*p_g, p_b, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix13, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13447"))->f_a);
+    bool t14 = f462_x64gen_Gen_assignsLocal(*p_g, p_b, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix13, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13519"))->f_a);
     b12 = (bool)!t14;
   }
   bool c15 = b12;
@@ -49063,11 +49063,11 @@ static struct S66_x64gen_VecPair f465_x64gen_Gen_pairV(struct S44_x64gen_Gen**p_
   if (c19) {
     f457_x64gen_Gen_genVec(p_g, p_a, 0LL);
     int64_t ix20 = p_b;
-    struct S7_x64_Mem t21 = f439_x64gen_Gen_vecPtrMem(p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix20, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13453"))->f_a);
+    struct S7_x64_Mem t21 = f439_x64gen_Gen_vecPtrMem(p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix20, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13525"))->f_a);
     struct S7_x64_Mem v_m_22 = t21;
     int64_t t23 = f127_ir_Ir_nty((*p_g)->f_u, p_b);
     int64_t ix24 = t23;
-    bool c25 = (bool)(((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix24, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13454"))->f_base == 12LL);
+    bool c25 = (bool)(((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix24, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13526"))->f_base == 12LL);
     if (c25) {
       f440_x64_Asm_vmovupdLoad(&(*p_g)->f_a, 1LL, v_m_22);
     } else {
@@ -49100,11 +49100,11 @@ static struct S66_x64gen_VecPair f465_x64gen_Gen_pairV(struct S44_x64gen_Gen**p_
   }
   bool c37 = b36;
   if (c37) {
-    int64_t v_sv_38 = rt_add_int(3LL, (*p_g)->f_vTmp, "x64gen.lxl:13468");
-    (*p_g)->f_vTmp = rt_add_int((*p_g)->f_vTmp, 1LL, "x64gen.lxl:13469");
+    int64_t v_sv_38 = rt_add_int(3LL, (*p_g)->f_vTmp, "x64gen.lxl:13540");
+    (*p_g)->f_vTmp = rt_add_int((*p_g)->f_vTmp, 1LL, "x64gen.lxl:13541");
     f459_x64_Asm_vmovdquRR(&(*p_g)->f_a, v_sv_38, 0LL);
     f457_x64gen_Gen_genVec(p_g, p_b, 0LL);
-    (*p_g)->f_vTmp = rt_sub_int((*p_g)->f_vTmp, 1LL, "x64gen.lxl:13472");
+    (*p_g)->f_vTmp = rt_sub_int((*p_g)->f_vTmp, 1LL, "x64gen.lxl:13544");
     struct S66_x64gen_VecPair t39 = (struct S66_x64gen_VecPair){.f_a = v_sv_38, .f_b = 0LL};
     struct S66_x64gen_VecPair r40 = t39;
     return r40;
@@ -49135,18 +49135,18 @@ static bool f463_x64gen_Gen_isQuietVecLoad(struct S44_x64gen_Gen*p_g, int64_t p_
   bool b2 = (bool)(t1 == 25LL);
   if (b2) {
     int64_t ix3 = p_e;
-    b2 = (bool)(((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix3, p_g->f_u->f_nodes.len, "x64gen.lxl:13435"))->f_v == 2LL);
+    b2 = (bool)(((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix3, p_g->f_u->f_nodes.len, "x64gen.lxl:13507"))->f_v == 2LL);
   }
   bool b4 = b2;
   if (b4) {
     int64_t ix5 = p_e;
-    bool t6 = f175_ir_Ir_nodeHasVec(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix5, p_g->f_u->f_nodes.len, "x64gen.lxl:13436"))->f_a);
+    bool t6 = f175_ir_Ir_nodeHasVec(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix5, p_g->f_u->f_nodes.len, "x64gen.lxl:13508"))->f_a);
     b4 = (bool)!t6;
   }
   bool b7 = b4;
   if (b7) {
     int64_t ix8 = p_e;
-    bool t9 = f456_x64gen_Gen_quietTree(p_g, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix8, p_g->f_u->f_nodes.len, "x64gen.lxl:13436"))->f_a);
+    bool t9 = f456_x64gen_Gen_quietTree(p_g, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix8, p_g->f_u->f_nodes.len, "x64gen.lxl:13508"))->f_a);
     b7 = t9;
   }
   bool r10 = b7;
@@ -49328,7 +49328,7 @@ static void f457_x64gen_Gen_genVec(struct S44_x64gen_Gen**p_g, int64_t p_e, int6
   bool b11 = (bool)(v_k_2 == 13LL);
   if (b11) {
     int64_t ix12 = p_e;
-    bool t13 = f360_x64gen_Gen_isV(*p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix12, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13497"))->f_c);
+    bool t13 = f360_x64gen_Gen_isV(*p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix12, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13569"))->f_c);
     b11 = t13;
   }
   bool c14 = b11;
@@ -49349,10 +49349,10 @@ static void f457_x64gen_Gen_genVec(struct S44_x64gen_Gen**p_g, int64_t p_e, int6
 }
 static void f513_x64gen_Gen_genVecBinInto(struct S44_x64gen_Gen**p_g, int64_t p_e, int64_t p_dst) {
   int64_t ix1 = p_e;
-  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13559"));
+  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13631"));
   int64_t v_op_3 = v_n_2.f_v;
   int64_t ix4 = v_n_2.f_c;
-  int64_t v_ek_5 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix4, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13561"))->f_base;
+  int64_t v_ek_5 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix4, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13633"))->f_base;
   bool t6 = f514_x64gen_vecBinMemOk(v_op_3, v_ek_5);
   bool c7 = t6;
   if (c7) {
@@ -49361,7 +49361,7 @@ static void f513_x64gen_Gen_genVecBinInto(struct S44_x64gen_Gen**p_g, int64_t p_
     if (b9) {
       int64_t t10 = f127_ir_Ir_nty((*p_g)->f_u, v_n_2.f_b);
       int64_t ix11 = t10;
-      b9 = (bool)(((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix11, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13563"))->f_base == v_ek_5);
+      b9 = (bool)(((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix11, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13635"))->f_base == v_ek_5);
     }
     bool c12 = b9;
     if (c12) {
@@ -49370,7 +49370,7 @@ static void f513_x64gen_Gen_genVecBinInto(struct S44_x64gen_Gen**p_g, int64_t p_
       bool c15 = (bool)(v_ra_14 >= 0LL);
       if (c15) {
         int64_t ix16 = v_n_2.f_b;
-        struct S7_x64_Mem t17 = f439_x64gen_Gen_vecPtrMem(p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix16, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13566"))->f_a);
+        struct S7_x64_Mem t17 = f439_x64gen_Gen_vecPtrMem(p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix16, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13638"))->f_a);
         struct S7_x64_Mem v_m_18 = t17;
         f515_x64gen_Gen_emitVecBinMem(p_g, p_dst, v_ra_14, v_m_18, v_op_3, v_ek_5);
         return;
@@ -49380,7 +49380,7 @@ static void f513_x64gen_Gen_genVecBinInto(struct S44_x64gen_Gen**p_g, int64_t p_
       if (c20) {
         f457_x64gen_Gen_genVec(p_g, v_n_2.f_a, 0LL);
         int64_t ix21 = v_n_2.f_b;
-        struct S7_x64_Mem t22 = f439_x64gen_Gen_vecPtrMem(p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix21, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13572"))->f_a);
+        struct S7_x64_Mem t22 = f439_x64gen_Gen_vecPtrMem(p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix21, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13644"))->f_a);
         struct S7_x64_Mem v_m_23 = t22;
         f515_x64gen_Gen_emitVecBinMem(p_g, p_dst, 0LL, v_m_23, v_op_3, v_ek_5);
         return;
@@ -49396,7 +49396,7 @@ static void f513_x64gen_Gen_genVecBinInto(struct S44_x64gen_Gen**p_g, int64_t p_
     if (b27) {
       int64_t t28 = f127_ir_Ir_nty((*p_g)->f_u, v_n_2.f_a);
       int64_t ix29 = t28;
-      b27 = (bool)(((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix29, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13577"))->f_base == v_ek_5);
+      b27 = (bool)(((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix29, (*p_g)->f_u->f_tys.len, "x64gen.lxl:13649"))->f_base == v_ek_5);
     }
     bool b30 = b27;
     if (b30) {
@@ -49408,7 +49408,7 @@ static void f513_x64gen_Gen_genVecBinInto(struct S44_x64gen_Gen**p_g, int64_t p_
       int64_t t33 = f395_x64gen_Gen_fregOf(*p_g, v_n_2.f_b);
       int64_t v_rb_34 = t33;
       int64_t ix35 = v_n_2.f_a;
-      struct S7_x64_Mem t36 = f439_x64gen_Gen_vecPtrMem(p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix35, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13579"))->f_a);
+      struct S7_x64_Mem t36 = f439_x64gen_Gen_vecPtrMem(p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix35, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13651"))->f_a);
       struct S7_x64_Mem v_m_37 = t36;
       f515_x64gen_Gen_emitVecBinMem(p_g, p_dst, v_rb_34, v_m_37, v_op_3, v_ek_5);
       return;
@@ -50683,7 +50683,7 @@ static struct S67_x64gen_ArOp f561_x64gen_divOp(lxl_str p_name) {
   }
   bool b5 = b4;
   if (!b5) {
-    uint8_t t6 = rt_str_byte(p_name, 6LL, "x64gen.lxl:11578");
+    uint8_t t6 = rt_str_byte(p_name, 6LL, "x64gen.lxl:11618");
     b5 = (bool)((int32_t)t6 != 95);
   }
   bool c7 = b5;
@@ -50691,7 +50691,7 @@ static struct S67_x64gen_ArOp f561_x64gen_divOp(lxl_str p_name) {
     struct S67_x64gen_ArOp r8 = v_none_2;
     return r8;
   }
-  lxl_str vw9 = rt_str_view(p_name, 3LL, 6LL, "x64gen.lxl:11579");
+  lxl_str vw9 = rt_str_view(p_name, 3LL, 6LL, "x64gen.lxl:11619");
   lxl_str v_o_10 = vw9;
   int64_t v_op_16 = rt_str_eq(v_o_10, sl4279) ? 3LL : rt_str_eq(v_o_10, sl9127) ? 4LL : rt_str_eq(v_o_10, sl4281) ? 5LL : rt_str_eq(v_o_10, sl4282) ? 6LL : rt_str_eq(v_o_10, sl4276) ? 1LL : -1LL;
   bool c17 = (bool)(v_op_16 < 0LL);
@@ -50700,7 +50700,7 @@ static struct S67_x64gen_ArOp f561_x64gen_divOp(lxl_str p_name) {
     return r18;
   }
   int64_t ix19 = (int64_t)p_name.len;
-  lxl_str vw20 = rt_str_view(p_name, 7LL, ix19, "x64gen.lxl:11583");
+  lxl_str vw20 = rt_str_view(p_name, 7LL, ix19, "x64gen.lxl:11623");
   int64_t t21 = f575_x64gen_suffixKind(vw20);
   int64_t v_k_22 = t21;
   bool b23 = (bool)(v_op_16 == 1LL);
@@ -50790,7 +50790,7 @@ static bool f559_x64gen_Gen_isWhere(struct S44_x64gen_Gen*p_g, int64_t p_w) {
   bool b2 = (bool)(t1 == 11LL);
   if (b2) {
     int64_t ix3 = p_w;
-    int64_t t4 = f96_ir_Ir_nk(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix3, p_g->f_u->f_nodes.len, "x64gen.lxl:11611"))->f_a);
+    int64_t t4 = f96_ir_Ir_nk(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix3, p_g->f_u->f_nodes.len, "x64gen.lxl:11651"))->f_a);
     b2 = (bool)(t4 == 3LL);
   }
   bool r5 = b2;
@@ -50806,7 +50806,7 @@ static struct S67_x64gen_ArOp f558_x64gen_arOp(lxl_str p_name) {
     return r5;
   }
   int64_t ix6 = (int64_t)p_name.len;
-  lxl_str vw7 = rt_str_view(p_name, 3LL, ix6, "x64gen.lxl:11556");
+  lxl_str vw7 = rt_str_view(p_name, 3LL, ix6, "x64gen.lxl:11596");
   lxl_str v_rest_8 = vw7;
   bool v_wrap_9 = (bool)0LL;
   bool t10 = f11_strings_startsWith(v_rest_8, sl9130);
@@ -50814,7 +50814,7 @@ static struct S67_x64gen_ArOp f558_x64gen_arOp(lxl_str p_name) {
   if (c11) {
     v_wrap_9 = (bool)1LL;
     int64_t ix12 = (int64_t)v_rest_8.len;
-    lxl_str vw13 = rt_str_view(v_rest_8, 1LL, ix12, "x64gen.lxl:11560");
+    lxl_str vw13 = rt_str_view(v_rest_8, 1LL, ix12, "x64gen.lxl:11600");
     v_rest_8 = vw13;
   }
   bool t14 = f11_strings_startsWith(v_rest_8, sl9131);
@@ -50839,7 +50839,7 @@ static struct S67_x64gen_ArOp f558_x64gen_arOp(lxl_str p_name) {
     return r22;
   }
   int64_t ix23 = (int64_t)v_rest_8.len;
-  lxl_str vw24 = rt_str_view(v_rest_8, 4LL, ix23, "x64gen.lxl:11565");
+  lxl_str vw24 = rt_str_view(v_rest_8, 4LL, ix23, "x64gen.lxl:11605");
   int64_t t25 = f575_x64gen_suffixKind(vw24);
   struct S67_x64gen_ArOp t26 = (struct S67_x64gen_ArOp){.f_k = t25, .f_op = v_op_20, .f_wrap = v_wrap_9};
   struct S67_x64gen_ArOp r27 = t26;
@@ -50847,12 +50847,12 @@ static struct S67_x64gen_ArOp f558_x64gen_arOp(lxl_str p_name) {
 }
 static lxl_str f557_x64gen_Gen_rtName(struct S44_x64gen_Gen*p_g, int64_t p_e) {
   int64_t ix1 = p_e;
-  int64_t v_c_2 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix1, p_g->f_u->f_nodes.len, "x64gen.lxl:10935"))->f_a;
+  int64_t v_c_2 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix1, p_g->f_u->f_nodes.len, "x64gen.lxl:10975"))->f_a;
   int64_t t3 = f96_ir_Ir_nk(p_g->f_u, v_c_2);
   bool b4 = (bool)(t3 != 11LL);
   if (!b4) {
     int64_t ix5 = v_c_2;
-    int64_t t6 = f96_ir_Ir_nk(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix5, p_g->f_u->f_nodes.len, "x64gen.lxl:10936"))->f_a);
+    int64_t t6 = f96_ir_Ir_nk(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix5, p_g->f_u->f_nodes.len, "x64gen.lxl:10976"))->f_a);
     b4 = (bool)(t6 != 6LL);
   }
   bool c7 = b4;
@@ -50861,13 +50861,13 @@ static lxl_str f557_x64gen_Gen_rtName(struct S44_x64gen_Gen*p_g, int64_t p_e) {
     return r8;
   }
   int64_t ix9 = v_c_2;
-  int64_t ix10 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix9, p_g->f_u->f_nodes.len, "x64gen.lxl:10937"))->f_a;
-  int64_t v_f_11 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix10, p_g->f_u->f_nodes.len, "x64gen.lxl:10937"))->f_a;
+  int64_t ix10 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix9, p_g->f_u->f_nodes.len, "x64gen.lxl:10977"))->f_a;
+  int64_t v_f_11 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix10, p_g->f_u->f_nodes.len, "x64gen.lxl:10977"))->f_a;
   int64_t ix12 = v_f_11;
-  bool b13 = (bool)((*((struct S32_ir_Func**)p_g->f_u->f_funcs.data + rt_idx(ix12, p_g->f_u->f_funcs.len, "x64gen.lxl:10938")))->f_body >= 0LL);
+  bool b13 = (bool)((*((struct S32_ir_Func**)p_g->f_u->f_funcs.data + rt_idx(ix12, p_g->f_u->f_funcs.len, "x64gen.lxl:10978")))->f_body >= 0LL);
   if (!b13) {
     int64_t ix14 = v_f_11;
-    b13 = (*((struct S32_ir_Func**)p_g->f_u->f_funcs.data + rt_idx(ix14, p_g->f_u->f_funcs.len, "x64gen.lxl:10938")))->f_isExtern;
+    b13 = (*((struct S32_ir_Func**)p_g->f_u->f_funcs.data + rt_idx(ix14, p_g->f_u->f_funcs.len, "x64gen.lxl:10978")))->f_isExtern;
   }
   bool c15 = b13;
   if (c15) {
@@ -50875,7 +50875,7 @@ static lxl_str f557_x64gen_Gen_rtName(struct S44_x64gen_Gen*p_g, int64_t p_e) {
     return r16;
   }
   int64_t ix17 = v_f_11;
-  lxl_str t18 = rt_str_dup((*((struct S32_ir_Func**)p_g->f_u->f_funcs.data + rt_idx(ix17, p_g->f_u->f_funcs.len, "x64gen.lxl:10939")))->f_name);
+  lxl_str t18 = rt_str_dup((*((struct S32_ir_Func**)p_g->f_u->f_funcs.data + rt_idx(ix17, p_g->f_u->f_funcs.len, "x64gen.lxl:10979")))->f_name);
   lxl_str r19 = t18;
   return r19;
 }
@@ -50999,7 +50999,7 @@ static struct S67_x64gen_ArOp f555_x64gen_Gen_checkedOp(struct S44_x64gen_Gen*p_
   struct S67_x64gen_ArOp t1 = (struct S67_x64gen_ArOp){.f_k = -1LL, .f_op = 0LL, .f_wrap = (bool)0LL};
   struct S67_x64gen_ArOp v_none_2 = t1;
   int64_t ix3 = p_e;
-  struct S33_ir_Node v_n_4 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix3, p_g->f_u->f_nodes.len, "x64gen.lxl:11481"));
+  struct S33_ir_Node v_n_4 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix3, p_g->f_u->f_nodes.len, "x64gen.lxl:11521"));
   bool b5 = (bool)(v_n_4.f_k != 7LL);
   if (!b5) {
     int64_t t6 = f91_ir_Ir_listLen(p_g->f_u, v_n_4.f_b);
@@ -51015,7 +51015,7 @@ static struct S67_x64gen_ArOp f555_x64gen_Gen_checkedOp(struct S44_x64gen_Gen*p_
   bool b11 = (bool)(t10 != 11LL);
   if (!b11) {
     int64_t ix12 = v_c_9;
-    int64_t t13 = f96_ir_Ir_nk(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix12, p_g->f_u->f_nodes.len, "x64gen.lxl:11484"))->f_a);
+    int64_t t13 = f96_ir_Ir_nk(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix12, p_g->f_u->f_nodes.len, "x64gen.lxl:11524"))->f_a);
     b11 = (bool)(t13 != 6LL);
   }
   bool c14 = b11;
@@ -51024,12 +51024,12 @@ static struct S67_x64gen_ArOp f555_x64gen_Gen_checkedOp(struct S44_x64gen_Gen*p_
     return r15;
   }
   int64_t ix16 = v_c_9;
-  int64_t ix17 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix16, p_g->f_u->f_nodes.len, "x64gen.lxl:11485"))->f_a;
-  int64_t v_f_18 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix17, p_g->f_u->f_nodes.len, "x64gen.lxl:11485"))->f_a;
+  int64_t ix17 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix16, p_g->f_u->f_nodes.len, "x64gen.lxl:11525"))->f_a;
+  int64_t v_f_18 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix17, p_g->f_u->f_nodes.len, "x64gen.lxl:11525"))->f_a;
   bool b19 = (bool)(v_f_18 < p_g->f_u->f_nRtFuncs);
   if (!b19) {
     int64_t ix20 = v_f_18;
-    b19 = (*((struct S32_ir_Func**)p_g->f_u->f_funcs.data + rt_idx(ix20, p_g->f_u->f_funcs.len, "x64gen.lxl:11486")))->f_isExtern;
+    b19 = (*((struct S32_ir_Func**)p_g->f_u->f_funcs.data + rt_idx(ix20, p_g->f_u->f_funcs.len, "x64gen.lxl:11526")))->f_isExtern;
   }
   bool c21 = b19;
   if (c21) {
@@ -51037,10 +51037,10 @@ static struct S67_x64gen_ArOp f555_x64gen_Gen_checkedOp(struct S44_x64gen_Gen*p_
     return r22;
   }
   int64_t ix23 = v_f_18;
-  lxl_str v_nm_24 = (*((struct S32_ir_Func**)p_g->f_u->f_funcs.data + rt_idx(ix23, p_g->f_u->f_funcs.len, "x64gen.lxl:11487")))->f_name;
+  lxl_str v_nm_24 = (*((struct S32_ir_Func**)p_g->f_u->f_funcs.data + rt_idx(ix23, p_g->f_u->f_funcs.len, "x64gen.lxl:11527")))->f_name;
   bool b25 = (bool)((int64_t)v_nm_24.len < 18LL);
   if (!b25) {
-    uint8_t t26 = rt_str_byte(v_nm_24, 0LL, "x64gen.lxl:11488");
+    uint8_t t26 = rt_str_byte(v_nm_24, 0LL, "x64gen.lxl:11528");
     b25 = (bool)((int32_t)t26 != 102);
   }
   bool c27 = b25;
@@ -51057,7 +51057,7 @@ static struct S67_x64gen_ArOp f555_x64gen_Gen_checkedOp(struct S44_x64gen_Gen*p_
   }
   int64_t ix33 = v_us_30;
   int64_t ix34 = (int64_t)v_nm_24.len;
-  lxl_str vw35 = rt_str_view(v_nm_24, ix33, ix34, "x64gen.lxl:11491");
+  lxl_str vw35 = rt_str_view(v_nm_24, ix33, ix34, "x64gen.lxl:11531");
   lxl_str v_tail_36 = vw35;
   int64_t v_k_37 = -1LL;
   int64_t v_op_38 = -1LL;
@@ -51136,17 +51136,17 @@ static struct S67_x64gen_ArOp f555_x64gen_Gen_checkedOp(struct S44_x64gen_Gen*p_
     }
   }
   int64_t ix52 = v_f_18;
-  lxl_arr*v_ps_53 = &(*((struct S32_ir_Func**)p_g->f_u->f_funcs.data + rt_idx(ix52, p_g->f_u->f_funcs.len, "x64gen.lxl:11507")))->f_params;
+  lxl_arr*v_ps_53 = &(*((struct S32_ir_Func**)p_g->f_u->f_funcs.data + rt_idx(ix52, p_g->f_u->f_funcs.len, "x64gen.lxl:11547")))->f_params;
   bool b54 = (bool)(v_ps_53->len != 2LL);
   if (!b54) {
-    int64_t ix55 = *((int64_t*)v_ps_53->data + rt_idx(0LL, v_ps_53->len, "x64gen.lxl:11508"));
-    int64_t t56 = f227_x64gen_Gen_tk(p_g, ((struct S39_ir_Local*)p_g->f_u->f_locals.data + rt_idx(ix55, p_g->f_u->f_locals.len, "x64gen.lxl:11508"))->f_ty);
+    int64_t ix55 = *((int64_t*)v_ps_53->data + rt_idx(0LL, v_ps_53->len, "x64gen.lxl:11548"));
+    int64_t t56 = f227_x64gen_Gen_tk(p_g, ((struct S39_ir_Local*)p_g->f_u->f_locals.data + rt_idx(ix55, p_g->f_u->f_locals.len, "x64gen.lxl:11548"))->f_ty);
     b54 = (bool)(t56 != v_k_37);
   }
   bool b57 = b54;
   if (!b57) {
-    int64_t ix58 = *((int64_t*)v_ps_53->data + rt_idx(1LL, v_ps_53->len, "x64gen.lxl:11508"));
-    int64_t t59 = f227_x64gen_Gen_tk(p_g, ((struct S39_ir_Local*)p_g->f_u->f_locals.data + rt_idx(ix58, p_g->f_u->f_locals.len, "x64gen.lxl:11508"))->f_ty);
+    int64_t ix58 = *((int64_t*)v_ps_53->data + rt_idx(1LL, v_ps_53->len, "x64gen.lxl:11548"));
+    int64_t t59 = f227_x64gen_Gen_tk(p_g, ((struct S39_ir_Local*)p_g->f_u->f_locals.data + rt_idx(ix58, p_g->f_u->f_locals.len, "x64gen.lxl:11548"))->f_ty);
     b57 = (bool)(t59 != v_k_37);
   }
   bool c60 = b57;
@@ -51310,14 +51310,14 @@ static struct S7_x64_Mem f439_x64gen_Gen_vecPtrMem(struct S44_x64gen_Gen**p_g, i
     bool b3 = (bool)(t2 == 12LL);
     if (b3) {
       int64_t ix4 = v_a_1;
-      int64_t t5 = f227_x64gen_Gen_tk(*p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix4, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13425"))->f_ty);
+      int64_t t5 = f227_x64gen_Gen_tk(*p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix4, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13497"))->f_ty);
       b3 = (bool)(t5 == 13LL);
     }
     bool b6 = b3;
     if (b6) {
       int64_t ix7 = v_a_1;
-      int64_t ix8 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix7, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13425"))->f_a;
-      int64_t t9 = f227_x64gen_Gen_tk(*p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix8, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13425"))->f_ty);
+      int64_t ix8 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix7, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13497"))->f_a;
+      int64_t t9 = f227_x64gen_Gen_tk(*p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix8, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13497"))->f_ty);
       b6 = (bool)(t9 == 13LL);
     }
     bool c10 = b6;
@@ -51325,7 +51325,7 @@ static struct S7_x64_Mem f439_x64gen_Gen_vecPtrMem(struct S44_x64gen_Gen**p_g, i
       break;
     }
     int64_t ix11 = v_a_1;
-    v_a_1 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix11, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13426"))->f_a;
+    v_a_1 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix11, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13498"))->f_a;
   }
   int64_t t12 = f385_x64gen_Gen_regOf(*p_g, v_a_1);
   bool c13 = (bool)(t12 >= 0LL);
@@ -52599,9 +52599,9 @@ static void f605_x64gen_Gen_baseInto(struct S44_x64gen_Gen**p_g, int64_t p_a) {
 static int64_t f604_x64gen_Gen_stub(struct S44_x64gen_Gen**p_g, int64_t p_code, lxl_str p_msg, int64_t p_w) {
   lxl_str t1 = rt_int_to_str(p_code);
   int64_t ix2 = p_w;
-  int64_t ix3 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix2, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11337"))->f_a;
-  int64_t ix4 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix3, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11337"))->f_v;
-  lxl_str t5 = rt_str_concat5(t1, sl8775, p_msg, sl8736, *((lxl_str*)(*p_g)->f_u->f_strs.data + rt_idx(ix4, (*p_g)->f_u->f_strs.len, "x64gen.lxl:11337")));
+  int64_t ix3 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix2, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11377"))->f_a;
+  int64_t ix4 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix3, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11377"))->f_v;
+  lxl_str t5 = rt_str_concat5(t1, sl8775, p_msg, sl8736, *((lxl_str*)(*p_g)->f_u->f_strs.data + rt_idx(ix4, (*p_g)->f_u->f_strs.len, "x64gen.lxl:11377")));
   lxl_str v_key_6 = t5;
   rt_str_drop(t1);
   int64_t t7 = f151_collections_HashMap_getOr((*p_g)->f_stubOf, v_key_6, -1LL);
@@ -55631,7 +55631,7 @@ static bool f620_x64gen_Gen_tryEmitConstGlobal(struct S44_x64gen_Gen**p_g, struc
     }
     bool c12 = b10;
     if (c12) {
-      v_zeros_6 = rt_add_int(v_zeros_6, 1LL, "x64gen.lxl:12724");
+      v_zeros_6 = rt_add_int(v_zeros_6, 1LL, "x64gen.lxl:12796");
     }
   }
   struct S7_x64_Mem t13 = p_dst;
@@ -55658,7 +55658,7 @@ static void f646_x64gen_Gen_emitConstWords(struct S44_x64gen_Gen**p_g, struct S7
     int64_t v_s_5 = t4;
     int64_t t6 = f644_x64gen_cwVal(p_cw, v_i_3);
     int64_t v_v_7 = t6;
-    struct S7_x64_Mem t8 = f443_x64gen_at(p_dst, rt_mul_int(8LL, v_i_3, "x64gen.lxl:12689"));
+    struct S7_x64_Mem t8 = f443_x64gen_at(p_dst, rt_mul_int(8LL, v_i_3, "x64gen.lxl:12761"));
     struct S7_x64_Mem v_m_9 = t8;
     bool c10 = (bool)(v_s_5 >= 0LL);
     if (c10) {
@@ -55737,7 +55737,7 @@ static bool f642_x64gen_Gen_canEmitConstWords(struct S44_x64gen_Gen**p_g, struct
       }
       bool c13 = (bool)(v_v_9 == 0LL);
       if (c13) {
-        v_zeros_3 = rt_add_int(v_zeros_3, 1LL, "x64gen.lxl:12713");
+        v_zeros_3 = rt_add_int(v_zeros_3, 1LL, "x64gen.lxl:12785");
       }
     }
   }
@@ -55752,7 +55752,7 @@ static struct S72_x64gen_ConstWords f641_x64gen_Gen_evalConstWords(struct S44_x6
   struct S72_x64gen_ConstWords t1 = (struct S72_x64gen_ConstWords){.f_ok = (bool)0LL, .f_n = 0LL, .f_s0 = -1LL, .f_v0 = 0LL, .f_s1 = -1LL, .f_v1 = 0LL, .f_s2 = -1LL, .f_v2 = 0LL};
   struct S72_x64gen_ConstWords v_no_2 = t1;
   int64_t ix3 = p_gi;
-  bool b4 = (bool)!(*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix3, (*p_g)->f_u->f_globals.len, "x64gen.lxl:12653")))->f_isConst;
+  bool b4 = (bool)!(*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix3, (*p_g)->f_u->f_globals.len, "x64gen.lxl:12725")))->f_isConst;
   if (!b4) {
     b4 = (bool)(p_sz <= 0LL);
   }
@@ -55762,16 +55762,16 @@ static struct S72_x64gen_ConstWords f641_x64gen_Gen_evalConstWords(struct S44_x6
   }
   bool b6 = b5;
   if (!b6) {
-    b6 = (bool)(rt_rem_int(p_sz, 8LL, "x64gen.lxl:12653") != 0LL);
+    b6 = (bool)(rt_rem_int(p_sz, 8LL, "x64gen.lxl:12725") != 0LL);
   }
   bool c7 = b6;
   if (c7) {
     struct S72_x64gen_ConstWords r8 = v_no_2;
     return r8;
   }
-  int64_t v_nw_9 = rt_div_int(p_sz, 8LL, "x64gen.lxl:12654");
+  int64_t v_nw_9 = rt_div_int(p_sz, 8LL, "x64gen.lxl:12726");
   int64_t ix10 = p_gi;
-  int64_t v_init_11 = (*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix10, (*p_g)->f_u->f_globals.len, "x64gen.lxl:12655")))->f_init;
+  int64_t v_init_11 = (*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix10, (*p_g)->f_u->f_globals.len, "x64gen.lxl:12727")))->f_init;
   bool c12 = (bool)(v_init_11 < 0LL);
   if (c12) {
     struct S72_x64gen_ConstWords t13 = (struct S72_x64gen_ConstWords){.f_ok = (bool)1LL, .f_n = v_nw_9, .f_s0 = -1LL, .f_v0 = 0LL, .f_s1 = -1LL, .f_v1 = 0LL, .f_s2 = -1LL, .f_v2 = 0LL};
@@ -55784,7 +55784,7 @@ static struct S72_x64gen_ConstWords f641_x64gen_Gen_evalConstWords(struct S44_x6
   for (int64_t v_j_18 = 0LL; v_j_18 < end17; v_j_18++) {
     int64_t t19 = f92_ir_Ir_listAt((*p_g)->f_u, v_ents_15, v_j_18);
     int64_t ix20 = t19;
-    struct S33_ir_Node v_en_21 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix20, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12659"));
+    struct S33_ir_Node v_en_21 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix20, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12731"));
     bool t22 = f228_x64gen_Gen_isAggr(*p_g, v_en_21.f_ty);
     bool b23 = t22;
     if (!b23) {
@@ -55810,7 +55810,7 @@ static struct S72_x64gen_ConstWords f641_x64gen_Gen_evalConstWords(struct S44_x6
     if (!b31) {
       int64_t t32 = v_en_21.f_v;
       int64_t t33 = f206_x64gen_Gen_size(*p_g, v_en_21.f_ty);
-      b31 = (bool)(rt_add_int(t32, t33, "x64gen.lxl:12661") > p_sz);
+      b31 = (bool)(rt_add_int(t32, t33, "x64gen.lxl:12733") > p_sz);
     }
     bool c34 = b31;
     if (c34) {
@@ -55819,8 +55819,8 @@ static struct S72_x64gen_ConstWords f641_x64gen_Gen_evalConstWords(struct S44_x6
     }
   }
   int64_t t36 = p_sz;
-  uint8_t fill37 = rt_cvs_byte((__int128)0LL, "x64gen.lxl:12663");
-  lxl_arr a38 = rt_arr_fill(t36, 1ULL, "x64gen.lxl:12663");
+  uint8_t fill37 = rt_cvs_byte((__int128)0LL, "x64gen.lxl:12735");
+  lxl_arr a38 = rt_arr_fill(t36, 1ULL, "x64gen.lxl:12735");
   for (int64_t i39 = 0LL; i39 < a38.len; i39++) {
     *((uint8_t*)a38.data + i39) = fill37;
   }
@@ -55844,23 +55844,23 @@ static struct S72_x64gen_ConstWords f641_x64gen_Gen_evalConstWords(struct S44_x6
     int64_t end50 = 8LL;
     for (int64_t v_k_51 = 0LL; v_k_51 < end50; v_k_51++) {
       int64_t t52 = v_v_49;
-      int64_t ix53 = rt_add_int(rt_mul_int(8LL, v_w_48, "x64gen.lxl:12670"), v_k_51, "x64gen.lxl:12670");
-      int64_t t54 = rt_cvs_int((__int128)*((uint8_t*)v_buf_40.data + rt_idx(ix53, v_buf_40.len, "x64gen.lxl:12670")), "x64gen.lxl:12670");
-      v_v_49 = t52 | rt_shl_int(t54, rt_mul_int(v_k_51, 8LL, "x64gen.lxl:12670"), "x64gen.lxl:12670");
+      int64_t ix53 = rt_add_int(rt_mul_int(8LL, v_w_48, "x64gen.lxl:12742"), v_k_51, "x64gen.lxl:12742");
+      int64_t t54 = rt_cvs_int((__int128)*((uint8_t*)v_buf_40.data + rt_idx(ix53, v_buf_40.len, "x64gen.lxl:12742")), "x64gen.lxl:12742");
+      v_v_49 = t52 | rt_shl_int(t54, rt_mul_int(v_k_51, 8LL, "x64gen.lxl:12742"), "x64gen.lxl:12742");
     }
     int64_t ix55 = v_w_48;
-    *((int64_t*)v_vals_46.data + rt_idx(ix55, v_vals_46.len, "x64gen.lxl:12671")) = v_v_49;
+    *((int64_t*)v_vals_46.data + rt_idx(ix55, v_vals_46.len, "x64gen.lxl:12743")) = v_v_49;
   }
   lxl_slice ap56 = rt_as_slice(&v_rs_42);
   for (int64_t i57 = 0LL; i57 < ap56.len; i57++) {
     struct S46_x64gen_DataReloc v_r_58 = *((struct S46_x64gen_DataReloc*)ap56.data + i57);
     bool b59 = (bool)(v_r_58.f_off < 0LL);
     if (!b59) {
-      b59 = (bool)(rt_add_int(v_r_58.f_off, 8LL, "x64gen.lxl:12674") > p_sz);
+      b59 = (bool)(rt_add_int(v_r_58.f_off, 8LL, "x64gen.lxl:12746") > p_sz);
     }
     bool b60 = b59;
     if (!b60) {
-      b60 = (bool)(rt_rem_int(v_r_58.f_off, 8LL, "x64gen.lxl:12674") != 0LL);
+      b60 = (bool)(rt_rem_int(v_r_58.f_off, 8LL, "x64gen.lxl:12746") != 0LL);
     }
     bool c61 = b60;
     if (c61) {
@@ -55871,9 +55871,9 @@ static struct S72_x64gen_ConstWords f641_x64gen_Gen_evalConstWords(struct S44_x6
       gl5_drop(v_buf_40);
       return r62;
     }
-    int64_t v_w_63 = rt_div_int(v_r_58.f_off, 8LL, "x64gen.lxl:12675");
+    int64_t v_w_63 = rt_div_int(v_r_58.f_off, 8LL, "x64gen.lxl:12747");
     int64_t ix64 = v_w_63;
-    bool c65 = (bool)(*((int64_t*)v_syms_44.data + rt_idx(ix64, v_syms_44.len, "x64gen.lxl:12676")) >= 0LL);
+    bool c65 = (bool)(*((int64_t*)v_syms_44.data + rt_idx(ix64, v_syms_44.len, "x64gen.lxl:12748")) >= 0LL);
     if (c65) {
       struct S72_x64gen_ConstWords r66 = v_no_2;
       gl7_drop(v_vals_46);
@@ -55883,16 +55883,16 @@ static struct S72_x64gen_ConstWords f641_x64gen_Gen_evalConstWords(struct S44_x6
       return r66;
     }
     int64_t ix67 = v_w_63;
-    *((int64_t*)v_syms_44.data + rt_idx(ix67, v_syms_44.len, "x64gen.lxl:12677")) = v_r_58.f_sym;
+    *((int64_t*)v_syms_44.data + rt_idx(ix67, v_syms_44.len, "x64gen.lxl:12749")) = v_r_58.f_sym;
     int64_t ix68 = v_w_63;
-    *((int64_t*)v_vals_46.data + rt_idx(ix68, v_vals_46.len, "x64gen.lxl:12678")) = v_r_58.f_addend;
+    *((int64_t*)v_vals_46.data + rt_idx(ix68, v_vals_46.len, "x64gen.lxl:12750")) = v_r_58.f_addend;
   }
-  int64_t t69 = *((int64_t*)v_syms_44.data + rt_idx(0LL, v_syms_44.len, "x64gen.lxl:12680"));
-  int64_t t70 = *((int64_t*)v_vals_46.data + rt_idx(0LL, v_vals_46.len, "x64gen.lxl:12680"));
-  int64_t t71 = *((int64_t*)v_syms_44.data + rt_idx(1LL, v_syms_44.len, "x64gen.lxl:12680"));
-  int64_t t72 = *((int64_t*)v_vals_46.data + rt_idx(1LL, v_vals_46.len, "x64gen.lxl:12680"));
-  int64_t t73 = *((int64_t*)v_syms_44.data + rt_idx(2LL, v_syms_44.len, "x64gen.lxl:12680"));
-  struct S72_x64gen_ConstWords t74 = (struct S72_x64gen_ConstWords){.f_ok = (bool)1LL, .f_n = v_nw_9, .f_s0 = t69, .f_v0 = t70, .f_s1 = t71, .f_v1 = t72, .f_s2 = t73, .f_v2 = *((int64_t*)v_vals_46.data + rt_idx(2LL, v_vals_46.len, "x64gen.lxl:12680"))};
+  int64_t t69 = *((int64_t*)v_syms_44.data + rt_idx(0LL, v_syms_44.len, "x64gen.lxl:12752"));
+  int64_t t70 = *((int64_t*)v_vals_46.data + rt_idx(0LL, v_vals_46.len, "x64gen.lxl:12752"));
+  int64_t t71 = *((int64_t*)v_syms_44.data + rt_idx(1LL, v_syms_44.len, "x64gen.lxl:12752"));
+  int64_t t72 = *((int64_t*)v_vals_46.data + rt_idx(1LL, v_vals_46.len, "x64gen.lxl:12752"));
+  int64_t t73 = *((int64_t*)v_syms_44.data + rt_idx(2LL, v_syms_44.len, "x64gen.lxl:12752"));
+  struct S72_x64gen_ConstWords t74 = (struct S72_x64gen_ConstWords){.f_ok = (bool)1LL, .f_n = v_nw_9, .f_s0 = t69, .f_v0 = t70, .f_s1 = t71, .f_v1 = t72, .f_s2 = t73, .f_v2 = *((int64_t*)v_vals_46.data + rt_idx(2LL, v_vals_46.len, "x64gen.lxl:12752"))};
   struct S72_x64gen_ConstWords r75 = t74;
   gl7_drop(v_vals_46);
   gl7_drop(v_syms_44);
@@ -55902,7 +55902,7 @@ static struct S72_x64gen_ConstWords f641_x64gen_Gen_evalConstWords(struct S44_x6
 }
 static bool f648_x64gen_Gen_canConstScalar(struct S44_x64gen_Gen*p_g, int64_t p_x) {
   int64_t ix1 = p_x;
-  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix1, p_g->f_u->f_nodes.len, "x64gen.lxl:12637"));
+  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix1, p_g->f_u->f_nodes.len, "x64gen.lxl:12709"));
   int64_t v_k_3 = v_n_2.f_k;
   bool b4 = (bool)(v_k_3 == 1LL);
   if (!b4) {
@@ -55928,7 +55928,7 @@ static bool f648_x64gen_Gen_canConstScalar(struct S44_x64gen_Gen*p_g, int64_t p_
   if (c12) {
     bool t13 = f233_x64gen_Gen_isF(p_g, v_n_2.f_ty);
     int64_t ix14 = v_n_2.f_a;
-    bool t15 = f233_x64gen_Gen_isF(p_g, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix14, p_g->f_u->f_nodes.len, "x64gen.lxl:12641"))->f_ty);
+    bool t15 = f233_x64gen_Gen_isF(p_g, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix14, p_g->f_u->f_nodes.len, "x64gen.lxl:12713"))->f_ty);
     bool b16 = (bool)((int32_t)t13 == (int32_t)t15);
     if (b16) {
       bool t17 = f648_x64gen_Gen_canConstScalar(p_g, v_n_2.f_a);
@@ -55980,7 +55980,7 @@ static bool f648_x64gen_Gen_canConstScalar(struct S44_x64gen_Gen*p_g, int64_t p_
 }
 static bool f649_x64gen_Gen_canConstAddr(struct S44_x64gen_Gen*p_g, int64_t p_e) {
   int64_t ix1 = p_e;
-  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix1, p_g->f_u->f_nodes.len, "x64gen.lxl:12630"));
+  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix1, p_g->f_u->f_nodes.len, "x64gen.lxl:12702"));
   bool b3 = (bool)(v_n_2.f_k == 3LL);
   if (!b3) {
     b3 = (bool)(v_n_2.f_k == 5LL);
@@ -57241,13 +57241,13 @@ static bool f611_x64gen_Gen_fSrc(struct S44_x64gen_Gen*p_g, int64_t p_b) {
 }
 static bool f419_x64gen_Gen_genClampSub(struct S44_x64gen_Gen**p_g, int64_t p_e) {
   int64_t ix1 = p_e;
-  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13403"));
+  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13475"));
   int64_t ix3 = v_n_2.f_a;
-  struct S33_ir_Node v_cn_4 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix3, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13404"));
+  struct S33_ir_Node v_cn_4 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix3, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13476"));
   int64_t ix5 = v_n_2.f_b;
-  struct S33_ir_Node v_bn_6 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix5, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13405"));
+  struct S33_ir_Node v_bn_6 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix5, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13477"));
   int64_t ix7 = v_n_2.f_c;
-  struct S33_ir_Node v_en_8 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix7, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13406"));
+  struct S33_ir_Node v_en_8 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix7, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13478"));
   bool b9 = (bool)(v_cn_4.f_k != 13LL);
   if (!b9) {
     b9 = (bool)(v_cn_4.f_v != 15LL);
@@ -57280,13 +57280,13 @@ static bool f419_x64gen_Gen_genClampSub(struct S44_x64gen_Gen**p_g, int64_t p_e)
     return r18;
   }
   int64_t ix19 = v_cn_4.f_a;
-  struct S33_ir_Node v_l1_20 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix19, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13409"));
+  struct S33_ir_Node v_l1_20 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix19, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13481"));
   int64_t ix21 = v_cn_4.f_b;
-  struct S33_ir_Node v_k1_22 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix21, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13410"));
+  struct S33_ir_Node v_k1_22 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix21, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13482"));
   int64_t ix23 = v_bn_6.f_a;
-  struct S33_ir_Node v_l2_24 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix23, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13411"));
+  struct S33_ir_Node v_l2_24 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix23, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13483"));
   int64_t ix25 = v_bn_6.f_b;
-  struct S33_ir_Node v_k2_26 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix25, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13412"));
+  struct S33_ir_Node v_k2_26 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix25, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:13484"));
   bool b27 = (bool)(v_l1_20.f_k != 4LL);
   if (!b27) {
     b27 = (bool)(v_l2_24.f_k != 4LL);
@@ -57320,7 +57320,7 @@ static bool f419_x64gen_Gen_genClampSub(struct S44_x64gen_Gen**p_g, int64_t p_e)
     return r37;
   }
   f386_x64gen_Gen_gen(p_g, v_cn_4.f_a);
-  struct S7_x64_Mem t38 = f304_x64_mem(0LL, rt_neg_int(v_k2_26.f_v, "x64gen.lxl:13416"));
+  struct S7_x64_Mem t38 = f304_x64_mem(0LL, rt_neg_int(v_k2_26.f_v, "x64gen.lxl:13488"));
   f421_x64_Asm_lea(&(*p_g)->f_a, 2LL, t38);
   f289_x64_Asm_aluI(&(*p_g)->f_a, 7LL, 8LL, 0LL, v_k1_22.f_v);
   f265_x64_Asm_movRI(&(*p_g)->f_a, 0LL, 0LL);
@@ -58052,7 +58052,7 @@ static bool f670_x64gen_Gen_flagCond(struct S44_x64gen_Gen*p_g, int64_t p_c) {
 }
 static void f414_x64gen_Gen_branch(struct S44_x64gen_Gen**p_g, int64_t p_e, int64_t p_l, bool p_when) {
   int64_t ix1 = p_e;
-  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10142"));
+  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10182"));
   int64_t v_k_3 = v_n_2.f_k;
   bool c4 = (bool)(v_k_3 == 1LL);
   if (c4) {
@@ -58157,7 +58157,7 @@ static void f414_x64gen_Gen_branch(struct S44_x64gen_Gen**p_g, int64_t p_e, int6
                   bool b41 = b39;
                   if (b41) {
                     int64_t ix42 = v_n_2.f_a;
-                    bool t43 = f235_x64gen_Gen_is128(*p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix42, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10170"))->f_ty);
+                    bool t43 = f235_x64gen_Gen_is128(*p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix42, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10210"))->f_ty);
                     b41 = (bool)!t43;
                   }
                   bool c44 = b41;
@@ -58334,10 +58334,10 @@ static bool f673_x64gen_Gen_branchInline(struct S44_x64gen_Gen**p_g, int64_t p_e
   bool b7 = (bool)(v_x_6 < 0LL);
   if (!b7) {
     int64_t ix8 = v_x_6;
-    int64_t t9 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix8, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11221"))->f_ty;
+    int64_t t9 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix8, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11261"))->f_ty;
     int64_t ix10 = v_f_2;
-    int64_t ix11 = (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix10, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11221")))->f_ty;
-    b7 = (bool)(t9 != ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix11, (*p_g)->f_u->f_tys.len, "x64gen.lxl:11221"))->f_base);
+    int64_t ix11 = (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix10, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11261")))->f_ty;
+    b7 = (bool)(t9 != ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix11, (*p_g)->f_u->f_tys.len, "x64gen.lxl:11261"))->f_base);
   }
   bool c12 = b7;
   if (c12) {
@@ -58357,7 +58357,7 @@ static bool f673_x64gen_Gen_branchInline(struct S44_x64gen_Gen**p_g, int64_t p_e
   int64_t ap20 = v_f_2;
   *(int64_t*)rt_arr_push(&(*p_g)->f_inlStack, 8ULL) = ap20;
   f414_x64gen_Gen_branch(p_g, v_x_6, p_l, p_when);
-  int64_t t21 = *(int64_t*)rt_arr_pop(&(*p_g)->f_inlStack, 8ULL, "x64gen.lxl:11228");
+  int64_t t21 = *(int64_t*)rt_arr_pop(&(*p_g)->f_inlStack, 8ULL, "x64gen.lxl:11268");
   f683_x64gen_Gen_unalias(p_g, &v_ch_17);
   bool r22 = (bool)1LL;
   gl7_drop(v_ch_17);
@@ -58365,16 +58365,16 @@ static bool f673_x64gen_Gen_branchInline(struct S44_x64gen_Gen**p_g, int64_t p_e
   return r22;
 }
 static void f683_x64gen_Gen_unalias(struct S44_x64gen_Gen**p_g, lxl_arr*p_ch) {
-  int64_t end1 = rt_div_int(p_ch->len, 2LL, "x64gen.lxl:11311");
+  int64_t end1 = rt_div_int(p_ch->len, 2LL, "x64gen.lxl:11351");
   for (int64_t v_i_2 = 0LL; v_i_2 < end1; v_i_2++) {
-    int64_t ix3 = rt_mul_int(2LL, v_i_2, "x64gen.lxl:11312");
-    int64_t ix4 = *((int64_t*)p_ch->data + rt_idx(ix3, p_ch->len, "x64gen.lxl:11312"));
-    ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix4, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11312"))->f_k = 9LL;
-    int64_t ix5 = rt_add_int(rt_mul_int(2LL, v_i_2, "x64gen.lxl:11313"), 1LL, "x64gen.lxl:11313");
-    int64_t t6 = *((int64_t*)p_ch->data + rt_idx(ix5, p_ch->len, "x64gen.lxl:11313"));
-    int64_t ix7 = rt_mul_int(2LL, v_i_2, "x64gen.lxl:11313");
-    int64_t ix8 = *((int64_t*)p_ch->data + rt_idx(ix7, p_ch->len, "x64gen.lxl:11313"));
-    ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix8, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11313"))->f_a = t6;
+    int64_t ix3 = rt_mul_int(2LL, v_i_2, "x64gen.lxl:11352");
+    int64_t ix4 = *((int64_t*)p_ch->data + rt_idx(ix3, p_ch->len, "x64gen.lxl:11352"));
+    ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix4, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11352"))->f_k = 9LL;
+    int64_t ix5 = rt_add_int(rt_mul_int(2LL, v_i_2, "x64gen.lxl:11353"), 1LL, "x64gen.lxl:11353");
+    int64_t t6 = *((int64_t*)p_ch->data + rt_idx(ix5, p_ch->len, "x64gen.lxl:11353"));
+    int64_t ix7 = rt_mul_int(2LL, v_i_2, "x64gen.lxl:11353");
+    int64_t ix8 = *((int64_t*)p_ch->data + rt_idx(ix7, p_ch->len, "x64gen.lxl:11353"));
+    ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix8, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11353"))->f_a = t6;
   }
 }
 static lxl_arr f682_x64gen_Gen_applyAlias(struct S44_x64gen_Gen**p_g, int64_t p_f, lxl_arr*p_al) {
@@ -58383,31 +58383,31 @@ static lxl_arr f682_x64gen_Gen_applyAlias(struct S44_x64gen_Gen**p_g, int64_t p_
   int64_t end3 = p_al->len;
   for (int64_t v_j_4 = 0LL; v_j_4 < end3; v_j_4++) {
     int64_t ix5 = v_j_4;
-    bool c6 = (bool)(*((int64_t*)p_al->data + rt_idx(ix5, p_al->len, "x64gen.lxl:11297")) < 0LL);
+    bool c6 = (bool)(*((int64_t*)p_al->data + rt_idx(ix5, p_al->len, "x64gen.lxl:11337")) < 0LL);
     if (c6) {
       continue;
     }
     lxl_arr a7 = rt_arr_new(0LL, 8ULL);
     lxl_arr v_ds_8 = a7;
     int64_t ix9 = p_f;
-    int64_t t10 = (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix9, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11299")))->f_body;
+    int64_t t10 = (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix9, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11339")))->f_body;
     int64_t ix11 = p_f;
     int64_t ix12 = v_j_4;
-    f684_x64gen_Gen_derefsOf(*p_g, t10, *((int64_t*)(*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix11, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11299")))->f_params.data + rt_idx(ix12, (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix11, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11299")))->f_params.len, "x64gen.lxl:11299")), &v_ds_8);
+    f684_x64gen_Gen_derefsOf(*p_g, t10, *((int64_t*)(*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix11, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11339")))->f_params.data + rt_idx(ix12, (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix11, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11339")))->f_params.len, "x64gen.lxl:11339")), &v_ds_8);
     lxl_slice ap13 = rt_as_slice(&v_ds_8);
     for (int64_t i14 = 0LL; i14 < ap13.len; i14++) {
       int64_t v_x_15 = *((int64_t*)ap13.data + i14);
       int64_t ap16 = v_x_15;
       *(int64_t*)rt_arr_push(&v_ch_2, 8ULL) = ap16;
       int64_t ix17 = v_x_15;
-      int64_t ap18 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix17, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11302"))->f_a;
+      int64_t ap18 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix17, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11342"))->f_a;
       *(int64_t*)rt_arr_push(&v_ch_2, 8ULL) = ap18;
       int64_t ix19 = v_x_15;
-      ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix19, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11303"))->f_k = 4LL;
+      ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix19, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11343"))->f_k = 4LL;
       int64_t ix20 = v_j_4;
-      int64_t t21 = *((int64_t*)p_al->data + rt_idx(ix20, p_al->len, "x64gen.lxl:11304"));
+      int64_t t21 = *((int64_t*)p_al->data + rt_idx(ix20, p_al->len, "x64gen.lxl:11344"));
       int64_t ix22 = v_x_15;
-      ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix22, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11304"))->f_a = t21;
+      ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix22, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11344"))->f_a = t21;
     }
     gl7_drop(v_ds_8);
   }
@@ -58420,7 +58420,7 @@ static void f684_x64gen_Gen_derefsOf(struct S44_x64gen_Gen*p_g, int64_t p_x, int
     return;
   }
   int64_t ix2 = p_x;
-  struct S33_ir_Node v_n_3 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix2, p_g->f_u->f_nodes.len, "x64gen.lxl:11263"));
+  struct S33_ir_Node v_n_3 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix2, p_g->f_u->f_nodes.len, "x64gen.lxl:11303"));
   bool b4 = (bool)(v_n_3.f_k == 9LL);
   if (b4) {
     int64_t t5 = f96_ir_Ir_nk(p_g->f_u, v_n_3.f_a);
@@ -58429,7 +58429,7 @@ static void f684_x64gen_Gen_derefsOf(struct S44_x64gen_Gen*p_g, int64_t p_x, int
   bool b6 = b4;
   if (b6) {
     int64_t ix7 = v_n_3.f_a;
-    b6 = (bool)(((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix7, p_g->f_u->f_nodes.len, "x64gen.lxl:11264"))->f_a == p_p);
+    b6 = (bool)(((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix7, p_g->f_u->f_nodes.len, "x64gen.lxl:11304"))->f_a == p_p);
   }
   bool c8 = b6;
   if (c8) {
@@ -58576,11 +58576,11 @@ static void f684_x64gen_Gen_derefsOf(struct S44_x64gen_Gen*p_g, int64_t p_x, int
 }
 static void f681_x64gen_Gen_inlineArgs(struct S44_x64gen_Gen**p_g, int64_t p_f, int64_t p_e, lxl_arr*p_al) {
   int64_t ix1 = p_e;
-  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11078"));
+  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11118"));
   lxl_arr a3 = rt_arr_new(0LL, 8ULL);
   lxl_arr v_ps_4 = a3;
   int64_t ix5 = p_f;
-  lxl_slice ap6 = rt_as_slice(&(*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix5, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11080")))->f_params);
+  lxl_slice ap6 = rt_as_slice(&(*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix5, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11120")))->f_params);
   for (int64_t i7 = 0LL; i7 < ap6.len; i7++) {
     int64_t v_p_8 = *((int64_t*)ap6.data + i7);
     int64_t ap9 = v_p_8;
@@ -58592,11 +58592,11 @@ static void f681_x64gen_Gen_inlineArgs(struct S44_x64gen_Gen**p_g, int64_t p_f, 
   int64_t end13 = v_nargs_11;
   for (int64_t v_j_14 = 0LL; v_j_14 < end13; v_j_14++) {
     int64_t ix15 = v_j_14;
-    bool b16 = (bool)(*((int64_t*)p_al->data + rt_idx(ix15, p_al->len, "x64gen.lxl:11084")) < 0LL);
+    bool b16 = (bool)(*((int64_t*)p_al->data + rt_idx(ix15, p_al->len, "x64gen.lxl:11124")) < 0LL);
     if (b16) {
       int64_t t17 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, v_j_14);
       int64_t ix18 = v_j_14;
-      bool t19 = f685_x64gen_Gen_inlineDirect(*p_g, t17, *((int64_t*)v_ps_4.data + rt_idx(ix18, v_ps_4.len, "x64gen.lxl:11084")));
+      bool t19 = f685_x64gen_Gen_inlineDirect(*p_g, t17, *((int64_t*)v_ps_4.data + rt_idx(ix18, v_ps_4.len, "x64gen.lxl:11124")));
       b16 = (bool)!t19;
     }
     bool c20 = b16;
@@ -58618,17 +58618,17 @@ static void f681_x64gen_Gen_inlineArgs(struct S44_x64gen_Gen**p_g, int64_t p_f, 
     int64_t t30 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, v_j_29);
     int64_t v_x_31 = t30;
     int64_t ix32 = v_j_29;
-    int64_t ix33 = *((int64_t*)v_ps_4.data + rt_idx(ix32, v_ps_4.len, "x64gen.lxl:11096"));
-    int64_t v_t_34 = ((struct S39_ir_Local*)(*p_g)->f_u->f_locals.data + rt_idx(ix33, (*p_g)->f_u->f_locals.len, "x64gen.lxl:11096"))->f_ty;
+    int64_t ix33 = *((int64_t*)v_ps_4.data + rt_idx(ix32, v_ps_4.len, "x64gen.lxl:11136"));
+    int64_t v_t_34 = ((struct S39_ir_Local*)(*p_g)->f_u->f_locals.data + rt_idx(ix33, (*p_g)->f_u->f_locals.len, "x64gen.lxl:11136"))->f_ty;
     int64_t ix35 = v_j_29;
-    bool c36 = (bool)(*((int64_t*)p_al->data + rt_idx(ix35, p_al->len, "x64gen.lxl:11097")) >= 0LL);
+    bool c36 = (bool)(*((int64_t*)p_al->data + rt_idx(ix35, p_al->len, "x64gen.lxl:11137")) >= 0LL);
     if (c36) {
       int64_t ap37 = 2LL;
       *(int64_t*)rt_arr_push(&v_tmp_22, 8ULL) = ap37;
       continue;
     }
     int64_t ix38 = v_j_29;
-    bool t39 = f685_x64gen_Gen_inlineDirect(*p_g, v_x_31, *((int64_t*)v_ps_4.data + rt_idx(ix38, v_ps_4.len, "x64gen.lxl:11101")));
+    bool t39 = f685_x64gen_Gen_inlineDirect(*p_g, v_x_31, *((int64_t*)v_ps_4.data + rt_idx(ix38, v_ps_4.len, "x64gen.lxl:11141")));
     bool c40 = t39;
     if (c40) {
       int64_t ap41 = 0LL;
@@ -58640,7 +58640,7 @@ static void f681_x64gen_Gen_inlineArgs(struct S44_x64gen_Gen**p_g, int64_t p_f, 
     bool b43 = (bool)!t42;
     if (b43) {
       int64_t ix44 = v_x_31;
-      bool t45 = f571_x64gen_Gen_normAs(*p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix44, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11106"))->f_ty, v_t_34);
+      bool t45 = f571_x64gen_Gen_normAs(*p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix44, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11146"))->f_ty, v_t_34);
       b43 = (bool)!t45;
     }
     bool c46 = b43;
@@ -58660,7 +58660,7 @@ static void f681_x64gen_Gen_inlineArgs(struct S44_x64gen_Gen**p_g, int64_t p_f, 
     if (c53) {
       bool v_quiet_54 = (bool)1LL;
       int64_t end55 = v_nargs_11;
-      for (int64_t v_k_56 = rt_add_int(v_j_29, 1LL, "x64gen.lxl:11115"); v_k_56 < end55; v_k_56++) {
+      for (int64_t v_k_56 = rt_add_int(v_j_29, 1LL, "x64gen.lxl:11155"); v_k_56 < end55; v_k_56++) {
         int64_t t57 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, v_k_56);
         bool t58 = f456_x64gen_Gen_quietTree(*p_g, t57);
         bool c59 = (bool)!t58;
@@ -58670,36 +58670,36 @@ static void f681_x64gen_Gen_inlineArgs(struct S44_x64gen_Gen**p_g, int64_t p_f, 
       }
       int64_t t60 = f590_x64gen_Gen_calleeTemp(p_g, v_x_31, (bool)!v_quiet_54);
       int64_t ix61 = v_j_29;
-      *((int64_t*)v_hregs_24.data + rt_idx(ix61, v_hregs_24.len, "x64gen.lxl:11118")) = t60;
+      *((int64_t*)v_hregs_24.data + rt_idx(ix61, v_hregs_24.len, "x64gen.lxl:11158")) = t60;
       int64_t ix62 = v_j_29;
-      bool c63 = (bool)(*((int64_t*)v_hregs_24.data + rt_idx(ix62, v_hregs_24.len, "x64gen.lxl:11119")) >= 0LL);
+      bool c63 = (bool)(*((int64_t*)v_hregs_24.data + rt_idx(ix62, v_hregs_24.len, "x64gen.lxl:11159")) >= 0LL);
       if (c63) {
         int64_t ix64 = v_j_29;
-        f589_x64_Asm_movDead(&(*p_g)->f_a, *((int64_t*)v_hregs_24.data + rt_idx(ix64, v_hregs_24.len, "x64gen.lxl:11120")), 0LL);
+        f589_x64_Asm_movDead(&(*p_g)->f_a, *((int64_t*)v_hregs_24.data + rt_idx(ix64, v_hregs_24.len, "x64gen.lxl:11160")), 0LL);
         int64_t ap65 = 3LL;
         *(int64_t*)rt_arr_push(&v_tmp_22, 8ULL) = ap65;
         continue;
       }
     }
     int64_t ix66 = v_j_29;
-    int64_t ix67 = *((int64_t*)v_ps_4.data + rt_idx(ix66, v_ps_4.len, "x64gen.lxl:11125"));
-    bool b68 = (bool)(*((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix67, (*p_g)->f_preSlot.len, "x64gen.lxl:11125")) < 0LL);
+    int64_t ix67 = *((int64_t*)v_ps_4.data + rt_idx(ix66, v_ps_4.len, "x64gen.lxl:11165"));
+    bool b68 = (bool)(*((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix67, (*p_g)->f_preSlot.len, "x64gen.lxl:11165")) < 0LL);
     if (b68) {
       int64_t ix69 = v_j_29;
-      int64_t ix70 = *((int64_t*)v_ps_4.data + rt_idx(ix69, v_ps_4.len, "x64gen.lxl:11125"));
-      b68 = (bool)(*((int64_t*)(*p_g)->f_reg.data + rt_idx(ix70, (*p_g)->f_reg.len, "x64gen.lxl:11125")) < 0LL);
+      int64_t ix70 = *((int64_t*)v_ps_4.data + rt_idx(ix69, v_ps_4.len, "x64gen.lxl:11165"));
+      b68 = (bool)(*((int64_t*)(*p_g)->f_reg.data + rt_idx(ix70, (*p_g)->f_reg.len, "x64gen.lxl:11165")) < 0LL);
     }
     bool b71 = b68;
     if (b71) {
       int64_t ix72 = v_j_29;
-      int64_t ix73 = *((int64_t*)v_ps_4.data + rt_idx(ix72, v_ps_4.len, "x64gen.lxl:11125"));
-      b71 = (bool)(*((int64_t*)(*p_g)->f_freg.data + rt_idx(ix73, (*p_g)->f_freg.len, "x64gen.lxl:11125")) < 0LL);
+      int64_t ix73 = *((int64_t*)v_ps_4.data + rt_idx(ix72, v_ps_4.len, "x64gen.lxl:11165"));
+      b71 = (bool)(*((int64_t*)(*p_g)->f_freg.data + rt_idx(ix73, (*p_g)->f_freg.len, "x64gen.lxl:11165")) < 0LL);
     }
     int64_t ifx74;
     if (b71) {
       int64_t ix75 = v_j_29;
-      int64_t ix76 = *((int64_t*)v_ps_4.data + rt_idx(ix75, v_ps_4.len, "x64gen.lxl:11126"));
-      ifx74 = *((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix76, (*p_g)->f_preSlot.len, "x64gen.lxl:11126"));
+      int64_t ix76 = *((int64_t*)v_ps_4.data + rt_idx(ix75, v_ps_4.len, "x64gen.lxl:11166"));
+      ifx74 = *((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix76, (*p_g)->f_preSlot.len, "x64gen.lxl:11166"));
     } else {
       int64_t t77 = f344_x64gen_Gen_tempFor(p_g, v_t_34);
       ifx74 = t77;
@@ -58711,59 +58711,59 @@ static void f681_x64gen_Gen_inlineArgs(struct S44_x64gen_Gen**p_g, int64_t p_f, 
     int64_t ap81 = v_s_78;
     *(int64_t*)rt_arr_push(&v_tmp_22, 8ULL) = ap81;
   }
-  int64_t v_k_82 = rt_sub_int(v_nargs_11, 1LL, "x64gen.lxl:11133");
+  int64_t v_k_82 = rt_sub_int(v_nargs_11, 1LL, "x64gen.lxl:11173");
   while (1) {
     bool c83 = (bool)(v_k_82 >= 0LL);
     if (!c83) {
       break;
     }
     int64_t ix84 = v_k_82;
-    bool c85 = (bool)(*((int64_t*)v_hregs_24.data + rt_idx(ix84, v_hregs_24.len, "x64gen.lxl:11135")) >= 0LL);
+    bool c85 = (bool)(*((int64_t*)v_hregs_24.data + rt_idx(ix84, v_hregs_24.len, "x64gen.lxl:11175")) >= 0LL);
     if (c85) {
-      int64_t t86 = *(int64_t*)rt_arr_pop(&(*p_g)->f_held, 8ULL, "x64gen.lxl:11135");
+      int64_t t86 = *(int64_t*)rt_arr_pop(&(*p_g)->f_held, 8ULL, "x64gen.lxl:11175");
     }
-    v_k_82 = rt_sub_int(v_k_82, 1LL, "x64gen.lxl:11136");
+    v_k_82 = rt_sub_int(v_k_82, 1LL, "x64gen.lxl:11176");
   }
   int64_t end87 = v_nargs_11;
   for (int64_t v_j_88 = 0LL; v_j_88 < end87; v_j_88++) {
     int64_t ix89 = v_j_88;
-    int64_t v_p_90 = *((int64_t*)v_ps_4.data + rt_idx(ix89, v_ps_4.len, "x64gen.lxl:11139"));
+    int64_t v_p_90 = *((int64_t*)v_ps_4.data + rt_idx(ix89, v_ps_4.len, "x64gen.lxl:11179"));
     int64_t ix91 = v_p_90;
-    int64_t v_t_92 = ((struct S39_ir_Local*)(*p_g)->f_u->f_locals.data + rt_idx(ix91, (*p_g)->f_u->f_locals.len, "x64gen.lxl:11140"))->f_ty;
+    int64_t v_t_92 = ((struct S39_ir_Local*)(*p_g)->f_u->f_locals.data + rt_idx(ix91, (*p_g)->f_u->f_locals.len, "x64gen.lxl:11180"))->f_ty;
     int64_t ix93 = v_j_88;
-    bool b94 = (bool)(*((int64_t*)v_tmp_22.data + rt_idx(ix93, v_tmp_22.len, "x64gen.lxl:11141")) == 1LL);
+    bool b94 = (bool)(*((int64_t*)v_tmp_22.data + rt_idx(ix93, v_tmp_22.len, "x64gen.lxl:11181")) == 1LL);
     if (!b94) {
       int64_t ix95 = v_j_88;
-      b94 = (bool)(*((int64_t*)v_tmp_22.data + rt_idx(ix95, v_tmp_22.len, "x64gen.lxl:11141")) == 4LL);
+      b94 = (bool)(*((int64_t*)v_tmp_22.data + rt_idx(ix95, v_tmp_22.len, "x64gen.lxl:11181")) == 4LL);
     }
     bool c96 = b94;
     if (c96) {
       int64_t ix97 = v_p_90;
-      bool c98 = (bool)(*((int64_t*)(*p_g)->f_reg.data + rt_idx(ix97, (*p_g)->f_reg.len, "x64gen.lxl:11142")) >= 0LL);
+      bool c98 = (bool)(*((int64_t*)(*p_g)->f_reg.data + rt_idx(ix97, (*p_g)->f_reg.len, "x64gen.lxl:11182")) >= 0LL);
       if (c98) {
         int64_t ix99 = v_p_90;
-        f589_x64_Asm_movDead(&(*p_g)->f_a, *((int64_t*)(*p_g)->f_reg.data + rt_idx(ix99, (*p_g)->f_reg.len, "x64gen.lxl:11143")), 0LL);
+        f589_x64_Asm_movDead(&(*p_g)->f_a, *((int64_t*)(*p_g)->f_reg.data + rt_idx(ix99, (*p_g)->f_reg.len, "x64gen.lxl:11183")), 0LL);
       } else {
         int64_t ix100 = v_p_90;
-        bool c101 = (bool)(*((int64_t*)(*p_g)->f_freg.data + rt_idx(ix100, (*p_g)->f_freg.len, "x64gen.lxl:11144")) >= 0LL);
+        bool c101 = (bool)(*((int64_t*)(*p_g)->f_freg.data + rt_idx(ix100, (*p_g)->f_freg.len, "x64gen.lxl:11184")) >= 0LL);
         if (c101) {
           int64_t ix102 = v_p_90;
-          f490_x64_Asm_vmovapd(&(*p_g)->f_a, *((int64_t*)(*p_g)->f_freg.data + rt_idx(ix102, (*p_g)->f_freg.len, "x64gen.lxl:11145")), 0LL);
+          f490_x64_Asm_vmovapd(&(*p_g)->f_a, *((int64_t*)(*p_g)->f_freg.data + rt_idx(ix102, (*p_g)->f_freg.len, "x64gen.lxl:11185")), 0LL);
         } else {
           int64_t ix103 = v_p_90;
           int64_t ifx104;
-          if (*((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix103, (*p_g)->f_preSlot.len, "x64gen.lxl:11147")) < 0LL) {
+          if (*((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix103, (*p_g)->f_preSlot.len, "x64gen.lxl:11187")) < 0LL) {
             int64_t ix105 = v_p_90;
-            ifx104 = *((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix105, (*p_g)->f_preSlot.len, "x64gen.lxl:11147"));
+            ifx104 = *((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix105, (*p_g)->f_preSlot.len, "x64gen.lxl:11187"));
           } else {
             int64_t t106 = f344_x64gen_Gen_tempFor(p_g, v_t_92);
             ifx104 = t106;
           }
           int64_t ix107 = v_p_90;
-          *((int64_t*)(*p_g)->f_slots.data + rt_idx(ix107, (*p_g)->f_slots.len, "x64gen.lxl:11147")) = ifx104;
+          *((int64_t*)(*p_g)->f_slots.data + rt_idx(ix107, (*p_g)->f_slots.len, "x64gen.lxl:11187")) = ifx104;
           int64_t t108 = v_t_92;
           int64_t ix109 = v_p_90;
-          struct S7_x64_Mem t110 = f341_x64gen_rbp(*((int64_t*)(*p_g)->f_slots.data + rt_idx(ix109, (*p_g)->f_slots.len, "x64gen.lxl:11148")));
+          struct S7_x64_Mem t110 = f341_x64gen_rbp(*((int64_t*)(*p_g)->f_slots.data + rt_idx(ix109, (*p_g)->f_slots.len, "x64gen.lxl:11188")));
           f618_x64gen_Gen_storeT(p_g, t108, t110);
         }
       }
@@ -58772,65 +58772,65 @@ static void f681_x64gen_Gen_inlineArgs(struct S44_x64gen_Gen**p_g, int64_t p_f, 
   int64_t end111 = v_nargs_11;
   for (int64_t v_j_112 = 0LL; v_j_112 < end111; v_j_112++) {
     int64_t ix113 = v_j_112;
-    int64_t v_p_114 = *((int64_t*)v_ps_4.data + rt_idx(ix113, v_ps_4.len, "x64gen.lxl:11153"));
+    int64_t v_p_114 = *((int64_t*)v_ps_4.data + rt_idx(ix113, v_ps_4.len, "x64gen.lxl:11193"));
     int64_t ix115 = v_p_114;
-    int64_t v_t_116 = ((struct S39_ir_Local*)(*p_g)->f_u->f_locals.data + rt_idx(ix115, (*p_g)->f_u->f_locals.len, "x64gen.lxl:11154"))->f_ty;
+    int64_t v_t_116 = ((struct S39_ir_Local*)(*p_g)->f_u->f_locals.data + rt_idx(ix115, (*p_g)->f_u->f_locals.len, "x64gen.lxl:11194"))->f_ty;
     int64_t ix117 = v_j_112;
-    bool c118 = (bool)(*((int64_t*)v_tmp_22.data + rt_idx(ix117, v_tmp_22.len, "x64gen.lxl:11155")) < 0LL);
+    bool c118 = (bool)(*((int64_t*)v_tmp_22.data + rt_idx(ix117, v_tmp_22.len, "x64gen.lxl:11195")) < 0LL);
     if (c118) {
       int64_t ix119 = v_p_114;
-      bool c120 = (bool)(*((int64_t*)(*p_g)->f_reg.data + rt_idx(ix119, (*p_g)->f_reg.len, "x64gen.lxl:11156")) >= 0LL);
+      bool c120 = (bool)(*((int64_t*)(*p_g)->f_reg.data + rt_idx(ix119, (*p_g)->f_reg.len, "x64gen.lxl:11196")) >= 0LL);
       if (c120) {
         int64_t t121 = v_t_116;
         int64_t ix122 = v_p_114;
-        int64_t t123 = *((int64_t*)(*p_g)->f_reg.data + rt_idx(ix122, (*p_g)->f_reg.len, "x64gen.lxl:11157"));
+        int64_t t123 = *((int64_t*)(*p_g)->f_reg.data + rt_idx(ix122, (*p_g)->f_reg.len, "x64gen.lxl:11197"));
         int64_t ix124 = v_j_112;
-        struct S7_x64_Mem t125 = f341_x64gen_rbp(*((int64_t*)v_tmp_22.data + rt_idx(ix124, v_tmp_22.len, "x64gen.lxl:11157")));
+        struct S7_x64_Mem t125 = f341_x64gen_rbp(*((int64_t*)v_tmp_22.data + rt_idx(ix124, v_tmp_22.len, "x64gen.lxl:11197")));
         f346_x64gen_Gen_loadInt(p_g, t121, t123, t125);
       } else {
         int64_t ix126 = v_p_114;
-        bool c127 = (bool)(*((int64_t*)(*p_g)->f_freg.data + rt_idx(ix126, (*p_g)->f_freg.len, "x64gen.lxl:11158")) >= 0LL);
+        bool c127 = (bool)(*((int64_t*)(*p_g)->f_freg.data + rt_idx(ix126, (*p_g)->f_freg.len, "x64gen.lxl:11198")) >= 0LL);
         if (c127) {
           int64_t ix128 = v_p_114;
-          int64_t t129 = *((int64_t*)(*p_g)->f_freg.data + rt_idx(ix128, (*p_g)->f_freg.len, "x64gen.lxl:11159"));
+          int64_t t129 = *((int64_t*)(*p_g)->f_freg.data + rt_idx(ix128, (*p_g)->f_freg.len, "x64gen.lxl:11199"));
           int64_t ix130 = v_j_112;
-          struct S7_x64_Mem t131 = f341_x64gen_rbp(*((int64_t*)v_tmp_22.data + rt_idx(ix130, v_tmp_22.len, "x64gen.lxl:11159")));
+          struct S7_x64_Mem t131 = f341_x64gen_rbp(*((int64_t*)v_tmp_22.data + rt_idx(ix130, v_tmp_22.len, "x64gen.lxl:11199")));
           f442_x64_Asm_vmovsdLoad(&(*p_g)->f_a, t129, t131);
         } else {
           int64_t ix132 = v_j_112;
-          int64_t t133 = *((int64_t*)v_tmp_22.data + rt_idx(ix132, v_tmp_22.len, "x64gen.lxl:11161"));
+          int64_t t133 = *((int64_t*)v_tmp_22.data + rt_idx(ix132, v_tmp_22.len, "x64gen.lxl:11201"));
           int64_t ix134 = v_p_114;
-          *((int64_t*)(*p_g)->f_slots.data + rt_idx(ix134, (*p_g)->f_slots.len, "x64gen.lxl:11161")) = t133;
+          *((int64_t*)(*p_g)->f_slots.data + rt_idx(ix134, (*p_g)->f_slots.len, "x64gen.lxl:11201")) = t133;
         }
       }
     } else {
       int64_t ix135 = v_j_112;
-      bool c136 = (bool)(*((int64_t*)v_tmp_22.data + rt_idx(ix135, v_tmp_22.len, "x64gen.lxl:11163")) == 3LL);
+      bool c136 = (bool)(*((int64_t*)v_tmp_22.data + rt_idx(ix135, v_tmp_22.len, "x64gen.lxl:11203")) == 3LL);
       if (c136) {
         int64_t ix137 = v_p_114;
-        bool c138 = (bool)(*((int64_t*)(*p_g)->f_reg.data + rt_idx(ix137, (*p_g)->f_reg.len, "x64gen.lxl:11164")) >= 0LL);
+        bool c138 = (bool)(*((int64_t*)(*p_g)->f_reg.data + rt_idx(ix137, (*p_g)->f_reg.len, "x64gen.lxl:11204")) >= 0LL);
         if (c138) {
           int64_t ix139 = v_p_114;
-          int64_t t140 = *((int64_t*)(*p_g)->f_reg.data + rt_idx(ix139, (*p_g)->f_reg.len, "x64gen.lxl:11165"));
+          int64_t t140 = *((int64_t*)(*p_g)->f_reg.data + rt_idx(ix139, (*p_g)->f_reg.len, "x64gen.lxl:11205"));
           int64_t ix141 = v_j_112;
-          f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, t140, *((int64_t*)v_hregs_24.data + rt_idx(ix141, v_hregs_24.len, "x64gen.lxl:11165")));
+          f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, t140, *((int64_t*)v_hregs_24.data + rt_idx(ix141, v_hregs_24.len, "x64gen.lxl:11205")));
         } else {
           int64_t ix142 = v_p_114;
           int64_t ifx143;
-          if (*((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix142, (*p_g)->f_preSlot.len, "x64gen.lxl:11167")) < 0LL) {
+          if (*((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix142, (*p_g)->f_preSlot.len, "x64gen.lxl:11207")) < 0LL) {
             int64_t ix144 = v_p_114;
-            ifx143 = *((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix144, (*p_g)->f_preSlot.len, "x64gen.lxl:11167"));
+            ifx143 = *((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix144, (*p_g)->f_preSlot.len, "x64gen.lxl:11207"));
           } else {
             int64_t t145 = f344_x64gen_Gen_tempFor(p_g, v_t_116);
             ifx143 = t145;
           }
           int64_t ix146 = v_p_114;
-          *((int64_t*)(*p_g)->f_slots.data + rt_idx(ix146, (*p_g)->f_slots.len, "x64gen.lxl:11167")) = ifx143;
+          *((int64_t*)(*p_g)->f_slots.data + rt_idx(ix146, (*p_g)->f_slots.len, "x64gen.lxl:11207")) = ifx143;
           int64_t ix147 = v_j_112;
-          f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 0LL, *((int64_t*)v_hregs_24.data + rt_idx(ix147, v_hregs_24.len, "x64gen.lxl:11168")));
+          f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 0LL, *((int64_t*)v_hregs_24.data + rt_idx(ix147, v_hregs_24.len, "x64gen.lxl:11208")));
           int64_t t148 = v_t_116;
           int64_t ix149 = v_p_114;
-          struct S7_x64_Mem t150 = f341_x64gen_rbp(*((int64_t*)(*p_g)->f_slots.data + rt_idx(ix149, (*p_g)->f_slots.len, "x64gen.lxl:11169")));
+          struct S7_x64_Mem t150 = f341_x64gen_rbp(*((int64_t*)(*p_g)->f_slots.data + rt_idx(ix149, (*p_g)->f_slots.len, "x64gen.lxl:11209")));
           f618_x64gen_Gen_storeT(p_g, t148, t150);
         }
       }
@@ -58839,35 +58839,35 @@ static void f681_x64gen_Gen_inlineArgs(struct S44_x64gen_Gen**p_g, int64_t p_f, 
   int64_t end151 = v_nargs_11;
   for (int64_t v_j_152 = 0LL; v_j_152 < end151; v_j_152++) {
     int64_t ix153 = v_j_152;
-    int64_t v_p_154 = *((int64_t*)v_ps_4.data + rt_idx(ix153, v_ps_4.len, "x64gen.lxl:11174"));
+    int64_t v_p_154 = *((int64_t*)v_ps_4.data + rt_idx(ix153, v_ps_4.len, "x64gen.lxl:11214"));
     int64_t ix155 = v_p_154;
-    int64_t v_t_156 = ((struct S39_ir_Local*)(*p_g)->f_u->f_locals.data + rt_idx(ix155, (*p_g)->f_u->f_locals.len, "x64gen.lxl:11175"))->f_ty;
+    int64_t v_t_156 = ((struct S39_ir_Local*)(*p_g)->f_u->f_locals.data + rt_idx(ix155, (*p_g)->f_u->f_locals.len, "x64gen.lxl:11215"))->f_ty;
     int64_t ix157 = v_j_152;
-    bool c158 = (bool)(*((int64_t*)v_tmp_22.data + rt_idx(ix157, v_tmp_22.len, "x64gen.lxl:11176")) == 0LL);
+    bool c158 = (bool)(*((int64_t*)v_tmp_22.data + rt_idx(ix157, v_tmp_22.len, "x64gen.lxl:11216")) == 0LL);
     if (c158) {
       int64_t t159 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, v_j_152);
       int64_t v_x_160 = t159;
       int64_t ix161 = v_p_154;
-      bool c162 = (bool)(*((int64_t*)(*p_g)->f_reg.data + rt_idx(ix161, (*p_g)->f_reg.len, "x64gen.lxl:11178")) >= 0LL);
+      bool c162 = (bool)(*((int64_t*)(*p_g)->f_reg.data + rt_idx(ix161, (*p_g)->f_reg.len, "x64gen.lxl:11218")) >= 0LL);
       if (c162) {
         int64_t ix163 = v_p_154;
-        f580_x64gen_Gen_genInto(p_g, v_x_160, *((int64_t*)(*p_g)->f_reg.data + rt_idx(ix163, (*p_g)->f_reg.len, "x64gen.lxl:11179")));
+        f580_x64gen_Gen_genInto(p_g, v_x_160, *((int64_t*)(*p_g)->f_reg.data + rt_idx(ix163, (*p_g)->f_reg.len, "x64gen.lxl:11219")));
       } else {
         int64_t ix164 = v_p_154;
         int64_t ifx165;
-        if (*((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix164, (*p_g)->f_preSlot.len, "x64gen.lxl:11181")) < 0LL) {
+        if (*((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix164, (*p_g)->f_preSlot.len, "x64gen.lxl:11221")) < 0LL) {
           int64_t ix166 = v_p_154;
-          ifx165 = *((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix166, (*p_g)->f_preSlot.len, "x64gen.lxl:11181"));
+          ifx165 = *((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix166, (*p_g)->f_preSlot.len, "x64gen.lxl:11221"));
         } else {
           int64_t t167 = f344_x64gen_Gen_tempFor(p_g, v_t_156);
           ifx165 = t167;
         }
         int64_t ix168 = v_p_154;
-        *((int64_t*)(*p_g)->f_slots.data + rt_idx(ix168, (*p_g)->f_slots.len, "x64gen.lxl:11181")) = ifx165;
+        *((int64_t*)(*p_g)->f_slots.data + rt_idx(ix168, (*p_g)->f_slots.len, "x64gen.lxl:11221")) = ifx165;
         f580_x64gen_Gen_genInto(p_g, v_x_160, 0LL);
         int64_t t169 = f206_x64gen_Gen_size(*p_g, v_t_156);
         int64_t ix170 = v_p_154;
-        struct S7_x64_Mem t171 = f341_x64gen_rbp(*((int64_t*)(*p_g)->f_slots.data + rt_idx(ix170, (*p_g)->f_slots.len, "x64gen.lxl:11183")));
+        struct S7_x64_Mem t171 = f341_x64gen_rbp(*((int64_t*)(*p_g)->f_slots.data + rt_idx(ix170, (*p_g)->f_slots.len, "x64gen.lxl:11223")));
         f342_x64_Asm_store(&(*p_g)->f_a, t169, t171, 0LL);
       }
     }
@@ -58878,7 +58878,7 @@ static void f681_x64gen_Gen_inlineArgs(struct S44_x64gen_Gen**p_g, int64_t p_f, 
 }
 static bool f685_x64gen_Gen_inlineDirect(struct S44_x64gen_Gen*p_g, int64_t p_x, int64_t p_p) {
   int64_t ix1 = p_p;
-  int64_t v_t_2 = ((struct S39_ir_Local*)p_g->f_u->f_locals.data + rt_idx(ix1, p_g->f_u->f_locals.len, "x64gen.lxl:11329"))->f_ty;
+  int64_t v_t_2 = ((struct S39_ir_Local*)p_g->f_u->f_locals.data + rt_idx(ix1, p_g->f_u->f_locals.len, "x64gen.lxl:11369"))->f_ty;
   bool t3 = f579_x64gen_Gen_simple(p_g, p_x);
   bool b4 = t3;
   if (b4) {
@@ -58888,7 +58888,7 @@ static bool f685_x64gen_Gen_inlineDirect(struct S44_x64gen_Gen*p_g, int64_t p_x,
   bool b6 = b4;
   if (b6) {
     int64_t ix7 = p_x;
-    bool t8 = f571_x64gen_Gen_normAs(p_g, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix7, p_g->f_u->f_nodes.len, "x64gen.lxl:11330"))->f_ty, v_t_2);
+    bool t8 = f571_x64gen_Gen_normAs(p_g, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix7, p_g->f_u->f_nodes.len, "x64gen.lxl:11370"))->f_ty, v_t_2);
     b6 = t8;
   }
   bool r9 = b6;
@@ -58898,17 +58898,17 @@ static lxl_arr f680_x64gen_Gen_aliases(struct S44_x64gen_Gen**p_g, int64_t p_f, 
   lxl_arr a1 = rt_arr_new(0LL, 8ULL);
   lxl_arr v_out_2 = a1;
   int64_t ix3 = p_e;
-  int64_t v_args_4 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix3, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11239"))->f_b;
+  int64_t v_args_4 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix3, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11279"))->f_b;
   int64_t ix5 = p_f;
-  int64_t v_body_6 = (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix5, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11240")))->f_body;
+  int64_t v_body_6 = (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix5, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11280")))->f_body;
   int64_t ix7 = p_f;
-  int64_t end8 = (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix7, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11241")))->f_params.len;
+  int64_t end8 = (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix7, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11281")))->f_params.len;
   for (int64_t v_j_9 = 0LL; v_j_9 < end8; v_j_9++) {
     int64_t ix10 = p_f;
     int64_t ix11 = v_j_9;
-    int64_t v_p_12 = *((int64_t*)(*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix10, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11242")))->f_params.data + rt_idx(ix11, (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix10, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11242")))->f_params.len, "x64gen.lxl:11242"));
+    int64_t v_p_12 = *((int64_t*)(*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix10, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11282")))->f_params.data + rt_idx(ix11, (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix10, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11282")))->f_params.len, "x64gen.lxl:11282"));
     int64_t ix13 = v_p_12;
-    int64_t v_pt_14 = ((struct S39_ir_Local*)(*p_g)->f_u->f_locals.data + rt_idx(ix13, (*p_g)->f_u->f_locals.len, "x64gen.lxl:11243"))->f_ty;
+    int64_t v_pt_14 = ((struct S39_ir_Local*)(*p_g)->f_u->f_locals.data + rt_idx(ix13, (*p_g)->f_u->f_locals.len, "x64gen.lxl:11283"))->f_ty;
     int64_t t15 = f92_ir_Ir_listAt((*p_g)->f_u, v_args_4, v_j_9);
     int64_t v_x_16 = t15;
     int64_t v_l_17 = -1LL;
@@ -58921,18 +58921,18 @@ static lxl_arr f680_x64gen_Gen_aliases(struct S44_x64gen_Gen**p_g, int64_t p_f, 
     bool b21 = b19;
     if (b21) {
       int64_t ix22 = v_x_16;
-      int64_t t23 = f96_ir_Ir_nk((*p_g)->f_u, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix22, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11246"))->f_a);
+      int64_t t23 = f96_ir_Ir_nk((*p_g)->f_u, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix22, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11286"))->f_a);
       b21 = (bool)(t23 == 4LL);
     }
     bool c24 = b21;
     if (c24) {
       int64_t ix25 = v_x_16;
-      int64_t ix26 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix25, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11247"))->f_a;
-      v_l_17 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix26, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11247"))->f_a;
+      int64_t ix26 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix25, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11287"))->f_a;
+      v_l_17 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix26, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11287"))->f_a;
       int64_t ix27 = v_l_17;
-      int64_t t28 = ((struct S39_ir_Local*)(*p_g)->f_u->f_locals.data + rt_idx(ix27, (*p_g)->f_u->f_locals.len, "x64gen.lxl:11248"))->f_ty;
+      int64_t t28 = ((struct S39_ir_Local*)(*p_g)->f_u->f_locals.data + rt_idx(ix27, (*p_g)->f_u->f_locals.len, "x64gen.lxl:11288"))->f_ty;
       int64_t ix29 = v_pt_14;
-      bool b30 = (bool)(t28 != ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix29, (*p_g)->f_u->f_tys.len, "x64gen.lxl:11248"))->f_base);
+      bool b30 = (bool)(t28 != ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix29, (*p_g)->f_u->f_tys.len, "x64gen.lxl:11288"))->f_base);
       if (!b30) {
         int64_t t31 = f638_x64gen_Gen_walk(p_g, v_body_6, 1LL, v_p_12, -1LL);
         b30 = (bool)(t31 > 0LL);
@@ -58963,12 +58963,12 @@ static lxl_arr f680_x64gen_Gen_aliases(struct S44_x64gen_Gen**p_g, int64_t p_f, 
 }
 static int64_t f679_x64gen_Gen_onlyReturn(struct S44_x64gen_Gen*p_g, int64_t p_f) {
   int64_t ix1 = p_f;
-  int64_t v_body_2 = (*((struct S32_ir_Func**)p_g->f_u->f_funcs.data + rt_idx(ix1, p_g->f_u->f_funcs.len, "x64gen.lxl:11319")))->f_body;
+  int64_t v_body_2 = (*((struct S32_ir_Func**)p_g->f_u->f_funcs.data + rt_idx(ix1, p_g->f_u->f_funcs.len, "x64gen.lxl:11359")))->f_body;
   int64_t t3 = f96_ir_Ir_nk(p_g->f_u, v_body_2);
   bool b4 = (bool)(t3 != 48LL);
   if (!b4) {
     int64_t ix5 = v_body_2;
-    int64_t t6 = f91_ir_Ir_listLen(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix5, p_g->f_u->f_nodes.len, "x64gen.lxl:11320"))->f_a);
+    int64_t t6 = f91_ir_Ir_listLen(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix5, p_g->f_u->f_nodes.len, "x64gen.lxl:11360"))->f_a);
     b4 = (bool)(t6 != 1LL);
   }
   bool c7 = b4;
@@ -58977,7 +58977,7 @@ static int64_t f679_x64gen_Gen_onlyReturn(struct S44_x64gen_Gen*p_g, int64_t p_f
     return r8;
   }
   int64_t ix9 = v_body_2;
-  int64_t t10 = f92_ir_Ir_listAt(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix9, p_g->f_u->f_nodes.len, "x64gen.lxl:11321"))->f_a, 0LL);
+  int64_t t10 = f92_ir_Ir_listAt(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix9, p_g->f_u->f_nodes.len, "x64gen.lxl:11361"))->f_a, 0LL);
   int64_t v_s_11 = t10;
   int64_t t12 = f96_ir_Ir_nk(p_g->f_u, v_s_11);
   bool c13 = (bool)(t12 != 47LL);
@@ -58986,17 +58986,17 @@ static int64_t f679_x64gen_Gen_onlyReturn(struct S44_x64gen_Gen*p_g, int64_t p_f
     return r14;
   }
   int64_t ix15 = v_s_11;
-  int64_t r16 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix15, p_g->f_u->f_nodes.len, "x64gen.lxl:11323"))->f_a;
+  int64_t r16 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix15, p_g->f_u->f_nodes.len, "x64gen.lxl:11363"))->f_a;
   return r16;
 }
 static int64_t f678_x64gen_Gen_inlineTarget(struct S44_x64gen_Gen**p_g, int64_t p_e, bool p_inScan, int64_t p_loops) {
   int64_t ix1 = p_e;
-  int64_t v_c_2 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11005"))->f_a;
+  int64_t v_c_2 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11045"))->f_a;
   int64_t t3 = f96_ir_Ir_nk((*p_g)->f_u, v_c_2);
   bool b4 = (bool)(t3 != 11LL);
   if (!b4) {
     int64_t ix5 = v_c_2;
-    int64_t t6 = f96_ir_Ir_nk((*p_g)->f_u, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix5, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11006"))->f_a);
+    int64_t t6 = f96_ir_Ir_nk((*p_g)->f_u, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix5, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11046"))->f_a);
     b4 = (bool)(t6 != 6LL);
   }
   bool c7 = b4;
@@ -59005,8 +59005,8 @@ static int64_t f678_x64gen_Gen_inlineTarget(struct S44_x64gen_Gen**p_g, int64_t 
     return r8;
   }
   int64_t ix9 = v_c_2;
-  int64_t ix10 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix9, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11007"))->f_a;
-  int64_t v_f_11 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix10, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11007"))->f_a;
+  int64_t ix10 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix9, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11047"))->f_a;
+  int64_t v_f_11 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix10, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11047"))->f_a;
   bool b12 = (bool)(v_f_11 == (*p_g)->f_curFunc);
   if (!b12) {
     bool t13 = f686_x64gen_Gen_inlinable(p_g, v_f_11);
@@ -59020,7 +59020,7 @@ static int64_t f678_x64gen_Gen_inlineTarget(struct S44_x64gen_Gen**p_g, int64_t 
   bool b16 = (bool)(p_loops == 0LL);
   if (b16) {
     int64_t ix17 = v_f_11;
-    b16 = (bool)(*((int64_t*)(*p_g)->f_inl.data + rt_idx(ix17, (*p_g)->f_inl.len, "x64gen.lxl:11009")) > 16LL);
+    b16 = (bool)(*((int64_t*)(*p_g)->f_inl.data + rt_idx(ix17, (*p_g)->f_inl.len, "x64gen.lxl:11049")) > 16LL);
   }
   bool c18 = b16;
   if (c18) {
@@ -59038,10 +59038,10 @@ static int64_t f678_x64gen_Gen_inlineTarget(struct S44_x64gen_Gen**p_g, int64_t 
     int64_t ifx26;
     if (p_inScan) {
       int64_t ix27 = v_i_25;
-      ifx26 = *((int64_t*)(*p_g)->f_scanStack.data + rt_idx(ix27, (*p_g)->f_scanStack.len, "x64gen.lxl:11013"));
+      ifx26 = *((int64_t*)(*p_g)->f_scanStack.data + rt_idx(ix27, (*p_g)->f_scanStack.len, "x64gen.lxl:11053"));
     } else {
       int64_t ix28 = v_i_25;
-      ifx26 = *((int64_t*)(*p_g)->f_inlStack.data + rt_idx(ix28, (*p_g)->f_inlStack.len, "x64gen.lxl:11013"));
+      ifx26 = *((int64_t*)(*p_g)->f_inlStack.data + rt_idx(ix28, (*p_g)->f_inlStack.len, "x64gen.lxl:11053"));
     }
     bool c29 = (bool)(ifx26 == v_f_11);
     if (c29) {
@@ -59054,25 +59054,25 @@ static int64_t f678_x64gen_Gen_inlineTarget(struct S44_x64gen_Gen**p_g, int64_t 
 }
 static bool f686_x64gen_Gen_inlinable(struct S44_x64gen_Gen**p_g, int64_t p_f) {
   int64_t ix1 = p_f;
-  bool c2 = (bool)(*((int64_t*)(*p_g)->f_inl.data + rt_idx(ix1, (*p_g)->f_inl.len, "x64gen.lxl:11021")) >= 0LL);
+  bool c2 = (bool)(*((int64_t*)(*p_g)->f_inl.data + rt_idx(ix1, (*p_g)->f_inl.len, "x64gen.lxl:11061")) >= 0LL);
   if (c2) {
     int64_t ix3 = p_f;
-    bool r4 = (bool)(*((int64_t*)(*p_g)->f_inl.data + rt_idx(ix3, (*p_g)->f_inl.len, "x64gen.lxl:11021")) <= 40LL);
+    bool r4 = (bool)(*((int64_t*)(*p_g)->f_inl.data + rt_idx(ix3, (*p_g)->f_inl.len, "x64gen.lxl:11061")) <= 40LL);
     return r4;
   }
-  int64_t t5 = rt_add_int(40LL, 1LL, "x64gen.lxl:11022");
+  int64_t t5 = rt_add_int(40LL, 1LL, "x64gen.lxl:11062");
   int64_t ix6 = p_f;
-  *((int64_t*)(*p_g)->f_inl.data + rt_idx(ix6, (*p_g)->f_inl.len, "x64gen.lxl:11022")) = t5;
+  *((int64_t*)(*p_g)->f_inl.data + rt_idx(ix6, (*p_g)->f_inl.len, "x64gen.lxl:11062")) = t5;
   int64_t ix7 = p_f;
-  bool b8 = (bool)((*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix7, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11023")))->f_body < 0LL);
+  bool b8 = (bool)((*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix7, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11063")))->f_body < 0LL);
   if (!b8) {
     int64_t ix9 = p_f;
-    b8 = (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix9, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11023")))->f_isExtern;
+    b8 = (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix9, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11063")))->f_isExtern;
   }
   bool b10 = b8;
   if (!b10) {
     int64_t ix11 = p_f;
-    b10 = rt_str_eq((*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix11, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11023")))->f_name, sl8911);
+    b10 = rt_str_eq((*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix11, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11063")))->f_name, sl8911);
   }
   bool b12 = b10;
   if (!b12) {
@@ -59085,8 +59085,8 @@ static bool f686_x64gen_Gen_inlinable(struct S44_x64gen_Gen**p_g, int64_t p_f) {
     return r15;
   }
   int64_t ix16 = p_f;
-  int64_t ix17 = (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix16, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11024")))->f_ty;
-  int64_t v_rt_18 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix17, (*p_g)->f_u->f_tys.len, "x64gen.lxl:11024"))->f_base;
+  int64_t ix17 = (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix16, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11064")))->f_ty;
+  int64_t v_rt_18 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix17, (*p_g)->f_u->f_tys.len, "x64gen.lxl:11064"))->f_base;
   int64_t t19 = f227_x64gen_Gen_tk(*p_g, v_rt_18);
   bool b20 = (bool)(t19 != 0LL);
   if (b20) {
@@ -59104,11 +59104,11 @@ static bool f686_x64gen_Gen_inlinable(struct S44_x64gen_Gen**p_g, int64_t p_f) {
     return r25;
   }
   int64_t ix26 = p_f;
-  lxl_slice ap27 = rt_as_slice(&(*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix26, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11026")))->f_params);
+  lxl_slice ap27 = rt_as_slice(&(*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix26, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11066")))->f_params);
   for (int64_t i28 = 0LL; i28 < ap27.len; i28++) {
     int64_t v_p_29 = *((int64_t*)ap27.data + i28);
     int64_t ix30 = v_p_29;
-    int64_t v_t_31 = ((struct S39_ir_Local*)(*p_g)->f_u->f_locals.data + rt_idx(ix30, (*p_g)->f_u->f_locals.len, "x64gen.lxl:11027"))->f_ty;
+    int64_t v_t_31 = ((struct S39_ir_Local*)(*p_g)->f_u->f_locals.data + rt_idx(ix30, (*p_g)->f_u->f_locals.len, "x64gen.lxl:11067"))->f_ty;
     bool t32 = f572_ir_Ir_isScalar((*p_g)->f_u, v_t_31);
     bool b33 = (bool)!t32;
     if (!b33) {
@@ -59123,15 +59123,15 @@ static bool f686_x64gen_Gen_inlinable(struct S44_x64gen_Gen**p_g, int64_t p_f) {
   }
   int64_t v_budget_37 = 40LL;
   int64_t ix38 = p_f;
-  bool t39 = f687_x64gen_Gen_small(*p_g, (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix38, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11031")))->f_body, &v_budget_37);
+  bool t39 = f687_x64gen_Gen_small(*p_g, (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix38, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11071")))->f_body, &v_budget_37);
   bool c40 = (bool)!t39;
   if (c40) {
     bool r41 = (bool)0LL;
     return r41;
   }
-  int64_t t42 = rt_sub_int(40LL, v_budget_37, "x64gen.lxl:11032");
+  int64_t t42 = rt_sub_int(40LL, v_budget_37, "x64gen.lxl:11072");
   int64_t ix43 = p_f;
-  *((int64_t*)(*p_g)->f_inl.data + rt_idx(ix43, (*p_g)->f_inl.len, "x64gen.lxl:11032")) = t42;
+  *((int64_t*)(*p_g)->f_inl.data + rt_idx(ix43, (*p_g)->f_inl.len, "x64gen.lxl:11072")) = t42;
   bool r44 = (bool)1LL;
   return r44;
 }
@@ -59141,14 +59141,14 @@ static bool f687_x64gen_Gen_small(struct S44_x64gen_Gen*p_g, int64_t p_x, int64_
     bool r2 = (bool)1LL;
     return r2;
   }
-  *p_budget = rt_sub_int(*p_budget, 1LL, "x64gen.lxl:11039");
+  *p_budget = rt_sub_int(*p_budget, 1LL, "x64gen.lxl:11079");
   bool c3 = (bool)(*p_budget < 0LL);
   if (c3) {
     bool r4 = (bool)0LL;
     return r4;
   }
   int64_t ix5 = p_x;
-  struct S33_ir_Node v_n_6 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix5, p_g->f_u->f_nodes.len, "x64gen.lxl:11041"));
+  struct S33_ir_Node v_n_6 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix5, p_g->f_u->f_nodes.len, "x64gen.lxl:11081"));
   int64_t v_k_7 = v_n_6.f_k;
   bool b8 = (bool)(v_k_7 == 1LL);
   if (!b8) {
@@ -59528,9 +59528,9 @@ static bool f690_x64gen_Gen_sameTree(struct S44_x64gen_Gen*p_g, int64_t p_x, int
     return r3;
   }
   int64_t ix4 = p_x;
-  struct S33_ir_Node v_a_5 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix4, p_g->f_u->f_nodes.len, "x64gen.lxl:9317"));
+  struct S33_ir_Node v_a_5 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix4, p_g->f_u->f_nodes.len, "x64gen.lxl:9357"));
   int64_t ix6 = p_y;
-  struct S33_ir_Node v_b_7 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix6, p_g->f_u->f_nodes.len, "x64gen.lxl:9318"));
+  struct S33_ir_Node v_b_7 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix6, p_g->f_u->f_nodes.len, "x64gen.lxl:9358"));
   bool b8 = (bool)(v_a_5.f_k != v_b_7.f_k);
   if (!b8) {
     b8 = (bool)(v_a_5.f_ty != v_b_7.f_ty);
@@ -59547,14 +59547,14 @@ static bool f690_x64gen_Gen_sameTree(struct S44_x64gen_Gen*p_g, int64_t p_x, int
   bool c12 = (bool)(v_a_5.f_k == 3LL);
   if (c12) {
     int64_t ix13 = v_a_5.f_v;
-    (void)*((lxl_str*)p_g->f_u->f_strs.data + rt_idx(ix13, p_g->f_u->f_strs.len, "x64gen.lxl:9320"));
+    (void)*((lxl_str*)p_g->f_u->f_strs.data + rt_idx(ix13, p_g->f_u->f_strs.len, "x64gen.lxl:9360"));
     int64_t ix14 = v_b_7.f_v;
-    bool r15 = rt_str_eq(*((lxl_str*)p_g->f_u->f_strs.data + rt_idx(ix13, p_g->f_u->f_strs.len, "x64gen.lxl:9320")), *((lxl_str*)p_g->f_u->f_strs.data + rt_idx(ix14, p_g->f_u->f_strs.len, "x64gen.lxl:9320")));
+    bool r15 = rt_str_eq(*((lxl_str*)p_g->f_u->f_strs.data + rt_idx(ix13, p_g->f_u->f_strs.len, "x64gen.lxl:9360")), *((lxl_str*)p_g->f_u->f_strs.data + rt_idx(ix14, p_g->f_u->f_strs.len, "x64gen.lxl:9360")));
     return r15;
   }
   lxl_slice t16 = k2_ir_KIDS;
   int64_t ix17 = v_a_5.f_k;
-  int64_t v_kc_18 = *((int64_t*)t16.data + rt_idx(ix17, t16.len, "x64gen.lxl:9321"));
+  int64_t v_kc_18 = *((int64_t*)t16.data + rt_idx(ix17, t16.len, "x64gen.lxl:9361"));
   bool c19 = (bool)(v_kc_18 == 0LL);
   if (c19) {
     bool r20 = (bool)(v_a_5.f_a == v_b_7.f_a);
@@ -59982,7 +59982,7 @@ static void f413_x64gen_Gen_setFromCC(struct S44_x64gen_Gen**p_g, int64_t p_cc, 
 }
 static int64_t f412_x64gen_Gen_genCmp(struct S44_x64gen_Gen**p_g, int64_t p_e) {
   int64_t ix1 = p_e;
-  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9979"));
+  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10019"));
   int64_t v_op_3 = v_n_2.f_v;
   int64_t v_c_4 = v_n_2.f_c;
   bool t5 = f233_x64gen_Gen_isF(*p_g, v_c_4);
@@ -60123,11 +60123,11 @@ static int64_t f412_x64gen_Gen_genCmp(struct S44_x64gen_Gen**p_g, int64_t p_e) {
       bool c56 = (bool)(v_pa_55 >= 0LL);
       if (c56) {
         int64_t ix57 = v_n_2.f_a;
-        int64_t v_l_58 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix57, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10036"))->f_a;
+        int64_t v_l_58 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix57, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10076"))->f_a;
         int64_t ix59 = v_l_58;
-        int64_t t60 = *((int64_t*)(*p_g)->f_preg.data + rt_idx(ix59, (*p_g)->f_preg.len, "x64gen.lxl:10037"));
+        int64_t t60 = *((int64_t*)(*p_g)->f_preg.data + rt_idx(ix59, (*p_g)->f_preg.len, "x64gen.lxl:10077"));
         int64_t ix61 = v_l_58;
-        f698_x64gen_Gen_cmp128Reg(p_g, t60, *((int64_t*)(*p_g)->f_preg2.data + rt_idx(ix61, (*p_g)->f_preg2.len, "x64gen.lxl:10037")), v_o_36);
+        f698_x64gen_Gen_cmp128Reg(p_g, t60, *((int64_t*)(*p_g)->f_preg2.data + rt_idx(ix61, (*p_g)->f_preg2.len, "x64gen.lxl:10077")), v_o_36);
       } else {
         bool b62 = (bool)(v_o_36.f_k == 1LL);
         if (b62) {
@@ -61256,15 +61256,15 @@ static void f712_x64gen_Gen_divU128(struct S44_x64gen_Gen**p_g, bool p_isDiv, in
     int64_t v_s_9 = t8;
     struct S7_x64_Mem t10 = f341_x64gen_rbp(v_s_9);
     f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t10, 0LL);
-    struct S7_x64_Mem t11 = f341_x64gen_rbp(rt_add_int(v_s_9, 8LL, "x64gen.lxl:9858"));
+    struct S7_x64_Mem t11 = f341_x64gen_rbp(rt_add_int(v_s_9, 8LL, "x64gen.lxl:9898"));
     f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t11, 2LL);
-    struct S7_x64_Mem t12 = f341_x64gen_rbp(rt_add_int(v_s_9, 16LL, "x64gen.lxl:9859"));
+    struct S7_x64_Mem t12 = f341_x64gen_rbp(rt_add_int(v_s_9, 16LL, "x64gen.lxl:9899"));
     f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t12, 8LL);
-    struct S7_x64_Mem t13 = f341_x64gen_rbp(rt_add_int(v_s_9, 24LL, "x64gen.lxl:9860"));
+    struct S7_x64_Mem t13 = f341_x64gen_rbp(rt_add_int(v_s_9, 24LL, "x64gen.lxl:9900"));
     f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t13, 9LL);
     struct S7_x64_Mem t14 = f341_x64gen_rbp(v_s_9);
     f421_x64_Asm_lea(&(*p_g)->f_a, 1LL, t14);
-    struct S7_x64_Mem t15 = f341_x64gen_rbp(rt_add_int(v_s_9, 16LL, "x64gen.lxl:9862"));
+    struct S7_x64_Mem t15 = f341_x64gen_rbp(rt_add_int(v_s_9, 16LL, "x64gen.lxl:9902"));
     f421_x64_Asm_lea(&(*p_g)->f_a, 2LL, t15);
     f267_x64gen_Gen_callRt(p_g, p_isDiv ? sl514 : sl515);
     f721_x64gen_Gen_winRet128(p_g);
@@ -61381,7 +61381,7 @@ static void f708_x64gen_Gen_shift128I(struct S44_x64gen_Gen**p_g, int64_t p_op, 
       f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 2LL, 0LL);
       bool c4 = (bool)(p_c > 64LL);
       if (c4) {
-        f427_x64_Asm_shiftI(&(*p_g)->f_a, 4LL, 8LL, 2LL, rt_sub_int(p_c, 64LL, "x64gen.lxl:9930"));
+        f427_x64_Asm_shiftI(&(*p_g)->f_a, 4LL, 8LL, 2LL, rt_sub_int(p_c, 64LL, "x64gen.lxl:9970"));
       }
       f291_x64_Asm_alu(&(*p_g)->f_a, 6LL, 4LL, 0LL, 0LL);
     }
@@ -61396,7 +61396,7 @@ static void f708_x64gen_Gen_shift128I(struct S44_x64gen_Gen**p_g, int64_t p_op, 
     f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 0LL, 2LL);
     bool c8 = (bool)(p_c > 64LL);
     if (c8) {
-      f427_x64_Asm_shiftI(&(*p_g)->f_a, v_sh_6, 8LL, 0LL, rt_sub_int(p_c, 64LL, "x64gen.lxl:9941"));
+      f427_x64_Asm_shiftI(&(*p_g)->f_a, v_sh_6, 8LL, 0LL, rt_sub_int(p_c, 64LL, "x64gen.lxl:9981"));
     }
     bool c9 = p_sgn;
     if (c9) {
@@ -61416,7 +61416,7 @@ static void f725_x64_Asm_shldI(struct S53_x64_Asm**p_a, int64_t p_dst, int64_t p
 }
 static int64_t f707_x64gen_Gen_shiftConst(struct S44_x64gen_Gen*p_g, int64_t p_e) {
   int64_t ix1 = p_e;
-  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix1, p_g->f_u->f_nodes.len, "x64gen.lxl:9915"));
+  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix1, p_g->f_u->f_nodes.len, "x64gen.lxl:9955"));
   bool b3 = (bool)(v_n_2.f_k == 12LL);
   if (b3) {
     bool t4 = f235_x64gen_Gen_is128(p_g, v_n_2.f_ty);
@@ -61430,7 +61430,7 @@ static int64_t f707_x64gen_Gen_shiftConst(struct S44_x64gen_Gen*p_g, int64_t p_e
   bool c7 = b5;
   if (c7) {
     int64_t ix8 = v_n_2.f_a;
-    v_n_2 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix8, p_g->f_u->f_nodes.len, "x64gen.lxl:9916"));
+    v_n_2 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix8, p_g->f_u->f_nodes.len, "x64gen.lxl:9956"));
   }
   bool b9 = (bool)(v_n_2.f_k != 1LL);
   if (!b9) {
@@ -61839,10 +61839,10 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
   (*p_g)->f_callDest = k6_x64gen_NO_MEM;
   (*p_g)->f_callFresh = (bool)0LL;
   int64_t ix5 = p_e;
-  struct S33_ir_Node v_n_6 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix5, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10255"));
+  struct S33_ir_Node v_n_6 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix5, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10295"));
   int64_t v_ft_7 = v_n_6.f_c;
   int64_t ix8 = v_ft_7;
-  int64_t v_rt_9 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix8, (*p_g)->f_u->f_tys.len, "x64gen.lxl:10257"))->f_base;
+  int64_t v_rt_9 = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix8, (*p_g)->f_u->f_tys.len, "x64gen.lxl:10297"))->f_base;
   lxl_arr t10 = f148_ir_Ir_fnParams((*p_g)->f_u, v_ft_7);
   lxl_arr v_pts_11 = t10;
   int64_t v_callee_12 = v_n_6.f_a;
@@ -61851,19 +61851,19 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
   bool b15 = (bool)(t14 == 11LL);
   if (b15) {
     int64_t ix16 = v_callee_12;
-    int64_t t17 = f96_ir_Ir_nk((*p_g)->f_u, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix16, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10261"))->f_a);
+    int64_t t17 = f96_ir_Ir_nk((*p_g)->f_u, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix16, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10301"))->f_a);
     b15 = (bool)(t17 == 6LL);
   }
   bool c18 = b15;
   if (c18) {
     int64_t ix19 = v_callee_12;
-    int64_t ix20 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix19, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10262"))->f_a;
-    v_direct_13 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix20, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10262"))->f_a;
+    int64_t ix20 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix19, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10302"))->f_a;
+    v_direct_13 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix20, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10302"))->f_a;
   }
   bool b21 = (bool)(v_direct_13 >= 0LL);
   if (b21) {
     int64_t ix22 = v_direct_13;
-    b21 = (bool)((*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix22, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:10264")))->f_body < 0LL);
+    b21 = (bool)((*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix22, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:10304")))->f_body < 0LL);
   }
   bool b23 = b21;
   if (b23) {
@@ -61886,7 +61886,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
   bool c29 = b27;
   if (c29) {
     int64_t ix30 = v_direct_13;
-    lxl_str t31 = rt_str_dup((*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix30, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:10265")))->f_asmName);
+    lxl_str t31 = rt_str_dup((*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix30, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:10305")))->f_asmName);
     lxl_str v_asm_32 = t31;
     bool t33 = f730_x64gen_Gen_inlineMath(p_g, p_e, v_asm_32);
     bool c34 = t33;
@@ -61901,17 +61901,17 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
   bool b35 = (bool)(v_direct_13 >= 0LL);
   if (b35) {
     int64_t ix36 = v_direct_13;
-    b35 = (bool)((*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix36, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:10271")))->f_body < 0LL);
+    b35 = (bool)((*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix36, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:10311")))->f_body < 0LL);
   }
   bool b37 = b35;
   if (b37) {
     int64_t ix38 = v_direct_13;
-    b37 = (bool)!(*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix38, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:10271")))->f_isExtern;
+    b37 = (bool)!(*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix38, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:10311")))->f_isExtern;
   }
   bool c39 = b37;
   if (c39) {
     int64_t ix40 = v_direct_13;
-    lxl_str t41 = rt_str_dup((*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix40, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:10272")))->f_name);
+    lxl_str t41 = rt_str_dup((*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix40, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:10312")))->f_name);
     lxl_str v_rtName_42 = t41;
     bool b43 = rt_str_eq(v_rtName_42, sl368);
     if (b43) {
@@ -62003,7 +62003,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
     bool b80 = v_aggrRet_75;
     if (b80) {
       lxl_arr t81 = f337_x64gen_Gen_classify(*p_g, v_rt_9);
-      b80 = (bool)(*((int64_t*)t81.data + rt_idx(0LL, t81.len, "x64gen.lxl:10316")) == -1LL);
+      b80 = (bool)(*((int64_t*)t81.data + rt_idx(0LL, t81.len, "x64gen.lxl:10356")) == -1LL);
       gl7_drop(t81);
     }
     ifx78 = b80;
@@ -62038,7 +62038,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
     int64_t end101 = v_nargs_63;
     for (int64_t v_j_102 = 0LL; v_j_102 < end101; v_j_102++) {
       int64_t ix103 = v_j_102;
-      int64_t v_t_104 = *((int64_t*)v_pts_11.data + rt_idx(ix103, v_pts_11.len, "x64gen.lxl:10332"));
+      int64_t v_t_104 = *((int64_t*)v_pts_11.data + rt_idx(ix103, v_pts_11.len, "x64gen.lxl:10372"));
       int64_t ap105 = v_slot_100;
       *(int64_t*)rt_arr_push(&v_slotOf_92, 8ULL) = ap105;
       bool c106 = (bool)(v_slot_100 < 4LL);
@@ -62051,7 +62051,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
           ifx109 = -1LL;
         } else {
           int64_t ix110 = v_slot_100;
-          ifx109 = *((int64_t*)v_iregs_99.data + rt_idx(ix110, v_iregs_99.len, "x64gen.lxl:10336"));
+          ifx109 = *((int64_t*)v_iregs_99.data + rt_idx(ix110, v_iregs_99.len, "x64gen.lxl:10376"));
         }
         int64_t ap111 = ifx109;
         *(int64_t*)rt_arr_push(&v_argReg_90, 8ULL) = ap111;
@@ -62060,28 +62060,28 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
         *(int64_t*)rt_arr_push(&v_place_88, 8ULL) = ap112;
         int64_t ap113 = -1LL;
         *(int64_t*)rt_arr_push(&v_argReg_90, 8ULL) = ap113;
-        v_stackOff_94 = rt_add_int(v_stackOff_94, 8LL, "x64gen.lxl:10340");
+        v_stackOff_94 = rt_add_int(v_stackOff_94, 8LL, "x64gen.lxl:10380");
       }
-      v_slot_100 = rt_add_int(v_slot_100, 1LL, "x64gen.lxl:10342");
+      v_slot_100 = rt_add_int(v_slot_100, 1LL, "x64gen.lxl:10382");
     }
   } else {
     int64_t end114 = v_nargs_63;
     for (int64_t v_j_115 = 0LL; v_j_115 < end114; v_j_115++) {
       int64_t ix116 = v_j_115;
-      int64_t v_t_117 = *((int64_t*)v_pts_11.data + rt_idx(ix116, v_pts_11.len, "x64gen.lxl:10346"));
+      int64_t v_t_117 = *((int64_t*)v_pts_11.data + rt_idx(ix116, v_pts_11.len, "x64gen.lxl:10386"));
       lxl_arr t118 = f337_x64gen_Gen_classify(*p_g, v_t_117);
       lxl_arr v_cls_119 = t118;
       int64_t t120 = f351_x64gen_countCl(&v_cls_119, 1LL);
       int64_t v_nInt_121 = t120;
       int64_t t122 = f351_x64gen_countCl(&v_cls_119, 2LL);
       int64_t v_nSse_123 = t122;
-      bool b124 = (bool)(*((int64_t*)v_cls_119.data + rt_idx(0LL, v_cls_119.len, "x64gen.lxl:10350")) == -1LL);
+      bool b124 = (bool)(*((int64_t*)v_cls_119.data + rt_idx(0LL, v_cls_119.len, "x64gen.lxl:10390")) == -1LL);
       if (!b124) {
-        b124 = (bool)(rt_add_int(v_ti_95, v_nInt_121, "x64gen.lxl:10350") > 6LL);
+        b124 = (bool)(rt_add_int(v_ti_95, v_nInt_121, "x64gen.lxl:10390") > 6LL);
       }
       bool b125 = b124;
       if (!b125) {
-        b125 = (bool)(rt_add_int(v_tx_96, v_nSse_123, "x64gen.lxl:10350") > 8LL);
+        b125 = (bool)(rt_add_int(v_tx_96, v_nSse_123, "x64gen.lxl:10390") > 8LL);
       }
       bool c126 = b125;
       if (c126) {
@@ -62101,18 +62101,18 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
         int64_t t133 = v_stackOff_94;
         int64_t t134 = f206_x64gen_Gen_size(*p_g, v_t_117);
         int64_t t135 = f204_ir_alignUp(t134, 8LL);
-        v_stackOff_94 = rt_add_int(t133, t135, "x64gen.lxl:10353");
+        v_stackOff_94 = rt_add_int(t133, t135, "x64gen.lxl:10393");
       } else {
         int64_t ap136 = -1LL;
         *(int64_t*)rt_arr_push(&v_place_88, 8ULL) = ap136;
-        v_ti_95 = rt_add_int(v_ti_95, v_nInt_121, "x64gen.lxl:10356");
-        v_tx_96 = rt_add_int(v_tx_96, v_nSse_123, "x64gen.lxl:10357");
+        v_ti_95 = rt_add_int(v_ti_95, v_nInt_121, "x64gen.lxl:10396");
+        v_tx_96 = rt_add_int(v_tx_96, v_nSse_123, "x64gen.lxl:10397");
       }
       int64_t ifx137;
-      if (rt_sub_int(v_ti_95, v_nInt_121, "x64gen.lxl:10359") < 6LL) {
+      if (rt_sub_int(v_ti_95, v_nInt_121, "x64gen.lxl:10399") < 6LL) {
         lxl_slice t138 = k6_x64gen_INT_REGS;
-        int64_t ix139 = rt_sub_int(v_ti_95, v_nInt_121, "x64gen.lxl:10359");
-        ifx137 = *((int64_t*)t138.data + rt_idx(ix139, t138.len, "x64gen.lxl:10359"));
+        int64_t ix139 = rt_sub_int(v_ti_95, v_nInt_121, "x64gen.lxl:10399");
+        ifx137 = *((int64_t*)t138.data + rt_idx(ix139, t138.len, "x64gen.lxl:10399"));
       } else {
         ifx137 = -1LL;
       }
@@ -62139,10 +62139,10 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
       int64_t t152 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_6.f_b, v_j_151);
       int64_t v_x_153 = t152;
       int64_t ix154 = v_j_151;
-      bool b155 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix154, v_place_88.len, "x64gen.lxl:10370")) < 0LL);
+      bool b155 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix154, v_place_88.len, "x64gen.lxl:10410")) < 0LL);
       if (b155) {
         int64_t ix156 = v_j_151;
-        bool t157 = f736_x64gen_Gen_winArgDirect(*p_g, v_x_153, *((int64_t*)v_pts_11.data + rt_idx(ix156, v_pts_11.len, "x64gen.lxl:10370")));
+        bool t157 = f736_x64gen_Gen_winArgDirect(*p_g, v_x_153, *((int64_t*)v_pts_11.data + rt_idx(ix156, v_pts_11.len, "x64gen.lxl:10410")));
         b155 = t157;
       }
       bool c158 = (bool)!b155;
@@ -62154,12 +62154,12 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
     bool b160 = (bool)(v_inRax_149 >= 0LL);
     if (b160) {
       int64_t ix161 = v_inRax_149;
-      b160 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix161, v_place_88.len, "x64gen.lxl:10373")) < 0LL);
+      b160 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix161, v_place_88.len, "x64gen.lxl:10413")) < 0LL);
     }
     bool b162 = b160;
     if (b162) {
       int64_t ix163 = v_inRax_149;
-      bool t164 = f233_x64gen_Gen_isF(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix163, v_pts_11.len, "x64gen.lxl:10373")));
+      bool t164 = f233_x64gen_Gen_isF(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix163, v_pts_11.len, "x64gen.lxl:10413")));
       b162 = t164;
     }
     bool c165 = b162;
@@ -62169,23 +62169,23 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
     bool b166 = (bool)(v_inRax_149 >= 0LL);
     if (b166) {
       int64_t ix167 = v_inRax_149;
-      bool t168 = f228_x64gen_Gen_isAggr(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix167, v_pts_11.len, "x64gen.lxl:10374")));
+      bool t168 = f228_x64gen_Gen_isAggr(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix167, v_pts_11.len, "x64gen.lxl:10414")));
       bool b169 = t168;
       if (!b169) {
         int64_t ix170 = v_inRax_149;
-        bool t171 = f353_x64gen_Gen_isFV(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix170, v_pts_11.len, "x64gen.lxl:10374")));
+        bool t171 = f353_x64gen_Gen_isFV(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix170, v_pts_11.len, "x64gen.lxl:10414")));
         b169 = t171;
       }
       bool b172 = b169;
       if (!b172) {
         int64_t ix173 = v_inRax_149;
-        bool t174 = f235_x64gen_Gen_is128(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix173, v_pts_11.len, "x64gen.lxl:10374")));
+        bool t174 = f235_x64gen_Gen_is128(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix173, v_pts_11.len, "x64gen.lxl:10414")));
         b172 = t174;
       }
       bool b175 = b172;
       if (!b175) {
         int64_t ix176 = v_inRax_149;
-        b175 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix176, v_place_88.len, "x64gen.lxl:10374")) >= 0LL);
+        b175 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix176, v_place_88.len, "x64gen.lxl:10414")) >= 0LL);
       }
       b166 = b175;
     }
@@ -62198,13 +62198,13 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
       int64_t t180 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_6.f_b, v_j_179);
       int64_t v_x_181 = t180;
       int64_t ix182 = v_j_179;
-      int64_t v_t_183 = *((int64_t*)v_pts_11.data + rt_idx(ix182, v_pts_11.len, "x64gen.lxl:10379"));
+      int64_t v_t_183 = *((int64_t*)v_pts_11.data + rt_idx(ix182, v_pts_11.len, "x64gen.lxl:10419"));
       int64_t ap184 = -1LL;
       *(int64_t*)rt_arr_push(&v_dups_146, 8ULL) = ap184;
       int64_t ap185 = -1LL;
       *(int64_t*)rt_arr_push(&v_hregs_148, 8ULL) = ap185;
       int64_t ix186 = v_j_179;
-      bool b187 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix186, v_place_88.len, "x64gen.lxl:10382")) < 0LL);
+      bool b187 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix186, v_place_88.len, "x64gen.lxl:10422")) < 0LL);
       if (b187) {
         bool t188 = f736_x64gen_Gen_winArgDirect(*p_g, v_x_181, v_t_183);
         b187 = t188;
@@ -62234,7 +62234,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
       bool b198 = b196;
       if (b198) {
         int64_t ix199 = v_x_181;
-        b198 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix199, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10386"))->f_ty == v_t_183);
+        b198 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix199, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10426"))->f_ty == v_t_183);
       }
       bool c200 = b198;
       if (c200) {
@@ -62243,7 +62243,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
         int64_t t203 = v_s_202;
         int64_t t204 = f206_x64gen_Gen_size(*p_g, v_t_183);
         int64_t ix205 = v_x_181;
-        f737_x64gen_Gen_initEntries(p_g, t203, t204, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix205, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10388"))->f_b);
+        f737_x64gen_Gen_initEntries(p_g, t203, t204, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix205, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10428"))->f_b);
         int64_t ap206 = v_s_202;
         *(int64_t*)rt_arr_push(&v_slots_144, 8ULL) = ap206;
         continue;
@@ -62257,12 +62257,12 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
       bool b210 = b208;
       if (b210) {
         int64_t ix211 = v_x_181;
-        b210 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix211, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10392"))->f_ty == v_t_183);
+        b210 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix211, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10432"))->f_ty == v_t_183);
       }
       bool b212 = b210;
       if (b212) {
         int64_t ix213 = v_j_179;
-        bool b214 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix213, v_place_88.len, "x64gen.lxl:10392")) < 0LL);
+        bool b214 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix213, v_place_88.len, "x64gen.lxl:10432")) < 0LL);
         if (b214) {
           bool t215 = f738_x64gen_Gen_dupArg(p_g, p_e, v_j_179);
           b214 = t215;
@@ -62292,7 +62292,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
       bool b225 = (bool)(v_j_179 == v_inRax_149);
       if (b225) {
         int64_t ix226 = v_j_179;
-        bool t227 = f739_x64gen_Gen_arithInto(p_g, v_x_181, *((int64_t*)v_argReg_90.data + rt_idx(ix226, v_argReg_90.len, "x64gen.lxl:10402")), (bool)0LL, (bool)0LL);
+        bool t227 = f739_x64gen_Gen_arithInto(p_g, v_x_181, *((int64_t*)v_argReg_90.data + rt_idx(ix226, v_argReg_90.len, "x64gen.lxl:10442")), (bool)0LL, (bool)0LL);
         b225 = t227;
       }
       bool c228 = b225;
@@ -62318,15 +62318,15 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
       bool c235 = t234;
       if (c235) {
         int64_t ix236 = v_x_181;
-        int64_t t237 = f92_ir_Ir_listAt((*p_g)->f_u, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix236, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10416"))->f_b, 0LL);
+        int64_t t237 = f92_ir_Ir_listAt((*p_g)->f_u, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix236, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10456"))->f_b, 0LL);
         int64_t ix238 = v_j_179;
-        *((int64_t*)v_dups_146.data + rt_idx(ix238, v_dups_146.len, "x64gen.lxl:10416")) = t237;
+        *((int64_t*)v_dups_146.data + rt_idx(ix238, v_dups_146.len, "x64gen.lxl:10456")) = t237;
         int64_t ap239 = -1LL;
         *(int64_t*)rt_arr_push(&v_slots_144, 8ULL) = ap239;
         continue;
       }
       int64_t ix240 = v_j_179;
-      bool b241 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix240, v_place_88.len, "x64gen.lxl:10420")) < 0LL);
+      bool b241 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix240, v_place_88.len, "x64gen.lxl:10460")) < 0LL);
       if (b241) {
         bool t242 = f228_x64gen_Gen_isAggr(*p_g, v_t_183);
         b241 = (bool)!t242;
@@ -62345,7 +62345,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
       if (c247) {
         bool v_quiet_248 = (bool)1LL;
         int64_t end249 = v_nargs_63;
-        for (int64_t v_k_250 = rt_add_int(v_j_179, 1LL, "x64gen.lxl:10422"); v_k_250 < end249; v_k_250++) {
+        for (int64_t v_k_250 = rt_add_int(v_j_179, 1LL, "x64gen.lxl:10462"); v_k_250 < end249; v_k_250++) {
           int64_t t251 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_6.f_b, v_k_250);
           bool t252 = f456_x64gen_Gen_quietTree(*p_g, t251);
           bool c253 = (bool)!t252;
@@ -62355,12 +62355,12 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
         }
         int64_t t254 = f590_x64gen_Gen_calleeTemp(p_g, v_x_181, (bool)!v_quiet_248);
         int64_t ix255 = v_j_179;
-        *((int64_t*)v_hregs_148.data + rt_idx(ix255, v_hregs_148.len, "x64gen.lxl:10425")) = t254;
+        *((int64_t*)v_hregs_148.data + rt_idx(ix255, v_hregs_148.len, "x64gen.lxl:10465")) = t254;
         int64_t ix256 = v_j_179;
-        bool c257 = (bool)(*((int64_t*)v_hregs_148.data + rt_idx(ix256, v_hregs_148.len, "x64gen.lxl:10426")) >= 0LL);
+        bool c257 = (bool)(*((int64_t*)v_hregs_148.data + rt_idx(ix256, v_hregs_148.len, "x64gen.lxl:10466")) >= 0LL);
         if (c257) {
           int64_t ix258 = v_j_179;
-          f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, *((int64_t*)v_hregs_148.data + rt_idx(ix258, v_hregs_148.len, "x64gen.lxl:10427")), 0LL);
+          f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, *((int64_t*)v_hregs_148.data + rt_idx(ix258, v_hregs_148.len, "x64gen.lxl:10467")), 0LL);
           int64_t ap259 = 2LL;
           *(int64_t*)rt_arr_push(&v_slots_144, 8ULL) = ap259;
           continue;
@@ -62388,7 +62388,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
           if (c272) {
             struct S7_x64_Mem t273 = f341_x64gen_rbp(v_s_261);
             f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t273, 0LL);
-            struct S7_x64_Mem t274 = f341_x64gen_rbp(rt_add_int(v_s_261, 8LL, "x64gen.lxl:10439"));
+            struct S7_x64_Mem t274 = f341_x64gen_rbp(rt_add_int(v_s_261, 8LL, "x64gen.lxl:10479"));
             f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t274, 2LL);
           } else {
             struct S7_x64_Mem t275 = f341_x64gen_rbp(v_s_261);
@@ -62447,22 +62447,22 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
     bool b290 = (bool)(v_inX_159 >= 0LL);
     if (b290) {
       int64_t ix291 = v_inX_159;
-      b290 = (bool)(*((int64_t*)v_slotOf_92.data + rt_idx(ix291, v_slotOf_92.len, "x64gen.lxl:10463")) > 0LL);
+      b290 = (bool)(*((int64_t*)v_slotOf_92.data + rt_idx(ix291, v_slotOf_92.len, "x64gen.lxl:10503")) > 0LL);
     }
     bool c292 = b290;
     if (c292) {
       int64_t ix293 = v_inX_159;
-      f490_x64_Asm_vmovapd(&(*p_g)->f_a, *((int64_t*)v_slotOf_92.data + rt_idx(ix293, v_slotOf_92.len, "x64gen.lxl:10463")), 0LL);
+      f490_x64_Asm_vmovapd(&(*p_g)->f_a, *((int64_t*)v_slotOf_92.data + rt_idx(ix293, v_slotOf_92.len, "x64gen.lxl:10503")), 0LL);
     }
     lxl_slice v_iregs_295 = (*p_g)->f_win ? k6_x64gen_WIN_INT_REGS : k6_x64gen_INT_REGS;
     int64_t end296 = v_nargs_63;
     for (int64_t v_j_297 = 0LL; v_j_297 < end296; v_j_297++) {
       int64_t ix298 = v_j_297;
-      int64_t v_t_299 = *((int64_t*)v_pts_11.data + rt_idx(ix298, v_pts_11.len, "x64gen.lxl:10466"));
+      int64_t v_t_299 = *((int64_t*)v_pts_11.data + rt_idx(ix298, v_pts_11.len, "x64gen.lxl:10506"));
       int64_t t300 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_6.f_b, v_j_297);
       int64_t v_x_301 = t300;
       int64_t ix302 = v_j_297;
-      bool c303 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix302, v_place_88.len, "x64gen.lxl:10468")) >= 0LL);
+      bool c303 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix302, v_place_88.len, "x64gen.lxl:10508")) >= 0LL);
       if (c303) {
         bool t304 = f343_x64gen_Gen_winPtrArg(*p_g, v_t_299);
         bool c305 = t304;
@@ -62470,7 +62470,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
           struct S7_x64_Mem t306 = f304_x64_mem(0LL, 0LL);
           struct S7_x64_Mem v_m_307 = t306;
           int64_t ix308 = v_j_297;
-          bool b309 = (bool)(*((int64_t*)v_slots_144.data + rt_idx(ix308, v_slots_144.len, "x64gen.lxl:10471")) == 0LL);
+          bool b309 = (bool)(*((int64_t*)v_slots_144.data + rt_idx(ix308, v_slots_144.len, "x64gen.lxl:10511")) == 0LL);
           if (b309) {
             int64_t t310 = f96_ir_Ir_nk((*p_g)->f_u, v_x_301);
             b309 = (bool)(t310 == 5LL);
@@ -62478,26 +62478,26 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
           bool c311 = b309;
           if (c311) {
             int64_t ix312 = v_x_301;
-            int64_t ix313 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix312, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10472"))->f_a;
-            f266_x64_Asm_movRSym(&(*p_g)->f_a, 11LL, *((int64_t*)(*p_g)->f_globalSym.data + rt_idx(ix313, (*p_g)->f_globalSym.len, "x64gen.lxl:10472")), 0LL);
+            int64_t ix313 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix312, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10512"))->f_a;
+            f266_x64_Asm_movRSym(&(*p_g)->f_a, 11LL, *((int64_t*)(*p_g)->f_globalSym.data + rt_idx(ix313, (*p_g)->f_globalSym.len, "x64gen.lxl:10512")), 0LL);
             struct S7_x64_Mem t314 = f304_x64_mem(11LL, 0LL);
             v_m_307 = t314;
           } else {
             int64_t ix315 = v_j_297;
-            bool c316 = (bool)(*((int64_t*)v_slots_144.data + rt_idx(ix315, v_slots_144.len, "x64gen.lxl:10474")) == -1LL);
+            bool c316 = (bool)(*((int64_t*)v_slots_144.data + rt_idx(ix315, v_slots_144.len, "x64gen.lxl:10514")) == -1LL);
             if (c316) {
               int64_t ix317 = v_j_297;
-              struct S7_x64_Mem t318 = f397_x64gen_Gen_staticMem(*p_g, *((int64_t*)v_dups_146.data + rt_idx(ix317, v_dups_146.len, "x64gen.lxl:10475")));
+              struct S7_x64_Mem t318 = f397_x64gen_Gen_staticMem(*p_g, *((int64_t*)v_dups_146.data + rt_idx(ix317, v_dups_146.len, "x64gen.lxl:10515")));
               v_m_307 = t318;
             } else {
               int64_t ix319 = v_j_297;
-              bool c320 = (bool)(*((int64_t*)v_slots_144.data + rt_idx(ix319, v_slots_144.len, "x64gen.lxl:10476")) == 0LL);
+              bool c320 = (bool)(*((int64_t*)v_slots_144.data + rt_idx(ix319, v_slots_144.len, "x64gen.lxl:10516")) == 0LL);
               if (c320) {
                 struct S7_x64_Mem t321 = f397_x64gen_Gen_staticMem(*p_g, v_x_301);
                 v_m_307 = t321;
               } else {
                 int64_t ix322 = v_j_297;
-                struct S7_x64_Mem t323 = f341_x64gen_rbp(*((int64_t*)v_slots_144.data + rt_idx(ix322, v_slots_144.len, "x64gen.lxl:10479")));
+                struct S7_x64_Mem t323 = f341_x64gen_rbp(*((int64_t*)v_slots_144.data + rt_idx(ix322, v_slots_144.len, "x64gen.lxl:10519")));
                 v_m_307 = t323;
               }
             }
@@ -62514,25 +62514,25 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
           }
           f421_x64_Asm_lea(&(*p_g)->f_a, 11LL, v_m_307);
           int64_t ix328 = v_j_297;
-          struct S7_x64_Mem t329 = f304_x64_mem(4LL, *((int64_t*)v_place_88.data + rt_idx(ix328, v_place_88.len, "x64gen.lxl:10483")));
+          struct S7_x64_Mem t329 = f304_x64_mem(4LL, *((int64_t*)v_place_88.data + rt_idx(ix328, v_place_88.len, "x64gen.lxl:10523")));
           f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t329, 11LL);
         } else {
           int64_t ix330 = v_j_297;
-          struct S7_x64_Mem t331 = f341_x64gen_rbp(*((int64_t*)v_slots_144.data + rt_idx(ix330, v_slots_144.len, "x64gen.lxl:10485")));
+          struct S7_x64_Mem t331 = f341_x64gen_rbp(*((int64_t*)v_slots_144.data + rt_idx(ix330, v_slots_144.len, "x64gen.lxl:10525")));
           f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 11LL, t331);
           int64_t ix332 = v_j_297;
-          struct S7_x64_Mem t333 = f304_x64_mem(4LL, *((int64_t*)v_place_88.data + rt_idx(ix332, v_place_88.len, "x64gen.lxl:10486")));
+          struct S7_x64_Mem t333 = f304_x64_mem(4LL, *((int64_t*)v_place_88.data + rt_idx(ix332, v_place_88.len, "x64gen.lxl:10526")));
           f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t333, 11LL);
         }
         continue;
       }
       int64_t ix334 = v_j_297;
-      int64_t ix335 = *((int64_t*)v_slotOf_92.data + rt_idx(ix334, v_slotOf_92.len, "x64gen.lxl:10490"));
-      int64_t v_r_336 = *((int64_t*)v_iregs_295.data + rt_idx(ix335, v_iregs_295.len, "x64gen.lxl:10490"));
+      int64_t ix335 = *((int64_t*)v_slotOf_92.data + rt_idx(ix334, v_slotOf_92.len, "x64gen.lxl:10530"));
+      int64_t v_r_336 = *((int64_t*)v_iregs_295.data + rt_idx(ix335, v_iregs_295.len, "x64gen.lxl:10530"));
       int64_t ix337 = v_j_297;
-      int64_t v_sl_338 = *((int64_t*)v_slotOf_92.data + rt_idx(ix337, v_slotOf_92.len, "x64gen.lxl:10491"));
+      int64_t v_sl_338 = *((int64_t*)v_slotOf_92.data + rt_idx(ix337, v_slotOf_92.len, "x64gen.lxl:10531"));
       int64_t ix339 = v_j_297;
-      bool b340 = (bool)(*((int64_t*)v_slots_144.data + rt_idx(ix339, v_slots_144.len, "x64gen.lxl:10492")) == 0LL);
+      bool b340 = (bool)(*((int64_t*)v_slots_144.data + rt_idx(ix339, v_slots_144.len, "x64gen.lxl:10532")) == 0LL);
       if (b340) {
         bool t341 = f228_x64gen_Gen_isAggr(*p_g, v_t_299);
         b340 = (bool)!t341;
@@ -62552,27 +62552,27 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
         f580_x64gen_Gen_genInto(p_g, v_x_301, v_r_336);
       } else {
         int64_t ix347 = v_j_297;
-        bool c348 = (bool)(*((int64_t*)v_slots_144.data + rt_idx(ix347, v_slots_144.len, "x64gen.lxl:10494")) == 1LL);
+        bool c348 = (bool)(*((int64_t*)v_slots_144.data + rt_idx(ix347, v_slots_144.len, "x64gen.lxl:10534")) == 1LL);
         if (c348) {
           f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, v_r_336, 0LL);
         } else {
           int64_t ix349 = v_j_297;
-          bool c350 = (bool)(*((int64_t*)v_slots_144.data + rt_idx(ix349, v_slots_144.len, "x64gen.lxl:10496")) == 2LL);
+          bool c350 = (bool)(*((int64_t*)v_slots_144.data + rt_idx(ix349, v_slots_144.len, "x64gen.lxl:10536")) == 2LL);
           if (c350) {
             int64_t ix351 = v_j_297;
-            f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, v_r_336, *((int64_t*)v_hregs_148.data + rt_idx(ix351, v_hregs_148.len, "x64gen.lxl:10497")));
+            f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, v_r_336, *((int64_t*)v_hregs_148.data + rt_idx(ix351, v_hregs_148.len, "x64gen.lxl:10537")));
           } else {
             int64_t ix352 = v_j_297;
-            bool c353 = (bool)(*((int64_t*)v_slots_144.data + rt_idx(ix352, v_slots_144.len, "x64gen.lxl:10498")) == 3LL);
+            bool c353 = (bool)(*((int64_t*)v_slots_144.data + rt_idx(ix352, v_slots_144.len, "x64gen.lxl:10538")) == 3LL);
             if (c353) {
               bool t354 = f739_x64gen_Gen_arithInto(p_g, v_x_301, v_r_336, (bool)1LL, (bool)0LL);
             } else {
               int64_t ix355 = v_j_297;
-              bool c356 = (bool)(*((int64_t*)v_slots_144.data + rt_idx(ix355, v_slots_144.len, "x64gen.lxl:10500")) == 4LL);
+              bool c356 = (bool)(*((int64_t*)v_slots_144.data + rt_idx(ix355, v_slots_144.len, "x64gen.lxl:10540")) == 4LL);
               if (c356) {
               } else {
                 int64_t ix357 = v_j_297;
-                bool b358 = (bool)(*((int64_t*)v_slots_144.data + rt_idx(ix357, v_slots_144.len, "x64gen.lxl:10502")) == 0LL);
+                bool b358 = (bool)(*((int64_t*)v_slots_144.data + rt_idx(ix357, v_slots_144.len, "x64gen.lxl:10542")) == 0LL);
                 if (b358) {
                   int64_t t359 = f395_x64gen_Gen_fregOf(*p_g, v_x_301);
                   b358 = (bool)(t359 >= 0LL);
@@ -62585,7 +62585,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
                   f348_x64gen_Gen_movFReg(p_g, t361, t362, t363);
                 } else {
                   int64_t ix364 = v_j_297;
-                  bool b365 = (bool)(*((int64_t*)v_slots_144.data + rt_idx(ix364, v_slots_144.len, "x64gen.lxl:10504")) == 0LL);
+                  bool b365 = (bool)(*((int64_t*)v_slots_144.data + rt_idx(ix364, v_slots_144.len, "x64gen.lxl:10544")) == 0LL);
                   if (b365) {
                     bool t366 = f233_x64gen_Gen_isF(*p_g, v_t_299);
                     b365 = t366;
@@ -62602,7 +62602,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
                     struct S7_x64_Mem t370 = f304_x64_mem(0LL, 0LL);
                     struct S7_x64_Mem v_m_371 = t370;
                     int64_t ix372 = v_j_297;
-                    bool b373 = (bool)(*((int64_t*)v_slots_144.data + rt_idx(ix372, v_slots_144.len, "x64gen.lxl:10508")) == 0LL);
+                    bool b373 = (bool)(*((int64_t*)v_slots_144.data + rt_idx(ix372, v_slots_144.len, "x64gen.lxl:10548")) == 0LL);
                     if (b373) {
                       int64_t t374 = f96_ir_Ir_nk((*p_g)->f_u, v_x_301);
                       b373 = (bool)(t374 == 5LL);
@@ -62610,26 +62610,26 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
                     bool c375 = b373;
                     if (c375) {
                       int64_t ix376 = v_x_301;
-                      int64_t ix377 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix376, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10509"))->f_a;
-                      f266_x64_Asm_movRSym(&(*p_g)->f_a, 11LL, *((int64_t*)(*p_g)->f_globalSym.data + rt_idx(ix377, (*p_g)->f_globalSym.len, "x64gen.lxl:10509")), 0LL);
+                      int64_t ix377 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix376, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10549"))->f_a;
+                      f266_x64_Asm_movRSym(&(*p_g)->f_a, 11LL, *((int64_t*)(*p_g)->f_globalSym.data + rt_idx(ix377, (*p_g)->f_globalSym.len, "x64gen.lxl:10549")), 0LL);
                       struct S7_x64_Mem t378 = f304_x64_mem(11LL, 0LL);
                       v_m_371 = t378;
                     } else {
                       int64_t ix379 = v_j_297;
                       struct S7_x64_Mem ifx380;
-                      if (*((int64_t*)v_slots_144.data + rt_idx(ix379, v_slots_144.len, "x64gen.lxl:10512")) == 0LL) {
+                      if (*((int64_t*)v_slots_144.data + rt_idx(ix379, v_slots_144.len, "x64gen.lxl:10552")) == 0LL) {
                         struct S7_x64_Mem t381 = f397_x64gen_Gen_staticMem(*p_g, v_x_301);
                         ifx380 = t381;
                       } else {
                         int64_t ix382 = v_j_297;
                         struct S7_x64_Mem ifx383;
-                        if (*((int64_t*)v_slots_144.data + rt_idx(ix382, v_slots_144.len, "x64gen.lxl:10512")) == -1LL) {
+                        if (*((int64_t*)v_slots_144.data + rt_idx(ix382, v_slots_144.len, "x64gen.lxl:10552")) == -1LL) {
                           int64_t ix384 = v_j_297;
-                          struct S7_x64_Mem t385 = f397_x64gen_Gen_staticMem(*p_g, *((int64_t*)v_dups_146.data + rt_idx(ix384, v_dups_146.len, "x64gen.lxl:10512")));
+                          struct S7_x64_Mem t385 = f397_x64gen_Gen_staticMem(*p_g, *((int64_t*)v_dups_146.data + rt_idx(ix384, v_dups_146.len, "x64gen.lxl:10552")));
                           ifx383 = t385;
                         } else {
                           int64_t ix386 = v_j_297;
-                          struct S7_x64_Mem t387 = f341_x64gen_rbp(*((int64_t*)v_slots_144.data + rt_idx(ix386, v_slots_144.len, "x64gen.lxl:10512")));
+                          struct S7_x64_Mem t387 = f341_x64gen_rbp(*((int64_t*)v_slots_144.data + rt_idx(ix386, v_slots_144.len, "x64gen.lxl:10552")));
                           ifx383 = t387;
                         }
                         ifx380 = ifx383;
@@ -62675,12 +62675,12 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
     bool b398 = b397;
     if (b398) {
       int64_t ix399 = v_direct_13;
-      b398 = (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix399, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:10524")))->f_isExtern;
+      b398 = (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix399, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:10564")))->f_isExtern;
     }
     bool c400 = b398;
     if (c400) {
       int64_t ix401 = v_direct_13;
-      int64_t v_vaFrom_402 = (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix401, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:10528")))->f_params.len;
+      int64_t v_vaFrom_402 = (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix401, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:10568")))->f_params.len;
       int64_t v_j_403 = v_vaFrom_402;
       while (1) {
         bool c404 = (bool)(v_j_403 < v_nargs_63);
@@ -62688,26 +62688,26 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
           break;
         }
         int64_t ix405 = v_j_403;
-        bool b406 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix405, v_place_88.len, "x64gen.lxl:10531")) < 0LL);
+        bool b406 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix405, v_place_88.len, "x64gen.lxl:10571")) < 0LL);
         if (b406) {
           int64_t ix407 = v_j_403;
-          bool t408 = f233_x64gen_Gen_isF(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix407, v_pts_11.len, "x64gen.lxl:10531")));
+          bool t408 = f233_x64gen_Gen_isF(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix407, v_pts_11.len, "x64gen.lxl:10571")));
           b406 = t408;
         }
         bool b409 = b406;
         if (b409) {
           int64_t ix410 = v_j_403;
-          b409 = (bool)(*((int64_t*)v_slotOf_92.data + rt_idx(ix410, v_slotOf_92.len, "x64gen.lxl:10531")) < 4LL);
+          b409 = (bool)(*((int64_t*)v_slotOf_92.data + rt_idx(ix410, v_slotOf_92.len, "x64gen.lxl:10571")) < 4LL);
         }
         bool c411 = b409;
         if (c411) {
           int64_t ix412 = v_j_403;
-          int64_t ix413 = *((int64_t*)v_slotOf_92.data + rt_idx(ix412, v_slotOf_92.len, "x64gen.lxl:10531"));
-          int64_t t414 = *((int64_t*)v_iregs_295.data + rt_idx(ix413, v_iregs_295.len, "x64gen.lxl:10531"));
+          int64_t ix413 = *((int64_t*)v_slotOf_92.data + rt_idx(ix412, v_slotOf_92.len, "x64gen.lxl:10571"));
+          int64_t t414 = *((int64_t*)v_iregs_295.data + rt_idx(ix413, v_iregs_295.len, "x64gen.lxl:10571"));
           int64_t ix415 = v_j_403;
-          f503_x64_Asm_vmovqRX(&(*p_g)->f_a, t414, *((int64_t*)v_slotOf_92.data + rt_idx(ix415, v_slotOf_92.len, "x64gen.lxl:10531")));
+          f503_x64_Asm_vmovqRX(&(*p_g)->f_a, t414, *((int64_t*)v_slotOf_92.data + rt_idx(ix415, v_slotOf_92.len, "x64gen.lxl:10571")));
         }
-        v_j_403 = rt_add_int(v_j_403, 1LL, "x64gen.lxl:10532");
+        v_j_403 = rt_add_int(v_j_403, 1LL, "x64gen.lxl:10572");
       }
     }
     bool b416 = v_aggrRet_75;
@@ -62732,22 +62732,22 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
         f421_x64_Asm_lea(&(*p_g)->f_a, 1LL, v_rm_277);
       }
     }
-    int64_t v_k_422 = rt_sub_int(v_nargs_63, 1LL, "x64gen.lxl:10540");
+    int64_t v_k_422 = rt_sub_int(v_nargs_63, 1LL, "x64gen.lxl:10580");
     while (1) {
       bool c423 = (bool)(v_k_422 >= 0LL);
       if (!c423) {
         break;
       }
       int64_t ix424 = v_k_422;
-      bool c425 = (bool)(*((int64_t*)v_hregs_148.data + rt_idx(ix424, v_hregs_148.len, "x64gen.lxl:10542")) >= 0LL);
+      bool c425 = (bool)(*((int64_t*)v_hregs_148.data + rt_idx(ix424, v_hregs_148.len, "x64gen.lxl:10582")) >= 0LL);
       if (c425) {
-        int64_t t426 = *(int64_t*)rt_arr_pop(&(*p_g)->f_held, 8ULL, "x64gen.lxl:10542");
+        int64_t t426 = *(int64_t*)rt_arr_pop(&(*p_g)->f_held, 8ULL, "x64gen.lxl:10582");
       }
-      v_k_422 = rt_sub_int(v_k_422, 1LL, "x64gen.lxl:10543");
+      v_k_422 = rt_sub_int(v_k_422, 1LL, "x64gen.lxl:10583");
     }
     bool c427 = (bool)(v_calleeReg_61 >= 0LL);
     if (c427) {
-      int64_t t428 = *(int64_t*)rt_arr_pop(&(*p_g)->f_held, 8ULL, "x64gen.lxl:10545");
+      int64_t t428 = *(int64_t*)rt_arr_pop(&(*p_g)->f_held, 8ULL, "x64gen.lxl:10585");
     }
     bool c429 = (*p_g)->f_hasVec;
     if (c429) {
@@ -62773,7 +62773,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
       bool c440 = (bool)(v_s_439 == -2LL);
       if (c440) {
         int64_t ix441 = v_direct_13;
-        lxl_str t442 = rt_str_concat(sl9107, (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix441, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:10555")))->f_asmName);
+        lxl_str t442 = rt_str_concat(sl9107, (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix441, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:10595")))->f_asmName);
         lxl_str t443 = rt_str_concat(t442, sl9108);
         lxl_str v_nm_444 = t443;
         rt_str_drop(t442);
@@ -62854,19 +62854,19 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
     int64_t t466 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_6.f_b, v_j_465);
     int64_t v_x_467 = t466;
     int64_t ix468 = v_j_465;
-    bool b469 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix468, v_place_88.len, "x64gen.lxl:10592")) < 0LL);
+    bool b469 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix468, v_place_88.len, "x64gen.lxl:10632")) < 0LL);
     if (b469) {
       int64_t ix470 = v_j_465;
-      bool t471 = f743_x64gen_Gen_argDirect(*p_g, v_x_467, *((int64_t*)v_pts_11.data + rt_idx(ix470, v_pts_11.len, "x64gen.lxl:10592")));
+      bool t471 = f743_x64gen_Gen_argDirect(*p_g, v_x_467, *((int64_t*)v_pts_11.data + rt_idx(ix470, v_pts_11.len, "x64gen.lxl:10632")));
       b469 = t471;
     }
     bool b472 = (bool)!b469;
     if (b472) {
       int64_t ix473 = v_j_465;
-      bool b474 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix473, v_place_88.len, "x64gen.lxl:10592")) >= 0LL);
+      bool b474 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix473, v_place_88.len, "x64gen.lxl:10632")) >= 0LL);
       if (b474) {
         int64_t ix475 = v_j_465;
-        bool t476 = f744_x64gen_Gen_stackConstArg(*p_g, v_x_467, *((int64_t*)v_pts_11.data + rt_idx(ix475, v_pts_11.len, "x64gen.lxl:10592")));
+        bool t476 = f744_x64gen_Gen_stackConstArg(*p_g, v_x_467, *((int64_t*)v_pts_11.data + rt_idx(ix475, v_pts_11.len, "x64gen.lxl:10632")));
         b474 = t476;
       }
       b472 = (bool)!b474;
@@ -62880,12 +62880,12 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
   bool b479 = (bool)(v_inRax_463 >= 0LL);
   if (b479) {
     int64_t ix480 = v_inRax_463;
-    b479 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix480, v_place_88.len, "x64gen.lxl:10597")) < 0LL);
+    b479 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix480, v_place_88.len, "x64gen.lxl:10637")) < 0LL);
   }
   bool b481 = b479;
   if (b481) {
     int64_t ix482 = v_inRax_463;
-    bool t483 = f233_x64gen_Gen_isF(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix482, v_pts_11.len, "x64gen.lxl:10597")));
+    bool t483 = f233_x64gen_Gen_isF(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix482, v_pts_11.len, "x64gen.lxl:10637")));
     b481 = t483;
   }
   bool c484 = b481;
@@ -62895,22 +62895,22 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
   bool b485 = (bool)(v_inRax_463 >= 0LL);
   if (b485) {
     int64_t ix486 = v_inRax_463;
-    bool b487 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix486, v_place_88.len, "x64gen.lxl:10598")) >= 0LL);
+    bool b487 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix486, v_place_88.len, "x64gen.lxl:10638")) >= 0LL);
     if (!b487) {
       int64_t ix488 = v_inRax_463;
-      bool t489 = f228_x64gen_Gen_isAggr(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix488, v_pts_11.len, "x64gen.lxl:10598")));
+      bool t489 = f228_x64gen_Gen_isAggr(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix488, v_pts_11.len, "x64gen.lxl:10638")));
       b487 = t489;
     }
     bool b490 = b487;
     if (!b490) {
       int64_t ix491 = v_inRax_463;
-      bool t492 = f353_x64gen_Gen_isFV(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix491, v_pts_11.len, "x64gen.lxl:10598")));
+      bool t492 = f353_x64gen_Gen_isFV(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix491, v_pts_11.len, "x64gen.lxl:10638")));
       b490 = t492;
     }
     bool b493 = b490;
     if (!b493) {
       int64_t ix494 = v_inRax_463;
-      bool t495 = f235_x64gen_Gen_is128(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix494, v_pts_11.len, "x64gen.lxl:10598")));
+      bool t495 = f235_x64gen_Gen_is128(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix494, v_pts_11.len, "x64gen.lxl:10638")));
       b493 = t495;
     }
     b485 = b493;
@@ -62932,13 +62932,13 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
     int64_t t507 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_6.f_b, v_j_506);
     int64_t v_x_508 = t507;
     int64_t ix509 = v_j_506;
-    int64_t v_t_510 = *((int64_t*)v_pts_11.data + rt_idx(ix509, v_pts_11.len, "x64gen.lxl:10607"));
+    int64_t v_t_510 = *((int64_t*)v_pts_11.data + rt_idx(ix509, v_pts_11.len, "x64gen.lxl:10647"));
     int64_t ap511 = -1LL;
     *(int64_t*)rt_arr_push(&v_dups_500, 8ULL) = ap511;
     int64_t ap512 = -1LL;
     *(int64_t*)rt_arr_push(&v_hregs_502, 8ULL) = ap512;
     int64_t ix513 = v_j_506;
-    bool b514 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix513, v_place_88.len, "x64gen.lxl:10610")) < 0LL);
+    bool b514 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix513, v_place_88.len, "x64gen.lxl:10650")) < 0LL);
     if (b514) {
       bool t515 = f743_x64gen_Gen_argDirect(*p_g, v_x_508, v_t_510);
       b514 = t515;
@@ -62950,7 +62950,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
       continue;
     }
     int64_t ix518 = v_j_506;
-    bool b519 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix518, v_place_88.len, "x64gen.lxl:10614")) >= 0LL);
+    bool b519 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix518, v_place_88.len, "x64gen.lxl:10654")) >= 0LL);
     if (b519) {
       bool t520 = f744_x64gen_Gen_stackConstArg(*p_g, v_x_508, v_t_510);
       b519 = t520;
@@ -62962,7 +62962,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
       continue;
     }
     int64_t ix523 = v_j_506;
-    bool b524 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix523, v_place_88.len, "x64gen.lxl:10618")) >= 0LL);
+    bool b524 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix523, v_place_88.len, "x64gen.lxl:10658")) >= 0LL);
     if (b524) {
       bool t525 = f228_x64gen_Gen_isAggr(*p_g, v_t_510);
       b524 = (bool)!t525;
@@ -62971,7 +62971,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
     if (b526) {
       bool ifx527;
       if (v_inOut_504.len == 0LL) {
-        bool t528 = f745_x64gen_Gen_outFree(*p_g, v_n_6.f_b, rt_add_int(v_j_506, 1LL, "x64gen.lxl:10619"));
+        bool t528 = f745_x64gen_Gen_outFree(*p_g, v_n_6.f_b, rt_add_int(v_j_506, 1LL, "x64gen.lxl:10659"));
         ifx527 = t528;
       } else {
         bool t529 = f745_x64gen_Gen_outFree(*p_g, v_n_6.f_b, v_j_506);
@@ -62982,7 +62982,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
     bool c530 = b526;
     if (c530) {
       int64_t ix531 = v_j_506;
-      struct S7_x64_Mem t532 = f304_x64_mem(4LL, *((int64_t*)v_place_88.data + rt_idx(ix531, v_place_88.len, "x64gen.lxl:10620")));
+      struct S7_x64_Mem t532 = f304_x64_mem(4LL, *((int64_t*)v_place_88.data + rt_idx(ix531, v_place_88.len, "x64gen.lxl:10660")));
       struct S7_x64_Mem v_dst_533 = t532;
       bool t534 = f353_x64gen_Gen_isFV(*p_g, v_t_510);
       bool b535 = (bool)!t534;
@@ -63038,7 +63038,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
       bool c553 = (bool)(v_inOut_504.len == 0LL);
       if (c553) {
         bool fill554 = (bool)0LL;
-        lxl_arr a555 = rt_arr_fill(v_nargs_63, 1ULL, "x64gen.lxl:10637");
+        lxl_arr a555 = rt_arr_fill(v_nargs_63, 1ULL, "x64gen.lxl:10677");
         for (int64_t i556 = 0LL; i556 < a555.len; i556++) {
           *((bool*)a555.data + i556) = fill554;
         }
@@ -63049,13 +63049,13 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
         }
       }
       int64_t ix558 = v_j_506;
-      *((bool*)v_inOut_504.data + rt_idx(ix558, v_inOut_504.len, "x64gen.lxl:10638")) = (bool)1LL;
+      *((bool*)v_inOut_504.data + rt_idx(ix558, v_inOut_504.len, "x64gen.lxl:10678")) = (bool)1LL;
       int64_t ap559 = 0LL;
       *(int64_t*)rt_arr_push(&v_slots_498, 8ULL) = ap559;
       continue;
     }
     int64_t ix560 = v_j_506;
-    bool b561 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix560, v_place_88.len, "x64gen.lxl:10642")) >= 0LL);
+    bool b561 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix560, v_place_88.len, "x64gen.lxl:10682")) >= 0LL);
     if (b561) {
       bool t562 = f228_x64gen_Gen_isAggr(*p_g, v_t_510);
       b561 = t562;
@@ -63063,7 +63063,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
     bool b563 = b561;
     if (b563) {
       int64_t ix564 = v_x_508;
-      b563 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix564, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10642"))->f_ty == v_t_510);
+      b563 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix564, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10682"))->f_ty == v_t_510);
     }
     bool b565 = b563;
     if (b565) {
@@ -63083,10 +63083,10 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
         int64_t v_via_572 = (*p_g)->f_initVia;
         (*p_g)->f_initVia = -1LL;
         int64_t ix573 = v_j_506;
-        int64_t t574 = *((int64_t*)v_place_88.data + rt_idx(ix573, v_place_88.len, "x64gen.lxl:10648"));
+        int64_t t574 = *((int64_t*)v_place_88.data + rt_idx(ix573, v_place_88.len, "x64gen.lxl:10688"));
         int64_t t575 = f206_x64gen_Gen_size(*p_g, v_t_510);
         int64_t ix576 = v_x_508;
-        f627_x64gen_Gen_fillEntries(p_g, t574, t575, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix576, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10648"))->f_b);
+        f627_x64gen_Gen_fillEntries(p_g, t574, t575, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix576, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10688"))->f_b);
         (*p_g)->f_initVia = v_via_572;
       } else {
         struct S7_x64_Mem t577 = f397_x64gen_Gen_staticMem(*p_g, v_x_508);
@@ -63106,22 +63106,22 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
         if (c584) {
           f628_x64_Asm_movdquLoad(&(*p_g)->f_a, 15LL, v_sm_578);
           int64_t ix585 = v_j_506;
-          struct S7_x64_Mem t586 = f304_x64_mem(4LL, *((int64_t*)v_place_88.data + rt_idx(ix585, v_place_88.len, "x64gen.lxl:10655")));
+          struct S7_x64_Mem t586 = f304_x64_mem(4LL, *((int64_t*)v_place_88.data + rt_idx(ix585, v_place_88.len, "x64gen.lxl:10695")));
           f629_x64_Asm_movdquStore(&(*p_g)->f_a, t586, 15LL);
         } else {
           bool c587 = (bool)(v_sm_578.f_base != -9LL);
           if (c587) {
             int64_t ix588 = v_j_506;
-            struct S7_x64_Mem t589 = f304_x64_mem(4LL, *((int64_t*)v_place_88.data + rt_idx(ix588, v_place_88.len, "x64gen.lxl:10657")));
+            struct S7_x64_Mem t589 = f304_x64_mem(4LL, *((int64_t*)v_place_88.data + rt_idx(ix588, v_place_88.len, "x64gen.lxl:10697")));
             f345_x64gen_Gen_copyMem(p_g, t589, v_sm_578, v_sz_581);
           } else {
             int64_t t590 = f96_ir_Ir_nk((*p_g)->f_u, v_x_508);
             bool b591 = (bool)(t590 == 5LL);
             if (b591) {
               int64_t ix592 = v_j_506;
-              struct S7_x64_Mem t593 = f304_x64_mem(4LL, *((int64_t*)v_place_88.data + rt_idx(ix592, v_place_88.len, "x64gen.lxl:10658")));
+              struct S7_x64_Mem t593 = f304_x64_mem(4LL, *((int64_t*)v_place_88.data + rt_idx(ix592, v_place_88.len, "x64gen.lxl:10698")));
               int64_t ix594 = v_x_508;
-              int64_t t595 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix594, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10658"))->f_a;
+              int64_t t595 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix594, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10698"))->f_a;
               int64_t t596 = f206_x64gen_Gen_size(*p_g, v_t_510);
               bool t597 = f620_x64gen_Gen_tryEmitConstGlobal(p_g, t593, t595, t596);
               b591 = t597;
@@ -63131,7 +63131,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
             } else {
               f386_x64gen_Gen_gen(p_g, v_x_508);
               int64_t ix599 = v_j_506;
-              struct S7_x64_Mem t600 = f304_x64_mem(4LL, *((int64_t*)v_place_88.data + rt_idx(ix599, v_place_88.len, "x64gen.lxl:10662")));
+              struct S7_x64_Mem t600 = f304_x64_mem(4LL, *((int64_t*)v_place_88.data + rt_idx(ix599, v_place_88.len, "x64gen.lxl:10702")));
               struct S7_x64_Mem t601 = f304_x64_mem(0LL, 0LL);
               f345_x64gen_Gen_copyMem(p_g, t600, t601, v_sz_581);
             }
@@ -63141,7 +63141,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
       bool c602 = (bool)(v_inOut_504.len == 0LL);
       if (c602) {
         bool fill603 = (bool)0LL;
-        lxl_arr a604 = rt_arr_fill(v_nargs_63, 1ULL, "x64gen.lxl:10665");
+        lxl_arr a604 = rt_arr_fill(v_nargs_63, 1ULL, "x64gen.lxl:10705");
         for (int64_t i605 = 0LL; i605 < a604.len; i605++) {
           *((bool*)a604.data + i605) = fill603;
         }
@@ -63152,7 +63152,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
         }
       }
       int64_t ix607 = v_j_506;
-      *((bool*)v_inOut_504.data + rt_idx(ix607, v_inOut_504.len, "x64gen.lxl:10666")) = (bool)1LL;
+      *((bool*)v_inOut_504.data + rt_idx(ix607, v_inOut_504.len, "x64gen.lxl:10706")) = (bool)1LL;
       int64_t ap608 = 0LL;
       *(int64_t*)rt_arr_push(&v_slots_498, 8ULL) = ap608;
       continue;
@@ -63166,7 +63166,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
     bool b612 = b610;
     if (b612) {
       int64_t ix613 = v_x_508;
-      b612 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix613, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10670"))->f_ty == v_t_510);
+      b612 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix613, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10710"))->f_ty == v_t_510);
     }
     bool c614 = b612;
     if (c614) {
@@ -63175,7 +63175,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
       int64_t t617 = v_s_616;
       int64_t t618 = f206_x64gen_Gen_size(*p_g, v_t_510);
       int64_t ix619 = v_x_508;
-      f737_x64gen_Gen_initEntries(p_g, t617, t618, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix619, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10673"))->f_b);
+      f737_x64gen_Gen_initEntries(p_g, t617, t618, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix619, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10713"))->f_b);
       int64_t ap620 = v_s_616;
       *(int64_t*)rt_arr_push(&v_slots_498, 8ULL) = ap620;
       continue;
@@ -63189,12 +63189,12 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
     bool b624 = b622;
     if (b624) {
       int64_t ix625 = v_x_508;
-      b624 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix625, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10677"))->f_ty == v_t_510);
+      b624 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix625, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10717"))->f_ty == v_t_510);
     }
     bool b626 = b624;
     if (b626) {
       int64_t ix627 = v_j_506;
-      bool b628 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix627, v_place_88.len, "x64gen.lxl:10677")) < 0LL);
+      bool b628 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix627, v_place_88.len, "x64gen.lxl:10717")) < 0LL);
       if (b628) {
         bool t629 = f738_x64gen_Gen_dupArg(p_g, p_e, v_j_506);
         b628 = t629;
@@ -63224,7 +63224,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
     bool b639 = (bool)(v_j_506 == v_inRax_463);
     if (b639) {
       int64_t ix640 = v_j_506;
-      bool t641 = f739_x64gen_Gen_arithInto(p_g, v_x_508, *((int64_t*)v_argReg_90.data + rt_idx(ix640, v_argReg_90.len, "x64gen.lxl:10688")), (bool)0LL, (bool)0LL);
+      bool t641 = f739_x64gen_Gen_arithInto(p_g, v_x_508, *((int64_t*)v_argReg_90.data + rt_idx(ix640, v_argReg_90.len, "x64gen.lxl:10728")), (bool)0LL, (bool)0LL);
       b639 = t641;
     }
     bool c642 = b639;
@@ -63247,7 +63247,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
       continue;
     }
     int64_t ix648 = v_j_506;
-    bool b649 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix648, v_place_88.len, "x64gen.lxl:10702")) < 0LL);
+    bool b649 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix648, v_place_88.len, "x64gen.lxl:10742")) < 0LL);
     if (b649) {
       bool t650 = f738_x64gen_Gen_dupArg(p_g, p_e, v_j_506);
       b649 = t650;
@@ -63255,15 +63255,15 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
     bool c651 = b649;
     if (c651) {
       int64_t ix652 = v_x_508;
-      int64_t t653 = f92_ir_Ir_listAt((*p_g)->f_u, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix652, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10704"))->f_b, 0LL);
+      int64_t t653 = f92_ir_Ir_listAt((*p_g)->f_u, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix652, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10744"))->f_b, 0LL);
       int64_t ix654 = v_j_506;
-      *((int64_t*)v_dups_500.data + rt_idx(ix654, v_dups_500.len, "x64gen.lxl:10704")) = t653;
+      *((int64_t*)v_dups_500.data + rt_idx(ix654, v_dups_500.len, "x64gen.lxl:10744")) = t653;
       int64_t ap655 = -1LL;
       *(int64_t*)rt_arr_push(&v_slots_498, 8ULL) = ap655;
       continue;
     }
     int64_t ix656 = v_j_506;
-    bool b657 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix656, v_place_88.len, "x64gen.lxl:10708")) < 0LL);
+    bool b657 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix656, v_place_88.len, "x64gen.lxl:10748")) < 0LL);
     if (b657) {
       bool t658 = f228_x64gen_Gen_isAggr(*p_g, v_t_510);
       b657 = (bool)!t658;
@@ -63282,7 +63282,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
     if (c663) {
       bool v_quiet_664 = (bool)1LL;
       int64_t end665 = v_nargs_63;
-      for (int64_t v_k_666 = rt_add_int(v_j_506, 1LL, "x64gen.lxl:10712"); v_k_666 < end665; v_k_666++) {
+      for (int64_t v_k_666 = rt_add_int(v_j_506, 1LL, "x64gen.lxl:10752"); v_k_666 < end665; v_k_666++) {
         int64_t t667 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_6.f_b, v_k_666);
         bool t668 = f456_x64gen_Gen_quietTree(*p_g, t667);
         bool c669 = (bool)!t668;
@@ -63292,12 +63292,12 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
       }
       int64_t t670 = f590_x64gen_Gen_calleeTemp(p_g, v_x_508, (bool)!v_quiet_664);
       int64_t ix671 = v_j_506;
-      *((int64_t*)v_hregs_502.data + rt_idx(ix671, v_hregs_502.len, "x64gen.lxl:10715")) = t670;
+      *((int64_t*)v_hregs_502.data + rt_idx(ix671, v_hregs_502.len, "x64gen.lxl:10755")) = t670;
       int64_t ix672 = v_j_506;
-      bool c673 = (bool)(*((int64_t*)v_hregs_502.data + rt_idx(ix672, v_hregs_502.len, "x64gen.lxl:10716")) >= 0LL);
+      bool c673 = (bool)(*((int64_t*)v_hregs_502.data + rt_idx(ix672, v_hregs_502.len, "x64gen.lxl:10756")) >= 0LL);
       if (c673) {
         int64_t ix674 = v_j_506;
-        f589_x64_Asm_movDead(&(*p_g)->f_a, *((int64_t*)v_hregs_502.data + rt_idx(ix674, v_hregs_502.len, "x64gen.lxl:10717")), 0LL);
+        f589_x64_Asm_movDead(&(*p_g)->f_a, *((int64_t*)v_hregs_502.data + rt_idx(ix674, v_hregs_502.len, "x64gen.lxl:10757")), 0LL);
         int64_t ap675 = 2LL;
         *(int64_t*)rt_arr_push(&v_slots_498, 8ULL) = ap675;
         continue;
@@ -63325,7 +63325,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
         if (c688) {
           struct S7_x64_Mem t689 = f341_x64gen_rbp(v_s_677);
           f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t689, 0LL);
-          struct S7_x64_Mem t690 = f341_x64gen_rbp(rt_add_int(v_s_677, 8LL, "x64gen.lxl:10729"));
+          struct S7_x64_Mem t690 = f341_x64gen_rbp(rt_add_int(v_s_677, 8LL, "x64gen.lxl:10769"));
           f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t690, 2LL);
         } else {
           struct S7_x64_Mem t691 = f341_x64gen_rbp(v_s_677);
@@ -63342,7 +63342,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
   if (c694) {
     bool b695 = (bool)(v_dest_3.f_base == -7LL);
     if (b695) {
-      b695 = (bool)(*((int64_t*)v_rcls_77.data + rt_idx(0LL, v_rcls_77.len, "x64gen.lxl:10739")) != -1LL);
+      b695 = (bool)(*((int64_t*)v_rcls_77.data + rt_idx(0LL, v_rcls_77.len, "x64gen.lxl:10779")) != -1LL);
     }
     bool c696 = b695;
     if (c696) {
@@ -63360,7 +63360,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
         if (b700) {
           bool b701 = v_fresh_4;
           if (!b701) {
-            b701 = (bool)(*((int64_t*)v_rcls_77.data + rt_idx(0LL, v_rcls_77.len, "x64gen.lxl:10745")) != -1LL);
+            b701 = (bool)(*((int64_t*)v_rcls_77.data + rt_idx(0LL, v_rcls_77.len, "x64gen.lxl:10785")) != -1LL);
           }
           b700 = b701;
         }
@@ -63380,30 +63380,30 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
   int64_t end705 = v_nargs_63;
   for (int64_t v_j_706 = 0LL; v_j_706 < end705; v_j_706++) {
     int64_t ix707 = v_j_706;
-    bool b708 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix707, v_place_88.len, "x64gen.lxl:10754")) >= 0LL);
+    bool b708 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix707, v_place_88.len, "x64gen.lxl:10794")) >= 0LL);
     if (b708) {
       bool b709 = (bool)(v_inOut_504.len == 0LL);
       if (!b709) {
         int64_t ix710 = v_j_706;
-        b709 = (bool)!*((bool*)v_inOut_504.data + rt_idx(ix710, v_inOut_504.len, "x64gen.lxl:10754"));
+        b709 = (bool)!*((bool*)v_inOut_504.data + rt_idx(ix710, v_inOut_504.len, "x64gen.lxl:10794"));
       }
       b708 = b709;
     }
     bool c711 = b708;
     if (c711) {
       int64_t ix712 = v_j_706;
-      bool c713 = (bool)(*((int64_t*)v_slots_498.data + rt_idx(ix712, v_slots_498.len, "x64gen.lxl:10755")) == 5LL);
+      bool c713 = (bool)(*((int64_t*)v_slots_498.data + rt_idx(ix712, v_slots_498.len, "x64gen.lxl:10795")) == 5LL);
       if (c713) {
         int64_t t714 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_6.f_b, v_j_706);
         int64_t v_x_715 = t714;
         int64_t ix716 = v_j_706;
-        struct S7_x64_Mem t717 = f304_x64_mem(4LL, *((int64_t*)v_place_88.data + rt_idx(ix716, v_place_88.len, "x64gen.lxl:10757")));
+        struct S7_x64_Mem t717 = f304_x64_mem(4LL, *((int64_t*)v_place_88.data + rt_idx(ix716, v_place_88.len, "x64gen.lxl:10797")));
         struct S7_x64_Mem v_dst_718 = t717;
         int64_t t719 = f96_ir_Ir_nk((*p_g)->f_u, v_x_715);
         bool c720 = (bool)(t719 == 1LL);
         if (c720) {
           int64_t ix721 = v_x_715;
-          int64_t v_v_722 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix721, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10759"))->f_v;
+          int64_t v_v_722 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix721, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10799"))->f_v;
           bool t723 = f275_x64_fits32(v_v_722);
           bool c724 = t723;
           if (c724) {
@@ -63419,11 +63419,11 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
         }
       } else {
         int64_t ix727 = v_j_706;
-        int64_t v_t_728 = *((int64_t*)v_pts_11.data + rt_idx(ix727, v_pts_11.len, "x64gen.lxl:10770"));
+        int64_t v_t_728 = *((int64_t*)v_pts_11.data + rt_idx(ix727, v_pts_11.len, "x64gen.lxl:10810"));
         int64_t ix729 = v_j_706;
-        struct S7_x64_Mem t730 = f304_x64_mem(4LL, *((int64_t*)v_place_88.data + rt_idx(ix729, v_place_88.len, "x64gen.lxl:10771")));
+        struct S7_x64_Mem t730 = f304_x64_mem(4LL, *((int64_t*)v_place_88.data + rt_idx(ix729, v_place_88.len, "x64gen.lxl:10811")));
         int64_t ix731 = v_j_706;
-        struct S7_x64_Mem t732 = f341_x64gen_rbp(*((int64_t*)v_slots_498.data + rt_idx(ix731, v_slots_498.len, "x64gen.lxl:10771")));
+        struct S7_x64_Mem t732 = f341_x64gen_rbp(*((int64_t*)v_slots_498.data + rt_idx(ix731, v_slots_498.len, "x64gen.lxl:10811")));
         int64_t t733 = f206_x64gen_Gen_size(*p_g, v_t_728);
         int64_t t734 = f204_ir_alignUp(t733, 8LL);
         f345_x64gen_Gen_copyMem(p_g, t730, t732, t734);
@@ -63440,14 +63440,14 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
     int64_t end738 = v_inX_478;
     for (int64_t v_j_739 = 0LL; v_j_739 < end738; v_j_739++) {
       int64_t ix740 = v_j_739;
-      bool c741 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix740, v_place_88.len, "x64gen.lxl:10780")) < 0LL);
+      bool c741 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix740, v_place_88.len, "x64gen.lxl:10820")) < 0LL);
       if (c741) {
         int64_t ix742 = v_j_739;
-        lxl_arr t743 = f337_x64gen_Gen_classify(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix742, v_pts_11.len, "x64gen.lxl:10781")));
+        lxl_arr t743 = f337_x64gen_Gen_classify(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix742, v_pts_11.len, "x64gen.lxl:10821")));
         lxl_arr v_cls_744 = t743;
         int64_t t745 = v_k_737;
         int64_t t746 = f351_x64gen_countCl(&v_cls_744, 2LL);
-        v_k_737 = rt_add_int(t745, t746, "x64gen.lxl:10782");
+        v_k_737 = rt_add_int(t745, t746, "x64gen.lxl:10822");
         gl7_drop(v_cls_744);
       }
     }
@@ -63459,18 +63459,18 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
   int64_t end748 = v_nargs_63;
   for (int64_t v_j_749 = 0LL; v_j_749 < end748; v_j_749++) {
     int64_t ix750 = v_j_749;
-    bool c751 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix750, v_place_88.len, "x64gen.lxl:10788")) < 0LL);
+    bool c751 = (bool)(*((int64_t*)v_place_88.data + rt_idx(ix750, v_place_88.len, "x64gen.lxl:10828")) < 0LL);
     if (c751) {
       int64_t t752 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_6.f_b, v_j_749);
       int64_t v_x_753 = t752;
       int64_t ix754 = v_j_749;
-      lxl_arr t755 = f337_x64gen_Gen_classify(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix754, v_pts_11.len, "x64gen.lxl:10790")));
+      lxl_arr t755 = f337_x64gen_Gen_classify(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix754, v_pts_11.len, "x64gen.lxl:10830")));
       lxl_arr v_cls_756 = t755;
       int64_t ix757 = v_j_749;
-      bool b758 = (bool)(*((int64_t*)v_slots_498.data + rt_idx(ix757, v_slots_498.len, "x64gen.lxl:10791")) == 0LL);
+      bool b758 = (bool)(*((int64_t*)v_slots_498.data + rt_idx(ix757, v_slots_498.len, "x64gen.lxl:10831")) == 0LL);
       if (b758) {
         int64_t ix759 = v_j_749;
-        bool t760 = f235_x64gen_Gen_is128(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix759, v_pts_11.len, "x64gen.lxl:10791")));
+        bool t760 = f235_x64gen_Gen_is128(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix759, v_pts_11.len, "x64gen.lxl:10831")));
         b758 = t760;
       }
       bool c761 = b758;
@@ -63480,16 +63480,16 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
         if (c763) {
           lxl_slice t764 = k6_x64gen_INT_REGS;
           int64_t ix765 = v_ni_71;
-          int64_t t766 = *((int64_t*)t764.data + rt_idx(ix765, t764.len, "x64gen.lxl:10794"));
+          int64_t t766 = *((int64_t*)t764.data + rt_idx(ix765, t764.len, "x64gen.lxl:10834"));
           int64_t ix767 = v_x_753;
-          int64_t ix768 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix767, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10794"))->f_a;
-          f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, t766, *((int64_t*)(*p_g)->f_preg.data + rt_idx(ix768, (*p_g)->f_preg.len, "x64gen.lxl:10794")));
+          int64_t ix768 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix767, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10834"))->f_a;
+          f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, t766, *((int64_t*)(*p_g)->f_preg.data + rt_idx(ix768, (*p_g)->f_preg.len, "x64gen.lxl:10834")));
           lxl_slice t769 = k6_x64gen_INT_REGS;
-          int64_t ix770 = rt_add_int(v_ni_71, 1LL, "x64gen.lxl:10795");
-          int64_t t771 = *((int64_t*)t769.data + rt_idx(ix770, t769.len, "x64gen.lxl:10795"));
+          int64_t ix770 = rt_add_int(v_ni_71, 1LL, "x64gen.lxl:10835");
+          int64_t t771 = *((int64_t*)t769.data + rt_idx(ix770, t769.len, "x64gen.lxl:10835"));
           int64_t ix772 = v_x_753;
-          int64_t ix773 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix772, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10795"))->f_a;
-          f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, t771, *((int64_t*)(*p_g)->f_preg2.data + rt_idx(ix773, (*p_g)->f_preg2.len, "x64gen.lxl:10795")));
+          int64_t ix773 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix772, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10835"))->f_a;
+          f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, t771, *((int64_t*)(*p_g)->f_preg2.data + rt_idx(ix773, (*p_g)->f_preg2.len, "x64gen.lxl:10835")));
         } else {
           struct S7_x64_Mem t774 = f397_x64gen_Gen_staticMem(*p_g, v_x_753);
           struct S7_x64_Mem v_m_775 = t774;
@@ -63500,80 +63500,80 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
           }
           lxl_slice t778 = k6_x64gen_INT_REGS;
           int64_t ix779 = v_ni_71;
-          f307_x64_Asm_load(&(*p_g)->f_a, 8LL, *((int64_t*)t778.data + rt_idx(ix779, t778.len, "x64gen.lxl:10799")), v_m_775);
+          f307_x64_Asm_load(&(*p_g)->f_a, 8LL, *((int64_t*)t778.data + rt_idx(ix779, t778.len, "x64gen.lxl:10839")), v_m_775);
           lxl_slice t780 = k6_x64gen_INT_REGS;
-          int64_t ix781 = rt_add_int(v_ni_71, 1LL, "x64gen.lxl:10800");
-          int64_t t782 = *((int64_t*)t780.data + rt_idx(ix781, t780.len, "x64gen.lxl:10800"));
+          int64_t ix781 = rt_add_int(v_ni_71, 1LL, "x64gen.lxl:10840");
+          int64_t t782 = *((int64_t*)t780.data + rt_idx(ix781, t780.len, "x64gen.lxl:10840"));
           struct S7_x64_Mem t783 = f443_x64gen_at(v_m_775, 8LL);
           f307_x64_Asm_load(&(*p_g)->f_a, 8LL, t782, t783);
         }
-        v_ni_71 = rt_add_int(v_ni_71, 2LL, "x64gen.lxl:10802");
+        v_ni_71 = rt_add_int(v_ni_71, 2LL, "x64gen.lxl:10842");
         gl7_drop(v_cls_756);
         continue;
       }
       int64_t ix784 = v_j_749;
-      bool b785 = (bool)(*((int64_t*)v_slots_498.data + rt_idx(ix784, v_slots_498.len, "x64gen.lxl:10805")) == 0LL);
+      bool b785 = (bool)(*((int64_t*)v_slots_498.data + rt_idx(ix784, v_slots_498.len, "x64gen.lxl:10845")) == 0LL);
       if (b785) {
         int64_t ix786 = v_j_749;
-        bool t787 = f228_x64gen_Gen_isAggr(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix786, v_pts_11.len, "x64gen.lxl:10805")));
+        bool t787 = f228_x64gen_Gen_isAggr(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix786, v_pts_11.len, "x64gen.lxl:10845")));
         b785 = (bool)!t787;
       }
       bool b788 = b785;
       if (b788) {
         int64_t ix789 = v_j_749;
-        bool t790 = f353_x64gen_Gen_isFV(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix789, v_pts_11.len, "x64gen.lxl:10805")));
+        bool t790 = f353_x64gen_Gen_isFV(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix789, v_pts_11.len, "x64gen.lxl:10845")));
         b788 = (bool)!t790;
       }
       bool c791 = b788;
       if (c791) {
         lxl_slice t792 = k6_x64gen_INT_REGS;
         int64_t ix793 = v_ni_71;
-        f580_x64gen_Gen_genInto(p_g, v_x_753, *((int64_t*)t792.data + rt_idx(ix793, t792.len, "x64gen.lxl:10806")));
-        v_ni_71 = rt_add_int(v_ni_71, 1LL, "x64gen.lxl:10807");
+        f580_x64gen_Gen_genInto(p_g, v_x_753, *((int64_t*)t792.data + rt_idx(ix793, t792.len, "x64gen.lxl:10846")));
+        v_ni_71 = rt_add_int(v_ni_71, 1LL, "x64gen.lxl:10847");
         gl7_drop(v_cls_756);
         continue;
       }
       int64_t ix794 = v_j_749;
-      bool c795 = (bool)(*((int64_t*)v_slots_498.data + rt_idx(ix794, v_slots_498.len, "x64gen.lxl:10810")) == 1LL);
+      bool c795 = (bool)(*((int64_t*)v_slots_498.data + rt_idx(ix794, v_slots_498.len, "x64gen.lxl:10850")) == 1LL);
       if (c795) {
         lxl_slice t796 = k6_x64gen_INT_REGS;
         int64_t ix797 = v_ni_71;
-        f589_x64_Asm_movDead(&(*p_g)->f_a, *((int64_t*)t796.data + rt_idx(ix797, t796.len, "x64gen.lxl:10811")), 0LL);
-        v_ni_71 = rt_add_int(v_ni_71, 1LL, "x64gen.lxl:10812");
+        f589_x64_Asm_movDead(&(*p_g)->f_a, *((int64_t*)t796.data + rt_idx(ix797, t796.len, "x64gen.lxl:10851")), 0LL);
+        v_ni_71 = rt_add_int(v_ni_71, 1LL, "x64gen.lxl:10852");
         gl7_drop(v_cls_756);
         continue;
       }
       int64_t ix798 = v_j_749;
-      bool c799 = (bool)(*((int64_t*)v_slots_498.data + rt_idx(ix798, v_slots_498.len, "x64gen.lxl:10815")) == 2LL);
+      bool c799 = (bool)(*((int64_t*)v_slots_498.data + rt_idx(ix798, v_slots_498.len, "x64gen.lxl:10855")) == 2LL);
       if (c799) {
         lxl_slice t800 = k6_x64gen_INT_REGS;
         int64_t ix801 = v_ni_71;
-        int64_t t802 = *((int64_t*)t800.data + rt_idx(ix801, t800.len, "x64gen.lxl:10816"));
+        int64_t t802 = *((int64_t*)t800.data + rt_idx(ix801, t800.len, "x64gen.lxl:10856"));
         int64_t ix803 = v_j_749;
-        f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, t802, *((int64_t*)v_hregs_502.data + rt_idx(ix803, v_hregs_502.len, "x64gen.lxl:10816")));
-        v_ni_71 = rt_add_int(v_ni_71, 1LL, "x64gen.lxl:10817");
+        f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, t802, *((int64_t*)v_hregs_502.data + rt_idx(ix803, v_hregs_502.len, "x64gen.lxl:10856")));
+        v_ni_71 = rt_add_int(v_ni_71, 1LL, "x64gen.lxl:10857");
         gl7_drop(v_cls_756);
         continue;
       }
       int64_t ix804 = v_j_749;
-      bool c805 = (bool)(*((int64_t*)v_slots_498.data + rt_idx(ix804, v_slots_498.len, "x64gen.lxl:10820")) == 3LL);
+      bool c805 = (bool)(*((int64_t*)v_slots_498.data + rt_idx(ix804, v_slots_498.len, "x64gen.lxl:10860")) == 3LL);
       if (c805) {
         lxl_slice t806 = k6_x64gen_INT_REGS;
         int64_t ix807 = v_ni_71;
-        bool t808 = f739_x64gen_Gen_arithInto(p_g, v_x_753, *((int64_t*)t806.data + rt_idx(ix807, t806.len, "x64gen.lxl:10821")), (bool)1LL, (bool)0LL);
-        v_ni_71 = rt_add_int(v_ni_71, 1LL, "x64gen.lxl:10822");
+        bool t808 = f739_x64gen_Gen_arithInto(p_g, v_x_753, *((int64_t*)t806.data + rt_idx(ix807, t806.len, "x64gen.lxl:10861")), (bool)1LL, (bool)0LL);
+        v_ni_71 = rt_add_int(v_ni_71, 1LL, "x64gen.lxl:10862");
         gl7_drop(v_cls_756);
         continue;
       }
       int64_t ix809 = v_j_749;
-      bool c810 = (bool)(*((int64_t*)v_slots_498.data + rt_idx(ix809, v_slots_498.len, "x64gen.lxl:10825")) == 4LL);
+      bool c810 = (bool)(*((int64_t*)v_slots_498.data + rt_idx(ix809, v_slots_498.len, "x64gen.lxl:10865")) == 4LL);
       if (c810) {
-        v_nx_72 = rt_add_int(v_nx_72, 1LL, "x64gen.lxl:10826");
+        v_nx_72 = rt_add_int(v_nx_72, 1LL, "x64gen.lxl:10866");
         gl7_drop(v_cls_756);
         continue;
       }
       int64_t ix811 = v_j_749;
-      bool b812 = (bool)(*((int64_t*)v_slots_498.data + rt_idx(ix811, v_slots_498.len, "x64gen.lxl:10829")) == 0LL);
+      bool b812 = (bool)(*((int64_t*)v_slots_498.data + rt_idx(ix811, v_slots_498.len, "x64gen.lxl:10869")) == 0LL);
       if (b812) {
         int64_t t813 = f395_x64gen_Gen_fregOf(*p_g, v_x_753);
         b812 = (bool)(t813 >= 0LL);
@@ -63581,19 +63581,19 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
       bool c814 = b812;
       if (c814) {
         int64_t ix815 = v_j_749;
-        int64_t t816 = *((int64_t*)v_pts_11.data + rt_idx(ix815, v_pts_11.len, "x64gen.lxl:10830"));
+        int64_t t816 = *((int64_t*)v_pts_11.data + rt_idx(ix815, v_pts_11.len, "x64gen.lxl:10870"));
         int64_t t817 = v_nx_72;
         int64_t t818 = f395_x64gen_Gen_fregOf(*p_g, v_x_753);
         f348_x64gen_Gen_movFReg(p_g, t816, t817, t818);
-        v_nx_72 = rt_add_int(v_nx_72, 1LL, "x64gen.lxl:10831");
+        v_nx_72 = rt_add_int(v_nx_72, 1LL, "x64gen.lxl:10871");
         gl7_drop(v_cls_756);
         continue;
       }
       int64_t ix819 = v_j_749;
-      bool b820 = (bool)(*((int64_t*)v_slots_498.data + rt_idx(ix819, v_slots_498.len, "x64gen.lxl:10834")) == 0LL);
+      bool b820 = (bool)(*((int64_t*)v_slots_498.data + rt_idx(ix819, v_slots_498.len, "x64gen.lxl:10874")) == 0LL);
       if (b820) {
         int64_t ix821 = v_j_749;
-        bool t822 = f233_x64gen_Gen_isF(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix821, v_pts_11.len, "x64gen.lxl:10834")));
+        bool t822 = f233_x64gen_Gen_isF(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix821, v_pts_11.len, "x64gen.lxl:10874")));
         b820 = t822;
       }
       bool b823 = b820;
@@ -63604,14 +63604,14 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
       bool c825 = b823;
       if (c825) {
         f393_x64gen_Gen_sseSrc(p_g, 16LL, v_nx_72, v_x_753);
-        v_nx_72 = rt_add_int(v_nx_72, 1LL, "x64gen.lxl:10836");
+        v_nx_72 = rt_add_int(v_nx_72, 1LL, "x64gen.lxl:10876");
         gl7_drop(v_cls_756);
         continue;
       }
       struct S7_x64_Mem t826 = f304_x64_mem(0LL, 0LL);
       struct S7_x64_Mem v_m_827 = t826;
       int64_t ix828 = v_j_749;
-      bool b829 = (bool)(*((int64_t*)v_slots_498.data + rt_idx(ix828, v_slots_498.len, "x64gen.lxl:10840")) == 0LL);
+      bool b829 = (bool)(*((int64_t*)v_slots_498.data + rt_idx(ix828, v_slots_498.len, "x64gen.lxl:10880")) == 0LL);
       if (b829) {
         int64_t t830 = f96_ir_Ir_nk((*p_g)->f_u, v_x_753);
         b829 = (bool)(t830 == 5LL);
@@ -63619,7 +63619,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
       bool c831 = b829;
       if (c831) {
         int64_t ix832 = v_j_749;
-        bool t833 = f360_x64gen_Gen_isV(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix832, v_pts_11.len, "x64gen.lxl:10841")));
+        bool t833 = f360_x64gen_Gen_isV(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix832, v_pts_11.len, "x64gen.lxl:10881")));
         bool b834 = (bool)!t833;
         if (b834) {
           b834 = (bool)(v_cls_756.len <= 2LL);
@@ -63638,9 +63638,9 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
           bool c841 = v_allInt_836;
           if (c841) {
             int64_t ix842 = v_x_753;
-            int64_t t843 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix842, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10847"))->f_a;
+            int64_t t843 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix842, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10887"))->f_a;
             int64_t ix844 = v_j_749;
-            int64_t t845 = f206_x64gen_Gen_size(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix844, v_pts_11.len, "x64gen.lxl:10847")));
+            int64_t t845 = f206_x64gen_Gen_size(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix844, v_pts_11.len, "x64gen.lxl:10887")));
             struct S72_x64gen_ConstWords t846 = f641_x64gen_Gen_evalConstWords(p_g, t843, t845);
             struct S72_x64gen_ConstWords v_cw_847 = t846;
             bool c848 = v_cw_847.f_ok;
@@ -63648,44 +63648,44 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
               struct S72_x64gen_ConstWords t849 = v_cw_847;
               lxl_slice t850 = k6_x64gen_INT_REGS;
               int64_t ix851 = v_ni_71;
-              int64_t t852 = *((int64_t*)t850.data + rt_idx(ix851, t850.len, "x64gen.lxl:10849"));
+              int64_t t852 = *((int64_t*)t850.data + rt_idx(ix851, t850.len, "x64gen.lxl:10889"));
               int64_t ifx853;
               if (v_cls_756.len > 1LL) {
                 lxl_slice t854 = k6_x64gen_INT_REGS;
-                int64_t ix855 = rt_add_int(v_ni_71, 1LL, "x64gen.lxl:10849");
-                ifx853 = *((int64_t*)t854.data + rt_idx(ix855, t854.len, "x64gen.lxl:10849"));
+                int64_t ix855 = rt_add_int(v_ni_71, 1LL, "x64gen.lxl:10889");
+                ifx853 = *((int64_t*)t854.data + rt_idx(ix855, t854.len, "x64gen.lxl:10889"));
               } else {
                 ifx853 = -1LL;
               }
               f747_x64gen_Gen_loadConstWordsRegs(p_g, t849, t852, ifx853);
               int64_t t856 = v_ni_71;
-              v_ni_71 = rt_add_int(t856, v_cls_756.len, "x64gen.lxl:10850");
+              v_ni_71 = rt_add_int(t856, v_cls_756.len, "x64gen.lxl:10890");
               gl7_drop(v_cls_756);
               continue;
             }
           }
         }
         int64_t ix857 = v_x_753;
-        int64_t ix858 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix857, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10855"))->f_a;
-        f266_x64_Asm_movRSym(&(*p_g)->f_a, 11LL, *((int64_t*)(*p_g)->f_globalSym.data + rt_idx(ix858, (*p_g)->f_globalSym.len, "x64gen.lxl:10855")), 0LL);
+        int64_t ix858 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix857, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10895"))->f_a;
+        f266_x64_Asm_movRSym(&(*p_g)->f_a, 11LL, *((int64_t*)(*p_g)->f_globalSym.data + rt_idx(ix858, (*p_g)->f_globalSym.len, "x64gen.lxl:10895")), 0LL);
         struct S7_x64_Mem t859 = f304_x64_mem(11LL, 0LL);
         v_m_827 = t859;
       } else {
         int64_t ix860 = v_j_749;
         struct S7_x64_Mem ifx861;
-        if (*((int64_t*)v_slots_498.data + rt_idx(ix860, v_slots_498.len, "x64gen.lxl:10858")) == 0LL) {
+        if (*((int64_t*)v_slots_498.data + rt_idx(ix860, v_slots_498.len, "x64gen.lxl:10898")) == 0LL) {
           struct S7_x64_Mem t862 = f397_x64gen_Gen_staticMem(*p_g, v_x_753);
           ifx861 = t862;
         } else {
           int64_t ix863 = v_j_749;
           struct S7_x64_Mem ifx864;
-          if (*((int64_t*)v_slots_498.data + rt_idx(ix863, v_slots_498.len, "x64gen.lxl:10858")) == -1LL) {
+          if (*((int64_t*)v_slots_498.data + rt_idx(ix863, v_slots_498.len, "x64gen.lxl:10898")) == -1LL) {
             int64_t ix865 = v_j_749;
-            struct S7_x64_Mem t866 = f397_x64gen_Gen_staticMem(*p_g, *((int64_t*)v_dups_500.data + rt_idx(ix865, v_dups_500.len, "x64gen.lxl:10858")));
+            struct S7_x64_Mem t866 = f397_x64gen_Gen_staticMem(*p_g, *((int64_t*)v_dups_500.data + rt_idx(ix865, v_dups_500.len, "x64gen.lxl:10898")));
             ifx864 = t866;
           } else {
             int64_t ix867 = v_j_749;
-            struct S7_x64_Mem t868 = f341_x64gen_rbp(*((int64_t*)v_slots_498.data + rt_idx(ix867, v_slots_498.len, "x64gen.lxl:10859")));
+            struct S7_x64_Mem t868 = f341_x64gen_rbp(*((int64_t*)v_slots_498.data + rt_idx(ix867, v_slots_498.len, "x64gen.lxl:10899")));
             ifx864 = t868;
           }
           ifx861 = ifx864;
@@ -63693,31 +63693,31 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
         v_m_827 = ifx861;
       }
       int64_t ix869 = v_j_749;
-      bool t870 = f360_x64gen_Gen_isV(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix869, v_pts_11.len, "x64gen.lxl:10862")));
+      bool t870 = f360_x64gen_Gen_isV(*p_g, *((int64_t*)v_pts_11.data + rt_idx(ix869, v_pts_11.len, "x64gen.lxl:10902")));
       bool c871 = t870;
       if (c871) {
         f441_x64_Asm_vmovdquLoad(&(*p_g)->f_a, v_nx_72, v_m_827);
-        v_nx_72 = rt_add_int(v_nx_72, 1LL, "x64gen.lxl:10864");
+        v_nx_72 = rt_add_int(v_nx_72, 1LL, "x64gen.lxl:10904");
       } else {
         int64_t end872 = v_cls_756.len;
         for (int64_t v_i_873 = 0LL; v_i_873 < end872; v_i_873++) {
           int64_t ix874 = v_i_873;
-          bool c875 = (bool)(*((int64_t*)v_cls_756.data + rt_idx(ix874, v_cls_756.len, "x64gen.lxl:10867")) == 2LL);
+          bool c875 = (bool)(*((int64_t*)v_cls_756.data + rt_idx(ix874, v_cls_756.len, "x64gen.lxl:10907")) == 2LL);
           if (c875) {
             int64_t t876 = v_nx_72;
-            struct S7_x64_Mem t877 = f443_x64gen_at(v_m_827, rt_mul_int(8LL, v_i_873, "x64gen.lxl:10868"));
+            struct S7_x64_Mem t877 = f443_x64gen_at(v_m_827, rt_mul_int(8LL, v_i_873, "x64gen.lxl:10908"));
             f442_x64_Asm_vmovsdLoad(&(*p_g)->f_a, t876, t877);
-            v_nx_72 = rt_add_int(v_nx_72, 1LL, "x64gen.lxl:10869");
+            v_nx_72 = rt_add_int(v_nx_72, 1LL, "x64gen.lxl:10909");
           } else {
             int64_t ix878 = v_i_873;
-            bool c879 = (bool)(*((int64_t*)v_cls_756.data + rt_idx(ix878, v_cls_756.len, "x64gen.lxl:10870")) == 1LL);
+            bool c879 = (bool)(*((int64_t*)v_cls_756.data + rt_idx(ix878, v_cls_756.len, "x64gen.lxl:10910")) == 1LL);
             if (c879) {
               lxl_slice t880 = k6_x64gen_INT_REGS;
               int64_t ix881 = v_ni_71;
-              int64_t t882 = *((int64_t*)t880.data + rt_idx(ix881, t880.len, "x64gen.lxl:10871"));
-              struct S7_x64_Mem t883 = f443_x64gen_at(v_m_827, rt_mul_int(8LL, v_i_873, "x64gen.lxl:10871"));
+              int64_t t882 = *((int64_t*)t880.data + rt_idx(ix881, t880.len, "x64gen.lxl:10911"));
+              struct S7_x64_Mem t883 = f443_x64gen_at(v_m_827, rt_mul_int(8LL, v_i_873, "x64gen.lxl:10911"));
               f307_x64_Asm_load(&(*p_g)->f_a, 8LL, t882, t883);
-              v_ni_71 = rt_add_int(v_ni_71, 1LL, "x64gen.lxl:10872");
+              v_ni_71 = rt_add_int(v_ni_71, 1LL, "x64gen.lxl:10912");
             }
           }
         }
@@ -63727,7 +63727,7 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
   }
   bool b884 = v_aggrRet_75;
   if (b884) {
-    b884 = (bool)(*((int64_t*)v_rcls_77.data + rt_idx(0LL, v_rcls_77.len, "x64gen.lxl:10878")) == -1LL);
+    b884 = (bool)(*((int64_t*)v_rcls_77.data + rt_idx(0LL, v_rcls_77.len, "x64gen.lxl:10918")) == -1LL);
   }
   bool b885 = b884;
   if (b885) {
@@ -63739,29 +63739,29 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
   } else {
     bool b887 = v_aggrRet_75;
     if (b887) {
-      b887 = (bool)(*((int64_t*)v_rcls_77.data + rt_idx(0LL, v_rcls_77.len, "x64gen.lxl:10880")) == -1LL);
+      b887 = (bool)(*((int64_t*)v_rcls_77.data + rt_idx(0LL, v_rcls_77.len, "x64gen.lxl:10920")) == -1LL);
     }
     bool c888 = b887;
     if (c888) {
       f421_x64_Asm_lea(&(*p_g)->f_a, 7LL, v_rm_693);
     }
   }
-  int64_t v_k_889 = rt_sub_int(v_nargs_63, 1LL, "x64gen.lxl:10884");
+  int64_t v_k_889 = rt_sub_int(v_nargs_63, 1LL, "x64gen.lxl:10924");
   while (1) {
     bool c890 = (bool)(v_k_889 >= 0LL);
     if (!c890) {
       break;
     }
     int64_t ix891 = v_k_889;
-    bool c892 = (bool)(*((int64_t*)v_hregs_502.data + rt_idx(ix891, v_hregs_502.len, "x64gen.lxl:10886")) >= 0LL);
+    bool c892 = (bool)(*((int64_t*)v_hregs_502.data + rt_idx(ix891, v_hregs_502.len, "x64gen.lxl:10926")) >= 0LL);
     if (c892) {
-      int64_t t893 = *(int64_t*)rt_arr_pop(&(*p_g)->f_held, 8ULL, "x64gen.lxl:10886");
+      int64_t t893 = *(int64_t*)rt_arr_pop(&(*p_g)->f_held, 8ULL, "x64gen.lxl:10926");
     }
-    v_k_889 = rt_sub_int(v_k_889, 1LL, "x64gen.lxl:10887");
+    v_k_889 = rt_sub_int(v_k_889, 1LL, "x64gen.lxl:10927");
   }
   bool c894 = (bool)(v_calleeReg_61 >= 0LL);
   if (c894) {
-    int64_t t895 = *(int64_t*)rt_arr_pop(&(*p_g)->f_held, 8ULL, "x64gen.lxl:10889");
+    int64_t t895 = *(int64_t*)rt_arr_pop(&(*p_g)->f_held, 8ULL, "x64gen.lxl:10929");
   }
   bool c896 = (*p_g)->f_hasVec;
   if (c896) {
@@ -63804,25 +63804,25 @@ static void f399_x64gen_Gen_genCall(struct S44_x64gen_Gen**p_g, int64_t p_e) {
   }
   bool c911 = v_aggrRet_75;
   if (c911) {
-    bool c912 = (bool)(*((int64_t*)v_rcls_77.data + rt_idx(0LL, v_rcls_77.len, "x64gen.lxl:10910")) != -1LL);
+    bool c912 = (bool)(*((int64_t*)v_rcls_77.data + rt_idx(0LL, v_rcls_77.len, "x64gen.lxl:10950")) != -1LL);
     if (c912) {
       int64_t v_ri_913 = 0LL;
       int64_t v_rx_914 = 0LL;
       int64_t end915 = v_rcls_77.len;
       for (int64_t v_i_916 = 0LL; v_i_916 < end915; v_i_916++) {
         int64_t ix917 = v_i_916;
-        bool c918 = (bool)(*((int64_t*)v_rcls_77.data + rt_idx(ix917, v_rcls_77.len, "x64gen.lxl:10914")) == 2LL);
+        bool c918 = (bool)(*((int64_t*)v_rcls_77.data + rt_idx(ix917, v_rcls_77.len, "x64gen.lxl:10954")) == 2LL);
         if (c918) {
-          struct S7_x64_Mem t919 = f443_x64gen_at(v_rm_693, rt_mul_int(8LL, v_i_916, "x64gen.lxl:10915"));
+          struct S7_x64_Mem t919 = f443_x64gen_at(v_rm_693, rt_mul_int(8LL, v_i_916, "x64gen.lxl:10955"));
           f352_x64_Asm_vmovsdStore(&(*p_g)->f_a, t919, v_rx_914);
-          v_rx_914 = rt_add_int(v_rx_914, 1LL, "x64gen.lxl:10916");
+          v_rx_914 = rt_add_int(v_rx_914, 1LL, "x64gen.lxl:10956");
         } else {
           int64_t ix920 = v_i_916;
-          bool c921 = (bool)(*((int64_t*)v_rcls_77.data + rt_idx(ix920, v_rcls_77.len, "x64gen.lxl:10917")) == 1LL);
+          bool c921 = (bool)(*((int64_t*)v_rcls_77.data + rt_idx(ix920, v_rcls_77.len, "x64gen.lxl:10957")) == 1LL);
           if (c921) {
-            struct S7_x64_Mem t922 = f443_x64gen_at(v_rm_693, rt_mul_int(8LL, v_i_916, "x64gen.lxl:10918"));
+            struct S7_x64_Mem t922 = f443_x64gen_at(v_rm_693, rt_mul_int(8LL, v_i_916, "x64gen.lxl:10958"));
             f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t922, v_ri_913 == 0LL ? 0LL : 2LL);
-            v_ri_913 = rt_add_int(v_ri_913, 1LL, "x64gen.lxl:10919");
+            v_ri_913 = rt_add_int(v_ri_913, 1LL, "x64gen.lxl:10959");
           }
         }
       }
@@ -64151,7 +64151,7 @@ static bool f743_x64gen_Gen_argDirect(struct S44_x64gen_Gen*p_g, int64_t p_x, in
   bool c2 = t1;
   if (c2) {
     int64_t ix3 = p_x;
-    bool b4 = (bool)(((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix3, p_g->f_u->f_nodes.len, "x64gen.lxl:10981"))->f_ty == p_t);
+    bool b4 = (bool)(((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix3, p_g->f_u->f_nodes.len, "x64gen.lxl:11021"))->f_ty == p_t);
     if (b4) {
       int64_t t5 = f396_x64gen_Gen_pairOf(p_g, p_x);
       bool b6 = (bool)(t5 >= 0LL);
@@ -64206,13 +64206,13 @@ static bool f743_x64gen_Gen_argDirect(struct S44_x64gen_Gen*p_g, int64_t p_x, in
   bool b27 = b25;
   if (b27) {
     int64_t ix28 = p_x;
-    int64_t ix29 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix28, p_g->f_u->f_nodes.len, "x64gen.lxl:10985"))->f_a;
-    b27 = (*((struct S35_ir_Global**)p_g->f_u->f_globals.data + rt_idx(ix29, p_g->f_u->f_globals.len, "x64gen.lxl:10985")))->f_isConst;
+    int64_t ix29 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix28, p_g->f_u->f_nodes.len, "x64gen.lxl:11025"))->f_a;
+    b27 = (*((struct S35_ir_Global**)p_g->f_u->f_globals.data + rt_idx(ix29, p_g->f_u->f_globals.len, "x64gen.lxl:11025")))->f_isConst;
   }
   bool b30 = b27;
   if (b30) {
     int64_t ix31 = p_x;
-    b30 = (bool)(((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix31, p_g->f_u->f_nodes.len, "x64gen.lxl:10985"))->f_ty == p_t);
+    b30 = (bool)(((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix31, p_g->f_u->f_nodes.len, "x64gen.lxl:11025"))->f_ty == p_t);
   }
   bool c32 = b30;
   if (c32) {
@@ -64288,7 +64288,7 @@ static struct S7_x64_Mem f740_x64gen_Gen_ptr128Mem(struct S44_x64gen_Gen**p_g, i
 }
 static bool f739_x64gen_Gen_arithInto(struct S44_x64gen_Gen**p_g, int64_t p_e, int64_t p_r, bool p_gen, bool p_allowLoad) {
   int64_t ix1 = p_e;
-  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11664"));
+  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11704"));
   int64_t v_a_3 = -1LL;
   int64_t v_b_4 = -1LL;
   int64_t v_op_5 = 0LL;
@@ -64406,10 +64406,10 @@ static bool f739_x64gen_Gen_arithInto(struct S44_x64gen_Gen**p_g, int64_t p_e, i
           return r52;
         }
         int64_t ix53 = v_n_2.f_b;
-        int64_t v_bv_54 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix53, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11691"))->f_v;
+        int64_t v_bv_54 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix53, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11731"))->f_v;
         bool b55 = (bool)(v_bv_54 < 0LL);
         if (!b55) {
-          b55 = (bool)(v_bv_54 >= rt_mul_int(v_sz_7, 8LL, "x64gen.lxl:11692"));
+          b55 = (bool)(v_bv_54 >= rt_mul_int(v_sz_7, 8LL, "x64gen.lxl:11732"));
         }
         bool c56 = b55;
         if (c56) {
@@ -64524,7 +64524,7 @@ static bool f739_x64gen_Gen_arithInto(struct S44_x64gen_Gen**p_g, int64_t p_e, i
       bool b97 = b95;
       if (b97) {
         int64_t ix98 = v_a_3;
-        b97 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix98, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11716"))->f_ty == v_n_2.f_ty);
+        b97 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix98, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11756"))->f_ty == v_n_2.f_ty);
       }
       bool b99 = b97;
       if (b99) {
@@ -64562,7 +64562,7 @@ static bool f739_x64gen_Gen_arithInto(struct S44_x64gen_Gen**p_g, int64_t p_e, i
         bool b111 = b109;
         if (b111) {
           int64_t ix112 = v_b_4;
-          b111 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix112, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11718"))->f_ty == v_n_2.f_ty);
+          b111 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix112, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11758"))->f_ty == v_n_2.f_ty);
         }
         bool b113 = b111;
         if (b113) {
@@ -64623,7 +64623,7 @@ static bool f739_x64gen_Gen_arithInto(struct S44_x64gen_Gen**p_g, int64_t p_e, i
   bool c132 = b130;
   if (c132) {
     int64_t ix133 = v_b_4;
-    int64_t v_bv_134 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix133, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11730"))->f_v;
+    int64_t v_bv_134 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix133, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11770"))->f_v;
     int64_t t135 = f385_x64gen_Gen_regOf(*p_g, v_a_3);
     int64_t v_ra_136 = t135;
     bool b137 = (bool)(v_ra_136 != p_r);
@@ -64651,7 +64651,7 @@ static bool f739_x64gen_Gen_arithInto(struct S44_x64gen_Gen**p_g, int64_t p_e, i
     if (c143) {
       int64_t t144 = p_r;
       int64_t t145 = v_ra_136;
-      struct S7_x64_Mem t147 = f304_x64_mem(t145, v_op_5 == 0LL ? v_bv_134 : rt_neg_int(v_bv_134, "x64gen.lxl:11734"));
+      struct S7_x64_Mem t147 = f304_x64_mem(t145, v_op_5 == 0LL ? v_bv_134 : rt_neg_int(v_bv_134, "x64gen.lxl:11774"));
       f421_x64_Asm_lea(&(*p_g)->f_a, t144, t147);
       f350_x64gen_Gen_normR(p_g, v_k_6, p_r);
       bool r148 = (bool)1LL;
@@ -64712,7 +64712,7 @@ static void f753_x64gen_Gen_ovfCheck(struct S44_x64gen_Gen**p_g, struct S67_x64g
 }
 static bool f752_x64gen_Gen_canLoadInto(struct S44_x64gen_Gen*p_g, int64_t p_e) {
   int64_t ix1 = p_e;
-  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix1, p_g->f_u->f_nodes.len, "x64gen.lxl:11656"));
+  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix1, p_g->f_u->f_nodes.len, "x64gen.lxl:11696"));
   bool b3 = (bool)(v_n_2.f_k != 8LL);
   if (b3) {
     b3 = (bool)(v_n_2.f_k != 9LL);
@@ -64783,7 +64783,7 @@ static bool f751_x64gen_Gen_srcUsesReg(struct S44_x64gen_Gen*p_g, int64_t p_x, i
 }
 static bool f738_x64gen_Gen_dupArg(struct S44_x64gen_Gen**p_g, int64_t p_e, int64_t p_j) {
   int64_t ix1 = p_e;
-  int64_t v_l_2 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10947"))->f_b;
+  int64_t v_l_2 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10987"))->f_b;
   int64_t t3 = f92_ir_Ir_listAt((*p_g)->f_u, v_l_2, p_j);
   int64_t v_x_4 = t3;
   bool c5 = (bool)1LL;
@@ -64801,7 +64801,7 @@ static bool f738_x64gen_Gen_dupArg(struct S44_x64gen_Gen**p_g, int64_t p_e, int6
   bool b10 = b8;
   if (!b10) {
     int64_t ix11 = v_x_4;
-    int64_t t12 = f91_ir_Ir_listLen((*p_g)->f_u, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix11, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10950"))->f_b);
+    int64_t t12 = f91_ir_Ir_listLen((*p_g)->f_u, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix11, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10990"))->f_b);
     b10 = (bool)(t12 != 1LL);
   }
   bool b13 = b10;
@@ -64815,7 +64815,7 @@ static bool f738_x64gen_Gen_dupArg(struct S44_x64gen_Gen**p_g, int64_t p_e, int6
     return r16;
   }
   int64_t ix17 = v_x_4;
-  int64_t t18 = f92_ir_Ir_listAt((*p_g)->f_u, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix17, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10951"))->f_b, 0LL);
+  int64_t t18 = f92_ir_Ir_listAt((*p_g)->f_u, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix17, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10991"))->f_b, 0LL);
   int64_t v_s_19 = t18;
   struct S7_x64_Mem t20 = f397_x64gen_Gen_staticMem(*p_g, v_s_19);
   bool c21 = (bool)(t20.f_base == -9LL);
@@ -64831,27 +64831,27 @@ static bool f738_x64gen_Gen_dupArg(struct S44_x64gen_Gen**p_g, int64_t p_e, int6
       break;
     }
     int64_t ix26 = v_r_23;
-    v_r_23 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix26, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10954"))->f_a;
+    v_r_23 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix26, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10994"))->f_a;
   }
   int64_t t27 = f96_ir_Ir_nk((*p_g)->f_u, v_r_23);
   bool b28 = (bool)(t27 != 4LL);
   if (!b28) {
     int64_t ix29 = v_r_23;
-    int64_t ix30 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix29, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10955"))->f_a;
-    b28 = *((bool*)(*p_g)->f_aTaken.data + rt_idx(ix30, (*p_g)->f_aTaken.len, "x64gen.lxl:10955"));
+    int64_t ix30 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix29, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10995"))->f_a;
+    b28 = *((bool*)(*p_g)->f_aTaken.data + rt_idx(ix30, (*p_g)->f_aTaken.len, "x64gen.lxl:10995"));
   }
   bool c31 = b28;
   if (c31) {
     bool r32 = (bool)0LL;
     return r32;
   }
-  int64_t t33 = rt_add_int(p_j, 1LL, "x64gen.lxl:10956");
+  int64_t t33 = rt_add_int(p_j, 1LL, "x64gen.lxl:10996");
   int64_t t34 = f91_ir_Ir_listLen((*p_g)->f_u, v_l_2);
   int64_t end35 = t34;
   for (int64_t v_k_36 = t33; v_k_36 < end35; v_k_36++) {
     int64_t t37 = f92_ir_Ir_listAt((*p_g)->f_u, v_l_2, v_k_36);
     int64_t ix38 = v_r_23;
-    int64_t t39 = f638_x64gen_Gen_walk(p_g, t37, 1LL, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix38, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10957"))->f_a, -1LL);
+    int64_t t39 = f638_x64gen_Gen_walk(p_g, t37, 1LL, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix38, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10997"))->f_a, -1LL);
     bool c40 = (bool)(t39 > 0LL);
     if (c40) {
       bool r41 = (bool)0LL;
@@ -64908,8 +64908,8 @@ static void f735_x64gen_Gen_genInline(struct S44_x64gen_Gen**p_g, int64_t p_f, i
   *&(*p_g)->f_atTail = (bool)0LL;
   bool v_saveAt_10 = old9;
   int64_t ix11 = p_f;
-  int64_t ix12 = (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix11, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11199")))->f_ty;
-  (*p_g)->f_retTy = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix12, (*p_g)->f_u->f_tys.len, "x64gen.lxl:11199"))->f_base;
+  int64_t ix12 = (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix11, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11239")))->f_ty;
+  (*p_g)->f_retTy = ((struct S34_ir_Ty*)(*p_g)->f_u->f_tys.data + rt_idx(ix12, (*p_g)->f_u->f_tys.len, "x64gen.lxl:11239"))->f_base;
   int64_t t13 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
   int64_t v_end_14 = t13;
   bool c15 = (bool)((*p_g)->f_inlStack.len == 0LL);
@@ -64922,9 +64922,9 @@ static void f735_x64gen_Gen_genInline(struct S44_x64gen_Gen**p_g, int64_t p_f, i
   int64_t ap18 = v_end_14;
   *(int64_t*)rt_arr_push(&(*p_g)->f_inlEnd, 8ULL) = ap18;
   int64_t ix19 = p_f;
-  f357_x64gen_Gen_stmt(p_g, (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix19, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11204")))->f_body);
-  int64_t t20 = *(int64_t*)rt_arr_pop(&(*p_g)->f_inlStack, 8ULL, "x64gen.lxl:11205");
-  int64_t t21 = *(int64_t*)rt_arr_pop(&(*p_g)->f_inlEnd, 8ULL, "x64gen.lxl:11206");
+  f357_x64gen_Gen_stmt(p_g, (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix19, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:11244")))->f_body);
+  int64_t t20 = *(int64_t*)rt_arr_pop(&(*p_g)->f_inlStack, 8ULL, "x64gen.lxl:11245");
+  int64_t t21 = *(int64_t*)rt_arr_pop(&(*p_g)->f_inlEnd, 8ULL, "x64gen.lxl:11246");
   f683_x64gen_Gen_unalias(p_g, &v_ch_4);
   f299_x64_Asm_bind(&(*p_g)->f_a, v_end_14);
   (*p_g)->f_rotTop = v_saveTop_8;
@@ -64936,7 +64936,7 @@ static void f735_x64gen_Gen_genInline(struct S44_x64gen_Gen**p_g, int64_t p_f, i
 }
 static bool f734_x64gen_Gen_genCheckedOp(struct S44_x64gen_Gen**p_g, int64_t p_e, struct S67_x64gen_ArOp p_ar, struct S7_x64_Mem p_dest) {
   int64_t ix1 = p_e;
-  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11516"));
+  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11556"));
   int64_t t3 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
   int64_t v_a_4 = t3;
   int64_t t5 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
@@ -65002,7 +65002,7 @@ static bool f734_x64gen_Gen_genCheckedOp(struct S44_x64gen_Gen**p_g, int64_t p_e
 }
 static bool f733_x64gen_Gen_inlineRt(struct S44_x64gen_Gen**p_g, int64_t p_e, lxl_str p_name) {
   int64_t ix1 = p_e;
-  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11752"));
+  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11792"));
   int64_t t3 = f91_ir_Ir_listLen((*p_g)->f_u, v_n_2.f_b);
   int64_t v_nargs_4 = t3;
   bool b5 = rt_str_eq(p_name, sl508);
@@ -65055,8 +65055,8 @@ static bool f733_x64gen_Gen_inlineRt(struct S44_x64gen_Gen**p_g, int64_t p_e, lx
   bool b24 = t23;
   if (b24) {
     int64_t t25 = p_e;
-    int64_t ix26 = rt_sub_int((int64_t)p_name.len, 5LL, "x64gen.lxl:11767");
-    lxl_str vw27 = rt_str_view(p_name, 3LL, ix26, "x64gen.lxl:11767");
+    int64_t ix26 = rt_sub_int((int64_t)p_name.len, 5LL, "x64gen.lxl:11807");
+    lxl_str vw27 = rt_str_view(p_name, 3LL, ix26, "x64gen.lxl:11807");
     bool t28 = f754_x64gen_Gen_inlineU128(p_g, t25, vw27, v_nargs_4);
     b24 = t28;
   }
@@ -65069,8 +65069,8 @@ static bool f733_x64gen_Gen_inlineRt(struct S44_x64gen_Gen**p_g, int64_t p_e, lx
   bool b32 = t31;
   if (b32) {
     int64_t t33 = p_e;
-    int64_t ix34 = rt_sub_int((int64_t)p_name.len, 5LL, "x64gen.lxl:11768");
-    lxl_str vw35 = rt_str_view(p_name, 3LL, ix34, "x64gen.lxl:11768");
+    int64_t ix34 = rt_sub_int((int64_t)p_name.len, 5LL, "x64gen.lxl:11808");
+    lxl_str vw35 = rt_str_view(p_name, 3LL, ix34, "x64gen.lxl:11808");
     bool t36 = f755_x64gen_Gen_inlineI128(p_g, t33, vw35, v_nargs_4);
     b32 = t36;
   }
@@ -65098,14 +65098,14 @@ static bool f733_x64gen_Gen_inlineRt(struct S44_x64gen_Gen**p_g, int64_t p_e, lx
   if (b45) {
     int64_t t46 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
     int64_t ix47 = t46;
-    bool t48 = f235_x64gen_Gen_is128(*p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix47, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11770"))->f_ty);
+    bool t48 = f235_x64gen_Gen_is128(*p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix47, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11810"))->f_ty);
     b45 = t48;
   }
   bool b49 = b45;
   if (b49) {
     int64_t t50 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
     int64_t ix51 = t50;
-    bool t52 = f231_ir_Ir_isSigned((*p_g)->f_u, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix51, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11770"))->f_ty);
+    bool t52 = f231_ir_Ir_isSigned((*p_g)->f_u, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix51, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11810"))->f_ty);
     b49 = t52;
   }
   bool c53 = b49;
@@ -65135,660 +65135,773 @@ static bool f733_x64gen_Gen_inlineRt(struct S44_x64gen_Gen**p_g, int64_t p_e, lx
   if (b62) {
     int64_t t63 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
     int64_t ix64 = t63;
-    bool t65 = f235_x64gen_Gen_is128(*p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix64, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11780"))->f_ty);
+    bool t65 = f235_x64gen_Gen_is128(*p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix64, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11820"))->f_ty);
     b62 = t65;
   }
   bool c66 = b62;
   if (c66) {
     int64_t t67 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
-    f386_x64gen_Gen_gen(p_g, t67);
-    f309_x64_Asm_test(&(*p_g)->f_a, 8LL, 2LL, 2LL);
-    int64_t t68 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
-    int64_t t69 = f604_x64gen_Gen_stub(p_g, 10LL, sl9154, t68);
-    f306_x64_Asm_jcc(&(*p_g)->f_a, 5LL, t69);
-    bool r70 = (bool)1LL;
-    return r70;
-  }
-  struct S67_x64gen_ArOp t71 = f558_x64gen_arOp(p_name);
-  struct S67_x64gen_ArOp v_ar_72 = t71;
-  bool c73 = (bool)(v_ar_72.f_k >= 0LL);
-  if (c73) {
-    int64_t t74 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
-    int64_t v_a_75 = t74;
-    int64_t t76 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
-    int64_t v_b_77 = t76;
-    bool b78 = (bool)!v_ar_72.f_wrap;
-    if (b78) {
-      bool b79 = (bool)(v_nargs_4 != 3LL);
-      if (!b79) {
-        int64_t t80 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
-        bool t81 = f559_x64gen_Gen_isWhere(*p_g, t80);
-        b79 = (bool)!t81;
+    int64_t v_v_68 = t67;
+    int64_t ix69 = v_v_68;
+    struct S33_ir_Node v_vn_70 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix69, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11823"));
+    bool b71 = (bool)(v_vn_70.f_k == 13LL);
+    if (b71) {
+      b71 = (bool)(v_vn_70.f_v == 7LL);
+    }
+    bool b72 = b71;
+    if (b72) {
+      bool t73 = f235_x64gen_Gen_is128(*p_g, v_vn_70.f_ty);
+      b72 = t73;
+    }
+    bool c74 = b72;
+    if (c74) {
+      struct S65_x64gen_C128 t75 = f400_x64gen_Gen_const128(*p_g, v_vn_70.f_b);
+      struct S65_x64gen_C128 v_kb_76 = t75;
+      struct S65_x64gen_C128 t77 = f400_x64gen_Gen_const128(*p_g, v_vn_70.f_a);
+      struct S65_x64gen_C128 v_ka_78 = t77;
+      bool b79 = v_kb_76.f_ok;
+      if (b79) {
+        b79 = (bool)(v_kb_76.f_lo == -1LL);
       }
-      b78 = b79;
-    }
-    bool c82 = b78;
-    if (c82) {
-      bool r83 = (bool)0LL;
-      return r83;
-    }
-    int64_t v_k_84 = v_ar_72.f_k;
-    bool b85 = (bool)(v_k_84 == 8LL);
-    if (!b85) {
-      b85 = (bool)(v_k_84 == 9LL);
-    }
-    int64_t v_sz_87 = b85 ? 8LL : 4LL;
-    bool b88 = (bool)(v_k_84 == 8LL);
-    if (b88) {
-      int64_t t89 = f96_ir_Ir_nk((*p_g)->f_u, v_a_75);
-      b88 = (bool)(t89 == 1LL);
-    }
-    bool b90 = b88;
-    if (b90) {
-      int64_t t91 = f96_ir_Ir_nk((*p_g)->f_u, v_b_77);
-      b90 = (bool)(t91 == 1LL);
-    }
-    bool c92 = b90;
-    if (c92) {
-      int64_t ix93 = v_a_75;
-      int64_t v_av_94 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix93, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11796"))->f_v;
-      int64_t ix95 = v_b_77;
-      int64_t v_bv_96 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix95, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11797"))->f_v;
-      bool b97 = (bool)(v_av_94 >= -1073741824LL);
-      if (b97) {
-        b97 = (bool)(v_av_94 <= 1073741824LL);
+      bool b80 = b79;
+      if (b80) {
+        b80 = (bool)(v_kb_76.f_hi == 0LL);
       }
-      bool b98 = b97;
-      if (b98) {
-        b98 = (bool)(v_bv_96 >= -1073741824LL);
-      }
-      bool b99 = b98;
-      if (b99) {
-        b99 = (bool)(v_bv_96 <= 1073741824LL);
-      }
-      bool c100 = b99;
-      if (c100) {
-        int64_t v_res_103 = v_ar_72.f_op == 0LL ? rt_wadd_int(v_av_94, v_bv_96) : v_ar_72.f_op == 1LL ? rt_wsub_int(v_av_94, v_bv_96) : rt_wmul_int(v_av_94, v_bv_96);
-        f265_x64_Asm_movRI(&(*p_g)->f_a, 0LL, v_res_103);
-        bool r104 = (bool)1LL;
-        return r104;
-      }
-    }
-    bool b105 = v_ar_72.f_wrap;
-    if (b105) {
-      b105 = (bool)(v_ar_72.f_op == 2LL);
-    }
-    bool b106 = b105;
-    if (b106) {
-      int64_t t107 = f96_ir_Ir_nk((*p_g)->f_u, v_b_77);
-      b106 = (bool)(t107 == 1LL);
-    }
-    bool b108 = b106;
-    if (b108) {
-      int64_t t109 = f385_x64gen_Gen_regOf(*p_g, v_a_75);
-      b108 = (bool)(t109 >= 0LL);
-    }
-    bool c110 = b108;
-    if (c110) {
-      int64_t t111 = f385_x64gen_Gen_regOf(*p_g, v_a_75);
-      int64_t ix112 = v_b_77;
-      bool t113 = f714_x64gen_Gen_leaMul(p_g, 0LL, t111, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix112, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11806"))->f_v);
-      bool c114 = t113;
-      if (c114) {
-        f350_x64gen_Gen_normR(p_g, v_k_84, 0LL);
-        bool r115 = (bool)1LL;
-        return r115;
-      }
-    }
-    bool b116 = v_ar_72.f_wrap;
-    if (b116) {
-      bool b117 = (bool)(v_ar_72.f_op == 0LL);
-      if (!b117) {
-        b117 = (bool)(v_ar_72.f_op == 1LL);
-      }
-      b116 = b117;
-    }
-    bool b118 = b116;
-    if (b118) {
-      b118 = (bool)(v_sz_87 == 8LL);
-    }
-    bool b119 = b118;
-    if (b119) {
-      int64_t t120 = f96_ir_Ir_nk((*p_g)->f_u, v_b_77);
-      b119 = (bool)(t120 == 1LL);
-    }
-    bool b121 = b119;
-    if (b121) {
-      int64_t t122 = f385_x64gen_Gen_regOf(*p_g, v_a_75);
-      b121 = (bool)(t122 >= 0LL);
-    }
-    bool c123 = b121;
-    if (c123) {
-      int64_t ix124 = v_b_77;
-      int64_t v_bv_125 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix124, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11812"))->f_v;
-      bool t126 = f275_x64_fits32(v_bv_125);
-      bool b127 = t126;
-      if (b127) {
-        bool b128 = (bool)(v_ar_72.f_op == 0LL);
-        if (!b128) {
-          b128 = (bool)(v_bv_125 != -2147483648LL);
+      int64_t ifx81;
+      if (b80) {
+        ifx81 = v_vn_70.f_a;
+      } else {
+        bool b82 = v_ka_78.f_ok;
+        if (b82) {
+          b82 = (bool)(v_ka_78.f_lo == -1LL);
         }
-        b127 = b128;
+        bool b83 = b82;
+        if (b83) {
+          b83 = (bool)(v_ka_78.f_hi == 0LL);
+        }
+        ifx81 = b83 ? v_vn_70.f_b : -1LL;
       }
-      bool c129 = b127;
-      if (c129) {
-        int64_t t130 = f385_x64gen_Gen_regOf(*p_g, v_a_75);
-        struct S7_x64_Mem t132 = f304_x64_mem(t130, v_ar_72.f_op == 0LL ? v_bv_125 : rt_neg_int(v_bv_125, "x64gen.lxl:11814"));
-        f421_x64_Asm_lea(&(*p_g)->f_a, 0LL, t132);
-        f350_x64gen_Gen_normR(p_g, v_k_84, 0LL);
-        bool r133 = (bool)1LL;
-        return r133;
+      int64_t v_x_85 = ifx81;
+      bool c86 = (bool)(v_x_85 >= 0LL);
+      if (c86) {
+        struct S75_x64gen_Op128 t87 = f696_x64gen_Gen_op128(p_g, v_x_85, -1LL);
+        struct S75_x64gen_Op128 v_o_88 = t87;
+        bool c89 = (bool)(v_o_88.f_k == 1LL);
+        if (c89) {
+          f302_x64gen_Gen_setRI(p_g, 0LL, v_o_88.f_lo);
+        } else {
+          bool c90 = (bool)(v_o_88.f_k == 2LL);
+          if (c90) {
+            f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 0LL, v_o_88.f_lo);
+          } else {
+            bool c91 = (bool)(v_o_88.f_k == 3LL);
+            if (c91) {
+              f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 0LL, v_o_88.f_m);
+            } else {
+              f386_x64gen_Gen_gen(p_g, v_x_85);
+            }
+          }
+        }
+        bool r92 = (bool)1LL;
+        return r92;
       }
     }
-    struct S69_x64gen_Src ifx134;
-    if (v_ar_72.f_op == 1LL) {
-      struct S69_x64gen_Src t135 = f601_x64gen_Gen_pairSrc(p_g, v_a_75, v_b_77);
-      ifx134 = t135;
+    bool b93 = (bool)(v_vn_70.f_k == 7LL);
+    if (b93) {
+      lxl_str t94 = f557_x64gen_Gen_rtName(*p_g, v_v_68);
+      b93 = rt_str_eq(t94, sl492);
+      rt_str_drop(t94);
+    }
+    bool b95 = b93;
+    if (b95) {
+      int64_t t96 = f91_ir_Ir_listLen((*p_g)->f_u, v_vn_70.f_b);
+      b95 = (bool)(t96 == 3LL);
+    }
+    bool b97 = b95;
+    if (b97) {
+      int64_t t98 = f92_ir_Ir_listAt((*p_g)->f_u, v_vn_70.f_b, 1LL);
+      int64_t t99 = f707_x64gen_Gen_shiftConst(*p_g, t98);
+      b97 = (bool)(t99 == 64LL);
+    }
+    bool c100 = b97;
+    if (c100) {
+      int64_t t101 = f92_ir_Ir_listAt((*p_g)->f_u, v_vn_70.f_b, 0LL);
+      int64_t v_x_102 = t101;
+      struct S75_x64gen_Op128 t103 = f696_x64gen_Gen_op128(p_g, v_x_102, -1LL);
+      struct S75_x64gen_Op128 v_o_104 = t103;
+      bool c105 = (bool)(v_o_104.f_k == 1LL);
+      if (c105) {
+        f302_x64gen_Gen_setRI(p_g, 0LL, v_o_104.f_hi);
+      } else {
+        bool c106 = (bool)(v_o_104.f_k == 2LL);
+        if (c106) {
+          f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 0LL, v_o_104.f_hi);
+        } else {
+          bool c107 = (bool)(v_o_104.f_k == 3LL);
+          if (c107) {
+            struct S7_x64_Mem t108 = f443_x64gen_at(v_o_104.f_m, 8LL);
+            f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 0LL, t108);
+          } else {
+            f386_x64gen_Gen_gen(p_g, v_x_102);
+            f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 0LL, 2LL);
+          }
+        }
+      }
+      bool r109 = (bool)1LL;
+      return r109;
+    }
+    f386_x64gen_Gen_gen(p_g, v_v_68);
+    bool t110 = f756_x64gen_Gen_below64(*p_g, v_v_68);
+    bool c111 = (bool)!t110;
+    if (c111) {
+      f309_x64_Asm_test(&(*p_g)->f_a, 8LL, 2LL, 2LL);
+      int64_t t112 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
+      int64_t t113 = f604_x64gen_Gen_stub(p_g, 10LL, sl9154, t112);
+      f306_x64_Asm_jcc(&(*p_g)->f_a, 5LL, t113);
+    }
+    bool r114 = (bool)1LL;
+    return r114;
+  }
+  struct S67_x64gen_ArOp t115 = f558_x64gen_arOp(p_name);
+  struct S67_x64gen_ArOp v_ar_116 = t115;
+  bool c117 = (bool)(v_ar_116.f_k >= 0LL);
+  if (c117) {
+    int64_t t118 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
+    int64_t v_a_119 = t118;
+    int64_t t120 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
+    int64_t v_b_121 = t120;
+    bool b122 = (bool)!v_ar_116.f_wrap;
+    if (b122) {
+      bool b123 = (bool)(v_nargs_4 != 3LL);
+      if (!b123) {
+        int64_t t124 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
+        bool t125 = f559_x64gen_Gen_isWhere(*p_g, t124);
+        b123 = (bool)!t125;
+      }
+      b122 = b123;
+    }
+    bool c126 = b122;
+    if (c126) {
+      bool r127 = (bool)0LL;
+      return r127;
+    }
+    int64_t v_k_128 = v_ar_116.f_k;
+    bool b129 = (bool)(v_k_128 == 8LL);
+    if (!b129) {
+      b129 = (bool)(v_k_128 == 9LL);
+    }
+    int64_t v_sz_131 = b129 ? 8LL : 4LL;
+    bool b132 = (bool)(v_k_128 == 8LL);
+    if (b132) {
+      int64_t t133 = f96_ir_Ir_nk((*p_g)->f_u, v_a_119);
+      b132 = (bool)(t133 == 1LL);
+    }
+    bool b134 = b132;
+    if (b134) {
+      int64_t t135 = f96_ir_Ir_nk((*p_g)->f_u, v_b_121);
+      b134 = (bool)(t135 == 1LL);
+    }
+    bool c136 = b134;
+    if (c136) {
+      int64_t ix137 = v_a_119;
+      int64_t v_av_138 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix137, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11868"))->f_v;
+      int64_t ix139 = v_b_121;
+      int64_t v_bv_140 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix139, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11869"))->f_v;
+      bool b141 = (bool)(v_av_138 >= -1073741824LL);
+      if (b141) {
+        b141 = (bool)(v_av_138 <= 1073741824LL);
+      }
+      bool b142 = b141;
+      if (b142) {
+        b142 = (bool)(v_bv_140 >= -1073741824LL);
+      }
+      bool b143 = b142;
+      if (b143) {
+        b143 = (bool)(v_bv_140 <= 1073741824LL);
+      }
+      bool c144 = b143;
+      if (c144) {
+        int64_t v_res_147 = v_ar_116.f_op == 0LL ? rt_wadd_int(v_av_138, v_bv_140) : v_ar_116.f_op == 1LL ? rt_wsub_int(v_av_138, v_bv_140) : rt_wmul_int(v_av_138, v_bv_140);
+        f265_x64_Asm_movRI(&(*p_g)->f_a, 0LL, v_res_147);
+        bool r148 = (bool)1LL;
+        return r148;
+      }
+    }
+    bool b149 = v_ar_116.f_wrap;
+    if (b149) {
+      b149 = (bool)(v_ar_116.f_op == 2LL);
+    }
+    bool b150 = b149;
+    if (b150) {
+      int64_t t151 = f96_ir_Ir_nk((*p_g)->f_u, v_b_121);
+      b150 = (bool)(t151 == 1LL);
+    }
+    bool b152 = b150;
+    if (b152) {
+      int64_t t153 = f385_x64gen_Gen_regOf(*p_g, v_a_119);
+      b152 = (bool)(t153 >= 0LL);
+    }
+    bool c154 = b152;
+    if (c154) {
+      int64_t t155 = f385_x64gen_Gen_regOf(*p_g, v_a_119);
+      int64_t ix156 = v_b_121;
+      bool t157 = f714_x64gen_Gen_leaMul(p_g, 0LL, t155, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix156, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11878"))->f_v);
+      bool c158 = t157;
+      if (c158) {
+        f350_x64gen_Gen_normR(p_g, v_k_128, 0LL);
+        bool r159 = (bool)1LL;
+        return r159;
+      }
+    }
+    bool b160 = v_ar_116.f_wrap;
+    if (b160) {
+      bool b161 = (bool)(v_ar_116.f_op == 0LL);
+      if (!b161) {
+        b161 = (bool)(v_ar_116.f_op == 1LL);
+      }
+      b160 = b161;
+    }
+    bool b162 = b160;
+    if (b162) {
+      b162 = (bool)(v_sz_131 == 8LL);
+    }
+    bool b163 = b162;
+    if (b163) {
+      int64_t t164 = f96_ir_Ir_nk((*p_g)->f_u, v_b_121);
+      b163 = (bool)(t164 == 1LL);
+    }
+    bool b165 = b163;
+    if (b165) {
+      int64_t t166 = f385_x64gen_Gen_regOf(*p_g, v_a_119);
+      b165 = (bool)(t166 >= 0LL);
+    }
+    bool c167 = b165;
+    if (c167) {
+      int64_t ix168 = v_b_121;
+      int64_t v_bv_169 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix168, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11884"))->f_v;
+      bool t170 = f275_x64_fits32(v_bv_169);
+      bool b171 = t170;
+      if (b171) {
+        bool b172 = (bool)(v_ar_116.f_op == 0LL);
+        if (!b172) {
+          b172 = (bool)(v_bv_169 != -2147483648LL);
+        }
+        b171 = b172;
+      }
+      bool c173 = b171;
+      if (c173) {
+        int64_t t174 = f385_x64gen_Gen_regOf(*p_g, v_a_119);
+        struct S7_x64_Mem t176 = f304_x64_mem(t174, v_ar_116.f_op == 0LL ? v_bv_169 : rt_neg_int(v_bv_169, "x64gen.lxl:11886"));
+        f421_x64_Asm_lea(&(*p_g)->f_a, 0LL, t176);
+        f350_x64gen_Gen_normR(p_g, v_k_128, 0LL);
+        bool r177 = (bool)1LL;
+        return r177;
+      }
+    }
+    struct S69_x64gen_Src ifx178;
+    if (v_ar_116.f_op == 1LL) {
+      struct S69_x64gen_Src t179 = f601_x64gen_Gen_pairSrc(p_g, v_a_119, v_b_121);
+      ifx178 = t179;
     } else {
-      struct S69_x64gen_Src t136 = f715_x64gen_Gen_pairSrcC(p_g, v_a_75, v_b_77);
-      ifx134 = t136;
+      struct S69_x64gen_Src t180 = f715_x64gen_Gen_pairSrcC(p_g, v_a_119, v_b_121);
+      ifx178 = t180;
     }
-    struct S69_x64gen_Src v_src_137 = ifx134;
-    bool b138 = (bool)(v_ar_72.f_op == 2LL);
-    if (b138) {
-      b138 = (bool)(v_k_84 == 9LL);
+    struct S69_x64gen_Src v_src_181 = ifx178;
+    bool b182 = (bool)(v_ar_116.f_op == 2LL);
+    if (b182) {
+      b182 = (bool)(v_k_128 == 9LL);
     }
-    bool b139 = b138;
-    if (b139) {
-      b139 = (bool)!v_ar_72.f_wrap;
+    bool b183 = b182;
+    if (b183) {
+      b183 = (bool)!v_ar_116.f_wrap;
     }
-    bool c140 = b139;
-    if (c140) {
-      f717_x64gen_Gen_srcRCX(p_g, v_src_137);
+    bool c184 = b183;
+    if (c184) {
+      f717_x64gen_Gen_srcRCX(p_g, v_src_181);
       f407_x64_Asm_unary(&(*p_g)->f_a, 4LL, 8LL, 1LL);
     } else {
-      bool c141 = (bool)(v_ar_72.f_op == 2LL);
-      if (c141) {
-        bool b142 = v_ar_72.f_wrap;
-        if (b142) {
-          b142 = v_src_137.f_imm;
+      bool c185 = (bool)(v_ar_116.f_op == 2LL);
+      if (c185) {
+        bool b186 = v_ar_116.f_wrap;
+        if (b186) {
+          b186 = v_src_181.f_imm;
         }
-        bool b143 = b142;
-        if (b143) {
-          bool t144 = f714_x64gen_Gen_leaMul(p_g, 0LL, 0LL, v_src_137.f_v);
-          b143 = t144;
+        bool b187 = b186;
+        if (b187) {
+          bool t188 = f714_x64gen_Gen_leaMul(p_g, 0LL, 0LL, v_src_181.f_v);
+          b187 = t188;
         }
-        bool c145 = (bool)!b143;
-        if (c145) {
-          bool b146 = (bool)(v_k_84 == 6LL);
-          if (!b146) {
-            b146 = (bool)(v_k_84 == 8LL);
+        bool c189 = (bool)!b187;
+        if (c189) {
+          bool b190 = (bool)(v_k_128 == 6LL);
+          if (!b190) {
+            b190 = (bool)(v_k_128 == 8LL);
           }
-          f716_x64gen_Gen_imulSrc(p_g, b146 ? v_sz_87 : 8LL, 0LL, v_src_137);
+          f716_x64gen_Gen_imulSrc(p_g, b190 ? v_sz_131 : 8LL, 0LL, v_src_181);
         }
       } else {
-        f602_x64gen_Gen_aluSrc(p_g, v_ar_72.f_op == 0LL ? 0LL : 5LL, v_sz_87, 0LL, v_src_137);
+        f602_x64gen_Gen_aluSrc(p_g, v_ar_116.f_op == 0LL ? 0LL : 5LL, v_sz_131, 0LL, v_src_181);
       }
     }
-    bool c149 = (bool)!v_ar_72.f_wrap;
-    if (c149) {
-      struct S67_x64gen_ArOp t150 = v_ar_72;
-      int64_t t151 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
-      f753_x64gen_Gen_ovfCheck(p_g, t150, 0LL, t151);
+    bool c193 = (bool)!v_ar_116.f_wrap;
+    if (c193) {
+      struct S67_x64gen_ArOp t194 = v_ar_116;
+      int64_t t195 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
+      f753_x64gen_Gen_ovfCheck(p_g, t194, 0LL, t195);
     }
-    f350_x64gen_Gen_normR(p_g, v_k_84, 0LL);
-    bool r152 = (bool)1LL;
-    return r152;
+    f350_x64gen_Gen_normR(p_g, v_k_128, 0LL);
+    bool r196 = (bool)1LL;
+    return r196;
   }
-  bool t153 = f11_strings_startsWith(p_name, sl9128);
-  bool b154 = t153;
-  if (!b154) {
-    bool t155 = f11_strings_startsWith(p_name, sl9129);
-    b154 = t155;
+  bool t197 = f11_strings_startsWith(p_name, sl9128);
+  bool b198 = t197;
+  if (!b198) {
+    bool t199 = f11_strings_startsWith(p_name, sl9129);
+    b198 = t199;
   }
-  bool b156 = b154;
-  if (b156) {
-    b156 = (bool)(v_nargs_4 == 2LL);
+  bool b200 = b198;
+  if (b200) {
+    b200 = (bool)(v_nargs_4 == 2LL);
   }
-  bool b157 = b156;
-  if (b157) {
-    int64_t t158 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
-    bool t159 = f559_x64gen_Gen_isWhere(*p_g, t158);
-    b157 = t159;
+  bool b201 = b200;
+  if (b201) {
+    int64_t t202 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
+    bool t203 = f559_x64gen_Gen_isWhere(*p_g, t202);
+    b201 = t203;
   }
-  bool b160 = b157;
-  if (b160) {
-    int64_t t161 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
-    int64_t t162 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
-    bool t163 = f756_x64gen_Gen_inlineCv(p_g, p_name, t161, t162);
-    b160 = t163;
+  bool b204 = b201;
+  if (b204) {
+    int64_t t205 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
+    int64_t t206 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
+    bool t207 = f757_x64gen_Gen_inlineCv(p_g, p_name, t205, t206);
+    b204 = t207;
   }
-  bool c164 = b160;
-  if (c164) {
-    bool r165 = (bool)1LL;
-    return r165;
+  bool c208 = b204;
+  if (c208) {
+    bool r209 = (bool)1LL;
+    return r209;
   }
-  struct S67_x64gen_ArOp t166 = f561_x64gen_divOp(p_name);
-  struct S67_x64gen_ArOp v_dv_167 = t166;
-  bool b168 = (bool)(v_dv_167.f_k >= 0LL);
-  if (b168) {
-    int64_t t169 = v_nargs_4;
-    b168 = (bool)(t169 == (v_dv_167.f_op == 1LL ? 2LL : 3LL));
+  struct S67_x64gen_ArOp t210 = f561_x64gen_divOp(p_name);
+  struct S67_x64gen_ArOp v_dv_211 = t210;
+  bool b212 = (bool)(v_dv_211.f_k >= 0LL);
+  if (b212) {
+    int64_t t213 = v_nargs_4;
+    b212 = (bool)(t213 == (v_dv_211.f_op == 1LL ? 2LL : 3LL));
   }
-  bool b171 = b168;
-  if (b171) {
-    int64_t t172 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, rt_sub_int(v_nargs_4, 1LL, "x64gen.lxl:11839"));
-    bool t173 = f559_x64gen_Gen_isWhere(*p_g, t172);
-    b171 = t173;
+  bool b215 = b212;
+  if (b215) {
+    int64_t t216 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, rt_sub_int(v_nargs_4, 1LL, "x64gen.lxl:11911"));
+    bool t217 = f559_x64gen_Gen_isWhere(*p_g, t216);
+    b215 = t217;
   }
-  bool c174 = b171;
-  if (c174) {
-    f757_x64gen_Gen_inlineDiv(p_g, v_dv_167, p_e);
-    bool r175 = (bool)1LL;
-    return r175;
+  bool c218 = b215;
+  if (c218) {
+    f758_x64gen_Gen_inlineDiv(p_g, v_dv_211, p_e);
+    bool r219 = (bool)1LL;
+    return r219;
   }
-  bool b176 = rt_str_eq(p_name, sl396);
-  if (!b176) {
-    b176 = rt_str_eq(p_name, sl397);
+  bool b220 = rt_str_eq(p_name, sl396);
+  if (!b220) {
+    b220 = rt_str_eq(p_name, sl397);
   }
-  bool b177 = b176;
-  if (b177) {
-    b177 = (bool)(v_nargs_4 == 3LL);
+  bool b221 = b220;
+  if (b221) {
+    b221 = (bool)(v_nargs_4 == 3LL);
   }
-  bool b178 = b177;
-  if (b178) {
-    int64_t t179 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
-    bool t180 = f559_x64gen_Gen_isWhere(*p_g, t179);
-    b178 = t180;
+  bool b222 = b221;
+  if (b222) {
+    int64_t t223 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
+    bool t224 = f559_x64gen_Gen_isWhere(*p_g, t223);
+    b222 = t224;
   }
-  bool c181 = b178;
-  if (c181) {
-    int64_t t182 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
-    int64_t v_ix_183 = t182;
-    int64_t t184 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
-    int64_t v_ln_185 = t184;
-    int64_t t186 = f385_x64gen_Gen_regOf(*p_g, v_ix_183);
-    int64_t v_ri_187 = t186;
-    bool b188 = (bool)(v_ri_187 >= 0LL);
-    if (b188) {
-      bool t189 = f600_x64gen_Gen_srcOnly(*p_g, v_ln_185);
-      b188 = (bool)!t189;
-    }
-    bool b190 = b188;
-    if (b190) {
-      bool t191 = f582_x64gen_Gen_writesReg(*p_g, v_ln_185, v_ri_187);
-      b190 = (bool)!t191;
-    }
-    bool c192 = b190;
-    if (c192) {
-      f386_x64gen_Gen_gen(p_g, v_ln_185);
-      f291_x64_Asm_alu(&(*p_g)->f_a, 7LL, 8LL, v_ri_187, 0LL);
-      lxl_str t193 = f603_x64gen_idxMsg(p_name);
-      int64_t t194 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
-      int64_t t195 = f604_x64gen_Gen_stub(p_g, 3LL, t193, t194);
-      f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, t195);
-      rt_str_drop(t193);
-      f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 0LL, v_ri_187);
-      bool r196 = (bool)1LL;
-      return r196;
-    }
-    bool b197 = (bool)(v_ri_187 < 0LL);
-    if (b197) {
-      bool t198 = f609_x64gen_Gen_memOperand(*p_g, v_ix_183);
-      b197 = t198;
-    }
-    bool b199 = b197;
-    if (b199) {
-      bool t200 = f600_x64gen_Gen_srcOnly(*p_g, v_ln_185);
-      b199 = (bool)!t200;
-    }
-    bool b201 = b199;
-    if (b201) {
-      bool t202 = f579_x64gen_Gen_simple(*p_g, v_ln_185);
-      b201 = (bool)!t202;
-    }
-    bool b203 = b201;
-    if (b203) {
-      bool t204 = f583_x64gen_Gen_pure(*p_g, v_ln_185);
-      b203 = t204;
-    }
-    bool c205 = b203;
-    if (c205) {
-      f386_x64gen_Gen_gen(p_g, v_ln_185);
-      struct S7_x64_Mem t206 = f608_x64gen_Gen_opMem(*p_g, v_ix_183);
-      struct S7_x64_Mem v_m_207 = t206;
-      f664_x64_Asm_aluMR(&(*p_g)->f_a, 7LL, 8LL, v_m_207, 0LL);
-      lxl_str t208 = f603_x64gen_idxMsg(p_name);
-      int64_t t209 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
-      int64_t t210 = f604_x64gen_Gen_stub(p_g, 3LL, t208, t209);
-      f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, t210);
-      rt_str_drop(t208);
-      f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 0LL, v_m_207);
-      bool r211 = (bool)1LL;
-      return r211;
-    }
-    struct S69_x64gen_Src t212 = f601_x64gen_Gen_pairSrc(p_g, v_ix_183, v_ln_185);
-    f602_x64gen_Gen_aluSrc(p_g, 7LL, 8LL, 0LL, t212);
-    lxl_str t213 = f603_x64gen_idxMsg(p_name);
-    int64_t t214 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
-    int64_t t215 = f604_x64gen_Gen_stub(p_g, 3LL, t213, t214);
-    f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, t215);
-    rt_str_drop(t213);
-    bool r216 = (bool)1LL;
-    return r216;
-  }
-  bool b217 = rt_str_eq(p_name, sl190);
-  if (!b217) {
-    b217 = rt_str_eq(p_name, sl210);
-  }
-  bool b218 = b217;
-  if (b218) {
-    b218 = (bool)(v_nargs_4 == 3LL);
-  }
-  bool b219 = b218;
-  if (b219) {
-    int64_t t220 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
-    bool t221 = f559_x64gen_Gen_isWhere(*p_g, t220);
-    b219 = t221;
-  }
-  bool c222 = b219;
-  if (c222) {
-    int64_t old223 = *&(*p_g)->f_byteDest;
-    *&(*p_g)->f_byteDest = 0LL;
-    int64_t v_dst_224 = old223;
-    bool v_wd_225 = rt_str_eq(p_name, sl210);
+  bool c225 = b222;
+  if (c225) {
     int64_t t226 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
-    int64_t v_sx_227 = t226;
+    int64_t v_ix_227 = t226;
     int64_t t228 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
-    int64_t v_ix_229 = t228;
-    struct S7_x64_Mem t230 = f397_x64gen_Gen_staticMem(*p_g, v_sx_227);
-    struct S7_x64_Mem v_m_231 = t230;
-    bool c232 = (bool)(v_m_231.f_base != -9LL);
-    if (c232) {
-      int64_t t233 = f385_x64gen_Gen_regOf(*p_g, v_ix_229);
-      int64_t v_ri_234 = t233;
-      bool c235 = (bool)(v_ri_234 < 0LL);
-      if (c235) {
-        v_ri_234 = 1LL;
-        bool t236 = f579_x64gen_Gen_simple(*p_g, v_ix_229);
-        bool c237 = t236;
-        if (c237) {
-          f580_x64gen_Gen_genInto(p_g, v_ix_229, 1LL);
+    int64_t v_ln_229 = t228;
+    int64_t t230 = f385_x64gen_Gen_regOf(*p_g, v_ix_227);
+    int64_t v_ri_231 = t230;
+    bool b232 = (bool)(v_ri_231 >= 0LL);
+    if (b232) {
+      bool t233 = f600_x64gen_Gen_srcOnly(*p_g, v_ln_229);
+      b232 = (bool)!t233;
+    }
+    bool b234 = b232;
+    if (b234) {
+      bool t235 = f582_x64gen_Gen_writesReg(*p_g, v_ln_229, v_ri_231);
+      b234 = (bool)!t235;
+    }
+    bool c236 = b234;
+    if (c236) {
+      f386_x64gen_Gen_gen(p_g, v_ln_229);
+      f291_x64_Asm_alu(&(*p_g)->f_a, 7LL, 8LL, v_ri_231, 0LL);
+      lxl_str t237 = f603_x64gen_idxMsg(p_name);
+      int64_t t238 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
+      int64_t t239 = f604_x64gen_Gen_stub(p_g, 3LL, t237, t238);
+      f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, t239);
+      rt_str_drop(t237);
+      f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 0LL, v_ri_231);
+      bool r240 = (bool)1LL;
+      return r240;
+    }
+    bool b241 = (bool)(v_ri_231 < 0LL);
+    if (b241) {
+      bool t242 = f609_x64gen_Gen_memOperand(*p_g, v_ix_227);
+      b241 = t242;
+    }
+    bool b243 = b241;
+    if (b243) {
+      bool t244 = f600_x64gen_Gen_srcOnly(*p_g, v_ln_229);
+      b243 = (bool)!t244;
+    }
+    bool b245 = b243;
+    if (b245) {
+      bool t246 = f579_x64gen_Gen_simple(*p_g, v_ln_229);
+      b245 = (bool)!t246;
+    }
+    bool b247 = b245;
+    if (b247) {
+      bool t248 = f583_x64gen_Gen_pure(*p_g, v_ln_229);
+      b247 = t248;
+    }
+    bool c249 = b247;
+    if (c249) {
+      f386_x64gen_Gen_gen(p_g, v_ln_229);
+      struct S7_x64_Mem t250 = f608_x64gen_Gen_opMem(*p_g, v_ix_227);
+      struct S7_x64_Mem v_m_251 = t250;
+      f664_x64_Asm_aluMR(&(*p_g)->f_a, 7LL, 8LL, v_m_251, 0LL);
+      lxl_str t252 = f603_x64gen_idxMsg(p_name);
+      int64_t t253 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
+      int64_t t254 = f604_x64gen_Gen_stub(p_g, 3LL, t252, t253);
+      f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, t254);
+      rt_str_drop(t252);
+      f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 0LL, v_m_251);
+      bool r255 = (bool)1LL;
+      return r255;
+    }
+    struct S69_x64gen_Src t256 = f601_x64gen_Gen_pairSrc(p_g, v_ix_227, v_ln_229);
+    f602_x64gen_Gen_aluSrc(p_g, 7LL, 8LL, 0LL, t256);
+    lxl_str t257 = f603_x64gen_idxMsg(p_name);
+    int64_t t258 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
+    int64_t t259 = f604_x64gen_Gen_stub(p_g, 3LL, t257, t258);
+    f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, t259);
+    rt_str_drop(t257);
+    bool r260 = (bool)1LL;
+    return r260;
+  }
+  bool b261 = rt_str_eq(p_name, sl190);
+  if (!b261) {
+    b261 = rt_str_eq(p_name, sl210);
+  }
+  bool b262 = b261;
+  if (b262) {
+    b262 = (bool)(v_nargs_4 == 3LL);
+  }
+  bool b263 = b262;
+  if (b263) {
+    int64_t t264 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
+    bool t265 = f559_x64gen_Gen_isWhere(*p_g, t264);
+    b263 = t265;
+  }
+  bool c266 = b263;
+  if (c266) {
+    int64_t old267 = *&(*p_g)->f_byteDest;
+    *&(*p_g)->f_byteDest = 0LL;
+    int64_t v_dst_268 = old267;
+    bool v_wd_269 = rt_str_eq(p_name, sl210);
+    int64_t t270 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
+    int64_t v_sx_271 = t270;
+    int64_t t272 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
+    int64_t v_ix_273 = t272;
+    struct S7_x64_Mem t274 = f397_x64gen_Gen_staticMem(*p_g, v_sx_271);
+    struct S7_x64_Mem v_m_275 = t274;
+    bool c276 = (bool)(v_m_275.f_base != -9LL);
+    if (c276) {
+      int64_t t277 = f385_x64gen_Gen_regOf(*p_g, v_ix_273);
+      int64_t v_ri_278 = t277;
+      bool c279 = (bool)(v_ri_278 < 0LL);
+      if (c279) {
+        v_ri_278 = 1LL;
+        bool t280 = f579_x64gen_Gen_simple(*p_g, v_ix_273);
+        bool c281 = t280;
+        if (c281) {
+          f580_x64gen_Gen_genInto(p_g, v_ix_273, 1LL);
         } else {
-          bool t238 = f739_x64gen_Gen_arithInto(p_g, v_ix_229, 1LL, (bool)1LL, (bool)1LL);
-          bool c239 = (bool)!t238;
-          if (c239) {
-            f386_x64gen_Gen_gen(p_g, v_ix_229);
+          bool t282 = f739_x64gen_Gen_arithInto(p_g, v_ix_273, 1LL, (bool)1LL, (bool)1LL);
+          bool c283 = (bool)!t282;
+          if (c283) {
+            f386_x64gen_Gen_gen(p_g, v_ix_273);
             f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 1LL, 0LL);
           }
         }
       }
-      struct S7_x64_Mem t240 = f443_x64gen_at(v_m_231, 8LL);
-      f458_x64_Asm_loadZX(&(*p_g)->f_a, 4LL, 2LL, t240);
-      f291_x64_Asm_alu(&(*p_g)->f_a, 7LL, 8LL, v_ri_234, 2LL);
-      int64_t t241 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
-      int64_t t242 = f604_x64gen_Gen_stub(p_g, 3LL, sl9147, t241);
-      f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, t242);
-      bool c243 = v_wd_225;
-      if (c243) {
-        struct S7_x64_Mem t244 = f304_x64_mem(v_ri_234, 7LL);
-        f421_x64_Asm_lea(&(*p_g)->f_a, 0LL, t244);
+      struct S7_x64_Mem t284 = f443_x64gen_at(v_m_275, 8LL);
+      f458_x64_Asm_loadZX(&(*p_g)->f_a, 4LL, 2LL, t284);
+      f291_x64_Asm_alu(&(*p_g)->f_a, 7LL, 8LL, v_ri_278, 2LL);
+      int64_t t285 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
+      int64_t t286 = f604_x64gen_Gen_stub(p_g, 3LL, sl9147, t285);
+      f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, t286);
+      bool c287 = v_wd_269;
+      if (c287) {
+        struct S7_x64_Mem t288 = f304_x64_mem(v_ri_278, 7LL);
+        f421_x64_Asm_lea(&(*p_g)->f_a, 0LL, t288);
         f291_x64_Asm_alu(&(*p_g)->f_a, 7LL, 8LL, 0LL, 2LL);
-        int64_t t245 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
-        int64_t t246 = f604_x64gen_Gen_stub(p_g, 3LL, sl9147, t245);
-        f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, t246);
+        int64_t t289 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
+        int64_t t290 = f604_x64gen_Gen_stub(p_g, 3LL, sl9147, t289);
+        f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, t290);
       }
-      f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 0LL, v_m_231);
-      bool c247 = v_wd_225;
-      if (c247) {
-        int64_t t248 = v_dst_224;
-        struct S7_x64_Mem t249 = f425_x64_memx(0LL, v_ri_234, 1LL, 0LL);
-        f307_x64_Asm_load(&(*p_g)->f_a, 8LL, t248, t249);
+      f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 0LL, v_m_275);
+      bool c291 = v_wd_269;
+      if (c291) {
+        int64_t t292 = v_dst_268;
+        struct S7_x64_Mem t293 = f425_x64_memx(0LL, v_ri_278, 1LL, 0LL);
+        f307_x64_Asm_load(&(*p_g)->f_a, 8LL, t292, t293);
       } else {
-        int64_t t250 = v_dst_224;
-        struct S7_x64_Mem t251 = f425_x64_memx(0LL, v_ri_234, 1LL, 0LL);
-        f458_x64_Asm_loadZX(&(*p_g)->f_a, 1LL, t250, t251);
+        int64_t t294 = v_dst_268;
+        struct S7_x64_Mem t295 = f425_x64_memx(0LL, v_ri_278, 1LL, 0LL);
+        f458_x64_Asm_loadZX(&(*p_g)->f_a, 1LL, t294, t295);
       }
-      bool r252 = (bool)1LL;
-      return r252;
+      bool r296 = (bool)1LL;
+      return r296;
     }
-    int64_t t253 = f96_ir_Ir_nk((*p_g)->f_u, v_sx_227);
-    int64_t ifx254;
-    if (t253 == 9LL) {
-      int64_t ix255 = v_sx_227;
-      int64_t t256 = f385_x64gen_Gen_regOf(*p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix255, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11899"))->f_a);
-      ifx254 = t256;
+    int64_t t297 = f96_ir_Ir_nk((*p_g)->f_u, v_sx_271);
+    int64_t ifx298;
+    if (t297 == 9LL) {
+      int64_t ix299 = v_sx_271;
+      int64_t t300 = f385_x64gen_Gen_regOf(*p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix299, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11971"))->f_a);
+      ifx298 = t300;
     } else {
-      ifx254 = -1LL;
+      ifx298 = -1LL;
     }
-    int64_t v_br_257 = ifx254;
-    bool b258 = (bool)(v_br_257 >= 0LL);
-    if (b258) {
-      bool t259 = f582_x64gen_Gen_writesReg(*p_g, v_ix_229, v_br_257);
-      b258 = (bool)!t259;
+    int64_t v_br_301 = ifx298;
+    bool b302 = (bool)(v_br_301 >= 0LL);
+    if (b302) {
+      bool t303 = f582_x64gen_Gen_writesReg(*p_g, v_ix_273, v_br_301);
+      b302 = (bool)!t303;
     }
-    bool b260 = b258;
-    if (b260) {
-      bool t261 = f456_x64gen_Gen_quietTree(*p_g, v_ix_229);
-      b260 = t261;
+    bool b304 = b302;
+    if (b304) {
+      bool t305 = f456_x64gen_Gen_quietTree(*p_g, v_ix_273);
+      b304 = t305;
     }
-    bool c262 = b260;
-    if (c262) {
-      int64_t t263 = f385_x64gen_Gen_regOf(*p_g, v_ix_229);
-      int64_t v_ri_264 = t263;
-      bool c265 = (bool)(v_ri_264 < 0LL);
-      if (c265) {
-        v_ri_264 = 1LL;
-        bool t266 = f579_x64gen_Gen_simple(*p_g, v_ix_229);
-        bool c267 = t266;
-        if (c267) {
-          f580_x64gen_Gen_genInto(p_g, v_ix_229, 1LL);
+    bool c306 = b304;
+    if (c306) {
+      int64_t t307 = f385_x64gen_Gen_regOf(*p_g, v_ix_273);
+      int64_t v_ri_308 = t307;
+      bool c309 = (bool)(v_ri_308 < 0LL);
+      if (c309) {
+        v_ri_308 = 1LL;
+        bool t310 = f579_x64gen_Gen_simple(*p_g, v_ix_273);
+        bool c311 = t310;
+        if (c311) {
+          f580_x64gen_Gen_genInto(p_g, v_ix_273, 1LL);
         } else {
-          bool t268 = f739_x64gen_Gen_arithInto(p_g, v_ix_229, 1LL, (bool)1LL, (bool)1LL);
-          bool c269 = (bool)!t268;
-          if (c269) {
-            f386_x64gen_Gen_gen(p_g, v_ix_229);
+          bool t312 = f739_x64gen_Gen_arithInto(p_g, v_ix_273, 1LL, (bool)1LL, (bool)1LL);
+          bool c313 = (bool)!t312;
+          if (c313) {
+            f386_x64gen_Gen_gen(p_g, v_ix_273);
             f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 1LL, 0LL);
           }
         }
       }
-      struct S7_x64_Mem t270 = f304_x64_mem(v_br_257, 8LL);
-      f458_x64_Asm_loadZX(&(*p_g)->f_a, 4LL, 2LL, t270);
-      f291_x64_Asm_alu(&(*p_g)->f_a, 7LL, 8LL, v_ri_264, 2LL);
-      int64_t t271 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
-      int64_t t272 = f604_x64gen_Gen_stub(p_g, 3LL, sl9147, t271);
-      f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, t272);
-      bool c273 = v_wd_225;
-      if (c273) {
-        struct S7_x64_Mem t274 = f304_x64_mem(v_ri_264, 7LL);
-        f421_x64_Asm_lea(&(*p_g)->f_a, 0LL, t274);
+      struct S7_x64_Mem t314 = f304_x64_mem(v_br_301, 8LL);
+      f458_x64_Asm_loadZX(&(*p_g)->f_a, 4LL, 2LL, t314);
+      f291_x64_Asm_alu(&(*p_g)->f_a, 7LL, 8LL, v_ri_308, 2LL);
+      int64_t t315 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
+      int64_t t316 = f604_x64gen_Gen_stub(p_g, 3LL, sl9147, t315);
+      f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, t316);
+      bool c317 = v_wd_269;
+      if (c317) {
+        struct S7_x64_Mem t318 = f304_x64_mem(v_ri_308, 7LL);
+        f421_x64_Asm_lea(&(*p_g)->f_a, 0LL, t318);
         f291_x64_Asm_alu(&(*p_g)->f_a, 7LL, 8LL, 0LL, 2LL);
-        int64_t t275 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
-        int64_t t276 = f604_x64gen_Gen_stub(p_g, 3LL, sl9147, t275);
-        f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, t276);
+        int64_t t319 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
+        int64_t t320 = f604_x64gen_Gen_stub(p_g, 3LL, sl9147, t319);
+        f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, t320);
       }
-      struct S7_x64_Mem t277 = f304_x64_mem(v_br_257, 0LL);
-      f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 0LL, t277);
-      bool c278 = v_wd_225;
-      if (c278) {
-        int64_t t279 = v_dst_224;
-        struct S7_x64_Mem t280 = f425_x64_memx(0LL, v_ri_264, 1LL, 0LL);
-        f307_x64_Asm_load(&(*p_g)->f_a, 8LL, t279, t280);
+      struct S7_x64_Mem t321 = f304_x64_mem(v_br_301, 0LL);
+      f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 0LL, t321);
+      bool c322 = v_wd_269;
+      if (c322) {
+        int64_t t323 = v_dst_268;
+        struct S7_x64_Mem t324 = f425_x64_memx(0LL, v_ri_308, 1LL, 0LL);
+        f307_x64_Asm_load(&(*p_g)->f_a, 8LL, t323, t324);
       } else {
-        int64_t t281 = v_dst_224;
-        struct S7_x64_Mem t282 = f425_x64_memx(0LL, v_ri_264, 1LL, 0LL);
-        f458_x64_Asm_loadZX(&(*p_g)->f_a, 1LL, t281, t282);
+        int64_t t325 = v_dst_268;
+        struct S7_x64_Mem t326 = f425_x64_memx(0LL, v_ri_308, 1LL, 0LL);
+        f458_x64_Asm_loadZX(&(*p_g)->f_a, 1LL, t325, t326);
       }
-      bool r283 = (bool)1LL;
-      return r283;
+      bool r327 = (bool)1LL;
+      return r327;
     }
-    f386_x64gen_Gen_gen(p_g, v_sx_227);
-    bool t284 = f579_x64gen_Gen_simple(*p_g, v_ix_229);
-    bool c285 = t284;
-    if (c285) {
-      f580_x64gen_Gen_genInto(p_g, v_ix_229, 1LL);
+    f386_x64gen_Gen_gen(p_g, v_sx_271);
+    bool t328 = f579_x64gen_Gen_simple(*p_g, v_ix_273);
+    bool c329 = t328;
+    if (c329) {
+      f580_x64gen_Gen_genInto(p_g, v_ix_273, 1LL);
     } else {
-      int64_t t286 = v_ix_229;
-      bool t287 = f456_x64gen_Gen_quietTree(*p_g, v_ix_229);
-      struct S70_x64gen_Hold t288 = f585_x64gen_Gen_hold(p_g, t286, t287);
-      struct S70_x64gen_Hold v_h_289 = t288;
-      f386_x64gen_Gen_gen(p_g, v_ix_229);
-      f586_x64gen_Gen_unhold(p_g, v_h_289);
+      int64_t t330 = v_ix_273;
+      bool t331 = f456_x64gen_Gen_quietTree(*p_g, v_ix_273);
+      struct S70_x64gen_Hold t332 = f585_x64gen_Gen_hold(p_g, t330, t331);
+      struct S70_x64gen_Hold v_h_333 = t332;
+      f386_x64gen_Gen_gen(p_g, v_ix_273);
+      f586_x64gen_Gen_unhold(p_g, v_h_333);
       f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 1LL, 0LL);
-      f588_x64gen_Gen_unholdInto(p_g, v_h_289, 0LL);
+      f588_x64gen_Gen_unholdInto(p_g, v_h_333, 0LL);
     }
-    struct S7_x64_Mem t290 = f304_x64_mem(0LL, 8LL);
-    f458_x64_Asm_loadZX(&(*p_g)->f_a, 4LL, 2LL, t290);
+    struct S7_x64_Mem t334 = f304_x64_mem(0LL, 8LL);
+    f458_x64_Asm_loadZX(&(*p_g)->f_a, 4LL, 2LL, t334);
     f291_x64_Asm_alu(&(*p_g)->f_a, 7LL, 8LL, 1LL, 2LL);
-    int64_t t291 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
-    int64_t t292 = f604_x64gen_Gen_stub(p_g, 3LL, sl9147, t291);
-    f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, t292);
-    bool c293 = v_wd_225;
-    if (c293) {
+    int64_t t335 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
+    int64_t t336 = f604_x64gen_Gen_stub(p_g, 3LL, sl9147, t335);
+    f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, t336);
+    bool c337 = v_wd_269;
+    if (c337) {
       f289_x64_Asm_aluI(&(*p_g)->f_a, 0LL, 8LL, 1LL, 7LL);
       f291_x64_Asm_alu(&(*p_g)->f_a, 7LL, 8LL, 1LL, 2LL);
-      int64_t t294 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
-      int64_t t295 = f604_x64gen_Gen_stub(p_g, 3LL, sl9147, t294);
-      f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, t295);
+      int64_t t338 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
+      int64_t t339 = f604_x64gen_Gen_stub(p_g, 3LL, sl9147, t338);
+      f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, t339);
       f289_x64_Asm_aluI(&(*p_g)->f_a, 5LL, 8LL, 1LL, 7LL);
     }
-    struct S7_x64_Mem t296 = f304_x64_mem(0LL, 0LL);
-    f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 0LL, t296);
-    bool c297 = v_wd_225;
-    if (c297) {
-      int64_t t298 = v_dst_224;
-      struct S7_x64_Mem t299 = f425_x64_memx(0LL, 1LL, 1LL, 0LL);
-      f307_x64_Asm_load(&(*p_g)->f_a, 8LL, t298, t299);
+    struct S7_x64_Mem t340 = f304_x64_mem(0LL, 0LL);
+    f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 0LL, t340);
+    bool c341 = v_wd_269;
+    if (c341) {
+      int64_t t342 = v_dst_268;
+      struct S7_x64_Mem t343 = f425_x64_memx(0LL, 1LL, 1LL, 0LL);
+      f307_x64_Asm_load(&(*p_g)->f_a, 8LL, t342, t343);
     } else {
-      int64_t t300 = v_dst_224;
-      struct S7_x64_Mem t301 = f425_x64_memx(0LL, 1LL, 1LL, 0LL);
-      f458_x64_Asm_loadZX(&(*p_g)->f_a, 1LL, t300, t301);
+      int64_t t344 = v_dst_268;
+      struct S7_x64_Mem t345 = f425_x64_memx(0LL, 1LL, 1LL, 0LL);
+      f458_x64_Asm_loadZX(&(*p_g)->f_a, 1LL, t344, t345);
     }
-    bool r302 = (bool)1LL;
-    return r302;
+    bool r346 = (bool)1LL;
+    return r346;
   }
-  bool b303 = rt_str_eq(p_name, sl408);
-  if (b303) {
-    b303 = (bool)(v_nargs_4 == 5LL);
+  bool b347 = rt_str_eq(p_name, sl408);
+  if (b347) {
+    b347 = (bool)(v_nargs_4 == 5LL);
   }
-  bool b304 = b303;
-  if (b304) {
-    int64_t t305 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 4LL);
-    bool t306 = f559_x64gen_Gen_isWhere(*p_g, t305);
-    b304 = t306;
+  bool b348 = b347;
+  if (b348) {
+    int64_t t349 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 4LL);
+    bool t350 = f559_x64gen_Gen_isWhere(*p_g, t349);
+    b348 = t350;
   }
-  bool c307 = b304;
-  if (c307) {
-    int64_t t308 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
-    int64_t v_sa_309 = t308;
-    int64_t t310 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
-    int64_t v_ia_311 = t310;
-    int64_t t312 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
-    int64_t v_ja_313 = t312;
-    int64_t t314 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 3LL);
-    int64_t v_sza_315 = t314;
-    bool t316 = f567_x64gen_Gen_frameAggr(*p_g, v_sa_309);
-    bool b317 = t316;
-    if (b317) {
-      bool t318 = f579_x64gen_Gen_simple(*p_g, v_ia_311);
-      b317 = t318;
+  bool c351 = b348;
+  if (c351) {
+    int64_t t352 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
+    int64_t v_sa_353 = t352;
+    int64_t t354 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
+    int64_t v_ia_355 = t354;
+    int64_t t356 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
+    int64_t v_ja_357 = t356;
+    int64_t t358 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 3LL);
+    int64_t v_sza_359 = t358;
+    bool t360 = f567_x64gen_Gen_frameAggr(*p_g, v_sa_353);
+    bool b361 = t360;
+    if (b361) {
+      bool t362 = f579_x64gen_Gen_simple(*p_g, v_ia_355);
+      b361 = t362;
     }
-    bool b319 = b317;
-    if (b319) {
-      bool t320 = f579_x64gen_Gen_simple(*p_g, v_ja_313);
-      b319 = t320;
+    bool b363 = b361;
+    if (b363) {
+      bool t364 = f579_x64gen_Gen_simple(*p_g, v_ja_357);
+      b363 = t364;
     }
-    bool b321 = b319;
-    if (b321) {
-      int64_t t322 = f385_x64gen_Gen_regOf(*p_g, v_ja_313);
-      b321 = (bool)(t322 != 7LL);
+    bool b365 = b363;
+    if (b365) {
+      int64_t t366 = f385_x64gen_Gen_regOf(*p_g, v_ja_357);
+      b365 = (bool)(t366 != 7LL);
     }
-    bool b323 = b321;
-    if (b323) {
-      int64_t t324 = f96_ir_Ir_nk((*p_g)->f_u, v_sza_315);
-      b323 = (bool)(t324 == 1LL);
+    bool b367 = b365;
+    if (b367) {
+      int64_t t368 = f96_ir_Ir_nk((*p_g)->f_u, v_sza_359);
+      b367 = (bool)(t368 == 1LL);
     }
-    bool c325 = b323;
-    if (c325) {
-      int64_t ix326 = v_sza_315;
-      int64_t v_sz_327 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix326, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11954"))->f_v;
-      bool b328 = (bool)(v_sz_327 == 1LL);
-      if (!b328) {
-        b328 = (bool)(v_sz_327 == 2LL);
+    bool c369 = b367;
+    if (c369) {
+      int64_t ix370 = v_sza_359;
+      int64_t v_sz_371 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix370, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12026"))->f_v;
+      bool b372 = (bool)(v_sz_371 == 1LL);
+      if (!b372) {
+        b372 = (bool)(v_sz_371 == 2LL);
       }
-      bool b329 = b328;
-      if (!b329) {
-        b329 = (bool)(v_sz_327 == 4LL);
+      bool b373 = b372;
+      if (!b373) {
+        b373 = (bool)(v_sz_371 == 4LL);
       }
-      bool b330 = b329;
-      if (!b330) {
-        b330 = (bool)(v_sz_327 == 8LL);
+      bool b374 = b373;
+      if (!b374) {
+        b374 = (bool)(v_sz_371 == 8LL);
       }
-      bool b331 = b330;
-      if (!b331) {
-        b331 = (bool)(v_sz_327 == 16LL);
+      bool b375 = b374;
+      if (!b375) {
+        b375 = (bool)(v_sz_371 == 16LL);
       }
-      bool b332 = b331;
-      if (!b332) {
-        b332 = (bool)(v_sz_327 == 24LL);
+      bool b376 = b375;
+      if (!b376) {
+        b376 = (bool)(v_sz_371 == 24LL);
       }
-      bool b333 = b332;
-      if (!b333) {
-        b333 = (bool)(v_sz_327 == 32LL);
+      bool b377 = b376;
+      if (!b377) {
+        b377 = (bool)(v_sz_371 == 32LL);
       }
-      bool c334 = b333;
-      if (c334) {
-        struct S7_x64_Mem t335 = f384_x64gen_Gen_place(p_g, v_sa_309);
-        struct S7_x64_Mem v_m_336 = t335;
-        int64_t t337 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 4LL);
-        int64_t t338 = f604_x64gen_Gen_stub(p_g, 3LL, sl9148, t337);
-        int64_t v_st_339 = t338;
-        bool c340 = (*p_g)->f_win;
-        if (c340) {
+      bool c378 = b377;
+      if (c378) {
+        struct S7_x64_Mem t379 = f384_x64gen_Gen_place(p_g, v_sa_353);
+        struct S7_x64_Mem v_m_380 = t379;
+        int64_t t381 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 4LL);
+        int64_t t382 = f604_x64gen_Gen_stub(p_g, 3LL, sl9148, t381);
+        int64_t v_st_383 = t382;
+        bool c384 = (*p_g)->f_win;
+        if (c384) {
           f264_x64_Asm_push(&(*p_g)->f_a, 7LL);
         }
-        bool c341 = (*p_g)->f_win;
-        if (c341) {
+        bool c385 = (*p_g)->f_win;
+        if (c385) {
           f264_x64_Asm_push(&(*p_g)->f_a, 6LL);
         }
-        f580_x64gen_Gen_genInto(p_g, v_ia_311, 7LL);
-        f580_x64gen_Gen_genInto(p_g, v_ja_313, 6LL);
-        struct S7_x64_Mem t342 = f443_x64gen_at(v_m_336, 8LL);
-        f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 2LL, t342);
+        f580_x64gen_Gen_genInto(p_g, v_ia_355, 7LL);
+        f580_x64gen_Gen_genInto(p_g, v_ja_357, 6LL);
+        struct S7_x64_Mem t386 = f443_x64gen_at(v_m_380, 8LL);
+        f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 2LL, t386);
         f291_x64_Asm_alu(&(*p_g)->f_a, 7LL, 8LL, 7LL, 2LL);
-        f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, v_st_339);
+        f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, v_st_383);
         f291_x64_Asm_alu(&(*p_g)->f_a, 7LL, 8LL, 6LL, 2LL);
-        f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, v_st_339);
-        f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 0LL, v_m_336);
-        bool c343 = (bool)(v_sz_327 == 1LL);
-        if (c343) {
+        f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, v_st_383);
+        f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 0LL, v_m_380);
+        bool c387 = (bool)(v_sz_371 == 1LL);
+        if (c387) {
           f291_x64_Asm_alu(&(*p_g)->f_a, 0LL, 8LL, 7LL, 0LL);
           f291_x64_Asm_alu(&(*p_g)->f_a, 0LL, 8LL, 6LL, 0LL);
         } else {
-          bool b344 = (bool)(v_sz_327 == 2LL);
-          if (!b344) {
-            b344 = (bool)(v_sz_327 == 4LL);
+          bool b388 = (bool)(v_sz_371 == 2LL);
+          if (!b388) {
+            b388 = (bool)(v_sz_371 == 4LL);
           }
-          bool b345 = b344;
-          if (!b345) {
-            b345 = (bool)(v_sz_327 == 8LL);
+          bool b389 = b388;
+          if (!b389) {
+            b389 = (bool)(v_sz_371 == 8LL);
           }
-          bool c346 = b345;
-          if (c346) {
-            struct S7_x64_Mem t347 = f425_x64_memx(0LL, 7LL, v_sz_327, 0LL);
-            f421_x64_Asm_lea(&(*p_g)->f_a, 7LL, t347);
-            struct S7_x64_Mem t348 = f425_x64_memx(0LL, 6LL, v_sz_327, 0LL);
-            f421_x64_Asm_lea(&(*p_g)->f_a, 6LL, t348);
+          bool c390 = b389;
+          if (c390) {
+            struct S7_x64_Mem t391 = f425_x64_memx(0LL, 7LL, v_sz_371, 0LL);
+            f421_x64_Asm_lea(&(*p_g)->f_a, 7LL, t391);
+            struct S7_x64_Mem t392 = f425_x64_memx(0LL, 6LL, v_sz_371, 0LL);
+            f421_x64_Asm_lea(&(*p_g)->f_a, 6LL, t392);
           } else {
-            bool c349 = (bool)(v_sz_327 == 16LL);
-            if (c349) {
+            bool c393 = (bool)(v_sz_371 == 16LL);
+            if (c393) {
               f427_x64_Asm_shiftI(&(*p_g)->f_a, 4LL, 8LL, 7LL, 4LL);
               f427_x64_Asm_shiftI(&(*p_g)->f_a, 4LL, 8LL, 6LL, 4LL);
               f291_x64_Asm_alu(&(*p_g)->f_a, 0LL, 8LL, 7LL, 0LL);
               f291_x64_Asm_alu(&(*p_g)->f_a, 0LL, 8LL, 6LL, 0LL);
             } else {
-              bool c350 = (bool)(v_sz_327 == 24LL);
-              if (c350) {
+              bool c394 = (bool)(v_sz_371 == 24LL);
+              if (c394) {
                 f428_x64_Asm_imulI(&(*p_g)->f_a, 8LL, 7LL, 7LL, 24LL);
                 f428_x64_Asm_imulI(&(*p_g)->f_a, 8LL, 6LL, 6LL, 24LL);
                 f291_x64_Asm_alu(&(*p_g)->f_a, 0LL, 8LL, 7LL, 0LL);
@@ -65802,479 +65915,479 @@ static bool f733_x64gen_Gen_inlineRt(struct S44_x64gen_Gen**p_g, int64_t p_e, lx
             }
           }
         }
-        bool c351 = (bool)(v_sz_327 < 8LL);
-        if (c351) {
-          int64_t t352 = v_sz_327;
-          struct S7_x64_Mem t353 = f304_x64_mem(7LL, 0LL);
-          f458_x64_Asm_loadZX(&(*p_g)->f_a, t352, 0LL, t353);
-          int64_t t354 = v_sz_327;
-          struct S7_x64_Mem t355 = f304_x64_mem(6LL, 0LL);
-          f458_x64_Asm_loadZX(&(*p_g)->f_a, t354, 1LL, t355);
-          int64_t t356 = v_sz_327;
-          struct S7_x64_Mem t357 = f304_x64_mem(7LL, 0LL);
-          f342_x64_Asm_store(&(*p_g)->f_a, t356, t357, 1LL);
-          int64_t t358 = v_sz_327;
-          struct S7_x64_Mem t359 = f304_x64_mem(6LL, 0LL);
-          f342_x64_Asm_store(&(*p_g)->f_a, t358, t359, 0LL);
+        bool c395 = (bool)(v_sz_371 < 8LL);
+        if (c395) {
+          int64_t t396 = v_sz_371;
+          struct S7_x64_Mem t397 = f304_x64_mem(7LL, 0LL);
+          f458_x64_Asm_loadZX(&(*p_g)->f_a, t396, 0LL, t397);
+          int64_t t398 = v_sz_371;
+          struct S7_x64_Mem t399 = f304_x64_mem(6LL, 0LL);
+          f458_x64_Asm_loadZX(&(*p_g)->f_a, t398, 1LL, t399);
+          int64_t t400 = v_sz_371;
+          struct S7_x64_Mem t401 = f304_x64_mem(7LL, 0LL);
+          f342_x64_Asm_store(&(*p_g)->f_a, t400, t401, 1LL);
+          int64_t t402 = v_sz_371;
+          struct S7_x64_Mem t403 = f304_x64_mem(6LL, 0LL);
+          f342_x64_Asm_store(&(*p_g)->f_a, t402, t403, 0LL);
         } else {
-          int64_t v_off_360 = 0LL;
+          int64_t v_off_404 = 0LL;
           while (1) {
-            bool c361 = (bool)(v_off_360 < v_sz_327);
-            if (!c361) {
+            bool c405 = (bool)(v_off_404 < v_sz_371);
+            if (!c405) {
               break;
             }
-            struct S7_x64_Mem t362 = f304_x64_mem(7LL, v_off_360);
-            f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 0LL, t362);
-            struct S7_x64_Mem t363 = f304_x64_mem(6LL, v_off_360);
-            f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 1LL, t363);
-            struct S7_x64_Mem t364 = f304_x64_mem(7LL, v_off_360);
-            f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t364, 1LL);
-            struct S7_x64_Mem t365 = f304_x64_mem(6LL, v_off_360);
-            f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t365, 0LL);
-            v_off_360 = rt_add_int(v_off_360, 8LL, "x64gen.lxl:12006");
+            struct S7_x64_Mem t406 = f304_x64_mem(7LL, v_off_404);
+            f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 0LL, t406);
+            struct S7_x64_Mem t407 = f304_x64_mem(6LL, v_off_404);
+            f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 1LL, t407);
+            struct S7_x64_Mem t408 = f304_x64_mem(7LL, v_off_404);
+            f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t408, 1LL);
+            struct S7_x64_Mem t409 = f304_x64_mem(6LL, v_off_404);
+            f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t409, 0LL);
+            v_off_404 = rt_add_int(v_off_404, 8LL, "x64gen.lxl:12078");
           }
         }
-        bool c366 = (*p_g)->f_win;
-        if (c366) {
+        bool c410 = (*p_g)->f_win;
+        if (c410) {
           f293_x64_Asm_pop(&(*p_g)->f_a, 6LL);
         }
-        bool c367 = (*p_g)->f_win;
-        if (c367) {
+        bool c411 = (*p_g)->f_win;
+        if (c411) {
           f293_x64_Asm_pop(&(*p_g)->f_a, 7LL);
         }
-        bool r368 = (bool)1LL;
-        return r368;
+        bool r412 = (bool)1LL;
+        return r412;
       }
     }
   }
-  int64_t t369 = f758_x64gen_Gen_dropInline(*p_g, p_e);
-  int64_t v_dk_370 = t369;
-  bool c371 = (bool)(v_dk_370 > 0LL);
-  if (c371) {
-    int64_t t372 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
-    struct S7_x64_Mem t373 = f384_x64gen_Gen_place(p_g, t372);
-    struct S7_x64_Mem v_m_374 = t373;
-    bool b375 = (bool)((*p_g)->f_loops == 0LL);
-    if (b375) {
-      b375 = (bool)!(*p_g)->f_win;
+  int64_t t413 = f759_x64gen_Gen_dropInline(*p_g, p_e);
+  int64_t v_dk_414 = t413;
+  bool c415 = (bool)(v_dk_414 > 0LL);
+  if (c415) {
+    int64_t t416 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
+    struct S7_x64_Mem t417 = f384_x64gen_Gen_place(p_g, t416);
+    struct S7_x64_Mem v_m_418 = t417;
+    bool b419 = (bool)((*p_g)->f_loops == 0LL);
+    if (b419) {
+      b419 = (bool)!(*p_g)->f_win;
     }
-    bool c376 = b375;
-    if (c376) {
-      f421_x64_Asm_lea(&(*p_g)->f_a, 7LL, v_m_374);
-      int64_t t378 = f328_x64gen_Gen_symGrowTramp(p_g, v_dk_370 == 1LL ? 4LL : 5LL);
-      f272_x64_Asm_callSym(&(*p_g)->f_a, t378);
-      bool r379 = (bool)1LL;
-      return r379;
+    bool c420 = b419;
+    if (c420) {
+      f421_x64_Asm_lea(&(*p_g)->f_a, 7LL, v_m_418);
+      int64_t t422 = f328_x64gen_Gen_symGrowTramp(p_g, v_dk_414 == 1LL ? 4LL : 5LL);
+      f272_x64_Asm_callSym(&(*p_g)->f_a, t422);
+      bool r423 = (bool)1LL;
+      return r423;
     }
-    int64_t t380 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
-    int64_t v_done_381 = t380;
-    int64_t v_argR_383 = (*p_g)->f_win ? 1LL : 7LL;
-    bool c384 = (bool)(v_dk_370 == 1LL);
-    if (c384) {
-      struct S7_x64_Mem t385 = f443_x64gen_at(v_m_374, 12LL);
-      f305_x64_Asm_aluMI(&(*p_g)->f_a, 7LL, 4LL, t385, 0LL);
-      f306_x64_Asm_jcc(&(*p_g)->f_a, 4LL, v_done_381);
-      f307_x64_Asm_load(&(*p_g)->f_a, 8LL, v_argR_383, v_m_374);
+    int64_t t424 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
+    int64_t v_done_425 = t424;
+    int64_t v_argR_427 = (*p_g)->f_win ? 1LL : 7LL;
+    bool c428 = (bool)(v_dk_414 == 1LL);
+    if (c428) {
+      struct S7_x64_Mem t429 = f443_x64gen_at(v_m_418, 12LL);
+      f305_x64_Asm_aluMI(&(*p_g)->f_a, 7LL, 4LL, t429, 0LL);
+      f306_x64_Asm_jcc(&(*p_g)->f_a, 4LL, v_done_425);
+      f307_x64_Asm_load(&(*p_g)->f_a, 8LL, v_argR_427, v_m_418);
     } else {
-      f307_x64_Asm_load(&(*p_g)->f_a, 8LL, v_argR_383, v_m_374);
-      f309_x64_Asm_test(&(*p_g)->f_a, 8LL, v_argR_383, v_argR_383);
-      f306_x64_Asm_jcc(&(*p_g)->f_a, 4LL, v_done_381);
+      f307_x64_Asm_load(&(*p_g)->f_a, 8LL, v_argR_427, v_m_418);
+      f309_x64_Asm_test(&(*p_g)->f_a, 8LL, v_argR_427, v_argR_427);
+      f306_x64_Asm_jcc(&(*p_g)->f_a, 4LL, v_done_425);
     }
     f267_x64gen_Gen_callRt(p_g, sl329);
-    f299_x64_Asm_bind(&(*p_g)->f_a, v_done_381);
-    bool r386 = (bool)1LL;
-    return r386;
+    f299_x64_Asm_bind(&(*p_g)->f_a, v_done_425);
+    bool r430 = (bool)1LL;
+    return r430;
   }
-  int64_t t387 = f565_x64gen_Gen_memInline(*p_g, p_e);
-  int64_t v_mk_388 = t387;
-  bool c389 = (bool)(v_mk_388 == 1LL);
-  if (c389) {
-    int64_t t390 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
-    int64_t v_a_391 = t390;
-    int64_t ix392 = v_a_391;
-    struct S68_x64gen_IntK t393 = f574_x64gen_Gen_intConst(*p_g, v_a_391, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix392, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12046"))->f_ty);
-    int64_t v_sz_394 = t393.f_v;
-    bool c395 = (bool)(v_sz_394 == 0LL);
-    if (c395) {
-      v_sz_394 = 1LL;
+  int64_t t431 = f565_x64gen_Gen_memInline(*p_g, p_e);
+  int64_t v_mk_432 = t431;
+  bool c433 = (bool)(v_mk_432 == 1LL);
+  if (c433) {
+    int64_t t434 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
+    int64_t v_a_435 = t434;
+    int64_t ix436 = v_a_435;
+    struct S68_x64gen_IntK t437 = f574_x64gen_Gen_intConst(*p_g, v_a_435, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix436, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12118"))->f_ty);
+    int64_t v_sz_438 = t437.f_v;
+    bool c439 = (bool)(v_sz_438 == 0LL);
+    if (c439) {
+      v_sz_438 = 1LL;
     }
-    int64_t v_at_396 = rt_add_int(24LL, rt_mul_int(8LL, rt_shr_int(rt_add_int(v_sz_394, 7LL, "x64gen.lxl:12048"), 4LL, "x64gen.lxl:12048"), "x64gen.lxl:12048"), "x64gen.lxl:12048");
-    int64_t t397 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
-    int64_t v_slow_398 = t397;
-    int64_t t399 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
-    int64_t v_done_400 = t399;
-    struct S63_x64gen_Grow t401 = (struct S63_x64gen_Grow){.f_label = v_slow_398, .f_back = v_done_400, .f_size = v_sz_394, .f_mem = 1LL};
-    struct S63_x64gen_Grow ap402 = t401;
-    *(struct S63_x64gen_Grow*)rt_arr_push(&(*p_g)->f_grows, 32ULL) = ap402;
-    int64_t t403 = f271_x64gen_Gen_symRt(p_g, sl937);
-    f266_x64_Asm_movRSym(&(*p_g)->f_a, 2LL, t403, 0LL);
-    struct S7_x64_Mem t404 = f304_x64_mem(2LL, 0LL);
-    f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 0LL, t404);
+    int64_t v_at_440 = rt_add_int(24LL, rt_mul_int(8LL, rt_shr_int(rt_add_int(v_sz_438, 7LL, "x64gen.lxl:12120"), 4LL, "x64gen.lxl:12120"), "x64gen.lxl:12120"), "x64gen.lxl:12120");
+    int64_t t441 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
+    int64_t v_slow_442 = t441;
+    int64_t t443 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
+    int64_t v_done_444 = t443;
+    struct S63_x64gen_Grow t445 = (struct S63_x64gen_Grow){.f_label = v_slow_442, .f_back = v_done_444, .f_size = v_sz_438, .f_mem = 1LL};
+    struct S63_x64gen_Grow ap446 = t445;
+    *(struct S63_x64gen_Grow*)rt_arr_push(&(*p_g)->f_grows, 32ULL) = ap446;
+    int64_t t447 = f271_x64gen_Gen_symRt(p_g, sl937);
+    f266_x64_Asm_movRSym(&(*p_g)->f_a, 2LL, t447, 0LL);
+    struct S7_x64_Mem t448 = f304_x64_mem(2LL, 0LL);
+    f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 0LL, t448);
     f309_x64_Asm_test(&(*p_g)->f_a, 8LL, 0LL, 0LL);
-    f306_x64_Asm_jcc(&(*p_g)->f_a, 4LL, v_slow_398);
-    struct S7_x64_Mem t405 = f304_x64_mem(2LL, v_at_396);
-    f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 0LL, t405);
+    f306_x64_Asm_jcc(&(*p_g)->f_a, 4LL, v_slow_442);
+    struct S7_x64_Mem t449 = f304_x64_mem(2LL, v_at_440);
+    f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 0LL, t449);
     f309_x64_Asm_test(&(*p_g)->f_a, 8LL, 0LL, 0LL);
-    f306_x64_Asm_jcc(&(*p_g)->f_a, 4LL, v_slow_398);
-    struct S7_x64_Mem t406 = f304_x64_mem(0LL, 0LL);
-    f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 1LL, t406);
-    struct S7_x64_Mem t407 = f304_x64_mem(2LL, v_at_396);
-    f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t407, 1LL);
-    struct S7_x64_Mem t408 = f304_x64_mem(2LL, 16LL);
-    f305_x64_Asm_aluMI(&(*p_g)->f_a, 0LL, 8LL, t408, 1LL);
-    f299_x64_Asm_bind(&(*p_g)->f_a, v_done_400);
-    bool r409 = (bool)1LL;
-    return r409;
+    f306_x64_Asm_jcc(&(*p_g)->f_a, 4LL, v_slow_442);
+    struct S7_x64_Mem t450 = f304_x64_mem(0LL, 0LL);
+    f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 1LL, t450);
+    struct S7_x64_Mem t451 = f304_x64_mem(2LL, v_at_440);
+    f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t451, 1LL);
+    struct S7_x64_Mem t452 = f304_x64_mem(2LL, 16LL);
+    f305_x64_Asm_aluMI(&(*p_g)->f_a, 0LL, 8LL, t452, 1LL);
+    f299_x64_Asm_bind(&(*p_g)->f_a, v_done_444);
+    bool r453 = (bool)1LL;
+    return r453;
   }
-  bool b410 = rt_str_eq(p_name, sl317);
-  if (b410) {
-    b410 = (*p_g)->f_dyn;
+  bool b454 = rt_str_eq(p_name, sl317);
+  if (b454) {
+    b454 = (*p_g)->f_dyn;
   }
-  bool b411 = b410;
-  if (b411) {
-    bool t412 = f573_x64gen_Gen_kern(*p_g);
-    b411 = (bool)!t412;
+  bool b455 = b454;
+  if (b455) {
+    bool t456 = f573_x64gen_Gen_kern(*p_g);
+    b455 = (bool)!t456;
   }
-  bool b413 = b411;
-  if (b413) {
-    b413 = (bool)(v_nargs_4 == 1LL);
+  bool b457 = b455;
+  if (b457) {
+    b457 = (bool)(v_nargs_4 == 1LL);
   }
-  bool c414 = b413;
-  if (c414) {
-    int64_t t415 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
-    int64_t v_a_416 = t415;
-    int64_t ix417 = v_a_416;
-    struct S68_x64gen_IntK t418 = f574_x64gen_Gen_intConst(*p_g, v_a_416, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix417, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12067"))->f_ty);
-    struct S68_x64gen_IntK v_k_419 = t418;
-    bool b420 = (bool)(v_k_419.f_c == 0LL);
-    if (b420) {
-      b420 = (bool)(v_k_419.f_v >= 0LL);
+  bool c458 = b457;
+  if (c458) {
+    int64_t t459 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
+    int64_t v_a_460 = t459;
+    int64_t ix461 = v_a_460;
+    struct S68_x64gen_IntK t462 = f574_x64gen_Gen_intConst(*p_g, v_a_460, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix461, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12139"))->f_ty);
+    struct S68_x64gen_IntK v_k_463 = t462;
+    bool b464 = (bool)(v_k_463.f_c == 0LL);
+    if (b464) {
+      b464 = (bool)(v_k_463.f_v >= 0LL);
     }
-    bool b421 = b420;
-    if (b421) {
-      b421 = (bool)(v_k_419.f_v <= 120LL);
+    bool b465 = b464;
+    if (b465) {
+      b465 = (bool)(v_k_463.f_v <= 120LL);
     }
-    bool c422 = b421;
-    if (c422) {
-      int64_t v_sz_423 = v_k_419.f_v;
-      bool c424 = (bool)(v_sz_423 == 0LL);
-      if (c424) {
-        v_sz_423 = 1LL;
+    bool c466 = b465;
+    if (c466) {
+      int64_t v_sz_467 = v_k_463.f_v;
+      bool c468 = (bool)(v_sz_467 == 0LL);
+      if (c468) {
+        v_sz_467 = 1LL;
       }
-      int64_t v_c_425 = rt_shr_int(rt_add_int(v_sz_423, 7LL, "x64gen.lxl:12071"), 4LL, "x64gen.lxl:12071");
-      lxl_str t426 = sl9157;
-      lxl_str t427 = rt_int_to_str(v_c_425);
-      lxl_str t428 = rt_str_concat(t426, t427);
-      f267_x64gen_Gen_callRt(p_g, t428);
-      rt_str_drop(t428);
-      rt_str_drop(t427);
-      rt_str_drop(t426);
-      bool r429 = (bool)1LL;
-      return r429;
+      int64_t v_c_469 = rt_shr_int(rt_add_int(v_sz_467, 7LL, "x64gen.lxl:12143"), 4LL, "x64gen.lxl:12143");
+      lxl_str t470 = sl9157;
+      lxl_str t471 = rt_int_to_str(v_c_469);
+      lxl_str t472 = rt_str_concat(t470, t471);
+      f267_x64gen_Gen_callRt(p_g, t472);
+      rt_str_drop(t472);
+      rt_str_drop(t471);
+      rt_str_drop(t470);
+      bool r473 = (bool)1LL;
+      return r473;
     }
   }
-  bool c430 = (bool)(v_mk_388 == 2LL);
-  if (c430) {
-    int64_t t431 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
-    f386_x64gen_Gen_gen(p_g, t431);
-    int64_t t432 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
-    int64_t v_slow_433 = t432;
-    int64_t t434 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
-    int64_t v_done_435 = t434;
-    struct S63_x64gen_Grow t436 = (struct S63_x64gen_Grow){.f_label = v_slow_433, .f_back = v_done_435, .f_size = 0LL, .f_mem = 2LL};
-    struct S63_x64gen_Grow ap437 = t436;
-    *(struct S63_x64gen_Grow*)rt_arr_push(&(*p_g)->f_grows, 32ULL) = ap437;
+  bool c474 = (bool)(v_mk_432 == 2LL);
+  if (c474) {
+    int64_t t475 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
+    f386_x64gen_Gen_gen(p_g, t475);
+    int64_t t476 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
+    int64_t v_slow_477 = t476;
+    int64_t t478 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
+    int64_t v_done_479 = t478;
+    struct S63_x64gen_Grow t480 = (struct S63_x64gen_Grow){.f_label = v_slow_477, .f_back = v_done_479, .f_size = 0LL, .f_mem = 2LL};
+    struct S63_x64gen_Grow ap481 = t480;
+    *(struct S63_x64gen_Grow*)rt_arr_push(&(*p_g)->f_grows, 32ULL) = ap481;
     f309_x64_Asm_test(&(*p_g)->f_a, 8LL, 0LL, 0LL);
-    f306_x64_Asm_jcc(&(*p_g)->f_a, 4LL, v_done_435);
-    int64_t t438 = f271_x64gen_Gen_symRt(p_g, sl937);
-    f266_x64_Asm_movRSym(&(*p_g)->f_a, 2LL, t438, 0LL);
-    struct S7_x64_Mem t439 = f304_x64_mem(2LL, 0LL);
-    f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 1LL, t439);
+    f306_x64_Asm_jcc(&(*p_g)->f_a, 4LL, v_done_479);
+    int64_t t482 = f271_x64gen_Gen_symRt(p_g, sl937);
+    f266_x64_Asm_movRSym(&(*p_g)->f_a, 2LL, t482, 0LL);
+    struct S7_x64_Mem t483 = f304_x64_mem(2LL, 0LL);
+    f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 1LL, t483);
     f309_x64_Asm_test(&(*p_g)->f_a, 8LL, 1LL, 1LL);
-    f306_x64_Asm_jcc(&(*p_g)->f_a, 4LL, v_slow_433);
-    struct S7_x64_Mem t440 = f304_x64_mem(2LL, 8LL);
-    f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 1LL, t440);
+    f306_x64_Asm_jcc(&(*p_g)->f_a, 4LL, v_slow_477);
+    struct S7_x64_Mem t484 = f304_x64_mem(2LL, 8LL);
+    f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 1LL, t484);
     f291_x64_Asm_alu(&(*p_g)->f_a, 6LL, 8LL, 1LL, 0LL);
     f427_x64_Asm_shiftI(&(*p_g)->f_a, 5LL, 8LL, 1LL, 21LL);
-    f306_x64_Asm_jcc(&(*p_g)->f_a, 5LL, v_slow_433);
-    struct S7_x64_Mem t441 = f304_x64_mem(0LL, -8LL);
-    f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 1LL, t441);
+    f306_x64_Asm_jcc(&(*p_g)->f_a, 5LL, v_slow_477);
+    struct S7_x64_Mem t485 = f304_x64_mem(0LL, -8LL);
+    f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 1LL, t485);
     f289_x64_Asm_aluI(&(*p_g)->f_a, 7LL, 8LL, 1LL, 40LL);
-    f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, v_slow_433);
-    struct S7_x64_Mem t442 = f304_x64_mem(2LL, 16LL);
-    f305_x64_Asm_aluMI(&(*p_g)->f_a, 5LL, 8LL, t442, 1LL);
-    struct S7_x64_Mem t443 = f425_x64_memx(2LL, 1LL, 8LL, 24LL);
-    f421_x64_Asm_lea(&(*p_g)->f_a, 1LL, t443);
-    struct S7_x64_Mem t444 = f304_x64_mem(1LL, 0LL);
-    f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 2LL, t444);
-    struct S7_x64_Mem t445 = f304_x64_mem(0LL, 0LL);
-    f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t445, 2LL);
-    struct S7_x64_Mem t446 = f304_x64_mem(1LL, 0LL);
-    f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t446, 0LL);
-    f299_x64_Asm_bind(&(*p_g)->f_a, v_done_435);
-    bool r447 = (bool)1LL;
-    return r447;
-  }
-  bool t448 = f562_x64gen_Gen_pushInline(*p_g, p_e);
-  bool c449 = t448;
-  if (c449) {
-    int64_t t450 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
-    int64_t ix451 = t450;
-    int64_t v_size_452 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix451, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12108"))->f_v;
-    int64_t t453 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
-    f386_x64gen_Gen_gen(p_g, t453);
-    int64_t t454 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
-    int64_t v_slow_455 = t454;
-    int64_t t456 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
-    int64_t v_done_457 = t456;
-    struct S63_x64gen_Grow t458 = (struct S63_x64gen_Grow){.f_label = v_slow_455, .f_back = v_done_457, .f_size = v_size_452, .f_mem = 0LL};
-    struct S63_x64gen_Grow ap459 = t458;
-    *(struct S63_x64gen_Grow*)rt_arr_push(&(*p_g)->f_grows, 32ULL) = ap459;
-    struct S7_x64_Mem t460 = f304_x64_mem(0LL, 8LL);
-    f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 1LL, t460);
-    struct S7_x64_Mem t461 = f304_x64_mem(0LL, 16LL);
-    f606_x64_Asm_aluRM(&(*p_g)->f_a, 7LL, 8LL, 1LL, t461);
-    f306_x64_Asm_jcc(&(*p_g)->f_a, 4LL, v_slow_455);
-    struct S7_x64_Mem t462 = f304_x64_mem(1LL, 1LL);
-    f421_x64_Asm_lea(&(*p_g)->f_a, 2LL, t462);
-    struct S7_x64_Mem t463 = f304_x64_mem(0LL, 8LL);
-    f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t463, 2LL);
-    struct S7_x64_Mem t464 = f304_x64_mem(0LL, 0LL);
-    f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 2LL, t464);
-    bool b465 = (bool)(v_size_452 == 1LL);
-    if (!b465) {
-      b465 = (bool)(v_size_452 == 2LL);
-    }
-    bool b466 = b465;
-    if (!b466) {
-      b466 = (bool)(v_size_452 == 4LL);
-    }
-    bool b467 = b466;
-    if (!b467) {
-      b467 = (bool)(v_size_452 == 8LL);
-    }
-    bool c468 = b467;
-    if (c468) {
-      struct S7_x64_Mem t469 = f425_x64_memx(2LL, 1LL, v_size_452, 0LL);
-      f421_x64_Asm_lea(&(*p_g)->f_a, 0LL, t469);
-    } else {
-      bool b470 = (bool)(v_size_452 > 1LL);
-      if (b470) {
-        b470 = (bool)((v_size_452 & rt_sub_int(v_size_452, 1LL, "x64gen.lxl:12121")) == 0LL);
-      }
-      bool c471 = b470;
-      if (c471) {
-        int64_t t472 = f426_x64gen_pow2Exp(v_size_452);
-        f427_x64_Asm_shiftI(&(*p_g)->f_a, 4LL, 8LL, 1LL, t472);
-        struct S7_x64_Mem t473 = f425_x64_memx(2LL, 1LL, 1LL, 0LL);
-        f421_x64_Asm_lea(&(*p_g)->f_a, 0LL, t473);
-      } else {
-        f428_x64_Asm_imulI(&(*p_g)->f_a, 8LL, 1LL, 1LL, v_size_452);
-        struct S7_x64_Mem t474 = f425_x64_memx(2LL, 1LL, 1LL, 0LL);
-        f421_x64_Asm_lea(&(*p_g)->f_a, 0LL, t474);
-      }
-    }
-    f299_x64_Asm_bind(&(*p_g)->f_a, v_done_457);
-    bool r475 = (bool)1LL;
-    return r475;
-  }
-  bool t476 = f563_x64gen_Gen_popInline(*p_g, p_e);
-  bool c477 = t476;
-  if (c477) {
-    int64_t t478 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
-    int64_t ix479 = t478;
-    int64_t v_size_480 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix479, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12132"))->f_v;
-    lxl_str m481 = sl9158;
-    int64_t t482 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
-    int64_t t483 = f604_x64gen_Gen_stub(p_g, 3LL, m481, t482);
-    int64_t v_trap_484 = t483;
-    int64_t t485 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
-    f386_x64gen_Gen_gen(p_g, t485);
-    struct S7_x64_Mem t486 = f304_x64_mem(0LL, 8LL);
-    f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 1LL, t486);
-    f309_x64_Asm_test(&(*p_g)->f_a, 8LL, 1LL, 1LL);
-    f306_x64_Asm_jcc(&(*p_g)->f_a, 4LL, v_trap_484);
-    f289_x64_Asm_aluI(&(*p_g)->f_a, 5LL, 8LL, 1LL, 1LL);
-    struct S7_x64_Mem t487 = f304_x64_mem(0LL, 8LL);
-    f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t487, 1LL);
-    struct S7_x64_Mem t488 = f304_x64_mem(0LL, 0LL);
+    f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, v_slow_477);
+    struct S7_x64_Mem t486 = f304_x64_mem(2LL, 16LL);
+    f305_x64_Asm_aluMI(&(*p_g)->f_a, 5LL, 8LL, t486, 1LL);
+    struct S7_x64_Mem t487 = f425_x64_memx(2LL, 1LL, 8LL, 24LL);
+    f421_x64_Asm_lea(&(*p_g)->f_a, 1LL, t487);
+    struct S7_x64_Mem t488 = f304_x64_mem(1LL, 0LL);
     f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 2LL, t488);
-    bool b489 = (bool)(v_size_480 == 1LL);
-    if (!b489) {
-      b489 = (bool)(v_size_480 == 2LL);
-    }
-    bool b490 = b489;
-    if (!b490) {
-      b490 = (bool)(v_size_480 == 4LL);
-    }
-    bool b491 = b490;
-    if (!b491) {
-      b491 = (bool)(v_size_480 == 8LL);
-    }
-    bool c492 = b491;
-    if (c492) {
-      struct S7_x64_Mem t493 = f425_x64_memx(2LL, 1LL, v_size_480, 0LL);
-      f421_x64_Asm_lea(&(*p_g)->f_a, 0LL, t493);
-    } else {
-      bool b494 = (bool)(v_size_480 > 1LL);
-      if (b494) {
-        b494 = (bool)((v_size_480 & rt_sub_int(v_size_480, 1LL, "x64gen.lxl:12143")) == 0LL);
-      }
-      bool c495 = b494;
-      if (c495) {
-        int64_t t496 = f426_x64gen_pow2Exp(v_size_480);
-        f427_x64_Asm_shiftI(&(*p_g)->f_a, 4LL, 8LL, 1LL, t496);
-        struct S7_x64_Mem t497 = f425_x64_memx(2LL, 1LL, 1LL, 0LL);
-        f421_x64_Asm_lea(&(*p_g)->f_a, 0LL, t497);
-      } else {
-        f428_x64_Asm_imulI(&(*p_g)->f_a, 8LL, 1LL, 1LL, v_size_480);
-        struct S7_x64_Mem t498 = f425_x64_memx(2LL, 1LL, 1LL, 0LL);
-        f421_x64_Asm_lea(&(*p_g)->f_a, 0LL, t498);
-      }
-    }
-    bool r499 = (bool)1LL;
-    return r499;
+    struct S7_x64_Mem t489 = f304_x64_mem(0LL, 0LL);
+    f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t489, 2LL);
+    struct S7_x64_Mem t490 = f304_x64_mem(1LL, 0LL);
+    f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t490, 0LL);
+    f299_x64_Asm_bind(&(*p_g)->f_a, v_done_479);
+    bool r491 = (bool)1LL;
+    return r491;
   }
-  bool t500 = f564_x64gen_Gen_addByteInline(*p_g, p_e);
-  bool c501 = t500;
-  if (c501) {
-    int64_t t502 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
-    int64_t v_sArg_503 = t502;
-    int64_t t504 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
-    int64_t v_cArg_505 = t504;
-    int64_t ix506 = v_cArg_505;
-    struct S68_x64gen_IntK t507 = f574_x64gen_Gen_intConst(*p_g, v_cArg_505, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix506, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12155"))->f_ty);
-    struct S68_x64gen_IntK v_k_508 = t507;
-    int64_t t509 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
-    int64_t v_slow_510 = t509;
-    int64_t t511 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
-    int64_t v_done_512 = t511;
-    bool c513 = (bool)(v_k_508.f_c == 0LL);
-    if (c513) {
-      int64_t v_v_514 = v_k_508.f_v & 255LL;
-      f386_x64gen_Gen_gen(p_g, v_sArg_503);
-      struct S63_x64gen_Grow t515 = (struct S63_x64gen_Grow){.f_label = v_slow_510, .f_back = v_done_512, .f_size = v_v_514, .f_mem = 3LL};
-      struct S63_x64gen_Grow ap516 = t515;
-      *(struct S63_x64gen_Grow*)rt_arr_push(&(*p_g)->f_grows, 32ULL) = ap516;
-      struct S7_x64_Mem t517 = f304_x64_mem(0LL, 8LL);
-      f307_x64_Asm_load(&(*p_g)->f_a, 4LL, 2LL, t517);
-      struct S7_x64_Mem t518 = f304_x64_mem(0LL, 12LL);
-      f606_x64_Asm_aluRM(&(*p_g)->f_a, 7LL, 4LL, 2LL, t518);
-      f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, v_slow_510);
-      f289_x64_Asm_aluI(&(*p_g)->f_a, 0LL, 4LL, 2LL, 1LL);
-      struct S7_x64_Mem t519 = f304_x64_mem(0LL, 8LL);
-      f342_x64_Asm_store(&(*p_g)->f_a, 4LL, t519, 2LL);
-      struct S7_x64_Mem t520 = f304_x64_mem(0LL, 0LL);
-      f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 0LL, t520);
-      struct S7_x64_Mem t521 = f425_x64_memx(0LL, 2LL, 1LL, -1LL);
-      f366_x64_Asm_storeI(&(*p_g)->f_a, 2LL, t521, v_v_514);
+  bool t492 = f562_x64gen_Gen_pushInline(*p_g, p_e);
+  bool c493 = t492;
+  if (c493) {
+    int64_t t494 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
+    int64_t ix495 = t494;
+    int64_t v_size_496 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix495, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12180"))->f_v;
+    int64_t t497 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
+    f386_x64gen_Gen_gen(p_g, t497);
+    int64_t t498 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
+    int64_t v_slow_499 = t498;
+    int64_t t500 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
+    int64_t v_done_501 = t500;
+    struct S63_x64gen_Grow t502 = (struct S63_x64gen_Grow){.f_label = v_slow_499, .f_back = v_done_501, .f_size = v_size_496, .f_mem = 0LL};
+    struct S63_x64gen_Grow ap503 = t502;
+    *(struct S63_x64gen_Grow*)rt_arr_push(&(*p_g)->f_grows, 32ULL) = ap503;
+    struct S7_x64_Mem t504 = f304_x64_mem(0LL, 8LL);
+    f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 1LL, t504);
+    struct S7_x64_Mem t505 = f304_x64_mem(0LL, 16LL);
+    f606_x64_Asm_aluRM(&(*p_g)->f_a, 7LL, 8LL, 1LL, t505);
+    f306_x64_Asm_jcc(&(*p_g)->f_a, 4LL, v_slow_499);
+    struct S7_x64_Mem t506 = f304_x64_mem(1LL, 1LL);
+    f421_x64_Asm_lea(&(*p_g)->f_a, 2LL, t506);
+    struct S7_x64_Mem t507 = f304_x64_mem(0LL, 8LL);
+    f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t507, 2LL);
+    struct S7_x64_Mem t508 = f304_x64_mem(0LL, 0LL);
+    f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 2LL, t508);
+    bool b509 = (bool)(v_size_496 == 1LL);
+    if (!b509) {
+      b509 = (bool)(v_size_496 == 2LL);
+    }
+    bool b510 = b509;
+    if (!b510) {
+      b510 = (bool)(v_size_496 == 4LL);
+    }
+    bool b511 = b510;
+    if (!b511) {
+      b511 = (bool)(v_size_496 == 8LL);
+    }
+    bool c512 = b511;
+    if (c512) {
+      struct S7_x64_Mem t513 = f425_x64_memx(2LL, 1LL, v_size_496, 0LL);
+      f421_x64_Asm_lea(&(*p_g)->f_a, 0LL, t513);
     } else {
-      f424_x64gen_Gen_pair(p_g, v_sArg_503, v_cArg_505);
-      struct S63_x64gen_Grow t522 = (struct S63_x64gen_Grow){.f_label = v_slow_510, .f_back = v_done_512, .f_size = -1LL, .f_mem = 3LL};
-      struct S63_x64gen_Grow ap523 = t522;
-      *(struct S63_x64gen_Grow*)rt_arr_push(&(*p_g)->f_grows, 32ULL) = ap523;
-      struct S7_x64_Mem t524 = f304_x64_mem(0LL, 8LL);
-      f307_x64_Asm_load(&(*p_g)->f_a, 4LL, 2LL, t524);
-      struct S7_x64_Mem t525 = f304_x64_mem(0LL, 12LL);
-      f606_x64_Asm_aluRM(&(*p_g)->f_a, 7LL, 4LL, 2LL, t525);
-      f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, v_slow_510);
+      bool b514 = (bool)(v_size_496 > 1LL);
+      if (b514) {
+        b514 = (bool)((v_size_496 & rt_sub_int(v_size_496, 1LL, "x64gen.lxl:12193")) == 0LL);
+      }
+      bool c515 = b514;
+      if (c515) {
+        int64_t t516 = f426_x64gen_pow2Exp(v_size_496);
+        f427_x64_Asm_shiftI(&(*p_g)->f_a, 4LL, 8LL, 1LL, t516);
+        struct S7_x64_Mem t517 = f425_x64_memx(2LL, 1LL, 1LL, 0LL);
+        f421_x64_Asm_lea(&(*p_g)->f_a, 0LL, t517);
+      } else {
+        f428_x64_Asm_imulI(&(*p_g)->f_a, 8LL, 1LL, 1LL, v_size_496);
+        struct S7_x64_Mem t518 = f425_x64_memx(2LL, 1LL, 1LL, 0LL);
+        f421_x64_Asm_lea(&(*p_g)->f_a, 0LL, t518);
+      }
+    }
+    f299_x64_Asm_bind(&(*p_g)->f_a, v_done_501);
+    bool r519 = (bool)1LL;
+    return r519;
+  }
+  bool t520 = f563_x64gen_Gen_popInline(*p_g, p_e);
+  bool c521 = t520;
+  if (c521) {
+    int64_t t522 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
+    int64_t ix523 = t522;
+    int64_t v_size_524 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix523, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12204"))->f_v;
+    lxl_str m525 = sl9158;
+    int64_t t526 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
+    int64_t t527 = f604_x64gen_Gen_stub(p_g, 3LL, m525, t526);
+    int64_t v_trap_528 = t527;
+    int64_t t529 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
+    f386_x64gen_Gen_gen(p_g, t529);
+    struct S7_x64_Mem t530 = f304_x64_mem(0LL, 8LL);
+    f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 1LL, t530);
+    f309_x64_Asm_test(&(*p_g)->f_a, 8LL, 1LL, 1LL);
+    f306_x64_Asm_jcc(&(*p_g)->f_a, 4LL, v_trap_528);
+    f289_x64_Asm_aluI(&(*p_g)->f_a, 5LL, 8LL, 1LL, 1LL);
+    struct S7_x64_Mem t531 = f304_x64_mem(0LL, 8LL);
+    f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t531, 1LL);
+    struct S7_x64_Mem t532 = f304_x64_mem(0LL, 0LL);
+    f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 2LL, t532);
+    bool b533 = (bool)(v_size_524 == 1LL);
+    if (!b533) {
+      b533 = (bool)(v_size_524 == 2LL);
+    }
+    bool b534 = b533;
+    if (!b534) {
+      b534 = (bool)(v_size_524 == 4LL);
+    }
+    bool b535 = b534;
+    if (!b535) {
+      b535 = (bool)(v_size_524 == 8LL);
+    }
+    bool c536 = b535;
+    if (c536) {
+      struct S7_x64_Mem t537 = f425_x64_memx(2LL, 1LL, v_size_524, 0LL);
+      f421_x64_Asm_lea(&(*p_g)->f_a, 0LL, t537);
+    } else {
+      bool b538 = (bool)(v_size_524 > 1LL);
+      if (b538) {
+        b538 = (bool)((v_size_524 & rt_sub_int(v_size_524, 1LL, "x64gen.lxl:12215")) == 0LL);
+      }
+      bool c539 = b538;
+      if (c539) {
+        int64_t t540 = f426_x64gen_pow2Exp(v_size_524);
+        f427_x64_Asm_shiftI(&(*p_g)->f_a, 4LL, 8LL, 1LL, t540);
+        struct S7_x64_Mem t541 = f425_x64_memx(2LL, 1LL, 1LL, 0LL);
+        f421_x64_Asm_lea(&(*p_g)->f_a, 0LL, t541);
+      } else {
+        f428_x64_Asm_imulI(&(*p_g)->f_a, 8LL, 1LL, 1LL, v_size_524);
+        struct S7_x64_Mem t542 = f425_x64_memx(2LL, 1LL, 1LL, 0LL);
+        f421_x64_Asm_lea(&(*p_g)->f_a, 0LL, t542);
+      }
+    }
+    bool r543 = (bool)1LL;
+    return r543;
+  }
+  bool t544 = f564_x64gen_Gen_addByteInline(*p_g, p_e);
+  bool c545 = t544;
+  if (c545) {
+    int64_t t546 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
+    int64_t v_sArg_547 = t546;
+    int64_t t548 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
+    int64_t v_cArg_549 = t548;
+    int64_t ix550 = v_cArg_549;
+    struct S68_x64gen_IntK t551 = f574_x64gen_Gen_intConst(*p_g, v_cArg_549, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix550, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12227"))->f_ty);
+    struct S68_x64gen_IntK v_k_552 = t551;
+    int64_t t553 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
+    int64_t v_slow_554 = t553;
+    int64_t t555 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
+    int64_t v_done_556 = t555;
+    bool c557 = (bool)(v_k_552.f_c == 0LL);
+    if (c557) {
+      int64_t v_v_558 = v_k_552.f_v & 255LL;
+      f386_x64gen_Gen_gen(p_g, v_sArg_547);
+      struct S63_x64gen_Grow t559 = (struct S63_x64gen_Grow){.f_label = v_slow_554, .f_back = v_done_556, .f_size = v_v_558, .f_mem = 3LL};
+      struct S63_x64gen_Grow ap560 = t559;
+      *(struct S63_x64gen_Grow*)rt_arr_push(&(*p_g)->f_grows, 32ULL) = ap560;
+      struct S7_x64_Mem t561 = f304_x64_mem(0LL, 8LL);
+      f307_x64_Asm_load(&(*p_g)->f_a, 4LL, 2LL, t561);
+      struct S7_x64_Mem t562 = f304_x64_mem(0LL, 12LL);
+      f606_x64_Asm_aluRM(&(*p_g)->f_a, 7LL, 4LL, 2LL, t562);
+      f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, v_slow_554);
       f289_x64_Asm_aluI(&(*p_g)->f_a, 0LL, 4LL, 2LL, 1LL);
-      struct S7_x64_Mem t526 = f304_x64_mem(0LL, 8LL);
-      f342_x64_Asm_store(&(*p_g)->f_a, 4LL, t526, 2LL);
-      struct S7_x64_Mem t527 = f304_x64_mem(0LL, 0LL);
-      f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 0LL, t527);
+      struct S7_x64_Mem t563 = f304_x64_mem(0LL, 8LL);
+      f342_x64_Asm_store(&(*p_g)->f_a, 4LL, t563, 2LL);
+      struct S7_x64_Mem t564 = f304_x64_mem(0LL, 0LL);
+      f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 0LL, t564);
+      struct S7_x64_Mem t565 = f425_x64_memx(0LL, 2LL, 1LL, -1LL);
+      f366_x64_Asm_storeI(&(*p_g)->f_a, 2LL, t565, v_v_558);
+    } else {
+      f424_x64gen_Gen_pair(p_g, v_sArg_547, v_cArg_549);
+      struct S63_x64gen_Grow t566 = (struct S63_x64gen_Grow){.f_label = v_slow_554, .f_back = v_done_556, .f_size = -1LL, .f_mem = 3LL};
+      struct S63_x64gen_Grow ap567 = t566;
+      *(struct S63_x64gen_Grow*)rt_arr_push(&(*p_g)->f_grows, 32ULL) = ap567;
+      struct S7_x64_Mem t568 = f304_x64_mem(0LL, 8LL);
+      f307_x64_Asm_load(&(*p_g)->f_a, 4LL, 2LL, t568);
+      struct S7_x64_Mem t569 = f304_x64_mem(0LL, 12LL);
+      f606_x64_Asm_aluRM(&(*p_g)->f_a, 7LL, 4LL, 2LL, t569);
+      f306_x64_Asm_jcc(&(*p_g)->f_a, 3LL, v_slow_554);
+      f289_x64_Asm_aluI(&(*p_g)->f_a, 0LL, 4LL, 2LL, 1LL);
+      struct S7_x64_Mem t570 = f304_x64_mem(0LL, 8LL);
+      f342_x64_Asm_store(&(*p_g)->f_a, 4LL, t570, 2LL);
+      struct S7_x64_Mem t571 = f304_x64_mem(0LL, 0LL);
+      f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 0LL, t571);
       f300_x64_Asm_zx(&(*p_g)->f_a, 1LL, 1LL, 1LL);
-      struct S7_x64_Mem t528 = f425_x64_memx(0LL, 2LL, 1LL, -1LL);
-      f342_x64_Asm_store(&(*p_g)->f_a, 2LL, t528, 1LL);
+      struct S7_x64_Mem t572 = f425_x64_memx(0LL, 2LL, 1LL, -1LL);
+      f342_x64_Asm_store(&(*p_g)->f_a, 2LL, t572, 1LL);
     }
-    f299_x64_Asm_bind(&(*p_g)->f_a, v_done_512);
-    bool r529 = (bool)1LL;
-    return r529;
+    f299_x64_Asm_bind(&(*p_g)->f_a, v_done_556);
+    bool r573 = (bool)1LL;
+    return r573;
   }
-  bool b530 = rt_str_eq(p_name, sl367);
-  if (b530) {
-    b530 = (bool)(v_nargs_4 == 2LL);
+  bool b574 = rt_str_eq(p_name, sl367);
+  if (b574) {
+    b574 = (bool)(v_nargs_4 == 2LL);
   }
-  bool b531 = b530;
-  if (b531) {
-    b531 = (bool)((*p_g)->f_loops > 0LL);
+  bool b575 = b574;
+  if (b575) {
+    b575 = (bool)((*p_g)->f_loops > 0LL);
   }
-  bool c532 = b531;
-  if (c532) {
-    int64_t t533 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
-    int64_t v_a_534 = t533;
-    int64_t t535 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
-    int64_t v_b_536 = t535;
-    bool t537 = f759_x64gen_Gen_strPlace(*p_g, v_b_536);
-    bool c538 = t537;
-    if (c538) {
-      f386_x64gen_Gen_gen(p_g, v_a_534);
+  bool c576 = b575;
+  if (c576) {
+    int64_t t577 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
+    int64_t v_a_578 = t577;
+    int64_t t579 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
+    int64_t v_b_580 = t579;
+    bool t581 = f760_x64gen_Gen_strPlace(*p_g, v_b_580);
+    bool c582 = t581;
+    if (c582) {
+      f386_x64gen_Gen_gen(p_g, v_a_578);
       f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 1LL, 0LL);
-      f760_x64gen_Gen_strAddr(p_g, v_b_536, 2LL);
+      f761_x64gen_Gen_strAddr(p_g, v_b_580, 2LL);
     } else {
-      bool t539 = f759_x64gen_Gen_strPlace(*p_g, v_a_534);
-      bool b540 = t539;
-      if (b540) {
-        bool t541 = f583_x64gen_Gen_pure(*p_g, v_b_536);
-        b540 = t541;
+      bool t583 = f760_x64gen_Gen_strPlace(*p_g, v_a_578);
+      bool b584 = t583;
+      if (b584) {
+        bool t585 = f583_x64gen_Gen_pure(*p_g, v_b_580);
+        b584 = t585;
       }
-      bool c542 = b540;
-      if (c542) {
-        f386_x64gen_Gen_gen(p_g, v_b_536);
+      bool c586 = b584;
+      if (c586) {
+        f386_x64gen_Gen_gen(p_g, v_b_580);
         f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 2LL, 0LL);
-        f760_x64gen_Gen_strAddr(p_g, v_a_534, 1LL);
+        f761_x64gen_Gen_strAddr(p_g, v_a_578, 1LL);
       } else {
-        f386_x64gen_Gen_gen(p_g, v_a_534);
-        int64_t t543 = v_b_536;
-        bool t544 = f456_x64gen_Gen_quietTree(*p_g, v_b_536);
-        struct S70_x64gen_Hold t545 = f585_x64gen_Gen_hold(p_g, t543, t544);
-        struct S70_x64gen_Hold v_h_546 = t545;
-        f386_x64gen_Gen_gen(p_g, v_b_536);
-        f586_x64gen_Gen_unhold(p_g, v_h_546);
+        f386_x64gen_Gen_gen(p_g, v_a_578);
+        int64_t t587 = v_b_580;
+        bool t588 = f456_x64gen_Gen_quietTree(*p_g, v_b_580);
+        struct S70_x64gen_Hold t589 = f585_x64gen_Gen_hold(p_g, t587, t588);
+        struct S70_x64gen_Hold v_h_590 = t589;
+        f386_x64gen_Gen_gen(p_g, v_b_580);
+        f586_x64gen_Gen_unhold(p_g, v_h_590);
         f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 2LL, 0LL);
-        f588_x64gen_Gen_unholdInto(p_g, v_h_546, 1LL);
+        f588_x64gen_Gen_unholdInto(p_g, v_h_590, 1LL);
       }
     }
-    int64_t t547 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
-    int64_t v_no_548 = t547;
-    int64_t t549 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
-    int64_t v_yes_550 = t549;
-    int64_t t551 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
-    int64_t v_done_552 = t551;
-    struct S7_x64_Mem t553 = f304_x64_mem(1LL, 8LL);
-    f307_x64_Asm_load(&(*p_g)->f_a, 4LL, 0LL, t553);
-    struct S7_x64_Mem t554 = f304_x64_mem(2LL, 8LL);
-    f606_x64_Asm_aluRM(&(*p_g)->f_a, 7LL, 4LL, 0LL, t554);
-    f306_x64_Asm_jcc(&(*p_g)->f_a, 5LL, v_no_548);
+    int64_t t591 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
+    int64_t v_no_592 = t591;
+    int64_t t593 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
+    int64_t v_yes_594 = t593;
+    int64_t t595 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
+    int64_t v_done_596 = t595;
+    struct S7_x64_Mem t597 = f304_x64_mem(1LL, 8LL);
+    f307_x64_Asm_load(&(*p_g)->f_a, 4LL, 0LL, t597);
+    struct S7_x64_Mem t598 = f304_x64_mem(2LL, 8LL);
+    f606_x64_Asm_aluRM(&(*p_g)->f_a, 7LL, 4LL, 0LL, t598);
+    f306_x64_Asm_jcc(&(*p_g)->f_a, 5LL, v_no_592);
     f309_x64_Asm_test(&(*p_g)->f_a, 4LL, 0LL, 0LL);
-    f306_x64_Asm_jcc(&(*p_g)->f_a, 4LL, v_yes_550);
-    bool c555 = (bool)!(*p_g)->f_win;
-    if (c555) {
-      struct S7_x64_Mem t556 = f304_x64_mem(1LL, 0LL);
-      f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 7LL, t556);
-      struct S7_x64_Mem t557 = f304_x64_mem(1LL, 8LL);
-      f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 6LL, t557);
-      struct S7_x64_Mem t558 = f304_x64_mem(2LL, 8LL);
-      f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 1LL, t558);
-      struct S7_x64_Mem t559 = f304_x64_mem(2LL, 0LL);
-      f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 2LL, t559);
+    f306_x64_Asm_jcc(&(*p_g)->f_a, 4LL, v_yes_594);
+    bool c599 = (bool)!(*p_g)->f_win;
+    if (c599) {
+      struct S7_x64_Mem t600 = f304_x64_mem(1LL, 0LL);
+      f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 7LL, t600);
+      struct S7_x64_Mem t601 = f304_x64_mem(1LL, 8LL);
+      f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 6LL, t601);
+      struct S7_x64_Mem t602 = f304_x64_mem(2LL, 8LL);
+      f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 1LL, t602);
+      struct S7_x64_Mem t603 = f304_x64_mem(2LL, 0LL);
+      f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 2LL, t603);
     }
     f267_x64gen_Gen_callRt(p_g, sl367);
     f350_x64gen_Gen_normR(p_g, 1LL, 0LL);
-    f303_x64_Asm_jmp(&(*p_g)->f_a, v_done_552);
-    f299_x64_Asm_bind(&(*p_g)->f_a, v_no_548);
+    f303_x64_Asm_jmp(&(*p_g)->f_a, v_done_596);
+    f299_x64_Asm_bind(&(*p_g)->f_a, v_no_592);
     f302_x64gen_Gen_setRI(p_g, 0LL, 0LL);
-    f303_x64_Asm_jmp(&(*p_g)->f_a, v_done_552);
-    f299_x64_Asm_bind(&(*p_g)->f_a, v_yes_550);
+    f303_x64_Asm_jmp(&(*p_g)->f_a, v_done_596);
+    f299_x64_Asm_bind(&(*p_g)->f_a, v_yes_594);
     f265_x64_Asm_movRI(&(*p_g)->f_a, 0LL, 1LL);
-    f299_x64_Asm_bind(&(*p_g)->f_a, v_done_552);
-    bool r560 = (bool)1LL;
-    return r560;
+    f299_x64_Asm_bind(&(*p_g)->f_a, v_done_596);
+    bool r604 = (bool)1LL;
+    return r604;
   }
-  bool r561 = (bool)0LL;
-  return r561;
+  bool r605 = (bool)0LL;
+  return r605;
 }
-static void f760_x64gen_Gen_strAddr(struct S44_x64gen_Gen**p_g, int64_t p_x, int64_t p_r) {
+static void f761_x64gen_Gen_strAddr(struct S44_x64gen_Gen**p_g, int64_t p_x, int64_t p_r) {
   struct S7_x64_Mem t1 = f397_x64gen_Gen_staticMem(*p_g, p_x);
   struct S7_x64_Mem v_m_2 = t1;
   bool c3 = (bool)(v_m_2.f_base != -9LL);
@@ -66282,11 +66395,11 @@ static void f760_x64gen_Gen_strAddr(struct S44_x64gen_Gen**p_g, int64_t p_x, int
     f421_x64_Asm_lea(&(*p_g)->f_a, p_r, v_m_2);
   } else {
     int64_t ix4 = p_x;
-    int64_t ix5 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix4, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12243"))->f_a;
-    f266_x64_Asm_movRSym(&(*p_g)->f_a, p_r, *((int64_t*)(*p_g)->f_globalSym.data + rt_idx(ix5, (*p_g)->f_globalSym.len, "x64gen.lxl:12243")), 0LL);
+    int64_t ix5 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix4, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12315"))->f_a;
+    f266_x64_Asm_movRSym(&(*p_g)->f_a, p_r, *((int64_t*)(*p_g)->f_globalSym.data + rt_idx(ix5, (*p_g)->f_globalSym.len, "x64gen.lxl:12315")), 0LL);
   }
 }
-static bool f759_x64gen_Gen_strPlace(struct S44_x64gen_Gen*p_g, int64_t p_x) {
+static bool f760_x64gen_Gen_strPlace(struct S44_x64gen_Gen*p_g, int64_t p_x) {
   struct S7_x64_Mem t1 = f397_x64gen_Gen_staticMem(p_g, p_x);
   bool b2 = (bool)(t1.f_base != -9LL);
   if (!b2) {
@@ -66296,7 +66409,7 @@ static bool f759_x64gen_Gen_strPlace(struct S44_x64gen_Gen*p_g, int64_t p_x) {
   bool r4 = b2;
   return r4;
 }
-static int64_t f758_x64gen_Gen_dropInline(struct S44_x64gen_Gen*p_g, int64_t p_e) {
+static int64_t f759_x64gen_Gen_dropInline(struct S44_x64gen_Gen*p_g, int64_t p_e) {
   bool t1 = f573_x64gen_Gen_kern(p_g);
   bool c2 = t1;
   if (c2) {
@@ -66316,7 +66429,7 @@ static int64_t f758_x64gen_Gen_dropInline(struct S44_x64gen_Gen*p_g, int64_t p_e
   }
   int64_t t11 = f92_ir_Ir_listAt(p_g->f_u, v_n_7.f_b, 0LL);
   int64_t v_a_12 = t11;
-  bool t13 = f761_x64gen_Gen_placeKind(p_g, v_a_12);
+  bool t13 = f762_x64gen_Gen_placeKind(p_g, v_a_12);
   bool b14 = (bool)!t13;
   if (!b14) {
     int64_t ix15 = v_a_12;
@@ -66333,7 +66446,7 @@ static int64_t f758_x64gen_Gen_dropInline(struct S44_x64gen_Gen*p_g, int64_t p_e
   rt_str_drop(v_name_5);
   return r21;
 }
-static bool f761_x64gen_Gen_placeKind(struct S44_x64gen_Gen*p_g, int64_t p_x) {
+static bool f762_x64gen_Gen_placeKind(struct S44_x64gen_Gen*p_g, int64_t p_x) {
   int64_t t1 = f96_ir_Ir_nk(p_g->f_u, p_x);
   int64_t v_k_2 = t1;
   bool b3 = (bool)(v_k_2 == 4LL);
@@ -66351,9 +66464,9 @@ static bool f761_x64gen_Gen_placeKind(struct S44_x64gen_Gen*p_g, int64_t p_x) {
   bool r6 = b5;
   return r6;
 }
-static void f757_x64gen_Gen_inlineDiv(struct S44_x64gen_Gen**p_g, struct S67_x64gen_ArOp p_dv, int64_t p_e) {
+static void f758_x64gen_Gen_inlineDiv(struct S44_x64gen_Gen**p_g, struct S67_x64gen_ArOp p_dv, int64_t p_e) {
   int64_t ix1 = p_e;
-  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12363"));
+  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12435"));
   int64_t v_k_3 = p_dv.f_k;
   bool b4 = (bool)(v_k_3 == 8LL);
   if (!b4) {
@@ -66382,8 +66495,8 @@ static void f757_x64gen_Gen_inlineDiv(struct S44_x64gen_Gen**p_g, struct S67_x64
   int64_t t16 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
   int64_t v_w_17 = t16;
   int64_t ix18 = v_b_15;
-  struct S33_ir_Node v_bn_19 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix18, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12377"));
-  int64_t v_bits_21 = v_k_3 == 3LL ? 8LL : rt_mul_int(v_sz_6, 8LL, "x64gen.lxl:12378");
+  struct S33_ir_Node v_bn_19 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix18, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12449"));
+  int64_t v_bits_21 = v_k_3 == 3LL ? 8LL : rt_mul_int(v_sz_6, 8LL, "x64gen.lxl:12450");
   bool b22 = (bool)(p_dv.f_op == 5LL);
   if (!b22) {
     b22 = (bool)(p_dv.f_op == 6LL);
@@ -66409,8 +66522,8 @@ static void f757_x64gen_Gen_inlineDiv(struct S44_x64gen_Gen**p_g, struct S67_x64
       bool c32 = b30;
       if (c32) {
         int64_t ix33 = v_a_10;
-        int64_t v_av_34 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix33, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12383"))->f_v;
-        int64_t v_res_36 = p_dv.f_op == 5LL ? rt_shl_int(v_av_34, v_bn_19.f_v, "x64gen.lxl:12384") : rt_shr_int(v_av_34, v_bn_19.f_v, "x64gen.lxl:12384");
+        int64_t v_av_34 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix33, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12455"))->f_v;
+        int64_t v_res_36 = p_dv.f_op == 5LL ? rt_shl_int(v_av_34, v_bn_19.f_v, "x64gen.lxl:12456") : rt_shr_int(v_av_34, v_bn_19.f_v, "x64gen.lxl:12456");
         f265_x64_Asm_movRI(&(*p_g)->f_a, 0LL, v_res_36);
         return;
       }
@@ -66422,10 +66535,10 @@ static void f757_x64gen_Gen_inlineDiv(struct S44_x64gen_Gen**p_g, struct S67_x64
     } else {
       struct S69_x64gen_Src t38 = f601_x64gen_Gen_pairSrc(p_g, v_a_10, v_b_15);
       f717_x64gen_Gen_srcRCX(p_g, t38);
-      bool t39 = f762_x64gen_Gen_shiftSafe(*p_g, v_b_15, v_bits_21);
+      bool t39 = f763_x64gen_Gen_shiftSafe(*p_g, v_b_15, v_bits_21);
       bool c40 = (bool)!t39;
       if (c40) {
-        f289_x64_Asm_aluI(&(*p_g)->f_a, 7LL, 8LL, 1LL, rt_sub_int(v_bits_21, 1LL, "x64gen.lxl:12393"));
+        f289_x64_Asm_aluI(&(*p_g)->f_a, 7LL, 8LL, 1LL, rt_sub_int(v_bits_21, 1LL, "x64gen.lxl:12465"));
         int64_t t41 = f604_x64gen_Gen_stub(p_g, 10LL, sl9159, v_w_17);
         f306_x64_Asm_jcc(&(*p_g)->f_a, 7LL, t41);
       }
@@ -66451,7 +66564,7 @@ static void f757_x64gen_Gen_inlineDiv(struct S44_x64gen_Gen**p_g, struct S67_x64
       f350_x64gen_Gen_normR(p_g, v_k_3, 0LL);
       return;
     }
-    bool v_isPow2_47 = (bool)((v_d_44 & rt_sub_int(v_d_44, 1LL, "x64gen.lxl:12410")) == 0LL);
+    bool v_isPow2_47 = (bool)((v_d_44 & rt_sub_int(v_d_44, 1LL, "x64gen.lxl:12482")) == 0LL);
     bool b48 = (bool)!v_sgn_8;
     if (b48) {
       b48 = v_isPow2_47;
@@ -66462,10 +66575,10 @@ static void f757_x64gen_Gen_inlineDiv(struct S44_x64gen_Gen**p_g, struct S67_x64
       bool c50 = (bool)(p_dv.f_op == 3LL);
       if (c50) {
         int64_t t51 = v_sz_6;
-        int64_t t52 = f763_x64gen_pow2Shift(v_d_44);
+        int64_t t52 = f764_x64gen_pow2Shift(v_d_44);
         f427_x64_Asm_shiftI(&(*p_g)->f_a, 5LL, t51, 0LL, t52);
       } else {
-        int64_t v_mask_53 = rt_sub_int(v_d_44, 1LL, "x64gen.lxl:12416");
+        int64_t v_mask_53 = rt_sub_int(v_d_44, 1LL, "x64gen.lxl:12488");
         bool c54 = (bool)(v_mask_53 <= 2147483647LL);
         if (c54) {
           f289_x64_Asm_aluI(&(*p_g)->f_a, 4LL, v_sz_6, 0LL, v_mask_53);
@@ -66489,7 +66602,7 @@ static void f757_x64gen_Gen_inlineDiv(struct S44_x64gen_Gen**p_g, struct S67_x64
     if (c57) {
       bool c58 = v_isPow2_47;
       if (c58) {
-        int64_t t59 = f763_x64gen_pow2Shift(v_d_44);
+        int64_t t59 = f764_x64gen_pow2Shift(v_d_44);
         int64_t v_sh_60 = t59;
         f386_x64gen_Gen_gen(p_g, v_a_10);
         bool c61 = (bool)(v_sz_6 == 8LL);
@@ -66505,15 +66618,15 @@ static void f757_x64gen_Gen_inlineDiv(struct S44_x64gen_Gen**p_g, struct S67_x64
             f291_x64_Asm_alu(&(*p_g)->f_a, 5LL, v_sz_6, 0LL, 2LL);
           } else {
             int64_t t64 = v_sz_6;
-            f427_x64_Asm_shiftI(&(*p_g)->f_a, 5LL, t64, 2LL, rt_sub_int(v_bits_21, v_sh_60, "x64gen.lxl:12436"));
+            f427_x64_Asm_shiftI(&(*p_g)->f_a, 5LL, t64, 2LL, rt_sub_int(v_bits_21, v_sh_60, "x64gen.lxl:12508"));
             f291_x64_Asm_alu(&(*p_g)->f_a, 0LL, v_sz_6, 0LL, 2LL);
           }
           f427_x64_Asm_shiftI(&(*p_g)->f_a, 7LL, v_sz_6, 0LL, v_sh_60);
         } else {
           int64_t t65 = v_sz_6;
-          f427_x64_Asm_shiftI(&(*p_g)->f_a, 5LL, t65, 2LL, rt_sub_int(v_bits_21, v_sh_60, "x64gen.lxl:12441"));
+          f427_x64_Asm_shiftI(&(*p_g)->f_a, 5LL, t65, 2LL, rt_sub_int(v_bits_21, v_sh_60, "x64gen.lxl:12513"));
           f291_x64_Asm_alu(&(*p_g)->f_a, 0LL, v_sz_6, 0LL, 2LL);
-          int64_t v_mask_66 = rt_sub_int(v_d_44, 1LL, "x64gen.lxl:12443");
+          int64_t v_mask_66 = rt_sub_int(v_d_44, 1LL, "x64gen.lxl:12515");
           bool c67 = (bool)(v_mask_66 <= 2147483647LL);
           if (c67) {
             f289_x64_Asm_aluI(&(*p_g)->f_a, 4LL, v_sz_6, 0LL, v_mask_66);
@@ -66526,7 +66639,7 @@ static void f757_x64gen_Gen_inlineDiv(struct S44_x64gen_Gen**p_g, struct S67_x64
         f350_x64gen_Gen_normR(p_g, v_k_3, 0LL);
         return;
       }
-      struct S76_x64gen_DivMagic t68 = f764_x64gen_signedMagic(v_d_44, v_bits_21);
+      struct S76_x64gen_DivMagic t68 = f765_x64gen_signedMagic(v_d_44, v_bits_21);
       struct S76_x64gen_DivMagic v_mg_69 = t68;
       f386_x64gen_Gen_gen(p_g, v_a_10);
       f292_x64_Asm_movRR(&(*p_g)->f_a, v_sz_6, 1LL, 0LL);
@@ -66541,7 +66654,7 @@ static void f757_x64gen_Gen_inlineDiv(struct S44_x64gen_Gen**p_g, struct S67_x64
         f427_x64_Asm_shiftI(&(*p_g)->f_a, 7LL, v_sz_6, 2LL, v_mg_69.f_shift);
       }
       f292_x64_Asm_movRR(&(*p_g)->f_a, v_sz_6, 0LL, 2LL);
-      f427_x64_Asm_shiftI(&(*p_g)->f_a, 5LL, v_sz_6, 0LL, rt_sub_int(v_bits_21, 1LL, "x64gen.lxl:12464"));
+      f427_x64_Asm_shiftI(&(*p_g)->f_a, 5LL, v_sz_6, 0LL, rt_sub_int(v_bits_21, 1LL, "x64gen.lxl:12536"));
       f291_x64_Asm_alu(&(*p_g)->f_a, 0LL, v_sz_6, 0LL, 2LL);
       bool c72 = (bool)(p_dv.f_op == 4LL);
       if (c72) {
@@ -66603,11 +66716,11 @@ static void f757_x64gen_Gen_inlineDiv(struct S44_x64gen_Gen**p_g, struct S67_x64
       f306_x64_Asm_jcc(&(*p_g)->f_a, 5LL, v_ok_89);
       bool c90 = (bool)(v_sz_6 == 8LL);
       if (c90) {
-        int64_t t91 = f765_x64gen_kindMin(v_k_3);
+        int64_t t91 = f766_x64gen_kindMin(v_k_3);
         f265_x64_Asm_movRI(&(*p_g)->f_a, 2LL, t91);
         f291_x64_Asm_alu(&(*p_g)->f_a, 7LL, 8LL, 0LL, 2LL);
       } else {
-        int64_t t92 = f765_x64gen_kindMin(v_k_3);
+        int64_t t92 = f766_x64gen_kindMin(v_k_3);
         f289_x64_Asm_aluI(&(*p_g)->f_a, 7LL, 4LL, 0LL, t92);
       }
       int64_t t93 = f604_x64gen_Gen_stub(p_g, 10LL, sl9149, v_w_17);
@@ -66638,7 +66751,7 @@ static void f757_x64gen_Gen_inlineDiv(struct S44_x64gen_Gen**p_g, struct S67_x64
   }
   f350_x64gen_Gen_normR(p_g, v_k_3, 0LL);
 }
-static int64_t f765_x64gen_kindMin(int64_t p_k) {
+static int64_t f766_x64gen_kindMin(int64_t p_k) {
   bool c1 = (bool)(p_k == 2LL);
   if (c1) {
     int64_t r2 = -128LL;
@@ -66656,44 +66769,44 @@ static int64_t f765_x64gen_kindMin(int64_t p_k) {
   }
   bool c7 = (bool)(p_k == 8LL);
   if (c7) {
-    int64_t r8 = rt_sub_int(-9223372036854775807LL, 1LL, "x64gen.lxl:11593");
+    int64_t r8 = rt_sub_int(-9223372036854775807LL, 1LL, "x64gen.lxl:11633");
     return r8;
   }
   int64_t r9 = 0LL;
   return r9;
 }
-static struct S76_x64gen_DivMagic f764_x64gen_signedMagic(int64_t p_d, int64_t p_bits) {
-  uint64_t v_ad_1 = rt_cvs_u64((__int128)p_d, "x64gen.lxl:12316");
-  uint64_t t2 = rt_cvs_u64((__int128)1LL, "x64gen.lxl:12317");
-  uint64_t v_twoWm1_3 = rt_shl_u64(t2, rt_sub_int(p_bits, 1LL, "x64gen.lxl:12317"), "x64gen.lxl:12317");
+static struct S76_x64gen_DivMagic f765_x64gen_signedMagic(int64_t p_d, int64_t p_bits) {
+  uint64_t v_ad_1 = rt_cvs_u64((__int128)p_d, "x64gen.lxl:12388");
+  uint64_t t2 = rt_cvs_u64((__int128)1LL, "x64gen.lxl:12389");
+  uint64_t v_twoWm1_3 = rt_shl_u64(t2, rt_sub_int(p_bits, 1LL, "x64gen.lxl:12389"), "x64gen.lxl:12389");
   uint64_t t4 = v_twoWm1_3;
-  uint64_t t5 = rt_sub_u64(t4, rt_cvs_u64((__int128)1LL, "x64gen.lxl:12318"), "x64gen.lxl:12318");
-  uint64_t v_anc_6 = rt_sub_u64(t5, rt_rem_u64(v_twoWm1_3, v_ad_1, "x64gen.lxl:12318"), "x64gen.lxl:12318");
-  int64_t v_p_7 = rt_sub_int(p_bits, 1LL, "x64gen.lxl:12319");
-  uint64_t v_q1_8 = rt_div_u64(v_twoWm1_3, v_anc_6, "x64gen.lxl:12320");
+  uint64_t t5 = rt_sub_u64(t4, rt_cvs_u64((__int128)1LL, "x64gen.lxl:12390"), "x64gen.lxl:12390");
+  uint64_t v_anc_6 = rt_sub_u64(t5, rt_rem_u64(v_twoWm1_3, v_ad_1, "x64gen.lxl:12390"), "x64gen.lxl:12390");
+  int64_t v_p_7 = rt_sub_int(p_bits, 1LL, "x64gen.lxl:12391");
+  uint64_t v_q1_8 = rt_div_u64(v_twoWm1_3, v_anc_6, "x64gen.lxl:12392");
   uint64_t v_r1_9 = rt_wsub_u64(v_twoWm1_3, rt_wmul_u64(v_q1_8, v_anc_6));
-  uint64_t v_q2_10 = rt_div_u64(v_twoWm1_3, v_ad_1, "x64gen.lxl:12322");
+  uint64_t v_q2_10 = rt_div_u64(v_twoWm1_3, v_ad_1, "x64gen.lxl:12394");
   uint64_t v_r2_11 = rt_wsub_u64(v_twoWm1_3, rt_wmul_u64(v_q2_10, v_ad_1));
   while (1) {
-    v_p_7 = rt_add_int(v_p_7, 1LL, "x64gen.lxl:12325");
+    v_p_7 = rt_add_int(v_p_7, 1LL, "x64gen.lxl:12397");
     uint64_t t12 = v_q1_8;
-    v_q1_8 = rt_wmul_u64(t12, rt_cvs_u64((__int128)2LL, "x64gen.lxl:12326"));
+    v_q1_8 = rt_wmul_u64(t12, rt_cvs_u64((__int128)2LL, "x64gen.lxl:12398"));
     uint64_t t13 = v_r1_9;
-    v_r1_9 = rt_wmul_u64(t13, rt_cvs_u64((__int128)2LL, "x64gen.lxl:12327"));
+    v_r1_9 = rt_wmul_u64(t13, rt_cvs_u64((__int128)2LL, "x64gen.lxl:12399"));
     bool c14 = (bool)(v_r1_9 >= v_anc_6);
     if (c14) {
       uint64_t t15 = v_q1_8;
-      v_q1_8 = rt_wadd_u64(t15, rt_cvs_u64((__int128)1LL, "x64gen.lxl:12329"));
+      v_q1_8 = rt_wadd_u64(t15, rt_cvs_u64((__int128)1LL, "x64gen.lxl:12401"));
       v_r1_9 = rt_wsub_u64(v_r1_9, v_anc_6);
     }
     uint64_t t16 = v_q2_10;
-    v_q2_10 = rt_wmul_u64(t16, rt_cvs_u64((__int128)2LL, "x64gen.lxl:12332"));
+    v_q2_10 = rt_wmul_u64(t16, rt_cvs_u64((__int128)2LL, "x64gen.lxl:12404"));
     uint64_t t17 = v_r2_11;
-    v_r2_11 = rt_wmul_u64(t17, rt_cvs_u64((__int128)2LL, "x64gen.lxl:12333"));
+    v_r2_11 = rt_wmul_u64(t17, rt_cvs_u64((__int128)2LL, "x64gen.lxl:12405"));
     bool c18 = (bool)(v_r2_11 >= v_ad_1);
     if (c18) {
       uint64_t t19 = v_q2_10;
-      v_q2_10 = rt_wadd_u64(t19, rt_cvs_u64((__int128)1LL, "x64gen.lxl:12335"));
+      v_q2_10 = rt_wadd_u64(t19, rt_cvs_u64((__int128)1LL, "x64gen.lxl:12407"));
       v_r2_11 = rt_wsub_u64(v_r2_11, v_ad_1);
     }
     uint64_t v_delta_20 = rt_wsub_u64(v_ad_1, v_r2_11);
@@ -66702,7 +66815,7 @@ static struct S76_x64gen_DivMagic f764_x64gen_signedMagic(int64_t p_d, int64_t p
       bool b22 = (bool)(v_q1_8 == v_delta_20);
       if (b22) {
         uint64_t t23 = v_r1_9;
-        b22 = (bool)(t23 == rt_cvs_u64((__int128)0LL, "x64gen.lxl:12339"));
+        b22 = (bool)(t23 == rt_cvs_u64((__int128)0LL, "x64gen.lxl:12411"));
       }
       b21 = b22;
     }
@@ -66712,15 +66825,15 @@ static struct S76_x64gen_DivMagic f764_x64gen_signedMagic(int64_t p_d, int64_t p
     }
   }
   uint64_t t25 = v_q2_10;
-  uint64_t v_m_26 = rt_wadd_u64(t25, rt_cvs_u64((__int128)1LL, "x64gen.lxl:12341"));
+  uint64_t v_m_26 = rt_wadd_u64(t25, rt_cvs_u64((__int128)1LL, "x64gen.lxl:12413"));
   bool v_add_27 = (bool)(v_m_26 >= v_twoWm1_3);
-  int64_t v_mi_31 = p_bits == 64LL ? v_add_27 ? rt_sub_int(rt_sub_int(rt_cvs_int((__int128)rt_wsub_u64(v_m_26, v_twoWm1_3), "x64gen.lxl:12344"), 9223372036854775807LL, "x64gen.lxl:12344"), 1LL, "x64gen.lxl:12344") : rt_cvs_int((__int128)v_m_26, "x64gen.lxl:12344") : v_add_27 ? rt_sub_int(rt_cvs_int((__int128)rt_wsub_u64(v_m_26, v_twoWm1_3), "x64gen.lxl:12346"), 2147483648LL, "x64gen.lxl:12346") : rt_cvs_int((__int128)v_m_26, "x64gen.lxl:12346");
+  int64_t v_mi_31 = p_bits == 64LL ? v_add_27 ? rt_sub_int(rt_sub_int(rt_cvs_int((__int128)rt_wsub_u64(v_m_26, v_twoWm1_3), "x64gen.lxl:12416"), 9223372036854775807LL, "x64gen.lxl:12416"), 1LL, "x64gen.lxl:12416") : rt_cvs_int((__int128)v_m_26, "x64gen.lxl:12416") : v_add_27 ? rt_sub_int(rt_cvs_int((__int128)rt_wsub_u64(v_m_26, v_twoWm1_3), "x64gen.lxl:12418"), 2147483648LL, "x64gen.lxl:12418") : rt_cvs_int((__int128)v_m_26, "x64gen.lxl:12418");
   int64_t t32 = v_mi_31;
-  struct S76_x64gen_DivMagic t33 = (struct S76_x64gen_DivMagic){.f_mul = t32, .f_shift = rt_sub_int(v_p_7, p_bits, "x64gen.lxl:12348"), .f_add = v_add_27};
+  struct S76_x64gen_DivMagic t33 = (struct S76_x64gen_DivMagic){.f_mul = t32, .f_shift = rt_sub_int(v_p_7, p_bits, "x64gen.lxl:12420"), .f_add = v_add_27};
   struct S76_x64gen_DivMagic r34 = t33;
   return r34;
 }
-static int64_t f763_x64gen_pow2Shift(int64_t p_d) {
+static int64_t f764_x64gen_pow2Shift(int64_t p_d) {
   int64_t v_k_1 = 0LL;
   int64_t v_x_2 = p_d;
   while (1) {
@@ -66728,13 +66841,13 @@ static int64_t f763_x64gen_pow2Shift(int64_t p_d) {
     if (!c3) {
       break;
     }
-    v_x_2 = rt_shr_int(v_x_2, 1LL, "x64gen.lxl:12356");
-    v_k_1 = rt_add_int(v_k_1, 1LL, "x64gen.lxl:12357");
+    v_x_2 = rt_shr_int(v_x_2, 1LL, "x64gen.lxl:12428");
+    v_k_1 = rt_add_int(v_k_1, 1LL, "x64gen.lxl:12429");
   }
   int64_t r4 = v_k_1;
   return r4;
 }
-static bool f762_x64gen_Gen_shiftSafe(struct S44_x64gen_Gen*p_g, int64_t p_b, int64_t p_bits) {
+static bool f763_x64gen_Gen_shiftSafe(struct S44_x64gen_Gen*p_g, int64_t p_b, int64_t p_bits) {
   int64_t v_x_1 = p_b;
   while (1) {
     bool t2 = f569_x64gen_Gen_noopCast(p_g, v_x_1);
@@ -66743,10 +66856,10 @@ static bool f762_x64gen_Gen_shiftSafe(struct S44_x64gen_Gen*p_g, int64_t p_b, in
       break;
     }
     int64_t ix4 = v_x_1;
-    v_x_1 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix4, p_g->f_u->f_nodes.len, "x64gen.lxl:11617"))->f_a;
+    v_x_1 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix4, p_g->f_u->f_nodes.len, "x64gen.lxl:11657"))->f_a;
   }
   int64_t ix5 = v_x_1;
-  struct S33_ir_Node v_n_6 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix5, p_g->f_u->f_nodes.len, "x64gen.lxl:11618"));
+  struct S33_ir_Node v_n_6 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix5, p_g->f_u->f_nodes.len, "x64gen.lxl:11658"));
   bool b7 = (bool)(v_n_6.f_k == 13LL);
   if (b7) {
     b7 = (bool)(v_n_6.f_v == 7LL);
@@ -66754,9 +66867,9 @@ static bool f762_x64gen_Gen_shiftSafe(struct S44_x64gen_Gen*p_g, int64_t p_b, in
   bool c8 = b7;
   if (c8) {
     int64_t ix9 = v_n_6.f_a;
-    struct S33_ir_Node v_a_10 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix9, p_g->f_u->f_nodes.len, "x64gen.lxl:11620"));
+    struct S33_ir_Node v_a_10 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix9, p_g->f_u->f_nodes.len, "x64gen.lxl:11660"));
     int64_t ix11 = v_n_6.f_b;
-    struct S33_ir_Node v_c_12 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix11, p_g->f_u->f_nodes.len, "x64gen.lxl:11621"));
+    struct S33_ir_Node v_c_12 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix11, p_g->f_u->f_nodes.len, "x64gen.lxl:11661"));
     bool b13 = (bool)(v_a_10.f_k == 1LL);
     if (b13) {
       b13 = (bool)(v_a_10.f_v >= 0LL);
@@ -66787,13 +66900,13 @@ static bool f762_x64gen_Gen_shiftSafe(struct S44_x64gen_Gen*p_g, int64_t p_b, in
   bool r21 = (bool)0LL;
   return r21;
 }
-static bool f756_x64gen_Gen_inlineCv(struct S44_x64gen_Gen**p_g, lxl_str p_name, int64_t p_v, int64_t p_w) {
+static bool f757_x64gen_Gen_inlineCv(struct S44_x64gen_Gen**p_g, lxl_str p_name, int64_t p_v, int64_t p_w) {
   int64_t ix1 = (int64_t)p_name.len;
-  lxl_str vw2 = rt_str_view(p_name, 7LL, ix1, "x64gen.lxl:12251");
+  lxl_str vw2 = rt_str_view(p_name, 7LL, ix1, "x64gen.lxl:12323");
   int64_t t3 = f575_x64gen_suffixKind(vw2);
   int64_t v_tk_4 = t3;
   int64_t ix5 = p_v;
-  struct S33_ir_Node v_vn_6 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix5, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12252"));
+  struct S33_ir_Node v_vn_6 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix5, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12324"));
   bool b7 = (bool)(v_tk_4 < 0LL);
   if (!b7) {
     b7 = (bool)(v_vn_6.f_k != 12LL);
@@ -66806,13 +66919,13 @@ static bool f756_x64gen_Gen_inlineCv(struct S44_x64gen_Gen**p_g, lxl_str p_name,
   bool b10 = b8;
   if (!b10) {
     int64_t ix11 = v_vn_6.f_a;
-    bool t12 = f570_ir_Ir_isInt((*p_g)->f_u, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix11, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12253"))->f_ty);
+    bool t12 = f570_ir_Ir_isInt((*p_g)->f_u, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix11, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12325"))->f_ty);
     b10 = (bool)!t12;
   }
   bool b13 = b10;
   if (!b13) {
     int64_t ix14 = v_vn_6.f_a;
-    bool t15 = f235_x64gen_Gen_is128(*p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix14, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12253"))->f_ty);
+    bool t15 = f235_x64gen_Gen_is128(*p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix14, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12325"))->f_ty);
     b13 = t15;
   }
   bool c16 = b13;
@@ -66821,10 +66934,10 @@ static bool f756_x64gen_Gen_inlineCv(struct S44_x64gen_Gen**p_g, lxl_str p_name,
     return r17;
   }
   int64_t ix18 = v_vn_6.f_a;
-  int64_t t19 = f227_x64gen_Gen_tk(*p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix18, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12256"))->f_ty);
+  int64_t t19 = f227_x64gen_Gen_tk(*p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix18, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12328"))->f_ty);
   int64_t v_sk_20 = t19;
   int64_t ix21 = v_vn_6.f_a;
-  struct S68_x64gen_IntK t22 = f574_x64gen_Gen_intConst(*p_g, v_vn_6.f_a, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix21, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12257"))->f_ty);
+  struct S68_x64gen_IntK t22 = f574_x64gen_Gen_intConst(*p_g, v_vn_6.f_a, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix21, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12329"))->f_ty);
   struct S68_x64gen_IntK v_kc_23 = t22;
   bool c24 = (bool)(v_kc_23.f_c == 0LL);
   if (c24) {
@@ -66924,30 +67037,30 @@ static bool f756_x64gen_Gen_inlineCv(struct S44_x64gen_Gen**p_g, lxl_str p_name,
   bool v_ssgn_48 = t47;
   bool b49 = (bool)!v_ssgn_48;
   if (!b49) {
-    int64_t t50 = f765_x64gen_kindMin(v_sk_20);
-    int64_t t51 = f765_x64gen_kindMin(v_tk_4);
+    int64_t t50 = f766_x64gen_kindMin(v_sk_20);
+    int64_t t51 = f766_x64gen_kindMin(v_tk_4);
     b49 = (bool)(t50 >= t51);
   }
   bool v_fitsLo_52 = b49;
   bool ifx53;
   if (v_ssgn_48) {
-    int64_t t54 = f766_x64gen_kindMax(v_tk_4);
+    int64_t t54 = f767_x64gen_kindMax(v_tk_4);
     bool b55 = (bool)(t54 == -1LL);
     if (!b55) {
-      int64_t t56 = f766_x64gen_kindMax(v_sk_20);
-      int64_t t57 = f766_x64gen_kindMax(v_tk_4);
+      int64_t t56 = f767_x64gen_kindMax(v_sk_20);
+      int64_t t57 = f767_x64gen_kindMax(v_tk_4);
       b55 = (bool)(t56 <= t57);
     }
     ifx53 = b55;
   } else {
-    int64_t t58 = f766_x64gen_kindMax(v_tk_4);
+    int64_t t58 = f767_x64gen_kindMax(v_tk_4);
     bool b59 = (bool)(t58 == -1LL);
     if (!b59) {
-      int64_t t60 = f766_x64gen_kindMax(v_sk_20);
+      int64_t t60 = f767_x64gen_kindMax(v_sk_20);
       bool b61 = (bool)(t60 != -1LL);
       if (b61) {
-        int64_t t62 = f766_x64gen_kindMax(v_sk_20);
-        int64_t t63 = f766_x64gen_kindMax(v_tk_4);
+        int64_t t62 = f767_x64gen_kindMax(v_sk_20);
+        int64_t t63 = f767_x64gen_kindMax(v_tk_4);
         b61 = (bool)(t62 <= t63);
       }
       b59 = b61;
@@ -66991,7 +67104,7 @@ static bool f756_x64gen_Gen_inlineCv(struct S44_x64gen_Gen**p_g, lxl_str p_name,
         f291_x64_Asm_alu(&(*p_g)->f_a, 7LL, 8LL, 1LL, 0LL);
         f306_x64_Asm_jcc(&(*p_g)->f_a, 5LL, v_l_69);
       } else {
-        int64_t t75 = f766_x64gen_kindMax(v_tk_4);
+        int64_t t75 = f767_x64gen_kindMax(v_tk_4);
         f289_x64_Asm_aluI(&(*p_g)->f_a, 7LL, 8LL, 0LL, t75);
         f306_x64_Asm_jcc(&(*p_g)->f_a, 7LL, v_l_69);
       }
@@ -67000,7 +67113,7 @@ static bool f756_x64gen_Gen_inlineCv(struct S44_x64gen_Gen**p_g, lxl_str p_name,
   bool r76 = (bool)1LL;
   return r76;
 }
-static int64_t f766_x64gen_kindMax(int64_t p_k) {
+static int64_t f767_x64gen_kindMax(int64_t p_k) {
   bool c1 = (bool)(p_k == 1LL);
   if (c1) {
     int64_t r2 = 1LL;
@@ -67044,9 +67157,83 @@ static int64_t f766_x64gen_kindMax(int64_t p_k) {
   int64_t r17 = -1LL;
   return r17;
 }
+static bool f756_x64gen_Gen_below64(struct S44_x64gen_Gen*p_g, int64_t p_e) {
+  int64_t ix1 = p_e;
+  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix1, p_g->f_u->f_nodes.len, "x64gen.lxl:9327"));
+  struct S65_x64gen_C128 t3 = f400_x64gen_Gen_const128(p_g, p_e);
+  struct S65_x64gen_C128 v_k_4 = t3;
+  bool c5 = v_k_4.f_ok;
+  if (c5) {
+    bool r6 = (bool)(v_k_4.f_hi == 0LL);
+    return r6;
+  }
+  bool b7 = (bool)(v_n_2.f_k == 12LL);
+  if (b7) {
+    bool t8 = f235_x64gen_Gen_is128(p_g, v_n_2.f_ty);
+    b7 = t8;
+  }
+  bool c9 = b7;
+  if (c9) {
+    int64_t ix10 = v_n_2.f_a;
+    int64_t v_s_11 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix10, p_g->f_u->f_nodes.len, "x64gen.lxl:9331"))->f_ty;
+    bool t12 = f570_ir_Ir_isInt(p_g->f_u, v_s_11);
+    bool b13 = t12;
+    if (b13) {
+      bool t14 = f231_ir_Ir_isSigned(p_g->f_u, v_s_11);
+      b13 = (bool)!t14;
+    }
+    bool b15 = b13;
+    if (b15) {
+      bool t16 = f235_x64gen_Gen_is128(p_g, v_s_11);
+      b15 = (bool)!t16;
+    }
+    bool r17 = b15;
+    return r17;
+  }
+  bool b18 = (bool)(v_n_2.f_k == 13LL);
+  if (b18) {
+    b18 = (bool)(v_n_2.f_v == 7LL);
+  }
+  bool b19 = b18;
+  if (b19) {
+    bool t20 = f235_x64gen_Gen_is128(p_g, v_n_2.f_ty);
+    b19 = t20;
+  }
+  bool c21 = b19;
+  if (c21) {
+    bool t22 = f756_x64gen_Gen_below64(p_g, v_n_2.f_a);
+    bool b23 = t22;
+    if (!b23) {
+      bool t24 = f756_x64gen_Gen_below64(p_g, v_n_2.f_b);
+      b23 = t24;
+    }
+    bool r25 = b23;
+    return r25;
+  }
+  bool b26 = (bool)(v_n_2.f_k == 7LL);
+  if (b26) {
+    lxl_str t27 = f557_x64gen_Gen_rtName(p_g, p_e);
+    b26 = rt_str_eq(t27, sl492);
+    rt_str_drop(t27);
+  }
+  bool b28 = b26;
+  if (b28) {
+    int64_t t29 = f91_ir_Ir_listLen(p_g->f_u, v_n_2.f_b);
+    b28 = (bool)(t29 == 3LL);
+  }
+  bool c30 = b28;
+  if (c30) {
+    int64_t t31 = f92_ir_Ir_listAt(p_g->f_u, v_n_2.f_b, 1LL);
+    int64_t t32 = f707_x64gen_Gen_shiftConst(p_g, t31);
+    bool r33 = (bool)(t32 >= 64LL);
+    return r33;
+  }
+  bool r34 = (bool)0LL;
+  return r34;
+}
 static bool f755_x64gen_Gen_inlineI128(struct S44_x64gen_Gen**p_g, int64_t p_e, lxl_str p_op, int64_t p_nargs) {
   int64_t ix1 = p_e;
-  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9248"));
+  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9288"));
   int64_t t3 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
   int64_t v_a_4 = t3;
   bool b5 = rt_str_eq(p_op, sl9160);
@@ -67163,335 +67350,381 @@ static bool f754_x64gen_Gen_inlineU128(struct S44_x64gen_Gen**p_g, int64_t p_e, 
   }
   bool b11 = b6;
   if (b11) {
-    bool t12 = f767_x64gen_Gen_below64(*p_g, v_a_4);
+    bool t12 = f756_x64gen_Gen_below64(*p_g, v_a_4);
     b11 = t12;
   }
   bool b13 = b11;
   if (b13) {
     int64_t t14 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
-    bool t15 = f767_x64gen_Gen_below64(*p_g, t14);
+    bool t15 = f756_x64gen_Gen_below64(*p_g, t14);
     b13 = t15;
   }
   bool c16 = b13;
   if (c16) {
-    int64_t t17 = v_a_4;
-    int64_t t18 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
-    f700_x64gen_Gen_pair128(p_g, t17, t18);
+    int64_t t17 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
+    int64_t v_b_18 = t17;
+    int64_t ix19 = v_a_4;
+    struct S33_ir_Node v_an_20 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix19, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9119"));
+    int64_t ix21 = v_b_18;
+    struct S33_ir_Node v_bn_22 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix21, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9120"));
+    bool b23 = (bool)(v_an_20.f_k == 12LL);
+    if (b23) {
+      b23 = (bool)(v_bn_22.f_k == 12LL);
+    }
+    bool b24 = b23;
+    if (b24) {
+      int64_t ix25 = v_an_20.f_a;
+      int64_t t26 = f227_x64gen_Gen_tk(*p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix25, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9122"))->f_ty);
+      b24 = (bool)(t26 == 9LL);
+    }
+    bool b27 = b24;
+    if (b27) {
+      int64_t ix28 = v_bn_22.f_a;
+      int64_t t29 = f227_x64gen_Gen_tk(*p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix28, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9122"))->f_ty);
+      b27 = (bool)(t29 == 9LL);
+    }
+    bool c30 = b27;
+    if (c30) {
+      struct S69_x64gen_Src t31 = f715_x64gen_Gen_pairSrcC(p_g, v_an_20.f_a, v_bn_22.f_a);
+      struct S69_x64gen_Src v_src_32 = t31;
+      f717_x64gen_Gen_srcRCX(p_g, v_src_32);
+      f407_x64_Asm_unary(&(*p_g)->f_a, 4LL, 8LL, 1LL);
+      bool r33 = (bool)1LL;
+      return r33;
+    }
+    f700_x64gen_Gen_pair128(p_g, v_a_4, v_b_18);
     f407_x64_Asm_unary(&(*p_g)->f_a, 4LL, 8LL, 8LL);
-    bool r19 = (bool)1LL;
-    return r19;
+    bool r34 = (bool)1LL;
+    return r34;
   }
-  bool b20 = rt_str_eq(p_op, sl9160);
-  if (!b20) {
-    b20 = rt_str_eq(p_op, sl9161);
+  bool b35 = rt_str_eq(p_op, sl9160);
+  if (!b35) {
+    b35 = rt_str_eq(p_op, sl9161);
   }
-  bool b21 = b20;
-  if (b21) {
-    b21 = (bool)(p_nargs == 2LL);
+  bool b36 = b35;
+  if (b36) {
+    b36 = (bool)(p_nargs == 2LL);
   }
-  bool b22 = b21;
-  if (b22) {
-    int64_t t23 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
-    struct S75_x64gen_Op128 t24 = f696_x64gen_Gen_op128(p_g, t23, v_a_4);
-    b22 = (bool)(t24.f_k > 0LL);
+  bool b37 = b36;
+  if (b37) {
+    int64_t t38 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
+    struct S75_x64gen_Op128 t39 = f696_x64gen_Gen_op128(p_g, t38, v_a_4);
+    b37 = (bool)(t39.f_k > 0LL);
   }
-  bool c25 = b22;
-  if (c25) {
-    int64_t t26 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
-    struct S75_x64gen_Op128 t27 = f696_x64gen_Gen_op128(p_g, t26, v_a_4);
-    struct S75_x64gen_Op128 v_o_28 = t27;
+  bool c40 = b37;
+  if (c40) {
+    int64_t t41 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
+    struct S75_x64gen_Op128 t42 = f696_x64gen_Gen_op128(p_g, t41, v_a_4);
+    struct S75_x64gen_Op128 v_o_43 = t42;
     f386_x64gen_Gen_gen(p_g, v_a_4);
-    f710_x64gen_Gen_alu128Op(p_g, rt_str_eq(p_op, sl9160) ? 0LL : 1LL, v_o_28);
-    bool r30 = (bool)1LL;
-    return r30;
+    bool b44 = (bool)(v_o_43.f_k == 1LL);
+    if (b44) {
+      b44 = (bool)(v_o_43.f_lo == 0LL);
+    }
+    bool b45 = b44;
+    if (b45) {
+      b45 = (bool)(v_o_43.f_hi == 0LL);
+    }
+    bool c46 = (bool)!b45;
+    if (c46) {
+      f710_x64gen_Gen_alu128Op(p_g, rt_str_eq(p_op, sl9160) ? 0LL : 1LL, v_o_43);
+    }
+    bool r48 = (bool)1LL;
+    return r48;
   }
-  bool b31 = rt_str_eq(p_op, sl9160);
-  if (!b31) {
-    b31 = rt_str_eq(p_op, sl9161);
+  bool b49 = rt_str_eq(p_op, sl9160);
+  if (!b49) {
+    b49 = rt_str_eq(p_op, sl9161);
   }
-  bool b32 = b31;
-  if (!b32) {
-    b32 = rt_str_eq(p_op, sl9162);
+  bool b50 = b49;
+  if (b50) {
+    b50 = (bool)(p_nargs == 2LL);
   }
-  bool b33 = b32;
-  if (b33) {
-    b33 = (bool)(p_nargs == 2LL);
+  bool c51 = b50;
+  if (c51) {
+    int64_t t52 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
+    int64_t v_b_53 = t52;
+    int64_t ix54 = v_b_53;
+    struct S33_ir_Node v_bn_55 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix54, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9142"));
+    bool b56 = (bool)(v_bn_55.f_k == 12LL);
+    if (b56) {
+      bool t57 = f235_x64gen_Gen_is128(*p_g, v_bn_55.f_ty);
+      b56 = t57;
+    }
+    bool b58 = b56;
+    if (b58) {
+      int64_t ix59 = v_bn_55.f_a;
+      int64_t t60 = f227_x64gen_Gen_tk(*p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix59, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9143"))->f_ty);
+      b58 = (bool)(t60 == 9LL);
+    }
+    bool c61 = b58;
+    if (c61) {
+      int64_t v_b64_62 = v_bn_55.f_a;
+      int64_t t63 = f385_x64gen_Gen_regOf(*p_g, v_b64_62);
+      int64_t v_rb_64 = t63;
+      bool b65 = (bool)(v_rb_64 >= 0LL);
+      if (b65) {
+        bool t66 = f582_x64gen_Gen_writesReg(*p_g, v_a_4, v_rb_64);
+        b65 = (bool)!t66;
+      }
+      bool c67 = b65;
+      if (c67) {
+        f386_x64gen_Gen_gen(p_g, v_a_4);
+        f291_x64_Asm_alu(&(*p_g)->f_a, rt_str_eq(p_op, sl9160) ? 0LL : 5LL, 8LL, 0LL, v_rb_64);
+        f289_x64_Asm_aluI(&(*p_g)->f_a, rt_str_eq(p_op, sl9160) ? 2LL : 3LL, 8LL, 2LL, 0LL);
+        bool r70 = (bool)1LL;
+        return r70;
+      }
+      int64_t v_r_71 = v_b64_62;
+      while (1) {
+        int64_t t72 = f96_ir_Ir_nk((*p_g)->f_u, v_r_71);
+        bool c73 = (bool)(t72 == 8LL);
+        if (!c73) {
+          break;
+        }
+        int64_t ix74 = v_r_71;
+        v_r_71 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix74, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9153"))->f_a;
+      }
+      int64_t t75 = f96_ir_Ir_nk((*p_g)->f_u, v_r_71);
+      bool c76 = (bool)(t75 == 4LL);
+      if (c76) {
+        int64_t ix77 = v_r_71;
+        int64_t v_l_78 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix77, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9155"))->f_a;
+        int64_t ix79 = v_l_78;
+        bool b80 = (bool)!*((bool*)(*p_g)->f_aTaken.data + rt_idx(ix79, (*p_g)->f_aTaken.len, "x64gen.lxl:9156"));
+        if (b80) {
+          int64_t t81 = f638_x64gen_Gen_walk(p_g, v_a_4, 1LL, v_l_78, -1LL);
+          b80 = (bool)(t81 == 0LL);
+        }
+        bool c82 = b80;
+        if (c82) {
+          struct S7_x64_Mem t83 = f397_x64gen_Gen_staticMem(*p_g, v_b64_62);
+          struct S7_x64_Mem v_m_84 = t83;
+          bool c85 = (bool)(v_m_84.f_base == 5LL);
+          if (c85) {
+            f386_x64gen_Gen_gen(p_g, v_a_4);
+            f606_x64_Asm_aluRM(&(*p_g)->f_a, rt_str_eq(p_op, sl9160) ? 0LL : 5LL, 8LL, 0LL, v_m_84);
+            f289_x64_Asm_aluI(&(*p_g)->f_a, rt_str_eq(p_op, sl9160) ? 2LL : 3LL, 8LL, 2LL, 0LL);
+            bool r88 = (bool)1LL;
+            return r88;
+          }
+        }
+      }
+    }
   }
-  bool c34 = b33;
-  if (c34) {
-    int64_t t35 = v_a_4;
-    int64_t t36 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
-    f700_x64gen_Gen_pair128(p_g, t35, t36);
-    bool c37 = rt_str_eq(p_op, sl9160);
-    if (c37) {
+  bool b89 = rt_str_eq(p_op, sl9160);
+  if (!b89) {
+    b89 = rt_str_eq(p_op, sl9161);
+  }
+  bool b90 = b89;
+  if (!b90) {
+    b90 = rt_str_eq(p_op, sl9162);
+  }
+  bool b91 = b90;
+  if (b91) {
+    b91 = (bool)(p_nargs == 2LL);
+  }
+  bool c92 = b91;
+  if (c92) {
+    int64_t t93 = v_a_4;
+    int64_t t94 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
+    f700_x64gen_Gen_pair128(p_g, t93, t94);
+    bool c95 = rt_str_eq(p_op, sl9160);
+    if (c95) {
       f291_x64_Asm_alu(&(*p_g)->f_a, 0LL, 8LL, 0LL, 8LL);
       f291_x64_Asm_alu(&(*p_g)->f_a, 2LL, 8LL, 2LL, 9LL);
     } else {
-      bool c38 = rt_str_eq(p_op, sl9161);
-      if (c38) {
+      bool c96 = rt_str_eq(p_op, sl9161);
+      if (c96) {
         f291_x64_Asm_alu(&(*p_g)->f_a, 5LL, 8LL, 0LL, 8LL);
         f291_x64_Asm_alu(&(*p_g)->f_a, 3LL, 8LL, 2LL, 9LL);
       } else {
         f711_x64gen_Gen_mul128(p_g);
       }
     }
-    bool r39 = (bool)1LL;
-    return r39;
+    bool r97 = (bool)1LL;
+    return r97;
   }
-  bool b40 = (bool)(p_nargs != 3LL);
-  if (!b40) {
-    int64_t t41 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
-    bool t42 = f559_x64gen_Gen_isWhere(*p_g, t41);
-    b40 = (bool)!t42;
+  bool b98 = (bool)(p_nargs != 3LL);
+  if (!b98) {
+    int64_t t99 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
+    bool t100 = f559_x64gen_Gen_isWhere(*p_g, t99);
+    b98 = (bool)!t100;
   }
-  bool c43 = b40;
-  if (c43) {
-    bool r44 = (bool)0LL;
-    return r44;
+  bool c101 = b98;
+  if (c101) {
+    bool r102 = (bool)0LL;
+    return r102;
   }
-  int64_t t45 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
-  int64_t v_w_46 = t45;
-  bool b47 = rt_str_eq(p_op, sl4268);
-  if (!b47) {
-    b47 = rt_str_eq(p_op, sl127);
+  int64_t t103 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 2LL);
+  int64_t v_w_104 = t103;
+  bool b105 = rt_str_eq(p_op, sl4268);
+  if (!b105) {
+    b105 = rt_str_eq(p_op, sl127);
   }
-  bool c48 = b47;
-  if (c48) {
-    int64_t t49 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
-    struct S75_x64gen_Op128 t50 = f696_x64gen_Gen_op128(p_g, t49, v_a_4);
-    struct S75_x64gen_Op128 v_o_51 = t50;
-    bool c52 = (bool)(v_o_51.f_k > 0LL);
-    if (c52) {
+  bool c106 = b105;
+  if (c106) {
+    int64_t t107 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
+    struct S75_x64gen_Op128 t108 = f696_x64gen_Gen_op128(p_g, t107, v_a_4);
+    struct S75_x64gen_Op128 v_o_109 = t108;
+    bool c110 = (bool)(v_o_109.f_k > 0LL);
+    if (c110) {
       f386_x64gen_Gen_gen(p_g, v_a_4);
-      f710_x64gen_Gen_alu128Op(p_g, rt_str_eq(p_op, sl4268) ? 0LL : 1LL, v_o_51);
-      int64_t t54 = f604_x64gen_Gen_stub(p_g, 10LL, sl9149, v_w_46);
-      f306_x64_Asm_jcc(&(*p_g)->f_a, 2LL, t54);
-      bool r55 = (bool)1LL;
-      return r55;
+      f710_x64gen_Gen_alu128Op(p_g, rt_str_eq(p_op, sl4268) ? 0LL : 1LL, v_o_109);
+      int64_t t112 = f604_x64gen_Gen_stub(p_g, 10LL, sl9149, v_w_104);
+      f306_x64_Asm_jcc(&(*p_g)->f_a, 2LL, t112);
+      bool r113 = (bool)1LL;
+      return r113;
     }
-    int64_t t56 = v_a_4;
-    int64_t t57 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
-    f700_x64gen_Gen_pair128(p_g, t56, t57);
-    bool c58 = rt_str_eq(p_op, sl4268);
-    if (c58) {
+    int64_t t114 = v_a_4;
+    int64_t t115 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
+    f700_x64gen_Gen_pair128(p_g, t114, t115);
+    bool c116 = rt_str_eq(p_op, sl4268);
+    if (c116) {
       f291_x64_Asm_alu(&(*p_g)->f_a, 0LL, 8LL, 0LL, 8LL);
       f291_x64_Asm_alu(&(*p_g)->f_a, 2LL, 8LL, 2LL, 9LL);
     } else {
       f291_x64_Asm_alu(&(*p_g)->f_a, 5LL, 8LL, 0LL, 8LL);
       f291_x64_Asm_alu(&(*p_g)->f_a, 3LL, 8LL, 2LL, 9LL);
     }
-    int64_t t59 = f604_x64gen_Gen_stub(p_g, 10LL, sl9149, v_w_46);
-    f306_x64_Asm_jcc(&(*p_g)->f_a, 2LL, t59);
-    bool r60 = (bool)1LL;
-    return r60;
+    int64_t t117 = f604_x64gen_Gen_stub(p_g, 10LL, sl9149, v_w_104);
+    f306_x64_Asm_jcc(&(*p_g)->f_a, 2LL, t117);
+    bool r118 = (bool)1LL;
+    return r118;
   }
-  bool c61 = rt_str_eq(p_op, sl4277);
-  if (c61) {
-    int64_t t62 = v_a_4;
-    int64_t t63 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
-    f700_x64gen_Gen_pair128(p_g, t62, t63);
-    int64_t t64 = f604_x64gen_Gen_stub(p_g, 10LL, sl9149, v_w_46);
-    int64_t v_ovf_65 = t64;
-    int64_t t66 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
-    int64_t v_a1nz_67 = t66;
-    int64_t t68 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
-    int64_t v_b1nz_69 = t68;
-    int64_t t70 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
-    int64_t v_done_71 = t70;
+  bool c119 = rt_str_eq(p_op, sl4277);
+  if (c119) {
+    int64_t t120 = v_a_4;
+    int64_t t121 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
+    f700_x64gen_Gen_pair128(p_g, t120, t121);
+    int64_t t122 = f604_x64gen_Gen_stub(p_g, 10LL, sl9149, v_w_104);
+    int64_t v_ovf_123 = t122;
+    int64_t t124 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
+    int64_t v_a1nz_125 = t124;
+    int64_t t126 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
+    int64_t v_b1nz_127 = t126;
+    int64_t t128 = f298_x64_Asm_newLabel(&(*p_g)->f_a);
+    int64_t v_done_129 = t128;
     f309_x64_Asm_test(&(*p_g)->f_a, 8LL, 2LL, 2LL);
-    f306_x64_Asm_jcc(&(*p_g)->f_a, 5LL, v_a1nz_67);
+    f306_x64_Asm_jcc(&(*p_g)->f_a, 5LL, v_a1nz_125);
     f309_x64_Asm_test(&(*p_g)->f_a, 8LL, 9LL, 9LL);
-    f306_x64_Asm_jcc(&(*p_g)->f_a, 5LL, v_b1nz_69);
+    f306_x64_Asm_jcc(&(*p_g)->f_a, 5LL, v_b1nz_127);
     f407_x64_Asm_unary(&(*p_g)->f_a, 4LL, 8LL, 8LL);
-    f303_x64_Asm_jmp(&(*p_g)->f_a, v_done_71);
-    f299_x64_Asm_bind(&(*p_g)->f_a, v_a1nz_67);
+    f303_x64_Asm_jmp(&(*p_g)->f_a, v_done_129);
+    f299_x64_Asm_bind(&(*p_g)->f_a, v_a1nz_125);
     f309_x64_Asm_test(&(*p_g)->f_a, 8LL, 9LL, 9LL);
-    f306_x64_Asm_jcc(&(*p_g)->f_a, 5LL, v_ovf_65);
+    f306_x64_Asm_jcc(&(*p_g)->f_a, 5LL, v_ovf_123);
     f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 11LL, 0LL);
     f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 0LL, 2LL);
     f407_x64_Asm_unary(&(*p_g)->f_a, 4LL, 8LL, 8LL);
-    f306_x64_Asm_jcc(&(*p_g)->f_a, 0LL, v_ovf_65);
+    f306_x64_Asm_jcc(&(*p_g)->f_a, 0LL, v_ovf_123);
     f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 10LL, 0LL);
     f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 0LL, 11LL);
     f407_x64_Asm_unary(&(*p_g)->f_a, 4LL, 8LL, 8LL);
     f291_x64_Asm_alu(&(*p_g)->f_a, 0LL, 8LL, 2LL, 10LL);
-    f306_x64_Asm_jcc(&(*p_g)->f_a, 2LL, v_ovf_65);
-    f303_x64_Asm_jmp(&(*p_g)->f_a, v_done_71);
-    f299_x64_Asm_bind(&(*p_g)->f_a, v_b1nz_69);
+    f306_x64_Asm_jcc(&(*p_g)->f_a, 2LL, v_ovf_123);
+    f303_x64_Asm_jmp(&(*p_g)->f_a, v_done_129);
+    f299_x64_Asm_bind(&(*p_g)->f_a, v_b1nz_127);
     f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 11LL, 0LL);
     f407_x64_Asm_unary(&(*p_g)->f_a, 4LL, 8LL, 9LL);
-    f306_x64_Asm_jcc(&(*p_g)->f_a, 0LL, v_ovf_65);
+    f306_x64_Asm_jcc(&(*p_g)->f_a, 0LL, v_ovf_123);
     f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 10LL, 0LL);
     f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 0LL, 11LL);
     f407_x64_Asm_unary(&(*p_g)->f_a, 4LL, 8LL, 8LL);
     f291_x64_Asm_alu(&(*p_g)->f_a, 0LL, 8LL, 2LL, 10LL);
-    f306_x64_Asm_jcc(&(*p_g)->f_a, 2LL, v_ovf_65);
-    f299_x64_Asm_bind(&(*p_g)->f_a, v_done_71);
-    bool r72 = (bool)1LL;
-    return r72;
+    f306_x64_Asm_jcc(&(*p_g)->f_a, 2LL, v_ovf_123);
+    f299_x64_Asm_bind(&(*p_g)->f_a, v_done_129);
+    bool r130 = (bool)1LL;
+    return r130;
   }
-  bool b73 = rt_str_eq(p_op, sl4279);
-  if (!b73) {
-    b73 = rt_str_eq(p_op, sl9127);
+  bool b131 = rt_str_eq(p_op, sl4279);
+  if (!b131) {
+    b131 = rt_str_eq(p_op, sl9127);
   }
-  bool c74 = b73;
-  if (c74) {
-    bool v_isDiv_75 = rt_str_eq(p_op, sl4279);
-    int64_t t76 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
-    int64_t v_b_77 = t76;
-    struct S65_x64gen_C128 t78 = f400_x64gen_Gen_const128(*p_g, v_b_77);
-    struct S65_x64gen_C128 v_kb_79 = t78;
-    bool b80 = v_kb_79.f_ok;
-    if (b80) {
-      b80 = (bool)(v_kb_79.f_hi == 0LL);
+  bool c132 = b131;
+  if (c132) {
+    bool v_isDiv_133 = rt_str_eq(p_op, sl4279);
+    int64_t t134 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
+    int64_t v_b_135 = t134;
+    struct S65_x64gen_C128 t136 = f400_x64gen_Gen_const128(*p_g, v_b_135);
+    struct S65_x64gen_C128 v_kb_137 = t136;
+    bool b138 = v_kb_137.f_ok;
+    if (b138) {
+      b138 = (bool)(v_kb_137.f_hi == 0LL);
     }
-    bool b81 = b80;
-    if (b81) {
-      b81 = (bool)(v_kb_79.f_lo != 0LL);
+    bool b139 = b138;
+    if (b139) {
+      b139 = (bool)(v_kb_137.f_lo != 0LL);
     }
-    bool c82 = b81;
-    if (c82) {
+    bool c140 = b139;
+    if (c140) {
       f386_x64gen_Gen_gen(p_g, v_a_4);
-      bool b83 = (bool)(v_kb_79.f_lo > 0LL);
-      if (b83) {
-        b83 = (bool)((v_kb_79.f_lo & rt_sub_int(v_kb_79.f_lo, 1LL, "x64gen.lxl:9208")) == 0LL);
+      bool b141 = (bool)(v_kb_137.f_lo > 0LL);
+      if (b141) {
+        b141 = (bool)((v_kb_137.f_lo & rt_sub_int(v_kb_137.f_lo, 1LL, "x64gen.lxl:9248")) == 0LL);
       }
-      bool c84 = b83;
-      if (c84) {
-        int64_t v_sh_85 = 0LL;
+      bool c142 = b141;
+      if (c142) {
+        int64_t v_sh_143 = 0LL;
         while (1) {
-          bool c86 = (bool)(rt_shl_int(1LL, v_sh_85, "x64gen.lxl:9211") != v_kb_79.f_lo);
-          if (!c86) {
+          bool c144 = (bool)(rt_shl_int(1LL, v_sh_143, "x64gen.lxl:9251") != v_kb_137.f_lo);
+          if (!c144) {
             break;
           }
-          v_sh_85 = rt_add_int(v_sh_85, 1LL, "x64gen.lxl:9211");
+          v_sh_143 = rt_add_int(v_sh_143, 1LL, "x64gen.lxl:9251");
         }
-        bool c87 = v_isDiv_75;
-        if (c87) {
-          f708_x64gen_Gen_shift128I(p_g, 6LL, (bool)0LL, v_sh_85);
+        bool c145 = v_isDiv_133;
+        if (c145) {
+          f708_x64gen_Gen_shift128I(p_g, 6LL, (bool)0LL, v_sh_143);
         } else {
-          bool t88 = f275_x64_fits32(rt_sub_int(v_kb_79.f_lo, 1LL, "x64gen.lxl:9215"));
-          bool c89 = t88;
-          if (c89) {
-            f289_x64_Asm_aluI(&(*p_g)->f_a, 4LL, 8LL, 0LL, rt_sub_int(v_kb_79.f_lo, 1LL, "x64gen.lxl:9216"));
+          bool t146 = f275_x64_fits32(rt_sub_int(v_kb_137.f_lo, 1LL, "x64gen.lxl:9255"));
+          bool c147 = t146;
+          if (c147) {
+            f289_x64_Asm_aluI(&(*p_g)->f_a, 4LL, 8LL, 0LL, rt_sub_int(v_kb_137.f_lo, 1LL, "x64gen.lxl:9256"));
           } else {
-            f265_x64_Asm_movRI(&(*p_g)->f_a, 11LL, rt_sub_int(v_kb_79.f_lo, 1LL, "x64gen.lxl:9218"));
+            f265_x64_Asm_movRI(&(*p_g)->f_a, 11LL, rt_sub_int(v_kb_137.f_lo, 1LL, "x64gen.lxl:9258"));
             f291_x64_Asm_alu(&(*p_g)->f_a, 4LL, 8LL, 0LL, 11LL);
           }
           f291_x64_Asm_alu(&(*p_g)->f_a, 6LL, 4LL, 2LL, 2LL);
         }
-        bool r90 = (bool)1LL;
-        return r90;
+        bool r148 = (bool)1LL;
+        return r148;
       }
-      f265_x64_Asm_movRI(&(*p_g)->f_a, 8LL, v_kb_79.f_lo);
-      f722_x64gen_Gen_divBy64(p_g, v_isDiv_75);
-      bool r91 = (bool)1LL;
-      return r91;
+      f265_x64_Asm_movRI(&(*p_g)->f_a, 8LL, v_kb_137.f_lo);
+      f722_x64gen_Gen_divBy64(p_g, v_isDiv_133);
+      bool r149 = (bool)1LL;
+      return r149;
     }
-    f700_x64gen_Gen_pair128(p_g, v_a_4, v_b_77);
-    f712_x64gen_Gen_divU128(p_g, v_isDiv_75, v_w_46);
-    bool r92 = (bool)1LL;
-    return r92;
+    f700_x64gen_Gen_pair128(p_g, v_a_4, v_b_135);
+    f712_x64gen_Gen_divU128(p_g, v_isDiv_133, v_w_104);
+    bool r150 = (bool)1LL;
+    return r150;
   }
-  bool b93 = rt_str_eq(p_op, sl4281);
-  if (!b93) {
-    b93 = rt_str_eq(p_op, sl4282);
+  bool b151 = rt_str_eq(p_op, sl4281);
+  if (!b151) {
+    b151 = rt_str_eq(p_op, sl4282);
   }
-  bool c94 = b93;
-  if (c94) {
-    int64_t t95 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
-    int64_t t96 = f707_x64gen_Gen_shiftConst(*p_g, t95);
-    int64_t v_c_97 = t96;
-    bool c98 = (bool)(v_c_97 < 0LL);
-    if (c98) {
-      bool r99 = (bool)0LL;
-      return r99;
+  bool c152 = b151;
+  if (c152) {
+    int64_t t153 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 1LL);
+    int64_t t154 = f707_x64gen_Gen_shiftConst(*p_g, t153);
+    int64_t v_c_155 = t154;
+    bool c156 = (bool)(v_c_155 < 0LL);
+    if (c156) {
+      bool r157 = (bool)0LL;
+      return r157;
     }
     f386_x64gen_Gen_gen(p_g, v_a_4);
-    f708_x64gen_Gen_shift128I(p_g, rt_str_eq(p_op, sl4281) ? 5LL : 6LL, (bool)0LL, v_c_97);
-    bool r101 = (bool)1LL;
-    return r101;
+    f708_x64gen_Gen_shift128I(p_g, rt_str_eq(p_op, sl4281) ? 5LL : 6LL, (bool)0LL, v_c_155);
+    bool r159 = (bool)1LL;
+    return r159;
   }
-  bool r102 = (bool)0LL;
-  return r102;
-}
-static bool f767_x64gen_Gen_below64(struct S44_x64gen_Gen*p_g, int64_t p_e) {
-  int64_t ix1 = p_e;
-  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix1, p_g->f_u->f_nodes.len, "x64gen.lxl:9287"));
-  struct S65_x64gen_C128 t3 = f400_x64gen_Gen_const128(p_g, p_e);
-  struct S65_x64gen_C128 v_k_4 = t3;
-  bool c5 = v_k_4.f_ok;
-  if (c5) {
-    bool r6 = (bool)(v_k_4.f_hi == 0LL);
-    return r6;
-  }
-  bool b7 = (bool)(v_n_2.f_k == 12LL);
-  if (b7) {
-    bool t8 = f235_x64gen_Gen_is128(p_g, v_n_2.f_ty);
-    b7 = t8;
-  }
-  bool c9 = b7;
-  if (c9) {
-    int64_t ix10 = v_n_2.f_a;
-    int64_t v_s_11 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix10, p_g->f_u->f_nodes.len, "x64gen.lxl:9291"))->f_ty;
-    bool t12 = f570_ir_Ir_isInt(p_g->f_u, v_s_11);
-    bool b13 = t12;
-    if (b13) {
-      bool t14 = f231_ir_Ir_isSigned(p_g->f_u, v_s_11);
-      b13 = (bool)!t14;
-    }
-    bool b15 = b13;
-    if (b15) {
-      bool t16 = f235_x64gen_Gen_is128(p_g, v_s_11);
-      b15 = (bool)!t16;
-    }
-    bool r17 = b15;
-    return r17;
-  }
-  bool b18 = (bool)(v_n_2.f_k == 13LL);
-  if (b18) {
-    b18 = (bool)(v_n_2.f_v == 7LL);
-  }
-  bool b19 = b18;
-  if (b19) {
-    bool t20 = f235_x64gen_Gen_is128(p_g, v_n_2.f_ty);
-    b19 = t20;
-  }
-  bool c21 = b19;
-  if (c21) {
-    bool t22 = f767_x64gen_Gen_below64(p_g, v_n_2.f_a);
-    bool b23 = t22;
-    if (!b23) {
-      bool t24 = f767_x64gen_Gen_below64(p_g, v_n_2.f_b);
-      b23 = t24;
-    }
-    bool r25 = b23;
-    return r25;
-  }
-  bool b26 = (bool)(v_n_2.f_k == 7LL);
-  if (b26) {
-    lxl_str t27 = f557_x64gen_Gen_rtName(p_g, p_e);
-    b26 = rt_str_eq(t27, sl492);
-    rt_str_drop(t27);
-  }
-  bool b28 = b26;
-  if (b28) {
-    int64_t t29 = f91_ir_Ir_listLen(p_g->f_u, v_n_2.f_b);
-    b28 = (bool)(t29 == 3LL);
-  }
-  bool c30 = b28;
-  if (c30) {
-    int64_t t31 = f92_ir_Ir_listAt(p_g->f_u, v_n_2.f_b, 1LL);
-    int64_t t32 = f707_x64gen_Gen_shiftConst(p_g, t31);
-    bool r33 = (bool)(t32 >= 64LL);
-    return r33;
-  }
-  bool r34 = (bool)0LL;
-  return r34;
+  bool r160 = (bool)0LL;
+  return r160;
 }
 static bool f732_x64gen_Gen_genAsSlice(struct S44_x64gen_Gen**p_g, int64_t p_e, struct S7_x64_Mem p_dest) {
   int64_t ix1 = p_e;
-  int64_t t2 = f92_ir_Ir_listAt((*p_g)->f_u, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11466"))->f_b, 0LL);
+  int64_t t2 = f92_ir_Ir_listAt((*p_g)->f_u, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11506"))->f_b, 0LL);
   f386_x64gen_Gen_gen(p_g, t2);
   bool v_used_3 = (bool)(p_dest.f_base == 5LL);
   struct S7_x64_Mem ifx4;
@@ -67499,7 +67732,7 @@ static bool f732_x64gen_Gen_genAsSlice(struct S44_x64gen_Gen**p_g, int64_t p_e, 
     ifx4 = p_dest;
   } else {
     int64_t ix5 = p_e;
-    int64_t t6 = f344_x64gen_Gen_tempFor(p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix5, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11468"))->f_ty);
+    int64_t t6 = f344_x64gen_Gen_tempFor(p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix5, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11508"))->f_ty);
     struct S7_x64_Mem t7 = f341_x64gen_rbp(t6);
     ifx4 = t7;
   }
@@ -67520,7 +67753,7 @@ static bool f732_x64gen_Gen_genAsSlice(struct S44_x64gen_Gen**p_g, int64_t p_e, 
 }
 static bool f731_x64gen_Gen_genView(struct S44_x64gen_Gen**p_g, int64_t p_e, struct S7_x64_Mem p_dest) {
   int64_t ix1 = p_e;
-  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11420"));
+  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11460"));
   int64_t t3 = f92_ir_Ir_listAt((*p_g)->f_u, v_n_2.f_b, 0LL);
   struct S7_x64_Mem t4 = f397_x64gen_Gen_staticMem(*p_g, t3);
   struct S7_x64_Mem v_m_5 = t4;
@@ -67534,7 +67767,7 @@ static bool f731_x64gen_Gen_genView(struct S44_x64gen_Gen**p_g, int64_t p_e, str
   bool b13 = (bool)(t12 == 1LL);
   if (b13) {
     int64_t ix14 = v_ax_7;
-    b13 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix14, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11425"))->f_v == 0LL);
+    b13 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix14, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11465"))->f_v == 0LL);
   }
   bool v_zero_15 = b13;
   int64_t t16 = f385_x64gen_Gen_regOf(*p_g, v_bx_9);
@@ -67572,7 +67805,7 @@ static bool f731_x64gen_Gen_genView(struct S44_x64gen_Gen**p_g, int64_t p_e, str
     ifx28 = p_dest;
   } else {
     int64_t ix29 = p_e;
-    int64_t t30 = f344_x64gen_Gen_tempFor(p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix29, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11444"))->f_ty);
+    int64_t t30 = f344_x64gen_Gen_tempFor(p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix29, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:11484"))->f_ty);
     struct S7_x64_Mem t31 = f341_x64gen_rbp(t30);
     ifx28 = t31;
   }
@@ -67603,7 +67836,7 @@ static bool f731_x64gen_Gen_genView(struct S44_x64gen_Gen**p_g, int64_t p_e, str
 }
 static bool f730_x64gen_Gen_inlineMath(struct S44_x64gen_Gen**p_g, int64_t p_e, lxl_str p_name) {
   int64_t ix1 = p_e;
-  int64_t v_args_2 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10185"))->f_b;
+  int64_t v_args_2 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:10225"))->f_b;
   int64_t t3 = f91_ir_Ir_listLen((*p_g)->f_u, v_args_2);
   int64_t v_nargs_4 = t3;
   int64_t v_imm_5 = -1LL;
@@ -67660,7 +67893,7 @@ static bool f730_x64gen_Gen_inlineMath(struct S44_x64gen_Gen**p_g, int64_t p_e, 
         bool c19 = rt_str_eq(p_name, sl704);
         if (c19) {
           f768_x64_Asm_movqRX(&(*p_g)->f_a, 1LL, 0LL);
-          f265_x64_Asm_movRI(&(*p_g)->f_a, 2LL, rt_sub_int(-9223372036854775807LL, 1LL, "x64gen.lxl:10200"));
+          f265_x64_Asm_movRI(&(*p_g)->f_a, 2LL, rt_sub_int(-9223372036854775807LL, 1LL, "x64gen.lxl:10240"));
           f291_x64_Asm_alu(&(*p_g)->f_a, 4LL, 8LL, 1LL, 2LL);
           f265_x64_Asm_movRI(&(*p_g)->f_a, 0LL, 4602678819172646911LL);
           f291_x64_Asm_alu(&(*p_g)->f_a, 1LL, 8LL, 0LL, 1LL);
@@ -67686,7 +67919,7 @@ static bool f730_x64gen_Gen_inlineMath(struct S44_x64gen_Gen**p_g, int64_t p_e, 
     f695_x64gen_Gen_pairF(p_g, t23, t24);
     f768_x64_Asm_movqRX(&(*p_g)->f_a, 0LL, 0LL);
     f768_x64_Asm_movqRX(&(*p_g)->f_a, 1LL, 1LL);
-    f265_x64_Asm_movRI(&(*p_g)->f_a, 2LL, rt_sub_int(-9223372036854775807LL, 1LL, "x64gen.lxl:10216"));
+    f265_x64_Asm_movRI(&(*p_g)->f_a, 2LL, rt_sub_int(-9223372036854775807LL, 1LL, "x64gen.lxl:10256"));
     f291_x64_Asm_alu(&(*p_g)->f_a, 4LL, 8LL, 1LL, 2LL);
     f265_x64_Asm_movRI(&(*p_g)->f_a, 2LL, 9223372036854775807LL);
     f291_x64_Asm_alu(&(*p_g)->f_a, 4LL, 8LL, 0LL, 2LL);
@@ -69310,12 +69543,12 @@ static bool f792_x64gen_Gen_genTailCall(struct S44_x64gen_Gen**p_g, int64_t p_e)
     return r16;
   }
   int64_t ix17 = p_e;
-  int64_t v_callee_18 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix17, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9421"))->f_a;
+  int64_t v_callee_18 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix17, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9461"))->f_a;
   int64_t t19 = f96_ir_Ir_nk((*p_g)->f_u, v_callee_18);
   bool b20 = (bool)(t19 != 11LL);
   if (!b20) {
     int64_t ix21 = v_callee_18;
-    int64_t t22 = f96_ir_Ir_nk((*p_g)->f_u, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix21, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9422"))->f_a);
+    int64_t t22 = f96_ir_Ir_nk((*p_g)->f_u, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix21, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9462"))->f_a);
     b20 = (bool)(t22 != 6LL);
   }
   bool c23 = b20;
@@ -69324,16 +69557,16 @@ static bool f792_x64gen_Gen_genTailCall(struct S44_x64gen_Gen**p_g, int64_t p_e)
     return r24;
   }
   int64_t ix25 = v_callee_18;
-  int64_t ix26 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix25, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9423"))->f_a;
-  bool c27 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix26, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9423"))->f_a != (*p_g)->f_curFunc);
+  int64_t ix26 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix25, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9463"))->f_a;
+  bool c27 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix26, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9463"))->f_a != (*p_g)->f_curFunc);
   if (c27) {
     bool r28 = (bool)0LL;
     return r28;
   }
   int64_t ix29 = p_e;
-  int64_t v_args_30 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix29, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9424"))->f_b;
+  int64_t v_args_30 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix29, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9464"))->f_b;
   int64_t ix31 = (*p_g)->f_curFunc;
-  int64_t v_np_32 = (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix31, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:9425")))->f_params.len;
+  int64_t v_np_32 = (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix31, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:9465")))->f_params.len;
   int64_t t33 = f91_ir_Ir_listLen((*p_g)->f_u, v_args_30);
   bool c34 = (bool)(t33 != v_np_32);
   if (c34) {
@@ -69346,28 +69579,28 @@ static bool f792_x64gen_Gen_genTailCall(struct S44_x64gen_Gen**p_g, int64_t p_e)
   for (int64_t v_j_39 = 0LL; v_j_39 < end38; v_j_39++) {
     int64_t ix40 = (*p_g)->f_curFunc;
     int64_t ix41 = v_j_39;
-    int64_t v_p_42 = *((int64_t*)(*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix40, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:9429")))->f_params.data + rt_idx(ix41, (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix40, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:9429")))->f_params.len, "x64gen.lxl:9429"));
+    int64_t v_p_42 = *((int64_t*)(*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix40, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:9469")))->f_params.data + rt_idx(ix41, (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix40, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:9469")))->f_params.len, "x64gen.lxl:9469"));
     int64_t t43 = f92_ir_Ir_listAt((*p_g)->f_u, v_args_30, v_j_39);
     int64_t v_ax_44 = t43;
     int64_t t45 = f96_ir_Ir_nk((*p_g)->f_u, v_ax_44);
     bool b46 = (bool)(t45 == 4LL);
     if (b46) {
       int64_t ix47 = v_ax_44;
-      b46 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix47, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9431"))->f_a == v_p_42);
+      b46 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix47, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9471"))->f_a == v_p_42);
     }
     bool c48 = b46;
     if (c48) {
       continue;
     }
     int64_t ix49 = v_p_42;
-    bool c50 = (bool)(*((int64_t*)(*p_g)->f_slots.data + rt_idx(ix49, (*p_g)->f_slots.len, "x64gen.lxl:9432")) > 0LL);
+    bool c50 = (bool)(*((int64_t*)(*p_g)->f_slots.data + rt_idx(ix49, (*p_g)->f_slots.len, "x64gen.lxl:9472")) > 0LL);
     if (c50) {
       bool r51 = (bool)0LL;
       gl7_drop(v_chIdx_37);
       return r51;
     }
     int64_t ix52 = v_p_42;
-    int64_t v_pt_53 = ((struct S39_ir_Local*)(*p_g)->f_u->f_locals.data + rt_idx(ix52, (*p_g)->f_u->f_locals.len, "x64gen.lxl:9433"))->f_ty;
+    int64_t v_pt_53 = ((struct S39_ir_Local*)(*p_g)->f_u->f_locals.data + rt_idx(ix52, (*p_g)->f_u->f_locals.len, "x64gen.lxl:9473"))->f_ty;
     bool t54 = f228_x64gen_Gen_isAggr(*p_g, v_pt_53);
     bool b55 = t54;
     if (!b55) {
@@ -69377,7 +69610,7 @@ static bool f792_x64gen_Gen_genTailCall(struct S44_x64gen_Gen**p_g, int64_t p_e)
     bool b57 = b55;
     if (!b57) {
       int64_t ix58 = v_ax_44;
-      b57 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix58, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9434"))->f_ty != v_pt_53);
+      b57 = (bool)(((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix58, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9474"))->f_ty != v_pt_53);
     }
     bool c59 = b57;
     if (c59) {
@@ -69391,42 +69624,42 @@ static bool f792_x64gen_Gen_genTailCall(struct S44_x64gen_Gen**p_g, int64_t p_e)
   bool c62 = (bool)(v_chIdx_37.len == 1LL);
   if (c62) {
     int64_t ix63 = (*p_g)->f_curFunc;
-    (void)&(*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix63, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:9438")))->f_params;
-    int64_t ix64 = *((int64_t*)v_chIdx_37.data + rt_idx(0LL, v_chIdx_37.len, "x64gen.lxl:9438"));
-    int64_t v_p_65 = *((int64_t*)(*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix63, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:9438")))->f_params.data + rt_idx(ix64, (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix63, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:9438")))->f_params.len, "x64gen.lxl:9438"));
-    int64_t t66 = f92_ir_Ir_listAt((*p_g)->f_u, v_args_30, *((int64_t*)v_chIdx_37.data + rt_idx(0LL, v_chIdx_37.len, "x64gen.lxl:9439")));
+    (void)&(*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix63, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:9478")))->f_params;
+    int64_t ix64 = *((int64_t*)v_chIdx_37.data + rt_idx(0LL, v_chIdx_37.len, "x64gen.lxl:9478"));
+    int64_t v_p_65 = *((int64_t*)(*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix63, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:9478")))->f_params.data + rt_idx(ix64, (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix63, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:9478")))->f_params.len, "x64gen.lxl:9478"));
+    int64_t t66 = f92_ir_Ir_listAt((*p_g)->f_u, v_args_30, *((int64_t*)v_chIdx_37.data + rt_idx(0LL, v_chIdx_37.len, "x64gen.lxl:9479")));
     int64_t v_ax_67 = t66;
     int64_t ix68 = v_p_65;
-    int64_t v_pt_69 = ((struct S39_ir_Local*)(*p_g)->f_u->f_locals.data + rt_idx(ix68, (*p_g)->f_u->f_locals.len, "x64gen.lxl:9440"))->f_ty;
+    int64_t v_pt_69 = ((struct S39_ir_Local*)(*p_g)->f_u->f_locals.data + rt_idx(ix68, (*p_g)->f_u->f_locals.len, "x64gen.lxl:9480"))->f_ty;
     int64_t ix70 = v_p_65;
-    bool c71 = (bool)(*((int64_t*)(*p_g)->f_freg.data + rt_idx(ix70, (*p_g)->f_freg.len, "x64gen.lxl:9441")) >= 0LL);
+    bool c71 = (bool)(*((int64_t*)(*p_g)->f_freg.data + rt_idx(ix70, (*p_g)->f_freg.len, "x64gen.lxl:9481")) >= 0LL);
     if (c71) {
       f386_x64gen_Gen_gen(p_g, v_ax_67);
       int64_t ix72 = v_p_65;
-      f490_x64_Asm_vmovapd(&(*p_g)->f_a, *((int64_t*)(*p_g)->f_freg.data + rt_idx(ix72, (*p_g)->f_freg.len, "x64gen.lxl:9443")), 0LL);
+      f490_x64_Asm_vmovapd(&(*p_g)->f_a, *((int64_t*)(*p_g)->f_freg.data + rt_idx(ix72, (*p_g)->f_freg.len, "x64gen.lxl:9483")), 0LL);
     } else {
       int64_t ix73 = v_p_65;
-      bool c74 = (bool)(*((int64_t*)(*p_g)->f_reg.data + rt_idx(ix73, (*p_g)->f_reg.len, "x64gen.lxl:9444")) >= 0LL);
+      bool c74 = (bool)(*((int64_t*)(*p_g)->f_reg.data + rt_idx(ix73, (*p_g)->f_reg.len, "x64gen.lxl:9484")) >= 0LL);
       if (c74) {
         bool t75 = f579_x64gen_Gen_simple(*p_g, v_ax_67);
         bool c76 = t75;
         if (c76) {
           int64_t ix77 = v_p_65;
-          f580_x64gen_Gen_genInto(p_g, v_ax_67, *((int64_t*)(*p_g)->f_reg.data + rt_idx(ix77, (*p_g)->f_reg.len, "x64gen.lxl:9446")));
+          f580_x64gen_Gen_genInto(p_g, v_ax_67, *((int64_t*)(*p_g)->f_reg.data + rt_idx(ix77, (*p_g)->f_reg.len, "x64gen.lxl:9486")));
         } else {
           f386_x64gen_Gen_gen(p_g, v_ax_67);
           int64_t ix78 = v_p_65;
-          f589_x64_Asm_movDead(&(*p_g)->f_a, *((int64_t*)(*p_g)->f_reg.data + rt_idx(ix78, (*p_g)->f_reg.len, "x64gen.lxl:9449")), 0LL);
+          f589_x64_Asm_movDead(&(*p_g)->f_a, *((int64_t*)(*p_g)->f_reg.data + rt_idx(ix78, (*p_g)->f_reg.len, "x64gen.lxl:9489")), 0LL);
         }
       } else {
         int64_t ix79 = v_p_65;
-        bool c80 = (bool)(*((int64_t*)(*p_g)->f_slots.data + rt_idx(ix79, (*p_g)->f_slots.len, "x64gen.lxl:9451")) != 0LL);
+        bool c80 = (bool)(*((int64_t*)(*p_g)->f_slots.data + rt_idx(ix79, (*p_g)->f_slots.len, "x64gen.lxl:9491")) != 0LL);
         if (c80) {
           f386_x64gen_Gen_gen(p_g, v_ax_67);
           int64_t t81 = v_pt_69;
           int64_t t82 = v_pt_69;
           int64_t ix83 = v_p_65;
-          struct S7_x64_Mem t84 = f341_x64gen_rbp(*((int64_t*)(*p_g)->f_slots.data + rt_idx(ix83, (*p_g)->f_slots.len, "x64gen.lxl:9453")));
+          struct S7_x64_Mem t84 = f341_x64gen_rbp(*((int64_t*)(*p_g)->f_slots.data + rt_idx(ix83, (*p_g)->f_slots.len, "x64gen.lxl:9493")));
           f622_x64gen_Gen_storeFrom(p_g, t81, t82, t84);
         }
       }
@@ -69442,11 +69675,11 @@ static bool f792_x64gen_Gen_genTailCall(struct S44_x64gen_Gen**p_g, int64_t p_e)
         int64_t v_j_91 = *((int64_t*)ap89.data + i90);
         int64_t ix92 = (*p_g)->f_curFunc;
         int64_t ix93 = v_j_91;
-        int64_t v_p_94 = *((int64_t*)(*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix92, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:9459")))->f_params.data + rt_idx(ix93, (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix92, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:9459")))->f_params.len, "x64gen.lxl:9459"));
+        int64_t v_p_94 = *((int64_t*)(*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix92, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:9499")))->f_params.data + rt_idx(ix93, (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix92, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:9499")))->f_params.len, "x64gen.lxl:9499"));
         int64_t t95 = f92_ir_Ir_listAt((*p_g)->f_u, v_args_30, v_j_91);
         int64_t v_ax_96 = t95;
         int64_t ix97 = v_p_94;
-        int64_t v_pt_98 = ((struct S39_ir_Local*)(*p_g)->f_u->f_locals.data + rt_idx(ix97, (*p_g)->f_u->f_locals.len, "x64gen.lxl:9461"))->f_ty;
+        int64_t v_pt_98 = ((struct S39_ir_Local*)(*p_g)->f_u->f_locals.data + rt_idx(ix97, (*p_g)->f_u->f_locals.len, "x64gen.lxl:9501"))->f_ty;
         int64_t t99 = f339_x64gen_Gen_temp(p_g, 8LL, 8LL);
         int64_t v_s_100 = t99;
         int64_t ap101 = v_s_100;
@@ -69465,32 +69698,32 @@ static bool f792_x64gen_Gen_genTailCall(struct S44_x64gen_Gen**p_g, int64_t p_e)
       int64_t end106 = v_chIdx_37.len;
       for (int64_t v_k_107 = 0LL; v_k_107 < end106; v_k_107++) {
         int64_t ix108 = (*p_g)->f_curFunc;
-        (void)&(*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix108, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:9468")))->f_params;
+        (void)&(*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix108, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:9508")))->f_params;
         int64_t ix109 = v_k_107;
-        int64_t ix110 = *((int64_t*)v_chIdx_37.data + rt_idx(ix109, v_chIdx_37.len, "x64gen.lxl:9468"));
-        int64_t v_p_111 = *((int64_t*)(*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix108, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:9468")))->f_params.data + rt_idx(ix110, (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix108, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:9468")))->f_params.len, "x64gen.lxl:9468"));
+        int64_t ix110 = *((int64_t*)v_chIdx_37.data + rt_idx(ix109, v_chIdx_37.len, "x64gen.lxl:9508"));
+        int64_t v_p_111 = *((int64_t*)(*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix108, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:9508")))->f_params.data + rt_idx(ix110, (*((struct S32_ir_Func**)(*p_g)->f_u->f_funcs.data + rt_idx(ix108, (*p_g)->f_u->f_funcs.len, "x64gen.lxl:9508")))->f_params.len, "x64gen.lxl:9508"));
         int64_t ix112 = v_p_111;
-        int64_t v_pt_113 = ((struct S39_ir_Local*)(*p_g)->f_u->f_locals.data + rt_idx(ix112, (*p_g)->f_u->f_locals.len, "x64gen.lxl:9469"))->f_ty;
+        int64_t v_pt_113 = ((struct S39_ir_Local*)(*p_g)->f_u->f_locals.data + rt_idx(ix112, (*p_g)->f_u->f_locals.len, "x64gen.lxl:9509"))->f_ty;
         int64_t ix114 = v_k_107;
-        int64_t v_s_115 = *((int64_t*)v_ts_88.data + rt_idx(ix114, v_ts_88.len, "x64gen.lxl:9470"));
+        int64_t v_s_115 = *((int64_t*)v_ts_88.data + rt_idx(ix114, v_ts_88.len, "x64gen.lxl:9510"));
         int64_t ix116 = v_p_111;
-        bool c117 = (bool)(*((int64_t*)(*p_g)->f_freg.data + rt_idx(ix116, (*p_g)->f_freg.len, "x64gen.lxl:9471")) >= 0LL);
+        bool c117 = (bool)(*((int64_t*)(*p_g)->f_freg.data + rt_idx(ix116, (*p_g)->f_freg.len, "x64gen.lxl:9511")) >= 0LL);
         if (c117) {
           int64_t ix118 = v_p_111;
-          int64_t t119 = *((int64_t*)(*p_g)->f_freg.data + rt_idx(ix118, (*p_g)->f_freg.len, "x64gen.lxl:9472"));
+          int64_t t119 = *((int64_t*)(*p_g)->f_freg.data + rt_idx(ix118, (*p_g)->f_freg.len, "x64gen.lxl:9512"));
           struct S7_x64_Mem t120 = f341_x64gen_rbp(v_s_115);
           f442_x64_Asm_vmovsdLoad(&(*p_g)->f_a, t119, t120);
         } else {
           int64_t ix121 = v_p_111;
-          bool c122 = (bool)(*((int64_t*)(*p_g)->f_reg.data + rt_idx(ix121, (*p_g)->f_reg.len, "x64gen.lxl:9473")) >= 0LL);
+          bool c122 = (bool)(*((int64_t*)(*p_g)->f_reg.data + rt_idx(ix121, (*p_g)->f_reg.len, "x64gen.lxl:9513")) >= 0LL);
           if (c122) {
             int64_t ix123 = v_p_111;
-            int64_t t124 = *((int64_t*)(*p_g)->f_reg.data + rt_idx(ix123, (*p_g)->f_reg.len, "x64gen.lxl:9474"));
+            int64_t t124 = *((int64_t*)(*p_g)->f_reg.data + rt_idx(ix123, (*p_g)->f_reg.len, "x64gen.lxl:9514"));
             struct S7_x64_Mem t125 = f341_x64gen_rbp(v_s_115);
             f307_x64_Asm_load(&(*p_g)->f_a, 8LL, t124, t125);
           } else {
             int64_t ix126 = v_p_111;
-            bool c127 = (bool)(*((int64_t*)(*p_g)->f_slots.data + rt_idx(ix126, (*p_g)->f_slots.len, "x64gen.lxl:9475")) != 0LL);
+            bool c127 = (bool)(*((int64_t*)(*p_g)->f_slots.data + rt_idx(ix126, (*p_g)->f_slots.len, "x64gen.lxl:9515")) != 0LL);
             if (c127) {
               bool t128 = f233_x64gen_Gen_isF(*p_g, v_pt_113);
               bool c129 = t128;
@@ -69498,7 +69731,7 @@ static bool f792_x64gen_Gen_genTailCall(struct S44_x64gen_Gen**p_g, int64_t p_e)
                 struct S7_x64_Mem t130 = f341_x64gen_rbp(v_s_115);
                 f442_x64_Asm_vmovsdLoad(&(*p_g)->f_a, 0LL, t130);
                 int64_t ix131 = v_p_111;
-                struct S7_x64_Mem t132 = f341_x64gen_rbp(*((int64_t*)(*p_g)->f_slots.data + rt_idx(ix131, (*p_g)->f_slots.len, "x64gen.lxl:9478")));
+                struct S7_x64_Mem t132 = f341_x64gen_rbp(*((int64_t*)(*p_g)->f_slots.data + rt_idx(ix131, (*p_g)->f_slots.len, "x64gen.lxl:9518")));
                 f352_x64_Asm_vmovsdStore(&(*p_g)->f_a, t132, 0LL);
               } else {
                 struct S7_x64_Mem t133 = f341_x64gen_rbp(v_s_115);
@@ -69506,7 +69739,7 @@ static bool f792_x64gen_Gen_genTailCall(struct S44_x64gen_Gen**p_g, int64_t p_e)
                 int64_t t134 = v_pt_113;
                 int64_t t135 = v_pt_113;
                 int64_t ix136 = v_p_111;
-                struct S7_x64_Mem t137 = f341_x64gen_rbp(*((int64_t*)(*p_g)->f_slots.data + rt_idx(ix136, (*p_g)->f_slots.len, "x64gen.lxl:9481")));
+                struct S7_x64_Mem t137 = f341_x64gen_rbp(*((int64_t*)(*p_g)->f_slots.data + rt_idx(ix136, (*p_g)->f_slots.len, "x64gen.lxl:9521")));
                 f622_x64gen_Gen_storeFrom(p_g, t134, t135, t137);
               }
             }
@@ -72540,9 +72773,9 @@ static void f819_x64gen_Gen_loadEightbytes(struct S44_x64gen_Gen**p_g, lxl_arr*p
 }
 static bool f818_x64gen_Gen_tryReturnConstGlobal(struct S44_x64gen_Gen**p_g, int64_t p_x, int64_t p_t) {
   int64_t ix1 = p_x;
-  int64_t v_gi_2 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12746"))->f_a;
+  int64_t v_gi_2 = ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix1, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:12818"))->f_a;
   int64_t ix3 = v_gi_2;
-  bool c4 = (bool)!(*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix3, (*p_g)->f_u->f_globals.len, "x64gen.lxl:12747")))->f_isConst;
+  bool c4 = (bool)!(*((struct S35_ir_Global**)(*p_g)->f_u->f_globals.data + rt_idx(ix3, (*p_g)->f_u->f_globals.len, "x64gen.lxl:12819")))->f_isConst;
   if (c4) {
     bool r5 = (bool)0LL;
     return r5;
@@ -72554,7 +72787,7 @@ static bool f818_x64gen_Gen_tryReturnConstGlobal(struct S44_x64gen_Gen**p_g, int
     bool t9 = f336_x64gen_Gen_winMemRet(*p_g, p_t);
     ifx8 = t9;
   } else {
-    ifx8 = (bool)(*((int64_t*)v_cls_7.data + rt_idx(0LL, v_cls_7.len, "x64gen.lxl:12750")) == -1LL);
+    ifx8 = (bool)(*((int64_t*)v_cls_7.data + rt_idx(0LL, v_cls_7.len, "x64gen.lxl:12822")) == -1LL);
   }
   bool c10 = ifx8;
   if (c10) {
@@ -72580,7 +72813,7 @@ static bool f818_x64gen_Gen_tryReturnConstGlobal(struct S44_x64gen_Gen**p_g, int
       }
       bool c24 = b22;
       if (c24) {
-        v_zeros_18 = rt_add_int(v_zeros_18, 1LL, "x64gen.lxl:12756");
+        v_zeros_18 = rt_add_int(v_zeros_18, 1LL, "x64gen.lxl:12828");
       }
     }
     int64_t v_dr_26 = (*p_g)->f_retReg >= 0LL ? (*p_g)->f_retReg : 11LL;
@@ -73520,8 +73753,8 @@ static bool f825_x64gen_Gen_fusedDivMod(struct S44_x64gen_Gen**p_g, int64_t p_s1
   }
   bool b6 = b5;
   if (!b6) {
-    int64_t t7 = *((int64_t*)v_d_2.data + rt_idx(0LL, v_d_2.len, "x64gen.lxl:9341"));
-    b6 = (bool)(t7 == *((int64_t*)v_m_4.data + rt_idx(0LL, v_m_4.len, "x64gen.lxl:9341")));
+    int64_t t7 = *((int64_t*)v_d_2.data + rt_idx(0LL, v_d_2.len, "x64gen.lxl:9381"));
+    b6 = (bool)(t7 == *((int64_t*)v_m_4.data + rt_idx(0LL, v_m_4.len, "x64gen.lxl:9381")));
   }
   bool c8 = b6;
   if (c8) {
@@ -73530,11 +73763,11 @@ static bool f825_x64gen_Gen_fusedDivMod(struct S44_x64gen_Gen**p_g, int64_t p_s1
     gl7_drop(v_d_2);
     return r9;
   }
-  lxl_str t10 = f557_x64gen_Gen_rtName(*p_g, *((int64_t*)v_d_2.data + rt_idx(1LL, v_d_2.len, "x64gen.lxl:9342")));
+  lxl_str t10 = f557_x64gen_Gen_rtName(*p_g, *((int64_t*)v_d_2.data + rt_idx(1LL, v_d_2.len, "x64gen.lxl:9382")));
   bool b11 = (bool)!rt_str_eq(t10, sl488);
   rt_str_drop(t10);
   if (!b11) {
-    lxl_str t12 = f557_x64gen_Gen_rtName(*p_g, *((int64_t*)v_m_4.data + rt_idx(1LL, v_m_4.len, "x64gen.lxl:9342")));
+    lxl_str t12 = f557_x64gen_Gen_rtName(*p_g, *((int64_t*)v_m_4.data + rt_idx(1LL, v_m_4.len, "x64gen.lxl:9382")));
     b11 = (bool)!rt_str_eq(t12, sl489);
     rt_str_drop(t12);
   }
@@ -73545,10 +73778,10 @@ static bool f825_x64gen_Gen_fusedDivMod(struct S44_x64gen_Gen**p_g, int64_t p_s1
     gl7_drop(v_d_2);
     return r14;
   }
-  int64_t ix15 = *((int64_t*)v_d_2.data + rt_idx(1LL, v_d_2.len, "x64gen.lxl:9343"));
-  struct S33_ir_Node v_dn_16 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix15, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9343"));
-  int64_t ix17 = *((int64_t*)v_m_4.data + rt_idx(1LL, v_m_4.len, "x64gen.lxl:9344"));
-  struct S33_ir_Node v_mn_18 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix17, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9344"));
+  int64_t ix15 = *((int64_t*)v_d_2.data + rt_idx(1LL, v_d_2.len, "x64gen.lxl:9383"));
+  struct S33_ir_Node v_dn_16 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix15, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9383"));
+  int64_t ix17 = *((int64_t*)v_m_4.data + rt_idx(1LL, v_m_4.len, "x64gen.lxl:9384"));
+  struct S33_ir_Node v_mn_18 = *((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix17, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9384"));
   int64_t t19 = f91_ir_Ir_listLen((*p_g)->f_u, v_dn_16.f_b);
   bool b20 = (bool)(t19 != 3LL);
   if (!b20) {
@@ -73597,12 +73830,12 @@ static bool f825_x64gen_Gen_fusedDivMod(struct S44_x64gen_Gen**p_g, int64_t p_s1
   }
   bool b43 = b41;
   if (!b43) {
-    int64_t t44 = f638_x64gen_Gen_walk(p_g, v_a_28, 0LL, *((int64_t*)v_d_2.data + rt_idx(0LL, v_d_2.len, "x64gen.lxl:9349")), -1LL);
+    int64_t t44 = f638_x64gen_Gen_walk(p_g, v_a_28, 0LL, *((int64_t*)v_d_2.data + rt_idx(0LL, v_d_2.len, "x64gen.lxl:9389")), -1LL);
     b43 = (bool)(t44 > 0LL);
   }
   bool b45 = b43;
   if (!b45) {
-    int64_t t46 = f638_x64gen_Gen_walk(p_g, v_b_30, 0LL, *((int64_t*)v_d_2.data + rt_idx(0LL, v_d_2.len, "x64gen.lxl:9349")), -1LL);
+    int64_t t46 = f638_x64gen_Gen_walk(p_g, v_b_30, 0LL, *((int64_t*)v_d_2.data + rt_idx(0LL, v_d_2.len, "x64gen.lxl:9389")), -1LL);
     b45 = (bool)(t46 > 0LL);
   }
   bool c47 = b45;
@@ -73659,67 +73892,67 @@ static bool f825_x64gen_Gen_fusedDivMod(struct S44_x64gen_Gen**p_g, int64_t p_s1
       int64_t v_s_66 = t65;
       struct S7_x64_Mem t67 = f341_x64gen_rbp(v_s_66);
       f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t67, 0LL);
-      struct S7_x64_Mem t68 = f341_x64gen_rbp(rt_add_int(v_s_66, 8LL, "x64gen.lxl:9370"));
+      struct S7_x64_Mem t68 = f341_x64gen_rbp(rt_add_int(v_s_66, 8LL, "x64gen.lxl:9410"));
       f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t68, 2LL);
-      struct S7_x64_Mem t69 = f341_x64gen_rbp(rt_add_int(v_s_66, 16LL, "x64gen.lxl:9371"));
+      struct S7_x64_Mem t69 = f341_x64gen_rbp(rt_add_int(v_s_66, 16LL, "x64gen.lxl:9411"));
       f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t69, 8LL);
-      struct S7_x64_Mem t70 = f341_x64gen_rbp(rt_add_int(v_s_66, 24LL, "x64gen.lxl:9372"));
+      struct S7_x64_Mem t70 = f341_x64gen_rbp(rt_add_int(v_s_66, 24LL, "x64gen.lxl:9412"));
       f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t70, 9LL);
       struct S7_x64_Mem t71 = f341_x64gen_rbp(v_s_66);
       f421_x64_Asm_lea(&(*p_g)->f_a, 1LL, t71);
-      struct S7_x64_Mem t72 = f341_x64gen_rbp(rt_add_int(v_s_66, 16LL, "x64gen.lxl:9374"));
+      struct S7_x64_Mem t72 = f341_x64gen_rbp(rt_add_int(v_s_66, 16LL, "x64gen.lxl:9414"));
       f421_x64_Asm_lea(&(*p_g)->f_a, 2LL, t72);
       f267_x64gen_Gen_callRt(p_g, sl515);
-      struct S7_x64_Mem t73 = f341_x64gen_rbp(rt_add_int(v_s_66, 32LL, "x64gen.lxl:9376"));
+      struct S7_x64_Mem t73 = f341_x64gen_rbp(rt_add_int(v_s_66, 32LL, "x64gen.lxl:9416"));
       f629_x64_Asm_movdquStore(&(*p_g)->f_a, t73, 0LL);
       struct S7_x64_Mem t74 = f341_x64gen_rbp(v_s_66);
       f421_x64_Asm_lea(&(*p_g)->f_a, 1LL, t74);
-      struct S7_x64_Mem t75 = f341_x64gen_rbp(rt_add_int(v_s_66, 16LL, "x64gen.lxl:9378"));
+      struct S7_x64_Mem t75 = f341_x64gen_rbp(rt_add_int(v_s_66, 16LL, "x64gen.lxl:9418"));
       f421_x64_Asm_lea(&(*p_g)->f_a, 2LL, t75);
       f267_x64gen_Gen_callRt(p_g, sl514);
       f721_x64gen_Gen_winRet128(p_g);
-      struct S7_x64_Mem t76 = f341_x64gen_rbp(rt_add_int(v_s_66, 32LL, "x64gen.lxl:9381"));
+      struct S7_x64_Mem t76 = f341_x64gen_rbp(rt_add_int(v_s_66, 32LL, "x64gen.lxl:9421"));
       f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 10LL, t76);
-      struct S7_x64_Mem t77 = f341_x64gen_rbp(rt_add_int(v_s_66, 40LL, "x64gen.lxl:9382"));
+      struct S7_x64_Mem t77 = f341_x64gen_rbp(rt_add_int(v_s_66, 40LL, "x64gen.lxl:9422"));
       f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 11LL, t77);
     } else {
       int64_t t78 = f339_x64gen_Gen_temp(p_g, 48LL, 16LL);
       int64_t v_t_79 = t78;
       struct S7_x64_Mem t80 = f341_x64gen_rbp(v_t_79);
       f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t80, 0LL);
-      struct S7_x64_Mem t81 = f341_x64gen_rbp(rt_add_int(v_t_79, 8LL, "x64gen.lxl:9386"));
+      struct S7_x64_Mem t81 = f341_x64gen_rbp(rt_add_int(v_t_79, 8LL, "x64gen.lxl:9426"));
       f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t81, 2LL);
-      struct S7_x64_Mem t82 = f341_x64gen_rbp(rt_add_int(v_t_79, 16LL, "x64gen.lxl:9387"));
+      struct S7_x64_Mem t82 = f341_x64gen_rbp(rt_add_int(v_t_79, 16LL, "x64gen.lxl:9427"));
       f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t82, 8LL);
-      struct S7_x64_Mem t83 = f341_x64gen_rbp(rt_add_int(v_t_79, 24LL, "x64gen.lxl:9388"));
+      struct S7_x64_Mem t83 = f341_x64gen_rbp(rt_add_int(v_t_79, 24LL, "x64gen.lxl:9428"));
       f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t83, 9LL);
       f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 7LL, 0LL);
       f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 6LL, 2LL);
       f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 2LL, 8LL);
       f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, 1LL, 9LL);
       f267_x64gen_Gen_callRt(p_g, sl515);
-      struct S7_x64_Mem t84 = f341_x64gen_rbp(rt_add_int(v_t_79, 32LL, "x64gen.lxl:9394"));
+      struct S7_x64_Mem t84 = f341_x64gen_rbp(rt_add_int(v_t_79, 32LL, "x64gen.lxl:9434"));
       f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t84, 0LL);
-      struct S7_x64_Mem t85 = f341_x64gen_rbp(rt_add_int(v_t_79, 40LL, "x64gen.lxl:9395"));
+      struct S7_x64_Mem t85 = f341_x64gen_rbp(rt_add_int(v_t_79, 40LL, "x64gen.lxl:9435"));
       f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t85, 2LL);
       struct S7_x64_Mem t86 = f341_x64gen_rbp(v_t_79);
       f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 7LL, t86);
-      struct S7_x64_Mem t87 = f341_x64gen_rbp(rt_add_int(v_t_79, 8LL, "x64gen.lxl:9397"));
+      struct S7_x64_Mem t87 = f341_x64gen_rbp(rt_add_int(v_t_79, 8LL, "x64gen.lxl:9437"));
       f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 6LL, t87);
-      struct S7_x64_Mem t88 = f341_x64gen_rbp(rt_add_int(v_t_79, 16LL, "x64gen.lxl:9398"));
+      struct S7_x64_Mem t88 = f341_x64gen_rbp(rt_add_int(v_t_79, 16LL, "x64gen.lxl:9438"));
       f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 2LL, t88);
-      struct S7_x64_Mem t89 = f341_x64gen_rbp(rt_add_int(v_t_79, 24LL, "x64gen.lxl:9399"));
+      struct S7_x64_Mem t89 = f341_x64gen_rbp(rt_add_int(v_t_79, 24LL, "x64gen.lxl:9439"));
       f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 1LL, t89);
       f267_x64gen_Gen_callRt(p_g, sl514);
-      struct S7_x64_Mem t90 = f341_x64gen_rbp(rt_add_int(v_t_79, 32LL, "x64gen.lxl:9401"));
+      struct S7_x64_Mem t90 = f341_x64gen_rbp(rt_add_int(v_t_79, 32LL, "x64gen.lxl:9441"));
       f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 10LL, t90);
-      struct S7_x64_Mem t91 = f341_x64gen_rbp(rt_add_int(v_t_79, 40LL, "x64gen.lxl:9402"));
+      struct S7_x64_Mem t91 = f341_x64gen_rbp(rt_add_int(v_t_79, 40LL, "x64gen.lxl:9442"));
       f307_x64_Asm_load(&(*p_g)->f_a, 8LL, 11LL, t91);
     }
   }
   f299_x64_Asm_bind(&(*p_g)->f_a, v_done_56);
-  f832_x64gen_Gen_set128From(p_g, p_s1, *((int64_t*)v_d_2.data + rt_idx(0LL, v_d_2.len, "x64gen.lxl:9407")), 0LL, 2LL);
-  f832_x64gen_Gen_set128From(p_g, p_s2, *((int64_t*)v_m_4.data + rt_idx(0LL, v_m_4.len, "x64gen.lxl:9408")), 10LL, 11LL);
+  f832_x64gen_Gen_set128From(p_g, p_s1, *((int64_t*)v_d_2.data + rt_idx(0LL, v_d_2.len, "x64gen.lxl:9447")), 0LL, 2LL);
+  f832_x64gen_Gen_set128From(p_g, p_s2, *((int64_t*)v_m_4.data + rt_idx(0LL, v_m_4.len, "x64gen.lxl:9448")), 10LL, 11LL);
   bool r92 = (bool)1LL;
   gl7_drop(v_m_4);
   gl7_drop(v_d_2);
@@ -73730,35 +73963,35 @@ static void f832_x64gen_Gen_set128From(struct S44_x64gen_Gen**p_g, int64_t p_s, 
   bool b2 = (bool)(t1 == 40LL);
   if (b2) {
     int64_t ix3 = p_l;
-    b2 = (bool)(*((int64_t*)(*p_g)->f_preg.data + rt_idx(ix3, (*p_g)->f_preg.len, "x64gen.lxl:9804")) < 0LL);
+    b2 = (bool)(*((int64_t*)(*p_g)->f_preg.data + rt_idx(ix3, (*p_g)->f_preg.len, "x64gen.lxl:9844")) < 0LL);
   }
   bool c4 = b2;
   if (c4) {
     int64_t ix5 = p_l;
     int64_t ifx6;
-    if (*((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix5, (*p_g)->f_preSlot.len, "x64gen.lxl:9805")) < 0LL) {
+    if (*((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix5, (*p_g)->f_preSlot.len, "x64gen.lxl:9845")) < 0LL) {
       int64_t ix7 = p_l;
-      ifx6 = *((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix7, (*p_g)->f_preSlot.len, "x64gen.lxl:9805"));
+      ifx6 = *((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix7, (*p_g)->f_preSlot.len, "x64gen.lxl:9845"));
     } else {
       int64_t t8 = f339_x64gen_Gen_temp(p_g, 16LL, 16LL);
       ifx6 = t8;
     }
     int64_t ix9 = p_l;
-    *((int64_t*)(*p_g)->f_slots.data + rt_idx(ix9, (*p_g)->f_slots.len, "x64gen.lxl:9805")) = ifx6;
+    *((int64_t*)(*p_g)->f_slots.data + rt_idx(ix9, (*p_g)->f_slots.len, "x64gen.lxl:9845")) = ifx6;
   }
   int64_t ix10 = p_l;
-  bool c11 = (bool)(*((int64_t*)(*p_g)->f_preg.data + rt_idx(ix10, (*p_g)->f_preg.len, "x64gen.lxl:9807")) >= 0LL);
+  bool c11 = (bool)(*((int64_t*)(*p_g)->f_preg.data + rt_idx(ix10, (*p_g)->f_preg.len, "x64gen.lxl:9847")) >= 0LL);
   if (c11) {
     int64_t ix12 = p_l;
-    f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, *((int64_t*)(*p_g)->f_preg.data + rt_idx(ix12, (*p_g)->f_preg.len, "x64gen.lxl:9808")), p_lo);
+    f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, *((int64_t*)(*p_g)->f_preg.data + rt_idx(ix12, (*p_g)->f_preg.len, "x64gen.lxl:9848")), p_lo);
     int64_t ix13 = p_l;
-    f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, *((int64_t*)(*p_g)->f_preg2.data + rt_idx(ix13, (*p_g)->f_preg2.len, "x64gen.lxl:9809")), p_hi);
+    f292_x64_Asm_movRR(&(*p_g)->f_a, 8LL, *((int64_t*)(*p_g)->f_preg2.data + rt_idx(ix13, (*p_g)->f_preg2.len, "x64gen.lxl:9849")), p_hi);
   } else {
     int64_t ix14 = p_l;
-    struct S7_x64_Mem t15 = f341_x64gen_rbp(*((int64_t*)(*p_g)->f_slots.data + rt_idx(ix14, (*p_g)->f_slots.len, "x64gen.lxl:9811")));
+    struct S7_x64_Mem t15 = f341_x64gen_rbp(*((int64_t*)(*p_g)->f_slots.data + rt_idx(ix14, (*p_g)->f_slots.len, "x64gen.lxl:9851")));
     f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t15, p_lo);
     int64_t ix16 = p_l;
-    struct S7_x64_Mem t17 = f341_x64gen_rbp(rt_add_int(*((int64_t*)(*p_g)->f_slots.data + rt_idx(ix16, (*p_g)->f_slots.len, "x64gen.lxl:9812")), 8LL, "x64gen.lxl:9812"));
+    struct S7_x64_Mem t17 = f341_x64gen_rbp(rt_add_int(*((int64_t*)(*p_g)->f_slots.data + rt_idx(ix16, (*p_g)->f_slots.len, "x64gen.lxl:9852")), 8LL, "x64gen.lxl:9852"));
     f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t17, p_hi);
   }
 }
@@ -73787,7 +74020,7 @@ static void f831_x64gen_Gen_divModBy64(struct S44_x64gen_Gen**p_g, int64_t p_don
 }
 static lxl_arr f830_x64gen_Gen_set128(struct S44_x64gen_Gen*p_g, int64_t p_s) {
   int64_t ix1 = p_s;
-  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix1, p_g->f_u->f_nodes.len, "x64gen.lxl:9305"));
+  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix1, p_g->f_u->f_nodes.len, "x64gen.lxl:9345"));
   bool b3 = (bool)(v_n_2.f_k == 40LL);
   if (b3) {
     b3 = (bool)(v_n_2.f_b >= 0LL);
@@ -73799,13 +74032,13 @@ static lxl_arr f830_x64gen_Gen_set128(struct S44_x64gen_Gen*p_g, int64_t p_s) {
   bool b5 = b4;
   if (b5) {
     int64_t ix6 = v_n_2.f_a;
-    bool t7 = f235_x64gen_Gen_is128(p_g, ((struct S39_ir_Local*)p_g->f_u->f_locals.data + rt_idx(ix6, p_g->f_u->f_locals.len, "x64gen.lxl:9306"))->f_ty);
+    bool t7 = f235_x64gen_Gen_is128(p_g, ((struct S39_ir_Local*)p_g->f_u->f_locals.data + rt_idx(ix6, p_g->f_u->f_locals.len, "x64gen.lxl:9346"))->f_ty);
     b5 = t7;
   }
   bool b8 = b5;
   if (b8) {
     int64_t ix9 = v_n_2.f_a;
-    b8 = (bool)!*((bool*)p_g->f_aTaken.data + rt_idx(ix9, p_g->f_aTaken.len, "x64gen.lxl:9306"));
+    b8 = (bool)!*((bool*)p_g->f_aTaken.data + rt_idx(ix9, p_g->f_aTaken.len, "x64gen.lxl:9346"));
   }
   bool c10 = b8;
   if (c10) {
@@ -73827,7 +74060,7 @@ static lxl_arr f830_x64gen_Gen_set128(struct S44_x64gen_Gen*p_g, int64_t p_s) {
     return r17;
   }
   int64_t ix18 = v_n_2.f_a;
-  struct S33_ir_Node v_as1_19 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix18, p_g->f_u->f_nodes.len, "x64gen.lxl:9308"));
+  struct S33_ir_Node v_as1_19 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix18, p_g->f_u->f_nodes.len, "x64gen.lxl:9348"));
   int64_t t20 = f96_ir_Ir_nk(p_g->f_u, v_as1_19.f_a);
   bool b21 = (bool)(t20 != 4LL);
   if (!b21) {
@@ -73837,8 +74070,8 @@ static lxl_arr f830_x64gen_Gen_set128(struct S44_x64gen_Gen*p_g, int64_t p_s) {
   bool b23 = b21;
   if (!b23) {
     int64_t ix24 = v_as1_19.f_a;
-    int64_t ix25 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix24, p_g->f_u->f_nodes.len, "x64gen.lxl:9309"))->f_a;
-    b23 = *((bool*)p_g->f_aTaken.data + rt_idx(ix25, p_g->f_aTaken.len, "x64gen.lxl:9309"));
+    int64_t ix25 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix24, p_g->f_u->f_nodes.len, "x64gen.lxl:9349"))->f_a;
+    b23 = *((bool*)p_g->f_aTaken.data + rt_idx(ix25, p_g->f_aTaken.len, "x64gen.lxl:9349"));
   }
   bool c26 = b23;
   if (c26) {
@@ -73848,7 +74081,7 @@ static lxl_arr f830_x64gen_Gen_set128(struct S44_x64gen_Gen*p_g, int64_t p_s) {
   }
   int64_t ix29 = v_as1_19.f_a;
   lxl_arr a30 = rt_arr_new(2LL, 8ULL);
-  *((int64_t*)a30.data + 0LL) = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix29, p_g->f_u->f_nodes.len, "x64gen.lxl:9310"))->f_a;
+  *((int64_t*)a30.data + 0LL) = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix29, p_g->f_u->f_nodes.len, "x64gen.lxl:9350"))->f_a;
   *((int64_t*)a30.data + 1LL) = v_as1_19.f_b;
   lxl_arr r31 = a30;
   return r31;
@@ -74138,7 +74371,7 @@ static int64_t f822_x64gen_Gen_fusedLeLoad(struct S44_x64gen_Gen**p_g, int64_t p
     int64_t ifx19;
     if (b17) {
       int64_t ix20 = v_m_2.f_base;
-      int64_t t21 = f385_x64gen_Gen_regOf(*p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix20, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9728"))->f_a);
+      int64_t t21 = f385_x64gen_Gen_regOf(*p_g, ((struct S33_ir_Node*)(*p_g)->f_u->f_nodes.data + rt_idx(ix20, (*p_g)->f_u->f_nodes.len, "x64gen.lxl:9768"))->f_a);
       ifx19 = t21;
     } else {
       ifx19 = -1LL;
@@ -74168,7 +74401,7 @@ static int64_t f822_x64gen_Gen_fusedLeLoad(struct S44_x64gen_Gen**p_g, int64_t p
       struct S7_x64_Mem t31 = f304_x64_mem(v_br_22, 8LL);
       f458_x64_Asm_loadZX(&(*p_g)->f_a, 4LL, 1LL, t31);
     }
-    f289_x64_Asm_aluI(&(*p_g)->f_a, 5LL, 8LL, 1LL, rt_sub_int(v_m_2.f_width, 1LL, "x64gen.lxl:9740"));
+    f289_x64_Asm_aluI(&(*p_g)->f_a, 5LL, 8LL, 1LL, rt_sub_int(v_m_2.f_width, 1LL, "x64gen.lxl:9780"));
     int64_t t32 = f604_x64gen_Gen_stub(p_g, 3LL, sl9147, v_m_2.f_w);
     f306_x64_Asm_jcc(&(*p_g)->f_a, 14LL, t32);
     f291_x64_Asm_alu(&(*p_g)->f_a, 7LL, 8LL, v_ridx_27, 1LL);
@@ -74184,12 +74417,12 @@ static int64_t f822_x64gen_Gen_fusedLeLoad(struct S44_x64gen_Gen**p_g, int64_t p
     bool b36 = (bool)!v_m_2.f_ret;
     if (b36) {
       int64_t ix37 = v_m_2.f_dst;
-      b36 = (bool)(*((int64_t*)(*p_g)->f_reg.data + rt_idx(ix37, (*p_g)->f_reg.len, "x64gen.lxl:9749")) >= 0LL);
+      b36 = (bool)(*((int64_t*)(*p_g)->f_reg.data + rt_idx(ix37, (*p_g)->f_reg.len, "x64gen.lxl:9789")) >= 0LL);
     }
     int64_t ifx38;
     if (b36) {
       int64_t ix39 = v_m_2.f_dst;
-      ifx38 = *((int64_t*)(*p_g)->f_reg.data + rt_idx(ix39, (*p_g)->f_reg.len, "x64gen.lxl:9749"));
+      ifx38 = *((int64_t*)(*p_g)->f_reg.data + rt_idx(ix39, (*p_g)->f_reg.len, "x64gen.lxl:9789"));
     } else {
       ifx38 = 0LL;
     }
@@ -74216,25 +74449,25 @@ static int64_t f822_x64gen_Gen_fusedLeLoad(struct S44_x64gen_Gen**p_g, int64_t p
       f358_x64gen_Gen_epilogue(p_g);
     } else {
       int64_t ix50 = v_m_2.f_dst;
-      bool c51 = (bool)(*((int64_t*)(*p_g)->f_reg.data + rt_idx(ix50, (*p_g)->f_reg.len, "x64gen.lxl:9759")) < 0LL);
+      bool c51 = (bool)(*((int64_t*)(*p_g)->f_reg.data + rt_idx(ix50, (*p_g)->f_reg.len, "x64gen.lxl:9799")) < 0LL);
       if (c51) {
         int64_t ix52 = v_m_2.f_dst;
         int64_t ifx53;
-        if (*((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix52, (*p_g)->f_preSlot.len, "x64gen.lxl:9760")) < 0LL) {
+        if (*((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix52, (*p_g)->f_preSlot.len, "x64gen.lxl:9800")) < 0LL) {
           int64_t ix54 = v_m_2.f_dst;
-          ifx53 = *((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix54, (*p_g)->f_preSlot.len, "x64gen.lxl:9760"));
+          ifx53 = *((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix54, (*p_g)->f_preSlot.len, "x64gen.lxl:9800"));
         } else {
           int64_t t55 = f339_x64gen_Gen_temp(p_g, 8LL, 8LL);
           ifx53 = t55;
         }
         int64_t v_s2_56 = ifx53;
         int64_t ix57 = v_m_2.f_dst;
-        *((int64_t*)(*p_g)->f_slots.data + rt_idx(ix57, (*p_g)->f_slots.len, "x64gen.lxl:9761")) = v_s2_56;
+        *((int64_t*)(*p_g)->f_slots.data + rt_idx(ix57, (*p_g)->f_slots.len, "x64gen.lxl:9801")) = v_s2_56;
         struct S7_x64_Mem t58 = f341_x64gen_rbp(v_s2_56);
         f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t58, v_dst_40);
       }
     }
-    int64_t r59 = rt_sub_int(v_m_2.f_endJ, p_j, "x64gen.lxl:9764");
+    int64_t r59 = rt_sub_int(v_m_2.f_endJ, p_j, "x64gen.lxl:9804");
     return r59;
   }
   bool t60 = f579_x64gen_Gen_simple(*p_g, v_m_2.f_base);
@@ -74262,7 +74495,7 @@ static int64_t f822_x64gen_Gen_fusedLeLoad(struct S44_x64gen_Gen**p_g, int64_t p
   bool c69 = v_m_2.f_checked;
   if (c69) {
     f580_x64gen_Gen_genInto(p_g, v_m_2.f_lenE, 1LL);
-    f289_x64_Asm_aluI(&(*p_g)->f_a, 5LL, 8LL, 1LL, rt_sub_int(v_m_2.f_width, 1LL, "x64gen.lxl:9774"));
+    f289_x64_Asm_aluI(&(*p_g)->f_a, 5LL, 8LL, 1LL, rt_sub_int(v_m_2.f_width, 1LL, "x64gen.lxl:9814"));
     int64_t t70 = f604_x64gen_Gen_stub(p_g, 3LL, sl9148, v_m_2.f_w);
     f306_x64_Asm_jcc(&(*p_g)->f_a, 14LL, t70);
     f291_x64_Asm_alu(&(*p_g)->f_a, 7LL, 8LL, v_ridx_67, 1LL);
@@ -74279,12 +74512,12 @@ static int64_t f822_x64gen_Gen_fusedLeLoad(struct S44_x64gen_Gen**p_g, int64_t p
   bool b75 = (bool)!v_m_2.f_ret;
   if (b75) {
     int64_t ix76 = v_m_2.f_dst;
-    b75 = (bool)(*((int64_t*)(*p_g)->f_reg.data + rt_idx(ix76, (*p_g)->f_reg.len, "x64gen.lxl:9784")) >= 0LL);
+    b75 = (bool)(*((int64_t*)(*p_g)->f_reg.data + rt_idx(ix76, (*p_g)->f_reg.len, "x64gen.lxl:9824")) >= 0LL);
   }
   int64_t ifx77;
   if (b75) {
     int64_t ix78 = v_m_2.f_dst;
-    ifx77 = *((int64_t*)(*p_g)->f_reg.data + rt_idx(ix78, (*p_g)->f_reg.len, "x64gen.lxl:9784"));
+    ifx77 = *((int64_t*)(*p_g)->f_reg.data + rt_idx(ix78, (*p_g)->f_reg.len, "x64gen.lxl:9824"));
   } else {
     ifx77 = 0LL;
   }
@@ -74311,31 +74544,31 @@ static int64_t f822_x64gen_Gen_fusedLeLoad(struct S44_x64gen_Gen**p_g, int64_t p
     f358_x64gen_Gen_epilogue(p_g);
   } else {
     int64_t ix89 = v_m_2.f_dst;
-    bool c90 = (bool)(*((int64_t*)(*p_g)->f_reg.data + rt_idx(ix89, (*p_g)->f_reg.len, "x64gen.lxl:9794")) < 0LL);
+    bool c90 = (bool)(*((int64_t*)(*p_g)->f_reg.data + rt_idx(ix89, (*p_g)->f_reg.len, "x64gen.lxl:9834")) < 0LL);
     if (c90) {
       int64_t ix91 = v_m_2.f_dst;
       int64_t ifx92;
-      if (*((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix91, (*p_g)->f_preSlot.len, "x64gen.lxl:9795")) < 0LL) {
+      if (*((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix91, (*p_g)->f_preSlot.len, "x64gen.lxl:9835")) < 0LL) {
         int64_t ix93 = v_m_2.f_dst;
-        ifx92 = *((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix93, (*p_g)->f_preSlot.len, "x64gen.lxl:9795"));
+        ifx92 = *((int64_t*)(*p_g)->f_preSlot.data + rt_idx(ix93, (*p_g)->f_preSlot.len, "x64gen.lxl:9835"));
       } else {
         int64_t t94 = f339_x64gen_Gen_temp(p_g, 8LL, 8LL);
         ifx92 = t94;
       }
       int64_t v_s2_95 = ifx92;
       int64_t ix96 = v_m_2.f_dst;
-      *((int64_t*)(*p_g)->f_slots.data + rt_idx(ix96, (*p_g)->f_slots.len, "x64gen.lxl:9796")) = v_s2_95;
+      *((int64_t*)(*p_g)->f_slots.data + rt_idx(ix96, (*p_g)->f_slots.len, "x64gen.lxl:9836")) = v_s2_95;
       struct S7_x64_Mem t97 = f341_x64gen_rbp(v_s2_95);
       f342_x64_Asm_store(&(*p_g)->f_a, 8LL, t97, v_dst_79);
     }
   }
-  int64_t r98 = rt_sub_int(v_m_2.f_endJ, p_j, "x64gen.lxl:9799");
+  int64_t r98 = rt_sub_int(v_m_2.f_endJ, p_j, "x64gen.lxl:9839");
   return r98;
 }
 static struct S81_x64gen_LeMatch f834_x64gen_Gen_matchLeLoad(struct S44_x64gen_Gen*p_g, int64_t p_l, int64_t p_j, int64_t p_j1) {
   struct S81_x64gen_LeMatch t1 = (struct S81_x64gen_LeMatch){.f_width = 0LL, .f_endJ = p_j, .f_dst = -1LL, .f_ret = (bool)0LL, .f_isStr = (bool)0LL, .f_base = -1LL, .f_idx = -1LL, .f_checked = (bool)0LL, .f_lenE = -1LL, .f_w = -1LL};
   struct S81_x64gen_LeMatch v_none_2 = t1;
-  bool c3 = (bool)(rt_add_int(p_j, 1LL, "x64gen.lxl:9683") >= p_j1);
+  bool c3 = (bool)(rt_add_int(p_j, 1LL, "x64gen.lxl:9723") >= p_j1);
   if (c3) {
     struct S81_x64gen_LeMatch r4 = v_none_2;
     return r4;
@@ -74343,7 +74576,7 @@ static struct S81_x64gen_LeMatch f834_x64gen_Gen_matchLeLoad(struct S44_x64gen_G
   int64_t t5 = f92_ir_Ir_listAt(p_g->f_u, p_l, p_j);
   int64_t v_s0_6 = t5;
   int64_t ix7 = v_s0_6;
-  struct S33_ir_Node v_n0_8 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix7, p_g->f_u->f_nodes.len, "x64gen.lxl:9685"));
+  struct S33_ir_Node v_n0_8 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix7, p_g->f_u->f_nodes.len, "x64gen.lxl:9725"));
   bool b9 = (bool)(v_n0_8.f_k != 40LL);
   if (!b9) {
     b9 = (bool)(v_n0_8.f_b < 0LL);
@@ -74358,7 +74591,7 @@ static struct S81_x64gen_LeMatch f834_x64gen_Gen_matchLeLoad(struct S44_x64gen_G
     return r12;
   }
   int64_t ix13 = v_n0_8.f_a;
-  int64_t t14 = f227_x64gen_Gen_tk(p_g, ((struct S39_ir_Local*)p_g->f_u->f_locals.data + rt_idx(ix13, p_g->f_u->f_locals.len, "x64gen.lxl:9687"))->f_ty);
+  int64_t t14 = f227_x64gen_Gen_tk(p_g, ((struct S39_ir_Local*)p_g->f_u->f_locals.data + rt_idx(ix13, p_g->f_u->f_locals.len, "x64gen.lxl:9727"))->f_ty);
   int64_t v_tk_15 = t14;
   bool b16 = (bool)(v_tk_15 != 8LL);
   if (b16) {
@@ -74371,10 +74604,10 @@ static struct S81_x64gen_LeMatch f834_x64gen_Gen_matchLeLoad(struct S44_x64gen_G
   }
   int64_t v_t0_19 = v_n0_8.f_a;
   int64_t ix20 = v_t0_19;
-  bool b21 = (bool)(*((int64_t*)p_g->f_uses.data + rt_idx(ix20, p_g->f_uses.len, "x64gen.lxl:9690")) != 2LL);
+  bool b21 = (bool)(*((int64_t*)p_g->f_uses.data + rt_idx(ix20, p_g->f_uses.len, "x64gen.lxl:9730")) != 2LL);
   if (!b21) {
     int64_t ix22 = v_t0_19;
-    b21 = *((bool*)p_g->f_aTaken.data + rt_idx(ix22, p_g->f_aTaken.len, "x64gen.lxl:9690"));
+    b21 = *((bool*)p_g->f_aTaken.data + rt_idx(ix22, p_g->f_aTaken.len, "x64gen.lxl:9730"));
   }
   bool c23 = b21;
   if (c23) {
@@ -74393,14 +74626,14 @@ static struct S81_x64gen_LeMatch f834_x64gen_Gen_matchLeLoad(struct S44_x64gen_G
     return r29;
   }
   int64_t ix30 = v_b0_26.f_idx;
-  bool c31 = (bool)(((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix30, p_g->f_u->f_nodes.len, "x64gen.lxl:9693"))->f_a == v_t0_19);
+  bool c31 = (bool)(((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix30, p_g->f_u->f_nodes.len, "x64gen.lxl:9733"))->f_a == v_t0_19);
   if (c31) {
     struct S81_x64gen_LeMatch r32 = v_none_2;
     return r32;
   }
   struct S81_x64gen_LeMatch v_best_33 = v_none_2;
   int64_t v_prev_34 = v_t0_19;
-  int64_t t35 = f836_x64gen_Gen_nextLeStmt(p_g, p_l, rt_add_int(p_j, 1LL, "x64gen.lxl:9696"), p_j1);
+  int64_t t35 = f836_x64gen_Gen_nextLeStmt(p_g, p_l, rt_add_int(p_j, 1LL, "x64gen.lxl:9736"), p_j1);
   int64_t v_cur_36 = t35;
   int64_t end37 = 8LL;
   for (int64_t v_step_38 = 1LL; v_step_38 < end37; v_step_38++) {
@@ -74410,8 +74643,8 @@ static struct S81_x64gen_LeMatch f834_x64gen_Gen_matchLeLoad(struct S44_x64gen_G
     }
     int64_t t40 = f92_ir_Ir_listAt(p_g->f_u, p_l, v_cur_36);
     int64_t v_s_41 = t40;
-    int64_t v_sh_42 = rt_mul_int(v_step_38, 8LL, "x64gen.lxl:9700");
-    int64_t v_w_43 = rt_add_int(v_step_38, 1LL, "x64gen.lxl:9701");
+    int64_t v_sh_42 = rt_mul_int(v_step_38, 8LL, "x64gen.lxl:9740");
+    int64_t v_w_43 = rt_add_int(v_step_38, 1LL, "x64gen.lxl:9741");
     bool b44 = (bool)(v_w_43 == 2LL);
     if (!b44) {
       b44 = (bool)(v_w_43 == 4LL);
@@ -74427,7 +74660,7 @@ static struct S81_x64gen_LeMatch f834_x64gen_Gen_matchLeLoad(struct S44_x64gen_G
     }
     bool c48 = b46;
     if (c48) {
-      struct S81_x64gen_LeMatch t49 = (struct S81_x64gen_LeMatch){.f_width = v_w_43, .f_endJ = rt_add_int(v_cur_36, 1LL, "x64gen.lxl:9703"), .f_dst = -1LL, .f_ret = (bool)1LL, .f_isStr = v_b0_26.f_isStr, .f_base = v_b0_26.f_base, .f_idx = v_b0_26.f_idx, .f_checked = v_b0_26.f_checked, .f_lenE = v_b0_26.f_lenE, .f_w = v_b0_26.f_w};
+      struct S81_x64gen_LeMatch t49 = (struct S81_x64gen_LeMatch){.f_width = v_w_43, .f_endJ = rt_add_int(v_cur_36, 1LL, "x64gen.lxl:9743"), .f_dst = -1LL, .f_ret = (bool)1LL, .f_isStr = v_b0_26.f_isStr, .f_base = v_b0_26.f_base, .f_idx = v_b0_26.f_idx, .f_checked = v_b0_26.f_checked, .f_lenE = v_b0_26.f_lenE, .f_w = v_b0_26.f_w};
       struct S81_x64gen_LeMatch r50 = t49;
       return r50;
     }
@@ -74447,30 +74680,30 @@ static struct S81_x64gen_LeMatch f834_x64gen_Gen_matchLeLoad(struct S44_x64gen_G
     }
     bool c56 = b55;
     if (c56) {
-      struct S81_x64gen_LeMatch t57 = (struct S81_x64gen_LeMatch){.f_width = v_w_43, .f_endJ = rt_add_int(v_cur_36, 1LL, "x64gen.lxl:9708"), .f_dst = v_nextT_52, .f_ret = (bool)0LL, .f_isStr = v_b0_26.f_isStr, .f_base = v_b0_26.f_base, .f_idx = v_b0_26.f_idx, .f_checked = v_b0_26.f_checked, .f_lenE = v_b0_26.f_lenE, .f_w = v_b0_26.f_w};
+      struct S81_x64gen_LeMatch t57 = (struct S81_x64gen_LeMatch){.f_width = v_w_43, .f_endJ = rt_add_int(v_cur_36, 1LL, "x64gen.lxl:9748"), .f_dst = v_nextT_52, .f_ret = (bool)0LL, .f_isStr = v_b0_26.f_isStr, .f_base = v_b0_26.f_base, .f_idx = v_b0_26.f_idx, .f_checked = v_b0_26.f_checked, .f_lenE = v_b0_26.f_lenE, .f_w = v_b0_26.f_w};
       v_best_33 = t57;
     }
     bool b58 = (bool)(v_step_38 == 7LL);
     if (!b58) {
       int64_t ix59 = v_nextT_52;
-      b58 = (bool)(*((int64_t*)p_g->f_uses.data + rt_idx(ix59, p_g->f_uses.len, "x64gen.lxl:9710")) != 2LL);
+      b58 = (bool)(*((int64_t*)p_g->f_uses.data + rt_idx(ix59, p_g->f_uses.len, "x64gen.lxl:9750")) != 2LL);
     }
     bool b60 = b58;
     if (!b60) {
       int64_t ix61 = v_nextT_52;
-      b60 = *((bool*)p_g->f_aTaken.data + rt_idx(ix61, p_g->f_aTaken.len, "x64gen.lxl:9710"));
+      b60 = *((bool*)p_g->f_aTaken.data + rt_idx(ix61, p_g->f_aTaken.len, "x64gen.lxl:9750"));
     }
     bool b62 = b60;
     if (!b62) {
       int64_t ix63 = v_b0_26.f_idx;
-      b62 = (bool)(((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix63, p_g->f_u->f_nodes.len, "x64gen.lxl:9710"))->f_a == v_nextT_52);
+      b62 = (bool)(((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix63, p_g->f_u->f_nodes.len, "x64gen.lxl:9750"))->f_a == v_nextT_52);
     }
     bool c64 = b62;
     if (c64) {
       break;
     }
     v_prev_34 = v_nextT_52;
-    int64_t t65 = f836_x64gen_Gen_nextLeStmt(p_g, p_l, rt_add_int(v_cur_36, 1LL, "x64gen.lxl:9712"), p_j1);
+    int64_t t65 = f836_x64gen_Gen_nextLeStmt(p_g, p_l, rt_add_int(v_cur_36, 1LL, "x64gen.lxl:9752"), p_j1);
     v_cur_36 = t65;
   }
   struct S81_x64gen_LeMatch r66 = v_best_33;
@@ -74478,7 +74711,7 @@ static struct S81_x64gen_LeMatch f834_x64gen_Gen_matchLeLoad(struct S44_x64gen_G
 }
 static int64_t f838_x64gen_Gen_leStepOk(struct S44_x64gen_Gen*p_g, int64_t p_s, int64_t p_prev, int64_t p_shift, int64_t p_off, struct S82_x64gen_LeByte p_b0, int64_t p_tk) {
   int64_t ix1 = p_s;
-  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix1, p_g->f_u->f_nodes.len, "x64gen.lxl:9664"));
+  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix1, p_g->f_u->f_nodes.len, "x64gen.lxl:9704"));
   bool b3 = (bool)(v_n_2.f_k != 40LL);
   if (!b3) {
     b3 = (bool)(v_n_2.f_b < 0LL);
@@ -74490,7 +74723,7 @@ static int64_t f838_x64gen_Gen_leStepOk(struct S44_x64gen_Gen*p_g, int64_t p_s, 
   bool b5 = b4;
   if (!b5) {
     int64_t ix6 = v_n_2.f_a;
-    int64_t t7 = f227_x64gen_Gen_tk(p_g, ((struct S39_ir_Local*)p_g->f_u->f_locals.data + rt_idx(ix6, p_g->f_u->f_locals.len, "x64gen.lxl:9665"))->f_ty);
+    int64_t t7 = f227_x64gen_Gen_tk(p_g, ((struct S39_ir_Local*)p_g->f_u->f_locals.data + rt_idx(ix6, p_g->f_u->f_locals.len, "x64gen.lxl:9705"))->f_ty);
     b5 = (bool)(t7 != p_tk);
   }
   bool c8 = b5;
@@ -74514,7 +74747,7 @@ static bool f839_x64gen_Gen_leExprOk(struct S44_x64gen_Gen*p_g, int64_t p_e, int
     return r2;
   }
   int64_t ix3 = p_e;
-  struct S33_ir_Node v_rhs_4 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix3, p_g->f_u->f_nodes.len, "x64gen.lxl:9649"));
+  struct S33_ir_Node v_rhs_4 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix3, p_g->f_u->f_nodes.len, "x64gen.lxl:9689"));
   bool b5 = (bool)(v_rhs_4.f_k != 13LL);
   if (!b5) {
     b5 = (bool)(v_rhs_4.f_v != 8LL);
@@ -74529,7 +74762,7 @@ static bool f839_x64gen_Gen_leExprOk(struct S44_x64gen_Gen*p_g, int64_t p_e, int
   bool b10 = (bool)(t9 == 4LL);
   if (b10) {
     int64_t ix11 = v_rhs_4.f_a;
-    b10 = (bool)(((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix11, p_g->f_u->f_nodes.len, "x64gen.lxl:9652"))->f_a == p_prev);
+    b10 = (bool)(((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix11, p_g->f_u->f_nodes.len, "x64gen.lxl:9692"))->f_a == p_prev);
   }
   bool c12 = b10;
   if (c12) {
@@ -74539,7 +74772,7 @@ static bool f839_x64gen_Gen_leExprOk(struct S44_x64gen_Gen*p_g, int64_t p_e, int
     bool b14 = (bool)(t13 == 4LL);
     if (b14) {
       int64_t ix15 = v_rhs_4.f_b;
-      b14 = (bool)(((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix15, p_g->f_u->f_nodes.len, "x64gen.lxl:9654"))->f_a == p_prev);
+      b14 = (bool)(((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix15, p_g->f_u->f_nodes.len, "x64gen.lxl:9694"))->f_a == p_prev);
     }
     bool c16 = b14;
     if (c16) {
@@ -74598,7 +74831,7 @@ static struct S82_x64gen_LeByte f840_x64gen_Gen_leShiftLoad(struct S44_x64gen_Ge
   struct S82_x64gen_LeByte t1 = (struct S82_x64gen_LeByte){.f_ok = (bool)0LL, .f_isStr = (bool)0LL, .f_base = -1LL, .f_idx = -1LL, .f_off = 0LL, .f_checked = (bool)0LL, .f_lenE = -1LL, .f_w = -1LL};
   struct S82_x64gen_LeByte v_none_2 = t1;
   int64_t ix3 = p_e;
-  struct S33_ir_Node v_n_4 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix3, p_g->f_u->f_nodes.len, "x64gen.lxl:9628"));
+  struct S33_ir_Node v_n_4 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix3, p_g->f_u->f_nodes.len, "x64gen.lxl:9668"));
   bool b5 = (bool)(v_n_4.f_k == 13LL);
   if (b5) {
     b5 = (bool)(v_n_4.f_v == 5LL);
@@ -74611,7 +74844,7 @@ static struct S82_x64gen_LeByte f840_x64gen_Gen_leShiftLoad(struct S44_x64gen_Ge
   bool b8 = b6;
   if (b8) {
     int64_t ix9 = v_n_4.f_b;
-    b8 = (bool)(((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix9, p_g->f_u->f_nodes.len, "x64gen.lxl:9629"))->f_v == p_shift);
+    b8 = (bool)(((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix9, p_g->f_u->f_nodes.len, "x64gen.lxl:9669"))->f_v == p_shift);
   }
   bool c10 = b8;
   if (c10) {
@@ -74632,7 +74865,7 @@ static struct S82_x64gen_LeByte f840_x64gen_Gen_leShiftLoad(struct S44_x64gen_Ge
     bool b19 = (bool)(t18 == 1LL);
     if (b19) {
       int64_t ix20 = v_b1_17;
-      b19 = (bool)(((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix20, p_g->f_u->f_nodes.len, "x64gen.lxl:9634"))->f_v == p_shift);
+      b19 = (bool)(((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix20, p_g->f_u->f_nodes.len, "x64gen.lxl:9674"))->f_v == p_shift);
     }
     bool c21 = b19;
     if (c21) {
@@ -74658,7 +74891,7 @@ static struct S82_x64gen_LeByte f840_x64gen_Gen_leShiftLoad(struct S44_x64gen_Ge
 }
 static bool f837_x64gen_Gen_leRetOk(struct S44_x64gen_Gen*p_g, int64_t p_s, int64_t p_prev, int64_t p_shift, int64_t p_off, struct S82_x64gen_LeByte p_b0, int64_t p_tk) {
   int64_t ix1 = p_s;
-  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix1, p_g->f_u->f_nodes.len, "x64gen.lxl:9671"));
+  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix1, p_g->f_u->f_nodes.len, "x64gen.lxl:9711"));
   bool b3 = (bool)(v_n_2.f_k == 47LL);
   if (b3) {
     b3 = (bool)(v_n_2.f_a >= 0LL);
@@ -74666,7 +74899,7 @@ static bool f837_x64gen_Gen_leRetOk(struct S44_x64gen_Gen*p_g, int64_t p_s, int6
   bool b4 = b3;
   if (b4) {
     int64_t ix5 = v_n_2.f_a;
-    int64_t t6 = f227_x64gen_Gen_tk(p_g, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix5, p_g->f_u->f_nodes.len, "x64gen.lxl:9672"))->f_ty);
+    int64_t t6 = f227_x64gen_Gen_tk(p_g, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix5, p_g->f_u->f_nodes.len, "x64gen.lxl:9712"))->f_ty);
     b4 = (bool)(t6 == p_tk);
   }
   bool b7 = b4;
@@ -74690,7 +74923,7 @@ static int64_t f836_x64gen_Gen_nextLeStmt(struct S44_x64gen_Gen*p_g, int64_t p_l
     if (!c5) {
       break;
     }
-    v_k_1 = rt_add_int(v_k_1, 1LL, "x64gen.lxl:9677");
+    v_k_1 = rt_add_int(v_k_1, 1LL, "x64gen.lxl:9717");
   }
   int64_t r6 = v_k_1;
   return r6;
@@ -74713,13 +74946,13 @@ static struct S82_x64gen_LeByte f835_x64gen_Gen_leByteLoad(struct S44_x64gen_Gen
         break;
       }
       int64_t ix8 = v_x_3;
-      v_x_3 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix8, p_g->f_u->f_nodes.len, "x64gen.lxl:9585"))->f_a;
+      v_x_3 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix8, p_g->f_u->f_nodes.len, "x64gen.lxl:9625"))->f_a;
     }
     int64_t t9 = f96_ir_Ir_nk(p_g->f_u, v_x_3);
     bool b10 = (bool)(t9 == 7LL);
     if (b10) {
       int64_t ix11 = v_x_3;
-      int64_t t12 = f91_ir_Ir_listLen(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix11, p_g->f_u->f_nodes.len, "x64gen.lxl:9586"))->f_b);
+      int64_t t12 = f91_ir_Ir_listLen(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix11, p_g->f_u->f_nodes.len, "x64gen.lxl:9626"))->f_b);
       b10 = (bool)(t12 == 2LL);
     }
     bool c13 = b10;
@@ -74733,7 +74966,7 @@ static struct S82_x64gen_LeByte f835_x64gen_Gen_leByteLoad(struct S44_x64gen_Gen
       bool c17 = b16;
       if (c17) {
         int64_t ix18 = v_x_3;
-        int64_t t19 = f92_ir_Ir_listAt(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix18, p_g->f_u->f_nodes.len, "x64gen.lxl:9589"))->f_b, 0LL);
+        int64_t t19 = f92_ir_Ir_listAt(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix18, p_g->f_u->f_nodes.len, "x64gen.lxl:9629"))->f_b, 0LL);
         v_x_3 = t19;
         v_peel_4 = (bool)1LL;
       }
@@ -74750,20 +74983,20 @@ static struct S82_x64gen_LeByte f835_x64gen_Gen_leByteLoad(struct S44_x64gen_Gen
   bool b23 = b21;
   if (b23) {
     int64_t ix24 = v_x_3;
-    int64_t t25 = f91_ir_Ir_listLen(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix24, p_g->f_u->f_nodes.len, "x64gen.lxl:9594"))->f_b);
+    int64_t t25 = f91_ir_Ir_listLen(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix24, p_g->f_u->f_nodes.len, "x64gen.lxl:9634"))->f_b);
     b23 = (bool)(t25 == 3LL);
   }
   bool b26 = b23;
   if (b26) {
     int64_t ix27 = v_x_3;
-    int64_t t28 = f92_ir_Ir_listAt(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix27, p_g->f_u->f_nodes.len, "x64gen.lxl:9595"))->f_b, 2LL);
+    int64_t t28 = f92_ir_Ir_listAt(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix27, p_g->f_u->f_nodes.len, "x64gen.lxl:9635"))->f_b, 2LL);
     bool t29 = f559_x64gen_Gen_isWhere(p_g, t28);
     b26 = t29;
   }
   bool c30 = b26;
   if (c30) {
     int64_t ix31 = v_x_3;
-    int64_t t32 = f92_ir_Ir_listAt(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix31, p_g->f_u->f_nodes.len, "x64gen.lxl:9596"))->f_b, 0LL);
+    int64_t t32 = f92_ir_Ir_listAt(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix31, p_g->f_u->f_nodes.len, "x64gen.lxl:9636"))->f_b, 0LL);
     int64_t v_sx_33 = t32;
     int64_t t34 = f96_ir_Ir_nk(p_g->f_u, v_sx_33);
     int64_t v_sk_35 = t34;
@@ -74772,7 +75005,7 @@ static struct S82_x64gen_LeByte f835_x64gen_Gen_leByteLoad(struct S44_x64gen_Gen
       bool b37 = (bool)(v_sk_35 == 9LL);
       if (b37) {
         int64_t ix38 = v_sx_33;
-        int64_t t39 = f96_ir_Ir_nk(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix38, p_g->f_u->f_nodes.len, "x64gen.lxl:9598"))->f_a);
+        int64_t t39 = f96_ir_Ir_nk(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix38, p_g->f_u->f_nodes.len, "x64gen.lxl:9638"))->f_a);
         b37 = (bool)(t39 == 4LL);
       }
       b36 = b37;
@@ -74783,11 +75016,11 @@ static struct S82_x64gen_LeByte f835_x64gen_Gen_leByteLoad(struct S44_x64gen_Gen
       return r41;
     }
     int64_t ix42 = v_x_3;
-    int64_t t43 = f92_ir_Ir_listAt(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix42, p_g->f_u->f_nodes.len, "x64gen.lxl:9599"))->f_b, 1LL);
+    int64_t t43 = f92_ir_Ir_listAt(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix42, p_g->f_u->f_nodes.len, "x64gen.lxl:9639"))->f_b, 1LL);
     int64_t t44 = v_sx_33;
     int64_t t45 = -1LL;
     int64_t ix46 = v_x_3;
-    int64_t t47 = f92_ir_Ir_listAt(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix46, p_g->f_u->f_nodes.len, "x64gen.lxl:9599"))->f_b, 2LL);
+    int64_t t47 = f92_ir_Ir_listAt(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix46, p_g->f_u->f_nodes.len, "x64gen.lxl:9639"))->f_b, 2LL);
     struct S82_x64gen_LeByte t48 = f842_x64gen_Gen_leIdxOff(p_g, t43, (bool)1LL, t44, (bool)1LL, t45, t47);
     struct S82_x64gen_LeByte r49 = t48;
     return r49;
@@ -74796,7 +75029,7 @@ static struct S82_x64gen_LeByte f835_x64gen_Gen_leByteLoad(struct S44_x64gen_Gen
   bool b51 = (bool)(t50 != 9LL);
   if (!b51) {
     int64_t ix52 = v_x_3;
-    int64_t t53 = f227_x64gen_Gen_tk(p_g, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix52, p_g->f_u->f_nodes.len, "x64gen.lxl:9601"))->f_ty);
+    int64_t t53 = f227_x64gen_Gen_tk(p_g, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix52, p_g->f_u->f_nodes.len, "x64gen.lxl:9641"))->f_ty);
     b51 = (bool)(t53 != 3LL);
   }
   bool c54 = b51;
@@ -74805,12 +75038,12 @@ static struct S82_x64gen_LeByte f835_x64gen_Gen_leByteLoad(struct S44_x64gen_Gen
     return r55;
   }
   int64_t ix56 = v_x_3;
-  int64_t v_pa_57 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix56, p_g->f_u->f_nodes.len, "x64gen.lxl:9602"))->f_a;
+  int64_t v_pa_57 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix56, p_g->f_u->f_nodes.len, "x64gen.lxl:9642"))->f_a;
   int64_t t58 = f96_ir_Ir_nk(p_g->f_u, v_pa_57);
   bool b59 = (bool)(t58 != 24LL);
   if (!b59) {
     int64_t ix60 = v_pa_57;
-    b59 = (bool)(((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix60, p_g->f_u->f_nodes.len, "x64gen.lxl:9603"))->f_v != 1LL);
+    b59 = (bool)(((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix60, p_g->f_u->f_nodes.len, "x64gen.lxl:9643"))->f_v != 1LL);
   }
   bool c61 = b59;
   if (c61) {
@@ -74818,13 +75051,13 @@ static struct S82_x64gen_LeByte f835_x64gen_Gen_leByteLoad(struct S44_x64gen_Gen
     return r62;
   }
   int64_t ix63 = v_pa_57;
-  int64_t v_base_64 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix63, p_g->f_u->f_nodes.len, "x64gen.lxl:9604"))->f_a;
+  int64_t v_base_64 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix63, p_g->f_u->f_nodes.len, "x64gen.lxl:9644"))->f_a;
   while (1) {
     int64_t t65 = f96_ir_Ir_nk(p_g->f_u, v_base_64);
     bool b66 = (bool)(t65 == 12LL);
     if (b66) {
       int64_t ix67 = v_base_64;
-      int64_t t68 = f227_x64gen_Gen_tk(p_g, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix67, p_g->f_u->f_nodes.len, "x64gen.lxl:9605"))->f_ty);
+      int64_t t68 = f227_x64gen_Gen_tk(p_g, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix67, p_g->f_u->f_nodes.len, "x64gen.lxl:9645"))->f_ty);
       b66 = (bool)(t68 == 13LL);
     }
     bool c69 = b66;
@@ -74832,7 +75065,7 @@ static struct S82_x64gen_LeByte f835_x64gen_Gen_leByteLoad(struct S44_x64gen_Gen
       break;
     }
     int64_t ix70 = v_base_64;
-    v_base_64 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix70, p_g->f_u->f_nodes.len, "x64gen.lxl:9605"))->f_a;
+    v_base_64 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix70, p_g->f_u->f_nodes.len, "x64gen.lxl:9645"))->f_a;
   }
   int64_t t71 = f96_ir_Ir_nk(p_g->f_u, v_base_64);
   int64_t v_bk_72 = t71;
@@ -74841,7 +75074,7 @@ static struct S82_x64gen_LeByte f835_x64gen_Gen_leByteLoad(struct S44_x64gen_Gen
     bool b74 = (bool)(v_bk_72 == 8LL);
     if (b74) {
       int64_t ix75 = v_base_64;
-      int64_t t76 = f96_ir_Ir_nk(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix75, p_g->f_u->f_nodes.len, "x64gen.lxl:9607"))->f_a);
+      int64_t t76 = f96_ir_Ir_nk(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix75, p_g->f_u->f_nodes.len, "x64gen.lxl:9647"))->f_a);
       b74 = (bool)(t76 == 4LL);
     }
     b73 = b74;
@@ -74852,14 +75085,14 @@ static struct S82_x64gen_LeByte f835_x64gen_Gen_leByteLoad(struct S44_x64gen_Gen
     return r78;
   }
   int64_t ix79 = v_base_64;
-  int64_t t80 = f206_x64gen_Gen_size(p_g, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix79, p_g->f_u->f_nodes.len, "x64gen.lxl:9608"))->f_ty);
+  int64_t t80 = f206_x64gen_Gen_size(p_g, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix79, p_g->f_u->f_nodes.len, "x64gen.lxl:9648"))->f_ty);
   bool c81 = (bool)(t80 != 8LL);
   if (c81) {
     struct S82_x64gen_LeByte r82 = v_none_2;
     return r82;
   }
   int64_t ix83 = v_pa_57;
-  int64_t v_ix_84 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix83, p_g->f_u->f_nodes.len, "x64gen.lxl:9609"))->f_b;
+  int64_t v_ix_84 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix83, p_g->f_u->f_nodes.len, "x64gen.lxl:9649"))->f_b;
   bool v_checked_85 = (bool)0LL;
   int64_t v_lenE_86 = -1LL;
   int64_t v_w_87 = -1LL;
@@ -74873,13 +75106,13 @@ static struct S82_x64gen_LeByte f835_x64gen_Gen_leByteLoad(struct S44_x64gen_Gen
   bool b91 = b89;
   if (b91) {
     int64_t ix92 = v_ix_84;
-    int64_t t93 = f91_ir_Ir_listLen(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix92, p_g->f_u->f_nodes.len, "x64gen.lxl:9613"))->f_b);
+    int64_t t93 = f91_ir_Ir_listLen(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix92, p_g->f_u->f_nodes.len, "x64gen.lxl:9653"))->f_b);
     b91 = (bool)(t93 == 3LL);
   }
   bool b94 = b91;
   if (b94) {
     int64_t ix95 = v_ix_84;
-    int64_t t96 = f92_ir_Ir_listAt(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix95, p_g->f_u->f_nodes.len, "x64gen.lxl:9614"))->f_b, 2LL);
+    int64_t t96 = f92_ir_Ir_listAt(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix95, p_g->f_u->f_nodes.len, "x64gen.lxl:9654"))->f_b, 2LL);
     bool t97 = f559_x64gen_Gen_isWhere(p_g, t96);
     b94 = t97;
   }
@@ -74887,10 +75120,10 @@ static struct S82_x64gen_LeByte f835_x64gen_Gen_leByteLoad(struct S44_x64gen_Gen
   if (c98) {
     v_checked_85 = (bool)1LL;
     int64_t ix99 = v_ix_84;
-    int64_t t100 = f92_ir_Ir_listAt(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix99, p_g->f_u->f_nodes.len, "x64gen.lxl:9616"))->f_b, 1LL);
+    int64_t t100 = f92_ir_Ir_listAt(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix99, p_g->f_u->f_nodes.len, "x64gen.lxl:9656"))->f_b, 1LL);
     v_lenE_86 = t100;
     int64_t ix101 = v_ix_84;
-    int64_t t102 = f92_ir_Ir_listAt(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix101, p_g->f_u->f_nodes.len, "x64gen.lxl:9617"))->f_b, 2LL);
+    int64_t t102 = f92_ir_Ir_listAt(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix101, p_g->f_u->f_nodes.len, "x64gen.lxl:9657"))->f_b, 2LL);
     v_w_87 = t102;
     int64_t t103 = f96_ir_Ir_nk(p_g->f_u, v_lenE_86);
     int64_t v_lk_104 = t103;
@@ -74899,7 +75132,7 @@ static struct S82_x64gen_LeByte f835_x64gen_Gen_leByteLoad(struct S44_x64gen_Gen
       bool b106 = (bool)(v_lk_104 == 8LL);
       if (b106) {
         int64_t ix107 = v_lenE_86;
-        int64_t t108 = f96_ir_Ir_nk(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix107, p_g->f_u->f_nodes.len, "x64gen.lxl:9619"))->f_a);
+        int64_t t108 = f96_ir_Ir_nk(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix107, p_g->f_u->f_nodes.len, "x64gen.lxl:9659"))->f_a);
         b106 = (bool)(t108 == 4LL);
       }
       b105 = b106;
@@ -74910,14 +75143,14 @@ static struct S82_x64gen_LeByte f835_x64gen_Gen_leByteLoad(struct S44_x64gen_Gen
       return r110;
     }
     int64_t ix111 = v_lenE_86;
-    int64_t t112 = f206_x64gen_Gen_size(p_g, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix111, p_g->f_u->f_nodes.len, "x64gen.lxl:9620"))->f_ty);
+    int64_t t112 = f206_x64gen_Gen_size(p_g, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix111, p_g->f_u->f_nodes.len, "x64gen.lxl:9660"))->f_ty);
     bool c113 = (bool)(t112 != 8LL);
     if (c113) {
       struct S82_x64gen_LeByte r114 = v_none_2;
       return r114;
     }
     int64_t ix115 = v_ix_84;
-    int64_t t116 = f92_ir_Ir_listAt(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix115, p_g->f_u->f_nodes.len, "x64gen.lxl:9621"))->f_b, 0LL);
+    int64_t t116 = f92_ir_Ir_listAt(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix115, p_g->f_u->f_nodes.len, "x64gen.lxl:9661"))->f_b, 0LL);
     v_ix_84 = t116;
   }
   struct S82_x64gen_LeByte t117 = f842_x64gen_Gen_leIdxOff(p_g, v_ix_84, (bool)0LL, v_base_64, v_checked_85, v_lenE_86, v_w_87);
@@ -74931,8 +75164,8 @@ static struct S82_x64gen_LeByte f842_x64gen_Gen_leIdxOff(struct S44_x64gen_Gen*p
   bool c4 = (bool)(t3 == 4LL);
   if (c4) {
     int64_t ix5 = p_ix;
-    int64_t ix6 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix5, p_g->f_u->f_nodes.len, "x64gen.lxl:9550"))->f_a;
-    int64_t t7 = f227_x64gen_Gen_tk(p_g, ((struct S39_ir_Local*)p_g->f_u->f_locals.data + rt_idx(ix6, p_g->f_u->f_locals.len, "x64gen.lxl:9550"))->f_ty);
+    int64_t ix6 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix5, p_g->f_u->f_nodes.len, "x64gen.lxl:9590"))->f_a;
+    int64_t t7 = f227_x64gen_Gen_tk(p_g, ((struct S39_ir_Local*)p_g->f_u->f_locals.data + rt_idx(ix6, p_g->f_u->f_locals.len, "x64gen.lxl:9590"))->f_ty);
     bool c8 = (bool)(t7 != 8LL);
     if (c8) {
       struct S82_x64gen_LeByte r9 = v_none_2;
@@ -74950,7 +75183,7 @@ static struct S82_x64gen_LeByte f842_x64gen_Gen_leIdxOff(struct S44_x64gen_Gen*p
     bool b16 = rt_str_eq(v_nm_15, sl419);
     if (b16) {
       int64_t ix17 = p_ix;
-      int64_t t18 = f91_ir_Ir_listLen(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix17, p_g->f_u->f_nodes.len, "x64gen.lxl:9555"))->f_b);
+      int64_t t18 = f91_ir_Ir_listLen(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix17, p_g->f_u->f_nodes.len, "x64gen.lxl:9595"))->f_b);
       b16 = (bool)(t18 == 2LL);
     }
     bool b19 = b16;
@@ -74958,7 +75191,7 @@ static struct S82_x64gen_LeByte f842_x64gen_Gen_leIdxOff(struct S44_x64gen_Gen*p
       bool b20 = rt_str_eq(v_nm_15, sl416);
       if (b20) {
         int64_t ix21 = p_ix;
-        int64_t t22 = f91_ir_Ir_listLen(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix21, p_g->f_u->f_nodes.len, "x64gen.lxl:9556"))->f_b);
+        int64_t t22 = f91_ir_Ir_listLen(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix21, p_g->f_u->f_nodes.len, "x64gen.lxl:9596"))->f_b);
         b20 = (bool)(t22 == 3LL);
       }
       b19 = b20;
@@ -74966,10 +75199,10 @@ static struct S82_x64gen_LeByte f842_x64gen_Gen_leIdxOff(struct S44_x64gen_Gen*p
     bool c23 = b19;
     if (c23) {
       int64_t ix24 = p_ix;
-      int64_t t25 = f92_ir_Ir_listAt(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix24, p_g->f_u->f_nodes.len, "x64gen.lxl:9557"))->f_b, 0LL);
+      int64_t t25 = f92_ir_Ir_listAt(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix24, p_g->f_u->f_nodes.len, "x64gen.lxl:9597"))->f_b, 0LL);
       int64_t v_a0_26 = t25;
       int64_t ix27 = p_ix;
-      int64_t t28 = f92_ir_Ir_listAt(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix27, p_g->f_u->f_nodes.len, "x64gen.lxl:9558"))->f_b, 1LL);
+      int64_t t28 = f92_ir_Ir_listAt(p_g->f_u, ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix27, p_g->f_u->f_nodes.len, "x64gen.lxl:9598"))->f_b, 1LL);
       int64_t v_a1_29 = t28;
       int64_t t30 = f96_ir_Ir_nk(p_g->f_u, v_a0_26);
       bool b31 = (bool)(t30 == 4LL);
@@ -74980,14 +75213,14 @@ static struct S82_x64gen_LeByte f842_x64gen_Gen_leIdxOff(struct S44_x64gen_Gen*p
       bool b33 = b31;
       if (b33) {
         int64_t ix34 = v_a0_26;
-        int64_t ix35 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix34, p_g->f_u->f_nodes.len, "x64gen.lxl:9559"))->f_a;
-        int64_t t36 = f227_x64gen_Gen_tk(p_g, ((struct S39_ir_Local*)p_g->f_u->f_locals.data + rt_idx(ix35, p_g->f_u->f_locals.len, "x64gen.lxl:9559"))->f_ty);
+        int64_t ix35 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix34, p_g->f_u->f_nodes.len, "x64gen.lxl:9599"))->f_a;
+        int64_t t36 = f227_x64gen_Gen_tk(p_g, ((struct S39_ir_Local*)p_g->f_u->f_locals.data + rt_idx(ix35, p_g->f_u->f_locals.len, "x64gen.lxl:9599"))->f_ty);
         b33 = (bool)(t36 == 8LL);
       }
       bool c37 = b33;
       if (c37) {
         int64_t ix38 = v_a1_29;
-        int64_t v_off_39 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix38, p_g->f_u->f_nodes.len, "x64gen.lxl:9560"))->f_v;
+        int64_t v_off_39 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix38, p_g->f_u->f_nodes.len, "x64gen.lxl:9600"))->f_v;
         bool b40 = (bool)(v_off_39 >= 1LL);
         if (b40) {
           b40 = (bool)(v_off_39 <= 7LL);
@@ -75007,14 +75240,14 @@ static struct S82_x64gen_LeByte f842_x64gen_Gen_leIdxOff(struct S44_x64gen_Gen*p
     bool b45 = (bool)(t44 == 13LL);
     if (b45) {
       int64_t ix46 = p_ix;
-      b45 = (bool)(((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix46, p_g->f_u->f_nodes.len, "x64gen.lxl:9566"))->f_v == 0LL);
+      b45 = (bool)(((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix46, p_g->f_u->f_nodes.len, "x64gen.lxl:9606"))->f_v == 0LL);
     }
     bool c47 = b45;
     if (c47) {
       int64_t ix48 = p_ix;
-      int64_t v_a0_49 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix48, p_g->f_u->f_nodes.len, "x64gen.lxl:9567"))->f_a;
+      int64_t v_a0_49 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix48, p_g->f_u->f_nodes.len, "x64gen.lxl:9607"))->f_a;
       int64_t ix50 = p_ix;
-      int64_t v_a1_51 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix50, p_g->f_u->f_nodes.len, "x64gen.lxl:9568"))->f_b;
+      int64_t v_a1_51 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix50, p_g->f_u->f_nodes.len, "x64gen.lxl:9608"))->f_b;
       int64_t t52 = f96_ir_Ir_nk(p_g->f_u, v_a0_49);
       bool b53 = (bool)(t52 == 4LL);
       if (b53) {
@@ -75024,14 +75257,14 @@ static struct S82_x64gen_LeByte f842_x64gen_Gen_leIdxOff(struct S44_x64gen_Gen*p
       bool b55 = b53;
       if (b55) {
         int64_t ix56 = v_a0_49;
-        int64_t ix57 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix56, p_g->f_u->f_nodes.len, "x64gen.lxl:9569"))->f_a;
-        int64_t t58 = f227_x64gen_Gen_tk(p_g, ((struct S39_ir_Local*)p_g->f_u->f_locals.data + rt_idx(ix57, p_g->f_u->f_locals.len, "x64gen.lxl:9569"))->f_ty);
+        int64_t ix57 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix56, p_g->f_u->f_nodes.len, "x64gen.lxl:9609"))->f_a;
+        int64_t t58 = f227_x64gen_Gen_tk(p_g, ((struct S39_ir_Local*)p_g->f_u->f_locals.data + rt_idx(ix57, p_g->f_u->f_locals.len, "x64gen.lxl:9609"))->f_ty);
         b55 = (bool)(t58 == 8LL);
       }
       bool c59 = b55;
       if (c59) {
         int64_t ix60 = v_a1_51;
-        int64_t v_off_61 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix60, p_g->f_u->f_nodes.len, "x64gen.lxl:9570"))->f_v;
+        int64_t v_off_61 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix60, p_g->f_u->f_nodes.len, "x64gen.lxl:9610"))->f_v;
         bool b62 = (bool)(v_off_61 >= 1LL);
         if (b62) {
           b62 = (bool)(v_off_61 <= 7LL);
@@ -75050,7 +75283,7 @@ static struct S82_x64gen_LeByte f842_x64gen_Gen_leIdxOff(struct S44_x64gen_Gen*p
 }
 static bool f821_x64gen_Gen_canStartLe(struct S44_x64gen_Gen*p_g, int64_t p_s) {
   int64_t ix1 = p_s;
-  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix1, p_g->f_u->f_nodes.len, "x64gen.lxl:9519"));
+  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix1, p_g->f_u->f_nodes.len, "x64gen.lxl:9559"));
   bool b3 = (bool)(v_n_2.f_k != 40LL);
   if (!b3) {
     b3 = (bool)(v_n_2.f_b < 0LL);
@@ -75065,10 +75298,10 @@ static bool f821_x64gen_Gen_canStartLe(struct S44_x64gen_Gen*p_g, int64_t p_s) {
     return r6;
   }
   int64_t ix7 = v_n_2.f_a;
-  bool b8 = (bool)(*((int64_t*)p_g->f_uses.data + rt_idx(ix7, p_g->f_uses.len, "x64gen.lxl:9521")) != 2LL);
+  bool b8 = (bool)(*((int64_t*)p_g->f_uses.data + rt_idx(ix7, p_g->f_uses.len, "x64gen.lxl:9561")) != 2LL);
   if (!b8) {
     int64_t ix9 = v_n_2.f_a;
-    b8 = *((bool*)p_g->f_aTaken.data + rt_idx(ix9, p_g->f_aTaken.len, "x64gen.lxl:9521"));
+    b8 = *((bool*)p_g->f_aTaken.data + rt_idx(ix9, p_g->f_aTaken.len, "x64gen.lxl:9561"));
   }
   bool c10 = b8;
   if (c10) {
@@ -75076,7 +75309,7 @@ static bool f821_x64gen_Gen_canStartLe(struct S44_x64gen_Gen*p_g, int64_t p_s) {
     return r11;
   }
   int64_t ix12 = v_n_2.f_a;
-  int64_t t13 = f227_x64gen_Gen_tk(p_g, ((struct S39_ir_Local*)p_g->f_u->f_locals.data + rt_idx(ix12, p_g->f_u->f_locals.len, "x64gen.lxl:9522"))->f_ty);
+  int64_t t13 = f227_x64gen_Gen_tk(p_g, ((struct S39_ir_Local*)p_g->f_u->f_locals.data + rt_idx(ix12, p_g->f_u->f_locals.len, "x64gen.lxl:9562"))->f_ty);
   int64_t v_tk_14 = t13;
   bool b15 = (bool)(v_tk_14 != 8LL);
   if (b15) {
@@ -79315,7 +79548,7 @@ static void f868_x64gen_Gen_scan(struct S44_x64gen_Gen**p_g, int64_t p_x, int64_
   }
   bool b44 = b43;
   if (b44) {
-    bool t45 = f761_x64gen_Gen_placeKind(*p_g, v_n_3.f_a);
+    bool t45 = f762_x64gen_Gen_placeKind(*p_g, v_n_3.f_a);
     b44 = t45;
   }
   bool c46 = b44;
@@ -83733,7 +83966,7 @@ static int64_t f924_x64gen_Gen_findLocal(struct S44_x64gen_Gen*p_g, int64_t p_x,
 }
 static bool f923_x64gen_Gen_isLeEndShift(struct S44_x64gen_Gen*p_g, int64_t p_e) {
   int64_t ix1 = p_e;
-  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix1, p_g->f_u->f_nodes.len, "x64gen.lxl:9529"));
+  struct S33_ir_Node v_n_2 = *((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix1, p_g->f_u->f_nodes.len, "x64gen.lxl:9569"));
   bool b3 = (bool)(v_n_2.f_k == 13LL);
   if (b3) {
     b3 = (bool)(v_n_2.f_v == 5LL);
@@ -83746,7 +83979,7 @@ static bool f923_x64gen_Gen_isLeEndShift(struct S44_x64gen_Gen*p_g, int64_t p_e)
   bool c6 = b4;
   if (c6) {
     int64_t ix7 = v_n_2.f_b;
-    int64_t v_sv_8 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix7, p_g->f_u->f_nodes.len, "x64gen.lxl:9531"))->f_v;
+    int64_t v_sv_8 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix7, p_g->f_u->f_nodes.len, "x64gen.lxl:9571"))->f_v;
     bool b9 = (bool)(v_sv_8 == 24LL);
     if (!b9) {
       b9 = (bool)(v_sv_8 == 56LL);
@@ -83767,7 +84000,7 @@ static bool f923_x64gen_Gen_isLeEndShift(struct S44_x64gen_Gen*p_g, int64_t p_e)
     bool c17 = (bool)(t16 == 1LL);
     if (c17) {
       int64_t ix18 = v_b1_15;
-      int64_t v_sv_19 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix18, p_g->f_u->f_nodes.len, "x64gen.lxl:9537"))->f_v;
+      int64_t v_sv_19 = ((struct S33_ir_Node*)p_g->f_u->f_nodes.data + rt_idx(ix18, p_g->f_u->f_nodes.len, "x64gen.lxl:9577"))->f_v;
       bool b20 = (bool)(v_sv_19 == 24LL);
       if (!b20) {
         b20 = (bool)(v_sv_19 == 56LL);
@@ -131001,7 +131234,7 @@ static int64_t f1616_lower_Lower_intLit(struct S126_lower_Lower**p_u, lxl_str p_
     }
     unsigned __int128 t9 = rt_mul_u128(v_v_2, (unsigned __int128)10ULL, "lower.lxl:542");
     uint8_t t10 = rt_str_byte(p_s, v_i_1, "lower.lxl:542");
-    v_v_2 = rt_add_u128(t9, rt_cvs_u128((__int128)rt_sub_byte(t10, (uint8_t)48LL, "lower.lxl:542"), "lower.lxl:542"), "lower.lxl:542");
+    v_v_2 = rt_add_u128(t9, (unsigned __int128)rt_sub_byte(t10, (uint8_t)48LL, "lower.lxl:542"), "lower.lxl:542");
     bool c11 = (bool)(v_v_2 > (unsigned __int128)0xffffffffffffffffULL);
     if (c11) {
       f1568_lower_fail(sl9448);
@@ -143674,13 +143907,13 @@ static void f1480_check_Checker_checkAll(struct S113_check_Checker**p_c) {
   int64_t end1 = (*p_c)->f_pg->f_mods.len;
   for (int64_t v_m_2 = 0LL; v_m_2 < end1; v_m_2++) {
     int64_t ix3 = v_m_2;
-    lxl_arr t4 = f1802_check_copyInts(&((struct S114_sema_Module*)(*p_c)->f_pg->f_mods.data + rt_idx(ix3, (*p_c)->f_pg->f_mods.len, "check.lxl:7458"))->f_fns);
+    lxl_arr t4 = f1802_check_copyInts(&((struct S114_sema_Module*)(*p_c)->f_pg->f_mods.data + rt_idx(ix3, (*p_c)->f_pg->f_mods.len, "check.lxl:7461"))->f_fns);
     lxl_arr v_fs_5 = t4;
     lxl_slice ap6 = rt_as_slice(&v_fs_5);
     for (int64_t i7 = 0LL; i7 < ap6.len; i7++) {
       int64_t v_f_8 = *((int64_t*)ap6.data + i7);
       int64_t ix9 = v_f_8;
-      bool c10 = (bool)!((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix9, (*p_c)->f_pg->f_fns.len, "check.lxl:7460"))->f_isExtern;
+      bool c10 = (bool)!((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix9, (*p_c)->f_pg->f_fns.len, "check.lxl:7463"))->f_isExtern;
       if (c10) {
         f1803_check_Checker_checkFn(p_c, v_f_8);
       }
@@ -143688,7 +143921,7 @@ static void f1480_check_Checker_checkAll(struct S113_check_Checker**p_c) {
     lxl_arr a11 = rt_arr_new(0LL, 16ULL);
     lxl_arr v_names_12 = a11;
     int64_t ix13 = v_m_2;
-    lxl_slice ap14 = rt_as_slice(&((struct S114_sema_Module*)(*p_c)->f_pg->f_mods.data + rt_idx(ix13, (*p_c)->f_pg->f_mods.len, "check.lxl:7463"))->f_scopeNames);
+    lxl_slice ap14 = rt_as_slice(&((struct S114_sema_Module*)(*p_c)->f_pg->f_mods.data + rt_idx(ix13, (*p_c)->f_pg->f_mods.len, "check.lxl:7466"))->f_scopeNames);
     for (int64_t i15 = 0LL; i15 < ap14.len; i15++) {
       lxl_str v_n_16 = *((lxl_str*)ap14.data + i15);
       lxl_str t17 = rt_str_dup(v_n_16);
@@ -143703,7 +143936,7 @@ static void f1480_check_Checker_checkAll(struct S113_check_Checker**p_c) {
       lxl_str v_n_23 = *((lxl_str*)ap20->data + i22);
       int64_t ix24 = v_m_2;
       struct S5_sema_Sym t25 = (struct S5_sema_Sym){.f_k = -1LL, .f_i = -1LL};
-      struct S5_sema_Sym t26 = f1481_collections_HashMap_getOr(((struct S114_sema_Module*)(*p_c)->f_pg->f_mods.data + rt_idx(ix24, (*p_c)->f_pg->f_mods.len, "check.lxl:7465"))->f_scope, v_n_23, t25);
+      struct S5_sema_Sym t26 = f1481_collections_HashMap_getOr(((struct S114_sema_Module*)(*p_c)->f_pg->f_mods.data + rt_idx(ix24, (*p_c)->f_pg->f_mods.len, "check.lxl:7468"))->f_scope, v_n_23, t25);
       struct S5_sema_Sym v_s_27 = t26;
       bool c28 = (bool)(v_s_27.f_k == 3LL);
       if (c28) {
@@ -145925,39 +146158,39 @@ static void f1804_check_Checker_globalInit(struct S113_check_Checker**p_c, int64
   int64_t ifx2;
   if (v_isG_1) {
     int64_t ix3 = p_g;
-    ifx2 = ((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix3, (*p_c)->f_pg->f_globals.len, "check.lxl:7477"))->f_mod;
+    ifx2 = ((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix3, (*p_c)->f_pg->f_globals.len, "check.lxl:7480"))->f_mod;
   } else {
     int64_t ix4 = p_g;
-    ifx2 = ((struct S123_sema_Const*)(*p_c)->f_pg->f_consts.data + rt_idx(ix4, (*p_c)->f_pg->f_consts.len, "check.lxl:7477"))->f_mod;
+    ifx2 = ((struct S123_sema_Const*)(*p_c)->f_pg->f_consts.data + rt_idx(ix4, (*p_c)->f_pg->f_consts.len, "check.lxl:7480"))->f_mod;
   }
   int64_t v_m_5 = ifx2;
   lxl_str ifx6;
   if (v_isG_1) {
     int64_t ix7 = p_g;
-    lxl_str t8 = rt_str_dup(((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix7, (*p_c)->f_pg->f_globals.len, "check.lxl:7478"))->f_name);
+    lxl_str t8 = rt_str_dup(((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix7, (*p_c)->f_pg->f_globals.len, "check.lxl:7481"))->f_name);
     ifx6 = t8;
   } else {
     int64_t ix9 = p_g;
-    lxl_str t10 = rt_str_dup(((struct S123_sema_Const*)(*p_c)->f_pg->f_consts.data + rt_idx(ix9, (*p_c)->f_pg->f_consts.len, "check.lxl:7478"))->f_name);
+    lxl_str t10 = rt_str_dup(((struct S123_sema_Const*)(*p_c)->f_pg->f_consts.data + rt_idx(ix9, (*p_c)->f_pg->f_consts.len, "check.lxl:7481"))->f_name);
     ifx6 = t10;
   }
   lxl_str v_name_11 = ifx6;
   int64_t ifx12;
   if (v_isG_1) {
     int64_t ix13 = p_g;
-    ifx12 = ((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix13, (*p_c)->f_pg->f_globals.len, "check.lxl:7479"))->f_node;
+    ifx12 = ((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix13, (*p_c)->f_pg->f_globals.len, "check.lxl:7482"))->f_node;
   } else {
     int64_t ix14 = p_g;
-    ifx12 = ((struct S123_sema_Const*)(*p_c)->f_pg->f_consts.data + rt_idx(ix14, (*p_c)->f_pg->f_consts.len, "check.lxl:7479"))->f_node;
+    ifx12 = ((struct S123_sema_Const*)(*p_c)->f_pg->f_consts.data + rt_idx(ix14, (*p_c)->f_pg->f_consts.len, "check.lxl:7482"))->f_node;
   }
   int64_t v_node_15 = ifx12;
   int64_t ifx16;
   if (v_isG_1) {
     int64_t ix17 = p_g;
-    ifx16 = ((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix17, (*p_c)->f_pg->f_globals.len, "check.lxl:7480"))->f_ty;
+    ifx16 = ((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix17, (*p_c)->f_pg->f_globals.len, "check.lxl:7483"))->f_ty;
   } else {
     int64_t ix18 = p_g;
-    ifx16 = ((struct S123_sema_Const*)(*p_c)->f_pg->f_consts.data + rt_idx(ix18, (*p_c)->f_pg->f_consts.len, "check.lxl:7480"))->f_table;
+    ifx16 = ((struct S123_sema_Const*)(*p_c)->f_pg->f_consts.data + rt_idx(ix18, (*p_c)->f_pg->f_consts.len, "check.lxl:7483"))->f_table;
   }
   int64_t v_t_19 = ifx16;
   lxl_arr a20 = rt_arr_new(0LL, 8ULL);
@@ -145996,7 +146229,7 @@ static void f1804_check_Checker_globalInit(struct S113_check_Checker**p_c, int64
     bool b35 = v_isG_1;
     if (b35) {
       int64_t ix36 = p_g;
-      b35 = ((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix36, (*p_c)->f_pg->f_globals.len, "check.lxl:7488"))->f_rt;
+      b35 = ((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix36, (*p_c)->f_pg->f_globals.len, "check.lxl:7491"))->f_rt;
     }
     bool c37 = b35;
     if (c37) {
@@ -146049,15 +146282,15 @@ static void f1804_check_Checker_globalInit(struct S113_check_Checker**p_c, int64
     int64_t ix59 = p_g;
     {
       struct S121_check_GInit*nw60 = v_r_28;
-      gl68_drop(*((struct S121_check_GInit**)(*p_c)->f_ginits.data + rt_idx(ix59, (*p_c)->f_ginits.len, "check.lxl:7500")));
-      *((struct S121_check_GInit**)(*p_c)->f_ginits.data + rt_idx(ix59, (*p_c)->f_ginits.len, "check.lxl:7500")) = nw60;
+      gl68_drop(*((struct S121_check_GInit**)(*p_c)->f_ginits.data + rt_idx(ix59, (*p_c)->f_ginits.len, "check.lxl:7503")));
+      *((struct S121_check_GInit**)(*p_c)->f_ginits.data + rt_idx(ix59, (*p_c)->f_ginits.len, "check.lxl:7503")) = nw60;
     }
   } else {
     int64_t ix61 = p_g;
     {
       struct S121_check_GInit*nw62 = v_r_28;
-      gl68_drop(*((struct S121_check_GInit**)(*p_c)->f_cinits.data + rt_idx(ix61, (*p_c)->f_cinits.len, "check.lxl:7500")));
-      *((struct S121_check_GInit**)(*p_c)->f_cinits.data + rt_idx(ix61, (*p_c)->f_cinits.len, "check.lxl:7500")) = nw62;
+      gl68_drop(*((struct S121_check_GInit**)(*p_c)->f_cinits.data + rt_idx(ix61, (*p_c)->f_cinits.len, "check.lxl:7503")));
+      *((struct S121_check_GInit**)(*p_c)->f_cinits.data + rt_idx(ix61, (*p_c)->f_cinits.len, "check.lxl:7503")) = nw62;
     }
   }
   gl82_drop(v_n_22);
@@ -146114,7 +146347,7 @@ static int64_t f1862_check_Checker_constInit(struct S113_check_Checker**p_c, int
   int64_t t29 = f1857_check_Checker_kind(*p_c, p_e);
   int64_t v_k_30 = t29;
   int64_t ix31 = v_d_26;
-  int64_t v_form_32 = ((struct S129_sema_TypeDecl*)(*p_c)->f_pg->f_types.data + rt_idx(ix31, (*p_c)->f_pg->f_types.len, "check.lxl:7516"))->f_form;
+  int64_t v_form_32 = ((struct S129_sema_TypeDecl*)(*p_c)->f_pg->f_types.data + rt_idx(ix31, (*p_c)->f_pg->f_types.len, "check.lxl:7519"))->f_form;
   bool b33 = (bool)(v_k_30 == 53LL);
   if (b33) {
     b33 = (bool)(v_form_32 == 0LL);
@@ -146124,7 +146357,7 @@ static int64_t f1862_check_Checker_constInit(struct S113_check_Checker**p_c, int
     lxl_arr a35 = rt_arr_new(0LL, 16ULL);
     lxl_arr v_names_36 = a35;
     int64_t ix37 = v_d_26;
-    lxl_slice ap38 = rt_as_slice(&((struct S129_sema_TypeDecl*)(*p_c)->f_pg->f_types.data + rt_idx(ix37, (*p_c)->f_pg->f_types.len, "check.lxl:7519"))->f_fields);
+    lxl_slice ap38 = rt_as_slice(&((struct S129_sema_TypeDecl*)(*p_c)->f_pg->f_types.data + rt_idx(ix37, (*p_c)->f_pg->f_types.len, "check.lxl:7522"))->f_fields);
     for (int64_t i39 = 0LL; i39 < ap38.len; i39++) {
       struct S136_sema_Field*v_f_40 = (struct S136_sema_Field*)ap38.data + i39;
       lxl_str t41 = rt_str_dup(v_f_40->f_name);
@@ -146132,7 +146365,7 @@ static int64_t f1862_check_Checker_constInit(struct S113_check_Checker**p_c, int
       *(lxl_str*)rt_arr_push(&v_names_36, 16ULL) = ap42;
     }
     int64_t ix43 = v_d_26;
-    lxl_str t44 = rt_str_dup(((struct S129_sema_TypeDecl*)(*p_c)->f_pg->f_types.data + rt_idx(ix43, (*p_c)->f_pg->f_types.len, "check.lxl:7520"))->f_name);
+    lxl_str t44 = rt_str_dup(((struct S129_sema_TypeDecl*)(*p_c)->f_pg->f_types.data + rt_idx(ix43, (*p_c)->f_pg->f_types.len, "check.lxl:7523"))->f_name);
     lxl_str v_tname_45 = t44;
     struct S141_syntax_Node*b46 = f1860_check_Checker_nd(*p_c, p_e);
     lxl_arr t47 = f1868_check_Checker_orderInits(p_c, &v_names_36, b46->f_b, v_tname_45, v_line_2);
@@ -146143,13 +146376,13 @@ static int64_t f1862_check_Checker_constInit(struct S113_check_Checker**p_c, int
     for (int64_t v_i_52 = 0LL; v_i_52 < end51; v_i_52++) {
       int64_t ix53 = v_d_26;
       int64_t ix54 = v_i_52;
-      int64_t t55 = f1541_sema_Program_subst(&(*p_c)->f_pg, ((struct S136_sema_Field*)((struct S129_sema_TypeDecl*)(*p_c)->f_pg->f_types.data + rt_idx(ix53, (*p_c)->f_pg->f_types.len, "check.lxl:7524"))->f_fields.data + rt_idx(ix54, ((struct S129_sema_TypeDecl*)(*p_c)->f_pg->f_types.data + rt_idx(ix53, (*p_c)->f_pg->f_types.len, "check.lxl:7524"))->f_fields.len, "check.lxl:7524"))->f_ty, &v_env_28);
+      int64_t t55 = f1541_sema_Program_subst(&(*p_c)->f_pg, ((struct S136_sema_Field*)((struct S129_sema_TypeDecl*)(*p_c)->f_pg->f_types.data + rt_idx(ix53, (*p_c)->f_pg->f_types.len, "check.lxl:7527"))->f_fields.data + rt_idx(ix54, ((struct S129_sema_TypeDecl*)(*p_c)->f_pg->f_types.data + rt_idx(ix53, (*p_c)->f_pg->f_types.len, "check.lxl:7527"))->f_fields.len, "check.lxl:7527"))->f_ty, &v_env_28);
       int64_t v_ft_56 = t55;
       int64_t ix57 = v_i_52;
-      int64_t t58 = f1862_check_Checker_constInit(p_c, ((struct S151_check_Arg*)v_args_48.data + rt_idx(ix57, v_args_48.len, "check.lxl:7525"))->f_n, v_ft_56);
+      int64_t t58 = f1862_check_Checker_constInit(p_c, ((struct S151_check_Arg*)v_args_48.data + rt_idx(ix57, v_args_48.len, "check.lxl:7528"))->f_n, v_ft_56);
       int64_t v_cc_59 = t58;
       int64_t ix60 = v_i_52;
-      lxl_str t61 = rt_str_concat(sl9540, *((lxl_str*)v_names_36.data + rt_idx(ix60, v_names_36.len, "check.lxl:7526")));
+      lxl_str t61 = rt_str_concat(sl9540, *((lxl_str*)v_names_36.data + rt_idx(ix60, v_names_36.len, "check.lxl:7529")));
       int64_t t62 = f1720_tmpl_Arena_desig(&(*p_c)->f_x, t61, v_cc_59);
       int64_t ap63 = t62;
       *(int64_t*)rt_arr_push(&v_its_50, 8ULL) = ap63;
@@ -146190,7 +146423,7 @@ static int64_t f1862_check_Checker_constInit(struct S113_check_Checker**p_c, int
     bool b75 = b74;
     if (b75) {
       int64_t ix76 = v_st_73.f_di;
-      b75 = (bool)(((struct S135_sema_Variant*)(*p_c)->f_pg->f_variants.data + rt_idx(ix76, (*p_c)->f_pg->f_variants.len, "check.lxl:7533"))->f_decl == v_d_26);
+      b75 = (bool)(((struct S135_sema_Variant*)(*p_c)->f_pg->f_variants.data + rt_idx(ix76, (*p_c)->f_pg->f_variants.len, "check.lxl:7536"))->f_decl == v_d_26);
     }
     bool c77 = b75;
     if (c77) {
@@ -146198,7 +146431,7 @@ static int64_t f1862_check_Checker_constInit(struct S113_check_Checker**p_c, int
       lxl_arr a79 = rt_arr_new(0LL, 16ULL);
       lxl_arr v_names_80 = a79;
       int64_t ix81 = v_vr_78;
-      lxl_slice ap82 = rt_as_slice(&((struct S135_sema_Variant*)(*p_c)->f_pg->f_variants.data + rt_idx(ix81, (*p_c)->f_pg->f_variants.len, "check.lxl:7536"))->f_fields);
+      lxl_slice ap82 = rt_as_slice(&((struct S135_sema_Variant*)(*p_c)->f_pg->f_variants.data + rt_idx(ix81, (*p_c)->f_pg->f_variants.len, "check.lxl:7539"))->f_fields);
       for (int64_t i83 = 0LL; i83 < ap82.len; i83++) {
         struct S136_sema_Field*v_f_84 = (struct S136_sema_Field*)ap82.data + i83;
         lxl_str t85 = rt_str_dup(v_f_84->f_name);
@@ -146210,7 +146443,7 @@ static int64_t f1862_check_Checker_constInit(struct S113_check_Checker**p_c, int
       bool c89 = (bool)(v_k_30 == 53LL);
       if (c89) {
         int64_t ix90 = v_vr_78;
-        lxl_str t91 = rt_str_dup(((struct S135_sema_Variant*)(*p_c)->f_pg->f_variants.data + rt_idx(ix90, (*p_c)->f_pg->f_variants.len, "check.lxl:7539"))->f_name);
+        lxl_str t91 = rt_str_dup(((struct S135_sema_Variant*)(*p_c)->f_pg->f_variants.data + rt_idx(ix90, (*p_c)->f_pg->f_variants.len, "check.lxl:7542"))->f_name);
         lxl_str v_vname_92 = t91;
         struct S141_syntax_Node*b93 = f1860_check_Checker_nd(*p_c, p_e);
         lxl_arr t94 = f1868_check_Checker_orderInits(p_c, &v_names_80, b93->f_b, v_vname_92, v_line_2);
@@ -146244,7 +146477,7 @@ static int64_t f1862_check_Checker_constInit(struct S113_check_Checker**p_c, int
       if (c107) {
         int64_t t108 = v_line_2;
         int64_t ix109 = v_vr_78;
-        lxl_str t110 = rt_str_concat(sl9730, ((struct S135_sema_Variant*)(*p_c)->f_pg->f_variants.data + rt_idx(ix109, (*p_c)->f_pg->f_variants.len, "check.lxl:7546"))->f_name);
+        lxl_str t110 = rt_str_concat(sl9730, ((struct S135_sema_Variant*)(*p_c)->f_pg->f_variants.data + rt_idx(ix109, (*p_c)->f_pg->f_variants.len, "check.lxl:7549"))->f_name);
         int64_t t111 = v_names_80.len;
         lxl_str t112 = rt_str_concat4(t110, sl9579, (lxl_str){.p = (char*)t111, .len = 2U, .cap = 1U}, sl9731);
         f1859_check_Checker_err(*p_c, t108, t112);
@@ -146255,13 +146488,13 @@ static int64_t f1862_check_Checker_constInit(struct S113_check_Checker**p_c, int
       for (int64_t v_i_116 = 0LL; v_i_116 < end115; v_i_116++) {
         int64_t ix117 = v_vr_78;
         int64_t ix118 = v_i_116;
-        int64_t t119 = f1541_sema_Program_subst(&(*p_c)->f_pg, ((struct S136_sema_Field*)((struct S135_sema_Variant*)(*p_c)->f_pg->f_variants.data + rt_idx(ix117, (*p_c)->f_pg->f_variants.len, "check.lxl:7550"))->f_fields.data + rt_idx(ix118, ((struct S135_sema_Variant*)(*p_c)->f_pg->f_variants.data + rt_idx(ix117, (*p_c)->f_pg->f_variants.len, "check.lxl:7550"))->f_fields.len, "check.lxl:7550"))->f_ty, &v_env_28);
+        int64_t t119 = f1541_sema_Program_subst(&(*p_c)->f_pg, ((struct S136_sema_Field*)((struct S135_sema_Variant*)(*p_c)->f_pg->f_variants.data + rt_idx(ix117, (*p_c)->f_pg->f_variants.len, "check.lxl:7553"))->f_fields.data + rt_idx(ix118, ((struct S135_sema_Variant*)(*p_c)->f_pg->f_variants.data + rt_idx(ix117, (*p_c)->f_pg->f_variants.len, "check.lxl:7553"))->f_fields.len, "check.lxl:7553"))->f_ty, &v_env_28);
         int64_t v_ft_120 = t119;
         int64_t ix121 = v_i_116;
-        int64_t t122 = f1862_check_Checker_constInit(p_c, *((int64_t*)v_args_88.data + rt_idx(ix121, v_args_88.len, "check.lxl:7551")), v_ft_120);
+        int64_t t122 = f1862_check_Checker_constInit(p_c, *((int64_t*)v_args_88.data + rt_idx(ix121, v_args_88.len, "check.lxl:7554")), v_ft_120);
         int64_t v_cc_123 = t122;
         int64_t ix124 = v_i_116;
-        lxl_str t125 = rt_str_concat(sl9540, *((lxl_str*)v_names_80.data + rt_idx(ix124, v_names_80.len, "check.lxl:7552")));
+        lxl_str t125 = rt_str_concat(sl9540, *((lxl_str*)v_names_80.data + rt_idx(ix124, v_names_80.len, "check.lxl:7555")));
         int64_t t126 = f1720_tmpl_Arena_desig(&(*p_c)->f_x, t125, v_cc_123);
         int64_t ap127 = t126;
         *(int64_t*)rt_arr_push(&v_its_114, 8ULL) = ap127;
@@ -146279,12 +146512,12 @@ static int64_t f1862_check_Checker_constInit(struct S113_check_Checker**p_c, int
         return r132;
       }
       int64_t ix133 = v_vr_78;
-      int64_t t134 = f1871_check_Checker_lit(p_c, ((struct S135_sema_Variant*)(*p_c)->f_pg->f_variants.data + rt_idx(ix133, (*p_c)->f_pg->f_variants.len, "check.lxl:7556"))->f_index);
+      int64_t t134 = f1871_check_Checker_lit(p_c, ((struct S135_sema_Variant*)(*p_c)->f_pg->f_variants.data + rt_idx(ix133, (*p_c)->f_pg->f_variants.len, "check.lxl:7559"))->f_index);
       int64_t t135 = f1720_tmpl_Arena_desig(&(*p_c)->f_x, sl9542, t134);
       int64_t v_tag_136 = t135;
       int64_t t137 = v_tag_136;
       int64_t ix138 = v_vr_78;
-      lxl_str t139 = rt_str_concat(sl9543, ((struct S135_sema_Variant*)(*p_c)->f_pg->f_variants.data + rt_idx(ix138, (*p_c)->f_pg->f_variants.len, "check.lxl:7557"))->f_name);
+      lxl_str t139 = rt_str_concat(sl9543, ((struct S135_sema_Variant*)(*p_c)->f_pg->f_variants.data + rt_idx(ix138, (*p_c)->f_pg->f_variants.len, "check.lxl:7560"))->f_name);
       int64_t t140 = f1528_tmpl_Arena_init(&(*p_c)->f_x, &v_its_114);
       int64_t t141 = f1720_tmpl_Arena_desig(&(*p_c)->f_x, t139, t140);
       lxl_arr a142 = rt_arr_new(2LL, 8ULL);
@@ -147573,26 +147806,26 @@ static struct S152_check_Ctx*f1901_check_newCtx(int64_t p_f, lxl_str p_label, in
 }
 static void f1803_check_Checker_checkFn(struct S113_check_Checker**p_c, int64_t p_f) {
   int64_t ix1 = p_f;
-  int64_t v_m_2 = ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix1, (*p_c)->f_pg->f_fns.len, "check.lxl:7415"))->f_mod;
+  int64_t v_m_2 = ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix1, (*p_c)->f_pg->f_fns.len, "check.lxl:7418"))->f_mod;
   int64_t t3 = p_f;
   lxl_str t4 = f1785_sema_Program_label((*p_c)->f_pg, p_f);
   int64_t ix5 = p_f;
-  int64_t t6 = ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix5, (*p_c)->f_pg->f_fns.len, "check.lxl:7416"))->f_ret;
+  int64_t t6 = ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix5, (*p_c)->f_pg->f_fns.len, "check.lxl:7419"))->f_ret;
   int64_t ix7 = p_f;
-  lxl_arr t8 = f1802_check_copyInts(&((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix7, (*p_c)->f_pg->f_fns.len, "check.lxl:7416"))->f_tps);
+  lxl_arr t8 = f1802_check_copyInts(&((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix7, (*p_c)->f_pg->f_fns.len, "check.lxl:7419"))->f_tps);
   f1856_check_Checker_startFn(p_c, t3, t4, t6, t8, v_m_2);
   rt_str_drop(t4);
   lxl_arr a9 = rt_arr_new(0LL, 8ULL);
   lxl_arr v_vs_10 = a9;
   int64_t ix11 = p_f;
-  lxl_str t12 = rt_str_dup(((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix11, (*p_c)->f_pg->f_fns.len, "check.lxl:7418"))->f_bparam);
+  lxl_str t12 = rt_str_dup(((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix11, (*p_c)->f_pg->f_fns.len, "check.lxl:7421"))->f_bparam);
   lxl_str v_bp_13 = t12;
   int64_t ix14 = p_f;
-  int64_t end15 = ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix14, (*p_c)->f_pg->f_fns.len, "check.lxl:7419"))->f_params.len;
+  int64_t end15 = ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix14, (*p_c)->f_pg->f_fns.len, "check.lxl:7422"))->f_params.len;
   for (int64_t v_i_16 = 0LL; v_i_16 < end15; v_i_16++) {
     int64_t ix17 = p_f;
     int64_t ix18 = v_i_16;
-    struct S119_sema_Param t19 = gl86_dup(*((struct S119_sema_Param*)((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix17, (*p_c)->f_pg->f_fns.len, "check.lxl:7420"))->f_params.data + rt_idx(ix18, ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix17, (*p_c)->f_pg->f_fns.len, "check.lxl:7420"))->f_params.len, "check.lxl:7420")));
+    struct S119_sema_Param t19 = gl86_dup(*((struct S119_sema_Param*)((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix17, (*p_c)->f_pg->f_fns.len, "check.lxl:7423"))->f_params.data + rt_idx(ix18, ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix17, (*p_c)->f_pg->f_fns.len, "check.lxl:7423"))->f_params.len, "check.lxl:7423")));
     struct S119_sema_Param v_p_20 = t19;
     lxl_str t21 = rt_str_concat(sl9331, v_p_20.f_name);
     int64_t t22 = f1902_check_Checker_newVar(p_c, v_p_20.f_name, t21, v_p_20.f_ty, v_p_20.f_isVar, 0LL, v_p_20.f_line);
@@ -147608,22 +147841,22 @@ static void f1803_check_Checker_checkFn(struct S113_check_Checker**p_c, int64_t 
     gl87_drop(v_p_20);
   }
   int64_t ix26 = p_f;
-  bool t27 = f1763_sema_Program_isBorrowClass(&(*p_c)->f_pg, ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix26, (*p_c)->f_pg->f_fns.len, "check.lxl:7426"))->f_ret);
+  bool t27 = f1763_sema_Program_isBorrowClass(&(*p_c)->f_pg, ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix26, (*p_c)->f_pg->f_fns.len, "check.lxl:7429"))->f_ret);
   bool c28 = t27;
   if (c28) {
     int64_t ix29 = p_f;
-    lxl_arr t30 = f1802_check_copyInts(&((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix29, (*p_c)->f_pg->f_fns.len, "check.lxl:7427"))->f_bsrc);
+    lxl_arr t30 = f1802_check_copyInts(&((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix29, (*p_c)->f_pg->f_fns.len, "check.lxl:7430"))->f_bsrc);
     lxl_arr v_bsrc_31 = t30;
     lxl_slice ap32 = rt_as_slice(&v_bsrc_31);
     for (int64_t i33 = 0LL; i33 < ap32.len; i33++) {
       int64_t v_i_34 = *((int64_t*)ap32.data + i33);
       int64_t ix35 = v_i_34;
-      int64_t v_pv_36 = *((int64_t*)v_vs_10.data + rt_idx(ix35, v_vs_10.len, "check.lxl:7429"));
+      int64_t v_pv_36 = *((int64_t*)v_vs_10.data + rt_idx(ix35, v_vs_10.len, "check.lxl:7432"));
       int64_t ix37 = v_pv_36;
       int64_t ifx38;
-      if (((struct S153_check_Var*)(*p_c)->f_vars.data + rt_idx(ix37, (*p_c)->f_vars.len, "check.lxl:7430"))->f_croot >= 0LL) {
+      if (((struct S153_check_Var*)(*p_c)->f_vars.data + rt_idx(ix37, (*p_c)->f_vars.len, "check.lxl:7433"))->f_croot >= 0LL) {
         int64_t ix39 = v_pv_36;
-        ifx38 = ((struct S153_check_Var*)(*p_c)->f_vars.data + rt_idx(ix39, (*p_c)->f_vars.len, "check.lxl:7430"))->f_croot;
+        ifx38 = ((struct S153_check_Var*)(*p_c)->f_vars.data + rt_idx(ix39, (*p_c)->f_vars.len, "check.lxl:7433"))->f_croot;
       } else {
         ifx38 = v_pv_36;
       }
@@ -147642,12 +147875,12 @@ static void f1803_check_Checker_checkFn(struct S113_check_Checker**p_c, int64_t 
   struct S154_check_Scope*ap46 = t45;
   *(struct S154_check_Scope**)rt_arr_push(&(*p_c)->f_cx->f_scopes, 8ULL) = ap46;
   int64_t ix47 = p_f;
-  int64_t v_line_48 = ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix47, (*p_c)->f_pg->f_fns.len, "check.lxl:7435"))->f_line;
+  int64_t v_line_48 = ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix47, (*p_c)->f_pg->f_fns.len, "check.lxl:7438"))->f_line;
   int64_t ix49 = p_f;
-  bool b50 = rt_str_eq(((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix49, (*p_c)->f_pg->f_fns.len, "check.lxl:7436"))->f_name, sl8911);
+  bool b50 = rt_str_eq(((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix49, (*p_c)->f_pg->f_fns.len, "check.lxl:7439"))->f_name, sl8911);
   if (b50) {
     int64_t ix51 = p_f;
-    b50 = (bool)(((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix51, (*p_c)->f_pg->f_fns.len, "check.lxl:7436"))->f_ownerKind == 0LL);
+    b50 = (bool)(((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix51, (*p_c)->f_pg->f_fns.len, "check.lxl:7439"))->f_ownerKind == 0LL);
   }
   bool b52 = b50;
   if (b52) {
@@ -147656,15 +147889,15 @@ static void f1803_check_Checker_checkFn(struct S113_check_Checker**p_c, int64_t 
   bool c53 = b52;
   if (c53) {
     int64_t ix54 = p_f;
-    bool b55 = (bool)(((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix54, (*p_c)->f_pg->f_fns.len, "check.lxl:7437"))->f_params.len > 0LL);
+    bool b55 = (bool)(((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix54, (*p_c)->f_pg->f_fns.len, "check.lxl:7440"))->f_params.len > 0LL);
     if (!b55) {
       int64_t ix56 = p_f;
-      b55 = (bool)(((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix56, (*p_c)->f_pg->f_fns.len, "check.lxl:7437"))->f_ret != 11LL);
+      b55 = (bool)(((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix56, (*p_c)->f_pg->f_fns.len, "check.lxl:7440"))->f_ret != 11LL);
     }
     bool b57 = b55;
     if (!b57) {
       int64_t ix58 = p_f;
-      b57 = (bool)(((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix58, (*p_c)->f_pg->f_fns.len, "check.lxl:7437"))->f_tps.len > 0LL);
+      b57 = (bool)(((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix58, (*p_c)->f_pg->f_fns.len, "check.lxl:7440"))->f_tps.len > 0LL);
     }
     bool c59 = b57;
     if (c59) {
@@ -147672,7 +147905,7 @@ static void f1803_check_Checker_checkFn(struct S113_check_Checker**p_c, int64_t 
     }
   }
   int64_t ix60 = p_f;
-  struct S141_syntax_Node*b61 = f1726_sema_Program_nd((*p_c)->f_pg, v_m_2, ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix60, (*p_c)->f_pg->f_fns.len, "check.lxl:7441"))->f_node);
+  struct S141_syntax_Node*b61 = f1726_sema_Program_nd((*p_c)->f_pg, v_m_2, ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix60, (*p_c)->f_pg->f_fns.len, "check.lxl:7444"))->f_node);
   f1904_check_Checker_block(p_c, b61->f_e, (bool)0LL, (bool)1LL);
   bool c62 = (*p_c)->f_pg->f_paramReport;
   if (c62) {
@@ -147681,7 +147914,7 @@ static void f1803_check_Checker_checkFn(struct S113_check_Checker**p_c, int64_t 
   bool c63 = (bool)!(*p_c)->f_cx->f_dead;
   if (c63) {
     int64_t ix64 = p_f;
-    int64_t v_ret_65 = ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix64, (*p_c)->f_pg->f_fns.len, "check.lxl:7444"))->f_ret;
+    int64_t v_ret_65 = ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix64, (*p_c)->f_pg->f_fns.len, "check.lxl:7447"))->f_ret;
     bool c66 = (bool)(v_ret_65 == 12LL);
     if (c66) {
       lxl_str t67 = rt_str_concat3((*p_c)->f_cx->f_label, sl9740, sl9741);
@@ -147712,8 +147945,8 @@ static void f1803_check_Checker_checkFn(struct S113_check_Checker**p_c, int64_t 
   int64_t ix78 = p_f;
   {
     struct S146_check_Tmpl*nw79 = t77;
-    gl89_drop(*((struct S146_check_Tmpl**)(*p_c)->f_tmpls.data + rt_idx(ix78, (*p_c)->f_tmpls.len, "check.lxl:7452")));
-    *((struct S146_check_Tmpl**)(*p_c)->f_tmpls.data + rt_idx(ix78, (*p_c)->f_tmpls.len, "check.lxl:7452")) = nw79;
+    gl89_drop(*((struct S146_check_Tmpl**)(*p_c)->f_tmpls.data + rt_idx(ix78, (*p_c)->f_tmpls.len, "check.lxl:7455")));
+    *((struct S146_check_Tmpl**)(*p_c)->f_tmpls.data + rt_idx(ix78, (*p_c)->f_tmpls.len, "check.lxl:7455")) = nw79;
   }
   gl7_drop(v_pvs_42);
   rt_str_drop(v_bp_13);
@@ -147908,32 +148141,32 @@ static bool f1907_check_Checker_inDrop(struct S113_check_Checker*p_c) {
 }
 static void f1905_check_Checker_reportParams(struct S113_check_Checker**p_c, int64_t p_f, lxl_arr*p_vs) {
   int64_t ix1 = p_f;
-  bool b2 = ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix1, (*p_c)->f_pg->f_fns.len, "check.lxl:7400"))->f_isExtern;
+  bool b2 = ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix1, (*p_c)->f_pg->f_fns.len, "check.lxl:7403"))->f_isExtern;
   if (!b2) {
     int64_t ix3 = p_f;
-    b2 = rt_str_eq(((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix3, (*p_c)->f_pg->f_fns.len, "check.lxl:7400"))->f_name, sl4256);
+    b2 = rt_str_eq(((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix3, (*p_c)->f_pg->f_fns.len, "check.lxl:7403"))->f_name, sl4256);
   }
   bool c4 = b2;
   if (c4) {
     return;
   }
   int64_t ix5 = p_f;
-  int64_t end6 = ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix5, (*p_c)->f_pg->f_fns.len, "check.lxl:7401"))->f_params.len;
+  int64_t end6 = ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix5, (*p_c)->f_pg->f_fns.len, "check.lxl:7404"))->f_params.len;
   for (int64_t v_i_7 = 0LL; v_i_7 < end6; v_i_7++) {
     int64_t ix8 = p_f;
     int64_t ix9 = v_i_7;
-    struct S119_sema_Param t10 = gl86_dup(*((struct S119_sema_Param*)((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix8, (*p_c)->f_pg->f_fns.len, "check.lxl:7402"))->f_params.data + rt_idx(ix9, ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix8, (*p_c)->f_pg->f_fns.len, "check.lxl:7402"))->f_params.len, "check.lxl:7402")));
+    struct S119_sema_Param t10 = gl86_dup(*((struct S119_sema_Param*)((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix8, (*p_c)->f_pg->f_fns.len, "check.lxl:7405"))->f_params.data + rt_idx(ix9, ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix8, (*p_c)->f_pg->f_fns.len, "check.lxl:7405"))->f_params.len, "check.lxl:7405")));
     struct S119_sema_Param v_p_11 = t10;
     int64_t ix12 = v_i_7;
-    int64_t v_v_13 = *((int64_t*)p_vs->data + rt_idx(ix12, p_vs->len, "check.lxl:7403"));
+    int64_t v_v_13 = *((int64_t*)p_vs->data + rt_idx(ix12, p_vs->len, "check.lxl:7406"));
     int64_t ix14 = v_v_13;
-    int64_t v_t_15 = ((struct S153_check_Var*)(*p_c)->f_vars.data + rt_idx(ix14, (*p_c)->f_vars.len, "check.lxl:7404"))->f_t;
+    int64_t v_t_15 = ((struct S153_check_Var*)(*p_c)->f_vars.data + rt_idx(ix14, (*p_c)->f_vars.len, "check.lxl:7407"))->f_t;
     int64_t t16 = f1623_sema_Program_tk((*p_c)->f_pg, v_t_15);
     int64_t v_k_17 = t16;
     bool b18 = v_p_11.f_isVar;
     if (!b18) {
       int64_t ix19 = v_v_13;
-      b18 = ((struct S153_check_Var*)(*p_c)->f_vars.data + rt_idx(ix19, (*p_c)->f_vars.len, "check.lxl:7406"))->f_taken;
+      b18 = ((struct S153_check_Var*)(*p_c)->f_vars.data + rt_idx(ix19, (*p_c)->f_vars.len, "check.lxl:7409"))->f_taken;
     }
     bool b20 = b18;
     if (!b20) {
@@ -147968,9 +148201,9 @@ static void f1905_check_Checker_reportParams(struct S113_check_Checker**p_c, int
       continue;
     }
     int64_t ix29 = p_f;
-    int64_t v_m_30 = ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix29, (*p_c)->f_pg->f_fns.len, "check.lxl:7408"))->f_mod;
+    int64_t v_m_30 = ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix29, (*p_c)->f_pg->f_fns.len, "check.lxl:7411"))->f_mod;
     int64_t ix31 = v_m_30;
-    lxl_str t32 = rt_str_concat(((struct S114_sema_Module*)(*p_c)->f_pg->f_mods.data + rt_idx(ix31, (*p_c)->f_pg->f_mods.len, "check.lxl:7409"))->f_fname, sl57);
+    lxl_str t32 = rt_str_concat(((struct S114_sema_Module*)(*p_c)->f_pg->f_mods.data + rt_idx(ix31, (*p_c)->f_pg->f_mods.len, "check.lxl:7412"))->f_fname, sl57);
     int64_t t33 = v_p_11.f_line;
     lxl_str t34 = f1785_sema_Program_label((*p_c)->f_pg, p_f);
     lxl_str t35 = f1883_check_Checker_tstr(*p_c, v_t_15);
@@ -157459,13 +157692,13 @@ static void f2074_check_Checker_parKernelArg(struct S113_check_Checker**p_c, int
   bool c13 = (bool)(p_v->f_caps >= 0LL);
   if (c13) {
     int64_t ix14 = p_v->f_caps;
-    lxl_slice ap15 = rt_as_slice((lxl_arr*)(*p_c)->f_capl.data + rt_idx(ix14, (*p_c)->f_capl.len, "check.lxl:6957"));
+    lxl_slice ap15 = rt_as_slice((lxl_arr*)(*p_c)->f_capl.data + rt_idx(ix14, (*p_c)->f_capl.len, "check.lxl:6960"));
     for (int64_t i16 = 0LL; i16 < ap15.len; i16++) {
       struct S165_check_Cap v_cp_17 = *((struct S165_check_Cap*)ap15.data + i16);
       bool c18 = v_cp_17.f_m;
       if (c18) {
         int64_t ix19 = v_cp_17.f_v;
-        lxl_str t20 = rt_str_concat(sl9951, ((struct S153_check_Var*)(*p_c)->f_vars.data + rt_idx(ix19, (*p_c)->f_vars.len, "check.lxl:6959"))->f_name);
+        lxl_str t20 = rt_str_concat(sl9951, ((struct S153_check_Var*)(*p_c)->f_vars.data + rt_idx(ix19, (*p_c)->f_vars.len, "check.lxl:6962"))->f_name);
         lxl_str t21 = rt_str_concat3(t20, sl9952, sl9953);
         f1859_check_Checker_err(*p_c, p_line, t21);
       }
@@ -157483,17 +157716,17 @@ static bool f2073_check_Checker_isParMap(struct S113_check_Checker*p_c, struct S
     return r3;
   }
   int64_t ix4 = p_sig->f_fd;
-  int64_t v_m_5 = ((struct S115_sema_FnDecl*)p_c->f_pg->f_fns.data + rt_idx(ix4, p_c->f_pg->f_fns.len, "check.lxl:6939"))->f_mod;
+  int64_t v_m_5 = ((struct S115_sema_FnDecl*)p_c->f_pg->f_fns.data + rt_idx(ix4, p_c->f_pg->f_fns.len, "check.lxl:6942"))->f_mod;
   int64_t ix6 = p_sig->f_fd;
-  bool b7 = rt_str_eq(((struct S115_sema_FnDecl*)p_c->f_pg->f_fns.data + rt_idx(ix6, p_c->f_pg->f_fns.len, "check.lxl:6940"))->f_name, sl9653);
+  bool b7 = rt_str_eq(((struct S115_sema_FnDecl*)p_c->f_pg->f_fns.data + rt_idx(ix6, p_c->f_pg->f_fns.len, "check.lxl:6943"))->f_name, sl9653);
   if (b7) {
     int64_t ix8 = v_m_5;
-    b7 = ((struct S114_sema_Module*)p_c->f_pg->f_mods.data + rt_idx(ix8, p_c->f_pg->f_mods.len, "check.lxl:6940"))->f_isLib;
+    b7 = ((struct S114_sema_Module*)p_c->f_pg->f_mods.data + rt_idx(ix8, p_c->f_pg->f_mods.len, "check.lxl:6943"))->f_isLib;
   }
   bool b9 = b7;
   if (b9) {
     int64_t ix10 = v_m_5;
-    b9 = rt_str_eq(((struct S114_sema_Module*)p_c->f_pg->f_mods.data + rt_idx(ix10, p_c->f_pg->f_mods.len, "check.lxl:6940"))->f_name, sl9652);
+    b9 = rt_str_eq(((struct S114_sema_Module*)p_c->f_pg->f_mods.data + rt_idx(ix10, p_c->f_pg->f_mods.len, "check.lxl:6943"))->f_name, sl9652);
   }
   bool r11 = b9;
   return r11;
@@ -159335,7 +159568,7 @@ static void f2053_check_Checker_forVecChunks(struct S113_check_Checker**p_c, int
   f1912_check_Checker_emit(p_c, t71);
   int64_t t72 = v_i64_70;
   int64_t t73 = v_lenExpr_64;
-  int64_t t74 = f2112_check_Checker_ll(p_c, rt_sub_int(v_lanes_7, 1LL, "check.lxl:7890"));
+  int64_t t74 = f2112_check_Checker_ll(p_c, rt_sub_int(v_lanes_7, 1LL, "check.lxl:7893"));
   int64_t t75 = f1518_tmpl_Arena_bin(&(*p_c)->f_x, sl65, t73, t74);
   int64_t t76 = f1649_tmpl_Arena_decl(&(*p_c)->f_x, t72, v_vend_68, t75);
   f1912_check_Checker_emit(p_c, t76);
@@ -159463,7 +159696,7 @@ static void f2053_check_Checker_forVecChunks(struct S113_check_Checker**p_c, int
     int64_t t147 = f1698_tmpl_Arena_sfor(&(*p_c)->f_x, t140, t141, t146);
     f1912_check_Checker_emit(p_c, t147);
   }
-  (*p_c)->f_cx->f_ind = rt_add_int((*p_c)->f_cx->f_ind, 1LL, "check.lxl:7930");
+  (*p_c)->f_cx->f_ind = rt_add_int((*p_c)->f_cx->f_ind, 1LL, "check.lxl:7933");
   lxl_str t148 = rt_str_concat3(sl9757, v_name_3, sl8879);
   lxl_str t149 = f1945_check_Checker_fresh(p_c, t148);
   lxl_str v_xn_150 = t149;
@@ -159493,7 +159726,7 @@ static void f2053_check_Checker_forVecChunks(struct S113_check_Checker**p_c, int
   int64_t v_x_162 = t161;
   f1954_check_Checker_declare(p_c, v_x_162);
   f2051_check_Checker_loopEnd(p_c, v_n_2.f_c, p_line);
-  (*p_c)->f_cx->f_ind = rt_sub_int((*p_c)->f_cx->f_ind, 1LL, "check.lxl:7940");
+  (*p_c)->f_cx->f_ind = rt_sub_int((*p_c)->f_cx->f_ind, 1LL, "check.lxl:7943");
   int64_t t163 = f1523_tmpl_Arena_send(&(*p_c)->f_x);
   f1912_check_Checker_emit(p_c, t163);
   rt_str_drop(v_xn_150);
@@ -161058,25 +161291,25 @@ static void f2123_check_Checker_globalOpenCheck(struct S113_check_Checker**p_c, 
   bool b2 = b1;
   if (!b2) {
     int64_t ix3 = p_p->f_gi;
-    b2 = ((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix3, (*p_c)->f_pg->f_globals.len, "check.lxl:7058"))->f_isOnce;
+    b2 = ((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix3, (*p_c)->f_pg->f_globals.len, "check.lxl:7061"))->f_isOnce;
   }
   bool c4 = b2;
   if (c4) {
     return;
   }
   int64_t ix5 = p_p->f_gi;
-  bool t6 = f1918_check_Checker_isCopy(p_c, ((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix5, (*p_c)->f_pg->f_globals.len, "check.lxl:7059"))->f_ty);
+  bool t6 = f1918_check_Checker_isCopy(p_c, ((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix5, (*p_c)->f_pg->f_globals.len, "check.lxl:7062"))->f_ty);
   bool c7 = t6;
   if (c7) {
     return;
   }
   int64_t ix8 = p_p->f_gi;
-  lxl_str t9 = rt_str_concat(((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix8, (*p_c)->f_pg->f_globals.len, "check.lxl:7060"))->f_cname, sl9378);
+  lxl_str t9 = rt_str_concat(((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix8, (*p_c)->f_pg->f_globals.len, "check.lxl:7063"))->f_cname, sl9378);
   int64_t t10 = f1865_check_Checker_nm(p_c, t9);
   int64_t v_open_11 = t10;
   rt_str_drop(t9);
   int64_t ix12 = p_p->f_gi;
-  lxl_str t13 = rt_str_concat(sl9679, ((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix12, (*p_c)->f_pg->f_globals.len, "check.lxl:7061"))->f_name);
+  lxl_str t13 = rt_str_concat(sl9679, ((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix12, (*p_c)->f_pg->f_globals.len, "check.lxl:7064"))->f_name);
   lxl_str t14 = rt_str_concat(t13, sl10000);
   lxl_str v_msg_15 = t14;
   rt_str_drop(t13);
@@ -162354,7 +162587,7 @@ static struct S155_check_Val f2152_check_Checker_xCall(struct S113_check_Checker
     bool b21 = b20;
     if (b21) {
       int64_t ix22 = (*p_c)->f_cx->f_mod;
-      b21 = ((struct S114_sema_Module*)(*p_c)->f_pg->f_mods.data + rt_idx(ix22, (*p_c)->f_pg->f_mods.len, "check.lxl:6791"))->f_isLib;
+      b21 = ((struct S114_sema_Module*)(*p_c)->f_pg->f_mods.data + rt_idx(ix22, (*p_c)->f_pg->f_mods.len, "check.lxl:6794"))->f_isLib;
     }
     bool b23 = b21;
     if (b23) {
@@ -162377,7 +162610,7 @@ static struct S155_check_Val f2152_check_Checker_xCall(struct S113_check_Checker
     bool b29 = b28;
     if (b29) {
       int64_t ix30 = (*p_c)->f_cx->f_mod;
-      b29 = ((struct S114_sema_Module*)(*p_c)->f_pg->f_mods.data + rt_idx(ix30, (*p_c)->f_pg->f_mods.len, "check.lxl:6794"))->f_isLib;
+      b29 = ((struct S114_sema_Module*)(*p_c)->f_pg->f_mods.data + rt_idx(ix30, (*p_c)->f_pg->f_mods.len, "check.lxl:6797"))->f_isLib;
     }
     bool b31 = b29;
     if (b31) {
@@ -162466,7 +162699,7 @@ static struct S155_check_Val f2152_check_Checker_xCall(struct S113_check_Checker
     bool b73 = b72;
     if (b73) {
       int64_t ix74 = v_og_71.f_di;
-      b73 = ((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix74, (*p_c)->f_pg->f_globals.len, "check.lxl:6813"))->f_isOnce;
+      b73 = ((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix74, (*p_c)->f_pg->f_globals.len, "check.lxl:6816"))->f_isOnce;
     }
     bool c75 = b73;
     if (c75) {
@@ -162870,7 +163103,7 @@ static struct S155_check_Val f2152_check_Checker_xCall(struct S113_check_Checker
     bool c241 = (bool)(v_st_236.f_k == 3LL);
     if (c241) {
       int64_t ix242 = v_st_236.f_m;
-      lxl_str t243 = rt_str_concat(((struct S114_sema_Module*)(*p_c)->f_pg->f_mods.data + rt_idx(ix242, (*p_c)->f_pg->f_mods.len, "check.lxl:6889"))->f_name, sl10073);
+      lxl_str t243 = rt_str_concat(((struct S114_sema_Module*)(*p_c)->f_pg->f_mods.data + rt_idx(ix242, (*p_c)->f_pg->f_mods.len, "check.lxl:6892"))->f_name, sl10073);
       f1859_check_Checker_err(*p_c, v_n_2.f_line, t243);
     }
     bool c244 = (bool)(v_st_236.f_dk == 4LL);
@@ -162903,7 +163136,7 @@ static struct S155_check_Val f2152_check_Checker_xCall(struct S113_check_Checker
     bool c257 = (bool)(v_st_236.f_dk == 0LL);
     if (c257) {
       int64_t ix258 = v_st_236.f_di;
-      bool c259 = (bool)(((struct S129_sema_TypeDecl*)(*p_c)->f_pg->f_types.data + rt_idx(ix258, (*p_c)->f_pg->f_types.len, "check.lxl:6900"))->f_form == 3LL);
+      bool c259 = (bool)(((struct S129_sema_TypeDecl*)(*p_c)->f_pg->f_types.data + rt_idx(ix258, (*p_c)->f_pg->f_types.len, "check.lxl:6903"))->f_form == 3LL);
       if (c259) {
         int64_t t260 = f1888_check_Checker_staticType(p_c, v_st_236, v_n_2.f_line);
         int64_t v_t_261 = t260;
@@ -162918,7 +163151,7 @@ static struct S155_check_Val f2152_check_Checker_xCall(struct S113_check_Checker
         }
       }
       int64_t ix266 = v_st_236.f_di;
-      lxl_str t267 = rt_str_dup(((struct S129_sema_TypeDecl*)(*p_c)->f_pg->f_types.data + rt_idx(ix266, (*p_c)->f_pg->f_types.len, "check.lxl:6904"))->f_name);
+      lxl_str t267 = rt_str_dup(((struct S129_sema_TypeDecl*)(*p_c)->f_pg->f_types.data + rt_idx(ix266, (*p_c)->f_pg->f_types.len, "check.lxl:6907"))->f_name);
       lxl_str v_dn_268 = t267;
       int64_t t269 = v_n_2.f_line;
       lxl_str t270 = rt_str_concat4(v_dn_268, sl10074, v_dn_268, sl10075);
@@ -163398,35 +163631,57 @@ static struct S155_check_Val f2174_check_Checker_convert(struct S113_check_Check
     gl82_drop(v_n_2);
     return r45;
   }
-  bool c46 = (bool)(v_s_21 == 6LL);
-  if (c46) {
-    lxl_str t47 = rt_str_concat(sl9129, v_d_24);
-    lxl_arr a48 = rt_arr_new(2LL, 8ULL);
-    *((int64_t*)a48.data + 0LL) = v_v_20.f_c;
-    *((int64_t*)a48.data + 1LL) = v_W_26;
-    int64_t t49 = f1559_tmpl_Arena_call(&(*p_c)->f_x, t47, &a48);
-    struct S155_check_Val t50 = f1897_check_rv(t49, p_t);
-    struct S155_check_Val r51 = t50;
-    gl7_drop(a48);
-    rt_str_drop(t47);
+  bool b46 = (bool)(p_t == 6LL);
+  if (b46) {
+    bool b47 = (bool)(v_s_21 == 4LL);
+    if (!b47) {
+      b47 = (bool)(v_s_21 == 2LL);
+    }
+    bool b48 = b47;
+    if (!b48) {
+      b48 = (bool)(v_s_21 == 3LL);
+    }
+    b46 = b48;
+  }
+  bool c49 = b46;
+  if (c49) {
+    int64_t t50 = f2025_check_Checker_ct(p_c, sl158);
+    int64_t t51 = f1653_tmpl_Arena_pcast(&(*p_c)->f_x, t50, v_v_20.f_c);
+    struct S155_check_Val t52 = f1897_check_rv(t51, p_t);
+    struct S155_check_Val r53 = t52;
     gl107_drop(v_v_20);
     gl82_drop(v_n_2);
-    return r51;
+    return r53;
   }
-  lxl_str t52 = rt_str_concat(sl9128, v_d_24);
-  int64_t t53 = f2025_check_Checker_ct(p_c, sl157);
-  int64_t t54 = f1530_tmpl_Arena_cast(&(*p_c)->f_x, t53, v_v_20.f_c);
-  lxl_arr a55 = rt_arr_new(2LL, 8ULL);
-  *((int64_t*)a55.data + 0LL) = t54;
-  *((int64_t*)a55.data + 1LL) = v_W_26;
-  int64_t t56 = f1559_tmpl_Arena_call(&(*p_c)->f_x, t52, &a55);
-  struct S155_check_Val t57 = f1897_check_rv(t56, p_t);
-  struct S155_check_Val r58 = t57;
-  gl7_drop(a55);
-  rt_str_drop(t52);
+  bool c54 = (bool)(v_s_21 == 6LL);
+  if (c54) {
+    lxl_str t55 = rt_str_concat(sl9129, v_d_24);
+    lxl_arr a56 = rt_arr_new(2LL, 8ULL);
+    *((int64_t*)a56.data + 0LL) = v_v_20.f_c;
+    *((int64_t*)a56.data + 1LL) = v_W_26;
+    int64_t t57 = f1559_tmpl_Arena_call(&(*p_c)->f_x, t55, &a56);
+    struct S155_check_Val t58 = f1897_check_rv(t57, p_t);
+    struct S155_check_Val r59 = t58;
+    gl7_drop(a56);
+    rt_str_drop(t55);
+    gl107_drop(v_v_20);
+    gl82_drop(v_n_2);
+    return r59;
+  }
+  lxl_str t60 = rt_str_concat(sl9128, v_d_24);
+  int64_t t61 = f2025_check_Checker_ct(p_c, sl157);
+  int64_t t62 = f1530_tmpl_Arena_cast(&(*p_c)->f_x, t61, v_v_20.f_c);
+  lxl_arr a63 = rt_arr_new(2LL, 8ULL);
+  *((int64_t*)a63.data + 0LL) = t62;
+  *((int64_t*)a63.data + 1LL) = v_W_26;
+  int64_t t64 = f1559_tmpl_Arena_call(&(*p_c)->f_x, t60, &a63);
+  struct S155_check_Val t65 = f1897_check_rv(t64, p_t);
+  struct S155_check_Val r66 = t65;
+  gl7_drop(a63);
+  rt_str_drop(t60);
   gl107_drop(v_v_20);
   gl82_drop(v_n_2);
-  return r58;
+  return r66;
 }
 static struct S155_check_Val f2173_check_Checker_callValue(struct S113_check_Checker**p_c, struct S155_check_Val p_fv0, int64_t p_e, int64_t p_exp) {
   int64_t t1 = f1623_sema_Program_tk((*p_c)->f_pg, p_fv0.f_t);
@@ -163945,10 +164200,10 @@ static struct S155_check_Val f2168_check_Checker_vecMethodCall(struct S113_check
     if (c10) {
       f1859_check_Checker_err(*p_c, p_line, sl10105);
     }
-    bool t11 = f2116_check_Checker_acts(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7759"))->f_n);
+    bool t11 = f2116_check_Checker_acts(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7762"))->f_n);
     bool b12 = t11;
     if (!b12) {
-      bool t13 = f2116_check_Checker_acts(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7759"))->f_n);
+      bool t13 = f2116_check_Checker_acts(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7762"))->f_n);
       b12 = t13;
     }
     bool c14 = b12;
@@ -163956,8 +164211,8 @@ static struct S155_check_Val f2168_check_Checker_vecMethodCall(struct S113_check
       struct S155_check_Val t15 = f2078_check_Checker_seq(p_c, v_v_8);
       v_v_8 = t15;
     }
-    int64_t t16 = ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7760"))->f_n;
-    int64_t t17 = f2179_check_Checker_vecAddr(p_c, t16, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7760"))->f_n, v_el_2, v_lanes_4, (bool)1LL, p_line);
+    int64_t t16 = ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7763"))->f_n;
+    int64_t t17 = f2179_check_Checker_vecAddr(p_c, t16, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7763"))->f_n, v_el_2, v_lanes_4, (bool)1LL, p_line);
     int64_t v_ptr_18 = t17;
     lxl_str t19 = rt_str_concat(sl10106, v_suf_6);
     lxl_arr a20 = rt_arr_new(2LL, 8ULL);
@@ -163979,10 +164234,10 @@ static struct S155_check_Val f2168_check_Checker_vecMethodCall(struct S113_check
     if (c25) {
       f1859_check_Checker_err(*p_c, p_line, sl10108);
     }
-    bool t26 = f2116_check_Checker_acts(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7766"))->f_n);
+    bool t26 = f2116_check_Checker_acts(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7769"))->f_n);
     bool b27 = t26;
     if (!b27) {
-      bool t28 = f2116_check_Checker_acts(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7766"))->f_n);
+      bool t28 = f2116_check_Checker_acts(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7769"))->f_n);
       b27 = t28;
     }
     bool c29 = b27;
@@ -163990,8 +164245,8 @@ static struct S155_check_Val f2168_check_Checker_vecMethodCall(struct S113_check
       struct S155_check_Val t30 = f2078_check_Checker_seq(p_c, v_v_8);
       v_v_8 = t30;
     }
-    int64_t t31 = ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7767"))->f_n;
-    struct S172_check_VecPartAddr t32 = f2180_check_Checker_vecPartialAddr(p_c, t31, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7767"))->f_n, v_el_2, v_lanes_4, (bool)1LL, p_line);
+    int64_t t31 = ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7770"))->f_n;
+    struct S172_check_VecPartAddr t32 = f2180_check_Checker_vecPartialAddr(p_c, t31, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7770"))->f_n, v_el_2, v_lanes_4, (bool)1LL, p_line);
     struct S172_check_VecPartAddr v_pa_33 = t32;
     lxl_str t34 = rt_str_concat(sl10109, v_suf_6);
     lxl_arr a35 = rt_arr_new(3LL, 8ULL);
@@ -164073,9 +164328,9 @@ static struct S155_check_Val f2168_check_Checker_vecMethodCall(struct S113_check
       lxl_str t63 = rt_str_concat(p_name, sl10118);
       f1859_check_Checker_err(*p_c, p_line, t63);
     }
-    struct S155_check_Val t64 = f2049_check_Checker_before1(p_c, v_v_8, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7785"))->f_n);
+    struct S155_check_Val t64 = f2049_check_Checker_before1(p_c, v_v_8, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7788"))->f_n);
     v_v_8 = t64;
-    struct S155_check_Val t65 = f1925_check_Checker_expr(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7786"))->f_n, p_base);
+    struct S155_check_Val t65 = f1925_check_Checker_expr(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7789"))->f_n, p_base);
     struct S155_check_Val t66 = f1941_check_Checker_rd(p_c, t65);
     struct S155_check_Val v_b_67 = t66;
     bool c68 = (bool)(v_b_67.f_t != p_base);
@@ -164113,10 +164368,10 @@ static struct S155_check_Val f2168_check_Checker_vecMethodCall(struct S113_check
     if (c83) {
       f1859_check_Checker_err(*p_c, p_line, sl10123);
     }
-    bool t84 = f2116_check_Checker_acts(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7794"))->f_n);
+    bool t84 = f2116_check_Checker_acts(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7797"))->f_n);
     bool b85 = t84;
     if (!b85) {
-      bool t86 = f2116_check_Checker_acts(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7794"))->f_n);
+      bool t86 = f2116_check_Checker_acts(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7797"))->f_n);
       b85 = t86;
     }
     bool c87 = b85;
@@ -164124,7 +164379,7 @@ static struct S155_check_Val f2168_check_Checker_vecMethodCall(struct S113_check
       struct S155_check_Val t88 = f2078_check_Checker_seq(p_c, v_v_8);
       v_v_8 = t88;
     }
-    struct S155_check_Val t89 = f1925_check_Checker_expr(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7795"))->f_n, p_base);
+    struct S155_check_Val t89 = f1925_check_Checker_expr(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7798"))->f_n, p_base);
     struct S155_check_Val t90 = f1941_check_Checker_rd(p_c, t89);
     struct S155_check_Val v_b_91 = t90;
     bool c92 = (bool)(v_b_91.f_t != p_base);
@@ -164136,9 +164391,9 @@ static struct S155_check_Val f2168_check_Checker_vecMethodCall(struct S113_check
       lxl_str t97 = rt_str_concat4(t94, t95, sl9782, t96);
       f1859_check_Checker_err(*p_c, t93, t97);
     }
-    struct S155_check_Val t98 = f2049_check_Checker_before1(p_c, v_b_91, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7797"))->f_n);
+    struct S155_check_Val t98 = f2049_check_Checker_before1(p_c, v_b_91, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7800"))->f_n);
     v_b_91 = t98;
-    struct S155_check_Val t99 = f1925_check_Checker_expr(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7798"))->f_n, p_base);
+    struct S155_check_Val t99 = f1925_check_Checker_expr(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7801"))->f_n, p_base);
     struct S155_check_Val t100 = f1941_check_Checker_rd(p_c, t99);
     struct S155_check_Val v_cc_101 = t100;
     bool c102 = (bool)(v_cc_101.f_t != p_base);
@@ -164203,10 +164458,10 @@ static struct S155_check_Val f2168_check_Checker_vecMethodCall(struct S113_check
     if (c127) {
       f1859_check_Checker_err(*p_c, p_line, sl10131);
     }
-    bool t128 = f2116_check_Checker_acts(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7811"))->f_n);
+    bool t128 = f2116_check_Checker_acts(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7814"))->f_n);
     bool b129 = t128;
     if (!b129) {
-      bool t130 = f2116_check_Checker_acts(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7811"))->f_n);
+      bool t130 = f2116_check_Checker_acts(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7814"))->f_n);
       b129 = t130;
     }
     bool c131 = b129;
@@ -164214,7 +164469,7 @@ static struct S155_check_Val f2168_check_Checker_vecMethodCall(struct S113_check
       struct S155_check_Val t132 = f2078_check_Checker_seq(p_c, v_v_8);
       v_v_8 = t132;
     }
-    struct S155_check_Val t133 = f1925_check_Checker_expr(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7812"))->f_n, -1LL);
+    struct S155_check_Val t133 = f1925_check_Checker_expr(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7815"))->f_n, -1LL);
     struct S155_check_Val t134 = f1941_check_Checker_rd(p_c, t133);
     struct S155_check_Val v_a_135 = t134;
     int64_t t136 = f1623_sema_Program_tk((*p_c)->f_pg, v_a_135.f_t);
@@ -164232,9 +164487,9 @@ static struct S155_check_Val f2168_check_Checker_vecMethodCall(struct S113_check
       lxl_str t144 = rt_str_concat4(t141, t142, sl9782, t143);
       f1859_check_Checker_err(*p_c, t140, t144);
     }
-    struct S155_check_Val t145 = f2049_check_Checker_before1(p_c, v_a_135, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7816"))->f_n);
+    struct S155_check_Val t145 = f2049_check_Checker_before1(p_c, v_a_135, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7819"))->f_n);
     v_a_135 = t145;
-    struct S155_check_Val t146 = f1925_check_Checker_expr(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7817"))->f_n, v_a_135.f_t);
+    struct S155_check_Val t146 = f1925_check_Checker_expr(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7820"))->f_n, v_a_135.f_t);
     struct S155_check_Val t147 = f1941_check_Checker_rd(p_c, t146);
     struct S155_check_Val v_b_148 = t147;
     bool c149 = (bool)(v_b_148.f_t != v_a_135.f_t);
@@ -164346,9 +164601,9 @@ static struct S155_check_Val f2168_check_Checker_vecMethodCall(struct S113_check
     if (c196) {
       f1859_check_Checker_err(*p_c, p_line, sl10145);
     }
-    struct S155_check_Val t197 = f2049_check_Checker_before1(p_c, v_v_8, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7837"))->f_n);
+    struct S155_check_Val t197 = f2049_check_Checker_before1(p_c, v_v_8, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7840"))->f_n);
     v_v_8 = t197;
-    struct S155_check_Val t198 = f1925_check_Checker_expr(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7838"))->f_n, p_base);
+    struct S155_check_Val t198 = f1925_check_Checker_expr(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7841"))->f_n, p_base);
     struct S155_check_Val t199 = f1941_check_Checker_rd(p_c, t198);
     struct S155_check_Val v_idx_200 = t199;
     bool c201 = (bool)(v_idx_200.f_t != p_base);
@@ -164377,9 +164632,9 @@ static struct S155_check_Val f2168_check_Checker_vecMethodCall(struct S113_check
     if (c211) {
       f1859_check_Checker_err(*p_c, p_line, sl10148);
     }
-    struct S155_check_Val t212 = f2049_check_Checker_before1(p_c, v_v_8, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7844"))->f_n);
+    struct S155_check_Val t212 = f2049_check_Checker_before1(p_c, v_v_8, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7847"))->f_n);
     v_v_8 = t212;
-    int64_t t213 = f2181_check_Checker_intIndex(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7845"))->f_n);
+    int64_t t213 = f2181_check_Checker_intIndex(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7848"))->f_n);
     int64_t v_kv_214 = t213;
     int64_t t215 = v_kv_214;
     int64_t t216 = f2112_check_Checker_ll(p_c, v_lanes_4);
@@ -164782,7 +165037,7 @@ static int64_t f2179_check_Checker_vecAddr(struct S113_check_Checker**p_c, int64
   int64_t t84 = f2112_check_Checker_ll(p_c, p_lanes);
   int64_t t85 = f1518_tmpl_Arena_bin(&(*p_c)->f_x, sl47, t83, t84);
   int64_t t86 = v_vne_80;
-  int64_t t87 = f2112_check_Checker_ll(p_c, rt_sub_int(p_lanes, 1LL, "check.lxl:7627"));
+  int64_t t87 = f2112_check_Checker_ll(p_c, rt_sub_int(p_lanes, 1LL, "check.lxl:7630"));
   int64_t t88 = f1518_tmpl_Arena_bin(&(*p_c)->f_x, sl65, t86, t87);
   int64_t t89 = f2112_check_Checker_ll(p_c, 0LL);
   int64_t t90 = f1664_tmpl_Arena_cond(&(*p_c)->f_x, t85, t88, t89);
@@ -164816,8 +165071,8 @@ static void f2167_check_Checker_implicitWhere(struct S113_check_Checker**p_c, st
   bool b3 = b2;
   if (!b3) {
     int64_t ix4 = p_sig->f_fd;
-    int64_t ix5 = ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix4, (*p_c)->f_pg->f_fns.len, "check.lxl:6759"))->f_mod;
-    b3 = (bool)!((struct S114_sema_Module*)(*p_c)->f_pg->f_mods.data + rt_idx(ix5, (*p_c)->f_pg->f_mods.len, "check.lxl:6759"))->f_isLib;
+    int64_t ix5 = ((struct S115_sema_FnDecl*)(*p_c)->f_pg->f_fns.data + rt_idx(ix4, (*p_c)->f_pg->f_fns.len, "check.lxl:6762"))->f_mod;
+    b3 = (bool)!((struct S114_sema_Module*)(*p_c)->f_pg->f_mods.data + rt_idx(ix5, (*p_c)->f_pg->f_mods.len, "check.lxl:6762"))->f_isLib;
   }
   bool c6 = b3;
   if (c6) {
@@ -164829,8 +165084,8 @@ static void f2167_check_Checker_implicitWhere(struct S113_check_Checker**p_c, st
   if (c10) {
     return;
   }
-  int64_t ix11 = rt_sub_int(v_np_7, 1LL, "check.lxl:6763");
-  int64_t v_pt_12 = *((int64_t*)p_sig->f_params.data + rt_idx(ix11, p_sig->f_params.len, "check.lxl:6763"));
+  int64_t ix11 = rt_sub_int(v_np_7, 1LL, "check.lxl:6766");
+  int64_t v_pt_12 = *((int64_t*)p_sig->f_params.data + rt_idx(ix11, p_sig->f_params.len, "check.lxl:6766"));
   int64_t t13 = f1623_sema_Program_tk((*p_c)->f_pg, v_pt_12);
   bool b14 = (bool)(t13 != 6LL);
   if (!b14) {
@@ -164839,17 +165094,17 @@ static void f2167_check_Checker_implicitWhere(struct S113_check_Checker**p_c, st
   }
   bool b16 = b14;
   if (!b16) {
-    b16 = (bool)(rt_add_int(p_args->len, v_nr_9, "check.lxl:6764") == v_np_7);
+    b16 = (bool)(rt_add_int(p_args->len, v_nr_9, "check.lxl:6767") == v_np_7);
   }
   bool c17 = b16;
   if (c17) {
     return;
   }
-  int64_t t18 = rt_add_int(p_args->len, v_nr_9, "check.lxl:6765");
-  bool c19 = (bool)(t18 != rt_sub_int(v_np_7, 1LL, "check.lxl:6765"));
+  int64_t t18 = rt_add_int(p_args->len, v_nr_9, "check.lxl:6768");
+  bool c19 = (bool)(t18 != rt_sub_int(v_np_7, 1LL, "check.lxl:6768"));
   if (c19) {
     int64_t t20 = p_line;
-    int64_t t21 = rt_sub_int(rt_sub_int(v_np_7, 1LL, "check.lxl:6766"), v_nr_9, "check.lxl:6766");
+    int64_t t21 = rt_sub_int(rt_sub_int(v_np_7, 1LL, "check.lxl:6769"), v_nr_9, "check.lxl:6769");
     int64_t t22 = p_args->len;
     lxl_str t23 = rt_str_concat5(p_sig->f_label, sl9579, (lxl_str){.p = (char*)t21, .len = 2U, .cap = 1U}, sl10158, (lxl_str){.p = (char*)t22, .len = 2U, .cap = 1U});
     f1859_check_Checker_err(*p_c, t20, t23);
@@ -165037,7 +165292,7 @@ static struct S155_check_Val f2165_check_Checker_vecStaticCall(struct S113_check
       lxl_str t21 = rt_str_concat(t20, sl10164);
       f1859_check_Checker_err(*p_c, t19, t21);
     }
-    struct S155_check_Val t22 = f1925_check_Checker_expr(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7698"))->f_n, v_el_2);
+    struct S155_check_Val t22 = f1925_check_Checker_expr(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7701"))->f_n, v_el_2);
     struct S155_check_Val t23 = f1941_check_Checker_rd(p_c, t22);
     struct S155_check_Val v_xv_24 = t23;
     bool c25 = (bool)(v_xv_24.f_t != v_el_2);
@@ -165070,8 +165325,8 @@ static struct S155_check_Val f2165_check_Checker_vecStaticCall(struct S113_check
       lxl_str t40 = rt_str_concat(t39, sl10167);
       f1859_check_Checker_err(*p_c, t38, t40);
     }
-    int64_t t41 = ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7704"))->f_n;
-    int64_t t42 = f2179_check_Checker_vecAddr(p_c, t41, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7704"))->f_n, v_el_2, v_lanes_4, (bool)0LL, p_line);
+    int64_t t41 = ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7707"))->f_n;
+    int64_t t42 = f2179_check_Checker_vecAddr(p_c, t41, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7707"))->f_n, v_el_2, v_lanes_4, (bool)0LL, p_line);
     int64_t v_ptr_43 = t42;
     lxl_str t44 = rt_str_concat(sl9976, v_suf_6);
     lxl_arr a45 = rt_arr_new(1LL, 8ULL);
@@ -165101,8 +165356,8 @@ static struct S155_check_Val f2165_check_Checker_vecStaticCall(struct S113_check
       lxl_str t55 = rt_str_concat(t54, sl10170);
       f1859_check_Checker_err(*p_c, t53, t55);
     }
-    int64_t t56 = ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7710"))->f_n;
-    int64_t t57 = f2179_check_Checker_vecAddr(p_c, t56, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7710"))->f_n, 4LL, v_lanes_4, (bool)0LL, p_line);
+    int64_t t56 = ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7713"))->f_n;
+    int64_t t57 = f2179_check_Checker_vecAddr(p_c, t56, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7713"))->f_n, 4LL, v_lanes_4, (bool)0LL, p_line);
     int64_t v_ptr_58 = t57;
     lxl_str t59 = rt_str_concat(sl10171, v_suf_6);
     lxl_arr a60 = rt_arr_new(1LL, 8ULL);
@@ -165137,9 +165392,9 @@ static struct S155_check_Val f2165_check_Checker_vecStaticCall(struct S113_check
       lxl_str t72 = rt_str_concat4(t71, sl59, p_name, sl10175);
       f1859_check_Checker_err(*p_c, t70, t72);
     }
-    int64_t t73 = ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7716"))->f_n;
-    int64_t t74 = ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7716"))->f_n;
-    int64_t t75 = f2179_check_Checker_vecAddr(p_c, t73, t74, 4LL, rt_mul_int(v_lanes_4, 2LL, "check.lxl:7716"), (bool)0LL, p_line);
+    int64_t t73 = ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7719"))->f_n;
+    int64_t t74 = ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7719"))->f_n;
+    int64_t t75 = f2179_check_Checker_vecAddr(p_c, t73, t74, 4LL, rt_mul_int(v_lanes_4, 2LL, "check.lxl:7719"), (bool)0LL, p_line);
     int64_t v_ptr_76 = t75;
     lxl_str t78 = rt_str_eq(p_name, sl10172) ? sl10176 : sl10177;
     lxl_str v_op_79 = t78;
@@ -165173,9 +165428,9 @@ static struct S155_check_Val f2165_check_Checker_vecStaticCall(struct S113_check
       lxl_str t92 = rt_str_concat4(t91, sl59, p_name, sl10175);
       f1859_check_Checker_err(*p_c, t90, t92);
     }
-    int64_t t93 = ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7723"))->f_n;
-    int64_t t94 = ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7723"))->f_n;
-    int64_t t95 = f2179_check_Checker_vecAddr(p_c, t93, t94, 4LL, rt_mul_int(v_lanes_4, 4LL, "check.lxl:7723"), (bool)0LL, p_line);
+    int64_t t93 = ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7726"))->f_n;
+    int64_t t94 = ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7726"))->f_n;
+    int64_t t95 = f2179_check_Checker_vecAddr(p_c, t93, t94, 4LL, rt_mul_int(v_lanes_4, 4LL, "check.lxl:7726"), (bool)0LL, p_line);
     int64_t v_ptr_96 = t95;
     lxl_str t98 = rt_str_eq(p_name, sl10178) ? sl10181 : sl10182;
     lxl_str v_op_99 = t98;
@@ -165200,10 +165455,10 @@ static struct S155_check_Val f2165_check_Checker_vecStaticCall(struct S113_check
       lxl_str t109 = rt_str_concat(t108, sl10184);
       f1859_check_Checker_err(*p_c, t107, t109);
     }
-    int64_t t110 = ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7729"))->f_n;
-    struct S172_check_VecPartAddr t111 = f2180_check_Checker_vecPartialAddr(p_c, t110, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7729"))->f_n, v_el_2, v_lanes_4, (bool)0LL, p_line);
+    int64_t t110 = ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7732"))->f_n;
+    struct S172_check_VecPartAddr t111 = f2180_check_Checker_vecPartialAddr(p_c, t110, ((struct S151_check_Arg*)p_args->data + rt_idx(1LL, p_args->len, "check.lxl:7732"))->f_n, v_el_2, v_lanes_4, (bool)0LL, p_line);
     struct S172_check_VecPartAddr v_pa_112 = t111;
-    struct S155_check_Val t113 = f1925_check_Checker_expr(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(2LL, p_args->len, "check.lxl:7730"))->f_n, v_el_2);
+    struct S155_check_Val t113 = f1925_check_Checker_expr(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(2LL, p_args->len, "check.lxl:7733"))->f_n, v_el_2);
     struct S155_check_Val t114 = f1941_check_Checker_rd(p_c, t113);
     struct S155_check_Val v_fv_115 = t114;
     bool c116 = (bool)(v_fv_115.f_t != v_el_2);
@@ -165238,7 +165493,7 @@ static struct S155_check_Val f2165_check_Checker_vecStaticCall(struct S113_check
       lxl_str t131 = rt_str_concat(t130, sl10188);
       f1859_check_Checker_err(*p_c, t129, t131);
     }
-    int64_t t132 = f2181_check_Checker_intIndex(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7736"))->f_n);
+    int64_t t132 = f2181_check_Checker_intIndex(p_c, ((struct S151_check_Arg*)p_args->data + rt_idx(0LL, p_args->len, "check.lxl:7739"))->f_n);
     int64_t v_nv_133 = t132;
     lxl_str t134 = f1945_check_Checker_fresh(p_c, sl10189);
     lxl_str v_vt_135 = t134;
@@ -165552,17 +165807,17 @@ static struct S155_check_Val f2162_check_Checker_globalWith(struct S113_check_Ch
   int64_t t3 = f2085_check_Checker_W(p_c, v_n_2.f_line);
   int64_t v_W_4 = t3;
   int64_t ix5 = p_g;
-  lxl_str t6 = rt_str_dup(((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix5, (*p_c)->f_pg->f_globals.len, "check.lxl:7070"))->f_name);
+  lxl_str t6 = rt_str_dup(((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix5, (*p_c)->f_pg->f_globals.len, "check.lxl:7073"))->f_name);
   lxl_str v_gname_7 = t6;
   int64_t ix8 = p_g;
-  int64_t v_gt_9 = ((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix8, (*p_c)->f_pg->f_globals.len, "check.lxl:7071"))->f_ty;
+  int64_t v_gt_9 = ((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix8, (*p_c)->f_pg->f_globals.len, "check.lxl:7074"))->f_ty;
   int64_t t10 = f1879_check_Checker_count(*p_c, v_n_2.f_b);
   bool c11 = (bool)(t10 != 1LL);
   if (c11) {
     f1859_check_Checker_err(*p_c, v_n_2.f_line, sl10195);
   }
   int64_t ix12 = p_g;
-  lxl_str t13 = rt_str_concat(((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix12, (*p_c)->f_pg->f_globals.len, "check.lxl:7073"))->f_cname, sl9378);
+  lxl_str t13 = rt_str_concat(((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix12, (*p_c)->f_pg->f_globals.len, "check.lxl:7076"))->f_cname, sl9378);
   int64_t t14 = f1865_check_Checker_nm(p_c, t13);
   int64_t v_open_15 = t14;
   rt_str_drop(t13);
@@ -165639,13 +165894,13 @@ static struct S155_check_Val f2161_check_Checker_onceCall(struct S113_check_Chec
   int64_t t3 = f2085_check_Checker_W(p_c, v_n_2.f_line);
   int64_t v_W_4 = t3;
   int64_t ix5 = p_g;
-  lxl_str t6 = rt_str_dup(((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix5, (*p_c)->f_pg->f_globals.len, "check.lxl:7003"))->f_name);
+  lxl_str t6 = rt_str_dup(((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix5, (*p_c)->f_pg->f_globals.len, "check.lxl:7006"))->f_name);
   lxl_str v_gname_7 = t6;
   int64_t ix8 = p_g;
-  lxl_str t9 = rt_str_dup(((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix8, (*p_c)->f_pg->f_globals.len, "check.lxl:7004"))->f_cname);
+  lxl_str t9 = rt_str_dup(((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix8, (*p_c)->f_pg->f_globals.len, "check.lxl:7007"))->f_cname);
   lxl_str v_cn_10 = t9;
   int64_t ix11 = p_g;
-  int64_t v_gt_12 = ((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix11, (*p_c)->f_pg->f_globals.len, "check.lxl:7005"))->f_ty;
+  int64_t v_gt_12 = ((struct S122_sema_Global*)(*p_c)->f_pg->f_globals.data + rt_idx(ix11, (*p_c)->f_pg->f_globals.len, "check.lxl:7008"))->f_ty;
   lxl_str t13 = rt_str_concat(sl10199, v_gname_7);
   lxl_str v_msg_14 = t13;
   lxl_str t15 = rt_str_concat(v_cn_10, sl9380);
@@ -165688,7 +165943,7 @@ static struct S155_check_Val f2161_check_Checker_onceCall(struct S113_check_Chec
     int64_t t33 = f1518_tmpl_Arena_bin(&(*p_c)->f_x, sl45, t31, t32);
     int64_t t34 = f1519_tmpl_Arena_sif(&(*p_c)->f_x, t33);
     f1912_check_Checker_emit(p_c, t34);
-    (*p_c)->f_cx->f_ind = rt_add_int((*p_c)->f_cx->f_ind, 1LL, "check.lxl:7018");
+    (*p_c)->f_cx->f_ind = rt_add_int((*p_c)->f_cx->f_ind, 1LL, "check.lxl:7021");
     int64_t t35 = v_setn_17;
     int64_t t36 = f1871_check_Checker_lit(p_c, 2LL);
     int64_t t37 = f1518_tmpl_Arena_bin(&(*p_c)->f_x, sl44, t35, t36);
@@ -165732,13 +165987,13 @@ static struct S155_check_Val f2161_check_Checker_onceCall(struct S113_check_Chec
     int64_t t64 = f1518_tmpl_Arena_bin(&(*p_c)->f_x, sl44, t62, t63);
     int64_t t65 = f1519_tmpl_Arena_sif(&(*p_c)->f_x, t64);
     f1912_check_Checker_emit(p_c, t65);
-    (*p_c)->f_cx->f_ind = rt_add_int((*p_c)->f_cx->f_ind, 1LL, "check.lxl:7029");
+    (*p_c)->f_cx->f_ind = rt_add_int((*p_c)->f_cx->f_ind, 1LL, "check.lxl:7032");
     int64_t t66 = f1865_check_Checker_nm(p_c, v_tn_56);
     f1915_check_Checker_dropc(p_c, t66, v_gt_12);
-    (*p_c)->f_cx->f_ind = rt_sub_int((*p_c)->f_cx->f_ind, 1LL, "check.lxl:7031");
+    (*p_c)->f_cx->f_ind = rt_sub_int((*p_c)->f_cx->f_ind, 1LL, "check.lxl:7034");
     int64_t t67 = f1689_tmpl_Arena_selse(&(*p_c)->f_x);
     f1912_check_Checker_emit(p_c, t67);
-    (*p_c)->f_cx->f_ind = rt_add_int((*p_c)->f_cx->f_ind, 1LL, "check.lxl:7033");
+    (*p_c)->f_cx->f_ind = rt_add_int((*p_c)->f_cx->f_ind, 1LL, "check.lxl:7036");
     int64_t t68 = f1865_check_Checker_nm(p_c, v_cn_10);
     int64_t t69 = f1865_check_Checker_nm(p_c, v_tn_56);
     int64_t t70 = f1520_tmpl_Arena_asg(&(*p_c)->f_x, t68, t69);
@@ -165753,10 +166008,10 @@ static struct S155_check_Val f2161_check_Checker_onceCall(struct S113_check_Chec
     int64_t t77 = f1699_tmpl_Arena_seq(&(*p_c)->f_x, &a76);
     f1912_check_Checker_emit(p_c, t77);
     gl7_drop(a76);
-    (*p_c)->f_cx->f_ind = rt_sub_int((*p_c)->f_cx->f_ind, 1LL, "check.lxl:7035");
+    (*p_c)->f_cx->f_ind = rt_sub_int((*p_c)->f_cx->f_ind, 1LL, "check.lxl:7038");
     int64_t t78 = f1523_tmpl_Arena_send(&(*p_c)->f_x);
     f1912_check_Checker_emit(p_c, t78);
-    (*p_c)->f_cx->f_ind = rt_sub_int((*p_c)->f_cx->f_ind, 1LL, "check.lxl:7037");
+    (*p_c)->f_cx->f_ind = rt_sub_int((*p_c)->f_cx->f_ind, 1LL, "check.lxl:7040");
     int64_t t79 = f1523_tmpl_Arena_send(&(*p_c)->f_x);
     f1912_check_Checker_emit(p_c, t79);
     int64_t t80 = v_gt_12;
@@ -166226,11 +166481,11 @@ static struct S167_check_Sig*f2159_check_Checker_intrSig(struct S113_check_Check
   }
   lxl_slice t81 = k5_check_INTR_NAMES;
   int64_t ix82 = p_i;
-  struct S167_check_Sig*t83 = f2104_check_newSig(*((lxl_str*)t81.data + rt_idx(ix82, t81.len, "check.lxl:6750")), 7LL, v_ps_4, v_ret_5);
+  struct S167_check_Sig*t83 = f2104_check_newSig(*((lxl_str*)t81.data + rt_idx(ix82, t81.len, "check.lxl:6753")), 7LL, v_ps_4, v_ret_5);
   struct S167_check_Sig*v_s_84 = t83;
   lxl_slice t85 = k5_check_INTR_C;
   int64_t ix86 = p_i;
-  int64_t t87 = f1865_check_Checker_nm(p_c, *((lxl_str*)t85.data + rt_idx(ix86, t85.len, "check.lxl:6751")));
+  int64_t t87 = f1865_check_Checker_nm(p_c, *((lxl_str*)t85.data + rt_idx(ix86, t85.len, "check.lxl:6754")));
   v_s_84->f_c = t87;
   bool b88 = (bool)(p_i <= 1LL);
   if (!b88) {
@@ -166249,7 +166504,7 @@ static int64_t f2158_check_intrinsic(lxl_str p_name) {
   for (int64_t v_i_2 = 0LL; v_i_2 < end1; v_i_2++) {
     lxl_slice t3 = k5_check_INTR_NAMES;
     int64_t ix4 = v_i_2;
-    bool c5 = rt_str_eq(*((lxl_str*)t3.data + rt_idx(ix4, t3.len, "check.lxl:6710")), p_name);
+    bool c5 = rt_str_eq(*((lxl_str*)t3.data + rt_idx(ix4, t3.len, "check.lxl:6713")), p_name);
     if (c5) {
       int64_t r6 = v_i_2;
       return r6;
@@ -166282,7 +166537,7 @@ static struct S155_check_Val f2157_check_Checker_rawRef(struct S113_check_Checke
       f1859_check_Checker_err(*p_c, v_line_2, sl10210);
     }
     int64_t ix12 = v_vi_10;
-    int64_t t13 = f1623_sema_Program_tk((*p_c)->f_pg, ((struct S153_check_Var*)(*p_c)->f_vars.data + rt_idx(ix12, (*p_c)->f_vars.len, "check.lxl:6978"))->f_t);
+    int64_t t13 = f1623_sema_Program_tk((*p_c)->f_pg, ((struct S153_check_Var*)(*p_c)->f_vars.data + rt_idx(ix12, (*p_c)->f_vars.len, "check.lxl:6981"))->f_t);
     int64_t v_k_14 = t13;
     bool b15 = (bool)(v_k_14 != 5LL);
     if (b15) {
@@ -166293,13 +166548,13 @@ static struct S155_check_Val f2157_check_Checker_rawRef(struct S113_check_Checke
       int64_t t17 = v_line_2;
       lxl_str t18 = sl10211;
       int64_t ix19 = v_vi_10;
-      lxl_str t20 = f1883_check_Checker_tstr(*p_c, ((struct S153_check_Var*)(*p_c)->f_vars.data + rt_idx(ix19, (*p_c)->f_vars.len, "check.lxl:6980"))->f_t);
+      lxl_str t20 = f1883_check_Checker_tstr(*p_c, ((struct S153_check_Var*)(*p_c)->f_vars.data + rt_idx(ix19, (*p_c)->f_vars.len, "check.lxl:6983"))->f_t);
       lxl_str t21 = rt_str_concat(t18, t20);
       f1859_check_Checker_err(*p_c, t17, t21);
     }
     int64_t t22 = f2025_check_Checker_ct(p_c, sl161);
     int64_t ix23 = v_vi_10;
-    int64_t t24 = f1563_tmpl_Arena_pre(&(*p_c)->f_x, sl60, ((struct S153_check_Var*)(*p_c)->f_vars.data + rt_idx(ix23, (*p_c)->f_vars.len, "check.lxl:6982"))->f_c);
+    int64_t t24 = f1563_tmpl_Arena_pre(&(*p_c)->f_x, sl60, ((struct S153_check_Var*)(*p_c)->f_vars.data + rt_idx(ix23, (*p_c)->f_vars.len, "check.lxl:6985"))->f_c);
     int64_t t25 = f1653_tmpl_Arena_pcast(&(*p_c)->f_x, t22, t24);
     struct S155_check_Val t26 = f1897_check_rv(t25, 10LL);
     struct S155_check_Val r27 = t26;
@@ -166381,7 +166636,7 @@ static struct S155_check_Val f2156_check_Checker_rawPtr(struct S113_check_Checke
     if (!b8) {
       int64_t t9 = f1527_sema_Program_ta((*p_c)->f_pg, v_v_6.f_t);
       int64_t ix10 = t9;
-      b8 = ((struct S129_sema_TypeDecl*)(*p_c)->f_pg->f_types.data + rt_idx(ix10, (*p_c)->f_pg->f_types.len, "check.lxl:6922"))->f_value;
+      b8 = ((struct S129_sema_TypeDecl*)(*p_c)->f_pg->f_types.data + rt_idx(ix10, (*p_c)->f_pg->f_types.len, "check.lxl:6925"))->f_value;
     }
     bool c11 = b8;
     if (c11) {
@@ -166408,7 +166663,7 @@ static struct S155_check_Val f2156_check_Checker_rawPtr(struct S113_check_Checke
   if (!b24) {
     int64_t t25 = f1527_sema_Program_ta((*p_c)->f_pg, p_exp);
     int64_t ix26 = t25;
-    b24 = ((struct S129_sema_TypeDecl*)(*p_c)->f_pg->f_types.data + rt_idx(ix26, (*p_c)->f_pg->f_types.len, "check.lxl:6928"))->f_value;
+    b24 = ((struct S129_sema_TypeDecl*)(*p_c)->f_pg->f_types.data + rt_idx(ix26, (*p_c)->f_pg->f_types.len, "check.lxl:6931"))->f_value;
   }
   bool c27 = b24;
   if (c27) {

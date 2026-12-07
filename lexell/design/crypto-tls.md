@@ -28,7 +28,7 @@ No cryptographic math was invented from scratch. The field arithmetic, curve gro
 | Module | Lines | Role | Provenance / Inspiration |
 |---|---:|---|---|
 | `lib/crypto_fiat.lxl` | 10,103 | P-256, P-384, P-521, and Ed25519-scalar 64-bit Montgomery field arithmetic | **Mechanically generated** by `lib/gen_fiat_ecc.py` from Go 1.27's `crypto/internal/fips140/{nistec/fiat,edwards25519}` (`p256_fiat64.go`, `p384_fiat64.go`, `p521_fiat64.go`, `scalar_fiat.go`), originally synthesized and formally verified in Coq by MIT's **Fiat-Crypto**. |
-| `lib/crypto_ecc.lxl` | 1,838 | X25519 (RFC 7748), Ed25519 (RFC 8032), NIST P-256 / P-384 / P-521 ECDH & ECDSA | Ported from Go 1.27's `crypto/internal/fips140/{edwards25519,nistec,ecdsa}` and `crypto/ecdh`. Complete addition formulas, canonical point/scalar checks, hedged HMAC-SHA512 + HKDF-SHA512 + 32-byte CSPRNG ECDSA nonces (`hedgedNonce`). |
+| `lib/crypto_ecc.lxl` | 2,055 | X25519 (RFC 7748), Ed25519 (RFC 8032), NIST P-256 / P-384 / P-521 ECDH & ECDSA | Ported from Go 1.27's `crypto/internal/fips140/{edwards25519,nistec,ecdsa}` and `crypto/ecdh`. Complete addition formulas, canonical point/scalar checks, hedged HMAC-SHA512 + HKDF-SHA512 + 32-byte CSPRNG ECDSA nonces (`hedgedNonce`), constant-time 8-chunk P-256 base-point comb, and public-input Jacobian Shamir+wNAF P-256 ECDSA verify. |
 | `lib/crypto_pq.lxl` | 1,261 | FIPS 202 (SHA3-256/384/512, SHAKE128/256) and FIPS 203 (ML-KEM-768, ML-KEM-1024) | Ported from Go 1.27's `crypto/internal/fips140/{sha3,mlkem}`. Constant-time Barrett reduction, NTT/inverse-NTT, strict encapsulation-key modulus checks (`< 3329`), and constant-time FO implicit rejection. |
 | `lib/crypto_rsa.lxl` | 833 | Fixed-width constant-time modular arithmetic (`bigmod`), RSA PKCS#1 v1.5 & RSA-PSS (RFC 8017) | Ported from Go 1.27's `crypto/internal/fips140/{bigmod,rsa}`. Fixed-window Montgomery `expMod`, CRT signing with Bellcore fault-injection verification (`m^e == c mod N`). |
 | `lib/crypto_sym.lxl` | 953 | AES-128/192/256 (ECB/CBC), AES-GCM (SP 800-38D), ChaCha20, Poly1305, ChaCha20-Poly1305 (RFC 8439) | AES per FIPS 197 with CPUID-guarded x86 AES-NI + PCLMULQDQ (4-way CTR, 8-way Karatsuba GHASH) in runtime and pure-Lexell fallback using **Thomas Pornin's constant-time 32-bit masked GHASH** (BearSSL / Go `fips140/aes/gcm`); ChaCha20-Poly1305 ported from Go. |
@@ -178,8 +178,7 @@ If you are evaluating this stack for production use, weigh these limitations car
 
 ## 6. Planned Hardening Milestones
 
-1. **P-256 ECDSA handshake acceleration (Shamir's trick + precomputed base-point table + native `u128`/struct codegen)** to cut full TLS 1.3 handshake CPU below 1 ms.
-2. **Bitsliced software AES fallback** for non-AES-NI CPUs that explicitly use AES-CBC or AES-GCM.
-3. **Explicit memory zeroization (`crypto.zeroize`)** backed by a compiler-opaque runtime barrier on drop for secret key buffers and TLS key schedules.
-4. **Continuous fuzzing and BoGo integration:** Run coverage-guided fuzzing (`libFuzzer` via the C backend) over `asn1.lxl`, `x509.lxl`, and `tls_msg.lxl`, and wire BoringSSL's `BoGo` TLS test runner into CI.
-5. **Post-quantum signatures (`ML-DSA-44/65/87`, FIPS 204)** in `crypto_pq.lxl`, `x509.lxl`, and TLS 1.3 `CertificateVerify`.
+1. **Bitsliced software AES fallback** for non-AES-NI CPUs that explicitly use AES-CBC or AES-GCM.
+2. **Explicit memory zeroization (`crypto.zeroize`)** backed by a compiler-opaque runtime barrier on drop for secret key buffers and TLS key schedules.
+3. **Continuous fuzzing and BoGo integration:** Run coverage-guided fuzzing (`libFuzzer` via the C backend) over `asn1.lxl`, `x509.lxl`, and `tls_msg.lxl`, and wire BoringSSL's `BoGo` TLS test runner into CI.
+4. **Post-quantum signatures (`ML-DSA-44/65/87`, FIPS 204)** in `crypto_pq.lxl`, `x509.lxl`, and TLS 1.3 `CertificateVerify`.
