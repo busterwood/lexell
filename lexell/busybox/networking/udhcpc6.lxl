@@ -1,0 +1,989 @@
+// udhcpc6: the DHCPv6 client (networking/udhcp/d6_dhcpc.c, with d6_packet.c and
+// d6_socket.c in common.lxl; FEATURE_UDHCPC6_RFC3646/4704/4833/5970).
+// applet: udhcpc6
+//
+// Signals: the C's signal pipe (USR1, USR2, TERM) is a task.signals inbox that io.poll waits on.
+
+import "task"
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/poll_wait"
+import "../libbb/sys"
+import "../libbb/time"
+import "../libbb/vfork_daemon_rexec"
+import "../libbb/xconnect"
+import "../libbb/xfuncs_j"
+import "./udhcp/common"
+
+const BB_VER: str = "1.39.0.git"
+const DEFAULT_SCRIPT: str = "/usr/share/udhcpc/default6.script"
+const INT_MAX: int = 0x7fffffff
+
+const LONGOPTS: str = "interface\x00\x01i" + "now\x00\x00n" + "pidfile\x00\x01p" + "quit\x00\x00q" +
+    "release\x00\x00R" + "request\x00\x01r" + "requestprefix\x00\x00d" + "script\x00\x01s" +
+    "timeout\x00\x01T" + "retries\x00\x01t" + "tryagain\x00\x01A" + "syslog\x00\x00S" +
+    "request-option\x00\x01O" + "no-default-options\x00\x00o" + "foreground\x00\x00f" +
+    "stateless\x00\x00l" + "background\x00\x00b"
+
+const LISTEN_NONE: int = 0
+const LISTEN_KERNEL: int = 1
+const LISTEN_RAW: int = 2
+
+const INIT_SELECTING: int = 0
+const REQUESTING: int = 1
+const BOUND: int = 2
+const RENEWING: int = 3
+const REBINDING: int = 4
+const RENEW_REQUESTED: int = 5
+const RELEASED: int = 6
+
+type C = record {
+    mac: []byte
+    ifindex: int
+    xid: int
+    optMask: []bool
+    iface: str
+    pidfile: Option[str]
+    script: str
+    options: common.OptList
+    clientidAt: int
+    envs: []str
+    firstSecs: int
+    lastSecs: int
+    sockfd: int
+    listenMode: int
+    state: int
+    ll: []byte
+    serverId: Option[[]byte]
+    iaNa: Option[[]byte]
+    iaPd: Option[[]byte]
+    peer: []byte                     // srv6_buf: the sender of the last raw packet
+}
+
+// ---------------------------------------------------------------- script execution
+
+fn envName(s: &str): str {
+    for i in 0..len(s) { if s[i] == '=' { return s[0..i].clone() } }
+    return s.clone()
+}
+
+fn newEnv(c: mut &C, s: &str) { append(mut &c.envs, s.clone()) }
+
+// sprint_nip6 (the "ffff:ffff:..." form)
+fn nip6(b: &[byte], at: int): str {
+    return common.sprintNip6(b, at)
+}
+
+// string_option_to_env
+fn stringOptionToEnv(c: mut &C, p: &[byte], start: int, end: int) {
+    let code = int(p[start + 1])
+    let codes = common.d6OptCodes()
+    let names = common.d6OptNames()
+    var name = ""
+    var found = false
+    for i in 0..len(codes) {
+        if codes[i] == code {
+            name = names[i].clone()
+            found = true
+            break
+        }
+    }
+    if !found {
+        common.err("can't find option name for 0x" + common.hexs(code) + ", skipping")
+        return
+    }
+    let valLen = (int(p[start + 2]) << 8) | int(p[start + 3])
+    if start + 4 + valLen > end {
+        common.err("option data exceeds option length")
+        return
+    }
+    var v = ""
+    for i in 0..valLen { v.addByte(p[start + 4 + i]) }
+    newEnv(mut &c, &(name + "=" + v))
+}
+
+// option_to_env
+fn optionToEnv(c: mut &C, p: &[byte], start0: int, end: int) {
+    var start = start0
+    var lenM4 = end - start - 4
+    while lenM4 >= 0 {
+        if p[start] != 0 || p[start + 2] != 0 { break }
+        // Check if option-length exceeds size of option
+        if int(p[start + 3]) > lenM4 { break }
+        let code = int(p[start + 1])
+        let l = int(p[start + 3])
+        if code == common.D6_OPT_IA_NA || code == common.D6_OPT_IA_PD {
+            // recurse to handle the IA options field
+            optionToEnv(mut &c, p, start + 16, start + 4 + l)
+        } else if code == common.D6_OPT_IAADDR {
+            // Make sure payload exists
+            if l >= 16 + 4 + 4 {
+                newEnv(mut &c, &("ipv6=" + nip6(p, start + 4)))
+                let pref = common.get32(p, start + 4 + 16)
+                let lease = common.get32(p, start + 4 + 16 + 4)
+                newEnv(mut &c, &("preferred_lifetime=" + (pref & 0xffffffff).toStr()))
+                newEnv(mut &c, &("lease=" + (lease & 0xffffffff).toStr()))
+            }
+        } else if code == common.D6_OPT_IAPREFIX {
+            if l >= 4 + 4 + 1 + 16 {
+                let lease = common.get32(p, start + 4 + 4)
+                newEnv(mut &c, &("ipv6prefix_lease=" + (lease & 0xffffffff).toStr()))
+                newEnv(mut &c, &("ipv6prefix=" + nip6(p, start + 4 + 4 + 4 + 1) + "/" +
+                    int(p[start + 4 + 4 + 4]).toStr()))
+            }
+        } else if code == common.D6_OPT_DNS_SERVERS {
+            // Make sure payload-size is a multiple of 16
+            if l & 0x0f == 0 {
+                var addrs = l >> 4
+                var dlist = "dns="
+                var off = 0
+                while addrs > 0 {
+                    addrs -= 1
+                    dlist += nip6(p, start + 4 + off)
+                    off += 16
+                    if addrs != 0 { dlist += " " }
+                }
+                newEnv(mut &c, &dlist)
+            }
+        } else if code == common.D6_OPT_DOMAIN_LIST {
+            match common.dnameDec(p, start + 4, (int(p[start + 2]) << 8) | l, "search=") {
+                Some(s) { newEnv(mut &c, &s) }
+                None {}
+            }
+        } else if code == common.D6_OPT_CLIENT_FQDN {
+            if l != 0 {
+                // Work around broken ISC DHCPD6: it writes the FQDN as a string in
+                // the flags byte. Assume that when any reserved bit is set.
+                if p[start + 4] & 0xf8 != 0 {
+                    var s = ""
+                    for i in 0..l { s.addByte(p[start + 4 + i]) }
+                    newEnv(mut &c, &("fqdn=" + s))
+                } else {
+                    match common.dnameDec(p, start + 5, l - 1, "fqdn=") {
+                        Some(s) { newEnv(mut &c, &s) }
+                        None {}
+                    }
+                }
+            }
+        } else if code == common.D6_OPT_TZ_POSIX {
+            var s = ""
+            for i in 0..l { s.addByte(p[start + 4 + i]) }
+            newEnv(mut &c, &("tz=" + s))
+        } else if code == common.D6_OPT_TZ_NAME {
+            var s = ""
+            for i in 0..l { s.addByte(p[start + 4 + i]) }
+            newEnv(mut &c, &("tz_name=" + s))
+        } else if code == common.D6_OPT_BOOT_URL || code == common.D6_OPT_BOOT_PARAM || code == 0xd1 || code == 0xd2 {
+            stringOptionToEnv(mut &c, p, start, end)
+        }
+        lenM4 -= 4 + l
+        start += 4 + l
+    }
+}
+
+// fill_envp: the environment is remembered so it can be removed after the script.
+fn fillEnvp(c: mut &C, haveOpts: bool, p: &[byte], end: int) {
+    c.envs = []
+    newEnv(mut &c, &("interface=" + c.iface))
+    if haveOpts { optionToEnv(mut &c, p, common.D6_OPTIONS_OFF, end) }
+    for i in 0..len(c.envs) {
+        let e = c.envs[i].clone()
+        let n = envName(&e)
+        sys.setenv(&n, &e[len(n) + 1..len(e)])
+    }
+}
+
+// d6_run_script
+fn runScript(c: mut &C, haveOpts: bool, p: &[byte], end: int, name: &str) {
+    fillEnvp(mut &c, haveOpts, p, end)
+    common.log1("executing " + c.script + " " + name)
+    vfork_daemon_rexec.spawnAndWait(&[c.script.clone(), name.clone()])
+    for i in 0..len(c.envs) {
+        let e = c.envs[i].clone()
+        common.log2(" " + e)
+        sys.unsetenv(&envName(&e))
+    }
+    c.envs = []
+}
+
+fn runScriptNoOption(c: mut &C, name: &str) {
+    let none: []byte = []
+    runScript(mut &c, false, &none, 0, name)
+}
+
+// ---------------------------------------------------------------- sending packets
+
+fn randomXid(): int { return sys.rand() & 0xffffff00 }   // rand() & htonl(0x00ffffff)
+
+fn initD6Packet(c: mut &C, ty: int): []byte {
+    var p = common.d6NewPacket()
+    common.put32le(mut &p, 0, c.xid)
+    p[0] = byte(ty)                                       // union: overwrites the lowest byte
+    // ELAPSED_TIME is required to be present by the RFC
+    common.put32(mut &p, common.D6_OPTIONS_OFF, (common.D6_OPT_ELAPSED_TIME << 16) + 2)
+    c.lastSecs = time.monotonicSec() & 0xffffffff
+    if c.firstSecs == 0 { c.firstSecs = c.lastSecs }
+    let secs = (c.lastSecs - c.firstSecs) & 0xffffffff
+    common.put16(mut &p, common.D6_OPTIONS_OFF + 4, if secs < 0xffff { secs } else { 0xffff })
+    return p
+}
+
+// add_d6_client_options: the new end offset, -1 when the packet is full.
+fn addD6ClientOptions(c: &C, p: mut &[byte], ptr0: int, end: int): int {
+    var ptr = ptr0
+    let start = ptr0
+    var rem = end - ptr - 4
+    if rem < 0 { return -1 }
+    ptr += 4
+    for option in 1..256 {
+        if c.optMask[option] {
+            rem -= 2
+            if rem < 0 { return -1 }
+            p[ptr] = 0
+            p[ptr + 1] = byte(option)
+            ptr += 2
+        }
+    }
+    if ptr - start - 4 != 0 {
+        common.put16(mut &p, start, common.D6_OPT_ORO)
+        common.put16(mut &p, start + 2, ptr - start - 4)
+    } else {
+        ptr = start
+    }
+    // FQDN option format: [0x27][len=2][flags][0] (empty DNS-encoded name);
+    // opt_fqdn_req is 6 bytes
+    rem -= 6
+    if rem < 0 { return -1 }
+    common.put16(mut &p, ptr, common.D6_OPT_CLIENT_FQDN)
+    common.put16(mut &p, ptr + 2, 2)
+    p[ptr + 4] = 0
+    p[ptr + 5] = 0
+    ptr += 6
+    // Add -x options if any
+    for i in 0..len(c.options.items) {
+        let it = &c.options.items[i]
+        let len16 = (int(it[2]) << 8) | int(it[3])
+        rem -= 4 + len16
+        if rem < 0 { return -1 }
+        for k in 0..4 + len16 { p[ptr + k] = it[k] }
+        ptr += 4 + len16
+    }
+    return ptr
+}
+
+fn mcast(c: &C, p: &[byte], end: int): int {
+    let ff02: []byte = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2]
+    let mac: []byte = [0x33, 0x33, 0x00, 0x01, 0x00, 0x02]
+    return common.d6SendRawPacket(p, end, Some(c.ll.clone()), common.D6_CLIENT_PORT, &ff02, common.D6_SERVER_PORT,
+        &mac, c.ifindex)
+}
+
+fn sendInfoRequest(c: mut &C): int {
+    var p = initD6Packet(mut &c, common.D6_MSG_INFORMATION_REQUEST)
+    let e = addD6ClientOptions(c, mut &p, common.D6_OPTIONS_OFF + 6, common.D6_PKT_SIZE)
+    if e < 0 { return -1 }
+    common.err("sending info request")
+    return mcast(c, &p, e)
+}
+
+// send_d6_discover; wantAddr/wantPrefix are OPT_r/OPT_d.
+fn sendDiscover(c: mut &C, requested: Option[[]byte], wantAddr: bool, wantPrefix: bool): int {
+    var p = initD6Packet(mut &c, common.D6_MSG_SOLICIT)
+    var ptr = common.D6_OPTIONS_OFF + 6
+    c.iaNa = None
+    if wantAddr {
+        var ia: []byte = []
+        match requested {
+            Some(a) {
+                ia = array(2 + 2 + 4 + 4 + 4 + 2 + 2 + 16 + 4 + 4, byte(0))
+                common.put16(mut &ia, 16, common.D6_OPT_IAADDR)
+                common.put16(mut &ia, 18, 16 + 4 + 4)
+                for i in 0..16 { ia[20 + i] = a[i] }
+            }
+            None { ia = array(2 + 2 + 4 + 4 + 4, byte(0)) }
+        }
+        common.put16(mut &ia, 0, common.D6_OPT_IA_NA)
+        common.put16(mut &ia, 2, len(ia) - 4)
+        for i in 0..4 { ia[4 + i] = c.mac[2 + i] }        // generate_iaid: the MAC's last 4 bytes
+        c.iaNa = Some(ia.clone())
+        for i in 0..len(ia) { p[ptr + i] = ia[i] }
+        ptr += len(ia)
+    }
+    c.iaPd = None
+    if wantPrefix {
+        var ia: []byte = array(2 + 2 + 4 + 4 + 4, byte(0))
+        common.put16(mut &ia, 0, common.D6_OPT_IA_PD)
+        common.put16(mut &ia, 2, len(ia) - 4)
+        for i in 0..4 { ia[4 + i] = c.mac[2 + i] }
+        c.iaPd = Some(ia.clone())
+        for i in 0..len(ia) { p[ptr + i] = ia[i] }
+        ptr += len(ia)
+    }
+    let e = addD6ClientOptions(&c, mut &p, ptr, common.D6_PKT_SIZE)
+    if e < 0 { return -1 }
+    common.info("sending discover")
+    return mcast(&c, &p, e)
+}
+
+fn sendSelect(c: mut &C): int {
+    var p = initD6Packet(mut &c, common.D6_MSG_REQUEST)
+    var ptr = common.D6_OPTIONS_OFF + 6
+    var rem = common.D6_PKT_SIZE - ptr
+    let sid = match c.serverId {
+        Some(s) { s.clone() }
+        None { return -1 }
+    }
+    rem -= len(sid) + 4
+    match c.iaNa { Some(a) { rem -= len(a) + 4 } None {} }
+    match c.iaPd { Some(a) { rem -= len(a) + 4 } None {} }
+    if rem < 0 { return -1 }
+    for i in 0..len(sid) { p[ptr + i] = sid[i] }
+    ptr += len(sid)
+    match c.iaNa {
+        Some(a) { for i in 0..len(a) { p[ptr + i] = a[i] }; ptr += len(a) }
+        None {}
+    }
+    match c.iaPd {
+        Some(a) { for i in 0..len(a) { p[ptr + i] = a[i] }; ptr += len(a) }
+        None {}
+    }
+    let e = addD6ClientOptions(c, mut &p, ptr, common.D6_PKT_SIZE)
+    if e < 0 { return -1 }
+    common.info("sending select")
+    return mcast(c, &p, e)
+}
+
+fn sendRenew(c: mut &C, msgType: int, server: Option[[]byte], ourCur: Option[[]byte]): int {
+    var p = initD6Packet(mut &c, msgType)
+    var ptr = common.D6_OPTIONS_OFF + 6
+    var rem = common.D6_PKT_SIZE - ptr
+    if msgType == common.D6_MSG_RENEW {
+        match c.serverId { Some(s) { rem -= len(s) + 4 } None { return -1 } }
+    }
+    match c.iaNa { Some(a) { rem -= len(a) + 4 } None {} }
+    match c.iaPd { Some(a) { rem -= len(a) + 4 } None {} }
+    if rem < 0 { return -1 }
+    // Rebind must not contain a server ID
+    if msgType == common.D6_MSG_RENEW {
+        match c.serverId {
+            Some(s) { for i in 0..len(s) { p[ptr + i] = s[i] }; ptr += len(s) }
+            None {}
+        }
+    }
+    match c.iaNa {
+        Some(a) { for i in 0..len(a) { p[ptr + i] = a[i] }; ptr += len(a) }
+        None {}
+    }
+    match c.iaPd {
+        Some(a) { for i in 0..len(a) { p[ptr + i] = a[i] }; ptr += len(a) }
+        None {}
+    }
+    let e = addD6ClientOptions(c, mut &p, ptr, common.D6_PKT_SIZE)
+    if e < 0 { return -1 }
+    common.info(if msgType == common.D6_MSG_RENEW { "sending renew" } else { "sending rebind" })
+    match server {
+        Some(s) { return common.d6SendKernelPacket(&p, e, ourCur, common.D6_CLIENT_PORT, &s, common.D6_SERVER_PORT, c.ifindex) }
+        None {}
+    }
+    return mcast(c, &p, e)
+}
+
+fn sendRelease(c: mut &C, server: &[byte], ourCur: Option[[]byte]): int {
+    var p = initD6Packet(mut &c, common.D6_MSG_RELEASE)
+    var ptr = common.D6_OPTIONS_OFF + 6
+    // client6_data.server_id, not the destination address
+    match c.serverId {
+        Some(s) { for i in 0..len(s) { p[ptr + i] = s[i] }; ptr += len(s) }
+        None {}
+    }
+    match c.iaNa {
+        Some(a) { for i in 0..len(a) { p[ptr + i] = a[i] }; ptr += len(a) }
+        None {}
+    }
+    match c.iaPd {
+        Some(a) { for i in 0..len(a) { p[ptr + i] = a[i] }; ptr += len(a) }
+        None {}
+    }
+    // Client-id: the C copies D6_OPT_DATA + 2+2 + 6 bytes of the option.
+    let ci = common.findOption(&c.options, common.D6_OPT_CLIENTID, true)
+    if ci >= 0 {
+        let it = &c.options.items[ci]
+        var n = 4 + 2 + 2 + 6
+        if n > len(it) { n = len(it) }
+        for i in 0..n { p[ptr + i] = it[i] }
+        ptr += n
+    }
+    common.info("sending release")
+    return common.d6SendKernelPacket(&p, ptr, ourCur, common.D6_CLIENT_PORT, server, common.D6_SERVER_PORT, c.ifindex)
+}
+
+// ---------------------------------------------------------------- main
+
+fn rawSocket(ifindex: int): int {
+    common.log2("opening raw socket on ifindex " + ifindex.toStr())
+    let fd = xconnectRaw()
+    var sll: []byte = array(20, byte(0))
+    sll[0] = 17
+    common.put16(mut &sll, 2, 0x86dd)
+    common.put32le(mut &sll, 4, ifindex)
+    if sys.bind(fd, &sll, 20) != 0 { bb.perrorMsgAndDie("bind") }
+    return fd
+}
+
+fn xconnectRaw(): int {
+    let fd = sys.socket(17, sys.SOCK_DGRAM, 0xdd86)
+    if fd < 0 { bb.perrorMsgAndDie("socket") }
+    return fd
+}
+
+fn changeListenMode(c: mut &C, mode: int) {
+    common.log1("entering listen mode: " + (if mode != LISTEN_NONE { if mode == LISTEN_KERNEL { "kernel" } else { "raw" } } else { "none" }))
+    c.listenMode = mode
+    if c.sockfd >= 0 {
+        sys.close(c.sockfd)
+        c.sockfd = -1
+    }
+    if mode == LISTEN_KERNEL {
+        c.sockfd = common.d6ListenSocket(common.D6_CLIENT_PORT, &c.iface)
+    } else if mode != LISTEN_NONE {
+        c.sockfd = rawSocket(c.ifindex)
+    }
+    if c.sockfd >= 0 { xconnect.closeOnExecOn(c.sockfd) }
+}
+
+fn performRelease(c: mut &C, requested: Option[[]byte]) {
+    changeListenMode(mut &c, LISTEN_NONE)
+    if c.state == BOUND || c.state == RENEWING || c.state == REBINDING || c.state == RENEW_REQUESTED {
+        common.info("unicasting a release")
+        c.xid = randomXid()
+        let peer = c.peer.clone()
+        sendRelease(mut &c, &peer, requested)
+    }
+    common.info("entering released state")
+    runScriptNoOption(mut &c, "deconfig")
+    c.state = RELEASED
+}
+
+fn clientBackground(c: &C) {
+    vfork_daemon_rexec.daemonizeOrRexec(0)
+    common.setStdio(false)
+    match c.pidfile {
+        Some(p) { xfuncs_j.writePidfile(&p) }
+        None {}
+    }
+}
+
+// The late labels of the C: deconfig_pause_and_set_INIT_SELECTING, then
+// set_INIT_SELECTING (after sleep(3) and requested_ipv6 = NULL).
+fn deconfigPauseAndInit(c: mut &C) {
+    runScriptNoOption(mut &c, "deconfig")
+    sys.nanosleep(3, 0)                 // avoid excessive network traffic
+}
+
+fn setInit(c: mut &C, l: mut &L) {
+    c.state = INIT_SELECTING
+    l.packetNum = 0
+    l.timeout = 0
+    l.leaseRemaining = 0
+    c.firstSecs = 0
+}
+
+type L = record {
+    packetNum: int
+    timeout: int
+    leaseRemaining: int
+    retval: int
+    requested: Option[[]byte]
+}
+
+
+pub fn main(argv: []str): int {
+    vfork_daemon_rexec.sanitizeStdio()
+    var args = argv
+    let o = getopt.getopt32long(&args, "^i:np:qRr:s:T:+t:+SA:+O:*ox:*fmldbv\x00b-n:n-b:vv", LONGOPTS)
+    var c = C{mac: array(6, byte(0)), ifindex: 0, xid: 0, optMask: array(256, false), iface: "eth0",
+        pidfile: None, script: DEFAULT_SCRIPT, options: common.newOptList(), clientidAt: -1, envs: [],
+        firstSecs: 0, lastSecs: 0, sockfd: -1, listenMode: LISTEN_NONE, state: INIT_SELECTING,
+        ll: array(16, byte(0)), serverId: None, iaNa: None, iaPd: None, peer: array(16, byte(0))}
+    var l = L{packetNum: 0, timeout: 0, leaseRemaining: 0, retval: 0, requested: None}
+    if o.on('i') { c.iface = o.arg('i').clone() }
+    if o.on('p') { c.pidfile = Some(o.arg('p').clone()) }
+    if o.on('s') { c.script = o.arg('s').clone() }
+    var discoverTimeout = 3
+    var discoverRetries = 3
+    var tryagainTimeout = 20
+    if o.on('T') { discoverTimeout = o.num('T') }
+    if o.on('t') { discoverRetries = o.num('t') }
+    if o.on('A') { tryagainTimeout = o.num('A') }
+    common.setVerbose(o.count('v'))
+
+    sys.srand(time.monotonicUs())
+    // SIGNALS: the C installs USR1/USR2/TERM through a pipe (udhcp_sp_setup); here an inbox.
+    let inbox = task.signals(&[sys.SIGUSR1, sys.SIGUSR2, sys.SIGTERM])
+
+    var background = o.on('b')
+    var noLeaseExit = o.on('n')
+    var foreground = o.on('f')
+    var wantAddr = true                  // option_mask32 |= OPT_r
+    if o.on('l') {
+        wantAddr = false                 // for -l, do not require IPv6 assignment
+    } else if o.on('r') {
+        let r = o.arg('r').clone()
+        if r == "no" {
+            wantAddr = false
+        } else {
+            match sys.inetPton(sys.AF_INET6, &r) {
+                Some(a) { l.requested = Some(a) }
+                None { bb.errorMsgAndDie("bad IPv6 address '" + r + "'") }
+            }
+        }
+    }
+    let wantPrefix = o.on('d')
+
+    let codes = common.d6OptCodes()
+    let flags = common.d6OptFlags()
+    let names = common.d6OptNames()
+    for optstr in o.list('O') {
+        let u = common.strtou(optstr, 0)
+        var n = u.v
+        if !u.ok || n > 254 { n = codes[common.optionIdx(optstr, &names)] }
+        c.optMask[n & 255] = true
+    }
+    if !o.on('o') {
+        for i in 0..len(flags) {
+            if flags[i] & common.OPTION_REQ != 0 { c.optMask[codes[i]] = true }
+        }
+    }
+    for optstr in o.list('x') {
+        common.str2optset(optstr, mut &c.options, &flags, &codes, &names, true)
+    }
+
+    // not set: set the default client ID (DUID-LL, ethernet)
+    if common.findOption(&c.options, common.D6_OPT_CLIENTID, true) < 0 {
+        let at = common.insertNewOption(mut &c.options, common.D6_OPT_CLIENTID, 2 + 2 + 6, true)
+        c.options.items[at][2 + 2 + 1] = 3            // DUID-LL
+        c.options.items[at][2 + 2 + 3] = 1            // type: ethernet
+        c.clientidAt = at
+    }
+
+    var ri = common.d6ReadInterface(&c.iface, &c.mac)
+    if ri.rc != 0 { return 1 }
+    c.ifindex = ri.ifindex
+    c.ll = ri.ll.clone()
+    c.mac = ri.mac.clone()
+
+    if o.on('S') { common.startSyslog() }
+
+    // Create pidfile
+    match c.pidfile {
+        Some(p) { xfuncs_j.writePidfile(&p) }
+        None {}
+    }
+    common.info("started, v" + BB_VER)
+
+    runScriptNoOption(mut &c, "deconfig")
+    setInit(mut &c, mut &l)
+
+    var pkt = common.d6NewPacket()
+    while true {
+        var active = true
+        var sig = 0
+        var rev: []int = [0]
+        if l.timeout > 0 {
+            if l.timeout > INT_MAX / 1000 { l.timeout = INT_MAX / 1000 }
+            common.log1("waiting " + l.timeout.toStr() + " seconds")
+            let before = time.monotonicSec()
+            let pr = poll_wait.pollWait(&[c.sockfd], &[1], l.timeout * 1000, inbox.mask(), mut &rev)
+            let diff = (time.monotonicSec() - before) & 0xffffffff
+            l.leaseRemaining -= diff
+            if l.leaseRemaining < 0 { l.leaseRemaining = 0 }
+            l.timeout -= diff
+            if l.timeout < 0 { l.timeout = 0 }
+            if pr.rc < 0 {
+                if pr.cancelled { continue }       // EINTR in the C
+                common.perrDie("poll")
+            }
+            sig = pr.sig
+            active = pr.rc == 0 && sig == 0
+        }
+
+        // If timeout dropped to zero, time to become active: resend discover/renew/whatever
+        if active {
+            // Refresh ifindex and client_mac (a bridge may have changed)
+            ri = common.d6ReadInterface(&c.iface, &c.mac)
+            if ri.rc != 0 { break }                // iface is gone? ret0
+            c.ifindex = ri.ifindex
+            c.ll = ri.ll.clone()
+            c.mac = ri.mac.clone()
+            if c.clientidAt >= 0 {
+                for i in 0..6 { c.options.items[c.clientidAt][2 + 2 + 4 + i] = c.mac[i] }
+            }
+
+            if c.state == INIT_SELECTING {
+                if discoverRetries == 0 || l.packetNum < discoverRetries {
+                    if l.packetNum == 0 {
+                        changeListenMode(mut &c, LISTEN_RAW)
+                        c.xid = randomXid()
+                    }
+                    if o.on('l') {
+                        sendInfoRequest(mut &c)
+                    } else {
+                        sendDiscover(mut &c, l.requested.clone(), wantAddr, wantPrefix)
+                    }
+                    l.timeout = discoverTimeout
+                    l.packetNum += 1
+                    continue
+                }
+                // leasefail:
+                changeListenMode(mut &c, LISTEN_NONE)
+                runScriptNoOption(mut &c, "leasefail")
+                let ret = leaseFail(mut &c, mut &l, background, noLeaseExit, tryagainTimeout)
+                if background {
+                    background = false
+                    foreground = true
+                }
+                if ret == 1 { break }
+                continue
+            }
+            if c.state == REQUESTING {
+                if discoverRetries == 0 || l.packetNum < discoverRetries {
+                    sendSelect(mut &c)
+                    l.timeout = discoverTimeout
+                    l.packetNum += 1
+                    continue
+                }
+                c.state = INIT_SELECTING
+                changeListenMode(mut &c, LISTEN_NONE)
+                runScriptNoOption(mut &c, "leasefail")
+                let ret = leaseFail(mut &c, mut &l, background, noLeaseExit, tryagainTimeout)
+                if background {
+                    background = false
+                    foreground = true
+                }
+                if ret == 1 { break }
+                continue
+            }
+            if c.state == BOUND {
+                // 1/2 lease passed, enter renewing state
+                c.state = RENEWING
+                c.firstSecs = 0
+                common.log1("entering renew state")
+                changeListenMode(mut &c, LISTEN_KERNEL)
+            }
+            if c.state == RENEW_REQUESTED || c.state == RENEWING {
+                if l.packetNum == 0 {
+                    // Send a unicast renew request
+                    if o.on('l') {
+                        sendInfoRequest(mut &c)
+                    } else {
+                        sendRenew(mut &c, common.D6_MSG_RENEW, if o.on('m') { None } else { Some(c.peer.clone()) }, l.requested.clone())
+                    }
+                    l.timeout = discoverTimeout
+                    l.packetNum += 1
+                    continue
+                }
+                common.log1("no response to renew")
+                if l.leaseRemaining > 30 {
+                    // Some lease time remains, try to renew later
+                    changeListenMode(mut &c, LISTEN_NONE)
+                    l.timeout = (l.leaseRemaining & 0xffffffff) / 2
+                    c.state = BOUND
+                    l.packetNum = 0
+                    continue
+                }
+                // Enter rebinding state
+                c.state = REBINDING
+                common.log1("entering rebinding state")
+                changeListenMode(mut &c, LISTEN_RAW)
+                l.packetNum = 0
+                c.xid = randomXid()
+                c.firstSecs = 0
+            }
+            if c.state == REBINDING {
+                if l.leaseRemaining > 0 && l.packetNum < 3 {
+                    if o.on('l') {
+                        sendInfoRequest(mut &c)
+                    } else {
+                        sendRenew(mut &c, common.D6_MSG_REBIND, None, l.requested.clone())
+                    }
+                    l.timeout = discoverTimeout
+                    l.packetNum += 1
+                    continue
+                }
+                // Timed out, enter init state
+                changeListenMode(mut &c, LISTEN_NONE)
+                common.info("lease lost, entering init state")
+                runScriptNoOption(mut &c, "deconfig")
+                sys.nanosleep(3, 0)
+                l.requested = None
+                setInit(mut &c, mut &l)
+                continue
+            }
+            // RELEASED: wait for SIGUSR1 to re-init, or for TERM
+            l.timeout = INT_MAX
+            continue
+        }
+
+        // poll() didn't time out, something happened. Is it a signal?
+        if sig == sys.SIGUSR1 {
+            if c.state <= REQUESTING {
+                // Initial negotiations in progress, do not disturb
+            } else if c.state == REBINDING {
+                // Do not go back from rebind to renew state
+            } else {
+                if l.leaseRemaining > 30 { l.leaseRemaining = 30 }
+                c.firstSecs = 0
+                l.packetNum = 0
+                if c.state == BOUND || c.state == RENEWING {
+                    // Try to renew/rebind
+                    changeListenMode(mut &c, LISTEN_KERNEL)
+                    c.state = RENEW_REQUESTED
+                    // got_SIGUSR1: log1s("entering renew state"); change_listen_mode(LISTEN_KERNEL)
+                    common.log1("entering renew state")
+                    changeListenMode(mut &c, LISTEN_KERNEL)
+                    if o.on('l') {
+                        sendInfoRequest(mut &c)
+                    } else {
+                        sendRenew(mut &c, common.D6_MSG_RENEW, if o.on('m') { None } else { Some(c.peer.clone()) }, l.requested.clone())
+                    }
+                    l.timeout = discoverTimeout
+                    l.packetNum += 1
+                    continue
+                }
+                if c.state == RENEW_REQUESTED {
+                    // Two SIGUSR1 received, start things over
+                    changeListenMode(mut &c, LISTEN_NONE)
+                    runScriptNoOption(mut &c, "deconfig")
+                } else {
+                    // Wake from SIGUSR2-induced deconfigured state
+                    changeListenMode(mut &c, LISTEN_NONE)
+                }
+                c.state = INIT_SELECTING
+                // Kill any timeouts, user wants this to hurry along
+                l.timeout = 0
+                continue
+            }
+        } else if sig == sys.SIGUSR2 {
+            performRelease(mut &c, l.requested.clone())
+            l.timeout = INT_MAX
+            continue
+        } else if sig == sys.SIGTERM {
+            common.info("received SIGTERM")
+            break
+        }
+
+        // Is it a packet?
+        if rev[0] == 0 { continue }
+        var plen = 0
+        if c.listenMode == LISTEN_KERNEL {
+            plen = common.d6RecvKernelPacket(mut &pkt, c.sockfd)
+        } else {
+            let r = common.d6RecvRawPacket(mut &pkt, c.sockfd)
+            plen = r.n
+            // d6_recv_raw_packet records the sender's IPv6 address for renew
+            if plen > 0 { c.peer = r.peer.clone() }
+        }
+        if plen == -1 {
+            // Error is severe, reopen socket
+            common.err("read error: " + sys.strerror(sys.errno()) + ", reopening socket")
+            sys.nanosleep(discoverTimeout, 0)
+            changeListenMode(mut &c, c.listenMode)
+        }
+        if plen < 0 { continue }
+        let end = plen
+        if (common.get32le(&pkt, 0) & 0xffffff00) != c.xid {
+            common.log1("xid " + common.hexs(common.get32le(&pkt, 0) & 0xffffff00) + " (our is " + common.hexs(c.xid) + "), ignoring packet")
+            continue
+        }
+
+        var isReply = false
+        if c.state == INIT_SELECTING && int(pkt[0]) == common.D6_MSG_ADVERTISE {
+            isReply = true
+        } else if (c.state == INIT_SELECTING || c.state == REQUESTING || c.state == RENEWING ||
+            c.state == RENEW_REQUESTED || c.state == REBINDING) && int(pkt[0]) == common.D6_MSG_REPLY {
+            isReply = true
+        }
+        if !isReply { continue }
+
+        changeListenMode(mut &c, LISTEN_NONE)
+        var addressTimeout = 0
+        var prefixTimeout = 0
+
+        let so = common.d6FindOption(&pkt, common.D6_OPTIONS_OFF, end, common.D6_OPT_STATUS_CODE)
+        if so >= 0 {
+            let slen = (int(pkt[so + 2]) << 8) | int(pkt[so + 3])
+            if slen < 2 {
+                common.err("invalid OPTION_STATUS_CODE, ignoring packet")
+                continue
+            }
+            let status = (int(pkt[so + 4]) << 8) | int(pkt[so + 5])
+            if status != 0 {
+                // TODO (as the C): handle status == 5 (UseMulticast)?
+                var msg = ""
+                for i in 0..slen - 2 {
+                    if pkt[so + 6 + i] == 0 { break }
+                    msg.addByte(pkt[so + 6 + i])
+                }
+                common.info("received DHCP NAK: " + status.toStr() + " '" + msg + "'")
+                runScript(mut &c, true, &pkt, end, "nak")
+                if c.state != REQUESTING {
+                    runScriptNoOption(mut &c, "deconfig")
+                }
+                sys.nanosleep(3, 0)
+                l.requested = None
+                setInit(mut &c, mut &l)
+                continue
+            }
+        }
+        match common.d6CopyOption(&pkt, common.D6_OPTIONS_OFF, end, common.D6_OPT_SERVERID) {
+            Some(s) { c.serverId = Some(s) }
+            None {
+                common.info("no server ID, ignoring packet")
+                continue
+            }
+        }
+        // Note: the C does not compare server IDs in Advertise and Reply messages.
+        if int(pkt[0]) == common.D6_MSG_ADVERTISE {
+            // enter requesting state
+            changeListenMode(mut &c, LISTEN_RAW)
+            c.state = REQUESTING
+            l.timeout = 0
+            l.packetNum = 0
+            continue
+        }
+        if wantAddr {
+            let ia = common.d6CopyOption(&pkt, common.D6_OPTIONS_OFF, end, common.D6_OPT_IA_NA)
+            c.iaNa = ia
+            var a: []byte = []
+            match c.iaNa {
+                Some(x) { a = x.clone() }
+                None {
+                    common.info("no IA_NA option, ignoring packet")
+                    continue
+                }
+            }
+            if len(a) < 12 + 24 {
+                common.info("IA_NA option is too short:" + (len(a) - 4).toStr() + " bytes")
+                continue
+            }
+            let iaaddr = common.d6FindOption(&a, 12, len(a), common.D6_OPT_IAADDR)
+            if iaaddr < 0 {
+                common.info("no IAADDR option, ignoring packet")
+                continue
+            }
+            let alen = (int(a[iaaddr + 2]) << 8) | int(a[iaaddr + 3])
+            if alen < 24 {
+                common.info("IAADDR option is too short:" + alen.toStr() + " bytes")
+                continue
+            }
+            var addr: []byte = array(16, byte(0))
+            for i in 0..16 { addr[i] = a[iaaddr + 4 + i] }
+            l.requested = Some(addr)
+            let leaseSeconds = common.get32(&a, iaaddr + 4 + 16 + 4)
+            common.info("IPv6 obtained, lease time " + leaseSeconds.toStr())
+            addressTimeout = toSigned32(leaseSeconds)
+            if addressTimeout == 0 {
+                common.info("lease revoked, entering init state")
+                deconfigPauseAndInit(mut &c)
+                l.requested = None
+                setInit(mut &c, mut &l)
+                continue
+            }
+        }
+        if wantPrefix {
+            let ia = common.d6CopyOption(&pkt, common.D6_OPTIONS_OFF, end, common.D6_OPT_IA_PD)
+            c.iaPd = ia
+            var a: []byte = []
+            match c.iaPd {
+                Some(x) { a = x.clone() }
+                None {
+                    common.info("no IA_PD option, ignoring packet")
+                    continue
+                }
+            }
+            if len(a) < 12 + 25 {
+                common.info("IA_PD option is too short:" + (len(a) - 4).toStr() + " bytes")
+                continue
+            }
+            let iap = common.d6FindOption(&a, 12, len(a), common.D6_OPT_IAPREFIX)
+            if iap < 0 {
+                common.info("no IAPREFIX option, ignoring packet")
+                continue
+            }
+            let pfxLen = (int(a[iap + 2]) << 8) | int(a[iap + 3])
+            if pfxLen < 4 + 4 + 1 + 16 {
+                common.info("IAPREFIX option is too short:" + pfxLen.toStr() + " bytes")
+                continue
+            }
+            let leaseSeconds = common.get32(&a, iap + 4 + 4)
+            common.info("prefix obtained, lease time " + leaseSeconds.toStr())
+            prefixTimeout = toSigned32(leaseSeconds)
+            if prefixTimeout == 0 {
+                common.info("lease revoked, entering init state")
+                deconfigPauseAndInit(mut &c)
+                l.requested = None
+                setInit(mut &c, mut &l)
+                continue
+            }
+        }
+        if addressTimeout == 0 { addressTimeout = prefixTimeout }
+        if prefixTimeout == 0 { prefixTimeout = addressTimeout }
+        l.leaseRemaining = if prefixTimeout < addressTimeout { prefixTimeout } else { addressTimeout }
+        if l.leaseRemaining < 0 { l.leaseRemaining = INT_MAX }
+        if o.on('l') {
+            // TODO (as the C): request OPTION_INFORMATION_REFRESH_TIME (32)
+            l.leaseRemaining = 24 * 60 * 60
+        }
+        // paranoia: must not be too small
+        if l.leaseRemaining < 30 { l.leaseRemaining = 30 }
+
+        // enter bound state
+        let start = time.monotonicSec()
+        runScript(mut &c, true, &pkt, end, if c.state == REQUESTING { "bound" } else { "renew" })
+        l.leaseRemaining -= (time.monotonicSec() - start) & 0xffffffff
+        if l.leaseRemaining < 0 { l.leaseRemaining = 0 }
+        if o.on('q') { break }
+        // future renew failures should not exit (the C clears OPT_n)
+        noLeaseExit = false
+        // if not -f, background now (and do not background again)
+        if !foreground {
+            clientBackground(&c)
+            background = false
+            foreground = true
+        }
+        // BOUND_for_half_lease
+        l.timeout = (l.leaseRemaining & 0xffffffff) / 2
+        c.state = BOUND
+        l.packetNum = 0
+        continue
+    }
+
+    if o.on('R') { performRelease(mut &c, l.requested.clone()) }
+    match c.pidfile {
+        Some(p) { xfuncs_j.removePidfile(&p) }
+        None {}
+    }
+    return l.retval
+}
+
+// leaseFail: the shared leasefail label. Returns 1 to exit with 1 (-n).
+fn leaseFail(c: mut &C, l: mut &L, b: bool, n: bool, tryagainTimeout: int): int {
+    if b {
+        common.info("no lease, forking to background")
+        clientBackground(&c)
+        // do not background again (the C sets OPT_f)
+    } else if n {
+        common.info("no lease, failing")
+        l.retval = 1
+        return 1
+    }
+    // Wait before trying again
+    l.timeout = tryagainTimeout
+    l.packetNum = 0
+    return 0
+}
+
+fn toSigned32(v: int): int {
+    if v >= 0x80000000 { return v - 0x100000000 }
+    return v
+}

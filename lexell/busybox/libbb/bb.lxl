@@ -1,0 +1,395 @@
+// bb: the core of libbb for the Lexell port: the applet's name, the exit code
+// of a fatal error (xfunc_error_retval), error messages in BusyBox's form
+// ("applet: message[: strerror]"), usage text, and standard output.
+//
+// Standard output is the runtime's buffer (print); everything that writes to
+// descriptor 1 directly, forks or execs calls flushAll first, as BusyBox calls
+// fflush_all. Standard error is unbuffered.
+
+import "../usage_data" as ud
+import "./sys"
+import "ffi"
+import "io"
+import "os"
+import "task"
+
+var APPLET: str = "busybox"
+var RETVAL: int = 1
+var OUT_ERR: int = 0             // the errno of the first failed stdout write
+var LOGMODE_ON: bool = true     // logmode != 0: false after "logmode = 0" (cmp -s, grep -s...)
+var OUT_TTY: int = -1            // stdout is a terminal: 1, not: 0, not known yet: -1
+
+pub const BANNER: str = "BusyBox v1.39.0.git (Lexell port)"
+
+pub const MSG_MEMORY_EXHAUSTED: str = "out of memory"
+pub const MSG_READ_ERROR: str = "read error"
+pub const MSG_WRITE_ERROR: str = "write error"
+pub const MSG_UNKNOWN: str = "(unknown)"
+pub const MSG_PERM_DENIED_ARE_YOU_ROOT: str = "permission denied (are you root?)"
+pub const MSG_YOU_MUST_BE_ROOT: str = "you must be root"
+pub const MSG_STANDARD_INPUT: str = "standard input"
+pub const MSG_STANDARD_OUTPUT: str = "standard output"
+
+// ---------------------------------------------------------------- applet state
+
+pub fn setApplet(name: &str) { APPLET = name.clone() }
+// applet_name.
+pub fn applet(): str { return APPLET.clone() }
+// xfunc_error_retval: the exit code of the x... functions' deaths.
+pub fn setRetval(code: int) { RETVAL = code }
+pub fn retval(): int { return RETVAL }
+
+// Whether the environment variable name is set.
+pub fn hasEnv(name: &str): bool { return sys.getenv(name).isSome() }
+// getenv.
+pub fn getenv(name: &str): Option[str] { return sys.getenv(name) }
+
+// ---------------------------------------------------------------- output
+
+// Whether standard output is a terminal (then output is line buffered, as stdio's).
+pub fn stdoutIsTty(): bool {
+    if OUT_TTY < 0 { OUT_TTY = if sys.isatty(1) { 1 } else { 0 } }
+    return OUT_TTY == 1
+}
+
+fn lineFlush(s: &str) {
+    if stdoutIsTty() {
+        for b in s.bytes() {
+            if b == '\n' {
+                flushAll()
+                return
+            }
+        }
+    }
+}
+
+// Writes s to standard output (buffered; line buffered on a terminal).
+pub fn out(s: &str) {
+    print(s)
+    lineFlush(s)
+}
+pub fn outByte(b: byte) {
+    print(strFromBytes(&[b]))
+    if b == '\n' && stdoutIsTty() { flushAll() }
+}
+pub fn outLine(s: &str) {
+    print(s)
+    print("\n")
+    if stdoutIsTty() { flushAll() }
+}
+// Writes raw bytes to standard output, after what is buffered.
+pub fn outBytes(b: &[byte]): bool {
+    if !flushAll() { return false }
+    if len(b) == 0 { return true }
+    if sys.fullWrite(1, b, len(b)) != len(b) {
+        if OUT_ERR == 0 { OUT_ERR = sys.errno() }
+        return false
+    }
+    return true
+}
+
+// fflush_all: writes what standard output holds; false (errno kept) when it fails.
+pub fn flushAll(): bool {
+    match io.flushStdout() {
+        Ok(_) { return OUT_ERR == 0 }
+        Err(e) {
+            if OUT_ERR == 0 { OUT_ERR = e.errno }
+            return false
+        }
+    }
+}
+
+// The errno of the first failed write to standard output, 0 if none.
+pub fn outError(): int { return OUT_ERR }
+
+// clearerr(stdout): forget a failed write (the ash builtin runner reports it once per command).
+pub fn clearOutError() { OUT_ERR = 0 }
+
+var GOT_SIGNAL: int = 0
+
+// bb_got_signal (libbb/signals.c): the last signal a handler saw, 0 for none. The shell's
+// handler sets it so that read_line_input and the read builtin can be interrupted.
+pub fn gotSignal(): int { return GOT_SIGNAL }
+pub fn setGotSignal(n: int) { GOT_SIGNAL = n }
+
+// fflush_stdout_and_exit: dies with "standard output: ERR" if stdout cannot be written.
+pub fn fflushStdoutAndExit(code: int): never {
+    if !flushAll() {
+        errorMsgErrno(MSG_STANDARD_OUTPUT, OUT_ERR)
+        die()
+    }
+    xexit(code)
+}
+
+// exit(code): flushes standard output and leaves.
+pub fn xexit(code: int): never {
+    flushAll()
+    os.quit(code)
+}
+
+var DIE_UNLINK: str = ""         // die_func: a file to remove when an x...() function dies (sed -i)
+
+// die_func = cleanup: the file to unlink when xfunc_die runs ("" for none).
+pub fn setDieUnlink(path: &str) { DIE_UNLINK = path.clone() }
+
+// die_func for the shells: 1 = fflush_and__exit (_exit(xfunc_error_retval) without the
+// at-exit work), 2 = fflush_restore_ttypgrp_and__exit (the same, after giving the terminal back
+// to the saved process group when in the top-level shell). 0 (the default): exit().
+var DIE_MODE: int = 0
+var DIE_TTY_FD: int = 0
+var DIE_TTY_PGRP: int = 0
+var DIE_ROOT_PID: int = 0
+extern "c" fn cDieTcsetpgrp(fd: i32, pgrp: i32): i32 as "tcsetpgrp"
+extern "c" fn cDieSigmask(how: i32, set: ptr, old: ptr): i32 as "pthread_sigmask"
+
+pub fn setDieMode(mode: int) { DIE_MODE = mode }
+pub fn setDieTty(fd: int, pgrp: int, rootPid: int) {
+    DIE_TTY_FD = fd
+    DIE_TTY_PGRP = pgrp
+    DIE_ROOT_PID = rootPid
+}
+
+// xfunc_die: exit(xfunc_error_retval).
+pub fn die(): never {
+    if len(DIE_UNLINK) > 0 {
+        let p = DIE_UNLINK.clone()
+        sys.unlink(&p)
+    }
+    if DIE_MODE != 0 {
+        flushAll()
+        if DIE_MODE == 2 && DIE_TTY_PGRP != 0 && sys.getpid() == DIE_ROOT_PID {
+            // Disable all signals: job control, SIGPIPE, etc. Mostly paranoid measure, to
+            // prevent infinite SIGTTOU.
+            var all = ffi.alloc(128)
+            for i in 0..128 { all.set(i, byte(255)) }
+            cDieSigmask(i32(0), all.ptr(), nullPtr())
+            cDieTcsetpgrp(i32(DIE_TTY_FD), i32(DIE_TTY_PGRP))
+        }
+        sys.exitNow(RETVAL)
+    }
+    xexit(RETVAL)
+}
+
+// ---------------------------------------------------------------- messages
+
+// logmode = 0 (false) silences every message below; LOGMODE_STDIO (true) restores them.
+pub fn setLogmode(on: bool) { LOGMODE_ON = on }
+
+fn emit(msg: &str, strerr: &str, hasErr: bool) {
+    if !LOGMODE_ON { return }
+    flushAll()
+    var m = APPLET.clone()
+    m += ": "
+    m += msg
+    if hasErr {
+        m += ": "                     // even after an empty message: "yes: : Broken pipe"
+        m += strerr
+    }
+    m += "\n"
+    sys.writeStr(2, &m)
+}
+
+// bb_error_msg.
+pub fn errorMsg(msg: &str) { emit(msg, "", false) }
+// bb_error_msg_and_die.
+pub fn errorMsgAndDie(msg: &str): never {
+    emit(msg, "", false)
+    die()
+}
+// bb_perror_msg: the message, then strerror(errno) ("" for perror_nomsg).
+pub fn perrorMsg(msg: &str) {
+    let e = sys.errno()
+    // Guard against "<error message>: Success"
+    if e == 0 {
+        emit(msg, "", false)
+        return
+    }
+    emit(msg, &sys.strerror(e), true)
+}
+pub fn perrorMsgAndDie(msg: &str): never {
+    perrorMsg(msg)
+    die()
+}
+// bb_perror_nomsg_and_die.
+// (BusyBox's bb_perror_nomsg_and_die is bb_simple_perror_msg_and_die(""): "applet: : ERR".)
+pub fn perrorNomsgAndDie(): never { perrorMsgAndDie("") }
+// The message with a given errno's text.
+pub fn errorMsgErrno(msg: &str, e: int) { emit(msg, &sys.strerror(e), true) }
+pub fn errorMsgErrnoAndDie(msg: &str, e: int): never {
+    emit(msg, &sys.strerror(e), true)
+    die()
+}
+// bb_info_msg: the same form as an error message, on stderr.
+pub fn infoMsg(msg: &str) { emit(msg, "", false) }
+
+// "can't open 'F'" + strerror, as BusyBox's open_or_warn.
+pub fn perrorCantOpen(path: &str) { perrorMsg("can't open '" + path + "'") }
+
+// ---------------------------------------------------------------- usage
+
+fn usageIndex(name: &str): int {
+    var lo = 0
+    var hi = len(ud.NAMES)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let c = ud.NAMES[mid].cmp(name)
+        if c == 0 { return mid }
+        if c < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    return -1
+}
+
+// The usage text of applet name (trivial, "\n\n", full), or None.
+pub fn usageText(name: &str): Option[str] {
+    let i = usageIndex(name)
+    if i < 0 { return None }
+    return Some(ud.USAGE[i].clone())
+}
+
+// The install directory of applet name: 0 /, 1 /bin, 2 /sbin, 3 /usr/bin, 4 /usr/sbin.
+pub fn installDir(name: &str): int {
+    let i = usageIndex(name)
+    if i < 0 { return 3 }
+    return int(ud.DIRS[i])
+}
+
+// bb_show_usage: the banner and usage, on stderr (exit RETVAL) or, when RETVAL
+// is 0 (--help), on stdout.
+pub fn showUsage(): never {
+    let fd = if RETVAL != 0 { 2 } else { 1 }
+    // (no flush of stdout first: appletlib.c's bb_show_usage writes with full_write; what stdio holds comes out at exit)
+    var m = BANNER.clone()
+    m += " multi-call binary.\n"
+    let name = APPLET.clone()
+    match usageText(&name) {
+        Some(u) {
+            if len(u) > 0 && u[0] == 8 {
+                m += "\nNo help available\n"
+            } else {
+                m += "\nUsage: "
+                m += APPLET
+                if len(u) > 0 {
+                    if u[0] != '\n' { m += " " }
+                    m += u
+                }
+                m += "\n"
+            }
+        }
+        None { die() }
+    }
+    sys.writeStr(fd, &m)
+    die()
+}
+
+// ---------------------------------------------------------------- paths
+
+// bb_get_last_path_component_nostrip: what follows the last '/' ("" for "dir/").
+pub fn lastComponentNostrip(path: &str): &str {
+    var i = len(path) - 1
+    while i >= 0 {
+        if path[i] == '/' {
+            if i == 0 && len(path) == 1 { return path }   // "/" stays "/"
+            return path[i + 1..]
+        }
+        i -= 1
+    }
+    return path
+}
+
+// bb_get_last_path_component_strip: the last component, ignoring trailing
+// slashes ("/" stays "/").
+pub fn lastComponentStrip(path: &str): &str {
+    var end = len(path)
+    while end > 1 && path[end - 1] == '/' { end -= 1 }
+    return lastComponentNostrip(path[0..end])
+}
+
+// bb_basename: what follows the last '/'.
+pub fn basename(path: &str): &str { return lastComponentNostrip(path) }
+
+// concat_path_file: path + "/" + name, without doubling a slash.
+pub fn concatPath(path: &str, name: &str): str {
+    var r = path.clone()
+    var n = name
+    while len(n) > 0 && n[0] == '/' { n = n[1..] }
+    if len(r) == 0 { return n.clone() }   // an empty path adds no slash
+    if r[len(r) - 1] != '/' { r += "/" }
+    r += n
+    return r
+}
+
+// concat_subpath_file: None for "." and "..", else concatPath.
+pub fn concatSubpath(path: &str, name: &str): Option[str] {
+    if name == "." || name == ".." { return None }
+    return Some(concatPath(path, name))
+}
+
+// DOT_OR_DOTDOT.
+pub fn dotOrDotdot(name: &str): bool { return name == "." || name == ".." }
+
+// ---------------------------------------------------------------- misc
+
+// The process arguments (argv[0] first).
+pub fn argv(): []str { return os.argv() }
+
+// C's atoi (leading blanks, a sign, digits; 0 when there are none).
+fn atoiC(s: &str): int {
+    var i = 0
+    while i < len(s) && (s[i] == ' ' || (s[i] >= 9 && s[i] <= 13)) { i += 1 }
+    var neg = false
+    if i < len(s) && (s[i] == '-' || s[i] == '+') {
+        neg = s[i] == '-'
+        i += 1
+    }
+    var v = 0
+    while i < len(s) && s[i] >= '0' && s[i] <= '9' {
+        v = v * 10 + int(s[i] - '0')
+        if v > 0x7fffffff { v = v & 0xffffffff }
+        i += 1
+    }
+    v = if neg { -v } else { v }
+    v = v & 0xffffffff
+    return if v >= 0x80000000 { v - 0x100000000 } else { v }
+}
+
+// get_terminal_width: the width of the terminal on fd (-1: the first of
+// stdout, stderr, stdin that is one, else /dev/tty). $COLUMNS overrides the
+// ioctl (libbb/xfuncs.c, wh_helper); a value <= 1 or >= 30000 gives 80.
+pub fn terminalWidth(fd: int): int {
+    var f = fd
+    var closeMe = -1
+    if f == -1 {
+        if sys.isatty(1) {
+            f = 1
+        } else if sys.isatty(2) {
+            f = 2
+        } else if sys.isatty(0) {
+            f = 0
+        } else {
+            closeMe = sys.open("/dev/tty", sys.O_RDONLY)
+            f = closeMe
+        }
+    }
+    var win: []byte = array(8, byte(0))   // struct winsize: rows, cols, xpixel, ypixel (u16)
+    sys.ioctl(f, 0x5413, mut &win)         // TIOCGWINSZ
+    var value = int(win[2]) | (int(win[3]) << 8)
+    if closeMe >= 0 { sys.close(closeMe) }
+    match sys.getenv("COLUMNS") {
+        Some(c) { value = atoiC(&c) }
+        None {}
+    }
+    if value <= 1 || value >= 30000 { value = 80 }
+    return value
+}
+
+// ---- signals (SIGNALS.md, design/signals.md)
+
+// BB_FATAL_SIGS: the signals that would otherwise kill us, except those from bugs (SEGV, ILL,
+// FPE). An applet that cleans up before dying binds them with task.cancelOn(&bb.fatalSigs()).
+pub fn fatalSigs(): []int {
+    return [task.SIGHUP, task.SIGINT, task.SIGTERM, task.SIGPIPE, task.SIGQUIT, 6, task.SIGALRM,
+            26, 24, 25, task.SIGUSR1, task.SIGUSR2]          // ABRT, VTALRM, XCPU, XFSZ
+}
+
+// kill_myself_with_sig: the signal's default action, so the parent sees us killed by it.
+pub fn killMyselfWithSig(sig: int): never { task.dieBySignal(sig) }

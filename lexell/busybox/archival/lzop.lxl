@@ -1,0 +1,426 @@
+// archival/lzop.c: mini lzop, from the .lzo file format of lzop 1.02 and the
+// LZO 2.03 compressors. Compression is lzo1x_1 (the default) or lzo1x_1_15
+// (-1); high compression (-7 -8 -9) is not compiled in, as in the reference
+// build (LZOP_COMPR_HIGH is off), and neither are unlzop and lzopcat.
+// applet: lzop
+
+import "../libbb/bb"
+import "../libbb/crc32"
+import "../libbb/getopt"
+import "../libbb/sys"
+import "../libbb/xio"
+import "./bbunzip"
+import "./libarchive/bb_archive" as ar
+import "./libarchive/liblzo" as lz
+import "./libarchive/lzo1x_1"
+import "./libarchive/lzo1x_1o"
+import "./libarchive/lzo1x_d"
+
+const LZOP_VERSION: int = 0x1010
+
+const M_LZO1X_1: int = 1
+const M_LZO1X_1_15: int = 2
+const M_LZO1X_999: int = 3
+
+const F_ADLER32_D: int = 0x00000001
+const F_ADLER32_C: int = 0x00000002
+const F_H_EXTRA_FIELD: int = 0x00000040
+const F_CRC32_D: int = 0x00000100
+const F_CRC32_C: int = 0x00000200
+const F_H_FILTER: int = 0x00000800
+const F_H_CRC32: int = 0x00001000
+const F_OS_UNIX: int = 0x03000000
+const F_RESERVED: int = 0x000fc000      // ~(F_MASK | F_OS_MASK | F_CS_MASK)
+
+const OPT_STDOUT: int = 1 << 0
+const OPT_FORCE: int = 1 << 1
+const OPT_KEEP: int = 1 << 2
+const OPT_VERBOSE: int = 1 << 3
+const OPT_QUIET: int = 1 << 4
+const OPT_DECOMPRESS: int = 1 << 5
+const OPT_TEST: int = 1 << 6
+const OPT_1: int = 1 << 7
+const OPT_7: int = 1 << 13
+const OPT_8: int = 1 << 14
+const OPT_9: int = 1 << 15
+const OPT_C: int = 1 << 16
+const OPT_F: int = 1 << 17
+const OPT_K: int = 1 << 18
+const OPT_789: int = OPT_7 | OPT_8 | OPT_9
+
+const LZO_BLOCK_SIZE: int = 256 * 1024
+const MAX_BLOCK_SIZE: int = 64 * 1024 * 1024
+
+const LZOP_MAGIC: []byte = [0x89, 0x4c, 0x5a, 0x4f, 0x00, 0x0d, 0x0a, 0x1a, 0x0a]
+
+// option_mask32
+var OPTS: int = 0
+// G.chksum
+var CK_ADLER: int = 1
+var CK_CRC: int = 0
+var CRC_TABLE: []u32 = []
+
+fn maxCompressedSize(x: int): int { return x + x / 16 + 64 + 3 }
+
+// lzo_adler32
+fn lzoAdler32(adler: int, buf: &[byte], from: int, n: int): int {
+    let base = 65521
+    let nmax = 5552
+    var s1 = adler & 0xffff
+    var s2 = (adler >> 16) & 0xffff
+    var len0 = n
+    var p = from
+    while len0 > 0 {
+        var k = if len0 < nmax { len0 } else { nmax }
+        len0 -= k
+        while k > 0 {
+            s1 += int(buf[p])
+            s2 += s1
+            p += 1
+            k -= 1
+        }
+        s1 = s1 % base
+        s2 = s2 % base
+    }
+    return (s2 << 16) | s1
+}
+
+// lzo_crc32
+fn lzoCrc32(c: int, buf: &[byte], from: int, n: int): int {
+    var v = u32(~c & 0xffffffff)
+    for i in 0..n { v = CRC_TABLE[int((v & 0xff) ^ u32(buf[from + i]))] ^ (v >> 8) }
+    return int(~v) & 0xffffffff
+}
+
+fn initChksum() {
+    CK_ADLER = 1
+    CK_CRC = 0
+}
+
+fn addBytesToChksum(buf: &[byte], n: int) {
+    CK_ADLER = lzoAdler32(CK_ADLER, buf, 0, n)
+    CK_CRC = lzoCrc32(CK_CRC, buf, 0, n)
+}
+
+fn chksumGetresult(hFlags32: int): int {
+    return if (hFlags32 & F_H_CRC32) != 0 { CK_CRC } else { CK_ADLER }
+}
+
+fn be32(b: &[byte], at: int): int {
+    return (int(b[at]) << 24) | (int(b[at + 1]) << 16) | (int(b[at + 2]) << 8) | int(b[at + 3])
+}
+
+fn putBe32(b: mut &[byte], at: int, v: int) {
+    b[at] = byte((v >> 24) & 255)
+    b[at + 1] = byte((v >> 16) & 255)
+    b[at + 2] = byte((v >> 8) & 255)
+    b[at + 3] = byte(v & 255)
+}
+
+// read32
+fn read32(): int {
+    let b = ar.xread(0, 4)
+    return be32(&b, 0)
+}
+
+// f_read: bytes of stdin, checksummed
+fn fRead(n: int): []byte {
+    let b = ar.xread(0, n)
+    addBytesToChksum(&b, n)
+    return b
+}
+
+fn fRead32(): int {
+    let b = fRead(4)
+    return be32(&b, 0)
+}
+
+fn write32(v: int) {
+    var b: []byte = array(4, byte(0))
+    putBe32(mut &b, 0, v)
+    xio.xwrite(1, &b)
+}
+
+fn fWrite(buf: &[byte], n: int) {
+    xio.xwrite(1, &buf[0..n])
+    addBytesToChksum(buf, n)
+}
+
+// lzo_check
+fn lzoCheckAdler(buf: &[byte], from: int, n: int, ref: int) {
+    if lzoAdler32(1, buf, from, n) != ref { bb.errorMsgAndDie("checksum error") }
+}
+
+fn lzoCheckCrc(buf: &[byte], from: int, n: int, ref: int) {
+    if lzoCrc32(0, buf, from, n) != ref { bb.errorMsgAndDie("checksum error") }
+}
+
+type Header = record {
+    version: int
+    libVersion: int
+    versionNeeded: int
+    method: int
+    level: int
+    flags32: int
+    mode: int
+    mtime: int
+    gmtdiff: int
+    nameLen: int
+}
+
+fn newHeader(): Header {
+    return Header{version: 0, libVersion: 0, versionNeeded: 0, method: 0, level: 0, flags32: 0, mode: 0, mtime: 0,
+        gmtdiff: 0, nameLen: 0}
+}
+
+// lzo_compress
+fn lzoCompress(h: &Header): int {
+    let blockSize = LZO_BLOCK_SIZE
+    var b1: []byte = array(blockSize, byte(0))
+    var b2: []byte = array(maxCompressedSize(blockSize), byte(0))
+    // the work memory: one dictionary for the whole run
+    var dict: []int = array(if h.method == M_LZO1X_1 { lzo1x_1.LZO1X_1_DICT_ENTRIES } else { lzo1x_1o.LZO1X_1_15_DICT_ENTRIES }, -1)
+    while true {
+        let l = sys.fullRead(0, mut &b1, blockSize)
+        let srcLen = if l > 0 { l } else { 0 }
+        if srcLen == 0 {
+            write32(0)
+            break
+        }
+        var words: []byte = []
+        var w: []byte = array(4, byte(0))
+        putBe32(mut &w, 0, srcLen)
+        for k in 0..4 { append(mut &words, w[k]) }
+        var dAdler32 = 0
+        if (h.flags32 & F_ADLER32_D) != 0 { dAdler32 = lzoAdler32(1, &b1, 0, srcLen) }
+        var res = lz.LzoResult{status: 0, outLen: 0}
+        if h.method == M_LZO1X_1 {
+            res = lzo1x_1.lzo1x1Compress(&b1, srcLen, mut &b2, mut &dict)
+        } else {
+            res = lzo1x_1o.lzo1x115Compress(&b1, srcLen, mut &b2, mut &dict)
+        }
+        if res.status != 0 { bb.errorMsgAndDie("internal error: compression") }
+        let dstLen = res.outLen
+        if dstLen < srcLen {
+            putBe32(mut &w, 0, dstLen)
+        } else {
+            putBe32(mut &w, 0, srcLen)
+        }
+        for k in 0..4 { append(mut &words, w[k]) }
+        if (h.flags32 & F_ADLER32_D) != 0 {
+            putBe32(mut &w, 0, dAdler32)
+            for k in 0..4 { append(mut &words, w[k]) }
+        }
+        if dstLen < srcLen {
+            if (h.flags32 & F_ADLER32_C) != 0 {
+                putBe32(mut &w, 0, lzoAdler32(1, &b2, 0, dstLen))
+                for k in 0..4 { append(mut &words, w[k]) }
+            }
+        }
+        xio.xwrite(1, &words)
+        if dstLen < srcLen {
+            xio.xwrite(1, &b2[0..dstLen])
+        } else {
+            xio.xwrite(1, &b1[0..srcLen])
+        }
+    }
+    return 1
+}
+
+// lzo_decompress
+fn lzoDecompress(hFlags32: int): int {
+    var blockSize = LZO_BLOCK_SIZE
+    var mcsBlockSize = maxCompressedSize(blockSize)
+    var b2: []byte = []
+    var haveB2 = false
+    while true {
+        var cAdler32 = 0
+        var dAdler32 = 0
+        var cCrc32 = 0
+        var dCrc32 = 0
+        let dstLen = read32()
+        if dstLen == 0 { break }
+        if dstLen > MAX_BLOCK_SIZE { bb.errorMsgAndDie("corrupted data") }
+        let srcLen = read32()
+        if srcLen <= 0 || srcLen > dstLen { bb.errorMsgAndDie("corrupted data") }
+        if dstLen > blockSize {
+            b2 = []
+            haveB2 = false
+            blockSize = dstLen
+            mcsBlockSize = maxCompressedSize(blockSize)
+        }
+        if (hFlags32 & F_ADLER32_D) != 0 { dAdler32 = read32() }
+        if (hFlags32 & F_CRC32_D) != 0 { dCrc32 = read32() }
+        if srcLen < dstLen {
+            if (hFlags32 & F_ADLER32_C) != 0 { cAdler32 = read32() }
+            if (hFlags32 & F_CRC32_C) != 0 { cCrc32 = read32() }
+        }
+        if !haveB2 {
+            b2 = array(mcsBlockSize, byte(0))
+            haveB2 = true
+        }
+        let b1 = mcsBlockSize - srcLen
+        // xread(0, b1, src_len)
+        let chunk = ar.xread(0, srcLen)
+        for i in 0..srcLen { b2[b1 + i] = chunk[i] }
+        var dstOff = b1
+        if srcLen < dstLen {
+            if (OPTS & OPT_F) == 0 {
+                if (hFlags32 & F_ADLER32_C) != 0 { lzoCheckAdler(&b2, b1, srcLen, cAdler32) }
+                if (hFlags32 & F_CRC32_C) != 0 { lzoCheckCrc(&b2, b1, srcLen, cCrc32) }
+            }
+            let r = lzo1x_d.decompressSafe(mut &b2, b1, srcLen, dstLen)
+            if r.status != 0 || dstLen != r.outLen { bb.errorMsgAndDie("corrupted data") }
+            dstOff = 0
+        }
+        if (OPTS & OPT_F) == 0 {
+            if (hFlags32 & F_ADLER32_D) != 0 { lzoCheckAdler(&b2, dstOff, dstLen, dAdler32) }
+            if (hFlags32 & F_CRC32_D) != 0 { lzoCheckCrc(&b2, dstOff, dstLen, dCrc32) }
+        }
+        xio.xwrite(1, &b2[dstOff..dstOff + dstLen])
+    }
+    return 1
+}
+
+fn checkMagic() {
+    let magic = ar.xread(0, 9)
+    for i in 0..9 {
+        if magic[i] != LZOP_MAGIC[i] { bb.errorMsgAndDie("bad magic number") }
+    }
+}
+
+fn writeHeader(h: &Header) {
+    xio.xwrite(1, &LZOP_MAGIC)
+    initChksum()
+    var b: []byte = array(25, byte(0))
+    b[0] = byte(h.version >> 8)
+    b[1] = byte(h.version & 255)
+    b[2] = byte(h.libVersion >> 8)
+    b[3] = byte(h.libVersion & 255)
+    b[4] = byte(h.versionNeeded >> 8)
+    b[5] = byte(h.versionNeeded & 255)
+    b[6] = byte(h.method)
+    b[7] = byte(h.level)
+    putBe32(mut &b, 8, h.flags32)
+    putBe32(mut &b, 12, h.mode)
+    putBe32(mut &b, 16, h.mtime)
+    putBe32(mut &b, 20, h.gmtdiff)
+    b[24] = byte(h.nameLen)
+    fWrite(&b, 25)
+    write32(chksumGetresult(h.flags32))
+}
+
+// read_header: 0 on success, else the error number
+fn readHeader(h: mut &Header): int {
+    initChksum()
+    let b = fRead(25)
+    h.version = (int(b[0]) << 8) | int(b[1])
+    h.libVersion = (int(b[2]) << 8) | int(b[3])
+    h.versionNeeded = (int(b[4]) << 8) | int(b[5])
+    h.method = int(b[6])
+    h.level = int(b[7])
+    h.flags32 = be32(&b, 8)
+    h.mode = be32(&b, 12)
+    h.mtime = be32(&b, 16)
+    h.gmtdiff = be32(&b, 20)
+    h.nameLen = int(b[24])
+    if h.version < 0x0940 { return 3 }
+    if h.versionNeeded > LZOP_VERSION { return 16 }
+    if h.versionNeeded < 0x0940 { return 3 }
+    if h.method <= 0 { return 14 }
+    if h.method == M_LZO1X_1 {
+        if h.level == 0 { h.level = 3 }
+    } else if h.method == M_LZO1X_1_15 {
+        if h.level == 0 { h.level = 1 }
+    } else if h.method == M_LZO1X_999 {
+        if h.level == 0 { h.level = 9 }
+    } else {
+        return -1
+    }
+    if h.level < 1 || h.level > 9 { return 15 }
+    if (h.flags32 & F_H_FILTER) != 0 { return 16 }
+    if (h.flags32 & F_RESERVED) != 0 { return -13 }
+    let l = h.nameLen
+    if l > 0 { fRead(l) }
+    let checksum = chksumGetresult(h.flags32)
+    if read32() != checksum { return 2 }
+    if (h.flags32 & F_H_EXTRA_FIELD) != 0 {
+        initChksum()
+        let extraFieldLen = fRead32()
+        var k = 0
+        while k < extraFieldLen {
+            fRead(1)
+            k += 1
+        }
+        let checksum2 = chksumGetresult(h.flags32)
+        let extraFieldChecksum = read32()
+        if extraFieldChecksum != checksum2 { return 3 }
+    }
+    return 0
+}
+
+// lzo_set_method
+fn lzoSetMethod(h: mut &Header) {
+    h.method = M_LZO1X_1
+    var level = 5
+    if (OPTS & OPT_1) != 0 {
+        h.method = M_LZO1X_1_15
+        level = 1
+    }
+    if (OPTS & OPT_789) != 0 { bb.errorMsgAndDie("high compression not compiled in") }
+    h.level = level
+}
+
+fn doLzoCompress(): int {
+    var h = newHeader()
+    lzoSetMethod(mut &h)
+    h.version = LZOP_VERSION & 0xffff
+    h.versionNeeded = 0x0940
+    h.libVersion = lz.LZO_VERSION & 0xffff
+    h.flags32 = F_OS_UNIX
+    if (OPTS & OPT_F) == 0 || h.method == M_LZO1X_999 {
+        h.flags32 = h.flags32 | F_ADLER32_D
+        if (OPTS & OPT_C) != 0 { h.flags32 = h.flags32 | F_ADLER32_C }
+    }
+    writeHeader(&h)
+    return lzoCompress(&h)
+}
+
+fn doLzoDecompress(): int {
+    checkMagic()
+    var h = newHeader()
+    let r = readHeader(mut &h)
+    if r != 0 { bb.errorMsgAndDie("header_error " + r.toStr()) }
+    return lzoDecompress(h.flags32)
+}
+
+// make_new_name_lzop
+fn makeNewNameLzop(filename: &str, expectedExt: &str): Option[str] {
+    if (OPTS & OPT_DECOMPRESS) != 0 {
+        var dot = -1
+        var i = len(filename)
+        while i > 0 {
+            i -= 1
+            if filename[i] == '.' { dot = i; break }
+        }
+        if dot < 0 || filename[dot + 1..] != "lzo" { return Some(filename + ".out") }
+        return Some(filename[0..dot].clone())
+    }
+    return Some(filename + ".lzo")
+}
+
+// pack_lzop
+fn packLzop(xstate: mut &ar.XState): int {
+    if (OPTS & OPT_DECOMPRESS) != 0 { return doLzoDecompress() }
+    return doLzoCompress()
+}
+
+pub fn main(argv: []str): int {
+    let o = getopt.getopt32(&argv, "cfUvqdt123456789CFk")
+    var opts = o.flags
+    opts = opts ^ OPT_KEEP
+    if (opts & OPT_K) != 0 { opts = opts | OPT_KEEP }
+    OPTS = opts
+    CRC_TABLE = crc32.newTableLe()
+    return bbunzip.bbunpack(&o.argv, opts, packLzop, makeNewNameLzop, "")
+}

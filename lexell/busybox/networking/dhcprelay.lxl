@@ -1,0 +1,191 @@
+// dhcprelay: relay DHCP requests between clients and a server (networking/udhcp/dhcprelay.c).
+// applet: dhcprelay
+//
+// SIGNALS: the C installs no handlers; the default action of a fatal signal ends
+// the relay. There is no signal pipe and nothing to migrate.
+
+import "collections"
+import "../libbb/bb"
+import "../libbb/errnoset"
+import "../libbb/poll_wait"
+import "../libbb/sys"
+import "../libbb/time"
+import "./udhcp/common"
+
+const SERVER_PORT: int = 67
+const MAX_LIFETIME: int = 2 * 60       // lifetime of an xid entry in sec
+const SELECT_TIMEOUT: int = MAX_LIFETIME / 8
+
+// struct xid_item: a client waiting for a reply, keyed on the transaction id.
+type XidItem = record { timestamp: int; ifaceNo: int; xid: int; port: int; addr: []byte }
+var XID_LIST: []XidItem = []
+
+fn copyItem(it: &XidItem): XidItem {
+    return XidItem{timestamp: it.timestamp, ifaceNo: it.ifaceNo, xid: it.xid, port: it.port,
+        addr: collections.copyOf(&it.addr)}
+}
+
+// xid_add: prepend.
+fn xidAdd(xid: int, port: int, addr: &[byte], ifaceNo: int) {
+    let old = XID_LIST.clone()
+    var items: []XidItem = []
+    append(mut &items, XidItem{timestamp: time.monotonicSec(), ifaceNo: ifaceNo, xid: xid, port: port,
+        addr: collections.copyOf(addr)})
+    for i in 0..len(old) { append(mut &items, copyItem(&old[i])) }
+    XID_LIST = items
+}
+
+// xid_expire: (current_time - timestamp) > MAX_LIFETIME, in unsigned arithmetic.
+fn xidExpire() {
+    let now = time.monotonicSec()
+    let old = XID_LIST.clone()
+    var items: []XidItem = []
+    for i in 0..len(old) {
+        if ((now - old[i].timestamp) & 0xffffffff) > MAX_LIFETIME {
+            continue
+        }
+        append(mut &items, copyItem(&old[i]))
+    }
+    XID_LIST = items
+}
+
+fn xidFind(xid: int): int {
+    for i in 0..len(XID_LIST) { if XID_LIST[i].xid == xid { return i } }
+    return -1
+}
+
+fn xidDel(xid: int) {
+    let old = XID_LIST.clone()
+    var items: []XidItem = []
+    for i in 0..len(old) {
+        if old[i].xid != xid { append(mut &items, copyItem(&old[i])) }
+    }
+    XID_LIST = items
+}
+
+// get_dhcp_packet_type: the message type, -1 when this is not a DHCP packet.
+fn getDhcpPacketType(p: &[byte]): int {
+    // it must be either a BOOTREQUEST or a BOOTREPLY
+    if int(p[common.OFF_OP]) != common.BOOTREQUEST && int(p[common.OFF_OP]) != common.BOOTREPLY { return -1 }
+    let o = common.getOption(p, common.DHCP_MESSAGE_TYPE)
+    if o >= 0 { return int(p[o]) }
+    return -1
+}
+
+// make_iface_list: the server iface first, then the comma-separated client ifaces.
+fn makeIfaceList(clients: &str, server: &str): []str {
+    var list: []str = [server.clone()]
+    var start = 0
+    for i in 0..len(clients) {
+        if clients[i] == ',' {
+            append(mut &list, clients[start..i].clone())
+            start = i + 1
+        }
+    }
+    append(mut &list, clients[start..len(clients)].clone())
+    return list
+}
+
+fn sendtoIp4(sock: int, msg: &[byte], msgLen: int, addr: &[byte], port: int): int {
+    var sa: []byte = array(16, byte(0))
+    sa[0] = byte(sys.AF_INET)
+    common.put16(mut &sa, 2, port)
+    for i in 0..4 { sa[4 + i] = addr[i] }
+    errnoset.clearErrno()
+    let rc = sys.sendto(sock, msg, msgLen, 0, &sa, 16)
+    let err = rc - msgLen
+    if err != 0 { bb.perrorMsg("sendto") }
+    return err
+}
+
+// pass_to_server: earlier this checks the type; the xid is remembered for the reply.
+fn passToServer(p: &[byte], packetLen: int, fromIfaceNo: int, fds: &[]int, clientPort: int,
+    clientAddr: &[byte], serverAddr: &[byte]) {
+    let ty = getDhcpPacketType(p)
+    if ty != common.DHCPDISCOVER && ty != common.DHCPREQUEST && ty != common.DHCPDECLINE &&
+        ty != common.DHCPRELEASE && ty != common.DHCPINFORM {
+        return
+    }
+    let xid = common.get32le(p, common.OFF_XID)
+    xidAdd(xid, clientPort, clientAddr, fromIfaceNo)
+    // Send from fds[0] (bound to SERVER_PORT), as RFC 1542 prescribes for relays.
+    sendtoIp4(fds[0], p, packetLen, serverAddr, SERVER_PORT)
+}
+
+fn passToClient(p: &[byte], packetLen: int, fds: &[]int) {
+    let ty = getDhcpPacketType(p)
+    if ty != common.DHCPOFFER && ty != common.DHCPACK && ty != common.DHCPNAK { return }
+    let xid = common.get32le(p, common.OFF_XID)
+    let item = xidFind(xid)
+    if item < 0 { return }
+    let all = XID_LIST.clone()
+    var addr: []byte = all[item].addr.clone()
+    if addr[0] == 0 && addr[1] == 0 && addr[2] == 0 && addr[3] == 0 { addr = [255, 255, 255, 255] }
+    sendtoIp4(fds[all[item].ifaceNo], p, packetLen, &addr, all[item].port)
+    // if send error occurred, we can't do much, hence no check
+    xidDel(xid)
+}
+
+pub fn main(argv: []str): int {
+    var serverAddr: []byte = [255, 255, 255, 255]
+    // dhcprelay CLIENT_IFACE1[,CLIENT_IFACE2...] SERVER_IFACE [SERVER_IP]
+    if len(argv) < 3 { bb.showUsage() }
+    if len(argv) > 3 {
+        match sys.inetAton(argv[3]) {
+            Some(a) { serverAddr = a }
+            None {
+                // glibc's inet_aton leaves ENOENT in errno on a parse error (the C
+                // prints it); the FFI's string copy loses it, so set it again.
+                errnoset.setErrno(sys.ENOENT)
+                bb.perrorMsgAndDie("bad server IP")
+            }
+        }
+    }
+    let ifaceList = makeIfaceList(&argv[1], &argv[2])
+    let numSockets = len(ifaceList)
+
+    // Create sockets and bind one to every iface
+    var fds: []int = []
+    for i in 0..numSockets { append(mut &fds, common.listenSocket(SERVER_PORT, &ifaceList[i])) }
+
+    // Get our IP on server_iface
+    let ri = common.readInterface(&ifaceList[0], false, true, false)
+    if ri.rc != 0 { return 1 }
+    let ourNip = ri.nip
+
+    var buf = common.newPacket()
+    while true {
+        var events: []int = []
+        for i in 0..numSockets { append(mut &events, 1) }
+        var rev: []int = []
+        for i in 0..numSockets { append(mut &rev, 0) }
+        let pr = poll_wait.pollWait(&fds, &events, SELECT_TIMEOUT * 1000, 0, mut &rev)
+        if pr.rc > 0 {
+            // from server
+            if rev[0] != 0 {
+                let packlen = common.recvKernelPacket(mut &buf, fds[0])
+                // NB: we do not check source port here. Should we?
+                // It should be SERVER_PORT.
+                if packlen > 0 { passToClient(&buf, packlen, &fds) }
+            }
+            // from clients
+            for i in 1..numSockets {
+                if rev[i] == 0 { continue }
+                let r = sys.recvfrom(fds[i], mut &buf, common.PKT_SIZE, 0, 16)
+                if r.rc <= 0 { continue }
+                let clientPort = common.get16(&r.sa, 2)
+                var clientAddr: []byte = []
+                for k in 0..4 { append(mut &clientAddr, r.sa[4 + k]) }
+                // Fill giaddr unless it is set: our IP on this client iface,
+                // falling back to our IP on the server iface.
+                let ri2 = common.readInterface(&ifaceList[i], false, true, false)
+                var gateway = ourNip
+                if ri2.rc == 0 { gateway = ri2.nip }
+                common.setNip(mut &buf, common.OFF_GIADDR, gateway)
+                passToServer(&buf, r.rc, i, &fds, clientPort, &clientAddr, &serverAddr)
+            }
+        }
+        xidExpire()
+    }
+    return 0
+}

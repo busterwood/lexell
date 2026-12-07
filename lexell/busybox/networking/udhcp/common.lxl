@@ -1,0 +1,1493 @@
+// The shared udhcp code: networking/udhcp/common.c, packet.c, socket.c, arpping.c and
+// domain_codec.c (CONFIG_UDHCP_DEBUG=2, FEATURE_UDHCP_RFC3397, FEATURE_UDHCP_8021Q,
+// FEATURE_UDHCPD_BOOTP, UDHCPC_SLACK_FOR_BUGGY_SERVERS=80).
+//
+// A struct dhcp_packet is a []byte of PKT_SIZE in wire order (the OFF_* offsets). An IPv4 address
+// ("nip") is an int holding the four bytes big-endian, so 10.1.0.1 is 0x0a010001. An option list
+// (struct option_set) is an OptList: the options [code][len][data] in list order.
+//
+// signalpipe.c is not needed: the daemons wait on a task.signals inbox with io.poll.
+
+import "collections"
+import "ffi"
+import "../../libbb/bb"
+import "../../libbb/compare_string_array"
+import "../../libbb/errnoset"
+import "../../libbb/inet_cksum"
+import "../../libbb/num"
+import "../../libbb/sys"
+import "../../libbb/syslog_j"
+import "../../libbb/time"
+import "../../libbb/trim"
+import "../../libbb/xconnect"
+import "../../libbb/xio"
+
+// ---------------------------------------------------------------- logging
+
+// dhcp_verbose, and logmode's LOGMODE_SYSLOG bit (LOGMODE_STDIO is bb.setLogmode).
+var VERBOSE: int = 0
+var SYSLOG: bool = false
+var STDIO: bool = true
+
+pub fn setVerbose(v: int) { VERBOSE = v }
+pub fn verbose(): int { return VERBOSE }
+// logmode = LOGMODE_NONE / &= ~LOGMODE_STDIO
+pub fn setStdio(on: bool) {
+    STDIO = on
+    bb.setLogmode(on)
+}
+// openlog(applet_name, LOG_PID, LOG_DAEMON); logmode |= LOGMODE_SYSLOG
+pub fn startSyslog() {
+    syslog_j.openlog(&bb.applet(), syslog_j.LOG_PID, 3 << 3)
+    SYSLOG = true
+}
+
+// bb_verror_msg: stderr and/or syslog (the syslog text keeps the newline, as msg_eol).
+fn emit(isInfo: bool, msg: &str, e: int) {
+    var text = msg.clone()
+    if e != 0 { text += ": " + sys.strerror(e) }
+    if STDIO { bb.errorMsg(&text) }
+    if SYSLOG {
+        syslog_j.syslog(if isInfo { syslog_j.LOG_INFO } else { syslog_j.LOG_ERR }, &(text + "\n"))
+    }
+}
+pub fn info(msg: &str) { emit(true, msg, 0) }
+pub fn err(msg: &str) { emit(false, msg, 0) }
+pub fn perr(msg: &str) {
+    let e = sys.errno()
+    emit(false, msg, e)
+}
+pub fn errDie(msg: &str): never {
+    emit(false, msg, 0)
+    bb.die()
+}
+pub fn perrDie(msg: &str): never {
+    perr(msg)
+    bb.die()
+}
+pub fn log1(msg: &str) { if VERBOSE >= 1 { info(msg) } }
+pub fn log2(msg: &str) { if VERBOSE >= 2 { info(msg) } }
+
+// ---------------------------------------------------------------- numbers and text
+
+pub fn hex2(b: int): str {
+    let d = "0123456789abcdef"
+    var s = ""
+    s.addByte(d.bytes()[(b >> 4) & 15])
+    s.addByte(d.bytes()[b & 15])
+    return s
+}
+// printf %x
+pub fn hexs(v0: int): str {
+    let d = "0123456789abcdef"
+    var v = v0 & 0xffffffff
+    if v == 0 { return "0" }
+    var s = ""
+    while v > 0 {
+        s = d[v & 15..(v & 15) + 1] + s
+        v = v >> 4
+    }
+    return s
+}
+// bin2hex (lower case)
+pub fn bin2hex(b: &[byte], off: int, n: int): str {
+    var s = ""
+    for i in 0..n { s += hex2(int(b[off + i])) }
+    return s
+}
+pub fn nipStr(nip: int): str {
+    return ((nip >> 24) & 255).toStr() + "." + ((nip >> 16) & 255).toStr() + "." + ((nip >> 8) & 255).toStr() + "." + (nip & 255).toStr()
+}
+// A nip as the C sees it in a uint32_t on a little-endian machine (printf %x of it).
+pub fn nipHostInt(nip: int): int {
+    return ((nip >> 24) & 255) | (((nip >> 16) & 255) << 8) | (((nip >> 8) & 255) << 16) | ((nip & 255) << 24)
+}
+pub fn get16(b: &[byte], at: int): int { return (int(b[at]) << 8) | int(b[at + 1]) }
+pub fn get32(b: &[byte], at: int): int { return (get16(b, at) << 16) | get16(b, at + 2) }
+pub fn put16(b: mut &[byte], at: int, v: int) {
+    b[at] = byte((v >> 8) & 255)
+    b[at + 1] = byte(v & 255)
+}
+pub fn put32(b: mut &[byte], at: int, v: int) {
+    put16(mut &b, at, (v >> 16) & 0xffff)
+    put16(mut &b, at + 2, v & 0xffff)
+}
+// A uint32_t in host (little-endian) order.
+pub fn get32le(b: &[byte], at: int): int {
+    return int(b[at]) | (int(b[at + 1]) << 8) | (int(b[at + 2]) << 16) | (int(b[at + 3]) << 24)
+}
+pub fn put32le(b: mut &[byte], at: int, v: int) {
+    for i in 0..4 { b[at + i] = byte((v >> (8 * i)) & 255) }
+}
+pub fn bytesEq(a: &[byte], ao: int, b: &[byte], bo: int, n: int): bool {
+    for i in 0..n { if a[ao + i] != b[bo + i] { return false } }
+    return true
+}
+fn isAlnum(c: byte): bool { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+// bb_strtou(s, NULL, base): the value and whether errno stayed 0.
+pub type U = value record { pub v: int; pub ok: bool }
+pub fn strtou(s: &str, base: int): U {
+    if len(s) == 0 || !isAlnum(s[0]) { return U{v: -1, ok: false} }
+    let n = num.strtou(s, base)
+    return U{v: n.value, ok: n.err == 0}
+}
+pub fn strtoi(s: &str, base: int): U {
+    let n = num.strtoi(s, base)
+    return U{v: n.value, ok: n.err == 0}
+}
+
+// hex2bin(dst, str, count): the bytes, or None when the C would leave errno set.
+pub fn hex2bin(s: &str, count0: int): Option[[]byte] {
+    var out: []byte = []
+    var i = 0
+    var count = count0
+    while i < len(s) && count > 0 {
+        let c = s[i]
+        i += 1
+        var v = hexVal(c)
+        if v < 0 { return None }
+        v = v << 4
+        let c2 = if i < len(s) { s[i] } else { 0 }
+        let v2 = hexVal(c2)
+        if v2 >= 0 {
+            v = v | v2
+        } else if c2 == ':' || c2 == 0 {
+            v = v >> 4
+        } else {
+            return None
+        }
+        append(mut &out, byte(v))
+        if c2 != 0 { i += 1 }
+        if i < len(s) && s[i] == ':' { i += 1 }
+        count -= 1
+    }
+    if i < len(s) { return None }      // ERANGE
+    return Some(out)
+}
+fn hexVal(c: byte): int {
+    if c >= '0' && c <= '9' { return int(c - '0') }
+    let l = c | 0x20
+    if l >= 'a' && l <= 'f' { return int(l - 'a') + 10 }
+    return -1
+}
+
+// strtok_r over a string.
+pub type Tok = record { s: str; pos: int }
+pub fn tok(s: &str): Tok { return Tok{s: s.clone(), pos: 0} }
+fn isDelim(c: byte, delims: &str): bool {
+    for i in 0..len(delims) { if delims[i] == c { return true } }
+    return false
+}
+pub fn (t: mut &Tok) next(delims: &str): Option[str] {
+    while t.pos < len(t.s) && isDelim(t.s[t.pos], delims) { t.pos += 1 }
+    if t.pos >= len(t.s) { return None }
+    let start = t.pos
+    while t.pos < len(t.s) && !isDelim(t.s[t.pos], delims) { t.pos += 1 }
+    let r = t.s[start..t.pos].clone()
+    if t.pos < len(t.s) { t.pos += 1 }
+    return Some(r)
+}
+
+// ---------------------------------------------------------------- the packet
+
+pub const RFC1048_MAGIC: int = 0x63825363
+pub const RFC1048_OPTIONS_BUFSIZE: int = 60
+pub const DHCP_OPTIONS_BUFSIZE: int = 308
+pub const SLACK: int = 80
+pub const BOOTREQUEST: int = 1
+pub const BOOTREPLY: int = 2
+pub const BROADCAST_FLAG: int = 0x8000
+
+pub const OFF_OP: int = 0
+pub const OFF_HTYPE: int = 1
+pub const OFF_HLEN: int = 2
+pub const OFF_HOPS: int = 3
+pub const OFF_XID: int = 4
+pub const OFF_SECS: int = 8
+pub const OFF_FLAGS: int = 10
+pub const OFF_CIADDR: int = 12
+pub const OFF_YIADDR: int = 16
+pub const OFF_SIADDR: int = 20
+pub const OFF_GIADDR: int = 24
+pub const OFF_CHADDR: int = 28
+pub const OFF_SNAME: int = 44
+pub const OFF_FILE: int = 108
+pub const OFF_COOKIE: int = 236
+pub const OFF_OPTIONS: int = 240
+pub const OPTIONS_SIZE: int = 388           // DHCP_OPTIONS_BUFSIZE + slack
+pub const PKT_SIZE: int = 628               // sizeof(struct dhcp_packet)
+pub const DHCP_SIZE: int = 548
+pub const UDP_DHCP_SIZE: int = 556
+pub const IP_UDP_DHCP_SIZE: int = 576
+
+pub const CLIENT_PORT: int = 68
+pub const SERVER_PORT: int = 67
+
+pub fn newPacket(): []byte { return array(PKT_SIZE, byte(0)) }
+pub fn nipAt(p: &[byte], off: int): int { return get32(p, off) }
+pub fn setNip(p: mut &[byte], off: int, nip: int) { put32(mut &p, off, nip) }
+
+// ---------------------------------------------------------------- options
+
+pub const OPTION_IP: int = 0
+pub const OPTION_IP_PAIR: int = 1
+pub const OPTION_STRING: int = 2
+pub const OPTION_STRING_HOST: int = 3
+pub const OPTION_U8: int = 4
+pub const OPTION_U16: int = 5
+pub const OPTION_U32: int = 6
+pub const OPTION_S32: int = 7
+pub const OPTION_BIN: int = 8
+pub const OPTION_STATIC_ROUTES: int = 9
+pub const OPTION_6RD: int = 10
+pub const OPTION_DNS_STRING: int = 11
+pub const OPTION_SIP_SERVERS: int = 12
+pub const OPTION_TYPE_MASK: int = 0x0f
+pub const OPTION_REQ: int = 0x10
+pub const OPTION_LIST: int = 0x20
+
+pub const DHCP_PADDING: int = 0x00
+pub const DHCP_SUBNET: int = 0x01
+pub const DHCP_HOST_NAME: int = 0x0c
+pub const DHCP_REQUESTED_IP: int = 0x32
+pub const DHCP_LEASE_TIME: int = 0x33
+pub const DHCP_OPTION_OVERLOAD: int = 0x34
+pub const DHCP_MESSAGE_TYPE: int = 0x35
+pub const DHCP_SERVER_ID: int = 0x36
+pub const DHCP_PARAM_REQ: int = 0x37
+pub const DHCP_MAX_SIZE: int = 0x39
+pub const DHCP_VENDOR: int = 0x3c
+pub const DHCP_CLIENT_ID: int = 0x3d
+pub const DHCP_FQDN: int = 0x51
+pub const DHCP_END: int = 0xff
+
+pub const FILE_FIELD: int = 1
+pub const SNAME_FIELD: int = 2
+
+pub const MSGTYPE_BOOTP: int = 0
+pub const DHCPDISCOVER: int = 1
+pub const DHCPOFFER: int = 2
+pub const DHCPREQUEST: int = 3
+pub const DHCPDECLINE: int = 4
+pub const DHCPACK: int = 5
+pub const DHCPNAK: int = 6
+pub const DHCPRELEASE: int = 7
+pub const DHCPINFORM: int = 8
+
+// dhcp_optflags[] (without the zeroed terminator) and dhcp_option_strings[].
+pub fn optFlags(): []int {
+    let i = OPTION_IP
+    let r = OPTION_REQ
+    let l = OPTION_LIST
+    return [i | r, OPTION_S32, i | l | r, i | l | r, i | l, OPTION_STRING_HOST | r, OPTION_U16,
+        OPTION_STRING_HOST | r, i, OPTION_STRING, OPTION_U8, OPTION_U16, i | r, OPTION_IP_PAIR | l,
+        OPTION_STRING_HOST, i | l, i | l | r, i | l, OPTION_U32, i, OPTION_STRING, OPTION_STRING,
+        OPTION_STRING_HOST, OPTION_STRING, OPTION_STRING, OPTION_STRING, OPTION_DNS_STRING | l,
+        OPTION_SIP_SERVERS, OPTION_STATIC_ROUTES | l, OPTION_U16, OPTION_U8, OPTION_STRING, OPTION_STRING,
+        OPTION_U32, OPTION_6RD, OPTION_STATIC_ROUTES | l, OPTION_STRING,
+        i, OPTION_U8, OPTION_U16]
+}
+pub fn optCodes(): []int {
+    return [0x01, 0x02, 0x03, 0x06, 0x09, 0x0c, 0x0d, 0x0f, 0x10, 0x11, 0x17, 0x1a, 0x1c, 0x21, 0x28, 0x29,
+        0x2a, 0x2c, 0x33, 0x36, 0x38, 0x3c, 0x42, 0x43, 0x64, 0x65, 0x77, 0x78, 0x79, 0x84, 0x85, 0xd1, 0xd2,
+        0xd3, 0xd4, 0xf9, 0xfc, 0x32, 0x35, 0x39]
+}
+pub fn optNames(): []str {
+    return ["subnet", "timezone", "router", "dns", "lprsrv", "hostname", "bootsize", "domain", "swapsrv",
+        "rootpath", "ipttl", "mtu", "broadcast", "routes", "nisdomain", "nissrv", "ntpsrv", "wins", "lease",
+        "serverid", "message", "vendor", "tftp", "bootfile", "tzstr", "tzdbstr", "search", "sipsrv",
+        "staticroutes", "vlanid", "vlanpriority", "pxeconffile", "pxepathprefix", "reboottime", "ip6rd",
+        "msstaticroutes", "wpad"]
+}
+// dhcp_option_lengths[]
+pub fn optLength(ty: int): int {
+    let l = [4, 8, 1, 1, 1, 2, 4, 4, 0, 5, 12, 1, 1]
+    return l[ty]
+}
+
+// udhcp_option_idx
+pub fn optionIdx(name: &str, names: &[]str): int {
+    let n = compare_string_array.indexInStrings(names, name)
+    if n >= 0 { return n }
+    var buf = ""
+    for i in 0..len(names) {
+        if i > 0 { buf += " " }
+        buf += names[i]
+    }
+    errDie("unknown option '" + name + "', known options: " + buf)
+}
+
+// struct dhcp_scan_state: optionptr is an offset into the packet.
+pub type Scan = record { pub overload: int; rem: int; ptr: int }
+pub fn initScan(): Scan { return Scan{overload: 0, rem: OPTIONS_SIZE, ptr: OFF_OPTIONS} }
+
+// udhcp_scan_options: the offset of the next option ([code][len][data]), -1 at the end.
+pub fn scanOptions(p: &[byte], s: mut &Scan): int {
+    while true {
+        if s.rem <= 0 {
+            // DHCP requires END option to be present. Assume BOOTP packet without further checks.
+            if s.rem == 0 { return -1 }
+            err("bad packet, malformed option field")
+            return -1
+        }
+        let code = int(p[s.ptr])
+        // DHCP_PADDING and DHCP_END have no [len] byte
+        if code == DHCP_PADDING {
+            s.rem -= 1
+            s.ptr += 1
+            continue
+        }
+        if code == DHCP_END {
+            if s.overload & (FILE_FIELD * 0x101) == FILE_FIELD {
+                s.overload = s.overload | (FILE_FIELD * 0x101)
+                s.ptr = OFF_FILE
+                s.rem = 128
+                continue
+            }
+            if s.overload & (SNAME_FIELD * 0x101) == SNAME_FIELD {
+                s.overload = s.overload | (SNAME_FIELD * 0x101)
+                s.ptr = OFF_SNAME
+                s.rem = 64
+                continue
+            }
+            return -1
+        }
+        if s.rem <= 1 {
+            err("bad packet, malformed option field")
+            return -1
+        }
+        var l = int(p[s.ptr + 1])
+        // Skip options with zero length.
+        if l == 0 {
+            s.rem -= 2
+            s.ptr += 2
+            continue
+        }
+        l += 2
+        s.rem -= l
+        if s.rem < 0 {
+            err("bad packet, malformed option field")
+            return -1
+        }
+        if code == DHCP_OPTION_OVERLOAD {
+            s.overload = s.overload | int(p[s.ptr + 2])
+        } else {
+            let r = s.ptr
+            s.ptr += l
+            return r
+        }
+        s.ptr += l
+    }
+    return -1
+}
+
+fn logOption(pfx: &str, p: &[byte], at: int) {
+    if VERBOSE >= 2 { info(pfx + ": 0x" + hex2(int(p[at])) + " " + bin2hex(p, at + 2, int(p[at + 1]))) }
+}
+
+// udhcp_get_option: the offset of the option's data, -1 when absent.
+pub fn getOption(p: &[byte], code: int): int {
+    var s = initScan()
+    while true {
+        let o = scanOptions(p, mut &s)
+        if o < 0 { break }
+        if int(p[o]) == code {
+            logOption("option found", p, o)
+            return o + 2
+        }
+    }
+    return -1
+}
+// udhcp_get_option32: the same, only for a 4-byte option.
+pub fn getOption32(p: &[byte], code: int): int {
+    let r = getOption(p, code)
+    if r >= 0 && int(p[r - 1]) != 4 { return -1 }
+    return r
+}
+
+// udhcp_end_option: the index of the END option in the options at p[at..].
+pub fn endOption(p: &[byte], at: int): int {
+    var i = 0
+    while at + i < len(p) && int(p[at + i]) != DHCP_END {
+        if int(p[at + i]) != DHCP_PADDING { i += int(p[at + i + 1]) + 1 }
+        i += 1
+    }
+    return i
+}
+
+// udhcp_add_binary_option
+pub fn addBinaryOption(p: mut &[byte], opt: &[byte]) {
+    let end = endOption(p, OFF_OPTIONS)
+    let l = 2 + int(opt[1])
+    if end + l + 1 >= DHCP_OPTIONS_BUFSIZE {
+        err("option 0x" + hex2(int(opt[0])) + " did not fit into the packet")
+        return
+    }
+    logOption("adding option", opt, 0)
+    for i in 0..l { p[OFF_OPTIONS + end + i] = opt[i] }
+    p[OFF_OPTIONS + end + l] = byte(DHCP_END)
+}
+
+// udhcp_add_simple_option: value in the option's own byte order (big-endian for 2 and 4 bytes).
+pub fn addSimpleOption(p: mut &[byte], code: int, value: int) {
+    let codes = optCodes()
+    let flags = optFlags()
+    for i in 0..len(codes) {
+        if codes[i] == code {
+            let l = optLength(flags[i] & OPTION_TYPE_MASK)
+            var o: []byte = array(2 + l, byte(0))
+            o[0] = byte(code)
+            o[1] = byte(l)
+            for k in 0..l { o[2 + k] = byte((value >> (8 * (l - 1 - k))) & 255) }
+            addBinaryOption(mut &p, &o)
+            return
+        }
+    }
+    err("can't add option 0x" + hex2(code))
+}
+
+// struct option_set list
+pub type OptList = record { pub items: [][]byte }
+pub fn newOptList(): OptList { return OptList{items: []} }
+
+// udhcp_find_option: the index of the option in the list, -1 when not found.
+pub fn findOption(l: &OptList, code: int, dhcpv6: bool): int {
+    for i in 0..len(l.items) {
+        var cur = 0
+        if !dhcpv6 {
+            cur = int(l.items[i][0])
+        } else {
+            if l.items[i][0] != 0 { return -1 }
+            cur = int(l.items[i][1])
+        }
+        if cur >= code {
+            if cur == code { return i }
+            return -1
+        }
+    }
+    return -1
+}
+
+// udhcp_insert_new_option: a zeroed option of length data bytes; its index in the list.
+pub fn insertNewOption(l: mut &OptList, code: int, length: int, dhcpv6: bool): int {
+    log2("attaching option " + hex2(code & 255) + " to list")
+    var d: []byte = []
+    if !dhcpv6 {
+        d = array(length + 2, byte(0))
+        d[0] = byte(code & 255)
+        d[1] = byte(length & 255)
+    } else {
+        d = array(length + 4, byte(0))
+        d[0] = byte((code >> 8) & 255)
+        d[1] = byte(code & 255)
+        d[2] = byte((length >> 8) & 255)
+        d[3] = byte(length & 255)
+    }
+    var at = 0
+    while at < len(l.items) && int(l.items[at][0]) < code { at += 1 }
+    var items: [][]byte = []
+    for i in 0..at { append(mut &items, l.items[i].clone()) }
+    append(mut &items, d)
+    for i in at..len(l.items) { append(mut &items, l.items[i].clone()) }
+    l.items = items
+    return at
+}
+
+// udhcp_str2nip: the address, None (after "bad address") when it is not one.
+pub fn str2nip(s: &str): Option[int] {
+    match xconnect.hostAndAf2sockaddr(s, 0, sys.AF_INET) {
+        Some(lsa) { return Some(get32(&lsa.sinAddr(), 0)) }
+        None { return None }
+    }
+}
+
+// attach_option
+fn attachOption(l: mut &OptList, flags: int, code: int, buf0: &[byte], length0: int, dhcpv6: bool) {
+    var buf = collections.copyOf(buf0)
+    var length = length0
+    if flags & OPTION_TYPE_MASK == OPTION_BIN {
+        var s = ""
+        for i in 0..len(buf0) { s.addByte(buf0[i]) }
+        match hex2bin(&s, 255) {
+            Some(b) {
+                buf = b
+                length = len(buf)
+            }
+            None { errDie("malformed hex string '" + s + "'") }
+        }
+    }
+    if flags & OPTION_TYPE_MASK == OPTION_DNS_STRING {
+        // reuse buffer and length for RFC1035-formatted string
+        var s = ""
+        for i in 0..len(buf0) { s.addByte(buf0[i]) }
+        match dnameEnc(&s) {
+            Some(b) {
+                buf = b
+                length = len(buf)
+            }
+            None {
+                buf = []
+                length = 0
+            }
+        }
+    }
+    let ex = findOption(l, code, dhcpv6)
+    if ex < 0 {
+        let at = insertNewOption(mut &l, code, length, dhcpv6)
+        let base = if dhcpv6 { 4 } else { 2 }
+        for i in 0..length { l.items[at][base + i] = buf[i] }
+        return
+    }
+    if flags & OPTION_LIST != 0 {
+        log2("attaching option " + hex2(code) + " to existing member of list")
+        let oldLen = int(l.items[ex][1])
+        if oldLen + length < 255 {
+            // xrealloc(existing->data, OPT_DATA + 1 + old_len + length)
+            var d: []byte = array(2 + 1 + oldLen + length, byte(0))
+            let old = l.items[ex].clone()
+            for i in 0..len(d) { if i < len(old) { d[i] = old[i] } }
+            for i in 0..length { d[2 + oldLen + i] = buf[i] }
+            d[1] = byte(oldLen + length)
+            // the option ends at its length byte
+            var dd: []byte = []
+            for i in 0..(2 + oldLen + length) { append(mut &dd, d[i]) }
+            l.items[ex] = dd
+        }
+    }
+}
+
+fn strBytes(s: &str): []byte {
+    var b: []byte = []
+    for i in 0..len(s) { append(mut &b, s[i]) }
+    return b
+}
+
+// udhcp_str2optset: "OPTNAME:VALUE" or "NUM:HEX" or NUM:"STRING" into the list; 1 if parsed.
+pub fn str2optset(str0: &str, l: mut &OptList, flags: &[int], codes: &[int], names: &[]str, dhcpv6: bool): bool {
+    var t = tok(str0)
+    let opt0 = match t.next(" \t=:") {
+        Some(o) { o }
+        None { return false }
+    }
+    var oflags = 0
+    var ocode = 0
+    let oc = strtou(&opt0, 0)
+    if oc.ok && oc.v < 255 {
+        // Raw (numeric) option code. Initially assume binary (hex-str), but if "str" or 'str' is seen later, switch to STRING.
+        oflags = OPTION_BIN
+        ocode = oc.v
+    } else {
+        let i = optionIdx(&opt0, names)
+        oflags = flags[i]
+        ocode = codes[i]
+    }
+    var retval = false
+    while true {
+        var val = ""
+        if oflags == OPTION_BIN {
+            match t.next("") {
+                Some(v) { val = trim.trim(&v) }
+                None { break }
+            }
+        } else {
+            match t.next(", \t") {
+                Some(v) { val = v }
+                None { break }
+            }
+        }
+        var length = optLength(oflags & OPTION_TYPE_MASK)
+        retval = false
+        var buf: []byte = array(9, byte(0))
+        var useVal = false
+        var ty = oflags & OPTION_TYPE_MASK
+        if ty == OPTION_BIN {
+            // Raw (numeric) option code. Is it a string?
+            if len(val) > 0 && (val[0] == '"' || val[0] == '\'') {
+                let delim = val[0]
+                if len(val) >= 2 && val[len(val) - 1] == delim {
+                    val = val[1..len(val) - 1].clone()
+                    oflags = OPTION_STRING
+                    ty = OPTION_STRING
+                }
+            }
+            if ty == OPTION_BIN {
+                useVal = true
+                retval = true
+            }
+        }
+        if ty == OPTION_IP {
+            match str2nip(&val) {
+                Some(n) {
+                    put32(mut &buf, 0, n)
+                    retval = true
+                }
+                None {}
+            }
+        } else if ty == OPTION_IP_PAIR {
+            match str2nip(&val) {
+                Some(n) {
+                    put32(mut &buf, 0, n)
+                    retval = true
+                }
+                None {}
+            }
+            match t.next(", \t/-") {
+                Some(v2) {
+                    if retval {
+                        match str2nip(&v2) {
+                            Some(n) { put32(mut &buf, 4, n) }
+                            None { retval = false }
+                        }
+                    }
+                }
+                None { retval = false }
+            }
+        } else if ty == OPTION_STRING || ty == OPTION_STRING_HOST || ty == OPTION_DNS_STRING {
+            length = if len(val) > 254 { 254 } else { len(val) }
+            if length > 0 {
+                useVal = true
+                retval = true
+            }
+        } else if ty == OPTION_U8 {
+            let u = strtou(&val, 0)
+            buf[0] = byte(u.v & 255)
+            retval = u.ok
+        } else if ty == OPTION_U16 {
+            let u = strtou(&val, 0)
+            put16(mut &buf, 0, u.v & 0xffff)
+            retval = u.ok
+        } else if ty == OPTION_U32 {
+            let u = strtou(&val, 0)
+            put32(mut &buf, 0, u.v & 0xffffffff)
+            retval = u.ok
+        } else if ty == OPTION_S32 {
+            let u = strtoi(&val, 0)
+            put32(mut &buf, 0, u.v & 0xffffffff)
+            retval = u.ok
+        } else if ty == OPTION_STATIC_ROUTES {
+            // Input: "a.b.c.d/m"; Output: mask(1 byte),pfx(0-4 bytes),gw(4 bytes)
+            var slash = -1
+            for i in 0..len(val) {
+                if val[i] == '/' {
+                    slash = i
+                    break
+                }
+            }
+            if slash >= 0 {
+                match str2nip(&val[0..slash].clone()) {
+                    Some(n) {
+                        put32(mut &buf, 1, n)
+                        retval = true
+                    }
+                    None {}
+                }
+                let m = strtou(&val[slash + 1..len(val)].clone(), 10)
+                let mask = m.v & 0xffffffff
+                buf[0] = byte(mask & 255)
+                match t.next(", \t/-") {
+                    Some(v2) {
+                        if mask > 32 || !m.ok { retval = false }
+                        if retval {
+                            length = ((mask + 7) >> 3) + 5
+                            match str2nip(&v2) {
+                                Some(n) { put32(mut &buf, length - 4, n) }
+                                None { retval = false }
+                            }
+                        }
+                    }
+                    None { retval = false }
+                }
+            }
+        }
+        if retval {
+            if useVal {
+                var b = strBytes(&val)
+                if ty != OPTION_BIN && len(b) > length { b = collections.copyRange(&b, 0, length) }
+                attachOption(mut &l, oflags, ocode, &b, length, dhcpv6)
+            } else {
+                attachOption(mut &l, oflags, ocode, &collections.copyRange(&buf, 0, length), length, dhcpv6)
+            }
+        }
+        if !(retval && oflags & OPTION_LIST != 0) { break }
+    }
+    return retval
+}
+
+// sprint_nip6
+pub fn sprintNip6(b: &[byte], at: int): str {
+    let h = bin2hex(b, at, 16)
+    var s = ""
+    for i in 0..8 {
+        if i > 0 { s += ":" }
+        s += h[i * 4..i * 4 + 4]
+    }
+    return s
+}
+
+// ---------------------------------------------------------------- domain_codec.c
+
+// dname_dec: the space-separated names after pre, None on error.
+pub fn dnameDec(c: &[byte], at: int, clen: int, pre: &str): Option[str] {
+    var res: []byte = strBytes(pre)
+    var cpos = 0
+    var retpos = 0
+    var depth = 0
+    var endIdx = 0                  // "end" as an index into res; 0 is result itself
+    var endSet = false
+    while cpos < clen {
+        let ch = int(c[at + cpos])
+        if ch & 0xc0 == 0xc0 {
+            // pointer
+            if cpos + 2 > clen { return None }
+            if retpos == 0 { retpos = cpos + 2 }
+            depth += 1
+            if depth > 6 { return None }
+            cpos = ((ch << 8) | int(c[at + cpos + 1])) & 0x3fff
+            continue
+        }
+        if ch != 0 {
+            let labelLen = ch + 1
+            cpos += labelLen
+            if cpos > clen { return None }
+            // keep res at len(pre) + labels: drop what is past the last end
+            let l = len(res)
+            var nr: []byte = []
+            let keep = if endSet { endIdx + 1 } else { l }
+            for i in 0..keep { append(mut &nr, res[i]) }
+            for i in 0..labelLen - 1 { append(mut &nr, c[at + cpos - labelLen + 1 + i]) }
+            endIdx = len(nr)
+            append(mut &nr, '.')
+            endSet = true
+            res = nr
+            if len(res) > 1025 * 6 { return None }
+            continue
+        }
+        // NUL: end of current domain name
+        if retpos == 0 {
+            cpos += 1
+        } else {
+            cpos = retpos
+            retpos = 0
+            depth = 0
+        }
+        if endSet { res[endIdx] = ' ' }
+    }
+    if !endSet { return None }
+    var s = ""
+    for i in 0..endIdx { s.addByte(res[i]) }
+    return Some(s)
+}
+
+// dname_enc (convert_dname): "foo.BLAH.com" to "\003foo\004blah\003com\000", None on error.
+pub fn dnameEnc(src: &str): Option[[]byte] {
+    var res: []byte = array(len(src) + 2, byte(0))
+    var lenptr = 0
+    var dst = 1
+    var i = 0
+    while true {
+        let c = if i < len(src) { src[i] } else { 0 }
+        i += 1
+        if c == '.' || c == 0 {
+            let l = dst - lenptr - 1
+            if l > 63 || l == 0 { return None }
+            res[lenptr] = byte(l)
+            let nextc = if i < len(src) { src[i] } else { 0 }
+            if c == 0 || nextc == 0 { break }
+            lenptr = dst
+            dst += 1
+            continue
+        }
+        res[dst] = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        dst += 1
+    }
+    let rl = dst + 1
+    if rl > 255 { return None }
+    var out: []byte = []
+    for k in 0..rl { append(mut &out, res[k]) }
+    return Some(out)
+}
+
+// ---------------------------------------------------------------- packet.c
+
+// udhcp_init_header
+pub fn initHeader(p: mut &[byte], ty: int) {
+    for i in 0..PKT_SIZE { p[i] = 0 }
+    p[OFF_OP] = byte(BOOTREQUEST)
+    if ty == MSGTYPE_BOOTP || ty == DHCPOFFER || ty == DHCPACK || ty == DHCPNAK { p[OFF_OP] = byte(BOOTREPLY) }
+    p[OFF_HTYPE] = 1
+    p[OFF_HLEN] = 6
+    put32(mut &p, OFF_COOKIE, RFC1048_MAGIC)
+    p[OFF_OPTIONS] = byte(DHCP_END)
+    if ty != MSGTYPE_BOOTP { addSimpleOption(mut &p, DHCP_MESSAGE_TYPE, ty) }
+}
+
+// udhcp_dump_packet
+pub fn dumpPacket(p: &[byte]) {
+    if VERBOSE < 2 { return }
+    info(" hlen " + hexs(int(p[OFF_HLEN])) + " xid " + hexs(get32le(p, OFF_XID)) + " ciaddr " + hexs(get32le(p, OFF_CIADDR)) +
+        " yiaddr " + hexs(get32le(p, OFF_YIADDR)) + " siaddr " + hexs(get32le(p, OFF_SIADDR)) + " giaddr " + hexs(get32le(p, OFF_GIADDR)))
+    info(" chaddr " + bin2hex(p, OFF_CHADDR, 16))
+}
+
+// udhcp_recv_kernel_packet: the byte count, -1 on read error, -2 on a bad packet.
+pub fn recvKernelPacket(p: mut &[byte], fd: int): int {
+    for i in 0..PKT_SIZE { p[i] = 0 }
+    let bytes = sys.safeRead(fd, mut &p, PKT_SIZE)
+    if bytes < 0 {
+        log1("packet read error, ignoring")
+        return bytes
+    }
+    if bytes < OFF_OPTIONS || get32(p, OFF_COOKIE) != RFC1048_MAGIC {
+        info("packet with bad magic, ignoring")
+        return -2
+    }
+    log2("received a packet")
+    dumpPacket(p)
+    return bytes
+}
+
+const ETH_P_IP: int = 0x0800
+const ETH_P_ARP: int = 0x0806
+const AF_PACKET: int = 17
+
+// struct sockaddr_ll (20 bytes)
+fn sockaddrLl(ifindex: int, addr: &[byte], halen: int, proto: int): []byte {
+    var s: []byte = array(20, byte(0))
+    s[0] = byte(AF_PACKET)
+    put16(mut &s, 2, proto)
+    put32le(mut &s, 4, ifindex)
+    s[11] = byte(halen)
+    for i in 0..halen { s[12 + i] = addr[i] }
+    return s
+}
+
+// udhcp_send_raw_packet
+pub fn sendRawPacket(dp: &[byte], srcNip: int, srcPort: int, destNip: int, destPort: int, destArp: &[byte], ifindex: int): int {
+    let fd = sys.socket(AF_PACKET, sys.SOCK_DGRAM, 0x0008)       // htons(ETH_P_IP)
+    if fd < 0 {
+        perr("socket(PACKET)")
+        return -1
+    }
+    let sll = sockaddrLl(ifindex, destArp, 6, ETH_P_IP)
+    if sys.bind(fd, &sll, 20) < 0 {
+        perr("bind(PACKET)")
+        sys.close(fd)
+        return -1
+    }
+    var padding = DHCP_OPTIONS_BUFSIZE - 1 - endOption(dp, OFF_OPTIONS)
+    if padding < 0 || padding > DHCP_SIZE - 300 { padding = DHCP_SIZE - 300 }
+    // struct ip_udp_dhcp_packet: iphdr (20), udphdr (8), dhcp_packet
+    var pk: []byte = array(28 + PKT_SIZE, byte(0))
+    for i in 0..PKT_SIZE { pk[28 + i] = dp[i] }
+    pk[9] = 17                                  // IPPROTO_UDP
+    put32(mut &pk, 12, srcNip)
+    put32(mut &pk, 16, destNip)
+    put16(mut &pk, 20, srcPort)
+    put16(mut &pk, 22, destPort)
+    put16(mut &pk, 24, UDP_DHCP_SIZE - padding)
+    // for UDP checksumming, ip.len is set to UDP packet len
+    put16(mut &pk, 2, UDP_DHCP_SIZE - padding)
+    let uc = inet_cksum.inetCksum(&pk, 0, IP_UDP_DHCP_SIZE - padding)
+    pk[26] = byte(uc & 255)
+    pk[27] = byte((uc >> 8) & 255)
+    // but for sending, it is set to IP packet len
+    put16(mut &pk, 2, IP_UDP_DHCP_SIZE - padding)
+    pk[0] = 0x45                                // version 4, ihl 5
+    pk[8] = 64                                  // IPDEFTTL
+    let ic = inet_cksum.inetCksum(&pk, 0, 20)
+    pk[10] = byte(ic & 255)
+    pk[11] = byte((ic >> 8) & 255)
+    dumpPacket(dp)
+    let result = sys.sendto(fd, &pk, IP_UDP_DHCP_SIZE - padding, 0, &sll, 20)
+    let e = sys.errno()
+    sys.close(fd)
+    if result < 0 {
+        errnoset.setErrno(e)
+        perr("sendto")
+    }
+    return result
+}
+
+// udhcp_send_kernel_packet
+pub fn sendKernelPacket(dp: &[byte], srcNip: int, srcPort: int, destNip: int, destPort: int, ifname: Option[str]): int {
+    let fd = sys.socket(sys.AF_INET, sys.SOCK_DGRAM, 17)
+    if fd < 0 {
+        perr("socket(UDP)")
+        return -1
+    }
+    xconnect.setsockoptReuseaddr(fd)
+    var msg = ""
+    var result = -1
+    match ifname {
+        Some(n) { if xconnect.setsockoptBindtodevice(fd, &n) < 0 { msg = "bindtodevice" } }
+        None {}
+    }
+    if len(msg) == 0 {
+        var sa: []byte = array(16, byte(0))
+        sa[0] = byte(sys.AF_INET)
+        put16(mut &sa, 2, srcPort)
+        put32(mut &sa, 4, srcNip)
+        if sys.bind(fd, &sa, 16) == -1 {
+            msg = "bind(UDP)"
+        } else {
+            var da: []byte = array(16, byte(0))
+            da[0] = byte(sys.AF_INET)
+            put16(mut &da, 2, destPort)
+            put32(mut &da, 4, destNip)
+            if sys.connect(fd, &da, 16) == -1 {
+                msg = "connect"
+            } else {
+                dumpPacket(dp)
+                var padding = DHCP_OPTIONS_BUFSIZE - 1 - endOption(dp, OFF_OPTIONS)
+                if padding < 0 || padding > DHCP_SIZE - 300 { padding = DHCP_SIZE - 300 }
+                result = sys.safeWrite(fd, &dp[0..DHCP_SIZE - padding].clone(), DHCP_SIZE - padding)
+                msg = "write"
+            }
+        }
+    }
+    let e = sys.errno()
+    sys.close(fd)
+    if result < 0 {
+        errnoset.setErrno(e)
+        perr(&msg)
+    }
+    return result
+}
+
+// ---------------------------------------------------------------- socket.c
+
+const SIOCGIFADDR: int = 0x8915
+const SIOCGIFINDEX: int = 0x8933
+const SIOCGIFHWADDR: int = 0x8927
+
+pub type Iface = record { pub rc: int; pub ifindex: int; pub nip: int; pub mac: []byte }
+
+// udhcp_read_interface: what is asked for (index, IP, MAC); rc -1 after a message on failure.
+pub fn readInterface(name: &str, wantIndex: bool, wantNip: bool, wantMac: bool): Iface {
+    var r = Iface{rc: 0, ifindex: 0, nip: 0, mac: array(6, byte(0))}
+    let fd = xconnect.xsocket(sys.AF_INET, sys.SOCK_RAW, 255)
+    var ifr = xio.ifreqNamed(name)
+    ifr[16] = byte(sys.AF_INET)
+    if wantNip {
+        if xio.ioctlOrPerror(fd, SIOCGIFADDR, mut &ifr, "is interface " + name + " up and configured?") != 0 {
+            sys.close(fd)
+            r.rc = -1
+            return r
+        }
+        r.nip = get32(&ifr, 20)
+        log1("IP " + nipStr(r.nip))
+    }
+    if wantIndex {
+        if sys.ioctl(fd, SIOCGIFINDEX, mut &ifr) != 0 {
+            perr("SIOCGIFINDEX")
+            sys.close(fd)
+            r.rc = -1
+            return r
+        }
+        r.ifindex = get32le(&ifr, 16)
+        log2("ifindex " + r.ifindex.toStr())
+    }
+    if wantMac {
+        if sys.ioctl(fd, SIOCGIFHWADDR, mut &ifr) != 0 {
+            perr("SIOCGIFHWADDR")
+            sys.close(fd)
+            r.rc = -1
+            return r
+        }
+        for i in 0..6 { r.mac[i] = ifr[18 + i] }
+        var m = ""
+        for i in 0..6 {
+            if i > 0 { m += ":" }
+            m += hex2(int(r.mac[i]))
+        }
+        log2("MAC " + m)
+    }
+    sys.close(fd)
+    return r
+}
+
+// udhcp_listen_socket
+pub fn listenSocket(port: int, inf: &str): int {
+    log2("opening listen socket on *:" + port.toStr() + " " + inf)
+    let fd = xconnect.xsocket(sys.AF_INET, sys.SOCK_DGRAM, 17)
+    xconnect.setsockoptReuseaddr(fd)
+    if xconnect.setsockoptBroadcast(fd) == -1 { perrDie("SO_BROADCAST") }
+    // SO_BINDTODEVICE doesn't work on ethernet aliases (ethN:M)
+    var dev = inf.clone()
+    var i = len(inf) - 1
+    while i >= 0 {
+        if inf[i] == ':' {
+            dev = inf[0..i].clone()
+            break
+        }
+        i -= 1
+    }
+    if xconnect.setsockoptBindtodevice(fd, &dev) != 0 { bb.die() }
+    var sa = xconnect.newLsa(16)
+    sa.setFamily(sys.AF_INET)
+    sa.setPort(port)
+    xconnect.xbind(fd, &sa)
+    return fd
+}
+
+// ---------------------------------------------------------------- arpping.c
+
+// arpping: 1 if no reply received, 0 if someone else answered, -1 on socket error.
+pub fn arpping(testNip: int, safeMac: Option[[]byte], fromIp: int, fromMac: &[byte], iface: &str, timeo: int): int {
+    if timeo == 0 { return 1 }
+    var rv = 1
+    let s = sys.socket(AF_PACKET, 10, 0x0608)       // SOCK_PACKET, htons(ETH_P_ARP)
+    if s == -1 {
+        perr("can't create raw socket")
+        return -1
+    }
+    var sent = false
+    if xconnect.setsockoptBroadcast(s) == -1 {
+        perr("can't enable bcast on ARP socket")
+    } else {
+        var arp: []byte = array(60, byte(0))
+        for i in 0..6 { arp[i] = 0xff }
+        for i in 0..6 { arp[6 + i] = fromMac[i] }
+        put16(mut &arp, 12, ETH_P_ARP)
+        put16(mut &arp, 14, 1)                          // ARPHRD_ETHER
+        put16(mut &arp, 16, ETH_P_IP)
+        arp[18] = 6
+        arp[19] = 4
+        put16(mut &arp, 20, 1)                          // ARPOP_REQUEST
+        for i in 0..6 { arp[22 + i] = fromMac[i] }
+        put32(mut &arp, 28, fromIp)
+        put32(mut &arp, 38, testNip)
+        var addr: []byte = array(16, byte(0))
+        for i in 0..len(iface) {
+            if i >= 13 { break }
+            addr[2 + i] = iface[i]
+        }
+        if sys.sendto(s, &arp, 60, 0, &addr, 16) >= 0 { sent = true }
+        if sent {
+            var timeoutMs = timeo
+            while true {
+                let prev = time.monotonicMs()
+                let r = sys.poll1(s, 1, timeoutMs)
+                if r < 0 { break }
+                if r > 0 {
+                    let n = sys.safeRead(s, mut &arp, 60)
+                    if n < 0 { break }
+                    if n >= 0x2a && get16(&arp, 20) == 2 && get32(&arp, 28) == testNip {
+                        // if ARP source MAC matches safe_mac (which is client's MAC), then it's not a conflict
+                        var same = false
+                        match safeMac {
+                            Some(m) { same = bytesEq(&m, 0, &arp, 22, 6) }
+                            None {}
+                        }
+                        if !same { rv = 0 }
+                        break
+                    }
+                }
+                timeoutMs -= ((time.monotonicMs() - prev) & 0xffffffff) + 1
+                timeoutMs = timeoutMs & 0xffffffff
+                if timeoutMs > timeo { break }
+            }
+        }
+    }
+    sys.close(s)
+    log1(if rv == 0 { "ARP reply received for this address" } else { "no ARP reply received for this address" })
+    return rv
+}
+
+// ---------------------------------------------------------------- recvmsg with PACKET_AUXDATA
+
+pub type Raw = record { pub n: int; pub csumNotReady: bool }
+
+// recvmsg(fd) into buf with the control messages; csumNotReady when the kernel's
+// tpacket_auxdata says TP_STATUS_CSUMNOTREADY.
+pub fn recvmsgAux(fd: int, buf: mut &[byte], n: int): Raw {
+    var data = ffi.alloc(n)
+    var iov = ffi.alloc(16)
+    iov.setPtr(0, data.ptr())
+    for i in 0..8 { iov.set(8 + i, byte((n >> (8 * i)) & 255)) }
+    let clen = 16 + 20 + 4
+    var ctl = ffi.alloc(clen)
+    var msg = ffi.alloc(56)
+    msg.setPtr(2, iov.ptr())
+    msg.set(24, 1)
+    msg.setPtr(4, ctl.ptr())
+    for i in 0..8 { msg.set(40 + i, byte((clen >> (8 * i)) & 255)) }
+    while true {
+        let rc = sys.recvmsgRaw(fd, msg.ptr(), 0)
+        if rc < 0 {
+            if sys.errno() == sys.EINTR { continue }
+            return Raw{n: rc, csumNotReady: false}
+        }
+        let got = if rc < n { rc } else { n }
+        for i in 0..got { buf[i] = data.get(i) }
+        var cl = 0
+        for i in 0..8 { cl = cl | (int(msg.get(40 + i)) << (8 * i)) }
+        var nr = false
+        var off = 0
+        while off + 16 <= cl {
+            var l1 = 0
+            for i in 0..8 { l1 = l1 | (int(ctl.get(off + i)) << (8 * i)) }
+            if l1 < 16 { break }
+            let level = int(ctl.getI32((off + 8) / 4))
+            let ty = int(ctl.getI32((off + 12) / 4))
+            if level == 263 && ty == 8 {                // SOL_PACKET, PACKET_AUXDATA
+                let st = int(ctl.getI32((off + 16) / 4))
+                if st & 8 != 0 { nr = true }            // TP_STATUS_CSUMNOTREADY
+            }
+            off += (l1 + 7) & ~7
+        }
+        return Raw{n: rc, csumNotReady: nr}
+    }
+    return Raw{n: -1, csumNotReady: false}
+}
+
+// ---------------------------------------------------------------- DHCPv6 (d6_common.h)
+//
+// A struct d6_packet is a []byte of D6_PKT_SIZE: the message type at 0, the
+// transaction ID in bytes 1..3 (the C keeps both in one 32-bit host-order
+// union), and options from D6_OPTIONS_OFF. A DHCPv6 option is
+// [code_hi][code][len_hi][len][data] (a 4-byte header), stored in an OptList
+// as one item.
+
+pub const D6_SERVER_PORT: int = 547
+pub const D6_CLIENT_PORT: int = 546
+pub const D6_PKT_SIZE: int = 1280 - 40 - 8 - 4        // 1228
+pub const D6_OPTIONS_OFF: int = 4
+pub const D6_OPT_DATA: int = 4
+pub const D6_OPT_CLIENTID: int = 1
+pub const D6_OPT_SERVERID: int = 2
+pub const D6_OPT_IA_NA: int = 3
+pub const D6_OPT_IAADDR: int = 5
+pub const D6_OPT_ORO: int = 6
+pub const D6_OPT_ELAPSED_TIME: int = 8
+pub const D6_OPT_STATUS_CODE: int = 13
+pub const D6_OPT_DNS_SERVERS: int = 23
+pub const D6_OPT_DOMAIN_LIST: int = 24
+pub const D6_OPT_IA_PD: int = 25
+pub const D6_OPT_IAPREFIX: int = 26
+pub const D6_OPT_CLIENT_FQDN: int = 39
+pub const D6_OPT_TZ_POSIX: int = 41
+pub const D6_OPT_TZ_NAME: int = 42
+pub const D6_OPT_BOOT_URL: int = 59
+pub const D6_OPT_BOOT_PARAM: int = 60
+pub const D6_MSG_SOLICIT: int = 1
+pub const D6_MSG_ADVERTISE: int = 2
+pub const D6_MSG_REQUEST: int = 3
+pub const D6_MSG_RENEW: int = 5
+pub const D6_MSG_REBIND: int = 6
+pub const D6_MSG_REPLY: int = 7
+pub const D6_MSG_RELEASE: int = 8
+pub const D6_MSG_INFORMATION_REQUEST: int = 11
+
+pub fn d6NewPacket(): []byte { return array(D6_PKT_SIZE, byte(0)) }
+
+// d6_optflags[], d6_option_strings[] (RFC3646, RFC4704, RFC4833, RFC5970 on).
+pub fn d6OptFlags(): []int {
+    let i = OPTION_IP
+    let r = OPTION_REQ
+    let l = OPTION_LIST
+    return [OPTION_6RD | l | r, OPTION_DNS_STRING | l | r, OPTION_DNS_STRING, OPTION_STRING, OPTION_STRING,
+        OPTION_STRING, OPTION_STRING, OPTION_STRING, OPTION_STRING]
+}
+pub fn d6OptCodes(): []int {
+    return [D6_OPT_DNS_SERVERS, D6_OPT_DOMAIN_LIST, D6_OPT_CLIENT_FQDN, D6_OPT_TZ_POSIX, D6_OPT_TZ_NAME,
+        D6_OPT_BOOT_URL, D6_OPT_BOOT_PARAM, 0xd1, 0xd2]
+}
+pub fn d6OptNames(): []str {
+    return ["dns", "search", "fqdn", "tz", "timezone", "bootfile_url", "bootfile_param", "pxeconffile",
+        "pxepathprefix"]
+}
+
+// d6_dump_packet
+pub fn d6DumpPacket(p: &[byte]) {
+    if VERBOSE < 2 { return }
+    info(" xid " + hexs(get32le(p, 0)))
+}
+
+// d6_find_option: the offset of the option's header in p[start..end], -1 when absent or bogus.
+pub fn d6FindOption(p: &[byte], start0: int, end: int, code: int): int {
+    var start = start0
+    var lenM4 = end - start - 4
+    while lenM4 >= 0 {
+        // Next option's len is too big? So far any opts with code >255 or len >255 are bogus.
+        if int(p[start + 3]) > lenM4 { return -1 }
+        if p[start] != 0 || p[start + 2] != 0 { return -1 }
+        if int(p[start + 1]) == code { return start }
+        lenM4 -= int(p[start + 3]) + 4
+        start += int(p[start + 3]) + 4
+    }
+    return -1
+}
+
+// d6_copy_option: the option including its 4-byte header, None when absent.
+pub fn d6CopyOption(p: &[byte], start: int, end: int, code: int): Option[[]byte] {
+    let o = d6FindOption(p, start, end, code)
+    if o < 0 { return None }
+    var b: []byte = []
+    for i in 0..int(p[o + 3]) + 4 { append(mut &b, p[o + i]) }
+    return Some(b)
+}
+
+// d6_recv_kernel_packet
+pub fn d6RecvKernelPacket(p: mut &[byte], fd: int): int {
+    for i in 0..D6_PKT_SIZE { p[i] = 0 }
+    let bytes = sys.safeRead(fd, mut &p, D6_PKT_SIZE)
+    if bytes < 0 {
+        log1("packet read error, ignoring")
+        return bytes
+    }
+    if bytes < D6_OPTIONS_OFF {
+        info("packet with bad magic, ignoring")
+        return -2
+    }
+    log2("received a packet")
+    d6DumpPacket(p)
+    return bytes
+}
+
+// d6_send_raw_packet_from_client_data_ifindex: src may be None (::).
+pub fn d6SendRawPacket(p: &[byte], size: int, src: Option[[]byte], srcPort: int, dst: &[byte], dstPort: int,
+    destArp: &[byte], ifindex: int): int {
+    let fd = sys.socket(AF_PACKET, 2, 0xdd86)           // SOCK_DGRAM, htons(ETH_P_IPV6)
+    if fd < 0 {
+        perr("socket(PACKET)")
+        return -1
+    }
+    var sll: []byte = array(20, byte(0))
+    sll[0] = byte(AF_PACKET)
+    put16(mut &sll, 2, 0x86dd)
+    put32le(mut &sll, 4, ifindex)
+    sll[11] = 6
+    for i in 0..6 { sll[12 + i] = destArp[i] }
+    if sys.bind(fd, &sll, 20) < 0 {
+        perr("bind(PACKET)")
+        sys.close(fd)
+        return -1
+    }
+    var pk: []byte = array(48 + size, byte(0))
+    pk[0] = 0x60                                         // version 6, top 4 bits of tclass
+    put16(mut &pk, 4, 8 + size)                          // ip6_plen = udp.len
+    put16(mut &pk, 40, srcPort)
+    put16(mut &pk, 42, dstPort)
+    put16(mut &pk, 44, 8 + size)
+    match src {
+        Some(a) { for i in 0..16 { pk[8 + i] = a[i] } }
+        None {}
+    }
+    for i in 0..16 { pk[24 + i] = dst[i] }
+    for i in 0..size { pk[48 + i] = p[i] }
+    // UDP checksum skips the first four bytes of the IPv6 header; 'next header'
+    // is summed as if one byte to the right: write IPPROTO_UDP into ip6_hlim.
+    pk[7] = 17
+    let uc = inet_cksum.inetCksum(&pk, 4, 44 + size)
+    pk[46] = byte(uc & 255)
+    pk[47] = byte((uc >> 8) & 255)
+    // fix 'hop limit' and 'next header' after UDP checksumming
+    pk[7] = 1                                            // observed Windows machines use hlim=1
+    pk[6] = 17
+    d6DumpPacket(p)
+    let result = sys.sendto(fd, &pk, 48 + size, 0, &sll, 20)
+    let e = sys.errno()
+    sys.close(fd)
+    if result < 0 {
+        errnoset.setErrno(e)
+        perr("sendto")
+    }
+    return result
+}
+
+// d6_send_kernel_packet_from_client_data_ifindex
+pub fn d6SendKernelPacket(p: &[byte], size: int, src: Option[[]byte], srcPort: int, dst: &[byte], dstPort: int,
+    ifindex: int): int {
+    let fd = sys.socket(sys.AF_INET6, sys.SOCK_DGRAM, 17)
+    if fd < 0 {
+        perr("socket(UDP)")
+        return -1
+    }
+    xconnect.setsockoptReuseaddr(fd)
+    var msg = ""
+    match src {
+        Some(a) {
+            var sa: []byte = array(28, byte(0))
+            sa[0] = byte(sys.AF_INET6)
+            put16(mut &sa, 2, srcPort)
+            for i in 0..16 { sa[8 + i] = a[i] }
+            if sys.bind(fd, &sa, 28) == -1 { msg = "bind(UDP)" }
+        }
+        None {}
+    }
+    var result = -1
+    if len(msg) == 0 {
+        var da: []byte = array(28, byte(0))
+        da[0] = byte(sys.AF_INET6)
+        put16(mut &da, 2, dstPort)
+        for i in 0..16 { da[8 + i] = dst[i] }
+        put32le(mut &da, 24, ifindex)                    // sin6_scope_id
+        if sys.connect(fd, &da, 28) == -1 {
+            msg = "connect"
+        } else {
+            d6DumpPacket(p)
+            result = sys.safeWrite(fd, &p[0..size].clone(), size)
+            msg = "write"
+        }
+    }
+    let e = sys.errno()
+    sys.close(fd)
+    if result < 0 {
+        errnoset.setErrno(e)
+        perr(&msg)
+    }
+    return result
+}
+
+// d6_listen_socket
+pub fn d6ListenSocket(port: int, inf: &str): int {
+    log2("opening listen socket on *:" + port.toStr() + " " + inf)
+    let fd = xconnect.xsocket(sys.AF_INET6, sys.SOCK_DGRAM, 17)
+    xconnect.setsockoptReuseaddr(fd)
+    if xconnect.setsockoptBroadcast(fd) == -1 { perrDie("SO_BROADCAST") }
+    // SO_BINDTODEVICE doesn't work on ethernet aliases (ethN:M)
+    var dev = inf.clone()
+    var i = len(inf) - 1
+    while i >= 0 {
+        if inf[i] == ':' {
+            dev = inf[0..i].clone()
+            break
+        }
+        i -= 1
+    }
+    if xconnect.setsockoptBindtodevice(fd, &dev) != 0 { bb.die() }
+    var sa: []byte = array(28, byte(0))
+    sa[0] = byte(sys.AF_INET6)
+    put16(mut &sa, 2, port)
+    xconnect.xbind(fd, &xconnect.lsaFrom(&sa, 28))
+    return fd
+}
+
+// d6_read_interface: what is asked for; rc has bit 0 set when there is no MAC
+// and bit 1 when there is no link-local IPv6 address.
+pub type D6Iface = record { pub rc: int; pub ifindex: int; pub ll: []byte; pub mac: []byte }
+
+fn ll6FromProc(name: &str): Option[[]byte] {
+    let text = match xio.readFile("/proc/net/if_inet6") {
+        Some(t) { t }
+        None { return None }
+    }
+    var found: Option[[]byte] = None
+    var t = tok(&text)
+    while true {
+        let addr = match t.next(" \t") { Some(s) { s } None { break } }
+        match t.next(" \t") { Some(_) {} None { break } }
+        match t.next(" \t") { Some(_) {} None { break } }
+        let scope = match t.next(" \t") { Some(s) { s } None { break } }
+        match t.next(" \t") { Some(_) {} None { break } }
+        let ifname = match t.next(" \t\n") { Some(s) { s } None { break } }
+        if ifname == name && strtou(&scope, 16).v == 0x20 {
+            match hex2bin(&addr, 16) {
+                Some(b) { if len(b) == 16 { found = Some(b) } }
+                None {}
+            }
+        }
+    }
+    return found
+}
+
+pub fn d6ReadInterface(name: &str, prevMac: &[byte]): D6Iface {
+    var rc = 3
+    var ifindex = 0
+    var mac = collections.copyOf(prevMac)
+    while len(mac) < 6 { append(mut &mac, byte(0)) }
+    let fd = xconnect.xsocket(sys.AF_INET, sys.SOCK_DGRAM, 0)
+    var ifr = xio.ifreqNamed(name)
+    if sys.ioctl(fd, SIOCGIFINDEX, mut &ifr) == 0 {
+        ifindex = get32le(&ifr, 16)
+        log2("ifindex " + ifindex.toStr())
+    }
+    if sys.ioctl(fd, SIOCGIFHWADDR, mut &ifr) == 0 {
+        for i in 0..6 { mac[i] = ifr[18 + i] }
+        var m = ""
+        for i in 0..6 {
+            if i > 0 { m += ":" }
+            m += hex2(int(mac[i]))
+        }
+        log2("MAC " + m)
+        rc &= 2
+    }
+    var ll: []byte = array(16, byte(0))
+    match ll6FromProc(name) {
+        Some(a) {
+            for i in 0..16 { ll[i] = a[i] }
+            log1("IPv6 " + hex2(int(ll[0])) + hex2(int(ll[1])) + ":" + hex2(int(ll[2])) + hex2(int(ll[3])) + ":" +
+                hex2(int(ll[4])) + hex2(int(ll[5])) + ":" + hex2(int(ll[6])) + hex2(int(ll[7])) + ":" +
+                hex2(int(ll[8])) + hex2(int(ll[9])) + ":" + hex2(int(ll[10])) + hex2(int(ll[11])) + ":" +
+                hex2(int(ll[12])) + hex2(int(ll[13])) + ":" + hex2(int(ll[14])) + hex2(int(ll[15])))
+            rc &= 1
+        }
+        None {}
+    }
+    sys.close(fd)
+    if rc & 1 != 0 {
+        // This iface has no MAC (e.g. ppp), generate a random one once
+        let fd2 = xconnect.xsocket(sys.AF_INET6, sys.SOCK_RAW, 255)      // IPPROTO_RAW
+        var ifr2 = xio.ifreqNamed(name)
+        if sys.ioctl(fd2, SIOCGIFINDEX, mut &ifr2) == 0 {
+            ifindex = get32le(&ifr2, 16)
+            log2("ifindex " + ifindex.toStr())
+            if (int(mac[0]) | (int(mac[1]) << 8) | (int(mac[2]) << 16) | (int(mac[3]) << 24)) == 0 {
+                let r1 = sys.rand()
+                let r2 = sys.rand()
+                mac[0] = byte(r1 & 255)
+                mac[1] = byte((r1 >> 8) & 255)
+                mac[2] = byte((r1 >> 16) & 255)
+                mac[3] = byte((r1 >> 24) & 255)
+                mac[4] = byte(r2 & 255)
+                mac[5] = byte((r2 >> 8) & 255)
+                mac[0] = mac[0] & 0xfc                  // make sure it's not bcast
+            }
+            rc &= 2
+        }
+        sys.close(fd2)
+    }
+    if rc & 1 != 0 { err("can't get MAC") }
+    if rc & 2 != 0 { err("can't get link-local IPv6 address") }
+    return D6Iface{rc: rc, ifindex: ifindex, ll: ll, mac: mac}
+}
+
+// d6_recv_raw_packet: the DHCPv6 bytes in p, and the sender's IPv6 address.
+pub type D6Raw = record { pub n: int; pub peer: []byte }
+
+pub fn d6RecvRawPacket(p: mut &[byte], fd: int): D6Raw {
+    var peer: []byte = array(16, byte(0))
+    let size = 40 + 8 + D6_PKT_SIZE
+    var pk: []byte = array(size, byte(0))
+    var bytes = sys.safeRead(fd, mut &pk, size)
+    if bytes < 0 {
+        log1("packet read error, ignoring")
+        return D6Raw{n: bytes, peer: peer}
+    }
+    if bytes < 40 + get16(&pk, 4) {
+        // packet is bigger than our buffer: partial read
+        log1("oversized packet, ignoring")
+        return D6Raw{n: -2, peer: peer}
+    }
+    // ignore any extra garbage bytes
+    bytes = 40 + get16(&pk, 4)
+    if bytes < 40 + 8 + D6_OPTIONS_OFF {
+        log1("packet is too short, ignoring")
+        return D6Raw{n: -2, peer: peer}
+    }
+    // make sure its the right packet for us, and that it passes sanity checks
+    if int(pk[6]) != 17 || (int(pk[0]) >> 4) != 6 || get16(&pk, 42) != D6_CLIENT_PORT ||
+        get16(&pk, 44) != get16(&pk, 4) {
+        log1("unrelated/bogus packet, ignoring")
+        return D6Raw{n: -2, peer: peer}
+    }
+    for i in 0..16 { peer[i] = pk[8 + i] }
+    log2("received a packet")
+    d6DumpPacket(&pk[48..48 + bytes - 48])
+    bytes -= 48
+    for i in 0..D6_PKT_SIZE { p[i] = 0 }
+    for i in 0..bytes { p[i] = pk[48 + i] }
+    return D6Raw{n: bytes, peer: peer}
+}

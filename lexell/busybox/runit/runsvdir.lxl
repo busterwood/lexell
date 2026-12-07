@@ -1,0 +1,229 @@
+// runsvdir: start a runsv process for each subdirectory (runit/runsvdir.c).
+// applet: runsvdir
+// Copyright (c) 2001-2006, Gerrit Pape. BSD-style licence (see runit/runsvdir.c). Busyboxed by Denys Vlasenko.
+// FEATURE_RUNSVDIR_LOG is off in defconfig: error messages go to stderr only.
+
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/sys"
+import "../libbb/time"
+import "../libbb/vfork_daemon_rexec"
+import "../libbb/xfuncs_j"
+import "io"
+import "proc"
+import "task"
+
+type Service = record {
+    ino: int
+    pid: int
+    isgone: int
+}
+
+var SVDIR: str = ""
+var OPT_P: bool = false
+var BB_GOT_SIGNAL: int = 0
+
+// record_signo: the C handler stores the signal number and the main loop acts on it after its
+// sleep; here the signals are an inbox, read where the sleep ends.
+fn onSignal(sigNo: int) { BB_GOT_SIGNAL = sigNo }
+
+// sleep(sec), cut short by a signal of the inbox (nanosleep returned EINTR in C).
+fn sleepOrSignal(sec: int, inbox: &task.Signals) {
+    var none: []io.PollFd = []
+    match io.poll(mut &none, sec * 1000, inbox.mask()) {
+        Ok(r) { if r.sig != 0 { onSignal(r.sig) } }
+        Err(_) {}
+    }
+}
+
+fn fatal2Cannot(m1: &str, m2: &str): never {
+    bb.perrorMsgAndDie(SVDIR + ": fatal: can't " + m1 + m2)
+    // was exiting 100
+}
+
+fn warn3x(m1: &str, m2: &str, m3: &str) { bb.errorMsg(SVDIR + ": warning: " + m1 + m2 + m3) }
+
+fn warn2Cannot(m1: &str, m2: &str) { warn3x("can't ", m1, m2) }
+
+fn runsv(name: &str, inbox: &task.Signals): int {
+    // If we got signaled, stop spawning children at once!
+    match inbox.tryRecv() {
+        Some(sg) { onSignal(sg) }
+        None {}
+    }
+    if BB_GOT_SIGNAL != 0 { return 0 }
+    let pid = xfuncs_j.xforkNoDie()
+    if pid == -1 {
+        warn2Cannot("vfork", "")
+        return 0
+    }
+    if pid == 0 {
+        // child
+        proc.afterFork()
+        if OPT_P { sys.setsid() }
+        proc.prepareExec()
+        sys.execvp("runsv", &["runsv", name.clone()])
+        fatal2Cannot("start runsv ", name)
+    }
+    return pid
+}
+
+fn doRescan(SV: mut &[]Service, inbox: &task.Signals): int {
+    var needRescan = 0
+    let entsOpt = sys.readdirAll(".")
+    if entsOpt.isNone() {
+        warn2Cannot("open directory ", &SVDIR.clone())
+        return 1       // need to rescan again soon
+    }
+    let ents = entsOpt.unwrap()
+    for i in 0..len(SV) { SV[i].isgone = 1 }
+    for d in &ents {
+        if d.name[0] == '.' { continue }
+        let so = sys.stat(&d.name)
+        if so.isNone() {
+            warn2Cannot("stat ", &d.name)
+            continue
+        }
+        let s = so.unwrap()
+        if !s.isDir() { continue }
+        // Do we have this service listed already?
+        var found = -1
+        for i in 0..len(SV) {
+            if SV[i].ino == s.ino {
+                found = i
+                break
+            }
+        }
+        if found >= 0 {
+            if SV[found].pid == 0 {      // restart if it has died
+                SV[found].pid = runsv(&d.name, inbox)
+                SV[found].isgone = 0
+            } else {
+                SV[found].isgone = 0     // "we still see you"
+            }
+        } else {
+            // Not found, make new service
+            append(SV, Service{ino: s.ino, pid: 0, isgone: 0})
+            let i = len(SV) - 1
+            SV[i].pid = runsv(&d.name, inbox)
+            SV[i].isgone = 0
+        }
+    }
+    // Send SIGTERM to runsv whose directories
+    // were no longer found (-> must have been removed)
+    var i = 0
+    while i < len(SV) {
+        if SV[i].isgone == 0 {
+            i += 1
+            continue
+        }
+        if SV[i].pid != 0 { sys.kill(SV[i].pid, sys.SIGTERM) }
+        let last = len(SV) - 1
+        SV[i] = Service{ino: SV[last].ino, pid: SV[last].pid, isgone: SV[last].isgone}
+        pop(SV)
+        // i stays so that we don't skip new sv[i]
+    }
+    return needRescan
+}
+
+pub fn main(argv: []str): int {
+    var optS: Option[str] = None
+    var SV: []Service = []
+    var a = argv.clone()
+    let o = getopt.getopt32(&a, "^Ps:\0-1")
+    OPT_P = o.on('P')
+    if o.on('s') { optS = Some(o.arg('s').clone()) }
+    SVDIR = o.argv[0].clone()
+    let iAmInit = sys.getpid() == 1
+    // bb_signals(SIGTERM | SIGHUP [| SIGUSR1 | SIGUSR2 | SIGINT as init], record_signo)
+    // For busybox's init, SIGTERM == reboot, SIGUSR1 == halt, SIGUSR2 == poweroff,
+    // Ctlr-ALt-Del sends SIGINT to init, so we need to intercept SIGUSRn and SIGINT too.
+    let inbox = if iAmInit {
+        task.signals(&[sys.SIGTERM, sys.SIGHUP, sys.SIGUSR1, sys.SIGUSR2, sys.SIGINT])
+    } else {
+        task.signals(&[sys.SIGTERM, sys.SIGHUP])
+    }
+    let curdir = sys.open(".", sys.O_RDONLY | sys.O_NONBLOCK)
+    if curdir == -1 { fatal2Cannot("open current directory", "") }
+    xfuncs_j.closeOnExec(curdir)
+    var stampcheck = time.monotonicSec()
+    var needRescan = 1
+    var lastMtime = 0
+    var lastDev = 0
+    var lastIno = 0
+    while true {
+        // collect children
+        while true {
+            let w = vfork_daemon_rexec.waitAnyNohang()
+            if w.pid <= 0 { break }
+            for i in 0..len(SV) {
+                if w.pid == SV[i].pid {
+                    // runsv has died
+                    SV[i].pid = 0
+                    needRescan = 1
+                }
+            }
+        }
+        let now = time.monotonicSec()
+        if now - stampcheck >= 0 {
+            // wait at least a second
+            stampcheck = now + 1
+            match sys.stat(&SVDIR.clone()) {
+                Some(s) {
+                    if needRescan != 0 || s.mtime != lastMtime || s.ino != lastIno || s.dev != lastDev {
+                        // svdir modified
+                        if sys.chdir(&SVDIR.clone()) != -1 {
+                            lastMtime = s.mtime
+                            lastDev = s.dev
+                            lastIno = s.ino
+                            // if the svdir changed this very second, wait until the
+                            // next second, because we won't be able to detect more
+                            // changes within this second
+                            while sys.time() == lastMtime { sys.nanosleep(0, 100000000) }
+                            needRescan = doRescan(mut &SV, &inbox)
+                            while sys.fchdir(curdir) == -1 {
+                                warn2Cannot("change directory, pausing", "")
+                                sys.nanosleep(5, 0)
+                            }
+                        } else {
+                            warn2Cannot("change directory to ", &SVDIR.clone())
+                        }
+                    }
+                }
+                None { warn2Cannot("stat ", &SVDIR.clone()) }
+            }
+        }
+        let deadline = if needRescan != 0 { 1 } else { 5 }
+        sleepOrSignal(deadline, &inbox)
+        let sig = BB_GOT_SIGNAL
+        if sig == 0 { continue }
+        BB_GOT_SIGNAL = 0
+        // -s SCRIPT: useful if we are init.
+        // In this case typically script never returns,
+        // it halts/powers off/reboots the system.
+        match &optS {
+            Some(script) {
+                // Single parameter: signal#
+                let pid = vfork_daemon_rexec.spawn(&[script.clone(), sig.toStr()])
+                if pid > 0 {
+                    // Remembering to wait for _any_ children, not just pid
+                    while true {
+                        let w = vfork_daemon_rexec.safeWaitpid(-1, 0)
+                        if w.pid == pid { break }
+                    }
+                }
+            }
+            None {}
+        }
+        if sig == sys.SIGHUP {
+            for i in 0..len(SV) {
+                if SV[i].pid != 0 { sys.kill(SV[i].pid, sys.SIGTERM) }
+            }
+        }
+        // SIGHUP or SIGTERM (or SIGUSRn if we are init)
+        // Exit unless we are init
+        if !iAmInit { return if sig == sys.SIGHUP { 111 } else { 0 } }
+        // init continues to monitor services forever
+    }
+    return 0
+}

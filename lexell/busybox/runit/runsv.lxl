@@ -1,0 +1,569 @@
+// runsv: start and monitor a service and optionally an appendant log service (runit/runsv.c).
+// applet: runsv
+// Copyright (c) 2001-2006, Gerrit Pape. BSD-style licence (see runit/runsv.c). Busyboxed by Denys Vlasenko.
+// The C writes to a self-pipe from a SIGCHLD/SIGTERM handler; here the service processes are
+// adopted (a pidfd each, polled with the control fifos) and SIGTERM is an inbox read by the
+// poll, so no handler exists and nothing is reentrant.
+
+import "../libbb/bb"
+import "../libbb/single_argv"
+import "../libbb/sys"
+import "../libbb/sys_util"
+import "../libbb/vfork_daemon_rexec"
+import "../libbb/xfuncs_j"
+import "../libbb/xio"
+import "io"
+import "proc"
+import "task"
+
+// state
+const S_DOWN: int = 0
+const S_RUN: int = 1
+const S_FINISH: int = 2
+// ctrl
+const C_NOOP: int = 0
+const C_TERM: int = 1
+const C_PAUSE: int = 2
+// want
+const W_UP: int = 0
+const W_DOWN: int = 1
+const W_EXIT: int = 2
+
+type Svdir = record {
+    pid: int
+    state: int
+    ctrl: int
+    sdWant: int
+    islog: int
+    startSec: int
+    startNsec: int
+    fdlock: int
+    fdcontrol: int
+    fdcontrolwrite: int
+    wstat: int
+    fresh: int              // a process was just started: main adopts it (pidfd) before the next poll
+}
+
+fn newSvdir(): Svdir {
+    return Svdir{pid: 0, state: 0, ctrl: 0, sdWant: 0, islog: 0, startSec: 0, startNsec: 0,
+        fdlock: 0, fdcontrol: 0, fdcontrolwrite: 0, wstat: 0, fresh: 0}
+}
+
+var HASLOG: int = 0
+var SIGTERM_SEEN: int = 0
+var PIDCHANGED: int = 1
+var LOGPIPE_RD: int = -1
+var LOGPIPE_WR: int = -1
+var DIR: str = ""
+var SVD: []Svdir = [newSvdir(), newSvdir()]
+
+fn fatal2Cannot(m1: &str, m2: &str): never {
+    bb.perrorMsgAndDie(DIR + ": fatal: can't " + m1 + m2)
+    // was exiting 111
+}
+
+fn fatalCannot(m: &str): never { fatal2Cannot(m, "") }
+
+fn fatal2xCannot(m1: &str, m2: &str): never {
+    bb.errorMsgAndDie(DIR + ": fatal: can't " + m1 + m2)
+}
+
+fn warn2Cannot(m1: &str, m2: &str) { bb.perrorMsg(DIR + ": warning: can't " + m1 + m2) }
+
+fn warnCannot(m: &str) { warn2Cannot(m, "") }
+
+// The C handler for SIGCHLD and SIGTERM (s_chld_term) sets sigterm for TERM and wakes the
+// poll; here SIGTERM arrives in an inbox and a child's end is its pidfd turning readable.
+fn onSignal(sigNo: int) {
+    if sigNo == sys.SIGTERM { SIGTERM_SEEN = 1 }
+}
+
+type Reaped = value record {
+    pid: int
+    status: int
+}
+
+// The adopted service processes (a Child each, so a pidfd to poll): kept in main, since a global
+// cannot lend its elements to methods. A fresh process (startservice) is adopted by syncKids.
+type Kids = record {
+    k: [][]proc.Child
+}
+
+fn syncKids(kids: mut &Kids) {
+    for i in 0..2 {
+        if SVD[i].fresh != 0 {
+            SVD[i].fresh = 0
+            if len(kids.k[i]) > 0 { kids.k[i][0].release() }
+            kids.k[i] = [proc.adopt(SVD[i].pid)]
+        }
+    }
+}
+
+// waitpid(-1, WNOHANG), the service processes first: their Child collects them. A stray child
+// (one reparented to us) is collected too, as the C waitpid(-1) does.
+fn reapNext(kids: mut &Kids): Reaped {
+    for i in 0..2 {
+        if len(kids.k[i]) > 0 {
+            match kids.k[i][0].tryWait() {
+                Ok(r) {
+                    match r {
+                        Some(e) {
+                            let st = if e.signal() != 0 { e.signal() } else { e.code() << 8 }
+                            kids.k[i] = []
+                            return Reaped{pid: SVD[i].pid, status: st}
+                        }
+                        None {}
+                    }
+                }
+                Err(_) {}
+            }
+        }
+    }
+    let w = vfork_daemon_rexec.waitAnyNohang()
+    return Reaped{pid: w.pid, status: w.status}
+}
+
+fn openTruncOrWarn(name: &str): int {
+    // Why O_NDELAY?
+    let fd = sys.open3(name, sys.O_WRONLY | sys.O_NONBLOCK | sys.O_TRUNC | sys.O_CREAT, 0x1a4)  // 0644
+    if fd < 0 { bb.perrorMsg(DIR + ": warning: cannot open " + name) }
+    return fd
+}
+
+fn updateStatus(i: int) {
+    var fstatus = "log/supervise/status"
+    var fstatusnew = "log/supervise/status.new"
+    var fStat = "log/supervise/stat"
+    var fstatnew = "log/supervise/stat.new"
+    var fpid = "log/supervise/pid"
+    var fpidnew = "log/supervise/pid.new"
+    if SVD[i].islog == 0 {
+        fstatus = fstatus[4..].clone()
+        fstatusnew = fstatusnew[4..].clone()
+        fStat = fStat[4..].clone()
+        fstatnew = fstatnew[4..].clone()
+        fpid = fpid[4..].clone()
+        fpidnew = fpidnew[4..].clone()
+    }
+    var fd = 0
+
+    // pid
+    if PIDCHANGED != 0 {
+        fd = openTruncOrWarn(&fpidnew)
+        if fd < 0 { return }
+        if SVD[i].pid != 0 { sys.writeStr(fd, SVD[i].pid.toStr() + "\n") }
+        sys.close(fd)
+        if xfuncs_j.renameOrWarn(&fpidnew, &fpid) != 0 { return }
+        PIDCHANGED = 0
+    }
+
+    // stat
+    fd = openTruncOrWarn(&fstatnew)
+    if fd < 0 { return }
+    {
+        var p = ""
+        if SVD[i].state == S_DOWN { p = "down" }
+        if SVD[i].state == S_RUN { p = "run" }
+        if SVD[i].state == S_FINISH { p = "finish" }
+        if SVD[i].ctrl & C_PAUSE != 0 { p += ", paused" }
+        if SVD[i].ctrl & C_TERM != 0 { p += ", got TERM" }
+        if SVD[i].state != S_DOWN {
+            if SVD[i].sdWant == W_DOWN { p += ", want down" }
+            if SVD[i].sdWant == W_EXIT { p += ", want exit" }
+        }
+        p += "\n"
+        sys.writeStr(fd, &p)
+        sys.close(fd)
+    }
+    xfuncs_j.renameOrWarn(&fstatnew, &fStat)
+
+    // supervise compatibility
+    var status: []byte = array(20, byte(0))
+    let tm = SVD[i].startSec + 0x400000000000000a
+    for k in 0..8 { status[k] = byte((tm >> (8 * (7 - k))) & 255) }
+    let ns = SVD[i].startNsec
+    for k in 0..4 { status[8 + k] = byte((ns >> (8 * (3 - k))) & 255) }
+    let pid = SVD[i].pid
+    for k in 0..4 { status[12 + k] = byte((pid >> (8 * k)) & 255) }
+    if SVD[i].ctrl & C_PAUSE != 0 { status[16] = 1 }
+    if SVD[i].sdWant == W_UP { status[17] = byte('u') } else { status[17] = byte('d') }
+    if SVD[i].ctrl & C_TERM != 0 { status[18] = 1 }
+    status[19] = byte(SVD[i].state)
+    fd = openTruncOrWarn(&fstatusnew)
+    if fd < 0 { return }
+    let sz = sys.safeWrite(fd, &status, 20)
+    sys.close(fd)
+    if sz != 20 {
+        warn2Cannot("write ", &fstatusnew)
+        sys.unlink(&fstatusnew)
+        return
+    }
+    xfuncs_j.renameOrWarn(&fstatusnew, &fstatus)
+}
+
+fn nowNs(i: int) {
+    let t = sys.clockGettime(sys.CLOCK_REALTIME)
+    SVD[i].startSec = t.sec
+    SVD[i].startNsec = t.nsec
+}
+
+fn custom(i: int, c: byte): int {
+    if SVD[i].islog != 0 { return 0 }
+    let a = "control/" + strFromBytes(&[c])
+    match sys.stat(&a) {
+        Some(st) {
+            if st.mode & 0x40 != 0 {     // S_IXUSR
+                let pid = xfuncs_j.xforkNoDie()
+                if pid == -1 {
+                    warn2Cannot("vfork for ", &a)
+                    return 0
+                }
+                if pid == 0 {
+                    // child
+                    proc.afterFork()
+                    if HASLOG != 0 && sys.dup2(LOGPIPE_WR, 1) == -1 { warn2Cannot("setup stdout for ", &a) }
+                    // The C child keeps SIGCHLD and SIGTERM blocked over the exec.
+                    proc.prepareExec()
+                    sigBlock(sys.SIGCHLD)
+                    sigBlock(sys.SIGTERM)
+                    sys.execv(&a, &[a.clone()])
+                    fatal2Cannot("run ", &a)
+                }
+                // parent
+                let w = vfork_daemon_rexec.safeWaitpid(pid, 0)
+                if w.pid == -1 {
+                    warn2Cannot("wait for child ", &a)
+                    return 0
+                }
+                if sys.wexitstatus(w.status) == 0 { return 1 }
+                return 0
+            }
+        }
+        None {
+            if sys.errno() != sys.ENOENT { warn2Cannot("stat ", &a) }
+        }
+    }
+    return 0
+}
+
+fn stopservice(i: int) {
+    if SVD[i].pid != 0 && custom(i, byte('t')) == 0 {
+        sys.kill(SVD[i].pid, sys.SIGTERM)
+        SVD[i].ctrl = SVD[i].ctrl | C_TERM
+        updateStatus(i)
+    }
+    if SVD[i].sdWant == W_DOWN {
+        sys.kill(SVD[i].pid, sys.SIGCONT)
+        custom(i, byte('d'))
+        return
+    }
+    if SVD[i].sdWant == W_EXIT {
+        sys.kill(SVD[i].pid, sys.SIGCONT)
+        custom(i, byte('x'))
+    }
+}
+
+fn startservice(i: int) {
+    var arg: []str = []
+    if SVD[i].state == S_FINISH {
+        // Two arguments are given to ./finish. The first one is ./run exit code,
+        // or -1 if ./run didnt exit normally. The second one is
+        // the least significant byte of the exit status as determined by waitpid;
+        // for instance it is 0 if ./run exited normally, and the signal number
+        // if ./run was terminated by a signal. If runsv cannot start ./run
+        // for some reason, the exit code is 111 and the status is 0.
+        append(mut &arg, "./finish")
+        if sys.wifexited(SVD[i].wstat) {
+            append(mut &arg, sys.wexitstatus(SVD[i].wstat).toStr())
+        } else {
+            append(mut &arg, "-1")
+        }
+        append(mut &arg, sys.wtermsig(SVD[i].wstat).toStr())
+    } else {
+        append(mut &arg, "./run")
+        custom(i, byte('u'))
+    }
+    if SVD[i].pid != 0 { stopservice(i) }   // should never happen
+    var p = xfuncs_j.xforkNoDie()
+    while p == -1 {
+        warnCannot("vfork, sleeping")
+        sys.nanosleep(5, 0)
+        p = xfuncs_j.xforkNoDie()
+    }
+    if p == 0 {
+        // child
+        proc.afterFork()
+        if HASLOG != 0 {
+            // NB: bug alert! right order is close, then dup2
+            if SVD[i].islog != 0 {
+                xfuncs_j.xchdir("./log")
+                sys.close(LOGPIPE_WR)
+                xio.xdup2(LOGPIPE_RD, 0)
+            } else {
+                sys.close(LOGPIPE_RD)
+                xio.xdup2(LOGPIPE_WR, 1)
+            }
+        }
+        // SIGTERM back to its default action, nothing blocked: a signal that arrives before
+        // the exec must not reach the inbox of the parent's copy.
+        proc.prepareExec()
+        sys.execv(&arg[0], &arg)
+        fatal2Cannot(if SVD[i].islog != 0 { "start log/" } else { "start " }, &arg[0])
+    }
+    // parent
+    if SVD[i].state != S_FINISH {
+        nowNs(i)
+        SVD[i].state = S_RUN
+    }
+    SVD[i].pid = p
+    SVD[i].fresh = 1
+    PIDCHANGED = 1
+    SVD[i].ctrl = C_NOOP
+    updateStatus(i)
+}
+
+fn ctrl(i: int, c: byte): int {
+    var sig = 0
+    if c == 'd' {          // down
+        SVD[i].sdWant = W_DOWN
+        updateStatus(i)
+        if SVD[i].state == S_RUN { stopservice(i) }
+        return 1
+    } else if c == 'u' {   // up
+        SVD[i].sdWant = W_UP
+        updateStatus(i)
+        if SVD[i].state == S_DOWN { startservice(i) }
+        return 1
+    } else if c == 'x' || c == 't' {   // exit, sig term
+        if c == 'x' {
+            if SVD[i].islog != 0 { return 1 }
+            SVD[i].sdWant = W_EXIT
+            updateStatus(i)
+        }
+        if SVD[i].state == S_RUN { stopservice(i) }
+        return 1
+    } else if c == 'k' {   // sig kill
+        if SVD[i].state == S_RUN && custom(i, c) == 0 { sys.kill(SVD[i].pid, sys.SIGKILL) }
+        SVD[i].state = S_DOWN
+        return 1
+    } else if c == 'p' {   // sig pause
+        if SVD[i].state == S_RUN && custom(i, c) == 0 { sys.kill(SVD[i].pid, sys.SIGSTOP) }
+        SVD[i].ctrl = SVD[i].ctrl | C_PAUSE
+        updateStatus(i)
+        return 1
+    } else if c == 'c' {   // sig cont
+        if SVD[i].state == S_RUN && custom(i, c) == 0 { sys.kill(SVD[i].pid, sys.SIGCONT) }
+        SVD[i].ctrl = SVD[i].ctrl & ~C_PAUSE
+        updateStatus(i)
+        return 1
+    } else if c == 'o' {   // once
+        SVD[i].sdWant = W_DOWN
+        updateStatus(i)
+        if SVD[i].state == S_DOWN { startservice(i) }
+        return 1
+    } else if c == 'a' {   // sig alarm
+        sig = sys.SIGALRM
+    } else if c == 'h' {   // sig hup
+        sig = sys.SIGHUP
+    } else if c == 'i' {   // sig int
+        sig = sys.SIGINT
+    } else if c == 'q' {   // sig quit
+        sig = sys.SIGQUIT
+    } else if c == '1' {   // sig usr1
+        sig = sys.SIGUSR1
+    } else if c == '2' {   // sig usr2
+        sig = sys.SIGUSR2
+    } else {
+        return 1
+    }
+    // sendsig:
+    if SVD[i].state == S_RUN && custom(i, c) == 0 { sys.kill(SVD[i].pid, sig) }
+    return 1
+}
+
+fn openControl(f: &str, i: int) {
+    sys.mkfifo(f, 0x180)    // 0600
+    let st = match sys.stat(f) {
+        Some(s) { s }
+        None { fatal2Cannot("stat ", f) }
+    }
+    if !st.isFifo() { bb.errorMsgAndDie(DIR + ": fatal: " + f + " exists but is not a fifo") }
+    SVD[i].fdcontrol = xio.xopen(f, sys.O_RDONLY | sys.O_NONBLOCK)
+    xfuncs_j.closeOnExec(SVD[i].fdcontrol)
+    SVD[i].fdcontrolwrite = xio.xopen(f, sys.O_WRONLY | sys.O_NONBLOCK)
+    xfuncs_j.closeOnExec(SVD[i].fdcontrolwrite)
+    updateStatus(i)
+}
+
+fn sigBlock(s: int) { sys_util.sigprocmask(sys_util.SIG_BLOCK, &[s]) }
+
+pub fn main(argv: []str): int {
+    DIR = single_argv.singleArgv(&argv).clone()
+    // bb_signals_norestart(SIGCHLD | SIGTERM, s_chld_term): TERM is read from the inbox by
+    // the poll below; a child's end needs no signal (its pidfd is polled).
+    let inbox = task.signals(&[sys.SIGTERM])
+
+    xfuncs_j.xchdir(&DIR.clone())
+    nowNs(0)
+    if sys.stat("down").isSome() { SVD[0].sdWant = W_DOWN }
+    match sys.stat("log") {
+        None {
+            if sys.errno() != sys.ENOENT { warnCannot("stat ./log") }
+        }
+        Some(s) {
+            if !s.isDir() {
+                // errno = 0 in C: perror prints no strerror
+                bb.errorMsg(DIR + ": warning: can't stat log/down: log is not a directory")
+            } else {
+                HASLOG = 1
+                SVD[1].state = S_DOWN
+                SVD[1].ctrl = C_NOOP
+                SVD[1].sdWant = W_UP
+                SVD[1].islog = 1
+                nowNs(1)
+                if sys.stat("log/down").isSome() { SVD[1].sdWant = W_DOWN }
+                let lp = xfuncs_j.xpipe()
+                LOGPIPE_RD = lp.r
+                LOGPIPE_WR = lp.w
+                xfuncs_j.closeOnExec(LOGPIPE_RD)
+                xfuncs_j.closeOnExec(LOGPIPE_WR)
+            }
+        }
+    }
+
+    if sys.mkdir("supervise", 0x1c0) == -1 {    // 0700
+        match sys.readlink("supervise") {
+            Some(t) {
+                if len(t) >= 256 { fatal2xCannot("readlink ./supervise", ": name too long") }
+                sys.mkdir(&t, 0x1c0)
+            }
+            None {
+                let e = sys.errno()
+                if e != sys.ENOENT && e != sys.EINVAL { fatalCannot("readlink ./supervise") }
+            }
+        }
+    }
+    SVD[0].fdlock = xio.xopen3("supervise/lock", sys.O_WRONLY | sys.O_NONBLOCK | sys.O_APPEND | sys.O_CREAT, 0x180)
+    if sys_util.flock(SVD[0].fdlock, sys_util.LOCK_EX | sys_util.LOCK_NB) == -1 { fatalCannot("lock supervise/lock") }
+    xfuncs_j.closeOnExec(SVD[0].fdlock)
+    if HASLOG != 0 {
+        if sys.mkdir("log/supervise", 0x1c0) == -1 {
+            match sys.readlink("log/supervise") {
+                Some(t) {
+                    if len(t) >= 256 { fatal2xCannot("readlink ./log/supervise", ": name too long") }
+                    let fd = xio.xopen(".", sys.O_RDONLY | sys.O_NONBLOCK)
+                    xfuncs_j.xchdir("./log")
+                    sys.mkdir(&t, 0x1c0)
+                    if sys.fchdir(fd) == -1 { fatalCannot("change back to service directory") }
+                    sys.close(fd)
+                }
+                None {
+                    let e = sys.errno()
+                    if e != sys.ENOENT && e != sys.EINVAL { fatalCannot("readlink ./log/supervise") }
+                }
+            }
+        }
+        SVD[1].fdlock = xio.xopen3("log/supervise/lock", sys.O_WRONLY | sys.O_NONBLOCK | sys.O_APPEND | sys.O_CREAT, 0x180)
+        if sys_util.flock(SVD[1].fdlock, sys_util.LOCK_EX) == -1 { fatalCannot("lock log/supervise/lock") }
+        xfuncs_j.closeOnExec(SVD[1].fdlock)
+    }
+
+    openControl("supervise/control", 0)
+    if HASLOG != 0 { openControl("log/supervise/control", 1) }
+    sys.mkfifo("supervise/ok", 0x180)
+    var fd = xio.xopen("supervise/ok", sys.O_RDONLY | sys.O_NONBLOCK)
+    xfuncs_j.closeOnExec(fd)
+    if HASLOG != 0 {
+        sys.mkfifo("log/supervise/ok", 0x180)
+        fd = xio.xopen("log/supervise/ok", sys.O_RDONLY | sys.O_NONBLOCK)
+        xfuncs_j.closeOnExec(fd)
+    }
+    var ch: []byte = [byte(0)]
+    var kids = Kids{k: [[], []]}
+    while true {
+        if HASLOG != 0 {
+            if SVD[1].pid == 0 && SVD[1].sdWant == W_UP { startservice(1) }
+        }
+        if SVD[0].pid == 0 {
+            if SVD[0].sdWant == W_UP || SVD[0].state == S_FINISH { startservice(0) }
+        }
+        syncKids(mut &kids)
+        var fds: []io.PollFd = [io.pollFd(SVD[0].fdcontrol, io.POLLIN)]
+        if HASLOG != 0 { append(mut &fds, io.pollFd(SVD[1].fdcontrol, io.POLLIN)) }
+        for k in 0..2 {
+            if len(kids.k[k]) > 0 { append(mut &fds, io.pollFd(kids.k[k][0].pidfd(), io.POLLIN)) }
+        }
+        match io.poll(mut &fds, 3600 * 1000, inbox.mask()) {
+            Ok(pr) { if pr.sig != 0 { onSignal(pr.sig) } }
+            Err(_) {}
+        }
+        // a TERM that arrived while we were not polling is still pending
+        while true {
+            match inbox.tryRecv() {
+                Some(sg) { onSignal(sg) }
+                None { break }
+            }
+        }
+        while true {
+            let w = reapNext(mut &kids)
+            let child = w.pid
+            if child == 0 { break }
+            if child == -1 { break }
+            if child == SVD[0].pid {
+                SVD[0].wstat = w.status
+                SVD[0].pid = 0
+                PIDCHANGED = 1
+                SVD[0].ctrl = SVD[0].ctrl & ~C_TERM
+                if SVD[0].state != S_FINISH {
+                    let ffd = sys.open("finish", sys.O_RDONLY | sys.O_NONBLOCK)
+                    if ffd != -1 {
+                        sys.close(ffd)
+                        SVD[0].state = S_FINISH
+                        updateStatus(0)
+                        continue
+                    }
+                }
+                SVD[0].state = S_DOWN
+                let deadline = SVD[0].startSec + 1
+                nowNs(0)
+                updateStatus(0)
+                if xfuncs_j.lessU(SVD[0].startSec, deadline) { xfuncs_j.sleep1() }
+            }
+            if HASLOG != 0 {
+                if child == SVD[1].pid {
+                    SVD[0].wstat = w.status
+                    SVD[1].pid = 0
+                    PIDCHANGED = 1
+                    SVD[1].state = S_DOWN
+                    SVD[1].ctrl = SVD[1].ctrl & ~C_TERM
+                    let deadline = SVD[1].startSec + 1
+                    nowNs(1)
+                    updateStatus(1)
+                    if xfuncs_j.lessU(SVD[1].startSec, deadline) { xfuncs_j.sleep1() }
+                }
+            }
+        }
+        if sys.read(SVD[0].fdcontrol, mut &ch, 1) == 1 { ctrl(0, ch[0]) }
+        syncKids(mut &kids)
+        if HASLOG != 0 {
+            if sys.read(SVD[1].fdcontrol, mut &ch, 1) == 1 { ctrl(1, ch[0]) }
+            syncKids(mut &kids)
+        }
+        if SIGTERM_SEEN != 0 {
+            ctrl(0, byte('x'))
+            SIGTERM_SEEN = 0
+            syncKids(mut &kids)
+        }
+        if SVD[0].sdWant == W_EXIT && SVD[0].state == S_DOWN {
+            if SVD[1].pid == 0 { sys.exitNow(0) }
+            if SVD[1].sdWant != W_EXIT {
+                SVD[1].sdWant = W_EXIT
+                // stopservice(&svd[1]);
+                updateStatus(1)
+                sys.close(LOGPIPE_WR)
+                sys.close(LOGPIPE_RD)
+            }
+        }
+    }
+    return 0
+}

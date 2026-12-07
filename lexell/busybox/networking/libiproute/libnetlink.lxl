@@ -1,0 +1,392 @@
+// libnetlink: rtnetlink sockets and messages (networking/libiproute/libnetlink.c).
+//
+// A message is a byte array in the kernel's layout (host byte order): struct nlmsghdr (16 bytes:
+// len, type, flags, seq, pid), the family header, then the attributes (struct rtattr: len, type,
+// data, each 4-aligned). A request is a fixed-size array, as the C's struct { nlmsghdr; ...;
+// char buf[N]; }, whose nlmsg_len says how much of it is used.
+
+import "../../libbb/bb"
+import "../../libbb/errnoset"
+import "../../libbb/sys"
+import "../../libbb/xconnect"
+import "../../libbb/xio"
+
+pub const AF_NETLINK: int = 16
+pub const NETLINK_ROUTE: int = 0
+
+pub const NLMSG_ERROR: int = 2
+pub const NLMSG_DONE: int = 3
+pub const NLM_F_REQUEST: int = 1
+pub const NLM_F_ACK: int = 4
+pub const NLM_F_ROOT: int = 0x100
+pub const NLM_F_MATCH: int = 0x200
+pub const NLM_F_REPLACE: int = 0x100
+pub const NLM_F_EXCL: int = 0x200
+pub const NLM_F_CREATE: int = 0x400
+pub const NLM_F_APPEND: int = 0x800
+
+pub const RTM_NEWLINK: int = 16
+pub const RTM_DELLINK: int = 17
+pub const RTM_GETLINK: int = 18
+pub const RTM_NEWADDR: int = 20
+pub const RTM_DELADDR: int = 21
+pub const RTM_GETADDR: int = 22
+pub const RTM_NEWROUTE: int = 24
+pub const RTM_DELROUTE: int = 25
+pub const RTM_GETROUTE: int = 26
+pub const RTM_NEWNEIGH: int = 28
+pub const RTM_DELNEIGH: int = 29
+pub const RTM_GETNEIGH: int = 30
+pub const RTM_NEWRULE: int = 32
+pub const RTM_DELRULE: int = 33
+pub const RTM_GETRULE: int = 34
+
+pub const NLMSG_HDRLEN: int = 16
+const MSG_DONTWAIT: int = 0x40
+const MSG_PEEK: int = 2
+const MSG_TRUNC: int = 0x20
+
+pub fn align(n: int): int { return (n + 3) & ~3 }
+
+// NLMSG_LENGTH(n)
+pub fn nlmsgLength(n: int): int { return n + NLMSG_HDRLEN }
+
+pub fn get16(b: &[byte], at: int): int { return int(b[at]) | (int(b[at + 1]) << 8) }
+pub fn get32(b: &[byte], at: int): int {
+    return int(b[at]) | (int(b[at + 1]) << 8) | (int(b[at + 2]) << 16) | (int(b[at + 3]) << 24)
+}
+// A signed 32-bit field.
+pub fn getS32(b: &[byte], at: int): int {
+    let v = get32(b, at)
+    return if v >= 0x80000000 { v - 0x100000000 } else { v }
+}
+pub fn put16(b: mut &[byte], at: int, v: int) {
+    b[at] = byte(v & 255)
+    b[at + 1] = byte((v >> 8) & 255)
+}
+pub fn put32(b: mut &[byte], at: int, v: int) {
+    for i in 0..4 { b[at + i] = byte((v >> (8 * i)) & 255) }
+}
+
+// A u32 as C's %d prints it.
+pub fn asS32(v: int): int {
+    let x = v & 0xffffffff
+    return if x >= 0x80000000 { x - 0x100000000 } else { x }
+}
+
+// nlmsghdr fields
+pub fn msgLen(n: &[byte]): int { return get32(n, 0) }
+pub fn msgType(n: &[byte]): int { return get16(n, 4) }
+pub fn msgFlags(n: &[byte]): int { return get16(n, 6) }
+
+// A zeroed request of size bytes: nlmsg_len = NLMSG_LENGTH(hdr), type and flags set.
+pub fn newRequest(size: int, hdr: int, ty: int, flags: int): []byte {
+    var r: []byte = array(size, byte(0))
+    put32(mut &r, 0, nlmsgLength(hdr))
+    put16(mut &r, 4, ty)
+    put16(mut &r, 6, flags)
+    return r
+}
+
+pub type Rtnl = record {
+    pub fd: int
+    pub localPid: int
+    pub seq: int
+    pub dump: int
+}
+
+// xrtnl_open.
+pub fn xrtnlOpen(): Rtnl {
+    let fd = xconnect.xsocket(AF_NETLINK, sys.SOCK_RAW, NETLINK_ROUTE)
+    var local = xconnect.newLsa(12)
+    local.sa[0] = byte(AF_NETLINK)
+    xconnect.xbind(fd, &local)
+    let sn = sys.getsockname(fd, 12)
+    if sn.rc < 0 { bb.perrorMsgAndDie("getsockname") }
+    return Rtnl{fd: fd, localPid: get32(&sn.sa, 4), seq: sys.time() & 0xffffffff, dump: 0}
+}
+
+pub fn (r: &Rtnl) close() { sys.close(r.fd) }
+
+// A copy of the handle, for a dump whose filter changes the original (its seq).
+pub fn (r: &Rtnl) copy(): Rtnl { return Rtnl{fd: r.fd, localPid: r.localPid, seq: r.seq, dump: r.dump} }
+
+pub fn (r: mut &Rtnl) nextSeq(): int {
+    r.seq = (r.seq + 1) & 0xffffffff
+    return r.seq
+}
+
+// xrtnl_wilddump_request: struct { nlmsghdr; rtgenmsg } (20 bytes with padding).
+pub fn xrtnlWilddumpRequest(r: mut &Rtnl, family: int, ty: int) {
+    var req: []byte = array(20, byte(0))
+    put32(mut &req, 0, 20)
+    put16(mut &req, 4, ty)
+    put16(mut &req, 6, NLM_F_ROOT | NLM_F_MATCH | NLM_F_REQUEST)
+    r.dump = r.nextSeq()
+    put32(mut &req, 8, r.dump)
+    req[16] = byte(family & 255)
+    xio.xwrite(r.fd, &req)              // rtnl_send
+}
+
+// rtnl_send_check: sends, then looks for an immediate error (errno set, -1).
+pub fn rtnlSendCheck(fd: int, buf: &[byte], n: int): int {
+    var b: []byte = array(n, byte(0))
+    for i in 0..n { b[i] = buf[i] }
+    let st = sys.safeWrite(fd, &b, n)
+    if st < 0 { return st }
+    // Check for immediate errors
+    var resp: []byte = array(1024, byte(0))
+    var status = sys.recv(fd, mut &resp, 1024, MSG_DONTWAIT | MSG_PEEK)
+    if status < 0 {
+        if sys.errno() == sys.EAGAIN { return 0 }     // if no error, this happens
+        return -1
+    }
+    var off = 0
+    while status >= NLMSG_HDRLEN && get32(&resp, off) >= NLMSG_HDRLEN && get32(&resp, off) <= status {
+        let hl = get32(&resp, off)
+        if get16(&resp, off + 4) == NLMSG_ERROR {
+            if hl < nlmsgLength(20) {
+                bb.errorMsg("ERROR truncated")
+            } else {
+                errnoset.setErrno(-getS32(&resp, off + 16))
+            }
+            return -1
+        }
+        status -= align(hl)
+        off += align(hl)
+    }
+    return 0
+}
+
+// rtnl_dump_request: nlmsghdr + req (len bytes).
+pub fn rtnlDumpRequest(r: mut &Rtnl, ty: int, req: &[byte], n: int): int {
+    var b: []byte = array(NLMSG_HDRLEN + n, byte(0))
+    put32(mut &b, 0, nlmsgLength(n))
+    put16(mut &b, 4, ty)
+    put16(mut &b, 6, NLM_F_ROOT | NLM_F_MATCH | NLM_F_REQUEST)
+    r.dump = r.nextSeq()
+    put32(mut &b, 8, r.dump)
+    for i in 0..n { b[NLMSG_HDRLEN + i] = req[i] }
+    var nladdr: []byte = array(12, byte(0))
+    nladdr[0] = byte(AF_NETLINK)
+    return sys.sendto(r.fd, &b, len(b), 0, &nladdr, 12)
+}
+
+// One recvmsg of up to 8K: the bytes, the sender's address length and pid, whether it was truncated.
+type Got = record { status: int; buf: []byte; nameLen: int; pid: int; trunc: bool }
+
+fn recvOne(r: &Rtnl): Got {
+    var buf: []byte = array(8 * 1024, byte(0))
+    while true {
+        let rr = sys.recvfrom(r.fd, mut &buf, 8 * 1024, MSG_TRUNC, 12)
+        if rr.rc < 0 {
+            if sys.errno() == sys.EINTR { continue }
+            bb.perrorMsg("OVERRUN")
+            continue
+        }
+        let trunc = rr.rc > 8 * 1024
+        return Got{status: if trunc { 8 * 1024 } else { rr.rc }, buf: buf, nameLen: rr.len, pid: get32(&rr.sa, 4), trunc: trunc}
+    }
+    return Got{status: 0, buf: buf, nameLen: 0, pid: 0, trunc: false}
+}
+
+fn rtnlDumpFilter(r: &Rtnl, filter: &fn(&[byte]): int): int {
+    while true {
+        let g = recvOne(r)
+        var status = g.status
+        if status == 0 {
+            bb.errorMsg("EOF on netlink")
+            return -1
+        }
+        if g.nameLen != 12 { bb.errorMsgAndDie("sender address length == " + g.nameLen.toStr()) }
+        var off = 0
+        while status >= NLMSG_HDRLEN && get32(&g.buf, off) >= NLMSG_HDRLEN && get32(&g.buf, off) <= status {
+            let hl = get32(&g.buf, off)
+            let h = &g.buf[off..off + hl]
+            if !(g.pid != 0 || get32(h, 12) != r.localPid || get32(h, 8) != r.dump) {
+                let ty = get16(h, 4)
+                if ty == NLMSG_DONE { return 0 }
+                if ty == NLMSG_ERROR {
+                    if hl < nlmsgLength(20) {
+                        bb.errorMsg("ERROR truncated")
+                    } else {
+                        errnoset.setErrno(-getS32(h, 16))
+                        bb.perrorMsg("RTNETLINK answers")
+                    }
+                    return -1
+                }
+                let err = filter(h)
+                if err < 0 { return err }
+            }
+            // skip_it:
+            status -= align(hl)
+            off += align(hl)
+        }
+        if g.trunc {
+            bb.errorMsg("message truncated")
+            continue
+        }
+        if status != 0 { bb.errorMsgAndDie("remnant of size " + status.toStr() + "!") }
+    }
+    return -1
+}
+
+// xrtnl_dump_filter: dies "dump terminated" when the dump fails.
+pub fn xrtnlDumpFilter(r: &Rtnl, filter: &fn(&[byte]): int): int {
+    let ret = rtnlDumpFilter(r, filter)
+    if ret < 0 { bb.errorMsgAndDie("dump terminated") }
+    return ret
+}
+
+// rtnl_talk: sends n (its nlmsg_len bytes); with answer, the reply is copied into n (wantAnswer).
+// 0 on success, -1 after the message.
+pub fn rtnlTalk(r: mut &Rtnl, n: mut &[byte], wantAnswer: bool): int {
+    let seq = r.nextSeq()
+    put32(mut &n, 8, seq)
+    if !wantAnswer { put16(mut &n, 6, msgFlags(n) | NLM_F_ACK) }
+    var nladdr: []byte = array(12, byte(0))
+    nladdr[0] = byte(AF_NETLINK)
+    let st = sys.sendto(r.fd, n, msgLen(n), 0, &nladdr, 12)
+    if st < 0 {
+        bb.perrorMsg("can't talk to rtnetlink")
+        return -1
+    }
+    while true {
+        let g = recvOne(r)
+        var status = g.status
+        if status == 0 {
+            bb.errorMsg("EOF on netlink")
+            return -1
+        }
+        if g.nameLen != 12 { bb.errorMsgAndDie("sender address length == " + g.nameLen.toStr()) }
+        var off = 0
+        while status >= NLMSG_HDRLEN {
+            let hl = get32(&g.buf, off)
+            let l = hl - NLMSG_HDRLEN
+            if l < 0 || hl > status {
+                if g.trunc {
+                    bb.errorMsg("truncated message")
+                    return -1
+                }
+                bb.errorMsgAndDie("malformed message: len=" + hl.toStr() + "!")
+            }
+            let h = &g.buf[off..off + hl]
+            if g.pid != 0 || get32(h, 12) != r.localPid || get32(h, 8) != seq {
+                // the C "continue"s here without moving on: it loops on the same message
+                // forever. A reply to another request never comes on this private socket.
+                status -= align(hl)
+                off += align(hl)
+                continue
+            }
+            if get16(h, 4) == NLMSG_ERROR {
+                if l < 20 {
+                    bb.errorMsg("ERROR truncated")
+                } else {
+                    let e = -getS32(h, 16)
+                    errnoset.setErrno(e)
+                    if e == 0 {
+                        if wantAnswer { copyAnswer(mut &n, h) }
+                        return 0
+                    }
+                    bb.perrorMsg("RTNETLINK answers")
+                }
+                return -1
+            }
+            if wantAnswer {
+                copyAnswer(mut &n, h)
+                return 0
+            }
+            bb.errorMsg("unexpected reply!")
+            status -= align(hl)
+            off += align(hl)
+        }
+        if g.trunc {
+            bb.errorMsg("message truncated")
+            continue
+        }
+        if status != 0 { bb.errorMsgAndDie("remnant of size " + status.toStr() + "!") }
+    }
+    return -1
+}
+
+fn copyAnswer(n: mut &[byte], h: &[byte]) {
+    for i in 0..len(h) {
+        if i < len(n) { n[i] = h[i] }
+    }
+}
+
+// addattr32: -1 when it does not fit in maxlen.
+pub fn addattr32(n: mut &[byte], maxlen: int, ty: int, data: int): int {
+    var d: []byte = [0, 0, 0, 0]
+    put32(mut &d, 0, data)
+    return addattrL(mut &n, maxlen, ty, &d)
+}
+
+// addattr_l.
+pub fn addattrL(n: mut &[byte], maxlen: int, ty: int, data: &[byte]): int {
+    let l = 4 + len(data)
+    let nl = msgLen(n)
+    if align(nl + l) > maxlen { return -1 }
+    let at = align(nl)
+    put16(mut &n, at, l)
+    put16(mut &n, at + 2, ty)
+    for i in 0..len(data) { n[at + 4 + i] = data[i] }
+    put32(mut &n, 0, align(nl + l))
+    return 0
+}
+
+// rta_addattr32 on a nested attribute held in its own buffer (rta at offset 0).
+pub fn rtaAddattr32(rta: mut &[byte], maxlen: int, ty: int, data: int): int {
+    let l = 4 + 4
+    let rl = get16(rta, 0)
+    if align(rl + l) > maxlen { return -1 }
+    let at = align(rl)
+    put16(mut &rta, at, l)
+    put16(mut &rta, at + 2, ty)
+    put32(mut &rta, at + 4, data)
+    put16(mut &rta, 0, align(rl + l))
+    return 0
+}
+
+// parse_rtattr: tb[type] = offset of the attribute in b (-1: absent), for the attributes in
+// b[at..at+n].
+pub fn parseRtattr(max: int, b: &[byte], at: int, nIn: int): []int {
+    var tb: []int = array(max + 1, -1)
+    var n = nIn
+    var off = at
+    // RTA_OK(rta, len)
+    while n >= 4 && get16(b, off) >= 4 && get16(b, off) <= n {
+        let rl = get16(b, off)
+        let ty = get16(b, off + 2)
+        if ty <= max { tb[ty] = off }
+        n -= align(rl)
+        off += align(rl)
+    }
+    if n != 0 {
+        let rl = if off + 2 <= len(b) { get16(b, off) } else { 0 }
+        bb.errorMsg("deficit " + n.toStr() + ", rta_len=" + rl.toStr() + "!")
+    }
+    return tb
+}
+
+// RTA_DATA / RTA_PAYLOAD of the attribute at off.
+pub fn rtaData(off: int): int { return off + 4 }
+pub fn rtaPayload(b: &[byte], off: int): int { return get16(b, off) - 4 }
+pub fn rtaBytes(b: &[byte], off: int): []byte {
+    let n = rtaPayload(b, off)
+    var r: []byte = array(n, byte(0))
+    for i in 0..n { r[i] = b[off + 4 + i] }
+    return r
+}
+// A NUL-terminated string attribute.
+pub fn rtaStr(b: &[byte], off: int): str {
+    var s = ""
+    let n = rtaPayload(b, off)
+    for i in 0..n {
+        let c = b[off + 4 + i]
+        if c == 0 { break }
+        s.addByte(c)
+    }
+    return s
+}
+pub fn rtaU32(b: &[byte], off: int): int { return get32(b, off + 4) }

@@ -1,0 +1,237 @@
+// libarchive/data_extract_all.c: extracts a member to the file system
+// (FEATURE_TAR_LONG_OPTIONS: --strip-components; no path traversal protection).
+
+import "../../libbb/bb"
+import "../../libbb/bb_pwd"
+import "../../libbb/sys"
+import "../../libbb/xio"
+import "./bb_archive" as ar
+import "./data_skip"
+import "./unsafe_symlink_target"
+
+// bb_make_directory(path, -1, FILEUTILS_RECUR)
+// TODO dedupe: libbb/make_directory.c
+pub fn makeDirectoryRecur(pathIn: &str) {
+    if pathIn == "/" { return }
+    if len(pathIn) >= 1 && pathIn[0] == '.' && len(pathIn) == 1 { return }
+    var curMask = -1
+    var orgMask = -1
+    var s = 0
+    let n = len(pathIn)
+    var failMsg = ""
+    var failed = false
+    var failPath = ""
+    while true {
+        var c = 0
+        var path = pathIn.clone()
+        // Find the end of the next path component
+        var cut = -1
+        while s < n {
+            if pathIn[s] == '/' {
+                s += 1
+                while s < n && pathIn[s] == '/' { s += 1 }
+                c = if s < n { int(pathIn[s]) } else { 0 }
+                cut = s
+                break
+            }
+            s += 1
+        }
+        if c != 0 { path = pathIn[0..cut].clone() }
+        if c != 0 {
+            // Intermediate dirs: umask(org_mask & ~0300) so that we can always create things inside
+            if curMask == -1 {
+                orgMask = sys.umask(0)
+                curMask = 0
+                let newMask = orgMask & ~192
+                if newMask != curMask {
+                    curMask = newMask
+                    sys.umask(newMask)
+                }
+            }
+        } else {
+            if orgMask != curMask {
+                curMask = orgMask
+                sys.umask(orgMask)
+            }
+        }
+        if sys.mkdir(&path, 511) < 0 {
+            let e = sys.errno()
+            var bad = true
+            if e == sys.EEXIST || e == sys.EISDIR {
+                match sys.stat(&path) {
+                    Some(st) { if st.isDir() { bad = false } }
+                    None {}
+                }
+            }
+            if bad {
+                failMsg = "create"
+                failed = true
+                failPath = path.clone()
+                break
+            }
+            if c == 0 { break }         // ret0
+        }
+        if c == 0 { break }
+    }
+    if failed { bb.perrorMsg("can't " + failMsg + " directory '" + failPath + "'") }
+    if orgMask != curMask { sys.umask(orgMask) }
+}
+
+fn strchrFrom(s: &str, c: byte): int {
+    for i in 0..len(s) { if s[i] == c { return i } }
+    return -1
+}
+
+fn strrchr(s: &str, c: byte): int {
+    var i = len(s)
+    while i > 0 {
+        i -= 1
+        if s[i] == c { return i }
+    }
+    return -1
+}
+
+pub fn dataExtractAll(h: mut &ar.Handle) {
+    var hardLink: Option[str] = None
+    if (h.fh.mode & sys.S_IFMT) == sys.S_IFREG && h.fh.size == 0 { match h.fh.linkTarget {
+            Some(t) { hardLink = Some(t.clone()) }
+            None {}
+        } }
+
+    var dstName = ar.orStr(&h.fh.name, "")
+    if h.tarStripComponents != 0 {
+        var n = h.tarStripComponents
+        while true {
+            let sl = strchrFrom(&dstName, '/')
+            if sl < 0 || sl + 1 == len(dstName) {
+                data_skip.dataSkip(h)
+                return
+            }
+            dstName = dstName[sl + 1..].clone()
+            match hardLink {
+                Some(hl) {
+                    let hs = strchrFrom(&hl, '/')
+                    if hs < 0 || hs + 1 == len(hl) {
+                        data_skip.dataSkip(h)
+                        return
+                    }
+                    hardLink = Some(hl[hs + 1..].clone())
+                }
+                None {}
+            }
+            n -= 1
+            if n == 0 { break }
+        }
+    }
+
+    if (h.ahFlags & ar.ARCHIVE_CREATE_LEADING_DIRS) != 0 {
+        let slash = strrchr(&dstName, '/')
+        if slash >= 0 { makeDirectoryRecur(&dstName[0..slash].clone()) }
+    }
+
+    let isDir = (h.fh.mode & sys.S_IFMT) == sys.S_IFDIR
+    if (h.ahFlags & ar.ARCHIVE_UNLINK_OLD) != 0 {
+        // Remove the existing entry if it exists
+        if !isDir {
+            var same = false
+            match hardLink {
+                Some(hl) { if hl == dstName { same = true } }
+                None {}
+            }
+            if same { return }          // "tar xf a.tar a" where a is a hardlink to itself
+            if sys.unlink(&dstName) == -1 && sys.errno() != sys.ENOENT {
+                bb.perrorMsgAndDie("can't remove old file " + dstName)
+            }
+        }
+    } else if (h.ahFlags & ar.ARCHIVE_EXTRACT_NEWER) != 0 {
+        // Remove the existing entry if its older than the extracted entry
+        match sys.lstat(&dstName) {
+            None {
+                if sys.errno() != sys.ENOENT { bb.perrorMsgAndDie("can't stat old file") }
+            }
+            Some(existing) {
+                if existing.mtime >= h.fh.mtime {
+                    if !isDir { bb.errorMsg(dstName + " not created: newer or same age file exists") }
+                    data_skip.dataSkip(h)
+                    return
+                } else if sys.unlink(&dstName) == -1 && sys.errno() != sys.EISDIR {
+                    bb.perrorMsgAndDie("can't remove old file " + dstName)
+                }
+            }
+        }
+    }
+
+    // Handle hard links separately
+    match hardLink {
+        Some(hl) {
+            unsafe_symlink_target.createOrRememberLink(mut &h.linkPlaceholders, &hl, &dstName, true)
+            // Hardlinks have no data in the archive
+            return
+        }
+        None {}
+    }
+
+    // Create the filesystem entry
+    let kind = h.fh.mode & sys.S_IFMT
+    if kind == sys.S_IFREG {
+        var flags = sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL
+        if (h.ahFlags & ar.ARCHIVE_O_TRUNC) != 0 { flags = sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC }
+        var dstNameN = dstName.clone()
+        if (h.ahFlags & ar.ARCHIVE_REPLACE_VIA_RENAME) != 0 {
+            dstNameN = dstName + ";" + ar.toHex(sys.getpid())
+        }
+        let dstFd = xio.xopen3(&dstNameN, flags, h.fh.mode)
+        xio.copyfdExactSize(h.srcFd, dstFd, h.fh.size)
+        sys.close(dstFd)
+        if (h.ahFlags & ar.ARCHIVE_REPLACE_VIA_RENAME) != 0 {
+            if sys.rename(&dstNameN, &dstName) < 0 {
+                bb.perrorMsgAndDie("can't move '" + dstNameN + "' to '" + dstName + "'")
+            }
+        }
+    } else if kind == sys.S_IFDIR {
+        if sys.mkdir(&dstName, h.fh.mode) != 0 {
+            let e = sys.errno()
+            if e != sys.EISDIR && e != sys.EEXIST { bb.perrorMsg("can't make dir " + dstName) }
+        }
+    } else if kind == sys.S_IFLNK {
+        // Symlink
+        unsafe_symlink_target.createOrRememberLink(mut &h.linkPlaceholders, &ar.orStr(&h.fh.linkTarget, ""), &dstName, false)
+    } else if kind == sys.S_IFSOCK || kind == sys.S_IFBLK || kind == sys.S_IFCHR || kind == sys.S_IFIFO {
+        if sys.mknod(&dstName, h.fh.mode, h.fh.device) != 0 { bb.perrorMsg("can't create node " + dstName) }
+    } else {
+        bb.errorMsgAndDie("unrecognized file type")
+    }
+
+    if kind != sys.S_IFLNK {
+        // Don't chown/chmod/utime a symlink: they would act on the target
+        if (h.ahFlags & ar.ARCHIVE_DONT_RESTORE_OWNER) == 0 {
+            var uid = h.fh.uid
+            var gid = h.fh.gid
+            if (h.ahFlags & ar.ARCHIVE_NUMERIC_OWNER) == 0 {
+                match h.fh.uname {
+                    Some(un) {
+                        match bb_pwd.getpwnam(&un) {
+                            Some(pw) { uid = pw.uid }
+                            None {}
+                        }
+                    }
+                    None {}
+                }
+                match h.fh.gname {
+                    Some(gn) {
+                        match bb_pwd.getgrnam(&gn) {
+                            Some(gr) { gid = gr.gid }
+                            None {}
+                        }
+                    }
+                    None {}
+                }
+            }
+            sys.chown(&dstName, uid, gid)
+        }
+        if (h.ahFlags & ar.ARCHIVE_DONT_RESTORE_PERM) == 0 { sys.chmod(&dstName, h.fh.mode) }
+        if (h.ahFlags & ar.ARCHIVE_RESTORE_DATE) != 0 {
+            sys.utimens(&dstName, h.fh.mtime, 0, h.fh.mtime, 0, true)
+        }
+    }
+}

@@ -1,0 +1,142 @@
+// nsenter: run a program with namespaces of other processes. A port of util-linux/nsenter.c.
+// applet: nsenter
+
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/run_shell"
+import "../libbb/sys"
+import "../libbb/sys_util"
+import "../libbb/vfork_daemon_rexec"
+import "../libbb/xio"
+import "proc"
+
+const CLONE_NEWNS: int = 0x00020000
+const CLONE_NEWUTS: int = 0x04000000
+const CLONE_NEWIPC: int = 0x08000000
+const CLONE_NEWUSER: int = 0x10000000
+const CLONE_NEWPID: int = 0x20000000
+const CLONE_NEWNET: int = 0x40000000
+
+const OPT_user: int = 1 << 0
+const OPT_ipc: int = 1 << 1
+const OPT_uts: int = 1 << 2
+const OPT_network: int = 1 << 3
+const OPT_pid: int = 1 << 4
+const OPT_mount: int = 1 << 5
+const OPT_target: int = 1 << 6
+const OPT_setuid: int = 1 << 7
+const OPT_setgid: int = 1 << 8
+const OPT_root: int = 1 << 9
+const OPT_wd: int = 1 << 10
+const OPT_nofork: int = 1 << 11
+const OPT_prescred: int = 1 << 12
+
+// The order is significant in nsenter: the user namespace comes first, so that it is entered first.
+const NS_FLAGS: []int = [CLONE_NEWUSER, CLONE_NEWIPC, CLONE_NEWUTS, CLONE_NEWNET, CLONE_NEWPID, CLONE_NEWNS]
+const NS_FILES: []str = ["ns/user", "ns/ipc", "ns/uts", "ns/net", "ns/pid", "ns/mnt"]
+const NS_CHARS: []byte = ['U', 'i', 'u', 'n', 'p', 'm']
+
+// Opens path, or /proc/<target_pid>/<target_file> when there is none.
+fn openByPathOrTarget(path: Option[str], targetPid: int, targetFile: &str): int {
+    var p = ""
+    match &path {
+        Some(s) { p = s.clone() }
+        None {
+            if targetPid == 0 {
+                // Example: "nsenter -p PROG" - neither -pFILE nor -tPID given.
+                bb.showUsage()
+            }
+            p = "/proc/" + (targetPid & 0xffffffff).toStr() + "/" + targetFile
+        }
+    }
+    return xio.xopen(&p, sys.O_RDONLY)
+}
+
+fn optArg(o: &getopt.Opts, c: byte): Option[str] {
+    // an optional argument is given only attached ("-U=FILE" style is not special)
+    if o.on(c) && len(o.arg(c)) > 0 { return Some(o.arg(c).clone()) }
+    return None
+}
+
+pub fn main(argv: []str): int {
+    let longopts = "user\0\x02U" + "ipc\0\x02i" + "uts\0\x02u" + "net\0\x02n" + "pid\0\x02p" + "mount\0\x02m" +
+        "target\0\x01t" + "setuid\0\x01S" + "setgid\0\x01G" + "root\0\x02r" + "wd\0\x02w" + "no-fork\0\x00F" +
+        "preserve-credentials\0\x00\xff"
+    let o = getopt.getopt32long(&argv, "+U::i::u::n::p::m::t:+S:+G:+r::w::F", longopts)
+    var opts = o.flags
+    if o.on(byte(255)) { opts = opts | OPT_prescred }
+    let targetPid = if o.on('t') { o.num('t') } else { 0 }
+    let uid = if o.on('S') { o.num('S') } else { 0 }
+    let gid = if o.on('G') { o.num('G') } else { 0 }
+    var rootFd = -1
+    var wdFd = -1
+    if opts & OPT_root != 0 { rootFd = openByPathOrTarget(optArg(&o, 'r'), targetPid, "root") }
+    if opts & OPT_wd != 0 { wdFd = openByPathOrTarget(optArg(&o, 'w'), targetPid, "cwd") }
+    var fds: []int = []
+    for i in 0..6 {
+        var fd = -1
+        if opts & (1 << i) != 0 { fd = openByPathOrTarget(optArg(&o, NS_CHARS[i]), targetPid, NS_FILES[i]) }
+        append(mut &fds, fd)
+    }
+    // Entering the user namespace without --preserve-credentials implies
+    // --setuid & --setgid and clearing root's groups.
+    var setgroupsFailed = false
+    if opts & OPT_user != 0 && opts & OPT_prescred == 0 {
+        opts = opts | OPT_setuid | OPT_setgid
+        // We call setgroups() before and after setns() and only bail-out if it fails twice.
+        let none: []int = []
+        setgroupsFailed = sys.setgroups(&none) < 0
+    }
+    for i in 0..6 {
+        if fds[i] < 0 { continue }
+        if sys_setns(fds[i], NS_FLAGS[i]) != 0 {
+            bb.perrorMsgAndDie("setns(): can't reassociate to namespace '" + NS_FILES[i][3..] + "'")
+        }
+        sys.close(fds[i])      // should close fds, to not confuse exec'ed PROG
+    }
+    if rootFd >= 0 {
+        if wdFd < 0 {
+            // Save the current working directory if we're not changing it.
+            wdFd = xio.xopen(".", sys.O_RDONLY)
+        }
+        if sys.fchdir(rootFd) != 0 { bb.perrorMsgAndDie("fchdir") }
+        if sys.chroot(".") != 0 { bb.perrorMsgAndDie("can't change root directory to '.'") }
+        sys.close(rootFd)
+    }
+    if wdFd >= 0 {
+        if sys.fchdir(wdFd) != 0 { bb.perrorMsgAndDie("fchdir") }
+        sys.close(wdFd)
+    }
+    // Entering the pid namespace implies forking unless it's been explicitly
+    // requested by the user not to.
+    if opts & OPT_nofork == 0 && opts & OPT_pid != 0 {
+        bb.flushAll()
+        let pid = sys.fork()
+        if pid < 0 { bb.perrorMsgAndDie("vfork") }
+        if pid > 0 {
+            // Parent: wait_for_exitstatus(pid); a child killed by a signal kills us with it
+            var kid = proc.adopt(pid)
+            match kid.wait() {
+                Ok(e) {
+                    if e.signal() != 0 { bb.killMyselfWithSig(e.signal()) }
+                    return e.code()
+                }
+                Err(_) { bb.perrorMsgAndDie("waitpid") }
+            }
+        }
+        // Child continues
+        proc.afterFork()
+    }
+    if opts & OPT_setgid != 0 {
+        let none: []int = []
+        if sys.setgroups(&none) < 0 && setgroupsFailed { bb.perrorMsgAndDie("setgroups") }
+        if sys.setgid(gid) != 0 { bb.perrorMsgAndDie("setgid") }
+    }
+    if opts & OPT_setuid != 0 {
+        if sys.setuid(uid) != 0 { bb.perrorMsgAndDie("setuid") }
+    }
+    proc.prepareExec()
+    run_shell.execProgOrShell(&o.argv)
+}
+
+fn sys_setns(fd: int, flag: int): int { return sys_util.setns(fd, flag) }

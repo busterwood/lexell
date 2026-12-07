@@ -1,0 +1,1139 @@
+// archival/gzip.c: gzip implementation for busybox, based on GNU gzip
+// Copyright (C) 1992-1993 Jean-loup Gailly. CONFIG_GZIP_FAST=0 (SMALL_MEM),
+// FEATURE_GZIP_LEVELS off (every level is -6), long options and -d/-t on.
+// applet: gzip
+
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/sys"
+import "../libbb/xio"
+import "../libbb/crc32"
+import "./libarchive/bb_archive" as ar
+import "./bbunzip"
+
+const INBUFSIZ: int = 0x2000        // input buffer size
+const OUTBUFSIZ: int = 8192         // output buffer size
+const DIST_BUFSIZE: int = 0x2000    // buffer for distances
+const LIT_BUFSIZE: int = 0x2000
+
+const WSIZE: int = 0x8000           // window size--must be a power of two, and at least 32K for zip's deflate method
+const MIN_MATCH: int = 3
+const MAX_MATCH: int = 258
+const MIN_LOOKAHEAD: int = MAX_MATCH + MIN_MATCH + 1    // Minimum amount of lookahead, except at the end of the input file
+const MAX_DIST: int = WSIZE - MIN_LOOKAHEAD
+const BITS: int = 16
+const HASH_BITS: int = 13           // SMALL_MEM
+const HASH_SIZE: int = 1 << HASH_BITS
+const HASH_MASK: int = HASH_SIZE - 1
+const WMASK: int = WSIZE - 1
+const TOO_FAR: int = 4096
+const H_SHIFT: int = (HASH_BITS + MIN_MATCH - 1) / MIN_MATCH
+const WINDOW_SIZE: int = 2 * WSIZE
+
+// FEATURE_GZIP_LEVELS is off: the level 6 configuration
+const MAX_CHAIN_LENGTH: int = 128
+const MAX_LAZY_MATCH: int = 16
+const GOOD_MATCH: int = 8
+const NICE_MATCH: int = 128
+
+const MAX_BITS: int = 15            // All codes must not exceed MAX_BITS bits
+const MAX_BL_BITS: int = 7          // Bit length codes must not exceed MAX_BL_BITS bits
+const LENGTH_CODES: int = 29
+const LITERALS: int = 256
+const END_BLOCK: int = 256
+const L_CODES: int = LITERALS + 1 + LENGTH_CODES
+const D_CODES: int = 30
+const BL_CODES: int = 19
+
+const EXTRA_LBITS: []int = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+]
+const EXTRA_DBITS: []int = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+]
+const EXTRA_BLBITS: []int = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 7]
+const BL_ORDER: []int = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+const STORED_BLOCK: int = 0
+const STATIC_TREES: int = 1
+const DYN_TREES: int = 2
+
+const REP_3_6: int = 16             // repeat previous bit length 3-6 times (2 bits of repeat count)
+const REPZ_3_10: int = 17           // repeat a zero length 3-10 times  (3 bits of repeat count)
+const REPZ_11_138: int = 18         // repeat a zero length 11-138 times  (7 bits of repeat count)
+
+const HEAP_SIZE: int = 2 * L_CODES + 1
+
+// The trees of struct ct_data (a union of freq/code and dad/len, both
+// 16 bits) live in two arrays, fc and dl, side by side; a tree is the offset
+// of its first element.
+const LT: int = 0                   // dyn_ltree[HEAP_SIZE]
+const DT: int = LT + HEAP_SIZE      // dyn_dtree[2 * D_CODES + 1]
+const BLT: int = DT + 2 * D_CODES + 1       // bl_tree[2 * BL_CODES + 1]
+const SLT: int = BLT + 2 * BL_CODES + 1     // static_ltree[L_CODES + 2]
+const SDT: int = SLT + L_CODES + 2          // static_dtree[D_CODES]
+const NTREE: int = SDT + D_CODES
+
+// tree_desc indexes
+const DESC_L: int = 0
+const DESC_D: int = 1
+const DESC_BL: int = 2
+
+// struct globals (G1) and struct globals2 (G2)
+type Gz = record {
+    lBuf: []byte
+    dBuf: []int                 // ush
+    outbuf: []byte
+    window: []byte
+    prev: []u32                 // ush: prev[WSIZE ..] is head[]
+
+    crc: u32
+    blockStart: int             // lng
+    insH: int
+    prevLength: int
+    strstart: int               // start of string to insert
+    matchStart: int             // start of matching string
+    lookahead: int              // number of valid bytes ahead in window
+    isize: int                  // ulg: number of input bytes
+    outcnt: int                 // bytes in output buffer
+    eofile: bool
+    biBuf: int                  // unsigned: 32 bits
+    biValid: int
+
+    fc: []int
+    dl: []int
+    heap: []int
+    heapLen: int
+    heapMax: int
+    descDyn: []int
+    descStatic: []int
+    descExtraBase: []int
+    descElems: []int
+    descMaxLength: []int
+    descMaxCode: []int
+    blCount: []int
+    depth: []int
+    lengthCode: []int
+    distCode: []int
+    baseLength: []int
+    baseDist: []int
+    flagBuf: []int
+    lastLit: int
+    lastDist: int
+    lastFlags: int
+    flags: int
+    flagBit: int
+    optLen: int                 // ulg
+    staticLen: int              // ulg
+    crcTbl: []u32
+}
+
+fn newGz(): Gz {
+    return Gz{lBuf: array(INBUFSIZ, byte(0)), dBuf: array(DIST_BUFSIZE, 0),
+              outbuf: array(OUTBUFSIZ, byte(0)), window: array(2 * WSIZE, byte(0)),
+              prev: array(1 << BITS, u32(0)),
+              crc: 0, blockStart: 0, insH: 0, prevLength: 0, strstart: 0, matchStart: 0,
+              lookahead: 0, isize: 0, outcnt: 0, eofile: false, biBuf: 0, biValid: 0,
+              fc: array(NTREE, 0), dl: array(NTREE, 0), heap: array(HEAP_SIZE, 0), heapLen: 0, heapMax: 0,
+              descDyn: [LT, DT, BLT], descStatic: [SLT, SDT, -1],
+              descExtraBase: [LITERALS + 1, 0, 0], descElems: [L_CODES, D_CODES, BL_CODES],
+              descMaxLength: [MAX_BITS, MAX_BITS, MAX_BL_BITS], descMaxCode: [0, 0, 0],
+              blCount: array(MAX_BITS + 1, 0), depth: array(2 * L_CODES + 1, 0),
+              lengthCode: array(MAX_MATCH - MIN_MATCH + 1, 0), distCode: array(512, 0),
+              baseLength: array(LENGTH_CODES, 0), baseDist: array(D_CODES, 0),
+              flagBuf: array(LIT_BUFSIZE / 8 + 1, 0), lastLit: 0, lastDist: 0, lastFlags: 0,
+              flags: 0, flagBit: 0, optLen: 0, staticLen: 0, crcTbl: crc32.newTableLe()}
+}
+
+fn extraBits(desc: int, i: int): int {
+    if desc == DESC_L { return EXTRA_LBITS[i] }
+    if desc == DESC_D { return EXTRA_DBITS[i] }
+    return EXTRA_BLBITS[i]
+}
+
+fn flushOutbuf(g: mut &Gz) {
+    if g.outcnt == 0 { return }
+    xio.xwrite(1, &g.outbuf[0..g.outcnt])
+    g.outcnt = 0
+}
+
+fn put8bit(g: mut &Gz, c: int) {
+    g.outbuf[g.outcnt] = byte(c & 0xff)
+    g.outcnt += 1
+    if g.outcnt == OUTBUFSIZ { flushOutbuf(g) }
+}
+
+// put_16bit: Output a 16 bit value, lsb first
+fn put16bit(g: mut &Gz, w: int) {
+    put8bit(g, w & 0xff)
+    put8bit(g, (w >> 8) & 0xff)
+}
+
+// put_32bit (not OPTIMIZED_PUT_32BIT)
+fn put32bit(g: mut &Gz, n: int) {
+    put16bit(g, n & 0xffff)
+    put16bit(g, (n >> 16) & 0xffff)
+}
+
+fn updcrc(g: mut &Gz, at: int, n: int) {
+    g.crc = crc32.blockEndian0(g.crc, &g.window[at..at + n], n, &g.crcTbl)
+}
+
+// file_read: reads into window[at..at+size); the count, 0 at eof, -1 on error
+fn fileRead(g: mut &Gz, at: int, size: int): int {
+    let len = sys.safeRead(0, mut &g.window[at..at + size], size)
+    if len <= 0 { return len }
+    updcrc(g, at, len)
+    g.isize = (g.isize + len) & 0xffffffff
+    return len
+}
+
+// send_bits: Send a value on a given number of bits. IN assertion:
+// length <= 16 and value fits in length bits.
+fn sendBits(g: mut &Gz, valueIn: int, lengthIn: int) {
+    var value = valueIn
+    var length = lengthIn
+    var newBuf = (g.biBuf | (value << g.biValid)) & 0xffffffff
+    length += g.biValid
+    // If not enough room in bi_buf, use (valid) bits from bi_buf and
+    // (32 - bi_valid) bits from value, leaving (width - (32-bi_valid))
+    // unused bits in value.
+    if length >= 32 {
+        value = value >> (32 - g.biValid)
+        put32bit(g, newBuf)
+        newBuf = value
+        length -= 32
+    }
+    g.biBuf = newBuf
+    g.biValid = length
+}
+
+// bi_reverse: Reverse the first len bits of a code
+fn biReverse(codeIn: int, lenIn: int): int {
+    var code = codeIn
+    var len = lenIn
+    var res = 0
+    while true {
+        res = res | (code & 1)
+        len -= 1
+        if len <= 0 { return res }
+        code = code >> 1
+        res = res << 1
+    }
+    return res
+}
+
+// bi_windup: Write out any remaining bits in an incomplete byte.
+fn biWindup(g: mut &Gz) {
+    var bits = g.biBuf
+    var cnt = g.biValid
+    while cnt > 0 {
+        put8bit(g, bits & 0xff)
+        bits = bits >> 8
+        cnt -= 8
+    }
+    g.biBuf = 0
+    g.biValid = 0
+}
+
+// copy_block: Copy a stored block to the zip file, storing first the length
+// and its one's complement if requested. buf is the window offset.
+fn copyBlock(g: mut &Gz, buf: int, lenIn: int, header: bool) {
+    var len = lenIn
+    biWindup(g)             // align on byte boundary
+
+    if header {
+        let v = (len & 0xffff) | (((~len) << 16) & 0xffffffff)
+        put32bit(g, v)
+    }
+    var at = buf
+    while len > 0 {
+        len -= 1
+        put8bit(g, int(g.window[at]))
+        at += 1
+    }
+}
+
+// fill_window: Fill the window when the lookahead becomes insufficient.
+// Updates strstart and lookahead.
+fn fillWindow(g: mut &Gz) {
+    var more = WINDOW_SIZE - g.lookahead - g.strstart
+
+    // If the window is almost full and there is insufficient lookahead, move
+    // the upper half to the lower one to make room in the upper half.
+    if more == 0xffffffff {
+        // Very unlikely, but possible on 16 bit machine if strstart == 0 and
+        // lookahead == 1 (input done one byte at time)
+        more -= 1
+    } else if g.strstart >= WSIZE + MAX_DIST {
+        // By the IN assertion, the window is not empty so we can't confuse
+        // more == 0 with more == 64K on a 16 bit machine.
+        {
+            let win = mut &g.window
+            for i in 0..WSIZE { win[i] = win[WSIZE + i] }
+        }
+        g.matchStart -= WSIZE
+        g.strstart -= WSIZE         // we now have strstart >= MAX_DIST:
+        g.blockStart -= WSIZE
+
+        // Slide the hash table (could be avoided with 32 bit values at the
+        // expense of memory usage). We slide even when level == 0 to keep the
+        // hash table consistent if we switch back to level > 0 later.
+        let prev = mut &g.prev
+        for n in 0..HASH_SIZE {
+            let m = int(prev[WSIZE + n])
+            prev[WSIZE + n] = u32(if m >= WSIZE { m - WSIZE } else { 0 })
+        }
+        for n in 0..WSIZE {
+            let m = int(prev[n])
+            // If n is not on any hash chain, prev[n] is garbage but its value
+            // will never be used.
+            prev[n] = u32(if m >= WSIZE { m - WSIZE } else { 0 })
+        }
+        more += WSIZE
+    }
+    // At this point, more >= 2
+    if !g.eofile {
+        let n = fileRead(g, g.strstart + g.lookahead, more)
+        if n <= 0 {
+            g.eofile = true
+        } else {
+            g.lookahead += n
+        }
+    }
+}
+
+// Both users fill window with the same loop:
+fn fillWindowIfNeeded(g: mut &Gz) {
+    while g.lookahead < MIN_LOOKAHEAD && !g.eofile { fillWindow(g) }
+}
+
+// longest_match: Set match_start to the longest match starting at the given
+// string and return its length. Matches shorter or equal to prev_length are
+// discarded, in which case the result is equal to prev_length and match_start
+// is garbage.
+fn longestMatchWin(win: &[byte], prev: &[u32], scan: int, prevLength: int, curMatchIn: int,
+                   matchStart: mut &int): int {
+    var curMatch = curMatchIn
+    var chainLength = MAX_CHAIN_LENGTH          // max hash chain length
+    var bestLen = prevLength                    // best mt length so far
+    let limit = if scan > MAX_DIST { scan - MAX_DIST } else { 0 }
+    // Stop when cur_match becomes <= limit. To simplify the code, we prevent
+    // matches with the string of window index 0.
+
+    let s0 = win[scan]
+    let s1 = win[scan +% 1]
+    var scanEnd1 = win[scan +% bestLen -% 1]
+    var scanEnd = win[scan +% bestLen]
+
+    // Do not waste too much time if we already have a good mt:
+    if bestLen >= GOOD_MATCH { chainLength = chainLength >> 2 }
+
+    while true {
+        let mt = curMatch
+
+        // Skip to next mt if the mt length cannot increase or if the
+        // mt length is less than 2:
+        if win[mt +% bestLen] == scanEnd &&
+           win[mt +% bestLen -% 1] == scanEnd1 &&
+           win[mt] == s0 && win[mt +% 1] == s1 {
+            var off = 3
+            while off < MAX_MATCH && win[scan +% off] == win[mt +% off] { off += 1 }
+            if off > bestLen {
+                matchStart = curMatch
+                bestLen = off
+                if off >= NICE_MATCH { break }
+                scanEnd1 = win[scan +% bestLen -% 1]
+                scanEnd = win[scan +% bestLen]
+            }
+        }
+        curMatch = int(prev[curMatch & WMASK])
+        if curMatch <= limit { break }
+        chainLength = chainLength -% 1
+        if chainLength == 0 { break }
+    }
+    return bestLen
+}
+
+fn longestMatch(g: mut &Gz, curMatchIn: int): int {
+    var ms = g.matchStart
+    let res = longestMatchWin(&g.window, &g.prev, g.strstart, g.prevLength, curMatchIn, mut &ms)
+    g.matchStart = ms
+    return res
+}
+
+// init_block: Initialize a new block.
+fn initBlock(g: mut &Gz) {
+    // Initialize the trees.
+    for n in 0..L_CODES { g.fc[LT + n] = 0 }
+    for n in 0..D_CODES { g.fc[DT + n] = 0 }
+    for n in 0..BL_CODES { g.fc[BLT + n] = 0 }
+
+    g.fc[LT + END_BLOCK] = 1
+    g.optLen = 0
+    g.staticLen = 0
+    g.lastLit = 0
+    g.lastDist = 0
+    g.lastFlags = 0
+    g.flags = 0
+    g.flagBit = 1
+}
+
+// pqdownheap: Restore the heap property by moving down the tree starting at
+// node k, exchanging a node with the smallest of its two sons if necessary,
+// stopping when the heap property is re-established.
+fn pqdownheapStep(heap: mut &[int], fc: &[int], depth: &[int], heapLen: int, tree: int, kIn: int) {
+    var k = kIn
+    let v = heap[k]
+    let fv = fc[tree + v]
+    let dv = depth[v]
+    var j = k << 1              // left son of k
+    while j <= heapLen {
+        // Set j to the smallest of the two sons:
+        if j < heapLen {
+            let jr = heap[j + 1]
+            let jl = heap[j]
+            let fr = fc[tree + jr]
+            let fl = fc[tree + jl]
+            if fr < fl || (fr == fl && depth[jr] <= depth[jl]) { j += 1 }
+        }
+        let hj = heap[j]
+        let fj = fc[tree + hj]
+        // Exit if v is smaller than both sons
+        if fv < fj || (fv == fj && dv <= depth[hj]) { break }
+
+        // Exchange v with the smallest son
+        heap[k] = hj
+        k = j
+
+        // And continue down the tree, setting j to the left son of k
+        j = j << 1
+    }
+    heap[k] = v
+}
+
+fn pqdownheap(g: mut &Gz, tree: int, kIn: int) {
+    pqdownheapStep(mut &g.heap, &g.fc, &g.depth, g.heapLen, tree, kIn)
+}
+
+// gen_bitlen: Compute the optimal bit lengths for a tree and update the total
+// bit length for the current block.
+fn genBitlen(g: mut &Gz, desc: int) {
+    let tree = g.descDyn[desc]
+    let stree = g.descStatic[desc]
+    let maxLength = g.descMaxLength[desc]
+    let maxCode = g.descMaxCode[desc]
+    let extraBase = g.descExtraBase[desc]
+    var overflow = 0                // number of elements with bit length too large
+
+    for b in 0..MAX_BITS + 1 { g.blCount[b] = 0 }
+
+    // In a first pass, compute the optimal bit lengths (which may overflow in
+    // the case of the bit length tree).
+    g.dl[tree + g.heap[g.heapMax]] = 0      // root of the heap
+
+    var h = g.heapMax + 1
+    while h < HEAP_SIZE {
+        let n = g.heap[h]
+        var bits = g.dl[tree + g.dl[tree + n]] + 1
+        if bits > maxLength {
+            bits = maxLength
+            overflow += 1
+        }
+        g.dl[tree + n] = bits & 0xffff
+        // We overwrite tree[n].Dad which is no longer needed
+
+        h += 1
+        if n > maxCode { continue }     // not a leaf node
+
+        g.blCount[bits] += 1
+        var xbits = 0
+        if n >= extraBase { xbits = extraBits(desc, n - extraBase) }
+        let f = g.fc[tree + n]          // frequency
+        g.optLen = (g.optLen + f * (bits + xbits)) & 0xffffffff
+        if stree >= 0 { g.staticLen = (g.staticLen + f * (g.dl[stree + n] + xbits)) & 0xffffffff }
+    }
+    if overflow == 0 { return }
+
+    // This happens for example on obj2 and pic of the Calgary corpus
+    // Find the first bit length which could increase:
+    while true {
+        var bits = maxLength - 1
+        while g.blCount[bits] == 0 { bits -= 1 }
+        g.blCount[bits] -= 1                // move one leaf down the tree
+        g.blCount[bits + 1] += 2            // move one overflow item as its brother
+        g.blCount[maxLength] -= 1
+        // The brother of the overflow item also moves one step up, but this
+        // does not affect bl_count[max_length]
+        overflow -= 2
+        if overflow <= 0 { break }
+    }
+
+    // Now recompute all bit lengths, scanning in increasing frequency. h is
+    // still equal to HEAP_SIZE. (It is simpler to reconstruct all lengths
+    // instead of fixing only the wrong ones. This idea is taken from 'ar'
+    // written by Haruhiko Okumura.)
+    var bits = maxLength
+    while bits != 0 {
+        var n = g.blCount[bits]
+        while n != 0 {
+            h -= 1
+            let m = g.heap[h]
+            if m > maxCode { continue }
+            if g.dl[tree + m] != bits {
+                g.optLen = (g.optLen + (bits - g.dl[tree + m]) * g.fc[tree + m]) & 0xffffffff
+                g.dl[tree + m] = bits
+            }
+            n -= 1
+        }
+        bits -= 1
+    }
+}
+
+// gen_codes: Generate the codes for a given tree and bit counts (which need
+// not be optimal). IN assertion: the array bl_count contains the bit length
+// statistics for the given tree and the field len is set for all tree
+// elements. OUT assertion: the field code is set for all tree elements of
+// non zero code length.
+fn genCodes(g: mut &Gz, tree: int, maxCode: int) {
+    var nextCode: []int = array(MAX_BITS + 1, 0)    // next code value for each bit length
+    var code = 0                                    // running code value
+
+    // The distribution counts are first used to generate the code values
+    // without bit reversal.
+    for bits in 1..MAX_BITS + 1 {
+        code = ((code + g.blCount[bits - 1]) << 1) & 0xffffffff
+        nextCode[bits] = code
+    }
+
+    for n in 0..maxCode + 1 {
+        let len = g.dl[tree + n]
+        if len == 0 { continue }
+        // Now reverse the bits
+        g.fc[tree + n] = biReverse(nextCode[len], len) & 0xffff
+        nextCode[len] += 1
+    }
+}
+
+// build_tree: Construct one Huffman tree and assigns the code bit strings and
+// lengths. Update the total bit length for the current block. IN assertion:
+// the field freq is set for all tree elements. OUT assertions: the fields len
+// and code are set to the optimal bit length and corresponding code. The
+// length opt_len is updated; static_len is also updated if stree is not null.
+// The field max_code is set.
+fn buildTree(g: mut &Gz, desc: int) {
+    let tree = g.descDyn[desc]
+    let stree = g.descStatic[desc]
+    let elems = g.descElems[desc]
+    var maxCode = -1                // largest code with non zero frequency
+    var node = elems                // next internal node of the tree
+
+    // Construct the initial heap, with least frequent element in
+    // heap[SMALLEST]. The sons of heap[n] are heap[2*n] and heap[2*n+1].
+    // heap[0] is not used.
+    g.heapLen = 0
+    g.heapMax = HEAP_SIZE
+
+    for n in 0..elems {
+        if g.fc[tree + n] != 0 {
+            g.heapLen += 1
+            maxCode = n
+            g.heap[g.heapLen] = n
+            g.depth[n] = 0
+        } else {
+            g.dl[tree + n] = 0
+        }
+    }
+
+    // The pkzip format requires that at least one distance code exists, and
+    // that at least one bit should be sent even if there is only one possible
+    // code. So to avoid special checks later on we force at least two codes
+    // of non zero frequency.
+    while g.heapLen < 2 {
+        g.heapLen += 1
+        var nw = 0
+        if maxCode < 2 {
+            maxCode += 1
+            nw = maxCode
+        }
+        g.heap[g.heapLen] = nw
+        g.fc[tree + nw] = 1
+        g.depth[nw] = 0
+        g.optLen = (g.optLen - 1) & 0xffffffff
+        if stree >= 0 { g.staticLen = (g.staticLen - g.dl[stree + nw]) & 0xffffffff }
+        // new is 0 or 1 so it does not have extra bits
+    }
+    g.descMaxCode[desc] = maxCode
+
+    // The elements heap[heap_len/2+1 .. heap_len] are leaves of the tree,
+    // establish sub-heaps of increasing lengths:
+    var k = g.heapLen / 2
+    while k >= 1 {
+        pqdownheap(g, tree, k)
+        k -= 1
+    }
+
+    // Construct the Huffman tree by repeatedly combining the least two
+    // frequent nodes.
+    while true {
+        // PQREMOVE
+        let n = g.heap[1]
+        g.heap[1] = g.heap[g.heapLen]
+        g.heapLen -= 1
+        pqdownheap(g, tree, 1)
+        let m = g.heap[1]                   // m = node of next least frequency
+
+        g.heapMax -= 1
+        g.heap[g.heapMax] = n               // keep the nodes sorted by frequency
+        g.heapMax -= 1
+        g.heap[g.heapMax] = m
+
+        // Create a new node father of n and m
+        g.fc[tree + node] = (g.fc[tree + n] + g.fc[tree + m]) & 0xffff
+        g.depth[node] = (if g.depth[n] > g.depth[m] { g.depth[n] } else { g.depth[m] }) + 1
+        g.dl[tree + n] = node
+        g.dl[tree + m] = node
+
+        // and insert the new node in the heap
+        g.heap[1] = node
+        node += 1
+        pqdownheap(g, tree, 1)
+
+        if g.heapLen < 2 { break }
+    }
+
+    g.heapMax -= 1
+    g.heap[g.heapMax] = g.heap[1]
+
+    // At this point, the fields freq and dad are set. We can now generate the
+    // bit lengths.
+    genBitlen(g, desc)
+
+    // The field len is now set, we can generate the bit codes
+    genCodes(g, tree, maxCode)
+}
+
+// scan_tree: Scan a literal or distance tree to determine the frequencies of
+// the codes in the bit length tree. Updates opt_len to take into account the
+// repeat counts. (The contribution of the bit length codes will be added later
+// during the construction of bl_tree.)
+fn scanTree(g: mut &Gz, tree: int, maxCode: int) {
+    var prevlen = -1                // last emitted length
+    var curlen = 0                  // length of current code
+    var nextlen = g.dl[tree]        // length of next code
+    var count = 0                   // repeat count of the current code
+    var maxCount = 7                // max repeat count
+    var minCount = 4                // min repeat count
+
+    if nextlen == 0 {
+        maxCount = 138
+        minCount = 3
+    }
+    g.dl[tree + maxCode + 1] = 0xffff       // guard
+
+    for n in 0..maxCode + 1 {
+        curlen = nextlen
+        nextlen = g.dl[tree + n + 1]
+        count += 1
+        if count < maxCount && curlen == nextlen {
+            continue
+        } else if count < minCount {
+            g.fc[BLT + curlen] += count
+        } else if curlen != 0 {
+            if curlen != prevlen { g.fc[BLT + curlen] += 1 }
+            g.fc[BLT + REP_3_6] += 1
+        } else if count <= 10 {
+            g.fc[BLT + REPZ_3_10] += 1
+        } else {
+            g.fc[BLT + REPZ_11_138] += 1
+        }
+        count = 0
+        prevlen = curlen
+        maxCount = 7
+        minCount = 4
+        if nextlen == 0 {
+            maxCount = 138
+            minCount = 3
+        } else if curlen == nextlen {
+            maxCount = 6
+            minCount = 3
+        }
+    }
+}
+
+// SEND_CODE
+fn sendCode(g: mut &Gz, c: int, tree: int) {
+    sendBits(g, g.fc[tree + c], g.dl[tree + c])
+}
+
+// send_tree: Send a literal or distance tree in compressed form, using the
+// codes in bl_tree.
+fn sendTree(g: mut &Gz, tree: int, maxCode: int) {
+    var prevlen = -1                // last emitted length
+    var curlen = 0
+    var nextlen = g.dl[tree]
+    var count = 0
+    var maxCount = 7
+    var minCount = 4
+
+    // tree[max_code+1].Len = -1;  // guard already set
+    if nextlen == 0 {
+        maxCount = 138
+        minCount = 3
+    }
+
+    for n in 0..maxCode + 1 {
+        curlen = nextlen
+        nextlen = g.dl[tree + n + 1]
+        count += 1
+        if count < maxCount && curlen == nextlen {
+            continue
+        } else if count < minCount {
+            while true {
+                sendCode(g, curlen, BLT)
+                count -= 1
+                if count == 0 { break }
+            }
+        } else if curlen != 0 {
+            if curlen != prevlen {
+                sendCode(g, curlen, BLT)
+                count -= 1
+            }
+            sendCode(g, REP_3_6, BLT)
+            sendBits(g, count - 3, 2)
+        } else if count <= 10 {
+            sendCode(g, REPZ_3_10, BLT)
+            sendBits(g, count - 3, 3)
+        } else {
+            sendCode(g, REPZ_11_138, BLT)
+            sendBits(g, count - 11, 7)
+        }
+        count = 0
+        prevlen = curlen
+        if nextlen == 0 {
+            maxCount = 138
+            minCount = 3
+        } else if curlen == nextlen {
+            maxCount = 6
+            minCount = 3
+        } else {
+            maxCount = 7
+            minCount = 4
+        }
+    }
+}
+
+// build_bl_tree: Construct the Huffman tree for the bit lengths and return
+// the index in bl_order of the last bit length code to send.
+fn buildBlTree(g: mut &Gz): int {
+    // Determine the bit length frequencies for literal and distance trees
+    scanTree(g, LT, g.descMaxCode[DESC_L])
+    scanTree(g, DT, g.descMaxCode[DESC_D])
+
+    // Build the bit length tree:
+    buildTree(g, DESC_BL)
+    // opt_len now includes the length of the tree representations, except the
+    // lengths of the bit lengths codes and the 5+5+4 bits for the counts.
+
+    // Determine the number of bit length codes to send. The pkzip format
+    // requires that at least 4 bit length codes be sent. (appnote.txt says 3
+    // but the actual value used is 4.)
+    var maxBlindex = BL_CODES - 1       // index of last bit length code of non zero freq
+    while maxBlindex >= 3 {
+        if g.dl[BLT + BL_ORDER[maxBlindex]] != 0 { break }
+        maxBlindex -= 1
+    }
+    // Update opt_len to include the bit length tree and counts
+    g.optLen = (g.optLen + 3 * (maxBlindex + 1) + 5 + 5 + 4) & 0xffffffff
+    return maxBlindex
+}
+
+// send_all_trees: Send the header for a block using dynamic Huffman trees:
+// the counts, the lengths of the bit length codes, the literal tree and the
+// distance tree.
+fn sendAllTrees(g: mut &Gz, lcodes: int, dcodes: int, blcodes: int) {
+    sendBits(g, lcodes - 257, 5)        // not +255 as stated in appnote.txt
+    sendBits(g, dcodes - 1, 5)
+    sendBits(g, blcodes - 4, 4)         // not -3 as stated in appnote.txt
+    for rank in 0..blcodes {
+        sendBits(g, g.dl[BLT + BL_ORDER[rank]], 3)
+    }
+    sendTree(g, LT, lcodes - 1)         // send the literal tree
+    sendTree(g, DT, dcodes - 1)         // send the distance tree
+}
+
+// D_CODE: Mapping from a distance to a distance code. dist is the distance
+// - 1 and must not have side effects. dist_code[256] and dist_code[257] are
+// never used.
+fn dCode(g: &Gz, dist: int): int {
+    return if dist < 256 { g.distCode[dist] } else { g.distCode[256 + (dist >> 7)] }
+}
+
+// ct_tally: Save the match info and tally the frequency counts. Return true
+// if the current block must be flushed.
+fn ctTally(g: mut &Gz, distIn: int, lc: int): bool {
+    var dist = distIn
+    g.lBuf[g.lastLit] = byte(lc)
+    g.lastLit += 1
+    if dist == 0 {
+        // lc is the unmatched char
+        g.fc[LT + lc] += 1
+    } else {
+        // Here, lc is the match length - MIN_MATCH
+        dist -= 1               // dist = match distance - 1
+        g.fc[LT + g.lengthCode[lc] + LITERALS + 1] += 1
+        g.fc[DT + dCode(g, dist)] += 1
+
+        g.dBuf[g.lastDist] = dist
+        g.lastDist += 1
+        g.flags = g.flags | g.flagBit
+    }
+    g.flagBit = g.flagBit << 1
+
+    // Output the flags if they fill a byte:
+    if (g.lastLit & 7) == 0 {
+        g.flagBuf[g.lastFlags] = g.flags
+        g.lastFlags += 1
+        g.flags = 0
+        g.flagBit = 1
+    }
+    // Try to guess if it is profitable to stop the current block here
+    if (g.lastLit & 0xfff) == 0 {
+        // Compute an upper bound for the compressed length
+        var outLength = (g.lastLit * 8) & 0xffffffff
+        let inLength = (g.strstart - g.blockStart) & 0xffffffff
+        for dcode in 0..D_CODES {
+            outLength = (outLength + g.fc[DT + dcode] * (5 + EXTRA_DBITS[dcode])) & 0xffffffff
+        }
+        outLength = outLength >> 3
+        if g.lastDist < g.lastLit / 2 && outLength < inLength / 2 { return true }
+    }
+    return g.lastLit == LIT_BUFSIZE - 1 || g.lastDist == DIST_BUFSIZE
+    // We avoid equality with LIT_BUFSIZE because of wraparound at 64K on 16
+    // bit machines and because stored blocks are restricted to 64K-1 bytes.
+}
+
+// compress_block: Send the block data compressed using the given Huffman trees
+fn compressBlock(g: mut &Gz, ltree: int, dtree: int) {
+    var lx = 0                      // running index in l_buf
+    var dx = 0                      // running index in d_buf
+    var fx = 0                      // running index in flag_buf
+    var flag = 0                    // current flags
+
+    if g.lastLit != 0 {
+        while true {
+            if (lx & 7) == 0 { flag = g.flagBuf[fx]; fx += 1 }
+            var lc = int(g.lBuf[lx])
+            lx += 1
+            if (flag & 1) == 0 {
+                sendCode(g, lc, ltree)          // send a literal byte
+            } else {
+                // Here, lc is the match length - MIN_MATCH
+                var code = g.lengthCode[lc]
+                sendCode(g, code + LITERALS + 1, ltree)     // send the length code
+                var extra = EXTRA_LBITS[code]
+                if extra != 0 {
+                    lc -= g.baseLength[code]
+                    sendBits(g, lc, extra)      // send the extra length bits
+                }
+                var dist = g.dBuf[dx]
+                dx += 1
+                // Here, dist is the match distance - 1
+                code = dCode(g, dist)
+                sendCode(g, code, dtree)        // send the distance code
+                extra = EXTRA_DBITS[code]
+                if extra != 0 {
+                    dist -= g.baseDist[code]
+                    sendBits(g, dist, extra)    // send the extra distance bits
+                }
+            }
+            flag = flag >> 1
+            if lx >= g.lastLit { break }
+        }
+    }
+    sendCode(g, END_BLOCK, ltree)
+}
+
+// flush_block: Determine the best encoding for the current block: dynamic
+// trees, static trees or store, and output the encoded block to the zip file.
+// buf is the window offset of the block start or -1 when it is no longer in
+// the window.
+fn flushBlock(g: mut &Gz, buf: int, storedLen: int, eof: int) {
+    g.flagBuf[g.lastFlags] = g.flags        // Save the flags for the last 8 items
+
+    // Construct the literal and distance trees
+    buildTree(g, DESC_L)
+    buildTree(g, DESC_D)
+    // At this point, opt_len and static_len are the total bit lengths of the
+    // compressed block data, excluding the tree representations.
+
+    // Build the bit length tree for the above two trees, and get the index in
+    // bl_order of the last bit length code to send.
+    let maxBlindex = buildBlTree(g)
+
+    // Determine the best encoding. Compute first the block length in bytes
+    var optLenb = ((g.optLen + 3 + 7) & 0xffffffff) >> 3
+    let staticLenb = ((g.staticLen + 3 + 7) & 0xffffffff) >> 3
+
+    if staticLenb <= optLenb { optLenb = staticLenb }
+
+    if storedLen + 4 <= optLenb && buf >= 0 {
+        // 4: two words for the lengths
+        // The test buf != NULL is only necessary if LIT_BUFSIZE > WSIZE.
+        // Otherwise we can't have processed more than WSIZE input bytes since
+        // the last block flush, because compression would have been
+        // successful. If LIT_BUFSIZE <= WSIZE, it is never too late to
+        // transform a block into a stored block.
+        sendBits(g, (STORED_BLOCK << 1) + eof, 3)       // send block type
+        copyBlock(g, buf, storedLen, true)              // with header
+    } else if staticLenb == optLenb {
+        sendBits(g, (STATIC_TREES << 1) + eof, 3)
+        compressBlock(g, SLT, SDT)
+    } else {
+        sendBits(g, (DYN_TREES << 1) + eof, 3)
+        sendAllTrees(g, g.descMaxCode[DESC_L] + 1, g.descMaxCode[DESC_D] + 1, maxBlindex + 1)
+        compressBlock(g, LT, DT)
+    }
+
+    initBlock(g)
+
+    if eof != 0 { biWindup(g) }
+}
+
+// UPDATE_HASH
+fn updateHash(g: mut &Gz, c: int) {
+    g.insH = ((g.insH << H_SHIFT) ^ c) & HASH_MASK
+}
+
+// FLUSH_BLOCK
+fn flushBlockMacro(g: mut &Gz, eof: int) {
+    let buf = if g.blockStart >= 0 { g.blockStart } else { -1 }
+    flushBlock(g, buf, (g.strstart - g.blockStart) & 0xffffffff, eof)
+}
+
+fn insertRun(win: &[byte], prev: mut &[u32], s0: int, rem0: int, ih0: int): int {
+    var s = s0
+    var rem = rem0
+    var ih = ih0
+    while true {
+        s = s +% 1
+        ih = ((ih << H_SHIFT) ^ int(win[s +% MIN_MATCH -% 1])) & HASH_MASK
+        prev[s & WMASK] = prev[WSIZE + ih]
+        prev[WSIZE + ih] = u32(s)
+        rem = rem -% 1
+        if rem == 0 { break }
+    }
+    return ih
+}
+
+// deflate: Processes a new input file and returns the length of the compressed
+// output. This function does not perform lazy evaluation of matches and
+// inserts new strings in the dictionary only for unmatched strings or for
+// short matches. It is used only for the fast compression options.
+fn deflate(g: mut &Gz) {
+    var hashHead = 0                // head of hash chain
+    var prevMatch = 0               // previous match
+    var matchAvailable = false      // set if previous match exists
+    var matchLength = MIN_MATCH - 1 // length of best match
+
+    // Process the input block.
+    while g.lookahead != 0 {
+        // Insert the string window[strstart .. strstart+2] in the dictionary,
+        // and set hash_head to the head of the hash chain:
+        let s0 = g.strstart
+        let h0 = ((g.insH << H_SHIFT) ^ int(g.window[s0 +% MIN_MATCH -% 1])) & HASH_MASK
+        g.insH = h0
+        hashHead = int(g.prev[WSIZE + h0])
+        g.prev[s0 & WMASK] = u32(hashHead)
+        g.prev[WSIZE + h0] = u32(s0)
+
+        // Find the longest match, discarding those <= prev_length.
+        g.prevLength = matchLength
+        prevMatch = g.matchStart
+        matchLength = MIN_MATCH - 1
+
+        if hashHead != 0 && g.prevLength < MAX_LAZY_MATCH && s0 - hashHead <= MAX_DIST {
+            // To simplify the code, we prevent matches with the string of
+            // window index 0 (in particular we have to avoid a match of the
+            // string with itself at the start of the input file).
+            matchLength = longestMatch(g, hashHead)
+            // longest_match() sets match_start
+            if matchLength > g.lookahead { matchLength = g.lookahead }
+
+            // Ignore a length 3 match if it is too distant:
+            if matchLength == MIN_MATCH && s0 - g.matchStart > TOO_FAR {
+                // If prev_match is also MIN_MATCH, match_start is garbage
+                // but we will ignore the current match anyway.
+                matchLength -= 1
+            }
+        }
+        // If there was a match at the previous step and the current match is
+        // not better, output the previous match:
+        if g.prevLength >= MIN_MATCH && matchLength <= g.prevLength {
+            // Insert in hash table all strings up to the end of the match.
+            // strstart-1 and strstart are already inserted. If there is not
+            // enough lookahead, the last two strings are not inserted in the
+            // hash table.
+            let flush = ctTally(g, s0 - 1 - prevMatch, g.prevLength - MIN_MATCH)
+
+            g.lookahead -= g.prevLength - 1
+            let rem = g.prevLength - 2
+            g.insH = insertRun(&g.window, mut &g.prev, s0, rem, g.insH)
+            g.prevLength = 0
+            matchAvailable = false
+            matchLength = MIN_MATCH - 1
+            g.strstart = s0 + rem + 1
+
+            if flush {
+                flushBlockMacro(g, 0)
+                g.blockStart = g.strstart
+            }
+        } else if matchAvailable {
+            // If there was no match at the previous position, output a single
+            // literal. If there was a match but the current match is longer,
+            // truncate the previous match to a single literal.
+            if ctTally(g, 0, int(g.window[g.strstart - 1])) {
+                flushBlockMacro(g, 0)
+                g.blockStart = g.strstart
+            }
+            g.strstart += 1
+            g.lookahead -= 1
+        } else {
+            // There is no previous match to compare with, wait for the next
+            // step to decide.
+            matchAvailable = true
+            g.strstart += 1
+            g.lookahead -= 1
+        }
+
+        fillWindowIfNeeded(g)
+    }
+    if matchAvailable { ctTally(g, 0, int(g.window[g.strstart - 1])) }
+
+    flushBlockMacro(g, 1)       // eof
+}
+
+// lm_init: Initialize the "longest match" routines for a new file
+fn lmInit(g: mut &Gz) {
+    // Initialize the hash table.
+    for n in 0..HASH_SIZE { g.prev[WSIZE + n] = 0 }
+    // prev will be initialized on the fly
+
+    g.lookahead = fileRead(g, 0, 2 * WSIZE)
+    if g.lookahead <= 0 {
+        g.eofile = true
+        g.lookahead = 0
+        return
+    }
+
+    // Make sure that we always have enough lookahead. This is important if
+    // input comes from a device such as a tty.
+    fillWindowIfNeeded(g)
+
+    g.insH = 0
+    for j in 0..MIN_MATCH - 1 { updateHash(g, int(g.window[j])) }
+    // If lookahead < MIN_MATCH, ins_h is garbage, but this is not important
+    // since only literal bytes will be emitted.
+}
+
+// ct_init: Allocate the match buffer, initialize the various tables
+fn ctInit(g: mut &Gz) {
+    // Initialize the mapping length (0..255) -> length code (0..28)
+    var length = 0
+    var code = 0
+    while code < LENGTH_CODES - 1 {
+        g.baseLength[code] = length
+        for _ in 0..(1 << EXTRA_LBITS[code]) {
+            g.lengthCode[length] = code
+            length += 1
+        }
+        code += 1
+    }
+    // Note that the length 255 (match length 258) can be represented in two
+    // different ways: code 284 + 5 bits or code 285, so we overwrite
+    // length_code[255] to use the best encoding:
+    g.lengthCode[length - 1] = code
+
+    // Initialize the mapping dist (0..32K) -> dist code (0..29)
+    var dist = 0
+    code = 0
+    while code < 16 {
+        g.baseDist[code] = dist
+        for _ in 0..(1 << EXTRA_DBITS[code]) {
+            g.distCode[dist] = code
+            dist += 1
+        }
+        code += 1
+    }
+    dist = dist >> 7        // from now on, all distances are divided by 128
+    while code < D_CODES {
+        g.baseDist[code] = dist << 7
+        for _ in 0..(1 << (EXTRA_DBITS[code] - 7)) {
+            g.distCode[256 + dist] = code
+            dist += 1
+        }
+        code += 1
+    }
+
+    // Construct the codes of the static literal tree
+    var n = 0
+    while n <= 143 { g.dl[SLT + n] = 8; n += 1 }
+    while n <= 255 { g.dl[SLT + n] = 9; n += 1 }
+    while n <= 279 { g.dl[SLT + n] = 7; n += 1 }
+    while n <= 287 { g.dl[SLT + n] = 8; n += 1 }
+    // Codes 286 and 287 do not exist, but we must include them in the tree
+    // construction to get a canonical Huffman tree (longest code all ones)
+    g.blCount[7] = 279 - 255
+    g.blCount[8] = (143 + 1) + (287 - 279)
+    g.blCount[9] = 255 - 143
+    genCodes(g, SLT, L_CODES + 1)
+
+    // The static distance tree is trivial:
+    for k in 0..D_CODES {
+        g.dl[SDT + k] = 5
+        g.fc[SDT + k] = biReverse(k, 5)
+    }
+
+    // Initialize the first block of the first file:
+    initBlock(g)
+}
+
+// zip: Deflate in to out. IN assertions: the input and output buffers are
+// cleared.
+fn zip(g: mut &Gz) {
+    put32bit(g, 0x00088b1f)     // gzip header: magic, method 8, flags 0
+    put32bit(g, 0)              // mtime
+    let deflateFlags = 0x0300   // extra flags = 0, OS = Unix
+    put16bit(g, deflateFlags)
+
+    g.crc = 0xffffffff
+    ctInit(g)
+    lmInit(g)
+    deflate(g)
+
+    // Write the crc and uncompressed size
+    put32bit(g, int(~g.crc))
+    put32bit(g, g.isize)
+    flushOutbuf(g)
+}
+
+// pack_gzip
+fn packGzip(xstate: mut &ar.XState): int {
+    var g = newGz()
+    zip(mut &g)
+    return 0
+}
+
+const GZIP_LONGOPTS: str = "stdout\x00\x00c" + "to-stdout\x00\x00c" + "force\x00\x00f" +
+    "verbose\x00\x00v" + "decompress\x00\x00d" + "uncompress\x00\x00d" + "test\x00\x00t" +
+    "quiet\x00\x00q" + "fast\x00\x001" + "best\x00\x009" + "no-name\x00\x00n"
+
+pub fn main(argv: []str): int {
+    let o = getopt.getopt32long(&argv, "cfkvq" + "dt" + "n123456789", GZIP_LONGOPTS)
+    if o.flags & (ar.BBUNPK_OPT_DECOMPRESS | ar.BBUNPK_OPT_TEST) != 0 {
+        return bbunzip.gunzipMain(argv)
+    }
+    // FEATURE_GZIP_LEVELS is off: -1 .. -9 are ignored
+    let opts = o.flags & ((1 << 5) - 1)         // BBUNPK_OPTSTRMASK
+    return bbunzip.bbunpack(&o.argv, opts, packGzip, bbunzip.appendExtName, "gz")
+}

@@ -1,0 +1,1884 @@
+// hush_exec: hush's execution (shell/hush.c, "Execution routines" and the tail of "Utility
+// functions"): traps, parse_and_run_*, command substitution, here-documents, redirects
+// (squirrel fds), functions, variable nesting, pseudo_exec, the job table, run_pipe and run_list.
+// The builtins are in hush_builtins.lxl (found and called through h.hooks).
+
+import "../libbb/bb"
+import "../libbb/errnoset"
+import "../libbb/executable"
+import "../libbb/sys"
+import "./hush_core" as core
+import "./hush_expand" as expand
+import "./hush_parse" as parse
+import "./hush_signals" as sg
+import "collections"
+import "ffi"
+import "strings"
+
+// ---------------------------------------------------------------- small helpers
+
+pub fn skipWhitespace(s: &str): int {
+    var i = 0
+    while i < len(s) && (s[i] == ' ' || (s[i] >= 9 && s[i] <= 13)) { i += 1 }
+    return i
+}
+
+// xmove_fd: dup2 + close (dies on error)
+pub fn xmoveFd(from: int, to: int) {
+    if from != to {
+        if sys.dup2(from, to) < 0 { bb.perrorNomsgAndDie() }
+        sys.close(from)
+    }
+}
+
+pub fn ndelayOn(fd: int) {
+    let fl = sys.fcntl(fd, 3, 0)
+    sys.fcntl(fd, 4, fl | sys.O_NONBLOCK)
+}
+pub fn ndelayOff(fd: int) {
+    let fl = sys.fcntl(fd, 3, 0)
+    sys.fcntl(fd, 4, fl & ~sys.O_NONBLOCK)
+}
+
+// safe_waitpid(pid, &status, 0): retried on EINTR
+pub fn safeWaitpid(pid: int, opts: int): sys.Wait {
+    while true {
+        let w = sys.waitpid(pid, opts)
+        if w.pid >= 0 || sys.errno() != sys.EINTR { return w }
+    }
+    return sys.Wait{pid: -1, status: 0}
+}
+
+pub fn fork(h: mut &core.Hs): int {
+    bb.flushAll()
+    let pid = sys.fork()
+    if pid == 0 { sg.afterForkChild(mut &h.watch) }   // first call in the child: its own event loop
+    return pid
+}
+
+// disable_restore_tty_pgrp_on_exit / enable_restore_tty_pgrp_on_exit (die_func)
+pub fn disableRestoreTtyPgrpOnExit() { bb.setDieMode(1) }
+pub fn enableRestoreTtyPgrpOnExit() { bb.setDieMode(2) }
+
+pub fn exitSuccess(): never {
+    bb.flushAll()
+    sys.exitNow(0)
+}
+
+// ---------------------------------------------------------------- traps
+
+pub fn trapGet(h: &core.Hs, sig: int): Option[str] {
+    if len(h.traps) == 0 { return None }
+    return h.traps[sig].clone()
+}
+
+pub fn trapSet(h: mut &core.Hs, sig: int, v: Option[str]) {
+    if len(h.traps) == 0 {
+        for i in 0..core.NSIG { append(mut &h.traps, None) }
+    }
+    h.traps[sig] = v
+    if sig == sys.SIGCHLD { sg.setChldTrap(mut &h.watch, trapNonEmpty(&h, sig)) }
+}
+
+pub fn trapNonEmpty(h: &core.Hs, sig: int): bool {
+    if len(h.traps) == 0 { return false }
+    match &h.traps[sig] {
+        Some(s) { return len(s) > 0 }
+        None { return false }
+    }
+}
+
+// switch_off_special_sigs
+pub fn switchOffSpecialSigs(h: mut &core.Hs, mask0: int) {
+    var sig = 1
+    while (mask0 >> sig) != 0 {
+        if ((mask0 >> sig) & 1) == 0 {
+            sig += 1
+            continue
+        }
+        if len(h.traps) > 0 {
+            let has = h.traps[sig].isSome()
+            if has && !trapNonEmpty(&h, sig) {
+                // trap is '', has to remain SIG_IGN
+                sig += 1
+                continue
+            }
+            trapSet(mut &h, sig, None)
+        }
+        // We are here only if no trap or trap was not ''
+        sg.installSighandler(mut &h.watch, sig, sg.H_DFL)
+        sig += 1
+    }
+}
+
+// reset_traps_to_defaults: always called in a child shell after fork
+pub fn resetTrapsToDefaults(h: mut &core.Hs) {
+    // Child shells are not interactive. SIGTTIN/SIGTTOU/SIGTSTP should not have special handling.
+    // Testcase: (while :; do :; done) + ^Z should background. Same goes for SIGTERM, SIGHUP, SIGINT.
+    let mask = (sg.specialMask() & sg.SPECIAL_INTERACTIVE_SIGS) | sg.fatalMask()
+    if len(h.traps) == 0 && mask == 0 { return }       // already no traps and no special sigs
+
+    // Switch off special sigs
+    switchOffSpecialSigs(mut &h, mask)
+    sg.setMasks(sg.specialMask() & ~sg.SPECIAL_INTERACTIVE_SIGS, 0)
+    // SIGQUIT,SIGCHLD and maybe SPECIAL_JOBSTOP_SIGS remain set in the special mask
+
+    if len(h.traps) == 0 { return }
+
+    // Reset all sigs to default except ones with empty traps
+    for sig in 0..core.NSIG {
+        if h.traps[sig].isNone() { continue }           // no trap: nothing to do
+        if !trapNonEmpty(&h, sig) { continue }          // empty trap: has to remain SIG_IGN
+        // sig has non-empty trap, reset it:
+        trapSet(mut &h, sig, None)
+        // There is no signal for trap 0 (EXIT)
+        if sig == 0 { continue }
+        sg.installSighandler(mut &h.watch, sig, sg.pickSighandler(sig))
+    }
+}
+
+// builtin_eval's body for a single string: x_mode_depth++, parse_and_run_string
+pub fn evalString(h: mut &core.Hs, s: &str): int {
+    h.xModeDepth += 1
+    parseAndRunString(mut &h, s)
+    h.xModeDepth -= 1
+    return h.lastExitcode
+}
+
+// Self-explanatory. Restores tty foreground process group too.
+pub fn saveHistoryRunExitTrapAndExit(h: mut &core.Hs, exitcode: int): never {
+    if h.hasLi && sys.getpid() == h.rootPid {      // exits in subshells do not save history
+        // HISTFILESIZE: not used (FEATURE_EDITING_SAVE_ON_EXIT is off in this build)
+    }
+    bb.flushAll()
+    if h.exiting <= 0 && trapNonEmpty(&h, 0) {
+        // copy, since EXIT trap handler may modify G_traps[0]
+        let t = trapGet(&h, 0)
+        match t {
+            Some(cmd) {
+                h.exiting = 1                           // prevent EXIT trap recursion
+                // Note: G_traps[0] is not cleared! "trap" will still show it, if executed in the handler
+                evalString(mut &h, &cmd)
+            }
+            None {}
+        }
+    }
+    bb.flushAll()
+    sg.restoreTtypgrpAndKillsigOrExit(-(exitcode & 0xff))
+}
+
+// check_and_run_traps: returns the last signal handled by a trap or special action
+pub fn checkAndRunTraps(h: mut &core.Hs): int {
+    var lastSig = 0
+    bb.setGotSignal(0)         // or else read builtin gets immediately "interrupted" by already handled past signal
+    while true {
+        let sig = sg.takePending(&h.watch)
+        if sig == 0 { break }
+        if len(h.traps) > 0 && h.traps[sig].isSome() {
+            if trapNonEmpty(&h, sig) {
+                // We have user-defined handler
+                // why strdup? trap can modify itself: trap 'trap "echo oops" INT' INT
+                let cmd = trapGet(&h, sig).unwrap()
+                let savePre = h.preTrapExitcode
+                let saveRcode = h.lastExitcode
+                h.preTrapExitcode = saveRcode
+                evalString(mut &h, &cmd)
+                h.preTrapExitcode = savePre
+                h.lastExitcode = saveRcode
+                if h.returnExitcode >= 0 { h.lastExitcode = h.returnExitcode }
+                lastSig = sig
+            }                                           // else: "" trap, ignoring signal
+            continue
+        }
+        // not a trap: special action
+        if sig == sys.SIGINT {
+            h.flagSIGINT = 1
+            lastSig = sig
+        } else if sig == sys.SIGHUP {
+            // if (G_interactive_fd) - no need to check, the handler is only installed if we *are* interactive
+            // bash compat: "Before exiting, an interactive shell resends the SIGHUP to all jobs,
+            // running or stopped. Stopped jobs are sent SIGCONT to ensure that they receive the SIGHUP."
+            // bash is observed to signal whole process groups, not individual processes
+            for job in h.jobList {
+                if job.pgrp <= 0 { continue }
+                if sg.killPid(-job.pgrp, sys.SIGHUP) == 0 { sg.killPid(-job.pgrp, sys.SIGCONT) }
+            }
+            // this restores tty pgrp, then kills us with SIGHUP
+            sg.restoreTtypgrpAndKillsigOrExit(sys.SIGHUP)
+        }
+        // default: ignored. SIGTERM, SIGQUIT, SIGTTIN, SIGTTOU, SIGTSTP
+        // We don't do 'last_sig = sig' here -> NOT returning this sig.
+        // Example: wait is not interrupted by TERM in interactive shell, because TERM is ignored.
+    }
+    return lastSig
+}
+
+// ---------------------------------------------------------------- -x mode
+
+fn xModeAddstr(h: mut &core.Hs, s: &str) { for b in s.bytes() { append(mut &h.xModeBuf, b) } }
+fn xModeAddc(h: mut &core.Hs, c: byte) { append(mut &h.xModeBuf, c) }
+
+pub fn xMode(h: &core.Hs): bool { return h.oOpt[core.OPT_O_XTRACE] != 0 }
+
+pub fn xModePrefix(h: mut &core.Hs) {
+    var n = h.xModeDepth
+    while true {
+        xModeAddc(mut &h, '+')
+        n -= 1
+        if n < 0 { break }
+    }
+}
+
+pub fn xModeFlush(h: mut &core.Hs) {
+    let n = len(h.xModeBuf)
+    if n <= 0 { return }
+    if h.xModeFd > 0 {
+        append(mut &h.xModeBuf, byte(10))
+        sys.fullWrite(h.xModeFd, &h.xModeBuf, n + 1)
+    }
+    h.xModeBuf = []
+}
+
+pub fn xModeAddchr(h: mut &core.Hs, c: byte) { xModeAddc(mut &h, c) }
+pub fn xModeAddText(h: mut &core.Hs, s: &str) { xModeAddstr(mut &h, s) }
+
+// x_mode_print_optionally_squoted: the set of chars which-cause-string-to-be-squoted mimics bash
+pub fn xModePrintOptionallySquoted(h: mut &core.Hs, s: &str) {
+    var special = false
+    for b in s.bytes() {
+        if b < 32 && b != 0 { special = true; break }
+        if core.indexOfByte("\\\"'`$(){}[]<>;#&|~*?!^ ", b) >= 0 { special = true; break }
+    }
+    if !special {
+        xModeAddstr(mut &h, s)
+        return
+    }
+    var cp = 0
+    while true {
+        // print '....' up to EOL or first squote
+        var e = cp
+        while e < len(s) && s[e] != '\'' { e += 1 }
+        if e != cp {
+            xModeAddc(mut &h, '\'')
+            xModeAddstr(mut &h, &s[cp..e])
+            xModeAddc(mut &h, '\'')
+            cp = e
+        }
+        if cp >= len(s) { break }
+        // string contains squote(s), print them as \'
+        xModeAddc(mut &h, '\\')
+        xModeAddc(mut &h, '\'')
+        cp += 1
+    }
+}
+
+pub fn dumpCmdInXMode(h: mut &core.Hs, argv: &[]str) {
+    if xMode(&h) && len(argv) > 0 {
+        // "+[+++...][ cmd...]\n\0"
+        xModePrefix(mut &h)
+        for a in argv {
+            xModeAddc(mut &h, ' ')
+            if len(a) == 0 {
+                xModeAddc(mut &h, '\'')
+                xModeAddc(mut &h, '\'')
+            } else {
+                xModePrintOptionallySquoted(mut &h, a)
+            }
+        }
+        xModeFlush(mut &h)
+    }
+}
+
+// ---------------------------------------------------------------- parse_and_run
+
+// Executing from string: eval, sh -c '...'
+//          or from file: /etc/profile, . file, sh <script>, sh (intereactive)
+// end_trigger controls how often we stop parsing
+// NUL: parse all, execute, return
+// ';': parse till ';' or newline, execute, repeat till EOF
+pub fn parseAndRunStream(h: mut &core.Hs, input: mut &core.In, endTrigger: int) {
+    // Why we need empty flag? An obscure corner case "false; ``; echo $?":
+    // empty command in `` should still set $? to 0.
+    // But we can't just set $? to 0 at the start, this breaks "false; echo `echo $?`" case.
+    var empty = true
+    while true {
+        if endTrigger == int(';') { h.promptmode = 0 }           // PS1
+        var prog = core.newProg()
+        var hc = 0
+        let head = parse.parseStream(mut &h, mut &prog, mut &input, endTrigger, mut &hc)
+        if head < 0 {                                   // EOF/error
+            // If we are in "big" script (not in `cmd` or something similar)...
+            if head == parse.ERR_PIPE && endTrigger == int(';') {
+                // Discard cached input (rest of line)
+                var ch = input.lastChar
+                while ch != core.EOF && ch != int('\n') { ch = parse.iGetch(mut &h, mut &input) }
+                // Force prompt
+                input.hasP = false
+                // Clear "peeked" EOF. Without this,
+                //  $ { cmd }<Enter>
+                //  > ^D
+                //  hush: syntax error: unterminated {
+                // exits interactive shell:
+                if input.peek0 == core.EOF { input.peek0 = 0 }
+                // This stream isn't empty
+                empty = false
+                continue
+            }
+            if head == -1 && empty { h.lastExitcode = 0 }
+            break
+        }
+        runAndFreeList(mut &h, &prog, head)
+        empty = false
+        if h.flagReturnInProgress == 1 { break }
+    }
+}
+
+pub fn parseAndRunString(h: mut &core.Hs, s: &str) {
+    let sv = h.parseLineno
+    var input = core.newInString(s)
+    parseAndRunStream(mut &h, mut &input, 0)
+    h.parseLineno = sv
+}
+
+pub fn parseAndRunFile(h: mut &core.Hs, fp: int) {
+    let sv = h.parseLineno
+    h.parseLineno = 1
+    var input = core.newInFile(fp)
+    parseAndRunStream(mut &h, mut &input, int(';'))
+    h.parseLineno = sv
+}
+
+pub fn runAndFreeList(h: mut &core.Hs, prog: &core.Prog, pi: int): int {
+    var rcode = 0
+    if h.oOpt[core.OPT_O_NOEXEC] == 0 { rcode = runList(mut &h, prog, pi) }
+    return rcode
+}
+
+// ---------------------------------------------------------------- command substitution
+
+type Gen = value record { fd: int; pid: int }
+
+fn generateStreamFromString(h: mut &core.Hs, s0: &str): Gen {
+    let pr = match sys.pipe() {
+        Some(p) { p }
+        None { bb.perrorNomsgAndDie() }
+    }
+    let pid = fork(mut &h)
+    if pid < 0 { bb.perrorMsgAndDie("fork") }
+    if pid == 0 {                               // child
+        disableRestoreTtyPgrpOnExit()
+        // Process substitution is not considered to be usual 'command execution'.
+        // SUSv3 says ctrl-Z should be ignored, ctrl-C should not.
+        // SIGNALS: bb_signals(TSTP|TTIN|TTOU, SIG_IGN)
+        sys.signalDisp(sys.SIGTSTP, sys.SIG_IGN)
+        sys.signalDisp(sys.SIGTTIN, sys.SIG_IGN)
+        sys.signalDisp(sys.SIGTTOU, sys.SIG_IGN)
+        sys.close(pr.r)                         // NB: close _first_, then move fd!
+        xmoveFd(pr.w, 1)
+        // Awful hack for `trap` or $(trap).
+        // Our solution: ONLY bare $(trap) or `trap` is special.
+        let s = s0.clone()
+        let a = skipWhitespace(&s)
+        if len(s) >= a + 4 && s[a..a + 4] == "trap" && skipWhitespace(&s[a + 4..]) == len(s) - (a + 4) {
+            let id = h.hooks.findBuiltin("trap", true)
+            let cb = h.hooks.callBuiltin
+            if id >= 0 { cb(mut &h, id, &["trap"]) }
+            bb.flushAll()                       // important
+            sys.exitNow(0)
+        }
+        // Prevent it from trying to handle ctrl-z etc
+        h.runListLevel = 1
+        h.random.clear()                        // or else $RANDOM repeats in child
+        resetTrapsToDefaults(mut &h)
+        h.xModeDepth += 1
+        parseAndRunString(mut &h, &s)
+        bb.flushAll()
+        sys.exitNow(h.lastExitcode)
+    }
+    // parent
+    enableRestoreTtyPgrpOnExit()
+    sys.close(pr.w)
+    return Gen{fd: pr.r, pid: pid}
+}
+
+// Return code is exit status of the process that is run.
+pub fn processCommandSubs(h: mut &core.Hs, s: &str, dest: mut &core.OStr): int {
+    let g = generateStreamFromString(mut &h, s)
+    // Now send results of command back into original context
+    var eolCnt = 0
+    var buf: []byte = array(4096, byte(0))
+    while true {
+        let n = sys.read(g.fd, mut &buf, 4096)
+        if n < 0 && sys.errno() == sys.EINTR { continue }
+        if n <= 0 { break }
+        for i in 0..n {
+            let ch = buf[i]
+            if ch == 0 { continue }
+            if ch == 10 {
+                eolCnt += 1
+                continue
+            }
+            while eolCnt > 0 {
+                core.oAddc(mut &dest, byte(10))
+                eolCnt -= 1
+            }
+            core.oAddQc(mut &dest, ch)
+        }
+    }
+    sys.close(g.fd)
+    // We need to extract exitcode. Test case "true; echo `sleep 1; false` $?" should print 1
+    let w = safeWaitpid(g.pid, 0)
+    return sys.wexitstatus(w.status)
+}
+
+// ---------------------------------------------------------------- here-documents
+
+fn setupHeredoc(h: mut &core.Hs, redir: &core.Redir) {
+    // the _body_ of heredoc (misleading field name)
+    var heredoc = redir.filename.clone().unwrap()
+    if redir.rdType == core.REDIRECT_HERESTRING {
+        // cat <<<`echo '_\t_\\_\"_'`   prints _\t_\_\"_<newline>
+        // cat <<<"`echo '_\t_\\_\"_'`" prints _\t_\_"_<newline>
+        // cat <<<\_  prints _<newline>
+        heredoc = expand.expandStringToString(mut &h, &heredoc, core.EXP_FLAG_GLOBPROTECT_CHARS, true)
+        heredoc += "\n"
+    } else if (redir.dup & core.HEREDOC_QUOTED) == 0 {
+        match expand.encodeThenExpandString(mut &h, &heredoc) {
+            Some(e) { heredoc = e }
+            None {}
+        }
+    }
+
+    sys.close(redir.fd)                         // often saves dup2+close in xmove_fd
+    let pr = match sys.pipe() {
+        Some(p) { p }
+        None { bb.perrorNomsgAndDie() }
+    }
+    xmoveFd(pr.r, redir.fd)
+
+    // Try writing without forking. Newer kernels have dynamically growing pipes.
+    // Must use non-blocking write!
+    ndelayOn(pr.w)
+    let data = heredoc.bytes()
+    var rest = len(heredoc)
+    var off = 0
+    while true {
+        let written = sys.safeWrite(pr.w, &data[off..len(heredoc)], rest)
+        if written <= 0 { break }
+        rest -= written
+        if rest == 0 {
+            sys.close(pr.w)
+            return
+        }
+        off += written
+    }
+    ndelayOff(pr.w)
+
+    // Okay, pipe buffer was not big enough
+    // Note: we must not create a stray child (bastard? :) for the unsuspecting parent process.
+    // Child creates a grandchild and exits before parent execs the process which consumes
+    // heredoc (that exec happens after we return from this function)
+    var pid = fork(mut &h)
+    if pid < 0 { bb.perrorMsgAndDie("fork") }
+    if pid == 0 {
+        // child
+        disableRestoreTtyPgrpOnExit()
+        pid = fork(mut &h)
+        if pid < 0 { bb.perrorMsgAndDie("fork") }
+        if pid != 0 { sys.exitNow(0) }
+        // grandchild
+        sys.close(redir.fd)                     // read side of the pipe
+        sys.fullWrite(pr.w, &data[off..len(heredoc)], rest)      // may loop or block
+        sys.exitNow(0)
+    }
+    // parent
+    enableRestoreTtyPgrpOnExit()
+    sys.close(pr.w)
+    safeWaitpid(-1, 0)                          // wait till child has died
+}
+
+// ---------------------------------------------------------------- redirects (squirrel fds)
+
+// moved_to = n: fd was moved to n; restore back to orig_fd after redir
+// moved_to = -1: fd was opened by redirect; close orig_fd after redir
+pub type Squirrel = value record { origFd: int; movedTo: int }
+
+// What C passes as "struct squirrel **sqp":
+pub const SQ_NONE: int = 0       // NULL: we are in a forked child
+pub const SQ_EXEC: int = 1       // ERR_PTR: "exec" with redirects only, nothing to restore
+pub const SQ_LIST: int = 2       // a squirrel list
+
+fn addSquirrel(sq: mut &[]Squirrel, fd: int, avoidFd: int): bool {
+    var i = 0
+    while i < len(sq) {
+        // If we collide with an already moved fd...
+        if fd == sq[i].movedTo {
+            let moved = core.dupCloexec(sq[i].movedTo, avoidFd)
+            if moved < 0 {
+                // "echo 2>/dev/tty 10>&9999" testcase:
+                // We move fd 2 to 10, then discover we need to move fd 10
+                // (and not hit 9999) and the latter fails.
+                return false                    // fcntl failed
+            }
+            sq[i].movedTo = moved
+            return true
+        }
+        if fd == sq[i].origFd { return true }   // Example: echo Hello >/dev/null 1>&2
+        i += 1
+    }
+    // If this fd is open, we move and remember it; if it's closed, moved_to = -1
+    let moved = core.dupCloexec(fd, avoidFd)
+    if moved < 0 && sys.errno() != sys.EBADF { return false }      // fcntl failed (not because fd is closed)
+    append(mut &sq, Squirrel{origFd: fd, movedTo: moved})
+    return true
+}
+
+fn addSquirrelClosed(sq: mut &[]Squirrel, fd: int) {
+    for s in sq {
+        // If we collide with an already moved fd...
+        if fd == s.origFd {
+            // Examples: "echo 3>FILE 3>&- 3>FILE", "echo 3>&- 3>FILE"
+            // No need for last redirect to insert another "need to close 3" indicator.
+            return
+        }
+    }
+    append(mut &sq, Squirrel{origFd: fd, movedTo: -1})
+}
+
+// fd: redirect wants this fd to be used (e.g. 3>file).
+// Move all conflicting internally used fds, and remember them so that we can restore them later.
+// Returns 1 if we closed fd, 0 if not, -1 on error.
+fn saveFdOnRedirect(h: mut &core.Hs, fd: int, avoidFd0: int, sqm: int, sq: mut &[]Squirrel): int {
+    var avoidFd = avoidFd0
+    if avoidFd < 9 { avoidFd = 9 }      // the important case here is that it can be -1
+
+    if fd != 0 && fd == h.interactiveFd {       // don't trigger for G_interactive_fd == 0 (that's "not interactive" flag)
+        // Testcase: "ls -l /proc/$$/fd 255>&-" should work
+        h.interactiveFd = core.xdupCloexecAndClose(h.interactiveFd, avoidFd)
+        sg.setTtyState(h.interactiveFd, h.savedTtyPgrp, h.rootPid)
+        bb.setDieTty(h.interactiveFd, h.savedTtyPgrp, h.rootPid)
+        return 1                                // "we closed fd"
+    }
+    // Are we called from setup_redirects(squirrel==NULL) in redirect in a [v]forked child?
+    if sqm == SQ_NONE {
+        // No need to move script fds.
+        return 0
+    }
+    // If this one of script's fds?
+    if core.moveHfilesOnRedirect(mut &h, fd, avoidFd) { return 1 }     // yes. "we closed fd" (actually moved it)
+
+    // Are we called for "exec 3>FILE"? Came through redirect_and_varexp_helper(squirrel=ERR_PTR)
+    if sqm == SQ_EXEC {
+        // Don't preserve redirected fds: exec is _meant_ to change these
+        return 0
+    }
+    // Check whether it collides with any open fds (e.g. stdio), save fds as needed
+    if !addSquirrel(mut &sq, fd, avoidFd) { return -1 }        // redirect error
+    return 0                                    // "we did not close fd"
+}
+
+pub fn restoreRedirects(h: mut &core.Hs, sq: &[]Squirrel) {
+    for s in sq {
+        if s.movedTo >= 0 {
+            // We simply die on error
+            xmoveFd(s.movedTo, s.origFd)
+        } else {
+            // cmd1 9>FILE; cmd2_should_see_fd9_closed
+            sys.close(s.origFd)
+        }
+    }
+    // we compare > STDIN, not == STDIN, since hfgetc() closes fd and sets ->fd to -1 if EOF is reached.
+    // Testcase: echo 'pwd' | hush
+    if h.hfileStdin >= 0 && h.hfiles[h.hfileStdin].fd > 0 {
+        // Testcase: interactive "read r <FILE; echo $r; read r; echo $r".
+        // Redirect moves ->fd to e.g. 10, and it is not restored above (we do not restore script
+        // fds after redirects, we just use new, "moved" fds). However for stdin,
+        // show_prompt_and_get_stdin() -> read_line_input(), and read builtin, depend on fd == STDIN_FILENO.
+        xmoveFd(h.hfiles[h.hfileStdin].fd, 0)
+        h.hfiles[h.hfileStdin].fd = 0
+    }
+    // If moved, G_interactive_fd stays on new fd, not restoring it
+}
+
+fn internallyOpenedFd(h: &core.Hs, fd: int, sq: &[]Squirrel, useSq: bool): bool {
+    if fd == h.interactiveFd { return true }
+    // If this one of script's fds?
+    if core.fdInHfiles(h, fd) { return true }
+    if useSq {
+        for s in sq {
+            if fd == s.movedTo { return true }
+        }
+    }
+    return false
+}
+
+fn redirOpenMode(rdType: int): int {
+    if rdType == core.REDIRECT_OVERWRITE { return sys.O_CREAT | sys.O_TRUNC | sys.O_WRONLY }
+    if rdType == core.REDIRECT_APPEND { return sys.O_CREAT | sys.O_APPEND | sys.O_WRONLY }
+    if rdType == core.REDIRECT_IO { return sys.O_CREAT | sys.O_RDWR }
+    return sys.O_RDONLY
+}
+
+// sqm != SQ_NONE means we squirrel away copies of stdin, stdout, and stderr if they are redirected.
+// If redirection fails, return 1. This will make caller skip command execution and restore
+// already created redirect fds.
+pub fn setupRedirects(h: mut &core.Hs, prog: &core.Prog, cmd: &core.Command, sq: mut &[]Squirrel, sqm: int): int {
+    for redir in cmd.redirects {
+        if redir.rdType == core.REDIRECT_HEREDOC2 || redir.rdType == core.REDIRECT_HERESTRING {
+            // "rd_fd<<HEREDOC_EOF" and "rd_fd<<<WORD" cases
+            if saveFdOnRedirect(mut &h, redir.fd, 0, sqm, mut &sq) < 0 { return 1 }
+            // for REDIRECT_HEREDOC2, rd_filename holds _contents_ of the heredoc
+            // for REDIRECT_HERESTRING, rd_filename holds "WORD"
+            setupHeredoc(mut &h, &redir)
+            continue
+        }
+        var newfd = 0
+        if redir.dup == core.REDIRFD_TO_FILE {
+            // "rd_fd<*>file" case (<*> is <,>,>>,<>)
+            if redir.filename.isNone() {
+                // Examples: "cmd >" (no filename), "cmd > <file" (2nd redirect starts too early)
+                core.syntaxError(&h, "invalid redirect")
+                return 1
+            }
+            let mode = redirOpenMode(redir.rdType)
+            let fname = redir.filename.clone().unwrap()
+            let p = expand.expandStringToString(mut &h, &fname, core.EXP_FLAG_GLOBPROTECT_CHARS, true)
+            newfd = sys.open3(&p, mode, 0x1b6)
+            if newfd < 0 {
+                // Error message from open_or_warn can be lost if stderr has been redirected,
+                // but bash and ash both lose it as well (though zsh doesn't!)
+                bb.perrorCantOpen(&p)
+                return 1
+            }
+            if newfd == redir.fd && sqm == SQ_LIST {
+                // open() gave us precisely the fd we wanted. This means that this fd was not busy
+                // (not opened to anywhere). Remember to close it on restore:
+                addSquirrelClosed(mut &sq, newfd)
+            }
+        } else {
+            // "rd_fd>&rd_dup" or "rd_fd>&-" case
+            newfd = redir.dup
+        }
+
+        if newfd == redir.fd { continue }
+
+        // if "N>FILE": move newfd to redir->rd_fd
+        // if "N>&M": dup newfd to redir->rd_fd
+        // if "N>&-": close redir->rd_fd (newfd is REDIRFD_CLOSE)
+        let didClose = saveFdOnRedirect(mut &h, redir.fd, newfd, sqm, mut &sq)
+        if didClose < 0 { return 1 }              // error
+        if newfd == core.REDIRFD_CLOSE {
+            // "N>&-" means "close me"
+            if didClose == 0 {
+                // ^^^ optimization: saving may already have closed it. If not...
+                sys.close(redir.fd)
+            }
+            // Sometimes we do another close on restore, getting EBADF.
+            // Consider "echo 3>FILE 3>&-": first redirect remembers "need to close 3",
+            // and second redirect closes 3! Restore code then closes 3 again.
+        } else {
+            // if newfd is a script fd or saved fd, do not allow to use it
+            if internallyOpenedFd(&h, newfd, &sq, sqm == SQ_LIST) {
+                bb.errorMsg("fd#" + newfd.toStr() + " is not open")
+                return 1
+            }
+            if sys.dup2(newfd, redir.fd) < 0 {
+                // "echo >&99" testcase
+                bb.perrorMsg("dup2(" + newfd.toStr() + "," + redir.fd.toStr() + ")")
+                return 1
+            }
+            if redir.dup == core.REDIRFD_TO_FILE {
+                // "rd_fd > FILE"
+                sys.close(newfd)
+            }
+            // else: "rd_fd > rd_dup"
+        }
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------- PATH
+
+// Find a file in PATH, not necessarily executable. Name is known to not contain '/'.
+pub fn findInPath(h: mut &core.Hs, name: &str): Option[str] {
+    let pv = core.getLocalVarValue(mut &h, "PATH")
+    match pv {
+        None { return None }
+        Some(path) {
+            var p = 0
+            while true {
+                var end = p
+                while end < len(path) && path[end] != ':' { end += 1 }
+                var cand = ""
+                if end - p != 0 {
+                    cand = path[p..end].clone() + "/" + name
+                } else {
+                    // We have xxx::yyy in $PATH, it means "use current dir"
+                    cand = name.clone()
+                }
+                if sys.access(&cand, 0) == 0 { return Some(cand) }      // F_OK
+                if end >= len(path) { return None }
+                p = end + 1
+            }
+        }
+    }
+    return None
+}
+
+pub fn findExecutableInPath(h: mut &core.Hs, name: &str): Option[str] {
+    if core.indexOfByte(name, '/') >= 0 {
+        // Name with '/' is tested verbatim, with no PATH traversal:
+        // "cd /bin; type ./cat" should print "./cat is ./cat", NOT "./cat is /bin/./cat"
+        if executable.fileIsExecutable(name) { return Some(name.clone()) }
+        return None
+    }
+    match core.getLocalVarValue(mut &h, "PATH") {
+        Some(path) {
+            var w = executable.pathWalk(&path)
+            return executable.findExecutable(name, mut &w)
+        }
+        None { return None }
+    }
+}
+
+// ---------------------------------------------------------------- variable nesting
+
+fn removeNestedVars(h: mut &core.Hs) {
+    var i = 0
+    while i < len(h.vars) {
+        if h.vars[i].nestLevel <= h.varNestLevel {
+            i += 1
+            continue
+        }
+        // Unexport
+        if h.vars[i].flgExport {
+            let vs = h.vars[i].varstr.clone()
+            core.unsetenvName(mut &h, &vs)
+        }
+        // Remove from global list
+        collections.removeAt(mut &h.vars, i)
+    }
+}
+
+pub fn enterVarNestLevel(h: mut &core.Hs) {
+    h.varNestLevel += 1
+    // Try:	f() { echo -n .; f; }; f
+    // struct variable::var_nest_level is uint16_t, thus limiting recursion to < 2^16.
+    if h.varNestLevel > 0xff00 {
+        bb.errorMsgAndDie("fatal recursion (depth " + h.varNestLevel.toStr() + ")")
+    }
+}
+
+pub fn leaveVarNestLevel(h: mut &core.Hs) {
+    h.varNestLevel -= 1
+    removeNestedVars(mut &h)
+}
+
+// ---------------------------------------------------------------- functions
+
+pub fn findFunctionSlot(h: &core.Hs, name: &str): int {
+    for i in 0..len(h.funcs) {
+        if h.funcs[i].name == name { return i }
+    }
+    return -1
+}
+
+// new_function: define (or replace) a function whose body is the list starting at pi
+pub fn newFunction(h: mut &core.Hs, name: &str, body: core.Prog) {
+    let slot = findFunctionSlot(&h, name)
+    let f = core.Func{name: name.clone(), body: rc(body)}
+    if slot >= 0 {
+        h.funcs[slot] = f
+    } else {
+        append(mut &h.funcs, f)
+    }
+}
+
+pub fn unsetFunc(h: mut &core.Hs, name: &str) {
+    let slot = findFunctionSlot(&h, name)
+    if slot >= 0 { collections.removeAt(mut &h.funcs, slot) }
+}
+
+// save_and_replace_G_args / restore_G_args: $0 stays, $1.. become argv[1..]
+fn saveAndReplaceGArgs(h: mut &core.Hs, argv: &[]str): []str {
+    var na: []str = []
+    append(mut &na, h.globalArgv[0].clone())
+    for i in 1..len(argv) { append(mut &na, argv[i].clone()) }
+    return replace(mut &h.globalArgv, na)
+}
+
+fn runFunction(h: mut &core.Hs, slot: int, argv: &[]str): int {
+    let body = h.funcs[slot].body.share()
+    let sv = saveAndReplaceGArgs(mut &h, argv)
+
+    // "We are in function, ok to use return"
+    let svFlg = h.flagReturnInProgress
+    h.flagReturnInProgress = -1
+
+    // Make "local" variables properly shadow previous ones
+    enterVarNestLevel(mut &h)
+    h.funcNestLevel += 1
+
+    let rc = runList(mut &h, &body, 0)
+
+    h.funcNestLevel -= 1
+    leaveVarNestLevel(mut &h)
+
+    h.flagReturnInProgress = svFlg
+    h.returnExitcode = -1                       // invalidate stashed return value
+
+    h.globalArgv = sv
+    return rc
+}
+
+fn execFunction(h: mut &core.Hs, slot: int, argv: &[]str): never {
+    let body = h.funcs[slot].body.share()
+    var na: []str = []
+    append(mut &na, h.globalArgv[0].clone())
+    for i in 1..len(argv) { append(mut &na, argv[i].clone()) }
+    h.globalArgv = na
+    // Example when we are here: "cmd | func"
+    // func will run with saved-redirect fds open.
+
+    // "we are in a function, ok to use return"
+    h.flagReturnInProgress = -1
+    enterVarNestLevel(mut &h)
+    h.funcNestLevel += 1
+
+    let n = runList(mut &h, &body, 0)
+    bb.flushAll()
+    sys.exitNow(n)
+}
+
+fn execBuiltin(h: mut &core.Hs, id: int, argv: &[]str): never {
+    let cb = h.hooks.callBuiltin
+    let rcode = cb(mut &h, id, argv)
+    bb.flushAll()
+    sys.exitNow(rcode)
+}
+
+// execvp_or_die
+pub fn execvpOrDie(h: mut &core.Hs, argv: &[]str): never {
+    // Don't propagate SIG_IGN to the child
+    switchOffSpecialSigs(mut &h, sg.specialMask() & sg.SPECIAL_JOBSTOP_SIGS)
+    bb.flushAll()
+    // the environment: what putenv/unsetenv made of it
+    sys.clearenv()
+    for e in h.envp {
+        let eq = core.indexOfByte(e, '=')
+        if eq > 0 { sys.setenv(&e[0..eq], &e[eq + 1..]) }
+    }
+    sg.prepareForExec()
+    sys.execvp(&argv[0], argv)
+    var e = 2
+    let en = sys.errno()
+    if en == sys.EACCES { e = 126 }
+    if en == sys.ENOENT { e = 127 }
+    bb.errorMsgErrno("can't execute '" + argv[0] + "'", en)
+    sys.exitNow(e)
+}
+
+// "command -v/-V": print and exit
+fn ifCommandVvPrintAndExit(h: mut &core.Hs, optVV: byte, cmd0: &str, explanation: Option[str]) {
+    if optVV == 0 { return }
+    var cmd = cmd0.clone()
+    var expl = ""
+    match explanation {
+        Some(e) { expl = e }
+        None {
+            match findExecutableInPath(mut &h, &cmd) {
+                Some(p) {
+                    expl = p.clone()
+                    if optVV != 'V' { cmd = p }          // -v PROG prints "/path/to/PROG"
+                }
+                None {
+                    bb.errorMsg("command: " + cmd + ": not found")
+                    sys.exitNow(1)                       // PROG was not found
+                }
+            }
+        }
+    }
+    if optVV == 'V' { bb.out(cmd + " is " + expl + "\n") } else { bb.out(cmd + "\n") }
+    bb.flushAll()
+    sys.exitNow(0)
+}
+
+fn isDashOpt(s: &str): bool { return len(s) >= 2 && s[0] == '-' }
+
+// argv + from, as a new list
+pub fn subArgv(a: &[]str, from: int): []str {
+    var out: []str = []
+    for i in from..len(a) { append(mut &out, a[i].clone()) }
+    return out
+}
+
+// A NULL argv[0] makes the C code dereference NULL: the child dies of SIGSEGV
+fn crashLikeC(): never { core.crashLikeC() }
+
+// Called after fork() in run_pipe, or from builtin_exec. Never returns.
+// Don't exit() here. If you don't exec, use _exit instead.
+fn pseudoExecArgv(h: mut &core.Hs, argv0: &[]str, assignmentCnt: int, argvExpanded: Option[[]str]): never {
+    let newEnv = expand.expandAssignments(mut &h, argv0, assignmentCnt)
+    dumpCmdInXMode(mut &h, &newEnv)
+
+    if assignmentCnt >= len(argv0) {
+        // Case when we are here: ... | var=val | ...
+        // (note that we do not exit early, i.e., do not optimize out expand_assignments():
+        // think about ... | var=`sleep 1` | ...
+        exitSuccess()
+    }
+
+    let svShadowed = replace(mut &h.shadowed, None)         // "don't save, free them instead"
+    core.setVarsAndSaveOld(mut &h, &newEnv)
+    h.shadowed = svShadowed
+
+    var argv: []str = []
+    match argvExpanded {
+        Some(a) { argv = a }
+        None { argv = expand.expandStrvecToStrvec(mut &h, &subArgv(argv0, assignmentCnt)) }
+    }
+    dumpCmdInXMode(mut &h, &argv)
+    if len(argv) == 0 { crashLikeC() }
+
+    if core.indexOfByte(argv[0], '/') < 0 {
+        // Check if the command matches any functions (this goes before bltins)
+        let slot = findFunctionSlot(&h, argv[0])
+        if slot >= 0 { execFunction(mut &h, slot, &argv) }
+
+        // "command BAR": run BAR without looking it up among functions
+        // "command -v BAR": print "BAR" or "/path/to/BAR"; or exit 1
+        // "command -V BAR": print "BAR is {a function,a shell builtin,/path/to/BAR}"
+        var optVV: byte = 0
+        var ai = 0
+        var afterOpts = false
+        while !afterOpts && argv[ai] == "command" && ai + 1 < len(argv) {
+            ai += 1
+            if !isDashOpt(&argv[ai]) { continue }       // bash allows "command command command [-OPT] BAR"
+            var p = 0
+            while true {
+                p += 1
+                let ch: byte = if p < len(argv[ai]) { argv[ai][p] } else { byte(0) }
+                if ch == 0 {
+                    ai += 1
+                    if ai >= len(argv) { crashLikeC() }
+                    p = 0
+                    if !isDashOpt(&argv[ai]) {
+                        afterOpts = true
+                        break
+                    }
+                    continue                            // next arg is also -opts, process it too
+                }
+                if ch == 'v' || ch == 'V' {
+                    optVV = ch
+                    continue
+                }
+                bb.errorMsgAndDie("command: " + argv[ai] + ": invalid option")
+            }
+        }
+        if ai > 0 {
+            var na: []str = []
+            for i in ai..len(argv) { append(mut &na, argv[i].clone()) }
+            argv = na
+        }
+        if optVV != 0 && findFunctionSlot(&h, argv[0]) >= 0 {
+            ifCommandVvPrintAndExit(mut &h, optVV, &argv[0], Some("a function"))
+        }
+
+        // Check if the command matches any of the builtins. Depending on context, this might be
+        // redundant. But it's easier to waste a few CPU cycles than it is to figure out if this
+        // is one of those cases.
+        let bid = h.hooks.findBuiltin(&argv[0], false)
+        if bid >= 0 {
+            ifCommandVvPrintAndExit(mut &h, optVV, &argv[0], Some("a shell builtin"))
+            execBuiltin(mut &h, bid, &argv)
+        }
+        ifCommandVvPrintAndExit(mut &h, optVV, &argv[0], None)
+    }
+    execvpOrDie(mut &h, &argv)
+}
+
+// Called after fork() in run_pipe
+fn pseudoExec(h: mut &core.Hs, prog: &core.Prog, cmd: &core.Command, argvExpanded: Option[[]str]): never {
+    if cmd.cmdType == core.CMD_FUNCDEF {
+        // Ignore funcdefs in pipes: true | f() { cmd }
+        sys.exitNow(0)
+    }
+    if len(cmd.argv) > 0 {
+        pseudoExecArgv(mut &h, &cmd.argv, cmd.assignmentCnt, argvExpanded)
+    }
+    if cmd.group >= 0 {
+        // Cases when we are here:
+        // ( list )
+        // { list } &
+        // ... | ( list ) | ...
+        // ... | { list } | ...
+        resetTrapsToDefaults(mut &h)
+        let rcode = runList(mut &h, prog, cmd.group)
+        bb.flushAll()
+        sys.exitNow(rcode)
+    }
+    // Case when we are here: ... | >file
+    exitSuccess()
+}
+
+// ---------------------------------------------------------------- jobs
+
+// get_cmdtext: the raw (encoded) argv of the first command, joined by ' '
+fn getCmdtext(prog: &core.Prog, pipe: &core.Pipe): str {
+    if pipe.numCmds == 0 && len(pipe.cmds) == 0 { return "" }
+    let c = &prog.cmds[pipe.cmds[0]]
+    var out = ""
+    var first = true
+    for a in &c.argv {
+        if !first { out += " " }
+        out += a
+        first = false
+    }
+    return out
+}
+
+// The state of one pipe being run (what C keeps in struct pipe: pids, counts, pgrp)
+pub fn newJob(h: &core.Hs, prog: &core.Prog, pipe: &core.Pipe): core.Job {
+    var cmds: []core.JobCmd = []
+    for i in 0..pipe.numCmds { append(mut &cmds, core.JobCmd{pid: 0, exitcode: 0, text: ""}) }
+    var text = ""
+    // ->cmdtext is created only on first backgrounding
+    if h.interactiveFd != 0 || pipe.followup == core.PIPE_BG { text = getCmdtext(prog, pipe) }
+    return core.Job{jobid: 0, pgrp: -1, cmdtext: text, cmds: cmds, numCmds: pipe.numCmds, aliveCmds: 0,
+        stoppedCmds: 0, followup: pipe.followup, piInverted: pipe.piInverted}
+}
+
+pub fn emptyJob(): core.Job {
+    return core.Job{jobid: 0, pgrp: -1, cmdtext: "", cmds: [], numCmds: 0, aliveCmds: 0, stoppedCmds: 0,
+        followup: 0, piInverted: false}
+}
+
+pub fn removeJobFromTable(h: mut &core.Hs, idx: int) {
+    collections.removeAt(mut &h.jobList, idx)
+    h.lastJobid = 0
+    if len(h.jobList) > 0 { h.lastJobid = h.jobList[0].jobid }
+}
+
+pub fn deleteFinishedJob(h: mut &core.Hs, idx: int) {
+    h.goneJobid = h.jobList[idx].jobid
+    h.goneJobRcode = jobExitedOrStopped(&h, &h.jobList[idx])
+    removeJobFromTable(mut &h, idx)
+}
+
+pub fn cleanUpLastDeadJob(h: mut &core.Hs) {
+    if len(h.jobList) > 0 && h.jobList[0].aliveCmds == 0 { deleteFinishedJob(mut &h, 0) }
+}
+
+pub fn insertJobIntoTable(h: mut &core.Hs, pi: mut &core.Job) {
+    cleanUpLastDeadJob(mut &h)
+
+    // Find the end of the list, and find next job ID to use
+    var i = 0
+    for j in &h.jobList {
+        if j.jobid > i { i = j.jobid }
+    }
+    pi.jobid = i + 1
+
+    // Create a new job struct at the end
+    var cmds: []core.JobCmd = []
+    for c in &pi.cmds { append(mut &cmds, core.JobCmd{pid: c.pid, exitcode: 0, text: ""}) }
+    append(mut &h.jobList, core.Job{jobid: pi.jobid, pgrp: pi.pgrp, cmdtext: pi.cmdtext.clone(), cmds: cmds,
+        numCmds: pi.numCmds, aliveCmds: pi.aliveCmds, stoppedCmds: pi.stoppedCmds, followup: pi.followup,
+        piInverted: pi.piInverted})
+
+    if h.interactiveFd != 0 {
+        bb.out("[" + pi.jobid.toStr() + "] " + pi.cmds[0].pid.toStr() + " " + pi.cmdtext + "\n")
+    }
+    h.lastJobid = pi.jobid
+}
+
+// job_exited_or_stopped
+pub fn jobExitedOrStopped(h: &core.Hs, pi: &core.Job): int {
+    if pi.aliveCmds != pi.stoppedCmds { return -1 }
+    // All processes in fg pipe have exited or stopped
+    var rcode = 0
+    var i = pi.numCmds
+    while true {
+        i -= 1
+        if i < 0 { break }
+        rcode = pi.cmds[i].exitcode
+        // usually last process gives overall exitstatus, but with "set -o pipefail", last *failed* process does
+        if h.oOpt[core.OPT_O_PIPEFAIL] == 0 || rcode != 0 { break }
+    }
+    if pi.piInverted { rcode = if rcode == 0 { 1 } else { 0 } }
+    return rcode
+}
+
+fn padRight(s: &str, n: int): str {
+    var r = s.clone()
+    while len(r) < n { r += " " }
+    return r
+}
+
+// JOB_STATUS_FORMAT "[%u] %-22s %.40s\n"
+pub fn jobStatusLine(jobid: int, status: &str, text: &str): str {
+    var t = text.clone()
+    if len(t) > 40 { t = text[0..40].clone() }
+    return "[" + jobid.toStr() + "] " + padRight(status, 22) + " " + t + "\n"
+}
+
+// process_wait_result
+pub fn processWaitResult(h: mut &core.Hs, fg: mut &core.Job, hasFg: bool, childpid: int, status: int): int {
+    let dead = sys.wifexited(status) || sys.wifsignaled(status)
+    // Were we asked to wait for a fg pipe?
+    if hasFg {
+        var i = fg.numCmds
+        while true {
+            i -= 1
+            if i < 0 { break }
+            if fg.cmds[i].pid != childpid { continue }
+            if dead {
+                fg.cmds[i].pid = 0
+                fg.aliveCmds -= 1
+                var ex = sys.wexitstatus(status)
+                // bash prints killer signal's name for *last* process in pipe (prints just newline
+                // for SIGINT/SIGPIPE). Mimic this. Example: "sleep 5" + (^\ or kill -QUIT)
+                if sys.wifsignaled(status) {
+                    let sig = sys.wtermsig(status)
+                    // Do not print in nested contexts, example:
+                    // echo `sleep 1; sh -c 'kill -9 $$'` - prints "137", NOT "Killed 137"
+                    if h.runListLevel == 1 && i == fg.numCmds - 1 {
+                        var sname = ""
+                        if sig != sys.SIGINT && sig != sys.SIGPIPE { sname = sys.strsignal(sig) }
+                        bb.outLine(&sname)
+                    }
+                    // MIPS has 128 sigs (1..128), if sig==128, 128 + sig would result in exitcode 256 -> 0!
+                    ex = 128 | sig
+                }
+                fg.cmds[i].exitcode = ex
+            } else {
+                fg.stoppedCmds += 1
+            }
+            let rcode = jobExitedOrStopped(&h, &fg)
+            if rcode >= 0 {
+                // Note: *non-interactive* bash does not continue if all processes in fg pipe
+                // are stopped. Testcase: "cat | cat" in a script (not on command line!)
+                // and "killall -STOP cat"
+                if h.interactiveFd != 0 {
+                    if fg.aliveCmds != 0 { insertJobIntoTable(mut &h, mut &fg) }
+                    return rcode
+                }
+                if fg.aliveCmds == 0 { return rcode }
+            }
+            // There are still running processes in the fg_pipe
+            return -1
+        }
+        // It wasn't in fg_pipe, look for process in bg pipes
+    }
+
+    // We were asked to wait for bg or orphaned children
+    // No need to remember exitcode in this case
+    var ji = -1
+    var ci = -1
+    for j in 0..len(h.jobList) {
+        for c in 0..h.jobList[j].numCmds {
+            if h.jobList[j].cmds[c].pid == childpid {
+                ji = j
+                ci = c
+                break
+            }
+        }
+        if ji >= 0 { break }
+    }
+    // Happens when shell is used as init process (init=/bin/sh)
+    if ji < 0 { return -1 }                     // this wasn't a process from fg_pipe
+
+    if dead {
+        // child exited
+        var rcode = sys.wexitstatus(status)
+        if sys.wifsignaled(status) {
+            // NB: not 128 + sig, MIPS has sig 128
+            rcode = 128 | sys.wtermsig(status)
+        }
+        h.jobList[ji].cmds[ci].exitcode = rcode
+        if h.lastBgPid == h.jobList[ji].cmds[ci].pid { h.lastBgPidExitcode = rcode }
+        h.jobList[ji].cmds[ci].pid = 0
+        h.jobList[ji].aliveCmds -= 1
+        if h.jobList[ji].aliveCmds == 0 {
+            h.deadJobExitcode = jobExitedOrStopped(&h, &h.jobList[ji])
+            if h.interactiveFd != 0 {
+                bb.out(jobStatusLine(h.jobList[ji].jobid, "Done", &h.jobList[ji].cmdtext))
+                deleteFinishedJob(mut &h, ji)
+            } else {
+                // bash deletes finished jobs from job table only in interactive mode, after "jobs"
+                // cmd, or if pid of a new process matches one of the old ones (see
+                // cleanup_dead_jobs(), delete_old_job(), J_NOTIFIED in bash source).
+                // Testcase script: "(exit 3) & sleep 1; wait %1; echo $?" prints 3 in bash.
+                // We only retain one "dead" job, if it's the single job on the list.
+                // This covers most of real-world scenarios where this is useful.
+                if ji != 0 { deleteFinishedJob(mut &h, ji) }
+            }
+        }
+    } else {
+        // child stopped
+        h.jobList[ji].stoppedCmds += 1
+    }
+    return -1                                   // this wasn't a process from fg_pipe
+}
+
+// Check to see if any processes have exited -- if they have, figure out why and see if a job has completed.
+//
+// If hasFg: wait for fg's completion or stop. Return its exitcode or zero if stopped.
+//
+// Alternatively (!hasFg, waitforPid != 0): waitpid(WNOHANG), if waitfor_pid exits or stops, return
+// exitcode+1, else return <0 if waitpid errors out (e.g. ECHILD: nothing to wait for) or 0 if no
+// children changed status.
+//
+// Alternatively (!hasFg, waitforPid == 0), return <0 if waitpid errors out (e.g. ECHILD: nothing to
+// wait for) or 0 if no children changed status.
+pub fn checkjobs(h: mut &core.Hs, fg: mut &core.Job, hasFg: bool, waitforPid: int): int {
+    var attributes = sys.WUNTRACED
+    if !hasFg { attributes = attributes | sys.WNOHANG }
+    var rcode = 0
+    errnoset.clearErrno()
+    // Do we do this right?
+    // bash-3.00# sleep 20 | false
+    // <ctrl-Z pressed>
+    // [3]+  Stopped          sleep 20 | false
+    // bash-3.00# echo $?
+    // 1   <========== bg pipe is not fully done, but exitcode is already known!
+    // [hush 1.14.0: yes we do it right]
+    while true {
+        let w = sys.waitpid(-1, attributes)
+        let childpid = w.pid
+        if childpid <= 0 {
+            if childpid != 0 && sys.errno() != 10 { bb.perrorMsg("waitpid") }       // ECHILD
+            // ECHILD (no children), or 0 (no change in children status)
+            rcode = childpid
+            break
+        }
+        let status = w.status
+        rcode = processWaitResult(mut &h, mut &fg, hasFg, childpid, status)
+        if rcode >= 0 { break }                 // fg_pipe exited or stopped
+        if childpid == waitforPid {             // "wait PID"
+            rcode = sys.wexitstatus(status)
+            if sys.wifsignaled(status) { rcode = 128 | sys.wtermsig(status) }
+            // bash: "cmd & wait $!" and cmd stops: $? = 128 | stopsig
+            if sys.wifstopped(status) { rcode = 128 | sys.wstopsig(status) }
+            rcode += 1
+            break                               // "wait PID" called us, give it exitcode+1
+        }
+        if waitforPid == -1 && h.deadJobExitcode >= 0 {      // "wait -n" (wait for any one job); some job did finish
+            rcode = h.deadJobExitcode + 1
+            break
+        }
+        // This wasn't one of our processes, or fg_pipe still has running processes, do waitpid again
+    }
+    return rcode
+}
+
+// checkjobs(NULL, waitfor_pid)
+pub fn checkjobsBg(h: mut &core.Hs, waitforPid: int): int {
+    var dummy = emptyJob()
+    return checkjobs(mut &h, mut &dummy, false, waitforPid)
+}
+
+pub fn checkjobsAndFgShell(h: mut &core.Hs, fg: mut &core.Job): int {
+    let rcode = checkjobs(mut &h, mut &fg, true, 0)
+    if h.savedTtyPgrp != 0 {
+        // Job finished, move the shell to the foreground
+        let p = sys.getpgrp()                   // our process group id
+        core.tcsetpgrp(h.interactiveFd, p)
+    }
+    return rcode
+}
+
+// ---------------------------------------------------------------- run_pipe
+
+fn xpipe(): sys.Pipe {
+    match sys.pipe() {
+        Some(p) { return p }
+        None { bb.perrorMsgAndDie("can't create pipe") }
+    }
+}
+
+fn takeShadowed(h: mut &core.Hs, sv: Option[[]core.Var]): []core.Var {
+    let cur = replace(mut &h.shadowed, sv)
+    match cur {
+        Some(l) { return l }
+        None { return [] }
+    }
+}
+
+fn redirectAndVarexpHelper(h: mut &core.Hs, prog: &core.Prog, cmd: &core.Command, sq: mut &[]Squirrel, sqm: int, argvExpanded: &[]str): int {
+    // Assignments occur before redirects. Try: a=`sleep 1` sleep 2 3>/qwe/rty
+    let newEnv = expand.expandAssignments(mut &h, &cmd.argv, cmd.assignmentCnt)
+    dumpCmdInXMode(mut &h, &newEnv)
+    dumpCmdInXMode(mut &h, argvExpanded)
+    // this takes ownership of new_env[i] elements, and frees new_env:
+    core.setVarsAndSaveOld(mut &h, &newEnv)
+    return setupRedirects(mut &h, prog, cmd, mut &sq, sqm)
+}
+
+fn notInt(b: bool, rcode: int): int {
+    if b { return if rcode == 0 { 1 } else { 0 } }
+    return rcode
+}
+
+// "Assignments, but no command. Ensure redirects take effect (that is, create files). Try "a=t >file""
+fn onlyAssignments(h: mut &core.Hs, prog: &core.Prog, pipe: &core.Pipe, cmd: &core.Command): int {
+    var sq: []Squirrel = []
+    var rcode = setupRedirects(mut &h, prog, cmd, mut &sq, SQ_LIST)
+    restoreRedirects(mut &h, &sq)
+
+    // Set shell variables
+    for i in 0..cmd.assignmentCnt {
+        let p = expand.expandStringToString(mut &h, &cmd.argv[i], core.EXP_FLAG_GLOBPROTECT_CHARS, true)
+        if xMode(&h) {
+            if i == 0 { xModePrefix(mut &h) }
+            xModeAddc(mut &h, ' ')
+            var eq = 0
+            while eq < len(p) && p[eq] != '=' { eq += 1 }
+            if eq < len(p) { eq += 1 }
+            xModeAddstr(mut &h, &p[0..eq])
+            xModePrintOptionallySquoted(mut &h, &p[eq..])
+            xModeFlush(mut &h)
+        }
+        if core.setLocalVar0(mut &h, &p) != 0 {
+            // assignment to readonly var / putenv error?
+            rcode = 1
+        }
+    }
+    // Redirect error sets $? to 1. Otherwise, if evaluating assignment value set $?, retain it.
+    // Else, clear $?:
+    //  false; q=`exit 2`; echo $? - should print 2
+    //  false; x=1; echo $? - should print 0
+    // Because of the 2nd case, we can't just use G.last_exitcode.
+    if rcode == 0 { rcode = h.expandExitcode }
+    return notInt(pipe.piInverted, rcode)
+}
+
+// Start all the jobs, but don't wait for anything to finish. See checkjobs().
+//
+// Return code is normally -1, when the caller has to wait for children to finish to determine the
+// exit status of the pipe. If the pipe is a simple builtin command, however, the action is done by
+// the time run_pipe returns, and the exit code is provided as the return value.
+//
+// Returns -1 only if started some children. IOW: we have to mask out retvals of builtins etc with 0xff!
+//
+// The only case when we do not need to fork is when the pipe is single, non-backgrounded,
+// non-subshell command.
+fn runPipe(h: mut &core.Hs, prog: &core.Prog, pi: int, job: mut &core.Job): int {
+    core.updateIfs(mut &h)                      // set_G_ifs
+    let pipe = &prog.pipes[pi]
+    job.pgrp = -1
+    job.stoppedCmds = 0
+    var argvExpanded: Option[[]str] = None
+
+    var single = true
+    if pipe.numCmds != 1 || pipe.followup == core.PIPE_BG { single = false }
+    if single && prog.cmds[pipe.cmds[0]].cmdType == core.CMD_SUBSHELL { single = false }
+
+    if single {
+        job.aliveCmds = 1
+        let cmd = &prog.cmds[pipe.cmds[0]]
+        if cmd.group >= 0 {
+            if cmd.cmdType == core.CMD_FUNCDEF {
+                // "executing" func () { list }
+                // SIMPLIFICATION: C empties the command after the first run ("gutting") and puts
+                // it back when the function is redefined; here the function is defined again each time.
+                newFunction(mut &h, &cmd.argv[0], core.copyPipeList(prog, cmd.group))
+                return 0
+            }
+            // { list }
+            var rcode = 1                       // exitcode if redir failed
+            var sq: []Squirrel = []
+            if setupRedirects(mut &h, prog, cmd, mut &sq, SQ_LIST) == 0 {
+                rcode = runList(mut &h, prog, cmd.group) & 0xff
+            }
+            restoreRedirects(mut &h, &sq)
+            return notInt(pipe.piInverted, rcode)
+        }
+
+        h.executeLineno = cmd.lineno
+
+        if cmd.assignmentCnt >= len(cmd.argv) {
+            h.expandExitcode = 0
+            return onlyAssignments(mut &h, prog, pipe, cmd)
+        }
+
+        // Expand the rest into (possibly) many strings each
+        var args: []str = []
+        if cmd.cmdType == core.CMD_TEST2_SINGLEWORD_NOGLOB || cmd.cmdType == core.CMD_SINGLEWORD_NOGLOB {
+            args = expand.expandStrvecToStrvecSingleWordNoglob(mut &h, &subArgv(&cmd.argv, cmd.assignmentCnt))
+        } else {
+            args = expand.expandStrvecToStrvec(mut &h, &subArgv(&cmd.argv, cmd.assignmentCnt))
+        }
+
+        // If someone gives us an empty string: `cmd with empty output`
+        if len(args) == 0 {
+            // `false` still has to set exitcode 1
+            h.expandExitcode = h.lastExitcode
+            return onlyAssignments(mut &h, prog, pipe, cmd)
+        }
+
+        // Check if argv[0] matches any functions (this goes before bltins)
+        let slot = findFunctionSlot(&h, args[0])
+        var bid = -1
+        if slot < 0 { bid = h.hooks.findBuiltin(&args[0], false) }
+        if bid >= 0 || slot >= 0 {
+            var rcode = 0
+            var oldVars: []core.Var = []
+            let sv = replace(mut &h.shadowed, Some([]))
+            if bid >= 0 && h.hooks.builtinName(bid) == "exec" && len(args) == 1 {
+                // exec with redirects only.
+                // Variable assignments are executed, but then "forgotten":
+                //  a=`sleep 1;echo A` exec 3>&-; echo $a
+                // sleeps, but prints nothing.
+                enterVarNestLevel(mut &h)
+                var dummy: []Squirrel = []
+                rcode = redirectAndVarexpHelper(mut &h, prog, cmd, mut &dummy, SQ_EXEC, &args)
+                oldVars = takeShadowed(mut &h, sv)
+                // rcode=1 can be if redir file can't be opened
+            } else {
+                // Bump var nesting, or this will leak exported $a: a=b true; env | grep ^a=
+                enterVarNestLevel(mut &h)
+                // Collect all variables "shadowed" by helper (IOW: old vars overridden by
+                // "var1=val1 var2=val2 cmd..." syntax) into old_vars list:
+                var sq: []Squirrel = []
+                rcode = redirectAndVarexpHelper(mut &h, prog, cmd, mut &sq, SQ_LIST, &args)
+                if rcode == 0 {
+                    if slot < 0 {
+                        // Do not collect *to old_vars list* vars shadowed by e.g. "local VAR"
+                        // builtin (collect them in the previously nested list instead):
+                        // don't want them to be restored immediately after "local" completes.
+                        oldVars = takeShadowed(mut &h, sv)
+                        bb.flushAll()
+                        let cb = h.hooks.callBuiltin
+                        rcode = cb(mut &h, bid, &args) & 0xff
+                        bb.flushAll()
+                        bb.clearOutError()          // C: errors are per FILE/syscall; ours is sticky
+                    } else {
+                        rcode = runFunction(mut &h, slot, &args) & 0xff
+                        // But do collect *to old_vars list* vars shadowed within function
+                        // execution. To that end, restore this pointer _after_ function run:
+                        oldVars = takeShadowed(mut &h, sv)
+                    }
+                } else {
+                    oldVars = takeShadowed(mut &h, sv)
+                }
+                restoreRedirects(mut &h, &sq)
+            }
+            leaveVarNestLevel(mut &h)
+            core.addVars(mut &h, &oldVars)
+
+            // Try "usleep 99999999" + ^C + "echo $?" with FEATURE_SH_NOFORK=y.
+            if slot < 0 {
+                // It was builtin or nofork. if this would be a real fork/execed program, it
+                // should have died if a fatal sig was received. But OTOH, there was no separate
+                // process, the sig was sent to _shell_, not to non-existing child.
+                // Let's just handle ^C only, this one is obvious: we aren't ok with exitcode 0
+                // when ^C was pressed during builtin/nofork.
+                if sg.pendingHas(&h.watch, sys.SIGINT) { rcode = 128 | sys.SIGINT }
+            }
+            return notInt(pipe.piInverted, rcode)
+        }
+        argvExpanded = Some(args)
+    }
+
+    // NB: argv_expanded may already be created, and that might include `cmd` runs! Do not rerun
+    // it! We *must* use argv_expanded if it's non-NULL
+
+    // Going to fork a child per each pipe member
+    job.aliveCmds = 0
+    var nextInfd = 0
+
+    var cmdNo = 0
+    while cmdNo < pipe.numCmds {
+        let cmd = &prog.cmds[pipe.cmds[cmdNo]]
+        cmdNo += 1
+
+        // pipes are inserted between pairs of commands
+        var pipeRd = 0
+        var pipeWr = 1
+        if cmdNo < pipe.numCmds {
+            let pf = xpipe()
+            pipeRd = pf.r
+            pipeWr = pf.w
+        }
+
+        h.executeLineno = cmd.lineno
+        let pid = fork(mut &h)
+        job.cmds[cmdNo - 1].pid = pid
+        if pid == 0 {                           // child
+            disableRestoreTtyPgrpOnExit()
+
+            if pipe.followup == core.PIPE_BG {
+                // This disables alias expansion in . FILE &
+                // (bash does it only for (. FILE)&
+                h.interactiveFd = 0
+            }
+            h.random.clear()                    // or else $RANDOM repeats in child
+            // Every child adds itself to new process group with pgid == pid_of_first_child_in_pipe
+            if h.runListLevel == 1 && h.interactiveFd != 0 {
+                var pgrp = job.pgrp
+                if pgrp < 0 { pgrp = sys.getpid() }         // true for 1st process only
+                if sys.setpgid(0, pgrp) == 0 && pipe.followup != core.PIPE_BG && h.savedTtyPgrp != 0 {
+                    // We do it in *every* child, not just first, to avoid races
+                    core.tcsetpgrp(h.interactiveFd, pgrp)
+                }
+            }
+            if job.aliveCmds == 0 && pipe.followup == core.PIPE_BG {
+                // 1st cmd in backgrounded pipe should have its stdin /dev/null'ed
+                sys.close(0)
+                if sys.open("/dev/null", sys.O_RDONLY) != 0 {
+                    if sys.open("/", sys.O_RDONLY) < 0 { bb.perrorMsgAndDie("can't open '/'") }
+                }
+            } else {
+                xmoveFd(nextInfd, 0)
+            }
+            xmoveFd(pipeWr, 1)
+            if pipeRd > 1 { sys.close(pipeRd) }
+            // Like bash, explicit redirects override pipes, and the pipe fd (fd#1) is available
+            // for dup'ing: "cmd1 2>&1 | cmd2": fd#1 is duped to fd#2, thus stderr of cmd1 goes into pipe.
+            var dummy: []Squirrel = []
+            if setupRedirects(mut &h, prog, cmd, mut &dummy, SQ_NONE) != 0 {
+                // Happens when redir file can't be opened:
+                // $ hush -c 'echo FOO >&2 | echo BAR 3>/qwe/rty; echo BAZ'
+                // FOO
+                // hush: can't open '/qwe/rty': No such file or directory
+                // BAZ
+                // (echo BAR is not executed, it hits _exit(1) below)
+                bb.flushAll()
+                sys.exitNow(1)
+            }
+            pseudoExec(mut &h, prog, cmd, argvExpanded)
+        }
+
+        // parent or error
+        enableRestoreTtyPgrpOnExit()
+        argvExpanded = None
+        if pid < 0 {                            // fork failed
+            bb.perrorMsg("fork")
+        } else {
+            job.aliveCmds += 1
+            // Second and next children need to know pid of first one
+            if job.pgrp < 0 { job.pgrp = pid }
+        }
+
+        if cmdNo > 1 { sys.close(nextInfd) }
+        if cmdNo < pipe.numCmds { sys.close(pipeWr) }
+        // Pass read (output) pipe end to next iteration
+        nextInfd = pipeRd
+    }
+
+    if job.aliveCmds == 0 { return 1 }          // all forks failed, no children
+    return -1                                   // children started
+}
+
+// ---------------------------------------------------------------- run_list
+
+fn cmdArgv0(prog: &core.Prog, pi: int): Option[str] {
+    let p = &prog.pipes[pi]
+    if len(p.cmds) == 0 { return None }
+    let c = &prog.cmds[p.cmds[0]]
+    if len(c.argv) == 0 { return None }
+    return Some(c.argv[0].clone())
+}
+
+fn cmdArgvList(prog: &core.Prog, pi: int): []str {
+    let p = &prog.pipes[pi]
+    if len(p.cmds) == 0 { return [] }
+    var out: []str = []
+    for a in &prog.cmds[p.cmds[0]].argv { append(mut &out, a.clone()) }
+    return out
+}
+
+// NB: called by pseudo_exec, and therefore must not modify any global data until exec/_exit
+pub fn runList(h: mut &core.Hs, prog: &core.Prog, pi0: int): int {
+    var caseWord: Option[str] = None
+    var loopTop = -1
+    var forActive = false
+    var forList: []str = []
+    var forIdx = 0
+    var lastFollowup = core.PIPE_SEQ
+    var rcode = 0
+    var condCode = 0
+    var rword = core.RES_NONE
+    var lastRword = core.RES_XXXX
+
+    core.updateIfs(mut &h)                      // set_G_ifs
+
+    // Check syntax for "for"
+    var cpipe = pi0
+    while cpipe >= 0 {
+        let cp = &prog.pipes[cpipe]
+        if cp.resWord == core.RES_FOR || cp.resWord == core.RES_IN {
+            // current word is FOR or IN (BOLD in comments below)
+            if cp.next < 0 {
+                core.syntaxError(&h, "malformed for")
+                return 1
+            }
+            // "FOR v; do ..." and "for v IN a b; do..." are ok
+            if prog.pipes[cp.next].resWord != core.RES_DO {
+                // next word is not "do". It must be "in" then ("FOR v in ...")
+                if cp.resWord == core.RES_IN || prog.pipes[cp.next].resWord != core.RES_IN {
+                    // "for v IN a b; not_do..."? / "FOR v not_do_and_not_in..."?
+                    core.syntaxError(&h, "malformed for")
+                    return 1
+                }
+            }
+        }
+        cpipe = cp.next
+    }
+
+    // Past this point, all code paths should jump to ret: label in order to return
+    h.runListLevel += 1
+
+    lastFollowup = core.PIPE_SEQ
+    rcode = h.lastExitcode
+
+    // Go through list of pipes, (maybe) executing them.
+    var pi = pi0
+    var done = false
+    while pi >= 0 && !done {
+        let pp = &prog.pipes[pi]
+        var cont = false                        // C "continue"
+        var jump = 0                            // 2: dont_check_jobs_but_continue
+        var svErrexitDepth = 0
+
+        // One iteration of the C loop body: "continue" is cont = true; break, "break" is done = true; break
+        while true {
+            if h.flagSIGINT != 0 { done = true; break }
+            if h.flagReturnInProgress == 1 { done = true; break }
+
+            rword = pp.resWord
+
+            svErrexitDepth = h.errexitDepth
+            if rword == core.RES_IF || rword == core.RES_ELIF || pp.followup != core.PIPE_SEQ {
+                h.errexitDepth += 1
+            }
+            if (rword == core.RES_WHILE || rword == core.RES_UNTIL || rword == core.RES_FOR) && loopTop < 0 {
+                // start of a loop: remember where loop starts
+                loopTop = pi
+                h.depthOfLoop += 1
+            }
+            // Still in the same "if...", "then..." or "do..." branch?
+            if rword == lastRword {
+                if (rcode == 0 && lastFollowup == core.PIPE_OR) || (rcode != 0 && lastFollowup == core.PIPE_AND) {
+                    // It is "<true> || CMD" or "<false> && CMD" and we should not execute CMD
+                    lastFollowup = pp.followup
+                    jump = 2
+                    break
+                }
+            }
+            lastFollowup = pp.followup
+            if condCode != 0 {
+                if rword == core.RES_THEN {
+                    // if false; then ... fi has exitcode 0!
+                    rcode = 0
+                    h.lastExitcode = 0
+                    // "if <false> THEN cmd": skip cmd
+                    lastRword = rword
+                    cont = true
+                    break
+                }
+            } else {
+                if rword == core.RES_ELSE || (rword == core.RES_ELIF && lastRword != core.RES_ELIF) {
+                    // "if <true> then ... ELSE/ELIF cmd": skip cmd and all following ones
+                    done = true
+                    break
+                }
+                // if (rword == RES_THEN): "if <true> THEN cmd", run cmd (fall through)
+            }
+            lastRword = rword
+            if rword == core.RES_FOR {              // && pi->num_cmds - always == 1
+                if !forActive {
+                    // first loop through for
+                    h.lastExitcode = 0
+                    rcode = 0
+                    // encoded representation of "$@": SPECIAL_VAR_SYMBOL, '@' | 0x80, SPECIAL_VAR_SYMBOL
+                    var vals: []str = [strFromBytes(&[byte(3), byte(0xc0), byte(3)])]
+                    let nx = &prog.pipes[pp.next]
+                    if nx.resWord == core.RES_IN {
+                        // if no variable values after "in" we skip "for"
+                        let l = cmdArgvList(prog, pp.next)
+                        if len(l) == 0 {
+                            done = true
+                            break
+                        }
+                        vals = l
+                    }                           // else: "for var; do..." -> assume "$@" list
+                    // create list of variable values
+                    forList = expand.expandStrvecToStrvec(mut &h, &vals)
+                    forIdx = 0
+                    forActive = true
+                }
+                if forIdx >= len(forList) {
+                    // "for" loop is over, clean up
+                    forActive = false
+                    forList = []
+                    done = true
+                    break
+                }
+                // Insert next value from for_lcur
+                // note: *for_lcur already has quotes removed, $var expanded, etc
+                let vname = cmdArgv0(prog, pi).unwrap()
+                core.setLocalVarFromHalves(mut &h, &vname, &forList[forIdx])
+                forIdx += 1
+                cont = true
+                break
+            }
+            if rword == core.RES_IN || rword == core.RES_DONE {
+                // "for v IN list;..." - "in" has no cmds anyway; "done" has no cmds too
+                cont = true
+                break
+            }
+            if rword == core.RES_CASE {
+                let w0 = cmdArgv0(prog, pi).unwrap()
+                caseWord = Some(expand.expandStringToString(mut &h, &w0, core.EXP_FLAG_GLOBPROTECT_CHARS, true))
+                cont = true
+                break
+            }
+            if rword == core.RES_MATCH {
+                if caseWord.isNone() {
+                    // "case ... matched_word) ... WORD)": we executed selected branch, stop
+                    done = true
+                    break
+                }
+                // all prev words didn't match, does this one match?
+                let cw = caseWord.clone().unwrap()
+                for a in cmdArgvList(prog, pi) {
+                    let pattern = expand.expandStringToString(mut &h, &a, core.EXP_FLAG_GLOBPROTECT_CHARS, false)
+                    // TODO: which FNM_xxx flags to use?
+                    condCode = if sys.fnmatch(&pattern, &cw, 0) != 0 { 1 } else { 0 }
+                    if condCode == 0 {
+                        // match! we will execute this branch
+                        caseWord = None             // make future "word)" stop
+                        break
+                    }
+                }
+                cont = true
+                break
+            }
+            if rword == core.RES_CASE_BODY {        // inside of a case branch
+                if condCode != 0 {
+                    cont = true                     // not matched yet, skip this pipe
+                    break
+                }
+            }
+            if rword == core.RES_ESAC {
+                if caseWord.isSome() {
+                    // "case" did not match anything: still set $? (to 0)
+                    h.lastExitcode = 0
+                    rcode = 0
+                }
+            }
+
+            // Just pressing <enter> in shell should check for jobs. OTOH, in non-interactive shell
+            // this is useless and only leads to extra job checks
+            if pp.numCmds == 0 {
+                if h.interactiveFd != 0 { break }       // check_jobs_and_continue
+                cont = true
+                break
+            }
+
+            // After analyzing all keywords and conditions, we decided to execute this pipe. NB:
+            // have to do checkjobs(NULL) after run_pipe to collect any background children, even if
+            // list execution is to be stopped.
+            h.flagBreakContinue = 0
+            var job = newJob(&h, prog, pp)
+            var r = 0
+            if h.oOpt[core.OPT_O_NOEXEC] != 0 { r = 0 } else { r = runPipe(mut &h, prog, pi, mut &job) }
+            rcode = r & 0xff
+            var checkTraps = false
+            if r != -1 {
+                // We ran a builtin, function, or group. rcode is already known and we don't need
+                // to wait for anything.
+                h.lastExitcode = rcode
+                checkAndRunTraps(mut &h)
+                rcode = h.lastExitcode              // "return" in trap can change it, read back
+                // Was it "break" or "continue"?
+                if h.flagBreakContinue != 0 {
+                    let fbc = h.flagBreakContinue
+                    // We might fall into outer *loop*, don't want to break it too
+                    if loopTop >= 0 {
+                        h.depthBreakContinue -= 1
+                        if h.depthBreakContinue == 0 { h.flagBreakContinue = 0 }
+                        // else: e.g. "continue 2" should *break* once, *then* continue
+                    }                               // else: "while... do... { we are here (innermost list is not a loop!) };...done"
+                    if h.depthBreakContinue != 0 || fbc == core.BC_BREAK {
+                        checkjobsBg(mut &h, 0)
+                        done = true
+                        break
+                    }
+                    // "continue": simulate end of loop
+                    rword = core.RES_DONE
+                    cont = true
+                    break
+                }
+                if h.flagReturnInProgress == 1 {
+                    checkjobsBg(mut &h, 0)
+                    done = true
+                    break
+                }
+            } else if pp.followup == core.PIPE_BG {
+                // What does bash do with attempts to background builtins?
+                // even bash 3.2 doesn't do that well with nested bg:
+                // try "{ { sleep 10; echo DEEP; } & echo HERE; } &".
+                // I'm NOT treating inner &'s as jobs
+                if h.runListLevel == 1 { insertJobIntoTable(mut &h, mut &job) }
+                // Last command's pid goes to $!
+                h.lastBgPid = job.cmds[job.numCmds - 1].pid
+                h.lastBgPidExitcode = 0
+                // Check pi->pi_inverted? "! sleep 1 & echo $?": bash says 1. dash and ash say 0
+                rcode = 0
+                checkTraps = true
+            } else {
+                if h.runListLevel == 1 && h.interactiveFd != 0 {
+                    // Waits for completion, then fg's main shell
+                    rcode = checkjobsAndFgShell(mut &h, mut &job) & 0xff
+                } else {
+                    // This one just waits for completion
+                    rcode = checkjobs(mut &h, mut &job, true, 0) & 0xff
+                }
+                checkTraps = true
+            }
+            if checkTraps {
+                h.lastExitcode = rcode
+                checkAndRunTraps(mut &h)
+                rcode = h.lastExitcode              // "return" in trap can change it, read back
+            }
+
+            // Handle "set -e"
+            if rcode != 0 && h.oOpt[core.OPT_O_ERREXIT] != 0 {
+                if h.errexitDepth == 0 { saveHistoryRunExitTrapAndExit(mut &h, rcode) }
+            }
+            h.errexitDepth = svErrexitDepth
+
+            // Analyze how result affects subsequent commands
+            if rword == core.RES_IF || rword == core.RES_ELIF { condCode = rcode }
+            break
+        }
+        if done { break }
+        if !cont {
+            if jump != 2 { checkjobsBg(mut &h, 0) }     // check_jobs_and_continue
+            // Beware of "while false; true; do ..."!
+            if pp.next >= 0 && (prog.pipes[pp.next].resWord == core.RES_DO || prog.pipes[pp.next].resWord == core.RES_DONE) {
+                // check for RES_DONE is needed for "while ...; do \n done" case
+                if rword == core.RES_WHILE {
+                    if rcode != 0 {
+                        // "while false; do...done" - exitcode 0
+                        h.lastExitcode = 0
+                        rcode = 0
+                        break
+                    }
+                }
+                if rword == core.RES_UNTIL {
+                    if rcode == 0 { break }
+                }
+            }
+        }
+        pi = if rword == core.RES_DONE { loopTop } else { pp.next }
+    }
+
+    h.runListLevel -= 1
+    if loopTop >= 0 { h.depthOfLoop -= 1 }
+    return rcode
+}
+

@@ -1,0 +1,1820 @@
+// hush_parse: the input (in_str) and the parser of hush (shell/hush.c, "in_str support" and
+// "Parsing routines"): the words keep the C encoding (variable references between \3 bytes, \\
+// before glob characters), the parse tree is the arena of hush_core.
+
+import "../libbb/bb"
+import "../libbb/endofname" as ct
+import "../libbb/lineedit"
+import "../libbb/process_escape_sequence"
+import "../libbb/sys"
+import "./hush_core" as core
+import "./hush_signals" as sg
+import "ffi"
+
+pub const ERR_PIPE: int = -2            // ERR_PTR: a parse error was reported
+
+const FLAG_END: int = 1 << 0
+const FLAG_IF: int = 1 << 1
+const FLAG_THEN: int = 1 << 2
+const FLAG_ELIF: int = 1 << 3
+const FLAG_ELSE: int = 1 << 4
+const FLAG_FI: int = 1 << 5
+const FLAG_FOR: int = 1 << 6
+const FLAG_WHILE: int = 1 << 7
+const FLAG_UNTIL: int = 1 << 8
+const FLAG_DO: int = 1 << 9
+const FLAG_DONE: int = 1 << 10
+const FLAG_IN: int = 1 << 11
+const FLAG_MATCH: int = 1 << 14
+const FLAG_ESAC: int = 1 << 16
+const FLAG_START: int = 1 << 17
+
+const DOUBLE_CLOSE_CHAR_FLAG: int = 0x80
+
+// ---------------------------------------------------------------- in_str support
+
+// setup_prompt_string
+fn setupPromptString(h: mut &core.Hs): str {
+    let name = if h.promptmode == 0 { "PS1" } else { "PS2" }
+    match core.getLocalVarValue(mut &h, name) {
+        Some(v) { return v }
+        None { return "" }
+    }
+}
+
+// The line editor's view of the shell: HOME, PWD, PATH and the names for completion.
+fn lineeditSetup(h: mut &core.Hs) {
+    h.li.pathLookup = core.getLocalVarValueStr(mut &h, "PATH")
+    h.li.shHome = core.getLocalVarValue(mut &h, "HOME")
+    h.li.shPwd = core.getLocalVarValue(mut &h, "PWD")
+    h.li.hasShVars = true
+    let cn = h.hooks.commandNames
+    h.li.exeNames = cn(&h)
+    // The line editor waits for a key in io.poll over the inbox; SIGWINCH only redraws.
+    sg.prepareLineEdit(mut &h.watch)
+    h.li.sigMask = sg.lineEditMask(&h.watch)
+}
+
+// show_prompt_and_get_stdin (FEATURE_EDITING): reads the next input line, saves it in i.p, then
+// returns its first char (EOF at ^D).
+fn showPromptAndGetStdin(h: mut &core.Hs, i: mut &core.In): int {
+    while true {
+        var r = 0
+        var line = ""
+        h.flagSIGINT = 0
+        bb.setGotSignal(0)
+        if sg.promptPending(&h.watch) {
+            // Whoops, already got a signal, do not call read_line_input
+            bb.setGotSignal(-1)
+            r = -1
+        } else {
+            // For shell, LI_INTERRUPTIBLE is set: read_line_input will abort on either getting
+            // EINTR in poll() and bb_got_signal became != 0, or if it sees bb_got_signal != 0
+            // (IOW: if signal arrives before poll() is reached).
+            let promptStr = setupPromptString(mut &h)
+            lineeditSetup(mut &h)
+            let res = lineedit.readLineInputSt(mut &h.li, &promptStr, 1023)
+            r = res.len
+            line = res.line.clone()
+            if res.sig != 0 { sg.noteSignal(res.sig) }   // the line editor took it from the inbox
+            // read_line_input intercepts ^C, "convert" it to SIGINT
+            if r == 0 { sg.raiseSelf(sys.SIGINT) }
+        }
+        // bash prints ^C (before running a trap, if any) both on keyboard ^C and on real SIGINT
+        // (non-kbd generated).
+        if sg.pendingHas(&h.watch, sys.SIGINT) {
+            sys.writeStr(2, "^C\n")
+            h.lastExitcode = 128 | sys.SIGINT
+        }
+        let cb = h.hooks.checkAndRunTraps
+        cb(mut &h)
+        if r == 0 { continue }          // keyboard ^C? go back, read another input line
+        if r > 0 {
+            // normal input? (no ^C, no ^D, no signals)
+            let first = int(line[0])
+            i.p = line
+            i.pos = 1
+            i.hasP = true
+            return first
+        }
+        if bb.gotSignal() == 0 {
+            // r < 0: ^D/EOF/error detected (but not signal)
+            // ^D on interactive input goes to next line before exiting:
+            sys.writeStr(2, "\n")
+            i.hasP = false
+            i.peek0 = core.EOF
+            return core.EOF
+        }
+        // it was a signal: go back, read another input line
+    }
+    return core.EOF
+}
+
+// i_getch_interactive: the magic location that prints prompts and gets data back from the user
+fn iGetchInteractive(h: mut &core.Hs, i: mut &core.In): int {
+    // If it's interactive stdin, get new line.
+    if h.interactiveFd != 0 && i.file == h.hfileStdin {
+        // Returns first char (or EOF), the rest is in i.p
+        let ch = showPromptAndGetStdin(mut &h, mut &i)
+        h.promptmode = 1                   // PS2
+        return ch
+    }
+    // Not stdin: script file, sourced file, etc
+    while true {
+        let ch = core.hfgetc(mut &h, i.file)
+        if ch != 0 { return ch }
+    }
+    return core.EOF
+}
+
+fn iHasAliasBuffer(i: &core.In): bool {
+    return i.hasSaved && i.hasP && i.pos < len(i.p)
+}
+
+// enable_all_aliases
+fn enableAllAliases(h: mut &core.Hs) {
+    if h.interactiveFd != 0 {
+        for k in 0..len(h.aliases) { h.aliases[k].dontRecurse = false }
+    }
+}
+
+fn iPrependToAliasBuffer(i: mut &core.In, prepend: &str, ch: int) {
+    var c = ""
+    c.addByte(byte(ch & 255))
+    if i.hasSaved {
+        // Nested alias expansion example: alias a='b c'; alias b='echo A:'; a runs "echo A: c"
+        i.p = prepend + c + i.p[i.pos..len(i.p)]
+        i.pos = 0
+        return
+    }
+    i.savedP = i.p.clone()
+    i.savedPos = i.pos
+    i.hasSaved = true
+    i.p = prepend + c
+    i.pos = 0
+}
+
+fn iFreeAliasBuffer(h: mut &core.Hs, i: mut &core.In) {
+    if i.hasSaved {
+        // We are here if alias expansion has ended just now
+        i.p = i.savedP.clone()
+        i.pos = i.savedPos
+        i.hasSaved = false
+        enableAllAliases(mut &h)
+    }
+}
+
+// i_getch
+pub fn iGetch(h: mut &core.Hs, i: mut &core.In): int {
+    var ch = 0
+    while true {                          // again:
+        if i.hasP {
+            // string-based in_str, or line editing buffer, or alias buffer
+            if i.pos < len(i.p) {
+                ch = int(i.p[i.pos])
+                i.pos += 1
+                if ch != 0 { break }
+                ch = 0
+                // a NUL inside: treated as end like C
+                i.pos -= 1
+            }
+            if i.hasSaved {
+                iFreeAliasBuffer(mut &h, mut &i)
+                continue
+            }
+            // If string-based in_str, end-of-string is EOF
+            if i.file < 0 { return core.EOF }
+        }
+        // FILE-based in_str
+        // Use what i_peek / i_peek2 saved (if anything)
+        ch = i.peek0
+        if ch != 0 {
+            let ch2 = i.peek1
+            i.peek0 = ch2
+            if ch2 != 0 { i.peek1 = 0 }
+            break
+        }
+        ch = iGetchInteractive(mut &h, mut &i)
+        break
+    }
+    if ch == int('\n') { h.parseLineno += 1 }
+    i.lastChar = ch
+    return ch
+}
+
+// i_peek: may return NUL instead of EOF
+fn iPeek(h: mut &core.Hs, i: mut &core.In): int {
+    if i.hasP {
+        // string-based in_str, or line editing buffer, or alias buffer
+        if i.pos >= len(i.p) && i.hasSaved {
+            // corner case: "an_alias&&..." expansion will have i.p = "<alias_expansion>&",
+            // i.saved_ibuf = "&..." and at the end of it, we must not return NUL, this would
+            // logically split && into & & during parsing.
+            if i.savedPos < len(i.savedP) { return int(i.savedP[i.savedPos]) }
+            return 0
+        }
+        return if i.pos < len(i.p) { int(i.p[i.pos]) } else { 0 }
+    }
+    // Now we know it is a file-based in_str.
+    var ch = i.peek0
+    if ch == 0 {
+        // We did not read it yet, get it now
+        while true {
+            ch = core.hfgetc(mut &h, i.file)
+            if ch != 0 { break }
+        }
+        i.peek0 = ch
+    }
+    return ch
+}
+
+// i_peek2: called if i_peek() was called, and saw an ordinary char
+fn iPeek2(h: mut &core.Hs, i: mut &core.In): int {
+    if i.hasP {
+        return if i.pos + 1 < len(i.p) { int(i.p[i.pos + 1]) } else { 0 }
+    }
+    var ch = i.peek1
+    if ch == 0 {
+        while true {
+            ch = core.hfgetc(mut &h, i.file)
+            if ch != 0 { break }
+        }
+        i.peek1 = ch
+    }
+    return ch
+}
+
+fn iGetchAndEatBkslashNl(h: mut &core.Hs, input: mut &core.In): int {
+    while true {
+        let ch = iGetch(mut &h, mut &input)
+        if ch != int('\\') { return ch }
+        let ch2 = iPeek(mut &h, mut &input)
+        if ch2 != int('\n') { return ch }
+        // backslash+newline, skip it
+        iGetch(mut &h, mut &input)
+    }
+    return 0
+}
+
+fn iPeekAndEatBkslashNl(h: mut &core.Hs, input: mut &core.In): int {
+    while true {
+        let ch = iPeek(mut &h, mut &input)
+        if ch != int('\\') { return ch }
+        let ch2 = iPeek2(mut &h, mut &input)
+        if ch2 != int('\n') { return ch }
+        // backslash+newline, skip it
+        iGetch(mut &h, mut &input)
+        iGetch(mut &h, mut &input)
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------- parse context
+
+pub type PCtx = record {
+    pub listHead: int                // linked list of pipes
+    pub pipe: int                    // last pipe (being constructed right now)
+    pub command: int                 // last command in pipe (being constructed right now)
+    pub pendCmd: int                 // pending_redirect: the command and index of the redirect
+    pub pendIdx: int
+    pub word: core.OStr
+    pub isAssignment: int
+    pub ctxResW: int
+    pub oldFlag: int                 // bitmask of FLAG_xxx, for figuring out valid reserved words
+    pub stack: []PCtx                // the enclosing contexts (if/while/case...)
+}
+
+fn newCtx(): PCtx {
+    return PCtx{listHead: -1, pipe: -1, command: -1, pendCmd: -1, pendIdx: -1, word: core.newOStr(),
+        isAssignment: core.MAYBE_ASSIGNMENT, ctxResW: core.RES_NONE, oldFlag: 0, stack: []}
+}
+
+// done_command: parsing of command (member of a pipe) is completed. If it's not null, a new empty
+// command structure is added to the current pipe, and ctx.command is set to it. Returns the
+// current number of already parsed commands in the pipe.
+fn doneCommand(h: &core.Hs, prog: mut &core.Prog, ctx: mut &PCtx): int {
+    let pi = ctx.pipe
+    let command = ctx.command
+    if command >= 0 {
+        if core.isNullCmd(&prog.cmds[command]) {
+            prog.cmds[command] = core.newCommand(h.parseLineno)
+            return prog.pipes[pi].numCmds
+        }
+        prog.pipes[pi].numCmds += 1
+    }
+    // Only real trickiness here is that the uncommitted command structure is not counted in
+    // pi.numCmds.
+    append(mut &prog.cmds, core.newCommand(h.parseLineno))
+    ctx.command = len(prog.cmds) - 1
+    append(mut &prog.pipes[pi].cmds, ctx.command)
+    return prog.pipes[pi].numCmds
+}
+
+// done_pipe: parsing of a pipe is completed. Finish parsing current command via done_command().
+// Then append a new pipe with one empty command. Returns "the last command is null".
+fn donePipe(h: &core.Hs, prog: mut &core.Prog, ctx: mut &PCtx, ptype: int): bool {
+    // Close previous command
+    let oldnum = prog.pipes[ctx.pipe].numCmds
+    var numCmds = doneCommand(h, mut &prog, mut &ctx)
+    // This is true if this was a non-empty pipe, but done_command didn't add a new member to
+    // it. Usually it is a syntax error. Examples: "date | | ...", "date | ; ..."
+    let lastCmdIsNull = oldnum != 0 && numCmds == oldnum
+    prog.pipes[ctx.pipe].resWord = ctx.ctxResW
+    var noConv = true
+    if ptype == core.PIPE_BG && ctx.listHead != ctx.pipe {
+        // Necessary since && and || have precedence over &: "cmd1 && cmd2 &" must spawn both
+        // cmds, not only cmd2, in a backgrounded subshell.
+        // Is this actually this construct, all pipes end with && or ||?
+        var pi = ctx.listHead
+        var all = true
+        while pi != ctx.pipe {
+            if prog.pipes[pi].followup != core.PIPE_AND && prog.pipes[pi].followup != core.PIPE_OR {
+                all = false
+                break
+            }
+            pi = prog.pipes[pi].next
+        }
+        if all {
+            noConv = false
+            prog.pipes[pi].followup = core.PIPE_SEQ        // close pN _not_ with "&"!
+            let np = core.newPipe(mut &prog)
+            prog.pipes[np].followup = core.PIPE_BG
+            prog.pipes[np].numCmds = 1
+            var c = core.newCommand(h.parseLineno)
+            c.group = ctx.listHead
+            append(mut &prog.cmds, c)
+            append(mut &prog.pipes[np].cmds, len(prog.cmds) - 1)
+            // Replace all pipes in ctx with one newly created
+            ctx.listHead = np
+            ctx.pipe = np
+            // for cases like "cmd && &", do not be tricked by last command being null - the
+            // entire {...} & is NOT null!
+            numCmds = 1
+        }
+    }
+    if noConv { prog.pipes[ctx.pipe].followup = ptype }
+
+    // Without this check, even just <enter> on command line generates tree of three NOPs (!).
+    // Which is harmless but annoying. IOW: it is safe to do the following unconditionally.
+    let rw = ctx.ctxResW
+    let needNew = numCmds != 0 || rw == core.RES_FI || rw == core.RES_DONE || rw == core.RES_FOR || rw == core.RES_IN || rw == core.RES_ESAC
+    if needNew {
+        let newP = core.newPipe(mut &prog)
+        prog.pipes[ctx.pipe].next = newP
+        ctx.pipe = newP
+        // RES_THEN, RES_DO etc are "sticky" - they remain set for pipes inside if/while. This
+        // is used to control execution.
+        // RES_FOR and RES_IN are NOT sticky (needed to support cases where variable or value
+        // happens to match a keyword):
+        if ctx.ctxResW == core.RES_FOR || ctx.ctxResW == core.RES_IN { ctx.ctxResW = core.RES_NONE }
+        if ctx.ctxResW == core.RES_CASE { ctx.ctxResW = core.RES_CASE_IN }
+        if ctx.ctxResW == core.RES_MATCH { ctx.ctxResW = core.RES_CASE_BODY }
+        // Create the memory for command
+        ctx.command = -1
+        doneCommand(h, mut &prog, mut &ctx)
+    }
+    return lastCmdIsNull
+}
+
+// initialize_context
+fn initializeContext(h: &core.Hs, prog: mut &core.Prog, ctx: mut &PCtx) {
+    ctx.pendCmd = -1
+    ctx.pendIdx = -1
+    ctx.isAssignment = core.MAYBE_ASSIGNMENT
+    ctx.ctxResW = core.RES_NONE
+    ctx.oldFlag = 0
+    ctx.pipe = core.newPipe(mut &prog)
+    ctx.listHead = ctx.pipe
+    ctx.command = -1
+    doneCommand(h, mut &prog, mut &ctx)
+    // If very first arg is "" or '', ctx.word.data may end up NULL. Prevent this:
+    ctx.word = core.newOStrEmpty()
+}
+
+// the saved copy of a context (xmemdup), the word moved into it
+fn saveCtx(ctx: mut &PCtx): PCtx {
+    let w = replace(mut &ctx.word, core.newOStr())
+    return PCtx{listHead: ctx.listHead, pipe: ctx.pipe, command: ctx.command, pendCmd: ctx.pendCmd, pendIdx: ctx.pendIdx,
+        word: w, isAssignment: ctx.isAssignment, ctxResW: ctx.ctxResW, oldFlag: ctx.oldFlag, stack: []}
+}
+
+fn restoreCtx(ctx: mut &PCtx, old: mut &PCtx) {
+    ctx.listHead = old.listHead
+    ctx.pipe = old.pipe
+    ctx.command = old.command
+    ctx.pendCmd = old.pendCmd
+    ctx.pendIdx = old.pendIdx
+    ctx.word = replace(mut &old.word, core.newOStr())
+    ctx.isAssignment = old.isAssignment
+    ctx.ctxResW = old.ctxResW
+    ctx.oldFlag = old.oldFlag
+}
+
+// ---------------------------------------------------------------- reserved words
+
+type Reserved = value record { lit: str; res: int; assignmentFlag: int; flag: int }
+
+fn reservedList(): []Reserved {
+    return [
+        Reserved{lit: "!", res: core.RES_NONE, assignmentFlag: core.NOT_ASSIGNMENT, flag: 0},
+        Reserved{lit: "if", res: core.RES_IF, assignmentFlag: core.MAYBE_ASSIGNMENT, flag: FLAG_THEN | FLAG_START},
+        Reserved{lit: "then", res: core.RES_THEN, assignmentFlag: core.MAYBE_ASSIGNMENT, flag: FLAG_ELIF | FLAG_ELSE | FLAG_FI},
+        Reserved{lit: "elif", res: core.RES_ELIF, assignmentFlag: core.MAYBE_ASSIGNMENT, flag: FLAG_THEN},
+        Reserved{lit: "else", res: core.RES_ELSE, assignmentFlag: core.MAYBE_ASSIGNMENT, flag: FLAG_FI},
+        Reserved{lit: "fi", res: core.RES_FI, assignmentFlag: core.NOT_ASSIGNMENT, flag: FLAG_END},
+        Reserved{lit: "for", res: core.RES_FOR, assignmentFlag: core.NOT_ASSIGNMENT, flag: FLAG_IN | FLAG_DO | FLAG_START},
+        Reserved{lit: "while", res: core.RES_WHILE, assignmentFlag: core.MAYBE_ASSIGNMENT, flag: FLAG_DO | FLAG_START},
+        Reserved{lit: "until", res: core.RES_UNTIL, assignmentFlag: core.MAYBE_ASSIGNMENT, flag: FLAG_DO | FLAG_START},
+        Reserved{lit: "in", res: core.RES_IN, assignmentFlag: core.NOT_ASSIGNMENT, flag: FLAG_DO},
+        Reserved{lit: "do", res: core.RES_DO, assignmentFlag: core.MAYBE_ASSIGNMENT, flag: FLAG_DONE},
+        Reserved{lit: "done", res: core.RES_DONE, assignmentFlag: core.NOT_ASSIGNMENT, flag: FLAG_END},
+        Reserved{lit: "case", res: core.RES_CASE, assignmentFlag: core.NOT_ASSIGNMENT, flag: FLAG_MATCH | FLAG_START},
+        Reserved{lit: "esac", res: core.RES_ESAC, assignmentFlag: core.NOT_ASSIGNMENT, flag: FLAG_END}]
+}
+
+fn matchReservedWord(word: &str): Option[Reserved] {
+    let rl = reservedList()
+    for i in 0..len(rl) {
+        if rl[i].lit == word { return Some(Reserved{lit: rl[i].lit.clone(), res: rl[i].res, assignmentFlag: rl[i].assignmentFlag, flag: rl[i].flag}) }
+    }
+    return None
+}
+
+// reserved_word: Return None: not a keyword, else: keyword. If a reserved word is found and
+// processed, parse context is modified.
+fn reservedWord(h: mut &core.Hs, prog: mut &core.Prog, ctx: mut &PCtx): Option[Reserved] {
+    let word = core.oStr(&ctx.word)
+    if word == "function" {
+        prog.cmds[ctx.command].cmdType = core.CMD_FUNCTION_KWORD
+        // Return something harmless !NULL
+        return matchReservedWord("!")
+    }
+    var r = match matchReservedWord(&word) {
+        Some(x) { x }
+        None { return None }
+    }
+    if ctx.ctxResW == core.RES_MATCH && r.res != core.RES_ESAC {
+        // We are at WORD in ";; WORD" or "case .. in WORD". Here, only "esac" is a keyword. Else
+        // WORD is a case pattern, can be keyword-like: if) echo got_if;;  is allowed.
+        return None
+    }
+    if r.res == core.RES_IN && ctx.ctxResW == core.RES_CASE_IN {
+        // "case word IN ..." - IN part starts first MATCH part
+        r = Reserved{lit: "", res: core.RES_MATCH, assignmentFlag: core.NOT_ASSIGNMENT, flag: FLAG_MATCH | FLAG_ESAC}
+    } else if r.flag == 0 {                       // '!'
+        if prog.pipes[ctx.pipe].numCmds != 0 {    // bash disallows: nice | ! cat
+            core.syntaxErrorUnexpectedCh(h, int('!'))
+            ctx.ctxResW = core.RES_SNTX
+        }
+        prog.pipes[ctx.pipe].piInverted = !prog.pipes[ctx.pipe].piInverted
+        return Some(r)
+    } else if (r.flag & FLAG_START) != 0 {
+        let old = saveCtx(mut &ctx)
+        append(mut &ctx.stack, old)
+        initializeContext(h, mut &prog, mut &ctx)
+    } else if (ctx.oldFlag & (1 << r.res)) == 0 {
+        core.syntaxErrorAt(h, &word)
+        ctx.ctxResW = core.RES_SNTX
+        return Some(r)
+    } else {
+        // "{...} fi" is ok. "{...} if" is not. Example: if { echo foo; } then { echo bar; } fi
+        if prog.cmds[ctx.command].group >= 0 { donePipe(h, mut &prog, mut &ctx, core.PIPE_SEQ) }
+    }
+
+    ctx.ctxResW = r.res
+    ctx.oldFlag = r.flag
+    ctx.isAssignment = r.assignmentFlag
+
+    if (ctx.oldFlag & FLAG_END) != 0 {
+        donePipe(h, mut &prog, mut &ctx, core.PIPE_SEQ)
+        let listHead = ctx.listHead
+        var old = pop(mut &ctx.stack)
+        prog.cmds[old.command].group = listHead
+        prog.cmds[old.command].cmdType = core.CMD_NORMAL
+        restoreCtx(mut &ctx, mut &old)
+    }
+    return Some(r)
+}
+
+// ---------------------------------------------------------------- words
+
+// done_word: parsing of a word is complete. Look at it and update current command: argv, cmd_type,
+// fill in redirect name and type, check reserved-ness and assignment-ness. Normal return is 0.
+// Syntax errors print error message and return 1. Note: on return, word is reset.
+fn doneWord(h: mut &core.Hs, prog: mut &core.Prog, ctx: mut &PCtx): int {
+    let command = ctx.command
+    if ctx.word.isNullWord() { return 0 }
+
+    if ctx.pendCmd >= 0 {
+        // We do not glob in e.g. >*.tmp case. bash seems to glob here only if run as "bash", not "sh"
+        var fname = core.oStr(&ctx.word)
+        // Cater for >\file case: >\a creates file a; >\\a, >"\a", >"\\a" create file \a. Same
+        // with heredocs: for <<\H delim is H; <<\\H, <<"\H", <<"\\H" - \H
+        let pc = ctx.pendCmd
+        let pi = ctx.pendIdx
+        if prog.cmds[pc].redirects[pi].rdType == core.REDIRECT_HEREDOC {
+            fname = core.unbackslash(&fname)
+            // Is it <<"HEREDOC"?
+            if ctx.word.hasQuotedPart { prog.cmds[pc].redirects[pi].dup = prog.cmds[pc].redirects[pi].dup | core.HEREDOC_QUOTED }
+        }
+        prog.cmds[pc].redirects[pi].filename = Some(fname)
+        ctx.pendCmd = -1
+        ctx.pendIdx = -1
+        core.oResetToEmptyUnquoted(mut &ctx.word)
+        return 0
+    }
+
+    let wordStr = core.oStr(&ctx.word)
+    var keywordsDone = false
+    if prog.cmds[command].cmdType == core.CMD_TEST2_SINGLEWORD_NOGLOB && !ctx.word.hasQuotedPart && wordStr == "]]" {
+        // End test2-specific parsing rules. Allow "[[ ]] >file" etc (> is a redirect symbol again)
+        prog.cmds[command].cmdType = core.CMD_SINGLEWORD_NOGLOB
+        keywordsDone = true
+    }
+    // Is it a place where keyword can appear?
+    let firstWord = len(prog.cmds[command].argv) == 0 || prog.cmds[command].cmdType == core.CMD_FUNCDEF   // first word of command, or after FUNC() {}
+    let noRedirs = len(prog.cmds[command].redirects) == 0                                                  // no redirects yet...
+    let rw2 = ctx.ctxResW
+    let notAfter = rw2 != core.RES_FOR && rw2 != core.RES_IN && rw2 != core.RES_CASE                    // not after "for", "in" or "case"
+    if !keywordsDone && firstWord && !ctx.word.hasQuotedPart && noRedirs && notAfter {   // ""WORD never matches any keywords
+        match reservedWord(mut &h, mut &prog, mut &ctx) {
+            Some(reserved) {
+                // Case: while ...; do CMD. If we don't close the pipe _now_, immediately after
+                // "do", lineno logic sees CMD as starting at "do" - i.e., at the previous line.
+                let rr = reserved.res
+                if rr == core.RES_THEN || rr == core.RES_ELIF || rr == core.RES_ELSE || rr == core.RES_DO {
+                    donePipe(h, mut &prog, mut &ctx, core.PIPE_SEQ)
+                }
+                core.oResetToEmptyUnquoted(mut &ctx.word)
+                return if ctx.ctxResW == core.RES_SNTX { 1 } else { 0 }
+            }
+            None {}
+        }
+        if wordStr == "[[" {
+            // Inside [[ ]], parsing rules are different
+            prog.cmds[command].cmdType = core.CMD_TEST2_SINGLEWORD_NOGLOB
+        } else if wordStr == "local" || wordStr == "export" || wordStr == "readonly" {
+            // In bash, local/export/readonly are special, args are assignments and therefore
+            // expansion of them should be "one-word" expansion
+            prog.cmds[command].cmdType = core.CMD_SINGLEWORD_NOGLOB
+        }
+    }
+
+    if prog.cmds[command].group >= 0 {
+        // "{ echo foo; } echo bar" - bad
+        core.syntaxErrorAt(h, &wordStr)
+        return 1
+    }
+
+    // If this word wasn't an assignment, next ones definitely can't be assignments. Even if they
+    // look like ones.
+    if ctx.isAssignment != core.DEFINITELY_ASSIGNMENT {
+        ctx.isAssignment = core.NOT_ASSIGNMENT
+    } else {
+        // This was an assignment word, next one maybe will be too
+        prog.cmds[command].assignmentCnt += 1
+        ctx.isAssignment = core.MAYBE_ASSIGNMENT
+    }
+
+    append(mut &prog.cmds[command].argv, core.oStr(&ctx.word))
+
+    if ctx.ctxResW == core.RES_FOR {
+        if ctx.word.hasQuotedPart || ct.endofname(&wordStr, 0) != len(wordStr) {
+            // bash says just "not a valid identifier"
+            core.syntaxError(h, "bad for loop variable")
+            return 1
+        }
+        // Force FOR to have just one word (variable name). NB: basically, this makes hush see
+        // "for v in ..." syntax as if it is "for v; in ...". FOR and IN become two pipe structs
+        // in parse tree.
+        donePipe(h, mut &prog, mut &ctx, core.PIPE_SEQ)
+    }
+    // Force CASE to have just one word
+    if ctx.ctxResW == core.RES_CASE { donePipe(h, mut &prog, mut &ctx, core.PIPE_SEQ) }
+
+    core.oResetToEmptyUnquoted(mut &ctx.word)
+    return 0
+}
+
+// ---------------------------------------------------------------- redirects
+
+// parse_redir_right_fd: peek ahead in the input to find out if we have a "&n" construct, as in
+// "2>&1", that represents duplicating a file descriptor. Return: REDIRFD_CLOSE if >&- "close fd"
+// construct is seen, REDIRFD_SYNTAX_ERR if syntax error, REDIRFD_TO_FILE if no & was seen, or
+// the number found.
+fn parseRedirRightFd(h: mut &core.Hs, input: mut &core.In): int {
+    var ch = iPeek(mut &h, mut &input)
+    if ch != int('&') { return core.REDIRFD_TO_FILE }
+    ch = iGetch(mut &h, mut &input)               // get the &
+    ch = iPeek(mut &h, mut &input)
+    if ch == int('-') {
+        iGetch(mut &h, mut &input)
+        return core.REDIRFD_CLOSE
+    }
+    var d = 0
+    var ok = false
+    while core.isDigitCh(ch) {
+        d = d * 10 + (ch - 48)
+        ok = true
+        iGetch(mut &h, mut &input)
+        ch = iPeek(mut &h, mut &input)
+    }
+    if ok { return d }
+    // this is the place to catch ">&file" bashism (redirect both fd 1 and 2)
+    bb.errorMsg("ambiguous redirect")
+    return core.REDIRFD_SYNTAX_ERR
+}
+
+fn defaultFdFor(style: int): int {
+    if style == core.REDIRECT_INPUT || style == core.REDIRECT_HERESTRING || style == core.REDIRECT_HEREDOC { return 0 }
+    return 1
+}
+
+// parse_redirect: return code is 0 normal, 1 if a syntax error is detected
+fn parseRedirect(h: mut &core.Hs, prog: mut &core.Prog, ctx: mut &PCtx, fd: int, style: int, input: mut &core.In): int {
+    let command = ctx.command
+    var dupNum = core.REDIRFD_TO_FILE
+    if style != core.REDIRECT_HEREDOC && style != core.REDIRECT_HERESTRING {
+        // Check for a '>&1' type redirect
+        dupNum = parseRedirRightFd(mut &h, mut &input)
+        if dupNum == core.REDIRFD_SYNTAX_ERR { return 1 }
+        if style == core.REDIRECT_OVERWRITE && dupNum == core.REDIRFD_TO_FILE {
+            let ch = iPeekAndEatBkslashNl(mut &h, mut &input)
+            if ch == int('|') {
+                // >|FILE redirect ("clobbering" >). Since we do not support "set -o noclobber"
+                // yet, >| and > are the same for now. Just eat |.
+                iGetch(mut &h, mut &input)
+            }
+        }
+    } else if style == core.REDIRECT_HEREDOC {
+        let ch = iPeekAndEatBkslashNl(mut &h, mut &input)
+        dupNum = if ch == int('-') { 1 } else { 0 }       // HEREDOC_SKIPTABS bit is 1
+        if dupNum != 0 { iGetch(mut &h, mut &input) }          // "<<-HEREDOC"?
+    } else {                                          // REDIRECT_HERESTRING
+        dupNum = 0                                    // make sure no bits like HEREDOC_QUOTED are set
+    }
+
+    // Create a new redir_struct and append it to the list
+    append(mut &prog.cmds[command].redirects, core.Redir{rdType: style, fd: if fd == -1 { defaultFdFor(style) } else { fd },
+        dup: dupNum, filename: None})
+    if style != core.REDIRECT_HEREDOC && style != core.REDIRECT_HERESTRING && dupNum != core.REDIRFD_TO_FILE {
+        // Erik had a check here that the file descriptor in question is legit; I postpone that
+        // to "run time". A "-" representation of "close me" shows up as a -3 here
+    } else {
+        // Set ctx.pending_redirect, so we know what to do at the end of the next parsed word.
+        ctx.pendCmd = command
+        ctx.pendIdx = len(prog.cmds[command].redirects) - 1
+    }
+    return 0
+}
+
+// redirect_opt_num: a number right before the redirect symbol, or -1
+fn redirectOptNum(o: mut &core.OStr): int {
+    if !o.alloc { return -1 }
+    let s = core.oStr(&o)
+    if len(s) == 0 { return -1 }
+    var num = 0
+    for k in 0..len(s) {
+        let c = int(s[k])
+        if !core.isDigitCh(c) { return -1 }
+        num = num * 10 + (c - 48)
+        if num > 2147483647 { return -1 }
+    }
+    core.oResetToEmptyUnquoted(mut &o)
+    return num
+}
+
+// ---------------------------------------------------------------- here documents
+
+// fetch_till_str: the heredoc text up to a line equal to word, or None at EOF
+fn fetchTillStr(h: mut &core.Hs, input: mut &core.In, word: &str, heredocFlags: int): Option[str] {
+    var heredoc: []byte = []
+    var pastEOL = 0
+    var prev = 0                       // not '\'
+    var ch = 0
+    // states: 0 loop top, 1 check_heredoc_end, 2 jump_in, 3 add the char
+    var st = 2
+    while true {
+        if st == 0 {
+            ch = iGetch(mut &h, mut &input)
+            st = if ch == int('\n') || ch == core.EOF { 1 } else { 3 }
+        } else if st == 1 {
+            if (heredocFlags & core.HEREDOC_QUOTED) != 0 || prev != int('\\') {
+                // End-of-line, and not a line continuation
+                if strFromBytes(&heredoc[pastEOL..len(heredoc)]) == word {
+                    return Some(strFromBytes(&heredoc[0..pastEOL]))
+                }
+                if ch == int('\n') {
+                    // This is a new line. Remember position and backslash-escaping status.
+                    append(mut &heredoc, byte('\n'))
+                    prev = ch
+                    st = 2
+                } else {
+                    st = 3
+                }
+            } else {
+                // Backslash-line continuation in an unquoted heredoc. This does not need special
+                // handling for heredoc body (unquoted heredocs are expanded on "execution" and
+                // that would take care of this case too), but not the case of line continuation
+                // *in terminator*:  cat <<EOF  Ok1  EO\  F
+                pop(mut &heredoc)
+                prev = 0
+                st = 0
+            }
+        } else if st == 2 {
+            pastEOL = len(heredoc)
+            // Get 1st char of next line, possibly skipping leading tabs
+            while true {
+                if (heredocFlags & core.HEREDOC_QUOTED) != 0 {
+                    ch = iGetch(mut &h, mut &input)
+                } else {
+                    // see heredoc_bkslash_newline3a.tests: cat <<-EOF / <tab>\ / <tab>EOF
+                    ch = iGetchAndEatBkslashNl(mut &h, mut &input)
+                }
+                if !((heredocFlags & core.HEREDOC_SKIPTABS) != 0 && ch == int('\t')) { break }
+            }
+            // If this immediately ended the line, go back to end-of-line checks.
+            st = if ch == int('\n') { 1 } else { 3 }
+        } else {
+            if ch == core.EOF { return None }          // error
+            append(mut &heredoc, byte(ch & 255))
+            if prev == int('\\') && ch == int('\\') {
+                // Correctly handle foo\\<eol> (not a line cont.)
+                prev = 0
+            } else {
+                prev = ch
+            }
+            st = 0
+        }
+    }
+    return None
+}
+
+// ---------------------------------------------------------------- fetch_heredocs
+
+// fetch_heredocs: look at the entire parse tree for not-yet-loaded REDIRECT_HEREDOCs and load
+// them all. There should be exactly heredocCnt of them. Returns the count left, or -1 on error.
+pub fn fetchHeredocs(h: mut &core.Hs, prog: mut &core.Prog, pi0: int, heredocCnt0: int, input: mut &core.In): int {
+    var heredocCnt = heredocCnt0
+    var pi = pi0
+    while pi >= 0 && heredocCnt != 0 {
+        let ncmds = prog.pipes[pi].numCmds
+        for i in 0..ncmds {
+            let ci = prog.pipes[pi].cmds[i]
+            for ri in 0..len(prog.cmds[ci].redirects) {
+                if prog.cmds[ci].redirects[ri].rdType == core.REDIRECT_HEREDOC {
+                    prog.cmds[ci].redirects[ri].rdType = core.REDIRECT_HEREDOC2
+                    // redir.dup is (ab)used to indicate <<-
+                    match &prog.cmds[ci].redirects[ri].filename {
+                        None {
+                            // examples: "echo <<", "echo <<<", "echo <<>"
+                            core.syntaxError(&h, "missing here document terminator")
+                            return -1
+                        }
+                        Some(_) {}
+                    }
+                    let delim = match &prog.cmds[ci].redirects[ri].filename { Some(d) { d.clone() } None { "" } }
+                    match fetchTillStr(mut &h, mut &input, &delim, prog.cmds[ci].redirects[ri].dup) {
+                        Some(p) { prog.cmds[ci].redirects[ri].filename = Some(p) }
+                        None {
+                            core.syntaxError(&h, "unexpected EOF in here document")
+                            return -1
+                        }
+                    }
+                    heredocCnt -= 1
+                }
+            }
+            if prog.cmds[ci].group >= 0 {
+                heredocCnt = fetchHeredocs(mut &h, mut &prog, prog.cmds[ci].group, heredocCnt, mut &input)
+                if heredocCnt < 0 { return heredocCnt }          // error
+            }
+        }
+        pi = prog.pipes[pi].next
+    }
+    return heredocCnt
+}
+
+// ---------------------------------------------------------------- copying $(...) and `...`
+
+// strchr(set, ch) as C does it: the terminating NUL is "found" too
+pub fn inSet(set: &str, ch: int): bool {
+    if ch < 0 { return false }
+    if ch == 0 { return true }
+    return core.indexOfByte(set, byte(ch)) >= 0
+}
+
+const VAR_SUBST_OPS: str = "/%#:-=+?"
+const MINUS_PLUS_EQUAL_QUESTION: str = "-=+?"
+
+// '...'
+fn addTillSingleQuote(h: mut &core.Hs, dest: mut &core.OStr, input: mut &core.In): bool {
+    while true {
+        let ch = iGetch(mut &h, mut &input)
+        if ch == core.EOF {
+            core.syntaxErrorUntermCh(h, int('\''))
+            return false
+        }
+        if ch == int('\'') { return true }
+        core.oAddchr(mut &dest, ch)
+    }
+    return false
+}
+
+pub fn addTillSingleQuoteDquoted(h: mut &core.Hs, dest: mut &core.OStr, input: mut &core.In): bool {
+    while true {
+        let ch = iGetch(mut &h, mut &input)
+        if ch == core.EOF {
+            core.syntaxErrorUntermCh(h, int('\''))
+            return false
+        }
+        if ch == int('\'') { return true }
+        core.oAddqchr(mut &dest, ch)
+    }
+    return false
+}
+
+// "...\"...`..`...." - do we need to handle "...$(..)..." too?
+fn addTillDoubleQuote(h: mut &core.Hs, dest: mut &core.OStr, input: mut &core.In): bool {
+    while true {
+        var ch = iGetch(mut &h, mut &input)
+        if ch == core.EOF {
+            core.syntaxErrorUntermCh(h, int('"'))
+            return false
+        }
+        if ch == int('"') { return true }
+        if ch == int('\\') {                  // \x. Copy both chars.
+            core.oAddchr(mut &dest, ch)
+            ch = iGetch(mut &h, mut &input)
+        }
+        core.oAddchr(mut &dest, ch)
+        if ch == int('`') {
+            if !addTillBackquote(mut &h, mut &dest, mut &input, true) { return false }
+            core.oAddchr(mut &dest, ch)
+            continue
+        }
+    }
+    return false
+}
+
+// Process `cmd` - copy contents until "`" is seen. Complicated by \` quoting.
+pub fn addTillBackquote(h: mut &core.Hs, dest: mut &core.OStr, input: mut &core.In, inDquote: bool): bool {
+    while true {
+        var ch = iGetch(mut &h, mut &input)
+        if ch == int('`') { return true }
+        if ch == int('\\') {
+            // \x. Copy both unless it is \`, \$, \\ and maybe \"
+            ch = iGetch(mut &h, mut &input)
+            if ch != int('`') && ch != int('$') && ch != int('\\') && (!inDquote || ch != int('"')) {
+                core.oAddchr(mut &dest, int('\\'))
+            }
+        }
+        if ch == core.EOF {
+            core.syntaxErrorUntermCh(h, int('`'))
+            return false
+        }
+        core.oAddchr(mut &dest, ch)
+    }
+    return false
+}
+
+// Process $(cmd) - copy contents until ")" is seen. Complicated by quoting and nested ()s. Also
+// adapted to eat ${var%...} and $((...)) constructs. Returns the closing char, 0 on error.
+fn addTillClosingBracket(h: mut &core.Hs, dest: mut &core.OStr, input: mut &core.In, endCh0: int): int {
+    let dbl = (endCh0 & DOUBLE_CLOSE_CHAR_FLAG) != 0
+    let endChar2 = endCh0 >> 8
+    let endCh = endCh0 & (DOUBLE_CLOSE_CHAR_FLAG - 1) & 255
+    h.promptmode = 1                     // PS2
+    var ch = 0
+    while true {
+        ch = iGetch(mut &h, mut &input)
+        if ch == core.EOF {
+            core.syntaxErrorUntermCh(h, endCh)
+            return 0
+        }
+        if ch == endCh || (endChar2 != 0 && ch == endChar2) {
+            if !dbl { break }
+            // we look for closing )) of $((EXPR))
+            if iPeekAndEatBkslashNl(mut &h, mut &input) == endCh {
+                iGetch(mut &h, mut &input)       // eat second ')'
+                break
+            }
+        }
+        core.oAddchr(mut &dest, ch)
+        if ch == int('(') || ch == int('{') {
+            let ec = if ch == int('(') { int(')') } else { int('}') }
+            if addTillClosingBracket(mut &h, mut &dest, mut &input, ec) == 0 { return 0 }
+            core.oAddchr(mut &dest, ec)
+            continue
+        }
+        if ch == int('\'') {
+            if !addTillSingleQuote(mut &h, mut &dest, mut &input) { return 0 }
+            core.oAddchr(mut &dest, ch)
+            continue
+        }
+        if ch == int('"') {
+            if !addTillDoubleQuote(mut &h, mut &dest, mut &input) { return 0 }
+            core.oAddchr(mut &dest, ch)
+            continue
+        }
+        if ch == int('`') {
+            if !addTillBackquote(mut &h, mut &dest, mut &input, false) { return 0 }
+            core.oAddchr(mut &dest, ch)
+            continue
+        }
+        if ch == int('\\') {
+            // \x. Copy verbatim. Important for  \(, \)
+            ch = iGetch(mut &h, mut &input)
+            if ch == core.EOF {
+                core.syntaxErrorUntermCh(h, endCh)
+                return 0
+            }
+            core.oAddchr(mut &dest, ch)
+            continue
+        }
+    }
+    return ch
+}
+
+// ---------------------------------------------------------------- $'...'
+
+// parse_dollar_squote. Return: true for "found and parsed", false for "seen something else"
+pub fn parseDollarSquote(h: mut &core.Hs, dest: mut &core.OStr, input: mut &core.In): bool {
+    var ch = iPeekAndEatBkslashNl(mut &h, mut &input)       // first character after the $
+    if ch != int('\'') { return false }
+    dest.hasQuotedPart = true
+    let start = len(dest.data)
+    ch = iGetch(mut &h, mut &input)                           // eat '
+    while true {
+        ch = iGetch(mut &h, mut &input)
+        if ch == core.EOF {
+            core.syntaxErrorUntermCh(h, int('\''))
+            return false
+        }
+        if ch == int('\'') { break }
+        if ch == core.SPECIAL_VAR_SYMBOL {
+            // Convert raw ^C to corresponding special variable reference
+            core.oAddchr(mut &dest, core.SPECIAL_VAR_SYMBOL)
+            core.oAddchr(mut &dest, core.SPECIAL_VAR_QUOTED_SVS)
+            // will addchr() another SPECIAL_VAR_SYMBOL (see below)
+        } else if ch == int('\\') {
+            ch = iGetch(mut &h, mut &input)
+            var unrecognized = false
+            if inSet("nrbtfavx\\01234567", ch) && ch != 0 {
+                var buf = ""
+                buf.addByte(byte(ch))
+                var cnt = 2
+                if ch >= 48 && ch <= 55 {                    // \ooo
+                    while true {
+                        let c2 = iPeek(mut &h, mut &input)
+                        if c2 < 48 || c2 > 55 { break }
+                        ch = iGetch(mut &h, mut &input)
+                        buf.addByte(byte(ch))
+                        cnt -= 1
+                        if cnt == 0 { break }
+                    }
+                } else if ch == int('x') {                         // \xHH
+                    while true {
+                        let c2 = iPeek(mut &h, mut &input)
+                        if !core.isXdigitCh(c2) { break }
+                        ch = iGetch(mut &h, mut &input)
+                        buf.addByte(byte(ch))
+                        cnt -= 1
+                        if cnt == 0 { break }
+                    }
+                    if cnt == 2 {                             // \x but next char is "bad"
+                        ch = int('x')
+                        unrecognized = true
+                    }
+                }
+                if !unrecognized {
+                    ch = process_escape_sequence.processEscape(&buf, 0).ch
+                    if ch == 0 { continue }                   // bash compat: $'...\0...' emits nothing
+                }
+            } else {                                          // unrecognized "\z": encode both chars unless ' or "
+                if ch != int('\'') && ch != int('"') { unrecognized = true }
+            }
+            if unrecognized { core.oAddqchr(mut &dest, int('\\')) }
+        }
+        core.oAddqchr(mut &dest, ch)
+    }
+    if len(dest.data) == start {
+        // $'', $'\0', $'\000\x00' and the like
+        core.oAddchr(mut &dest, core.SPECIAL_VAR_SYMBOL)
+        core.oAddchr(mut &dest, core.SPECIAL_VAR_SYMBOL)
+    }
+    return true
+}
+
+// ---------------------------------------------------------------- $...
+
+fn isNameStart(ch: int): bool { return core.isAlphaCh(ch) }
+
+// parse_dollar. Return: true for OK, false for syntax error
+pub fn parseDollar(h: mut &core.Hs, dest: mut &core.OStr, input: mut &core.In, quoteMask0: int): bool {
+    var quoteMask = quoteMask0
+    var ch = iPeekAndEatBkslashNl(mut &h, mut &input)       // first character after the $
+    // 1: make_var, 2: make_one_char_var, 0: other
+    var mode = 0
+    if core.isAlphaCh(ch) || ch == int('_') {
+        mode = 1
+    } else if core.isDigitCh(ch) {
+        mode = 2
+    } else if ch == int('$') || ch == int('!') || ch == int('?') || ch == int('#') || ch == int('*') || ch == int('@') || ch == int('-') {
+        mode = 2
+    }
+    if mode == 1 {
+        ch = iGetch(mut &h, mut &input)
+        core.oAddchr(mut &dest, core.SPECIAL_VAR_SYMBOL)
+        while true {
+            core.oAddchr(mut &dest, ch | quoteMask)
+            quoteMask = 0
+            ch = iPeekAndEatBkslashNl(mut &h, mut &input)
+            if !core.isAlnumCh(ch) && ch != int('_') {
+                // End of variable name reached
+                break
+            }
+            ch = iGetch(mut &h, mut &input)
+        }
+        core.oAddchr(mut &dest, core.SPECIAL_VAR_SYMBOL)
+        return true
+    }
+    if mode == 2 {
+        ch = iGetch(mut &h, mut &input)
+        core.oAddchr(mut &dest, core.SPECIAL_VAR_SYMBOL)
+        core.oAddchr(mut &dest, ch | quoteMask)
+        core.oAddchr(mut &dest, core.SPECIAL_VAR_SYMBOL)
+        return true
+    }
+    if ch == int('{') {
+        core.oAddchr(mut &dest, core.SPECIAL_VAR_SYMBOL)
+        ch = iGetch(mut &h, mut &input)                        // eat '{'
+        ch = iGetchAndEatBkslashNl(mut &h, mut &input)         // first char after '{'
+        // It should be ${?}, or ${#var}, or even ${?+subst} - operator acting on a special
+        // variable, or the beginning of variable name.
+        if ch == core.EOF || (!inSet(core.SPECIAL_VARS_STR, ch) && !core.isAlnumCh(ch)) {
+            core.syntaxErrorUntermStr(h, "${name}")
+            return false
+        }
+        var lenSingleCh = ch
+        ch = ch | quoteMask
+        // 0: normal, 1: bad_dollar_syntax, 2: eat_until_closing, 3: done
+        var jump = 0
+        if core.isDigitCh(lenSingleCh) || (lenSingleCh == int('#') && core.isDigitCh(iPeekAndEatBkslashNl(mut &h, mut &input))) {
+            // Execution engine uses plain xatoi_positive() to interpret ${NNN} and {#NNN}, check
+            // syntax here in the parser.
+            var cnt = 9           // max 9 digits for ${NN} and 8 for {#NN}
+            while true {
+                core.oAddchr(mut &dest, ch)
+                ch = iGetchAndEatBkslashNl(mut &h, mut &input)
+                if ch == int('}') { jump = 3; break }
+                cnt -= 1
+                if cnt == 0 { jump = 1; break }
+                if lenSingleCh != int('#') && inSet(VAR_SUBST_OPS, ch) {
+                    // ${NN<op>...} is valid
+                    jump = 2
+                    break
+                }
+                if !core.isDigitCh(ch) { jump = 1; break }
+            }
+        } else {
+            while true {
+                core.oAddchr(mut &dest, ch)
+                ch = iGetch(mut &h, mut &input)
+                if ch == int('}') { jump = 3; break }
+                if !core.isAlnumCh(ch) && ch != int('_') {
+                    // handle parameter expansions
+                    if !inSet(VAR_SUBST_OPS, ch) {            // ${var<bad_char>...
+                        if lenSingleCh != int('#') || iPeek(mut &h, mut &input) != int('}') {
+                            jump = 1
+                            break
+                        }
+                        // else: it's "length of C" ${#C} op, where C is a single char special
+                        // var name, e.g. ${#!}.
+                    }
+                    jump = 2
+                    break
+                }
+                lenSingleCh = 0           // it can't be ${#C} op
+            }
+        }
+        if jump == 1 {
+            core.syntaxErrorUntermStr(h, "${name}")
+            return false
+        }
+        if jump == 2 {
+            // Eat everything until closing '}' (or ':')
+            var endCh = int('}')
+            if ch == int(':') && !inSet(MINUS_PLUS_EQUAL_QUESTION, iPeek(mut &h, mut &input)) {
+                // It's ${var:N[:M]} thing
+                endCh = int('}') * 0x100 + int(':')
+            }
+            if ch == int('/') {
+                // It's ${var/[/]pattern[/repl]} thing
+                if iPeek(mut &h, mut &input) == int('/') {          // ${var//pattern[/repl]}?
+                    iGetch(mut &h, mut &input)
+                    ch = int('\\')
+                }
+                endCh = int('}') * 0x100 + int('/')
+            }
+            core.oAddchr(mut &dest, ch)
+            // The pattern can't be empty. IOW: if the first char after "${v//" is a slash, it
+            // does not terminate the pattern - it's the first char of the pattern.
+            if iPeek(mut &h, mut &input) == int('/') { core.oAddchr(mut &dest, iGetch(mut &h, mut &input)) }
+            while true {                                          // again:
+                let lastCh = addTillClosingBracket(mut &h, mut &dest, mut &input, endCh)
+                if lastCh == 0 { return false }                   // error?
+                if (endCh & 0xff00) != 0 {
+                    // close the first block:
+                    core.oAddchr(mut &dest, core.SPECIAL_VAR_SYMBOL)
+                    // while parsing N from ${var:N[:M]} or pattern from ${var/[/]pattern[/repl]}
+                    if (endCh & 0xff) == lastCh {
+                        // got ':' or '/'- parse the rest
+                        endCh = int('}')
+                        continue
+                    }
+                    // got '}'
+                    if endCh == int('}') * 0x100 + int(':') {
+                        // it's ${var:N} - emulate :999999999
+                        core.oAddstr(mut &dest, "999999999")
+                    }                                             // else: it's ${var/[/]pattern}
+                }
+                break
+            }
+        }
+        core.oAddchr(mut &dest, core.SPECIAL_VAR_SYMBOL)
+        return true
+    }
+    if ch == int('(') {
+        ch = iGetch(mut &h, mut &input)
+        if iPeekAndEatBkslashNl(mut &h, mut &input) == int('(') {
+            ch = iGetch(mut &h, mut &input)
+            core.oAddchr(mut &dest, core.SPECIAL_VAR_SYMBOL)
+            core.oAddchr(mut &dest, quoteMask | int('+'))
+            if addTillClosingBracket(mut &h, mut &dest, mut &input, int(')') | DOUBLE_CLOSE_CHAR_FLAG) == 0 {
+                return false          // error
+            }
+            core.oAddchr(mut &dest, core.SPECIAL_VAR_SYMBOL)
+            return true
+        }
+        core.oAddchr(mut &dest, core.SPECIAL_VAR_SYMBOL)
+        core.oAddchr(mut &dest, quoteMask | int('`'))
+        if addTillClosingBracket(mut &h, mut &dest, mut &input, int(')')) == 0 { return false }     // error
+        core.oAddchr(mut &dest, core.SPECIAL_VAR_SYMBOL)
+        return true
+    }
+    core.oAddQchr(mut &dest, int('$'))
+    return true
+}
+
+// encode_string: handles everything in "..." or a heredoc: until dquoteEnd (a '"' or EOF).
+// Returns true for ok, false for error.
+pub fn encodeString(h: mut &core.Hs, dest: mut &core.OStr, input: mut &core.In, dquoteEnd: int): bool {
+    while true {
+        var ch = iGetch(mut &h, mut &input)
+        if ch == dquoteEnd {              // may be only '"' or EOF
+            return true
+        }
+        // note: can't move it above ch == dquote_end check!
+        if ch == core.EOF {
+            core.syntaxErrorUntermCh(h, int('"'))
+            return false                  // error
+        }
+        var next = 0
+        if ch != int('\n') { next = iPeek(mut &h, mut &input) }
+        if ch == int('\\') {
+            if next == core.EOF {
+                core.syntaxErrorUntermCh(h, int('"'))
+                return false              // error
+            }
+            // bash: "The backslash retains its special meaning [in "..."] only when followed by
+            // one of the following characters: $, `, ", \, or <newline>."
+            // NB: in (unquoted) heredoc, above does not apply to ", therefore we check for it by
+            // "next == dquote_end" cond.
+            if next == dquoteEnd || inSet("$`\\\n", next) {
+                ch = iGetch(mut &h, mut &input)       // eat next
+                if ch == int('\n') { continue }              // skip \<newline>
+            }                                           // else: ch remains == int('\\'), and we double it below
+            core.oAddqchr(mut &dest, ch)                // \c if c is a glob char, else just c
+            continue
+        }
+        if ch == int('$') {
+            if !parseDollar(mut &h, mut &dest, mut &input, 0x80) { return false }
+            continue
+        }
+        if ch == int('`') {
+            core.oAddchr(mut &dest, core.SPECIAL_VAR_SYMBOL)
+            core.oAddchr(mut &dest, 0x80 | int('`'))
+            if !addTillBackquote(mut &h, mut &dest, mut &input, dquoteEnd == int('"')) { return false }   // error
+            core.oAddchr(mut &dest, core.SPECIAL_VAR_SYMBOL)
+            continue
+        }
+        core.oAddQchr(mut &dest, ch)
+        if ch == core.SPECIAL_VAR_SYMBOL {
+            // Convert "^C" to corresponding special variable reference
+            core.oAddchr(mut &dest, core.SPECIAL_VAR_QUOTED_SVS)
+            core.oAddchr(mut &dest, core.SPECIAL_VAR_SYMBOL)
+        }
+    }
+    return false
+}
+
+// ---------------------------------------------------------------- aliases
+
+// end_of_alias_name: the index of the first char that is not allowed in an alias name
+pub fn endOfAliasName(name: &str): int {
+    var i = 0
+    while i < len(name) {
+        let c = int(name[i])
+        if !core.isAlnumCh(c) && c != int('%') && c != int('+') && c != int(',') && c != int('.') && c != int(':') && c != int('@') && c != int('^') && c != int('_') {
+            break      // disallowed char, stop
+        }
+        i += 1
+    }
+    return i
+}
+
+pub fn findAliasSlot(h: &core.Hs, name: &str): int {
+    for i in 0..len(h.aliases) {
+        let s = &h.aliases[i].str
+        if len(s) > len(name) && s[0..len(name)] == name && s[len(name)] == '=' { return i }
+    }
+    return -1
+}
+
+pub fn findAlias(h: &core.Hs, name: &str): int { return findAliasSlot(h, name) }
+
+// word_matches_alias: the index of the alias the word in the context is, else -1
+fn wordMatchesAlias(h: mut &core.Hs, ctx: mut &PCtx): int {
+    if ctx.ctxResW != core.RES_CASE_BODY && !ctx.word.hasQuotedPart && len(ctx.word.data) > 0 {
+        let word = core.oStr(&ctx.word)
+        let end = endOfAliasName(&word)
+        if end == len(word) {
+            let a = findAliasSlot(&h, &word)
+            if a >= 0 && !h.aliases[a].dontRecurse {
+                h.aliases[a].dontRecurse = true
+                core.oResetToEmptyUnquoted(mut &ctx.word)
+                return a
+            }
+        }
+    }
+    return -1
+}
+
+// ---------------------------------------------------------------- groups
+
+// parse_group: returns the number of heredocs not yet consumed, or -1 on error.
+fn parseGroup(h: mut &core.Hs, prog: mut &core.Prog, ctx: mut &PCtx, input: mut &core.In, ch0: int): int {
+    // ctx.word contains characters seen prior to ( or {. Typically it's empty, but for function
+    // defs, it contains function name (without '()').
+    var ch = ch0
+    let command = ctx.command
+    var skip = false
+    if (ch == int('(') || prog.cmds[command].cmdType == core.CMD_FUNCTION_KWORD) && !ctx.word.hasQuotedPart {
+        if len(ctx.word.data) > 0 {
+            if doneWord(mut &h, mut &prog, mut &ctx) != 0 { return -1 }
+        }
+        if len(prog.cmds[command].argv) == 0 {
+            skip = true                                           // (...
+        } else {
+            if len(prog.cmds[command].argv) > 1 {                 // word word ... (...
+                if ch == int('(') { core.syntaxErrorUnexpectedCh(h, int('(')) } else { core.syntaxError(h, "expected funcdef") }
+                return -1
+            }
+            if ch == int('(') {
+                // it is "word(..." or "word (..."
+                while true {
+                    ch = iGetch(mut &h, mut &input)
+                    if !(ch == int(' ') || ch == int('\t')) { break }
+                }
+                if ch != int(')') {
+                    core.syntaxErrorUnexpectedCh(h, ch)
+                    return -1
+                }
+            }
+            while true {
+                ch = iGetch(mut &h, mut &input)
+                if !(ch == int(' ') || ch == int('\t') || ch == int('\n')) { break }
+            }
+            if ch != int('{') && ch != int('(') {
+                core.syntaxErrorUnexpectedCh(h, ch)
+                return -1
+            }
+            prog.cmds[command].cmdType = core.CMD_FUNCDEF
+            skip = true
+        }
+    }
+    var endch = int('}')
+    if ch == int('(') {
+        endch = int(')')
+        if prog.cmds[command].cmdType != core.CMD_FUNCDEF { prog.cmds[command].cmdType = core.CMD_SUBSHELL }
+    } else {
+        // bash does not allow "{echo...", requires whitespace
+        ch = iPeek(mut &h, mut &input)
+        if ch != int(' ') && ch != int('\t') && ch != int('\n') && ch != int('(') {      // but "{(..." is allowed (without whitespace)
+            core.syntaxErrorUnexpectedCh(h, ch)
+            return -1
+        }
+        if ch != int('(') { ch = iGetch(mut &h, mut &input) }
+    }
+    var heredocCnt = 0
+    var pipeList = parseStream(mut &h, mut &prog, mut &input, endch, mut &heredocCnt)
+    // empty ()/{} or parse error?
+    if pipeList < 0 { return -1 }          // parse_stream already emitted error msg (also ERR_PIPE)
+    // Convert "f() (cmds)" to "f() {(cmds)}"
+    if prog.cmds[command].cmdType == core.CMD_FUNCDEF && endch == int(')') {
+        var cmd2 = core.newCommand(h.parseLineno)
+        cmd2.cmdType = core.CMD_SUBSHELL
+        cmd2.group = pipeList
+        append(mut &prog.cmds, cmd2)
+        let np = core.newPipe(mut &prog)
+        append(mut &prog.pipes[np].cmds, len(prog.cmds) - 1)
+        prog.pipes[np].numCmds = 1
+        pipeList = np
+    }
+    prog.cmds[command].group = pipeList
+    return heredocCnt
+    // command remains "open", available for possible redirects
+}
+
+// ---------------------------------------------------------------- parse_stream
+
+fn tryAlias(h: mut &core.Hs, prog: &core.Prog, ctx: mut &PCtx, input: mut &core.In, ch: int): bool {
+    if h.interactiveFd != 0 && len(prog.cmds[ctx.command].argv) == 0 {
+        let a = wordMatchesAlias(mut &h, mut &ctx)
+        if a >= 0 {
+            let s = &h.aliases[a].str
+            let eq = core.indexOfByte(s, byte('='))
+            iPrependToAliasBuffer(mut &input, &s[eq + 1..len(s)], ch)
+            return true                      // get next char (which will be from albuf)
+        }
+    }
+    return false
+}
+
+// parse_stream: scan input until EOF or end_trigger char. Returns the index of a list of pipes
+// to execute, -1 on EOF or if end_trigger character is met without anything parsed. On syntax
+// error, exits if the shell is not interactive, otherwise returns ERR_PIPE.
+pub fn parseStream(h: mut &core.Hs, prog: mut &core.Prog, input: mut &core.In, endTrigger: int, heredocCntPtr: mut &int): int {
+    var ctx = newCtx()
+    enableAllAliases(mut &h)
+    initializeContext(h, mut &prog, mut &ctx)
+    var heredocCnt = 0
+    var eof = false
+    var err = 0                             // 1: parse_error_exitcode1, 2: parse_error
+    while true {
+        var ch = iGetch(mut &h, mut &input)
+        var next = 0
+        // Handle "'" and "\" first, as they won't play nice with i_peek_and_eat_bkslash_nl()
+        var viaSvs = false
+        if ch == int('\\') {
+            ch = iGetch(mut &h, mut &input)
+            if ch == int('\n') { continue }                 // drop \<newline>, get next char
+            if ch == core.SPECIAL_VAR_SYMBOL {
+                // Convert \^C to corresponding special variable reference
+                viaSvs = true
+            } else {
+                core.oAddchr(mut &ctx.word, int('\\'))
+                if ch == core.EOF {
+                    // Testcase: eval 'echo Ok\'
+                    eof = true
+                    break
+                }
+                // Example: echo Hello \2>file we need to know that word 2 is quoted
+                ctx.word.hasQuotedPart = true
+                core.oAddchr(mut &ctx.word, ch)
+                continue                               // get next char
+            }
+        }
+        if !viaSvs {
+            if ch == core.EOF {
+                eof = true
+                break
+            }
+            if ch == int('\'') {
+                ctx.word.hasQuotedPart = true
+                ch = iGetch(mut &h, mut &input)
+                if ch == int('\'') && ctx.pendCmd < 0 {
+                    // insert_empty_quoted_str_marker:
+                    core.oAddchr(mut &ctx.word, core.SPECIAL_VAR_SYMBOL)
+                    core.oAddchr(mut &ctx.word, core.SPECIAL_VAR_SYMBOL)
+                    continue                           // get next char
+                }
+                var bad = false
+                while true {
+                    if ch == core.EOF {
+                        core.syntaxErrorUntermCh(h, int('\''))
+                        bad = true
+                        break
+                    }
+                    if ch == int('\'') { break }
+                    if ch == core.SPECIAL_VAR_SYMBOL {
+                        // Convert raw ^C to corresponding special variable reference
+                        core.oAddchr(mut &ctx.word, core.SPECIAL_VAR_SYMBOL)
+                        core.oAddchr(mut &ctx.word, core.SPECIAL_VAR_QUOTED_SVS)
+                    }
+                    core.oAddqchr(mut &ctx.word, ch)
+                    ch = iGetch(mut &h, mut &input)
+                }
+                if bad { err = 1; break }
+                continue                               // get next char
+            }
+        }
+
+        // act: 0 normal, 1 goto ordinary_char, 2 goto rbrace_skips_end_trigger, 3 goto parse_group
+        // 4 goto the second switch (viaSvs), 5 "case_SPECIAL_VAR_SYMBOL"
+        var act = 0
+        var isNl = false
+        if !viaSvs {
+            if ch == int(' ') || ch == int('\t') {
+                // Check for alias expansion (only for first word of command)
+                if tryAlias(mut &h, &prog, mut &ctx, mut &input, ch) { continue }
+                // "while ...; do<whitespace><newline> CMD" would think that CMD starts in
+                // <whitespace> - i.e., at the previous line. Need to skip whitespace up to next
+                // newline (and eat it) or not-whitespace (and do not eat it).
+                while true {
+                    next = iPeek(mut &h, mut &input)
+                    if next != int(' ') && next != int('\t') && next != int('\n') { break }       // next char is not ws
+                    ch = iGetch(mut &h, mut &input)
+                    if ch == int('\n') { isNl = true; break }
+                }
+                if !isNl {
+                    if doneWord(mut &h, mut &prog, mut &ctx) != 0 { err = 1; break }
+                    if prog.cmds[ctx.command].cmdType == core.CMD_FUNCTION_KWORD && len(prog.cmds[ctx.command].argv) > 0 {
+                        // "function WORD"
+                        act = 3
+                    } else {
+                        continue                       // get next char
+                    }
+                }
+            }
+        }
+        if !viaSvs && act == 0 {
+            if ch == int('\n') || isNl {
+                // ch_is_newline:
+                if tryAlias(mut &h, &prog, mut &ctx, mut &input, ch) { continue }
+                if doneWord(mut &h, mut &prog, mut &ctx) != 0 { err = 1; break }
+                // Is this a case when newline is simply ignored? Some examples:
+                // "CMD | <newline> CMD ..."  "case ... in <newline> PATTERN) ..."
+                if core.isNullCmd(&prog.cmds[ctx.command]) && heredocCnt == 0 {
+                    // This newline can be ignored. But... Without check #1, interactive shell
+                    // ignores even bare <newline>, and shows the continuation prompt. Without
+                    // check #2, "CMD & <newline>" is similarly mistreated.
+                    let pi = ctx.listHead
+                    if prog.pipes[pi].numCmds != 0 && prog.pipes[pi].followup != core.PIPE_BG {
+                        continue                       // ignore newline
+                    }
+                }
+                if prog.cmds[ctx.command].cmdType == core.CMD_FUNCTION_KWORD {
+                    if len(prog.cmds[ctx.command].argv) == 0 {
+                        // Testcase: sh -c $'function\n'
+                        core.syntaxError(h, "expected funcdef")
+                        err = 1
+                        break
+                    }
+                    // "function WORD"
+                    act = 3
+                } else {
+                    // Treat newline as a command separator
+                    donePipe(h, mut &prog, mut &ctx, core.PIPE_SEQ)
+                    if heredocCnt != 0 {
+                        heredocCnt = fetchHeredocs(mut &h, mut &prog, ctx.listHead, heredocCnt, mut &input)
+                        if heredocCnt != 0 { err = 1; break }
+                    }
+                    ctx.isAssignment = core.MAYBE_ASSIGNMENT
+                    next = 0
+                    ch = int(';')
+                }
+            } else {
+                next = iPeekAndEatBkslashNl(mut &h, mut &input)
+                // "{}<>&|();#" special outside of "str"; "$\"`\3" always special
+                var special = "{}<>&|();#$\"`\x03"
+                if prog.cmds[ctx.command].cmdType == core.CMD_TEST2_SINGLEWORD_NOGLOB {
+                    // In [[ ]], {}<>&|() are not special
+                    special = ";#$\"`\x03"
+                } else {
+                    // Are { and } special here?
+                    let cmd = &prog.cmds[ctx.command]
+                    var notSpecialBrace = len(cmd.argv) > 0 && cmd.cmdType != core.CMD_FUNCDEF       // WORD [WORD]{... - non-special
+                    if !ctx.word.isNullWord() { notSpecialBrace = true }                             // WORD{... ""{... - non-special
+                    if next != int(';') && next != int(')') && next != int('(') && next != int('&') && next != int('|') && !inSet(core.DEFIFS, next) {
+                        notSpecialBrace = true                                                       // {WORD - non-special
+                    }
+                    if notSpecialBrace {
+                        // They are not special, skip "{}"
+                        special = "<>&|();#$\"`\x03"
+                    }
+                }
+                if !(ch != 0 && core.indexOfByte(special, byte(ch & 255)) >= 0 && ch < 256) { act = 1 }       // ordinary char?
+            }
+        }
+        if act == 1 || (act == 0 && !viaSvs && ch == int('}')) {
+            if act == 0 {
+                // "CMD}" or "CMD }..." without semicolon or &: } is an ordinary char in this
+                // case, even inside { CMD; }.
+                if !ctx.word.isNullWord() {
+                    act = 1                                    // WORD} or ""}
+                } else if !core.isNullCmd(&prog.cmds[ctx.command]) {      // CMD }
+                    // Generally, there should be semicolon: "CMD; }" However, bash allows to
+                    // omit it if "CMD" is a group.
+                    if prog.cmds[ctx.command].group >= 0 { act = 0 } else { act = 1 }
+                } else if !core.isNullPipe(&prog.pipes[ctx.pipe]) {      // CMD | }
+                    // Can't be an end of {CMD}, skip the check
+                    act = 2
+                }
+                // else: } does terminate a group
+            }
+        }
+        if act == 1 {
+            core.oAddQchr(mut &ctx.word, ch)
+            if ctx.isAssignment == core.MAYBE_ASSIGNMENT && ch == int('=') && !ctx.word.hasQuotedPart {
+                let ws = core.oStr(&ctx.word)
+                let eq = ct.endofname(&ws, 0)
+                if eq < len(ws) && ws[eq] == '=' { ctx.isAssignment = core.DEFINITELY_ASSIGNMENT }
+            }
+            continue                                           // get next char
+        }
+        if act == 0 && !viaSvs {
+            // term_group:
+            var tg = endTrigger != 0 && endTrigger == ch
+            if tg && ch == int(';') { tg = heredocCnt == 0 && !iHasAliasBuffer(input) }      // it's ";". Can exit only if have no heredocs to consume, and alias buffer is empty
+            if tg && ch == int(')') && ctx.ctxResW == core.RES_MATCH {
+                tg = !ctx.word.hasQuotedPart && core.oStr(&ctx.word) == "esac"
+            }
+            if tg {
+                // Check for alias expansion (only for first word of command)
+                if tryAlias(mut &h, &prog, mut &ctx, mut &input, ch) { continue }
+                if doneWord(mut &h, mut &prog, mut &ctx) != 0 { err = 1; break }
+                if prog.cmds[ctx.command].cmdType == core.CMD_FUNCTION_KWORD {
+                    // Testcase: sh -c '(function)'
+                    core.syntaxError(h, "expected funcdef")
+                    err = 1
+                    break
+                }
+                if donePipe(h, mut &prog, mut &ctx, core.PIPE_SEQ) {
+                    // Testcase: sh -c 'date|;not_reached'
+                    core.syntaxErrorUntermCh(h, int('|'))
+                    err = 1
+                    break
+                }
+                ctx.isAssignment = core.MAYBE_ASSIGNMENT
+                // Do we sit outside of any if's, loops or case's?
+                if ctx.ctxResW == core.RES_NONE && ctx.oldFlag == 0 {
+                    core.oFreeAndSetNull(mut &ctx.word)
+                    if ch != int(';') && core.isNullPipe(&prog.pipes[ctx.listHead]) {
+                        // Example: bare "{ }", "()"
+                        h.lastExitcode = 2               // bash compat
+                        core.syntaxErrorUnexpectedCh(h, ch)
+                        err = 2
+                        break
+                    }
+                    heredocCntPtr = heredocCnt
+                    iFreeAliasBuffer(mut &h, mut &input)
+                    return ctx.listHead
+                }
+            }
+        }
+        if act == 0 && !viaSvs {
+            // Catch <, > before deciding whether this word is an assignment. a=1 2>z b=2: b=2 is
+            // still assignment
+            if ch == int('>') {
+                let redirFd = redirectOptNum(mut &ctx.word)
+                if doneWord(mut &h, mut &prog, mut &ctx) != 0 { err = 1; break }
+                var redirStyle = core.REDIRECT_OVERWRITE
+                if next == int('>') {
+                    redirStyle = core.REDIRECT_APPEND
+                    ch = iGetch(mut &h, mut &input)
+                }
+                if parseRedirect(mut &h, mut &prog, mut &ctx, redirFd, redirStyle, mut &input) != 0 { err = 1; break }
+                continue                                       // get next char
+            }
+            if ch == int('<') {
+                let redirFd = redirectOptNum(mut &ctx.word)
+                if doneWord(mut &h, mut &prog, mut &ctx) != 0 { err = 1; break }
+                var redirStyle = core.REDIRECT_INPUT
+                if next == int('<') {
+                    redirStyle = core.REDIRECT_HEREDOC
+                    heredocCnt += 1
+                    ch = iGetch(mut &h, mut &input)
+                    // Check for here-string (<<<)
+                    next = iPeek(mut &h, mut &input)
+                    if next == int('<') {
+                        redirStyle = core.REDIRECT_HERESTRING
+                        ch = iGetch(mut &h, mut &input)
+                        heredocCnt -= 1                        // here-strings don't use heredoc lines
+                    }
+                } else if next == int('>') {
+                    redirStyle = core.REDIRECT_IO
+                    ch = iGetch(mut &h, mut &input)
+                }
+                if parseRedirect(mut &h, mut &prog, mut &ctx, redirFd, redirStyle, mut &input) != 0 { err = 1; break }
+                continue                                       // get next char
+            }
+            if ch == int('#') && ctx.word.isNullWord() {
+                // skip "#COMMENT"
+                var gotEof = false
+                while true {
+                    ch = iPeek(mut &h, mut &input)
+                    if ch == int('\n') { break }
+                    ch = iGetch(mut &h, mut &input)
+                    if ch == core.EOF { gotEof = true; break }
+                }
+                if gotEof { eof = true; break }
+                continue                                       // get next char
+            }
+        }
+        // rbrace_skips_end_trigger:
+        if !viaSvs && act != 3 && ctx.isAssignment == core.MAYBE_ASSIGNMENT && ctx.pendCmd < 0 {
+            // ch is a special char and thus this word cannot be an assignment
+            ctx.isAssignment = core.NOT_ASSIGNMENT
+        }
+
+        // the second switch
+        var n = 0
+        if viaSvs || ch == core.SPECIAL_VAR_SYMBOL {
+            // Convert raw ^C to corresponding special variable reference
+            core.oAddchr(mut &ctx.word, core.SPECIAL_VAR_SYMBOL)
+            core.oAddchr(mut &ctx.word, core.SPECIAL_VAR_QUOTED_SVS)
+            core.oAddchr(mut &ctx.word, ch)
+            continue
+        }
+        if act == 3 {
+            // "function WORD" -> parse_group
+            n = parseGroup(mut &h, mut &prog, mut &ctx, mut &input, ch)
+            if n < 0 { err = 1; break }
+            heredocCnt += n
+            ctx.isAssignment = core.MAYBE_ASSIGNMENT
+            continue
+        }
+        if ch == int('#') {
+            // non-comment #: "echo a#b" etc
+            core.oAddchr(mut &ctx.word, ch)
+            continue
+        }
+        if ch == int('$') {
+            if next == int('\'') && parseDollarSquote(mut &h, mut &ctx.word, mut &input) { continue }       // ate $'...', get next char
+            if !parseDollar(mut &h, mut &ctx.word, mut &input, 0) { err = 1; break }
+            continue
+        }
+        if ch == int('"') {
+            ctx.word.hasQuotedPart = true
+            if next == int('"') && ctx.pendCmd < 0 {
+                ch = iGetch(mut &h, mut &input)                // eat second "
+                core.oAddchr(mut &ctx.word, core.SPECIAL_VAR_SYMBOL)
+                core.oAddchr(mut &ctx.word, core.SPECIAL_VAR_SYMBOL)
+                continue
+            }
+            if ctx.isAssignment == core.NOT_ASSIGNMENT { ctx.word.expflags = ctx.word.expflags | core.EXP_FLAG_GLOBPROTECT_CHARS }
+            if !encodeString(mut &h, mut &ctx.word, mut &input, int('"')) { err = 1; break }
+            ctx.word.expflags = ctx.word.expflags & ~core.EXP_FLAG_GLOBPROTECT_CHARS
+            continue
+        }
+        if ch == int('`') {
+            core.oAddchr(mut &ctx.word, core.SPECIAL_VAR_SYMBOL)
+            core.oAddchr(mut &ctx.word, int('`'))
+            if !addTillBackquote(mut &h, mut &ctx.word, mut &input, false) { err = 1; break }
+            core.oAddchr(mut &ctx.word, core.SPECIAL_VAR_SYMBOL)
+            continue
+        }
+        if ch == int(';') {
+            if tryAlias(mut &h, &prog, mut &ctx, mut &input, ch) { continue }
+            if doneWord(mut &h, mut &prog, mut &ctx) != 0 { err = 1; break }
+            if prog.cmds[ctx.command].cmdType == core.CMD_FUNCTION_KWORD {
+                // Testcase: sh -c '{ function; }'; sh -c '{ function f; }'
+                core.syntaxError(h, "expected funcdef")
+                err = 1
+                break
+            }
+            donePipe(h, mut &prog, mut &ctx, core.PIPE_SEQ)
+            if ctx.ctxResW == core.RES_CASE_BODY && next == int(';') {         // and next char is ';' too?
+                ch = iGetch(mut &h, mut &input)
+                ctx.ctxResW = core.RES_MATCH                              // "we are in PATTERN)"
+            }
+            ctx.isAssignment = core.MAYBE_ASSIGNMENT
+            continue
+        }
+        if ch == int('&') {
+            if tryAlias(mut &h, &prog, mut &ctx, mut &input, ch) { continue }
+            if doneWord(mut &h, mut &prog, mut &ctx) != 0 { err = 1; break }
+            if prog.pipes[ctx.pipe].numCmds == 0 && core.isNullCmd(&prog.cmds[ctx.command]) {
+                // Testcase: sh -c '&& date'   sh -c '&'
+                core.syntaxErrorUnexpectedStr(h, if next != int('&') { "&" } else { "&&" })
+                err = 1
+                break
+            }
+            if next == int('&') {
+                ch = iGetch(mut &h, mut &input)
+                if donePipe(h, mut &prog, mut &ctx, core.PIPE_AND) {
+                    // Testcase: sh -c 'date | && date'
+                    core.syntaxErrorUntermCh(h, int('|'))
+                    err = 1
+                    break
+                }
+            } else {
+                if donePipe(h, mut &prog, mut &ctx, core.PIPE_BG) {
+                    // Testcase: sh -c 'date | &'
+                    core.syntaxErrorUntermCh(h, int('|'))
+                    err = 1
+                    break
+                }
+            }
+            ctx.isAssignment = core.MAYBE_ASSIGNMENT
+            continue
+        }
+        if ch == int('|') {
+            if ctx.ctxResW == core.RES_MATCH {
+                if doneWord(mut &h, mut &prog, mut &ctx) != 0 { err = 1; break }
+                continue                                      // get next char
+            }
+            if tryAlias(mut &h, &prog, mut &ctx, mut &input, ch) { continue }
+            if doneWord(mut &h, mut &prog, mut &ctx) != 0 { err = 1; break }
+            if next == int('|') {                                  // ||
+                ch = iGetch(mut &h, mut &input)
+                if prog.pipes[ctx.pipe].numCmds == 0 && core.isNullCmd(&prog.cmds[ctx.command]) {
+                    // Testcase: sh -c '|| date'
+                    core.syntaxErrorUnexpectedStr(h, "||")
+                    err = 1
+                    break
+                }
+                if donePipe(h, mut &prog, mut &ctx, core.PIPE_OR) {
+                    // Testcase: sh -c 'date | || date'
+                    core.syntaxErrorUntermCh(h, int('|'))
+                    err = 1
+                    break
+                }
+            } else {
+                if core.isNullCmd(&prog.cmds[ctx.command]) {
+                    // Testcase: sh -c '| cat'   sh -c 'date | | cat'
+                    core.syntaxErrorUnexpectedCh(h, int('|'))
+                    err = 1
+                    break
+                }
+                doneCommand(h, mut &prog, mut &ctx)
+            }
+            ctx.isAssignment = core.MAYBE_ASSIGNMENT
+            continue
+        }
+        if ch == int('(') || ch == int('{') {
+            if ch == int('(') && ctx.ctxResW == core.RES_MATCH && len(prog.cmds[ctx.command].argv) == 0 && ctx.word.isNullWord() {
+                // "case... in (PATTERNS)..."?
+                continue                                      // skip '(', get next char
+            }
+            // Try to parse as { CMDS; } or (CMDS)
+            n = parseGroup(mut &h, mut &prog, mut &ctx, mut &input, ch)
+            if n < 0 { err = 1; break }
+            heredocCnt += n
+            ctx.isAssignment = core.MAYBE_ASSIGNMENT
+            continue
+        }
+        if ch == int(')') && ctx.ctxResW == core.RES_MATCH {
+            if doneWord(mut &h, mut &prog, mut &ctx) != 0 { err = 1; break }
+            donePipe(h, mut &prog, mut &ctx, core.PIPE_SEQ)
+            ctx.isAssignment = core.MAYBE_ASSIGNMENT
+            continue
+        }
+        // default: all other chars should not ever reach this...
+        h.lastExitcode = 2
+        core.syntaxErrorUnexpectedCh(h, ch)
+        err = 2
+        break
+    }
+    if err == 0 && eof {
+        // Reached EOF
+        if heredocCnt != 0 {
+            core.syntaxErrorUntermStr(h, "here document")
+            err = 1
+        } else if endTrigger == int(')') {
+            core.syntaxErrorUntermCh(h, int('('))
+            err = 1
+        } else if endTrigger == int('}') {
+            core.syntaxErrorUntermCh(h, int('{'))
+            err = 1
+        } else if doneWord(mut &h, mut &prog, mut &ctx) != 0 {
+            err = 1
+        } else if prog.cmds[ctx.command].cmdType == core.CMD_FUNCTION_KWORD {
+            // Testcase: sh -c 'function'; sh -c 'function f'
+            core.syntaxError(h, "expected funcdef")
+            err = 1
+        } else {
+            core.oFreeAndSetNull(mut &ctx.word)
+            if donePipe(h, mut &prog, mut &ctx, core.PIPE_SEQ) {
+                // Testcase: sh -c 'date |'
+                core.syntaxErrorUntermCh(h, int('|'))
+                err = 1
+            } else if ctx.ctxResW != core.RES_NONE || ctx.oldFlag != 0 {
+                // Do we sit inside of any if's, loops or case's?
+                core.syntaxErrorUntermStr(h, "compound statement")
+                err = 1
+            } else {
+                var pi = ctx.listHead
+                // If we got nothing...
+                if prog.pipes[pi].numCmds == 0 && prog.pipes[pi].resWord == core.RES_NONE { pi = -1 }
+                iFreeAliasBuffer(mut &h, mut &input)
+                return pi
+            }
+        }
+    }
+    // parse_error_exitcode1 / parse_error
+    if err == 1 { h.lastExitcode = 1 }
+    iFreeAliasBuffer(mut &h, mut &input)
+    return ERR_PIPE
+}

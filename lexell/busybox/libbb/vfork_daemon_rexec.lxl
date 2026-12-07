@@ -1,0 +1,148 @@
+// vfork_daemon_rexec: spawn and its waiting helpers (libbb/vfork_daemon_rexec.c
+// and libbb/xfuncs.c: spawn, xspawn, spawn_and_wait, safe_waitpid,
+// wait_any_nohang, wait4pid). BusyBox's spawn is vfork+exec and learns of a
+// failed exec through shared memory; here a close-on-exec pipe carries the
+// child's errno to the parent. No applet is run in-process (FEATURE_PREFER_APPLETS
+// is off in defconfig).
+
+import "./bb"
+import "./sys"
+import "proc"
+
+var SPAWN_ERRNO: int = 0
+
+// The errno of the last failed spawn (C leaves it in errno).
+pub fn spawnErrno(): int { return SPAWN_ERRNO }
+
+// spawn: fork + execvp of argv[0] (searching PATH); the pid, or -1 with
+// spawnErrno() set when the fork or the exec failed.
+pub fn spawn(argv: &[str]): int {
+    bb.flushAll()
+    let pp = sys.pipe()
+    if pp.isNone() {
+        SPAWN_ERRNO = sys.errno()
+        return -1
+    }
+    let p = pp.unwrap()
+    sys.fcntl(p.r, 2, 1)         // F_SETFD, FD_CLOEXEC
+    sys.fcntl(p.w, 2, 1)
+    let pid = sys.fork()
+    if pid < 0 {
+        SPAWN_ERRNO = sys.errno()
+        sys.close(p.r)
+        sys.close(p.w)
+        return pid
+    }
+    if pid == 0 {                // child
+        proc.afterFork()
+        sys.close(p.r)
+        proc.prepareExec()       // watched signals back to default, nothing blocked
+        sys.execvp(&argv[0], argv)
+        // let the parent know we failed, then leave without running exit stuff
+        let e = sys.errno()
+        var b: []byte = [byte(e & 255), byte((e >> 8) & 255), 0, 0]
+        sys.fullWrite(p.w, &b, 4)
+        sys.exitNow(111)
+    }
+    // parent
+    sys.close(p.w)
+    var b: []byte = [0, 0, 0, 0]
+    let n = sys.fullRead(p.r, mut &b, 4)
+    sys.close(p.r)
+    if n == 4 {
+        safeWaitpid(pid, 0)      // prevent zombie
+        SPAWN_ERRNO = int(b[0]) | (int(b[1]) << 8)
+        return -1
+    }
+    return pid
+}
+
+// xspawn: dies with "ARGV0: ERR" if it cannot spawn.
+pub fn xspawn(argv: &[str]): int {
+    let pid = spawn(argv)
+    if pid < 0 { bb.errorMsgErrnoAndDie(&argv[0], SPAWN_ERRNO) }
+    return pid
+}
+
+// safe_waitpid: waitpid retried on EINTR.
+pub fn safeWaitpid(pid: int, options: int): sys.Wait {
+    while true {
+        let w = sys.waitpid(pid, options)
+        if w.pid == -1 && sys.errno() == sys.EINTR { continue }
+        return w
+    }
+    panic("unreachable")
+}
+
+// wait_any_nohang.
+pub fn waitAnyNohang(): sys.Wait { return safeWaitpid(-1, sys.WNOHANG) }
+
+// wait4pid: the child's exit status, signal + 0x180 when it was killed, -1
+// when pid is <= 0 (a failed spawn) or waiting failed.
+pub fn wait4pid(pid: int): int {
+    if pid <= 0 { return -1 }
+    let w = safeWaitpid(pid, 0)
+    if w.pid == -1 { return -1 }
+    if sys.wifexited(w.status) { return sys.wexitstatus(w.status) }
+    if sys.wifsignaled(w.status) { return sys.wtermsig(w.status) + 0x180 }
+    return 0
+}
+
+// spawn_and_wait: the exit status as wait4pid, -1 (spawnErrno() set) when
+// the program could not be run.
+pub fn spawnAndWait(argv: &[str]): int {
+    let rc = spawn(argv)
+    return wait4pid(rc)
+}
+
+// bb_daemonize_or_rexec (libbb/vfork_daemon_rexec.c) on a MMU system: the flags, and fork instead of
+// re-exec. DAEMON_ONLY_SANITIZE is internal: it only makes sure fds 0, 1 and 2 are open.
+pub const DAEMON_CHDIR_ROOT: int = 1
+pub const DAEMON_DEVNULL_STDIN: int = 2
+pub const DAEMON_DEVNULL_OUTERR: int = 4
+pub const DAEMON_DEVNULL_STDIO: int = 6
+pub const DAEMON_CLOSE_EXTRA_FDS: int = 8
+pub const DAEMON_ONLY_SANITIZE: int = 16
+
+pub fn daemonizeOrRexec(flags: int) {
+    if flags & DAEMON_CHDIR_ROOT != 0 {
+        if sys.chdir("/") != 0 { bb.perrorMsgAndDie("can't change directory to '/'") }
+    }
+    var fd = sys.open("/dev/null", sys.O_RDWR)
+    if fd < 0 {
+        fd = sys.open("/", sys.O_RDONLY)
+        if fd < 0 { bb.perrorMsgAndDie("can't open '/'") }
+    }
+    if flags & DAEMON_DEVNULL_STDIO == DAEMON_DEVNULL_STDIO {
+        if flags & DAEMON_DEVNULL_STDIN != 0 { sys.dup2(fd, 0) }
+        if flags & DAEMON_DEVNULL_OUTERR != 0 {
+            sys.dup2(fd, 1)
+            sys.dup2(fd, 2)
+        }
+    } else {
+        // have 0,1,2 open at least to /dev/null
+        while fd < 2 { fd = sys.dup(fd) }
+    }
+    if flags & DAEMON_ONLY_SANITIZE == 0 {
+        bb.flushAll()
+        let pid = sys.fork()
+        if pid < 0 { bb.perrorMsgAndDie("vfork") }
+        if pid > 0 { sys.exitNow(0) }          // parent
+        // if daemonizing, detach from stdio & ctty
+        sys.setsid()
+        sys.dup2(fd, 0)
+        sys.dup2(fd, 1)
+        sys.dup2(fd, 2)
+    }
+    while fd > 2 {
+        sys.close(fd)
+        fd -= 1
+        if flags & DAEMON_CLOSE_EXTRA_FDS == 0 { return }
+        // else close everything after fd#2
+    }
+}
+
+pub fn daemonize(flags: int) { daemonizeOrRexec(flags) }
+
+// bb_sanitize_stdio: fd#0,1,2 must be opened.
+pub fn sanitizeStdio() { daemonizeOrRexec(DAEMON_ONLY_SANITIZE) }

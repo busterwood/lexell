@@ -1,0 +1,4100 @@
+// bc, dc: arbitrary-precision calculators. A port of miscutils/bc.c (BusyBox defconfig:
+// BC, DC, FEATURE_DC_BIG, FEATURE_BC_INTERACTIVE, FEATURE_BC_LONG_OPTIONS).
+//
+// The C code keeps its state in globals and passes numbers by pointer (a result may
+// alias an operand); here the whole state is one record G passed by `mut &`, and the
+// number operations take their operands by borrow and return a new Num. Errors are
+// returned as Err(Fail) (BusyBox's BC_STATUS_FAILURE after printing the message): the
+// message is printed where the error is handled, which is the same moment as in C
+// because nothing is output in between.
+// applet: bc dc
+
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/getopt_long"
+import "../libbb/lineedit"
+import "../libbb/num" as bnum
+import "../libbb/sys"
+import "../libbb/sys_util"
+import "../libbb/xio"
+import "task"
+
+// ---------------------------------------------------------------- numbers
+
+pub type Fail = record { pub msg: str }
+
+type Res = Result[int, Fail]
+type NumRes = Result[Num, Fail]
+
+fn fail(msg: str): Fail { return Fail{msg: msg} }
+
+// ^C (FEATURE_BC_INTERACTIVE). When stdin is a terminal the C catches SIGINT (record_signo sets
+// G_interrupt), the long loops and the interpreter test the flag and fail without a message, and
+// the next read of a line says "interrupted execution". Here SIGINT cancels the execution
+// (task.cancellable in progExecTty), whose loops look at task.checkpoint(); outside it (parsing,
+// reading) an inbox keeps a SIGINT (G.intBox), and G.intr is G_interrupt.
+fn gotInterrupt(): bool { return task.checkpoint().isErr() }
+
+// G_interrupt, taking a SIGINT that came outside an execution
+fn intPending(g: mut &G): bool {
+    match &g.intBox {
+        Some(b) { if b.tryRecv().isSome() { g.intr = true } }
+        None {}
+    }
+    return g.intr
+}
+
+// The failure of an interrupted calculation: no message (already "reported").
+fn interrupted(): Fail { return Fail{msg: "\0done"} }
+
+const BC_NUM_DEF_SIZE: int = 16
+const BC_NUM_PRINT_WIDTH: int = 70
+const BC_NUM_MAX_IBASE: int = 36
+const BC_MAX_NUM: int = 0xfffffffe
+const BC_MAX_NUM_STR: str = "4294967294"
+const BC_MAX_OBASE: int = 999
+const BC_MAX_DIM: int = 2147483647
+const BC_MAX_SCALE: int = 0xffffffff
+const BC_MAX_STRING: int = 0xfffffffe
+
+// digits are least significant first; rdx digits are after the point.
+pub type Num = record {
+    pub num: []int
+    pub rdx: int
+    pub len: int
+    pub neg: bool
+}
+
+// a copy of a[lo..hi]
+fn dup(a: &[int], lo: int, hi: int): []int {
+    var r: []int = array(hi - lo, 0)
+    for i in lo..hi { r[i - lo] = a[i] }
+    return r
+}
+
+fn numNew(): Num { return Num{num: [], rdx: 0, len: 0, neg: false} }
+
+fn numZero(): Num { return numNew() }
+
+fn numSetToZero(scale: int): Num { return Num{num: [], rdx: scale, len: 0, neg: false} }
+
+fn numOne(): Num { return Num{num: [1], rdx: 0, len: 1, neg: false} }
+
+fn numCopy(s: &Num): Num {
+    if s.len < 0 { return Num{num: [], rdx: s.rdx, len: -1, neg: false} }          // a dc string
+    return Num{num: dup(&s.num, 0, s.len), rdx: s.rdx, len: s.len, neg: s.neg}
+}
+
+// Make the digit array at least req long (new digits are zero).
+fn numGrow(n: mut &Num, req: int) {
+    if len(n.num) < req {
+        var nn: []int = array(req, 0)
+        for i in 0..len(n.num) { nn[i] = n.num[i] }
+        n.num = nn
+    }
+}
+
+fn maxi(a: int, b: int): int { return if a > b { a } else { b } }
+fn mini(a: int, b: int): int { return if a < b { a } else { b } }
+
+fn numInt(n: &Num): int { return n.len - n.rdx }
+
+fn numIsOne(n: &Num): bool { return n.len == 1 && n.rdx == 0 && n.num[0] == 1 }
+
+// bc_num_ulong_abs
+fn numUlongAbs(n: &Num): Result[u64, Fail] {
+    var result = u64(0)
+    var i = n.len
+    while i > n.rdx {
+        let prev = result
+        i -= 1
+        result = result *% u64(10) +% u64(n.num[i])
+        if (result / u64(8)) < prev { return Err(fail("overflow")) }
+    }
+    return Ok(result)
+}
+
+fn numUlong(n: &Num): Result[u64, Fail] {
+    if n.neg { return Err(fail("negative number")) }
+    return numUlongAbs(n)
+}
+
+// bc_num_ulong2num
+fn numUlong2num(val0: u64): Num {
+    var n = numNew()
+    var val = val0
+    if val == u64(0) { return n }
+    n.num = array(20, 0)
+    while true {
+        n.num[n.len] = int(val % u64(10))
+        n.len += 1
+        val = val / u64(10)
+        if val == u64(0) { break }
+    }
+    return n
+}
+
+// a[off_a..] -= b[0..len], borrowing
+fn numSubArrays(a: mut &[]int, offA: int, b: &[]int, len2: int) {
+    for i in 0..len2 {
+        a[offA + i] -= b[i]
+        var j = i
+        while a[offA + j] < 0 {
+            a[offA + j] += 10
+            j += 1
+            a[offA + j] -= 1
+        }
+    }
+}
+
+// bc_num_compare: signed index of the first difference from the top (0: equal)
+fn numCompare(a: &[]int, offA: int, b: &[]int, offB: int, len2: int): int {
+    var i = len2
+    while true {
+        if i == 0 { return 0 }
+        i -= 1
+        let c = a[offA + i] - b[offB + i]
+        if c != 0 {
+            i += 1
+            if c < 0 { return -i }
+            return i
+        }
+    }
+    return 0
+}
+
+fn numNeg(n: int, neg: bool): int { return if neg { -n } else { n } }
+
+// bc_num_cmp; signs ignored with ignoreSign
+fn numCmpImpl(a: &Num, b: &Num, ignoreSign: bool): int {
+    var aneg = a.neg
+    var bneg = b.neg
+    if ignoreSign {
+        aneg = false
+        bneg = false
+    }
+    if a.len == 0 { return numNeg(if b.len != 0 { 1 } else { 0 }, !bneg) }
+    if b.len == 0 { return numNeg(1, aneg) }
+    if aneg != bneg { return (if bneg { 1 } else { 0 }) - (if aneg { 1 } else { 0 }) }
+    var neg = aneg
+    var aInt = numInt(a)
+    let bInt = numInt(b)
+    aInt -= bInt
+    if aInt != 0 {
+        if neg { return -aInt }
+        return aInt
+    }
+    let aMax = a.rdx > b.rdx
+    var mn = 0
+    var diff = 0
+    var cmp = 0
+    if aMax {
+        mn = b.rdx
+        diff = a.rdx - b.rdx
+        cmp = numCompare(&a.num, diff, &b.num, 0, bInt + mn)
+    } else {
+        mn = a.rdx
+        diff = b.rdx - a.rdx
+        neg = !neg
+        cmp = numCompare(&b.num, diff, &a.num, 0, bInt + mn)
+    }
+    if cmp != 0 { return numNeg(cmp, neg) }
+    var i = diff - 1
+    while i >= 0 {
+        if aMax {
+            if a.num[i] != 0 { return numNeg(1, neg) }
+        } else {
+            if b.num[i] != 0 { return numNeg(1, neg) }
+        }
+        i -= 1
+    }
+    return 0
+}
+
+fn numCmp(a: &Num, b: &Num): int { return numCmpImpl(a, b, false) }
+
+fn numTruncate(n: mut &Num, places: int) {
+    if places == 0 { return }
+    n.rdx -= places
+    if n.len != 0 {
+        n.len -= places
+        n.num = dup(&n.num, places, places + n.len)
+    }
+}
+
+fn numExtend(n: mut &Num, places: int) {
+    if places != 0 {
+        var nn: []int = array(n.len + places, 0)
+        for i in 0..n.len { nn[places + i] = n.num[i] }
+        n.num = nn
+        n.len += places
+        n.rdx += places
+    }
+}
+
+fn numClean(n: mut &Num) {
+    while n.len > 0 && n.num[n.len - 1] == 0 { n.len -= 1 }
+    if n.len == 0 {
+        n.neg = false
+    } else if n.len < n.rdx {
+        n.len = n.rdx
+    }
+}
+
+fn numRetireMul(n: mut &Num, scale: int, neg1: bool, neg2: bool) {
+    if n.rdx < scale {
+        numExtend(mut &n, scale - n.rdx)
+    } else {
+        numTruncate(mut &n, n.rdx - scale)
+    }
+    numClean(mut &n)
+    if n.len != 0 { n.neg = neg1 != neg2 }
+}
+
+// bc_num_shift: multiply by 10^places
+fn numShift(n: mut &Num, places: int): Res {
+    if places == 0 || n.len == 0 { return Ok(0) }
+    if places + n.len > BC_MAX_NUM { return Err(fail("number too long: must be [1," + BC_MAX_NUM_STR + "]")) }
+    if n.rdx >= places {
+        n.rdx -= places
+    } else {
+        numExtend(mut &n, places - n.rdx)
+        n.rdx = 0
+    }
+    numClean(mut &n)
+    return Ok(0)
+}
+
+// zbc_num_a: |a| + |b| (sub: a - b with the signs of the callers decided by the dispatcher)
+fn numA(a: &Num, b: &Num, sub: bool): Num {
+    if a.len == 0 {
+        var c = numCopy(b)
+        if sub && c.len != 0 { c.neg = !c.neg }
+        return c
+    }
+    if b.len == 0 { return numCopy(a) }
+    let cRdx = maxi(a.rdx, b.rdx)
+    let minRdx = mini(a.rdx, b.rdx)
+    var c = Num{num: array(maxi(a.len, b.len) + maxi(a.rdx, b.rdx) + 2 + a.len + b.len, 0), rdx: cRdx, len: 0, neg: a.neg}
+    var diff = 0
+    var offA = 0
+    var offB = 0
+    var ptrIsA = true
+    if a.rdx > b.rdx {
+        diff = a.rdx - b.rdx
+        offA = diff
+        ptrIsA = true
+    } else {
+        diff = b.rdx - a.rdx
+        offB = diff
+        ptrIsA = false
+    }
+    for i in 0..diff {
+        c.num[i] = if ptrIsA { a.num[i] } else { b.num[i] }
+        c.len += 1
+    }
+    let cb = diff
+    let aInt = numInt(a)
+    let bInt = numInt(b)
+    var minInt = 0
+    var mx = 0
+    var ptrA2 = true      // the longer-integer operand: a (offset offA) or b (offset offB)
+    if aInt > bInt {
+        minInt = bInt
+        mx = aInt
+        ptrA2 = true
+    } else {
+        minInt = aInt
+        mx = bInt
+        ptrA2 = false
+    }
+    var carry = 0
+    var i = 0
+    while i < minRdx + minInt {
+        let inn = a.num[offA + i] + b.num[offB + i] + carry
+        carry = inn / 10
+        c.num[cb + i] = inn % 10
+        i += 1
+    }
+    while i < mx + minRdx {
+        let inn = (if ptrA2 { a.num[offA + i] } else { b.num[offB + i] }) + carry
+        carry = inn / 10
+        c.num[cb + i] = inn % 10
+        i += 1
+    }
+    c.len += i
+    if carry != 0 {
+        c.num[cb + i] = carry
+        c.len += 1
+    }
+    return c
+}
+
+// zbc_num_s
+fn numS(a: &Num, b: &Num, sub: bool): Num {
+    if a.len == 0 {
+        var c = numCopy(b)
+        if sub && c.len != 0 { c.neg = !c.neg }
+        return c
+    }
+    if b.len == 0 { return numCopy(a) }
+    let cmp = numCmpImpl(a, b, true)
+    if cmp == 0 { return numSetToZero(maxi(a.rdx, b.rdx)) }
+    var neg = false
+    var c = numNew()
+    var subtrahend = numNew()
+    if cmp > 0 {
+        neg = a.neg
+        c = numCopy(a)
+        subtrahend = numCopy(b)
+    } else {
+        neg = b.neg
+        if sub { neg = !neg }
+        c = numCopy(b)
+        subtrahend = numCopy(a)
+    }
+    c.neg = neg
+    var start = 0
+    if c.rdx < subtrahend.rdx {
+        numExtend(mut &c, subtrahend.rdx - c.rdx)
+        start = 0
+    } else {
+        start = c.rdx - subtrahend.rdx
+    }
+    numGrow(mut &c, c.len + 1)
+    numSubArrays(mut &c.num, start, &subtrahend.num, subtrahend.len)
+    numClean(mut &c)
+    return c
+}
+
+// zbc_num_add / sub: the dispatch of zbc_num_add and zbc_num_sub
+fn numAdd(a: &Num, b: &Num): Num {
+    if (!a.neg) == (!b.neg) { return numA(a, b, false) }
+    return numS(a, b, false)
+}
+
+fn numSub(a: &Num, b: &Num): Num {
+    if (!a.neg) == (!b.neg) { return numS(a, b, true) }
+    return numA(a, b, true)
+}
+
+// zbc_num_k: the product of the digit arrays. BusyBox multiplies digit by digit (with a
+// Karatsuba split for long numbers, which gives the same digits); here nine digits at a time.
+fn numK(a: &Num, b: &Num): NumRes {
+    if a.len == 0 || b.len == 0 { return Ok(numZero()) }
+    let aone = numIsOne(a)
+    if aone || numIsOne(b) { return Ok(numCopy(if aone { b } else { a })) }
+    let base = 1000000000
+    let la = (a.len + 8) / 9
+    let lb = (b.len + 8) / 9
+    var pa: []int = array(la, 0)
+    var pb: []int = array(lb, 0)
+    var k = a.len - 1
+    while k >= 0 {
+        pa[k / 9] = pa[k / 9] * 10 + a.num[k]
+        k -= 1
+    }
+    k = b.len - 1
+    while k >= 0 {
+        pb[k / 9] = pb[k / 9] * 10 + b.num[k]
+        k -= 1
+    }
+    var cl: []int = array(la + lb + 1, 0)
+    for i in 0..lb {
+        let bi = pb[i]
+        var carry = 0
+        var j = 0
+        while j < la {
+            let t = cl[i + j] + pa[j] * bi + carry
+            carry = t / base
+            cl[i + j] = t % base
+            j += 1
+        }
+        cl[i + la] += carry
+        // a=2^1000000; a*a <- without check below, this will not be interruptible
+        if gotInterrupt() { return Err(interrupted()) }
+    }
+    var c = Num{num: array(a.len + b.len + 1, 0), rdx: 0, len: 0, neg: false}
+    var m = 0
+    while m < len(c.num) {
+        var x = cl[m / 9]
+        var d = 0
+        let off = m % 9
+        // the digit m of the product: limb m/9, digit m%9 from the bottom
+        var e = 0
+        while e < off {
+            x = x / 10
+            e += 1
+        }
+        d = x % 10
+        c.num[m] = d
+        m += 1
+    }
+    c.len = a.len + b.len - 1 + (if c.num[a.len + b.len - 1] != 0 { 1 } else { 0 })
+    return Ok(c)
+}
+
+// zbc_num_m
+fn numM(a: &Num, b: &Num, scale0: int): NumRes {
+    var scale = scale0
+    var maxrdx = maxi(a.rdx, b.rdx)
+    scale = maxi(scale, a.rdx)
+    scale = maxi(scale, b.rdx)
+    scale = mini(a.rdx + b.rdx, scale)
+    maxrdx = maxi(maxrdx, scale)
+    var cpa = numCopy(a)
+    var cpb = numCopy(b)
+    cpa.neg = false
+    cpb.neg = false
+    try numShift(mut &cpa, maxrdx)
+    try numShift(mut &cpb, maxrdx)
+    var c = try numK(&cpa, &cpb)
+    maxrdx += scale
+    numGrow(mut &c, c.len + maxrdx)
+    if c.len < maxrdx { c.len += maxrdx }
+    c.rdx = maxrdx
+    numRetireMul(mut &c, scale, a.neg, b.neg)
+    return Ok(c)
+}
+
+// zbc_num_d
+fn numD(a: &Num, b: &Num, scale: int): NumRes {
+    if b.len == 0 { return Err(fail("divide by zero")) }
+    if a.len == 0 { return Ok(numSetToZero(scale)) }
+    if numIsOne(b) {
+        var c = numCopy(a)
+        numRetireMul(mut &c, scale, a.neg, b.neg)
+        return Ok(c)
+    }
+    var cp = numCopy(a)
+    var ln = b.len
+    if ln > cp.len { numExtend(mut &cp, ln - cp.len) }
+    if b.rdx > cp.rdx { numExtend(mut &cp, b.rdx - cp.rdx) }
+    cp.rdx -= b.rdx
+    if scale > cp.rdx { numExtend(mut &cp, scale - cp.rdx) }
+    if b.rdx == b.len {
+        while true {
+            if ln == 0 { break }
+            ln -= 1
+            if b.num[ln] != 0 { break }
+        }
+        ln += 1
+    }
+    numGrow(mut &cp, cp.len + 1)
+    cp.num[cp.len] = 0
+    cp.len += 1
+    let end = cp.len - ln
+    var c = Num{num: array(cp.len, 0), rdx: cp.rdx, len: cp.len, neg: false}
+    var i = end - 1
+    while i >= 0 {
+        var q = 0
+        while cp.num[i + ln] != 0 || numCompare(&cp.num, i, &b.num, 0, ln) >= 0 {
+            numSubArrays(mut &cp.num, i, &b.num, ln)
+            q += 1
+        }
+        c.num[i] = q
+        // a=2^100000; scale=40000; 1/a <- without check below, this will not be interruptible
+        if gotInterrupt() { return Err(interrupted()) }
+        i -= 1
+    }
+    numRetireMul(mut &c, scale, a.neg, b.neg)
+    return Ok(c)
+}
+
+type QR = record {
+    q: Num
+    r: Num
+}
+
+// zbc_num_r: quotient and remainder (the quotient is left untouched when a is zero)
+fn numR(a: &Num, b: &Num, scale0: int, ts: int): Result[QR, Fail] {
+    var scale = scale0
+    if b.len == 0 { return Err(fail("divide by zero")) }
+    if a.len == 0 { return Ok(QR{q: numNew(), r: numSetToZero(ts)}) }
+    let c = try numD(a, b, scale)
+    if scale != 0 { scale = ts }
+    let temp = try numM(&c, b, scale)
+    var d = numSub(a, &temp)
+    if ts > d.rdx && d.len != 0 { numExtend(mut &d, ts - d.rdx) }
+    let neg = d.neg
+    numRetireMul(mut &d, ts, a.neg, b.neg)
+    d.neg = neg
+    return Ok(QR{q: c, r: d})
+}
+
+// zbc_num_rem
+fn numRem(a: &Num, b: &Num, scale: int): NumRes {
+    let ts = maxi(scale + b.rdx, a.rdx)
+    let qr = try numR(a, b, scale, ts)
+    return Ok(numCopy(&qr.r))
+}
+
+// zbc_num_divmod
+fn numDivmod(a: &Num, b: &Num, scale: int): Result[QR, Fail] {
+    let ts = maxi(scale + b.rdx, a.rdx)
+    return numR(a, b, scale, ts)
+}
+
+fn numInv(a: &Num, scale: int): NumRes {
+    let one = numOne()
+    return numD(&one, a, scale)
+}
+
+// zbc_num_p
+fn numP(a: &Num, b: &Num, scale0: int): NumRes {
+    var scale = scale0
+    for i in 0..b.rdx {
+        if b.num[i] != 0 { return Err(fail("not an integer")) }
+    }
+    if b.len == 0 { return Ok(numOne()) }
+    if a.len == 0 { return Ok(numSetToZero(scale)) }
+    if numIsOne(b) {
+        if !b.neg { return Ok(numCopy(a)) }
+        return numInv(a, scale)
+    }
+    let neg = b.neg
+    var pow = try numUlongAbs(b)
+    var copy = numCopy(a)
+    let aRdx = a.rdx
+    if !neg {
+        if aRdx > scale { scale = aRdx }
+        let newScale = u64(aRdx) *% pow
+        if aRdx == 0 || newScale >= pow {
+            if newScale < u64(scale) { scale = int(newScale) }
+        }
+    }
+    var powrdx = aRdx
+    while (pow & u64(1)) == u64(0) {
+        powrdx = powrdx << 1
+        copy = try numM(&copy, &copy, powrdx)
+        pow = pow >> 1
+    }
+    var c = numCopy(&copy)
+    var resrdx = powrdx
+    pow = pow >> 1
+    while pow != u64(0) {
+        powrdx = powrdx << 1
+        copy = try numM(&copy, &copy, powrdx)
+        if (pow & u64(1)) != u64(0) {
+            resrdx += powrdx
+            c = try numM(&c, &copy, resrdx)
+        }
+        pow = pow >> 1
+    }
+    if neg { c = try numInv(&c, scale) }
+    if c.rdx > scale { numTruncate(mut &c, c.rdx - scale) }
+    var allZero = true
+    for i in 0..c.len {
+        if c.num[i] != 0 {
+            allZero = false
+            break
+        }
+    }
+    if allZero { c = numSetToZero(scale) }
+    return Ok(c)
+}
+
+// zbc_num_sqrt
+fn numSqrt(a: &Num, scale0: int): NumRes {
+    var scale = scale0
+    if a.len == 0 { return Ok(numSetToZero(scale)) }
+    if a.neg { return Err(fail("negative number")) }
+    if numIsOne(a) {
+        var b = numOne()
+        numExtend(mut &b, scale)
+        return Ok(b)
+    }
+    scale = maxi(scale, a.rdx) + 1
+    var ln = a.len + scale
+    var half = Num{num: [5], rdx: 1, len: 1, neg: false}
+    var x0 = numOne()
+    var pow = numInt(a)
+    if pow != 0 {
+        numGrow(mut &x0, 1)
+        if (pow & 1) != 0 { x0.num[0] = 2 } else { x0.num[0] = 6 }
+        pow -= 2 - (pow & 1)
+        numExtend(mut &x0, pow)
+        x0.rdx -= pow
+    }
+    x0.rdx = 0
+    var digs = 0
+    var digs1 = 0
+    var times = 0
+    var resrdx = scale + 2
+    ln = x0.len + resrdx - 1
+    var cmp = 1
+    var cmp1 = 0x7fffffffffffffff
+    var cmp2 = 0x7fffffffffffffff
+    while true {
+        let f = try numD(a, &x0, resrdx)
+        let fprime = numAdd(&x0, &f)
+        let x1 = try numM(&fprime, &half, resrdx)
+        cmp = numCmp(&x1, &x0)
+        digs = x1.len - (if cmp < 0 { -cmp } else { cmp })
+        if cmp == cmp2 && digs == digs1 { times += 1 } else { times = 0 }
+        if times > 4 { resrdx += 1 }
+        cmp2 = cmp1
+        cmp1 = cmp
+        digs1 = digs
+        x0 = x1
+        if !(cmp != 0 || digs < ln) { break }
+    }
+    var b = numCopy(&x0)
+    scale -= 1
+    if b.rdx > scale { numTruncate(mut &b, b.rdx - scale) }
+    return Ok(b)
+}
+
+// dc: zdc_num_modexp(a, b, c) -> d
+fn numModexp(a: &Num, b: &Num, c: &Num): NumRes {
+    if c.len == 0 { return Err(fail("divide by zero")) }
+    if a.rdx != 0 || b.rdx != 0 || c.rdx != 0 { return Err(fail("not an integer")) }
+    if b.neg { return Err(fail("negative number")) }
+    let two = Num{num: [2], rdx: 0, len: 1, neg: false}
+    var d = numOne()
+    var base = try numRem(a, c, 0)
+    var exp = numCopy(b)
+    while exp.len != 0 {
+        let qr = try numDivmod(&exp, &two, 0)
+        exp = numCopy(&qr.q)
+        var temp = numCopy(&qr.r)
+        if numIsOne(&temp) {
+            temp = try numM(&d, &base, 0)
+            d = try numRem(&temp, c, 0)
+        }
+        temp = try numM(&base, &base, 0)
+        base = try numRem(&temp, c, 0)
+    }
+    return Ok(d)
+}
+
+// xc_num_strValid
+fn numStrValid(val: &str): bool {
+    var radix = false
+    for i in 0..len(val) {
+        let c = val[i]
+        if c == '.' {
+            if radix { return false }
+            radix = true
+            continue
+        }
+        if (c < '0' || c > '9') && (c < 'A' || c > 'Z') { return false }
+    }
+    return true
+}
+
+// bc_num_parseDecimal (n is zero on entry)
+fn numParseDecimal(n: mut &Num, val: &str) {
+    let ln = len(val)
+    if ln == 0 { return }
+    numGrow(mut &n, ln + 1)
+    var ptr = -1
+    for i in 0..ln { if val[i] == '.' { ptr = i; break } }
+    n.rdx = 0
+    if ptr >= 0 { n.rdx = ln - (ptr + 1) }
+    for i in 0..ln {
+        if val[i] != '0' && val[i] != '.' {
+            if ln == 1 {
+                var c = int(val[0]) - int('0')
+                n.len = 1
+                if c > 9 {            // A-Z => 10-36
+                    n.len = 2
+                    c -= (int('A') - int('9') - 1)
+                    n.num[1] = c / 10
+                    c = c % 10
+                }
+                n.num[0] = c
+                break
+            }
+            var k = ln - 1
+            while true {
+                var c = int(val[k]) - int('0')
+                if c > 9 { c = 9 }            // A-Z => 9
+                n.num[n.len] = c
+                n.len += 1
+                var done = false
+                while true {                  // skip_dot
+                    if k == 0 {
+                        done = true
+                        break
+                    }
+                    k -= 1
+                    if val[k] != '.' { break }
+                }
+                if done { break }
+            }
+            break
+        }
+    }
+}
+
+// bc_num_parseBase (the number is zero on entry)
+fn numParseBase(val: &str, baseT0: int): NumRes {
+    var n = numNew()
+    var baseT = baseT0
+    let base = numUlong2num(u64(baseT))
+    baseT -= 1
+    var p = 0
+    var sawPoint = false
+    while true {
+        if p >= len(val) { break }
+        let c = val[p]
+        p += 1
+        if c == '.' {
+            sawPoint = true
+            break
+        }
+        var v = if c <= '9' { int(c) - int('0') } else { int(c) - int('A') + 10 }
+        if v > baseT { v = baseT }
+        let mult = try numM(&n, &base, 0)
+        let temp = numUlong2num(u64(v))
+        n = numAdd(&mult, &temp)
+    }
+    if !sawPoint { return Ok(n) }
+    var result = numNew()
+    var mult = numOne()
+    var digits = 0
+    while p < len(val) {
+        let c = val[p]
+        p += 1
+        digits += 1
+        var v = if c <= '9' { int(c) - int('0') } else { int(c) - int('A') + 10 }
+        if v > baseT { v = baseT }
+        result = try numM(&result, &base, 0)
+        let temp = numUlong2num(u64(v))
+        result = numAdd(&result, &temp)
+        mult = try numM(&mult, &base, 0)
+    }
+    result = try numD(&result, &mult, digits)
+    n = numAdd(&n, &result)
+    if n.len != 0 {
+        if n.rdx < digits { numExtend(mut &n, digits - n.rdx) }
+    } else {
+        n = numZero()
+    }
+    return Ok(n)
+}
+
+// zxc_num_parse
+fn numParse(val0: &str, baseT: int): NumRes {
+    if !numStrValid(val0) { return Err(fail("bad number string")) }
+    var n = numZero()
+    var start = 0
+    while start < len(val0) && val0[start] == '0' { start += 1 }
+    let val = val0[start..].clone()
+    var i = 0
+    while true {
+        if i >= len(val) { return Ok(n) }
+        if val[i] != '.' && val[i] != '0' { break }
+        i += 1
+    }
+    if baseT == 10 || len(val) == 1 {
+        numParseDecimal(mut &n, &val)
+        return Ok(n)
+    }
+    return numParseBase(&val, baseT)
+}
+
+// ---------------------------------------------------------------- state
+
+type Ip = record { func: int; idx: int }
+
+// BcResult: t is the result type; n holds the number of a TEMP (and IBASE...), name and idx
+// identify a variable, array element, constant or string
+type Rs = record { t: int; n: Num; name: str; idx: int }
+
+// an array is a vector of numbers, or a reference (the bytes of two indexes) to another array
+type Arr = record { isRef: bool; elems: []Num; ref: []int }
+
+type G = record {
+    // the parser (BcParse)
+    lex: int
+    lexLast: int
+    lexLine: int
+    inbuf: str
+    pos: int
+    nextAt: int
+    filename: str
+    hasFilename: bool
+    srcId: int                // -1 none, 0 stdin, 1 the open file
+    strnum: str
+    fidx: int
+    inFuncdef: int
+    exits: []int
+    conds: []int
+    ops: []int
+    errLine: int
+    // the program (BcProgram)
+    progLen: int
+    nchars: int
+    scale: int
+    ibT: int
+    obT: int
+    results: []Rs
+    exestack: []Ip
+    fns: []Func
+    fnMap: []Id
+    vars: [][]Num
+    varMap: []Id
+    arrs: [][]Arr
+    arrMap: []Id
+    strs: []str
+    progConsts: []str
+    last: Num
+    one: Num
+    // the rest
+    flags: int
+    isBc: bool
+    ttyin: bool
+    intr: bool                    // G_interrupt: the next read says "interrupted execution"
+    execIntr: bool                // the interpreter loop saw the interrupt
+    intBox: Option[task.Signals]  // SIGINT between two processings (a terminal session only)
+    exiting: bool
+    files: []str
+    stdinF: xio.File
+    fp: xio.File
+    hist: lineedit.History
+}
+
+fn newG(isBc: bool): G {
+    return G{lex: XC_LEX_INVALID, lexLast: XC_LEX_INVALID, lexLine: 0, inbuf: "", pos: 0, nextAt: -1,
+        filename: "", hasFilename: false, srcId: -1, strnum: "", fidx: 0, inFuncdef: 0,
+        exits: [], conds: [], ops: [], errLine: 0,
+        progLen: 70, nchars: 0, scale: 0, ibT: 10, obT: 10, results: [], exestack: [], fns: [], fnMap: [],
+        vars: [], varMap: [], arrs: [], arrMap: [], strs: [], progConsts: [], last: numNew(), one: numOne(),
+        flags: 0, isBc: isBc, ttyin: false, intr: false, execIntr: false, intBox: None, exiting: false, files: [], stdinF: xio.stdinFile(),
+        fp: xio.stdinFile(), hist: lineedit.newHistory()}
+}
+
+// the parse state a nested parse (read(), a dc string) saves and restores
+type PState = record {
+    lex: int
+    lexLast: int
+    lexLine: int
+    inbuf: str
+    pos: int
+    nextAt: int
+    filename: str
+    hasFilename: bool
+    srcId: int
+    strnum: str
+    fidx: int
+    inFuncdef: int
+    exits: []int
+    conds: []int
+    ops: []int
+}
+
+fn saveParse(g: &G): PState {
+    return PState{lex: g.lex, lexLast: g.lexLast, lexLine: g.lexLine, inbuf: g.inbuf.clone(), pos: g.pos,
+        nextAt: g.nextAt, filename: g.filename.clone(), hasFilename: g.hasFilename, srcId: g.srcId,
+        strnum: g.strnum.clone(), fidx: g.fidx, inFuncdef: g.inFuncdef, exits: dup(&g.exits, 0, len(g.exits)),
+        conds: dup(&g.conds, 0, len(g.conds)), ops: dup(&g.ops, 0, len(g.ops))}
+}
+
+fn restoreParse(g: mut &G, s: &PState) {
+    g.lex = s.lex
+    g.lexLast = s.lexLast
+    g.lexLine = s.lexLine
+    g.inbuf = s.inbuf.clone()
+    g.pos = s.pos
+    g.nextAt = s.nextAt
+    g.filename = s.filename.clone()
+    g.hasFilename = s.hasFilename
+    g.srcId = s.srcId
+    g.strnum = s.strnum.clone()
+    g.fidx = s.fidx
+    g.inFuncdef = s.inFuncdef
+    g.exits = dup(&s.exits, 0, len(s.exits))
+    g.conds = dup(&s.conds, 0, len(s.conds))
+    g.ops = dup(&s.ops, 0, len(s.ops))
+}
+
+// xc_parse_create: a fresh parser for function fidx (the memset of BcParse)
+fn parseCreate(g: mut &G, fidx: int) {
+    g.lex = 0
+    g.lexLast = 0
+    g.lexLine = 0
+    g.inbuf = ""
+    g.pos = 0
+    g.nextAt = -1
+    g.filename = ""
+    g.hasFilename = false
+    g.srcId = -1
+    g.strnum = ""
+    g.fidx = fidx
+    g.inFuncdef = 0
+    g.exits = []
+    g.conds = []
+    g.ops = []
+}
+
+// ---------------------------------------------------------------- lexer
+
+const XC_LEX_EOF: int = 0
+const XC_LEX_INVALID: int = 1
+const XC_LEX_NLINE: int = 2
+const XC_LEX_WHITESPACE: int = 3
+const XC_LEX_STR: int = 4
+const XC_LEX_NAME: int = 5
+const XC_LEX_NUMBER: int = 6
+const XC_LEX_NEG: int = 7
+const XC_LEX_OP_REL_EQ: int = 8
+const XC_LEX_OP_REL_LE: int = 9
+const XC_LEX_OP_REL_GE: int = 10
+const XC_LEX_OP_REL_NE: int = 11
+const XC_LEX_OP_REL_LT: int = 12
+const XC_LEX_OP_REL_GT: int = 13
+const XC_LEX_OP_POWER: int = 14
+const XC_LEX_OP_MULTIPLY: int = 15
+const XC_LEX_OP_DIVIDE: int = 16
+const XC_LEX_OP_MODULUS: int = 17
+const XC_LEX_OP_PLUS: int = 18
+const XC_LEX_OP_MINUS: int = 19
+const XC_LEX_OP_LAST: int = 19
+// bc
+const BC_LEX_OP_BOOL_NOT: int = 20
+const BC_LEX_OP_BOOL_OR: int = 21
+const BC_LEX_OP_BOOL_AND: int = 22
+const BC_LEX_OP_ASSIGN_POWER: int = 23
+const BC_LEX_OP_ASSIGN_MULTIPLY: int = 24
+const BC_LEX_OP_ASSIGN_DIVIDE: int = 25
+const BC_LEX_OP_ASSIGN_MODULUS: int = 26
+const BC_LEX_OP_ASSIGN_PLUS: int = 27
+const BC_LEX_OP_ASSIGN_MINUS: int = 28
+const BC_LEX_OP_ASSIGN: int = 29
+const BC_LEX_OP_INC: int = 30
+const BC_LEX_OP_DEC: int = 31
+const BC_LEX_LPAREN: int = 32
+const BC_LEX_RPAREN: int = 33
+const BC_LEX_LBRACKET: int = 34
+const BC_LEX_COMMA: int = 35
+const BC_LEX_RBRACKET: int = 36
+const BC_LEX_LBRACE: int = 37
+const BC_LEX_SCOLON: int = 38
+const BC_LEX_RBRACE: int = 39
+const BC_LEX_KEY_1ST: int = 40
+const BC_LEX_KEY_AUTO: int = 40
+const BC_LEX_KEY_BREAK: int = 41
+const BC_LEX_KEY_CONTINUE: int = 42
+const BC_LEX_KEY_DEFINE: int = 43
+const BC_LEX_KEY_ELSE: int = 44
+const BC_LEX_KEY_FOR: int = 45
+const BC_LEX_KEY_HALT: int = 46
+const BC_LEX_KEY_IBASE: int = 47
+const BC_LEX_KEY_OBASE: int = 48
+const BC_LEX_KEY_IF: int = 49
+const BC_LEX_KEY_LAST: int = 50
+const BC_LEX_KEY_LENGTH: int = 51
+const BC_LEX_KEY_LIMITS: int = 52
+const BC_LEX_KEY_PRINT: int = 53
+const BC_LEX_KEY_QUIT: int = 54
+const BC_LEX_KEY_READ: int = 55
+const BC_LEX_KEY_RETURN: int = 56
+const BC_LEX_KEY_SCALE: int = 57
+const BC_LEX_KEY_SQRT: int = 58
+const BC_LEX_KEY_WHILE: int = 59
+// dc
+const DC_LEX_OP_BOOL_NOT: int = 20
+const DC_LEX_OP_ASSIGN: int = 21
+const DC_LEX_LPAREN: int = 22
+const DC_LEX_SCOLON: int = 23
+const DC_LEX_READ: int = 24
+const DC_LEX_IBASE: int = 25
+const DC_LEX_SCALE: int = 26
+const DC_LEX_OBASE: int = 27
+const DC_LEX_LENGTH: int = 28
+const DC_LEX_PRINT: int = 29
+const DC_LEX_QUIT: int = 30
+const DC_LEX_SQRT: int = 31
+const DC_LEX_LBRACE: int = 32
+const DC_LEX_EQ_NO_REG: int = 33
+const DC_LEX_OP_MODEXP: int = 34
+const DC_LEX_OP_DIVMOD: int = 35
+const DC_LEX_COLON: int = 36
+const DC_LEX_ELSE: int = 37
+const DC_LEX_EXECUTE: int = 38
+const DC_LEX_PRINT_STACK: int = 39
+const DC_LEX_CLEAR_STACK: int = 40
+const DC_LEX_STACK_LEVEL: int = 41
+const DC_LEX_DUPLICATE: int = 42
+const DC_LEX_SWAP: int = 43
+const DC_LEX_POP: int = 44
+const DC_LEX_ASCIIFY: int = 45
+const DC_LEX_PRINT_STREAM: int = 46
+const DC_LEX_STORE_IBASE: int = 47
+const DC_LEX_STORE_OBASE: int = 48
+const DC_LEX_STORE_SCALE: int = 49
+const DC_LEX_LOAD: int = 50
+const DC_LEX_LOAD_POP: int = 51
+const DC_LEX_STORE_PUSH: int = 52
+const DC_LEX_PRINT_POP: int = 53
+const DC_LEX_NQUIT: int = 54
+const DC_LEX_SCALE_FACTOR: int = 55
+
+// instructions
+const BC_INST_INC_PRE: int = 0
+const BC_INST_DEC_PRE: int = 1
+const BC_INST_INC_POST: int = 2
+const BC_INST_DEC_POST: int = 3
+const XC_INST_NEG: int = 4
+const XC_INST_REL_EQ: int = 5
+const XC_INST_REL_LE: int = 6
+const XC_INST_REL_GE: int = 7
+const XC_INST_REL_NE: int = 8
+const XC_INST_REL_LT: int = 9
+const XC_INST_REL_GT: int = 10
+const XC_INST_POWER: int = 11
+const XC_INST_MULTIPLY: int = 12
+const XC_INST_DIVIDE: int = 13
+const XC_INST_MODULUS: int = 14
+const XC_INST_PLUS: int = 15
+const XC_INST_MINUS: int = 16
+const XC_INST_BOOL_NOT: int = 17
+const XC_INST_BOOL_OR: int = 18
+const XC_INST_BOOL_AND: int = 19
+const BC_INST_ASSIGN_POWER: int = 20
+const BC_INST_ASSIGN_MULTIPLY: int = 21
+const BC_INST_ASSIGN_DIVIDE: int = 22
+const BC_INST_ASSIGN_MODULUS: int = 23
+const BC_INST_ASSIGN_PLUS: int = 24
+const BC_INST_ASSIGN_MINUS: int = 25
+const XC_INST_ASSIGN: int = 26
+const XC_INST_NUM: int = 27
+const XC_INST_VAR: int = 28
+const XC_INST_ARRAY_ELEM: int = 29
+const XC_INST_ARRAY: int = 30
+const XC_INST_SCALE_FUNC: int = 31
+const XC_INST_IBASE: int = 32
+const XC_INST_OBASE: int = 33
+const XC_INST_SCALE: int = 34
+const BC_INST_LAST: int = 35
+const XC_INST_LENGTH: int = 36
+const XC_INST_READ: int = 37
+const XC_INST_SQRT: int = 38
+const XC_INST_PRINT: int = 39
+const XC_INST_PRINT_POP: int = 40
+const XC_INST_STR: int = 41
+const XC_INST_PRINT_STR: int = 42
+const BC_INST_HALT: int = 43
+const BC_INST_JUMP: int = 44
+const BC_INST_JUMP_ZERO: int = 45
+const BC_INST_CALL: int = 46
+const BC_INST_RET0: int = 47
+const XC_INST_RET: int = 48
+const XC_INST_POP: int = 49
+const DC_INST_POP_EXEC: int = 50
+const DC_INST_MODEXP: int = 51
+const DC_INST_DIVMOD: int = 52
+const DC_INST_EXECUTE: int = 53
+const DC_INST_EXEC_COND: int = 54
+const DC_INST_ASCIIFY: int = 55
+const DC_INST_PRINT_STREAM: int = 56
+const DC_INST_PRINT_STACK: int = 57
+const DC_INST_CLEAR_STACK: int = 58
+const DC_INST_STACK_LEN: int = 59
+const DC_INST_DUPLICATE: int = 60
+const DC_INST_SWAP: int = 61
+const DC_INST_LOAD: int = 62
+const DC_INST_PUSH_VAR: int = 63
+const DC_INST_PUSH_TO_VAR: int = 64
+const DC_INST_QUIT: int = 65
+const DC_INST_NQUIT: int = 66
+const DC_INST_INVALID: int = -1
+
+// results
+const XC_RESULT_TEMP: int = 0
+const BC_RESULT_VOID: int = 1
+const XC_RESULT_VAR: int = 2
+const XC_RESULT_ARRAY_ELEM: int = 3
+const XC_RESULT_ARRAY: int = 4
+const XC_RESULT_STR: int = 5
+const XC_RESULT_IBASE: int = 6
+const XC_RESULT_OBASE: int = 7
+const XC_RESULT_SCALE: int = 8
+const BC_RESULT_LAST: int = 9
+const XC_RESULT_CONSTANT: int = 10
+const BC_RESULT_ONE: int = 11
+
+const BC_FLAG_W: int = 1
+const BC_FLAG_V: int = 2
+const BC_FLAG_S: int = 4
+const BC_FLAG_Q: int = 8
+const BC_FLAG_L: int = 16
+const BC_FLAG_I: int = 32
+const DC_FLAG_X: int = 64
+
+const BC_PROG_MAIN: int = 0
+const BC_PROG_READ: int = 1
+const BC_PROG_REQ_FUNCS: int = 2
+
+const BC_PARSE_REL: int = 1
+const BC_PARSE_PRINT: int = 2
+const BC_PARSE_ARRAY: int = 4
+const BC_PARSE_NOCALL: int = 8
+
+fn bcKeywords(): []str {
+    return ["auto", "break", "continue", "define", "else", "for", "halt", "ibase", "obase", "if", "last", "length",
+            "limits", "print", "quit", "read", "return", "scale", "sqrt", "while"]
+}
+
+// POSIX_KWORD_MASK: the POSIX keywords
+fn keywordIsPosix(i: int): bool {
+    return i == 0 || i == 1 || i == 3 || i == 5 || i == 7 || i == 8 || i == 9 || i == 11 || i == 14 || i == 16 ||
+        i == 17 || i == 18 || i == 19
+}
+
+// ---------------------------------------------------------------- errors
+
+fn isAlnumC(c: int): bool {
+    return (c >= int('0') && c <= int('9')) || (c >= int('a') && c <= int('z')) || (c >= int('A') && c <= int('Z'))
+}
+
+fn isDigitC(c: int): bool { return c >= int('0') && c <= int('9') }
+
+// "applet: [file:line: ]msg" on stderr (bb_verror_msg with the file decoration)
+fn bcVerrorMsg(g: &G, msg: &str) {
+    bb.flushAll()
+    var pre = bb.applet()
+    if g.hasFilename { pre += ": " + g.filename + ":" + g.errLine.toStr() }
+    bb.flushAll()
+    sys.fullWrite(2, (pre + ": " + msg + "\n").bytes(), len(pre) + 2 + len(msg) + 1)
+}
+
+fn lineAt(g: &G, from: int): str {
+    var e = from
+    while e < len(g.inbuf) && g.inbuf[e] != '\n' { e += 1 }
+    return g.inbuf[from..e].clone()
+}
+
+// bc_error_at: the message with the text of the line from where the lexer last started
+fn errAt(g: &G, msg: &str): Fail {
+    if g.nextAt >= 0 { return fail(msg + " at '" + lineAt(g, g.nextAt) + "'") }
+    return fail(msg.clone())
+}
+
+fn errBadCharacter(c: int): Fail {
+    if c == 0 { return fail("NUL character") }
+    return fail("bad character '" + strFromBytes(&[byte(c)]) + "'")
+}
+
+// zbc_posix_error_fmt: a warning with -w, an error with -s
+fn posixError(g: &G, msg: &str): Res {
+    if (g.flags & (BC_FLAG_S | BC_FLAG_W)) == 0 { return Ok(0) }
+    bcVerrorMsg(g, msg)
+    if (g.flags & BC_FLAG_S) == 0 { return Ok(0) }
+    return Err(Fail{msg: "\0posix"})
+}
+
+fn posixRequires(g: &G, msg: &str): Res { return posixError(g, "POSIX requires " + msg) }
+fn posixDoesNotAllow(g: &G, msg: &str): Res { return posixError(g, "POSIX does not allow " + msg) }
+fn posixDoesNotAllowBoolOps(g: &G, msg: &str): Res {
+    return posixError(g, "POSIX does not allow boolean operators; this is bad: " + msg)
+}
+fn posixDoesNotAllowEmptyFor(g: &G, msg: &str): Res {
+    return posixError(g, "POSIX does not allow an empty " + msg + " expression in 'for()'")
+}
+
+// ---------------------------------------------------------------- input
+
+fn peekCh(g: &G): int {
+    if g.pos < len(g.inbuf) { return int(g.inbuf[g.pos]) }
+    return 0
+}
+
+fn chAt(g: &G, i: int): int {
+    if i < len(g.inbuf) { return int(g.inbuf[i]) }
+    return 0
+}
+
+// peek_inbuf: a new line is read when the buffer is used up
+fn peekInbuf(g: mut &G): int {
+    if g.pos >= len(g.inbuf) && g.srcId >= 0 {
+        xcReadLine(mut &g, g.srcId)
+        g.nextAt = 0
+        g.pos = 0
+        if len(g.inbuf) == 0 { g.srcId = -1 }       // on EOF the line is empty
+    }
+    return peekCh(&g)
+}
+
+fn eatInbuf(g: mut &G): int {
+    let c = peekInbuf(mut &g)
+    if c != 0 { g.pos += 1 }
+    return c
+}
+
+fn lexLineComment(g: mut &G) {
+    g.lex = XC_LEX_WHITESPACE
+    while true {
+        let c = peekCh(&g)
+        if c == int('\n') || c == 0 { break }
+        g.pos += 1
+    }
+}
+
+fn isSpaceC(c: int): bool { return c == 32 || (c >= 9 && c <= 13) }
+
+fn lexWhitespace(g: mut &G) {
+    g.lex = XC_LEX_WHITESPACE
+    while true {
+        let c = peekCh(&g)
+        if c == int('\n') { break }           // this is XC_LEX_NLINE, not XC_LEX_WHITESPACE
+        if !isSpaceC(c) { break }
+        g.pos += 1
+    }
+}
+
+fn lexNumber(g: mut &G, last0: int): Res {
+    var last = last0
+    g.strnum = strFromBytes(&[byte(last)])
+    let lastValidCh = if g.isBc { int('Z') } else { int('F') }
+    var pt = last == int('.')
+    g.lex = XC_LEX_NUMBER
+    while true {
+        var c = peekCh(&g)
+        while true {                       // check_c
+            if c == 0 { break }
+            if c == int('\\') && chAt(&g, g.pos + 1) == int('\n') {
+                g.pos += 2
+                g.lexLine += 1
+                c = peekInbuf(mut &g)       // force next line to be read
+                continue
+            }
+            break
+        }
+        if c == 0 { break }
+        if !isDigitC(c) && (c < int('A') || c > lastValidCh) {
+            if c != int('.') { break }
+            if pt { break }
+            pt = true
+        }
+        last = c
+        g.strnum += strFromBytes(&[byte(c)])
+        g.pos += 1
+    }
+    if last == int('.') { g.strnum = g.strnum[0..len(g.strnum) - 1].clone() }       // remove trailing '.' if any
+    g.errLine = g.lexLine
+    return Ok(0)
+}
+
+// xc_lex_name: the name starts at the byte before the current position
+fn lexName(g: mut &G) {
+    g.lex = XC_LEX_NAME
+    let buf = g.pos - 1
+    var i = 0
+    while true {
+        let c = chAt(&g, buf + i)
+        if (c < int('a') || c > int('z')) && !isDigitC(c) && c != int('_') { break }
+        i += 1
+    }
+    g.strnum = g.inbuf[buf..buf + i].clone()
+    g.pos += i - 1
+}
+
+fn lexNext(g: mut &G): Res {
+    g.errLine = g.lexLine
+    g.lexLast = g.lex
+    while true {
+        if g.pos >= len(g.inbuf) {
+            g.lex = XC_LEX_EOF
+            if peekInbuf(mut &g) == 0 { return Ok(0) }
+        }
+        g.nextAt = g.pos
+        if g.isBc { try bcLexToken(mut &g) } else { try dcLexToken(mut &g) }
+        if g.lex != XC_LEX_WHITESPACE { break }
+    }
+    return Ok(0)
+}
+
+fn lexSkipIfAtNline(g: mut &G): Res {
+    if g.lex == XC_LEX_NLINE { return lexNext(mut &g) }
+    return Ok(0)
+}
+
+fn lexNextAndSkipNline(g: mut &G): Res {
+    try lexNext(mut &g)
+    return lexSkipIfAtNline(mut &g)
+}
+
+fn lexIdentifier(g: mut &G): Res {
+    let buf = g.pos - 1
+    let kws = bcKeywords()
+    for i in 0..len(kws) {
+        let kw = &kws[i]
+        var j = 0
+        var matched = false
+        var cont = false
+        // C compares up to 8 bytes: j == 8 is a match without looking at the terminator
+        while chAt(&g, buf + j) != 0 && j < len(kw) && chAt(&g, buf + j) == int(kw[j]) {
+            j += 1
+            if j == 8 {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            if j < len(kw) { continue }
+        }
+        let nc = chAt(&g, buf + j)
+        if isAlnumC(nc) || nc == int('_') { continue }       // "ifz" does not match "if" keyword, "if." does
+        g.lex = BC_LEX_KEY_1ST + i
+        if !keywordIsPosix(i) {
+            let k8 = if len(kw) > 8 { kw[0..8].clone() } else { kw.clone() }
+            try posixError(&g, "POSIX does not allow the '" + k8 + "' keyword")
+        }
+        g.pos += j - 1
+        return Ok(0)
+    }
+    lexName(mut &g)
+    if len(g.strnum) > 1 {
+        try posixError(&g, "POSIX only allows one character names; this is bad: '" + lineAt(&g, buf) + "'")
+    }
+    return Ok(0)
+}
+
+fn bcLexString(g: mut &G): Res {
+    g.lex = XC_LEX_STR
+    g.strnum = ""
+    while true {
+        let c = peekInbuf(mut &g)           // strings can cross lines
+        if c == 0 { return Err(fail("unterminated string")) }
+        if c == int('"') { break }
+        if c == int('\n') { g.lexLine += 1 }
+        g.strnum += strFromBytes(&[byte(c)])
+        g.pos += 1
+    }
+    g.pos += 1
+    g.errLine = g.lexLine
+    return Ok(0)
+}
+
+// parse_lex_by_checking_eq_sign
+fn lexEq(g: mut &G, with: int, without: int) {
+    if peekCh(&g) == int('=') {
+        g.pos += 1
+        g.lex = with
+    } else {
+        g.lex = without
+    }
+}
+
+fn bcLexComment(g: mut &G): Res {
+    g.lex = XC_LEX_WHITESPACE
+    var isDone = false
+    while !isDone {
+        g.pos += 1
+        var c = peekInbuf(mut &g)
+        while c == int('*') {               // check_star
+            g.pos += 1
+            c = peekCh(&g)                  // no need to peek_inbuf()
+            if c == int('/') {
+                isDone = true
+                break
+            }
+        }
+        if isDone { break }
+        if c == 0 { return Err(fail("unterminated comment")) }
+        if c == int('\n') { g.lexLine += 1 }
+    }
+    g.pos += 1                            // skip trailing '/'
+    g.errLine = g.lexLine
+    return Ok(0)
+}
+
+fn bcLexToken(g: mut &G): Res {
+    let c = eatInbuf(mut &g)
+    if c == int('\n') {
+        g.lexLine += 1
+        g.lex = XC_LEX_NLINE
+    } else if c == int('\t') || c == 11 || c == 12 || c == int('\r') || c == int(' ') {
+        lexWhitespace(mut &g)
+    } else if c == int('!') {
+        lexEq(mut &g, XC_LEX_OP_REL_NE, BC_LEX_OP_BOOL_NOT)
+        if g.lex == BC_LEX_OP_BOOL_NOT { try posixDoesNotAllowBoolOps(&g, "!") }
+    } else if c == int('"') {
+        try bcLexString(mut &g)
+    } else if c == int('#') {
+        try posixDoesNotAllow(&g, "'#' script comments")
+        lexLineComment(mut &g)
+    } else if c == int('%') {
+        lexEq(mut &g, BC_LEX_OP_ASSIGN_MODULUS, XC_LEX_OP_MODULUS)
+    } else if c == int('&') {
+        if peekCh(&g) == int('&') {
+            try posixDoesNotAllowBoolOps(&g, "&&")
+            g.pos += 1
+            g.lex = BC_LEX_OP_BOOL_AND
+        } else {
+            g.lex = XC_LEX_INVALID
+            return Err(errBadCharacter(int('&')))
+        }
+    } else if c == int('(') || c == int(')') {
+        g.lex = c - int('(') + BC_LEX_LPAREN
+    } else if c == int('*') {
+        lexEq(mut &g, BC_LEX_OP_ASSIGN_MULTIPLY, XC_LEX_OP_MULTIPLY)
+    } else if c == int('+') {
+        if peekCh(&g) == int('+') {
+            g.pos += 1
+            g.lex = BC_LEX_OP_INC
+        } else {
+            lexEq(mut &g, BC_LEX_OP_ASSIGN_PLUS, XC_LEX_OP_PLUS)
+        }
+    } else if c == int(',') {
+        g.lex = BC_LEX_COMMA
+    } else if c == int('-') {
+        if peekCh(&g) == int('-') {
+            g.pos += 1
+            g.lex = BC_LEX_OP_DEC
+        } else {
+            lexEq(mut &g, BC_LEX_OP_ASSIGN_MINUS, XC_LEX_OP_MINUS)
+        }
+    } else if c == int('.') {
+        if isDigitC(peekCh(&g)) {
+            try lexNumber(mut &g, c)
+        } else {
+            g.lex = BC_LEX_KEY_LAST
+            try posixDoesNotAllow(&g, "'.' as 'last'")
+        }
+    } else if c == int('/') {
+        if peekCh(&g) == int('*') {
+            try bcLexComment(mut &g)
+        } else {
+            lexEq(mut &g, BC_LEX_OP_ASSIGN_DIVIDE, XC_LEX_OP_DIVIDE)
+        }
+    } else if isDigitC(c) || (c >= int('A') && c <= int('Z')) {
+        try lexNumber(mut &g, c)
+    } else if c == int(';') {
+        g.lex = BC_LEX_SCOLON
+    } else if c == int('<') {
+        lexEq(mut &g, XC_LEX_OP_REL_LE, XC_LEX_OP_REL_LT)
+    } else if c == int('=') {
+        lexEq(mut &g, XC_LEX_OP_REL_EQ, BC_LEX_OP_ASSIGN)
+    } else if c == int('>') {
+        lexEq(mut &g, XC_LEX_OP_REL_GE, XC_LEX_OP_REL_GT)
+    } else if c == int('[') || c == int(']') {
+        g.lex = c - int('[') + BC_LEX_LBRACKET
+    } else if c == int('\\') {
+        if peekCh(&g) == int('\n') {
+            g.lex = XC_LEX_WHITESPACE
+            g.pos += 1
+        } else {
+            return Err(errBadCharacter(c))
+        }
+    } else if c == int('^') {
+        lexEq(mut &g, BC_LEX_OP_ASSIGN_POWER, XC_LEX_OP_POWER)
+    } else if c >= int('a') && c <= int('z') {
+        try lexIdentifier(mut &g)
+    } else if c == int('{') || c == int('}') {
+        g.lex = c - int('{') + BC_LEX_LBRACE
+    } else if c == int('|') {
+        if peekCh(&g) == int('|') {
+            try posixDoesNotAllowBoolOps(&g, "||")
+            g.pos += 1
+            g.lex = BC_LEX_OP_BOOL_OR
+        } else {
+            g.lex = XC_LEX_INVALID
+            return Err(errBadCharacter(c))
+        }
+    } else {
+        g.lex = XC_LEX_INVALID
+        return Err(errBadCharacter(c))
+    }
+    return Ok(0)
+}
+
+fn dcCharToLex(): []int {
+    return [XC_LEX_OP_MODULUS, XC_LEX_INVALID, XC_LEX_INVALID, DC_LEX_LPAREN,
+        XC_LEX_INVALID, XC_LEX_OP_MULTIPLY, XC_LEX_OP_PLUS, XC_LEX_INVALID,
+        XC_LEX_OP_MINUS, XC_LEX_INVALID, XC_LEX_OP_DIVIDE,
+        XC_LEX_INVALID, XC_LEX_INVALID, XC_LEX_INVALID, XC_LEX_INVALID,
+        XC_LEX_INVALID, XC_LEX_INVALID, XC_LEX_INVALID, XC_LEX_INVALID,
+        XC_LEX_INVALID, XC_LEX_INVALID,
+        DC_LEX_COLON, DC_LEX_SCOLON, XC_LEX_OP_REL_GT, XC_LEX_OP_REL_EQ,
+        XC_LEX_OP_REL_LT, DC_LEX_READ, XC_LEX_INVALID,
+        XC_LEX_INVALID, XC_LEX_INVALID, XC_LEX_INVALID, XC_LEX_INVALID,
+        XC_LEX_INVALID, XC_LEX_INVALID, DC_LEX_EQ_NO_REG, XC_LEX_INVALID,
+        DC_LEX_IBASE, XC_LEX_INVALID, DC_LEX_SCALE, DC_LEX_LOAD_POP,
+        XC_LEX_INVALID, DC_LEX_OP_BOOL_NOT, DC_LEX_OBASE, DC_LEX_PRINT_STREAM,
+        DC_LEX_NQUIT, DC_LEX_POP, DC_LEX_STORE_PUSH, XC_LEX_INVALID,
+        XC_LEX_INVALID, XC_LEX_INVALID, XC_LEX_INVALID, DC_LEX_SCALE_FACTOR,
+        XC_LEX_INVALID, DC_LEX_LENGTH,
+        XC_LEX_INVALID, XC_LEX_INVALID, XC_LEX_INVALID,
+        XC_LEX_OP_POWER, XC_LEX_NEG, XC_LEX_INVALID,
+        DC_LEX_ASCIIFY, XC_LEX_INVALID, DC_LEX_CLEAR_STACK, DC_LEX_DUPLICATE,
+        DC_LEX_ELSE, DC_LEX_PRINT_STACK, XC_LEX_INVALID, XC_LEX_INVALID,
+        DC_LEX_STORE_IBASE, XC_LEX_INVALID, DC_LEX_STORE_SCALE, DC_LEX_LOAD,
+        XC_LEX_INVALID, DC_LEX_PRINT_POP, DC_LEX_STORE_OBASE, DC_LEX_PRINT,
+        DC_LEX_QUIT, DC_LEX_SWAP, DC_LEX_OP_ASSIGN, XC_LEX_INVALID,
+        XC_LEX_INVALID, DC_LEX_SQRT, XC_LEX_INVALID, DC_LEX_EXECUTE,
+        XC_LEX_INVALID, DC_LEX_STACK_LEVEL,
+        DC_LEX_LBRACE, DC_LEX_OP_MODEXP, XC_LEX_INVALID, DC_LEX_OP_DIVMOD]
+}
+
+// dc_LEX_to_INST, which starts at XC_LEX_OP_POWER
+fn dcLexToInst(): []int {
+    return [XC_INST_POWER, XC_INST_MULTIPLY, XC_INST_DIVIDE, XC_INST_MODULUS, XC_INST_PLUS, XC_INST_MINUS,
+        XC_INST_BOOL_NOT, DC_INST_INVALID, XC_INST_REL_GT, DC_INST_INVALID, DC_INST_INVALID,
+        XC_INST_IBASE, XC_INST_SCALE, XC_INST_OBASE, XC_INST_LENGTH, XC_INST_PRINT, DC_INST_QUIT,
+        XC_INST_SQRT, XC_INST_REL_GE, XC_INST_REL_EQ, DC_INST_MODEXP, DC_INST_DIVMOD,
+        DC_INST_INVALID, DC_INST_INVALID, DC_INST_EXECUTE, DC_INST_PRINT_STACK, DC_INST_CLEAR_STACK,
+        DC_INST_STACK_LEN, DC_INST_DUPLICATE, DC_INST_SWAP, XC_INST_POP, DC_INST_ASCIIFY, DC_INST_PRINT_STREAM,
+        DC_INST_INVALID, DC_INST_INVALID, DC_INST_INVALID, DC_INST_INVALID, DC_INST_INVALID, DC_INST_INVALID,
+        XC_INST_PRINT, DC_INST_NQUIT, XC_INST_SCALE_FUNC]
+}
+
+fn dcLexRegister(g: mut &G): Res {
+    if (g.flags & DC_FLAG_X) != 0 && isSpaceC(peekCh(&g)) {
+        lexWhitespace(mut &g)              // eats whitespace (but not newline)
+        g.pos += 1                          // xc_lex_name() expects this
+        lexName(mut &g)
+    } else {
+        g.strnum = strFromBytes(&[byte(peekCh(&g))])
+        g.pos += 1
+        g.lex = XC_LEX_NAME
+    }
+    return Ok(0)
+}
+
+fn dcLexString(g: mut &G): Res {
+    g.lex = XC_LEX_STR
+    g.strnum = ""
+    var depth = 1
+    while true {
+        let c = peekInbuf(mut &g)
+        if c == 0 { return Err(fail("unterminated string")) }
+        if c == int('[') { depth += 1 }
+        if c == int(']') {
+            depth -= 1
+            if depth == 0 { break }
+        }
+        if c == int('\n') { g.lexLine += 1 }
+        g.strnum += strFromBytes(&[byte(c)])
+        g.pos += 1
+    }
+    g.pos += 1                              // skip trailing ']'
+    g.errLine = g.lexLine
+    return Ok(0)
+}
+
+fn dcLexToken(g: mut &G): Res {
+    let regs = [XC_LEX_OP_REL_EQ, XC_LEX_OP_REL_LE, XC_LEX_OP_REL_GE, XC_LEX_OP_REL_NE, XC_LEX_OP_REL_LT,
+                XC_LEX_OP_REL_GT, DC_LEX_SCOLON, DC_LEX_COLON, DC_LEX_ELSE, DC_LEX_LOAD, DC_LEX_LOAD_POP,
+                DC_LEX_OP_ASSIGN, DC_LEX_STORE_PUSH]
+    for r in regs { if g.lexLast == r { return dcLexRegister(mut &g) } }
+    let c = eatInbuf(mut &g)
+    if c >= int('%') && c <= int('~') {
+        let t = dcCharToLex()[c - int('%')]
+        if t != XC_LEX_INVALID {
+            g.lex = t
+            return Ok(0)
+        }
+    }
+    if c == int('\n') {
+        g.lexLine += 1
+        g.lex = XC_LEX_NLINE
+    } else if c == int('\t') || c == 11 || c == 12 || c == int('\r') || c == int(' ') {
+        lexWhitespace(mut &g)
+    } else if c == int('!') {
+        let c2 = peekCh(&g)
+        if c2 == int('=') { g.lex = XC_LEX_OP_REL_NE }
+        else if c2 == int('<') { g.lex = XC_LEX_OP_REL_LE }
+        else if c2 == int('>') { g.lex = XC_LEX_OP_REL_GE }
+        else { return Err(errBadCharacter(c)) }
+        g.pos += 1
+    } else if c == int('#') {
+        lexLineComment(mut &g)
+    } else if c == int('.') {
+        if isDigitC(peekCh(&g)) { try lexNumber(mut &g, c) } else { return Err(errBadCharacter(c)) }
+    } else if isDigitC(c) || (c >= int('A') && c <= int('F')) {
+        try lexNumber(mut &g, c)
+    } else if c == int('[') {
+        try dcLexString(mut &g)
+    } else {
+        g.lex = XC_LEX_INVALID
+        return Err(errBadCharacter(c))
+    }
+    return Ok(0)
+}
+
+// ---------------------------------------------------------------- bc parser
+
+// BcId: a name and an index (for the maps, a sorted array searched by name)
+pub type Id = record { name: str; idx: int }
+
+pub type Func = record {
+    code: []int
+    labels: []int
+    autos: []Id
+    strs: []str
+    consts: []str
+    nparams: int
+    voidfunc: bool
+}
+
+fn funcNew(): Func {
+    return Func{code: [], labels: [], autos: [], strs: [], consts: [], nparams: 0, voidfunc: false}
+}
+
+// bc_map_find_ge
+fn mapFindGe(v: &[]Id, name: &str): int {
+    var low = 0
+    var high = len(v)
+    while low < high {
+        let mid = (low + high) / 2
+        if name == v[mid].name { return mid }
+        if cstrLess(name, &v[mid].name) { high = mid } else { low = mid + 1 }
+    }
+    return low
+}
+
+// strcmp(a, b) < 0 (names have no NULs)
+fn cstrLess(a: &str, b: &str): bool {
+    let n = mini(len(a), len(b))
+    for i in 0..n {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    return len(a) < len(b)
+}
+
+type Ins = record { inserted: bool; pos: int }
+
+// bc_map_insert
+fn mapInsert(v: mut &[]Id, e: &Id): Ins {
+    let n = mapFindGe(v, &e.name)
+    if n == len(v) {
+        append(v, Id{name: e.name.clone(), idx: e.idx})
+        return Ins{inserted: true, pos: n}
+    }
+    if e.name == v[n].name { return Ins{inserted: false, pos: n} }
+    append(v, Id{name: "", idx: 0})
+    var i = len(v) - 1
+    while i > n {
+        v[i] = Id{name: v[i - 1].name.clone(), idx: v[i - 1].idx}
+        i -= 1
+    }
+    v[n] = Id{name: e.name.clone(), idx: e.idx}
+    return Ins{inserted: true, pos: n}
+}
+
+// bc_map_find_exact: -1 when absent
+fn mapFindExact(v: &[]Id, name: &str): int {
+    let i = mapFindGe(v, name)
+    if i >= len(v) { return -1 }
+    if name == v[i].name { return i }
+    return -1
+}
+
+fn pushCode(g: mut &G, b: int) { append(mut &g.fns[g.fidx].code, b) }
+
+fn parsePush(g: mut &G, i: int) { pushCode(mut &g, i & 255) }
+
+// xc_parse_pushName: the name and a NUL
+fn parsePushName(g: mut &G, name: &str) {
+    for i in 0..len(name) { pushCode(mut &g, int(name[i])) }
+    pushCode(mut &g, 0)
+}
+
+const SMALL_INDEX_LIMIT: int = 248
+
+// bc_vec_pushIndex
+fn pushIndex(g: mut &G, idx0: int) {
+    var idx = idx0
+    if idx < SMALL_INDEX_LIMIT {
+        pushCode(mut &g, idx)
+        return
+    }
+    var amt = 8
+    var mask = 0xff << 56
+    while true {
+        if (idx & mask) != 0 { break }
+        mask = (mask >> 8) & 0x00ffffffffffffff
+        amt -= 1
+    }
+    pushCode(mut &g, (SMALL_INDEX_LIMIT - 1) + amt)
+    while true {
+        pushCode(mut &g, idx & 255)
+        idx = idx >> 8
+        if idx == 0 { break }
+    }
+}
+
+fn parsePushInstAndIndex(g: mut &G, inst: int, idx: int) {
+    parsePush(mut &g, inst)
+    pushIndex(mut &g, idx)
+}
+
+fn pushJump(g: mut &G, idx: int) { parsePushInstAndIndex(mut &g, BC_INST_JUMP, idx) }
+fn pushJumpZero(g: mut &G, idx: int) { parsePushInstAndIndex(mut &g, BC_INST_JUMP_ZERO, idx) }
+
+fn parsePushStr(g: mut &G): Res {
+    let s = g.strnum.clone()
+    parsePushInstAndIndex(mut &g, XC_INST_STR, len(g.fns[g.fidx].strs))
+    append(mut &g.fns[g.fidx].strs, s)
+    return lexNext(mut &g)
+}
+
+fn parsePushNum(g: mut &G) {
+    let num = g.strnum.clone()
+    var idx = 0
+    if g.isBc {
+        idx = len(g.fns[g.fidx].consts)
+        append(mut &g.fns[g.fidx].consts, num)
+    } else {
+        idx = len(g.progConsts)
+        append(mut &g.progConsts, num)
+    }
+    parsePushInstAndIndex(mut &g, XC_INST_NUM, idx)
+}
+
+fn parseTextInit(g: mut &G, text: &str): Res {
+    g.inbuf = text.clone()
+    g.pos = 0
+    g.nextAt = -1
+    g.lex = XC_LEX_INVALID
+    g.lexLast = XC_LEX_INVALID
+    return lexNext(mut &g)
+}
+
+fn bcProgramAddFunc(g: mut &G, name: &str): int {
+    let e = Id{name: name.clone(), idx: len(g.fns)}
+    let ins = mapInsert(mut &g.fnMap, &e)
+    let idx = g.fnMap[ins.pos].idx
+    if !ins.inserted {
+        g.fns[idx] = funcNew()
+    } else {
+        append(mut &g.fns, funcNew())
+    }
+    return idx
+}
+
+fn tokenToInst(t: int): int { return t - XC_LEX_OP_POWER + XC_INST_POWER }
+
+// precedence (low nibble) and associativity (0x10: left) of the operators from XC_LEX_NEG
+fn opsPrecAndAssoc(): []int {
+    return [1, 0x16, 0x16, 0x16, 0x16, 0x16, 0x16, 2, 0x13, 0x13, 0x13, 0x14, 0x14, 1, 0x17, 0x17,
+            5, 5, 5, 5, 5, 5, 5, 0, 0]
+}
+
+fn topOp(g: &G): int { return g.ops[len(g.ops) - 1] }
+
+fn parseOperator(g: mut &G, typ: int, start: int, nexprs: mut &int) {
+    let tab = opsPrecAndAssoc()
+    let r = tab[typ - XC_LEX_NEG] & 15
+    let left = (tab[typ - XC_LEX_NEG] & 0x10) != 0
+    while len(g.ops) > start {
+        let t = topOp(&g)
+        if t == BC_LEX_LPAREN { break }
+        let l = tab[t - XC_LEX_NEG] & 15
+        if l >= r && (l != r || !left) { break }
+        parsePush(mut &g, tokenToInst(t))
+        pop(mut &g.ops)
+        if t != BC_LEX_OP_BOOL_NOT && t != XC_LEX_NEG { nexprs -= 1 }
+    }
+    append(mut &g.ops, typ)
+}
+
+fn parseRightParen(g: mut &G, opsBgn: int, nexs: mut &int): Res {
+    if len(g.ops) <= opsBgn { return Err(errAt(&g, "bad expression")) }
+    var top = topOp(&g)
+    while top != BC_LEX_LPAREN {
+        parsePush(mut &g, tokenToInst(top))
+        pop(mut &g.ops)
+        if top != BC_LEX_OP_BOOL_NOT && top != XC_LEX_NEG { nexs -= 1 }
+        if len(g.ops) <= opsBgn { return Err(errAt(&g, "bad expression")) }
+        top = topOp(&g)
+    }
+    pop(mut &g.ops)
+    return Ok(0)
+}
+
+fn parseParams(g: mut &G, flags0: int): Res {
+    let flags = (flags0 & ~(BC_PARSE_PRINT | BC_PARSE_REL)) | BC_PARSE_ARRAY
+    try lexNext(mut &g)
+    var nparams = 0
+    if g.lex != BC_LEX_RPAREN {
+        while true {
+            try parseExpr(mut &g, flags)
+            nparams += 1
+            if g.lex != BC_LEX_COMMA {
+                if g.lex == BC_LEX_RPAREN { break }
+                return Err(errAt(&g, "bad token"))
+            }
+            try lexNext(mut &g)
+        }
+    }
+    parsePushInstAndIndex(mut &g, BC_INST_CALL, nparams)
+    return Ok(0)
+}
+
+fn parseCall(g: mut &G, name: &str, flags: int): Res {
+    try parseParams(mut &g, flags)
+    if g.lex != BC_LEX_RPAREN { return Err(errAt(&g, "bad token")) }
+    var idx = mapFindExact(&g.fnMap, name)
+    if idx < 0 {
+        bcProgramAddFunc(mut &g, name)
+        idx = mapFindExact(&g.fnMap, name)
+    }
+    pushIndex(mut &g, g.fnMap[idx].idx)
+    return lexNext(mut &g)
+}
+
+// zbc_parse_name: the type is the instruction of what was parsed (in prev)
+fn parseName(g: mut &G, typ: mut &int, flags0: int): Res {
+    var flags = flags0
+    let name = g.strnum.clone()
+    try lexNext(mut &g)
+    if g.lex == BC_LEX_LBRACKET {
+        try lexNext(mut &g)
+        if g.lex == BC_LEX_RBRACKET {
+            if (flags & BC_PARSE_ARRAY) == 0 { return Err(errAt(&g, "bad expression")) }
+            typ = XC_INST_ARRAY
+        } else {
+            typ = XC_INST_ARRAY_ELEM
+            flags = flags & ~(BC_PARSE_PRINT | BC_PARSE_REL)
+            try parseExpr(mut &g, flags)
+        }
+        try lexNext(mut &g)
+        parsePush(mut &g, typ)
+        parsePushName(mut &g, &name)
+    } else if g.lex == BC_LEX_LPAREN {
+        if (flags & BC_PARSE_NOCALL) != 0 { return Err(errAt(&g, "bad token")) }
+        typ = BC_INST_CALL
+        try parseCall(mut &g, &name, flags)
+    } else {
+        typ = XC_INST_VAR
+        parsePush(mut &g, XC_INST_VAR)
+        parsePushName(mut &g, &name)
+    }
+    return Ok(0)
+}
+
+fn parseRead(g: mut &G): Res {
+    try lexNext(mut &g)
+    if g.lex != BC_LEX_LPAREN { return Err(errAt(&g, "bad token")) }
+    try lexNext(mut &g)
+    if g.lex != BC_LEX_RPAREN { return Err(errAt(&g, "bad token")) }
+    parsePush(mut &g, XC_INST_READ)
+    return Ok(0)
+}
+
+fn parseBuiltin(g: mut &G, typ: int, flags0: int, prev: mut &int): Res {
+    try lexNext(mut &g)
+    if g.lex != BC_LEX_LPAREN { return Err(errAt(&g, "bad token")) }
+    let flags = (flags0 & ~(BC_PARSE_PRINT | BC_PARSE_REL)) | BC_PARSE_ARRAY
+    try lexNext(mut &g)
+    try parseExpr(mut &g, flags)
+    if g.lex != BC_LEX_RPAREN { return Err(errAt(&g, "bad token")) }
+    prev = if typ == BC_LEX_KEY_LENGTH { XC_INST_LENGTH } else { XC_INST_SQRT }
+    parsePush(mut &g, prev)
+    return Ok(0)
+}
+
+fn parseScale(g: mut &G, typ: mut &int, flags0: int): Res {
+    var flags = flags0
+    try lexNext(mut &g)
+    if g.lex != BC_LEX_LPAREN {
+        typ = XC_INST_SCALE
+        parsePush(mut &g, XC_INST_SCALE)
+        return Ok(0)
+    }
+    typ = XC_INST_SCALE_FUNC
+    flags = flags & ~(BC_PARSE_PRINT | BC_PARSE_REL)
+    try lexNext(mut &g)
+    try parseExpr(mut &g, flags)
+    if g.lex != BC_LEX_RPAREN { return Err(errAt(&g, "bad token")) }
+    parsePush(mut &g, XC_INST_SCALE_FUNC)
+    return lexNext(mut &g)
+}
+
+fn parseIncdec(g: mut &G, prev: mut &int, nexs: mut &int, flags: int): Res {
+    let etype = prev
+    var inst = 0
+    if etype == XC_INST_VAR || etype == XC_INST_ARRAY_ELEM || etype == XC_INST_SCALE || etype == BC_INST_LAST || etype == XC_INST_IBASE || etype == XC_INST_OBASE {
+        inst = BC_INST_INC_POST + (if g.lex != BC_LEX_OP_INC { 1 } else { 0 })
+        prev = inst
+        parsePush(mut &g, inst)
+        return lexNext(mut &g)
+    }
+    inst = BC_INST_INC_PRE + (if g.lex != BC_LEX_OP_INC { 1 } else { 0 })
+    prev = inst
+    try lexNext(mut &g)
+    let typ = g.lex
+    // Because we parse the next part of the expression right here, we need to increment this.
+    nexs += 1
+    if typ == XC_LEX_NAME {
+        try parseName(mut &g, mut &prev, flags | BC_PARSE_NOCALL)
+    } else if typ == BC_LEX_KEY_IBASE || typ == BC_LEX_KEY_LAST || typ == BC_LEX_KEY_OBASE {
+        parsePush(mut &g, typ - BC_LEX_KEY_IBASE + XC_INST_IBASE)
+        try lexNext(mut &g)
+    } else if typ == BC_LEX_KEY_SCALE {
+        try lexNext(mut &g)
+        if g.lex == BC_LEX_LPAREN { return Err(errAt(&g, "bad token")) }
+        parsePush(mut &g, XC_INST_SCALE)
+    } else {
+        return Err(errAt(&g, "bad token"))
+    }
+    parsePush(mut &g, inst)
+    return Ok(0)
+}
+
+fn instIsLeaf(p: int): bool {
+    return (p >= XC_INST_NUM && p <= XC_INST_SQRT) || p == BC_INST_INC_POST || p == BC_INST_DEC_POST
+}
+
+fn parseLeaf(prev: int, binLast: bool, rparen: bool): bool {
+    return !binLast && (rparen || instIsLeaf(prev))
+}
+
+fn parseMinus(g: mut &G, prev: mut &int, opsBgn: int, rparen: bool, binLast: bool, nexprs: mut &int): Res {
+    try lexNext(mut &g)
+    let typ = if parseLeaf(prev, binLast, rparen) { XC_LEX_OP_MINUS } else { XC_LEX_NEG }
+    prev = tokenToInst(typ)
+    if typ != XC_LEX_OP_MINUS {
+        append(mut &g.ops, typ)
+    } else {
+        parseOperator(mut &g, typ, opsBgn, mut &nexprs)
+    }
+    return Ok(0)
+}
+
+fn parsePrint(g: mut &G): Res {
+    while true {
+        try lexNext(mut &g)
+        let typ = g.lex
+        if typ == XC_LEX_STR {
+            try parsePushStr(mut &g)
+        } else {
+            try parseExpr(mut &g, 0)
+        }
+        parsePush(mut &g, XC_INST_PRINT_POP)
+        if g.lex != BC_LEX_COMMA { break }
+    }
+    return Ok(0)
+}
+
+fn parseReturn(g: mut &G): Res {
+    try lexNext(mut &g)
+    let t = g.lex
+    if t == XC_LEX_NLINE || t == BC_LEX_SCOLON || t == BC_LEX_RBRACE {
+        parsePush(mut &g, BC_INST_RET0)
+    } else {
+        try parseExpr(mut &g, 0)
+        if t != BC_LEX_LPAREN || g.lexLast != BC_LEX_RPAREN {
+            try posixRequires(&g, "parentheses around return expressions")
+        }
+        parsePush(mut &g, XC_INST_RET)
+    }
+    return Ok(0)
+}
+
+fn rewriteLabelToCurrent(g: mut &G, idx: int) {
+    g.fns[g.fidx].labels[idx] = len(g.fns[g.fidx].code)
+}
+
+fn pushLabel(g: mut &G, v: int): int {
+    append(mut &g.fns[g.fidx].labels, v)
+    return len(g.fns[g.fidx].labels) - 1
+}
+
+fn parseStmt(g: mut &G): Res { return parseStmtPossiblyAuto(mut &g, false) }
+
+fn parseStmtAllowNlineBefore(g: mut &G, afterX: &str): Res {
+    try lexNextAndSkipNline(mut &g)
+    if g.lex == XC_LEX_NLINE { return Err(fail("no statement after '" + afterX + "'")) }
+    return parseStmt(mut &g)
+}
+
+fn parseIf(g: mut &G): Res {
+    try lexNext(mut &g)
+    if g.lex != BC_LEX_LPAREN { return Err(errAt(&g, "bad token")) }
+    try lexNext(mut &g)
+    try parseExpr(mut &g, BC_PARSE_REL)
+    if g.lex != BC_LEX_RPAREN { return Err(errAt(&g, "bad token")) }
+    var ipIdx = pushLabel(mut &g, 0)
+    pushJumpZero(mut &g, ipIdx)
+    try parseStmtAllowNlineBefore(mut &g, "if")
+    if g.lex == BC_LEX_KEY_ELSE {
+        let ip2Idx = pushLabel(mut &g, 0)
+        pushJump(mut &g, ip2Idx)
+        rewriteLabelToCurrent(mut &g, ipIdx)
+        ipIdx = ip2Idx
+        try parseStmtAllowNlineBefore(mut &g, "else")
+    }
+    rewriteLabelToCurrent(mut &g, ipIdx)
+    return Ok(0)
+}
+
+fn parseWhile(g: mut &G): Res {
+    try lexNext(mut &g)
+    if g.lex != BC_LEX_LPAREN { return Err(errAt(&g, "bad token")) }
+    try lexNext(mut &g)
+    let condIdx = pushLabel(mut &g, len(g.fns[g.fidx].code))
+    let ipIdx = condIdx + 1
+    append(mut &g.conds, condIdx)
+    append(mut &g.exits, ipIdx)
+    pushLabel(mut &g, ipIdx)
+    try parseExpr(mut &g, BC_PARSE_REL)
+    if g.lex != BC_LEX_RPAREN { return Err(errAt(&g, "bad token")) }
+    pushJumpZero(mut &g, ipIdx)
+    try parseStmtAllowNlineBefore(mut &g, "while")
+    pushJump(mut &g, condIdx)
+    rewriteLabelToCurrent(mut &g, ipIdx)
+    pop(mut &g.exits)
+    pop(mut &g.conds)
+    return Ok(0)
+}
+
+fn parseFor(g: mut &G): Res {
+    try lexNext(mut &g)
+    if g.lex != BC_LEX_LPAREN { return Err(errAt(&g, "bad token")) }
+    try lexNext(mut &g)
+    if g.lex != BC_LEX_SCOLON {
+        let s = parseExpr(mut &g, 0)
+        parsePush(mut &g, XC_INST_POP)
+        try s
+    } else {
+        try posixDoesNotAllowEmptyFor(&g, "init")
+    }
+    if g.lex != BC_LEX_SCOLON { return Err(errAt(&g, "bad token")) }
+    try lexNext(mut &g)
+    let condIdx = pushLabel(mut &g, len(g.fns[g.fidx].code))
+    let updateIdx = condIdx + 1
+    let bodyIdx = updateIdx + 1
+    let exitIdx = bodyIdx + 1
+    if g.lex != BC_LEX_SCOLON {
+        try parseExpr(mut &g, BC_PARSE_REL)
+    } else {
+        g.strnum = "1"
+        parsePushNum(mut &g)
+        try posixDoesNotAllowEmptyFor(&g, "condition")
+    }
+    if g.lex != BC_LEX_SCOLON { return Err(errAt(&g, "bad token")) }
+    try lexNext(mut &g)
+    pushJumpZero(mut &g, exitIdx)
+    pushJump(mut &g, bodyIdx)
+    append(mut &g.conds, updateIdx)
+    pushLabel(mut &g, len(g.fns[g.fidx].code))
+    if g.lex != BC_LEX_RPAREN {
+        try parseExpr(mut &g, 0)
+        if g.lex != BC_LEX_RPAREN { return Err(errAt(&g, "bad token")) }
+        parsePush(mut &g, XC_INST_POP)
+    } else {
+        try posixDoesNotAllowEmptyFor(&g, "update")
+    }
+    pushJump(mut &g, condIdx)
+    pushLabel(mut &g, len(g.fns[g.fidx].code))
+    append(mut &g.exits, exitIdx)
+    pushLabel(mut &g, exitIdx)
+    try parseStmtAllowNlineBefore(mut &g, "for")
+    pushJump(mut &g, updateIdx)
+    rewriteLabelToCurrent(mut &g, exitIdx)
+    pop(mut &g.exits)
+    pop(mut &g.conds)
+    return Ok(0)
+}
+
+fn parseBreakOrContinue(g: mut &G, typ: int): Res {
+    var i = 0
+    if typ == BC_LEX_KEY_CONTINUE && len(g.conds) == 0 { return Err(errAt(&g, "bad token")) }
+    if typ == BC_LEX_KEY_BREAK {
+        if len(g.exits) == 0 { return Err(errAt(&g, "bad token")) }       // none of the enclosing blocks is a loop
+        i = g.exits[len(g.exits) - 1]
+    } else {
+        i = g.conds[len(g.conds) - 1]
+    }
+    pushJump(mut &g, i)
+    return lexNext(mut &g)
+}
+
+// BcType
+const BC_TYPE_VAR: int = 0
+const BC_TYPE_ARRAY: int = 1
+const BC_TYPE_REF: int = 2
+
+fn funcInsert(g: mut &G, name: &str, typ: int): Res {
+    for a in &g.fns[g.fidx].autos {
+        if name == a.name && typ == a.idx {
+            return Err(fail("duplicate function parameter or auto name"))
+        }
+    }
+    append(mut &g.fns[g.fidx].autos, Id{name: name.clone(), idx: typ})
+    return Ok(0)
+}
+
+fn parseFuncdef(g: mut &G): Res {
+    try lexNext(mut &g)
+    if g.lex != XC_LEX_NAME { return Err(errAt(&g, "bad function definition")) }
+    var voidfunc = g.strnum == "void"
+    try lexNext(mut &g)
+    voidfunc = voidfunc && g.lex == XC_LEX_NAME
+    if voidfunc { try lexNext(mut &g) }
+    if g.lex != BC_LEX_LPAREN { return Err(errAt(&g, "bad function definition")) }
+    let fname = g.strnum.clone()
+    g.fidx = bcProgramAddFunc(mut &g, &fname)
+    g.fns[g.fidx].voidfunc = voidfunc
+    try lexNext(mut &g)
+    var comma = false
+    while g.lex != BC_LEX_RPAREN {
+        var t = BC_TYPE_VAR
+        if g.lex == XC_LEX_OP_MULTIPLY {
+            t = BC_TYPE_REF
+            try lexNext(mut &g)
+            try posixDoesNotAllow(&g, "references")
+        }
+        if g.lex != XC_LEX_NAME { return Err(errAt(&g, "bad function definition")) }
+        g.fns[g.fidx].nparams += 1
+        let name = g.strnum.clone()
+        try lexNext(mut &g)
+        if g.lex == BC_LEX_LBRACKET {
+            if t == BC_TYPE_VAR { t = BC_TYPE_ARRAY }
+            try lexNext(mut &g)
+            if g.lex != BC_LEX_RBRACKET { return Err(errAt(&g, "bad function definition")) }
+            try lexNext(mut &g)
+        } else if t == BC_TYPE_REF {
+            return Err(errAt(&g, "vars can't be references"))
+        }
+        comma = g.lex == BC_LEX_COMMA
+        if comma { try lexNext(mut &g) }
+        try funcInsert(mut &g, &name, t)
+    }
+    if comma { return Err(errAt(&g, "bad function definition")) }
+    try lexNext(mut &g)
+    if g.lex != BC_LEX_LBRACE {
+        try posixRequires(&g, "the left brace be on the same line as the function header")
+    }
+    try lexSkipIfAtNline(mut &g)
+    if g.lex != BC_LEX_LBRACE { return Err(fail("function { body } expected")) }
+    g.inFuncdef += 1          // to determine whether "return" stmt is allowed, and such
+    let s = parseStmtPossiblyAuto(mut &g, true)
+    g.inFuncdef -= 1
+    try s
+    parsePush(mut &g, BC_INST_RET0)
+    g.fidx = BC_PROG_MAIN
+    return Ok(0)
+}
+
+fn parseAuto(g: mut &G): Res {
+    try lexNext(mut &g)
+    while true {
+        if g.lex != XC_LEX_NAME { return Err(errAt(&g, "bad 'auto' syntax")) }
+        let name = g.strnum.clone()
+        try lexNext(mut &g)
+        var t = BC_TYPE_VAR
+        if g.lex == BC_LEX_LBRACKET {
+            t = BC_TYPE_ARRAY
+            try lexNext(mut &g)
+            if g.lex != BC_LEX_RBRACKET { return Err(errAt(&g, "bad 'auto' syntax")) }
+            try lexNext(mut &g)
+        }
+        try funcInsert(mut &g, &name, t)
+        if g.lex == XC_LEX_NLINE || g.lex == BC_LEX_SCOLON { break }
+        if g.lex != BC_LEX_COMMA { return Err(errAt(&g, "bad 'auto' syntax")) }
+        try lexNext(mut &g)               // skip comma
+    }
+    return Ok(0)
+}
+
+fn parseStmtPossiblyAuto(g: mut &G, autoAllowed: bool): Res {
+    if g.lex == XC_LEX_NLINE { return Ok(0) }
+    if g.lex == BC_LEX_SCOLON { return Ok(0) }
+    if g.lex == BC_LEX_LBRACE {
+        while true {
+            try lexNext(mut &g)
+            if g.lex != XC_LEX_NLINE { break }
+        }
+        if autoAllowed && g.lex == BC_LEX_KEY_AUTO { try parseAuto(mut &g) }
+        while g.lex != BC_LEX_RBRACE {
+            try parseStmt(mut &g)
+            if g.lex == BC_LEX_RBRACE { break }
+            if g.lex != BC_LEX_SCOLON && g.lex != XC_LEX_NLINE { return Err(errAt(&g, "bad statement terminator")) }
+            try lexNext(mut &g)
+        }
+        return lexNext(mut &g)
+    }
+    let t = g.lex
+    if t == XC_LEX_OP_MINUS || t == BC_LEX_OP_INC || t == BC_LEX_OP_DEC || t == BC_LEX_OP_BOOL_NOT || t == BC_LEX_LPAREN || t == XC_LEX_NAME || t == XC_LEX_NUMBER || t == BC_LEX_KEY_IBASE || t == BC_LEX_KEY_LAST || t == BC_LEX_KEY_LENGTH || t == BC_LEX_KEY_OBASE || t == BC_LEX_KEY_READ || t == BC_LEX_KEY_SCALE || t == BC_LEX_KEY_SQRT {
+        return parseExpr(mut &g, BC_PARSE_PRINT)
+    } else if t == XC_LEX_STR {
+        try parsePushStr(mut &g)
+        parsePush(mut &g, XC_INST_PRINT_STR)
+    } else if t == BC_LEX_KEY_BREAK || t == BC_LEX_KEY_CONTINUE {
+        return parseBreakOrContinue(mut &g, t)
+    } else if t == BC_LEX_KEY_FOR {
+        return parseFor(mut &g)
+    } else if t == BC_LEX_KEY_HALT {
+        parsePush(mut &g, BC_INST_HALT)
+        return lexNext(mut &g)
+    } else if t == BC_LEX_KEY_IF {
+        return parseIf(mut &g)
+    } else if t == BC_LEX_KEY_LIMITS {
+        bb.out("BC_BASE_MAX     = 999\nBC_DIM_MAX      = 2147483647\nBC_SCALE_MAX    = 4294967295\n"
+               + "BC_STRING_MAX   = 4294967294\nMAX Exponent    = 999999999\nNumber of vars  = 999999999\n")
+        return lexNext(mut &g)
+    } else if t == BC_LEX_KEY_PRINT {
+        return parsePrint(mut &g)
+    } else if t == BC_LEX_KEY_QUIT {
+        bcQuit(&g)
+    } else if t == BC_LEX_KEY_RETURN {
+        if g.inFuncdef == 0 { return Err(fail("'return' not in a function")) }
+        return parseReturn(mut &g)
+    } else if t == BC_LEX_KEY_WHILE {
+        return parseWhile(mut &g)
+    } else {
+        return Err(errAt(&g, "bad token"))
+    }
+    return Ok(0)
+}
+
+fn parseStmtOrFuncdef(g: mut &G): Res {
+    if g.lex == BC_LEX_KEY_DEFINE { return parseFuncdef(mut &g) }
+    return parseStmt(mut &g)
+}
+
+fn lexAllowedInBcExpr(t: int): bool {
+    if t >= 5 && t <= 31 { return true }
+    return t == 32 || t == 33 || t == 47 || t == 48 || t == 50 || t == 51 || t == 55 || t == 57 || t == 58
+}
+
+fn parseExpr(g: mut &G, flags: int): Res {
+    var prev = XC_INST_PRINT
+    var nexprs = 0
+    let opsBgn = len(g.ops)
+    var nparens = 0
+    var nrelops = 0
+    let parenFirst = g.lex == BC_LEX_LPAREN
+    var rprn = false
+    var assign = false
+    var incdec = false
+    var binLast = true
+    while true {
+        let t = g.lex
+        if !lexAllowedInBcExpr(t) { break }
+        var getToken = false
+        var exitLoop = false
+        if t == BC_LEX_OP_INC || t == BC_LEX_OP_DEC {
+            if incdec { return Err(errAt(&g, "bad assignment: left side must be variable or array element")) }
+            try parseIncdec(mut &g, mut &prev, mut &nexprs, flags)
+            incdec = true
+            rprn = false
+            binLast = false
+        } else if t == XC_LEX_OP_MINUS {
+            try parseMinus(mut &g, mut &prev, opsBgn, rprn, binLast, mut &nexprs)
+            rprn = false
+            binLast = prev == XC_INST_MINUS
+            if binLast { incdec = false }
+        } else if (t >= BC_LEX_OP_ASSIGN_POWER && t <= BC_LEX_OP_ASSIGN) || (t >= XC_LEX_OP_POWER && t <= XC_LEX_OP_PLUS) || (t >= XC_LEX_OP_REL_EQ && t <= XC_LEX_OP_REL_GT) || t == BC_LEX_OP_BOOL_NOT || t == BC_LEX_OP_BOOL_OR || t == BC_LEX_OP_BOOL_AND {
+            if t >= BC_LEX_OP_ASSIGN_POWER && t <= BC_LEX_OP_ASSIGN {
+                if prev != XC_INST_VAR && prev != XC_INST_ARRAY_ELEM && prev != XC_INST_SCALE && prev != XC_INST_IBASE && prev != XC_INST_OBASE && prev != BC_INST_LAST {
+                    return Err(errAt(&g, "bad assignment: left side must be variable or array element"))
+                }
+            }
+            if t == BC_LEX_OP_BOOL_NOT {
+                if !binLast && g.lexLast != BC_LEX_OP_BOOL_NOT { return Err(errAt(&g, "bad expression")) }
+            } else if prev == XC_INST_BOOL_NOT {
+                return Err(errAt(&g, "bad expression"))
+            }
+            if t >= XC_LEX_OP_REL_EQ && t <= XC_LEX_OP_REL_GT { nrelops += 1 }
+            prev = tokenToInst(t)
+            parseOperator(mut &g, t, opsBgn, mut &nexprs)
+            rprn = false
+            incdec = false
+            getToken = true
+            binLast = t != BC_LEX_OP_BOOL_NOT
+        } else if t == BC_LEX_LPAREN {
+            if parseLeaf(prev, binLast, rprn) { return Err(errAt(&g, "bad expression")) }
+            append(mut &g.ops, t)
+            nparens += 1
+            getToken = true
+            rprn = false
+            incdec = false
+        } else if t == BC_LEX_RPAREN {
+            if binLast || prev == XC_INST_BOOL_NOT { return Err(errAt(&g, "bad expression")) }
+            if nparens == 0 {
+                exitLoop = true
+            } else {
+                try parseRightParen(mut &g, opsBgn, mut &nexprs)
+                nparens -= 1
+                getToken = true
+                rprn = true
+                binLast = false
+                incdec = false
+            }
+        } else if t == XC_LEX_NAME {
+            if parseLeaf(prev, binLast, rprn) { return Err(errAt(&g, "bad expression")) }
+            try parseName(mut &g, mut &prev, flags & ~BC_PARSE_NOCALL)
+            rprn = prev == BC_INST_CALL
+            binLast = false
+            nexprs += 1
+        } else if t == XC_LEX_NUMBER {
+            if parseLeaf(prev, binLast, rprn) { return Err(errAt(&g, "bad expression")) }
+            parsePushNum(mut &g)
+            prev = XC_INST_NUM
+            getToken = true
+            rprn = false
+            binLast = false
+            nexprs += 1
+        } else if t == BC_LEX_KEY_IBASE || t == BC_LEX_KEY_LAST || t == BC_LEX_KEY_OBASE {
+            if parseLeaf(prev, binLast, rprn) { return Err(errAt(&g, "bad expression")) }
+            prev = t - BC_LEX_KEY_IBASE + XC_INST_IBASE
+            parsePush(mut &g, prev)
+            getToken = true
+            rprn = false
+            binLast = false
+            nexprs += 1
+        } else if t == BC_LEX_KEY_LENGTH || t == BC_LEX_KEY_SQRT {
+            if parseLeaf(prev, binLast, rprn) { return Err(errAt(&g, "bad expression")) }
+            try parseBuiltin(mut &g, t, flags, mut &prev)
+            getToken = true
+            rprn = false
+            binLast = false
+            incdec = false
+            nexprs += 1
+        } else if t == BC_LEX_KEY_READ {
+            if parseLeaf(prev, binLast, rprn) { return Err(errAt(&g, "bad expression")) }
+            try parseRead(mut &g)
+            prev = XC_INST_READ
+            getToken = true
+            rprn = false
+            binLast = false
+            incdec = false
+            nexprs += 1
+        } else if t == BC_LEX_KEY_SCALE {
+            if parseLeaf(prev, binLast, rprn) { return Err(errAt(&g, "bad expression")) }
+            try parseScale(mut &g, mut &prev, flags)
+            rprn = false
+            binLast = false
+            nexprs += 1
+        } else {
+            return Err(errAt(&g, "bad token"))
+        }
+        if exitLoop { break }
+        if getToken { try lexNext(mut &g) }
+    }
+    while len(g.ops) > opsBgn {
+        let top = topOp(&g)
+        assign = top >= BC_LEX_OP_ASSIGN_POWER && top <= BC_LEX_OP_ASSIGN
+        if top == BC_LEX_LPAREN || top == BC_LEX_RPAREN { return Err(errAt(&g, "bad expression")) }
+        parsePush(mut &g, tokenToInst(top))
+        if top != BC_LEX_OP_BOOL_NOT && top != XC_LEX_NEG { nexprs -= 1 }
+        pop(mut &g.ops)
+    }
+    if prev == XC_INST_BOOL_NOT || nexprs != 1 { return Err(errAt(&g, "bad expression")) }
+    if (flags & BC_PARSE_REL) == 0 && nrelops != 0 {
+        try posixDoesNotAllow(&g, "comparison operators outside if or loops")
+    } else if (flags & BC_PARSE_REL) != 0 && nrelops > 1 {
+        try posixRequires(&g, "exactly one comparison operator per condition")
+    }
+    if (flags & BC_PARSE_PRINT) != 0 {
+        if parenFirst || !assign { parsePush(mut &g, XC_INST_PRINT) }
+        parsePush(mut &g, XC_INST_POP)
+    }
+    return Ok(0)
+}
+
+// ---------------------------------------------------------------- dc parser
+
+fn dcParseRegister(g: mut &G): Res {
+    try lexNext(mut &g)
+    if g.lex != XC_LEX_NAME { return Err(errAt(&g, "bad token")) }
+    let name = g.strnum.clone()
+    parsePushName(mut &g, &name)
+    return Ok(0)
+}
+
+fn dcParseString(g: mut &G) {
+    let s = g.strnum.clone()
+    parsePushInstAndIndex(mut &g, XC_INST_STR, len(g.strs))
+    append(mut &g.strs, s)
+    append(mut &g.fns, funcNew())
+}
+
+fn dcParseMem(g: mut &G, inst: int, name: bool, store: bool): Res {
+    parsePush(mut &g, inst)
+    if name { try dcParseRegister(mut &g) }
+    if store {
+        parsePush(mut &g, DC_INST_SWAP)
+        parsePush(mut &g, XC_INST_ASSIGN)
+        parsePush(mut &g, XC_INST_POP)
+    }
+    return Ok(0)
+}
+
+fn dcParseCond(g: mut &G, inst: int): Res {
+    parsePush(mut &g, inst)
+    parsePush(mut &g, DC_INST_EXEC_COND)
+    try dcParseRegister(mut &g)
+    try lexNext(mut &g)
+    if g.lex == DC_LEX_ELSE {
+        try dcParseRegister(mut &g)
+        return lexNext(mut &g)
+    }
+    parsePush(mut &g, 0)
+    return Ok(0)
+}
+
+fn dcParseToken(g: mut &G, t: int): Res {
+    var getToken = true
+    if t >= XC_LEX_OP_REL_EQ && t <= XC_LEX_OP_REL_GT {
+        try dcParseCond(mut &g, t - XC_LEX_OP_REL_EQ + XC_INST_REL_EQ)
+        getToken = false
+    } else if t == DC_LEX_SCOLON || t == DC_LEX_COLON {
+        try dcParseMem(mut &g, XC_INST_ARRAY_ELEM, true, t == DC_LEX_COLON)
+    } else if t == XC_LEX_STR {
+        dcParseString(mut &g)
+    } else if t == XC_LEX_NEG {
+        try lexNext(mut &g)
+        if g.lex != XC_LEX_NUMBER { return Err(errAt(&g, "bad token")) }
+        parsePushNum(mut &g)
+        parsePush(mut &g, XC_INST_NEG)
+    } else if t == XC_LEX_NUMBER {
+        parsePushNum(mut &g)
+    } else if t == DC_LEX_READ {
+        parsePush(mut &g, XC_INST_READ)
+    } else if t == DC_LEX_OP_ASSIGN || t == DC_LEX_STORE_PUSH {
+        let assign = t == DC_LEX_OP_ASSIGN
+        let inst = if assign { XC_INST_VAR } else { DC_INST_PUSH_TO_VAR }
+        try dcParseMem(mut &g, inst, true, assign)
+    } else if t == DC_LEX_LOAD || t == DC_LEX_LOAD_POP {
+        let inst = if t == DC_LEX_LOAD_POP { DC_INST_PUSH_VAR } else { DC_INST_LOAD }
+        try dcParseMem(mut &g, inst, true, false)
+    } else if t == DC_LEX_STORE_IBASE || t == DC_LEX_STORE_SCALE || t == DC_LEX_STORE_OBASE {
+        try dcParseMem(mut &g, t - DC_LEX_STORE_IBASE + XC_INST_IBASE, false, true)
+    } else {
+        return Err(errAt(&g, "bad token"))
+    }
+    if getToken { try lexNext(mut &g) }
+    return Ok(0)
+}
+
+fn dcParseExpr(g: mut &G): Res {
+    if g.lex == XC_LEX_NLINE { return lexNext(mut &g) }
+    let i = g.lex - XC_LEX_OP_POWER
+    if i >= 0 {
+        let tab = dcLexToInst()
+        if i < len(tab) && tab[i] != DC_INST_INVALID {
+            parsePush(mut &g, tab[i])
+            return lexNext(mut &g)
+        }
+    }
+    return dcParseToken(mut &g, g.lex)
+}
+
+fn dcParseExprsUntilEof(g: mut &G): Res {
+    while g.lex != XC_LEX_EOF { try dcParseExpr(mut &g) }
+    return Ok(0)
+}
+
+// ---------------------------------------------------------------- program
+
+fn tooFew(): Fail { return fail("stack has too few elements") }
+fn wrongType(): Fail { return fail("variable is wrong type") }
+fn numIsStr(n: &Num): bool { return n.len < 0 }
+fn rsTemp(n: Num): Rs { return Rs{t: XC_RESULT_TEMP, n: n, name: "", idx: 0} }
+fn strNum(idx: int): Num { return Num{num: [], rdx: idx, len: -1, neg: false} }
+
+fn progIsNum(t: int, n: &Num): bool { return t != XC_RESULT_ARRAY && t != XC_RESULT_STR && !numIsStr(n) }
+
+// xc_program_index
+fn indexAt(code: &[int], bgn: mut &int): int {
+    var amt = code[bgn]
+    if amt < SMALL_INDEX_LIMIT {
+        bgn += 1
+        return amt
+    }
+    amt -= SMALL_INDEX_LIMIT - 1
+    var p = bgn + 1
+    bgn += amt + 1
+    var res = 0
+    var i = 0
+    while amt != 0 {
+        res = res | (code[p] << i)
+        p += 1
+        i += 8
+        amt -= 1
+    }
+    return res
+}
+
+fn ipIndex(g: mut &G): int {
+    let top = len(g.exestack) - 1
+    let fi = g.exestack[top].func
+    var p = g.exestack[top].idx
+    let r = indexAt(&g.fns[fi].code, mut &p)
+    g.exestack[top].idx = p
+    return r
+}
+
+// xc_program_name
+fn ipName(g: mut &G): str {
+    let top = len(g.exestack) - 1
+    let fi = g.exestack[top].func
+    var p = g.exestack[top].idx
+    var s = ""
+    while g.fns[fi].code[p] != 0 {
+        s.addByte(byte(g.fns[fi].code[p]))
+        p += 1
+    }
+    g.exestack[top].idx = p + 1
+    return s
+}
+
+fn progStr(g: &G, idx: int): str {
+    if g.isBc { return g.fns[g.exestack[len(g.exestack) - 1].func].strs[idx].clone() }
+    return g.strs[idx].clone()
+}
+
+fn progConst(g: &G, idx: int): str {
+    if g.isBc { return g.fns[g.exestack[len(g.exestack) - 1].func].consts[idx].clone() }
+    return g.progConsts[idx].clone()
+}
+
+fn searchVar(g: mut &G, name: &str): int {
+    let e = Id{name: name.clone(), idx: len(g.vars)}
+    let ins = mapInsert(mut &g.varMap, &e)
+    if ins.inserted {
+        var st: []Num = []
+        append(mut &st, numNew())
+        append(mut &g.vars, st)
+    }
+    return g.varMap[ins.pos].idx
+}
+
+fn newArr(): Arr { return Arr{isRef: false, elems: [numNew()], ref: []} }
+
+fn searchArr(g: mut &G, name: &str): int {
+    let e = Id{name: name.clone(), idx: len(g.arrs)}
+    let ins = mapInsert(mut &g.arrMap, &e)
+    if ins.inserted {
+        var st: []Arr = []
+        append(mut &st, newArr())
+        append(mut &g.arrs, st)
+    }
+    return g.arrMap[ins.pos].idx
+}
+
+type Loc = record { a: int; s: int }
+
+// the array an array name currently stands for (a reference is followed)
+fn arrLoc(g: mut &G, name: &str): Loc {
+    let ai = searchArr(mut &g, name)
+    let top = len(g.arrs[ai]) - 1
+    if g.arrs[ai][top].isRef {
+        var p = 0
+        let vidx = indexAt(&g.arrs[ai][top].ref, mut &p)
+        let nidx = indexAt(&g.arrs[ai][top].ref, mut &p)
+        return Loc{a: vidx, s: nidx}
+    }
+    return Loc{a: ai, s: top}
+}
+
+fn arrExpand(g: mut &G, loc: &Loc, n: int) {
+    while len(g.arrs[loc.a][loc.s].elems) < n { append(mut &g.arrs[loc.a][loc.s].elems, numNew()) }
+}
+
+// zxc_program_num: the number of result ri (a copy). A constant is parsed and becomes a temporary.
+fn progNum(g: mut &G, ri: int): NumRes {
+    let t = g.results[ri].t
+    if t == XC_RESULT_STR || t == XC_RESULT_TEMP || t == BC_RESULT_VOID || t == XC_RESULT_IBASE || t == XC_RESULT_SCALE || t == XC_RESULT_OBASE {
+        return Ok(numCopy(&g.results[ri].n))
+    }
+    if t == XC_RESULT_CONSTANT {
+        let s = progConst(&g, g.results[ri].idx)
+        let n = try numParse(&s, g.ibT)
+        g.results[ri].n = numCopy(&n)
+        g.results[ri].t = XC_RESULT_TEMP
+        return Ok(n)
+    }
+    if t == XC_RESULT_VAR {
+        let name = g.results[ri].name.clone()
+        let vi = searchVar(mut &g, &name)
+        return Ok(numCopy(&g.vars[vi][len(g.vars[vi]) - 1]))
+    }
+    if t == XC_RESULT_ARRAY_ELEM {
+        let name = g.results[ri].name.clone()
+        let loc = arrLoc(mut &g, &name)
+        let idx = g.results[ri].idx
+        arrExpand(mut &g, &loc, idx + 1)
+        return Ok(numCopy(&g.arrs[loc.a][loc.s].elems[idx]))
+    }
+    if t == XC_RESULT_ARRAY { return Ok(numNew()) }
+    if t == BC_RESULT_LAST { return Ok(numCopy(&g.last)) }
+    return Ok(numCopy(&g.one))
+}
+
+// where the number of an assignable result lives
+fn storeNum(g: mut &G, ri: int, n: Num) {
+    let t = g.results[ri].t
+    if t == XC_RESULT_VAR {
+        let name = g.results[ri].name.clone()
+        let vi = searchVar(mut &g, &name)
+        g.vars[vi][len(g.vars[vi]) - 1] = n
+    } else if t == XC_RESULT_ARRAY_ELEM {
+        let name = g.results[ri].name.clone()
+        let loc = arrLoc(mut &g, &name)
+        let idx = g.results[ri].idx
+        arrExpand(mut &g, &loc, idx + 1)
+        g.arrs[loc.a][loc.s].elems[idx] = n
+    } else if t == BC_RESULT_LAST {
+        g.last = n
+    } else if t == BC_RESULT_ONE {
+        g.one = n
+    } else {
+        g.results[ri].n = n
+    }
+}
+
+type BP = record { ln: Num; rn: Num }
+
+// zxc_program_binOpPrep
+fn binOpPrep(g: mut &G, assign: bool): Result[BP, Fail] {
+    if len(g.results) < 2 { return Err(tooFew()) }
+    let ri = len(g.results) - 1
+    let li = ri - 1
+    let ln = try progNum(mut &g, li)
+    let rn = try progNum(mut &g, ri)
+    if !progIsNum(g.results[li].t, &ln) && (!assign || g.results[li].t != XC_RESULT_VAR) {
+        return Err(wrongType())
+    }
+    if !assign && !progIsNum(g.results[ri].t, &ln) { return Err(wrongType()) }
+    return Ok(BP{ln: ln, rn: rn})
+}
+
+// xc_program_binOpRetire: the result replaces the two operands
+fn binOpRetire(g: mut &G, r: Rs) {
+    pop(mut &g.results)
+    g.results[len(g.results) - 1] = r
+}
+
+fn retireTop(g: mut &G, r: Rs) { g.results[len(g.results) - 1] = r }
+
+// zxc_program_prep: the number on top of the stack
+fn prepTop(g: mut &G): NumRes {
+    if len(g.results) == 0 { return Err(tooFew()) }
+    let ri = len(g.results) - 1
+    let n = try progNum(mut &g, ri)
+    if !progIsNum(g.results[ri].t, &n) { return Err(wrongType()) }
+    return Ok(n)
+}
+
+// the table zxc_program_ops
+fn opCall(k: int, a: &Num, b: &Num, scale: int): NumRes {
+    if k == 0 { return numP(a, b, scale) }
+    if k == 1 { return numM(a, b, scale) }
+    if k == 2 { return numD(a, b, scale) }
+    if k == 3 { return numRem(a, b, scale) }
+    if k == 4 { return Ok(numAdd(a, b)) }
+    return Ok(numSub(a, b))
+}
+
+fn progOp(g: mut &G, inst: int): Res {
+    let bp = try binOpPrep(mut &g, false)
+    let res = try opCall(inst - XC_INST_POWER, &bp.ln, &bp.rn, g.scale)
+    binOpRetire(mut &g, rsTemp(res))
+    return Ok(0)
+}
+
+fn progLogical(g: mut &G, inst: int): Res {
+    let bp = try binOpPrep(mut &g, false)
+    let zero = numNew()
+    var cond = false
+    if inst == XC_INST_BOOL_AND {
+        cond = numCmp(&bp.ln, &zero) != 0 && numCmp(&bp.rn, &zero) != 0
+    } else if inst == XC_INST_BOOL_OR {
+        cond = numCmp(&bp.ln, &zero) != 0 || numCmp(&bp.rn, &zero) != 0
+    } else {
+        let c = numCmp(&bp.ln, &bp.rn)
+        if inst == XC_INST_REL_EQ { cond = c == 0 }
+        else if inst == XC_INST_REL_LE { cond = c <= 0 }
+        else if inst == XC_INST_REL_GE { cond = c >= 0 }
+        else if inst == XC_INST_REL_LT { cond = c < 0 }
+        else if inst == XC_INST_REL_GT { cond = c > 0 }
+        else { cond = c != 0 }
+    }
+    binOpRetire(mut &g, rsTemp(if cond { numOne() } else { numNew() }))
+    return Ok(0)
+}
+
+fn progNegate(g: mut &G): Res {
+    var n = try prepTop(mut &g)
+    if n.len != 0 { n.neg = !n.neg }
+    retireTop(mut &g, rsTemp(n))
+    return Ok(0)
+}
+
+// zdc_program_assignStr: v is the stack of the variable
+fn dcAssignStr(g: mut &G, ri: int, vi: int, push: bool): Res {
+    let idx = g.results[ri].idx
+    let res = Rs{t: XC_RESULT_STR, n: numNew(), name: "", idx: idx}
+    if !push {
+        if len(g.results) < 2 { return Err(tooFew()) }
+        pop(mut &g.vars[vi])
+        pop(mut &g.results)
+    }
+    g.results[len(g.results) - 1] = res
+    append(mut &g.vars[vi], strNum(idx))
+    return Ok(0)
+}
+
+fn copyArr(a: &Arr): Arr {
+    var e: []Num = []
+    for i in 0..len(a.elems) { append(mut &e, numCopy(&a.elems[i])) }
+    return Arr{isRef: false, elems: e, ref: []}
+}
+
+// zxc_program_popResultAndCopyToVar
+fn popResultAndCopyToVar(g: mut &G, name: &str, t: int): Res {
+    if len(g.results) == 0 { return Err(tooFew()) }
+    let ti = len(g.results) - 1
+    let isVar = t == BC_TYPE_VAR
+    if (g.results[ti].t == XC_RESULT_ARRAY) == isVar { return Err(wrongType()) }
+    if isVar {
+        let vi = searchVar(mut &g, name)
+        if g.results[ti].t == XC_RESULT_STR { return dcAssignStr(mut &g, ti, vi, true) }
+        let n = try progNum(mut &g, ti)
+        append(mut &g.vars[vi], n)
+        pop(mut &g.results)
+        return Ok(0)
+    }
+    let ai = searchArr(mut &g, name)
+    if g.results[ti].t == XC_RESULT_STR { return Err(wrongType()) }
+    try progNum(mut &g, ti)
+    let srcName = g.results[ti].name.clone()
+    let sai = searchArr(mut &g, &srcName)
+    let stop = len(g.arrs[sai]) - 1
+    let srcIsRef = g.arrs[sai][stop].isRef
+    let refMake = !srcIsRef && t != BC_TYPE_ARRAY
+    var r: Arr = Arr{isRef: false, elems: [], ref: []}
+    if refMake || (srcIsRef && t == BC_TYPE_REF) {
+        r.isRef = true
+        if refMake {
+            // the slot of the array's name and its place in that name's stack
+            let vidx = mapFindExact(&g.arrMap, &srcName)
+            let vi2 = g.arrMap[vidx].idx
+            let idx = len(g.arrs[sai]) - 1
+            var code: []int = []
+            pushIndexTo(mut &code, vi2)
+            pushIndexTo(mut &code, idx)
+            r.ref = code
+        } else {
+            r.ref = dup(&g.arrs[sai][stop].ref, 0, len(g.arrs[sai][stop].ref))
+        }
+    } else {
+        var src = copyArr(&g.arrs[sai][stop])
+        if srcIsRef {
+            var p = 0
+            let vidx = indexAt(&g.arrs[sai][stop].ref, mut &p)
+            let nidx = indexAt(&g.arrs[sai][stop].ref, mut &p)
+            src = copyArr(&g.arrs[vidx][nidx])
+        }
+        r = src
+    }
+    append(mut &g.arrs[ai], r)
+    pop(mut &g.results)
+    return Ok(0)
+}
+
+// bc_vec_pushIndex into a plain vector
+fn pushIndexTo(code: mut &[]int, idx0: int) {
+    var idx = idx0
+    if idx < SMALL_INDEX_LIMIT {
+        append(mut &code, idx)
+        return
+    }
+    var amt = 8
+    var mask = 0xff << 56
+    while true {
+        if (idx & mask) != 0 { break }
+        mask = (mask >> 8) & 0x00ffffffffffffff
+        amt -= 1
+    }
+    append(mut &code, (SMALL_INDEX_LIMIT - 1) + amt)
+    while true {
+        append(mut &code, idx & 255)
+        idx = idx >> 8
+        if idx == 0 { break }
+    }
+}
+
+fn badAssignment(g: &G): Fail { return errAt(g, "bad assignment: left side must be variable or array element") }
+
+fn progAssign(g: mut &G, inst: int): Res {
+    let assign = inst == XC_INST_ASSIGN
+    let bp = try binOpPrep(mut &g, assign)
+    let ri = len(g.results) - 1
+    let li = ri - 1
+    let lt = g.results[li].t
+    let ib = lt == XC_RESULT_IBASE
+    let sc = lt == XC_RESULT_SCALE
+    if g.results[ri].t == XC_RESULT_STR {
+        if lt != XC_RESULT_VAR { return Err(wrongType()) }
+        let name = g.results[li].name.clone()
+        let vi = searchVar(mut &g, &name)
+        return dcAssignStr(mut &g, ri, vi, false)
+    }
+    if lt == XC_RESULT_CONSTANT || lt == XC_RESULT_TEMP || lt == BC_RESULT_VOID { return Err(badAssignment(&g)) }
+    var l = numNew()
+    if assign {
+        l = numCopy(&bp.rn)
+    } else {
+        l = try opCall(inst - BC_INST_ASSIGN_POWER, &bp.ln, &bp.rn, g.scale)
+    }
+    storeNum(mut &g, li, numCopy(&l))
+    if ib || sc || lt == XC_RESULT_OBASE {
+        let val = try numUlong(&l)
+        var m = ""
+        if lt == XC_RESULT_IBASE { m = "bad ibase; must be [2,16]" }
+        else if lt == XC_RESULT_OBASE { m = "bad obase; must be [2," + "999" + "]" }
+        else { m = "bad scale; must be [0," + "4294967295" + "]" }
+        var maxv = 0
+        if sc {
+            maxv = BC_MAX_SCALE
+        } else {
+            if val < u64(2) { return Err(fail(m)) }
+            maxv = if ib { BC_NUM_MAX_IBASE } else { BC_MAX_OBASE }
+        }
+        if val > u64(maxv) { return Err(fail(m)) }
+        if sc { g.scale = int(val) } else if ib { g.ibT = int(val) } else { g.obT = int(val) }
+    }
+    binOpRetire(mut &g, rsTemp(l))
+    return Ok(0)
+}
+
+// xc_program_pushVar (the dc forms pop or copy the variable's value)
+fn progPushVar(g: mut &G, pop0: bool, copy: bool): Res {
+    let name = ipName(mut &g)
+    var r = Rs{t: XC_RESULT_VAR, n: numNew(), name: name.clone(), idx: 0}
+    if pop0 || copy {
+        let vi = searchVar(mut &g, &name)
+        let need = if copy { 0 } else { 1 }
+        if len(g.vars[vi]) <= need { return Err(tooFew()) }
+        let num = numCopy(&g.vars[vi][len(g.vars[vi]) - 1])
+        if !numIsStr(&num) {
+            r = Rs{t: XC_RESULT_TEMP, n: num, name: "", idx: 0}
+        } else {
+            r = Rs{t: XC_RESULT_STR, n: numNew(), name: "", idx: num.rdx}
+        }
+        if !copy { pop(mut &g.vars[vi]) }
+    }
+    append(mut &g.results, r)
+    return Ok(0)
+}
+
+fn progPushArray(g: mut &G, inst: int): Res {
+    let name = ipName(mut &g)
+    if inst == XC_INST_ARRAY {
+        append(mut &g.results, Rs{t: XC_RESULT_ARRAY, n: numNew(), name: name, idx: 0})
+        return Ok(0)
+    }
+    let num = try prepTop(mut &g)
+    let temp = try numUlong(&num)
+    if temp > u64(BC_MAX_DIM) { return Err(fail("array too long; must be [1,2147483647]")) }
+    retireTop(mut &g, Rs{t: XC_RESULT_ARRAY_ELEM, n: numNew(), name: name, idx: int(temp)})
+    return Ok(0)
+}
+
+fn progIncdec(g: mut &G, inst0: int): Res {
+    var inst = inst0
+    let num = try prepTop(mut &g)
+    var copy = numNew()
+    let post = inst == BC_INST_INC_POST || inst == BC_INST_DEC_POST
+    if post { copy = numCopy(&num) }
+    inst = if inst == BC_INST_INC_PRE || inst == BC_INST_INC_POST { BC_INST_ASSIGN_PLUS } else { BC_INST_ASSIGN_MINUS }
+    append(mut &g.results, Rs{t: BC_RESULT_ONE, n: numNew(), name: "", idx: 0})
+    try progAssign(mut &g, inst)
+    if post { retireTop(mut &g, rsTemp(copy)) }
+    return Ok(0)
+}
+
+fn progCall(g: mut &G): Res {
+    let nparams = ipIndex(mut &g)
+    let fidx = ipIndex(mut &g)
+    if len(g.fns[fidx].code) == 0 { return Err(fail("undefined function")) }
+    if nparams != g.fns[fidx].nparams {
+        return Err(fail("function has " + g.fns[fidx].nparams.toStr() + " parameters, but called with " + nparams.toStr()))
+    }
+    var i = 0
+    while i < nparams {
+        let aname = g.fns[fidx].autos[nparams - 1 - i].name.clone()
+        let aidx = g.fns[fidx].autos[nparams - 1 - i].idx
+        if len(g.results) == 0 { return Err(tooFew()) }
+        let arr = aidx == BC_TYPE_ARRAY || aidx == BC_TYPE_REF
+        if arr != (g.results[len(g.results) - 1].t == XC_RESULT_ARRAY) { return Err(wrongType()) }
+        try popResultAndCopyToVar(mut &g, &aname, aidx)
+        i += 1
+    }
+    while i < len(g.fns[fidx].autos) {
+        let aname = g.fns[fidx].autos[i].name.clone()
+        let aidx = g.fns[fidx].autos[i].idx
+        if aidx == BC_TYPE_VAR {
+            let vi = searchVar(mut &g, &aname)
+            append(mut &g.vars[vi], numNew())
+        } else {
+            let ai = searchArr(mut &g, &aname)
+            append(mut &g.arrs[ai], newArr())
+        }
+        i += 1
+    }
+    append(mut &g.exestack, Ip{func: fidx, idx: 0})
+    return Ok(0)
+}
+
+fn progReturn(g: mut &G, inst: int): Res {
+    let top = len(g.exestack) - 1
+    let fi = g.exestack[top].func
+    var res = Rs{t: XC_RESULT_TEMP, n: numNew(), name: "", idx: 0}
+    if inst == XC_INST_RET {
+        if len(g.results) == 0 { return Err(tooFew()) }
+        let n = try progNum(mut &g, len(g.results) - 1)
+        res.n = n
+        pop(mut &g.results)
+    } else if g.fns[fi].voidfunc {
+        res.t = BC_RESULT_VOID
+    }
+    append(mut &g.results, res)
+    pop(mut &g.exestack)
+    for i in 0..len(g.fns[fi].autos) {
+        let aname = g.fns[fi].autos[i].name.clone()
+        let aidx = g.fns[fi].autos[i].idx
+        if aidx == BC_TYPE_VAR {
+            let vi = searchVar(mut &g, &aname)
+            pop(mut &g.vars[vi])
+        } else {
+            let ai = searchArr(mut &g, &aname)
+            pop(mut &g.arrs[ai])
+        }
+    }
+    return Ok(0)
+}
+
+fn progScale(n: &Num): int { return n.rdx }
+
+fn progLen(g: &G, n: &Num): int {
+    var l = n.len
+    if n.rdx != l {
+        if l != 0 { return l }
+        return if g.isBc { n.rdx } else { 1 }
+    }
+    while true {
+        if l == 0 { break }
+        l -= 1
+        if n.num[l] != 0 { break }
+    }
+    return l + 1
+}
+
+fn progBuiltin(g: mut &G, inst: int): Res {
+    let isLen = inst == XC_INST_LENGTH
+    if len(g.results) == 0 { return Err(tooFew()) }
+    let ri = len(g.results) - 1
+    let num = try progNum(mut &g, ri)
+    let t = g.results[ri].t
+    let isNum = progIsNum(t, &num)
+    if !isNum && !isLen { return Err(wrongType()) }
+    var res = numNew()
+    if inst == XC_INST_SQRT {
+        res = try numSqrt(&num, g.scale)
+    } else if isLen && t == XC_RESULT_ARRAY {
+        let name = g.results[ri].name.clone()
+        let ai = searchArr(mut &g, &name)
+        let top = len(g.arrs[ai]) - 1
+        let a = &g.arrs[ai][top]
+        let n = if a.isRef { len(a.ref) } else { len(a.elems) }
+        res = numUlong2num(u64(n))
+    } else if isLen && !isNum {
+        let sidx = if t == XC_RESULT_STR { g.results[ri].idx } else { num.rdx }
+        res = numUlong2num(u64(len(progStr(&g, sidx))))
+    } else {
+        res = numUlong2num(u64(if isLen { progLen(&g, &num) } else { progScale(&num) }))
+    }
+    retireTop(mut &g, rsTemp(res))
+    return Ok(0)
+}
+
+fn dcDivmod(g: mut &G): Res {
+    let bp = try binOpPrep(mut &g, false)
+    let qr = try numDivmod(&bp.ln, &bp.rn, g.scale)
+    binOpRetire(mut &g, rsTemp(numCopy(&qr.q)))
+    append(mut &g.results, rsTemp(numCopy(&qr.r)))
+    return Ok(0)
+}
+
+fn dcModexp(g: mut &G): Res {
+    if len(g.results) < 3 { return Err(tooFew()) }
+    let bp = try binOpPrep(mut &g, false)
+    let r1 = len(g.results) - 3
+    let n1 = try progNum(mut &g, r1)
+    if !progIsNum(g.results[r1].t, &n1) { return Err(wrongType()) }
+    let res = try numModexp(&n1, &bp.ln, &bp.rn)
+    pop(mut &g.results)
+    binOpRetire(mut &g, rsTemp(res))
+    return Ok(0)
+}
+
+fn dcStackLen(g: mut &G) {
+    append(mut &g.results, rsTemp(numUlong2num(u64(len(g.results)))))
+}
+
+fn findStrOf(g: &G, c: int): int {
+    for i in 0..len(g.strs) {
+        let s = &g.strs[i]
+        if c == 0 {
+            if len(s) == 0 { return i }
+        } else if len(s) == 1 && int(s[0]) == c {
+            return i
+        }
+    }
+    return -1
+}
+
+fn dcAsciify(g: mut &G): Res {
+    if len(g.results) == 0 { return Err(tooFew()) }
+    let ri = len(g.results) - 1
+    let num = try progNum(mut &g, ri)
+    var c = 0
+    if progIsNum(g.results[ri].t, &num) {
+        var n = numCopy(&num)
+        numTruncate(mut &n, n.rdx)
+        let strmb = numUlong2num(u64(0x100))
+        n = try numRem(&n, &strmb, 0)
+        let val = try numUlong(&n)
+        c = int(val & u64(0xff))
+    } else {
+        let idx = if g.results[ri].t == XC_RESULT_STR { g.results[ri].idx } else { num.rdx }
+        let sp = progStr(&g, idx)
+        c = if len(sp) > 0 { int(sp[0]) } else { 0 }
+    }
+    var idx = findStrOf(&g, c)
+    if idx < 0 {
+        let s = if c == 0 { "" } else { strFromBytes(&[byte(c)]) }
+        append(mut &g.strs, s)
+        idx = len(g.strs) - 1
+        append(mut &g.fns, funcNew())
+    }
+    retireTop(mut &g, Rs{t: XC_RESULT_STR, n: numNew(), name: "", idx: idx})
+    return Ok(0)
+}
+
+fn dcPrintStream(g: mut &G): Res {
+    if len(g.results) == 0 { return Err(tooFew()) }
+    let ri = len(g.results) - 1
+    let n = try progNum(mut &g, ri)
+    if progIsNum(g.results[ri].t, &n) {
+        return numPrintNum(mut &g, &n, 0x100, 1, 2)
+    }
+    let idx = if g.results[ri].t == XC_RESULT_STR { g.results[ri].idx } else { n.rdx }
+    bb.out(progStr(&g, idx))
+    return Ok(0)
+}
+
+// QUIT_OR_RETURN_TO_MAIN, for the build without FEATURE_CLEAN_UP
+fn fflushAndCheck() {
+    if !bb.flushAll() { bb.errorMsgErrnoAndDie("output error", bb.outError()) }
+}
+
+fn bcQuit(g: &G): never {
+    fflushAndCheck()
+    sys.exitNow(0)
+}
+
+fn dcNquit(g: mut &G): Res {
+    let num = try prepTop(mut &g)
+    let val = try numUlong(&num)
+    pop(mut &g.results)
+    if u64(len(g.exestack)) < val { return Err(tooFew()) }
+    if u64(len(g.exestack)) == val { bcQuit(&g) }
+    var k = int(val)
+    while k > 0 {
+        pop(mut &g.exestack)
+        k -= 1
+    }
+    return Ok(0)
+}
+
+fn emit(g: &G, f: &Fail) {
+    if len(f.msg) > 0 && f.msg[0] == 0 { return }
+    bcVerrorMsg(g, &f.msg)
+}
+
+// bc_error_fmt without FEATURE_CLEAN_UP: outside a terminal session an error ends the program
+fn report(g: &G, f: &Fail): Fail {
+    emit(g, f)
+    if !g.ttyin {
+        bb.flushAll()
+        sys.exitNow(1)
+    }
+    return Fail{msg: "\0done"}
+}
+
+fn dcExecStr(g: mut &G, cond: bool): Res {
+    if len(g.results) == 0 { return Err(tooFew()) }
+    let ri = len(g.results) - 1
+    var sidx = 0
+    if cond {
+        let thenName = ipName(mut &g)
+        var elseName = ""
+        var hasElse = false
+        let top = len(g.exestack) - 1
+        let fi = g.exestack[top].func
+        if g.fns[fi].code[g.exestack[top].idx] == 0 {
+            g.exestack[top].idx += 1
+        } else {
+            elseName = ipName(mut &g)
+            hasElse = true
+        }
+        var exec = g.results[ri].n.len != 0
+        var name = thenName.clone()
+        if !exec && hasElse {
+            exec = true
+            name = elseName.clone()
+        }
+        if !exec {
+            pop(mut &g.results)
+            return Ok(0)
+        }
+        let vi = searchVar(mut &g, &name)
+        let n = numCopy(&g.vars[vi][len(g.vars[vi]) - 1])
+        if !numIsStr(&n) {
+            pop(mut &g.results)
+            return Err(wrongType())
+        }
+        sidx = n.rdx
+    } else {
+        if g.results[ri].t == XC_RESULT_STR {
+            sidx = g.results[ri].idx
+        } else if g.results[ri].t == XC_RESULT_VAR {
+            let n = try progNum(mut &g, ri)
+            if !numIsStr(&n) {
+                pop(mut &g.results)
+                return Ok(0)
+            }
+            sidx = n.rdx
+        } else {
+            return Ok(0)
+        }
+    }
+    let fidx = sidx + BC_PROG_REQ_FUNCS
+    if len(g.fns[fidx].code) == 0 {
+        let sv = saveParse(&g)
+        parseCreate(mut &g, fidx)
+        let str = g.strs[sidx].clone()
+        var s: Res = parseTextInit(mut &g, &str)
+        if !s.isErr() { s = dcParseExprsUntilEof(mut &g) }
+        if !s.isErr() {
+            parsePush(mut &g, DC_INST_POP_EXEC)
+            if g.lex != XC_LEX_EOF { s = Err(errAt(&g, "bad expression")) }
+        }
+        if s.isErr() {
+            g.fns[fidx].code = []
+            pop(mut &g.results)
+            return s
+        }
+        restoreParse(mut &g, &sv)
+    }
+    pop(mut &g.results)
+    append(mut &g.exestack, Ip{func: fidx, idx: 0})
+    return Ok(0)
+}
+
+fn progPushGlobal(g: mut &G, inst: int) {
+    let t = inst - XC_INST_IBASE + XC_RESULT_IBASE
+    var val = 0
+    if inst == XC_INST_IBASE { val = g.ibT } else if inst == XC_INST_SCALE { val = g.scale } else { val = g.obT }
+    append(mut &g.results, Rs{t: t, n: numUlong2num(u64(val)), name: "", idx: 0})
+}
+
+// xc_program_reset
+fn progReset(g: mut &G) {
+    while len(g.exestack) > 1 { pop(mut &g.exestack) }
+    g.results = []
+    g.exestack[len(g.exestack) - 1].idx = len(g.fns[0].code)
+}
+
+// ---------------------------------------------------------------- printing
+
+fn printNewline(g: mut &G) {
+    if g.nchars == g.progLen - 1 {
+        bb.out("\\\n")
+        g.nchars = 0
+    }
+}
+
+fn hexDigit(n: int): str { return strFromBytes(&[byte("0123456789ABCDEF"[n])]) }
+
+// the digit printers: 0 bc_num_printHex, 1 bc_num_printDigits, 2 dc_num_printChar
+fn printOp(g: mut &G, kind: int, num: int, width: int, radix: bool) {
+    if kind == 2 {
+        bb.outByte(byte(num & 255))
+        g.nchars += width
+    } else if kind == 0 {
+        if radix {
+            printNewline(mut &g)
+            bb.out(".")
+            g.nchars += 1
+        }
+        printNewline(mut &g)
+        bb.out(hexDigit(num))
+        g.nchars += width
+    } else {
+        var n = num
+        printNewline(mut &g)
+        bb.out(if radix { "." } else { " " })
+        g.nchars += 1
+        printNewline(mut &g)
+        var pow = 1
+        var exp = 0
+        while exp < width - 1 {
+            pow *= 10
+            exp += 1
+        }
+        exp = 0
+        while exp < width {
+            printNewline(mut &g)
+            let dig = n / pow
+            n -= dig * pow
+            bb.out(strFromBytes(&[byte(dig + int('0'))]))
+            pow /= 10
+            g.nchars += 1
+            exp += 1
+        }
+    }
+}
+
+fn numPrintDecimal(g: mut &G, n: &Num) {
+    let rdx = n.rdx - 1
+    if n.neg {
+        bb.out("-")
+        g.nchars += 1
+    }
+    var i = n.len - 1
+    while i >= 0 {
+        printOp(mut &g, 0, n.num[i], 1, i == rdx)
+        i -= 1
+    }
+}
+
+// zxc_num_printNum
+fn numPrintNum(g: mut &G, n: &Num, baseT: int, width: int, kind: int): Res {
+    if n.len == 0 {
+        printOp(mut &g, kind, 0, width, false)
+        return Ok(0)
+    }
+    var stack: []int = []
+    var intp = numCopy(n)
+    let base = numUlong2num(u64(baseT))
+    numTruncate(mut &intp, intp.rdx)
+    var fracp = numSub(n, &intp)
+    while intp.len != 0 {
+        let qr = try numDivmod(&intp, &base, 0)
+        let d = try numUlong(&qr.r)
+        intp = numCopy(&qr.q)
+        append(mut &stack, int(d))
+    }
+    var i = len(stack) - 1
+    while i >= 0 {
+        printOp(mut &g, kind, stack[i], width, false)
+        i -= 1
+    }
+    if n.rdx == 0 { return Ok(0) }
+    var fracLen = numOne()
+    var radix = true
+    while fracLen.len <= n.rdx {
+        fracp = try numM(&fracp, &base, n.rdx)
+        let dig = int(try numUlong(&fracp))
+        intp = numUlong2num(u64(dig))
+        fracp = numSub(&fracp, &intp)
+        printOp(mut &g, kind, dig, width, radix)
+        fracLen = try numM(&fracLen, &base, 0)
+        radix = false
+    }
+    return Ok(0)
+}
+
+fn numPrintBase(g: mut &G, n0: &Num): Res {
+    var n = numCopy(n0)
+    if n.neg {
+        bb.out("-")
+        g.nchars += 1
+    }
+    n.neg = false
+    var width = 1
+    var kind = 0
+    if g.obT > 16 {
+        var i = g.obT - 1
+        width = 0
+        while true {
+            width += 1
+            i /= 10
+            if i == 0 { break }
+        }
+        kind = 1
+    }
+    return numPrintNum(mut &g, &n, g.obT, width, kind)
+}
+
+fn numPrint(g: mut &G, n: &Num, newline: bool): Res {
+    var s: Res = Ok(0)
+    printNewline(mut &g)
+    if n.len == 0 {
+        bb.out("0")
+        g.nchars += 1
+    } else if g.obT == 10 {
+        numPrintDecimal(mut &g, n)
+    } else {
+        s = numPrintBase(mut &g, n)
+    }
+    if newline {
+        bb.out("\n")
+        g.nchars = 0
+    }
+    return s
+}
+
+// xc_program_printString
+fn progPrintString(g: mut &G, str: &str) {
+    if len(str) == 0 && !g.isBc {
+        bb.outByte(byte(0))
+        return
+    }
+    let esc = "nabfrte\\"
+    let rep = "\n\x07\x08\x0c\r\t\\\\"
+    var i = 0
+    while i < len(str) {
+        var c = str[i]
+        i += 1
+        if c == '\\' {
+            var cc = byte(0)
+            if i < len(str) { cc = str[i] }
+            i += 1
+            var k = -1
+            if cc != byte(0) {
+                for j in 0..len(esc) { if esc[j] == cc && k < 0 { k = j } }
+            }
+            if k < 0 {
+                bb.out("\\")
+                g.nchars += 1
+                if cc == byte(0) { break }
+                c = cc
+            } else {
+                if k == 0 { g.nchars = -1 }
+                c = rep[k]
+            }
+        }
+        bb.outByte(c)
+        g.nchars += 1
+    }
+}
+
+// xc_program_print
+fn progPrint(g: mut &G, inst: int, idx: int): Res {
+    if len(g.results) <= idx { return Err(tooFew()) }
+    let ri = len(g.results) - 1 - idx
+    if inst == XC_INST_PRINT && g.results[ri].t == BC_RESULT_VOID { return Ok(0) }
+    let num = try progNum(mut &g, ri)
+    let t = g.results[ri].t
+    if progIsNum(t, &num) {
+        try numPrint(mut &g, &num, inst == XC_INST_PRINT)
+        if g.isBc { g.last = numCopy(&num) }
+    } else {
+        let sidx = if t == XC_RESULT_STR { g.results[ri].idx } else { num.rdx }
+        let str = progStr(&g, sidx)
+        if inst == XC_INST_PRINT_STR {
+            bb.out(str)
+            g.nchars += len(str)
+            var nl = -1
+            for j in 0..len(str) { if str[j] == '\n' { nl = j } }
+            if nl >= 0 { g.nchars = len(str) - nl - 1 }
+        } else {
+            progPrintString(mut &g, &str)
+            if inst == XC_INST_PRINT { bb.out("\n") }
+        }
+    }
+    if inst != XC_INST_PRINT { pop(mut &g.results) }
+    return Ok(0)
+}
+
+// ---------------------------------------------------------------- execution
+
+fn execOne(g: mut &G, inst: int): Res {
+    let top = len(g.exestack) - 1
+    let fi = g.exestack[top].func
+    if inst == XC_INST_RET && !g.isBc {                 // end of '?' reached
+        pop(mut &g.exestack)
+        return Ok(0)
+    }
+    if inst == XC_INST_RET || inst == BC_INST_RET0 { return progReturn(mut &g, inst) }
+    if inst == BC_INST_JUMP_ZERO {
+        let num = try prepTop(mut &g)
+        let zero = numNew()
+        let isZero = numCmp(&num, &zero) == 0
+        pop(mut &g.results)
+        if !isZero {
+            ipIndex(mut &g)
+            return Ok(0)
+        }
+        let idx = ipIndex(mut &g)
+        g.exestack[top].idx = g.fns[fi].labels[idx]
+        return Ok(0)
+    }
+    if inst == BC_INST_JUMP {
+        let idx = ipIndex(mut &g)
+        g.exestack[top].idx = g.fns[fi].labels[idx]
+        return Ok(0)
+    }
+    if inst == BC_INST_CALL { return progCall(mut &g) }
+    if inst == BC_INST_INC_PRE || inst == BC_INST_DEC_PRE || inst == BC_INST_INC_POST || inst == BC_INST_DEC_POST {
+        return progIncdec(mut &g, inst)
+    }
+    if inst == BC_INST_HALT { bcQuit(&g) }
+    if inst == XC_INST_BOOL_OR || inst == XC_INST_BOOL_AND || (inst >= XC_INST_REL_EQ && inst <= XC_INST_REL_GT) {
+        return progLogical(mut &g, inst)
+    }
+    if inst == XC_INST_READ { return progRead(mut &g) }
+    if inst == XC_INST_VAR { return progPushVar(mut &g, false, false) }
+    if inst == XC_INST_ARRAY_ELEM || inst == XC_INST_ARRAY { return progPushArray(mut &g, inst) }
+    if inst == BC_INST_LAST {
+        append(mut &g.results, Rs{t: BC_RESULT_LAST, n: numNew(), name: "", idx: 0})
+        return Ok(0)
+    }
+    if inst == XC_INST_IBASE || inst == XC_INST_OBASE || inst == XC_INST_SCALE {
+        progPushGlobal(mut &g, inst)
+        return Ok(0)
+    }
+    if inst == XC_INST_SCALE_FUNC || inst == XC_INST_LENGTH || inst == XC_INST_SQRT { return progBuiltin(mut &g, inst) }
+    if inst == XC_INST_NUM {
+        let idx = ipIndex(mut &g)
+        append(mut &g.results, Rs{t: XC_RESULT_CONSTANT, n: numNew(), name: "", idx: idx})
+        return Ok(0)
+    }
+    if inst == XC_INST_POP {
+        if len(g.results) == 0 { return Err(tooFew()) }
+        pop(mut &g.results)
+        return Ok(0)
+    }
+    if inst == XC_INST_PRINT || inst == XC_INST_PRINT_POP || inst == XC_INST_PRINT_STR { return progPrint(mut &g, inst, 0) }
+    if inst == XC_INST_STR {
+        let idx = ipIndex(mut &g)
+        append(mut &g.results, Rs{t: XC_RESULT_STR, n: numNew(), name: "", idx: idx})
+        return Ok(0)
+    }
+    if inst >= XC_INST_POWER && inst <= XC_INST_MINUS { return progOp(mut &g, inst) }
+    if inst == XC_INST_BOOL_NOT {
+        let num = try prepTop(mut &g)
+        let zero = numNew()
+        retireTop(mut &g, rsTemp(if numCmp(&num, &zero) == 0 { numOne() } else { numNew() }))
+        return Ok(0)
+    }
+    if inst == XC_INST_NEG { return progNegate(mut &g) }
+    if (inst >= BC_INST_ASSIGN_POWER && inst <= BC_INST_ASSIGN_MINUS) || inst == XC_INST_ASSIGN {
+        return progAssign(mut &g, inst)
+    }
+    if inst == DC_INST_POP_EXEC {
+        pop(mut &g.exestack)
+        return Ok(0)
+    }
+    if inst == DC_INST_MODEXP { return dcModexp(mut &g) }
+    if inst == DC_INST_DIVMOD { return dcDivmod(mut &g) }
+    if inst == DC_INST_EXECUTE || inst == DC_INST_EXEC_COND { return dcExecStr(mut &g, inst == DC_INST_EXEC_COND) }
+    if inst == DC_INST_PRINT_STACK {
+        var idx = 0
+        while idx < len(g.results) {
+            try progPrint(mut &g, XC_INST_PRINT, idx)
+            idx += 1
+        }
+        return Ok(0)
+    }
+    if inst == DC_INST_CLEAR_STACK {
+        g.results = []
+        return Ok(0)
+    }
+    if inst == DC_INST_STACK_LEN {
+        dcStackLen(mut &g)
+        return Ok(0)
+    }
+    if inst == DC_INST_DUPLICATE {
+        if len(g.results) == 0 { return Err(tooFew()) }
+        let k = len(g.results) - 1
+        append(mut &g.results, Rs{t: g.results[k].t, n: numCopy(&g.results[k].n), name: g.results[k].name.clone(),
+                                  idx: g.results[k].idx})
+        return Ok(0)
+    }
+    if inst == DC_INST_SWAP {
+        if len(g.results) < 2 { return Err(tooFew()) }
+        let n = len(g.results)
+        let a = Rs{t: g.results[n - 1].t, n: numCopy(&g.results[n - 1].n), name: g.results[n - 1].name.clone(),
+                   idx: g.results[n - 1].idx}
+        g.results[n - 1] = Rs{t: g.results[n - 2].t, n: numCopy(&g.results[n - 2].n), name: g.results[n - 2].name.clone(),
+                              idx: g.results[n - 2].idx}
+        g.results[n - 2] = a
+        return Ok(0)
+    }
+    if inst == DC_INST_ASCIIFY { return dcAsciify(mut &g) }
+    if inst == DC_INST_PRINT_STREAM { return dcPrintStream(mut &g) }
+    if inst == DC_INST_LOAD || inst == DC_INST_PUSH_VAR { return progPushVar(mut &g, true, inst == DC_INST_LOAD) }
+    if inst == DC_INST_PUSH_TO_VAR {
+        let name = ipName(mut &g)
+        return popResultAndCopyToVar(mut &g, &name, BC_TYPE_VAR)
+    }
+    if inst == DC_INST_QUIT {
+        if len(g.exestack) <= 2 { bcQuit(&g) }
+        pop(mut &g.exestack)
+        pop(mut &g.exestack)
+        return Ok(0)
+    }
+    if inst == DC_INST_NQUIT { return dcNquit(mut &g) }
+    return Ok(0)
+}
+
+// zxc_program_exec
+fn progExec(g: mut &G): Res {
+    while true {
+        let top = len(g.exestack) - 1
+        let fi = g.exestack[top].func
+        let pc = g.exestack[top].idx
+        if pc >= len(g.fns[fi].code) { break }
+        let inst = g.fns[fi].code[pc]
+        g.exestack[top].idx = pc + 1
+        let s = execOne(mut &g, inst)
+        if s.isErr() {
+            progReset(mut &g)
+            return s
+        }
+        if gotInterrupt() {
+            // the C returns its status (success) here: the parser stops at its next statement
+            progReset(mut &g)
+            g.execIntr = true
+            return Ok(0)
+        }
+        if inst == XC_INST_PRINT || inst == XC_INST_PRINT_POP || inst == XC_INST_PRINT_STR ||
+           inst == DC_INST_PRINT_STACK || inst == DC_INST_PRINT_STREAM {
+            fflushAndCheck()
+        }
+    }
+    fflushAndCheck()
+    return Ok(0)
+}
+
+// zxc_program_read: read() and dc's '?' parse a line from stdin and run it
+fn progRead(g: mut &G): Res {
+    let buf = readLineStr(mut &g, 0)
+    g.fns[BC_PROG_READ].code = []
+    let sv = saveParse(&g)
+    parseCreate(mut &g, BC_PROG_READ)
+    var s: Res = parseTextInit(mut &g, &buf)
+    if !s.isErr() {
+        if g.isBc { s = parseExpr(mut &g, 0) } else { s = dcParseExprsUntilEof(mut &g) }
+    }
+    if !s.isErr() && g.lex != XC_LEX_NLINE && g.lex != XC_LEX_EOF {
+        s = Err(errAt(&g, "bad read() expression"))
+    }
+    if !s.isErr() {
+        parsePush(mut &g, XC_INST_RET)
+        append(mut &g.exestack, Ip{func: BC_PROG_READ, idx: 0})
+    }
+    match s {
+        Err(e) {
+            let d = report(&g, &e)         // printed with the nested parser's state, as C does
+            restoreParse(mut &g, &sv)
+            return Err(d)
+        }
+        Ok(_) {
+            restoreParse(mut &g, &sv)
+            return Ok(0)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- input
+
+fn hex2(c: int): str {
+    let h = "0123456789abcdef"
+    var v = c
+    if v < 0 { v = v + 0x100000000 }
+    var s = ""
+    var started = false
+    var sh = 28
+    while sh >= 0 {
+        let d = (v >> sh) & 15
+        if d != 0 || started || sh <= 4 {
+            s += strFromBytes(&[byte(h[d])])
+            started = true
+        }
+        sh -= 4
+    }
+    return s
+}
+
+// bad_input_byte: a message (and the end of a non-terminal session)
+fn badInputByte(g: &G, c: int): bool {
+    let sc = if c >= 128 { c - 256 } else { c }
+    if (sc < 32 && sc != 9 && sc != 13 && sc != 10) || sc > 0x7e {
+        report(g, &fail("illegal character 0x" + hex2(c)))
+        return true
+    }
+    return false
+}
+
+// xc_read_line: srcId 0 is stdin, 1 the file
+fn readLineStr(g: mut &G, srcId: int): str {
+    while true {
+        fflushAndCheck()
+        if intPending(mut &g) {    // ^C was pressed
+            // ^C while running a script (bc SCRIPT): die. We do not return to interactive prompt:
+            // user might be running us from a shell, and SCRIPT might be intended to terminate.
+            if srcId != 0 { bb.xexit(1) }
+            // There was ^C while running calculations. GNU bc says "interrupted execution."
+            // (to stdout, not stderr), GNU dc says "Interrupt!"
+            g.intr = false
+            bb.out("\ninterrupted execution\n")
+        }
+        if g.ttyin && srcId == 0 {
+            let r = lineedit.readLineInputH(mut &g.stdinF, "", 1024, mut &g.hist)
+            if r.len <= 0 { return "" }
+            var bad = false
+            for i in 0..len(r.line) { if badInputByte(&g, int(r.line[i])) { bad = true; break } }
+            if bad { continue }
+            return r.line
+        }
+        var line = ""
+        var bad = false
+        while true {
+            let c = if srcId == 0 { g.stdinF.getc() } else { g.fp.getc() }
+            if c == 0 { continue }
+            if c < 0 {
+                if srcId == 0 && g.stdinF.err { bb.errorMsgErrnoAndDie("input error", g.stdinF.errno) }
+                if srcId != 0 && g.fp.err { bb.errorMsgErrnoAndDie("input error", g.fp.errno) }
+                break
+            }
+            if badInputByte(&g, c) { bad = true }
+            line.addByte(byte(c))
+            if c == 10 { break }
+        }
+        if bad {
+            if !g.hasFilename { continue }
+            bb.perrorMsgAndDie("file '" + g.filename + "' is not text")
+        }
+        return line
+    }
+    return ""
+}
+
+fn xcReadLine(g: mut &G, srcId: int) {
+    g.inbuf = readLineStr(mut &g, srcId)
+}
+
+// ---------------------------------------------------------------- the machine
+
+// zxc_program_exec in a terminal session: SIGINT ends it (G_interrupt)
+fn progExecTty(g: mut &G): Res {
+    if !g.ttyin { return progExec(mut &g) }
+    g.execIntr = false
+    let r = task.cancellable(&[task.SIGINT], fn(): Res { return progExec(mut &g) })
+    match r {
+        Ok(v) { return v }
+        Err(_) {
+            g.intr = true
+            // the interpreter's own check returned success, a number loop's a failure
+            if g.execIntr { return Ok(0) }
+            return Err(interrupted())
+        }
+    }
+}
+
+fn vmProcess(g: mut &G, text: &str): Res {
+    let r = vmProcessInner(mut &g, text)
+    match r {
+        Err(e) { return Err(report(&g, &e)) }
+        Ok(_) { return Ok(0) }
+    }
+}
+
+// zxc_vm_process; the failures carry their message (printed by vmProcess)
+fn vmProcessInner(g: mut &G, text: &str): Res {
+    try parseTextInit(mut &g, text)
+    while g.lex != XC_LEX_EOF {
+        var s: Res = Ok(0)
+        if g.isBc {
+            s = parseStmtOrFuncdef(mut &g)
+            if !s.isErr() && g.lex != BC_LEX_SCOLON && g.lex != XC_LEX_NLINE && g.lex != XC_LEX_EOF {
+                s = Err(errAt(&g, "bad statement terminator"))
+            }
+        } else {
+            s = dcParseExpr(mut &g)
+        }
+        if !s.isErr() && intPending(mut &g) {    // ^C: stop parsing
+            parseReset(mut &g)
+            return Err(interrupted())
+        }
+        match s {
+            Err(e) {
+                // xc_parse_reset: the message first (the C code printed it where it arose)
+                let d = report(&g, &e)
+                parseReset(mut &g)
+                return Err(d)
+            }
+            Ok(_) {}
+        }
+        let r = progExecTty(mut &g)
+        match r {
+            Err(e) {
+                let d = report(&g, &e)
+                progReset(mut &g)
+                return Err(d)
+            }
+            Ok(_) {}
+        }
+        if g.isBc {
+            g.fns[0].strs = []
+            g.fns[0].consts = []
+            let l = lexNext(mut &g)
+            match l {
+                Err(e) {
+                    let d = report(&g, &e)
+                    parseReset(mut &g)
+                    return Err(d)
+                }
+                Ok(_) {}
+            }
+        } else if len(g.results) == 0 && len(g.vars) == 0 {
+            g.strs = []
+            g.progConsts = []
+        }
+        g.fns[0].code = []
+        g.exestack[0].idx = 0
+    }
+    return Ok(0)
+}
+
+// xc_parse_reset
+fn parseReset(g: mut &G) {
+    if g.fidx != BC_PROG_MAIN {
+        g.fns[g.fidx] = funcNew()
+        g.fidx = BC_PROG_MAIN
+    }
+    g.pos = len(g.inbuf)
+    g.lex = XC_LEX_EOF
+    g.exits = []
+    g.conds = []
+    g.ops = []
+    progReset(mut &g)
+}
+
+fn vmExecuteFile(g: mut &G, srcId: int, filename: &str, named: bool): Res {
+    g.filename = filename.clone()
+    g.hasFilename = named
+    g.srcId = srcId
+    g.errLine = 1
+    g.lexLine = 1
+    var s: Res = Ok(0)
+    while true {
+        s = vmProcess(mut &g, "")
+        if g.srcId != 0 { break }
+    }
+    g.hasFilename = false
+    return s
+}
+
+fn vmFile(g: mut &G, file: &str): Res {
+    g.fp = xio.xfopenForRead(file)
+    let s = vmExecuteFile(mut &g, 1, file, true)
+    g.fp.close()
+    return s
+}
+
+fn vmExec(g: mut &G): Res {
+    if (g.flags & BC_FLAG_L) != 0 { vmProcess(mut &g, &bcLib()) }
+    var s: Res = Ok(0)
+    let files = g.files.clone()
+    for i in 0..len(files) { s = vmFile(mut &g, &files[i]) }
+    if g.isBc || (g.flags & BC_FLAG_I) != 0 { s = vmExecuteFile(mut &g, 0, "", false) }
+    return s
+}
+
+// xc_program_init
+fn progInit(g: mut &G) {
+    g.ibT = 10
+    g.obT = 10
+    g.last = numNew()
+    g.one = numOne()
+    g.fns = []
+    g.fnMap = []
+    if g.isBc {
+        bcProgramAddFunc(mut &g, "")
+        bcProgramAddFunc(mut &g, "1")
+    } else {
+        append(mut &g.fns, funcNew())
+        append(mut &g.fns, funcNew())
+    }
+    g.exestack = [Ip{func: 0, idx: 0}]
+}
+
+// xc_vm_envLen
+fn envLen(g: &G, name: &str): int {
+    var l = BC_NUM_PRINT_WIDTH
+    match bb.getenv(name) {
+        Some(v) {
+            let n = bnum.strtou(&v, 10)
+            l = n.value
+            if l == 0 || l > 2147483647 || n.err != 0 { l = 2147483647 }
+            if n.err != 0 { l = BC_NUM_PRINT_WIDTH }
+        }
+        None {}
+    }
+    if g.isBc { l -= 1 }
+    if l < 2 { l = if g.isBc { BC_NUM_PRINT_WIDTH - 1 } else { BC_NUM_PRINT_WIDTH } }
+    return l
+}
+
+fn vmInfo() {
+    bb.out(bb.applet() + " 1.39.0.git\nAdapted from https://github.com/gavinhoward/bc\n"
+           + "Original code (c) 2018 Gavin D. Howard and contributors\n")
+}
+
+const BC_LONGOPTS: str = "warn\x00\x00w" + "version\x00\x00v" + "standard\x00\x00s" + "quiet\x00\x00q" +
+    "mathlib\x00\x00l" + "interactive\x00\x00i"
+
+// bc_args
+fn bcArgs(g: mut &G, argv: &[]str) {
+    let o = getopt.getopt32long(argv, "wvsqli", BC_LONGOPTS)
+    g.flags = o.flags                  // (the C code's `option_mask32 |= getopt32()` loses what an earlier call set)
+    if bb.hasEnv("POSIXLY_CORRECT") { g.flags = g.flags | BC_FLAG_S }
+    if (o.flags & BC_FLAG_V) != 0 {
+        vmInfo()
+        bb.xexit(0)
+    }
+    for i in 0..len(o.argv) { append(mut &g.files, o.argv[i].clone()) }
+}
+
+// bc_vm_envArgs
+fn bcEnvArgs(g: mut &G) {
+    match bb.getenv("BC_ENV_ARGS") {
+        None { return }
+        Some(e) {
+            var args: []str = [bb.applet()]
+            var i = 0
+            while true {
+                while i < len(e) && isSpaceC(int(e[i])) { i += 1 }
+                if i >= len(e) { break }
+                let st = i
+                while i < len(e) && !isSpaceC(int(e[i])) { i += 1 }
+                append(mut &args, e[st..i].clone())
+            }
+            bcArgs(mut &g, &args)
+        }
+    }
+}
+
+fn vmInit(g: mut &G, lenVar: &str) {
+    g.progLen = envLen(&g, lenVar)
+    progInit(mut &g)
+    if g.isBc { bcEnvArgs(mut &g) }
+    parseCreate(mut &g, BC_PROG_MAIN)
+    if sys.isatty(0) {
+        g.ttyin = true
+        // signal_SA_RESTART_empty_mask(SIGINT, record_signo)
+        g.intBox = Some(task.signals(&[task.SIGINT]))
+    }
+}
+
+pub fn main(argv: []str): int {
+    let isBc = bb.applet()[0] == 'b'
+    var g = newG(isBc)
+    if isBc {
+        vmInit(mut &g, "BC_LINE_LENGTH")
+        bcArgs(mut &g, &argv)
+        if g.ttyin && (g.flags & BC_FLAG_Q) == 0 { vmInfo() }
+        return if vmExec(mut &g).isErr() { 1 } else { 0 }
+    }
+    vmInit(mut &g, "DC_LINE_LENGTH")
+    var noscript = BC_FLAG_I
+    var go = getopt_long.new(argv, "e:f:x", [], false, true)
+    while true {
+        let ev = getopt_long.next(mut &go)
+        if ev.code < 0 { break }
+        if ev.code == int('e') {
+            noscript = 0
+            let t = ev.arg.unwrapOr("")
+            if vmProcess(mut &g, &t).isErr() { return 1 }
+        } else if ev.code == int('f') {
+            noscript = 0
+            let f = ev.arg.unwrapOr("")
+            if vmFile(mut &g, &f).isErr() { return 1 }
+        } else if ev.code == int('x') {
+            g.flags = g.flags | DC_FLAG_X
+        } else {
+            bb.showUsage()
+        }
+    }
+    for i in 0..len(go.remaining) {
+        noscript = 0
+        append(mut &g.files, go.remaining[i].clone())
+    }
+    g.flags = g.flags | noscript
+    return if vmExec(mut &g).isErr() { 1 } else { 0 }
+}
+
+// bc_lib: the -l math library
+fn bcLib(): str {
+    return "" +
+        "scale=20\n" +
+        "define e(x){\n" +
+        "auto b,s,n,r,d,i,p,f,v\n" +
+        "b=ibase\n" +
+        "ibase=A\n" +
+        "if(x<0){\n" +
+        "n=1\n" +
+        "x=-x\n" +
+        "}\n" +
+        "s=scale\n" +
+        "r=6+s+.44*x\n" +
+        "scale=scale(x)+1\n" +
+        "while(x>1){\n" +
+        "d+=1\n" +
+        "x/=2\n" +
+        "scale+=1\n" +
+        "}\n" +
+        "scale=r\n" +
+        "r=x+1\n" +
+        "p=x\n" +
+        "f=v=1\n" +
+        "for(i=2;v;++i){\n" +
+        "p*=x\n" +
+        "f*=i\n" +
+        "v=p/f\n" +
+        "r+=v\n" +
+        "}\n" +
+        "while(d--)r*=r\n" +
+        "scale=s\n" +
+        "ibase=b\n" +
+        "if(n)return(1/r)\n" +
+        "return(r/1)\n" +
+        "}\n" +
+        "define l(x){\n" +
+        "auto b,s,r,p,a,q,i,v\n" +
+        "b=ibase\n" +
+        "ibase=A\n" +
+        "if(x<=0){\n" +
+        "r=(1-10^scale)/1\n" +
+        "ibase=b\n" +
+        "return(r)\n" +
+        "}\n" +
+        "s=scale\n" +
+        "scale+=6\n" +
+        "p=2\n" +
+        "while(x>=2){\n" +
+        "p*=2\n" +
+        "x=sqrt(x)\n" +
+        "}\n" +
+        "while(x<=.5){\n" +
+        "p*=2\n" +
+        "x=sqrt(x)\n" +
+        "}\n" +
+        "r=a=(x-1)/(x+1)\n" +
+        "q=a*a\n" +
+        "v=1\n" +
+        "for(i=3;v;i+=2){\n" +
+        "a*=q\n" +
+        "v=a/i\n" +
+        "r+=v\n" +
+        "}\n" +
+        "r*=p\n" +
+        "scale=s\n" +
+        "ibase=b\n" +
+        "return(r/1)\n" +
+        "}\n" +
+        "define s(x){\n" +
+        "auto b,s,r,a,q,i\n" +
+        "if(x<0)return(-s(-x))\n" +
+        "b=ibase\n" +
+        "ibase=A\n" +
+        "s=scale\n" +
+        "scale=1.1*s+2\n" +
+        "a=a(1)\n" +
+        "scale=0\n" +
+        "q=(x/a+2)/4\n" +
+        "x-=4*q*a\n" +
+        "if(q%2)x=-x\n" +
+        "scale=s+2\n" +
+        "r=a=x\n" +
+        "q=-x*x\n" +
+        "for(i=3;a;i+=2){\n" +
+        "a*=q/(i*(i-1))\n" +
+        "r+=a\n" +
+        "}\n" +
+        "scale=s\n" +
+        "ibase=b\n" +
+        "return(r/1)\n" +
+        "}\n" +
+        "define c(x){\n" +
+        "auto b,s\n" +
+        "b=ibase\n" +
+        "ibase=A\n" +
+        "s=scale\n" +
+        "scale*=1.2\n" +
+        "x=s(2*a(1)+x)\n" +
+        "scale=s\n" +
+        "ibase=b\n" +
+        "return(x/1)\n" +
+        "}\n" +
+        "define a(x){\n" +
+        "auto b,s,r,n,a,m,t,f,i,u\n" +
+        "b=ibase\n" +
+        "ibase=A\n" +
+        "n=1\n" +
+        "if(x<0){\n" +
+        "n=-1\n" +
+        "x=-x\n" +
+        "}\n" +
+        "if(scale<65){\n" +
+        "if(x==1)return(.7853981633974483096156608458198757210492923498437764552437361480/n)\n" +
+        "if(x==.2)return(.1973955598498807583700497651947902934475851037878521015176889402/n)\n" +
+        "}\n" +
+        "s=scale\n" +
+        "if(x>.2){\n" +
+        "scale+=5\n" +
+        "a=a(.2)\n" +
+        "}\n" +
+        "scale=s+3\n" +
+        "while(x>.2){\n" +
+        "m+=1\n" +
+        "x=(x-.2)/(1+.2*x)\n" +
+        "}\n" +
+        "r=u=x\n" +
+        "f=-x*x\n" +
+        "t=1\n" +
+        "for(i=3;t;i+=2){\n" +
+        "u*=f\n" +
+        "t=u/i\n" +
+        "r+=t\n" +
+        "}\n" +
+        "scale=s\n" +
+        "ibase=b\n" +
+        "return((m*a+r)/n)\n" +
+        "}\n" +
+        "define j(n,x){\n" +
+        "auto b,s,o,a,i,v,f\n" +
+        "b=ibase\n" +
+        "ibase=A\n" +
+        "s=scale\n" +
+        "scale=0\n" +
+        "n/=1\n" +
+        "if(n<0){\n" +
+        "n=-n\n" +
+        "o=n%2\n" +
+        "}\n" +
+        "a=1\n" +
+        "for(i=2;i<=n;++i)a*=i\n" +
+        "scale=1.5*s\n" +
+        "a=(x^n)/2^n/a\n" +
+        "r=v=1\n" +
+        "f=-x*x/4\n" +
+        "scale+=length(a)-scale(a)\n" +
+        "for(i=1;v;++i){\n" +
+        "v=v*f/i/(n+i)\n" +
+        "r+=v\n" +
+        "}\n" +
+        "scale=s\n" +
+        "ibase=b\n" +
+        "if(o)a=-a\n" +
+        "return(a*r/1)\n" +
+        "}\n"
+}

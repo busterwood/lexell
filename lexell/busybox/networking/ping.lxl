@@ -1,0 +1,536 @@
+// ping, ping6: send ICMP echo requests (networking/ping.c, FEATURE_FANCY_PING and PING6).
+//
+// The C code runs its timers (the send interval, the final wait, -w) from SIGALRM handlers and
+// ^C from SIGINT. Here one poll loop owns the timers: it waits for a reply or the next timer (io.poll),
+// and SIGINT cancels the wait (task.cancelOn), after which the statistics are printed.
+// applet: ping ping6=ping6Main
+
+import "../libbb/bb"
+import "../libbb/duration"
+import "../libbb/getopt"
+import "../libbb/inet_cksum"
+import "../libbb/num"
+import "../libbb/sys"
+import "../libbb/time"
+import "../libbb/xconnect"
+import "../libbb/xio"
+import "ffi"
+import "io"
+import "task"
+
+const OPT_QUIET: int = 1
+const OPT_VERBOSE: int = 1 << 1
+const OPT_A: int = 1 << 2
+const OPT_c: int = 1 << 3
+const OPT_s: int = 1 << 4
+const OPT_t: int = 1 << 5
+const OPT_w: int = 1 << 6
+const OPT_W: int = 1 << 7
+const OPT_I: int = 1 << 8
+const OPT_p: int = 1 << 10
+const OPT_i: int = 1 << 11
+const OPT_IPV4: int = 1 << 12
+const OPT_IPV6: int = 1 << 13
+
+const DEFDATALEN: int = 56
+const MAXIPLEN: int = 60
+const MAXICMPLEN: int = 76
+const MAX_DUP_CHK: int = 8 * 128
+const MAXWAIT: int = 10
+const PINGSOCK: int = 0
+const ICMP_MINLEN: int = 8
+const UINT_MAX: int = 0xffffffff
+
+const SOL_RAW: int = 255
+const SOL_IPV6: int = 41
+const IPV6_CHECKSUM: int = 7
+const IPV6_HOPLIMIT: int = 8              // glibc: IPV6_2292HOPLIMIT
+const ICMP6_FILTER: int = 1
+const IP_TTL: int = 2
+const IP_MULTICAST_IF: int = 32
+const IP_MULTICAST_TTL: int = 33
+
+const TIMER_NONE: int = 0
+const TIMER_SEND: int = 1
+const TIMER_EXIT: int = 2
+
+type G = record {
+    ifIndex: int
+    strI: Option[str]
+    sourceLsa: Option[xconnect.Lsa]
+    datalen: int
+    pingcount: int
+    optTtl: int
+    ntransmitted: int
+    nreceived: int
+    nrepeats: int
+    myid: int                 // htons(pid)
+    pattern: int
+    tmin: int                 // in us
+    tmax: int
+    tsum: int
+    curUs: int
+    deadlineUs: int
+    intervalUs: int
+    timeout: int
+    opt: int
+    hostname: str
+    dotted: str
+    pingaddr: []byte          // 28 bytes
+    rcvdTbl: []byte
+    sndPacket: []byte
+    timerKind: int
+    timerAtUs: int
+    ipv6: bool
+}
+
+// create_icmp_socket.
+fn createIcmpSocket(ipv6: bool) {
+    let sock = if ipv6 { sys.socket(sys.AF_INET6, sys.SOCK_RAW, sys.IPPROTO_ICMPV6) } else { sys.socket(sys.AF_INET, sys.SOCK_RAW, 1) }
+    if sock < 0 {
+        if sys.errno() == 1 { bb.errorMsgAndDie(bb.MSG_PERM_DENIED_ARE_YOU_ROOT) }
+        bb.perrorMsgAndDie("can't create raw socket")
+    }
+    xio.xmoveFd(sock, PINGSOCK)
+}
+
+fn put3(v: int): str {
+    var s = v.toStr()
+    while len(s) < 3 { s = "0" + s }
+    return s
+}
+
+// print_stats_and_exit.
+fn printStatsAndExit(g: &G): never {
+    task.ignore(task.SIGINT)                  // the C ignores SIGINT from here on
+    let nrecv = g.nreceived
+    var o = "\n--- " + g.hostname + " ping statistics ---\n" + g.ntransmitted.toStr() + " packets transmitted, " + nrecv.toStr() + " packets received, "
+    if g.nrepeats != 0 { o += g.nrepeats.toStr() + " duplicates, " }
+    var ul = g.ntransmitted
+    if ul != 0 { ul = (ul - nrecv) * 100 / ul }
+    o += ul.toStr() + "% packet loss\n"
+    bb.out(o)
+    if g.tmin != UINT_MAX {
+        let tavg = g.tsum / (nrecv + g.nrepeats)
+        bb.out("round-trip min/avg/max = " + (g.tmin / 1000).toStr() + "." + put3(g.tmin % 1000) + "/" + (tavg / 1000).toStr() + "." + put3(tavg % 1000) +
+            "/" + (g.tmax / 1000).toStr() + "." + put3(g.tmax % 1000) + " ms\n")
+    }
+    // if condition is true, exit with 1 -- 'failure'
+    let failed = nrecv == 0 || (g.deadlineUs != 0 && nrecv < g.pingcount)
+    bb.xexit(if failed { 1 } else { 0 })
+}
+
+fn bit(g: &G, n: int): int { return int(g.rcvdTbl[n >> 3]) & (1 << (n & 7)) }
+
+// sendping_tail.
+fn sendpingTail(g: mut &G, sizePkt: int) {
+    if g.deadlineUs != 0 {
+        let n = (g.curUs - g.deadlineUs) & 0xffffffff
+        if n < 0x80000000 { printStatsAndExit(&g) }
+    }
+    let k = (g.ntransmitted & 0xffff) % MAX_DUP_CHK
+    g.rcvdTbl[k >> 3] = byte(int(g.rcvdTbl[k >> 3]) & ~(1 << (k & 7)) & 0xff)
+    g.ntransmitted += 1
+    let size = sizePkt + g.datalen
+    // sizeof(pingaddr) can be larger than real sa size, but I think it doesn't matter
+    let sz = sys.sendto(PINGSOCK, &g.sndPacket, size, 0, &g.pingaddr, 28)
+    if sz < 0 {
+        sys.close(PINGSOCK)
+        bb.perrorMsgAndDie("sendto")
+    }
+    if sz != size { bb.errorMsgAndDie(bb.MSG_WRITE_ERROR) }
+    if g.pingcount == 0 || g.ntransmitted < g.pingcount {
+        // Didn't send all pings yet - schedule next in -i SEC interval
+        if g.intervalUs != 0 {
+            g.timerKind = TIMER_SEND
+            g.timerAtUs = time.monotonicUs() + g.intervalUs
+        } else {
+            g.timerKind = TIMER_NONE
+        }
+    } else {
+        // -c NN, and all NN are sent. Wait for the last ping to come back. -W timeout: wait for a
+        // response in seconds. Affects only timeout in absence of any responses, otherwise ping
+        // waits for two RTTs.
+        var expire = g.timeout
+        if g.nreceived != 0 {
+            // approx. 2*tmax, in seconds (2 RTT)
+            expire = g.tmax / (512 * 1024)
+            if expire == 0 { expire = 1 }
+        }
+        if expire == 0 {
+            g.timerKind = TIMER_NONE            // alarm(0) cancels the alarm
+        } else {
+            g.timerKind = TIMER_EXIT
+            g.timerAtUs = time.monotonicUs() + expire * 1000000
+        }
+    }
+}
+
+fn setTimestamp(g: mut &G) {
+    g.curUs = time.monotonicUs() & 0xffffffff
+    for i in 0..4 { g.sndPacket[8 + i] = byte((g.curUs >> (8 * i)) & 255) }
+}
+
+fn sendping4(g: mut &G) {
+    for i in 0..g.datalen + ICMP_MINLEN + 4 { g.sndPacket[i] = byte(g.pattern) }
+    g.sndPacket[0] = 8            // ICMP_ECHO (the code byte keeps the pattern, as in C)
+    g.sndPacket[2] = 0            // cksum is calculated with this field set to 0
+    g.sndPacket[3] = 0
+    g.sndPacket[4] = byte(g.myid & 255)
+    g.sndPacket[5] = byte(g.myid >> 8)
+    g.sndPacket[6] = byte((g.ntransmitted >> 8) & 255)
+    g.sndPacket[7] = byte(g.ntransmitted & 255)
+    // If datalen < 4, we store timestamp _past_ the packet, but it's ok
+    setTimestamp(mut &g)
+    let ck = inet_cksum.inetCksum(&g.sndPacket, 0, g.datalen + ICMP_MINLEN)
+    g.sndPacket[2] = byte(ck & 255)
+    g.sndPacket[3] = byte(ck >> 8)
+    sendpingTail(mut &g, ICMP_MINLEN)
+}
+
+fn sendping6(g: mut &G) {
+    for i in 0..g.datalen + 8 + 4 { g.sndPacket[i] = byte(g.pattern) }
+    g.sndPacket[0] = 128          // ICMP6_ECHO_REQUEST (code and checksum keep the pattern; the kernel sets the checksum)
+    g.sndPacket[4] = byte(g.myid & 255)
+    g.sndPacket[5] = byte(g.myid >> 8)
+    g.sndPacket[6] = byte((g.ntransmitted >> 8) & 255)
+    g.sndPacket[7] = byte(g.ntransmitted & 255)
+    setTimestamp(mut &g)
+    sendpingTail(mut &g, 8)
+}
+
+fn icmpTypeName(id: int): str {
+    if id == 0 { return "Echo Reply" }
+    if id == 3 { return "Destination Unreachable" }
+    if id == 4 { return "Source Quench" }
+    if id == 5 { return "Redirect (change route)" }
+    if id == 8 { return "Echo Request" }
+    if id == 11 { return "Time Exceeded" }
+    if id == 12 { return "Parameter Problem" }
+    if id == 13 { return "Timestamp Request" }
+    if id == 14 { return "Timestamp Reply" }
+    if id == 15 { return "Information Request" }
+    if id == 16 { return "Information Reply" }
+    if id == 17 { return "Address Mask Request" }
+    if id == 18 { return "Address Mask Reply" }
+    return "unknown ICMP type"
+}
+
+fn icmp6TypeName(id: int): str {
+    if id == 1 { return "Destination Unreachable" }
+    if id == 2 { return "Packet too big" }
+    if id == 3 { return "Time Exceeded" }
+    if id == 4 { return "Parameter Problem" }
+    if id == 129 { return "Echo Reply" }
+    if id == 128 { return "Echo Request" }
+    if id == 130 { return "Listener Query" }
+    if id == 131 { return "Listener Report" }
+    if id == 132 { return "Listener Reduction" }
+    return "unknown ICMP type"
+}
+
+// unpack_tail: tp is the timestamp the packet carried (-1 if it had none).
+fn unpackTail(g: mut &G, sz: int, tp: int, fromStr: &str, recvSeq: int, ttl: int) {
+    var triptime = 0
+    if tp >= 0 {
+        // (int32_t) cast
+        var d = ((time.monotonicUs() & 0xffffffff) - tp) & 0xffffffff
+        triptime = d
+        g.tsum += triptime
+        if triptime < g.tmin { g.tmin = triptime }
+        if triptime > g.tmax { g.tmax = triptime }
+    }
+    let k = recvSeq % MAX_DUP_CHK
+    var dup = false
+    if bit(&g, k) != 0 {
+        g.nrepeats += 1
+        dup = true
+    } else {
+        g.rcvdTbl[k >> 3] = byte(int(g.rcvdTbl[k >> 3]) | (1 << (k & 7)))
+        g.nreceived += 1
+    }
+    if g.opt & OPT_QUIET != 0 { return }
+    var o = sz.toStr() + " bytes from " + fromStr + ": seq=" + recvSeq.toStr() + " ttl=" + ttl.toStr()
+    if tp >= 0 { o += " time=" + (triptime / 1000).toStr() + "." + put3(triptime % 1000) + " ms" }
+    o += if dup { " (DUP!)\n" } else { "\n" }
+    bb.out(o)
+    bb.flushAll()
+}
+
+fn get32le(b: &[byte], at: int): int {
+    return int(b[at]) | (int(b[at + 1]) << 8) | (int(b[at + 2]) << 16) | (int(b[at + 3]) << 24)
+}
+
+fn unpack4(g: mut &G, buf: &[byte], szIn: int, from: &[byte]): int {
+    var sz = szIn
+    // discard if too short
+    if sz < g.datalen + ICMP_MINLEN { return 0 }
+    // check IP header
+    let hlen = (int(buf[0]) & 15) << 2
+    sz -= hlen
+    let id = (int(buf[hlen + 5]) << 8) | int(buf[hlen + 4])
+    if id != g.myid { return 0 }          // not our ping
+    let ty = int(buf[hlen])
+    if ty == 0 {
+        let recvSeq = (int(buf[hlen + 6]) << 8) | int(buf[hlen + 7])
+        var tp = -1
+        if sz >= ICMP_MINLEN + 4 { tp = get32le(buf, hlen + 8) }
+        unpackTail(mut &g, sz, tp, &sys.inetNtoa(&from[4..8]), recvSeq, int(buf[8]))
+        return 1
+    }
+    if ty != 8 {
+        bb.errorMsg("warning: got ICMP " + ty.toStr() + " (" + icmpTypeName(ty) + ")")
+    }
+    return 0
+}
+
+fn unpack6(g: mut &G, buf: &[byte], sz: int, from: &[byte], hoplimit: int): int {
+    // discard if too short
+    if sz < g.datalen + 8 { return 0 }
+    let id = (int(buf[5]) << 8) | int(buf[4])
+    if id != g.myid { return 0 }          // not our ping
+    let ty = int(buf[0])
+    if ty == 129 {
+        let recvSeq = (int(buf[6]) << 8) | int(buf[7])
+        var tp = -1
+        if sz >= 8 + 4 { tp = get32le(buf, 8) }
+        unpackTail(mut &g, sz, tp, &sys.inetNtop(sys.AF_INET6, &from[8..24]), recvSeq, hoplimit)
+        return 1
+    }
+    if ty != 128 {
+        bb.errorMsg("warning: got ICMP " + ty.toStr() + " (" + icmp6TypeName(ty) + ")")
+    }
+    return 0
+}
+
+// The microseconds until the timer fires, as the poll timeout in ms (-1: no timer).
+fn pollWaitMs(g: &G): int {
+    if g.timerKind == TIMER_NONE { return -1 }
+    let left = g.timerAtUs - time.monotonicUs()
+    if left <= 0 { return 0 }
+    return (left + 999) / 1000
+}
+
+// Runs the timers that are due; true if one fired.
+fn runTimers(g: mut &G): bool {
+    if g.timerKind == TIMER_NONE { return false }
+    if time.monotonicUs() < g.timerAtUs { return false }
+    let k = g.timerKind
+    g.timerKind = TIMER_NONE
+    if k == TIMER_EXIT { printStatsAndExit(&g) }
+    if g.ipv6 { sendping6(mut &g) } else { sendping4(mut &g) }
+    return true
+}
+
+fn waitReadable(g: mut &G): bool {
+    // true when the socket is readable; handles timers and ^C while waiting
+    while true {
+        if task.cancelled() { printStatsAndExit(&g) }         // SIGINT: print_stats_and_exit
+        runTimers(mut &g)
+        var fds: []io.PollFd = [io.pollFd(PINGSOCK, io.POLLIN)]
+        match io.poll(mut &fds, pollWaitMs(&g), 0) {
+            Ok(p) { if p.ready > 0 { return true } }
+            Err(e) {
+                if task.cancelled() { printStatsAndExit(&g) }
+                if e.errno != io.ECANCELED && e.errno != io.ETIMEDOUT { return true }
+            }
+        }
+    }
+    return true
+}
+
+fn ping4(g: mut &G, lsa: &xconnect.Lsa) {
+    for i in 0..16 { g.pingaddr[i] = lsa.sa[i] }
+    match g.sourceLsa {
+        Some(sl) {
+            if sys.setsockoptBytes(PINGSOCK, sys.IPPROTO_IP, IP_MULTICAST_IF, &sl.sa[0..sl.len]) != 0 {
+                bb.errorMsgAndDie("can't set multicast source interface")
+            }
+            xconnect.xbind(PINGSOCK, &sl)
+        }
+        None {}
+    }
+    // enable broadcast pings
+    xconnect.setsockoptBroadcast(PINGSOCK)
+    // set recv buf (needed if we can get lots of responses: flood ping, broadcast ping etc)
+    xconnect.setsockoptSolSocketInt(PINGSOCK, sys.SO_RCVBUF, (g.datalen * 2) + 7 * 1024)
+    if g.optTtl != 0 {
+        xconnect.setsockoptInt(PINGSOCK, sys.IPPROTO_IP, IP_TTL, g.optTtl)
+        // above doesn't affect packets sent to bcast IP, so...
+        xconnect.setsockoptInt(PINGSOCK, sys.IPPROTO_IP, IP_MULTICAST_TTL, g.optTtl)
+    }
+    task.cancelOn(&[task.SIGINT])           // signal(SIGINT, print_stats_and_exit)
+    var rcv: []byte = array(g.datalen + MAXIPLEN + MAXICMPLEN, byte(0))
+    // start the ping's going ...
+    sendping4(mut &g)
+    // listen for replies
+    while true {
+        waitReadable(mut &g)
+        let r = sys.recvfrom(PINGSOCK, mut &rcv, len(rcv), 0, 28)
+        if r.rc < 0 {
+            if sys.errno() != sys.EINTR { bb.perrorMsg("recvfrom") }
+            continue
+        }
+        let c = unpack4(mut &g, &rcv, r.rc, &r.sa)
+        if g.pingcount != 0 && g.nreceived >= g.pingcount { break }
+        if c != 0 && g.opt & OPT_A != 0 { sendping4(mut &g) }       // goto send_ping
+    }
+}
+
+fn put64(m: mut &ffi.Mem, at: int, v: int) {
+    for i in 0..8 { m.set(at + i, byte((v >> (8 * i)) & 255)) }
+}
+
+fn ping6(g: mut &G, lsa: &xconnect.Lsa) {
+    for i in 0..28 { g.pingaddr[i] = lsa.sa[i] }
+    match g.sourceLsa {
+        Some(sl) { xconnect.xbind(PINGSOCK, &sl) }
+        None {}
+    }
+    // ICMP6_FILTER
+    var filt: []byte = array(32, byte(0))
+    if g.opt & OPT_VERBOSE == 0 {
+        for i in 0..32 { filt[i] = 0xff }                        // block all
+        filt[129 >> 5 << 2 + ((129 & 31) >> 3)] = byte(int(filt[129 >> 5 << 2 + ((129 & 31) >> 3)]) & ~(1 << (129 & 7)) & 0xff)   // pass ICMP6_ECHO_REPLY
+    }
+    if sys.setsockoptBytes(PINGSOCK, sys.IPPROTO_ICMPV6, ICMP6_FILTER, &filt) < 0 {
+        bb.errorMsgAndDie("setsockopt(ICMP6_FILTER)")
+    }
+    // enable broadcast pings
+    xconnect.setsockoptBroadcast(PINGSOCK)
+    xconnect.setsockoptSolSocketInt(PINGSOCK, sys.SO_RCVBUF, (g.datalen * 2) + 7 * 1024)
+    xconnect.setsockoptInt(PINGSOCK, SOL_RAW, IPV6_CHECKSUM, 2)
+    // request ttl info to be returned in ancillary data
+    xconnect.setsockopt1(PINGSOCK, SOL_IPV6, IPV6_HOPLIMIT)
+    if g.ifIndex != 0 {
+        // pingaddr.sin6.sin6_scope_id = if_index
+        for i in 0..4 { g.pingaddr[24 + i] = byte((g.ifIndex >> (8 * i)) & 255) }
+    }
+    task.cancelOn(&[task.SIGINT])           // signal(SIGINT, print_stats_and_exit)
+    // start the ping's going ...
+    sendping6(mut &g)
+    let rlen = g.datalen + MAXIPLEN + MAXICMPLEN
+    while true {
+        waitReadable(mut &g)
+        var data = ffi.alloc(rlen)
+        var from = ffi.alloc(28)
+        var iov = ffi.alloc(16)
+        iov.setPtr(0, data.ptr())
+        put64(mut &iov, 8, rlen)
+        var ctl = ffi.alloc(64)
+        var msg = ffi.alloc(56)
+        msg.setPtr(0, from.ptr())
+        msg.setI32(2, i32(28))
+        msg.setPtr(2, iov.ptr())
+        put64(mut &msg, 24, 1)
+        msg.setPtr(4, ctl.ptr())
+        put64(mut &msg, 40, 64)
+        let c = sys.recvmsgRaw(PINGSOCK, msg.ptr(), 0)
+        if c < 0 {
+            if sys.errno() != sys.EINTR { bb.perrorMsg("recvfrom") }
+            continue
+        }
+        var hoplimit = -1
+        // walk the control messages
+        var cl = 0
+        for i in 0..8 { cl = cl | (int(msg.get(40 + i)) << (8 * i)) }
+        var off = 0
+        while off + 16 <= cl {
+            var len1 = 0
+            for i in 0..8 { len1 = len1 | (int(ctl.get(off + i)) << (8 * i)) }
+            if len1 < 16 { break }
+            let level = int(ctl.getI32((off + 8) / 4))
+            let ty = int(ctl.getI32((off + 12) / 4))
+            if level == SOL_IPV6 && ty == IPV6_HOPLIMIT {
+                var h = 0
+                for i in 0..4 { h = h | (int(ctl.get(off + 16 + i)) << (8 * i)) }
+                hoplimit = if h >= 0x80000000 { h - 0x100000000 } else { h }
+            }
+            off += (len1 + 7) & ~7
+        }
+        var rcv: []byte = array(c, byte(0))
+        for i in 0..c { rcv[i] = data.get(i) }
+        var fa: []byte = array(28, byte(0))
+        for i in 0..28 { fa[i] = from.get(i) }
+        let u = unpack6(mut &g, &rcv, c, &fa, hoplimit)
+        if g.pingcount != 0 && g.nreceived >= g.pingcount { break }
+        if u != 0 && g.opt & OPT_A != 0 { sendping6(mut &g) }
+    }
+}
+
+fn ping(g: mut &G, lsa: &xconnect.Lsa) {
+    var o = "PING " + g.hostname + " (" + g.dotted + ")"
+    match g.sourceLsa {
+        Some(sl) { o += " from " + (match xconnect.sockaddr2dottedNoport(&sl) { Some(s) { s } None { "" } }) }
+        None {}
+    }
+    o += ": " + g.datalen.toStr() + " data bytes\n"
+    bb.out(o)
+    g.ipv6 = lsa.family() == sys.AF_INET6
+    createIcmpSocket(g.ipv6)
+    // untested whether "-I addr" really works for IPv6:
+    match g.strI {
+        Some(si) { xconnect.setsockoptBindtodevice(PINGSOCK, &si) }
+        None {}
+    }
+    // +4 reserves a place for timestamp, which may end up sitting _after_ packet
+    g.sndPacket = array(g.datalen + (if g.ipv6 { 8 } else { ICMP_MINLEN }) + 4, byte(0))
+    if g.ipv6 { ping6(mut &g, lsa) } else { ping4(mut &g, lsa) }
+}
+
+fn commonPingMain(optIn: int, argv: []str): int {
+    var args = argv
+    var g = G{ifIndex: 0, strI: None, sourceLsa: None, datalen: DEFDATALEN, pingcount: 0, optTtl: 0, ntransmitted: 0, nreceived: 0,
+        nrepeats: 0, myid: 0, pattern: 0, tmin: UINT_MAX, tmax: 0, tsum: 0, curUs: 0, deadlineUs: 0, intervalUs: 0, timeout: MAXWAIT, opt: 0,
+        hostname: "", dotted: "", pingaddr: array(28, byte(0)), rcvdTbl: array(MAX_DUP_CHK / 8, byte(0)), sndPacket: [],
+        timerKind: TIMER_NONE, timerAtUs: 0, ipv6: false}
+    let o = getopt.getopt32(&args, "^qvAc:+s:t:+w:+W:+I:np:i:46\0=1:q--v:v--q")
+    let opt = optIn | o.flags
+    g.opt = opt
+    if o.on('c') { g.pingcount = o.num('c') }
+    if o.on('t') { g.optTtl = o.num('t') }
+    if o.on('w') { g.deadlineUs = o.num('w') }
+    if o.on('W') { g.timeout = o.num('W') }
+    if opt & OPT_s != 0 { g.datalen = num.xatou16(o.arg('s')) }          // -s
+    if opt & OPT_I != 0 {                                               // -I
+        let si = o.arg('I').clone()
+        g.ifIndex = sys.ifNametoindex(&si)
+        if g.ifIndex == 0 {
+            // TODO: I'm not sure it takes IPv6 unless in [XX:XX..] format
+            g.sourceLsa = Some(xconnect.xdotted2sockaddr(&si, 0))
+        } else {
+            g.strI = Some(si)
+        }
+    }
+    if opt & OPT_p != 0 { g.pattern = int(num.xstrtouRangeSfx(o.arg('p'), 16, 0, u64(255), &num.NO_SUFFIXES)) }
+    if g.deadlineUs != 0 {
+        let lim = 0x7fffffff / 1000000
+        let d = if g.deadlineUs < lim { g.deadlineUs } else { lim }
+        g.deadlineUs = 1 | (((d * 1000000) + time.monotonicUs()) & 0xffffffff)
+    }
+    if o.on('i') { g.intervalUs = parseInterval(o.arg('i')) } else { g.intervalUs = parseInterval("1") }
+    g.myid = ((sys.getpid() & 0xffff) >> 8) | ((sys.getpid() & 0xff) << 8)       // htons(pid)
+    g.hostname = o.argv[0].clone()
+    var af = sys.AF_UNSPEC
+    if opt & OPT_IPV4 != 0 { af = sys.AF_INET }
+    if opt & OPT_IPV6 != 0 { af = sys.AF_INET6 }
+    let lsa = xconnect.xhostAndAf2sockaddr(&g.hostname, 0, af)
+    match g.sourceLsa {
+        Some(sl) { if sl.family() != lsa.family() { g.sourceLsa = None } }       // leaking it here...
+        None {}
+    }
+    g.dotted = match xconnect.sockaddr2dottedNoport(&lsa) { Some(s) { s } None { "" } }
+    ping(mut &g, &lsa)
+    printStatsAndExit(&g)
+}
+
+// parse_duration_str, capped at INT_MAX/1000000 seconds, in microseconds.
+fn parseInterval(s: &str): int {
+    let d = duration.parseDurationStr(s)
+    let cap = float(0x7fffffff / 1000000)
+    let dd = if d > cap { cap } else { d }
+    return int(dd * 1000000.0f)
+}
+
+pub fn main(argv: []str): int { return commonPingMain(0, argv) }
+pub fn ping6Main(argv: []str): int { return commonPingMain(OPT_IPV6, argv) }

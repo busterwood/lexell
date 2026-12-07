@@ -1,0 +1,939 @@
+// udhcpd: the DHCP server (networking/udhcp/dhcpd.c; FEATURE_UDHCPD_BOOTP,
+// FEATURE_UDHCPD_WRITE_LEASES_EARLY, no FEATURE_UDHCPD_BASE_IP_ON_MAC).
+// applet: udhcpd
+//
+// The C's signal pipe (USR1, USR2, TERM) is a task.signals inbox that io.poll waits on.
+// The lease file is struct dyn_lease (36 bytes each) after an 8-byte big-endian written_at;
+// see networking/dumpleases.lxl for the reader.
+
+import "task"
+import "collections"
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/num"
+import "../libbb/parse_config"
+import "../libbb/poll_wait"
+import "../libbb/sys"
+import "../libbb/time"
+import "../libbb/vfork_daemon_rexec"
+import "../libbb/xconnect"
+import "../libbb/xfuncs_j"
+import "../libbb/xio"
+import "./udhcp/common"
+
+const BB_VER: str = "1.39.0.git"
+const DEFAULT_LEASE_TIME: int = 60 * 60 * 24 * 10
+const LEASES_FILE: str = "/var/lib/misc/udhcpd.leases"
+const DHCPD_CONF_FILE: str = "/etc/udhcpd.conf"
+const PID_FILE_PATH: str = "/var/run"
+const LEASE_SIZE: int = 36            // sizeof(struct dyn_lease)
+const DHCP_MINTYPE: int = common.DHCPDISCOVER
+const DHCP_MAXTYPE: int = common.DHCPINFORM
+const INT_MAX: int = 0x7fffffff
+
+const OPT_f: int = 1 << 0
+const OPT_S: int = 1 << 1
+const OPT_I: int = 1 << 2
+const OPT_v: int = 1 << 3
+const OPT_a: int = 1 << 4
+
+// struct static_lease { next; nip; mac[6]; opt[1]; }
+type StaticLease = record { nip: int; mac: []byte; opt: []byte }
+
+// struct dyn_lease, in memory: expires in host order, lease_nip in network order.
+type Lease = record { expires: int; nip: int; mac: []byte; hostname: str }
+
+// struct server_data_t
+type ServerData = record {
+    iface: str
+    ifindex: int
+    serverNip: int
+    serverMac: []byte
+    options: common.OptList
+    startIp: int              // host order, as a nip (see common.lxl: str2nip)
+    endIp: int
+    maxLeaseSec: int
+    minLeaseSec: int
+    maxLeases: int
+    autoTime: int
+    declineTime: int
+    conflictTime: int
+    offerTime: int
+    siaddrNip: int
+    leaseFile: str
+    pidfile: str
+    notifyFile: Option[str]
+    sname: Option[str]
+    bootFile: Option[str]
+    statics: []StaticLease
+}
+
+// ---------------------------------------------------------------- static leases
+
+// add_static_lease
+fn addStaticLease(sd: mut &ServerData, mac: &[byte], nip: int, opts: Option[str]) {
+    var optlen = 0
+    var o = ""
+    match opts {
+        Some(s) {
+            o = s.clone()
+            let l = if len(o) > 120 { 120 } else { len(o) }
+            optlen = 1 + 1 + l
+        }
+        None {}
+    }
+    var st = StaticLease{nip: nip, mac: collections.copyOf(mac), opt: []}
+    if optlen > 0 {
+        var ob: []byte = array(optlen, byte(0))
+        ob[0] = byte(common.DHCP_HOST_NAME)
+        let l = optlen - 2
+        ob[1] = byte(l)
+        for i in 0..l { ob[2 + i] = o[i] }
+        st.opt = ob
+    }
+    append(mut &sd.statics, st)
+    if common.verbose() >= 2 {
+        common.info("static lease: mac:" + common.hex2(int(mac[0])) + ":" + common.hex2(int(mac[1])) + ":" +
+            common.hex2(int(mac[2])) + ":" + common.hex2(int(mac[3])) + ":" + common.hex2(int(mac[4])) + ":" +
+            common.hex2(int(mac[5])) + " nip:" + common.hexs(common.nipHostInt(nip)))
+    }
+}
+
+// get_static_nip_by_mac
+fn getStaticNipByMac(sd: &ServerData, mac: &[byte]): int {
+    for i in 0..len(sd.statics) {
+        if common.bytesEq(&sd.statics[i].mac, 0, mac, 0, 6) { return sd.statics[i].nip }
+    }
+    return 0
+}
+
+// is_nip_reserved_as_static
+fn isNipReservedAsStatic(sd: &ServerData, nip: int): bool {
+    for i in 0..len(sd.statics) {
+        if sd.statics[i].nip == nip { return true }
+    }
+    return false
+}
+
+// ---------------------------------------------------------------- the lease table
+
+// oldest_expired_lease: its index, -1 when every entry is in use.
+fn oldestExpiredLease(sd: &ServerData, leases: &[]Lease): int {
+    var oldest = -1
+    var oldestTime = sys.time()
+    for i in 0..len(leases) {
+        if leases[i].expires == 0 || leases[i].expires < oldestTime {
+            oldestTime = leases[i].expires
+            oldest = i
+        }
+    }
+    return oldest
+}
+
+// clear_leases: matching nonzero chaddr OR yiaddr (chaddr all zero: a conflict lease).
+fn clearLeases(leases: mut &[]Lease, chaddr: &[byte], clearByMac: bool, yiaddr: int) {
+    for i in 0..len(leases) {
+        if (clearByMac && common.bytesEq(&leases[i].mac, 0, chaddr, 0, 6)) || (yiaddr != 0 && leases[i].nip == yiaddr) {
+            leases[i] = Lease{expires: 0, nip: 0, mac: array(6, byte(0)), hostname: ""}
+        }
+    }
+}
+
+fn isAlnumAscii(c: byte): bool { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+// add_lease: the slot, -1 when the table is full. chaddr may be None (a conflict lease).
+fn addLease(sd: &ServerData, leases: mut &[]Lease, chaddr: Option[[]byte], yiaddr: int, leasetime: int,
+    hostname: Option[str], hostnameLen: int): int {
+    match chaddr {
+        Some(m) { clearLeases(mut &leases, &m, true, yiaddr) }
+        None { clearLeases(mut &leases, &[], false, yiaddr) }
+    }
+    let oldest = oldestExpiredLease(sd, &leases)
+    if oldest >= 0 {
+        var host = ""
+        match hostname {
+            Some(h) {
+                // safe_strncpy(oldest->hostname, hostname, hostname_len + 1 capped to 20)
+                var n = hostnameLen + 1
+                if n > 20 { n = 20 }
+                for i in 0..n - 1 {
+                    if i >= len(h) { break }
+                    host.addByte(h[i])
+                }
+                // sanitization: s/bad_char/./g; a leading '-' too
+                if len(host) > 0 && host[0] == '-' { host = "." + host[1..len(host)] }
+                var clean = ""
+                for i in 0..len(host) {
+                    let c = host[i]
+                    if !isAlnumAscii(c) && c != '-' && c != '_' { clean.addByte('.') } else { clean.addByte(c) }
+                }
+                host = clean
+            }
+            None {}
+        }
+        var mac = array(6, byte(0))
+        match chaddr {
+            Some(m) { for i in 0..6 { mac[i] = m[i] } }
+            None {}
+        }
+        leases[oldest] = Lease{expires: sys.time() + leasetime, nip: yiaddr, mac: mac, hostname: host}
+    }
+    return oldest
+}
+
+fn isExpiredLease(l: &Lease): bool { return l.expires < sys.time() }
+
+fn findLeaseByMac(leases: &[]Lease, mac: &[byte]): int {
+    for i in 0..len(leases) {
+        if common.bytesEq(&leases[i].mac, 0, mac, 0, 6) { return i }
+    }
+    return -1
+}
+
+fn findLeaseByNip(leases: &[]Lease, nip: int): int {
+    for i in 0..len(leases) {
+        if leases[i].nip == nip { return i }
+    }
+    return -1
+}
+
+// nobody_responds_to_arp: 1 when the address looks free; a conflict lease is added otherwise.
+fn nobodyRespondsToArp(sd: &ServerData, leases: mut &[]Lease, nip: int, safeMac: Option[[]byte], arppingMs: int): int {
+    let r = common.arpping(nip, safeMac, sd.serverNip, &sd.serverMac, &sd.iface, arppingMs)
+    if r != 0 { return r }
+    common.info(common.nipStr(nip) + " belongs to someone, reserving it for " + (sd.conflictTime & 0xffffffff).toStr() + " seconds")
+    let none: []byte = []
+    addLease(sd, mut &leases, None, nip, sd.conflictTime, None, 0)
+    return 0
+}
+
+// find_free_or_expired_nip
+fn findFreeOrExpiredNip(sd: &ServerData, leases: mut &[]Lease, safeMac: &[byte], arppingMs: int): int {
+    var addr = sd.startIp
+    let stop = (sd.endIp + 1) & 0xffffffff
+    var oldest = -1
+    while true {
+        let nip = addr
+        var skip = false
+        // skip our own address
+        if nip == sd.serverNip { skip = true }
+        // is this a static lease addr?
+        if !skip && isNipReservedAsStatic(sd, nip) { skip = true }
+        if !skip {
+            let l = findLeaseByNip(&leases, nip)
+            if l < 0 {
+                // TODO (as the C): DHCP servers do not always sit on the same subnet: should *ping*
+                if nobodyRespondsToArp(sd, mut &leases, nip, Some(collections.copyOf(safeMac)), arppingMs) != 0 {
+                    return nip
+                }
+            } else {
+                if oldest < 0 || leases[l].expires < leases[oldest].expires { oldest = l }
+            }
+        }
+        addr = (addr + 1) & 0xffffffff
+        if addr == stop { break }
+    }
+    if oldest >= 0 && isExpiredLease(&leases[oldest]) {
+        if nobodyRespondsToArp(sd, mut &leases, leases[oldest].nip, Some(collections.copyOf(safeMac)), arppingMs) != 0 {
+            return leases[oldest].nip
+        }
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------- config
+
+fn lower(s: &str): str {
+    var r = ""
+    for i in 0..len(s) {
+        var c = s[i]
+        if c >= 'A' && c <= 'Z' { c = c + 32 }
+        r.addByte(c)
+    }
+    return r
+}
+
+fn readStr(sd: mut &ServerData, key: &str, line: &str): bool {
+    // read_str into a char **: read_config always resets to the default on failure,
+    // and these handlers cannot fail.
+    if key == "interface" { sd.iface = line.clone() }
+    else if key == "lease_file" { sd.leaseFile = line.clone() }
+    else if key == "pidfile" { sd.pidfile = line.clone() }
+    else if key == "notify_file" { sd.notifyFile = Some(line.clone()) }
+    else if key == "sname" { sd.sname = Some(line.clone()) }
+    else if key == "boot_file" { sd.bootFile = Some(line.clone()) }
+    return true
+}
+
+fn readU32(sd: mut &ServerData, key: &str, line: &str): bool {
+    let u = common.strtou(line, 10)
+    let v = u.v & 0xffffffff
+    if key == "max_leases" { sd.maxLeases = v }
+    else if key == "auto_time" { sd.autoTime = v }
+    else if key == "decline_time" { sd.declineTime = v }
+    else if key == "conflict_time" { sd.conflictTime = v }
+    else if key == "offer_time" { sd.offerTime = v }
+    else if key == "min_lease" { sd.minLeaseSec = v }
+    return u.ok
+}
+
+// read_staticlease: "MAC IP [HOSTNAME]".
+fn readStaticlease(sd: mut &ServerData, line: &str): bool {
+    var t = common.tok(line)
+    let macStr = match t.next(" \t") {
+        Some(s) { s }
+        None { return false }
+    }
+    var mac: []byte = []
+    match etherAton(&macStr) {
+        Some(m) { mac = m }
+        None { return false }
+    }
+    let ipStr = match t.next(" \t") {
+        Some(s) { s }
+        None { return false }
+    }
+    let nip = match common.str2nip(&ipStr) {
+        Some(n) { n }
+        None { return false }
+    }
+    let opts = t.next(" \t")
+    addStaticLease(mut &sd, &mac, nip, opts)
+    return true
+}
+
+// ether_aton_r (glibc): six components of one or two hex digits separated by ':', the rest ignored.
+fn etherAton(s: &str): Option[[]byte] {
+    var out: []byte = []
+    var i = 0
+    for cnt in 0..6 {
+        if i >= len(s) { return None }
+        let c = s[i]
+        if !isHex(c) { return None }
+        var num = hexDigit(c)
+        i += 1
+        if i < len(s) && isHex(s[i]) {
+            num = num * 16 + hexDigit(s[i])
+            i += 1
+        }
+        append(mut &out, byte(num))
+        if cnt == 5 { break }
+        if i >= len(s) || s[i] != ':' { return None }
+        i += 1
+    }
+    return Some(out)
+}
+
+fn isHex(c: byte): bool {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+fn hexDigit(c: byte): int {
+    if c >= '0' && c <= '9' { return int(c - '0') }
+    if c >= 'a' && c <= 'f' { return int(c - 'a') + 10 }
+    return int(c - 'A') + 10
+}
+
+fn readOptset(sd: mut &ServerData, line: &str): bool {
+    let flags = common.optFlags()
+    let codes = common.optCodes()
+    let names = common.optNames()
+    return common.str2optset(line, mut &sd.options, &flags, &codes, &names, false)
+}
+
+// The keywords[] table: name, and whether the handler can fail (read_config resets
+// a failed line to the default).
+fn keywordIndex(key: &str): int {
+    let names = ["start", "end", "interface", "max_leases", "auto_time", "decline_time", "conflict_time",
+        "offer_time", "min_lease", "lease_file", "pidfile", "siaddr", "option", "opt", "notify_file", "sname",
+        "boot_file", "static_lease"]
+    let k = lower(key)
+    for i in 0..len(names) { if names[i] == k { return i } }
+    return -1
+}
+
+// One call of a keyword handler; false where the C's handler returns 0.
+fn callKeyword(sd: mut &ServerData, kw: int, line: &str): bool {
+    if kw == 0 || kw == 1 || kw == 11 {
+        let n = match common.str2nip(line) {
+            Some(v) { v }
+            None { return false }
+        }
+        if kw == 0 { sd.startIp = n } else if kw == 1 { sd.endIp = n } else { sd.siaddrNip = n }
+        return true
+    }
+    if kw == 2 { return readStr(mut &sd, "interface", line) }
+    if kw == 3 { return readU32(mut &sd, "max_leases", line) }
+    if kw == 4 { return readU32(mut &sd, "auto_time", line) }
+    if kw == 5 { return readU32(mut &sd, "decline_time", line) }
+    if kw == 6 { return readU32(mut &sd, "conflict_time", line) }
+    if kw == 7 { return readU32(mut &sd, "offer_time", line) }
+    if kw == 8 { return readU32(mut &sd, "min_lease", line) }
+    if kw == 9 { return readStr(mut &sd, "lease_file", line) }
+    if kw == 10 { return readStr(mut &sd, "pidfile", line) }
+    if kw == 12 || kw == 13 { return readOptset(mut &sd, line) }
+    if kw == 14 { return readStr(mut &sd, "notify_file", line) }
+    if kw == 15 { return readStr(mut &sd, "sname", line) }
+    if kw == 16 { return readStr(mut &sd, "boot_file", line) }
+    if kw == 17 { return readStaticlease(mut &sd, line) }
+    return false
+}
+
+// read_config
+fn readConfig(sd: mut &ServerData, file: &str) {
+    // The first KWS_WITH_DEFAULTS keywords get their default through the handler.
+    let defs = ["192.168.0.20", "192.168.0.254", "eth0", "235", "7200", "3600", "3600", "60", "60", LEASES_FILE,
+        PID_FILE_PATH + "/udhcpd.pid", "0.0.0.0", "", "", "", "", "", ""]
+    for i in 0..12 { callKeyword(mut &sd, i, &defs[i]) }
+
+    match parse_config.configOpen(file) {
+        Some(p0) {
+            var parser = p0
+            while true {
+                let tokens = parser.read(2, 2, "# \t", parse_config.PARSE_NORMAL)
+                var stop = false
+                match tokens {
+                    Some(t) {
+                        let kw = keywordIndex(&t[0])
+                        if kw >= 0 {
+                            let val = if len(t) > 1 { t[1].clone() } else { "".clone() }
+                            if !callKeyword(mut &sd, kw, &val) {
+                                bb.errorMsg("can't parse line " + parser.lineno.toStr() + " in " + file)
+                                // reset back to the default value
+                                callKeyword(mut &sd, kw, &defs[kw])
+                            }
+                        }
+                    }
+                    None { stop = true }
+                }
+                if stop { break }
+            }
+            parser.close()
+        }
+        None {}
+    }
+
+    if sd.startIp > sd.endIp { common.errDie("bad start/end IP range in " + file) }
+}
+
+// ---------------------------------------------------------------- the lease file
+
+fn put64be(b: mut &[byte], at: int, v: int) {
+    for i in 0..8 { b[at + i] = byte((v >> (8 * (7 - i))) & 255) }
+}
+fn get64be(b: &[byte], at: int): int {
+    var v = 0
+    for i in 0..8 { v = (v << 8) | int(b[at + i]) }
+    return v
+}
+
+// write_leases
+fn writeLeases(sd: &ServerData, leases: &[]Lease) {
+    let fd = xio.openOrWarn(sd.leaseFile, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC)
+    if fd < 0 { return }
+    let curr = sys.time()
+    var hdr: []byte = array(8, byte(0))
+    put64be(mut &hdr, 0, curr)
+    sys.fullWrite(fd, &hdr, 8)
+    for i in 0..len(leases) {
+        if leases[i].nip == 0 { continue }
+        var b: []byte = array(LEASE_SIZE, byte(0))
+        var rel = 0
+        if leases[i].expires > curr { rel = leases[i].expires - curr }
+        common.put32(mut &b, 0, rel)                       // htonl(expires)
+        common.put32(mut &b, 4, leases[i].nip)
+        for k in 0..6 { b[8 + k] = leases[i].mac[k] }
+        for k in 0..len(leases[i].hostname) {
+            if k >= 19 { break }
+            b[14 + k] = leases[i].hostname[k]
+        }
+        sys.fullWrite(fd, &b, LEASE_SIZE)
+    }
+    sys.close(fd)
+    match sd.notifyFile {
+        Some(n) { vfork_daemon_rexec.spawnAndWait(&[n.clone(), sd.leaseFile.clone()]) }
+        None {}
+    }
+}
+
+// read_leases
+fn readLeases(sd: &ServerData, leases: mut &[]Lease, file: &str) {
+    let fd = xio.openOrWarn(file, sys.O_RDONLY)
+    if fd < 0 { return }
+    var hdr: []byte = array(8, byte(0))
+    if sys.fullRead(fd, mut &hdr, 8) != 8 {
+        sys.close(fd)
+        return
+    }
+    let writtenAt = get64be(&hdr, 0)
+    let timePassed = sys.time() - writtenAt
+    // Strange written_at, or a lease file from an old udhcpd without the field?
+    if timePassed < 0 || timePassed > 12 * 60 * 60 {
+        sys.close(fd)
+        return
+    }
+    var lease: []byte = array(LEASE_SIZE, byte(0))
+    var count = 0
+    while sys.fullRead(fd, mut &lease, LEASE_SIZE) == LEASE_SIZE {
+        let y = common.get32(&lease, 4)
+        if y >= sd.startIp && y <= sd.endIp {
+            var expires = common.get32(&lease, 0) - timePassed
+            if expires <= 0 { expires = 0 }        // add_lease() will add it with 0 remaining
+            var mac: []byte = []
+            for i in 0..6 { append(mut &mac, lease[8 + i]) }
+            // Check if there is a different static lease for this IP or MAC
+            if getStaticNipByMac(sd, &mac) != 0 { continue }
+            if isNipReservedAsStatic(sd, y) { continue }
+            var host = ""
+            for i in 0..20 {
+                if lease[14 + i] == 0 { break }
+                host.addByte(lease[14 + i])
+            }
+            let r = addLease(sd, mut &leases, Some(mac), y, expires, Some(host), 20)
+            if r < 0 {
+                bb.errorMsg("too many leases while loading " + file)
+                break
+            }
+            count += 1
+        }
+    }
+    common.log1("read " + count.toStr() + " leases")
+    sys.close(fd)
+}
+
+// ---------------------------------------------------------------- sending packets
+
+// send_packet_to_client
+fn sendPacketToClient(sd: &ServerData, p: &[byte], forceBroadcast: bool) {
+    var ciaddr = 0
+    var chaddr = array(6, byte(0))
+    for i in 0..6 { chaddr[i] = p[common.OFF_CHADDR + i] }
+    let pktCiaddr = common.nipAt(p, common.OFF_CIADDR)
+    if pktCiaddr == 0 || forceBroadcast {
+        if common.get16(p, common.OFF_FLAGS) & 0x8000 != 0 || forceBroadcast {
+            ciaddr = 0xffffffff
+            for i in 0..6 { chaddr[i] = byte(0xff) }
+            common.info("broadcasting packet to client")
+        } else {
+            ciaddr = common.nipAt(p, common.OFF_YIADDR)
+            common.log1("unicasting packet to client yiaddr")
+        }
+    } else {
+        ciaddr = pktCiaddr
+        common.log1("unicasting packet to client ciaddr")
+    }
+    common.sendRawPacket(p, sd.serverNip, common.SERVER_PORT, ciaddr, common.CLIENT_PORT, &chaddr, sd.ifindex)
+}
+
+// send_packet_to_relay
+fn sendPacketToRelay(sd: &ServerData, p: &[byte]) {
+    common.info("forwarding packet to relay")
+    common.sendKernelPacket(p, sd.serverNip, common.SERVER_PORT, common.nipAt(p, common.OFF_GIADDR),
+        common.SERVER_PORT, Some(sd.iface.clone()))
+}
+
+// send_packet
+fn sendPacket(sd: &ServerData, p: &[byte], forceBroadcast: bool) {
+    if common.nipAt(p, common.OFF_GIADDR) != 0 {
+        sendPacketToRelay(sd, p)
+    } else {
+        sendPacketToClient(sd, p, forceBroadcast)
+    }
+}
+
+// send_packet_verbose
+fn sendPacketVerbose(sd: &ServerData, p: &[byte], fmt: &str) {
+    common.info(fmt + common.nipStr(common.nipAt(p, common.OFF_YIADDR)))
+    sendPacket(sd, p, false)
+}
+
+// init_packet
+fn initPacket(sd: &ServerData, old: &[byte], ty: int): []byte {
+    var p = common.newPacket()
+    common.initHeader(mut &p, ty)
+    common.put32le(mut &p, common.OFF_XID, common.get32le(old, common.OFF_XID))
+    for i in 0..16 { p[common.OFF_CHADDR + i] = old[common.OFF_CHADDR + i] }
+    common.put16(mut &p, common.OFF_FLAGS, common.get16(old, common.OFF_FLAGS))
+    common.setNip(mut &p, common.OFF_GIADDR, common.nipAt(old, common.OFF_GIADDR))
+    common.setNip(mut &p, common.OFF_CIADDR, common.nipAt(old, common.OFF_CIADDR))
+    // FEATURE_UDHCPD_BOOTP
+    if ty != common.MSGTYPE_BOOTP {
+        common.addSimpleOption(mut &p, common.DHCP_SERVER_ID, sd.serverNip)
+    }
+    return p
+}
+
+// The DHCP_HOST_NAME option of the old packet: the value, and its length byte.
+type HostName = record { text: str; len: int }
+
+fn packetHostname(p: &[byte]): HostName {
+    let o = common.getOption(p, common.DHCP_HOST_NAME)
+    if o < 0 { return HostName{text: "", len: 0} }
+    let l = int(p[o - 1])
+    var s = ""
+    for i in 0..l {
+        if p[o + i] == 0 { break }
+        s.addByte(p[o + i])
+    }
+    return HostName{text: s, len: l}
+}
+
+// add_server_options
+fn addServerOptions(sd: &ServerData, p: mut &[byte]) {
+    var clientHostname: []byte = []
+    if common.nipAt(p, common.OFF_YIADDR) != 0 {
+        for i in 0..len(sd.statics) {
+            if sd.statics[i].nip == common.nipAt(p, common.OFF_YIADDR) {
+                if len(sd.statics[i].opt) > 0 && sd.statics[i].opt[0] != 0 { clientHostname = collections.copyOf(&sd.statics[i].opt) }
+                break
+            }
+        }
+    }
+    for i in 0..len(sd.options.items) {
+        let opt = &sd.options.items[i]
+        if int(opt[0]) != common.DHCP_LEASE_TIME {
+            // add hostname only if the client has no hostname on its static lease line
+            if int(opt[0]) != common.DHCP_HOST_NAME || len(clientHostname) == 0 {
+                common.addBinaryOption(mut &p, opt)
+            }
+        }
+    }
+    if len(clientHostname) > 0 { common.addBinaryOption(mut &p, &clientHostname) }
+    common.setNip(mut &p, common.OFF_SIADDR, sd.siaddrNip)
+    match sd.sname {
+        Some(s) {
+            for i in 0..63 {
+                if i >= len(s) { break }
+                p[common.OFF_SNAME + i] = s[i]
+            }
+        }
+        None {}
+    }
+    match sd.bootFile {
+        Some(s) {
+            for i in 0..127 {
+                if i >= len(s) { break }
+                p[common.OFF_FILE + i] = s[i]
+            }
+        }
+        None {}
+    }
+}
+
+// select_lease_time
+fn selectLeaseTime(sd: &ServerData, p: &[byte]): int {
+    var leaseTimeSec = sd.maxLeaseSec
+    let o = common.getOption32(p, common.DHCP_LEASE_TIME)
+    if o >= 0 {
+        leaseTimeSec = common.get32(p, o)
+        if leaseTimeSec > sd.maxLeaseSec { leaseTimeSec = sd.maxLeaseSec }
+        if leaseTimeSec < sd.minLeaseSec { leaseTimeSec = sd.minLeaseSec }
+    }
+    return leaseTimeSec
+}
+
+// send_offer, with isDhcpClient false for a BOOTP request.
+fn sendOffer(sd: &ServerData, leases: mut &[]Lease, isDhcpClient: bool, old: &[byte], staticLeaseNip: int,
+    lease0: int, requestedNip: int, arppingMs: int) {
+    var lease = lease0
+    var p = initPacket(sd, old, if isDhcpClient { common.DHCPOFFER } else { common.MSGTYPE_BOOTP })
+    // If it is a static lease, use its IP
+    common.setNip(mut &p, common.OFF_YIADDR, staticLeaseNip)
+    if staticLeaseNip == 0 {
+        if lease >= 0 {
+            // Reuse its IP (even if the lease is expired); ignore the requested IP.
+            common.setNip(mut &p, common.OFF_YIADDR, leases[lease].nip)
+        } else if requestedNip != 0 && requestedNip >= sd.startIp && requestedNip <= sd.endIp &&
+            (findLeaseByNip(&leases, requestedNip) < 0 || isExpiredLease(&leases[findLeaseByNip(&leases, requestedNip)])) {
+            common.setNip(mut &p, common.OFF_YIADDR, requestedNip)
+        } else {
+            var chaddr: []byte = []
+            for i in 0..6 { append(mut &chaddr, p[common.OFF_CHADDR + i]) }
+            common.setNip(mut &p, common.OFF_YIADDR, findFreeOrExpiredNip(sd, mut &leases, &chaddr, arppingMs))
+        }
+        if common.nipAt(&p, common.OFF_YIADDR) == 0 {
+            bb.errorMsg("no free IP addresses. OFFER abandoned")
+            return
+        }
+        // Reserve the IP for a short time hoping to get DHCPREQUEST soon
+        let hn = packetHostname(old)
+        var chaddr: []byte = []
+        for i in 0..6 { append(mut &chaddr, p[common.OFF_CHADDR + i]) }
+        let r = addLease(sd, mut &leases, Some(chaddr), common.nipAt(&p, common.OFF_YIADDR), sd.offerTime,
+            if hn.len > 0 { Some(hn.text.clone()) } else { None }, hn.len)
+        if r < 0 {
+            bb.errorMsg("no free IP addresses. OFFER abandoned")
+            return
+        }
+    }
+    if isDhcpClient {
+        let leaseTimeSec = selectLeaseTime(sd, old)
+        common.addSimpleOption(mut &p, common.DHCP_LEASE_TIME, leaseTimeSec)
+    }
+    addServerOptions(sd, mut &p)
+    if !isDhcpClient && common.endOption(&p, common.OFF_OPTIONS) >= common.RFC1048_OPTIONS_BUFSIZE {
+        bb.errorMsg("BOOTP reply too large, not sending")
+        return
+    }
+    sendPacketVerbose(sd, &p, "sending OFFER to ")
+}
+
+// send_NAK
+fn sendNak(sd: &ServerData, old: &[byte]) {
+    var p = initPacket(sd, old, common.DHCPNAK)
+    common.log1("sending NAK")
+    sendPacket(sd, &p, true)
+}
+
+// send_ACK
+fn sendAck(sd: &ServerData, leases: mut &[]Lease, old: &[byte], yiaddr: int) {
+    var p = initPacket(sd, old, common.DHCPACK)
+    common.setNip(mut &p, common.OFF_YIADDR, yiaddr)
+    let leaseTimeSec = selectLeaseTime(sd, old)
+    common.addSimpleOption(mut &p, common.DHCP_LEASE_TIME, leaseTimeSec)
+    addServerOptions(sd, mut &p)
+    sendPacketVerbose(sd, &p, "sending ACK to ")
+    let hn = packetHostname(old)
+    var chaddr: []byte = []
+    for i in 0..6 { append(mut &chaddr, p[common.OFF_CHADDR + i]) }
+    addLease(sd, mut &leases, Some(chaddr), common.nipAt(&p, common.OFF_YIADDR), leaseTimeSec,
+        if hn.len > 0 { Some(hn.text.clone()) } else { None }, hn.len)
+    // FEATURE_UDHCPD_WRITE_LEASES_EARLY: rewrite the file at every new acceptance
+    writeLeases(sd, &leases)
+}
+
+// send_inform
+fn sendInform(sd: &ServerData, old: &[byte]) {
+    var p = initPacket(sd, old, common.DHCPACK)
+    addServerOptions(sd, mut &p)
+    sendPacket(sd, &p, false)
+}
+
+// ---------------------------------------------------------------- main
+
+pub fn main(argv: []str): int {
+    vfork_daemon_rexec.sanitizeStdio()
+    var args = argv
+    let o = getopt.getopt32(&args, "^fSI:va:\x00vv")
+    var sd = ServerData{iface: "eth0", ifindex: 0, serverNip: 0, serverMac: array(6, byte(0)),
+        options: common.newOptList(), startIp: 0, endIp: 0, maxLeaseSec: 0, minLeaseSec: 60, maxLeases: 0,
+        autoTime: 0, declineTime: 0, conflictTime: 0, offerTime: 0, siaddrNip: 0, leaseFile: LEASES_FILE,
+        pidfile: "", notifyFile: None, sname: None, bootFile: None, statics: []}
+    var strI = ""
+    var strA = "2000"
+    common.setVerbose(o.count('v'))
+    if o.on('I') { strI = o.arg('I').clone() }
+    if o.on('a') { strA = o.arg('a').clone() }
+
+    // SIGNALS: the C installs USR1/USR2/TERM through a pipe (udhcp_sp_setup); here an inbox.
+    let inbox = task.signals(&[sys.SIGUSR1, sys.SIGUSR2, sys.SIGTERM])
+
+    if !o.on('f') {
+        vfork_daemon_rexec.daemonizeOrRexec(0)
+        common.setStdio(false)
+    }
+    if o.on('S') { common.startSyslog() }
+    if o.on('I') {
+        let lsa = xconnect.xhostAndAf2sockaddr(strI, 0, sys.AF_INET)
+        sd.serverNip = common.get32(&lsa.sinAddr(), 0)
+    }
+    let arppingMs = num.xatou(&strA)
+
+    let confFile = if len(o.argv) > 0 { o.argv[0].clone() } else { DHCPD_CONF_FILE.clone() }
+    readConfig(mut &sd, &confFile)
+    // prevent poll timeout overflow
+    if sd.autoTime > INT_MAX / 1000 { sd.autoTime = INT_MAX / 1000 }
+
+    // Create pidfile
+    xfuncs_j.writePidfile(&sd.pidfile)
+
+    common.info("started, v" + BB_VER)
+
+    let leaseOpt = common.findOption(&sd.options, common.DHCP_LEASE_TIME, false)
+    sd.maxLeaseSec = DEFAULT_LEASE_TIME
+    if leaseOpt >= 0 { sd.maxLeaseSec = common.get32(&sd.options.items[leaseOpt], 2) }
+
+    // Sanity check
+    var numIps = (sd.endIp - sd.startIp + 1) & 0xffffffff
+    if sd.maxLeases > numIps {
+        bb.errorMsg("max_leases=" + (sd.maxLeases & 0xffffffff).toStr() + " is too big, setting to " + numIps.toStr())
+        sd.maxLeases = numIps
+    }
+
+    var leases: []Lease = []
+    for i in 0..sd.maxLeases { append(mut &leases, Lease{expires: 0, nip: 0, mac: array(6, byte(0)), hostname: ""}) }
+
+    readLeases(&sd, mut &leases, &sd.leaseFile)
+
+    let ri = common.readInterface(&sd.iface, true, sd.serverNip == 0, true)
+    if ri.rc != 0 {
+        xfuncs_j.removePidfile(&sd.pidfile)
+        return 1
+    }
+    sd.ifindex = ri.ifindex
+    if sd.serverNip == 0 { sd.serverNip = ri.nip }
+    sd.serverMac = ri.mac.clone()
+
+    var serverSocket = -1
+    var retval = 0
+    var timeoutEnd = time.monotonicSec() + sd.autoTime
+    var pkt = common.newPacket()
+    while true {
+        if serverSocket < 0 {
+            serverSocket = common.listenSocket(common.SERVER_PORT, &sd.iface)
+            xconnect.closeOnExecOn(serverSocket)
+        }
+        var tv = -1
+        var writeAndRestart = false
+        if sd.autoTime != 0 {
+            tv = timeoutEnd - time.monotonicSec()
+            if tv <= 0 {
+                writeAndRestart = true
+            } else {
+                tv *= 1000
+            }
+        }
+        if writeAndRestart {
+            // write_leases: timeout, or no auto_time left
+            writeLeases(&sd, &leases)
+            timeoutEnd = time.monotonicSec() + sd.autoTime
+            continue
+        }
+        // Block here waiting for either signal or packet
+        var rev: []int = [0]
+        let pr = poll_wait.pollWait(&[serverSocket], &[1], tv, inbox.mask(), mut &rev)
+        if pr.rc < 0 {
+            if pr.cancelled { continue }      // EINTR in the C: new_tv
+            common.perrDie("poll")
+        }
+        if pr.sig != 0 {
+            if pr.sig == sys.SIGUSR1 {
+                common.info("received SIGUSR1")
+                writeLeases(&sd, &leases)
+                timeoutEnd = time.monotonicSec() + sd.autoTime
+                continue
+            }
+            if pr.sig == sys.SIGTERM {
+                common.info("received SIGTERM")
+                writeLeases(&sd, &leases)
+                retval = 0
+                break
+            }
+            // USR2: nothing; fall through to the packet check
+        }
+        if pr.rc == 0 {
+            if pr.sig == 0 {
+                // poll timed out: write the leases
+                writeLeases(&sd, &leases)
+                timeoutEnd = time.monotonicSec() + sd.autoTime
+            }
+            continue
+        }
+        // Is it a packet?
+        if rev[0] == 0 { continue }
+
+        // Note: we do not block here, we block on poll() instead.
+        let bytes = common.recvKernelPacket(mut &pkt, serverSocket)
+        if bytes < 0 {
+            if bytes == -1 && sys.errno() != sys.EINTR {
+                common.log1("read error: " + sys.strerror(sys.errno()) + ", reopening socket")
+                sys.close(serverSocket)
+                serverSocket = -1
+            }
+            continue
+        }
+        if int(pkt[common.OFF_HLEN]) != 6 {
+            common.info("MAC length != 6, ignoring packet")
+            continue
+        }
+        if int(pkt[common.OFF_OP]) != common.BOOTREQUEST {
+            common.info("not a REQUEST, ignoring packet")
+            continue
+        }
+        let msgOff = common.getOption(&pkt, common.DHCP_MESSAGE_TYPE)
+        let hasMsg = msgOff >= 0
+        if hasMsg && (int(pkt[msgOff]) < DHCP_MINTYPE || int(pkt[msgOff]) > DHCP_MAXTYPE) {
+            common.info("bad message type option, ignoring packet")
+            continue
+        }
+        // Get SERVER_ID if present
+        let serverIdOff = common.getOption32(&pkt, common.DHCP_SERVER_ID)
+        if serverIdOff >= 0 {
+            if common.get32(&pkt, serverIdOff) != sd.serverNip {
+                // client talks to somebody else
+                common.log1("server ID doesn't match, ignoring packet")
+                continue
+            }
+        }
+        // Look for a static/dynamic lease
+        var chaddr: []byte = []
+        for i in 0..6 { append(mut &chaddr, pkt[common.OFF_CHADDR + i]) }
+        let staticLeaseNip = getStaticNipByMac(&sd, &chaddr)
+        var lease = -1
+        if staticLeaseNip != 0 {
+            common.info("found static lease: " + common.hexs(common.nipHostInt(staticLeaseNip)))
+            lease = -2                  // a fake lease: expires 0, nip static
+        } else {
+            lease = findLeaseByMac(&leases, &chaddr)
+        }
+        // Get REQUESTED_IP if present
+        var requestedNip = 0
+        let requestedOff = common.getOption32(&pkt, common.DHCP_REQUESTED_IP)
+        if requestedOff >= 0 { requestedNip = common.get32(&pkt, requestedOff) }
+
+        if !hasMsg {
+            // Handle old BOOTP clients
+            common.log1("received BOOTP BOOTREQUEST")
+            if staticLeaseNip == 0 {
+                common.info("no static lease for BOOTP client, ignoring packet")
+                continue
+            }
+            sendOffer(&sd, mut &leases, false, &pkt, staticLeaseNip, lease, requestedNip, arppingMs)
+            continue
+        }
+
+        // A fake lease for a static one: leaseNip is the static address.
+        var leaseNip = 0
+        if lease == -2 { leaseNip = staticLeaseNip } else if lease >= 0 { leaseNip = leases[lease].nip }
+        let leaseOk = lease >= 0 || lease == -2
+
+        let msg = int(pkt[msgOff])
+        if msg == common.DHCPDISCOVER {
+            common.log1("received DISCOVER")
+            sendOffer(&sd, mut &leases, true, &pkt, staticLeaseNip, lease, requestedNip, arppingMs)
+        } else if msg == common.DHCPREQUEST {
+            common.log1("received REQUEST")
+            if requestedOff < 0 {
+                requestedNip = common.nipAt(&pkt, common.OFF_CIADDR)
+                if requestedNip == 0 {
+                    common.log1("no requested IP and no ciaddr, ignoring packet")
+                    continue
+                }
+            }
+            if leaseOk && requestedNip == leaseNip {
+                // client requested or configured IP matches the lease: ACK, bump expiration
+                sendAck(&sd, mut &leases, &pkt, leaseNip)
+            } else if serverIdOff >= 0 || requestedOff >= 0 {
+                // SELECTING or INIT-REBOOT: "No, we don't have this IP for you"
+                sendNak(&sd, &pkt)
+            }
+            // else: RENEWING or REBINDING, do not answer
+        } else if msg == common.DHCPDECLINE {
+            common.log1("received DECLINE")
+            if serverIdOff >= 0 && requestedOff >= 0 && leaseOk && lease >= 0 && requestedNip == leaseNip {
+                for i in 0..6 { leases[lease].mac[i] = byte(0) }
+                leases[lease].expires = sys.time() + sd.declineTime
+            }
+        } else if msg == common.DHCPRELEASE {
+            common.log1("received RELEASE")
+            if serverIdOff >= 0 && lease >= 0 && common.nipAt(&pkt, common.OFF_CIADDR) == leaseNip {
+                leases[lease].expires = sys.time()
+            }
+        } else if msg == common.DHCPINFORM {
+            common.log1("received INFORM")
+            sendInform(&sd, &pkt)
+        }
+    }
+
+    xfuncs_j.removePidfile(&sd.pidfile)
+    return retval
+}

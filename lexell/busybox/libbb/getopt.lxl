@@ -1,0 +1,461 @@
+// getopt: BusyBox's getopt32 (libbb/getopt32.c) over glibc's getopt_long.
+//
+// The option string has BusyBox's syntax, NUL included:
+//
+//     getopt32(&argv, "^nbvteA\0" + "...complementary...", "")
+//
+// "o:" takes an argument, "o::" an optional one (attached only), "o:+" a
+// non-negative integer, "o:*" a list; a leading "!" returns failed instead of
+// showing usage, "+" stops at the first operand, "-" returns operands in order
+// (as option code 1). The complementary string after "^...\0" has the rules of
+// getopt32.c: "-N" "=N" "?N" argument counts, "abc" switch-on groups, "a-b"
+// switch off, "a--b" conflict, "a?bc" requires, "X" required, "o+" "o::",
+// "V-" show usage.
+//
+// Long options use BusyBox's packed form: "name\0" has_arg val, repeated, where
+// has_arg is "\x00" (none), "\x01" (required) or "\x02" (optional). A val that
+// is not a short option gets the next bit.
+//
+// The result keeps the bit mask (flags, bit i for the i-th option character)
+// and, per option, its last argument, every argument and its count. Errors are
+// glibc's messages, prefixed with argv[0] as given, then usage (exit 1).
+
+import "./bb"
+import "./num"
+
+pub type Opts = record {
+    pub flags: int            // option_mask32
+    chars: []byte             // the option character of each bit
+    pub vals: []str           // per bit: the last argument ("" when none)
+    pub lists: [][]str        // per bit: every argument
+    pub counts: []int         // per bit: how many times it was given
+    pub ints: []int           // per bit: the "o:+" value
+    pub argv: []str           // the operands, after the options
+    pub optind: int           // index in the original argv of the first operand
+    pub failed: bool          // a "!" string met an error (flags is -1 then)
+    seen: []int               // per bit: the position (1, 2, ...) of its last occurrence, 0 if none
+    nseen: int
+}
+
+fn (o: &Opts) slot(c: byte): int {
+    for i in 0..len(o.chars) { if o.chars[i] == c { return i } }
+    panic("getopt: no option " + strFromBytes(&[c]))
+}
+
+// The bit of option c.
+pub fn (o: &Opts) bit(c: byte): int { return 1 << o.slot(c) }
+// Whether option c is set in flags.
+pub fn (o: &Opts) on(c: byte): bool { return o.flags & (1 << o.slot(c)) != 0 }
+// The last argument of option c ("" when it was not given).
+pub fn (o: &Opts) arg(c: byte): &str { return &o.vals[o.slot(c)] }
+// Every argument of option c, in order.
+pub fn (o: &Opts) list(c: byte): &[]str { return &o.lists[o.slot(c)] }
+// How many times option c was given.
+pub fn (o: &Opts) count(c: byte): int { return o.counts[o.slot(c)] }
+// Whether option a was given later than option b (for two options that share one C variable).
+pub fn (o: &Opts) later(a: byte, b: byte): bool { return o.seen[o.slot(a)] > o.seen[o.slot(b)] }
+// The numeric argument of an "o:+" option.
+pub fn (o: &Opts) num(c: byte): int { return o.ints[o.slot(c)] }
+
+const PARAM_STRING: int = 0
+const PARAM_LIST: int = 1
+const PARAM_INT: int = 2
+
+type Comp = record {
+    optChar: byte
+    paramType: int
+    hasArg: bool
+    switchOn: int
+    switchOff: int
+    incongruously: int
+    requires: int
+}
+
+type LongOpt = record { name: str; hasArg: int; val: byte }
+
+fn newComp(c: byte, bit: int): Comp {
+    return Comp{optChar: c, paramType: PARAM_STRING, hasArg: false, switchOn: bit, switchOff: 0,
+        incongruously: 0, requires: 0}
+}
+
+fn findComp(cs: &[]Comp, c: byte): int {
+    for i in 0..len(cs) { if cs[i].optChar == c { return i } }
+    return -1
+}
+
+// glibc's argument kinds for short options: 0 none, 1 required, 2 optional.
+fn shortKind(spec: &str, c: byte): int {
+    var i = 0
+    if len(spec) > 0 && (spec[0] == '+' || spec[0] == '-') { i = 1 }
+    while i < len(spec) {
+        let ch = spec[i]
+        if ch == ':' { i += 1; continue }
+        if ch == c {
+            if i + 1 < len(spec) && spec[i + 1] == ':' {
+                if i + 2 < len(spec) && spec[i + 2] == ':' { return 2 }
+                return 1
+            }
+            return 0
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn parseLong(s: &str): []LongOpt {
+    var out: []LongOpt = []
+    var i = 0
+    while i < len(s) {
+        if s[i] == 0 { break }
+        var j = i
+        while j < len(s) && s[j] != 0 { j += 1 }
+        let name = s[i..j].clone()
+        let has = if j + 1 < len(s) { int(s[j + 1]) } else { 0 }
+        let val = if j + 2 < len(s) { s[j + 2] } else { byte(0) }
+        append(mut &out, LongOpt{name: name, hasArg: has, val: val})
+        i = j + 3
+    }
+    return out
+}
+
+fn err2(s: &str) { bb.flushAll(); eprint(s) }
+
+// getopt32 with no long options.
+pub fn getopt32(argv: &[]str, opts: &str): Opts { return getopt32long(argv, opts, "") }
+
+// getopt32long: argv[0] is the applet as invoked.
+pub fn getopt32long(argv: &[]str, optsIn: &str, longopts: &str): Opts {
+    var flags = 0
+    var requires = 0
+    var minArg = 0
+    var maxArg = -1
+    // split "^opts\0complementary"
+    var applet: &str = optsIn
+    var compl: &str = ""
+    var hasCompl = false
+    if len(applet) > 0 && applet[0] == '^' {
+        var z = 1
+        while z < len(applet) && applet[z] != 0 { z += 1 }
+        compl = if z < len(applet) { applet[z + 1..] } else { "" }
+        hasCompl = true
+        applet = applet[1..z]
+    }
+    var dontDie = false
+    if len(applet) > 0 && applet[0] == '!' {
+        dontDie = true
+        applet = applet[1..]
+    }
+    // the getopt string, with "o:+" and "o:*" folded to "o:"
+    var spec = ""
+    var cs: []Comp = []
+    var s = 0
+    if len(applet) > 0 && (applet[0] == '+' || applet[0] == '-') {
+        spec.addByte(applet[0])
+        s = 1
+    }
+    while s < len(applet) {
+        if len(cs) >= 32 {
+            spec += applet[s..]
+            break
+        }
+        let ch = applet[s]
+        var cm = newComp(ch, 1 << len(cs))
+        spec.addByte(ch)
+        s += 1
+        if s < len(applet) && applet[s] == ':' {
+            cm.hasArg = true
+            spec.addByte(':')
+            if s + 1 < len(applet) && (applet[s + 1] == '+' || applet[s + 1] == '*') {
+                cm.paramType = if applet[s + 1] == '+' { PARAM_INT } else { PARAM_LIST }
+                s += 1
+            }
+            s += 1
+            while s < len(applet) && applet[s] == ':' {
+                spec.addByte(':')
+                s += 1
+            }
+        }
+        append(mut &cs, cm)
+    }
+    let longs = parseLong(longopts)
+    for lo in &longs {
+        if findComp(&cs, lo.val) >= 0 { continue }
+        if len(cs) >= 32 { break }
+        var cm = newComp(lo.val, 1 << len(cs))
+        cm.hasArg = lo.hasArg != 0
+        append(mut &cs, cm)
+    }
+    var counterOf: []bool = array(len(cs), false)
+    // the complementary rules
+    if hasCompl {
+        var k = 0
+        while k < len(compl) {
+            let ch = compl[k]
+            if ch == ':' { k += 1; continue }
+            let c = if k + 1 < len(compl) { compl[k + 1] } else { byte(0) }
+            let c2 = if k + 2 < len(compl) { compl[k + 2] } else { byte(0) }
+            if ch == '?' {
+                if c >= '0' && c <= '9' { maxArg = int(c - '0'); k += 1 }
+                k += 1
+                continue
+            }
+            if ch == '-' {
+                if c >= '0' && c <= '9' { minArg = int(c - '0'); k += 1 }
+                k += 1
+                continue
+            }
+            if ch == '=' {
+                if c >= '0' && c <= '9' { minArg = int(c - '0'); maxArg = minArg; k += 1 }
+                k += 1
+                continue
+            }
+            let at = findComp(&cs, ch)
+            if at < 0 { bb.errorMsgAndDie("NO OPT " + strFromBytes(&[ch]) + "!") }
+            if c == ':' && c2 == ':' {
+                cs[at].paramType = PARAM_LIST
+                k += 1
+                continue
+            }
+            if c == '+' && (c2 == ':' || c2 == 0) {
+                cs[at].paramType = PARAM_INT
+                k += 2
+                continue
+            }
+            if c == ':' || c == 0 {
+                requires = requires | cs[at].switchOn
+                k += 1
+                continue
+            }
+            if c == '-' && (c2 == ':' || c2 == 0) {
+                flags = flags | cs[at].switchOn
+                cs[at].incongruously = cs[at].incongruously | cs[at].switchOn
+                k += 2
+                continue
+            }
+            if c == ch {
+                counterOf[at] = true
+                k += 1
+            }
+            // which: 0 switchOn, 1 switchOff, 2 incongruously, 3 requires
+            var which = 0
+            k += 1
+            while k < len(compl) && compl[k] != ':' {
+                let d = compl[k]
+                if d == '?' {
+                    which = 3
+                } else if d == '-' {
+                    which = if which == 1 { 2 } else { 1 }
+                } else {
+                    let o = findComp(&cs, d)
+                    if o >= 0 {
+                        let b = cs[o].switchOn
+                        match which {
+                            0 { cs[at].switchOn = cs[at].switchOn | b }
+                            1 { cs[at].switchOff = cs[at].switchOff | b }
+                            2 { cs[at].incongruously = cs[at].incongruously | b }
+                            else { cs[at].requires = cs[at].requires | b }
+                        }
+                    }
+                }
+                k += 1
+            }
+        }
+    }
+    let n = len(cs)
+    var res = Opts{flags: 0, chars: [], vals: array(n, ""), lists: [], counts: array(n, 0),
+        ints: array(n, 0), argv: [], optind: 1, failed: false, seen: array(n, 0), nseen: 0}
+    for i in 0..n {
+        append(mut &res.chars, cs[i].optChar)
+        append(mut &res.lists, [])
+    }
+    // glibc getopt_long
+    let prog = if len(argv) > 0 { argv[0].clone() } else { bb.applet() }
+    var mode = 0                      // 0 permute, 1 stop at operand ("+"), 2 return in order ("-")
+    if len(spec) > 0 && spec[0] == '+' { mode = 1 }
+    if len(spec) > 0 && spec[0] == '-' { mode = 2 }
+    if mode == 0 && bb.hasEnv("POSIXLY_CORRECT") { mode = 1 }
+    var operands: []str = []
+    var bad = false
+    var i = 1
+    var stop = false
+    while i < len(argv) && !stop && !bad {
+        let a: &str = &argv[i]
+        if a == "--" {
+            i += 1
+            stop = true
+            break
+        }
+        if len(a) < 2 || a[0] != '-' {
+            if mode == 1 { stop = true; break }
+            if mode == 2 {
+                // option code 1 with the operand as its argument
+                let at = findComp(&cs, 1)
+                if at >= 0 {
+                    applyOpt(mut &cs, at, Some(a), mut &flags, mut &res, &counterOf, mut &bad)
+                }
+                i += 1
+                continue
+            }
+            append(mut &operands, a.clone())
+            i += 1
+            continue
+        }
+        if a[1] == '-' {
+            // a long option
+            let body = a[2..]
+            var eq = -1
+            for z in 0..len(body) { if body[z] == '=' { eq = z; break } }
+            let name: &str = if eq >= 0 { body[0..eq] } else { body }
+            var exact = -1
+            var cands: []int = []
+            for li in 0..len(longs) {
+                if longs[li].name == name { exact = li; break }
+                if len(longs[li].name) >= len(name) && longs[li].name[0..len(name)] == name {
+                    append(mut &cands, li)
+                }
+            }
+            var pick = exact
+            if pick < 0 && len(cands) >= 1 {
+                // ambiguous only when the candidates differ in has_arg or val
+                pick = cands[0]
+                var amb = false
+                for ci in 1..len(cands) {
+                    let x = &longs[cands[ci]]
+                    let y = &longs[pick]
+                    if x.hasArg != y.hasArg || x.val != y.val { amb = true }
+                }
+                if amb {
+                    var m = prog.clone()
+                    m += ": option '--"
+                    m += name
+                    m += "' is ambiguous; possibilities:"
+                    for ci in cands {
+                        m += " '--"
+                        m += longs[ci].name
+                        m += "'"
+                    }
+                    m += "\n"
+                    err2(&m)
+                    bad = true
+                    break
+                }
+            }
+            if pick < 0 {
+                err2(prog + ": unrecognized option '" + a + "'\n")
+                bad = true
+                break
+            }
+            let lo = &longs[pick]
+            var value: Option[&str] = None
+            if eq >= 0 {
+                if lo.hasArg == 0 {
+                    err2(prog + ": option '--" + lo.name + "' doesn't allow an argument\n")
+                    bad = true
+                    break
+                }
+                value = Some(body[eq + 1..])
+            } else if lo.hasArg == 1 {
+                if i + 1 >= len(argv) {
+                    err2(prog + ": option '--" + lo.name + "' requires an argument\n")
+                    bad = true
+                    break
+                }
+                i += 1
+                value = Some(&argv[i])
+            }
+            let at = findComp(&cs, lo.val)
+            if at >= 0 {
+                applyOpt(mut &cs, at, value, mut &flags, mut &res, &counterOf, mut &bad)
+            }
+            i += 1
+            continue
+        }
+        // a cluster of short options
+        var j = 1
+        var consumedNext = false
+        while j < len(a) && !bad {
+            let c = a[j]
+            let kind = if c == ':' || c == '+' || c == '-' && j > 0 { -1 } else { shortKind(&spec, c) }
+            if kind < 0 {
+                err2(prog + ": invalid option -- '" + strFromBytes(&[c]) + "'\n")
+                bad = true
+                break
+            }
+            var value: Option[&str] = None
+            if kind == 1 {
+                if j + 1 < len(a) {
+                    value = Some(a[j + 1..])
+                } else if i + 1 < len(argv) {
+                    value = Some(&argv[i + 1])
+                    consumedNext = true
+                } else {
+                    err2(prog + ": option requires an argument -- '" + strFromBytes(&[c]) + "'\n")
+                    bad = true
+                    break
+                }
+                j = len(a)
+            } else if kind == 2 {
+                if j + 1 < len(a) { value = Some(a[j + 1..]) }
+                j = len(a)
+            } else {
+                j += 1
+            }
+            let at = findComp(&cs, c)
+            if at >= 0 {
+                applyOpt(mut &cs, at, value, mut &flags, mut &res, &counterOf, mut &bad)
+            }
+        }
+        i += if consumedNext { 2 } else { 1 }
+    }
+    if !bad {
+        // operands after "--" or the first operand in "+" mode
+        while i < len(argv) {
+            append(mut &operands, argv[i].clone())
+            i += 1
+        }
+        for k in 0..len(cs) {
+            if cs[k].requires != 0 && flags & cs[k].switchOn != 0 && flags & cs[k].requires == 0 { bad = true }
+        }
+        if requires != 0 && flags & requires == 0 { bad = true }
+        let argc = len(operands)
+        if argc < minArg || (maxArg >= 0 && argc > maxArg) { bad = true }
+    }
+    res.optind = len(argv) - len(operands)
+    res.argv = operands
+    if bad {
+        if !dontDie { bb.showUsage() }
+        res.flags = -1
+        res.failed = true
+        return res
+    }
+    res.flags = flags
+    return res
+}
+
+fn applyOpt(cs: mut &[]Comp, at: int, value: Option[&str], flags: mut &int, res: mut &Opts,
+            counterOf: &[]bool, bad: mut &bool) {
+    let cm = &cs[at]
+    if flags & cm.incongruously != 0 {
+        bad = true
+        return
+    }
+    let trigger = cm.switchOn & cm.switchOff
+    flags = flags & ~(cm.switchOff ^ trigger)
+    flags = flags | (cm.switchOn ^ trigger)
+    flags = flags ^ trigger
+    res.counts[at] += 1
+    res.nseen += 1
+    res.seen[at] = res.nseen
+    match value {
+        Some(v) {
+            if cm.paramType == PARAM_LIST {
+                append(mut &res.lists[at], v.clone())
+            } else if cm.paramType == PARAM_INT {
+                res.ints[at] = num.xatoiPositive(v)
+            }
+            res.vals[at] = v.clone()
+            if cm.paramType != PARAM_LIST { append(mut &res.lists[at], v.clone()) }
+        }
+        None {}
+    }
+}

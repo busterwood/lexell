@@ -1,0 +1,557 @@
+// test, [, [[: evaluate conditional expressions. A port of coreutils/test.c
+// (TEST1, TEST2 bash-style [[ ]], FEATURE_TEST_64).
+// applet: test [ [[
+
+import "../libbb/bb"
+import "../libbb/sys"
+import "../libbb/xregcomp"
+
+extern "c" fn cSetjmp(env: ptr): i32 as "_setjmp"
+extern "c" fn cLongjmp(env: ptr, v: i32) as "longjmp"
+extern "c" fn malloc(n: int): ptr
+extern "c" fn free(p: ptr)
+
+// the jmp_buf `leaving` of the evaluation in progress (the shells call test_main as a builtin, so
+// a syntax error must come back as status 2 and not end the process)
+var LEAVING: ptr = nullPtr()
+var BASE_JB: ptr = nullPtr()
+
+// enum token
+const EOI: int = 0
+const FILRD: int = 1
+const FILWR: int = 2
+const FILEX: int = 3
+const FILEXIST: int = 4
+const FILREG: int = 5
+const FILDIR: int = 6
+const FILCDEV: int = 7
+const FILBDEV: int = 8
+const FILFIFO: int = 9
+const FILSOCK: int = 10
+const FILSYM: int = 11
+const FILGZ: int = 12
+const FILTT: int = 13
+const FILSUID: int = 14
+const FILSGID: int = 15
+const FILSTCK: int = 16
+const FILNT: int = 17
+const FILOT: int = 18
+const FILEQ: int = 19
+const FILUID: int = 20
+const FILGID: int = 21
+const STREZ: int = 22
+const STRNZ: int = 23
+const STREQ: int = 24
+const STRNE: int = 25
+const STRLT: int = 26
+const STRGT: int = 27
+const REGEX: int = 28
+const INTEQ: int = 29
+const INTNE: int = 30
+const INTGE: int = 31
+const INTGT: int = 32
+const INTLE: int = 33
+const INTLT: int = 34
+const UNOT: int = 35
+const BAND: int = 36
+const BOR: int = 37
+const LPAREN: int = 38
+const RPAREN: int = 39
+const OPERAND: int = 40
+
+// operator types
+const UNOP: int = 0
+const BINOP: int = 1
+const BUNOP: int = 2
+const BBINOP: int = 3
+const PAREN: int = 4
+
+fn isIntOp(a: int): bool { return a >= INTEQ && a <= INTLT }
+fn isStrOp(a: int): bool { return a >= STREZ && a <= STRGT }
+fn isFileAccess(a: int): bool { return a >= FILRD && a <= FILEX }
+fn isFileType(a: int): bool { return a >= FILREG && a <= FILSOCK }
+fn isFileBit(a: int): bool { return a >= FILSUID && a <= FILSTCK }
+
+// The state of one evaluation (test_statics).
+type State = value record {
+    ai: int                  // args index
+    end: int
+    lastNum: int             // last_operator: op_num (-1 for the bogus one)
+    lastType: int
+    bash2: bool
+}
+
+fn has(t: &State, i: int): bool { return i >= 0 && i < t.end }
+
+fn syntax(op: &str, msg: &str): never {
+    if len(op) > 0 {
+        bb.errorMsg(op + ": " + msg)
+    } else {
+        bb.errorMsg(msg)
+    }
+    cLongjmp(LEAVING, 2)   // longjmp(leaving, 2)
+    panic("longjmp returned")
+}
+
+fn isSpaceB(c: byte): bool { return c == ' ' || (c >= 9 && c <= 13) }
+
+// atoi with error detection: strtoll(s, &p, 10)
+fn getn(s: &str): int {
+    var p = 0
+    while p < len(s) && isSpaceB(s[p]) { p += 1 }
+    var neg = false
+    if p < len(s) && (s[p] == '+' || s[p] == '-') {
+        neg = s[p] == '-'
+        p += 1
+    }
+    let start = p
+    var acc: u64 = 0
+    var over = false
+    while p < len(s) && s[p] >= '0' && s[p] <= '9' {
+        let d = u64(s[p] - '0')
+        if acc > (18446744073709551615 - d) / 10 {
+            over = true
+        } else {
+            acc = acc * 10 + d
+        }
+        p += 1
+    }
+    var v = 0
+    if p > start {
+        if neg {
+            if over || acc > 9223372036854775808 {
+                over = true
+                v = -9223372036854775807 - 1
+            } else if acc == 9223372036854775808 {
+                v = -9223372036854775807 - 1
+            } else {
+                v = -int(acc)
+            }
+        } else {
+            if over || acc > 9223372036854775807 {
+                over = true
+                v = 9223372036854775807
+            } else {
+                v = int(acc)
+            }
+        }
+    } else {
+        p = 0                // no conversion: endptr is s
+    }
+    if over { syntax(s, "out of range") }
+    if p == 0 { syntax(s, "bad number") }
+    // *(skip_whitespace(p)) != '\0'
+    var q = p
+    while q < len(s) && isSpaceB(s[q]) { q += 1 }
+    if q < len(s) { syntax(s, "bad number") }
+    return v
+}
+
+// check_operator: the token of args[idx], and last_operator is set.
+fn checkOperator(a: &[str], t: mut &State, idx: int): int {
+    t.lastNum = -1
+    t.lastType = -1
+    if !has(t, idx) { return EOI }
+    let s = &a[idx]
+    let n = len(s)
+    var num = -1
+    var typ = -1
+    if n == 1 {
+        let c = s[0]
+        if c == '=' {
+            num = STREQ; typ = BINOP
+        } else if c == '<' {
+            num = STRLT; typ = BINOP
+        } else if c == '>' {
+            num = STRGT; typ = BINOP
+        } else if c == '!' {
+            num = UNOT; typ = BUNOP
+        } else if c == '(' {
+            num = LPAREN; typ = PAREN
+        } else if c == ')' {
+            num = RPAREN; typ = PAREN
+        } else {
+            return OPERAND
+        }
+    } else if n == 2 {
+        if s[0] == '-' {
+            let c = s[1]
+            if c == 'r' { num = FILRD; typ = UNOP }
+            else if c == 'w' { num = FILWR; typ = UNOP }
+            else if c == 'x' { num = FILEX; typ = UNOP }
+            else if c == 'e' { num = FILEXIST; typ = UNOP }
+            else if c == 'f' { num = FILREG; typ = UNOP }
+            else if c == 'd' { num = FILDIR; typ = UNOP }
+            else if c == 'c' { num = FILCDEV; typ = UNOP }
+            else if c == 'b' { num = FILBDEV; typ = UNOP }
+            else if c == 'p' { num = FILFIFO; typ = UNOP }
+            else if c == 'u' { num = FILSUID; typ = UNOP }
+            else if c == 'g' { num = FILSGID; typ = UNOP }
+            else if c == 'k' { num = FILSTCK; typ = UNOP }
+            else if c == 's' { num = FILGZ; typ = UNOP }
+            else if c == 't' { num = FILTT; typ = UNOP }
+            else if c == 'z' { num = STREZ; typ = UNOP }
+            else if c == 'n' { num = STRNZ; typ = UNOP }
+            else if c == 'h' || c == 'L' { num = FILSYM; typ = UNOP }
+            else if c == 'O' { num = FILUID; typ = UNOP }
+            else if c == 'G' { num = FILGID; typ = UNOP }
+            else if c == 'S' { num = FILSOCK; typ = UNOP }
+            else if c == 'a' {
+                if t.bash2 { return OPERAND }
+                num = BAND; typ = BBINOP
+            } else if c == 'o' {
+                if t.bash2 { return OPERAND }
+                num = BOR; typ = BBINOP
+            } else {
+                return OPERAND
+            }
+        } else if s == "==" {
+            num = STREQ; typ = BINOP
+        } else if s == "!=" {
+            num = STRNE; typ = BINOP
+        } else if s == "=~" {
+            if !t.bash2 { return OPERAND }
+            num = REGEX; typ = BINOP
+        } else if s == "&&" {
+            if !t.bash2 { return OPERAND }
+            num = BAND; typ = BBINOP
+        } else if s == "||" {
+            if !t.bash2 { return OPERAND }
+            num = BOR; typ = BBINOP
+        } else {
+            return OPERAND
+        }
+    } else if n == 3 && s[0] == '-' {
+        if s == "-eq" { num = INTEQ; typ = BINOP }
+        else if s == "-ne" { num = INTNE; typ = BINOP }
+        else if s == "-ge" { num = INTGE; typ = BINOP }
+        else if s == "-gt" { num = INTGT; typ = BINOP }
+        else if s == "-le" { num = INTLE; typ = BINOP }
+        else if s == "-lt" { num = INTLT; typ = BINOP }
+        else if s == "-nt" { num = FILNT; typ = BINOP }
+        else if s == "-ot" { num = FILOT; typ = BINOP }
+        else if s == "-ef" { num = FILEQ; typ = BINOP }
+        else { return OPERAND }
+    } else {
+        return OPERAND
+    }
+    t.lastNum = num
+    t.lastType = typ
+    return num
+}
+
+fn binop(a: &[str], t: mut &State): int {
+    let i1 = t.ai
+    t.ai += 1
+    checkOperator(a, t, t.ai)
+    let opNum = t.lastNum
+    t.ai += 1
+    if !has(t, t.ai) { syntax(&a[t.ai - 1], "argument expected") }
+    let opnd1 = &a[i1]
+    let opnd2 = &a[t.ai]
+    if isIntOp(opNum) {
+        let val1 = getn(opnd1)
+        let val2 = getn(opnd2)
+        if opNum == INTEQ { return if val1 == val2 { 1 } else { 0 } }
+        if opNum == INTNE { return if val1 != val2 { 1 } else { 0 } }
+        if opNum == INTGE { return if val1 >= val2 { 1 } else { 0 } }
+        if opNum == INTGT { return if val1 > val2 { 1 } else { 0 } }
+        if opNum == INTLE { return if val1 <= val2 { 1 } else { 0 } }
+        return if val1 < val2 { 1 } else { 0 }
+    }
+    if t.bash2 {
+        if opNum == STREQ {
+            return if sys.fnmatch(opnd2, opnd1, 0) == 0 { 1 } else { 0 }
+        }
+        if opNum == STRNE {
+            return if sys.fnmatch(opnd2, opnd1, 0) != 0 { 1 } else { 0 }
+        }
+        if opNum == REGEX {
+            match xregcomp.regcompOrErrmsg(opnd2, xregcomp.REG_EXTENDED) {
+                Ok(re) {
+                    return if re.matches(opnd1, 0) { 1 } else { 0 }
+                }
+                Err(_) {
+                    // Bad regex: [[ a =~ * ]]; echo $? - prints 2 (silently, no error msg)
+                    cLongjmp(LEAVING, 2)
+                    panic("longjmp returned")
+                }
+            }
+        }
+    }
+    if isStrOp(opNum) {
+        let val1 = opnd1.cmp(opnd2)
+        if opNum == STREQ { return if val1 == 0 { 1 } else { 0 } }
+        if opNum == STRNE { return if val1 != 0 { 1 } else { 0 } }
+        if opNum == STRLT { return if val1 < 0 { 1 } else { 0 } }
+        return if val1 > 0 { 1 } else { 0 }
+    }
+    // We are sure that these three are by now the only binops we didn't check yet
+    let b1 = sys.stat(opnd1)
+    let b2 = sys.stat(opnd2)
+    let sb1 = b1.isNone()
+    let sb2 = b2.isNone()
+    if opNum == FILNT {
+        if !sb1 && (sb2 || b1.unwrap().mtime > b2.unwrap().mtime) { return 1 }
+        return 0
+    }
+    if opNum == FILOT {
+        if !sb2 && (sb1 || b1.unwrap().mtime < b2.unwrap().mtime) { return 1 }
+        return 0
+    }
+    if !sb1 && !sb2 && b1.unwrap().dev == b2.unwrap().dev && b1.unwrap().ino == b2.unwrap().ino { return 1 }
+    return 0
+}
+
+// Return true if GID is one that we have in our groups list.
+fn isAGroupMember(gid: int): bool {
+    // Short-circuit if possible, maybe saving a call to getgroups().
+    if gid == sys.getegid() { return true }
+    for g in &sys.getgroups() { if g == gid { return true } }
+    return false
+}
+
+// Similar to what access(2) does, but uses the effective uid and gid.
+// Doesn't make the mistake of telling root that any file is executable.
+fn testStMode(st: &sys.Stat, mode0: int): bool {
+    var mode = mode0
+    let anyIx = 0x49                 // S_IXUSR | S_IXGRP | S_IXOTH (0111)
+    if mode == 1 {                 // X_OK
+        if st.mode & anyIx == 0 { return false }            // no one can execute
+        if st.mode & anyIx == anyIx { return true }         // anyone can execute
+    }
+    let euid = sys.geteuid()
+    if euid == 0 {
+        // Root can read or write any file.
+        if mode != 1 { return true }
+        // Root can execute any file that has any one of the execute bits set.
+        mode = anyIx
+    } else if st.uid == euid {            // owner
+        mode = mode << 6
+    } else if isAGroupMember(st.gid) {
+        mode = mode << 3
+    }
+    return st.mode & mode != 0
+}
+
+fn filstat(nm: &str, mode: int): int {
+    var i = 0
+    if mode == FILSYM {
+        let s = sys.lstat(nm)
+        if s.isSome() { return if s.unwrap().mode & sys.S_IFMT == sys.S_IFLNK { 1 } else { 0 } }
+        return 0
+    }
+    let so = sys.stat(nm)
+    if so.isNone() { return 0 }
+    let s = so.unwrap()
+    if mode == FILEXIST { return 1 }
+    if isFileAccess(mode) {
+        if mode == FILRD { i = 4 }                // R_OK
+        if mode == FILWR { i = 2 }                // W_OK
+        if mode == FILEX { i = 1 }                // X_OK
+        return if testStMode(&s, i) { 1 } else { 0 }
+    }
+    if isFileType(mode) {
+        if mode == FILREG { i = sys.S_IFREG }
+        if mode == FILDIR { i = sys.S_IFDIR }
+        if mode == FILCDEV { i = sys.S_IFCHR }
+        if mode == FILBDEV { i = sys.S_IFBLK }
+        if mode == FILFIFO { i = sys.S_IFIFO }
+        if mode == FILSOCK { i = sys.S_IFSOCK }
+        return if s.mode & sys.S_IFMT == i { 1 } else { 0 }
+    }
+    if isFileBit(mode) {
+        if mode == FILSUID { i = sys.S_ISUID }
+        if mode == FILSGID { i = sys.S_ISGID }
+        if mode == FILSTCK { i = sys.S_ISVTX }
+        return if s.mode & i != 0 { 1 } else { 0 }
+    }
+    if mode == FILGZ { return if s.size != 0 { 1 } else { 0 } }          // shorter than "> 0" test
+    if mode == FILUID { return if s.uid == sys.geteuid() { 1 } else { 0 } }
+    if mode == FILGID { return if s.gid == sys.getegid() { 1 } else { 0 } }
+    return 1                          // NOTREACHED
+}
+
+fn nexpr(a: &[str], t: mut &State, n0: int): int {
+    var n = n0
+    if n == UNOT {
+        t.ai += 1
+        n = checkOperator(a, t, t.ai)
+        if n == EOI {
+            // special case: [ ! ], [ a -a ! ] are valid
+            // IOW, "! ARG" may miss ARG
+            t.ai -= 1
+            return 1
+        }
+        return if nexpr(a, t, n) == 0 { 1 } else { 0 }
+    }
+    return primary(a, t, n)
+}
+
+fn aexpr(a: &[str], t: mut &State, n: int): int {
+    var res = nexpr(a, t, n)
+    t.ai += 1
+    if checkOperator(a, t, t.ai) == BAND {
+        t.ai += 1
+        let r2 = aexpr(a, t, checkOperator(a, t, t.ai))
+        res = if r2 != 0 && res != 0 { 1 } else { 0 }
+        return res
+    }
+    t.ai -= 1
+    return res
+}
+
+fn oexpr(a: &[str], t: mut &State, n: int): int {
+    var res = aexpr(a, t, n)
+    t.ai += 1
+    if checkOperator(a, t, t.ai) == BOR {
+        t.ai += 1
+        let r2 = oexpr(a, t, checkOperator(a, t, t.ai))
+        res = if r2 != 0 || res != 0 { 1 } else { 0 }
+        return res
+    }
+    t.ai -= 1
+    return res
+}
+
+fn primary(a: &[str], t: mut &State, n: int): int {
+    if n == EOI { syntax("", "argument expected") }
+    if n == LPAREN {
+        t.ai += 1
+        let res = oexpr(a, t, checkOperator(a, t, t.ai))
+        t.ai += 1
+        if checkOperator(a, t, t.ai) != RPAREN { syntax("", "closing paren expected") }
+        return res
+    }
+    // coreutils 6.9 checks "is args[1] binop and args[2] exist?" first, do the same
+    let args0Type = t.lastType
+    // last_operator = operator at args[1]
+    if checkOperator(a, t, t.ai + 1) != EOI {            // if args[1] != NULL
+        if has(t, t.ai + 2) {
+            if t.lastType == BINOP { return binop(a, t) }
+        }
+    }
+    // check "is args[0] unop?" second
+    if args0Type == UNOP {
+        // unary expression
+        if has(t, t.ai + 1) {
+            t.ai += 1
+            if n == STREZ { return if len(a[t.ai]) == 0 { 1 } else { 0 } }
+            if n == STRNZ { return if len(a[t.ai]) != 0 { 1 } else { 0 } }
+            if n == FILTT {
+                // isatty(getn(*args)): the number is truncated to an int
+                let v = getn(&a[t.ai])
+                var fd = v & 0xffffffff
+                if fd >= 2147483648 { fd -= 4294967296 }
+                return if sys.isatty(fd) { 1 } else { 0 }
+            }
+            return filstat(&a[t.ai], n)
+        }
+        // goto check_emptiness
+    } else if t.lastType == BINOP {
+        // args[2] is known to be NULL, isn't it bound to fail?
+        return binop(a, t)
+    }
+    // check_emptiness
+    return if len(a[t.ai]) != 0 { 1 } else { 0 }
+}
+
+fn mainBody(argv: &[]str): int {
+    var end = len(argv)
+    let arg0 = bb.basename(&argv[0])
+    var bt2 = false
+    if len(arg0) > 0 && arg0[0] == '[' {
+        end -= 1
+        if len(arg0) == 1 {            // "["
+            if end < 0 || argv[end] != "]" {
+                bb.errorMsg("missing ]")
+                return 2
+            }
+        } else {                       // assuming "[["
+            if end < 0 || argv[end] != "]]" {
+                bb.errorMsg("missing ]]")
+                return 2
+            }
+            bt2 = true
+        }
+    }
+    var a = argv[0..0]
+    if end > 1 { a = argv[1..end] }
+    var t = State{ai: 0, end: len(a), lastNum: -1, lastType: -1, bash2: bt2}
+    // Implement special cases from POSIX.2, section 4.62.4.
+    // Testcase: "test '(' = '('"
+    // The general parser would misinterpret '(' as group start.
+    var av = 0                       // argv
+    var negate = 0
+    while true {
+        if !has(&t, av) {
+            // "test"
+            return 1 ^ negate
+        }
+        if !has(&t, av + 1) {
+            // "test [!] arg"
+            return (if len(a[av]) == 0 { 1 } else { 0 }) ^ negate
+        }
+        if has(&t, av + 2) {
+            if !has(&t, av + 3) {
+                // 3 arguments: If $2 is a binary primary, perform the binary test of $1 and $3.
+                checkOperator(a, mut &t, av + 1)
+                if t.lastType == BINOP {
+                    // "test [!] arg1 <binary_op> arg2"
+                    t.ai = av
+                    let res = if binop(a, mut &t) == 0 { 1 } else { 0 }
+                    return res ^ negate
+                }
+            } else if !has(&t, av + 4) {
+                // 4 arguments: If $1 is '!', negate the three-argument test of $2, $3, and $4.
+                // If $1 is '(' and $4 is ')', perform the two-argument test of $2 and $3.
+                if a[av] == "(" && a[av + 3] == ")" {
+                    // "test [!] ( x y )"
+                    t.end = av + 3
+                    av += 1
+                }
+            }
+        }
+        if has(&t, av) && a[av] == "!" {
+            av += 1
+            negate = negate ^ 1
+            continue
+        }
+        break
+    }
+    t.ai = 0
+    var res = if oexpr(a, mut &t, checkOperator(a, mut &t, 0)) == 0 { 1 } else { 0 }
+    if has(&t, t.ai) {
+        t.ai += 1
+        if has(&t, t.ai) {
+            // Examples: test 3 -lt 5 6; test -t 1 2
+            bb.errorMsg(a[t.ai] + ": unknown operand")
+            res = 2
+        }
+    }
+    return res
+}
+
+// test_main2: the jmp_buf is set up here, in the frame that stays alive during the evaluation.
+pub fn mainRef(argv: &[]str): int {
+    let saved = LEAVING
+    var jb = BASE_JB
+    var owned = false
+    if saved != nullPtr() {
+        jb = malloc(512)
+        owned = true
+    } else if jb == nullPtr() {
+        jb = malloc(512)
+        BASE_JB = jb
+    }
+    LEAVING = jb
+    var res = 2
+    if cSetjmp(jb) == 0 { res = mainBody(argv) }
+    LEAVING = saved
+    if owned { free(jb) }
+    return res
+}
+
+pub fn main(argv: []str): int {
+    return mainRef(&argv)
+}

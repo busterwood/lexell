@@ -1,0 +1,889 @@
+// libarchive/decompress_gunzip.c: gunzip implementation (inflate).
+// Based on GNU gzip v1.2.4, Copyright (C) 1992-1993 Jean-loup Gailly.
+// The unzip code was written and put in the public domain by Mark Adler.
+//
+// The C code keeps Huffman tables as linked huft_t arrays. Here all tables
+// of one block live in one pool (`pool`), an entry is an int
+//     e | b << 8 | v << 16
+// (e: extra bits or operation, b: bits in this code, v: literal, length or
+// distance base, or the pool index of the next table), and a table is the
+// pool index of its first entry. Entries are never freed one by one: a new
+// block resets the pool (huft_free_all).
+
+import "../../libbb/bb"
+import "../../libbb/sys"
+import "../../libbb/crc32"
+import "./bb_archive" as ar
+
+const GUNZIP_WSIZE: int = 0x8000        // power of two, at least 32K for zip's deflate
+const BMAX: int = 16                    // maximum bit length of any code
+const N_MAX: int = 288                  // maximum number of codes in any set
+const BYTEBUFFER_MAX: int = 0x4000
+const POOL_MAX: int = 16384
+const NONE: []int = []
+
+const MASK_BITS: []int = [
+    0x0000, 0x0001, 0x0003, 0x0007, 0x000f, 0x001f, 0x003f, 0x007f, 0x00ff,
+    0x01ff, 0x03ff, 0x07ff, 0x0fff, 0x1fff, 0x3fff, 0x7fff, 0xffff
+]
+
+// Copy lengths and extra bits for literal codes 257..285 (note 258, 99 == invalid)
+const LIT_CP: []int = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59,
+    67, 83, 99, 115, 131, 163, 195, 227, 258, 0, 0
+]
+const LIT_EXT: []int = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
+    4, 4, 4, 4, 5, 5, 5, 5, 0, 99, 99
+]
+// Copy offsets and extra bits for distance codes 0..29
+const DIST_CP: []int = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769,
+    1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577, 0
+]
+const DIST_EXT: []int = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8,
+    9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 0
+]
+// Order of the bit length code lengths
+const BORDER: []int = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+type State = record {
+    // input (compressed) data
+    bytebufferOffset: int
+    bytebufferSize: int
+    bytebuffer: []byte
+    toRead: int                 // compressed bytes to read (unzip only, -1 for gunzip)
+    srcFd: int
+
+    outbufCount: int            // bytes in output buffer
+    window: []byte
+    crcTable: []u32
+    crc: u32
+
+    bb: int                     // bit buffer
+    bk: int                     // bits in bit buffer
+
+    pool: []int                 // all Huffman tables of the current block
+    poolN: int
+    tl: int                     // inflate_codes_tl: pool index
+    td: int
+    bl: int
+    bd: int
+    nn: int                     // length and index for copy
+    dd: int
+
+    method: int                 // -1 for stored, -2 for codes
+    endReached: bool
+    needAnotherBlock: bool
+    resumeCopy: bool
+    storedN: int
+
+    errorMsg: str
+}
+
+fn newState(): State {
+    return State{bytebufferOffset: 0, bytebufferSize: 0, bytebuffer: array(BYTEBUFFER_MAX, byte(0)),
+                 toRead: -1, srcFd: 0, outbufCount: 0, window: [], crcTable: [], crc: 0,
+                 bb: 0, bk: 0, pool: array(POOL_MAX, 0), poolN: 0, tl: 0, td: 0, bl: 0, bd: 0,
+                 nn: 0, dd: 0, method: 0, endReached: false, needAnotherBlock: false,
+                 resumeCopy: false, storedN: 0, errorMsg: ""}
+}
+
+// abort_unzip: the caller returns the failure up (the C code longjmps).
+fn abortUnzip(st: mut &State) { st.poolN = 0 }
+
+// fill_bitbuffer: false (with errorMsg set) at the end of input.
+fn fillBitbuffer(st: mut &State, required: int): bool {
+    while st.bk < required {
+        if st.bytebufferOffset >= st.bytebufferSize {
+            var sz = BYTEBUFFER_MAX - 4
+            if st.toRead >= 0 && st.toRead < sz { sz = st.toRead }   // unzip only
+            // Leave the first 4 bytes empty so we can always unwind the bitbuffer
+            // to the front of the bytebuffer
+            let n = sys.safeRead(st.srcFd, mut &st.bytebuffer[4..], sz)
+            st.bytebufferSize = n
+            if n < 1 {
+                st.errorMsg = "unexpected end of file"
+                abortUnzip(st)
+                return false
+            }
+            if st.toRead >= 0 { st.toRead -= n }
+            st.bytebufferSize += 4
+            st.bytebufferOffset = 4
+        }
+        st.bb = st.bb | (int(st.bytebuffer[st.bytebufferOffset]) << st.bk)
+        st.bytebufferOffset += 1
+        st.bk += 8
+    }
+    return true
+}
+
+type Huft = value record { root: int; bad: bool }
+
+fn put(pool: mut &[]int, at: int, e: int, b: int, v: int) {
+    pool[at] = e | (b << 8) | (v << 16)
+}
+
+// huft_build: given a list of code lengths and a maximum table size, make a
+// set of tables to decode that set of codes.
+//   b[boff..boff+n): code lengths in bits (all assumed <= BMAX)
+//   s: number of simple-valued codes (0..s-1)
+//   cp, ext: base values/extra bits for non-simple codes (empty for none)
+//   m: maximum lookup bits, returns actual
+// bad is the C pointer's lowest bit: set on error (root -1) or for an
+// incomplete table (root valid; the "fixed inflate" decoder feeds us such data).
+fn huftBuild(st: mut &State, b: &[int], boff: int, n: int, s: int, cp: &[int], ext: &[int],
+             m: mut &int): Huft {
+    var c: []int = array(BMAX + 1, 0)       // bit length count table
+    var u: []int = array(BMAX, 0)           // table stack
+    var v: []int = array(N_MAX + 1, 0)      // values in order of bit length
+    var ws: []int = array(BMAX + 1, 0)      // bits decoded stack
+    var x: []int = array(BMAX + 1, 0)       // bit offsets, then code stack
+
+    // Length of EOB code, if any
+    let eobLen = if n > 256 { b[boff + 256] } else { BMAX }
+
+    // Generate counts for each bit length
+    for i in 0..n { c[b[boff + i]] += 1 }
+    if c[0] == n {          // null input - all zero length codes
+        let q = st.poolN
+        st.poolN += 3
+        for i in 0..3 { st.pool[q + i] = 0 }
+        put(mut &st.pool, q + 1, 99, 1, 0)
+        put(mut &st.pool, q + 2, 99, 1, 0)
+        m = 1
+        return Huft{root: q + 1, bad: false}
+    }
+
+    // Find minimum and maximum length, bound *m by those
+    var j = 1
+    while j <= BMAX && c[j] == 0 { j += 1 }
+    var k = j                       // minimum code length
+    var i = BMAX
+    while c[i] == 0 && i != 0 { i -= 1 }
+    let g = i                       // maximum code length
+    m = if m < j { j } else { if m > i { i } else { m } }
+
+    // Adjust last length count to fill out codes, if needed
+    var y = 1 << j                  // number of dummy codes added
+    while j < i {
+        y -= c[j]
+        if y < 0 { return Huft{root: -1, bad: true} }   // bad input: more codes than bits
+        j += 1
+        y = y << 1
+    }
+    y -= c[i]
+    if y < 0 { return Huft{root: -1, bad: true} }
+    c[i] += y
+
+    // Generate starting offsets into the value table for each length
+    x[1] = 0
+    j = 0
+    var pi = 1
+    var xi = 2
+    i = g
+    while true {
+        i -= 1
+        if i == 0 { break }
+        j += c[pi]
+        pi += 1
+        x[xi] = j
+        xi += 1
+    }
+
+    // Make a table of values in order of bit lengths. To detect bad input,
+    // unused v[i]'s are set to invalid value UINT_MAX.
+    for t in 0..N_MAX + 1 { v[t] = 0xffffffff }
+    i = 0
+    while true {
+        j = b[boff + i]
+        if j != 0 {
+            v[x[j]] = i
+            x[j] += 1
+        }
+        i += 1
+        if i >= n { break }
+    }
+
+    // Generate the Huffman codes and for each, make the table entries
+    var result = -1
+    x[0] = 0
+    i = 0                           // first Huffman code is zero
+    var p = 0                       // into v: grab values in bit order
+    var htl = -1                    // table level: no tables yet
+    var w = 0                       // bits decoded
+    ws[0] = 0
+    var q = 0                       // points to current table
+    var z = 0                       // number of entries in current table
+    var haveResult = false
+
+    // go through the bit lengths (k already is bits in shortest code)
+    while k <= g {
+        var a = c[k]
+        while a > 0 {
+            a -= 1
+            // here i is the Huffman code of length k bits for value v[p]
+            // make tables up to required level
+            while k > ws[htl + 1] {
+                htl += 1
+                w = ws[htl]
+
+                // compute minimum size table less than or equal to *m bits
+                z = g - w
+                z = if z > m { m } else { z }       // upper limit on table size
+                j = k - w
+                var f = 1 << j                      // i repeats in table every f entries
+                if f > a + 1 {                      // try a k-w bit table
+                    // too few codes for k-w bit table
+                    f -= a + 1                      // deduct codes from patterns left
+                    var xp = k
+                    while true {
+                        j += 1
+                        if j >= z { break }         // try smaller tables up to z bits
+                        f = f << 1
+                        xp += 1
+                        if f <= c[xp] { break }     // enough codes to use up j bits
+                        f -= c[xp]                  // else deduct codes from patterns
+                    }
+                }
+                j = if w + j > eobLen && w < eobLen { eobLen - w } else { j }   // make EOB code end at table
+                z = 1 << j                          // table entries for j-bit table
+                ws[htl + 1] = w + j                 // set bits decoded in stack
+
+                // allocate a new table: a link entry, then z entries
+                if st.poolN + z + 1 > POOL_MAX { return Huft{root: -1, bad: true} }
+                let base = st.poolN
+                st.poolN += z + 1
+                for t in 0..z + 1 { st.pool[base + t] = 0 }
+                if !haveResult {
+                    result = base + 1
+                    haveResult = true
+                }
+                q = base + 1
+                u[htl] = q                          // table starts after link
+
+                // connect to last table, if there is one
+                if htl != 0 {
+                    x[htl] = i                      // save pattern for backing up
+                    let lb = w - ws[htl - 1]        // bits to dump before this table
+                    let le = 16 + j                 // bits in this table
+                    j = (i & ((1 << w) - 1)) >> ws[htl - 1]
+                    put(mut &st.pool, u[htl - 1] + j, le, lb, q)    // connect to last table
+                }
+            }
+
+            // set up table entry in r
+            let rb = k - w
+            var re = 0
+            var rv = 0
+            if v[p] == 0xffffffff {         // do we access uninited v[i]?
+                re = 99                     // out of values--invalid code
+            } else if v[p] < s {
+                re = if v[p] < 256 { 16 } else { 15 }   // 256 is EOB code
+                rv = v[p]                   // simple code is just the value
+                p += 1
+            } else {
+                re = ext[v[p] - s]          // non-simple--look up in lists
+                rv = cp[v[p] - s]
+                p += 1
+            }
+
+            // fill code-like entries with r
+            let f2 = 1 << (k - w)
+            j = i >> w
+            while j < z {
+                put(mut &st.pool, q + j, re, rb, rv)
+                j += f2
+            }
+
+            // backwards increment the k-bit code i
+            j = 1 << (k - 1)
+            while i & j != 0 {
+                i = i ^ j
+                j = j >> 1
+            }
+            i = i ^ j
+
+            // backup over finished tables
+            while (i & ((1 << w) - 1)) != x[htl] {
+                htl -= 1
+                w = ws[htl]
+            }
+        }
+        k += 1
+    }
+
+    // return actual size of base table
+    m = ws[1]
+
+    if y != 0 && g != 1 {           // we were given an incomplete table
+        return Huft{root: result, bad: true}
+    }
+    return Huft{root: result, bad: false}
+}
+
+fn entE(v: int): int { return v & 0xff }
+fn entB(v: int): int { return (v >> 8) & 0xff }
+fn entV(v: int): int { return v >> 16 }
+
+// inflate (decompress) the codes in a deflated (compressed) block.
+// Returns 1 when the output buffer is full, 0 at the end of the block, -1 on
+// error.
+fn inflateCodes(st: mut &State): int {
+    let ml = MASK_BITS[st.bl]               // precompute masks for speed
+    let md = MASK_BITS[st.bd]
+    var e = 0                               // table entry flag/number of extra bits
+    var t = 0                               // table entry
+    var w = st.outbufCount
+
+    var copying = st.resumeCopy
+    while true {                            // do until end of block
+        if !copying {
+            if !fillBitbuffer(st, st.bl) { return -1 }
+            t = st.tl + (st.bb & ml)
+            var ent = st.pool[t]
+            e = entE(ent)
+            while e > 16 {
+                if e == 99 { abortUnzip(st); return -1 }
+                st.bb = st.bb >> entB(ent)
+                st.bk -= entB(ent)
+                e -= 16
+                if !fillBitbuffer(st, e) { return -1 }
+                t = entV(ent) + (st.bb & MASK_BITS[e])
+                ent = st.pool[t]
+                e = entE(ent)
+            }
+            st.bb = st.bb >> entB(ent)
+            st.bk -= entB(ent)
+            if e == 16 {                    // it's a literal
+                st.window[w] = byte(entV(ent))
+                w += 1
+                if w == GUNZIP_WSIZE {
+                    st.outbufCount = w
+                    return 1                // output buffer full
+                }
+                continue
+            }
+            // it's an EOB or a length
+            // exit if end of block
+            if e == 15 { break }
+
+            // get length of block to copy
+            if !fillBitbuffer(st, e + st.bd) { return -1 }
+            st.nn = entV(ent) + (st.bb & MASK_BITS[e])
+            st.bb = st.bb >> e
+            st.bk -= e
+
+            // decode distance of block to copy
+            t = st.td + (st.bb & md)
+            ent = st.pool[t]
+            e = entE(ent)
+            while e > 16 {
+                if e == 99 { abortUnzip(st); return -1 }
+                st.bb = st.bb >> entB(ent)
+                st.bk -= entB(ent)
+                e -= 16
+                if !fillBitbuffer(st, e) { return -1 }
+                t = entV(ent) + (st.bb & MASK_BITS[e])
+                ent = st.pool[t]
+                e = entE(ent)
+            }
+            st.bb = st.bb >> entB(ent)
+            st.bk -= entB(ent)
+            if !fillBitbuffer(st, e) { return -1 }
+            st.dd = w - entV(ent) - (st.bb & MASK_BITS[e])
+            st.bb = st.bb >> e
+            st.bk -= e
+        }
+        // do the copy
+        copying = false
+        while true {
+            st.dd = st.dd & (GUNZIP_WSIZE - 1)
+            e = GUNZIP_WSIZE - (if st.dd > w { st.dd } else { w })
+            if e > st.nn { e = st.nn }
+            // byte_copy_with_overlap: forward, copying its own results
+            var src = st.dd
+            var dst = w
+            for _ in 0..e {
+                st.window[dst] = st.window[src]
+                dst += 1
+                src += 1
+            }
+            st.dd += e
+            w += e
+            st.nn -= e
+            st.resumeCopy = st.nn != 0
+            if w == GUNZIP_WSIZE {
+                st.outbufCount = w
+                return 1
+            }
+            if !st.resumeCopy { break }
+        }
+    }
+    st.outbufCount = w
+    // free the decoding tables, return: done
+    st.poolN = 0
+    return 0
+}
+
+// inflate_stored
+fn inflateStored(st: mut &State): int {
+    // read and output the compressed data
+    while st.storedN > 0 {
+        st.storedN -= 1
+        if !fillBitbuffer(st, 8) { return -1 }
+        st.window[st.outbufCount] = byte(st.bb & 0xff)
+        st.outbufCount += 1
+        if st.outbufCount == GUNZIP_WSIZE {
+            st.bb = st.bb >> 8
+            st.bk -= 8
+            return 1                    // We have a block
+        }
+        st.bb = st.bb >> 8
+        st.bk -= 8
+    }
+    return 0                            // Finished
+}
+
+// inflate_block: decompress an inflated block. Return values: -1 =
+// inflate_stored, -2 = inflate_codes, 0 on error.
+fn inflateBlock(st: mut &State): int {
+    var ll: []int = array(286 + 30, 0)  // literal/length and distance code lengths
+
+    // read in last block bit
+    if !fillBitbuffer(st, 1 + 2) { return 0 }
+    st.endReached = st.bb & 1 != 0
+    st.bb = st.bb >> 1
+    st.bk -= 1 + 2
+
+    // read in block type
+    let t = st.bb & 3
+    st.bb = st.bb >> 2
+
+    if t == 0 {
+        // Inflate stored
+        // go to byte boundary
+        var n = st.bk & 7
+        st.bb = st.bb >> n
+        st.bk -= n
+
+        // get length and its complement
+        if !fillBitbuffer(st, 16) { return 0 }
+        n = st.bb & 0xffff
+        st.bb = st.bb >> 16
+        st.bk -= 16
+
+        if !fillBitbuffer(st, 16) { return 0 }
+        if n != ((~st.bb) & 0xffff) {
+            abortUnzip(st)
+            return 0                    // error in compressed data
+        }
+        st.bb = st.bb >> 16
+        st.bk -= 16
+
+        st.storedN = n
+        return -1
+    }
+    if t == 1 {
+        // Inflate fixed
+        var i = 0
+        // set up literal table
+        while i < 144 { ll[i] = 8; i += 1 }
+        while i < 256 { ll[i] = 9; i += 1 }
+        while i < 280 { ll[i] = 7; i += 1 }
+        while i < 288 { ll[i] = 8; i += 1 }     // make a complete, but wrong code set
+        var bl = 7
+        st.poolN = 0
+        let tl = huftBuild(st, &ll, 0, 288, 257, &LIT_CP, &LIT_EXT, mut &bl)
+        // never returns error here - we use known data
+        st.tl = tl.root
+
+        // set up distance table
+        for j in 0..30 { ll[j] = 5 }            // make an incomplete code set
+        var bd = 5
+        let td = huftBuild(st, &ll, 0, 30, 0, &DIST_CP, &DIST_EXT, mut &bd)
+        // does return error here (we gave it an incomplete code set); the error bit is ignored
+        st.td = td.root
+
+        // set up data for inflate_codes()
+        st.bl = bl
+        st.bd = bd
+        return -2
+    }
+    if t == 2 {
+        // Inflate dynamic
+        let dbits = 6                   // bits in base distance lookup table
+        let lbits = 9                   // bits in base literal/length lookup table
+
+        // read in table lengths
+        if !fillBitbuffer(st, 5 + 5 + 4) { return 0 }
+        let nl = 257 + (st.bb & 0x1f)   // number of literal/length codes
+        st.bb = st.bb >> 5
+        st.bk -= 5 + 5 + 4
+        let nd = 1 + (st.bb & 0x1f)     // number of distance codes
+        st.bb = st.bb >> 5
+        let nb = 4 + (st.bb & 0xf)      // number of bit length codes
+        st.bb = st.bb >> 4
+        if nl > 286 || nd > 30 {
+            abortUnzip(st)
+            return 0                    // bad lengths
+        }
+
+        // read in bit-length-code lengths
+        var j = 0
+        while j < nb {
+            if !fillBitbuffer(st, 3) { return 0 }
+            ll[BORDER[j]] = st.bb & 7
+            st.bb = st.bb >> 3
+            st.bk -= 3
+            j += 1
+        }
+        while j < 19 {
+            ll[BORDER[j]] = 0
+            j += 1
+        }
+
+        // build decoding table for trees - single level, 7 bit lookup
+        var bl = 7
+        st.poolN = 0
+        let tt = huftBuild(st, &ll, 0, 19, 19, &NONE, &NONE, mut &bl)
+        if tt.bad {
+            abortUnzip(st)
+            return 0                    // incomplete code set
+        }
+
+        // read in literal and distance code lengths
+        let n = nl + nd
+        let m = MASK_BITS[bl]
+        var i = 0
+        var l = 0                       // last length
+        while i < n {
+            if !fillBitbuffer(st, bl) { return 0 }
+            let ent = st.pool[tt.root + (st.bb & m)]
+            j = entB(ent)
+            st.bb = st.bb >> j
+            st.bk -= j
+            j = entV(ent)
+            if j < 16 {                 // length of code in bits (0..15)
+                ll[i] = j
+                l = j                   // save last length in l
+                i += 1
+            } else if j == 16 {         // repeat last length 3 to 6 times
+                if !fillBitbuffer(st, 2) { return 0 }
+                j = 3 + (st.bb & 3)
+                st.bb = st.bb >> 2
+                st.bk -= 2
+                if i + j > n {
+                    abortUnzip(st)
+                    return 0
+                }
+                while j > 0 {
+                    j -= 1
+                    ll[i] = l
+                    i += 1
+                }
+            } else if j == 17 {         // 3 to 10 zero length codes
+                if !fillBitbuffer(st, 3) { return 0 }
+                j = 3 + (st.bb & 7)
+                st.bb = st.bb >> 3
+                st.bk -= 3
+                if i + j > n {
+                    abortUnzip(st)
+                    return 0
+                }
+                while j > 0 {
+                    j -= 1
+                    ll[i] = 0
+                    i += 1
+                }
+                l = 0
+            } else {                    // j == 18: 11 to 138 zero length codes
+                if !fillBitbuffer(st, 7) { return 0 }
+                j = 11 + (st.bb & 0x7f)
+                st.bb = st.bb >> 7
+                st.bk -= 7
+                if i + j > n {
+                    abortUnzip(st)
+                    return 0
+                }
+                while j > 0 {
+                    j -= 1
+                    ll[i] = 0
+                    i += 1
+                }
+                l = 0
+            }
+        }
+
+        // free decoding table for trees
+        st.poolN = 0
+
+        // build the decoding tables for literal/length and distance codes
+        bl = lbits
+        let tl = huftBuild(st, &ll, 0, nl, 257, &LIT_CP, &LIT_EXT, mut &bl)
+        if tl.bad {
+            abortUnzip(st)
+            return 0
+        }
+        var bd = dbits
+        let td = huftBuild(st, &ll, nl, nd, 0, &DIST_CP, &DIST_EXT, mut &bd)
+        if td.bad {
+            abortUnzip(st)
+            return 0
+        }
+        st.tl = tl.root
+        st.td = td.root
+
+        // set up data for inflate_codes()
+        st.bl = bl
+        st.bd = bd
+        return -2
+    }
+    abortUnzip(st)
+    return 0
+}
+
+fn calculateGunzipCrc(st: mut &State) {
+    st.crc = crc32.blockEndian0(st.crc, &st.window, st.outbufCount, &st.crcTable)
+}
+
+// inflate_get_next_window: 1 = more data left, 0 = last block, -1 = error
+fn inflateGetNextWindow(st: mut &State): int {
+    st.outbufCount = 0
+
+    while true {
+        if st.needAnotherBlock {
+            if st.endReached {
+                calculateGunzipCrc(st)
+                st.endReached = false
+                // NB: needAnotherBlock is still set
+                return 0                // Last block
+            }
+            st.method = inflateBlock(st)    // can set endReached
+            if st.method == 0 { return -1 }
+            st.needAnotherBlock = false
+        }
+
+        var ret = 0
+        if st.method == -1 {
+            ret = inflateStored(st)
+        } else {
+            ret = inflateCodes(st)
+        }
+        if ret < 0 { return -1 }
+
+        if ret == 1 {
+            calculateGunzipCrc(st)
+            return 1                    // more data left
+        }
+        st.needAnotherBlock = true      // end of that block
+    }
+    return 0
+}
+
+// Called from unpack_gz_stream() and inflate_unzip()
+fn inflateUnzipInternal(st: mut &State, xstate: mut &ar.XState): int {
+    var gunzipBytesOut = 0
+
+    // Allocate all global buffers
+    st.window = array(GUNZIP_WSIZE, byte(0))
+    st.outbufCount = 0
+    st.srcFd = xstate.srcFd
+
+    // (re) initialize state
+    st.needAnotherBlock = true
+    st.resumeCopy = false
+    st.bk = 0
+    st.bb = 0
+
+    // Create the crc table
+    st.crcTable = crc32.newTableLe()
+    st.crc = 0xffffffff
+
+    st.errorMsg = "corrupted data"
+    while true {
+        let r = inflateGetNextWindow(st)
+        if r < 0 {
+            // Error from deep inside zip machinery
+            bb.errorMsg(&st.errorMsg)
+            return -1
+        }
+        let nwrote = ar.transformerWrite(xstate, &st.window, st.outbufCount)
+        if nwrote < 0 { return -1 }
+        gunzipBytesOut += nwrote
+        if r == 0 { break }
+    }
+
+    // Store unused byte in a global buffer so calling applets can access it
+    if st.bk >= 8 {
+        // Undo too much lookahead. The next read will be byte aligned
+        // so we can discard unused bits in the last meaningful byte.
+        st.bytebufferOffset -= 1
+        st.bytebuffer[st.bytebufferOffset] = byte(st.bb & 0xff)
+    }
+    return gunzipBytesOut
+}
+
+// External entry points
+
+// inflate_unzip: to_read = xstate.bytes_in
+pub fn inflateUnzip(xstate: mut &ar.XState): int {
+    var st = newState()
+    st.toRead = xstate.bytesIn
+    st.bytebufferOffset = 4
+    let gunzipBytesOut = inflateUnzipInternal(mut &st, xstate)
+    xstate.crc32 = st.crc
+    xstate.bytesOut = gunzipBytesOut
+    return gunzipBytesOut
+}
+
+// For gunzip
+
+// Top up the input buffer with at least n bytes.
+fn topUp(st: mut &State, n: int): bool {
+    let count = st.bytebufferSize - st.bytebufferOffset
+
+    if count < n {
+        for i in 0..count { st.bytebuffer[i] = st.bytebuffer[st.bytebufferOffset + i] }
+        st.bytebufferOffset = 0
+        let r = sys.fullRead(st.srcFd, mut &st.bytebuffer[count..], BYTEBUFFER_MAX - count)
+        if r < 0 {
+            bb.errorMsg(bb.MSG_READ_ERROR)
+            st.bytebufferSize = count      // C: size is garbage here; callers stop
+            return false
+        }
+        st.bytebufferSize = r + count
+        if st.bytebufferSize < n { return false }
+    }
+    return true
+}
+
+fn bufferReadLeU16(st: mut &State): int {
+    let r = int(st.bytebuffer[st.bytebufferOffset]) | (int(st.bytebuffer[st.bytebufferOffset + 1]) << 8)
+    st.bytebufferOffset += 2
+    return r
+}
+
+fn bufferReadLeU32(st: mut &State): int {
+    var r = 0
+    for k in 0..4 { r = r | (int(st.bytebuffer[st.bytebufferOffset + k]) << (8 * k)) }
+    st.bytebufferOffset += 4
+    return r
+}
+
+fn checkHeaderGzip(st: mut &State, xstate: mut &ar.XState): bool {
+    // Rewind bytebuffer. We use the beginning because the header has 8
+    // bytes, leaving enough for unwinding afterwards.
+    st.bytebufferSize -= st.bytebufferOffset
+    for i in 0..st.bytebufferSize { st.bytebuffer[i] = st.bytebuffer[st.bytebufferOffset + i] }
+    st.bytebufferOffset = 0
+
+    if !topUp(st, 8) { return false }
+
+    st.bytebufferOffset = 8
+    // Check the compression method
+    if st.bytebuffer[0] != 8 { return false }
+
+    var flags = int(st.bytebuffer[1])
+    xstate.mtime = int(st.bytebuffer[2]) | (int(st.bytebuffer[3]) << 8) |
+                   (int(st.bytebuffer[4]) << 16) | (int(st.bytebuffer[5]) << 24)
+
+    if flags & 0x04 != 0 {
+        // bit 2 set: extra field present
+        // Format: (id1,id2,len16_le,bytes)...
+        if !topUp(st, 2) { return false }
+        var extraShort = bufferReadLeU16(st)
+        // Ignore extra field
+        while extraShort != 0 {
+            var chunk = extraShort
+            if chunk > BYTEBUFFER_MAX { chunk = BYTEBUFFER_MAX }
+            if !topUp(st, chunk) { return false }
+            st.bytebufferOffset += chunk
+            extraShort -= chunk
+        }
+    }
+
+    // Discard original name and file comment if any
+    // bit 3 set: original file name present
+    // bit 4 set: file comment present
+    if flags & 0x18 != 0 {
+        while true {
+            while true {
+                if !topUp(st, 1) { return false }
+                let ch = st.bytebuffer[st.bytebufferOffset]
+                st.bytebufferOffset += 1
+                if ch == 0 { break }
+            }
+            if (flags & 0x18) != 0x18 { break }
+            flags = flags & ~0x18
+        }
+    }
+
+    // Read the header checksum
+    if flags & 0x02 != 0 {
+        // Low 16 bits of CRC32 of all header bytes up to this field (exclusive)
+        if !topUp(st, 2) { return false }
+        st.bytebufferOffset += 2
+    }
+    return true
+}
+
+// unpack_gz_stream. Needs a checked signature: xstate.signatureSkipped.
+pub fn unpackGzStream(xstate: mut &ar.XState): int {
+    // CONFIG_FEATURE_SEAMLESS_Z is off: check_signature16(xstate, ar.GZIP_MAGIC)
+    if xstate.signatureSkipped == 0 {
+        var magic2: []byte = array(2, byte(0))
+        let r = sys.fullRead(xstate.srcFd, mut &magic2, 2)
+        if r != 2 || (int(magic2[0]) | (int(magic2[1]) << 8)) != ar.GZIP_MAGIC {
+            bb.errorMsg("invalid magic")
+            return -1
+        }
+        xstate.signatureSkipped = 2
+    }
+
+    var total = 0
+    var st = newState()
+    st.toRead = -1
+    st.srcFd = xstate.srcFd
+
+    while true {
+        if !checkHeaderGzip(mut &st, xstate) {
+            bb.errorMsg("corrupted data")
+            return -1
+        }
+
+        let gunzipBytesOut = inflateUnzipInternal(mut &st, xstate)
+        if gunzipBytesOut < 0 { return -1 }
+        total += gunzipBytesOut
+
+        if !topUp(mut &st, 8) {
+            bb.errorMsg("corrupted data")
+            return -1
+        }
+
+        // Validate decompression - crc
+        var v32 = bufferReadLeU32(mut &st)
+        if int(~st.crc) != v32 {
+            bb.errorMsg("crc error")
+            return -1
+        }
+
+        // Validate decompression - size
+        v32 = bufferReadLeU32(mut &st)
+        if (gunzipBytesOut & 0xffffffff) != v32 {
+            bb.errorMsg("incorrect length")
+            // Let user know about error, but continue
+        }
+
+        if !topUp(mut &st, 2) { return total }      // EOF
+
+        if st.bytebuffer[st.bytebufferOffset] == 0x1f && st.bytebuffer[st.bytebufferOffset + 1] == 0x8b {
+            st.bytebufferOffset += 2
+            continue                                // again
+        }
+        // GNU gzip says: decompression OK, trailing garbage ignored
+        return total
+    }
+    return total
+}

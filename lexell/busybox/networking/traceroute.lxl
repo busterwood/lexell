@@ -1,0 +1,590 @@
+// traceroute, traceroute6: trace the route of IP packets (networking/traceroute.c, with
+// FEATURE_TRACEROUTE_VERBOSE, FEATURE_TRACEROUTE_USE_ICMP and TRACEROUTE6).
+//
+// The C code installs no signal handlers: SIGINT keeps its default action.
+// applet: traceroute traceroute6=traceroute6Main
+
+import "../libbb/bb"
+import "../libbb/change_identity"
+import "../libbb/getopt"
+import "../libbb/inet_cksum"
+import "../libbb/num"
+import "../libbb/sys"
+import "../libbb/sys_util"
+import "../libbb/time"
+import "../libbb/udp_io"
+import "../libbb/xconnect"
+import "../libbb/xio"
+
+const OPT_DONT_FRAGMNT: int = 1 << 0       // F
+const OPT_USE_ICMP: int = 1 << 1           // I
+const OPT_TTL_FLAG: int = 1 << 2           // l
+const OPT_ADDR_NUM: int = 1 << 3           // n
+const OPT_BYPASS_ROUTE: int = 1 << 4       // r
+const OPT_DEBUG: int = 1 << 5              // d
+const OPT_VERBOSE: int = 1 << 6            // v
+const OPT_TOS: int = 1 << 7                // t
+const OPT_DEVICE: int = 1 << 8             // i
+const OPT_MAX_TTL: int = 1 << 9            // m
+const OPT_PORT: int = 1 << 10              // p
+const OPT_NPROBES: int = 1 << 11           // q
+const OPT_SOURCE: int = 1 << 12            // s
+const OPT_WAITTIME: int = 1 << 13          // w
+const OPT_PAUSE_MS: int = 1 << 14          // z
+const OPT_FIRST_TTL: int = 1 << 15         // f
+const OPT_IPV4: int = 1 << 16              // 4
+const OPT_IPV6: int = 1 << 17              // 6
+
+const SIZEOF_ICMP_HDR: int = 8
+const ICMP_MINLEN: int = 8
+const RCVSOCK: int = 3          // receive (icmp) socket file descriptor
+const SNDSOCK: int = 4          // send (udp/icmp) socket file descriptor
+
+const IP_TOS: int = 1
+const IP_TTL: int = 2
+const IP_PKTINFO: int = 8
+const IP_MULTICAST_IF: int = 32
+const IPV6_CHECKSUM: int = 7
+const IPV6_UNICAST_HOPS: int = 16
+const IPV6_RECVPKTINFO: int = 49
+const SOL_RAW: int = 255
+const SO_DONTROUTE: int = 5
+
+const ICMP_ECHOREPLY: int = 0
+const ICMP_UNREACH: int = 3
+const ICMP_ECHO: int = 8
+const ICMP_TIMXCEED: int = 11
+const ICMP_TIMXCEED_INTRANS: int = 0
+const ICMP_UNREACH_NEEDFRAG: int = 4
+const ICMP_UNREACH_PORT: int = 3
+const ICMP6_DST_UNREACH: int = 1
+const ICMP6_TIME_EXCEEDED: int = 3
+const ICMP6_TIME_EXCEED_TRANSIT: int = 0
+const ICMP6_ECHO_REQUEST: int = 128
+const ICMP6_ECHO_REPLY: int = 129
+const ICMP6_DST_UNREACH_NOPORT: int = 4
+const IPPROTO_FRAGMENT: int = 44
+
+type G = record {
+    opt: int
+    outip: []byte           // the entire IP packet, packlen bytes
+    outdata: int            // offset of the ICMP or UDP payload (not header) in outip
+    icp: int                // offset of the ICMP header in outip
+    destLsa: xconnect.Lsa
+    fromLsa: xconnect.Lsa   // response came from this address
+    to: xconnect.Lsa        // response came to this (local) address
+    ident: int              // htons(pid)
+    port: int               // start udp dest port # for probe packets
+    ipv6: bool
+    packlen: int            // total length of packet
+    pmtu: int               // Path MTU Discovery (RFC1191)
+    waittime: int           // time to wait for response (in seconds)
+    firstTtl: int
+    nprobes: int
+    maxTtl: int
+    pausemsecs: int
+    recvPkt: []byte         // last inbound (icmp) packet, 512 bytes
+}
+
+fn verbose(g: &G): bool { return g.opt & OPT_VERBOSE != 0 }
+
+fn u32now(): int { return time.monotonicUs() & 0xffffffff }
+
+fn dottedNoport(l: &xconnect.Lsa): str {
+    return match xconnect.sockaddr2dottedNoport(l) { Some(s) { s } None { "(null)" } }
+}
+
+// wait_for_reply: the length read (0: nothing came in left_ms).
+fn waitForReply(g: mut &G, timestampUs: mut &int, leftMs: mut &int): int {
+    var readLen = 0
+    if leftMs >= 0 && sys.poll1(RCVSOCK, sys.POLLIN, leftMs) > 0 {
+        let r = udp_io.recvFromTo(RCVSOCK, mut &g.recvPkt, 512, sys.MSG_DONTWAIT, mut &g.to, g.fromLsa.len)
+        readLen = r.rc
+        if readLen < 0 { bb.perrorMsgAndDie("recv") }
+        for i in 0..g.fromLsa.len { g.fromLsa.sa[i] = r.from.sa[i] }
+        let t = u32now()
+        leftMs -= ((t - timestampUs) & 0xffffffff) / 1000
+        timestampUs = t
+    }
+    return readLen
+}
+
+fn put16be(b: mut &[byte], at: int, v: int) {
+    b[at] = byte((v >> 8) & 255)
+    b[at + 1] = byte(v & 255)
+}
+
+fn get16be(b: &[byte], at: int): int { return (int(b[at]) << 8) | int(b[at + 1]) }
+
+fn sendProbe(g: mut &G, seq: int, ttl: int) {
+    // Payload
+    if g.ipv6 {
+        // pkt->ident6 = ident (native order); pkt->seq6 = htonl(seq)
+        sys.putLe32(mut &g.outip, g.outdata, g.ident)
+        let s = seq & 0xffffffff
+        g.outip[g.outdata + 4] = byte((s >> 24) & 255)
+        g.outip[g.outdata + 5] = byte((s >> 16) & 255)
+        g.outip[g.outdata + 6] = byte((s >> 8) & 255)
+        g.outip[g.outdata + 7] = byte(s & 255)
+    } else {
+        g.outip[g.outdata] = byte(seq & 255)
+        g.outip[g.outdata + 1] = byte(ttl & 255)
+    }
+    var out = g.outdata
+    if g.opt & OPT_USE_ICMP != 0 {
+        out = g.icp
+        // icp->icmp_type = ICMP[6]_ECHO; icmp_code = 0; icmp_id = ident: already set
+        put16be(mut &g.outip, g.icp + 6, seq & 0xffff)
+        // Always calculate checksum for icmp packets
+        g.outip[g.icp + 2] = 0
+        g.outip[g.icp + 3] = 0
+        var ck = inet_cksum.inetCksum(&g.outip, g.icp, g.packlen - g.icp)
+        if ck == 0 { ck = 0xffff }
+        g.outip[g.icp + 2] = byte(ck & 255)
+        g.outip[g.icp + 3] = byte(ck >> 8)
+    }
+    if g.ipv6 {
+        if sys.setsockoptInt(SNDSOCK, sys.IPPROTO_IPV6, IPV6_UNICAST_HOPS, ttl) != 0 {
+            bb.perrorMsgAndDie("setsockopt(UNICAST_HOPS) " + ttl.toStr())
+        }
+    } else {
+        if sys.setsockoptInt(SNDSOCK, sys.IPPROTO_IP, IP_TTL, ttl) != 0 {
+            bb.perrorMsgAndDie("setsockopt(TTL) " + ttl.toStr())
+        }
+    }
+    if g.opt & OPT_USE_ICMP == 0 { g.destLsa.setPort((g.port + seq) & 0xffff) }
+    let n = g.packlen - out
+    var buf: []byte = array(n, byte(0))
+    for i in 0..n { buf[i] = g.outip[out + i] }
+    let res = xio.xsendto(SNDSOCK, &buf, n, &g.destLsa.sa, g.destLsa.len)
+    if res != n { bb.errorMsg("sent " + n.toStr() + " octets, ret=" + res.toStr()) }
+}
+
+// pr_type: an ICMP "type" field as a printable string.
+fn prType(g: &G, t: int): str {
+    let ttab = ["Echo Reply", "ICMP 1", "ICMP 2", "Dest Unreachable",
+        "Source Quench", "Redirect", "ICMP 6", "ICMP 7",
+        "Echo", "Router Advert", "Router Solicit", "Time Exceeded",
+        "Param Problem", "Timestamp", "Timestamp Reply", "Info Request",
+        "Info Reply", "Mask Request", "Mask Reply"]
+    if g.ipv6 {
+        // ttab6: [0..4], then [8..17] for 128..137 (ND_REDIRECT)
+        let low = ["Error", "Dest Unreachable", "Packet Too Big", "Time Exceeded", "Param Problem"]
+        let high = ["Echo Request", "Echo Reply", "Membership Query", "Membership Report",
+            "Membership Reduction", "Router Solicit", "Router Advert", "Neighbor Solicit",
+            "Neighbor Advert", "Redirect"]
+        if t < 5 { return low[t].clone() }
+        if t < 128 || t > 137 { return "OUT-OF-RANGE" }
+        return high[(t & 63)].clone()
+    }
+    if t >= len(ttab) { return "OUT-OF-RANGE" }
+    return ttab[t].clone()
+}
+
+fn hex2(v: int): str {
+    let d = "0123456789abcdef"
+    var s = ""
+    s.addByte(d.bytes()[(v >> 4) & 15])
+    s.addByte(d.bytes()[v & 15])
+    return s
+}
+
+fn hex4(v: int): str { return hex2((v >> 8) & 255) + hex2(v & 255) }
+
+// hexdump_if_verbose: the ICMP packet at recvPkt[at..at+len] (always 0).
+fn hexdumpIfVerbose(g: &G, at: int, n: int): int {
+    if !verbose(g) { return 0 }
+    let ty = int(g.recvPkt[at])
+    var o = "\n" + n.toStr() + " bytes from " + dottedNoport(&g.fromLsa) + " to " + dottedNoport(&g.to) +
+        ": icmp type " + ty.toStr() + " (" + prType(g, ty) + ") code " + int(g.recvPkt[at + 1]).toStr() + "\n"
+    for i in 0..n {
+        if i & 0xf == 0 {
+            if i != 0 { o += "\n" }
+            o += hex4(i) + ":"
+        }
+        // the C reads past the 512-byte buffer only for a truncated packet; we stop at its end
+        let b = if at + i < len(g.recvPkt) { int(g.recvPkt[at + i]) } else { 0 }
+        o += " " + hex2(b)
+    }
+    o += "\n"
+    bb.out(o)
+    return 0
+}
+
+fn packet4Ok(g: mut &G, readLenIn: int, seq: int): int {
+    var readLen = readLenIn
+    // NB: reads from (AF_INET, SOCK_RAW, IPPROTO_ICMP) socket return the entire IP packet
+    // (IOW: they do not strip IP header). This differs from (AF_INET6, SOCK_RAW, IPPROTO_ICMPV6) sockets!?
+    var hlen = (int(g.recvPkt[0]) & 15) << 2
+    if readLen < hlen + ICMP_MINLEN {
+        if verbose(g) {
+            bb.out("packet too short (" + readLen.toStr() + " bytes) from " + sys.inetNtoa(&g.fromLsa.sa[4..8]) + "\n")
+        }
+        return 0
+    }
+    readLen -= hlen
+    let icp = hlen
+    let ty = int(g.recvPkt[icp])
+    let code = int(g.recvPkt[icp + 1])
+    // Path MTU Discovery (RFC1191)
+    g.pmtu = 0
+    if code == ICMP_UNREACH_NEEDFRAG { g.pmtu = get16be(&g.recvPkt, icp + 6) }
+
+    let icmpId = get16be(&g.recvPkt, icp + 4)
+    let identBe = get16be(&g.outip, g.icp + 4)
+    if g.opt & OPT_USE_ICMP != 0 && ty == ICMP_ECHOREPLY && get16be(&g.recvPkt, icp + 6) == seq & 0xffff {
+        // reply to another ping/traceroute from this box? ignore, silently
+        if icmpId != identBe { return 0 }
+        // In UDP mode, when we reach the machine, we (usually) would get "port unreachable" -
+        // in ICMP we got "echo reply". Simulate "port unreachable" for caller:
+        return ICMP_UNREACH_PORT + 1
+    }
+
+    if (ty == ICMP_TIMXCEED && code == ICMP_TIMXCEED_INTRANS) || ty == ICMP_UNREACH {
+        let hip = icp + 8
+        let hhlen = (int(g.recvPkt[hip]) & 15) << 2
+        let hp = int(g.recvPkt[hip + 9])
+        if g.opt & OPT_USE_ICMP != 0 {
+            let hicmp = hip + hhlen
+            if hhlen + SIZEOF_ICMP_HDR <= readLen && hp == sys.IPPROTO_ICMP && hicmp + 8 <= len(g.recvPkt) &&
+                get16be(&g.recvPkt, hicmp + 4) == identBe && get16be(&g.recvPkt, hicmp + 6) == seq & 0xffff {
+                return if ty == ICMP_TIMXCEED { -1 } else { code + 1 }
+            }
+        } else {
+            let up = hip + hhlen
+            // Disabled source check: since we do not form the entire IP packet, but defer it to
+            // kernel, we can't set source port, and thus can't check it here in the reply
+            if hhlen + 12 <= readLen && hp == sys.IPPROTO_UDP && up + 4 <= len(g.recvPkt) &&
+                get16be(&g.recvPkt, up + 2) == (g.port + seq) & 0xffff {
+                return if ty == ICMP_TIMXCEED { -1 } else { code + 1 }
+            }
+        }
+    }
+    // testcase: traceroute -vI 127.0.0.1 (sees its own echo requests)
+    return hexdumpIfVerbose(g, icp, readLen)
+}
+
+fn packet6Ok(g: mut &G, readLen: int, seq: int): int {
+    // NB: reads from (AF_INET6, SOCK_RAW, IPPROTO_ICMPV6) socket return only ICMP packet
+    // (IOW: they strip IPv6 header).
+    if readLen < ICMP_MINLEN {
+        if verbose(g) {
+            bb.out("packet too short (" + readLen.toStr() + " bytes) from " + dottedNoport(&g.fromLsa) + "\n")
+        }
+        return 0
+    }
+    let ty = int(g.recvPkt[0])
+    let code = int(g.recvPkt[1])
+    let identBe = get16be(&g.outip, g.icp + 4)
+    if g.opt & OPT_USE_ICMP != 0 && ty == ICMP6_ECHO_REPLY && get16be(&g.recvPkt, 6) == seq & 0xffff {
+        // reply to another ping/traceroute from this box? ignore, silently
+        if get16be(&g.recvPkt, 4) != identBe { return 0 }
+        return (ICMP6_DST_UNREACH_NOPORT << 8) + 1
+    }
+    if (ty == ICMP6_TIME_EXCEEDED && code == ICMP6_TIME_EXCEED_TRANSIT) || ty == ICMP6_DST_UNREACH {
+        let hip = 8
+        var up = hip + 40
+        var nexthdr = int(g.recvPkt[hip + 6])
+        if nexthdr == IPPROTO_FRAGMENT {
+            nexthdr = int(g.recvPkt[up])
+            up += 8
+        }
+        if nexthdr == sys.IPPROTO_UDP {
+            let pkt = up + 8
+            if sys.le32(&g.recvPkt, pkt) == g.ident && get32be(&g.recvPkt, pkt + 4) == seq & 0xffffffff {
+                return if ty == ICMP6_TIME_EXCEEDED { -1 } else { (code << 8) + 1 }
+            }
+        }
+    }
+    // cast is safe since the beginning of icmp4 and icmp6 layouts match
+    return hexdumpIfVerbose(g, 0, readLen)
+}
+
+fn get32be(b: &[byte], at: int): int {
+    return (int(b[at]) << 24) | (int(b[at + 1]) << 16) | (int(b[at + 2]) << 8) | int(b[at + 3])
+}
+
+fn packetOk(g: mut &G, readLen: int, seq: int): int {
+    if !g.ipv6 { return packet4Ok(mut &g, readLen, seq) }
+    return packet6Ok(mut &g, readLen, seq)
+}
+
+fn print(g: &G, readLenIn: int) {
+    var readLen = readLenIn
+    let ina = dottedNoport(&g.fromLsa)
+    var o = ""
+    if g.opt & OPT_ADDR_NUM != 0 {
+        o = "  " + ina
+    } else {
+        var n: Option[str] = None
+        if g.ipv6 || !(g.fromLsa.sa[4] == 0 && g.fromLsa.sa[5] == 0 && g.fromLsa.sa[6] == 0 && g.fromLsa.sa[7] == 0) {
+            // Reverse resolve if IPV6 or not 0.0.0.0
+            n = xconnect.sockaddr2hostNoport(&g.fromLsa)
+        }
+        let shown = match n { Some(s) { s } None { ina.clone() } }
+        o = "  " + shown + " (" + ina + ")"
+    }
+    if verbose(g) {
+        // NB: reads from (AF_INET, SOCK_RAW, IPPROTO_ICMP) socket return the entire IP packet.
+        // Reads from (AF_INET6, SOCK_RAW, IPPROTO_ICMPV6) do strip IPv6 header.
+        if !g.ipv6 { readLen -= (int(g.recvPkt[0]) & 15) << 2 }
+        o += " " + readLen.toStr() + " bytes to " + dottedNoport(&g.to)
+    }
+    bb.out(o)
+}
+
+fn pad3(v: int): str {
+    var s = v.toStr()
+    while len(s) < 3 { s = "0" + s }
+    return s
+}
+
+fn printDeltaMs(t1p: int, t2p: int) {
+    let tt = (t2p - t1p) & 0xffffffff
+    bb.out("  " + (tt / 1000).toStr() + "." + pad3(tt % 1000) + " ms")
+}
+
+fn tracerouteInit(g: mut &G, opIn: int, argvIn: []str): str {
+    var args = argvIn
+    // Ensure the socket fds won't be 0, 1 or 2
+    sys_util.sanitizeStdio()
+
+    g.port = 33434
+    g.waittime = 5
+    g.firstTtl = 1
+    g.nprobes = 3
+    g.maxTtl = 30
+
+    let o = getopt.getopt32(&args, "^FIlnrdvt:i:m:p:q:s:w:z:f:46\x00-1")
+    let op = opIn | o.flags
+    g.opt = op
+    if op & OPT_MAX_TTL != 0 { g.maxTtl = num.xatouRange(o.arg('m'), 1, 255) }
+    if op & OPT_PORT != 0 { g.port = num.xatou16(o.arg('p')) }
+    if op & OPT_NPROBES != 0 { g.nprobes = num.xatouRange(o.arg('q'), 1, num.INT_MAX) }
+    if op & OPT_WAITTIME != 0 { g.waittime = num.xatouRange(o.arg('w'), 1, 24 * 60 * 60) }
+    if op & OPT_PAUSE_MS != 0 { g.pausemsecs = num.xatouRange(o.arg('z'), 0, 60 * 60 * 1000) }
+    if op & OPT_FIRST_TTL != 0 { g.firstTtl = num.xatouRange(o.arg('f'), 1, g.maxTtl) }
+
+    // Process destination and optional packet size
+    g.packlen = 20 + 8 + 18          // sizeof(struct ip) + sizeof(struct udphdr) + sizeof(struct outdata_t)
+    if op & OPT_USE_ICMP != 0 {
+        g.packlen = 20 + SIZEOF_ICMP_HDR + 18
+        g.port = 0                   // on ICMP6 sockets, sendto(ipv6.nonzero_port) throws EINVAL!
+    }
+    var af = sys.AF_UNSPEC
+    if op & OPT_IPV4 != 0 { af = sys.AF_INET }
+    if op & OPT_IPV6 != 0 { af = sys.AF_INET6 }
+    let host = o.argv[0].clone()
+    g.destLsa = xconnect.xhostAndAf2sockaddr(&host, g.port, af)
+    af = g.destLsa.family()
+    if af == sys.AF_INET6 {
+        g.ipv6 = true
+        g.packlen = 40 + 8 + 24      // sizeof(struct ip6_hdr) + sizeof(struct udphdr) + sizeof(struct outdata6_t)
+        if op & OPT_USE_ICMP != 0 { g.packlen = 40 + SIZEOF_ICMP_HDR + 24 }
+    }
+    g.fromLsa = g.destLsa.copy()
+    g.to = xconnect.newLsa(g.destLsa.len)
+    if len(o.argv) > 1 { g.packlen = num.xatoulRange(&o.argv[1], g.packlen, 32 * 1024) }
+
+    if af == sys.AF_INET {
+        xio.xmoveFd(xconnect.xsocket(sys.AF_INET, sys.SOCK_RAW, sys.IPPROTO_ICMP), RCVSOCK)
+        // want recvmsg to report target local address (for -v)
+        xconnect.setsockopt1(RCVSOCK, sys.IPPROTO_IP, IP_PKTINFO)
+    } else {
+        xio.xmoveFd(xconnect.xsocket(sys.AF_INET6, sys.SOCK_RAW, sys.IPPROTO_ICMPV6), RCVSOCK)
+        xconnect.setsockopt1(RCVSOCK, sys.IPPROTO_IPV6, IPV6_RECVPKTINFO)
+    }
+
+    var snd = -1
+    if af == sys.AF_INET {
+        if op & OPT_USE_ICMP != 0 {
+            snd = xconnect.xsocket(sys.AF_INET, sys.SOCK_RAW, sys.IPPROTO_ICMP)
+        } else {
+            snd = xconnect.xsocket(sys.AF_INET, sys.SOCK_DGRAM, 0)
+        }
+    } else {
+        if sys.setsockoptInt(RCVSOCK, SOL_RAW, IPV6_CHECKSUM, 2) != 0 { bb.perrorMsgAndDie("setsockopt(IPV6_CHECKSUM)") }
+        if op & OPT_USE_ICMP != 0 {
+            snd = xconnect.xsocket(sys.AF_INET6, sys.SOCK_RAW, sys.IPPROTO_ICMPV6)
+        } else {
+            snd = xconnect.xsocket(sys.AF_INET6, sys.SOCK_DGRAM, 0)
+        }
+    }
+    xio.xmoveFd(snd, SNDSOCK)
+
+    if xconnect.setsockoptSolSocketInt(SNDSOCK, sys.SO_SNDBUF, g.packlen) != 0 { bb.perrorMsgAndDie("setsockopt(SO_SNDBUF)") }
+    if op & OPT_TOS != 0 {
+        let tos = num.xatouRange(o.arg('t'), 0, 255)
+        if sys.setsockoptInt(SNDSOCK, sys.IPPROTO_IP, IP_TOS, tos) != 0 { bb.perrorMsgAndDie("setsockopt(TOS," + tos.toStr() + ")") }
+    }
+    // IP_DONTFRAG is not defined on Linux: -F does nothing
+    if op & OPT_BYPASS_ROUTE != 0 { xconnect.setsockoptSolSocket1(SNDSOCK, SO_DONTROUTE) }
+
+    g.outip = array(g.packlen, byte(0))
+
+    let pid = sys.getpid() & 0xffff
+    // we can use native-endian ident, but other Unix ping/traceroute utils use *big-endian pid*,
+    // and e.g. ping on our machine may be *not* from busybox, idents may collide. Follow the convention:
+    g.ident = ((pid & 0xff) << 8) | (pid >> 8)
+
+    if af == sys.AF_INET {
+        g.icp = 20
+        g.outdata = 20 + 8
+        if op & OPT_USE_ICMP != 0 { g.outip[g.icp] = byte(ICMP_ECHO) }
+    } else {
+        g.icp = 40
+        g.outdata = 40 + 8
+        if op & OPT_USE_ICMP != 0 { g.outip[g.icp] = byte(ICMP6_ECHO_REQUEST) }
+    }
+    if op & OPT_USE_ICMP != 0 {
+        // outicmp->icmp_id = ident (network order pid)
+        g.outip[g.icp + 4] = byte(pid >> 8)
+        g.outip[g.icp + 5] = byte(pid & 0xff)
+    }
+
+    if op & OPT_DEVICE != 0 { xconnect.setsockoptBindtodevice(SNDSOCK, o.arg('i')) }  // hmm, do we need error check?
+
+    if op & OPT_SOURCE != 0 {
+        // TODO: need xdotted_and_af2sockaddr?
+        let sourceLsa = xconnect.xhostAndAf2sockaddr(o.arg('s'), 0, af)
+        if sys.getuid() != 0 { bb.errorMsgAndDie(bb.MSG_YOU_MUST_BE_ROOT) }
+        // Ping4 does this (why?)
+        if af == sys.AF_INET {
+            if sys.setsockoptBytes(SNDSOCK, sys.IPPROTO_IP, IP_MULTICAST_IF, &sourceLsa.sa[0..sourceLsa.len]) != 0 {
+                bb.errorMsgAndDie("can't set multicast source interface")
+            }
+        }
+        xconnect.xbind(SNDSOCK, &sourceLsa)
+    } else {
+        g.destLsa.setPort(g.port)
+        // Connect makes kernel pick source IP (and port if UDP)
+        xconnect.xconnect(SNDSOCK, &g.destLsa)
+        // Read IP and port
+        let sl = match xconnect.getSockLsa(SNDSOCK) {
+            Some(l) { l }
+            None { bb.perrorMsgAndDie("getsockname") }
+        }
+        // bind our recv ICMP socket to this IP (but not port, ICMP has no ports)
+        xconnect.xbind(RCVSOCK, &sl)
+    }
+
+    // Revert to non-privileged user after opening sockets
+    change_identity.xsetgid(sys.getgid())
+    change_identity.xsetuid(sys.getuid())
+
+    var line = "traceroute to " + host + " (" + dottedNoport(&g.destLsa) + ")"
+    if op & OPT_SOURCE != 0 { line += " from " + o.arg('s') }
+    line += ", " + g.maxTtl.toStr() + " hops max, " + g.packlen.toStr() + " byte packets\n"
+    bb.out(line)
+    return host
+}
+
+fn commonTracerouteMain(op: int, argv: []str): int {
+    var g = G{opt: 0, outip: [], outdata: 0, icp: 0, destLsa: xconnect.newLsa(0), fromLsa: xconnect.newLsa(0),
+        to: xconnect.newLsa(0), ident: 0, port: 0, ipv6: false, packlen: 0, pmtu: 0, waittime: 0, firstTtl: 0,
+        nprobes: 0, maxTtl: 0, pausemsecs: 0, recvPkt: array(512, byte(0))}
+    tracerouteInit(mut &g, op, argv)
+
+    var lastaddr: []byte = array(g.destLsa.len, byte(0))
+    var seq = 0
+    var ttl = g.firstTtl
+    while ttl <= g.maxTtl {
+        var unreachable = 0      // counter
+        var gotThere = false
+        if ttl < 10 { bb.out(" " + ttl.toStr()) } else { bb.out(ttl.toStr()) }
+        for probe in 0..g.nprobes {
+            bb.flushAll()
+            if probe != 0 && g.pausemsecs != 0 { sys.nanosleep(g.pausemsecs / 1000, (g.pausemsecs % 1000) * 1000000) }
+            seq += 1
+            sendProbe(mut &g, seq, ttl)
+            let t1 = u32now()
+            var t2 = t1
+            var leftMs = g.waittime * 1000
+            var readLen = 0
+            var icmpCode = 0
+            var timedOut = false
+            while true {
+                // NB: waitForReply fills fromLsa and to with "where it came from" and "what local
+                // address it arrived to" addresses. Sets t2, updates leftMs.
+                readLen = waitForReply(mut &g, mut &t2, mut &leftMs)
+                if readLen == 0 {       // there was no packet at all?
+                    bb.out("  *")
+                    timedOut = true
+                    break
+                }
+                icmpCode = packetOk(mut &g, readLen, seq)
+                if icmpCode != 0 { break }      // got a good response
+                // unrecognized type/code or too short, back to recv
+            }
+            if timedOut { continue }         // next_probe
+            var same = true
+            for i in 0..g.fromLsa.len { if lastaddr[i] != g.fromLsa.sa[i] { same = false } }
+            if probe == 0 || !same {
+                print(&g, readLen)
+                for i in 0..g.fromLsa.len { lastaddr[i] = g.fromLsa.sa[i] }
+            }
+            printDeltaMs(t1, t2)
+            // The C tests the "op" argument of common_traceroute_main, which never has the getopt
+            // bits (traceroute_init ORs them into its own copy): -l prints nothing.
+            if !g.ipv6 && op & OPT_TTL_FLAG != 0 {
+                bb.out(" (" + int(g.recvPkt[8]).toStr() + ")")
+            }
+            // Got a "time exceeded in transit" icmp message?
+            if icmpCode == -1 { continue }
+            icmpCode -= 1
+            let c = icmpCode
+            if c == ICMP6_DST_UNREACH_NOPORT << 8 {
+                gotThere = true
+            } else if c == ICMP_UNREACH_PORT {
+                if int(g.recvPkt[8]) <= 1 { bb.out(" !") }
+                gotThere = true
+            } else if c == 0 {                      // ICMP_UNREACH_NET, ICMP6_DST_UNREACH_NOROUTE << 8
+                bb.out(" !N")
+                unreachable += 1
+            } else if c == 1 || c == 3 << 8 {       // ICMP_UNREACH_HOST, ICMP6_DST_UNREACH_ADDR << 8
+                bb.out(" !H")
+                unreachable += 1
+            } else if c == 2 {                      // ICMP_UNREACH_PROTOCOL
+                bb.out(" !P")
+                gotThere = true
+            } else if c == ICMP_UNREACH_NEEDFRAG {
+                bb.out(" !F-" + g.pmtu.toStr())
+                unreachable += 1
+            } else if c == 5 || c == 1 << 8 {       // ICMP_UNREACH_SRCFAIL, ICMP6_DST_UNREACH_ADMIN << 8
+                bb.out(" !S")
+                unreachable += 1
+            } else if c == 13 || c == 9 {           // ICMP_UNREACH_FILTER_PROHIB, ICMP_UNREACH_NET_PROHIB (misuse)
+                bb.out(" !A")
+                unreachable += 1
+            } else if c == 10 {                     // ICMP_UNREACH_HOST_PROHIB
+                bb.out(" !C")
+                unreachable += 1
+            } else if c == 14 {                     // ICMP_UNREACH_HOST_PRECEDENCE
+                bb.out(" !V")
+                unreachable += 1
+            } else if c == 15 {                     // ICMP_UNREACH_PRECEDENCE_CUTOFF
+                bb.out(" !C")
+                unreachable += 1
+            } else if c == 6 || c == 7 {            // ICMP_UNREACH_NET_UNKNOWN, ICMP_UNREACH_HOST_UNKNOWN
+                bb.out(" !U")
+                unreachable += 1
+            } else if c == 8 {                      // ICMP_UNREACH_ISOLATED
+                bb.out(" !I")
+                unreachable += 1
+            } else if c == 11 || c == 12 {          // ICMP_UNREACH_TOSNET, ICMP_UNREACH_TOSHOST
+                bb.out(" !T")
+                unreachable += 1
+            } else {
+                bb.out(" !<" + c.toStr() + ">")
+                unreachable += 1
+            }
+        }
+        bb.out("\n")
+        if gotThere || (unreachable > 0 && unreachable >= g.nprobes - 1) { break }
+        ttl += 1
+    }
+    return 0
+}
+
+pub fn main(argv: []str): int { return commonTracerouteMain(0, argv) }
+pub fn traceroute6Main(argv: []str): int { return commonTracerouteMain(OPT_IPV6, argv) }

@@ -1,0 +1,1122 @@
+// sed: stream editor. A port of editors/sed.c (BusyBox defconfig: -i, -r/-E,
+// -n, -e, -f, long options). Strings are C strings in the original: a command
+// or a line stops at its first NUL, and so do the regexes.
+// applet: sed
+
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/sys"
+import "../libbb/xio"
+import "../libbb/xmkstemp"
+import "../libbb/xregcomp"
+
+const NO_EOL_CHAR: int = 1
+const LAST_IS_NUL: int = 2
+
+const OUT_STDOUT: int = -1
+const OUT_INPLACE: int = -2
+
+const SEMICOLON_WHITESPACE: str = "; \n\r\t\x0b"
+
+// Each sed command turns into one of these structures.
+type Cmd = record {
+    begMatch: int          // sed -e '/match/cmd': index in regexes, -1 for none
+    endMatch: int          // sed -e '/match/,/end_match/cmd'
+    subMatch: int          // for 's/sub_match/string/'
+    begLine: int           // 'sed 1p'   0 == apply commands to all lines
+    begLineOrig: int       // copy of the above, needed for -i
+    endLine: int           // 'sed 1,3p' 0 == one line only. -1 = last line ($). -2-N = +N
+    endLineOrig: int
+    swFile: int            // File (sw) command writes to: index in wfiles, -1 for none
+    string: Option[str]    // data string for (saicytb) commands
+    whichMatch: int        // (s) which match to replace (0 for all)
+    invert: bool           // the '!' after the address
+    inMatch: bool          // next line also included in match?
+    subP: bool             // (s) print option
+    swLastChar: int        // last line written by (sw) had no '\n'
+    cmd: byte              // the command char: abcdDgGhHilnNpPqrstwxy:={}
+}
+
+type WFile = record {
+    fname: str
+    of: xio.OutFile
+}
+
+type G = record {
+    // options
+    beQuiet: int
+    regexType: int
+    outname: str
+    holdSpace: str
+    exitcode: int
+    nonstdout: int
+    // list of input files
+    inputs: []str
+    inputIsStdin: []bool
+    currentInputFile: int
+    lastInputFile: int
+    curFp: xio.File
+    hasFp: bool
+    previousRegex: int
+    regexes: []xregcomp.Regex
+    cmds: []Cmd
+    appendList: []str
+    wfiles: []WFile
+    addCmdLine: Option[str]
+    ipf: xio.OutFile
+}
+
+fn at(s: &str, i: int): byte { return if i < len(s) { s[i] } else { byte(0) } }
+fn isDigit(c: byte): bool { return c >= '0' && c <= '9' }
+fn isSpace(c: byte): bool { return c == ' ' || (c >= 9 && c <= 13) }
+
+// strtol(s + i, &end, 10) for what sed needs: the value and the index after the digits.
+fn strtolAt(s: &str, i: int): []int {
+    var j = i
+    var v = 0
+    while j < len(s) && isDigit(s[j]) {
+        if v < 100000000000000000 { v = v * 10 + int(s[j] - '0') }
+        j += 1
+    }
+    return [v, j]
+}
+
+// ---------------------------------------------------------------- parsing
+
+fn sedXfopenW(g: mut &G, fname: &str): int {
+    for i in 0..len(g.wfiles) { if g.wfiles[i].fname == fname { return i } }
+    append(mut &g.wfiles, WFile{fname: fname.clone(), of: xio.xfopenForWrite(fname)})
+    return len(g.wfiles) - 1
+}
+
+// strcpy, replacing "\from" with 'to'. If to is NUL, replacing "\any" with 'any'.
+// n limits what is read from s, but s[i+1] is looked at even for the last
+// character as in C (the NUL, or what follows the limit).
+fn parseEscapes(s: &str, n: int, from: byte, to: byte): str {
+    var d = ""
+    var i = 0
+    while i < n {
+        if s[i] == '\\' {
+            if to == 0 || at(s, i + 1) == from {
+                let v = if to != 0 { to } else { at(s, i + 1) }
+                if v == 0 { return d }
+                i += 2
+                d.addByte(v)
+                continue
+            }
+            i += 1        // skip backslash in s
+            d.addByte('\\')
+            // fall through: copy next char verbatim
+        }
+        let c = at(s, i)
+        i += 1
+        if c == 0 { return d }
+        d.addByte(c)
+    }
+    return d
+}
+
+fn copyParsingEscapes(s: &str, n: int, delim: byte): str {
+    // sed recognizes \n; GNU sed also recognizes \t and \r
+    var cur = parseEscapes(s, n, 'n', '\n')
+    cur = parseEscapes(&cur, len(cur), 't', '\t')
+    cur = parseEscapes(&cur, len(cur), 'r', '\r')
+    if delim != 0 {
+        // we additionally unescape any instances of escaped delimiter.
+        // For example, in 's+9\++X+' the pattern is "9+", not "9\+".
+        cur = parseEscapes(&cur, len(cur), delim, delim)
+    }
+    return cur
+}
+
+// index_of_next_unescaped_regexp_delim: walks left to right through str and
+// returns the index of the next regular expression delimiter (typically a
+// forward slash) not preceded by a backslash. A negative delimiter disables
+// square bracket checking.
+fn indexOfNextUnescapedRegexpDelim(delimiterIn: int, text: &str): int {
+    var delimiter = delimiterIn
+    var bracket = -1
+    var escaped = false
+    if delimiter < 0 {
+        bracket -= 1
+        delimiter = -delimiter
+    }
+    var idx = 0
+    while idx < len(text) {
+        let ch = text[idx]
+        if text[idx] == 0 { break }
+        if bracket >= 0 {
+            if ch == ']' && !(bracket == idx - 1 || (bracket == idx - 2 && text[idx - 1] == '^')) { bracket = -1 }
+        } else if escaped {
+            escaped = false
+        } else if ch == '\\' {
+            escaped = true
+        } else if bracket == -1 && ch == '[' {
+            bracket = idx
+        } else if int(ch) == delimiter {
+            return idx
+        }
+        idx += 1
+    }
+    // if we make it to here, we've hit the end of the string
+    bb.errorMsgAndDie("unmatched '" + strFromBytes(&[byte(delimiter)]) + "'")
+}
+
+// Returns the index of the third delimiter; match and replace are set.
+fn parseRegexDelim(cmdstr: &str, mt: mut &str, replace: mut &str): int {
+    // verify that the 's' or 'y' is followed by something. That something
+    // (typically a 'slash') is now our regexp delimiter...
+    if len(cmdstr) == 0 { bb.errorMsgAndDie("bad format in substitution expression") }
+    let delimiter = cmdstr[0]
+    let rest = cmdstr[1..]
+    // save the match string
+    let idx1 = indexOfNextUnescapedRegexpDelim(int(delimiter), rest)
+    mt = copyParsingEscapes(rest, idx1, delimiter)
+    // save the replacement string
+    let rest2 = rest[idx1 + 1..]
+    let idx = indexOfNextUnescapedRegexpDelim(-int(delimiter), rest2)
+    // GNU sed 4.8: echo 789 | sed 's&8&\&&' - 7&9 ("\&" remained "\&")
+    //              echo 789 | sed 's1\(8\)1\1\11' - 7119 ("\1\1" become "11")
+    replace = copyParsingEscapes(rest2, idx, if delimiter != '&' { delimiter } else { byte(0) })
+    return 1 + idx1 + 1 + idx
+}
+
+fn newCmd(): Cmd {
+    return Cmd{begMatch: -1, endMatch: -1, subMatch: -1, begLine: 0, begLineOrig: 0, endLine: 0, endLineOrig: 0,
+               swFile: -1, string: None, whichMatch: 0, invert: false, inMatch: false, subP: false,
+               swLastChar: 0, cmd: 0}
+}
+
+// get_address: returns the index just past where the address ends.
+fn getAddress(g: mut &G, s: &str, linenum: mut &int, regex: mut &int): int {
+    var pos = 0
+    if isDigit(at(s, 0)) {
+        let r = strtolAt(s, 0)
+        linenum = r[0]
+        pos = r[1]
+    } else if at(s, 0) == '$' {
+        linenum = -1
+        pos += 1
+    } else if at(s, 0) == '/' || at(s, 0) == '\\' {
+        var delimiter = byte('/')
+        if s[0] == '\\' {
+            pos += 1
+            delimiter = at(s, pos)
+        }
+        pos += 1
+        let next = indexOfNextUnescapedRegexpDelim(int(delimiter), s[pos..])
+        if next != 0 {
+            let temp = copyParsingEscapes(s[pos..], next, 0)
+            append(mut &g.regexes, xregcomp.xregcomp(&temp, g.regexType))
+            g.previousRegex = len(g.regexes) - 1
+            regex = g.previousRegex
+        } else {
+            regex = g.previousRegex
+            if g.previousRegex < 0 { bb.errorMsgAndDie("no previous regexp") }
+        }
+        // Move position to next character after last delimiter
+        pos += next + 1
+    }
+    return pos
+}
+
+// Grab a filename. Whitespace at start is skipped, then goes to EOL.
+// Returns the index after it (relative to s) and sets retval.
+fn parseFileCmd(s: &str, retval: mut &str): int {
+    var start = 0
+    while start < len(s) && isSpace(s[start]) { start += 1 }
+    var eol = start
+    while eol < len(s) && s[eol] != '\n' { eol += 1 }
+    if eol == start { bb.errorMsgAndDie("empty filename") }
+    if eol < len(s) {
+        // If lines glued together, put backslash back.
+        retval = s[start..eol].clone()
+        retval.addByte('\\')
+    } else {
+        retval = s[start..].clone()
+    }
+    return eol
+}
+
+fn parseSubstCmd(g: mut &G, c: mut &Cmd, substr: &str): int {
+    var cflags = g.regexType
+    var mt = ""
+    var repl = ""
+    var idx = parseRegexDelim(substr, mut &mt, mut &repl)
+    c.string = Some(repl)
+    // A substitution command should look something like this:
+    //    s/match/replace/ #giIpw
+    //    ||     |        |||
+    //    mandatory       optional
+    c.whichMatch = 1
+    idx += 1
+    while idx < len(substr) && substr[idx] != 0 {
+        // Parse match number
+        if isDigit(substr[idx]) {
+            if at(mt, 0) != '^' {
+                // Match 0 treated as all, multiple matches we take the last one.
+                let r = strtolAt(substr, idx)
+                c.whichMatch = r[0]
+                idx = r[1] - 1
+            }
+            idx += 1
+            continue
+        }
+        // Skip spaces
+        if isSpace(substr[idx]) {
+            idx += 1
+            continue
+        }
+        let f = substr[idx]
+        if f == 'g' {
+            c.whichMatch = 0          // Replace all occurrences
+        } else if f == 'p' {
+            c.subP = true             // Print pattern space
+        } else if f == 'w' {          // Write to file
+            var fname = ""
+            idx += parseFileCmd(substr[idx + 1..], mut &fname) + 1
+            c.swFile = sedXfopenW(g, &fname)
+            c.swLastChar = int('\n')
+            // parse_file_cmd returned eol - start-of-arg; the C code does idx += that
+            // value, with idx at the 'w'; we advanced one extra to keep idx after the arg
+            idx -= 1
+        } else if f == 'i' || f == 'I' {
+            cflags = cflags | xregcomp.REG_ICASE        // Ignore case (gnu extension)
+        } else if f == '#' {          // Comment
+            idx = len(substr)
+            break
+        } else if f == ';' || f == '}' {   // End of command
+            break
+        } else {
+            bb.errorMsgAndDie("bad option in substitution expression")
+        }
+        idx += 1
+    }
+    // compile the match string into a regex
+    if len(mt) > 0 && mt[0] != 0 {
+        // If match is empty, we use last regex used at runtime
+        append(mut &g.regexes, xregcomp.xregcomp(&mt, cflags))
+        c.subMatch = len(g.regexes) - 1
+    }
+    return idx
+}
+
+// Process the command's arguments; returns the index in cmdstr past them.
+fn parseCmdArgs(g: mut &G, c: mut &Cmd, cmdstr: &str): int {
+    let cmdLetters = "saicrw:btTydDgGhHlnNpPqx={}"
+    var idx = 0
+    while idx < len(cmdLetters) && cmdLetters[idx] != c.cmd { idx += 1 }
+    var p = 0
+    if idx == 0 {                    // handle (s)ubstitution command
+        p += parseSubstCmd(g, c, cmdstr)
+    } else if idx <= 3 {             // handle edit cmds: (a)ppend, (i)nsert, and (c)hange
+        if idx < 3 {                 // a,i
+            if c.endLine != 0 || c.endMatch >= 0 {
+                bb.errorMsgAndDie("command '" + strFromBytes(&[c.cmd]) + "' uses only one address")
+            }
+        }
+        while true {
+            let ch = at(cmdstr, p)
+            if ch == '\n' || ch == '\\' {
+                p += 1
+                break
+            }
+            if !isSpace(ch) || p >= len(cmdstr) { break }
+            p += 1
+        }
+        let n = len(cmdstr) - p
+        var text = copyParsingEscapes(cmdstr[p..], n, 0)
+        p += n
+        // "\anychar" -> "anychar"
+        text = parseEscapes(&text, len(text), 0, 0)
+        c.string = Some(text)
+    } else if idx <= 5 {             // handle file cmds: (r)ead, (w)rite
+        if idx < 5 {                 // r
+            if c.endLine != 0 || c.endMatch >= 0 {
+                bb.errorMsgAndDie("command '" + strFromBytes(&[c.cmd]) + "' uses only one address")
+            }
+        }
+        var fname = ""
+        p += parseFileCmd(cmdstr, mut &fname)
+        if c.cmd == 'w' {
+            c.swFile = sedXfopenW(g, &fname)
+            c.swLastChar = int('\n')
+        }
+        c.string = Some(fname)
+    } else if idx <= 9 {             // handle branch commands :,b,t,T
+        while p < len(cmdstr) && isSpace(cmdstr[p]) { p += 1 }
+        var length = 0
+        while p + length < len(cmdstr) && !hasChar(SEMICOLON_WHITESPACE, cmdstr[p + length]) { length += 1 }
+        if length > 0 {
+            c.string = Some(cmdstr[p..p + length].clone())
+            p += length
+        }
+    } else if idx == 10 {            // translation command
+        var mt = ""
+        var repl = ""
+        let delim = cmdstr[0]
+        p += parseRegexDelim(cmdstr, mut &mt, mut &repl) + 1
+        // \n already parsed, but \delimiter needs unescaping.
+        mt = parseEscapes(&mt, len(mt), delim, delim)
+        repl = parseEscapes(&repl, len(repl), delim, delim)
+        var pairs = ""
+        var i = 0
+        while i < len(mt) && i < len(repl) {
+            pairs.addByte(mt[i])
+            pairs.addByte(repl[i])
+            i += 1
+        }
+        c.string = Some(pairs)
+    } else if idx >= len(cmdLetters) {
+        // if it wasn't a single-letter command that takes no arguments then it
+        // must be an invalid command.
+        bb.errorMsgAndDie("unsupported command " + strFromBytes(&[c.cmd]))
+    }
+    // give back whatever's left over
+    return p
+}
+
+fn cmdString(g: &G, ci: int): str {
+    match &g.cmds[ci].string {
+        Some(t) { return t.clone() }
+        None { return "" }
+    }
+}
+
+fn hasChar(s: &str, c: byte): bool {
+    for b in s.bytes() { if b == c { return true } }
+    return false
+}
+
+// Parse address+command sets, skipping comment lines.
+fn addCmd(g: mut &G, cmdIn: &str) {
+    var whole = cmdIn.clone()
+    // Append this line to any unfinished line from last time.
+    match &g.addCmdLine {
+        Some(l) { whole = l + "\n" + cmdIn }
+        None {}
+    }
+    // C strings: the command stops at its first NUL
+    var cl = 0
+    while cl < len(whole) && whole[cl] != 0 { cl += 1 }
+    var cmdstr: &str = whole[0..cl]
+    // If this line ends with unescaped backslash, request next line.
+    let length = len(cmdstr)
+    var n = length
+    while n > 0 && cmdstr[n - 1] == '\\' { n -= 1 }
+    if (length - n) & 1 == 1 {       // if odd number of trailing backslashes
+        g.addCmdLine = Some(cmdstr[0..length - 1].clone())    // the trailing backslash is dropped
+        return
+    }
+    // Loop parsing all commands in this line.
+    var pos = 0
+    while pos < len(cmdstr) {
+        // Skip leading whitespace and semicolons
+        while pos < len(cmdstr) && hasChar(SEMICOLON_WHITESPACE, cmdstr[pos]) { pos += 1 }
+        // If no more commands, exit.
+        if pos >= len(cmdstr) { break }
+        // if this is a comment, jump past it and keep going
+        if cmdstr[pos] == '#' {
+            // "#n" is the same as using -n on the command line
+            if at(cmdstr, pos + 1) == 'n' { g.beQuiet += 1 }
+            var e = pos
+            while e < len(cmdstr) && cmdstr[e] != '\n' && cmdstr[e] != '\r' { e += 1 }
+            if e >= len(cmdstr) { break }
+            pos = e
+            continue
+        }
+        // parse the command; format is: [addr][,addr][!]cmd
+        //                               |----||-----||-|
+        //                               part1 part2  part3
+        var c = newCmd()
+        // first part (if present) is an address: either a '$', a number or a /regex/
+        let rest0 = cmdstr[pos..]
+        pos += getAddress(g, rest0, mut &c.begLine, mut &c.begMatch)
+        c.begLineOrig = c.begLine
+        // second part (if present) will begin with a comma
+        if at(cmdstr, pos) == ',' {
+            pos += 1
+            var idx = 0
+            if at(cmdstr, pos) == '+' && isDigit(at(cmdstr, pos + 1)) {
+                // sed.sourceforge.net/sedfaq3.html#s3.3: <address2> may also be
+                // a notation of the form +num, indicating the next num lines
+                // after <address1> is matched.
+                let r = strtolAt(cmdstr, pos + 1)
+                idx = r[0]
+                c.endLine = -2 - idx
+                pos = r[1]
+                idx = 0
+            } else {
+                let k = getAddress(g, cmdstr[pos..], mut &c.endLine, mut &c.endMatch)
+                pos += k
+                idx = k - 1          // if 0, trigger error check below
+            }
+            if idx < 0 { bb.errorMsgAndDie("no address after comma") }
+            c.endLineOrig = c.endLine
+        }
+        // skip whitespace before the command
+        while pos < len(cmdstr) && isSpace(cmdstr[pos]) { pos += 1 }
+        // Check for inversion flag
+        if at(cmdstr, pos) == '!' {
+            c.invert = true
+            pos += 1
+            // skip whitespace before the command
+            while pos < len(cmdstr) && isSpace(cmdstr[pos]) { pos += 1 }
+        }
+        // last part (mandatory) will be a command
+        if pos >= len(cmdstr) { bb.errorMsgAndDie("missing command") }
+        c.cmd = cmdstr[pos]
+        pos += 1
+        pos += parseCmdArgs(g, mut &c, cmdstr[pos..])
+        // cmdstr now points past args. GNU sed requires a separator, if there
+        // are more commands, else it complains "char N: extra characters after
+        // command". Example: "sed 'p;d'". We also allow "sed 'pd'".
+        append(mut &g.cmds, c)
+    }
+    // If we glued multiple lines together, free the memory.
+    g.addCmdLine = None
+}
+
+// It is possible to have a command line argument with embedded newlines. This
+// counts as multiple command lines. However, newline can be escaped:
+// 's/e/z\<newline>z/'. add_cmd() handles this.
+fn addCmdBlock(g: mut &G, cmdstr: &str) {
+    var start = 0
+    var i = 0
+    while true {
+        if i >= len(cmdstr) || cmdstr[i] == '\n' {
+            addCmd(g, cmdstr[start..i])
+            if i >= len(cmdstr) { break }
+            start = i + 1
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------- output
+
+fn emit(g: mut &G, which: int, s: &str) {
+    if which == OUT_STDOUT {
+        bb.out(s)
+    } else if which == OUT_INPLACE {
+        g.ipf.write(s)
+    } else {
+        g.wfiles[which].of.write(s)
+    }
+}
+
+// The tricks with NO_EOL_CHAR and last_puts_char are there to emulate gnu sed.
+// which: the output (OUT_STDOUT, OUT_INPLACE or an index in wfiles).
+fn putsMaybeNewline(g: mut &G, s: &str, which: int, lastPutsChar: mut &int, lastGetsChar: int) {
+    var lpc: int = lastPutsChar
+    var o = ""
+    // Need to insert a '\n' between two files because first file's last line
+    // wasn't terminated?
+    if lpc != int('\n') && lpc != 0 {
+        o.addByte('\n')
+        lpc = int('\n')
+    }
+    o += s
+    // 'x' - just something which is not '\n', '\0' or NO_EOL_CHAR
+    if len(s) > 0 && s[0] != 0 { lpc = int('x') }
+    if lastGetsChar == LAST_IS_NUL {
+        // had trailing '\0' and it was last char of file?
+        o.addByte(0)
+        lpc = int('x')
+    } else if lastGetsChar != NO_EOL_CHAR {
+        // had trailing '\n' or '\0'?
+        o.addByte(byte(lastGetsChar))
+        lpc = lastGetsChar
+    }
+    emit(g, which, &o)
+    lastPutsChar = lpc
+}
+
+fn flushAppend(g: mut &G, lastPutsChar: mut &int) {
+    // Output appended lines. Append command does not respect
+    // "nonterminated-ness" of last line. Therefore we do not propagate
+    // "last_gets_char" here, pass '\n' instead:
+    let items = replace(mut &g.appendList, [])
+    for data in &items { putsMaybeNewline(g, data, g.nonstdout, lastPutsChar, int('\n')) }
+}
+
+// Get next line of input from the input file list, flushing append buffer and
+// noting if we ran out of files without a newline on the last line we read.
+// Returns the line and in getsChar the terminator.
+fn getNextLine(g: mut &G, getsChar: mut &int, lastPutsChar: mut &int): Option[str] {
+    var temp: Option[str] = None
+    flushAppend(g, lastPutsChar)
+    // will be returned if last line in the file doesn't end with either '\n' or '\0'
+    var gc = NO_EOL_CHAR
+    while g.currentInputFile <= g.lastInputFile {
+        if !g.hasFp {
+            let k = g.currentInputFile
+            if g.inputIsStdin[k] {
+                g.curFp = xio.stdinFile()
+            } else {
+                let fo = xio.fopenOrWarn(&g.inputs[k])
+                if fo.isNone() {
+                    g.exitcode = 1
+                    g.currentInputFile += 1
+                    continue
+                }
+                g.curFp = fo.unwrap()
+            }
+            g.hasFp = true
+        }
+        // Read line up to a newline or NUL byte, inclusive
+        let got = g.curFp.getChunk()
+        if got.isSome() {
+            var t = got.unwrap()
+            let c = t[len(t) - 1]
+            if c == '\n' || c == 0 {
+                t = t[0..len(t) - 1].clone()
+                gc = int(c)
+                if c == 0 {
+                    let ch = g.curFp.getc()
+                    if ch >= 0 { g.curFp.ungetc(ch) } else { gc = LAST_IS_NUL }
+                }
+            }
+            // else we put NO_EOL_CHAR into *gets_char
+            temp = Some(t)
+            break
+        }
+        // Close this file and advance to next one
+        g.curFp.close()
+        g.hasFp = false
+        g.currentInputFile += 1
+    }
+    getsChar = gc
+    return temp
+}
+
+// ---------------------------------------------------------------- the s command
+
+fn doSubstWBackrefs(line: &str, base: int, m: &[xregcomp.Match], repl: &str, out: mut &str) {
+    var i = 0
+    // go through the replacement string
+    while i < len(repl) && repl[i] != 0 {
+        // if we find a backreference (\1, \2, etc.) print the backref'ed text
+        if repl[i] == '\\' {
+            i += 1
+            let ch = at(repl, i)
+            if ch >= '0' && ch <= '9' {
+                // print out the text held in regmatch[backref]
+                let b = int(ch - '0')
+                if m[b].so != -1 { out += line[base + m[b].so..base + m[b].eo] }
+                i += 1
+                continue
+            }
+            // if we find a backslash escaped character, print the character
+            out.addByte(ch)
+            i += 1
+            continue
+        }
+        // if we find an unescaped '&' print out the whole matched text.
+        if repl[i] == '&' {
+            out += line[base + m[0].so..base + m[0].eo]
+            i += 1
+            continue
+        }
+        // Otherwise just output the character.
+        out.addByte(repl[i])
+        i += 1
+    }
+}
+
+fn regexec10(g: &G, ri: int, s: &str, eflags: int): Option[[]xregcomp.Match] {
+    return g.regexes[ri].exec(s, 10, eflags)
+}
+
+// do_subst_command: true if something was substituted.
+fn doSubstCommand(g: mut &G, subMatch: int, whichMatch: int, repl: &str, linep: mut &str): bool {
+    var matchCount = 0
+    var altered = false
+    var prevMatchEmpty = true
+    var triedAtEol = false
+    var currentRegex = subMatch
+    // Handle empty regex.
+    if currentRegex < 0 {
+        currentRegex = g.previousRegex
+        if currentRegex < 0 { bb.errorMsgAndDie("no previous regexp") }
+    }
+    g.previousRegex = currentRegex
+    let line: &str = linep
+    // Find the first match
+    let first = regexec10(g, currentRegex, line, 0)
+    if first.isNone() { return false }
+    var m = first.unwrap()
+    var out = ""
+    var base = 0
+    // Now loop through, substituting for matches
+    while true {
+        let start = m[0].so
+        var end = m[0].eo
+        matchCount += 1
+        var skip = false
+        // If we aren't interested in this match, output old line to end of
+        // match and continue
+        if whichMatch != 0 && whichMatch != matchCount {
+            out += line[base..base + end]
+            base += end
+            // Null match? Print one more char
+            if start == end && base < len(line) {
+                out.addByte(line[base])
+                base += 1
+            }
+            skip = true
+        }
+        if !skip {
+            // Print everything before the match
+            out += line[base..base + start]
+            // Then print the substitution string, unless we just matched
+            // empty string after non-empty one. Example: string "cccd",
+            // pattern "c*", repl "R": result is "RdR", not "RRdR": first match
+            // "ccc", second is "" before "d", third is "" after "d". Second
+            // match is NOT replaced!
+            if prevMatchEmpty || start != 0 || start != end {
+                doSubstWBackrefs(line, base, &m, repl, mut &out)
+                // Flag that something has changed
+                altered = true
+            }
+            // If matched string is empty (f.e. "c*" pattern), copy verbatim
+            // one char after it before attempting more matches
+            prevMatchEmpty = start == end
+            if prevMatchEmpty {
+                if base + end >= len(line) {
+                    triedAtEol = true
+                } else {
+                    out.addByte(line[base + end])
+                    end += 1
+                }
+            }
+            // Advance past the match
+            base += end
+            // if we're not doing this globally, get out now
+            if whichMatch != 0 { break }
+        }
+        // Exit if we are at EOL and already tried matching at it
+        if base >= len(line) {
+            if triedAtEol { break }
+            triedAtEol = true
+        }
+        let nx = regexec10(g, currentRegex, line[base..], xregcomp.REG_NOTBOL)
+        if nx.isNone() { break }
+        m = nx.unwrap()
+    }
+    // Copy rest of string into output pipeline
+    out += line[base..]
+    linep = out
+    return altered
+}
+
+// Set command pointer to point to this label. (Does not handle null label.)
+fn branchTo(g: &G, label: &str): int {
+    for i in 0..len(g.cmds) {
+        if g.cmds[i].cmd == ':' {
+            match &g.cmds[i].string {
+                Some(s) { if s == label { return i } }
+                None {}
+            }
+        }
+    }
+    bb.errorMsgAndDie("can't find label for jump to '" + label + "'")
+}
+
+fn begMatch(g: mut &G, ci: int, ps: &str): bool {
+    let bm = g.cmds[ci].begMatch
+    if bm < 0 { return false }
+    let r = g.regexes[bm].matches(ps, 0)
+    if r { g.previousRegex = bm }
+    return r
+}
+
+// ---------------------------------------------------------------- processing
+
+// Process all the lines in all the files.
+fn processFiles(g: mut &G) {
+    var linenum = 0
+    var lastPutsChar = int('\n')
+    var lastGetsChar = 0
+    var nextGetsChar = 0
+    // Prime the pump
+    var nextLine = getNextLine(g, mut &nextGetsChar, mut &lastPutsChar)
+    // Go through every line in each file
+    while true {                                  // again
+        var substituted = false
+        // Advance to next line. Stop if out of lines.
+        if nextLine.isNone() { return }
+        var ps = nextLine.unwrap()
+        nextLine = None
+        lastGetsChar = nextGetsChar
+        // Read one line in advance so we can act on the last line, the '$' address
+        nextLine = getNextLine(g, mut &nextGetsChar, mut &lastPutsChar)
+        linenum += 1
+        // For every line, go through all the commands
+        var disposition = 0       // 0: discard_commands (print), 1: discard_line
+        var restart = true
+        while restart {
+            restart = false
+            var ci = 0
+            while ci < len(g.cmds) {
+                let oldMatched = g.cmds[ci].inMatch
+                if !oldMatched { g.cmds[ci].endLine = g.cmds[ci].endLineOrig }
+                let hasEnd = g.cmds[ci].endLine != 0 || g.cmds[ci].endMatch >= 0
+                // Determine if this command matches this line:
+                // Are we continuing a previous multi-line match?
+                var im = g.cmds[ci].inMatch
+                if !im {
+                    // Or is no range necessary?
+                    if g.cmds[ci].begLine == 0 && g.cmds[ci].endLine == 0 && g.cmds[ci].begMatch < 0 &&
+                       g.cmds[ci].endMatch < 0 {
+                        im = true
+                    // Or did we match the start of a numerical range?
+                    } else if g.cmds[ci].begLine > 0 &&
+                              (if hasEnd { g.cmds[ci].begLine <= linenum } else { g.cmds[ci].begLine == linenum }) {
+                        // note: even if end is numeric and is < linenum too, GNU
+                        // sed matches! We match too, therefore we don't check
+                        // here that linenum <= end.
+                        im = true
+                    // Or does this line match our begin address regex?
+                    } else if begMatch(g, ci, &ps) {
+                        im = true
+                    // Or did we match last line of input?
+                    } else if g.cmds[ci].begLine == -1 && nextLine.isNone() {
+                        im = true
+                    }
+                }
+                g.cmds[ci].inMatch = im
+                // Snapshot the value
+                let matched = im
+                // Is this line the end of the current match?
+                if matched {
+                    if g.cmds[ci].endLine <= -2 {
+                        // address2 is +N, i.e. N lines from beg_line
+                        g.cmds[ci].endLine = linenum + (-g.cmds[ci].endLine - 2)
+                    }
+                    // once matched, "n,xxx" range is dead, disabling it
+                    if g.cmds[ci].begLine > 0 { g.cmds[ci].begLine = -2 }
+                    var ended = false
+                    // has the ending line come, or is this a single address command?
+                    if g.cmds[ci].endLine != 0 {
+                        if g.cmds[ci].endLine == -1 { ended = nextLine.isNone() } else { ended = g.cmds[ci].endLine <= linenum }
+                    } else {
+                        ended = g.cmds[ci].endMatch < 0
+                    }
+                    // or does this line matches our last address regex
+                    if !ended && g.cmds[ci].endMatch >= 0 && oldMatched {
+                        if g.regexes[g.cmds[ci].endMatch].matches(&ps, 0) { ended = true }
+                    }
+                    g.cmds[ci].inMatch = !ended
+                }
+                let ccmd = g.cmds[ci].cmd
+                // Skip blocks of commands we didn't match
+                if ccmd == '{' {
+                    if if g.cmds[ci].invert { matched } else { !matched } {
+                        var nest = 0
+                        while true {
+                            if g.cmds[ci].cmd == '{' { nest += 1 }
+                            if g.cmds[ci].cmd == '}' {
+                                nest -= 1
+                                if nest == 0 { break }
+                            }
+                            ci += 1
+                            if ci >= len(g.cmds) { bb.errorMsgAndDie("unterminated {") }
+                        }
+                    }
+                    ci += 1
+                    continue
+                }
+                // Okay, so did this line match?
+                if if g.cmds[ci].invert { matched } else { !matched } {
+                    ci += 1
+                    continue
+                }
+                // Update last used regex in case a blank substitute BRE is found
+                if g.cmds[ci].begMatch >= 0 { g.previousRegex = g.cmds[ci].begMatch }
+                // actual sedding
+                var stop = false
+                if ccmd == '=' {                   // Print line number
+                    emit(g, g.nonstdout, linenum.toStr() + "\n")
+                } else if ccmd == 'P' || ccmd == 'p' {
+                    var done = false
+                    if ccmd == 'P' {
+                        // Write the current pattern space up to the first newline
+                        var nl = -1
+                        for k in 0..len(ps) { if nl < 0 && ps[k] == '\n' { nl = k } }
+                        if nl >= 0 {
+                            putsMaybeNewline(g, ps[0..nl], g.nonstdout, mut &lastPutsChar, int('\n'))
+                            done = true
+                        }
+                    }
+                    // Write the current pattern space to output. NB: we print
+                    // this _before_ the last line (of current file) is printed.
+                    // Even if that line is nonterminated, we print '\n' here
+                    // (gnu sed does the same)
+                    if !done { putsMaybeNewline(g, &ps, g.nonstdout, mut &lastPutsChar, int('\n')) }
+                } else if ccmd == 'D' || ccmd == 'd' {
+                    var nl = -1
+                    if ccmd == 'D' { for k in 0..len(ps) { if nl < 0 && ps[k] == '\n' { nl = k } } }
+                    if nl >= 0 {
+                        // Delete up through first newline
+                        ps = ps[nl + 1..].clone()
+                        restart = true
+                    } else {
+                        disposition = 1            // discard this line
+                    }
+                    stop = true
+                } else if ccmd == 's' {            // Substitute with regex
+                    let sm = g.cmds[ci].subMatch
+                    let wm = g.cmds[ci].whichMatch
+                    let rp = cmdString(g, ci)
+                    if doSubstCommand(g, sm, wm, &rp, mut &ps) {
+                        substituted = true
+                        // handle p option
+                        if g.cmds[ci].subP { putsMaybeNewline(g, &ps, g.nonstdout, mut &lastPutsChar, lastGetsChar) }
+                        // handle w option
+                        if g.cmds[ci].swFile >= 0 {
+                            var lc = g.cmds[ci].swLastChar
+                            putsMaybeNewline(g, &ps, g.cmds[ci].swFile, mut &lc, lastGetsChar)
+                            g.cmds[ci].swLastChar = lc
+                        }
+                    }
+                } else if ccmd == 'a' {            // Append line to linked list to be printed later
+                    append(mut &g.appendList, cmdString(g, ci))
+                } else if ccmd == 'i' {            // Insert text before this line
+                    putsMaybeNewline(g, &cmdString(g, ci), g.nonstdout, mut &lastPutsChar, int('\n'))
+                } else if ccmd == 'c' {            // Cut and paste text (replace)
+                    // Only triggers on last line of a matching range.
+                    if !g.cmds[ci].inMatch {
+                        putsMaybeNewline(g, &cmdString(g, ci), g.nonstdout, mut &lastPutsChar, int('\n'))
+                    }
+                    disposition = 1
+                    stop = true
+                } else if ccmd == 'r' {            // Read file, append contents to output
+                    match xio.fopenForRead(&cmdString(g, ci)) {
+                        Some(f) {
+                            var rf = f
+                            while true {
+                                let l = rf.fgetline()
+                                if l.isNone() { break }
+                                append(mut &g.appendList, l.unwrap())
+                            }
+                            rf.close()
+                        }
+                        None {}
+                    }
+                } else if ccmd == 'w' {            // Write pattern space to file.
+                    var lc = g.cmds[ci].swLastChar
+                    putsMaybeNewline(g, &ps, g.cmds[ci].swFile, mut &lc, lastGetsChar)
+                    g.cmds[ci].swLastChar = lc
+                } else if ccmd == 'n' {            // Read next line from input
+                    if g.beQuiet == 0 { putsMaybeNewline(g, &ps, g.nonstdout, mut &lastPutsChar, lastGetsChar) }
+                    if nextLine.isNone() {
+                        // If no next line, jump to end of script and exit.
+                        disposition = 1
+                        stop = true
+                    } else {
+                        ps = nextLine.unwrap()
+                        lastGetsChar = nextGetsChar
+                        nextLine = getNextLine(g, mut &nextGetsChar, mut &lastPutsChar)
+                        substituted = false
+                        linenum += 1
+                    }
+                } else if ccmd == 'q' {            // Quit. End of script, end of input.
+                    nextLine = None
+                    disposition = 0
+                    stop = true
+                } else if ccmd == 'N' {            // Append the next line to the current line
+                    // If no next line, jump to end of script and exit. GNU sed
+                    // prints pattern space before exiting unless of course the
+                    // -n command switch has been specified.
+                    if nextLine.isNone() {
+                        disposition = 0
+                        stop = true
+                    } else {
+                        // Append next_line, read new next_line.
+                        ps += "\n"
+                        ps += nextLine.unwrap()
+                        lastGetsChar = nextGetsChar
+                        nextLine = getNextLine(g, mut &nextGetsChar, mut &lastPutsChar)
+                        linenum += 1
+                    }
+                } else if ccmd == 't' || ccmd == 'T' || ccmd == 'b' {
+                    var branch = true
+                    if ccmd == 't' {                // Test/branch if substitution occurred
+                        if !substituted { branch = false } else { substituted = false }
+                    } else if ccmd == 'T' {         // Test/branch if substitution didn't occur
+                        if substituted { branch = false }
+                    }
+                    if branch {                     // Branch to label
+                        match &g.cmds[ci].string {
+                            Some(lab) { ci = branchTo(g, lab) }
+                            None {
+                                disposition = 0
+                                stop = true
+                            }
+                        }
+                    }
+                } else if ccmd == 'y' {             // Transliterate characters
+                    let tr = cmdString(g, ci)
+                    var o = ""
+                    for ch in ps.bytes() {
+                        var r = ch
+                        var j = 0
+                        while j + 1 < len(tr) {
+                            if ch == tr[j] {
+                                r = tr[j + 1]
+                                break
+                            }
+                            j += 2
+                        }
+                        o.addByte(r)
+                    }
+                    ps = o
+                } else if ccmd == 'g' {             // Replace pattern space with hold space
+                    ps = g.holdSpace.clone()
+                } else if ccmd == 'G' {             // Append newline and hold space to pattern space
+                    ps += "\n"
+                    ps += g.holdSpace
+                    lastGetsChar = int('\n')
+                } else if ccmd == 'h' {             // Replace hold space with pattern space
+                    g.holdSpace = ps.clone()
+                } else if ccmd == 'H' {             // Append newline and pattern space to hold space
+                    g.holdSpace += "\n"
+                    g.holdSpace += ps
+                } else if ccmd == 'x' {             // Exchange hold and pattern space
+                    let tmp = ps.clone()
+                    ps = g.holdSpace.clone()
+                    lastGetsChar = int('\n')
+                    g.holdSpace = tmp
+                }
+                if stop { break }
+                ci += 1
+            }
+        }
+        // Exit point from sedding...
+        if disposition == 0 {
+            // we will print the line unless we were told to be quiet ('-n') or
+            // if the line was suppressed (ala 'd'elete)
+            if g.beQuiet == 0 { putsMaybeNewline(g, &ps, g.nonstdout, mut &lastPutsChar, lastGetsChar) }
+        }
+        // Delete and such jump here.
+        flushAppend(g, mut &lastPutsChar)
+    }
+}
+
+fn closeWfiles(g: mut &G) {
+    // exit() flushes the stdio streams newest first
+    var i = len(g.wfiles)
+    while i > 0 {
+        i -= 1
+        g.wfiles[i].of.close()
+    }
+}
+
+pub fn main(argv: []str): int {
+    var g = G{beQuiet: 0, regexType: 0, outname: "", holdSpace: "", exitcode: 0, nonstdout: OUT_STDOUT,
+              inputs: [], inputIsStdin: [], currentInputFile: 0, lastInputFile: 0, curFp: xio.fdopen(-1), hasFp: false,
+              previousRegex: -1, regexes: [], cmds: [], appendList: [], wfiles: [], addCmdLine: None, ipf: xio.outFd(-1)}
+    // Lie to autoconf when it starts asking stupid questions.
+    if len(argv) > 1 && argv[1] == "--version" {
+        bb.out("This is not GNU sed version 4.0\n")
+        return 0
+    }
+    let sedLongopts = "in-place\0\x02i" + "regexp-extended\0\x00r" + "quiet\0\x00n" + "silent\0\x00n" +
+                      "expression\0\x01e" + "file\0\x01f"
+    let o = getopt.getopt32long(&argv, "^i::rEne:*f:*\0nn", sedLongopts)
+    let opt = o.flags
+    g.beQuiet = o.count('n')
+    let optI: &str = o.arg('i')
+    let inPlace = opt & 1 != 0
+    if opt & (2 | 4) != 0 { g.regexType = g.regexType | xregcomp.REG_EXTENDED }   // -r or -E
+    for e in o.list('e') { addCmdBlock(mut &g, e) }
+    for f in o.list('f') {
+        var cmdfile = xio.xfopenStdin(f)
+        while true {
+            let l = cmdfile.fgetline()
+            if l.isNone() { break }
+            addCmd(mut &g, &l.unwrap())
+        }
+        cmdfile.closeIfNotStdin()
+    }
+    var files: []str = []
+    for a in &o.argv { append(mut &files, a.clone()) }
+    // if we didn't get a pattern from -e or -f, use argv[0]
+    if opt & 0x30 == 0 {
+        if len(files) == 0 { bb.showUsage() }
+        let first = files[0].clone()
+        var rest: []str = []
+        for k in 1..len(files) { append(mut &rest, files[k].clone()) }
+        files = rest
+        addCmdBlock(mut &g, &first)
+    }
+    // Flush any unfinished commands.
+    addCmd(mut &g, "")
+
+    // By default, we write to stdout
+    g.nonstdout = OUT_STDOUT
+    // argv[0..(argc-1)] should be names of file to process. If no files were
+    // specified or '-' was specified, take input from stdin. Otherwise, we
+    // process all the files specified.
+    if len(files) == 0 {
+        if inPlace { bb.errorMsgAndDie("-i requires an argument") }
+        g.inputs = ["standard input"]
+        g.inputIsStdin = [true]
+    } else {
+        g.inputs = []
+        for f in &files { append(mut &g.inputs, f.clone()) }
+        g.inputIsStdin = array(len(files), false)
+        for k in 0..len(files) {
+            if k > 0 { g.lastInputFile += 1 }
+            if !inPlace {
+                if files[k] == "-" {
+                    g.inputIsStdin[k] = true
+                    processFiles(mut &g)
+                }
+                continue
+            }
+            // -i: process each FILE separately:
+            let sto = sys.stat(&files[k])
+            if sto.isNone() {
+                bb.perrorMsg(&files[k])
+                g.exitcode = 1
+                g.currentInputFile += 1
+                continue
+            }
+            let st = sto.unwrap()
+            var outname = files[k] + "XXXXXX"
+            let fd = xmkstemp.xmkstemp(mut &outname)
+            bb.setDieUnlink(&outname)
+            g.ipf = xio.outFd(fd)
+            g.nonstdout = OUT_INPLACE
+            // Set permissions/owner of output file
+            sys.fchmod(fd, st.mode)
+            sys.fchown(fd, st.uid, st.gid)
+            processFiles(mut &g)
+            if !g.ipf.close() {
+                bb.setRetval(4)      // It's what gnu sed exits with...
+                bb.errorMsgAndDie(bb.MSG_WRITE_ERROR)
+            }
+            g.nonstdout = OUT_STDOUT
+            if len(optI) > 0 {
+                let backupname = files[k] + optI
+                if sys.rename(&files[k], &backupname) != 0 {
+                    bb.perrorMsgAndDie("can't move '" + files[k] + "' to '" + backupname + "'")
+                }
+            }
+            if sys.rename(&outname, &files[k]) != 0 {
+                bb.perrorMsgAndDie("can't move '" + outname + "' to '" + files[k] + "'")
+            }
+            bb.setDieUnlink("")
+            // Fix disabled range matches and mangled ",+N" ranges
+            for ci in 0..len(g.cmds) {
+                g.cmds[ci].begLine = g.cmds[ci].begLineOrig
+                g.cmds[ci].endLine = g.cmds[ci].endLineOrig
+            }
+        }
+    }
+    processFiles(mut &g)
+    closeWfiles(mut &g)
+    return g.exitcode
+}

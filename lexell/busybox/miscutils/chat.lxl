@@ -1,0 +1,346 @@
+// chat: a modem chat script runner (miscutils/chat.c, with NOFAIL, IMPLICIT_CR, SWALLOW_OPTS,
+// SEND_ESCAPES, VAR_ABORT_LEN, CLR_ABORT).
+//
+// The C code traps SIGHUP, SIGINT, SIGTERM and SIGPIPE to record an I/O error (exit code 2) and
+// stops at the next step. Here the same signals cancel the program (task.cancelOn); the waits end
+// with an error that is recorded the same way. HANGUP OFF/ON ignores or restores SIGHUP.
+// The C code arms alarm(timeout) around a send with the timeout in milliseconds taken as seconds
+// (45000 seconds by default), which is as good as never; it is not reproduced.
+// applet: chat
+
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/poll_wait"
+import "../libbb/process_escape_sequence"
+import "../libbb/sys"
+import "../libbb/trim"
+import "../libbb/xio"
+import "io"
+import "task"
+
+// default timeout: 45 sec
+const DEFAULT_CHAT_TIMEOUT: int = 45 * 1000
+const COMMON_BUFSIZE: int = 1024
+
+// possible exit codes
+const ERR_OK: int = 0               // all's well
+const ERR_MEM: int = 1              // read too much while expecting
+const ERR_IO: int = 2               // signalled or I/O error
+const ERR_TIMEOUT: int = 3          // timed out while expecting
+const ERR_ABORT: int = 4            // first abort condition was met
+
+const DIRECTIVES: []str = ["HANGUP", "ABORT", "CLR_ABORT", "TIMEOUT", "ECHO", "SAY", "RECORD"]
+const DIR_HANGUP: int = 0
+const DIR_ABORT: int = 1
+const DIR_CLR_ABORT: int = 2
+const DIR_TIMEOUT: int = 3
+const DIR_ECHO: int = 4
+const DIR_SAY: int = 5
+const DIR_RECORD: int = 6
+
+type Unesc = record { b: []byte; nocr: bool }
+
+// Standard escapes + \s for space and \N for \0; \c inhibits the terminating \r for commands and is a
+// noop for expects; ^A becomes \001, ^B -- \002 and so on...
+fn unescape(src: &str): Unesc {
+    var out: []byte = []
+    var nocr = false
+    var s = 0
+    while s < len(src) {
+        var c = src[s]
+        var skip = false
+        if c == '\\' {
+            s += 1
+            c = if s < len(src) { src[s] } else { byte(0) }
+            if c != 0 {
+                if c == 'c' {
+                    nocr = true
+                    skip = true
+                } else if c == 'N' {
+                    c = 0
+                } else if c == 's' {
+                    c = ' '
+                } else if c == '-' && s == 1 {
+                    // unescape leading dash only
+                } else {
+                    let e = process_escape_sequence.processEscape(src, s)
+                    c = byte(e.ch)
+                    s = e.next - 1
+                }
+            }
+        } else if c == '^' {
+            s += 1
+            c = byte((int(if s < len(src) { src[s] } else { byte(0) }) - int('@')) & 255)
+        }
+        if !skip { append(mut &out, c) }
+        s += 1
+    }
+    return Unesc{b: out, nocr: nocr}
+}
+
+fn endsWith(buf: &[byte], n: int, pat: &[byte], plen: int): bool {
+    let delta = n - plen
+    if delta < 0 { return false }
+    for i in 0..plen { if buf[delta + i] != pat[i] { return false } }
+    return true
+}
+
+pub fn main(argvIn: []str): int {
+    var args = argvIn
+    var recordFd = -1
+    var echo = false
+    // collection of device replies which cause unconditional termination
+    var aborts: []str = []
+    // inactivity period
+    var timeout = DEFAULT_CHAT_TIMEOUT
+    // maximum length of abort string
+    var maxAbortLen = 0
+    var inbuf: []byte = array(COMMON_BUFSIZE + 1, byte(0))      // (C writes inbuf[COMMON_BUFSIZE] before it moves the frame)
+    var exitcode = ERR_OK
+
+    // make x* functions fail with correct exitcode
+    bb.setRetval(ERR_IO)
+
+    // trap vanilla signals to prevent process from being killed suddenly
+    task.cancelOn(&[task.SIGHUP, task.SIGINT, task.SIGTERM, task.SIGPIPE])
+
+    let o = getopt.getopt32(&args, "vVsSE")
+    let av = o.argv.clone()
+    var ai = 0
+
+    // handle chat expect-send pairs
+    while ai < len(av) {
+        // directive given? process it
+        var key = -1
+        for i in 0..len(DIRECTIVES) { if key < 0 && DIRECTIVES[i] == av[ai] { key = i } }
+        if key >= 0 {
+            // cache directive value
+            ai += 1
+            if ai >= len(av) { bb.showUsage() }
+            let arg = av[ai].clone()
+            // OFF -> 0, anything else -> 1
+            let onoff = arg != "OFF"
+            // process directive
+            if key == DIR_HANGUP {
+                // turn SIGHUP on/off
+                if onoff { task.cancelOn(&[task.SIGHUP]) } else { task.ignore(task.SIGHUP) }
+            } else if key == DIR_ABORT {
+                // append the string to abort conditions
+                if len(arg) > maxAbortLen { maxAbortLen = len(arg) }
+                append(mut &aborts, arg.clone())
+            } else if key == DIR_CLR_ABORT {
+                // remove the string from abort conditions
+                // N.B. gotta refresh maximum length too...
+                maxAbortLen = 0
+                var keep: []str = []
+                for i in 0..len(aborts) {
+                    if aborts[i] == arg { continue }
+                    if len(aborts[i]) > maxAbortLen { maxAbortLen = len(aborts[i]) }
+                    append(mut &keep, aborts[i].clone())
+                }
+                aborts = keep
+            } else if key == DIR_TIMEOUT {
+                // set new timeout; -1 means OFF
+                timeout = atoi(&arg) * 1000
+                // 0 means default; >0 means value in msecs
+                if timeout == 0 { timeout = DEFAULT_CHAT_TIMEOUT }
+            } else if key == DIR_ECHO {
+                // turn echo on/off
+                // N.B. echo means dumping device input/output to stderr
+                echo = onoff
+            } else if key == DIR_RECORD {
+                // turn record on/off
+                // N.B. record means dumping device input to a file
+                // close previous record_fd
+                if recordFd > 0 { sys.close(recordFd) }
+                // N.B. do we have to die here on open error?
+                recordFd = if onoff { xio.xopen3(&arg, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC, 0x1b6) } else { -1 }
+            } else if key == DIR_SAY {
+                // just print argument verbatim
+                bb.errorMsg(&arg)
+            }
+            // next, please!
+            ai += 1
+        } else {
+            // ordinary expect-send pair!
+            //-----------------------
+            // do expect
+            //-----------------------
+            var bufLen = 0
+            var maxLen = maxAbortLen
+            var nofail = false
+            var expectStr = av[ai].clone()
+            ai += 1
+
+            var gotoDone = false
+            // if expect starts with -
+            if len(expectStr) > 0 && expectStr[0] == '-' {
+                // swallow - and enter nofail mode
+                expectStr = expectStr[1..len(expectStr)].clone()
+                nofail = true
+            }
+            // expand escape sequences in expect
+            let ex = unescape(&expectStr)
+            let expectLen = len(ex.b)
+            if expectLen > maxLen { maxLen = expectLen }
+            // sanity check: we should expect more than nothing but not more than input buffer
+            if expectLen == 0 { gotoDone = true }
+            if !gotoDone && maxLen >= COMMON_BUFSIZE {
+                exitcode = ERR_MEM
+                gotoDone = true
+            }
+
+            if !gotoDone {
+                // get reply
+                var fds: []int = [0]
+                var ev: []int = [io.POLLIN]
+                var rv: []int = [0]
+                while exitcode == ERR_OK {
+                    let pr = poll_wait.pollWait(&fds, &ev, timeout, 0, mut &rv)
+                    if pr.cancelled || pr.rc <= 0 { break }
+                    // read next char from device
+                    var one: []byte = array(1, byte(0))
+                    if sys.safeRead(0, mut &one, 1) <= 0 {
+                        exitcode = ERR_IO
+                        gotoDone = true
+                        break
+                    }
+                    inbuf[bufLen] = one[0]
+                    // dump device input if RECORD fname
+                    if recordFd > 0 { sys.fullWrite(recordFd, &one, 1) }
+                    // dump device input if ECHO ON
+                    if echo { sys.fullWrite(2, &one, 1) }
+                    bufLen += 1
+                    // move input frame if we've reached higher bound
+                    if bufLen > COMMON_BUFSIZE {
+                        for i in 0..maxLen { inbuf[i] = inbuf[bufLen - maxLen + i] }
+                        bufLen = maxLen
+                    }
+                    // abort condition is met? -> bail out
+                    exitcode = ERR_ABORT
+                    var aborted = false
+                    for l in 0..len(aborts) {
+                        if endsWith(&inbuf, bufLen, aborts[l].bytes(), len(aborts[l])) { aborted = true; break }
+                        exitcode += 1
+                    }
+                    if aborted {
+                        gotoDone = true
+                        break
+                    }
+                    exitcode = ERR_OK
+                    // expected reply received? -> goto next command
+                    if endsWith(&inbuf, bufLen, &ex.b, expectLen) {
+                        gotoDone = true
+                        break
+                    }
+                }
+                if !gotoDone {
+                    // device timed out, or unexpected reply received, or we got a signal
+                    exitcode = ERR_TIMEOUT
+                }
+            }
+            // expect_done:
+            // on success and when in nofail mode we should skip following subsend-subexpect pairs
+            if nofail {
+                if exitcode == 0 {
+                    // find last send before non-dashed expect
+                    while ai < len(av) && ai + 1 < len(av) && len(av[ai + 1]) > 0 && av[ai + 1][0] == '-' { ai += 2 }
+                    // skip the pair
+                    // N.B. do we really need this?!
+                    if ai >= len(av) { break }
+                    ai += 1
+                    if ai >= len(av) { break }
+                    ai += 1
+                }
+                // nofail mode also clears all but IO errors (or signals)
+                if exitcode != ERR_IO { exitcode = ERR_OK }
+            }
+            // bail out unless we expected successfully
+            if exitcode != ERR_OK { break }
+
+            //-----------------------
+            // do send
+            //-----------------------
+            if ai < len(av) {
+                var loaded = false
+                var bufStr = av[ai].clone()
+                ai += 1
+
+                // if command starts with @ load "real" command from file named after @
+                if len(bufStr) > 0 && bufStr[0] == '@' {
+                    // skip the @ and any following white-space
+                    let name = trim.trim(&bufStr[1..len(bufStr)])
+                    bufStr = xio.xreadFile(&name)
+                    loaded = true
+                }
+                // expand escape sequences in command
+                let u = unescape(&bufStr)
+                var sb = u.b.clone()
+                var n = len(sb)
+                var p = 0
+
+                // send command
+                var sfd: []int = [1]
+                var sev: []int = [io.POLLOUT]
+                var srv: []int = [0]
+                while n > 0 && exitcode == 0 {
+                    let pr = poll_wait.pollWait(&sfd, &sev, -1, 0, mut &srv)
+                    if pr.cancelled { exitcode = ERR_IO; break }
+                    if !(pr.rc > 0 && srv[0] & io.POLLOUT != 0) { break }
+                    // "\\d" means 1 sec delay, "\\p" means 0.01 sec delay, "\\K" means send BREAK
+                    var c = sb[p]
+                    if c == '\\' && p + 1 < len(sb) {
+                        c = sb[p + 1]
+                        if c == 'd' {
+                            task.sleep(1000)
+                            p += 1
+                            n -= 1
+                            continue
+                        }
+                        if c == 'p' {
+                            task.sleep(10)
+                            p += 1
+                            n -= 1
+                            continue
+                        }
+                        if c == 'K' {
+                            sys.tcsendbreak(1, 0)
+                            p += 1
+                            n -= 1
+                            continue
+                        }
+                    }
+                    var one: []byte = [sb[p]]
+                    if sys.safeWrite(1, &one, 1) != 1 { break }
+                    n -= 1
+                    p += 1
+                }
+                // report I/O error if there still exists at least one non-sent char
+                if n > 0 { exitcode = ERR_IO }
+                // or terminate command with \r (if not inhibited)
+                if !loaded && !u.nocr { xio.xwriteStr(1, "\r") }
+                // bail out unless we sent command successfully
+                if exitcode != 0 { break }
+            }
+        }
+    }
+    if task.cancelled() && exitcode == 0 { exitcode = ERR_IO }          // the handler of the C code set it
+    bb.flushAll()
+    return exitcode
+}
+
+fn atoi(s: &str): int {
+    var i = 0
+    while i < len(s) && (s[i] == ' ' || (s[i] >= 9 && s[i] <= 13)) { i += 1 }
+    var neg = false
+    if i < len(s) && (s[i] == '-' || s[i] == '+') {
+        neg = s[i] == '-'
+        i += 1
+    }
+    var v = 0
+    while i < len(s) && s[i] >= '0' && s[i] <= '9' {
+        v = v * 10 + (int(s[i]) - int('0'))
+        i += 1
+    }
+    return if neg { -v } else { v }
+}

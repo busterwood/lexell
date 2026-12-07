@@ -1,0 +1,682 @@
+// shell_common: what ash and hush share (shell/shell_common.c): varcmp, the
+// default $IFS, the read builtin and the ulimit builtin. The shell's signal
+// machinery records the last signal here (bb_got_signal) so that read can be
+// interrupted.
+
+import "../libbb/bb"
+import "../libbb/endofname" as ct
+import "../libbb/errnoset"
+import "../libbb/num"
+import "../libbb/sys"
+import "io"
+import "task"
+import "time"
+
+extern "c" fn cGetrlimit(res: i32, lim: mut &[int]): i32 as "getrlimit"
+extern "c" fn cSetrlimit(res: i32, lim: &[int]): i32 as "setrlimit"
+
+pub const DEFIFSVAR: str = "IFS= \t\n"
+pub const DEFIFS: str = " \t\n"
+pub const DEFOPTINDVAR: str = "OPTIND=1"
+
+// bb_got_signal: the last signal the shell's handler saw, 0 for none (kept in libbb/bb).
+pub fn gotSignal(): int { return bb.gotSignal() }
+pub fn setGotSignal(n: int) { bb.setGotSignal(n) }
+
+// ---------------------------------------------------------------- the watched set (design/signals.md)
+//
+// A shell owns the signals it acts on as task.signals inboxes: no Lexell code runs in a signal
+// handler. Each signal is taken into an inbox when its disposition becomes "catch" (a trap, the
+// shell's own SIGINT or SIGCHLD) and given back to SIG_DFL/SIG_IGN when it is no longer caught.
+// `watched` is the mask of the inboxes (io.poll's sigMask, SIGHUP is bit 0); `interrupting` is
+// the subset whose arrival sets bb_got_signal (the C's record_pending_signo sets it for every
+// signal except SIGCHLD without a CHLD trap), which is what ends a read or the line editor.
+//
+// The inbox values are held here for the shell's life: dropping one would give its signal its
+// default action, so a Watch must live as long as the shell (ash's Sh/Hs own one).
+pub type Watch = record {
+    pub inboxes: []task.Signals
+    pub watched: u64
+    pub interrupting: u64
+}
+
+pub fn newWatch(): Watch { return Watch{inboxes: [], watched: 0, interrupting: 0} }
+
+// The runtime can watch signals 1..64 except the ones it treats as faults (design/signals.md
+// section 5); real-time signals 32..64 are ordinary signals now. A shell may be told to trap any
+// number; the others keep their C behaviour (the handler could never be installed for KILL/STOP
+// either).
+fn watchable(sig: int): bool {
+    return sig >= 1 && sig <= 64 && sig != 4 && sig != 5 && sig != 7 && sig != 8 && sig != 9 && sig != 11
+}
+
+// Take sig into an inbox (idempotent).
+pub fn (w: mut &Watch) watch(sig: int) {
+    if !watchable(sig) { return }
+    let b = u64(1) << (sig - 1)
+    if (w.watched & b) != 0 { return }
+    let inbox = task.signals(&[sig])
+    append(mut &w.inboxes, inbox)
+    w.watched = w.watched | b
+}
+
+// Give sig back to its default action (SIG_DFL) or to SIG_IGN, ending the watch of it.
+pub fn (w: mut &Watch) unwatch(sig: int, ignore: bool) {
+    if sig >= 1 && sig <= 64 && sig != 9 && sig != 19 {
+        if ignore { task.ignore(sig) } else { task.defaultAction(sig) }
+    }
+    if sig >= 1 && sig <= 64 {
+        let b = u64(1) << (sig - 1)
+        w.watched = w.watched & ~b
+        w.interrupting = w.interrupting & ~b
+    }
+}
+
+pub fn (w: &Watch) isWatched(sig: int): bool { return (w.watched & (u64(1) << (sig - 1))) != 0 }
+pub fn (w: &Watch) mask(): u64 { return w.watched }
+pub fn (w: &Watch) interruptMask(): u64 { return w.interrupting }
+pub fn (w: mut &Watch) setInterrupt(sig: int, on: bool) {
+    let b = u64(1) << (sig - 1)
+    if on { w.interrupting = w.interrupting | b } else { w.interrupting = w.interrupting & ~b }
+}
+
+// Wait up to ms milliseconds (-1: forever) for a signal of the watch; returns its number, 0 on
+// timeout, -1 when the task was cancelled (io.poll's ECANCELED).
+pub fn (w: &Watch) wait(ms: int): int {
+    var none: []io.PollFd = []
+    match io.poll(mut &none, ms, w.watched) {
+        Ok(p) { return p.sig }
+        Err(_) { return -1 }
+    }
+}
+
+// No wait: a pending signal of the watch that has arrived, 0 if none.
+pub fn (w: &Watch) tryWait(): int { return w.wait(0) }
+
+// ---------------------------------------------------------------- safe-point gate
+//
+// Reading the signalfd (io.poll with no descriptors and ms = 0) is the only way to see an
+// arrival without a handler, and it costs getpid, a read and a poll. The shell looks at its
+// inbox at every command boundary, so "i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done"
+// spent 1.8 million system calls and 0.84 s CPU, against the C busybox's 0.08 s. A safe point
+// therefore reads the inbox at most once a millisecond, the rule task.checkpoint follows, and a
+// signal can be acted on up to 1 ms late: it is kept in the signalfd meanwhile, so it is never
+// lost, and every blocking wait (the read builtin, the line editor, wait) reads the signalfd at
+// once as before.
+//
+// A signal the shell sends itself must not wait for the clock: raiseSelf, the kill builtin and
+// the ^C path force the next safe point to read, so "trap ...; kill -USR1 $$; echo" still runs
+// the trap before echo.
+var nextPendingCheckNs: int = 0
+
+// A safe point's read of the inbox is due (true) or is left to the next millisecond (false).
+pub fn pendingCheckDue(): bool {
+    let now = time.monotonicNs()
+    if now < nextPendingCheckNs { return false }
+    nextPendingCheckNs = now + 1000000
+    return true
+}
+
+// The shell just sent itself a signal: the next safe point reads the inbox, whatever the clock.
+pub fn forcePendingCheck() { nextPendingCheckNs = 0 }
+
+// A forked child starts with its own event loop and no watched signal; forget the parent's
+// inbox values and start the watch afresh.
+pub fn (w: mut &Watch) reset() {
+    w.inboxes = []
+    w.watched = 0
+    w.interrupting = 0
+    forcePendingCheck()
+}
+
+pub fn vareq(p: &str, q: &str): bool {
+    let lp = len(p)
+    let lq = len(q)
+    let n = if lp < lq { lp } else { lq }
+    var i = 0
+    while i < n {
+        let c = p[i]
+        let d = q[i]
+        if c != d { return (c == '=' && d == byte(0)) || (d == '=' && c == byte(0)) }
+        if c == '=' { return true }
+        i += 1
+    }
+    if i < lp { return p[i] == '=' || p[i] == byte(0) }
+    if i < lq { return q[i] == '=' || q[i] == byte(0) }
+    return true
+}
+
+// Compare two strings up to the first '=' or '\0'.
+pub fn varcmp(p: &str, q: &str): int {
+    let lp = len(p)
+    let lq = len(q)
+    let n = if lp < lq { lp } else { lq }
+    var i = 0
+    while i < n {
+        let c = p[i]
+        let d = q[i]
+        if c != d {
+            let c2 = if c == '=' { 0 } else { int(c) }
+            let d2 = if d == '=' { 0 } else { int(d) }
+            return c2 - d2
+        }
+        if c == '=' { return 0 }
+        i += 1
+    }
+    let c = if i < lp { int(p[i]) } else { 0 }
+    let d = if i < lq { int(q[i]) } else { 0 }
+    let c2 = if c == int('=') { 0 } else { c }
+    let d2 = if d == int('=') { 0 } else { d }
+    return c2 - d2
+}
+
+// ---------------------------------------------------------------- read builtin
+
+pub const BUILTIN_READ_SILENT: int = 1
+pub const BUILTIN_READ_RAW: int = 2
+
+pub type ReadParams = record {
+    pub readFlags: int
+    pub argv: []str
+    pub ifs: Option[str]
+    pub optN: Option[str]
+    pub optP: Option[str]
+    pub optT: Option[str]
+    pub optU: Option[str]
+    pub optD: Option[str]
+    pub sigMask: u64          // the shell's interrupt mask (Watch.interruptMask): signals that end the read
+    pub note: fn(int)         // called with the signal the wait took, so the shell can record it
+}
+
+// The default for ReadParams.note: nothing to record.
+pub fn noSignal(sig: int) {}
+
+// The C function returns a pointer that is an error message, or 0, 1 or 2:
+// msg is not "" in the first case, code is the number in the others; err is errno.
+pub type ReadRet = record { pub code: int; pub msg: str; pub err: int }
+
+fn monotonicMs(): int {
+    let t = sys.clockGettime(sys.CLOCK_MONOTONIC)
+    return t.sec * 1000 + t.nsec / 1000000
+}
+
+fn hasByte(set: &str, c: byte): bool {
+    for b in set.bytes() { if b == c { return true } }
+    return false
+}
+
+// bb_strtou(s, &end, 10): value, end offset (0: nothing parsed) and errno.
+fn strtouEnd(s: &str): num.Num {
+    var r = num.strtoullEnd(s, 10, true)
+    if r.err == 0 && r.value > num.UINT_MAX { return num.Num{value: -1, err: 34, end: r.end} }
+    if r.err == 0 && r.end < len(s) { r = num.Num{value: r.value, err: 22, end: r.end} }
+    return r
+}
+
+pub fn shellBuiltinRead(params: &ReadParams, setvar: &fn(&str, &str)): ReadRet {
+    errnoset.clearErrno()
+    let argv = &params.argv
+    var err = 0
+
+    for a in argv {
+        if len(a) == 0 || ct.endofname(a, 0) != len(a) {
+            // Mimic bash message
+            bb.errorMsg("read: '" + a + "': bad variable name")
+            return ReadRet{code: 1, msg: "", err: 0}
+        }
+    }
+
+    var nchars = 0                // if != 0, -n is in effect
+    match &params.optN {
+        Some(s) {
+            let r = strtouEnd(s)
+            if r.err != 0 { return ReadRet{code: 0, msg: "invalid count", err: 0} }
+            nchars = r.value
+            // note: "-n 0": off (bash 3.2 does this too)
+        }
+        None {}
+    }
+
+    var endMs = 0                 // -t TIMEOUT (unsigned 32 bits)
+    var haveT = false
+    match &params.optT {
+        Some(s) {
+            haveT = true
+            // bash 4.3 (maybe earlier) supports -t N.NNNNNN; eat up to three fractional digits
+            var fracDigits = 3 + 1
+            let r = strtouEnd(s)
+            endMs = r.value
+            if endMs > num.UINT_MAX / 2048 { endMs = num.UINT_MAX / 2048 }   // be safely away from overflow
+            if r.err != 0 {
+                // EINVAL = number is ok, but not NUL terminated
+                if r.err != 22 || r.end >= len(s) || s[r.end] != '.' { return ReadRet{code: 0, msg: "invalid timeout", err: 0} }
+                // Do not check the rest: bash allows "0.123456xyz"
+                var p = r.end + 1
+                while p < len(s) {
+                    fracDigits -= 1
+                    if fracDigits == 0 { break }
+                    endMs = (endMs * 10 + (int(s[p]) - int('0'))) & 0xffffffff
+                    if !ct.isDigit(s[p]) { return ReadRet{code: 0, msg: "invalid timeout", err: 0} }
+                    p += 1
+                }
+            }
+            while true {
+                fracDigits -= 1
+                if fracDigits <= 0 { break }
+                endMs = (endMs * 10) & 0xffffffff
+            }
+        }
+        None {}
+    }
+
+    var fd = 0
+    match &params.optU {
+        Some(s) {
+            let r = strtouEnd(s)
+            if r.err != 0 || r.value > 0x7fffffff { return ReadRet{code: 0, msg: "invalid file descriptor", err: 0} }
+            fd = r.value
+        }
+        None {}
+    }
+
+    if haveT && endMs == 0 {
+        // "If timeout is 0, read returns immediately, without trying to read any data. The exit
+        // status is 0 if input is available on the specified file descriptor, non-zero otherwise."
+        let r = sys.poll1(fd, 1, 0)
+        // Return 0 only if poll returns 1 ("one fd ready"), else return 1
+        return ReadRet{code: if r <= 0 { 1 } else { 0 }, msg: "", err: 0}
+    }
+
+    match &params.optP {
+        Some(s) {
+            if sys.isatty(fd) {
+                sys.writeStr(2, s)
+                bb.flushAll()
+            }
+        }
+        None {}
+    }
+
+    var ifs: str = DEFIFS
+    match &params.ifs {
+        Some(s) { ifs = s.clone() }
+        None {}
+    }
+
+    var readFlags = params.readFlags
+    var tty: []byte = array(64, byte(0))
+    var oldTty: []byte = array(64, byte(0))
+    if nchars != 0 || (readFlags & BUILTIN_READ_SILENT) != 0 {
+        sys.tcgetattr(fd, mut &tty)
+        for i in 0..64 { oldTty[i] = tty[i] }
+        // termios: c_lflag at 12, c_cc at 17 (VTIME 5, VMIN 6)
+        var lflag = sys.le32(&tty, 12)
+        if nchars != 0 {
+            lflag = lflag & ~2                   // ~ICANON
+            tty[17 + 6] = byte(1)                // reads will block only if < 1 char is available
+            tty[17 + 5] = byte(0)                // no timeout (reads block forever)
+        }
+        if (readFlags & BUILTIN_READ_SILENT) != 0 {
+            lflag = lflag & ~(8 | 0x20 | 0x40)   // ~(ECHO | ECHOK | ECHONL)
+        }
+        for i in 0..4 { tty[12 + i] = byte((lflag >> (8 * i)) & 0xff) }
+        // This forces execution of "restoring" tcgetattr later
+        readFlags = readFlags | BUILTIN_READ_SILENT
+        sys.tcsetattr(fd, 0, &tty)
+    }
+
+    var retval = 0
+    var startword = 1
+    var backslash = false
+    if haveT { endMs = (endMs + monotonicMs()) & 0xffffffff }
+    var buffer: []byte = []
+    var bufpos = 0
+    var delim: byte = '\n'
+    match &params.optD {
+        Some(s) { delim = if len(s) > 0 { s[0] } else { byte(0) } }
+        None {}
+    }
+    var ai = 0                           // argv pointer
+    var one: []byte = [byte(0)]
+    while true {
+        var timeout = -1
+        if haveT {
+            var t = (endMs - monotonicMs()) & 0xffffffff
+            if t >= 0x80000000 { t -= 0x100000000 }   // all values are unsigned, wrapping math
+            timeout = t
+            if timeout <= 0 {                  // already late?
+                retval = 2
+                break
+            }
+        }
+
+        // We must wait in the event loop even if timeout is -1: a signal of the shell's inbox
+        // ends the wait (the C's read returns EINTR for a signal handler).
+        errnoset.clearErrno()
+        var pr = 0
+        // A descriptor that is readable at once (a regular file) cannot be waited on with epoll;
+        // poll(2) and io.poll both report it, so take it without parking.
+        let now = sys.poll1(fd, 1, 0)
+        if now > 0 {
+            pr = 1
+        } else {
+            var fds = [io.pollFd(fd, io.POLLIN)]
+            match io.poll(mut &fds, timeout, params.sigMask) {
+                Ok(p) {
+                    if p.sig != 0 {
+                        // The wait took the signal from the inbox: record it for the shell, as
+                        // the C signal handler did, and report EINTR.
+                        params.note(p.sig)
+                        errnoset.setErrno(sys.EINTR)
+                        pr = -1
+                    } else {
+                        pr = if p.ready > 0 { 1 } else { 0 }
+                    }
+                }
+                Err(_) {
+                    errnoset.setErrno(sys.EINTR)   // cancelled or past a deadline: EINTR
+                    pr = -1
+                }
+            }
+        }
+        if pr <= 0 {
+            // timed out, or some error
+            err = errnoset.errnoNow()
+            if err == 0 {                      // timed out
+                retval = 2
+                break
+            }
+            if err == sys.EINTR {
+                // We got a signal and our caller will act on it after seeing EINTR.
+                bb.setGotSignal(0)
+            }
+            retval = 1
+            break
+        }
+        if sys.read(fd, mut &one, 1) != 1 {
+            err = sys.errno()
+            retval = 1
+            break
+        }
+        let c = one[0]
+        var put = false
+        var skip = false
+        if (readFlags & BUILTIN_READ_RAW) == 0 {
+            if backslash {
+                backslash = false
+                if c != '\n' { put = true } else { skip = true }
+            } else if c == '\\' {
+                backslash = true
+                skip = true
+            }
+        }
+        if !put && !skip {
+            if c == delim { break }            // '\n' or -d CHAR
+            if c == byte(0) {
+                skip = true
+            } else if ai < len(argv) {
+                // $IFS splitting. NOT done if we run "read" without variable names (bash compat).
+                let isIfs = hasByte(&ifs, c)
+                if startword != 0 && isIfs {
+                    if ct.isSpace(c) {
+                        skip = true
+                    } else {
+                        // it is a non-space ifs char
+                        startword -= 1
+                        if startword == 1 { skip = true }   // first one? yes, it is not next word yet
+                    }
+                }
+                if !skip {
+                    startword = 0
+                    if ai + 1 < len(argv) && isIfs {
+                        setvar(&argv[ai], strFromBytes(&buffer[0..bufpos]))
+                        bufpos = 0
+                        ai += 1
+                        // can we skip one non-space ifs char? (2: yes)
+                        startword = if ct.isSpace(c) { 2 } else { 1 }
+                        skip = true
+                    }
+                }
+            }
+        }
+        if !skip {
+            // put:
+            if bufpos < len(buffer) { buffer[bufpos] = c } else { append(mut &buffer, c) }
+            bufpos += 1
+        }
+        if !backslash {
+            nchars -= 1
+            if nchars == 0 { break }
+        }
+    }
+
+    if ai < len(argv) {
+        // Remove trailing space $IFS chars
+        bufpos -= 1
+        while bufpos >= 0 && ct.isSpace(buffer[bufpos]) && hasByte(&ifs, buffer[bufpos]) { bufpos -= 1 }
+        let end0 = bufpos + 1
+        var keep = end0
+        // Last variable takes the entire remainder with delimiters (sans trailing whitespace $IFS),
+        // but only "if there are fewer vars than fields"
+        if bufpos >= 0 && hasByte(&ifs, buffer[bufpos]) {
+            // There _is_ a non-whitespace IFS char. Skip whitespace IFS char before it
+            bufpos -= 1
+            while bufpos >= 0 && ct.isSpace(buffer[bufpos]) && hasByte(&ifs, buffer[bufpos]) { bufpos -= 1 }
+            // Are there $IFS chars?
+            bufpos += 1
+            var cspn = 0
+            while cspn < end0 && !hasByte(&ifs, buffer[cspn]) { cspn += 1 }
+            if cspn >= bufpos {
+                // No: last var takes one field, not more. So, drop trailing IFS delims
+                keep = bufpos
+            }
+        }
+        // Use the remainder as a value for the next variable
+        setvar(&argv[ai], strFromBytes(&buffer[0..keep]))
+        // Set the rest to ""
+        ai += 1
+        while ai < len(argv) {
+            setvar(&argv[ai], "")
+            ai += 1
+        }
+    } else {
+        // Note: no $IFS removal
+        setvar("REPLY", strFromBytes(&buffer[0..bufpos]))
+    }
+
+    if (readFlags & BUILTIN_READ_SILENT) != 0 { sys.tcsetattr(fd, 0, &oldTty) }
+    return ReadRet{code: retval, msg: "", err: err}
+}
+
+// ---------------------------------------------------------------- ulimit builtin
+
+// Order of entries matches order in which bash prints "ulimit -a": RLIMIT_xxx
+// number and the shift to get rlim_{cur,max} values.
+const LIM_CMD: []int = [4, 2, 13, 1, 11, 8, 5, 7, 12, 14, 3, 0, 6, 9, 10]
+const LIM_SHIFT: []int = [9, 10, 0, 9, 0, 10, 10, 0, 0, 0, 10, 0, 0, 10, 0]
+const LIM_HELP: []str = ["core file size (blocks)", "data seg size (kb)", "scheduling priority",
+    "file size (blocks)", "pending signals", "max locked memory (kb)", "max memory size (kb)",
+    "open files", "POSIX message queues (bytes)", "real-time priority", "stack size (kb)",
+    "cpu time (seconds)", "max user processes", "virtual memory (kb)", "file locks"]
+const LIMIT_CHARS: str = "cdefilmnqrstuvx"
+const LIMIT_F_IDX: int = 3
+
+const OPT_HARD: int = 1
+const OPT_SOFT: int = 2
+const OPT_ALL: int = 4
+
+// glibc getopt(argc, argv, "-HSac::d::...") with its optind/optarg state:
+// "-" makes non-options come back as option 1 with the argument in optarg.
+type Gp = record {
+    argv: []str
+    optind: int
+    nextchar: int
+    optarg: Option[str]
+    errmsg: str
+}
+
+fn limitKind(c: byte): int {        // 0: not an option, 1: no argument, 2: optional argument
+    if c == 'H' || c == 'S' || c == 'a' { return 1 }
+    var i = 0
+    while i < len(LIMIT_CHARS) {
+        if LIMIT_CHARS[i] == c { return 2 }
+        i += 1
+    }
+    return 0
+}
+
+// The next option: its letter, 1 for a non-option, '?' for a bad one, -1 at the end.
+fn gpNext(g: mut &Gp): int {
+    g.optarg = None
+    if g.nextchar == 0 {
+        if g.optind >= len(g.argv) { return -1 }
+        let a: &str = &g.argv[g.optind]
+        if len(a) < 2 || a[0] != '-' {                // non-option: returned in order
+            g.optarg = Some(a.clone())
+            g.optind += 1
+            return 1
+        }
+        if a == "--" {
+            g.optind += 1
+            return -1
+        }
+        g.nextchar = 1
+    }
+    let a: &str = &g.argv[g.optind]
+    let c = a[g.nextchar]
+    g.nextchar += 1
+    let last = g.nextchar >= len(a)
+    let k = limitKind(c)
+    if k == 0 {
+        g.errmsg = g.argv[0] + ": invalid option -- '" + strFromBytes(&[c]) + "'\n"
+        if last {
+            g.nextchar = 0
+            g.optind += 1
+        }
+        return int('?')
+    }
+    if k == 2 && !last {
+        g.optarg = Some(a[g.nextchar..].clone())      // c:: takes the rest as its argument
+        g.nextchar = 0
+        g.optind += 1
+        return int(c)
+    }
+    if last {
+        g.nextchar = 0
+        g.optind += 1
+    }
+    return int(c)
+}
+
+fn printlim(opts: int, cur: int, max: int, shift: int) {
+    var val = max
+    if (opts & OPT_SOFT) != 0 { val = cur }
+    if val == -1 {                      // RLIM_INFINITY
+        bb.outLine("unlimited")
+    } else {
+        // unsigned >> shift: values are below 2^63 here
+        bb.outLine((val >> shift).toStr())
+    }
+}
+
+fn padHelp(help: &str, ch: byte): str {
+    var s = help.clone()
+    while len(s) < 32 { s += " " }
+    return s + "(-" + strFromBytes(&[ch]) + ") "
+}
+
+pub fn shellBuiltinUlimit(argv: &[]str): int {
+    var lim: []int = [0, 0]
+
+    // First pass over options: detect -H/-S/-a status, and "bare ulimit" and "only one option" cases
+    var optCnt = 0
+    var opts = 0
+    var g = Gp{argv: argv.clone(), optind: 1, nextchar: 0, optarg: None, errmsg: ""}
+    while true {
+        let oc = gpNext(mut &g)
+        if oc == -1 { break }
+        if oc == int('H') {
+            opts = opts | OPT_HARD
+            continue
+        }
+        if oc == int('S') {
+            opts = opts | OPT_SOFT
+            continue
+        }
+        if oc == int('a') {
+            opts = opts | OPT_ALL
+            continue
+        }
+        if oc == int('?') {
+            // bad option. getopt already complained.
+            bb.flushAll()
+            sys.writeStr(2, g.errmsg)
+            return 1
+        }
+        optCnt += 1
+    }
+
+    if (opts & (OPT_HARD | OPT_SOFT)) == 0 { opts = opts | OPT_HARD | OPT_SOFT }
+    if (opts & OPT_ALL) != 0 {
+        for i in 0..len(LIM_CMD) {
+            cGetrlimit(i32(LIM_CMD[i]), mut &lim)
+            bb.out(padHelp(&LIM_HELP[i], LIMIT_CHARS[i]))
+            printlim(opts, lim[0], lim[1], LIM_SHIFT[i])
+        }
+        return 0
+    }
+
+    // Second pass: set or print limits, in order
+    g = Gp{argv: argv.clone(), optind: 1, nextchar: 0, optarg: None, errmsg: ""}
+    while true {
+        let oc0 = gpNext(mut &g)
+        if oc0 == -1 { break }
+        if oc0 == int('H') || oc0 == int('S') { continue }
+        var oc = oc0
+        if oc == 1 { oc = int('f') }          // if "ulimit NNN", -f is assumed
+        var i = 0
+        while i < len(LIMIT_CHARS) && int(LIMIT_CHARS[i]) != oc { i += 1 }
+
+        var valStr = g.optarg.clone()
+        if valStr.isNone() && g.optind < len(argv) && argv[g.optind][0] != '-' {
+            valStr = Some(argv[g.optind].clone())     // ++ skips NN in "-c NN" case
+            g.optind += 1
+        }
+
+        cGetrlimit(i32(LIM_CMD[i]), mut &lim)
+        match valStr {
+            None {
+                if optCnt > 1 { bb.out(padHelp(&LIM_HELP[i], LIMIT_CHARS[i])) }
+                printlim(opts, lim[0], lim[1], LIM_SHIFT[i])
+            }
+            Some(vs) {
+                var val = -1                       // RLIM_INFINITY
+                if vs != "unlimited" {
+                    errnoset.clearErrno()
+                    let r = num.strtoull(&vs, 10)
+                    if r.err != 0 {
+                        bb.errorMsg("invalid number '" + vs + "'")
+                        return 1
+                    }
+                    val = r.value
+                    if val > (0x7fffffffffffffff >> LIM_SHIFT[i]) { val = -1 }   // overflow: unlimited
+                    else { val = val << LIM_SHIFT[i] }
+                }
+                // from man bash: "If neither -H nor -S is specified, both the soft and hard limits are set."
+                if (opts & OPT_HARD) != 0 { lim[1] = val }
+                if (opts & OPT_SOFT) != 0 { lim[0] = val }
+                if cSetrlimit(i32(LIM_CMD[i]), &lim) < 0 {
+                    bb.perrorMsg("error setting limit")
+                    return 1
+                }
+            }
+        }
+    }
+
+    if optCnt == 0 {
+        // "bare ulimit": treat it as if it was -f
+        cGetrlimit(1, mut &lim)
+        printlim(opts, lim[0], lim[1], LIM_SHIFT[LIMIT_F_IDX])
+    }
+    return 0
+}

@@ -1,0 +1,879 @@
+// crond: daemon to execute scheduled commands (miscutils/crond.c). FEATURE_CROND_D,
+// FEATURE_CROND_CALL_SENDMAIL and FEATURE_CROND_SPECIAL_TIMES are on, the crontab directory
+// is /var/spool/cron/crontabs. With CALL_SENDMAIL on, the C does not use PATH= of a crontab.
+// applet: crond
+// run as root, but NOT setuid root. Copyright 1994 Matthew Dillon (dillon@apollo.west.oic.com)
+// (version 2.3.2), Vladimir Oleynik <dzo@simtreas.ru> (C) 2002.
+
+import "../libbb/bb"
+import "../libbb/bb_pwd"
+import "../libbb/get_shell_name"
+import "../libbb/getopt"
+import "../libbb/parse_config"
+import "../libbb/sys"
+import "../libbb/syslog_j"
+import "../libbb/vfork_daemon_rexec"
+import "../libbb/xfuncs_j"
+import "../libbb/xio"
+import "collections"
+
+extern "c" fn cCronEndgrent() as "endgrent"
+
+const CRON_DIR: str = "/var/spool/cron"
+const CRONTABS: str = "/var/spool/cron/crontabs"
+const CRON_REBOOT: str = "/var/run/crond.reboot"
+const SENDMAIL: str = "sendmail"
+const SENDMAIL_ARGS: str = "-ti"
+const CRONUPDATE: str = "cron.update"
+const MAXLINES: int = 256         // max lines in non-root crontabs
+const DAEMON_UID: int = 0
+
+const START_ME_REBOOT: int = -2
+const START_ME_NORMAL: int = -1
+
+const OPT_l: int = 1
+const OPT_L: int = 2
+const OPT_f: int = 4
+const OPT_b: int = 8
+const OPT_S: int = 16
+const OPT_c: int = 32
+const OPT_d: int = 64
+
+// The five schedule arrays of a CronLine in one buffer, in the order of the C struct
+// (cl_Dow[7], cl_Mons[12], cl_Hrs[24], cl_Days[32], cl_Mins[60]): ParseField writes
+// ary[-1] for month 0, which lands on Dow[6] there, and does here.
+const A_DOW: int = 0
+const A_MONS: int = 7
+const A_HRS: int = 19
+const A_DAYS: int = 43
+const A_MINS: int = 75
+const A_SIZE: int = 135
+
+type CronLine = record {
+    cmd: str                   // shell command
+    pid: int                   // >0:running, <0:needs to be started in this minute, 0:dormant
+    emptyMailSize: int         // size of mail header only, 0 if no mailfile
+    mailto: str                // whom to mail results; "" is the C's NULL
+    shell: str
+    hasShell: bool
+    ary: []byte
+}
+
+type CronFile = record {
+    username: str
+    wantsStarting: bool        // one or more jobs ready
+    hasRunning: bool           // one or more jobs running
+    deleted: bool              // marked for deletion (but still has running jobs)
+    lines: []CronLine
+}
+
+type G = record {
+    logLevel: int
+    crontabDirMtime: int
+    logFilename: str
+    hasLogFile: bool
+    crontabDirName: str
+    files: []CronFile
+    defaultShell: str
+    envSet: []bool             // LOGNAME, USER, HOME, SHELL were set by safe_setenv
+}
+
+// logmode: LOGMODE_STDIO (stderr) and/or LOGMODE_SYSLOG
+var LM_STDIO: bool = true
+var LM_SYSLOG: bool = false
+
+// bb_verror_msg: "crond: MSG[: ERR]" on stderr, MSG[: ERR] and a newline to syslog.
+fn emitLog(info: bool, msg: &str, e: int) {
+    var text = msg.clone()
+    if e != 0 {
+        if len(msg) > 0 { text += ": " }
+        text += sys.strerror(e)
+    }
+    if LM_STDIO { bb.errorMsg(&text) }
+    if LM_SYSLOG {
+        let m = text + "\n"           // msg_eol is part of what bb_verror_msg passes to syslog
+        syslog_j.syslog(if info { syslog_j.LOG_INFO } else { syslog_j.LOG_ERR }, &m)
+    }
+}
+fn errMsg(msg: &str) { emitLog(false, msg, 0) }
+fn perrMsg(msg: &str) { emitLog(false, msg, sys.errno()) }
+fn perrMsgAndDie(msg: &str): never {
+    emitLog(false, msg, sys.errno())
+    bb.die()
+}
+fn errMsgAndDie(msg: &str): never {
+    emitLog(false, msg, 0)
+    bb.die()
+}
+
+// Log levels: 0 is the most verbose, default 8. In fact only 5, 7 and 8 are used.
+fn crondlog(g: &G, level: int, msg: &str) {
+    if level >= g.logLevel { emitLog(true, msg, 0) }
+}
+fn log5(g: &G, msg: &str) { crondlog(g, 5, msg) }
+fn log7(g: &G, msg: &str) { crondlog(g, 7, msg) }
+fn log8(g: &G, msg: &str) { crondlog(g, 8, msg) }
+
+const DOW_ARY: str = "sunmontuewedthufrisat"
+const MON_ARY: str = "janfebmaraprmayjunjulaugsepoctnovdec"
+
+fn wrap32(x: int): int {
+    var u = x & 0xffffffff
+    if u >= 0x80000000 { u -= 0x100000000 }
+    return u
+}
+
+// C's a % m for an int a and a positive m (the sign follows the dividend).
+fn cmod(a: int, m: int): int {
+    if a >= 0 { return a % m }
+    return -((-a) % m)
+}
+
+type NumEnd = value record { v: int; end: int }
+
+// strtol(s + pos, &end, 10) for a number that starts at pos (digits, or after "/" any text):
+// leading white space and a sign are accepted, the value saturates, end stays at pos
+// when there is no number.
+fn strtolAt(s: &[byte], pos: int): NumEnd {
+    var i = pos
+    while i < len(s) && (s[i] == ' ' || (s[i] >= 9 && s[i] <= 13)) { i += 1 }
+    var neg = false
+    if i < len(s) && (s[i] == '+' || s[i] == '-') {
+        neg = s[i] == '-'
+        i += 1
+    }
+    let ds = i
+    var v = 0
+    var over = false
+    while i < len(s) && s[i] >= '0' && s[i] <= '9' {
+        let d = int(s[i]) - 48
+        if v > (9223372036854775807 - d) / 10 { over = true } else if !over { v = v * 10 + d }
+        i += 1
+    }
+    if i == ds { return NumEnd{v: 0, end: pos} }
+    if over { v = 9223372036854775807 }
+    if neg { v = -v }
+    return NumEnd{v: v, end: i}
+}
+
+fn lowerB(c: byte): byte { return if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+// ParseField: names is a set of 3-char abbreviations ("" for none). base is where this
+// field's array starts in ary.
+fn parseField(user: &str, ary: mut &[]byte, base: int, modvalue: int, off: int, names: &str, field: &str): bool {
+    let p = field.bytes()
+    var ptr = 0
+    var n1 = -1
+    var n2 = -1
+    var failed = false
+    while true {
+        var skip = 0
+        let c = if ptr < len(p) { p[ptr] } else { byte(0) }
+        // Handle numeric digit or symbol or '*'
+        if c == '*' {
+            n1 = 0                       // everything will be filled
+            n2 = modvalue - 1
+            skip = 1
+            ptr += 1
+        } else if c >= '0' && c <= '9' {
+            let r = strtolAt(p, ptr)
+            if n1 < 0 { n1 = wrap32(r.v + off) } else { n2 = wrap32(r.v + off) }
+            ptr = r.end
+            skip = 1
+        } else if len(names) > 0 {
+            var i = 0
+            while i < len(names) {
+                if ptr + 3 <= len(p) && lowerB(p[ptr]) == names[i] && lowerB(p[ptr + 1]) == names[i + 1] &&
+                    lowerB(p[ptr + 2]) == names[i + 2] {
+                    ptr += 3
+                    if n1 < 0 { n1 = i / 3 } else { n2 = i / 3 }
+                    skip = 1
+                    break
+                }
+                i += 3
+            }
+        }
+        // handle optional range '-'
+        if skip == 0 {
+            failed = true
+            break
+        }
+        let c2 = if ptr < len(p) { p[ptr] } else { byte(0) }
+        if c2 == '-' && n2 < 0 {
+            ptr += 1
+            continue
+        }
+        // collapse single-value ranges, handle skipmark, and fill in the array
+        if n2 < 0 { n2 = n1 }
+        if c2 == '/' {
+            let r = strtolAt(p, ptr + 1)
+            skip = wrap32(r.v)
+            ptr = r.end
+        }
+        // fill array, using a failsafe is the easiest way to prevent an endless loop
+        var s0 = 1
+        var failsafe = 1024
+        n1 -= 1
+        while true {
+            n1 = cmod(wrap32(n1 + 1), modvalue)
+            s0 -= 1
+            if s0 == 0 {
+                let idx = base + cmod(n1, modvalue)
+                if idx >= 0 && idx < len(ary) { ary[idx] = 1 }
+                s0 = skip
+            }
+            failsafe -= 1
+            if failsafe == 0 {
+                failed = true
+                break
+            }
+            if n1 == n2 { break }
+        }
+        if failed { break }
+        let c3 = if ptr < len(p) { p[ptr] } else { byte(0) }
+        if c3 != ',' { break }
+        ptr += 1
+        n1 = -1
+        n2 = -1
+    }
+    if !failed && ptr < len(p) { failed = true }
+    if failed {
+        errMsg("user " + user + ": parse error at " + field)
+        return false
+    }
+    return true
+}
+
+fn dumpField(g: &G, ary: &[]byte, base: int, modvalue: int) {
+    if g.logLevel <= 5 && !LM_SYSLOG {
+        var s = ""
+        for i in 0..modvalue { s += (if base + i < len(ary) { int(ary[base + i]) } else { 0 }).toStr() }
+        s += "\n"
+        sys.writeStr(2, &s)
+    }
+}
+
+fn fixDayDow(ary: mut &[]byte) {
+    var weekUsed = false
+    var daysUsed = false
+    for i in 0..7 {
+        if ary[A_DOW + i] == 0 {
+            weekUsed = true
+            break
+        }
+    }
+    for i in 0..32 {
+        if ary[A_DAYS + i] == 0 {
+            daysUsed = true
+            break
+        }
+    }
+    if weekUsed != daysUsed {
+        if weekUsed {
+            for i in 0..32 { ary[A_DAYS + i] = 0 }
+        } else {
+            for i in 0..7 { ary[A_DOW + i] = 0 }
+        }
+    }
+}
+
+// delete_cronfile() - delete user database
+//
+// Note: multiple entries for same user may exist if we were unable to
+// completely delete a database due to running processes.
+fn deleteCronfile(g: mut &G, userName: &str) {
+    var fi = 0
+    while fi < len(g.files) {
+        if g.files[fi].username == userName {
+            g.files[fi].hasRunning = false
+            g.files[fi].deleted = true
+            var li = 0
+            while li < len(g.files[fi].lines) {
+                if g.files[fi].lines[li].pid > 0 {
+                    g.files[fi].hasRunning = true
+                    li += 1
+                } else {
+                    collections.removeAt(mut &g.files[fi].lines, li)
+                }
+            }
+            if !g.files[fi].hasRunning {
+                collections.removeAt(mut &g.files, fi)
+                continue
+            }
+        }
+        fi += 1
+    }
+}
+
+fn isPrefixed(s: &str, prefix: &str): bool {
+    return len(s) >= len(prefix) && s[0..len(prefix)] == prefix
+}
+
+fn isSpaceB(c: byte): bool { return c == ' ' || (c >= 9 && c <= 13) }
+
+fn skipWhitespace(s: &str, from: int): int {
+    var i = from
+    while i < len(s) && isSpaceB(s[i]) { i += 1 }
+    return i
+}
+fn skipNonWhitespace(s: &str, from: int): int {
+    var i = from
+    while i < len(s) && !isSpaceB(s[i]) { i += 1 }
+    return i
+}
+
+type Special = record { name: str; tok: []str }
+
+fn specials(): []Special {
+    //              hour  day  month weekday
+    return [Special{name: "yearly", tok: ["0", "1", "1", "*"]},
+        Special{name: "annually", tok: ["0", "1", "1", "*"]},
+        Special{name: "monthly", tok: ["0", "1", "*", "*"]},
+        Special{name: "weekly", tok: ["0", "*", "*", "0"]},
+        Special{name: "daily", tok: ["0", "*", "*", "*"]},
+        Special{name: "midnight", tok: ["0", "*", "*", "*"]},
+        Special{name: "hourly", tok: ["*", "*", "*", "*"]},
+        Special{name: "reboot", tok: []}]
+}
+
+fn loadCrontab(g: mut &G, fileName: &str) {
+    deleteCronfile(mut &g, fileName)
+    if bb_pwd.getpwnam(fileName).isNone() {
+        log7(&g, "ignoring file '" + fileName + "' (no such user)")
+        return
+    }
+    // config_open: fopen_or_warn_stdin
+    var po: Option[parse_config.Parser] = None
+    if fileName == "-" {
+        po = parse_config.configOpen(fileName)
+    } else {
+        let tfd = sys.open(fileName, sys.O_RDONLY)
+        if tfd < 0 {
+            perrMsg("can't open '" + fileName + "'")
+            return
+        }
+        sys.close(tfd)
+        po = parse_config.configOpen2(fileName, false)
+    }
+    if po.isNone() { return }
+    var parser = po.unwrap()
+    var maxLines = if fileName == "root" { 65535 } else { MAXLINES }
+    var mailTo = ""
+    var shell = ""
+    var hasShell = false
+    let st = sys.fstat(parser.fileno())
+    if st.isSome() && st.unwrap().uid == DAEMON_UID {
+        var file = CronFile{username: fileName.clone(), wantsStarting: false, hasRunning: false, deleted: false, lines: []}
+        let spec = specials()
+        while true {
+            maxLines -= 1
+            if maxLines == 0 {
+                errMsg("user " + fileName + ": too many lines")
+                break
+            }
+            var tokens: []str = []
+            match parser.read(6, 1, "# \t", parse_config.PARSE_NORMAL | parse_config.PARSE_KEEP_COPY) {
+                Some(t) { tokens = t }
+                None { break }
+            }
+            let n = len(tokens)
+            log5(&g, "user:" + fileName + " entry:" + parser.data)
+
+            // check if line is setting MAILTO=
+            if isPrefixed(&tokens[0], "MAILTO=") {
+                mailTo = tokens[0][7..len(tokens[0])].clone()
+                continue
+            }
+            if isPrefixed(&tokens[0], "SHELL=") {
+                shell = tokens[0][6..len(tokens[0])].clone()
+                hasShell = true
+                continue
+            }
+            if isPrefixed(&tokens[0], "PATH=") { continue }      // not used with CALL_SENDMAIL
+
+            var f: []str = ["", "", "", "", "", ""]      // minute hour day month weekday command
+            var isReboot = false
+            if len(tokens[0]) > 0 && tokens[0][0] == '@' {
+                // "@daily /a/script/to/run PARAM1 PARAM2..."
+                if n < 2 { continue }
+                var found = false
+                let nm = tokens[0][1..len(tokens[0])].clone()
+                for e in 0..len(spec) {
+                    if spec[e].name == nm {
+                        // tokens[1] is only the first word of command, can't use it:
+                        // find the entire command in the unmodified string
+                        let d = parser.data.clone()
+                        let q = skipWhitespace(&d, skipNonWhitespace(&d, skipWhitespace(&d, 0)))
+                        f[5] = d[q..len(d)].clone()
+                        if len(spec[e].tok) > 0 {
+                            f[0] = "0"                 // minute is "0" for all specials
+                            f[1] = spec[e].tok[0].clone()
+                            f[2] = spec[e].tok[1].clone()
+                            f[3] = spec[e].tok[2].clone()
+                            f[4] = spec[e].tok[3].clone()
+                        } else {
+                            isReboot = true
+                        }
+                        found = true
+                        break
+                    }
+                }
+                if !found { continue }            // bad line (unrecognized '@foo')
+            } else {
+                // check if a minimum of tokens is specified
+                if n < 6 { continue }
+                for i in 0..6 { f[i] = tokens[i].clone() }
+            }
+            var line = CronLine{cmd: f[5].clone(), pid: 0, emptyMailSize: 0, mailto: mailTo.clone(), shell: shell.clone(),
+                hasShell: hasShell, ary: []}
+            for i in 0..A_SIZE { append(mut &line.ary, byte(0)) }
+            if isReboot {
+                file.wantsStarting = true
+                line.pid = START_ME_REBOOT           // wants to start; the schedule stays zero: never matches
+            } else {
+                // parse date ranges
+                if parseField(fileName, mut &line.ary, A_MINS, 60, 0, "", &f[0]) { dumpField(&g, &line.ary, A_MINS, 60) }
+                if parseField(fileName, mut &line.ary, A_HRS, 24, 0, "", &f[1]) { dumpField(&g, &line.ary, A_HRS, 24) }
+                if parseField(fileName, mut &line.ary, A_DAYS, 32, 0, "", &f[2]) { dumpField(&g, &line.ary, A_DAYS, 32) }
+                if parseField(fileName, mut &line.ary, A_MONS, 12, -1, MON_ARY, &f[3]) { dumpField(&g, &line.ary, A_MONS, 12) }
+                if parseField(fileName, mut &line.ary, A_DOW, 7, 0, DOW_ARY, &f[4]) { dumpField(&g, &line.ary, A_DOW, 7) }
+                // fix days and dow - if one is not "*" and the other is "*", the other is set to 0, and vise-versa
+                fixDayDow(mut &line.ary)
+            }
+            append(mut &file.lines, line)
+        }
+        collections.insert(mut &g.files, 0, file)
+    }
+    parser.close()
+}
+
+// fopen_for_read(cron.update) + fgets(buf, 256) chunks
+fn processCronUpdateFile(g: mut &G) {
+    let fd = sys.open(CRONUPDATE, sys.O_RDONLY)
+    if fd < 0 { return }
+    sys.unlink(CRONUPDATE)
+    var data: []byte = []
+    var buf: []byte = []
+    for i in 0..4096 { append(mut &buf, byte(0)) }
+    while true {
+        let r = sys.read(fd, mut &buf, 4096)
+        if r <= 0 { break }
+        for i in 0..r { append(mut &data, buf[i]) }
+    }
+    sys.close(fd)
+    var pos = 0
+    while pos < len(data) {
+        // fgets: up to 255 bytes, through a newline
+        var e = pos
+        while e < len(data) && e - pos < 255 {
+            e += 1
+            if data[e - 1] == '\n' { break }
+        }
+        var chunk = strFromBytes(&data[pos..e])
+        pos = e
+        // a NUL ends the C string
+        var z = 0
+        while z < len(chunk) && chunk[z] != 0 { z += 1 }
+        chunk = chunk[0..z].clone()
+        // use first word only
+        loadCrontab(mut &g, chunk[0..skipNonWhitespace(&chunk, 0)])
+    }
+}
+
+fn rescanCrontabDir(g: mut &G) {
+    // Delete all files until we only have ones with running jobs (or none)
+    while true {
+        var found = ""
+        var any = false
+        for fi in 0..len(g.files) {
+            if !g.files[fi].deleted {
+                found = g.files[fi].username.clone()
+                any = true
+                break
+            }
+        }
+        if !any { break }
+        deleteCronfile(mut &g, &found)
+    }
+
+    // Remove cron update file
+    sys.unlink(CRONUPDATE)
+    // Re-chdir, in case directory was renamed & deleted
+    let dir = g.crontabDirName.clone()
+    if sys.chdir(&dir) != 0 { perrMsgAndDie("can't change directory to '" + dir + "'") }
+
+    // Scan directory and add associated users
+    match sys.readdirAll(".") {
+        Some(ents) {
+            for e in ents {
+                var hasDot = false
+                for i in 0..len(e.name) { if e.name[i] == '.' { hasDot = true } }
+                if hasDot { continue }
+                loadCrontab(mut &g, &e.name)
+            }
+        }
+        None { errMsgAndDie("can't open '" + dir + "'") }
+    }
+}
+
+// safe_setenv: unset the variable we set last time, then set it afresh.
+fn safeSetenv(g: mut &G, slot: int, name: &str, val: &str) {
+    if g.envSet[slot] { sys.unsetenv(name) }
+    g.envSet[slot] = true
+    sys.setenv(name, val)
+}
+
+fn setEnvVars(g: mut &G, pas: &bb_pwd.Passwd, shell: &str) {
+    // POSIX requires crond to set up at least HOME, LOGNAME, PATH, SHELL.
+    safeSetenv(mut &g, 0, "LOGNAME", &pas.name)
+    safeSetenv(mut &g, 1, "USER", &pas.name)
+    safeSetenv(mut &g, 2, "HOME", &pas.dir)
+    safeSetenv(mut &g, 3, "SHELL", shell)
+}
+
+// change_user: initgroups, setgid, setuid, and chdir to home or CRON_DIR (in the child)
+fn changeUser(pas: &bb_pwd.Passwd) {
+    let res = bb_pwd.initGroups(&pas.name, pas.gid)
+    cCronEndgrent()                // helps to close a fd used internally by libc
+    if res != 0 {
+        // a kernel without multiuser support: nothing to change when the uid matches
+        if !(sys.errno() == 38 && pas.uid == sys.getuid()) { perrMsgAndDie("can't set groups") }
+    } else {
+        if sys.setgid(pas.gid) != 0 { perrMsgAndDie("setgid") }
+        if sys.setuid(pas.uid) != 0 { perrMsgAndDie("setuid") }
+    }
+    if sys.chdir(&pas.dir) != 0 {
+        perrMsg("can't change directory to '" + pas.dir + "'")
+        if sys.chdir(CRON_DIR) != 0 { perrMsgAndDie("can't change directory to '" + CRON_DIR + "'") }
+    }
+}
+
+fn forkJob(g: mut &G, user: &str, mailFd: int, line: &CronLine, runSendmail: bool): int {
+    var pid = 0
+    let po = bb_pwd.getpwnam(user)
+    if po.isNone() {
+        errMsg("can't get uid for " + user)
+        if mailFd >= 0 { sys.close(mailFd) }
+        return 0
+    }
+    let pas = po.unwrap()
+    let shell = if line.hasShell { line.shell.clone() } else { g.defaultShell.clone() }
+    let prog = if runSendmail { SENDMAIL } else { shell.clone() }
+    let cmd = line.cmd.clone()
+
+    setEnvVars(mut &g, &pas, &shell)           // don't use crontab's PATH for sendmail
+    bb.flushAll()
+    // vfork suspends the parent until the child execs or exits; a close-on-exec pipe does the same
+    var sync = sys.pipe()
+    var syncR = -1
+    var syncW = -1
+    if sync.isSome() {
+        syncR = sync.unwrap().r
+        syncW = sync.unwrap().w
+        sys.fcntl(syncR, 2, 1)
+        sys.fcntl(syncW, 2, 1)
+    }
+    pid = sys.fork()
+    if pid == 0 {
+        if syncR >= 0 { sys.close(syncR) }
+        // CHILD: initgroups, setgid, setuid, and chdir to home or CRON_DIR
+        changeUser(&pas)
+        log5(&g, "child running " + prog)
+        if mailFd >= 0 {
+            xio.xmoveFd(mailFd, if runSendmail { 0 } else { 1 })
+            sys.dup2(1, 2)
+        }
+        // crond 3.0pl1-100 puts tasks in separate process groups
+        sys.setpgid(0, 0)
+        if !runSendmail {
+            sys.execvp(&prog, &[prog.clone(), "-c", cmd.clone()])
+        } else {
+            sys.execvp(&prog, &[prog.clone(), SENDMAIL_ARGS])
+        }
+        // I want this error message on stderr too, even if other messages go only to syslog:
+        LM_STDIO = true
+        errMsgAndDie("can't execute '" + prog + "' for user " + user)
+    }
+    if syncW >= 0 { sys.close(syncW) }
+    if syncR >= 0 {
+        if pid > 0 {
+            var one: []byte = [0]
+            while sys.read(syncR, mut &one, 1) > 0 { }          // until the child execs or exits
+        }
+        sys.close(syncR)
+    }
+    if pid < 0 {
+        perrMsg("vfork")
+        pid = 0
+    }
+    // Close the mail file descriptor.. we can't just leave it open in a structure,
+    // closing it later, because we might run out of descriptors
+    if mailFd >= 0 { sys.close(mailFd) }
+    return pid
+}
+
+fn mailFileName(user: &str, pid: int): str { return CRON_DIR + "/cron." + user + "." + pid.toStr() }
+
+fn startOneJob(g: mut &G, fi: int, li: int): int {
+    let user = g.files[fi].username.clone()
+    var mailFd = -1
+    var mailFile = ""
+    g.files[fi].lines[li].pid = 0
+    g.files[fi].lines[li].emptyMailSize = 0
+    if len(g.files[fi].lines[li].mailto) > 0 {
+        // Open mail file (owner is root so nobody can screw with it)
+        mailFile = mailFileName(&user, sys.getpid())
+        mailFd = sys.open3(&mailFile, sys.O_CREAT | sys.O_TRUNC | sys.O_WRONLY | sys.O_EXCL | sys.O_APPEND, 0x180)
+        if mailFd >= 0 {
+            let hdr = "To: " + g.files[fi].lines[li].mailto + "\nSubject: cron: " + g.files[fi].lines[li].cmd + "\n\n"
+            sys.writeStr(mailFd, &hdr)
+            g.files[fi].lines[li].emptyMailSize = sys.lseek(mailFd, 0, 1)
+        } else {
+            errMsg("can't create mail file " + mailFile + " for user " + user + ", discarding output")
+        }
+    }
+    let line = g.files[fi].lines[li].clone()
+    let pid = forkJob(mut &g, &user, mailFd, &line, false)
+    g.files[fi].lines[li].pid = pid
+    if mailFd >= 0 {
+        if pid <= 0 {
+            sys.unlink(&mailFile)
+        } else {
+            // rename mail-file based on pid of process
+            let mailFile2 = mailFileName(&user, pid)
+            sys.rename(&mailFile, &mailFile2)
+        }
+    }
+    return pid
+}
+
+// process_finished_job - called when job terminates and when mail terminates
+fn processFinishedJob(g: mut &G, fi: int, li: int) {
+    let user = g.files[fi].username.clone()
+    let pid = g.files[fi].lines[li].pid
+    g.files[fi].lines[li].pid = 0
+    if pid <= 0 { return }                 // No job
+    if g.files[fi].lines[li].emptyMailSize <= 0 { return }   // End of job and no mail file, or end of sendmail job
+
+    // End of primary job - check for mail file.
+    // If size has changed and the file is still valid, we send it.
+    let mailFile = mailFileName(&user, pid)
+    let mailFd = sys.open(&mailFile, sys.O_RDONLY)
+    sys.unlink(&mailFile)
+    if mailFd < 0 { return }
+    let st = sys.fstat(mailFd)
+    if st.isNone() {
+        sys.close(mailFd)
+        return
+    }
+    let sb = st.unwrap()
+    if sb.uid != DAEMON_UID || sb.nlink != 0 || sb.size == g.files[fi].lines[li].emptyMailSize || !sb.isReg() {
+        sys.close(mailFd)
+        return
+    }
+    g.files[fi].lines[li].emptyMailSize = 0
+    let line = g.files[fi].lines[li].clone()
+    g.files[fi].lines[li].pid = forkJob(mut &g, &user, mailFd, &line, true)
+}
+
+// Determine which jobs need to be run.  Under normal conditions, the
+// period is about a minute (one scan).  Worst case it will be one
+// hour (60 scans).
+fn flagStartingJobs(g: mut &G, t1: int, t2: int) {
+    // Find jobs > t1 and <= t2
+    var t = t1 - t1 % 60
+    while t <= t2 {
+        if t <= t1 {
+            t += 60
+            continue
+        }
+        let tm = sys.localtime(t)
+        for fi in 0..len(g.files) {
+            log5(&g, "file " + g.files[fi].username + ":")
+            if g.files[fi].deleted { continue }
+            for li in 0..len(g.files[fi].lines) {
+                log5(&g, " line " + g.files[fi].lines[li].cmd)
+                let a = g.files[fi].lines[li].ary.clone()
+                if a[A_MINS + tm.min] != 0 && a[A_HRS + tm.hour] != 0 && (a[A_DAYS + tm.mday] != 0 || a[A_DOW + tm.wday] != 0) &&
+                    a[A_MONS + tm.mon] != 0 {
+                    let pid = g.files[fi].lines[li].pid
+                    log5(&g, " job: " + pid.toStr() + " " + g.files[fi].lines[li].cmd)
+                    if pid > 0 {
+                        log8(&g, "user " + g.files[fi].username + ": process already running: " + g.files[fi].lines[li].cmd)
+                    } else if pid == 0 {
+                        g.files[fi].lines[li].pid = START_ME_NORMAL
+                        g.files[fi].wantsStarting = true
+                    }
+                }
+            }
+        }
+        t += 60
+    }
+}
+
+fn touchRebootFile(): bool {
+    let fd = sys.open3(CRON_REBOOT, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL | sys.O_TRUNC, 0)
+    if fd >= 0 {
+        sys.close(fd)
+        return true
+    }
+    // File (presumably) exists - this is not the first run after reboot
+    return false
+}
+
+fn padLeft(s: &str, w: int): str {
+    var r = s.clone()
+    while len(r) < w { r = " " + r }
+    return r
+}
+
+fn startJobs(g: mut &G, wantsStart: int) {
+    for fi in 0..len(g.files) {
+        if !g.files[fi].wantsStarting { continue }
+        g.files[fi].wantsStarting = false
+        for li in 0..len(g.files[fi].lines) {
+            if g.files[fi].lines[li].pid != wantsStart { continue }
+            let pid = startOneJob(mut &g, fi, li)
+            log8(&g, "USER " + g.files[fi].username + " pid " + padLeft(&pid.toStr(), 3) + " cmd " + g.files[fi].lines[li].cmd)
+            if pid < 0 { g.files[fi].wantsStarting = true }
+            if pid > 0 { g.files[fi].hasRunning = true }
+        }
+    }
+}
+
+// Check for job completion, return number of jobs still running after all done.
+fn checkCompletions(g: mut &G): int {
+    var numStillRunning = 0
+    for fi in 0..len(g.files) {
+        if !g.files[fi].hasRunning { continue }
+        g.files[fi].hasRunning = false
+        for li in 0..len(g.files[fi].lines) {
+            let pid = g.files[fi].lines[li].pid
+            if pid <= 0 { continue }
+            let r = vfork_daemon_rexec.safeWaitpid(pid, sys.WNOHANG).pid
+            if r < 0 || r == pid {
+                processFinishedJob(mut &g, fi, li)
+                if g.files[fi].lines[li].pid == 0 {
+                    continue               // sendmail was not started for it
+                }
+                // else: sendmail was started, job is still running, fall thru
+            }
+            // else: r == 0: "process is still running"
+            g.files[fi].hasRunning = true
+        }
+        // Reap any other children we don't actively track.
+        // Reportedly, some people run crond as init process!
+        // Thus, we need to reap orphans, like init does.
+        while vfork_daemon_rexec.waitAnyNohang().pid > 0 { }
+        numStillRunning += if g.files[fi].hasRunning { 1 } else { 0 }
+    }
+    return numStillRunning
+}
+
+fn reopenLogfileToStderr(g: &G) {
+    if g.hasLogFile {
+        let logfd = xio.openOrWarn(&g.logFilename, sys.O_WRONLY | sys.O_CREAT | sys.O_APPEND)
+        if logfd >= 0 { xio.xmoveFd(logfd, 2) }
+    }
+}
+
+pub fn main(argv: []str): int {
+    var g = G{logLevel: 8, crontabDirMtime: 0, logFilename: "", hasLogFile: false, crontabDirName: CRONTABS,
+        files: [], defaultShell: "", envSet: [false, false, false, false]}
+    var a = argv.clone()
+    // -b after -f is ignored, and so on for every pair a-b; -l and -d have numeric param
+    let o = getopt.getopt32(&a, "^l:L:fbSc:d:\0f-b:b-f:S-L:L-S:d-l:l+:d+")
+    let opts = o.flags
+    // both -d N and -l N set the same variable: the last one given
+    if o.count('l') > 0 { g.logLevel = o.num('l') }
+    if o.count('d') > 0 && (o.count('l') == 0 || o.later('d', 'l')) { g.logLevel = o.num('d') }
+    if o.count('L') > 0 {
+        g.logFilename = o.arg('L').clone()
+        g.hasLogFile = true
+    }
+    if o.count('c') > 0 { g.crontabDirName = o.arg('c').clone() }
+
+    if opts & OPT_f == 0 {
+        // close stdin, stdout, stderr.
+        // close unused descriptors - don't need them.
+        xfuncs_j.daemonize(xfuncs_j.DAEMON_CLOSE_EXTRA_FDS)
+    }
+
+    if opts & OPT_d == 0 && !g.hasLogFile {
+        // logging to syslog
+        syslog_j.openlog("crond", syslog_j.LOG_CONS | syslog_j.LOG_PID, 72)       // LOG_CRON: 9 << 3
+        LM_STDIO = false
+        LM_SYSLOG = true
+    }
+
+    // Signals: none. The C installs no handler and ignores nothing (its signal(SIGHUP, SIG_IGN) is
+    // commented out: "original crond dies on HUP"), so every signal keeps its default action here too.
+
+    reopenLogfileToStderr(&g)
+    let cdir = g.crontabDirName.clone()
+    if sys.chdir(&cdir) != 0 { perrMsgAndDie("can't change directory to '" + cdir + "'") }
+    // $SHELL, or current UID's shell, or DEFAULT_SHELL
+    // Useful on Android where DEFAULT_SHELL /bin/sh may not exist
+    g.defaultShell = get_shell_name.getShellName()
+
+    log8(&g, "crond (busybox 1.39.0.git) started, log level " + g.logLevel.toStr())
+    rescanCrontabDir(mut &g)
+    xfuncs_j.writePidfileStdPathAndExt("crond")
+    if touchRebootFile() { startJobs(mut &g, START_ME_REBOOT) }       // start @reboot entries, if any
+
+    // Main loop
+    var t2 = sys.time()
+    var rescan = 60
+    var sleepTime = 60
+    while true {
+        let t1 = t2
+        // Synchronize to 1 minute, minimum 1 second
+        bb.flushAll()
+        sys.nanosleep(sleepTime - (sys.time() % sleepTime), 0)
+        t2 = sys.time()
+        let dt = t2 - t1
+
+        reopenLogfileToStderr(&g)
+
+        // The file 'cron.update' is checked to determine new cron jobs. The directory is rescanned
+        // once an hour to deal with any screwups.
+        //
+        // Check for time jump.  Disparities over an hour either way result in resynchronization.
+        // A negative disparity less than an hour causes us to effectively sleep until we match the
+        // original time (i.e. no re-execution of jobs that have just been run).  A positive
+        // disparity less than an hour causes intermediate jobs to be run, but only once in the
+        // worst case.
+        //
+        // When running jobs, the inequality used is greater but not equal to t1, and less then or
+        // equal to t2.
+        var mtime = 0         // force update (once) if dir was deleted
+        let st = sys.stat(&g.crontabDirName)
+        if st.isSome() { mtime = st.unwrap().mtime }
+        if g.crontabDirMtime != mtime {
+            g.crontabDirMtime = mtime
+            rescan = 1
+        }
+        rescan -= 1
+        if rescan == 0 {
+            rescan = 60
+            rescanCrontabDir(mut &g)
+        }
+        processCronUpdateFile(mut &g)
+        log5(&g, "wakeup dt=" + dt.toStr())
+        if dt < -60 * 60 || dt > 60 * 60 {
+            emitLog(true, "time disparity of " + (dt / 60).toStr() + " minutes detected", 0)
+            // and we do not run any jobs in this case
+        } else if dt > 0 {
+            // Usual case: time advances forward, as expected
+            flagStartingJobs(mut &g, t1, t2)
+            startJobs(mut &g, START_ME_NORMAL)
+            sleepTime = 60
+            if checkCompletions(mut &g) > 0 {
+                // some jobs are still running
+                sleepTime = 10
+            }
+        }
+        // else: time jumped back, do not run any jobs
+    }
+    return 0
+}

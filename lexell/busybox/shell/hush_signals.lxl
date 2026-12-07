@@ -1,0 +1,328 @@
+// hush_signals: every piece of hush's signal machinery (shell/hush.c, "Basic theory of signal
+// handling in shell"), behind a narrow interface (busybox/SIGNALS.md, design/signals.md). The
+// rest of hush calls only the functions below; nothing else installs a handler, blocks a signal
+// or waits for one.
+//
+// The model:
+//   - a signal with a handler is a message: recordPendingSigno's work is done at a safe point
+//     (noteSignal), and takePending() gives the shell the C's pending set.
+//   - restore_ttypgrp_and_killsig_or__exit is a fatal signal: it wakes the waits and dies at the
+//     next safe point (noteSignal), restoring the terminal process group first.
+//   - every signal hush acts on is owned by a task.signals inbox (Hs.watch); the waits (the wait
+//     builtin, the read builtin, the line editor) park in io.poll with its mask instead of
+//     sigsuspend, and no Lexell code runs in a signal handler.
+//   - a forked child calls afterForkChild() first (its own event loop, the inherited special
+//     handlers installed again) and one prepareForExec() before exec.
+//
+// SIGNALS: record_pending_signo(sig): sigaddset(&G.pending_set, sig); bb_got_signal = sig
+// SIGNALS: restore_ttypgrp_and_killsig_or__exit(sig): tcsetpgrp(interactive_fd, saved_tty_pgrp);
+//          kill_myself_with_sig(sig)
+// SIGNALS: sigsuspend in wait; sigprocmask around fork
+
+import "../libbb/bb"
+import "../libbb/sys"
+import "./shell_common" as sc
+import "ffi"
+import "proc"
+import "task"
+
+extern "c" fn malloc(n: int): ptr
+extern "c" fn cPthreadSigmask(how: i32, set: ptr, old: ptr): i32 as "pthread_sigmask"
+extern "c" fn cTcsetpgrp(fd: i32, pgrp: i32): i32 as "tcsetpgrp"
+extern "c" fn cKill(pid: i32, sig: i32): i32 as "kill"
+extern "c" fn cRaise(sig: i32): i32 as "raise"
+extern "c" fn cGetpid(): i32 as "getpid"
+
+pub const NSIG: int = 65
+
+pub const SPECIAL_INTERACTIVE_SIGS: int = (1 << 15) | (1 << 2) | (1 << 1)       // TERM, INT, HUP
+pub const SPECIAL_JOBSTOP_SIGS: int = (1 << 21) | (1 << 22) | (1 << 20)         // TTIN, TTOU, TSTP
+
+// handler kinds
+pub const H_DFL: int = 0
+pub const H_IGN: int = 1
+pub const H_RECORD: int = 2           // record_pending_signo
+pub const H_FATAL: int = 3            // restore_ttypgrp_and_killsig_or__exit
+
+var PENDING: ptr = nullPtr()          // byte per signal: in G.pending_set
+var PENDING_ANY: int = 0              // count of set bytes
+var SPECIAL_SIG_MASK: int = 0
+var FATAL_SIG_MASK: int = 0
+var FATAL_ACTIVE: int = 0             // signals whose disposition is H_FATAL now (bit sig, not sig-1)
+var SAVED_TTY_PGRP: int = 0
+var INTERACTIVE_FD: int = 0
+var ROOT_PID: int = 0
+var CHLD_TRAP_SET: int = 0            // G_traps[SIGCHLD] set and not empty: it interrupts line reading
+
+pub fn init() {
+    PENDING = malloc(NSIG + 8)
+    for i in 0..NSIG + 8 { ffi.poke(PENDING, i, byte(0)) }
+}
+
+pub fn setMasks(special: int, fatal: int) {
+    SPECIAL_SIG_MASK = special
+    FATAL_SIG_MASK = fatal
+}
+pub fn specialMask(): int { return SPECIAL_SIG_MASK }
+pub fn fatalMask(): int { return FATAL_SIG_MASK }
+pub fn addSpecial(sigbit: int) { SPECIAL_SIG_MASK = SPECIAL_SIG_MASK | sigbit }
+pub fn clearSpecial(mask: int) { SPECIAL_SIG_MASK = SPECIAL_SIG_MASK & ~mask }
+pub fn setTtyState(interactiveFd: int, savedPgrp: int, rootPid: int) {
+    INTERACTIVE_FD = interactiveFd
+    SAVED_TTY_PGRP = savedPgrp
+    ROOT_PID = rootPid
+}
+pub fn setChldTrap(w: mut &sc.Watch, on: bool) {
+    CHLD_TRAP_SET = if on { 1 } else { 0 }
+    if w.isWatched(sys.SIGCHLD) { w.setInterrupt(sys.SIGCHLD, on) }
+}
+
+// ---------------------------------------------------------------- arrivals (the handlers' work)
+
+// What record_pending_signo did: add to the pending set and remember the last signal for the
+// read builtin and the line editor. A fatal signal dies here, at a safe point.
+fn recordPendingSigno(sig: int) {
+    if ffi.peek(PENDING, sig) == 0 {
+        ffi.poke(PENDING, sig, byte(1))
+        PENDING_ANY += 1
+    }
+    if sig != sys.SIGCHLD || CHLD_TRAP_SET != 0 {
+        bb.setGotSignal(sig)             // for read_line_input / read builtin: "we got a signal"
+    }
+}
+
+// A signal a wait took from the inbox (the read builtin's or the line editor's io.poll), which
+// the shell still has to act on. Plain fn: shell_common's read builtin is given it as
+// ReadParams.note.
+pub fn noteSignal(sig: int) {
+    if sig >= 1 && sig <= 31 && (FATAL_ACTIVE & (1 << sig)) != 0 {
+        // restore_ttypgrp_and_killsig_or__exit: a safe point is the best a handler-free model
+        // can do, and the wait that took it was about to return to the shell anyway.
+        restoreTtypgrpAndKillsigOrExit(sig)
+    }
+    recordPendingSigno(sig)
+}
+
+fn drainPending(w: &sc.Watch) {
+    while true {
+        let sig = w.tryWait()
+        if sig <= 0 { break }
+        noteSignal(sig)
+    }
+}
+
+// Take every arrival that is waiting, without blocking. Safe points read the inbox at most once
+// a millisecond (shell_common's gate): a command loop is not a system call loop.
+pub fn pollPending(w: &sc.Watch) {
+    if !sc.pendingCheckDue() { return }
+    drainPending(w)
+}
+
+// The same, now: after a signal the shell sent itself, its trap must run before the next command.
+pub fn pollPendingNow(w: &sc.Watch) {
+    sc.forcePendingCheck()
+    drainPending(w)
+}
+
+// The next safe point must read the inbox (a signal this shell just sent itself).
+pub fn forcePendingCheck() { sc.forcePendingCheck() }
+
+// Restores tty foreground process group, and exits (sig <= 0: -EXITCODE) or kills itself with sig.
+pub fn restoreTtypgrpAndKillsigOrExit(sig: int): never {
+    // Careful: we can end up here after fork. Do not restore tty pgrp then, only the top-level
+    // shell process does that
+    if SAVED_TTY_PGRP != 0 && int(cGetpid()) == ROOT_PID {
+        // Disable all signals: job control, SIGPIPE, etc. Mostly paranoid measure, to prevent
+        // infinite SIGTTOU.
+        var all = ffi.alloc(128)
+        for i in 0..128 { all.set(i, byte(255)) }
+        cPthreadSigmask(i32(0), all.ptr(), nullPtr())
+        cTcsetpgrp(i32(INTERACTIVE_FD), i32(SAVED_TTY_PGRP))
+    }
+    // Not a signal, just exit
+    if sig <= 0 { sys.exitNow(-sig) }
+    killMyselfWithSig(sig)
+}
+
+// kill_myself_with_sig: the default action of sig, with everything unblocked and the runtime's
+// inbox out of the way.
+pub fn killMyselfWithSig(sig: int): never { task.dieBySignal(sig) }
+
+// ---------------------------------------------------------------- dispositions
+
+// pick_sighandler: what a signal's disposition is when it has no trap.
+pub fn pickSighandler(sig: int): int {
+    var handler = H_DFL
+    if sig < 32 {
+        let sigmask = 1 << sig
+        // is sig fatal?
+        if (FATAL_SIG_MASK & sigmask) != 0 {
+            handler = H_FATAL
+        } else if (SPECIAL_SIG_MASK & sigmask) != 0 {
+            handler = H_RECORD
+            // TTIN/TTOU/TSTP can't be set to record_pending_signo in order to ignore them: they
+            // will be raised in an endless loop when we try to do some terminal ioctls! We do
+            // have to _ignore_ these.
+            if (SPECIAL_JOBSTOP_SIGS & sigmask) != 0 { handler = H_IGN }
+        }
+    }
+    return handler
+}
+
+// install_sighandler: catch (an inbox), ignore or default. Returns the old disposition (H_DFL,
+// H_IGN, or H_RECORD for anything else).
+pub fn installSighandler(w: mut &sc.Watch, sig: int, kind: int): int {
+    let wasWatched = w.isWatched(sig)
+    let oldKind = if wasWatched { H_RECORD } else {
+        match task.disposition(sig) {
+            task.SignalDisposition.Default { H_DFL }
+            task.SignalDisposition.Ignore { H_IGN }
+            task.SignalDisposition.Caught { H_RECORD }
+        }
+    }
+    // FATAL_ACTIVE has bit sig (not sig-1) and only ever holds the fatal signals ABRT, PIPE and
+    // ALRM (all below 32); a real-time signal is never fatal in this model, and bit 64 would not
+    // fit. Leave it out of the mask.
+    let b = if sig < 32 { 1 << sig } else { 0 }
+    if kind == H_DFL || kind == H_IGN {
+        w.unwatch(sig, kind == H_IGN)
+        FATAL_ACTIVE = FATAL_ACTIVE & ~b
+        return oldKind
+    }
+    w.watch(sig)
+    if kind == H_RECORD {
+        w.setInterrupt(sig, !(sig == sys.SIGCHLD && CHLD_TRAP_SET == 0))
+        FATAL_ACTIVE = FATAL_ACTIVE & ~b
+    } else {
+        // A fatal signal must wake the waits; noteSignal gives it its default action.
+        w.setInterrupt(sig, true)
+        FATAL_ACTIVE = FATAL_ACTIVE | b
+    }
+    return oldKind
+}
+
+// The current disposition of sig without changing it (H_DFL, H_IGN, H_RECORD for a handler).
+pub fn currentDisposition(sig: int): int {
+    return match task.disposition(sig) {
+        task.SignalDisposition.Default { H_DFL }
+        task.SignalDisposition.Ignore { H_IGN }
+        task.SignalDisposition.Caught { H_RECORD }
+    }
+}
+
+// The line editor's mask: the signals that interrupt it plus SIGWINCH, which only redraws.
+// Watching SIGWINCH here is what C's lineedit did with its own sigaction.
+pub fn prepareLineEdit(w: mut &sc.Watch) {
+    w.watch(sys.SIGWINCH)
+    w.setInterrupt(sys.SIGWINCH, false)
+}
+
+pub fn lineEditMask(w: &sc.Watch): u64 {
+    return w.interruptMask() | (u64(1) << (sys.SIGWINCH - 1))
+}
+
+// The read builtin's mask: the signals that set bb_got_signal end it.
+pub fn readMask(w: &sc.Watch): u64 { return w.interruptMask() }
+
+// ---------------------------------------------------------------- the pending set
+
+pub fn pendingEmpty(w: &sc.Watch): bool {
+    pollPending(w)
+    return PENDING_ANY == 0
+}
+// The prompt's check before read_line_input. A SIGCHLD without a CHLD trap is not a signal to
+// act on here (its jobs are checked with waitpid anyway): the C leaves it in pending_set, where
+// it can race in just before the check and then, because check_and_run_traps zeroes
+// bb_got_signal, make the shell read EOF and exit (seen after "bg" continues a job). Take it
+// out of the set: the shell keeps reading.
+pub fn promptPending(w: &sc.Watch): bool {
+    pollPending(w)
+    if CHLD_TRAP_SET == 0 { pendingDel(sys.SIGCHLD) }
+    return PENDING_ANY != 0
+}
+
+pub fn pendingHas(w: &sc.Watch, sig: int): bool {
+    pollPending(w)
+    return ffi.peek(PENDING, sig) != 0
+}
+pub fn pendingAdd(sig: int) {
+    if ffi.peek(PENDING, sig) == 0 {
+        ffi.poke(PENDING, sig, byte(1))
+        PENDING_ANY += 1
+    }
+}
+pub fn pendingDel(sig: int) {
+    if ffi.peek(PENDING, sig) != 0 {
+        ffi.poke(PENDING, sig, byte(0))
+        PENDING_ANY -= 1
+    }
+}
+// The lowest pending signal, removed from the set (0: none).
+pub fn takePending(w: &sc.Watch): int {
+    pollPending(w)
+    if PENDING_ANY == 0 { return 0 }
+    var sig = 1
+    while sig < NSIG {
+        if ffi.peek(PENDING, sig) != 0 {
+            pendingDel(sig)
+            return sig
+        }
+        sig += 1
+    }
+    return 0
+}
+pub fn pendingClear() {
+    for i in 0..NSIG { ffi.poke(PENDING, i, byte(0)) }
+    PENDING_ANY = 0
+}
+
+// ---------------------------------------------------------------- waiting
+
+// The wait builtin's sleep: park until a signal of the inbox arrives and record it (the C does
+// sigsuspend with every signal blocked around the check; a signalfd cannot miss one).
+pub fn waitAny(w: &sc.Watch) {
+    let sig = w.wait(-1)
+    if sig > 0 { noteSignal(sig) }
+}
+
+// ---------------------------------------------------------------- fork and exec
+
+// Before fork(): nothing is blocked in hush (the C code does not block), kept for symmetry.
+pub fn beforeFork() {}
+
+// The first call in a child hush forked itself: the runtime's event loop is the parent's until
+// then, so it gets its own, with no watched signal, and the special dispositions the C child
+// inherits are installed again.
+pub fn afterForkChild(w: mut &sc.Watch) {
+    proc.afterFork()
+    w.reset()
+    pendingClear()
+    FATAL_ACTIVE = 0
+    let m = SPECIAL_SIG_MASK | FATAL_SIG_MASK
+    var sig = 1
+    while (m >> sig) != 0 {
+        if ((m >> sig) & 1) != 0 { installSighandler(mut &w, sig, pickSighandler(sig)) }
+        sig += 1
+    }
+}
+
+// In the forked child that keeps running the shell (subshell, backgrounded group): the
+// interactive-only dispositions are reset by the caller; the pending set is the child's own.
+pub fn afterForkChildShell() { pendingClear() }
+
+// In a forked child, just before exec: POSIX says fork clears the pending set in the child; the
+// runtime gives the watched signals their default action and unblocks every signal, keeping the
+// ignored ones ignored.
+pub fn prepareForExec() {
+    pendingClear()
+    proc.prepareExec()
+}
+
+// raise(sig) on the shell itself.
+pub fn raiseSelf(sig: int) {
+    cRaise(i32(sig))
+    forcePendingCheck()               // the next check must see it, not the one a millisecond later
+}
+
+// kill(pid, sig) with errors as sys.kill gives them.
+pub fn killPid(pid: int, sig: int): int { return int(cKill(i32(pid), i32(sig))) }

@@ -1,0 +1,164 @@
+// script: make a typescript of a terminal session. A port of util-linux/script.c.
+// applet: script
+
+import "../libbb/bb"
+import "../libbb/cfmt"
+import "../libbb/get_shell_name"
+import "../libbb/getopt"
+import "../libbb/sys"
+import "../libbb/sys_util"
+import "../libbb/xio"
+import "io"
+import "proc"
+
+const OPT_a: int = 1
+const OPT_c: int = 2
+const OPT_f: int = 4
+const OPT_q: int = 8
+const OPT_t: int = 16
+
+const ECHO: int = 8
+const EAGAIN: int = 11
+
+const BUFSZ: int = 4096
+
+fn nowSecs(): float {
+    let t = sys.clockGettime(sys.CLOCK_REALTIME)
+    return float(t.sec) + float(t.nsec / 1000) / 1000000.0f
+}
+
+pub fn main(argv: []str): int {
+    let longopts = "append\0\x00a" + "command\0\x01c" + "flush\0\x00f" + "quiet\0\x00q" + "timing\0\x02t"
+    let o = getopt.getopt32long(&argv, "^ac:fqt::\0?1", longopts)      // max one arg
+    let opt = o.flags
+    var fname = "typescript"
+    if len(o.argv) > 0 { fname = o.argv[0].clone() }
+    var mode = sys.O_CREAT | sys.O_TRUNC | sys.O_WRONLY
+    if opt & OPT_a != 0 { mode = sys.O_CREAT | sys.O_APPEND | sys.O_WRONLY }
+    var shellOpt = "-i"
+    if opt & OPT_c != 0 { shellOpt = "-c" }
+    let shellArg = if opt & OPT_c != 0 { o.arg('c').clone() } else { "" }
+    if opt & OPT_q == 0 { bb.outLine("Script started, file is " + fname) }
+    var tf = xio.outFd(2)
+    var hasTf = false
+    if opt & OPT_t != 0 && len(o.arg('t')) > 0 {
+        tf = xio.xfopenForWrite(&o.arg('t'))
+        hasTf = true
+    }
+    let shell = get_shell_name.getShellName()
+    // Some people run "script ... 0>&-". Ensure STDIN_FILENO is not closed.
+    sys_util.sanitizeStdio()
+    let pt = sys_util.xgetpty()
+    let pty = pt.fd
+    let ptyLine = pt.name.clone()
+    // get current stdin's tty params
+    var tt: []byte = array(60, byte(0))
+    let attrOk = sys.tcgetattr(0, mut &tt)
+    var win: []byte = array(8, byte(0))
+    let winszOk = sys.ioctl(0, sys_util.TIOCGWINSZ, mut &win)
+    var rtt: []byte = tt.clone()
+    sys_util.cfmakeraw(mut &rtt)
+    // rtt.c_lflag &= ~ECHO
+    rtt[12] = rtt[12] & byte(0xf7)
+    sys.tcsetattr(0, sys_util.TCSAFLUSH, &rtt)
+    // "script" from util-linux exits when child exits, we wouldn't wait for EOF from slave pty (output
+    // may be produced by grandchildren of child): signal(SIGCHLD, record_signo) in C, the child's pidfd
+    // in the poll here (proc.adopt). The C has no SIGWINCH handling ("TODO: pass window size changes
+    // down to slave?"), and neither has this.
+    // NB: no flush here: vfork() does not flush stdio and the child execs.
+    let child = sys.fork()
+    if child < 0 { bb.perrorMsgAndDie("vfork") }
+    if child != 0 {
+        // parent
+        var oldtime = float(sys.time())
+        let outfd = xio.xopen(&fname, mode)
+        var kid = proc.adopt(child)
+        // ndelay_on(pty)
+        sys.fcntl(pty, 4, sys.fcntl(pty, 3, 0) | sys.O_NONBLOCK)
+        var fdCount = 2
+        var buf: []byte = array(BUFSZ, byte(0))
+        var stdinOpen = true
+        var restored = false
+        var gotSignal = false
+        while (fdCount > 0 || kid.pidfd() >= 0) && !gotSignal {
+            var fds = [io.pollFd(pty, io.POLLIN)]
+            if stdinOpen { append(mut &fds, io.pollFd(0, io.POLLIN)) }
+            let pidfd = kid.pidfd()
+            if pidfd >= 0 { append(mut &fds, io.pollFd(pidfd, io.POLLIN)) }
+            match io.poll(mut &fds, -1, 0) {
+                Ok(_) {}
+                Err(_) { break }         // If child exits too quickly, we may get EIO: for example, try "script -c true"
+            }
+            if fds[0].revents != 0 {
+                let count = sys.safeRead(pty, mut &buf, BUFSZ)
+                let en = sys.errno()
+                if count <= 0 && en != EAGAIN {
+                    // err/eof from pty: exit
+                    restored = true
+                    break
+                }
+                if count > 0 {
+                    if opt & OPT_t != 0 {
+                        let newtime = nowSecs()
+                        let d = cfmt.fmtDouble("%f", 0, 0, 0, newtime - oldtime).unwrapOr("") + " " + count.toStr() + "\n"
+                        if hasTf { tf.write(&d) } else { sys.writeStr(2, &d) }
+                        oldtime = newtime
+                    }
+                    sys.fullWrite(1, &buf, count)
+                    sys.fullWrite(outfd, &buf, count)
+                }
+            }
+            var idx = 1
+            if stdinOpen {
+                if fds[idx].revents != 0 {
+                    let count = sys.safeRead(0, mut &buf, BUFSZ)
+                    if count <= 0 {
+                        // err/eof from stdin: don't read stdin anymore
+                        stdinOpen = false
+                        fdCount -= 1
+                    } else {
+                        sys.fullWrite(pty, &buf, count)
+                    }
+                }
+                idx += 1
+            }
+            if pidfd >= 0 && fds[idx].revents != 0 { gotSignal = true }     // SIGCHLD
+            if !stdinOpen && pidfd < 0 { break }
+        }
+        if !restored {
+            // pty is in O_NONBLOCK mode, we exit as soon as buffer is empty
+            var loop = 999
+            while true {
+                loop -= 1
+                if loop == 0 { break }
+                let count = sys.safeRead(pty, mut &buf, BUFSZ)
+                if count <= 0 { break }
+                sys.fullWrite(1, &buf, count)
+                sys.fullWrite(outfd, &buf, count)
+            }
+        }
+        if attrOk == 0 { sys.tcsetattr(0, sys_util.TCSAFLUSH, &tt) }
+        if opt & OPT_q == 0 { bb.outLine("Script done, file is " + fname) }
+        if hasTf { tf.close() }
+        kid.release()                    // the C never waits for it
+        return 0
+    }
+    // child: make pty slave to be input, output, error; run shell
+    proc.afterFork()
+    sys.close(pty)       // close pty master
+    sys.close(0)
+    xio.xopen(&ptyLine, sys.O_RDWR)       // uses fd 0
+    xio.xdup2(0, 1)
+    xio.xdup2(0, 2)
+    // copy our original stdin tty's parameters to pty
+    if attrOk == 0 { sys.tcsetattr(0, sys_util.TCSAFLUSH, &tt) }
+    if winszOk == 0 { sys.ioctl(0, sys_util.TIOCSWINSZ, mut &win) }
+    // set pty as a controlling tty
+    sys.setsid()
+    sys.ioctlInt(0, sys_util.TIOCSCTTY, 0)
+    var args: []str = [shell.clone(), shellOpt]
+    if opt & OPT_c != 0 { append(mut &args, shellArg) }
+    proc.prepareExec()
+    sys.execv(&shell, &args)
+    bb.perrorMsgAndDie(&shell)
+}

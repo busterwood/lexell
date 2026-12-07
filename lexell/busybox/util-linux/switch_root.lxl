@@ -1,0 +1,264 @@
+// switch_root: a port of util-linux/switch_root.c.
+// applet: switch_root run-init
+//
+// Copyright 2005 Rob Landley <rob@landley.net>
+//
+// Switch from rootfs to another filesystem as the root of the mount tree.
+//
+// CONFIG_RUN_INIT is on in defconfig and shares this C file; the C takes the
+// run_init branch when applet_name[0] is not 's' (ENABLE_SWITCH_ROOT &&
+// (!ENABLE_RUN_INIT || applet_name[0] == 's')), so main branches on the name.
+
+import "../libbb/bb"
+import "../libbb/capability"
+import "../libbb/getopt"
+import "../libbb/sys"
+import "../libbb/xfuncs_j"
+import "../libbb/xio"
+
+const MS_MOVE: int = 8192
+
+// Make up for header deficiencies
+const RAMFS_MAGIC: int = 0x858458f6
+const TMPFS_MAGIC: int = 0x01021994
+
+fn xstat(path: &str): sys.Stat {
+    match sys.stat(path) {
+        Some(s) { return s }
+        None { bb.perrorMsgAndDie("can't stat '" + path + "'") }
+    }
+}
+
+// Recursively delete contents of rootfs
+fn deleteContents(directory: &str, rootdev: int) {
+    // Don't descend into other filesystems
+    match sys.lstat(directory) {
+        Some(st) {
+            if st.dev != rootdev { return }
+            // Recursively delete the contents of directories
+            if st.isDir() {
+                // iterate_on_dir: a failed opendir is not an error
+                match sys.readdirAll(directory) {
+                    Some(ents) {
+                        for d in &ents {
+                            match bb.concatSubpath(directory, &d.name) {
+                                Some(newdir) {
+                                    // not . or ..
+                                    deleteContents(&newdir, rootdev)
+                                }
+                                None {}
+                            }
+                        }
+                    }
+                    None {}
+                }
+            } else {
+                // It wasn't a directory, zap it
+                sys.unlink(directory)
+            }
+        }
+        None { return }
+    }
+}
+
+// open_read_close(path, buf, count): the bytes read, or -1 when it can't be
+// opened. A short file returns what it has.
+fn openReadClose(path: &str, max: int): Option[[]byte] {
+    let fd = sys.open(path, sys.O_RDONLY)
+    if fd < 0 { return None }
+    var out: []byte = []
+    var buf: []byte = array(max, byte(0))
+    while len(out) < max {
+        let r = sys.safeRead(fd, mut &buf, max - len(out))
+        if r < 0 { sys.close(fd); return None }
+        if r == 0 { break }
+        for i in 0..r { append(mut &out, buf[i]) }
+    }
+    sys.close(fd)
+    return Some(out)
+}
+
+// sscanf(buf, "%u %u", &lo, &hi): the two unsigned ints, None unless both parse.
+fn scanTwoUints(s: &str): Option[[]int] {
+    var i = 0
+    var vals: []int = []
+    while len(vals) < 2 {
+        while i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') { i += 1 }
+        var neg = false
+        if i < len(s) && (s[i] == '+' || s[i] == '-') { neg = s[i] == '-'; i += 1 }
+        if i >= len(s) || s[i] < '0' || s[i] > '9' { return None }
+        var v = 0
+        while i < len(s) && s[i] >= '0' && s[i] <= '9' {
+            v = v * 10 + int(s[i] - '0')
+            if v > 0xFFFFFFFF { v = v & 0xFFFFFFFF }
+            i += 1
+        }
+        append(mut &vals, if neg { (0 -% v) & 0xFFFFFFFF } else { v })
+    }
+    return Some(vals)
+}
+
+fn dropCapset(capIdx: int) {
+    var caps = capability.getcaps()
+    // caps.data[CAP_TO_INDEX(cap_idx)].inheritable &= ~CAP_TO_MASK(cap_idx)
+    caps.setInheritable(capIdx, false)
+    if capability.capset(&caps) != 0 { bb.perrorMsgAndDie("capset") }
+}
+
+fn dropBoundingSet(capIdx: int) {
+    var ret = sys.prctl(23, capIdx, 0, 0, 0)          // PR_CAPBSET_READ
+    if ret < 0 { bb.perrorMsgAndDie("prctl: PR_CAPBSET_READ") }
+    if ret == 1 {
+        ret = sys.prctl(24, capIdx, 0, 0, 0)          // PR_CAPBSET_DROP
+        if ret != 0 { bb.perrorMsgAndDie("prctl: PR_CAPBSET_DROP") }
+    }
+}
+
+fn dropUsermodehelper(filename: &str, capIdx: int) {
+    // buf[sizeof(int)*3 * 2 + 8]: 32 bytes, 31 read
+    let got = match openReadClose(filename, 31) {
+        Some(b) { b }
+        None { return }                                // assuming files do not exist
+    }
+    let vals = match scanTwoUints(strFromBytes(&got)) {
+        Some(v) { v }
+        None { bb.perrorMsgAndDie("can't parse file '" + filename + "'") }
+    }
+    var lo = vals[0]
+    var hi = vals[1]
+    if capIdx < 32 {
+        lo = lo & ~(1 << capIdx)
+    } else {
+        hi = hi & ~(1 << (capIdx - 32))
+    }
+    let fd = xio.xopen(filename, sys.O_WRONLY)
+    xio.xwriteStr(fd, lo.toStr() + " " + hi.toStr())
+    sys.close(fd)
+}
+
+fn dropCapabilities(list: &str) {
+    // strtok_r(string, ","): empty fields are skipped
+    for cap in strings_splitComma(list) {
+        let capIdx = capability.capNameToNumber(cap)
+        dropUsermodehelper("/proc/sys/kernel/usermodehelper/bset", capIdx)
+        dropUsermodehelper("/proc/sys/kernel/usermodehelper/inheritable", capIdx)
+        dropBoundingSet(capIdx)
+        dropCapset(capIdx)
+        bb.errorMsg("dropped capability: " + cap)
+    }
+}
+
+fn strings_splitComma(s: &str): []str {
+    var out: []str = []
+    var start = 0
+    for i in 0..len(s) {
+        if s[i] == ',' {
+            if i > start { append(mut &out, s[start..i].clone()) }
+            start = i + 1
+        }
+    }
+    if start < len(s) { append(mut &out, s[start..len(s)].clone()) }
+    return out
+}
+
+fn statfsType(path: &str): int {
+    var raw: []byte = array(120, byte(0))
+    // this never fails for "/"
+    if sys.statfsRaw(path, mut &raw) != 0 { return 0 }
+    // struct statfs.f_type, the first long
+    return int(raw[0]) | (int(raw[1]) << 8) | (int(raw[2]) << 16) | (int(raw[3]) << 24)
+}
+
+pub fn main(argv: []str): int {
+    var console: Option[str] = None
+    var dryRun = false
+
+    // Parse args. '+': stop at first non-option
+    // The C takes the switch_root branch when applet_name[0] == 's'.
+    let isSwitchRoot = len(bb.applet()) > 0 && bb.applet()[0] == 's'
+    let opts = if isSwitchRoot {
+        // -c CONSOLE_DEV: Reopen stdio to DEV after switch
+        getopt.getopt32(&argv, "^+c:\0-2")
+    } else {
+        // run-init: -d CAPS drops capabilities, -n is a dry run
+        getopt.getopt32(&argv, "^+c:d:n\0-2")
+    }
+    if opts.count('c') > 0 { console = Some(opts.arg('c').clone()) }
+    if !isSwitchRoot {
+        dryRun = opts.on('n')
+        if opts.count('d') > 0 { dropCapabilities(opts.arg('d')) }
+    }
+    let args = &opts.argv
+    if len(args) < 2 { bb.showUsage() }
+    let newroot = args[0].clone()
+
+    // Change to new root directory and verify it's a different fs
+    xfuncs_j.xchdir(&newroot)
+    let st0 = xstat("/")
+    let rootdev = st0.dev
+    let st1 = xstat(".")
+    if st1.dev == rootdev {
+        // Show usage, it says new root must be a mountpoint
+        bb.showUsage()
+    }
+    if !dryRun && sys.getpid() != 1 {
+        // Show usage, it says we must be PID 1
+        bb.showUsage()
+    }
+
+    // Additional sanity checks: we're about to rm -rf /, so be REALLY SURE
+    // we mean it. I could make this a CONFIG option, but I would get email
+    // from all the people who WILL destroy their filesystems.
+    match sys.stat("/init") {
+        Some(st) {
+            if !st.isReg() {
+                bb.errorMsgAndDie("'/init' is not a regular file")
+            }
+        }
+        None { bb.errorMsgAndDie("'/init' is not a regular file") }
+    }
+    let ftype = statfsType("/")
+    if ftype != RAMFS_MAGIC && ftype != TMPFS_MAGIC {
+        bb.errorMsgAndDie("root filesystem is not ramfs/tmpfs")
+    }
+
+    if !dryRun {
+        // Zap everything out of rootdev
+        deleteContents("/", rootdev)
+
+        // Overmount / with newdir and chroot into it
+        if sys.mount(".", "/", "", MS_MOVE, "") != 0 {
+            // For example, fails when newroot is not a mountpoint
+            bb.perrorMsgAndDie("error moving root")
+        }
+    }
+    // The chdir is needed to recalculate "." and ".." links
+    xfuncs_j.xchroot(".")
+
+    // If a new console specified, redirect stdin/stdout/stderr to it
+    match &console {
+        Some(c) {
+            let fd = xio.openOrWarn(c, sys.O_RDWR)
+            if fd >= 0 {
+                xio.xmoveFd(fd, 0)
+                xio.xdup2(0, 1)
+                xio.xdup2(0, 2)
+            }
+        }
+        None {}
+    }
+
+    // Exec NEW_INIT (argv points at it; the remaining arguments follow)
+    if dryRun {
+        // Does NEW_INIT look like it can be executed?
+        // (The C's xstat/S_ISREG check is commented out.)
+        if sys.access(args[0], 1) == 0 {            // X_OK
+            return 0
+        }
+    } else {
+        var initArgs: []str = []
+        for i in 1..len(args) { append(mut &initArgs, args[i].clone()) }
+        sys.execv(&initArgs[0], &initArgs)
+    }
+    bb.perrorMsgAndDie("can't execute '" + args[0] + "'")
+}

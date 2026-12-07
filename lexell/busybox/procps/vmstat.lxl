@@ -1,0 +1,298 @@
+// vmstat: a port of procps/vmstat.c.
+// applet: vmstat
+
+import "../libbb/bb"
+import "../libbb/getopt"
+import "../libbb/human_readable_f"
+import "../libbb/num"
+import "../libbb/scan_f"
+import "../libbb/sys"
+import "../libbb/termsize_f"
+import "../libbb/xio"
+
+const OPT_n: int = 1 << 0
+
+const FROM_PROC_STAT: int = 1
+const FROM_PROC_STAT_CPU: int = 2
+const FROM_PROC_VMSTAT: int = 3
+const FROM_PROC_MEMINFO: int = 4
+const M_DELTA: int = 0x81                // differentiate
+const M_DPERCENT: int = 0x83             // DELTA + sum and scale to 100
+const M_DECREMENT: int = 0x84            // decrement (exclude self proc)
+const MOD_DELTA: int = 0x01
+const MOD_PERCENT: int = 0x02
+const MOD_DECREMENT: int = 0x04
+
+const NCOLS: int = 18
+
+// Column descriptors: width, from, mod, fromspec (a name, or the number of the stat_cpu column)
+type Col = value record { width: int; from: int; mod: int; fromspec: str; cpuIdx: int }
+
+fn coldescs(): []Col {
+    return [
+        Col{width: 2, from: FROM_PROC_STAT, mod: M_DECREMENT, fromspec: "procs_running", cpuIdx: 0},
+        Col{width: 2, from: FROM_PROC_STAT, mod: 0, fromspec: "procs_blocked", cpuIdx: 0},
+        Col{width: 6, from: FROM_PROC_MEMINFO, mod: 0, fromspec: "_1", cpuIdx: 0},                 // SwapTotal - SwapFree
+        Col{width: 6, from: FROM_PROC_MEMINFO, mod: 0, fromspec: "MemFree", cpuIdx: 0},
+        Col{width: 6, from: FROM_PROC_MEMINFO, mod: 0, fromspec: "Buffers", cpuIdx: 0},
+        Col{width: 6, from: FROM_PROC_MEMINFO, mod: 0, fromspec: "_2", cpuIdx: 0},                 // Cached + SReclaimable
+        Col{width: 4, from: FROM_PROC_VMSTAT, mod: M_DELTA, fromspec: "pswpin", cpuIdx: 0},
+        Col{width: 4, from: FROM_PROC_VMSTAT, mod: M_DELTA, fromspec: "pswpout", cpuIdx: 0},
+        Col{width: 5, from: FROM_PROC_VMSTAT, mod: M_DELTA, fromspec: "pgpgin", cpuIdx: 0},
+        Col{width: 5, from: FROM_PROC_VMSTAT, mod: M_DELTA, fromspec: "pgpgout", cpuIdx: 0},
+        Col{width: 4, from: FROM_PROC_STAT, mod: M_DELTA, fromspec: "intr", cpuIdx: 0},
+        Col{width: 4, from: FROM_PROC_STAT, mod: M_DELTA, fromspec: "ctxt", cpuIdx: 0},
+        Col{width: 2, from: FROM_PROC_STAT_CPU, mod: M_DPERCENT, fromspec: "", cpuIdx: 0x0d},        // user
+        Col{width: 2, from: FROM_PROC_STAT_CPU, mod: M_DPERCENT, fromspec: "", cpuIdx: 0x0b},        // system
+        Col{width: 2, from: FROM_PROC_STAT_CPU, mod: M_DPERCENT, fromspec: "", cpuIdx: 0x04},        // idle
+        Col{width: 2, from: FROM_PROC_STAT_CPU, mod: M_DPERCENT, fromspec: "", cpuIdx: 0x05},        // iowait
+        Col{width: 2, from: FROM_PROC_STAT_CPU, mod: M_DPERCENT, fromspec: "", cpuIdx: 0x08},        // steal
+        Col{width: 2, from: FROM_PROC_STAT_CPU, mod: M_DPERCENT, fromspec: "", cpuIdx: 0x0c}         // guest
+    ]
+}
+
+// Finds a column in coldescs[] that has the the given from and fromspec, or -1.
+fn findCol(cols: &[]Col, from: int, fromspec: &str): int {
+    for i in 0..len(cols) {
+        if cols[i].from == from && cols[i].fromspec == fromspec { return i }
+    }
+    return -1
+}
+
+// "%31s" followed by up to k unsigned numbers: the count of conversions and the numbers.
+type Row = record { n: int; label: str; nums: []u64 }
+
+fn scanRow(line: &str, k: int): Row {
+    var r = Row{n: 0, label: "", nums: []}
+    let w = scan_f.scanWord(line, 0, 31)
+    if !w.ok { return r }
+    r.n = 1
+    r.label = w.word.clone()
+    var at = w.next
+    for i in 0..k {
+        let v = scan_f.scanU64(line, at)
+        if !v.ok { break }
+        append(mut &r.nums, v.value)
+        r.n += 1
+        at = v.next
+    }
+    return r
+}
+
+fn readLines(path: &str, size: int): []str {
+    var f = xio.xfopenForRead(path)
+    var out: []str = []
+    while true {
+        match f.getlineNl() {
+            Some(l) {
+                for p in scan_f.fgetsPieces(&l, size) { append(mut &out, p) }
+            }
+            None { break }
+        }
+    }
+    f.close()
+    return out
+}
+
+// Reads current system state into the data array elements corresponding to coldescs[] columns.
+fn loadRow(cols: &[]Col): []u64 {
+    var data: []u64 = array(NCOLS, u64(0))
+    var swapFree = u64(0)
+    var swapTotal = u64(0)
+    var cached = u64(0)
+    var sReclaimable = u64(0)
+
+    // FROM_PROC_STAT and FROM_PROC_STAT_CPU
+    for line in readLines("/proc/stat", 256) {
+        let r = scanRow(&line, 10)
+        if r.n == 11 && r.label == "cpu" {
+            // num[1..10] are user nice system idle iowait irq softirq steal guest guest_nice
+            var num: []u64 = array(14, u64(0))
+            for i in 0..10 { num[i + 1] = r.nums[i] }
+            num[0xb] = num[3] +% num[6] +% num[7]               // system + irq + softirq
+            num[0xc] = num[9] +% num[10]                        // guest + guest_nice
+            num[0xd] = num[1] +% num[2] -% num[0xc]             // user + nice - pseudo_gu
+            for i in 0..len(cols) {
+                if cols[i].from == FROM_PROC_STAT_CPU { data[i] = num[cols[i].cpuIdx] }
+            }
+        } else if r.n >= 2 {
+            let colnum = findCol(cols, FROM_PROC_STAT, &r.label)
+            if colnum != -1 { data[colnum] = r.nums[0] }
+        }
+    }
+
+    // FROM_PROC_VMSTAT
+    for line in readLines("/proc/vmstat", 256) {
+        let r = scanRow(&line, 1)
+        if r.n == 2 {
+            let colnum = findCol(cols, FROM_PROC_VMSTAT, &r.label)
+            if colnum != -1 { data[colnum] = r.nums[0] }
+        }
+    }
+
+    // FROM_PROC_MEMINFO
+    for line in readLines("/proc/meminfo", 256) {
+        // sscanf(line, "%31[^:]: %llu", label, &num) == 2
+        var label = ""
+        var i = 0
+        while i < len(line) && line[i] != ':' && len(label) < 31 {
+            label.addByte(line[i])
+            i += 1
+        }
+        if len(label) == 0 || i >= len(line) || line[i] != ':' { continue }
+        let v = scan_f.scanU64(&line, i + 1)
+        if !v.ok { continue }
+        let num = v.value
+        // Store some values for computed (pseudo) values
+        if label == "SwapTotal" {
+            swapTotal = num
+        } else if label == "SwapFree" {
+            swapFree = num
+        } else if label == "Cached" {
+            cached = num
+        } else if label == "SReclaimable" {
+            sReclaimable = num
+        }
+        let colnum = findCol(cols, FROM_PROC_MEMINFO, &label)
+        if colnum != -1 { data[colnum] = num }
+    }
+
+    // "Pseudo" items computed from other items
+    data[2] = swapTotal -% swapFree
+    data[5] = cached +% sReclaimable
+    return data
+}
+
+fn padLeft(s: &str, w: int): str {
+    var r = s.clone()
+    while len(r) < w { r = " " + r }
+    return r
+}
+
+// Modify, format and print a row of data values
+fn printRow(cols: &[]Col, interval: int, data: &[]u64, oldData: &[]u64) {
+    // Note: all DELTA counters are truncated to 32 bits here.
+    var percentSum = 0                   // uint32_t
+    var delta32: []int = array(NCOLS, 0)
+    var vshift = 0
+    for i in 0..len(cols) {
+        if cols[i].mod & MOD_DELTA != 0 {
+            var value = int((data[i] -% oldData[i]) & u64(0xffffffff))
+            // For some counters, kernel does not guarantee that they never go backwards.
+            if value >= 0x80000000 { value = 0 }
+            delta32[i] = value
+            if cols[i].mod & MOD_PERCENT != 0 {
+                // Ensure deltas < 2^32 / 128 (0x2000000) and percent_sum can't overflow
+                while (value >> vshift) >= 0x2000000 {
+                    percentSum = percentSum >> 1
+                    vshift += 1
+                }
+                percentSum += value >> vshift
+                percentSum &= 0xffffffff
+            }
+        }
+    }
+
+    var overrun = 0
+    var isFirst = true
+    var out = ""
+    for i in 0..len(cols) {
+        var value = if cols[i].mod & MOD_DELTA != 0 { u64(delta32[i]) } else { data[i] }
+
+        // the !0 check is needed in MOD_DECREMENT, might as well do it sooner
+        if value != u64(0) {
+            if cols[i].mod & MOD_PERCENT != 0 && percentSum != 0 {
+                value = u64(100 * ((int(value) & 0xffffffff) >> vshift) / percentSum)
+                // sanity check + show "99" for 100% to not overflow col width
+                if value >= u64(100) { value = u64(99) }
+            }
+            if cols[i].mod & MOD_DECREMENT != 0 { value = value -% u64(1) }
+        }
+
+        if !isFirst { out += " " }
+        isFirst = false
+        // memory can easily overflow the columns: shorten the next field width if previous field overflowed.
+        var width = cols[i].width - overrun
+        if width < 0 { width = 0 }
+        var printed = ""
+        if (cols[i].width >> 1) == 4 / 2 {
+            // si/so/bi/bo/in/cs display rate per second:
+            var v = value
+            if interval != 0 { v = v / u64(interval) }
+            var buf45 = ""
+            if cols[i].width == 4 {
+                buf45 = human_readable_f.smartUlltoa4(int(v), " kmgtpezy")
+            } else {
+                buf45 = human_readable_f.smartUlltoa5(int(v), " kmgtpezy")
+            }
+            var k = 0
+            while k < len(buf45) && num.isSpace(buf45[k]) { k += 1 }
+            printed = padLeft(&buf45[k..len(buf45)], width)
+        } else {
+            printed = padLeft(&value.toStr(), width)
+        }
+        out += printed
+        overrun += len(printed) - cols[i].width
+    }
+    bb.out(out + "\n")
+}
+
+// Print column header rows
+fn printHeader() {
+    // The header is constant
+    bb.out("procs -----------memory---------- ---swap-- -----io---- -system-- -------cpu-------\n r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st gu\n")
+}
+
+pub fn main(argv: []str): int {
+    let cols = coldescs()
+    // Parse and process arguments
+    let o = getopt.getopt32(&argv, "n")
+    let opt = o.flags
+    let args = &o.argv
+    var interval = 0
+    var count = 1
+    var ai = 0
+    if ai < len(args) {
+        interval = num.xatoiPositive(&args[ai])            // 4.0.4 requires nonzero, we don't care
+        count = 0                                          // "infinity"
+        ai += 1
+        if ai < len(args) {
+            count = num.xatoiPositive(&args[ai])
+            // 4.0.4 (unless -y) treats explicit count of zero as if it's 1
+            if count == 0 { count += 1 }
+        }
+    }
+
+    // Prepare to re-print the header row after it scrolls off
+    var height = 0
+    if opt & OPT_n == 0 {
+        height = termsize_f.getTerminalWidthHeight(1).height
+        // match 4.0.4 behavior: re-print header if terminal has 4 or more lines
+        height -= 3                                        // can become zero or negative
+    }
+
+    var prev = loadRow(&cols)                              // prevents incorrect deltas in 1st sample
+    var row = 0
+    // Main loop
+    while true {
+        if row == 0 {
+            printHeader()
+            row = height
+        }
+        row -= 1
+        // height <= 0: -n, or 3 or fewer lines in terminal: do not count down, never become zero
+        if row < 0 { row = -1 }
+
+        let data = loadRow(&cols)
+        printRow(&cols, interval, &data, &prev)
+
+        count -= 1
+        if count < 0 { count = -1 }
+        if count == 0 { break }                            // count was >0 and become zero?
+
+        prev = data.clone()
+        bb.flushAll()
+        sys.nanosleep(interval, 0)
+    }
+    return 0
+}

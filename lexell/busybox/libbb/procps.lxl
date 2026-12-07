@@ -1,0 +1,620 @@
+// libbb/procps.c: the /proc scanner (procps_scan), read_cmdline, the user and
+// group name lookups, and the smaps reader. FEATURE_SHOW_THREADS,
+// FEATURE_TOPMEM, FEATURE_TOP_SMP_PROCESS and FEATURE_PS_ADDITIONAL_COLUMNS
+// are on in defconfig; FEATURE_FAST_TOP and SELINUX are off.
+//
+// Differences from C: procps_scan(sp, flags) becomes newScan() (alloc, dies
+// when /proc cannot be opened) and the method scan(flags), which returns false
+// at the end of the list (C returns NULL and frees). The directory list of
+// /proc is read when the scan starts. get_cached_username/get_cached_groupname
+// keep the first answer for each id for the life of the process, in a name
+// field of USERNAME_MAX_SIZE bytes, like get_cached().
+
+import "strings"
+import "./bb"
+import "./bb_pwd"
+import "./num"
+import "./sys"
+import "./xio"
+
+pub const PSSCAN_PID: int = 1 << 0
+pub const PSSCAN_PPID: int = 1 << 1
+pub const PSSCAN_PGID: int = 1 << 2
+pub const PSSCAN_SID: int = 1 << 3
+pub const PSSCAN_UIDGID: int = 1 << 4
+pub const PSSCAN_COMM: int = 1 << 5
+pub const PSSCAN_ARGV0: int = 1 << 7
+pub const PSSCAN_EXE: int = 1 << 8
+pub const PSSCAN_STATE: int = 1 << 9
+pub const PSSCAN_VSZ: int = 1 << 10
+pub const PSSCAN_RSS: int = 1 << 11
+pub const PSSCAN_STIME: int = 1 << 12
+pub const PSSCAN_UTIME: int = 1 << 13
+pub const PSSCAN_TTY: int = 1 << 14
+pub const PSSCAN_SMAPS: int = 1 << 15
+pub const PSSCAN_ARGVN: int = 1 << 16
+pub const PSSCAN_START_TIME: int = 1 << 18
+pub const PSSCAN_CPU: int = 1 << 19
+pub const PSSCAN_NICE: int = 1 << 20
+pub const PSSCAN_RUIDGID: int = 1 << 21
+pub const PSSCAN_TASKS: int = 1 << 22
+
+pub const COMM_LEN: int = 16
+const PROCPS_BUFSIZE: int = 1024
+
+// id_to_name_map_t.name, safe_strncpy'd: at most USERNAME_MAX_SIZE-1 bytes.
+// USERNAME_MAX_SIZE is 32 - sizeof(uid_t).
+const USERNAME_MAX_SIZE: int = 28
+
+var CACHE_USER_ID: []int = []
+var CACHE_USER_NAME: []str = []
+var CACHE_GROUP_ID: []int = []
+var CACHE_GROUP_NAME: []str = []
+
+// safe_strncpy(name, x2x_utoa(id), sizeof(name)).
+fn cachedName(s: &str): str {
+    if len(s) >= USERNAME_MAX_SIZE { return s[0..USERNAME_MAX_SIZE - 1].clone() }
+    return s.clone()
+}
+
+// get_cached: the name cached for id, else x2x_utoa(id) cached. Never misses:
+// an unknown id gives its number.
+fn getCached(userGroup: int, id: int, x2x: &fn(int): str): str {
+    let uid = id & 0xffffffff
+    var ids = if userGroup == 0 { CACHE_USER_ID.clone() } else { CACHE_GROUP_ID.clone() }
+    var names = if userGroup == 0 { CACHE_USER_NAME.clone() } else { CACHE_GROUP_NAME.clone() }
+    for i in 0..len(ids) {
+        if ids[i] == uid { return names[i].clone() }
+    }
+    let name = cachedName(x2x(uid))
+    append(mut &ids, uid)
+    append(mut &names, name.clone())
+    if userGroup == 0 {
+        CACHE_USER_ID = ids
+        CACHE_USER_NAME = names
+    } else {
+        CACHE_GROUP_ID = ids
+        CACHE_GROUP_NAME = names
+    }
+    return name
+}
+
+// get_cached_username / get_cached_groupname: the name, or the number.
+pub fn getCachedUsername(uid: int): str { return getCached(0, uid, bb_pwd.uid2unameUtoa) }
+pub fn getCachedGroupname(gid: int): str { return getCached(1, gid, bb_pwd.gid2groupUtoa) }
+// clear_username_cache: the seen ids are looked up again.
+pub fn clearUsernameCache() {
+    CACHE_USER_ID = []
+    CACHE_USER_NAME = []
+    CACHE_GROUP_ID = []
+    CACHE_GROUP_NAME = []
+}
+
+// procps_status_t. The fields from vsz on are zeroed for each process; they
+// are "0/NULL if failed to determine (or not requested)".
+pub type ProcStatus = record {
+    entries: []sys.Dirent
+    idx: int
+    taskEntries: []sys.Dirent
+    taskIdx: int
+    inTask: bool
+    shiftPagesToBytes: int
+    shiftPagesToKb: int
+    pub argvLen: int
+    pub argvBuf: str            // the whole cmdline (PSSCAN_ARGVN: argvLen bytes)
+    pub argv0: str              // argv[0] as C sees it (up to the first NUL)
+    pub hasArgv0: bool          // argv0 != NULL
+    pub exe: str
+    pub hasExe: bool            // exe != NULL
+    pub mainThreadPid: int
+    pub vsz: int
+    pub rss: int
+    pub stime: int
+    pub utime: int
+    pub startTime: int
+    pub pid: int
+    pub ppid: int
+    pub pgid: int
+    pub sid: int
+    pub uid: int
+    pub gid: int
+    pub ruid: int
+    pub rgid: int
+    pub niceness: int
+    pub ttyMajor: int
+    pub ttyMinor: int
+    pub mappedRw: int
+    pub mappedRo: int
+    pub sharedClean: int
+    pub sharedDirty: int
+    pub privateClean: int
+    pub privateDirty: int
+    pub stack: int
+    pub state: str              // state[3]: "S  ", "SW<", ...
+    pub comm: str
+    pub lastSeenOnCpu: int
+}
+
+// alloc_procps_scan: opens /proc (dies when it cannot).
+pub fn newScan(): ProcStatus {
+    var n = sys.sysconf(sys.SC_PAGESIZE)
+    var shift = 0
+    while true {
+        n = n >> 1
+        if n == 0 { break }
+        shift += 1
+    }
+    var entries: []sys.Dirent = []
+    match sys.readdirAll("/proc") {
+        Some(es) { entries = es }
+        None { bb.perrorMsgAndDie("can't open '/proc'") }
+    }
+    return ProcStatus{entries: entries, idx: 0, taskEntries: [], taskIdx: 0, inTask: false,
+        shiftPagesToBytes: shift, shiftPagesToKb: shift - 10, argvLen: 0, argvBuf: "", argv0: "",
+        hasArgv0: false, exe: "", hasExe: false, mainThreadPid: 0, vsz: 0, rss: 0, stime: 0, utime: 0,
+        startTime: 0, pid: 0, ppid: 0, pgid: 0, sid: 0, uid: 0, gid: 0, ruid: 0, rgid: 0, niceness: 0,
+        ttyMajor: 0, ttyMinor: 0, mappedRw: 0, mappedRo: 0, sharedClean: 0, sharedDirty: 0,
+        privateClean: 0, privateDirty: 0, stack: 0, state: "", comm: "", lastSeenOnCpu: 0}
+}
+
+// read_to_buf: up to PROCPS_BUFSIZE-1 bytes of the file with one read; None
+// when it cannot be opened or read.
+fn readToBuf(path: &str): Option[str] {
+    let fd = sys.open(path, sys.O_RDONLY)
+    if fd < 0 { return None }
+    var b: []byte = array(PROCPS_BUFSIZE, byte(0))
+    let n = sys.read(fd, mut &b, PROCPS_BUFSIZE - 1)
+    sys.close(fd)
+    if n < 0 { return None }
+    return Some(strFromBytes(&b[0..n]))
+}
+
+// sscanf's %u / %lu / %d / %ld: an optional sign and the digits at the start of the token.
+fn scanInt(tok: &str): Option[int] {
+    var i = 0
+    var neg = false
+    if i < len(tok) && (tok[i] == '-' || tok[i] == '+') {
+        neg = tok[i] == '-'
+        i += 1
+    }
+    var v = 0
+    var any = false
+    while i < len(tok) && tok[i] >= '0' && tok[i] <= '9' {
+        v = v *% 10 +% int(tok[i] - '0')
+        any = true
+        i += 1
+    }
+    if !any { return None }
+    return Some(if neg { 0 -% v } else { v })
+}
+
+fn cutNul(s: &str): str {
+    for i in 0..len(s) { if s[i] == 0 { return s[0..i].clone() } }
+    return s.clone()
+}
+
+fn (sp: mut &ProcStatus) reset() {
+    sp.vsz = 0
+    sp.rss = 0
+    sp.stime = 0
+    sp.utime = 0
+    sp.startTime = 0
+    sp.pid = 0
+    sp.ppid = 0
+    sp.pgid = 0
+    sp.sid = 0
+    sp.uid = 0
+    sp.gid = 0
+    sp.ruid = 0
+    sp.rgid = 0
+    sp.niceness = 0
+    sp.ttyMajor = 0
+    sp.ttyMinor = 0
+    sp.mappedRw = 0
+    sp.mappedRo = 0
+    sp.sharedClean = 0
+    sp.sharedDirty = 0
+    sp.privateClean = 0
+    sp.privateDirty = 0
+    sp.stack = 0
+    sp.state = ""
+    sp.comm = ""
+    sp.lastSeenOnCpu = 0
+}
+
+// fast_strtoul_10 / fast_strtoull_16 on s at pos: the number, the position
+// after the byte that ended it ("We skip trailing space!").
+pub type Fast = value record { pub value: int; pub next: int }
+
+pub fn fastStrtoul10(s: &str, pos: int): Fast {
+    var i = pos
+    var n = 0
+    if i < len(s) {
+        n = int(s[i]) - 48
+        i += 1
+    }
+    while i < len(s) && s[i] > ' ' {
+        n = n *% 10 +% (int(s[i]) - 48)
+        i += 1
+    }
+    return Fast{value: n, next: i + 1}
+}
+
+pub fn fastStrtoull16(s: &str, pos: int): Fast {
+    var i = pos
+    var n = 0
+    while i < len(s) && s[i] > ' ' {
+        var c = int((s[i] | 0x20)) - 48
+        if c < 0 { c += 256 }
+        if c > 9 { c -= 39 }              // c - ('a' - '0' - 10)
+        n = n *% 16 +% c
+        i += 1
+    }
+    return Fast{value: n, next: i + 1}
+}
+
+// skip_fields: str points after the count-th space.
+pub fn skipFields(s: &str, pos: int, count: int): int {
+    var i = pos
+    var c = count
+    while true {
+        while i < len(s) && s[i] != ' ' { i += 1 }
+        i += 1
+        c -= 1
+        if c == 0 { break }
+    }
+    return i
+}
+
+fn skipWhitespace(s: &str, pos: int): int {
+    var i = pos
+    while i < len(s) && (s[i] == ' ' || (s[i] >= 9 && s[i] <= 13)) { i += 1 }
+    return i
+}
+
+fn startsAt(s: &str, pos: int, prefix: &str): bool {
+    if pos < 0 || pos + len(prefix) > len(s) { return false }
+    return s[pos..pos + len(prefix)] == prefix
+}
+
+// procps_read_smaps: /proc/PID/smaps summed into sp.
+fn readSmaps(sp: mut &ProcStatus, pid: int) {
+    match xio.readFile("/proc/" + pid.toStr() + "/smaps") {
+        Some(text) {
+            for line0 in strings.lines(&text) {
+                // fgets keeps the newline
+                var line = line0.clone()
+                line += "\n"
+                // Each mapping datum has this form:
+                // f7d29000-f7d39000 rw-s FILEOFS M:m INODE FILENAME
+                // Size:                nnn kB
+                // Rss:                 nnn kB
+                var done = false
+                if startsAt(&line, 0, "Priv") {
+                    if startsAt(&line, 4, "ate_Dirty:") {
+                        let tp = skipWhitespace(&line, 4 + 10)
+                        sp.privateDirty += fastStrtoul10(&line, tp).value
+                        done = true
+                    } else if startsAt(&line, 4, "ate_Clean:") {
+                        let tp = skipWhitespace(&line, 4 + 10)
+                        sp.privateClean += fastStrtoul10(&line, tp).value
+                        done = true
+                    }
+                }
+                if !done && startsAt(&line, 0, "Shar") {
+                    if startsAt(&line, 4, "ed_Dirty:") {
+                        let tp = skipWhitespace(&line, 4 + 9)
+                        sp.sharedDirty += fastStrtoul10(&line, tp).value
+                        done = true
+                    } else if startsAt(&line, 4, "ed_Clean:") {
+                        let tp = skipWhitespace(&line, 4 + 9)
+                        sp.sharedClean += fastStrtoul10(&line, tp).value
+                        done = true
+                    }
+                }
+                if done { continue }
+                let dash = strings.indexOfByte(&line, '-', 0)
+                if dash >= 0 {
+                    // We reached next mapping - the line of this form:
+                    // f7d29000-f7d39000 rw-s FILEOFS M:m INODE FILENAME
+                    let ls = line[0..dash] + " " + line[dash + 1..len(line)]
+                    var f = fastStrtoull16(&ls, 0)             // start
+                    let start = f.value
+                    f = fastStrtoull16(&ls, f.next)
+                    let sz = (f.value -% start) >> 10          // end - start
+                    // ls[rwx..] is the "rw-s" string
+                    let rwx = f.next
+                    // skipping "rw-s FILEOFS M:m INODE "
+                    let tp = skipWhitespace(&ls, skipFields(&ls, rwx, 4))
+                    let tpc = if tp <= len(ls) { tp } else { len(ls) }
+                    let rest = ls[tpc..len(ls)].clone()
+                    // if not a device memory mapped...
+                    if !startsAt(&rest, 0, "/dev/") || rest[5..len(rest)] == "zero\n" {
+                        let rw = if rwx + 1 < len(ls) { ls[rwx + 1] } else { byte(0) }
+                        let r0 = if rwx < len(ls) { ls[rwx] } else { byte(0) }
+                        let x2 = if rwx + 2 < len(ls) { ls[rwx + 2] } else { byte(0) }
+                        if rw == 'w' {
+                            sp.mappedRw += sz
+                        } else if r0 == 'r' || x2 == 'x' {
+                            sp.mappedRo += sz
+                        }
+                        // else: seen "---p" mappings (mmap guard gaps?),
+                        // do NOT account these as VSZ, they aren't really
+                    }
+                    if rest == "[stack]\n" { sp.stack += sz }
+                }
+            }
+        }
+        None {}
+    }
+}
+
+// procps_scan: the next process (or thread with PSSCAN_TASKS) into sp; false
+// when there is none.
+pub fn (sp: mut &ProcStatus) scan(flags: int): bool {
+    while true {
+        var name = ""
+        var gotTask = false
+        if sp.inTask {
+            if sp.taskIdx < len(sp.taskEntries) {
+                name = sp.taskEntries[sp.taskIdx].name.clone()
+                sp.taskIdx += 1
+                gotTask = true
+            } else {
+                sp.inTask = false
+                sp.taskEntries = []
+            }
+        }
+        if !gotTask {
+            if sp.idx >= len(sp.entries) { return false }
+            name = sp.entries[sp.idx].name.clone()
+            sp.idx += 1
+        }
+        let nr = num.strtou(&name, 10)
+        if nr.err != 0 { continue }
+        let pid = nr.value
+        if flags & PSSCAN_TASKS != 0 && !gotTask {
+            // We found another /proc/PID. Do not use it,
+            // there will be /proc/PID/task/PID (same PID!),
+            // so just go ahead and dive into /proc/PID/task.
+            // Note: if opendir fails, we just go to next /proc/XXX
+            match sys.readdirAll("/proc/" + pid.toStr() + "/task") {
+                Some(es) {
+                    sp.taskEntries = es
+                    sp.taskIdx = 0
+                    sp.inTask = true
+                }
+                None {}
+            }
+            sp.mainThreadPid = pid
+            continue
+        }
+
+        // After this point we can:
+        // "break": stop parsing, return the data
+        // "continue": try next /proc/XXX
+        sp.reset()
+        sp.pid = pid
+        if flags & ~PSSCAN_PID == 0 { return true }       // we needed only pid, we got it
+
+        var prefix = ""
+        if sp.inTask {
+            prefix = "/proc/" + sp.mainThreadPid.toStr() + "/task/" + pid.toStr() + "/"
+        } else {
+            prefix = "/proc/" + pid.toStr() + "/"
+        }
+
+        if flags & PSSCAN_UIDGID != 0 {
+            match sys.stat(&prefix) {
+                Some(sb) {
+                    // Effective UID/GID, not real
+                    sp.uid = sb.uid
+                    sp.gid = sb.gid
+                }
+                None { continue }                  // process probably exited
+            }
+        }
+
+        // These are all retrieved from proc/NN/stat in one go:
+        let statFlags = PSSCAN_PPID | PSSCAN_PGID | PSSCAN_SID | PSSCAN_COMM | PSSCAN_STATE | PSSCAN_VSZ |
+            PSSCAN_RSS | PSSCAN_STIME | PSSCAN_UTIME | PSSCAN_START_TIME | PSSCAN_TTY | PSSCAN_NICE | PSSCAN_CPU
+        if flags & statFlags != 0 {
+            // see proc(5) for some details on this
+            var buf = ""
+            match readToBuf(prefix + "stat") {
+                Some(b) { buf = b }
+                None { continue }                  // process probably exited
+            }
+            // split into "PID (cmd" and "<rest>"
+            let rp = strings.lastIndexOfByte(&buf, ')')
+            let lp = strings.indexOfByte(&buf, '(', 0)
+            if rp < 0 || lp < 0 || lp > rp { continue }
+            var comm = buf[lp + 1..rp].clone()
+            if len(comm) > COMM_LEN - 1 { comm = comm[0..COMM_LEN - 1].clone() }
+            if rp + 2 >= len(buf) { continue }
+            let stateCh = buf[rp + 2]
+            let toks = strings.fields(buf[rp + 3..len(buf)])
+            // state, ppid pgid sid tty (5 skipped) utime stime (3 skipped) nice (2 skipped) start vsize rss
+            if len(toks) < 21 { continue }       // bogus data, get next /proc/XXX
+            let ppid = scanInt(toks[0])
+            let pgid = scanInt(toks[1])
+            let sid = scanInt(toks[2])
+            let tty = scanInt(toks[3])
+            let utime = scanInt(toks[10])
+            let stime = scanInt(toks[11])
+            let nice = scanInt(toks[15])
+            let start = scanInt(toks[18])
+            let vsize = scanInt(toks[19])
+            let rss = scanInt(toks[20])
+            if ppid.isNone() || pgid.isNone() || sid.isNone() || tty.isNone() || utime.isNone() ||
+                stime.isNone() || nice.isNone() || start.isNone() || vsize.isNone() || rss.isNone() { continue }
+            sp.comm = comm
+            sp.ppid = ppid.unwrap() & 0xffffffff
+            sp.pgid = pgid.unwrap() & 0xffffffff
+            sp.sid = sid.unwrap() & 0xffffffff
+            var ttyv = tty.unwrap()
+            ttyv = ((ttyv & 0xffffffff) ^ 0x80000000) - 0x80000000       // %d: a 32-bit int
+            sp.utime = utime.unwrap()
+            sp.stime = stime.unwrap()
+            let tasknice = nice.unwrap()
+            sp.startTime = start.unwrap()
+            // vsz is in bytes and we want kb
+            sp.vsz = vsize.unwrap() >> 10
+            // vsz is in bytes but rss is in *PAGES*! Can you believe that?
+            sp.rss = rss.unwrap() *% (1 << sp.shiftPagesToKb)
+            sp.ttyMajor = (ttyv >> 8) & 0xfff
+            sp.ttyMinor = (ttyv & 0xff) | ((ttyv >> 12) & 0xfff00)
+            sp.lastSeenOnCpu = 0
+            if len(toks) >= 36 {
+                let cpu = scanInt(toks[35])
+                if cpu.isSome() { sp.lastSeenOnCpu = cpu.unwrap() }
+            }
+            sp.niceness = tasknice
+            var st: []byte = [stateCh, ' ', ' ']
+            var sidx = 1
+            if sp.vsz == 0 && stateCh != 'Z' {
+                // not sure what the purpose of this flag
+                st[1] = 'W'
+                sidx = 2
+            }
+            if tasknice != 0 {
+                if tasknice < 0 { st[sidx] = '<' } else { st[sidx] = 'N' }
+            }
+            sp.state = strFromBytes(&st)
+        }
+
+        if flags & PSSCAN_SMAPS != 0 { readSmaps(mut &sp, pid) }
+        if flags & PSSCAN_RUIDGID != 0 {
+            match xio.readFile(prefix + "status") {
+                Some(text) {
+                    for line in strings.lines(&text) {
+                        if startsAt(line, 0, "Uid:") {
+                            let t = scanInt(line[skipWhitespace(line, 4)..len(line)])
+                            if t.isSome() { sp.ruid = t.unwrap() & 0xffffffff }
+                            continue
+                        }
+                        if startsAt(line, 0, "Gid:") {
+                            let t = scanInt(line[skipWhitespace(line, 4)..len(line)])
+                            if t.isSome() { sp.rgid = t.unwrap() & 0xffffffff }
+                            break
+                        }
+                    }
+                }
+                None {}
+            }
+        }
+        if flags & PSSCAN_EXE != 0 {
+            sp.hasExe = false
+            sp.exe = ""
+            match sys.readlink(prefix + "exe") {
+                Some(l) {
+                    sp.exe = l
+                    sp.hasExe = true
+                }
+                None {}
+            }
+        }
+        // Note: if /proc/PID/cmdline is empty,
+        // code below "breaks". Therefore it must be
+        // the last code to parse /proc/PID/xxx data
+        // (we used to have /proc/PID/exe parsing after it
+        // and were getting stale sp->exe).
+        if flags & (PSSCAN_ARGV0 | PSSCAN_ARGVN) != 0 {
+            sp.argv0 = ""
+            sp.argvBuf = ""
+            sp.hasArgv0 = false
+            var buf = ""
+            match readToBuf(prefix + "cmdline") {
+                Some(b) { buf = b }
+                None { return true }
+            }
+            if len(buf) <= 0 { return true }
+            sp.hasArgv0 = true
+            sp.argvBuf = buf.clone()
+            sp.argv0 = cutNul(&buf)
+            if flags & PSSCAN_ARGVN != 0 { sp.argvLen = len(buf) } else { sp.argvLen = 0 }
+        }
+        return true
+    }
+    return false
+}
+
+// read_cmdline(buf, col, pid, comm): /proc/PID/cmdline as one string of at
+// most col-1 bytes (arguments separated by spaces, control bytes shown as
+// '?'), "{comm} " in front when comm differs from argv0's basename, "[comm]"
+// for an empty cmdline (a kernel thread). None when it cannot be read.
+pub fn readCmdline(col: int, pid: int, comm: Option[&str]): Option[str] {
+    let fd = sys.open("/proc/" + pid.toStr() + "/cmdline", sys.O_RDONLY)
+    if fd < 0 { return None }
+    var raw: []byte = array(if col > 1 { col } else { 1 }, byte(0))
+    var sz = 0
+    if col - 1 > 0 { sz = sys.read(fd, mut &raw, col - 1) }
+    sys.close(fd)
+    if sz < 0 { return None }
+    if sz > 0 {
+        sz -= 1
+        while sz >= 0 && raw[sz] == 0 { sz -= 1 }
+        // Find "program" in "[-][/PATH/TO/]program"
+        // (the first space ends it: prevents basename("program foo/bar") = "bar")
+        var pe = 0
+        while pe < sz + 1 && raw[pe] != ' ' && raw[pe] != 0 { pe += 1 }
+        var ps = 0
+        if pe > 0 && raw[0] == '-' { ps = 1 }
+        var base = ps
+        var j = ps
+        while j < pe {
+            if raw[j] == '/' { base = j + 1 }
+            j += 1
+        }
+        // Prevent stuff like this:
+        //  echo 'sleep 999; exit' >`printf '\ec'`; sh ?c
+        // messing up top and ps output (or worse).
+        // This also replaces NULs with spaces, converting
+        // list of NUL-strings into one string.
+        var k = sz
+        while k >= 0 {
+            if raw[k] < ' ' { raw[k] = if raw[k] != 0 { byte('?') } else { byte(' ') } }
+            k -= 1
+        }
+        var s = strFromBytes(&raw[0..sz + 1])
+        // If comm differs from argv0, prepend "{comm} ".
+        // It allows to see thread names set by prctl(PR_SET_NAME).
+        match comm {
+            Some(c) {
+                // strncmp(program_basename, comm, comm_len) sees the rest of the (already
+                // rewritten) buffer, not only the program name
+                var same = true
+                let rest = &s[base..len(s)]
+                for i in 0..len(c) {
+                    let a = if i < len(rest) { rest[i] } else { byte(0) }
+                    if a != c[i] {
+                        same = false
+                        break
+                    }
+                }
+                if !same {
+                    var t = "{"
+                    t += c
+                    t += "} "
+                    t += s
+                    s = t
+                    if len(s) > col - 1 { s = s[0..col - 1].clone() }
+                }
+            }
+            None {}
+        }
+        return Some(s)
+    }
+    // snprintf(buf, col, "[%s]", comm ? comm : "?")
+    var cm = "?"
+    match comm {
+        Some(c) { cm = c.clone() }
+        None {}
+    }
+    var r = "["
+    r += cm
+    r += "]"
+    if col <= 0 { return Some("") }
+    if len(r) > col - 1 { r = r[0..col - 1].clone() }
+    return Some(r)
+}

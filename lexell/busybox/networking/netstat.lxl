@@ -1,0 +1,508 @@
+// netstat: display networking information (networking/netstat.c). ROUTE, NETSTAT_WIDE,
+// NETSTAT_PRG and IPv6 are on.
+// applet: netstat
+
+import "../libbb/bb"
+import "../libbb/bb_get_servname_by_port"
+import "../libbb/getopt"
+import "../libbb/inet_common"
+import "../libbb/sys"
+import "../libbb/xconnect"
+import "../libbb/xio"
+import "./route"
+import "strings"
+
+const OPT_sock_listen: int = 1 << 0       // l
+const OPT_sock_all: int = 1 << 1          // a
+const OPT_extended: int = 1 << 2          // e
+const OPT_noresolve: int = 1 << 3         // n
+const OPT_sock_tcp: int = 1 << 4          // t
+const OPT_sock_udp: int = 1 << 5          // u
+const OPT_sock_raw: int = 1 << 6          // w
+const OPT_sock_unix: int = 1 << 7         // x
+const OPT_route: int = 1 << 8             // r
+const OPT_wide: int = 1 << 9              // W
+const OPT_prg: int = 1 << 10              // p
+
+const NETSTAT_CONNECTED: int = 0x01
+const NETSTAT_LISTENING: int = 0x02
+const NETSTAT_NUMERIC: int = 0x04
+const NETSTAT_TCP: int = 0x10
+const NETSTAT_UDP: int = 0x20
+const NETSTAT_RAW: int = 0x40
+const NETSTAT_UNIX: int = 0x80
+const NETSTAT_ALLPROTO: int = NETSTAT_TCP | NETSTAT_UDP | NETSTAT_RAW | NETSTAT_UNIX
+
+const SS_UNCONNECTED: int = 1
+const SO_ACCEPTCON: int = 1 << 16
+const SO_WAITDATA: int = 1 << 17
+const SO_NOSPACE: int = 1 << 18
+
+const ADDR_NORMAL_WIDTH: int = 23
+const ADDR_WIDE: int = 51
+const PROGNAME_WIDTH: int = 20
+const PROGNAME_BANNER: str = "PID/Program name    "
+
+type G = record {
+    flags: int
+    opts: int
+    inodes: []int                    // the program cache: inode -> "PID/name"
+    names: []str
+    prgCacheLoaded: int
+    svc: bb_get_servname_by_port.Services
+    addrWidth: int
+    lastItoa: str          // the C itoa() buffer: raw sockets print what it holds at the end
+    progBanner: str
+}
+
+fn tcpState(i: int): str {
+    let st = ["", "ESTABLISHED", "SYN_SENT", "SYN_RECV", "FIN_WAIT1", "FIN_WAIT2", "TIME_WAIT", "CLOSE", "CLOSE_WAIT", "LAST_ACK", "LISTEN", "CLOSING"]
+    return if i >= 0 && i < len(st) { st[i].clone() } else { "" }
+}
+
+fn padRight(s: &str, w: int): str {
+    var r = s.clone()
+    while len(r) < w { r += " " }
+    return r
+}
+fn padLeft(s: &str, w: int): str {
+    var r = s.clone()
+    while len(r) < w { r = " " + r }
+    return r
+}
+
+// ---------------------------------------------------------------- the program cache (-p)
+
+fn prgCacheAdd(g: mut &G, inode: int, name: &str) {
+    g.prgCacheLoaded = 2
+    for i in 0..len(g.inodes) {
+        if g.inodes[i] == inode { return }       // multiple processes for one i-node
+    }
+    append(mut &g.inodes, inode)
+    var n = name.clone()
+    if len(n) > PROGNAME_WIDTH - 1 { n = n[0..PROGNAME_WIDTH - 1].clone() }     // safe_strncpy
+    append(mut &g.names, n)
+}
+
+fn prgCacheGet(g: &G, inode: int): str {
+    for i in 0..len(g.inodes) { if g.inodes[i] == inode { return g.names[i].clone() } }
+    return "-"
+}
+
+fn extractSocketInode(lname: &str): int {
+    var rest = ""
+    if strings.startsWith(lname, "socket:[") {
+        rest = lname[8..len(lname)].clone()
+        let n = parseUl0(&rest)
+        if n.end >= len(rest) || rest[n.end] != ']' { return -1 }
+        return n.value
+    }
+    if strings.startsWith(lname, "[0000]:") {
+        rest = lname[7..len(lname)].clone()
+        let n = parseUl0(&rest)
+        if n.end != len(rest) || n.end == 0 { return -1 }
+        return n.value
+    }
+    return -1
+}
+
+type Ul = record { value: int; end: int }
+fn parseUl0(s: &str): Ul {
+    var p = 0
+    var v = 0
+    if len(s) > 1 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') { return Ul{value: 0, end: 0} }
+    while p < len(s) && s[p] >= '0' && s[p] <= '9' {
+        v = v * 10 + (int(s[p]) - int('0'))
+        p += 1
+    }
+    return Ul{value: v, end: p}
+}
+
+fn prgCacheLoad(g: mut &G) {
+    g.prgCacheLoaded = 1
+    var loadOk = true
+    match sys.readdirAll("/proc") {
+        None { loadOk = false }
+        Some(ents) {
+            for e in &ents {
+                if e.name == "." || e.name == ".." { continue }
+                if len(e.name) == 0 || !(e.name[0] >= '0' && e.name[0] <= '9') { continue }       // skip entries which aren't processes
+                let dir = "/proc/" + e.name
+                match xio.readFile(dir + "/cmdline") {
+                    None {
+                        loadOk = false
+                        continue
+                    }
+                    Some(cl) {
+                        var argv0 = cl.clone()
+                        if len(argv0) > 511 { argv0 = argv0[0..511].clone() }
+                        // a C string
+                        for i in 0..len(argv0) { if argv0[i] == 0 { argv0 = argv0[0..i].clone(); break } }
+                        let progname = e.name + "/" + bb.basename(&argv0)
+                        match sys.readdirAll(dir + "/fd") {
+                            None { loadOk = false }
+                            Some(fds) {
+                                for f in &fds {
+                                    if f.name == "." || f.name == ".." { continue }
+                                    match sys.readlink(dir + "/fd/" + f.name) {
+                                        Some(l) {
+                                            let ino = extractSocketInode(&l)
+                                            if ino >= 0 { prgCacheAdd(mut &g, ino, &progname) }
+                                        }
+                                        None {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if loadOk { return }
+    if g.prgCacheLoaded == 1 {
+        bb.errorMsg("can't scan /proc - are you root?")
+    } else {
+        bb.errorMsg("showing only processes with your user ID")
+    }
+}
+
+// ---------------------------------------------------------------- Internet sockets
+
+fn hexVal(c: byte): int {
+    if c >= '0' && c <= '9' { return int(c) - int('0') }
+    if c >= 'a' && c <= 'f' { return int(c) - int('a') + 10 }
+    if c >= 'A' && c <= 'F' { return int(c) - int('A') + 10 }
+    return -1
+}
+
+fn hexNum(s: &str): int {
+    var v = 0
+    for i in 0..len(s) {
+        let d = hexVal(s[i])
+        if d < 0 { break }
+        v = v * 16 + d
+    }
+    return v
+}
+
+// A struct sockaddr_in / sockaddr_in6 from a "%08X" ... hex address of /proc/net.
+fn buildAddr(hex: &str): []byte {
+    if len(hex) > 8 {
+        var sa: []byte = array(28, byte(0))
+        sa[0] = 10
+        for w in 0..4 {
+            var v = 0
+            if w * 8 + 8 <= len(hex) { v = hexNum(hex[w * 8..w * 8 + 8]) }
+            for k in 0..4 { sa[8 + w * 4 + k] = byte((v >> (8 * k)) & 255) }
+        }
+        return sa
+    }
+    var sa: []byte = array(16, byte(0))
+    sa[0] = 2
+    let v = hexNum(hex)
+    for k in 0..4 { sa[4 + k] = byte((v >> (8 * k)) & 255) }
+    return sa
+}
+
+fn getSname(g: mut &G, port: int, proto: &str, numeric: bool): str {
+    if port == 0 { return "*" }
+    if !numeric {
+        match bb_get_servname_by_port.getServnameByPort(mut &g.svc, port, proto) { Some(s) { return s } None {} }
+    }
+    g.lastItoa = port.toStr()
+    return g.lastItoa.clone()
+}
+
+fn ipPortStr(g: mut &G, sa: &[byte], port: int, proto: &str, numeric: bool): str {
+    var host = ""
+    var have = false
+    let n = if int(sa[0]) == 10 { 28 } else { 16 }
+    let l = xconnect.lsaFrom(sa, n)
+    if !numeric {
+        match xconnect.sockaddr2hostNoport(&l) {
+            Some(h) {
+                host = h
+                have = true
+            }
+            None {}
+        }
+    }
+    if !have {
+        match xconnect.sockaddr2dottedNoport(&l) { Some(h) { host = h } None {} }
+    }
+    return host + ":" + getSname(mut &g, port, proto, numeric)
+}
+
+type Inet = record {
+    ok: bool
+    localPort: int
+    remPort: int
+    state: int
+    uid: int
+    local: []byte
+    rem: []byte
+    rxq: int
+    txq: int
+    inode: int
+}
+
+fn splitColon(s: &str): []str {
+    let i = strings.indexOfByte(s, ':', 0)
+    if i < 0 { return [s.clone()] }
+    return [s[0..i].clone(), s[i + 1..len(s)].clone()]
+}
+
+fn scanInetProcLine(line: &str): Inet {
+    var p = Inet{ok: false, localPort: 0, remPort: 0, state: 0, uid: 0, local: [], rem: [], rxq: 0, txq: 0, inode: 0}
+    let t = strings.fields(line)
+    // "%*d: %32[hex]:%X %32[hex]:%X %X %lX:%lX %*X:%*X %*X %d %*d %lu "
+    if len(t) < 10 { return p }
+    let la = splitColon(t[1])
+    let ra = splitColon(t[2])
+    let q = splitColon(t[4])
+    if len(la) < 2 || len(ra) < 2 || len(q) < 2 { return p }
+    p.localPort = hexNum(la[1])
+    p.remPort = hexNum(ra[1])
+    p.state = hexNum(t[3])
+    p.txq = hexNum(q[0])
+    p.rxq = hexNum(q[1])
+    p.uid = parseSigned(t[7])
+    p.inode = parseUl0(t[9]).value
+    p.local = buildAddr(&la[0])
+    p.rem = buildAddr(&ra[0])
+    p.ok = true
+    return p
+}
+
+fn parseSigned(s: &str): int {
+    var neg = false
+    var i = 0
+    if len(s) > 0 && (s[0] == '-' || s[0] == '+') {
+        neg = s[0] == '-'
+        i = 1
+    }
+    let n = parseUl0(s[i..len(s)])
+    return if neg { -n.value } else { n.value }
+}
+
+fn printInetLine(g: mut &G, p: &Inet, stateStrIn: &str, stateIsItoa: bool, proto: &str, isConnected: bool) {
+    if (isConnected && (g.flags & NETSTAT_CONNECTED) != 0) || (!isConnected && (g.flags & NETSTAT_LISTENING) != 0) {
+        let numeric = (g.flags & NETSTAT_NUMERIC) != 0
+        g.lastItoa = stateStrIn.clone()
+        let l = ipPortStr(mut &g, &p.local, p.localPort, proto, numeric)
+        let r = ipPortStr(mut &g, &p.rem, p.remPort, proto, numeric)
+        // raw_do_one passes itoa(state): the buffer that the port strings were made in, too
+        let stateStr = if stateIsItoa { g.lastItoa.clone() } else { stateStrIn.clone() }
+        var line = proto + "   " + padLeft(&p.rxq.toStr(), 6) + " " + padLeft(&p.txq.toStr(), 6) + " " + padRight(&l, g.addrWidth) + " " +
+            padRight(&r, g.addrWidth) + " " + padRight(&stateStr, 12)
+        if g.opts & OPT_prg != 0 {
+            let n = prgCacheGet(&g, p.inode)
+            line += if len(n) > PROGNAME_WIDTH { n[0..PROGNAME_WIDTH].clone() } else { n }
+        }
+        bb.outLine(line)
+    }
+}
+
+fn notNullAddr(sa: &[byte]): bool {
+    if int(sa[0]) == 10 {
+        for i in 0..16 { if sa[8 + i] != 0 { return true } }
+        return false
+    }
+    return sa[4] != 0 || sa[5] != 0 || sa[6] != 0 || sa[7] != 0
+}
+
+fn tcpDoOne(g: mut &G, line: &str): bool {
+    let p = scanInetProcLine(line)
+    if !p.ok { return true }
+    printInetLine(mut &g, &p, &tcpState(p.state), false, "tcp", p.remPort != 0)
+    return false
+}
+
+fn udpDoOne(g: mut &G, line: &str): bool {
+    let p = scanInetProcLine(line)
+    if !p.ok { return true }
+    var stateStr = "UNKNOWN"
+    if p.state == 1 { stateStr = "ESTABLISHED" }
+    else if p.state == 7 { stateStr = "" }
+    printInetLine(mut &g, &p, &stateStr, false, "udp", notNullAddr(&p.rem))
+    return false
+}
+
+fn rawDoOne(g: mut &G, line: &str): bool {
+    let p = scanInetProcLine(line)
+    if !p.ok { return true }
+    printInetLine(mut &g, &p, &p.state.toStr(), true, "raw", notNullAddr(&p.rem))
+    return false
+}
+
+// ---------------------------------------------------------------- UNIX sockets
+
+fn fputcPrintable(out: mut &str, chIn: int) {
+    var ch = chIn
+    ch = ch & 0xff
+    var caret = false
+    if ch == 0x9b {
+        ch = int('{')
+        caret = true
+    } else if ch < 32 {
+        ch += int('@')
+        caret = true
+    } else if ch == 0x7f {
+        ch = int('?')
+        caret = true
+    }
+    if caret { out.addByte('^') }
+    out.addByte(byte(ch))
+}
+
+fn unixDoOne(g: mut &G, lineIn: &str): bool {
+    // lines filled by NUL bytes are seen as empty lines
+    if len(lineIn) == 0 || lineIn[0] == 0 { return false }
+    var line = lineIn.clone()
+    for i in 0..len(line) { if line[i] == 0 { line = line[0..i].clone(); break } }
+    // "%*p: %lX %lX %lX %X %X %lu %n"
+    var p = 0
+    var toks: []str = []
+    var starts: []int = []
+    var ends: []int = []
+    while p < len(line) {
+        while p < len(line) && (line[p] == ' ' || (line[p] >= 9 && line[p] <= 13)) { p += 1 }
+        if p >= len(line) { break }
+        let s0 = p
+        while p < len(line) && !(line[p] == ' ' || (line[p] >= 9 && line[p] <= 13)) { p += 1 }
+        append(mut &toks, line[s0..p].clone())
+        append(mut &starts, s0)
+        append(mut &ends, p)
+    }
+    if len(toks) < 7 { return true }
+    let refcnt = hexNum(toks[1])
+    let proto = hexNum(toks[2])
+    let unixFlags = hexNum(toks[3])
+    let ty = hexNum(toks[4])
+    let state = hexNum(toks[5])
+    let inode = parseUl0(toks[6]).value
+    // %n comes after the white space that follows the inode
+    var pathOfs = ends[6]
+    while pathOfs < len(line) && (line[pathOfs] == ' ' || (line[pathOfs] >= 9 && line[pathOfs] <= 13)) { pathOfs += 1 }
+
+    if (g.flags & (NETSTAT_LISTENING | NETSTAT_CONNECTED)) != (NETSTAT_LISTENING | NETSTAT_CONNECTED) {
+        if state == SS_UNCONNECTED && (unixFlags & SO_ACCEPTCON) != 0 {
+            if g.flags & NETSTAT_LISTENING == 0 { return false }
+        } else {
+            if g.flags & NETSTAT_CONNECTED == 0 { return false }
+        }
+    }
+
+    let ssProto = if proto == 0 { "unix" } else { "??" }
+    var ssType = "UNKNOWN"
+    if ty == 1 { ssType = "STREAM" }
+    else if ty == 2 { ssType = "DGRAM" }
+    else if ty == 3 { ssType = "RAW" }
+    else if ty == 4 { ssType = "RDM" }
+    else if ty == 5 { ssType = "SEQPACKET" }
+    var ssState = "UNKNOWN"
+    if state == 0 { ssState = "FREE" }
+    else if state == SS_UNCONNECTED { ssState = if unixFlags & SO_ACCEPTCON != 0 { "LISTENING" } else { "" } }
+    else if state == 2 { ssState = "CONNECTING" }
+    else if state == 3 { ssState = "CONNECTED" }
+    else if state == 4 { ssState = "DISCONNECTING" }
+
+    var ssFlags = "[ "
+    if unixFlags & SO_ACCEPTCON != 0 { ssFlags += "ACC " }
+    if unixFlags & SO_WAITDATA != 0 { ssFlags += "W " }
+    if unixFlags & SO_NOSPACE != 0 { ssFlags += "N " }
+    ssFlags += "]"
+
+    var out = padRight(ssProto, 5) + " " + padRight(&refcnt.toStr(), 6) + " " + padRight(&ssFlags, 11) + " " + padRight(ssType, 10) + " " +
+        padRight(&ssState, 13) + " " + padLeft(&inode.toStr(), 6) + " "
+    if g.opts & OPT_prg != 0 { out += padRight(&prgCacheGet(&g, inode), PROGNAME_WIDTH) }
+
+    // TODO: currently we stop at first NUL byte. Is it a problem?
+    var rest = line[pathOfs..len(line)].clone()
+    while len(rest) > 0 && rest[len(rest) - 1] == '\n' { rest = rest[0..len(rest) - 1].clone() }       // chomp
+    for i in 0..len(rest) { fputcPrintable(mut &out, int(rest[i])) }
+    bb.outLine(out)
+    return false
+}
+
+fn doInfo(g: mut &G, file: &str, kind: int) {
+    var fp = match xio.fopenOrWarnStdin(file) { Some(f) { f } None { return } }
+    let text = fp.readAll()
+    let lines = strings.split(&text, "\n")
+    var lnr = 0
+    for i in 0..len(lines) {
+        // the last piece after the final newline is not a line
+        if i == len(lines) - 1 && len(lines[i]) == 0 { break }
+        // line 0 is skipped
+        if lnr != 0 {
+            var bad = false
+            if kind == 0 { bad = tcpDoOne(mut &g, lines[i]) }
+            else if kind == 1 { bad = udpDoOne(mut &g, lines[i]) }
+            else if kind == 2 { bad = rawDoOne(mut &g, lines[i]) }
+            else { bad = unixDoOne(mut &g, lines[i]) }
+            if bad { bb.errorMsg(file + ": bogus data on line " + (lnr + 1).toStr()) }
+        }
+        lnr += 1
+    }
+}
+
+pub fn main(argvIn: []str): int {
+    var args = argvIn
+    let o = getopt.getopt32(&args, "laentuwxrWp")
+    var opt = o.flags
+    var g = G{flags: NETSTAT_CONNECTED | NETSTAT_ALLPROTO, opts: opt, inodes: [], names: [], prgCacheLoaded: 0,
+        svc: bb_get_servname_by_port.newServices(), addrWidth: ADDR_NORMAL_WIDTH, lastItoa: "", progBanner: ""}
+    if opt & OPT_sock_listen != 0 {                       // -l
+        g.flags = g.flags & ~NETSTAT_CONNECTED
+        g.flags |= NETSTAT_LISTENING
+    }
+    if opt & OPT_sock_all != 0 { g.flags |= NETSTAT_LISTENING | NETSTAT_CONNECTED }      // -a
+    if opt & OPT_noresolve != 0 { g.flags |= NETSTAT_NUMERIC }                           // -n
+    if opt & OPT_route != 0 {                              // -r
+        route.displayRoutes(g.flags & NETSTAT_NUMERIC, opt & OPT_extended == 0)
+        return 0
+    }
+    if opt & OPT_wide != 0 { g.addrWidth = ADDR_WIDE }      // -W
+    if opt & OPT_prg != 0 {                                // -p
+        g.progBanner = PROGNAME_BANNER
+        prgCacheLoad(mut &g)
+    }
+
+    opt = opt & NETSTAT_ALLPROTO
+    if opt != 0 {
+        g.flags = g.flags & ~NETSTAT_ALLPROTO
+        g.flags |= opt
+    }
+    let both = (g.flags & (NETSTAT_LISTENING | NETSTAT_CONNECTED)) == (NETSTAT_LISTENING | NETSTAT_CONNECTED)
+    if g.flags & (NETSTAT_TCP | NETSTAT_UDP | NETSTAT_RAW) != 0 {
+        var s = "Active Internet connections "
+        if both { s += "(servers and established)" }
+        else if g.flags & NETSTAT_LISTENING != 0 { s += "(only servers)" }
+        else { s += "(w/o servers)" }
+        s += "\nProto Recv-Q Send-Q " + padRight("Local Address", g.addrWidth) + " " + padRight("Foreign Address", g.addrWidth) + " State       " + g.progBanner + "\n"
+        bb.out(s)
+    }
+    if g.flags & NETSTAT_TCP != 0 {
+        doInfo(mut &g, "/proc/net/tcp", 0)
+        doInfo(mut &g, "/proc/net/tcp6", 0)
+    }
+    if g.flags & NETSTAT_UDP != 0 {
+        doInfo(mut &g, "/proc/net/udp", 1)
+        doInfo(mut &g, "/proc/net/udp6", 1)
+    }
+    if g.flags & NETSTAT_RAW != 0 {
+        doInfo(mut &g, "/proc/net/raw", 2)
+        doInfo(mut &g, "/proc/net/raw6", 2)
+    }
+    if g.flags & NETSTAT_UNIX != 0 {
+        var s = "Active UNIX domain sockets "
+        if both { s += "(servers and established)" }
+        else if g.flags & NETSTAT_LISTENING != 0 { s += "(only servers)" }
+        else { s += "(w/o servers)" }
+        s += "\nProto RefCnt Flags       Type       State         I-Node " + g.progBanner + "Path\n"
+        bb.out(s)
+        doInfo(mut &g, "/proc/net/unix", 3)
+    }
+    return 0
+}

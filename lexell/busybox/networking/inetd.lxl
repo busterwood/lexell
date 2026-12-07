@@ -1,0 +1,873 @@
+// inetd: the Internet super-server (networking/inetd.c). Built with the reference .config:
+// the built-in echo, discard, chargen, time and daytime services, no RPC, IPv6 on.
+//
+// The C code runs its signal handlers asynchronously and blocks the signals while it edits
+// the service table. Here SIGHUP is a message in an inbox (task.signals), the children are polled by pidfd, SIGTERM
+// and SIGINT cancel the program (task.cancelOn) and the alarm that retries the network setup
+// is a deadline of the poll; the main loop waits with io.poll for the listening sockets and
+// the inbox and does the work of the handlers itself, so nothing needs blocking. The log goes to syslog in the C
+// code unless -e is given; there is no syslog here, so without -e the messages are dropped.
+// applet: inetd
+
+import "../libbb/bb"
+import "../libbb/bb_get_servport_by_name"
+import "../libbb/bb_pwd"
+import "../libbb/change_identity"
+import "../libbb/getopt"
+import "../libbb/num"
+import "../libbb/parse_config"
+import "../libbb/poll_wait"
+import "../libbb/sys"
+import "../libbb/time"
+import "../libbb/vfork_daemon_rexec"
+import "../libbb/xconnect"
+import "../libbb/xio"
+import "collections"
+import "proc"
+import "task"
+
+const CNT_INTERVAL: int = 60        // servers in CNT_INTERVAL sec.
+const RETRYTIME: int = 60           // retry after bind or server fail
+const MAXARGV: int = 20
+const LINE_SIZE: int = 256
+const SOCK_RDM: int = 4
+const SOCK_SEQPACKET: int = 5
+const LINESIZ: int = 72
+
+// The built-in services: name, whether the stream function runs in a forked child.
+const B_ECHO: int = 0
+const B_DISCARD: int = 1
+const B_CHARGEN: int = 2
+const B_TIME: int = 3
+const B_DAYTIME: int = 4
+const BUILTIN_NAMES: []str = ["echo", "discard", "chargen", "time", "daytime"]
+fn builtinFork(b: int): bool { return b == B_ECHO || b == B_DISCARD || b == B_CHARGEN }
+
+type Serv = record {
+    fd: int                  // open descriptor
+    inSet: bool              // is fd in the set we poll
+    localHostname: str       // addr to listen on
+    service: str
+    proto: str
+    wait: int                // 0: "nowait", 1: "wait", >1: "wait" and waiting for this pid
+    socktype: int
+    family: int
+    protoNo: int
+    checked: bool            // looked at during merge
+    max: int                 // allowed instances per minute
+    count: int
+    time: int
+    user: str
+    group: str
+    hasGroup: bool
+    builtin: int             // -1: none
+    lsaLen: int              // 0: no address
+    lsaSa: []byte
+    program: str
+    argv: []str
+}
+
+type G = record {
+    servs: []Serv
+    queuelen: int
+    maxConcurrency: int
+    alarmArmed: bool
+    alarmAtMs: int
+    realUid: int
+    configFilename: str
+    defaultLocalHostname: str
+    sigMask: u64
+    children: []proc.Child
+    ringPos: int
+    ringInit: bool
+}
+
+fn copyServ(s: &Serv): Serv {
+    return Serv{fd: s.fd, inSet: s.inSet, localHostname: s.localHostname.clone(), service: s.service.clone(), proto: s.proto.clone(),
+        wait: s.wait, socktype: s.socktype, family: s.family, protoNo: s.protoNo, checked: s.checked, max: s.max, count: s.count,
+        time: s.time, user: s.user.clone(), group: s.group.clone(), hasGroup: s.hasGroup, builtin: s.builtin, lsaLen: s.lsaLen,
+        lsaSa: s.lsaSa.clone(), program: s.program.clone(), argv: s.argv.clone()}
+}
+
+fn maybeClose(fd: int) { if fd >= 0 { sys.close(fd) } }
+
+fn sleep1() { match task.sleep(1000) { Ok(_) {} Err(_) {} } }
+
+fn sockaddrSize(family: int): int {
+    if family == sys.AF_UNIX { return 110 }
+    if family == sys.AF_INET6 { return 28 }
+    return 16
+}
+
+fn rearmAlarm(g: mut &G) {
+    if !g.alarmArmed {
+        g.alarmArmed = true
+        g.alarmAtMs = time.monotonicMs() + RETRYTIME * 1000
+    }
+}
+
+fn removeFdFromSet(g: mut &G, i: int) { g.servs[i].inSet = false }
+fn addFdToSet(g: mut &G, i: int) { if g.servs[i].fd >= 0 { g.servs[i].inSet = true } }
+
+fn prepareSocketFd(g: mut &G, i: int) {
+    let fd = sys.socket(g.servs[i].family, g.servs[i].socktype, 0)
+    if fd < 0 {
+        bb.perrorMsg("socket")
+        return
+    }
+    xconnect.setsockoptReuseaddr(fd)
+    if g.servs[i].family == sys.AF_UNIX {
+        sys.unlink(g.servs[i].service)
+    }
+    let r = sys.bind(fd, &g.servs[i].lsaSa, g.servs[i].lsaLen)
+    if r < 0 {
+        bb.perrorMsg(g.servs[i].service + "/" + g.servs[i].proto + ": bind")
+        sys.close(fd)
+        rearmAlarm(mut &g)
+        return
+    }
+    if g.servs[i].socktype == sys.SOCK_STREAM { sys.listen(fd, g.queuelen) }
+    g.servs[i].fd = fd
+    addFdToSet(mut &g, i)
+}
+
+fn strchrIdx(s: &str, c: byte): int {
+    for i in 0..len(s) { if s[i] == c { return i } }
+    return -1
+}
+fn strrchrIdx(s: &str, c: byte): int {
+    var i = len(s)
+    while i > 0 {
+        i -= 1
+        if s[i] == c { return i }
+    }
+    return -1
+}
+
+// One service line: the entry, or None after the message when the line has to be ignored.
+fn buildServ(g: &G, token: &[str], hostName: &str, service: &str): Option[Serv] {
+    let argc = len(token)
+    // service socktype proto wait user[:group] prog [args]
+    if argc < 6 { return None }
+    var sepSocktype = -1
+    let st = token[1].clone()
+    if st == "stream" { sepSocktype = sys.SOCK_STREAM }
+    else if st == "dgram" { sepSocktype = sys.SOCK_DGRAM }
+    else if st == "rdm" { sepSocktype = SOCK_RDM }
+    else if st == "seqpacket" { sepSocktype = SOCK_SEQPACKET }
+    else if st == "raw" { sepSocktype = sys.SOCK_RAW }
+
+    // {unix,[rpc/]{tcp,udp}[6]} wait user[:group] prog [args]
+    let sepProto = token[2].clone()
+    var family = sys.AF_INET
+    var protoNo = 0
+    if sepProto == "unix" {
+        family = sys.AF_UNIX
+    } else {
+        var arg = sepProto.clone()
+        if len(arg) > 0 && arg[len(arg) - 1] == '6' {
+            arg = arg[0..len(arg) - 1].clone()
+            family = sys.AF_INET6
+        }
+        if len(arg) >= 4 && arg[0..4] == "rpc/" {
+            bb.errorMsg("no support for rpc services")
+            return None
+        }
+        // we don't really need getprotobyname()!
+        if arg == "tcp" { protoNo = sys.IPPROTO_TCP }
+        if arg == "udp" { protoNo = sys.IPPROTO_UDP }
+        if protoNo == 0 { return None }     // not tcp/udp??
+    }
+
+    // [no]wait[.max] user[:group] prog [args]
+    var arg3 = token[3].clone()
+    var sepMax = g.maxConcurrency
+    let dot = strchrIdx(&arg3, '.')
+    if dot >= 0 {
+        let rest = arg3[dot + 1..len(arg3)].clone()
+        arg3 = arg3[0..dot].clone()
+        let n = num.strtou(&rest, 10)
+        sepMax = n.value
+        if n.err != 0 { return None }
+    }
+    var sepWait = 1
+    if len(arg3) < 2 || arg3[0] != 'n' || arg3[1] != 'o' {
+        sepWait = 1
+    } else {
+        sepWait = 0
+    }
+    if sepWait == 0 { arg3 = arg3[2..len(arg3)].clone() }       // "no" seen
+    if arg3 != "wait" { return None }
+
+    // user[:group] prog [args]
+    var sepUser = token[4].clone()
+    var sepGroup = ""
+    var hasGroup = false
+    var gi = strchrIdx(&sepUser, '.')
+    if gi < 0 { gi = strchrIdx(&sepUser, ':') }
+    if gi >= 0 {
+        sepGroup = sepUser[gi + 1..len(sepUser)].clone()
+        sepUser = sepUser[0..gi].clone()
+        hasGroup = true
+    }
+
+    // prog [args]
+    let sepProgram = token[5].clone()
+    var builtin = -1
+    if sepProgram == "internal" && len(service) <= 7 && (sepSocktype == sys.SOCK_STREAM || sepSocktype == sys.SOCK_DGRAM) {
+        for b in 0..len(BUILTIN_NAMES) { if BUILTIN_NAMES[b] == service { builtin = b } }
+        if builtin < 0 {
+            bb.errorMsg("unknown internal service " + service)
+            return None
+        }
+        // stream builtins must be "nowait", dgram must be "wait"
+        let wantWait = if sepSocktype == sys.SOCK_DGRAM { 1 } else { 0 }
+        if sepWait != wantWait { return None }
+    }
+    var argv: []str = []
+    var k = 0
+    while k < MAXARGV && 6 + k < argc {
+        append(mut &argv, token[6 + k].clone())
+        k += 1
+    }
+    // Some inetd.conf files have no argv's, not even argv[0]. Fix them up.
+    if len(argv) == 0 { append(mut &argv, sepProgram.clone()) }
+
+    // catch mixups. "<service> stream udp ..." == wtf
+    if sepSocktype == sys.SOCK_STREAM && protoNo == sys.IPPROTO_UDP { return None }
+    if sepSocktype == sys.SOCK_DGRAM && protoNo == sys.IPPROTO_TCP { return None }
+
+    return Some(Serv{fd: -1, inSet: false, localHostname: hostName.clone(), service: service.clone(), proto: sepProto.clone(),
+        wait: sepWait, socktype: sepSocktype, family: family, protoNo: protoNo, checked: false, max: sepMax, count: 0, time: 0,
+        user: sepUser, group: sepGroup, hasGroup: hasGroup, builtin: builtin, lsaLen: 0, lsaSa: [], program: sepProgram, argv: argv})
+}
+
+// parse_one_line: the entries of the next valid line (several when the host is a list);
+// empty at the end of the file.
+fn parseOneLine(g: mut &G, p: mut &parse_config.Parser): []Serv {
+    while true {
+        let token = match p.read(6 + MAXARGV, 1, "# \t", parse_config.PARSE_NORMAL) {
+            Some(t) { t }
+            None { return [] }
+        }
+
+        // [host:]service socktype proto wait user[:group] prog [args]
+        // Check for "host:...." line
+        var arg = token[0].clone()
+        var hostName = g.defaultLocalHostname.clone()
+        let hostdelim = strrchrIdx(&arg, ':')
+        if hostdelim >= 0 {
+            hostName = arg[0..hostdelim].clone()
+            arg = arg[hostdelim + 1..len(arg)].clone()
+            if len(arg) == 0 && len(token) == 1 {
+                // Line has just "host:", change the default host for the following lines.
+                g.defaultLocalHostname = hostName.clone()
+                continue
+            }
+        }
+        match buildServ(&g, &token, &hostName, &arg) {
+            Some(sep) {
+                // check if the hostname specifier is a comma separated list of hostnames.
+                // we'll make new entries for each address.
+                var out: []Serv = []
+                if strchrIdx(&sep.localHostname, ',') < 0 {
+                    append(mut &out, sep)
+                    return out
+                }
+                var start = 0
+                let hn = sep.localHostname.clone()
+                for i in 0..len(hn) + 1 {
+                    if i == len(hn) || hn[i] == ',' {
+                        var c = copyServ(&sep)
+                        c.localHostname = hn[start..i].clone()
+                        append(mut &out, c)
+                        start = i + 1
+                    }
+                }
+                return out
+            }
+            None {
+                bb.errorMsg("parse error on line " + p.lineno.toStr() + ", line is ignored")
+            }
+        }
+    }
+    return []
+}
+
+fn sameServAddrProto(a: &Serv, b: &Serv): bool {
+    if a.localHostname != b.localHostname { return false }
+    if a.service != b.service { return false }
+    if a.proto != b.proto { return false }
+    return true
+}
+
+fn sunPath(service: &str): []byte {
+    var sa: []byte = array(110, byte(0))
+    sa[0] = 1
+    var n = len(service)
+    if n > 107 { n = 107 }
+    for i in 0..n { sa[2 + i] = service[i] }
+    return sa
+}
+
+// reread_config_file
+fn rereadConfig(g: mut &G) {
+    g.defaultLocalHostname = "*"
+    var parser = match parse_config.configOpen(&g.configFilename) {
+        Some(p) { p }
+        None { return }
+    }
+    for i in 0..len(g.servs) { g.servs[i].checked = false }
+    while true {
+        let cps = parseOneLine(mut &g, mut &parser)
+        if len(cps) == 0 {
+            parser.close()
+            break
+        }
+        for ci in 0..len(cps) {
+            var idx = -1
+            for k in 0..len(g.servs) {
+                if idx < 0 && sameServAddrProto(&g.servs[k], &cps[ci]) { idx = k }
+            }
+            if idx < 0 {
+                // not an "equal" servtab: insert_in_servlist
+                var ns: []Serv = []
+                var c = copyServ(&cps[ci])
+                c.fd = -1
+                c.inSet = false
+                append(mut &ns, c)
+                for k in 0..len(g.servs) { append(mut &ns, copyServ(&g.servs[k])) }
+                g.servs = ns
+                idx = 0
+            } else {
+                if cps[ci].wait == 0 {
+                    // New config says "nowait". If old one was "wait", we currently may be waiting for a
+                    // child (and not accepting connects). Stop waiting, start listening again.
+                    addFdToSet(mut &g, idx)
+                }
+                g.servs[idx].wait = cps[ci].wait
+                g.servs[idx].max = cps[ci].max
+                g.servs[idx].user = cps[ci].user.clone()
+                g.servs[idx].group = cps[ci].group.clone()
+                g.servs[idx].hasGroup = cps[ci].hasGroup
+                g.servs[idx].program = cps[ci].program.clone()
+                g.servs[idx].argv = cps[ci].argv.clone()
+            }
+            g.servs[idx].checked = true
+
+            // create new len_and_sockaddr
+            var lsa = xconnect.newLsa(0)
+            var haveLsa = false
+            let fam = g.servs[idx].family
+            if fam == sys.AF_UNIX {
+                lsa = xconnect.Lsa{len: 110, sa: sunPath(&g.servs[idx].service)}
+                haveLsa = true
+            } else {
+                let sv = g.servs[idx].service.clone()
+                let n = num.strtou(&sv, 10)
+                var portno = n.value
+                var numeric = n.err == 0
+                var bad = false
+                // what port to listen on?
+                if !numeric || portno > 0xffff {
+                    var protoname = g.servs[idx].proto.clone()
+                    if len(protoname) > 3 { protoname = protoname[0..3].clone() }
+                    portno = bb_get_servport_by_name.getServportByName(&sv, &protoname)
+                    if portno < 0 || portno > 0xffff {
+                        bb.errorMsg(sv + "/" + g.servs[idx].proto + ": unknown service")
+                        bad = true
+                    }
+                }
+                if !bad {
+                    let lh = g.servs[idx].localHostname.clone()
+                    if lh == "*" {
+                        lsa = xconnect.newLsa(sockaddrSize(fam))
+                        lsa.setFamily(fam)
+                        lsa.setPort(portno)
+                        haveLsa = true
+                    } else {
+                        match xconnect.hostAndAf2sockaddr(&lh, portno, fam) {
+                            Some(l) {
+                                lsa = l
+                                haveLsa = true
+                            }
+                            None {
+                                bb.errorMsg(sv + "/" + g.servs[idx].proto + ": unknown host '" + lh + "'")
+                            }
+                        }
+                    }
+                }
+            }
+            if !haveLsa { continue }
+
+            // did lsa change? Then close/open
+            var changed = g.servs[idx].lsaLen == 0 || lsa.len != g.servs[idx].lsaLen
+            if !changed {
+                for k in 0..lsa.len { if lsa.sa[k] != g.servs[idx].lsaSa[k] { changed = true } }
+            }
+            if changed {
+                removeFdFromSet(mut &g, idx)
+                maybeClose(g.servs[idx].fd)
+                g.servs[idx].lsaLen = lsa.len
+                g.servs[idx].lsaSa = lsa.sa.clone()
+                g.servs[idx].fd = -1
+            }
+            if g.servs[idx].fd == -1 { prepareSocketFd(mut &g, idx) }
+        }
+    }
+
+    // Purge anything not looked at above - these are stale entries, new config file doesnt have them.
+    var keep: []Serv = []
+    for i in 0..len(g.servs) {
+        if g.servs[i].checked {
+            append(mut &keep, copyServ(&g.servs[i]))
+        } else {
+            maybeClose(g.servs[i].fd)
+            if g.servs[i].family == sys.AF_UNIX { sys.unlink(g.servs[i].service) }
+        }
+    }
+    g.servs = keep
+}
+
+fn reapChild(g: mut &G) {
+    var c = 0
+    while c < len(g.children) {
+        let pid = g.children[c].pid()
+        var ended = false
+        var ex = proc.Exit.Code(0)
+        match g.children[c].tryWait() {
+            Ok(r) {
+                match r {
+                    Some(e) {
+                        ended = true
+                        ex = e
+                    }
+                    None {}
+                }
+            }
+            Err(e) {}
+        }
+        if !ended {
+            c += 1
+            continue
+        }
+        collections.swapRemove(mut &g.children, c)
+        for i in 0..len(g.servs) {
+            if g.servs[i].wait != pid { continue }
+            // One of our "wait" services
+            match ex {
+                proc.Exit.Code(code) {
+                    if code != 0 { bb.errorMsg(g.servs[i].program + ": exit status " + code.toStr()) }
+                }
+                proc.Exit.Signaled(sg) { bb.errorMsg(g.servs[i].program + ": exit signal " + sg.toStr()) }
+            }
+            g.servs[i].wait = 1
+            addFdToSet(mut &g, i)
+            break
+        }
+    }
+}
+
+fn retryNetworkSetup(g: mut &G) {
+    g.alarmArmed = false
+    for i in 0..len(g.servs) {
+        if g.servs[i].fd == -1 && g.servs[i].lsaLen != 0 { prepareSocketFd(mut &g, i) }
+    }
+}
+
+fn pidfilePath(): str { return "/var/run/inetd.pid" }
+var WROTE_PIDFILE: bool = false
+
+// write_pidfile_std_path_and_ext("inetd")  TODO dedupe: libbb/pidfile.c
+fn writePidfile() {
+    let fd = sys.open(pidfilePath(), sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC)
+    if fd < 0 { return }
+    WROTE_PIDFILE = true
+    sys.writeStr(fd, sys.getpid().toStr() + "\n")
+    sys.close(fd)
+}
+
+fn cleanUpAndExit(g: &G): never {
+    for i in 0..len(g.servs) {
+        if g.servs[i].fd == -1 { continue }
+        if g.servs[i].family == sys.AF_UNIX { sys.unlink(g.servs[i].service) }
+    }
+    if WROTE_PIDFILE { sys.unlink(pidfilePath()) }
+    bb.flushAll()
+    sys.exitNow(0)
+}
+
+// The work of the handlers of the C code, for a signal of the inbox.
+fn onSignal(g: mut &G, sig: int) {
+    if sig == task.SIGHUP { rereadConfig(mut &g) }
+}
+
+// ------------------------------------------------------------------------------ the built-in services
+
+fn machtime(): []byte {
+    let v = (sys.time() + 2208988800) & 0xffffffff
+    return [byte((v >> 24) & 255), byte((v >> 16) & 255), byte((v >> 8) & 255), byte(v & 255)]
+}
+
+// chargen: LINESIZ characters of the ring, starting at pos, and \r\n
+fn chargenLine(pos: int): []byte {
+    var text: []byte = array(LINESIZ + 2, byte(0))
+    for i in 0..LINESIZ { text[i] = byte(32 + (pos + i) % 95) }
+    text[LINESIZ] = '\r'
+    text[LINESIZ + 1] = '\n'
+    return text
+}
+
+fn echoStream(s: int) {
+    var line: []byte = array(LINE_SIZE, byte(0))
+    while true {
+        let sz = safeRead(s, mut &line, LINE_SIZE)
+        if sz <= 0 { break }
+        xio.xwrite(s, &line[0..sz])
+    }
+}
+
+fn safeRead(fd: int, buf: mut &[byte], n: int): int {
+    while true {
+        let r = sys.read(fd, mut &buf, n)
+        if r < 0 && sys.errno() == sys.EINTR { continue }
+        return r
+    }
+    return -1
+}
+
+fn builtinStream(g: &G, b: int, s: int) {
+    if b == B_ECHO {
+        echoStream(s)
+    } else if b == B_DISCARD {
+        var line: []byte = array(LINE_SIZE, byte(0))
+        while safeRead(s, mut &line, LINE_SIZE) > 0 {}
+    } else if b == B_CHARGEN {
+        var rs = 0
+        while true {
+            let cl = chargenLine(rs)
+            xio.xwrite(s, &cl)
+            rs = (rs + 1) % 95
+        }
+    } else if b == B_TIME {
+        let r = machtime()
+        sys.fullWrite(s, &r, 4)
+    } else if b == B_DAYTIME {
+        sys.writeStr(s, time.ctime24(sys.time()) + "\r\n")
+    }
+}
+
+fn builtinDgram(g: mut &G, b: int, s: int, saLen: int) {
+    if b == B_ECHO {
+        // dgram builtins are non-forking - DONT BLOCK!
+        var buf: []byte = array(12 * 1024, byte(0))
+        let r = sys.recvfrom(s, mut &buf, 12 * 1024, sys.MSG_DONTWAIT, saLen)
+        if r.rc > 0 { sys.sendto(s, &buf, r.rc, 0, &r.sa, r.len) }
+    } else if b == B_DISCARD {
+        var line: []byte = array(LINE_SIZE, byte(0))
+        sys.recv(s, mut &line, LINE_SIZE, sys.MSG_DONTWAIT)
+    } else if b == B_CHARGEN {
+        var text: []byte = array(LINESIZ + 2, byte(0))
+        // Eat UDP packet which started it all
+        let r = sys.recvfrom(s, mut &text, LINESIZ + 2, sys.MSG_DONTWAIT, saLen)
+        if r.rc < 0 { return }
+        if !g.ringInit {
+            g.ringInit = true
+            g.ringPos = 0
+        }
+        let out = chargenLine(g.ringPos)
+        g.ringPos = (g.ringPos + 1) % 95
+        sys.sendto(s, &out, LINESIZ + 2, 0, &r.sa, r.len)
+    } else if b == B_TIME {
+        var line: []byte = array(LINE_SIZE, byte(0))
+        let r = sys.recvfrom(s, mut &line, LINE_SIZE, sys.MSG_DONTWAIT, saLen)
+        if r.rc < 0 { return }
+        let res = machtime()
+        sys.sendto(s, &res, 4, 0, &r.sa, r.len)
+    } else if b == B_DAYTIME {
+        var line: []byte = array(LINE_SIZE, byte(0))
+        let r = sys.recvfrom(s, mut &line, LINE_SIZE, sys.MSG_DONTWAIT, saLen)
+        if r.rc < 0 { return }
+        let msg = time.ctime24(sys.time()) + "\r\n"
+        sys.sendto(s, msg.bytes(), len(msg), 0, &r.sa, r.len)
+    }
+}
+
+// ------------------------------------------------------------------------------ the child of a service
+
+fn doExit1(socktype: int): never {
+    // eat packet in udp case
+    if socktype != sys.SOCK_STREAM {
+        var line: []byte = array(LINE_SIZE, byte(0))
+        sys.recv(0, mut &line, LINE_SIZE, sys.MSG_DONTWAIT)
+    }
+    sys.exitNow(1)
+}
+
+fn childExec(g: &G, i: int, ctrl: int, newUdpFd: int): never {
+    let sep = &g.servs[i]
+    sys.setsid()
+    // "nowait" udp
+    if newUdpFd >= 0 {
+        sys.close(newUdpFd)
+        // peek at the packet and remember peer addr
+        var nb: []byte = []
+        let r = sys.recvfrom(ctrl, mut &nb, 0, sys.MSG_PEEK | sys.MSG_DONTWAIT, sockaddrSize(sep.family))
+        if r.rc < 0 { doExit1(sep.socktype) }
+        // make this socket "connected" to peer addr: only packets from this peer will be recv'ed,
+        // and bare write()/send() will work on it
+        sys.connect(ctrl, &r.sa, r.len)
+    }
+    // prepare env and exec program
+    let pwo = bb_pwd.getpwnam(&sep.user)
+    if !pwo.isSome() {
+        bb.errorMsg(sep.user + ": no such user")
+        doExit1(sep.socktype)
+    }
+    var pw = pwo.unwrap()
+    var grGid = 0
+    if sep.hasGroup {
+        let gro = bb_pwd.getgrnam(&sep.group)
+        if !gro.isSome() {
+            bb.errorMsg(sep.group + ": no such group")
+            doExit1(sep.socktype)
+        }
+        grGid = gro.unwrap().gid
+    }
+    if g.realUid != 0 && g.realUid != pw.uid {
+        // a user running private inetd
+        bb.errorMsg("non-root must run services as himself")
+        doExit1(sep.socktype)
+    }
+    if pw.uid != g.realUid {
+        if sep.hasGroup { pw.gid = grGid }
+        // initgroups, setgid, setuid:
+        change_identity.changeIdentity(&pw)
+    } else if sep.hasGroup {
+        change_identity.xsetgid(grGid)
+        let gl: []int = [grGid]
+        sys.setgroups(&gl)
+    }
+
+    xio.xmoveFd(ctrl, 0)
+    xio.xdup2(0, 1)
+    // manpages of inetd I managed to find either say that stderr is also redirected to the
+    // network, or do not talk about redirection at all (!)
+    if sep.wait == 0 { xio.xdup2(0, 2) }       // only for usual "tcp nowait"
+    // NB: among others, this loop closes listening sockets for nowait stream children
+    for k in 0..len(g.servs) {
+        if g.servs[k].fd != ctrl { maybeClose(g.servs[k].fd) }
+    }
+    proc.prepareExec()
+    task.defaultAction(task.SIGPIPE)           // sigaction_set(SIGPIPE, &saved_pipe_handler): the disposition it had at start
+    sys.execvp(sep.program, &sep.argv)
+    bb.perrorMsg("can't execute '" + sep.program + "'")
+    doExit1(sep.socktype)
+}
+
+// ------------------------------------------------------------------------------ main
+
+pub fn main(argvIn: []str): int {
+    var args = argvIn
+    var g = G{servs: [], queuelen: 128, maxConcurrency: 0, alarmArmed: false, alarmAtMs: 0, realUid: 0, configFilename: "/etc/inetd.conf",
+        defaultLocalHostname: "*", sigMask: 0, children: [], ringPos: 0, ringInit: false}
+    g.realUid = sys.getuid()
+    var haveConfig = true
+    if g.realUid != 0 { haveConfig = false }       // run by non-root user
+
+    // -q N, -R N
+    let o = getopt.getopt32(&args, "R:+feq:+")
+    let opt = o.flags
+    if o.on('R') { g.maxConcurrency = o.num('R') }
+    if o.on('q') { g.queuelen = o.num('q') }
+    let rest = o.argv.clone()
+    if len(rest) > 0 {
+        g.configFilename = rest[0].clone()
+        haveConfig = true
+    }
+    if !haveConfig { bb.errorMsgAndDie("non-root must specify config file") }
+    if opt & 2 == 0 {
+        vfork_daemon_rexec.daemonizeOrRexec(0)
+    } else {
+        vfork_daemon_rexec.sanitizeStdio()
+    }
+    if opt & 4 == 0 {
+        // The C code logs to syslog here.
+        bb.setLogmode(false)
+    }
+
+    if g.realUid == 0 {
+        // run by root, ensure groups vector gets trashed
+        let gl: []int = [sys.getgid()]
+        sys.setgroups(&gl)
+    }
+
+    writePidfile()
+
+    // SIGHUP rereads the config (an inbox); the children are Child values whose pidfds are polled (they reap);
+    // SIGTERM and SIGINT clean up and exit (cancellation)
+    let inbox = task.signals(&[task.SIGHUP])
+    g.sigMask = inbox.mask()
+    task.cancelOn(&[task.SIGTERM, task.SIGINT])
+    task.ignore(task.SIGPIPE)
+
+    rereadConfig(mut &g)        // load config from file
+
+    while true {
+        var fds: []int = []
+        var ev: []int = []
+        for i in 0..len(g.servs) {
+            if g.servs[i].fd >= 0 && g.servs[i].inSet {
+                append(mut &fds, g.servs[i].fd)
+                append(mut &ev, sys.POLLIN)
+            }
+        }
+        // if there are no fds to wait on, we will block until a signal wakes us up
+        var ms = -1
+        if g.alarmArmed {
+            ms = g.alarmAtMs - time.monotonicMs()
+            if ms < 0 { ms = 0 }
+        }
+        for c in &g.children {
+            append(mut &fds, c.pidfd())
+            append(mut &ev, sys.POLLIN)
+        }
+        var rv: []int = array(len(fds), 0)
+        let pr = poll_wait.pollWait(&fds, &ev, ms, g.sigMask, mut &rv)
+        if pr.cancelled { cleanUpAndExit(&g) }
+        if pr.rc > 0 { reapChild(mut &g) }
+        if pr.sig != 0 {
+            // a signal: handle it first, the sockets stay readable
+            onSignal(mut &g, pr.sig)
+            continue
+        }
+        if g.alarmArmed && time.monotonicMs() >= g.alarmAtMs { retryNetworkSetup(mut &g) }        // SIGALRM
+        if pr.rc < 0 {
+            bb.perrorMsg("select")
+            sleep1()
+            continue
+        }
+        var ready: []int = []
+        for k in 0..len(fds) { if rv[k] != 0 { append(mut &ready, fds[k]) } }
+
+        for i in 0..len(g.servs) {
+            if g.servs[i].fd == -1 { continue }
+            var isReady = false
+            for r in &ready { if r == g.servs[i].fd { isReady = true } }
+            if !isReady || !g.servs[i].inSet { continue }
+
+            var ctrl = g.servs[i].fd
+            var acceptedFd = -1
+            var newUdpFd = -1
+            if g.servs[i].wait == 0 {
+                if g.servs[i].socktype == sys.SOCK_STREAM {
+                    let a = sys.accept(g.servs[i].fd, 128)
+                    let e = sys.errno()
+                    acceptedFd = a.rc
+                    ctrl = a.rc
+                    if ctrl < 0 {
+                        if e != sys.EINTR { bb.errorMsgErrno("accept (for " + g.servs[i].service + ")", e) }
+                        continue
+                    }
+                }
+                // "nowait" udp
+                if g.servs[i].socktype == sys.SOCK_DGRAM && g.servs[i].family != sys.AF_UNIX {
+                    // How udp "nowait" works: child peeks at (received and buffered by kernel) UDP packet,
+                    // performs connect() on the socket so that it is linked only to this peer. But this
+                    // also affects parent, because descriptors are shared after fork() a-la dup().
+                    // Parent must create and use new socket instead.
+                    newUdpFd = sys.socket(g.servs[i].family, sys.SOCK_DGRAM, 0)
+                    var udpErr = newUdpFd < 0
+                    if !udpErr {
+                        xconnect.setsockoptReuseaddr(newUdpFd)
+                        if sys.bind(newUdpFd, &g.servs[i].lsaSa, g.servs[i].lsaLen) < 0 {
+                            sys.close(newUdpFd)
+                            udpErr = true
+                        }
+                    }
+                    if udpErr {
+                        // error: eat packet, forget about it
+                        var line: []byte = array(LINE_SIZE, byte(0))
+                        sys.recv(g.servs[i].fd, mut &line, LINE_SIZE, sys.MSG_DONTWAIT)
+                        continue
+                    }
+                }
+            }
+
+            var pid = 0
+            let bi = g.servs[i].builtin
+            // do we need to fork?
+            if bi < 0 || (g.servs[i].socktype == sys.SOCK_STREAM && builtinFork(bi)) {
+                if g.servs[i].max != 0 {
+                    g.servs[i].count += 1
+                    if g.servs[i].count == 1 {
+                        g.servs[i].time = time.monotonicSec()
+                    } else if g.servs[i].count >= g.servs[i].max {
+                        let now = time.monotonicSec()
+                        // did we accumulate se_max connects too quickly?
+                        if now - g.servs[i].time <= CNT_INTERVAL {
+                            bb.errorMsg(g.servs[i].service + "/" + g.servs[i].proto + ": too many connections, pausing")
+                            removeFdFromSet(mut &g, i)
+                            sys.close(g.servs[i].fd)
+                            g.servs[i].fd = -1
+                            g.servs[i].count = 0
+                            rearmAlarm(mut &g)         // will revive it in RETRYTIME sec
+                            maybeClose(newUdpFd)
+                            maybeClose(acceptedFd)
+                            continue                   // -> check next fd in fd set
+                        }
+                        g.servs[i].count = 0
+                    }
+                }
+                bb.flushAll()
+                pid = sys.fork()
+                if pid < 0 {            // fork error
+                    bb.perrorMsg("fork")
+                    sleep1()
+                    maybeClose(newUdpFd)
+                    maybeClose(acceptedFd)
+                    continue
+                }
+                if pid == 0 {
+                    pid = -1                   // -1: "we did fork and we are child"
+                    proc.afterFork()
+                }
+            }
+            // if pid == 0 here, we didn't fork
+
+            if pid > 0 {            // parent
+                append(mut &g.children, proc.adopt(pid))
+                if g.servs[i].wait != 0 {
+                    // wait: we passed socket to child, will wait for child to terminate
+                    g.servs[i].wait = pid
+                    removeFdFromSet(mut &g, i)
+                }
+                if newUdpFd >= 0 {
+                    // udp nowait: child connected the socket, we created and will use new, unconnected one
+                    xio.xmoveFd(newUdpFd, g.servs[i].fd)
+                }
+                maybeClose(acceptedFd)
+                continue
+            }
+
+            // we are either child or didn't fork at all
+            if bi >= 0 {
+                if pid != 0 {           // "pid" is -1: we did fork
+                    sys.close(g.servs[i].fd)           // listening socket
+                    bb.setLogmode(false)               // make xwrite etc silent
+                }
+                if g.servs[i].socktype == sys.SOCK_STREAM {
+                    builtinStream(&g, bi, ctrl)
+                } else {
+                    builtinDgram(mut &g, bi, ctrl, g.servs[i].lsaLen)
+                }
+                if pid != 0 { sys.exitNow(1) }          // we did fork
+                maybeClose(acceptedFd)
+                continue
+            }
+            // child
+            childExec(&g, i, ctrl, newUdpFd)
+        }
+    }
+    return 0
+}

@@ -1,0 +1,649 @@
+// ip route (networking/libiproute/iproute.c).
+
+import "../../libbb/bb"
+import "../../libbb/compare_string_array"
+import "../../libbb/sys"
+import "../../libbb/xio"
+import "./ipaddress"
+import "./libnetlink"
+import "./ll_map"
+import "./rt_names"
+import "./rtm_map"
+import "./utils"
+
+const RTA_DST: int = 1
+const RTA_SRC: int = 2
+const RTA_IIF: int = 3
+const RTA_OIF: int = 4
+const RTA_GATEWAY: int = 5
+const RTA_PRIORITY: int = 6
+const RTA_PREFSRC: int = 7
+const RTA_METRICS: int = 8
+const RTA_CACHEINFO: int = 12
+const RTA_TABLE: int = 15
+const RTA_MAX: int = 30
+
+const RTAX_LOCK: int = 1
+const RTAX_MTU: int = 2
+const RTAX_ADVMSS: int = 8
+
+const RTPROT_BOOT: int = 3
+const RT_SCOPE_UNIVERSE: int = 0
+const RT_SCOPE_LINK: int = 253
+const RT_SCOPE_HOST: int = 254
+const RT_SCOPE_NOWHERE: int = 255
+const RT_TABLE_MAIN: int = 254
+
+const RTM_F_NOTIFY: int = 0x100
+const RTM_F_CLONED: int = 0x200
+const RTNH_F_DEAD: int = 1
+const RTNH_F_PERVASIVE: int = 2
+const RTNH_F_ONLINK: int = 4
+
+const REQ_SIZE: int = 16 + 12 + 1024
+
+// struct filter_t (G_filter)
+type Filter = record {
+    tb: int
+    flushed: bool
+    flush: bool
+    flushb: []byte
+    flushp: int
+    flushe: int
+    fd: int
+    seq: int
+    scope: int
+    scopemask: int
+    iif: int
+    oif: int
+    rvia: utils.InetPrefix
+    rdst: utils.InetPrefix
+    mdst: utils.InetPrefix
+    rsrc: utils.InetPrefix
+    msrc: utils.InetPrefix
+}
+
+// iproute_reset_filter.
+fn resetFilter(): Filter {
+    var f = Filter{tb: 0, flushed: false, flush: false, flushb: [], flushp: 0, flushe: 0, fd: -1, seq: 0, scope: 0,
+        scopemask: 0, iif: 0, oif: 0, rvia: utils.newPrefix(), rdst: utils.newPrefix(), mdst: utils.newPrefix(),
+        rsrc: utils.newPrefix(), msrc: utils.newPrefix()}
+    f.mdst.bitlen = -1
+    f.msrc.bitlen = -1
+    return f
+}
+
+fn flushUpdate(f: mut &Filter): int {
+    if libnetlink.rtnlSendCheck(f.fd, &f.flushb, f.flushp) < 0 {
+        bb.perrorMsg("can't send flush request")
+        return -1
+    }
+    f.flushp = 0
+    return 0
+}
+
+fn hex8(v: int): str {
+    let d = "0123456789abcdef"
+    var s = ""
+    var i = 28
+    while i >= 0 {
+        s.addByte(d.bytes()[(v >> i) & 15])
+        i -= 4
+    }
+    return s
+}
+
+fn prefixOf(n: &[byte], off: int, family: int, bitlen: int): utils.InetPrefix {
+    var p = utils.newPrefix()
+    p.bitlen = bitlen
+    p.bytelen = if family == utils.AF_INET6 { 16 } else { 4 }
+    for i in 0..p.bytelen {
+        let at = off + 4 + i
+        if at < len(n) { p.data[i] = n[at] }
+    }
+    return p
+}
+
+fn printRoute(f: mut &Filter, n: &[byte]): int {
+    let ty = libnetlink.msgType(n)
+    if ty != libnetlink.RTM_NEWROUTE && ty != libnetlink.RTM_DELROUTE {
+        sys.writeStr(2, "Not a route: " + hex8(libnetlink.msgLen(n)) + " " + hex8(ty) + " " + hex8(libnetlink.msgFlags(n)) + "\n")
+        return 0
+    }
+    if f.flush && ty != libnetlink.RTM_NEWROUTE { return 0 }
+    let mlen = libnetlink.msgLen(n) - libnetlink.nlmsgLength(12)
+    if mlen < 0 { bb.errorMsgAndDie("wrong nlmsg len " + mlen.toStr()) }
+    let tb = libnetlink.parseRtattr(RTA_MAX, n, 28, mlen)
+    let family = int(n[16])
+    let dstLen = int(n[17])
+    let srcLen = int(n[18])
+    let rtmTable = int(n[20])
+    let rtmScope = int(n[22])
+    let rtmType = int(n[23])
+    let rtmFlags = libnetlink.get32(n, 24)
+    let tid = if tb[RTA_TABLE] >= 0 { libnetlink.rtaU32(n, tb[RTA_TABLE]) } else { rtmTable }
+    var hostLen = -1
+    if family == utils.AF_INET6 {
+        hostLen = 128
+    } else if family == utils.AF_INET {
+        hostLen = 32
+    }
+    if family == utils.AF_INET6 {
+        if f.tb != 0 {
+            if f.tb < 0 {
+                if rtmFlags & RTM_F_CLONED == 0 { return 0 }
+            } else {
+                if rtmFlags & RTM_F_CLONED != 0 { return 0 }
+                if f.tb != tid { return 0 }
+            }
+        }
+    } else {
+        if f.tb > 0 && f.tb != tid { return 0 }
+    }
+    if (f.scope ^ rtmScope) & f.scopemask != 0 { return 0 }
+    if f.rdst.family != 0 && (family != f.rdst.family || f.rdst.bitlen > dstLen) { return 0 }
+    if f.mdst.family != 0 && (family != f.mdst.family || (f.mdst.bitlen >= 0 && f.mdst.bitlen < dstLen)) { return 0 }
+    if f.rsrc.family != 0 && (family != f.rsrc.family || f.rsrc.bitlen > srcLen) { return 0 }
+    if f.msrc.family != 0 && (family != f.msrc.family || (f.msrc.bitlen >= 0 && f.msrc.bitlen < srcLen)) { return 0 }
+
+    var src = utils.newPrefix()
+    var dst = utils.newPrefix()
+    if tb[RTA_SRC] >= 0 { src = prefixOf(n, tb[RTA_SRC], family, srcLen) }
+    if tb[RTA_DST] >= 0 { dst = prefixOf(n, tb[RTA_DST], family, dstLen) }
+    if f.rdst.family != 0 && utils.inetAddrMatch(&dst, &f.rdst, f.rdst.bitlen) != 0 { return 0 }
+    if f.mdst.family != 0 && f.mdst.bitlen >= 0 && utils.inetAddrMatch(&dst, &f.mdst, dstLen) != 0 { return 0 }
+    if f.rsrc.family != 0 && utils.inetAddrMatch(&src, &f.rsrc, f.rsrc.bitlen) != 0 { return 0 }
+    if f.msrc.family != 0 && f.msrc.bitlen >= 0 && utils.inetAddrMatch(&src, &f.msrc, srcLen) != 0 { return 0 }
+    if f.oif != 0 {
+        if tb[RTA_OIF] < 0 { return 0 }
+        if f.oif != libnetlink.getS32(n, tb[RTA_OIF] + 4) { return 0 }
+    }
+
+    if f.flush {
+        // We are creating route flush commands
+        let prio = if tb[RTA_PRIORITY] >= 0 { libnetlink.getS32(n, tb[RTA_PRIORITY] + 4) } else { 0 }
+        if family == utils.AF_INET6 && dstLen == 0 && rtmType == rtm_map.RTN_UNREACHABLE && tb[RTA_PRIORITY] >= 0 && prio == -1 {
+            return 0
+        }
+        if libnetlink.align(f.flushp) + libnetlink.msgLen(n) > f.flushe {
+            if flushUpdate(mut &f) != 0 { bb.die() }
+        }
+        ipaddress.addFlush(mut &f.flushb, mut &f.flushp, mut &f.seq, n, libnetlink.RTM_DELROUTE)
+        f.flushed = true
+        return 0
+    }
+
+    // We are printing routes
+    var o = ""
+    if ty == libnetlink.RTM_DELROUTE { o += "Deleted " }
+    if rtmType != rtm_map.RTN_UNICAST { o += rtm_map.rtnlRtntypeN2a(rtmType) + " " }
+    if tb[RTA_DST] >= 0 {
+        let a = libnetlink.rtaBytes(n, tb[RTA_DST])
+        if dstLen != hostLen {
+            o += utils.rtAddrN2a(family, &a) + "/" + dstLen.toStr() + " "
+        } else {
+            o += utils.rtAddrN2a(family, &a) + " "
+        }
+    } else if dstLen != 0 {
+        o += "0/" + dstLen.toStr() + " "
+    } else {
+        o += "default "
+    }
+    if tb[RTA_SRC] >= 0 {
+        let a = libnetlink.rtaBytes(n, tb[RTA_SRC])
+        if srcLen != hostLen {
+            o += "from " + utils.rtAddrN2a(family, &a) + "/" + srcLen.toStr() + " "
+        } else {
+            o += "from " + utils.rtAddrN2a(family, &a) + " "
+        }
+    } else if srcLen != 0 {
+        o += "from 0/" + srcLen.toStr() + " "
+    }
+    if tb[RTA_GATEWAY] >= 0 && f.rvia.bitlen != hostLen {
+        o += "via " + utils.rtAddrN2a(family, &libnetlink.rtaBytes(n, tb[RTA_GATEWAY])) + " "
+    }
+    if tb[RTA_OIF] >= 0 { o += "dev " + ll_map.llIndexToName(libnetlink.getS32(n, tb[RTA_OIF] + 4)) + " " }
+    if tid != 0 && tid != RT_TABLE_MAIN && f.tb == 0 { o += "table " + rt_names.rtnlRttableN2a(tid) + " " }
+    if rtmFlags & RTM_F_CLONED == 0 {
+        if rtmScope != RT_SCOPE_UNIVERSE && f.scopemask != -1 { o += "scope " + rt_names.rtnlRtscopeN2a(rtmScope) + " " }
+    }
+    if tb[RTA_PREFSRC] >= 0 && 0 != hostLen {
+        o += " src " + utils.rtAddrN2a(family, &libnetlink.rtaBytes(n, tb[RTA_PREFSRC])) + " "
+    }
+    if tb[RTA_PRIORITY] >= 0 { o += " metric " + libnetlink.getS32(n, tb[RTA_PRIORITY] + 4).toStr() + " " }
+    if rtmFlags & RTNH_F_DEAD != 0 { o += "dead " }
+    if rtmFlags & RTNH_F_ONLINK != 0 { o += "onlink " }
+    if rtmFlags & RTNH_F_PERVASIVE != 0 { o += "pervasive " }
+    if rtmFlags & RTM_F_NOTIFY != 0 { o += "notify " }
+    if family == utils.AF_INET || family == utils.AF_INET6 {
+        if family == utils.AF_INET {
+            if rtmFlags & RTM_F_CLONED != 0 { o += utils.sl() + "    cache " }
+        }
+        if tb[RTA_CACHEINFO] >= 0 {
+            let ci = tb[RTA_CACHEINFO] + 4
+            let expires = libnetlink.get32(n, ci + 8)
+            // rta_expires / get_hz(): an int over an unsigned is an unsigned division
+            if expires != 0 { o += " expires " + libnetlink.asS32(expires / utils.getHz()).toStr() + "sec" }
+            let err = libnetlink.getS32(n, ci + 12)
+            if err != 0 { o += " error " + err.toStr() }
+        }
+    }
+    if tb[RTA_IIF] >= 0 && f.iif == 0 { o += " iif " + ll_map.llIndexToName(libnetlink.getS32(n, tb[RTA_IIF] + 4)) }
+    o += "\n"
+    bb.out(o)
+    return 0
+}
+
+fn iprouteModify(cmd: int, flags: int, v: mut &utils.Argv): int {
+    let keywords = ["src", "via", "mtu", "advmss", "scope", "protocol", "table", "dev", "oif", "to", "metric", "onlink"]
+    let GW_OK = 1
+    let DST_OK = 2
+    let PROTO_OK = 4
+    let TYPE_OK = 8
+    var req = libnetlink.newRequest(REQ_SIZE, 12, cmd, libnetlink.NLM_F_REQUEST | flags)
+    // struct rtmsg: family dst_len src_len tos table protocol scope type, flags
+    req[16] = byte(utils.preferredFamily())
+    req[20] = byte(RT_TABLE_MAIN)
+    req[22] = byte(RT_SCOPE_NOWHERE)
+    if cmd != libnetlink.RTM_DELROUTE {
+        req[22] = byte(RT_SCOPE_UNIVERSE)
+        req[21] = byte(RTPROT_BOOT)
+        req[23] = byte(rtm_map.RTN_UNICAST)
+    }
+    var mx: []byte = array(256, byte(0))
+    libnetlink.put16(mut &mx, 0, 4)
+    libnetlink.put16(mut &mx, 2, RTA_METRICS)
+    var mxlock = 0
+    var d: Option[str] = None
+    var ok = 0
+    var scopeOk = false
+    while v.more() {
+        let arg = compare_string_array.indexInSubstrings(&keywords, v.cur())
+        if arg == 0 {                       // src
+            v.next()
+            var addr = utils.newPrefix()
+            utils.getAddr(mut &addr, v.cur(), int(req[16]))
+            if req[16] == 0 { req[16] = byte(addr.family) }
+            libnetlink.addattrL(mut &req, REQ_SIZE, RTA_PREFSRC, &addr.bytes(addr.bytelen))
+        } else if arg == 1 {                // via
+            ok = ok | GW_OK
+            v.next()
+            var addr = utils.newPrefix()
+            utils.getAddr(mut &addr, v.cur(), int(req[16]))
+            if req[16] == 0 { req[16] = byte(addr.family) }
+            libnetlink.addattrL(mut &req, REQ_SIZE, RTA_GATEWAY, &addr.bytes(addr.bytelen))
+        } else if arg == 2 || arg == 3 {    // mtu, advmss
+            let rtax = if arg == 2 { RTAX_MTU } else { RTAX_ADVMSS }
+            v.next()
+            if v.cur() == "lock" {
+                mxlock = mxlock | (1 << rtax)
+                v.next()
+            }
+            let val = utils.getUnsigned(v.cur(), &keywords[arg])
+            libnetlink.rtaAddattr32(mut &mx, 256, rtax, val)
+        } else if arg == 4 {                // scope
+            v.next()
+            let scope = rt_names.rtnlRtscopeA2n(v.cur())
+            if scope < 0 { utils.invarg1To2(v.cur(), "scope") }
+            req[22] = byte(scope & 255)
+            scopeOk = true
+        } else if arg == 5 {                // protocol
+            v.next()
+            let prot = rt_names.rtnlRtprotA2n(v.cur())
+            if prot < 0 { utils.invarg1To2(v.cur(), "protocol") }
+            req[21] = byte(prot & 255)
+            ok = ok | PROTO_OK
+        } else if arg == 6 {                // table
+            v.next()
+            let tid = rt_names.rtnlRttableA2n(v.cur())
+            if tid < 0 { utils.invarg1To2(v.cur(), "table") }
+            if tid > 255 {
+                req[20] = 0
+                libnetlink.addattr32(mut &req, REQ_SIZE, RTA_TABLE, tid)
+            } else {
+                req[20] = byte(tid)
+            }
+        } else if arg == 7 || arg == 8 {    // dev, oif
+            v.next()
+            d = Some(v.cur().clone())
+        } else if arg == 10 {               // metric
+            v.next()
+            let metric = utils.getU32(v.cur(), "metric")
+            libnetlink.addattr32(mut &req, REQ_SIZE, RTA_PRIORITY, metric)
+        } else if arg == 11 {               // onlink
+            libnetlink.put32(mut &req, 24, libnetlink.get32(&req, 24) | RTNH_F_ONLINK)
+        } else {
+            if arg == 9 { v.next() }        // to
+            let c = if len(v.cur()) > 0 { v.cur()[0] } else { 0 }
+            if c < '0' || c > '9' {
+                let t = rtm_map.rtnlRtntypeA2n(v.cur())
+                if t >= 0 {
+                    v.next()
+                    req[23] = byte(t)
+                    ok = ok | TYPE_OK
+                }
+            }
+            if ok & DST_OK != 0 { utils.duparg2("to", v.cur()) }
+            var dst = utils.newPrefix()
+            utils.getPrefix(mut &dst, v.cur(), int(req[16]))
+            if req[16] == 0 { req[16] = byte(dst.family) }
+            req[17] = byte(dst.bitlen & 255)
+            ok = ok | DST_OK
+            if dst.bytelen != 0 { libnetlink.addattrL(mut &req, REQ_SIZE, RTA_DST, &dst.bytes(dst.bytelen)) }
+        }
+        v.advance()
+    }
+
+    var rth = libnetlink.xrtnlOpen()
+    match d {
+        Some(dev) {
+            ll_map.llInitMap(mut &rth)
+            libnetlink.addattr32(mut &req, REQ_SIZE, RTA_OIF, ll_map.xllNameToIndex(&dev))
+        }
+        None {}
+    }
+    if libnetlink.get16(&mx, 0) > 4 {
+        if mxlock != 0 { libnetlink.rtaAddattr32(mut &mx, 256, RTAX_LOCK, mxlock) }
+        let ml = libnetlink.get16(&mx, 0)
+        libnetlink.addattrL(mut &req, REQ_SIZE, RTA_METRICS, &mx[4..ml])
+    }
+    if !scopeOk {
+        let t = int(req[23])
+        if t == rtm_map.RTN_LOCAL || t == rtm_map.RTN_NAT {
+            req[22] = byte(RT_SCOPE_HOST)
+        } else if t == rtm_map.RTN_BROADCAST || t == rtm_map.RTN_MULTICAST || t == rtm_map.RTN_ANYCAST {
+            req[22] = byte(RT_SCOPE_LINK)
+        } else if t == rtm_map.RTN_UNICAST || t == rtm_map.RTN_UNSPEC {
+            if cmd == libnetlink.RTM_DELROUTE {
+                req[22] = byte(RT_SCOPE_NOWHERE)
+            } else if ok & GW_OK == 0 {
+                req[22] = byte(RT_SCOPE_LINK)
+            }
+        }
+    }
+    if req[16] == 0 { req[16] = byte(utils.AF_INET) }
+    if libnetlink.rtnlTalk(mut &rth, mut &req, false) < 0 { return 2 }
+    return 0
+}
+
+// rtnl_rtcache_request.
+fn rtcacheRequest(rth: mut &libnetlink.Rtnl, family: int): int {
+    var req = libnetlink.newRequest(28, 12, libnetlink.RTM_GETROUTE, libnetlink.NLM_F_ROOT | libnetlink.NLM_F_REQUEST)
+    rth.dump = rth.nextSeq()
+    libnetlink.put32(mut &req, 8, rth.dump)
+    req[16] = byte(family)
+    libnetlink.put32(mut &req, 24, RTM_F_CLONED)
+    var nladdr: []byte = array(12, byte(0))
+    nladdr[0] = byte(libnetlink.AF_NETLINK)
+    return xio.xsendto(rth.fd, &req, len(req), &nladdr, 12)
+}
+
+
+fn flushCache() {
+    let fname = "/proc/sys/net/ipv4/route/flush"
+    let fd = sys.open(fname, sys.O_WRONLY)
+    if fd < 0 {
+        bb.perrorMsg("can't open '" + fname + "'")
+        return
+    }
+    if sys.writeStr(fd, "-1") == false {
+        bb.perrorMsg("can't flush routing cache")
+        return
+    }
+    sys.close(fd)
+}
+
+fn iprouteListOrFlush(v: mut &utils.Argv, flush: bool): int {
+    let keywords = ["protocol", "dev", "oif", "iif", "via", "table", "cache", "from", "to", "scope",
+        "all", "root", "match", "exact", "main"]
+    let KW_PROTO = 0
+    let KW_DEV = 1
+    let KW_OIF = 2
+    let KW_IIF = 3
+    let KW_VIA = 4
+    let KW_TABLE = 5
+    let KW_CACHE = 6
+    let KW_FROM = 7
+    let KW_TO = 8
+    let KW_SCOPE = 9
+    let KW_ALL = 10
+    let KW_ROOT = 11
+    let KW_MATCH = 12
+    let KW_EXACT = 13
+    let KW_MAIN = 14
+    var doIpv6 = utils.preferredFamily()
+    var id: Option[str] = None
+    var od: Option[str] = None
+    var f = resetFilter()
+    f.tb = RT_TABLE_MAIN
+    if flush && !v.more() { bb.errorMsgAndDie("\"ip route flush\" requires an argument") }
+    while v.more() {
+        var arg = compare_string_array.indexInSubstrings(&keywords, v.cur())
+        if arg == KW_PROTO {
+            v.next()
+            if rt_names.rtnlRtprotA2n(v.cur()) < 0 {
+                if compare_string_array.indexInStrings(&keywords, v.cur()) != KW_ALL { utils.invarg1To2(v.cur(), "protocol") }
+            }
+        } else if arg == KW_DEV || arg == KW_OIF {
+            v.next()
+            od = Some(v.cur().clone())
+        } else if arg == KW_IIF {
+            v.next()
+            id = Some(v.cur().clone())
+        } else if arg == KW_VIA {
+            v.next()
+            utils.getPrefix(mut &f.rvia, v.cur(), doIpv6)
+        } else if arg == KW_TABLE {
+            v.next()
+            let parm = compare_string_array.indexInSubstrings(&keywords, v.cur())
+            if parm == KW_CACHE {
+                f.tb = -1
+            } else if parm == KW_ALL {
+                f.tb = 0
+            } else if parm != KW_MAIN {
+                let tid = rt_names.rtnlRttableA2n(v.cur())
+                if tid < 0 { utils.invarg1To2(v.cur(), "table") }
+                f.tb = tid
+            }
+        } else if arg == KW_CACHE {
+            f.tb = -1
+        } else if arg == KW_SCOPE {
+            v.next()
+            f.scopemask = -1
+            var scope = rt_names.rtnlRtscopeA2n(v.cur())
+            if scope < 0 {
+                if v.cur() != "all" { utils.invarg1To2(v.cur(), "scope") }
+                scope = RT_SCOPE_NOWHERE
+                f.scopemask = 0
+            }
+            f.scope = scope
+        } else if arg == KW_FROM {
+            v.next()
+            let parm = compare_string_array.indexInSubstrings(&keywords, v.cur())
+            if parm == KW_ROOT {
+                v.next()
+                utils.getPrefix(mut &f.rsrc, v.cur(), doIpv6)
+            } else if parm == KW_MATCH {
+                v.next()
+                utils.getPrefix(mut &f.msrc, v.cur(), doIpv6)
+            } else {
+                if parm == KW_EXACT { v.next() }
+                utils.getPrefix(mut &f.msrc, v.cur(), doIpv6)
+                f.rsrc = f.msrc.copy()
+            }
+        } else {
+            // "to" is the default parameter
+            if arg == KW_TO {
+                v.next()
+                arg = compare_string_array.indexInSubstrings(&keywords, v.cur())
+            }
+            if arg == KW_ROOT {
+                v.next()
+                utils.getPrefix(mut &f.rdst, v.cur(), doIpv6)
+            } else if arg == KW_MATCH {
+                v.next()
+                utils.getPrefix(mut &f.mdst, v.cur(), doIpv6)
+            } else {
+                if arg == KW_EXACT { v.next() }
+                utils.getPrefix(mut &f.mdst, v.cur(), doIpv6)
+                f.rdst = f.mdst.copy()
+            }
+        }
+        v.advance()
+    }
+    if doIpv6 == utils.AF_UNSPEC && f.tb != 0 { doIpv6 = utils.AF_INET }
+
+    var rth = libnetlink.xrtnlOpen()
+    ll_map.llInitMap(mut &rth)
+    match id {
+        Some(x) { f.iif = ll_map.xllNameToIndex(&x) }
+        None {}
+    }
+    match od {
+        Some(x) { f.oif = ll_map.xllNameToIndex(&x) }
+        None {}
+    }
+
+    if flush {
+        if f.tb == -1 {         // "flush table cache"
+            if doIpv6 != utils.AF_INET6 { flushCache() }
+            if doIpv6 == utils.AF_INET { return 0 }
+        }
+        f.flush = true
+        f.flushb = array(4096 - 512, byte(0))
+        f.flushp = 0
+        f.flushe = 4096 - 512
+        f.fd = rth.fd
+        while true {
+            libnetlink.xrtnlWilddumpRequest(mut &rth, doIpv6, libnetlink.RTM_GETROUTE)
+            f.flushed = false
+            f.seq = rth.seq
+            let h = rth.copy()
+            libnetlink.xrtnlDumpFilter(&h, fn(n) { return printRoute(mut &f, n) })
+            rth.seq = f.seq
+            if !f.flushed { return 0 }
+            if flushUpdate(mut &f) != 0 { return 1 }
+        }
+    }
+    if f.tb != -1 {
+        libnetlink.xrtnlWilddumpRequest(mut &rth, doIpv6, libnetlink.RTM_GETROUTE)
+    } else if rtcacheRequest(mut &rth, doIpv6) < 0 {
+        bb.perrorMsgAndDie("can't send dump request")
+    }
+    libnetlink.xrtnlDumpFilter(&rth, fn(n) { return printRoute(mut &f, n) })
+    return 0
+}
+
+fn iprouteGet(v: mut &utils.Argv): int {
+    let options = ["from", "iif", "oif", "dev", "notify", "connected", "to"]
+    var f = resetFilter()
+    var req = libnetlink.newRequest(REQ_SIZE, 12, libnetlink.RTM_GETROUTE, libnetlink.NLM_F_REQUEST)
+    req[16] = byte(utils.preferredFamily())
+    var idev: Option[str] = None
+    var odev: Option[str] = None
+    var connected = false
+    var fromOk = false
+    while v.more() {
+        let k = compare_string_array.indexInStrings(&options, v.cur())
+        if k == 0 {
+            v.next()
+            fromOk = true
+            var addr = utils.newPrefix()
+            utils.getPrefix(mut &addr, v.cur(), int(req[16]))
+            if req[16] == 0 { req[16] = byte(addr.family) }
+            if addr.bytelen != 0 { libnetlink.addattrL(mut &req, REQ_SIZE, RTA_SRC, &addr.bytes(addr.bytelen)) }
+            req[18] = byte(addr.bitlen & 255)
+        } else if k == 1 {
+            v.next()
+            idev = Some(v.cur().clone())
+        } else if k == 2 || k == 3 {
+            v.next()
+            odev = Some(v.cur().clone())
+        } else if k == 4 {
+            libnetlink.put32(mut &req, 24, libnetlink.get32(&req, 24) | RTM_F_NOTIFY)
+        } else if k == 5 {
+            connected = true
+        } else {
+            if k == 6 { v.next() }
+            var addr = utils.newPrefix()
+            utils.getPrefix(mut &addr, v.cur(), int(req[16]))
+            if req[16] == 0 { req[16] = byte(addr.family) }
+            if addr.bytelen != 0 { libnetlink.addattrL(mut &req, REQ_SIZE, RTA_DST, &addr.bytes(addr.bytelen)) }
+            req[17] = byte(addr.bitlen & 255)
+        }
+        v.advance()
+    }
+    if req[17] == 0 { bb.errorMsgAndDie("need at least destination address") }
+    var rth = libnetlink.xrtnlOpen()
+    ll_map.llInitMap(mut &rth)
+    match idev {
+        Some(x) { libnetlink.addattr32(mut &req, REQ_SIZE, RTA_IIF, ll_map.xllNameToIndex(&x)) }
+        None {}
+    }
+    match odev {
+        Some(x) { libnetlink.addattr32(mut &req, REQ_SIZE, RTA_OIF, ll_map.xllNameToIndex(&x)) }
+        None {}
+    }
+    if req[16] == 0 { req[16] = byte(utils.AF_INET) }
+    if libnetlink.rtnlTalk(mut &rth, mut &req, true) < 0 { return 2 }
+    if connected && !fromOk {
+        printRoute(mut &f, &req[0..libnetlink.msgLen(&req)])
+        if libnetlink.msgType(&req) != libnetlink.RTM_NEWROUTE { bb.errorMsgAndDie("not a route?") }
+        let mlen = libnetlink.msgLen(&req) - libnetlink.nlmsgLength(12)
+        if mlen < 0 { bb.errorMsgAndDie("wrong len " + mlen.toStr()) }
+        let tb = libnetlink.parseRtattr(RTA_MAX, &req, 28, mlen)
+        if tb[RTA_PREFSRC] >= 0 {
+            libnetlink.put16(mut &req, tb[RTA_PREFSRC] + 2, RTA_SRC)
+            req[18] = byte((8 * libnetlink.rtaPayload(&req, tb[RTA_PREFSRC])) & 255)
+        } else if tb[RTA_SRC] < 0 {
+            bb.errorMsgAndDie("can't connect the route")
+        }
+        if odev.isNone() && tb[RTA_OIF] >= 0 { libnetlink.put16(mut &req, tb[RTA_OIF] + 2, 0) }
+        if tb[RTA_GATEWAY] >= 0 { libnetlink.put16(mut &req, tb[RTA_GATEWAY] + 2, 0) }
+        if idev.isNone() && tb[RTA_IIF] >= 0 { libnetlink.put16(mut &req, tb[RTA_IIF] + 2, 0) }
+        libnetlink.put16(mut &req, 6, libnetlink.NLM_F_REQUEST)
+        libnetlink.put16(mut &req, 4, libnetlink.RTM_GETROUTE)
+        if libnetlink.rtnlTalk(mut &rth, mut &req, true) < 0 { return 2 }
+    }
+    printRoute(mut &f, &req[0..libnetlink.msgLen(&req)])
+    return 0
+}
+
+// do_iproute.
+pub fn doIproute(v: mut &utils.Argv): int {
+    let commands = ["a", "add", "append", "change", "chg", "delete", "get", "list", "show",
+        "prepend", "replace", "test", "flush"]
+    if !v.more() { return iprouteListOrFlush(mut &v, false) }
+    // "Standard" 'ip r a' treats 'a' as 'add', not 'append'
+    let n = compare_string_array.indexInSubstrings(&commands, v.cur())
+    var flags = 0
+    var cmd = libnetlink.RTM_NEWROUTE
+    if n == 0 || n == 1 {
+        flags = libnetlink.NLM_F_CREATE | libnetlink.NLM_F_EXCL
+    } else if n == 2 {
+        flags = libnetlink.NLM_F_CREATE | libnetlink.NLM_F_APPEND
+    } else if n == 3 || n == 4 {
+        flags = libnetlink.NLM_F_REPLACE
+    } else if n == 5 {
+        cmd = libnetlink.RTM_DELROUTE
+    } else if n == 6 {
+        v.advance()
+        return iprouteGet(mut &v)
+    } else if n == 7 || n == 8 {
+        v.advance()
+        return iprouteListOrFlush(mut &v, false)
+    } else if n == 9 {
+        flags = libnetlink.NLM_F_CREATE
+    } else if n == 10 {
+        flags = libnetlink.NLM_F_CREATE | libnetlink.NLM_F_REPLACE
+    } else if n == 11 {
+        flags = libnetlink.NLM_F_EXCL
+    } else if n == 12 {
+        v.advance()
+        return iprouteListOrFlush(mut &v, true)
+    } else {
+        utils.invarg1To2(v.cur(), &bb.applet())
+    }
+    v.advance()
+    return iprouteModify(cmd, flags, mut &v)
+}
