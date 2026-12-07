@@ -35,6 +35,12 @@ DLLIMP void* WINAPI CreateSemaphoreW(void* lpSemaphoreAttributes, int32_t lIniti
 DLLIMP int WINAPI ReleaseSemaphore(void* hSemaphore, int32_t lReleaseCount, int32_t* lpPreviousCount);
 DLLIMP __attribute__((noreturn)) void WINAPI ExitThread(uint32_t dwExitCode);
 DLLIMP uint32_t WINAPI GetActiveProcessorCount(uint16_t GroupNumber);
+DLLIMP void* WINAPI GetProcessHeap(void);
+DLLIMP void* WINAPI HeapAlloc(void* heap, uint32_t flags, size_t bytes);
+DLLIMP int WINAPI HeapFree(void* heap, uint32_t flags, void* mem);
+
+static void* win_halloc(size_t n) { return HeapAlloc(GetProcessHeap(), 0, n ? n : 1); }
+static void win_hfree(void* p) { if (p) HeapFree(GetProcessHeap(), 0, p); }
 
 #define STD_INPUT_HANDLE  ((uint32_t)-10)
 #define STD_OUTPUT_HANDLE ((uint32_t)-11)
@@ -653,12 +659,12 @@ void rt_ddefer(rt_dfn f, void* p, size_t n) {
 static char* w_to_utf8(const uint16_t* w, int wlen, int* out_len) {
     int n = WideCharToMultiByte(CP_UTF8, 0, w, wlen, 0, 0, 0, 0);
     if (n <= 0) {
-        char* p = malloc(1);
+        char* p = win_halloc(1);
         if (p) p[0] = 0;
         if (out_len) *out_len = 0;
         return p;
     }
-    char* p = malloc((size_t)n + 1);
+    char* p = win_halloc((size_t)n + 1);
     if (!p) rt_trap(2, "out of memory", "runtime");
     WideCharToMultiByte(CP_UTF8, 0, w, wlen, p, n, 0, 0);
     p[n] = 0;
@@ -669,7 +675,7 @@ static char* w_to_utf8(const uint16_t* w, int wlen, int* out_len) {
 static uint16_t* utf8_to_w(const char* s, int slen) {
     int n = MultiByteToWideChar(CP_UTF8, 0, s, slen, 0, 0);
     if (n <= 0) return 0;
-    uint16_t* w = malloc((size_t)(n + 1) * sizeof(uint16_t));
+    uint16_t* w = win_halloc((size_t)(n + 1) * sizeof(uint16_t));
     if (!w) rt_trap(2, "out of memory", "runtime");
     MultiByteToWideChar(CP_UTF8, 0, s, slen, w, n);
     w[n] = 0;
@@ -1530,7 +1536,7 @@ int64_t rt_read_file(lxl_str path, lxl_str* out) {
     if (!wp) return 22;
     void* h = CreateFileW(wp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                           0, OPEN_EXISTING, FILE_ATTR_NORMAL, 0);
-    free(wp);
+    win_hfree(wp);
     if (h == INVALID_HANDLE) return (int64_t)GetLastError();
     size_t cap = 4096, len = 0;
     char* buf = malloc(cap);
@@ -1562,17 +1568,17 @@ bool rt_getenv(lxl_str name, lxl_str* out) {
     free(cn);
     if (!wn) return false;
     uint32_t need = GetEnvironmentVariableW(wn, 0, 0);
-    if (need == 0) { free(wn); return false; }
-    uint16_t* wv = malloc((size_t)need * sizeof(uint16_t));
+    if (need == 0) { win_hfree(wn); return false; }
+    uint16_t* wv = win_halloc((size_t)need * sizeof(uint16_t));
     if (!wv) rt_trap(2, "out of memory", "runtime");
     uint32_t got = GetEnvironmentVariableW(wn, wv, need);
-    free(wn);
-    if (got == 0 || got >= need) { free(wv); return false; }
+    win_hfree(wn);
+    if (got == 0 || got >= need) { win_hfree(wv); return false; }
     int ulen = 0;
     char* uv = w_to_utf8(wv, (int)got, &ulen);
-    free(wv);
+    win_hfree(wv);
     lxl_str s = rt_str_of(uv, ulen);
-    free(uv);
+    win_hfree(uv);
     rt_str_drop(*out);
     *out = s;
     return true;
@@ -2012,7 +2018,7 @@ int open(const char* path, int flags, ...) {
     if (!wp) { rt_errno = 22; return -1; }
     void* h = CreateFileW(wp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                           0, OPEN_EXISTING, FILE_ATTR_NORMAL, 0);
-    free(wp);
+    win_hfree(wp);
     if (h == INVALID_HANDLE) {
         uint32_t e = GetLastError();
         rt_errno = (e == 2 || e == 3) ? 2 : (int)e;
@@ -3134,10 +3140,10 @@ char* getcwd(char* buf, size_t n) {
     int len = 0;
     char* u = w_to_utf8(w, (int)k, &len);
     rt_free(w);
-    if (!u || (size_t)len + 1 > n) { free(u); rt_errno = 34; return 0; }
+    if (!u || (size_t)len + 1 > n) { win_hfree(u); rt_errno = 34; return 0; }
     memcpy(buf, u, (size_t)len);
     buf[len] = 0;
-    free(u);
+    win_hfree(u);
     return buf;
 }
 
@@ -3178,13 +3184,25 @@ DLLIMP int WINAPI GetConsoleScreenBufferInfo(void* h, void* info);
 typedef struct { void* h; int kind; void* extra; void* rdt; void* wrt; } rt_fdobj;
 static rt_fdobj rt_fds[RT_MAXFD];
 static int rt_fd_high = 3;                       /* one past the last descriptor handed out */
+static volatile int rt_fd_lk;
+static inline void rt_fd_lock(void) {
+    while (__atomic_exchange_n(&rt_fd_lk, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&rt_fd_lk, __ATOMIC_RELAXED)) __asm__ __volatile__("pause");
+}
+static inline void rt_fd_unlock(void) { __atomic_store_n(&rt_fd_lk, 0, __ATOMIC_RELEASE); }
 static int rt_fd_new(void* h, int kind) {
+    rt_fd_lock();
     for (int i = 3; i < rt_fd_high; i++) {
-        if (!rt_fds[i].h) { rt_fds[i].h = h; rt_fds[i].kind = kind; rt_fds[i].extra = 0; rt_fds[i].rdt = rt_fds[i].wrt = 0; return i; }
+        if (!rt_fds[i].h) {
+            rt_fds[i].h = h; rt_fds[i].kind = kind; rt_fds[i].extra = 0; rt_fds[i].rdt = rt_fds[i].wrt = 0;
+            rt_fd_unlock();
+            return i;
+        }
     }
-    if (rt_fd_high >= RT_MAXFD) return -1;
+    if (rt_fd_high >= RT_MAXFD) { rt_fd_unlock(); return -1; }
     int fd = rt_fd_high++;
     rt_fds[fd].h = h; rt_fds[fd].kind = kind; rt_fds[fd].extra = 0; rt_fds[fd].rdt = rt_fds[fd].wrt = 0;
+    rt_fd_unlock();
     return fd;
 }
 static int rt_errno_of(uint32_t e) {
@@ -3202,12 +3220,12 @@ static int rt_errno_of(uint32_t e) {
    drive's root, as a leading \ is (a program written for POSIX passes "/" and "/tmp/x"). */
 static uint16_t* rt_wpath(const char* p) {
     int n = (int)strlen(p);
-    char* q = malloc((size_t)n + 1);
+    char* q = win_halloc((size_t)n + 1);
     if (!q) return 0;
     for (int i = 0; i < n; i++) q[i] = p[i] == '/' ? '\\' : p[i];
     q[n] = 0;
     uint16_t* w = utf8_to_w(q, n);
-    free(q);
+    win_hfree(q);
     return w;
 }
 static void rt_ftime2(uint64_t ft, int64_t* s, int64_t* ns) {
@@ -3224,7 +3242,7 @@ int64_t lxl_open(const char* path, int64_t how) {
     else if (how == 2) { acc = FILE_APPEND_DATA | GENERIC_WRITE; disp = OPEN_ALWAYS; }
     else if (how == 3) { acc = GENERIC_WRITE; disp = CREATE_NEW; }
     void* h = CreateFileW(wp, acc, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0, disp, FILE_ATTR_NORMAL, 0);
-    free(wp);
+    win_hfree(wp);
     if (h == INVALID_HANDLE) { rt_errno = rt_errno_of(GetLastError()); return -(int64_t)rt_errno; }
     int fd = rt_fd_new(h, RT_FD_FILE);
     if (fd < 0) { CloseHandle(h); rt_errno = 24; return -24; }
@@ -3279,13 +3297,19 @@ int64_t lxl_seek(int64_t fd, int64_t off, int64_t whence) {
     return pos;
 }
 int close(int fd) {
-    if (fd < 0 || fd >= RT_MAXFD || !rt_fds[fd].h) { rt_errno = 9; return -1; }
-    if (rt_fds[fd].kind == RT_FD_DIR) { FindClose(rt_fds[fd].h); free(rt_fds[fd].extra); }
-    else CloseHandle(rt_fds[fd].h);
+    if (fd < 0 || fd >= RT_MAXFD) { rt_errno = 9; return -1; }
+    rt_fd_lock();
+    void* h = rt_fds[fd].h;
+    int kind = rt_fds[fd].kind;
+    void* extra = rt_fds[fd].extra;
+    if (!h) { rt_fd_unlock(); rt_errno = 9; return -1; }
     rt_fds[fd].h = 0;
     rt_fds[fd].kind = 0;
     rt_fds[fd].extra = 0;
     rt_fds[fd].rdt = rt_fds[fd].wrt = 0;
+    rt_fd_unlock();
+    if (kind == RT_FD_DIR) { FindClose(h); win_hfree(extra); }
+    else CloseHandle(h);
     return 0;
 }
 int64_t pread(int fd, void* b, int64_t n, int64_t off) {
@@ -3323,10 +3347,10 @@ int64_t lxllib_stat_into(const char* path, int64_t follow, int64_t* out) {
     uint16_t* wp = rt_wpath(path);
     if (!wp) return -22;
     uint32_t attr = GetFileAttributesW(wp);
-    if (attr == 0xFFFFFFFFu) { free(wp); return -(int64_t)(rt_errno_of(GetLastError())); }
+    if (attr == 0xFFFFFFFFu) { win_hfree(wp); return -(int64_t)(rt_errno_of(GetLastError())); }
     uint8_t data[36];
-    if (!GetFileAttributesExW(wp, 0, data)) { free(wp); return -(int64_t)rt_errno_of(GetLastError()); }
-    free(wp);
+    if (!GetFileAttributesExW(wp, 0, data)) { win_hfree(wp); return -(int64_t)rt_errno_of(GetLastError()); }
+    win_hfree(wp);
     (void)attr;
     uint32_t a = *(uint32_t*)data;
     uint64_t ct = *(uint64_t*)(data + 4), at = *(uint64_t*)(data + 12), wt = *(uint64_t*)(data + 20);
@@ -3338,7 +3362,7 @@ int64_t lxllib_stat_into(const char* path, int64_t follow, int64_t* out) {
         if (wq) {
             void* h = CreateFileW(wq, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
                                   OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, 0);
-            free(wq);
+            win_hfree(wq);
             if (h != INVALID_HANDLE) {
                 uint8_t ti[8];
                 if (GetFileInformationByHandleEx(h, 9, ti, sizeof ti)) lnk = *(uint32_t*)(ti + 4) == IO_REPARSE_TAG_SYMLINK;
@@ -3371,7 +3395,7 @@ int64_t lxllib_readlink_into(const char* path, void* buf, int64_t n) {
     if (!wp) return -22;
     void* h = CreateFileW(wp, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0, OPEN_EXISTING,
                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, 0);
-    free(wp);
+    win_hfree(wp);
     if (h == INVALID_HANDLE) return -(int64_t)rt_errno_of(GetLastError());
     uint8_t rb[16 * 1024];
     uint32_t got = 0;
@@ -3394,7 +3418,7 @@ int64_t lxllib_readlink_into(const char* path, void* buf, int64_t n) {
             if (u) {
                 int64_t k = len < n ? len : n;
                 memcpy(buf, u, (size_t)k);
-                free(u);
+                win_hfree(u);
                 r = k;
             }
         }
@@ -3416,7 +3440,7 @@ int64_t lxllib_path_op(int64_t op, const char* a, const char* b, int64_t mode) {
     else if (op == 3) {
         uint16_t* wb = rt_wpath(b);
         if (!wb) r = -22;
-        else { if (!MoveFileExW(wa, wb, 1)) r = -(int64_t)rt_errno_of(GetLastError()); free(wb); }
+        else { if (!MoveFileExW(wa, wb, 1)) r = -(int64_t)rt_errno_of(GetLastError()); win_hfree(wb); }
     } else if (op == 4) {
         uint16_t* wb = rt_wpath(b);                         /* b is the link, a its target */
         if (!wb) r = -22;
@@ -3425,34 +3449,34 @@ int64_t lxllib_path_op(int64_t op, const char* a, const char* b, int64_t mode) {
                administrator may make one; a directory's link takes SYMBOLIC_LINK_FLAG_DIRECTORY */
             if (!CreateSymbolicLinkW(wb, wa, 0x2u) && !CreateSymbolicLinkW(wb, wa, 0x3u))
                 r = -(int64_t)rt_errno_of(GetLastError());
-            free(wb);
+            win_hfree(wb);
         }
     } else if (op == 5) {
         r = 0;                                              /* the mode is not a Windows notion */
     } else {
         r = -22;
     }
-    free(wa);
+    win_hfree(wa);
     return r;
 }
 /* a directory search as getdents64 hands it over: { u64 ino; i64 off; u16 reclen; u8 type; name } */
 int64_t lxllib_dir_open(const char* path) {
     size_t n = strlen(path);
-    char* pat = malloc(n + 3);
+    char* pat = win_halloc(n + 3);
     if (!pat) return -12;
     memcpy(pat, path, n);
     if (n == 0 || (path[n - 1] != '\\' && path[n - 1] != '/')) { pat[n] = '\\'; n++; }
     pat[n] = '*'; pat[n + 1] = 0;
     uint16_t* wp = rt_wpath(pat);
-    free(pat);
+    win_hfree(pat);
     if (!wp) return -22;
-    uint8_t* data = malloc(620);                        /* a WIN32_FIND_DATAW */
-    if (!data) { free(wp); return -24; }
+    uint8_t* data = win_halloc(620);                        /* a WIN32_FIND_DATAW */
+    if (!data) { win_hfree(wp); return -24; }
     void* h = FindFirstFileW(wp, data);
-    free(wp);
-    if (h == INVALID_HANDLE) { free(data); return -(int64_t)rt_errno_of(GetLastError()); }
+    win_hfree(wp);
+    if (h == INVALID_HANDLE) { win_hfree(data); return -(int64_t)rt_errno_of(GetLastError()); }
     int fd = rt_fd_new(h, RT_FD_DIR);
-    if (fd < 0) { FindClose(h); free(data); return -24; }
+    if (fd < 0) { FindClose(h); win_hfree(data); return -24; }
     rt_fds[fd].extra = data;
     rt_fds[fd].wrt = (void*)1;                          /* the first row is already read */
     return fd;
@@ -3481,7 +3505,7 @@ int64_t lxllib_dir_read(int64_t fdn, void* buf, int64_t n) {
         out[at + 18] = (char)((attr & 0x10) ? 4 : (attr & 0x400) ? 10 : 8);
         memcpy(out + at + 19, nm, (size_t)len);
         out[at + 19 + len] = 0;
-        free(nm);
+        win_hfree(nm);
         (void)size;
         at += reclen;
     }
@@ -3747,11 +3771,23 @@ int64_t lxllib_net_accept(int64_t fd) {
 }
 int64_t lxllib_net_read(int64_t fd, void* b, int64_t n) {
     if (fd >= 0 && fd < RT_MAXFD && rt_fds[fd].kind == 4) {        /* a child's pipe */
-        uint32_t got = 0;
-        if (!ReadFile(rt_fds[fd].h, b, (uint32_t)(n > 0x40000000 ? 0x40000000 : n), &got, 0)) {
-            if (GetLastError() == 109) return 0;           /* ERROR_BROKEN_PIPE: the child's end
+        if (n <= 0) return 0;
+        uint32_t avail = 0;
+        if (!PeekNamedPipe(rt_fds[fd].h, 0, 0, 0, &avail, 0)) {
+            uint32_t e = GetLastError();
+            if (e == 109) return 0;                        /* ERROR_BROKEN_PIPE: the child's end
                                                               is closed and everything is read */
-            rt_errno = rt_errno_of(GetLastError());
+            rt_errno = rt_errno_of(e);
+            return -(int64_t)rt_errno;
+        }
+        if (avail == 0) return -11;                        /* EAGAIN: park and poll */
+        uint32_t want = (uint32_t)(n > 0x40000000 ? 0x40000000 : n);
+        if (want > avail) want = avail;
+        uint32_t got = 0;
+        if (!ReadFile(rt_fds[fd].h, b, want, &got, 0)) {
+            uint32_t e = GetLastError();
+            if (e == 109) return 0;
+            rt_errno = rt_errno_of(e);
             return -(int64_t)rt_errno;
         }
         return (int64_t)got;
@@ -3837,16 +3873,47 @@ int64_t lxllib_net_shutdown(int64_t fd, int64_t how) {
     if (shutdown(s, how == 0 ? SD_RECEIVE : how == 1 ? SD_SEND : SD_BOTH) != 0) return -(int64_t)rt_wsa(WSAGetLastError());
     return 0;
 }
+static int64_t rt_pipe_wait(int64_t fd, int64_t dir, int64_t at, bool cancellable, const char* w) {
+    if (cancellable && rt_cur->cancelled) return 1;
+    if (at != RT_NEVER && rt_mono() >= at) return 3;
+    if (dir != 0) return 0;
+    for (;;) {
+        uint32_t avail = 0;
+        if (!PeekNamedPipe(rt_fds[fd].h, 0, 0, 0, &avail, 0) || avail > 0) return 0;
+        int64_t wake = rt_after(5);
+        if (at != RT_NEVER && at < wake) wake = at;
+        int r = rt_park_until(cancellable, wake, w);
+        if (r == 1) return 1;
+        if (at != RT_NEVER && rt_mono() >= at) return 3;
+    }
+}
 void lxllib_net_close(int64_t fd) {
+    if (fd >= 0 && fd < RT_MAXFD) {
+        rt_fd_lock();
+        if (rt_fds[fd].kind == 4 && rt_fds[fd].h) {
+            void* h = rt_fds[fd].h;
+            rt_fds[fd].h = 0;
+            rt_fds[fd].kind = 0;
+            rt_fds[fd].rdt = rt_fds[fd].wrt = 0;
+            rt_fd_unlock();
+            CloseHandle(h);
+            return;
+        }
+        rt_fd_unlock();
+    }
     SOCKET s = rt_net_h(fd);
     if (!s) return;
-    closesocket(s);
+    rt_fd_lock();
     rt_fds[fd].h = 0;
     rt_fds[fd].kind = 0;
     rt_fds[fd].rdt = rt_fds[fd].wrt = 0;
+    rt_fd_unlock();
+    closesocket(s);
 }
 /* The blocking sockets are ready when the call is made: no task parks on a socket yet. */
 int64_t lxllib_net_wait(int64_t fd, int64_t dir, const char* w) {
+    if (fd >= 0 && fd < RT_MAXFD && rt_fds[fd].kind == 4)
+        return rt_pipe_wait(fd, dir, rt_cur->deadline, true, w);
     if (!rt_net_h(fd)) return -9;
     return rt_sock_wait(fd, dir != 0, rt_cur->deadline, true, w);
 }
@@ -3854,6 +3921,14 @@ int64_t lxllib_net_wait_for(int64_t fd, int64_t dir, int64_t ms, bool cancellabl
     if (fd < 0) {                                        /* no descriptor: just the time */
         if (ms > 0) lxllib_task_sleep(ms, w);
         return cancellable && rt_cur->cancelled ? 1 : 0;
+    }
+    if (fd >= 0 && fd < RT_MAXFD && rt_fds[fd].kind == 4) {
+        int64_t at = cancellable ? rt_cur->deadline : RT_NEVER;
+        if (ms > 0) {
+            int64_t t = rt_after(ms);
+            if (t < at) at = t;
+        }
+        return rt_pipe_wait(fd, dir, at, cancellable, w);
     }
     if (!rt_net_h(fd)) return -9;
     int64_t at = cancellable ? rt_cur->deadline : RT_NEVER;
@@ -3913,18 +3988,18 @@ int32_t getaddrinfo(const char* node, const char* service, const void* hints, vo
     rt_ail* head = 0;
     rt_ail* tail = 0;
     for (rt_aiw* w = ws; w; w = w->next) {
-        rt_ail* n = malloc(sizeof *n);
+        rt_ail* n = win_halloc(sizeof *n);
         if (!n) break;
         memset(n, 0, sizeof *n);
         n->flags = w->flags; n->family = w->family; n->socktype = w->socktype; n->protocol = w->protocol;
         n->addrlen = (uint32_t)w->addrlen;
         if (w->addr && w->addrlen) {
-            void* a = malloc((size_t)w->addrlen);
+            void* a = win_halloc((size_t)w->addrlen);
             if (a) { memcpy(a, w->addr, (size_t)w->addrlen); n->addr = a; }
         }
         if (w->canonname) {
             size_t k = strlen(w->canonname);
-            char* c = malloc(k + 1);
+            char* c = win_halloc(k + 1);
             if (c) { memcpy(c, w->canonname, k + 1); n->canonname = c; }
         }
         if (tail) tail->next = n; else head = n;
@@ -3938,9 +4013,9 @@ void freeaddrinfo(void* res) {
     rt_ail* n = res;
     while (n) {
         rt_ail* next = n->next;
-        free(n->addr);
-        free(n->canonname);
-        free(n);
+        win_hfree(n->addr);
+        win_hfree(n->canonname);
+        win_hfree(n);
         n = next;
     }
 }
@@ -3997,8 +4072,16 @@ DLLIMP int WINAPI SetHandleInformation(void* h, uint32_t mask, uint32_t flags);
 DLLIMP int WINAPI GetExitCodeProcess(void* h, uint32_t* code);
 DLLIMP int WINAPI TerminateProcess(void* h, uint32_t code);
 DLLIMP char* WINAPI GetEnvironmentStringsA(void);
+DLLIMP void* WINAPI CreateJobObjectW(void* sa, const uint16_t* name);
+DLLIMP int WINAPI SetInformationJobObject(void* job, int cls, void* info, uint32_t len);
+DLLIMP int WINAPI AssignProcessToJobObject(void* job, void* proc);
+DLLIMP int WINAPI TerminateJobObject(void* job, uint32_t code);
+DLLIMP uint32_t WINAPI ResumeThread(void* h);
+DLLIMP void* WINAPI OpenProcess(uint32_t access, int inherit, uint32_t pid);
+DLLIMP int WINAPI GetProcessTimes(void* proc, uint64_t* creation, uint64_t* exit, uint64_t* kernel, uint64_t* user);
 
 #define RT_FD_PIPE 4
+#define CREATE_SUSPENDED_W 0x00000004u
 #define CREATE_NEW_PROCESS_GROUP_W 0x00000200u
 #define STARTF_USESTDHANDLES_W 0x00000100u
 #define HANDLE_FLAG_INHERIT_W 0x00000001u
@@ -4012,7 +4095,7 @@ typedef struct { void* proc; void* thread; uint32_t pid; uint32_t tid; } rt_proc
 typedef struct { uint32_t n; void* sd; int inherit; } rt_secattr;
 
 #define RT_MAXPROC 64
-typedef struct { void* h; int64_t pid; } rt_child;
+typedef struct { void* h; void* job; int64_t pid; } rt_child;
 static rt_child rt_children[RT_MAXPROC];
 
 static int rt_child_slot(int64_t pid) {
@@ -4100,6 +4183,8 @@ int64_t lxllib_proc_spawn(const uint8_t* blob, int64_t argc, int64_t envc, int64
     for (int64_t i = 0; i < argc; i++) args[i] = rt_blob_str(&p);
     char* envb = (envc > 0) ? rt_env_block(envc, &p) : 0;
     int clean = (int)((modes >> 12) & 1);
+    char* cmd = 0;
+    uint32_t err = 0;
 
     rt_secattr sa = {sizeof sa, 0, 1};
     void* hin = 0, *hout = 0, *herr = 0, *closeIn = 0, *closeOut = 0, *closeErr = 0;
@@ -4128,7 +4213,7 @@ int64_t lxllib_proc_spawn(const uint8_t* blob, int64_t argc, int64_t envc, int64
             void* h = wp ? CreateFileW(wp, i == 0 ? GENERIC_READ : GENERIC_WRITE, 7, &sa,
                                        i == 0 ? OPEN_EXISTING : (m == 4 ? OPEN_ALWAYS : CREATE_ALWAYS),
                                        FILE_ATTR_NORMAL, 0) : 0;
-            free(wp);
+            win_hfree(wp);
             if (!h || h == INVALID_HANDLE) goto fail;
             if (m == 4) SetFilePointerEx(h, 0, 0, 2);       /* at the end: append */
             *handles[i] = h;
@@ -4140,7 +4225,6 @@ int64_t lxllib_proc_spawn(const uint8_t* blob, int64_t argc, int64_t envc, int64
             *handles[i] = GetStdHandle(i == 0 ? STD_INPUT_HANDLE : i == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE);
         }
     }
-    char* cmd;
     size_t cn = 0, ccap = 256;
     cmd = malloc(ccap);
     if (!cmd) goto fail;
@@ -4162,12 +4246,37 @@ int64_t lxllib_proc_spawn(const uint8_t* blob, int64_t argc, int64_t envc, int64
     si.hin = hin; si.hout = hout; si.herr = herr;
     rt_procinfo pi;
     memset(&pi, 0, sizeof pi);
-    uint32_t flags = ((modes >> 13) & 1) ? CREATE_NEW_PROCESS_GROUP_W : 0;
+    int newgrp = (int)((modes >> 13) & 1);
+    uint32_t flags = newgrp ? (CREATE_NEW_PROCESS_GROUP_W | CREATE_SUSPENDED_W) : 0;
     int ok = CreateProcessA(0, cmd, 0, 0, 1, flags, clean ? envb : envb, cwd[0] ? cwd : 0, &si, &pi);
-    free(cmd);
-    free(envb);
-    free(args);
-    if (!ok) goto fail;
+    err = ok ? 0 : GetLastError();
+    free(cmd); cmd = 0;
+    free(envb); envb = 0;
+    free(args); args = 0;
+    if (!ok) {
+        if (closeIn) CloseHandle(closeIn);
+        if (closeOut) CloseHandle(closeOut);
+        if (closeErr) CloseHandle(closeErr);
+        for (int i = 0; i < 3; i++) if (keep[i]) CloseHandle(keep[i]);
+        rt_errno = rt_errno_of(err);
+        return -(int64_t)(rt_errno ? rt_errno : 5);
+    }
+    void* job = 0;
+    if (newgrp) {
+        job = CreateJobObjectW(0, 0);
+        if (job) {
+            uint8_t info[144];
+            memset(info, 0, sizeof info);
+            uint32_t limit = 0x2000u;                        /* JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE */
+            memcpy(info + 16, &limit, 4);
+            SetInformationJobObject(job, 9, info, sizeof info);
+            if (!AssignProcessToJobObject(job, pi.proc)) {
+                CloseHandle(job);
+                job = 0;
+            }
+        }
+        ResumeThread(pi.thread);
+    }
     if (closeIn) CloseHandle(closeIn);
     if (closeOut) CloseHandle(closeOut);
     if (closeErr) CloseHandle(closeErr);
@@ -4179,16 +4288,19 @@ int64_t lxllib_proc_spawn(const uint8_t* blob, int64_t argc, int64_t envc, int64
     }
     out[1] = fds[0]; out[2] = fds[1]; out[3] = fds[2];
     for (int i = 0; i < RT_MAXPROC; i++) {
-        if (!rt_children[i].h) { rt_children[i].h = pi.proc; rt_children[i].pid = (int64_t)pi.pid; break; }
+        if (!rt_children[i].h) { rt_children[i].h = pi.proc; rt_children[i].job = job; rt_children[i].pid = (int64_t)pi.pid; break; }
     }
     return (int64_t)pi.pid;
 fail:
+    err = GetLastError();
     if (closeIn) CloseHandle(closeIn);
     if (closeOut) CloseHandle(closeOut);
     if (closeErr) CloseHandle(closeErr);
+    for (int i = 0; i < 3; i++) if (keep[i]) CloseHandle(keep[i]);
+    free(cmd);
     free(args);
     if (envb) free(envb);
-    rt_errno = rt_errno_of(GetLastError());
+    rt_errno = rt_errno_of(err);
     return -(int64_t)(rt_errno ? rt_errno : 5);
 }
 /* pid when it has ended (status is wait(2)'s), 0 when it is still running and block is 0 */
@@ -4201,15 +4313,43 @@ int64_t lxllib_proc_reap(int64_t pid, int64_t block, int64_t* status) {
     GetExitCodeProcess(rt_children[i].h, &code);
     CloseHandle(rt_children[i].h);
     rt_children[i].h = 0;
+    if (rt_children[i].job) { CloseHandle(rt_children[i].job); rt_children[i].job = 0; }
     *status = (int64_t)(code & 0xff) << 8;
     return pid;
 }
 int64_t lxllib_proc_kill(int64_t pid, int64_t sig) {
     (void)sig;
-    int i = rt_child_slot(pid);
-    if (i < 0) return -3;                                   /* ESRCH */
-    TerminateProcess(rt_children[i].h, 137);
+    int group = pid < 0;
+    int64_t pos = group ? -pid : pid;
+    if (pos <= 0) return -3;                                /* ESRCH */
+    int i = rt_child_slot(pos);
+    if (i >= 0) {
+        if (group && rt_children[i].job) {
+            TerminateJobObject(rt_children[i].job, 137);
+        } else {
+            TerminateProcess(rt_children[i].h, 137);
+        }
+        return 0;
+    }
+    void* h = OpenProcess(0x0001u /* PROCESS_TERMINATE */, 0, (uint32_t)pos);
+    if (!h) {
+        uint32_t e = GetLastError();
+        return e == 5 ? -1 : -3;
+    }
+    TerminateProcess(h, 137);
+    CloseHandle(h);
     return 0;
+}
+int64_t lxllib_proc_start_time(int64_t pid) {
+    if (pid <= 0) return 0;
+    void* h = OpenProcess(0x1000u /* PROCESS_QUERY_LIMITED_INFORMATION */, 0, (uint32_t)pid);
+    if (!h) return 0;
+    uint32_t code = 0;
+    uint64_t ct = 0, et = 0, kt = 0, ut = 0;
+    int ok = GetExitCodeProcess(h, &code) && code == 259u && GetProcessTimes(h, &ct, &et, &kt, &ut);
+    CloseHandle(h);
+    if (!ok) return 0;
+    return (int64_t)(ct ? (ct & 0x7fffffffffffffffULL) : 1);
 }
 void lxllib_proc_nap(int64_t ms) { Sleep(ms > 0 ? (uint32_t)ms : 0); }
 /* lib/udp.lxl and lib/net.lxl wait on a descriptor: a socket parks on select as net's own waits
@@ -4720,7 +4860,7 @@ int chdir(const char* p) {
     uint16_t* wp = rt_wpath(p);
     if (!wp) { rt_errno = 22; return -1; }
     int ok = SetCurrentDirectoryW(wp);
-    free(wp);
+    win_hfree(wp);
     if (!ok) { rt_errno = rt_errno_of(GetLastError()); return -1; }
     return 0;
 }
@@ -4737,7 +4877,27 @@ uint32_t getegid(void) { return 1000; }
 int getrandom(void* buf, size_t n, uint32_t flags) { (void)flags; return SystemFunction036(buf, (uint32_t)n) ? (int)n : -1; }
 int getrlimit(int res, int64_t* lim) { (void)res; if (lim) { lim[0] = -1; lim[1] = -1; } return 0; }
 int setrlimit(int res, const int64_t* lim) { (void)res; (void)lim; return 0; }
-int kill(int pid, int sig) { (void)sig; return (int)lxllib_proc_kill(pid, 15); }
+int kill(int pid, int sig) {
+    if (sig == 0) {
+        if (pid <= 0) { rt_errno = 3; return -1; }
+        void* h = OpenProcess(0x1000u /* PROCESS_QUERY_LIMITED_INFORMATION */, 0, (uint32_t)pid);
+        if (!h) {
+            uint32_t e = GetLastError();
+            if (e == 5) return 0;
+            rt_errno = 3;
+            return -1;
+        }
+        uint32_t code = 0;
+        int alive = GetExitCodeProcess(h, &code) && code == 259u /* STILL_ACTIVE */;
+        CloseHandle(h);
+        if (alive) return 0;
+        rt_errno = 3;
+        return -1;
+    }
+    int64_t r = lxllib_proc_kill(pid, sig);
+    if (r < 0) { rt_errno = (int)(-r); return -1; }
+    return 0;
+}
 void* getpwent(void) { return 0; }
 void setpwent(void) {}
 void endpwent(void) {}
@@ -5097,7 +5257,7 @@ int64_t lxllib_net_spare(void) {
     uint16_t* wp = rt_wpath("NUL");
     if (!wp) return -22;
     void* h = CreateFileW(wp, GENERIC_READ, 7, 0, OPEN_EXISTING, FILE_ATTR_NORMAL, 0);
-    free(wp);
+    win_hfree(wp);
     if (h == INVALID_HANDLE) return -(int64_t)rt_errno_of(GetLastError());
     return rt_fd_new(h, RT_FD_FILE);
 }
@@ -5224,6 +5384,7 @@ int64_t lxllib_proc_wait(int64_t ms, int64_t* status) {
             CloseHandle(rt_children[i].h);
             int64_t pid = rt_children[i].pid;
             rt_children[i].h = 0;
+            if (rt_children[i].job) { CloseHandle(rt_children[i].job); rt_children[i].job = 0; }
             *status = (int64_t)(code & 0xff) << 8;
             return pid;
         }

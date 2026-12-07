@@ -2,7 +2,7 @@
 
 `lxlc --target win64` writes a Windows x64 console program (PE32+), and the library and the
 conformance suite run as Windows programs under Wine. This page is the state of that port: how
-it builds, how to run it, what passes and what does not, measured on 2026-12-06 (`feat/win64`).
+it builds, how to run it, what passes and what does not, measured on 2026-12-07 (`feat/win64`).
 
 **There is no Windows machine in this loop.** Everything here was measured under Wine (11.23,
 x86-64) on Linux. A program that runs under Wine is not proof that it runs on Windows, and no
@@ -74,7 +74,7 @@ native lib+run steps take about 900 each and set the total. The CI job
 `.github/workflows/ci.yml` (`win64`) installs mingw-w64 and Wine, builds from the seed, refuses
 a `rtx_win.lxl` that `native/rt_win.c` no longer builds, and runs both suites.
 
-## 3. Measured, 2026-12-06
+## 3. Measured, 2026-12-07
 
 Wine 11.23 on Linux x86-64, with zlib, zstd, SQLite and OpenSSL 3.3.2 cross-built into the Wine
 prefix (`win64_dlls.sh`), `-j 8`/`-j 6`.
@@ -82,7 +82,14 @@ prefix (`win64_dlls.sh`), `-j 8`/`-j 6`.
 | suite | tests | passed | known failed | flaky | skipped |
 |---|---|---|---|---|---|
 | conformance (`win64check.py`) | 509 | 504 | 0 | 0 | 5 |
-| library (`run_win.py`) | 420 | 280 | 58 | 1 | 81 |
+| library (`run_win.py`) | 421 | 302 | 38 | 0 | 81 |
+
+All twenty `lxa_*` tests and the new `fs_paths` test pass now (native Windows paths in `os`, `fs`
+and `lxa`; non-blocking pipe reads via `PeekNamedPipe`; Win32 Job Objects for `newGroup`
+process-tree termination; `HeapAlloc` for helper-thread Win32 conversions; `cmd.exe` / `LXA_SHELL`
+in `lxa_tools`/`lxa_jobs`; and `OpenProcess`/`GetProcessTimes` for `processAlive` and `startTime`).
+The remaining 38 known failures are the non-`lxa` items in `win64-known-fail.txt` (`http_tls`
+remains marked `flaky` and passed in the `-j 6` run).
 
 The conformance suite's 5 skips say `// posix:` (section 4). The library's 81 are the 65 of
 the pre-merge run (28 `// posix:`, live services, a missing DLL) plus 16 tests main added that
@@ -168,16 +175,12 @@ silent skip: each is a test that runs and fails, or says `// posix:` with its re
    size and answers `Z_VERSION_ERROR`, so every compression path fails (`csv_basic`,
    `zlib_basic`, `http_compress_handlers`); decompression would read the wrong fields. The
    runtime could export the size and the offsets per target; it does not yet.
-7. **lxa's agent loop.** The twenty `lxa_*` tests run but print nothing or hang before their
-   first expected line, at `-j 1` as well as in the parallel suite. The store's first check
-   also asks for the file's `0600` mode bits, which Windows does not have. Not investigated
-   further: it is the largest single block of known failures after workers and HTTP.
-8. **TLS without the DLLs.** HTTPS needs `libssl-3-x64.dll` and `libcrypto-3-x64.dll` (and
+7. **TLS without the DLLs.** HTTPS needs `libssl-3-x64.dll` and `libcrypto-3-x64.dll` (and
    `openssl.exe` for the tests that make certificates) in Wine's `system32`; without them the
    tests say `// needs: ssl` and are skipped, and a program gets an error from the first call.
    With them, four `tls_*` tests and `quic_tls_handshake` still fail on something else (the
    known-fail file has them; the cause is not isolated).
-9. **Live services.** The `_live` tests (PostgreSQL, ODBC, a running database) are not run, as
+8. **Live services.** The `_live` tests (PostgreSQL, ODBC, a running database) are not run, as
    on Linux. The `pgwire_*` and `sqlserver_fake_*` tests that fake a server over a socket fail
    for a different reason, also unisolated.
 

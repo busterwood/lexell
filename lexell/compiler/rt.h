@@ -2810,6 +2810,7 @@ int64_t lxllib_proc_wait(int64_t ms, int64_t* status) {
     }
 }
 int64_t lxllib_proc_kill(int64_t pid, int64_t sig) { return kill((pid_t)pid, (int)sig) == 0 ? 0 : -errno; }
+int64_t lxllib_proc_start_time(int64_t pid) { (void)pid; return 0; }
 /* ---- other programs (lib/proc.lxl; native/rt.c has the same functions, with raw system calls)
    lxllib_proc_spawn starts a program in the parent's name: the program is found in PATH, the
    files and pipes are opened, and the argument and environment vectors are built before the

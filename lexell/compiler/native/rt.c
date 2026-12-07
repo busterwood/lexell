@@ -4538,6 +4538,7 @@ int64_t lxllib_proc_kill(int64_t pid, int64_t sig) {
     i64 r = SYS(S_KILL, pid, sig, 0);
     return r < 0 ? r : 0;
 }
+int64_t lxllib_proc_start_time(int64_t pid) { (void)pid; return 0; }
 void lxllib_worker_exit(int64_t code) {
     if (rt_end_fn) rt_end_fn(0);
     rt_flush();
