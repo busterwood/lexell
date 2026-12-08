@@ -89,12 +89,12 @@ def make_http_chart(theme_name: str) -> str:
     t = THEMES[theme_name]
     w, h = 840, 410
     groups = [
-        ("HTTP/1.1 (10 clients)", [("Lexell", 158.7, t["lex"]), ("Node.js", 120.2, t["peer2"]), ("Go net/http", 99.2, t["peer1"])], "1.60× Go · 1.32× Node"),
-        ("HTTP/1.1 (100 clients)", [("Lexell", 155.2, t["lex"]), ("Node.js", 120.1, t["peer2"]), ("Go net/http", 98.0, t["peer1"])], "1.58× Go · 1.29× Node"),
-        ("HTTP/2 h2c (10×10)", [("Lexell", 294.0, t["lex"]), ("Node.js", 82.7, t["peer2"]), ("Go net/http", 42.9, t["peer1"])], "6.86× Go · 3.56× Node"),
-        ("HTTP/2 TLS 1.3 (10×10)", [("Lexell", 276.1, t["lex"]), ("Node.js", 68.3, t["peer2"]), ("Go net/http", 41.4, t["peer1"])], "6.67× Go · 4.04× Node"),
-        ("HTTP/3 QUIC (1×100)", [("Lexell", 111.8, t["lex"]), ("Go quic-go", 90.2, t["peer1"])], "1.24× Go quic-go"),
-        ("HTTP/3 QUIC (10×10)", [("Lexell", 118.9, t["lex"]), ("Go quic-go", 75.6, t["peer1"])], "1.57× Go quic-go"),
+        ("HTTP/1.1 (10 clients)", [("Lexell", 158.8, t["lex"]), ("Node.js", 116.0, t["peer2"]), ("Go net/http", 99.3, t["peer1"])], "1.60× Go · 1.37× Node"),
+        ("HTTP/1.1 (100 clients)", [("Lexell", 154.7, t["lex"]), ("Node.js", 115.3, t["peer2"]), ("Go net/http", 98.0, t["peer1"])], "1.58× Go · 1.34× Node"),
+        ("HTTP/2 h2c (10×10)", [("Lexell", 296.2, t["lex"]), ("Node.js", 82.5, t["peer2"]), ("Go net/http", 42.7, t["peer1"])], "6.94× Go · 3.59× Node"),
+        ("HTTP/2 TLS 1.3 (10×10)", [("Lexell", 278.0, t["lex"]), ("Node.js", 68.6, t["peer2"]), ("Go net/http", 41.3, t["peer1"])], "6.73× Go · 4.05× Node"),
+        ("HTTP/3 QUIC (1×100)", [("Lexell", 112.0, t["lex"]), ("Go quic-go", 89.9, t["peer1"])], "1.25× Go quic-go"),
+        ("HTTP/3 QUIC (10×10)", [("Lexell", 118.4, t["lex"]), ("Go quic-go", 74.1, t["peer1"])], "1.60× Go quic-go"),
     ]
     max_val = 320.0
     left = 172
@@ -102,7 +102,7 @@ def make_http_chart(theme_name: str) -> str:
     bar_span = right - left
     parts = [
         text_el(22, 30, "Lexell HTTP/1.1, HTTP/2 & HTTP/3 Throughput vs Go and Node.js", size=15.5, fill=t["title"], weight="700"),
-        text_el(22, 48, "Requests/sec (thousands) on 1 core at fixed 3.8 GHz — higher is better · HTTP/2–3 RSS: Lexell 4.9–5.7 MB vs Node.js 153–161 MB", size=11.5, fill=t["sub"]),
+        text_el(22, 48, "Requests/sec (thousands) on 1 core at fixed 3.8 GHz — higher is better · HTTP/2–3 RSS: Lexell 4.9–5.6 MB vs Node.js 152–162 MB", size=11.5, fill=t["sub"]),
         draw_legend([("Lexell (native -O)", t["lex"]), ("Node.js 26.13", t["peer2"]), ("Go 1.27 (net/http, quic-go)", t["peer1"])], 22, 70, t),
     ]
     top = 86
@@ -136,8 +136,8 @@ def make_compile_chart(theme_name: str) -> str:
     w, h = 840, 270
     parts = [
         text_el(22, 30, "Lexell vs Rust — Compile Time & Executable Size", size=15.5, fill=t["title"], weight="700"),
-        text_el(22, 48, "Native -O builds at fixed 3.8 GHz — lower is better · Compiler self-build: 889.2 ms (3.77 MB)", size=11.5, fill=t["sub"]),
-        draw_legend([("Lexell (lxlc)", t["lex"]), ("Rust 1.99.1 (cargo)", t["peer1"])], 22, 70, t),
+        text_el(22, 48, "Native -O builds at fixed 3.8 GHz — lower is better · Compiler self-build: 1.23 s (4.02 MB / 3.93 MB stripped)", size=11.5, fill=t["sub"]),
+        draw_legend([("Lexell (lxlc)", t["lex"]), ("Rust 1.100.1 (cargo)", t["peer1"])], 22, 70, t),
     ]
 
     panels = [
@@ -145,8 +145,8 @@ def make_compile_chart(theme_name: str) -> str:
             22, 84, 388, 166,
             "Compile Time (ms, lower is better)",
             [
-                ("Hello world", 23.8, 52.3, "2.2× faster", 70.0),
-                ("9-program suite", 221.6, 4240.0, "19.1× faster", 4600.0),
+                ("Hello world", 25.9, 64.0, "2.5× faster", 80.0),
+                ("9-program suite", 237.5, 4280.0, "18.0× faster", 4600.0),
             ],
             lambda v: f"{v:,.0f} ms" if v >= 1000 else f"{v:.1f} ms",
         ),
@@ -155,7 +155,7 @@ def make_compile_chart(theme_name: str) -> str:
             "Executable Size (KB, lower is better)",
             [
                 ("Hello world", 22, 330, "15.0× smaller", 380.0),
-                ("9 programs total", 219, 551, "2.5× smaller", 620.0),
+                ("9 programs total", 220, 551, "2.5× smaller", 620.0),
             ],
             lambda v: f"{v:,.0f} KB",
         ),
@@ -661,24 +661,24 @@ def make_lexell_micro_chart(theme_name: str) -> str:
     # All 19 shared normal scalar benchmarks (Lexell / Rust ratio, <1.0 = Lexell faster)
     rows = [
         ("alloc", 22, 428),
-        ("lists", 92, 599),
-        ("trees", 76, 417),
-        ("strings", 94, 339),
-        ("matmul", 47, 133),
-        ("maps", 320, 792),
-        ("interp", 167, 283),
+        ("lists", 92, 605),
+        ("trees", 75, 415),
+        ("strings", 94, 341),
+        ("matmul", 47, 132),
+        ("maps", 322, 791),
+        ("interp", 167, 278),
         ("bitpack", 292, 464),
-        ("fib", 713, 1076),
-        ("sieve", 382, 573),
-        ("array", 328, 439),
-        ("enum_eval", 156, 172),
-        ("hashagg", 157, 167),
+        ("fib", 715, 1062),
+        ("sieve", 383, 570),
+        ("array", 325, 439),
+        ("enum_eval", 157, 171),
+        ("hashagg", 154, 167),
         ("varint_csv", 96, 101),
-        ("btree", 130, 131),
+        ("btree", 129, 131),
+        ("closures", 82, 83),
         ("loop", 534, 534),
-        ("closures", 84, 82),
-        ("tokens", 143, 134),
-        ("nbody", 233, 209),
+        ("tokens", 144, 134),
+        ("nbody", 233, 208),
     ]
     max_ratio = 1.25
     left = 108
@@ -717,7 +717,7 @@ def make_lexell_micro_chart(theme_name: str) -> str:
     by = 516
     parts.append(f'  <rect x="22" y="{by}" width="{w-44}" height="28" rx="6" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
     parts.append(text_el(34, by + 18, "Summary:", size=11, fill=t["badge_fg"], weight="700"))
-    parts.append(text_el(98, by + 18, "15/19 faster than Rust (1 level, max 1.12×) · 15/20 faster than warm Java · pingpong 1.78× Go (243 vs 432 ms)", size=10.6, fill=t["label"], weight="500"))
+    parts.append(text_el(98, by + 18, "16/19 faster than Rust (1 level, max 1.12×) · 15/20 faster than warm Java · pingpong 1.80× Go (239 vs 431 ms)", size=10.6, fill=t["label"], weight="500"))
     return svg_wrap(w, h, "\n".join(parts), t)
 
 
@@ -726,25 +726,25 @@ def make_lexell_micro_java_chart(theme_name: str) -> str:
     w, h = 840, 580
     # All 20 normal scalar benchmarks (Lexell / Java 21 warm C2 JIT ratio, <1.0 = Lexell faster)
     rows = [
-        ("pingpong", 243, 5299),
-        ("closures", 84, 218),
+        ("pingpong", 239, 4054),
+        ("bitpack", 292, 803),
+        ("closures", 82, 215),
         ("interp", 167, 430),
-        ("bitpack", 292, 750),
-        ("sieve", 382, 670),
+        ("sieve", 383, 668),
         ("alloc", 22, 36),
-        ("tokens", 143, 229),
+        ("tokens", 144, 229),
         ("varint_csv", 96, 132),
         ("nbody", 233, 317),
-        ("loop", 534, 677),
-        ("hashagg", 157, 189),
-        ("fib", 713, 800),
-        ("array", 328, 358),
-        ("btree", 130, 136),
-        ("maps", 320, 327),
-        ("enum_eval", 156, 143),
-        ("matmul", 47, 40),
+        ("loop", 534, 634),
+        ("hashagg", 154, 183),
+        ("maps", 322, 363),
+        ("fib", 715, 793),
+        ("array", 325, 356),
+        ("btree", 129, 135),
+        ("enum_eval", 157, 141),
+        ("matmul", 47, 41),
         ("lists", 92, 73),
-        ("trees", 76, 48),
+        ("trees", 75, 49),
         ("strings", 94, 57),
     ]
     max_ratio = 2.0
@@ -784,7 +784,7 @@ def make_lexell_micro_java_chart(theme_name: str) -> str:
     by = 538
     parts.append(f'  <rect x="22" y="{by}" width="{w-44}" height="28" rx="6" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
     parts.append(text_el(34, by + 18, "Summary:", size=11, fill=t["badge_fg"], weight="700"))
-    parts.append(text_el(98, by + 18, "15/20 faster than warm Java (pingpong 21.8×, interp/closures/bitpack 2.6×) · 2–156 MB RSS vs JVM 43–2,055 MB", size=10.6, fill=t["label"], weight="500"))
+    parts.append(text_el(98, by + 18, "15/20 faster than warm Java (pingpong 17.0×, bitpack 2.8×, interp/closures 2.6×) · 2–156 MB RSS vs JVM 43–2,262 MB", size=10.6, fill=t["label"], weight="500"))
     return svg_wrap(w, h, "\n".join(parts), t)
 
 
@@ -792,11 +792,11 @@ def make_lexell_simd_chart(theme_name: str) -> str:
     t = THEMES[theme_name]
     w, h = 840, 360
     groups = [
-        ("array_vec", 90, 92, 102, "3.64× vs scalar · 0.88× Java"),
-        ("sieve_vec", 307, 310, 380, "0.99× Rust · 0.81× Java"),
-        ("matmul_vec", 53, 44, 49, "1.13× vs scalar · 1.07× Java"),
-        ("bitpack_vec", 210, 212, 372, "1.39× vs scalar · 0.56× Java"),
-        ("dot_vec", 46, 45, 43, "1.03× Rust · 1.07× Java"),
+        ("array_vec", 90, 91, 102, "3.61× vs scalar · 0.88× Java"),
+        ("sieve_vec", 307, 312, 378, "0.99× Rust · 0.81× Java"),
+        ("matmul_vec", 52, 44, 53, "0.99× Java · 1.20× Rust"),
+        ("bitpack_vec", 210, 212, 370, "1.39× vs scalar · 0.57× Java"),
+        ("dot_vec", 41, 46, 40, "0.91× Rust · 1.04× Java"),
     ]
     max_val = 420.0
     left = 112
@@ -840,13 +840,13 @@ def make_lexell_regex_chart(theme_name: str) -> str:
     w, h = 840, 344
     # Relative wall time Lexell vs Rust regex + Go speedup callouts (3.2 MB corpus)
     rows = [
-        ("\\w+", 1.92, 20.48, 150.5),
-        ("(?m)^ERROR .*timeout$", 0.20, 0.74, 38.1),
-        ("(?i)sherlock", 0.29, 0.55, 88.4),
-        ("alternation (4 words)", 0.38, 0.52, 167.2),
-        ("email", 0.11, 0.11, 95.2),
-        ("ISO dates (captures)", 1.99, 1.56, 86.1),
-        ("Sherlock Holmes", 0.12, 0.09, 0.54),
+        ("\\w+", 1.92, 20.17, 162.1),
+        ("(?m)^ERROR .*timeout$", 0.18, 0.74, 37.4),
+        ("(?i)sherlock", 0.30, 0.55, 90.1),
+        ("alternation (4 words)", 0.39, 0.53, 161.8),
+        ("email", 0.11, 0.11, 94.4),
+        ("ISO dates (captures)", 1.96, 1.60, 85.6),
+        ("Sherlock Holmes", 0.12, 0.09, 0.57),
     ]
     max_ratio = 1.9
     left = 165
@@ -857,7 +857,7 @@ def make_lexell_regex_chart(theme_name: str) -> str:
 
     parts = [
         text_el(22, 30, "Regex Engine — Lexell vs Rust regex & Go regexp (3.2 MB Corpus)", size=15.5, fill=t["title"], weight="700"),
-        text_el(22, 48, "Ratio = Lexell / Rust regex (fixed 3.8 GHz) — lower is better · Lexell is 4.5×–865× faster than Go regexp on every pattern", size=11.5, fill=t["sub"]),
+        text_el(22, 48, "Ratio = Lexell / Rust regex (fixed 3.8 GHz) — lower is better · Lexell is 4.8×–858× faster than Go regexp on every pattern", size=11.5, fill=t["sub"]),
         draw_legend([("Lexell faster / level vs Rust", t["lex"]), ("Rust regex faster (50.5k + 20.8k LOC vs Lexell 6.5k LOC)", t["peer1"]), ("Rust baseline (1.0×)", t["peer2"])], 22, 70, t),
     ]
 
@@ -907,26 +907,26 @@ def make_lexell_json_chart(theme_name: str) -> str:
     parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
     parts.append(text_el(px + 14, py + 22, "Dynamic DOM vs Rust & Node.js (ms, lower is better)", size=12, fill=t["title"], weight="600"))
     dom_groups = [
-        ("parse", "1.11× vs serde_json", [
-            (215.5, t["lex"], True),
-            (238.3, t["peer1"], False),
-            (231.0, t["peer3"], False),
-            (59.8, t["lex_cold"], False),
-            (456.2, t["peer2"], False),
+        ("parse", "1.08× vs serde_json", [
+            (221.8, t["lex"], True),
+            (239.8, t["peer1"], False),
+            (312.0, t["peer3"], False),
+            (61.3, t["lex_cold"], False),
+            (552.8, t["peer2"], False),
         ]),
-        ("compact", "level vs serde_json", [
-            (148.9, t["lex"], True),
-            (147.2, t["peer1"], False),
-            (160.8, t["peer3"], False),
-            (108.8, t["lex_cold"], False),
-            (247.7, t["peer2"], False),
+        ("compact", "1.72× vs Node.js", [
+            (182.2, t["lex"], True),
+            (150.3, t["peer1"], False),
+            (163.5, t["peer3"], False),
+            (107.2, t["lex_cold"], False),
+            (313.6, t["peer2"], False),
         ]),
-        ("pretty", "1.11× vs serde_json", [
-            (191.5, t["lex"], True),
-            (212.4, t["peer1"], False),
-            (175.1, t["peer3"], False),
-            (159.6, t["lex_cold"], False),
-            (333.6, t["peer2"], False),
+        ("pretty", "3.09× vs Node.js", [
+            (235.9, t["lex"], True),
+            (204.8, t["peer1"], False),
+            (178.0, t["peer3"], False),
+            (159.8, t["lex_cold"], False),
+            (728.8, t["peer2"], False),
         ]),
     ]
     bar_x = px + 114
@@ -948,12 +948,12 @@ def make_lexell_json_chart(theme_name: str) -> str:
     parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
     parts.append(text_el(px + 14, py + 22, "Lexell jq vs jq 1.7.1 (ms, lower is better)", size=12, fill=t["title"], weight="600"))
     jq_rows = [
-        ("jq .", 811, 2838, "3.5×"),
-        ("jq -c .", 733, 2522, "3.4×"),
-        ("jq length", 439, 1299, "3.0×"),
-        ("qty | add", 585, 1581, "2.7×"),
-        ("map(select)", 609, 1566, "2.6×"),
-        ("group_by", 665, 1830, "2.8×"),
+        ("jq .", 800, 2900, "3.6×"),
+        ("jq -c .", 720, 2580, "3.6×"),
+        ("jq length", 430, 1330, "3.1×"),
+        ("qty | add", 570, 1610, "2.8×"),
+        ("map(select)", 590, 1620, "2.7×"),
+        ("group_by", 660, 1870, "2.8×"),
     ]
     bar_x = px + 92
     bar_w = pw - 166
@@ -986,12 +986,12 @@ def make_lexell_decimal_chart(theme_name: str) -> str:
     parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
     parts.append(text_el(px + 14, py + 22, "19-Digit Operations (ns/op, lower is better)", size=12, fill=t["title"], weight="600"))
     d19 = [
-        ("add (19d)", 10.1, 14.3, 18.2),
-        ("mul (6×6)", 11.2, 14.5, 13.4),
-        ("div (12/6)", 14.3, 84.1, 15.6),
-        ("parse (20d)", 42.3, 115.8, 149.6),
-        ("format (19d)", 55.5, 100.8, 59.3),
-        ("cmp (19d)", 2.8, 4.5, 2.0),
+        ("add (19d)", 9.3, 14.2, 16.5),
+        ("mul (6×6)", 10.7, 14.4, 12.4),
+        ("div (12/6)", 12.5, 82.3, 14.4),
+        ("parse (20d)", 40.3, 113.2, 142.0),
+        ("format (19d)", 52.4, 95.9, 59.2),
+        ("cmp (19d)", 2.6, 4.5, 2.1),
     ]
     bar_x = px + 94
     bar_w = pw - 166
@@ -1010,10 +1010,10 @@ def make_lexell_decimal_chart(theme_name: str) -> str:
     parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
     parts.append(text_el(px + 14, py + 22, "37–38 Digit Operations vs Java BigDecimal", size=12, fill=t["title"], weight="600"))
     d38 = [
-        ("add (37d)", 10.9, 19.8, "1.8× faster"),
-        ("mul (19d)", 17.4, 24.9, "1.4× faster"),
-        ("parse (38d)", 60.5, 274.6, "4.5× faster"),
-        ("format (38d)", 91.6, 319.3, "3.5× faster"),
+        ("add (37d)", 10.2, 20.8, "2.0× faster"),
+        ("mul (19d)", 16.3, 24.8, "1.5× faster"),
+        ("parse (38d)", 53.4, 273.7, "5.1× faster"),
+        ("format (38d)", 89.9, 308.0, "3.4× faster"),
     ]
     bar_x = px + 98
     bar_w = pw - 178
@@ -1046,10 +1046,10 @@ def make_lexell_commands_chart(theme_name: str) -> str:
     parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
     parts.append(text_el(px + 14, py + 22, "100 MB Text Tools vs GNU", size=12, fill=t["title"], weight="600"))
     txt_rows = [
-        ("grep -c", 28.6, 74.5, "2.6× faster (rg 26.7)"),
-        ("grep -o -w", 93.0, 171.5, "1.8× faster"),
-        ("sort (100 MB)", 215.7, 240.3, "1.11× faster"),
-        ("tail -n 5", 9.6, 9.5, "level (1.01×)"),
+        ("grep -c", 42.8, 110.6, "2.6× faster (rg 42.7)"),
+        ("grep -o -w", 321.7, 460.0, "1.4× faster"),
+        ("sort (100 MB)", 516.6, 650.1, "1.26× faster"),
+        ("tail -n 5", 0.8, 0.7, "level (0.8 vs 0.7)"),
     ]
     bar_x = px + 114
     bar_w = pw - 196
@@ -1071,10 +1071,10 @@ def make_lexell_commands_chart(theme_name: str) -> str:
     parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
     parts.append(text_el(px + 14, py + 22, "Directory Listing (eza) & Markdown (cmark)", size=12, fill=t["title"], weight="600"))
     misc_rows = [
-        ("eza -T /usr/share", 233.0, 1147.0, "4.9× faster"),
-        ("eza -l /usr/lib", 29.8, 54.4, "1.8× faster"),
-        ("cmark examples", 402.0, 455.0, "1.13× faster"),
-        ("cmark repo MD", 223.0, 224.0, "level (1.00×)"),
+        ("eza -T /usr/share", 553.6, 1438.5, "2.6× faster"),
+        ("eza -l /usr/lib", 23.2, 46.5, "2.0× faster"),
+        ("cmark examples", 400.0, 412.0, "1.03× faster"),
+        ("cmark repo MD", 230.0, 231.0, "level (1.00×)"),
     ]
     bar_x = px + 114
     bar_w = pw - 194

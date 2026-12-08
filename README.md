@@ -1,12 +1,12 @@
 # Lexell
 
-Lexell is a memory-safe language that compiles in milliseconds and produces small, fast native executables. Like Rust, it rules out the memory errors behind many of the security holes in C and C++ programs, and it does so without a garbage collector. Unlike Rust, the compiler is under 4.5 MB (4.2 MB, or 4.1 MB with `--strip`), rebuilds itself in under a second, and needs no lifetime annotations.
+Lexell is a memory-safe language that compiles in milliseconds and produces small, fast native executables. Like Rust, it rules out the memory errors behind many of the security holes in C and C++ programs, and it does so without a garbage collector. Unlike Rust, the compiler is ~4.0 MB (4.02 MB, or 3.93 MB with `--strip`), rebuilds itself in ~1.2 s, and needs no lifetime annotations.
 
-- **Memory safe, without a garbage collector.** Every value has one owner, and the compiler checks that a borrow never outlives what it borrows, so there is no use after free and no double free. Memory is released as soon as its owner goes away: no collector, no pauses, and a small footprint (2–31 MB peak across 19 of 20 benchmarks, where the JVM takes 43 MB–2.0 GB). Reference counting is there when you ask for it (`rc T`).
+- **Memory safe, without a garbage collector.** Every value has one owner, and the compiler checks that a borrow never outlives what it borrows, so there is no use after free and no double free. Memory is released as soon as its owner goes away: no collector, no pauses, and a small footprint (2–31 MB peak across 19 of 20 benchmarks, where the JVM takes 43 MB–2.2 GB). Reference counting is there when you ask for it (`rc T`).
 - **No nulls, no unchecked memory access.** A value that may be missing is an `Option`, and the compiler makes you handle the missing case. Indexes are bounds-checked, and integer overflow stops the program instead of wrapping silently. There is no pointer arithmetic and no `unsafe` block; the only unchecked code is a call into a C library declared `extern`, which the standard library wraps.
 - **No data races, and scaling by sharing nothing.** A server handles thousands of connections as cooperative tasks on one thread, written as plain sequential code, with no threads, locks or `async`. One thread per process is a performance choice as well as a safety one: to use more cores you run more processes that share nothing, as nginx does, so adding cores adds no locks and no contention (see [concurrency](#concurrency-without-threads-or-locks)).
-- **A quick feedback loop.** Hello world compiles in 23.8 ms, against 52.3 ms for Rust, and the nine benchmark programs in 221.6 ms, against 4.24 s (at fixed 3.8 GHz).
-- **Small, fast executables.** The compiler writes Linux executables directly (with experimental Windows x64 cross-compilation via `--target win64`). Hello world is 22 KB, against Rust's 330 KB, and the generated normal (scalar) code is faster than Rust's on 15 of the 19 [benchmarks](#performance) they share, and level on one more (with the remaining three within 2–12%).
+- **A quick feedback loop.** Hello world compiles in 25.9 ms, against 64.0 ms for Rust, and the nine benchmark programs in 237.5 ms, against 4.28 s (at fixed 3.8 GHz).
+- **Small, fast executables.** The compiler writes Linux executables directly (with experimental Windows x64 cross-compilation via `--target win64`). Hello world is 22 KB, against Rust's 330 KB, and the generated normal (scalar) code is faster than Rust's on 16 of the 19 [benchmarks](#performance) they share, and level on one more (with the remaining two within 7–12%).
 - **Built for modern Linux, without legacy baggage.** Rather than targeting decades-old baselines, the native backend assumes Linux `x86-64-v3` (AVX2, BMI2, CRC32C) out of the box with built-in explicit `vector[T]` SIMD types, and the event loop uses `io_uring` natively for sockets and files with an automatic `epoll` fallback on older kernels or restricted containers.
 
 These guarantees come from the language's rules and the compiler's checks. They have not been formally proved, and the compiler is young, so treat it as you would any new toolchain.
@@ -21,7 +21,7 @@ I wanted the quick edit–compile–run loop I remember from Turbo Pascal, with 
 
 ## Performance
 
-Measured on an AMD Ryzen 7 8745HS running Linux 7.2 at a fixed 3.8 GHz clock (`cpu-boost off`, 29 November 2026; HTTP/2, HTTP/3, and TLS/HTTPS refreshed 7 December 2026; microbenchmarks and HTTP/1.1 refreshed 8 December 2026). Full tables, caveats and reproduction steps are in the [performance report](PERFORMANCE.md) and [LexDB performance](lexell/docs/lexdb/performance.md).
+Measured on an AMD Ryzen 7 8745HS running Linux 7.2 at a fixed 3.8 GHz clock (`cpu-boost off`, full suite refreshed 8 December 2026 at `08379dd0`). Full tables, caveats and reproduction steps are in the [performance report](PERFORMANCE.md) and [LexDB performance](lexell/docs/lexdb/performance.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexell-compile-dark.svg">
@@ -37,17 +37,18 @@ Measured on an AMD Ryzen 7 8745HS running Linux 7.2 at a fixed 3.8 GHz clock (`c
 
 | Area | Headline result (fixed 3.8 GHz) | Details |
 |---|---|---|
-| Compile time | Hello world in 23.8 ms (2.2× faster than Rust); 9-program suite in 221.6 ms (19.1× faster) | [PERFORMANCE.md](PERFORMANCE.md) |
-| Generated code (`-O`, scalar) | Ahead of Rust on 15 of 19 shared normal benchmarks (`matmul` 2.8×, `interp` 1.7×, `bitpack` 1.6× faster; level on `loop`, within 2–12% on the remaining 3); ahead of warmed-up Java on 15 of 20 (`interp`/`closures`/`bitpack` 2.6×, `alloc` 1.6× faster) | [PERFORMANCE.md](PERFORMANCE.md) |
-| Explicit SIMD (`vector[T]`) | Up to 3.64× faster than scalar Lexell; ahead of Rust `unsafe` AVX2 on 3 of 5 (`array_vec`, `sieve_vec`, `bitpack_vec`), within 3% on `dot_vec`; ahead of Java Vector API on `bitpack_vec`, `sieve_vec` & `array_vec` | [PERFORMANCE.md](PERFORMANCE.md) |
-| Peak memory | 2–31 MB across 19 of 20 benchmarks (vs. 43 MB–2.0 GB on the JVM) | [PERFORMANCE.md](PERFORMANCE.md) |
-| HTTP/1.1, HTTP/2 & HTTP/3 server | Up to 159k req/s HTTP/1.1, 294k req/s (`h2c`), 276k req/s HTTP/2 TLS, and 119k req/s pure-Lexell HTTP/3 (QUIC v1) on 1 core — 1.24–6.86× Go, 1.17–4.04× Node.js at 4.9–5.7 MB HTTP/2–3 RSS | [PERFORMANCE.md](PERFORMANCE.md) |
-| CLI tools & parsers | Faster than Go's `regexp`, `jq`, `eza`, GNU `grep`, multi-threaded GNU `sort`, `cmark` on spec examples, and Python JSON | [PERFORMANCE.md](PERFORMANCE.md) |
-| 38-digit `Decimal` | Faster than .NET `Decimal` on every operation and Java `BigDecimal` on 9 of 10 | [PERFORMANCE.md](PERFORMANCE.md) |
+| Compile time | Hello world in 25.9 ms (2.5× faster than Rust); 9-program suite in 237.5 ms (18.0× faster) | [PERFORMANCE.md](PERFORMANCE.md) |
+| Generated code (`-O`, scalar) | Ahead of Rust on **16 of 19** shared normal benchmarks (`matmul` 2.8×, `interp` 1.7×, `bitpack` 1.6× faster; level on `loop`, within 7–12% on the remaining 2); ahead of warmed-up Java on 15 of 20 (`bitpack` 2.8×, `interp`/`closures` 2.6×, `alloc` 1.7× faster) | [PERFORMANCE.md](PERFORMANCE.md) |
+| Explicit SIMD (`vector[T]`) | Up to 3.61× faster than scalar Lexell; ahead of Rust `unsafe` AVX2 on **4 of 5** (`dot_vec`, `array_vec`, `sieve_vec`, `bitpack_vec`); ahead of Java Vector API on **4 of 5** (`bitpack_vec`, `sieve_vec`, `array_vec`, `matmul_vec`, within 4% on `dot_vec`) | [PERFORMANCE.md](PERFORMANCE.md) |
+| Peak memory | 2–31 MB across 19 of 20 benchmarks (vs. 43 MB–2.2 GB on the JVM) | [PERFORMANCE.md](PERFORMANCE.md) |
+| HTTP/1.1, HTTP/2 & HTTP/3 server | Up to 158.8k req/s HTTP/1.1, 296.2k req/s (`h2c`), 278.0k req/s HTTP/2 TLS, and 118.4k req/s pure-Lexell HTTP/3 (QUIC v1) on 1 core — 1.25–6.94× Go, 1.15–4.05× Node.js at 4.9–5.6 MB HTTP/2–3 RSS | [PERFORMANCE.md](PERFORMANCE.md) |
+| Pure-Lexell TLS 1.3 (PQ) | **1,350 full `X25519MLKEM768` handshakes/s (`510 µs` client CPU) — 1.07× faster than OpenSSL 4.1.1's 1,264 (`535 µs`)**; 79.2k–117.1k keep-alive HTTPS req/s (`5.78×` curl) | [PERFORMANCE.md](PERFORMANCE.md) |
+| CLI tools & parsers | Faster than Go's `regexp`, `jq`, `eza`, GNU `grep` (level with `rg` at 0.56× instructions), multi-threaded GNU `sort`, `cmark` on spec examples, and Python/Node JSON | [PERFORMANCE.md](PERFORMANCE.md) |
+| 38-digit `Decimal` | Faster than .NET `Decimal` on every operation (up to 6.6×) and Java `BigDecimal` on 9 of 10 (up to 5.1×) | [PERFORMANCE.md](PERFORMANCE.md) |
 | LexDB vs. PostgreSQL 18 | **2.71–2.96× faster** than 4-core PostgreSQL on ClickBench and TPC-H warm (**1.15–3.19×** disk-cold), **43/43** ClickBench warm faster, **2.32×** JSONBench (1M) on one core warm, **6.10–7.60×** disk-cold, **1.92×** building JSON from tables (geomean; 9/10 faster), 2.48–2.69× durable updates (`pgbench`), 1.48–1.49× 4-core OLTP reads via 3 replicas | [LEXDB.md](LEXDB.md) · [full report](lexell/docs/lexdb/performance.md) |
 | lxa coding agent | **25 MB** peak over a real DeepSeek session with 5 subagents at once; **94.5 MB** with 20 subagents each making 60 tool calls (OpenCode 2.4.4: about 410 MB idle) | [LXA.md](LXA.md) |
 
-Where others are ahead: Rust leads on floating-point (`nbody`), byte tokenizing (`tokens`), `closures` (+2%), `matmul_vec`, and `dot_vec` (+3%); Java leads on allocation-heavy microbenchmarks (`lists`, `trees`, `strings`), scalar `matmul`, `enum_eval`, and `matmul_vec`/`dot_vec`; PostgreSQL leads on single-process multi-threaded reads and high-concurrency multi-statement read-write transactions. See the linked reports for the full breakdown.
+Where others are ahead: Rust leads on floating-point (`nbody`), byte tokenizing (`tokens`), and `matmul_vec`; Java leads on allocation-heavy microbenchmarks (`lists`, `trees`, `strings`), scalar `matmul`, `enum_eval`, and `dot_vec` (+4%); PostgreSQL leads on single-process multi-threaded reads and high-concurrency multi-statement read-write transactions. See the linked reports for the full breakdown.
 
 ## Concurrency without threads or locks
 
