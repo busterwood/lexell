@@ -1,6 +1,6 @@
 # sqlsh
 
-**An in-process SQL shell for Linux — `/proc`, filesystems, file contents, and commands in one ~956 KB executable.**
+**An in-process SQL shell for Linux — `/proc`, filesystems, CSV/TSV, full SQL/JSON, and commands in one ~1.4 MB executable.**
 
 `sqlsh` is a single-binary SQL shell written in [Lexell](README.md) for composing queries across Linux process state, directory trees, and structured or line-oriented files without `cat | grep | awk | sort | sed` text-parsing pipelines or a client-server daemon.
 
@@ -142,6 +142,15 @@ Unqualified aliases (`processes`, `ls`, `files`, `grep`, `lines`, `sockets`, `me
 | `json_object_keys(doc)` | `key` | Keys of a JSON object (`jsonb_object_keys` supported) |
 | `jsonb_path_query(doc, path [, vars])` | `value` | Evaluate JSONPath expression returning one row per match |
 
+### CSV and TSV files (`read_csv`)
+
+`fs.read_csv(path [, delim])` (or unqualified `read_csv`) reads delimited text files using the first row as column headers:
+
+* **CSV with headers:** `FROM read_csv('people.csv') SELECT name, salary::int AS salary` — header names become SQL columns, non-null cells load as `text` (cast numeric columns with `::int` / `::float`), and null or missing trailing cells become `NULL`. A header row is currently required.
+* **TSV files:** `FROM read_csv('data.tsv') SELECT *` automatically selects tab-separated parsing whenever `path` ends with `.tsv` (and no explicit delimiter is passed).
+* **Custom delimiters:** Pass a single-character string as the second argument, e.g. `read_csv('data.psv', '|')`. Because SQL single-quoted strings treat backslashes literally, use a `.tsv` filename (rather than `'\t'`) for tab-separated input.
+* **CSV/TSV output:** Use `-F csv` / `-F tsv` on the CLI or `\format csv` / `\format tsv` in the REPL.
+
 ### SQL/JSON queries, operators, and `JSON_TABLE`
 
 `sqlsh` includes full SQL:2016/2023 SQL/JSON and PostgreSQL-style JSON operators and helpers:
@@ -171,13 +180,15 @@ JOIN JSON_TABLE(
 ) t ON true
 SELECT t.order_id, t.customer, t.has_rush, t.sku, t.qty;
 
--- Extract, filter with JSONPath variables, and re-aggregate as JSON
-FROM read_text('*.json') f
-WHERE f.content IS JSON OBJECT
-  AND JSON_EXISTS(f.content, '$.items[*] ? (@.qty >= $min)' PASSING 5 AS min)
-SELECT basename(f.path) AS file,
-       JSON_VALUE(f.content, '$.customer.name') AS customer,
-       f.content::jsonb -> 'customer' ->> 'tier' AS tier;
+-- Extract, filter with JSONPath variables across all .json files in a directory
+FROM files('.') f
+JOIN read_text(f.path) r ON true
+WHERE f.ext = 'json'
+  AND r.content IS JSON OBJECT
+  AND JSON_EXISTS(r.content, '$.items[*] ? (@.qty >= $min)' PASSING 5 AS min)
+SELECT f.name AS file,
+       JSON_VALUE(r.content, '$.customer.name') AS customer,
+       r.content::jsonb -> 'customer' ->> 'tier' AS tier;
 ```
 
 ### Scalar and aggregate functions
@@ -206,7 +217,7 @@ When neither `-c` nor `-f` is given and stdin is not a terminal, `sqlsh` reads S
 
 ### Interactive REPL commands & line editing
 
-* **Tab autocomplete** ([sqlsh_complete.lxl](/home/chris/Work/lexell/lexell/cmd/sqlsh_complete.lxl)):
+* **Tab autocomplete** ([sqlsh_complete.lxl](lexell/cmd/sqlsh_complete.lxl)):
   * Tables & functions after `FROM` / `JOIN` / `\d` (including `proc.*`, `fs.*`, `sys.*`, `sh.*`, CTEs, and session `LET` variables)
   * Column names inferred from the `FROM` / `JOIN` tables (including alias-qualified `p.<Tab>` and multi-line queries)
   * Filesystem path completion inside `'...'` string literals and after `cd `
@@ -238,4 +249,4 @@ Where `sqlsh` shines is interactive diagnostics, ad-hoc reporting, and structure
 python3 lexell/cmd/sqlsh_gate.py
 ```
 
-The gate suite ([sqlsh_gate.py](/home/chris/Work/lexell/lexell/cmd/sqlsh_gate.py)) builds `sqlsh` natively with `-O` and runs every test with `LXL_CHECK=1` leak detection enabled.
+The gate suite ([sqlsh_gate.py](lexell/cmd/sqlsh_gate.py)) builds `sqlsh` natively with `-O` and runs every test with `LXL_CHECK=1` leak detection enabled.
