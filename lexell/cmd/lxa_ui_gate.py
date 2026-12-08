@@ -434,12 +434,31 @@ expect-text Acme Corp leads at 1420.50
 wait-idle 8000
 expect-text ✓ ran 1 query
 snap summary
+click-text [grid]
+expect-text row 1/4
+key right
+key down
+expect-text row 2/4 · col 2/4 (customer)
+expect-text customer: Northwind
+snap grid
+key alt+g
+expect-no-text × close
 key ctrl+o
 wait-idle
 expect-text │ customer
 expect-text ─┼─
 expect-text Acme Corp
 snap detailed
+click-text Acme Corp
+expect-text row 1/4 · col 1/4
+click-text Initech
+expect-text row 3/4 · col 2/4 (customer)
+click-text × close
+expect-text │ customer
+key alt+g
+expect-text GRID
+key esc
+expect-text │ customer
 key ctrl+c
 key ctrl+c
 expect-exit 0
