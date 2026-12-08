@@ -1,0 +1,550 @@
+// sqlsh_complete: context-aware Tab completion for sqlsh.
+//
+// Completes SQL keywords, table/function names (including schema.table),
+// column names inferred from FROM/JOIN tables in the current buffer,
+// session LET variables, CTE names, REPL meta-commands, and filesystem paths
+// inside single-quoted string literals or `cd `.
+
+import "collections"
+import "fs"
+import "paths"
+import "strings"
+import "./sqlsh_sources"
+
+pub type CompletionResult = record {
+    pub replaceStart: int    // byte offset in line/buf where replacement begins
+    pub insertText: str      // non-empty when unambiguous or common prefix extends typed prefix
+    pub candidates: []str    // sorted matching candidates for display when multiple
+}
+
+fn isWordByte(c: byte): bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '\\'
+}
+
+fn isIdentByte(c: byte): bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_'
+}
+
+fn commonPrefix(items: &[]str): str {
+    if len(items) == 0 { return "" }
+    var p = items[0].clone()
+    for i in 1..len(items) {
+        let s = &items[i]
+        var k = 0
+        let lim = min(len(p), len(s))
+        while k < lim && p[k] == s[k] { k += 1 }
+        p = p[..k].clone()
+        if len(p) == 0 { break }
+    }
+    return p
+}
+
+fn commonPrefixFold(items: &[]str): str {
+    if len(items) == 0 { return "" }
+    var p = items[0].clone()
+    for i in 1..len(items) {
+        let s = &items[i]
+        var k = 0
+        let lim = min(len(p), len(s))
+        while k < lim && strings.toLowerAscii(&p[k..k + 1]) == strings.toLowerAscii(&s[k..k + 1]) {
+            k += 1
+        }
+        p = p[..k].clone()
+        if len(p) == 0 { break }
+    }
+    return p
+}
+
+fn sortUnique(xs: &[str]): []str {
+    var seen = newFastMap[str, bool]()
+    var out: []str = []
+    for x in xs {
+        if len(x) > 0 && !seen.has(x) {
+            seen.put(x.clone(), true)
+            append(mut &out, x.clone())
+        }
+    }
+    let n = len(out)
+    for i in 0..n {
+        for j in i + 1..n {
+            if out[j] < out[i] {
+                swap(mut &out, i, j)
+            }
+        }
+    }
+    return out
+}
+
+fn addUnique(dst: mut &[]str, seen: mut &FastMap[str, bool], val: &str) {
+    if !seen.has(val) {
+        seen.put(val.clone(), true)
+        append(mut &dst, val.clone())
+    }
+}
+
+fn quoteContextStart(before: &str): Option[int] {
+    // Returns byte offset right after the opening ' if cursor is inside an unclosed single quote.
+    var i = 0
+    var inQ = false
+    var qStart = -1
+    let n = len(before)
+    while i < n {
+        if before[i] == '\'' {
+            if inQ {
+                if i + 1 < n && before[i + 1] == '\'' {
+                    i += 2
+                    continue
+                }
+                inQ = false
+                qStart = -1
+            } else {
+                inQ = true
+                qStart = i + 1
+            }
+        }
+        i += 1
+    }
+    if inQ { return Some(qStart) }
+    return None
+}
+
+fn completePathPrefix(rawPrefix: &str, replaceStart: int): CompletionResult {
+    var dir = "."
+    var dirDisplay = ""
+    var basePref = rawPrefix.clone()
+    let slash = strings.lastIndexOfByte(rawPrefix, '/')
+    if slash == 0 {
+        dir = "/"
+        dirDisplay = "/"
+        basePref = rawPrefix[1..].clone()
+    } else if slash > 0 {
+        dir = rawPrefix[..slash].clone()
+        dirDisplay = rawPrefix[..slash + 1].clone()
+        basePref = rawPrefix[slash + 1..].clone()
+    }
+    let entries = match fs.list(&dir) {
+        Ok(es) { es }
+        Err(_) { return CompletionResult{replaceStart: 0, insertText: "", candidates: []} }
+    }
+    var matches: []str = []
+    for e in entries {
+        if len(basePref) == 0 && len(e.name) > 0 && e.name[0] == '.' { continue }
+        if strings.startsWith(&e.name, &basePref) {
+            var isDir = false
+            match e.kind {
+                fs.Kind.Dir { isDir = true }
+                fs.Kind.Link {
+                    let full = if dir == "." { e.name.clone() } else if dir == "/" { "/" + e.name } else { dir + "/" + e.name }
+                    if fs.isDir(&full) { isDir = true }
+                }
+                else {}
+            }
+            let cand = dirDisplay + e.name + (if isDir { "/" } else { "" })
+            append(mut &matches, cand)
+        }
+    }
+    let sorted = sortUnique(&matches)
+    if len(sorted) == 0 {
+        return CompletionResult{replaceStart: replaceStart, insertText: "", candidates: []}
+    }
+    if len(sorted) == 1 {
+        return CompletionResult{replaceStart: replaceStart, insertText: sorted[0].clone(), candidates: sorted}
+    }
+    let lcp = commonPrefix(&sorted)
+    return CompletionResult{
+        replaceStart: replaceStart,
+        insertText: if len(lcp) > len(rawPrefix) { lcp } else { "" },
+        candidates: sorted
+    }
+}
+
+type RefTables = record {
+    tables: []str
+    aliases: FastMap[str, str]
+}
+
+fn extractReferencedTables(before: &str): RefTables {
+    // Scans words after FROM / JOIN in `before` to collect referenced tables and alias->table map.
+    var tables: []str = []
+    var aliasMap = newFastMap[str, str]()
+    var words: []str = []
+    var i = 0
+    let n = len(before)
+    while i < n {
+        let c = before[i]
+        if c == '\'' {
+            i += 1
+            while i < n {
+                if before[i] == '\'' {
+                    if i + 1 < n && before[i + 1] == '\'' { i += 2; continue }
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        if isWordByte(c) {
+            let start = i
+            while i < n && isWordByte(before[i]) { i += 1 }
+            append(mut &words, before[start..i].clone())
+            continue
+        }
+        if c == '(' {
+            // Skip argument list of table functions for alias scanning
+            var depth = 1
+            i += 1
+            while i < n && depth > 0 {
+                if before[i] == '(' { depth += 1 } else if before[i] == ')' { depth -= 1 }
+                i += 1
+            }
+            continue
+        }
+        i += 1
+    }
+
+    var wi = 0
+    while wi < len(words) {
+        let up = strings.toUpperAscii(&words[wi])
+        if (up == "FROM" || up == "JOIN") && wi + 1 < len(words) {
+            let tbl = strings.toLowerAscii(&words[wi + 1])
+            append(mut &tables, tbl.clone())
+            if wi + 2 < len(words) {
+                let nextUp = strings.toUpperAscii(&words[wi + 2])
+                if nextUp == "AS" && wi + 3 < len(words) {
+                    aliasMap.put(strings.toLowerAscii(&words[wi + 3]), tbl)
+                    wi += 4
+                    continue
+                }
+                if nextUp != "WHERE" && nextUp != "SELECT" && nextUp != "GROUP" &&
+                   nextUp != "HAVING" && nextUp != "ORDER" && nextUp != "LIMIT" &&
+                   nextUp != "OFFSET" && nextUp != "JOIN" && nextUp != "INNER" &&
+                   nextUp != "LEFT" && nextUp != "CROSS" && nextUp != "ON" &&
+                   nextUp != "UNION" {
+                    aliasMap.put(strings.toLowerAscii(&words[wi + 2]), tbl)
+                    wi += 3
+                    continue
+                }
+            }
+            wi += 2
+            continue
+        }
+        wi += 1
+    }
+    return RefTables{tables: tables, aliases: aliasMap}
+}
+
+fn tableColsList(name: &str, vars: &FastMap[str, []str]): []str {
+    match vars.get(&strings.toLowerAscii(name)) {
+        Some(cs) {
+            var out: []str = []
+            for c in cs { append(mut &out, c.clone()) }
+            return out
+        }
+        None {}
+    }
+    match sqlsh_sources.describeMeta(name) {
+        Some(m) {
+            if strings.startsWith(&m.cols, "<") { return [] }
+            var out: []str = []
+            for part in strings.split(&m.cols, ",") {
+                let t = strings.trim(part)
+                if len(t) > 0 { append(mut &out, t) }
+            }
+            return out
+        }
+        None { return [] }
+    }
+}
+
+fn extractCteNames(before: &str): []str {
+    var out: []str = []
+    var words: []str = []
+    var i = 0
+    let n = len(before)
+    while i < n {
+        if isIdentByte(before[i]) {
+            let st = i
+            while i < n && isIdentByte(before[i]) { i += 1 }
+            append(mut &words, before[st..i].clone())
+        } else {
+            i += 1
+        }
+    }
+    for wi in 0..len(words) {
+        let up = strings.toUpperAscii(&words[wi])
+        if up == "WITH" && wi + 1 < len(words) {
+            var k = wi + 1
+            if strings.toUpperAscii(&words[k]) == "RECURSIVE" && k + 1 < len(words) { k += 1 }
+            append(mut &out, strings.toLowerAscii(&words[k]))
+        }
+        if up == "AS" && wi > 0 {
+            let prev = strings.toLowerAscii(&words[wi - 1])
+            if prev != "recursive" && prev != "with" {
+                // Only add if preceded by ',' or 'with'
+                if wi >= 2 && (strings.toUpperAscii(&words[wi - 2]) == "WITH" || strings.toUpperAscii(&words[wi - 2]) == "RECURSIVE") {
+                    append(mut &out, prev)
+                }
+            }
+        }
+    }
+    return out
+}
+
+fn allTableNames(vars: &FastMap[str, []str], ctes: &[str]): []str {
+    var out: []str = []
+    var seen = newFastMap[str, bool]()
+    for m in sqlsh_sources.catalogMeta() {
+        let full = m.schema + "." + m.name
+        let suffix = if strings.contains(&m.kind, "table_fn") && !strings.contains(&m.kind, "table /") {
+            "("
+        } else {
+            ""
+        }
+        addUnique(mut &out, mut &seen, &(full + suffix))
+        addUnique(mut &out, mut &seen, &(m.name + suffix))
+    }
+    for k in vars.keys() { addUnique(mut &out, mut &seen, k) }
+    for c in ctes { addUnique(mut &out, mut &seen, c) }
+    return out
+}
+
+fn lastClauseKeyword(before: &str): str {
+    var last = ""
+    var i = 0
+    let n = len(before)
+    while i < n {
+        if before[i] == '\'' {
+            i += 1
+            while i < n {
+                if before[i] == '\'' {
+                    if i + 1 < n && before[i + 1] == '\'' { i += 2; continue }
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        if isIdentByte(before[i]) {
+            let st = i
+            while i < n && isIdentByte(before[i]) { i += 1 }
+            let up = strings.toUpperAscii(&before[st..i])
+            if up == "SELECT" || up == "FROM" || up == "JOIN" || up == "WHERE" ||
+               up == "GROUP" || up == "HAVING" || up == "ORDER" || up == "LIMIT" ||
+               up == "OFFSET" || up == "ON" || up == "WITH" || up == "DESCRIBE" ||
+               up == "DESC" || up == "UNION" {
+                last = up
+            }
+            continue
+        }
+        i += 1
+    }
+    return last
+}
+
+fn scalarAndAggNames(): []str {
+    return [
+        "count(", "sum(", "avg(", "min(", "max(", "string_agg(",
+        "coalesce(", "nullif(", "ifnull(", "iif(", "typeof(",
+        "lower(", "upper(", "trim(", "ltrim(", "rtrim(", "length(",
+        "substr(", "replace(", "split_part(", "concat(", "contains(",
+        "starts_with(", "ends_with(", "regexp_extract(", "regexp_replace(",
+        "basename(", "dirname(", "ext(", "human_bytes(", "kb(", "mb(", "gb(",
+        "abs(", "floor(", "ceil(", "round(", "now()", "strftime(",
+        "json_get(", "json_type(", "to_int(", "to_float(", "to_str("
+    ]
+}
+
+fn sqlKeywords(): []str {
+    return [
+        "SELECT", "FROM", "WHERE", "GROUP BY", "HAVING", "ORDER BY",
+        "LIMIT", "OFFSET", "JOIN", "LEFT JOIN", "CROSS JOIN", "INNER JOIN",
+        "ON", "AS", "AND", "OR", "NOT", "IN", "LIKE", "ILIKE", "BETWEEN",
+        "IS NULL", "IS NOT NULL", "CASE", "WHEN", "THEN", "ELSE", "END",
+        "DISTINCT", "DESC", "ASC", "NULLS FIRST", "NULLS LAST", "UNION",
+        "UNION ALL", "WITH", "RECURSIVE", "LET", "SHOW TABLES", "DESCRIBE",
+        "EXISTS", "CAST(", "TRUE", "FALSE", "NULL"
+    ]
+}
+
+fn replMetaCommands(): []str {
+    return ["\\tables", "\\dt", "\\d ", "\\vars", "\\format ", "\\x", "\\timing", "\\help", "\\q", "cd ", "pwd", "exit", "quit", "help"]
+}
+
+pub fn completeInput(buf: &str, cursor: int, vars: &FastMap[str, []str]): CompletionResult {
+    let cur = min(max(0, cursor), len(buf))
+    let before = buf[..cur]
+
+    // 1. Path completion inside single-quoted string literals
+    match quoteContextStart(&before) {
+        Some(qStart) {
+            let sub = before[qStart..]
+            return completePathPrefix(&sub, qStart)
+        }
+        None {}
+    }
+
+    // 2. `cd <path>` completion
+    let trimmedLeft = strings.trimLeft(&before)
+    if strings.startsWith(&trimmedLeft, "cd ") {
+        let leadSpaces = len(before) - len(trimmedLeft)
+        let afterCd = before[leadSpaces + 3..]
+        return completePathPrefix(&afterCd, leadSpaces + 3)
+    }
+
+    // 3. `\format <fmt>` completion
+    if strings.startsWith(&trimmedLeft, "\\format ") || strings.startsWith(&trimmedLeft, "\\f ") {
+        let cmdLen = if strings.startsWith(&trimmedLeft, "\\format ") { 8 } else { 3 }
+        let leadSpaces = len(before) - len(trimmedLeft)
+        let argStart = leadSpaces + cmdLen
+        let pref = strings.toLowerAscii(&before[argStart..])
+        let fmts = ["unicode", "aligned", "csv", "tsv", "json", "jsonl", "unaligned", "html"]
+        var cands: []str = []
+        for f in fmts {
+            if strings.startsWith(f, &pref) { append(mut &cands, f.clone()) }
+        }
+        let sorted = sortUnique(&cands)
+        if len(sorted) == 1 {
+            return CompletionResult{replaceStart: argStart, insertText: sorted[0].clone(), candidates: sorted}
+        }
+        let lcp = commonPrefix(&sorted)
+        return CompletionResult{
+            replaceStart: argStart,
+            insertText: if len(lcp) > len(pref) { lcp } else { "" },
+            candidates: sorted
+        }
+    }
+
+    // 4. Token prefix right before cursor
+    var tokStart = cur
+    while tokStart > 0 && isWordByte(before[tokStart - 1]) { tokStart -= 1 }
+    let word = before[tokStart..]
+    let loWord = strings.toLowerAscii(&word)
+
+    // 5. REPL backslash commands at start of line
+    if len(word) > 0 && word[0] == '\\' {
+        var cands: []str = []
+        for cmd in replMetaCommands() {
+            if strings.startsWith(cmd, &loWord) { append(mut &cands, cmd.clone()) }
+        }
+        let sorted = sortUnique(&cands)
+        if len(sorted) == 1 {
+            return CompletionResult{replaceStart: tokStart, insertText: sorted[0].clone(), candidates: sorted}
+        }
+        let lcp = commonPrefix(&sorted)
+        return CompletionResult{
+            replaceStart: tokStart,
+            insertText: if len(lcp) > len(word) { lcp } else { "" },
+            candidates: sorted
+        }
+    }
+
+    // 6. `\d <table>` or `DESCRIBE <table>`
+    if strings.startsWith(&trimmedLeft, "\\d ") {
+        let leadSpaces = len(before) - len(trimmedLeft)
+        let st = max(tokStart, leadSpaces + 3)
+        let pref = strings.toLowerAscii(&before[st..])
+        let ctes = extractCteNames(&before)
+        var cands: []str = []
+        for tn in allTableNames(vars, &ctes) {
+            let clean = strings.trimSuffix(&tn, "(")
+            if strings.startsWith(&clean, &pref) { append(mut &cands, clean) }
+        }
+        let sorted = sortUnique(&cands)
+        if len(sorted) == 1 {
+            return CompletionResult{replaceStart: st, insertText: sorted[0].clone(), candidates: sorted}
+        }
+        let lcp = commonPrefix(&sorted)
+        return CompletionResult{
+            replaceStart: st,
+            insertText: if len(lcp) > len(pref) { lcp } else { "" },
+            candidates: sorted
+        }
+    }
+
+    // 7. Determine SQL context
+    let headBefore = before[..tokStart]
+    let clause = lastClauseKeyword(&headBefore)
+    let ctes = extractCteNames(&before)
+    let refTables = extractReferencedTables(&before)
+
+    var pool: []str = []
+    var seen = newFastMap[str, bool]()
+
+    // Qualified `alias.col` or `schema.table`
+    match strings.cut(&loWord, ".") {
+        Some(c) {
+            let prefix = c.before
+            if prefix == "proc" || prefix == "sys" || prefix == "fs" || prefix == "sh" {
+                for tn in allTableNames(vars, &ctes) {
+                    if strings.startsWith(&tn, &(prefix + ".")) {
+                        addUnique(mut &pool, mut &seen, &tn)
+                    }
+                }
+            } else {
+                // Check alias map first, then table name
+                let tblName = match refTables.aliases.get(&prefix) {
+                    Some(t) { t.clone() }
+                    None { prefix.clone() }
+                }
+                for col in tableColsList(&tblName, vars) {
+                    addUnique(mut &pool, mut &seen, &(prefix + "." + col))
+                }
+            }
+        }
+        None {
+            if clause == "FROM" || clause == "JOIN" || clause == "DESCRIBE" || clause == "DESC" {
+                for tn in allTableNames(vars, &ctes) {
+                    addUnique(mut &pool, mut &seen, &tn)
+                }
+            } else {
+                // Columns from referenced tables/CTEs/vars in FROM/JOIN
+                for rt in refTables.tables {
+                    for col in tableColsList(rt, vars) {
+                        addUnique(mut &pool, mut &seen, &col)
+                    }
+                }
+                for fnName in scalarAndAggNames() {
+                    addUnique(mut &pool, mut &seen, &fnName)
+                }
+                for kw in sqlKeywords() {
+                    addUnique(mut &pool, mut &seen, &kw)
+                }
+                if len(strings.trim(&headBefore)) == 0 {
+                    for mc in replMetaCommands() {
+                        if mc[0] != '\\' { addUnique(mut &pool, mut &seen, &mc) }
+                    }
+                }
+            }
+        }
+    }
+
+    var matches: []str = []
+    for item in pool {
+        if strings.startsWith(&strings.toLowerAscii(item), &loWord) {
+            append(mut &matches, item.clone())
+        }
+    }
+    let sorted = sortUnique(&matches)
+    if len(sorted) == 0 {
+        return CompletionResult{replaceStart: tokStart, insertText: "", candidates: []}
+    }
+    if len(sorted) == 1 {
+        let single = sorted[0].clone()
+        let needsSpace = !strings.endsWith(&single, "(") && !strings.endsWith(&single, "()") && !strings.endsWith(&single, " ")
+        return CompletionResult{
+            replaceStart: tokStart,
+            insertText: if needsSpace { single + " " } else { single },
+            candidates: sorted
+        }
+    }
+    let lcp = commonPrefixFold(&sorted)
+    return CompletionResult{
+        replaceStart: tokStart,
+        insertText: if len(lcp) > len(word) { lcp } else { "" },
+        candidates: sorted
+    }
+}

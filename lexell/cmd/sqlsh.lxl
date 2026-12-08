@@ -3,6 +3,7 @@
 //
 //     lxlc lexell/cmd/sqlsh.lxl -O -o lexell/cmd/out/sqlsh
 
+import "collections"
 import "io"
 import "json"
 import "os"
@@ -10,9 +11,12 @@ import "paths"
 import "proc"
 import "sqldialect"
 import "strings"
+import "term"
 import "time"
+import "unicode_width"
 import "./psql_format"
 import "./sqlsh_ast"
+import "./sqlsh_complete"
 import "./sqlsh_parse"
 import "./sqlsh_sources"
 import "./sqlsh_exec"
@@ -591,31 +595,332 @@ fn parseArgs(argv: &[]str): Result[CliConfig, str] {
     return Ok(cfg)
 }
 
-fn runRepl(sess: mut &Session, cfg: mut &CliConfig) {
+type LineRead = value closed {
+    Line(str)
+    Abort
+    Eof
+}
+
+fn prevUtf8Boundary(s: &str, pos: int): int {
+    if pos <= 0 { return 0 }
+    var p = pos - 1
+    while p > 0 && (int(s[p]) & 0xC0) == 0x80 { p -= 1 }
+    return p
+}
+
+fn nextUtf8Boundary(s: &str, pos: int): int {
+    let n = len(s)
+    if pos >= n { return n }
+    return pos + strings.decodeAt(s, pos).size
+}
+
+fn prevWordBoundary(s: &str, pos: int): int {
+    var p = pos
+    while p > 0 && s[p - 1] == ' ' { p -= 1 }
+    while p > 0 && s[p - 1] != ' ' { p -= 1 }
+    return p
+}
+
+fn sessionVarCols(sess: &Session): FastMap[str, []str] {
+    var out = newFastMap[str, []str]()
+    for k in sess.vars.keys() {
+        match sess.vars.get(k) {
+            Some(td) {
+                var cs: []str = []
+                for c in td.cols { append(mut &cs, c.clone()) }
+                out.put(k.clone(), cs)
+            }
+            None {}
+        }
+    }
+    return out
+}
+
+fn redrawEditor(prompt: &str, line: &str, cursor: int, prevCursorRow: int, termCols: int): int {
+    let cols = max(20, termCols)
+    var seq = ""
+    if prevCursorRow > 0 { seq += $"\x1b[{prevCursorRow}A" }
+    seq += "\r\x1b[J" + prompt + line
+    let totalW = unicode_width.displayWidth(prompt) + unicode_width.displayWidth(line)
+    let curW = unicode_width.displayWidth(prompt) + unicode_width.displayWidth(&line[..cursor])
+    let endRow = totalW / cols
+    let curRow = curW / cols
+    let curCol = curW % cols
+    // If cursor is on an earlier wrapped row, move up; then move to curCol
+    if totalW > 0 && totalW % cols == 0 {
+        // Terminal cursor stays at end of line or wraps; force exact positioning via \r
+    }
+    let upRows = endRow - curRow
+    if upRows > 0 { seq += $"\x1b[{upRows}A" }
+    seq += "\r"
+    if curCol > 0 { seq += $"\x1b[{curCol}C" }
+    term.write(&seq)
+    return curRow
+}
+
+fn printCandidatesGrid(cands: &[]str, termCols: int) {
+    if len(cands) == 0 { return }
+    var maxW = 0
+    for c in cands {
+        let w = unicode_width.displayWidth(c)
+        if w > maxW { maxW = w }
+    }
+    let colW = maxW + 2
+    let perRow = max(1, max(20, termCols) / colW)
+    var out = "\r\n"
+    var i = 0
+    while i < len(cands) {
+        let c = &cands[i]
+        out += c
+        if (i + 1) % perRow == 0 || i + 1 == len(cands) {
+            out += "\r\n"
+        } else {
+            let pad = max(1, colW - unicode_width.displayWidth(c))
+            out += strings.repeat(" ", pad)
+        }
+        i += 1
+    }
+    term.write(&out)
+}
+
+fn readCookedLine(prompt: &str): LineRead {
+    print(prompt)
+    let _fl = io.flushStdout()
     var stdin = io.stdin()
+    match stdin.readLine() {
+        Ok(opt) {
+            match opt {
+                Some(l) { return LineRead.Line(l) }
+                None {
+                    println("")
+                    return LineRead.Eof
+                }
+            }
+        }
+        Err(_) { return LineRead.Eof }
+    }
+}
+
+fn readWithRaw(rawIn: term.Raw, prompt: &str, history: mut &[]str, bufPrefix: &str, sess: &Session): LineRead {
+    var raw = rawIn
+    var reader = term.newReader()
+    var line = ""
+    var cursor = 0
+    var histIdx = len(history)
+    var draft = ""
+    var curRow = 0
+    let termCols = match term.size() {
+        Some(sz) { sz.cols }
+        None { 80 }
+    }
+    curRow = redrawEditor(prompt, &line, cursor, 0, termCols)
+
+    while true {
+        var inp = term.Input.Focus(false)
+        match reader.next(here()) {
+            Ok(ev) { inp = ev }
+            Err(stop) {
+                raw.restore()
+                match stop {
+                    term.ReadStop.Eof {
+                        println("")
+                        return LineRead.Eof
+                    }
+                    else {
+                        println("")
+                        return LineRead.Abort
+                    }
+                }
+            }
+        }
+        match inp {
+            term.Input.Paste(txt) {
+                var clean = strings.replaceAll(&txt, "\r\n", " ")
+                clean = strings.replaceAll(&clean, "\r", " ")
+                clean = strings.replaceAll(&clean, "\n", " ")
+                line = line[..cursor] + clean + line[cursor..]
+                cursor += len(clean)
+                curRow = redrawEditor(prompt, &line, cursor, curRow, termCols)
+            }
+            term.Input.Press(k) {
+                if k.isCtrl('c') {
+                    term.write("^C\r\n")
+                    raw.restore()
+                    return LineRead.Abort
+                }
+                if k.isCtrl('d') {
+                    if len(line) == 0 {
+                        term.write("\r\n")
+                        raw.restore()
+                        return LineRead.Eof
+                    }
+                    if cursor < len(line) {
+                        let nxt = nextUtf8Boundary(&line, cursor)
+                        line = line[..cursor] + line[nxt..]
+                        curRow = redrawEditor(prompt, &line, cursor, curRow, termCols)
+                    }
+                    continue
+                }
+                if k.isCtrl('a') || k.code == term.Code.Home {
+                    cursor = 0
+                    curRow = redrawEditor(prompt, &line, cursor, curRow, termCols)
+                    continue
+                }
+                if k.isCtrl('e') || k.code == term.Code.End {
+                    cursor = len(line)
+                    curRow = redrawEditor(prompt, &line, cursor, curRow, termCols)
+                    continue
+                }
+                if k.isCtrl('k') {
+                    line = line[..cursor].clone()
+                    curRow = redrawEditor(prompt, &line, cursor, curRow, termCols)
+                    continue
+                }
+                if k.isCtrl('u') {
+                    line = line[cursor..].clone()
+                    cursor = 0
+                    curRow = redrawEditor(prompt, &line, cursor, curRow, termCols)
+                    continue
+                }
+                if k.isCtrl('w') {
+                    let prev = prevWordBoundary(&line, cursor)
+                    line = line[..prev] + line[cursor..]
+                    cursor = prev
+                    curRow = redrawEditor(prompt, &line, cursor, curRow, termCols)
+                    continue
+                }
+                if k.isCtrl('l') {
+                    term.write("\x1b[H\x1b[2J")
+                    curRow = redrawEditor(prompt, &line, cursor, 0, termCols)
+                    continue
+                }
+                if k.code == term.Code.Enter {
+                    let colsNow = match term.size() {
+                        Some(sz) { sz.cols }
+                        None { termCols }
+                    }
+                    let totalW = unicode_width.displayWidth(prompt) + unicode_width.displayWidth(&line)
+                    let endRow = totalW / max(20, colsNow)
+                    let down = endRow - curRow
+                    if down > 0 { term.write($"\x1b[{down}B") }
+                    term.write("\r\n")
+                    raw.restore()
+                    return LineRead.Line(line)
+                }
+                if k.code == term.Code.Tab {
+                    let varCols = sessionVarCols(sess)
+                    let fullBuf = if len(bufPrefix) > 0 { bufPrefix + "\n" + line } else { line.clone() }
+                    let off = if len(bufPrefix) > 0 { len(bufPrefix) + 1 } else { 0 }
+                    let res = sqlsh_complete.completeInput(&fullBuf, off + cursor, &varCols)
+                    if len(res.insertText) > 0 {
+                        let localStart = max(0, res.replaceStart - off)
+                        if localStart <= cursor {
+                            line = line[..localStart] + res.insertText + line[cursor..]
+                            cursor = localStart + len(res.insertText)
+                            curRow = redrawEditor(prompt, &line, cursor, curRow, termCols)
+                        }
+                    } else if len(res.candidates) > 1 {
+                        printCandidatesGrid(&res.candidates, termCols)
+                        curRow = redrawEditor(prompt, &line, cursor, 0, termCols)
+                    }
+                    continue
+                }
+                if k.code == term.Code.Backspace {
+                    if cursor > 0 {
+                        let prev = prevUtf8Boundary(&line, cursor)
+                        line = line[..prev] + line[cursor..]
+                        cursor = prev
+                        curRow = redrawEditor(prompt, &line, cursor, curRow, termCols)
+                    }
+                    continue
+                }
+                if k.code == term.Code.Delete {
+                    if cursor < len(line) {
+                        let nxt = nextUtf8Boundary(&line, cursor)
+                        line = line[..cursor] + line[nxt..]
+                        curRow = redrawEditor(prompt, &line, cursor, curRow, termCols)
+                    }
+                    continue
+                }
+                if k.code == term.Code.Left {
+                    if cursor > 0 {
+                        cursor = prevUtf8Boundary(&line, cursor)
+                        curRow = redrawEditor(prompt, &line, cursor, curRow, termCols)
+                    }
+                    continue
+                }
+                if k.code == term.Code.Right {
+                    if cursor < len(line) {
+                        cursor = nextUtf8Boundary(&line, cursor)
+                        curRow = redrawEditor(prompt, &line, cursor, curRow, termCols)
+                    }
+                    continue
+                }
+                if k.code == term.Code.Up {
+                    if histIdx > 0 {
+                        if histIdx == len(history) { draft = line.clone() }
+                        histIdx -= 1
+                        line = history[histIdx].clone()
+                        cursor = len(line)
+                        curRow = redrawEditor(prompt, &line, cursor, curRow, termCols)
+                    }
+                    continue
+                }
+                if k.code == term.Code.Down {
+                    if histIdx < len(history) {
+                        histIdx += 1
+                        line = if histIdx == len(history) { draft.clone() } else { history[histIdx].clone() }
+                        cursor = len(line)
+                        curRow = redrawEditor(prompt, &line, cursor, curRow, termCols)
+                    }
+                    continue
+                }
+                if k.code == term.Code.Char && (k.mods & (term.CTRL | term.ALT | term.SUPER)) == 0 && k.ch >= 32 {
+                    var chStr = ""
+                    strings.addRune(mut &chStr, k.ch)
+                    line = line[..cursor] + chStr + line[cursor..]
+                    cursor += len(chStr)
+                    curRow = redrawEditor(prompt, &line, cursor, curRow, termCols)
+                }
+            }
+            else {}
+        }
+    }
+    raw.restore()
+    return LineRead.Eof
+}
+
+fn readInteractiveLine(prompt: &str, history: mut &[]str, bufPrefix: &str, sess: &Session): LineRead {
+    match term.enterRaw() {
+        Ok(r) { return readWithRaw(r, prompt, mut &history, bufPrefix, sess) }
+        Err(_) { return readCookedLine(prompt) }
+    }
+}
+
+fn pushHistory(history: mut &[]str, line: &str) {
+    let t = strings.trim(line)
+    if len(t) == 0 { return }
+    if len(history) > 0 && history[len(history) - 1] == line { return }
+    append(mut &history, line.clone())
+}
+
+fn runRepl(sess: mut &Session, cfg: mut &CliConfig) {
+    var history: []str = []
     var buf = ""
     while true {
         let cwd = os.cwd()
         let base = paths.lastComponent(&cwd)
         let prompt = if len(buf) == 0 { $"sqlsh {base}> " } else { "   ...> " }
-        print(prompt)
-        let _fl = io.flushStdout()
         var line = ""
-        match stdin.readLine() {
-            Err(e) {
-                eprintln("read error: " + e.toStr())
-                break
+        match readInteractiveLine(&prompt, mut &history, &buf, sess) {
+            LineRead.Line(l) { line = l }
+            LineRead.Abort {
+                buf = ""
+                continue
             }
-            Ok(opt) {
-                match opt {
-                    Some(l) { line = l }
-                    None {
-                        println("")
-                        break
-                    }
-                }
-            }
+            LineRead.Eof { break }
         }
+        pushHistory(mut &history, &line)
         if len(buf) == 0 {
             match handleReplLine(&line, mut &sess, mut &cfg) {
                 Some(shouldExit) {

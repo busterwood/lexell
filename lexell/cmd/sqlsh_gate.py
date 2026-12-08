@@ -279,6 +279,78 @@ def main(argv):
         _, err_div = run_sqlsh(exe, ["-c", "SELECT 1 / 0"], expect_rc=1)
         assert "division by zero" in err_div, err_div
 
+        # 8. Context-aware autocomplete unit test (via sqlsh_complete module)
+        comp_test = os.path.join(HERE, "_tmp_complete_test.lxl")
+        comp_exe = os.path.join(tmp, "comp_test")
+        with open(comp_test, "w") as f:
+            f.write(
+                f'''import "collections"
+import "./sqlsh_complete"
+
+fn check(ok: bool, msg: &str) {{
+    if !ok {{ panic(msg) }}
+}}
+
+fn main() {{
+    var vars = newFastMap[str, []str]()
+    vars.put("my_procs", ["pid", "custom_col"])
+
+    // Table completion after FROM
+    let r1 = sqlsh_complete.completeInput("FROM proces", 11, &vars)
+    check(r1.insertText == "processes ", "FROM proces -> " + r1.insertText)
+
+    // Schema-qualified table completion
+    let r2 = sqlsh_complete.completeInput("FROM proc.mem", 13, &vars)
+    check(r2.insertText == "proc.meminfo ", "proc.mem -> " + r2.insertText)
+
+    // Column completion inferred from FROM processes
+    let r3 = sqlsh_complete.completeInput("FROM processes WHERE rss_", 25, &vars)
+    check(r3.insertText == "rss_bytes ", "WHERE rss_ -> " + r3.insertText)
+
+    // Alias-qualified column completion
+    let r4 = sqlsh_complete.completeInput("FROM processes p JOIN open_files(p.pid) fd ON true WHERE p.cmdl", 63, &vars)
+    check(r4.insertText == "p.cmdline ", "p.cmdl -> " + r4.insertText)
+
+    // Multi-line column completion
+    let r5 = sqlsh_complete.completeInput("FROM processes\\nWHERE thr", 24, &vars)
+    check(r5.insertText == "threads ", "multiline WHERE thr -> " + r5.insertText)
+
+    // Path completion inside single-quoted string
+    let r6 = sqlsh_complete.completeInput("FROM read_csv('{tmp}/peo", {len("FROM read_csv('") + len(tmp) + 4}, &vars)
+    check(r6.insertText == "{tmp}/people.csv", "quoted path -> " + r6.insertText)
+
+    // REPL backslash command and format completion
+    let r7 = sqlsh_complete.completeInput("\\\\for", 4, &vars)
+    check(r7.insertText == "\\\\format ", "\\\\for -> " + r7.insertText)
+    let r8 = sqlsh_complete.completeInput("\\\\format jso", 11, &vars)
+    check(r8.insertText == "json", "\\\\format jso -> " + r8.insertText)
+
+    // Session LET var completion
+    let r9 = sqlsh_complete.completeInput("FROM my_p", 9, &vars)
+    check(r9.insertText == "my_procs ", "LET var -> " + r9.insertText)
+    let r10 = sqlsh_complete.completeInput("FROM my_procs WHERE cust", 24, &vars)
+    check(r10.insertText == "custom_col ", "LET col -> " + r10.insertText)
+
+    println("complete_ok")
+}}
+'''
+            )
+        try:
+            bres = subprocess.run(
+                [DEFAULT_LXLC, comp_test, "-o", comp_exe],
+                cwd=ROOT, capture_output=True, text=True,
+            )
+            if bres.returncode != 0:
+                raise RuntimeError(f"complete test compile failed:\n{bres.stdout}\n{bres.stderr}")
+            env = os.environ.copy()
+            env["LXL_CHECK"] = "1"
+            rres = subprocess.run([comp_exe], capture_output=True, text=True, env=env)
+            if rres.returncode != 0 or rres.stdout.strip() != "complete_ok":
+                raise AssertionError(f"complete test failed ({rres.returncode}):\n{rres.stdout}\n{rres.stderr}")
+        finally:
+            if os.path.exists(comp_test):
+                os.remove(comp_test)
+
     print("sqlsh_gate: all tests passed (with LXL_CHECK=1)")
     return 0
 

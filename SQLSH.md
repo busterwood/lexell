@@ -162,8 +162,15 @@ Unqualified aliases (`processes`, `ls`, `files`, `grep`, `lines`, `sockets`, `me
 
 When neither `-c` nor `-f` is given and stdin is not a terminal, `sqlsh` reads SQL statements from stdin. When `-c` or `-f` *is* given and stdin is piped, stdin is exposed as `stdin()`.
 
-### Interactive REPL commands
+### Interactive REPL commands & line editing
 
+* **Tab autocomplete** ([sqlsh_complete.lxl](/home/chris/Work/lexell/lexell/cmd/sqlsh_complete.lxl)):
+  * Tables & functions after `FROM` / `JOIN` / `\d` (including `proc.*`, `fs.*`, `sys.*`, `sh.*`, CTEs, and session `LET` variables)
+  * Column names inferred from the `FROM` / `JOIN` tables (including alias-qualified `p.<Tab>` and multi-line queries)
+  * Filesystem path completion inside `'...'` string literals and after `cd `
+  * REPL meta-commands (`\tables`, `\format <fmt>`, `\vars`, `\x`, `\timing`, `\q`)
+  * Multiple matches expand the longest common prefix on the first `Tab` and list candidates on the next
+* **Line editor & history:** `Left`/`Right`/`Home`/`End`, `Up`/`Down` command history, `Ctrl+A`/`E`/`K`/`U`/`W`/`L`, `Ctrl+C` (cancel current buffer), `Ctrl+D` (exit on empty line)
 * `cd [DIR]`, `pwd`, `! <shell command>` — Navigate directories or shell out to `/bin/sh`
 * `\tables` / `\dt` / `SHOW TABLES` — List built-in tables and functions
 * `\d <name>` / `DESCRIBE <name>` — Describe a built-in source or session `LET` variable
