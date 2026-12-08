@@ -19,7 +19,8 @@ names its source in its header.
 
 Scope: Oracle Database 12.1 and later (the 12c "TTC field version" floor of the
 thin clients); plain TCP or TLS (`tcps`); password authentication with the 12c
-verifier (PBKDF2-HMAC-SHA512) and the 11g one (SHA-1). Not Native Network
+verifier (PBKDF2-HMAC-SHA512), the 11g one (SHA-1), and the 10g one (`0x0939`,
+DES-CBC + AES-128). Not Native Network
 Encryption (NNE, Oracle's own encryption and checksumming instead of TLS): a
 server that requires it is refused with a clear error.
 
@@ -78,12 +79,14 @@ Connect:
    which must decrypt to contain `SERVER_TO_CLIENT` (the server knows the
    password too).
 
-Verifier arithmetic (from python-oracledb `crypto.pyx`): 12c: key =
+Verifier arithmetic (from python-oracledb `crypto.pyx`): 12c (`0x4815`): key =
 PBKDF2-HMAC-SHA512(password, vfr_data + "AUTH_PBKDF2_SPEEDY_KEY", 64 bytes,
-VGEN_COUNT iterations); hash = SHA-512(key + vfr_data)[0:32]. 11g: hash =
-SHA-1(password + vfr_data) + 4 zero bytes. Session key part A = AES-CBC
+VGEN_COUNT iterations); hash = SHA-512(key + vfr_data)[0:32]. 11g (`0x1b25`/`0xb152`): hash =
+SHA-1(password + vfr_data) + 4 zero bytes. 10g (`0x0939`): two DES-CBC passes
+over zero-padded UTF-16BE `UPPER(user || password)` (key `0x0123456789ABCDEF`,
+then the first pass's last block) + 8 zero bytes for AES-128. Session key part A = AES-CBC
 decrypt(hash, AUTH_SESSKEY); part B random; combined key from both (MD5 for
-48-byte keys, PBKDF2 with CSK_SALT and SDER_COUNT otherwise); the password is
+10g/11g, PBKDF2 with CSK_SALT and SDER_COUNT for 12c); the password is
 sent AES-CBC encrypted under the combined key after 16 random bytes.
 
 Requests after login are TTC function messages: message type 3, function

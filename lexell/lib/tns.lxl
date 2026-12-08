@@ -2943,8 +2943,35 @@ fn putPair(m: mut &[]byte, k: &str, v: &str, flags: int) {
     putUb(m, flags)
 }
 
+// Oracle 10g DES-CBC password hash (8 bytes, case-insensitive user || password
+// in UTF-16BE, zero-padded to 8-byte blocks).
+pub fn oracle10gHash(user: &str, password: &str): Result[str, Error] {
+    let raw = strings.toUpperAscii(user) + strings.toUpperAscii(password)
+    var buf = try toUtf16be(&raw)
+    while len(buf) == 0 || len(buf) % 8 != 0 { buf.addByte(byte(0)) }
+    let iv8 = "\x00\x00\x00\x00\x00\x00\x00\x00"
+    let k1 = "\x01\x23\x45\x67\x89\xab\xcd\xef"
+    let c1 = match crypto.desCbcEncrypt(k1, iv8, &buf) {
+        Ok(x) { x }
+        Err(e) { return Err(cryptoFail(e)) }
+    }
+    let k2 = c1[len(c1) - 8..].clone()
+    let c2 = match crypto.desCbcEncrypt(&k2, iv8, &buf) {
+        Ok(x) { x }
+        Err(e) { return Err(cryptoFail(e)) }
+    }
+    return Ok(c2[len(c2) - 8..].clone())
+}
+
+fn md5Bytes(data: &str): Result[str, Error] {
+    match crypto.md5(data) {
+        Ok(v) { return Ok(v) }
+        Err(e) { return Err(cryptoFail(e)) }
+    }
+}
+
 // The verifier arithmetic of python-oracledb's auth.pyx (_generate_verifier)
-// and the pairs of phase two that come from it.
+// plus the legacy 10g DES verifier (0x0939), and the pairs of phase two.
 pub type Verifier = value record {
     pub sessionKey: str         // AUTH_SESSKEY to send (hex)
     pub speedyKey: str          // AUTH_PBKDF2_SPEEDY_KEY (12c, hex) or ""
@@ -2953,6 +2980,10 @@ pub type Verifier = value record {
 }
 
 pub fn verifier(vtype: int, kv: &[]KeyValue, password: &str, partB: &str, salt1: &str, salt2: &str): Result[Verifier, Error] {
+    return verifierFor(vtype, kv, "", password, partB, salt1, salt2)
+}
+
+pub fn verifierFor(vtype: int, kv: &[]KeyValue, user: &str, password: &str, partB: &str, salt1: &str, salt2: &str): Result[Verifier, Error] {
     let vfr = try unhexOr(&(param(kv, "AUTH_VFR_DATA")), "AUTH_VFR_DATA")
     var keylen = 0
     var hash = ""
@@ -2976,9 +3007,13 @@ pub fn verifier(vtype: int, kv: &[]KeyValue, password: &str, partB: &str, salt1:
             Err(e) { return Err(cryptoFail(e)) }
         }
         hash = h + "\x00\x00\x00\x00"
+    } else if vtype == 0x0939 {
+        keylen = 16
+        let h8 = try oracle10gHash(user, password)
+        hash = h8 + "\x00\x00\x00\x00\x00\x00\x00\x00"
     } else {
         return Err(sqldialect.dbError(sqldialect.E_PROTOCOL, &("tns: password verifier type " + vtype.toStr() +
-                                      " is not supported (10g verifiers are not)")))
+                                      " is not supported")))
     }
     let iv = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
     let server = try unhexOr(&(param(kv, "AUTH_SESSKEY")), "AUTH_SESSKEY")
@@ -2998,15 +3033,23 @@ pub fn verifier(vtype: int, kv: &[]KeyValue, password: &str, partB: &str, salt1:
         var x: []byte = []
         for i in 16..40 { append(mut &x, partA[i] ^ partB[i]) }
         let xs = strFromBytes(&x)
-        let m1 = match crypto.md5(xs[0..16]) {
-            Ok(v) { v }
-            Err(e) { return Err(cryptoFail(e)) }
-        }
-        let m2 = match crypto.md5(xs[16..]) {
-            Ok(v) { v }
-            Err(e) { return Err(cryptoFail(e)) }
-        }
+        let m1 = try md5Bytes(xs[0..16])
+        let m2 = try md5Bytes(xs[16..])
         combo = (m1 + m2)[0..keylen].clone()
+    } else if vtype == 0x0939 {
+        if len(partA) == 32 {
+            sessKey = hexUpper(&client)[0..64].clone()
+            var x: []byte = []
+            for i in 16..32 { append(mut &x, partA[i] ^ partB[i]) }
+            combo = try md5Bytes(&(strFromBytes(&x)))
+        } else if len(partA) == 16 {
+            sessKey = hexUpper(&client)[0..32].clone()
+            var x: []byte = []
+            for i in 0..16 { append(mut &x, partA[i] ^ partB[i]) }
+            combo = try md5Bytes(&(strFromBytes(&x)))
+        } else {
+            return Err(proto(&("AUTH_SESSKEY of " + len(partA).toStr() + " bytes")))
+        }
     } else {
         if len(partA) < keylen { return Err(proto(&("AUTH_SESSKEY of " + len(partA).toStr() + " bytes"))) }
         sessKey = hexUpper(&client)[0..64].clone()
@@ -3268,8 +3311,10 @@ fn (s: mut &Session) login(cfg: &Config, w: Where): Result[Unit, Error] {
     for p in r1.params { if p.key == "AUTH_VFR_DATA" { vtype = p.flags } }
 
     // Phase two: the session key and the encrypted password.
-    let v = try verifier(vtype, &r1.params, &cfg.password, &(try random(if len(param(&r1.params, "AUTH_SESSKEY")) == 96 { 48 } else { 32 })),
-                         &(try random(16)), &(try random(16)))
+    let skHexLen = len(param(&r1.params, "AUTH_SESSKEY"))
+    let partBLen = if skHexLen == 96 { 48 } else if skHexLen == 32 { 16 } else { 32 }
+    let v = try verifierFor(vtype, &r1.params, &cfg.user, &cfg.password, &(try random(partBLen)),
+                            &(try random(16)), &(try random(16)))
     let twelve = vtype == 0x4815
     var m2: []byte = []
     s.header(mut &m2, FN_AUTH_PHASE_TWO)
