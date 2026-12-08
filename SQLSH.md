@@ -1,13 +1,13 @@
 # sqlsh
 
-**An in-process SQL shell for Linux — `/proc`, filesystems, CSV/TSV, full SQL/JSON, streaming execution, and an interactive TUI in one ~1.6 MB executable.**
+**An in-process SQL shell for Linux — `/proc`, filesystems, CSV/TSV, full SQL/JSON, window functions & analytical SQL, streaming execution, and an interactive TUI in one ~1.7 MB executable.**
 
 `sqlsh` is a single-binary SQL shell written in [Lexell](README.md) for composing queries across Linux process state, directory trees, and structured or line-oriented files without `cat | grep | awk | sort | sed` text-parsing pipelines or a client-server daemon.
 
 * **In-process, no daemon.** Runs directly in your terminal with `cd`, `pwd`, `!cmd`, and sub-10 ms startup; queries execute in memory over typed values (`int`, `float`, `bool`, `text`, `NULL`).
 * **`FROM`-first and flexible `SELECT`.** Put `SELECT` at the start (classic SQL), in the middle (`FROM ... SELECT ... WHERE ...`), at the end (`FROM ... WHERE ... ORDER BY ... LIMIT ... SELECT ...`), or omit `SELECT` completely for `SELECT *`.
-* **Built-in Linux & file sources.** Query `/proc` (`processes`, `threads`, `open_files`, `env`, `meminfo`, `cpu_stat`, `loadavg`, `mounts`, `sockets`), `/etc` (`users`, `groups`), directory walks (`ls`, `files`), file contents (`lines`, `grep`, `read_text`, `read_csv`, `read_json`, `read_jsonl`), `exec(cmd)`, and `stdin()`.
-* **Composable SQL.** Supports `WITH` and `WITH RECURSIVE` CTEs, `LET` session tables, `INNER` / `LEFT` / `CROSS` joins, correlated lateral table functions (`JOIN open_files(p.pid)`), `GROUP BY` / `HAVING`, `DISTINCT`, `UNION [ALL]`, subqueries, and regex (`~`, `~*`).
+* **Built-in Linux & file sources.** Query `/proc` (`processes`, `threads`, `open_files`, `env`, `meminfo`, `cpu_stat`, `loadavg`, `mounts`, `sockets`), `/etc` (`users`, `groups`), `generate_series`, directory walks (`ls`, `files`), file contents (`lines`, `grep`, `read_text`, `read_csv`, `read_json`, `read_jsonl`), `exec(cmd)`, and `stdin()`.
+* **Composable analytical SQL.** Supports `WITH` / `WITH RECURSIVE` CTEs, `LET` session tables, `INNER` / `LEFT` / `CROSS` joins, correlated lateral functions (`JOIN open_files(p.pid)`), window functions (`OVER`, `WINDOW`, `QUALIFY`), `FILTER (WHERE ...)`, `GROUP BY ALL` / `ROLLUP` / `CUBE` / `GROUPING SETS` / `GROUPING()`, `DISTINCT ON (...)`, `UNION` / `INTERSECT` / `EXCEPT [ALL]`, subqueries (`IN`, `EXISTS`, scalar), and regex (`~`, `~*`).
 
 ---
 
@@ -122,6 +122,7 @@ Unqualified aliases (`processes`, `ls`, `files`, `grep`, `lines`, `sockets`, `me
 | `sys.groups` (`groups`) | `name, gid, members` | `/etc/group` |
 | `sys.env` (`env`) | `name, value` | Current shell environment |
 | `sys.tables` (`tables`) | `schema_name, table_name, kind, columns, description` | Built-in catalog |
+| `sys.generate_series(start, stop [, step])` (`generate_series`) | `value` | Streaming integer series (lazy on `LIMIT`) |
 
 ### Filesystem, file contents, and shell bridges
 
@@ -189,6 +190,33 @@ WHERE f.ext = 'json'
 SELECT f.name AS file,
        JSON_VALUE(r.content, '$.customer.name') AS customer,
        r.content::jsonb -> 'customer' ->> 'tier' AS tier;
+```
+
+### Window functions, `QUALIFY`, `ROLLUP`/`CUBE`, and set operations
+
+* **Window functions (`sqlsh_window`):** `row_number()`, `rank()`, `dense_rank()`, `percent_rank()`, `cume_dist()`, `ntile(n)`, `lag(x [, offset [, default]])`, `lead(...)`, `first_value(x)`, `last_value(x)`, `nth_value(x, n)` (all supporting `IGNORE NULLS` / `RESPECT NULLS`), plus framed aggregates (`count`, `sum`, `avg`, `min`, `max`, `string_agg`, `json_agg`, `json_object_agg` with `FILTER (WHERE ...)`).
+* **Frames & named windows:** `OVER ([w] [PARTITION BY ...] [ORDER BY ...] [ROWS | RANGE | GROUPS BETWEEN ... AND ...] [EXCLUDE CURRENT ROW | GROUP | TIES | NO OTHERS])` and `WINDOW w AS (...)`.
+* **`QUALIFY <cond>`:** Filter rows directly on window results (works on both row-level and grouped queries, including `SELECT` aliases).
+* **Grouping extensions & filters:** `FILTER (WHERE ...)` on aggregates, `GROUP BY ALL`, `GROUP BY ROLLUP(...)`, `CUBE(...)`, `GROUPING SETS(...)`, and `GROUPING(col, ...)` bitmasks.
+* **Set operations & `DISTINCT ON`:** `SELECT DISTINCT ON (expr, ...)` and `UNION` / `INTERSECT` / `EXCEPT [ALL]` (`INTERSECT` binds tighter than `UNION` / `EXCEPT`).
+
+```sql
+-- Top 2 memory-hungriest processes per user without needing a subquery or CTE
+FROM processes
+SELECT user, pid, comm, human_bytes(rss_bytes) AS rss,
+       row_number() OVER (PARTITION BY user ORDER BY rss_bytes DESC) AS rnk
+QUALIFY rnk <= 2
+ORDER BY user, rnk;
+
+-- Directory breakdown with subtotals, grand total, and FILTER counts
+FROM files('lexell/cmd')
+GROUP BY ROLLUP(kind, ext)
+SELECT kind, ext,
+       count(*) AS entries,
+       count(*) FILTER (WHERE size > kb(32)) AS over_32k,
+       human_bytes(sum(size)) AS total_size,
+       GROUPING(kind, ext) AS gmask
+ORDER BY gmask, kind, total_size DESC;
 ```
 
 ### Scalar and aggregate functions

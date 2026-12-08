@@ -610,6 +610,10 @@ fn main() {{
     check(r12.insertText == "JSON_TABLE(", "FROM JSON_TAB -> " + r12.insertText)
     let r13 = sqlsh_complete.completeInput("\\\\tu", 3, &vars)
     check(r13.insertText == "\\\\tui", "\\\\tu -> " + r13.insertText)
+    let r14 = sqlsh_complete.completeInput("SELECT row_num", 14, &vars)
+    check(r14.insertText == "row_number(", "row_num -> " + r14.insertText)
+    let r15 = sqlsh_complete.completeInput("FROM generate_s", 15, &vars)
+    check(r15.insertText == "generate_series(", "FROM generate_s -> " + r15.insertText)
 
     println("complete_ok")
 }}
@@ -772,6 +776,204 @@ fn main() {{
         finally:
             if os.path.exists(tui_test):
                 os.remove(tui_test)
+
+        # 12. Analytical SQL features (Windows, WINDOW, QUALIFY, FILTER, ROLLUP/CUBE/GROUPING SETS, GROUP BY ALL, DISTINCT ON, INTERSECT/EXCEPT, generate_series)
+        # 12a. Streaming generate_series (huge range stops early, plus descending step)
+        r_gs = run_json(exe, "FROM generate_series(1, 1000000000) OFFSET 2 LIMIT 3 SELECT value")
+        assert r_gs == [{"value": 3}, {"value": 4}, {"value": 5}], r_gs
+        r_gs_desc = run_json(exe, "FROM generate_series(5, 1, -2) SELECT value")
+        assert r_gs_desc == [{"value": 5}, {"value": 3}, {"value": 1}], r_gs_desc
+
+        # 12b. Window functions + named WINDOW + frames + FILTER + QUALIFY
+        r_win = run_json(
+            exe,
+            f"""
+            FROM read_csv('{csv_path}')
+            WINDOW w AS (PARTITION BY dept ORDER BY salary::int DESC)
+            SELECT
+                dept,
+                name,
+                salary::int AS sal,
+                row_number() OVER w AS rn,
+                rank() OVER w AS rnk,
+                dense_rank() OVER w AS drnk,
+                sum(salary::int) OVER (w ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_sal,
+                count(*) FILTER (WHERE salary::int >= 120) OVER (PARTITION BY dept) AS high_cnt,
+                lag(name, 1, '-') OVER w AS prev_name,
+                first_value(name) OVER w AS top_name
+            ORDER BY dept, rn
+            """,
+        )
+        assert r_win == [
+            {"dept": "eng", "name": "Carol", "sal": 150, "rn": 1, "rnk": 1, "drnk": 1, "running_sal": 150, "high_cnt": 2, "prev_name": "-", "top_name": "Carol"},
+            {"dept": "eng", "name": "Alice", "sal": 120, "rn": 2, "rnk": 2, "drnk": 2, "running_sal": 270, "high_cnt": 2, "prev_name": "Carol", "top_name": "Carol"},
+            {"dept": "sales", "name": "Bob", "sal": 90, "rn": 1, "rnk": 1, "drnk": 1, "running_sal": 90, "high_cnt": 0, "prev_name": "-", "top_name": "Bob"},
+        ], r_win
+
+        # 12c. QUALIFY on row-level and grouped windows + RANGE numeric offset + IGNORE NULLS + EXCLUDE
+        r_qual = run_json(
+            exe,
+            f"""
+            FROM read_csv('{csv_path}')
+            SELECT dept, name, salary::int AS sal,
+                   row_number() OVER (PARTITION BY dept ORDER BY salary::int DESC) AS rn
+            QUALIFY rn = 1
+            ORDER BY dept
+            """,
+        )
+        assert r_qual == [
+            {"dept": "eng", "name": "Carol", "sal": 150, "rn": 1},
+            {"dept": "sales", "name": "Bob", "sal": 90, "rn": 1},
+        ], r_qual
+
+        r_grp_qual = run_json(
+            exe,
+            f"""
+            FROM read_csv('{csv_path}')
+            GROUP BY dept
+            SELECT dept, sum(salary::int) AS tot,
+                   rank() OVER (ORDER BY sum(salary::int) DESC) AS dr
+            QUALIFY dr = 1
+            """,
+        )
+        assert r_grp_qual == [{"dept": "eng", "tot": 270, "dr": 1}], r_grp_qual
+
+        r_wadv = run_json(
+            exe,
+            """
+            WITH pts AS (
+                SELECT 1 AS k, 10 AS v UNION ALL
+                SELECT 2 AS k, NULL AS v UNION ALL
+                SELECT 3 AS k, 30 AS v UNION ALL
+                SELECT 4 AS k, 30 AS v
+            )
+            SELECT
+                k,
+                lag(v) IGNORE NULLS OVER (ORDER BY k) AS lag_nn,
+                sum(v) OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS nbr_sum,
+                ntile(2) OVER (ORDER BY k) AS bucket
+            FROM pts
+            ORDER BY k
+            """,
+        )
+        assert r_wadv == [
+            {"k": 1, "lag_nn": None, "nbr_sum": None, "bucket": 1},
+            {"k": 2, "lag_nn": 10, "nbr_sum": 40, "bucket": 1},
+            {"k": 3, "lag_nn": 10, "nbr_sum": 30, "bucket": 2},
+            {"k": 4, "lag_nn": 30, "nbr_sum": 30, "bucket": 2},
+        ], r_wadv
+
+        # 12d. FILTER (WHERE ...), GROUP BY ALL, ROLLUP, CUBE, GROUPING SETS, GROUPING()
+        r_flt = run_json(
+            exe,
+            f"""
+            FROM read_csv('{csv_path}')
+            SELECT
+                count(*) FILTER (WHERE dept = 'eng') AS eng_n,
+                sum(salary::int) FILTER (WHERE dept = 'sales') AS sales_sal,
+                count(*) AS total_n
+            """,
+        )
+        assert r_flt == [{"eng_n": 2, "sales_sal": 90, "total_n": 3}], r_flt
+
+        r_gall = run_json(
+            exe,
+            f"""
+            FROM read_csv('{csv_path}')
+            SELECT dept, count(*) AS n, sum(salary::int) AS tot
+            GROUP BY ALL
+            ORDER BY dept
+            """,
+        )
+        assert r_gall == [
+            {"dept": "eng", "n": 2, "tot": 270},
+            {"dept": "sales", "n": 1, "tot": 90},
+        ], r_gall
+
+        r_roll = run_json(
+            exe,
+            f"""
+            FROM read_csv('{csv_path}')
+            GROUP BY ROLLUP(dept, name)
+            SELECT dept, name, sum(salary::int) AS tot, GROUPING(dept, name) AS gmask
+            ORDER BY gmask, dept, name
+            """,
+        )
+        assert r_roll == [
+            {"dept": "eng", "name": "Alice", "tot": 120, "gmask": 0},
+            {"dept": "eng", "name": "Carol", "tot": 150, "gmask": 0},
+            {"dept": "sales", "name": "Bob", "tot": 90, "gmask": 0},
+            {"dept": "eng", "name": None, "tot": 270, "gmask": 1},
+            {"dept": "sales", "name": None, "tot": 90, "gmask": 1},
+            {"dept": None, "name": None, "tot": 360, "gmask": 3},
+        ], r_roll
+
+        r_cube = run_json(
+            exe,
+            """
+            WITH t AS (
+                SELECT 'a' AS x, 1 AS y UNION ALL SELECT 'b' AS x, 2 AS y
+            )
+            FROM t
+            GROUP BY CUBE(x, y)
+            SELECT x, y, count(*) AS n, GROUPING(x, y) AS g
+            ORDER BY g, x, y
+            """,
+        )
+        assert len(r_cube) == 7 and r_cube[-1] == {"x": None, "y": None, "n": 2, "g": 3}, r_cube
+
+        # 12e. DISTINCT ON
+        r_don = run_json(
+            exe,
+            f"""
+            FROM read_csv('{csv_path}')
+            ORDER BY dept, salary::int DESC
+            SELECT DISTINCT ON (dept) dept, name, salary::int AS sal
+            """,
+        )
+        assert r_don == [
+            {"dept": "eng", "name": "Carol", "sal": 150},
+            {"dept": "sales", "name": "Bob", "sal": 90},
+        ], r_don
+
+        # 12f. INTERSECT [ALL], EXCEPT [ALL], and set-op precedence (INTERSECT tighter than UNION)
+        r_set = run_json(
+            exe,
+            """
+            SELECT 1 AS n UNION ALL SELECT 1 AS n UNION ALL SELECT 2 AS n
+            EXCEPT ALL
+            SELECT 1 AS n
+            ORDER BY n
+            """,
+        )
+        assert r_set == [{"n": 1}, {"n": 2}], r_set
+
+        r_int_prec = run_json(
+            exe,
+            """
+            SELECT 10 AS n
+            UNION
+            SELECT 20 AS n
+            INTERSECT
+            SELECT 30 AS n
+            ORDER BY n
+            """,
+        )
+        # 10 UNION (20 INTERSECT 30) == {10}
+        assert r_int_prec == [{"n": 10}], r_int_prec
+
+        r_int_all = run_json(
+            exe,
+            """
+            WITH a AS (SELECT 1 AS n UNION ALL SELECT 1 AS n UNION ALL SELECT 2 AS n),
+                 b AS (SELECT 1 AS n UNION ALL SELECT 1 AS n)
+            FROM a
+            INTERSECT ALL
+            FROM b
+            ORDER BY n
+            """,
+        )
+        assert r_int_all == [{"n": 1}, {"n": 1}], r_int_all
 
     print("sqlsh_gate: all tests passed (with LXL_CHECK=1)")
     return 0

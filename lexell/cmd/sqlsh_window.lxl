@@ -1,0 +1,681 @@
+// sqlsh_window: SQL window function & frame evaluator for sqlsh.
+//
+// Evaluates ranking functions (row_number, rank, dense_rank, percent_rank,
+// cume_dist, ntile), value functions (lag, lead, first_value, last_value,
+// nth_value with RESPECT/IGNORE NULLS), and framed aggregates (count, sum, avg,
+// min, max, string_agg, json_agg, json_object_agg with FILTER) over full
+// PARTITION BY, ORDER BY, and ROWS/RANGE/GROUPS frames with EXCLUDE clauses.
+
+import "collections"
+import "json"
+import "strings"
+import "./sqlsh_ast"
+import "./sqlsh_json"
+
+type Val = sqlsh_ast.Val
+type OrderItem = sqlsh_ast.OrderItem
+type FrameMode = sqlsh_ast.FrameMode
+type FrameBoundKind = sqlsh_ast.FrameBoundKind
+type FrameExclude = sqlsh_ast.FrameExclude
+type WindowSpec = sqlsh_ast.WindowSpec
+
+pub type WinRowInput = record {
+    pub partKeys: []Val
+    pub ordKeys: []Val
+    pub args: []Val
+    pub filterPass: bool
+    pub startOff: Option[Val]
+    pub endOff: Option[Val]
+}
+
+fn cmpKeyVals(a: &Val, b: &Val, desc: bool, nullsFirstOpt: Option[bool]): int {
+    let nf = match nullsFirstOpt {
+        Some(v) { v }
+        None { desc }
+    }
+    let c = a.sortCmp(b, nf)
+    return if desc { -c } else { c }
+}
+
+fn cmpRowMeta(
+    aIdx: int,
+    bIdx: int,
+    rows: &[]WinRowInput,
+    orderBy: &[]OrderItem
+): int {
+    let ra = &rows[aIdx]
+    let rb = &rows[bIdx]
+    // Partition keys first (ascending, nulls first deterministic)
+    for i in 0..len(ra.partKeys) {
+        let c = ra.partKeys[i].sortCmp(&rb.partKeys[i], true)
+        if c != 0 { return c }
+    }
+    // Order keys second
+    for i in 0..len(orderBy) {
+        let oi = &orderBy[i]
+        let c = cmpKeyVals(&ra.ordKeys[i], &rb.ordKeys[i], oi.desc, oi.nullsFirst)
+        if c != 0 { return c }
+    }
+    // Stable tie-breaker on original row index
+    return if aIdx < bIdx { -1 } else if aIdx > bIdx { 1 } else { 0 }
+}
+
+fn samePartition(a: &WinRowInput, b: &WinRowInput): bool {
+    if len(a.partKeys) != len(b.partKeys) { return false }
+    for i in 0..len(a.partKeys) {
+        if a.partKeys[i].sortCmp(&b.partKeys[i], true) != 0 { return false }
+    }
+    return true
+}
+
+fn samePeers(a: &WinRowInput, b: &WinRowInput, orderBy: &[]OrderItem): bool {
+    for i in 0..len(orderBy) {
+        let oi = &orderBy[i]
+        if cmpKeyVals(&a.ordKeys[i], &rbOrdKey(b, i), oi.desc, oi.nullsFirst) != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+fn rbOrdKey(r: &WinRowInput, i: int): Val {
+    if i < len(r.ordKeys) { return r.ordKeys[i].clone() }
+    return Val.Null
+}
+
+fn sortWinOrder(rows: &[]WinRowInput, orderBy: &[]OrderItem): []int {
+    let n = len(rows)
+    var idx: []int = []
+    for i in 0..n { append(mut &idx, i) }
+    if n <= 1 { return idx }
+    var width = 1
+    while width < n {
+        var i = 0
+        while i < n {
+            let mid = min(i + width, n)
+            let hi = min(i + 2 * width, n)
+            if mid < hi {
+                var merged: []int = []
+                var l = i
+                var r = mid
+                while l < mid && r < hi {
+                    if cmpRowMeta(idx[l], idx[r], rows, orderBy) <= 0 {
+                        append(mut &merged, idx[l])
+                        l += 1
+                    } else {
+                        append(mut &merged, idx[r])
+                        r += 1
+                    }
+                }
+                while l < mid { append(mut &merged, idx[l]); l += 1 }
+                while r < hi { append(mut &merged, idx[r]); r += 1 }
+                for k in 0..len(merged) { idx[i + k] = merged[k] }
+            }
+            i += 2 * width
+        }
+        width = width * 2
+    }
+    return idx
+}
+
+type RangeSpan = value record {
+    lo: int
+    hi: int
+}
+
+fn boundOffsetInt(offOpt: &Option[Val]): Result[int, str] {
+    match offOpt {
+        None { return Ok(0) }
+        Some(v) {
+            if v.isNull() { return Err("window frame offset cannot be NULL") }
+            match v.asInt() {
+                Some(n) {
+                    if n < 0 { return Err("window frame offset cannot be negative") }
+                    return Ok(n)
+                }
+                None { return Err("window frame offset must be numeric") }
+            }
+        }
+    }
+}
+
+fn boundOffsetFloat(offOpt: &Option[Val]): Result[float, str] {
+    match offOpt {
+        None { return Ok(0.0f) }
+        Some(v) {
+            if v.isNull() { return Err("window frame offset cannot be NULL") }
+            match v.asFloat() {
+                Some(f) {
+                    if f < 0.0f { return Err("window frame offset cannot be negative") }
+                    return Ok(f)
+                }
+                None { return Err("window frame offset must be numeric") }
+            }
+        }
+    }
+}
+
+fn frameRangeForPos(
+    pos: int,
+    partStart: int,
+    partEnd: int,
+    spec: &WindowSpec,
+    ordIdx: &[]int,
+    rows: &[]WinRowInput,
+    peerStarts: &[]int,
+    peerEnds: &[]int,
+    groupIds: &[]int,
+    grpStarts: &[]int,
+    grpEnds: &[]int
+): Result[RangeSpan, str] {
+    var mode = spec.frameMode
+    var sb = spec.frameStart.kind
+    var eb = spec.frameEnd.kind
+    let curIn = &rows[ordIdx[pos]]
+    var startOff = &curIn.startOff
+    var endOff = &curIn.endOff
+
+    if !spec.hasFrame {
+        if len(spec.orderBy) > 0 {
+            mode = FrameMode.Range
+            sb = FrameBoundKind.UnboundedPrec
+            eb = FrameBoundKind.CurrentRow
+        } else {
+            mode = FrameMode.Rows
+            sb = FrameBoundKind.UnboundedPrec
+            eb = FrameBoundKind.UnboundedFoll
+        }
+    }
+
+    if mode == FrameMode.Rows {
+        let lo = match sb {
+            FrameBoundKind.UnboundedPrec { partStart }
+            FrameBoundKind.UnboundedFoll { partEnd + 1 }
+            FrameBoundKind.CurrentRow { pos }
+            FrameBoundKind.Prec { pos - try boundOffsetInt(startOff) }
+            FrameBoundKind.Foll { pos + try boundOffsetInt(startOff) }
+        }
+        let hi = match eb {
+            FrameBoundKind.UnboundedPrec { partStart - 1 }
+            FrameBoundKind.UnboundedFoll { partEnd }
+            FrameBoundKind.CurrentRow { pos }
+            FrameBoundKind.Prec { pos - try boundOffsetInt(endOff) }
+            FrameBoundKind.Foll { pos + try boundOffsetInt(endOff) }
+        }
+        let clo = if lo < partStart { partStart } else { lo }
+        let chi = if hi > partEnd { partEnd } else { hi }
+        return Ok(RangeSpan{lo: clo, hi: chi})
+    }
+
+    if mode == FrameMode.Groups {
+        let curG = groupIds[pos]
+        let minG = groupIds[partStart]
+        let maxG = groupIds[partEnd]
+        let gLo = match sb {
+            FrameBoundKind.UnboundedPrec { minG }
+            FrameBoundKind.UnboundedFoll { maxG + 1 }
+            FrameBoundKind.CurrentRow { curG }
+            FrameBoundKind.Prec { curG - try boundOffsetInt(startOff) }
+            FrameBoundKind.Foll { curG + try boundOffsetInt(startOff) }
+        }
+        let gHi = match eb {
+            FrameBoundKind.UnboundedPrec { minG - 1 }
+            FrameBoundKind.UnboundedFoll { maxG }
+            FrameBoundKind.CurrentRow { curG }
+            FrameBoundKind.Prec { curG - try boundOffsetInt(endOff) }
+            FrameBoundKind.Foll { curG + try boundOffsetInt(endOff) }
+        }
+        if gHi < gLo || gLo > maxG || gHi < minG {
+            return Ok(RangeSpan{lo: partStart, hi: partStart - 1})
+        }
+        let cgLo = max(minG, gLo)
+        let cgHi = min(maxG, gHi)
+        return Ok(RangeSpan{lo: grpStarts[cgLo], hi: grpEnds[cgHi]})
+    }
+
+    // FrameMode.Range
+    let hasNumericOffset = (sb == FrameBoundKind.Prec || sb == FrameBoundKind.Foll ||
+                            eb == FrameBoundKind.Prec || eb == FrameBoundKind.Foll)
+    if !hasNumericOffset || len(spec.orderBy) == 0 {
+        let lo = match sb {
+            FrameBoundKind.UnboundedPrec { partStart }
+            FrameBoundKind.UnboundedFoll { partEnd + 1 }
+            else { peerStarts[pos] }
+        }
+        let hi = match eb {
+            FrameBoundKind.UnboundedPrec { partStart - 1 }
+            FrameBoundKind.UnboundedFoll { partEnd }
+            else { peerEnds[pos] }
+        }
+        return Ok(RangeSpan{lo: lo, hi: hi})
+    }
+
+    if len(spec.orderBy) != 1 {
+        return Err("RANGE with offset requires a single ORDER BY expression")
+    }
+    let desc = spec.orderBy[0].desc
+    let curVal = &curIn.ordKeys[0]
+    if curVal.isNull() {
+        let lo = if sb == FrameBoundKind.UnboundedPrec { partStart } else if sb == FrameBoundKind.UnboundedFoll { partEnd + 1 } else { peerStarts[pos] }
+        let hi = if eb == FrameBoundKind.UnboundedPrec { partStart - 1 } else if eb == FrameBoundKind.UnboundedFoll { partEnd } else { peerEnds[pos] }
+        return Ok(RangeSpan{lo: lo, hi: hi})
+    }
+    let curF = match curVal.asFloat() {
+        Some(f) { f }
+        None { return Err("RANGE with offset requires numeric ORDER BY expression") }
+    }
+    var minK = 0.0f
+    var maxK = 0.0f
+    var minUnb = true
+    var maxUnb = true
+    var emptyRange = false
+    match sb {
+        FrameBoundKind.UnboundedPrec {}
+        FrameBoundKind.UnboundedFoll { emptyRange = true }
+        FrameBoundKind.CurrentRow {
+            if desc { maxUnb = false; maxK = curF } else { minUnb = false; minK = curF }
+        }
+        FrameBoundKind.Prec {
+            let d = try boundOffsetFloat(startOff)
+            if desc { maxUnb = false; maxK = curF + d } else { minUnb = false; minK = curF - d }
+        }
+        FrameBoundKind.Foll {
+            let d = try boundOffsetFloat(startOff)
+            if desc { maxUnb = false; maxK = curF - d } else { minUnb = false; minK = curF + d }
+        }
+    }
+    match eb {
+        FrameBoundKind.UnboundedFoll {}
+        FrameBoundKind.UnboundedPrec { emptyRange = true }
+        FrameBoundKind.CurrentRow {
+            if desc { minUnb = false; minK = curF } else { maxUnb = false; maxK = curF }
+        }
+        FrameBoundKind.Prec {
+            let d = try boundOffsetFloat(endOff)
+            if desc { minUnb = false; minK = curF + d } else { maxUnb = false; maxK = curF - d }
+        }
+        FrameBoundKind.Foll {
+            let d = try boundOffsetFloat(endOff)
+            if desc { minUnb = false; minK = curF - d } else { maxUnb = false; maxK = curF + d }
+        }
+    }
+    if emptyRange {
+        return Ok(RangeSpan{lo: partStart, hi: partStart - 1})
+    }
+    var lo = partEnd + 1
+    var hi = partStart - 1
+    for j in partStart..partEnd + 1 {
+        let kv = &rows[ordIdx[j]].ordKeys[0]
+        if kv.isNull() { continue }
+        match kv.asFloat() {
+            Some(jf) {
+                if (minUnb || jf >= minK) && (maxUnb || jf <= maxK) {
+                    if j < lo { lo = j }
+                    if j > hi { hi = j }
+                }
+            }
+            None {}
+        }
+    }
+    if lo > hi { return Ok(RangeSpan{lo: partStart, hi: partStart - 1}) }
+    return Ok(RangeSpan{lo: lo, hi: hi})
+}
+
+fn isExcluded(pos: int, j: int, spec: &WindowSpec, peerStarts: &[]int, peerEnds: &[]int): bool {
+    match spec.frameExclude {
+        FrameExclude.NoOthers { return false }
+        FrameExclude.CurrentRow { return j == pos }
+        FrameExclude.Group { return j >= peerStarts[pos] && j <= peerEnds[pos] }
+        FrameExclude.Ties { return j >= peerStarts[pos] && j <= peerEnds[pos] && j != pos }
+    }
+}
+
+fn evalAggOverFrame(
+    fnName: &str,
+    distinct: bool,
+    star: bool,
+    pos: int,
+    span: RangeSpan,
+    spec: &WindowSpec,
+    ordIdx: &[]int,
+    rows: &[]WinRowInput,
+    peerStarts: &[]int,
+    peerEnds: &[]int
+): Result[Val, str] {
+    var vals: []Val = []
+    var ks: []Val = []
+    var seen = newFastMap[str, bool]()
+
+    for j in span.lo..span.hi + 1 {
+        if isExcluded(pos, j, spec, peerStarts, peerEnds) { continue }
+        let rin = &rows[ordIdx[j]]
+        if !rin.filterPass { continue }
+        if star {
+            append(mut &vals, Val.Int(1))
+            continue
+        }
+        if len(rin.args) == 0 { continue }
+        if fnName == "json_object_agg" || fnName == "jsonb_object_agg" {
+            if len(rin.args) < 2 { return Err(fnName + " requires 2 arguments") }
+            append(mut &ks, rin.args[0].clone())
+            append(mut &vals, rin.args[1].clone())
+            continue
+        }
+        let v = &rin.args[0]
+        if distinct {
+            let k = v.keyStr()
+            if seen.has(&k) { continue }
+            seen.put(k, true)
+        }
+        append(mut &vals, v.clone())
+    }
+
+    if fnName == "count" {
+        if star { return Ok(Val.Int(len(vals))) }
+        var cnt = 0
+        for v in vals {
+            if !v.isNull() { cnt += 1 }
+        }
+        return Ok(Val.Int(cnt))
+    }
+    if fnName == "sum" {
+        var any = false
+        var allInt = true
+        var isum = 0
+        var fsum = 0.0f
+        for v in vals {
+            if v.isNull() { continue }
+            any = true
+            match v {
+                Val.Int(n) { isum += n; fsum += float(n) }
+                Val.Float(f) { allInt = false; fsum += f }
+                else {
+                    match v.asFloat() {
+                        Some(f) { allInt = false; fsum += f }
+                        None { return Err("sum() expects numeric value") }
+                    }
+                }
+            }
+        }
+        if !any { return Ok(Val.Null) }
+        return Ok(if allInt { Val.Int(isum) } else { Val.Float(fsum) })
+    }
+    if fnName == "avg" {
+        var cnt = 0
+        var sum = 0.0f
+        for v in vals {
+            if v.isNull() { continue }
+            match v.asFloat() {
+                Some(f) { sum += f; cnt += 1 }
+                None { return Err("avg() expects numeric value") }
+            }
+        }
+        if cnt == 0 { return Ok(Val.Null) }
+        return Ok(Val.Float(sum / float(cnt)))
+    }
+    if fnName == "min" || fnName == "max" {
+        let wantMax = fnName == "max"
+        var best = Val.Null
+        var have = false
+        for v in vals {
+            if v.isNull() { continue }
+            if !have { best = v.clone(); have = true }
+            else {
+                let c = v.cmpNonNull(&best)
+                if (wantMax && c > 0) || (!wantMax && c < 0) {
+                    best = v.clone()
+                }
+            }
+        }
+        return Ok(best)
+    }
+    if fnName == "string_agg" || fnName == "group_concat" {
+        var sep = ","
+        for j in span.lo..span.hi + 1 {
+            if isExcluded(pos, j, spec, peerStarts, peerEnds) { continue }
+            let rin = &rows[ordIdx[j]]
+            if rin.filterPass && len(rin.args) >= 2 && !rin.args[1].isNull() {
+                sep = rin.args[1].asText()
+                break
+            }
+        }
+        var parts: []str = []
+        for v in vals {
+            if !v.isNull() { append(mut &parts, v.asText()) }
+        }
+        if len(parts) == 0 { return Ok(Val.Null) }
+        return Ok(Val.Text(strings.join(&parts, &sep)))
+    }
+    if fnName == "json_agg" || fnName == "jsonb_agg" {
+        if len(vals) == 0 { return Ok(Val.Null) }
+        return Ok(sqlsh_json.jsonAgg(&vals))
+    }
+    if fnName == "json_object_agg" || fnName == "jsonb_object_agg" {
+        if len(ks) == 0 { return Ok(Val.Null) }
+        return sqlsh_json.jsonObjectAgg(&ks, &vals)
+    }
+    return Err("unsupported window function: " + fnName)
+}
+
+pub fn evalWindowColumn(
+    fnName: &str,
+    distinct: bool,
+    star: bool,
+    spec: &WindowSpec,
+    rows: &[]WinRowInput
+): Result[[]Val, str] {
+    let n = len(rows)
+    if n == 0 { return Ok([]) }
+    let ordIdx = sortWinOrder(rows, &spec.orderBy)
+
+    // Precompute partition bounds, peer bounds, and peer group IDs in sorted order
+    var partStarts = array(n, 0)
+    var partEnds = array(n, n - 1)
+    var peerStarts = array(n, 0)
+    var peerEnds = array(n, n - 1)
+    var groupIds = array(n, 0)
+    var grpStarts: []int = []
+    var grpEnds: []int = []
+
+    var ps = 0
+    while ps < n {
+        var pe = ps
+        while pe + 1 < n && samePartition(&rows[ordIdx[ps]], &rows[ordIdx[pe + 1]]) {
+            pe += 1
+        }
+        for i in ps..pe + 1 {
+            partStarts[i] = ps
+            partEnds[i] = pe
+        }
+        var qs = ps
+        while qs <= pe {
+            var qe = qs
+            while qe + 1 <= pe && samePeers(&rows[ordIdx[qs]], &rows[ordIdx[qe + 1]], &spec.orderBy) {
+                qe += 1
+            }
+            let gid = len(grpStarts)
+            append(mut &grpStarts, qs)
+            append(mut &grpEnds, qe)
+            for i in qs..qe + 1 {
+                peerStarts[i] = qs
+                peerEnds[i] = qe
+                groupIds[i] = gid
+            }
+            qs = qe + 1
+        }
+        ps = pe + 1
+    }
+
+    var out: []Val = []
+    for _i in 0..n { append(mut &out, Val.Null) }
+
+    var curPartStart = -1
+    var denseRank = 0
+
+    for pos in 0..n {
+        let orig = ordIdx[pos]
+        let pLo = partStarts[pos]
+        let pHi = partEnds[pos]
+        let pLen = pHi - pLo + 1
+        if pLo != curPartStart {
+            curPartStart = pLo
+            denseRank = 0
+        }
+        if pos == peerStarts[pos] {
+            denseRank += 1
+        }
+        let rin = &rows[orig]
+
+        if fnName == "row_number" {
+            out[orig] = Val.Int(pos - pLo + 1)
+            continue
+        }
+        if fnName == "rank" {
+            out[orig] = Val.Int(peerStarts[pos] - pLo + 1)
+            continue
+        }
+        if fnName == "dense_rank" {
+            out[orig] = Val.Int(denseRank)
+            continue
+        }
+        if fnName == "percent_rank" {
+            if pLen <= 1 {
+                out[orig] = Val.Float(0.0f)
+            } else {
+                let r = peerStarts[pos] - pLo
+                out[orig] = Val.Float(float(r) / float(pLen - 1))
+            }
+            continue
+        }
+        if fnName == "cume_dist" {
+            let cnt = peerEnds[pos] - pLo + 1
+            out[orig] = Val.Float(float(cnt) / float(pLen))
+            continue
+        }
+        if fnName == "ntile" {
+            if len(rin.args) != 1 { return Err("ntile(n) requires 1 argument") }
+            if rin.args[0].isNull() {
+                out[orig] = Val.Null
+                continue
+            }
+            let nb = match rin.args[0].asInt() {
+                Some(b) { b }
+                None { return Err("ntile(n) expects an integer") }
+            }
+            if nb <= 0 { return Err("ntile(n) argument must be positive") }
+            let row0 = pos - pLo
+            let baseSz = pLen / nb
+            let rem = pLen % nb
+            let bucket = if row0 < rem * (baseSz + 1) {
+                row0 / (baseSz + 1) + 1
+            } else if baseSz > 0 {
+                rem + (row0 - rem * (baseSz + 1)) / baseSz + 1
+            } else {
+                row0 + 1
+            }
+            out[orig] = Val.Int(bucket)
+            continue
+        }
+        if fnName == "lag" || fnName == "lead" {
+            if len(rin.args) < 1 || len(rin.args) > 3 {
+                return Err(fnName + " expects 1 to 3 arguments")
+            }
+            var off = 1
+            if len(rin.args) >= 2 {
+                if rin.args[1].isNull() {
+                    out[orig] = Val.Null
+                    continue
+                }
+                off = match rin.args[1].asInt() {
+                    Some(v) { v }
+                    None { return Err(fnName + " offset must be an integer") }
+                }
+            }
+            let defVal = if len(rin.args) >= 3 { rin.args[2].clone() } else { Val.Null }
+            let dir = if fnName == "lag" { -1 } else { 1 }
+            let effDir = if off >= 0 { dir } else { -dir }
+            var stepsLeft = if off < 0 { -off } else { off }
+            var cursor = pos
+            var result = defVal
+            if stepsLeft == 0 {
+                if !(spec.ignoreNulls && (len(rin.args) == 0 || rin.args[0].isNull())) {
+                    result = if len(rin.args) > 0 { rin.args[0].clone() } else { Val.Null }
+                }
+            } else {
+                while stepsLeft > 0 {
+                    cursor += effDir
+                    if cursor < pLo || cursor > pHi { break }
+                    let cand = &rows[ordIdx[cursor]]
+                    let cv = if len(cand.args) > 0 { cand.args[0].clone() } else { Val.Null }
+                    if spec.ignoreNulls && cv.isNull() { continue }
+                    stepsLeft -= 1
+                    if stepsLeft == 0 {
+                        result = cv
+                    }
+                }
+            }
+            out[orig] = result
+            continue
+        }
+        if fnName == "first_value" || fnName == "last_value" || fnName == "nth_value" {
+            let needArgs = if fnName == "nth_value" { 2 } else { 1 }
+            if len(rin.args) < needArgs { return Err(fnName + " missing required argument") }
+            var nth = 1
+            if fnName == "nth_value" {
+                if rin.args[1].isNull() {
+                    out[orig] = Val.Null
+                    continue
+                }
+                nth = match rin.args[1].asInt() {
+                    Some(v) { v }
+                    None { return Err("nth_value(x, n) requires integer n") }
+                }
+                if nth <= 0 { return Err("nth_value(x, n) requires n >= 1") }
+            }
+            let span = try frameRangeForPos(
+                pos, pLo, pHi, spec, &ordIdx, rows,
+                &peerStarts, &peerEnds, &groupIds, &grpStarts, &grpEnds
+            )
+            var found = Val.Null
+            if fnName == "last_value" {
+                var j = span.hi
+                while j >= span.lo {
+                    if !isExcluded(pos, j, spec, &peerStarts, &peerEnds) {
+                        let cr = &rows[ordIdx[j]]
+                        let v = if len(cr.args) > 0 { cr.args[0].clone() } else { Val.Null }
+                        if !(spec.ignoreNulls && v.isNull()) {
+                            found = v
+                            break
+                        }
+                    }
+                    j -= 1
+                }
+            } else {
+                var seenCnt = 0
+                for j in span.lo..span.hi + 1 {
+                    if isExcluded(pos, j, spec, &peerStarts, &peerEnds) { continue }
+                    let cr = &rows[ordIdx[j]]
+                    let v = if len(cr.args) > 0 { cr.args[0].clone() } else { Val.Null }
+                    if spec.ignoreNulls && v.isNull() { continue }
+                    seenCnt += 1
+                    if seenCnt == nth {
+                        found = v
+                        break
+                    }
+                }
+            }
+            out[orig] = found
+            continue
+        }
+
+        // Framed aggregate window function
+        let span = try frameRangeForPos(
+            pos, pLo, pHi, spec, &ordIdx, rows,
+            &peerStarts, &peerEnds, &groupIds, &grpStarts, &grpEnds
+        )
+        out[orig] = try evalAggOverFrame(
+            fnName, distinct, star, pos, span, spec, &ordIdx, rows, &peerStarts, &peerEnds
+        )
+    }
+    return Ok(out)
+}

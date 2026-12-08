@@ -33,6 +33,12 @@ type SelectItem = sqlsh_ast.SelectItem
 type SourceSpec = sqlsh_ast.SourceSpec
 type FromItem = sqlsh_ast.FromItem
 type JoinKind = sqlsh_ast.JoinKind
+type FrameMode = sqlsh_ast.FrameMode
+type FrameBoundKind = sqlsh_ast.FrameBoundKind
+type FrameExclude = sqlsh_ast.FrameExclude
+type FrameBound = sqlsh_ast.FrameBound
+type WindowSpec = sqlsh_ast.WindowSpec
+type NamedWindow = sqlsh_ast.NamedWindow
 type JoinItem = sqlsh_ast.JoinItem
 type OrderItem = sqlsh_ast.OrderItem
 type QueryBlock = sqlsh_ast.QueryBlock
@@ -234,7 +240,7 @@ fn isReservedClauseOrOp(up: &str): bool {
            up == "END" || up == "EXISTS" || up == "NULL" || up == "TRUE" ||
            up == "FALSE" || up == "DISTINCT" || up == "ASC" || up == "DESC" ||
            up == "NULLS" || up == "FIRST" || up == "LAST" || up == "ALL" ||
-           up == "RECURSIVE" || up == "LET"
+           up == "RECURSIVE" || up == "LET" || up == "WINDOW" || up == "QUALIFY"
 }
 
 type Parser = record {
@@ -730,7 +736,28 @@ fn (p: mut &Parser) parsePrimary(): Result[Expr, str] {
                     }
                 }
                 try p.expectSym(")")
-                return Ok(Expr.Call{name: lo, args: args, distinct: distinct, star: star})
+                var ignoreNulls = false
+                if p.eatKw("IGNORE") {
+                    try p.expectKw("NULLS")
+                    ignoreNulls = true
+                } else if p.eatKw("RESPECT") {
+                    try p.expectKw("NULLS")
+                    ignoreNulls = false
+                }
+                var filterExpr: Option[Expr] = None
+                if p.eatKw("FILTER") {
+                    try p.expectSym("(")
+                    try p.expectKw("WHERE")
+                    filterExpr = Some(try p.parseExpr())
+                    try p.expectSym(")")
+                }
+                var over: Option[WindowSpec] = None
+                if p.eatKw("OVER") {
+                    over = Some(try p.parseWindowSpec(ignoreNulls))
+                } else if ignoreNulls {
+                    return Err("IGNORE/RESPECT NULLS requires OVER (...)")
+                }
+                return Ok(Expr.Call{name: lo, args: args, distinct: distinct, star: star, filterExpr: filterExpr, over: over})
             }
             if p.eatSym(".") {
                 if p.eatSym("*") {
@@ -1230,16 +1257,277 @@ fn (p: mut &Parser) parseOrderItems(): Result[[]OrderItem, str] {
     return Ok(items)
 }
 
+fn defaultWindowSpec(ignoreNulls: bool): WindowSpec {
+    return WindowSpec{
+        name: "",
+        partitionBy: [],
+        orderBy: [],
+        hasFrame: false,
+        frameMode: FrameMode.Range,
+        frameStart: FrameBound{kind: FrameBoundKind.UnboundedPrec, offset: None},
+        frameEnd: FrameBound{kind: FrameBoundKind.CurrentRow, offset: None},
+        frameExclude: FrameExclude.NoOthers,
+        ignoreNulls: ignoreNulls
+    }
+}
+
+fn (p: mut &Parser) parseFrameBound(): Result[FrameBound, str] {
+    if p.eatKw("UNBOUNDED") {
+        if p.eatKw("PRECEDING") {
+            return Ok(FrameBound{kind: FrameBoundKind.UnboundedPrec, offset: None})
+        }
+        if p.eatKw("FOLLOWING") {
+            return Ok(FrameBound{kind: FrameBoundKind.UnboundedFoll, offset: None})
+        }
+        return Err("expected PRECEDING or FOLLOWING after UNBOUNDED")
+    }
+    if p.eatKw("CURRENT") {
+        try p.expectKw("ROW")
+        return Ok(FrameBound{kind: FrameBoundKind.CurrentRow, offset: None})
+    }
+    let off = try p.parseExpr()
+    if p.eatKw("PRECEDING") {
+        return Ok(FrameBound{kind: FrameBoundKind.Prec, offset: Some(off)})
+    }
+    if p.eatKw("FOLLOWING") {
+        return Ok(FrameBound{kind: FrameBoundKind.Foll, offset: Some(off)})
+    }
+    return Err("expected PRECEDING or FOLLOWING in window frame bound")
+}
+
+fn (p: mut &Parser) parseWindowSpecBody(ignoreNulls: bool): Result[WindowSpec, str] {
+    var ws = defaultWindowSpec(ignoreNulls)
+    // Optional inherited named window reference inside OVER (w ...)
+    match p.peek().kind {
+        TokKind.Ident {
+            if !p.isKw("PARTITION") && !p.isKw("ORDER") && !p.isKw("ROWS") &&
+               !p.isKw("RANGE") && !p.isKw("GROUPS") {
+                ws.name = strings.toLowerAscii(&p.peek().text)
+                p.bump()
+            }
+        }
+        else {}
+    }
+    if p.eatKw("PARTITION") {
+        try p.expectKw("BY")
+        while true {
+            append(mut &ws.partitionBy, try p.parseExpr())
+            if !p.eatSym(",") { break }
+        }
+    }
+    if p.eatKw("ORDER") {
+        try p.expectKw("BY")
+        ws.orderBy = try p.parseOrderItems()
+    }
+    if p.isKw("ROWS") || p.isKw("RANGE") || p.isKw("GROUPS") {
+        ws.hasFrame = true
+        if p.eatKw("ROWS") { ws.frameMode = FrameMode.Rows }
+        else if p.eatKw("RANGE") { ws.frameMode = FrameMode.Range }
+        else { p.bump(); ws.frameMode = FrameMode.Groups }
+
+        if p.eatKw("BETWEEN") {
+            ws.frameStart = try p.parseFrameBound()
+            try p.expectKw("AND")
+            ws.frameEnd = try p.parseFrameBound()
+        } else {
+            ws.frameStart = try p.parseFrameBound()
+            ws.frameEnd = FrameBound{kind: FrameBoundKind.CurrentRow, offset: None}
+        }
+        if p.eatKw("EXCLUDE") {
+            if p.eatKw("CURRENT") {
+                try p.expectKw("ROW")
+                ws.frameExclude = FrameExclude.CurrentRow
+            } else if p.eatKw("GROUP") {
+                ws.frameExclude = FrameExclude.Group
+            } else if p.eatKw("TIES") {
+                ws.frameExclude = FrameExclude.Ties
+            } else if p.eatKw("NO") {
+                try p.expectKw("OTHERS")
+                ws.frameExclude = FrameExclude.NoOthers
+            } else {
+                return Err("expected CURRENT ROW, GROUP, TIES, or NO OTHERS after EXCLUDE")
+            }
+        }
+    }
+    return Ok(ws)
+}
+
+fn (p: mut &Parser) parseWindowSpec(ignoreNulls: bool): Result[WindowSpec, str] {
+    if p.eatSym("(") {
+        let ws = try p.parseWindowSpecBody(ignoreNulls)
+        try p.expectSym(")")
+        return Ok(ws)
+    }
+    let wname = try p.expectIdent()
+    var ws = defaultWindowSpec(ignoreNulls)
+    ws.name = strings.toLowerAscii(&wname)
+    return Ok(ws)
+}
+
+fn (p: mut &Parser) parseSelectDistinct(b: mut &QueryBlock): Result[Unit, str] {
+    b.hasSelect = true
+    b.distinct = p.eatKw("DISTINCT")
+    if b.distinct && p.eatKw("ON") {
+        try p.expectSym("(")
+        while true {
+            append(mut &b.distinctOn, try p.parseExpr())
+            if !p.eatSym(",") { break }
+        }
+        try p.expectSym(")")
+    }
+    b.selectItems = try p.parseSelectItems()
+    return Ok(Unit{})
+}
+
+fn appendGroupExpr(b: mut &QueryBlock, e: Expr): int {
+    append(mut &b.groupBy, e)
+    return len(b.groupBy) - 1
+}
+
+fn makeRollupSets(idxs: &[]int): [][]int {
+    var out: [][]int = []
+    var k = len(idxs)
+    while k >= 0 {
+        var s: []int = []
+        for i in 0..k { append(mut &s, idxs[i]) }
+        append(mut &out, s)
+        k -= 1
+    }
+    return out
+}
+
+fn makeCubeSets(idxs: &[]int): [][]int {
+    let n = len(idxs)
+    if n == 0 { return [[]] }
+    var out: [][]int = []
+    let total = 1 << n
+    var mask = total - 1
+    while mask >= 0 {
+        var s: []int = []
+        for i in 0..n {
+            if (mask & (1 << (n - 1 - i))) != 0 {
+                append(mut &s, idxs[i])
+            }
+        }
+        append(mut &out, s)
+        mask -= 1
+    }
+    return out
+}
+
+fn cartesianSets(a: &[][]int, b: &[][]int): [][]int {
+    var out: [][]int = []
+    for sa in a {
+        for sb in b {
+            var merged: []int = []
+            for x in sa { append(mut &merged, x) }
+            for x in sb { append(mut &merged, x) }
+            append(mut &out, merged)
+        }
+    }
+    return out
+}
+
+type GroupElRes = record {
+    sets: [][]int
+    usedSpecial: bool
+}
+
+fn appendIntSets(dst: mut &[][]int, src: &[][]int) {
+    for i in 0..len(src) {
+        var cs: []int = []
+        for x in src[i] { append(mut &cs, x) }
+        append(mut &dst, cs)
+    }
+}
+
+fn (p: mut &Parser) parseGroupElement(b: mut &QueryBlock): Result[GroupElRes, str] {
+    if p.eatKw("ROLLUP") {
+        try p.expectSym("(")
+        var idxs: []int = []
+        while true {
+            append(mut &idxs, appendGroupExpr(mut &b, try p.parseExpr()))
+            if !p.eatSym(",") { break }
+        }
+        try p.expectSym(")")
+        return Ok(GroupElRes{sets: makeRollupSets(&idxs), usedSpecial: true})
+    }
+    if p.eatKw("CUBE") {
+        try p.expectSym("(")
+        var idxs: []int = []
+        while true {
+            append(mut &idxs, appendGroupExpr(mut &b, try p.parseExpr()))
+            if !p.eatSym(",") { break }
+        }
+        try p.expectSym(")")
+        return Ok(GroupElRes{sets: makeCubeSets(&idxs), usedSpecial: true})
+    }
+    if p.isKw("GROUPING") && p.peekAt(1).upper == "SETS" {
+        p.bump()
+        p.bump()
+        try p.expectSym("(")
+        var sets: [][]int = []
+        while true {
+            if p.eatSym("(") {
+                if p.eatSym(")") {
+                    append(mut &sets, [])
+                } else {
+                    var sub: [][]int = [[]]
+                    while true {
+                        let part = try p.parseGroupElement(mut &b)
+                        sub = cartesianSets(&sub, &part.sets)
+                        if !p.eatSym(",") { break }
+                    }
+                    try p.expectSym(")")
+                    appendIntSets(mut &sets, &sub)
+                }
+            } else {
+                let part = try p.parseGroupElement(mut &b)
+                appendIntSets(mut &sets, &part.sets)
+            }
+            if !p.eatSym(",") { break }
+        }
+        try p.expectSym(")")
+        return Ok(GroupElRes{sets: sets, usedSpecial: true})
+    }
+    let idx = appendGroupExpr(mut &b, try p.parseExpr())
+    return Ok(GroupElRes{sets: [[idx]], usedSpecial: false})
+}
+
+fn (p: mut &Parser) parseGroupByClause(b: mut &QueryBlock): Result[Unit, str] {
+    if p.eatKw("ALL") {
+        b.groupAll = true
+        return Ok(Unit{})
+    }
+    var usedSets = false
+    var acc: [][]int = [[]]
+    while true {
+        let part = try p.parseGroupElement(mut &b)
+        if part.usedSpecial { usedSets = true }
+        acc = cartesianSets(&acc, &part.sets)
+        if !p.eatSym(",") { break }
+    }
+    if usedSets {
+        b.groupingSets = acc
+    }
+    return Ok(Unit{})
+}
+
 fn emptyBlock(): QueryBlock {
     return QueryBlock{
         distinct: false,
+        distinctOn: [],
         selectItems: [],
         hasSelect: false,
         fromItem: None,
         joins: [],
         whereExpr: None,
         groupBy: [],
+        groupAll: false,
+        groupingSets: [],
         havingExpr: None,
+        windows: [],
+        qualifyExpr: None,
         orderBy: [],
         limitExpr: None,
         offsetExpr: None
@@ -1250,6 +1538,8 @@ fn (p: mut &Parser) parseRemainingClauses(b: mut &QueryBlock, allowSelect: bool)
     var hasWhere = false
     var hasGroup = false
     var hasHaving = false
+    var hasWindow = false
+    var hasQualify = false
     var hasOrder = false
     var hasLimit = false
     var hasOffset = false
@@ -1260,9 +1550,7 @@ fn (p: mut &Parser) parseRemainingClauses(b: mut &QueryBlock, allowSelect: bool)
                 return Err("duplicate SELECT clause in query block")
             }
             p.bump()
-            b.hasSelect = true
-            b.distinct = p.eatKw("DISTINCT")
-            b.selectItems = try p.parseSelectItems()
+            try p.parseSelectDistinct(mut &b)
             continue
         }
         if p.eatKw("WHERE") {
@@ -1275,16 +1563,33 @@ fn (p: mut &Parser) parseRemainingClauses(b: mut &QueryBlock, allowSelect: bool)
             if hasGroup { return Err("duplicate GROUP BY clause") }
             try p.expectKw("BY")
             hasGroup = true
-            while true {
-                append(mut &b.groupBy, try p.parseExpr())
-                if !p.eatSym(",") { break }
-            }
+            try p.parseGroupByClause(mut &b)
             continue
         }
         if p.eatKw("HAVING") {
             if hasHaving { return Err("duplicate HAVING clause") }
             hasHaving = true
             b.havingExpr = Some(try p.parseExpr())
+            continue
+        }
+        if p.eatKw("WINDOW") {
+            if hasWindow { return Err("duplicate WINDOW clause") }
+            hasWindow = true
+            while true {
+                let wn = strings.toLowerAscii(&try p.expectIdent())
+                try p.expectKw("AS")
+                try p.expectSym("(")
+                let ws = try p.parseWindowSpecBody(false)
+                try p.expectSym(")")
+                append(mut &b.windows, NamedWindow{name: wn, spec: ws})
+                if !p.eatSym(",") { break }
+            }
+            continue
+        }
+        if p.eatKw("QUALIFY") {
+            if hasQualify { return Err("duplicate QUALIFY clause") }
+            hasQualify = true
+            b.qualifyExpr = Some(try p.parseExpr())
             continue
         }
         if p.eatKw("ORDER") {
@@ -1320,9 +1625,7 @@ fn (p: mut &Parser) parseQueryBlock(): Result[QueryBlock, str] {
         return Ok(b)
     }
     if p.eatKw("SELECT") {
-        b.hasSelect = true
-        b.distinct = p.eatKw("DISTINCT")
-        b.selectItems = try p.parseSelectItems()
+        try p.parseSelectDistinct(mut &b)
         if p.eatKw("FROM") {
             b.fromItem = Some(try p.parseFromItem())
             try p.parseJoins(mut &b.joins)
@@ -1366,13 +1669,18 @@ fn (p: mut &Parser) parseQuery(): Result[Query, str] {
     let ctes = try p.parseCtes()
     let head = try p.parseQueryBlock()
     var tail: []QueryTail = []
-    while p.eatKw("UNION") {
-        let isAll = p.eatKw("ALL")
+    while p.isKw("UNION") || p.isKw("INTERSECT") || p.isKw("EXCEPT") {
+        var op = SetOp.Union
+        if p.eatKw("UNION") {
+            op = if p.eatKw("ALL") { SetOp.UnionAll } else { SetOp.Union }
+        } else if p.eatKw("INTERSECT") {
+            op = if p.eatKw("ALL") { SetOp.IntersectAll } else { SetOp.Intersect }
+        } else {
+            p.bump()
+            op = if p.eatKw("ALL") { SetOp.ExceptAll } else { SetOp.Except }
+        }
         let blk = try p.parseQueryBlock()
-        append(mut &tail, QueryTail{
-            op: if isAll { SetOp.UnionAll } else { SetOp.Union },
-            block: blk
-        })
+        append(mut &tail, QueryTail{op: op, block: blk})
     }
     var ob: []OrderItem = []
     var lim: Option[Expr] = None
