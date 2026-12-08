@@ -1,0 +1,251 @@
+// htop: interactive Linux process viewer in Lexell.
+//
+//     lxlc lexell/cmd/htop.lxl -O -o lexell/cmd/out/htop
+import "io"
+import "os"
+import "strings"
+import "term"
+import "time"
+import "tui"
+import "tui_tea" as tea
+import "./htop_proc" as hp
+import "./htop_ui" as ui
+
+extern "c" fn sysKill(pid: i32, sig: i32): i32 as "kill"
+extern "c" fn sysSetPriority(which: i32, who: i32, prio: i32): i32 as "setpriority"
+extern "c" fn sysConf(name: i32): int as "sysconf"
+extern "c" fn cErrno(): int as "lxl_errno"
+
+const SC_CLK_TCK = 2
+const SC_PAGESIZE = 30
+const PRIO_PROCESS = 0
+
+type CliConfig = record {
+    delayTenths: int
+    noColor: bool
+    help: bool
+    batchOnce: bool
+    view: hp.ViewConfig
+}
+
+fn defaultCliConfig(): CliConfig {
+    return CliConfig{
+        delayTenths: 15,
+        noColor: false,
+        help: false,
+        batchOnce: false,
+        view: hp.defaultViewConfig(),
+    }
+}
+
+fn printHelp() {
+    println("Usage: htop [OPTIONS]")
+    println("")
+    println("Options:")
+    println("  -d, --delay=DELAY       Delay between updates, in tenths of seconds (default: 15)")
+    println("  -u, --user=USERNAME     Show only processes of a given user (name or UID)")
+    println("  -p, --pid=PID[,PID...]  Show only the given PIDs")
+    println("  -s, --sort-key=COLUMN   Sort by COLUMN (PID, USER, PRI, NI, VIRT, RES, SHR, S, CPU%, MEM%, TIME+, Command)")
+    println("  -t, --tree              Show processes in tree view")
+    println("  -C, --no-color          Use a monochrome color scheme")
+    println("      --once              Print a one-shot snapshot and exit")
+    println("  -h, --help              Print this help and exit")
+}
+
+fn die(msg: &str): never {
+    eprintln("htop: " + msg)
+    os.quit(1)
+}
+
+fn parsePids(s: &str): Result[[]int, str] {
+    var out: []int = []
+    for part in strings.split(s, ",") {
+        let trimmed = strings.trim(part)
+        if len(trimmed) == 0 { continue }
+        match strings.parseIntOpt(trimmed) {
+            Some(pid) {
+                if pid <= 0 { return Err($"invalid PID '{trimmed}'") }
+                append(mut &out, pid)
+            }
+            None { return Err($"invalid PID '{trimmed}'") }
+        }
+    }
+    if len(out) == 0 { return Err("expected at least one PID") }
+    return Ok(out)
+}
+
+fn parseCli(args: &[str]): Result[CliConfig, str] {
+    var cfg = defaultCliConfig()
+    var i = 0
+    while i < len(args) {
+        let a = &args[i]
+        if a == "-h" || a == "--help" {
+            cfg.help = true
+            return Ok(cfg)
+        }
+        if a == "--once" {
+            cfg.batchOnce = true
+            i += 1
+            continue
+        }
+        if a == "-t" || a == "--tree" {
+            cfg.view.treeMode = true
+            i += 1
+            continue
+        }
+        if a == "-C" || a == "--no-color" {
+            cfg.noColor = true
+            i += 1
+            continue
+        }
+        if strings.startsWith(a, "--delay=") {
+            let v = a[8..]
+            cfg.delayTenths = match strings.parseIntOpt(v) {
+                Some(n) { if n < 1 { 1 } else { n } }
+                None { return Err($"invalid delay '{v}'") }
+            }
+            i += 1
+            continue
+        }
+        if a == "-d" || a == "--delay" {
+            if i + 1 >= len(args) { return Err($"missing value for {a}") }
+            let v = &args[i + 1]
+            cfg.delayTenths = match strings.parseIntOpt(v) {
+                Some(n) { if n < 1 { 1 } else { n } }
+                None { return Err($"invalid delay '{v}'") }
+            }
+            i += 2
+            continue
+        }
+        if strings.startsWith(a, "--user=") {
+            cfg.view.filterUser = a[7..].clone()
+            i += 1
+            continue
+        }
+        if a == "-u" || a == "--user" {
+            if i + 1 >= len(args) { return Err($"missing value for {a}") }
+            cfg.view.filterUser = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if strings.startsWith(a, "--pid=") {
+            cfg.view.filterPids = try parsePids(a[6..])
+            i += 1
+            continue
+        }
+        if a == "-p" || a == "--pid" {
+            if i + 1 >= len(args) { return Err($"missing value for {a}") }
+            cfg.view.filterPids = try parsePids(&args[i + 1])
+            i += 2
+            continue
+        }
+        if strings.startsWith(a, "--sort-key=") {
+            let v = a[11..]
+            match hp.parseSortKey(v) {
+                Some(sk) {
+                    cfg.view.sortKey = sk
+                    cfg.view.sortAscending = sk.defaultAscending()
+                }
+                None { return Err($"unknown sort key '{v}'") }
+            }
+            i += 1
+            continue
+        }
+        if a == "-s" || a == "--sort-key" {
+            if i + 1 >= len(args) { return Err($"missing value for {a}") }
+            let v = &args[i + 1]
+            match hp.parseSortKey(v) {
+                Some(sk) {
+                    cfg.view.sortKey = sk
+                    cfg.view.sortAscending = sk.defaultAscending()
+                }
+                None { return Err($"unknown sort key '{v}'") }
+            }
+            i += 2
+            continue
+        }
+        return Err($"unknown option '{a}'")
+    }
+    return Ok(cfg)
+}
+
+fn liveKill(pid: int, sig: int): Result[Unit, str] {
+    if sysKill(i32(pid), i32(sig)) != i32(0) {
+        let e = cErrno()
+        return Err($"kill {pid}: {io.errorText(e)}")
+    }
+    return Ok(Unit{})
+}
+
+fn liveSetNice(pid: int, prio: int): Result[Unit, str] {
+    if sysSetPriority(i32(PRIO_PROCESS), i32(pid), i32(prio)) != i32(0) {
+        let e = cErrno()
+        return Err($"setpriority {pid}: {io.errorText(e)}")
+    }
+    return Ok(Unit{})
+}
+
+fn makeOps(pageSizeKb: int): ui.HtopOps {
+    return ui.HtopOps{
+        sample: box fn(): hp.Snapshot { return hp.sampleProc(pageSizeKb) },
+        sendSignal: box fn(pid: int, sig: int): Result[Unit, str] { return liveKill(pid, sig) },
+        setNice: box fn(pid: int, prio: int): Result[Unit, str] { return liveSetNice(pid, prio) },
+    }
+}
+
+fn runOnce(cfg: &CliConfig, clkTck: int, pageSizeKb: int) {
+    let users = hp.loadPasswdCache()
+    let s1 = hp.sampleProc(pageSizeKb)
+    time.sleepMs(100)
+    let ops = makeOps(pageSizeKb)
+    let z = term.size().unwrapOr(term.Size{cols: 100, rows: 30})
+    let th = tui.defaultTheme(true)
+    var app = ui.newApp(th, cfg.noColor, cfg.delayTenths * 100, clkTck, users,
+        cfg.view.clone(), s1, ops, z.cols, z.rows, tea.nowMs())
+    app.refresh()
+    var scr = tui.newScreen(z.cols, z.rows)
+    app.draw(mut &scr)
+    print(scr.dumpText())
+}
+
+fn main() {
+    let args = os.arguments()
+    let cfg = match parseCli(&args) {
+        Ok(c) { c }
+        Err(e) { die(&e) }
+    }
+    if cfg.help {
+        printHelp()
+        return
+    }
+    let rawTck = sysConf(i32(SC_CLK_TCK))
+    let clkTck = if rawTck > 0 { rawTck } else { 100 }
+    let rawPage = sysConf(i32(SC_PAGESIZE))
+    let pageSizeKb = if rawPage >= 1024 { rawPage / 1024 } else { 4 }
+
+    if cfg.batchOnce {
+        runOnce(&cfg, clkTck, pageSizeKb)
+        return
+    }
+
+    var opts = tea.defaultOptions()
+    opts.frameDumpEnv = "HTOP_FRAME_DUMP"
+    let delayMs = cfg.delayTenths * 100
+    let noColor = cfg.noColor
+    let viewCfg = cfg.view.clone()
+
+    match tea.start[ui.AppMsg, ui.App](&opts, fn(env: &tea.Env): ui.App {
+        let users = hp.loadPasswdCache()
+        let initial = hp.sampleProc(pageSizeKb)
+        let ops = makeOps(pageSizeKb)
+        let now = tea.nowMs()
+        var app = ui.newApp(env.theme.clone(), noColor, delayMs, clkTck, users,
+            viewCfg.clone(), initial, ops, env.size.cols, env.size.rows, now)
+        // Trigger first delta sample promptly (200ms) so CPU% populates right after startup.
+        app.nextSampleAt = now + (if delayMs < 200 { delayMs } else { 200 })
+        return app
+    }) {
+        Ok(_) {}
+        Err(e) { die(&e.toStr()) }
+    }
+}
