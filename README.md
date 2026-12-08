@@ -21,7 +21,7 @@ I wanted the quick edit–compile–run loop I remember from Turbo Pascal, with 
 
 ## Performance
 
-Measured on an AMD Ryzen 7 8745HS running Linux 7.2 at a fixed 3.8 GHz clock (`cpu-boost off`, 29 November 2026). Full tables, caveats and reproduction steps are in the [performance report](PERFORMANCE.md) and [LexDB performance](lexell/docs/lexdb/performance.md).
+Measured on an AMD Ryzen 7 8745HS running Linux 7.2 at a fixed 3.8 GHz clock (`cpu-boost off`, 29 November 2026; HTTP/2, HTTP/3, and TLS/HTTPS refreshed 7 December 2026). Full tables, caveats and reproduction steps are in the [performance report](PERFORMANCE.md) and [LexDB performance](lexell/docs/lexdb/performance.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexell-compile-dark.svg">
@@ -41,7 +41,7 @@ Measured on an AMD Ryzen 7 8745HS running Linux 7.2 at a fixed 3.8 GHz clock (`c
 | Generated code (`-O`, scalar) | Ahead of Rust on 14 of 19 shared normal benchmarks (`matmul` 3.8×, `bitpack` 1.5×, `interp` 1.1× faster; level on 2, within 6–12% on the remaining 3); ahead of warmed-up Java on 14 of 20 (`bitpack` 2.4×, `alloc` 1.6× faster) | [PERFORMANCE.md](PERFORMANCE.md) |
 | Explicit SIMD (`vector[T]`) | Up to 3.46× faster than scalar Lexell; ahead of Rust `unsafe` AVX2 on `sieve_vec`, level on `dot_vec`, within 3–4% on `bitpack_vec` & `array_vec`; ahead of Java Vector API on `bitpack_vec` & `sieve_vec` | [PERFORMANCE.md](PERFORMANCE.md) |
 | Peak memory | 2–31 MB across 19 of 20 benchmarks (vs. 51 MB–2.32 GB on the JVM) | [PERFORMANCE.md](PERFORMANCE.md) |
-| HTTP/1.1, HTTP/2 & HTTP/3 server | Up to 144k req/s HTTP/1.1, 243k req/s (`h2c`), 203k req/s HTTP/2 TLS, and 115k req/s pure-Lexell HTTP/3 (QUIC v1) on 1 core — 1.3–6.05× Go, 1.3–2.75× Node.js at 7.3–13.0 MB RSS | [PERFORMANCE.md](PERFORMANCE.md) |
+| HTTP/1.1, HTTP/2 & HTTP/3 server | Up to 144k req/s HTTP/1.1, 294k req/s (`h2c`), 276k req/s HTTP/2 TLS, and 119k req/s pure-Lexell HTTP/3 (QUIC v1) on 1 core — 1.24–6.86× Go, 1.17–4.04× Node.js at 4.9–5.7 MB HTTP/2–3 RSS | [PERFORMANCE.md](PERFORMANCE.md) |
 | CLI tools & parsers | Faster than Go's `regexp`, `jq`, `eza`, GNU `grep`, multi-threaded GNU `sort`, `cmark` on spec examples, and Python JSON | [PERFORMANCE.md](PERFORMANCE.md) |
 | 38-digit `Decimal` | Faster than .NET `Decimal` on every operation and Java `BigDecimal` on 9 of 10 | [PERFORMANCE.md](PERFORMANCE.md) |
 | LexDB vs. PostgreSQL 18 | **2.71–2.96× faster** than 4-core PostgreSQL on ClickBench and TPC-H warm (**1.15–3.19×** disk-cold), **43/43** ClickBench warm faster, **2.32×** JSONBench (1M) on one core warm, **6.10–7.60×** disk-cold, **1.92×** building JSON from tables (geomean; 9/10 faster), 2.48–2.69× durable updates (`pgbench`), 1.48–1.49× 4-core OLTP reads via 3 replicas | [LEXDB.md](LEXDB.md) · [full report](lexell/docs/lexdb/performance.md) |

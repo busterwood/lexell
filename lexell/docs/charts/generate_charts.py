@@ -91,23 +91,23 @@ def make_http_chart(theme_name: str) -> str:
     groups = [
         ("HTTP/1.1 (10 clients)", [("Lexell", 143.9, t["lex"]), ("Node.js", 109.0, t["peer2"]), ("Go net/http", 92.7, t["peer1"])], "1.55× Go · 1.32× Node"),
         ("HTTP/1.1 (100 clients)", [("Lexell", 139.3, t["lex"]), ("Node.js", 109.3, t["peer2"]), ("Go net/http", 90.8, t["peer1"])], "1.53× Go · 1.27× Node"),
-        ("HTTP/2 h2c (10×10)", [("Lexell", 243.1, t["lex"]), ("Node.js", 88.4, t["peer2"]), ("Go net/http", 40.2, t["peer1"])], "6.05× Go · 2.75× Node"),
-        ("HTTP/2 TLS 1.3 (10×10)", [("Lexell", 202.6, t["lex"]), ("Node.js", 74.8, t["peer2"]), ("Go net/http", 38.2, t["peer1"])], "5.30× Go · 2.71× Node"),
-        ("HTTP/3 QUIC (1×100)", [("Lexell", 115.2, t["lex"]), ("Go quic-go", 90.9, t["peer1"])], "1.27× Go quic-go"),
-        ("HTTP/3 QUIC (10×10)", [("Lexell", 113.6, t["lex"]), ("Go quic-go", 74.2, t["peer1"])], "1.53× Go quic-go"),
+        ("HTTP/2 h2c (10×10)", [("Lexell", 294.0, t["lex"]), ("Node.js", 82.7, t["peer2"]), ("Go net/http", 42.9, t["peer1"])], "6.86× Go · 3.56× Node"),
+        ("HTTP/2 TLS 1.3 (10×10)", [("Lexell", 276.1, t["lex"]), ("Node.js", 68.3, t["peer2"]), ("Go net/http", 41.4, t["peer1"])], "6.67× Go · 4.04× Node"),
+        ("HTTP/3 QUIC (1×100)", [("Lexell", 111.8, t["lex"]), ("Go quic-go", 90.2, t["peer1"])], "1.24× Go quic-go"),
+        ("HTTP/3 QUIC (10×10)", [("Lexell", 118.9, t["lex"]), ("Go quic-go", 75.6, t["peer1"])], "1.57× Go quic-go"),
     ]
-    max_val = 260.0
+    max_val = 320.0
     left = 172
-    right = 665
+    right = 655
     bar_span = right - left
     parts = [
         text_el(22, 30, "Lexell HTTP/1.1, HTTP/2 & HTTP/3 Throughput vs Go and Node.js", size=15.5, fill=t["title"], weight="700"),
-        text_el(22, 48, "Requests/sec (thousands) on 1 core at fixed 3.8 GHz — higher is better · Lexell RSS 7.3–13.0 MB vs Node.js 155–163 MB", size=11.5, fill=t["sub"]),
+        text_el(22, 48, "Requests/sec (thousands) on 1 core at fixed 3.8 GHz — higher is better · HTTP/2–3 RSS: Lexell 4.9–5.7 MB vs Node.js 153–161 MB", size=11.5, fill=t["sub"]),
         draw_legend([("Lexell (native -O)", t["lex"]), ("Node.js 26.13", t["peer2"]), ("Go 1.27 (net/http, quic-go)", t["peer1"])], 22, 70, t),
     ]
     top = 86
     bottom = 374
-    for tick in [0, 50, 100, 150, 200, 250]:
+    for tick in [0, 50, 100, 150, 200, 250, 300]:
         tx = left + (tick / max_val) * bar_span
         parts.append(f'  <line x1="{tx:.1f}" y1="{top-4}" x2="{tx:.1f}" y2="{bottom}" stroke="{t["grid"]}" stroke-width="1"/>')
         parts.append(text_el(tx, bottom + 16, f"{tick}k", size=10.5, fill=t["sub"], anchor="middle"))
