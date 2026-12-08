@@ -83,8 +83,9 @@ Verifier arithmetic (from python-oracledb `crypto.pyx`): 12c (`0x4815`): key =
 PBKDF2-HMAC-SHA512(password, vfr_data + "AUTH_PBKDF2_SPEEDY_KEY", 64 bytes,
 VGEN_COUNT iterations); hash = SHA-512(key + vfr_data)[0:32]. 11g (`0x1b25`/`0xb152`): hash =
 SHA-1(password + vfr_data) + 4 zero bytes. 10g (`0x0939`): two DES-CBC passes
-over zero-padded UTF-16BE `UPPER(user || password)` (key `0x0123456789ABCDEF`,
-then the first pass's last block) + 8 zero bytes for AES-128. Session key part A = AES-CBC
+over zero-padded WorkBench-normalized uppercase `user || password` (single-byte
+vs multi-byte database character set, key `0x0123456789ABCDEF` then the first pass's
+last block) + 8 zero bytes for AES-128. Session key part A = AES-CBC
 decrypt(hash, AUTH_SESSKEY); part B random; combined key from both (PBKDF2 with CSK_SALT
 and SDER_COUNT whenever the server supplies AUTH_PBKDF2_CSK_SALT — all 12c+ servers,
 including for 10g/11g verifiers — or MD5 otherwise); the password is
