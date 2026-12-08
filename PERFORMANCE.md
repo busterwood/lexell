@@ -1,6 +1,6 @@
 # Lexell performance
 
-Measured on 29 November 2026 on `main` (with `FastMap` / `SecureMap` / `HashMap` / `Map` interface, closure specialization, branchless `sortBy` Driftsort, VEX scalar FP, and AVX2 pairwise FP loop fission); the JSON section on 1 December 2026 at `c7c2ce59` (pure-Lexell AVX2 `lib/json`, `lib/json_scan`, and `lib/json_num`); the TLS, HTTP/2, and HTTP/3 sections on 7 December 2026 at `d83f21fc` (pure-Lexell TLS 1.3 + post-quantum `X25519MLKEM768` + CPUID-guarded AES-NI/PCLMULQDQ, zero OpenSSL runtime dependency); and the scalar microbenchmarks, explicit-SIMD microbenchmarks, and HTTP/1.1 section refreshed on 8 December 2026 at `b7b30e85` with **CPU frequency boost disabled (`cpu-boost off`, locked to the 3.8 GHz base clock)** across every suite so all languages and long runs execute at an identical, thermally stable clock with no boost decay or thermal throttling.
+Measured on 29 November 2026 on `main` (with `FastMap` / `SecureMap` / `HashMap` / `Map` interface, closure specialization, branchless `sortBy` Driftsort, VEX scalar FP, and AVX2 pairwise FP loop fission); the JSON section on 1 December 2026 at `c7c2ce59` (pure-Lexell AVX2 `lib/json`, `lib/json_scan`, and `lib/json_num`); the HTTP/2 and HTTP/3 sections on 7 December 2026 at `d83f21fc` (pure-Lexell TLS 1.3 + post-quantum `X25519MLKEM768` + CPUID-guarded AES-NI/PCLMULQDQ, zero OpenSSL runtime dependency); and the scalar microbenchmarks, explicit-SIMD microbenchmarks, HTTP/1.1, and TLS/HTTPS client sections refreshed on 8 December 2026 with **CPU frequency boost disabled (`cpu-boost off`, locked to the 3.8 GHz base clock)** across every suite so all languages and long runs execute at an identical, thermally stable clock with no boost decay or thermal throttling.
 Every number compares Lexell only with external tools.
 Lexell's own C backend and earlier builds are not compared.
 For LexDB database benchmarks against PostgreSQL 18, see [LEXDB.md](LEXDB.md) and the dedicated [LexDB performance report](lexell/docs/lexdb/performance.md).
@@ -29,7 +29,7 @@ Method: **fixed 3.8 GHz clock** (`/sys/devices/system/cpu/cpufreq/boost = 0`, `s
 | HTTP/1.1 server | Go net/http, Node.js | Faster at 1, 10 and 100 clients: 1.56–1.60 times Go's requests a second, 1.29–1.35 times Node's (up to 159k req/s on one core at 3.8 GHz, 5.4× lower p99 than Go at 100 clients) |
 | HTTP/2 server | Go net/http, Node.js | Faster than both Go (`1.61×–6.86×`) and Node.js (`1.17×–4.04×`) on every `h2c` and TLS 1.3 case (up to 294k req/s `h2c` and 276k req/s pure-Lexell TLS 1.3 on one core at 5.4–5.6 MB RSS vs Node's 156–161 MB) |
 | HTTP/3 server | Go `quic-go/http3` | Pure-Lexell QUIC v1 + TLS 1.3 + QPACK + HTTP/3 on one core: faster than Go `quic-go` on every case (`1.24×–1.57×`, up to 119k req/s at 5.2–5.7 MB RSS vs Go's 15.9–16.8 MB, zero errors) |
-| TLS / HTTPS client | OpenSSL 4.1.1, curl | Pure-Lexell TLS 1.3 (with PQ `X25519MLKEM768` default + AES-NI): 1,550 MB/s bulk 1 GiB GET (ahead of curl's 1,516 MB/s), 79.1k req/s keep-alive on 1 conn (`5.8×` curl) / 110.4k on 10 conns, 582 full PQ handshakes/s vs OpenSSL's 1,266 |
+| TLS / HTTPS client | OpenSSL 4.1.1, curl | Pure-Lexell TLS 1.3 (with PQ `X25519MLKEM768` default + AES-NI): **1,350 full PQ handshakes/s (`510 µs` client CPU) — 1.07× faster than OpenSSL 4.1.1's 1,264 (`535 µs`)**, 1,453 MB/s bulk 1 GiB GET vs curl's 1,519 MB/s, 79.2k req/s keep-alive on 1 conn (`5.78×` curl) / 117.1k on 10 conns |
 | LexDB | PostgreSQL 18 | Moved to its own pages: see [LEXDB.md](LEXDB.md) for the high-level summary and [lexell/docs/lexdb/performance.md](lexell/docs/lexdb/performance.md) for full TPC-H, ClickBench, analytic, OLTP, materialized view, property graph, and bulk load tables |
 | Command-line tools | GNU grep, sort, tail, rg, eza | 2.6 times faster than GNU grep (half ripgrep's instructions) on `grep -c`, 1.8 times faster on `grep -o -w`, ahead of multi-threaded GNU `sort` (`0.90×` wall, `0.97×` instructions), 1.8–4.9 times faster than `eza`, level on `tail` |
 
@@ -481,10 +481,10 @@ and CPUID-guarded AES-NI/PCLMULQDQ, against OpenSSL 4.1.1 `s_server`/`s_time` an
 
 | case | Lexell (`--native -O`) | OpenSSL 4.1.1 / `curl` |
 |---|---:|---:|
-| full TLS 1.3 handshakes/s vs `s_server` | 582 (`1,482 µs` client CPU) | 1,266 (`535 µs` `s_time -new`) |
-| GET 1 GiB over HTTPS | 1,550 MB/s (`0.69 s` client CPU) | 1,516 MB/s (`0.41 s` `curl`) |
-| keep-alive HTTPS `requests/s`, 1 conn | 79,141 | 13,672 (`curl`, `5.79×`) |
-| keep-alive HTTPS `requests/s`, 10 conns | 110,442 | — |
+| full TLS 1.3 handshakes/s vs `s_server` | **1,350 (`510 µs` client CPU)** | 1,264 (`535 µs` `s_time -new`) |
+| GET 1 GiB over HTTPS | 1,453 MB/s (`0.69 s` client CPU) | 1,519 MB/s (`0.40 s` `curl`) |
+| keep-alive HTTPS `requests/s`, 1 conn | 79,221 | 13,702 (`curl`, `5.78×`) |
+| keep-alive HTTPS `requests/s`, 10 conns | 117,111 | — |
 
 ## Commands
 
