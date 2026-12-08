@@ -279,7 +279,195 @@ def main(argv):
         _, err_div = run_sqlsh(exe, ["-c", "SELECT 1 / 0"], expect_rc=1)
         assert "division by zero" in err_div, err_div
 
-        # 8. Context-aware autocomplete unit test (via sqlsh_complete module)
+        # 8. Full SQL/JSON support (operators, predicates, SQL:2016/2023 functions, JSON_TABLE, TVFs, aggregates)
+        orders_json = os.path.join(tmp, "orders.json")
+        with open(orders_json, "w") as f:
+            json.dump(
+                {
+                    "store": "west",
+                    "orders": [
+                        {
+                            "id": 101,
+                            "customer": {"name": "Alice", "vip": True},
+                            "tags": ["rush", "gift"],
+                            "items": [
+                                {"sku": "A1", "qty": 2},
+                                {"sku": "B2", "qty": 5},
+                            ],
+                        },
+                        {
+                            "id": 102,
+                            "customer": {"name": "Bob", "vip": False},
+                            "tags": ["standard"],
+                            "items": [{"sku": "C3", "qty": 1}],
+                        },
+                    ],
+                },
+                f,
+            )
+
+        r_jops = run_json(
+            exe,
+            """
+            SELECT
+                ('{"a":{"b":[10,20,30]}}'::jsonb -> 'a' -> 'b' ->> 1) AS arrow_txt,
+                ('{"a":{"b":[10,20,30]}}'::jsonb #>> '{a,b,2}') AS hash_path,
+                ('{"a":1,"b":{"c":2}}'::jsonb @> '{"b":{"c":2}}') AS contains_ok,
+                ('{"a":1,"b":2}'::jsonb ? 'b') AS has_key_ok,
+                ('{"k":1}' IS JSON OBJECT) AS is_obj,
+                ('[1,2]' IS JSON ARRAY) AS is_arr,
+                ('"hi"' IS JSON SCALAR) AS is_sca,
+                ('not json' IS NOT JSON) AS not_json,
+                ('{"a":1,"a":2}' IS JSON WITH UNIQUE KEYS) AS dup_keys
+            """,
+        )
+        assert r_jops == [{
+            "arrow_txt": "20",
+            "hash_path": "30",
+            "contains_ok": True,
+            "has_key_ok": True,
+            "is_obj": True,
+            "is_arr": True,
+            "is_sca": True,
+            "not_json": True,
+            "dup_keys": False,
+        }], r_jops
+
+        r_jsql = run_json(
+            exe,
+            """
+            SELECT
+                JSON_VALUE('{"x":42,"y":"ok"}', '$.x' RETURNING int) AS jv_int,
+                JSON_VALUE('{"x":10}', '$.missing' DEFAULT -1 ON EMPTY) AS jv_def,
+                JSON_QUERY('{"a":[1,2]}', '$.a') AS jq_arr,
+                JSON_QUERY('{"a":7}', '$.a' WITH WRAPPER) AS jq_wrap,
+                JSON_QUERY('{"a":"hi"}', '$.a' OMIT QUOTES) AS jq_omit,
+                JSON_EXISTS('{"items":[1,5,9]}', '$.items[*] ? (@ > $min)' PASSING 7 AS min) AS je_yes,
+                JSON_EXISTS('{"items":[1,5,9]}', '$.items[*] ? (@ > $min)' PASSING 20 AS min) AS je_no,
+                JSON_OBJECT('a': 1, 'b': NULL ABSENT ON NULL) AS jobj,
+                JSON_ARRAY(1, NULL, 'z' ABSENT ON NULL) AS jarr
+            """,
+        )
+        assert len(r_jsql) == 1, r_jsql
+        row_jsql = r_jsql[0]
+        assert row_jsql["jv_int"] == 42, row_jsql
+        assert row_jsql["jv_def"] == -1, row_jsql
+        assert json.loads(row_jsql["jq_arr"]) == [1, 2], row_jsql
+        assert json.loads(row_jsql["jq_wrap"]) == [7], row_jsql
+        assert row_jsql["jq_omit"] == "hi", row_jsql
+        assert row_jsql["je_yes"] is True and row_jsql["je_no"] is False, row_jsql
+        assert json.loads(row_jsql["jobj"]) == {"a": 1}, row_jsql
+        assert json.loads(row_jsql["jarr"]) == [1, "z"], row_jsql
+
+        r_jtab = run_json(
+            exe,
+            f"""
+            FROM read_text('{orders_json}') f
+            JOIN JSON_TABLE(
+                f.content, '$.orders[*]'
+                COLUMNS (
+                    ord FOR ORDINALITY,
+                    order_id int PATH '$.id',
+                    cust_name text PATH '$.customer.name',
+                    is_vip bool PATH '$.customer.vip',
+                    tags_json text FORMAT JSON PATH '$.tags',
+                    has_rush bool EXISTS PATH '$.tags[*] ? (@ == "rush")',
+                    NESTED PATH '$.items[*]' COLUMNS (
+                        item_ord FOR ORDINALITY,
+                        sku text PATH '$.sku',
+                        qty int PATH '$.qty'
+                    )
+                )
+            ) t ON true
+            SELECT t.ord, t.order_id, t.cust_name, t.is_vip, t.has_rush, t.item_ord, t.sku, t.qty
+            ORDER BY t.order_id, t.item_ord
+            """,
+        )
+        assert r_jtab == [
+            {"ord": 1, "order_id": 101, "cust_name": "Alice", "is_vip": True, "has_rush": True, "item_ord": 1, "sku": "A1", "qty": 2},
+            {"ord": 1, "order_id": 101, "cust_name": "Alice", "is_vip": True, "has_rush": True, "item_ord": 2, "sku": "B2", "qty": 5},
+            {"ord": 2, "order_id": 102, "cust_name": "Bob", "is_vip": False, "has_rush": False, "item_ord": 1, "sku": "C3", "qty": 1},
+        ], r_jtab
+
+        r_each = run_json(
+            exe,
+            """
+            FROM json_each_text('{"x":1,"y":2}')
+            SELECT string_agg(key || '=' || value, ',') AS each_res
+            """,
+        )
+        assert r_each == [{"each_res": "x=1,y=2"}], r_each
+
+        r_keys = run_json(
+            exe,
+            """
+            FROM json_object_keys('{"b":1,"a":2}') AS t
+            SELECT string_agg(t.key, ',') AS keys_res
+            """,
+        )
+        assert r_keys == [{"keys_res": "b,a"}], r_keys
+
+        r_elems = run_json(
+            exe,
+            """
+            FROM json_array_elements_text('["red","green","blue"]') AS el
+            SELECT count(*) AS n, string_agg(el.value, '|') AS vals
+            """,
+        )
+        assert r_elems == [{"n": 3, "vals": "red|green|blue"}], r_elems
+
+        r_pq = run_json(
+            exe,
+            """
+            FROM jsonb_path_query('{"v":[3,10,15]}', '$.v[*] ? (@ >= 10)')
+            SELECT count(*) AS pq_cnt
+            """,
+        )
+        assert r_pq == [{"pq_cnt": 2}], r_pq
+
+        r_jscalar = run_json(
+            exe,
+            """
+            SELECT
+                json_typeof('[1,2]') AS jt,
+                json_array_length('[10,20,30]') AS jlen,
+                json_strip_nulls('{"a":1,"b":null}') AS jstrip,
+                jsonb_set('{"a":{"b":1}}', '{a,b}', '99'::jsonb) AS jset,
+                jsonb_path_exists('{"a":5}', '$.a ? (@ == 5)') AS jpe,
+                jsonb_path_query_first('{"a":[4,5]}', '$.a[1]') AS jpqf
+            """,
+        )
+        assert len(r_jscalar) == 1, r_jscalar
+        row_jtvf = r_jscalar[0]
+        assert row_jtvf["jt"] == "array", row_jtvf
+        assert row_jtvf["jlen"] == 3, row_jtvf
+        assert json.loads(row_jtvf["jstrip"]) == {"a": 1}, row_jtvf
+        assert json.loads(row_jtvf["jset"]) == {"a": {"b": 99}}, row_jtvf
+        assert row_jtvf["jpe"] is True, row_jtvf
+        assert row_jtvf["jpqf"] == "5", row_jtvf
+
+        r_jagg = run_json(
+            exe,
+            f"""
+            WITH sorted AS (
+                FROM read_csv('{csv_path}')
+                ORDER BY name
+                SELECT dept, name, salary
+            )
+            FROM sorted
+            GROUP BY dept
+            ORDER BY dept
+            SELECT dept, json_agg(name) AS members, json_object_agg(name, salary::int) AS sal_map
+            """,
+        )
+        assert len(r_jagg) == 2, r_jagg
+        assert r_jagg[0]["dept"] == "eng", r_jagg
+        assert json.loads(r_jagg[0]["members"]) == ["Alice", "Carol"], r_jagg
+        assert json.loads(r_jagg[0]["sal_map"]) == {"Alice": 120, "Carol": 150}, r_jagg
+        assert r_jagg[1]["dept"] == "sales", r_jagg
+        assert json.loads(r_jagg[1]["members"]) == ["Bob"], r_jagg
+
+        # 9. Context-aware autocomplete unit test (via sqlsh_complete module)
         comp_test = os.path.join(HERE, "_tmp_complete_test.lxl")
         comp_exe = os.path.join(tmp, "comp_test")
         with open(comp_test, "w") as f:
@@ -330,6 +518,12 @@ fn main() {{
     check(r9.insertText == "my_procs ", "LET var -> " + r9.insertText)
     let r10 = sqlsh_complete.completeInput("FROM my_procs WHERE cust", 24, &vars)
     check(r10.insertText == "custom_col ", "LET col -> " + r10.insertText)
+
+    // SQL/JSON completion
+    let r11 = sqlsh_complete.completeInput("SELECT JSON_VAL", 15, &vars)
+    check(r11.insertText == "JSON_VALUE(", "JSON_VAL -> " + r11.insertText)
+    let r12 = sqlsh_complete.completeInput("FROM JSON_TAB", 13, &vars)
+    check(r12.insertText == "JSON_TABLE(", "FROM JSON_TAB -> " + r12.insertText)
 
     println("complete_ok")
 }}

@@ -137,13 +137,55 @@ Unqualified aliases (`processes`, `ls`, `files`, `grep`, `lines`, `sockets`, `me
 | `fs.read_jsonl(path)` (`read_jsonl`) | *inferred keys* | Newline-delimited JSON |
 | `sh.exec(cmd)` (`exec`) | `line_no, line` | Stdout lines from `/bin/sh -c cmd` |
 | `sh.stdin()` (`stdin`) | `line_no, line` | Lines from piped standard input |
+| `json_each(doc)` / `json_each_text(doc)` | `key, value` | Expand top-level JSON object (`jsonb_each*` aliases supported) |
+| `json_array_elements(doc)` / `..._text(doc)` | `value` | Expand JSON array into rows (`jsonb_array_elements*` supported) |
+| `json_object_keys(doc)` | `key` | Keys of a JSON object (`jsonb_object_keys` supported) |
+| `jsonb_path_query(doc, path [, vars])` | `value` | Evaluate JSONPath expression returning one row per match |
+
+### SQL/JSON queries, operators, and `JSON_TABLE`
+
+`sqlsh` includes full SQL:2016/2023 SQL/JSON and PostgreSQL-style JSON operators and helpers:
+
+* **Operators & predicates:** `->`, `->>`, `#>`, `#>>`, `@>` (containment), `?` (key/element existence), `x::json` / `x::jsonb`, `IS [NOT] JSON [VALUE | OBJECT | ARRAY | SCALAR] [WITH [UNIQUE] KEYS]`.
+* **SQL/JSON functions:**
+  * `JSON_VALUE(doc, path [PASSING ...] [RETURNING type] [ON EMPTY] [ON ERROR])`
+  * `JSON_QUERY(doc, path [PASSING ...] [WITH [CONDITIONAL|UNCONDITIONAL] WRAPPER | WITHOUT WRAPPER] [OMIT|KEEP QUOTES] [ON EMPTY] [ON ERROR])`
+  * `JSON_EXISTS(doc, path [PASSING ...] [ON ERROR])`
+  * `JSON_OBJECT('k': v, ... [ABSENT|NULL ON NULL] [WITH|WITHOUT UNIQUE KEYS])`
+  * `JSON_ARRAY(v1, ... [ABSENT|NULL ON NULL])`
+  * `JSON_TABLE(doc, path [PASSING ...] [ON ERROR] COLUMNS (ord FOR ORDINALITY, col type [FORMAT JSON] PATH '...', flag bool EXISTS PATH '...', NESTED PATH '...' COLUMNS (...)))` — works standalone in `FROM` or correlated across rows via `JOIN`.
+* **PostgreSQL-compatible scalar helpers & aggregates:** `json_typeof`, `json_array_length`, `json_strip_nulls`, `json_pretty`, `jsonb_set`, `jsonb_path_exists`, `jsonb_path_match`, `jsonb_path_query_first`, `jsonb_path_query_array`, `json_build_object`, `json_build_array`, `json_agg` / `jsonb_agg`, `json_object_agg` / `jsonb_object_agg`.
+
+```sql
+-- Shred nested arrays from a JSON file on disk with correlated JSON_TABLE
+FROM read_text('orders.json') f
+JOIN JSON_TABLE(
+    f.content, '$.orders[*]'
+    COLUMNS (
+        ord FOR ORDINALITY,
+        order_id int PATH '$.id',
+        customer text PATH '$.customer.name',
+        has_rush bool EXISTS PATH '$.tags[*] ? (@ == "rush")',
+        NESTED PATH '$.items[*]' COLUMNS (sku text PATH '$.sku', qty int PATH '$.qty')
+    )
+) t ON true
+SELECT t.order_id, t.customer, t.has_rush, t.sku, t.qty;
+
+-- Extract, filter with JSONPath variables, and re-aggregate as JSON
+FROM read_text('*.json') f
+WHERE f.content IS JSON OBJECT
+  AND JSON_EXISTS(f.content, '$.items[*] ? (@.qty >= $min)' PASSING 5 AS min)
+SELECT basename(f.path) AS file,
+       JSON_VALUE(f.content, '$.customer.name') AS customer,
+       f.content::jsonb -> 'customer' ->> 'tier' AS tier;
+```
 
 ### Scalar and aggregate functions
 
-* **Aggregates:** `count(*)`, `count(x)`, `count(DISTINCT x)`, `sum`, `avg`, `min`, `max`, `string_agg` / `group_concat`.
+* **Aggregates:** `count(*)`, `count(x)`, `count(DISTINCT x)`, `sum`, `avg`, `min`, `max`, `string_agg` / `group_concat`, `json_agg` / `jsonb_agg`, `json_object_agg` / `jsonb_object_agg`.
 * **Strings & regex:** `lower`, `upper`, `trim`, `ltrim`, `rtrim`, `length`, `octet_length`, `substr` / `substring`, `replace`, `split_part`, `concat`, `contains`, `starts_with`, `ends_with`, `regexp_extract`, `regexp_replace`, plus `LIKE`, `ILIKE`, `~`, `~*`, `!~`, `!~*`.
 * **Paths, sizes & time:** `basename`, `dirname`, `ext`, `human_bytes`, `kb`, `mb`, `gb`, `now()`, `strftime(epoch [, fmt])`.
-* **JSON, math & null handling:** `json_get(str, key...)`, `json_type(str)`, `abs`, `floor`, `ceil`, `round`, `coalesce`, `ifnull`, `nullif`, `iif`, `typeof`, `to_int`, `to_float`, `to_str`, `CAST(x AS type)`, `x::type`.
+* **JSON, math & null handling:** `json_get(str, key...)`, `json_type(str)`, `json_typeof`, `json_array_length`, `json_strip_nulls`, `json_pretty`, `jsonb_set`, `jsonb_path_*`, `abs`, `floor`, `ceil`, `round`, `coalesce`, `ifnull`, `nullif`, `iif`, `typeof`, `to_int`, `to_float`, `to_str`, `CAST(x AS type)`, `x::type`.
 
 ---
 
